@@ -479,6 +479,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 		if !opts.StartSilent {
 			win.Show()
+			_ = win.SetIcon(icon)
 		}
 	})
 

@@ -4,7 +4,6 @@ dist/
 *.dmg
 *.app/
 *.icns
-*.syso
 checksums.txt
 
 # Local runtime data & databases
