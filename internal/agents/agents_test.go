@@ -1,0 +1,438 @@
+package agents
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"starhelm/internal/domain"
+)
+
+func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
+	mcpPath, err := EnsureEmptyMCPConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureEmptyMCPConfig: %v", err)
+	}
+	raw, err := os.ReadFile(mcpPath)
+	if err != nil || string(raw) != `{"mcpServers":{}}` {
+		t.Fatalf("unexpected empty mcp config: %s (%v)", string(raw), err)
+	}
+
+	// 1. Claude hard_deny + readonly + resume + custom args (prompt sent via stdin, NOT argv!)
+	args := buildClaudeArgs(RunSpec{
+		AttachDir:       `D:\attach`,
+		ResumeSessionID: "sess-123",
+		PermissionMode:  domain.PermReadOnly,
+		IsolationPolicy: domain.IsolationHardDeny,
+		CustomArgs:      "--model claude-sonnet",
+	}, "sess-123")
+	if !slices.Contains(args, "--disallowedTools") || !slices.Contains(args, "mcp__dida365__complete_task") {
+		t.Fatalf("expected --disallowedTools with dida write tool, got %v", args)
+	}
+	if !slices.Contains(args, "--resume") || !slices.Contains(args, "plan") || !slices.Contains(args, "--model") {
+		t.Fatalf("missing expected claude flags: %v", args)
+	}
+
+	// 2. Claude full_isolation + autonomous_local uses official --dangerously-skip-permissions + --strict-mcp-config + --model/--effort
+	argsFull := buildClaudeArgs(RunSpec{
+		PermissionMode:  domain.PermAutonomousLocal,
+		Model:           "opus",
+		Effort:          "high",
+		IsolationPolicy: domain.IsolationFull,
+		EmptyMCPConfig:  mcpPath,
+	}, "")
+	for _, want := range []string{"--strict-mcp-config", mcpPath, "--dangerously-skip-permissions", "--model", "opus", "--effort", "high"} {
+		if !slices.Contains(argsFull, want) {
+			t.Fatalf("expected %q in claude autonomous_local args, got %v", want, argsFull)
+		}
+	}
+	// Freedom-first: autonomous_local with default hard_deny passes ZERO --disallowedTools or --settings!
+	argsAutoDefault := buildClaudeArgs(RunSpec{
+		PermissionMode:  domain.PermAutonomousLocal,
+		IsolationPolicy: domain.IsolationHardDeny,
+	}, "")
+	if slices.Contains(argsAutoDefault, "--disallowedTools") || slices.Contains(argsAutoDefault, "--add-dir") {
+		t.Fatalf("claude autonomous_local default must keep minimal args without --disallowedTools/--add-dir: %v", argsAutoDefault)
+	}
+
+	// 3. Agy official stream-json headless protocol + minimal autonomous defaults
+	agySettingsGuard, err := EnsureAgySettingsConfig(t.TempDir(), domain.IsolationFull, domain.PermEditable)
+	if err != nil {
+		t.Fatalf("EnsureAgySettingsConfig(editable): %v", err)
+	}
+	agySettingsRaw, _ := os.ReadFile(agySettingsGuard)
+	if !strings.Contains(string(agySettingsRaw), `"mcp(*)"`) || !strings.Contains(string(agySettingsRaw), `"command(git push)"`) {
+		t.Fatalf("unexpected agy guarded settings content: %s", string(agySettingsRaw))
+	}
+	agySettingsAuto, err := EnsureAgySettingsConfig(t.TempDir(), domain.IsolationHardDeny, domain.PermAutonomousLocal)
+	if err != nil {
+		t.Fatalf("EnsureAgySettingsConfig(auto): %v", err)
+	}
+	if agySettingsAuto != "" {
+		t.Fatalf("expected empty agy settings path for autonomous_local default, got %q", agySettingsAuto)
+	}
+	agyArgs := buildAgyArgs(RunSpec{
+		AttachDir:         `D:\attach`,
+		PermissionMode:    domain.PermReadOnly,
+		Model:             "gemini-4-neon-high",
+		Effort:            "xhigh",
+		AgySettingsConfig: agySettingsGuard,
+	}, "conv-9")
+	for _, want := range []string{"--input-format", "stream-json", "--output-format", "--conversation", "conv-9", "--model", "gemini-4-neon-high", "--effort", "xhigh", "--sandbox", "plan", "--settings", agySettingsGuard} {
+		if !slices.Contains(agyArgs, want) {
+			t.Fatalf("missing official agy flag %q in %v", want, agyArgs)
+		}
+	}
+	if slices.Contains(agyArgs, "--disable-slash-commands") || slices.Contains(agyArgs, "--dangerously-skip-permissions") || slices.Contains(agyArgs, "--print") {
+		t.Fatalf("agy readonly args must NOT pass --disable-slash-commands, --dangerously-skip-permissions, or bare --print: %v", agyArgs)
+	}
+	// Agy autonomous_local keeps minimal flags: --input-format stream-json --output-format stream-json --dangerously-skip-permissions (no --mode, no --disable-slash-commands, no --sandbox)
+	agyAutoArgs := buildAgyArgs(RunSpec{
+		PermissionMode: domain.PermAutonomousLocal,
+		Model:          "claude-opus-5-5-high",
+		Effort:         "max",
+	}, "")
+	for _, want := range []string{"--input-format", "stream-json", "--output-format", "--dangerously-skip-permissions", "--model", "claude-opus-5-5-high", "--effort", "max"} {
+		if !slices.Contains(agyAutoArgs, want) {
+			t.Fatalf("expected %q in agy autonomous_local, got %v", want, agyAutoArgs)
+		}
+	}
+	if slices.Contains(agyAutoArgs, "--sandbox") || slices.Contains(agyAutoArgs, "--disable-slash-commands") || slices.Contains(agyAutoArgs, "--mode") {
+		t.Fatalf("agy autonomous_local must stay minimal without --sandbox/--disable-slash-commands/--mode: %v", agyAutoArgs)
+	}
+	// 4. Claude PermEditable must NOT pass invalid --permission-mode default or --dangerously-skip-permissions
+	claudeEditArgs := buildClaudeArgs(RunSpec{PermissionMode: domain.PermEditable, IsolationPolicy: domain.IsolationHardDeny}, "")
+	if slices.Contains(claudeEditArgs, "default") || slices.Contains(claudeEditArgs, "bypassPermissions") || slices.Contains(claudeEditArgs, "--dangerously-skip-permissions") {
+		t.Fatalf("claude editable args passed invalid/unexpected permission mode: %v", claudeEditArgs)
+	}
+	// 5. Orca launch args target Orca Desktop workspace, honor detected default agent, and include --model/--effort when provided
+	orcaArgs := buildOrcaLaunchArgs(RunSpec{
+		TaskID: "t99",
+		Model:  "opus",
+		Effort: "high",
+	}, "do work", orcaLaunchTarget{WorktreeSelector: "id:wt-123", DisplayWorkspace: "mywork"}, "antigravity")
+	for _, want := range []string{"agent", "launch", "--worktree", "id:wt-123", "--agent", "antigravity", "--surface", "terminal", "--model", "opus", "--effort", "high"} {
+		if !slices.Contains(orcaArgs, want) {
+			t.Fatalf("missing expected orca flag %q in %v", want, orcaArgs)
+		}
+	}
+	info := extractOrcaLaunchInfo([]byte(`{"result":{"worktreeId":"wt-1","launch":{"orcaSessionId":"os-9","outcome":{"handle":"term_7","paneKey":"pk-2"}}}}`))
+	if info.TerminalHandle != "term_7" || info.OrcaSessionID != "os-9" || info.WorktreeID != "wt-1" || info.PaneKey != "pk-2" {
+		t.Fatalf("extractOrcaLaunchInfo unexpected: %+v", info)
+	}
+	// 6. Live UpdateRunConfig updates spec safely
+	sess := &streamSession{spec: RunSpec{PermissionMode: domain.PermEditable}}
+	sess.UpdateRunConfig("opus", "max", domain.PermAutonomousLocal, "off", "")
+	if sess.spec.Model != "opus" || sess.spec.Effort != "max" || sess.spec.PermissionMode != domain.PermAutonomousLocal || sess.spec.Sandbox != "off" {
+		t.Fatalf("UpdateRunConfig did not apply: %+v", sess.spec)
+	}
+	// 7. T3 Code official `t3 thread start` args & threadId extraction
+	t3Args := buildT3ThreadStartArgs(RunSpec{
+		TaskTitle:  "排查推送延迟",
+		Model:      "opus",
+		Effort:     "high",
+		CustomArgs: "--provider claudeAgent",
+	}, `/workspace/demo-repo`)
+	for _, want := range []string{"thread", "start", "--json", "--title", "排查推送延迟", "--model", "opus", "--option", "effort=high", "--provider", "claudeAgent", `/workspace/demo-repo`, "-"} {
+		if !slices.Contains(t3Args, want) {
+			t.Fatalf("missing expected t3 flag %q in %v", want, t3Args)
+		}
+	}
+	if got := extractT3ThreadID([]byte(`{"threadId":"thread:project:abc:123"}`)); got != "thread:project:abc:123" {
+		t.Fatalf("extractT3ThreadID failed: got %q", got)
+	}
+	// Reject bogus single-brace/stderr lines while still recovering JSON after warning prefix
+	if got := extractT3ThreadID([]byte("{\n  \"error\": \"bad\"\n}")); got != "" {
+		t.Fatalf("extractT3ThreadID must reject bogus brace/error JSON, got %q", got)
+	}
+	if got := extractT3ThreadID([]byte("(node:123) Warning: experimental\n{\"threadId\":\"thread:project:xyz:999\"}")); got != "thread:project:xyz:999" {
+		t.Fatalf("extractT3ThreadID must strip leading warning before JSON, got %q", got)
+	}
+	// Orca worktree create slug must include RunID suffix so retries never collide on worktree name
+	wtArgs := buildOrcaLaunchArgs(RunSpec{TaskID: "task_1234", RunID: "run_abcd"}, "go", orcaLaunchTarget{GitRepoID: "repo-1"}, "antigravity")
+	if !slices.Contains(wtArgs, "starhelm-task_1234-run_abcd") {
+		t.Fatalf("expected run-scoped orca worktree slug, got %v", wtArgs)
+	}
+	// Orca chat session SendInput must refuse cleanly instead of calling terminal send on orca_session_id:
+	chatOrca := &orcaSession{sessionID: "orca_session_id:abc-123"}
+	if err := chatOrca.SendInput(t.Context(), "hi"); err == nil || !strings.Contains(err.Error(), "Chat") {
+		t.Fatalf("expected explicit Chat-tab error on SendInput, got %v", err)
+	}
+	// Stopped sessions must reject SendInput immediately
+	stoppedT3 := &t3Session{sessionID: "tid-1", detached: true}
+	if err := stoppedT3.SendInput(t.Context(), "hi"); err == nil {
+		t.Fatalf("expected error sending input to detached t3Session")
+	}
+}
+
+func TestHighRiskDetectorAndUnifiedPrompt(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"git push origin main", true},
+		{"kubectl delete pod api-1", true},
+		{"rm -rf /tmp/prod", true},
+		{"mcp__dida365__complete_task {}", true},
+		{"git status && go test ./...", false},
+	}
+	for _, tc := range cases {
+		got, _ := DetectHighRiskAction(tc.text)
+		if got != tc.want {
+			t.Fatalf("DetectHighRiskAction(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+
+	prompt := BuildUnifiedPrompt(domain.Task{
+		Title:          "修复导出超时",
+		Description:    "查询超过 30 秒超时",
+		SourceLabel:    "云效工作项",
+		PermissionMode: domain.PermAutonomousLocal,
+		ExtraNotes:     "先分析再改码",
+		Attachments:    []domain.Attachment{{Name: "err.log", StoredPath: `D:\att\err.log`}},
+	}, []domain.BatchSubtask{{Title: "子任务A", SourceLbl: "滴答清单"}}, `D:\att`, domain.IsolationHardDeny)
+	for _, needle := range []string{"修复导出超时", "查询超过 30 秒超时", "先分析再改码", "子任务A", `D:\att\err.log`} {
+		if !strings.Contains(prompt, needle) {
+			t.Fatalf("expected prompt to contain %q, got:\n%s", needle, prompt)
+		}
+	}
+	// Freedom-first minimal prompt MUST NOT inject heavy restrictive walls that conflict with agent rules!
+	for _, forbidden := range []string{"执行权限与安全边界", "来源写权限硬隔离", "禁止把附件复制到代码仓库", "external_task_data"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("expected minimal freedom-first prompt NOT to contain %q, got:\n%s", forbidden, prompt)
+		}
+	}
+}
+
+func TestStreamSessionParseStreamLine(t *testing.T) {
+	var events []AgentEvent
+	sess := &streamSession{
+		spec: RunSpec{TaskID: "t1", RunID: "r1"},
+		emit: func(ev AgentEvent) { events = append(events, ev) },
+	}
+
+	// 1. Assistant thinking + high-risk tool_use + text + session_id
+	msg := map[string]any{
+		"type":       "assistant",
+		"session_id": "sid-abc",
+		"message": map[string]any{
+			"content": []any{
+				map[string]any{"type": "thinking", "thinking": "先定位缓存失效点"},
+				map[string]any{"type": "tool_use", "name": "Bash", "input": map[string]any{"command": "git push origin main"}},
+				map[string]any{"type": "text", "text": "已完成根因定位"},
+			},
+		},
+	}
+	b, _ := json.Marshal(msg)
+	sess.parseStreamLine(string(b))
+	sess.parseStreamLine("plain fallback log line")
+
+	if sess.SessionID() != "sid-abc" {
+		t.Fatalf("expected sessionID sid-abc, got %s", sess.SessionID())
+	}
+	var gotSession, gotCP, gotPlain bool
+	for _, ev := range events {
+		if ev.Kind == EventSessionID && ev.SessionID == "sid-abc" {
+			gotSession = true
+		}
+		if ev.Kind == EventCheckpoint && ev.Checkpoint != nil && ev.Checkpoint.HighRisk {
+			gotCP = true
+		}
+		if ev.Kind == EventStep && ev.Step != nil && ev.Step.Title == "plain fallback log line" {
+			gotPlain = true
+		}
+	}
+	if !gotSession || !gotCP || !gotPlain {
+		t.Fatalf("expected session=%v cp=%v plain=%v", gotSession, gotCP, gotPlain)
+	}
+}
+
+func TestReadLinesBoundedAndLongHighRiskCommand(t *testing.T) {
+	// 1. Line exceeding maxBytes must be truncated and drained cleanly so subsequent lines are still read.
+	hugeLine := strings.Repeat("A", 128*1024)
+	input := "line-1\n" + hugeLine + "\nline-3\n"
+	var got []string
+	readLinesBounded(strings.NewReader(input), 1024, func(line string) {
+		got = append(got, line)
+	})
+	if len(got) != 3 {
+		t.Fatalf("expected 3 lines, got %d", len(got))
+	}
+	if got[0] != "line-1" || got[2] != "line-3" {
+		t.Fatalf("unexpected boundary lines: %q .. %q", got[0], got[2])
+	}
+	if len(got[1]) > 1024 {
+		t.Fatalf("expected truncated oversized line <= 1024 bytes, got %d", len(got[1]))
+	}
+
+	// 2. High-risk command hidden past 2000 chars must still trigger EventCheckpoint.
+	var events []AgentEvent
+	sess := &streamSession{
+		spec: RunSpec{TaskID: "t2", RunID: "r2"},
+		emit: func(ev AgentEvent) { events = append(events, ev) },
+	}
+	longCmd := fmt.Sprintf("echo %s && git push --force origin main", strings.Repeat("x", 2400))
+	msg := map[string]any{
+		"type": "assistant",
+		"message": map[string]any{
+			"content": []any{
+				map[string]any{"type": "tool_use", "name": "Bash", "input": map[string]any{"command": longCmd}},
+			},
+		},
+	}
+	b, _ := json.Marshal(msg)
+	sess.parseStreamLine(string(b))
+	var gotCP bool
+	for _, ev := range events {
+		if ev.Kind == EventCheckpoint && ev.Checkpoint != nil && ev.Checkpoint.HighRisk {
+			gotCP = true
+		}
+	}
+	if !gotCP {
+		t.Fatalf("expected high-risk checkpoint even when dangerous command is past 2000 chars")
+	}
+}
+
+func TestDestructiveStreamSessionSteerQueueHighRiskBypassAndArgs(t *testing.T) {
+	// 1. splitCustomArgs preserves quoted flags
+	gotArgs := splitCustomArgs(`--model "claude sonnet" --tag 'my val' --fast`)
+	wantArgs := []string{"--model", "claude sonnet", "--tag", "my val", "--fast"}
+	if !slices.Equal(gotArgs, wantArgs) {
+		t.Fatalf("splitCustomArgs = %#v, want %#v", gotArgs, wantArgs)
+	}
+
+	// 2. SendInput queues when turn is running, rejects after Abort/Detach/Completed
+	sess := &streamSession{
+		spec:      RunSpec{TaskID: "t3", RunID: "r3"},
+		sessionID: "sid-live",
+		running:   true,
+	}
+	if err := sess.SendInput(t.Context(), "补充指令1"); err != nil {
+		t.Fatalf("SendInput while running: %v", err)
+	}
+	if len(sess.pendingPrompts) != 1 || sess.pendingPrompts[0] != "补充指令1" {
+		t.Fatalf("expected prompt queued in pendingPrompts, got %#v", sess.pendingPrompts)
+	}
+	_ = sess.Abort()
+	if len(sess.pendingPrompts) != 0 {
+		t.Fatalf("Abort must clear pendingPrompts")
+	}
+	if err := sess.SendInput(t.Context(), "中止后指令"); err == nil {
+		t.Fatalf("SendInput after Abort must fail")
+	}
+
+	// 3. Approving high-risk action grants ONE-TIME bypass (no infinite loop), while other high-risk action still blocks
+	var cpCount int
+	sess2 := &streamSession{
+		spec:      RunSpec{TaskID: "t4", RunID: "r4"},
+		sessionID: "sid-hr",
+		running:   true,
+		emit: func(ev AgentEvent) {
+			if ev.Kind == EventCheckpoint {
+				cpCount++
+			}
+		},
+	}
+	mkTool := func(cmd string) string {
+		b, _ := json.Marshal(map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"content": []any{map[string]any{"type": "tool_use", "name": "Bash", "input": map[string]any{"command": cmd}}},
+			},
+		})
+		return string(b)
+	}
+	sess2.parseStreamLine(mkTool("git push origin feat"))
+	if cpCount != 1 {
+		t.Fatalf("expected 1st high-risk command to trigger checkpoint, got %d", cpCount)
+	}
+	// User approves ("放行该动作")
+	if err := sess2.SendInput(t.Context(), "已选决定：放行该动作"); err != nil {
+		t.Fatalf("SendInput approve: %v", err)
+	}
+	// Retry same action -> bypassed ONCE!
+	sess2.parseStreamLine(mkTool("git push origin feat"))
+	if cpCount != 1 {
+		t.Fatalf("expected approved high-risk command to bypass once (no infinite loop), got cpCount=%d", cpCount)
+	}
+	// Subsequent high-risk command -> MUST trigger checkpoint again!
+	sess2.parseStreamLine(mkTool("git push origin feat"))
+	if cpCount != 2 {
+		t.Fatalf("expected bypass to be strictly one-time, got cpCount=%d", cpCount)
+	}
+
+	// 4. Detached session must ignore further stream lines
+	_ = sess2.Detach()
+	sess2.parseStreamLine(mkTool("rm -rf /prod"))
+	if cpCount != 2 {
+		t.Fatalf("expected detached session to stop emitting checkpoints, got cpCount=%d", cpCount)
+	}
+}
+
+func TestOfficialAgyStreamJSONAndOrcaReceiptParsing(t *testing.T) {
+	// 1. FormatAgyStreamInput produces valid official NDJSON user event
+	stdinLine := FormatAgyStreamInput("测试多行\n提示词 & | %")
+	var uMsg map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdinLine)), &uMsg); err != nil {
+		t.Fatalf("FormatAgyStreamInput invalid JSON: %v", err)
+	}
+	if uMsg["event"] != "user" {
+		t.Fatalf("expected event=user, got %v", uMsg["event"])
+	}
+
+	// 2. Parse official Antigravity NDJSON stream events (init, step_update tool + high-risk, agent_response, result)
+	var events []AgentEvent
+	sess := &streamSession{
+		spec: RunSpec{TaskID: "agy-t1", RunID: "agy-r1"},
+		emit: func(ev AgentEvent) { events = append(events, ev) },
+	}
+	sess.parseStreamLine(`{"event":"init","conversation_id":"conv-agy-777","init":{"cwd":"/repo","permission_mode":"request-review"}}`)
+	sess.parseStreamLine(`{"event":"step_update","step_update":{"conversation_id":"conv-agy-777","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"正在排查"}}`)
+	sess.parseStreamLine(`{"event":"step_update","step_update":{"conversation_id":"conv-agy-777","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git push --force origin main"}}}}`)
+	sess.parseStreamLine(`{"event":"result","result":{"conversation_id":"conv-agy-777","status":"SUCCESS","response":"最终修复结论"}}`)
+
+	if sess.SessionID() != "conv-agy-777" {
+		t.Fatalf("expected conversation_id conv-agy-777, got %s", sess.SessionID())
+	}
+	var gotCP, gotOut bool
+	for _, ev := range events {
+		if ev.Kind == EventCheckpoint && ev.Checkpoint != nil && ev.Checkpoint.HighRisk {
+			gotCP = true
+		}
+		if ev.Kind == EventStep && ev.Step != nil && strings.Contains(ev.Step.Title, "最终修复结论") {
+			gotOut = true
+		}
+	}
+	if !gotCP || !gotOut {
+		t.Fatalf("expected agy high-risk checkpoint=%v and final result out=%v", gotCP, gotOut)
+	}
+
+	// 3. Antigravity ERROR result status populates resultErr
+	sessErr := &streamSession{spec: RunSpec{TaskID: "agy-e", RunID: "agy-re"}, emit: func(AgentEvent) {}}
+	sessErr.parseStreamLine(`{"event":"result","result":{"status":"ERROR","error":"authentication required"}}`)
+	if !strings.Contains(sessErr.resultErr, "authentication required") {
+		t.Fatalf("expected resultErr captured from agy ERROR envelope, got %q", sessErr.resultErr)
+	}
+
+	// 4. Orca modern (worktree create + agent launch) & legacy terminal handle extraction
+	modern := []byte(`{"id":"rpc-req-uuid-1","ok":true,"result":{"launch":{"outcome":{"kind":"terminal","handle":"term_modern_99","paneKey":"tab1:leaf1"}}}}`)
+	if info := extractOrcaLaunchInfo(modern); info.TerminalHandle != "term_modern_99" || info.PaneKey != "tab1:leaf1" {
+		t.Fatalf("expected term_modern_99/tab1:leaf1, got %+v", info)
+	}
+	agentLaunch := []byte(`{"id":"rpc-req-uuid-2","ok":true,"result":{"worktreeId":"wt1","outcome":{"kind":"terminal","handle":"term_launch_77","orcaSessionId":"os-77","paneKey":"tab2:leaf2"}}}`)
+	if info := extractOrcaLaunchInfo(agentLaunch); info.TerminalHandle != "term_launch_77" || info.OrcaSessionID != "os-77" || info.PaneKey != "tab2:leaf2" {
+		t.Fatalf("expected term_launch_77/os-77/tab2:leaf2, got %+v", info)
+	}
+	// JSON-RPC envelope "id" MUST NEVER be mistaken for a terminal handle!
+	noHandle := []byte(`{"id":"rpc-req-uuid-3","ok":true,"result":{"outcome":{"kind":"chat","orcaSessionId":"chat-33"}}}`)
+	if info := extractOrcaLaunchInfo(noHandle); info.TerminalHandle != "" || info.OrcaSessionID != "chat-33" {
+		t.Fatalf("expected empty TerminalHandle + chat-33 (never JSON-RPC id), got %+v", info)
+	}
+	legacy := []byte(`{"result":{"agentTerminalHandle":"term_legacy_88"}}`)
+	if h := extractOrcaTerminalHandle(legacy); h != "term_legacy_88" {
+		t.Fatalf("expected term_legacy_88, got %q", h)
+	}
+}

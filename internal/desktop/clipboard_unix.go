@@ -1,0 +1,71 @@
+//go:build !windows
+
+package desktop
+
+import (
+	"errors"
+	"net/url"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// CopyTextToClipboard writes UTF-8 text to the macOS (pbcopy) or Linux clipboard.
+func CopyTextToClipboard(text string) error {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		cmd = exec.Command("pbcopy")
+	} else if _, err := exec.LookPath("wl-copy"); err == nil {
+		cmd = exec.Command("wl-copy")
+	} else if _, err := exec.LookPath("xclip"); err == nil {
+		cmd = exec.Command("xclip", "-selection", "clipboard")
+	} else if _, err := exec.LookPath("xsel"); err == nil {
+		cmd = exec.Command("xsel", "--clipboard", "--input")
+	} else {
+		return errors.New("未找到系统剪贴板工具")
+	}
+	cmd.Stdin = strings.NewReader(text)
+	return cmd.Run()
+}
+
+// OpenLocalFile opens any existing local file with the OS default handler (macOS `open` / Linux `xdg-open`).
+func OpenLocalFile(filePath string) error {
+	p := strings.TrimSpace(filePath)
+	if p == "" {
+		return errors.New("文件路径为空")
+	}
+	return startDetachedOpen(p)
+}
+
+// OpenDingTalk opens the local DingTalk desktop client via its registered URI scheme.
+func OpenDingTalk() error {
+	return startDetachedOpen("dingtalk://dingtalkclient/action/open_im")
+}
+
+// OpenInExplorer reveals or opens a local directory in Finder (macOS) or file manager (Linux).
+func OpenInExplorer(dir string) error {
+	return startDetachedOpen(filepath.Clean(dir))
+}
+
+// OpenExternalURL opens a validated http/https link in the system default browser.
+func OpenExternalURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("仅允许打开 http/https 来源链接")
+	}
+	return startDetachedOpen(u.String())
+}
+
+func startDetachedOpen(target string) error {
+	bin := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		bin = "open"
+	}
+	cmd := exec.Command(bin, target)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}

@@ -1,0 +1,2620 @@
+package sources
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"starhelm/internal/domain"
+	"starhelm/internal/probe"
+)
+
+// FetchResult holds tasks plus per-project completeness metadata so partial sync errors
+// or excluded lists never falsely mark live tasks as closed at source (§4.2).
+type FetchResult struct {
+	Tasks           []domain.Task
+	FetchedProjects map[string]bool // project IDs successfully fetched in full
+	Complete        bool            // true when every eligible project succeeded
+}
+
+// SourceAdapter abstracts fetching tasks, verified writebacks, and two-way create/update for one external source.
+type SourceAdapter interface {
+	ID() string
+	Name() string
+	FetchOpen(ctx context.Context, cfg domain.AppSettings) (FetchResult, error)
+	Writeback(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) (manualHint string, err error)
+	CreateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.Task, error)
+	UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error
+}
+
+// TaskManagerAdapter provides direct comment, workflow/member metadata, and remote close operations so users
+// can inspect, comment, edit, and close tasks directly inside StarHelm without switching platforms.
+type TaskManagerAdapter interface {
+	FetchComments(ctx context.Context, cfg domain.AppSettings, task domain.Task) ([]domain.TaskComment, error)
+	AddComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error)
+	FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.TaskRemoteMeta, error)
+	CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) error
+}
+
+// CommentMutatorAdapter is optionally implemented by adapters that support editing or deleting comments.
+type CommentMutatorAdapter interface {
+	UpdateComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID, newContent string) (updated domain.TaskComment, remoteSynced bool, notice string, err error)
+	DeleteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID string) (remoteSynced bool, notice string, err error)
+}
+
+// decodeJSONObjects decodes ANY JSON shape returned by MCP servers:
+// 1. Concatenated multi-object stream ("{...}\n{...}") — used by mcp.dida365.com!
+// 2. Standard JSON array ("[{...}, {...}]")
+// 3. Wrapped object ("{\"projects\":[...]}", "{\"tasks\":[...]}", "{\"items\":[...]}", "{\"data\":[...]}")
+func decodeJSONObjects(raw string, wrapKeys ...string) []map[string]any {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	var out []map[string]any
+	dec := json.NewDecoder(strings.NewReader(s))
+	for {
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			break
+		}
+		switch v := val.(type) {
+		case []any:
+			for _, e := range v {
+				if m, ok := e.(map[string]any); ok {
+					out = append(out, m)
+				}
+			}
+		case map[string]any:
+			unwrapped := false
+			for _, k := range wrapKeys {
+				if sub, ok := v[k].([]any); ok {
+					for _, e := range sub {
+						if m, ok := e.(map[string]any); ok {
+							out = append(out, m)
+						}
+					}
+					unwrapped = true
+					break
+				}
+			}
+			if !unwrapped {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+func resolveDidaEndpoint(cfg domain.AppSettings) string {
+	if ep := strings.TrimSpace(cfg.DidaEndpoint); ep != "" {
+		return ep
+	}
+	didaURL, _ := probe.DiscoverLocalMCPEndpoints()
+	return strings.TrimSpace(didaURL)
+}
+
+func resolveYunxiaoEndpoint(cfg domain.AppSettings) string {
+	if ep := strings.TrimSpace(cfg.YunxiaoEndpoint); ep != "" {
+		return ep
+	}
+	_, yxURL := probe.DiscoverLocalMCPEndpoints()
+	if strings.TrimSpace(yxURL) != "" {
+		return strings.TrimSpace(yxURL)
+	}
+	return "http://127.0.0.1:3425/mcp/magpie/hub/claude"
+}
+
+func computeDateWindow(preset, customStart, customEnd string) (startISO, endISO, startDay, endDay string) {
+	now := time.Now()
+	loc := now.Location()
+	startOfToday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	endOfToday := startOfToday.Add(24*time.Hour - time.Second)
+
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "today":
+		return startOfToday.Format(time.RFC3339), endOfToday.Format(time.RFC3339), startOfToday.Format("2006-01-02"), endOfToday.Format("2006-01-02")
+	case "7d":
+		st := startOfToday.AddDate(0, 0, -7)
+		en := startOfToday.AddDate(0, 0, 7)
+		return st.Format(time.RFC3339), en.Format(time.RFC3339), st.Format("2006-01-02"), en.Format("2006-01-02")
+	case "14d":
+		st := startOfToday.AddDate(0, 0, -14)
+		en := startOfToday.AddDate(0, 0, 14)
+		return st.Format(time.RFC3339), en.Format(time.RFC3339), st.Format("2006-01-02"), en.Format("2006-01-02")
+	case "30d":
+		st := startOfToday.AddDate(0, 0, -30)
+		en := startOfToday.AddDate(0, 0, 30)
+		return st.Format(time.RFC3339), en.Format(time.RFC3339), st.Format("2006-01-02"), en.Format("2006-01-02")
+	case "90d":
+		st := startOfToday.AddDate(0, 0, -90)
+		en := startOfToday.AddDate(0, 0, 90)
+		return st.Format(time.RFC3339), en.Format(time.RFC3339), st.Format("2006-01-02"), en.Format("2006-01-02")
+	case "custom":
+		sDay := strings.TrimSpace(customStart)
+		eDay := strings.TrimSpace(customEnd)
+		if sDay != "" {
+			if t, err := time.ParseInLocation("2006-01-02", sDay, loc); err == nil {
+				startISO = t.Format(time.RFC3339)
+				startDay = sDay
+			}
+		}
+		if eDay != "" {
+			if t, err := time.ParseInLocation("2006-01-02", eDay, loc); err == nil {
+				endISO = t.Add(24*time.Hour - time.Second).Format(time.RFC3339)
+				endDay = eDay
+			}
+		}
+		return startISO, endISO, startDay, endDay
+	default:
+		return "", "", "", ""
+	}
+}
+
+// =========================================================================
+// 1. Dida365 Adapter (Full filter_tasks + completed + DingTalk comments + Two-Way Sync)
+// =========================================================================
+type DidaAdapter struct{}
+
+func (d *DidaAdapter) ID() string   { return "dida365" }
+func (d *DidaAdapter) Name() string { return "滴答清单" }
+
+func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (FetchResult, error) {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return FetchResult{}, errors.New("未配置滴答清单 MCP 端点")
+	}
+	hdrs := ParseCustomHeaders(cfg.DidaMCPHeaders)
+	if strings.TrimSpace(cfg.DidaToken) == "" && hdrs["Authorization"] == "" && strings.HasPrefix(ep, "https://mcp.dida365.com") {
+		return FetchResult{}, errors.New("滴答清单未授权：请打开「设置 → 滴答清单」点击浏览器授权登录或填入访问令牌")
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 20*time.Second).WithHeaders(hdrs)
+
+	// 1. Fetch ALL projects using multi-object NDJSON/array decoder
+	rawProj, err := client.CallTool(ctx, "list_projects", map[string]any{})
+	if err != nil {
+		return FetchResult{}, err
+	}
+	projMaps := decodeJSONObjects(rawProj, "projects", "data", "items")
+	projNames := map[string]string{}
+	includeSet := toTrimmedSet(cfg.DidaIncludeLists)
+	excludeSet := toTrimmedSet(cfg.ExcludedDidaLists)
+
+	var allowedProjectIDs []string
+	fetchedProjs := map[string]bool{}
+	for _, m := range projMaps {
+		id := strAny(m["id"])
+		name := strAny(m["name"])
+		if id == "" {
+			continue
+		}
+		if name == "" {
+			name = id
+		}
+		projNames[id] = name
+		isInbox := strings.EqualFold(id, "inbox") || strings.HasPrefix(strings.ToLower(id), "inbox") || strings.EqualFold(name, "inbox") || strings.Contains(name, "收集箱")
+		if isInbox && !cfg.DidaIncludeInbox {
+			continue
+		}
+		if excludeSet[name] || excludeSet[id] {
+			continue
+		}
+		if len(includeSet) > 0 && !includeSet[name] && !includeSet[id] {
+			continue
+		}
+		allowedProjectIDs = append(allowedProjectIDs, id)
+		fetchedProjs[id] = true
+	}
+
+	// Build status filter list: 0=undone, 2=completed, -1=abandoned
+	wantUndone := len(cfg.DidaStatuses) == 0 || slices.Contains(cfg.DidaStatuses, "undone")
+	wantCompleted := slices.Contains(cfg.DidaStatuses, "completed")
+	wantAbandoned := slices.Contains(cfg.DidaStatuses, "abandoned")
+
+	var statusInts []int
+	if wantUndone {
+		statusInts = append(statusInts, 0)
+	}
+	if wantCompleted {
+		statusInts = append(statusInts, 2)
+	}
+	if wantAbandoned {
+		statusInts = append(statusInts, -1)
+	}
+	if len(statusInts) == 0 {
+		statusInts = []int{0}
+	}
+
+	startISO, endISO, _, _ := computeDateWindow(cfg.DidaTimeRange, cfg.DidaStartDate, cfg.DidaEndDate)
+
+	// 2. Query via filter_tasks (fast single call across ALL lists including inbox<userId>!)
+	filterObj := map[string]any{"status": statusInts}
+	if startISO != "" {
+		filterObj["startDate"] = startISO
+	}
+	if endISO != "" {
+		filterObj["endDate"] = endISO
+	}
+	if len(cfg.DidaPriorities) > 0 {
+		filterObj["priority"] = cfg.DidaPriorities
+	}
+	if len(cfg.DidaTags) > 0 {
+		filterObj["tag"] = cfg.DidaTags
+	}
+	if len(cfg.DidaKinds) > 0 && len(cfg.DidaKinds) < 3 {
+		filterObj["kind"] = cfg.DidaKinds
+	}
+	// Only pass projectIds if user explicitly narrowed lists (passing empty lets filter_tasks return inbox<userId> too!)
+	if len(includeSet) > 0 && len(allowedProjectIDs) > 0 {
+		filterObj["projectIds"] = allowedProjectIDs
+	}
+
+	rawFiltered, fErr := client.CallTool(ctx, "filter_tasks", map[string]any{
+		"filter":          filterObj,
+		"client_timezone": "Asia/Shanghai",
+	})
+	var rawTaskMaps []map[string]any
+	if fErr == nil {
+		rawTaskMaps = decodeJSONObjects(rawFiltered, "tasks", "items", "data")
+	} else {
+		// Fallback to per-project get_project_with_undone_tasks when server lacks filter_tasks
+		for _, pid := range allowedProjectIDs {
+			rt, pErr := client.CallTool(ctx, "get_project_with_undone_tasks", map[string]any{"project_id": pid})
+			if pErr != nil {
+				continue
+			}
+			for _, tm := range decodeJSONObjects(rt, "tasks", "items", "data") {
+				if strAny(tm["projectId"]) == "" {
+					tm["projectId"] = pid
+				}
+				rawTaskMaps = append(rawTaskMaps, tm)
+			}
+		}
+	}
+
+	// 3. When user enabled completed status, also call list_completed_tasks_by_date to guarantee completed coverage
+	if wantCompleted {
+		cStart, cEnd := startISO, endISO
+		if cStart == "" {
+			now := time.Now()
+			cStart = now.AddDate(0, 0, -30).Format(time.RFC3339)
+			cEnd = now.Add(24 * time.Hour).Format(time.RFC3339)
+		}
+		searchObj := map[string]any{"startDate": cStart}
+		if cEnd != "" {
+			searchObj["endDate"] = cEnd
+		}
+		if len(includeSet) > 0 && len(allowedProjectIDs) > 0 {
+			searchObj["projectIds"] = allowedProjectIDs
+		}
+		if rawComp, cErr := client.CallTool(ctx, "list_completed_tasks_by_date", map[string]any{
+			"search":          searchObj,
+			"client_timezone": "Asia/Shanghai",
+		}); cErr == nil {
+			rawTaskMaps = append(rawTaskMaps, decodeJSONObjects(rawComp, "tasks", "items", "data")...)
+		}
+	}
+
+	// Deduplicate raw tasks & apply local list/inbox/kind/priority filters cleanly
+	type didaItem struct {
+		ID          string
+		ProjectID   string
+		ProjName    string
+		Title       string
+		Content     string
+		Desc        string
+		StartDate   string
+		DueDate     string
+		CreatedTime string
+		Creator     string
+		Assignee    string
+		AssigneeID  string
+		Progress    int
+		Priority    int
+		Status      int
+		Kind        string
+		Tags        []string
+		Media       []domain.SourceMedia
+	}
+	seenID := map[string]bool{}
+	var items []didaItem
+	for _, m := range rawTaskMaps {
+		id := strAny(m["id"])
+		title := strAny(m["title"])
+		if id == "" || title == "" || seenID[id] {
+			continue
+		}
+		pid := strAny(m["projectId"])
+		isInbox := strings.HasPrefix(strings.ToLower(pid), "inbox") || pid == ""
+		pName := projNames[pid]
+		if pName == "" {
+			if isInbox {
+				pName = "收集箱"
+			} else {
+				pName = "滴答清单"
+			}
+		}
+		if isInbox && !cfg.DidaIncludeInbox {
+			continue
+		}
+		if excludeSet[pName] || excludeSet[pid] {
+			continue
+		}
+		if len(includeSet) > 0 && !includeSet[pName] && !includeSet[pid] && !(isInbox && (includeSet["收集箱"] || includeSet["Inbox"] || includeSet["inbox"])) {
+			continue
+		}
+		kind := strAny(m["kind"])
+		if len(cfg.DidaKinds) > 0 && kind != "" && !slices.Contains(cfg.DidaKinds, kind) {
+			continue
+		}
+		stInt := intAny(m["status"])
+		if !slices.Contains(statusInts, stInt) {
+			continue
+		}
+		prio := intAny(m["priority"])
+		if len(cfg.DidaPriorities) > 0 && !slices.Contains(cfg.DidaPriorities, prio) {
+			continue
+		}
+		tags := strSliceAny(m["tags"])
+		if len(cfg.DidaTags) > 0 {
+			matchedTag := false
+			for _, tg := range tags {
+				if slices.Contains(cfg.DidaTags, tg) {
+					matchedTag = true
+					break
+				}
+			}
+			if !matchedTag {
+				continue
+			}
+		}
+		// Local client-side date-window guard: guarantees DidaTimeRange is strictly enforced even on fallback or loose API matching
+		rawStart := strAny(m["startDate"])
+		rawDue := strAny(m["dueDate"])
+		if (startISO != "" || endISO != "") && !didaTaskMatchesWindow(rawStart, rawDue, startISO, endISO) {
+			continue
+		}
+		seenID[id] = true
+		if pid != "" {
+			fetchedProjs[pid] = true
+		}
+		creator := extractPersonName(m["creatorName"], m["creator"], m["author"])
+		assignee := extractPersonName(m["assigneeName"], m["assigneeUsername"], m["assignee"])
+		assigneeID := strAny(m["assigneeUsername"], m["assignee"])
+		rawContent := strAny(m["content"])
+		rawDesc := strAny(m["desc"])
+		media := MergeSourceMedia(extractDidaAttachments(m["attachments"], pid, id), ExtractEmbeddedMedia(rawContent+"\n"+rawDesc, "dida365"))
+		items = append(items, didaItem{
+			ID:          id,
+			ProjectID:   pid,
+			ProjName:    pName,
+			Title:       title,
+			Content:     rawContent,
+			Desc:        rawDesc,
+			StartDate:   strAny(m["startDate"]),
+			DueDate:     strAny(m["dueDate"]),
+			CreatedTime: strAny(m["createdTime"], m["modifiedTime"]),
+			Creator:     creator,
+			Assignee:    assignee,
+			AssigneeID:  assigneeID,
+			Progress:    intAny(m["progress"]),
+			Priority:    prio,
+			Status:      stInt,
+			Kind:        kind,
+			Tags:        tags,
+			Media:       media,
+		})
+	}
+
+	// Fetch comments concurrently (bounded pool of 4) for DingTalk-origin tasks so 【进展】 notes sync cleanly (§4.2 / A3)
+	commentsByTask := map[string][]string{}
+	var cmu sync.Mutex
+	sem := make(chan struct{}, 4)
+	var cwg sync.WaitGroup
+	for _, it := range items {
+		if it.Status != 0 {
+			continue
+		}
+		combined := strings.TrimSpace(it.Content + "\n" + it.Desc)
+		prelim := ParseDingTalkFromDida(it.ProjName, it.Title, combined, it.Tags, nil)
+		if !prelim.IsDingTalk || it.ProjectID == "" {
+			continue
+		}
+		cwg.Add(1)
+		go func(projID, taskID string) {
+			defer cwg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			if rawC, cErr := client.CallTool(cCtx, "get_comment", map[string]any{"project_id": projID, "task_id": taskID}); cErr == nil {
+				texts := extractDidaComments(rawC)
+				if len(texts) > 0 {
+					cmu.Lock()
+					commentsByTask[taskID] = texts
+					cmu.Unlock()
+				}
+			}
+		}(it.ProjectID, it.ID)
+	}
+	cwg.Wait()
+
+	res := FetchResult{FetchedProjects: fetchedProjs, Complete: fErr == nil}
+	now := time.Now().UTC()
+	for _, it := range items {
+		combined := strings.TrimSpace(it.Content + "\n" + it.Desc)
+		parsed := ParseDingTalkFromDida(it.ProjName, it.Title, combined, it.Tags, commentsByTask[it.ID])
+		src := domain.SourceDida
+		srcLbl := fmt.Sprintf("滴答 · %s", it.ProjName)
+		fields := []domain.TaskField{}
+		srcChannel := it.ProjName
+		srcRequester := it.Creator
+		srcCreated := formatShortTimestamp(it.CreatedTime)
+		srcCategory := didaKindLabel(it.Kind)
+		if parsed.IsDingTalk {
+			src = domain.SourceDingTalkDida
+			srcLbl = fmt.Sprintf("钉钉→滴答 · %s", parsed.Category)
+			fields = parsed.Fields
+			if parsed.Channel != "" {
+				srcChannel = parsed.Channel
+			}
+			if parsed.Requester != "" {
+				srcRequester = parsed.Requester
+			}
+			if parsed.CreatedAt != "" {
+				srcCreated = parsed.CreatedAt
+			}
+			srcCategory = parsed.Category
+		} else {
+			if srcChannel != "" {
+				fields = append(fields, domain.TaskField{Key: "来源清单", Value: srcChannel})
+			}
+			if srcRequester != "" {
+				fields = append(fields, domain.TaskField{Key: "创建人", Value: srcRequester})
+			}
+			if it.Assignee != "" {
+				fields = append(fields, domain.TaskField{Key: "处理人", Value: it.Assignee})
+			}
+			if srcCreated != "" {
+				fields = append(fields, domain.TaskField{Key: "创建时间", Value: srcCreated})
+			}
+			if strings.TrimSpace(it.Content) != "" {
+				fields = append(fields, domain.TaskField{Key: "描述", Value: truncate(strings.TrimSpace(it.Content), 400)})
+			}
+		}
+		taskStatus := domain.StatusInbox
+		srcStatusID := "undone"
+		srcStatus := "未完成"
+		if it.Status == 2 {
+			taskStatus = domain.StatusDone
+			srcStatusID = "completed"
+			srcStatus = "已完成"
+		} else if it.Status == -1 {
+			taskStatus = domain.StatusCancelled
+			srcStatusID = "abandoned"
+			srcStatus = "已放弃"
+		}
+		synced := now
+		var completedAt *time.Time
+		if taskStatus == domain.StatusDone {
+			c := now
+			completedAt = &c
+		}
+		res.Tasks = append(res.Tasks, domain.Task{
+			Source:           src,
+			ExternalID:       it.ID,
+			SourceProjectID:  it.ProjectID,
+			SourceProject:    it.ProjName,
+			SourceLabel:      srcLbl,
+			SourceURL:        fmt.Sprintf("https://dida365.com/webapp/#p/%s/tasks/%s", it.ProjectID, it.ID),
+			SourceStatus:     srcStatus,
+			SourceStatusID:   srcStatusID,
+			SourceRequester:  srcRequester,
+			SourceChannel:    srcChannel,
+			SourceAssignee:   it.Assignee,
+			SourceAssigneeID: it.AssigneeID,
+			SourceCreatedAt:  srcCreated,
+			SourceCategory:   srcCategory,
+			DingTalkAnchor:   parsed.Anchor,
+			DingTalkCat:      parsed.Category,
+			Title:            it.Title,
+			Description:      it.Content,
+			Priority:         it.Priority,
+			StartAt:          formatShortDue(it.StartDate),
+			DueAt:            formatShortDue(it.DueDate),
+			Tags:             it.Tags,
+			Progress:         it.Progress,
+			Fields:           fields,
+			SourceMedia:      it.Media,
+			LatestProgress:   parsed.LatestProgress,
+			Status:           taskStatus,
+			WritebackStatus:  domain.WritebackNone,
+			CompletedAt:      completedAt,
+			LastSyncedAt:     &synced,
+		})
+	}
+	return res, nil
+}
+
+func extractDidaComments(raw string) []string {
+	objs := decodeJSONObjects(raw, "comments", "items", "data")
+	var out []string
+	for _, m := range objs {
+		if t := strAny(m["title"], m["content"], m["text"]); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// CreateRemoteTask creates a new task directly inside Dida365 for two-way sync.
+func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.Task, error) {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return task, errors.New("未配置滴答清单 MCP 端点")
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	inp := map[string]any{
+		"title":    task.Title,
+		"priority": task.Priority,
+	}
+	if strings.TrimSpace(task.Description) != "" {
+		inp["content"] = task.Description
+	}
+	if strings.TrimSpace(task.SourceProjectID) != "" {
+		inp["projectId"] = task.SourceProjectID
+	}
+	if iso := toDidaISO(task.DueAt); iso != "" {
+		inp["dueDate"] = iso
+	}
+	raw, err := client.CallTool(ctx, "create_task", map[string]any{
+		"task":            inp,
+		"client_timezone": "Asia/Shanghai",
+	})
+	if err != nil {
+		return task, fmt.Errorf("双向同步创建滴答任务失败: %w", err)
+	}
+	objs := decodeJSONObjects(raw, "task", "data")
+	if len(objs) > 0 {
+		if id := strAny(objs[0]["id"]); id != "" {
+			task.ExternalID = id
+		}
+		if pid := strAny(objs[0]["projectId"]); pid != "" {
+			task.SourceProjectID = pid
+		}
+	}
+	if task.ExternalID != "" {
+		task.Source = domain.SourceDida
+		task.SourceLabel = "滴答 · " + fallbackStr(task.SourceProject, "收集箱")
+		task.SourceURL = fmt.Sprintf("https://dida365.com/webapp/#p/%s/tasks/%s", task.SourceProjectID, task.ExternalID)
+		task.SourceStatusID = "undone"
+		task.SourceStatus = "未完成"
+	}
+	return task, nil
+}
+
+// UpdateRemoteTask pushes title/description/startDate/dueDate/priority/tags/assignee/progress/status edits back to Dida365.
+func (d *DidaAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error {
+	if task.ExternalID == "" {
+		return nil
+	}
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return errors.New("未配置滴答清单 MCP 端点")
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	inp := map[string]any{
+		"id":       task.ExternalID,
+		"title":    task.Title,
+		"content":  task.Description,
+		"priority": task.Priority,
+	}
+	if task.SourceProjectID != "" {
+		inp["projectId"] = task.SourceProjectID
+	}
+	if iso := toDidaISO(task.StartAt); iso != "" {
+		inp["startDate"] = iso
+	}
+	if iso := toDidaISO(task.DueAt); iso != "" {
+		inp["dueDate"] = iso
+	}
+	if task.Tags != nil {
+		inp["tags"] = task.Tags
+	}
+	if task.Progress >= 0 && task.Progress <= 100 {
+		inp["progress"] = task.Progress
+	}
+	if strings.TrimSpace(task.SourceAssigneeID) != "" {
+		inp["assigneeUsername"] = strings.TrimSpace(task.SourceAssigneeID)
+	}
+	stKey := strings.ToLower(strings.TrimSpace(task.SourceStatusID))
+	if stKey == "" {
+		stKey = strings.ToLower(strings.TrimSpace(task.SourceStatus))
+	}
+	switch stKey {
+	case "completed", "已完成":
+		inp["status"] = 2
+	case "abandoned", "已放弃":
+		inp["status"] = -1
+	case "undone", "未完成":
+		inp["status"] = 0
+	}
+	_, err := client.CallTool(ctx, "update_task", map[string]any{
+		"task_id":         task.ExternalID,
+		"task":            inp,
+		"client_timezone": "Asia/Shanghai",
+	})
+	if err != nil {
+		return fmt.Errorf("双向同步更新滴答任务失败: %w", err)
+	}
+	return nil
+}
+
+// FetchComments retrieves full comment history for a Dida365 task.
+func (d *DidaAdapter) FetchComments(ctx context.Context, cfg domain.AppSettings, task domain.Task) ([]domain.TaskComment, error) {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" || task.SourceProjectID == "" || task.ExternalID == "" {
+		return nil, nil
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 12*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	raw, err := client.CallTool(ctx, "get_comment", map[string]any{
+		"project_id": task.SourceProjectID,
+		"task_id":    task.ExternalID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("获取滴答评论历史失败: %w", err)
+	}
+	objs := decodeJSONObjects(raw, "comments", "items", "data")
+	type stampedCmt struct {
+		c  domain.TaskComment
+		ts int64
+	}
+	stamped := make([]stampedCmt, 0, len(objs))
+	for i, m := range objs {
+		txt := strAny(m["title"], m["content"], m["text"])
+		if txt == "" {
+			continue
+		}
+		id := strAny(m["id"])
+		if id == "" {
+			id = fmt.Sprintf("dida_c_%d", i+1)
+		}
+		author := extractPersonName(m["userProfile"], m["author"], m["creator"], m["username"])
+		created := formatShortTimestamp(m["createdTime"], m["createdAt"])
+		isMine := author == "" || author == "我" || boolAny(m["isSelf"]) || (task.SourceAssignee != "" && author == task.SourceAssignee)
+		tsMs := parseTimestampMs(m["createdTime"], m["createdAt"])
+		stamped = append(stamped, stampedCmt{
+			c: domain.TaskComment{
+				ID:          id,
+				Author:      fallbackStr(author, "我"),
+				Content:     txt,
+				CreatedAt:   created,
+				CreatedAtMs: tsMs,
+				Source:      "dida365",
+				IsMine:      isMine,
+			},
+			ts: tsMs,
+		})
+	}
+	sort.SliceStable(stamped, func(i, j int) bool {
+		if stamped[i].ts != stamped[j].ts {
+			return stamped[i].ts > stamped[j].ts
+		}
+		return false
+	})
+	out := make([]domain.TaskComment, len(stamped))
+	for i, s := range stamped {
+		out[i] = s.c
+	}
+	return out, nil
+}
+
+// AddComment posts a plain-text comment directly to a Dida365 task.
+func (d *DidaAdapter) AddComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error) {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return domain.TaskComment{}, errors.New("未配置滴答清单 MCP 端点")
+	}
+	if task.SourceProjectID == "" || task.ExternalID == "" {
+		return domain.TaskComment{}, errors.New("缺少滴答清单 project_id 或 task_id")
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 12*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	clean := truncate(strings.TrimSpace(content), 1020)
+	raw, err := client.CallTool(ctx, "add_comment", map[string]any{
+		"project_id": task.SourceProjectID,
+		"task_id":    task.ExternalID,
+		"title":      clean,
+	})
+	if err != nil {
+		return domain.TaskComment{}, fmt.Errorf("添加滴答评论失败: %w", err)
+	}
+	cid := fmt.Sprintf("dida_c_%d", time.Now().UnixNano())
+	if objs := decodeJSONObjects(raw, "comment", "data", "result"); len(objs) > 0 {
+		if rid := strAny(objs[0]["id"], objs[0]["commentId"]); rid != "" {
+			cid = rid
+		}
+	}
+	return domain.TaskComment{
+		ID:        cid,
+		Author:    "我",
+		Content:   clean,
+		CreatedAt: time.Now().Local().Format("01-02 15:04"),
+		Source:    "dida365",
+		IsMine:    true,
+	}, nil
+}
+
+// DeleteComment removes a comment directly on Dida365 via delete_comment.
+func (d *DidaAdapter) DeleteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID string) (bool, string, error) {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" || task.SourceProjectID == "" || task.ExternalID == "" || strings.TrimSpace(commentID) == "" {
+		return false, "缺少滴答清单评论标识，仅已从本地移除", nil
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 12*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	if _, err := client.CallTool(ctx, "delete_comment", map[string]any{
+		"project_id": task.SourceProjectID,
+		"task_id":    task.ExternalID,
+		"id":         strings.TrimSpace(commentID),
+	}); err != nil {
+		return false, "", fmt.Errorf("删除滴答评论失败: %w", err)
+	}
+	return true, "", nil
+}
+
+// UpdateComment replaces a Dida365 comment (delete old + add new, since Dida MCP exposes add_comment & delete_comment).
+func (d *DidaAdapter) UpdateComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID, newContent string) (domain.TaskComment, bool, string, error) {
+	clean := truncate(strings.TrimSpace(newContent), 1020)
+	if clean == "" {
+		return domain.TaskComment{}, false, "", errors.New("评论内容不能为空")
+	}
+	if _, _, err := d.DeleteComment(ctx, cfg, task, commentID); err != nil {
+		return domain.TaskComment{}, false, "", fmt.Errorf("替换滴答旧评论失败: %w", err)
+	}
+	added, err := d.AddComment(ctx, cfg, task, clean)
+	if err != nil {
+		return domain.TaskComment{}, false, "", err
+	}
+	added.Edited = true
+	return added, true, "", nil
+}
+
+// FetchTaskMeta loads Dida365 comments, attachments, standard statuses, and shared-list members concurrently.
+func (d *DidaAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.TaskRemoteMeta, error) {
+	meta := domain.TaskRemoteMeta{
+		TaskID:           task.ID,
+		Source:           task.Source,
+		SupportsStartDue: true,
+		SupportsTags:     true,
+		SupportsProgress: true,
+		SupportsPriority: true,
+		SupportsStatus:   true,
+		Statuses: []domain.TaskStatusOption{
+			{ID: "undone", Name: "未完成"},
+			{ID: "completed", Name: "已完成", Final: true},
+			{ID: "abandoned", Name: "已放弃", Final: true},
+		},
+	}
+	ep := resolveDidaEndpoint(cfg)
+	var (
+		wg          sync.WaitGroup
+		mu          sync.Mutex
+		remoteMedia []domain.SourceMedia
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if comments, err := d.FetchComments(ctx, cfg, task); err == nil {
+			mu.Lock()
+			meta.Comments = comments
+			mu.Unlock()
+		} else {
+			mu.Lock()
+			meta.Notice = err.Error()
+			mu.Unlock()
+		}
+	}()
+	if ep != "" && task.ExternalID != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := NewMCPClient(ep, cfg.DidaToken, 10*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+			if rawT, err := client.CallTool(ctx, "get_task_by_id", map[string]any{"task_id": task.ExternalID}); err == nil {
+				if objs := decodeJSONObjects(rawT, "task", "data"); len(objs) > 0 {
+					m := objs[0]
+					pid := fallbackStr(strAny(m["projectId"]), task.SourceProjectID)
+					found := MergeSourceMedia(extractDidaAttachments(m["attachments"], pid, task.ExternalID), ExtractEmbeddedMedia(strAny(m["content"])+"\n"+strAny(m["desc"]), "dida365"))
+					mu.Lock()
+					remoteMedia = MergeSourceMedia(remoteMedia, found)
+					mu.Unlock()
+				}
+			}
+		}()
+		if task.SourceProjectID != "" && !strings.HasPrefix(strings.ToLower(task.SourceProjectID), "inbox") {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				client := NewMCPClient(ep, cfg.DidaToken, 8*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+				if raw, err := client.CallTool(ctx, "list_project_members", map[string]any{"project_id": task.SourceProjectID}); err == nil {
+					var members []domain.TaskMemberOption
+					for _, m := range decodeJSONObjects(raw, "members", "users", "items", "data") {
+						uname := strAny(m["username"], m["userName"], m["id"])
+						name := strAny(m["name"], m["displayName"], m["nickname"], uname)
+						if name != "" {
+							members = append(members, domain.TaskMemberOption{ID: uname, Name: name, Username: uname})
+						}
+					}
+					if len(members) > 0 {
+						mu.Lock()
+						meta.Members = members
+						meta.SupportsAssignee = true
+						mu.Unlock()
+					}
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	media := MergeSourceMedia(task.SourceMedia, ExtractEmbeddedMedia(task.Description, "dida365"))
+	meta.SourceMedia = MergeSourceMedia(media, remoteMedia)
+	return meta, nil
+}
+
+func extractDidaAttachments(v any, projectID, taskID string) []domain.SourceMedia {
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	var out []domain.SourceMedia
+	for i, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		attID := strAny(m["id"])
+		pathRef := strAny(m["path"], attID)
+		name := strAny(m["fileName"], m["name"], pathRef)
+		if name == "" {
+			name = fmt.Sprintf("dida-attachment-%d", i+1)
+		}
+		ft := strAny(m["fileType"], m["mimeType"])
+		if ft != "" && !strings.Contains(ft, "/") && !strings.Contains(name, ".") {
+			name = name + "." + strings.TrimPrefix(ft, ".")
+		}
+		rawURL := strAny(m["url"], m["downloadUrl"])
+		if rawURL == "" && projectID != "" && taskID != "" && pathRef != "" {
+			rawURL = fmt.Sprintf("https://api.dida365.com/api/v1/attachment/%s/%s/%s", projectID, taskID, pathRef)
+		}
+		kind := "file"
+		if IsImageMedia(name, ft) {
+			kind = "image"
+		}
+		out = append(out, domain.SourceMedia{
+			ID:        fallbackStr(attID, fmt.Sprintf("dida_att_%d", i+1)),
+			Name:      name,
+			Kind:      kind,
+			MimeType:  ft,
+			SizeBytes: int64(intAny(m["size"])),
+			Source:    "dida365",
+			RemoteID:  attID,
+			RemoteURL: rawURL,
+		})
+	}
+	return out
+}
+
+// CloseRemoteTask optionally appends a closing note and marks the Dida365 task completed.
+func (d *DidaAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) error {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return errors.New("未配置滴答清单 MCP 端点")
+	}
+	if task.SourceProjectID == "" || task.ExternalID == "" {
+		return errors.New("缺少滴答清单 project_id 或 task_id")
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	if strings.TrimSpace(note) != "" {
+		if _, err := client.CallTool(ctx, "add_comment", map[string]any{
+			"project_id": task.SourceProjectID,
+			"task_id":    task.ExternalID,
+			"title":      truncate(strings.TrimSpace(note), 1020),
+		}); err != nil {
+			return fmt.Errorf("关闭前追加滴答备注失败: %w", err)
+		}
+	}
+	if _, err := client.CallTool(ctx, "complete_task", map[string]any{
+		"project_id": task.SourceProjectID,
+		"task_id":    task.ExternalID,
+	}); err != nil {
+		return fmt.Errorf("关闭滴答任务失败: %w", err)
+	}
+	return nil
+}
+
+// Writeback appends the compliant 【完成】 comment first (preserving anchors & history) and then completes the Dida task (§4.7 / F3).
+func (d *DidaAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) (string, error) {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return "", errors.New("未配置滴答清单 MCP 端点")
+	}
+	if task.SourceProjectID == "" || task.ExternalID == "" {
+		return "", errors.New("缺少滴答清单 project_id 或 task_id")
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	formatted := FormatDidaCompletionNote(time.Now(), note)
+	if _, err := client.CallTool(ctx, "add_comment", map[string]any{
+		"project_id": task.SourceProjectID,
+		"task_id":    task.ExternalID,
+		"title":      truncate(formatted, 1000),
+	}); err != nil {
+		return "", fmt.Errorf("追加滴答完成备注失败: %w", err)
+	}
+	if _, err := client.CallTool(ctx, "complete_task", map[string]any{
+		"project_id": task.SourceProjectID,
+		"task_id":    task.ExternalID,
+	}); err != nil {
+		return "", fmt.Errorf("滴答任务置完成失败（备注已追加）: %w", err)
+	}
+	return "", nil
+}
+
+// =========================================================================
+// 2. Yunxiao Adapter (Rich Filters + Parallel Fetch + Two-Way Create/Update/Writeback)
+// =========================================================================
+type yxMemberCacheEntry struct {
+	members   []domain.TaskMemberOption
+	fetchedAt time.Time
+}
+
+type YunxiaoAdapter struct {
+	memberMu      sync.Mutex
+	memberCache   map[string]yxMemberCacheEntry
+	statusCache   []domain.TaskStatusOption
+	statusCacheAt time.Time
+	curUserID     string
+	curUserName   string
+	curUserAt     time.Time
+}
+
+func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings) (string, string) {
+	y.memberMu.Lock()
+	if y.curUserID != "" && time.Since(y.curUserAt) < 30*time.Minute {
+		id, name := y.curUserID, y.curUserName
+		y.memberMu.Unlock()
+		return id, name
+	}
+	y.memberMu.Unlock()
+
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
+	raw, err := client.CallTool(ctx, "yunxiao__get_current_user", map[string]any{})
+	if err != nil {
+		return "", ""
+	}
+	id := strings.TrimSpace(extractJSONField(raw, "id", "userId"))
+	name := strings.TrimSpace(extractJSONField(raw, "name", "displayName", "nickName"))
+	if id != "" || name != "" {
+		y.memberMu.Lock()
+		y.curUserID = id
+		y.curUserName = name
+		y.curUserAt = time.Now()
+		y.memberMu.Unlock()
+	}
+	return id, name
+}
+
+func (y *YunxiaoAdapter) ID() string   { return "yunxiao" }
+func (y *YunxiaoAdapter) Name() string { return "云效工作项" }
+
+func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (FetchResult, error) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
+
+	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
+	if orgID == "" {
+		orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
+		if err != nil {
+			return FetchResult{}, fmt.Errorf("云效组织识别失败: %w", err)
+		}
+		orgID = extractJSONField(orgRaw, "lastOrganization", "organizationId", "id")
+	}
+	if orgID == "" {
+		return FetchResult{}, errors.New("云效未返回 organizationId（可在设置 → 云效中手工填写）")
+	}
+
+	projRaw, err := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{
+		"organizationId": orgID,
+		"perPage":        30,
+	})
+	if err != nil {
+		return FetchResult{}, fmt.Errorf("获取云效项目列表失败: %w", err)
+	}
+	projects := parseYunxiaoProjects(projRaw)
+	if len(cfg.IncludedYXProjects) > 0 {
+		allow := toTrimmedSet(cfg.IncludedYXProjects)
+		var filtered []yxProject
+		for _, p := range projects {
+			if allow[p.ID] || allow[p.Name] {
+				filtered = append(filtered, p)
+			}
+		}
+		projects = filtered
+	}
+
+	cats := strings.Join(cfg.YunxiaoCategories, ",")
+	if strings.TrimSpace(cats) == "" {
+		cats = "Req,Task,Bug"
+	}
+	perPage := cfg.YunxiaoPerPage
+	if perPage < 1 || perPage > 200 {
+		perPage = 100
+	}
+	orderBy := cfg.YunxiaoOrderBy
+	if orderBy == "" {
+		orderBy = "gmtCreate"
+	}
+	_, _, startDay, endDay := computeDateWindow(cfg.YunxiaoTimeRange, cfg.YunxiaoStartDate, cfg.YunxiaoEndDate)
+	statusScope := cfg.YunxiaoStatusScope
+	if statusScope == "" {
+		statusScope = "open"
+	}
+
+	res := FetchResult{FetchedProjects: map[string]bool{}, Complete: true}
+	now := time.Now().UTC()
+	var rmu sync.Mutex
+	sem := make(chan struct{}, 5)
+	var wg sync.WaitGroup
+	for _, proj := range projects {
+		wg.Add(1)
+		go func(p yxProject) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			buildArgs := func(scopeMode string) map[string]any {
+				a := map[string]any{
+					"organizationId": orgID,
+					"spaceId":        p.ID,
+					"spaceType":      "Project",
+					"category":       cats,
+					"includeDetails": true,
+					"perPage":        perPage,
+					"orderBy":        orderBy,
+					"sort":           "desc",
+				}
+				switch scopeMode {
+				case "created_self":
+					a["creator"] = "self"
+				case "all":
+					// No user filter
+				default:
+					a["assignedTo"] = "self"
+				}
+				if startDay != "" {
+					a["updatedAfter"] = startDay
+				}
+				if endDay != "" {
+					// For historical presets (7d/14d/30d/90d), cap Yunxiao updatedBefore at today
+					yxEnd := endDay
+					if cfg.YunxiaoTimeRange != "custom" && cfg.YunxiaoTimeRange != "today" {
+						yxEnd = time.Now().Format("2006-01-02")
+					}
+					a["updatedBefore"] = yxEnd
+				}
+				if len(cfg.YunxiaoPriorities) > 0 {
+					a["priority"] = strings.Join(cfg.YunxiaoPriorities, ",")
+				}
+				if statusScope == "custom" && len(cfg.YunxiaoSelectedStatuses) == 0 && strings.TrimSpace(cfg.YunxiaoCustomStatus) != "" {
+					a["status"] = strings.TrimSpace(cfg.YunxiaoCustomStatus)
+				}
+				return a
+			}
+
+			var rawList []string
+			if cfg.YunxiaoScope == "both" {
+				r1, e1 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs("assigned_self"))
+				r2, e2 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs("created_self"))
+				if e1 != nil && e2 != nil {
+					rmu.Lock()
+					res.Complete = false
+					rmu.Unlock()
+					return
+				}
+				if e1 == nil {
+					rawList = append(rawList, r1)
+				}
+				if e2 == nil {
+					rawList = append(rawList, r2)
+				}
+			} else {
+				r1, e1 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs(cfg.YunxiaoScope))
+				if e1 != nil {
+					rmu.Lock()
+					res.Complete = false
+					rmu.Unlock()
+					return
+				}
+				rawList = append(rawList, r1)
+			}
+
+			seenLocal := map[string]bool{}
+			var localTasks []domain.Task
+			for _, rawItems := range rawList {
+				for _, wi := range parseYunxiaoWorkitems(rawItems) {
+					if seenLocal[wi.ID] {
+						continue
+					}
+					seenLocal[wi.ID] = true
+					isClosed := isYunxiaoClosedStatus(wi.StatusName)
+					if !matchesYunxiaoStatusFilter(statusScope, cfg.YunxiaoSelectedStatuses, cfg.YunxiaoCustomStatus, wi.StatusName, wi.StatusID) {
+						continue
+					}
+					synced := now
+					fields := []domain.TaskField{
+						{Key: "来源项目", Value: p.Name},
+						{Key: "来源状态", Value: wi.StatusName},
+					}
+					if wi.CategoryName != "" {
+						fields = append(fields, domain.TaskField{Key: "工作项类型", Value: wi.CategoryName})
+					}
+					if wi.Creator != "" {
+						fields = append(fields, domain.TaskField{Key: "提出人", Value: wi.Creator})
+					}
+					if wi.Assignee != "" {
+						fields = append(fields, domain.TaskField{Key: "处理人", Value: wi.Assignee})
+					}
+					if wi.SprintName != "" {
+						fields = append(fields, domain.TaskField{Key: "所属迭代", Value: wi.SprintName})
+					}
+					if wi.CreatedAt != "" {
+						fields = append(fields, domain.TaskField{Key: "提出时间", Value: wi.CreatedAt})
+					}
+					if wi.Description != "" {
+						fields = append(fields, domain.TaskField{Key: "描述", Value: truncate(wi.Description, 4000)})
+					}
+					codeLbl := wi.SerialNumber
+					if codeLbl == "" {
+						codeLbl = p.Name
+					}
+					srcChannel := p.Name
+					if wi.SprintName != "" {
+						srcChannel = p.Name + " · " + wi.SprintName
+					}
+					tStatus := domain.StatusInbox
+					var completedAt *time.Time
+					if isClosed {
+						tStatus = domain.StatusDone
+						c := synced
+						completedAt = &c
+					}
+					localTasks = append(localTasks, domain.Task{
+						Source:               domain.SourceYunxiao,
+						ExternalID:           wi.ID,
+						SourceOrgID:          orgID,
+						SourceProjectID:      p.ID,
+						SourceProject:        p.Name,
+						SourceLabel:          fmt.Sprintf("云效 · %s", codeLbl),
+						SourceURL:            fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", p.ID, wi.ID),
+						SourceStatus:         wi.StatusName,
+						SourceStatusID:       wi.StatusID,
+						SourceWorkItemTypeID: wi.WorkItemTypeID,
+						SourceRequester:      wi.Creator,
+						SourceChannel:        srcChannel,
+						SourceAssignee:       wi.Assignee,
+						SourceAssigneeID:     wi.AssigneeID,
+						SourceCreatedAt:      wi.CreatedAt,
+						SourceCategory:       wi.CategoryName,
+						Title:                wi.Subject,
+						Description:          wi.Description,
+						IsCodeTask:           true,
+						Fields:               fields,
+						SourceMedia:          wi.Media,
+						Status:               tStatus,
+						WritebackStatus:      domain.WritebackNone,
+						CompletedAt:          completedAt,
+						LastSyncedAt:         &synced,
+					})
+				}
+			}
+			rmu.Lock()
+			res.FetchedProjects[p.ID] = true
+			res.Tasks = append(res.Tasks, localTasks...)
+			rmu.Unlock()
+		}(proj)
+	}
+	wg.Wait()
+	return res, nil
+}
+
+// CreateRemoteTask creates a work item in Yunxiao for two-way sync.
+func (y *YunxiaoAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.Task, error) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
+
+	orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
+	if err != nil {
+		return task, fmt.Errorf("云效组织识别失败: %w", err)
+	}
+	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
+	if orgID == "" {
+		orgID = extractJSONField(orgRaw, "lastOrganization", "organizationId", "id")
+	}
+	userID := extractJSONField(orgRaw, "userId", "id")
+	if orgID == "" || userID == "" {
+		return task, errors.New("无法解析云效组织或当前用户 ID")
+	}
+
+	spaceID := strings.TrimSpace(task.SourceProjectID)
+	spaceName := task.SourceProject
+	if spaceID == "" {
+		projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 10})
+		if pErr == nil {
+			projs := parseYunxiaoProjects(projRaw)
+			if len(cfg.IncludedYXProjects) > 0 {
+				allow := toTrimmedSet(cfg.IncludedYXProjects)
+				for _, p := range projs {
+					if allow[p.ID] || allow[p.Name] {
+						spaceID, spaceName = p.ID, p.Name
+						break
+					}
+				}
+			}
+			if spaceID == "" && len(projs) > 0 {
+				spaceID, spaceName = projs[0].ID, projs[0].Name
+			}
+		}
+	}
+	if spaceID == "" {
+		return task, errors.New("未找到可写入的云效项目，请先在设置 → 云效指定项目")
+	}
+
+	// Discover first valid Task/Req workitemTypeId in project
+	wtID := ""
+	if wtRaw, wErr := client.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
+		"organizationId": orgID,
+		"projectId":      spaceID,
+		"category":       "Task",
+	}); wErr == nil {
+		if objs := decodeJSONObjects(wtRaw, "workitemTypes", "items", "data"); len(objs) > 0 {
+			wtID = strAny(objs[0]["id"])
+		}
+	}
+	if wtID == "" {
+		return task, errors.New("无法获取云效工作项类型 ID")
+	}
+
+	args := map[string]any{
+		"organizationId": orgID,
+		"spaceId":        spaceID,
+		"subject":        task.Title,
+		"workitemTypeId": wtID,
+		"assignedTo":     userID,
+		"formatType":     "MARKDOWN",
+	}
+	if strings.TrimSpace(task.Description) != "" {
+		args["description"] = task.Description
+	}
+	raw, err := client.CallTool(ctx, "yunxiao__create_work_item", args)
+	if err != nil {
+		return task, fmt.Errorf("双向同步创建云效工作项失败: %w", err)
+	}
+	objs := decodeJSONObjects(raw, "workitem", "data")
+	if len(objs) > 0 {
+		if id := strAny(objs[0]["id"]); id != "" {
+			task.ExternalID = id
+		}
+		if sn := strAny(objs[0]["serialNumber"]); sn != "" {
+			task.SourceLabel = "云效 · " + sn
+		}
+	}
+	if task.ExternalID != "" {
+		task.Source = domain.SourceYunxiao
+		task.SourceOrgID = orgID
+		task.SourceProjectID = spaceID
+		task.SourceProject = spaceName
+		if task.SourceLabel == "" {
+			task.SourceLabel = "云效 · " + fallbackStr(spaceName, "工作项")
+		}
+		task.SourceURL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", spaceID, task.ExternalID)
+		task.SourceStatus = "待处理"
+		task.IsCodeTask = true
+	}
+	return task, nil
+}
+
+// UpdateRemoteTask pushes subject/description/status/assignedTo edits back to Yunxiao for two-way sync.
+func (y *YunxiaoAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error {
+	if task.SourceOrgID == "" || task.ExternalID == "" {
+		return nil
+	}
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
+	fields := map[string]any{
+		"subject":     task.Title,
+		"description": task.Description,
+		"formatType":  "MARKDOWN",
+	}
+	if strings.TrimSpace(task.SourceStatusID) != "" {
+		fields["status"] = strings.TrimSpace(task.SourceStatusID)
+	}
+	if strings.TrimSpace(task.SourceAssigneeID) != "" {
+		fields["assignedTo"] = strings.TrimSpace(task.SourceAssigneeID)
+	}
+	_, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
+		"organizationId":       task.SourceOrgID,
+		"workItemId":           task.ExternalID,
+		"updateWorkItemFields": fields,
+	})
+	if err != nil {
+		return fmt.Errorf("双向同步更新云效工作项失败: %w", err)
+	}
+	return nil
+}
+
+// FetchComments retrieves comment history for a Yunxiao work item and marks comments authored by the current user.
+func (y *YunxiaoAdapter) FetchComments(ctx context.Context, cfg domain.AppSettings, task domain.Task) ([]domain.TaskComment, error) {
+	if task.SourceOrgID == "" || task.ExternalID == "" {
+		return nil, nil
+	}
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	curID, curName := y.currentUser(ctx, cfg)
+	raw, err := client.CallTool(ctx, "yunxiao__list_work_item_comments", map[string]any{
+		"organizationId": task.SourceOrgID,
+		"workItemId":     task.ExternalID,
+		"page":           1,
+		"perPage":        50,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("获取云效评论历史失败: %w", err)
+	}
+	objs := decodeJSONObjects(raw, "comments", "items", "data", "result")
+	type stampedCmt struct {
+		c  domain.TaskComment
+		ts int64
+	}
+	stamped := make([]stampedCmt, 0, len(objs))
+	for i, m := range objs {
+		content := cleanRichDescription(strAny(m["content"], m["body"], m["text"]))
+		if content == "" {
+			continue
+		}
+		id := strAny(m["id"])
+		if id == "" {
+			id = fmt.Sprintf("yx_c_%d", i+1)
+		}
+		author := extractPersonName(m["user"], m["creator"], m["author"], m["userName"])
+		authorID := extractObjectID(m["user"], m["creator"], m["author"])
+		created := formatShortTimestamp(m["createTime"], m["gmtCreate"], m["createdAt"])
+		parentID := strAny(m["parentId"])
+		isMine := (curID != "" && authorID != "" && authorID == curID) ||
+			(curName != "" && author != "" && strings.EqualFold(author, curName)) ||
+			(curID == "" && curName == "" && task.SourceAssignee != "" && author == task.SourceAssignee)
+		tsMs := parseTimestampMs(m["createTime"], m["gmtCreate"], m["createdAt"])
+		stamped = append(stamped, stampedCmt{
+			c: domain.TaskComment{
+				ID:          id,
+				Author:      author,
+				AuthorID:    authorID,
+				Content:     content,
+				CreatedAt:   created,
+				CreatedAtMs: tsMs,
+				Source:      "yunxiao",
+				IsMine:      isMine,
+				ReplyToID:   parentID,
+			},
+			ts: tsMs,
+		})
+	}
+	sort.SliceStable(stamped, func(i, j int) bool {
+		if stamped[i].ts != stamped[j].ts {
+			return stamped[i].ts > stamped[j].ts
+		}
+		return false
+	})
+	out := make([]domain.TaskComment, len(stamped))
+	for i, s := range stamped {
+		out[i] = s.c
+	}
+	return out, nil
+}
+
+// AddComment posts a Markdown comment directly to a Yunxiao work item.
+func (y *YunxiaoAdapter) AddComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error) {
+	if task.SourceOrgID == "" || task.ExternalID == "" {
+		return domain.TaskComment{}, errors.New("缺少云效 organizationId 或 workItemId")
+	}
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	curID, curName := y.currentUser(ctx, cfg)
+	clean := strings.TrimSpace(content)
+	raw, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
+		"organizationId": task.SourceOrgID,
+		"workItemId":     task.ExternalID,
+		"formatType":     "MARKDOWN",
+		"content":        clean,
+	})
+	if err != nil {
+		return domain.TaskComment{}, fmt.Errorf("添加云效评论失败: %w", err)
+	}
+	cid := fmt.Sprintf("yx_c_%d", time.Now().UnixNano())
+	if objs := decodeJSONObjects(raw, "comment", "data", "result"); len(objs) > 0 {
+		if rid := strAny(objs[0]["id"], objs[0]["commentId"]); rid != "" {
+			cid = rid
+		}
+	}
+	return domain.TaskComment{
+		ID:        cid,
+		Author:    fallbackStr(curName, "我"),
+		AuthorID:  curID,
+		Content:   clean,
+		CreatedAt: time.Now().Local().Format("01-02 15:04"),
+		Source:    "yunxiao",
+		IsMine:    true,
+	}, nil
+}
+
+// UpdateComment reports that Yunxiao PAT / MCP API currently does not expose in-place comment editing.
+// Returning an error prevents silent local-only drift or duplicate revision comments.
+func (y *YunxiaoAdapter) UpdateComment(_ context.Context, _ domain.AppSettings, _ domain.Task, _ string, _ string) (domain.TaskComment, bool, string, error) {
+	return domain.TaskComment{}, false, "", errors.New("云效个人令牌暂未开放原位修改历史评论接口，请点击「复制并去云效修改」在云效网页保存")
+}
+
+// DeleteComment reports that Yunxiao PAT / MCP API currently does not expose in-place comment deletion.
+func (y *YunxiaoAdapter) DeleteComment(_ context.Context, _ domain.AppSettings, _ domain.Task, _ string) (bool, string, error) {
+	return false, "", errors.New("云效个人令牌暂未开放删除历史评论接口，请前往云效网页删除")
+}
+
+// FetchTaskMeta loads Yunxiao comments, attachments, embedded screenshots, and workflow statuses concurrently.
+func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.TaskRemoteMeta, error) {
+	meta := domain.TaskRemoteMeta{
+		TaskID:           task.ID,
+		Source:           task.Source,
+		SupportsAssignee: true,
+		SupportsStatus:   true,
+	}
+	if task.SourceOrgID == "" || task.ExternalID == "" {
+		return meta, nil
+	}
+	ep := resolveYunxiaoEndpoint(cfg)
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		attMedia  []domain.SourceMedia
+		descMedia []domain.SourceMedia
+		wtID      = strings.TrimSpace(task.SourceWorkItemTypeID)
+		wfLoaded  bool
+	)
+
+	// 1. Comments (parallel)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if comments, err := y.FetchComments(ctx, cfg, task); err == nil {
+			mu.Lock()
+			meta.Comments = comments
+			mu.Unlock()
+		} else {
+			mu.Lock()
+			meta.Notice = err.Error()
+			mu.Unlock()
+		}
+	}()
+
+	// 2. Attachments list (parallel)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+		if rawAtt, err := client.CallTool(ctx, "yunxiao__list_workitem_attachments", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+		}); err == nil {
+			var found []domain.SourceMedia
+			for i, a := range decodeJSONObjects(rawAtt, "attachments", "items", "files", "data", "result") {
+				aid := strAny(a["id"], a["fileId"], a["attachmentId"])
+				name := strAny(a["fileName"], a["name"], a["originName"])
+				suffix := strings.TrimPrefix(strAny(a["fileSuffix"], a["suffix"]), ".")
+				if name != "" && suffix != "" && !strings.Contains(name, ".") {
+					name = name + "." + suffix
+				}
+				if name == "" {
+					name = fmt.Sprintf("yunxiao-file-%d", i+1)
+					if suffix != "" {
+						name += "." + suffix
+					}
+				}
+				u := strAny(a["url"], a["downloadUrl"], a["downloadURL"])
+				kind := "file"
+				if IsImageMedia(name, "") {
+					kind = "image"
+				}
+				found = append(found, domain.SourceMedia{
+					ID:        fallbackStr(aid, fmt.Sprintf("yx_att_%d", i+1)),
+					Name:      name,
+					Kind:      kind,
+					SizeBytes: int64(intAny(a["size"])),
+					Source:    "yunxiao",
+					RemoteID:  aid,
+					RemoteURL: u,
+				})
+			}
+			mu.Lock()
+			attMedia = found
+			mu.Unlock()
+		}
+	}()
+
+	// 3. Full workitem detail (inline images, workitemTypeId, and task-level members in parallel)
+	var restoredDesc string
+	var taskPeople []domain.TaskMemberOption
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+		if rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+		}); err == nil {
+			if objs := decodeJSONObjects(rawWI, "workitem", "data", "result"); len(objs) > 0 {
+				wiObj := objs[0]
+				foundWt := extractObjectID(wiObj["workitemType"], wiObj["workitemTypeId"], wiObj["workItemTypeId"])
+				var dm []domain.SourceMedia
+				var cleaned string
+				if rawDesc := strAny(wiObj["description"]); rawDesc != "" {
+					dm = ExtractEmbeddedMedia(rawDesc, "yunxiao")
+					cleaned = cleanRichDescription(rawDesc)
+				}
+				people := extractYunxiaoWorkitemMembers(wiObj)
+				mu.Lock()
+				if wtID == "" && foundWt != "" {
+					wtID = foundWt
+				}
+				descMedia = dm
+				if cleaned != "" {
+					restoredDesc = cleaned
+				}
+				taskPeople = people
+				mu.Unlock()
+			}
+		}
+	}()
+
+	// 4. Project member directory (10-min cached, fetched in parallel)
+	var projectMembers []domain.TaskMemberOption
+	if task.SourceProjectID != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pm := y.fetchProjectMembers(ctx, cfg, task.SourceOrgID, task.SourceProjectID)
+			if len(pm) > 0 {
+				mu.Lock()
+				projectMembers = pm
+				mu.Unlock()
+			}
+		}()
+	}
+
+	// 5. Workflow statuses (parallel when wtID is already known!)
+	fetchWF := func(workItemTypeID string) {
+		if workItemTypeID == "" || task.SourceProjectID == "" {
+			return
+		}
+		client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+		if rawWF, err := client.CallTool(ctx, "yunxiao__get_work_item_workflow", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"projectId":      task.SourceProjectID,
+			"workItemTypeId": workItemTypeID,
+		}); err == nil {
+			seenSt := map[string]bool{}
+			var sts []domain.TaskStatusOption
+			for _, obj := range decodeJSONObjects(rawWF, "statuses", "workflowStatuses", "nodes", "data", "result") {
+				sid := strAny(obj["id"], obj["statusId"], obj["identifier"])
+				sname := strAny(obj["name"], obj["displayName"])
+				if sid != "" && sname != "" && !seenSt[sid] {
+					seenSt[sid] = true
+					sl := strings.ToLower(sname)
+					isFinal := strings.Contains(sl, "完成") || strings.Contains(sl, "关闭") || strings.Contains(sl, "已解决") || strings.Contains(sl, "done") || strings.Contains(sl, "closed")
+					sts = append(sts, domain.TaskStatusOption{ID: sid, Name: sname, Final: isFinal})
+				}
+			}
+			mu.Lock()
+			meta.Statuses = sts
+			mu.Unlock()
+		}
+	}
+	if wtID != "" && task.SourceProjectID != "" {
+		wfLoaded = true
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			fetchWF(id)
+		}(wtID)
+	}
+
+	wg.Wait()
+	if !wfLoaded && wtID != "" && task.SourceProjectID != "" {
+		fetchWF(wtID)
+	}
+
+	// Normalize existing media (backfill RemoteID from fileIdentifier= URLs so duplicates collapse cleanly!)
+	inlineIDs := map[string]bool{}
+	for _, m := range descMedia {
+		if m.RemoteID != "" {
+			inlineIDs[m.RemoteID] = true
+		}
+	}
+	normExisting := make([]domain.SourceMedia, 0, len(task.SourceMedia))
+	for _, m := range task.SourceMedia {
+		if m.RemoteID == "" && m.RemoteURL != "" {
+			m.RemoteID = ExtractYunxiaoFileID(m.RemoteURL)
+		}
+		if IsYunxiaoAuthGateURL(m.RemoteURL) || (m.RemoteID != "" && inlineIDs[m.RemoteID]) {
+			m.Inline = true
+		}
+		normExisting = append(normExisting, m)
+	}
+	for i := range attMedia {
+		if attMedia[i].RemoteID != "" && inlineIDs[attMedia[i].RemoteID] {
+			attMedia[i].Inline = true
+		}
+	}
+	media := MergeSourceMedia(normExisting, descMedia)
+	media = MergeSourceMedia(media, attMedia)
+	for _, c := range meta.Comments {
+		if cm := ExtractEmbeddedMedia(c.Content, "yunxiao"); len(cm) > 0 {
+			media = MergeSourceMedia(media, cm)
+		}
+	}
+	meta.SourceMedia = media
+	if restoredDesc != "" {
+		meta.Description = restoredDesc
+	}
+
+	// Build prioritized, deduplicated member directory:
+	// 1. Current task participants (处理人 / 提出人 / 验证者 / 参与者 / 抄送 / 修改人)
+	// 2. Comment authors on this task
+	// 3. Project members harvested across recent project workitems
+	var allMembers []domain.TaskMemberOption
+	allMembers = append(allMembers, taskPeople...)
+	if task.SourceAssignee != "" || task.SourceAssigneeID != "" {
+		allMembers = append(allMembers, domain.TaskMemberOption{
+			ID:   fallbackStr(task.SourceAssigneeID, task.SourceAssignee),
+			Name: fallbackStr(task.SourceAssignee, task.SourceAssigneeID),
+			Role: "处理人",
+		})
+	}
+	if task.SourceRequester != "" {
+		allMembers = append(allMembers, domain.TaskMemberOption{
+			ID:   task.SourceRequester,
+			Name: task.SourceRequester,
+			Role: "提出人",
+		})
+	}
+	for _, c := range meta.Comments {
+		if n := strings.TrimSpace(c.Author); n != "" && n != "我" && n != "记录" {
+			allMembers = append(allMembers, domain.TaskMemberOption{ID: n, Name: n, Role: "评论参与"})
+		}
+	}
+	allMembers = append(allMembers, projectMembers...)
+	meta.Members = MergeMemberOptions(allMembers)
+	return meta, nil
+}
+
+// fetchProjectMembers harvests active members from recent project workitems and caches them for 10 minutes.
+func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.AppSettings, orgID, projectID string) []domain.TaskMemberOption {
+	if orgID == "" || projectID == "" {
+		return nil
+	}
+	cacheKey := orgID + ":" + projectID
+	y.memberMu.Lock()
+	if y.memberCache == nil {
+		y.memberCache = map[string]yxMemberCacheEntry{}
+	}
+	if entry, ok := y.memberCache[cacheKey]; ok && time.Since(entry.fetchedAt) < 10*time.Minute && len(entry.members) > 0 {
+		out := append([]domain.TaskMemberOption(nil), entry.members...)
+		y.memberMu.Unlock()
+		return out
+	}
+	y.memberMu.Unlock()
+
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	raw, err := client.CallTool(ctx, "yunxiao__search_workitems", map[string]any{
+		"organizationId": orgID,
+		"spaceId":        projectID,
+		"spaceType":      "Project",
+		"category":       "Bug,Req,Task",
+		"perPage":        50,
+		"orderBy":        "gmtModified",
+		"sort":           "desc",
+	})
+	if err != nil {
+		return nil
+	}
+	var harvested []domain.TaskMemberOption
+	for _, obj := range decodeJSONObjects(raw, "workitems", "items", "data", "result") {
+		for _, m := range extractYunxiaoWorkitemMembers(obj) {
+			m.Role = "本项目成员"
+			harvested = append(harvested, m)
+		}
+	}
+	merged := MergeMemberOptions(harvested)
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Name < merged[j].Name })
+	if len(merged) > 0 {
+		y.memberMu.Lock()
+		y.memberCache[cacheKey] = yxMemberCacheEntry{members: merged, fetchedAt: time.Now()}
+		y.memberMu.Unlock()
+	}
+	return merged
+}
+
+func extractYunxiaoWorkitemMembers(obj map[string]any) []domain.TaskMemberOption {
+	if obj == nil {
+		return nil
+	}
+	var out []domain.TaskMemberOption
+	addOne := func(raw any, role string) {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return
+		}
+		name := strings.TrimSpace(strAny(m["name"], m["displayName"], m["nickName"], m["username"]))
+		id := strings.TrimSpace(strAny(m["id"], m["identifier"], m["userId"], name))
+		if name == "" {
+			return
+		}
+		out = append(out, domain.TaskMemberOption{
+			ID:       id,
+			Name:     name,
+			Username: strings.TrimSpace(strAny(m["username"], m["nickName"])),
+			Role:     role,
+		})
+	}
+	addList := func(raw any, role string) {
+		arr, ok := raw.([]any)
+		if !ok {
+			return
+		}
+		for _, item := range arr {
+			addOne(item, role)
+		}
+	}
+	addOne(obj["assignedTo"], "处理人")
+	addOne(obj["creator"], "提出人")
+	addOne(obj["verifier"], "验证者")
+	addList(obj["participants"], "参与者")
+	addList(obj["trackers"], "抄送")
+	addOne(obj["modifier"], "最近修改")
+	return out
+}
+
+// MergeMemberOptions deduplicates members by ID and lowercase name while keeping priority order
+// and upgrading bare-name IDs with real remote user IDs when available.
+func MergeMemberOptions(lists ...[]domain.TaskMemberOption) []domain.TaskMemberOption {
+	var out []domain.TaskMemberOption
+	byName := map[string]int{}
+	byID := map[string]int{}
+	for _, list := range lists {
+		for _, m := range list {
+			name := strings.TrimSpace(m.Name)
+			if name == "" || name == "我" || name == "记录" {
+				continue
+			}
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				id = name
+			}
+			nk := strings.ToLower(name)
+			if idx, ok := byName[nk]; ok {
+				if (out[idx].ID == "" || out[idx].ID == out[idx].Name) && id != name {
+					out[idx].ID = id
+					byID[id] = idx
+				}
+				if out[idx].Username == "" && m.Username != "" {
+					out[idx].Username = m.Username
+				}
+				if out[idx].Role == "" && m.Role != "" {
+					out[idx].Role = m.Role
+				}
+				continue
+			}
+			if id != name {
+				if idx, ok := byID[id]; ok {
+					if out[idx].Role == "" && m.Role != "" {
+						out[idx].Role = m.Role
+					}
+					continue
+				}
+			}
+			idx := len(out)
+			out = append(out, domain.TaskMemberOption{
+				ID:       id,
+				Name:     name,
+				Username: strings.TrimSpace(m.Username),
+				Role:     strings.TrimSpace(m.Role),
+			})
+			byName[nk] = idx
+			if id != name {
+				byID[id] = idx
+			}
+		}
+	}
+	return out
+}
+
+// CloseRemoteTask posts an optional comment and transitions a Yunxiao work item to a closed/completed workflow status.
+func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) error {
+	if task.SourceOrgID == "" || task.ExternalID == "" {
+		return errors.New("缺少云效 organizationId 或 workItemId")
+	}
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
+	if strings.TrimSpace(note) != "" {
+		if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+			"formatType":     "MARKDOWN",
+			"content":        strings.TrimSpace(note),
+		}); err != nil {
+			return fmt.Errorf("关闭前发表云效评论失败: %w", err)
+		}
+	}
+	closeStatusID := "100011"
+	if meta, err := y.FetchTaskMeta(ctx, cfg, task); err == nil {
+		for _, st := range meta.Statuses {
+			if st.Final {
+				closeStatusID = st.ID
+				break
+			}
+		}
+	}
+	if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
+		"organizationId": task.SourceOrgID,
+		"workItemId":     task.ExternalID,
+		"updateWorkItemFields": map[string]any{
+			"status": closeStatusID,
+		},
+	}); err != nil {
+		return fmt.Errorf("云效工作项流转关闭失败: %w", err)
+	}
+	return nil
+}
+
+// Writeback posts a Yunxiao comment and attempts a workflow-safe status transition (§4.7 / F3).
+func (y *YunxiaoAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) (string, error) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	if task.SourceOrgID == "" || task.ExternalID == "" {
+		return "", errors.New("缺少云效 organizationId 或 workItemId")
+	}
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
+
+	if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
+		"organizationId": task.SourceOrgID,
+		"workItemId":     task.ExternalID,
+		"formatType":     "MARKDOWN",
+		"content":        note,
+	}); err != nil {
+		return "", fmt.Errorf("云效发表评论失败: %w", err)
+	}
+
+	if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
+		"organizationId": task.SourceOrgID,
+		"workItemId":     task.ExternalID,
+		"updateWorkItemFields": map[string]any{
+			"status": "100011",
+		},
+	}); err != nil {
+		return "已发表云效评论，但当前项目工作流不支持自动流转状态，请按需在云效手工流转。", nil
+	}
+	return "", nil
+}
+
+type yxProject struct{ ID, Name string }
+type yxWorkitem struct {
+	ID             string
+	SerialNumber   string
+	Subject        string
+	Description    string
+	StatusName     string
+	StatusID       string
+	WorkItemTypeID string
+	CategoryName   string
+	Creator        string
+	Assignee       string
+	AssigneeID     string
+	SprintName     string
+	CreatedAt      string
+	Media          []domain.SourceMedia
+}
+
+func parseYunxiaoProjects(raw string) []yxProject {
+	objs := decodeJSONObjects(raw, "projects", "items", "data", "result")
+	var out []yxProject
+	for _, m := range objs {
+		id := strAny(m["id"], m["identifier"])
+		name := strAny(m["name"], m["title"])
+		if id != "" && name != "" {
+			out = append(out, yxProject{ID: id, Name: name})
+		}
+	}
+	return out
+}
+
+func parseYunxiaoWorkitems(raw string) []yxWorkitem {
+	objs := decodeJSONObjects(raw, "workitems", "items", "data", "result")
+	var out []yxWorkitem
+	for _, m := range objs {
+		id := strAny(m["id"], m["identifier"])
+		subj := strAny(m["subject"], m["title"])
+		if id == "" || subj == "" {
+			continue
+		}
+		stName := strAny(m["statusName"])
+		stID := strAny(m["statusId"])
+		if stObj, ok := m["status"].(map[string]any); ok {
+			if stName == "" {
+				stName = strAny(stObj["name"], stObj["displayName"])
+			}
+			if stID == "" {
+				stID = strAny(stObj["id"], stObj["identifier"])
+			}
+		} else if stID == "" {
+			stID = strAny(m["status"])
+		}
+		wtID := extractObjectID(m["workitemType"], m["workitemTypeId"], m["workItemTypeId"])
+		catName := extractObjectName(m["workitemType"], m["categoryId"], m["category"])
+		switch strings.ToLower(catName) {
+		case "bug":
+			catName = "缺陷"
+		case "req", "requirement":
+			catName = "需求"
+		case "task":
+			catName = "任务"
+		}
+		creator := extractPersonName(m["creator"], m["creatorName"], m["author"])
+		assignee := extractPersonName(m["assignedTo"], m["assignee"], m["assignedToName"])
+		assigneeID := extractObjectID(m["assignedTo"], m["assignee"])
+		sprint := extractObjectName(m["sprint"], m["sprintName"])
+		created := formatShortTimestamp(m["gmtCreate"], m["createTime"], m["createdAt"])
+		rawDesc := strAny(m["description"])
+		media := ExtractEmbeddedMedia(rawDesc, "yunxiao")
+		out = append(out, yxWorkitem{
+			ID:             id,
+			SerialNumber:   strAny(m["serialNumber"]),
+			Subject:        subj,
+			Description:    cleanRichDescription(rawDesc),
+			StatusName:     stName,
+			StatusID:       stID,
+			WorkItemTypeID: wtID,
+			CategoryName:   catName,
+			Creator:        creator,
+			Assignee:       assignee,
+			AssigneeID:     assigneeID,
+			SprintName:     sprint,
+			CreatedAt:      created,
+			Media:          media,
+		})
+	}
+	return out
+}
+
+var (
+	htmlBlockBreakRe = regexp.MustCompile(`(?i)</?(?:p|div|br|li|tr|h[1-6]|article|section)[^>]*>`)
+	htmlTagRe        = regexp.MustCompile(`<[^>]+>`)
+	multiSpaceRe     = regexp.MustCompile(`[ \t]{2,}`)
+	multiNewlineRe   = regexp.MustCompile(`\n{3,}`)
+)
+
+// cleanRichDescription unwraps Yunxiao {"htmlValue":"..."} / {"markdown":"..."} JSON payloads
+// and converts embedded HTML into clean, readable plain text.
+func cleanRichDescription(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(s), &obj) == nil {
+			for _, k := range []string{"markdown", "text", "plainText", "htmlValue", "value", "content"} {
+				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+					s = v
+					break
+				}
+			}
+		}
+	}
+	if strings.Contains(s, "<") && strings.Contains(s, ">") {
+		// Preserve inline <img src="..." alt="..."> as Markdown ![alt](src) in its exact original position in the text!
+		s = htmlImgTagRe.ReplaceAllStringFunc(s, func(tag string) string {
+			srcM := htmlAttrSrcRe.FindStringSubmatch(tag)
+			if len(srcM) < 2 || strings.TrimSpace(srcM[1]) == "" {
+				return ""
+			}
+			srcURL := strings.TrimSpace(srcM[1])
+			alt := "图片"
+			if altM := htmlAttrAltRe.FindStringSubmatch(tag); len(altM) > 1 && strings.TrimSpace(altM[1]) != "" {
+				alt = strings.TrimSpace(altM[1])
+			}
+			return "\n![" + alt + "](" + srcURL + ")\n"
+		})
+		s = htmlBlockBreakRe.ReplaceAllString(s, "\n")
+		s = htmlTagRe.ReplaceAllString(s, "")
+		s = html.UnescapeString(s)
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	var clean []string
+	for _, ln := range lines {
+		ln = strings.TrimSpace(multiSpaceRe.ReplaceAllString(ln, " "))
+		if ln != "" {
+			clean = append(clean, ln)
+		}
+	}
+	return multiNewlineRe.ReplaceAllString(strings.Join(clean, "\n"), "\n\n")
+}
+
+func extractJSONField(raw string, keys ...string) string {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v := strAny(obj[k]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func strAny(vals ...any) string {
+	for _, v := range vals {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func intAny(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	}
+	return 0
+}
+
+func boolAny(v any) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return false
+}
+
+func strSliceAny(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, e := range arr {
+		if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+func toTrimmedSet(items []string) map[string]bool {
+	m := map[string]bool{}
+	for _, it := range items {
+		if s := strings.TrimSpace(it); s != "" {
+			m[s] = true
+		}
+	}
+	return m
+}
+
+func fallbackStr(v, def string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return def
+}
+
+func toDidaISO(due string) string {
+	s := strings.TrimSpace(due)
+	if s == "" {
+		return ""
+	}
+	if t, ok := parseSourceTime(s); ok {
+		return t.Local().Format("2006-01-02T15:04:05-0700")
+	}
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t.Local().Format("2006-01-02T15:04:05-0700")
+		}
+	}
+	return ""
+}
+
+func parseSourceTime(iso string) (time.Time, bool) {
+	iso = strings.TrimSpace(iso)
+	if iso == "" {
+		return time.Time{}, false
+	}
+	// Note: Go's timezone offset reference is -0700 (NOT +0800 — literal +0800 parses as UTC and adds +8h on .Local()!)
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.000-0700",
+		"2006-01-02T15:04:05-0700",
+		"2006-01-02T15:04:05.000Z0700",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if layout == "2006-01-02" || layout == "2006-01-02 15:04:05" {
+			if t, err := time.ParseInLocation(layout, iso, time.Local); err == nil {
+				return t, true
+			}
+			continue
+		}
+		if t, err := time.Parse(layout, iso); err == nil {
+			return t.Local(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func didaTaskMatchesWindow(rawStart, rawDue, startISO, endISO string) bool {
+	var winStart, winEnd time.Time
+	var hasWinStart, hasWinEnd bool
+	if startISO != "" {
+		winStart, hasWinStart = parseSourceTime(startISO)
+	}
+	if endISO != "" {
+		winEnd, hasWinEnd = parseSourceTime(endISO)
+	}
+	if !hasWinStart && !hasWinEnd {
+		return true
+	}
+	tStart, okStart := parseSourceTime(rawStart)
+	tDue, okDue := parseSourceTime(rawDue)
+	if !okStart && !okDue {
+		return false
+	}
+	// Treat single-date tasks as a point interval [t, t]; multi-day tasks as [tStart, tDue].
+	itemStart := tStart
+	itemEnd := tDue
+	if !okStart {
+		itemStart = tDue
+	}
+	if !okDue {
+		itemEnd = tStart
+	}
+	if itemEnd.Before(itemStart) {
+		itemEnd = itemStart
+	}
+	if hasWinStart && itemEnd.Before(winStart) {
+		return false
+	}
+	if hasWinEnd && itemStart.After(winEnd) {
+		return false
+	}
+	return true
+}
+
+func isYunxiaoClosedStatus(statusName string) bool {
+	sl := strings.ToLower(strings.TrimSpace(statusName))
+	if sl == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"已完成", "已关闭", "已修复", "已解决", "开发完成", "研发完成",
+		"无需修复", "暂不修复", "重复缺陷", "无法重现", "已拒绝", "已取消",
+		"done", "closed", "fixed", "resolved", "development completed",
+		"won't fix", "wontfix", "duplicate", "unable to reproduce", "rejected", "cancelled", "canceled",
+	} {
+		if strings.Contains(sl, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesYunxiaoStatusFilter(scope string, selected []string, customIDs, statusName, statusID string) bool {
+	if len(selected) > 0 {
+		sn := strings.ToLower(strings.TrimSpace(statusName))
+		sid := strings.ToLower(strings.TrimSpace(statusID))
+		for _, want := range selected {
+			w := strings.ToLower(strings.TrimSpace(want))
+			if w == "" {
+				continue
+			}
+			if (sn != "" && sn == w) || (sid != "" && sid == w) {
+				return true
+			}
+		}
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "all":
+		return true
+	case "custom":
+		if strings.TrimSpace(customIDs) == "" {
+			return true
+		}
+		sn := strings.ToLower(strings.TrimSpace(statusName))
+		sid := strings.ToLower(strings.TrimSpace(statusID))
+		for _, part := range strings.Split(customIDs, ",") {
+			w := strings.ToLower(strings.TrimSpace(part))
+			if w != "" && ((sn != "" && sn == w) || (sid != "" && sid == w)) {
+				return true
+			}
+		}
+		return false
+	default: // "open"
+		return !isYunxiaoClosedStatus(statusName)
+	}
+}
+
+func defaultYunxiaoStatuses() []domain.TaskStatusOption {
+	return []domain.TaskStatusOption{
+		{ID: "28", Name: "待确认", Category: "缺陷"},
+		{ID: "100005", Name: "待处理", Category: "需求/任务"},
+		{ID: "32", Name: "已确认", Category: "需求"},
+		{ID: "bdbafdec6b4827e6e558b760ca", Name: "待排期", Category: "需求"},
+		{ID: "156603", Name: "设计中", Category: "需求"},
+		{ID: "882cf49efccb7eb3bf209cab1e", Name: "待开发", Category: "需求"},
+		{ID: "100010", Name: "处理中", Category: "缺陷/任务"},
+		{ID: "142838", Name: "开发中", Category: "需求"},
+		{ID: "30", Name: "再次打开", Category: "缺陷"},
+		{ID: "100012", Name: "测试中", Category: "需求"},
+		{ID: "ea400319a0d45a52ffe53d47a6", Name: "待验收", Category: "需求"},
+		{ID: "29", Name: "已修复", Category: "缺陷", Final: true},
+		{ID: "100011", Name: "开发完成", Category: "需求", Final: true},
+		{ID: "100014", Name: "已完成", Category: "通用", Final: true},
+		{ID: "141230", Name: "已取消", Category: "需求/任务", Final: true},
+		{ID: "31", Name: "暂不修复", Category: "缺陷", Final: true},
+		{ID: "c54528171a62883a109da85d19", Name: "无需修复", Category: "缺陷", Final: true},
+		{ID: "626216", Name: "重复缺陷", Category: "缺陷", Final: true},
+		{ID: "a3b8a981c6846aaba83c05fb", Name: "无法重现", Category: "缺陷", Final: true},
+	}
+}
+
+// FetchWorkflowStatuses fetches and merges all real Yunxiao workflow statuses across Bug/Req/Task for Settings multi-select.
+func (y *YunxiaoAdapter) FetchWorkflowStatuses(ctx context.Context, cfg domain.AppSettings, force bool) []domain.TaskStatusOption {
+	y.memberMu.Lock()
+	if !force && len(y.statusCache) > 0 && time.Since(y.statusCacheAt) < 10*time.Minute {
+		out := append([]domain.TaskStatusOption(nil), y.statusCache...)
+		y.memberMu.Unlock()
+		return out
+	}
+	y.memberMu.Unlock()
+
+	ep := resolveYunxiaoEndpoint(cfg)
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
+	if orgID == "" {
+		if orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{}); err == nil {
+			orgID = extractJSONField(orgRaw, "lastOrganization", "organizationId", "id")
+		}
+	}
+	if orgID == "" {
+		return defaultYunxiaoStatuses()
+	}
+	projRaw, err := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 20})
+	if err != nil {
+		return defaultYunxiaoStatuses()
+	}
+	projs := parseYunxiaoProjects(projRaw)
+	if len(cfg.IncludedYXProjects) > 0 {
+		allow := toTrimmedSet(cfg.IncludedYXProjects)
+		var filt []yxProject
+		for _, p := range projs {
+			if allow[p.ID] || allow[p.Name] {
+				filt = append(filt, p)
+			}
+		}
+		if len(filt) > 0 {
+			projs = filt
+		}
+	}
+	if len(projs) == 0 {
+		return defaultYunxiaoStatuses()
+	}
+	projID := projs[0].ID
+	cats := []struct{ key, lbl string }{
+		{"Bug", "缺陷"},
+		{"Req", "需求"},
+		{"Task", "任务"},
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	collected := make([][]domain.TaskStatusOption, len(cats))
+	for i, c := range cats {
+		wg.Add(1)
+		go func(idx int, catKey, catLbl string) {
+			defer wg.Done()
+			cli := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+			wtRaw, wErr := cli.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
+				"organizationId": orgID,
+				"projectId":      projID,
+				"category":       catKey,
+			})
+			if wErr != nil {
+				return
+			}
+			objs := decodeJSONObjects(wtRaw, "workitemTypes", "items", "data")
+			if len(objs) == 0 {
+				return
+			}
+			wtID := ""
+			for _, o := range objs {
+				if boolAny(o["defaultType"]) {
+					wtID = strAny(o["id"])
+					break
+				}
+			}
+			if wtID == "" {
+				wtID = strAny(objs[0]["id"])
+			}
+			if wtID == "" {
+				return
+			}
+			wfRaw, wfErr := cli.CallTool(ctx, "yunxiao__get_work_item_workflow", map[string]any{
+				"organizationId": orgID,
+				"projectId":      projID,
+				"workItemTypeId": wtID,
+			})
+			if wfErr != nil {
+				return
+			}
+			var list []domain.TaskStatusOption
+			for _, st := range decodeJSONObjects(wfRaw, "statuses", "workflowStatuses", "nodes", "data", "result") {
+				sid := strAny(st["id"], st["statusId"], st["identifier"])
+				sname := strAny(st["name"], st["displayName"])
+				if sname == "" {
+					continue
+				}
+				list = append(list, domain.TaskStatusOption{
+					ID:       sid,
+					Name:     sname,
+					Category: catLbl,
+					Final:    isYunxiaoClosedStatus(sname),
+				})
+			}
+			mu.Lock()
+			collected[idx] = list
+			mu.Unlock()
+		}(i, c.key, c.lbl)
+	}
+	wg.Wait()
+
+	var openList, finalList []domain.TaskStatusOption
+	byName := map[string]int{}
+	allMerged := []domain.TaskStatusOption{}
+	for _, batch := range collected {
+		for _, st := range batch {
+			k := strings.ToLower(strings.TrimSpace(st.Name))
+			if idx, ok := byName[k]; ok {
+				if st.Category != "" && !strings.Contains(allMerged[idx].Category, st.Category) {
+					allMerged[idx].Category = allMerged[idx].Category + "/" + st.Category
+				}
+				continue
+			}
+			byName[k] = len(allMerged)
+			allMerged = append(allMerged, st)
+		}
+	}
+	if len(allMerged) == 0 {
+		return defaultYunxiaoStatuses()
+	}
+	for _, st := range allMerged {
+		if st.Final {
+			finalList = append(finalList, st)
+		} else {
+			openList = append(openList, st)
+		}
+	}
+	result := append(openList, finalList...)
+	y.memberMu.Lock()
+	y.statusCache = result
+	y.statusCacheAt = time.Now()
+	y.memberMu.Unlock()
+	return result
+}
+
+func formatShortDue(iso string) string {
+	if iso == "" {
+		return ""
+	}
+	if lt, ok := parseSourceTime(iso); ok {
+		now := time.Now()
+		if lt.Year() == now.Year() && lt.YearDay() == now.YearDay() {
+			if lt.Hour() == 0 && lt.Minute() == 0 {
+				return "今日"
+			}
+			return "今日 " + lt.Format("15:04")
+		}
+		if lt.Hour() == 0 && lt.Minute() == 0 {
+			return lt.Format("01-02")
+		}
+		return lt.Format("01-02 15:04")
+	}
+	if len(iso) >= 10 {
+		return iso[:10]
+	}
+	return iso
+}
+
+func didaKindLabel(kind string) string {
+	switch strings.ToUpper(strings.TrimSpace(kind)) {
+	case "CHECKLIST":
+		return "清单"
+	case "NOTE":
+		return "笔记"
+	default:
+		return "待办"
+	}
+}
+
+func extractPersonName(vals ...any) string {
+	for _, v := range vals {
+		switch x := v.(type) {
+		case string:
+			s := strings.TrimSpace(x)
+			if s != "" {
+				return s
+			}
+		case map[string]any:
+			if name := strAny(x["name"], x["displayName"], x["nickName"], x["nickname"], x["realName"], x["username"], x["userName"], x["id"]); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func extractObjectName(vals ...any) string {
+	for _, v := range vals {
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				return s
+			}
+		case map[string]any:
+			if name := strAny(x["name"], x["displayName"], x["title"]); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func extractObjectID(vals ...any) string {
+	for _, v := range vals {
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				return s
+			}
+		case map[string]any:
+			if id := strAny(x["id"], x["identifier"], x["userId"], x["username"]); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func formatShortTimestamp(vals ...any) string {
+	for _, v := range vals {
+		switch x := v.(type) {
+		case float64:
+			if x > 1e12 {
+				return time.UnixMilli(int64(x)).Local().Format("01-02 15:04")
+			}
+			if x > 1e9 {
+				return time.Unix(int64(x), 0).Local().Format("01-02 15:04")
+			}
+		case int64:
+			if x > 1e12 {
+				return time.UnixMilli(x).Local().Format("01-02 15:04")
+			}
+			if x > 1e9 {
+				return time.Unix(x, 0).Local().Format("01-02 15:04")
+			}
+		case int:
+			if int64(x) > 1e12 {
+				return time.UnixMilli(int64(x)).Local().Format("01-02 15:04")
+			}
+			if int64(x) > 1e9 {
+				return time.Unix(int64(x), 0).Local().Format("01-02 15:04")
+			}
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+					if n > 1e12 {
+						return time.UnixMilli(n).Local().Format("01-02 15:04")
+					}
+					if n > 1e9 {
+						return time.Unix(n, 0).Local().Format("01-02 15:04")
+					}
+				}
+				return formatShortDue(s)
+			}
+		}
+	}
+	return ""
+}
+
+func parseTimestampMs(vals ...any) int64 {
+	for _, v := range vals {
+		switch x := v.(type) {
+		case float64:
+			if x > 1e12 {
+				return int64(x)
+			}
+			if x > 1e9 {
+				return int64(x) * 1000
+			}
+		case int64:
+			if x > 1e12 {
+				return x
+			}
+			if x > 1e9 {
+				return x * 1000
+			}
+		case int:
+			if int64(x) > 1e12 {
+				return int64(x)
+			}
+			if int64(x) > 1e9 {
+				return int64(x) * 1000
+			}
+		case string:
+			s := strings.TrimSpace(x)
+			if s == "" {
+				continue
+			}
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+				if n > 1e12 {
+					return n
+				}
+				if n > 1e9 {
+					return n * 1000
+				}
+			}
+			if t, ok := parseSourceTime(s); ok {
+				return t.UnixMilli()
+			}
+			if len(s) == 11 && s[2] == '-' && s[5] == ' ' && s[8] == ':' {
+				now := time.Now()
+				if t, err := time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%d-%s", now.Year(), s), time.Local); err == nil {
+					if t.After(now.Add(24 * time.Hour)) {
+						t = t.AddDate(-1, 0, 0)
+					}
+					return t.UnixMilli()
+				}
+			}
+		}
+	}
+	return 0
+}

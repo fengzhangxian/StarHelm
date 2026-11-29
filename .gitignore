@@ -1,0 +1,26 @@
+# Build outputs & installers
+dist/
+*.exe
+*.dmg
+*.app/
+*.icns
+*.syso
+checksums.txt
+
+# Local runtime data & databases
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.log
+StarHelm.portable
+.portable
+
+# Secrets & local IDE files
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

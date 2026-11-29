@@ -1,0 +1,629 @@
+package updater
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"starhelm/internal/buildinfo"
+	"starhelm/internal/sysutil"
+)
+
+const maxAssetBytes = 256 << 20 // 256 MiB safety cap
+
+// CheckResult holds the parsed GitHub Release metadata and matched installer/portable asset for this host.
+type CheckResult struct {
+	CurrentVersion string `json:"currentVersion"`
+	LatestVersion  string `json:"latestVersion"`
+	HasUpdate      bool   `json:"hasUpdate"`
+	ReleaseName    string `json:"releaseName"`
+	ReleaseNotes   string `json:"releaseNotes"`
+	PublishedAt    string `json:"publishedAt"`
+	ReleaseURL     string `json:"releaseUrl"`
+	AssetName      string `json:"assetName,omitempty"`
+	AssetURL       string `json:"assetUrl,omitempty"`
+	AssetSize      int64  `json:"assetSize,omitempty"`
+	ChecksumURL    string `json:"checksumUrl,omitempty"`
+	InstallKind    string `json:"installKind"` // windows_setup | windows_portable | macos_dmg | macos_portable | browser_only
+	Mode           string `json:"mode"`
+}
+
+// ProgressEvent reports download/verification/install progress to the UI.
+type ProgressEvent struct {
+	Stage      string `json:"stage"` // downloading | verifying | extracting | installing | done | error
+	Percent    int    `json:"percent"`
+	Downloaded int64  `json:"downloaded"`
+	Total      int64  `json:"total"`
+	Message    string `json:"message"`
+}
+
+// ApplyResult indicates how the host UI should proceed after starting the update.
+type ApplyResult struct {
+	Started  bool   `json:"started"`
+	NeedExit bool   `json:"needExit"`
+	Message  string `json:"message"`
+	FilePath string `json:"filePath,omitempty"`
+}
+
+type ghRelease struct {
+	TagName     string    `json:"tag_name"`
+	Name        string    `json:"name"`
+	Body        string    `json:"body"`
+	HTMLURL     string    `json:"html_url"`
+	PublishedAt string    `json:"published_at"`
+	Draft       bool      `json:"draft"`
+	Prerelease  bool      `json:"prerelease"`
+	Assets      []ghAsset `json:"assets"`
+}
+
+type ghAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
+}
+
+// Updater checks GitHub Releases and downloads/applies verified updates for Windows and macOS.
+type Updater struct {
+	apiBaseURL string
+	repo       string
+	currentVer string
+	goos       string
+	goarch     string
+	portable   bool
+	httpClient *http.Client
+	inFlight   atomic.Bool
+}
+
+// New creates an Updater bound to the running StarHelm binary's buildinfo.
+func New() *Updater {
+	info := buildinfo.Current("")
+	return &Updater{
+		apiBaseURL: "https://api.github.com",
+		repo:       info.Repo,
+		currentVer: info.Version,
+		goos:       info.GOOS,
+		goarch:     info.GOARCH,
+		portable:   info.Portable,
+		httpClient: &http.Client{Timeout: 25 * time.Second},
+	}
+}
+
+// Check queries the latest GitHub Release and determines if a newer version is available.
+func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
+	mode := "installed"
+	if u.portable {
+		mode = "portable"
+	}
+	res := CheckResult{
+		CurrentVersion: normalizeVer(u.currentVer),
+		Mode:           mode,
+		InstallKind:    "browser_only",
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(u.apiBaseURL, "/"), u.repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return res, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "StarHelm/"+res.CurrentVersion)
+
+	resp, err := u.httpClient.Do(req)
+	if err != nil {
+		return res, fmt.Errorf("无法连接 GitHub 检查更新: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		// Repository has no published release yet; treat gracefully as up-to-date.
+		res.LatestVersion = res.CurrentVersion
+		res.ReleaseURL = "https://github.com/" + u.repo + "/releases"
+		return res, nil
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return res, errors.New("GitHub API 请求频率受限，请稍后再试或点击前往 Releases 页面查看")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return res, fmt.Errorf("GitHub 更新服务返回状态码 %d", resp.StatusCode)
+	}
+
+	var rel ghRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+		return res, fmt.Errorf("解析 GitHub Release 响应失败: %w", err)
+	}
+
+	latest := normalizeVer(rel.TagName)
+	if latest == "" {
+		latest = res.CurrentVersion
+	}
+	res.LatestVersion = latest
+	res.HasUpdate = CompareVersions(latest, res.CurrentVersion) > 0
+	res.ReleaseName = strings.TrimSpace(rel.Name)
+	if res.ReleaseName == "" {
+		res.ReleaseName = rel.TagName
+	}
+	res.ReleaseNotes = strings.TrimSpace(rel.Body)
+	res.PublishedAt = strings.TrimSpace(rel.PublishedAt)
+	res.ReleaseURL = strings.TrimSpace(rel.HTMLURL)
+	if res.ReleaseURL == "" {
+		res.ReleaseURL = "https://github.com/" + u.repo + "/releases"
+	}
+
+	asset, kind, csumURL := selectAsset(rel.Assets, u.goos, u.goarch, u.portable)
+	res.InstallKind = kind
+	res.ChecksumURL = csumURL
+	if asset != nil {
+		res.AssetName = asset.Name
+		res.AssetURL = asset.BrowserDownloadURL
+		res.AssetSize = asset.Size
+	}
+	return res, nil
+}
+
+// DownloadAndInstall downloads the matched update asset, verifies its SHA-256 if checksums.txt exists,
+// and launches the appropriate platform updater (Windows setup / Windows portable swap / macOS DMG or ZIP).
+func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(ProgressEvent)) (ApplyResult, error) {
+	if !u.inFlight.CompareAndSwap(false, true) {
+		return ApplyResult{}, errors.New("已有更新任务正在进行中")
+	}
+	defer u.inFlight.Store(false)
+
+	emit := func(ev ProgressEvent) {
+		if onProgress != nil {
+			onProgress(ev)
+		}
+	}
+
+	chk, err := u.Check(ctx)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if !chk.HasUpdate {
+		return ApplyResult{Message: "当前已是最新版本 v" + chk.CurrentVersion}, nil
+	}
+	if chk.AssetURL == "" || chk.InstallKind == "browser_only" {
+		return ApplyResult{}, errors.New("最新 Release 中未找到适配当前系统架构的安装包，请前往 GitHub Releases 手动下载")
+	}
+	if err := u.validateDownloadURL(chk.AssetURL); err != nil {
+		return ApplyResult{}, err
+	}
+
+	dlDir := filepath.Join(os.TempDir(), "starhelm-updates", "v"+chk.LatestVersion)
+	if err := os.MkdirAll(dlDir, 0o755); err != nil {
+		return ApplyResult{}, err
+	}
+	safeName := filepath.Base(chk.AssetName)
+	if safeName == "" || safeName == "." || safeName == string(filepath.Separator) {
+		return ApplyResult{}, errors.New("非法更新文件名")
+	}
+	dstPath := filepath.Join(dlDir, safeName)
+
+	emit(ProgressEvent{Stage: "downloading", Percent: 0, Total: chk.AssetSize, Message: "正在下载 " + safeName})
+	gotHash, err := u.downloadFile(ctx, chk.AssetURL, dstPath, chk.AssetSize, emit)
+	if err != nil {
+		emit(ProgressEvent{Stage: "error", Message: err.Error()})
+		return ApplyResult{}, err
+	}
+
+	// Verify SHA-256 against checksums.txt if published in the release
+	if chk.ChecksumURL != "" && u.validateDownloadURL(chk.ChecksumURL) == nil {
+		emit(ProgressEvent{Stage: "verifying", Percent: 100, Message: "正在校验安装包 SHA-256 完整性..."})
+		expectedHash, sumErr := u.fetchExpectedChecksum(ctx, chk.ChecksumURL, safeName)
+		if sumErr != nil {
+			emit(ProgressEvent{Stage: "error", Message: sumErr.Error()})
+			return ApplyResult{}, sumErr
+		}
+		if expectedHash != "" && !strings.EqualFold(expectedHash, gotHash) {
+			_ = os.Remove(dstPath)
+			err := fmt.Errorf("安装包 SHA-256 校验不匹配（预期 %s，实际 %s），已取消安装", expectedHash[:12], gotHash[:12])
+			emit(ProgressEvent{Stage: "error", Message: err.Error()})
+			return ApplyResult{}, err
+		}
+	}
+
+	emit(ProgressEvent{Stage: "installing", Percent: 100, Message: "正在启动更新安装..."})
+	res, err := u.applyDownloadedFile(dstPath, chk.InstallKind)
+	if err != nil {
+		emit(ProgressEvent{Stage: "error", Message: err.Error()})
+		return ApplyResult{}, err
+	}
+	emit(ProgressEvent{Stage: "done", Percent: 100, Message: res.Message})
+	return res, nil
+}
+
+func (u *Updater) validateDownloadURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("无效下载地址: %w", err)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	// Allow local test servers when apiBaseURL is overridden to loopback in unit tests.
+	if (host == "127.0.0.1" || host == "localhost") && strings.HasPrefix(u.apiBaseURL, "http://127.0.0.1") {
+		return nil
+	}
+	if parsed.Scheme != "https" {
+		return errors.New("安全限制：仅允许 HTTPS 更新下载地址")
+	}
+	if host == "github.com" || strings.HasSuffix(host, ".github.com") ||
+		host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com") {
+		return nil
+	}
+	return fmt.Errorf("安全限制：拒绝非 GitHub 来源下载地址 (%s)", host)
+}
+
+func (u *Updater) downloadFile(ctx context.Context, rawURL, dstPath string, expectedSize int64, emit func(ProgressEvent)) (string, error) {
+	dlClient := &http.Client{Timeout: 10 * time.Minute}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "StarHelm/"+normalizeVer(u.currentVer))
+
+	resp, err := dlClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("下载更新失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("下载更新返回状态码 %d", resp.StatusCode)
+	}
+	total := resp.ContentLength
+	if total <= 0 {
+		total = expectedSize
+	}
+
+	tmpPath := dstPath + ".part"
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	var downloaded int64
+	buf := make([]byte, 32*1024)
+	lastEmit := time.Now()
+
+	for {
+		n, rErr := resp.Body.Read(buf)
+		if n > 0 {
+			downloaded += int64(n)
+			if downloaded > maxAssetBytes {
+				_ = f.Close()
+				_ = os.Remove(tmpPath)
+				return "", errors.New("更新文件超过 256MB 安全上限")
+			}
+			if _, wErr := f.Write(buf[:n]); wErr != nil {
+				_ = f.Close()
+				_ = os.Remove(tmpPath)
+				return "", wErr
+			}
+			_, _ = h.Write(buf[:n])
+			if time.Since(lastEmit) >= 150*time.Millisecond {
+				pct := 0
+				if total > 0 {
+					pct = int((downloaded * 100) / total)
+					if pct > 99 {
+						pct = 99
+					}
+				}
+				emit(ProgressEvent{
+					Stage:      "downloading",
+					Percent:    pct,
+					Downloaded: downloaded,
+					Total:      total,
+					Message:    fmt.Sprintf("已下载 %.1f / %.1f MB", float64(downloaded)/1048576, float64(maxInt64(total, downloaded))/1048576),
+				})
+				lastEmit = time.Now()
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("下载中断: %w", rErr)
+		}
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (u *Updater) fetchExpectedChecksum(ctx context.Context, csumURL, targetName string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, csumURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "StarHelm/"+normalizeVer(u.currentVer))
+	resp, err := u.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("获取校验文件 checksums.txt 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return "", err
+	}
+	return parseChecksumLine(string(body), targetName), nil
+}
+
+func parseChecksumLine(content, targetName string) string {
+	want := strings.ToLower(strings.TrimSpace(targetName))
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.TrimSpace(fields[0])
+		name := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
+		name = filepath.Base(name)
+		if strings.ToLower(name) == want && len(hash) == 64 {
+			return hash
+		}
+	}
+	return ""
+}
+
+func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult, error) {
+	switch installKind {
+	case "windows_setup":
+		cmd := exec.Command(dstPath, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS")
+		if err := cmd.Start(); err != nil {
+			return ApplyResult{}, fmt.Errorf("无法启动安装程序: %w", err)
+		}
+		return ApplyResult{
+			Started:  true,
+			NeedExit: true,
+			FilePath: dstPath,
+			Message:  "已启动新版安装程序，星舵即将退出并自动完成升级",
+		}, nil
+
+	case "windows_portable":
+		exePath, err := os.Executable()
+		if err != nil {
+			return ApplyResult{}, err
+		}
+		exePath = filepath.Clean(exePath)
+		newExePath := exePath + ".new"
+		if err := extractSingleExeFromZip(dstPath, newExePath); err != nil {
+			return ApplyResult{}, err
+		}
+		if err := launchWindowsPortableSwap(os.Getpid(), exePath, newExePath); err != nil {
+			_ = os.Remove(newExePath)
+			return ApplyResult{}, err
+		}
+		return ApplyResult{
+			Started:  true,
+			NeedExit: true,
+			FilePath: dstPath,
+			Message:  "新版便携程序已就绪，星舵将自动重启完成覆盖升级",
+		}, nil
+
+	case "macos_dmg", "macos_portable":
+		if runtime.GOOS == "darwin" {
+			cmd := exec.Command("open", dstPath)
+			if err := cmd.Start(); err != nil {
+				return ApplyResult{}, fmt.Errorf("无法打开更新包: %w", err)
+			}
+		}
+		return ApplyResult{
+			Started:  true,
+			NeedExit: false,
+			FilePath: dstPath,
+			Message:  "已下载并打开新版安装包，请拖入 Applications 完成替换",
+		}, nil
+
+	default:
+		return ApplyResult{}, errors.New("当前平台不支持自动安装，请手动下载")
+	}
+}
+
+func extractSingleExeFromZip(zipPath, outExePath string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("解压便携更新包失败: %w", err)
+	}
+	defer zr.Close()
+
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if strings.EqualFold(filepath.Base(f.Name), "StarHelm.exe") {
+			rc, err := f.Open()
+			if err != nil {
+				return err
+			}
+			defer rc.Close()
+			out, err := os.OpenFile(outExePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+			if err != nil {
+				return err
+			}
+			_, cpErr := io.Copy(out, io.LimitReader(rc, maxAssetBytes))
+			clErr := out.Close()
+			if cpErr != nil {
+				_ = os.Remove(outExePath)
+				return cpErr
+			}
+			return clErr
+		}
+	}
+	return errors.New("便携更新包中未找到 StarHelm.exe")
+}
+
+func launchWindowsPortableSwap(pid int, exePath, newExePath string) error {
+	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("starhelm-swap-%d.cmd", pid))
+	oldExePath := exePath + ".old"
+	script := fmt.Sprintf(`@echo off
+setlocal
+:waitloop
+tasklist /FI "PID eq %d" 2>nul | find "%d" >nul
+if not errorlevel 1 (
+  ping -n 2 127.0.0.1 >nul
+  goto waitloop
+)
+if exist "%s" del /f /q "%s" >nul 2>&1
+move /y "%s" "%s" >nul 2>&1
+move /y "%s" "%s" >nul 2>&1
+start "" "%s"
+del /f /q "%%~f0" >nul 2>&1
+`, pid, pid, oldExePath, oldExePath, exePath, oldExePath, newExePath, exePath, exePath)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		return err
+	}
+	cmd := exec.Command("cmd.exe", "/C", scriptPath)
+	sysutil.HideCmdWindowNoConsole(cmd)
+	return cmd.Start()
+}
+
+func selectAsset(assets []ghAsset, goos, goarch string, portable bool) (*ghAsset, string, string) {
+	var csumURL string
+	for _, a := range assets {
+		low := strings.ToLower(a.Name)
+		if low == "checksums.txt" || low == "sha256sums.txt" {
+			csumURL = a.BrowserDownloadURL
+		}
+	}
+
+	find := func(pred func(low string) bool) *ghAsset {
+		for i := range assets {
+			if pred(strings.ToLower(assets[i].Name)) {
+				return &assets[i]
+			}
+		}
+		return nil
+	}
+
+	arch := strings.ToLower(goarch)
+	switch goos {
+	case "windows":
+		isSetup := func(l string) bool {
+			return strings.Contains(l, "windows") && strings.Contains(l, arch) && strings.HasSuffix(l, ".exe") && strings.Contains(l, "setup")
+		}
+		isPortable := func(l string) bool {
+			return strings.Contains(l, "windows") && strings.Contains(l, arch) && strings.HasSuffix(l, ".zip")
+		}
+		if portable {
+			if a := find(isPortable); a != nil {
+				return a, "windows_portable", csumURL
+			}
+			if a := find(isSetup); a != nil {
+				return a, "windows_setup", csumURL
+			}
+		} else {
+			if a := find(isSetup); a != nil {
+				return a, "windows_setup", csumURL
+			}
+			if a := find(isPortable); a != nil {
+				return a, "windows_portable", csumURL
+			}
+		}
+	case "darwin":
+		isDMG := func(l string) bool {
+			return (strings.Contains(l, "darwin") || strings.Contains(l, "macos")) && (strings.Contains(l, arch) || strings.Contains(l, "universal")) && strings.HasSuffix(l, ".dmg")
+		}
+		isZip := func(l string) bool {
+			return (strings.Contains(l, "darwin") || strings.Contains(l, "macos")) && (strings.Contains(l, arch) || strings.Contains(l, "universal")) && strings.HasSuffix(l, ".zip")
+		}
+		if portable {
+			if a := find(isZip); a != nil {
+				return a, "macos_portable", csumURL
+			}
+			if a := find(isDMG); a != nil {
+				return a, "macos_dmg", csumURL
+			}
+		} else {
+			if a := find(isDMG); a != nil {
+				return a, "macos_dmg", csumURL
+			}
+			if a := find(isZip); a != nil {
+				return a, "macos_portable", csumURL
+			}
+		}
+	}
+	return nil, "browser_only", csumURL
+}
+
+func normalizeVer(v string) string {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(s, "v")
+	s = strings.TrimPrefix(s, "V")
+	return s
+}
+
+// CompareVersions compares two semver strings (returns 1 if a > b, -1 if a < b, 0 if equal).
+func CompareVersions(a, b string) int {
+	pa, preA := splitSemver(a)
+	pb, preB := splitSemver(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] > pb[i] {
+			return 1
+		}
+		if pa[i] < pb[i] {
+			return -1
+		}
+	}
+	if preA == "" && preB != "" {
+		return 1
+	}
+	if preA != "" && preB == "" {
+		return -1
+	}
+	if preA > preB {
+		return 1
+	}
+	if preA < preB {
+		return -1
+	}
+	return 0
+}
+
+func splitSemver(v string) ([3]int, string) {
+	s := normalizeVer(v)
+	var pre string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		pre = s[idx+1:]
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	var nums [3]int
+	for i := 0; i < 3 && i < len(parts); i++ {
+		n, _ := strconv.Atoi(parts[i])
+		nums[i] = n
+	}
+	return nums, pre
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}

@@ -1,0 +1,66 @@
+//go:build !windows
+
+package desktop
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+func startSoundWorker() {
+	soundWorkerOn.Do(func() {
+		go func() {
+			cacheDir := filepath.Join(os.TempDir(), "starhelm-sounds")
+			_ = os.MkdirAll(cacheDir, 0o700)
+			for req := range soundQueue {
+				if runtime.GOOS == "darwin" {
+					if req.preset == "system" {
+						_ = exec.Command("afplay", "/System/Library/Sounds/Glass.aiff").Run()
+						continue
+					}
+					wav := getCachedPresetWAV(req.preset, req.volume)
+					if len(wav) == 0 {
+						continue
+					}
+					fp := filepath.Join(cacheDir, fmt.Sprintf("%s_%d.wav", req.preset, req.volume))
+					if _, err := os.Stat(fp); err != nil {
+						_ = os.WriteFile(fp, wav, 0o600)
+					}
+					_ = exec.Command("afplay", fp).Run()
+				}
+			}
+		}()
+	})
+}
+
+// PlaySoundPreset plays a synthesized StarHelm notification sound on macOS via afplay.
+func PlaySoundPreset(preset string, volume int) {
+	p := strings.ToLower(strings.TrimSpace(preset))
+	if p == "" {
+		p = "chime"
+	}
+	if p == "none" || volume <= 0 {
+		return
+	}
+	if volume > 100 {
+		volume = 100
+	}
+	startSoundWorker()
+	req := soundPlayReq{preset: p, volume: volume}
+	select {
+	case soundQueue <- req:
+	default:
+		select {
+		case <-soundQueue:
+		default:
+		}
+		select {
+		case soundQueue <- req:
+		default:
+		}
+	}
+}

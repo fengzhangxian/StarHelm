@@ -1,0 +1,113 @@
+name: Release StarHelm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag) -or -not $tag.StartsWith('v')) { $tag = 'v0.1.0' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows portable & installer (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/build-windows.ps1 -Version "${{ steps.ver.outputs.version }}" -Arch "${{ matrix.arch }}"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: starhelm-windows-${{ matrix.arch }}
+          path: |
+            dist/StarHelm-v*-windows-${{ matrix.arch }}-portable.zip
+            dist/StarHelm-v*-windows-${{ matrix.arch }}-setup.exe
+
+  build-macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ -z "$TAG" || "$TAG" != v* ]]; then TAG="v0.1.0"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS DMG & portable (${{ matrix.arch }})
+        run: |
+          chmod +x scripts/build-macos.sh
+          bash scripts/build-macos.sh "${{ steps.ver.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: starhelm-darwin-${{ matrix.arch }}
+          path: |
+            dist/StarHelm-v*-darwin-${{ matrix.arch }}.dmg
+            dist/StarHelm-v*-darwin-${{ matrix.arch }}-portable.zip
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum StarHelm-* > checksums.txt
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: StarHelm ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*

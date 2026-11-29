@@ -1,0 +1,407 @@
+package scheduler
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"starhelm/internal/agents"
+	"starhelm/internal/domain"
+	"starhelm/internal/probe"
+	"starhelm/internal/sources"
+	"starhelm/internal/store"
+)
+
+type mockSession struct {
+	mu         sync.Mutex
+	spec       agents.RunSpec
+	sid        string
+	detachable bool
+	aborted    bool
+	detached   bool
+	inputs     []string
+	emit       func(agents.AgentEvent)
+}
+
+func (m *mockSession) SendInput(_ context.Context, text string) error {
+	m.mu.Lock()
+	m.inputs = append(m.inputs, text)
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockSession) Abort() error  { m.mu.Lock(); m.aborted = true; m.mu.Unlock(); return nil }
+func (m *mockSession) Detach() error { m.mu.Lock(); m.detached = true; m.mu.Unlock(); return nil }
+func (m *mockSession) SessionID() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sid
+}
+func (m *mockSession) Detachable() bool { return m.detachable }
+
+type mockRunner struct {
+	id         domain.StationID
+	mu         sync.Mutex
+	sessions   map[string]*mockSession
+	lastPrompt string
+}
+
+func (r *mockRunner) StationID() domain.StationID { return r.id }
+func (r *mockRunner) Start(_ context.Context, spec agents.RunSpec, emit func(agents.AgentEvent)) (agents.SessionHandle, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sessions == nil {
+		r.sessions = map[string]*mockSession{}
+	}
+	r.lastPrompt = spec.Prompt
+	ms := &mockSession{spec: spec, sid: "sess-" + spec.TaskID, detachable: true, emit: emit}
+	r.sessions[spec.TaskID] = ms
+	emit(agents.AgentEvent{Kind: agents.EventSessionID, SessionID: ms.sid})
+	return ms, nil
+}
+
+type mockNotifier struct {
+	mu     sync.Mutex
+	notifs []string
+	sounds []string
+	trayR  int
+	trayA  int
+}
+
+func (n *mockNotifier) Notify(title, body string, _ bool) {
+	n.mu.Lock()
+	n.notifs = append(n.notifs, title+": "+body)
+	n.mu.Unlock()
+}
+func (n *mockNotifier) UpdateTray(r, nm, rv int) {
+	n.mu.Lock()
+	n.trayR = r
+	n.trayA = nm + rv
+	n.mu.Unlock()
+}
+func (n *mockNotifier) PlaySound(preset string, _ int) {
+	n.mu.Lock()
+	n.sounds = append(n.sounds, preset)
+	n.mu.Unlock()
+}
+
+func TestSchedulerConcurrencyQueueCheckpointsAttachmentsAndReview(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	reg := agents.NewRegistry()
+	claudeMock := &mockRunner{id: domain.StationClaude}
+	reg.Register(claudeMock)
+
+	notif := &mockNotifier{}
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, notif, nil)
+	// Inject ready Claude station probe
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{{ID: domain.StationClaude, Name: "Claude Code", Ready: true, SupportsDetach: true}}
+	sched.mu.Unlock()
+
+	// Seed 6 inbox tasks
+	for i := 1; i <= 6; i++ {
+		_ = st.SaveTask(ctx, domain.Task{
+			ID:     "t" + string(rune('0'+i)),
+			Source: domain.SourceLocal, ExternalID: "e" + string(rune('0'+i)),
+			Title: "任务 " + string(rune('0'+i)), Status: domain.StatusInbox,
+		})
+	}
+
+	// Dispatch 6 non-code tasks -> 4 running, 2 queued (B3)
+	for i := 1; i <= 6; i++ {
+		id := "t" + string(rune('0'+i))
+		if _, err := sched.Dispatch(ctx, domain.DispatchRequest{
+			TaskIDs: []string{id}, StationID: domain.StationClaude, IsCodeTask: false, PermissionMode: domain.PermEditable, ExtraNotes: "补充测试说明",
+		}); err != nil {
+			t.Fatalf("Dispatch %s: %v", id, err)
+		}
+	}
+
+	snap, _ := sched.Snapshot(ctx)
+	if snap.UsedSlots != 4 {
+		t.Fatalf("expected 4 used slots, got %d", snap.UsedSlots)
+	}
+	t5, _ := st.GetTask(ctx, "t5")
+	t6, _ := st.GetTask(ctx, "t6")
+	if t5.Status != domain.StatusQueued || t6.Status != domain.StatusQueued {
+		t.Fatalf("expected t5,t6 queued, got %s %s", t5.Status, t6.Status)
+	}
+
+	// Duplicate dispatch guard (§4.3)
+	if _, err := sched.Dispatch(ctx, domain.DispatchRequest{TaskIDs: []string{"t1"}, StationID: domain.StationClaude}); err == nil {
+		t.Fatalf("expected duplicate dispatch rejection for running t1")
+	}
+
+	// Withdraw t6 back to inbox (B3)
+	if err := sched.WithdrawQueued(ctx, "t6"); err != nil {
+		t.Fatalf("WithdrawQueued: %v", err)
+	}
+	t6, _ = st.GetTask(ctx, "t6")
+	if t6.Status != domain.StatusInbox {
+		t.Fatalf("expected t6 back in inbox, got %s", t6.Status)
+	}
+
+	// Attachment 50MB isolation & immediate delivery to running task (E1)
+	tmpFile := filepath.Join(t.TempDir(), "log.txt")
+	_ = os.WriteFile(tmpFile, []byte("504 gateway timeout"), 0o644)
+	att, err := sched.AttachFile(ctx, "t1", tmpFile)
+	if err != nil || !att.Delivered {
+		t.Fatalf("AttachFile running task failed: %+v err=%v", att, err)
+	}
+	if !strings.Contains(att.StoredPath, "attachments") {
+		t.Fatalf("attachment not isolated: %s", att.StoredPath)
+	}
+
+	// Trigger checkpoint -> needs_me -> reply -> running (D1/D2)
+	claudeMock.sessions["t1"].emit(agents.AgentEvent{
+		Kind: agents.EventCheckpoint,
+		Checkpoint: &domain.Checkpoint{ID: "cp1", TaskID: "t1", RunID: "run", Kind: "high_risk", Prompt: "确认 git push?", HighRisk: true},
+	})
+	t1, _ := st.GetTask(ctx, "t1")
+	if t1.Status != domain.StatusNeedsMe {
+		t.Fatalf("expected t1 needs_me, got %s", t1.Status)
+	}
+	if err := sched.ReplyCheckpoint(ctx, "t1", "拒绝推送，仅保留本地提交"); err != nil {
+		t.Fatalf("ReplyCheckpoint: %v", err)
+	}
+	t1, _ = st.GetTask(ctx, "t1")
+	if t1.Status != domain.StatusRunning {
+		t.Fatalf("expected t1 back to running, got %s", t1.Status)
+	}
+
+	// Completion moves t1 to review & releases slot -> t5 auto-promotes to running! (B3/F1)
+	claudeMock.sessions["t1"].emit(agents.AgentEvent{Kind: agents.EventCompleted, Summary: "修改完成并通过单测"})
+	t1, _ = st.GetTask(ctx, "t1")
+	t5, _ = st.GetTask(ctx, "t5")
+	if t1.Status != domain.StatusReview || t5.Status != domain.StatusRunning {
+		t.Fatalf("expected t1=review and t5=running, got t1=%s t5=%s", t1.Status, t5.Status)
+	}
+
+	// DND overnight check (22:00-08:00) (D4)
+	cfg := domain.DefaultSettings()
+	cfg.DNDEnabled = true
+	if !IsInDND(cfg, time.Date(2026, 11, 28, 23, 30, 0, 0, time.Local)) {
+		t.Fatalf("expected 23:30 to be inside 22:00-08:00 DND")
+	}
+	if IsInDND(cfg, time.Date(2026, 11, 28, 14, 0, 0, 0, time.Local)) {
+		t.Fatalf("expected 14:00 to be outside 22:00-08:00 DND")
+	}
+
+	// Quit plan check (H2)
+	plan := sched.BuildQuitPlan(ctx)
+	if plan.ActiveCount != 4 || len(plan.DetachableTasks) != 4 {
+		t.Fatalf("expected 4 detachable tasks in quit plan, got %+v", plan)
+	}
+}
+
+func TestSchedulerStallAutoPauseRecoveryAndBatchMerge(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	reg := agents.NewRegistry()
+	claudeMock := &mockRunner{id: domain.StationClaude}
+	reg.Register(claudeMock)
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.StallThreshold = 10 * time.Minute
+	sched.NeedsMeTimeout = 30 * time.Minute
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{{ID: domain.StationClaude, Name: "Claude Code", Ready: true, SupportsDetach: true}}
+	sched.mu.Unlock()
+
+	// Seed 2 inbox tasks with a pre-staged text attachment on m1, then batch-merge them into 1 slot
+	_ = st.SaveTask(ctx, domain.Task{ID: "m1", Source: domain.SourceLocal, ExternalID: "m1", Title: "合并任务1", Status: domain.StatusInbox})
+	_ = st.SaveTask(ctx, domain.Task{ID: "m2", Source: domain.SourceLocal, ExternalID: "m2", Title: "合并任务2", Status: domain.StatusInbox})
+	if _, err := sched.AttachText(ctx, "m1", "ctx.txt", "extra context"); err != nil {
+		t.Fatalf("AttachText: %v", err)
+	}
+	batch, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs: []string{"m1", "m2"}, StationID: domain.StationClaude, Strategy: "merge", IsCodeTask: false, ExtraNotes: "一次性处理完",
+	})
+	if err != nil {
+		t.Fatalf("batch merge dispatch: %v", err)
+	}
+	if len(batch.Subtasks) != 2 || batch.Status != domain.StatusRunning {
+		t.Fatalf("expected running batch with 2 subtasks, got %+v", batch)
+	}
+	if len(batch.Attachments) != 1 {
+		t.Fatalf("expected subtask attachment to carry over to merged batch, got %d", len(batch.Attachments))
+	}
+
+	// Simulate 11-minute silence -> stall flag flips true (C2)
+	old := time.Now().UTC().Add(-11 * time.Minute)
+	batch.LastOutputAt = &old
+	_ = st.SaveTask(ctx, *batch)
+	sched.watchdogTick(ctx, time.Now().UTC())
+	reloaded, _ := st.GetTask(ctx, batch.ID)
+	if !reloaded.Stalled {
+		t.Fatalf("expected batch task to be marked Stalled after 11m silence")
+	}
+
+	// Trigger checkpoint and simulate 31-minute wait -> auto-pause releases slot (D4)
+	claudeMock.sessions[batch.ID].emit(agents.AgentEvent{
+		Kind: agents.EventCheckpoint,
+		Checkpoint: &domain.Checkpoint{ID: "cp-timeout", TaskID: batch.ID, RunID: reloaded.ActiveRunID, Kind: "question", Prompt: "选择方案 A 或 B？"},
+	})
+	reloaded, _ = st.GetTask(ctx, batch.ID)
+	oldNeeds := time.Now().UTC().Add(-31 * time.Minute)
+	reloaded.NeedsMeSince = &oldNeeds
+	_ = st.SaveTask(ctx, *reloaded)
+	sched.watchdogTick(ctx, time.Now().UTC())
+	reloaded, _ = st.GetTask(ctx, batch.ID)
+	if reloaded.Status != domain.StatusPaused {
+		t.Fatalf("expected auto-pause after 31m needs_me, got %s", reloaded.Status)
+	}
+
+	// Reply to paused task -> re-queues & immediately resumes (D2/D4)
+	if err := sched.ReplyCheckpoint(ctx, batch.ID, "选方案 A"); err != nil {
+		t.Fatalf("ReplyCheckpoint on paused: %v", err)
+	}
+	reloaded, _ = st.GetTask(ctx, batch.ID)
+	if reloaded.Status != domain.StatusRunning {
+		t.Fatalf("expected paused task to resume running after reply, got %s", reloaded.Status)
+	}
+
+	// Restart recovery: detachable stays running (and SendSteer reconnects via --resume); non-detachable marks failed (G1)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "non-det", Source: domain.SourceLocal, ExternalID: "nd1", Title: "不可脱离任务",
+		Status: domain.StatusRunning, Detachable: false, SessionID: "",
+	})
+	sched2 := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched2.mu.Lock()
+	sched2.stations = []domain.StationProbe{{ID: domain.StationClaude, Name: "Claude Code", Ready: true, SupportsDetach: true}}
+	sched2.mu.Unlock()
+	sched2.recoverOnStartup(ctx)
+
+	nd, _ := st.GetTask(ctx, "non-det")
+	det, _ := st.GetTask(ctx, batch.ID)
+	if nd.Status != domain.StatusFailed {
+		t.Fatalf("expected non-detachable task to be failed after restart, got %s", nd.Status)
+	}
+	if det.Status != domain.StatusPaused {
+		t.Fatalf("expected detachable task to be recovered as paused (ready for one-click --resume), got %s", det.Status)
+	}
+	if err := sched2.ReplyCheckpoint(ctx, batch.ID, "重启后继续"); err != nil {
+		t.Fatalf("ReplyCheckpoint reconnect failed: %v", err)
+	}
+	if _, ok := sched2.sessions[batch.ID]; !ok {
+		t.Fatalf("expected ReplyCheckpoint to reconnect recovered detachable session via --resume")
+	}
+}
+
+func TestOrcaAndT3BidirectionalDesktopSyncAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	orcaMock := &mockRunner{id: domain.StationOrca}
+	t3Mock := &mockRunner{id: domain.StationT3Code}
+	reg := agents.NewRegistry()
+	reg.Register(orcaMock)
+	reg.Register(t3Mock)
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{
+		{ID: domain.StationOrca, Name: "Orca", Ready: true, SupportsDetach: true, EffectivePath: "orca.exe"},
+		{ID: domain.StationT3Code, Name: "T3 Code", Ready: true, SupportsDetach: true, EffectivePath: "t3.cmd"},
+	}
+	sched.mu.Unlock()
+
+	t1, _ := sched.CreateTask(ctx, "local", "Orca 双向同步测试", "检查桌面端卡点自动清除", "", "", 3, false)
+	t2, _ := sched.CreateTask(ctx, "local", "T3 双向同步与退回测试", "检查退回增量提示词", "", "", 3, false)
+
+	if _, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs: []string{t1.ID}, StationID: domain.StationOrca, Strategy: "single",
+	}); err != nil {
+		t.Fatalf("dispatch orca: %v", err)
+	}
+	if _, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs: []string{t2.ID}, StationID: domain.StationT3Code, Strategy: "single",
+	}); err != nil {
+		t.Fatalf("dispatch t3: %v", err)
+	}
+
+	// 1. Bidirectional checkpoint sync: Orca emits checkpoint -> user answers in Orca Desktop -> EventCheckpointCleared -> EventCompleted MUST succeed!
+	s1 := orcaMock.sessions[t1.ID]
+	s1.emit(agents.AgentEvent{Kind: agents.EventSessionID, SessionID: "term_orca_1"})
+	s1.emit(agents.AgentEvent{
+		Kind:       agents.EventCheckpoint,
+		Checkpoint: &domain.Checkpoint{ID: "cp-orca-1", TaskID: t1.ID, RunID: s1.spec.RunID, Kind: "question", Prompt: "在桌面端确认"},
+	})
+	cur1, _ := st.GetTask(ctx, t1.ID)
+	if cur1.Status != domain.StatusNeedsMe {
+		t.Fatalf("expected StatusNeedsMe after checkpoint, got %s", cur1.Status)
+	}
+	s1.emit(agents.AgentEvent{Kind: agents.EventCheckpointCleared})
+	cur1, _ = st.GetTask(ctx, t1.ID)
+	if cur1.Status != domain.StatusRunning {
+		t.Fatalf("expected StatusRunning after EventCheckpointCleared, got %s", cur1.Status)
+	}
+	// Heartbeat refreshes LastOutputAt & clears Stalled without step spam
+	oldTime := time.Now().UTC().Add(-15 * time.Minute)
+	cur1.LastOutputAt = &oldTime
+	cur1.Stalled = true
+	_ = st.SaveTask(ctx, *cur1)
+	sched.mu.Lock()
+	delete(sched.lastStepTouch, t1.ID)
+	sched.mu.Unlock()
+	s1.emit(agents.AgentEvent{Kind: agents.EventHeartbeat})
+	cur1, _ = st.GetTask(ctx, t1.ID)
+	if cur1.Stalled {
+		t.Fatalf("expected EventHeartbeat to clear Stalled flag")
+	}
+	s1.emit(agents.AgentEvent{Kind: agents.EventCompleted, Summary: "Orca 已完成本轮"})
+	cur1, _ = st.GetTask(ctx, t1.ID)
+	if cur1.Status != domain.StatusReview {
+		t.Fatalf("expected StatusReview after EventCheckpointCleared + EventCompleted, got %s", cur1.Status)
+	}
+
+	// 2. Rework on same T3 Code station sends concise ResumePrompt (NOT full BuildUnifiedPrompt)
+	s2 := t3Mock.sessions[t2.ID]
+	s2.emit(agents.AgentEvent{Kind: agents.EventSessionID, SessionID: "thread:project:1:abc"})
+	s2.emit(agents.AgentEvent{Kind: agents.EventCompleted, Summary: "初版完成"})
+	if err := sched.ReviewRework(ctx, t2.ID, "请补充错误重试单测", ""); err != nil {
+		t.Fatalf("ReviewRework t3: %v", err)
+	}
+	s2Rework := t3Mock.sessions[t2.ID]
+	if s2Rework == nil || s2Rework.spec.ResumeSessionID != "thread:project:1:abc" || s2Rework.spec.ResumePrompt != "请补充错误重试单测" {
+		t.Fatalf("expected concise ResumePrompt on rework, got sid=%q resumePrompt=%q", s2Rework.spec.ResumeSessionID, s2Rework.spec.ResumePrompt)
+	}
+
+	// 3. CloseTask on running T3 Code task calls Detach (NEVER Abort) so T3 Desktop thread stays intact!
+	if err := sched.CloseTask(ctx, t2.ID, "已在桌面端接管完成", false); err != nil {
+		t.Fatalf("CloseTask t3: %v", err)
+	}
+	if !s2Rework.detached || s2Rework.aborted {
+		t.Fatalf("expected CloseTask on T3 Code to Detach (detached=%v aborted=%v)", s2Rework.detached, s2Rework.aborted)
+	}
+
+	// 4. Stale abortedRuns entries >10m old are pruned by watchdogTick (zero unbounded map growth)
+	sched.mu.Lock()
+	sched.abortedRuns["run_ancient"] = time.Now().Add(-20 * time.Minute)
+	sched.mu.Unlock()
+	sched.watchdogTick(ctx, time.Now())
+	sched.mu.Lock()
+	_, stillPresent := sched.abortedRuns["run_ancient"]
+	sched.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected watchdogTick to prune stale abortedRuns entry")
+	}
+}

@@ -1,0 +1,710 @@
+package probe
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"starhelm/internal/domain"
+
+	_ "modernc.org/sqlite"
+)
+
+// Prober performs non-blocking auto-detection of local agent CLIs, MCP endpoints, T3 Code DingTalk jobs, and git repos (§4.1).
+type Prober struct {
+	httpClient *http.Client
+}
+
+func New() *Prober {
+	return &Prober{
+		httpClient: &http.Client{Timeout: 3 * time.Second},
+	}
+}
+
+var semverRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
+
+// ProbeStations detects all 4 agent engines concurrently while strictly honoring manual overrides (§4.1 / J1-J2).
+func (p *Prober) ProbeStations(ctx context.Context, overrides map[domain.StationID]domain.StationOverride) []domain.StationProbe {
+	ids := []domain.StationID{
+		domain.StationClaude,
+		domain.StationOrca,
+		domain.StationAgy,
+		domain.StationT3Code,
+	}
+	results := make([]domain.StationProbe, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(idx int, sid domain.StationID) {
+			defer wg.Done()
+			var ov *domain.StationOverride
+			if overrides != nil {
+				if v, ok := overrides[sid]; ok && (strings.TrimSpace(v.CustomPath) != "" || strings.TrimSpace(v.CustomArgs) != "" || v.CustomPort > 0) {
+					cp := v
+					ov = &cp
+				}
+			}
+			results[idx] = p.probeOneStation(ctx, sid, ov)
+		}(i, id)
+	}
+	wg.Wait()
+	return results
+}
+
+func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *domain.StationOverride) domain.StationProbe {
+	now := time.Now().UTC()
+	base := domain.StationProbe{ID: id, CheckedAt: now}
+	switch id {
+	case domain.StationClaude:
+		base.Name = "Claude Code"
+		base.Role = "深度编码理解、架构重构与严格审查"
+		base.SupportsDetach = true
+		base.SupportsResume = true
+		base.SupportsNativePrompt = true
+		base.SupportsHardDeny = true
+		base.AvailableModels = []string{"sonnet", "opus", "haiku", "fable"}
+		base.CapabilityNote = "支持 stream-json 流式输出、--resume 会话续接、模型/推理强度动态切换与跳过审批模式"
+		return p.probeCLI(ctx, base, ov, []string{"claude.cmd", "claude.exe", "claude"}, []string{"--version"}, "npm i -g @anthropic-ai/claude-code")
+
+	case domain.StationOrca:
+		base.Name = "Orca"
+		base.Role = "多 Worktree 物理隔离与并行调度"
+		base.SupportsDetach = true
+		base.SupportsResume = true
+		base.SupportsNativePrompt = false
+		base.SupportsHardDeny = false
+		base.AvailableModels = []string{"sonnet", "opus", "haiku", "gemini-4-neon-high", "claude-opus-5-5-high"}
+		base.CapabilityNote = "原生 worktree 与托管终端隔离；派发后直接在 Orca 桌面端工作区可见并可随时接管"
+		candidates := []string{"orca.exe", "orca"}
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			candidates = append(candidates, filepath.Join(local, "Programs", "orca", "resources", "bin", "orca.exe"))
+		}
+		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装或启动 Orca Desktop 并确保 orca.exe 在 PATH 中")
+		if res.EffectivePath != "" {
+			// Check whether Orca runtime is reachable (stdout-only JSON so stderr warnings never break parsing).
+			stCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			out, err := runHiddenStdout(stCtx, res.EffectivePath, "status", "--json")
+			cancel()
+			var stResp struct {
+				Result struct {
+					App struct {
+						Running bool `json:"running"`
+					} `json:"app"`
+					Runtime struct {
+						Reachable  bool   `json:"reachable"`
+						AppVersion string `json:"appVersion"`
+					} `json:"runtime"`
+				} `json:"result"`
+			}
+			if err == nil && json.Unmarshal([]byte(out), &stResp) == nil && stResp.Result.Runtime.AppVersion != "" {
+				if !res.Ready {
+					res.Version = "v" + strings.TrimPrefix(stResp.Result.Runtime.AppVersion, "v")
+					res.Ready = true
+					res.Reason = ""
+					res.FixHint = ""
+				}
+				if stResp.Result.App.Running && stResp.Result.Runtime.Reachable {
+					res.CapabilityNote = "Orca 运行时在线 · " + res.CapabilityNote
+				} else {
+					res.CapabilityNote = "Orca CLI 就绪（派发时自动拉起桌面端）· " + res.CapabilityNote
+				}
+			} else if res.Ready {
+				res.CapabilityNote = "Orca CLI 就绪（派发时自动拉起运行时）· " + res.CapabilityNote
+			}
+		}
+		return res
+
+	case domain.StationAgy:
+		base.Name = "Antigravity"
+		base.Role = "沙箱实测、浏览器验证与工具协同"
+		base.SupportsDetach = true
+		base.SupportsResume = true
+		base.SupportsNativePrompt = true
+		base.SupportsHardDeny = true
+		base.CapabilityNote = "官方 stream-json 无头协议、--conversation 续接、模型/推理强度切换与自主执行模式"
+		candidates := []string{"agy.exe", "agy"}
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			candidates = append(candidates, filepath.Join(local, "agy", "bin", "agy.exe"))
+		}
+		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装 Antigravity CLI 并确认 agy.exe 可执行")
+		if res.Ready {
+			mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
+			if mOut, mErr := runHiddenCmd(mCtx, res.EffectivePath, "models"); mErr == nil {
+				for _, ln := range strings.Split(mOut, "\n") {
+					ln = strings.TrimSpace(ln)
+					if ln == "" || strings.HasPrefix(ln, "Fetching") {
+						continue
+					}
+					fields := strings.Fields(ln)
+					if len(fields) >= 1 && !strings.HasPrefix(fields[0], "-") {
+						res.AvailableModels = append(res.AvailableModels, fields[0])
+					}
+				}
+			}
+			mCancel()
+		}
+		return res
+
+	case domain.StationT3Code:
+		base.Name = "T3 Code"
+		base.Role = "长程持久线程、定时校准与自动闭环"
+		base.SupportsDetach = true
+		base.SupportsResume = true
+		base.SupportsNativePrompt = false
+		base.SupportsHardDeny = false
+		base.CapabilityNote = "官方 t3 CLI 线程引擎；派发后直接在 T3 Code 桌面端线程列表可见，支持实时追踪与继续对话"
+		return p.probeT3Code(ctx, base, ov)
+	}
+	base.Reason = "未知工位类型"
+	return base
+}
+
+func (p *Prober) probeCLI(ctx context.Context, base domain.StationProbe, ov *domain.StationOverride, candidates []string, verArgs []string, fixHint string) domain.StationProbe {
+	detected := resolveExecutable(candidates)
+	base.DetectedPath = detected
+	effective := detected
+	if ov != nil && strings.TrimSpace(ov.CustomPath) != "" {
+		effective = strings.TrimSpace(ov.CustomPath)
+		base.Overridden = true
+	}
+	base.EffectivePath = effective
+	if effective == "" {
+		base.Ready = false
+		base.Reason = "未检测到可执行文件"
+		base.FixHint = fixHint
+		return base
+	}
+	if _, err := os.Stat(effective); err != nil {
+		if _, lookErr := exec.LookPath(effective); lookErr != nil {
+			base.Ready = false
+			base.Reason = fmt.Sprintf("路径不可访问：%s", effective)
+			base.FixHint = "请检查手工覆写路径或恢复自动识别"
+			return base
+		}
+	}
+	var out string
+	var err error
+	var timedOut bool
+	for attempt := 0; attempt < 2; attempt++ {
+		vCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		out, err = runHiddenCmd(vCtx, effective, verArgs...)
+		timedOut = vCtx.Err() == context.DeadlineExceeded
+		cancel()
+		if err == nil {
+			break
+		}
+		if attempt == 0 && (timedOut || strings.TrimSpace(out) == "") {
+			time.Sleep(150 * time.Millisecond)
+			continue
+		}
+		break
+	}
+	if err != nil {
+		base.Ready = false
+		if timedOut {
+			base.Reason = "版本探测超时（>12s，可点击「重新检测」重试）"
+		} else if detail := firstLine(out); detail != "" {
+			base.Reason = fmt.Sprintf("版本探测失败：%v（%s）", err, detail)
+		} else {
+			base.Reason = fmt.Sprintf("版本探测失败：%v", err)
+		}
+		base.FixHint = fixHint
+		return base
+	}
+	if m := semverRe.FindString(out); m != "" {
+		base.Version = "v" + m
+	} else {
+		base.Version = strings.TrimSpace(firstLine(out))
+	}
+	base.Ready = true
+	return base
+}
+
+func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *domain.StationOverride) domain.StationProbe {
+	home, _ := os.UserHomeDir()
+	local := os.Getenv("LOCALAPPDATA")
+
+	// Prefer the official `t3` CLI launcher so dispatched tasks create real visible threads inside T3 Code Desktop!
+	cliCandidates := []string{"t3.cmd", "t3.exe", "t3"}
+	if home != "" {
+		cliCandidates = append(cliCandidates,
+			filepath.Join(home, ".t3", "bin", "t3.cmd"),
+			filepath.Join(home, ".t3", "bin", "t3.exe"),
+		)
+	}
+	cliPath := resolveExecutable(cliCandidates)
+
+	exePath := ""
+	if local != "" {
+		cand := filepath.Join(local, "Programs", "t3code", "T3 Code (Nightly).exe")
+		if _, err := os.Stat(cand); err == nil {
+			exePath = cand
+		}
+	}
+	dbPath := ""
+	if home != "" {
+		cand := filepath.Join(home, ".t3", "userdata", "statev2.sqlite")
+		if _, err := os.Stat(cand); err == nil {
+			dbPath = cand
+		}
+	}
+	base.DetectedPath = cliPath
+	if base.DetectedPath == "" {
+		base.DetectedPath = exePath
+	}
+	if base.DetectedPath == "" {
+		base.DetectedPath = dbPath
+	}
+	effective := base.DetectedPath
+	if ov != nil && strings.TrimSpace(ov.CustomPath) != "" {
+		effective = strings.TrimSpace(ov.CustomPath)
+		base.Overridden = true
+	}
+	base.EffectivePath = effective
+	if effective == "" {
+		base.Ready = false
+		base.Reason = "未检测到 T3 Code CLI（t3.cmd）或本地安装目录"
+		base.FixHint = "请安装并打开一次 T3 Code 桌面端以生成 ~/.t3/bin/t3.cmd，或在设置中指定路径"
+		return base
+	}
+
+	if ov != nil && strings.TrimSpace(ov.CustomPath) != "" {
+		if _, err := os.Stat(effective); err != nil {
+			if _, lookErr := exec.LookPath(effective); lookErr != nil {
+				base.Ready = false
+				base.Reason = fmt.Sprintf("路径不可访问：%s", effective)
+				base.FixHint = "请检查手工覆写路径或恢复自动识别"
+				return base
+			}
+		}
+	}
+
+	verStr := "v2.x"
+	if cliPath != "" && (ov == nil || strings.TrimSpace(ov.CustomPath) == "") {
+		vCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if out, err := runHiddenCmd(vCtx, cliPath, "--version"); err == nil {
+			if m := semverRe.FindString(out); m != "" {
+				verStr = "v" + m
+			} else if ln := strings.TrimSpace(firstLine(out)); ln != "" {
+				verStr = ln
+			}
+		}
+		cancel()
+	} else if cliPath == "" && resolveExecutable([]string{"claude.cmd", "claude.exe", "claude", "agy.exe", "agy"}) == "" && (ov == nil || strings.TrimSpace(ov.CustomPath) == "") {
+		base.Ready = false
+		base.Reason = "已发现 T3 Code 数据目录，但未检测到 t3 CLI 或可用底层引擎"
+		base.FixHint = "打开 T3 Code 桌面端自动安装 t3 命令，或安装 Claude Code / Antigravity CLI"
+		return base
+	}
+	base.Ready = true
+	base.Version = verStr
+	if ov != nil && ov.CustomPort > 0 {
+		base.CapabilityNote = fmt.Sprintf("自定义端口 %d · %s", ov.CustomPort, base.CapabilityNote)
+	}
+	if dbPath != "" {
+		jobs, err := ReadT3DingTalkHealth(dbPath)
+		if err == nil && len(jobs) > 0 {
+			base.Version = fmt.Sprintf("%s · %d 定时任务", verStr, len(jobs))
+		}
+		if mods := discoverT3Models(ctx, dbPath); len(mods) > 0 {
+			base.AvailableModels = mods
+		}
+	}
+	return base
+}
+
+// discoverT3Models reads distinct real model slugs recently used in T3 Code Desktop so the UI
+// dropdown offers valid T3 provider models instead of incompatible hardcoded aliases.
+func discoverT3Models(ctx context.Context, dbPath string) []string {
+	uriPath := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	u := &url.URL{Scheme: "file", Path: uriPath}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(1500)")
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(qCtx, `SELECT payload_json FROM orchestration_v2_projection_threads WHERE payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 40`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	var out []string
+	for rows.Next() {
+		var pj string
+		if rows.Scan(&pj) != nil || pj == "" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(pj), &obj) != nil {
+			continue
+		}
+		m, _ := obj["model"].(string)
+		if m == "" {
+			if sel, ok := obj["modelSelection"].(map[string]any); ok {
+				m, _ = sel["model"].(string)
+			}
+		}
+		m = strings.TrimSpace(m)
+		if m != "" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// ReadT3DingTalkHealth reads the existing DingTalk→Dida scheduled tasks from T3 Code SQLite in safe read-only mode (§1.2 / §4.1).
+func ReadT3DingTalkHealth(dbPath string) ([]domain.DingTalkJobHealth, error) {
+	if dbPath == "" {
+		home, _ := os.UserHomeDir()
+		if home != "" {
+			dbPath = filepath.Join(home, ".t3", "userdata", "statev2.sqlite")
+		}
+	}
+	if dbPath == "" {
+		return nil, os.ErrNotExist
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, err
+	}
+	uriPath := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	u := &url.URL{Scheme: "file", Path: uriPath}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(2000)")
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	qCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(qCtx, `
+SELECT task_id, title, enabled, COALESCE(last_run_at, ''), COALESCE(last_run_status, ''), COALESCE(last_run_error, ''), COALESCE(run_count, 0)
+FROM scheduled_tasks
+ORDER BY updated_at DESC
+LIMIT 20`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.DingTalkJobHealth
+	for rows.Next() {
+		var j domain.DingTalkJobHealth
+		var enabled int
+		if err := rows.Scan(&j.TaskID, &j.Title, &enabled, &j.LastRunAt, &j.LastRunStatus, &j.LastRunError, &j.RunCount); err != nil {
+			continue
+		}
+		j.Enabled = enabled != 0
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// ProbeSources inspects local MCP config files & endpoints for Dida365, Yunxiao, and DingTalk-via-T3 without printing secrets (§4.1 / §4.9).
+func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]domain.SourceStatus, []domain.DingTalkJobHealth) {
+	detectedDidaURL, detectedYunxiaoURL := DiscoverLocalMCPEndpoints()
+	didaURL := strings.TrimSpace(cfg.DidaEndpoint)
+	if didaURL == "" {
+		didaURL = detectedDidaURL
+	}
+	yxURL := strings.TrimSpace(cfg.YunxiaoEndpoint)
+	if yxURL == "" {
+		yxURL = detectedYunxiaoURL
+	}
+
+	var sources []domain.SourceStatus
+
+	// 1. Yunxiao via Magpie Hub or custom MCP
+	yx := domain.SourceStatus{ID: "yunxiao", Name: "云效工作项", Endpoint: yxURL}
+	if yxURL == "" {
+		yx.Reason = "未检测到云效 MCP 入口（请在「设置 → 云效」填写端点或确认 Magpie Hub 运行中）"
+	} else if err := p.pingMCP(ctx, yxURL, cfg.YunxiaoToken, ""); err != nil {
+		yx.Reason = fmt.Sprintf("连接未就绪：%v", err)
+		yx.LastError = err.Error()
+	} else {
+		yx.Ready = true
+		if strings.Contains(yxURL, "127.0.0.1:3425") {
+			yx.Detail = "已通过本机 Magpie Hub 自动识别"
+		} else {
+			yx.Detail = "云效 MCP 连通正常"
+		}
+	}
+	sources = append(sources, yx)
+
+	// 2. Dida365
+	dida := domain.SourceStatus{ID: "dida365", Name: "滴答清单", Endpoint: didaURL}
+	if didaURL == "" {
+		dida.Reason = "未检测到滴答清单 MCP 配置"
+	} else if strings.TrimSpace(cfg.DidaToken) == "" && strings.TrimSpace(cfg.DidaMCPHeaders) == "" && strings.HasPrefix(didaURL, "https://mcp.dida365.com") {
+		dida.Ready = false
+		dida.Reason = "需要授权登录：请在「设置 → 滴答清单」点击一键浏览器授权或填入令牌"
+		dida.Detail = "已识别远程端点 https://mcp.dida365.com，待完成 OAuth 授权或配置令牌"
+	} else if err := p.pingMCP(ctx, didaURL, cfg.DidaToken, cfg.DidaMCPHeaders); err != nil {
+		dida.Reason = fmt.Sprintf("连接未就绪：%v", err)
+		dida.LastError = err.Error()
+	} else {
+		dida.Ready = true
+		dida.Detail = "滴答清单 MCP 连通正常"
+	}
+	sources = append(sources, dida)
+
+	// 3. DingTalk pipeline health (native StarHelm dws listener | legacy T3 Code | optional direct MCP)
+	var jobs []domain.DingTalkJobHealth
+	dt := domain.SourceStatus{ID: "dingtalk_t3", Name: "钉钉消息直收"}
+	if cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws" {
+		dwsBin := strings.TrimSpace(cfg.DWSPath)
+		if dwsBin == "" {
+			var cands []string
+			if exe, e := os.Executable(); e == nil && exe != "" {
+				dir := filepath.Dir(exe)
+				cands = append(cands, filepath.Join(dir, "tools", "dws.exe"), filepath.Join(dir, "dws.exe"))
+			}
+			if local := os.Getenv("LOCALAPPDATA"); local != "" {
+				cands = append(cands, filepath.Join(local, "StarHelm", "bin", "dws.exe"))
+			}
+			if p, err := exec.LookPath("dws"); err == nil && p != "" {
+				cands = append(cands, p)
+			}
+			if home, _ := os.UserHomeDir(); home != "" {
+				cands = append(cands, filepath.Join(home, ".local", "bin", "dws.exe"), filepath.Join(home, ".local", "bin", "dws.EXE"), filepath.Join(home, "bin", "dws.exe"))
+			}
+			for _, c := range cands {
+				if _, sErr := os.Stat(c); sErr == nil {
+					dwsBin = c
+					break
+				}
+			}
+		}
+		if dwsBin == "" {
+			dt.Ready = false
+			dt.Reason = "未检测到 dws 组件（可在「设置 → 钉钉」一键下载安装）"
+		} else {
+			dt.Ready = true
+			dt.Endpoint = dwsBin
+			dt.Detail = "星舵内置 dws 实时监听 + 智能体判定已就绪"
+		}
+	} else if cfg.DingTalkMode == "mcp" && strings.TrimSpace(cfg.DingTalkMCPEndpoint) != "" {
+		dt.Name = "钉钉 MCP 直连"
+		dt.Endpoint = strings.TrimSpace(cfg.DingTalkMCPEndpoint)
+		if pErr := p.pingMCP(ctx, dt.Endpoint, cfg.DingTalkToken, ""); pErr != nil {
+			dt.Ready = false
+			dt.Reason = fmt.Sprintf("钉钉 MCP 未就绪：%v", pErr)
+			dt.LastError = pErr.Error()
+		} else {
+			dt.Ready = true
+			dt.Detail = "直连钉钉 MCP 连通正常"
+		}
+	} else {
+		dt.Name = "钉钉→滴答（T3）"
+		var err error
+		jobs, err = ReadT3DingTalkHealth(cfg.T3DBPath)
+		if err != nil {
+			dt.Ready = false
+			dt.Reason = fmt.Sprintf("未读取到 T3 Code 定时任务库：%v", err)
+		} else if len(jobs) == 0 {
+			dt.Ready = false
+			dt.Reason = "T3 Code 中未发现定时同步任务"
+		} else {
+			allOK := true
+			totalRuns := 0
+			for _, j := range jobs {
+				totalRuns += j.RunCount
+				if !j.Enabled || (j.LastRunStatus != "" && j.LastRunStatus != "succeeded") {
+					allOK = false
+				}
+			}
+			dt.Ready = allOK
+			dt.ItemCount = len(jobs)
+			dt.Detail = fmt.Sprintf("已复用 %d 条 T3 定时任务（累计成功 %d 次）", len(jobs), totalRuns)
+			if !allOK {
+				dt.Reason = "部分定时任务未启用或最近一次执行异常"
+			}
+		}
+	}
+	sources = append(sources, dt)
+
+	return sources, jobs
+}
+
+func (p *Prober) pingMCP(ctx context.Context, endpoint, bearer, extraHeaders string) error {
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"starhelm-probe","version":"1.0.0"}}}`
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if raw := strings.TrimSpace(extraHeaders); raw != "" {
+		var hdrMap map[string]string
+		if json.Unmarshal([]byte(raw), &hdrMap) == nil {
+			for k, v := range hdrMap {
+				if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+					req.Header.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+				}
+			}
+		} else {
+			for _, ln := range strings.Split(raw, "\n") {
+				if idx := strings.IndexByte(ln, ':'); idx > 0 {
+					k := strings.TrimSpace(ln[:idx])
+					v := strings.TrimSpace(ln[idx+1:])
+					if k != "" && v != "" {
+						req.Header.Set(k, v)
+					}
+				}
+			}
+		}
+	}
+	if bearer != "" && req.Header.Get("Authorization") == "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// DiscoverLocalMCPEndpoints inspects local ~/.gemini/config/mcp_config.json and ~/.claude.json for Dida365 & Magpie endpoints.
+func DiscoverLocalMCPEndpoints() (didaURL, yunxiaoURL string) {
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return "", ""
+	}
+	candidates := []string{
+		filepath.Join(home, ".gemini", "config", "mcp_config.json"),
+		filepath.Join(home, ".claude.json"),
+	}
+	for _, f := range candidates {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(b, &raw); err != nil {
+			continue
+		}
+		servers, _ := raw["mcpServers"].(map[string]any)
+		if servers == nil {
+			continue
+		}
+		if didaURL == "" {
+			if sv, ok := servers["dida365"].(map[string]any); ok {
+				if u, ok := sv["url"].(string); ok && u != "" {
+					didaURL = u
+				}
+			}
+		}
+		if yunxiaoURL == "" {
+			if sv, ok := servers["magpie"].(map[string]any); ok {
+				if u, ok := sv["url"].(string); ok && u != "" {
+					yunxiaoURL = u
+				}
+			}
+		}
+	}
+	return didaURL, yunxiaoURL
+}
+
+// DiscoverRepos scans common workspace directories (depth 1) for local git repositories (§4.3).
+func DiscoverRepos(roots []string) []domain.RepoEntry {
+	seen := map[string]bool{}
+	var out []domain.RepoEntry
+	for _, root := range roots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			full := filepath.Join(root, e.Name())
+			key := strings.ToLower(filepath.Clean(full))
+			if seen[key] {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(full, ".git")); err == nil {
+				seen[key] = true
+				out = append(out, domain.RepoEntry{
+					Name:  e.Name(),
+					Path:  filepath.ToSlash(full),
+					IsGit: true,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func resolveExecutable(candidates []string) string {
+	for _, c := range candidates {
+		if filepath.IsAbs(c) {
+			if _, err := os.Stat(c); err == nil {
+				return c
+			}
+			continue
+		}
+		if p, err := exec.LookPath(c); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func runHiddenCmd(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	hideWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func runHiddenStdout(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+func firstLine(s string) string {
+	for _, ln := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			return t
+		}
+	}
+	return ""
+}

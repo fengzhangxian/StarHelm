@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="carbon-slate" data-mode="dark" data-blur="standard" data-motion="full">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>星舵 StarHelm</title>
+<link rel="stylesheet" href="styles.css" />
+<script>
+(() => {
+  try {
+    const r = document.documentElement;
+    const th = localStorage.getItem('starhelm_boot_theme');
+    const md = localStorage.getItem('starhelm_boot_mode');
+    const mt = localStorage.getItem('starhelm_boot_motion');
+    const ac = localStorage.getItem('starhelm_boot_accent');
+    const bg = localStorage.getItem('starhelm_boot_bg');
+    if (th) r.dataset.theme = th;
+    if (md === 'light' || md === 'dark') r.dataset.mode = md;
+    if (mt) r.dataset.motion = mt;
+    if (ac && /^#[0-9a-fA-F]{6}$/.test(ac)) r.style.setProperty('--accent', ac);
+    if (bg) r.style.setProperty('--boot-bg', bg);
+  } catch {}
+})();
+</script>
+</head>
+<body>
+<div class="app-shell" id="appWindow">
+  <!-- Bespoke Theme-Adaptive StarHelm Astrolabe Boot Splash -->
+  <div class="boot-splash" id="bootSplash" role="status" aria-live="polite" aria-label="星舵正在启动">
+    <div class="boot-nebula"></div>
+    <div class="boot-stars" aria-hidden="true"></div>
+    <div class="boot-stage">
+      <div class="boot-astrolabe" aria-hidden="true">
+        <div class="boot-ripple r1"></div>
+        <div class="boot-ripple r2"></div>
+        <div class="boot-radar"></div>
+        <svg class="boot-svg" viewBox="0 0 180 180" fill="none">
+          <defs>
+            <radialGradient id="bootCoreGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.55"/>
+              <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <circle cx="90" cy="90" r="68" fill="url(#bootCoreGlow)" class="boot-core-halo"/>
+          <!-- Outer rotating compass degree ring -->
+          <g class="boot-ring-outer">
+            <circle cx="90" cy="90" r="78" stroke="var(--accent)" stroke-opacity="0.28" stroke-width="1.2" stroke-dasharray="4 6"/>
+            <circle cx="90" cy="90" r="70" stroke="var(--text-3)" stroke-opacity="0.34" stroke-width="1"/>
+            <path d="M90 8V16M90 164V172M8 90H16M164 90H172M32 32L37 37M143 143L148 148M148 32L143 37M37 143L32 148" stroke="var(--accent)" stroke-opacity="0.65" stroke-width="1.6" stroke-linecap="round"/>
+          </g>
+          <!-- Mid counter-rotating orbital track with satellite beacon -->
+          <g class="boot-ring-mid">
+            <circle cx="90" cy="90" r="54" stroke="var(--accent)" stroke-opacity="0.48" stroke-width="1.4" stroke-dasharray="28 14 6 14"/>
+            <circle cx="144" cy="90" r="3.6" fill="var(--accent)"/>
+            <circle cx="144" cy="90" r="7.5" fill="var(--accent)" fill-opacity="0.26"/>
+            <circle cx="36" cy="90" r="2.2" fill="var(--text-2)" fill-opacity="0.7"/>
+          </g>
+          <!-- Iconic StarHelm 4-point cardinal helm & North Star diamond core -->
+          <g class="boot-emblem">
+            <path class="boot-spokes" d="M90 36V62M90 118V144M36 90H62M118 90H144" stroke="var(--accent)" stroke-width="6.5" stroke-linecap="round"/>
+            <circle cx="90" cy="90" r="36" stroke="var(--text-2)" stroke-opacity="0.52" stroke-width="3.2"/>
+            <path class="boot-diamond" d="M90 68L112 90L90 112L68 90L90 68Z" fill="var(--accent)"/>
+            <circle cx="90" cy="90" r="4.5" fill="var(--accent-fg, #ffffff)"/>
+          </g>
+        </svg>
+      </div>
+      <div class="boot-brand">
+        <strong class="boot-title">星舵</strong>
+        <span class="boot-sub-en">STARHELM</span>
+      </div>
+      <div class="boot-tagline">多智能体研发与任务调度驾驶舱</div>
+      <div class="boot-prog-track"><div class="boot-prog-bar" id="bootProgressBar"></div></div>
+      <div class="boot-status" id="bootStatusTxt">正在校准星舵引擎与本地工位...</div>
+    </div>
+  </div>
+  <!-- Native 40px Draggable Desktop Titlebar -->
+  <header class="titlebar">
+    <div class="tb-brand">
+      <div class="brand-lockup">
+        <svg viewBox="0 0 128 128" fill="none">
+          <path d="M64 14V38M64 90V114M14 64H38M90 64H114" stroke="var(--accent)" stroke-width="8" stroke-linecap="round"/>
+          <circle cx="64" cy="64" r="36" stroke="var(--text-3)" stroke-opacity="0.55" stroke-width="5"/>
+          <path d="M64 44L84 64L64 84L44 64L64 44Z" fill="var(--accent)"/>
+        </svg>
+        <strong>星舵</strong><span>StarHelm</span>
+      </div>
+      <span class="tb-slot" id="topSlotTxt" title="当前活跃并发槽位">0/4</span>
+    </div>
+
+    <div class="tb-center">
+      <button class="cmd-trigger" id="openCmd">
+        <span>搜索任务、新建本地任务、切换视图或主题...</span>
+        <span class="kbd">Ctrl K</span>
+      </button>
+    </div>
+
+    <div class="tb-right">
+      <button class="icon-btn" id="btnSyncNow" title="立即同步滴答与云效来源">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+      </button>
+      <button class="icon-btn" id="btnNewLocal" title="新建本地临时待办">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button class="icon-btn" id="btnToggleMode" title="切换深色 / 浅色模式">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+      <div class="win-captions">
+        <button class="win-cap" id="btnMin" title="最小化">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5H9" stroke="currentColor" stroke-width="1.1"/></svg>
+        </button>
+        <button class="win-cap" id="btnMax" title="最大化 / 还原">
+          <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+        </button>
+        <button class="win-cap close" id="btnClose" title="关闭（默认隐藏到托盘）">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.15"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Native Desktop Split (56px Nav Rail + Collapsible Task Sidebar + Multi-Panel Main Stage) -->
+  <div class="workspace" id="workspace">
+    <!-- Far-Left 56px Multi-Panel & Future Plugin Activity Rail -->
+    <nav class="nav-rail" id="navRail" aria-label="主导航">
+      <div class="nav-rail-group" id="navRailCore"></div>
+      <div class="nav-rail-sep" id="navRailPluginSep" style="display:none"></div>
+      <div class="nav-rail-group" id="navRailPlugins"></div>
+      <div class="nav-rail-bottom">
+        <button class="nav-rail-btn" id="btnRailDock" type="button" title="查看本地智能体工位状态与快捷派发">
+          <span class="nav-rail-ico-wrap">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/></svg>
+            <i class="nav-rail-dot muted" id="railDockDot"></i>
+          </span>
+          <span class="nav-rail-lbl">工位</span>
+        </button>
+        <button class="nav-rail-btn" id="btnSettings" type="button" title="接入识别、外观与系统设置 (Ctrl+,)">
+          <span class="nav-rail-ico-wrap">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <i class="nav-rail-dot warn" id="railUpdateDot" style="display:none" title="发现新版本可更新"></i>
+          </span>
+          <span class="nav-rail-lbl">设置</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Left Flat Navigation Sidebar (Compact 2-Row Header) -->
+    <aside class="sidebar" id="taskSidebar">
+      <div class="sb-filter-bar">
+        <div class="sb-search-row">
+          <div class="sb-search-wrap">
+            <svg class="sb-search-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="sbSearch" type="text" class="sb-search" placeholder="搜索关键词、提出人、项目..." />
+          </div>
+          <button id="btnSbSortToggle" class="sb-ico-btn" type="button" title="排序方式与升降序">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 15l5 5 5-5"/><path d="M7 9l5-5 5 5"/></svg>
+            <i id="sbSortDot" class="sb-act-dot" style="display:none"></i>
+          </button>
+          <button id="btnSbFilterToggle" class="sb-ico-btn" type="button" title="多维筛选（时间/优先级/提出人/类型）">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+            <span id="sbFilterBadge" class="sb-f-badge" style="display:none">0</span>
+          </button>
+        </div>
+        <div class="sb-src-pills" id="sbSrcPills"></div>
+        <div id="sbSortPanel" class="sb-pop-panel">
+          <div class="sb-pop-hd">
+            <span>排序方式</span>
+            <button id="btnSbSortDir" class="sb-dir-btn" type="button" title="切换降序/升序">↓ 降序</button>
+          </div>
+          <div class="sb-sort-grid" id="sbSortGrid">
+            <button type="button" class="sb-sort-opt" data-sort-by="default">智能默认</button>
+            <button type="button" class="sb-sort-opt" data-sort-by="time_created">提出时间</button>
+            <button type="button" class="sb-sort-opt" data-sort-by="time_due">截止时间</button>
+            <button type="button" class="sb-sort-opt" data-sort-by="priority">优先级</button>
+            <button type="button" class="sb-sort-opt" data-sort-by="requester">提出人</button>
+            <button type="button" class="sb-sort-opt" data-sort-by="title">标题名称</button>
+          </div>
+        </div>
+        <div id="sbFilterPanel" class="sb-filter-panel">
+          <div class="sb-fp-grid">
+            <label class="sb-fp-item">
+              <span>时间</span>
+              <select id="sbTimeFilter" class="sb-mini-sel" aria-label="按时间筛选">
+                <option value="all">全部时间</option>
+                <option value="today">今日</option>
+                <option value="3d">近 3 天</option>
+                <option value="7d">近 7 天</option>
+                <option value="overdue">已逾期 / 今日截止</option>
+                <option value="has_due">有截止时间</option>
+              </select>
+            </label>
+            <label class="sb-fp-item">
+              <span>优先级</span>
+              <select id="sbPrioFilter" class="sb-mini-sel" aria-label="按优先级筛选">
+                <option value="all">全部优先级</option>
+                <option value="5">高优先级</option>
+                <option value="3">中优先级</option>
+                <option value="1">低优先级</option>
+                <option value="0">无优先级</option>
+              </select>
+            </label>
+            <label class="sb-fp-item">
+              <span>提出人</span>
+              <select id="sbReqFilter" class="sb-mini-sel" aria-label="按提出人筛选">
+                <option value="all">全部提出人</option>
+              </select>
+            </label>
+            <label class="sb-fp-item">
+              <span>类型 / 分类</span>
+              <select id="sbCatFilter" class="sb-mini-sel" aria-label="按类型或分类筛选">
+                <option value="all">全部类型</option>
+              </select>
+            </label>
+          </div>
+          <div class="sb-fp-foot">
+            <span id="sbFilterSummary">已显示全部任务</span>
+            <button id="btnSbResetFilters" class="sb-mini-act" type="button">重置筛选</button>
+          </div>
+        </div>
+      </div>
+      <div class="sb-scroll" id="sbScroll"></div>
+      <div class="sb-footer">
+        <div id="batchPillHost"></div>
+        <div class="sb-foot-row" id="dockStrip">
+          <span id="dockReadyTxt"><i class="s-dot muted" style="margin-right:6px"></i>正在探测工位...</span>
+          <button class="sb-foot-btn" id="btnPeekDock">工位坞</button>
+        </div>
+      </div>
+    </aside>
+    <div class="rail-resizer" id="railResizer" title="拖动调节侧栏宽度（双击恢复默认）"></div>
+
+    <!-- Center Multi-Panel Main Stage (Focus / Matrix / Dashboard / Future Plugins) -->
+    <main class="main-stage" id="mainStage"></main>
+
+    <!-- Animated Glowing Dashed SVG Links (Multi-Screen Watch Mode) -->
+    <svg class="matrix-links-svg" id="matrixLinksSvg" aria-hidden="true"></svg>
+
+    <!-- Drag-Triggered Native Spotlight Workstation Sheet -->
+    <section class="dock-overlay" id="dockOverlay" aria-hidden="true"></section>
+  </div>
+
+  <!-- Native 24px Bottom IDE Status Bar -->
+  <footer class="statusbar">
+    <div class="st-group" id="sbSourceStatus">
+      <span class="st-item"><i class="s-dot muted"></i>正在探测来源...</span>
+    </div>
+    <div class="st-group">
+      <span class="st-item" id="sbIsoStatus">写隔离：硬禁写入</span>
+      <span class="st-item" id="sbDndStatus" style="display:none;color:var(--warn)">免打扰中</span>
+      <button class="st-btn" id="sbRetentionBtn" style="display:none;color:var(--warn)"></button>
+      <span id="sbClock">00:00</span>
+    </div>
+  </footer>
+
+  <!-- Centered Two-Pane Desktop Settings Modal (Left Nav + Right Settings Panel) -->
+  <div class="modal-layer" id="settingsModal">
+    <div class="modal-box settings-modal-box">
+      <div class="modal-hd">
+        <div>
+          <h3>星舵系统设置</h3>
+          <p>管理滴答清单、云效、钉钉来源与凭据、智能体工位、主题外观及调度策略</p>
+        </div>
+        <button class="icon-btn" id="closeSettings">✕</button>
+      </div>
+      <div class="settings-shell">
+        <nav class="settings-nav" id="settingsNav"></nav>
+        <div class="settings-pane" id="settingsPane"></div>
+      </div>
+      <div class="modal-ft">
+        <span id="settingsFootHint" style="font-size:11px;color:var(--text-3)">凭据仅保存在本机数据库，不回显明文、不写入日志</span>
+        <div style="display:flex;gap:8px">
+          <button class="btn" id="cancelSettings">关闭</button>
+          <button class="btn primary" id="btnSaveSettings">保存并生效</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unified Dispatch Preflight Modal (Single OR Multi-Task) -->
+  <div class="modal-layer" id="dispatchModal">
+    <div class="modal-box dispatch-modal-box">
+      <div class="modal-hd">
+        <div>
+          <h3 id="pfTitle">派发前补充信息</h3>
+          <p id="pfSub">拖入工位后不会直接执行，可先补充说明、附加只读文件或确认仓库与权限</p>
+        </div>
+        <button class="icon-btn" id="closeDispatchModal">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="pf-bays" id="pfBayPills"></div>
+        <div id="pfSingleHost" style="display:none"></div>
+
+        <div id="pfMultiHost" style="display:none;flex-direction:column;gap:8px">
+          <div class="strat-row" id="pfStratRow">
+            <button class="strat-opt selected" data-bstrat="merge">
+              <strong><span>合并一次做完</span><span style="color:var(--accent);font-size:10.5px">占 1 槽</span></strong>
+              <small>同一会话按序完成，共享上下文与 worktree。</small>
+            </button>
+            <button class="strat-opt" data-bstrat="split">
+              <strong><span>拆成独立任务</span><span style="color:var(--text-3);font-size:10.5px">并行/排队</span></strong>
+              <small>各自建隔离目录并行，超槽自动排队。</small>
+            </button>
+          </div>
+          <div class="ord-list" id="pfOrderList"></div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <label for="pfNote" style="font-size:12px;font-weight:600">补充说明 / 额外指令（可选）</label>
+            <div class="qchips">
+              <button class="qchip" data-qnote="先输出根因分析与改动方案，确认后再改代码。">+ 先给方案再改</button>
+              <button class="qchip" data-qnote="改完跑通相关单元测试并附结果。">+ 改完跑单测</button>
+              <button class="qchip" data-qnote="仅做排查定位，不要修改任何代码。">+ 仅排查不改码</button>
+            </div>
+          </div>
+          <textarea class="native-ta" id="pfNote" placeholder="可补充排查入口、边界约束或验收口径；留空则按原任务内容启动..."></textarea>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button class="btn" id="btnPfAttach" style="height:28px;font-size:12px">选择本地文件附加（≤50MB）</button>
+            <button class="btn" id="btnPfAttachText" style="height:28px;font-size:12px">贴文本 / 链接</button>
+            <div id="pfAttachList" style="display:flex;gap:5px;flex-wrap:wrap"></div>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:14px">
+          <div style="display:flex;flex-direction:column;gap:5px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <label style="font-size:11.5px;color:var(--text-2);font-weight:500">代码仓库 / 工作目录</label>
+              <button class="sb-mini-act" id="btnAddRepoInPf">+ 添加目录</button>
+            </div>
+            <select class="native-sel" id="pfRepo"></select>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:5px">
+            <label style="font-size:11.5px;color:var(--text-2);font-weight:500;line-height:20px">审批模式</label>
+            <select class="native-sel" id="pfMode">
+              <option value="autonomous_local">自主执行（默认 · 跳过审批）</option>
+              <option value="editable">半自动可改（高危动作走卡点）</option>
+              <option value="readonly">只读规划（禁止写文件）</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1.35fr 0.85fr 0.85fr;gap:10px">
+          <div style="display:flex;flex-direction:column;gap:5px">
+            <label for="pfModel" style="font-size:11.5px;color:var(--text-2);font-weight:500">运行模型（留空跟随工位默认）</label>
+            <input class="native-input" id="pfModel" list="pfModelList" style="height:28px;font-size:12px;font-family:var(--font-mono)" placeholder="例如：opus / sonnet / gemini-4-neon-high" />
+            <datalist id="pfModelList"></datalist>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:5px">
+            <label for="pfEffort" style="font-size:11.5px;color:var(--text-2);font-weight:500">推理强度<span id="pfEffortHint" style="font-size:10.5px;color:var(--text-3);font-weight:400;margin-left:4px"></span></label>
+            <select class="native-sel" id="pfEffort" style="height:28px">
+              <option value="">跟随默认</option>
+              <option value="low">低 (low)</option>
+              <option value="medium">中 (medium)</option>
+              <option value="high">高 (high)</option>
+              <option value="xhigh">极高 (xhigh)</option>
+              <option value="max">最大 (max)</option>
+            </select>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:5px">
+            <label for="pfSandbox" style="font-size:11.5px;color:var(--text-2);font-weight:500">终端沙箱</label>
+            <select class="native-sel" id="pfSandbox" style="height:28px">
+              <option value="">跟随模式（自主关）</option>
+              <option value="off">关闭（更自由）</option>
+              <option value="on">强制开启沙箱</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-ft">
+        <span style="font-size:11px;color:var(--text-3)">Ctrl + Enter 快捷启动 · Esc 取消</span>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelDispatch">暂不启动</button>
+          <button class="btn primary" id="confirmDispatch">确认并启动 →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Task Modal (supports Local + Two-Way Create to Dida365 / Yunxiao) -->
+  <div class="modal-layer" id="newLocalModal">
+    <div class="modal-box medium-modal-box">
+      <div class="modal-hd">
+        <div>
+          <h3>新建任务</h3>
+          <p>可建为本地临时任务，或开启双向同步直接创建到滴答清单 / 云效</p>
+        </div>
+        <button class="icon-btn" id="closeNewLocal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="s-field">
+          <label><span>同步目标</span></label>
+          <select id="nlTarget" class="native-sel">
+            <option value="local">仅本地临时任务（不写入外部系统）</option>
+            <option value="dida365">双向同步 → 创建到滴答清单</option>
+            <option value="yunxiao">双向同步 → 创建到云效工作项</option>
+          </select>
+        </div>
+        <input id="nlTitle" type="text" class="native-input" placeholder="任务标题，例如：检查本地构建脚本退出码" />
+        <textarea id="nlDesc" class="native-ta" placeholder="任务背景、说明或验收要求（可选）..."></textarea>
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label><span>截止日期（可选）</span></label>
+            <input id="nlDue" type="date" class="native-input" style="height:28px;font-size:12px" />
+          </div>
+          <div class="s-field">
+            <label><span>优先级</span></label>
+            <select id="nlPrio" class="native-sel" style="height:28px">
+              <option value="0">无优先级</option>
+              <option value="1">低</option>
+              <option value="3">中</option>
+              <option value="5">高</option>
+            </select>
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);cursor:pointer">
+          <input type="checkbox" id="nlIsCode" checked /> 代码类任务（派发时绑定 Git 仓库并建独立 worktree）
+        </label>
+      </div>
+      <div class="modal-ft" style="justify-content:flex-end">
+        <button class="btn" id="cancelNewLocal">取消</button>
+        <button class="btn primary" id="confirmNewLocal">创建并加入待派发</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Comprehensive Edit Task Modal (Tool-Aware Two-Way Sync for Dida365 / Yunxiao / Local) -->
+  <div class="modal-layer" id="editTaskModal">
+    <div class="modal-box large-modal-box">
+      <div class="modal-hd">
+        <div>
+          <h3 id="etModalTitle">编辑任务详情</h3>
+          <p id="etHint">保存后将更新本地，并在开启双向同步时自动推送回原系统</p>
+        </div>
+        <button class="icon-btn" id="closeEditTask">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="s-field">
+          <label><span>任务标题</span></label>
+          <input id="etTitle" type="text" class="native-input" placeholder="任务标题" />
+        </div>
+        <div class="s-field">
+          <label><span>详细描述 / 正文</span></label>
+          <textarea id="etDesc" class="native-ta" style="min-height:92px" placeholder="任务描述、背景或验收要求..."></textarea>
+        </div>
+        <div class="s-grid-2" id="etStatusAssigneeRow">
+          <div class="s-field" id="etStatusWrap">
+            <label><span>任务状态</span></label>
+            <select id="etStatus" class="native-sel" style="height:28px"></select>
+          </div>
+          <div class="s-field" id="etAssigneeWrap">
+            <label><span>处理人</span></label>
+            <input id="etAssignee" type="text" list="etAssigneeList" class="native-input" style="height:28px;font-size:12px" placeholder="输入或选择处理人..." />
+            <datalist id="etAssigneeList"></datalist>
+          </div>
+        </div>
+        <div class="s-grid-2" id="etDateRow">
+          <div class="s-field" id="etStartWrap">
+            <label><span>开始时间（可选）</span></label>
+            <input id="etStart" type="text" class="native-input" style="height:28px;font-size:12px" placeholder="YYYY-MM-DD 或 YYYY-MM-DD HH:mm" />
+          </div>
+          <div class="s-field" id="etDueWrap">
+            <label><span>截止时间（可选）</span></label>
+            <input id="etDue" type="text" class="native-input" style="height:28px;font-size:12px" placeholder="YYYY-MM-DD 或 YYYY-MM-DD HH:mm" />
+          </div>
+        </div>
+        <div class="s-grid-3" id="etMetaRow">
+          <div class="s-field" id="etPrioWrap">
+            <label><span>优先级</span></label>
+            <select id="etPrio" class="native-sel" style="height:28px">
+              <option value="0">无</option>
+              <option value="1">低</option>
+              <option value="3">中</option>
+              <option value="5">高</option>
+            </select>
+          </div>
+          <div class="s-field" id="etTagsWrap">
+            <label><span>标签（逗号分隔）</span></label>
+            <input id="etTags" type="text" class="native-input" style="height:28px;font-size:12px" placeholder="例如：P0, 线上问题" />
+          </div>
+          <div class="s-field" id="etProgWrap">
+            <label><span>完成进度 <strong id="etProgVal">0%</strong></span></label>
+            <input id="etProgress" type="range" min="0" max="100" step="5" value="0" style="accent-color:var(--accent);margin-top:6px" />
+          </div>
+        </div>
+        <div class="s-field">
+          <label><span>本地补充备注（仅星舵可见，派发时自动附带给智能体）</span></label>
+          <textarea id="etExtraNotes" class="native-ta" style="min-height:54px" placeholder="记录个人排查思路或给 AI 的额外约束..."></textarea>
+        </div>
+      </div>
+      <div class="modal-ft">
+        <span id="etCapHint" style="font-size:11px;color:var(--text-3)">字段随来源平台能力自动适配</span>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelEditTask">取消</button>
+          <button class="btn primary" id="confirmEditTask">保存并同步</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Direct Close Task Modal -->
+  <div class="modal-layer" id="closeTaskModal">
+    <div class="modal-box compact-modal-box">
+      <div class="modal-hd">
+        <div>
+          <h3>直接完成 / 关闭任务</h3>
+          <p id="ctSubtitle">无需切换原平台，可直接附带结论备注并关闭该任务</p>
+        </div>
+        <button class="icon-btn" id="closeCloseTask">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="s-field">
+          <label><span>关闭备注 / 评论（可选，关闭前将自动追加）</span></label>
+          <textarea id="ctNote" class="native-ta" style="min-height:76px" placeholder="例如：已排查定位并确认完成，无需额外改动。"></textarea>
+        </div>
+        <label id="ctRemoteWrap" style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);cursor:pointer">
+          <input type="checkbox" id="ctSyncRemote" checked /> 同步在原平台（滴答清单 / 云效）标记完成或流转关闭
+        </label>
+      </div>
+      <div class="modal-ft" style="justify-content:flex-end">
+        <button class="btn" id="cancelCloseTask">取消</button>
+        <button class="btn primary" id="confirmCloseTask">确认关闭任务</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- DingTalk Reply & AI Multi-Style Polish Modal -->
+  <div class="modal-layer" id="dingTalkReplyModal">
+    <div class="modal-box dt-reply-modal-box">
+      <div class="modal-hd">
+        <div>
+          <h3>回复钉钉 · AI 智能润色</h3>
+          <p id="dtReplySub">支持多风格 AI 润色、自由编辑；确认后优先通过本机 dws 直发，不可用时自动复制并打开钉钉</p>
+        </div>
+        <button class="icon-btn" id="closeDtReply">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="dws-status-bar" id="dtDwsBar">
+          <span id="dtDwsText"><i class="s-dot muted" style="margin-right:6px"></i>正在检测本机 dws 通道...</span>
+          <button class="sb-mini-act" id="btnReprobeDws">刷新检测</button>
+        </div>
+
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label><span>回复方式</span></label>
+            <div class="seg-native" id="dtTargetModeSeg">
+              <button class="active" data-dt-mode="group">回复群聊</button>
+              <button data-dt-mode="dm">单聊提出人</button>
+            </div>
+          </div>
+          <div class="s-field">
+            <label>
+              <span id="dtTargetLbl">目标群聊名称 / 会话 ID</span>
+              <span style="display:flex;gap:6px">
+                <button class="sb-mini-act" id="btnDtSearchGroup" type="button">搜索群</button>
+                <button class="sb-mini-act" id="btnDtCopyTarget" type="button">复制目标名</button>
+              </span>
+            </label>
+            <input id="dtTargetInput" type="text" class="native-input" style="height:28px;font-size:12px" placeholder="例如：研发沟通群 或 联系人姓名" />
+          </div>
+        </div>
+        <div id="dtGroupResults" class="dt-group-results" style="display:none"></div>
+
+        <div class="s-field">
+          <label>
+            <span>选择润色风格（点击即可用 AI 生成或润色）</span>
+            <span id="dtPolishEngine" style="font-size:11px;color:var(--text-3)"></span>
+          </label>
+          <div class="chip-row" id="dtStylePills">
+            <button class="chip-toggle on" data-dt-style="professional">专业简明</button>
+            <button class="chip-toggle" data-dt-style="tech_report">技术排查结论</button>
+            <button class="chip-toggle" data-dt-style="sync_progress">温和同步进度</button>
+            <button class="chip-toggle" data-dt-style="schedule">礼貌排期/澄清</button>
+            <button class="chip-toggle" data-dt-style="one_liner">一句话速回</button>
+            <button class="chip-toggle" data-dt-style="custom">自定义风格</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:6px;align-items:center">
+          <input id="dtCustomPrompt" type="text" class="native-input" style="height:28px;font-size:12px;flex:1" placeholder="可选：补充润色要求（例如：语气更委婉、加上今天18点前完成、顺便确认下测试账号）..." />
+          <button class="btn" id="btnDtPolish" style="height:28px;flex-shrink:0">AI 一键润色</button>
+        </div>
+
+        <div class="s-field dt-reply-body-field">
+          <label><span>回复正文（发送前可随时手动修改）</span></label>
+          <textarea id="dtReplyText" class="native-ta" style="min-height:160px;line-height:1.65" placeholder="输入草稿要点后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草..."></textarea>
+        </div>
+
+        <label style="display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--text-3);cursor:pointer">
+          <input type="checkbox" id="dtAiTag" /> dws 发送时附带钉钉 AI 发送角标（默认关闭，更自然）
+        </label>
+      </div>
+      <div class="modal-ft">
+        <button class="btn" id="btnDtCopyOnly">仅复制正文</button>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelDtReply">取消</button>
+          <button class="btn primary" id="btnDtSend">确认发送到钉钉</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Centered Interactive Checkpoint Decision Modal (with Context, Multi-Select Options, Paste Image & Drag File) -->
+  <div class="modal-layer" id="checkpointModal">
+    <div class="modal-box cp-modal-box">
+      <div class="modal-hd">
+        <div style="min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="cp-urgent-badge"><i class="s-dot warn pulse"></i>需要你立即处理</span>
+            <h3 id="cpModalTitle" style="margin:0">智能体等待你的决定</h3>
+            <div id="cpModalSwitcher" style="display:flex;gap:4px"></div>
+          </div>
+          <p id="cpModalSub" style="margin-top:4px"></p>
+        </div>
+        <button class="icon-btn" id="closeCpModal" title="稍后处理（保留左侧高亮）">✕</button>
+      </div>
+      <div class="modal-body" id="cpModalBody"></div>
+      <div class="modal-ft">
+        <span style="font-size:11px;color:var(--text-3)">支持勾选选项 + 输入文字 + Ctrl+V 贴图 + 拖入文件 · Ctrl+Enter 提交</span>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="btnCpOpenDesktop" style="display:none">在桌面端查看</button>
+          <button class="btn" id="btnCpDefer">稍后处理</button>
+          <button class="btn primary" id="btnCpSubmit">提交并恢复执行</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive Image Lightbox Viewer (Zoom, Rotate, Drag-Pan, Local Open) -->
+  <div class="modal-layer" id="imageLightboxModal">
+    <div class="modal-box lb-modal-box">
+      <div class="modal-hd" style="align-items:center;gap:10px">
+        <strong id="lbTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0">图片预览</strong>
+        <div class="lb-tools">
+          <button class="btn lb-tbtn" id="lbZoomOut" title="缩小 (-)">−</button>
+          <span class="lb-zoom-lbl" id="lbZoomLbl">100%</span>
+          <button class="btn lb-tbtn" id="lbZoomIn" title="放大 (+)">+</button>
+          <button class="btn lb-tbtn" id="lbRotLeft" title="逆时针旋转 90° (L)">↺</button>
+          <button class="btn lb-tbtn" id="lbRotRight" title="顺时针旋转 90° (R)">↻</button>
+          <button class="btn lb-tbtn" id="lbActual" title="1:1 原尺寸">1:1</button>
+          <button class="btn lb-tbtn" id="lbReset" title="重置适应窗口 (0)">重置</button>
+          <button class="btn" id="lbOpenLocal" style="display:none;height:26px;font-size:11.5px">用本地工具打开</button>
+          <button class="btn" id="lbOpenDir" style="display:none;height:26px;font-size:11.5px">打开目录</button>
+          <button class="icon-btn" id="closeLightbox" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="lb-viewport" id="lbViewport" title="滚轮缩放 · 按住拖动平移 · 双击放大/还原">
+        <img id="lbImg" alt="图片预览" draggable="false" />
+      </div>
+      <div class="modal-ft" style="padding:6px 14px">
+        <span style="font-size:11px;color:var(--text-3)">滚轮缩放 · 按住左键拖动平移 · 双击放大/还原 · 快捷键 +/- 缩放 · L/R 旋转 · 0 重置</span>
+        <span id="lbDims" style="font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom-Right Incoming Task Notification Toast Host -->
+  <div class="incoming-toast-host" id="incomingToastHost" aria-live="polite"></div>
+
+  <!-- Attach Text / Link Modal (§4.6) -->
+  <div class="modal-layer" id="attachTextModal">
+    <div class="modal-box attach-modal-box">
+      <div class="modal-hd"><strong>粘贴文本或链接作为只读附件</strong><button class="icon-btn" id="closeAttachText">✕</button></div>
+      <div class="modal-body">
+        <div style="display:flex;flex-direction:column;gap:4px">
+          <label style="font-size:11px;color:var(--text-3)">附件名称（可选，默认自动命名 .txt）</label>
+          <input class="native-input" id="atName" placeholder="例如：错误日志.txt 或 排查链接.md" />
+        </div>
+        <div class="s-field" style="flex:1;min-height:0">
+          <label style="font-size:11px;color:var(--text-3)">文本内容或相关链接（保存到任务独立只读附件目录）</label>
+          <textarea class="native-ta" id="atContent" style="flex:1;min-height:180px" placeholder="粘贴报错堆栈、接口 URL、文档链接或补充片段..."></textarea>
+        </div>
+      </div>
+      <div class="modal-ft">
+        <span style="font-size:11px;color:var(--text-3)">仅只读挂载，不污染代码仓库</span>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelAttachText">取消</button>
+          <button class="btn primary" id="confirmAttachText">保存为只读附件</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Command Palette -->
+  <div class="modal-layer" id="cmdModal">
+    <div class="modal-box cmd-modal-box">
+      <input id="cmdInput" type="text" class="native-input" placeholder="搜索任务、同步来源、重检工位或切换主题..." />
+      <div id="cmdList" class="cmd-list"></div>
+    </div>
+  </div>
+
+  <!-- 3-Way Quit Protection Modal (§5.1 / H2) -->
+  <div class="modal-layer" id="quitModal">
+    <div class="modal-box compact-modal-box">
+      <div class="modal-hd">
+        <div>
+          <h3>当前仍有 <span id="quitCnt" style="color:var(--warn)">0</span> 个活跃执行任务</h3>
+          <p>选择退出方式：可脱离的会话将在后台继续执行，下次打开自动重连同步。</p>
+        </div>
+      </div>
+      <div class="modal-body" id="quitPlanDetail"></div>
+      <div class="modal-ft" style="justify-content:flex-end">
+        <button class="btn" id="qCancel">取消</button>
+        <button class="btn danger" id="qAbort">中止全部并退出</button>
+        <button class="btn primary" id="qKeep">仅关面板（保留后台）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Inline Field Edit Popover (Status / Assignee / Priority / Due / Progress / Tags) -->
+  <div class="inline-pop" id="inlineEditPop" role="dialog" aria-hidden="true"></div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

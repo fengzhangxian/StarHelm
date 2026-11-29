@@ -1,0 +1,496 @@
+package desktop
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/url"
+	"sync"
+	"sync/atomic"
+
+	"github.com/egoist/mygo"
+)
+
+const frontendURL = "mygo://localhost/"
+
+// Preload bridge exposing window.starhelmCall strictly to the embedded mygo://localhost/ page (§4.9).
+const bridgeScript = `
+(() => {
+  if (window !== window.top || !window.mygo) return;
+  if (!((location.protocol === 'mygo:' && location.host === 'localhost') ||
+        (location.protocol === 'http:' && location.host === 'mygo.localhost'))) return;
+  Object.defineProperty(window, 'starhelmCall', {
+    value: (action, payload) => window.mygo.call('StarHelm.Call', action, payload ?? null)
+  });
+})();`
+
+type Options struct {
+	StartSilent    bool
+	CloseToTray    bool
+	MinimizeToTray bool
+	GlassEnabled   bool
+	BlurStrength   string
+	ColorMode      string // dark | light | system
+	OnSyncTray     func()
+	OnToggleDND    func()
+	OnBeforeExit   func() bool // lock-free check; returns true if quit can proceed immediately
+}
+
+// Controller exposes native desktop window, tray, dialog, and notification operations to the business layer.
+type Controller struct {
+	window         atomic.Pointer[mygo.Window]
+	tray           atomic.Pointer[mygo.Tray]
+	closeToTray    atomic.Bool
+	minimizeToTray atomic.Bool
+	quitting       atomic.Bool
+	winVisible     atomic.Bool
+	lastBadge      atomic.Bool
+	dialogBusy     atomic.Bool
+
+	evalCh       chan string
+	evalOnce     sync.Once
+	mu           sync.Mutex
+	onBeforeExit func() bool
+}
+
+func NewController() *Controller {
+	c := &Controller{evalCh: make(chan string, 64)}
+	c.winVisible.Store(true)
+	return c
+}
+
+func (c *Controller) SetTrayBehavior(minimize, close bool) {
+	c.minimizeToTray.Store(minimize)
+	c.closeToTray.Store(close)
+}
+
+func (c *Controller) ShowAndFocus() {
+	mygo.RunOnMain(func() {
+		win := c.window.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		if win.IsMinimized() {
+			win.Restore()
+		}
+		win.Show()
+		win.Focus()
+	})
+}
+
+func (c *Controller) HideToTray() {
+	mygo.RunOnMain(func() {
+		win := c.window.Load()
+		if win != nil && !win.IsDestroyed() {
+			win.Hide()
+		}
+	})
+}
+
+func (c *Controller) Minimize() {
+	mygo.RunOnMain(func() {
+		win := c.window.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		if c.minimizeToTray.Load() {
+			win.Hide()
+		} else {
+			win.Minimize()
+		}
+	})
+}
+
+func (c *Controller) ToggleMaximize() {
+	mygo.RunOnMain(func() {
+		win := c.window.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		if win.IsMaximized() {
+			win.Unmaximize()
+		} else {
+			win.Maximize()
+		}
+	})
+}
+
+func (c *Controller) RequestClose() {
+	mygo.RunOnMain(func() {
+		win := c.window.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		if c.closeToTray.Load() {
+			win.Hide()
+			return
+		}
+		c.RequestQuit()
+	})
+}
+
+func (c *Controller) RequestQuit() {
+	c.mu.Lock()
+	check := c.onBeforeExit
+	c.mu.Unlock()
+	if check != nil && !check() {
+		// Active tasks exist -> bring window forward and open 3-way quit dialog (§5.1 / H2)
+		c.ShowAndFocus()
+		c.PushEvent("app:quit-prompt", nil)
+		return
+	}
+	c.ForceQuit()
+}
+
+func (c *Controller) ForceQuit() {
+	c.quitting.Store(true)
+	mygo.RunOnMain(func() {
+		mygo.App.Quit()
+	})
+}
+
+// ApplyVibrancy updates Windows 11 Acrylic/Mica vibrancy AND OS Dark/Light backdrop tint in real time!
+func (c *Controller) ApplyVibrancy(glassEnabled bool, blurStrength, colorMode string) {
+	mygo.RunOnMain(func() {
+		applyThemeSource(colorMode)
+		win := c.window.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		win.SetVibrancy(vibrancyFor(glassEnabled, blurStrength))
+	})
+}
+
+func applyThemeSource(colorMode string) {
+	switch colorMode {
+	case "light":
+		mygo.Theme.SetSource(mygo.ThemeLight)
+	case "system":
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+	default:
+		mygo.Theme.SetSource(mygo.ThemeDark)
+	}
+}
+
+func vibrancyFor(glassEnabled bool, blurStrength string) mygo.Vibrancy {
+	if !glassEnabled || blurStrength == "off" {
+		return mygo.VibrancyNone
+	}
+	if blurStrength == "soft" {
+		return mygo.VibrancyMica
+	}
+	return mygo.VibrancyAcrylic
+}
+
+// Notify displays a native Windows desktop notification and restores the window on click (§4.5 / D1).
+func (c *Controller) Notify(title, body string, silent bool) {
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		Title:  title,
+		Body:   body,
+		Silent: silent,
+		Image:  AppIcon(true),
+	})
+	n.OnClick(func() { c.ShowAndFocus() })
+	_ = n.Show()
+}
+
+// PlaySound plays one of the built-in notification sound presets via native Windows audio.
+func (c *Controller) PlaySound(preset string, volume int) {
+	PlaySoundPreset(preset, volume)
+}
+
+// UpdateTray refreshes the system tray tooltip (separate running / needsMe / review counts) and badge icon (§5.1).
+func (c *Controller) UpdateTray(running, needsMe, review int) {
+	hasAttn := (needsMe + review) > 0
+	tip := fmt.Sprintf("星舵 StarHelm · 执行中 %d · 待我处理 %d · 待验收 %d", running, needsMe, review)
+	mygo.RunOnMain(func() {
+		tr := c.tray.Load()
+		if tr == nil {
+			return
+		}
+		tr.SetToolTip(tip)
+		if c.lastBadge.Swap(hasAttn) != hasAttn {
+			_ = tr.SetIcon(AppIcon(hasAttn), false)
+		}
+	})
+}
+
+func (c *Controller) startEvalWorker() {
+	c.evalOnce.Do(func() {
+		go func() {
+			for js := range c.evalCh {
+				if c.quitting.Load() {
+					return
+				}
+				win := c.window.Load()
+				if win == nil || win.IsDestroyed() {
+					continue
+				}
+				_, _ = win.Page().Eval(js)
+			}
+		}()
+	})
+}
+
+// PushEvent delivers real-time JSON events from Go backend straight into the embedded WebView2 UI
+// using a bounded serialized channel (zero unbounded goroutine fanout, skips step chatter while hidden).
+func (c *Controller) PushEvent(event string, payload any) {
+	if c.quitting.Load() {
+		return
+	}
+	win := c.window.Load()
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	// While hidden/minimized, skip noisy incremental step pushes; visibility restore triggers a fresh snapshot (§5.4 / I3)
+	if !c.winVisible.Load() && event == "task:step" {
+		return
+	}
+	evJSON, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	plJSON, err := json.Marshal(payload)
+	if err != nil {
+		plJSON = []byte("null")
+	}
+	js := fmt.Sprintf(`window.__starhelmEvent && window.__starhelmEvent(%s, %s);`, string(evJSON), string(plJSON))
+	c.startEvalWorker()
+	select {
+	case c.evalCh <- js:
+	default:
+		// Channel full under burst: drop oldest queued push so the newest state/event is preserved
+		select {
+		case <-c.evalCh:
+		default:
+		}
+		select {
+		case c.evalCh <- js:
+		default:
+		}
+	}
+}
+
+// PickFile opens a native Windows file dialog and returns the selected path (empty if cancelled).
+func (c *Controller) PickFile(ctx context.Context, title string) (string, error) {
+	win := c.window.Load()
+	if win == nil || win.IsDestroyed() {
+		return "", errors.New("主窗口未就绪")
+	}
+	if !c.dialogBusy.CompareAndSwap(false, true) {
+		return "", errors.New("已有文件选择框打开")
+	}
+	defer c.dialogBusy.Store(false)
+	if title == "" {
+		title = "选择要附加的文件"
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: title})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+// PickFolder opens a native Windows directory dialog for adding a code repo or non-code folder.
+func (c *Controller) PickFolder(ctx context.Context, title string) (string, error) {
+	win := c.window.Load()
+	if win == nil || win.IsDestroyed() {
+		return "", errors.New("主窗口未就绪")
+	}
+	if !c.dialogBusy.CompareAndSwap(false, true) {
+		return "", errors.New("已有目录选择框打开")
+	}
+	defer c.dialogBusy.Store(false)
+	if title == "" {
+		title = "选择本地代码仓库或工作目录"
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: title, Directory: true})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+type bridge struct {
+	ctrl *Controller
+	call func(context.Context, string, json.RawMessage) (any, error)
+}
+
+func (b bridge) Call(ctx context.Context, action string, payload json.RawMessage) (any, error) {
+	win := b.ctrl.window.Load()
+	page := mygo.CallerPage(ctx)
+	if page == nil || win == nil || page != win.Page() || !isFrontendURL(page.URL()) {
+		return nil, errors.New("desktop: bridge restricted to embedded StarHelm UI")
+	}
+	return b.call(ctx, action, payload)
+}
+
+func isFrontendURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return false
+	}
+	return (u.Scheme == "mygo" && u.Host == "localhost") || (u.Scheme == "http" && u.Host == "mygo.localhost")
+}
+
+// Run owns the MyGo native event loop on the main OS thread.
+func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, string, json.RawMessage) (any, error)) error {
+	if assets == nil || call == nil {
+		return errors.New("desktop: assets and call callback required")
+	}
+	c.SetTrayBehavior(opts.MinimizeToTray, opts.CloseToTray)
+	c.winVisible.Store(!opts.StartSilent)
+	c.mu.Lock()
+	c.onBeforeExit = opts.OnBeforeExit
+	c.mu.Unlock()
+
+	mygo.App.SetName("星舵 StarHelm")
+	mygo.SetFrontend(assets)
+	mygo.BindAs("StarHelm", bridge{ctrl: c, call: call})
+
+	var startupErr error
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		c.quitting.Store(true)
+		c.window.Store(nil)
+	})
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if tr := c.tray.Swap(nil); tr != nil {
+			tr.Destroy()
+		}
+	})
+
+	mygo.App.WhenReady(func() {
+		applyThemeSource(opts.ColorMode)
+		vib := vibrancyFor(opts.GlassEnabled, opts.BlurStrength)
+		// Transparent: true + omitted BackgroundColor puts the window in WS_EX_NOREDIRECTIONBITMAP
+		// with RGBA(0,0,0,0) WebView2 default background so Windows 11 DWM Acrylic/Mica blur shines through at 0%-100%!
+		win, err := createWindowSafe(mygo.WindowOptions{
+			Title:             "星舵 StarHelm",
+			Width:             1380,
+			Height:            860,
+			MinWidth:          960,
+			MinHeight:         520,
+			TitleBarStyle:     mygo.TitleBarHidden,
+			TitleBarHeight:    40,
+			HideWindowButtons: true,
+			Transparent:       true,
+			Vibrancy:          vib,
+			Hidden:            true,
+			Page: mygo.PageOptions{
+				PreloadScript: bridgeScript,
+				DevTools:      mygo.DevToolsDisabled,
+			},
+		})
+		if err != nil {
+			startupErr = err
+			mygo.App.Quit()
+			return
+		}
+		win.SetActiveAppearance(true)
+		win.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
+			if !isFrontendURL(e.URL) {
+				e.PreventDefault()
+			}
+		})
+		win.Page().SetWindowOpenHandler(func(mygo.WindowOpenRequest) *mygo.WindowOptions { return nil })
+
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if c.quitting.Load() {
+				return
+			}
+			if c.closeToTray.Load() {
+				e.PreventDefault()
+				win.Hide()
+				return
+			}
+			if opts.OnBeforeExit != nil && !opts.OnBeforeExit() {
+				e.PreventDefault()
+				c.PushEvent("app:quit-prompt", nil)
+			}
+		})
+		win.OnMinimize(func() {
+			c.winVisible.Store(false)
+			c.PushEvent("window:visibility", map[string]bool{"visible": false})
+			if c.minimizeToTray.Load() {
+				win.Hide()
+			}
+		})
+		win.OnHide(func() {
+			c.winVisible.Store(false)
+			c.PushEvent("window:visibility", map[string]bool{"visible": false})
+		})
+		win.OnShow(func() {
+			c.winVisible.Store(true)
+			c.PushEvent("window:visibility", map[string]bool{"visible": true})
+		})
+		win.OnFocus(func() {
+			if !c.winVisible.Swap(true) {
+				c.PushEvent("window:visibility", map[string]bool{"visible": true})
+			}
+		})
+		win.OnFileDrop(func(e *mygo.FileDropEvent) {
+			if len(e.Paths) > 0 {
+				c.PushEvent("window:filedrop", map[string]any{"paths": e.Paths})
+			}
+		})
+
+		icon := AppIcon(false)
+		_ = win.SetIcon(icon)
+
+		tr, err := mygo.NewTray(mygo.TrayOptions{
+			ID:      "starhelm",
+			ToolTip: "星舵 StarHelm",
+			Icon:    icon,
+			Menu: mygo.NewMenu([]*mygo.MenuItem{
+				{Label: "打开星舵主面板", Click: func(*mygo.MenuItem, *mygo.Window) { c.ShowAndFocus() }},
+				{Label: "立即同步来源", Click: func(*mygo.MenuItem, *mygo.Window) {
+					if opts.OnSyncTray != nil {
+						go opts.OnSyncTray()
+					}
+				}},
+				{Label: "切换免打扰模式", Click: func(*mygo.MenuItem, *mygo.Window) {
+					if opts.OnToggleDND != nil {
+						go opts.OnToggleDND()
+					}
+				}},
+				{Label: "外观与系统设置", Click: func(*mygo.MenuItem, *mygo.Window) {
+					c.ShowAndFocus()
+					c.PushEvent("app:open-settings", nil)
+				}},
+				mygo.Separator(),
+				{Label: "退出星舵程序", Click: func(*mygo.MenuItem, *mygo.Window) { c.RequestQuit() }},
+			}),
+		})
+		if err != nil {
+			log.Printf("StarHelm tray: %v", err)
+		} else {
+			tr.OnClick(func() { c.ShowAndFocus() })
+			c.tray.Store(tr)
+		}
+
+		c.window.Store(win)
+		if err := win.Page().LoadURL(frontendURL); err != nil {
+			startupErr = fmt.Errorf("desktop: load frontend: %w", err)
+			mygo.App.Quit()
+			return
+		}
+		if !opts.StartSilent {
+			win.Show()
+		}
+	})
+
+	err := mygo.App.Run()
+	return errors.Join(startupErr, err)
+}
+
+func createWindowSafe(opts mygo.WindowOptions) (win *mygo.Window, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("desktop: create WebView2 window: %v", r)
+		}
+	}()
+	return mygo.NewWindow(opts), nil
+}

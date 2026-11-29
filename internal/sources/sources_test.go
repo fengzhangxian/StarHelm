@@ -1,0 +1,580 @@
+package sources
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"starhelm/internal/domain"
+	"starhelm/internal/store"
+)
+
+type fakeAdapter struct {
+	id         string
+	name       string
+	items      []domain.Task
+	fetchErr   error
+	wbErr      error
+	wbCount    int
+	lastWBNote string
+}
+
+func (f *fakeAdapter) ID() string   { return f.id }
+func (f *fakeAdapter) Name() string { return f.name }
+func (f *fakeAdapter) FetchOpen(context.Context, domain.AppSettings) (FetchResult, error) {
+	if f.fetchErr != nil {
+		return FetchResult{}, f.fetchErr
+	}
+	projs := map[string]bool{}
+	for _, it := range f.items {
+		if it.SourceProjectID != "" {
+			projs[it.SourceProjectID] = true
+		}
+	}
+	return FetchResult{Tasks: f.items, FetchedProjects: projs, Complete: true}, nil
+}
+func (f *fakeAdapter) Writeback(_ context.Context, _ domain.AppSettings, _ domain.Task, note string) (string, error) {
+	if f.wbErr != nil {
+		return "", f.wbErr
+	}
+	f.wbCount++
+	f.lastWBNote = note
+	return "", nil
+}
+func (f *fakeAdapter) CreateRemoteTask(_ context.Context, _ domain.AppSettings, t domain.Task) (domain.Task, error) {
+	t.ExternalID = "remote-created-1"
+	return t, nil
+}
+func (f *fakeAdapter) UpdateRemoteTask(_ context.Context, _ domain.AppSettings, _ domain.Task) error {
+	return nil
+}
+
+func TestDingTalkParserAndCompletionNote(t *testing.T) {
+	content := "出处：测试群 @我\n要做：排查导出 504 超时\n验收：5000 条导出在 5 秒内完成\n锚点：conv_987654\n【进展】11-28 09:00 已定位慢查询"
+	parsed := ParseDingTalkFromDida("问题排查", "排查导出 504", content, []string{"钉钉"}, nil)
+	if !parsed.IsDingTalk || parsed.Anchor != "conv_987654" || parsed.Category != "问题排查" {
+		t.Fatalf("unexpected parse: %+v", parsed)
+	}
+	if len(parsed.Fields) < 3 || !strings.Contains(parsed.LatestProgress, "已定位慢查询") {
+		t.Fatalf("missing structured fields or progress: %+v", parsed)
+	}
+	note := FormatDidaCompletionNote(time.Date(2026, 11, 28, 14, 5, 0, 0, time.Local), "优化导出流式查询，单测全过")
+	if !strings.HasPrefix(note, "【完成】11-28 14:05 依据：") {
+		t.Fatalf("unexpected completion format: %s", note)
+	}
+
+	// Yunxiao rich-text {"htmlValue":"..."} unwrapping & HTML stripping
+	rich := `{"htmlValue":" <article class=\"4ever-article\"> <p style=\"text-align:left;\">修复角色权限校验&amp;日志</p> <p>补充单测</p> </article>"}`
+	cleaned := cleanRichDescription(rich)
+	if strings.Contains(cleaned, "htmlValue") || strings.Contains(cleaned, "<p") || !strings.Contains(cleaned, "修复角色权限校验&日志") || !strings.Contains(cleaned, "补充单测") {
+		t.Fatalf("unexpected cleaned rich description: %q", cleaned)
+	}
+}
+
+func TestSyncerDedupSourceUpdatesAndWritebackIdempotency(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+
+	dida := &fakeAdapter{
+		id:   "dida365",
+		name: "滴答清单",
+		items: []domain.Task{
+			{Source: domain.SourceDingTalkDida, ExternalID: "ext-1", SourceProjectID: "p1", Title: "排查 504", LatestProgress: "【进展】v1"},
+			{Source: domain.SourceDida, ExternalID: "ext-2", SourceProjectID: "p1", Title: "待自动归档任务"},
+		},
+	}
+	broken := &fakeAdapter{id: "yunxiao", name: "云效", fetchErr: errors.New("network timeout")}
+
+	syncer := NewSyncer(st, dida, broken)
+	cfg := domain.DefaultSettings()
+
+	// Sync 3 times -> idempotent (A1/A3), broken source doesn't block healthy source (§4.2)
+	for i := 0; i < 3; i++ {
+		sts := syncer.SyncAll(ctx, cfg)
+		if !sts[0].Ready || sts[1].Ready {
+			t.Fatalf("expected dida ready and yunxiao degraded: %+v", sts)
+		}
+	}
+	all, _ := st.ListTasks(ctx)
+	if len(all) != 2 {
+		t.Fatalf("expected 2 deduplicated tasks, got %d", len(all))
+	}
+
+	// Mark ext-1 as running; update its progress at source -> must flag SourceChanged without resetting status (§4.2)
+	t1, _ := st.FindByExternalID(ctx, domain.SourceDingTalkDida, "ext-1")
+	t1.Status = domain.StatusRunning
+	_ = st.SaveTask(ctx, *t1)
+
+	dida.items = []domain.Task{
+		{Source: domain.SourceDingTalkDida, ExternalID: "ext-1", SourceProjectID: "p1", Title: "排查 504", LatestProgress: "【进展】v2 新线索"},
+		// ext-2 removed at source -> inbox card must auto-archive (§4.2)
+	}
+	syncer.SyncAll(ctx, cfg)
+
+	t1After, _ := st.GetTask(ctx, t1.ID)
+	if t1After.Status != domain.StatusRunning || !t1After.SourceChanged || !strings.Contains(t1After.SourceUpdateMsg, "v2 新线索") {
+		t.Fatalf("running card update rule violated: %+v", t1After)
+	}
+	t2After, _ := st.FindByExternalID(ctx, domain.SourceDida, "ext-2")
+	if t2After.Status != domain.StatusArchived {
+		t.Fatalf("expected inbox task closed at source to auto-archive, got %s", t2After.Status)
+	}
+
+	// Writeback failure -> retry -> idempotency (F4)
+	dida.wbErr = errors.New("offline")
+	if _, err := syncer.Writeback(ctx, cfg, *t1After, "验证通过"); err == nil {
+		t.Fatalf("expected error while offline")
+	}
+	dida.wbErr = nil
+	if _, err := syncer.Writeback(ctx, cfg, *t1After, "验证通过"); err != nil {
+		t.Fatalf("expected writeback retry to succeed: %v", err)
+	}
+	if _, err := syncer.Writeback(ctx, cfg, *t1After, "验证通过"); err != nil {
+		t.Fatalf("expected idempotent repeat writeback to succeed: %v", err)
+	}
+	if dida.wbCount != 1 {
+		t.Fatalf("expected exactly 1 upstream writeback call, got %d", dida.wbCount)
+	}
+}
+
+func TestDidaOAuthPKCEAndCustomHeaders(t *testing.T) {
+	// 1. Custom headers parser (JSON + Key: Value lines)
+	h1 := ParseCustomHeaders(`{"X-Test":"123","X-Mode":"local"}`)
+	if h1["X-Test"] != "123" || h1["X-Mode"] != "local" {
+		t.Fatalf("unexpected JSON headers: %+v", h1)
+	}
+	h2 := ParseCustomHeaders("X-Api-Key: abc\n# comment\nX-Org: win")
+	if h2["X-Api-Key"] != "abc" || h2["X-Org"] != "win" {
+		t.Fatalf("unexpected line headers: %+v", h2)
+	}
+
+	// 2. End-to-end RFC 8414 + RFC 7591 + PKCE S256 OAuth flow against local mock server
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"authorization_endpoint": srv.URL + "/oauth/authorize",
+			"token_endpoint":         srv.URL + "/oauth/token",
+			"registration_endpoint":  srv.URL + "/oauth/register",
+		})
+	})
+	mux.HandleFunc("/oauth/register", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"client_id": "dyn-client-1"})
+	})
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.FormValue("code") != "auth-code-xyz" || r.FormValue("code_verifier") == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "tok-live-999",
+			"refresh_token": "ref-live-888",
+			"expires_in":    3600,
+		})
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	res, err := AuthorizeDidaOAuth(context.Background(), srv.URL, func(authURL string) error {
+		u, err := url.Parse(authURL)
+		if err != nil {
+			return err
+		}
+		q := u.Query()
+		if q.Get("code_challenge_method") != "S256" || q.Get("client_id") != "dyn-client-1" {
+			t.Errorf("missing PKCE/client params in %s", authURL)
+		}
+		cb := q.Get("redirect_uri") + "?code=auth-code-xyz&state=" + url.QueryEscape(q.Get("state"))
+		go func() {
+			resp, err := http.Get(cb)
+			if err == nil && resp != nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("AuthorizeDidaOAuth: %v", err)
+	}
+	if res.AccessToken != "tok-live-999" || res.RefreshToken != "ref-live-888" || res.ExpiresAt == "" {
+		t.Fatalf("unexpected OAuthResult: %+v", res)
+	}
+
+	// 3. Multi-object concatenated NDJSON decoding (actual mcp.dida365.com response shape!)
+	ndjson := "{\"id\":\"p1\",\"name\":\"任务\"}\n{\"id\":\"p2\",\"name\":\"问题排查\"}\n{\"id\":\"inbox\",\"name\":\"Inbox\"}"
+	objs := decodeJSONObjects(ndjson, "projects")
+	if len(objs) != 3 || strAny(objs[1]["name"]) != "问题排查" {
+		t.Fatalf("expected 3 decoded NDJSON objects, got %d: %+v", len(objs), objs)
+	}
+}
+
+func TestTimeRangeTimezoneAndFilterPruning(t *testing.T) {
+	// 1. Timezone parsing: +0800 must NOT shift by +8h (regression for 18:00+0800 -> 11-29 02:00 bug)
+	lt, ok := parseSourceTime("2026-11-28T18:00:00+0800")
+	if !ok || lt.Year() != 2026 || lt.Month() != 11 || lt.Day() != 28 || lt.Hour() != 18 || lt.Minute() != 0 {
+		t.Fatalf("unexpected parsed +0800 time: ok=%v t=%v", ok, lt)
+	}
+	if got := formatShortDue("2027-01-18T00:00:00+0800"); got != "01-18" {
+		t.Fatalf("expected 01-18 (not 01-18 08:00), got %q", got)
+	}
+
+	// 2. Dida client-side time-window guard: "today" rejects 2027-01-18 while keeping spanning today tasks
+	startISO := "2026-11-28T00:00:00+08:00"
+	endISO := "2026-11-28T23:59:59+08:00"
+	if didaTaskMatchesWindow("2027-01-16T00:00:00+0800", "2027-01-18T00:00:00+0800", startISO, endISO) {
+		t.Fatalf("expected 2027-01-18 task to be excluded by today window")
+	}
+	if !didaTaskMatchesWindow("2026-11-27T09:00:00+0800", "2026-11-28T18:00:00+0800", startISO, endISO) {
+		t.Fatalf("expected task due today (2026-11-28 18:00) to match today window")
+	}
+	if didaTaskMatchesWindow("", "", startISO, endISO) {
+		t.Fatalf("expected undated task to be excluded when explicit time window is active")
+	}
+
+	// 3. Yunxiao closed status detection covers 已修复 / 开发完成 / 无需修复 / 暂不修复 / 重复缺陷 / 无法重现
+	for _, st := range []string{"已完成", "已关闭", "已修复", "开发完成", "无需修复", "暂不修复", "重复缺陷", "无法重现"} {
+		if !isYunxiaoClosedStatus(st) {
+			t.Fatalf("expected %q to be treated as closed", st)
+		}
+	}
+	for _, st := range []string{"待处理", "待确认", "处理中", "开发中", "再次打开", "待验收"} {
+		if isYunxiaoClosedStatus(st) {
+			t.Fatalf("expected %q to remain open", st)
+		}
+	}
+	// Multi-select Yunxiao status filtering
+	sel := []string{"待确认", "待处理", "处理中", "再次打开"}
+	if !matchesYunxiaoStatusFilter("custom", sel, "", "处理中", "100010") {
+		t.Fatalf("expected 处理中 to match selected statuses")
+	}
+	if matchesYunxiaoStatusFilter("custom", sel, "", "已修复", "29") {
+		t.Fatalf("expected 已修复 to be excluded by selected statuses")
+	}
+	if matchesYunxiaoStatusFilter("open", nil, "", "已修复", "29") {
+		t.Fatalf("expected 已修复 to be excluded in default open scope")
+	}
+
+	// 4. Syncer prunes stale Dida inbox<userId> task when Complete==true and restores it when filter widens
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	dida := &fakeAdapter{
+		id:   "dida365",
+		name: "滴答清单",
+		items: []domain.Task{
+			{Source: domain.SourceDida, ExternalID: "future-1", SourceProjectID: "inbox1019626551", SourceProject: "收集箱", Title: "明年夏宇结婚", DueAt: "01-18"},
+			{Source: domain.SourceDingTalkDida, ExternalID: "today-1", SourceProjectID: "proj-work", SourceProject: "问题排查", Title: "今日排查", DueAt: "今日"},
+		},
+	}
+	syncer := NewSyncer(st, dida)
+	cfg := domain.DefaultSettings()
+	syncer.SyncAll(ctx, cfg)
+
+	// Narrow filter -> adapter only returns today-1 (with FetchedProjects={"proj-work": true}, NOT "inbox1019626551")
+	dida.items = []domain.Task{
+		{Source: domain.SourceDingTalkDida, ExternalID: "today-1", SourceProjectID: "proj-work", SourceProject: "问题排查", Title: "今日排查", DueAt: "今日"},
+	}
+	syncer.SyncAll(ctx, cfg)
+	fAfter, _ := st.FindByExternalID(ctx, domain.SourceDida, "future-1")
+	if fAfter == nil || fAfter.Status != domain.StatusArchived {
+		t.Fatalf("expected stale inbox1019626551 task to be archived on complete sync, got %+v", fAfter)
+	}
+
+	// Widen filter back -> future-1 returns and MUST automatically restore to StatusInbox!
+	dida.items = append(dida.items, domain.Task{
+		Source: domain.SourceDida, ExternalID: "future-1", SourceProjectID: "inbox1019626551", SourceProject: "收集箱", Title: "明年夏宇结婚", DueAt: "01-18",
+	})
+	syncer.SyncAll(ctx, cfg)
+	fRestored, _ := st.FindByExternalID(ctx, domain.SourceDida, "future-1")
+	if fRestored == nil || fRestored.Status != domain.StatusInbox {
+		t.Fatalf("expected archived task to restore to inbox when filter widens, got %+v", fRestored)
+	}
+}
+
+func TestYunxiaoCommentNoSilentLocalDrift(t *testing.T) {
+	ctx := context.Background()
+	yx := &YunxiaoAdapter{}
+	task := domain.Task{Source: domain.SourceYunxiao, SourceOrgID: "org-1", ExternalID: "wi-1"}
+	cfg := domain.DefaultSettings()
+
+	if _, _, _, err := yx.UpdateComment(ctx, cfg, task, "1964584", "新内容"); err == nil {
+		t.Fatalf("expected UpdateComment to return explicit error instead of silent local drift")
+	}
+	if _, _, err := yx.DeleteComment(ctx, cfg, task, "1964584"); err == nil {
+		t.Fatalf("expected DeleteComment to return explicit error instead of silent local deletion")
+	}
+}
+
+func TestDingTalkNativeScheduleFilterAndTriage(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	// 2026-11-28 is Saturday; 2026-11-30 is Monday
+	sat1938 := time.Date(2026, 11, 28, 19, 38, 0, 0, loc)
+	mon1030 := time.Date(2026, 11, 30, 10, 30, 0, 0, loc)
+	mon2300 := time.Date(2026, 11, 30, 23, 0, 0, 0, loc)
+
+	cfg := domain.DefaultSettings()
+	cfg.DingTalkActiveDays = []int{1, 2, 3, 4, 5}
+	cfg.DingTalkStartTime = "09:00"
+	cfg.DingTalkEndTime = "22:00"
+	cfg.DingTalkAtMeAlways = true
+	cfg.DingTalkWatchGroups = []string{"研发沟通群"}
+
+	// 1. Schedule gate: Mon 10:30 active, Sat 19:38 inactive, Mon 23:00 inactive
+	if !IsDingTalkActiveTime(cfg, mon1030) {
+		t.Fatalf("expected Monday 10:30 to be inside Mon-Fri 09:00-22:00")
+	}
+	if IsDingTalkActiveTime(cfg, sat1938) {
+		t.Fatalf("expected Saturday 19:38 to be outside Mon-Fri schedule")
+	}
+	if IsDingTalkActiveTime(cfg, mon2300) {
+		t.Fatalf("expected Monday 23:00 to be outside 09:00-22:00")
+	}
+	// Enabling Saturday (6) makes Sat 19:38 active!
+	cfgSat := cfg
+	cfgSat.DingTalkActiveDays = []int{1, 2, 3, 4, 5, 6}
+	if !IsDingTalkActiveTime(cfgSat, sat1938) {
+		t.Fatalf("expected Saturday 19:38 to be active when Saturday is selected")
+	}
+
+	// 2. Event filtering: @me passes on Saturday when DingTalkAtMeAlways=true, blocked when false
+	atMeta := DingTalkEventMeta{MsgID: "m1", CID: "cid1", ConvName: "研发沟通群", Sender: "Protea", Text: "@张工 看下推荐流"}
+	if eff, ok := ShouldAcceptDingTalkEvent("at-me", atMeta, cfg, nil, false, sat1938); !ok || eff != "at-me" {
+		t.Fatalf("expected @me to pass 24/7 when DingTalkAtMeAlways=true")
+	}
+	cfgNoAlways := cfg
+	cfgNoAlways.DingTalkAtMeAlways = false
+	if _, ok := ShouldAcceptDingTalkEvent("at-me", atMeta, cfgNoAlways, nil, false, sat1938); ok {
+		t.Fatalf("expected @me to respect active schedule when DingTalkAtMeAlways=false")
+	}
+
+	// Watch group passes during active hours, blocked on Saturday when Sat not selected
+	grpMeta := DingTalkEventMeta{MsgID: "m2", CID: "cid1", ConvName: "研发沟通群", Sender: "Protea", Text: "麻烦排查下社区曝光问题"}
+	if _, ok := ShouldAcceptDingTalkEvent("group", grpMeta, cfg, nil, false, sat1938); ok {
+		t.Fatalf("expected group msg on Saturday to be blocked when Sat not in active days")
+	}
+	if eff, ok := ShouldAcceptDingTalkEvent("group", grpMeta, cfgSat, nil, false, sat1938); !ok || eff != "group" {
+		t.Fatalf("expected watch-group msg to pass on Saturday when Sat is enabled")
+	}
+
+	// Bot & alert keywords + ignoreUsers + blockAtMeIgnored + watchSelfReply
+	botMeta := DingTalkEventMeta{MsgID: "m3", CID: "cid1", ConvName: "项目开发沟通群", Sender: "后台监控告警", Text: "告警", IsBot: false}
+	if _, ok := ShouldAcceptDingTalkEvent("group", botMeta, cfgSat, nil, false, sat1938); ok {
+		t.Fatalf("expected alert/monitor sender to be filtered out by ignore keywords")
+	}
+	cfgBlk := cfgSat
+	cfgBlk.DingTalkIgnoreUsers = []string{"测试机器人"}
+	cfgBlk.DingTalkBlockAtMeIgnored = true
+	if _, ok := ShouldAcceptDingTalkEvent("at-me", DingTalkEventMeta{MsgID: "m4", CID: "cid1", Sender: "测试机器人", Text: "@我"}, cfgBlk, nil, false, sat1938); ok {
+		t.Fatalf("expected @me from ignored user to be blocked when DingTalkBlockAtMeIgnored=true")
+	}
+	cfgNoSelf := cfgSat
+	cfgNoSelf.DingTalkWatchSelfReply = false
+	if _, ok := ShouldAcceptDingTalkEvent("self-reply", DingTalkEventMeta{MsgID: "m5", CID: "cid1", Sender: "张工", Text: "已修复上线", IsSelf: true}, cfgNoSelf, map[string]bool{"cid1": true}, true, sat1938); ok {
+		t.Fatalf("expected self-reply to be skipped when DingTalkWatchSelfReply=false")
+	}
+
+	// 3. Triage JSON parsing & body formatting
+	rawJSON := "```json\n{\"action\":\"create\",\"reason\":\"明确要求排查\",\"title\":\"排查社区推荐曝光异常\",\"category\":\"问题排查\",\"priority\":5,\"due\":\"2026-11-30 18:00\",\"todoSummary\":\"排查推荐流曝光为 0 的原因\",\"acceptance\":\"恢复正常曝光\"}\n```"
+	dec, err := parseDingTalkTriageJSON(rawJSON)
+	if err != nil || dec.Action != "create" || dec.Priority != 5 || dec.Title != "排查社区推荐曝光异常" {
+		t.Fatalf("parseDingTalkTriageJSON failed: err=%v dec=%+v", err, dec)
+	}
+	body := FormatDingTalkTaskBody(atMeta, dec)
+	if !strings.Contains(body, "dingtalk:cid1:m1") || !strings.Contains(body, "验收：恢复正常曝光") {
+		t.Fatalf("unexpected formatted DingTalk body: %s", body)
+	}
+}
+
+func TestDiffRemoteComments(t *testing.T) {
+	prev := []domain.TaskComment{
+		{ID: "101", Author: "林工", Content: "请核查线上日志", IsMine: false},
+		{ID: "102", Author: "张工", Content: "正在排查中", IsMine: true},
+	}
+	// 1. Identical -> unchanged
+	if ch, a, _, _ := DiffRemoteComments(prev, prev); ch || a != "" {
+		t.Fatalf("expected identical comments to report changed=false, got ch=%v a=%q", ch, a)
+	}
+	// 2. Teammate edits existing comment -> changed=true, kind="edited"
+	edited := []domain.TaskComment{
+		{ID: "101", Author: "林工", Content: "请核查线上日志（已补充复现账号）", IsMine: false},
+		{ID: "102", Author: "张工", Content: "正在排查中", IsMine: true},
+	}
+	if ch, a, k, sn := DiffRemoteComments(prev, edited); !ch || a != "林工" || k != "edited" || !strings.Contains(sn, "复现账号") {
+		t.Fatalf("expected teammate edit detection, got ch=%v a=%q k=%q sn=%q", ch, a, k, sn)
+	}
+	// 3. Teammate posts new comment -> changed=true, kind="new"
+	added := append(append([]domain.TaskComment(nil), prev...), domain.TaskComment{ID: "103", Author: "陈念鹏", Content: "客户端已发包", IsMine: false})
+	if ch, a, k, _ := DiffRemoteComments(prev, added); !ch || a != "陈念鹏" || k != "new" {
+		t.Fatalf("expected teammate new comment detection, got ch=%v a=%q k=%q", ch, a, k)
+	}
+	// 4. Own comment edited externally -> changed=true, no self notification
+	ownEdit := []domain.TaskComment{
+		prev[0],
+		{ID: "102", Author: "张工", Content: "已定位根因并修复", IsMine: true},
+	}
+	if ch, a, _, _ := DiffRemoteComments(prev, ownEdit); !ch || a != "" {
+		t.Fatalf("expected own edit to update silently without self notification, got ch=%v a=%q", ch, a)
+	}
+}
+
+func TestInstallDWSFromMockReleaseZip(t *testing.T) {
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	fw, err := zw.Create("dws-windows-amd64/dws.exe")
+	if err != nil {
+		t.Fatalf("zip create: %v", err)
+	}
+	_, _ = fw.Write([]byte("MOCK_DWS_BINARY_PAYLOAD"))
+	_ = zw.Close()
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/latest" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.0.99",
+				"assets": []map[string]any{
+					{"name": "dws-windows-amd64.zip", "browser_download_url": srv.URL + "/dws-windows-amd64.zip"},
+					{"name": "dws-windows-arm64.zip", "browser_download_url": srv.URL + "/dws-windows-amd64.zip"},
+				},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		_, _ = w.Write(zipBuf.Bytes())
+	}))
+	defer srv.Close()
+
+	origAPIs := dwsReleaseAPIs
+	dwsReleaseAPIs = []struct {
+		name string
+		url  string
+	}{{name: "Mock Mirror", url: srv.URL + "/latest"}}
+	defer func() { dwsReleaseAPIs = origAPIs }()
+
+	root := t.TempDir()
+	res, err := InstallDWS(context.Background(), root)
+	if err != nil {
+		t.Fatalf("InstallDWS failed: %v", err)
+	}
+	wantPath := filepath.Join(root, "bin", "dws.exe")
+	if res.Path != wantPath || res.Version != "v1.0.99" {
+		t.Fatalf("unexpected InstallDWS result: %+v", res)
+	}
+	got, err := os.ReadFile(wantPath)
+	if err != nil || string(got) != "MOCK_DWS_BINARY_PAYLOAD" {
+		t.Fatalf("unexpected extracted dws.exe content: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestAuditFixesSources(t *testing.T) {
+	// 1. P0-1: Native DingTalk task (externalId="dingtalk:...") must NOT be archived by Dida365 complete sync
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:         "dt_native_1",
+		Source:     domain.SourceDingTalkDida,
+		ExternalID: "dingtalk:cid-abc:msg-123",
+		Title:      "星舵原生直收待办",
+		Status:     domain.StatusInbox,
+	}); err != nil {
+		t.Fatalf("SaveTask native dt: %v", err)
+	}
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:         "dt_dida_owned",
+		Source:     domain.SourceDingTalkDida,
+		ExternalID: "65f1234567890abcdef",
+		Title:      "旧滴答同步待办",
+		Status:     domain.StatusInbox,
+	}); err != nil {
+		t.Fatalf("SaveTask dida owned: %v", err)
+	}
+	dida := &fakeAdapter{id: "dida365", name: "滴答清单", items: nil}
+	syncer := NewSyncer(st, dida)
+	syncer.SyncAll(ctx, domain.DefaultSettings())
+
+	nativeAfter, _ := st.GetTask(ctx, "dt_native_1")
+	if nativeAfter == nil || nativeAfter.Status != domain.StatusInbox {
+		t.Fatalf("native DingTalk task must remain inbox after Dida sync, got %+v", nativeAfter)
+	}
+	didaAfter, _ := st.GetTask(ctx, "dt_dida_owned")
+	if didaAfter == nil || didaAfter.Status != domain.StatusArchived {
+		t.Fatalf("Dida-owned task missing from complete sync should be archived, got %+v", didaAfter)
+	}
+
+	// 2. P1-5: DiffRemoteComments stability when remote comments have empty ID
+	anon := []domain.TaskComment{{ID: "", Author: "张三", CreatedAt: "11-28 10:00", Content: "已复现"}}
+	if changed, author, _, _ := DiffRemoteComments(anon, anon); changed || author != "" {
+		t.Fatalf("identical empty-ID comments must not trigger diff/notification: changed=%v author=%q", changed, author)
+	}
+	anon2 := append(append([]domain.TaskComment(nil), anon...), domain.TaskComment{ID: "", Author: "李四", CreatedAt: "11-28 10:05", Content: "补充截图"})
+	if changed, author, kind, _ := DiffRemoteComments(anon, anon2); !changed || author != "李四" || kind != "new" {
+		t.Fatalf("expected new empty-ID comment detection, got changed=%v author=%q kind=%q", changed, author, kind)
+	}
+
+	// 3. P1-5: MCP mutating tool detection prevents unsafe blind retry
+	for _, mut := range []string{"create_task", "dida__update_task", "delete_work_item", "complete_task", "add_comment"} {
+		if !isMutatingMCPTool(mut) {
+			t.Fatalf("expected %q to be classified as mutating MCP tool", mut)
+		}
+	}
+	for _, ro := range []string{"list_projects", "yunxiao__get_work_item", "search_task"} {
+		if isMutatingMCPTool(ro) {
+			t.Fatalf("expected %q to be classified as read-only MCP tool", ro)
+		}
+	}
+
+	// 4. P1-7: extractJSONBlob handles both JSON arrays and objects after CLI noise
+	arrBlob := extractJSONBlob([]byte("warning: update available\n[{\"id\":1},{\"id\":2}]"))
+	if !strings.HasPrefix(string(arrBlob), "[") {
+		t.Fatalf("expected JSON array prefix, got %q", string(arrBlob))
+	}
+	objBlob := extractJSONBlob([]byte("debug line\n{\"ok\":true,\"items\":[1]}"))
+	if !strings.HasPrefix(string(objBlob), "{") {
+		t.Fatalf("expected JSON object prefix, got %q", string(objBlob))
+	}
+
+	// 5. P1-9: toDidaISO preserves exact instant when converting UTC RFC3339 to local offset
+	gotISO := toDidaISO("2026-11-28T00:00:00Z")
+	parsed, err := time.Parse("2006-01-02T15:04:05-0700", gotISO)
+	if err != nil {
+		t.Fatalf("toDidaISO produced invalid format %q: %v", gotISO, err)
+	}
+	wantUTC := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	if !parsed.Equal(wantUTC) {
+		t.Fatalf("toDidaISO shifted instant: got %v (%q), want %v", parsed.UTC(), gotISO, wantUTC)
+	}
+
+	// 6. Comment chronological timestamp parsing (epoch ms, ISO, short MM-DD HH:MM)
+	t1 := parseTimestampMs("11-28 17:20")
+	t2 := parseTimestampMs("11-28 19:36")
+	t3 := parseTimestampMs("11-28 20:57")
+	if !(t1 > 0 && t1 < t2 && t2 < t3) {
+		t.Fatalf("expected chronological ordering t1<t2<t3, got %d, %d, %d", t1, t2, t3)
+	}
+	if ms := parseTimestampMs(float64(1732785600000)); ms != 1732785600000 {
+		t.Fatalf("expected epoch ms float64 parsed verbatim, got %d", ms)
+	}
+}
