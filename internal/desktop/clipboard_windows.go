@@ -101,6 +101,28 @@ func OpenLocalFile(filePath string) error {
 	return nil
 }
 
+// OpenTextScriptSafe opens text source scripts (such as .js/.mjs/.cjs) safely with the Windows "edit" verb
+// (never executing via WSH "open"), falling back to revealing the file in Windows Explorer.
+func OpenTextScriptSafe(filePath string) error {
+	p := strings.TrimSpace(filePath)
+	if p == "" {
+		return errors.New("文件路径为空")
+	}
+	verb, _ := syscall.UTF16PtrFromString("edit")
+	target, _ := syscall.UTF16PtrFromString(p)
+	r, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	if r > 32 {
+		return nil
+	}
+	cmd := exec.Command("explorer.exe", "/select,"+filepath.Clean(p))
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
 // OpenDingTalk opens the local DingTalk desktop client via its registered URI scheme.
 func OpenDingTalk() error {
 	verb, _ := syscall.UTF16PtrFromString("open")
@@ -126,8 +148,8 @@ func OpenInExplorer(dir string) error {
 
 // OpenExternalURL opens a validated http/https source link in the system default browser (§4.2).
 func OpenExternalURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return errors.New("仅允许打开 http/https 来源链接")
 	}
 	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", u.String())

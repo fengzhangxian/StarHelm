@@ -476,7 +476,7 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 		if incStatus == "" {
 			incStatus = domain.StatusInbox
 		}
-		if cur.Status == domain.StatusArchived && incStatus == domain.StatusInbox {
+		if cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && incStatus == domain.StatusInbox {
 			cur.Status = domain.StatusInbox
 			cur.CompletedAt = nil
 			cur.SourceChanged = false

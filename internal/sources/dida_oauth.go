@@ -46,8 +46,8 @@ func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser fun
 		ep = "https://mcp.dida365.com"
 	}
 	u, err := url.Parse(ep)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return OAuthResult{}, errors.New("滴答 MCP 端点格式无效")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return OAuthResult{}, errors.New("滴答 MCP 端点格式无效，仅支持 http/https 地址")
 	}
 	baseOrigin := u.Scheme + "://" + u.Host
 
@@ -89,6 +89,11 @@ func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser fun
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		if q.Get("state") != state {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "state mismatch")
+			return
+		}
 		if errMsg := q.Get("error"); errMsg != "" {
 			desc := q.Get("error_description")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -98,11 +103,6 @@ func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser fun
 			case errCh <- fmt.Errorf("授权被拒绝或失败: %s %s", errMsg, desc):
 			default:
 			}
-			return
-		}
-		if q.Get("state") != state {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, "state mismatch")
 			return
 		}
 		code := q.Get("code")
@@ -222,6 +222,12 @@ func fetchOAuthMetadata(ctx context.Context, client *http.Client, origin string)
 	}
 	if m.AuthorizationEndpoint == "" || m.TokenEndpoint == "" || m.RegistrationEndpoint == "" {
 		return oauthMeta{}, errors.New("滴答 OAuth 元数据缺少必要端点")
+	}
+	for _, rawEP := range []string{m.AuthorizationEndpoint, m.TokenEndpoint, m.RegistrationEndpoint} {
+		eu, err := url.Parse(strings.TrimSpace(rawEP))
+		if err != nil || (eu.Scheme != "http" && eu.Scheme != "https") || eu.Host == "" {
+			return oauthMeta{}, errors.New("滴答 OAuth 元数据端点协议无效，仅支持 http/https")
+		}
 	}
 	return m, nil
 }

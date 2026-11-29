@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,9 +65,13 @@ func BundledDWSCandidates() []string {
 		return nil
 	}
 	dir := filepath.Dir(exe)
+	binName := "dws"
+	if runtime.GOOS == "windows" {
+		binName = "dws.exe"
+	}
 	return []string{
-		filepath.Join(dir, "tools", "dws.exe"),
-		filepath.Join(dir, "dws.exe"),
+		filepath.Join(dir, "tools", binName),
+		filepath.Join(dir, binName),
 	}
 }
 
@@ -97,7 +102,11 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 	if arch != "arm64" {
 		arch = "amd64"
 	}
-	wantAsset := fmt.Sprintf("dws-windows-%s.zip", arch)
+	goos := runtime.GOOS
+	if goos != "darwin" && goos != "linux" {
+		goos = "windows"
+	}
+	wantAsset := fmt.Sprintf("dws-%s-%s.zip", goos, arch)
 
 	var dlURL, tag, srcName string
 	var lastErr error
@@ -148,6 +157,9 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 	if dlURL == "" {
 		return DWSInstallResult{}, fmt.Errorf("获取 dws 官方下载地址失败: %v", lastErr)
 	}
+	if err := validateDWSDownloadURL(dlURL); err != nil {
+		return DWSInstallResult{}, err
+	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
@@ -156,7 +168,15 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 		return DWSInstallResult{}, err
 	}
 	req.Header.Set("User-Agent", "StarHelm-Desktop/1.0")
-	dlCli := &http.Client{Timeout: 180 * time.Second}
+	dlCli := &http.Client{
+		Timeout: 180 * time.Second,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("下载 dws 重定向次数过多")
+			}
+			return validateDWSDownloadURL(r.URL.String())
+		},
+	}
 	resp, err := dlCli.Do(req)
 	if err != nil {
 		return DWSInstallResult{}, fmt.Errorf("下载 dws 失败: %w", err)
@@ -190,7 +210,7 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 	vCtx, vCancel := context.WithTimeout(ctx, 8*time.Second)
 	defer vCancel()
 	cmd := exec.CommandContext(vCtx, target, "--version")
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	if out, err := cmd.CombinedOutput(); err == nil {
 		if s := strings.TrimSpace(string(out)); s != "" {
 			ver = strings.Fields(s)[len(strings.Fields(s))-1]
@@ -211,16 +231,20 @@ func extractDWSFromZip(zipPath, targetExe string) error {
 	}
 	defer zr.Close()
 
+	wantBin := "dws"
+	if runtime.GOOS == "windows" {
+		wantBin = "dws.exe"
+	}
 	var exeFile *zip.File
 	for _, f := range zr.File {
 		base := strings.ToLower(filepath.Base(f.Name))
-		if !f.FileInfo().IsDir() && base == "dws.exe" {
+		if !f.FileInfo().IsDir() && base == wantBin {
 			exeFile = f
 			break
 		}
 	}
 	if exeFile == nil {
-		return errors.New("下载的压缩包内未找到 dws.exe")
+		return fmt.Errorf("下载的压缩包内未找到 %s", wantBin)
 	}
 
 	rc, err := exeFile.Open()
@@ -229,26 +253,55 @@ func extractDWSFromZip(zipPath, targetExe string) error {
 	}
 	defer rc.Close()
 
-	out, err := os.CreateTemp(filepath.Dir(targetExe), "dws-*.exe.tmp")
+	out, err := os.CreateTemp(filepath.Dir(targetExe), "dws-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpExe := out.Name()
-	if _, err := io.Copy(out, io.LimitReader(rc, 160<<20)); err != nil {
+	n, err := io.Copy(out, io.LimitReader(rc, (160<<20)+1))
+	if err != nil {
 		out.Close()
 		_ = os.Remove(tmpExe)
 		return err
+	}
+	if n > (160 << 20) {
+		out.Close()
+		_ = os.Remove(tmpExe)
+		return errors.New("dws 安装包体积超出安全上限")
 	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(tmpExe)
 		return err
 	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(tmpExe, 0o755)
+	}
 	_ = os.Remove(targetExe)
 	if err := os.Rename(tmpExe, targetExe); err != nil {
 		_ = os.Remove(tmpExe)
-		return fmt.Errorf("替换 dws.exe 失败: %w", err)
+		return fmt.Errorf("替换 %s 失败: %w", wantBin, err)
 	}
 	return nil
+}
+
+func validateDWSDownloadURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("无效 dws 下载地址: %w", err)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "127.0.0.1" || host == "localhost" {
+		return nil
+	}
+	if u.Scheme != "https" {
+		return errors.New("安全限制：仅允许 HTTPS 下载 dws 组件")
+	}
+	if host == "gitee.com" || strings.HasSuffix(host, ".gitee.com") ||
+		host == "github.com" || strings.HasSuffix(host, ".github.com") ||
+		host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com") {
+		return nil
+	}
+	return fmt.Errorf("安全限制：拒绝非官方来源 dws 下载地址 (%s)", host)
 }
 
 // InvalidateDWSProbeCache clears the cached DWS status so the next probe inspects live auth state immediately.
@@ -277,7 +330,7 @@ func StartDWSLogin(parentCtx context.Context, cfg domain.AppSettings, onDone fun
 		lCtx, cancel := context.WithTimeout(parentCtx, 3*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(lCtx, bin, "auth", "login", "--recommend")
-		sysutil.HideCmdWindow(cmd)
+		sysutil.ConfigureCmdLifecycle(cmd)
 		out, err := cmd.CombinedOutput()
 		if parentCtx.Err() != nil {
 			return

@@ -18,7 +18,7 @@
     if (md === 'light' || md === 'dark') r.dataset.mode = md;
     if (mt) r.dataset.motion = mt;
     if (ac && /^#[0-9a-fA-F]{6}$/.test(ac)) r.style.setProperty('--accent', ac);
-    if (bg) r.style.setProperty('--boot-bg', bg);
+    if (bg && /^rgb\(\d+,\s*\d+,\s*\d+\)$/.test(bg)) r.style.setProperty('--boot-bg', bg);
   } catch {}
 })();
 </script>
@@ -277,7 +277,7 @@
 
   <!-- Unified Dispatch Preflight Modal (Single OR Multi-Task) -->
   <div class="modal-layer" id="dispatchModal">
-    <div class="modal-box dispatch-modal-box">
+    <div class="modal-box dispatch-modal-box" data-drop-scope="dispatch">
       <div class="modal-hd">
         <div>
           <h3 id="pfTitle">派发前补充信息</h3>
@@ -293,7 +293,7 @@
         <div id="pfMultiHost" style="display:none;flex-direction:column;gap:8px">
           <div class="strat-row" id="pfStratRow">
             <button class="strat-opt selected" data-bstrat="merge">
-              <strong><span>合并一次做完</span><span style="color:var(--accent);font-size:10.5px">占 1 槽</span></strong>
+              <strong><span>合并一次做完</span><span style="color:var(--accent-text, var(--accent));font-size:10.5px">占 1 槽</span></strong>
               <small>同一会话按序完成，共享上下文与 worktree。</small>
             </button>
             <button class="strat-opt" data-bstrat="split">
@@ -313,7 +313,9 @@
               <button class="qchip" data-qnote="仅做排查定位，不要修改任何代码。">+ 仅排查不改码</button>
             </div>
           </div>
-          <textarea class="native-ta" id="pfNote" placeholder="可补充排查入口、边界约束或验收口径；留空则按原任务内容启动..."></textarea>
+          <div class="slash-field-wrap">
+            <textarea class="native-ta" id="pfNote" placeholder="可输入 / 选择本地技能（如 /weekly-report），或补充排查入口、边界约束与验收口径..."></textarea>
+          </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <button class="btn" id="btnPfAttach" style="height:28px;font-size:12px">选择本地文件附加（≤50MB）</button>
             <button class="btn" id="btnPfAttachText" style="height:28px;font-size:12px">贴文本 / 链接</button>
@@ -321,15 +323,15 @@
           </div>
         </div>
 
-        <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:14px">
-          <div style="display:flex;flex-direction:column;gap:5px">
+        <div class="pf-grid-2">
+          <div style="display:flex;flex-direction:column;gap:4px">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
               <label style="font-size:11.5px;color:var(--text-2);font-weight:500">代码仓库 / 工作目录</label>
               <button class="sb-mini-act" id="btnAddRepoInPf">+ 添加目录</button>
             </div>
             <select class="native-sel" id="pfRepo"></select>
           </div>
-          <div style="display:flex;flex-direction:column;gap:5px">
+          <div style="display:flex;flex-direction:column;gap:4px">
             <label style="font-size:11.5px;color:var(--text-2);font-weight:500;line-height:20px">审批模式</label>
             <select class="native-sel" id="pfMode">
               <option value="autonomous_local">自主执行（默认 · 跳过审批）</option>
@@ -338,13 +340,13 @@
             </select>
           </div>
         </div>
-        <div style="display:grid;grid-template-columns:1.35fr 0.85fr 0.85fr;gap:10px">
-          <div style="display:flex;flex-direction:column;gap:5px">
+        <div class="pf-grid-3">
+          <div style="display:flex;flex-direction:column;gap:4px">
             <label for="pfModel" style="font-size:11.5px;color:var(--text-2);font-weight:500">运行模型（留空跟随工位默认）</label>
-            <input class="native-input" id="pfModel" list="pfModelList" style="height:28px;font-size:12px;font-family:var(--font-mono)" placeholder="例如：opus / sonnet / gemini-4-neon-high" />
+            <input class="native-input" id="pfModel" list="pfModelList" style="height:28px;font-size:12px;font-family:var(--font-mono)" placeholder="如 opus / sonnet / gemini" />
             <datalist id="pfModelList"></datalist>
           </div>
-          <div style="display:flex;flex-direction:column;gap:5px">
+          <div style="display:flex;flex-direction:column;gap:4px">
             <label for="pfEffort" style="font-size:11.5px;color:var(--text-2);font-weight:500">推理强度<span id="pfEffortHint" style="font-size:10.5px;color:var(--text-3);font-weight:400;margin-left:4px"></span></label>
             <select class="native-sel" id="pfEffort" style="height:28px">
               <option value="">跟随默认</option>
@@ -355,7 +357,7 @@
               <option value="max">最大 (max)</option>
             </select>
           </div>
-          <div style="display:flex;flex-direction:column;gap:5px">
+          <div style="display:flex;flex-direction:column;gap:4px">
             <label for="pfSandbox" style="font-size:11.5px;color:var(--text-2);font-weight:500">终端沙箱</label>
             <select class="native-sel" id="pfSandbox" style="height:28px">
               <option value="">跟随模式（自主关）</option>
@@ -395,8 +397,12 @@
             <option value="yunxiao">双向同步 → 创建到云效工作项</option>
           </select>
         </div>
-        <input id="nlTitle" type="text" class="native-input" placeholder="任务标题，例如：检查本地构建脚本退出码" />
-        <textarea id="nlDesc" class="native-ta" placeholder="任务背景、说明或验收要求（可选）..."></textarea>
+        <div class="slash-field-wrap">
+          <input id="nlTitle" type="text" class="native-input" placeholder="任务标题，例如：/weekly-report 生成本周周报" autocomplete="off" />
+        </div>
+        <div class="slash-field-wrap">
+          <textarea id="nlDesc" class="native-ta" placeholder="任务背景、说明或输入 / 选择已安装技能（如 /weekly-report）..."></textarea>
+        </div>
         <div class="s-grid-2">
           <div class="s-field">
             <label><span>截止日期（可选）</span></label>
@@ -582,7 +588,7 @@
 
         <div class="s-field dt-reply-body-field">
           <label><span>回复正文（发送前可随时手动修改）</span></label>
-          <textarea id="dtReplyText" class="native-ta" style="min-height:160px;line-height:1.65" placeholder="输入草稿要点后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草..."></textarea>
+          <textarea id="dtReplyText" class="native-ta" style="min-height:140px;line-height:1.65" placeholder="输入草稿要点后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草..."></textarea>
         </div>
 
         <label style="display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--text-3);cursor:pointer">

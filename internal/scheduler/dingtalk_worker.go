@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"sync"
@@ -31,7 +32,7 @@ type dingTalkWorker struct {
 	cancelRun    context.CancelFunc
 	runSig       string
 	running      bool
-	streamWG     sync.WaitGroup
+	streamWG     *sync.WaitGroup
 	lastSyncAt   string
 	lastError    string
 	lastEngine   string
@@ -159,15 +160,6 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 		w.cancelRun()
 		w.cancelRun = nil
 	}
-	runCtx, cancel := context.WithCancel(parentCtx)
-	w.runCtx = runCtx
-	w.cancelRun = cancel
-	w.runSig = sig
-	w.running = true
-	w.lastError = ""
-	w.mu.Unlock()
-	w.invalidateCaches()
-
 	listeners := []struct {
 		kind string
 		args []string
@@ -187,16 +179,28 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 		}{"group", []string{"event", "+listen-im", "--kind", "all-group", "-f", "ndjson"}})
 	}
 
-	w.streamWG.Add(1)
-	go func() {
-		defer w.streamWG.Done()
+	runCtx, cancel := context.WithCancel(parentCtx)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+	w.runCtx = runCtx
+	w.cancelRun = cancel
+	w.runSig = sig
+	w.running = true
+	w.streamWG = wg
+	w.lastError = ""
+	w.mu.Unlock()
+	w.clearBatchTimer()
+	w.invalidateCaches()
+
+	go func(wg *sync.WaitGroup) {
+		defer wg.Done()
 		for idx, l := range listeners {
 			if runCtx.Err() != nil {
 				return
 			}
-			w.streamWG.Add(1)
+			wg.Add(1)
 			go func(kind string, args []string) {
-				defer w.streamWG.Done()
+				defer wg.Done()
 				w.runStream(runCtx, kind, args)
 			}(l.kind, l.args)
 			if idx == 0 {
@@ -213,7 +217,7 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 				}
 			}
 		}
-	}()
+	}(wg)
 }
 
 func (w *dingTalkWorker) clearBatchTimer() {
@@ -280,12 +284,17 @@ func (w *dingTalkWorker) Stop() {
 	w.runCtx = nil
 	w.runSig = ""
 	w.running = false
+	wg := w.streamWG
+	w.streamWG = nil
 	w.mu.Unlock()
 	w.clearBatchTimer()
+	if wg == nil {
+		return
+	}
 	// Wait briefly (up to 3s) for dws.exe child processes to exit so upgrades never hit Windows file locks.
 	done := make(chan struct{})
 	go func() {
-		w.streamWG.Wait()
+		wg.Wait()
 		close(done)
 	}()
 	select {
@@ -312,10 +321,12 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 		}
 
 		started := time.Now()
-		cmd := exec.CommandContext(ctx, bin, args...)
-		sysutil.HideCmdWindow(cmd)
+		cmdCtx, cmdCancel := context.WithCancel(ctx)
+		cmd := exec.CommandContext(cmdCtx, bin, args...)
+		sysutil.ConfigureCmdLifecycle(cmd)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
+			cmdCancel()
 			select {
 			case <-ctx.Done():
 				return
@@ -324,6 +335,7 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 			}
 		}
 		if err := cmd.Start(); err != nil {
+			cmdCancel()
 			w.mu.Lock()
 			w.lastError = fmt.Sprintf("启动 dws %s 监听失败: %v", kind, err)
 			w.mu.Unlock()
@@ -335,22 +347,45 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 			}
 		}
 
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
+		// Bounded NDJSON reader: skip oversized (>1MB) lines cleanly instead of aborting with bufio.ErrTooLong pipe deadlock.
+		const maxEventBytes = 1024 * 1024
+		br := bufio.NewReaderSize(stdout, 64*1024)
+		var lineBuf strings.Builder
+		oversized := false
+		for {
 			if ctx.Err() != nil {
 				break
 			}
-			line := strings.TrimSpace(sc.Text())
-			if line == "" || !strings.HasPrefix(line, "{") {
-				continue
+			frag, isPrefix, rErr := br.ReadLine()
+			if len(frag) > 0 && !oversized {
+				if lineBuf.Len()+len(frag) > maxEventBytes {
+					oversized = true
+					lineBuf.Reset()
+				} else {
+					lineBuf.Write(frag)
+				}
 			}
-			var ev map[string]any
-			if json.Unmarshal([]byte(line), &ev) != nil {
-				continue
+			if !isPrefix {
+				if !oversized && lineBuf.Len() > 0 {
+					line := strings.TrimSpace(lineBuf.String())
+					if strings.HasPrefix(line, "{") {
+						var ev map[string]any
+						if json.Unmarshal([]byte(line), &ev) == nil {
+							w.handleRawEvent(ctx, kind, ev)
+						}
+					}
+				}
+				lineBuf.Reset()
+				oversized = false
 			}
-			w.handleRawEvent(ctx, kind, ev)
+			if rErr != nil {
+				if rErr != io.EOF {
+					break
+				}
+				break
+			}
 		}
+		cmdCancel()
 		_ = cmd.Wait()
 		if ctx.Err() != nil {
 			return
@@ -510,16 +545,28 @@ func (w *dingTalkWorker) enqueuePending(ctx context.Context, key, effKind string
 		w.pending[key] = dingTalkQueuedEvent{kind: effKind, prio: prio, meta: meta}
 	}
 
-	fireAt := time.Now().Add(delay)
-	if w.batchTimer == nil {
+	now := time.Now()
+	fireAt := now.Add(delay)
+	if w.batchTimer == nil || !w.batchFireAt.After(now) {
+		if w.batchTimer != nil {
+			w.batchTimer.Stop()
+		}
 		w.batchFireAt = fireAt
 		runCtx := ctx
-		w.batchTimer = time.AfterFunc(delay, func() {
+		var timer *time.Timer
+		timer = time.AfterFunc(delay, func() {
 			if runCtx.Err() != nil {
+				w.batchMu.Lock()
+				if w.batchTimer == timer {
+					w.batchTimer = nil
+					w.batchFireAt = time.Time{}
+				}
+				w.batchMu.Unlock()
 				return
 			}
 			w.flushPending(runCtx)
 		})
+		w.batchTimer = timer
 	} else if fireAt.Before(w.batchFireAt) {
 		// Higher-priority event needs an earlier debounce flush; pull the timer forward.
 		w.batchFireAt = fireAt

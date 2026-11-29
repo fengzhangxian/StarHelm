@@ -204,7 +204,7 @@ __es.onmessage = (e) => {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
-		ch := make(chan string, 32)
+		ch := make(chan string, 512)
 		sseMu.Lock()
 		sseClients[ch] = struct{}{}
 		sseMu.Unlock()

@@ -92,15 +92,24 @@ type Updater struct {
 // New creates an Updater bound to the running StarHelm binary's buildinfo.
 func New() *Updater {
 	info := buildinfo.Current("")
-	return &Updater{
+	u := &Updater{
 		apiBaseURL: "https://api.github.com",
 		repo:       info.Repo,
 		currentVer: info.Version,
 		goos:       info.GOOS,
 		goarch:     info.GOARCH,
 		portable:   info.Portable,
-		httpClient: &http.Client{Timeout: 25 * time.Second},
 	}
+	u.httpClient = &http.Client{
+		Timeout: 25 * time.Second,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("检查更新重定向次数过多")
+			}
+			return u.validateDownloadURL(r.URL.String())
+		},
+	}
+	return u
 }
 
 // Check queries the latest GitHub Release and determines if a newer version is available.
@@ -203,7 +212,16 @@ func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(Progre
 		return ApplyResult{}, err
 	}
 
-	dlDir := filepath.Join(os.TempDir(), "starhelm-updates", "v"+chk.LatestVersion)
+	safeVer := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(chk.LatestVersion))
+	if safeVer == "" || strings.Contains(safeVer, "..") {
+		return ApplyResult{}, errors.New("非法更新版本号")
+	}
+	dlDir := filepath.Join(os.TempDir(), "starhelm-updates", "v"+safeVer)
 	if err := os.MkdirAll(dlDir, 0o755); err != nil {
 		return ApplyResult{}, err
 	}
@@ -220,17 +238,31 @@ func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(Progre
 		return ApplyResult{}, err
 	}
 
-	// Verify SHA-256 against checksums.txt if published in the release
-	if chk.ChecksumURL != "" && u.validateDownloadURL(chk.ChecksumURL) == nil {
+	// Verify SHA-256 against checksums.txt if published in the release (fail closed!)
+	if chk.ChecksumURL != "" {
+		if vErr := u.validateDownloadURL(chk.ChecksumURL); vErr != nil {
+			_ = os.Remove(dstPath)
+			emit(ProgressEvent{Stage: "error", Message: vErr.Error()})
+			return ApplyResult{}, vErr
+		}
 		emit(ProgressEvent{Stage: "verifying", Percent: 100, Message: "正在校验安装包 SHA-256 完整性..."})
 		expectedHash, sumErr := u.fetchExpectedChecksum(ctx, chk.ChecksumURL, safeName)
 		if sumErr != nil {
+			_ = os.Remove(dstPath)
 			emit(ProgressEvent{Stage: "error", Message: sumErr.Error()})
 			return ApplyResult{}, sumErr
 		}
-		if expectedHash != "" && !strings.EqualFold(expectedHash, gotHash) {
+		if expectedHash == "" || !strings.EqualFold(expectedHash, gotHash) {
 			_ = os.Remove(dstPath)
-			err := fmt.Errorf("安装包 SHA-256 校验不匹配（预期 %s，实际 %s），已取消安装", expectedHash[:12], gotHash[:12])
+			expDisp := expectedHash
+			if len(expDisp) > 12 {
+				expDisp = expDisp[:12]
+			}
+			gotDisp := gotHash
+			if len(gotDisp) > 12 {
+				gotDisp = gotDisp[:12]
+			}
+			err := fmt.Errorf("安装包 SHA-256 校验不匹配（预期 %s，实际 %s），已取消安装", expDisp, gotDisp)
 			emit(ProgressEvent{Stage: "error", Message: err.Error()})
 			return ApplyResult{}, err
 		}
@@ -267,7 +299,15 @@ func (u *Updater) validateDownloadURL(raw string) error {
 }
 
 func (u *Updater) downloadFile(ctx context.Context, rawURL, dstPath string, expectedSize int64, emit func(ProgressEvent)) (string, error) {
-	dlClient := &http.Client{Timeout: 10 * time.Minute}
+	dlClient := &http.Client{
+		Timeout: 10 * time.Minute,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("下载更新重定向次数过多")
+			}
+			return u.validateDownloadURL(r.URL.String())
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
@@ -362,13 +402,17 @@ func (u *Updater) fetchExpectedChecksum(ctx context.Context, csumURL, targetName
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nil
+		return "", fmt.Errorf("获取校验文件 checksums.txt 返回 HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
 		return "", err
 	}
-	return parseChecksumLine(string(body), targetName), nil
+	sum := parseChecksumLine(string(body), targetName)
+	if sum == "" {
+		return "", fmt.Errorf("校验文件 checksums.txt 中未找到 %s 的 SHA-256 记录", targetName)
+	}
+	return sum, nil
 }
 
 func parseChecksumLine(content, targetName string) string {
@@ -429,6 +473,7 @@ func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult,
 			if err := cmd.Start(); err != nil {
 				return ApplyResult{}, fmt.Errorf("无法打开更新包: %w", err)
 			}
+			go func() { _ = cmd.Wait() }()
 		}
 		return ApplyResult{
 			Started:  true,
@@ -463,11 +508,15 @@ func extractSingleExeFromZip(zipPath, outExePath string) error {
 			if err != nil {
 				return err
 			}
-			_, cpErr := io.Copy(out, io.LimitReader(rc, maxAssetBytes))
+			n, cpErr := io.Copy(out, io.LimitReader(rc, maxAssetBytes+1))
 			clErr := out.Close()
 			if cpErr != nil {
 				_ = os.Remove(outExePath)
 				return cpErr
+			}
+			if n > maxAssetBytes {
+				_ = os.Remove(outExePath)
+				return errors.New("便携更新包内的 StarHelm.exe 体积超出安全上限")
 			}
 			return clErr
 		}
@@ -475,10 +524,17 @@ func extractSingleExeFromZip(zipPath, outExePath string) error {
 	return errors.New("便携更新包中未找到 StarHelm.exe")
 }
 
+func escapeCmdPercent(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
 func launchWindowsPortableSwap(pid int, exePath, newExePath string) error {
 	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("starhelm-swap-%d.cmd", pid))
-	oldExePath := exePath + ".old"
+	oldExePath := escapeCmdPercent(exePath + ".old")
+	exeEsc := escapeCmdPercent(exePath)
+	newEsc := escapeCmdPercent(newExePath)
 	script := fmt.Sprintf(`@echo off
+chcp 65001 >nul
 setlocal
 :waitloop
 tasklist /FI "PID eq %d" 2>nul | find "%d" >nul
@@ -486,12 +542,21 @@ if not errorlevel 1 (
   ping -n 2 127.0.0.1 >nul
   goto waitloop
 )
+set tries=0
+:swaploop
 if exist "%s" del /f /q "%s" >nul 2>&1
+if exist "%s" move /y "%s" "%s" >nul 2>&1
 move /y "%s" "%s" >nul 2>&1
-move /y "%s" "%s" >nul 2>&1
+if exist "%s" (
+  set /a tries+=1
+  if %%tries%% LSS 12 (
+    ping -n 2 127.0.0.1 >nul
+    goto swaploop
+  )
+)
 start "" "%s"
 del /f /q "%%~f0" >nul 2>&1
-`, pid, pid, oldExePath, oldExePath, exePath, oldExePath, newExePath, exePath, exePath)
+`, pid, pid, oldExePath, oldExePath, exeEsc, exeEsc, oldExePath, newEsc, exeEsc, newEsc, exeEsc)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		return err
 	}

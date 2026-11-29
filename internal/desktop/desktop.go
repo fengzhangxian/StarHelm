@@ -8,9 +8,12 @@ import (
 	"io/fs"
 	"log"
 	"net/url"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -40,6 +43,11 @@ type Options struct {
 	OnBeforeExit   func() bool // lock-free check; returns true if quit can proceed immediately
 }
 
+type queuedScreen struct {
+	payload map[string]any
+	prepend bool
+}
+
 // Controller exposes native desktop window, tray, dialog, and notification operations to the business layer.
 type Controller struct {
 	window         atomic.Pointer[mygo.Window]
@@ -50,17 +58,86 @@ type Controller struct {
 	winVisible     atomic.Bool
 	lastBadge      atomic.Bool
 	dialogBusy     atomic.Bool
+	pendingShow    atomic.Bool
 
-	evalCh       chan string
-	evalOnce     sync.Once
-	mu           sync.Mutex
-	onBeforeExit func() bool
+	evalMu           sync.Mutex
+	evalNotify       chan struct{}
+	evalQueue        []string
+	evalStateChanged bool
+	evalScreens      map[string]queuedScreen
+	evalScreenOrder  []string
+	evalSteps        []string
+	evalOnce         sync.Once
+	dropMu           sync.Mutex
+	droppedPaths     map[string]time.Time
+	mu               sync.Mutex
+	onBeforeExit     func() bool
 }
 
 func NewController() *Controller {
-	c := &Controller{evalCh: make(chan string, 64)}
+	c := &Controller{
+		evalNotify:   make(chan struct{}, 1),
+		evalScreens:  map[string]queuedScreen{},
+		droppedPaths: map[string]time.Time{},
+	}
 	c.winVisible.Store(true)
 	return c
+}
+
+func normalizeDropKey(p string) string {
+	abs, err := filepath.Abs(strings.TrimSpace(p))
+	if err != nil {
+		abs = filepath.Clean(strings.TrimSpace(p))
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(abs)
+	}
+	return abs
+}
+
+// RegisterDroppedPaths records file paths delivered by a native OS OnFileDrop event for 60s
+// so attachFilePaths can verify that caller-supplied paths outside workspaces came from a real user drop.
+func (c *Controller) RegisterDroppedPaths(paths []string) {
+	if c == nil || len(paths) == 0 {
+		return
+	}
+	now := time.Now()
+	exp := now.Add(60 * time.Second)
+	c.dropMu.Lock()
+	defer c.dropMu.Unlock()
+	if c.droppedPaths == nil {
+		c.droppedPaths = map[string]time.Time{}
+	}
+	for k, t := range c.droppedPaths {
+		if now.After(t) {
+			delete(c.droppedPaths, k)
+		}
+	}
+	for _, p := range paths {
+		if strings.TrimSpace(p) != "" {
+			c.droppedPaths[normalizeDropKey(p)] = exp
+		}
+	}
+}
+
+// IsRecentDroppedPath checks whether path was delivered by a recent native OS OnFileDrop event.
+func (c *Controller) IsRecentDroppedPath(path string) bool {
+	if c == nil || strings.TrimSpace(path) == "" {
+		return false
+	}
+	now := time.Now()
+	key := normalizeDropKey(path)
+	c.dropMu.Lock()
+	defer c.dropMu.Unlock()
+	exp, ok := c.droppedPaths[key]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(c.droppedPaths, key)
+		return false
+	}
+	return true
 }
 
 func (c *Controller) SetTrayBehavior(minimize, close bool) {
@@ -69,6 +146,10 @@ func (c *Controller) SetTrayBehavior(minimize, close bool) {
 }
 
 func (c *Controller) ShowAndFocus() {
+	if c.window.Load() == nil {
+		c.pendingShow.Store(true)
+		return
+	}
 	mygo.RunOnMain(func() {
 		win := c.window.Load()
 		if win == nil || win.IsDestroyed() {
@@ -148,6 +229,10 @@ func (c *Controller) RequestQuit() {
 
 func (c *Controller) ForceQuit() {
 	c.quitting.Store(true)
+	select {
+	case c.evalNotify <- struct{}{}:
+	default:
+	}
 	mygo.RunOnMain(func() {
 		mygo.App.Quit()
 	})
@@ -205,6 +290,9 @@ func (c *Controller) PlaySound(preset string, volume int) {
 
 // UpdateTray refreshes the system tray tooltip (separate running / needsMe / review counts) and badge icon (§5.1).
 func (c *Controller) UpdateTray(running, needsMe, review int) {
+	if c.tray.Load() == nil {
+		return
+	}
 	hasAttn := (needsMe + review) > 0
 	tip := fmt.Sprintf("星舵 StarHelm · 执行中 %d · 待我处理 %d · 待验收 %d", running, needsMe, review)
 	mygo.RunOnMain(func() {
@@ -219,25 +307,88 @@ func (c *Controller) UpdateTray(running, needsMe, review int) {
 	})
 }
 
+func (c *Controller) popNextEvalJS() (string, bool) {
+	for {
+		c.evalMu.Lock()
+		if len(c.evalQueue) > 0 {
+			js := c.evalQueue[0]
+			c.evalQueue[0] = ""
+			c.evalQueue = c.evalQueue[1:]
+			if len(c.evalQueue) == 0 {
+				c.evalQueue = nil
+			}
+			c.evalMu.Unlock()
+			return js, true
+		}
+		if c.evalStateChanged {
+			c.evalStateChanged = false
+			c.evalMu.Unlock()
+			return `window.__starhelmEvent && window.__starhelmEvent("state:changed", null);`, true
+		}
+		if len(c.evalScreenOrder) > 0 {
+			tid := c.evalScreenOrder[0]
+			c.evalScreenOrder[0] = ""
+			c.evalScreenOrder = c.evalScreenOrder[1:]
+			if len(c.evalScreenOrder) == 0 {
+				c.evalScreenOrder = nil
+			}
+			entry, ok := c.evalScreens[tid]
+			delete(c.evalScreens, tid)
+			c.evalMu.Unlock()
+			if !ok || entry.payload == nil {
+				continue
+			}
+			if entry.prepend {
+				entry.payload["prepend"] = true
+			}
+			// Marshal potentially large 512KB screen payload OUTSIDE evalMu so concurrent PushEvent callers never stall!
+			plJSON, err := json.Marshal(entry.payload)
+			if err != nil {
+				continue
+			}
+			return fmt.Sprintf(`window.__starhelmEvent && window.__starhelmEvent("task:screen", %s);`, string(plJSON)), true
+		}
+		if len(c.evalSteps) > 0 {
+			js := c.evalSteps[0]
+			c.evalSteps[0] = ""
+			c.evalSteps = c.evalSteps[1:]
+			if len(c.evalSteps) == 0 {
+				c.evalSteps = nil
+			}
+			c.evalMu.Unlock()
+			return js, true
+		}
+		c.evalMu.Unlock()
+		return "", false
+	}
+}
+
 func (c *Controller) startEvalWorker() {
 	c.evalOnce.Do(func() {
 		go func() {
-			for js := range c.evalCh {
-				if c.quitting.Load() {
-					return
+			for range c.evalNotify {
+				for {
+					if c.quitting.Load() {
+						return
+					}
+					js, ok := c.popNextEvalJS()
+					if !ok {
+						break
+					}
+					win := c.window.Load()
+					if win == nil || win.IsDestroyed() {
+						continue
+					}
+					_, _ = win.Page().Eval(js)
 				}
-				win := c.window.Load()
-				if win == nil || win.IsDestroyed() {
-					continue
-				}
-				_, _ = win.Page().Eval(js)
 			}
 		}()
 	})
 }
 
 // PushEvent delivers real-time JSON events from Go backend straight into the embedded WebView2 UI
-// using a bounded serialized channel (zero unbounded goroutine fanout, skips step chatter while hidden).
+// using a prioritized coalescing worker: critical control events are never dropped, `state:changed`
+// and per-task `task:screen` frames coalesce to latest-wins (preserving `prepend: true`), and noisy stream pushes skip hidden windows.
 func (c *Controller) PushEvent(event string, payload any) {
 	if c.quitting.Load() {
 		return
@@ -246,8 +397,61 @@ func (c *Controller) PushEvent(event string, payload any) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
-	// While hidden/minimized, skip noisy incremental step pushes; visibility restore triggers a fresh snapshot (§5.4 / I3)
-	if !c.winVisible.Load() && event == "task:step" {
+	// While hidden/minimized, skip noisy incremental stream pushes; visibility restore triggers a fresh snapshot (§5.4 / I3)
+	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen") {
+		return
+	}
+	c.startEvalWorker()
+	if event == "state:changed" && payload == nil {
+		c.evalMu.Lock()
+		c.evalStateChanged = true
+		c.evalMu.Unlock()
+		select {
+		case c.evalNotify <- struct{}{}:
+		default:
+		}
+		return
+	}
+	if event == "task:screen" {
+		copied := map[string]any{}
+		key := "_default"
+		incomingPrepend := false
+		switch m := payload.(type) {
+		case map[string]any:
+			for k, v := range m {
+				copied[k] = v
+			}
+			if id, _ := m["taskId"].(string); id != "" {
+				key = id
+			}
+			if pr, _ := m["prepend"].(bool); pr {
+				incomingPrepend = true
+			}
+		case map[string]string:
+			for k, v := range m {
+				copied[k] = v
+			}
+			if id := m["taskId"]; id != "" {
+				key = id
+			}
+		}
+		if len(copied) == 0 {
+			return
+		}
+		c.evalMu.Lock()
+		prev, exists := c.evalScreens[key]
+		if !exists {
+			c.evalScreenOrder = append(c.evalScreenOrder, key)
+		}
+		c.evalScreens[key] = queuedScreen{
+			payload: copied,
+			prepend: prev.prepend || incomingPrepend,
+		}
+		c.evalMu.Unlock()
+		select {
+		case c.evalNotify <- struct{}{}:
+		default:
+		}
 		return
 	}
 	evJSON, err := json.Marshal(event)
@@ -259,19 +463,25 @@ func (c *Controller) PushEvent(event string, payload any) {
 		plJSON = []byte("null")
 	}
 	js := fmt.Sprintf(`window.__starhelmEvent && window.__starhelmEvent(%s, %s);`, string(evJSON), string(plJSON))
-	c.startEvalWorker()
-	select {
-	case c.evalCh <- js:
+	c.evalMu.Lock()
+	switch event {
+	case "task:step":
+		if len(c.evalSteps) >= 64 {
+			c.evalSteps[0] = ""
+			c.evalSteps = c.evalSteps[1:]
+		}
+		c.evalSteps = append(c.evalSteps, js)
 	default:
-		// Channel full under burst: drop oldest queued push so the newest state/event is preserved
-		select {
-		case <-c.evalCh:
-		default:
+		if len(c.evalQueue) >= 256 {
+			c.evalQueue[0] = ""
+			c.evalQueue = c.evalQueue[1:]
 		}
-		select {
-		case c.evalCh <- js:
-		default:
-		}
+		c.evalQueue = append(c.evalQueue, js)
+	}
+	c.evalMu.Unlock()
+	select {
+	case c.evalNotify <- struct{}{}:
+	default:
 	}
 }
 
@@ -356,6 +566,10 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		c.quitting.Store(true)
 		c.window.Store(nil)
+		select {
+		case c.evalNotify <- struct{}{}:
+		default:
+		}
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		if tr := c.tray.Swap(nil); tr != nil {
@@ -434,6 +648,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		})
 		win.OnFileDrop(func(e *mygo.FileDropEvent) {
 			if len(e.Paths) > 0 {
+				c.RegisterDroppedPaths(e.Paths)
 				c.PushEvent("window:filedrop", map[string]any{"paths": e.Paths})
 			}
 		})
@@ -476,14 +691,15 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			c.tray.Store(tr)
 		}
 
-		c.window.Store(win)
 		if err := win.Page().LoadURL(frontendURL); err != nil {
 			startupErr = fmt.Errorf("desktop: load frontend: %w", err)
 			mygo.App.Quit()
 			return
 		}
-		if !opts.StartSilent {
+		c.window.Store(win)
+		if !opts.StartSilent || c.pendingShow.Swap(false) {
 			win.Show()
+			win.Focus()
 		}
 	})
 

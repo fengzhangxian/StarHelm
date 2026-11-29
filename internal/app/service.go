@@ -2,14 +2,19 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"starhelm/internal/buildinfo"
@@ -30,6 +35,9 @@ type Service struct {
 	upd               *updater.Updater
 	extraArgs         []string
 	skipAutostartSync bool
+	skillsMu          sync.Mutex
+	skillsCache       []localSkillEntry
+	skillsCacheAt     time.Time
 }
 
 func NewService(st *store.Store, sched *scheduler.Scheduler, ctrl *desktop.Controller, extraArgs []string, skipAutostartSync ...bool) *Service {
@@ -101,6 +109,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		s.invalidateSkillsCache()
 		if s.ctrl != nil {
 			if cfg.MinimizeToTray != prevCfg.MinimizeToTray || cfg.CloseToTray != prevCfg.CloseToTray {
 				s.ctrl.SetTrayBehavior(cfg.MinimizeToTray, cfg.CloseToTray)
@@ -283,6 +292,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			c.Repos = append(c.Repos, domain.RepoEntry{Name: filepath.Base(dir), Path: norm, IsGit: gitErr == nil})
 			return nil
 		})
+		s.invalidateSkillsCache()
 		return s.sched.Snapshot(ctx)
 
 	case "createLocalTask":
@@ -389,6 +399,44 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": task, "hint": hint, "snapshot": snap}, nil
+
+	case "sendTerminalInput":
+		var p struct {
+			TaskID    string `json:"taskId"`
+			Text      string `json:"text"`
+			Enter     bool   `json:"enter"`
+			Interrupt bool   `json:"interrupt"`
+			Raw       bool   `json:"raw"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		tCtx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+		defer cancel()
+		screen, err := s.sched.SendTerminalInput(tCtx, p.TaskID, p.Text, p.Enter, p.Interrupt, p.Raw)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "screen": screen}, nil
+
+	case "loadTerminalHistory":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("任务 ID 不能为空")
+		}
+		tCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		screen, err := s.sched.LoadTerminalHistory(tCtx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "screen": screen}, nil
+
+	case "listLocalSkills":
+		skills := s.discoverLocalSkills(ctx)
+		return map[string]any{"skills": skills}, nil
 
 	case "replyCheckpoint":
 		var p struct {
@@ -530,6 +578,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if isBlockedExecutableExt(filepath.Ext(m.LocalPath)) {
+			return nil, errors.New("安全限制：禁止直接运行远端来源的可执行程序或脚本（" + filepath.Base(m.LocalPath) + "）")
+		}
+		if isSafeEditableScriptExt(filepath.Ext(m.LocalPath)) {
+			if err := desktop.OpenTextScriptSafe(m.LocalPath); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "localPath": m.LocalPath, "name": m.Name}, nil
+		}
 		if err := desktop.OpenLocalFile(m.LocalPath); err != nil {
 			return nil, err
 		}
@@ -537,40 +594,87 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "openLocalFile":
 		var p struct {
-			Path string `json:"path"`
+			Path   string `json:"path"`
+			TaskID string `json:"taskId"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("文件路径为空")
 		}
-		absPath, err := filepath.Abs(strings.TrimSpace(p.Path))
+		// Allow opening any existing local directory clicked as a path pill directly in Explorer (reject UNC paths)
+		if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
+			if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
+				if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
+					return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.OpenInExplorer(absDir)
+				}
+			}
+		}
+		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
 		if err != nil {
-			return nil, errors.New("文件路径无效")
+			return nil, err
 		}
-		allowed := isPathUnder(absPath, s.store.RootDir())
-		if !allowed {
-			if cfg, cErr := s.store.LoadSettings(ctx); cErr == nil {
-				for _, r := range cfg.Repos {
-					if isPathUnder(absPath, r.Path) {
-						allowed = true
-						break
-					}
-				}
+		if isBlockedExecutableExt(filepath.Ext(absPath)) {
+			return nil, errors.New("安全限制：禁止直接运行本地可执行程序或脚本（" + filepath.Base(absPath) + "），请在资源管理器或编辑器中查看")
+		}
+		if isSafeEditableScriptExt(filepath.Ext(absPath)) {
+			return map[string]any{"ok": true, "localPath": absPath, "name": filepath.Base(absPath)}, desktop.OpenTextScriptSafe(absPath)
+		}
+		return map[string]any{"ok": true, "localPath": absPath, "name": filepath.Base(absPath)}, desktop.OpenLocalFile(absPath)
+
+	case "previewLocalImage":
+		var p struct {
+			Path   string `json:"path"`
+			TaskID string `json:"taskId"`
+			Thumb  bool   `json:"thumb"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+			return nil, errors.New("图片路径为空")
+		}
+		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		ext := strings.ToLower(filepath.Ext(absPath))
+		switch ext {
+		case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico":
+		default:
+			return nil, errors.New("当前文件不是支持预览的图片格式")
+		}
+		fi, err := os.Stat(absPath)
+		if err != nil || fi.IsDir() {
+			return nil, errors.New("未找到本地图片文件：" + filepath.Base(absPath))
+		}
+		if fi.Size() > 15*1024*1024 {
+			return nil, errors.New("图片超过 15MB 预览上限，请直接用系统看图打开")
+		}
+		mt := mime.TypeByExtension(ext)
+		if mt == "" {
+			switch ext {
+			case ".svg":
+				mt = "image/svg+xml"
+			case ".webp":
+				mt = "image/webp"
+			default:
+				mt = "image/png"
 			}
 		}
-		if !allowed {
-			if tasks, tErr := s.store.ListTasksLight(ctx); tErr == nil {
-				for _, t := range tasks {
-					if t.WorkspacePath != "" && isPathUnder(absPath, t.WorkspacePath) {
-						allowed = true
-						break
-					}
-				}
+		if p.Thumb && ext != ".svg" && ext != ".gif" && ext != ".ico" && fi.Size() > 96*1024 {
+			if dataUrl, tErr := s.sched.ReadImageThumbnail(absPath, mt); tErr == nil && dataUrl != "" {
+				return map[string]any{
+					"dataUrl":   dataUrl,
+					"name":      filepath.Base(absPath),
+					"localPath": absPath,
+				}, nil
 			}
 		}
-		if !allowed {
-			return nil, errors.New("出于安全限制，仅允许打开星舵数据目录或已登记工作区内的文件")
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			return nil, fmt.Errorf("读取图片失败: %w", err)
 		}
-		return map[string]bool{"ok": true}, desktop.OpenLocalFile(absPath)
+		return map[string]any{
+			"dataUrl":   "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(data),
+			"name":      filepath.Base(absPath),
+			"localPath": absPath,
+		}, nil
 
 	case "addTaskComment":
 		var p struct {
@@ -730,7 +834,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "pickAndAttachFile":
 		var p struct {
-			TaskID string `json:"taskId"`
+			TaskID     string `json:"taskId"`
+			DeliverNow *bool  `json:"deliverNow"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -742,7 +847,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil || filePath == "" {
 			return s.sched.Snapshot(ctx)
 		}
-		att, err := s.sched.AttachFile(ctx, p.TaskID, filePath)
+		deliver := true
+		if p.DeliverNow != nil {
+			deliver = *p.DeliverNow
+		}
+		att, err := s.sched.AttachFileWithMode(ctx, p.TaskID, filePath, deliver)
 		if err != nil {
 			return nil, err
 		}
@@ -751,19 +860,51 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "attachFilePaths":
 		var p struct {
-			TaskID string   `json:"taskId"`
-			Paths  []string `json:"paths"`
+			TaskID     string   `json:"taskId"`
+			Paths      []string `json:"paths"`
+			DeliverNow *bool    `json:"deliverNow"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		var attached []domain.Attachment
+		if len(p.Paths) == 0 {
+			return nil, errors.New("未提供附件路径")
+		}
+		if len(p.Paths) > 20 {
+			return nil, errors.New("单次最多拖入 20 个附件")
+		}
+		deliver := true
+		if p.DeliverNow != nil {
+			deliver = *p.DeliverNow
+		}
+		resolvedPaths := make([]string, 0, len(p.Paths))
 		for _, fp := range p.Paths {
-			att, err := s.sched.AttachFile(ctx, p.TaskID, fp)
+			absPath, aErr := s.resolveAllowedLocalFile(ctx, fp, p.TaskID)
+			if aErr != nil {
+				return nil, aErr
+			}
+			resolvedPaths = append(resolvedPaths, absPath)
+		}
+		var attached []domain.Attachment
+		var names []string
+		// Stage all files quietly first so dropping N files sends ONE bundled steer message instead of N spam turns!
+		for _, absPath := range resolvedPaths {
+			att, err := s.sched.AttachFileWithMode(ctx, p.TaskID, absPath, false)
 			if err != nil {
 				return nil, err
 			}
 			attached = append(attached, att)
+			names = append(names, fmt.Sprintf("%s（%s）", att.Name, att.StoredPath))
+		}
+		if deliver && len(attached) > 0 {
+			msg := "【新增只读附件】" + strings.Join(names, "；")
+			if sendErr := s.sched.SendSteer(ctx, p.TaskID, msg); sendErr != nil {
+				return nil, sendErr
+			}
+			for i := range attached {
+				attached[i].Delivered = true
+				_ = s.store.SaveAttachment(ctx, attached[i])
+			}
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"attachments": attached, "snapshot": snap}, nil
@@ -883,6 +1024,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		s.sched.RefreshRetentionDue(ctx)
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"removed": removed, "snapshot": snap}, nil
 
@@ -907,38 +1049,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("路径为空")
 		}
-		absPath, absErr := filepath.Abs(strings.TrimSpace(p.Path))
-		if absErr != nil {
+		rawDir := strings.TrimSpace(p.Path)
+		if isUNCPath(rawDir) {
+			return nil, errors.New("安全限制：不支持直接打开网络 UNC 路径")
+		}
+		absPath, absErr := filepath.Abs(rawDir)
+		if absErr != nil || isUNCPath(absPath) {
 			return nil, errors.New("无效目录路径")
 		}
 		info, stErr := os.Stat(absPath)
 		if stErr != nil || !info.IsDir() {
 			return nil, errors.New("目标目录不存在")
-		}
-		allowed := isPathUnder(absPath, s.store.RootDir())
-		if !allowed {
-			if cfg, cErr := s.store.LoadSettings(ctx); cErr == nil {
-				for _, r := range cfg.Repos {
-					if isPathUnder(absPath, r.Path) {
-						allowed = true
-						break
-					}
-				}
-			}
-		}
-		// Also whitelist any persisted task's WorkspacePath (e.g., Orca-created worktrees outside cfg.Repos)
-		if !allowed {
-			if tasks, tErr := s.store.ListTasksLight(ctx); tErr == nil {
-				for _, tk := range tasks {
-					if tk.WorkspacePath != "" && isPathUnder(absPath, tk.WorkspacePath) {
-						allowed = true
-						break
-					}
-				}
-			}
-		}
-		if !allowed {
-			return nil, errors.New("安全限制：仅允许打开星舵数据目录、任务工作区或已登记仓库内的文件夹")
 		}
 		return map[string]bool{"ok": true}, desktop.OpenInExplorer(absPath)
 
@@ -976,6 +1097,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if res.NeedExit && s.ctrl != nil {
 			go func() {
 				time.Sleep(450 * time.Millisecond)
+				s.sched.PrepareQuit(context.Background(), true)
 				s.ctrl.ForceQuit()
 			}()
 		}
@@ -1031,4 +1153,397 @@ func isPathUnder(target, base string) bool {
 		return false
 	}
 	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+}
+
+var fileLineSuffixRe = regexp.MustCompile(`(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)$`)
+
+func isBlockedExecutableExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".jse", ".wsf", ".wsh",
+		".msi", ".msp", ".lnk", ".scr", ".hta", ".reg", ".com", ".pif", ".cpl", ".msc", ".jar",
+		".chm", ".url", ".inf", ".appref-ms", ".msix", ".appx", ".application",
+		".sct", ".wsc", ".scf", ".iso", ".img", ".vhd", ".vhdx", ".xll",
+		".library-ms", ".search-ms", ".settingcontent-ms",
+		".command", ".tool", ".app", ".pkg", ".mpkg", ".dmg", ".action", ".workflow",
+		".scpt", ".applescript", ".terminal", ".webloc", ".inetloc", ".desktop", ".appimage":
+		return true
+	}
+	return false
+}
+
+// isSafeEditableScriptExt identifies source code script extensions that Windows ShellExecuteW("open")
+// could execute via WSH / Python / Git Bash, so StarHelm opens them safely with "edit" or Explorer reveal!
+func isSafeEditableScriptExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".js", ".cjs", ".mjs", ".py", ".pyw", ".sh", ".bash", ".zsh", ".rb", ".pl", ".php":
+		return true
+	}
+	return false
+}
+
+func cleanLocalFileRef(raw string) string {
+	// Trim wrapping backticks/quotes FIRST so `` `file:///D:/a.go#L10` `` and `` `a.go:42:5` `` parse cleanly!
+	p := strings.Trim(strings.TrimSpace(raw), "`'\" ")
+	if p == "" {
+		return ""
+	}
+	// Strip line/column anchors BEFORE file:// parsing so '#' inside folder names (e.g. `D:/c#/main.cs#L12`) stays intact.
+	p = fileLineSuffixRe.ReplaceAllString(p, "")
+	if strings.HasPrefix(strings.ToLower(p), "file://") {
+		rest := p[len("file://"):]
+		if strings.HasPrefix(rest, "/") {
+			rest = strings.TrimPrefix(rest, "/")
+			if runtime.GOOS != "windows" {
+				rest = "/" + rest
+			}
+		} else if strings.HasPrefix(strings.ToLower(rest), "localhost/") {
+			rest = rest[len("localhost/"):]
+			if runtime.GOOS != "windows" {
+				rest = "/" + rest
+			}
+		}
+		if dec, dErr := url.PathUnescape(rest); dErr == nil {
+			p = dec
+		} else {
+			p = rest
+		}
+	}
+	p = fileLineSuffixRe.ReplaceAllString(p, "")
+	p = strings.Trim(p, "`'\" ")
+	return filepath.FromSlash(p)
+}
+
+func (s *Service) allowedLocalRoots(ctx context.Context, taskID string, includeAllTasks bool) []string {
+	seen := map[string]bool{}
+	var roots []string
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return
+		}
+		key := strings.ToLower(abs)
+		if !seen[key] {
+			seen[key] = true
+			roots = append(roots, abs)
+		}
+	}
+	if taskID != "" {
+		if t, err := s.store.GetTaskMeta(ctx, taskID); err == nil && t != nil {
+			add(t.WorkspacePath)
+			add(t.RepoPath)
+		}
+	}
+	add(s.store.RootDir())
+	if cfg, err := s.store.LoadSettings(ctx); err == nil {
+		for _, r := range cfg.Repos {
+			add(r.Path)
+		}
+	}
+	if includeAllTasks {
+		if tasks, err := s.store.ListTasksLight(ctx); err == nil {
+			for _, t := range tasks {
+				add(t.WorkspacePath)
+				add(t.RepoPath)
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".gemini", "antigravity-cli", "brain"))
+	}
+	return roots
+}
+
+func resolveInRoots(cleaned string, roots []string, noWalkRoot string, deadline time.Time) (string, bool) {
+	if !filepath.IsAbs(cleaned) {
+		slashCleaned := filepath.ToSlash(cleaned)
+		normCleaned := strings.ToLower(slashCleaned)
+		baseWanted := strings.ToLower(filepath.Base(cleaned))
+		// Pass 1: fast direct join & Unicode-safe repo-prefix-stripped join across all allowed roots
+		for _, r := range roots {
+			cands := []string{filepath.Join(r, cleaned)}
+			if first, rest, hasSlash := strings.Cut(slashCleaned, "/"); hasSlash && rest != "" && strings.EqualFold(first, filepath.Base(r)) {
+				cands = append(cands, filepath.Join(r, filepath.FromSlash(rest)))
+			}
+			for _, cand := range cands {
+				if !isPathUnder(cand, r) {
+					continue
+				}
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return cand, true
+				}
+			}
+		}
+		// Pass 2: fast bounded workspace walk (max depth 7, shared 250ms budget) for nested sub-repo or bare-filename refs
+		skipDirs := map[string]bool{
+			".git": true, "node_modules": true, "target": true, "dist": true, "out": true,
+			"build": true, ".next": true, "vendor": true, ".venv": true, "venv": true,
+			"__pycache__": true, ".idea": true, "thumb-cache": true, "source-media": true,
+		}
+		noWalkClean := strings.ToLower(filepath.Clean(noWalkRoot))
+		for _, r := range roots {
+			if noWalkRoot != "" && strings.ToLower(filepath.Clean(r)) == noWalkClean {
+				continue
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			var bestMatch string
+			rootDepth := strings.Count(filepath.Clean(r), string(filepath.Separator))
+			_ = filepath.WalkDir(r, func(p string, d os.DirEntry, wErr error) error {
+				if wErr != nil {
+					return nil
+				}
+				if time.Now().After(deadline) {
+					return filepath.SkipAll
+				}
+				if d.IsDir() {
+					if p != r && skipDirs[strings.ToLower(d.Name())] {
+						return filepath.SkipDir
+					}
+					if strings.Count(filepath.Clean(p), string(filepath.Separator))-rootDepth > 7 {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if strings.ToLower(d.Name()) != baseWanted {
+					return nil
+				}
+				normP := strings.ToLower(filepath.ToSlash(p))
+				if strings.Contains(normCleaned, "/") {
+					if strings.HasSuffix(normP, "/"+normCleaned) || normP == normCleaned {
+						bestMatch = p
+						return filepath.SkipAll
+					}
+				} else if bestMatch == "" {
+					bestMatch = p
+					return filepath.SkipAll
+				}
+				return nil
+			})
+			if bestMatch != "" && isPathUnder(bestMatch, r) {
+				return bestMatch, true
+			}
+		}
+		return "", false
+	}
+	absPath, err := filepath.Abs(cleaned)
+	if err != nil {
+		return "", false
+	}
+	for _, r := range roots {
+		if isPathUnder(absPath, r) {
+			return absPath, true
+		}
+	}
+	return "", false
+}
+
+func isUNCPath(p string) bool {
+	s := strings.TrimSpace(p)
+	return strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`)
+}
+
+func (s *Service) resolveAllowedLocalFile(ctx context.Context, rawPath, taskID string) (string, error) {
+	cleaned := cleanLocalFileRef(rawPath)
+	if cleaned == "" {
+		return "", errors.New("文件路径为空")
+	}
+	if isUNCPath(cleaned) || isUNCPath(rawPath) {
+		return "", errors.New("安全限制：不支持直接访问网络 UNC 路径")
+	}
+	// Any existing absolute local file path on this machine can be opened or previewed directly
+	// (no workspace-directory allowlist restriction).
+	if filepath.IsAbs(cleaned) {
+		absPath, err := filepath.Abs(cleaned)
+		if err != nil || isUNCPath(absPath) {
+			return "", errors.New("无效的文件路径")
+		}
+		fi, err := os.Stat(absPath)
+		if err != nil || fi.IsDir() {
+			return "", errors.New("本地文件不存在：" + filepath.Base(absPath))
+		}
+		return absPath, nil
+	}
+	noWalkRoot := s.store.RootDir()
+	// Fast path: resolve relative paths inside active task workspace + RootDir + registered repos.
+	// Start the walk deadline AFTER loading roots from SQLite so DB contention never starves WalkDir.
+	primaryRoots := s.allowedLocalRoots(ctx, taskID, false)
+	deadline := time.Now().Add(600 * time.Millisecond)
+	if match, ok := resolveInRoots(cleaned, primaryRoots, noWalkRoot, deadline); ok {
+		if fi, err := os.Stat(match); err != nil || fi.IsDir() {
+			return "", errors.New("本地文件不存在：" + filepath.Base(match))
+		}
+		return match, nil
+	}
+	// Slow fallback: include extra task workspaces within the shared 250ms budget
+	allRoots := s.allowedLocalRoots(ctx, taskID, true)
+	seenPrim := make(map[string]bool, len(primaryRoots))
+	for _, r := range primaryRoots {
+		seenPrim[strings.ToLower(r)] = true
+	}
+	var extraRoots []string
+	for _, r := range allRoots {
+		if !seenPrim[strings.ToLower(r)] {
+			extraRoots = append(extraRoots, r)
+		}
+	}
+	if len(extraRoots) > 0 {
+		if match, ok := resolveInRoots(cleaned, extraRoots, noWalkRoot, deadline); ok {
+			if fi, err := os.Stat(match); err != nil || fi.IsDir() {
+				return "", errors.New("本地文件不存在：" + filepath.Base(match))
+			}
+			return match, nil
+		}
+	}
+	return "", errors.New("未在工作区内找到本地文件：" + filepath.Base(cleaned))
+}
+
+type localSkillEntry struct {
+	Cmd    string `json:"cmd"`
+	Name   string `json:"name"`
+	Desc   string `json:"desc"`
+	Source string `json:"source,omitempty"`
+}
+
+func parseSkillFrontmatter(path string) (name, desc string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	buf := make([]byte, 2048)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return "", ""
+	}
+	txt := strings.TrimPrefix(strings.ReplaceAll(string(buf[:n]), "\r\n", "\n"), "\ufeff")
+	lines := strings.Split(txt, "\n")
+	inFM := false
+	for idx, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if idx == 0 && tr == "---" {
+			inFM = true
+			continue
+		}
+		if inFM && tr == "---" {
+			break
+		}
+		if !inFM {
+			continue
+		}
+		if strings.HasPrefix(tr, "name:") && name == "" {
+			name = strings.Trim(strings.TrimSpace(strings.TrimPrefix(tr, "name:")), `"'`)
+		} else if strings.HasPrefix(tr, "description:") && desc == "" {
+			d := strings.TrimSpace(strings.TrimPrefix(tr, "description:"))
+			if d == ">-" || d == ">" || d == "|" || d == "|-" {
+				var parts []string
+				for j := idx + 1; j < len(lines); j++ {
+					if strings.HasPrefix(lines[j], " ") || strings.HasPrefix(lines[j], "\t") {
+						parts = append(parts, strings.TrimSpace(lines[j]))
+					} else {
+						break
+					}
+				}
+				d = strings.Join(parts, " ")
+			}
+			desc = strings.Trim(d, `"'`)
+		}
+	}
+	if len([]rune(desc)) > 110 {
+		desc = string([]rune(desc)[:110]) + "…"
+	}
+	return strings.TrimSpace(name), strings.TrimSpace(desc)
+}
+
+func (s *Service) invalidateSkillsCache() {
+	s.skillsMu.Lock()
+	s.skillsCache = nil
+	s.skillsCacheAt = time.Time{}
+	s.skillsMu.Unlock()
+}
+
+func (s *Service) discoverLocalSkills(ctx context.Context) []localSkillEntry {
+	s.skillsMu.Lock()
+	if !s.skillsCacheAt.IsZero() && time.Since(s.skillsCacheAt) < 45*time.Second {
+		cp := append([]localSkillEntry(nil), s.skillsCache...)
+		s.skillsMu.Unlock()
+		return cp
+	}
+	s.skillsMu.Unlock()
+
+	var dirs []struct {
+		dir string
+		src string
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append(dirs,
+			struct{ dir, src string }{filepath.Join(home, ".config", "magpie", "library", "skills"), "Magpie"},
+			struct{ dir, src string }{filepath.Join(home, ".claude", "skills"), "Claude"},
+			struct{ dir, src string }{filepath.Join(home, ".codex", "skills"), "Codex"},
+			struct{ dir, src string }{filepath.Join(home, ".gemini", "config", "skills"), "Gemini"},
+			struct{ dir, src string }{filepath.Join(home, ".gemini", "antigravity-cli", "builtin", "skills"), "Builtin"},
+		)
+	}
+	if cfg, err := s.store.LoadSettings(ctx); err == nil {
+		for _, r := range cfg.Repos {
+			if strings.TrimSpace(r.Path) == "" {
+				continue
+			}
+			dirs = append(dirs,
+				struct{ dir, src string }{filepath.Join(r.Path, ".claude", "skills"), r.Name},
+				struct{ dir, src string }{filepath.Join(r.Path, ".agents", "skills"), r.Name},
+			)
+		}
+	}
+	seen := map[string]bool{}
+	seenDirs := map[string]bool{}
+	out := make([]localSkillEntry, 0, 48)
+	for _, entry := range dirs {
+		ents, err := os.ReadDir(entry.dir)
+		if err != nil {
+			continue
+		}
+		for _, de := range ents {
+			// Accept both real directories AND symlinked/NTFS-junctioned skill directories (used by Magpie & skill managers)!
+			if !de.IsDir() && de.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			dirKey := strings.ToLower(de.Name())
+			if seenDirs[dirKey] {
+				continue
+			}
+			skillMD := filepath.Join(entry.dir, de.Name(), "SKILL.md")
+			if fi, err := os.Stat(skillMD); err != nil || fi.IsDir() {
+				continue
+			}
+			seenDirs[dirKey] = true
+			nm, desc := parseSkillFrontmatter(skillMD)
+			if nm == "" {
+				nm = de.Name()
+			}
+			key := strings.ToLower(nm)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if desc == "" {
+				desc = "本地已安装技能"
+			}
+			out = append(out, localSkillEntry{
+				Cmd:    "/" + nm,
+				Name:   nm,
+				Desc:   desc,
+				Source: entry.src,
+			})
+		}
+	}
+	s.skillsMu.Lock()
+	s.skillsCache = append([]localSkillEntry(nil), out...)
+	s.skillsCacheAt = time.Now()
+	s.skillsMu.Unlock()
+	return out
 }

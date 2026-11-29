@@ -274,6 +274,7 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 		for _, pid := range allowedProjectIDs {
 			rt, pErr := client.CallTool(ctx, "get_project_with_undone_tasks", map[string]any{"project_id": pid})
 			if pErr != nil {
+				delete(fetchedProjs, pid)
 				continue
 			}
 			for _, tm := range decodeJSONObjects(rt, "tasks", "items", "data") {
@@ -282,6 +283,9 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 				}
 				rawTaskMaps = append(rawTaskMaps, tm)
 			}
+		}
+		if len(fetchedProjs) == 0 && len(rawTaskMaps) == 0 {
+			return FetchResult{}, fmt.Errorf("滴答任务拉取失败: %w", fErr)
 		}
 	}
 
@@ -774,20 +778,22 @@ func (d *DidaAdapter) DeleteComment(ctx context.Context, cfg domain.AppSettings,
 	return true, "", nil
 }
 
-// UpdateComment replaces a Dida365 comment (delete old + add new, since Dida MCP exposes add_comment & delete_comment).
+// UpdateComment replaces a Dida365 comment (add new first, then delete old so a network failure never loses the existing comment).
 func (d *DidaAdapter) UpdateComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID, newContent string) (domain.TaskComment, bool, string, error) {
 	clean := truncate(strings.TrimSpace(newContent), 1020)
 	if clean == "" {
 		return domain.TaskComment{}, false, "", errors.New("评论内容不能为空")
-	}
-	if _, _, err := d.DeleteComment(ctx, cfg, task, commentID); err != nil {
-		return domain.TaskComment{}, false, "", fmt.Errorf("替换滴答旧评论失败: %w", err)
 	}
 	added, err := d.AddComment(ctx, cfg, task, clean)
 	if err != nil {
 		return domain.TaskComment{}, false, "", err
 	}
 	added.Edited = true
+	if strings.TrimSpace(commentID) != "" {
+		if _, _, delErr := d.DeleteComment(ctx, cfg, task, commentID); delErr != nil {
+			return added, true, fmt.Sprintf("新评论已保存，但清理滴答旧评论失败: %v", delErr), nil
+		}
+	}
 	return added, true, "", nil
 }
 
@@ -1123,14 +1129,18 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 			}
 
 			var rawList []string
+			partialProject := false
 			if cfg.YunxiaoScope == "both" {
 				r1, e1 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs("assigned_self"))
 				r2, e2 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs("created_self"))
-				if e1 != nil && e2 != nil {
+				if e1 != nil || e2 != nil {
+					partialProject = true
 					rmu.Lock()
 					res.Complete = false
 					rmu.Unlock()
-					return
+					if e1 != nil && e2 != nil {
+						return
+					}
 				}
 				if e1 == nil {
 					rawList = append(rawList, r1)
@@ -1229,7 +1239,9 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 				}
 			}
 			rmu.Lock()
-			res.FetchedProjects[p.ID] = true
+			if !partialProject {
+				res.FetchedProjects[p.ID] = true
+			}
 			res.Tasks = append(res.Tasks, localTasks...)
 			rmu.Unlock()
 		}(proj)
@@ -2458,8 +2470,8 @@ func formatShortDue(iso string) string {
 		}
 		return lt.Format("01-02 15:04")
 	}
-	if len(iso) >= 10 {
-		return iso[:10]
+	if rs := []rune(iso); len(rs) >= 10 {
+		return string(rs[:10])
 	}
 	return iso
 }

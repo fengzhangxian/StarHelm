@@ -20,9 +20,13 @@ import (
 
 // Store provides transactional SQLite persistence for StarHelm tasks, steps, checkpoints, attachments & settings.
 type Store struct {
-	db         *sql.DB
-	rootDir    string
-	settingsMu sync.Mutex
+	db              *sql.DB
+	rootDir         string
+	settingsMu      sync.Mutex
+	settingsCacheMu sync.RWMutex
+	settingsCached  bool
+	settingsHasRow  bool
+	settingsRaw     string
 }
 
 // Open initializes (or opens) the SQLite database under rootDir with WAL mode and schema migrations.
@@ -44,6 +48,8 @@ func Open(rootDir string) (*Store, error) {
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "temp_store(MEMORY)")
+	q.Add("_pragma", "cache_size(-16000)")
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
@@ -115,6 +121,7 @@ CREATE TABLE IF NOT EXISTS task_checkpoints (
 	FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_cp_task ON task_checkpoints(task_id, resolved, created_at);
+CREATE INDEX IF NOT EXISTS idx_cp_unresolved ON task_checkpoints(created_at) WHERE resolved = 0;
 
 CREATE TABLE IF NOT EXISTS task_attachments (
 	id TEXT PRIMARY KEY,
@@ -137,6 +144,13 @@ CREATE TABLE IF NOT EXISTS writeback_ledger (
 	content TEXT NOT NULL,
 	created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_screens (
+	task_id TEXT PRIMARY KEY,
+	screen TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
 	if err != nil {
@@ -145,16 +159,54 @@ CREATE TABLE IF NOT EXISTS writeback_ledger (
 	return nil
 }
 
-// LoadSettings returns persisted AppSettings merged with defaults.
+// LoadSettings returns persisted AppSettings merged with defaults (using in-memory raw JSON cache).
 func (s *Store) LoadSettings(ctx context.Context) (domain.AppSettings, error) {
-	def := domain.DefaultSettings()
-	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return def, nil
+	s.settingsCacheMu.RLock()
+	cached := s.settingsCached
+	hasRow := s.settingsHasRow
+	raw := s.settingsRaw
+	s.settingsCacheMu.RUnlock()
+	if cached {
+		return decodeAppSettings(hasRow, raw)
 	}
-	if err != nil {
-		return def, fmt.Errorf("store: load settings: %w", err)
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	return s.loadSettingsLocked(ctx)
+}
+
+func (s *Store) loadSettingsLocked(ctx context.Context) (domain.AppSettings, error) {
+	s.settingsCacheMu.RLock()
+	cached := s.settingsCached
+	hasRow := s.settingsHasRow
+	raw := s.settingsRaw
+	s.settingsCacheMu.RUnlock()
+	if !cached {
+		err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			s.settingsCacheMu.Lock()
+			s.settingsCached = true
+			s.settingsHasRow = false
+			s.settingsRaw = ""
+			s.settingsCacheMu.Unlock()
+			return domain.DefaultSettings(), nil
+		}
+		if err != nil {
+			return domain.DefaultSettings(), fmt.Errorf("store: load settings: %w", err)
+		}
+		s.settingsCacheMu.Lock()
+		s.settingsCached = true
+		s.settingsHasRow = true
+		s.settingsRaw = raw
+		s.settingsCacheMu.Unlock()
+		hasRow = true
+	}
+	return decodeAppSettings(hasRow, raw)
+}
+
+func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
+	def := domain.DefaultSettings()
+	if !hasRow {
+		return def, nil
 	}
 	if err := json.Unmarshal([]byte(raw), &def); err != nil {
 		return domain.DefaultSettings(), fmt.Errorf("store: decode settings: %w", err)
@@ -275,6 +327,12 @@ func (s *Store) LoadSettings(ctx context.Context) (domain.AppSettings, error) {
 
 // SaveSettings persists AppSettings atomically (allowing GlassOpacity down to 0%).
 func (s *Store) SaveSettings(ctx context.Context, cfg domain.AppSettings) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	return s.saveSettingsLocked(ctx, cfg)
+}
+
+func (s *Store) saveSettingsLocked(ctx context.Context, cfg domain.AppSettings) error {
 	if cfg.GlassOpacity < 0 {
 		cfg.GlassOpacity = 0
 	} else if cfg.GlassOpacity > 100 {
@@ -300,6 +358,11 @@ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=exclud
 	if err != nil {
 		return fmt.Errorf("store: save settings: %w", err)
 	}
+	s.settingsCacheMu.Lock()
+	s.settingsCached = true
+	s.settingsHasRow = true
+	s.settingsRaw = string(b)
+	s.settingsCacheMu.Unlock()
 	return nil
 }
 
@@ -307,14 +370,14 @@ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=exclud
 func (s *Store) UpdateSettings(ctx context.Context, mutate func(*domain.AppSettings) error) (domain.AppSettings, error) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	cfg, err := s.LoadSettings(ctx)
+	cfg, err := s.loadSettingsLocked(ctx)
 	if err != nil {
 		return cfg, err
 	}
 	if err := mutate(&cfg); err != nil {
 		return cfg, err
 	}
-	if err := s.SaveSettings(ctx, cfg); err != nil {
+	if err := s.saveSettingsLocked(ctx, cfg); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
@@ -330,17 +393,23 @@ func (s *Store) SaveTask(ctx context.Context, t domain.Task) error {
 	if t.WritebackStatus == "" {
 		t.WritebackStatus = domain.WritebackNone
 	}
-	// Strip hydrated child slices from JSON blob to keep task rows lean and fast.
+	// Strip hydrated child slices and large LiveScreen blob from tasks.payload_json to keep hot task rows lean.
 	stored := t
 	stored.Steps = nil
 	stored.Attachments = nil
 	stored.ActiveCheckpoint = nil
+	stored.LiveScreen = ""
 
 	b, err := json.Marshal(stored)
 	if err != nil {
 		return fmt.Errorf("store: marshal task %s: %w", t.ID, err)
 	}
-	_, err = s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin save task %s: %w", t.ID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `
 INSERT INTO tasks(id, source, external_id, payload_json, status, queue_order, writeback_status, created_at, updated_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
@@ -356,7 +425,45 @@ ON CONFLICT(id) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("store: save task %s: %w", t.ID, err)
 	}
+	if t.LiveScreen != "" {
+		if _, err = tx.ExecContext(ctx, `
+INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
+ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
+`, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("store: save task screen %s: %w", t.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit save task %s: %w", t.ID, err)
+	}
 	return nil
+}
+
+// SaveTaskScreen persists a task's terminal screen buffer into the dedicated task_screens table
+// without touching or re-marshaling tasks.payload_json.
+func (s *Store) SaveTaskScreen(ctx context.Context, taskID, screen string) error {
+	if taskID == "" {
+		return nil
+	}
+	if screen == "" {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, taskID)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
+ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
+`, taskID, screen, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// GetTaskScreen loads a single task's persisted terminal screen buffer.
+func (s *Store) GetTaskScreen(ctx context.Context, taskID string) (string, error) {
+	var scr string
+	err := s.db.QueryRowContext(ctx, `SELECT screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&scr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return scr, err
 }
 
 // UpdateTask atomically reads, mutates, and persists a task row inside a single SQLite transaction,
@@ -380,6 +487,7 @@ func (s *Store) UpdateTask(ctx context.Context, id string, mutate func(*domain.T
 	if err := json.Unmarshal([]byte(raw), &t); err != nil {
 		return nil, fmt.Errorf("store: decode task %s: %w", id, err)
 	}
+	legacyScreen := t.LiveScreen
 	save, err := mutate(&t)
 	if err != nil {
 		return &t, err
@@ -395,6 +503,7 @@ func (s *Store) UpdateTask(ctx context.Context, id string, mutate func(*domain.T
 	stored.Steps = nil
 	stored.Attachments = nil
 	stored.ActiveCheckpoint = nil
+	stored.LiveScreen = ""
 	b, err := json.Marshal(stored)
 	if err != nil {
 		return nil, fmt.Errorf("store: marshal task %s: %w", t.ID, err)
@@ -404,30 +513,52 @@ UPDATE tasks SET source=?, external_id=?, payload_json=?, status=?, queue_order=
 `, string(t.Source), t.ExternalID, string(b), string(t.Status), t.QueueOrder, string(t.WritebackStatus), t.UpdatedAt.Format(time.RFC3339Nano), t.ID); err != nil {
 		return nil, fmt.Errorf("store: update task %s: %w", t.ID, err)
 	}
+	// Persist LiveScreen into task_screens only when set by mutate or lazily migrating a legacy payload_json blob.
+	if t.LiveScreen != "" {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
+ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
+`, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
+			return nil, fmt.Errorf("store: save task screen %s: %w", t.ID, err)
+		}
+	} else if legacyScreen != "" {
+		// Legacy row explicitly cleared LiveScreen during mutate
+		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, t.ID)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("store: commit task %s: %w", t.ID, err)
 	}
 	return &t, nil
 }
 
-// GetTask loads a single task with its hydrated steps, attachments, and active checkpoint.
-func (s *Store) GetTask(ctx context.Context, id string) (*domain.Task, error) {
+// GetTaskMeta loads a task's core metadata in a single SQLite query without hydrating steps/attachments/checkpoints.
+// Used on latency-sensitive hot paths like SendTerminalInput and allowedLocalRoots.
+func (s *Store) GetTaskMeta(ctx context.Context, id string) (*domain.Task, error) {
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("store: get task %s: %w", id, err)
+		return nil, fmt.Errorf("store: get task meta %s: %w", id, err)
 	}
 	var t domain.Task
 	if err := json.Unmarshal([]byte(raw), &t); err != nil {
 		return nil, fmt.Errorf("store: decode task %s: %w", id, err)
 	}
-	if err := s.hydrateTask(ctx, &t); err != nil {
+	return &t, nil
+}
+
+// GetTask loads a single task with its hydrated steps, attachments, and active checkpoint.
+func (s *Store) GetTask(ctx context.Context, id string) (*domain.Task, error) {
+	t, err := s.GetTaskMeta(ctx, id)
+	if err != nil || t == nil {
+		return t, err
+	}
+	if err := s.hydrateTask(ctx, t); err != nil {
 		return nil, err
 	}
-	return &t, nil
+	return t, nil
 }
 
 // FindByExternalID returns an existing task matching (source, externalId) for idempotent sync (§4.2).
@@ -493,10 +624,13 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 		idxByID[out[i].ID] = i
 	}
 
-	// 1. Batch-load all attachments
+	// 1. Batch-load attachments for non-archived tasks only
 	attRows, err := s.db.QueryContext(ctx, `
-SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, created_at
-FROM task_attachments ORDER BY created_at ASC`)
+SELECT a.id, a.task_id, a.name, a.stored_path, a.size_bytes, a.mime_type, a.delivered, a.created_at
+FROM task_attachments a
+INNER JOIN tasks t ON t.id = a.task_id
+WHERE t.status != 'archived'
+ORDER BY a.created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list attachments: %w", err)
 	}
@@ -568,6 +702,27 @@ SELECT id, task_id, run_id, ts, kind, title, diff, SUBSTR(raw, 1, 2048), created
 	if stErr != nil {
 		return nil, fmt.Errorf("store: scan steps: %w", stErr)
 	}
+	// 4. Batch-load persisted terminal screens: full blob for interactive tasks, bounded 16KB tail preview for completed/failed/cancelled tasks!
+	scrRows, err := s.db.QueryContext(ctx, `
+SELECT sc.task_id,
+       CASE WHEN t.status IN ('running', 'needs_me', 'review', 'paused')
+            THEN sc.screen
+            ELSE SUBSTR(sc.screen, -16384)
+       END AS scr
+FROM task_screens sc
+INNER JOIN tasks t ON t.id = sc.task_id
+WHERE t.status != 'archived'`)
+	if err == nil {
+		for scrRows.Next() {
+			var tid, scr string
+			if scanErr := scrRows.Scan(&tid, &scr); scanErr == nil && scr != "" {
+				if idx, ok := idxByID[tid]; ok {
+					out[idx].LiveScreen = scr
+				}
+			}
+		}
+		_ = scrRows.Close()
+	}
 	return out, nil
 }
 
@@ -589,6 +744,10 @@ func (s *Store) hydrateTask(ctx context.Context, t *domain.Task) error {
 		return err
 	}
 	t.ActiveCheckpoint = cp
+
+	if scr, sErr := s.GetTaskScreen(ctx, t.ID); sErr == nil && scr != "" {
+		t.LiveScreen = scr
+	}
 	return nil
 }
 
@@ -624,10 +783,8 @@ DELETE FROM task_steps WHERE task_id = ? AND id NOT IN (
 	return id, nil
 }
 
-// ResolveAllCheckpoints marks all unresolved checkpoints for taskID as resolved (used on abort/close/re-dispatch).
-func (s *Store) ResolveAllCheckpoints(ctx context.Context, taskID, resolution string) error {
-	now := time.Now().UTC()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, payload_json FROM task_checkpoints WHERE task_id = ? AND resolved = 0`, taskID)
+func resolveAllCheckpointsTx(ctx context.Context, tx *sql.Tx, taskID, resolution string, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, payload_json FROM task_checkpoints WHERE task_id = ? AND resolved = 0`, taskID)
 	if err != nil {
 		return err
 	}
@@ -643,14 +800,6 @@ func (s *Store) ResolveAllCheckpoints(ctx context.Context, taskID, resolution st
 		}
 	}
 	_ = rows.Close()
-	if len(pending) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	for _, it := range pending {
 		var cp domain.Checkpoint
 		if json.Unmarshal([]byte(it.raw), &cp) == nil {
@@ -663,10 +812,24 @@ func (s *Store) ResolveAllCheckpoints(ctx context.Context, taskID, resolution st
 		}
 		_, _ = tx.ExecContext(ctx, `UPDATE task_checkpoints SET resolved = 1 WHERE id = ?`, it.id)
 	}
+	return nil
+}
+
+// ResolveAllCheckpoints marks all unresolved checkpoints for taskID as resolved (used on abort/close/re-dispatch).
+func (s *Store) ResolveAllCheckpoints(ctx context.Context, taskID, resolution string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := resolveAllCheckpointsTx(ctx, tx, taskID, resolution, time.Now().UTC()); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-// SaveBatchMerge atomically persists a merged batch task and archives its source subtasks in a single transaction.
+// SaveBatchMerge atomically persists a merged batch task and archives its source subtasks in a single transaction,
+// re-reading each subtask inside the transaction so concurrent edits are never overwritten.
 func (s *Store) SaveBatchMerge(ctx context.Context, batch domain.Task, archivedSubs []domain.Task) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -683,6 +846,7 @@ func (s *Store) SaveBatchMerge(ctx context.Context, batch domain.Task, archivedS
 		stored.Steps = nil
 		stored.Attachments = nil
 		stored.ActiveCheckpoint = nil
+		stored.LiveScreen = ""
 		raw, mErr := json.Marshal(stored)
 		if mErr != nil {
 			return mErr
@@ -701,13 +865,38 @@ ON CONFLICT(id) DO UPDATE SET
 `, t.ID, string(t.Source), t.ExternalID, string(raw), string(t.Status), t.QueueOrder, string(t.WritebackStatus), t.CreatedAt.Format(time.RFC3339Nano), t.UpdatedAt.Format(time.RFC3339Nano))
 		return eErr
 	}
-	if err := saveOne(batch); err != nil {
-		return err
-	}
 	for _, sub := range archivedSubs {
-		if err := saveOne(sub); err != nil {
+		var raw string
+		qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, sub.ID).Scan(&raw)
+		if qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return fmt.Errorf("子任务 %s 不存在，无法合并派发", sub.ID)
+			}
+			return qErr
+		}
+		var fresh domain.Task
+		if err := json.Unmarshal([]byte(raw), &fresh); err != nil {
 			return err
 		}
+		if fresh.ParentBatchID != "" {
+			return fmt.Errorf("任务「%s」已合并到其他批处理中", fresh.Title)
+		}
+		if fresh.Status != domain.StatusInbox && fresh.Status != domain.StatusPaused && fresh.Status != domain.StatusFailed && fresh.Status != domain.StatusCancelled {
+			return fmt.Errorf("任务「%s」当前状态为 %s，无法合并派发", fresh.Title, fresh.Status)
+		}
+		fresh.ParentBatchID = batch.ID
+		fresh.Status = domain.StatusArchived
+		fresh.QueueOrder = 0
+		if err := saveOne(fresh); err != nil {
+			return err
+		}
+		if err := resolveAllCheckpointsTx(ctx, tx, fresh.ID, "merged_into_batch", now); err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, fresh.ID)
+	}
+	if err := saveOne(batch); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

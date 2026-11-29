@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"starhelm/internal/domain"
@@ -132,5 +134,49 @@ func TestPolishDingTalkReplyOpenAIMock(t *testing.T) {
 	}
 	if !strings.Contains(res.Reply, "连接池超时") || !strings.Contains(res.Engine, "gpt-test") {
 		t.Fatalf("unexpected polish result: %+v", res)
+	}
+}
+
+func TestDownloadMediaFileConcurrentAndChatsEnvelope(t *testing.T) {
+	// 1. Live `dws chat +chat-search` returns {"chats":[...]}; verify decodeJSONObjects extracts it cleanly.
+	rawChats := `{"chats":[{"openConversationId":"cid123","title":"研发沟通群","memberCount":12}]}`
+	objs := decodeJSONObjects(rawChats, "chats", "items", "conversations", "groups", "data", "result")
+	if len(objs) != 1 || strAny(objs[0]["title"]) != "研发沟通群" || strAny(objs[0]["openConversationId"]) != "cid123" {
+		t.Fatalf("expected chats envelope decoded, got %+v", objs)
+	}
+
+	// 2. Concurrent DownloadMediaFile into the same targetDir must never collide on .part temp files
+	payload := []byte("\x89PNG\r\n\x1a\nconcurrent-media-payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p, sz, _, err := DownloadMediaFile(context.Background(), srv.URL+"/img.png", "inline-image.png", "", dir)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if sz != int64(len(payload)) {
+				errs <- os.ErrInvalid
+				return
+			}
+			if _, statErr := os.Stat(p); statErr != nil {
+				errs <- statErr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent DownloadMediaFile failed: %v", err)
 	}
 }

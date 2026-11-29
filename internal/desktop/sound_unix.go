@@ -40,10 +40,14 @@ func startSoundWorker() {
 // PlaySoundPreset plays a synthesized StarHelm notification sound on macOS via afplay.
 func PlaySoundPreset(preset string, volume int) {
 	p := strings.ToLower(strings.TrimSpace(preset))
-	if p == "" {
+	switch p {
+	case "none":
+		return
+	case "pop", "success", "bell", "radar", "alert", "chime", "system":
+	default:
 		p = "chime"
 	}
-	if p == "none" || volume <= 0 {
+	if volume <= 0 {
 		return
 	}
 	if volume > 100 {

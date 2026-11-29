@@ -60,7 +60,7 @@ func runOfficialAgyPrompt(ctx context.Context, agyPath, prompt string) (string, 
 		"--settings", `{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)"]}}`,
 	)
 	cmd.Stdin = bytes.NewReader(append(payload, '\n'))
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -561,7 +561,7 @@ func FetchDingTalkAtMeRecent(ctx context.Context, cfg domain.AppSettings, days i
 	cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cCtx, bin, "chat", "+at-me", "--days", strconv.Itoa(days), "-f", "json")
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return nil, fmt.Errorf("dws chat +at-me 失败: %w", err)
@@ -596,7 +596,7 @@ func FetchDingTalkContextMessages(ctx context.Context, cfg domain.AppSettings, c
 	cCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cCtx, bin, args...)
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return nil
@@ -705,7 +705,7 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		defer cancel()
 		cmd := exec.CommandContext(cCtx, claudePath, "-p", "--output-format", "text", "--tools", "")
 		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.HideCmdWindow(cmd)
+		sysutil.ConfigureCmdLifecycle(cmd)
 		out, err := cmd.Output()
 		if err != nil || strings.TrimSpace(string(out)) == "" {
 			return "", "", fmt.Errorf("Claude Code 调用失败: %w", err)
@@ -723,7 +723,7 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		defer cancel()
 		cmd := exec.CommandContext(cCtx, codexPath, "exec", "--skip-git-repo-check", "-")
 		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.HideCmdWindow(cmd)
+		sysutil.ConfigureCmdLifecycle(cmd)
 		out, err := cmd.Output()
 		if err != nil || strings.TrimSpace(string(out)) == "" {
 			return "", "", fmt.Errorf("Codex CLI 调用失败: %w", err)
@@ -862,8 +862,8 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 func FormatDingTalkTaskBody(meta DingTalkEventMeta, dec DingTalkTriageDecision) string {
 	ch := fallbackStr(meta.ConvName, "单聊")
 	tm := meta.CreatedAt
-	if len(tm) >= 16 {
-		tm = tm[5:16]
+	if rs := []rune(tm); len(rs) >= 16 {
+		tm = string(rs[5:16])
 	} else if tm == "" {
 		tm = time.Now().Local().Format("01-02 15:04")
 	}

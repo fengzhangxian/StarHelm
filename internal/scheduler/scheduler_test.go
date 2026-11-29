@@ -24,13 +24,17 @@ type mockSession struct {
 	aborted    bool
 	detached   bool
 	inputs     []string
+	sendErr    error
 	emit       func(agents.AgentEvent)
 }
 
 func (m *mockSession) SendInput(_ context.Context, text string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sendErr != nil {
+		return m.sendErr
+	}
 	m.inputs = append(m.inputs, text)
-	m.mu.Unlock()
 	return nil
 }
 func (m *mockSession) Abort() error  { m.mu.Lock(); m.aborted = true; m.mu.Unlock(); return nil }
@@ -284,7 +288,7 @@ func TestSchedulerStallAutoPauseRecoveryAndBatchMerge(t *testing.T) {
 	sched2.mu.Lock()
 	sched2.stations = []domain.StationProbe{{ID: domain.StationClaude, Name: "Claude Code", Ready: true, SupportsDetach: true}}
 	sched2.mu.Unlock()
-	sched2.recoverOnStartup(ctx)
+	sched2.RecoverOnStartup(ctx)
 
 	nd, _ := st.GetTask(ctx, "non-det")
 	det, _ := st.GetTask(ctx, batch.ID)
@@ -299,6 +303,12 @@ func TestSchedulerStallAutoPauseRecoveryAndBatchMerge(t *testing.T) {
 	}
 	if _, ok := sched2.sessions[batch.ID]; !ok {
 		t.Fatalf("expected ReplyCheckpoint to reconnect recovered detachable session via --resume")
+	}
+	// Idempotent / live-session safe: calling RecoverOnStartup again (e.g. from async Bootstrap) must never clobber a resumed live session.
+	sched2.RecoverOnStartup(ctx)
+	resumed, _ := st.GetTask(ctx, batch.ID)
+	if resumed.Status != domain.StatusRunning {
+		t.Fatalf("expected live resumed session to stay running across second RecoverOnStartup call, got %s", resumed.Status)
 	}
 }
 
@@ -403,5 +413,156 @@ func TestOrcaAndT3BidirectionalDesktopSyncAndConcurrency(t *testing.T) {
 	sched.mu.Unlock()
 	if stillPresent {
 		t.Fatalf("expected watchdogTick to prune stale abortedRuns entry")
+	}
+
+	// 5. SendSteer on a completed StatusReview detachable session seamlessly queues & resumes with the follow-up message
+	if err := sched.SendSteer(ctx, t1.ID, "再帮我顺手核对下回滚方案"); err != nil {
+		t.Fatalf("SendSteer on review task failed: %v", err)
+	}
+	cur1, _ = st.GetTask(ctx, t1.ID)
+	if cur1.Status != domain.StatusRunning {
+		t.Fatalf("expected SendSteer on review task to resume running, got %s", cur1.Status)
+	}
+	s1Resumed := orcaMock.sessions[t1.ID]
+	if s1Resumed == nil || s1Resumed.spec.ResumePrompt != "再帮我顺手核对下回滚方案" {
+		t.Fatalf("expected resumed Orca session with follow-up prompt, got %+v", s1Resumed)
+	}
+}
+
+func TestWatchdogNeedsMeTOCTOUAndBatchMergeDescription(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mock := &mockRunner{id: domain.StationClaude}
+	reg := agents.NewRegistry()
+	reg.Register(mock)
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.NeedsMeTimeout = 10 * time.Minute
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{{ID: domain.StationClaude, Name: "Claude Code", Ready: true, EffectivePath: "claude.exe"}}
+	sched.mu.Unlock()
+
+	// 1) Watchdog must NOT abort a task that transitioned back to StatusRunning (e.g. concurrent ReplyCheckpoint)
+	t1, _ := sched.CreateTask(ctx, "local", "TOCTOU 守护测试", "原始需求", "", "", 0, false)
+	if _, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs: []string{t1.ID}, StationID: domain.StationClaude, Strategy: "single",
+	}); err != nil {
+		t.Fatalf("dispatch t1: %v", err)
+	}
+	sess1 := mock.sessions[t1.ID]
+	if sess1 == nil {
+		t.Fatalf("expected active session for t1")
+	}
+	// Mark NeedsMeSince in the past while status is StatusRunning (simulating freshly resumed task)
+	past := time.Now().UTC().Add(-40 * time.Minute)
+	_, _ = st.UpdateTask(ctx, t1.ID, func(cur *domain.Task) (bool, error) {
+		cur.NeedsMeSince = &past
+		cur.Status = domain.StatusRunning
+		return true, nil
+	})
+	sched.watchdogTick(ctx, time.Now().UTC())
+	if sess1.aborted {
+		t.Fatalf("watchdogTick must not abort a running session")
+	}
+	// Now actually put it in StatusNeedsMe past timeout -> watchdog must pause and abort cleanly
+	_, _ = st.UpdateTask(ctx, t1.ID, func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusNeedsMe
+		cur.NeedsMeSince = &past
+		return true, nil
+	})
+	sched.watchdogTick(ctx, time.Now().UTC())
+	cur1, _ := st.GetTask(ctx, t1.ID)
+	if cur1.Status != domain.StatusPaused || !sess1.aborted {
+		t.Fatalf("expected timed-out StatusNeedsMe to pause and abort session, got status=%s aborted=%v", cur1.Status, sess1.aborted)
+	}
+
+	// 2) Batch merge must assemble subtasks' descriptions into batch.Description AND ArchiveTask must reject StatusQueued
+	m1, _ := sched.CreateTask(ctx, "local", "任务甲", "甲的详细背景与验收标准", "", "", 0, false)
+	m2, _ := sched.CreateTask(ctx, "local", "任务乙", "乙的接口文档与边界条件", "", "", 0, false)
+	batch, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs: []string{m1.ID, m2.ID}, StationID: domain.StationClaude, Strategy: "merge",
+	})
+	if err != nil {
+		t.Fatalf("batch dispatch: %v", err)
+	}
+	if !strings.Contains(batch.Description, "甲的详细背景与验收标准") || !strings.Contains(batch.Description, "乙的接口文档与边界条件") {
+		t.Fatalf("expected batch.Description to include merged subtask descriptions, got %q", batch.Description)
+	}
+
+	// Verify ArchiveTask rejects StatusQueued
+	qTask := domain.Task{ID: "queued-guard-1", Source: domain.SourceLocal, ExternalID: "queued-guard-1", Title: "排队任务", Status: domain.StatusQueued}
+	_ = st.SaveTask(ctx, qTask)
+	if err := sched.ArchiveTask(ctx, qTask.ID); err == nil {
+		t.Fatalf("expected ArchiveTask to reject StatusQueued task")
+	}
+}
+
+func TestStartTaskRunRehydratesAttachmentsSendSteerCleanupAndPrepareQuitIdempotent(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mock := &mockRunner{id: domain.StationClaude}
+	reg := agents.NewRegistry()
+	reg.Register(mock)
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{{ID: domain.StationClaude, Name: "Claude Code", Ready: true, SupportsDetach: false, EffectivePath: "claude.exe"}}
+	sched.mu.Unlock()
+
+	// 1) Pre-staged attachment MUST survive UpdateTask in startTaskRun, appear in launch prompt, and be marked Delivered=true
+	t1, _ := sched.CreateTask(ctx, "local", "预挂附件派发验证", "请参考附件分析", "", "", 0, false)
+	if err := st.SaveAttachment(ctx, domain.Attachment{
+		ID: "att_pre_1", TaskID: t1.ID, Name: "repro-stacktrace.log", StoredPath: "/tmp/repro-stacktrace.log", Delivered: false,
+	}); err != nil {
+		t.Fatalf("SaveAttachment: %v", err)
+	}
+	if _, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs: []string{t1.ID}, StationID: domain.StationClaude, Strategy: "single",
+	}); err != nil {
+		t.Fatalf("dispatch t1: %v", err)
+	}
+	if !strings.Contains(mock.lastPrompt, "repro-stacktrace.log") {
+		t.Fatalf("expected pre-staged attachment in launch prompt, got: %q", mock.lastPrompt)
+	}
+	atts, _ := st.ListAttachments(ctx, t1.ID)
+	if len(atts) != 1 || !atts[0].Delivered {
+		t.Fatalf("expected pre-staged attachment marked Delivered=true at launch, got %+v", atts)
+	}
+
+	// 2) SendSteer failure on non-detachable StatusNeedsMe must abort & remove live session handle
+	sess1 := mock.sessions[t1.ID]
+	sess1.detachable = false
+	sess1.sendErr = context.DeadlineExceeded
+	_, _ = st.UpdateTask(ctx, t1.ID, func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusNeedsMe
+		cur.Detachable = false
+		return true, nil
+	})
+	if err := sched.SendSteer(ctx, t1.ID, "继续执行"); err == nil {
+		t.Fatalf("expected SendSteer to fail when SendInput errors")
+	}
+	if !sess1.aborted {
+		t.Fatalf("expected failed SendSteer on non-detachable NeedsMe to abort session")
+	}
+	sched.mu.Lock()
+	_, stillTracked := sched.sessions[t1.ID]
+	sched.mu.Unlock()
+	if stillTracked {
+		t.Fatalf("expected failed SendSteer on non-detachable NeedsMe to delete session from s.sessions")
+	}
+
+	// 3) PrepareQuit called twice must be idempotent (second call is a safe no-op)
+	sched.PrepareQuit(ctx, true)
+	sched.PrepareQuit(ctx, false)
+	if !sched.quitKeepDetachable.Load() {
+		t.Fatalf("expected second PrepareQuit call to be a no-op preserving first policy")
 	}
 }

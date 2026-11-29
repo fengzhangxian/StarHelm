@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,8 +32,9 @@ const MaxAttachmentBytes int64 = 50 * 1024 * 1024 // 50MB single-file limit (§4
 
 // WorkspaceManager handles isolated git worktrees, non-code task directories, attachments, and 30-day retention (§4.3/§4.6/§4.8).
 type WorkspaceManager struct {
-	dataRoot string
-	store    *store.Store
+	dataRoot   string
+	store      *store.Store
+	thumbLocks sync.Map // thumbPath -> *sync.Mutex (prevents concurrent decode storms on large PNGs)
 }
 
 func NewWorkspaceManager(dataRoot string, st *store.Store) *WorkspaceManager {
@@ -87,9 +89,19 @@ func (w *WorkspaceManager) ReadImageThumbnailFromPath(filePath, mimeHint string,
 	if maxWidth <= 0 {
 		maxWidth = 360
 	}
-	sum := sha1.Sum([]byte(fmt.Sprintf("%s:%d:%d", filepath.Clean(filePath), info.Size(), maxWidth)))
-	thumbDir := filepath.Join(filepath.Dir(filePath), ".thumbs")
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s:%d:%d:%d", filepath.Clean(filePath), info.Size(), info.ModTime().UnixNano(), maxWidth)))
+	// Always store thumbnails under StarHelm's own data directory so previewing repo images never pollutes user Git worktrees!
+	thumbDir := filepath.Join(w.dataRoot, "thumb-cache")
 	thumbPath := filepath.Join(thumbDir, hex.EncodeToString(sum[:8])+".jpg")
+	if tb, rErr := os.ReadFile(thumbPath); rErr == nil && len(tb) > 0 {
+		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(tb), nil
+	}
+
+	// Singleflight per thumbPath so concurrent UI requests never decode the same 15MB PNG in parallel!
+	muAny, _ := w.thumbLocks.LoadOrStore(thumbPath, &sync.Mutex{})
+	tMu := muAny.(*sync.Mutex)
+	tMu.Lock()
+	defer tMu.Unlock()
 	if tb, rErr := os.ReadFile(thumbPath); rErr == nil && len(tb) > 0 {
 		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(tb), nil
 	}
@@ -147,7 +159,9 @@ func (w *WorkspaceManager) ReadImageThumbnailFromPath(filePath, mimeHint string,
 			_, wErr := tf.Write(buf.Bytes())
 			cErr := tf.Close()
 			if wErr == nil && cErr == nil {
-				_ = os.Rename(tmpPath, thumbPath)
+				if rErr := os.Rename(tmpPath, thumbPath); rErr != nil {
+					_ = os.Remove(tmpPath)
+				}
 			} else {
 				_ = os.Remove(tmpPath)
 			}
@@ -215,8 +229,13 @@ func (w *WorkspaceManager) PrepareWorkspace(ctx context.Context, taskID, repoPat
 			}
 			return wtDir, branch, nil
 		}
+		_ = makeWritableRecursive(wtDir)
 		_ = os.RemoveAll(wtDir)
 	}
+
+	pruneCmd := exec.CommandContext(gitCtx, "git", "-C", absRepo, "worktree", "prune")
+	sysutil.HideCmdWindow(pruneCmd)
+	_ = pruneCmd.Run()
 
 	cmd := exec.CommandContext(gitCtx, "git", "-C", absRepo, "worktree", "add", "-b", branch, wtDir)
 	sysutil.HideCmdWindow(cmd)
@@ -522,9 +541,55 @@ func (w *WorkspaceManager) CleanupExpiredWorkspaces(ctx context.Context, retenti
 					removed++
 				}
 			}
+			_ = w.store.SaveTaskScreen(ctx, t.ID, "")
 		}
 	}
+	w.pruneThumbCache(cutoff)
 	return removed, nil
+}
+
+func (w *WorkspaceManager) pruneThumbCache(cutoff time.Time) {
+	thumbDir := filepath.Join(w.dataRoot, "thumb-cache")
+	entries, err := os.ReadDir(thumbDir)
+	if err != nil {
+		return
+	}
+	var totalBytes int64
+	type thumbFile struct {
+		path string
+		mod  time.Time
+		size int64
+	}
+	var kept []thumbFile
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		p := filepath.Join(thumbDir, de.Name())
+		fi, err := de.Info()
+		if err != nil {
+			continue
+		}
+		if fi.ModTime().Before(cutoff) {
+			_ = os.Remove(p)
+			w.thumbLocks.Delete(p)
+			continue
+		}
+		totalBytes += fi.Size()
+		kept = append(kept, thumbFile{path: p, mod: fi.ModTime(), size: fi.Size()})
+	}
+	const maxThumbCacheBytes = 200 * 1024 * 1024
+	if totalBytes > maxThumbCacheBytes {
+		for _, f := range kept {
+			if totalBytes <= maxThumbCacheBytes {
+				break
+			}
+			if os.Remove(f.path) == nil {
+				w.thumbLocks.Delete(f.path)
+				totalBytes -= f.size
+			}
+		}
+	}
 }
 
 func makeWritableRecursive(root string) error {

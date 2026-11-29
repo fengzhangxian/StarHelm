@@ -34,6 +34,7 @@ type EventKind string
 
 const (
 	EventStep              EventKind = "step"
+	EventTermScreen        EventKind = "term_screen"
 	EventSessionID         EventKind = "session"
 	EventCheckpoint        EventKind = "checkpoint"
 	EventCheckpointCleared EventKind = "checkpoint_cleared"
@@ -46,6 +47,8 @@ const (
 type AgentEvent struct {
 	Kind          EventKind
 	Step          *domain.StepEvent
+	Screen        string // full rendered native terminal screen snapshot (for Orca / TUI agents)
+	ReplaceScreen bool   // true when Screen is an authoritative full-history backfill rather than a viewport delta
 	SessionID     string
 	WorkspacePath string // optional updated workspace path (e.g., Orca-created worktree or resolved T3 project dir)
 	BranchName    string // optional updated git branch (e.g., Orca-created worktree branch)
@@ -62,6 +65,7 @@ type DesktopSessionInfo struct {
 	Found         bool
 	State         string // working | waiting | done | failed | unknown
 	LatestMessage string
+	LiveScreen    string
 	WorkspacePath string
 }
 
@@ -78,6 +82,19 @@ type SessionHandle interface {
 // model, reasoning effort, approval mode, and sandbox flags live between turns.
 type RunConfigUpdater interface {
 	UpdateRunConfig(model, effort string, mode domain.PermissionMode, sandbox, agySettings string)
+}
+
+// PendingPromptDrainer is optionally implemented by SessionHandles that queue follow-up steer prompts
+// so hot-restart can preserve queued prompts instead of dropping them on Abort().
+type PendingPromptDrainer interface {
+	DrainPendingPrompts() []string
+}
+
+// TerminalInteractiveHandle is optionally implemented by PTY/terminal-backed sessions
+// (such as Orca Desktop managed terminals) to support real-time raw keystrokes, control
+// sequences (Esc/Ctrl+C/Ctrl+O/Tab/Arrows), and interactive line submission.
+type TerminalInteractiveHandle interface {
+	SendTerminalInput(ctx context.Context, text string, enter, interrupt, raw bool) error
 }
 
 // Runner launches or resumes a session on a specific agent engine.

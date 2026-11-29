@@ -1,9 +1,11 @@
 package agents
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -434,5 +436,156 @@ func TestOfficialAgyStreamJSONAndOrcaReceiptParsing(t *testing.T) {
 	legacy := []byte(`{"result":{"agentTerminalHandle":"term_legacy_88"}}`)
 	if h := extractOrcaTerminalHandle(legacy); h != "term_legacy_88" {
 		t.Fatalf("expected term_legacy_88, got %q", h)
+	}
+}
+
+func TestOrcaNativeScreenFormattingAndMilestoneFiltering(t *testing.T) {
+	rawLines := []string{
+		"",
+		"  ",
+		"> fix preview thumbnail missing",
+		"",
+		"",
+		"",
+		"○ Thought for 1m 13s (Initial assumption pointed toward layout file)",
+		"● Explored 4 files (main.go, ui.js, styles.css, +1)",
+		"● Used FastBatchSearch (Executed workspace search)",
+		"... 36 more actions (14 reads, 2 commands, 1 subagent, 19 tools) ...",
+		"○ Exploring 1 file (designs_http.py) (ctrl+o to expand)",
+		"────────────────────────────────────────────",
+		"> | ● Agent(research: Inspector) · Model Working · 12s | esc to cancel · 1 subagent(s)",
+		"└ Tip: Use /cs to search in your codebase.",
+		"",
+	}
+
+	screen := formatOrcaScreen(rawLines)
+	if !strings.Contains(screen, "● Explored 4 files") || !strings.Contains(screen, "○ Exploring 1 file") {
+		t.Fatalf("formatOrcaScreen lost semantic terminal lines:\n%s", screen)
+	}
+	if strings.Contains(screen, "\n\n\n") {
+		t.Fatalf("formatOrcaScreen should collapse excessive consecutive blank lines:\n%q", screen)
+	}
+
+	for _, chrome := range []string{
+		"└ Tip: Use /cs to search in your codebase.",
+		"| ● Agent(research: Inspector) · Model Working · 4s | esc to cancel · 1 subagent(s)",
+		"> | ● Agent(research: Inspector) · Model Initial inspection...",
+		":: Working... 1s | > | esc to cancel auto",
+		"────────────────────────────────",
+	} {
+		if !isOrcaFooterOrChrome(chrome) {
+			t.Fatalf("expected isOrcaFooterOrChrome=true for %q", chrome)
+		}
+	}
+	if isOrcaFooterOrChrome("● Explored 4 files (main.go)") {
+		t.Fatalf("milestone line must NOT be classified as chrome")
+	}
+
+	act := extractOrcaCurrentActivity(rawLines)
+	if !strings.HasPrefix(act, "Exploring 1 file (designs_http.py)") {
+		t.Fatalf("expected clean current activity, got %q", act)
+	}
+
+	milestones := extractOrcaMilestones(rawLines)
+	if len(milestones) != 2 {
+		t.Fatalf("expected exactly 2 completed milestones (zero footer/spinner spam), got %d: %v", len(milestones), milestones)
+	}
+	if !strings.Contains(milestones[0], "Explored 4 files") || !strings.Contains(milestones[1], "Used FastBatchSearch") {
+		t.Fatalf("unexpected milestones: %v", milestones)
+	}
+
+	// Valid terminal read JSON MUST parse cleanly even with string-encoded cursors ("279392") AND numeric cursors!
+	validJSON := []byte(`{"id":"77153019","ok":true,"result":{"terminal":{"handle":"term_abc","status":"running","source":"screen","truncated":true,"limited":true,"oldestCursor":"279392","nextCursor":"281392","latestCursor":281392,"tail":["● Explored 1 file"]}}}`)
+	resp, ok := parseOrcaTerminalReadResp(validJSON)
+	if !ok || resp.Result.Terminal.Status != "running" || len(resp.Result.Terminal.Tail) != 1 ||
+		!resp.Result.Terminal.OldestCursor.Valid || resp.Result.Terminal.OldestCursor.Value != 279392 ||
+		!resp.Result.Terminal.LatestCursor.Valid || resp.Result.Terminal.LatestCursor.Value != 281392 {
+		t.Fatalf("parseOrcaTerminalReadResp failed on valid JSON with string/int cursors: ok=%v resp=%+v", ok, resp)
+	}
+	if _, ok := parseOrcaTerminalReadResp([]byte(`{"id":"77153019","ok":true,"result":{"terminal":{"status":"runnin`)); ok {
+		t.Fatalf("truncated JSON must not parse as valid")
+	}
+	if !isOrcaTerminalGoneErr("terminal_handle_stale: closed", nil) || isOrcaTerminalGoneErr("context deadline exceeded", nil) {
+		t.Fatalf("isOrcaTerminalGoneErr classification mismatch")
+	}
+
+	// truncateMarkdown MUST preserve multi-line headings, lists, and tables intact
+	md := "### 核心结论\n\n- 原因 1：缺少写入\n- 原因 2：过滤条件不匹配\n\n| 维度 | 旧版 | 新版 |\n| --- | --- | --- |\n| 口径 | 单选 | 多维 |"
+	gotMd := truncateMarkdown(md, 16000)
+	if gotMd != md || !strings.Contains(gotMd, "\n| 维度 |") {
+		t.Fatalf("truncateMarkdown corrupted markdown structure: %q", gotMd)
+	}
+
+	// MergeOrcaScreenHistory MUST preserve scrolled-off earlier scrollback without duplicating bottom chrome!
+	frame1 := strings.Join([]string{
+		"> 分析为什么分类失效",
+		"● Explored 4 files (main.go, label.java)",
+		"核心结论：缺少自动打标逻辑。",
+		"────────────────────────────────",
+		">",
+		"esc to cancel   auto · Gemini 4 Neon",
+	}, "\n")
+	frame2 := strings.Join([]string{
+		"核心结论：缺少自动打标逻辑。",
+		"> 所以推荐方案是什么",
+		"● Called 2 MCP tools",
+		"推荐方案：共享底层规则。",
+		"────────────────────────────────",
+		">",
+		"? for shortcuts   auto · Gemini 4 Neon",
+	}, "\n")
+	merged := MergeOrcaScreenHistory(frame1, frame2)
+	if !strings.Contains(merged, "> 分析为什么分类失效") || !strings.Contains(merged, "推荐方案：共享底层规则。") {
+		t.Fatalf("MergeOrcaScreenHistory lost earlier or newer lines:\n%s", merged)
+	}
+	if strings.Count(merged, "核心结论：缺少自动打标逻辑。") != 1 {
+		t.Fatalf("MergeOrcaScreenHistory duplicated overlap line:\n%s", merged)
+	}
+	if strings.Contains(merged, "esc to cancel") {
+		t.Fatalf("MergeOrcaScreenHistory leaked stale footer chrome:\n%s", merged)
+	}
+
+	// cleanOrcaHistoryStreamLines MUST deduplicate repeated TUI spinner redraw blocks
+	rep := []string{
+		"1. 统一规则：基于提取器自动归类",
+		"2. 增量写入并保护人工改标",
+		"1. 统一规则：基于提取器自动归类",
+		"2. 增量写入并保护人工改标",
+		"3. 存量一次性回刷",
+	}
+	dedup := cleanOrcaHistoryStreamLines(rep)
+	if strings.Count(strings.Join(dedup, "\n"), "1. 统一规则：基于提取器自动归类") != 1 || len(dedup) != 3 {
+		t.Fatalf("cleanOrcaHistoryStreamLines failed to dedup redraw block: %#v", dedup)
+	}
+
+	// parseAgentTranscriptLines MUST parse Antigravity JSONL turns and stitch cleanly without duplicating live turn!
+	tmpDir := t.TempDir()
+	tp := filepath.Join(tmpDir, "transcript.jsonl")
+	jsonl := strings.Join([]string{
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>\n第一轮问题：设计卡分类为什么失效？\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignore"}`,
+		`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file"},{"name":"batch_search"}]}`,
+		`{"type":"PLANNER_RESPONSE","content":"第一轮结论：生产开关未接入设计卡模块。"}`,
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>\n所以推荐方案是什么\n</USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","content":"推荐方案：共享底层规则。"}`,
+	}, "\n")
+	if err := os.WriteFile(tp, []byte(jsonl), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsed := parseAgentTranscriptLines(context.Background(), tp)
+	histStr := formatOrcaScreen(parsed)
+	if !strings.Contains(histStr, "> 第一轮问题：设计卡分类为什么失效？") || !strings.Contains(histStr, "● Called 2 tool(s)") || !strings.Contains(histStr, "第一轮结论：生产开关未接入设计卡模块。") {
+		t.Fatalf("parseAgentTranscriptLines missing expected turns:\n%s", histStr)
+	}
+	liveView := strings.Join([]string{
+		"────────────────────────────────",
+		"> 所以推荐方案是什么",
+		"● Called 2 MCP tools",
+		"推荐方案：共享底层规则。",
+		"────────────────────────────────",
+		"? for shortcuts   auto · Gemini 4 Neon",
+	}, "\n")
+	fullStitched := MergeOrcaScreenHistory(histStr, liveView)
+	if !strings.Contains(fullStitched, "> 第一轮问题：设计卡分类为什么失效？") || strings.Count(fullStitched, "> 所以推荐方案是什么") != 1 {
+		t.Fatalf("Transcript+Live stitch lost Turn 1 or duplicated Turn 2:\n%s", fullStitched)
 	}
 }

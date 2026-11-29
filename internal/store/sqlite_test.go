@@ -95,3 +95,57 @@ func TestStoreCRUDAndIdempotency(t *testing.T) {
 		t.Fatalf("expected retention cleanup blocked when failed writeback exists")
 	}
 }
+
+func TestSaveBatchMergePreservesConcurrentEditsAndResolvesCheckpoints(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	sub1 := domain.Task{ID: "sub-1", Source: domain.SourceLocal, ExternalID: "sub-1", Title: "子任务1", Description: "原始描述", Status: domain.StatusInbox}
+	sub2 := domain.Task{ID: "sub-2", Source: domain.SourceLocal, ExternalID: "sub-2", Title: "子任务2", Status: domain.StatusPaused}
+	if err := st.SaveTask(ctx, sub1); err != nil {
+		t.Fatalf("SaveTask sub1: %v", err)
+	}
+	if err := st.SaveTask(ctx, sub2); err != nil {
+		t.Fatalf("SaveTask sub2: %v", err)
+	}
+	if err := st.SaveCheckpoint(ctx, domain.Checkpoint{
+		ID: "cp-sub-2", TaskID: "sub-2", RunID: "r1", Kind: "question", Prompt: "需要确认", CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	// Simulate a concurrent edit to sub-1 in DB right before SaveBatchMerge is called with stale snapshot
+	staleSub1 := sub1
+	sub1.Description = "并发更新后的最新描述"
+	if err := st.SaveTask(ctx, sub1); err != nil {
+		t.Fatalf("SaveTask concurrent edit: %v", err)
+	}
+
+	batch := domain.Task{
+		ID: "batch-1", Source: domain.SourceLocal, ExternalID: "batch-1", Title: "批处理", Status: domain.StatusQueued,
+		Subtasks: []domain.BatchSubtask{{TaskID: "sub-1", Title: "子任务1"}, {TaskID: "sub-2", Title: "子任务2"}},
+	}
+	if err := st.SaveBatchMerge(ctx, batch, []domain.Task{staleSub1, sub2}); err != nil {
+		t.Fatalf("SaveBatchMerge: %v", err)
+	}
+
+	got1, _ := st.GetTask(ctx, "sub-1")
+	if got1 == nil || got1.Description != "并发更新后的最新描述" || got1.Status != domain.StatusArchived || got1.ParentBatchID != "batch-1" {
+		t.Fatalf("expected SaveBatchMerge to preserve concurrent edit and archive sub1, got %+v", got1)
+	}
+	got2, _ := st.GetTask(ctx, "sub-2")
+	if got2 == nil || got2.ActiveCheckpoint != nil {
+		t.Fatalf("expected SaveBatchMerge to resolve pending checkpoints of merged sub2, got %+v", got2)
+	}
+
+	// Attempting to merge an already-archived / running task must fail atomically
+	badSub := domain.Task{ID: "sub-running", Source: domain.SourceLocal, ExternalID: "sub-running", Title: "执行中任务", Status: domain.StatusRunning}
+	_ = st.SaveTask(ctx, badSub)
+	if err := st.SaveBatchMerge(ctx, domain.Task{ID: "batch-2", Source: domain.SourceLocal, ExternalID: "batch-2", Title: "bad", Status: domain.StatusQueued}, []domain.Task{badSub}); err == nil {
+		t.Fatalf("expected SaveBatchMerge to reject running subtask")
+	}
+}

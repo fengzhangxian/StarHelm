@@ -293,9 +293,10 @@ type Task struct {
 	ParentBatchID   string          `json:"parentBatchId,omitempty"`
 
 	// Hydrated views (loaded alongside Task for UI snapshots)
-	Steps           []StepEvent     `json:"steps,omitempty"`
-	Attachments     []Attachment    `json:"attachments,omitempty"`
-	ActiveCheckpoint *Checkpoint    `json:"activeCheckpoint,omitempty"`
+	Steps            []StepEvent `json:"steps,omitempty"`
+	Attachments      []Attachment `json:"attachments,omitempty"`
+	ActiveCheckpoint *Checkpoint  `json:"activeCheckpoint,omitempty"`
+	LiveScreen       string       `json:"liveScreen,omitempty"`
 
 	LastSyncedAt    *time.Time      `json:"lastSyncedAt,omitempty"`
 	CompletedAt     *time.Time      `json:"completedAt,omitempty"`

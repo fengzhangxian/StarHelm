@@ -38,6 +38,23 @@ func OpenLocalFile(filePath string) error {
 	return startDetachedOpen(p)
 }
 
+// OpenTextScriptSafe safely reveals a text script file in Finder/file manager without executing it.
+func OpenTextScriptSafe(filePath string) error {
+	p := strings.TrimSpace(filePath)
+	if p == "" {
+		return errors.New("文件路径为空")
+	}
+	if runtime.GOOS == "darwin" {
+		cmd := exec.Command("open", "-R", filepath.Clean(p))
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
+	}
+	return startDetachedOpen(filepath.Dir(filepath.Clean(p)))
+}
+
 // OpenDingTalk opens the local DingTalk desktop client via its registered URI scheme.
 func OpenDingTalk() error {
 	return startDetachedOpen("dingtalk://dingtalkclient/action/open_im")
@@ -50,8 +67,8 @@ func OpenInExplorer(dir string) error {
 
 // OpenExternalURL opens a validated http/https link in the system default browser.
 func OpenExternalURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return errors.New("仅允许打开 http/https 来源链接")
 	}
 	return startDetachedOpen(u.String())

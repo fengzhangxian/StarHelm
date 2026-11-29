@@ -339,7 +339,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 	defer cancel()
 	cmd := exec.CommandContext(dCtx, st.Path, args...)
 	cmd.Dir = mediaDir
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	_, _ = cmd.CombinedOutput()
 
 	return scanLocalMediaDir(mediaDir, "dingtalk"), nil
@@ -406,8 +406,10 @@ func DownloadMediaFile(ctx context.Context, rawURL, fileName, bearerToken, targe
 	if err != nil {
 		return "", 0, "", err
 	}
-	hostLower := strings.ToLower(u.Host)
-	if bearerToken != "" && (strings.Contains(hostLower, "dida365.com") || strings.Contains(hostLower, "ticktick.com")) {
+	host := strings.ToLower(u.Hostname())
+	if bearerToken != "" && u.Scheme == "https" &&
+		(host == "dida365.com" || strings.HasSuffix(host, ".dida365.com") ||
+			host == "ticktick.com" || strings.HasSuffix(host, ".ticktick.com")) {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(bearerToken))
 	}
 	resp, err := mediaHTTPClient.Do(req)
@@ -432,11 +434,12 @@ func DownloadMediaFile(ctx context.Context, rawURL, fileName, bearerToken, targe
 		}
 	}
 	dst := filepath.Join(targetDir, cleanName)
-	tmp := dst + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.CreateTemp(targetDir, ".dl-*.part")
 	if err != nil {
 		return "", 0, "", err
 	}
+	tmp := f.Name()
+	_ = f.Chmod(0o644)
 	const maxBytes = 50 * 1024 * 1024
 	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxBytes+1))
 	closeErr := f.Close()
@@ -450,9 +453,22 @@ func DownloadMediaFile(ctx context.Context, rawURL, fileName, bearerToken, targe
 		}
 		return "", 0, "", closeErr
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return "", 0, "", err
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if renameErr = os.Rename(tmp, dst); renameErr == nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+	}
+	if renameErr != nil {
+		// On Windows, concurrent downloads of the identical target filename can transiently collide in MoveFileExW;
+		// if a peer download already committed the exact file size, treat as success cleanly.
+		if info, statErr := os.Stat(dst); statErr == nil && info.Size() == n {
+			_ = os.Remove(tmp)
+		} else {
+			_ = os.Remove(tmp)
+			return "", 0, "", renameErr
+		}
 	}
 	if ct == "" {
 		ct = mime.TypeByExtension(strings.ToLower(filepath.Ext(dst)))

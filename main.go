@@ -98,20 +98,33 @@ func run(args []string) error {
 	sched := scheduler.New(st, pr, sy, reg, ctrl, func(ev string, payload any) {
 		ctrl.PushEvent(ev, payload)
 	})
+	// Recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
+	// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.
+	sched.RecoverOnStartup(ctx)
 
-	if err := sched.Bootstrap(ctx); err != nil {
-		return err
-	}
-	// Non-blocking initial source sync & periodic background watchdog
+	// Non-blocking startup bootstrap, initial source sync & periodic background watchdog
+	// so the native window & Astrolabe boot splash open IMMEDIATELY (<500ms) instead of blocking 8s on CLI probes!
 	var bgWG sync.WaitGroup
-	bgWG.Add(2)
+	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		sched.SyncSources(ctx)
-	}()
-	go func() {
-		defer bgWG.Done()
-		sched.RunBackgroundLoops(ctx)
+		if err := sched.Bootstrap(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "StarHelm bootstrap:", err)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		var subWG sync.WaitGroup
+		subWG.Add(2)
+		go func() {
+			defer subWG.Done()
+			sched.SyncSources(ctx)
+		}()
+		go func() {
+			defer subWG.Done()
+			sched.RunBackgroundLoops(ctx)
+		}()
+		subWG.Wait()
 	}()
 
 	svc := app.NewService(st, sched, ctrl, extraAutostartArgs, noAutostartSync)
@@ -121,6 +134,14 @@ func run(args []string) error {
 	}
 
 	startSilent := isAutostart && cfg.AutostartSilent
+	doneRun := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			ctrl.ForceQuit()
+		case <-doneRun:
+		}
+	}()
 	runErr := ctrl.Run(uiFS, desktop.Options{
 		StartSilent:    startSilent,
 		CloseToTray:    cfg.CloseToTray,
@@ -141,6 +162,8 @@ func run(args []string) error {
 			return sched.ActiveCountFast() == 0
 		},
 	}, svc.Call)
+	close(doneRun)
+	sched.PrepareQuit(context.Background(), true)
 	cancel()
 	bgWG.Wait()
 	return runErr

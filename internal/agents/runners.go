@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
@@ -62,9 +64,11 @@ type streamSession struct {
 	aborted             bool
 	detached            bool
 	pausedForCheckpoint bool
+	turnPausedForCP     bool
 	pendingPrompts      []string
 	lastBlockedMatch    string
 	approvedOnce        map[string]bool
+	approvedStepIdx     map[int]bool
 	resultErr           string
 	summary             strings.Builder
 }
@@ -77,6 +81,17 @@ func (s *streamSession) SessionID() string {
 
 func (s *streamSession) Detachable() bool { return s.detachable }
 
+func (s *streamSession) DrainPendingPrompts() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingPrompts) == 0 {
+		return nil
+	}
+	out := append([]string(nil), s.pendingPrompts...)
+	s.pendingPrompts = nil
+	return out
+}
+
 func (s *streamSession) Abort() error {
 	s.mu.Lock()
 	s.aborted = true
@@ -84,12 +99,10 @@ func (s *streamSession) Abort() error {
 	cmd := s.cmd
 	cancel := s.cancelTurn
 	s.mu.Unlock()
-	// Kill entire process tree BEFORE cancel() so cmd.exe -> node.exe grandchildren on Windows are terminated atomically.
-	if cmd != nil && cmd.Process != nil {
-		_ = killProcessTree(cmd.Process.Pid)
-	}
 	if cancel != nil {
 		cancel()
+	} else if cmd != nil && cmd.Process != nil {
+		_ = killProcessTree(cmd.Process.Pid)
 	}
 	return nil
 }
@@ -98,7 +111,14 @@ func (s *streamSession) Detach() error {
 	s.mu.Lock()
 	s.detached = true
 	s.pendingPrompts = nil
+	cancel := s.cancelTurn
+	curCmd := s.cmd
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	} else if curCmd != nil && curCmd.Process != nil {
+		_ = killProcessTree(curCmd.Process.Pid)
+	}
 	return nil
 }
 
@@ -121,11 +141,13 @@ func (s *streamSession) SendInput(ctx context.Context, text string) error {
 		s.approvedOnce[strings.ToLower(s.lastBlockedMatch)] = true
 		s.lastBlockedMatch = ""
 	}
+	s.pausedForCheckpoint = false
 	if s.running {
 		s.pendingPrompts = append(s.pendingPrompts, text)
 		s.mu.Unlock()
 		return nil
 	}
+	s.running = true
 	s.mu.Unlock()
 	go s.runTurn(context.Background(), text, sid)
 	return nil
@@ -134,7 +156,20 @@ func (s *streamSession) SendInput(ctx context.Context, text string) error {
 // readLinesBounded drains r completely until io.EOF without ever aborting on lines exceeding maxBytes
 // (preventing Windows child-process pipe buffer deadlocks when tools emit huge JSON/diff lines).
 func readLinesBounded(r io.Reader, maxBytes int, onLine func(string)) {
-	br := bufio.NewReaderSize(r, 64*1024)
+	readLinesBoundedWhile(r, maxBytes, func(line string) bool {
+		if onLine != nil {
+			onLine(line)
+		}
+		return true
+	})
+}
+
+// readLinesBoundedWhile streams lines from r up to maxBytes per line and stops immediately if onLine returns false.
+func readLinesBoundedWhile(r io.Reader, maxBytes int, onLine func(string) bool) {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, 64*1024)
+	}
 	var lineBuf strings.Builder
 	truncated := false
 	for {
@@ -142,6 +177,9 @@ func readLinesBounded(r io.Reader, maxBytes int, onLine func(string)) {
 		if len(frag) > 0 && !truncated {
 			if lineBuf.Len()+len(frag) > maxBytes {
 				rem := maxBytes - lineBuf.Len()
+				for rem > 0 && rem < len(frag) && !utf8.RuneStart(frag[rem]) {
+					rem--
+				}
 				if rem > 0 {
 					lineBuf.Write(frag[:rem])
 				}
@@ -152,8 +190,8 @@ func readLinesBounded(r io.Reader, maxBytes int, onLine func(string)) {
 		}
 		if !isPrefix {
 			if lineBuf.Len() > 0 {
-				if onLine != nil {
-					onLine(lineBuf.String())
+				if onLine != nil && !onLine(lineBuf.String()) {
+					return
 				}
 				lineBuf.Reset()
 			}
@@ -161,7 +199,7 @@ func readLinesBounded(r io.Reader, maxBytes int, onLine func(string)) {
 		}
 		if err != nil {
 			if lineBuf.Len() > 0 && onLine != nil {
-				onLine(lineBuf.String())
+				_ = onLine(lineBuf.String())
 			}
 			return
 		}
@@ -179,7 +217,7 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		turnCtx, turnCancel := context.WithCancel(ctx)
 
 		s.mu.Lock()
-		if s.aborted || s.detached {
+		if s.aborted || s.detached || s.completed {
 			s.running = false
 			s.mu.Unlock()
 			turnCancel()
@@ -205,7 +243,7 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 			stdinPayload = s.formatStdin(curPrompt)
 		}
 		cmd.Stdin = strings.NewReader(stdinPayload)
-		configureCmdWindow(cmd)
+		configureCmdLifecycle(cmd)
 
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
@@ -241,7 +279,7 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 			return
 		}
 		s.mu.Lock()
-		if s.aborted {
+		if s.aborted || s.detached {
 			s.running = false
 			s.cancelTurn = nil
 			s.mu.Unlock()
@@ -277,10 +315,26 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		aborted := s.aborted
 		detached := s.detached
 		pausedCP := s.pausedForCheckpoint
+		turnPaused := s.turnPausedForCP
+		s.turnPausedForCP = false
 		resErr := strings.TrimSpace(s.resultErr)
 		summary := strings.TrimSpace(s.summary.String())
 		s.cmd = nil
 		s.cancelTurn = nil
+		// If this turn was interrupted by a high-risk checkpoint and user ALREADY replied/approved while cmd.Wait was unwinding,
+		// drain pendingPrompts cleanly into the resumed turn instead of failing!
+		if !aborted && !detached && turnPaused {
+			if !pausedCP && len(s.pendingPrompts) > 0 && s.sessionID != "" {
+				curPrompt = strings.Join(s.pendingPrompts, "\n\n")
+				s.pendingPrompts = nil
+				curResume = s.sessionID
+				s.mu.Unlock()
+				continue
+			}
+			s.running = false
+			s.mu.Unlock()
+			return
+		}
 		// If user sent steer prompts while this turn was running, drain them inside the same active run BEFORE emitting EventCompleted!
 		if !aborted && !detached && !pausedCP && waitErr == nil && resErr == "" && len(s.pendingPrompts) > 0 && s.sessionID != "" {
 			curPrompt = strings.Join(s.pendingPrompts, "\n\n")
@@ -382,13 +436,21 @@ func (s *streamSession) parseStreamLine(line string) {
 			state, _ := su["state"].(string)
 			switch stepType {
 			case "agent_response":
+				var doneText string
 				if delta, _ := su["text_delta"].(string); delta != "" {
 					s.mu.Lock()
 					s.summary.WriteString(delta)
-					s.mu.Unlock()
 					if state == "DONE" {
-						s.emitStep("OUT", truncateLine(strings.TrimSpace(s.summary.String()), 320), "", line)
+						doneText = strings.TrimSpace(s.summary.String())
 					}
+					s.mu.Unlock()
+				} else if state == "DONE" {
+					s.mu.Lock()
+					doneText = strings.TrimSpace(s.summary.String())
+					s.mu.Unlock()
+				}
+				if state == "DONE" && doneText != "" {
+					s.emitStep("OUT", truncateMarkdown(doneText, 16000), "", line)
 				}
 			case "tool":
 				tName, _ := su["tool_name"].(string)
@@ -407,8 +469,27 @@ func (s *streamSession) parseStreamLine(line string) {
 				if strings.Contains(strings.ToLower(tName), "command") || strings.EqualFold(tName, "bash") {
 					kind = "CMD"
 				}
-				if hit, matched := DetectHighRiskAction(fullCmd); hit {
-					s.interceptHighRisk(matched, title)
+				stepIdx := -1
+				if si, ok := su["step_index"].(float64); ok {
+					stepIdx = int(si)
+				}
+				alreadyApprovedStep := false
+				if stepIdx >= 0 {
+					s.mu.Lock()
+					alreadyApprovedStep = s.approvedStepIdx[stepIdx]
+					s.mu.Unlock()
+				}
+				if !alreadyApprovedStep {
+					if hit, matched := DetectHighRiskAction(fullCmd); hit {
+						if s.interceptHighRisk(matched, title) && stepIdx >= 0 {
+							s.mu.Lock()
+							if s.approvedStepIdx == nil {
+								s.approvedStepIdx = map[int]bool{}
+							}
+							s.approvedStepIdx[stepIdx] = true
+							s.mu.Unlock()
+						}
+					}
 				}
 				if state == "DONE" || state == "" {
 					s.emitStep(kind, title, "", line)
@@ -429,10 +510,13 @@ func (s *streamSession) parseStreamLine(line string) {
 			respTxt, _ := resObj["response"].(string)
 			if strings.TrimSpace(respTxt) != "" {
 				s.mu.Lock()
+				prevSum := strings.TrimSpace(s.summary.String())
 				s.summary.Reset()
 				s.summary.WriteString(respTxt)
 				s.mu.Unlock()
-				s.emitStep("OUT", truncateLine(respTxt, 320), "", line)
+				if strings.TrimSpace(respTxt) != prevSum {
+					s.emitStep("OUT", truncateMarkdown(respTxt, 16000), "", "")
+				}
 			}
 			if status != "" && !strings.EqualFold(status, "SUCCESS") {
 				if strings.TrimSpace(errMsg) == "" {
@@ -441,7 +525,7 @@ func (s *streamSession) parseStreamLine(line string) {
 				s.mu.Lock()
 				s.resultErr = errMsg
 				s.mu.Unlock()
-				s.emitStep("SYSTEM", "错误: "+errMsg, "", line)
+				s.emitStep("SYSTEM", "错误: "+errMsg, "", "")
 			}
 		}
 		return
@@ -461,7 +545,7 @@ func (s *streamSession) parseStreamLine(line string) {
 					switch bt {
 					case "thinking":
 						if txt, _ := bm["thinking"].(string); txt != "" {
-							s.emitStep("THINK", truncateLine(txt, 260), "", line)
+							s.emitStep("THINK", truncateLine(txt, 260), "", "")
 						}
 					case "tool_use":
 						name, _ := bm["name"].(string)
@@ -475,33 +559,63 @@ func (s *streamSession) parseStreamLine(line string) {
 						if hit, matched := DetectHighRiskAction(fullCmd); hit {
 							s.interceptHighRisk(matched, title)
 						}
-						s.emitStep(kind, title, "", line)
+						s.emitStep(kind, title, "", "")
 					case "text":
 						if txt, _ := bm["text"].(string); strings.TrimSpace(txt) != "" {
 							s.mu.Lock()
 							s.summary.Reset()
 							s.summary.WriteString(txt)
 							s.mu.Unlock()
-							s.emitStep("OUT", truncateLine(txt, 320), "", line)
+							s.emitStep("OUT", truncateMarkdown(txt, 16000), "", "")
 						}
 					}
 				}
 			}
 		}
 	case "result":
-		if resTxt, ok := obj["result"].(string); ok && strings.TrimSpace(resTxt) != "" {
+		isErr, _ := obj["is_error"].(bool)
+		resTxt, _ := obj["result"].(string)
+		if !isErr {
+			if sub, _ := obj["subtype"].(string); strings.HasPrefix(strings.ToLower(sub), "error") {
+				isErr = true
+			}
+		}
+		if isErr {
+			errMsg := strings.TrimSpace(resTxt)
+			if errMsg == "" {
+				if errs, ok := obj["errors"].([]any); ok && len(errs) > 0 {
+					var parts []string
+					for _, e := range errs {
+						if es, ok := e.(string); ok && strings.TrimSpace(es) != "" {
+							parts = append(parts, strings.TrimSpace(es))
+						}
+					}
+					errMsg = strings.Join(parts, "; ")
+				}
+			}
+			if errMsg == "" {
+				errMsg = "智能体返回执行错误"
+			}
 			s.mu.Lock()
+			s.resultErr = errMsg
+			s.mu.Unlock()
+			s.emitStep("SYSTEM", "错误: "+errMsg, "", "")
+		} else if strings.TrimSpace(resTxt) != "" {
+			s.mu.Lock()
+			prevSum := strings.TrimSpace(s.summary.String())
 			s.summary.Reset()
 			s.summary.WriteString(resTxt)
 			s.mu.Unlock()
-			s.emitStep("OUT", truncateLine(resTxt, 320), "", line)
+			if strings.TrimSpace(resTxt) != prevSum {
+				s.emitStep("OUT", truncateMarkdown(resTxt, 16000), "", "")
+			}
 		}
 	case "error":
 		if errTxt, ok := obj["error"].(string); ok && errTxt != "" {
 			s.mu.Lock()
 			s.resultErr = errTxt
 			s.mu.Unlock()
-			s.emitStep("SYSTEM", "错误: "+errTxt, "", line)
+			s.emitStep("SYSTEM", "错误: "+errTxt, "", "")
 		}
 	}
 }
@@ -518,9 +632,14 @@ func (s *streamSession) UpdateRunConfig(model, effort string, mode domain.Permis
 	s.spec.AgySettingsConfig = agySettings
 }
 
-func (s *streamSession) interceptHighRisk(matched, title string) {
+// interceptHighRisk returns true if the action was bypassed via one-time user approval.
+func (s *streamSession) interceptHighRisk(matched, title string) bool {
 	matchKey := strings.ToLower(matched)
 	s.mu.Lock()
+	if s.pausedForCheckpoint || s.aborted || s.detached {
+		s.mu.Unlock()
+		return false
+	}
 	mode := s.spec.PermissionMode
 	approved := s.approvedOnce[matchKey]
 	if approved {
@@ -529,15 +648,23 @@ func (s *streamSession) interceptHighRisk(matched, title string) {
 	s.mu.Unlock()
 	// Freedom-first: in autonomous_local mode do not kill/block the turn mid-stream.
 	if approved || mode == domain.PermAutonomousLocal {
-		return
+		return approved
 	}
 	// Halt current turn immediately so execution pauses for user confirmation and EventCompleted cannot overwrite StatusNeedsMe! (§4.5 / D3)
 	s.mu.Lock()
+	if s.pausedForCheckpoint || s.aborted || s.detached {
+		s.mu.Unlock()
+		return false
+	}
 	s.pausedForCheckpoint = true
+	s.turnPausedForCP = true
 	s.lastBlockedMatch = matched
+	cancel := s.cancelTurn
 	curCmd := s.cmd
 	s.mu.Unlock()
-	if curCmd != nil && curCmd.Process != nil {
+	if cancel != nil {
+		cancel()
+	} else if curCmd != nil && curCmd.Process != nil {
 		_ = killProcessTree(curCmd.Process.Pid)
 	}
 	s.emit(AgentEvent{
@@ -555,6 +682,7 @@ func (s *streamSession) interceptHighRisk(matched, title string) {
 			CreatedAt: time.Now().UTC(),
 		},
 	})
+	return false
 }
 
 func (s *streamSession) emitStep(kind, title, diff, raw string) {
@@ -597,6 +725,7 @@ func (c *ClaudeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 		spec:       spec,
 		emit:       emit,
 		detachable: true,
+		running:    true,
 		sessionID:  spec.ResumeSessionID,
 		buildArgs:  buildClaudeArgs,
 	}
@@ -691,6 +820,7 @@ func (a *AgyRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentEven
 		spec:        spec,
 		emit:        emit,
 		detachable:  true,
+		running:     true,
 		sessionID:   spec.ResumeSessionID,
 		buildArgs:   buildAgyArgs,
 		formatStdin: FormatAgyStreamInput,
@@ -816,10 +946,25 @@ type OrcaRunner struct{}
 
 func (o *OrcaRunner) StationID() domain.StationID { return domain.StationOrca }
 
+func resolveOrcaCLIPath(hint string) string {
+	p := strings.TrimSpace(hint)
+	if p == "" {
+		return ""
+	}
+	if strings.EqualFold(filepath.Ext(p), ".cmd") || strings.EqualFold(filepath.Ext(p), ".bat") {
+		exe := strings.TrimSuffix(p, filepath.Ext(p)) + ".exe"
+		if _, err := os.Stat(exe); err == nil {
+			return exe
+		}
+	}
+	return p
+}
+
 func (o *OrcaRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentEvent)) (SessionHandle, error) {
 	if spec.ExecutablePath == "" {
 		return nil, errors.New("Orca CLI 未就绪")
 	}
+	spec.ExecutablePath = resolveOrcaCLIPath(spec.ExecutablePath)
 	sCtx, sCancel := context.WithCancel(context.Background())
 	s := &orcaSession{
 		spec:      spec,
@@ -827,6 +972,7 @@ func (o *OrcaRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentEve
 		sessionID: spec.ResumeSessionID,
 		ctx:       sCtx,
 		cancel:    sCancel,
+		pollNow:   make(chan struct{}, 1),
 	}
 	go s.run()
 	return s, nil
@@ -837,6 +983,7 @@ type orcaSession struct {
 	emit             func(AgentEvent)
 	ctx              context.Context
 	cancel           context.CancelFunc
+	pollNow          chan struct{}
 	mu               sync.Mutex
 	sessionID        string
 	aborted          bool
@@ -844,8 +991,51 @@ type orcaSession struct {
 	cmd              *exec.Cmd
 	steerPending     bool
 	steerGraceUntil  time.Time
+	sendInFlight     int
+	hotPollUntil     time.Time
+	fastPollUntil    time.Time
 	lastObsUpdatedAt int64
 	lastObsMsg       string
+}
+
+func (o *orcaSession) triggerPoll() {
+	if o == nil || o.pollNow == nil {
+		return
+	}
+	select {
+	case o.pollNow <- struct{}{}:
+	default:
+	}
+}
+
+func (o *orcaSession) triggerFastRefresh() {
+	if o == nil {
+		return
+	}
+	now := time.Now()
+	o.mu.Lock()
+	o.hotPollUntil = now.Add(2500 * time.Millisecond)
+	o.fastPollUntil = now.Add(8 * time.Second)
+	o.mu.Unlock()
+	o.triggerPoll()
+}
+
+func (o *orcaSession) fastPollWait() (time.Duration, bool) {
+	if o == nil {
+		return 0, false
+	}
+	now := time.Now()
+	o.mu.Lock()
+	hot := o.hotPollUntil
+	fast := o.fastPollUntil
+	o.mu.Unlock()
+	if !hot.IsZero() && now.Before(hot) {
+		return 35 * time.Millisecond, true
+	}
+	if !fast.IsZero() && now.Before(fast) {
+		return 180 * time.Millisecond, true
+	}
+	return 0, false
 }
 
 func (o *orcaSession) SessionID() string {
@@ -858,7 +1048,11 @@ func (o *orcaSession) Detach() error {
 	o.mu.Lock()
 	o.detached = true
 	cancel := o.cancel
+	curCmd := o.cmd
 	o.mu.Unlock()
+	if curCmd != nil && curCmd.Process != nil {
+		_ = killProcessTree(curCmd.Process.Pid)
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -870,9 +1064,12 @@ func (o *orcaSession) Abort() error {
 	sid := o.sessionID
 	exePath := o.spec.ExecutablePath
 	cancel := o.cancel
+	curCmd := o.cmd
 	o.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	} else if curCmd != nil && curCmd.Process != nil {
+		_ = killProcessTree(curCmd.Process.Pid)
 	}
 	// Send Ctrl+C to interrupt the running turn cleanly without destroying the Orca Desktop tab/history.
 	if sid != "" && !strings.HasPrefix(sid, "orca_session_id:") {
@@ -929,15 +1126,245 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 			payload = truncateLine(payload, 2400)
 		}
 	}
-	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", payload, "--enter", "--wait-submit", "6", "--json")
-	if err != nil {
-		return fmt.Errorf("发送到 Orca 终端失败: %s (%v)", truncateLine(formatCmdErrDetail(out, errOut), 180), err)
-	}
-	// Only arm steerPending + grace window AFTER send succeeds so failed sends never poison watcher state.
+	// Protect watcher from prematurely completing while send is in flight, and overlap read startup at 150ms.
 	o.mu.Lock()
-	o.steerPending = true
-	o.steerGraceUntil = time.Now().Add(18 * time.Second)
+	o.sendInFlight++
 	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		if o.sendInFlight > 0 {
+			o.sendInFlight--
+		}
+		o.mu.Unlock()
+	}()
+	specTimer := time.AfterFunc(150*time.Millisecond, func() {
+		if !o.isStopped() {
+			o.triggerFastRefresh()
+		}
+	})
+	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", payload, "--enter", "--json")
+	if err != nil {
+		detail := formatCmdErrDetail(out, errOut)
+		if strings.Contains(strings.ToLower(detail), "agent_prompt_blocked") {
+			if _, _, e1 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", payload, "--json"); e1 == nil {
+				time.Sleep(60 * time.Millisecond)
+				if _, _, e2 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", "\r", "--json"); e2 == nil {
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			specTimer.Stop()
+			o.mu.Lock()
+			o.hotPollUntil = time.Time{}
+			o.fastPollUntil = time.Time{}
+			o.mu.Unlock()
+			return fmt.Errorf("发送到 Orca 终端失败: %s (%v)", truncateLine(detail, 180), err)
+		}
+	}
+	specTimer.Stop()
+	// Only arm steerPending + grace window AFTER send succeeds so failed sends never poison watcher state.
+	if !strings.HasPrefix(payload, "/") {
+		o.mu.Lock()
+		o.steerPending = true
+		o.steerGraceUntil = time.Now().Add(18 * time.Second)
+		o.mu.Unlock()
+	}
+	o.triggerFastRefresh()
+	return nil
+}
+
+// SendOrcaTerminalInput forwards raw PTY keystrokes, interrupt signals, or submitted lines directly to an Orca terminal.
+func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, enter, interrupt, raw bool) error {
+	exePath = resolveOrcaCLIPath(exePath)
+	termID = strings.TrimSpace(termID)
+	if exePath == "" {
+		return errors.New("Orca CLI 未就绪")
+	}
+	if termID == "" || strings.HasPrefix(termID, "orca_session_id:") {
+		return errors.New("当前会话不支持直接终端键盘交互")
+	}
+	if interrupt {
+		out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--interrupt", "--json")
+		if err == nil {
+			return nil
+		}
+		// Fallback for older Orca hosts without --interrupt: send verbatim Ctrl+C (0x03)
+		out2, errOut2, err2 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\x03", "--json")
+		if err2 == nil {
+			return nil
+		}
+		return fmt.Errorf("发送中断信号失败: %s (%v)", truncateLine(formatCmdErrDetail(out, errOut)+" / "+formatCmdErrDetail(out2, errOut2), 160), err2)
+	}
+	if raw {
+		if text == "" {
+			return nil
+		}
+		out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", text, "--json")
+		if err != nil {
+			return fmt.Errorf("发送终端按键失败: %s (%v)", truncateLine(formatCmdErrDetail(out, errOut), 160), err)
+		}
+		return nil
+	}
+	if enter && text == "" {
+		out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+		if err != nil {
+			return fmt.Errorf("发送回车失败: %s (%v)", truncateLine(formatCmdErrDetail(out, errOut), 160), err)
+		}
+		return nil
+	}
+	args := []string{"terminal", "send", "--terminal", termID, "--text", text}
+	if enter {
+		args = append(args, "--enter")
+	}
+	args = append(args, "--json")
+	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, args...)
+	if err != nil {
+		detail := formatCmdErrDetail(out, errOut)
+		// If Orca refuses text+enter because an interactive menu/picker is open (agent_prompt_blocked),
+		// fall back to raw verbatim text + Enter so the user can answer menus smoothly.
+		if enter && strings.Contains(strings.ToLower(detail), "agent_prompt_blocked") {
+			if _, _, e1 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", text, "--json"); e1 == nil {
+				time.Sleep(60 * time.Millisecond)
+				if _, _, e2 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json"); e2 == nil {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("发送到 Orca 终端失败: %s (%v)", truncateLine(detail, 160), err)
+	}
+	return nil
+}
+
+// ReadOrcaTerminalScreen fetches a single rendered terminal screen snapshot and activity summary on demand.
+func ReadOrcaTerminalScreen(ctx context.Context, exePath, termID string) (screen string, summary string, status string, err error) {
+	exePath = resolveOrcaCLIPath(exePath)
+	termID = strings.TrimSpace(termID)
+	if exePath == "" || termID == "" || strings.HasPrefix(termID, "orca_session_id:") {
+		return "", "", "", errors.New("Orca 终端句柄无效")
+	}
+	raw, errOut, runErr := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+	resp, ok := parseOrcaTerminalReadResp(raw)
+	if !ok {
+		if runErr != nil {
+			return "", "", "", fmt.Errorf("读取终端画面失败: %s (%v)", truncateLine(formatCmdErrDetail(raw, errOut), 160), runErr)
+		}
+		return "", "", "", errors.New("终端画面返回为空")
+	}
+	return formatOrcaScreen(resp.Result.Terminal.Tail), extractOrcaCurrentActivity(resp.Result.Terminal.Tail), strings.ToLower(strings.TrimSpace(resp.Result.Terminal.Status)), nil
+}
+
+// ReadOrcaTerminalFullScreen fetches the crisp current rendered frame (--screen), pages Orca's retained cursor
+// scrollback (--cursor <oldestCursor> --limit 1000), and when the PTY ring buffer was truncated or covers only
+// the latest turn, backfills earlier conversation turns from the agent's local transcript via `orca search --json`.
+func ReadOrcaTerminalFullScreen(ctx context.Context, exePath, termID string) (screen string, summary string, status string, err error) {
+	exePath = resolveOrcaCLIPath(exePath)
+	termID = strings.TrimSpace(termID)
+	if exePath == "" || termID == "" || strings.HasPrefix(termID, "orca_session_id:") {
+		return "", "", "", errors.New("Orca 终端句柄无效")
+	}
+	screenRaw, screenErrO, screenErr := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+	sResp, sOK := parseOrcaTerminalReadResp(screenRaw)
+	if !sOK {
+		if screenErr != nil {
+			return "", "", "", fmt.Errorf("读取终端完整历史失败: %s (%v)", truncateLine(formatCmdErrDetail(screenRaw, screenErrO), 160), screenErr)
+		}
+		return "", "", "", errors.New("终端画面返回为空")
+	}
+	curScreen := formatOrcaScreen(sResp.Result.Terminal.Tail)
+	summary = extractOrcaCurrentActivity(sResp.Result.Terminal.Tail)
+	status = strings.ToLower(strings.TrimSpace(sResp.Result.Terminal.Status))
+	if IsOrcaTUIPickerScreen(curScreen) {
+		return curScreen, summary, status, nil
+	}
+
+	// Step 1: When Orca's PTY ring buffer was truncated (TUI spinners fill 2,000 lines fast!),
+	// fetch the complete Turn 1..N conversation from the agent's local transcript via Orca's official `orca search --json`.
+	// Never query unrelated transcripts for fresh untruncated Turn 1 sessions!
+	tMeta := sResp.Result.Terminal
+	var transcriptHist string
+	if tMeta.Truncated {
+		tCtx, tCancel := context.WithTimeout(ctx, 8*time.Second)
+		transcriptHist = loadOrcaTranscriptHistory(tCtx, exePath, termID, curScreen)
+		tCancel()
+	}
+	if transcriptHist != "" {
+		return MergeOrcaScreenHistory(transcriptHist, curScreen), summary, status, nil
+	}
+
+	// Step 2: Otherwise page Orca's real cursor-based retained stream scrollback (`--cursor <oldestCursor> --limit 1000`).
+	// NOTE: Calling `orca terminal read --limit 1000` WITHOUT `--cursor` returns only the ~50-line current viewport!
+	var streamLines []string
+	if tMeta.OldestCursor.Valid && tMeta.LatestCursor.Valid && tMeta.LatestCursor.Value > tMeta.OldestCursor.Value {
+		cur := tMeta.OldestCursor.Value
+		latest := tMeta.LatestCursor.Value
+		for page := 0; page < 4; page++ {
+			if ctx.Err() != nil {
+				break
+			}
+			pCtx, pCancel := context.WithTimeout(ctx, 4*time.Second)
+			pRaw, _, _ := runCmdSplitOutput(pCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--cursor", fmt.Sprintf("%d", cur), "--limit", "1000", "--json")
+			pCancel()
+			pResp, pOK := parseOrcaTerminalReadResp(pRaw)
+			if !pOK || len(pResp.Result.Terminal.Tail) == 0 {
+				break
+			}
+			streamLines = append(streamLines, pResp.Result.Terminal.Tail...)
+			pt := pResp.Result.Terminal
+			if !pt.Limited || !pt.NextCursor.Valid || pt.NextCursor.Value <= cur || pt.NextCursor.Value >= latest {
+				break
+			}
+			cur = pt.NextCursor.Value
+		}
+	}
+
+	stitched := curScreen
+	if len(streamLines) > 0 {
+		stitched = stitchOrcaHistoryAndScreen(streamLines, curScreen)
+	}
+	return stitched, summary, status, nil
+}
+
+func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter, interrupt, raw bool) error {
+	o.mu.Lock()
+	if o.aborted || o.detached {
+		o.mu.Unlock()
+		return errors.New("Orca 会话已停止或已分离")
+	}
+	sid := o.sessionID
+	exePath := o.spec.ExecutablePath
+	o.sendInFlight++
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		if o.sendInFlight > 0 {
+			o.sendInFlight--
+		}
+		o.mu.Unlock()
+	}()
+	// Overlap `orca.exe terminal read` startup (~140ms) with `orca.exe terminal send` teardown to cut response latency in half!
+	specTimer := time.AfterFunc(150*time.Millisecond, func() {
+		if !o.isStopped() {
+			o.triggerFastRefresh()
+		}
+	})
+	if err := SendOrcaTerminalInput(ctx, exePath, sid, text, enter, interrupt, raw); err != nil {
+		specTimer.Stop()
+		o.mu.Lock()
+		o.hotPollUntil = time.Time{}
+		o.fastPollUntil = time.Time{}
+		o.mu.Unlock()
+		return err
+	}
+	specTimer.Stop()
+	trimText := strings.TrimSpace(text)
+	if enter && !raw && !interrupt && trimText != "" && !strings.HasPrefix(trimText, "/") {
+		o.mu.Lock()
+		o.steerPending = true
+		o.steerGraceUntil = time.Now().Add(18 * time.Second)
+		o.mu.Unlock()
+	}
+	o.triggerFastRefresh()
 	return nil
 }
 
@@ -1513,14 +1940,18 @@ func (o *orcaSession) run() {
 		rp := strings.TrimSpace(o.spec.ResumePrompt)
 		reattachNoPrompt := rp == ""
 		if strings.HasPrefix(existingSID, "orca_session_id:") {
-			emitStep("OUT", "已重连 Orca 桌面端对话会话："+existingSID)
+			emitStep("SYSTEM", "已重连 Orca 桌面端对话会话："+existingSID)
 			o.watchOrcaAgent(orcaLaunchInfo{OrcaSessionID: strings.TrimPrefix(existingSID, "orca_session_id:")}, 0, "", reattachNoPrompt, emitStep)
 			return
 		}
-		emitStep("OUT", "已重连 Orca 桌面端会话终端："+existingSID)
+		emitStep("SYSTEM", "已重连 Orca 桌面端会话终端："+existingSID)
 		pk, wtID := resolveOrcaTerminalMeta(o.ctx, o.spec.ExecutablePath, existingSID)
 		info := orcaLaunchInfo{TerminalHandle: existingSID, PaneKey: pk, WorktreeID: wtID}
 		baseSt := o.queryOrcaAgentState(info)
+		o.mu.Lock()
+		o.lastObsUpdatedAt = baseSt.UpdatedAt
+		o.lastObsMsg = baseSt.LastAssistantMessage
+		o.mu.Unlock()
 		if rp != "" {
 			sCtx, sCancel := context.WithTimeout(o.ctx, 10*time.Second)
 			sendErr := o.SendInput(sCtx, rp)
@@ -1531,8 +1962,12 @@ func (o *orcaSession) run() {
 				}
 				return
 			}
+			// Clear steerPending armed by SendInput since watchTerminal already receives baseSt baseline directly!
+			o.mu.Lock()
+			o.steerPending = false
+			o.mu.Unlock()
 		}
-		o.watchTerminal(existingSID, info, baseSt.UpdatedAt, baseSt.LastAssistantMessage, reattachNoPrompt, emitStep)
+		o.watchTerminal(existingSID, info, baseSt.UpdatedAt, baseSt.LastAssistantMessage, reattachNoPrompt, rp != "", emitStep)
 		return
 	}
 
@@ -1594,8 +2029,19 @@ func (o *orcaSession) run() {
 	if o.isStopped() {
 		return
 	}
-	defaultAgent := resolveDefaultOrcaAgent(lCtx, spec.ExecutablePath)
-	target := resolveOrcaDesktopTarget(lCtx, spec.ExecutablePath, spec)
+	var defaultAgent string
+	var target orcaLaunchTarget
+	var prepWG sync.WaitGroup
+	prepWG.Add(2)
+	go func() {
+		defer prepWG.Done()
+		defaultAgent = resolveDefaultOrcaAgent(lCtx, spec.ExecutablePath)
+	}()
+	go func() {
+		defer prepWG.Done()
+		target = resolveOrcaDesktopTarget(lCtx, spec.ExecutablePath, spec)
+	}()
+	prepWG.Wait()
 	if o.isStopped() {
 		return
 	}
@@ -1673,19 +2119,21 @@ func (o *orcaSession) run() {
 				info.WorktreeID = wtID
 			}
 		}
-		if tt := strings.TrimSpace(spec.TaskTitle); tt != "" {
-			shortTitle := truncateLine(tt, 48)
-			rCtx, rCancel := context.WithTimeout(o.ctx, 4*time.Second)
-			_, _, _ = runCmdSplitOutput(rCtx, "", "", spec.ExecutablePath, "terminal", "rename", "--terminal", termID, "--title", shortTitle)
-			rCancel()
-			pCtx, pCancel := context.WithTimeout(o.ctx, 4*time.Second)
-			_, _, _ = runCmdSplitOutput(pCtx, "", "", spec.ExecutablePath, "terminal", "set-pane-title", "--terminal", termID, "--title", shortTitle)
-			pCancel()
-		}
-		// Ensure the newly launched terminal tab is revealed & attached (non-orphaned) in Orca Desktop's tab strip.
-		swCtx, swCancel := context.WithTimeout(o.ctx, 4*time.Second)
-		_, _, _ = runCmdSplitOutput(swCtx, "", "", spec.ExecutablePath, "terminal", "switch", "--terminal", termID)
-		swCancel()
+		// Run cosmetic tab rename / focus asynchronously so we don't add ~600ms serial latency before waiting for TUI idle!
+		go func(exe, tid, title string) {
+			if title != "" {
+				shortTitle := truncateLine(title, 48)
+				rCtx, rCancel := context.WithTimeout(o.ctx, 4*time.Second)
+				_, _, _ = runCmdSplitOutput(rCtx, "", "", exe, "terminal", "rename", "--terminal", tid, "--title", shortTitle)
+				rCancel()
+				pCtx, pCancel := context.WithTimeout(o.ctx, 4*time.Second)
+				_, _, _ = runCmdSplitOutput(pCtx, "", "", exe, "terminal", "set-pane-title", "--terminal", tid, "--title", shortTitle)
+				pCancel()
+			}
+			swCtx, swCancel := context.WithTimeout(o.ctx, 4*time.Second)
+			_, _, _ = runCmdSplitOutput(swCtx, "", "", exe, "terminal", "switch", "--terminal", tid)
+			swCancel()
+		}(spec.ExecutablePath, termID, strings.TrimSpace(spec.TaskTitle))
 
 		// Deliver initial prompt via simulated real typing (bracketed-paste + Enter) after waiting for TUI idle!
 		if launchPromptArg == "" && promptArg != "" {
@@ -1719,10 +2167,11 @@ func (o *orcaSession) run() {
 					return
 				}
 			}
+			o.triggerFastRefresh()
 		}
 
-		emitStep("OUT", fmt.Sprintf("Orca 桌面端已打开可见会话（工作区：%s · 引擎：%s · 终端：%s），可随时切到 Orca 继续对话", target.DisplayWorkspace, defaultAgent, termID))
-		o.watchTerminal(termID, info, launchStartMs, "", false, emitStep)
+		emitStep("SYSTEM", fmt.Sprintf("Orca 桌面端已打开可见会话（工作区：%s · 引擎：%s · 终端：%s），可随时切到 Orca 继续对话", target.DisplayWorkspace, defaultAgent, termID))
+		o.watchTerminal(termID, info, launchStartMs, "", false, false, emitStep)
 		return
 	}
 	if info.OrcaSessionID != "" {
@@ -1735,7 +2184,7 @@ func (o *orcaSession) run() {
 		o.sessionID = sid
 		o.mu.Unlock()
 		o.emit(AgentEvent{Kind: EventSessionID, SessionID: sid, WorkspacePath: info.WorktreePath, BranchName: info.BranchName})
-		emitStep("OUT", fmt.Sprintf("Orca 桌面端已打开可见对话（工作区：%s · 会话：%s），可直接在 Orca 客户端查看/继续对话", target.DisplayWorkspace, info.OrcaSessionID))
+		emitStep("SYSTEM", fmt.Sprintf("Orca 桌面端已打开可见对话（工作区：%s · 会话：%s），可直接在 Orca 客户端查看/继续对话", target.DisplayWorkspace, info.OrcaSessionID))
 		o.watchOrcaAgent(info, launchStartMs, "", false, emitStep)
 		return
 	}
@@ -1840,10 +2289,16 @@ func (o *orcaSession) queryOrcaAgentState(info orcaLaunchInfo) orcaAgentStatus {
 	return queryOrcaAgentStateOnce(o.ctx, o.spec.ExecutablePath, info)
 }
 
+func (o *orcaSession) isSendInFlight() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.sendInFlight > 0
+}
+
 func (o *orcaSession) inSteerGrace() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return !o.steerGraceUntil.IsZero() && time.Now().Before(o.steerGraceUntil)
+	return o.sendInFlight > 0 || (!o.steerGraceUntil.IsZero() && time.Now().Before(o.steerGraceUntil))
 }
 
 func (o *orcaSession) consumeSteerPending() (bool, int64, string) {
@@ -1907,7 +2362,7 @@ func (o *orcaSession) watchOrcaAgent(info orcaLaunchInfo, baseUpdatedAt int64, b
 		o.mu.Unlock()
 		if st.LastAssistantMessage != "" && st.LastAssistantMessage != lastMsg {
 			lastMsg = st.LastAssistantMessage
-			emitStep("OUT", truncateLine(lastMsg, 320))
+			emitStep("OUT", truncateMarkdown(lastMsg, 16000))
 		}
 		switch st.State {
 		case "working", "running":
@@ -1937,7 +2392,8 @@ func (o *orcaSession) watchOrcaAgent(info orcaLaunchInfo, baseUpdatedAt int64, b
 				})
 			}
 		case "done", "idle":
-			if o.inSteerGrace() {
+			fastAdvanced := (st.ExactMatch && st.UpdatedAt > baseUpdatedAt) || (lastMsg != "" && lastMsg != baseLastMsg)
+			if o.isSendInFlight() || (o.inSteerGrace() && !sawWorking && !fastAdvanced) {
 				doneTicks = 0
 				continue
 			}
@@ -1946,9 +2402,8 @@ func (o *orcaSession) watchOrcaAgent(info orcaLaunchInfo, baseUpdatedAt int64, b
 				o.emit(AgentEvent{Kind: EventCheckpointCleared})
 			}
 			doneTicks++
-			fastAdvanced := (st.ExactMatch && st.UpdatedAt > baseUpdatedAt) || (lastMsg != "" && lastMsg != baseLastMsg)
 			if (sawWorking && doneTicks >= 1) || (reattachNoPrompt && doneTicks >= 2) || (fastAdvanced && doneTicks >= 2) {
-				sum := truncateLine(lastMsg, 400)
+				sum := truncateMarkdown(lastMsg, 16000)
 				if sum == "" {
 					sum = "Orca 桌面端本轮对话已完成，你可以直接在 Orca 桌面端继续追问或在星舵验收。"
 				}
@@ -1959,74 +2414,199 @@ func (o *orcaSession) watchOrcaAgent(info orcaLaunchInfo, baseUpdatedAt int64, b
 	}
 }
 
-func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpdatedAt int64, baseLastMsg string, reattachNoPrompt bool, emitStep func(string, string)) {
-	var lastTail string
+// orcaCursor safely unmarshals Orca cursor fields whether emitted as JSON strings ("279392"),
+// JSON integers (279392), or null — never failing response parsing on type mismatch.
+type orcaCursor struct {
+	Valid bool
+	Value int64
+}
+
+func (c *orcaCursor) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		c.Valid = false
+		c.Value = 0
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		c.Valid = false
+		return nil
+	}
+	var v int64
+	if _, err := fmt.Sscanf(s, "%d", &v); err != nil {
+		c.Valid = false
+		return nil
+	}
+	c.Valid = true
+	c.Value = v
+	return nil
+}
+
+type orcaTerminalReadResp struct {
+	OK     bool `json:"ok"`
+	Result struct {
+		Terminal struct {
+			Handle       string     `json:"handle"`
+			Status       string     `json:"status"`
+			Source       string     `json:"source"`
+			Tail         []string   `json:"tail"`
+			Truncated    bool       `json:"truncated"`
+			Limited      bool       `json:"limited"`
+			OldestCursor orcaCursor `json:"oldestCursor"`
+			NextCursor   orcaCursor `json:"nextCursor"`
+			LatestCursor orcaCursor `json:"latestCursor"`
+		} `json:"terminal"`
+	} `json:"result"`
+}
+
+func parseOrcaTerminalReadResp(raw []byte) (orcaTerminalReadResp, bool) {
+	var resp orcaTerminalReadResp
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return resp, false
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return resp, false
+	}
+	if resp.Result.Terminal.Status == "" && resp.Result.Terminal.Handle == "" && len(resp.Result.Terminal.Tail) == 0 {
+		return resp, false
+	}
+	return resp, true
+}
+
+func isOrcaTerminalGoneErr(detail string, err error) bool {
+	low := strings.ToLower(detail)
+	if err != nil {
+		low += " " + strings.ToLower(err.Error())
+	}
+	for _, kw := range []string{
+		"terminal not found",
+		"terminal exited",
+		"terminal closed",
+		"stale terminal",
+		"terminal_handle_stale",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpdatedAt int64, baseLastMsg string, reattachNoPrompt, skipFullBackfill bool, emitStep func(string, string)) {
+	var lastScreen string
+	var accScreen string
 	var lastAgentMsg = baseLastMsg
+	seenMilestones := map[string]bool{}
 	sawWorking := false
 	observedTailChange := false
 	doneTicks := 0
 	waitingNotified := false
 	consecErrs := 0
-	pollCount := 0
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	transientWarned := false
+	didInitialBackfill := false
+	inPicker := false
+	metaRetries := 0
+	var lastStatePollAt time.Time
 	for {
-		select {
-		case <-o.ctx.Done():
-			return
-		case <-ticker.C:
+		if didInitialBackfill {
+			wait := 2 * time.Second
+			if consecErrs >= 3 {
+				// Gentle backoff during transient Orca/CPU hiccups (never kill a live Orca terminal after 6s!)
+				wait = time.Duration(min(consecErrs, 6)) * 2 * time.Second
+			} else if fw, ok := o.fastPollWait(); ok {
+				// Ultra-responsive interactive refresh (35ms hot burst -> 180ms tail) for /resume, /model, and arrow nav
+				wait = fw
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-o.ctx.Done():
+				timer.Stop()
+				return
+			case <-o.pollNow:
+				timer.Stop()
+			case <-timer.C:
+			}
 		}
 		if o.isStopped() {
 			return
 		}
 		// Consume any live steer atomically so Turn 1 finishing later cannot falsely complete Turn 2!
 		if steered, obsTs, obsMsg := o.consumeSteerPending(); steered {
-			baseUpdatedAt = obsTs
-			baseLastMsg = obsMsg
+			if obsTs > 0 || obsMsg != "" {
+				baseUpdatedAt = obsTs
+				baseLastMsg = obsMsg
+			}
 			sawWorking = false
 			observedTailChange = false
 			doneTicks = 0
 			reattachNoPrompt = false
 		}
-		pollCount++
-		ctx, cancel := context.WithTimeout(o.ctx, 5*time.Second)
+		if !didInitialBackfill {
+			didInitialBackfill = true
+			if !skipFullBackfill {
+				bCtx, bCancel := context.WithTimeout(o.ctx, 12*time.Second)
+				fullScr, act, stStr, bErr := ReadOrcaTerminalFullScreen(bCtx, o.spec.ExecutablePath, termID)
+				bCancel()
+				if bErr == nil && fullScr != "" {
+					inPicker = isOrcaTUIPickerScreen(fullScr)
+					if !inPicker {
+						// Leave accScreen empty so the first viewport --screen frame seeds the main-content baseline
+						// without falsely tripping observedTailChange on footer/scrollback differences.
+						accScreen = ""
+					}
+					lastScreen = fullScr
+					o.emit(AgentEvent{Kind: EventTermScreen, Screen: fullScr, ReplaceScreen: !inPicker, Summary: act})
+					if strings.EqualFold(stStr, "exited") {
+						o.emit(AgentEvent{Kind: EventCompleted, Summary: "Orca 托管终端会话已结束，请核对工作区改动并验收。"})
+						return
+					}
+					continue
+				}
+			}
+		}
+		ctx, cancel := context.WithTimeout(o.ctx, 12*time.Second)
 		raw, errOut, err := runCmdSplitOutput(ctx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
 		cancel()
 		if o.isStopped() {
 			return
 		}
-		if err != nil {
-			consecErrs++
-			if consecErrs >= 3 {
-				detail := formatCmdErrDetail(raw, errOut)
-				low := strings.ToLower(detail + " " + err.Error())
-				if strings.Contains(low, "terminal not found") || strings.Contains(low, "terminal exited") || strings.Contains(low, "terminal closed") || strings.Contains(low, "stale terminal") || strings.Contains(low, "terminal_handle_stale") {
+		// Even if the CLI wrapper returned a non-zero exit or hit timeout during teardown, accept valid JSON stdout!
+		resp, parsedOK := parseOrcaTerminalReadResp(raw)
+		if !parsedOK {
+			detail := formatCmdErrDetail(raw, errOut)
+			if err != nil && isOrcaTerminalGoneErr(detail, err) {
+				consecErrs++
+				if consecErrs >= 2 {
 					if waitingNotified {
 						o.emit(AgentEvent{Kind: EventCheckpointCleared})
 					}
 					o.emit(AgentEvent{Kind: EventCompleted, Summary: "Orca 托管终端会话已结束，请核对工作区改动并验收。"})
-				} else {
-					o.emit(AgentEvent{Kind: EventFailed, Error: "Orca 终端读取连续失败：" + truncateLine(detail, 180)})
+					return
 				}
-				return
+				continue
 			}
-			continue
-		}
-		var resp struct {
-			Result struct {
-				Terminal struct {
-					Status string   `json:"status"`
-					Tail   []string `json:"tail"`
-				} `json:"terminal"`
-			} `json:"result"`
-		}
-		if json.Unmarshal(raw, &resp) != nil {
 			consecErrs++
-			if consecErrs >= 4 {
-				o.emit(AgentEvent{Kind: EventFailed, Error: "Orca 终端输出格式异常：" + truncateLine(string(raw), 160)})
+			if consecErrs == 3 && !transientWarned {
+				transientWarned = true
+				emitStep("SYSTEM", "Orca 终端画面读取暂时超时，桌面端任务仍在运行，星舵正在自动重连…")
+			}
+			// Only give up after ~6 minutes of continuous inability to read Orca (45 consecutive failures)
+			if consecErrs >= 45 {
+				errMsg := detail
+				if errMsg == "" && err != nil {
+					errMsg = err.Error()
+				}
+				o.emit(AgentEvent{Kind: EventFailed, Error: "Orca 终端长时间无法读取（若桌面端仍在运行可点击「同步桌面端」重连）：" + truncateLine(errMsg, 160)})
 				return
 			}
 			continue
+		}
+		if transientWarned {
+			transientWarned = false
+			emitStep("SYSTEM", "Orca 终端画面连接已恢复")
 		}
 		consecErrs = 0
 		if strings.EqualFold(resp.Result.Terminal.Status, "exited") {
@@ -2036,18 +2616,52 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			o.emit(AgentEvent{Kind: EventCompleted, Summary: "Orca 托管终端会话已结束，请核对工作区改动并验收。"})
 			return
 		}
-		if tail := cleanOrcaTerminalTail(resp.Result.Terminal.Tail, 3); tail != "" && tail != lastTail {
-			if lastTail != "" {
-				observedTailChange = true
+		if frame := formatOrcaScreen(resp.Result.Terminal.Tail); frame != "" {
+			inPicker = isOrcaTUIPickerScreen(frame)
+			// Emit raw viewport frame directly WITHOUT running MergeOrcaScreenHistory here so scheduler.handleAgentEvent
+			// is the SINGLE owner of MergeOrcaScreenHistory (eliminates 30-50MB/s double-merge GC churn at 35ms polling!).
+			if frame != lastScreen {
+				if !inPicker {
+					frameMain, _ := splitOrcaScreenFooter(strings.Split(frame, "\n"))
+					curMain := strings.Join(frameMain, "\n")
+					if accScreen != "" && curMain != accScreen {
+						observedTailChange = true
+					}
+					accScreen = curMain
+				}
+				lastScreen = frame
+				activity := extractOrcaCurrentActivity(resp.Result.Terminal.Tail)
+				o.emit(AgentEvent{
+					Kind:    EventTermScreen,
+					Screen:  frame,
+					Summary: activity,
+				})
+				if !inPicker {
+					// Record only genuine new completed milestones in the step timeline (never transient spinner footers!)
+					for _, m := range extractOrcaMilestones(resp.Result.Terminal.Tail) {
+						if !seenMilestones[m] {
+							seenMilestones[m] = true
+							emitStep("TOOL", m)
+						}
+					}
+				}
 			}
-			lastTail = tail
-			emitStep("OUT", tail)
 		}
 
-		// Poll Orca's native agent turn state starting immediately at poll 1 (t=3s) and every 2nd poll thereafter
-		// so fast turns (<6s) and restart re-attaches never deadlock!
-		if pollCount == 1 || pollCount%2 == 0 {
-			if info.PaneKey == "" {
+		// Skip synchronous agent-state CLI queries during the 35ms hot interactive burst (arrow keys / /resume / /model)
+		// so frame responsiveness stays snappy; otherwise poll every 1.4s active / 3.5s quiet.
+		fw, fast := o.fastPollWait()
+		if fast && fw <= 40*time.Millisecond {
+			continue
+		}
+		statePollInterval := 3500 * time.Millisecond
+		if fast {
+			statePollInterval = 1400 * time.Millisecond
+		}
+		if lastStatePollAt.IsZero() || time.Since(lastStatePollAt) >= statePollInterval {
+			lastStatePollAt = time.Now()
+			if info.PaneKey == "" && metaRetries < 3 {
+				metaRetries++
 				pk, wtID := resolveOrcaTerminalMeta(o.ctx, o.spec.ExecutablePath, termID)
 				if pk != "" {
 					info.PaneKey = pk
@@ -2067,7 +2681,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				}
 				if st.LastAssistantMessage != "" && st.LastAssistantMessage != lastAgentMsg {
 					lastAgentMsg = st.LastAssistantMessage
-					emitStep("OUT", truncateLine(lastAgentMsg, 320))
+					emitStep("OUT", truncateMarkdown(lastAgentMsg, 16000))
 				}
 				switch st.State {
 				case "working", "running":
@@ -2097,7 +2711,8 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						})
 					}
 				case "done", "idle":
-					if o.inSteerGrace() {
+					fastAdvanced := (st.ExactMatch && st.UpdatedAt > baseUpdatedAt) || (lastAgentMsg != "" && lastAgentMsg != baseLastMsg)
+					if inPicker || o.isSendInFlight() || (o.inSteerGrace() && !sawWorking && !fastAdvanced) {
 						doneTicks = 0
 						continue
 					}
@@ -2106,9 +2721,8 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						o.emit(AgentEvent{Kind: EventCheckpointCleared})
 					}
 					doneTicks++
-					fastAdvanced := (st.ExactMatch && st.UpdatedAt > baseUpdatedAt) || (lastAgentMsg != "" && lastAgentMsg != baseLastMsg)
 					if (sawWorking && doneTicks >= 2) || (reattachNoPrompt && doneTicks >= 2) || (fastAdvanced && doneTicks >= 2) || (observedTailChange && doneTicks >= 3) {
-						sum := truncateLine(lastAgentMsg, 400)
+						sum := truncateMarkdown(lastAgentMsg, 16000)
 						if sum == "" {
 							sum = "Orca 桌面端本轮执行已完成（会话标签页保持打开，可随时切回 Orca 继续对话）。"
 						}
@@ -2163,11 +2777,16 @@ func (t *T3CodeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 			sessionID: spec.ResumeSessionID,
 			ctx:       sCtx,
 			cancel:    sCancel,
+			pollNow:   make(chan struct{}, 1),
 		}
 		go sess.run()
 		return sess, nil
 	}
 	// Fallback when official `t3` CLI is unavailable on host
+	fallbackPrompt := spec.Prompt
+	if spec.ResumeSessionID != "" && strings.TrimSpace(spec.ResumePrompt) != "" {
+		fallbackPrompt = spec.ResumePrompt
+	}
 	for _, cand := range []string{"claude.cmd", "claude.exe", "claude"} {
 		if claudePath, err := exec.LookPath(cand); err == nil {
 			sub := spec
@@ -2176,10 +2795,11 @@ func (t *T3CodeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 				spec:       sub,
 				emit:       emit,
 				detachable: true,
+				running:    true,
 				sessionID:  spec.ResumeSessionID,
 				buildArgs:  buildClaudeArgs,
 			}
-			go sess.runTurn(context.Background(), spec.Prompt, spec.ResumeSessionID)
+			go sess.runTurn(context.Background(), fallbackPrompt, spec.ResumeSessionID)
 			return sess, nil
 		}
 	}
@@ -2191,11 +2811,12 @@ func (t *T3CodeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 				spec:        sub,
 				emit:        emit,
 				detachable:  true,
+				running:     true,
 				sessionID:   spec.ResumeSessionID,
 				buildArgs:   buildAgyArgs,
 				formatStdin: FormatAgyStreamInput,
 			}
-			go sess.runTurn(context.Background(), spec.Prompt, spec.ResumeSessionID)
+			go sess.runTurn(context.Background(), fallbackPrompt, spec.ResumeSessionID)
 			return sess, nil
 		}
 	}
@@ -2213,11 +2834,13 @@ type t3Session struct {
 	detached             bool
 	cmd                  *exec.Cmd
 	steerPending         bool
+	sendInFlight         int
 	steerGraceUntil      time.Time
 	steerBaseRunCount    int
 	steerBaselineID      string
 	lastObservedRunCount int
 	lastObservedRunID    string
+	pollNow              chan struct{}
 }
 
 func (s *t3Session) SessionID() string {
@@ -2235,7 +2858,11 @@ func (s *t3Session) Detach() error {
 	s.mu.Lock()
 	s.detached = true
 	cancel := s.cancel
+	curCmd := s.cmd
 	s.mu.Unlock()
+	if curCmd != nil && curCmd.Process != nil {
+		_ = killProcessTree(curCmd.Process.Pid)
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -2245,9 +2872,12 @@ func (s *t3Session) Abort() error {
 	s.mu.Lock()
 	s.aborted = true
 	cancel := s.cancel
+	curCmd := s.cmd
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	} else if curCmd != nil && curCmd.Process != nil {
+		_ = killProcessTree(curCmd.Process.Pid)
 	}
 	return nil
 }
@@ -2276,18 +2906,40 @@ func (s *t3Session) SendInput(ctx context.Context, text string) error {
 	if tid == "" {
 		return errors.New("T3 Code 线程尚未就绪")
 	}
+	s.mu.Lock()
+	s.sendInFlight++
+	s.mu.Unlock()
 	out, errOut, err := runCmdSplitOutput(ctx, "", text, exePath, "thread", "send", "--json", tid, "-")
 	if err != nil {
+		s.mu.Lock()
+		if s.sendInFlight > 0 {
+			s.sendInFlight--
+		}
+		s.mu.Unlock()
 		return fmt.Errorf("发送给 T3 Code 线程失败: %s (%v)", truncateLine(formatCmdErrDetail(out, errOut), 180), err)
 	}
-	// Atomically arm steerPending AFTER send succeeds so watchThread waits for the newly queued turn
-	// even if Turn 1 finishes >18s later!
+	// Atomically arm steerPending AFTER send succeeds using the latest observed run baseline,
+	// and wake watchThread immediately instead of waiting up to 3s!
 	s.mu.Lock()
+	if s.sendInFlight > 0 {
+		s.sendInFlight--
+	}
+	if s.lastObservedRunCount > obsCount {
+		obsCount = s.lastObservedRunCount
+		obsRunID = s.lastObservedRunID
+	}
 	s.steerPending = true
 	s.steerBaseRunCount = obsCount
 	s.steerBaselineID = obsRunID
 	s.steerGraceUntil = time.Now().Add(18 * time.Second)
+	pollCh := s.pollNow
 	s.mu.Unlock()
+	if pollCh != nil {
+		select {
+		case pollCh <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -2470,10 +3122,16 @@ func (s *t3Session) snapshotThreadState(ctx context.Context, threadID string) (t
 	}, nil
 }
 
+func (s *t3Session) isSendInFlight() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sendInFlight > 0
+}
+
 func (s *t3Session) inSteerGrace() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil)
+	return s.sendInFlight > 0 || (!s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil))
 }
 
 func (s *t3Session) consumeSteerPending() (bool, int, string) {
@@ -2502,7 +3160,7 @@ func (s *t3Session) run() {
 		s.mu.Lock()
 		s.sessionID = existingTID
 		s.mu.Unlock()
-		emitStep("OUT", "已重连 T3 Code 桌面端线程："+existingTID)
+		emitStep("SYSTEM", "已重连 T3 Code 桌面端线程："+existingTID)
 		baseSnap, snapErr := s.snapshotThreadState(s.ctx, existingTID)
 		if snapErr != nil && !s.isStopped() {
 			baseSnap, snapErr = s.snapshotThreadState(s.ctx, existingTID)
@@ -2636,7 +3294,7 @@ func (s *t3Session) run() {
 		resolvedWS = projectArg
 	}
 	s.emit(AgentEvent{Kind: EventSessionID, SessionID: tid, WorkspacePath: resolvedWS})
-	emitStep("OUT", fmt.Sprintf("T3 Code 桌面端已创建可见线程（项目：%s · 线程：%s），可随时切到 T3 Code 继续对话", displayProj, tid))
+	emitStep("SYSTEM", fmt.Sprintf("T3 Code 桌面端已创建可见线程（项目：%s · 线程：%s），可随时切到 T3 Code 继续对话", displayProj, tid))
 	s.watchThread(tid, t3ThreadSnapshot{}, false, emitStep)
 }
 
@@ -2646,14 +3304,20 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 	consecErrs := 0
 	sawNewRun := false
 	idleTicks := 0
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(1800 * time.Millisecond)
 	defer ticker.Stop()
+	firstTick := true
 
 	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
+		if firstTick {
+			firstTick = false
+		} else {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-s.pollNow:
+			case <-ticker.C:
+			}
 		}
 		if s.isStopped() {
 			return
@@ -2667,22 +3331,13 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 			lastMsgText = ""
 			reattachNoPrompt = false
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+		ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
 		raw, errOut, err := runCmdSplitOutput(ctx, "", "", s.spec.ExecutablePath, "thread", "show", threadID, "--messages", "6", "--json")
 		cancel()
 
 		if s.isStopped() {
 			return
 		}
-		if err != nil {
-			consecErrs++
-			if consecErrs >= 4 {
-				s.emit(AgentEvent{Kind: EventFailed, Error: "T3 Code 线程状态读取连续失败：" + truncateLine(formatCmdErrDetail(raw, errOut), 180)})
-				return
-			}
-			continue
-		}
-
 		var resp struct {
 			Thread struct {
 				Status              string `json:"status"`
@@ -2697,10 +3352,18 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 				Text  string `json:"text"`
 			} `json:"messages"`
 		}
-		if json.Unmarshal(raw, &resp) != nil {
+		parsedT3 := len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &resp) == nil && (resp.Thread.Status != "" || resp.Thread.RunCount > 0 || len(resp.Messages) > 0)
+		if !parsedT3 {
 			consecErrs++
-			if consecErrs >= 4 {
-				s.emit(AgentEvent{Kind: EventFailed, Error: "T3 Code 线程状态返回格式异常：" + truncateLine(string(raw), 160)})
+			if consecErrs == 4 {
+				emitStep("SYSTEM", "T3 Code 线程状态读取暂时超时，桌面端任务仍在运行，星舵正在自动重连…")
+			}
+			if consecErrs >= 30 {
+				detail := formatCmdErrDetail(raw, errOut)
+				if detail == "" && err != nil {
+					detail = err.Error()
+				}
+				s.emit(AgentEvent{Kind: EventFailed, Error: "T3 Code 线程状态长时间无法读取（可点击「同步桌面端」重连）：" + truncateLine(detail, 180)})
 				return
 			}
 			continue
@@ -2735,7 +3398,7 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 		}
 		if latestAssistant != "" && latestAssistant != lastMsgText {
 			lastMsgText = latestAssistant
-			emitStep("OUT", truncateLine(latestAssistant, 320))
+			emitStep("OUT", truncateMarkdown(latestAssistant, 16000))
 		}
 
 		if resp.Thread.PendingRequestCount > 0 {
@@ -2778,13 +3441,14 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 		}
 		completedReady := (sawNewRun || (reattachNoPrompt && resp.Thread.RunCount > 0)) && resp.Thread.ActiveRunID == "" && (st == "completed" || st == "done" || st == "idle")
 		if completedReady {
-			if s.inSteerGrace() {
+			hasNewReply := sawNewRun && latestAssistant != ""
+			if s.isSendInFlight() || (s.inSteerGrace() && !hasNewReply) {
 				idleTicks = 0
 				continue
 			}
 			idleTicks++
 			if (latestAssistant != "" && !reattachNoPrompt) || idleTicks >= 2 {
-				sum := truncateLine(latestAssistant, 400)
+				sum := truncateMarkdown(latestAssistant, 16000)
 				if sum == "" {
 					sum = "T3 Code 桌面端线程本轮已完成，你可以直接在 T3 Code 继续对话或在星舵验收。"
 				}
@@ -2855,33 +3519,47 @@ func InspectDesktopSession(ctx context.Context, stationID domain.StationID, exeP
 		}, nil
 
 	case domain.StationOrca:
+		exePath = resolveOrcaCLIPath(exePath)
 		info := orcaLaunchInfo{}
 		if strings.HasPrefix(sid, "orca_session_id:") {
 			info.OrcaSessionID = strings.TrimPrefix(sid, "orca_session_id:")
 		} else {
 			info.TerminalHandle = sid
-			pk, wtID := resolveOrcaTerminalMeta(ctx, exePath, sid)
-			info.PaneKey = pk
-			info.WorktreeID = wtID
 		}
-		st := queryOrcaAgentStateOnce(ctx, exePath, info)
-		latest := st.LastAssistantMessage
-		if latest == "" && info.TerminalHandle != "" {
-			rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
-			raw, _, err := runCmdSplitOutput(rCtx, "", "", exePath, "terminal", "read", "--terminal", info.TerminalHandle, "--screen", "--json")
-			rCancel()
-			if err == nil {
-				var tResp struct {
-					Result struct {
-						Terminal struct {
-							Tail []string `json:"tail"`
-						} `json:"terminal"`
-					} `json:"result"`
-				}
-				if json.Unmarshal(raw, &tResp) == nil && len(tResp.Result.Terminal.Tail) > 0 {
-					latest = cleanOrcaTerminalTail(tResp.Result.Terminal.Tail, 4)
-				}
+		var (
+			st         orcaAgentStatus
+			liveScreen string
+			termStatus string
+			wg         sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			localInfo := info
+			if localInfo.TerminalHandle != "" {
+				pk, wtID := resolveOrcaTerminalMeta(ctx, exePath, localInfo.TerminalHandle)
+				localInfo.PaneKey = pk
+				localInfo.WorktreeID = wtID
 			}
+			st = queryOrcaAgentStateOnce(ctx, exePath, localInfo)
+		}()
+		if info.TerminalHandle != "" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rCtx, rCancel := context.WithTimeout(ctx, 12*time.Second)
+				fullScr, _, stStr, fErr := ReadOrcaTerminalFullScreen(rCtx, exePath, info.TerminalHandle)
+				rCancel()
+				if fErr == nil {
+					termStatus = stStr
+					liveScreen = fullScr
+				}
+			}()
+		}
+		wg.Wait()
+		latest := st.LastAssistantMessage
+		if latest == "" && liveScreen != "" {
+			latest = cleanOrcaTerminalTail(strings.Split(liveScreen, "\n"), 4)
 		}
 		normSt := "done"
 		switch st.State {
@@ -2889,11 +3567,16 @@ func InspectDesktopSession(ctx context.Context, stationID domain.StationID, exeP
 			normSt = "working"
 		case "waiting", "needs_input", "approval":
 			normSt = "waiting"
+		default:
+			if termStatus == "running" && st.State == "" {
+				normSt = "working"
+			}
 		}
 		return DesktopSessionInfo{
-			Found:         st.Found || latest != "",
+			Found:         st.Found || termStatus != "" || latest != "" || liveScreen != "",
 			State:         normSt,
 			LatestMessage: latest,
+			LiveScreen:    liveScreen,
 		}, nil
 
 	default:
@@ -2943,38 +3626,892 @@ func OpenInDesktopApp(ctx context.Context, stationID domain.StationID, exePath, 
 	}
 }
 
+// formatOrcaScreen preserves the full rendered native terminal screen from `orca terminal read --screen`
+// (trimming leading/trailing blank rows and capping size) so StarHelm renders an authentic live terminal view.
+func formatOrcaScreen(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	trimmed := make([]string, len(lines))
+	for i, ln := range lines {
+		trimmed[i] = strings.TrimRight(ln, " \t\r")
+	}
+	start := 0
+	for start < len(trimmed) && strings.TrimSpace(trimmed[start]) == "" {
+		start++
+	}
+	end := len(trimmed)
+	for end > start && strings.TrimSpace(trimmed[end-1]) == "" {
+		end--
+	}
+	if start >= end {
+		return ""
+	}
+	// Collapse excessive consecutive blank lines (>2) inside the viewport
+	var out []string
+	blankRun := 0
+	for _, ln := range trimmed[start:end] {
+		if strings.TrimSpace(ln) == "" {
+			blankRun++
+			if blankRun <= 1 {
+				out = append(out, "")
+			}
+			continue
+		}
+		blankRun = 0
+		out = append(out, ln)
+	}
+	res := strings.Join(out, "\n")
+	if len(res) > 512*1024 {
+		res = res[len(res)-512*1024:]
+		if nl := strings.IndexByte(res, '\n'); nl >= 0 {
+			res = res[nl+1:]
+		} else {
+			for len(res) > 0 && (res[0]&0xC0) == 0x80 {
+				res = res[1:]
+			}
+		}
+	}
+	return res
+}
+
+// IsOrcaTUIPickerScreen reports whether a rendered screen is an interactive TUI modal (/resume, /model, /skills).
+func IsOrcaTUIPickerScreen(screen string) bool {
+	return isOrcaTUIPickerScreen(screen)
+}
+
+func isOrcaTransientPickerLine(tr string) bool {
+	low := strings.ToLower(strings.TrimSpace(tr))
+	if low == "" {
+		return false
+	}
+	if strings.HasPrefix(low, "keyboard:") ||
+		strings.Contains(low, "loading conversations") ||
+		strings.Contains(low, "no conversations available") ||
+		strings.Contains(low, "press enter to return") ||
+		strings.Contains(low, "type to search conversations") ||
+		strings.Contains(low, "(tab to cycle)") ||
+		(strings.Contains(low, "enter select") && (strings.Contains(low, "esc go back") || strings.Contains(low, "tab switch tab") || strings.Contains(low, "tab complete"))) ||
+		((strings.Contains(tr, "↑/↓") || strings.Contains(tr, "←/→")) && (strings.Contains(low, "enter") || strings.Contains(low, "esc") || strings.Contains(low, "navigate") || strings.Contains(low, "complete"))) ||
+		(strings.Contains(low, "enter to select") && strings.Contains(low, "esc")) ||
+		(strings.HasPrefix(low, "[1-") && strings.Contains(low, " of ") && strings.Contains(low, " items]")) {
+		return true
+	}
+	return false
+}
+
+func isOrcaTUIPickerScreen(screen string) bool {
+	lines := strings.Split(screen, "\n")
+	checked := 0
+	for i := len(lines) - 1; i >= 0 && checked < 16; i-- {
+		tr := strings.TrimSpace(lines[i])
+		if tr == "" {
+			continue
+		}
+		checked++
+		if isOrcaTransientPickerLine(tr) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []string) {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	cut := end
+	for cut > 0 {
+		tr := strings.TrimSpace(lines[cut-1])
+		if tr == "" {
+			cut--
+			continue
+		}
+		if isOrcaFooterOrChrome(tr) {
+			cut--
+			continue
+		}
+		break
+	}
+	for cut > 0 && strings.TrimSpace(lines[cut-1]) == "" {
+		cut--
+	}
+	return lines[:cut], lines[cut:end]
+}
+
+func isMeaningfulAnchorLine(s string) bool {
+	tr := strings.TrimSpace(s)
+	if len([]rune(tr)) < 4 {
+		return false
+	}
+	if isOrcaFooterOrChrome(tr) {
+		return false
+	}
+	trimmedRule := strings.Trim(tr, "-─━═_+┼┬┴ ")
+	return trimmedRule != ""
+}
+
+// MergeOrcaScreenHistory stitches a newly rendered viewport frame onto accumulated scrollback history,
+// preserving all scrolled-off earlier lines without duplicating bottom status/footer chrome.
+func MergeOrcaScreenHistory(prevFull, newScreen string) string {
+	prevFull = strings.TrimSpace(prevFull)
+	newScreen = strings.TrimSpace(newScreen)
+	if newScreen == "" {
+		return prevFull
+	}
+	if prevFull == "" || isOrcaTUIPickerScreen(newScreen) || isOrcaTUIPickerScreen(prevFull) {
+		return newScreen
+	}
+	if prevFull == newScreen {
+		return prevFull
+	}
+	if strings.HasPrefix(newScreen, prevFull) {
+		return newScreen
+	}
+	if strings.HasPrefix(prevFull, newScreen) {
+		return prevFull
+	}
+	prevLines := strings.Split(prevFull, "\n")
+	newLines := strings.Split(newScreen, "\n")
+	prevMain, _ := splitOrcaScreenFooter(prevLines)
+	newMain, newFooter := splitOrcaScreenFooter(newLines)
+	if len(prevMain) == 0 || len(newMain) == 0 {
+		return newScreen
+	}
+
+	var mergedMain []string
+	matched := false
+	// Bound backward search to the plausible incremental tail window so common lines from earlier turns
+	// never false-match and silently wipe thousands of preserved scrollback lines!
+	minP := max(0, len(prevMain)-len(newMain)-220)
+	// Pass 1: try multiple meaningful anchor lines across the top of newMain and verify >=2 neighbor lines (or long anchor >=12 runes).
+	maxAnchorScan := min(12, len(newMain))
+	for anchorNewIdx := 0; anchorNewIdx < maxAnchorScan && !matched; anchorNewIdx++ {
+		if !isMeaningfulAnchorLine(newMain[anchorNewIdx]) {
+			continue
+		}
+		anchor := strings.TrimSpace(newMain[anchorNewIdx])
+		longAnchor := len([]rune(anchor)) >= 12
+		for p := len(prevMain) - 1; p >= minP; p-- {
+			if strings.TrimSpace(prevMain[p]) != anchor {
+				continue
+			}
+			ok := true
+			checks := 0
+			for d := 1; d <= 4 && anchorNewIdx+d < len(newMain) && p+d < len(prevMain); d++ {
+				a := strings.TrimSpace(newMain[anchorNewIdx+d])
+				b := strings.TrimSpace(prevMain[p+d])
+				if a == "" && b == "" {
+					continue
+				}
+				checks++
+				if a != b {
+					ok = false
+					break
+				}
+				if checks >= 2 {
+					break
+				}
+			}
+			if ok && (checks >= 2 || (checks >= 1 && longAnchor) || p == len(prevMain)-1 || len(newMain)-anchorNewIdx <= 1) {
+				prefixEnd := p - anchorNewIdx
+				if prefixEnd < 0 {
+					prefixEnd = 0
+				}
+				mergedMain = make([]string, 0, prefixEnd+len(newMain))
+				mergedMain = append(mergedMain, prevMain[:prefixEnd]...)
+				mergedMain = append(mergedMain, newMain...)
+				matched = true
+				break
+			}
+		}
+	}
+	// Pass 2: if no top line matched, match the first user prompt line (`> ...`) within the bounded tail window
+	// (requiring either >=10 runes or a matching neighbor line so short repeated prompts like `> 继续` never truncate earlier turns).
+	if !matched {
+		for i := 0; i < len(newMain) && i < 20; i++ {
+			tr := strings.TrimSpace(newMain[i])
+			if !strings.HasPrefix(tr, "> ") || len([]rune(tr)) < 4 {
+				continue
+			}
+			for p := len(prevMain) - 1; p >= minP; p-- {
+				if strings.TrimSpace(prevMain[p]) != tr {
+					continue
+				}
+				neighborOK := len([]rune(tr)) >= 10 || p == len(prevMain)-1 || i == len(newMain)-1
+				if !neighborOK && p+1 < len(prevMain) && i+1 < len(newMain) {
+					neighborOK = strings.TrimSpace(prevMain[p+1]) == strings.TrimSpace(newMain[i+1])
+				}
+				if !neighborOK {
+					continue
+				}
+				prefixEnd := p - i
+				if prefixEnd < 0 {
+					prefixEnd = 0
+				}
+				mergedMain = make([]string, 0, prefixEnd+len(newMain))
+				mergedMain = append(mergedMain, prevMain[:prefixEnd]...)
+				mergedMain = append(mergedMain, newMain...)
+				matched = true
+				break
+			}
+			if matched {
+				break
+			}
+		}
+	}
+	if !matched {
+		// Pass 3: avoid duplicating an entire streaming viewport when minor in-place edits prevented top-anchor match:
+		// align on the earliest overlapping line in the tail window instead of blind len(prevMain)-len(newMain) slicing.
+		tailStart := max(0, len(prevMain)-len(newMain)-16)
+		tailPos := make(map[string]int, len(prevMain)-tailStart)
+		for idx := tailStart; idx < len(prevMain); idx++ {
+			if tr := strings.TrimSpace(prevMain[idx]); len([]rune(tr)) >= 8 {
+				if _, exists := tailPos[tr]; !exists {
+					tailPos[tr] = idx
+				}
+			}
+		}
+		overlapCnt := 0
+		earliestCut := -1
+		for newIdx, ln := range newMain {
+			if tr := strings.TrimSpace(ln); len([]rune(tr)) >= 8 {
+				if prevIdx, ok := tailPos[tr]; ok {
+					overlapCnt++
+					if earliestCut < 0 {
+						earliestCut = max(0, prevIdx-newIdx)
+					}
+				}
+			}
+		}
+		if overlapCnt >= 3 && earliestCut >= 0 {
+			mergedMain = make([]string, 0, earliestCut+len(newMain))
+			mergedMain = append(mergedMain, prevMain[:earliestCut]...)
+			mergedMain = append(mergedMain, newMain...)
+		} else if len(prevMain) >= 12 {
+			mergedMain = make([]string, 0, len(prevMain)+len(newMain)+1)
+			mergedMain = append(mergedMain, prevMain...)
+			mergedMain = append(mergedMain, "")
+			mergedMain = append(mergedMain, newMain...)
+		} else {
+			mergedMain = newMain
+		}
+	}
+	combined := make([]string, 0, len(mergedMain)+len(newFooter)+1)
+	combined = append(combined, mergedMain...)
+	if len(newFooter) > 0 {
+		combined = append(combined, newFooter...)
+	}
+	return formatOrcaScreen(combined)
+}
+
+var orcaAnsiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+
+func cleanOrcaHistoryStreamLines(rawLines []string) []string {
+	cleaned := make([]string, 0, len(rawLines))
+	var prevTrim string
+	for _, ln := range rawLines {
+		s := orcaAnsiRe.ReplaceAllString(ln, "")
+		// Resolve embedded carriage returns (`\r` spinner/progress overwrites): keep text after the last non-trailing `\r`.
+		s = strings.TrimRight(s, "\r")
+		if cr := strings.LastIndexByte(s, '\r'); cr >= 0 {
+			s = s[cr+1:]
+		}
+		clean := strings.TrimRight(s, " \t")
+		tr := strings.TrimSpace(clean)
+		if tr == "" {
+			if len(cleaned) > 0 && cleaned[len(cleaned)-1] != "" {
+				cleaned = append(cleaned, "")
+			}
+			prevTrim = ""
+			continue
+		}
+		if isOrcaFooterOrChrome(tr) || isOrcaTransientPickerLine(tr) {
+			continue
+		}
+		if tr == prevTrim {
+			continue
+		}
+		// Collapse progressive streaming prefix redraws (e.g., partial line immediately overwritten by its longer continuation).
+		if prevTrim != "" && len([]rune(prevTrim)) >= 10 && strings.HasPrefix(tr, prevTrim) && len(cleaned) > 0 {
+			cleaned[len(cleaned)-1] = clean
+			prevTrim = tr
+			continue
+		}
+		prevTrim = tr
+		cleaned = append(cleaned, clean)
+	}
+	// Deduplicate TUI screen-redraw loops: require >= 2 NON-EMPTY matching consecutive lines
+	// so legitimate repeated single lines followed by blank lines are never stripped!
+	out := make([]string, 0, len(cleaned))
+	recentIdx := make(map[string]int, 256)
+	i := 0
+	for i < len(cleaned) {
+		ln := cleaned[i]
+		tr := strings.TrimSpace(ln)
+		if tr != "" && len([]rune(tr)) >= 8 {
+			if prevPos, ok := recentIdx[tr]; ok && len(out)-prevPos <= 140 {
+				matchLen := 1
+				nonEmptyMatches := 1
+				for prevPos+matchLen < len(out) && i+matchLen < len(cleaned) {
+					a := strings.TrimSpace(out[prevPos+matchLen])
+					b := strings.TrimSpace(cleaned[i+matchLen])
+					if a == b {
+						if a != "" {
+							nonEmptyMatches++
+						}
+						matchLen++
+					} else {
+						break
+					}
+				}
+				if nonEmptyMatches >= 2 {
+					i += matchLen
+					continue
+				}
+			}
+		}
+		if tr != "" {
+			recentIdx[tr] = len(out)
+		}
+		out = append(out, ln)
+		i++
+	}
+	return out
+}
+
+func stitchOrcaHistoryAndScreen(historyRaw []string, curScreen string) string {
+	histClean := cleanOrcaHistoryStreamLines(historyRaw)
+	if len(histClean) == 0 {
+		return curScreen
+	}
+	return MergeOrcaScreenHistory(strings.Join(histClean, "\n"), curScreen)
+}
+
+func countPromptLines(screen string) int {
+	n := 0
+	for _, ln := range strings.Split(screen, "\n") {
+		tr := strings.TrimSpace(ln)
+		if strings.HasPrefix(tr, "> ") && len([]rune(tr)) >= 4 {
+			n++
+		}
+	}
+	return n
+}
+
+func extractOrcaSearchAnchors(screen string) []string {
+	var prompts []string
+	var bodyLines []string
+	for _, ln := range strings.Split(screen, "\n") {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+		if tr == "" || isOrcaFooterOrChrome(tr) {
+			continue
+		}
+		if strings.HasPrefix(tr, "> ") {
+			q := strings.TrimSpace(strings.TrimPrefix(tr, "> "))
+			if len([]rune(q)) >= 4 && !strings.HasPrefix(q, "/") {
+				prompts = append(prompts, sliceRunesPlain(q, 48))
+			}
+			continue
+		}
+		if !strings.HasPrefix(tr, "○ ") && !strings.HasPrefix(tr, "● ") && !strings.HasPrefix(tr, "▸ ") &&
+			!strings.ContainsAny(tr, "│┌┐└┘├┤┬┴┼─") && len([]rune(tr)) >= 14 {
+			bodyLines = append(bodyLines, sliceRunesPlain(tr, 48))
+		}
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(prompts) > 0 {
+		add(prompts[len(prompts)-1])
+		if len(prompts) > 1 {
+			add(prompts[0])
+		}
+	}
+	if len(bodyLines) > 0 {
+		add(bodyLines[len(bodyLines)/2])
+		add(bodyLines[len(bodyLines)-1])
+	}
+	if len(out) > 3 {
+		out = out[:3]
+	}
+	return out
+}
+
+type orcaSearchResp struct {
+	OK     bool `json:"ok"`
+	Result struct {
+		Hits []struct {
+			Agent        string `json:"agent"`
+			SessionID    string `json:"sessionId"`
+			Title        string `json:"title"`
+			MessageCount int    `json:"messageCount"`
+			Source       struct {
+				Presence string `json:"presence"`
+				FilePath string `json:"filePath"`
+			} `json:"source"`
+		} `json:"hits"`
+	} `json:"result"`
+}
+
+// loadOrcaTranscriptHistory resolves the active terminal's full conversation transcript via Orca's official
+// `orca search --json` index and parses Turn 1..N into clean native terminal lines so early history is never lost.
+func loadOrcaTranscriptHistory(ctx context.Context, exePath, termID, curScreen string) string {
+	screenAnchors := extractOrcaSearchAnchors(curScreen)
+	anchors := append([]string(nil), screenAnchors...)
+	// Also query `orca worktree ps` briefly for agent type & conversation title (used to filter/verify the exact session!)
+	var agentType, convName string
+	if termID != "" {
+		psCtx, psCancel := context.WithTimeout(ctx, 2*time.Second)
+		psRaw, _, _ := runCmdSplitOutput(psCtx, "", "", exePath, "worktree", "ps", "--limit", "30", "--json")
+		psCancel()
+		var ps struct {
+			Result struct {
+				Worktrees []struct {
+					Agents []struct {
+						Address          string `json:"address"`
+						AgentType        string `json:"agentType"`
+						ConversationName string `json:"conversationName"`
+						Prompt           string `json:"prompt"`
+					} `json:"agents"`
+				} `json:"worktrees"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(psRaw, &ps) == nil {
+			for _, wt := range ps.Result.Worktrees {
+				for _, ag := range wt.Agents {
+					if strings.EqualFold(strings.TrimSpace(ag.Address), termID) {
+						agentType = strings.ToLower(strings.TrimSpace(ag.AgentType))
+						convName = strings.TrimSpace(ag.ConversationName)
+						if ag.Prompt != "" && len([]rune(ag.Prompt)) >= 6 {
+							anchors = append(anchors, sliceRunesPlain(strings.TrimSpace(ag.Prompt), 48))
+						}
+						if convName != "" && len([]rune(convName)) >= 4 {
+							anchors = append(anchors, sliceRunesPlain(convName, 48))
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(anchors) == 0 {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	allowedDirs := []string{
+		filepath.Clean(filepath.Join(home, ".gemini")),
+		filepath.Clean(filepath.Join(home, ".claude")),
+		filepath.Clean(filepath.Join(home, ".codex")),
+	}
+	isSafeTranscriptPath := func(fp string) bool {
+		clean := filepath.Clean(fp)
+		low := strings.ToLower(clean)
+		if !strings.HasSuffix(low, ".jsonl") {
+			return false
+		}
+		for _, root := range allowedDirs {
+			rLow := strings.ToLower(root) + string(os.PathSeparator)
+			if strings.HasPrefix(low, rLow) {
+				return true
+			}
+		}
+		return false
+	}
+
+	seenPaths := map[string]bool{}
+	for _, q := range anchors {
+		if ctx.Err() != nil {
+			break
+		}
+		args := []string{"search", q, "--scope", "all", "--limit", "8", "--sort", "relevance", "--json"}
+		if agentType != "" {
+			args = append(args, "--agent", agentType)
+		}
+		sCtx, sCancel := context.WithTimeout(ctx, 3*time.Second)
+		raw, _, _ := runCmdSplitOutput(sCtx, "", "", exePath, args...)
+		sCancel()
+		var sr orcaSearchResp
+		if json.Unmarshal(raw, &sr) != nil || len(sr.Result.Hits) == 0 {
+			continue
+		}
+		// Deduplicate per sessionId, preferring transcript_full.jsonl over compact transcript.jsonl,
+		// and verify the candidate actually contains a live screen anchor (and matches convName if known)!
+		type cand struct {
+			fp    string
+			title string
+			score int
+		}
+		bySess := map[string]cand{}
+		order := make([]string, 0, len(sr.Result.Hits))
+		for _, h := range sr.Result.Hits {
+			fp := strings.TrimSpace(h.Source.FilePath)
+			if fp == "" || !isSafeTranscriptPath(fp) {
+				continue
+			}
+			if _, statErr := os.Stat(fp); statErr != nil {
+				continue
+			}
+			key := h.SessionID
+			if key == "" {
+				key = fp
+			}
+			prev, exists := bySess[key]
+			isFull := strings.HasSuffix(strings.ToLower(fp), "transcript_full.jsonl")
+			if !exists {
+				order = append(order, key)
+			}
+			if !exists || isFull {
+				sc := 0
+				if convName != "" && strings.Contains(strings.ToLower(h.Title), strings.ToLower(convName)) {
+					sc += 10
+				}
+				if isFull {
+					sc += 1
+				}
+				bySess[key] = cand{fp: fp, title: h.Title, score: max(sc, prev.score)}
+			}
+		}
+		bestLines := []string(nil)
+		bestScore := -1
+		for _, k := range order {
+			c := bySess[k]
+			if seenPaths[c.fp] {
+				continue
+			}
+			seenPaths[c.fp] = true
+			lines := parseAgentTranscriptLines(ctx, c.fp)
+			if len(lines) == 0 {
+				continue
+			}
+			joined := strings.Join(lines, "\n")
+			anchorHits := 0
+			for _, sa := range screenAnchors {
+				if sa != "" && strings.Contains(joined, sa) {
+					anchorHits++
+				}
+			}
+			if len(screenAnchors) > 0 && anchorHits == 0 {
+				continue
+			}
+			totalScore := c.score + anchorHits*5
+			if totalScore > bestScore {
+				bestScore = totalScore
+				bestLines = lines
+			}
+		}
+		if len(bestLines) > 0 {
+			return formatOrcaScreen(bestLines)
+		}
+	}
+	return ""
+}
+
+func extractUserRequestBody(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "<USER_REQUEST>"); idx >= 0 {
+		s = s[idx+len("<USER_REQUEST>"):]
+		if end := strings.Index(s, "</USER_REQUEST>"); end >= 0 {
+			s = s[:end]
+		}
+	}
+	if idx := strings.Index(s, "<ADDITIONAL_METADATA>"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func sliceRunesPlain(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+// parseAgentTranscriptLines reads a local Antigravity, Claude Code, or Codex JSONL transcript and formats
+// user prompts, compact tool summaries, and assistant responses into clean native terminal lines.
+func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	// Cap scanning on gigantic multi-hundred-MB transcripts to the tail 8MB so backfill stays responsive & bounded.
+	const maxScanTailBytes = 8 * 1024 * 1024
+	const maxOutBytes = 1024 * 1024
+	var r io.Reader = f
+	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > maxScanTailBytes {
+		if _, sErr := f.Seek(-maxScanTailBytes, io.SeekEnd); sErr == nil {
+			// Reuse the same bufio.Reader after discarding the partial first line so no buffered bytes are lost.
+			br := bufio.NewReaderSize(f, 64*1024)
+			_, _ = br.ReadBytes('\n')
+			r = br
+		}
+	}
+
+	var out []string
+	outBytes := 0
+	readLinesBoundedWhile(r, 4*1024*1024, func(rawLine string) bool {
+		if (ctx != nil && ctx.Err() != nil) || outBytes >= maxOutBytes {
+			return false
+		}
+		line := bytes.TrimSpace([]byte(rawLine))
+		if len(line) == 0 {
+			return true
+		}
+		var ev map[string]any
+		if json.Unmarshal(line, &ev) != nil {
+			return true
+		}
+		prevLen := len(out)
+		defer func() {
+			for i := prevLen; i < len(out); i++ {
+				outBytes += len(out[i]) + 1
+			}
+		}()
+		evType, _ := ev["type"].(string)
+		switch evType {
+		case "USER_INPUT":
+			// Antigravity CLI user turn
+			content, _ := ev["content"].(string)
+			body := extractUserRequestBody(content)
+			if body == "" {
+				return true
+			}
+			if len(out) > 0 {
+				out = append(out, "")
+			}
+			for i, ln := range strings.Split(body, "\n") {
+				if i == 0 {
+					out = append(out, "> "+strings.TrimRight(ln, "\r"))
+				} else {
+					out = append(out, "  "+strings.TrimRight(ln, "\r"))
+				}
+			}
+		case "PLANNER_RESPONSE":
+			// Antigravity CLI assistant / tool turn
+			if tcs, ok := ev["tool_calls"].([]any); ok && len(tcs) > 0 {
+				names := make([]string, 0, 3)
+				seenT := map[string]bool{}
+				for _, tc := range tcs {
+					m, _ := tc.(map[string]any)
+					name, _ := m["name"].(string)
+					if name == "" {
+						if fn, ok := m["function"].(map[string]any); ok {
+							name, _ = fn["name"].(string)
+						}
+					}
+					if name != "" && !seenT[name] {
+						seenT[name] = true
+						names = append(names, name)
+					}
+				}
+				if len(names) > 3 {
+					names = append(names[:3], fmt.Sprintf("+%d", len(names)-3))
+				}
+				if len(names) > 0 {
+					out = append(out, fmt.Sprintf("● Called %d tool(s) (%s)", len(tcs), strings.Join(names, ", ")))
+				}
+			}
+			if respTxt, _ := ev["content"].(string); strings.TrimSpace(respTxt) != "" {
+				out = append(out, "")
+				for _, ln := range strings.Split(strings.TrimSpace(respTxt), "\n") {
+					out = append(out, strings.TrimRight(ln, "\r"))
+				}
+			}
+		case "user", "assistant":
+			// Claude Code JSONL turn
+			msg, _ := ev["message"].(map[string]any)
+			if msg == nil {
+				return true
+			}
+			role, _ := msg["role"].(string)
+			if role == "" {
+				role = evType
+			}
+			var texts []string
+			var tools []string
+			switch c := msg["content"].(type) {
+			case string:
+				if strings.TrimSpace(c) != "" {
+					texts = append(texts, strings.TrimSpace(c))
+				}
+			case []any:
+				for _, blk := range c {
+					bm, _ := blk.(map[string]any)
+					bt, _ := bm["type"].(string)
+					if bt == "text" {
+						if tx, _ := bm["text"].(string); strings.TrimSpace(tx) != "" {
+							texts = append(texts, strings.TrimSpace(tx))
+						}
+					} else if bt == "tool_use" {
+						if tn, _ := bm["name"].(string); tn != "" {
+							tools = append(tools, tn)
+						}
+					}
+				}
+			}
+			if role == "user" && len(texts) > 0 {
+				if len(out) > 0 {
+					out = append(out, "")
+				}
+				joined := strings.Join(texts, "\n")
+				for i, ln := range strings.Split(joined, "\n") {
+					if i == 0 {
+						out = append(out, "> "+strings.TrimRight(ln, "\r"))
+					} else {
+						out = append(out, "  "+strings.TrimRight(ln, "\r"))
+					}
+				}
+			} else if role == "assistant" {
+				if len(tools) > 0 {
+					out = append(out, fmt.Sprintf("● Called %d tool(s) (%s)", len(tools), strings.Join(tools, ", ")))
+				}
+				if len(texts) > 0 {
+					out = append(out, "")
+					for _, ln := range strings.Split(strings.Join(texts, "\n"), "\n") {
+						out = append(out, strings.TrimRight(ln, "\r"))
+					}
+				}
+			}
+		case "response_item":
+			// Codex rollout JSONL turn
+			pl, _ := ev["payload"].(map[string]any)
+			if pl == nil || pl["type"] != "message" {
+				return true
+			}
+			role, _ := pl["role"].(string)
+			items, _ := pl["content"].([]any)
+			var texts []string
+			for _, it := range items {
+				im, _ := it.(map[string]any)
+				if tx, _ := im["text"].(string); strings.TrimSpace(tx) != "" {
+					texts = append(texts, strings.TrimSpace(tx))
+				}
+			}
+			if len(texts) == 0 {
+				return true
+			}
+			if role == "user" {
+				if len(out) > 0 {
+					out = append(out, "")
+				}
+				for i, ln := range strings.Split(strings.Join(texts, "\n"), "\n") {
+					if i == 0 {
+						out = append(out, "> "+strings.TrimRight(ln, "\r"))
+					} else {
+						out = append(out, "  "+strings.TrimRight(ln, "\r"))
+					}
+				}
+			} else if role == "assistant" {
+				out = append(out, "")
+				for _, ln := range strings.Split(strings.Join(texts, "\n"), "\n") {
+					out = append(out, strings.TrimRight(ln, "\r"))
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// isOrcaFooterOrChrome reports whether a terminal line is transient TUI chrome (status bar, spinner footer,
+// hint/tip bar, horizontal divider) that should NOT pollute the milestone step log or sidebar subtitle.
+func isOrcaFooterOrChrome(s string) bool {
+	if s == "" {
+		return true
+	}
+	if strings.ContainsAny(s, "\ue0b0\ue0b2\ue0b4\ue0b6") {
+		return true
+	}
+	low := strings.ToLower(s)
+	for _, kw := range []string{
+		"press up to edit", "shift+tab", "esc to interrupt", "esc to cancel",
+		"剩余 │", "重置:", "subagent(s)", "tip:", "└ tip:", "working...", "working ·",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	// Subagent live spinner footer line: "| ● Agent(research: ...) · Gemini ..." or "> | ● Agent(...)"
+	if strings.Contains(s, "Agent(") && (strings.HasPrefix(s, "|") || strings.HasPrefix(s, "│") || strings.Contains(s, "| ● Agent(") || strings.Contains(s, "│ ● Agent(")) {
+		return true
+	}
+	nonRule := 0
+	for _, r := range s {
+		if r != '─' && r != '━' && r != '═' && r != '-' && r != '=' && r != '_' && r != ' ' && r != '\t' && r != '│' && r != '|' && r != '╭' && r != '╮' && r != '╰' && r != '╯' && r != '>' {
+			nonRule++
+			break
+		}
+	}
+	return nonRule == 0
+}
+
+// extractOrcaCurrentActivity picks the most meaningful single-line status for the sidebar row subtitle.
+func extractOrcaCurrentActivity(lines []string) string {
+	for i := len(lines) - 1; i >= 0; i-- {
+		s := strings.Join(strings.Fields(lines[i]), " ")
+		if isOrcaFooterOrChrome(s) {
+			continue
+		}
+		// Prefer active/completed semantic action lines
+		if strings.HasPrefix(s, "○ ") || strings.HasPrefix(s, "● ") || strings.HasPrefix(s, "✓ ") || strings.HasPrefix(s, "✔ ") {
+			return truncateLine(strings.TrimLeft(s, "○●✓✔ "), 96)
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		s := strings.Join(strings.Fields(lines[i]), " ")
+		if !isOrcaFooterOrChrome(s) {
+			return truncateLine(s, 96)
+		}
+	}
+	return ""
+}
+
+// extractOrcaMilestones extracts newly completed top-level action lines (e.g., "● Explored 4 files (...)",
+// "● Used ...", "✓ ...") from the rendered terminal screen so the Step Timeline stays clean and non-spammy.
+func extractOrcaMilestones(lines []string) []string {
+	var out []string
+	for _, ln := range lines {
+		trim := strings.TrimSpace(ln)
+		if trim == "" || isOrcaFooterOrChrome(trim) {
+			continue
+		}
+		if strings.HasPrefix(trim, "● ") || strings.HasPrefix(trim, "✓ ") || strings.HasPrefix(trim, "✔ ") {
+			s := strings.Join(strings.Fields(trim), " ")
+			// Skip transient subagent status lines even if border char was stripped
+			if strings.Contains(s, "Agent(") && (strings.Contains(s, "Working") || strings.Contains(s, "Reading file") || strings.Contains(s, "Messaging")) {
+				continue
+			}
+			out = append(out, truncateLine(s, 240))
+		}
+	}
+	return out
+}
+
 // cleanOrcaTerminalTail filters out TUI separator bars, Powerline statusline glyphs, and footer hints
 // so StarHelm's step stream & desktop sync preview show actual agent output rather than TUI chrome.
 func cleanOrcaTerminalTail(lines []string, maxLines int) string {
 	if len(lines) == 0 || maxLines <= 0 {
 		return ""
 	}
-	isNoise := func(s string) bool {
-		if s == "" {
-			return true
-		}
-		// Powerline status bar / prompt chrome glyphs
-		if strings.ContainsAny(s, "\ue0b0\ue0b2\ue0b4\ue0b6") {
-			return true
-		}
-		low := strings.ToLower(s)
-		if strings.Contains(low, "press up to edit") || strings.Contains(low, "shift+tab") || strings.Contains(low, "esc to interrupt") || strings.Contains(s, "剩余 │") || strings.Contains(s, "重置:") {
-			return true
-		}
-		// Pure horizontal rule / separator lines (─ ━ ═ - _ =)
-		nonRule := 0
-		for _, r := range s {
-			if r != '─' && r != '━' && r != '═' && r != '-' && r != '=' && r != '_' && r != ' ' && r != '\t' && r != '│' && r != '╭' && r != '╮' && r != '╰' && r != '╯' {
-				nonRule++
-				break
-			}
-		}
-		return nonRule == 0
-	}
 	var cleaned []string
 	for _, ln := range lines {
 		s := strings.Join(strings.Fields(ln), " ")
-		if isNoise(s) {
+		if isOrcaFooterOrChrome(s) {
 			continue
 		}
 		cleaned = append(cleaned, s)
@@ -2996,4 +4533,18 @@ func truncateLine(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "..."
+}
+
+// truncateMarkdown preserves full multi-line Markdown structure (headings, lists, tables, fenced code blocks)
+// while capping pathological payloads at max runes.
+func truncateMarkdown(s string, max int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n")
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return strings.TrimRight(string(r[:max]), " \t\n") + "\n\n…"
 }

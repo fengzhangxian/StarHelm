@@ -61,6 +61,8 @@ func FindDWSBinary(customPath string) string {
 			filepath.Join(home, ".local", "bin", "dws.EXE"),
 			filepath.Join(home, ".local", "bin", "dws.exe"),
 			filepath.Join(home, "bin", "dws.exe"),
+			filepath.Join(home, ".local", "bin", "dws"),
+			filepath.Join(home, "bin", "dws"),
 		}
 		for _, c := range candidates {
 			if _, err := os.Stat(c); err == nil {
@@ -142,7 +144,7 @@ func ProbeDWS(ctx context.Context, cfg domain.AppSettings) domain.DWSStatus {
 	defer cancel()
 
 	cmd := exec.CommandContext(pCtx, bin, "auth", "status", "-f", "json")
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	raw, err := cmd.CombinedOutput()
 	st := domain.DWSStatus{Path: bin}
 	if err != nil && len(raw) == 0 {
@@ -187,12 +189,12 @@ func SearchDingTalkGroups(ctx context.Context, cfg domain.AppSettings, query str
 	sCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(sCtx, bin, "chat", "+chat-search", "--query", q, "--limit", "15", "-f", "json")
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	raw, err := cmd.CombinedOutput()
 	if err != nil && len(raw) == 0 {
 		return nil, fmt.Errorf("搜索钉钉群聊失败: %w", err)
 	}
-	objs := decodeJSONObjects(string(extractJSONBlob(raw)), "items", "conversations", "groups", "data", "result")
+	objs := decodeJSONObjects(string(extractJSONBlob(raw)), "chats", "items", "conversations", "groups", "data", "result")
 	var out []DingTalkGroupCandidate
 	seen := map[string]bool{}
 	for _, m := range objs {
@@ -270,7 +272,7 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 	sCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(sCtx, st.Path, args...)
-	sysutil.HideCmdWindow(cmd)
+	sysutil.ConfigureCmdLifecycle(cmd)
 	raw, execErr := cmd.CombinedOutput()
 	rawText := strings.TrimSpace(string(raw))
 
@@ -468,7 +470,7 @@ func callLocalAgentPolish(ctx context.Context, stations []domain.StationProbe, p
 		defer cancel()
 		cmd := exec.CommandContext(cCtx, claudePath, "-p", "--output-format", "text", "--tools", "")
 		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.HideCmdWindow(cmd)
+		sysutil.ConfigureCmdLifecycle(cmd)
 		out, err := cmd.Output()
 		if err == nil && strings.TrimSpace(string(out)) != "" {
 			return string(out), "本机 Claude Code", nil
@@ -479,7 +481,7 @@ func callLocalAgentPolish(ctx context.Context, stations []domain.StationProbe, p
 		defer cancel()
 		cmd := exec.CommandContext(cCtx, codexPath, "exec", "--skip-git-repo-check", "-")
 		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.HideCmdWindow(cmd)
+		sysutil.ConfigureCmdLifecycle(cmd)
 		out, err := cmd.Output()
 		if err == nil && strings.TrimSpace(string(out)) != "" {
 			return string(out), "本机 Codex CLI", nil

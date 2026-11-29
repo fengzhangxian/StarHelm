@@ -128,4 +128,11 @@ func TestCheckAndChecksumParsing(t *testing.T) {
 	if b, err := os.ReadFile(outExe); err != nil || string(b) != "FAKE-PE-BINARY" {
 		t.Fatalf("unexpected extracted exe: %q err=%v", string(b), err)
 	}
+	// Security regression: checksum lookup MUST fail closed on HTTP 404 or missing entry
+	if _, err := u.fetchExpectedChecksum(context.Background(), srv.URL+"/dl/missing-checksums.txt", res.AssetName); err == nil {
+		t.Fatalf("expected error on 404 checksums.txt")
+	}
+	if _, err := u.fetchExpectedChecksum(context.Background(), res.ChecksumURL, "NonExistentAsset.zip"); err == nil {
+		t.Fatalf("expected error when asset is missing from checksums.txt")
+	}
 }

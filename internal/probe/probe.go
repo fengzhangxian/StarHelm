@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -480,24 +481,41 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 	var jobs []domain.DingTalkJobHealth
 	dt := domain.SourceStatus{ID: "dingtalk_t3", Name: "钉钉消息直收"}
 	if cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws" {
-		dwsBin := strings.TrimSpace(cfg.DWSPath)
-		if dwsBin == "" {
+		dwsName := "dws"
+		if runtime.GOOS == "windows" {
+			dwsName = "dws.exe"
+		}
+		dwsBin := ""
+		customPath := strings.TrimSpace(cfg.DWSPath)
+		if customPath != "" {
+			if st, sErr := os.Stat(customPath); sErr == nil && !st.IsDir() {
+				dwsBin = customPath
+			}
+		} else {
 			var cands []string
 			if exe, e := os.Executable(); e == nil && exe != "" {
 				dir := filepath.Dir(exe)
-				cands = append(cands, filepath.Join(dir, "tools", "dws.exe"), filepath.Join(dir, "dws.exe"))
+				cands = append(cands, filepath.Join(dir, "tools", dwsName), filepath.Join(dir, dwsName))
 			}
-			if local := os.Getenv("LOCALAPPDATA"); local != "" {
-				cands = append(cands, filepath.Join(local, "StarHelm", "bin", "dws.exe"))
+			if runtime.GOOS == "windows" {
+				if local := os.Getenv("LOCALAPPDATA"); local != "" {
+					cands = append(cands, filepath.Join(local, "StarHelm", "bin", "dws.exe"))
+				}
 			}
 			if p, err := exec.LookPath("dws"); err == nil && p != "" {
 				cands = append(cands, p)
 			}
 			if home, _ := os.UserHomeDir(); home != "" {
-				cands = append(cands, filepath.Join(home, ".local", "bin", "dws.exe"), filepath.Join(home, ".local", "bin", "dws.EXE"), filepath.Join(home, "bin", "dws.exe"))
+				if runtime.GOOS == "darwin" {
+					cands = append(cands, filepath.Join(home, "Library", "Application Support", "StarHelm", "bin", "dws"))
+				}
+				cands = append(cands, filepath.Join(home, ".local", "bin", dwsName), filepath.Join(home, "bin", dwsName))
+				if runtime.GOOS == "windows" {
+					cands = append(cands, filepath.Join(home, ".local", "bin", "dws.EXE"))
+				}
 			}
 			for _, c := range cands {
-				if _, sErr := os.Stat(c); sErr == nil {
+				if st, sErr := os.Stat(c); sErr == nil && !st.IsDir() {
 					dwsBin = c
 					break
 				}
@@ -505,7 +523,11 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 		}
 		if dwsBin == "" {
 			dt.Ready = false
-			dt.Reason = "未检测到 dws 组件（可在「设置 → 钉钉」一键下载安装）"
+			if customPath != "" {
+				dt.Reason = "配置的 dws 路径无效或文件不存在：" + customPath
+			} else {
+				dt.Reason = "未检测到 dws 组件（可在「设置 → 钉钉」一键下载安装）"
+			}
 		} else {
 			dt.Ready = true
 			dt.Endpoint = dwsBin

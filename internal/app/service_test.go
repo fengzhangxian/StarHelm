@@ -3,6 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"starhelm/internal/agents"
@@ -225,5 +228,91 @@ func TestServiceSecretMaskingCommentsAndLifecycle(t *testing.T) {
 	}
 	if _, err := svc.Call(ctx, "openFolder", mustMarshal(map[string]any{"path": ""})); err == nil {
 		t.Fatalf("expected error on empty folder path")
+	}
+
+	// 4. Local file & image resolution + previewLocalImage (relative workspace path, file:/// URI + #L suffix, and security guard)
+	repoDir := t.TempDir()
+	imgPath := filepath.Join(repoDir, "docs", "shot.png")
+	if err := os.MkdirAll(filepath.Dir(imgPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Minimal 1x1 PNG header bytes
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	if err := os.WriteFile(imgPath, pngBytes, 0o644); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+	cfgNow, _ := st.LoadSettings(ctx)
+	cfgNow.Repos = []domain.RepoEntry{{Name: "demo", Path: repoDir}}
+	_ = st.SaveSettings(ctx, cfgNow)
+
+	prevResAny, err := svc.Call(ctx, "previewLocalImage", mustMarshal(map[string]any{"path": "docs/shot.png"}))
+	if err != nil {
+		t.Fatalf("previewLocalImage relative path failed: %v", err)
+	}
+	prevMap := prevResAny.(map[string]any)
+	if !strings.HasPrefix(prevMap["dataUrl"].(string), "data:image/png;base64,") || prevMap["name"] != "shot.png" {
+		t.Fatalf("unexpected previewLocalImage response: %+v", prevMap)
+	}
+	if got, err := svc.resolveAllowedLocalFile(ctx, "file:///"+filepath.ToSlash(imgPath)+"#L12-L34", ""); err != nil || got != imgPath {
+		t.Fatalf("resolveAllowedLocalFile file:///+line failed: got=%q err=%v", got, err)
+	}
+	// Absolute paths anywhere on the local machine (e.g. D:\笔记\日志\...) are now allowed directly
+	outsideFile := filepath.Join(t.TempDir(), "report_preview.png")
+	_ = os.WriteFile(outsideFile, pngBytes, 0o644)
+	if _, err := svc.Call(ctx, "previewLocalImage", mustMarshal(map[string]any{"path": outsideFile})); err != nil {
+		t.Fatalf("expected absolute local image outside registered workspaces to be previewable, got err=%v", err)
+	}
+	// Non-existent absolute path must still fail cleanly
+	if _, err := svc.Call(ctx, "previewLocalImage", mustMarshal(map[string]any{"path": filepath.Join(t.TempDir(), "missing.png")})); err == nil {
+		t.Fatalf("expected error for non-existent absolute image path")
+	}
+	// Security regression: UNC network paths must be rejected (prevents SMB Net-NTLMv2 leaks)
+	if _, err := svc.Call(ctx, "openLocalFile", mustMarshal(map[string]any{"path": `\\attacker.invalid\share\secret.txt`})); err == nil {
+		t.Fatalf("expected UNC path to be rejected in openLocalFile")
+	}
+	if _, err := svc.Call(ctx, "openFolder", mustMarshal(map[string]any{"path": `\\attacker.invalid\share`})); err == nil {
+		t.Fatalf("expected UNC path to be rejected in openFolder")
+	}
+	// Security regression: opaque http: URI without host must be rejected
+	if _, err := svc.Call(ctx, "openExternalURL", mustMarshal(map[string]any{"url": "http:calc.exe"})); err == nil {
+		t.Fatalf("expected opaque http: URL without host to be rejected")
+	}
+
+	// 5. Bare filename & duplicated repo-prefix resolution inside workspace + listLocalSkills discovery
+	nestedJava := filepath.Join(repoDir, "src", "main", "java", "DesignTagGenerator.java")
+	_ = os.MkdirAll(filepath.Dir(nestedJava), 0o755)
+	_ = os.WriteFile(nestedJava, []byte("class DesignTagGenerator {}"), 0o644)
+	if got, err := svc.resolveAllowedLocalFile(ctx, "DesignTagGenerator.java:66", ""); err != nil || got != nestedJava {
+		t.Fatalf("expected bare filename lookup to resolve nested java file, got=%q err=%v", got, err)
+	}
+	skillFile := filepath.Join(repoDir, ".claude", "skills", "weekly-report", "SKILL.md")
+	_ = os.MkdirAll(filepath.Dir(skillFile), 0o755)
+	_ = os.WriteFile(skillFile, []byte("---\nname: weekly-report\ndescription: 根据本周 git 提交生成周报\n---\n"), 0o644)
+	skAny, err := svc.Call(ctx, "listLocalSkills", nil)
+	if err != nil {
+		t.Fatalf("listLocalSkills failed: %v", err)
+	}
+	skList := skAny.(map[string]any)["skills"].([]localSkillEntry)
+	foundWR := false
+	for _, sk := range skList {
+		if sk.Cmd == "/weekly-report" {
+			foundWR = true
+			break
+		}
+	}
+	if !foundWR {
+		t.Fatalf("expected listLocalSkills to discover /weekly-report, got %+v", skList)
+	}
+
+	// 6. Cross-platform executable/installer extension blocklist covers Windows + macOS + Linux
+	for _, ext := range []string{".exe", ".bat", ".ps1", ".command", ".tool", ".app", ".pkg", ".dmg", ".scpt", ".webloc", ".desktop", ".appimage"} {
+		if !isBlockedExecutableExt(ext) {
+			t.Fatalf("expected %s to be blocked by isBlockedExecutableExt", ext)
+		}
+	}
+	for _, ext := range []string{".png", ".pdf", ".md", ".txt", ".json", ".log"} {
+		if isBlockedExecutableExt(ext) {
+			t.Fatalf("expected %s NOT to be blocked by isBlockedExecutableExt", ext)
+		}
 	}
 }
