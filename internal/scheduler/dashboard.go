@@ -87,13 +87,60 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 		GeneratedAt: nowLocal.Format("2006-01-02 15:04:05"),
 	}
 
+	weekStart := todayStart.AddDate(0, 0, -6)
+
 	type doneRec struct {
 		item domain.DashboardTaskItem
 		ts   time.Time
 	}
+	type focusRec struct {
+		item  domain.DashboardFocusItem
+		score int
+		ts    time.Time
+	}
 	var todayDoneRecs []doneRec
 	var recentDoneRecs []doneRec
+	var weeklyDoneRecs []doneRec
+	var weeklyActiveRecs []doneRec
+	var focusRecs []focusRec
 	var rangeTimedCount int
+	var inboxWaitTotalSec int64
+	var inboxWaitCount int
+
+	projMap := map[string]*domain.DashboardGroupStat{}
+	reqMap := map[string]*domain.DashboardGroupStat{}
+	bumpGroup := func(m map[string]*domain.DashboardGroupStat, key string, isOpen, isDone bool, sec int) {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			return
+		}
+		g, ok := m[key]
+		if !ok {
+			g = &domain.DashboardGroupStat{Name: key}
+			m[key] = g
+		}
+		g.Total++
+		if isOpen {
+			g.Open++
+		}
+		if isDone {
+			g.Completed++
+		}
+		g.ElapsedSec += sec
+	}
+
+	taskProjectLabel := func(t domain.Task) string {
+		if s := strings.TrimSpace(t.SourceChannel); s != "" {
+			return s
+		}
+		if s := strings.TrimSpace(t.RepoLabel); s != "" {
+			return s
+		}
+		if s := strings.TrimSpace(t.SourceLabel); s != "" {
+			return s
+		}
+		return "本地任务"
+	}
 
 	for _, t := range tasks {
 		// Skip archived child rows that belong to a merged batch mission so we don't double-count.
@@ -134,6 +181,10 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 		switch t.Status {
 		case domain.StatusInbox:
 			stats.InboxCount++
+			if !createdAt.IsZero() && now.After(createdAt) {
+				inboxWaitTotalSec += int64(now.Sub(createdAt).Seconds())
+				inboxWaitCount++
+			}
 		case domain.StatusRunning:
 			stats.RunningCount++
 		case domain.StatusQueued:
@@ -142,17 +193,88 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 			stats.NeedsMeCount++
 		case domain.StatusReview:
 			stats.ReviewCount++
+		case domain.StatusFailed:
+			stats.FailedCount++
 		}
 
-		// Overdue detection for unfinished tasks with a due date
-		if !isDone && t.Status != domain.StatusCancelled && t.Status != domain.StatusArchived {
-			if isTaskDueOverdue(t.DueAt, nowLocal, todayStart, loc) {
+		// Pending remote writeback count: excludes local tasks and pure native-dws DingTalk tasks;
+		// for StatusDone only counts explicitly pending/failed writebacks (not intentional writeback=false/WritebackNone).
+		hasRemoteOrigin := t.Source != domain.SourceLocal && !(t.Source == domain.SourceDingTalkDida && strings.TrimSpace(t.SourceProjectID) == "")
+		if hasRemoteOrigin {
+			if (t.Status == domain.StatusReview && t.WritebackStatus != domain.WritebackSucceeded) ||
+				(t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed)) {
+				stats.PendingWritebackCount++
+			}
+		}
+
+		isOpen := !isDone && t.Status != domain.StatusCancelled && t.Status != domain.StatusArchived
+		isOverdue := false
+		isDueToday := false
+		if isOpen {
+			isOverdue = isTaskDueOverdue(t.DueAt, nowLocal, todayStart, loc)
+			if isOverdue {
 				stats.OverdueCount++
+			} else {
+				isDueToday = isTaskDueToday(t.DueAt, nowLocal, todayStart, todayEnd, loc)
+			}
+		}
+
+		projName := taskProjectLabel(t)
+
+		// Action Focus candidates (needs_me / review / overdue / due today / high-priority or pinned inbox)
+		if isOpen {
+			var cat, reason string
+			score := 0
+			switch {
+			case t.Status == domain.StatusNeedsMe || t.Status == domain.StatusPaused:
+				cat, reason, score = "attention", "卡点待确认", 100
+			case t.Status == domain.StatusReview:
+				cat, reason, score = "attention", "待验收", 92
+			case t.Status == domain.StatusFailed:
+				cat, reason, score = "attention", "执行异常", 88
+			case isOverdue:
+				cat, reason, score = "due", "已逾期", 82
+			case isDueToday:
+				cat, reason, score = "due", "今日到期", 74
+			case t.Status == domain.StatusInbox && (t.Priority >= 5 || t.Pinned):
+				cat = "high_inbox"
+				if t.Pinned {
+					reason, score = "置顶待派发", 66
+				} else {
+					reason, score = "高优待派发", 62
+				}
+			}
+			if score > 0 {
+				if t.Priority >= 5 {
+					score += 4
+				}
+				if t.Pinned {
+					score += 3
+				}
+				focusRecs = append(focusRecs, focusRec{
+					score: score,
+					ts:    t.UpdatedAt,
+					item: domain.DashboardFocusItem{
+						ID:          t.ID,
+						Title:       t.Title,
+						Status:      string(t.Status),
+						Category:    cat,
+						Reason:      reason,
+						SourceLabel: t.SourceLabel,
+						Project:     projName,
+						Requester:   strings.TrimSpace(t.SourceRequester),
+						StationName: t.StationName,
+						Due:         strings.TrimSpace(t.DueAt),
+						Priority:    t.Priority,
+						CanQuickRun: t.Status == domain.StatusInbox,
+					},
+				})
 			}
 		}
 
 		// Daily inflow bucket
-		if !createdLocal.Before(rangeStart) && createdLocal.Before(todayEnd) {
+		inRangeCreated := !createdLocal.Before(rangeStart) && createdLocal.Before(todayEnd)
+		if inRangeCreated {
 			if idx, ok := dayIdx[createdLocal.Format("2006-01-02")]; ok {
 				daily[idx].Created++
 				stats.RangeCreated++
@@ -160,6 +282,7 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 		}
 
 		// Completion counters & daily completion/time buckets
+		inRangeDone := false
 		if isDone {
 			stats.AllCompleted++
 			if !completedLocal.Before(todayStart) && completedLocal.Before(todayEnd) {
@@ -172,6 +295,7 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 						Title:       t.Title,
 						Status:      string(t.Status),
 						SourceLabel: t.SourceLabel,
+						Project:     projName,
 						StationName: t.StationName,
 						ElapsedSec:  sec,
 						Summary:     firstSentence(t.Summary),
@@ -181,7 +305,24 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 			} else if !completedLocal.Before(yesterdayStart) && completedLocal.Before(todayStart) {
 				stats.YesterdayCompleted++
 			}
+			if !completedLocal.Before(weekStart) && completedLocal.Before(todayEnd) {
+				weeklyDoneRecs = append(weeklyDoneRecs, doneRec{
+					ts: completedLocal,
+					item: domain.DashboardTaskItem{
+						ID:          t.ID,
+						Title:       t.Title,
+						Status:      string(t.Status),
+						SourceLabel: t.SourceLabel,
+						Project:     projName,
+						StationName: t.StationName,
+						ElapsedSec:  sec,
+						Summary:     firstSentence(t.Summary),
+						CompletedAt: completedLocal.Format("01-02"),
+					},
+				})
+			}
 			if !completedLocal.Before(rangeStart) && completedLocal.Before(todayEnd) {
+				inRangeDone = true
 				stats.RangeCompleted++
 				stats.RangeElapsedSec += sec
 				if sec > 0 {
@@ -198,6 +339,7 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 						Title:       t.Title,
 						Status:      string(t.Status),
 						SourceLabel: t.SourceLabel,
+						Project:     projName,
 						StationName: t.StationName,
 						ElapsedSec:  sec,
 						Summary:     firstSentence(t.Summary),
@@ -205,21 +347,44 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 					},
 				})
 			}
-		} else if sec > 0 && (t.Status == domain.StatusRunning || t.Status == domain.StatusQueued || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusPaused || t.Status == domain.StatusReview) {
-			// Include active / review tasks' elapsed time on their active date so live work shows up immediately.
-			refLocal := t.UpdatedAt.In(loc)
-			if t.Status == domain.StatusRunning {
-				refLocal = nowLocal
-			}
-			if !refLocal.Before(todayStart) && refLocal.Before(todayEnd) {
-				stats.TodayElapsedSec += sec
-			}
-			if !refLocal.Before(rangeStart) && refLocal.Before(todayEnd) {
-				stats.RangeElapsedSec += sec
-				rangeTimedCount++
-				if idx, ok := dayIdx[refLocal.Format("2006-01-02")]; ok {
-					daily[idx].ElapsedSec += sec
+		} else if t.Status == domain.StatusRunning || t.Status == domain.StatusQueued || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusPaused || t.Status == domain.StatusReview {
+			weeklyActiveRecs = append(weeklyActiveRecs, doneRec{
+				ts: t.UpdatedAt,
+				item: domain.DashboardTaskItem{
+					ID:          t.ID,
+					Title:       t.Title,
+					Status:      string(t.Status),
+					SourceLabel: t.SourceLabel,
+					Project:     projName,
+					StationName: t.StationName,
+					ElapsedSec:  sec,
+					Summary:     firstSentence(t.Summary),
+				},
+			})
+			if sec > 0 {
+				// Include active / review tasks' elapsed time on their active date so live work shows up immediately.
+				refLocal := t.UpdatedAt.In(loc)
+				if t.Status == domain.StatusRunning {
+					refLocal = nowLocal
 				}
+				if !refLocal.Before(todayStart) && refLocal.Before(todayEnd) {
+					stats.TodayElapsedSec += sec
+				}
+				if !refLocal.Before(rangeStart) && refLocal.Before(todayEnd) {
+					stats.RangeElapsedSec += sec
+					rangeTimedCount++
+					if idx, ok := dayIdx[refLocal.Format("2006-01-02")]; ok {
+						daily[idx].ElapsedSec += sec
+					}
+				}
+			}
+		}
+
+		// Project & Requester load ranking (open tasks OR created/completed within range)
+		if isOpen || inRangeCreated || inRangeDone {
+			bumpGroup(projMap, projName, isOpen, isDone, sec)
+			if req := strings.TrimSpace(t.SourceRequester); req != "" {
+				bumpGroup(reqMap, req, isOpen, isDone, sec)
 			}
 		}
 
@@ -261,6 +426,10 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 	if rangeTimedCount > 0 {
 		stats.AvgElapsedSec = stats.RangeElapsedSec / rangeTimedCount
 	}
+	if inboxWaitCount > 0 {
+		stats.AvgInboxWaitSec = int(inboxWaitTotalSec / int64(inboxWaitCount))
+	}
+	stats.NetCleared = stats.RangeCompleted - stats.RangeCreated
 	stats.Daily = daily
 
 	for _, so := range srcOrder {
@@ -313,8 +482,89 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 		}
 		stats.RecentDone = append(stats.RecentDone, r.item)
 	}
+	sort.Slice(weeklyDoneRecs, func(i, j int) bool { return weeklyDoneRecs[i].ts.After(weeklyDoneRecs[j].ts) })
+	for i, r := range weeklyDoneRecs {
+		if i >= 40 {
+			break
+		}
+		stats.WeeklyDone = append(stats.WeeklyDone, r.item)
+	}
+	sort.Slice(weeklyActiveRecs, func(i, j int) bool { return weeklyActiveRecs[i].ts.After(weeklyActiveRecs[j].ts) })
+	for i, r := range weeklyActiveRecs {
+		if i >= 20 {
+			break
+		}
+		stats.WeeklyActive = append(stats.WeeklyActive, r.item)
+	}
+
+	sort.Slice(focusRecs, func(i, j int) bool {
+		if focusRecs[i].score != focusRecs[j].score {
+			return focusRecs[i].score > focusRecs[j].score
+		}
+		return focusRecs[i].ts.After(focusRecs[j].ts)
+	})
+	for i, r := range focusRecs {
+		if i >= 8 {
+			break
+		}
+		stats.FocusItems = append(stats.FocusItems, r.item)
+	}
+
+	sortGroupMap := func(m map[string]*domain.DashboardGroupStat, limit int) []domain.DashboardGroupStat {
+		out := make([]domain.DashboardGroupStat, 0, len(m))
+		for _, g := range m {
+			out = append(out, *g)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Open != out[j].Open {
+				return out[i].Open > out[j].Open
+			}
+			if out[i].Total != out[j].Total {
+				return out[i].Total > out[j].Total
+			}
+			if out[i].ElapsedSec != out[j].ElapsedSec {
+				return out[i].ElapsedSec > out[j].ElapsedSec
+			}
+			return out[i].Name < out[j].Name
+		})
+		if len(out) > limit {
+			out = out[:limit]
+		}
+		return out
+	}
+	stats.ByProject = sortGroupMap(projMap, 6)
+	stats.ByRequester = sortGroupMap(reqMap, 6)
 
 	return stats, nil
+}
+
+func isTaskDueToday(raw string, nowLocal, todayStart, todayEnd time.Time, loc *time.Location) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "今日") || strings.HasPrefix(s, "今天") {
+		return true
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006/01/02 15:04",
+		"2006-01-02",
+		"2006/01/02",
+		time.RFC3339,
+	} {
+		if tm, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return !tm.Before(todayStart) && tm.Before(todayEnd)
+		}
+	}
+	for _, layout := range []string{"01-02 15:04", "01-02"} {
+		if tm, err := time.ParseInLocation(layout, s, loc); err == nil {
+			due := time.Date(nowLocal.Year(), tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), 0, 0, loc)
+			return !due.Before(todayStart) && due.Before(todayEnd)
+		}
+	}
+	return false
 }
 
 func isTaskDueOverdue(raw string, nowLocal, todayStart time.Time, loc *time.Location) bool {

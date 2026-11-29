@@ -10,7 +10,7 @@ import (
 
 // Build-time metadata injected via -ldflags "-X starhelm/internal/buildinfo.<Var>=..."
 var (
-	Version    = "0.1.3"
+	Version    = "0.1.4"
 	Commit     = "dev"
 	BuildDate  = ""
 	GitHubRepo = "fengzhangxian/StarHelm"

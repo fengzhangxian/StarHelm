@@ -156,6 +156,7 @@ func (s *Scheduler) Bootstrap(ctx context.Context) error {
 	s.RefreshProbes(ctx)
 	s.backfillTaskProvenance(ctx)
 	s.RecoverOnStartup(ctx)
+	s.AutoArchiveStaleHistory(ctx, time.Now())
 	s.retentionDue.Store(int32(s.workspace.CountExpiredWorkspaces(ctx, cfg.RetentionDays)))
 	s.refreshTrayBadge(ctx)
 	return nil
@@ -205,7 +206,7 @@ func (s *Scheduler) backfillTaskProvenance(ctx context.Context) {
 // RefreshProbes runs live hot re-detection of all 4 agent stations, sources & T3 DingTalk health (§4.1 / J1-J2).
 func (s *Scheduler) RefreshProbes(ctx context.Context) ([]domain.StationProbe, []domain.SourceStatus, []domain.DingTalkJobHealth) {
 	cfg, _ := s.store.LoadSettings(ctx)
-	stations := s.prober.ProbeStations(ctx, cfg.StationOverrides)
+	stations := s.prober.ApplyCachedUpdates(s.prober.ProbeStations(ctx, cfg.StationOverrides))
 	srcs, jobs := s.prober.ProbeSources(ctx, cfg)
 	_ = sources.ProbeDWS(ctx, cfg)
 
@@ -217,6 +218,75 @@ func (s *Scheduler) RefreshProbes(ctx context.Context) ([]domain.StationProbe, [
 
 	s.emit("state:changed", nil)
 	return stations, srcs, jobs
+}
+
+// CheckStationUpdates checks latest upstream versions for all 4 agent stations and updates cached probe metadata.
+func (s *Scheduler) CheckStationUpdates(ctx context.Context, force bool) []domain.StationProbe {
+	s.mu.Lock()
+	cur := append([]domain.StationProbe(nil), s.stations...)
+	s.mu.Unlock()
+	if len(cur) == 0 {
+		cfg, _ := s.store.LoadSettings(ctx)
+		cur = s.prober.ProbeStations(ctx, cfg.StationOverrides)
+	}
+	updated := s.prober.CheckStationUpdates(ctx, cur, force)
+	updByID := make(map[domain.StationID]domain.StationProbe, len(updated))
+	for _, st := range updated {
+		updByID[st.ID] = st
+	}
+	s.mu.Lock()
+	if len(s.stations) == 0 {
+		s.stations = updated
+	} else {
+		// Merge only upstream version/install-capability fields into the live station slice so a concurrent
+		// RefreshProbes result (fresh Ready/EffectivePath/Version/AvailableModels) is never clobbered.
+		merged := make([]domain.StationProbe, len(s.stations))
+		for i, live := range s.stations {
+			if u, ok := updByID[live.ID]; ok {
+				live.UpdateChecked = u.UpdateChecked
+				live.LatestVersion = u.LatestVersion
+				live.HasUpdate = live.Ready && u.HasUpdate && live.Version == u.Version
+				live.DownloadURL = u.DownloadURL
+				live.CanAutoInstall = u.CanAutoInstall
+				live.CanAutoUpdate = u.CanAutoUpdate
+			}
+			merged[i] = live
+		}
+		s.stations = merged
+	}
+	result := append([]domain.StationProbe(nil), s.stations...)
+	s.mu.Unlock()
+	s.emit("state:changed", nil)
+	return result
+}
+
+// InstallOrUpdateStation installs or updates a specific agent station and refreshes local probes if completed in-place.
+func (s *Scheduler) InstallOrUpdateStation(ctx context.Context, stationID domain.StationID, mode string) (probe.StationActionResult, error) {
+	s.mu.Lock()
+	var target domain.StationProbe
+	found := false
+	for _, st := range s.stations {
+		if st.ID == stationID {
+			target = st
+			found = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if !found {
+		target = domain.StationProbe{ID: stationID}
+	}
+	res, err := s.prober.InstallOrUpdateStation(ctx, target, mode)
+	if err != nil {
+		return res, err
+	}
+	if res.NeedReprobe {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer rCancel()
+		s.RefreshProbes(rCtx)
+		s.CheckStationUpdates(rCtx, true)
+	}
+	return res, nil
 }
 
 // SyncSources triggers immediate synchronization across Dida365 & Yunxiao without blocking UI or overlapping runs (§4.2).
@@ -615,17 +685,22 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				case "inbox", "undone", "待派发", "未完成":
 					cur.Status = domain.StatusInbox
 				}
-			} else if stKey == "completed" || cur.SourceStatus == "已完成" {
-				cur.Status = domain.StatusDone
-			} else if stKey == "abandoned" || cur.SourceStatus == "已放弃" {
+			} else if isCancelledSourceStatus(stKey, cur.SourceStatus) {
 				cur.Status = domain.StatusCancelled
-			} else if (stKey == "undone" || cur.SourceStatus == "未完成") && (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) {
+			} else if isDoneSourceStatus(stKey, cur.SourceStatus) {
+				cur.Status = domain.StatusDone
+			} else if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled {
 				cur.Status = domain.StatusInbox
 			}
 			if cur.Status == domain.StatusDone && prevStatus != domain.StatusDone {
 				doneAt := time.Now().UTC()
 				freezeElapsed(cur, doneAt)
 				cur.CompletedAt = &doneAt
+				cur.Pinned = false
+			} else if cur.Status == domain.StatusCancelled && prevStatus != domain.StatusCancelled {
+				freezeElapsed(cur, time.Now().UTC())
+				cur.CompletedAt = nil
+				cur.Pinned = false
 			} else if cur.Status != domain.StatusDone && cur.Status != domain.StatusArchived && cur.CompletedAt != nil {
 				cur.CompletedAt = nil
 			}
@@ -658,7 +733,11 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		return nil, errors.New("任务不存在")
 	}
 	if !updated.Status.OccupiesSlot() {
-		s.abortActiveSession(ctx, updated.ID)
+		if updated.StationID == domain.StationOrca || updated.StationID == domain.StationT3Code {
+			s.detachActiveSession(ctx, updated.ID)
+		} else {
+			s.abortActiveSession(ctx, updated.ID)
+		}
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
 	if wbErr := s.syncer.UpdateRemoteTask(ctx, cfg, *updated); wbErr != nil {
@@ -1098,32 +1177,124 @@ func (s *Scheduler) DeleteTaskComment(ctx context.Context, taskID, commentID str
 	return remoteSynced, notice, nil
 }
 
+func isCancelledSourceStatus(stKey, name string) bool {
+	s := strings.TrimSpace(name)
+	switch stKey {
+	case "abandoned", "cancelled", "canceled", "rejected":
+		return true
+	}
+	for _, kw := range []string{"已放弃", "已取消", "已拒绝", "暂不修复", "无需修复", "不予解决", "重复缺陷", "无法重现"} {
+		if s == kw {
+			return true
+		}
+	}
+	return false
+}
+
+func isDoneSourceStatus(stKey, name string) bool {
+	s := strings.TrimSpace(name)
+	switch stKey {
+	case "completed", "done", "closed", "resolved", "fixed":
+		return true
+	}
+	for _, kw := range []string{"已修复", "待验证", "已解决", "开发完成", "已完成", "已关闭", "已验收", "已发布", "已上线"} {
+		if s == kw {
+			return true
+		}
+	}
+	return false
+}
+
 // CloseTask marks a task done/closed directly inside StarHelm and optionally closes it on Dida365/Yunxiao.
 func (s *Scheduler) CloseTask(ctx context.Context, taskID, note string, syncRemote bool) error {
+	return s.CloseTaskWithStatus(ctx, taskID, note, syncRemote, "", "")
+}
+
+// CloseTaskWithStatus completes or transitions a task locally and optionally syncs the chosen target status to Dida365/Yunxiao.
+func (s *Scheduler) CloseTaskWithStatus(ctx context.Context, taskID, note string, syncRemote bool, targetStatusID, targetStatusName string) error {
+	return s.closeTaskWithStatus(ctx, taskID, note, syncRemote, targetStatusID, targetStatusName, false)
+}
+
+// CloseTasksBatchWithStatus transitions multiple tasks in one batch, emitting sound/tray/UI refresh once at the end.
+func (s *Scheduler) CloseTasksBatchWithStatus(ctx context.Context, taskIDs []string, note string, syncRemote bool, targetStatusID, targetStatusName string) (int, []string) {
+	succeeded := 0
+	var errs []string
+	for _, tid := range taskIDs {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			continue
+		}
+		tCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		err := s.closeTaskWithStatus(tCtx, tid, note, syncRemote, targetStatusID, targetStatusName, true)
+		cancel()
+		if err != nil {
+			errs = append(errs, err.Error())
+		} else {
+			succeeded++
+		}
+	}
+	if succeeded > 0 {
+		s.playSoundForEvent(ctx, "completed")
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	return succeeded, errs
+}
+
+func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string, syncRemote bool, targetStatusID, targetStatusName string, quiet bool) error {
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
 		return errors.New("任务不存在")
 	}
 	note = strings.TrimSpace(note)
-	if syncRemote && t.Source != domain.SourceLocal && t.ExternalID != "" {
+	resID := strings.TrimSpace(targetStatusID)
+	resName := strings.TrimSpace(targetStatusName)
+
+	// Pure native-dws DingTalk tasks have no Dida365 project; skip remote Dida close cleanly instead of failing.
+	canSyncRemote := syncRemote && t.Source != domain.SourceLocal && t.ExternalID != "" &&
+		!(t.Source == domain.SourceDingTalkDida && strings.TrimSpace(t.SourceProjectID) == "")
+	if canSyncRemote {
 		cfg, _ := s.store.LoadSettings(ctx)
-		if err := s.syncer.CloseRemoteTask(ctx, cfg, *t, note); err != nil {
-			return err
+		rID, rName, cErr := s.syncer.CloseRemoteTask(ctx, cfg, *t, note, resID, resName)
+		if cErr != nil {
+			return cErr
+		}
+		if rID != "" {
+			resID = rID
+		}
+		if rName != "" {
+			resName = rName
 		}
 	}
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		nowDone := time.Now().UTC()
 		freezeElapsed(cur, nowDone)
-		cur.Status = domain.StatusDone
-		cur.Phase = "已手动关闭"
-		if cur.CompletedAt == nil {
+		stKey := strings.ToLower(strings.TrimSpace(resID))
+		if isCancelledSourceStatus(stKey, resName) {
+			cur.Status = domain.StatusCancelled
+		} else {
+			cur.Status = domain.StatusDone
+		}
+		if resName != "" {
+			cur.Phase = "已流转：" + resName
+		} else {
+			cur.Phase = "已手动完成"
+		}
+		if cur.Status == domain.StatusDone && cur.CompletedAt == nil {
 			cur.CompletedAt = &nowDone
 		}
-		if cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida {
+		if resID != "" {
+			cur.SourceStatusID = resID
+		}
+		if resName != "" {
+			cur.SourceStatus = resName
+		} else if cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida {
 			cur.SourceStatusID = "completed"
 			cur.SourceStatus = "已完成"
 		} else if cur.Source == domain.SourceYunxiao {
-			cur.SourceStatus = "已关闭"
+			if cur.SourceStatus == "" {
+				cur.SourceStatus = "已修复"
+			}
 		} else {
 			cur.SourceStatusID = "done"
 			cur.SourceStatus = "已完成"
@@ -1141,9 +1312,10 @@ func (s *Scheduler) CloseTask(ctx context.Context, taskID, note string, syncRemo
 			}}, cur.Comments...)
 			cur.WritebackDraft = note
 		}
-		if syncRemote && cur.Source != domain.SourceLocal {
+		if canSyncRemote {
 			cur.WritebackStatus = domain.WritebackSucceeded
 		}
+		cur.Pinned = false
 		return true, nil
 	})
 	if err != nil {
@@ -1160,9 +1332,11 @@ func (s *Scheduler) CloseTask(ctx context.Context, taskID, note string, syncRemo
 	} else {
 		s.abortActiveSession(ctx, taskID)
 	}
-	s.playSoundForEvent(ctx, "completed")
-	s.refreshTrayBadge(ctx)
-	s.emit("state:changed", nil)
+	if !quiet {
+		s.playSoundForEvent(ctx, "completed")
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
 	return nil
 }
 
@@ -1909,6 +2083,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 	lastDtFallback := time.Now()
 	lastCadenceCheck := time.Now()
 	lastRetCheck := time.Now()
+	lastAutoArchiveCheck := time.Now()
 	didaSec := 60
 	yxSec := 300
 	dtFallbackMin := 15
@@ -1954,6 +2129,10 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 					}
 				}
 				s.mu.Unlock()
+			}
+			if now.Sub(lastAutoArchiveCheck) >= 10*time.Minute {
+				lastAutoArchiveCheck = now
+				s.AutoArchiveStaleHistory(ctx, now)
 			}
 			if didaSec > 0 && now.Sub(lastDidaSync) >= time.Duration(didaSec)*time.Second {
 				lastDidaSync = now
@@ -2232,6 +2411,13 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 	}
 	if strings.TrimSpace(req.Sandbox) == "" {
 		req.Sandbox = strings.TrimSpace(ov.DefaultSandbox)
+	}
+	if req.IsCodeTask && strings.TrimSpace(req.RepoPath) == "" {
+		if dw := strings.TrimSpace(cfg.DefaultWorkspace); dw != "" && dw != "__noncode__" {
+			if info, stErr := os.Stat(dw); stErr == nil && info.IsDir() {
+				req.RepoPath = dw
+			}
+		}
 	}
 	if req.IsCodeTask {
 		rp := strings.TrimSpace(req.RepoPath)
@@ -3693,6 +3879,11 @@ func (s *Scheduler) deliverAttachment(ctx context.Context, t *domain.Task, att d
 // ReviewAccept accepts a review task, optionally performing idempotent writeback to Dida365 / Yunxiao
 // (including every non-local subtask in a merged batch mission!) (§4.7 / F3-F4).
 func (s *Scheduler) ReviewAccept(ctx context.Context, taskID string, writeback bool, editedNote string) (string, error) {
+	return s.ReviewAcceptWithStatus(ctx, taskID, writeback, editedNote, "", "")
+}
+
+// ReviewAcceptWithStatus accepts a review task and optionally writes back with a chosen Yunxiao target workflow status.
+func (s *Scheduler) ReviewAcceptWithStatus(ctx context.Context, taskID string, writeback bool, editedNote, targetStatusID, targetStatusName string) (string, error) {
 	s.writebackMu.Lock()
 	defer s.writebackMu.Unlock()
 
@@ -3710,6 +3901,7 @@ func (s *Scheduler) ReviewAccept(ctx context.Context, taskID string, writeback b
 		}
 		cur.Status = domain.StatusDone
 		cur.Phase = "已完成"
+		cur.Pinned = false
 		if cur.CompletedAt == nil {
 			nowDone := time.Now().UTC()
 			cur.CompletedAt = &nowDone
@@ -3752,11 +3944,15 @@ func (s *Scheduler) ReviewAccept(ctx context.Context, taskID string, writeback b
 			if sErr != nil || sub == nil || sub.Source == domain.SourceLocal {
 				continue
 			}
+			if sub.Source == domain.SourceDingTalkDida && strings.TrimSpace(sub.SourceProjectID) == "" {
+				doneIdx[i] = true
+				continue
+			}
 			wroteAny = true
 			if sub.WritebackKey == "" {
 				sub.WritebackKey = fmt.Sprintf("%s:%s:%s", sub.Source, sub.ExternalID, sub.ID)
 			}
-			hint, wbErr := s.syncer.Writeback(ctx, cfg, *sub, t.WritebackDraft)
+			resID, resName, hint, wbErr := s.syncer.WritebackWithStatus(ctx, cfg, *sub, t.WritebackDraft, targetStatusID, targetStatusName)
 			if wbErr != nil {
 				_, _ = s.store.UpdateTask(ctx, sub.ID, func(cur *domain.Task) (bool, error) {
 					cur.WritebackKey = sub.WritebackKey
@@ -3770,6 +3966,12 @@ func (s *Scheduler) ReviewAccept(ctx context.Context, taskID string, writeback b
 					cur.WritebackKey = sub.WritebackKey
 					cur.WritebackStatus = domain.WritebackSucceeded
 					cur.WritebackError = ""
+					if resID != "" {
+						cur.SourceStatusID = resID
+					}
+					if resName != "" {
+						cur.SourceStatus = resName
+					}
 					return true, nil
 				})
 				doneIdx[i] = true
@@ -3819,6 +4021,18 @@ func (s *Scheduler) ReviewAccept(ctx context.Context, taskID string, writeback b
 		return "", nil
 	}
 
+	if t.Source == domain.SourceDingTalkDida && strings.TrimSpace(t.SourceProjectID) == "" {
+		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			cur.WritebackStatus = domain.WritebackNone
+			cur.WritebackError = ""
+			return true, nil
+		})
+		s.playSoundForEvent(ctx, "completed")
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+		return "已标记完成（钉钉原生消息不关联滴答，可点击顶部「回复钉钉」通知对方）", nil
+	}
+
 	wbKey := t.WritebackKey
 	if wbKey == "" {
 		wbKey = fmt.Sprintf("%s:%s:%s", t.Source, t.ExternalID, t.ID)
@@ -3831,7 +4045,7 @@ func (s *Scheduler) ReviewAccept(ctx context.Context, taskID string, writeback b
 	})
 
 	cfg, _ := s.store.LoadSettings(ctx)
-	hint, wbErr := s.syncer.Writeback(ctx, cfg, *t, t.WritebackDraft)
+	resID, resName, hint, wbErr := s.syncer.WritebackWithStatus(ctx, cfg, *t, t.WritebackDraft, targetStatusID, targetStatusName)
 	if wbErr != nil {
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 			cur.WritebackStatus = domain.WritebackFailed
@@ -3845,6 +4059,12 @@ func (s *Scheduler) ReviewAccept(ctx context.Context, taskID string, writeback b
 	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		cur.WritebackStatus = domain.WritebackSucceeded
 		cur.WritebackError = ""
+		if resID != "" {
+			cur.SourceStatusID = resID
+		}
+		if resName != "" {
+			cur.SourceStatus = resName
+		}
 		return true, nil
 	})
 	s.playSoundForEvent(ctx, "completed")
@@ -4060,8 +4280,7 @@ func (s *Scheduler) ReorderQueue(ctx context.Context, orderedIDs []string) error
 	return nil
 }
 
-// ArchiveTask archives a done/failed/cancelled task, enforcing writeback guard (§4.7).
-func (s *Scheduler) ArchiveTask(ctx context.Context, taskID string) error {
+func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Status == domain.StatusDone && (cur.WritebackStatus == domain.WritebackPending || cur.WritebackStatus == domain.WritebackFailed) {
 			return false, errors.New("仅当回写成功或无需回写时允许归档")
@@ -4073,6 +4292,7 @@ func (s *Scheduler) ArchiveTask(ctx context.Context, taskID string) error {
 			return false, errors.New("排队中的任务需先撤回队列后才能归档")
 		}
 		cur.Status = domain.StatusArchived
+		cur.Pinned = false
 		return true, nil
 	})
 	if err != nil {
@@ -4101,9 +4321,133 @@ func (s *Scheduler) ArchiveTask(ctx context.Context, taskID string) error {
 	})
 	s.mu.Unlock()
 	_ = s.store.SaveTaskScreen(ctx, taskID, "")
+	return nil
+}
+
+// ArchiveTask archives a done/failed/cancelled task, enforcing writeback guard (§4.7).
+func (s *Scheduler) ArchiveTask(ctx context.Context, taskID string) error {
+	if err := s.archiveTaskQuiet(ctx, taskID); err != nil {
+		return err
+	}
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return nil
+}
+
+// ArchiveAllHistory archives all eligible done/failed/cancelled tasks in one batch,
+// skipping tasks whose remote writeback is still pending or failed.
+func (s *Scheduler) ArchiveAllHistory(ctx context.Context) (int, error) {
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, t := range tasks {
+		if t.Status != domain.StatusDone && t.Status != domain.StatusFailed && t.Status != domain.StatusCancelled {
+			continue
+		}
+		if t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed) {
+			continue
+		}
+		if err := s.archiveTaskQuiet(ctx, t.ID); err == nil {
+			count++
+		}
+	}
+	if count > 0 {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	return count, nil
+}
+
+// UnarchiveTask restores an archived task back to inbox (default) or done.
+func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus string) error {
+	target := domain.StatusInbox
+	phase := "待派发"
+	if strings.EqualFold(strings.TrimSpace(targetStatus), string(domain.StatusDone)) {
+		target = domain.StatusDone
+		phase = "已完成"
+	}
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status != domain.StatusArchived {
+			return false, errors.New("仅已归档的任务可取消归档")
+		}
+		cur.Status = target
+		cur.Phase = phase
+		if target == domain.StatusInbox {
+			cur.CompletedAt = nil
+			cur.ParentBatchID = ""
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if updated == nil {
+		return errors.New("任务不存在")
+	}
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	return nil
+}
+
+// AutoArchiveStaleHistory automatically archives finished/failed/cancelled tasks older than cfg.AutoArchiveDays.
+func (s *Scheduler) AutoArchiveStaleHistory(ctx context.Context, now time.Time) int {
+	cfg, err := s.store.LoadSettings(ctx)
+	if err != nil || cfg.AutoArchiveDays <= 0 {
+		return 0
+	}
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return 0
+	}
+	cutoff := now.Add(-time.Duration(cfg.AutoArchiveDays) * 24 * time.Hour)
+	archived := 0
+	for _, t := range tasks {
+		if t.Status != domain.StatusDone && t.Status != domain.StatusFailed && t.Status != domain.StatusCancelled {
+			continue
+		}
+		if t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed) {
+			continue
+		}
+		refTime := t.UpdatedAt
+		if t.CompletedAt != nil && !t.CompletedAt.IsZero() {
+			refTime = *t.CompletedAt
+		}
+		if refTime.IsZero() || !refTime.Before(cutoff) {
+			continue
+		}
+		if err := s.archiveTaskQuiet(ctx, t.ID); err == nil {
+			archived++
+		}
+	}
+	if archived > 0 {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	return archived
+}
+
+// SetTaskPinned toggles or sets the pinned/starred state of a task so it stays at the top of its sidebar group.
+func (s *Scheduler) SetTaskPinned(ctx context.Context, taskID string, pinned *bool) (bool, error) {
+	var nextVal bool
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if pinned != nil {
+			nextVal = *pinned
+		} else {
+			nextVal = !cur.Pinned
+		}
+		cur.Pinned = nextVal
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if updated == nil {
+		return false, errors.New("任务不存在")
+	}
+	s.emit("state:changed", nil)
+	return nextVal, nil
 }
 
 // BuildQuitPlan classifies active tasks into detachable vs non-detachable for the 3-way quit dialog (§5.1 / H2).
@@ -4321,6 +4665,13 @@ func (s *Scheduler) playSoundForEvent(ctx context.Context, eventKind string) {
 	if s.notifier == nil {
 		return
 	}
+	if eventKind == "incoming" {
+		if vis, ok := s.notifier.(interface{ IsWindowVisible() bool }); ok && vis.IsWindowVisible() {
+			// When the window is visible, the frontend triggers the synchronized impact "duang"
+			// sound at the exact landing moment of the parabolic fly-in animation (avoiding double sound).
+			return
+		}
+	}
 	cfg, _ := s.store.LoadSettings(ctx)
 	if !cfg.SoundEnabled || cfg.SoundVolume <= 0 || IsInDND(cfg, time.Now()) {
 		return
@@ -4434,10 +4785,14 @@ func (s *Scheduler) emit(ev string, payload any) {
 }
 
 func repoLabelOf(repoPath string, isCode bool) string {
-	if !isCode || strings.TrimSpace(repoPath) == "" {
+	rp := strings.TrimSpace(repoPath)
+	if rp == "" {
 		return "独立非代码目录"
 	}
-	return filepath.Base(filepath.Clean(repoPath)) + " / worktree"
+	if !isCode {
+		return filepath.Base(filepath.Clean(rp))
+	}
+	return filepath.Base(filepath.Clean(rp)) + " / worktree"
 }
 
 func mergeNotes(existing, added string) string {

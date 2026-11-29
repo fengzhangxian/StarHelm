@@ -76,7 +76,15 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsHardDeny = true
 		base.AvailableModels = []string{"sonnet", "opus", "haiku", "fable"}
 		base.CapabilityNote = "支持 stream-json 流式输出、--resume 会话续接、模型/推理强度动态切换与跳过审批模式"
-		return p.probeCLI(ctx, base, ov, []string{"claude.cmd", "claude.exe", "claude"}, []string{"--version"}, "npm i -g @anthropic-ai/claude-code")
+		claudeCandidates := []string{"claude.exe", "claude"}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			claudeCandidates = append(claudeCandidates, filepath.Join(home, ".local", "bin", "claude.exe"))
+		}
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			claudeCandidates = append(claudeCandidates, filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
+		}
+		claudeCandidates = append(claudeCandidates, "claude.cmd")
+		return p.probeCLI(ctx, base, ov, claudeCandidates, []string{"--version"}, "npm i -g @anthropic-ai/claude-code")
 
 	case domain.StationOrca:
 		base.Name = "Orca"
@@ -292,21 +300,46 @@ func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *
 	}
 
 	verStr := "v2.x"
-	if cliPath != "" && (ov == nil || strings.TrimSpace(ov.CustomPath) == "") {
-		vCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if out, err := runHiddenCmd(vCtx, cliPath, "--version"); err == nil {
-			if m := semverRe.FindString(out); m != "" {
-				verStr = "v" + m
-			} else if ln := strings.TrimSpace(firstLine(out)); ln != "" {
-				verStr = ln
-			}
-		}
-		cancel()
-	} else if cliPath == "" && resolveExecutable([]string{"claude.cmd", "claude.exe", "claude", "agy.exe", "agy"}) == "" && (ov == nil || strings.TrimSpace(ov.CustomPath) == "") {
+	noManualOverride := ov == nil || strings.TrimSpace(ov.CustomPath) == ""
+	if cliPath == "" && resolveExecutable([]string{"claude.exe", "claude", "claude.cmd", "agy.exe", "agy"}) == "" && noManualOverride {
 		base.Ready = false
 		base.Reason = "已发现 T3 Code 数据目录，但未检测到 t3 CLI 或可用底层引擎"
 		base.FixHint = "打开 T3 Code 桌面端自动安装 t3 命令，或安装 Claude Code / Antigravity CLI"
 		return base
+	}
+	if noManualOverride {
+		serverBin := ""
+		if exePath != "" {
+			candBin := filepath.Join(filepath.Dir(exePath), "resources", "server.asar", "apps", "server", "dist", "bin.mjs")
+			if info, sErr := os.Stat(candBin); sErr == nil && !info.IsDir() {
+				serverBin = candBin
+			}
+		}
+		if (exePath != "" && serverBin != "") || cliPath != "" {
+			vCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			var out string
+			var err error
+			if exePath != "" && serverBin != "" {
+				// Prefer invoking the bundled Electron binary with ELECTRON_RUN_AS_NODE=1 directly instead of
+				// spawning cmd.exe via t3.cmd on Windows startup (faster & eliminates batch wrapper overhead).
+				cmd := exec.CommandContext(vCtx, exePath, serverBin, "--version")
+				cmd.Env = append(os.Environ(), "ELECTRON_RUN_AS_NODE=1", "T3CODE_DESKTOP_CLI_LAUNCHER=1")
+				hideWindow(cmd)
+				var raw []byte
+				raw, err = cmd.CombinedOutput()
+				out = string(raw)
+			} else if cliPath != "" {
+				out, err = runHiddenCmd(vCtx, cliPath, "--version")
+			}
+			if err == nil {
+				if m := semverRe.FindString(out); m != "" {
+					verStr = "v" + m
+				} else if ln := strings.TrimSpace(firstLine(out)); ln != "" {
+					verStr = ln
+				}
+			}
+			cancel()
+		}
 	}
 	base.Ready = true
 	base.Version = verStr

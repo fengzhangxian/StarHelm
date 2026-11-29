@@ -225,6 +225,13 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 	if def.RetentionDays < 1 {
 		def.RetentionDays = 30
 	}
+	if def.AutoArchiveDays == 0 {
+		def.AutoArchiveDays = 14
+	} else if def.AutoArchiveDays < -1 {
+		def.AutoArchiveDays = -1
+	} else if def.AutoArchiveDays > 365 {
+		def.AutoArchiveDays = 365
+	}
 	if def.IncomingToastSec < 0 {
 		def.IncomingToastSec = 0
 	} else if def.IncomingToastSec > 60 {
@@ -236,7 +243,7 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 		def.SoundVolume = 100
 	}
 	if def.SoundIncoming == "" {
-		def.SoundIncoming = "pop"
+		def.SoundIncoming = "duang"
 	}
 	if def.SoundCompleted == "" {
 		def.SoundCompleted = "success"
@@ -329,10 +336,10 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 func (s *Store) SaveSettings(ctx context.Context, cfg domain.AppSettings) error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	return s.saveSettingsLocked(ctx, cfg)
+	return s.saveSettingsLocked(ctx, &cfg)
 }
 
-func (s *Store) saveSettingsLocked(ctx context.Context, cfg domain.AppSettings) error {
+func (s *Store) saveSettingsLocked(ctx context.Context, cfg *domain.AppSettings) error {
 	if cfg.GlassOpacity < 0 {
 		cfg.GlassOpacity = 0
 	} else if cfg.GlassOpacity > 100 {
@@ -345,6 +352,13 @@ func (s *Store) saveSettingsLocked(ctx context.Context, cfg domain.AppSettings) 
 		cfg.IncomingToastSec = 0
 	} else if cfg.IncomingToastSec > 60 {
 		cfg.IncomingToastSec = 60
+	}
+	if cfg.AutoArchiveDays == 0 {
+		cfg.AutoArchiveDays = 14
+	} else if cfg.AutoArchiveDays < -1 {
+		cfg.AutoArchiveDays = -1
+	} else if cfg.AutoArchiveDays > 365 {
+		cfg.AutoArchiveDays = 365
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
@@ -377,7 +391,7 @@ func (s *Store) UpdateSettings(ctx context.Context, mutate func(*domain.AppSetti
 	if err := mutate(&cfg); err != nil {
 		return cfg, err
 	}
-	if err := s.saveSettingsLocked(ctx, cfg); err != nil {
+	if err := s.saveSettingsLocked(ctx, &cfg); err != nil {
 		return cfg, err
 	}
 	return cfg, nil

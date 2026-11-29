@@ -566,3 +566,187 @@ func TestStartTaskRunRehydratesAttachmentsSendSteerCleanupAndPrepareQuitIdempote
 		t.Fatalf("expected second PrepareQuit call to be a no-op preserving first policy")
 	}
 }
+
+func TestSourceAwareCloseAndStatusTransitions(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+
+	// 1) Yunxiao task closed with explicit target status "已修复" preserves exact status name (never overwritten with "已关闭")
+	yx := domain.Task{
+		ID: "yx-bug-1", Source: domain.SourceYunxiao, ExternalID: "wi-1", SourceOrgID: "org-1",
+		SourceLabel: "云效 · 缺陷", Title: "修复登录偶发超时", Status: domain.StatusInbox,
+		SourceStatusID: "100005", SourceStatus: "待处理",
+	}
+	_ = st.SaveTask(ctx, yx)
+	if err := sched.CloseTaskWithStatus(ctx, yx.ID, "已修复并部署测试环境", false, "29", "已修复"); err != nil {
+		t.Fatalf("CloseTaskWithStatus yunxiao: %v", err)
+	}
+	gotYX, _ := st.GetTask(ctx, yx.ID)
+	if gotYX.Status != domain.StatusDone || gotYX.SourceStatusID != "29" || gotYX.SourceStatus != "已修复" {
+		t.Fatalf("expected StatusDone + 已修复, got status=%s sid=%q sname=%q", gotYX.Status, gotYX.SourceStatusID, gotYX.SourceStatus)
+	}
+
+	// Reopening via EditTask ("待处理") moves back to StatusInbox; setting "暂不修复" moves to StatusCancelled
+	if _, _ = sched.EditTask(ctx, domain.TaskEditRequest{
+		TaskID: yx.ID, Title: yx.Title, StatusID: "100005", StatusName: "待处理",
+	}); true {
+		gotReopen, _ := st.GetTask(ctx, yx.ID)
+		if gotReopen.Status != domain.StatusInbox {
+			t.Fatalf("expected reopen to StatusInbox, got %s", gotReopen.Status)
+		}
+	}
+	if _, _ = sched.EditTask(ctx, domain.TaskEditRequest{
+		TaskID: yx.ID, Title: yx.Title, StatusID: "31", StatusName: "暂不修复",
+	}); true {
+		gotCancel, _ := st.GetTask(ctx, yx.ID)
+		if gotCancel.Status != domain.StatusCancelled {
+			t.Fatalf("expected 暂不修复 -> StatusCancelled, got %s", gotCancel.Status)
+		}
+	}
+
+	// 2) Pure native-dws DingTalk task (no SourceProjectID) closes cleanly even with syncRemote=true
+	dt := domain.Task{
+		ID: "dt-dws-1", Source: domain.SourceDingTalkDida, ExternalID: "msg-999",
+		SourceLabel: "钉钉 · 研发群", Title: "排查推送延迟", Status: domain.StatusInbox,
+	}
+	_ = st.SaveTask(ctx, dt)
+	if err := sched.CloseTaskWithStatus(ctx, dt.ID, "已群里回复确认", true, "", ""); err != nil {
+		t.Fatalf("expected pure dws DingTalk close to succeed without Dida project_id error, got: %v", err)
+	}
+	gotDT, _ := st.GetTask(ctx, dt.ID)
+	if gotDT.Status != domain.StatusDone {
+		t.Fatalf("expected StatusDone for pure dws task, got %s", gotDT.Status)
+	}
+}
+
+type mockYunxiaoStatusAdapter struct {
+	gotStatusID   string
+	gotStatusName string
+	gotNote       string
+}
+
+func (m *mockYunxiaoStatusAdapter) ID() string   { return "yunxiao" }
+func (m *mockYunxiaoStatusAdapter) Name() string { return "云效Mock" }
+func (m *mockYunxiaoStatusAdapter) FetchOpen(context.Context, domain.AppSettings) (sources.FetchResult, error) {
+	return sources.FetchResult{}, nil
+}
+func (m *mockYunxiaoStatusAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) (string, error) {
+	_, _, hint, err := m.WritebackWithStatus(ctx, cfg, task, note, "", "")
+	return hint, err
+}
+func (m *mockYunxiaoStatusAdapter) WritebackWithStatus(_ context.Context, _ domain.AppSettings, _ domain.Task, note, targetStatusID, targetStatusName string) (string, string, string, error) {
+	m.gotNote = note
+	m.gotStatusID = targetStatusID
+	m.gotStatusName = targetStatusName
+	if targetStatusID == "" {
+		return "29", "已修复", "", nil
+	}
+	return targetStatusID, targetStatusName, "", nil
+}
+func (m *mockYunxiaoStatusAdapter) CreateRemoteTask(_ context.Context, _ domain.AppSettings, task domain.Task) (domain.Task, error) {
+	return task, nil
+}
+func (m *mockYunxiaoStatusAdapter) UpdateRemoteTask(context.Context, domain.AppSettings, domain.Task) error {
+	return nil
+}
+
+func TestReviewAcceptWithStatusAndHistoryArchiving(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mockYX := &mockYunxiaoStatusAdapter{}
+	sched := New(st, probe.New(), sources.NewSyncer(st, mockYX), agents.NewRegistry(), nil, nil)
+
+	// 1) ReviewAcceptWithStatus forwards targetStatusID/Name to Yunxiao adapter and persists SourceStatus
+	yxRev := domain.Task{
+		ID: "yx-rev-1", Source: domain.SourceYunxiao, ExternalID: "wi-99", SourceOrgID: "org-1",
+		SourceLabel: "云效 · 缺陷", Title: "图片上传失败", Status: domain.StatusReview,
+		SourceStatusID: "100010", SourceStatus: "处理中",
+	}
+	_ = st.SaveTask(ctx, yxRev)
+	if _, err := sched.ReviewAcceptWithStatus(ctx, yxRev.ID, true, "已修复上传超时", "29", "已修复"); err != nil {
+		t.Fatalf("ReviewAcceptWithStatus yunxiao: %v", err)
+	}
+	if mockYX.gotStatusID != "29" || mockYX.gotStatusName != "已修复" {
+		t.Fatalf("expected adapter to receive 29/已修复, got %q/%q", mockYX.gotStatusID, mockYX.gotStatusName)
+	}
+	gotYX, _ := st.GetTask(ctx, yxRev.ID)
+	if gotYX.Status != domain.StatusDone || gotYX.SourceStatusID != "29" || gotYX.SourceStatus != "已修复" || gotYX.WritebackStatus != domain.WritebackSucceeded {
+		t.Fatalf("unexpected persisted Yunxiao task after writeback: %+v", gotYX)
+	}
+
+	// 2) Pure native-dws DingTalk review task accepts cleanly without Dida error
+	dtRev := domain.Task{
+		ID: "dt-rev-1", Source: domain.SourceDingTalkDida, ExternalID: "dws-88",
+		SourceLabel: "钉钉 · 研发群", Title: "核对线上日志", Status: domain.StatusReview,
+	}
+	_ = st.SaveTask(ctx, dtRev)
+	hint, err := sched.ReviewAcceptWithStatus(ctx, dtRev.ID, true, "已确认无异常", "", "")
+	if err != nil || !strings.Contains(hint, "回复钉钉") {
+		t.Fatalf("expected clean hint for pure dws review accept, got hint=%q err=%v", hint, err)
+	}
+
+	// 3) AutoArchiveStaleHistory archives old finished items (>AutoArchiveDays) and skips recent & failed-writeback items
+	now := time.Now().UTC()
+	oldDone := now.Add(-20 * 24 * time.Hour)
+	recentDone := now.Add(-2 * 24 * time.Hour)
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "hist-old-ok", Source: domain.SourceLocal, ExternalID: "loc-old-ok", Title: "20天前已完成",
+		Status: domain.StatusDone, WritebackStatus: domain.WritebackNone, CompletedAt: &oldDone,
+	}); err != nil {
+		t.Fatalf("save hist-old-ok: %v", err)
+	}
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "hist-old-wbfail", Source: domain.SourceYunxiao, ExternalID: "yx-old-fail", Title: "20天前回写失败",
+		Status: domain.StatusDone, WritebackStatus: domain.WritebackFailed, CompletedAt: &oldDone,
+	}); err != nil {
+		t.Fatalf("save hist-old-wbfail: %v", err)
+	}
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "hist-recent-ok", Source: domain.SourceLocal, ExternalID: "loc-recent-ok", Title: "2天前已完成",
+		Status: domain.StatusDone, WritebackStatus: domain.WritebackNone, CompletedAt: &recentDone,
+	}); err != nil {
+		t.Fatalf("save hist-recent-ok: %v", err)
+	}
+	if n := sched.AutoArchiveStaleHistory(ctx, now); n != 1 {
+		t.Fatalf("expected AutoArchiveStaleHistory to archive 1 stale item, got %d", n)
+	}
+	tOld, _ := st.GetTask(ctx, "hist-old-ok")
+	tFail, _ := st.GetTask(ctx, "hist-old-wbfail")
+	tRecent, _ := st.GetTask(ctx, "hist-recent-ok")
+	if tOld.Status != domain.StatusArchived || tFail.Status != domain.StatusDone || tRecent.Status != domain.StatusDone {
+		t.Fatalf("unexpected statuses after auto-archive: old=%s fail=%s recent=%s", tOld.Status, tFail.Status, tRecent.Status)
+	}
+
+	// 4) UnarchiveTask restores archived task to inbox (clearing CompletedAt) and done cleanly
+	if err := sched.UnarchiveTask(ctx, "hist-old-ok", "inbox"); err != nil {
+		t.Fatalf("UnarchiveTask inbox: %v", err)
+	}
+	tRestored, _ := st.GetTask(ctx, "hist-old-ok")
+	if tRestored.Status != domain.StatusInbox || tRestored.CompletedAt != nil {
+		t.Fatalf("expected restored inbox task with nil CompletedAt, got status=%s completedAt=%v", tRestored.Status, tRestored.CompletedAt)
+	}
+
+	// 5) ArchiveAllHistory archives all remaining eligible done/failed/cancelled tasks, skipping WritebackFailed
+	nBatch, err := sched.ArchiveAllHistory(ctx)
+	if err != nil {
+		t.Fatalf("ArchiveAllHistory: %v", err)
+	}
+	if nBatch != 3 { // yx-rev-1, dt-rev-1, hist-recent-ok
+		t.Fatalf("expected ArchiveAllHistory to archive 3 eligible tasks, got %d", nBatch)
+	}
+	tFailAfter, _ := st.GetTask(ctx, "hist-old-wbfail")
+	if tFailAfter.Status != domain.StatusDone {
+		t.Fatalf("expected WritebackFailed task to remain unarchived, got %s", tFailAfter.Status)
+	}
+}

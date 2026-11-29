@@ -23,12 +23,15 @@ var (
 )
 
 type synthNote struct {
-	startSec  float64
-	durSec    float64
-	freqStart float64
-	freqEnd   float64
-	gain      float64
-	harmonic  float64
+	startSec   float64
+	durSec     float64
+	freqStart  float64
+	freqEnd    float64
+	gain       float64
+	harmonic   float64
+	vibratoHz  float64
+	vibratoAmt float64
+	decayRate  float64
 }
 
 // buildPresetWAV synthesizes a crisp, musical 16-bit 44.1kHz mono PCM WAV in memory.
@@ -53,6 +56,14 @@ func buildPresetWAV(preset string, volume int) []byte {
 	var notes []synthNote
 	var totalSec float64
 	switch preset {
+	case "duang":
+		// Elastic spring-boing impact ("Duang~"): punchy upward pitch scoop + resonant wobbly decay + crisp ping
+		totalSec = 0.62
+		notes = []synthNote{
+			{startSec: 0.00, durSec: 0.11, freqStart: 145, freqEnd: 345, gain: 0.56, harmonic: 0.28, decayRate: 2.2},
+			{startSec: 0.06, durSec: 0.54, freqStart: 272, freqEnd: 215, gain: 0.54, harmonic: 0.30, vibratoHz: 15.5, vibratoAmt: 0.085, decayRate: 3.1},
+			{startSec: 0.04, durSec: 0.20, freqStart: 660, freqEnd: 988, gain: 0.22, harmonic: 0.14, decayRate: 5.2},
+		}
 	case "pop":
 		totalSec = 0.34
 		notes = []synthNote{
@@ -106,18 +117,26 @@ func buildPresetWAV(preset string, volume int) []byte {
 			attack = 1
 		}
 		phase := 0.0
+		decayRate := n.decayRate
+		if decayRate <= 0 {
+			decayRate = 4.2
+		}
 		for j := 0; j < lenSamples && startIdx+j < numSamples; j++ {
 			t := float64(j) / float64(lenSamples)
 			freq := n.freqStart
 			if n.freqEnd > 0 {
 				freq = n.freqStart * math.Pow(n.freqEnd/n.freqStart, t)
 			}
+			if n.vibratoHz > 0 && n.vibratoAmt > 0 {
+				secLocal := float64(j) / float64(soundRate)
+				freq *= 1.0 + n.vibratoAmt*math.Sin(2.0*math.Pi*n.vibratoHz*secLocal)*math.Exp(-2.0*t)
+			}
 			phase += 2.0 * math.Pi * freq / soundRate
 			env := 1.0
 			if j < attack {
 				env = float64(j) / float64(attack)
 			} else {
-				env = math.Exp(-4.2 * t)
+				env = math.Exp(-decayRate * t)
 			}
 			if t > 0.90 {
 				env *= (1.0 - t) / 0.10

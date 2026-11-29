@@ -43,7 +43,12 @@ type TaskManagerAdapter interface {
 	FetchComments(ctx context.Context, cfg domain.AppSettings, task domain.Task) ([]domain.TaskComment, error)
 	AddComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error)
 	FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.TaskRemoteMeta, error)
-	CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) error
+	CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (resolvedID, resolvedName string, err error)
+}
+
+// StatusAwareWritebackAdapter is implemented by adapters that support selecting a specific target workflow status during review writeback.
+type StatusAwareWritebackAdapter interface {
+	WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (resolvedID, resolvedName, manualHint string, err error)
 }
 
 // CommentMutatorAdapter is optionally implemented by adapters that support editing or deleting comments.
@@ -921,14 +926,14 @@ func extractDidaAttachments(v any, projectID, taskID string) []domain.SourceMedi
 	return out
 }
 
-// CloseRemoteTask optionally appends a closing note and marks the Dida365 task completed.
-func (d *DidaAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) error {
+// CloseRemoteTask optionally appends a closing note and marks the Dida365 task completed or abandoned.
+func (d *DidaAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
 	ep := resolveDidaEndpoint(cfg)
 	if ep == "" {
-		return errors.New("未配置滴答清单 MCP 端点")
+		return "", "", errors.New("未配置滴答清单 MCP 端点")
 	}
 	if task.SourceProjectID == "" || task.ExternalID == "" {
-		return errors.New("缺少滴答清单 project_id 或 task_id")
+		return "", "", errors.New("缺少滴答清单 project_id 或 task_id")
 	}
 	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
 	if strings.TrimSpace(note) != "" {
@@ -937,16 +942,31 @@ func (d *DidaAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSetting
 			"task_id":    task.ExternalID,
 			"title":      truncate(strings.TrimSpace(note), 1020),
 		}); err != nil {
-			return fmt.Errorf("关闭前追加滴答备注失败: %w", err)
+			return "", "", fmt.Errorf("关闭前追加滴答备注失败: %w", err)
 		}
+	}
+	stKey := strings.ToLower(strings.TrimSpace(targetStatusID))
+	if stKey == "abandoned" || strings.TrimSpace(targetStatusName) == "已放弃" {
+		if _, err := client.CallTool(ctx, "update_task", map[string]any{
+			"task_id": task.ExternalID,
+			"task": map[string]any{
+				"id":        task.ExternalID,
+				"projectId": task.SourceProjectID,
+				"status":    -1,
+			},
+			"client_timezone": "Asia/Shanghai",
+		}); err != nil {
+			return "", "", fmt.Errorf("将滴答任务标记为放弃失败: %w", err)
+		}
+		return "abandoned", "已放弃", nil
 	}
 	if _, err := client.CallTool(ctx, "complete_task", map[string]any{
 		"project_id": task.SourceProjectID,
 		"task_id":    task.ExternalID,
 	}); err != nil {
-		return fmt.Errorf("关闭滴答任务失败: %w", err)
+		return "", "", fmt.Errorf("关闭滴答任务失败: %w", err)
 	}
-	return nil
+	return "completed", "已完成", nil
 }
 
 // Writeback appends the compliant 【完成】 comment first (preserving anchors & history) and then completes the Dida task (§4.7 / F3).
@@ -1867,10 +1887,94 @@ func MergeMemberOptions(lists ...[]domain.TaskMemberOption) []domain.TaskMemberO
 	return out
 }
 
-// CloseRemoteTask posts an optional comment and transitions a Yunxiao work item to a closed/completed workflow status.
-func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) error {
+// resolveTargetStatus resolves a Yunxiao workflow status ID/name, defaulting to 已修复 for defects
+// and 已完成/开发完成 for tasks/reqs instead of blindly forcing 已关闭 or a hardcoded status ID.
+func (y *YunxiaoAdapter) resolveTargetStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, targetStatusID, targetStatusName string) (string, string) {
+	statusID := strings.TrimSpace(targetStatusID)
+	statusName := strings.TrimSpace(targetStatusName)
+	if meta, err := y.FetchTaskMeta(ctx, cfg, task); err == nil && len(meta.Statuses) > 0 {
+		matchedByID := false
+		if statusID != "" {
+			for _, st := range meta.Statuses {
+				if st.ID == statusID {
+					statusName = st.Name
+					matchedByID = true
+					break
+				}
+			}
+		}
+		if !matchedByID && statusName != "" {
+			// Match by requested status name in this work item's actual workflow (handles cross-type batch transitions)
+			for _, st := range meta.Statuses {
+				if strings.TrimSpace(st.Name) == statusName {
+					statusID = st.ID
+					statusName = st.Name
+					matchedByID = true
+					break
+				}
+			}
+		}
+		if !matchedByID {
+			statusID = ""
+			isBug := strings.Contains(strings.ToLower(task.SourceLabel+" "+task.Title+" "+strings.Join(task.Tags, " ")), "bug") ||
+				strings.Contains(task.SourceLabel+" "+task.Title+" "+strings.Join(task.Tags, " "), "缺陷")
+			for _, st := range meta.Statuses {
+				if st.Name == "已修复" {
+					isBug = true
+					break
+				}
+			}
+			prefs := []string{"已完成", "开发完成", "已修复", "待验收", "已解决", "已关闭"}
+			if isBug {
+				prefs = []string{"已修复", "待验证", "已解决", "已完成", "开发完成", "已关闭"}
+			}
+			for _, want := range prefs {
+				for _, st := range meta.Statuses {
+					if strings.TrimSpace(st.Name) == want {
+						statusID = st.ID
+						statusName = st.Name
+						break
+					}
+				}
+				if statusID != "" {
+					break
+				}
+			}
+			if statusID == "" {
+				for _, st := range meta.Statuses {
+					if st.Final {
+						statusID = st.ID
+						statusName = st.Name
+						break
+					}
+				}
+			}
+		}
+	}
+	if statusID == "" {
+		if strings.Contains(task.SourceLabel+" "+task.Title, "缺陷") || strings.Contains(strings.ToLower(task.SourceLabel+" "+task.Title), "bug") {
+			statusID = "29"
+			if statusName == "" {
+				statusName = "已修复"
+			}
+		} else {
+			statusID = "100014"
+			if statusName == "" {
+				statusName = "已完成"
+			}
+		}
+	}
+	if statusName == "" {
+		statusName = statusID
+	}
+	return statusID, statusName
+}
+
+// CloseRemoteTask posts an optional comment and transitions a Yunxiao work item to the chosen workflow status
+// (defaulting to 已修复 for defects or 已完成/开发完成 for tasks/reqs instead of blindly forcing 已关闭).
+func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
 	if task.SourceOrgID == "" || task.ExternalID == "" {
-		return errors.New("缺少云效 organizationId 或 workItemId")
+		return "", "", errors.New("缺少云效 organizationId 或 workItemId")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
 	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
@@ -1881,18 +1985,10 @@ func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSett
 			"formatType":     "MARKDOWN",
 			"content":        strings.TrimSpace(note),
 		}); err != nil {
-			return fmt.Errorf("关闭前发表云效评论失败: %w", err)
+			return "", "", fmt.Errorf("关闭前发表云效评论失败: %w", err)
 		}
 	}
-	closeStatusID := "100011"
-	if meta, err := y.FetchTaskMeta(ctx, cfg, task); err == nil {
-		for _, st := range meta.Statuses {
-			if st.Final {
-				closeStatusID = st.ID
-				break
-			}
-		}
-	}
+	closeStatusID, closeStatusName := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
 	if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
 		"organizationId": task.SourceOrgID,
 		"workItemId":     task.ExternalID,
@@ -1900,38 +1996,51 @@ func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSett
 			"status": closeStatusID,
 		},
 	}); err != nil {
-		return fmt.Errorf("云效工作项流转关闭失败: %w", err)
+		return "", "", fmt.Errorf("云效工作项流转「%s」失败: %w", closeStatusName, err)
 	}
-	return nil
+	return closeStatusID, closeStatusName, nil
 }
 
-// Writeback posts a Yunxiao comment and attempts a workflow-safe status transition (§4.7 / F3).
-func (y *YunxiaoAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) (string, error) {
+// WritebackWithStatus posts a Yunxiao comment and transitions the work item to the chosen (or smart-default) status.
+func (y *YunxiaoAdapter) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, string, error) {
 	ep := resolveYunxiaoEndpoint(cfg)
 	if task.SourceOrgID == "" || task.ExternalID == "" {
-		return "", errors.New("缺少云效 organizationId 或 workItemId")
+		return "", "", "", errors.New("缺少云效 organizationId 或 workItemId")
 	}
 	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
 
-	if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
-		"organizationId": task.SourceOrgID,
-		"workItemId":     task.ExternalID,
-		"formatType":     "MARKDOWN",
-		"content":        note,
-	}); err != nil {
-		return "", fmt.Errorf("云效发表评论失败: %w", err)
+	commented := strings.TrimSpace(note) != ""
+	if commented {
+		if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+			"formatType":     "MARKDOWN",
+			"content":        strings.TrimSpace(note),
+		}); err != nil {
+			return "", "", "", fmt.Errorf("云效发表评论失败: %w", err)
+		}
 	}
 
+	nextStatusID, nextStatusName := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
 	if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
 		"organizationId": task.SourceOrgID,
 		"workItemId":     task.ExternalID,
 		"updateWorkItemFields": map[string]any{
-			"status": "100011",
+			"status": nextStatusID,
 		},
 	}); err != nil {
-		return "已发表云效评论，但当前项目工作流不支持自动流转状态，请按需在云效手工流转。", nil
+		if !commented {
+			return "", "", "", fmt.Errorf("云效工作项流转「%s」失败: %w", nextStatusName, err)
+		}
+		return "", "", fmt.Sprintf("已发表云效评论，但自动流转「%s」失败，请按需在云效手工流转。", nextStatusName), nil
 	}
-	return "", nil
+	return nextStatusID, nextStatusName, "", nil
+}
+
+// Writeback posts a Yunxiao comment and attempts a workflow-safe status transition (§4.7 / F3).
+func (y *YunxiaoAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) (string, error) {
+	_, _, hint, err := y.WritebackWithStatus(ctx, cfg, task, note, "", "")
+	return hint, err
 }
 
 type yxProject struct{ ID, Name string }

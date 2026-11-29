@@ -316,3 +316,83 @@ func TestServiceSecretMaskingCommentsAndLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceDefaultWorkspaceAndRemoveRepo(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	svc := NewService(st, sched, nil, nil)
+	svc.skipAutostartSync = true
+
+	wsDir := filepath.Join(t.TempDir(), "my-default-workspace")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatalf("mkdir wsDir: %v", err)
+	}
+	normWS := filepath.ToSlash(filepath.Clean(wsDir))
+
+	// 1) setDefaultWorkspace registers dir in Repos and sets DefaultWorkspace
+	if _, err := svc.Call(ctx, "setDefaultWorkspace", mustMarshal(map[string]any{"path": wsDir})); err != nil {
+		t.Fatalf("setDefaultWorkspace failed: %v", err)
+	}
+	cfg, _ := st.LoadSettings(ctx)
+	if cfg.DefaultWorkspace != normWS {
+		t.Fatalf("expected DefaultWorkspace=%q, got %q", normWS, cfg.DefaultWorkspace)
+	}
+	if len(cfg.Repos) != 1 || cfg.Repos[0].Path != normWS {
+		t.Fatalf("expected wsDir auto-registered in Repos, got %+v", cfg.Repos)
+	}
+
+	// 2) Invalid directory path must be rejected cleanly
+	if _, err := svc.Call(ctx, "setDefaultWorkspace", mustMarshal(map[string]any{"path": filepath.Join(t.TempDir(), "does-not-exist-xyz")})); err == nil {
+		t.Fatalf("expected error for non-existent default workspace")
+	}
+
+	// 3) removeRepo removes the entry and clears DefaultWorkspace if it matched
+	if _, err := svc.Call(ctx, "removeRepo", mustMarshal(map[string]any{"path": normWS})); err != nil {
+		t.Fatalf("removeRepo failed: %v", err)
+	}
+	cfg2, _ := st.LoadSettings(ctx)
+	if len(cfg2.Repos) != 0 || cfg2.DefaultWorkspace != "" {
+		t.Fatalf("expected Repos empty & DefaultWorkspace cleared after removeRepo, got repos=%+v def=%q", cfg2.Repos, cfg2.DefaultWorkspace)
+	}
+
+	// 4) savePromptTemplates persists custom dispatch prompt snippets
+	if _, err := svc.Call(ctx, "savePromptTemplates", mustMarshal(map[string]any{
+		"templates": []map[string]string{
+			{"label": "查根因", "text": "先定位根因不要直接改代码"},
+			{"label": "", "text": "   "},
+		},
+	})); err != nil {
+		t.Fatalf("savePromptTemplates failed: %v", err)
+	}
+	cfg3, _ := st.LoadSettings(ctx)
+	if len(cfg3.PromptTemplates) != 1 || cfg3.PromptTemplates[0].Label != "查根因" {
+		t.Fatalf("unexpected PromptTemplates: %+v", cfg3.PromptTemplates)
+	}
+
+	// 5) togglePinTask & batchTransitionTasks work end-to-end (and closing clears Pinned)
+	t1, _ := sched.CreateTask(ctx, "local", "批量置顶任务1", "", "", "", 0, false)
+	t2, _ := sched.CreateTask(ctx, "local", "批量置顶任务2", "", "", "", 0, false)
+	pinResAny, err := svc.Call(ctx, "togglePinTask", mustMarshal(map[string]any{"taskId": t1.ID}))
+	if err != nil || pinResAny.(map[string]any)["pinned"] != true {
+		t.Fatalf("togglePinTask failed: res=%v err=%v", pinResAny, err)
+	}
+	bResAny, err := svc.Call(ctx, "batchTransitionTasks", mustMarshal(map[string]any{
+		"taskIds": []string{t1.ID, t2.ID}, "syncRemote": false,
+	}))
+	if err != nil {
+		t.Fatalf("batchTransitionTasks failed: %v", err)
+	}
+	if bResAny.(map[string]any)["succeeded"] != 2 {
+		t.Fatalf("expected 2 succeeded in batchTransitionTasks, got %+v", bResAny)
+	}
+	got1, _ := st.GetTask(ctx, t1.ID)
+	if got1.Status != domain.StatusDone || got1.Pinned {
+		t.Fatalf("expected closed task to be StatusDone and unpinned, got st=%s pinned=%v", got1.Status, got1.Pinned)
+	}
+}

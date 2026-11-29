@@ -389,6 +389,11 @@ func (c *Controller) startEvalWorker() {
 // PushEvent delivers real-time JSON events from Go backend straight into the embedded WebView2 UI
 // using a prioritized coalescing worker: critical control events are never dropped, `state:changed`
 // and per-task `task:screen` frames coalesce to latest-wins (preserving `prepend: true`), and noisy stream pushes skip hidden windows.
+// IsWindowVisible reports whether the main desktop window is currently shown (not hidden to tray).
+func (c *Controller) IsWindowVisible() bool {
+	return c != nil && c.winVisible.Load()
+}
+
 func (c *Controller) PushEvent(event string, payload any) {
 	if c.quitting.Load() {
 		return
@@ -691,15 +696,44 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			c.tray.Store(tr)
 		}
 
+		var showOnce sync.Once
+		var fallbackTimer *time.Timer
+		showMain := func() {
+			showOnce.Do(func() {
+				if fallbackTimer != nil {
+					fallbackTimer.Stop()
+				}
+				if c.quitting.Load() {
+					return
+				}
+				if opts.StartSilent && !c.pendingShow.Swap(false) {
+					return
+				}
+				mygo.RunOnMain(func() {
+					if c.quitting.Load() {
+						return
+					}
+					w := c.window.Load()
+					if w == nil || w.IsDestroyed() {
+						return
+					}
+					w.Show()
+					w.Focus()
+				})
+			})
+		}
+		// Keep window hidden until WebView2 finishes painting the first frame so Windows never flashes
+		// an empty dark/black pre-paint frame on cold startup (with a 1.5s safety fallback).
+		win.OnReadyToShow(showMain)
+
+		c.window.Store(win)
 		if err := win.Page().LoadURL(frontendURL); err != nil {
 			startupErr = fmt.Errorf("desktop: load frontend: %w", err)
 			mygo.App.Quit()
 			return
 		}
-		c.window.Store(win)
-		if !opts.StartSilent || c.pendingShow.Swap(false) {
-			win.Show()
-			win.Focus()
+		if !opts.StartSilent || c.pendingShow.Load() {
+			fallbackTimer = time.AfterFunc(1500*time.Millisecond, showMain)
 		}
 	})
 

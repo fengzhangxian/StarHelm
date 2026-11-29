@@ -64,7 +64,7 @@ func TestAcquireSingleInstanceWakeLoopback(t *testing.T) {
 }
 
 func TestSoundPresetWAVGeneration(t *testing.T) {
-	for _, p := range []string{"chime", "pop", "success", "bell", "radar", "alert"} {
+	for _, p := range []string{"duang", "chime", "pop", "success", "bell", "radar", "alert"} {
 		wav := buildPresetWAV(p, 80)
 		if len(wav) <= 44 {
 			t.Fatalf("preset %q produced empty WAV (%d bytes)", p, len(wav))

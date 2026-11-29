@@ -73,6 +73,46 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		s.sched.RefreshProbes(ctx)
 		return s.sched.Snapshot(ctx)
 
+	case "checkStationUpdates":
+		var p struct {
+			Force bool `json:"force"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		uCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		stations := s.sched.CheckStationUpdates(uCtx, p.Force)
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"stations": stations, "snapshot": snap}, nil
+
+	case "installOrUpdateStation":
+		var p struct {
+			StationID domain.StationID `json:"stationId"`
+			Mode      string           `json:"mode"` // install | update
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(string(p.StationID)) == "" {
+			return nil, errors.New("工位 ID 不能为空")
+		}
+		aCtx, cancel := context.WithTimeout(context.Background(), 200*time.Second)
+		defer cancel()
+		res, err := s.sched.InstallOrUpdateStation(aCtx, p.StationID, p.Mode)
+		if err != nil {
+			return nil, err
+		}
+		if res.InstallerPath != "" {
+			if err := desktop.OpenLocalFile(res.InstallerPath); err != nil {
+				return nil, fmt.Errorf("安装包已下载至 %s，但自动拉起失败: %w", res.InstallerPath, err)
+			}
+		} else if res.OpenURL != "" {
+			_ = desktop.OpenExternalURL(res.OpenURL)
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{
+			"message":           res.Message,
+			"openedUrl":         res.OpenURL,
+			"launchedInstaller": res.InstallerPath != "",
+			"snapshot":          snap,
+		}, nil
+
 	case "saveSettings":
 		var incoming domain.AppSettings
 		if err := json.Unmarshal(raw, &incoming); err != nil {
@@ -102,6 +142,29 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			if strings.TrimSpace(next.PolishAPIKey) == "" && next.HasPolishAPIKey {
 				next.PolishAPIKey = cur.PolishAPIKey
+			}
+			// Normalize & validate optional DefaultWorkspace and auto-register it into Repos
+			if dw := strings.TrimSpace(next.DefaultWorkspace); dw != "" && dw != "__noncode__" {
+				cleanDW := filepath.Clean(dw)
+				info, stErr := os.Stat(cleanDW)
+				if stErr != nil || !info.IsDir() {
+					return fmt.Errorf("默认工作目录不存在或不是文件夹：%s", dw)
+				}
+				normDW := filepath.ToSlash(cleanDW)
+				next.DefaultWorkspace = normDW
+				_, gitErr := os.Stat(filepath.Join(cleanDW, ".git"))
+				found := false
+				for _, r := range next.Repos {
+					if strings.EqualFold(r.Path, normDW) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					next.Repos = append(next.Repos, domain.RepoEntry{Name: filepath.Base(cleanDW), Path: normDW, IsGit: gitErr == nil})
+				}
+			} else {
+				next.DefaultWorkspace = dw
 			}
 			*cur = next
 			return nil
@@ -294,6 +357,165 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		})
 		s.invalidateSkillsCache()
 		return s.sched.Snapshot(ctx)
+
+	case "pickDefaultWorkspace":
+		if s.ctrl == nil {
+			return nil, errors.New("当前无桌面窗口控制器")
+		}
+		dir, err := s.ctrl.PickFolder(ctx, "选择默认工作目录（支持普通工作区或 Git 仓库）")
+		if err != nil || dir == "" {
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{"path": "", "snapshot": snap}, nil
+		}
+		norm := filepath.ToSlash(filepath.Clean(dir))
+		_, gitErr := os.Stat(filepath.Join(dir, ".git"))
+		if _, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			c.DefaultWorkspace = norm
+			for _, r := range c.Repos {
+				if strings.EqualFold(r.Path, norm) {
+					return nil
+				}
+			}
+			c.Repos = append(c.Repos, domain.RepoEntry{Name: filepath.Base(dir), Path: norm, IsGit: gitErr == nil})
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		s.invalidateSkillsCache()
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"path": norm, "snapshot": snap}, nil
+
+	case "setDefaultWorkspace":
+		var p struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		dw := strings.TrimSpace(p.Path)
+		if dw != "" && dw != "__noncode__" {
+			cleanDW := filepath.Clean(dw)
+			info, stErr := os.Stat(cleanDW)
+			if stErr != nil || !info.IsDir() {
+				return nil, fmt.Errorf("默认工作目录不存在或不是文件夹：%s", dw)
+			}
+			norm := filepath.ToSlash(cleanDW)
+			_, gitErr := os.Stat(filepath.Join(cleanDW, ".git"))
+			_, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+				c.DefaultWorkspace = norm
+				for _, r := range c.Repos {
+					if strings.EqualFold(r.Path, norm) {
+						return nil
+					}
+				}
+				c.Repos = append(c.Repos, domain.RepoEntry{Name: filepath.Base(cleanDW), Path: norm, IsGit: gitErr == nil})
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			s.invalidateSkillsCache()
+		} else {
+			if _, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+				c.DefaultWorkspace = dw
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "removeRepo":
+		var p struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+			return nil, errors.New("目录路径不能为空")
+		}
+		norm := filepath.ToSlash(filepath.Clean(strings.TrimSpace(p.Path)))
+		_, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			next := make([]domain.RepoEntry, 0, len(c.Repos))
+			for _, r := range c.Repos {
+				if !strings.EqualFold(r.Path, norm) && !strings.EqualFold(r.Path, p.Path) {
+					next = append(next, r)
+				}
+			}
+			c.Repos = next
+			if strings.EqualFold(c.DefaultWorkspace, norm) || strings.EqualFold(c.DefaultWorkspace, p.Path) {
+				c.DefaultWorkspace = ""
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		s.invalidateSkillsCache()
+		return s.sched.Snapshot(ctx)
+
+	case "savePromptTemplates":
+		var p struct {
+			Templates []domain.PromptTemplate `json:"templates"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		cleaned := make([]domain.PromptTemplate, 0, len(p.Templates))
+		for _, tpl := range p.Templates {
+			lbl := strings.TrimSpace(tpl.Label)
+			txt := strings.TrimSpace(tpl.Text)
+			if txt == "" {
+				continue
+			}
+			if lbl == "" {
+				r := []rune(txt)
+				if len(r) > 10 {
+					lbl = string(r[:10]) + "…"
+				} else {
+					lbl = txt
+				}
+			}
+			cleaned = append(cleaned, domain.PromptTemplate{Label: lbl, Text: txt})
+			if len(cleaned) >= 20 {
+				break
+			}
+		}
+		if _, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			c.PromptTemplates = cleaned
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "togglePinTask":
+		var p struct {
+			TaskID string `json:"taskId"`
+			Pinned *bool  `json:"pinned"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("任务 ID 不能为空")
+		}
+		val, err := s.sched.SetTaskPinned(ctx, p.TaskID, p.Pinned)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"pinned": val, "snapshot": snap}, nil
+
+	case "batchTransitionTasks":
+		var p struct {
+			TaskIDs    []string `json:"taskIds"`
+			StatusID   string   `json:"statusId"`
+			StatusName string   `json:"statusName"`
+			SyncRemote bool     `json:"syncRemote"`
+			Note       string   `json:"note"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || len(p.TaskIDs) == 0 {
+			return nil, errors.New("未选择要批量流转的任务")
+		}
+		succeeded, errs := s.sched.CloseTasksBatchWithStatus(ctx, p.TaskIDs, p.Note, p.SyncRemote, p.StatusID, p.StatusName)
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"succeeded": succeeded, "total": len(p.TaskIDs), "errors": errs, "snapshot": snap}, nil
 
 	case "createLocalTask":
 		var p struct {
@@ -730,11 +952,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID     string `json:"taskId"`
 			Note       string `json:"note"`
 			SyncRemote bool   `json:"syncRemote"`
+			StatusID   string `json:"statusId"`
+			StatusName string `json:"statusName"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if err := s.sched.CloseTask(ctx, p.TaskID, p.Note, p.SyncRemote); err != nil {
+		if err := s.sched.CloseTaskWithStatus(ctx, p.TaskID, p.Note, p.SyncRemote, p.StatusID, p.StatusName); err != nil {
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)
@@ -927,14 +1151,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "reviewAccept":
 		var p struct {
-			TaskID    string `json:"taskId"`
-			Writeback bool   `json:"writeback"`
-			Note      string `json:"note"`
+			TaskID     string `json:"taskId"`
+			Writeback  bool   `json:"writeback"`
+			Note       string `json:"note"`
+			StatusID   string `json:"statusId"`
+			StatusName string `json:"statusName"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		hint, err := s.sched.ReviewAccept(ctx, p.TaskID, p.Writeback, p.Note)
+		hint, err := s.sched.ReviewAcceptWithStatus(ctx, p.TaskID, p.Writeback, p.Note, p.StatusID, p.StatusName)
 		if err != nil {
 			return nil, err
 		}
@@ -1014,6 +1240,27 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if err := s.sched.ArchiveTask(ctx, p.TaskID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "archiveAllHistory":
+		count, err := s.sched.ArchiveAllHistory(ctx)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"count": count, "snapshot": snap}, nil
+
+	case "unarchiveTask":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			TargetStatus string `json:"targetStatus"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.UnarchiveTask(ctx, p.TaskID, p.TargetStatus); err != nil {
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)

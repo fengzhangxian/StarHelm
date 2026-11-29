@@ -253,6 +253,7 @@ type Task struct {
 	LatestProgress  string          `json:"latestProgress,omitempty"`
 
 	Status          TaskStatus      `json:"st"`
+	Pinned          bool            `json:"pinned,omitempty"`
 	QueueOrder      int             `json:"queueOrder"`
 	StationID       StationID       `json:"bay,omitempty"`
 	StationName     string          `json:"bayName,omitempty"`
@@ -335,6 +336,12 @@ type StationProbe struct {
 	SupportsNativePrompt bool      `json:"supportsNativePrompt"`
 	SupportsHardDeny     bool      `json:"supportsHardDeny"`
 	CapabilityNote       string    `json:"capabilityNote,omitempty"`
+	LatestVersion        string    `json:"latestVer,omitempty"`
+	HasUpdate            bool      `json:"hasUpdate,omitempty"`
+	UpdateChecked        bool      `json:"updateChecked,omitempty"`
+	DownloadURL          string    `json:"downloadUrl,omitempty"`
+	CanAutoInstall       bool      `json:"canAutoInstall,omitempty"`
+	CanAutoUpdate        bool      `json:"canAutoUpdate,omitempty"`
 	CheckedAt            time.Time `json:"checkedAt"`
 }
 
@@ -396,7 +403,7 @@ type AppSettings struct {
 	IncomingToastSec   int             `json:"incomingToastSec"` // default 5s, 0=manual close
 	SoundEnabled       bool            `json:"soundEnabled"`     // master sound notification switch
 	SoundVolume        int             `json:"soundVolume"`      // 0..100, default 80
-	SoundIncoming      string          `json:"soundIncoming"`    // pop | chime | bell | radar | success | alert | system | none
+	SoundIncoming      string          `json:"soundIncoming"`    // duang | pop | chime | bell | radar | success | alert | system | none
 	SoundCompleted     string          `json:"soundCompleted"`   // success | chime | bell | pop | radar | alert | system | none
 	SoundAttention     string          `json:"soundAttention"`   // alert | chime | bell | pop | radar | success | system | none
 	DNDEnabled         bool            `json:"dndEnabled"`
@@ -404,6 +411,7 @@ type AppSettings struct {
 	DNDEnd             string          `json:"dndEnd"`   // "08:00"
 	IsolationPolicy    IsolationPolicy `json:"isolationPolicy"`
 	RetentionDays      int             `json:"retentionDays"`
+	AutoArchiveDays    int             `json:"autoArchiveDays"` // >0: auto-archive finished history after N days (default 14); -1: disabled
 
 	// Source Filters & Complete Dida365 / Yunxiao / DingTalk Configs (§4.1–§4.2)
 	DidaIncludeLists     []string `json:"didaIncludeLists"`
@@ -478,8 +486,16 @@ type AppSettings struct {
 	PolishAPIKey         string                        `json:"polishApiKey,omitempty"`
 	HasPolishAPIKey      bool                          `json:"hasPolishApiKey,omitempty"`
 	PolishModel          string                        `json:"polishModel,omitempty"`
+	DefaultWorkspace     string                        `json:"defaultWorkspace,omitempty"` // default repo/workspace dir (or "__noncode__" or "" for auto)
+	PromptTemplates      []PromptTemplate              `json:"promptTemplates,omitempty"`
 	Repos                []RepoEntry                   `json:"repos"`
 	StationOverrides     map[StationID]StationOverride `json:"stationOverrides"`
+}
+
+// PromptTemplate is a reusable user-defined dispatch note snippet.
+type PromptTemplate struct {
+	Label string `json:"label"`
+	Text  string `json:"text"`
 }
 
 // DefaultSettings returns the requirements-compliant initial configuration.
@@ -502,7 +518,7 @@ func DefaultSettings() AppSettings {
 		IncomingToastSec:       5,
 		SoundEnabled:           true,
 		SoundVolume:            80,
-		SoundIncoming:          "pop",
+		SoundIncoming:          "duang",
 		SoundCompleted:         "success",
 		SoundAttention:         "alert",
 		DNDEnabled:             true,
@@ -510,6 +526,7 @@ func DefaultSettings() AppSettings {
 		DNDEnd:                 "08:00",
 		IsolationPolicy:        IsolationHardDeny,
 		RetentionDays:          30,
+		AutoArchiveDays:        14,
 		DidaIncludeLists:       []string{},
 		ExcludedDidaLists:      []string{},
 		DidaIncludeInbox:       true,
@@ -742,34 +759,69 @@ type DashboardTaskItem struct {
 	Title       string `json:"title"`
 	Status      string `json:"st"`
 	SourceLabel string `json:"srcLbl"`
+	Project     string `json:"project,omitempty"`
 	StationName string `json:"bayName,omitempty"`
 	ElapsedSec  int    `json:"sec"`
 	Summary     string `json:"summary,omitempty"`
 	CompletedAt string `json:"completedAt,omitempty"` // local MM-DD HH:MM or HH:MM
 }
 
+// DashboardFocusItem highlights an urgent task that needs immediate action from the Dashboard.
+type DashboardFocusItem struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Status      string `json:"st"`
+	Category    string `json:"category"` // attention | due | high_inbox
+	Reason      string `json:"reason"`
+	SourceLabel string `json:"srcLbl"`
+	Project     string `json:"project,omitempty"`
+	Requester   string `json:"requester,omitempty"`
+	StationName string `json:"bayName,omitempty"`
+	Due         string `json:"due,omitempty"`
+	Priority    int    `json:"priority,omitempty"`
+	CanQuickRun bool   `json:"canQuickRun,omitempty"`
+}
+
+// DashboardGroupStat aggregates task load by project/channel or requester.
+type DashboardGroupStat struct {
+	Name       string `json:"name"`
+	Total      int    `json:"total"`
+	Open       int    `json:"open"`
+	Completed  int    `json:"completed"`
+	ElapsedSec int    `json:"elapsedSec"`
+}
+
 // DashboardStats holds all aggregated metrics for the StarHelm Data Dashboard panel.
 type DashboardStats struct {
-	Days               int                    `json:"days"`
-	GeneratedAt        string                 `json:"generatedAt"`
-	TotalTasks         int                    `json:"totalTasks"`
-	InboxCount         int                    `json:"inboxCount"`
-	OverdueCount       int                    `json:"overdueCount"`
-	RunningCount       int                    `json:"runningCount"`
-	QueuedCount        int                    `json:"queuedCount"`
-	NeedsMeCount       int                    `json:"needsMeCount"`
-	ReviewCount        int                    `json:"reviewCount"`
-	TodayCompleted     int                    `json:"todayCompleted"`
-	YesterdayCompleted int                    `json:"yesterdayCompleted"`
-	RangeCompleted     int                    `json:"rangeCompleted"`
-	RangeCreated       int                    `json:"rangeCreated"`
-	AllCompleted       int                    `json:"allCompleted"`
-	TodayElapsedSec    int                    `json:"todayElapsedSec"`
-	RangeElapsedSec    int                    `json:"rangeElapsedSec"`
-	AvgElapsedSec      int                    `json:"avgElapsedSec"`
-	Daily              []DashboardDailyPoint  `json:"daily"`
-	BySource           []DashboardSourceStat  `json:"bySource"`
-	ByStation          []DashboardStationStat `json:"byStation"`
-	TodayDone          []DashboardTaskItem    `json:"todayDone"`
-	RecentDone         []DashboardTaskItem    `json:"recentDone"`
+	Days                  int                    `json:"days"`
+	GeneratedAt           string                 `json:"generatedAt"`
+	TotalTasks            int                    `json:"totalTasks"`
+	InboxCount            int                    `json:"inboxCount"`
+	OverdueCount          int                    `json:"overdueCount"`
+	RunningCount          int                    `json:"runningCount"`
+	QueuedCount           int                    `json:"queuedCount"`
+	NeedsMeCount          int                    `json:"needsMeCount"`
+	ReviewCount           int                    `json:"reviewCount"`
+	FailedCount           int                    `json:"failedCount"`
+	PendingWritebackCount int                    `json:"pendingWritebackCount"`
+	AvgInboxWaitSec       int                    `json:"avgInboxWaitSec"`
+	NetCleared            int                    `json:"netCleared"`
+	TodayCompleted        int                    `json:"todayCompleted"`
+	YesterdayCompleted    int                    `json:"yesterdayCompleted"`
+	RangeCompleted        int                    `json:"rangeCompleted"`
+	RangeCreated          int                    `json:"rangeCreated"`
+	AllCompleted          int                    `json:"allCompleted"`
+	TodayElapsedSec       int                    `json:"todayElapsedSec"`
+	RangeElapsedSec       int                    `json:"rangeElapsedSec"`
+	AvgElapsedSec         int                    `json:"avgElapsedSec"`
+	Daily                 []DashboardDailyPoint  `json:"daily"`
+	BySource              []DashboardSourceStat  `json:"bySource"`
+	ByStation             []DashboardStationStat `json:"byStation"`
+	ByProject             []DashboardGroupStat   `json:"byProject"`
+	ByRequester           []DashboardGroupStat   `json:"byRequester"`
+	FocusItems            []DashboardFocusItem   `json:"focusItems"`
+	TodayDone             []DashboardTaskItem    `json:"todayDone"`
+	RecentDone            []DashboardTaskItem    `json:"recentDone"`
+	WeeklyDone            []DashboardTaskItem    `json:"weeklyDone"`
+	WeeklyActive          []DashboardTaskItem    `json:"weeklyActive"`
 }

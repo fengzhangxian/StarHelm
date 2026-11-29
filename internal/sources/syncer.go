@@ -250,16 +250,16 @@ func (s *Syncer) FetchYunxiaoStatuses(ctx context.Context, cfg domain.AppSetting
 	return defaultYunxiaoStatuses()
 }
 
-// CloseRemoteTask closes/completes a task directly on Dida365 or Yunxiao with an optional closing note.
-func (s *Syncer) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) error {
+// CloseRemoteTask closes/completes/transitions a task directly on Dida365 or Yunxiao with an optional closing note and target status.
+func (s *Syncer) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
 			if tm, ok := a.(TaskManagerAdapter); ok {
-				return tm.CloseRemoteTask(ctx, cfg, task, note)
+				return tm.CloseRemoteTask(ctx, cfg, task, note, targetStatusID, targetStatusName)
 			}
 		}
 	}
-	return fmt.Errorf("来源 %s 暂不支持远端关闭", task.Source)
+	return "", "", fmt.Errorf("来源 %s 暂不支持远端关闭", task.Source)
 }
 
 func (s *Syncer) Statuses() []domain.SourceStatus {
@@ -276,15 +276,21 @@ func (s *Syncer) Statuses() []domain.SourceStatus {
 
 // Writeback invokes the matching source adapter with idempotency protection (§4.7 / F4).
 func (s *Syncer) Writeback(ctx context.Context, cfg domain.AppSettings, task domain.Task, note string) (manualHint string, err error) {
+	_, _, hint, err := s.WritebackWithStatus(ctx, cfg, task, note, "", "")
+	return hint, err
+}
+
+// WritebackWithStatus invokes the matching source adapter with idempotency protection and an optional target workflow status.
+func (s *Syncer) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (resolvedID, resolvedName, manualHint string, err error) {
 	if task.WritebackKey == "" {
 		task.WritebackKey = fmt.Sprintf("%s:%s:%s", task.Source, task.ExternalID, task.ID)
 	}
 	already, err := s.store.HasWritebackKey(ctx, task.WritebackKey)
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
 	if already {
-		return "该任务已完成幂等回写，已跳过重复写入。", nil
+		return "", "", "该任务已完成幂等回写，已跳过重复写入。", nil
 	}
 
 	var target SourceAdapter
@@ -299,17 +305,25 @@ func (s *Syncer) Writeback(ctx context.Context, cfg domain.AppSettings, task dom
 		}
 	}
 	if target == nil {
-		return "", fmt.Errorf("未找到来源 %s 的回写适配器", task.Source)
+		return "", "", "", fmt.Errorf("未找到来源 %s 的回写适配器", task.Source)
 	}
 
-	hint, err := target.Writeback(ctx, cfg, task, note)
+	if sw, ok := target.(StatusAwareWritebackAdapter); ok {
+		resolvedID, resolvedName, manualHint, err = sw.WritebackWithStatus(ctx, cfg, task, note, targetStatusID, targetStatusName)
+	} else {
+		manualHint, err = target.Writeback(ctx, cfg, task, note)
+		if err == nil && target.ID() == "dida365" {
+			resolvedID = "completed"
+			resolvedName = "已完成"
+		}
+	}
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
 	if err := s.store.RecordWritebackSuccess(ctx, task.WritebackKey, task.ID, task.Source, task.ExternalID, note); err != nil {
-		return hint, err
+		return resolvedID, resolvedName, manualHint, err
 	}
-	return hint, nil
+	return resolvedID, resolvedName, manualHint, nil
 }
 
 func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAdapter) (domain.SourceStatus, []domain.Task) {

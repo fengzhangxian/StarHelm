@@ -32,20 +32,23 @@ func TestGetDashboardStatsAggregation(t *testing.T) {
 	seed := []domain.Task{
 		{
 			ID: "t_done_today", Source: domain.SourceYunxiao, ExternalID: "yx1", SourceLabel: "云效",
-			Title: "今天完成的云效单", Status: domain.StatusDone,
+			SourceChannel: "APP & Darwin", SourceRequester: "李婷婷",
+			Title: "今天完成的云效单", Status: domain.StatusDone, WritebackStatus: domain.WritebackPending,
 			StationID: domain.StationOrca, StationName: "Orca",
 			ElapsedSec: 300, Summary: "已完成修复并验证通过",
 			CreatedAt: todayDoneAt.Add(-time.Hour), CompletedAt: &todayDoneAt,
 		},
 		{
 			ID: "t_done_yest", Source: domain.SourceDida, ExternalID: "dd1", SourceLabel: "滴答清单",
-			Title: "昨天完成的滴答单", Status: domain.StatusDone,
+			SourceChannel: "OONA", SourceRequester: "张工",
+			Title: "昨天完成的滴答单", Status: domain.StatusDone, WritebackStatus: domain.WritebackSucceeded,
 			StationID: domain.StationT3Code, StationName: "T3 Code",
 			ElapsedSec: 180, Summary: "已输出方案",
 			CreatedAt: yestDoneAt.Add(-time.Hour), CompletedAt: &yestDoneAt,
 		},
 		{
 			ID: "t_running", Source: domain.SourceLocal, ExternalID: "l1", SourceLabel: "本地任务",
+			RepoLabel: "starhelm",
 			Title: "正在运行中的任务", Status: domain.StatusRunning,
 			StationID: domain.StationOrca, StationName: "Orca",
 			ElapsedSec: 60, StartedAt: &startedActive,
@@ -53,6 +56,7 @@ func TestGetDashboardStatsAggregation(t *testing.T) {
 		},
 		{
 			ID: "t_inbox_overdue", Source: domain.SourceDingTalkDida, ExternalID: "dt1", SourceLabel: "钉钉消息",
+			SourceChannel: "OONA", SourceRequester: "李婷婷", Priority: 5,
 			Title: "逾期未处理待办", Status: domain.StatusInbox,
 			DueAt: "2026-11-27", CreatedAt: now.AddDate(0, 0, -2),
 		},
@@ -84,6 +88,27 @@ func TestGetDashboardStatsAggregation(t *testing.T) {
 	}
 	if stats.InboxCount != 1 || stats.OverdueCount != 1 || stats.RunningCount != 1 {
 		t.Fatalf("unexpected backlog/active counts: inbox=%d overdue=%d running=%d", stats.InboxCount, stats.OverdueCount, stats.RunningCount)
+	}
+	if stats.PendingWritebackCount != 1 {
+		t.Fatalf("expected PendingWritebackCount=1 (t_done_today), got %d", stats.PendingWritebackCount)
+	}
+	if stats.AvgInboxWaitSec <= 0 {
+		t.Fatalf("expected AvgInboxWaitSec > 0 for 2-day-old inbox task, got %d", stats.AvgInboxWaitSec)
+	}
+	if stats.NetCleared != stats.RangeCompleted-stats.RangeCreated {
+		t.Fatalf("unexpected NetCleared=%d vs %d-%d", stats.NetCleared, stats.RangeCompleted, stats.RangeCreated)
+	}
+	if len(stats.FocusItems) != 1 || stats.FocusItems[0].ID != "t_inbox_overdue" || !stats.FocusItems[0].CanQuickRun {
+		t.Fatalf("unexpected FocusItems: %+v", stats.FocusItems)
+	}
+	if len(stats.ByProject) < 2 || stats.ByProject[0].Name != "OONA" || stats.ByProject[0].Open != 1 {
+		t.Fatalf("unexpected ByProject ranking: %+v", stats.ByProject)
+	}
+	if len(stats.ByRequester) != 2 || stats.ByRequester[0].Name != "李婷婷" || stats.ByRequester[0].Total != 2 {
+		t.Fatalf("unexpected ByRequester ranking: %+v", stats.ByRequester)
+	}
+	if len(stats.WeeklyDone) != 2 || len(stats.WeeklyActive) != 1 {
+		t.Fatalf("unexpected WeeklyDone=%d WeeklyActive=%d", len(stats.WeeklyDone), len(stats.WeeklyActive))
 	}
 	// Today elapsed = 300 (today done) + 60 + 120 (live running) = 480s
 	if stats.TodayElapsedSec != 480 {
