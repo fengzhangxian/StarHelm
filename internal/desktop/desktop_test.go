@@ -23,8 +23,8 @@ func TestAppIconAndFrontendURLAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("png.Decode: %v", err)
 	}
-	if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 64 {
-		t.Fatalf("expected 64x64 icon, got %v", img.Bounds())
+	if img.Bounds().Dx() != 256 || img.Bounds().Dy() != 256 {
+		t.Fatalf("expected 256x256 icon, got %v", img.Bounds())
 	}
 
 	if !isFrontendURL("mygo://localhost/") || !isFrontendURL("http://mygo.localhost/index.html") {

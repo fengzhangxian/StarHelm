@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log"
 	"net/url"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -438,7 +439,11 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		})
 
 		icon := AppIcon(false)
-		_ = win.SetIcon(icon)
+		// On Windows, let the HWND & Taskbar natively use the multi-resolution RT_GROUP_ICON #1
+		// embedded in StarHelm.exe (16..256px) instead of overriding with a single-size stretched PNG.
+		if runtime.GOOS != "windows" {
+			_ = win.SetIcon(icon)
+		}
 
 		tr, err := mygo.NewTray(mygo.TrayOptions{
 			ID:      "starhelm",
@@ -479,7 +484,6 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 		if !opts.StartSilent {
 			win.Show()
-			_ = win.SetIcon(icon)
 		}
 	})
 

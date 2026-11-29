@@ -391,7 +391,7 @@ func parseChecksumLine(content, targetName string) string {
 func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult, error) {
 	switch installKind {
 	case "windows_setup":
-		cmd := exec.Command(dstPath, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS")
+		cmd := exec.Command(dstPath, "/SILENT", "/AUTOUPDATE", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS")
 		if err := cmd.Start(); err != nil {
 			return ApplyResult{}, fmt.Errorf("无法启动安装程序: %w", err)
 		}

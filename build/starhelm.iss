@@ -70,6 +70,7 @@ Name: "{userdesktop}\星舵 StarHelm"; Filename: "{app}\StarHelm.exe"; WorkingDi
 
 [Run]
 Filename: "{app}\StarHelm.exe"; Description: "Launch 星舵 StarHelm (立即启动星舵)"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\StarHelm.exe"; Flags: nowait skipifnotsilent; Check: ShouldLaunchAfterSilent
 
 [UninstallDelete]
 Type: files; Name: "{app}\StarHelm.exe.old*"
@@ -124,5 +125,22 @@ begin
   begin
     StopRunningStarHelm;
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'StarHelm');
+  end;
+end;
+
+function ShouldLaunchAfterSilent: Boolean;
+var
+  I: Integer;
+  Arg: String;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    Arg := UpperCase(ParamStr(I));
+    if (Arg = '/AUTOUPDATE') or (Arg = '/RESTARTAPPLICATIONS') then
+    begin
+      Result := True;
+      Exit;
+    end;
   end;
 end;
