@@ -589,3 +589,55 @@ func TestOrcaNativeScreenFormattingAndMilestoneFiltering(t *testing.T) {
 		t.Fatalf("Transcript+Live stitch lost Turn 1 or duplicated Turn 2:\n%s", fullStitched)
 	}
 }
+
+func TestParseOrcaTerminalQuestion(t *testing.T) {
+	// 1. Live Antigravity/Claude multi-select Question 1/1 TUI with Write-in active
+	lines := []string{
+		"● Explored 2 files (agent-desktop/SKILL.md)",
+		"? 「继续执行」请确认你希望我现在推进哪些动作？",
+		"Question",
+		"────────────────────────────────────────────────────────",
+		"Question 1/1: 「继续执行」请确认你希望我现在推进哪些动作？",
+		"  1. [ ] (Recommended) 产出 P001 物模型注册 SQL 脚本并修正 EnvDock 测试库别名（暂不写库）",
+		"  2. [x] 直接在测试库 iot_core 注册 14 个 voice.* 物模型并更新 P001 快照",
+		"  3. [ ] 通过桌面自动化（钉钉）发送这 4 份回复给邓俊、李立龙、邵德（外部群）和伍娟娟",
+		"  4. [ ] 撰写 bffwand 实时语音通话详细设计文档（状态机、接口契约、表结构与配置）",
+		"  5. [ ] 直接拉分支开始在 bffwand 编码实现语音通话服务端（家长→手表单向）",
+		"> 6. Write-in...",
+		"  Your answer:",
+		"  enter Submit · esc Back",
+		"esc to cancel                                          auto · Gemini 4 Neon · high",
+	}
+	pq := parseOrcaTerminalQuestion(lines, "")
+	if !pq.HasInteractiveMenu || !pq.MultiSelect || !pq.InWriteInMode {
+		t.Fatalf("expected interactive multi-select in write-in mode, got %+v", pq)
+	}
+	if pq.Title != "Orca 提问（Question 1/1）" || !strings.Contains(pq.Prompt, "请确认你希望我现在推进哪些动作") {
+		t.Fatalf("unexpected title/prompt: %q / %q", pq.Title, pq.Prompt)
+	}
+	if len(pq.Options) != 5 {
+		t.Fatalf("expected 5 real options (excluding Write-in...), got %d: %#v", len(pq.Options), pq.Options)
+	}
+	if pq.WriteInIndex != 6 || pq.CursorIndex != 6 || !pq.Checked[2] {
+		t.Fatalf("unexpected indices/checked state: writeIn=%d cursor=%d checked=%+v", pq.WriteInIndex, pq.CursorIndex, pq.Checked)
+	}
+
+	// 2. Approval prompt with single-select numbered options
+	appLines := []string{
+		"Do you want to proceed with git push?",
+		"❯ 1. Yes",
+		"  2. Yes, allow all in this session",
+		"  3. No",
+		"↑/↓ Navigate · enter Submit",
+	}
+	pq2 := parseOrcaTerminalQuestion(appLines, "")
+	if !pq2.HasInteractiveMenu || pq2.MultiSelect || !pq2.IsApproval || len(pq2.Options) != 3 || pq2.CursorIndex != 1 {
+		t.Fatalf("unexpected approval parse: %+v", pq2)
+	}
+
+	// 3. Free-text waiting state with no numbered menu falls back to lastAssistantMsg (zero fake options)
+	pq3 := parseOrcaTerminalQuestion([]string{"────────────────────────────────", "> "}, "请确认首期是否包含双向通话？")
+	if pq3.HasInteractiveMenu || len(pq3.Options) != 0 || !strings.Contains(pq3.Prompt, "双向通话") {
+		t.Fatalf("expected free-text fallback with 0 options, got %+v", pq3)
+	}
+}

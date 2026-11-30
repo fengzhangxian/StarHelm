@@ -97,6 +97,12 @@ type TerminalInteractiveHandle interface {
 	SendTerminalInput(ctx context.Context, text string, enter, interrupt, raw bool) error
 }
 
+// StructuredCheckpointHandle is optionally implemented by interactive TUI sessions (such as Orca Desktop
+// managed terminals) so structured checkpoint option selections can drive native TUI checkboxes/menus or Write-in cleanly.
+type StructuredCheckpointHandle interface {
+	ReplyCheckpointOptions(ctx context.Context, selectedOptions []string, extraText string, fallbackCombined string) error
+}
+
 // Runner launches or resumes a session on a specific agent engine.
 type Runner interface {
 	StationID() domain.StationID

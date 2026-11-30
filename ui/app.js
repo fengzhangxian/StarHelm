@@ -1387,7 +1387,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // events from the Go scheduler (with `soundPlayed` coordination), preventing phantom/duplicate sounds on
     // cold-start initial sync, CreateLocalTask, or tray-restore snapshot refreshes!
 
-    // Sync open #checkpointModal if the underlying task was aborted, closed, or resolved externally
+    // Sync open #checkpointModal if the underlying task was aborted, closed, resolved externally,
+    // OR if its activeCheckpoint prompt/options were refined from the live terminal screen!
     if ($('#checkpointModal')?.classList.contains('open') && ui.cpModalTaskId) {
       const curCpTask = taskById.get(ui.cpModalTaskId);
       if (!curCpTask || !curCpTask.activeCheckpoint || (curCpTask.st !== 'needs_me' && curCpTask.st !== 'paused')) {
@@ -1397,6 +1398,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         } else {
           ui.cpModalTaskId = '';
           closeModalLayer($('#checkpointModal'));
+        }
+      } else {
+        const prevCpTask = prevTasks.find(x => x.id === ui.cpModalTaskId);
+        const prevCpSig = prevCpTask?.activeCheckpoint ? JSON.stringify([prevCpTask.activeCheckpoint.id, prevCpTask.activeCheckpoint.title, prevCpTask.activeCheckpoint.prompt, prevCpTask.activeCheckpoint.options || []]) : '';
+        const curCpSig = JSON.stringify([curCpTask.activeCheckpoint.id, curCpTask.activeCheckpoint.title, curCpTask.activeCheckpoint.prompt, curCpTask.activeCheckpoint.options || []]);
+        if (prevCpSig !== curCpSig) {
+          $('#cpModalTitle').textContent = curCpTask.activeCheckpoint.title || '智能体需要你拍板';
+          // Drop stale selections that are no longer in the updated real option list
+          const validOpts = new Set(curCpTask.activeCheckpoint.options || []);
+          if (Array.isArray(ui.cpSelectedByTask[curCpTask.id])) {
+            ui.cpSelectedByTask[curCpTask.id] = ui.cpSelectedByTask[curCpTask.id].filter(x => validOpts.has(x));
+          }
+          renderCheckpointModalBody(true);
         }
       }
     }
@@ -1471,8 +1485,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
-    // Omit liveScreen content from structural Focus sig (only track presence) so streaming frames patch #termScreenBody
-    // in-place instead of tearing down #mainStage and wiping selection/scroll/menus!
+    const view = getTaskStreamView(t);
+    const isLiveTermView = view === 'term';
+    // Omit liveScreen content (and step/running-summary churn in live terminal view) from structural Focus sig
+    // so streaming frames and background milestone steps patch #termScreenBody in-place without tearing down #mainStage!
     return JSON.stringify([
       t.id, t.st, t.title, t.description, t.priority, t.due, t.startAt, t.progress,
       t.sourceStatus, t.sourceAssignee, t.sourceRequester, t.sourceChannel, t.sourceCreatedAt,
@@ -1481,12 +1497,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.bay || '', t.bayName || '', t.sessionId || '', t.detachable ? 1 : 0,
       t.workspacePath || '', t.repo || '', t.branchName || '',
       t.mode || '', t.model || '', t.effort || '', t.sandbox || '',
-      t.summary, t.verifyResult, fileSig,
+      (isLiveTermView && t.st === 'running') ? '' : t.summary, t.verifyResult, fileSig,
       cmtSig, mediaSig, attSig, stSig,
-      t.steps?.length || 0, lastStep ? `${lastStep.id || ''}:${lastStep.ts || ''}:${lastStep.title || ''}` : '',
+      isLiveTermView ? 0 : (t.steps?.length || 0),
+      isLiveTermView ? '' : (lastStep ? `${lastStep.id || ''}:${lastStep.ts || ''}:${lastStep.title || ''}` : ''),
       t.liveScreen ? 1 : 0,
-      getTaskStreamView(t),
-      t.activeCheckpoint?.id || '', t.tags?.join(',') || ''
+      view,
+      t.activeCheckpoint ? `${t.activeCheckpoint.id || ''}:${t.activeCheckpoint.prompt || ''}:${(t.activeCheckpoint.options || []).join('|')}` : '', t.tags?.join(',') || ''
     ]);
   }
 
@@ -2513,7 +2530,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const s = stripAnsiPlain(line).trim();
     if (!s) return false;
     if (/^[└╰│|]?\s*tip:/i.test(s)) return true;
-    if (/^[\s│|]*[●○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏::\u2800-\u28FF]+\s*(?:working|thinking|reading|writing|running|searching|analyzing|planning|messaging|calling|invoking|executing|fetching|generating|connecting)/i.test(s)) return true;
+    if (/^[\s│|]*[●○•·*✶✻✽✢✳◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏::\u2800-\u28FF]+\s*(?:working|thinking|reading|writing|running|searching|analyzing|planning|messaging|calling|invoking|executing|fetching|generating|connecting)/i.test(s)) return true;
+    if (/^[\s│|]*[●○•·*✶✻✽✢✳◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\u2800-\u28FF]+\s+\S.{0,80}\((?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/i.test(s)) return true;
     if (/^(?:working|thinking|reading file|writing file|running|calling mcp tool|calling tool)\s*(?:·|\.{2,})/i.test(s)) return true;
     if (/^[\s│|]*●\s*Agent\(/i.test(s) || /^>\s*\|\s*●\s*Agent\(/i.test(s)) return true;
     return false;
@@ -2586,6 +2604,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tr = stripAnsiPlain(rawLines[rawLines.length - 1]).trim();
       if (!tr) { rawLines.pop(); continue; }
       if (isPowerlineStatusLine(tr)) { pillLines.unshift(rawLines.pop()); continue; }
+      if (isTermActivityLine(tr)) { activityLines.unshift(tr); rawLines.pop(); continue; }
       if (isTermHintOrModeLine(tr)) { hintLines.unshift(stripAnsiPlain(rawLines.pop()).trim()); continue; }
       break;
     }
@@ -2934,14 +2953,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<div class="term-line">${highlightTermInline(esc(line))}</div>`;
   }
 
-  function renderTermActivityHTML(activityLines) {
-    if (!activityLines || !activityLines.length) return '';
-    return activityLines.map(ln => {
-      const cls = /^[└╰│|]?\s*tip:/i.test(ln) ? 'is-tip' : /Agent\(/.test(ln) ? 'is-agent' : 'is-spin';
-      let inner = highlightTermInline(esc(ln));
-      inner = inner.replace(/^(\s*)([●•])(\s+)/, '$1<span class="term-act-dot">$2</span>$3');
-      return `<div class="term-act-line ${cls}">${inner}</div>`;
-    }).join('');
+  function renderTermActivityHTML(activityLines, isRunning) {
+    const list = Array.isArray(activityLines) ? activityLines.filter(Boolean) : [];
+    if (!list.length) {
+      return isRunning ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>实时输出中…</div>` : '';
+    }
+    // Always render a single primary activity line so #termActivityBar keeps a rock-steady 28px height
+    // and never bounces #termScreenBody / #termPromptBox up and down during streaming!
+    const primary = list.filter(l => !/^[└╰│|]?\s*tip:/i.test(l)).slice(-1)[0] || list[list.length - 1];
+    const cls = /^[└╰│|]?\s*tip:/i.test(primary) ? 'is-tip' : /Agent\(/.test(primary) ? 'is-agent' : 'is-spin';
+    let inner = highlightTermInline(esc(primary));
+    inner = inner.replace(/^(\s*)([●•·*✶✻✽✢✳])(\s+)/, '$1<span class="term-act-dot">$2</span>$3');
+    return `<div class="term-act-line ${cls}">${inner}</div>`;
   }
 
   function renderTermPillsHTML(pillRows) {
@@ -3392,17 +3415,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
   }
 
-  // Fast incremental DOM append when streaming only adds plain lines to the bottom (600-line frame: 40ms -> ~1.5ms!)
+  // Fast incremental tail-patch when streaming modifies or appends plain lines at the bottom
+  // (avoids full innerHTML teardown & scrollTop=0 reset on every token update!).
   function tryIncrementalAppendTermLines(termBody, nextLines) {
     const prevLines = termBody._renderedLines;
-    if (!Array.isArray(prevLines) || prevLines.length < 16 || nextLines.length <= prevLines.length) return false;
-    if (nextLines.length - prevLines.length > 60) return false;
-    if (termBody.querySelector('.term-tui-panel, .term-empty, .is-echo')) return false;
-    for (let i = prevLines.length - 1; i >= 0; i--) {
-      if (prevLines[i] !== nextLines[i]) return false;
-    }
+    if (!Array.isArray(prevLines) || prevLines.length < 4 || !Array.isArray(nextLines) || !nextLines.length) return false;
+    if (termBody.children.length !== prevLines.length) return false;
+    if (termBody.querySelector('.term-tui-panel, .term-table-block, .term-empty, .is-echo')) return false;
+    const minLen = Math.min(prevLines.length, nextLines.length);
+    let firstDiff = 0;
+    while (firstDiff < minLen && prevLines[firstDiff] === nextLines[firstDiff]) firstDiff++;
+    if (firstDiff === prevLines.length && firstDiff === nextLines.length) return true;
+    // Allow tail edits within the last 12 lines and up to 80 newly appended lines
+    if (firstDiff < Math.max(0, prevLines.length - 12)) return false;
+    if (nextLines.length - firstDiff > 80) return false;
     let inFence = false;
-    for (let i = 0; i < prevLines.length; i++) {
+    for (let i = 0; i < firstDiff; i++) {
       const s = String(prevLines[i] || '');
       if (!inFence) {
         if (/^\s*```([A-Za-z0-9_+-]*)\s*$/.test(s)) inFence = true;
@@ -3412,14 +3440,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (inFence) return false;
     if (extractTermTUIPanel(nextLines)) return false;
-    const added = nextLines.slice(prevLines.length);
-    for (let i = Math.max(0, prevLines.length - 2); i < prevLines.length; i++) {
+    for (let i = Math.max(0, firstDiff - 2); i < firstDiff; i++) {
       if (isTermAsciiTableLine(prevLines[i])) return false;
     }
-    for (let i = 0; i < added.length; i++) {
-      if (isTermAsciiTableLine(added[i]) || /^\s*```/.test(String(added[i] || ''))) return false;
+    const tail = nextLines.slice(firstDiff);
+    for (let i = 0; i < tail.length; i++) {
+      if (isTermAsciiTableLine(tail[i]) || /^\s*```/.test(String(tail[i] || ''))) return false;
     }
-    termBody.insertAdjacentHTML('beforeend', added.map(formatTermLineCached).join(''));
+    while (termBody.children.length > firstDiff) {
+      termBody.lastElementChild.remove();
+    }
+    if (tail.length) {
+      termBody.insertAdjacentHTML('beforeend', tail.map(formatTermLineCached).join(''));
+    }
     termBody._renderedLines = nextLines;
     return true;
   }
@@ -3432,7 +3465,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const termDraft = ui.drafts['term:' + t.id] || '';
     const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
     const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
-    const actHtml = renderTermActivityHTML(parts.activityLines);
+    const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
     const pillsHtml = renderTermPillsHTML(parts.pillRows);
     return `
       <div class="term-shell${ui.termExpanded ? ' is-expanded' : ''}${ui.termCompactMode ? ' is-compact-term' : ''}" id="termShell" data-term-task="${esc(t.id)}"${canInteract ? ` data-drop-scope="term:${esc(t.id)}"` : ''}>
@@ -3585,7 +3618,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     line.textContent = '> ' + txt.trim();
     bodyEl.appendChild(line);
     bodyEl.dataset.echoOptimistic = String(Date.now());
-    bodyEl.scrollTop = bodyEl.scrollHeight;
+    pinScrollToBottom(bodyEl);
   }
 
   function positionTermSlashMenu(menu, inp) {
@@ -4782,6 +4815,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
 
+    const prevMountedTerm = $('#termScreenBody');
+    if (prevMountedTerm && ui._lastTermTaskId === t.id) {
+      ui._lastTermScrollTop = prevMountedTerm.scrollTop;
+      setScrollStickyBottom(prevMountedTerm, isScrollStickyBottom(prevMountedTerm));
+    }
+    const prevMountedStream = $('#streamScroll');
+    if (prevMountedStream && ui._lastStreamTaskId === t.id) {
+      ui._lastStreamScrollTop = prevMountedStream.scrollTop;
+      setScrollStickyBottom(prevMountedStream, isScrollStickyBottom(prevMountedStream));
+    }
+
     ensureTaskMeta(t.id, false);
     const isDt = t.source === 'dingtalk_dida';
     const canClose = t.st !== 'done' && t.st !== 'archived' && t.st !== 'cancelled';
@@ -4881,7 +4925,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (t.st === 'needs_me' || t.st === 'paused') {
       const cp = t.activeCheckpoint;
       const cpDraft = ui.drafts['cp:' + t.id] || '';
-      const opts = cp?.options?.length ? cp.options : ['继续执行', '仅保留本地改动，不推送'];
+      const opts = Array.isArray(cp?.options) ? cp.options.map(o => String(o || '').trim()).filter(Boolean) : [];
       callout = `
         <div class="action-card warn">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -4892,17 +4936,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <button class="btn primary" data-open-cp-modal="${esc(t.id)}" style="height:26px;font-size:11.5px">打开居中决策弹窗（支持贴图/拖文件/多选）</button>
             </div>
           </div>
-          <p>${parseCode(cp?.prompt || '请补充回复以继续推进当前任务。')}</p>
+          <div class="cp-prompt-md md-prose">${renderMarkdown(cp?.prompt || '请补充回复以继续推进当前任务。', t.id)}</div>
           ${cp?.command ? `<div class="step-diff" style="border-radius:6px;border:1px solid var(--line)">${esc(cp.command)}</div>` : ''}
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${opts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
             ${opts.map(opt => {
               const isRisk = cp?.highRisk && opt.includes('放行');
               const armed = isRisk && ui.pushArmedId === `${t.id}:${cp?.id || ''}:${opt}`;
               return `<button class="btn ${isRisk ? 'primary' : ''}" data-cp-opt="${esc(t.id)}" data-opt="${esc(opt)}" data-risk="${isRisk ? '1' : '0'}">${armed ? '再次点击确认放行' : esc(opt)}</button>`;
             }).join('')}
-          </div>
+          </div>` : ''}
           <div style="display:flex;gap:6px">
-            <input id="cpAnswerInput" type="text" class="native-input" value="${esc(cpDraft)}" placeholder="或直接输入文字回复智能体..." />
+            <input id="cpAnswerInput" type="text" class="native-input" value="${esc(cpDraft)}" placeholder="${opts.length ? '或直接输入文字回复智能体...' : '输入回复内容给智能体...'}" />
             <button class="btn primary" data-cp-send="${esc(t.id)}">提交回复</button>
           </div>
         </div>`;
@@ -5147,30 +5191,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const termBody = $('#termScreenBody');
     if (termBody) {
-      if (ui._lastTermTaskId !== t.id || ui._wasTermNearBottom !== false) {
-        termBody.scrollTop = termBody.scrollHeight;
-      } else if (typeof ui._lastTermScrollTop === 'number') {
-        termBody.scrollTop = ui._lastTermScrollTop;
-      }
+      ensureScrollStickyObserver(termBody);
+      const switchedTask = ui._lastTermTaskId !== t.id;
+      const shouldStick = switchedTask || getSavedScrollSticky(termBody, ui._wasTermNearBottom !== false);
       ui._lastTermTaskId = t.id;
-      termBody.onscroll = () => {
-        ui._lastTermScrollTop = termBody.scrollTop;
-        ui._wasTermNearBottom = (termBody.scrollHeight - termBody.scrollTop - termBody.clientHeight) < 40;
-      };
+      if (shouldStick) {
+        pinScrollToBottom(termBody);
+      } else {
+        setScrollStickyBottom(termBody, false);
+        if (typeof ui._lastTermScrollTop === 'number') {
+          termBody.scrollTop = ui._lastTermScrollTop;
+        }
+      }
       syncScrollBottomBtn(termBody);
     }
     const sc = $('#streamScroll');
     if (sc) {
-      if (ui._lastStreamTaskId !== t.id || ui._wasStreamNearBottom !== false) {
-        sc.scrollTop = sc.scrollHeight;
-      } else if (typeof ui._lastStreamScrollTop === 'number') {
-        sc.scrollTop = ui._lastStreamScrollTop;
-      }
+      ensureScrollStickyObserver(sc);
+      const switchedTask = ui._lastStreamTaskId !== t.id;
+      const shouldStick = switchedTask || getSavedScrollSticky(sc, ui._wasStreamNearBottom !== false);
       ui._lastStreamTaskId = t.id;
-      sc.onscroll = () => {
-        ui._lastStreamScrollTop = sc.scrollTop;
-        ui._wasStreamNearBottom = (sc.scrollHeight - sc.scrollTop - sc.clientHeight) < 48;
-      };
+      if (shouldStick) {
+        pinScrollToBottom(sc);
+      } else {
+        setScrollStickyBottom(sc, false);
+        if (typeof ui._lastStreamScrollTop === 'number') {
+          sc.scrollTop = ui._lastStreamScrollTop;
+        }
+      }
       syncScrollBottomBtn(sc);
     }
     // Automatically backfill full retained Orca scrollback history once when viewing a short viewport snapshot!
@@ -5311,7 +5359,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let mainAreaHtml = '';
     if (view === 'term') {
       const parts = renderNativeTerminalParts(t.liveScreen || '', isRunning, 0);
-      const actHtml = renderTermActivityHTML(parts.activityLines);
+      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
       const pillsHtml = renderTermPillsHTML(parts.pillRows);
       const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
       const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
@@ -5414,16 +5462,49 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function syncFocusTerminalInPlace(t, isPrepend) {
     const termBody = $('#termScreenBody');
     if (!termBody || !t) return;
+    ensureScrollStickyObserver(termBody);
     const selObj = window.getSelection?.();
     const userSelectingInTerm = Boolean(selObj && selObj.toString().length > 0 && termBody.contains(selObj.anchorNode));
-    const hadOptimistic = Boolean(termBody.dataset.tuiOptimistic || termBody.dataset.echoOptimistic);
+    const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
+    const hadOptimistic = Boolean(hadTuiOptimistic || termBody.dataset.echoOptimistic);
     const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0');
     if (termBody.dataset.rawSig === rawHash && !isPrepend && !hadOptimistic) return;
+    const stickBottom = isScrollStickyBottom(termBody);
     const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 0, hadOptimistic ? '' : (termBody.dataset.mainSig || ''), true);
+    const isRunning = t.st === 'running';
+    let dockChanged = false;
+    const actBar = $('#termActivityBar');
+    if (actBar) {
+      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
+      if (actBar.dataset.sig !== actHtml) {
+        actBar.dataset.sig = actHtml;
+        actBar.innerHTML = actHtml;
+        const nextDisp = actHtml ? '' : 'none';
+        if (actBar.style.display !== nextDisp) {
+          actBar.style.display = nextDisp;
+          dockChanged = true;
+        }
+      }
+    }
+    const pillsBar = $('#termPillsBar');
+    if (pillsBar) {
+      const pillsHtml = renderTermPillsHTML(parts.pillRows);
+      // Avoid flashing #termPillsBar off during transient mid-reply frames while running
+      if (pillsHtml || !isRunning) {
+        if (pillsBar.dataset.sig !== pillsHtml) {
+          pillsBar.dataset.sig = pillsHtml;
+          pillsBar.innerHTML = pillsHtml;
+          const nextDisp = pillsHtml ? '' : 'none';
+          if (pillsBar.style.display !== nextDisp) {
+            pillsBar.style.display = nextDisp;
+            dockChanged = true;
+          }
+        }
+      }
+    }
     if (!userSelectingInTerm && (termBody.dataset.mainSig !== parts.mainSig || hadOptimistic)) {
       const prevHeight = termBody.scrollHeight;
       const prevTop = termBody.scrollTop;
-      const nearBottom = (prevHeight - prevTop - termBody.clientHeight) < 40;
       const didIncremental = !isPrepend && !hadOptimistic && tryIncrementalAppendTermLines(termBody, parts.lines);
       if (!didIncremental) {
         termBody.innerHTML = parts.lines.length
@@ -5435,36 +5516,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       termBody.dataset.rawSig = rawHash;
       delete termBody.dataset.tuiOptimistic;
       delete termBody.dataset.echoOptimistic;
-      const selTui = termBody.querySelector('.term-tui-item.is-selected');
-      if (selTui && (nearBottom || hadOptimistic)) {
+      const selTui = hadTuiOptimistic ? termBody.querySelector('.term-tui-item.is-selected') : null;
+      if (selTui) {
         selTui.scrollIntoView({ block: 'nearest' });
-      } else if (nearBottom) {
-        termBody.scrollTop = termBody.scrollHeight;
+      } else if (stickBottom) {
+        pinScrollToBottom(termBody);
       } else if (isPrepend && termBody.scrollHeight > prevHeight) {
         termBody.scrollTop = prevTop + (termBody.scrollHeight - prevHeight);
+        termBody._prevScrollTop = termBody.scrollTop;
+        termBody._prevScrollHeight = termBody.scrollHeight;
       } else {
         termBody.scrollTop = prevTop;
+        termBody._prevScrollTop = termBody.scrollTop;
+        termBody._prevScrollHeight = termBody.scrollHeight;
       }
       syncScrollBottomBtn(termBody);
     } else if (!userSelectingInTerm) {
       termBody.dataset.rawSig = rawHash;
-    }
-    const actBar = $('#termActivityBar');
-    if (actBar) {
-      const actHtml = renderTermActivityHTML(parts.activityLines);
-      if (actBar.dataset.sig !== actHtml) {
-        actBar.dataset.sig = actHtml;
-        actBar.innerHTML = actHtml;
-        actBar.style.display = actHtml ? '' : 'none';
-      }
-    }
-    const pillsBar = $('#termPillsBar');
-    if (pillsBar) {
-      const pillsHtml = renderTermPillsHTML(parts.pillRows);
-      if (pillsBar.dataset.sig !== pillsHtml) {
-        pillsBar.dataset.sig = pillsHtml;
-        pillsBar.innerHTML = pillsHtml;
-        pillsBar.style.display = pillsHtml ? '' : 'none';
+      if (dockChanged && stickBottom) {
+        pinScrollToBottom(termBody);
       }
     }
     const hlEl = $('#btnTermHintLeft');
@@ -5491,14 +5561,46 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (view === 'term') {
       const termBody = pane.querySelector('.m-pane-body.is-term');
       if (!termBody) return;
+      ensureScrollStickyObserver(termBody);
       const selObj = window.getSelection?.();
       const userSelecting = Boolean(selObj && selObj.toString().length > 0 && termBody.contains(selObj.anchorNode));
-      const hadOptimistic = Boolean(termBody.dataset.tuiOptimistic || termBody.dataset.echoOptimistic);
+      const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
+      const hadOptimistic = Boolean(hadTuiOptimistic || termBody.dataset.echoOptimistic);
       const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0');
       if (termBody.dataset.rawSig === rawHash && !hadOptimistic) return;
+      const stickBottom = isScrollStickyBottom(termBody);
       const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 0, hadOptimistic ? '' : (termBody.dataset.mainSig || ''), true);
+      const isRunning = t.st === 'running';
+      let dockChanged = false;
+      const actEl = pane.querySelector(`[data-m-act="${CSS.escape(t.id)}"]`);
+      if (actEl) {
+        const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
+        if (actEl.dataset.sig !== actHtml) {
+          actEl.dataset.sig = actHtml;
+          actEl.innerHTML = actHtml;
+          const nextDisp = actHtml ? '' : 'none';
+          if (actEl.style.display !== nextDisp) {
+            actEl.style.display = nextDisp;
+            dockChanged = true;
+          }
+        }
+      }
+      const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
+      if (pillsEl) {
+        const pillsHtml = renderTermPillsHTML(parts.pillRows);
+        if (pillsHtml || !isRunning) {
+          if (pillsEl.dataset.sig !== pillsHtml) {
+            pillsEl.dataset.sig = pillsHtml;
+            pillsEl.innerHTML = pillsHtml;
+            const nextDisp = pillsHtml ? '' : 'none';
+            if (pillsEl.style.display !== nextDisp) {
+              pillsEl.style.display = nextDisp;
+              dockChanged = true;
+            }
+          }
+        }
+      }
       if (!userSelecting && (termBody.dataset.mainSig !== parts.mainSig || hadOptimistic)) {
-        const nearBottom = (termBody.scrollHeight - termBody.scrollTop - termBody.clientHeight) < 44;
         const prevTop = termBody.scrollTop;
         const didIncremental = !hadOptimistic && tryIncrementalAppendTermLines(termBody, parts.lines);
         if (!didIncremental) {
@@ -5511,32 +5613,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         termBody.dataset.rawSig = rawHash;
         delete termBody.dataset.tuiOptimistic;
         delete termBody.dataset.echoOptimistic;
-        const selTui = termBody.querySelector('.term-tui-item.is-selected');
-        if (selTui && (nearBottom || hadOptimistic)) {
+        const selTui = hadTuiOptimistic ? termBody.querySelector('.term-tui-item.is-selected') : null;
+        if (selTui) {
           selTui.scrollIntoView({ block: 'nearest' });
+        } else if (stickBottom) {
+          pinScrollToBottom(termBody);
         } else {
-          termBody.scrollTop = nearBottom ? termBody.scrollHeight : prevTop;
+          termBody.scrollTop = prevTop;
+          termBody._prevScrollTop = termBody.scrollTop;
+          termBody._prevScrollHeight = termBody.scrollHeight;
         }
         syncScrollBottomBtn(termBody);
       } else if (!userSelecting) {
         termBody.dataset.rawSig = rawHash;
-      }
-      const actEl = pane.querySelector(`[data-m-act="${CSS.escape(t.id)}"]`);
-      if (actEl) {
-        const actHtml = renderTermActivityHTML(parts.activityLines);
-        if (actEl.dataset.sig !== actHtml) {
-          actEl.dataset.sig = actHtml;
-          actEl.innerHTML = actHtml;
-          actEl.style.display = actHtml ? '' : 'none';
-        }
-      }
-      const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
-      if (pillsEl) {
-        const pillsHtml = renderTermPillsHTML(parts.pillRows);
-        if (pillsEl.dataset.sig !== pillsHtml) {
-          pillsEl.dataset.sig = pillsHtml;
-          pillsEl.innerHTML = pillsHtml;
-          pillsEl.style.display = pillsHtml ? '' : 'none';
+        if (dockChanged && stickBottom) {
+          pinScrollToBottom(termBody);
         }
       }
       const hlEl = pane.querySelector(`[data-m-hint-l="${CSS.escape(t.id)}"]`);
@@ -5550,16 +5641,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else {
       const chatBody = pane.querySelector('.m-pane-body.is-chat');
       if (!chatBody) return;
+      ensureScrollStickyObserver(chatBody);
       const selObj = window.getSelection?.();
       const userSelecting = Boolean(selObj && selObj.toString().length > 0 && chatBody.contains(selObj.anchorNode));
       if (userSelecting) return;
       const stepSig = `${(t.steps || []).length}:${t.steps?.length ? (t.steps[t.steps.length - 1].ts || '') + ':' + (t.steps[t.steps.length - 1].title || '').slice(-32) : ''}`;
       if (chatBody.dataset.stepSig === stepSig) return;
-      const nearBottom = (chatBody.scrollHeight - chatBody.scrollTop - chatBody.clientHeight) < 48;
+      const stickBottom = isScrollStickyBottom(chatBody);
       const prevTop = chatBody.scrollTop;
       chatBody.innerHTML = renderT3StreamHTML(t);
       chatBody.dataset.stepSig = stepSig;
-      chatBody.scrollTop = nearBottom ? chatBody.scrollHeight : prevTop;
+      if (stickBottom) {
+        pinScrollToBottom(chatBody);
+      } else {
+        chatBody.scrollTop = prevTop;
+      }
       syncScrollBottomBtn(chatBody);
       hydrateInlineImages(chatBody);
     }
@@ -5611,8 +5707,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = p.dataset.zoom;
       const b = p.querySelector('.m-pane-body');
       if (tid && b) {
-        const nearBottom = (b.scrollHeight - b.scrollTop - b.clientHeight) < 48;
-        prevScrolls[tid] = { nearBottom, top: b.scrollTop };
+        prevScrolls[tid] = { stick: isScrollStickyBottom(b), top: b.scrollTop };
       }
     });
     const list = getMatrixTasks();
@@ -5635,8 +5730,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = p.dataset.zoom;
       const b = p.querySelector('.m-pane-body');
       if (!b) return;
+      ensureScrollStickyObserver(b);
       const prev = prevScrolls[tid];
-      b.scrollTop = (!prev || prev.nearBottom) ? b.scrollHeight : prev.top;
+      const shouldStick = prev ? prev.stick : getSavedScrollSticky(b, true);
+      if (shouldStick) {
+        pinScrollToBottom(b);
+      } else {
+        setScrollStickyBottom(b, false);
+        if (prev) b.scrollTop = prev.top;
+      }
+      syncScrollBottomBtn(b);
     });
     $('#matrixWrap')?.querySelectorAll('.term-cmd-input, .m-chat-input').forEach(el => autoGrowTextarea(el));
     $('#matrixWrap')?.addEventListener('scroll', scheduleMatrixLinks, { passive: true });
@@ -8048,6 +8151,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (targetIdx === -1) targetIdx = prompts.length - 1;
       }
       const el = prompts[targetIdx];
+      delete body.dataset.autoScrollingBottom;
+      setScrollStickyBottom(body, false);
       body.scrollTo({ top: Math.max(0, offsets[targetIdx] - 12), behavior: 'smooth' });
       el.classList.remove('is-jump-flash');
       void el.offsetWidth;
@@ -9172,8 +9277,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ? $('#streamScroll')
           : scrollBottomBtn.closest('.m-pane')?.querySelector('.m-pane-body');
       if (sc) {
-        sc.dataset.autoScrollingBottom = '1';
-        sc.scrollTo({ top: sc.scrollHeight, behavior: 'smooth' });
+        setScrollStickyBottom(sc, true);
+        if (sc.id === 'termScreenBody' || sc.classList?.contains('is-term')) {
+          delete sc.dataset.autoScrollingBottom;
+          pinScrollToBottom(sc);
+        } else {
+          sc.dataset.autoScrollingBottom = '1';
+          sc.dataset.progScrollUntil = String(performance.now() + 450);
+          sc.scrollTo({ top: sc.scrollHeight, behavior: 'smooth' });
+        }
       }
       scrollBottomBtn.classList.remove('is-visible');
       return;
@@ -9230,7 +9342,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         chatBody.insertAdjacentHTML('beforeend',
           `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble">${esc(label)}</div><span class="t3-turn-ts">刚刚</span></div>` +
           `<div class="t3-pending-pill"><i class="s-dot run pulse"></i><span>正在送达并等待响应…</span></div>`);
-        chatBody.scrollTop = chatBody.scrollHeight;
+        pinScrollToBottom(chatBody);
       }
       try {
         const snap = await callBackend('sendSteer', {
@@ -9560,7 +9672,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         spine.insertAdjacentHTML('beforeend',
           `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble">${esc(label)}</div><span class="t3-turn-ts">刚刚</span></div>` +
           `<div class="t3-pending-pill"><i class="s-dot run pulse"></i><span>正在送达并等待响应…</span></div>`);
-        if (sc) sc.scrollTop = sc.scrollHeight;
+        if (sc) pinScrollToBottom(sc);
       }
       try {
         const snap = await callBackend('sendSteer', payload);
@@ -9635,7 +9747,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await runGuardedAction('cpReply:' + tid, cpo, async () => {
         ui.pushArmedId = '';
         try {
-          setSnapshot(await callBackend('replyCheckpoint', { taskId: tid, answer: cpo.dataset.opt }));
+          setSnapshot(await callBackend('replyCheckpoint', { taskId: tid, options: [cpo.dataset.opt], answer: '' }));
           toast('已回送决定，任务恢复执行');
         } catch (err) { toast('回送决定失败：' + (err?.message || err)); }
       });
@@ -10402,10 +10514,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       cpDeskBtn.style.display = isDesk ? 'inline-flex' : 'none';
       cpDeskBtn.textContent = t.bay === 'orca' ? '在 Orca 桌面端查看' : '在 T3 Code 桌面端查看';
     }
-    const recentSteps = (t.steps || []).slice(-4);
+    const steps = t.steps || [];
+    // Surface the agent's latest OUT analysis/conclusion (rendered as rich Markdown) so the user sees the real context behind the question!
+    let latestOut = null;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i]?.kind === 'OUT' && String(steps[i].title || '').trim()) {
+        latestOut = steps[i];
+        break;
+      }
+    }
+    const recentWorkSteps = steps.filter(s => s && s.kind !== 'OUT').slice(-4);
     const files = t.files || [];
-    const opts = (cp.options && cp.options.length) ? cp.options : ['继续执行', '仅保留本地改动，不推送'];
-    const curSel = ui.cpSelectedByTask[t.id] || [];
+    // Never invent fake hardcoded options when the agent asked a free-text question!
+    const opts = Array.isArray(cp.options) ? cp.options.map(o => String(o || '').trim()).filter(Boolean) : [];
+    const curSel = (ui.cpSelectedByTask[t.id] || []).filter(x => opts.includes(x));
+    ui.cpSelectedByTask[t.id] = curSel;
     const curStaged = ui.cpStagedByTask[t.id] || [];
     const savedText = preserveCurrentDom && $('#cpModalAnswer') ? $('#cpModalAnswer').value : (ui.drafts['cpmodal:' + t.id] || '');
     $('#cpModalBody').innerHTML = `
@@ -10414,16 +10537,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span>上下文信息（帮助快速判断）</span>
           <span style="font-weight:400;color:var(--text-3)">${esc([t.srcLbl, t.sourceRequester ? '提出人：' + t.sourceRequester : '', t.sourceChannel ? '来源：' + t.sourceChannel : ''].filter(Boolean).join(' · '))}</span>
         </div>
-        ${t.description ? `<div style="font-size:11.8px;color:var(--text-2);line-height:1.45;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(t.description.slice(0, 220))}${t.description.length > 220 ? '...' : ''}</div>` : ''}
-        ${recentSteps.length ? `<div class="cp-ctx-steps">${recentSteps.map(s => `<div><span style="font-family:var(--font-mono);margin-right:6px">[${esc(s.ts)}]</span><strong>${esc(s.kind)}</strong> ${esc(s.title)}</div>`).join('')}</div>` : ''}
+        ${latestOut ? `
+          <div class="cp-ctx-md md-prose">${renderMarkdown(latestOut.title, t.id)}</div>
+        ` : ''}
+        ${t.description ? `
+          <details class="cp-ctx-det"${latestOut ? '' : ' open'}>
+            <summary>${latestOut ? '查看原任务需求描述' : '任务需求描述'}</summary>
+            <div class="cp-ctx-md md-prose">${renderMarkdown(t.description, t.id)}</div>
+          </details>
+        ` : ''}
+        ${recentWorkSteps.length ? `
+          <details class="cp-ctx-det">
+            <summary>最近执行轨迹（${recentWorkSteps.length} 条）</summary>
+            <div class="cp-ctx-steps">${recentWorkSteps.map(s => `<div><span style="font-family:var(--font-mono);margin-right:6px">[${esc(s.ts)}]</span><strong>${esc(s.kind)}</strong> ${esc(s.title)}</div>`).join('')}</div>
+          </details>
+        ` : ''}
         ${files.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap">${files.slice(0, 6).map(f => `<span class="att-pill">${esc(f.name)} ${esc(f.add)} ${esc(f.del)}</span>`).join('')}</div>` : ''}
       </div>
 
       <div class="cp-prompt-box">
-        <p>${parseCode(cp.prompt || '请补充决定或材料以继续推进当前任务。')}</p>
+        <div class="cp-prompt-md md-prose">${renderMarkdown(cp.prompt || '请补充决定或材料以继续推进当前任务。', t.id)}</div>
         ${cp.command ? `<div class="step-diff" style="border-radius:6px;border:1px solid var(--line)">${esc(cp.command)}</div>` : ''}
       </div>
 
+      ${opts.length ? `
       <div class="s-field">
         <label><span>可选方案（支持勾选一项或多项）</span>${cp.highRisk ? `<span style="color:var(--warn);font-size:11px">含高危操作，勾选放行需二次确认</span>` : ''}</label>
         <div class="cp-opt-list" id="cpOptList">
@@ -10436,11 +10573,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </label>`;
           }).join('')}
         </div>
-      </div>
+      </div>` : ''}
 
       <div class="s-field">
-        <label><span>补充文字说明（可选）</span></label>
-        <textarea id="cpModalAnswer" class="native-ta" style="min-height:66px" placeholder="输入额外说明、约束、或者直接 Ctrl+V 粘贴截图...">${esc(savedText)}</textarea>
+        <label><span>${opts.length ? '补充文字说明（可选）' : '回复内容'}</span></label>
+        <textarea id="cpModalAnswer" class="native-ta" style="min-height:66px" placeholder="${opts.length ? '输入额外说明、约束、或者直接 Ctrl+V 粘贴截图...' : '输入你的回复决定，或者直接 Ctrl+V 粘贴截图...'}">${esc(savedText)}</textarea>
       </div>
 
       <div class="cp-drop-zone" id="cpDropZone" data-drop-scope="cp">
@@ -10451,6 +10588,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         ${renderStagedChips(curStaged, 'cp')}
       </div>`;
+
+    hydrateInlineImages($('#cpModalBody'));
 
     $('#cpOptList')?.querySelectorAll('input[type="checkbox"]').forEach(chk => {
       chk.onchange = () => {
@@ -12920,7 +13059,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
           const view = getTaskStreamView(t);
           const sc = $('#streamScroll');
-          const nearBottom = !sc || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 48);
+          const stickBottom = !sc || isScrollStickyBottom(sc);
           const spine = $('#traceSpine');
           if (spine && view !== 'term') {
             if (view === 'raw') {
@@ -12931,7 +13070,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
           ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(t)}`;
           if (sc && view !== 'term') {
-            if (nearBottom) sc.scrollTop = sc.scrollHeight;
+            if (stickBottom) pinScrollToBottom(sc);
             syncScrollBottomBtn(sc);
           }
         } else if (ui.canvasMode === 'matrix') {
@@ -12943,10 +13082,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             }
             const chatBody = pane.querySelector('.m-pane-body.is-chat');
             if (chatBody) {
-              const nearBottom = (chatBody.scrollHeight - chatBody.scrollTop - chatBody.clientHeight) < 48;
+              const stickBottom = isScrollStickyBottom(chatBody);
               appendStepToT3Container(chatBody, t, payload);
               chatBody.dataset.stepSig = `${t.steps.length}:${(payload.ts || '')}:${(payload.title || '').slice(-32)}`;
-              if (nearBottom) chatBody.scrollTop = chatBody.scrollHeight;
+              if (stickBottom) pinScrollToBottom(chatBody);
               syncScrollBottomBtn(chatBody);
             }
           } else {
@@ -13113,7 +13252,101 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       setTimeout(flushDeferredRenderIfIdle, 30);
     }
   });
+  const SCROLL_STICK_THRESHOLD = 64;
   const _scrollBtnRaf = new WeakMap();
+  const _pinBottomRaf = new WeakMap();
+  const _scrollObservedEls = new WeakSet();
+  const _scrollStickResizeObs = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(entries => {
+        for (const entry of entries) {
+          const el = entry.target;
+          if (!el || !el.isConnected) {
+            _scrollStickResizeObs.unobserve(el);
+            continue;
+          }
+          if (el.dataset.stickBottom === '1' || el.dataset.autoScrollingBottom === '1') {
+            el.dataset.progScrollUntil = String(performance.now() + 200);
+            el.scrollTop = el.scrollHeight;
+            el._prevScrollTop = el.scrollTop;
+            el._prevScrollHeight = el.scrollHeight;
+            syncScrollBottomBtn(el);
+          }
+        }
+      })
+    : null;
+
+  function getScrollDistBottom(el) {
+    if (!el) return 0;
+    return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+  }
+  function getScrollStickKey(el) {
+    if (!el) return '';
+    if (el.id === 'termScreenBody') return 'term:' + (ui.selectedId || '');
+    if (el.id === 'streamScroll') return 'stream:' + (ui.selectedId || '');
+    if (el.classList?.contains('m-pane-body')) {
+      const tid = el.closest('.m-pane')?.dataset?.zoom || '';
+      return 'matrix:' + tid + ':' + (el.classList.contains('is-term') ? 'term' : 'chat');
+    }
+    return '';
+  }
+  function getSavedScrollSticky(el, defaultVal = true) {
+    const k = getScrollStickKey(el);
+    if (k && ui.scrollStickMap && Object.prototype.hasOwnProperty.call(ui.scrollStickMap, k)) {
+      return Boolean(ui.scrollStickMap[k]);
+    }
+    return defaultVal;
+  }
+  function setScrollStickyBottom(el, stick) {
+    if (!el || el.nodeType !== 1) return;
+    const on = Boolean(stick);
+    el.dataset.stickBottom = on ? '1' : '0';
+    const k = getScrollStickKey(el);
+    if (k) {
+      if (!ui.scrollStickMap) ui.scrollStickMap = Object.create(null);
+      ui.scrollStickMap[k] = on;
+    }
+    if (el.id === 'termScreenBody') ui._wasTermNearBottom = on;
+    else if (el.id === 'streamScroll') ui._wasStreamNearBottom = on;
+  }
+  function isScrollStickyBottom(el) {
+    if (!el) return true;
+    if (el.dataset.autoScrollingBottom === '1') return true;
+    if (getScrollDistBottom(el) <= SCROLL_STICK_THRESHOLD) return true;
+    if (el.dataset.stickBottom === '1') return true;
+    if (el.dataset.stickBottom === '0') return false;
+    return getSavedScrollSticky(el, true);
+  }
+  function ensureScrollStickyObserver(el) {
+    if (!el || !_scrollStickResizeObs || _scrollObservedEls.has(el)) return;
+    _scrollObservedEls.add(el);
+    _scrollStickResizeObs.observe(el);
+  }
+  function pinScrollToBottom(el) {
+    if (!el || el.nodeType !== 1) return;
+    delete el.dataset.autoScrollingBottom;
+    setScrollStickyBottom(el, true);
+    el.dataset.progScrollUntil = String(performance.now() + 220);
+    el.scrollTop = el.scrollHeight;
+    el._prevScrollTop = el.scrollTop;
+    el._prevScrollHeight = el.scrollHeight;
+    if (el.id === 'termScreenBody') ui._lastTermScrollTop = el.scrollTop;
+    else if (el.id === 'streamScroll') ui._lastStreamScrollTop = el.scrollTop;
+    if (_pinBottomRaf.has(el)) return;
+    _pinBottomRaf.set(el, requestAnimationFrame(() => {
+      _pinBottomRaf.delete(el);
+      if (!el.isConnected) return;
+      if (el.dataset.stickBottom === '1') {
+        el.dataset.progScrollUntil = String(performance.now() + 200);
+        el.scrollTop = el.scrollHeight;
+        el._prevScrollTop = el.scrollTop;
+        el._prevScrollHeight = el.scrollHeight;
+        if (el.id === 'termScreenBody') ui._lastTermScrollTop = el.scrollTop;
+        else if (el.id === 'streamScroll') ui._lastStreamScrollTop = el.scrollTop;
+      }
+      syncScrollBottomBtn(el);
+    }));
+  }
+
   function syncScrollBottomBtn(el) {
     if (!el || el.nodeType !== 1) return;
     if (_scrollBtnRaf.has(el)) return;
@@ -13129,9 +13362,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         btn = el.closest('.m-pane')?.querySelector('[data-scroll-bottom="matrix"]');
       }
       if (!btn) return;
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const dist = getScrollDistBottom(el);
       if (el.dataset.autoScrollingBottom === '1') {
-        if (dist <= 40) delete el.dataset.autoScrollingBottom;
+        if (dist <= SCROLL_STICK_THRESHOLD) {
+          delete el.dataset.autoScrollingBottom;
+          setScrollStickyBottom(el, true);
+        }
+        btn.classList.remove('is-visible');
+        return;
+      }
+      if (el.dataset.stickBottom === '1' && dist <= SCROLL_STICK_THRESHOLD) {
         btn.classList.remove('is-visible');
         return;
       }
@@ -13140,11 +13380,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
   document.addEventListener('wheel', e => {
     const sc = e.target?.closest?.('#termScreenBody, #streamScroll, .m-pane-body');
-    if (sc?.dataset?.autoScrollingBottom) delete sc.dataset.autoScrollingBottom;
-  }, { passive: true, capture: true });
-  document.addEventListener('pointerdown', e => {
-    const sc = e.target?.closest?.('#termScreenBody, #streamScroll, .m-pane-body');
-    if (sc?.dataset?.autoScrollingBottom) delete sc.dataset.autoScrollingBottom;
+    if (!sc) return;
+    if (e.deltaY < 0) {
+      if (sc.dataset.autoScrollingBottom) delete sc.dataset.autoScrollingBottom;
+      if (sc.scrollHeight > sc.clientHeight + 4) {
+        sc.dataset.progScrollUntil = '0';
+        setScrollStickyBottom(sc, false);
+      }
+    } else if (e.deltaY > 0 && getScrollDistBottom(sc) <= SCROLL_STICK_THRESHOLD) {
+      setScrollStickyBottom(sc, true);
+    }
   }, { passive: true, capture: true });
   document.addEventListener('mousedown', e => {
     if (e.target?.closest?.('.mention-popover')) {
@@ -13195,6 +13440,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       hideMdHoverTip();
     }
     if (el.id === 'termScreenBody' || el.id === 'streamScroll' || el.classList?.contains('m-pane-body')) {
+      const prevTop = typeof el._prevScrollTop === 'number' ? el._prevScrollTop : el.scrollTop;
+      const prevH = typeof el._prevScrollHeight === 'number' ? el._prevScrollHeight : el.scrollHeight;
+      el._prevScrollTop = el.scrollTop;
+      el._prevScrollHeight = el.scrollHeight;
+      const dist = getScrollDistBottom(el);
+      if (el.id === 'termScreenBody') ui._lastTermScrollTop = el.scrollTop;
+      else if (el.id === 'streamScroll') ui._lastStreamScrollTop = el.scrollTop;
+      if (el.dataset.autoScrollingBottom === '1') {
+        if (dist <= SCROLL_STICK_THRESHOLD) {
+          delete el.dataset.autoScrollingBottom;
+          setScrollStickyBottom(el, true);
+        }
+      } else if (dist <= SCROLL_STICK_THRESHOLD) {
+        setScrollStickyBottom(el, true);
+      } else if (el.scrollTop < prevTop - 4 && el.scrollHeight >= prevH - 4) {
+        // Only disarm sticky-bottom when scrollTop genuinely moved UP (wheel/scrollbar/touch/keyboard),
+        // never when content or layout expanded downward!
+        setScrollStickyBottom(el, false);
+      } else if (el.dataset.stickBottom === '1' && Number(el.dataset.progScrollUntil || 0) <= performance.now()) {
+        pinScrollToBottom(el);
+      }
       syncScrollBottomBtn(el);
     }
   }, true);

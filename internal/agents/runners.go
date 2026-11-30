@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1174,6 +1175,138 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 	return nil
 }
 
+// ReplyCheckpointOptions submits structured checkpoint selections to an Orca interactive TUI prompt
+// (driving multi-select checkboxes, single-select menus, or Write-in cleanly based on the live screen state).
+func (o *orcaSession) ReplyCheckpointOptions(ctx context.Context, selectedOptions []string, extraText string, fallbackCombined string) error {
+	o.mu.Lock()
+	if o.aborted || o.detached {
+		o.mu.Unlock()
+		return errors.New("Orca 会话已停止或已分离")
+	}
+	sid := o.sessionID
+	exePath := o.spec.ExecutablePath
+	o.mu.Unlock()
+
+	if sid == "" || strings.HasPrefix(sid, "orca_session_id:") {
+		return o.SendInput(ctx, fallbackCombined)
+	}
+
+	screen, _, _, err := ReadOrcaTerminalScreen(ctx, exePath, sid)
+	if err != nil || strings.TrimSpace(screen) == "" {
+		return o.SendInput(ctx, fallbackCombined)
+	}
+	pq := parseOrcaTerminalQuestion(strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n"), "")
+	if !pq.HasInteractiveMenu && !pq.InWriteInMode {
+		return o.SendInput(ctx, fallbackCombined)
+	}
+
+	// Mark sendInFlight & arm steer grace so watcher does not falsely mark done while keystrokes execute
+	o.mu.Lock()
+	o.sendInFlight++
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		if o.sendInFlight > 0 {
+			o.sendInFlight--
+		}
+		o.steerPending = true
+		o.steerGraceUntil = time.Now().Add(18 * time.Second)
+		o.mu.Unlock()
+		o.triggerFastRefresh()
+	}()
+
+	sendKey := func(rawSeq string, pause time.Duration) error {
+		if err := SendOrcaTerminalInput(ctx, exePath, sid, rawSeq, false, false, true); err != nil {
+			return err
+		}
+		if pause > 0 {
+			time.Sleep(pause)
+		}
+		return nil
+	}
+	moveCursor := func(from, to int) error {
+		if from <= 0 || to <= 0 || from == to {
+			return nil
+		}
+		seq := "\x1b[B"
+		steps := to - from
+		if steps < 0 {
+			seq = "\x1b[A"
+			steps = -steps
+		}
+		for i := 0; i < steps; i++ {
+			if err := sendKey(seq, 45*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Case 1: TUI is already inside Write-in (`Your answer:` prompt open) -> send verbatim text + Enter
+	if pq.InWriteInMode {
+		return SendOrcaTerminalInput(ctx, exePath, sid, strings.TrimSpace(fallbackCombined), true, false, false)
+	}
+
+	// Map selected option labels back to 1-based menu item indices
+	var matchedIndices []int
+	for _, sel := range selectedOptions {
+		selNorm := strings.TrimSpace(sel)
+		if selNorm == "" {
+			continue
+		}
+		for idx, opt := range pq.Options {
+			if strings.TrimSpace(opt) == selNorm {
+				matchedIndices = append(matchedIndices, idx+1)
+				break
+			}
+		}
+	}
+
+	curIdx := pq.CursorIndex
+	if curIdx <= 0 {
+		curIdx = 1
+	}
+	hasExtra := strings.TrimSpace(extraText) != ""
+
+	// Case 2: Multi-select checkbox menu (`1. [ ] ...`) with ONLY option checkboxes selected -> toggle & submit!
+	if pq.MultiSelect && !hasExtra && len(matchedIndices) > 0 && len(matchedIndices) == len(selectedOptions) {
+		for _, targetIdx := range matchedIndices {
+			if err := moveCursor(curIdx, targetIdx); err != nil {
+				return err
+			}
+			curIdx = targetIdx
+			if !pq.Checked[targetIdx] {
+				if err := sendKey(" ", 55*time.Millisecond); err != nil {
+					return err
+				}
+			}
+		}
+		return sendKey("\r", 80*time.Millisecond)
+	}
+
+	// Case 3: Single-select menu (`1. Yes` / `2. No`) with 1 exact option selected and no extra text -> navigate & Enter!
+	if !pq.MultiSelect && !hasExtra && len(matchedIndices) == 1 && len(selectedOptions) == 1 {
+		if err := moveCursor(curIdx, matchedIndices[0]); err != nil {
+			return err
+		}
+		return sendKey("\r", 80*time.Millisecond)
+	}
+
+	// Case 4: Custom text / attachments / mixed selection and menu offers `Write-in...` -> open Write-in & submit text!
+	if pq.WriteInIndex > 0 {
+		if err := moveCursor(curIdx, pq.WriteInIndex); err != nil {
+			return err
+		}
+		if err := sendKey("\r", 150*time.Millisecond); err != nil {
+			return err
+		}
+		return SendOrcaTerminalInput(ctx, exePath, sid, strings.TrimSpace(fallbackCombined), true, false, false)
+	}
+
+	// Fallback: send combined text directly
+	return SendOrcaTerminalInput(ctx, exePath, sid, strings.TrimSpace(fallbackCombined), true, false, false)
+}
+
 // SendOrcaTerminalInput forwards raw PTY keystrokes, interrupt signals, or submitted lines directly to an Orca terminal.
 func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, enter, interrupt, raw bool) error {
 	exePath = resolveOrcaCLIPath(exePath)
@@ -2240,29 +2373,78 @@ type orcaAgentStatus struct {
 	UpdatedAt            int64
 }
 
-func queryOrcaAgentStateOnce(ctx context.Context, exePath string, info orcaLaunchInfo) orcaAgentStatus {
-	cCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	raw, _, err := runCmdSplitOutput(cCtx, "", "", exePath, "agent", "list", "--json")
-	if err != nil {
-		return orcaAgentStatus{}
+type orcaAgentListEntry struct {
+	OrcaSessionID        string `json:"orcaSessionId"`
+	State                string `json:"state"`
+	WorktreeID           string `json:"worktreeId"`
+	PaneKey              string `json:"paneKey"`
+	LastAssistantMessage string `json:"lastAssistantMessage"`
+	UpdatedAt            int64  `json:"updatedAt"`
+}
+
+var (
+	orcaAgentCacheMu     sync.Mutex
+	orcaAgentCacheAt     time.Time
+	orcaAgentCacheExe    string
+	orcaAgentCacheItems  []orcaAgentListEntry
+	orcaAgentCacheFlight chan struct{}
+)
+
+func fetchOrcaAgentListCached(ctx context.Context, exePath string, maxAge time.Duration) []orcaAgentListEntry {
+	for {
+		orcaAgentCacheMu.Lock()
+		if maxAge > 0 && orcaAgentCacheExe == exePath && !orcaAgentCacheAt.IsZero() && time.Since(orcaAgentCacheAt) <= maxAge {
+			items := orcaAgentCacheItems
+			orcaAgentCacheMu.Unlock()
+			return items
+		}
+		if waitCh := orcaAgentCacheFlight; waitCh != nil {
+			orcaAgentCacheMu.Unlock()
+			select {
+			case <-waitCh:
+				if maxAge == 0 {
+					maxAge = 500 * time.Millisecond
+				}
+				continue
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		flight := make(chan struct{})
+		orcaAgentCacheFlight = flight
+		orcaAgentCacheMu.Unlock()
+
+		cCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		raw, _, err := runCmdSplitOutput(cCtx, "", "", exePath, "agent", "list", "--json")
+		cancel()
+
+		var parsed []orcaAgentListEntry
+		if err == nil {
+			var resp struct {
+				Result struct {
+					Agents []orcaAgentListEntry `json:"agents"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(raw, &resp) == nil {
+				parsed = resp.Result.Agents
+			}
+		}
+
+		orcaAgentCacheMu.Lock()
+		if err == nil {
+			orcaAgentCacheExe = exePath
+			orcaAgentCacheAt = time.Now()
+			orcaAgentCacheItems = parsed
+		}
+		orcaAgentCacheFlight = nil
+		close(flight)
+		orcaAgentCacheMu.Unlock()
+		return parsed
 	}
-	var resp struct {
-		Result struct {
-			Agents []struct {
-				OrcaSessionID        string `json:"orcaSessionId"`
-				State                string `json:"state"`
-				WorktreeID           string `json:"worktreeId"`
-				PaneKey              string `json:"paneKey"`
-				LastAssistantMessage string `json:"lastAssistantMessage"`
-				UpdatedAt            int64  `json:"updatedAt"`
-			} `json:"agents"`
-		} `json:"result"`
-	}
-	if json.Unmarshal(raw, &resp) != nil {
-		return orcaAgentStatus{}
-	}
-	for _, a := range resp.Result.Agents {
+}
+
+func matchOrcaAgentStatus(agents []orcaAgentListEntry, info orcaLaunchInfo) orcaAgentStatus {
+	for _, a := range agents {
 		if (info.OrcaSessionID != "" && a.OrcaSessionID == info.OrcaSessionID) ||
 			(info.PaneKey != "" && a.PaneKey == info.PaneKey) {
 			return orcaAgentStatus{Found: true, ExactMatch: true, State: strings.ToLower(a.State), LastAssistantMessage: strings.TrimSpace(a.LastAssistantMessage), OrcaSessionID: a.OrcaSessionID, UpdatedAt: a.UpdatedAt}
@@ -2271,18 +2453,30 @@ func queryOrcaAgentStateOnce(ctx context.Context, exePath string, info orcaLaunc
 	if info.WorktreeID != "" && info.PaneKey == "" && info.OrcaSessionID == "" {
 		matchIdx := -1
 		matchCnt := 0
-		for i, a := range resp.Result.Agents {
+		for i, a := range agents {
 			if a.WorktreeID == info.WorktreeID {
 				matchIdx = i
 				matchCnt++
 			}
 		}
 		if matchCnt == 1 && matchIdx >= 0 {
-			a := resp.Result.Agents[matchIdx]
+			a := agents[matchIdx]
 			return orcaAgentStatus{Found: true, ExactMatch: false, State: strings.ToLower(a.State), LastAssistantMessage: strings.TrimSpace(a.LastAssistantMessage), OrcaSessionID: a.OrcaSessionID, UpdatedAt: a.UpdatedAt}
 		}
 	}
 	return orcaAgentStatus{}
+}
+
+func queryOrcaAgentStateCached(ctx context.Context, exePath string, info orcaLaunchInfo, maxAge time.Duration) orcaAgentStatus {
+	items := fetchOrcaAgentListCached(ctx, exePath, maxAge)
+	if len(items) == 0 {
+		return orcaAgentStatus{}
+	}
+	return matchOrcaAgentStatus(items, info)
+}
+
+func queryOrcaAgentStateOnce(ctx context.Context, exePath string, info orcaLaunchInfo) orcaAgentStatus {
+	return queryOrcaAgentStateCached(ctx, exePath, info, 0)
 }
 
 func (o *orcaSession) queryOrcaAgentState(info orcaLaunchInfo) orcaAgentStatus {
@@ -2378,6 +2572,12 @@ func (o *orcaSession) watchOrcaAgent(info orcaLaunchInfo, baseUpdatedAt int64, b
 			doneTicks = 0
 			if !waitingNotified {
 				waitingNotified = true
+				promptTxt := strings.TrimSpace(lastMsg)
+				if promptTxt == "" {
+					promptTxt = "Orca 桌面端对话正在等待你的确认，请点击「在 Orca 桌面端查看会话」直接回复。"
+				} else {
+					promptTxt = truncateMarkdown(promptTxt, 1200)
+				}
 				o.emit(AgentEvent{
 					Kind: EventCheckpoint,
 					Checkpoint: &domain.Checkpoint{
@@ -2386,7 +2586,7 @@ func (o *orcaSession) watchOrcaAgent(info orcaLaunchInfo, baseUpdatedAt int64, b
 						RunID:     o.spec.RunID,
 						Kind:      "question",
 						Title:     "Orca 对话等待你回复或确认",
-						Prompt:    "Orca 桌面端对话正在等待你的确认，请点击「在 Orca 桌面端查看会话」直接回复。",
+						Prompt:    promptTxt,
 						CreatedAt: time.Now().UTC(),
 					},
 				})
@@ -2496,29 +2696,155 @@ func isOrcaTerminalGoneErr(detail string, err error) bool {
 }
 
 func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpdatedAt int64, baseLastMsg string, reattachNoPrompt, skipFullBackfill bool, emitStep func(string, string)) {
+	watchCtx, watchCancel := context.WithCancel(o.ctx)
+	defer watchCancel()
+
+	// Decouple agent-state & terminal-meta CLI queries onto an async goroutine so `orca agent list`
+	// (0.5s–4s) NEVER blocks live terminal screen rendering!
+	stateCh := make(chan orcaAgentStatus, 1)
+	go func() {
+		localInfo := info
+		metaRetries := 0
+		for {
+			if watchCtx.Err() != nil || o.isStopped() {
+				return
+			}
+			if localInfo.PaneKey == "" && metaRetries < 3 {
+				metaRetries++
+				pk, wtID := resolveOrcaTerminalMeta(watchCtx, o.spec.ExecutablePath, termID)
+				if pk != "" {
+					localInfo.PaneKey = pk
+				}
+				if wtID != "" && localInfo.WorktreeID == "" {
+					localInfo.WorktreeID = wtID
+				}
+			}
+			st := queryOrcaAgentStateCached(watchCtx, o.spec.ExecutablePath, localInfo, 1400*time.Millisecond)
+			if st.Found {
+				if st.ExactMatch && st.OrcaSessionID != "" && localInfo.OrcaSessionID == "" {
+					localInfo.OrcaSessionID = st.OrcaSessionID
+				}
+				select {
+				case stateCh <- st:
+				default:
+					select {
+					case <-stateCh:
+					default:
+					}
+					select {
+					case stateCh <- st:
+					default:
+					}
+				}
+			}
+			interval := 2400 * time.Millisecond
+			if _, fast := o.fastPollWait(); fast {
+				interval = 1200 * time.Millisecond
+			}
+			t := time.NewTimer(interval)
+			select {
+			case <-watchCtx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+	}()
+
 	var lastScreen string
 	var accScreen string
+	var lastTail []string
 	var lastAgentMsg = baseLastMsg
+	var lastAgentState string
 	seenMilestones := map[string]bool{}
 	sawWorking := false
 	observedTailChange := false
 	doneTicks := 0
 	waitingNotified := false
+	waitingStateKind := ""
+	activeCPID := ""
+	lastWaitingSig := ""
 	consecErrs := 0
 	transientWarned := false
 	didInitialBackfill := false
 	inPicker := false
-	metaRetries := 0
-	var lastStatePollAt time.Time
+	lastScreenChangeAt := time.Now()
+	var lastPollStart time.Time
+
+	emitWaitingCheckpoint := func(stateKind string) {
+		tailForParse := lastTail
+		if len(tailForParse) == 0 && lastScreen != "" {
+			tailForParse = strings.Split(lastScreen, "\n")
+		}
+		pq := parseOrcaTerminalQuestion(tailForParse, lastAgentMsg)
+		cpTitle := pq.Title
+		if cpTitle == "" {
+			if stateKind == "approval" {
+				cpTitle = "Orca 会话等待你确认授权"
+			} else {
+				cpTitle = "Orca 会话等待你回复或确认"
+			}
+		}
+		cpPrompt := pq.Prompt
+		if cpPrompt == "" {
+			cpPrompt = "Orca 桌面端智能体正在等待你的回复；可直接在下方输入回复，或点击「在 Orca 桌面端查看会话」接管。"
+		}
+		cpKind := "question"
+		if stateKind == "approval" || pq.IsApproval {
+			cpKind = "permission"
+		}
+		sig := cpKind + "|" + cpTitle + "|" + cpPrompt + "|" + strings.Join(pq.Options, "\x1f")
+		if !waitingNotified || sig != lastWaitingSig {
+			waitingNotified = true
+			waitingStateKind = stateKind
+			lastWaitingSig = sig
+			if activeCPID == "" {
+				activeCPID = "cp_" + uuid.NewString()[:8]
+			}
+			o.emit(AgentEvent{
+				Kind: EventCheckpoint,
+				Checkpoint: &domain.Checkpoint{
+					ID:        activeCPID,
+					TaskID:    o.spec.TaskID,
+					RunID:     o.spec.RunID,
+					Kind:      cpKind,
+					Title:     cpTitle,
+					Prompt:    cpPrompt,
+					Command:   pq.Command,
+					Options:   pq.Options,
+					CreatedAt: time.Now().UTC(),
+				},
+			})
+		}
+	}
+
 	for {
 		if didInitialBackfill {
-			wait := 2 * time.Second
+			var target time.Duration
+			minSleep := 50 * time.Millisecond
 			if consecErrs >= 3 {
-				// Gentle backoff during transient Orca/CPU hiccups (never kill a live Orca terminal after 6s!)
-				wait = time.Duration(min(consecErrs, 6)) * 2 * time.Second
+				// Gentle backoff during transient Orca/CPU hiccups (max 6s, recovers immediately on next success)
+				target = time.Duration(min(consecErrs, 4)) * 1500 * time.Millisecond
+				minSleep = 500 * time.Millisecond
 			} else if fw, ok := o.fastPollWait(); ok {
-				// Ultra-responsive interactive refresh (35ms hot burst -> 180ms tail) for /resume, /model, and arrow nav
-				wait = fw
+				// Ultra-responsive interactive refresh after user input
+				target = fw
+				minSleep = 25 * time.Millisecond
+			} else if lastAgentState == "working" || lastAgentState == "running" || time.Since(lastScreenChangeAt) < 12*time.Second {
+				// Smooth ~550ms real-time pacing (~1.8fps) while actively streaming or running so timers tick every second!
+				target = 550 * time.Millisecond
+				minSleep = 60 * time.Millisecond
+			} else {
+				// Gently relax when screen has been static and agent is waiting/idle
+				target = 1100 * time.Millisecond
+				minSleep = 120 * time.Millisecond
+			}
+			wait := target
+			if !lastPollStart.IsZero() {
+				wait = target - time.Since(lastPollStart)
+				if wait < minSleep {
+					wait = minSleep
+				}
 			}
 			timer := time.NewTimer(wait)
 			select {
@@ -2543,11 +2869,12 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			observedTailChange = false
 			doneTicks = 0
 			reattachNoPrompt = false
+			lastScreenChangeAt = time.Now()
 		}
 		if !didInitialBackfill {
 			didInitialBackfill = true
 			if !skipFullBackfill {
-				bCtx, bCancel := context.WithTimeout(o.ctx, 12*time.Second)
+				bCtx, bCancel := context.WithTimeout(o.ctx, 8*time.Second)
 				fullScr, act, stStr, bErr := ReadOrcaTerminalFullScreen(bCtx, o.spec.ExecutablePath, termID)
 				bCancel()
 				if bErr == nil && fullScr != "" {
@@ -2558,16 +2885,19 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						accScreen = ""
 					}
 					lastScreen = fullScr
+					lastScreenChangeAt = time.Now()
 					o.emit(AgentEvent{Kind: EventTermScreen, Screen: fullScr, ReplaceScreen: !inPicker, Summary: act})
 					if strings.EqualFold(stStr, "exited") {
 						o.emit(AgentEvent{Kind: EventCompleted, Summary: "Orca 托管终端会话已结束，请核对工作区改动并验收。"})
 						return
 					}
+					lastPollStart = time.Now()
 					continue
 				}
 			}
 		}
-		ctx, cancel := context.WithTimeout(o.ctx, 12*time.Second)
+		lastPollStart = time.Now()
+		ctx, cancel := context.WithTimeout(o.ctx, 5*time.Second)
 		raw, errOut, err := runCmdSplitOutput(ctx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
 		cancel()
 		if o.isStopped() {
@@ -2593,7 +2923,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				transientWarned = true
 				emitStep("SYSTEM", "Orca 终端画面读取暂时超时，桌面端任务仍在运行，星舵正在自动重连…")
 			}
-			// Only give up after ~6 minutes of continuous inability to read Orca (45 consecutive failures)
+			// Only give up after ~4-5 minutes of continuous inability to read Orca (45 consecutive failures)
 			if consecErrs >= 45 {
 				errMsg := detail
 				if errMsg == "" && err != nil {
@@ -2616,11 +2946,15 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			o.emit(AgentEvent{Kind: EventCompleted, Summary: "Orca 托管终端会话已结束，请核对工作区改动并验收。"})
 			return
 		}
+		if len(resp.Result.Terminal.Tail) > 0 {
+			lastTail = resp.Result.Terminal.Tail
+		}
 		if frame := formatOrcaScreen(resp.Result.Terminal.Tail); frame != "" {
 			inPicker = isOrcaTUIPickerScreen(frame)
 			// Emit raw viewport frame directly WITHOUT running MergeOrcaScreenHistory here so scheduler.handleAgentEvent
-			// is the SINGLE owner of MergeOrcaScreenHistory (eliminates 30-50MB/s double-merge GC churn at 35ms polling!).
+			// is the SINGLE owner of MergeOrcaScreenHistory (eliminates 30-50MB/s double-merge GC churn!).
 			if frame != lastScreen {
+				lastScreenChangeAt = time.Now()
 				if !inPicker {
 					frameMain, _ := splitOrcaScreenFooter(strings.Split(frame, "\n"))
 					curMain := strings.Join(frameMain, "\n")
@@ -2636,6 +2970,10 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					Screen:  frame,
 					Summary: activity,
 				})
+				if waitingNotified {
+					// Immediately refresh waiting checkpoint options when new TUI question lines finish rendering
+					emitWaitingCheckpoint(waitingStateKind)
+				}
 				if !inPicker {
 					// Record only genuine new completed milestones in the step timeline (never transient spinner footers!)
 					for _, m := range extractOrcaMilestones(resp.Result.Terminal.Tail) {
@@ -2648,30 +2986,11 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			}
 		}
 
-		// Skip synchronous agent-state CLI queries during the 35ms hot interactive burst (arrow keys / /resume / /model)
-		// so frame responsiveness stays snappy; otherwise poll every 1.4s active / 3.5s quiet.
-		fw, fast := o.fastPollWait()
-		if fast && fw <= 40*time.Millisecond {
-			continue
-		}
-		statePollInterval := 3500 * time.Millisecond
-		if fast {
-			statePollInterval = 1400 * time.Millisecond
-		}
-		if lastStatePollAt.IsZero() || time.Since(lastStatePollAt) >= statePollInterval {
-			lastStatePollAt = time.Now()
-			if info.PaneKey == "" && metaRetries < 3 {
-				metaRetries++
-				pk, wtID := resolveOrcaTerminalMeta(o.ctx, o.spec.ExecutablePath, termID)
-				if pk != "" {
-					info.PaneKey = pk
-				}
-				if wtID != "" && info.WorktreeID == "" {
-					info.WorktreeID = wtID
-				}
-			}
-			st := o.queryOrcaAgentState(info)
+		// Non-blocking consumption of latest async agent state (zero CLI blocking on the screen loop!)
+		select {
+		case st := <-stateCh:
 			if st.Found {
+				lastAgentState = st.State
 				o.mu.Lock()
 				o.lastObsUpdatedAt = st.UpdatedAt
 				o.lastObsMsg = st.LastAssistantMessage
@@ -2689,27 +3008,16 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					doneTicks = 0
 					if waitingNotified {
 						waitingNotified = false
+						waitingStateKind = ""
+						activeCPID = ""
+						lastWaitingSig = ""
 						o.emit(AgentEvent{Kind: EventCheckpointCleared})
 					}
 					o.emit(AgentEvent{Kind: EventHeartbeat})
 				case "waiting", "needs_input", "approval":
 					sawWorking = true
 					doneTicks = 0
-					if !waitingNotified {
-						waitingNotified = true
-						o.emit(AgentEvent{
-							Kind: EventCheckpoint,
-							Checkpoint: &domain.Checkpoint{
-								ID:        "cp_" + uuid.NewString()[:8],
-								TaskID:    o.spec.TaskID,
-								RunID:     o.spec.RunID,
-								Kind:      "question",
-								Title:     "Orca 会话等待你回复或确认",
-								Prompt:    "Orca 桌面端智能体正在等待你的回复；可直接在下方输入回复，或点击「在 Orca 桌面端查看会话」接管。",
-								CreatedAt: time.Now().UTC(),
-							},
-						})
-					}
+					emitWaitingCheckpoint(st.State)
 				case "done", "idle":
 					fastAdvanced := (st.ExactMatch && st.UpdatedAt > baseUpdatedAt) || (lastAgentMsg != "" && lastAgentMsg != baseLastMsg)
 					if inPicker || o.isSendInFlight() || (o.inSteerGrace() && !sawWorking && !fastAdvanced) {
@@ -2718,6 +3026,9 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					}
 					if waitingNotified {
 						waitingNotified = false
+						waitingStateKind = ""
+						activeCPID = ""
+						lastWaitingSig = ""
 						o.emit(AgentEvent{Kind: EventCheckpointCleared})
 					}
 					doneTicks++
@@ -2731,8 +3042,186 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					}
 				}
 			}
+		default:
 		}
 	}
+}
+
+type orcaParsedQuestion struct {
+	Title              string
+	Prompt             string
+	Command            string
+	Options            []string
+	HasInteractiveMenu bool
+	MultiSelect        bool
+	IsApproval         bool
+	CursorIndex        int          // 1-based index of currently highlighted menu item
+	Checked            map[int]bool // 1-based indices already toggled [x]
+	WriteInIndex       int          // 1-based index of "Write-in..." / "Other..." item if present
+	InWriteInMode      bool         // true when "Your answer:" input line is already open
+}
+
+var (
+	orcaQuestionHeaderRe  = regexp.MustCompile(`(?i)^\s*(?:Question\s+(\d+/\d+)\s*[:：]\s*(.+)|\?\s+(.+))$`)
+	orcaCheckboxOptionRe  = regexp.MustCompile(`^\s*([>❯▶]?)\s*(\d+)\.\s*\[([ xX✓✔]?)\]\s*(.+)$`)
+	orcaNumberedOptionRe  = regexp.MustCompile(`^\s*([>❯▶]?)\s*(\d+)\.\s+(.+)$`)
+	orcaWriteInOptionRe   = regexp.MustCompile(`(?i)^(?:write-?in|other|type\s+something|custom|自定义|其他输入)`)
+	orcaFooterNoiseRe     = regexp.MustCompile(`(?i)(?:^esc\s+to\s+cancel|↑/↓\s*navigate|space\s+toggle|enter\s+submit|esc\s+back|esc\s+skip|剩余\s*[│|]|^)`)
+	orcaANSIRe           = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+	orcaDividerLineRe    = regexp.MustCompile(`^[\s─━═\-─_]{6,}$`)
+)
+
+// parseOrcaTerminalQuestion extracts the live question prompt, interactive numbered/checkbox options,
+// cursor position, and Write-in state from an Orca managed terminal screen (agy / Claude Code / Codex / OpenCode).
+func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParsedQuestion {
+	res := orcaParsedQuestion{Checked: map[int]bool{}}
+	if len(tail) == 0 {
+		if msg := strings.TrimSpace(lastAssistantMsg); msg != "" {
+			res.Prompt = truncateMarkdown(msg, 1200)
+		}
+		return res
+	}
+
+	// Normalize lines & detect footer hints (space Toggle, Your answer:, etc.)
+	cleaned := make([]string, 0, len(tail))
+	for _, raw := range tail {
+		ln := strings.TrimRight(orcaANSIRe.ReplaceAllString(raw, ""), " \t\r")
+		tr := strings.TrimSpace(ln)
+		low := strings.ToLower(tr)
+		if strings.Contains(low, "space toggle") {
+			res.MultiSelect = true
+		}
+		if strings.HasPrefix(low, "your answer:") || strings.HasPrefix(low, "your answer：") {
+			res.InWriteInMode = true
+		}
+		cleaned = append(cleaned, ln)
+	}
+
+	// Scan backwards to find the most recent interactive Question/Approval block near the bottom of the screen
+	qIdx := -1
+	qRatio := ""
+	qText := ""
+	for i := len(cleaned) - 1; i >= 0; i-- {
+		tr := strings.TrimSpace(cleaned[i])
+		if tr == "" || orcaFooterNoiseRe.MatchString(tr) || orcaDividerLineRe.MatchString(tr) {
+			continue
+		}
+		if m := orcaQuestionHeaderRe.FindStringSubmatch(tr); len(m) == 4 {
+			if m[1] != "" {
+				qIdx = i
+				qRatio = m[1]
+				qText = strings.TrimSpace(m[2])
+				break
+			}
+			// Prefer `Question 1/1:` over `? ...` if a `Question X/Y:` appears right below it
+			if qIdx == -1 {
+				qIdx = i
+				qText = strings.TrimSpace(m[3])
+			}
+		}
+		// Approval / permission prompt line (e.g. "Do you want to proceed?", "Allow this command?", "确认执行")
+		if qIdx == -1 && (strings.Contains(tr, "Do you want to") || strings.Contains(tr, "Allow ") || strings.Contains(tr, "Approve ") || strings.Contains(tr, "[Y/n]") || strings.Contains(tr, "[y/N]")) {
+			qIdx = i
+			qText = tr
+			res.IsApproval = true
+		}
+	}
+
+	// Parse numbered options following qIdx (or near the bottom if no explicit Question header was matched)
+	optStart := qIdx + 1
+	if qIdx < 0 {
+		optStart = len(cleaned) - 14
+		if optStart < 0 {
+			optStart = 0
+		}
+	}
+
+	type parsedOpt struct {
+		num     int
+		text    string
+		cursor  bool
+		checked bool
+		isBox   bool
+	}
+	var opts []parsedOpt
+	for i := optStart; i < len(cleaned); i++ {
+		ln := cleaned[i]
+		tr := strings.TrimSpace(ln)
+		if tr == "" {
+			continue
+		}
+		if orcaFooterNoiseRe.MatchString(tr) || orcaDividerLineRe.MatchString(tr) {
+			if len(opts) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(tr), "your answer:") {
+			res.InWriteInMode = true
+			break
+		}
+		if m := orcaCheckboxOptionRe.FindStringSubmatch(ln); len(m) == 5 {
+			num, _ := strconv.Atoi(m[2])
+			opts = append(opts, parsedOpt{
+				num:     num,
+				text:    strings.TrimSpace(m[4]),
+				cursor:  m[1] != "",
+				checked: strings.TrimSpace(m[3]) != "",
+				isBox:   true,
+			})
+			res.MultiSelect = true
+			continue
+		}
+		if m := orcaNumberedOptionRe.FindStringSubmatch(ln); len(m) == 4 {
+			num, _ := strconv.Atoi(m[2])
+			// Ensure sequential option numbering (1, 2, 3...) so prose lists aren't misread
+			if (len(opts) == 0 && num == 1) || (len(opts) > 0 && num == opts[len(opts)-1].num+1) {
+				opts = append(opts, parsedOpt{
+					num:    num,
+					text:   strings.TrimSpace(m[3]),
+					cursor: m[1] != "",
+				})
+				continue
+			}
+		}
+		// Indented continuation line of the previous wrapped option
+		if len(opts) > 0 && (strings.HasPrefix(ln, "    ") || strings.HasPrefix(ln, "\t")) && !strings.HasPrefix(tr, "?") && !strings.HasPrefix(tr, "●") && !strings.HasPrefix(tr, "○") {
+			opts[len(opts)-1].text += " " + tr
+		}
+	}
+
+	if len(opts) > 0 {
+		res.HasInteractiveMenu = true
+		for _, op := range opts {
+			if op.cursor {
+				res.CursorIndex = op.num
+			}
+			if op.checked {
+				res.Checked[op.num] = true
+			}
+			if orcaWriteInOptionRe.MatchString(op.text) {
+				res.WriteInIndex = op.num
+				continue
+			}
+			res.Options = append(res.Options, op.text)
+		}
+	}
+
+	if qText != "" {
+		if qRatio != "" {
+			res.Title = fmt.Sprintf("Orca 提问（Question %s）", qRatio)
+			res.Prompt = fmt.Sprintf("**Question %s**：%s", qRatio, qText)
+		} else if res.IsApproval {
+			res.Title = "Orca 会话等待你确认授权"
+			res.Prompt = qText
+		} else {
+			res.Title = "Orca 会话等待你确认"
+			res.Prompt = qText
+		}
+	} else if msg := strings.TrimSpace(lastAssistantMsg); msg != "" {
+		res.Prompt = truncateMarkdown(msg, 1200)
+	}
+	return res
 }
 
 // =========================================================================
@@ -3562,14 +4051,23 @@ func InspectDesktopSession(ctx context.Context, stationID domain.StationID, exeP
 			latest = cleanOrcaTerminalTail(strings.Split(liveScreen, "\n"), 4)
 		}
 		normSt := "done"
-		switch st.State {
-		case "working", "running":
-			normSt = "working"
-		case "waiting", "needs_input", "approval":
-			normSt = "waiting"
-		default:
-			if termStatus == "running" && st.State == "" {
+		if strings.EqualFold(termStatus, "exited") {
+			normSt = "done"
+		} else {
+			switch st.State {
+			case "working", "running":
 				normSt = "working"
+			case "waiting", "needs_input", "approval":
+				normSt = "waiting"
+			default:
+				if termStatus == "running" && st.State == "" {
+					normSt = "working"
+				}
+			}
+			if normSt != "working" && normSt != "waiting" && liveScreen != "" {
+				if pq := parseOrcaTerminalQuestion(strings.Split(liveScreen, "\n"), latest); pq.Prompt != "" && (len(pq.Options) > 0 || pq.HasInteractiveMenu) {
+					normSt = "waiting"
+				}
 			}
 		}
 		return DesktopSessionInfo{

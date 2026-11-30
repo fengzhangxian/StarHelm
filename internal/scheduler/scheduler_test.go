@@ -807,3 +807,101 @@ func TestDingTalkWorkerAnchorAndFallbackCursor(t *testing.T) {
 		t.Fatalf("expected manual fallback lookback ~24h, got %v", diff)
 	}
 }
+
+func TestReconcileDesktopSessionsOnStartup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+		c.MaxConcurrency = 4
+		return nil
+	})
+
+	orcaMock := &mockRunner{id: domain.StationOrca}
+	reg := agents.NewRegistry()
+	reg.Register(orcaMock)
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{
+		{ID: domain.StationOrca, Name: "Orca", Ready: true, SupportsDetach: true, EffectivePath: "/fake/orca"},
+	}
+	sched.mu.Unlock()
+
+	// Seed 4 realistic persisted tasks before restart:
+	// 1) was running -> RecoverOnStartup pauses it -> actually still working in Orca -> must auto-reattach (running)
+	// 2) was running -> RecoverOnStartup pauses it -> actually finished in Orca with same summary -> must move to review
+	// 3) was review -> user started new turn in Orca while StarHelm closed (waiting) -> must auto-reattach (running)
+	// 4) was running -> RecoverOnStartup pauses it -> Orca tab unreachable/not found -> must stay paused safely
+	seed := []domain.Task{
+		{
+			ID: "orca_still_working", Source: domain.SourceLocal, ExternalID: "ow1", Title: "仍在运行的 Orca 任务",
+			Status: domain.StatusRunning, StationID: domain.StationOrca, StationName: "Orca",
+			Detachable: true, SessionID: "term_working_1",
+		},
+		{
+			ID: "orca_done_while_down", Source: domain.SourceLocal, ExternalID: "od1", Title: "重启期间完成的 Orca 任务",
+			Status: domain.StatusRunning, StationID: domain.StationOrca, StationName: "Orca",
+			Detachable: true, SessionID: "term_done_1", Summary: "旧摘要不变",
+		},
+		{
+			ID: "orca_review_resumed", Source: domain.SourceLocal, ExternalID: "or1", Title: "验收中在桌面端继续对话的任务",
+			Status: domain.StatusReview, StationID: domain.StationOrca, StationName: "Orca",
+			Detachable: true, SessionID: "term_waiting_1",
+		},
+		{
+			ID: "orca_not_found", Source: domain.SourceLocal, ExternalID: "on1", Title: "桌面端未启动的任务",
+			Status: domain.StatusRunning, StationID: domain.StationOrca, StationName: "Orca",
+			Detachable: true, SessionID: "term_missing_1",
+		},
+	}
+	for _, tk := range seed {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	sched.inspectDesktopFn = func(_ context.Context, _ domain.StationID, _ string, sid string) (agents.DesktopSessionInfo, error) {
+		switch sid {
+		case "term_working_1":
+			return agents.DesktopSessionInfo{Found: true, State: "working", LiveScreen: "line1\nworking now..."}, nil
+		case "term_done_1":
+			return agents.DesktopSessionInfo{Found: true, State: "done", LatestMessage: "旧摘要不变", LiveScreen: "line1\nall done!"}, nil
+		case "term_waiting_1":
+			return agents.DesktopSessionInfo{Found: true, State: "waiting", LiveScreen: "Question 1/1: 请确认\n> 1. [ ] 方案A"}, nil
+		case "term_missing_1":
+			return agents.DesktopSessionInfo{Found: false, State: "done"}, nil
+		default:
+			return agents.DesktopSessionInfo{Found: false}, nil
+		}
+	}
+
+	sched.RecoverOnStartup(ctx)
+	needRetry := sched.reconcileDesktopPass(ctx)
+	if !needRetry {
+		t.Fatalf("expected needRetry=true because term_missing_1 was not found")
+	}
+
+	t1, _ := st.GetTask(ctx, "orca_still_working")
+	if t1.Status != domain.StatusRunning {
+		t.Fatalf("expected orca_still_working to auto-reattach to running, got %s (phase=%s)", t1.Status, t1.Phase)
+	}
+	t2, _ := st.GetTask(ctx, "orca_done_while_down")
+	if t2.Status != domain.StatusReview {
+		t.Fatalf("expected orca_done_while_down to align to review even without summary change, got %s (phase=%s)", t2.Status, t2.Phase)
+	}
+	if !strings.Contains(t2.LiveScreen, "all done!") {
+		t.Fatalf("expected orca_done_while_down LiveScreen refreshed, got %q", t2.LiveScreen)
+	}
+	t3, _ := st.GetTask(ctx, "orca_review_resumed")
+	if t3.Status != domain.StatusRunning {
+		t.Fatalf("expected orca_review_resumed (waiting in Orca) to auto-reattach to running, got %s (phase=%s)", t3.Status, t3.Phase)
+	}
+	t4, _ := st.GetTask(ctx, "orca_not_found")
+	if t4.Status != domain.StatusPaused {
+		t.Fatalf("expected unreachable orca_not_found to remain safely paused, got %s", t4.Status)
+	}
+}

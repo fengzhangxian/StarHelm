@@ -61,6 +61,7 @@ type Scheduler struct {
 	quitting            atomic.Bool
 	quitKeepDetachable  atomic.Bool
 	startupRecovered    atomic.Bool
+	desktopReconciling  atomic.Bool
 	stations            []domain.StationProbe
 	sourceStatus        []domain.SourceStatus
 	dingTalkJobs        []domain.DingTalkJobHealth
@@ -75,8 +76,10 @@ type Scheduler struct {
 	termBurstWake       map[string]chan struct{}
 	termSendMu          map[string]*sync.Mutex
 	termSyncPending     map[string]bool
+	termTouchInFlight   map[string]bool
 	dtWorker            *dingTalkWorker
 	bgCtx               context.Context
+	inspectDesktopFn    func(context.Context, domain.StationID, string, string) (agents.DesktopSessionInfo, error)
 
 	// Configurable thresholds (defaults per §§4.4–4.5, overridable in unit tests)
 	StallThreshold time.Duration
@@ -106,6 +109,7 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		termBurstWake:       map[string]chan struct{}{},
 		termSendMu:          map[string]*sync.Mutex{},
 		termSyncPending:     map[string]bool{},
+		termTouchInFlight:   map[string]bool{},
 		StallThreshold:      10 * time.Minute,
 		NeedsMeTimeout:      30 * time.Minute,
 	}
@@ -156,6 +160,7 @@ func (s *Scheduler) Bootstrap(ctx context.Context) error {
 	s.RefreshProbes(ctx)
 	s.backfillTaskProvenance(ctx)
 	s.RecoverOnStartup(ctx)
+	go s.ReconcileDesktopSessions(ctx)
 	s.AutoArchiveStaleHistory(ctx, time.Now())
 	s.retentionDue.Store(int32(s.workspace.CountExpiredWorkspaces(ctx, cfg.RetentionDays)))
 	s.refreshTrayBadge(ctx)
@@ -1584,7 +1589,11 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 	if !ok || station.EffectivePath == "" {
 		return nil, "", fmt.Errorf("工位 %s 未就绪", t.StationID)
 	}
-	info, err := agents.InspectDesktopSession(ctx, t.StationID, station.EffectivePath, t.SessionID)
+	inspectFn := s.inspectDesktopFn
+	if inspectFn == nil {
+		inspectFn = agents.InspectDesktopSession
+	}
+	info, err := inspectFn(ctx, t.StationID, station.EffectivePath, t.SessionID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1608,6 +1617,7 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 	var replyChanged bool
 	var reattached bool
 	var updatedSummary string
+	prevLiveScreen := t.LiveScreen
 
 	var mergedSyncScreen string
 	if info.LiveScreen != "" && !agents.IsOrcaTUIPickerScreen(info.LiveScreen) {
@@ -1629,7 +1639,7 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 			cur.Files = gitFiles
 			changed = true
 		}
-		if mergedSyncScreen != "" {
+		if mergedSyncScreen != "" && mergedSyncScreen != cur.LiveScreen {
 			cur.LiveScreen = mergedSyncScreen
 			changed = true
 		}
@@ -1641,7 +1651,7 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 			updatedSummary = info.LatestMessage
 			changed = true
 		}
-		if !hasWatcher && (info.State == "working" || info.State == "waiting") && (cur.Status == domain.StatusReview || cur.Status == domain.StatusPaused || cur.Status == domain.StatusFailed) {
+		if !hasWatcher && info.Found && (info.State == "working" || info.State == "waiting") && (cur.Status == domain.StatusReview || cur.Status == domain.StatusPaused || cur.Status == domain.StatusFailed) {
 			cur.Status = domain.StatusQueued
 			cur.Phase = "桌面端任务仍在运行，正在重新接入追踪"
 			cur.LastError = ""
@@ -1650,10 +1660,21 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 			cur.QueueOrder = nextOrd
 			reattached = true
 			changed = true
-		} else if !hasWatcher && cur.Status == domain.StatusPaused && info.State == "done" && replyChanged {
+		} else if !hasWatcher && info.Found && cur.Status == domain.StatusPaused && info.State == "done" && (replyChanged || cur.Phase == "重启待续接") {
 			cur.Status = domain.StatusReview
 			cur.Phase = "待验收"
 			cur.NeedsMeSince = nil
+			cur.ActiveCheckpoint = nil
+			cur.Stalled = false
+			changed = true
+		} else if !hasWatcher && info.Found && cur.Status == domain.StatusPaused && info.State == "failed" {
+			cur.Status = domain.StatusFailed
+			cur.Phase = "执行异常"
+			if cur.LastError == "" {
+				cur.LastError = "桌面端会话执行异常"
+			}
+			cur.NeedsMeSince = nil
+			cur.ActiveCheckpoint = nil
 			cur.Stalled = false
 			changed = true
 		}
@@ -1668,6 +1689,12 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 			s.liveScreens[taskID] = mergedSyncScreen
 		}
 		s.mu.Unlock()
+		if mergedSyncScreen != prevLiveScreen {
+			s.emit("task:screen", map[string]any{
+				"taskId": taskID,
+				"screen": mergedSyncScreen,
+			})
+		}
 	}
 	if replyChanged && updatedSummary != "" {
 		stepTitle := strings.ReplaceAll(strings.TrimSpace(updatedSummary), "\r\n", "\n")
@@ -1717,6 +1744,93 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 		hint = "已同步桌面端状态：" + stateZh
 	}
 	return updated, hint, nil
+}
+
+// ReconcileDesktopSessions automatically aligns persisted Orca / T3 Code desktop sessions
+// with their real live desktop state after app restart or OS sleep/wake, without requiring manual sync.
+func (s *Scheduler) ReconcileDesktopSessions(ctx context.Context) {
+	if s.quitting.Load() || !s.desktopReconciling.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.desktopReconciling.Store(false)
+
+	needRetry := s.reconcileDesktopPass(ctx)
+	if !needRetry {
+		return
+	}
+	// If any restart-recovered desktop task was not yet reachable (e.g. Windows autostart launched StarHelm
+	// before Orca/T3 Desktop finished starting), perform one gentle follow-up pass after 12s.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(12 * time.Second):
+	}
+	if s.quitting.Load() {
+		return
+	}
+	_ = s.reconcileDesktopPass(ctx)
+}
+
+func (s *Scheduler) reconcileDesktopPass(ctx context.Context) bool {
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return false
+	}
+	var candidates []domain.Task
+	for _, t := range tasks {
+		if t.StationID != domain.StationOrca && t.StationID != domain.StationT3Code {
+			continue
+		}
+		if strings.TrimSpace(t.SessionID) == "" {
+			continue
+		}
+		switch t.Status {
+		case domain.StatusPaused, domain.StatusReview, domain.StatusRunning, domain.StatusNeedsMe:
+		case domain.StatusFailed:
+			if !strings.Contains(t.LastError, "重启") {
+				continue
+			}
+		default:
+			continue
+		}
+		s.mu.Lock()
+		isLive := s.sessions[t.ID] != nil || s.activeRunID[t.ID] != ""
+		s.mu.Unlock()
+		if isLive {
+			continue
+		}
+		if st, ok := s.stationProbe(t.StationID); !ok || st.EffectivePath == "" {
+			continue
+		}
+		candidates = append(candidates, t)
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	var retryUnreachable atomic.Bool
+	for _, cand := range candidates {
+		if ctx.Err() != nil || s.quitting.Load() {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(t domain.Task) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			upd, hint, sErr := s.SyncDesktopSession(sCtx, t.ID)
+			if sErr != nil || (upd != nil && upd.Status == domain.StatusPaused && upd.Phase == "重启待续接" && strings.Contains(hint, "未在桌面端找到活跃会话")) {
+				if t.Status == domain.StatusPaused && t.Phase == "重启待续接" {
+					retryUnreachable.Store(true)
+				}
+			}
+		}(cand)
+	}
+	wg.Wait()
+	return retryUnreachable.Load()
 }
 
 // SendTerminalInput forwards interactive keystrokes, control codes, or prompts directly to a live Orca terminal
@@ -2234,6 +2348,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			// force-reconnect stale dws real-time streams and trigger a catch-up fallback poll.
 			nowWall := now.Round(0)
 			if nowWall.Sub(prevWall) > 90*time.Second {
+				go s.ReconcileDesktopSessions(ctx)
 				if (dtMode == "" || dtMode == "native_dws") && !s.dwsInstalling.Load() {
 					lastDtFallback = now
 					go func() {
@@ -3203,29 +3318,47 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				s.mu.Unlock()
 			}
 
-			// Emit live terminal frame IMMEDIATELY before throttled SQLite metadata write so UI renders with zero DB lag!
+			// Emit live terminal frame IMMEDIATELY before async SQLite metadata write so UI renders with zero DB lag!
 			s.emit("task:screen", map[string]any{
 				"taskId":  taskID,
 				"screen":  emitScreen,
 				"summary": ev.Summary,
 				"prepend": ev.ReplaceScreen,
 			})
-			var clearedStalled bool
 			if needMetaWrite {
-				_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
-					if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusPaused {
-						return false, nil
-					}
-					if t.Stalled {
-						clearedStalled = true
-					}
-					t.LastOutputAt = &now
-					t.Stalled = false
-					return true, nil
-				})
-			}
-			if clearedStalled {
-				s.emit("state:changed", nil)
+				s.mu.Lock()
+				alreadyTouching := s.termTouchInFlight[taskID]
+				if !alreadyTouching {
+					s.termTouchInFlight[taskID] = true
+				}
+				s.mu.Unlock()
+				if !alreadyTouching {
+					touchAt := now
+					go func() {
+						defer func() {
+							s.mu.Lock()
+							delete(s.termTouchInFlight, taskID)
+							s.mu.Unlock()
+						}()
+						var clearedStalled bool
+						tCtx, tCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_, _ = s.store.UpdateTask(tCtx, taskID, func(t *domain.Task) (bool, error) {
+							if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusPaused {
+								return false, nil
+							}
+							if t.Stalled {
+								clearedStalled = true
+							}
+							t.LastOutputAt = &touchAt
+							t.Stalled = false
+							return true, nil
+						})
+						tCancel()
+						if clearedStalled {
+							s.emit("state:changed", nil)
+						}
+					}()
+				}
 			}
 		}
 
@@ -3289,7 +3422,10 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 	case agents.EventCheckpoint:
 		if ev.Checkpoint != nil {
 			var title, stationName string
-			var transitioned bool
+			var transitioned, alreadyWaitingSameID bool
+			if existingCP, _ := s.store.ActiveCheckpoint(ctx, taskID); existingCP != nil && existingCP.ID == ev.Checkpoint.ID {
+				alreadyWaitingSameID = true
+			}
 			_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 				if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusPaused || t.Status == domain.StatusQueued {
 					return false, nil
@@ -3308,13 +3444,17 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			})
 			if transitioned {
 				_ = s.store.SaveCheckpoint(ctx, *ev.Checkpoint)
-				s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 需要你拍板", stationName), fmt.Sprintf("「%s」%s", title, ev.Checkpoint.Prompt), "attention")
-				s.refreshTrayBadge(ctx)
+				if !alreadyWaitingSameID {
+					s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 需要你拍板", stationName), fmt.Sprintf("「%s」%s", title, ev.Checkpoint.Prompt), "attention")
+					s.refreshTrayBadge(ctx)
+				}
 				s.emit("state:changed", nil)
-				s.emit("checkpoint:created", domain.CheckpointCreatedPayload{
-					TaskID:       taskID,
-					CheckpointID: ev.Checkpoint.ID,
-				})
+				if !alreadyWaitingSameID {
+					s.emit("checkpoint:created", domain.CheckpointCreatedPayload{
+						TaskID:       taskID,
+						CheckpointID: ev.Checkpoint.ID,
+					})
+				}
 			}
 		}
 
@@ -3432,6 +3572,10 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 
 // ReplyCheckpoint resolves the active checkpoint and resumes execution (or re-queues if paused) (§4.5 / D2).
 func (s *Scheduler) ReplyCheckpoint(ctx context.Context, taskID, answer string) error {
+	return s.replyCheckpointInternal(ctx, taskID, nil, answer, answer)
+}
+
+func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, selectedOptions []string, extraText, answer string) error {
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
 		return errors.New("任务不存在")
@@ -3554,7 +3698,13 @@ func (s *Scheduler) ReplyCheckpoint(ctx context.Context, taskID, answer string) 
 		return true, nil
 	})
 
-	if sendErr := h.SendInput(ctx, deliverAnswer); sendErr != nil {
+	var sendErr error
+	if sh, ok := h.(agents.StructuredCheckpointHandle); ok {
+		sendErr = sh.ReplyCheckpointOptions(ctx, selectedOptions, extraText, deliverAnswer)
+	} else {
+		sendErr = h.SendInput(ctx, deliverAnswer)
+	}
+	if sendErr != nil {
 		// Detach old watcher cleanly before re-queuing so zero duplicate watcher survives!
 		s.mu.Lock()
 		if rid := s.activeRunID[taskID]; rid != "" {
@@ -3989,7 +4139,15 @@ func (s *Scheduler) ReplyCheckpointRich(ctx context.Context, taskID string, opti
 	if combined == "" {
 		return errors.New("请至少勾选一项、输入回复内容或附加文件")
 	}
-	if err := s.ReplyCheckpoint(ctx, taskID, combined); err != nil {
+	extraForTUI := strings.TrimSpace(answer)
+	if len(attLines) > 0 {
+		if extraForTUI != "" {
+			extraForTUI += "\n" + strings.Join(attLines, "\n")
+		} else {
+			extraForTUI = strings.Join(attLines, "\n")
+		}
+	}
+	if err := s.replyCheckpointInternal(ctx, taskID, cleanOpts, extraForTUI, combined); err != nil {
 		return err
 	}
 	for i := range savedAtts {
