@@ -633,4 +633,17 @@ func TestDingTalkDualChannelHelpers(t *testing.T) {
 	if iso := toDidaISO("明日"); iso == "" || !strings.Contains(iso, "23:59:00") {
 		t.Fatalf("toDidaISO(\"明日\") failed, got %q", iso)
 	}
+
+	// 6. DingTalk embedded media/video/file extraction (image, video, file) & anchor parsing
+	sampleDesc := "[图片消息](mediaId=@lQLPImg1) [视频消息](mediaId=@lQLPVid2) [需求文档.pdf](fileId=file_9988)\ndingtalk:cidOONA==:msgXYZ=="
+	refs := ExtractDingTalkMediaRefs(sampleDesc)
+	if len(refs) != 3 || refs[0].Kind != "image" || refs[0].ResourceID != "@lQLPImg1" ||
+		refs[1].Kind != "video" || refs[1].ResourceID != "@lQLPVid2" ||
+		refs[2].Kind != "file" || refs[2].IDType != "fileId" || refs[2].ResourceID != "file_9988" {
+		t.Fatalf("ExtractDingTalkMediaRefs unexpected: %+v", refs)
+	}
+	cid, mid := ExtractDingTalkAnchor(domain.Task{Description: sampleDesc})
+	if cid != "cidOONA==" || mid != "msgXYZ==" {
+		t.Fatalf("ExtractDingTalkAnchor failed: cid=%q mid=%q", cid, mid)
+	}
 }

@@ -858,15 +858,36 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 	}
 	idx := -1
 	for i := range t.SourceMedia {
-		if t.SourceMedia[i].ID == mediaID || t.SourceMedia[i].RemoteID == mediaID {
+		if t.SourceMedia[i].ID == mediaID || t.SourceMedia[i].RemoteID == mediaID || t.SourceMedia[i].RemoteURL == mediaID {
 			idx = i
 			break
 		}
 	}
+	var m domain.SourceMedia
+	var autoCreated bool
 	if idx == -1 {
-		return domain.SourceMedia{}, errors.New("未找到指定的来源附件")
+		// On-demand DingTalk inline file/video/media open (`dingtalk-file://<idType>:<resourceID>` or `dingtalk-media://<resourceID>`)
+		if strings.HasPrefix(mediaID, "dingtalk-file://") || strings.HasPrefix(mediaID, "dingtalk-media://") {
+			rawSpec := strings.TrimPrefix(strings.TrimPrefix(mediaID, "dingtalk-file://"), "dingtalk-media://")
+			resID := rawSpec
+			if parts := strings.SplitN(rawSpec, ":", 2); len(parts) == 2 && (parts[0] == "mediaId" || parts[0] == "fileId") {
+				resID = parts[1]
+			}
+			m = domain.SourceMedia{
+				ID:        "dt_on_" + uuid.NewString()[:8],
+				Name:      "dingtalk-file",
+				Kind:      "file",
+				Source:    "dingtalk",
+				RemoteID:  resID,
+				RemoteURL: mediaID,
+			}
+			autoCreated = true
+		} else {
+			return domain.SourceMedia{}, errors.New("未找到指定的来源附件")
+		}
+	} else {
+		m = t.SourceMedia[idx]
 	}
-	m := t.SourceMedia[idx]
 	if m.RemoteID == "" && m.RemoteURL != "" {
 		m.RemoteID = sources.ExtractYunxiaoFileID(m.RemoteURL)
 	}
@@ -902,8 +923,25 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 		}
 		return id + "_" + name
 	}
-	// Fast path: if RemoteURL is ALREADY a direct OSS/CDN URL (not cookie-gated devops.aliyun.com), try downloading directly FIRST!
-	if dlURL != "" && !sources.IsYunxiaoAuthGateURL(dlURL) {
+	// Fast path 1: DingTalk inline/resource media (`dingtalk-media://<mediaId>` or `dingtalk-file://<idType>:<resId>`)
+	if strings.HasPrefix(dlURL, "dingtalk-media://") || strings.HasPrefix(dlURL, "dingtalk-file://") {
+		rawSpec := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(dlURL, "dingtalk-file://"), "dingtalk-media://"))
+		explicitType := ""
+		dtResID := rawSpec
+		if parts := strings.SplitN(rawSpec, ":", 2); len(parts) == 2 && (parts[0] == "mediaId" || parts[0] == "fileId") {
+			explicitType = parts[0]
+			dtResID = parts[1]
+		}
+		var dtName string
+		localPath, dtName, sz, mt, dlErr = sources.DownloadDingTalkMediaResource(ctx, cfg, *t, dtResID, explicitType, s.workspace.SourceMediaDir(taskID))
+		if dlErr == nil && dtName != "" {
+			m.Name = dtName
+			if sources.IsImageMedia(dtName, mt) {
+				m.Kind = "image"
+			}
+		}
+	} else if dlURL != "" && !sources.IsYunxiaoAuthGateURL(dlURL) {
+		// Fast path 2: direct OSS/CDN URL (not cookie-gated devops.aliyun.com)
 		localPath, sz, mt, dlErr = sources.DownloadMediaFile(ctx, dlURL, scopedMediaName(m.ID, m.Name), bearer, s.workspace.SourceMediaDir(taskID))
 	} else {
 		dlErr = errors.New("need fresh signed URL")
@@ -936,6 +974,10 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 				cur.SourceMedia[i] = m
 				return true, nil
 			}
+		}
+		if autoCreated {
+			cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, []domain.SourceMedia{m})
+			return true, nil
 		}
 		return false, nil
 	})
@@ -976,6 +1018,9 @@ func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string,
 		return nil, errors.New("任务不存在")
 	}
 	rid := sources.ExtractYunxiaoFileID(rawURL)
+	if rid == "" && strings.HasPrefix(rawURL, "dingtalk-media://") {
+		rid = strings.TrimSpace(strings.TrimPrefix(rawURL, "dingtalk-media://"))
+	}
 	// Reuse existing matching SourceMedia record if already tracked
 	for _, m := range t.SourceMedia {
 		if (rid != "" && (m.RemoteID == rid || m.ID == rid)) || strings.EqualFold(strings.TrimSpace(m.RemoteURL), rawURL) {

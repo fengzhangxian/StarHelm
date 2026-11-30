@@ -377,6 +377,38 @@
       const idx = imgTokens.push(html) - 1;
       return `\u0000IMG${idx}\u0000`;
     });
+    // Render DingTalk inline resource tokens:
+    // - Images (`[图片消息](mediaId=@...)`) -> actual inline clickable image preview (opens Lightbox)
+    // - Videos / Files / Audio (`[视频消息](mediaId=@...)`, `[文件消息](fileId=...)`) -> clickable local-open button (downloads real file & opens with OS default player/app)
+    if (!isPlain) {
+      s = s.replace(/\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)/g, (_, rawLbl, idType, rawResId) => {
+        const lbl = restoreCodeRaw(rawLbl).trim();
+        const resId = restoreCodeRaw(rawResId).trim();
+        if (!resId) return lbl || '[附件]';
+        const lowLbl = lbl.toLowerCase();
+        const isImg = idType === 'mediaId' && (lbl.includes('图片') || lowLbl.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(lowLbl));
+        if (isImg) {
+          const targetUrl = `dingtalk-media://${resId}`;
+          const key = `${scopedTid}:${targetUrl}`;
+          const cached = ui.mediaPreviewCache[key];
+          const src = safeImgSrc(cached?.dataUrl || '');
+          const safeTargetAttr = esc(targetUrl);
+          const html = `<span class="md-img-wrap" data-open-inline-url="${safeTargetAttr}" data-inline-alt="钉钉图片" data-inline-task="${esc(scopedTid)}" title="点击放大查看钉钉原图（支持缩放/旋转/拖动）"><img data-inline-img="${safeTargetAttr}" src="${esc(src)}" alt="钉钉图片" style="${src ? '' : 'display:none'}" /><span class="md-img-loading" style="${src ? 'display:none' : ''}">${ICONS.image}<span>提取钉钉图片中...</span></span><span class="md-img-cap"><span>钉钉图片</span><span>点击放大</span></span></span>`;
+          const idx = imgTokens.push(html) - 1;
+          return `\u0000IMG${idx}\u0000`;
+        }
+        const isVideo = lbl.includes('视频') || lowLbl.includes('video') || /\.(mp4|mov|mkv|avi|webm)$/i.test(lowLbl);
+        const isAudio = lbl.includes('语音') || lowLbl.includes('audio') || /\.(mp3|wav|m4a|amr|ogg)$/i.test(lowLbl);
+        const icon = isVideo ? '🎬' : isAudio ? '🎵' : '📄';
+        const cleanLabel = (lbl && !/^\[(图片|视频|文件|语音)消息\]$/.test(lbl) && lbl !== '图片消息' && lbl !== '视频消息' && lbl !== '文件消息' && lbl !== '语音消息')
+          ? lbl
+          : (isVideo ? '钉钉视频 · 点击用本地播放器打开' : isAudio ? '钉钉语音 · 点击用本地播放器打开' : '钉钉文件 · 点击用本地工具打开');
+        const mediaRef = `dingtalk-file://${idType}:${resId}`;
+        const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon} ${esc(cleanLabel)}</button>`;
+        const idx = imgTokens.push(html) - 1;
+        return `\u0000IMG${idx}\u0000`;
+      });
+    }
     // Tokenize Markdown links [label](file:///... or local path) -> sleek clickable file/image pills that OPEN directly!
     const linkTokens = [];
     if (!isPlain) {
@@ -529,6 +561,7 @@
       .replace(/\r\n/g, '\n')
       .replace(/```[\s\S]*?```/g, ' [代码] ')
       .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/\[([^\]]*)\]\(\s*(?:mediaId|fileId)\s*=\s*[^)\s]+\s*\)/g, (_, l) => l ? `[${l.replace(/消息$/, '')}]` : '[附件]')
       .replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/\/)[^)]+\)/g, '$1')
       .replace(/(^|\n)\s*[-─━═]{3,}\s*(?=\n|$)/g, ' ')
       .replace(/(^|\n)\s*\|?(?:\s*:?-{2,}:?\s*\|)+(?:\s*:?-{2,}:?\s*)?\|?\s*(?=\n|$)/g, ' ')

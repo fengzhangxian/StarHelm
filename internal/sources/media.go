@@ -27,12 +27,16 @@ var (
 	htmlAttrFileRe = regexp.MustCompile(`(?is)\bdata-(?:file-id|attachment-id|id)\s*=\s*["']([^"']+)["']`)
 	mdImgRe        = regexp.MustCompile(`!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
 	mdLinkRe       = regexp.MustCompile(`(?:^|[^!])\[([^\]]+)\]\((https?://[^)\s]+)\)`)
+	dtMediaRefRe   = regexp.MustCompile(`\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)`)
 	yxFileIDInURL  = regexp.MustCompile(`(?i)(?:fileIdentifier=|fileId=|/files/|/attachments/)([a-f0-9]{16,64}|\d{5,16})`)
 	imgExtSet      = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true, ".svg": true}
 	fileExtSet     = map[string]bool{
 		".pdf": true, ".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
 		".csv": true, ".txt": true, ".md": true, ".log": true, ".json": true, ".xml": true, ".yaml": true, ".yml": true,
-		".zip": true, ".rar": true, ".7z": true, ".tar": true, ".gz": true, ".mp4": true, ".mov": true, ".mp3": true,
+		".zip": true, ".rar": true, ".7z": true, ".tar": true, ".gz": true,
+		".mp4": true, ".mov": true, ".mkv": true, ".avi": true, ".webm": true, ".m4v": true,
+		".mp3": true, ".wav": true, ".m4a": true, ".amr": true, ".ogg": true, ".aac": true,
+		".apk": true, ".ipa": true, ".dmg": true,
 	}
 	mediaHTTPClient = &http.Client{
 		Timeout: 25 * time.Second,
@@ -298,8 +302,206 @@ func ResolveYunxiaoFileURL(ctx context.Context, cfg domain.AppSettings, task dom
 	return "", "", errors.New("云效未返回有效的文件下载地址")
 }
 
+// ExtractDingTalkAnchor parses `dingtalk:<cid>:<msgId>` from a task's DingTalkAnchor, ExternalID, or Description.
+func ExtractDingTalkAnchor(task domain.Task) (cid, msgID string) {
+	for _, s := range []string{task.DingTalkAnchor, task.ExternalID, task.Description} {
+		idx := strings.Index(s, "dingtalk:")
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(s[idx+len("dingtalk:"):])
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			rest = fields[0]
+		}
+		parts := strings.SplitN(rest, ":", 2)
+		if len(parts) >= 1 && strings.TrimSpace(parts[0]) != "" {
+			c := strings.TrimSpace(parts[0])
+			m := ""
+			if len(parts) == 2 {
+				m = strings.TrimSpace(parts[1])
+			}
+			if cid == "" {
+				cid = c
+			}
+			if msgID == "" && m != "" {
+				msgID = m
+			}
+			if cid != "" && msgID != "" {
+				return cid, msgID
+			}
+		}
+	}
+	return cid, msgID
+}
+
+// DingTalkMediaRef represents an embedded DingTalk image, video, audio, or file reference in message text.
+type DingTalkMediaRef struct {
+	Label      string
+	IDType     string // "mediaId" | "fileId"
+	ResourceID string
+	Kind       string // "image" | "video" | "file"
+}
+
+// ExtractDingTalkMediaRefs finds all `[label](mediaId=...)` and `[label](fileId=...)` tokens embedded in DingTalk text.
+func ExtractDingTalkMediaRefs(text string) []DingTalkMediaRef {
+	matches := dtMediaRefRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []DingTalkMediaRef
+	for _, m := range matches {
+		if len(m) < 4 {
+			continue
+		}
+		lbl := strings.TrimSpace(m[1])
+		idType := strings.TrimSpace(m[2])
+		resID := strings.TrimSpace(m[3])
+		if resID == "" || seen[resID] {
+			continue
+		}
+		seen[resID] = true
+		lowLbl := strings.ToLower(lbl)
+		kind := "file"
+		if idType == "mediaId" && (strings.Contains(lbl, "图片") || strings.Contains(lowLbl, "image") || strings.Contains(lowLbl, "img") || IsImageMedia(lbl, "")) {
+			kind = "image"
+		} else if strings.Contains(lbl, "视频") || strings.Contains(lowLbl, "video") || strings.HasSuffix(lowLbl, ".mp4") || strings.HasSuffix(lowLbl, ".mov") || strings.HasSuffix(lowLbl, ".mkv") || strings.HasSuffix(lowLbl, ".webm") {
+			kind = "video"
+		}
+		out = append(out, DingTalkMediaRef{
+			Label:      lbl,
+			IDType:     idType,
+			ResourceID: resID,
+			Kind:       kind,
+		})
+	}
+	return out
+}
+
+// ExtractDingTalkMediaIDs finds all `mediaId=...` / `fileId=...` resource IDs embedded in DingTalk text.
+func ExtractDingTalkMediaIDs(text string) []string {
+	refs := ExtractDingTalkMediaRefs(text)
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, r.ResourceID)
+	}
+	return out
+}
+
+// DownloadDingTalkMediaResource downloads a single DingTalk image/video/file resource by mediaId/fileId via
+// `dws chat +messages-resource-download` into mediaDir (reusing already-downloaded disk cache in <1ms).
+func DownloadDingTalkMediaResource(ctx context.Context, cfg domain.AppSettings, task domain.Task, resourceID, explicitType, mediaDir string) (localPath, fileName string, sizeBytes int64, mimeType string, err error) {
+	resourceID = strings.TrimSpace(resourceID)
+	if resourceID == "" {
+		return "", "", 0, "", errors.New("缺少钉钉媒体资源 ID")
+	}
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		return "", "", 0, "", err
+	}
+	cleanKey := strings.TrimPrefix(resourceID, "@")
+	// Fast cache hit: check if mediaDir already contains a downloaded file matching this resourceId
+	if entries, rErr := os.ReadDir(mediaDir); rErr == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if cleanKey != "" && strings.Contains(name, cleanKey) {
+				full := filepath.Join(mediaDir, name)
+				if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
+					return full, name, info.Size(), mime.TypeByExtension(strings.ToLower(filepath.Ext(name))), nil
+				}
+			}
+		}
+	}
+
+	st := ProbeDWSCached(ctx, cfg)
+	if !st.Ready || st.Path == "" {
+		return "", "", 0, "", errors.New("本机 dws CLI 未就绪，无法提取钉钉文件或图片")
+	}
+	cid, msgID := ExtractDingTalkAnchor(task)
+
+	resType := strings.TrimSpace(explicitType)
+	if resType == "" {
+		resType = "mediaId"
+		if !strings.HasPrefix(resourceID, "@") && strings.Contains(strings.ToLower(task.Description), "fileid="+strings.ToLower(resourceID)) {
+			resType = "fileId"
+		}
+	}
+	if resType == "mediaId" && msgID == "" {
+		return "", "", 0, "", errors.New("缺少钉钉消息锚点（messageId），无法下载媒体文件")
+	}
+
+	args := []string{
+		"chat", "+messages-resource-download",
+		"--resource-id", resourceID,
+		"--type", resType,
+		"--output", ".",
+		"--overwrite",
+		"-f", "json",
+	}
+	if msgID != "" {
+		args = append(args, "--message-id", msgID)
+	}
+	if cid != "" {
+		args = append(args, "--open-conversation-id", cid)
+	}
+
+	dCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(dCtx, st.Path, args...)
+	cmd.Dir = mediaDir
+	sysutil.ConfigureCmdLifecycle(cmd)
+	out, cmdErr := cmd.CombinedOutput()
+
+	var relPath string
+	if blob := extractJSONBlob(out); len(blob) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(blob, &obj) == nil {
+			relPath = strings.TrimSpace(strAny(obj["localPath"], obj["path"], obj["filePath"]))
+			if relPath == "" {
+				if dataObj := asMap(obj["data"]); dataObj != nil {
+					relPath = strings.TrimSpace(strAny(dataObj["localPath"], dataObj["path"], dataObj["filePath"]))
+				}
+			}
+		}
+	}
+	if relPath != "" {
+		full := relPath
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(mediaDir, relPath)
+		}
+		if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
+			name := filepath.Base(full)
+			return full, name, info.Size(), mime.TypeByExtension(strings.ToLower(filepath.Ext(name))), nil
+		}
+	}
+	// Fallback scan in mediaDir for freshly downloaded file matching cleanKey
+	if entries, rErr := os.ReadDir(mediaDir); rErr == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if cleanKey != "" && strings.Contains(name, cleanKey) {
+				full := filepath.Join(mediaDir, name)
+				if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
+					return full, name, info.Size(), mime.TypeByExtension(strings.ToLower(filepath.Ext(name))), nil
+				}
+			}
+		}
+	}
+	if cmdErr != nil {
+		return "", "", 0, "", fmt.Errorf("提取钉钉资源失败: %w", cmdErr)
+	}
+	return "", "", 0, "", errors.New("未找到下载后的钉钉文件")
+}
+
 // FetchDingTalkTaskMedia returns cached DingTalk media from disk immediately when available, or uses `dws`
-// (`--download-resources`) when force=true or no local media is cached yet.
+// (`+messages-resource-download` for explicit mediaIds/fileIds, falling back to `--download-resources`) when needed.
 func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task domain.Task, mediaDir string, force bool) ([]domain.SourceMedia, error) {
 	if task.Source != domain.SourceDingTalkDida {
 		return nil, nil
@@ -310,15 +512,50 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 		return cached, nil
 	}
 
+	// Direct resource download for explicit `[图片消息](mediaId=@...)`, `[视频消息](mediaId=@...)`, `[文件消息](fileId=...)` tokens!
+	if refs := ExtractDingTalkMediaRefs(task.Description); len(refs) > 0 {
+		var downloaded []domain.SourceMedia
+		for idx, ref := range refs {
+			lp, fn, sz, mt, dErr := DownloadDingTalkMediaResource(ctx, cfg, task, ref.ResourceID, ref.IDType, mediaDir)
+			if dErr != nil || lp == "" {
+				continue
+			}
+			isImg := IsImageMedia(fn, mt) || ref.Kind == "image"
+			kind := "file"
+			remoteURL := "dingtalk-file://" + ref.IDType + ":" + ref.ResourceID
+			if isImg {
+				kind = "image"
+				remoteURL = "dingtalk-media://" + ref.ResourceID
+			}
+			downloaded = append(downloaded, domain.SourceMedia{
+				ID:        fmt.Sprintf("dt_m_%d", idx+1),
+				Name:      fn,
+				Kind:      kind,
+				MimeType:  mt,
+				SizeBytes: sz,
+				Source:    "dingtalk",
+				RemoteID:  ref.ResourceID,
+				RemoteURL: remoteURL,
+				LocalPath: lp,
+				Inline:    isImg, // Images render directly inline in description; files/videos also appear in standalone attachments
+			})
+		}
+		if len(downloaded) > 0 {
+			return downloaded, nil
+		}
+	}
+
 	desc := task.Description + " " + task.Title
 	hasMediaHint := strings.Contains(desc, "[图片") || strings.Contains(desc, "截图") ||
-		strings.Contains(desc, "[文件") || strings.Contains(desc, "附件") || strings.Contains(desc, "媒体")
+		strings.Contains(desc, "[文件") || strings.Contains(desc, "[视频") || strings.Contains(desc, "[语音") ||
+		strings.Contains(desc, "附件") || strings.Contains(desc, "媒体")
+	cid, _ := ExtractDingTalkAnchor(task)
 	group := strings.TrimSpace(task.SourceChannel)
 	group = strings.TrimSpace(strings.TrimPrefix(group, "钉钉 · "))
-	if group == "" || group == "单聊" {
-		group = strings.TrimSpace(task.DingTalkAnchor)
+	if group == "单聊" || group == "群聊" || group == "钉钉" {
+		group = ""
 	}
-	if !hasMediaHint || group == "" {
+	if !hasMediaHint || (cid == "" && group == "") {
 		return cached, nil
 	}
 
@@ -330,12 +567,17 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 		return cached, err
 	}
 
-	args := []string{"chat", "+chat-messages", "--group", group, "--limit", "25", "--download-resources", "-f", "json"}
+	args := []string{"chat", "+chat-messages", "--limit", "25", "--download-resources", "-f", "json"}
+	if cid != "" {
+		args = append(args, "--open-conversation-id", cid)
+	} else {
+		args = append(args, "--group", group)
+	}
 	if startStr, endStr, ok := dingTalkTimeWindow(task.SourceCreatedAt); ok {
 		args = append(args, "--start", startStr, "--end", endStr)
 	}
 
-	dCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	dCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(dCtx, st.Path, args...)
 	cmd.Dir = mediaDir

@@ -975,6 +975,23 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 
 	ctxMsgs := sources.FetchDingTalkContextMessages(ctx, cfg, meta.CID, meta.ConvName, 8)
 	existing := w.openTasksForCID(ctx, meta.CID, meta.ConvName)
+	// Resolve missing conversation name from context messages or existing tasks sharing the same CID
+	if strings.TrimSpace(meta.ConvName) == "" {
+		for _, cm := range ctxMsgs {
+			if n := strings.TrimSpace(cm.ConvName); n != "" {
+				meta.ConvName = n
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(meta.ConvName) == "" && meta.CID != "" {
+		for _, et := range existing {
+			if n := normalizeDingTalkChannelName(et.SourceChannel); n != "" {
+				meta.ConvName = n
+				break
+			}
+		}
+	}
 
 	dec, engine, _ := sources.TriageDingTalkWithAgent(ctx, cfg, stations, sources.DingTalkTriageInput{
 		EventKind:      kind,
@@ -1046,6 +1063,23 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			w.lastError = "保存钉钉待办失败: " + err.Error()
 			w.mu.Unlock()
 			return false
+		}
+		// Immediately extract real image/video/file attachments to local disk in background when DingTalk message contains media
+		if meta.IsFileOrMedia || len(sources.ExtractDingTalkMediaRefs(body)) > 0 {
+			savedTask := task
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+				defer cancel()
+				dtMedia, mErr := sources.FetchDingTalkTaskMedia(bgCtx, cfg, savedTask, w.sched.workspace.SourceMediaDir(savedTask.ID), true)
+				if mErr != nil || len(dtMedia) == 0 {
+					return
+				}
+				_, _ = w.sched.store.UpdateTask(bgCtx, savedTask.ID, func(cur *domain.Task) (bool, error) {
+					cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, dtMedia)
+					return true, nil
+				})
+				w.sched.emit("state:changed", nil)
+			}()
 		}
 		w.invalidateCaches()
 		w.appendLog(domain.DingTalkIntakeLog{
