@@ -10,24 +10,17 @@ import (
 )
 
 var (
-	dingAnchorRe      = regexp.MustCompile(`(?m)(?:(?:锚点|anchor|conversationId|会话锚点)[:：]\s*([^\s\r\n]+)|dingtalk:[^\s\r\n]+)`)
-	dingProgressRe    = regexp.MustCompile(`(?m)^【进展】.*$`)
-	dingHeaderChanRe  = regexp.MustCompile(`(?m)^\s*<钉钉\s*[·•:\-]\s*([^>\r\n]+)>`)
-	dingHeaderReqRe   = regexp.MustCompile(`(?m)^\s*([^\s<【#>\[\]]{1,2}[^\r\n·•]{0,36}?)\s*[·•]\s*(\d{2,4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:\s+\d{1,2}:\d{2})?)\s*$`)
-	dingExplicitReqRe = regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?(?:提出人|发送人|来源人|反馈人|来自)(?:\*\*)?[:：]\s*(.+)$`)
-	dingTagMarkers    = []string{"钉钉", "dingtalk", "钉钉待办", "钉钉同步"}
-	dingCategories    = []string{"问题排查", "需求分析", "服务", "任务", "后续跟踪", "收集箱"}
-	dingSectionRes    = []struct {
-		key string
-		re  *regexp.Regexp
-	}{
-		{"出处", regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?出处(?:\*\*)?[:：]\s*(.+)$`)},
-		{"要做", regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?要做(?:\*\*)?[:：]\s*(.+)$`)},
-		{"验收", regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?验收(?:\*\*)?[:：]\s*(.+)$`)},
-		{"原话", regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?原话(?:\*\*)?[:：]\s*(.+)$`)},
-		{"文档链接", regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?文档链接(?:\*\*)?[:：]\s*(.+)$`)},
-		{"截图要点", regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?截图要点(?:\*\*)?[:：]\s*(.+)$`)},
-	}
+	dingExplicitAncRe   = regexp.MustCompile(`(?m)dingtalk:[^\s\r\n]+`)
+	dingAnchorRe        = regexp.MustCompile(`(?m)(?:(?:锚点|anchor|conversationId|会话锚点)[:：]\s*([^\s\r\n]+)|dingtalk:[^\s\r\n]+)`)
+	dingProgressRe      = regexp.MustCompile(`(?m)^【进展】.*$`)
+	dingHeaderChanRe    = regexp.MustCompile(`(?m)^\s*<?钉钉\s*[·•:\-]\s*([^>\r\n]+?)>?\s*$`)
+	dingHeaderReqRe     = regexp.MustCompile(`(?m)^\s*([^\s<【#>\[\]]{1,2}[^\r\n·•]{0,36}?)\s*[·•]\s*(\d{2,4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[\sT]+\d{1,2}:\d{2})?)\s*$`)
+	dingExplicitReqRe   = regexp.MustCompile(`(?m)^(?:#+\s*|\*\*)?(?:提出人|发送人|来源人|反馈人|来自)(?:\*\*)?[:：]\s*(.+)$`)
+	dingTagMarkers      = []string{"钉钉", "dingtalk", "钉钉待办", "钉钉同步"}
+	dingCategories      = []string{"问题排查", "需求分析", "服务", "任务", "后续跟踪", "收集箱"}
+	dingSectionInlineRe = regexp.MustCompile(`^(?:#+\s*|\*\*)?(出处|要做|验收|原话|上下文|文档链接|截图要点)(?:\*\*)?[:：]\s*(.*)$`)
+	dingSectionHeadRe   = regexp.MustCompile(`^(?:#+\s*|\*\*)?(出处|要做|验收|原话|上下文|文档链接|截图要点)(?:\*\*)?\s*$`)
+	dingSectionOrder    = []string{"出处", "要做", "验收", "原话", "上下文", "截图要点", "文档链接"}
 )
 
 // DingTalkParsed holds structured fields extracted from a DingTalk-via-Dida task (§4.2).
@@ -56,7 +49,11 @@ func ParseDingTalkFromDida(projectName, title, content string, tags []string, co
 			}
 		}
 	}
-	if m := dingAnchorRe.FindStringSubmatch(content); len(m) > 0 {
+	// Prefer explicit `dingtalk:<cid>:<msgId>` anchor over generic `conversationId:` so pasted logs never hijack the anchor.
+	if m := dingExplicitAncRe.FindString(content); strings.TrimSpace(m) != "" {
+		res.IsDingTalk = true
+		res.Anchor = strings.TrimSpace(m)
+	} else if m := dingAnchorRe.FindStringSubmatch(content); len(m) > 0 {
 		res.IsDingTalk = true
 		if len(m) > 1 && strings.TrimSpace(m[1]) != "" {
 			res.Anchor = strings.TrimSpace(m[1])
@@ -101,23 +98,17 @@ func ParseDingTalkFromDida(projectName, title, content string, tags []string, co
 		res.Category = "收集箱"
 	}
 
-	// Structured 3-section + detail extraction using precompiled regexes
-	for _, sec := range dingSectionRes {
-		if m := sec.re.FindStringSubmatch(content); len(m) > 1 {
-			val := strings.TrimSpace(m[1])
-			res.Fields = append(res.Fields, domain.TaskField{
-				Key:   sec.key,
-				Value: val,
-			})
-			// Fallback parse provenance from `出处：群名 / 提出人`
-			if sec.key == "出处" {
-				parts := strings.FieldsFunc(val, func(r rune) bool { return r == '/' || r == '·' || r == '｜' || r == '|' })
-				if res.Channel == "" && len(parts) > 0 {
-					res.Channel = strings.TrimSpace(parts[0])
-				}
-				if res.Requester == "" && len(parts) > 1 {
-					res.Requester = strings.TrimSpace(parts[1])
-				}
+	// Structured 3-section + detail extraction supporting both `Key：value` and standalone multi-line headings (`要做\n...`, `原话\n...`).
+	for _, f := range extractDingTalkSections(content) {
+		res.Fields = append(res.Fields, f)
+		// Fallback parse provenance from `出处：群名 / 提出人`
+		if f.Key == "出处" {
+			parts := strings.FieldsFunc(f.Value, func(r rune) bool { return r == '/' || r == '·' || r == '｜' || r == '|' })
+			if res.Channel == "" && len(parts) > 0 {
+				res.Channel = strings.TrimSpace(parts[0])
+			}
+			if res.Requester == "" && len(parts) > 1 {
+				res.Requester = strings.TrimSpace(parts[1])
 			}
 		}
 	}
@@ -149,6 +140,55 @@ func ParseDingTalkFromDida(projectName, title, content string, tags []string, co
 		}
 	}
 	return res
+}
+
+func extractDingTalkSections(content string) []domain.TaskField {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	secBuf := map[string][]string{}
+	curKey := ""
+	multiLineKeys := map[string]bool{"要做": true, "原话": true, "上下文": true, "截图要点": true, "文档链接": true}
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			if multiLineKeys[curKey] {
+				if buf := secBuf[curKey]; len(buf) > 0 && buf[len(buf)-1] != "" {
+					secBuf[curKey] = append(buf, "")
+				}
+			} else {
+				curKey = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "dingtalk:") || strings.HasPrefix(trimmed, "【进展】") || strings.HasPrefix(trimmed, "【完成】") {
+			curKey = ""
+			continue
+		}
+		if m := dingSectionInlineRe.FindStringSubmatch(trimmed); len(m) == 3 {
+			curKey = m[1]
+			val := strings.TrimSpace(m[2])
+			if val != "" {
+				secBuf[curKey] = append(secBuf[curKey], val)
+			}
+			continue
+		}
+		if m := dingSectionHeadRe.FindStringSubmatch(trimmed); len(m) == 2 {
+			curKey = m[1]
+			continue
+		}
+		if curKey != "" {
+			secBuf[curKey] = append(secBuf[curKey], trimmed)
+		}
+	}
+	var out []domain.TaskField
+	for _, k := range dingSectionOrder {
+		if parts := secBuf[k]; len(parts) > 0 {
+			val := strings.TrimSpace(strings.Join(parts, "\n"))
+			if val != "" {
+				out = append(out, domain.TaskField{Key: k, Value: val})
+			}
+		}
+	}
+	return out
 }
 
 func prependUniqueField(fields []domain.TaskField, key, val string) []domain.TaskField {

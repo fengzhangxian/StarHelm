@@ -370,6 +370,15 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			if a.ID() == "dida365" && ex.DingTalkAnchor != "" && ex.LastSyncedAt == nil && !ex.CreatedAt.IsZero() && time.Since(ex.CreatedAt) < 2*time.Minute {
 				continue
 			}
+			// Native StarHelm-created DingTalk tasks (having DingTalkAnchor) should NOT be auto-archived merely because
+			// their category list/due date fell outside the user's Dida365 time-range or inbox filter when still open in Dida365.
+			if a.ID() == "dida365" && ex.Source == domain.SourceDingTalkDida && ex.DingTalkAnchor != "" {
+				timeFilterActive := cfg.DidaTimeRange != "" && !strings.EqualFold(cfg.DidaTimeRange, "all")
+				inboxFiltered := !cfg.DidaIncludeInbox && strings.HasPrefix(strings.ToLower(ex.SourceProjectID), "inbox")
+				if timeFilterActive || inboxFiltered || len(cfg.DidaIncludeLists) > 0 {
+					continue
+				}
+			}
 			if !res.Complete {
 				if len(res.FetchedProjects) == 0 {
 					continue
@@ -422,7 +431,7 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 	updated, err := s.store.UpdateTask(ctx, existing.ID, func(cur *domain.Task) (bool, error) {
 		changed := cur.Title != inc.Title ||
 			cur.DueAt != inc.DueAt ||
-			cur.LatestProgress != inc.LatestProgress ||
+			(inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress) ||
 			cur.Description != inc.Description
 
 		cur.Source = inc.Source
@@ -473,8 +482,12 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 		if len(inc.SourceMedia) > 0 {
 			cur.SourceMedia = MergeSourceMedia(cur.SourceMedia, inc.SourceMedia)
 		}
-		cur.DingTalkAnchor = inc.DingTalkAnchor
-		cur.DingTalkCat = inc.DingTalkCat
+		if inc.DingTalkAnchor != "" {
+			cur.DingTalkAnchor = inc.DingTalkAnchor
+		}
+		if inc.DingTalkCat != "" {
+			cur.DingTalkCat = inc.DingTalkCat
+		}
 		cur.LastSyncedAt = &now
 
 		if changed && inc.LatestProgress != "" && inc.LatestProgress != cur.LatestProgress {

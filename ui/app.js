@@ -347,14 +347,14 @@
     const restoreCodeRaw = str => unescHtml(String(str || '').replace(/\u0000CODE(\d+)\u0000/g, (_, i) => esc(codeRaw[Number(i)] ?? '')));
     // Inline images ![alt](url or local/file path) -> render right in original text position!
     const imgTokens = [];
-    s = s.replace(/!\[([^\]]*)\]\(([^\s)]+)\)/g, (_, alt, rawTarget) => {
+    s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_, alt, rawTarget) => {
       const cleanAltRaw = restoreCodeRaw(alt) || '图片';
       const cleanAlt = esc(cleanAltRaw);
       const target = restoreCodeRaw(rawTarget);
       const safeTargetAttr = esc(target);
       let html;
-      if (/^https?:\/\//i.test(target)) {
-        const needsProxy = /devops\.aliyun\.com|fileIdentifier=|dida365\.com|ticktick\.com|aliyuncs\.com/i.test(target);
+      if (/^(?:https?:|dingtalk-media:)\/\//i.test(target)) {
+        const needsProxy = /^dingtalk-media:\/\//i.test(target) || /devops\.aliyun\.com|fileIdentifier=|dida365\.com|ticktick\.com|aliyuncs\.com/i.test(target);
         if (needsProxy) {
           const key = `${scopedTid}:${target}`;
           const cached = ui.mediaPreviewCache[key];
@@ -386,7 +386,7 @@
         const resId = restoreCodeRaw(rawResId).trim();
         if (!resId) return lbl || '[附件]';
         const lowLbl = lbl.toLowerCase();
-        const isImg = idType === 'mediaId' && (lbl.includes('图片') || lowLbl.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(lowLbl));
+        const isImg = idType === 'mediaId' && (lbl.includes('图片') || lowLbl.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif|avif)$/i.test(lowLbl));
         if (isImg) {
           const targetUrl = `dingtalk-media://${resId}`;
           const key = `${scopedTid}:${targetUrl}`;
@@ -397,8 +397,8 @@
           const idx = imgTokens.push(html) - 1;
           return `\u0000IMG${idx}\u0000`;
         }
-        const isVideo = lbl.includes('视频') || lowLbl.includes('video') || /\.(mp4|mov|mkv|avi|webm)$/i.test(lowLbl);
-        const isAudio = lbl.includes('语音') || lowLbl.includes('audio') || /\.(mp3|wav|m4a|amr|ogg)$/i.test(lowLbl);
+        const isVideo = lbl.includes('视频') || lowLbl.includes('video') || /\.(mp4|mov|mkv|avi|webm|m4v|flv|wmv)$/i.test(lowLbl);
+        const isAudio = lbl.includes('语音') || lowLbl.includes('audio') || lowLbl.includes('voice') || /\.(mp3|wav|m4a|amr|ogg|aac|flac)$/i.test(lowLbl);
         const icon = isVideo ? '🎬' : isAudio ? '🎵' : '📄';
         const cleanLabel = (lbl && !/^\[(图片|视频|文件|语音)消息\]$/.test(lbl) && lbl !== '图片消息' && lbl !== '视频消息' && lbl !== '文件消息' && lbl !== '语音消息')
           ? lbl
@@ -408,24 +408,57 @@
         const idx = imgTokens.push(html) - 1;
         return `\u0000IMG${idx}\u0000`;
       });
+      // Also render plain dws file token `[文件] filename.ext fileId: xxx` as a clickable local-open file button
+      s = s.replace(/\[(?:文件|附件)\]\s+([^\r\n]+?)\s+fileId[:：=]\s*([A-Za-z0-9@$_=+/\-.]+)/g, (_, rawName, rawId) => {
+        const fname = restoreCodeRaw(rawName).trim();
+        const fid = restoreCodeRaw(rawId).trim().replace(/[.,;。，；)\]]+$/, '');
+        if (!fid) return fname || '[文件]';
+        const isVideo = /\.(mp4|mov|mkv|avi|webm|m4v|flv|wmv)$/i.test(fname);
+        const isAudio = /\.(mp3|wav|m4a|amr|ogg|aac|flac)$/i.test(fname);
+        const icon = isVideo ? '🎬' : isAudio ? '🎵' : '📄';
+        const mediaRef = `dingtalk-file://fileId:${fid}`;
+        const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon} ${esc(fname)}</button>`;
+        const idx = imgTokens.push(html) - 1;
+        return `\u0000IMG${idx}\u0000`;
+      });
+      // Also render plain dws media token `[图片|视频|语音] ... mediaId: xxx`
+      s = s.replace(/\[(图片|视频|语音)(?:消息)?\]\s*(?:([^\r\n]*?)\s+)?mediaId[:：=]\s*([A-Za-z0-9@$_=+/\-.]+)/g, (_, kindLbl, rawExtra, rawId) => {
+        const mid = restoreCodeRaw(rawId).trim().replace(/[.,;。，；)\]]+$/, '');
+        if (!mid) return `[${kindLbl}]`;
+        if (kindLbl === '图片') {
+          const targetUrl = `dingtalk-media://${mid}`;
+          const key = `${scopedTid}:${targetUrl}`;
+          const cached = ui.mediaPreviewCache[key];
+          const src = safeImgSrc(cached?.dataUrl || '');
+          const html = `<span class="md-img-wrap" data-open-inline-url="${esc(targetUrl)}" data-inline-alt="钉钉图片" data-inline-task="${esc(scopedTid)}" title="点击放大查看钉钉原图（支持缩放/旋转/拖动）"><img data-inline-img="${esc(targetUrl)}" src="${esc(src)}" alt="钉钉图片" style="${src ? '' : 'display:none'}" /><span class="md-img-loading" style="${src ? 'display:none' : ''}">${ICONS.image}<span>提取钉钉图片中...</span></span><span class="md-img-cap"><span>钉钉图片</span><span>点击放大</span></span></span>`;
+          const idx = imgTokens.push(html) - 1;
+          return `\u0000IMG${idx}\u0000`;
+        }
+        const icon = kindLbl === '视频' ? '🎬' : '🎵';
+        const lbl = restoreCodeRaw(rawExtra || '').trim() || (kindLbl === '视频' ? '钉钉视频 · 点击用本地播放器打开' : '钉钉语音 · 点击用本地播放器打开');
+        const mediaRef = `dingtalk-file://mediaId:${mid}`;
+        const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon} ${esc(lbl)}</button>`;
+        const idx = imgTokens.push(html) - 1;
+        return `\u0000IMG${idx}\u0000`;
+      });
     }
     // Tokenize Markdown links [label](file:///... or local path) -> sleek clickable file/image pills that OPEN directly!
     const linkTokens = [];
     if (!isPlain) {
-      s = s.replace(/\[([^\]]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, lbl, rawHref) => {
+      s = s.replace(/\[([^\]]+)\]\((file:\/\/\/(?:[^()\s]+|\([^()\s]*\))+)\)/g, (_, lbl, rawHref) => {
         const idx = linkTokens.push(buildLocalFilePillHTML(restoreCodeRaw(rawHref), restoreCodeRaw(lbl), scopedTid)) - 1;
         return `\u0000LINK${idx}\u0000`;
       });
     }
     // Tokenize Markdown links [label](https://...) BEFORE bare URL linking so nested <a> tags can never happen
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, url) => {
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/(?:[^()\s]+|\([^()\s]*\))+)\)/g, (_, lbl, url) => {
       const cleanUrl = esc(restoreCodeRaw(url));
       const idx = linkTokens.push(`<a class="md-link" href="#" data-open-url="${cleanUrl}">${lbl}</a>`) - 1;
       return `\u0000LINK${idx}\u0000`;
     });
     // Local Markdown links [label](D:\...\foo.md or docs/guide.md)
     if (!isPlain) {
-      s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, lbl, href) => {
+      s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (full, lbl, href) => {
         const unescHref = restoreCodeRaw(href);
         if (!isLikelyLocalFilePath(unescHref)) return full;
         const idx = linkTokens.push(buildLocalFilePillHTML(unescHref, restoreCodeRaw(lbl), scopedTid)) - 1;
@@ -479,7 +512,12 @@
         if (ph) ph.style.display = 'none';
         return;
       }
-      if (ui.mediaPreviewPending.has(key) || ui.mediaPreviewFailed.has(key)) return;
+      if (ui.mediaPreviewPending.has(key)) return;
+      if (ui.mediaPreviewFailed.has(key)) {
+        const span = ph?.querySelector('span');
+        if (span) span.textContent = '加载失败，点击重试';
+        return;
+      }
       ui.mediaPreviewPending.add(key);
       callBackend('previewInlineImage', { taskId, url: rawUrl, thumb: true })
         .then(res => {
@@ -562,6 +600,8 @@
       .replace(/```[\s\S]*?```/g, ' [代码] ')
       .replace(/<br\s*\/?>/gi, ' ')
       .replace(/\[([^\]]*)\]\(\s*(?:mediaId|fileId)\s*=\s*[^)\s]+\s*\)/g, (_, l) => l ? `[${l.replace(/消息$/, '')}]` : '[附件]')
+      .replace(/\[(?:文件|附件)\]\s+([^\r\n]+?)\s+fileId[:：=]\s*\S+/g, '[文件: $1]')
+      .replace(/\[(图片|视频|语音)(?:消息)?\]\s*(?:[^\r\n]*?\s+)?mediaId[:：=]\s*\S+/g, '[$1]')
       .replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/\/)[^)]+\)/g, '$1')
       .replace(/(^|\n)\s*[-─━═]{3,}\s*(?=\n|$)/g, ' ')
       .replace(/(^|\n)\s*\|?(?:\s*:?-{2,}:?\s*\|)+(?:\s*:?-{2,}:?\s*)?\|?\s*(?=\n|$)/g, ' ')
@@ -1306,6 +1346,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     for (const tid of Object.keys(ui.matrixViewByTask)) {
       if (!ui.knownTaskIds.has(tid)) delete ui.matrixViewByTask[tid];
     }
+    // When a task's sourceMedia updates (e.g. background DingTalk prefetch finishes), clear prior failed preview keys
+    // so inline images and thumbnails automatically retry & hydrate without requiring a manual click!
+    const prevMediaSig = new Map();
+    for (const pt of prevTasks) {
+      prevMediaSig.set(pt.id, (pt.sourceMedia || []).map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(','));
+    }
+    for (const nt of (snap.tasks || [])) {
+      const curSig = (nt.sourceMedia || []).map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
+      if (prevMediaSig.get(nt.id) !== curSig) {
+        const prefix = `${nt.id}:`;
+        for (const fk of [...ui.mediaPreviewFailed]) {
+          if (fk.startsWith(prefix)) ui.mediaPreviewFailed.delete(fk);
+        }
+      }
+    }
     if (ui.mediaPreviewFailed.size > 200) ui.mediaPreviewFailed.clear();
     if (newlyArrivedInbox.length) {
       newlyArrivedInbox.forEach(id => ui.freshIds.add(id));
@@ -1414,6 +1469,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const stSig = (ui.snap?.stations || []).map(s => `${s.id}:${s.ready ? 1 : 0}:${s.ver || ''}`).join(',');
     const attSig = (t.attachments || []).map(a => `${a.id}:${a.delivered ? 1 : 0}`).join(',');
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
+    const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     // Omit liveScreen content from structural Focus sig (only track presence) so streaming frames patch #termScreenBody
     // in-place instead of tearing down #mainStage and wiping selection/scroll/menus!
@@ -1426,7 +1482,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.workspacePath || '', t.repo || '', t.branchName || '',
       t.mode || '', t.model || '', t.effort || '', t.sandbox || '',
       t.summary, t.verifyResult, fileSig,
-      cmtSig, mediaList.length, attSig, stSig,
+      cmtSig, mediaSig, attSig, stSig,
       t.steps?.length || 0, lastStep ? `${lastStep.id || ''}:${lastStep.ts || ''}:${lastStep.title || ''}` : '',
       t.liveScreen ? 1 : 0,
       getTaskStreamView(t),
@@ -3910,8 +3966,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function renderSourceMediaSection(t) {
-    // Only show standalone attachments (never duplicate images already rendered inline in description/comments!)
-    const list = taskSourceMediaList(t).filter(m => !m.inline);
+    // Only hide inline images when their token is genuinely present in the visible fields/progress/comments;
+    // never let a downloaded image vanish invisibly if its inline reference wasn't rendered!
+    const provSkip = new Set(['来源群聊', '提出人', '提出时间', '来源项目', '来源清单', '处理人', '创建人', '创建时间']);
+    const visibleFields = (t.fields || []).filter(f => !provSkip.has(f.k));
+    const renderedParts = visibleFields.length ? visibleFields.map(f => f.v || '') : [t.description || ''];
+    if (t.latestProgress) renderedParts.push(t.latestProgress);
+    for (const c of taskCommentsList(t)) {
+      if (c && c.content) renderedParts.push(c.content);
+    }
+    const renderedText = renderedParts.join('\n');
+    const list = taskSourceMediaList(t).filter(m => {
+      if (!m.inline || m.kind !== 'image') return true;
+      const rid = String(m.remoteId || '').trim();
+      const rurl = String(m.remoteUrl || '').trim();
+      if (rid && renderedText.includes(rid)) return false;
+      if (rurl && renderedText.includes(rurl)) return false;
+      return true;
+    });
     const loading = ui.taskMetaLoading.has(t.id);
     if (!list.length) return '';
     const imgs = list.filter(m => m.kind === 'image');
@@ -3964,7 +4036,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function taskCommentsList(t) {
     const meta = ui.taskMetaCache[t.id];
-    const raw = (meta && Array.isArray(meta.comments)) ? meta.comments : (t.comments || []);
+    const localList = t.comments || [];
+    let raw;
+    if (meta && Array.isArray(meta.comments)) {
+      const seen = new Set(meta.comments.map(c => c.id || (c.content || '').trim()));
+      const keptLocal = localList.filter(c => {
+        const id = String(c.id || '');
+        if (!id.startsWith('dt_p_') && !id.startsWith('dt_c_') && !id.startsWith('local_')) return false;
+        return !seen.has(id) && !seen.has(String(c.content || '').trim());
+      });
+      raw = keptLocal.length ? [...keptLocal, ...meta.comments] : meta.comments;
+    } else {
+      raw = localList;
+    }
     if (raw.length <= 1) return raw;
     const desc = ui.cmtSortDesc !== false;
     return raw.map((c, idx) => ({ c, idx, ts: Number(c.createdAtMs) || parseTaskTimeMs(c.createdAt) }))
@@ -8152,7 +8236,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     const refMeta = e.target.closest('[data-refresh-meta]');
-    if (refMeta) { ensureTaskMeta(refMeta.dataset.refreshMeta, true); renderFocus(); return; }
+    if (refMeta) {
+      const tid = refMeta.dataset.refreshMeta;
+      if (tid) {
+        const prefix = `${tid}:`;
+        for (const fk of [...ui.mediaPreviewFailed]) {
+          if (fk.startsWith(prefix)) ui.mediaPreviewFailed.delete(fk);
+        }
+      }
+      ensureTaskMeta(tid, true);
+      renderFocus();
+      return;
+    }
     const replyCmt = e.target.closest('[data-reply-cmt]');
     if (replyCmt) {
       const tid = replyCmt.dataset.cmtTask, cid = replyCmt.dataset.replyCmt;
@@ -8584,12 +8679,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const smOpen = e.target.closest('[data-open-source-media]');
     if (smOpen) {
-      const tid = smOpen.dataset.smTask, mid = smOpen.dataset.openSourceMedia;
-      toast('正在准备并用本地工具打开附件...');
-      try {
-        const res = await callBackend('openSourceMedia', { taskId: tid, mediaId: mid });
-        toast(`已用本地工具打开：${res?.name || '附件'}`);
-      } catch (err) { toast('打开附件失败：' + (err?.message || err)); }
+      const tid = smOpen.dataset.smTask || smOpen.closest('.m-pane')?.dataset?.zoom || ui.selectedId;
+      const mid = smOpen.dataset.openSourceMedia;
+      await runGuardedAction(`openSM:${tid}:${mid}`, smOpen, async () => {
+        toast('正在准备并用本地工具打开附件...');
+        try {
+          const res = await callBackend('openSourceMedia', { taskId: tid, mediaId: mid });
+          toast(`已用本地工具打开：${res?.name || '附件'}`);
+        } catch (err) { toast('打开附件失败：' + (err?.message || err)); }
+      });
       return;
     }
     const openLocImg = e.target.closest('[data-open-local-image]');

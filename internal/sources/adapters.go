@@ -540,7 +540,7 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 			DingTalkAnchor:   parsed.Anchor,
 			DingTalkCat:      parsed.Category,
 			Title:            it.Title,
-			Description:      it.Content,
+			Description:      fallbackStr(it.Content, it.Desc),
 			Priority:         it.Priority,
 			StartAt:          formatShortDue(it.StartDate),
 			DueAt:            formatShortDue(it.DueDate),
@@ -560,13 +560,48 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 
 func extractDidaComments(raw string) []string {
 	objs := decodeJSONObjects(raw, "comments", "items", "data")
-	var out []string
-	for _, m := range objs {
+	type cmtItem struct {
+		text string
+		ts   int64
+		idx  int
+	}
+	items := make([]cmtItem, 0, len(objs))
+	for i, m := range objs {
 		if t := strAny(m["title"], m["content"], m["text"]); t != "" {
-			out = append(out, t)
+			var ts int64
+			if rawT := strAny(m["createdTime"], m["createTime"], m["createdAt"]); rawT != "" {
+				if parsed, ok := ParseDingTalkTime(rawT); ok {
+					ts = parsed.UnixMilli()
+				}
+			}
+			items = append(items, cmtItem{text: t, ts: ts, idx: i})
 		}
 	}
+	// Sort ascending (oldest -> newest) so ParseDingTalkFromDida backwards scan always picks the newest 【进展】
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].ts > 0 && items[j].ts > 0 && items[i].ts != items[j].ts {
+			return items[i].ts < items[j].ts
+		}
+		return items[i].idx < items[j].idx
+	})
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.text)
+	}
 	return out
+}
+
+// NormalizeDingTalkDue validates a DingTalk triage due string against Dida365's ISO parser;
+// empty, relative ("今日"/"今天"), or unparseable strings safely default to today 23:59 so Dida365 never drops them.
+func NormalizeDingTalkDue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "今日" || s == "今天" {
+		return time.Now().Local().Format("2006-01-02") + " 23:59"
+	}
+	if toDidaISO(s) == "" {
+		return time.Now().Local().Format("2006-01-02") + " 23:59"
+	}
+	return s
 }
 
 // CreateRemoteTask creates a new task directly inside Dida365 for two-way sync.

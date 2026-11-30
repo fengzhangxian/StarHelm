@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,6 +114,7 @@ type DingTalkEventMeta struct {
 	Sender        string
 	SenderID      string
 	Text          string
+	QuotedText    string
 	CreatedAt     string
 	IsBot         bool
 	IsSelf        bool
@@ -166,8 +169,24 @@ var (
 		"发你", "给你", "转给", "找运维", "不改", "先不", "取消", "不是我", "跟进", "同步",
 		"文档", "链接", "地址", "已看", "看过了", "不用了", "问下", "对接", "ok", "done", "fixed",
 	}
-	dtAtMentionStripRe = regexp.MustCompile(`@\S+`)
+	dtAtMentionStripRe = regexp.MustCompile(`(?m)(^|[\s，。！？,;:；：(\[【])@[^\s()\]】]+`)
+	dtHTTPURLRe        = regexp.MustCompile(`https?://[^\s\)\]>\"']+`)
+	dtLinkWrapRe       = regexp.MustCompile(`dingtalk://[^\s\)\]>\"']+`)
 )
+
+// stripAtMentionsSafe removes @mentions without ever corrupting DingTalk `(mediaId=@lQLP...)` tokens.
+func stripAtMentionsSafe(s string) string {
+	return strings.TrimSpace(dtAtMentionStripRe.ReplaceAllString(s, "$1"))
+}
+
+// stripMediaTokensForTitle removes `[label](mediaId=...)` / `[文件] name fileId: ...` tokens when building human-readable titles.
+func stripMediaTokensForTitle(s string) string {
+	out := dtMediaRefRe.ReplaceAllString(s, " ")
+	out = dtPlainFileRefRe.ReplaceAllString(out, " $1 ")
+	out = dtPlainMediaRefRe.ReplaceAllString(out, " ")
+	out = stripAtMentionsSafe(out)
+	return strings.TrimSpace(strings.Join(strings.Fields(out), " "))
+}
 
 // DefaultDingTalkIgnoreKeywords returns sensible defaults that suppress noisy bot/alert feeds.
 func DefaultDingTalkIgnoreKeywords() []string {
@@ -278,13 +297,35 @@ func asMap(v any) map[string]any {
 	return nil
 }
 
+func anyToTrimmedString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int:
+		return strconv.Itoa(x)
+	default:
+		return strings.TrimSpace(strAny(v))
+	}
+}
+
 func pickFirstFromScopes(scopes []map[string]any, keys ...string) string {
 	for _, d := range scopes {
 		if d == nil {
 			continue
 		}
 		for _, k := range keys {
-			if s := strings.TrimSpace(strAny(d[k])); s != "" {
+			if s := anyToTrimmedString(d[k]); s != "" {
 				return s
 			}
 		}
@@ -316,7 +357,7 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 	}
 	scopes := []map[string]any{ev, payload, payloadData, data, body, conv}
 
-	msgID := pickFirstFromScopes(scopes, "messageId", "openMessageId", "msgId", "message_id", "open_message_id")
+	msgID := pickFirstFromScopes(scopes, "messageId", "openMessageId", "msgId", "message_id", "open_message_id", "msg_id", "id")
 	cid := pickFirstFromScopes(scopes, "openConversationId", "conversationId", "open_conversation_id", "conversation_id", "chatId", "chat_id")
 	convName := pickFirstFromScopes([]map[string]any{conv, ev, payload, data, body}, "name", "conversationTitle", "conversation_title", "conversationName", "conversation_name", "groupName", "group_name", "chatName", "chat_name", "title")
 	sender := pickFirstFromScopes(scopes, "senderNick", "sender_nick", "senderName", "sender_name", "sender")
@@ -339,6 +380,25 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 	}
 
 	text := ""
+	var synthTokens []string
+	seenSynth := map[string]bool{}
+	addSynthToken := func(lbl, idType, resID string) {
+		resID = strings.TrimSpace(resID)
+		if resID == "" || seenSynth[resID] {
+			return
+		}
+		seenSynth[resID] = true
+		lbl = strings.TrimSpace(lbl)
+		if lbl == "" {
+			if idType == "fileId" {
+				lbl = "文件消息"
+			} else {
+				lbl = "图片消息"
+			}
+		}
+		synthTokens = append(synthTokens, fmt.Sprintf("[%s](%s=%s)", lbl, idType, resID))
+	}
+
 	for _, d := range scopes {
 		if d == nil {
 			continue
@@ -349,28 +409,148 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 				continue
 			}
 			if sub := asMap(raw); sub != nil {
-				if t := pickFirstFromScopes([]map[string]any{sub}, "content", "text"); t != "" {
+				if t := pickFirstFromScopes([]map[string]any{sub}, "content", "text"); t != "" && text == "" {
 					text = t
-					break
 				}
-			} else if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				// Extract structured richText / file / image / video / audio / link card fields
+				if rt, ok := sub["richText"].([]any); ok && len(rt) > 0 {
+					var parts []string
+					for _, item := range rt {
+						im := asMap(item)
+						if im == nil {
+							continue
+						}
+						if t := strings.TrimSpace(strAny(im["text"], im["content"])); t != "" {
+							parts = append(parts, t)
+						}
+						if mid := strings.TrimSpace(strAny(im["mediaId"], im["downloadCode"], im["pictureDownloadCode"])); mid != "" {
+							addSynthToken("图片消息", "mediaId", mid)
+						}
+						if fid := strings.TrimSpace(strAny(im["fileId"])); fid != "" {
+							addSynthToken(fallbackStr(strAny(im["fileName"], im["name"]), "文件消息"), "fileId", fid)
+						}
+					}
+					if text == "" && len(parts) > 0 {
+						text = strings.Join(parts, "")
+					}
+				}
+				if fid := strings.TrimSpace(strAny(sub["fileId"])); fid != "" {
+					addSynthToken(fallbackStr(strAny(sub["fileName"], sub["name"], sub["title"]), "文件消息"), "fileId", fid)
+				}
+				if vid := strings.TrimSpace(strAny(sub["videoMediaId"])); vid != "" {
+					addSynthToken(fallbackStr(strAny(sub["fileName"], sub["name"]), "视频消息"), "mediaId", vid)
+				}
+				if mid := strings.TrimSpace(strAny(sub["mediaId"], sub["audioMediaId"])); mid != "" {
+					lbl := "图片消息"
+					if strAny(sub["audioMediaId"]) != "" {
+						lbl = "语音消息"
+					}
+					addSynthToken(fallbackStr(strAny(sub["fileName"], sub["name"]), lbl), "mediaId", mid)
+				}
+				if linkURL := strings.TrimSpace(strAny(sub["messageUrl"], sub["url"])); linkURL != "" {
+					title := strings.TrimSpace(strAny(sub["title"]))
+					if text == "" {
+						if title != "" {
+							text = fmt.Sprintf("[%s](%s)", title, linkURL)
+						} else {
+							text = linkURL
+						}
+					} else if !strings.Contains(text, linkURL) {
+						text += "\n" + linkURL
+					}
+				}
+			} else if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" && text == "" {
 				text = strings.TrimSpace(s)
-				break
 			}
-		}
-		if text != "" {
-			break
 		}
 	}
 
-	isReply := strings.Contains(text, "@")
+	// Extract structured resourceRefs and bare top-level fileId/mediaId so media tokens are NEVER missing from meta.Text
+	hasResourceRefs := false
 	for _, d := range scopes {
 		if d == nil {
 			continue
 		}
-		if d["quotedMessage"] != nil || strAny(d["replyMessageId"], d["repliedMessageId"]) != "" {
+		if arr, ok := d["resourceRefs"].([]any); ok && len(arr) > 0 {
+			hasResourceRefs = true
+			for _, item := range arr {
+				rm := asMap(item)
+				if rm == nil {
+					continue
+				}
+				rid := strings.TrimSpace(strAny(rm["resourceId"], rm["id"], rm["mediaId"], rm["fileId"]))
+				rType := strings.TrimSpace(strAny(rm["resourceIdType"], rm["type"]))
+				if rType != "fileId" && rType != "mediaId" {
+					if strAny(rm["fileId"]) != "" || strings.EqualFold(rType, "file") {
+						rType = "fileId"
+					} else {
+						rType = "mediaId"
+					}
+				}
+				lbl := strings.TrimSpace(strAny(rm["fileName"], rm["name"], rm["title"]))
+				if lbl == "" {
+					kindHint := strings.ToLower(strAny(rm["kind"], rm["mediaType"], rm["type"]))
+					switch {
+					case strings.Contains(kindHint, "video"):
+						lbl = "视频消息"
+					case strings.Contains(kindHint, "audio") || strings.Contains(kindHint, "voice"):
+						lbl = "语音消息"
+					case rType == "fileId" || strings.Contains(kindHint, "file"):
+						lbl = "文件消息"
+					default:
+						lbl = "图片消息"
+					}
+				}
+				addSynthToken(lbl, rType, rid)
+			}
+		}
+		if fid := strings.TrimSpace(strAny(d["fileId"])); fid != "" {
+			hasResourceRefs = true
+			addSynthToken(fallbackStr(strAny(d["fileName"], d["name"]), "文件消息"), "fileId", fid)
+		}
+		if mid := strings.TrimSpace(strAny(d["mediaId"], d["videoMediaId"])); mid != "" {
+			hasResourceRefs = true
+			lbl := "图片消息"
+			if strAny(d["videoMediaId"]) != "" {
+				lbl = "视频消息"
+			}
+			addSynthToken(fallbackStr(strAny(d["fileName"], d["name"]), lbl), "mediaId", mid)
+		}
+	}
+	for _, tok := range synthTokens {
+		// Append synthesized token only if its resourceId isn't already embedded in text
+		refs := ExtractDingTalkMediaRefs(tok)
+		if len(refs) > 0 && strings.Contains(text, refs[0].ResourceID) {
+			continue
+		}
+		if text == "" {
+			text = tok
+		} else {
+			text += "\n" + tok
+		}
+	}
+
+	isReply := strings.Contains(text, "@")
+	quotedText := ""
+	for _, d := range scopes {
+		if d == nil {
+			continue
+		}
+		if qm := asMap(d["quotedMessage"]); qm != nil {
 			isReply = true
-			break
+			if quotedText == "" {
+				qSender := strings.TrimSpace(strAny(qm["senderName"], qm["senderNick"], qm["sender"]))
+				qBody := strings.TrimSpace(strAny(qm["text"], qm["content"]))
+				if qBody != "" {
+					if qSender != "" {
+						quotedText = qSender + "：" + qBody
+					} else {
+						quotedText = qBody
+					}
+				}
+			}
+		} else if d["quotedMessage"] != nil || strAny(d["replyMessageId"], d["repliedMessageId"]) != "" {
+			isReply = true
 		}
 	}
 
@@ -389,21 +569,12 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 	}
 
 	msgType := strings.ToLower(pickFirstFromScopes(scopes, "msgType", "msg_type", "messageType", "type"))
-	isFileOrMedia := false
-	for _, d := range scopes {
-		if d == nil {
-			continue
-		}
-		if d["resourceRefs"] != nil || strAny(d["fileId"], d["mediaId"]) != "" {
-			isFileOrMedia = true
-			break
-		}
-	}
+	isFileOrMedia := hasResourceRefs || len(ExtractDingTalkMediaRefs(text)) > 0
 	switch msgType {
-	case "file", "image", "picture", "link", "rich_text", "richtext", "markdown", "card", "interactive_card":
+	case "file", "image", "picture", "video", "shortvideo", "short_video", "audio", "voice", "link", "rich_text", "richtext", "markdown", "card", "interactive_card":
 		isFileOrMedia = true
 	}
-	for _, tag := range []string{"[文件]", "[图片]", "[链接]", "fileId:", "mediaId="} {
+	for _, tag := range []string{"[文件", "[图片", "[视频", "[语音", "[附件", "[链接", "fileId:", "fileId=", "mediaId="} {
 		if strings.Contains(text, tag) {
 			isFileOrMedia = true
 			break
@@ -417,6 +588,7 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		Sender:        sender,
 		SenderID:      senderID,
 		Text:          text,
+		QuotedText:    quotedText,
 		CreatedAt:     created,
 		IsBot:         isBot,
 		IsSelf:        isSelf,
@@ -425,7 +597,7 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 	}
 }
 
-func isDingTalkIgnored(meta DingTalkEventMeta, cfg domain.AppSettings) bool {
+func isDingTalkIgnored(meta DingTalkEventMeta, cfg domain.AppSettings, exemptWatchGroup bool) bool {
 	for _, g := range cfg.DingTalkIgnoreGroups {
 		if strings.TrimSpace(g) != "" && meta.ConvName == strings.TrimSpace(g) {
 			return true
@@ -445,7 +617,10 @@ func isDingTalkIgnored(meta DingTalkEventMeta, cfg domain.AppSettings) bool {
 		if k == "" {
 			continue
 		}
-		if (meta.ConvName != "" && strings.Contains(meta.ConvName, k)) || (meta.Sender != "" && strings.Contains(meta.Sender, k)) {
+		if meta.Sender != "" && strings.Contains(meta.Sender, k) {
+			return true
+		}
+		if !exemptWatchGroup && meta.ConvName != "" && strings.Contains(meta.ConvName, k) {
 			return true
 		}
 	}
@@ -456,7 +631,7 @@ func shouldKeepSelfReply(meta DingTalkEventMeta, inActiveTodo bool) bool {
 	if meta.IsFileOrMedia {
 		return true
 	}
-	clean := strings.TrimSpace(dtAtMentionStripRe.ReplaceAllString(meta.Text, ""))
+	clean := stripAtMentionsSafe(meta.Text)
 	if clean == "" {
 		return false
 	}
@@ -478,11 +653,25 @@ func shouldKeepSelfReply(meta DingTalkEventMeta, inActiveTodo bool) bool {
 // ShouldAcceptDingTalkEvent applies fast pre-filtering and user-configured active schedule rules
 // before handing an event to the StarHelm AI agent for semantic judgment.
 func ShouldAcceptDingTalkEvent(kind string, meta DingTalkEventMeta, cfg domain.AppSettings, activeCIDs map[string]bool, recentInbound bool, now time.Time) (string, bool) {
+	return ShouldAcceptDingTalkEventWithOptions(kind, meta, cfg, activeCIDs, recentInbound, now, false)
+}
+
+// ShouldAcceptDingTalkEventWithOptions extends ShouldAcceptDingTalkEvent with bypassSchedule (for manual catch-up sync).
+func ShouldAcceptDingTalkEventWithOptions(kind string, meta DingTalkEventMeta, cfg domain.AppSettings, activeCIDs map[string]bool, recentInbound bool, now time.Time, bypassSchedule bool) (string, bool) {
 	if meta.IsBot {
 		return "", false
 	}
-	ignored := isDingTalkIgnored(meta, cfg)
-	inActive := IsDingTalkActiveTime(cfg, now)
+	watchGroupSet := map[string]bool{}
+	for _, g := range cfg.DingTalkWatchGroups {
+		if s := strings.TrimSpace(g); s != "" {
+			watchGroupSet[s] = true
+		}
+	}
+	inActiveTodo := activeCIDs[meta.CID] || (strings.TrimSpace(meta.ConvName) != "" && activeCIDs["name:"+strings.TrimSpace(meta.ConvName)]) || watchGroupSet[meta.ConvName]
+	// Explicitly watched groups or groups with active todos are exempt from ConvName keyword blacklisting
+	// (e.g. a group named "推送服务开发群" or "监控平台联调群" explicitly added by the user).
+	ignored := isDingTalkIgnored(meta, cfg, watchGroupSet[meta.ConvName] || activeCIDs[meta.CID])
+	inActive := bypassSchedule || IsDingTalkActiveTime(cfg, now)
 
 	if kind == "at-me" {
 		if ignored && cfg.DingTalkBlockAtMeIgnored {
@@ -493,14 +682,6 @@ func ShouldAcceptDingTalkEvent(kind string, meta DingTalkEventMeta, cfg domain.A
 		}
 		return "at-me", true
 	}
-
-	watchGroupSet := map[string]bool{}
-	for _, g := range cfg.DingTalkWatchGroups {
-		if s := strings.TrimSpace(g); s != "" {
-			watchGroupSet[s] = true
-		}
-	}
-	inActiveTodo := activeCIDs[meta.CID] || (strings.TrimSpace(meta.ConvName) != "" && activeCIDs["name:"+strings.TrimSpace(meta.ConvName)]) || watchGroupSet[meta.ConvName]
 
 	// Self-replies in active todos are allowed 24/7 when enabled so user's late/weekend replies still log progress/closure.
 	if kind == "self-reply" || ((kind == "direct" || kind == "group") && meta.IsSelf) {
@@ -516,7 +697,7 @@ func ShouldAcceptDingTalkEvent(kind string, meta DingTalkEventMeta, cfg domain.A
 		return "self-reply", true
 	}
 
-	// Non-self direct & group messages strictly obey configured active weekdays & hours.
+	// Non-self direct & group messages obey configured active weekdays & hours (unless manual sync requested).
 	if !inActive {
 		return "", false
 	}
@@ -539,7 +720,7 @@ func ShouldAcceptDingTalkEvent(kind string, meta DingTalkEventMeta, cfg domain.A
 		if !inActiveTodo {
 			return "", false
 		}
-		clean := strings.TrimSpace(dtAtMentionStripRe.ReplaceAllString(meta.Text, ""))
+		clean := stripAtMentionsSafe(meta.Text)
 		if !meta.IsFileOrMedia && (clean == "" || (dtTrivialMsgs[clean] && !meta.IsReply)) {
 			return "", false
 		}
@@ -547,6 +728,91 @@ func ShouldAcceptDingTalkEvent(kind string, meta DingTalkEventMeta, cfg domain.A
 	}
 
 	return "", false
+}
+
+// decodeDingTalkObjects parses dws JSON output, checking `ok: false` errors and unwrapping 2-level data/result envelopes.
+func decodeDingTalkObjects(raw []byte, cmdErr error, keys ...string) ([]map[string]any, error) {
+	blob := extractJSONBlob(raw)
+	if len(blob) == 0 {
+		if cmdErr != nil {
+			detail := truncate(strings.TrimSpace(string(raw)), 180)
+			if detail != "" {
+				return nil, fmt.Errorf("%w (%s)", cmdErr, detail)
+			}
+			return nil, cmdErr
+		}
+		return nil, nil
+	}
+	var rootAny any
+	if err := json.Unmarshal(blob, &rootAny); err != nil {
+		if cmdErr != nil {
+			return nil, cmdErr
+		}
+		return nil, err
+	}
+	if arr, ok := rootAny.([]any); ok {
+		var out []map[string]any
+		for _, it := range arr {
+			if m := asMap(it); m != nil {
+				out = append(out, m)
+			}
+		}
+		return out, nil
+	}
+	root := asMap(rootAny)
+	if root == nil {
+		return nil, cmdErr
+	}
+	if okVal, hasOK := root["ok"].(bool); hasOK && !okVal {
+		errMsg := ""
+		if em := asMap(root["error"]); em != nil {
+			errMsg = strAny(em["message"], em["msg"], em["detail"])
+		}
+		if errMsg == "" {
+			errMsg = strAny(root["message"], root["msg"], root["error"])
+		}
+		if errMsg == "" {
+			errMsg = "dws 返回 ok=false"
+		}
+		return nil, errors.New(errMsg)
+	}
+	if cmdErr != nil {
+		// If command exited non-zero and root has an explicit error object, treat as error
+		if root["error"] != nil {
+			errMsg := ""
+			if em := asMap(root["error"]); em != nil {
+				errMsg = strAny(em["message"], em["msg"])
+			}
+			if errMsg == "" {
+				errMsg = truncate(strings.TrimSpace(string(raw)), 180)
+			}
+			return nil, fmt.Errorf("%w (%s)", cmdErr, errMsg)
+		}
+	}
+	// Check 2-level envelopes (root[k] and root["data"][k] / root["result"][k])
+	containers := []map[string]any{root}
+	for _, wrapKey := range []string{"data", "result"} {
+		if sub := asMap(root[wrapKey]); sub != nil {
+			containers = append(containers, sub)
+		}
+	}
+	for _, c := range containers {
+		for _, k := range keys {
+			if arr, ok := c[k].([]any); ok {
+				out := make([]map[string]any, 0, len(arr))
+				for _, it := range arr {
+					if m := asMap(it); m != nil {
+						out = append(out, m)
+					}
+				}
+				return out, nil
+			}
+		}
+	}
+	if cmdErr != nil {
+		return nil, fmt.Errorf("%w (%s)", cmdErr, truncate(strings.TrimSpace(string(raw)), 160))
+	}
+	return nil, nil
 }
 
 // FetchDingTalkAtMeRecent fetches recent @me messages from the last N days via `dws chat +at-me`.
@@ -563,14 +829,14 @@ func FetchDingTalkAtMeRecent(ctx context.Context, cfg domain.AppSettings, days i
 	cmd := exec.CommandContext(cCtx, bin, "chat", "+at-me", "--days", strconv.Itoa(days), "-f", "json")
 	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.CombinedOutput()
-	if err != nil && len(out) == 0 {
-		return nil, fmt.Errorf("dws chat +at-me 失败: %w", err)
+	objs, decErr := decodeDingTalkObjects(out, err, "messages", "items", "list", "result", "data")
+	if decErr != nil {
+		return nil, fmt.Errorf("dws chat +at-me 失败: %w", decErr)
 	}
-	objs := decodeJSONObjects(string(extractJSONBlob(out)), "messages", "items", "result", "data")
 	res := make([]DingTalkEventMeta, 0, len(objs))
 	for _, o := range objs {
 		m := ExtractDingTalkEventMeta(o, cfg.DingTalkSelfAliases, cfg.DingTalkSelfOpenID)
-		if m.MsgID != "" || m.Text != "" {
+		if m.MsgID != "" || m.Text != "" || m.IsFileOrMedia {
 			res = append(res, m)
 		}
 	}
@@ -699,8 +965,8 @@ func FetchDingTalkRecentConversations(ctx context.Context, cfg domain.AppSetting
 	)
 	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.CombinedOutput()
-	if err != nil && len(out) == 0 {
-		return nil, fmt.Errorf("dws chat +recent-conversations 失败: %w", err)
+	if _, decErr := decodeDingTalkObjects(out, err, "conversations", "items", "list", "result", "data"); decErr != nil {
+		return nil, fmt.Errorf("dws chat +recent-conversations 失败: %w", decErr)
 	}
 	return ParseDingTalkRecentConversations(out), nil
 }
@@ -708,12 +974,18 @@ func FetchDingTalkRecentConversations(ctx context.Context, cfg domain.AppSetting
 // FetchDingTalkContextMessages fetches the latest messages in a conversation via `dws chat +chat-messages`
 // so the StarHelm AI agent can judge intent with real surrounding context (works for both group & direct CIDs).
 func FetchDingTalkContextMessages(ctx context.Context, cfg domain.AppSettings, cid, convName string, limit int) []DingTalkEventMeta {
+	msgs, _ := FetchDingTalkContextMessagesErr(ctx, cfg, cid, convName, limit, time.Time{})
+	return msgs
+}
+
+// FetchDingTalkContextMessagesErr fetches messages in a conversation (optionally starting from `since`) and propagates dws errors.
+func FetchDingTalkContextMessagesErr(ctx context.Context, cfg domain.AppSettings, cid, convName string, limit int, since time.Time) ([]DingTalkEventMeta, error) {
 	bin := FindDWSBinary(cfg.DWSPath)
 	if bin == "" || (strings.TrimSpace(cid) == "" && strings.TrimSpace(convName) == "") {
-		return nil
+		return nil, errors.New("未检测到本机 dws CLI 或缺少会话标识")
 	}
-	if limit <= 0 || limit > 15 {
-		limit = 8
+	if limit <= 0 || limit > 30 {
+		limit = 12
 	}
 	args := []string{"chat", "+chat-messages", "--limit", strconv.Itoa(limit), "-f", "json"}
 	if strings.TrimSpace(cid) != "" {
@@ -721,15 +993,18 @@ func FetchDingTalkContextMessages(ctx context.Context, cfg domain.AppSettings, c
 	} else {
 		args = append(args, "--group", strings.TrimSpace(convName))
 	}
-	cCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	if !since.IsZero() {
+		args = append(args, "--start", since.Local().Format("2006-01-02 15:04:05"))
+	}
+	cCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cCtx, bin, args...)
 	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.CombinedOutput()
-	if err != nil && len(out) == 0 {
-		return nil
+	objs, decErr := decodeDingTalkObjects(out, err, "messages", "items", "list", "result", "data")
+	if decErr != nil {
+		return nil, fmt.Errorf("dws chat +chat-messages 失败: %w", decErr)
 	}
-	objs := decodeJSONObjects(string(extractJSONBlob(out)), "messages", "items", "result", "data")
 	res := make([]DingTalkEventMeta, 0, len(objs))
 	for _, o := range objs {
 		m := ExtractDingTalkEventMeta(o, cfg.DingTalkSelfAliases, cfg.DingTalkSelfOpenID)
@@ -737,7 +1012,39 @@ func FetchDingTalkContextMessages(ctx context.Context, cfg domain.AppSettings, c
 			res = append(res, m)
 		}
 	}
-	return res
+	return res, nil
+}
+
+// sortDingTalkMsgsAsc returns a copy of msgs sorted chronologically (oldest -> newest).
+func sortDingTalkMsgsAsc(msgs []DingTalkEventMeta) []DingTalkEventMeta {
+	if len(msgs) <= 1 {
+		return append([]DingTalkEventMeta(nil), msgs...)
+	}
+	type item struct {
+		m   DingTalkEventMeta
+		ts  int64
+		idx int
+	}
+	arr := make([]item, len(msgs))
+	for i, m := range msgs {
+		var ts int64
+		if t, ok := ParseDingTalkTime(m.CreatedAt); ok {
+			ts = t.UnixMilli()
+		}
+		arr[i] = item{m: m, ts: ts, idx: i}
+	}
+	sort.SliceStable(arr, func(i, j int) bool {
+		if arr[i].ts > 0 && arr[j].ts > 0 && arr[i].ts != arr[j].ts {
+			return arr[i].ts < arr[j].ts
+		}
+		// dws typically returns newest-first when timestamps tie or are missing; reverse original order
+		return arr[i].idx > arr[j].idx
+	})
+	out := make([]DingTalkEventMeta, len(arr))
+	for i, it := range arr {
+		out[i] = it.m
+	}
+	return out
 }
 
 // BuildDingTalkTriagePrompt constructs the structured Chinese judgment prompt for StarHelm's AI agent.
@@ -749,35 +1056,58 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 		b.WriteString("【本人称呼】" + strings.Join(in.SelfAliases, " / ") + "\n")
 	}
 	b.WriteString("【触发类型】" + in.EventKind + "\n")
-	b.WriteString(fmt.Sprintf("【触发消息】会话=%s (cid=%s) | 发送人=%s (isSelf=%v) | 时间=%s\n内容：%s\n",
-		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.CreatedAt, truncate(in.Meta.Text, 500)))
+	b.WriteString(fmt.Sprintf("【触发消息】会话=%s (cid=%s) | 发送人=%s (isSelf=%v) | 时间=%s | msgId=%s\n内容：%s\n",
+		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.CreatedAt, in.Meta.MsgID, truncate(in.Meta.Text, 800)))
+	if strings.TrimSpace(in.Meta.QuotedText) != "" {
+		b.WriteString("【引用原消息】" + truncate(in.Meta.QuotedText, 300) + "\n")
+	}
 
 	if len(in.ContextMsgs) > 0 {
-		b.WriteString("\n【最近会话上下文（新到旧）】\n")
-		for i, cm := range in.ContextMsgs {
-			if i >= 8 {
-				break
+		asc := sortDingTalkMsgsAsc(in.ContextMsgs)
+		if len(asc) > 12 {
+			asc = asc[len(asc)-12:]
+		}
+		b.WriteString("\n【最近会话上下文（按时间旧到新）】\n")
+		for _, cm := range asc {
+			selfTag := ""
+			if cm.IsSelf {
+				selfTag = "（本人）"
 			}
-			b.WriteString(fmt.Sprintf("- [%s] %s: %s\n", cm.CreatedAt, fallbackStr(cm.Sender, "?"), truncate(cm.Text, 220)))
+			trigTag := ""
+			if in.Meta.MsgID != "" && cm.MsgID == in.Meta.MsgID {
+				trigTag = " [触发消息]"
+			}
+			b.WriteString(fmt.Sprintf("- [%s] %s%s%s: %s\n", cm.CreatedAt, fallbackStr(cm.Sender, "?"), selfTag, trigTag, truncate(cm.Text, 360)))
 		}
 	}
 
 	if len(in.ExistingTasks) > 0 {
 		b.WriteString("\n【该会话当前未完成待办】\n")
 		for i, t := range in.ExistingTasks {
-			if i >= 5 {
+			if i >= 10 {
 				break
 			}
-			b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 状态=%s | 提出人=%s\n", t.ID, t.Title, t.Status, t.SourceRequester))
+			todoHint := ""
+			for _, f := range t.Fields {
+				if f.Key == "要做" && strings.TrimSpace(f.Value) != "" {
+					todoHint = " | 要做=" + truncate(f.Value, 60)
+					break
+				}
+			}
+			progHint := ""
+			if strings.TrimSpace(t.LatestProgress) != "" {
+				progHint = " | 最新进展=" + truncate(t.LatestProgress, 60)
+			}
+			b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 状态=%s | 提出人=%s%s%s\n", t.ID, t.Title, t.Status, t.SourceRequester, todoHint, progHint))
 		}
 	}
 
 	b.WriteString(`
 【判定规则】
-1. 建新待办（action="create"）须同时满足：① 明确要求本人做具体动作（排查/修复/确认/评估/部署/提供/跟进等）或发异常/报错并 @我；② 目前没人接手且需要本人处理；③ 上下文中尚未做完/未给最终答复。
+1. 建新待办（action="create"）须同时满足：① 明确要求本人做具体动作（排查/修复/确认/评估/部署/提供/跟进等）或发异常/报错/文件/截图并 @我 或私聊我；② 目前没人接手且需要本人处理；③ 上下文中尚未做完/未给最终答复。注意：若触发消息很短（如"ok/看下这个"），必须结合紧邻上文确认真实事项与内容。
 2. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
-3. 更新进展（action="progress"）：该会话已有同主题未完成待办，新消息是补充细节、报错线索或阶段进展 → 填入 targetTaskId 和 progressNote（以“【进展】”开头）。
-4. 标记完成（action="complete"）：该会话已有同主题未完成待办，且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
+3. 更新进展（action="progress"）：**仅当与已有未完成待办属于同一具体事项**时，才选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把新事项硬塞进同群其他无关待办。
+4. 标记完成（action="complete"）：**仅当与已有未完成待办属于同一具体事项**且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
 5. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
 6. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
 
@@ -799,6 +1129,7 @@ func TriageDingTalkWithAgent(ctx context.Context, cfg domain.AppSettings, statio
 		if parseErr == nil {
 			return dec, engine, nil
 		}
+		err = parseErr
 	}
 
 	// Deterministic safe fallback so explicit @me / direct messages aren't silently lost if LLM CLI times out.
@@ -822,11 +1153,21 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		codexPath = p
 	}
 
+	cliBudgetChecked := false
+	cliBudgetAllowed := true
+	checkCLIBudget := func() bool {
+		if !cliBudgetChecked {
+			cliBudgetChecked = true
+			cliBudgetAllowed = allowBackgroundCLICall()
+		}
+		return cliBudgetAllowed
+	}
+
 	runClaude := func() (string, string, error) {
 		if claudePath == "" {
 			return "", "", errors.New("Claude Code 未就绪")
 		}
-		if !allowBackgroundCLICall() {
+		if !checkCLIBudget() {
 			return "", "", errors.New("后台自动调用频控已触发（保护账号安全），转规则兜底")
 		}
 		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
@@ -844,7 +1185,7 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		if codexPath == "" {
 			return "", "", errors.New("Codex CLI 未就绪")
 		}
-		if !allowBackgroundCLICall() {
+		if !checkCLIBudget() {
 			return "", "", errors.New("后台自动调用频控已触发（保护账号安全），转规则兜底")
 		}
 		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
@@ -862,7 +1203,7 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		if agyPath == "" {
 			return "", "", errors.New("Antigravity CLI 未就绪")
 		}
-		if !allowBackgroundCLICall() {
+		if !checkCLIBudget() {
 			return "", "", errors.New("后台自动调用频控已触发（保护账号安全），转规则兜底")
 		}
 		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
@@ -877,7 +1218,7 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		if strings.TrimSpace(cfg.PolishBaseURL) == "" || strings.TrimSpace(cfg.PolishAPIKey) == "" {
 			return "", "", errors.New("未配置自定义 API")
 		}
-		out, model, err := callOpenAICompatPolish(ctx, cfg, prompt)
+		out, model, err := callOpenAICompatChat(ctx, cfg, "你是星舵任务研判引擎，只输出单个合法 JSON 对象，不要输出 Markdown 代码块或任何解释文字。", prompt, 0.1)
 		if err != nil {
 			return "", "", err
 		}
@@ -905,11 +1246,46 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 	return "", "", errors.New("本机暂无可用的智能体工位")
 }
 
+func extractBalancedJSONObject(b []byte) []byte {
+	start := bytes.IndexByte(b, '{')
+	if start < 0 {
+		return nil
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(b); i++ {
+		c := b[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return b[start : i+1]
+			}
+		}
+	}
+	return b[start:]
+}
+
 func parseDingTalkTriageJSON(raw string) (DingTalkTriageDecision, error) {
 	cleaned := cleanPolishedOutput(raw)
-	blob := extractJSONBlob([]byte(cleaned))
-	if idx := bytes.LastIndexByte(blob, '}'); idx >= 0 {
-		blob = blob[:idx+1]
+	blob := extractBalancedJSONObject([]byte(cleaned))
+	if len(blob) == 0 {
+		return DingTalkTriageDecision{}, errors.New("未在 AI 输出中找到 JSON 对象")
 	}
 	var dec DingTalkTriageDecision
 	if err := json.Unmarshal(blob, &dec); err != nil {
@@ -928,12 +1304,30 @@ func parseDingTalkTriageJSON(raw string) (DingTalkTriageDecision, error) {
 }
 
 func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
-	clean := strings.TrimSpace(dtAtMentionStripRe.ReplaceAllString(in.Meta.Text, ""))
-	if clean == "" {
+	clean := stripMediaTokensForTitle(in.Meta.Text)
+	if clean == "" && in.Meta.IsFileOrMedia {
 		clean = "查看钉钉附件或图片消息"
 	}
+	// If trigger message is short/trivial (e.g. "ok", "@我 看下"), inspect recent same-sender context burst for real intent
+	isTrivialAck := !in.Meta.IsFileOrMedia && (clean == "" || dtTrivialMsgs[clean] || dtSelfTrivialMsgs[clean] || dtSelfTrivialMsgs[strings.ToLower(clean)])
+	if isTrivialAck {
+		burst := SelectRelevantContextBurst(in.Meta, in.ContextMsgs)
+		var ctxParts []string
+		for _, bm := range burst {
+			if bm.MsgID != "" && bm.MsgID == in.Meta.MsgID {
+				continue
+			}
+			if t := stripMediaTokensForTitle(bm.Text); t != "" && !dtTrivialMsgs[t] && !dtSelfTrivialMsgs[strings.ToLower(t)] {
+				ctxParts = append(ctxParts, t)
+			}
+		}
+		if len(ctxParts) > 0 {
+			clean = strings.Join(ctxParts, "；")
+			isTrivialAck = false
+		}
+	}
 	if in.EventKind == "self-reply" {
-		if len(in.ExistingTasks) > 0 {
+		if len(in.ExistingTasks) == 1 {
 			low := strings.ToLower(clean)
 			for _, kw := range []string{"好了", "搞定", "已修复", "已解决", "上线", "完成", "改好", "fixed", "done"} {
 				if strings.Contains(low, kw) {
@@ -952,10 +1346,10 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 				ProgressNote: "【进展】" + truncate(clean, 100),
 			}
 		}
-		return DingTalkTriageDecision{Action: "skip", Reason: "本人回复无关联未完成待办"}
+		return DingTalkTriageDecision{Action: "skip", Reason: "本人回复无唯一关联未完成待办"}
 	}
 	if in.EventKind == "group" {
-		if len(in.ExistingTasks) > 0 {
+		if len(in.ExistingTasks) == 1 && !isTrivialAck {
 			return DingTalkTriageDecision{
 				Action:       "progress",
 				TargetTaskID: in.ExistingTasks[0].ID,
@@ -965,7 +1359,14 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 		}
 		return DingTalkTriageDecision{Action: "skip", Reason: "群消息且智能体离线，保守跳过"}
 	}
-	// Explicit at-me or direct message: create structured task safely
+	// Direct trivial acknowledgement with no actionable context -> skip instead of creating garbage "处理：ok"
+	if in.EventKind == "direct" && isTrivialAck {
+		return DingTalkTriageDecision{Action: "skip", Reason: "私聊简短确认语，无需建单"}
+	}
+	if clean == "" {
+		clean = "查看钉钉附件或图片消息"
+	}
+	// Explicit at-me or actionable direct message: create structured task safely
 	title := "处理：" + truncate(clean, 24)
 	cat := "任务"
 	prio := 3
@@ -986,25 +1387,183 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 	}
 }
 
-// FormatDingTalkTaskBody formats a clean, standardized 3-section DingTalk task body with anchor metadata.
-func FormatDingTalkTaskBody(meta DingTalkEventMeta, dec DingTalkTriageDecision) string {
+// CleanDingTalkTextLinks unwraps `dingtalk://.../page/link?url=...` links into clean `https://...` URLs
+// and strips noisy duplicate dingtalk:// hybrid panel URLs & decorative 96x96 alicdn icon thumbnails.
+func CleanDingTalkTextLinks(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Remove decorative 96x96 Alidocs card icons (`![image](https://img.alicdn.com/imgextra/...-96-96.png)`)
+	s = regexp.MustCompile(`!\[[^\]]*\]\(https?://img\.alicdn\.com/imgextra/[^)\s]*-96-96\.[^)\s]+\)`).ReplaceAllString(s, "")
+	// Unwrap dingtalk:// link cards containing a target `url=` or `redirect_url=`
+	var extractedURLs []string
+	s = dtLinkWrapRe.ReplaceAllStringFunc(s, func(tok string) string {
+		if u, err := url.Parse(tok); err == nil {
+			q := u.Query()
+			for _, k := range []string{"url", "redirect_url", "pageUrl"} {
+				if val := strings.TrimSpace(q.Get(k)); strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
+					extractedURLs = append(extractedURLs, val)
+					return ""
+				}
+			}
+		}
+		return ""
+	})
+	// Clean empty markdown links left behind after stripping `dingtalk://` (`[...]()`)
+	s = regexp.MustCompile(`\[[^\]]*\]\(\s*\)`).ReplaceAllString(s, "")
+	for _, eu := range extractedURLs {
+		if !strings.Contains(s, eu) {
+			s = strings.TrimSpace(s) + "\n" + eu
+		}
+	}
+	// Collapse excessive blank lines
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	var out []string
+	prevEmpty := false
+	for _, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if tr == "" {
+			if !prevEmpty && len(out) > 0 {
+				out = append(out, "")
+				prevEmpty = true
+			}
+			continue
+		}
+		out = append(out, tr)
+		prevEmpty = false
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// SelectRelevantContextBurst picks the immediately relevant surrounding context messages (ordered oldest -> newest)
+// before the triggering message:
+// - consecutive same-sender burst messages within 10 minutes before `meta` (fixes `原话: ok` when real request was 1-2 lines earlier!)
+// - any recent message within 5 minutes before `meta` carrying media/files/URLs when `meta` itself has none or is short/refers to an image/file.
+func SelectRelevantContextBurst(meta DingTalkEventMeta, ctxMsgs []DingTalkEventMeta) []DingTalkEventMeta {
+	if len(ctxMsgs) == 0 {
+		return nil
+	}
+	asc := sortDingTalkMsgsAsc(ctxMsgs)
+	metaTS, hasMetaTS := ParseDingTalkTime(meta.CreatedAt)
+	metaText := strings.TrimSpace(meta.Text)
+	metaIsShortOrRef := len([]rune(stripMediaTokensForTitle(metaText))) <= 24 ||
+		strings.Contains(metaText, "图") || strings.Contains(metaText, "文件") ||
+		strings.Contains(metaText, "文档") || strings.Contains(metaText, "视频") ||
+		strings.Contains(metaText, "这个") || strings.Contains(metaText, "上面") ||
+		strings.Contains(metaText, "那版") || strings.Contains(metaText, "那一版") ||
+		meta.IsReply
+
+	// Locate trigger position (or end of list)
+	trigIdx := len(asc)
+	for i, cm := range asc {
+		if meta.MsgID != "" && cm.MsgID == meta.MsgID {
+			trigIdx = i
+			break
+		}
+	}
+	var picked []DingTalkEventMeta
+	for i := trigIdx - 1; i >= 0 && len(picked) < 4; i-- {
+		cm := asc[i]
+		if cm.IsBot || (meta.MsgID != "" && cm.MsgID == meta.MsgID) {
+			continue
+		}
+		cmTS, hasCmTS := ParseDingTalkTime(cm.CreatedAt)
+		if hasMetaTS && hasCmTS {
+			diff := metaTS.Sub(cmTS)
+			if diff < -30*time.Second || diff > 10*time.Minute {
+				continue
+			}
+		}
+		sameSender := meta.Sender != "" && cm.Sender == meta.Sender
+		hasRichAsset := cm.IsFileOrMedia || len(ExtractDingTalkMediaRefs(cm.Text)) > 0 || dtHTTPURLRe.MatchString(cm.Text)
+		if sameSender {
+			picked = append(picked, cm)
+			continue
+		}
+		if metaIsShortOrRef && hasRichAsset {
+			if !hasMetaTS || !hasCmTS || metaTS.Sub(cmTS) <= 5*time.Minute {
+				picked = append(picked, cm)
+			}
+		}
+	}
+	// Reverse back to oldest -> newest
+	for i, j := 0, len(picked)-1; i < j; i, j = i+1, j-1 {
+		picked[i], picked[j] = picked[j], picked[i]
+	}
+	return picked
+}
+
+// FormatDingTalkTaskBody formats a clean, standardized DingTalk task body with anchor metadata,
+// preserving relevant preceding context messages, embedded media/file/video tokens, and actionable URLs.
+func FormatDingTalkTaskBody(meta DingTalkEventMeta, dec DingTalkTriageDecision, ctxMsgsOpt ...[]DingTalkEventMeta) string {
 	ch := fallbackStr(meta.ConvName, "单聊")
-	tm := meta.CreatedAt
-	if rs := []rune(tm); len(rs) >= 16 {
-		tm = string(rs[5:16])
-	} else if tm == "" {
+	var tm string
+	if parsed, ok := ParseDingTalkTime(meta.CreatedAt); ok {
+		tm = parsed.Local().Format("01-02 15:04")
+	} else if s := strings.TrimSpace(meta.CreatedAt); s != "" {
+		tm = s
+	} else {
 		tm = time.Now().Local().Format("01-02 15:04")
 	}
+
+	var ctxMsgs []DingTalkEventMeta
+	if len(ctxMsgsOpt) > 0 {
+		ctxMsgs = ctxMsgsOpt[0]
+	}
+	burst := SelectRelevantContextBurst(meta, ctxMsgs)
+
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("钉钉 · %s\n", ch))
 	b.WriteString(fmt.Sprintf("%s · %s\n\n", fallbackStr(meta.Sender, "同事"), tm))
 	b.WriteString("要做\n")
-	b.WriteString(fallbackStr(strings.TrimSpace(dec.TodoSummary), truncate(meta.Text, 80)) + "\n")
+	b.WriteString(fallbackStr(strings.TrimSpace(dec.TodoSummary), truncate(CleanDingTalkTextLinks(meta.Text), 100)) + "\n")
 	if strings.TrimSpace(dec.Acceptance) != "" {
 		b.WriteString("验收：" + strings.TrimSpace(dec.Acceptance) + "\n")
 	}
+
 	b.WriteString("\n原话\n")
-	b.WriteString(truncate(strings.TrimSpace(meta.Text), 240))
+	rawText := CleanDingTalkTextLinks(meta.Text)
+	origQuote := truncate(rawText, 800)
+	// Rescue any media/file/video tokens or actionable HTTP URLs truncated past 800 runes
+	for _, ref := range ExtractDingTalkMediaRefs(rawText) {
+		if !strings.Contains(origQuote, ref.ResourceID) {
+			lbl := fallbackStr(ref.Label, "附件消息")
+			origQuote += fmt.Sprintf("\n[%s](%s=%s)", lbl, ref.IDType, ref.ResourceID)
+		}
+	}
+	for _, rawURL := range dtHTTPURLRe.FindAllString(rawText, -1) {
+		u := strings.TrimRight(rawURL, ".,;。，；")
+		if u != "" && !strings.Contains(origQuote, u) {
+			origQuote += "\n" + u
+		}
+	}
+	b.WriteString(origQuote)
+
+	// Include quoted message or relevant preceding burst messages (including their media/files/links) in 上下文
+	var ctxLines []string
+	if q := CleanDingTalkTextLinks(meta.QuotedText); q != "" && !strings.Contains(origQuote, q) {
+		ctxLines = append(ctxLines, "引用："+truncate(q, 300))
+	}
+	for _, bm := range burst {
+		cleanBm := CleanDingTalkTextLinks(bm.Text)
+		if cleanBm == "" || cleanBm == rawText {
+			continue
+		}
+		line := fmt.Sprintf("%s：%s", fallbackStr(bm.Sender, "同事"), truncate(cleanBm, 360))
+		// Rescue any media/file tokens from burst message if truncated
+		for _, ref := range ExtractDingTalkMediaRefs(cleanBm) {
+			if !strings.Contains(line, ref.ResourceID) {
+				line += fmt.Sprintf(" [%s](%s=%s)", fallbackStr(ref.Label, "附件消息"), ref.IDType, ref.ResourceID)
+			}
+		}
+		ctxLines = append(ctxLines, line)
+	}
+	if len(ctxLines) > 0 {
+		b.WriteString("\n\n上下文\n")
+		b.WriteString(strings.Join(ctxLines, "\n"))
+	}
+
 	if meta.CID != "" && meta.MsgID != "" {
 		b.WriteString(fmt.Sprintf("\n\ndingtalk:%s:%s", meta.CID, meta.MsgID))
 	}

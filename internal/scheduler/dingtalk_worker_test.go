@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,20 +23,20 @@ func TestDingTalkWorkerPriorityDebounceAndStop(t *testing.T) {
 	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
 	w := sched.dtWorker
 
-	// 1. Higher-priority event ("at-me") must NOT be overwritten by lower-priority ("group") on same CID
+	// 1. Higher-priority event ("at-me") stays first AND distinct lower-priority ("group") event is NOT dropped!
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	w.enqueuePending(ctx, "cid-1", "at-me", sources.DingTalkEventMeta{CID: "cid-1", MsgID: "m1", Text: "@我 请处理"}, 5*time.Second)
-	w.enqueuePending(ctx, "cid-1", "group", sources.DingTalkEventMeta{CID: "cid-1", MsgID: "m2", Text: "收到"}, 10*time.Second)
+	w.enqueuePending(ctx, "cid-1", "group", sources.DingTalkEventMeta{CID: "cid-1", MsgID: "m2", Text: "补充截图"}, 10*time.Second)
 
 	w.batchMu.Lock()
-	ev := w.pending["cid-1"]
+	evs := w.pending["cid-1"]
 	w.batchMu.Unlock()
-	if ev.kind != "at-me" || ev.meta.MsgID != "m1" {
-		t.Fatalf("expected at-me event to survive lower-priority group event, got %+v", ev)
+	if len(evs) != 2 || evs[0].kind != "at-me" || evs[0].meta.MsgID != "m1" || evs[1].meta.MsgID != "m2" {
+		t.Fatalf("expected at-me first AND distinct m2 preserved without loss, got %+v", evs)
 	}
 
-	// 2. Higher-priority event arriving later replaces lower-priority and pulls batchFireAt forward
+	// 2. Higher-priority event arriving later moves to front and pulls batchFireAt forward (without dropping d1)
 	w.clearBatchTimer()
 	w.enqueuePending(ctx, "cid-2", "direct", sources.DingTalkEventMeta{CID: "cid-2", MsgID: "d1", Text: "看下日志"}, 30*time.Second)
 	w.batchMu.Lock()
@@ -47,11 +48,21 @@ func TestDingTalkWorkerPriorityDebounceAndStop(t *testing.T) {
 	ev2 := w.pending["cid-2"]
 	secondFire := w.batchFireAt
 	w.batchMu.Unlock()
-	if ev2.kind != "at-me" || ev2.meta.MsgID != "a1" {
-		t.Fatalf("expected at-me to replace direct event, got %+v", ev2)
+	if len(ev2) != 2 || ev2[0].kind != "at-me" || ev2[0].meta.MsgID != "a1" || ev2[1].meta.MsgID != "d1" {
+		t.Fatalf("expected at-me promoted to front while preserving d1, got %+v", ev2)
 	}
 	if !secondFire.Before(firstFire) {
 		t.Fatalf("expected timer fire time to be pulled forward: first=%v second=%v", firstFire, secondFire)
+	}
+
+	// 2b. Same MsgID arriving on multiple streams upgrades priority in-place without duplication
+	w.enqueuePending(ctx, "cid-2", "group", sources.DingTalkEventMeta{CID: "cid-2", MsgID: "d1", Text: "看下日志"}, 30*time.Second)
+	w.enqueuePending(ctx, "cid-2", "at-me", sources.DingTalkEventMeta{CID: "cid-2", MsgID: "d1", Text: "看下日志"}, 5*time.Second)
+	w.batchMu.Lock()
+	ev2After := w.pending["cid-2"]
+	w.batchMu.Unlock()
+	if len(ev2After) != 2 {
+		t.Fatalf("expected same MsgID to deduplicate in-place, got len=%d (%+v)", len(ev2After), ev2After)
 	}
 
 	// 3. Stop() cancels timer and drains pending cleanly
@@ -161,5 +172,62 @@ func TestCloseTaskAndEditTaskAbortZombieAgents(t *testing.T) {
 	msEdit.mu.Unlock()
 	if !abortedEdit {
 		t.Fatalf("expected EditTask(done) to abort active agent session")
+	}
+}
+
+func TestPreserveDingTalkMediaAndLinksAndLocalCommentsMerge(t *testing.T) {
+	// 1. Progress note must retain embedded mediaId, plain fileId, and actionable URLs (skipping decorative 96x96 icons)
+	raw := "[图片消息](mediaId=@lQLPJxLGhyjq)这四个需要完成\n[文件] design.html fileId: fidABC123\nhttps://www.figma.com/design/abc/test\n![icon](https://img.alicdn.com/imgextra/i1/icon-96-96.png)"
+	out := preserveDingTalkMediaAndLinks("【进展】Protea 确认图片中的四项优化需要完成", raw)
+	if !strings.Contains(out, "[图片消息](mediaId=@lQLPJxLGhyjq)") {
+		t.Fatalf("expected mediaId preserved in progress note, got %q", out)
+	}
+	if !strings.Contains(out, "[design.html](fileId=fidABC123)") {
+		t.Fatalf("expected fileId preserved in progress note, got %q", out)
+	}
+	if !strings.Contains(out, "https://www.figma.com/design/abc/test") {
+		t.Fatalf("expected figma URL preserved in progress note, got %q", out)
+	}
+	if strings.Contains(out, "-96-96.png") {
+		t.Fatalf("expected decorative 96x96 alicdn icon to be skipped, got %q", out)
+	}
+
+	// 2. Merging empty remote Dida comments with existing local dt_p_* comments must preserve local comments
+	existing := []domain.TaskComment{
+		{ID: "dt_p_1", Author: "Protea", Content: "【进展】第一条进展"},
+		{ID: "dt_c_2", Author: "我", Content: "【完成】已闭环"},
+		{ID: "remote_deleted", Author: "我", Content: "已在滴答删除的远端评论"},
+	}
+	merged := mergeTaskCommentsPreservingLocal(nil, existing)
+	if len(merged) != 2 || merged[0].ID != "dt_p_1" || merged[1].ID != "dt_c_2" {
+		t.Fatalf("expected only local dt_p_*/dt_c_* preserved, got %+v", merged)
+	}
+	// Deduplicate if remote already contains identical content
+	mergedDedup := mergeTaskCommentsPreservingLocal([]domain.TaskComment{{ID: "dida_9", Author: "我", Content: "【进展】第一条进展"}}, existing)
+	if len(mergedDedup) != 2 {
+		t.Fatalf("expected content dedup when merging remote + local, got %+v", mergedDedup)
+	}
+
+	// 3. resolveValidTargetTask must NOT guess existing[0] when multiple open tasks exist in the same group
+	multi := []domain.Task{{ID: "t1"}, {ID: "t2"}}
+	if _, ok := resolveValidTargetTask("", multi); ok {
+		t.Fatalf("expected empty targetTaskID with 2 open tasks to be rejected")
+	}
+	if _, ok := resolveValidTargetTask("hallucinated_id", multi); ok {
+		t.Fatalf("expected unknown targetTaskID to be rejected")
+	}
+	if id, ok := resolveValidTargetTask("t2", multi); !ok || id != "t2" {
+		t.Fatalf("expected valid targetTaskID t2, got %q ok=%v", id, ok)
+	}
+	if id, ok := resolveValidTargetTask("", []domain.Task{{ID: "only1"}}); !ok || id != "only1" {
+		t.Fatalf("expected single-task fallback only1, got %q ok=%v", id, ok)
+	}
+
+	// 4. hasExactAnchorMsgID must not false-positive on substring inside another ID
+	if hasExactAnchorMsgID("dingtalk:cid1:msg123456", "msg123") {
+		t.Fatalf("expected prefix msg123 NOT to match msg123456")
+	}
+	if !hasExactAnchorMsgID("dingtalk:cid1:msg123\n", "msg123") {
+		t.Fatalf("expected exact anchor msg123 to match")
 	}
 }

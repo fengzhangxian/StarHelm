@@ -634,16 +634,122 @@ func TestDingTalkDualChannelHelpers(t *testing.T) {
 		t.Fatalf("toDidaISO(\"明日\") failed, got %q", iso)
 	}
 
-	// 6. DingTalk embedded media/video/file extraction (image, video, file) & anchor parsing
-	sampleDesc := "[图片消息](mediaId=@lQLPImg1) [视频消息](mediaId=@lQLPVid2) [需求文档.pdf](fileId=file_9988)\ndingtalk:cidOONA==:msgXYZ=="
+	// 6. DingTalk embedded media/video/file extraction (image, video, file, plain dws `[文件] name fileId: id`) & anchor parsing
+	sampleDesc := "[图片消息](mediaId=@lQLPImg1) [图片消息](mediaId=$iwEImg2) [视频消息](mediaId=@lQLPVid2) [需求文档.pdf](fileId=file_9988)\n[文件] spec-v2.html fileId: fidPlain123\ndingtalk:cidOONA==:msgXYZ=="
 	refs := ExtractDingTalkMediaRefs(sampleDesc)
-	if len(refs) != 3 || refs[0].Kind != "image" || refs[0].ResourceID != "@lQLPImg1" ||
-		refs[1].Kind != "video" || refs[1].ResourceID != "@lQLPVid2" ||
-		refs[2].Kind != "file" || refs[2].IDType != "fileId" || refs[2].ResourceID != "file_9988" {
+	if len(refs) != 5 || refs[0].Kind != "image" || refs[0].ResourceID != "@lQLPImg1" ||
+		refs[1].Kind != "image" || refs[1].ResourceID != "$iwEImg2" ||
+		refs[2].Kind != "video" || refs[2].ResourceID != "@lQLPVid2" ||
+		refs[3].Kind != "file" || refs[3].IDType != "fileId" || refs[3].ResourceID != "file_9988" ||
+		refs[4].Kind != "file" || refs[4].IDType != "fileId" || refs[4].ResourceID != "fidPlain123" || refs[4].Label != "spec-v2.html" {
 		t.Fatalf("ExtractDingTalkMediaRefs unexpected: %+v", refs)
 	}
 	cid, mid := ExtractDingTalkAnchor(domain.Task{Description: sampleDesc})
 	if cid != "cidOONA==" || mid != "msgXYZ==" {
 		t.Fatalf("ExtractDingTalkAnchor failed: cid=%q mid=%q", cid, mid)
+	}
+
+	// 7. ParseDingTalkFromDida must preserve multi-line `要做` and `原话` (with mediaId tokens) AND bare `钉钉 · 群名` header
+	body := FormatDingTalkTaskBody(DingTalkEventMeta{
+		CID:       "cid5+wmy==",
+		MsgID:     "msgNMH==",
+		ConvName:  "OONA 开发沟通群",
+		Sender:    "伍娟娟",
+		CreatedAt: "2026-11-30 09:56",
+		Text:      "[图片消息](mediaId=@lQLPImg1)麻烦确认一下提测时间",
+	}, DingTalkTriageDecision{
+		Title:       "提供 V1.2 需求提测时间",
+		TodoSummary: "待提测范围确认后反馈提测时间。",
+		Acceptance:  "已回复预计提测时间。",
+	})
+	parsed := ParseDingTalkFromDida("任务", "提供 V1.2 需求提测时间", body, []string{"钉钉待办"}, nil)
+	if !parsed.IsDingTalk || parsed.Channel != "OONA 开发沟通群" || parsed.Requester != "伍娟娟" || parsed.Anchor != "dingtalk:cid5+wmy==:msgNMH==" {
+		t.Fatalf("ParseDingTalkFromDida header mismatch: %+v", parsed)
+	}
+	fieldMap := map[string]string{}
+	for _, f := range parsed.Fields {
+		fieldMap[f.Key] = f.Value
+	}
+	if !strings.Contains(fieldMap["要做"], "反馈提测时间") {
+		t.Fatalf("expected 要做 field preserved, got %+v", fieldMap)
+	}
+	if !strings.Contains(fieldMap["原话"], "[图片消息](mediaId=@lQLPImg1)") {
+		t.Fatalf("expected 原话 field with mediaId token preserved, got %+v", fieldMap)
+	}
+	if !strings.Contains(fieldMap["验收"], "已回复预计提测时间") {
+		t.Fatalf("expected 验收 field preserved, got %+v", fieldMap)
+	}
+
+	// 8. Multi-paragraph 原话 with blank lines, context burst (fixes `原话: ok`), resourceRefs extraction,
+	//    dingtalk:// link unwrapping, and MergeSourceMedia dedup across LocalPath + RemoteID!
+	evRaw := map[string]any{
+		"messageId":      "msgFile1",
+		"conversationId": "cidTest1",
+		"senderName":     "邓俊",
+		"createTime":     "2026-11-30T09:12:03+08:00",
+		"msgType":        "video",
+		"text":           "",
+		"resourceRefs": []any{
+			map[string]any{"type": "mediaId", "resourceId": "@lQLPVideo999", "kind": "video", "name": "demo.mp4"},
+		},
+		"quotedMessage": map[string]any{"senderName": "邵德", "text": "麻烦评估手表来电指令"},
+	}
+	evMeta := ExtractDingTalkEventMeta(evRaw, nil, "")
+	if !evMeta.IsFileOrMedia || !strings.Contains(evMeta.Text, "[demo.mp4](mediaId=@lQLPVideo999)") || !strings.Contains(evMeta.QuotedText, "手表来电指令") {
+		t.Fatalf("ExtractDingTalkEventMeta resourceRefs/quotedMessage failed: %+v", evMeta)
+	}
+
+	// Context burst rescue when trigger is short "ok" after preceding real request + image
+	ctxBurst := []DingTalkEventMeta{
+		{MsgID: "m1", CID: "cidDJ", Sender: "邓俊", CreatedAt: "2026-11-30 09:11:35", Text: "你最终定一下技术架构跟接口哈\n[架构图.png](mediaId=@lQLPArch1)"},
+		{MsgID: "m2", CID: "cidDJ", Sender: "邓俊", CreatedAt: "2026-11-30 09:11:48", Text: "如果觉得没问题 就以我那一版为准了"},
+		{MsgID: "m3", CID: "cidDJ", Sender: "邓俊", CreatedAt: "2026-11-30 09:12:03", Text: "ok"},
+	}
+	bodyBurst := FormatDingTalkTaskBody(ctxBurst[2], DingTalkTriageDecision{
+		Title: "确定技术架构和接口", TodoSummary: "评审邓俊方案并回复结论",
+	}, ctxBurst)
+	parsedBurst := ParseDingTalkFromDida("需求分析", "确定技术架构和接口", bodyBurst, []string{"钉钉待办"}, nil)
+	bMap := map[string]string{}
+	for _, f := range parsedBurst.Fields {
+		bMap[f.Key] = f.Value
+	}
+	if !strings.Contains(bMap["上下文"], "技术架构跟接口") || !strings.Contains(bMap["上下文"], "@lQLPArch1") {
+		t.Fatalf("expected preceding burst & image preserved in 上下文, got %+v\nBODY:\n%s", bMap, bodyBurst)
+	}
+
+	// Multi-paragraph 原话 with blank line must NOT truncate paragraph 2
+	multiBody := "钉钉 · OONA\nProtea · 11-30 10:00\n\n要做\n排查问题\n\n原话\n第一段说明\n\n第二段包含 [图片消息](mediaId=@lQLPKeep2)\n\ndingtalk:cid1:msg9"
+	pMulti := ParseDingTalkFromDida("问题排查", "排查问题", multiBody, []string{"钉钉待办"}, nil)
+	mMap := map[string]string{}
+	for _, f := range pMulti.Fields {
+		mMap[f.Key] = f.Value
+	}
+	if !strings.Contains(mMap["原话"], "第二段包含") || !strings.Contains(mMap["原话"], "@lQLPKeep2") {
+		t.Fatalf("expected multi-paragraph 原话 to survive blank lines, got %+v", mMap)
+	}
+
+	// MergeSourceMedia must deduplicate disk-scanned entry against existing RemoteID entry & preserve RemoteMsgID
+	mergedM := MergeSourceMedia(
+		[]domain.SourceMedia{{ID: "dt_p_1", Name: "lQLPImg1234567890.png", Kind: "image", Source: "dingtalk", RemoteID: "@lQLPImg1234567890", RemoteURL: "dingtalk-media://@lQLPImg1234567890", RemoteCID: "cid1", RemoteMsgID: "msgSub99", LocalPath: `C:\tmp\lQLPImg1234567890.png`, Inline: true}},
+		[]domain.SourceMedia{{ID: "dt_f_abc", Name: "lQLPImg1234567890.png", Kind: "image", Source: "dingtalk", LocalPath: `C:\tmp\lQLPImg1234567890.png`, SizeBytes: 12345}},
+	)
+	if len(mergedM) != 1 || mergedM[0].RemoteMsgID != "msgSub99" || !mergedM[0].Inline || mergedM[0].SizeBytes != 12345 {
+		t.Fatalf("MergeSourceMedia dedup/preserve failed: %+v", mergedM)
+	}
+
+	// Explicitly watched group containing default ignore keyword ("推送") must NOT be ignored!
+	cfgWatch := domain.DefaultSettings()
+	cfgWatch.DingTalkWatchGroups = []string{"推送服务开发群"}
+	cfgWatch.DingTalkWatchGroup = true
+	cfgWatch.DingTalkActiveDays = []int{1, 2, 3, 4, 5}
+	cfgWatch.DingTalkStartTime = "09:00"
+	cfgWatch.DingTalkEndTime = "22:00"
+	if eff, ok := ShouldAcceptDingTalkEvent("group", DingTalkEventMeta{CID: "cidPush", ConvName: "推送服务开发群", Sender: "张工", Text: "排查推送延迟"}, cfgWatch, nil, false, mon1030); !ok || eff != "group" {
+		t.Fatalf("expected explicit DingTalkWatchGroups to override ignore keyword on ConvName, got eff=%q ok=%v", eff, ok)
+	}
+	// Manual sync off-hours (Sunday 23:00) must accept direct message with bypassSchedule=true
+	sun2300 := time.Date(2026, 11, 29, 23, 0, 0, 0, time.Local)
+	if eff, ok := ShouldAcceptDingTalkEventWithOptions("direct", DingTalkEventMeta{CID: "cidDM", ConvName: "张工", Sender: "张工", Text: "明早看下线上日志"}, cfgWatch, nil, false, sun2300, true); !ok || eff != "direct" {
+		t.Fatalf("expected manual sync bypassSchedule=true to accept off-hours DM, got eff=%q ok=%v", eff, ok)
 	}
 }

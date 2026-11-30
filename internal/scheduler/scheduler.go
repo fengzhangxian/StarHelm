@@ -822,6 +822,10 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 		}
 		meta.Members = sources.MergeMemberOptions(meta.Members, localMembers)
 	}
+	// Preserve local DingTalk progress/complete comments (dt_p_*, dt_c_*) that may not exist on Dida365 yet
+	if t.Source == domain.SourceDingTalkDida || t.Source == domain.SourceDida {
+		meta.Comments = mergeTaskCommentsPreservingLocal(meta.Comments, t.Comments)
+	}
 	if (len(meta.Comments) > 0 && t.Source != domain.SourceLocal) || len(media) > 0 || (meta.Description != "" && meta.Description != t.Description) {
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 			if len(meta.Comments) > 0 && cur.Source != domain.SourceLocal {
@@ -845,6 +849,38 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 	return meta, nil
 }
 
+func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []domain.TaskComment {
+	if len(existing) == 0 {
+		return remote
+	}
+	seenID := map[string]bool{}
+	seenContent := map[string]bool{}
+	out := make([]domain.TaskComment, 0, len(remote)+len(existing))
+	for _, c := range remote {
+		if c.ID != "" {
+			seenID[c.ID] = true
+		}
+		if norm := strings.TrimSpace(c.Content); norm != "" {
+			seenContent[norm] = true
+		}
+		out = append(out, c)
+	}
+	for _, c := range existing {
+		isLocalDT := strings.HasPrefix(c.ID, "dt_p_") || strings.HasPrefix(c.ID, "dt_c_") || strings.HasPrefix(c.ID, "local_")
+		if !isLocalDT {
+			continue
+		}
+		if c.ID != "" && seenID[c.ID] {
+			continue
+		}
+		if norm := strings.TrimSpace(c.Content); norm != "" && seenContent[norm] {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // EnsureSourceMediaLocal ensures a remote Yunxiao/Dida/DingTalk image or file attachment is downloaded to local disk cache.
 func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID string) (domain.SourceMedia, error) {
 	lockVal, _ := s.mediaLocks.LoadOrStore(taskID+":"+mediaID, &sync.Mutex{})
@@ -857,8 +893,21 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 		return domain.SourceMedia{}, errors.New("任务不存在")
 	}
 	idx := -1
+	normTargetID := strings.TrimSpace(mediaID)
+	if strings.HasPrefix(normTargetID, "dingtalk-file://") || strings.HasPrefix(normTargetID, "dingtalk-media://") {
+		rawSpec := strings.TrimPrefix(strings.TrimPrefix(normTargetID, "dingtalk-file://"), "dingtalk-media://")
+		if parts := strings.SplitN(rawSpec, ":", 2); len(parts) == 2 && (parts[0] == "mediaId" || parts[0] == "fileId") {
+			normTargetID = parts[1]
+		} else {
+			normTargetID = rawSpec
+		}
+	}
+	cleanTargetID := strings.TrimLeft(normTargetID, "@$")
 	for i := range t.SourceMedia {
-		if t.SourceMedia[i].ID == mediaID || t.SourceMedia[i].RemoteID == mediaID || t.SourceMedia[i].RemoteURL == mediaID {
+		sm := t.SourceMedia[i]
+		if sm.ID == mediaID || sm.RemoteID == mediaID || sm.RemoteURL == mediaID ||
+			(normTargetID != "" && (sm.RemoteID == normTargetID || sm.ID == normTargetID)) ||
+			(len(cleanTargetID) >= 12 && strings.Contains(sm.Name, cleanTargetID)) {
 			idx = i
 			break
 		}
@@ -923,7 +972,7 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 		}
 		return id + "_" + name
 	}
-	// Fast path 1: DingTalk inline/resource media (`dingtalk-media://<mediaId>` or `dingtalk-file://<idType>:<resId>`)
+	// Fast path 1: DingTalk inline/resource media (`dingtalk-media://<mediaId>`, `dingtalk-media://fileId:<resId>`, or `dingtalk-file://<idType>:<resId>`)
 	if strings.HasPrefix(dlURL, "dingtalk-media://") || strings.HasPrefix(dlURL, "dingtalk-file://") {
 		rawSpec := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(dlURL, "dingtalk-file://"), "dingtalk-media://"))
 		explicitType := ""
@@ -933,7 +982,7 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 			dtResID = parts[1]
 		}
 		var dtName string
-		localPath, dtName, sz, mt, dlErr = sources.DownloadDingTalkMediaResource(ctx, cfg, *t, dtResID, explicitType, s.workspace.SourceMediaDir(taskID))
+		localPath, dtName, sz, mt, dlErr = sources.DownloadDingTalkMediaResourceWithMsg(ctx, cfg, *t, dtResID, explicitType, m.RemoteCID, m.RemoteMsgID, s.workspace.SourceMediaDir(taskID))
 		if dlErr == nil && dtName != "" {
 			m.Name = dtName
 			if sources.IsImageMedia(dtName, mt) {
@@ -1019,11 +1068,19 @@ func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string,
 	}
 	rid := sources.ExtractYunxiaoFileID(rawURL)
 	if rid == "" && strings.HasPrefix(rawURL, "dingtalk-media://") {
-		rid = strings.TrimSpace(strings.TrimPrefix(rawURL, "dingtalk-media://"))
+		rawSpec := strings.TrimSpace(strings.TrimPrefix(rawURL, "dingtalk-media://"))
+		if parts := strings.SplitN(rawSpec, ":", 2); len(parts) == 2 && (parts[0] == "mediaId" || parts[0] == "fileId") {
+			rid = parts[1]
+		} else {
+			rid = rawSpec
+		}
 	}
-	// Reuse existing matching SourceMedia record if already tracked
+	// Reuse existing matching SourceMedia record if already tracked (exact ID/URL or filename containing stripped resourceId)
+	cleanRid := strings.TrimLeft(rid, "@$")
 	for _, m := range t.SourceMedia {
-		if (rid != "" && (m.RemoteID == rid || m.ID == rid)) || strings.EqualFold(strings.TrimSpace(m.RemoteURL), rawURL) {
+		if (rid != "" && (m.RemoteID == rid || m.ID == rid)) ||
+			strings.EqualFold(strings.TrimSpace(m.RemoteURL), rawURL) ||
+			(cleanRid != "" && len(cleanRid) >= 12 && strings.Contains(m.Name, cleanRid)) {
 			return s.PreviewSourceMedia(ctx, taskID, m.ID, thumb)
 		}
 	}

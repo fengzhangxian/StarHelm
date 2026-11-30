@@ -173,11 +173,13 @@ type SourceMedia struct {
 	MimeType   string `json:"mimeType,omitempty"`
 	SizeBytes  int64  `json:"sizeBytes,omitempty"`
 	Source     string `json:"source,omitempty"`     // yunxiao | dida365 | dingtalk
-	RemoteID   string `json:"remoteId,omitempty"`   // Yunxiao fileId/attachmentId, Dida attachmentId, DingTalk mediaId/fileId
-	RemoteURL  string `json:"remoteUrl,omitempty"`  // Direct or temporary download URL
-	LocalPath  string `json:"localPath,omitempty"`  // Cached local file path inside StarHelm Data/tasks/<id>/source_media
-	PreviewURL string `json:"previewUrl,omitempty"` // Bounded data: URI populated on demand for image thumbnails/lightbox
-	Inline     bool   `json:"inline,omitempty"`     // True when embedded directly inside description/comment text (do not duplicate in attachment shelf)
+	RemoteID    string `json:"remoteId,omitempty"`    // Yunxiao fileId/attachmentId, Dida attachmentId, DingTalk mediaId/fileId
+	RemoteURL   string `json:"remoteUrl,omitempty"`   // Direct or temporary download URL
+	RemoteCID   string `json:"remoteCid,omitempty"`   // Owning DingTalk conversationId (needed when media comes from a follow-up/context message)
+	RemoteMsgID string `json:"remoteMsgId,omitempty"` // Owning DingTalk messageId (dws requires exact owning messageId to download)
+	LocalPath   string `json:"localPath,omitempty"`   // Cached local file path inside StarHelm Data/tasks/<id>/source_media
+	PreviewURL  string `json:"previewUrl,omitempty"`  // Bounded data: URI populated on demand for image thumbnails/lightbox
+	Inline      bool   `json:"inline,omitempty"`      // True when embedded directly inside description/comment text (do not duplicate in attachment shelf)
 }
 
 // TaskRemoteMeta returns tool-specific editable metadata (comments, workflow statuses, assignable members, source media).

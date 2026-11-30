@@ -402,6 +402,10 @@ func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLa
 }
 
 func callOpenAICompatPolish(ctx context.Context, cfg domain.AppSettings, prompt string) (string, string, error) {
+	return callOpenAICompatChat(ctx, cfg, "你是简洁专业的中文职场钉钉回复助手，只输出最终回复正文。", prompt, 0.4)
+}
+
+func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPrompt, userPrompt string, temperature float64) (string, string, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.PolishBaseURL), "/")
 	endpoint := base
 	if !strings.HasSuffix(strings.ToLower(endpoint), "/chat/completions") {
@@ -414,10 +418,10 @@ func callOpenAICompatPolish(ctx context.Context, cfg domain.AppSettings, prompt 
 	bodyObj := map[string]any{
 		"model": model,
 		"messages": []map[string]string{
-			{"role": "system", "content": "你是简洁专业的中文职场钉钉回复助手，只输出最终回复正文。"},
-			{"role": "user", "content": prompt},
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
 		},
-		"temperature": 0.4,
+		"temperature": temperature,
 	}
 	payload, _ := json.Marshal(bodyObj)
 	hCtx, cancel := context.WithTimeout(ctx, 25*time.Second)

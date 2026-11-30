@@ -2,6 +2,8 @@ package sources
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,21 +23,27 @@ import (
 )
 
 var (
-	htmlImgTagRe   = regexp.MustCompile(`(?is)<img\b[^>]*>`)
-	htmlAttrSrcRe  = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']+)["']`)
-	htmlAttrAltRe  = regexp.MustCompile(`(?is)\balt\s*=\s*["']([^"']*)["']`)
-	htmlAttrFileRe = regexp.MustCompile(`(?is)\bdata-(?:file-id|attachment-id|id)\s*=\s*["']([^"']+)["']`)
-	mdImgRe        = regexp.MustCompile(`!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
-	mdLinkRe       = regexp.MustCompile(`(?:^|[^!])\[([^\]]+)\]\((https?://[^)\s]+)\)`)
-	dtMediaRefRe   = regexp.MustCompile(`\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)`)
-	yxFileIDInURL  = regexp.MustCompile(`(?i)(?:fileIdentifier=|fileId=|/files/|/attachments/)([a-f0-9]{16,64}|\d{5,16})`)
-	imgExtSet      = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true, ".svg": true}
-	fileExtSet     = map[string]bool{
+	htmlImgTagRe      = regexp.MustCompile(`(?is)<img\b[^>]*>`)
+	htmlAttrSrcRe     = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']+)["']`)
+	htmlAttrAltRe     = regexp.MustCompile(`(?is)\balt\s*=\s*["']([^"']*)["']`)
+	htmlAttrFileRe    = regexp.MustCompile(`(?is)\bdata-(?:file-id|attachment-id|id)\s*=\s*["']([^"']+)["']`)
+	mdImgRe           = regexp.MustCompile(`!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)`)
+	mdLinkRe          = regexp.MustCompile(`(?:^|[^!])\[([^\]]+)\]\((https?://(?:[^()\s]+|\([^()\s]*\))+)\)`)
+	dtMediaRefRe      = regexp.MustCompile(`\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)`)
+	dtPlainFileRefRe  = regexp.MustCompile(`\[(?:文件|附件)\]\s+([^\r\n]+?)\s+fileId[:：=]\s*([A-Za-z0-9@$_=+/\-.]+)`)
+	dtPlainMediaRefRe = regexp.MustCompile(`\[(图片|视频|语音)(?:消息)?\]\s*(?:([^\r\n]*?)\s+)?mediaId[:：=]\s*([A-Za-z0-9@$_=+/\-.]+)`)
+	yxFileIDInURL     = regexp.MustCompile(`(?i)(?:fileIdentifier=|fileId=|/files/|/attachments/)([a-f0-9]{16,64}|\d{5,16})`)
+	imgExtSet         = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true, ".svg": true, ".heic": true, ".heif": true, ".tif": true, ".tiff": true, ".ico": true, ".avif": true}
+	fileExtSet        = map[string]bool{
 		".pdf": true, ".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
+		".html": true, ".htm": true, ".rtf": true, ".wps": true, ".et": true, ".dps": true, ".ofd": true,
+		".pages": true, ".numbers": true, ".key": true, ".sketch": true, ".fig": true, ".xmind": true, ".drawio": true,
 		".csv": true, ".txt": true, ".md": true, ".log": true, ".json": true, ".xml": true, ".yaml": true, ".yml": true,
+		".sql": true, ".har": true, ".pcap": true, ".proto": true, ".eml": true, ".msg": true,
+		".py": true, ".go": true, ".java": true, ".js": true, ".ts": true, ".css": true, ".sh": true, ".bat": true, ".ps1": true,
 		".zip": true, ".rar": true, ".7z": true, ".tar": true, ".gz": true,
-		".mp4": true, ".mov": true, ".mkv": true, ".avi": true, ".webm": true, ".m4v": true,
-		".mp3": true, ".wav": true, ".m4a": true, ".amr": true, ".ogg": true, ".aac": true,
+		".mp4": true, ".mov": true, ".mkv": true, ".avi": true, ".webm": true, ".m4v": true, ".flv": true, ".wmv": true,
+		".mp3": true, ".wav": true, ".m4a": true, ".amr": true, ".ogg": true, ".aac": true, ".flac": true,
 		".apk": true, ".ipa": true, ".dmg": true,
 	}
 	mediaHTTPClient = &http.Client{
@@ -215,61 +223,163 @@ func ExtractEmbeddedMedia(rawDesc, source string) []domain.SourceMedia {
 	return out
 }
 
-// MergeSourceMedia merges newly discovered remote/local media into an existing list while preserving downloaded LocalPaths.
+func stableMediaID(prefix, key string) string {
+	h := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(key))))
+	return prefix + "_" + hex.EncodeToString(h[:5])
+}
+
+func isPlaceholderMediaName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "" || low == "inline-image.png" || low == "dingtalk-file" || low == "attachment.bin" || low == "image.png"
+}
+
+// MergeSourceMedia merges newly discovered remote/local media into an existing list while preserving
+// downloaded LocalPaths, owning RemoteCID/RemoteMsgID, real filenames, and deduplicating across LocalPath & RemoteID.
 func MergeSourceMedia(existing, incoming []domain.SourceMedia) []domain.SourceMedia {
 	if len(incoming) == 0 {
 		return existing
 	}
-	byKey := map[string]domain.SourceMedia{}
-	order := []string{}
+	normLoc := func(p string) string {
+		if strings.TrimSpace(p) == "" {
+			return ""
+		}
+		return strings.ToLower(filepath.Clean(p))
+	}
 	mediaKey := func(m domain.SourceMedia) string {
 		if m.RemoteID != "" {
 			return "rid:" + m.RemoteID
 		}
-		if m.LocalPath != "" {
-			return "loc:" + strings.ToLower(filepath.Clean(m.LocalPath))
+		if lp := normLoc(m.LocalPath); lp != "" {
+			return "loc:" + lp
 		}
 		if m.RemoteURL != "" {
 			return "url:" + stripQuery(m.RemoteURL)
 		}
 		return "name:" + m.Name
 	}
-	for _, m := range existing {
-		k := mediaKey(m)
-		if _, ok := byKey[k]; !ok {
-			order = append(order, k)
+
+	byKey := map[string]domain.SourceMedia{}
+	locToKey := map[string]string{}
+	order := []string{}
+
+	mergePair := func(prev, cur domain.SourceMedia) domain.SourceMedia {
+		out := cur
+		if prev.ID != "" && (out.ID == "" || strings.HasPrefix(out.ID, "dt_m_") || strings.HasPrefix(out.ID, "inl_") || strings.HasPrefix(out.ID, "dt_on_")) {
+			out.ID = prev.ID
 		}
+		if isPlaceholderMediaName(out.Name) && !isPlaceholderMediaName(prev.Name) {
+			out.Name = prev.Name
+		}
+		if out.Kind == "" && prev.Kind != "" {
+			out.Kind = prev.Kind
+		} else if prev.Kind == "image" && out.Kind == "file" && isPlaceholderMediaName(cur.Name) {
+			out.Kind = prev.Kind
+		}
+		if out.MimeType == "" && prev.MimeType != "" {
+			out.MimeType = prev.MimeType
+		}
+		if out.SizeBytes == 0 && prev.SizeBytes > 0 {
+			out.SizeBytes = prev.SizeBytes
+		}
+		if out.Source == "" && prev.Source != "" {
+			out.Source = prev.Source
+		}
+		if out.RemoteID == "" && prev.RemoteID != "" {
+			out.RemoteID = prev.RemoteID
+		}
+		if out.RemoteURL == "" && prev.RemoteURL != "" {
+			out.RemoteURL = prev.RemoteURL
+		}
+		if out.RemoteCID == "" && prev.RemoteCID != "" {
+			out.RemoteCID = prev.RemoteCID
+		}
+		if out.RemoteMsgID == "" && prev.RemoteMsgID != "" {
+			out.RemoteMsgID = prev.RemoteMsgID
+		}
+		if out.LocalPath == "" && prev.LocalPath != "" {
+			out.LocalPath = prev.LocalPath
+		}
+		if out.PreviewURL == "" && prev.PreviewURL != "" {
+			out.PreviewURL = prev.PreviewURL
+		}
+		if prev.Inline || cur.Inline {
+			out.Inline = true
+		}
+		return out
+	}
+
+	findExistingKey := func(m domain.SourceMedia) string {
+		k := mediaKey(m)
+		if _, ok := byKey[k]; ok {
+			return k
+		}
+		if lp := normLoc(m.LocalPath); lp != "" {
+			if ek, ok := locToKey[lp]; ok {
+				return ek
+			}
+			// Also match a disk-scanned file (RemoteID == "") whose basename contains an existing entry's stripped RemoteID
+			if m.RemoteID == "" {
+				base := filepath.Base(m.LocalPath)
+				for ek, prev := range byKey {
+					cleanRid := strings.TrimLeft(prev.RemoteID, "@$")
+					if len(cleanRid) >= 12 && strings.Contains(base, cleanRid) {
+						return ek
+					}
+				}
+			}
+		}
+		// Or an incoming entry with RemoteID matching an existing disk-only entry's basename
+		if cleanRid := strings.TrimLeft(m.RemoteID, "@$"); len(cleanRid) >= 12 {
+			for ek, prev := range byKey {
+				if prev.RemoteID == "" && prev.LocalPath != "" && strings.Contains(filepath.Base(prev.LocalPath), cleanRid) {
+					return ek
+				}
+			}
+		}
+		return ""
+	}
+
+	addOrMerge := func(m domain.SourceMedia) {
+		if ek := findExistingKey(m); ek != "" {
+			merged := mergePair(byKey[ek], m)
+			newK := mediaKey(merged)
+			if newK != ek {
+				delete(byKey, ek)
+				for i, ok := range order {
+					if ok == ek {
+						order[i] = newK
+						break
+					}
+				}
+			}
+			byKey[newK] = merged
+			if lp := normLoc(merged.LocalPath); lp != "" {
+				locToKey[lp] = newK
+			}
+			return
+		}
+		k := mediaKey(m)
+		order = append(order, k)
 		byKey[k] = m
+		if lp := normLoc(m.LocalPath); lp != "" {
+			locToKey[lp] = k
+		}
+	}
+
+	for _, m := range existing {
+		addOrMerge(m)
 	}
 	for _, m := range incoming {
-		k := mediaKey(m)
-		if prev, ok := byKey[k]; ok {
-			if m.LocalPath == "" && prev.LocalPath != "" {
-				m.LocalPath = prev.LocalPath
-			}
-			if m.ID == "" && prev.ID != "" {
-				m.ID = prev.ID
-			}
-			if m.RemoteURL == "" && prev.RemoteURL != "" {
-				m.RemoteURL = prev.RemoteURL
-			}
-			if m.SizeBytes == 0 && prev.SizeBytes > 0 {
-				m.SizeBytes = prev.SizeBytes
-			}
-			if prev.Inline || m.Inline {
-				m.Inline = true
-			}
-			byKey[k] = m
-		} else {
-			order = append(order, k)
-			byKey[k] = m
-		}
+		addOrMerge(m)
 	}
 	out := make([]domain.SourceMedia, 0, len(order))
 	for i, k := range order {
-		m := byKey[k]
+		m, ok := byKey[k]
+		if !ok {
+			continue
+		}
 		if m.ID == "" {
-			m.ID = fmt.Sprintf("sm_%d", i+1)
+			m.ID = stableMediaID("sm", fmt.Sprintf("%s:%d", k, i))
 		}
 		out = append(out, m)
 	}
@@ -339,41 +449,66 @@ type DingTalkMediaRef struct {
 	Label      string
 	IDType     string // "mediaId" | "fileId"
 	ResourceID string
-	Kind       string // "image" | "video" | "file"
+	Kind       string // "image" | "video" | "audio" | "file"
 }
 
-// ExtractDingTalkMediaRefs finds all `[label](mediaId=...)` and `[label](fileId=...)` tokens embedded in DingTalk text.
-func ExtractDingTalkMediaRefs(text string) []DingTalkMediaRef {
-	matches := dtMediaRefRe.FindAllStringSubmatch(text, -1)
-	if len(matches) == 0 {
-		return nil
+func inferDingTalkMediaKind(lbl, idType string) string {
+	lowLbl := strings.ToLower(strings.TrimSpace(lbl))
+	if strings.Contains(lbl, "视频") || strings.Contains(lowLbl, "video") ||
+		strings.HasSuffix(lowLbl, ".mp4") || strings.HasSuffix(lowLbl, ".mov") || strings.HasSuffix(lowLbl, ".mkv") ||
+		strings.HasSuffix(lowLbl, ".avi") || strings.HasSuffix(lowLbl, ".webm") || strings.HasSuffix(lowLbl, ".m4v") ||
+		strings.HasSuffix(lowLbl, ".flv") || strings.HasSuffix(lowLbl, ".wmv") {
+		return "video"
 	}
+	if strings.Contains(lbl, "语音") || strings.Contains(lowLbl, "audio") || strings.Contains(lowLbl, "voice") ||
+		strings.HasSuffix(lowLbl, ".mp3") || strings.HasSuffix(lowLbl, ".wav") || strings.HasSuffix(lowLbl, ".m4a") ||
+		strings.HasSuffix(lowLbl, ".amr") || strings.HasSuffix(lowLbl, ".ogg") || strings.HasSuffix(lowLbl, ".aac") ||
+		strings.HasSuffix(lowLbl, ".flac") {
+		return "audio"
+	}
+	if (idType == "mediaId" && (strings.Contains(lbl, "图片") || strings.Contains(lowLbl, "image") || strings.Contains(lowLbl, "img"))) || IsImageMedia(lbl, "") {
+		return "image"
+	}
+	return "file"
+}
+
+// ExtractDingTalkMediaRefs finds all `[label](mediaId=...)`, `[label](fileId=...)`, `[文件] name fileId: ...`,
+// and `[图片|视频|语音] ... mediaId: ...` tokens embedded in DingTalk text.
+func ExtractDingTalkMediaRefs(text string) []DingTalkMediaRef {
 	seen := map[string]bool{}
 	var out []DingTalkMediaRef
-	for _, m := range matches {
-		if len(m) < 4 {
-			continue
-		}
-		lbl := strings.TrimSpace(m[1])
-		idType := strings.TrimSpace(m[2])
-		resID := strings.TrimSpace(m[3])
+	add := func(lbl, idType, resID string) {
+		lbl = strings.TrimSpace(lbl)
+		resID = strings.TrimRight(strings.TrimSpace(resID), ".,;。，；)]")
 		if resID == "" || seen[resID] {
-			continue
+			return
 		}
 		seen[resID] = true
-		lowLbl := strings.ToLower(lbl)
-		kind := "file"
-		if idType == "mediaId" && (strings.Contains(lbl, "图片") || strings.Contains(lowLbl, "image") || strings.Contains(lowLbl, "img") || IsImageMedia(lbl, "")) {
-			kind = "image"
-		} else if strings.Contains(lbl, "视频") || strings.Contains(lowLbl, "video") || strings.HasSuffix(lowLbl, ".mp4") || strings.HasSuffix(lowLbl, ".mov") || strings.HasSuffix(lowLbl, ".mkv") || strings.HasSuffix(lowLbl, ".webm") {
-			kind = "video"
-		}
 		out = append(out, DingTalkMediaRef{
 			Label:      lbl,
 			IDType:     idType,
 			ResourceID: resID,
-			Kind:       kind,
+			Kind:       inferDingTalkMediaKind(lbl, idType),
 		})
+	}
+	for _, m := range dtMediaRefRe.FindAllStringSubmatch(text, -1) {
+		if len(m) >= 4 {
+			add(m[1], strings.TrimSpace(m[2]), m[3])
+		}
+	}
+	for _, m := range dtPlainFileRefRe.FindAllStringSubmatch(text, -1) {
+		if len(m) >= 3 {
+			add(m[1], "fileId", m[2])
+		}
+	}
+	for _, m := range dtPlainMediaRefRe.FindAllStringSubmatch(text, -1) {
+		if len(m) >= 4 {
+			lbl := strings.TrimSpace(m[2])
+			if lbl == "" {
+				lbl = m[1] + "消息"
+			}
+			add(lbl, "mediaId", m[3])
+		}
 	}
 	return out
 }
@@ -394,6 +529,46 @@ func ExtractDingTalkMediaIDs(text string) []string {
 // DownloadDingTalkMediaResource downloads a single DingTalk image/video/file resource by mediaId/fileId via
 // `dws chat +messages-resource-download` into mediaDir (reusing already-downloaded disk cache in <1ms).
 func DownloadDingTalkMediaResource(ctx context.Context, cfg domain.AppSettings, task domain.Task, resourceID, explicitType, mediaDir string) (localPath, fileName string, sizeBytes int64, mimeType string, err error) {
+	return DownloadDingTalkMediaResourceWithMsg(ctx, cfg, task, resourceID, explicitType, "", "", mediaDir)
+}
+
+func detectFileMime(fullPath string) string {
+	ext := strings.ToLower(filepath.Ext(fullPath))
+	if ext != "" {
+		if mt := mime.TypeByExtension(ext); mt != "" {
+			return mt
+		}
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	if n > 0 {
+		return http.DetectContentType(buf[:n])
+	}
+	return ""
+}
+
+func snapshotDirFiles(dir string) map[string]time.Time {
+	out := map[string]time.Time{}
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, iErr := d.Info(); iErr == nil && info.Size() > 0 {
+			out[p] = info.ModTime()
+		}
+		return nil
+	})
+	return out
+}
+
+// DownloadDingTalkMediaResourceWithMsg downloads a DingTalk resource using an explicit conversation/message anchor when available
+// (crucial for follow-up progress messages or preceding context messages whose messageId differs from the original task anchor).
+func DownloadDingTalkMediaResourceWithMsg(ctx context.Context, cfg domain.AppSettings, task domain.Task, resourceID, explicitType, overrideCID, overrideMsgID, mediaDir string) (localPath, fileName string, sizeBytes int64, mimeType string, err error) {
 	resourceID = strings.TrimSpace(resourceID)
 	if resourceID == "" {
 		return "", "", 0, "", errors.New("缺少钉钉媒体资源 ID")
@@ -401,20 +576,34 @@ func DownloadDingTalkMediaResource(ctx context.Context, cfg domain.AppSettings, 
 	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
 		return "", "", 0, "", err
 	}
-	cleanKey := strings.TrimPrefix(resourceID, "@")
-	// Fast cache hit: check if mediaDir already contains a downloaded file matching this resourceId
-	if entries, rErr := os.ReadDir(mediaDir); rErr == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+	// Fast cache hit 1: check if task.SourceMedia already tracks a valid LocalPath for this resourceID (handles fileId original filenames!)
+	for _, sm := range task.SourceMedia {
+		if sm.RemoteID == resourceID && sm.LocalPath != "" {
+			if info, sErr := os.Stat(sm.LocalPath); sErr == nil && info.Size() > 0 {
+				name := filepath.Base(sm.LocalPath)
+				return sm.LocalPath, name, info.Size(), detectFileMime(sm.LocalPath), nil
 			}
-			name := e.Name()
-			if cleanKey != "" && strings.Contains(name, cleanKey) {
-				full := filepath.Join(mediaDir, name)
-				if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
-					return full, name, info.Size(), mime.TypeByExtension(strings.ToLower(filepath.Ext(name))), nil
+		}
+	}
+	cleanKey := strings.TrimLeft(resourceID, "@$")
+	// Fast cache hit 2: recursive scan in mediaDir (includes legacy ./downloads subfolder) for filename matching cleanKey
+	if cleanKey != "" && len(cleanKey) >= 10 {
+		var hitPath string
+		_ = filepath.WalkDir(mediaDir, func(p string, d os.DirEntry, wErr error) error {
+			if wErr != nil || d.IsDir() || hitPath != "" {
+				return nil
+			}
+			if strings.Contains(d.Name(), cleanKey) {
+				if info, sErr := d.Info(); sErr == nil && info.Size() > 0 {
+					hitPath = p
 				}
 			}
+			return nil
+		})
+		if hitPath != "" {
+			info, _ := os.Stat(hitPath)
+			name := filepath.Base(hitPath)
+			return hitPath, name, info.Size(), detectFileMime(hitPath), nil
 		}
 	}
 
@@ -423,11 +612,40 @@ func DownloadDingTalkMediaResource(ctx context.Context, cfg domain.AppSettings, 
 		return "", "", 0, "", errors.New("本机 dws CLI 未就绪，无法提取钉钉文件或图片")
 	}
 	cid, msgID := ExtractDingTalkAnchor(task)
+	// Also recover owning RemoteCID/RemoteMsgID from task.SourceMedia if present
+	for _, sm := range task.SourceMedia {
+		if sm.RemoteID == resourceID {
+			if sm.RemoteCID != "" {
+				cid = sm.RemoteCID
+			}
+			if sm.RemoteMsgID != "" {
+				msgID = sm.RemoteMsgID
+			}
+			break
+		}
+	}
+	if strings.TrimSpace(overrideCID) != "" {
+		cid = strings.TrimSpace(overrideCID)
+	}
+	if strings.TrimSpace(overrideMsgID) != "" {
+		msgID = strings.TrimSpace(overrideMsgID)
+	}
 
 	resType := strings.TrimSpace(explicitType)
 	if resType == "" {
 		resType = "mediaId"
-		if !strings.HasPrefix(resourceID, "@") && strings.Contains(strings.ToLower(task.Description), "fileid="+strings.ToLower(resourceID)) {
+		var lowBuf strings.Builder
+		lowBuf.WriteString(task.Description)
+		lowBuf.WriteByte('\n')
+		lowBuf.WriteString(task.LatestProgress)
+		for _, c := range task.Comments {
+			lowBuf.WriteByte('\n')
+			lowBuf.WriteString(c.Content)
+		}
+		lowAll := strings.ToLower(lowBuf.String())
+		lowID := strings.ToLower(resourceID)
+		if !strings.HasPrefix(resourceID, "@") && !strings.HasPrefix(resourceID, "$") &&
+			(strings.Contains(lowAll, "fileid="+lowID) || strings.Contains(lowAll, "fileid: "+lowID) || strings.Contains(lowAll, "fileid:"+lowID) || strings.Contains(lowAll, "fileid："+lowID)) {
 			resType = "fileId"
 		}
 	}
@@ -435,6 +653,7 @@ func DownloadDingTalkMediaResource(ctx context.Context, cfg domain.AppSettings, 
 		return "", "", 0, "", errors.New("缺少钉钉消息锚点（messageId），无法下载媒体文件")
 	}
 
+	beforeFiles := snapshotDirFiles(mediaDir)
 	args := []string{
 		"chat", "+messages-resource-download",
 		"--resource-id", resourceID,
@@ -461,10 +680,10 @@ func DownloadDingTalkMediaResource(ctx context.Context, cfg domain.AppSettings, 
 	if blob := extractJSONBlob(out); len(blob) > 0 {
 		var obj map[string]any
 		if json.Unmarshal(blob, &obj) == nil {
-			relPath = strings.TrimSpace(strAny(obj["localPath"], obj["path"], obj["filePath"]))
+			relPath = strings.TrimSpace(strAny(obj["localPath"], obj["path"], obj["filePath"], obj["outputPath"], obj["savedPath"], obj["file"]))
 			if relPath == "" {
 				if dataObj := asMap(obj["data"]); dataObj != nil {
-					relPath = strings.TrimSpace(strAny(dataObj["localPath"], dataObj["path"], dataObj["filePath"]))
+					relPath = strings.TrimSpace(strAny(dataObj["localPath"], dataObj["path"], dataObj["filePath"], dataObj["outputPath"], dataObj["savedPath"], dataObj["file"]))
 				}
 			}
 		}
@@ -476,25 +695,49 @@ func DownloadDingTalkMediaResource(ctx context.Context, cfg domain.AppSettings, 
 		}
 		if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
 			name := filepath.Base(full)
-			return full, name, info.Size(), mime.TypeByExtension(strings.ToLower(filepath.Ext(name))), nil
+			return full, name, info.Size(), detectFileMime(full), nil
 		}
 	}
-	// Fallback scan in mediaDir for freshly downloaded file matching cleanKey
-	if entries, rErr := os.ReadDir(mediaDir); rErr == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+	// Fallback 1: recursive scan for freshly downloaded file matching cleanKey
+	var matchedPath string
+	if cleanKey != "" && len(cleanKey) >= 10 {
+		_ = filepath.WalkDir(mediaDir, func(p string, d os.DirEntry, wErr error) error {
+			if wErr != nil || d.IsDir() || matchedPath != "" {
+				return nil
 			}
-			name := e.Name()
-			if cleanKey != "" && strings.Contains(name, cleanKey) {
-				full := filepath.Join(mediaDir, name)
-				if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
-					return full, name, info.Size(), mime.TypeByExtension(strings.ToLower(filepath.Ext(name))), nil
+			if strings.Contains(d.Name(), cleanKey) {
+				if info, sErr := d.Info(); sErr == nil && info.Size() > 0 {
+					matchedPath = p
+				}
+			}
+			return nil
+		})
+	}
+	// Fallback 2: detect newly created/updated file in mediaDir (handles fileId downloads saved under original filename!)
+	if matchedPath == "" {
+		afterFiles := snapshotDirFiles(mediaDir)
+		var newestTime time.Time
+		for p, mt := range afterFiles {
+			prevMT, existed := beforeFiles[p]
+			if !existed || mt.After(prevMT) {
+				if mt.After(newestTime) {
+					newestTime = mt
+					matchedPath = p
 				}
 			}
 		}
 	}
+	if matchedPath != "" {
+		if info, sErr := os.Stat(matchedPath); sErr == nil && info.Size() > 0 {
+			name := filepath.Base(matchedPath)
+			return matchedPath, name, info.Size(), detectFileMime(matchedPath), nil
+		}
+	}
 	if cmdErr != nil {
+		detail := truncate(strings.TrimSpace(string(out)), 200)
+		if detail != "" {
+			return "", "", 0, "", fmt.Errorf("提取钉钉资源失败: %w (%s)", cmdErr, detail)
+		}
 		return "", "", 0, "", fmt.Errorf("提取钉钉资源失败: %w", cmdErr)
 	}
 	return "", "", 0, "", errors.New("未找到下载后的钉钉文件")
@@ -506,17 +749,96 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 	if task.Source != domain.SourceDingTalkDida {
 		return nil, nil
 	}
-	// Fast path: scan already-downloaded files on disk (<2ms) without spawning dws.exe!
-	cached := scanLocalMediaDir(mediaDir, "dingtalk")
-	if len(cached) > 0 && !force {
-		return cached, nil
+	var textBuf strings.Builder
+	textBuf.WriteString(task.Description)
+	if task.LatestProgress != "" {
+		textBuf.WriteString("\n")
+		textBuf.WriteString(task.LatestProgress)
+	}
+	for _, c := range task.Comments {
+		if c.Content != "" {
+			textBuf.WriteString("\n")
+			textBuf.WriteString(c.Content)
+		}
+	}
+	refs := ExtractDingTalkMediaRefs(textBuf.String())
+
+	// Index existing task.SourceMedia by RemoteID so we preserve RemoteCID/RemoteMsgID/LocalPath across scans
+	existingByRID := map[string]domain.SourceMedia{}
+	for _, sm := range task.SourceMedia {
+		if sm.RemoteID != "" {
+			existingByRID[sm.RemoteID] = sm
+		}
 	}
 
-	// Direct resource download for explicit `[图片消息](mediaId=@...)`, `[视频消息](mediaId=@...)`, `[文件消息](fileId=...)` tokens!
-	if refs := ExtractDingTalkMediaRefs(task.Description); len(refs) > 0 {
+	// Fast path: scan already-downloaded files on disk (<2ms) and enrich them with matching ref metadata so MergeSourceMedia never duplicates!
+	cached := scanLocalMediaDir(mediaDir, "dingtalk")
+	enrichCached := func(list []domain.SourceMedia) []domain.SourceMedia {
+		for i := range list {
+			for _, ref := range refs {
+				cleanKey := strings.TrimLeft(ref.ResourceID, "@$")
+				if len(cleanKey) >= 10 && strings.Contains(list[i].Name, cleanKey) {
+					list[i].RemoteID = ref.ResourceID
+					isImg := list[i].Kind == "image" || ref.Kind == "image"
+					if isImg {
+						list[i].Kind = "image"
+						list[i].Inline = true
+						if ref.IDType == "fileId" {
+							list[i].RemoteURL = "dingtalk-media://fileId:" + ref.ResourceID
+						} else {
+							list[i].RemoteURL = "dingtalk-media://" + ref.ResourceID
+						}
+					} else {
+						list[i].RemoteURL = "dingtalk-file://" + ref.IDType + ":" + ref.ResourceID
+					}
+					if prev, ok := existingByRID[ref.ResourceID]; ok {
+						if prev.RemoteCID != "" {
+							list[i].RemoteCID = prev.RemoteCID
+						}
+						if prev.RemoteMsgID != "" {
+							list[i].RemoteMsgID = prev.RemoteMsgID
+						}
+					}
+					break
+				}
+			}
+		}
+		return list
+	}
+	cached = enrichCached(cached)
+
+	if len(cached) > 0 && !force {
+		allPresent := true
+		for _, ref := range refs {
+			if prev, ok := existingByRID[ref.ResourceID]; ok && prev.LocalPath != "" {
+				if st, sErr := os.Stat(prev.LocalPath); sErr == nil && st.Size() > 0 {
+					continue
+				}
+			}
+			cleanKey := strings.TrimLeft(ref.ResourceID, "@$")
+			found := false
+			for _, cm := range cached {
+				if (len(cleanKey) >= 10 && strings.Contains(cm.Name, cleanKey)) || cm.RemoteID == ref.ResourceID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			return cached, nil
+		}
+	}
+
+	// Direct resource download for explicit `[图片消息](mediaId=@...)`, `[视频消息](mediaId=@...)`, `[文件消息](fileId=...)`, `[文件] ... fileId: ...` tokens!
+	if len(refs) > 0 {
 		var downloaded []domain.SourceMedia
-		for idx, ref := range refs {
-			lp, fn, sz, mt, dErr := DownloadDingTalkMediaResource(ctx, cfg, task, ref.ResourceID, ref.IDType, mediaDir)
+		for _, ref := range refs {
+			prev := existingByRID[ref.ResourceID]
+			lp, fn, sz, mt, dErr := DownloadDingTalkMediaResourceWithMsg(ctx, cfg, task, ref.ResourceID, ref.IDType, prev.RemoteCID, prev.RemoteMsgID, mediaDir)
 			if dErr != nil || lp == "" {
 				continue
 			}
@@ -525,23 +847,29 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 			remoteURL := "dingtalk-file://" + ref.IDType + ":" + ref.ResourceID
 			if isImg {
 				kind = "image"
-				remoteURL = "dingtalk-media://" + ref.ResourceID
+				if ref.IDType == "fileId" {
+					remoteURL = "dingtalk-media://fileId:" + ref.ResourceID
+				} else {
+					remoteURL = "dingtalk-media://" + ref.ResourceID
+				}
 			}
 			downloaded = append(downloaded, domain.SourceMedia{
-				ID:        fmt.Sprintf("dt_m_%d", idx+1),
-				Name:      fn,
-				Kind:      kind,
-				MimeType:  mt,
-				SizeBytes: sz,
-				Source:    "dingtalk",
-				RemoteID:  ref.ResourceID,
-				RemoteURL: remoteURL,
-				LocalPath: lp,
-				Inline:    isImg, // Images render directly inline in description; files/videos also appear in standalone attachments
+				ID:          stableMediaID("dt_m", ref.ResourceID),
+				Name:        fn,
+				Kind:        kind,
+				MimeType:    mt,
+				SizeBytes:   sz,
+				Source:      "dingtalk",
+				RemoteID:    ref.ResourceID,
+				RemoteURL:   remoteURL,
+				RemoteCID:   prev.RemoteCID,
+				RemoteMsgID: prev.RemoteMsgID,
+				LocalPath:   lp,
+				Inline:      isImg,
 			})
 		}
 		if len(downloaded) > 0 {
-			return downloaded, nil
+			return MergeSourceMedia(downloaded, cached), nil
 		}
 	}
 
@@ -567,7 +895,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 		return cached, err
 	}
 
-	args := []string{"chat", "+chat-messages", "--limit", "25", "--download-resources", "-f", "json"}
+	args := []string{"chat", "+chat-messages", "--limit", "25", "--download-resources", "--output-dir", ".", "-f", "json"}
 	if cid != "" {
 		args = append(args, "--open-conversation-id", cid)
 	} else {
@@ -584,7 +912,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 	sysutil.ConfigureCmdLifecycle(cmd)
 	_, _ = cmd.CombinedOutput()
 
-	return scanLocalMediaDir(mediaDir, "dingtalk"), nil
+	return enrichCached(scanLocalMediaDir(mediaDir, "dingtalk")), nil
 }
 
 func scanLocalMediaDir(mediaDir, source string) []domain.SourceMedia {
@@ -600,11 +928,12 @@ func scanLocalMediaDir(mediaDir, source string) []domain.SourceMedia {
 			return nil
 		}
 		name := d.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext == ".json" && strings.HasPrefix(strings.ToLower(name), "messages") {
+		lowName := strings.ToLower(name)
+		if strings.HasPrefix(name, ".") || strings.HasSuffix(lowName, ".tmp") || strings.HasSuffix(lowName, ".part") {
 			return nil
 		}
-		if !imgExtSet[ext] && !fileExtSet[ext] {
+		ext := strings.ToLower(filepath.Ext(name))
+		if ext == ".json" && strings.HasPrefix(lowName, "messages") {
 			return nil
 		}
 		info, iErr := d.Info()
@@ -615,15 +944,16 @@ func scanLocalMediaDir(mediaDir, source string) []domain.SourceMedia {
 		if sz == 0 {
 			return nil
 		}
+		mt := detectFileMime(p)
 		kind := "file"
-		if imgExtSet[ext] {
+		if imgExtSet[ext] || strings.HasPrefix(strings.ToLower(mt), "image/") {
 			kind = "image"
 		}
 		out = append(out, domain.SourceMedia{
-			ID:        fmt.Sprintf("dt_m_%d", len(out)+1),
+			ID:        stableMediaID("dt_f", p),
 			Name:      name,
 			Kind:      kind,
-			MimeType:  mime.TypeByExtension(ext),
+			MimeType:  mt,
 			SizeBytes: sz,
 			Source:    source,
 			LocalPath: p,
@@ -724,6 +1054,11 @@ func dingTalkTimeWindow(createdAt string) (startStr, endStr string, ok bool) {
 		return "", "", false
 	}
 	now := time.Now()
+	if strings.HasPrefix(s, "今日 ") || strings.HasPrefix(s, "今天 ") {
+		s = now.Format("2006-01-02") + " " + strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(s, "今日 "), "今天 "))
+	} else if strings.HasPrefix(s, "昨日 ") || strings.HasPrefix(s, "昨天 ") {
+		s = now.AddDate(0, 0, -1).Format("2006-01-02") + " " + strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(s, "昨日 "), "昨天 "))
+	}
 	var t time.Time
 	var err error
 	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04", "01-02 15:04", "2006/01/02 15:04"} {
