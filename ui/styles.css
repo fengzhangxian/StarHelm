@@ -2117,8 +2117,12 @@ body.is-pointer-dragging .sidebar .row-item { pointer-events: none; }
 .native-sel { width: 100%; height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line-hi); background: var(--surf-input); color: var(--text-1); font-size: calc(12px * var(--font-scale, 1)); outline: none; }
 .native-sel:focus { border-color: var(--accent); }
 .native-sel option { background-color: var(--surf-elev-solid); color: var(--text-1); }
-.att-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 5px; border: 1px solid var(--line-hi); background: var(--hover-rgba); font-size: 11px; color: var(--text-2); }
-.att-pill button { border: none; background: none; color: var(--text-3); cursor: pointer; }
+.att-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px 2px 8px; border-radius: 5px; border: 1px solid var(--line-hi); background: var(--hover-rgba); font-size: 11px; color: var(--text-2); max-width: 240px; }
+.att-pill button { border: none; background: none; color: var(--text-3); cursor: pointer; padding: 0; line-height: 1; }
+.att-pill .att-pill-name { color: inherit; font-size: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 195px; text-align: left; }
+.att-pill .att-pill-name:hover { color: var(--accent-text, var(--accent)); }
+.att-pill .att-pill-rm { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border-radius: 3px; font-size: 11px; flex-shrink: 0; }
+.att-pill .att-pill-rm:hover { color: var(--danger); background: var(--danger-soft, rgba(239, 68, 68, 0.14)); }
 
 /* Centered Two-Pane Desktop Settings Modal */
 .settings-modal-box {

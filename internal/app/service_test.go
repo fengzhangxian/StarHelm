@@ -395,4 +395,38 @@ func TestServiceDefaultWorkspaceAndRemoveRepo(t *testing.T) {
 	if got1.Status != domain.StatusDone || got1.Pinned {
 		t.Fatalf("expected closed task to be StatusDone and unpinned, got st=%s pinned=%v", got1.Status, got1.Pinned)
 	}
+
+	// 6) attachBytes -> removeAttachment removes both SQLite record and read-only file on disk
+	tAtt, _ := sched.CreateTask(ctx, "local", "派发附件删除测试", "", "", "", 0, false)
+	attResAny, err := svc.Call(ctx, "attachBytes", mustMarshal(map[string]any{
+		"taskId":     tAtt.ID,
+		"name":       "spec.txt",
+		"mimeType":   "text/plain",
+		"dataBase64": "aGVsbG8=",
+		"deliverNow": false,
+	}))
+	if err != nil {
+		t.Fatalf("attachBytes failed: %v", err)
+	}
+	attObj := attResAny.(map[string]any)["attachment"].(domain.Attachment)
+	if _, statErr := os.Stat(attObj.StoredPath); statErr != nil {
+		t.Fatalf("expected attached file on disk: %v", statErr)
+	}
+	rmResAny, err := svc.Call(ctx, "removeAttachment", mustMarshal(map[string]any{
+		"taskId":       tAtt.ID,
+		"attachmentId": attObj.ID,
+	}))
+	if err != nil {
+		t.Fatalf("removeAttachment failed: %v", err)
+	}
+	if rmResAny.(map[string]any)["removed"].(domain.Attachment).ID != attObj.ID {
+		t.Fatalf("unexpected removed attachment: %+v", rmResAny)
+	}
+	if _, statErr := os.Stat(attObj.StoredPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected read-only attachment file deleted from disk, statErr=%v", statErr)
+	}
+	remAtts, _ := st.ListAttachments(ctx, tAtt.ID)
+	if len(remAtts) != 0 {
+		t.Fatalf("expected 0 attachments remaining in SQLite, got %d", len(remAtts))
+	}
 }

@@ -4767,7 +4767,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const label = isImg
         ? `<button class="att-thumb-btn" data-preview-att="${esc(a.id)}" data-preview-task="${esc(t.id)}" data-preview-path="${esc(a.storedPath || '')}" title="${esc(a.name)}（点击预览截图）">${ICONS.image}<span class="att-thumb-name">${esc(a.name)}</span></button>`
         : `<button class="att-thumb-btn" data-open-local-file="${esc(a.storedPath || '')}" title="${esc(a.name)}（使用本地默认工具打开）">${ICONS.clip}<span class="att-thumb-name">${esc(a.name)}</span></button>`;
-      return `<div class="file-row" title="${esc(a.storedPath)}">${label}<span style="display:inline-flex;gap:6px;align-items:center"><button class="sb-mini-act" data-open-local-file="${esc(a.storedPath || '')}" style="padding:0 5px">打开</button><span>${a.delivered ? '已交付' : '待交付'}</span></span></div>`;
+      return `<div class="file-row" title="${esc(a.storedPath)}">${label}<span style="display:inline-flex;gap:6px;align-items:center"><button class="sb-mini-act" data-open-local-file="${esc(a.storedPath || '')}" style="padding:0 5px">打开</button><span>${a.delivered ? '已交付' : '待交付'}</span><button type="button" class="staged-rm" data-rm-att="${esc(a.id)}" data-rm-att-task="${esc(t.id)}" title="删除附件">✕</button></span></div>`;
     }).join('');
   }
 
@@ -6383,9 +6383,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const allAtts = [];
     for (const tid of ui.pfOrder) {
       const tk = (ui.snap.tasks || []).find(x => x.id === tid);
-      (tk?.attachments || []).forEach(a => allAtts.push(a));
+      (tk?.attachments || []).forEach(a => allAtts.push({ att: a, taskId: tid }));
     }
-    $('#pfAttachList').innerHTML = allAtts.map(a => `<span class="att-pill">📎 ${esc(a.name)}</span>`).join('');
+    $('#pfAttachList').innerHTML = allAtts.map(({ att: a, taskId }) => {
+      const isImg = isImageAttachment(a);
+      const nameHtml = isImg
+        ? `<button type="button" class="att-pill-name" data-preview-att="${esc(a.id)}" data-preview-task="${esc(taskId)}" data-preview-path="${esc(a.storedPath || '')}" title="${esc(a.name)}（点击预览）">📎 ${esc(a.name)}</button>`
+        : `<button type="button" class="att-pill-name" data-open-local-file="${esc(a.storedPath || '')}" title="${esc(a.name)}（点击打开）">📎 ${esc(a.name)}</button>`;
+      return `<span class="att-pill">${nameHtml}<button type="button" class="att-pill-rm" data-rm-att="${esc(a.id)}" data-rm-att-task="${esc(taskId)}" title="移除该附件">✕</button></span>`;
+    }).join('');
   }
 
   function syncPfDefaultRepoBtn() {
@@ -8593,6 +8599,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.composerStaged[ui.selectedId].splice(idx, 1);
         updateStagedStripInPlace(ui.selectedId, 'composer');
       }
+      return;
+    }
+    const rmAtt = e.target.closest('[data-rm-att]');
+    if (rmAtt) {
+      e.stopPropagation();
+      const attId = rmAtt.dataset.rmAtt || '';
+      const tid = rmAtt.dataset.rmAttTask || ui.selectedId;
+      if (!attId || !tid) return;
+      await runGuardedAction(`rmAtt:${tid}:${attId}`, rmAtt, async () => {
+        try {
+          const res = await callBackend('removeAttachment', { taskId: tid, attachmentId: attId });
+          if (res?.snapshot) setSnapshot(res.snapshot);
+          if ($('#dispatchModal')?.classList.contains('open')) renderDispatchModal();
+          toast(`已移除附件：${res?.removed?.name || '文件'}`);
+        } catch (err) {
+          toast('移除附件失败：' + (err?.message || err));
+        }
+      });
       return;
     }
     const lbImg = e.target.closest('[data-lb-src]');

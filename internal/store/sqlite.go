@@ -1027,6 +1027,29 @@ FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC
 	return out, rows.Err()
 }
 
+// DeleteAttachment removes an attachment record from SQLite and returns the removed metadata.
+func (s *Store) DeleteAttachment(ctx context.Context, taskID, attachmentID string) (domain.Attachment, bool, error) {
+	var a domain.Attachment
+	var deliv int
+	var ts string
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, created_at
+FROM task_attachments WHERE task_id = ? AND id = ?
+`, taskID, attachmentID).Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &ts)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.Attachment{}, false, nil
+		}
+		return domain.Attachment{}, false, err
+	}
+	a.Delivered = deliv != 0
+	a.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM task_attachments WHERE task_id = ? AND id = ?`, taskID, attachmentID); err != nil {
+		return domain.Attachment{}, false, err
+	}
+	return a, true, nil
+}
+
 // HasWritebackKey checks idempotency ledger before executing a writeback (§4.7 / F4).
 func (s *Store) HasWritebackKey(ctx context.Context, key string) (bool, error) {
 	if key == "" {

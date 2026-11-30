@@ -3863,6 +3863,16 @@ func (s *Scheduler) AttachBytes(ctx context.Context, taskID string, inp domain.A
 	return att, nil
 }
 
+// RemoveAttachment removes a staged or attached file from a task and deletes its isolated copy on disk.
+func (s *Scheduler) RemoveAttachment(ctx context.Context, taskID, attachmentID string) (domain.Attachment, error) {
+	att, err := s.workspace.RemoveAttachment(ctx, taskID, attachmentID)
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	s.emit("state:changed", nil)
+	return att, nil
+}
+
 // SendSteerWithAttachments bundles live user text + pasted screenshots/files into a single atomic supplement turn for the running agent.
 func (s *Scheduler) SendSteerWithAttachments(ctx context.Context, taskID, text string, inputs []domain.AttachmentInput) ([]domain.Attachment, error) {
 	t, err := s.store.GetTask(ctx, taskID)

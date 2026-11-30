@@ -317,6 +317,32 @@ func (w *WorkspaceManager) AddAttachment(ctx context.Context, taskID, srcPath st
 	return att, nil
 }
 
+// RemoveAttachment deletes a task attachment record from SQLite and removes its read-only copy from the task's isolated directory.
+func (w *WorkspaceManager) RemoveAttachment(ctx context.Context, taskID, attachmentID string) (domain.Attachment, error) {
+	taskID = strings.TrimSpace(taskID)
+	attachmentID = strings.TrimSpace(attachmentID)
+	if taskID == "" || attachmentID == "" {
+		return domain.Attachment{}, errors.New("缺少任务或附件 ID")
+	}
+	att, found, err := w.store.DeleteAttachment(ctx, taskID, attachmentID)
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	if !found {
+		return domain.Attachment{}, errors.New("附件不存在或已移除")
+	}
+	if att.StoredPath != "" {
+		attachDir := filepath.Clean(w.AttachDir(taskID))
+		cleanTarget := filepath.Clean(att.StoredPath)
+		if rel, rErr := filepath.Rel(attachDir, cleanTarget); rErr == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			// Attachments are marked 0o444 read-only; restore write permission first so Windows os.Remove always succeeds.
+			_ = os.Chmod(cleanTarget, 0o644)
+			_ = os.Remove(cleanTarget)
+		}
+	}
+	return att, nil
+}
+
 // AddTextAttachment creates a read-only text/link attachment inside the task's isolated attachment directory (§4.6).
 func (w *WorkspaceManager) AddTextAttachment(ctx context.Context, taskID, name, content string) (domain.Attachment, error) {
 	if int64(len(content)) > MaxAttachmentBytes {

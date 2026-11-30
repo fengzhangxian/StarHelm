@@ -723,6 +723,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"attachment": att, "snapshot": snap}, nil
 
+	case "removeAttachment":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			AttachmentID string `json:"attachmentId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		att, err := s.sched.RemoveAttachment(ctx, p.TaskID, p.AttachmentID)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"removed": att, "snapshot": snap}, nil
+
 	case "readAttachmentPreview":
 		var p struct {
 			TaskID       string `json:"taskId"`
