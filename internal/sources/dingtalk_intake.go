@@ -318,10 +318,10 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 
 	msgID := pickFirstFromScopes(scopes, "messageId", "openMessageId", "msgId", "message_id", "open_message_id")
 	cid := pickFirstFromScopes(scopes, "openConversationId", "conversationId", "open_conversation_id", "conversation_id", "chatId", "chat_id")
-	convName := pickFirstFromScopes([]map[string]any{conv, ev, payload, data, body}, "name", "conversationTitle", "conversation_title", "groupName", "group_name", "title")
+	convName := pickFirstFromScopes([]map[string]any{conv, ev, payload, data, body}, "name", "conversationTitle", "conversation_title", "conversationName", "conversation_name", "groupName", "group_name", "chatName", "chat_name", "title")
 	sender := pickFirstFromScopes(scopes, "senderNick", "sender_nick", "senderName", "sender_name", "sender")
 	senderID := pickFirstFromScopes(scopes, "senderOpenDingTalkId", "sender_open_dingtalk_id", "openDingTalkId", "open_dingtalk_id", "senderId", "sender_id", "senderStaffId")
-	created := pickFirstFromScopes(scopes, "createTime", "createdAt", "time", "timestamp")
+	created := pickFirstFromScopes(scopes, "createTime", "create_time", "createdAt", "created_at", "sendTime", "send_time", "time", "timestamp")
 
 	isBot := strings.HasPrefix(cid, "cidDIkIon")
 	for _, d := range scopes {
@@ -500,7 +500,7 @@ func ShouldAcceptDingTalkEvent(kind string, meta DingTalkEventMeta, cfg domain.A
 			watchGroupSet[s] = true
 		}
 	}
-	inActiveTodo := activeCIDs[meta.CID] || watchGroupSet[meta.ConvName]
+	inActiveTodo := activeCIDs[meta.CID] || (strings.TrimSpace(meta.ConvName) != "" && activeCIDs["name:"+strings.TrimSpace(meta.ConvName)]) || watchGroupSet[meta.ConvName]
 
 	// Self-replies in active todos are allowed 24/7 when enabled so user's late/weekend replies still log progress/closure.
 	if kind == "self-reply" || ((kind == "direct" || kind == "group") && meta.IsSelf) {
@@ -577,8 +577,136 @@ func FetchDingTalkAtMeRecent(ctx context.Context, cfg domain.AppSettings, days i
 	return res, nil
 }
 
+// DingTalkConversationSummary represents a conversation returned by `dws chat +recent-conversations`.
+type DingTalkConversationSummary struct {
+	CID               string
+	Name              string
+	Type              string // "direct" | "group"
+	LatestMessageTime string
+}
+
+// ParseDingTalkTime parses common DingTalk CLI timestamps (local YYYY-MM-DD HH:mm:ss, RFC3339, Unix ms/s).
+func ParseDingTalkTime(ts string) (time.Time, bool) {
+	ts = strings.TrimSpace(ts)
+	if ts == "" {
+		return time.Time{}, false
+	}
+	if n, err := strconv.ParseInt(ts, 10, 64); err == nil && n > 0 {
+		if n > 1e12 {
+			return time.UnixMilli(n).Local(), true
+		}
+		if n > 1e9 {
+			return time.Unix(n, 0).Local(), true
+		}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05+08:00",
+		"2006-01-02 15:04",
+	} {
+		if strings.Contains(layout, "Z07") || strings.Contains(layout, "+08") {
+			if parsed, err := time.Parse(layout, ts); err == nil {
+				return parsed.Local(), true
+			}
+		} else {
+			if parsed, err := time.ParseInLocation(layout, ts, time.Local); err == nil {
+				return parsed, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// ParseDingTalkRecentConversations decodes the JSON output of `dws chat +recent-conversations -f json`.
+func ParseDingTalkRecentConversations(raw []byte) []DingTalkConversationSummary {
+	blob := extractJSONBlob(raw)
+	if len(blob) == 0 {
+		return nil
+	}
+	var objs []map[string]any
+	var root map[string]any
+	if json.Unmarshal(blob, &root) == nil && root != nil {
+		// Check nested envelopes first (real `dws chat +recent-conversations` returns `{"ok":true,"data":{"conversations":[...]}}`)
+		containers := []map[string]any{root}
+		if d := asMap(root["data"]); d != nil {
+			containers = append([]map[string]any{d}, containers...)
+		}
+		if r := asMap(root["result"]); r != nil {
+			containers = append([]map[string]any{r}, containers...)
+		}
+		for _, c := range containers {
+			for _, k := range []string{"conversations", "items", "list"} {
+				if arr, ok := c[k].([]any); ok {
+					for _, e := range arr {
+						if m, ok := e.(map[string]any); ok {
+							objs = append(objs, m)
+						}
+					}
+					break
+				}
+			}
+			if len(objs) > 0 {
+				break
+			}
+		}
+	}
+	if len(objs) == 0 {
+		objs = decodeJSONObjects(string(blob), "conversations", "items", "result", "data")
+	}
+	res := make([]DingTalkConversationSummary, 0, len(objs))
+	seen := map[string]bool{}
+	for _, o := range objs {
+		cid := strings.TrimSpace(strAny(o["conversationId"], o["openConversationId"], o["conversation_id"], o["id"]))
+		if cid == "" || seen[cid] {
+			continue
+		}
+		seen[cid] = true
+		convType := strings.ToLower(strings.TrimSpace(strAny(o["type"], o["conversationType"], o["chatType"])))
+		if convType == "single" || convType == "private" || convType == "dm" || convType == "1on1" {
+			convType = "direct"
+		}
+		res = append(res, DingTalkConversationSummary{
+			CID:               cid,
+			Name:              strings.TrimSpace(strAny(o["name"], o["title"], o["conversationTitle"])),
+			Type:              convType,
+			LatestMessageTime: strings.TrimSpace(strAny(o["latestMessageTime"], o["latest_message_time"], o["lastMessageTime"])),
+		})
+	}
+	return res
+}
+
+// FetchDingTalkRecentConversations lists direct & group conversations that received messages since `since`
+// via `dws chat +recent-conversations --start ... -f json`.
+func FetchDingTalkRecentConversations(ctx context.Context, cfg domain.AppSettings, since time.Time) ([]DingTalkConversationSummary, error) {
+	bin := FindDWSBinary(cfg.DWSPath)
+	if bin == "" {
+		return nil, errors.New("未检测到本机 dws CLI")
+	}
+	if since.IsZero() {
+		since = time.Now().Add(-4 * time.Hour)
+	}
+	startStr := since.Local().Truncate(time.Second).Format("2006-01-02 15:04:05")
+	cCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cCtx, bin, "chat", "+recent-conversations",
+		"--start", startStr,
+		"--limit", "100",
+		"--page-limit", "3",
+		"--total-timeout", "20",
+		"-f", "json",
+	)
+	sysutil.ConfigureCmdLifecycle(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil && len(out) == 0 {
+		return nil, fmt.Errorf("dws chat +recent-conversations 失败: %w", err)
+	}
+	return ParseDingTalkRecentConversations(out), nil
+}
+
 // FetchDingTalkContextMessages fetches the latest messages in a conversation via `dws chat +chat-messages`
-// so the StarHelm AI agent can judge intent with real surrounding context.
+// so the StarHelm AI agent can judge intent with real surrounding context (works for both group & direct CIDs).
 func FetchDingTalkContextMessages(ctx context.Context, cfg domain.AppSettings, cid, convName string, limit int) []DingTalkEventMeta {
 	bin := FindDWSBinary(cfg.DWSPath)
 	if bin == "" || (strings.TrimSpace(cid) == "" && strings.TrimSpace(convName) == "") {
@@ -589,7 +717,7 @@ func FetchDingTalkContextMessages(ctx context.Context, cfg domain.AppSettings, c
 	}
 	args := []string{"chat", "+chat-messages", "--limit", strconv.Itoa(limit), "-f", "json"}
 	if strings.TrimSpace(cid) != "" {
-		args = append(args, "--group", strings.TrimSpace(cid))
+		args = append(args, "--open-conversation-id", strings.TrimSpace(cid))
 	} else {
 		args = append(args, "--group", strings.TrimSpace(convName))
 	}

@@ -701,8 +701,9 @@ type AttachmentInput struct {
 
 // IncomingTasksPayload notifies the UI of newly arrived tasks after startup sync.
 type IncomingTasksPayload struct {
-	Tasks      []Task `json:"tasks"`
-	TimeoutSec int    `json:"timeoutSec"`
+	Tasks       []Task `json:"tasks"`
+	TimeoutSec  int    `json:"timeoutSec"`
+	SoundPlayed bool   `json:"soundPlayed,omitempty"`
 }
 
 // CommentUpdatedPayload notifies the UI when remote comments on a task are added, edited, or deleted.

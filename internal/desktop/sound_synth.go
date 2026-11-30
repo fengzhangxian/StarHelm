@@ -57,12 +57,12 @@ func buildPresetWAV(preset string, volume int) []byte {
 	var totalSec float64
 	switch preset {
 	case "duang":
-		// Elastic spring-boing impact ("Duang~"): punchy upward pitch scoop + resonant wobbly decay + crisp ping
-		totalSec = 0.62
+		// Crisp, musical elastic impact ("Duang~"): warm marimba 4th-scoop body (G3->C4) + glassy C5 resonant bloom + airy G5 harmonic fifth (zero clipping, pleasant for daily use)
+		totalSec = 0.46
 		notes = []synthNote{
-			{startSec: 0.00, durSec: 0.11, freqStart: 145, freqEnd: 345, gain: 0.56, harmonic: 0.28, decayRate: 2.2},
-			{startSec: 0.06, durSec: 0.54, freqStart: 272, freqEnd: 215, gain: 0.54, harmonic: 0.30, vibratoHz: 15.5, vibratoAmt: 0.085, decayRate: 3.1},
-			{startSec: 0.04, durSec: 0.20, freqStart: 660, freqEnd: 988, gain: 0.22, harmonic: 0.14, decayRate: 5.2},
+			{startSec: 0.000, durSec: 0.11, freqStart: 196.00, freqEnd: 261.63, gain: 0.38, harmonic: 0.14, decayRate: 5.8},
+			{startSec: 0.028, durSec: 0.42, freqStart: 523.25, freqEnd: 518.00, gain: 0.34, harmonic: 0.16, vibratoHz: 9.5, vibratoAmt: 0.014, decayRate: 5.2},
+			{startSec: 0.055, durSec: 0.34, freqStart: 783.99, freqEnd: 783.99, gain: 0.20, harmonic: 0.08, decayRate: 6.4},
 		}
 	case "pop":
 		totalSec = 0.34
@@ -163,8 +163,13 @@ func buildPresetWAV(preset string, volume int) []byte {
 	binary.LittleEndian.PutUint32(wav[40:44], uint32(dataSize))
 
 	for i, v := range mix {
-		if v > 0.95 || v < -0.95 {
-			v = math.Tanh(v)
+		if av := math.Abs(v); av > 0.85 {
+			lim := 0.85 + 0.15*math.Tanh((av-0.85)/0.15)
+			if v < 0 {
+				v = -lim
+			} else {
+				v = lim
+			}
 		}
 		s16 := int16(math.Round(v * 30000.0))
 		binary.LittleEndian.PutUint16(wav[44+i*2:44+i*2+2], uint16(s16))

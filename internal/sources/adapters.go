@@ -576,6 +576,22 @@ func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettin
 		return task, errors.New("未配置滴答清单 MCP 端点")
 	}
 	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	// Resolve matching Dida365 projectId by list name (e.g. "问题排查", "任务", "需求分析") when SourceProjectID wasn't provided.
+	if strings.TrimSpace(task.SourceProjectID) == "" && strings.TrimSpace(task.SourceProject) != "" {
+		wantProj := strings.TrimSpace(task.SourceProject)
+		if !strings.EqualFold(wantProj, "inbox") && wantProj != "收集箱" {
+			if rawProj, pErr := client.CallTool(ctx, "list_projects", map[string]any{}); pErr == nil {
+				for _, m := range decodeJSONObjects(rawProj, "projects", "data", "items") {
+					pid := strAny(m["id"])
+					pname := strings.TrimSpace(strAny(m["name"]))
+					if pid != "" && strings.EqualFold(pname, wantProj) {
+						task.SourceProjectID = pid
+						break
+					}
+				}
+			}
+		}
+	}
 	inp := map[string]any{
 		"title":    task.Title,
 		"priority": task.Priority,
@@ -586,8 +602,14 @@ func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettin
 	if strings.TrimSpace(task.SourceProjectID) != "" {
 		inp["projectId"] = task.SourceProjectID
 	}
+	if len(task.Tags) > 0 {
+		inp["tags"] = task.Tags
+	}
 	if iso := toDidaISO(task.DueAt); iso != "" {
 		inp["dueDate"] = iso
+	}
+	if sIso := toDidaISO(task.StartAt); sIso != "" {
+		inp["startDate"] = sIso
 	}
 	raw, err := client.CallTool(ctx, "create_task", map[string]any{
 		"task":            inp,
@@ -2263,6 +2285,17 @@ func toDidaISO(due string) string {
 	s := strings.TrimSpace(due)
 	if s == "" {
 		return ""
+	}
+	now := time.Now().Local()
+	switch strings.ToLower(s) {
+	case "今日", "今天", "today":
+		return time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 0, 0, time.Local).Format("2006-01-02T15:04:05-0700")
+	case "明日", "明天", "tomorrow":
+		tm := now.AddDate(0, 0, 1)
+		return time.Date(tm.Year(), tm.Month(), tm.Day(), 23, 59, 0, 0, time.Local).Format("2006-01-02T15:04:05-0700")
+	case "后天":
+		tm := now.AddDate(0, 0, 2)
+		return time.Date(tm.Year(), tm.Month(), tm.Day(), 23, 59, 0, 0, time.Local).Format("2006-01-02T15:04:05-0700")
 	}
 	if t, ok := parseSourceTime(s); ok {
 		return t.Local().Format("2006-01-02T15:04:05-0700")

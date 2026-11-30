@@ -350,10 +350,11 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	if wasInit && len(newlyAdded) > 0 {
-		s.playSoundForEvent(ctx, "incoming")
+		played := s.playSoundForEvent(ctx, "incoming")
 		s.emit("tasks:incoming", domain.IncomingTasksPayload{
-			Tasks:      newlyAdded,
-			TimeoutSec: cfg.IncomingToastSec,
+			Tasks:       newlyAdded,
+			TimeoutSec:  cfg.IncomingToastSec,
+			SoundPlayed: played,
 		})
 	}
 	if ctx.Err() == nil {
@@ -395,10 +396,11 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	if wasInit && len(newlyAdded) > 0 {
-		s.playSoundForEvent(ctx, "incoming")
+		played := s.playSoundForEvent(ctx, "incoming")
 		s.emit("tasks:incoming", domain.IncomingTasksPayload{
-			Tasks:      newlyAdded,
-			TimeoutSec: cfg.IncomingToastSec,
+			Tasks:       newlyAdded,
+			TimeoutSec:  cfg.IncomingToastSec,
+			SoundPlayed: played,
 		})
 	}
 	if adapterID == "yunxiao" && ctx.Err() == nil {
@@ -418,7 +420,7 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 	defer s.yxCommentSyncInFlight.Store(false)
 
 	cfg, err := s.store.LoadSettings(ctx)
-	if err != nil {
+	if err != nil || strings.TrimSpace(cfg.YunxiaoToken) == "" {
 		return
 	}
 	tasks, err := s.store.ListTasksLight(ctx)
@@ -540,7 +542,8 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 					notifTitle = "星舵 · 云效评论已更新"
 				}
 				body := fmt.Sprintf("%s 在「%s」%s：%s", author, t.Title, verb, snippet)
-				s.notifyWithSound(ctx, notifTitle, body, "incoming")
+				// Use gentle comment chime instead of incoming "duang" so colleague comments never trigger phantom new-task duang!
+				s.notifyWithSound(ctx, notifTitle, body, "comment")
 			}
 		}(task)
 	}
@@ -2084,6 +2087,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 	lastCadenceCheck := time.Now()
 	lastRetCheck := time.Now()
 	lastAutoArchiveCheck := time.Now()
+	prevWall := time.Now().Round(0)
 	didaSec := 60
 	yxSec := 300
 	dtFallbackMin := 15
@@ -2105,11 +2109,46 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 	}
 	reloadCadence()
 
+	// Startup catch-up: run an initial DingTalk fallback check 12s after launch instead of waiting a full 15m interval.
+	if (dtMode == "" || dtMode == "native_dws") && dtFallbackMin > 0 {
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(12 * time.Second):
+				if !s.dwsInstalling.Load() {
+					_, _ = s.dtWorker.RunFallbackPoll(ctx, false)
+				}
+			}
+		}()
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
+			// Detect OS sleep/hibernate wake via wall-clock jump (>90s between 5s ticks):
+			// force-reconnect stale dws real-time streams and trigger a catch-up fallback poll.
+			nowWall := now.Round(0)
+			if nowWall.Sub(prevWall) > 90*time.Second {
+				if (dtMode == "" || dtMode == "native_dws") && !s.dwsInstalling.Load() {
+					lastDtFallback = now
+					go func() {
+						s.dtWorker.RestartStreams(ctx)
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(8 * time.Second):
+							if dtFallbackMin > 0 {
+								_, _ = s.dtWorker.RunFallbackPoll(ctx, false)
+							}
+						}
+					}()
+				}
+			}
+			prevWall = nowWall
+
 			if s.activeCount.Load() > 0 {
 				s.watchdogTick(ctx, now)
 			}
@@ -2118,7 +2157,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 				lastCadenceCheck = now
 				reloadCadence()
 			}
-			if now.Sub(lastRetCheck) >= 60*time.Second {
+			if now.Sub(lastRetCheck) >= 30*time.Minute {
 				lastRetCheck = now
 				s.retentionDue.Store(int32(s.workspace.CountExpiredWorkspaces(ctx, retentionDays)))
 				// Prune stale abortedRuns entries even when activeCount == 0 so long idle sessions stay bounded.
@@ -4651,7 +4690,7 @@ func soundPresetForEvent(cfg domain.AppSettings, eventKind string) string {
 	}
 	switch eventKind {
 	case "incoming":
-		return pick(cfg.SoundIncoming, "pop")
+		return pick(cfg.SoundIncoming, "duang")
 	case "completed":
 		return pick(cfg.SoundCompleted, "success")
 	case "attention":
@@ -4661,26 +4700,32 @@ func soundPresetForEvent(cfg domain.AppSettings, eventKind string) string {
 	}
 }
 
-func (s *Scheduler) playSoundForEvent(ctx context.Context, eventKind string) {
+func (s *Scheduler) playSoundForEvent(ctx context.Context, eventKind string) bool {
 	if s.notifier == nil {
-		return
+		return false
 	}
 	if eventKind == "incoming" {
-		if vis, ok := s.notifier.(interface{ IsWindowVisible() bool }); ok && vis.IsWindowVisible() {
-			// When the window is visible, the frontend triggers the synchronized impact "duang"
-			// sound at the exact landing moment of the parabolic fly-in animation (avoiding double sound).
-			return
+		// Only defer incoming "duang" to WebView2 when the window is BOTH visible and actively focused
+		// (so minimized, occluded, locked-screen, or tray-hidden windows play immediately and never go silent or delayed!).
+		if fg, ok := s.notifier.(interface{ IsWindowActiveForeground() bool }); ok && fg.IsWindowActiveForeground() {
+			return false
+		}
+		if _, hasFG := s.notifier.(interface{ IsWindowActiveForeground() bool }); !hasFG {
+			if vis, ok := s.notifier.(interface{ IsWindowVisible() bool }); ok && vis.IsWindowVisible() {
+				return false
+			}
 		}
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
 	if !cfg.SoundEnabled || cfg.SoundVolume <= 0 || IsInDND(cfg, time.Now()) {
-		return
+		return false
 	}
 	preset := strings.ToLower(strings.TrimSpace(soundPresetForEvent(cfg, eventKind)))
 	if preset == "" || preset == "none" {
-		return
+		return false
 	}
 	s.notifier.PlaySound(preset, cfg.SoundVolume)
+	return true
 }
 
 func (s *Scheduler) notifyWithSound(ctx context.Context, title, body, eventKind string) {

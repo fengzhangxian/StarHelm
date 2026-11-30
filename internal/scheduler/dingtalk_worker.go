@@ -56,6 +56,7 @@ type dingTalkWorker struct {
 	batchTimer     *time.Timer
 	batchFireAt    time.Time
 	triageMu       sync.Mutex // serialize agent triage calls so we don't spawn overlapping LLM CLIs
+	fallbackMu     sync.Mutex // serialize fallback poll runs across startup/periodic/wake/manual triggers
 }
 
 func newDingTalkWorker(s *Scheduler) *dingTalkWorker {
@@ -303,6 +304,18 @@ func (w *dingTalkWorker) Stop() {
 	}
 }
 
+// RestartStreams forces a clean reconnect of all dws real-time listeners (used after OS sleep/wake).
+func (w *dingTalkWorker) RestartStreams(parentCtx context.Context) {
+	cfg, err := w.sched.store.LoadSettings(parentCtx)
+	if err != nil {
+		return
+	}
+	w.mu.Lock()
+	w.runSig = ""
+	w.mu.Unlock()
+	w.Reconcile(parentCtx, cfg)
+}
+
 func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []string) {
 	backoff := 5 * time.Second
 	for ctx.Err() == nil {
@@ -324,8 +337,13 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 		cmdCtx, cmdCancel := context.WithCancel(ctx)
 		cmd := exec.CommandContext(cmdCtx, bin, args...)
 		sysutil.ConfigureCmdLifecycle(cmd)
+		// Keep stdin pipe open while the stream runs (matching dws-webhook-bridge.py) so dws never sees premature EOF.
+		stdinPipe, _ := cmd.StdinPipe()
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
+			if stdinPipe != nil {
+				_ = stdinPipe.Close()
+			}
 			cmdCancel()
 			select {
 			case <-ctx.Done():
@@ -334,7 +352,11 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 				continue
 			}
 		}
+		stderrPipe, _ := cmd.StderrPipe()
 		if err := cmd.Start(); err != nil {
+			if stdinPipe != nil {
+				_ = stdinPipe.Close()
+			}
 			cmdCancel()
 			w.mu.Lock()
 			w.lastError = fmt.Sprintf("启动 dws %s 监听失败: %v", kind, err)
@@ -345,6 +367,40 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 			case <-time.After(backoff):
 				continue
 			}
+		}
+		// Bind dws.exe (and its descendant `dws.exe event _bus`) to a Windows Job Object with KILL_ON_JOB_CLOSE
+		// so no zombie listeners ever leak if StarHelm crashes or is force-stopped.
+		_ = sysutil.AttachKillOnExit(cmd)
+
+		var stderrMu sync.Mutex
+		var lastStderrLine string
+		stderrDone := make(chan struct{})
+		if stderrPipe != nil {
+			go func() {
+				defer close(stderrDone)
+				sc := bufio.NewScanner(stderrPipe)
+				sc.Buffer(make([]byte, 0, 8*1024), 64*1024)
+				for sc.Scan() {
+					line := strings.TrimSpace(sc.Text())
+					if line == "" {
+						continue
+					}
+					low := strings.ToLower(line)
+					if strings.Contains(low, "ready") || strings.Contains(low, "subscribed") || strings.Contains(low, "listening") {
+						w.mu.Lock()
+						if strings.Contains(w.lastError, kind) {
+							w.lastError = ""
+						}
+						w.mu.Unlock()
+						continue
+					}
+					stderrMu.Lock()
+					lastStderrLine = line
+					stderrMu.Unlock()
+				}
+			}()
+		} else {
+			close(stderrDone)
 		}
 
 		// Bounded NDJSON reader: skip oversized (>1MB) lines cleanly instead of aborting with bufio.ErrTooLong pipe deadlock.
@@ -385,10 +441,26 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 				break
 			}
 		}
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
 		cmdCancel()
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		<-stderrDone
 		if ctx.Err() != nil {
 			return
+		}
+		stderrMu.Lock()
+		errHint := lastStderrLine
+		stderrMu.Unlock()
+		if errHint != "" && time.Since(started) < time.Minute {
+			w.mu.Lock()
+			w.lastError = fmt.Sprintf("dws %s 监听中断: %s", kind, errHint)
+			w.mu.Unlock()
+		} else if waitErr != nil && time.Since(started) < 20*time.Second {
+			w.mu.Lock()
+			w.lastError = fmt.Sprintf("dws %s 监听异常退出: %v", kind, waitErr)
+			w.mu.Unlock()
 		}
 		if time.Since(started) > time.Minute {
 			backoff = 5 * time.Second
@@ -461,6 +533,18 @@ func (w *dingTalkWorker) isRecentInbound(cid string) bool {
 	return ok
 }
 
+func normalizeDingTalkChannelName(ch string) string {
+	s := strings.TrimSpace(ch)
+	for _, p := range []string{"钉钉 · ", "钉钉·", "钉钉 - ", "钉钉-"} {
+		s = strings.TrimPrefix(s, p)
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || s == "单聊" || s == "钉钉" || s == "群聊" {
+		return ""
+	}
+	return s
+}
+
 func (w *dingTalkWorker) activeConversationCIDs(ctx context.Context) map[string]bool {
 	out := map[string]bool{}
 	tasks, err := w.sched.store.ListTasksLight(ctx)
@@ -477,12 +561,15 @@ func (w *dingTalkWorker) activeConversationCIDs(ctx context.Context) map[string]
 		if cid := extractDingTalkCIDFromTask(t); cid != "" {
 			out[cid] = true
 		}
+		if name := normalizeDingTalkChannelName(t.SourceChannel); name != "" {
+			out["name:"+name] = true
+		}
 	}
 	return out
 }
 
 func extractDingTalkCIDFromTask(t domain.Task) string {
-	for _, s := range []string{t.ExternalID, t.Description} {
+	for _, s := range []string{t.DingTalkAnchor, t.ExternalID, t.Description} {
 		idx := strings.Index(s, "dingtalk:")
 		if idx < 0 {
 			continue
@@ -596,15 +683,56 @@ func (w *dingTalkWorker) flushPending(ctx context.Context) {
 	}
 }
 
-// RunFallbackPoll checks recent @me messages (and optionally watch groups) to catch anything missed during sleep/disconnect.
+const dtFallbackCursorKVKey = "dingtalk_fallback_cursor"
+
+func (w *dingTalkWorker) computeFallbackSince(ctx context.Context, now time.Time, manual bool) time.Time {
+	if manual {
+		return now.Add(-24 * time.Hour)
+	}
+	raw, _ := w.sched.store.GetKV(ctx, dtFallbackCursorKVKey)
+	if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw)); err == nil && !parsed.IsZero() {
+		since := parsed.Add(-5 * time.Minute) // 5m overlap prevents boundary misses
+		if minAllowed := now.Add(-24 * time.Hour); since.Before(minAllowed) {
+			since = minAllowed
+		}
+		if since.After(now) {
+			since = now.Add(-15 * time.Minute)
+		}
+		return since
+	}
+	// First run without persisted cursor: look back 4 hours so today's missed messages are caught
+	// without dredging up yesterday's resolved conversations.
+	return now.Add(-4 * time.Hour)
+}
+
+func isMessageAtOrAfter(ts string, since time.Time) bool {
+	if since.IsZero() {
+		return true
+	}
+	parsed, ok := sources.ParseDingTalkTime(ts)
+	if !ok {
+		return true
+	}
+	return !parsed.Before(since)
+}
+
+// RunFallbackPoll checks recent @me messages, recent private DMs, configured watch groups, and active todo groups
+// to catch anything missed during startup, OS sleep/wake, or WebSocket disconnect.
 func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int, error) {
+	w.fallbackMu.Lock()
+	defer w.fallbackMu.Unlock()
+
 	cfg, _ := w.sched.store.LoadSettings(ctx)
-	if !manual && !sources.IsDingTalkActiveTime(cfg, time.Now()) && !cfg.DingTalkAtMeAlways {
+	now := time.Now()
+	inActive := sources.IsDingTalkActiveTime(cfg, now)
+	if !manual && !inActive && !cfg.DingTalkAtMeAlways {
 		return 0, nil
 	}
+	since := w.computeFallbackSince(ctx, now, manual)
+
 	msgs, err := sources.FetchDingTalkAtMeRecent(ctx, cfg, 1)
 	w.mu.Lock()
-	w.lastSyncAt = time.Now().Local().Format("15:04:05")
+	w.lastSyncAt = now.Local().Format("15:04:05")
 	if err != nil {
 		w.lastError = err.Error()
 		w.mu.Unlock()
@@ -613,16 +741,51 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 	w.lastError = ""
 	w.mu.Unlock()
 
-	activeCIDs := w.activeConversationCIDs(ctx)
+	// Build a single in-memory snapshot of DingTalk tasks for this poll pass to eliminate O(M*N) SQLite scans.
+	allTasks, _ := w.sched.store.ListTasksLight(ctx)
+	activeCIDs := map[string]bool{}
+	var dtTasks []domain.Task
+	for _, t := range allTasks {
+		if t.Source != domain.SourceDingTalkDida {
+			continue
+		}
+		dtTasks = append(dtTasks, t)
+		if t.Status == domain.StatusDone || t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
+			continue
+		}
+		if cid := extractDingTalkCIDFromTask(t); cid != "" {
+			activeCIDs[cid] = true
+		}
+		if name := normalizeDingTalkChannelName(t.SourceChannel); name != "" {
+			activeCIDs["name:"+name] = true
+		}
+	}
+	isAlreadyInSnapshot := func(msgID string) bool {
+		if msgID == "" {
+			return false
+		}
+		for _, t := range dtTasks {
+			if strings.Contains(t.DingTalkAnchor, msgID) || strings.Contains(t.ExternalID, msgID) || strings.Contains(t.Description, msgID) {
+				return true
+			}
+		}
+		return false
+	}
+
 	created := 0
+
+	// Channel 2A: @me messages since watermark
 	for _, m := range msgs {
-		if m.MsgID != "" && w.alreadyProcessed(ctx, m.CID, m.MsgID) {
+		if !isMessageAtOrAfter(m.CreatedAt, since) {
 			continue
 		}
 		if !manual {
-			if _, ok := sources.ShouldAcceptDingTalkEvent("at-me", m, cfg, activeCIDs, false, time.Now()); !ok {
+			if _, ok := sources.ShouldAcceptDingTalkEvent("at-me", m, cfg, activeCIDs, false, now); !ok {
 				continue
 			}
+		}
+		if m.MsgID != "" && isAlreadyInSnapshot(m.MsgID) {
+			continue
 		}
 		if w.dedupMark(m.MsgID, "at-me") {
 			continue
@@ -632,49 +795,128 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 		}
 	}
 
-	// Also check configured watch groups when in active time or manual trigger
-	if (manual || sources.IsDingTalkActiveTime(cfg, time.Now())) && cfg.DingTalkWatchGroup {
-		for _, gName := range cfg.DingTalkWatchGroups {
-			gName = strings.TrimSpace(gName)
-			if gName == "" {
+	// Fetch recently active conversations (direct + group) once for Channels 2B & 2C
+	var recentConvs []sources.DingTalkConversationSummary
+	if (manual || inActive) && (cfg.DingTalkWatchDirect || cfg.DingTalkWatchGroup) {
+		if convs, cErr := sources.FetchDingTalkRecentConversations(ctx, cfg, since); cErr == nil {
+			recentConvs = convs
+		}
+	}
+
+	// Channel 2B: Recent private DMs (matching T3 Code's periodic DM catch-up)
+	if (manual || inActive) && cfg.DingTalkWatchDirect && len(recentConvs) > 0 {
+		checkedDMs := 0
+		for _, conv := range recentConvs {
+			if conv.Type != "direct" || checkedDMs >= 8 {
 				continue
 			}
-			gMsgs := sources.FetchDingTalkContextMessages(ctx, cfg, "", gName, 3)
-			for _, m := range gMsgs {
+			// Fast pre-check ignored bot/assistant DMs (e.g. 云效助手, 日历助手) before fetching messages
+			probeMeta := sources.DingTalkEventMeta{CID: conv.CID, ConvName: conv.Name, Sender: conv.Name, Text: "probe"}
+			if _, ok := sources.ShouldAcceptDingTalkEvent("direct", probeMeta, cfg, activeCIDs, false, now); !ok {
+				continue
+			}
+			checkedDMs++
+			dmMsgs := sources.FetchDingTalkContextMessages(ctx, cfg, conv.CID, conv.Name, 5)
+			for _, m := range dmMsgs {
+				if m.CID == "" {
+					m.CID = conv.CID
+				}
+				if m.ConvName == "" {
+					m.ConvName = conv.Name
+				}
+				if !isMessageAtOrAfter(m.CreatedAt, since) {
+					continue
+				}
 				if m.IsBot || m.IsSelf || m.MsgID == "" {
 					continue
 				}
-				if w.alreadyProcessed(ctx, m.CID, m.MsgID) || w.dedupMark(m.MsgID, "group") {
+				if _, ok := sources.ShouldAcceptDingTalkEvent("direct", m, cfg, activeCIDs, false, now); !ok {
 					continue
 				}
-				// Only inspect messages from last 2 hours in watch groups
-				if !isWithinRecentHours(m.CreatedAt, 2) {
+				if isAlreadyInSnapshot(m.MsgID) || w.dedupMark(m.MsgID, "direct") {
 					continue
+				}
+				if w.processEventWithAgent(ctx, "direct", m) {
+					created++
+				}
+				// Inspect only the newest qualifying trigger per DM (Triage already reads 8 surrounding context messages)
+				break
+			}
+		}
+	}
+
+	// Channel 2C: Configured watch groups + active DingTalk todo groups
+	if (manual || inActive) && cfg.DingTalkWatchGroup {
+		checkedGroupCIDs := map[string]bool{}
+		checkedGroupNames := map[string]bool{}
+		inspectGroup := func(cid, gName string) {
+			gMsgs := sources.FetchDingTalkContextMessages(ctx, cfg, cid, gName, 5)
+			for _, m := range gMsgs {
+				if m.CID == "" {
+					m.CID = cid
 				}
 				if m.ConvName == "" {
 					m.ConvName = gName
 				}
+				if !isMessageAtOrAfter(m.CreatedAt, since) {
+					continue
+				}
+				if m.IsBot || m.IsSelf || m.MsgID == "" {
+					continue
+				}
+				if _, ok := sources.ShouldAcceptDingTalkEvent("group", m, cfg, activeCIDs, false, now); !ok {
+					continue
+				}
+				if isAlreadyInSnapshot(m.MsgID) || w.dedupMark(m.MsgID, "group") {
+					continue
+				}
 				if w.processEventWithAgent(ctx, "group", m) {
 					created++
 				}
+				break
 			}
 		}
+		for _, gName := range cfg.DingTalkWatchGroups {
+			gName = strings.TrimSpace(gName)
+			if gName == "" || checkedGroupNames[gName] {
+				continue
+			}
+			checkedGroupNames[gName] = true
+			inspectGroup("", gName)
+		}
+		checkedActiveGroups := 0
+		for _, conv := range recentConvs {
+			if conv.Type != "group" || checkedActiveGroups >= 6 {
+				continue
+			}
+			if checkedGroupCIDs[conv.CID] || (conv.Name != "" && checkedGroupNames[conv.Name]) {
+				continue
+			}
+			if !activeCIDs[conv.CID] && !(conv.Name != "" && activeCIDs["name:"+conv.Name]) {
+				continue
+			}
+			checkedGroupCIDs[conv.CID] = true
+			if conv.Name != "" {
+				checkedGroupNames[conv.Name] = true
+			}
+			checkedActiveGroups++
+			inspectGroup(conv.CID, conv.Name)
+		}
 	}
-	w.sched.emit("state:changed", nil)
+
+	_ = w.sched.store.SetKV(ctx, dtFallbackCursorKVKey, now.Format(time.RFC3339))
+	if created > 0 || manual {
+		w.sched.emit("state:changed", nil)
+	}
 	return created, nil
 }
 
 func isWithinRecentHours(ts string, hours int) bool {
-	ts = strings.TrimSpace(ts)
-	if ts == "" {
+	parsed, ok := sources.ParseDingTalkTime(ts)
+	if !ok {
 		return true
 	}
-	for _, layout := range []string{"2006-01-02 15:04:05", time.RFC3339, "2006-01-02T15:04:05+08:00"} {
-		if parsed, err := time.ParseInLocation(layout, ts, time.Local); err == nil {
-			return time.Since(parsed) <= time.Duration(hours)*time.Hour
-		}
-	}
-	return true
+	return time.Since(parsed) <= time.Duration(hours)*time.Hour
 }
 
 func (w *dingTalkWorker) alreadyProcessed(ctx context.Context, cid, msgID string) bool {
@@ -690,7 +932,7 @@ func (w *dingTalkWorker) alreadyProcessed(ctx context.Context, cid, msgID string
 		return false
 	}
 	for _, t := range tasks {
-		if t.Source == domain.SourceDingTalkDida && (strings.Contains(t.ExternalID, msgID) || strings.Contains(t.Description, msgID)) {
+		if t.Source == domain.SourceDingTalkDida && (strings.Contains(t.DingTalkAnchor, msgID) || strings.Contains(t.ExternalID, msgID) || strings.Contains(t.Description, msgID)) {
 			return true
 		}
 	}
@@ -769,13 +1011,14 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		}
 		body := sources.FormatDingTalkTaskBody(meta, dec)
 		dueStr := strings.TrimSpace(dec.Due)
-		if dueStr == "" {
-			dueStr = "今日"
+		if dueStr == "" || dueStr == "今日" || dueStr == "今天" {
+			dueStr = time.Now().Local().Format("2006-01-02") + " 23:59"
 		}
 		task := domain.Task{
 			ID:              "dt_" + uuid.NewString()[:8],
 			Source:          domain.SourceDingTalkDida,
 			ExternalID:      extID,
+			DingTalkAnchor:  extID,
 			SourceLabel:     "钉钉 · " + cat,
 			SourceProject:   cat,
 			SourceRequester: sender,
@@ -809,12 +1052,13 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			Time: nowStr, Channel: ch, Sender: sender, Action: "create",
 			Summary: fmt.Sprintf("已建待办「%s」", title), Engine: engine,
 		})
-		w.sched.playSoundForEvent(ctx, "incoming")
+		played := w.sched.playSoundForEvent(ctx, "incoming")
 		w.sched.refreshTrayBadge(ctx)
 		w.sched.emit("state:changed", nil)
 		w.sched.emit("tasks:incoming", domain.IncomingTasksPayload{
-			Tasks:      []domain.Task{task},
-			TimeoutSec: cfg.IncomingToastSec,
+			Tasks:       []domain.Task{task},
+			TimeoutSec:  cfg.IncomingToastSec,
+			SoundPlayed: played,
 		})
 		return true
 

@@ -365,6 +365,11 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			if a.ID() == "dida365" && strings.HasPrefix(ex.ExternalID, "dingtalk:") {
 				continue
 			}
+			// Grace period (2 min) for freshly created StarHelm DingTalk tasks before their first Dida sync round-trip
+			// so cloud indexing lag never flash-archives a brand-new DingTalk task (without blocking filter pruning on synced tasks).
+			if a.ID() == "dida365" && ex.DingTalkAnchor != "" && ex.LastSyncedAt == nil && !ex.CreatedAt.IsZero() && time.Since(ex.CreatedAt) < 2*time.Minute {
+				continue
+			}
 			if !res.Complete {
 				if len(res.FetchedProjects) == 0 {
 					continue

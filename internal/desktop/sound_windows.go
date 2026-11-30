@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -30,7 +31,14 @@ var (
 func startSoundWorker() {
 	soundWorkerOn.Do(func() {
 		go func() {
+			var lastPreset string
+			var lastPlayedAt time.Time
 			for req := range soundQueue {
+				if req.preset == lastPreset && !lastPlayedAt.IsZero() && time.Since(lastPlayedAt) < 220*time.Millisecond {
+					continue
+				}
+				lastPreset = req.preset
+				lastPlayedAt = time.Now()
 				if req.preset == "system" {
 					_, _, _ = procMsgBeep.Call(uintptr(mbIconInfo))
 					continue
@@ -39,8 +47,8 @@ func startSoundWorker() {
 				if len(wav) == 0 {
 					continue
 				}
-				// Stop any currently playing async buffer before releasing previous pinned buffer
-				_, _, _ = procPlaySound.Call(0, 0, 0)
+				// Play synchronously inside the dedicated background audio worker so back-to-back sounds
+				// never cut each other off at 1ms with an audible click, while never blocking the UI thread.
 				if activePinner != nil {
 					activePinner.Unpin()
 				}
@@ -48,7 +56,7 @@ func startSoundWorker() {
 				p.Pin(&wav[0])
 				activePinner = &p
 				activeWAVBuf = wav
-				_, _, _ = procPlaySound.Call(uintptr(unsafe.Pointer(&activeWAVBuf[0])), 0, uintptr(sndMemory|sndAsync|sndNoDefault))
+				_, _, _ = procPlaySound.Call(uintptr(unsafe.Pointer(&activeWAVBuf[0])), 0, uintptr(sndMemory|sndSync|sndNoDefault))
 			}
 		}()
 	})

@@ -1057,3 +1057,28 @@ SELECT COUNT(*) FROM tasks WHERE status = 'done' AND writeback_status IN ('pendi
 `).Scan(&cnt)
 	return cnt > 0, err
 }
+
+// GetKV retrieves a string value by key from kv_settings (returns "", nil if not found).
+func (s *Store) GetKV(ctx context.Context, key string) (string, error) {
+	if strings.TrimSpace(key) == "" {
+		return "", nil
+	}
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+// SetKV upserts a string value by key in kv_settings.
+func (s *Store) SetKV(ctx context.Context, key, val string) error {
+	if strings.TrimSpace(key) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES(?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+`, key, val, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}

@@ -56,6 +56,7 @@ type Controller struct {
 	minimizeToTray atomic.Bool
 	quitting       atomic.Bool
 	winVisible     atomic.Bool
+	winFocused     atomic.Bool
 	lastBadge      atomic.Bool
 	dialogBusy     atomic.Bool
 	pendingShow    atomic.Bool
@@ -71,6 +72,7 @@ type Controller struct {
 	dropMu           sync.Mutex
 	droppedPaths     map[string]time.Time
 	mu               sync.Mutex
+	lastTrayTip      string
 	onBeforeExit     func() bool
 }
 
@@ -81,6 +83,7 @@ func NewController() *Controller {
 		droppedPaths: map[string]time.Time{},
 	}
 	c.winVisible.Store(true)
+	c.winFocused.Store(true)
 	return c
 }
 
@@ -295,6 +298,15 @@ func (c *Controller) UpdateTray(running, needsMe, review int) {
 	}
 	hasAttn := (needsMe + review) > 0
 	tip := fmt.Sprintf("星舵 StarHelm · 执行中 %d · 待我处理 %d · 待验收 %d", running, needsMe, review)
+	c.mu.Lock()
+	unchanged := c.lastTrayTip == tip && c.lastBadge.Load() == hasAttn
+	if !unchanged {
+		c.lastTrayTip = tip
+	}
+	c.mu.Unlock()
+	if unchanged {
+		return
+	}
 	mygo.RunOnMain(func() {
 		tr := c.tray.Load()
 		if tr == nil {
@@ -389,9 +401,15 @@ func (c *Controller) startEvalWorker() {
 // PushEvent delivers real-time JSON events from Go backend straight into the embedded WebView2 UI
 // using a prioritized coalescing worker: critical control events are never dropped, `state:changed`
 // and per-task `task:screen` frames coalesce to latest-wins (preserving `prepend: true`), and noisy stream pushes skip hidden windows.
-// IsWindowVisible reports whether the main desktop window is currently shown (not hidden to tray).
+// IsWindowVisible reports whether the main desktop window is currently shown (not hidden to tray or minimized).
 func (c *Controller) IsWindowVisible() bool {
 	return c != nil && c.winVisible.Load()
+}
+
+// IsWindowActiveForeground reports whether the window is both visible and actively focused
+// (guaranteeing it is not occluded, locked, or on another virtual desktop before deferring incoming sound to WebView2).
+func (c *Controller) IsWindowActiveForeground() bool {
+	return c != nil && c.winVisible.Load() && c.winFocused.Load()
 }
 
 func (c *Controller) PushEvent(event string, payload any) {
@@ -402,8 +420,8 @@ func (c *Controller) PushEvent(event string, payload any) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
-	// While hidden/minimized, skip noisy incremental stream pushes; visibility restore triggers a fresh snapshot (§5.4 / I3)
-	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen") {
+	// While hidden/minimized, skip noisy incremental stream & state:changed pushes; visibility restore triggers a fresh snapshot (§5.4 / I3)
+	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen" || event == "state:changed") {
 		return
 	}
 	c.startEvalWorker()
@@ -559,6 +577,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	}
 	c.SetTrayBehavior(opts.MinimizeToTray, opts.CloseToTray)
 	c.winVisible.Store(!opts.StartSilent)
+	c.winFocused.Store(!opts.StartSilent)
 	c.mu.Lock()
 	c.onBeforeExit = opts.OnBeforeExit
 	c.mu.Unlock()
@@ -585,6 +604,10 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	mygo.App.WhenReady(func() {
 		applyThemeSource(opts.ColorMode)
 		vib := vibrancyFor(opts.GlassEnabled, opts.BlurStrength)
+		preload := bridgeScript
+		if opts.StartSilent {
+			preload = preload + "\n;(function(){try{document.documentElement.dataset.winHidden='true';}catch(e){}})();"
+		}
 		// Transparent: true + omitted BackgroundColor puts the window in WS_EX_NOREDIRECTIONBITMAP
 		// with RGBA(0,0,0,0) WebView2 default background so Windows 11 DWM Acrylic/Mica blur shines through at 0%-100%!
 		win, err := createWindowSafe(mygo.WindowOptions{
@@ -600,7 +623,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			Vibrancy:          vib,
 			Hidden:            true,
 			Page: mygo.PageOptions{
-				PreloadScript: bridgeScript,
+				PreloadScript: preload,
 				DevTools:      mygo.DevToolsDisabled,
 			},
 		})
@@ -633,13 +656,20 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		})
 		win.OnMinimize(func() {
 			c.winVisible.Store(false)
+			c.winFocused.Store(false)
 			c.PushEvent("window:visibility", map[string]bool{"visible": false})
 			if c.minimizeToTray.Load() {
 				win.Hide()
 			}
 		})
+		win.OnRestore(func() {
+			if !c.winVisible.Swap(true) {
+				c.PushEvent("window:visibility", map[string]bool{"visible": true})
+			}
+		})
 		win.OnHide(func() {
 			c.winVisible.Store(false)
+			c.winFocused.Store(false)
 			c.PushEvent("window:visibility", map[string]bool{"visible": false})
 		})
 		win.OnShow(func() {
@@ -647,9 +677,13 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			c.PushEvent("window:visibility", map[string]bool{"visible": true})
 		})
 		win.OnFocus(func() {
+			c.winFocused.Store(true)
 			if !c.winVisible.Swap(true) {
 				c.PushEvent("window:visibility", map[string]bool{"visible": true})
 			}
+		})
+		win.OnBlur(func() {
+			c.winFocused.Store(false)
 		})
 		win.OnFileDrop(func(e *mygo.FileDropEvent) {
 			if len(e.Paths) > 0 {

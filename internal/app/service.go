@@ -1033,15 +1033,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "previewSound":
 		var p struct {
 			Preset string `json:"preset"`
-			Volume int    `json:"volume"`
+			Volume *int   `json:"volume"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if p.Volume <= 0 {
-			p.Volume = 80
+		vol := 80
+		if p.Volume != nil {
+			vol = *p.Volume
 		}
-		desktop.PlaySoundPreset(p.Preset, p.Volume)
+		if vol <= 0 {
+			return map[string]bool{"ok": true}, nil
+		}
+		desktop.PlaySoundPreset(p.Preset, vol)
 		return map[string]bool{"ok": true}, nil
 
 	case "syncSourceUpdate":

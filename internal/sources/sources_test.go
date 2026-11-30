@@ -578,3 +578,59 @@ func TestAuditFixesSources(t *testing.T) {
 		t.Fatalf("expected epoch ms float64 parsed verbatim, got %d", ms)
 	}
 }
+
+func TestDingTalkDualChannelHelpers(t *testing.T) {
+	// 1. Snake_case NDJSON fields from `dws event +listen-im` (create_time, conversation_id, message_id)
+	ev := map[string]any{
+		"conversation_id":        "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		"conversation_name":      "OONA 开发沟通群",
+		"message_id":             "msgPUBBPrcBvHuUOUyDmRydWw==",
+		"sender_name":            "Protea",
+		"sender_open_dingtalk_id": "DiiH06BB6nMxeRKVdpMSF0X56I1d49awr3",
+		"create_time":            "2026-11-30 08:59:49",
+		"content":                "@冯彰显 确认下 1.2 提测时间哈",
+	}
+	meta := ExtractDingTalkEventMeta(ev, []string{"冯彰显"}, "DbwAqRFcUBN9QQiP2ymTxMTf42XlguFf61")
+	if meta.CID != "cid5+wmyNPkJq5fnpwZnPrLLA==" || meta.MsgID != "msgPUBBPrcBvHuUOUyDmRydWw==" || meta.ConvName != "OONA 开发沟通群" || meta.CreatedAt != "2026-11-30 08:59:49" {
+		t.Fatalf("ExtractDingTalkEventMeta missed snake_case fields: %+v", meta)
+	}
+
+	// 2. ParseDingTalkTime parses local SQL, RFC3339, and Unix ms
+	if tm, ok := ParseDingTalkTime("2026-11-30 08:59:49"); !ok || tm.Hour() != 8 || tm.Minute() != 59 {
+		t.Fatalf("ParseDingTalkTime failed local format: ok=%v tm=%v", ok, tm)
+	}
+	if tm, ok := ParseDingTalkTime("2026-11-30T09:08:43+08:00"); !ok || tm.Minute() != 8 {
+		t.Fatalf("ParseDingTalkTime failed RFC3339: ok=%v tm=%v", ok, tm)
+	}
+	if _, ok := ParseDingTalkTime("1795999189000"); !ok {
+		t.Fatalf("ParseDingTalkTime failed unix ms")
+	}
+
+	// 3. ParseDingTalkRecentConversations decodes both direct and group chats
+	rawRecent := []byte(`{"ok":true,"data":{"conversations":[{"conversationId":"cidDM1","name":"Protea","type":"direct","latestMessageTime":"2026-11-30T09:05:00+08:00"},{"conversationId":"cidGRP1","name":"OONA 开发沟通群","type":"group","latestMessageTime":"2026-11-30T09:08:43+08:00"}]}}`)
+	convs := ParseDingTalkRecentConversations(rawRecent)
+	if len(convs) != 2 || convs[0].Type != "direct" || convs[0].CID != "cidDM1" || convs[1].Type != "group" || convs[1].Name != "OONA 开发沟通群" {
+		t.Fatalf("ParseDingTalkRecentConversations unexpected result: %+v", convs)
+	}
+
+	// 4. Active todo group matching by channel name ("name:<group>") when CID anchor wasn't stored yet
+	cfg := domain.DefaultSettings()
+	cfg.DingTalkActiveDays = []int{1, 2, 3, 4, 5}
+	cfg.DingTalkStartTime = "09:00"
+	cfg.DingTalkEndTime = "22:00"
+	mon1030 := time.Date(2026, 11, 30, 10, 30, 0, 0, time.Local)
+	active := map[string]bool{"name:OONA 开发沟通群": true}
+	grpMeta := DingTalkEventMeta{MsgID: "m99", CID: "cidOther", ConvName: "OONA 开发沟通群", Sender: "Protea", Text: "今天加个 1.1.1 的 debug 包"}
+	if eff, ok := ShouldAcceptDingTalkEvent("group", grpMeta, cfg, active, false, mon1030); !ok || eff != "group" {
+		t.Fatalf("expected active todo group to match via name:<ConvName>, got eff=%q ok=%v", eff, ok)
+	}
+
+	// 5. toDidaISO must convert relative Chinese due labels ("今日", "明日") to valid Dida ISO timestamps
+	// so Dida365 filter_tasks(today) never excludes newly created DingTalk tasks and auto-archives them!
+	if iso := toDidaISO("今日"); iso == "" || !strings.Contains(iso, "23:59:00") {
+		t.Fatalf("toDidaISO(\"今日\") failed, got %q", iso)
+	}
+	if iso := toDidaISO("明日"); iso == "" || !strings.Contains(iso, "23:59:00") {
+		t.Fatalf("toDidaISO(\"明日\") failed, got %q", iso)
+	}
+}

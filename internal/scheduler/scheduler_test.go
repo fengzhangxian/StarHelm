@@ -750,3 +750,60 @@ func TestReviewAcceptWithStatusAndHistoryArchiving(t *testing.T) {
 		t.Fatalf("expected WritebackFailed task to remain unarchived, got %s", tFailAfter.Status)
 	}
 }
+
+func TestDingTalkWorkerAnchorAndFallbackCursor(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, nil, nil, nil, nil, nil)
+	w := newDingTalkWorker(sched)
+
+	// 1. Dida-synced DingTalk task stores anchor in DingTalkAnchor even when ExternalID is Dida ID
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:             "dt-dida-anchor",
+		Source:         domain.SourceDingTalkDida,
+		ExternalID:     "dida_69b01234",
+		DingTalkAnchor: "dingtalk:cidOONA123:msgAnchored001",
+		SourceChannel:  "钉钉 · OONA 开发沟通群",
+		Title:          "确认 1.2 提测时间",
+		Status:         domain.StatusInbox,
+	}); err != nil {
+		t.Fatalf("save anchored task: %v", err)
+	}
+	active := w.activeConversationCIDs(ctx)
+	if !active["cidOONA123"] || !active["name:OONA 开发沟通群"] {
+		t.Fatalf("expected activeConversationCIDs to include both CID from DingTalkAnchor and normalized group name, got %+v", active)
+	}
+	if !w.alreadyProcessed(ctx, "cidOONA123", "msgAnchored001") {
+		t.Fatalf("expected alreadyProcessed to detect msgID in DingTalkAnchor")
+	}
+	if w.alreadyProcessed(ctx, "cidOONA123", "msgUnseen999") {
+		t.Fatalf("expected unseen msgID not to be marked alreadyProcessed")
+	}
+	if normalizeDingTalkChannelName("钉钉 · 单聊") != "" || normalizeDingTalkChannelName("钉钉 · OONA 开发沟通群") != "OONA 开发沟通群" {
+		t.Fatalf("unexpected normalizeDingTalkChannelName output")
+	}
+
+	// 2. Fallback cursor: first run looks back 4h; persisted cursor uses cursor-5m overlap; manual looks back 24h
+	now := time.Date(2026, 11, 30, 9, 15, 0, 0, time.Local)
+	firstSince := w.computeFallbackSince(ctx, now, false)
+	if diff := now.Sub(firstSince); diff < 3*time.Hour+59*time.Minute || diff > 4*time.Hour+1*time.Minute {
+		t.Fatalf("expected first-run lookback ~4h, got %v", diff)
+	}
+	cursorAt := now.Add(-20 * time.Minute)
+	if err := st.SetKV(ctx, dtFallbackCursorKVKey, cursorAt.Format(time.RFC3339)); err != nil {
+		t.Fatalf("SetKV cursor: %v", err)
+	}
+	nextSince := w.computeFallbackSince(ctx, now, false)
+	if diff := cursorAt.Sub(nextSince); diff < 4*time.Minute+59*time.Second || diff > 5*time.Minute+1*time.Second {
+		t.Fatalf("expected persisted cursor to apply 5m safety overlap, got %v", diff)
+	}
+	manualSince := w.computeFallbackSince(ctx, now, true)
+	if diff := now.Sub(manualSince); diff < 23*time.Hour+59*time.Minute || diff > 24*time.Hour+1*time.Minute {
+		t.Fatalf("expected manual fallback lookback ~24h, got %v", diff)
+	}
+}

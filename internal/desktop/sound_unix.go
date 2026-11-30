@@ -43,7 +43,7 @@ func PlaySoundPreset(preset string, volume int) {
 	switch p {
 	case "none":
 		return
-	case "pop", "success", "bell", "radar", "alert", "chime", "system":
+	case "duang", "pop", "success", "bell", "radar", "alert", "chime", "system":
 	default:
 		p = "chime"
 	}
