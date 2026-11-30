@@ -100,23 +100,49 @@ func TestBuildDWSReplyArgsAndFallback(t *testing.T) {
 		t.Fatalf("unexpected fallback result: %+v copied=%q", res, copied)
 	}
 
-	// Verify native Group Quote Reply + @mention (`+messages-reply`)
+	// Verify native Group Quote Reply when mentioning ONLY the quoted sender:
+	// omits `--at-open-dingtalk-ids` to avoid upstream dws #1610 literal `<@openDingTalkId>` leak
+	// (DingTalk native quote-reply already notifies/mentions the original sender automatically).
 	qGrpArgs, qGrpMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
-		TargetMode: "group",
-		Target:     "OONA 开发沟通群",
-		TargetID:   "cid5+wmyNPkJq5fnpwZnPrLLA==",
-		Quote:      true,
-		RefMsgID:   "msgA67aMOR2RWo1wRg+WFvlbA==",
-		RefConvID:  "cid5+wmyNPkJq5fnpwZnPrLLA==",
-		Mentions:   []domain.DingTalkMention{{OpenDingTalkID: "DbwUser1", Name: "张新锋"}},
-		Content:    "已修复并发布测试环境",
+		TargetMode:  "group",
+		Target:      "OONA 开发沟通群",
+		TargetID:    "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		Quote:       true,
+		RefMsgID:    "msgA67aMOR2RWo1wRg+WFvlbA==",
+		RefConvID:   "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		RefSenderID: "DbwUser1",
+		Mentions:    []domain.DingTalkMention{{OpenDingTalkID: "DbwUser1", Name: "张新锋"}},
+		Content:     "已修复并发布测试环境",
 	})
 	qGrpJoined := strings.Join(qGrpArgs, " ")
 	if err != nil || qGrpMethod != "dws_group_reply" || !strings.Contains(qGrpJoined, "+messages-reply") ||
 		!strings.Contains(qGrpJoined, "--message-id msgA67aMOR2RWo1wRg+WFvlbA==") ||
 		!strings.Contains(qGrpJoined, "--group cid5+wmyNPkJq5fnpwZnPrLLA==") ||
-		!strings.Contains(qGrpJoined, "--at-open-dingtalk-ids DbwUser1") {
-		t.Fatalf("unexpected group quote reply args: method=%s args=%s err=%v", qGrpMethod, qGrpJoined, err)
+		strings.Contains(qGrpJoined, "--at-open-dingtalk-ids") {
+		t.Fatalf("unexpected group quote reply args (must omit --at-open-dingtalk-ids for quoted sender): method=%s args=%s err=%v", qGrpMethod, qGrpJoined, err)
+	}
+
+	// Verify Group Quote Reply when mentioning an EXTRA member beyond the quoted sender:
+	// routes to `+messages-send` so real blue `@` mentions render instead of raw `<@id>` text (dws #1610).
+	qExtraArgs, qExtraMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode:  "group",
+		Target:      "OONA 开发沟通群",
+		TargetID:    "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		Quote:       true,
+		RefMsgID:    "msgA67aMOR2RWo1wRg+WFvlbA==",
+		RefConvID:   "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		RefSenderID: "DbwUser1",
+		Mentions: []domain.DingTalkMention{
+			{OpenDingTalkID: "DbwUser1", Name: "张新锋"},
+			{OpenDingTalkID: "DbwUser2", Name: "关建文"},
+		},
+		Content: "已修复请一起复验",
+	})
+	qExtraJoined := strings.Join(qExtraArgs, " ")
+	if err != nil || qExtraMethod != "dws_group_at_send" || !strings.Contains(qExtraJoined, "+messages-send") ||
+		!strings.Contains(qExtraJoined, "--at-open-dingtalk-ids DbwUser1,DbwUser2") ||
+		!strings.Contains(qExtraJoined, "<@DbwUser1> <@DbwUser2> 已修复请一起复验") {
+		t.Fatalf("unexpected group quote+extra-@ args: method=%s args=%s err=%v", qExtraMethod, qExtraJoined, err)
 	}
 
 	// Verify native DM Quote Reply (`+messages-reply --open-dingtalk-id`)

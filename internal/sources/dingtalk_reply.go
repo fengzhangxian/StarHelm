@@ -853,7 +853,23 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 			args = append(args, "--content", content, aiTagFlag, "-f", "json", "--yes")
 			return args, "dws_dm_reply", nil
 		}
-		// Group quote reply (supports native @openDingTalkIds and @all!)
+		// Group quote reply:
+		// Upstream dws bug (#1610, v1.0.66-v1.0.70): passing `--at-open-dingtalk-ids` or `--at-all` to
+		// `+messages-reply` renders raw literal `<@openDingTalkId>` / `<@all>` text in DingTalk clients
+		// without notifying members. However, `+messages-reply` WITHOUT `--at-*` natively quotes the message
+		// AND automatically notifies/mentions the original quoted sender!
+		// Therefore:
+		// - If user only mentions the quoted sender (or nobody), use clean `+messages-reply` without `--at-*`.
+		// - If user explicitly requests `@all` or extra `@member` beyond the quoted sender, fall through to
+		//   `+messages-send` where DingTalk renders real blue `@` mentions and sends real notifications.
+		refSenderID := strings.TrimSpace(req.RefSenderID)
+		hasExtraMentions := false
+		for _, id := range atIDs {
+			if refSenderID == "" || id != refSenderID {
+				hasExtraMentions = true
+				break
+			}
+		}
 		groupCID := targetID
 		if groupCID == "" || !strings.HasPrefix(groupCID, "cid") {
 			if strings.HasPrefix(refConvID, "cid") {
@@ -862,18 +878,18 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 				groupCID = target
 			}
 		}
-		args := []string{"chat", "+messages-reply", "--message-id", refMsgID}
-		if groupCID != "" {
-			args = append(args, "--group", groupCID)
+		if !req.AtAll && !hasExtraMentions {
+			args := []string{"chat", "+messages-reply", "--message-id", refMsgID}
+			if groupCID != "" {
+				args = append(args, "--group", groupCID)
+			}
+			args = append(args, "--content", content, aiTagFlag, "-f", "json", "--yes")
+			return args, "dws_group_reply", nil
 		}
-		if len(atIDs) > 0 {
-			args = append(args, "--at-open-dingtalk-ids", strings.Join(atIDs, ","))
+		// Fall through to `+messages-send` for genuine group `@` mentions; ensure targetID carries groupCID.
+		if !strings.HasPrefix(targetID, "cid") && strings.HasPrefix(groupCID, "cid") {
+			targetID = groupCID
 		}
-		if req.AtAll {
-			args = append(args, "--at-all")
-		}
-		args = append(args, "--content", content, aiTagFlag, "-f", "json", "--yes")
-		return args, "dws_group_reply", nil
 	}
 
 	if target == "" && targetID == "" {
@@ -892,7 +908,7 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 		return []string{"chat", "+dm", "--to", target, "--content", content, aiTagFlag, "-f", "json", "--yes"}, "dws_dm", nil
 	}
 
-	// 3. Group message with @mentions or explicit openConversationId (`+messages-send` requires <@openDingTalkId> in --text)
+	// 3. Group message with @mentions or explicit openConversationId (`+messages-send` renders real blue `@` mentions)
 	if len(atIDs) > 0 || req.AtAll || strings.HasPrefix(targetID, "cid") {
 		args := []string{"chat", "+messages-send", "--as", "user"}
 		if strings.HasPrefix(targetID, "cid") {
@@ -910,7 +926,11 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 		}
 		textWithAt := ensureMentionPlaceholders(content, atIDs)
 		args = append(args, "--text", textWithAt, aiTagFlag, "-f", "json", "--yes")
-		return args, "dws_group", nil
+		method := "dws_group"
+		if req.Quote && refMsgID != "" && (len(atIDs) > 0 || req.AtAll) {
+			method = "dws_group_at_send"
+		}
+		return args, method, nil
 	}
 
 	return []string{"chat", "+send-to-group", "--group", target, "--content", content, aiTagFlag, "-f", "json", "--yes"}, "dws_group", nil
@@ -1011,6 +1031,8 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 	switch method {
 	case "dws_group_reply":
 		msg = fmt.Sprintf("已通过 dws 引用回复钉钉群聊「%s」", targetDisp)
+	case "dws_group_at_send":
+		msg = fmt.Sprintf("已通过 dws 在钉钉群聊「%s」直接 @发送（规避引用 @ 显示异常）", targetDisp)
 	case "dws_dm_reply":
 		msg = fmt.Sprintf("已通过 dws 引用回复钉钉单聊「%s」", targetDisp)
 	case "dws_dm":
