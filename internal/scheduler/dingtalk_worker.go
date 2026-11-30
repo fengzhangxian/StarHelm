@@ -1379,15 +1379,21 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			}
 		}
 
+		convType := "group"
+		if kind == "dm" || kind == "direct" || kind == "p2p" || ch == "单聊" {
+			convType = "dm"
+		}
 		task := domain.Task{
-			ID:              "dt_" + uuid.NewString()[:8],
-			Source:          domain.SourceDingTalkDida,
-			ExternalID:      extID,
-			DingTalkAnchor:  extID,
-			SourceLabel:     "钉钉 · " + cat,
-			SourceProject:   cat,
-			SourceRequester: sender,
-			SourceChannel:   ch,
+			ID:               "dt_" + uuid.NewString()[:8],
+			Source:           domain.SourceDingTalkDida,
+			ExternalID:       extID,
+			DingTalkAnchor:   extID,
+			DingTalkConvType: convType,
+			DingTalkSenderID: strings.TrimSpace(meta.SenderID),
+			SourceLabel:      "钉钉 · " + cat,
+			SourceProject:    cat,
+			SourceRequester:  sender,
+			SourceChannel:    ch,
 			SourceCreatedAt: time.Now().Local().Format("01-02 15:04"),
 			SourceCategory:  cat,
 			SourceStatusID:  "undone",

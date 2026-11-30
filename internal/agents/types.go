@@ -20,6 +20,10 @@ type RunSpec struct {
 	Prompt            string
 	ResumePrompt      string // delta-only message sent when resuming an existing session (rework/steer/checkpoint reply)
 	ResumeSessionID   string
+	OrcaPaneKey       string // durable Orca tabId:leafId surviving Orca restart & PC reboot
+	OrcaSessionID     string // durable Orca session UUID
+	OrcaWorktreeID    string // durable Orca worktree/folder selector
+	OrcaResumeCmd     string // underlying agent CLI resume command (e.g. agy --conversation "...")
 	PermissionMode    domain.PermissionMode
 	Model             string // optional CLI --model slug/alias
 	Effort            string // optional CLI --effort (low|medium|high|xhigh|max)
@@ -45,28 +49,55 @@ const (
 
 // AgentEvent is emitted asynchronously from an agent runner to the scheduler.
 type AgentEvent struct {
-	Kind          EventKind
-	Step          *domain.StepEvent
-	Screen        string // full rendered native terminal screen snapshot (for Orca / TUI agents)
-	ReplaceScreen bool   // true when Screen is an authoritative full-history backfill rather than a viewport delta
-	SessionID     string
-	WorkspacePath string // optional updated workspace path (e.g., Orca-created worktree or resolved T3 project dir)
-	BranchName    string // optional updated git branch (e.g., Orca-created worktree branch)
-	Checkpoint    *domain.Checkpoint
-	Summary       string
-	VerifyResult  string
-	Caveats       string
-	Files         []domain.FileChange
-	Error         string
+	Kind           EventKind
+	Step           *domain.StepEvent
+	Screen         string // full rendered native terminal screen snapshot (for Orca / TUI agents)
+	ReplaceScreen  bool   // true when Screen is an authoritative full-history backfill rather than a viewport delta
+	SessionID      string
+	OrcaPaneKey    string
+	OrcaSessionID  string
+	OrcaWorktreeID string
+	OrcaResumeCmd  string
+	WorkspacePath  string // optional updated workspace path (e.g., Orca-created worktree or resolved T3 project dir)
+	BranchName     string // optional updated git branch (e.g., Orca-created worktree branch)
+	Checkpoint     *domain.Checkpoint
+	Summary        string
+	VerifyResult   string
+	Caveats        string
+	Files          []domain.FileChange
+	Error          string
+}
+
+// OrcaRecoveryRequest carries durable metadata used to rebind rotated Orca handles or reopen closed sessions after reboot.
+type OrcaRecoveryRequest struct {
+	SessionID      string
+	TaskTitle      string
+	RepoPath       string
+	WorkspacePath  string
+	OrcaPaneKey    string
+	OrcaSessionID  string
+	OrcaWorktreeID string
+	OrcaResumeCmd          string
+	AllowReopen            bool
+	SkipFullScreenIfActive bool // fast startup path: reuse agent-list cache and avoid slow 4-page full-screen scrollback reads
+	SkipScreenIfIdle       bool // fast startup path for already-StatusReview tasks: skip screen read when agent is still idle/done
+	UsedHandles            map[string]bool
 }
 
 // DesktopSessionInfo summarizes the live state of an Orca or T3 Code desktop session for bidirectional sync.
 type DesktopSessionInfo struct {
-	Found         bool
-	State         string // working | waiting | done | failed | unknown
-	LatestMessage string
-	LiveScreen    string
-	WorkspacePath string
+	Found          bool
+	State          string // working | waiting | done | failed | unknown
+	LatestMessage  string
+	LiveScreen     string
+	WorkspacePath  string
+	SessionID      string // resolved live handle (may differ from stored handle after reboot rebind/reopen)
+	OrcaPaneKey    string
+	OrcaSessionID  string
+	OrcaWorktreeID string
+	OrcaResumeCmd  string
+	Rebound        bool
+	Reopened       bool
 }
 
 // SessionHandle controls one live agent execution instance.

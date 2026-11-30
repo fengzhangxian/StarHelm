@@ -47,6 +47,7 @@
     matrixKeysOpen: new Set(), // taskIds with shortcut drawer open in Matrix
     lastMatrixSig: '',
     matrixMaxTaskId: '',
+    matrixDensity: (() => { try { return localStorage.getItem('starhelm_matrix_density') === 'compact' ? 'compact' : 'comfortable'; } catch (_) { return 'comfortable'; } })(),
     inspectorCollapsed: (() => { try { return localStorage.getItem('starhelm_insp_collapsed') === '1'; } catch (_) { return false; } })(),
     reviewDrawerPref: {}, // taskId -> true (forced open) | false (forced collapsed)
     termHistAutoLoaded: new Set(), // taskIds whose Orca scrollback history was auto-backfilled once
@@ -124,6 +125,16 @@
     dtReplyTaskId: '',
     dtReplyMode: 'group',
     dtReplyStyle: 'professional',
+    dtReplyTargetId: '',
+    dtReplyCtx: null,
+    dtReplyMentions: [],
+    dtReplyAtAll: false,
+    dtReplyGroupMembers: [],
+    dtDir: null,
+    dtDirLoading: false,
+    dtTargetFiltering: false,
+    dtCtxSeq: 0,
+    dtMemberSeq: 0,
     dwsStatus: null,
     taskMetaCache: {},
     taskMetaLoading: new Set(),
@@ -1455,7 +1466,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       setSnapshot(snap);
       const readyCnt = (snap?.stations || []).filter(s => s.ready).length;
-      dismissBootSplash(`已就绪 · ${readyCnt} 个本地工位在线`);
+      const bootElapsed = performance.now() - (ui.bootStartedAt || 0);
+      if (snap?.startupRecovering && !ui.bootDismissed && bootElapsed < 6500) {
+        const stEl = $('#bootStatusTxt');
+        if (stEl) stEl.textContent = '正在快速恢复并对齐任务状态…';
+        if (!ui._bootRecoverTimer) {
+          ui._bootRecoverTimer = setTimeout(() => {
+            ui._bootRecoverTimer = 0;
+            if (!ui.bootDismissed) refreshSnapshot();
+          }, 350);
+        }
+      } else {
+        if (ui._bootRecoverTimer) {
+          clearTimeout(ui._bootRecoverTimer);
+          ui._bootRecoverTimer = 0;
+        }
+        dismissBootSplash(`已就绪 · ${readyCnt} 个本地工位在线`);
+      }
     } catch (err) {
       console.error(err);
       if (!ui.snap) {
@@ -1472,7 +1499,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function computeMatrixSig(list) {
     const activeMax = (ui.matrixMaxTaskId && list.some(t => t.id === ui.matrixMaxTaskId)) ? ui.matrixMaxTaskId : '';
-    return activeMax + '::' + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}`).join('|');
+    return `${ui.matrixDensity || 'comfortable'}::${activeMax}::` + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}`).join('|');
   }
 
   function computeSelectedTaskSig(t) {
@@ -1532,7 +1559,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       hasTaskSidebar: true,
       icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>',
       badge: snap => {
-        const cnt = (snap?.tasks || []).filter(t => t.st === 'running').length;
+        const cnt = getMatrixTasks(snap).length;
         return cnt > 0 ? { count: cnt, tone: 'accent' } : null;
       },
     },
@@ -2350,7 +2377,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const allChecked = inbox.length > 0 && inbox.every(t => ui.batchChecked.includes(t.id));
     $('#sbScroll').classList.toggle('has-batch', ui.batchChecked.length > 0);
     const dwsSt = ui.snap?.dwsStatus || null;
-    const needDwsSetup = (ui.snap?.settings?.dingTalkMode || 'native_dws') === 'native_dws' && dwsSt && !dwsSt.ready && !ui.dwsOnboardDismissed;
+    const needDwsSetup = (ui.snap?.settings?.dingTalkMode || 'native_dws') === 'native_dws' && dwsSt && !dwsSt.checking && !dwsSt.ready && !ui.dwsOnboardDismissed;
     const dwsBannerHTML = needDwsSetup ? `
       <div id="dtOnboardBanner" style="margin:2px 2px 8px;padding:9px 10px;border-radius:10px;background:color-mix(in srgb,var(--accent) 12%,var(--surf-card));border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line));display:flex;flex-direction:column;gap:6px">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
@@ -3171,10 +3198,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       /\b(?:just now|\d+[smhdw]\s+ago|\d+\s+(?:sec|min|hour|day|week)s?\s+ago)\b/i.test(tr);
   }
 
+  const TUI_MODAL_HEADING_RE = /^(?:MCP Servers|Configure MCP Servers|Manage MCP servers|Select(?: a)? Model|Models|Skills|Hooks|Extensions|Permissions|Agents|Resume(?: Session| Conversation)?|Conversations|Settings|Help|Shortcuts)$/i;
+  const TUI_MCP_ROW_RE = /^(\s*)(?:([>❯▸›])\s+)?([✓✔✗✘×○●⊘⚠⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])\s+([A-Za-z0-9._:@/-]+)(.*)$/;
+  const TUI_MCP_GROUP_RE = /^(?:Configured|Plugins|Global|Project|User|Local|Workspace|Builtin|Shared|Extensions|Marketplace)\b(?:\s*\([^)]+\))?$/i;
+  const TUI_ACTION_BAR_RE = /^\s{2,}(?:(?:\[[A-Za-z][A-Za-z0-9 _-]{0,24}\]|[A-Za-z][A-Za-z0-9 _-]{0,24})(?:\s{2,}|$)){1,6}$/;
+
   function extractTermTUIPanel(lines) {
     if (!lines || lines.length < 3) return null;
     let ftIdx = -1;
-    for (let k = lines.length - 1; k >= Math.max(0, lines.length - 4); k--) {
+    for (let k = lines.length - 1; k >= Math.max(0, lines.length - 5); k--) {
       const tr = stripAnsiPlain(lines[k]).trim();
       if (!tr) continue;
       if (isTuiKeyboardFooter(tr)) { ftIdx = k; break; }
@@ -3187,6 +3219,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let trimAboveTo = -1;
     for (let k = ftIdx - 1; k >= 0; k--) {
       const tr = stripAnsiPlain(lines[k]).trim();
+      if (!tr) continue;
+      if (TUI_MODAL_HEADING_RE.test(tr)) {
+        startIdx = k;
+        let a = k - 1;
+        while (a >= 0 && !stripAnsiPlain(lines[a]).trim()) a--;
+        trimAboveTo = a + 1;
+        break;
+      }
       if (isTermRuleLine(tr)) {
         startIdx = k + 1;
         let a = k - 1;
@@ -3204,10 +3244,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         trimAboveTo = k;
         break;
       }
+      // Hard stop at clear non-modal banner/conversation lines so prior chat is never swallowed into a modal panel!
+      if (/[▄▀█]{3,}/.test(tr) ||
+          /^(?:Auto mode:|Welcome to the |Bypass permissions|Plan mode:)/i.test(tr) ||
+          /^[●○▸▾▶▼]\s+(?:Thought|Explored|Ran|Used|Called|Read|Edited|Wrote|Searched|Running)\b/i.test(tr)) {
+        startIdx = k + 1;
+        while (startIdx < ftIdx && !stripAnsiPlain(lines[startIdx]).trim()) startIdx++;
+        trimAboveTo = k + 1;
+        break;
+      }
     }
     const panelLines = lines.slice(startIdx, ftIdx + 1).map(stripAnsiPlain);
-    const hasPickerCue = panelLines.some(l => /^\s*[>❯]\s+\S/.test(l)) ||
-      panelLines.some(l => /\(tab to cycle\)|^\[\d+-\d+\s+of\s+\d+/i.test(l.trim()));
+    const hasPickerCue = panelLines.some(l => /^\s*[>❯▸›]\s+\S/.test(l)) ||
+      panelLines.some(l => /\(tab to cycle\)|^\[\d+-\d+\s+of\s+\d+/i.test(l.trim())) ||
+      panelLines.some(l => TUI_MODAL_HEADING_RE.test(l.trim())) ||
+      panelLines.some(l => TUI_MCP_ROW_RE.test(l));
     if (!hasPickerCue) return null;
 
     const beforeLines = trimAboveTo >= 0 ? lines.slice(0, trimAboveTo) : lines.slice(0, startIdx);
@@ -3215,7 +3266,251 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return { beforeLines, panelLines, afterLines };
   }
 
+  function renderTermTUIFooterHTML(footerRaw) {
+    const ftClean = String(footerRaw || '').replace(/^Keyboard:\s*/i, '');
+    const kbdPairs = ftClean.split(/\s{2,}/).map(x => x.trim()).filter(Boolean);
+    const mapKbdAct = k => {
+      const kl = k.toLowerCase();
+      if (kl === '↑/↓' || kl === '↑↓') return 'down';
+      if (kl === '←/→' || kl === '←→') return 'right';
+      if (kl === 'enter') return 'enter';
+      if (kl === 'tab') return 'tab';
+      if (kl === 'esc') return 'esc';
+      return '';
+    };
+    return kbdPairs.map(pair => {
+      const m = pair.match(/^(\S+)\s+(.+)$/);
+      if (!m) return `<span class="term-tui-kbd">${esc(pair)}</span>`;
+      const act = mapKbdAct(m[1]);
+      return `<button type="button" class="term-tui-kbd"${act ? ` data-tui-kbd="${act}"` : ''}><kbd>${esc(m[1])}</kbd><span>${esc(m[2])}</span></button>`;
+    }).join('');
+  }
+
+  function parseTuiActionBar(raw) {
+    if (!raw || !raw.includes('[') || !TUI_ACTION_BAR_RE.test(raw)) return null;
+    const toks = raw.trim().split(/\s{2,}/).map(x => x.trim()).filter(Boolean);
+    if (!toks.length) return null;
+    let activeIdx = -1;
+    const actions = toks.map((tk, idx) => {
+      const m = tk.match(/^\[([^\]]+)\]$/);
+      if (m) {
+        activeIdx = idx;
+        return { label: m[1].trim(), active: true };
+      }
+      return { label: tk, active: false };
+    });
+    if (activeIdx < 0) return null;
+    return { actions, activeIdx };
+  }
+
+  function parseMcpServerDetail(restRaw) {
+    let rest = String(restRaw || '').trim();
+    const badges = [];
+    // Extract leading bracketed tags such as [Authed], [Auth Needed], [Disabled]
+    while (rest) {
+      const bm = rest.match(/^\[([^\]]+)\]\s*/);
+      if (!bm) break;
+      const lbl = bm[1].trim();
+      const low = lbl.toLowerCase();
+      const cls = /auth needed|expired|unauth|error|fail/.test(low)
+        ? 'is-warn'
+        : /authed|connected|ready|ok/.test(low)
+          ? 'is-ok'
+          : /disab|off/.test(low)
+            ? 'is-off'
+            : '';
+      badges.push({ label: lbl, cls });
+      rest = rest.slice(bm[0].length).trim();
+    }
+    let tools = '';
+    let error = '';
+    let stateText = '';
+    if (/^Tools:\s*/i.test(rest)) {
+      tools = rest.replace(/^Tools:\s*/i, '').trim();
+    } else if (/^error:\s*/i.test(rest)) {
+      error = rest.replace(/^error:\s*/i, '').trim();
+    } else if (/^(?:initializing|connecting|loading|restarting|authenticating)/i.test(rest)) {
+      stateText = rest;
+      badges.push({ label: rest, cls: 'is-init' });
+    } else if (/^(?:disabled|disconnected|stopped)\b/i.test(rest)) {
+      stateText = rest;
+      badges.push({ label: rest, cls: 'is-off' });
+    } else if (rest) {
+      tools = rest;
+    }
+    return { badges, tools, error, stateText };
+  }
+
+  function renderMcpTUIPanelHTML(panelLines) {
+    const footerRaw = panelLines[panelLines.length - 1].trim();
+    const inner = panelLines.slice(0, -1);
+
+    let titleText = 'MCP Servers';
+    const entries = []; // { kind: 'group', label, path } | { kind: 'server', idx, selected, icon, statusCls, name, badges, tools, error, actions }
+    let serverCount = 0;
+    let lastServer = null;
+
+    for (let i = 0; i < inner.length; i++) {
+      const raw = inner[i];
+      const tr = raw.trim();
+      if (!tr) continue;
+
+      if (entries.length === 0 && /^(?:MCP Servers|Configure MCP Servers|Manage MCP servers)$/i.test(tr)) {
+        titleText = tr;
+        continue;
+      }
+
+      // Expanded inline action bar directly below a selected server (e.g. "    [Restart]   Disable")
+      const actBar = parseTuiActionBar(raw);
+      if (actBar && lastServer) {
+        entries.forEach(e => { if (e.kind === 'server') e.selected = false; });
+        lastServer.actions = actBar;
+        lastServer.selected = true;
+        continue;
+      }
+
+      // Section group header (e.g. "Configured (~\.gemini\config\mcp_config.json)", "Plugins (~\.gemini\config\plugins)")
+      const leadSpaces = (raw.match(/^(\s*)/)?.[1] || '').length;
+      if (leadSpaces <= 1 && !/^[>❯▸›✓✔✗✘×○●⊘⚠⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]/.test(tr) &&
+          (TUI_MCP_GROUP_RE.test(tr) || /^[A-Z][A-Za-z0-9 _-]{1,28}\s*\([^)]+\)$/.test(tr))) {
+        const gm = tr.match(/^([^(]+?)(?:\s*\(([^)]+)\))?$/);
+        entries.push({
+          kind: 'group',
+          label: (gm?.[1] || tr).trim(),
+          path: (gm?.[2] || '').trim(),
+        });
+        lastServer = null;
+        continue;
+      }
+
+      // Standard MCP server row: optional cursor (`>`), status icon (`✓`/`✗`/`⣾`/`○`), name, detail
+      const mRow = raw.match(TUI_MCP_ROW_RE);
+      if (mRow) {
+        const [, , ptr, icon, name, rest] = mRow;
+        const selected = Boolean(ptr);
+        const isOk = icon === '✓' || icon === '✔' || icon === '●';
+        const isErr = icon === '✗' || icon === '✘' || icon === '×' || icon === '⚠';
+        const isInit = /[\u2800-\u28FF]/.test(icon);
+        const statusCls = isOk ? 'is-ok' : isErr ? 'is-err' : isInit ? 'is-init' : 'is-off';
+        const detail = parseMcpServerDetail(rest);
+        const item = {
+          kind: 'server',
+          idx: serverCount++,
+          selected,
+          icon: isInit ? '◌' : icon,
+          statusCls,
+          name,
+          badges: detail.badges,
+          tools: detail.tools,
+          error: detail.error,
+          actions: null,
+        };
+        entries.push(item);
+        lastServer = item;
+        continue;
+      }
+
+      // Fallback selectable row without icon (e.g., ">  some-server  disabled" or ">  + Add server")
+      const mPlainSel = raw.match(/^(\s*)([>❯▸›])\s+(\S+)(.*)$/);
+      if (mPlainSel) {
+        const [, , , name, rest] = mPlainSel;
+        const detail = parseMcpServerDetail(rest);
+        const item = {
+          kind: 'server',
+          idx: serverCount++,
+          selected: true,
+          icon: '•',
+          statusCls: 'is-off',
+          name,
+          badges: detail.badges,
+          tools: detail.tools,
+          error: detail.error,
+          actions: null,
+        };
+        entries.push(item);
+        lastServer = item;
+        continue;
+      }
+
+      // Wrapped continuation of the preceding server's error message or Tools list (never create bogus items!)
+      if (lastServer) {
+        if (lastServer.error) {
+          lastServer.error = joinTermCellLines(lastServer.error, tr);
+        } else if (lastServer.tools) {
+          lastServer.tools = joinTermCellLines(lastServer.tools, tr);
+        } else if (/^error:/i.test(tr) || lastServer.statusCls === 'is-err') {
+          lastServer.error = joinTermCellLines(lastServer.error, tr.replace(/^error:\s*/i, ''));
+        } else {
+          lastServer.tools = joinTermCellLines(lastServer.tools, tr);
+        }
+      }
+    }
+
+    const servers = entries.filter(e => e.kind === 'server');
+    const selIdx = Math.max(0, servers.findIndex(s => s.selected));
+    if (servers.length && !servers.some(s => s.selected)) {
+      servers[0].selected = true;
+    }
+
+    const okCnt = servers.filter(s => s.statusCls === 'is-ok').length;
+    const errCnt = servers.filter(s => s.statusCls === 'is-err').length;
+    const initCnt = servers.filter(s => s.statusCls === 'is-init').length;
+    const statsParts = [];
+    if (servers.length) statsParts.push(`<span class="term-tui-mcp-stat">${servers.length} 个服务</span>`);
+    if (okCnt) statsParts.push(`<span class="term-tui-mcp-stat is-ok">${okCnt} 已连接</span>`);
+    if (initCnt) statsParts.push(`<span class="term-tui-mcp-stat is-init">${initCnt} 启动中</span>`);
+    if (errCnt) statsParts.push(`<span class="term-tui-mcp-stat is-err">${errCnt} 异常</span>`);
+
+    const bodyHtml = entries.map(ent => {
+      if (ent.kind === 'group') {
+        return `<div class="term-tui-group"><span class="term-tui-group-lbl">${esc(ent.label)}</span>${ent.path ? `<span class="term-tui-group-path">${esc(ent.path)}</span>` : ''}</div>`;
+      }
+      const badgeHtml = ent.badges.map(b => `<span class="term-tui-mcp-badge ${b.cls}">${esc(b.label)}</span>`).join('');
+      const toolsHtml = ent.tools
+        ? `<div class="term-tui-mcp-tools"><span class="term-tui-mcp-k">Tools</span><span>${esc(ent.tools)}</span></div>`
+        : '';
+      const errHtml = ent.error
+        ? `<div class="term-tui-mcp-err">${esc(ent.error)}</div>`
+        : '';
+      const actionsHtml = ent.actions
+        ? `<div class="term-tui-actions">${ent.actions.actions.map((a, aIdx) => {
+            const delta = aIdx - ent.actions.activeIdx;
+            const isDanger = /disable|remove|delete|disconnect/i.test(a.label);
+            return `<button type="button" class="term-tui-act-btn${a.active ? ' is-active' : ''}${isDanger ? ' is-danger' : ''}" data-tui-act-delta="${delta}">${esc(a.label)}</button>`;
+          }).join('')}</div>`
+        : '';
+      return `<div class="term-tui-mcp-row">
+        <button type="button" class="term-tui-item${ent.selected ? ' is-selected' : ''}" data-tui-pick-idx="${ent.idx}" data-tui-cur-idx="${selIdx}" title="点击定位，双击展开操作">
+          <div class="term-tui-mcp-head">
+            <span class="term-tui-ptr">${ent.selected ? '›' : ''}</span>
+            <span class="term-tui-mcp-st ${ent.statusCls}">${esc(ent.icon)}</span>
+            <span class="term-tui-mcp-name">${esc(ent.name)}</span>
+            ${badgeHtml}
+          </div>
+          ${toolsHtml}
+          ${errHtml}
+        </button>
+        ${actionsHtml}
+      </div>`;
+    }).join('');
+
+    return `<div class="term-tui-panel is-mcp" data-tui-sel-idx="${selIdx}">
+      <div class="term-tui-hd">
+        <span class="term-tui-title">${esc(titleText)}</span>
+        <div class="term-tui-mcp-stats">${statsParts.join('')}</div>
+      </div>
+      <div class="term-tui-list">${bodyHtml}</div>
+      <div class="term-tui-ft">${renderTermTUIFooterHTML(footerRaw)}</div>
+    </div>`;
+  }
+
   function renderTermTUIPanelHTML(panelLines) {
+    const isMcp = panelLines.some(l => /^(?:MCP Servers|Configure MCP Servers|Manage MCP servers)$/i.test(l.trim())) ||
+      panelLines.filter(l => TUI_MCP_ROW_RE.test(l) && /(?:Tools:|initializing\.\.\.|error:|\[Auth)/i.test(l)).length >= 2;
+    if (isMcp) {
+      return renderMcpTUIPanelHTML(panelLines);
+    }
+
     const footerRaw = panelLines[panelLines.length - 1].trim();
     const inner = panelLines.slice(0, -1);
 
@@ -3291,24 +3586,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </button>`;
     }).join('');
 
-    const ftClean = footerRaw.replace(/^Keyboard:\s*/i, '');
-    const kbdPairs = ftClean.split(/\s{2,}/).map(x => x.trim()).filter(Boolean);
-    const mapKbdAct = k => {
-      const kl = k.toLowerCase();
-      if (kl === '↑/↓' || kl === '↑↓') return 'down';
-      if (kl === '←/→' || kl === '←→') return 'right';
-      if (kl === 'enter') return 'enter';
-      if (kl === 'tab') return 'tab';
-      if (kl === 'esc') return 'esc';
-      return '';
-    };
-    const ftHtml = kbdPairs.map(pair => {
-      const m = pair.match(/^(\S+)\s+(.+)$/);
-      if (!m) return `<span class="term-tui-kbd">${esc(pair)}</span>`;
-      const act = mapKbdAct(m[1]);
-      return `<button type="button" class="term-tui-kbd"${act ? ` data-tui-kbd="${act}"` : ''}><kbd>${esc(m[1])}</kbd><span>${esc(m[2])}</span></button>`;
-    }).join('');
-
     const hdHtml = (tabsHtml || titleText)
       ? `<div class="term-tui-hd">${titleText ? `<span class="term-tui-title">${esc(titleText)}</span>` : ''}${tabsHtml}</div>`
       : '';
@@ -3317,7 +3594,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${searchText ? `<div class="term-tui-search">${esc(searchText)}</div>` : ''}
       <div class="term-tui-list">${listHtml}</div>
       ${pagerText ? `<div class="term-tui-pager">${esc(pagerText)}</div>` : ''}
-      <div class="term-tui-ft">${ftHtml}</div>
+      <div class="term-tui-ft">${renderTermTUIFooterHTML(footerRaw)}</div>
     </div>`;
   }
 
@@ -4804,6 +5081,98 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }).join('');
   }
 
+  const REQ_PROV_SKIP = new Set(['来源群聊', '提出人', '提出时间', '来源项目', '来源清单', '处理人', '创建人', '创建时间']);
+
+  function renderTaskRequirementHTML(t, opts = {}) {
+    if (!t) return '';
+    const compact = Boolean(opts.compact);
+    const bodyFields = (t.fields || []).filter(f => f && !REQ_PROV_SKIP.has(f.k) && String(f.v || '').trim());
+    const displayFields = bodyFields.length
+      ? bodyFields
+      : (String(t.description || '').trim() ? [{ k: '需求描述', v: t.description }] : []);
+    const subs = Array.isArray(t.subtasks) ? t.subtasks : [];
+    const hasNotes = Boolean(String(t.extraNotes || '').trim());
+    const hasProgress = Boolean(String(t.latestProgress || '').trim());
+
+    if (compact) {
+      const blocks = [];
+      for (const f of displayFields) {
+        const showLbl = displayFields.length > 1 || (f.k !== '描述' && f.k !== '说明' && f.k !== '需求描述');
+        blocks.push(`<div class="insp-req-field">${showLbl ? `<span class="insp-req-lbl">${esc(f.k)}</span>` : ''}<div class="insp-req-val md-prose">${renderMarkdown(f.v, t.id)}</div></div>`);
+      }
+      if (hasProgress) {
+        blocks.push(`<div class="insp-req-field"><span class="insp-req-lbl">最新进展</span><div class="insp-req-val md-prose">${renderMarkdown(t.latestProgress, t.id)}</div></div>`);
+      }
+      if (hasNotes) {
+        blocks.push(`<div class="insp-req-field"><span class="insp-req-lbl">派发补充说明</span><div class="insp-req-val md-prose">${renderMarkdown(t.extraNotes, t.id)}</div></div>`);
+      }
+      if (subs.length) {
+        blocks.push(`<div class="insp-req-field"><span class="insp-req-lbl">打包子任务（${subs.length}）</span><ol class="insp-req-sublist">${subs.map(s => `<li>${esc(s.title || s.taskId || '')}${s.done ? ' ✓' : ''}</li>`).join('')}</ol></div>`);
+      }
+      if (!blocks.length) {
+        return `<div style="font-size:11.5px;color:var(--text-3)">暂无额外需求描述（可在详情中双击补充）</div>`;
+      }
+      return `<div class="insp-req-body">${blocks.join('')}</div>`;
+    }
+
+    const fullFields = displayFields.length ? displayFields : [{ k: '描述', v: '无额外描述' }];
+    return `
+      <div class="sheet-sec">
+        <h4>需求内容与派发说明</h4>
+        <dl class="kv-table">
+          ${fullFields.map(f => {
+            const isDesc = f.k === '描述' || f.k === '说明' || f.k === '需求描述';
+            return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd${isDesc ? ` class="kv-inline-dd" data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
+          }).join('')}
+          ${hasProgress ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
+          <div class="kv-tr"><dt>派发补充/备注</dt><dd class="kv-inline-dd ${hasNotes ? '' : 'is-empty-hint'}" data-inline-edit="extraNotes" data-inline-task="${esc(t.id)}" title="双击直接编辑本地备注">${hasNotes ? renderMarkdown(t.extraNotes, t.id) : '双击添加本地备注…'}</dd></div>
+          ${subs.length ? `<div class="kv-tr"><dt>打包子任务 (${subs.length})</dt><dd><ol class="insp-req-sublist">${subs.map(s => `<li>${esc(s.title || s.taskId || '')}${s.done ? '（已完成）' : ''}</li>`).join('')}</ol></dd></div>` : ''}
+        </dl>
+      </div>`;
+  }
+
+  function openTaskReqModal(taskId) {
+    const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    if (!t) return;
+    let layer = document.getElementById('taskReqModal');
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.id = 'taskReqModal';
+      layer.className = 'modal-layer';
+      layer.innerHTML = `
+        <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="taskReqModalTitle">
+          <div class="modal-hd">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+              <span class="sb-tag" id="taskReqModalBadge"></span>
+              <h3 id="taskReqModalTitle" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></h3>
+            </div>
+            <button type="button" class="icon-btn" id="btnCloseTaskReqModal" aria-label="关闭">✕</button>
+          </div>
+          <div class="req-modal-body" id="taskReqModalBody"></div>
+        </div>`;
+      layer.addEventListener('click', ev => {
+        if (ev.target === layer || ev.target.closest('#btnCloseTaskReqModal')) {
+          closeModalLayer(layer);
+        }
+      });
+      document.body.appendChild(layer);
+    }
+    const badgeEl = layer.querySelector('#taskReqModalBadge');
+    const titleEl = layer.querySelector('#taskReqModalTitle');
+    const bodyEl = layer.querySelector('#taskReqModalBody');
+    if (badgeEl) badgeEl.textContent = `${t.srcLbl || '任务'} · ${ST_LBL[t.st] || t.st}`;
+    if (titleEl) titleEl.textContent = t.title || '待办需求详情';
+    if (bodyEl) {
+      bodyEl.innerHTML = `
+        ${renderProvenanceStrip(t)}
+        ${renderTaskRequirementHTML(t, { compact: false })}
+        ${renderSourceMediaSection(t)}
+        ${renderCommentsSection(t)}`;
+      hydrateInlineImages(bodyEl);
+    }
+    openModalLayer(layer);
+  }
+
   function renderFocus() {
     const tasks = ui.snap.tasks || [];
     const t = tasks.find(x => x.id === ui.selectedId);
@@ -5047,7 +5416,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isChatFocus = curStreamView === 'steps';
     const cmtCount = taskCommentsList(t).length;
     const mediaCount = (t.sourceMedia || []).length;
-    const extrasTitle = `来源属性 · 评论 (${cmtCount})${mediaCount ? ` · 附件图 (${mediaCount})` : ''}`;
+    const extrasTitle = `需求内容 · 来源属性 · 评论 (${cmtCount})${mediaCount ? ` · 附件图 (${mediaCount})` : ''}`;
 
     $('#mainStage').innerHTML = `
       <div class="session-bar">
@@ -5059,6 +5428,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="sb-actions">
           ${desktopOpenBtn}
           ${desktopSyncBtn}
+          <button class="btn" data-open-req="${esc(t.id)}" title="查看该待办的完整需求内容、派发备注、附件图与评论">需求内容</button>
           <button class="btn" data-dt-reply="${esc(t.id)}" title="通过钉钉回复消息（AI 润色）">${ICONS.reply}回复钉钉</button>
           ${canClose ? `<button class="btn" data-open-close-task="${esc(t.id)}">${ICONS.check}${t.source === 'yunxiao' ? '流转 / 完结' : '完成 / 关闭'}</button>` : ''}
           ${t.st === 'archived' ? `<button class="btn primary" data-unarchive="${esc(t.id)}" title="将已归档任务恢复至待派发">恢复到待办</button>` : ''}
@@ -5087,11 +5457,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <details class="term-extras-det">
                     <summary class="term-extras-sum"><span>${esc(extrasTitle)}</span><span>点击展开 ▾</span></summary>
                     <div class="term-extras-body">
+                      ${renderTaskRequirementHTML(t, { compact: false })}
                       ${renderProvenanceStrip(t)}
                       ${renderSourceMediaSection(t)}
                       ${renderCommentsSection(t)}
                     </div>
                   </details>` : `
+                  <details class="term-extras-det" style="margin-top:12px">
+                    <summary class="term-extras-sum"><span>需求内容与派发说明</span><span>点击展开 ▾</span></summary>
+                    <div class="term-extras-body">
+                      ${renderTaskRequirementHTML(t, { compact: false })}
+                    </div>
+                  </details>
                   <div style="margin-top:14px">${renderSourceMediaSection(t)}</div>
                   <div style="margin-top:14px">${renderCommentsSection(t)}</div>`}
               </div>
@@ -5158,6 +5535,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           })()}
         </div>
         <aside class="inspector">
+          <div class="insp-sec">
+            <div class="insp-hd"><span>需求内容</span><button type="button" class="sb-mini-act" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、附件图与评论">放大查看</button></div>
+            ${renderTaskRequirementHTML(t, { compact: true })}
+          </div>
           <div class="insp-sec">
             <div class="insp-hd">来源溯源</div>
             <div class="insp-kv"><span>来源</span><strong>${esc(t.srcLbl)}</strong></div>
@@ -5265,7 +5646,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const wsRect = ws.getBoundingClientRect();
     const sbEl = $('#sbScroll');
     const sbRect = sbEl ? sbEl.getBoundingClientRect() : null;
-    const stageEl = $('#mainStage');
+    const stageEl = $('#matrixWrap') || $('#mainStage');
     const stageRect = stageEl ? stageEl.getBoundingClientRect() : null;
     const panes = [...document.querySelectorAll('#mainStage .m-pane[data-zoom]')];
     if (!panes.length) { svg.innerHTML = ''; delete svg.dataset.geomSig; return; }
@@ -5336,8 +5717,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     lastMatrixHotTid = '';
   }
 
-  function getMatrixTasks() {
-    return (ui.snap?.tasks || []).filter(t => t.st === 'needs_me' || t.st === 'running' || t.st === 'review' || t.st === 'paused').slice(0, 4);
+  function getMatrixTasks(snap = ui.snap) {
+    const all = (snap?.tasks || []).filter(t => t.st === 'needs_me' || t.st === 'running' || t.st === 'review' || t.st === 'paused');
+    // Match sidebar top-to-bottom order (attention/review first, then running) so Matrix cables stay clean and uncrossed.
+    const attn = [];
+    const running = [];
+    for (const t of all) {
+      if (t.st === 'running') running.push(t);
+      else attn.push(t);
+    }
+    return [...attn, ...running];
   }
 
   function getMatrixPaneView(t) {
@@ -5451,6 +5840,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <button type="button" class="${view === 'chat' ? 'active' : ''}" data-m-set-view="chat" data-target-task="${esc(t.id)}">对话</button>
             </div>` : ''}
             ${view === 'term' && t.liveScreen ? `<button type="button" class="sb-mini-act" data-copy-term="${esc(t.id)}" title="复制终端画面">复制</button>` : ''}
+            <button type="button" class="sb-mini-act" data-open-req="${esc(t.id)}" title="查看该待办的完整需求内容">需求</button>
             ${(totalCount > 1 || isMax) ? `<button type="button" class="sb-mini-act" data-m-max="${esc(t.id)}" title="${isMax ? '恢复多屏网格视图' : '在盯盘内放大单屏操作'}">${isMax ? '恢复分屏' : '放大'}</button>` : ''}
             <button type="button" class="sb-mini-act" data-focus-task="${esc(t.id)}" title="切换到聚焦详情页">聚焦 →</button>
           </div>
@@ -5702,6 +6092,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function renderMatrix() {
     const focusState = captureFocusState();
+    const prevWrapEl = $('#matrixWrap');
+    const prevWrapTop = prevWrapEl ? prevWrapEl.scrollTop : 0;
     const prevScrolls = {};
     document.querySelectorAll('#matrixWrap .m-pane').forEach(p => {
       const tid = p.dataset.zoom;
@@ -5721,12 +6113,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.matrixMaxTaskId = '';
     }
     const hasMax = Boolean(ui.matrixMaxTaskId);
+    const isCompact = ui.matrixDensity === 'compact';
+    const needsScroll = !hasMax && (isCompact ? list.length > 9 : list.length > 4);
+    const compactMany = !hasMax && isCompact && list.length > 6 && list.length <= 9;
+    const runCnt = list.filter(t => t.st === 'running').length;
+    const attnCnt = list.length - runCnt;
     ui.lastMatrixSig = computeMatrixSig(list);
     $('#mainStage').innerHTML = `
-      <div class="matrix-wrap${list.length === 1 ? ' is-single' : ''}${hasMax ? ' has-max' : ''}" id="matrixWrap">
+      <div class="matrix-toolbar">
+        <div class="matrix-tb-l">
+          <span class="matrix-tb-count">盯盘共 ${list.length} 个</span>
+          ${runCnt ? `<span class="matrix-tb-chip"><i class="s-dot run pulse"></i>执行中 ${runCnt}</span>` : ''}
+          ${attnCnt ? `<span class="matrix-tb-chip"><i class="s-dot ok"></i>待确认/验收 ${attnCnt}</span>` : ''}
+          ${needsScroll ? `<span style="font-size:11px;color:var(--text-3)">向下滚动查看全部</span>` : ''}
+        </div>
+        <div class="matrix-tb-r">
+          ${hasMax ? `<button type="button" class="term-btn" data-matrix-unmax="1">退出放大</button>` : ''}
+          <div class="matrix-density-seg" role="group" aria-label="盯盘布局密度">
+            <button type="button" class="${!isCompact ? 'active' : ''}" data-matrix-density="comfortable" title="2 列舒适尺寸，超过 4 个纵向滚动">2列滚动</button>
+            <button type="button" class="${isCompact ? 'active' : ''}" data-matrix-density="compact" title="3 列紧凑小窗格，同屏可看 6~9 个终端">紧凑3列</button>
+          </div>
+        </div>
+      </div>
+      <div class="matrix-wrap${list.length === 1 ? ' is-single' : ''}${isCompact ? ' is-compact' : ''}${compactMany ? ' has-compact-many' : ''}${needsScroll ? ' has-scroll' : ''}${hasMax ? ' has-max' : ''}" id="matrixWrap">
         ${list.map(renderMatrixPaneHTML).join('')}
       </div>`;
-    $('#matrixWrap')?.querySelectorAll('.m-pane').forEach(p => {
+    const wrapEl = $('#matrixWrap');
+    if (wrapEl && prevWrapTop > 0 && !hasMax) {
+      wrapEl.scrollTop = prevWrapTop;
+    }
+    wrapEl?.querySelectorAll('.m-pane').forEach(p => {
       const tid = p.dataset.zoom;
       const b = p.querySelector('.m-pane-body');
       if (!b) return;
@@ -5741,10 +6157,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       syncScrollBottomBtn(b);
     });
-    $('#matrixWrap')?.querySelectorAll('.term-cmd-input, .m-chat-input').forEach(el => autoGrowTextarea(el));
-    $('#matrixWrap')?.addEventListener('scroll', scheduleMatrixLinks, { passive: true });
+    wrapEl?.querySelectorAll('.term-cmd-input, .m-chat-input').forEach(el => autoGrowTextarea(el));
+    wrapEl?.addEventListener('scroll', scheduleMatrixLinks, { passive: true });
     scheduleMatrixLinks();
-    hydrateInlineImages($('#matrixWrap') || document);
+    hydrateInlineImages(wrapEl || document);
     restoreFocusState(focusState);
   }
 
@@ -6997,6 +7413,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const rt = ui.snap?.dingTalkRuntime || null;
       const dwsSt = ui.snap?.dwsStatus || null;
       const dwsInstalled = Boolean(dwsSt?.path);
+      const dwsChecking = Boolean(dwsSt?.checking);
       const dwsReady = Boolean(dwsSt?.ready);
       const activeDays = Array.isArray(cfg.dingTalkActiveDays) && cfg.dingTalkActiveDays.length ? cfg.dingTalkActiveDays : [1, 2, 3, 4, 5];
       const dayDefs = [[1,'周一'],[2,'周二'],[3,'周三'],[4,'周四'],[5,'周五'],[6,'周六'],[7,'周日']];
@@ -7007,11 +7424,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const rtOk = isNative ? (dwsReady && (!rt || !rt.lastError)) : dtSrc.ready;
       const rtTitle = isNative
         ? (!dwsInstalled ? '尚未安装钉钉 dws 组件（首次使用需一键安装）'
+          : dwsChecking ? '正在检测钉钉 dws 登录状态…'
           : !dwsReady ? '钉钉账号尚未扫码授权（请点下方扫码登录）'
           : (rt?.lastError ? '钉钉直收待检查' : (rt?.running ? (rt.inActiveTime ? '星舵钉钉直收运行中（当前在生效时段）' : '星舵钉钉直收待命（当前非生效时段）') : '星舵钉钉直收已就绪')))
         : (dtSrc.ready ? '钉钉 MCP 连通正常' : '钉钉 MCP 待检查');
       const rtDetail = isNative
         ? (!dwsInstalled ? '当前电脑未检测到 dws.exe，可点下方「一键下载安装 dws」自动从官方镜像安装并引导扫码。'
+          : dwsChecking ? '正在后台校验本机 dws 登录态，马上就绪…'
           : !dwsReady ? (dwsSt?.reason || '已检测到 dws 组件，点击「扫码登录钉钉」在浏览器完成扫码授权后即自动启用实时收消息。')
           : (rt?.lastError || `${dwsSt?.corpName ? dwsSt.corpName + ' · ' : ''}生效规则：${rt?.scheduleText || '周一至周五 09:00–22:00'} · 已智能判定 ${rt?.handledCount || 0} 条，建单 ${rt?.createdCount || 0} 条${rt?.agentEngine ? ' · 引擎：' + rt.agentEngine : ''}${rt?.lastSyncAt ? ' · 上次巡检 ' + rt.lastSyncAt : ''}`))
         : (dtSrc.detail || dtSrc.reason || '');
@@ -7029,14 +7448,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         <div class="probe-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong><i class="s-dot ${rtOk ? 'ok' : 'err'}" style="margin-right:6px"></i>${esc(rtTitle)}</strong>
+            <strong><i class="s-dot ${rtOk ? 'ok' : (dwsChecking ? 'muted' : 'err')}" style="margin-right:6px"></i>${esc(rtTitle)}</strong>
             <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-3)">${esc(dwsSt?.version ? `${modeLbl} · ${dwsSt.version}` : modeLbl)}</span>
           </div>
           <div style="color:var(--text-2);font-size:11.5px;line-height:1.5">${esc(rtDetail)}</div>
           ${isNative ? `
             <div style="display:flex;flex-wrap:wrap;gap:6px;padding-top:4px">
               ${!dwsInstalled ? `<button class="btn primary" type="button" id="btnInstallDWS" ${ui.dwsInstalling ? 'disabled' : ''} style="height:26px;font-size:11.5px">${ui.dwsInstalling ? '正在下载安装 dws...' : '一键下载安装 dws'}</button>` : ''}
-              ${dwsInstalled && !dwsReady ? `<button class="btn primary" type="button" id="btnLoginDWS" ${ui.dwsLoggingIn ? 'disabled' : ''} style="height:26px;font-size:11.5px">${ui.dwsLoggingIn ? '等待浏览器扫码...' : '扫码登录钉钉'}</button>` : ''}
+              ${dwsInstalled && !dwsReady && !dwsChecking ? `<button class="btn primary" type="button" id="btnLoginDWS" ${ui.dwsLoggingIn ? 'disabled' : ''} style="height:26px;font-size:11.5px">${ui.dwsLoggingIn ? '等待浏览器扫码...' : '扫码登录钉钉'}</button>` : ''}
               ${dwsReady ? `<button class="btn" type="button" id="btnLoginDWS" ${ui.dwsLoggingIn ? 'disabled' : ''} style="height:24px;font-size:11px">${ui.dwsLoggingIn ? '等待浏览器扫码...' : '重新扫码 / 切换企业'}</button>` : ''}
               ${dwsInstalled ? `<button class="btn" type="button" id="btnInstallDWS" ${ui.dwsInstalling ? 'disabled' : ''} style="height:24px;font-size:11px">${ui.dwsInstalling ? '正在更新 dws...' : '更新 / 重装 dws'}</button>` : ''}
             </div>` : ''}
@@ -8314,8 +8733,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'closeCloseTask' || id === 'cancelCloseTask') { closeModalLayer($('#closeTaskModal')); return; }
+    if (id === 'btnCtSubsAll' || id === 'btnCtSubsNone') {
+      const want = id === 'btnCtSubsAll';
+      $('#ctBatchSubsList')?.querySelectorAll('input[data-ct-sub-id]').forEach(cb => { cb.checked = want; });
+      updateBatchSubsConfirmHint();
+      return;
+    }
     if (id === 'confirmCloseTask' && ui.closeTaskId) {
       const tid = ui.closeTaskId;
+      const mode = ui.closeTaskMode || 'close';
       const t = (ui.snap?.tasks || []).find(x => x.id === tid);
       const noteVal = $('#ctNote')?.value || '';
       const syncRemote = $('#ctRemoteWrap')?.style.display !== 'none' && Boolean($('#ctSyncRemote')?.checked);
@@ -8325,21 +8751,40 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? (stSel.selectedOptions[0].dataset.stName || stSel.selectedOptions[0].textContent || '').trim()
         : '';
       const openDtAfter = $('#ctDingTalkReplyWrap')?.style.display !== 'none' && Boolean($('#ctOpenDtReply')?.checked);
+      const isBatch = Array.isArray(t?.subtasks) && t.subtasks.length > 0 && $('#ctBatchSubsWrap')?.style.display !== 'none';
+      const subChecks = isBatch ? [...($('#ctBatchSubsList')?.querySelectorAll('input[data-ct-sub-id]') || [])] : [];
+      const selectedSubtaskIds = isBatch ? subChecks.filter(cb => cb.checked).map(cb => cb.dataset.ctSubId) : null;
+      const uncheckedCnt = isBatch ? (subChecks.length - selectedSubtaskIds.length) : 0;
+
       await runGuardedAction('lifecycle:' + tid, $('#confirmCloseTask'), async () => {
         try {
-          const snap = await callBackend('closeTask', {
-            taskId: tid,
-            note: noteVal,
-            syncRemote,
-            statusId,
-            statusName,
-          });
-          closeModalLayer($('#closeTaskModal'));
-          setSnapshot(snap);
-          toast(statusName && syncRemote ? `已流转至「${statusName}」并完结任务` : '任务已完结');
+          if (mode === 'accept') {
+            const payload = { taskId: tid, writeback: syncRemote, note: noteVal, statusId, statusName };
+            if (isBatch) payload.subtaskIds = selectedSubtaskIds;
+            const res = await callBackend('reviewAccept', payload);
+            closeModalLayer($('#closeTaskModal'));
+            if ($('#wbEditInput')) $('#wbEditInput').value = '';
+            delete ui.drafts['wb:' + tid];
+            delete ui.drafts['rvst:' + tid];
+            if (res?.snapshot) setSnapshot(res.snapshot);
+            const batchMsg = isBatch
+              ? (uncheckedCnt > 0 ? `批处理已验收（${selectedSubtaskIds.length} 项完成，${uncheckedCnt} 项已退回待派发）` : `批处理及全部 ${selectedSubtaskIds.length} 个子项已完成`)
+              : '';
+            toast(res?.hint || batchMsg || (syncRemote ? '已验收并完成回写' : '已标记仅本地完成'));
+          } else {
+            const payload = { taskId: tid, note: noteVal, syncRemote, statusId, statusName };
+            if (isBatch) payload.subtaskIds = selectedSubtaskIds;
+            const snap = await callBackend('closeTask', payload);
+            closeModalLayer($('#closeTaskModal'));
+            setSnapshot(snap);
+            const batchMsg = isBatch
+              ? (uncheckedCnt > 0 ? `批处理已完结（${selectedSubtaskIds.length} 项完成，${uncheckedCnt} 项已退回待派发）` : `批处理及全部 ${selectedSubtaskIds.length} 个子项已完成`)
+              : '';
+            toast(batchMsg || (statusName && syncRemote ? `已流转至「${statusName}」并完结任务` : '任务已完结'));
+          }
           if (openDtAfter && t) {
             openDingTalkReplyModal(tid);
-            if (noteVal.trim() && $('#dtReplyText')) $('#dtReplyText').value = noteVal.trim();
+            if (noteVal.trim() && $('#dtReplyText')) $('#dtReplyText').value = formatDingTalkPlainDraft(noteVal.trim());
           }
         } catch (err) { toast('操作失败：' + (err?.message || err)); }
       });
@@ -8585,14 +9030,37 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnReprobeDws') { refreshDwsStatus(); return; }
     const dtModeBtn = e.target.closest('[data-dt-mode]');
     if (dtModeBtn) {
-      ui.dtReplyMode = dtModeBtn.dataset.dtMode;
-      $('#dtTargetModeSeg').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === dtModeBtn));
-      const t = (ui.snap.tasks || []).find(x => x.id === ui.dtReplyTaskId);
-      $('#dtTargetLbl').textContent = ui.dtReplyMode === 'dm' ? '单聊收件人姓名 / 花名' : '目标群聊名称 / 会话 ID';
-      $('#btnDtSearchGroup').style.display = ui.dtReplyMode === 'dm' ? 'none' : 'inline-flex';
-      if (t) {
-        $('#dtTargetInput').value = ui.dtReplyMode === 'dm' ? (t.sourceRequester || '') : (t.sourceChannel || t.dingTalkAnchor || '');
+      const nextMode = dtModeBtn.dataset.dtMode;
+      if (nextMode !== ui.dtReplyMode) {
+        ui.dtReplyMode = nextMode;
+        const t = (ui.snap.tasks || []).find(x => x.id === ui.dtReplyTaskId);
+        const ctx = ui.dtReplyCtx;
+        if (nextMode === 'dm') {
+          if (ctx?.sourceMode === 'dm') {
+            $('#dtTargetInput').value = ctx.targetName || t?.sourceRequester || '';
+            ui.dtReplyTargetId = ctx.targetId || ctx.refSenderId || '';
+          } else {
+            const reqName = ctx?.refSenderName || t?.sourceRequester || '';
+            $('#dtTargetInput').value = reqName;
+            ui.dtReplyTargetId = ctx?.refSenderId || findDtPersonIdByName(reqName) || '';
+          }
+        } else {
+          if (ctx?.sourceMode === 'group') {
+            $('#dtTargetInput').value = ctx.targetName || t?.sourceChannel || '';
+            ui.dtReplyTargetId = ctx.targetId || ctx.refConvId || '';
+            if (ctx.groupMembers?.length) ui.dtReplyGroupMembers = ctx.groupMembers;
+            if (!ui.dtReplyMentions.length && ctx.defaultMention?.openDingTalkId) {
+              ui.dtReplyMentions = [{ ...ctx.defaultMention }];
+            }
+          } else {
+            $('#dtTargetInput').value = '';
+            ui.dtReplyTargetId = '';
+            ui.dtReplyGroupMembers = [];
+          }
+        }
       }
+      renderDtReplyControls();
+      renderDtTargetPicker(false);
       return;
     }
     const dtStyleBtn = e.target.closest('[data-dt-style]');
@@ -8605,30 +9073,110 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnDtPolish') { runDingTalkPolish(); return; }
+    if (id === 'btnDtTogglePicker') {
+      const box = $('#dtGroupResults');
+      if (box && box.style.display !== 'none') {
+        box.style.display = 'none';
+      } else {
+        ui.dtTargetFiltering = false;
+        renderDtTargetPicker(true);
+        if (!ui.dtDir && !ui.dtDirLoading) ensureDtDirectory(false);
+      }
+      return;
+    }
+    if (id === 'btnDtRefreshDir') {
+      ensureDtDirectory(true);
+      return;
+    }
     if (id === 'btnDtSearchGroup') {
-      const q = ($('#dtTargetInput')?.value || '').trim() || '群';
+      const q = ($('#dtTargetInput')?.value || '').trim();
       const box = $('#dtGroupResults');
       const gSeq = ++ui.dtGroupSeq;
-      box.style.display = 'flex';
-      box.innerHTML = '<span style="font-size:11px;color:var(--text-3)">正在通过 dws 搜索群聊...</span>';
+      box.style.display = 'block';
+      box.innerHTML = '<div class="dt-picker-empty">正在通过 dws 搜索群聊...</div>';
       try {
-        const list = await callBackend('searchDingTalkGroups', { query: q });
+        const list = await callBackend('searchDingTalkGroups', { query: q || '群' });
         if (gSeq !== ui.dtGroupSeq) return;
         if (!list || !list.length) {
-          box.innerHTML = '<span style="font-size:11px;color:var(--text-3)">未搜到匹配群聊，可尝试更短关键词或直接手填群名</span>';
+          box.innerHTML = '<div class="dt-picker-empty">未搜到匹配群聊，可尝试更短关键词或直接手填群名</div>';
         } else {
-          box.innerHTML = list.map(g => `<button class="chip-toggle" data-pick-dt-group="${esc(g.id || g.name)}" data-pick-dt-name="${esc(g.name)}">${esc(g.name)}${g.memberCount ? ` (${g.memberCount}人)` : ''}</button>`).join('');
+          box.innerHTML = `<div class="dt-picker-hd"><span>搜索结果（${list.length} 个群聊）</span><button type="button" class="sb-mini-act" id="btnDtRefreshDir">刷新列表</button></div>` +
+            `<div class="dt-picker-list">${list.map(g => {
+              const act = ui.dtReplyTargetId && g.id && ui.dtReplyTargetId === g.id;
+              return `<button type="button" class="dt-picker-item${act ? ' is-active' : ''}" data-pick-dt-group="${esc(g.id || '')}" data-pick-dt-name="${esc(g.name)}"><span class="dt-picker-name">${esc(g.name)}</span>${g.memberCount ? `<span class="dt-picker-meta">${g.memberCount}人</span>` : ''}</button>`;
+            }).join('')}</div>`;
         }
       } catch (err) {
         if (gSeq !== ui.dtGroupSeq) return;
-        box.innerHTML = `<span style="font-size:11px;color:var(--warn)">${esc(err?.message || err)}</span>`;
+        box.innerHTML = `<div class="dt-picker-empty" style="color:var(--warn)">${esc(err?.message || err)}</div>`;
       }
       return;
     }
     const pickGrp = e.target.closest('[data-pick-dt-group]');
     if (pickGrp) {
-      $('#dtTargetInput').value = pickGrp.dataset.pickDtName || pickGrp.dataset.pickDtGroup;
+      const gid = pickGrp.dataset.pickDtGroup || '';
+      const gname = pickGrp.dataset.pickDtName || gid;
+      $('#dtTargetInput').value = gname;
+      ui.dtReplyTargetId = gid;
       $('#dtGroupResults').style.display = 'none';
+      // Clear mentions from another group unless switching back to original group
+      if (gid && ui.dtReplyCtx?.refConvId && gid !== ui.dtReplyCtx.refConvId) {
+        ui.dtReplyMentions = [];
+      }
+      renderDtReplyControls();
+      loadDtGroupMembers(gid, gname);
+      return;
+    }
+    const pickPerson = e.target.closest('[data-pick-dt-person]');
+    if (pickPerson) {
+      const oid = pickPerson.dataset.pickDtPerson || '';
+      const pname = pickPerson.dataset.pickDtPname || oid;
+      $('#dtTargetInput').value = pname;
+      ui.dtReplyTargetId = oid;
+      $('#dtGroupResults').style.display = 'none';
+      renderDtReplyControls();
+      return;
+    }
+    if (id === 'btnDtAtAll') {
+      ui.dtReplyAtAll = !ui.dtReplyAtAll;
+      renderDtReplyControls();
+      return;
+    }
+    if (id === 'btnDtToggleMentionList') {
+      const mp = $('#dtMentionPicker');
+      if (mp && mp.style.display !== 'none') {
+        mp.style.display = 'none';
+      } else {
+        renderDtMentionPicker(true);
+        if (!ui.dtReplyGroupMembers.length && (ui.dtReplyTargetId || $('#dtTargetInput')?.value?.trim())) {
+          loadDtGroupMembers(ui.dtReplyTargetId, $('#dtTargetInput')?.value?.trim() || '');
+        } else if (!ui.dtDir && !ui.dtDirLoading) {
+          ensureDtDirectory(false);
+        }
+      }
+      return;
+    }
+    const toggleMentionBtn = e.target.closest('[data-toggle-dt-mention]');
+    if (toggleMentionBtn) {
+      const oid = toggleMentionBtn.dataset.toggleDtMention || '';
+      const nm = toggleMentionBtn.dataset.mentionName || oid;
+      if (oid) {
+        const idx = ui.dtReplyMentions.findIndex(m => m.openDingTalkId === oid);
+        if (idx >= 0) ui.dtReplyMentions.splice(idx, 1);
+        else ui.dtReplyMentions.push({ openDingTalkId: oid, name: nm });
+        if ($('#dtMentionSearch')) $('#dtMentionSearch').value = '';
+        renderDtReplyControls();
+        renderDtMentionPicker(true);
+      }
+      return;
+    }
+    const rmMentionBtn = e.target.closest('[data-rm-dt-mention]');
+    if (rmMentionBtn) {
+      const oid = rmMentionBtn.dataset.rmDtMention || '';
+      if (oid === '__ALL__') ui.dtReplyAtAll = false;
+      else ui.dtReplyMentions = ui.dtReplyMentions.filter(m => m.openDingTalkId !== oid);
+      renderDtReplyControls();
+      if ($('#dtMentionPicker')?.style.display !== 'none') renderDtMentionPicker(true);
       return;
     }
     if (id === 'btnDtCopyTarget') {
@@ -8647,6 +9195,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const content = ($('#dtReplyText')?.value || '').trim();
       const target = ($('#dtTargetInput')?.value || '').trim();
       if (!content) { toast('请先填写或 AI 润色回复正文'); return; }
+      const canQuoteNow = canQuoteCurrentDtTarget();
+      const quoteOn = Boolean(canQuoteNow && $('#dtQuoteToggle')?.checked);
+      if (!target && !ui.dtReplyTargetId && !quoteOn) {
+        toast(ui.dtReplyMode === 'dm' ? '请先选择或输入单聊人员' : '请先选择或输入目标群聊');
+        $('#dtTargetInput')?.focus();
+        return;
+      }
       const btn = $('#btnDtSend');
       const reqTaskId = ui.dtReplyTaskId;
       ui.dtSending = true;
@@ -8656,8 +9211,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           taskId: reqTaskId,
           targetMode: ui.dtReplyMode,
           target,
+          targetId: ui.dtReplyTargetId || '',
           content,
           aiTag: Boolean($('#dtAiTag')?.checked),
+          quote: quoteOn,
+          refMsgId: quoteOn ? (ui.dtReplyCtx?.refMsgId || '') : '',
+          refConvId: quoteOn ? (ui.dtReplyCtx?.refConvId || '') : '',
+          refSenderId: quoteOn ? (ui.dtReplyCtx?.refSenderId || '') : '',
+          mentions: ui.dtReplyMode === 'group' ? ui.dtReplyMentions : [],
+          atAll: ui.dtReplyMode === 'group' && Boolean(ui.dtReplyAtAll),
         });
         if (ui.dtReplyTaskId === reqTaskId) closeDingTalkReplyModal();
         toast(res?.message || (res?.sent ? '已发送到钉钉' : '已复制回复并打开钉钉'));
@@ -9192,6 +9754,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (item?.st === 'inbox') ui.lastCheckedInboxId = tid;
       activatePanel('tasks'); return;
     }
+    const openReqBtn = e.target.closest('[data-open-req]');
+    if (openReqBtn) {
+      e.stopPropagation();
+      openTaskReqModal(openReqBtn.dataset.openReq);
+      return;
+    }
     const odDeskEarly = e.target.closest('[data-open-desktop]');
     if (odDeskEarly) {
       e.stopPropagation();
@@ -9257,6 +9825,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ui.matrixKeysOpen.has(tid)) ui.matrixKeysOpen.delete(tid);
       else ui.matrixKeysOpen.add(tid);
       document.querySelector(`[data-m-keys="${CSS.escape(tid)}"]`)?.classList.toggle('open', ui.matrixKeysOpen.has(tid));
+      return;
+    }
+    const mDensityBtn = e.target.closest('[data-matrix-density]');
+    if (mDensityBtn) {
+      e.stopPropagation();
+      const mode = mDensityBtn.dataset.matrixDensity === 'compact' ? 'compact' : 'comfortable';
+      if (ui.matrixDensity !== mode) {
+        ui.matrixDensity = mode;
+        try { localStorage.setItem('starhelm_matrix_density', mode); } catch (_) {}
+        renderMatrix();
+      }
+      return;
+    }
+    const mUnmaxBtn = e.target.closest('[data-matrix-unmax]');
+    if (mUnmaxBtn) {
+      e.stopPropagation();
+      if (ui.matrixMaxTaskId) {
+        ui.matrixMaxTaskId = '';
+        renderMatrix();
+      }
       return;
     }
     const mMaxBtn = e.target.closest('[data-m-max]');
@@ -9470,6 +10058,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
+    const tuiActBtn = e.target.closest('[data-tui-act-delta]');
+    if (tuiActBtn) {
+      e.stopPropagation();
+      const delta = Number(tuiActBtn.dataset.tuiActDelta || 0);
+      const bodyEl = tuiActBtn.closest('#termScreenBody, [data-m-term-body]');
+      const tid = bodyEl?.dataset?.mTermBody || $('#termShell')?.dataset?.termTask || ui.selectedId;
+      const moveSeq = delta !== 0 ? (delta > 0 ? '\x1b[C' : '\x1b[D').repeat(Math.min(Math.abs(delta), 8)) : '';
+      if (moveSeq) {
+        sendTermPayload(tid, { text: moveSeq, raw: true });
+      }
+      sendTermPayload(tid, { text: '\r', raw: true });
+      return;
+    }
     const tuiKbdBtn = e.target.closest('[data-tui-kbd]');
     if (tuiKbdBtn) {
       e.stopPropagation();
@@ -9486,7 +10087,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     // Click inside terminal viewport (Focus or Matrix) without selecting text -> auto-focus its zero-lag prompt input!
     const clickedTermBody = e.target.closest?.('#termScreenBody, [data-m-term-body]');
-    if (clickedTermBody && !e.target.closest?.('[data-open-url], [data-open-local-file], [data-open-local-image], [data-tui-pick-idx], [data-tui-kbd]')) {
+    if (clickedTermBody && !e.target.closest?.('[data-open-url], [data-open-local-file], [data-open-local-image], [data-tui-pick-idx], [data-tui-kbd], [data-tui-act-delta]')) {
       const selTxt = window.getSelection?.()?.toString() || '';
       if (!selTxt) {
         const inp = clickedTermBody.id === 'termScreenBody'
@@ -9777,10 +10378,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const acc = e.target.closest('[data-accept]');
     if (acc) {
       const tid = acc.dataset.accept;
+      const tObj = (ui.snap?.tasks || []).find(x => x.id === tid);
+      const wbInp = $('#wbEditInput');
+      const note = wbInp?.value || '';
+      const wb = acc.dataset.wb === '1';
+      // Batch task: open the subtask checklist confirmation modal (all checked by default) so user can pick which subtasks completed!
+      if (tObj && Array.isArray(tObj.subtasks) && tObj.subtasks.length > 0) {
+        openCloseTaskModal(tObj, { mode: 'accept', writeback: wb, note: note || cleanLegacyWritebackText(tObj.wb || '') });
+        return;
+      }
       await runGuardedAction('lifecycle:' + tid, acc, async () => {
-        const wbInp = $('#wbEditInput');
-        const note = wbInp?.value || '';
-        const wb = acc.dataset.wb === '1';
         const stSel = wb ? $('#rvTargetStatus') : null;
         const statusId = stSel ? (stSel.value || '') : '';
         const statusName = stSel ? (stSel.selectedOptions?.[0]?.dataset?.stName || '') : '';
@@ -10409,34 +11016,290 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function findDtPersonIdByName(rawName) {
+    const q = String(rawName || '').trim().toLowerCase();
+    if (!q) return '';
+    const pool = [...(ui.dtReplyGroupMembers || []), ...(ui.dtDir?.people || [])];
+    for (const p of pool) {
+      if (!p?.openDingTalkId) continue;
+      if ([p.name, p.nick, p.displayName].some(v => String(v || '').trim().toLowerCase() === q)) {
+        return p.openDingTalkId;
+      }
+    }
+    return '';
+  }
+
+  function canQuoteCurrentDtTarget() {
+    const ctx = ui.dtReplyCtx;
+    if (!ctx || !ctx.canQuote || !ctx.refMsgId) return false;
+    if (ctx.sourceMode !== ui.dtReplyMode) return false;
+    const curVal = ($('#dtTargetInput')?.value || '').trim();
+    if (ui.dtReplyMode === 'group') {
+      if (ui.dtReplyTargetId && ctx.refConvId) return ui.dtReplyTargetId === ctx.refConvId;
+      if (curVal && ctx.targetName) return curVal === ctx.targetName;
+      return true;
+    }
+    if (ui.dtReplyTargetId && ctx.refSenderId) return ui.dtReplyTargetId === ctx.refSenderId;
+    if (curVal && ctx.targetName) return curVal === ctx.targetName;
+    return true;
+  }
+
+  function renderDtReplyControls() {
+    const isDm = ui.dtReplyMode === 'dm';
+    $('#dtTargetModeSeg')?.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.dtMode === ui.dtReplyMode));
+    const lbl = $('#dtTargetLbl');
+    if (lbl) lbl.textContent = isDm ? '单聊人员（可搜索或从列表选择）' : '目标群聊（可搜索或从列表选择）';
+    const inp = $('#dtTargetInput');
+    if (inp) inp.placeholder = isDm ? '点击选择人员，或输入姓名 / 花名筛选...' : '点击选择群聊，或输入群名称筛选...';
+    const searchBtn = $('#btnDtSearchGroup');
+    if (searchBtn) searchBtn.style.display = isDm ? 'none' : 'inline-flex';
+    const pickerBtn = $('#btnDtTogglePicker');
+    if (pickerBtn) pickerBtn.textContent = isDm ? '选择人员' : '选择群聊';
+
+    // Quote preview box (only active when replying to the original DingTalk conversation)
+    const quoteBox = $('#dtQuoteBox');
+    const canQ = canQuoteCurrentDtTarget();
+    if (quoteBox) {
+      quoteBox.style.display = canQ ? 'flex' : 'none';
+      if (canQ) {
+        const ctx = ui.dtReplyCtx;
+        const who = ctx.refSenderName ? `${ctx.refSenderName}：` : '';
+        const txt = ctx.refText || '将自动引用该待办对应的原钉钉消息';
+        const prev = $('#dtQuotePreview');
+        if (prev) prev.textContent = `${who}${txt}`;
+      }
+    }
+
+    // Group @mention section
+    const mSec = $('#dtMentionSection');
+    if (mSec) {
+      mSec.style.display = isDm ? 'none' : 'flex';
+      if (!isDm) {
+        const atAllBtn = $('#btnDtAtAll');
+        if (atAllBtn) atAllBtn.classList.toggle('is-on', Boolean(ui.dtReplyAtAll));
+        const chipsEl = $('#dtMentionChips');
+        if (chipsEl) {
+          const chips = [];
+          if (ui.dtReplyAtAll) {
+            chips.push(`<span class="dt-mention-chip is-all">@所有人<button type="button" data-rm-dt-mention="__ALL__" title="移除">×</button></span>`);
+          }
+          for (const m of ui.dtReplyMentions) {
+            chips.push(`<span class="dt-mention-chip">@${esc(m.name || m.openDingTalkId)}<button type="button" data-rm-dt-mention="${esc(m.openDingTalkId)}" title="移除">×</button></span>`);
+          }
+          chipsEl.innerHTML = chips.join('');
+        }
+      }
+    }
+  }
+
+  function formatDingTalkPlainDraft(raw) {
+    let text = String(raw || '').replace(/\r\n/g, '\n').trim();
+    if (!text) return '';
+    // If agent summary includes a dedicated ready-to-send DingTalk notice section, extract its clean body directly!
+    const noticeMatch = text.match(/(?:^|\n)#{1,6}\s*[^\n]*(?:可直接发(?:群|钉钉)|钉钉回复|群内回复|复测通知|群通知)[^\n]*\n+([\s\S]+)$/);
+    if (noticeMatch && noticeMatch[1].trim().length >= 12) {
+      text = noticeMatch[1].trim();
+    }
+    const lines = text.split('\n');
+    const out = [];
+    for (let rawLn of lines) {
+      let ln = rawLn.trimEnd();
+      const tr = ln.trim();
+      // Drop horizontal rules & code fence delimiters
+      if (/^[-*_─━═]{3,}$/.test(tr) || /^```[A-Za-z0-9_+-]*$/.test(tr)) continue;
+      // Strip markdown heading prefixes; drop pure meta-label headings like "可直接发群里的复测通知（纯文本）"
+      const mHead = tr.match(/^#{1,6}\s+(.+)$/);
+      if (mHead) {
+        const hTxt = mHead[1].replace(/\*\*|__|`/g, '').trim();
+        if (/^(?:可直接发|钉钉回复|回复正文|复测通知|群内通知|纯文本)/.test(hTxt)) continue;
+        ln = hTxt;
+      }
+      // Strip blockquote prefix
+      ln = ln.replace(/^\s*>\s?/, '');
+      // Convert markdown links: keep readable URL for http(s), drop local file:/// URIs
+      ln = ln.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, lbl, href) => {
+        if (/^file:\/\/\//i.test(href) || lbl.trim() === href.trim()) return lbl;
+        if (/^https?:\/\//i.test(href)) return `${lbl} (${href})`;
+        return lbl;
+      });
+      // Strip inline markdown styling (**bold**, __bold__, ~~strike~~, `code`, *italic*)
+      ln = ln.replace(/\*\*([^*\n]+)\*\*/g, '$1')
+        .replace(/__([^_\n]+)__/g, '$1')
+        .replace(/~~([^~\n]+)~~/g, '$1')
+        .replace(/`([^`\n]+)`/g, '$1')
+        .replace(/(^|[\s(（\[「『:：,，])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?=[\s)）\]」』.,;:!?。，；：！？]|$)/g, '$1$2');
+      // Convert markdown bullet markers (- / *) into clean plain bullet
+      ln = ln.replace(/^(\s*)[-*]\s+(\S.*)$/, '$1• $2');
+      // Expand terminal tail pipe-separated milestone snapshots into clean lines
+      if (/[●○✓]\s+/.test(ln) && ln.includes(' | ')) {
+        const segs = ln.split(/\s+\|\s+/).map(s => s.replace(/^[●○✓]\s*/, '• ').trim()).filter(Boolean);
+        out.push(...segs);
+        continue;
+      }
+      out.push(ln);
+    }
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function renderDtTargetPicker(openForce) {
+    const box = $('#dtGroupResults');
+    if (!box) return;
+    if (!openForce && box.style.display === 'none') return;
+    box.style.display = 'block';
+    const q = ui.dtTargetFiltering ? ($('#dtTargetInput')?.value || '').trim().toLowerCase() : '';
+    const isDm = ui.dtReplyMode === 'dm';
+    if (ui.dtDirLoading && !ui.dtDir) {
+      box.innerHTML = `<div class="dt-picker-empty">正在加载钉钉${isDm ? '人员' : '群聊'}列表...</div>`;
+      return;
+    }
+    if (isDm) {
+      const allPeople = ui.dtDir?.people || [];
+      const filtered = q
+        ? allPeople.filter(p => [p.name, p.nick, p.displayName, p.groupName].some(v => String(v || '').toLowerCase().includes(q)))
+        : allPeople;
+      const shown = filtered.slice(0, 60);
+      box.innerHTML = `<div class="dt-picker-hd"><span>可选人员（${filtered.length} 人${q ? ' · 已筛选' : ' · 可在上方输入筛选'}）</span><button type="button" class="sb-mini-act" id="btnDtRefreshDir">刷新</button></div>` +
+        (shown.length
+          ? `<div class="dt-picker-list">${shown.map(p => {
+              const act = ui.dtReplyTargetId && ui.dtReplyTargetId === p.openDingTalkId;
+              return `<button type="button" class="dt-picker-item${act ? ' is-active' : ''}" data-pick-dt-person="${esc(p.openDingTalkId)}" data-pick-dt-pname="${esc(p.displayName || p.name)}"><span class="dt-picker-name">${esc(p.displayName || p.name)}</span>${p.groupName ? `<span class="dt-picker-meta">${esc(p.groupName)}</span>` : ''}</button>`;
+            }).join('')}</div>`
+          : `<div class="dt-picker-empty">${q ? '未找到匹配人员，可直接输入姓名或点右上角「刷新」' : '暂无缓存人员，请点右上角「刷新」或先确认 dws 已登录'}</div>`);
+      return;
+    }
+    const allGroups = ui.dtDir?.groups || [];
+    const filtered = q
+      ? allGroups.filter(g => String(g.name || '').toLowerCase().includes(q) || String(g.id || '').toLowerCase().includes(q))
+      : allGroups;
+    const shown = filtered.slice(0, 60);
+    box.innerHTML = `<div class="dt-picker-hd"><span>我的群聊（${filtered.length} 个${q ? ' · 已筛选' : ' · 可在上方输入筛选'}）</span><button type="button" class="sb-mini-act" id="btnDtRefreshDir">刷新</button></div>` +
+      (shown.length
+        ? `<div class="dt-picker-list">${shown.map(g => {
+            const act = ui.dtReplyTargetId && ui.dtReplyTargetId === g.id;
+            return `<button type="button" class="dt-picker-item${act ? ' is-active' : ''}" data-pick-dt-group="${esc(g.id)}" data-pick-dt-name="${esc(g.name)}"><span class="dt-picker-name">${esc(g.name)}</span>${g.memberCount ? `<span class="dt-picker-meta">${g.memberCount}人</span>` : ''}</button>`;
+          }).join('')}</div>`
+        : `<div class="dt-picker-empty">${q ? '本地列表未匹配，可点击上方「搜索群」远程搜索' : '暂无群聊列表，请点右上角「刷新」'}</div>`);
+  }
+
+  function renderDtMentionPicker(openForce) {
+    const box = $('#dtMentionPicker');
+    if (!box) return;
+    if (!openForce && box.style.display === 'none') return;
+    box.style.display = 'block';
+    const q = ($('#dtMentionSearch')?.value || '').trim().toLowerCase();
+    const pool = (ui.dtReplyGroupMembers && ui.dtReplyGroupMembers.length) ? ui.dtReplyGroupMembers : (ui.dtDir?.people || []);
+    const srcLabel = (ui.dtReplyGroupMembers && ui.dtReplyGroupMembers.length) ? '当前群成员' : '通讯录人员';
+    const filtered = q
+      ? pool.filter(p => [p.name, p.nick, p.displayName].some(v => String(v || '').toLowerCase().includes(q)))
+      : pool;
+    const shown = filtered.slice(0, 40);
+    const picked = new Set(ui.dtReplyMentions.map(m => m.openDingTalkId));
+    box.innerHTML = `<div class="dt-picker-hd"><span>${srcLabel}（${filtered.length} 人，点击可多选 @）</span></div>` +
+      (shown.length
+        ? `<div class="dt-picker-list is-chips">${shown.map(p => {
+            const on = picked.has(p.openDingTalkId);
+            return `<button type="button" class="dt-member-pill${on ? ' is-on' : ''}" data-toggle-dt-mention="${esc(p.openDingTalkId)}" data-mention-name="${esc(p.displayName || p.name)}">${on ? '✓ ' : '@'}${esc(p.displayName || p.name)}</button>`;
+          }).join('')}</div>`
+        : `<div class="dt-picker-empty">${ui.dtDirLoading ? '正在加载成员列表...' : '暂无可选成员（请先选择目标群聊）'}</div>`);
+  }
+
+  async function ensureDtDirectory(force) {
+    if (ui.dtDirLoading) return;
+    if (!force && ui.dtDir && (ui.dtDir.groups?.length || ui.dtDir.people?.length)) return;
+    ui.dtDirLoading = true;
+    if ($('#dtGroupResults')?.style.display !== 'none') renderDtTargetPicker(true);
+    try {
+      const dir = await callBackend('listDingTalkDirectory', { refresh: Boolean(force) });
+      if (dir) ui.dtDir = dir;
+    } catch {}
+    ui.dtDirLoading = false;
+    if ($('#dingTalkReplyModal')?.classList.contains('open')) {
+      if ($('#dtGroupResults')?.style.display !== 'none') renderDtTargetPicker(true);
+      if ($('#dtMentionPicker')?.style.display !== 'none') renderDtMentionPicker(true);
+    }
+  }
+
+  async function loadDtGroupMembers(groupId, groupName) {
+    const seq = ++ui.dtMemberSeq;
+    if (!groupId && !groupName) {
+      ui.dtReplyGroupMembers = [];
+      return;
+    }
+    try {
+      const list = await callBackend('listDingTalkGroupMembers', { groupId: groupId || '', groupName: groupName || '' });
+      if (seq !== ui.dtMemberSeq) return;
+      ui.dtReplyGroupMembers = Array.isArray(list) ? list : [];
+      if ($('#dingTalkReplyModal')?.classList.contains('open') && $('#dtMentionPicker')?.style.display !== 'none') {
+        renderDtMentionPicker(true);
+      }
+    } catch {}
+  }
+
   function openDingTalkReplyModal(taskId) {
     ui.polishSeq++;
+    const ctxSeq = ++ui.dtCtxSeq;
     const polishBtn = $('#btnDtPolish');
     if (polishBtn) { polishBtn.disabled = false; polishBtn.textContent = 'AI 一键润色'; }
     const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
     ui.dtReplyTaskId = taskId || '';
-    const hasGroup = Boolean(t?.sourceChannel && t.source === 'dingtalk_dida');
-    ui.dtReplyMode = hasGroup ? 'group' : (t?.sourceRequester ? 'dm' : 'group');
+    ui.dtReplyCtx = null;
+    ui.dtReplyTargetId = '';
+    ui.dtReplyMentions = [];
+    ui.dtReplyAtAll = false;
+    ui.dtReplyGroupMembers = [];
+
+    // Fast immediate mode inference before async dws context resolves
+    const isDtSource = Boolean(t && (t.source === 'dingtalk_dida' || t.dingTalkAnchor));
+    const looksDm = Boolean(t && (
+      t.dingTalkConvType === 'dm' ||
+      (isDtSource && (!t.sourceChannel || t.sourceChannel === '单聊' || (t.sourceRequester && t.sourceChannel === t.sourceRequester)))
+    ));
+    ui.dtReplyMode = isDtSource ? (looksDm ? 'dm' : 'group') : 'group';
     ui.dtReplyStyle = 'professional';
-    $('#dtTargetModeSeg').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.dtMode === ui.dtReplyMode));
     $('#dtStylePills').querySelectorAll('button').forEach(b => {
       const on = b.dataset.dtStyle === ui.dtReplyStyle;
       b.classList.toggle('on', on);
       b.classList.toggle('active', on);
     });
-    $('#dtTargetLbl').textContent = ui.dtReplyMode === 'dm' ? '单聊收件人姓名 / 花名' : '目标群聊名称 / 会话 ID';
-    $('#btnDtSearchGroup').style.display = ui.dtReplyMode === 'dm' ? 'none' : 'inline-flex';
-    $('#dtTargetInput').value = ui.dtReplyMode === 'dm'
-      ? (t?.sourceRequester || '')
-      : (t?.sourceChannel || t?.dingTalkAnchor || '');
+    $('#dtTargetInput').value = isDtSource
+      ? (ui.dtReplyMode === 'dm' ? (t?.sourceRequester || t?.sourceChannel || '') : (t?.sourceChannel || ''))
+      : '';
     $('#dtGroupResults').style.display = 'none';
+    if ($('#dtMentionPicker')) $('#dtMentionPicker').style.display = 'none';
+    if ($('#dtMentionSearch')) $('#dtMentionSearch').value = '';
+    if ($('#dtQuoteToggle')) $('#dtQuoteToggle').checked = true;
     $('#dtCustomPrompt').value = '';
     $('#dtPolishEngine').textContent = '';
     $('#dtAiTag').checked = false;
-    $('#dtReplyText').value = t?.summary || t?.wb || '';
+    ui.dtTargetFiltering = false;
+    $('#dtReplyText').value = formatDingTalkPlainDraft(t?.summary || t?.wb || '');
     $('#dtReplySub').textContent = t ? `针对「${t.title}」起草或润色钉钉回复，确认后再发送` : '起草并润色钉钉回复';
+    renderDtReplyControls();
     openModalLayer($('#dingTalkReplyModal'));
     refreshDwsStatus();
+    ensureDtDirectory(false);
+
+    // Resolve exact original DingTalk chat type (group vs dm), quote message, sender openDingTalkId & group members
+    if (taskId) {
+      callBackend('getDingTalkReplyContext', { taskId }).then(ctx => {
+        if (ctxSeq !== ui.dtCtxSeq || ui.dtReplyTaskId !== taskId || !$('#dingTalkReplyModal')?.classList.contains('open')) return;
+        if (!ctx) return;
+        ui.dtReplyCtx = ctx;
+        if (ctx.sourceMode === 'group' || ctx.sourceMode === 'dm') {
+          ui.dtReplyMode = ctx.targetMode || ctx.sourceMode;
+          ui.dtReplyTargetId = ctx.targetId || '';
+          if (ctx.targetName) $('#dtTargetInput').value = ctx.targetName;
+          if ($('#dtQuoteToggle')) $('#dtQuoteToggle').checked = Boolean(ctx.canQuote);
+          if (Array.isArray(ctx.groupMembers) && ctx.groupMembers.length) {
+            ui.dtReplyGroupMembers = ctx.groupMembers;
+          }
+          if (ctx.sourceMode === 'group' && ctx.defaultMention?.openDingTalkId) {
+            ui.dtReplyMentions = [{ ...ctx.defaultMention }];
+          }
+        }
+        renderDtReplyControls();
+      }).catch(() => {});
+    }
     setTimeout(() => $('#dtReplyText').focus(), 40);
   }
 
@@ -11482,6 +12345,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   $('#newLocalModal').onclick = e => { if (e.target === $('#newLocalModal')) { closeTermSlashMenu(); closeModalLayer($('#newLocalModal')); } };
   $('#closeTaskModal').onclick = e => { if (e.target === $('#closeTaskModal')) closeModalLayer($('#closeTaskModal')); };
   $('#dingTalkReplyModal').onclick = e => { if (e.target === $('#dingTalkReplyModal')) closeDingTalkReplyModal(); };
+  $('#dtTargetInput')?.addEventListener('focus', () => {
+    ui.dtTargetFiltering = false;
+    renderDtTargetPicker(true);
+    if (!ui.dtDir && !ui.dtDirLoading) ensureDtDirectory(false);
+  });
+  $('#dtTargetInput')?.addEventListener('input', () => {
+    ui.dtReplyTargetId = '';
+    ui.dtTargetFiltering = true;
+    renderDtReplyControls();
+    renderDtTargetPicker(true);
+  });
+  $('#dtMentionSearch')?.addEventListener('focus', () => {
+    renderDtMentionPicker(true);
+    if (!ui.dtReplyGroupMembers.length && (ui.dtReplyTargetId || $('#dtTargetInput')?.value?.trim())) {
+      loadDtGroupMembers(ui.dtReplyTargetId, $('#dtTargetInput')?.value?.trim() || '');
+    } else if (!ui.dtDir && !ui.dtDirLoading) {
+      ensureDtDirectory(false);
+    }
+  });
+  $('#dtMentionSearch')?.addEventListener('input', () => {
+    renderDtMentionPicker(true);
+  });
   $('#shortcutsModal').onclick = e => { if (e.target === $('#shortcutsModal')) closeModalLayer($('#shortcutsModal')); };
 
   // Interactive Lightbox Controller (Wheel Zoom, Drag-to-Pan, Rotate, 1:1 Actual Size, Double-Click)
@@ -12388,36 +13273,97 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     syncCloseModalConfirmLabel(t);
   });
 
-  function openCloseTaskModal(t) {
+  function updateBatchSubsConfirmHint() {
+    const wrap = $('#ctBatchSubsWrap');
+    if (!wrap || wrap.style.display === 'none') return;
+    const all = [...($('#ctBatchSubsList')?.querySelectorAll('input[data-ct-sub-id]') || [])];
+    const checked = all.filter(cb => cb.checked).length;
+    const lbl = $('#ctBatchSubsLbl');
+    if (lbl) lbl.textContent = `勾选已完成的子项（已选 ${checked}/${all.length}，未勾选将退回「待派发」）`;
+  }
+
+  function openCloseTaskModal(t, opts = {}) {
     if (!t) return;
     const seq = ++ui.closeTaskSeq;
     ui.closeTaskId = t.id;
-    $('#ctNote').value = '';
+    ui.closeTaskMode = opts.mode === 'accept' ? 'accept' : 'close';
+    $('#ctNote').value = typeof opts.note === 'string' ? opts.note : '';
+    const isBatch = Array.isArray(t.subtasks) && t.subtasks.length > 0;
     const isYunxiao = t.source === 'yunxiao';
     const isDidaBacked = t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId));
     const isPureDingTalk = t.source === 'dingtalk_dida' && !t.sourceProjectId;
+    const resolveSubInfo = sub => {
+      const sid = String(sub?.id || sub?.taskId || '').trim();
+      const real = (ui.snap?.tasks || []).find(x => x.id === sid);
+      const srcLbl = String(sub?.srcLbl || real?.srcLbl || '');
+      let src = real?.source || sub?.source || '';
+      if (!src) {
+        if (srcLbl.includes('云效')) src = 'yunxiao';
+        else if (srcLbl.includes('钉钉')) src = 'dingtalk_dida';
+        else if (srcLbl.includes('滴答')) src = 'dida365';
+        else src = 'local';
+      }
+      const hasRemote = src === 'yunxiao'
+        || src === 'dida365'
+        || (src === 'dingtalk_dida' && Boolean(real?.sourceProjectId));
+      return { id: sid, title: sub?.title || real?.title || sid, src, srcLbl, hasRemote };
+    };
+    const subInfos = isBatch ? t.subtasks.map(resolveSubInfo).filter(x => x.id) : [];
+    const batchHasRemote = isBatch && subInfos.some(s => s.hasRemote);
+    const batchHasDingTalk = isBatch && subInfos.some(s => s.src === 'dingtalk_dida');
 
-    $('#ctTitle').textContent = isYunxiao
-      ? '流转云效状态 / 完结任务'
-      : isDidaBacked
-        ? '完成滴答清单任务'
-        : isPureDingTalk
-          ? '完结钉钉消息任务'
-          : '完成本地任务';
-    $('#ctSubtitle').textContent = isYunxiao
-      ? `选择云效目标工作流状态（${t.srcLbl || '云效'} · 当前：${formatSourceStatus(t.sourceStatus, t)}），可附带处理说明`
-      : isDidaBacked
-        ? `直接完结并可同步更新滴答清单（${t.srcLbl}）状态`
-        : isPureDingTalk
-          ? '将此钉钉直收任务标记为已完结，并可顺手回复原钉钉会话'
-          : '将此本地任务直接标记为已完成';
+    const subsWrap = $('#ctBatchSubsWrap');
+    const subsList = $('#ctBatchSubsList');
+    if (subsWrap && subsList) {
+      if (isBatch) {
+        subsWrap.style.display = 'flex';
+        const srcBadge = s => {
+          if (s === 'yunxiao') return '<span class="ct-batch-sub-src is-yx">云效</span>';
+          if (s === 'dida365') return '<span class="ct-batch-sub-src is-dida">滴答</span>';
+          if (s === 'dingtalk_dida') return '<span class="ct-batch-sub-src is-dt">钉钉</span>';
+          return '<span class="ct-batch-sub-src">本地</span>';
+        };
+        subsList.innerHTML = subInfos.map((sub, idx) => `
+          <label class="ct-batch-sub-item">
+            <input type="checkbox" data-ct-sub-id="${esc(sub.id)}" checked />
+            ${srcBadge(sub.src)}
+            <span class="ct-batch-sub-title">${idx + 1}. ${esc(sub.title)}</span>
+          </label>`).join('');
+        subsList.onchange = () => updateBatchSubsConfirmHint();
+        updateBatchSubsConfirmHint();
+      } else {
+        subsWrap.style.display = 'none';
+        subsList.innerHTML = '';
+      }
+    }
 
-    $('#ctRemoteWrap').style.display = (isYunxiao || isDidaBacked) ? 'flex' : 'none';
-    $('#ctSyncRemote').checked = isYunxiao || isDidaBacked;
-    $('#ctSyncRemoteLbl').textContent = isYunxiao
-      ? '同步流转云效工作项状态并追加评论'
-      : '同步更新滴答清单任务状态';
-    $('#ctDingTalkReplyWrap').style.display = (t.source === 'dingtalk_dida') ? 'flex' : 'none';
+    $('#ctTitle').textContent = isBatch
+      ? (ui.closeTaskMode === 'accept' ? `验收批处理任务（含 ${t.subtasks.length} 个子项）` : `完成批处理任务（含 ${t.subtasks.length} 个子项）`)
+      : isYunxiao
+        ? '流转云效状态 / 完结任务'
+        : isDidaBacked
+          ? '完成滴答清单任务'
+          : isPureDingTalk
+            ? '完结钉钉消息任务'
+            : '完成本地任务';
+    $('#ctSubtitle').textContent = isBatch
+      ? '默认全选所有子项跟随完成；如有尚未做完的子项可取消勾选，取消勾选的子项将自动退回「待派发」'
+      : isYunxiao
+        ? `选择云效目标工作流状态（${t.srcLbl || '云效'} · 当前：${formatSourceStatus(t.sourceStatus, t)}），可附带处理说明`
+        : isDidaBacked
+          ? `直接完结并可同步更新滴答清单（${t.srcLbl}）状态`
+          : isPureDingTalk
+            ? '将此钉钉直收任务标记为已完结，并可顺手回复原钉钉会话'
+            : '将此本地任务直接标记为已完成';
+
+    $('#ctRemoteWrap').style.display = (isYunxiao || isDidaBacked || batchHasRemote) ? 'flex' : 'none';
+    $('#ctSyncRemote').checked = (typeof opts.writeback === 'boolean') ? opts.writeback : (isYunxiao || isDidaBacked || batchHasRemote);
+    $('#ctSyncRemoteLbl').textContent = isBatch
+      ? '同步完结已勾选子项的远端状态（滴答清单 / 云效）'
+      : isYunxiao
+        ? '同步流转云效工作项状态并追加评论'
+        : '同步更新滴答清单任务状态';
+    $('#ctDingTalkReplyWrap').style.display = (t.source === 'dingtalk_dida' || batchHasDingTalk) ? 'flex' : 'none';
     if ($('#ctOpenDtReply')) $('#ctOpenDtReply').checked = false;
 
     const hintEl = $('#ctStatusHint');
@@ -12439,9 +13385,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (seq === ui.closeTaskSeq && hintEl) hintEl.textContent = '默认工作流选项';
         });
       }
-    } else if (isDidaBacked) {
+    } else if (isDidaBacked || batchHasRemote) {
       populateCloseStatusOptions(t, [{ id: 'completed', name: '已完成' }, { id: 'abandoned', name: '已放弃' }]);
-      if (hintEl) hintEl.textContent = '支持完成或放弃';
+      if (hintEl) hintEl.textContent = isBatch ? '已勾选的子项将同步跟随此状态' : '支持完成或放弃';
+    } else {
+      if ($('#ctStatusWrap')) $('#ctStatusWrap').style.display = 'none';
     }
     syncCloseModalConfirmLabel(t);
     openModalLayer($('#closeTaskModal'));

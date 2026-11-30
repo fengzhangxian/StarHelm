@@ -964,16 +964,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "closeTask":
 		var p struct {
-			TaskID     string `json:"taskId"`
-			Note       string `json:"note"`
-			SyncRemote bool   `json:"syncRemote"`
-			StatusID   string `json:"statusId"`
-			StatusName string `json:"statusName"`
+			TaskID     string    `json:"taskId"`
+			Note       string    `json:"note"`
+			SyncRemote bool      `json:"syncRemote"`
+			StatusID   string    `json:"statusId"`
+			StatusName string    `json:"statusName"`
+			SubtaskIDs *[]string `json:"subtaskIds,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if err := s.sched.CloseTaskWithStatus(ctx, p.TaskID, p.Note, p.SyncRemote, p.StatusID, p.StatusName); err != nil {
+		var selIDs []string
+		hasSel := false
+		if p.SubtaskIDs != nil {
+			selIDs = *p.SubtaskIDs
+			hasSel = true
+		}
+		if err := s.sched.CloseTaskWithSubtasks(ctx, p.TaskID, p.Note, p.SyncRemote, p.StatusID, p.StatusName, selIDs, hasSel); err != nil {
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)
@@ -1012,6 +1019,34 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		return s.sched.SearchDingTalkGroups(ctx, p.Query)
+
+	case "getDingTalkReplyContext":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.GetDingTalkReplyContext(ctx, p.TaskID)
+
+	case "listDingTalkDirectory":
+		var p struct {
+			Refresh bool `json:"refresh"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.sched.ListDingTalkDirectory(ctx, p.Refresh)
+
+	case "listDingTalkGroupMembers":
+		var p struct {
+			GroupID   string `json:"groupId"`
+			GroupName string `json:"groupName"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.ListDingTalkGroupMembers(ctx, p.GroupID, p.GroupName)
 
 	case "polishDingTalkReply":
 		var req domain.PolishReplyRequest
@@ -1170,16 +1205,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "reviewAccept":
 		var p struct {
-			TaskID     string `json:"taskId"`
-			Writeback  bool   `json:"writeback"`
-			Note       string `json:"note"`
-			StatusID   string `json:"statusId"`
-			StatusName string `json:"statusName"`
+			TaskID     string    `json:"taskId"`
+			Writeback  bool      `json:"writeback"`
+			Note       string    `json:"note"`
+			StatusID   string    `json:"statusId"`
+			StatusName string    `json:"statusName"`
+			SubtaskIDs *[]string `json:"subtaskIds,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		hint, err := s.sched.ReviewAcceptWithStatus(ctx, p.TaskID, p.Writeback, p.Note, p.StatusID, p.StatusName)
+		var selIDs []string
+		hasSel := false
+		if p.SubtaskIDs != nil {
+			selIDs = *p.SubtaskIDs
+			hasSel = true
+		}
+		hint, err := s.sched.ReviewAcceptWithSubtasks(ctx, p.TaskID, p.Writeback, p.Note, p.StatusID, p.StatusName, selIDs, hasSel)
 		if err != nil {
 			return nil, err
 		}

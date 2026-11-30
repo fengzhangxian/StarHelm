@@ -241,6 +241,8 @@ type Task struct {
 	SourceUpdateMsg      string          `json:"sourceUpdateMsg,omitempty"`
 	DingTalkAnchor       string          `json:"dingTalkAnchor,omitempty"`
 	DingTalkCat          string          `json:"dingTalkCat,omitempty"`
+	DingTalkConvType     string          `json:"dingTalkConvType,omitempty"` // group | dm
+	DingTalkSenderID     string          `json:"dingTalkSenderId,omitempty"` // original sender openDingTalkId
 
 	Title           string          `json:"title"`
 	Description     string          `json:"description,omitempty"`
@@ -261,6 +263,10 @@ type Task struct {
 	StationName     string          `json:"bayName,omitempty"`
 	ActiveRunID     string          `json:"activeRunId,omitempty"`
 	SessionID       string          `json:"sessionId,omitempty"`
+	OrcaPaneKey     string          `json:"orcaPaneKey,omitempty"`
+	OrcaSessionID   string          `json:"orcaSessionId,omitempty"`
+	OrcaWorktreeID  string          `json:"orcaWorktreeId,omitempty"`
+	OrcaResumeCmd   string          `json:"orcaResumeCmd,omitempty"`
 	Detachable      bool            `json:"detachable"`
 
 	RepoPath        string          `json:"repoPath,omitempty"`
@@ -613,8 +619,9 @@ type Snapshot struct {
 	UsedSlots       int                    `json:"usedSlots"`
 	MaxSlots        int                    `json:"maxSlots"`
 	AttentionCnt    int                    `json:"attentionCount"`
-	InDND           bool                   `json:"inDnd"`
-	RetentionDue    int                    `json:"retentionDue"`
+	InDND             bool                   `json:"inDnd"`
+	RetentionDue      int                    `json:"retentionDue"`
+	StartupRecovering bool                   `json:"startupRecovering,omitempty"`
 }
 
 // DispatchRequest carries the preflight form data for single or multi-task dispatch.
@@ -653,6 +660,7 @@ type QuitPlan struct {
 // DWSStatus reports live availability of DingTalk Workspace CLI (dws) for direct reply delivery.
 type DWSStatus struct {
 	Ready         bool   `json:"ready"`
+	Checking      bool   `json:"checking,omitempty"`
 	Path          string `json:"path,omitempty"`
 	Version       string `json:"version,omitempty"`
 	Authenticated bool   `json:"authenticated"`
@@ -660,19 +668,73 @@ type DWSStatus struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
+// DingTalkMention represents a DingTalk user to @mention in a group message.
+type DingTalkMention struct {
+	OpenDingTalkID string `json:"openDingTalkId"`
+	Name           string `json:"name,omitempty"`
+}
+
 // DingTalkReplyRequest sends a confirmed reply via dws or falls back to clipboard + DingTalk launch.
 type DingTalkReplyRequest struct {
-	TaskID     string `json:"taskId"`
-	TargetMode string `json:"targetMode"` // group | dm
-	Target     string `json:"target"`
-	Content    string `json:"content"`
-	AITag      bool   `json:"aiTag"`
+	TaskID      string            `json:"taskId"`
+	TargetMode  string            `json:"targetMode"`            // group | dm
+	Target      string            `json:"target"`                // display name (group name or person name)
+	TargetID    string            `json:"targetId,omitempty"`    // openConversationId (group) or openDingTalkId (dm)
+	Content     string            `json:"content"`
+	AITag       bool              `json:"aiTag"`
+	Quote       bool              `json:"quote,omitempty"`       // send native DingTalk quote reply when RefMsgID is set
+	RefMsgID    string            `json:"refMsgId,omitempty"`    // original openMessageId to quote
+	RefConvID   string            `json:"refConvId,omitempty"`   // original openConversationId (for same-chat verification)
+	RefSenderID string            `json:"refSenderId,omitempty"` // original sender openDingTalkId
+	Mentions    []DingTalkMention `json:"mentions,omitempty"`    // group @mentions
+	AtAll       bool              `json:"atAll,omitempty"`       // @所有人 (group only)
+}
+
+// DingTalkGroupOption represents a selectable DingTalk group chat in the reply modal.
+type DingTalkGroupOption struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	MemberCount int    `json:"memberCount,omitempty"`
+	LastMsgAt   string `json:"lastMsgAt,omitempty"`
+}
+
+// DingTalkPersonOption represents a selectable DingTalk colleague for DM or group @mention.
+type DingTalkPersonOption struct {
+	OpenDingTalkID string `json:"openDingTalkId"`
+	Name           string `json:"name"`
+	Nick           string `json:"nick,omitempty"`
+	DisplayName    string `json:"displayName"`
+	Role           string `json:"role,omitempty"`
+	GroupName      string `json:"groupName,omitempty"`
+}
+
+// DingTalkReplyContext provides auto-resolved defaults (group/dm, quote message, default @requester) for a task.
+type DingTalkReplyContext struct {
+	TaskID         string                 `json:"taskId"`
+	SourceMode     string                 `json:"sourceMode"` // group | dm | none
+	TargetMode     string                 `json:"targetMode"` // group | dm
+	TargetName     string                 `json:"targetName,omitempty"`
+	TargetID       string                 `json:"targetId,omitempty"`
+	CanQuote       bool                   `json:"canQuote"`
+	RefConvID      string                 `json:"refConvId,omitempty"`
+	RefMsgID       string                 `json:"refMsgId,omitempty"`
+	RefSenderID    string                 `json:"refSenderId,omitempty"`
+	RefSenderName  string                 `json:"refSenderName,omitempty"`
+	RefText        string                 `json:"refText,omitempty"`
+	DefaultMention *DingTalkMention       `json:"defaultMention,omitempty"`
+	GroupMembers   []DingTalkPersonOption `json:"groupMembers,omitempty"`
+}
+
+// DingTalkDirectory caches selectable DingTalk groups and colleagues for the reply modal.
+type DingTalkDirectory struct {
+	Groups []DingTalkGroupOption  `json:"groups"`
+	People []DingTalkPersonOption `json:"people"`
 }
 
 // DingTalkReplyResult reports how the DingTalk reply was delivered.
 type DingTalkReplyResult struct {
 	Sent    bool   `json:"sent"`
-	Method  string `json:"method"` // dws_group | dws_dm | fallback_clipboard
+	Method  string `json:"method"` // dws_group_reply | dws_dm_reply | dws_group | dws_dm | fallback_clipboard
 	Target  string `json:"target"`
 	Message string `json:"message"`
 	Raw     string `json:"raw,omitempty"`

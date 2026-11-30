@@ -525,6 +525,16 @@
         <button class="icon-btn" id="closeCloseTask">✕</button>
       </div>
       <div class="modal-body">
+        <div class="s-field" id="ctBatchSubsWrap" style="display:none">
+          <label>
+            <span id="ctBatchSubsLbl">勾选已完成的子项（未勾选将退回「待派发」）</span>
+            <span style="display:flex;gap:6px">
+              <button class="sb-mini-act" id="btnCtSubsAll" type="button">全选</button>
+              <button class="sb-mini-act" id="btnCtSubsNone" type="button">全不选</button>
+            </span>
+          </label>
+          <div id="ctBatchSubsList" class="ct-batch-subs"></div>
+        </div>
         <div class="s-field" id="ctStatusWrap" style="display:none">
           <label><span>流转目标状态</span><small id="ctStatusHint" style="color:var(--text-3);font-weight:400"></small></label>
           <select id="ctTargetStatus" class="native-sel"></select>
@@ -568,21 +578,45 @@
             <label><span>回复方式</span></label>
             <div class="seg-native" id="dtTargetModeSeg">
               <button class="active" data-dt-mode="group">回复群聊</button>
-              <button data-dt-mode="dm">单聊提出人</button>
+              <button data-dt-mode="dm">单聊人员</button>
             </div>
           </div>
           <div class="s-field">
             <label>
-              <span id="dtTargetLbl">目标群聊名称 / 会话 ID</span>
-              <span style="display:flex;gap:6px">
+              <span id="dtTargetLbl">目标群聊（可搜索或直接选择）</span>
+              <span style="display:flex;gap:5px">
+                <button class="sb-mini-act" id="btnDtTogglePicker" type="button">选择列表</button>
                 <button class="sb-mini-act" id="btnDtSearchGroup" type="button">搜索群</button>
-                <button class="sb-mini-act" id="btnDtCopyTarget" type="button">复制目标名</button>
+                <button class="sb-mini-act" id="btnDtCopyTarget" type="button">复制名</button>
               </span>
             </label>
-            <input id="dtTargetInput" type="text" class="native-input" style="height:28px;font-size:12px" placeholder="例如：研发沟通群 或 联系人姓名" />
+            <input id="dtTargetInput" type="text" class="native-input" style="height:28px;font-size:12px" placeholder="点击选择或输入关键词筛选群聊 / 人员..." autocomplete="off" />
           </div>
         </div>
-        <div id="dtGroupResults" class="dt-group-results" style="display:none"></div>
+        <div id="dtGroupResults" class="dt-picker-panel" style="display:none"></div>
+
+        <div id="dtQuoteBox" class="dt-quote-box" style="display:none">
+          <label class="dt-quote-toggle">
+            <input type="checkbox" id="dtQuoteToggle" checked />
+            <span>引用原消息回复</span>
+          </label>
+          <div id="dtQuotePreview" class="dt-quote-preview"></div>
+        </div>
+
+        <div id="dtMentionSection" class="s-field dt-mention-sec" style="display:none">
+          <label>
+            <span>群内 @提醒（可多选，默认 @提出人）</span>
+            <span style="display:flex;gap:5px;align-items:center">
+              <button class="sb-mini-act" id="btnDtAtAll" type="button">@所有人</button>
+              <button class="sb-mini-act" id="btnDtToggleMentionList" type="button">选择成员</button>
+            </span>
+          </label>
+          <div class="dt-mention-bar">
+            <div id="dtMentionChips" class="dt-mention-chips"></div>
+            <input id="dtMentionSearch" type="text" class="dt-mention-input" placeholder="输入姓名或花名 @某人..." autocomplete="off" />
+          </div>
+          <div id="dtMentionPicker" class="dt-picker-panel is-compact" style="display:none"></div>
+        </div>
 
         <div class="s-field">
           <label>

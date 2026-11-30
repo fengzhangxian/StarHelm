@@ -391,7 +391,7 @@ func TestLiveE2E_OrcaDesktop(t *testing.T) {
 	}
 	t.Logf("LIVE Orca SyncDesktopSession OK: hint=%q status=%s summary=%q", hint, synced.Status, synced.Summary)
 
-	// Verify CloseTask cleanly detaches WITHOUT killing Orca Desktop
+	// Verify CloseTask marks StatusDone and closes the agent-opened Orca terminal tab cleanly.
 	if err := sched.CloseTask(ctx, task.ID, "实机E2E验收通过", false); err != nil {
 		t.Fatalf("CloseTask failed: %v", err)
 	}
@@ -399,10 +399,11 @@ func TestLiveE2E_OrcaDesktop(t *testing.T) {
 	if finalT.Status != domain.StatusDone {
 		t.Fatalf("Expected StatusDone after CloseTask, got %s", finalT.Status)
 	}
-	// Verify the tab is STILL alive in Orca right after CloseTask (proving CloseTask did Detach, NOT Abort!)
-	postInfo, postErr := agents.InspectDesktopSession(ctx, domain.StationOrca, station.EffectivePath, createdTermID)
-	if postErr != nil || !postInfo.Found {
-		t.Fatalf("Expected Orca tab %s to stay alive after CloseTask (Detach), got found=%v err=%v", createdTermID, postInfo.Found, postErr)
+	// Wait briefly for async desktop session close, then verify the tab was closed cleanly.
+	time.Sleep(1500 * time.Millisecond)
+	postInfo, _ := agents.InspectDesktopSession(ctx, domain.StationOrca, station.EffectivePath, createdTermID)
+	if postInfo.Found {
+		t.Fatalf("Expected Orca tab %s to be closed after CloseTask, but still found", createdTermID)
 	}
-	t.Logf("LIVE Orca Detach verified: tab %s stayed alive after CloseTask (will be cleaned up by t.Cleanup)", createdTermID)
+	t.Logf("LIVE Orca Close verified: tab %s closed automatically on task completion", createdTermID)
 }

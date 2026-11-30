@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -639,5 +640,153 @@ func TestParseOrcaTerminalQuestion(t *testing.T) {
 	pq3 := parseOrcaTerminalQuestion([]string{"────────────────────────────────", "> "}, "请确认首期是否包含双向通话？")
 	if pq3.HasInteractiveMenu || len(pq3.Options) != 0 || !strings.Contains(pq3.Prompt, "双向通话") {
 		t.Fatalf("expected free-text fallback with 0 options, got %+v", pq3)
+	}
+}
+
+func TestOrcaRebootRecoveryAndResumeCmdNormalization(t *testing.T) {
+	// 1. Resume command normalization (Windows cmd /c wrapper vs direct CLI)
+	gotClaude := normalizeOrcaResumeCommand(`cmd /d /s /c "cd /d ""D:\mywork\starhelm\dist"" && claude --resume ""9b17114e-35b6-4149-9505-9073bf34201c"""`)
+	if gotClaude != `claude --resume "9b17114e-35b6-4149-9505-9073bf34201c"` {
+		t.Fatalf("unexpected normalized claude resume cmd: %q", gotClaude)
+	}
+	gotAgy := normalizeOrcaResumeCommand(`agy --conversation "e1434ffb-d6f7-47be-9a74-b231d32dc035"`)
+	if gotAgy != `agy --conversation "e1434ffb-d6f7-47be-9a74-b231d32dc035"` {
+		t.Fatalf("unexpected normalized agy resume cmd: %q", gotAgy)
+	}
+
+	// 2. Stage 1 reboot handle rotation matching (PaneKey -> OrcaSessionID -> legacy Title)
+	terms := []orcaTerminalListEntry{
+		{Handle: "term_new_1", TabID: "tab1", LeafID: "leaf1", WorktreeID: "folder:w1"},
+		{Handle: "term_new_2", TabID: "tab2", LeafID: "leaf2", WorktreeID: "folder:w1"},
+		{Handle: "term_new_3", TabID: "tab3", LeafID: "leaf3", WorktreeID: "folder:w1"},
+	}
+	agentsList := []orcaAgentListEntry{
+		{OrcaSessionID: "osid_1", Kind: "terminal", PaneKey: "tab1:leaf1", Title: "个人中心个人资料偶发无法加载", UpdatedAt: 100},
+		{OrcaSessionID: "osid_2", Kind: "terminal", PaneKey: "tab2:leaf2", Title: "批处理：提供语音通话物模型接口定义 等 4 项", UpdatedAt: 200},
+		{OrcaSessionID: "osid_3", Kind: "terminal", PaneKey: "tab3:leaf3", Title: "接入管理后台配置的审核阈值", UpdatedAt: 300},
+	}
+
+	// Match by durable PaneKey
+	h, pk, osid, _, found, rebound := matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID:   "term_old_dead",
+		OrcaPaneKey: "tab1:leaf1",
+	}, terms, agentsList)
+	if !found || !rebound || h != "term_new_1" || pk != "tab1:leaf1" || osid != "osid_1" {
+		t.Fatalf("PaneKey rebind failed: h=%s pk=%s osid=%s found=%v rebound=%v", h, pk, osid, found, rebound)
+	}
+
+	// Match by durable OrcaSessionID
+	h, _, _, _, found, rebound = matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID:     "term_old_dead_2",
+		OrcaSessionID: "osid_2",
+	}, terms, agentsList)
+	if !found || !rebound || h != "term_new_2" {
+		t.Fatalf("OrcaSessionID rebind failed: h=%s found=%v rebound=%v", h, found, rebound)
+	}
+
+	// Match legacy task (pre-v0.1.12 without PaneKey/OrcaSessionID) by exact tab Title, respecting UsedHandles
+	h, pk, osid, _, found, rebound = matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID:   "term_old_dead_3",
+		TaskTitle:   "接入管理后台配置的审核阈值",
+		UsedHandles: map[string]bool{"term_new_1": true},
+	}, terms, agentsList)
+	if !found || !rebound || h != "term_new_3" || pk != "tab3:leaf3" || osid != "osid_3" {
+		t.Fatalf("Title rebind failed: h=%s pk=%s osid=%s found=%v rebound=%v", h, pk, osid, found, rebound)
+	}
+
+	// Internal triage prompt filter
+	if !isStarHelmInternalSearchTitle("你是星舵（StarHelm）的钉钉待办智能判定与闭环引擎") {
+		t.Fatalf("expected StarHelm triage prompt to be filtered out")
+	}
+}
+
+func TestCleanOrcaHistoryStartupAndPSReadLineNoise(t *testing.T) {
+	raw := []string{
+		"Hey friend",
+		"",
+		"In an effort to grow oh-my-posh, the decision was made to no",
+		"longer support the PowerShell module.",
+		"https://ohmyposh.dev/docs/migrating",
+		"❯agy '--dangerously-skip-permissions'agy '--dangerously-skip-permissions'agy '--dangerously-skip-permissions' '--conversation' 'dbae7490-dc3b-4fce-b040-8c5e3e2a81fe'",
+		"",
+		"     ▄▀▀▄",
+		"    ▀▀▀▀▀▀",
+		" Welcome to the Antigravity CLI. You are currently not signed in.",
+		"",
+		" ⣯",
+		" ⣟",
+		" ⡿",
+		" Select login method:",
+		" > 1. Google OAuth",
+		"   2. Use a Google Cloud project",
+		"",
+		"     ▀▀▀▀▀▀       user@gmail.com",
+		"    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+		"   ▄▀▀    ▀▀▄     D:/赢他科技",
+		"",
+		"? for shortcutsGemini 4 Neon · high",
+		"   ▄▀▀    ▀▀▄     D:/赢他科技[Pasted text #1 +56 lines]",
+		"",
+		"> 帮我排查线上接口超时问题",
+		"● Explored 3 files (api.go, handler.go, router.go)",
+	}
+
+	cleaned := cleanOrcaHistoryStreamLines(raw)
+	joined := strings.Join(cleaned, "\n")
+
+	for _, unwanted := range []string{
+		"oh-my-posh",
+		"Hey friend",
+		"dbae7490-dc3b-4fce-b040-8c5e3e2a81fe",
+		"not signed in",
+		"Select login method",
+		"Google OAuth",
+		"⣯",
+		"⣟",
+		"? for shortcuts",
+		"[Pasted text #1",
+	} {
+		if strings.Contains(joined, unwanted) {
+			t.Fatalf("expected startup noise %q to be stripped, got:\n%s", unwanted, joined)
+		}
+	}
+	for _, required := range []string{
+		"Gemini 4 Neon (High)",
+		"> 帮我排查线上接口超时问题",
+		"● Explored 3 files (api.go, handler.go, router.go)",
+	} {
+		if !strings.Contains(joined, required) {
+			t.Fatalf("expected real content %q to be preserved, got:\n%s", required, joined)
+		}
+	}
+
+	// Fallback when agent has not printed its banner yet: collapse repeated PSReadLine redraws to a single clean command.
+	booting := collapsePSReadLineRedrawLine("❯agy '--dangerously-skip-permissions'agy '--dangerously-skip-permissions'agy '--dangerously-skip-permissions' '--conversation' 'dbae7490-dc3b-4fce-b040-8c5e3e2a81fe'")
+	if booting != "❯ agy '--dangerously-skip-permissions'" {
+		t.Fatalf("expected collapsed single command, got %q", booting)
+	}
+
+	// CleanOrcaStartupPreamble should also sanitize already-persisted SQLite screens idempotently.
+	persisted := strings.Join(raw, "\n")
+	sanitized := CleanOrcaStartupPreamble(persisted)
+	if strings.Contains(sanitized, "oh-my-posh") || strings.Contains(sanitized, "dbae7490") || !strings.Contains(sanitized, "帮我排查线上接口超时问题") {
+		t.Fatalf("CleanOrcaStartupPreamble failed:\n%s", sanitized)
+	}
+}
+
+func TestResolveDesktopStationPathFindsOrcaInPATH(t *testing.T) {
+	dir := t.TempDir()
+	binName := "orca"
+	if runtime.GOOS == "windows" {
+		binName = "orca.exe"
+	}
+	fakePath := filepath.Join(dir, binName)
+	if err := os.WriteFile(fakePath, []byte("stub"), 0o755); err != nil {
+		t.Fatalf("write stub orca: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	got := ResolveDesktopStationPath(domain.StationOrca)
+	if !strings.EqualFold(got, fakePath) {
+		t.Fatalf("expected ResolveDesktopStationPath(StationOrca) to return %q, got %q", fakePath, got)
 	}
 }

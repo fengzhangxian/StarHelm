@@ -99,6 +99,86 @@ func TestBuildDWSReplyArgsAndFallback(t *testing.T) {
 	if res.Sent || res.Method != "fallback_clipboard" || copied != "已修复请验证" {
 		t.Fatalf("unexpected fallback result: %+v copied=%q", res, copied)
 	}
+
+	// Verify native Group Quote Reply + @mention (`+messages-reply`)
+	qGrpArgs, qGrpMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode: "group",
+		Target:     "OONA 开发沟通群",
+		TargetID:   "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		Quote:      true,
+		RefMsgID:   "msgA67aMOR2RWo1wRg+WFvlbA==",
+		RefConvID:  "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		Mentions:   []domain.DingTalkMention{{OpenDingTalkID: "DbwUser1", Name: "张新锋"}},
+		Content:    "已修复并发布测试环境",
+	})
+	qGrpJoined := strings.Join(qGrpArgs, " ")
+	if err != nil || qGrpMethod != "dws_group_reply" || !strings.Contains(qGrpJoined, "+messages-reply") ||
+		!strings.Contains(qGrpJoined, "--message-id msgA67aMOR2RWo1wRg+WFvlbA==") ||
+		!strings.Contains(qGrpJoined, "--group cid5+wmyNPkJq5fnpwZnPrLLA==") ||
+		!strings.Contains(qGrpJoined, "--at-open-dingtalk-ids DbwUser1") {
+		t.Fatalf("unexpected group quote reply args: method=%s args=%s err=%v", qGrpMethod, qGrpJoined, err)
+	}
+
+	// Verify native DM Quote Reply (`+messages-reply --open-dingtalk-id`)
+	qDMArgs, qDMMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode:  "dm",
+		Target:      "Owen",
+		TargetID:    "DbwOwen1",
+		Quote:       true,
+		RefMsgID:    "msg2YYYxfkGFMPi/nJuxcS6EA==",
+		RefSenderID: "DbwOwen1",
+		Content:     "线上数据来自 ES 聚合接口",
+	})
+	qDMJoined := strings.Join(qDMArgs, " ")
+	if err != nil || qDMMethod != "dws_dm_reply" || !strings.Contains(qDMJoined, "+messages-reply") ||
+		!strings.Contains(qDMJoined, "--message-id msg2YYYxfkGFMPi/nJuxcS6EA==") ||
+		!strings.Contains(qDMJoined, "--open-dingtalk-id DbwOwen1") {
+		t.Fatalf("unexpected dm quote reply args: method=%s args=%s err=%v", qDMMethod, qDMJoined, err)
+	}
+
+	// Verify Non-DingTalk Group + @mention auto-injects `<@openDingTalkId>` into `--text`
+	atGrpArgs, atGrpMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode: "group",
+		Target:     "OONA 开发沟通群",
+		TargetID:   "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		Mentions:   []domain.DingTalkMention{{OpenDingTalkID: "DbwUser1", Name: "张新锋"}},
+		Content:    "云效缺陷已处理完",
+	})
+	atGrpJoined := strings.Join(atGrpArgs, " ")
+	if err != nil || atGrpMethod != "dws_group" || !strings.Contains(atGrpJoined, "+messages-send") ||
+		!strings.Contains(atGrpJoined, "--at-open-dingtalk-ids DbwUser1") ||
+		!strings.Contains(atGrpJoined, "<@DbwUser1> 云效缺陷已处理完") {
+		t.Fatalf("unexpected non-quote group @mention args: method=%s args=%s err=%v", atGrpMethod, atGrpJoined, err)
+	}
+
+	// Verify Direct openDingTalkId DM (bypasses PAT contact search!)
+	oidDMArgs, oidDMMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode: "dm",
+		Target:     "Owen",
+		TargetID:   "DbwOwen1",
+		Content:    "已发测试环境",
+	})
+	oidDMJoined := strings.Join(oidDMArgs, " ")
+	if err != nil || oidDMMethod != "dws_dm" || !strings.Contains(oidDMJoined, "+messages-send") ||
+		!strings.Contains(oidDMJoined, "--open-dingtalk-id DbwOwen1") {
+		t.Fatalf("unexpected openDingTalkId dm args: method=%s args=%s err=%v", oidDMMethod, oidDMJoined, err)
+	}
+
+	// Verify ParseDingTalkAnchor handles base64 slashes/plus/equals cleanly
+	cid, mid := ParseDingTalkAnchor("会话锚点：dingtalk:cidLoUOAi2DIj/IDSaVRMr33lprohbaSdCqJqx4KQdwtWw=:msg2YYYxfkGFMPi/nJuxcS6EA==\n其他内容")
+	if cid != "cidLoUOAi2DIj/IDSaVRMr33lprohbaSdCqJqx4KQdwtWw=" || mid != "msg2YYYxfkGFMPi/nJuxcS6EA==" {
+		t.Fatalf("ParseDingTalkAnchor failed: cid=%q mid=%q", cid, mid)
+	}
+
+	// Verify StripMarkdownForDingTalk strips --- / ### meta-heading / **bold** / `code` cleanly
+	mdSample := "排查结论略\n\n---\n\n### 可直接发群里的复测通知（纯文本）\n\n**社区服务** `422` 校验问题已修复并发布到测试环境：\n- [测试文档](file:///D:/doc.md)\n- [线上链接](https://example.com/a)"
+	plain := StripMarkdownForDingTalk(mdSample)
+	if strings.Contains(plain, "###") || strings.Contains(plain, "---") || strings.Contains(plain, "**") || strings.Contains(plain, "`") || strings.Contains(plain, "file:///") {
+		t.Fatalf("StripMarkdownForDingTalk left markdown artifacts: %q", plain)
+	}
+	if !strings.Contains(plain, "社区服务 422 校验问题已修复") || !strings.Contains(plain, "• 线上链接 (https://example.com/a)") {
+		t.Fatalf("StripMarkdownForDingTalk mangled content: %q", plain)
+	}
 }
 
 func TestPolishDingTalkReplyOpenAIMock(t *testing.T) {

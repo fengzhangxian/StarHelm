@@ -395,12 +395,12 @@ func TestOrcaAndT3BidirectionalDesktopSyncAndConcurrency(t *testing.T) {
 		t.Fatalf("expected concise ResumePrompt on rework, got sid=%q resumePrompt=%q", s2Rework.spec.ResumeSessionID, s2Rework.spec.ResumePrompt)
 	}
 
-	// 3. CloseTask on running T3 Code task calls Detach (NEVER Abort) so T3 Desktop thread stays intact!
+	// 3. CloseTask on running T3 Code task stops the active session cleanly when entering StatusDone.
 	if err := sched.CloseTask(ctx, t2.ID, "已在桌面端接管完成", false); err != nil {
 		t.Fatalf("CloseTask t3: %v", err)
 	}
-	if !s2Rework.detached || s2Rework.aborted {
-		t.Fatalf("expected CloseTask on T3 Code to Detach (detached=%v aborted=%v)", s2Rework.detached, s2Rework.aborted)
+	if !s2Rework.aborted {
+		t.Fatalf("expected CloseTask on T3 Code to stop/abort active session (detached=%v aborted=%v)", s2Rework.detached, s2Rework.aborted)
 	}
 
 	// 4. Stale abortedRuns entries >10m old are pruned by watchdogTick (zero unbounded map growth)
@@ -880,7 +880,12 @@ func TestReconcileDesktopSessionsOnStartup(t *testing.T) {
 	}
 
 	sched.RecoverOnStartup(ctx)
-	needRetry := sched.reconcileDesktopPass(ctx)
+	// Orca running tasks must stay visibly running ("正在自动重连…") rather than flashing paused on restart!
+	preT1, _ := st.GetTask(ctx, "orca_still_working")
+	if preT1.Status != domain.StatusRunning || preT1.Phase != "正在自动重连…" {
+		t.Fatalf("expected orca_still_working to stay running/reconnecting on RecoverOnStartup, got %s (%s)", preT1.Status, preT1.Phase)
+	}
+	needRetry := sched.reconcileDesktopPass(ctx, true)
 	if !needRetry {
 		t.Fatalf("expected needRetry=true because term_missing_1 was not found")
 	}
@@ -888,6 +893,9 @@ func TestReconcileDesktopSessionsOnStartup(t *testing.T) {
 	t1, _ := st.GetTask(ctx, "orca_still_working")
 	if t1.Status != domain.StatusRunning {
 		t.Fatalf("expected orca_still_working to auto-reattach to running, got %s (phase=%s)", t1.Status, t1.Phase)
+	}
+	if sched.sessions["orca_still_working"] == nil {
+		t.Fatalf("expected live watcher session mounted for orca_still_working")
 	}
 	t2, _ := st.GetTask(ctx, "orca_done_while_down")
 	if t2.Status != domain.StatusReview {
@@ -900,8 +908,154 @@ func TestReconcileDesktopSessionsOnStartup(t *testing.T) {
 	if t3.Status != domain.StatusRunning {
 		t.Fatalf("expected orca_review_resumed (waiting in Orca) to auto-reattach to running, got %s (phase=%s)", t3.Status, t3.Phase)
 	}
+	// After retries exhaust, unreachable desktop task gracefully settles to StatusPaused so no ghost slot leaks
+	sched.settleUnreachableStartupDesktopTasks(ctx)
 	t4, _ := st.GetTask(ctx, "orca_not_found")
 	if t4.Status != domain.StatusPaused {
-		t.Fatalf("expected unreachable orca_not_found to remain safely paused, got %s", t4.Status)
+		t.Fatalf("expected unreachable orca_not_found to settle safely to paused after retries, got %s", t4.Status)
+	}
+}
+
+func TestCloseDesktopSessionOnAcceptAndClose(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	reg := agents.NewRegistry()
+	reg.Register(&mockRunner{id: domain.StationOrca})
+	reg.Register(&mockRunner{id: domain.StationT3Code})
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{
+		{ID: domain.StationOrca, Name: "Orca", Ready: true, SupportsDetach: true, EffectivePath: "/fake/orca"},
+		{ID: domain.StationT3Code, Name: "T3 Code", Ready: true, SupportsDetach: true, EffectivePath: "/fake/t3"},
+	}
+	sched.mu.Unlock()
+
+	closedCh := make(chan string, 4)
+	sched.closeDesktopFn = func(_ context.Context, stationID domain.StationID, _ string, req agents.OrcaRecoveryRequest) error {
+		closedCh <- string(stationID) + ":" + req.SessionID
+		return nil
+	}
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "orca_accept", Source: domain.SourceLocal, ExternalID: "oa1", Title: "验收关闭Orca",
+		Status: domain.StatusReview, StationID: domain.StationOrca, StationName: "Orca",
+		Detachable: true, SessionID: "term_close_1", OrcaPaneKey: "tab1:leaf1",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "t3_close", Source: domain.SourceLocal, ExternalID: "tc1", Title: "完成关闭T3",
+		Status: domain.StatusReview, StationID: domain.StationT3Code, StationName: "T3 Code",
+		Detachable: true, SessionID: "thread_close_2",
+	})
+
+	if _, err := sched.ReviewAccept(ctx, "orca_accept", false, ""); err != nil {
+		t.Fatalf("ReviewAccept: %v", err)
+	}
+	if err := sched.CloseTask(ctx, "t3_close", "已完成", false); err != nil {
+		t.Fatalf("CloseTask: %v", err)
+	}
+
+	got := map[string]bool{}
+	deadline := time.After(3 * time.Second)
+	for len(got) < 2 {
+		select {
+		case item := <-closedCh:
+			got[item] = true
+		case <-deadline:
+			t.Fatalf("timed out waiting for closeDesktopFn calls, got %+v", got)
+		}
+	}
+	if !got["orca:term_close_1"] || !got["t3code:thread_close_2"] {
+		t.Fatalf("unexpected closed sessions: %+v", got)
+	}
+}
+
+func TestBatchTaskCompletionPropagatesToAllSubtasks(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+
+	// Case 1: ReviewAccept (local-only writeback=false) must still mark ALL original subtasks StatusDone & Done=true.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_a", Source: domain.SourceLocal, ExternalID: "sa", Title: "子任务 A",
+		Status: domain.StatusArchived, ParentBatchID: "batch_accept",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_b", Source: domain.SourceDingTalkDida, ExternalID: "dingtalk:cid1:msg1", Title: "子任务 B（钉钉直收）",
+		Status: domain.StatusArchived, ParentBatchID: "batch_accept",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "batch_accept", Source: domain.SourceLocal, ExternalID: "batch_accept", Title: "批处理：子任务 A 等 2 项",
+		Status: domain.StatusReview,
+		Subtasks: []domain.BatchSubtask{
+			{TaskID: "sub_a", Title: "子任务 A", SourceLbl: "本地"},
+			{TaskID: "sub_b", Title: "子任务 B（钉钉直收）", SourceLbl: "钉钉"},
+		},
+	})
+
+	if _, err := sched.ReviewAccept(ctx, "batch_accept", false, "全部验证通过"); err != nil {
+		t.Fatalf("ReviewAccept batch_accept: %v", err)
+	}
+	for _, id := range []string{"sub_a", "sub_b"} {
+		sub, _ := st.GetTask(ctx, id)
+		if sub == nil || sub.Status != domain.StatusDone || sub.CompletedAt == nil {
+			t.Fatalf("expected subtask %s to follow StatusDone after batch ReviewAccept, got %+v", id, sub)
+		}
+	}
+	parent, _ := st.GetTask(ctx, "batch_accept")
+	if !parent.Subtasks[0].Done || !parent.Subtasks[1].Done {
+		t.Fatalf("expected all parent subtask refs marked Done=true, got %+v", parent.Subtasks)
+	}
+
+	// Case 2: CloseTaskWithSubtasks with partial selection marks checked done and returns unchecked to StatusInbox!
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_c", Source: domain.SourceLocal, ExternalID: "sc", Title: "子任务 C（已完成）",
+		Status: domain.StatusArchived, ParentBatchID: "batch_close",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_d", Source: domain.SourceLocal, ExternalID: "sd", Title: "子任务 D（未完成退回）",
+		Status: domain.StatusArchived, ParentBatchID: "batch_close",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "batch_close", Source: domain.SourceLocal, ExternalID: "batch_close", Title: "批处理：子任务 C 等 2 项",
+		Status: domain.StatusRunning,
+		Subtasks: []domain.BatchSubtask{
+			{TaskID: "sub_c", Title: "子任务 C（已完成）", SourceLbl: "本地"},
+			{TaskID: "sub_d", Title: "子任务 D（未完成退回）", SourceLbl: "本地"},
+		},
+	})
+	if err := sched.CloseTaskWithSubtasks(ctx, "batch_close", "手工完结", false, "", "", []string{"sub_c"}, true); err != nil {
+		t.Fatalf("CloseTaskWithSubtasks batch_close: %v", err)
+	}
+	subC, _ := st.GetTask(ctx, "sub_c")
+	if subC == nil || subC.Status != domain.StatusDone || subC.CompletedAt == nil {
+		t.Fatalf("expected checked subtask sub_c to follow StatusDone, got %+v", subC)
+	}
+	subD, _ := st.GetTask(ctx, "sub_d")
+	if subD == nil || subD.Status != domain.StatusInbox || subD.ParentBatchID != "" {
+		t.Fatalf("expected unchecked subtask sub_d to return to StatusInbox, got %+v", subD)
+	}
+	batchClose, _ := st.GetTask(ctx, "batch_close")
+	if !batchClose.Subtasks[0].Done || batchClose.Subtasks[1].Done {
+		t.Fatalf("expected Done=[true, false], got %+v", batchClose.Subtasks)
+	}
+
+	// Case 3: Archiving completed batch task archives its completed subtasks too.
+	if err := sched.ArchiveTask(ctx, "batch_accept"); err != nil {
+		t.Fatalf("ArchiveTask batch_accept: %v", err)
+	}
+	subAArch, _ := st.GetTask(ctx, "sub_a")
+	if subAArch == nil || subAArch.Status != domain.StatusArchived {
+		t.Fatalf("expected sub_a to archive alongside parent batch, got %+v", subAArch)
 	}
 }
