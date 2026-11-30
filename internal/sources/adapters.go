@@ -259,9 +259,9 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 	if len(cfg.DidaTags) > 0 {
 		filterObj["tag"] = cfg.DidaTags
 	}
-	if len(cfg.DidaKinds) > 0 && len(cfg.DidaKinds) < 3 {
-		filterObj["kind"] = cfg.DidaKinds
-	}
+	// Note: Do NOT pass `kind` to Dida365 server-side filter_tasks — Dida365's backend index stores `kind=null`
+	// for tasks created via MCP `create_task`, causing server-side `kind=["TEXT","CHECKLIST"]` to silently drop them!
+	// Client-side `kind` filtering at L368 cleanly enforces `cfg.DidaKinds` (excluding NOTE while keeping TEXT/CHECKLIST/empty).
 	// Only pass projectIds if user explicitly narrowed lists (passing empty lets filter_tasks return inbox<userId> too!)
 	if len(includeSet) > 0 && len(allowedProjectIDs) > 0 {
 		filterObj["projectIds"] = allowedProjectIDs
@@ -595,6 +595,7 @@ func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettin
 	inp := map[string]any{
 		"title":    task.Title,
 		"priority": task.Priority,
+		"kind":     "TEXT",
 	}
 	if strings.TrimSpace(task.Description) != "" {
 		inp["content"] = task.Description
