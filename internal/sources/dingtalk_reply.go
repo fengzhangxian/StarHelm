@@ -1081,6 +1081,8 @@ func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *doma
 	styleLabel, styleGuide := StyleLabelFor(req.Style)
 	prompt := buildPolishPrompt(task, req, styleLabel, styleGuide)
 
+	var errDetails []string
+
 	// 1. Custom OpenAI-compatible model API if user explicitly configured it
 	if strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != "" {
 		reply, modelName, err := callOpenAICompatPolish(ctx, cfg, prompt)
@@ -1091,22 +1093,31 @@ func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *doma
 				StyleLabel: styleLabel,
 			}, nil
 		}
+		if err != nil {
+			errDetails = append(errDetails, "自定义API: "+err.Error())
+		}
 	}
 
-	// 2. Reuse locally ready Claude Code or Antigravity CLI for fast lightweight polish
-	if reply, engine, err := callLocalAgentPolish(ctx, stations, prompt); err == nil && strings.TrimSpace(reply) != "" {
+	// 2. Reuse locally ready Claude Code / Codex / Antigravity CLI with low effort & generous timeout
+	reply, engine, err := callLocalAgentPolish(ctx, cfg, stations, prompt)
+	if err == nil && strings.TrimSpace(reply) != "" {
 		return domain.PolishReplyResult{
 			Reply:      cleanPolishedOutput(reply),
 			Engine:     engine,
 			StyleLabel: styleLabel,
 		}, nil
 	}
+	if err != nil {
+		errDetails = append(errDetails, err.Error())
+	}
 
 	// 3. Offline deterministic fallback
 	return domain.PolishReplyResult{
-		Reply:      localFallbackPolish(task, req),
-		Engine:     "本地规则模板（未连到 AI 引擎）",
-		StyleLabel: styleLabel,
+		Reply:       localFallbackPolish(task, req),
+		Engine:      "本地规则模板（未连到 AI 引擎）",
+		StyleLabel:  styleLabel,
+		Fallback:    true,
+		ErrorDetail: strings.Join(errDetails, "；"),
 	}, nil
 }
 
@@ -1172,7 +1183,7 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 		"temperature": temperature,
 	}
 	payload, _ := json.Marshal(bodyObj)
-	hCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	hCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(hCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -1181,7 +1192,7 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.PolishAPIKey))
 
-	cli := &http.Client{Timeout: 30 * time.Second}
+	cli := &http.Client{Timeout: 50 * time.Second}
 	resp, err := cli.Do(httpReq)
 	if err != nil {
 		return "", model, err
@@ -1204,9 +1215,8 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 	return parsed.Choices[0].Message.Content, model, nil
 }
 
-func callLocalAgentPolish(ctx context.Context, stations []domain.StationProbe, prompt string) (string, string, error) {
-	// Prefer Claude Code (fast `-p --output-format text --tools ""`), then Antigravity CLI, then Codex CLI if on PATH
-	var claudePath, agyPath string
+func callLocalAgentPolish(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, prompt string) (string, string, error) {
+	var claudePath, codexPath, agyPath string
 	for _, st := range stations {
 		if !st.Ready || strings.TrimSpace(st.EffectivePath) == "" {
 			continue
@@ -1217,30 +1227,86 @@ func callLocalAgentPolish(ctx context.Context, stations []domain.StationProbe, p
 			agyPath = st.EffectivePath
 		}
 	}
-	if claudePath != "" {
-		cCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
-		defer cancel()
-		if out, err := runClaudeHeadlessPrompt(cCtx, claudePath, prompt); err == nil && strings.TrimSpace(out) != "" {
-			return out, "本机 Claude Code", nil
+	if p, err := exec.LookPath("codex"); err == nil && p != "" {
+		codexPath = p
+	}
+
+	type polishEngine struct {
+		key  string
+		name string
+		path string
+		run  func(context.Context) (string, error)
+	}
+	engines := []polishEngine{
+		{
+			key:  "claude",
+			name: "本机 Claude Code",
+			path: claudePath,
+			run: func(cCtx context.Context) (string, error) {
+				return runClaudeHeadlessPrompt(cCtx, claudePath, prompt)
+			},
+		},
+		{
+			key:  "codex",
+			name: "本机 Codex CLI",
+			path: codexPath,
+			run: func(cCtx context.Context) (string, error) {
+				cmd := exec.CommandContext(cCtx, codexPath, "exec", "--skip-git-repo-check", "-")
+				cmd.Stdin = strings.NewReader(prompt)
+				sysutil.ConfigureCmdLifecycle(cmd)
+				out, err := cmd.Output()
+				return string(out), err
+			},
+		},
+		{
+			key:  "agy",
+			name: "本机 Antigravity",
+			path: agyPath,
+			run: func(cCtx context.Context) (string, error) {
+				return runOfficialAgyPrompt(cCtx, agyPath, prompt)
+			},
+		},
+	}
+
+	pref := strings.ToLower(strings.TrimSpace(cfg.DingTalkAgentStation))
+	if pref != "" && pref != "api" {
+		ordered := make([]polishEngine, 0, len(engines))
+		for _, e := range engines {
+			if e.key == pref {
+				ordered = append(ordered, e)
+			}
+		}
+		for _, e := range engines {
+			if e.key != pref {
+				ordered = append(ordered, e)
+			}
+		}
+		engines = ordered
+	}
+
+	var errs []string
+	for _, eng := range engines {
+		if eng.path == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		cCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
+		out, err := eng.run(cCtx)
+		timedOut := cCtx.Err() == context.DeadlineExceeded
+		cancel()
+		if err == nil && strings.TrimSpace(out) != "" {
+			return out, eng.name, nil
+		}
+		if timedOut {
+			errs = append(errs, eng.name+" 超时(>50s)")
+		} else if err != nil {
+			errs = append(errs, eng.name+" 失败")
 		}
 	}
-	if codexPath, err := exec.LookPath("codex"); err == nil && codexPath != "" {
-		cCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(cCtx, codexPath, "exec", "--skip-git-repo-check", "-")
-		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.Output()
-		if err == nil && strings.TrimSpace(string(out)) != "" {
-			return string(out), "本机 Codex CLI", nil
-		}
-	}
-	if agyPath != "" {
-		cCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
-		defer cancel()
-		if out, err := runOfficialAgyPrompt(cCtx, agyPath, prompt); err == nil && strings.TrimSpace(out) != "" {
-			return out, "本机 Antigravity", nil
-		}
+	if len(errs) > 0 {
+		return "", "", errors.New(strings.Join(errs, "，"))
 	}
 	return "", "", errors.New("未找到可用的本机 AI 润色引擎")
 }

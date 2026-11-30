@@ -130,6 +130,8 @@
     dtReplyMentions: [],
     dtReplyAtAll: false,
     dtReplyGroupMembers: [],
+    dtReplyDrafts: {}, // taskId -> { originalText, polishedText, polishedEngine, activeVersion, currentText, style, customPrompt, ... }
+    dtPolishInFlight: {}, // taskId -> seq
     dtDir: null,
     dtDirLoading: false,
     dtTargetFiltering: false,
@@ -9090,6 +9092,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       renderDtReplyControls();
       renderDtTargetPicker(false);
+      saveDtReplyDraftState({ touchedTarget: true });
       return;
     }
     const dtStyleBtn = e.target.closest('[data-dt-style]');
@@ -9097,11 +9100,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.dtReplyStyle = dtStyleBtn.dataset.dtStyle;
       $('#dtStylePills').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === dtStyleBtn));
       $('#dtStylePills').querySelectorAll('button').forEach(b => b.classList.toggle('on', b === dtStyleBtn));
-      if (ui.dtReplyStyle !== 'custom') runDingTalkPolish();
-      else $('#dtCustomPrompt')?.focus();
+      saveDtReplyDraftState();
+      if (ui.dtReplyStyle === 'custom') $('#dtCustomPrompt')?.focus();
       return;
     }
     if (id === 'btnDtPolish') { runDingTalkPolish(); return; }
+    if (id === 'btnDtUseOrig') { switchDtReplyVersion('original'); return; }
+    if (id === 'btnDtUsePolished') { switchDtReplyVersion('polished'); return; }
     if (id === 'btnDtTogglePicker') {
       const box = $('#dtGroupResults');
       if (box && box.style.display !== 'none') {
@@ -9154,6 +9159,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       renderDtReplyControls();
       loadDtGroupMembers(gid, gname);
+      saveDtReplyDraftState({ touchedTarget: true });
       return;
     }
     const pickPerson = e.target.closest('[data-pick-dt-person]');
@@ -9164,11 +9170,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.dtReplyTargetId = oid;
       $('#dtGroupResults').style.display = 'none';
       renderDtReplyControls();
+      saveDtReplyDraftState({ touchedTarget: true });
       return;
     }
     if (id === 'btnDtAtAll') {
       ui.dtReplyAtAll = !ui.dtReplyAtAll;
       renderDtReplyControls();
+      saveDtReplyDraftState({ touchedMentions: true });
       return;
     }
     if (id === 'btnDtToggleMentionList') {
@@ -9196,6 +9204,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if ($('#dtMentionSearch')) $('#dtMentionSearch').value = '';
         renderDtReplyControls();
         renderDtMentionPicker(true);
+        saveDtReplyDraftState({ touchedMentions: true });
       }
       return;
     }
@@ -9206,6 +9215,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       else ui.dtReplyMentions = ui.dtReplyMentions.filter(m => m.openDingTalkId !== oid);
       renderDtReplyControls();
       if ($('#dtMentionPicker')?.style.display !== 'none') renderDtMentionPicker(true);
+      saveDtReplyDraftState({ touchedMentions: true });
       return;
     }
     if (id === 'btnDtCopyTarget') {
@@ -9250,7 +9260,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           mentions: ui.dtReplyMode === 'group' ? ui.dtReplyMentions : [],
           atAll: ui.dtReplyMode === 'group' && Boolean(ui.dtReplyAtAll),
         });
-        if (ui.dtReplyTaskId === reqTaskId) closeDingTalkReplyModal();
+        if (res?.sent) clearDtReplyDraft(reqTaskId);
+        else saveDtReplyDraftState();
+        if (ui.dtReplyTaskId === reqTaskId) closeDingTalkReplyModal(Boolean(res?.sent));
         toast(res?.message || (res?.sent ? '已发送到钉钉' : '已复制回复并打开钉钉'));
         refreshSnapshot();
       } catch (err) {
@@ -11035,10 +11047,108 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   $('#etProgress')?.addEventListener('input', e => { $('#etProgVal').textContent = `${e.target.value}%`; });
   $('#etStatus')?.addEventListener('change', e => { e.target.dataset.dirty = '1'; });
 
-  function closeDingTalkReplyModal() {
-    ui.polishSeq++;
-    const btn = $('#btnDtPolish');
-    if (btn) { btn.disabled = false; btn.textContent = 'AI 一键润色'; }
+  const DT_DRAFT_STORAGE_KEY = 'starhelm_dt_reply_drafts_v1';
+  function dtDraftKey(taskId) { return taskId || '__standalone__'; }
+  function loadDtReplyDraftsFromSession() {
+    if (ui._dtDraftsLoaded) return;
+    ui._dtDraftsLoaded = true;
+    try {
+      const raw = sessionStorage.getItem(DT_DRAFT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') ui.dtReplyDrafts = parsed;
+      }
+    } catch {}
+  }
+  function persistDtReplyDraftsToSession() {
+    try {
+      const entries = Object.entries(ui.dtReplyDrafts || {});
+      if (entries.length > 30) {
+        entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+        ui.dtReplyDrafts = Object.fromEntries(entries.slice(0, 30));
+      }
+      sessionStorage.setItem(DT_DRAFT_STORAGE_KEY, JSON.stringify(ui.dtReplyDrafts || {}));
+    } catch {}
+  }
+  function renderDtVersionBar() {
+    const bar = $('#dtVersionBar');
+    if (!bar) return;
+    const d = ui.dtReplyDrafts?.[dtDraftKey(ui.dtReplyTaskId)];
+    const hasPolished = Boolean(d && d.polishedText);
+    bar.style.display = hasPolished ? 'inline-flex' : 'none';
+    if (!hasPolished) return;
+    const cur = ($('#dtReplyText')?.value || '');
+    const origOn = d.activeVersion === 'original' || (cur === (d.originalText || '') && cur !== d.polishedText);
+    const polOn = !origOn && (d.activeVersion === 'polished' || cur === d.polishedText);
+    $('#btnDtUseOrig')?.classList.toggle('is-on', origOn);
+    $('#btnDtUsePolished')?.classList.toggle('is-on', polOn);
+  }
+  function saveDtReplyDraftState(opts = {}) {
+    loadDtReplyDraftsFromSession();
+    const key = dtDraftKey(ui.dtReplyTaskId);
+    const prev = ui.dtReplyDrafts[key] || {};
+    const curText = $('#dtReplyText')?.value ?? prev.currentText ?? '';
+    const next = {
+      ...prev,
+      originalText: prev.originalText !== undefined ? prev.originalText : curText,
+      currentText: curText,
+      style: ui.dtReplyStyle || prev.style || 'professional',
+      customPrompt: $('#dtCustomPrompt')?.value ?? prev.customPrompt ?? '',
+      targetMode: ui.dtReplyMode || prev.targetMode || 'group',
+      target: $('#dtTargetInput')?.value ?? prev.target ?? '',
+      targetId: ui.dtReplyTargetId || '',
+      quote: $('#dtQuoteToggle') ? Boolean($('#dtQuoteToggle').checked) : (prev.quote ?? true),
+      mentions: Array.isArray(ui.dtReplyMentions) ? ui.dtReplyMentions.map(m => ({ ...m })) : [],
+      atAll: Boolean(ui.dtReplyAtAll),
+      aiTag: $('#dtAiTag') ? Boolean($('#dtAiTag').checked) : Boolean(prev.aiTag),
+      userTouchedTarget: Boolean(prev.userTouchedTarget || opts.touchedTarget),
+      userTouchedMentions: Boolean(prev.userTouchedMentions || opts.touchedMentions),
+      userTouchedQuote: Boolean(prev.userTouchedQuote || opts.touchedQuote),
+      updatedAt: Date.now(),
+    };
+    // Before first AI polish, edits update originalText too so "原文" always reflects the user's pre-polish draft.
+    if (!next.polishedText) {
+      next.originalText = curText;
+      next.activeVersion = 'original';
+    } else if (curText === next.polishedText) {
+      next.activeVersion = 'polished';
+    } else if (curText === next.originalText) {
+      next.activeVersion = 'original';
+    }
+    ui.dtReplyDrafts[key] = next;
+    persistDtReplyDraftsToSession();
+    renderDtVersionBar();
+  }
+  function switchDtReplyVersion(ver) {
+    loadDtReplyDraftsFromSession();
+    const key = dtDraftKey(ui.dtReplyTaskId);
+    const d = ui.dtReplyDrafts[key];
+    if (!d) return;
+    if (ver === 'original') {
+      d.activeVersion = 'original';
+      d.currentText = d.originalText || '';
+      if ($('#dtReplyText')) $('#dtReplyText').value = d.currentText;
+    } else if (ver === 'polished' && d.polishedText) {
+      d.activeVersion = 'polished';
+      d.currentText = d.polishedText;
+      if ($('#dtReplyText')) $('#dtReplyText').value = d.currentText;
+    }
+    d.updatedAt = Date.now();
+    persistDtReplyDraftsToSession();
+    renderDtVersionBar();
+    $('#dtReplyText')?.focus();
+  }
+  function clearDtReplyDraft(taskId) {
+    loadDtReplyDraftsFromSession();
+    delete ui.dtReplyDrafts[dtDraftKey(taskId)];
+    persistDtReplyDraftsToSession();
+  }
+
+  function closeDingTalkReplyModal(skipSave) {
+    if (!skipSave && $('#dingTalkReplyModal')?.classList.contains('open')) {
+      saveDtReplyDraftState();
+    }
+    // Keep any in-flight AI polish running in the background so results are saved into dtReplyDrafts even after accidental backdrop clicks.
     closeModalLayer($('#dingTalkReplyModal'));
   }
 
@@ -11281,16 +11391,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function openDingTalkReplyModal(taskId) {
-    ui.polishSeq++;
+    loadDtReplyDraftsFromSession();
     const ctxSeq = ++ui.dtCtxSeq;
-    const polishBtn = $('#btnDtPolish');
-    if (polishBtn) { polishBtn.disabled = false; polishBtn.textContent = 'AI 一键润色'; }
     const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const key = dtDraftKey(taskId || '');
+    const saved = ui.dtReplyDrafts[key] || null;
     ui.dtReplyTaskId = taskId || '';
     ui.dtReplyCtx = null;
-    ui.dtReplyTargetId = '';
-    ui.dtReplyMentions = [];
-    ui.dtReplyAtAll = false;
     ui.dtReplyGroupMembers = [];
 
     // Fast immediate mode inference before async dws context resolves
@@ -11299,27 +11406,65 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.dingTalkConvType === 'dm' ||
       (isDtSource && (!t.sourceChannel || t.sourceChannel === '单聊' || (t.sourceRequester && t.sourceChannel === t.sourceRequester)))
     ));
-    ui.dtReplyMode = isDtSource ? (looksDm ? 'dm' : 'group') : 'group';
-    ui.dtReplyStyle = 'professional';
+    const defaultDraft = formatDingTalkPlainDraft(t?.summary || t?.wb || '');
+
+    ui.dtReplyMode = saved?.userTouchedTarget
+      ? (saved.targetMode || 'group')
+      : (isDtSource ? (looksDm ? 'dm' : 'group') : 'group');
+    ui.dtReplyTargetId = saved?.userTouchedTarget ? (saved.targetId || '') : '';
+    ui.dtReplyMentions = saved?.userTouchedMentions && Array.isArray(saved.mentions)
+      ? saved.mentions.map(m => ({ ...m }))
+      : [];
+    ui.dtReplyAtAll = Boolean(saved?.userTouchedMentions && saved.atAll);
+    ui.dtReplyStyle = saved?.style || 'professional';
+
     $('#dtStylePills').querySelectorAll('button').forEach(b => {
       const on = b.dataset.dtStyle === ui.dtReplyStyle;
       b.classList.toggle('on', on);
       b.classList.toggle('active', on);
     });
-    $('#dtTargetInput').value = isDtSource
-      ? (ui.dtReplyMode === 'dm' ? (t?.sourceRequester || t?.sourceChannel || '') : (t?.sourceChannel || ''))
-      : '';
+    $('#dtTargetInput').value = saved?.userTouchedTarget
+      ? (saved.target || '')
+      : (isDtSource
+        ? (ui.dtReplyMode === 'dm' ? (t?.sourceRequester || t?.sourceChannel || '') : (t?.sourceChannel || ''))
+        : '');
     $('#dtGroupResults').style.display = 'none';
     if ($('#dtMentionPicker')) $('#dtMentionPicker').style.display = 'none';
     if ($('#dtMentionSearch')) $('#dtMentionSearch').value = '';
-    if ($('#dtQuoteToggle')) $('#dtQuoteToggle').checked = true;
-    $('#dtCustomPrompt').value = '';
-    $('#dtPolishEngine').textContent = '';
-    $('#dtAiTag').checked = false;
+    if ($('#dtQuoteToggle')) $('#dtQuoteToggle').checked = saved?.userTouchedQuote ? Boolean(saved.quote) : true;
+    $('#dtCustomPrompt').value = saved?.customPrompt || '';
+    $('#dtAiTag').checked = Boolean(saved?.aiTag);
     ui.dtTargetFiltering = false;
-    $('#dtReplyText').value = formatDingTalkPlainDraft(t?.summary || t?.wb || '');
+
+    const initialText = saved ? (saved.currentText ?? saved.polishedText ?? saved.originalText ?? defaultDraft) : defaultDraft;
+    $('#dtReplyText').value = initialText;
+    if (!saved) {
+      ui.dtReplyDrafts[key] = {
+        originalText: defaultDraft,
+        polishedText: '',
+        polishedEngine: '',
+        activeVersion: 'original',
+        currentText: defaultDraft,
+        style: ui.dtReplyStyle,
+        customPrompt: '',
+        updatedAt: Date.now(),
+      };
+      persistDtReplyDraftsToSession();
+    }
+
+    const isPolishing = Boolean(ui.dtPolishInFlight[key]);
+    const polishBtn = $('#btnDtPolish');
+    if (polishBtn) {
+      polishBtn.disabled = isPolishing;
+      polishBtn.textContent = isPolishing ? '润色中...' : 'AI 一键润色';
+    }
+    const engEl = $('#dtPolishEngine');
+    if (engEl) {
+      engEl.textContent = isPolishing ? 'AI 正在润色...' : (saved?.polishedEngine || '');
+    }
     $('#dtReplySub').textContent = t ? `针对「${t.title}」起草或润色钉钉回复，确认后再发送` : '起草并润色钉钉回复';
     renderDtReplyControls();
+    renderDtVersionBar();
     openModalLayer($('#dingTalkReplyModal'));
     refreshDwsStatus();
     ensureDtDirectory(false);
@@ -11330,15 +11475,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (ctxSeq !== ui.dtCtxSeq || ui.dtReplyTaskId !== taskId || !$('#dingTalkReplyModal')?.classList.contains('open')) return;
         if (!ctx) return;
         ui.dtReplyCtx = ctx;
+        const curSaved = ui.dtReplyDrafts[key];
         if (ctx.sourceMode === 'group' || ctx.sourceMode === 'dm') {
-          ui.dtReplyMode = ctx.targetMode || ctx.sourceMode;
-          ui.dtReplyTargetId = ctx.targetId || '';
-          if (ctx.targetName) $('#dtTargetInput').value = ctx.targetName;
-          if ($('#dtQuoteToggle')) $('#dtQuoteToggle').checked = Boolean(ctx.canQuote);
+          if (!curSaved?.userTouchedTarget) {
+            ui.dtReplyMode = ctx.targetMode || ctx.sourceMode;
+            ui.dtReplyTargetId = ctx.targetId || '';
+            if (ctx.targetName) $('#dtTargetInput').value = ctx.targetName;
+          }
+          if (!curSaved?.userTouchedQuote && $('#dtQuoteToggle')) {
+            $('#dtQuoteToggle').checked = Boolean(ctx.canQuote);
+          }
           if (Array.isArray(ctx.groupMembers) && ctx.groupMembers.length) {
             ui.dtReplyGroupMembers = ctx.groupMembers;
           }
-          if (ctx.sourceMode === 'group' && ctx.defaultMention?.openDingTalkId) {
+          if (!curSaved?.userTouchedMentions && ctx.sourceMode === 'group' && ctx.defaultMention?.openDingTalkId) {
             ui.dtReplyMentions = [{ ...ctx.defaultMention }];
           }
         }
@@ -11349,29 +11499,95 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   async function runDingTalkPolish() {
-    const seq = ++ui.polishSeq;
+    loadDtReplyDraftsFromSession();
     const reqTaskId = ui.dtReplyTaskId;
+    const key = dtDraftKey(reqTaskId);
+    const seq = ++ui.polishSeq;
+    ui.dtPolishInFlight[key] = seq;
+
+    saveDtReplyDraftState();
+    const curDraftObj = ui.dtReplyDrafts[key] || {};
+    const curBoxVal = ($('#dtReplyText')?.value || '').trim();
+    // Preserve original draft before AI polish; if user switched style and re-polishes unchanged AI output, polish from originalText to avoid degradation.
+    const sourceDraft = (curDraftObj.polishedText && curBoxVal === curDraftObj.polishedText.trim() && curDraftObj.originalText)
+      ? curDraftObj.originalText
+      : curBoxVal;
+    if (!curDraftObj.originalText && curBoxVal) {
+      curDraftObj.originalText = curBoxVal;
+      ui.dtReplyDrafts[key] = curDraftObj;
+      persistDtReplyDraftsToSession();
+    }
+
+    const reqStyle = ui.dtReplyStyle;
+    const reqCustom = $('#dtCustomPrompt')?.value || '';
+    const reqTarget = $('#dtTargetInput')?.value || '';
+
     const btn = $('#btnDtPolish');
     const engEl = $('#dtPolishEngine');
     if (btn) { btn.disabled = true; btn.textContent = '润色中...'; }
     if (engEl) engEl.textContent = 'AI 正在润色...';
+
     try {
       const res = await callBackend('polishDingTalkReply', {
         taskId: reqTaskId,
-        draft: $('#dtReplyText').value,
-        style: ui.dtReplyStyle,
-        customPrompt: $('#dtCustomPrompt').value,
-        target: $('#dtTargetInput').value,
+        draft: sourceDraft,
+        style: reqStyle,
+        customPrompt: reqCustom,
+        target: reqTarget,
       });
-      if (seq !== ui.polishSeq || ui.dtReplyTaskId !== reqTaskId || !$('#dingTalkReplyModal')?.classList.contains('open')) return;
-      if (res?.reply) $('#dtReplyText').value = res.reply;
-      if (engEl) engEl.textContent = res?.engine ? `已润色 · ${res.engine}（${res.styleLabel || ''}）` : '润色完成';
+      if (ui.dtPolishInFlight[key] !== seq) return;
+      delete ui.dtPolishInFlight[key];
+
+      const isSameModalOpen = ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open');
+      if (res?.fallback) {
+        const detail = res.errorDetail ? `（${res.errorDetail}）` : '';
+        if (!curBoxVal && res.reply) {
+          const d = ui.dtReplyDrafts[key] || {};
+          d.currentText = res.reply;
+          d.updatedAt = Date.now();
+          ui.dtReplyDrafts[key] = d;
+          persistDtReplyDraftsToSession();
+          if (isSameModalOpen && $('#dtReplyText')) $('#dtReplyText').value = res.reply;
+        }
+        if (isSameModalOpen && engEl) {
+          engEl.textContent = `AI 润色暂不可用${detail}，已保留当前正文`;
+        }
+        toast(`AI 润色失败或超时${detail}，已保留原文，可重试`, 'warn');
+        return;
+      }
+
+      if (res?.reply) {
+        const badge = res?.engine ? `已润色 · ${res.engine}（${res.styleLabel || ''}）` : '润色完成';
+        const d = ui.dtReplyDrafts[key] || {};
+        if (d.originalText === undefined) d.originalText = sourceDraft;
+        d.polishedText = res.reply;
+        d.polishedEngine = badge;
+        d.activeVersion = 'polished';
+        d.currentText = res.reply;
+        d.style = reqStyle;
+        d.updatedAt = Date.now();
+        ui.dtReplyDrafts[key] = d;
+        persistDtReplyDraftsToSession();
+
+        if (isSameModalOpen) {
+          if ($('#dtReplyText')) $('#dtReplyText').value = res.reply;
+          if (engEl) engEl.textContent = badge;
+          renderDtVersionBar();
+        } else {
+          toast('钉钉回复 AI 润色已完成，重新打开即可查看');
+        }
+      }
     } catch (err) {
-      if (seq !== ui.polishSeq) return;
-      if (engEl) engEl.textContent = '';
-      toast('润色失败：' + (err?.message || err));
+      if (ui.dtPolishInFlight[key] !== seq) return;
+      delete ui.dtPolishInFlight[key];
+      const isSameModalOpen = ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open');
+      if (isSameModalOpen && engEl) engEl.textContent = '';
+      toast('润色失败：' + (err?.message || err), 'warn');
     } finally {
-      if (seq === ui.polishSeq && btn) { btn.disabled = false; btn.textContent = 'AI 一键润色'; }
+      if (!ui.dtPolishInFlight[key] && ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open') && btn) {
+        btn.disabled = false;
+        btn.textContent = 'AI 一键润色';
+      }
     }
   }
 
@@ -12400,7 +12616,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.dtTargetFiltering = true;
     renderDtReplyControls();
     renderDtTargetPicker(true);
+    saveDtReplyDraftState({ touchedTarget: true });
   });
+  $('#dtReplyText')?.addEventListener('input', () => saveDtReplyDraftState());
+  $('#dtCustomPrompt')?.addEventListener('input', () => saveDtReplyDraftState());
+  $('#dtQuoteToggle')?.addEventListener('change', () => saveDtReplyDraftState({ touchedQuote: true }));
+  $('#dtAiTag')?.addEventListener('change', () => saveDtReplyDraftState());
   $('#dtMentionSearch')?.addEventListener('focus', () => {
     renderDtMentionPicker(true);
     if (!ui.dtReplyGroupMembers.length && (ui.dtReplyTargetId || $('#dtTargetInput')?.value?.trim())) {
@@ -12837,6 +13058,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           closeModalLayer(topModal);
         } else if (topModal.id === 'settingsModal') {
           closeSettingsModal();
+        } else if (topModal.id === 'dingTalkReplyModal') {
+          closeDingTalkReplyModal();
         } else {
           closeModalLayer(topModal);
         }

@@ -752,9 +752,11 @@ type PolishReplyRequest struct {
 
 // PolishReplyResult holds the polished DingTalk reply text and engine attribution.
 type PolishReplyResult struct {
-	Reply      string `json:"reply"`
-	Engine     string `json:"engine"`
-	StyleLabel string `json:"styleLabel"`
+	Reply       string `json:"reply"`
+	Engine      string `json:"engine"`
+	StyleLabel  string `json:"styleLabel"`
+	Fallback    bool   `json:"fallback,omitempty"`
+	ErrorDetail string `json:"errorDetail,omitempty"`
 }
 
 // AttachmentInput carries a clipboard screenshot or dragged file uploaded from the UI.

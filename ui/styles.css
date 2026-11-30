@@ -2223,6 +2223,8 @@ body.is-pointer-dragging .sidebar .row-item { pointer-events: none; }
 .dt-reply-modal-box .modal-body > * { flex-shrink: 0; }
 .dt-reply-body-field { flex: 1 0 156px; min-height: 156px; }
 .dt-reply-body-field textarea { flex: 1; min-height: 128px; resize: none; }
+.dt-ver-bar { display: inline-flex; align-items: center; gap: 5px; }
+.dt-ver-bar .sb-mini-act.is-on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); font-weight: 600; }
 
 /* Unified Responsive Modal Size Tiers (ergonomic max-width caps for 1280px–3440px monitors) */
 .large-modal-box {

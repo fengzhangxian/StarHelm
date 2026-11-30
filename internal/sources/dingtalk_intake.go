@@ -59,6 +59,8 @@ func runOfficialAgyPrompt(ctx context.Context, agyPath, prompt string) (string, 
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--mode", "plan",
+		"--effort", "low",
+		"--disable-slash-commands",
 		"--settings", `{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)"]}}`,
 	)
 	cmd.Stdin = bytes.NewReader(append(payload, '\n'))
@@ -1373,11 +1375,13 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 }
 
 // runClaudeHeadlessPrompt executes a single-turn headless `claude -p` call with all user hooks and MCP servers
-// disabled so background DingTalk triage / reply polish never boots bash/PowerShell/MCP subprocess trees or flashes windows.
+// disabled and low reasoning effort so background DingTalk triage / reply polish responds fast (~4-8s)
+// without booting bash/PowerShell/MCP subprocess trees or flashing windows.
 func runClaudeHeadlessPrompt(ctx context.Context, claudePath, prompt string) (string, error) {
 	args := []string{
 		"-p",
 		"--output-format", "text",
+		"--effort", "low",
 		"--strict-mcp-config",
 		"--mcp-config", `{"mcpServers":{}}`,
 		"--settings", `{"disableAllHooks":true}`,
@@ -1394,7 +1398,7 @@ func runClaudeHeadlessPrompt(ctx context.Context, claudePath, prompt string) (st
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		return string(out), nil
 	}
-	// Backward compatibility: older Claude Code CLIs may reject newer isolation flags.
+	// Backward compatibility: older Claude Code CLIs may reject newer isolation / effort flags.
 	errLow := strings.ToLower(stderrBuf.String())
 	if err != nil && (strings.Contains(errLow, "unknown option") || strings.Contains(errLow, "unrecognized")) && !strings.Contains(errLow, "unrecognized_model") {
 		legacy := exec.CommandContext(ctx, claudePath, "-p", "--output-format", "text", "--tools", "")

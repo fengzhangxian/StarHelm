@@ -620,7 +620,7 @@
 
         <div class="s-field">
           <label>
-            <span>选择润色风格（点击即可用 AI 生成或润色）</span>
+            <span>选择润色风格（选中后点击「AI 一键润色」生效）</span>
             <span id="dtPolishEngine" style="font-size:11px;color:var(--text-3)"></span>
           </label>
           <div class="chip-row" id="dtStylePills">
@@ -639,7 +639,13 @@
         </div>
 
         <div class="s-field dt-reply-body-field">
-          <label><span>回复正文（发送前可随时手动修改）</span></label>
+          <label>
+            <span>回复正文（发送前可随时手动修改）</span>
+            <span id="dtVersionBar" class="dt-ver-bar" style="display:none">
+              <button type="button" class="sb-mini-act" id="btnDtUseOrig">原文</button>
+              <button type="button" class="sb-mini-act" id="btnDtUsePolished">AI 润色版</button>
+            </span>
+          </label>
           <textarea id="dtReplyText" class="native-ta" style="min-height:140px;line-height:1.65" placeholder="输入草稿要点后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草..."></textarea>
         </div>
 
