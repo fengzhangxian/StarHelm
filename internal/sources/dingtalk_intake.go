@@ -123,6 +123,7 @@ type DingTalkEventMeta struct {
 	IsReply       bool
 	IsAtAll       bool
 	IsFileOrMedia bool
+	MediaOwners   map[string]string // resourceId -> true owning messageId (from resourceRefs.download.arguments.message-id or burst source msg)
 }
 
 // DingTalkTriageInput is passed to a StarHelm local AI agent to decide whether a DingTalk event
@@ -532,8 +533,20 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		}
 	}
 
-	// Extract structured resourceRefs and bare top-level fileId/mediaId so media tokens are NEVER missing from meta.Text
+	// Extract structured resourceRefs and bare top-level fileId/mediaId so media tokens are NEVER missing from meta.Text,
+	// and preserve each resource's true owning messageId from resourceRefs[].download.arguments["message-id"].
 	hasResourceRefs := false
+	mediaOwners := map[string]string{}
+	recordOwner := func(rid, ownerMID string) {
+		rid = strings.TrimSpace(rid)
+		ownerMID = strings.TrimSpace(ownerMID)
+		if rid == "" || ownerMID == "" {
+			return
+		}
+		if _, exists := mediaOwners[rid]; !exists {
+			mediaOwners[rid] = ownerMID
+		}
+	}
 	for _, d := range scopes {
 		if d == nil {
 			continue
@@ -554,6 +567,15 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 						rType = "mediaId"
 					}
 				}
+				ownerMID := msgID
+				if dl := asMap(rm["download"]); dl != nil {
+					if argsMap := asMap(dl["arguments"]); argsMap != nil {
+						if m := strings.TrimSpace(strAny(argsMap["message-id"], argsMap["messageId"])); m != "" {
+							ownerMID = m
+						}
+					}
+				}
+				recordOwner(rid, ownerMID)
 				lbl := strings.TrimSpace(strAny(rm["fileName"], rm["name"], rm["title"]))
 				if lbl == "" {
 					kindHint := strings.ToLower(strAny(rm["kind"], rm["mediaType"], rm["type"]))
@@ -573,10 +595,12 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		}
 		if fid := strings.TrimSpace(strAny(d["fileId"])); fid != "" {
 			hasResourceRefs = true
+			recordOwner(fid, msgID)
 			addSynthToken(fallbackStr(strAny(d["fileName"], d["name"]), "文件消息"), "fileId", fid)
 		}
 		if mid := strings.TrimSpace(strAny(d["mediaId"], d["videoMediaId"])); mid != "" {
 			hasResourceRefs = true
+			recordOwner(mid, msgID)
 			lbl := "图片消息"
 			if strAny(d["videoMediaId"]) != "" {
 				lbl = "视频消息"
@@ -669,6 +693,9 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		}
 	}
 
+	if len(mediaOwners) == 0 {
+		mediaOwners = nil
+	}
 	return DingTalkEventMeta{
 		MsgID:         msgID,
 		CID:           cid,
@@ -683,6 +710,7 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		IsReply:       isReply,
 		IsAtAll:       isAtAll,
 		IsFileOrMedia: isFileOrMedia,
+		MediaOwners:   mediaOwners,
 	}
 }
 

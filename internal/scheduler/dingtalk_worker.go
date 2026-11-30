@@ -852,6 +852,32 @@ func coalesceDingTalkBurstEvents(items []dingTalkQueuedEvent) []dingTalkQueuedEv
 				}
 			}
 			if sameCID && sameSender && withinWindow {
+				// Preserve exact owning MsgID for every media ref across merged burst messages
+				// before prev.meta.MsgID advances to the newest message in the burst.
+				if prev.meta.MediaOwners == nil {
+					prev.meta.MediaOwners = map[string]string{}
+				}
+				if prev.meta.MsgID != "" {
+					for _, ref := range sources.ExtractDingTalkMediaRefs(prev.meta.Text) {
+						if _, ok := prev.meta.MediaOwners[ref.ResourceID]; !ok {
+							prev.meta.MediaOwners[ref.ResourceID] = prev.meta.MsgID
+						}
+					}
+				}
+				for rid, omid := range it.meta.MediaOwners {
+					if omid != "" {
+						if _, ok := prev.meta.MediaOwners[rid]; !ok {
+							prev.meta.MediaOwners[rid] = omid
+						}
+					}
+				}
+				if it.meta.MsgID != "" {
+					for _, ref := range sources.ExtractDingTalkMediaRefs(it.meta.Text) {
+						if _, ok := prev.meta.MediaOwners[ref.ResourceID]; !ok {
+							prev.meta.MediaOwners[ref.ResourceID] = it.meta.MsgID
+						}
+					}
+				}
 				if prev.meta.MsgID != "" && prev.meta.MsgID != it.meta.MsgID {
 					prev.extraMsgIDs = append(prev.extraMsgIDs, prev.meta.MsgID)
 				}
@@ -1396,6 +1422,24 @@ func buildPendingMediaStubs(items []dingTalkMediaDownloadItem) []domain.SourceMe
 	return out
 }
 
+func resolveMediaOwnerMsgID(resID string, meta sources.DingTalkEventMeta, ctxMsgs []sources.DingTalkEventMeta) string {
+	resID = strings.TrimSpace(resID)
+	if resID != "" {
+		if om := strings.TrimSpace(meta.MediaOwners[resID]); om != "" {
+			return om
+		}
+		for _, cm := range ctxMsgs {
+			if om := strings.TrimSpace(cm.MediaOwners[resID]); om != "" {
+				return om
+			}
+			if cm.MsgID != "" && strings.Contains(cm.Text, resID) {
+				return cm.MsgID
+			}
+		}
+	}
+	return meta.MsgID
+}
+
 func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string, meta sources.DingTalkEventMeta, extraMsgIDs ...string) bool {
 	w.triageMu.Lock()
 	defer w.triageMu.Unlock()
@@ -1500,14 +1544,18 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		for _, ref := range sources.ExtractDingTalkMediaRefs(meta.Text) {
 			if !seenRes[ref.ResourceID] {
 				seenRes[ref.ResourceID] = true
-				createMediaItems = append(createMediaItems, dingTalkMediaDownloadItem{Ref: ref, CID: meta.CID, MsgID: meta.MsgID})
+				createMediaItems = append(createMediaItems, dingTalkMediaDownloadItem{Ref: ref, CID: meta.CID, MsgID: resolveMediaOwnerMsgID(ref.ResourceID, meta, ctxMsgs)})
 			}
 		}
 		for _, cm := range sources.SelectRelevantContextBurst(meta, ctxMsgs) {
 			for _, ref := range sources.ExtractDingTalkMediaRefs(cm.Text) {
 				if !seenRes[ref.ResourceID] {
 					seenRes[ref.ResourceID] = true
-					createMediaItems = append(createMediaItems, dingTalkMediaDownloadItem{Ref: ref, CID: dtFirstNonEmpty(cm.CID, meta.CID), MsgID: cm.MsgID})
+					ownerMID := strings.TrimSpace(cm.MediaOwners[ref.ResourceID])
+					if ownerMID == "" {
+						ownerMID = cm.MsgID
+					}
+					createMediaItems = append(createMediaItems, dingTalkMediaDownloadItem{Ref: ref, CID: dtFirstNonEmpty(cm.CID, meta.CID), MsgID: ownerMID})
 				}
 			}
 		}
@@ -1599,7 +1647,7 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		refs := sources.ExtractDingTalkMediaRefs(meta.Text)
 		items := make([]dingTalkMediaDownloadItem, 0, len(refs))
 		for _, ref := range refs {
-			items = append(items, dingTalkMediaDownloadItem{Ref: ref, CID: meta.CID, MsgID: meta.MsgID})
+			items = append(items, dingTalkMediaDownloadItem{Ref: ref, CID: meta.CID, MsgID: resolveMediaOwnerMsgID(ref.ResourceID, meta, ctxMsgs)})
 		}
 		stubs := buildPendingMediaStubs(items)
 
@@ -1662,7 +1710,7 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		refs := sources.ExtractDingTalkMediaRefs(meta.Text)
 		items := make([]dingTalkMediaDownloadItem, 0, len(refs))
 		for _, ref := range refs {
-			items = append(items, dingTalkMediaDownloadItem{Ref: ref, CID: meta.CID, MsgID: meta.MsgID})
+			items = append(items, dingTalkMediaDownloadItem{Ref: ref, CID: meta.CID, MsgID: resolveMediaOwnerMsgID(ref.ResourceID, meta, ctxMsgs)})
 		}
 		stubs := buildPendingMediaStubs(items)
 

@@ -837,3 +837,37 @@ func TestDingTalkDMNoiseAndFallbackPrecision(t *testing.T) {
 		t.Fatalf("expected genuine actionable DM to fallback create, got %+v", decCreate)
 	}
 }
+
+func TestDingTalkMediaOwnerExtractionAndIndex(t *testing.T) {
+	// Real dws message quoting another message's image: outer messageId != resource's true owning message-id
+	raw := map[string]any{
+		"messageId":      "msgOuterReply==",
+		"conversationId": "cidGroup1==",
+		"sender":         "冯彰显",
+		"text":           "@伍娟娟 你现在两边都刷新",
+		"resourceRefs": []any{
+			map[string]any{
+				"resourceId":     "$iwEdOwnerImg1",
+				"resourceIdType": "mediaId",
+				"download": map[string]any{
+					"arguments": map[string]any{
+						"message-id":  "msgTrueImgOwner==",
+						"resource-id": "$iwEdOwnerImg1",
+						"type":        "mediaId",
+					},
+				},
+			},
+		},
+	}
+	meta := ExtractDingTalkEventMeta(raw, nil, "")
+	if meta.MediaOwners["$iwEdOwnerImg1"] != "msgTrueImgOwner==" {
+		t.Fatalf("expected MediaOwners[$iwEdOwnerImg1]=msgTrueImgOwner==, got %+v", meta.MediaOwners)
+	}
+
+	exact := map[string]dtResourceOwnerHit{}
+	clean := map[string]dtResourceOwnerHit{}
+	indexDingTalkOwnerMessages([]map[string]any{raw}, exact, clean)
+	if exact["$iwEdOwnerImg1"].MsgID != "msgTrueImgOwner==" || clean["iwEdOwnerImg1"].MsgID != "msgTrueImgOwner==" {
+		t.Fatalf("expected indexDingTalkOwnerMessages to map exact & clean keys to msgTrueImgOwner==, got exact=%+v clean=%+v", exact, clean)
+	}
+}

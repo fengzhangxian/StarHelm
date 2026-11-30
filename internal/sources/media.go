@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"starhelm/internal/domain"
@@ -649,90 +650,138 @@ func DownloadDingTalkMediaResourceWithMsg(ctx context.Context, cfg domain.AppSet
 			resType = "fileId"
 		}
 	}
+	runOnce := func(tryResID, tryType, tryCID, tryMsgID string) (string, string, int64, string, []byte, error) {
+		beforeFiles := snapshotDirFiles(mediaDir)
+		args := []string{
+			"chat", "+messages-resource-download",
+			"--resource-id", tryResID,
+			"--type", tryType,
+			"--output", ".",
+			"--overwrite",
+			"-f", "json",
+		}
+		if tryMsgID != "" {
+			args = append(args, "--message-id", tryMsgID)
+		}
+		if tryCID != "" {
+			args = append(args, "--open-conversation-id", tryCID)
+		}
+
+		dCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(dCtx, st.Path, args...)
+		cmd.Dir = mediaDir
+		sysutil.ConfigureCmdLifecycle(cmd)
+		out, cmdErr := cmd.CombinedOutput()
+
+		var relPath string
+		if blob := extractJSONBlob(out); len(blob) > 0 {
+			var obj map[string]any
+			if json.Unmarshal(blob, &obj) == nil {
+				relPath = strings.TrimSpace(strAny(obj["localPath"], obj["path"], obj["filePath"], obj["outputPath"], obj["savedPath"], obj["file"]))
+				if relPath == "" {
+					if dataObj := asMap(obj["data"]); dataObj != nil {
+						relPath = strings.TrimSpace(strAny(dataObj["localPath"], dataObj["path"], dataObj["filePath"], dataObj["outputPath"], dataObj["savedPath"], dataObj["file"]))
+					}
+				}
+			}
+		}
+		if relPath != "" {
+			full := relPath
+			if !filepath.IsAbs(full) {
+				full = filepath.Join(mediaDir, relPath)
+			}
+			if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
+				name := filepath.Base(full)
+				return full, name, info.Size(), detectFileMime(full), out, nil
+			}
+		}
+		// Fallback 1: recursive scan for freshly downloaded file matching cleanKey
+		var matchedPath string
+		if cleanKey != "" && len(cleanKey) >= 10 {
+			_ = filepath.WalkDir(mediaDir, func(p string, d os.DirEntry, wErr error) error {
+				if wErr != nil || d.IsDir() || matchedPath != "" {
+					return nil
+				}
+				if strings.Contains(d.Name(), cleanKey) {
+					if info, sErr := d.Info(); sErr == nil && info.Size() > 0 {
+						matchedPath = p
+					}
+				}
+				return nil
+			})
+		}
+		// Fallback 2: detect newly created/updated file in mediaDir (handles fileId downloads saved under original filename!)
+		if matchedPath == "" {
+			afterFiles := snapshotDirFiles(mediaDir)
+			var newestTime time.Time
+			for p, mt := range afterFiles {
+				prevMT, existed := beforeFiles[p]
+				if !existed || mt.After(prevMT) {
+					if mt.After(newestTime) {
+						newestTime = mt
+						matchedPath = p
+					}
+				}
+			}
+		}
+		if matchedPath != "" {
+			if info, sErr := os.Stat(matchedPath); sErr == nil && info.Size() > 0 {
+				name := filepath.Base(matchedPath)
+				return matchedPath, name, info.Size(), detectFileMime(matchedPath), out, nil
+			}
+		}
+		return "", "", 0, "", out, cmdErr
+	}
+
+	if resType == "mediaId" && msgID == "" && cid != "" {
+		if ownerMID, ownerResID, ownerType := resolveDingTalkResourceOwnerFromHistory(ctx, st.Path, cid, resourceID, task); ownerMID != "" {
+			msgID = ownerMID
+			if ownerResID != "" {
+				resourceID = ownerResID
+			}
+			if ownerType != "" {
+				resType = ownerType
+			}
+		}
+	}
 	if resType == "mediaId" && msgID == "" {
 		return "", "", 0, "", errors.New("缺少钉钉消息锚点（messageId），无法下载媒体文件")
 	}
 
-	beforeFiles := snapshotDirFiles(mediaDir)
-	args := []string{
-		"chat", "+messages-resource-download",
-		"--resource-id", resourceID,
-		"--type", resType,
-		"--output", ".",
-		"--overwrite",
-		"-f", "json",
+	fullPath, fileName, sz, mt, out, cmdErr := runOnce(resourceID, resType, cid, msgID)
+	if fullPath != "" {
+		return fullPath, fileName, sz, mt, nil
 	}
-	if msgID != "" {
-		args = append(args, "--message-id", msgID)
-	}
+
+	// Self-heal: when a stored media stub has a stale/mismatched messageId (e.g. from quotedMessage or merged burst),
+	// dws returns exit status 3 ("请求资源不属于指定消息或缺少可验证资源元数据").
+	// Automatically resolve the true owning messageId from conversation history (cached per CID) and retry once!
 	if cid != "" {
-		args = append(args, "--open-conversation-id", cid)
+		outStr := string(out)
+		needRelocate := strings.Contains(outStr, "不属于指定消息") ||
+			strings.Contains(outStr, "缺少可验证资源元数据") ||
+			strings.Contains(outStr, `"code": 3`) ||
+			strings.Contains(outStr, `"code":3`)
+		if needRelocate {
+			if ownerMID, ownerResID, ownerType := resolveDingTalkResourceOwnerFromHistory(ctx, st.Path, cid, resourceID, task); ownerMID != "" && (ownerMID != msgID || (ownerResID != "" && ownerResID != resourceID)) {
+				retryRes := resourceID
+				if ownerResID != "" {
+					retryRes = ownerResID
+				}
+				retryType := resType
+				if ownerType != "" {
+					retryType = ownerType
+				}
+				if fp2, fn2, sz2, mt2, out2, err2 := runOnce(retryRes, retryType, cid, ownerMID); fp2 != "" {
+					return fp2, fn2, sz2, mt2, nil
+				} else if err2 != nil {
+					out, cmdErr = out2, err2
+				}
+			}
+		}
 	}
 
-	dCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(dCtx, st.Path, args...)
-	cmd.Dir = mediaDir
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, cmdErr := cmd.CombinedOutput()
-
-	var relPath string
-	if blob := extractJSONBlob(out); len(blob) > 0 {
-		var obj map[string]any
-		if json.Unmarshal(blob, &obj) == nil {
-			relPath = strings.TrimSpace(strAny(obj["localPath"], obj["path"], obj["filePath"], obj["outputPath"], obj["savedPath"], obj["file"]))
-			if relPath == "" {
-				if dataObj := asMap(obj["data"]); dataObj != nil {
-					relPath = strings.TrimSpace(strAny(dataObj["localPath"], dataObj["path"], dataObj["filePath"], dataObj["outputPath"], dataObj["savedPath"], dataObj["file"]))
-				}
-			}
-		}
-	}
-	if relPath != "" {
-		full := relPath
-		if !filepath.IsAbs(full) {
-			full = filepath.Join(mediaDir, relPath)
-		}
-		if info, sErr := os.Stat(full); sErr == nil && info.Size() > 0 {
-			name := filepath.Base(full)
-			return full, name, info.Size(), detectFileMime(full), nil
-		}
-	}
-	// Fallback 1: recursive scan for freshly downloaded file matching cleanKey
-	var matchedPath string
-	if cleanKey != "" && len(cleanKey) >= 10 {
-		_ = filepath.WalkDir(mediaDir, func(p string, d os.DirEntry, wErr error) error {
-			if wErr != nil || d.IsDir() || matchedPath != "" {
-				return nil
-			}
-			if strings.Contains(d.Name(), cleanKey) {
-				if info, sErr := d.Info(); sErr == nil && info.Size() > 0 {
-					matchedPath = p
-				}
-			}
-			return nil
-		})
-	}
-	// Fallback 2: detect newly created/updated file in mediaDir (handles fileId downloads saved under original filename!)
-	if matchedPath == "" {
-		afterFiles := snapshotDirFiles(mediaDir)
-		var newestTime time.Time
-		for p, mt := range afterFiles {
-			prevMT, existed := beforeFiles[p]
-			if !existed || mt.After(prevMT) {
-				if mt.After(newestTime) {
-					newestTime = mt
-					matchedPath = p
-				}
-			}
-		}
-	}
-	if matchedPath != "" {
-		if info, sErr := os.Stat(matchedPath); sErr == nil && info.Size() > 0 {
-			name := filepath.Base(matchedPath)
-			return matchedPath, name, info.Size(), detectFileMime(matchedPath), nil
-		}
-	}
 	if cmdErr != nil {
 		detail := truncate(strings.TrimSpace(string(out)), 200)
 		if detail != "" {
@@ -741,6 +790,160 @@ func DownloadDingTalkMediaResourceWithMsg(ctx context.Context, cfg domain.AppSet
 		return "", "", 0, "", fmt.Errorf("提取钉钉资源失败: %w", cmdErr)
 	}
 	return "", "", 0, "", errors.New("未找到下载后的钉钉文件")
+}
+
+type dtResourceOwnerHit struct {
+	MsgID      string
+	ResourceID string
+	ResType    string
+}
+
+type dtConvOwnerCacheEntry struct {
+	FetchedAt time.Time
+	ByExact   map[string]dtResourceOwnerHit
+	ByClean   map[string]dtResourceOwnerHit
+}
+
+var (
+	dtMediaOwnerCacheMu sync.Mutex
+	dtMediaOwnerCache   = map[string]dtConvOwnerCacheEntry{}
+)
+
+func indexDingTalkOwnerMessages(objs []map[string]any, exact map[string]dtResourceOwnerHit, clean map[string]dtResourceOwnerHit) {
+	put := func(rid, mid, rType string) {
+		rid = strings.TrimSpace(rid)
+		mid = strings.TrimSpace(mid)
+		if rid == "" || mid == "" {
+			return
+		}
+		hit := dtResourceOwnerHit{MsgID: mid, ResourceID: rid, ResType: strings.TrimSpace(rType)}
+		if _, ok := exact[rid]; !ok {
+			exact[rid] = hit
+		}
+		ck := strings.TrimLeft(rid, "@$")
+		if ck != "" {
+			if _, ok := clean[ck]; !ok {
+				clean[ck] = hit
+			}
+		}
+	}
+	for _, m := range objs {
+		msgID := strings.TrimSpace(strAny(m["messageId"], m["openMessageId"], m["msgId"]))
+		if arr, ok := m["resourceRefs"].([]any); ok {
+			for _, item := range arr {
+				rm := asMap(item)
+				if rm == nil {
+					continue
+				}
+				rid := strings.TrimSpace(strAny(rm["resourceId"], rm["id"], rm["mediaId"], rm["fileId"]))
+				rType := strings.TrimSpace(strAny(rm["resourceIdType"], rm["type"]))
+				ownerMID := msgID
+				if dl := asMap(rm["download"]); dl != nil {
+					if argsMap := asMap(dl["arguments"]); argsMap != nil {
+						if am := strings.TrimSpace(strAny(argsMap["message-id"], argsMap["messageId"])); am != "" {
+							ownerMID = am
+						}
+						if ar := strings.TrimSpace(strAny(argsMap["resource-id"], argsMap["resourceId"])); ar != "" {
+							rid = ar
+						}
+						if at := strings.TrimSpace(strAny(argsMap["type"])); at != "" {
+							rType = at
+						}
+					}
+				}
+				if rType != "fileId" && rType != "mediaId" {
+					rType = "mediaId"
+				}
+				put(rid, ownerMID, rType)
+			}
+		}
+		if msgID != "" {
+			txt := strAny(m["text"], m["content"])
+			for _, ref := range ExtractDingTalkMediaRefs(txt) {
+				put(ref.ResourceID, msgID, ref.IDType)
+			}
+		}
+	}
+}
+
+func resolveDingTalkResourceOwnerFromHistory(ctx context.Context, dwsBin, cid, resourceID string, task domain.Task) (msgID, exactResID, resType string) {
+	cid = strings.TrimSpace(cid)
+	resourceID = strings.TrimSpace(resourceID)
+	if dwsBin == "" || cid == "" || resourceID == "" {
+		return "", "", ""
+	}
+	cleanKey := strings.TrimLeft(resourceID, "@$")
+	lookup := func(ent dtConvOwnerCacheEntry) (string, string, string, bool) {
+		if h, ok := ent.ByExact[resourceID]; ok && h.MsgID != "" {
+			return h.MsgID, h.ResourceID, h.ResType, true
+		}
+		if cleanKey != "" {
+			if h, ok := ent.ByClean[cleanKey]; ok && h.MsgID != "" {
+				return h.MsgID, h.ResourceID, h.ResType, true
+			}
+		}
+		return "", "", "", false
+	}
+
+	dtMediaOwnerCacheMu.Lock()
+	cached, hasCache := dtMediaOwnerCache[cid]
+	dtMediaOwnerCacheMu.Unlock()
+	if hasCache && time.Since(cached.FetchedAt) < 3*time.Minute {
+		if m, r, t, ok := lookup(cached); ok {
+			return m, r, t
+		}
+	}
+
+	fetchBatch := func(extraArgs ...string) []map[string]any {
+		args := []string{"chat", "+chat-messages", "--open-conversation-id", cid, "--limit", "80", "-f", "json"}
+		args = append(args, extraArgs...)
+		qCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(qCtx, dwsBin, args...)
+		sysutil.ConfigureCmdLifecycle(cmd)
+		out, err := cmd.CombinedOutput()
+		if err != nil && len(out) == 0 {
+			return nil
+		}
+		return decodeJSONObjects(string(extractJSONBlob(out)), "messages", "items", "list", "result", "data")
+	}
+
+	exact := map[string]dtResourceOwnerHit{}
+	clean := map[string]dtResourceOwnerHit{}
+	if hasCache && time.Since(cached.FetchedAt) < 10*time.Minute {
+		for k, v := range cached.ByExact {
+			exact[k] = v
+		}
+		for k, v := range cached.ByClean {
+			clean[k] = v
+		}
+	}
+	if !hasCache || time.Since(cached.FetchedAt) >= 3*time.Minute {
+		indexDingTalkOwnerMessages(fetchBatch(), exact, clean)
+	}
+	ent := dtConvOwnerCacheEntry{FetchedAt: time.Now(), ByExact: exact, ByClean: clean}
+	if m, r, t, ok := lookup(ent); ok {
+		dtMediaOwnerCacheMu.Lock()
+		dtMediaOwnerCache[cid] = ent
+		dtMediaOwnerCacheMu.Unlock()
+		return m, r, t
+	}
+
+	// Second pass: if the resource is older than the latest 80 messages, query around the task's creation/update window.
+	if startStr, endStr, ok := dingTalkTimeWindow(task.SourceCreatedAt); ok {
+		indexDingTalkOwnerMessages(fetchBatch("--start", startStr, "--end", endStr), exact, clean)
+		ent.FetchedAt = time.Now()
+		dtMediaOwnerCacheMu.Lock()
+		dtMediaOwnerCache[cid] = ent
+		dtMediaOwnerCacheMu.Unlock()
+		if m, r, t, hit := lookup(ent); hit {
+			return m, r, t
+		}
+	}
+	dtMediaOwnerCacheMu.Lock()
+	dtMediaOwnerCache[cid] = ent
+	dtMediaOwnerCacheMu.Unlock()
+	return "", "", ""
 }
 
 // FetchDingTalkTaskMedia returns cached DingTalk media from disk immediately when available, or uses `dws`
