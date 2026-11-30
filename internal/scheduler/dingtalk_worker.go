@@ -103,7 +103,7 @@ func dingTalkKindPriority(kind string) int {
 	switch kind {
 	case "at-me":
 		return 3
-	case "self-reply":
+	case "self-reply", "at-all":
 		return 2
 	case "direct":
 		return 1
@@ -666,7 +666,7 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 	if !ok {
 		return
 	}
-	if effKind == "at-me" || effKind == "direct" {
+	if effKind == "at-me" || effKind == "direct" || effKind == "at-all" {
 		w.markInbound(meta.CID)
 	}
 	// Check committed dedup (never commit until processEventWithAgent succeeds!)
@@ -685,7 +685,7 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 	if delaySec <= 0 {
 		delaySec = 30
 	}
-	if effKind == "at-me" || effKind == "self-reply" {
+	if effKind == "at-me" || effKind == "self-reply" || effKind == "at-all" {
 		delaySec = cfg.DingTalkAtMeDebounceSec
 		if delaySec <= 0 {
 			delaySec = 10
@@ -1093,7 +1093,7 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 			}
 		}
 
-		// Channel 2C: Configured watch groups + active DingTalk todo groups
+		// Channel 2C: Configured watch groups + active DingTalk todo groups + recent non-ignored groups (for @所有人 catch-up)
 		if cfg.DingTalkWatchGroup {
 			checkedGroupCIDs := map[string]bool{}
 			checkedGroupNames := map[string]bool{}
@@ -1121,6 +1121,27 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 					checkedGroupNames[conv.Name] = true
 				}
 				checkedActiveGroups++
+				processConvMessages("group", conv.CID, conv.Name)
+			}
+			// Also scan recent non-ignored normal groups so @所有人 messages during sleep/disconnect are never missed
+			// (ShouldAcceptDingTalkEventWithOptions only lets through `m.IsAtAll` for non-watched/non-active groups).
+			checkedOtherGroups := 0
+			for _, conv := range recentConvs {
+				if conv.Type != "group" || checkedOtherGroups >= 12 {
+					continue
+				}
+				if checkedGroupCIDs[conv.CID] || (conv.Name != "" && checkedGroupNames[conv.Name]) {
+					continue
+				}
+				probeMeta := sources.DingTalkEventMeta{CID: conv.CID, ConvName: conv.Name, Sender: conv.Name, Text: "@所有人", IsAtAll: true}
+				if _, ok := sources.ShouldAcceptDingTalkEventWithOptions("group", probeMeta, cfg, activeCIDs, false, now, manual); !ok {
+					continue
+				}
+				checkedGroupCIDs[conv.CID] = true
+				if conv.Name != "" {
+					checkedGroupNames[conv.Name] = true
+				}
+				checkedOtherGroups++
 				processConvMessages("group", conv.CID, conv.Name)
 			}
 		}

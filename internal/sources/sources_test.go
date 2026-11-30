@@ -752,4 +752,38 @@ func TestDingTalkDualChannelHelpers(t *testing.T) {
 	if eff, ok := ShouldAcceptDingTalkEventWithOptions("direct", DingTalkEventMeta{CID: "cidDM", ConvName: "张工", Sender: "张工", Text: "明早看下线上日志"}, cfgWatch, nil, false, sun2300, true); !ok || eff != "direct" {
 		t.Fatalf("expected manual sync bypassSchedule=true to accept off-hours DM, got eff=%q ok=%v", eff, ok)
 	}
+
+	// 9. @所有人 / @all detection, unwatched group acceptance ("at-all"), email non-match, and offline announcement skip
+	atAllMeta := ExtractDingTalkEventMeta(map[string]any{
+		"messageId": "msgAll1", "conversationId": "cidRandomGroup", "conversationName": "产品研发大群",
+		"senderName": "王总", "text": "@所有人 今天18点前请大家填写排期表",
+	}, nil, "")
+	if !atAllMeta.IsAtAll {
+		t.Fatalf("expected @所有人 to set IsAtAll=true")
+	}
+	if eff, ok := ShouldAcceptDingTalkEvent("group", atAllMeta, cfgWatch, nil, false, mon1030); !ok || eff != "at-all" {
+		t.Fatalf("expected @所有人 in unwatched group to pass as at-all, got eff=%q ok=%v", eff, ok)
+	}
+	emailMeta := ExtractDingTalkEventMeta(map[string]any{
+		"messageId": "msgMail", "conversationId": "cidRandomGroup", "conversationName": "产品研发大群",
+		"senderName": "王总", "text": "发邮件给 team@all.com 即可",
+	}, nil, "")
+	if emailMeta.IsAtAll {
+		t.Fatalf("expected email team@all.com NOT to trigger IsAtAll")
+	}
+	atAllJSON := ExtractDingTalkEventMeta(map[string]any{
+		"messageId": "msgAll2", "conversationId": "cidRandomGroup", "conversationName": "产品研发大群",
+		"senderName": "行政", "text": "祝大家周末愉快", "isAtAll": true,
+	}, nil, "")
+	if !atAllJSON.IsAtAll {
+		t.Fatalf("expected JSON isAtAll=true to set IsAtAll=true")
+	}
+	decAction := fallbackDingTalkTriage(DingTalkTriageInput{EventKind: "at-all", Meta: atAllMeta})
+	if decAction.Action != "create" {
+		t.Fatalf("expected actionable @所有人 to fallback create, got %+v", decAction)
+	}
+	decNotice := fallbackDingTalkTriage(DingTalkTriageInput{EventKind: "at-all", Meta: atAllJSON})
+	if decNotice.Action != "skip" {
+		t.Fatalf("expected pure announcement @所有人 to fallback skip, got %+v", decNotice)
+	}
 }

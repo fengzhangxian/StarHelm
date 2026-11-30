@@ -119,6 +119,7 @@ type DingTalkEventMeta struct {
 	IsBot         bool
 	IsSelf        bool
 	IsReply       bool
+	IsAtAll       bool
 	IsFileOrMedia bool
 }
 
@@ -170,6 +171,7 @@ var (
 		"文档", "链接", "地址", "已看", "看过了", "不用了", "问下", "对接", "ok", "done", "fixed",
 	}
 	dtAtMentionStripRe = regexp.MustCompile(`(?m)(^|[\s，。！？,;:；：(\[【])@[^\s()\]】]+`)
+	dtAtAllRe          = regexp.MustCompile(`(?i)(?:^|[\s，。！？,;:；：(\[【])@(?:所有人|all)(?:$|[\s，。！？,;:；：)\]】])`)
 	dtHTTPURLRe        = regexp.MustCompile(`https?://[^\s\)\]>\"']+`)
 	dtLinkWrapRe       = regexp.MustCompile(`dingtalk://[^\s\)\]>\"']+`)
 )
@@ -581,6 +583,27 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		}
 	}
 
+	isAtAll := dtAtAllRe.MatchString(text)
+	if !isAtAll {
+		for _, d := range scopes {
+			if d == nil {
+				continue
+			}
+			for _, k := range []string{"isAtAll", "is_at_all", "atAll", "at_all", "isMentionAll", "mentionAll"} {
+				if b, ok := d[k].(bool); ok && b {
+					isAtAll = true
+					break
+				}
+			}
+			if !isAtAll && strings.EqualFold(strAny(d["atType"], d["at_type"]), "all") {
+				isAtAll = true
+			}
+			if isAtAll {
+				break
+			}
+		}
+	}
+
 	return DingTalkEventMeta{
 		MsgID:         msgID,
 		CID:           cid,
@@ -593,6 +616,7 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		IsBot:         isBot,
 		IsSelf:        isSelf,
 		IsReply:       isReply,
+		IsAtAll:       isAtAll,
 		IsFileOrMedia: isFileOrMedia,
 	}
 }
@@ -717,12 +741,15 @@ func ShouldAcceptDingTalkEventWithOptions(kind string, meta DingTalkEventMeta, c
 		if !cfg.DingTalkWatchGroup || ignored {
 			return "", false
 		}
-		if !inActiveTodo {
+		if !inActiveTodo && !meta.IsAtAll {
 			return "", false
 		}
 		clean := stripAtMentionsSafe(meta.Text)
 		if !meta.IsFileOrMedia && (clean == "" || (dtTrivialMsgs[clean] && !meta.IsReply)) {
 			return "", false
+		}
+		if meta.IsAtAll {
+			return "at-all", true
 		}
 		return "group", true
 	}
@@ -1056,8 +1083,8 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 		b.WriteString("【本人称呼】" + strings.Join(in.SelfAliases, " / ") + "\n")
 	}
 	b.WriteString("【触发类型】" + in.EventKind + "\n")
-	b.WriteString(fmt.Sprintf("【触发消息】会话=%s (cid=%s) | 发送人=%s (isSelf=%v) | 时间=%s | msgId=%s\n内容：%s\n",
-		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.CreatedAt, in.Meta.MsgID, truncate(in.Meta.Text, 800)))
+	b.WriteString(fmt.Sprintf("【触发消息】会话=%s (cid=%s) | 发送人=%s (isSelf=%v, isAtAll=%v) | 时间=%s | msgId=%s\n内容：%s\n",
+		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.IsAtAll, in.Meta.CreatedAt, in.Meta.MsgID, truncate(in.Meta.Text, 800)))
 	if strings.TrimSpace(in.Meta.QuotedText) != "" {
 		b.WriteString("【引用原消息】" + truncate(in.Meta.QuotedText, 300) + "\n")
 	}
@@ -1105,11 +1132,12 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 	b.WriteString(`
 【判定规则】
 1. 建新待办（action="create"）须同时满足：① 明确要求本人做具体动作（排查/修复/确认/评估/部署/提供/跟进等）或发异常/报错/文件/截图并 @我 或私聊我；② 目前没人接手且需要本人处理；③ 上下文中尚未做完/未给最终答复。注意：若触发消息很短（如"ok/看下这个"），必须结合紧邻上文确认真实事项与内容。
-2. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
-3. 更新进展（action="progress"）：**仅当与已有未完成待办属于同一具体事项**时，才选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把新事项硬塞进同群其他无关待办。
-4. 标记完成（action="complete"）：**仅当与已有未完成待办属于同一具体事项**且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
-5. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
-6. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
+2. 群内 @所有人（触发类型为 at-all 或 isAtAll=true）：仅当消息明确要求全员或研发/本人执行具体行动（如填写表格、确认排期、提交周报、自查/修复问题、配合发版/升级、按截止时间反馈等）且尚未完成时建单（action="create"）；纯行政公告、放假/活动通知、纯进度播报、表扬祝贺等不需要本人动手的 @所有人 一律 skip。
+3. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
+4. 更新进展（action="progress"）：**仅当与已有未完成待办属于同一具体事项**时，才选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把新事项硬塞进同群其他无关待办。
+5. 标记完成（action="complete"）：**仅当与已有未完成待办属于同一具体事项**且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
+6. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
+7. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
 
 请严格返回如下 JSON 格式：
 {"action":"create|progress|complete|skip","reason":"一句话说明判定理由","targetTaskId":"","title":"≤30字动词开头标题","category":"问题排查","priority":3,"due":"YYYY-MM-DD HH:MM 或留空","todoSummary":"一句话写清要做和期望结果（≤60字）","acceptance":"怎么算做完（≤40字，可留空）","progressNote":"【进展】或【完成】说明"}
@@ -1347,6 +1375,19 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 			}
 		}
 		return DingTalkTriageDecision{Action: "skip", Reason: "本人回复无唯一关联未完成待办"}
+	}
+	if in.EventKind == "at-all" {
+		// Offline fallback for @所有人: only create when clear action words are present (avoid creating todos for pure announcements)
+		actionable := false
+		for _, kw := range []string{"填写", "填下", "填一下", "确认", "提交", "反馈", "排查", "修复", "更新", "升级", "自查", "统计", "核对", "配合", "截止", "之前", "报备", "同步", "处理", "安排", "周报", "排期"} {
+			if strings.Contains(clean, kw) {
+				actionable = true
+				break
+			}
+		}
+		if !actionable {
+			return DingTalkTriageDecision{Action: "skip", Reason: "@所有人 偏通知公告且智能体离线，保守跳过"}
+		}
 	}
 	if in.EventKind == "group" {
 		if len(in.ExistingTasks) == 1 && !isTrivialAck {
