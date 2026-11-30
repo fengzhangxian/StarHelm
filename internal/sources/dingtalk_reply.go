@@ -1198,12 +1198,8 @@ func callLocalAgentPolish(ctx context.Context, stations []domain.StationProbe, p
 	if claudePath != "" {
 		cCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(cCtx, claudePath, "-p", "--output-format", "text", "--tools", "")
-		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.Output()
-		if err == nil && strings.TrimSpace(string(out)) != "" {
-			return string(out), "本机 Claude Code", nil
+		if out, err := runClaudeHeadlessPrompt(cCtx, claudePath, prompt); err == nil && strings.TrimSpace(out) != "" {
+			return out, "本机 Claude Code", nil
 		}
 	}
 	if codexPath, err := exec.LookPath("codex"); err == nil && codexPath != "" {

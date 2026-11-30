@@ -787,3 +787,53 @@ func TestDingTalkDualChannelHelpers(t *testing.T) {
 		t.Fatalf("expected pure announcement @所有人 to fallback skip, got %+v", decNotice)
 	}
 }
+
+func TestDingTalkDMNoiseAndFallbackPrecision(t *testing.T) {
+	cfg := domain.DefaultSettings()
+	cfg.DingTalkWatchDirect = true
+	mon1500 := time.Date(2026, 11, 30, 15, 0, 0, 0, time.Local)
+
+	// 1. Trivial DM acks/replies are filtered out immediately when no active todo exists in that DM.
+	for _, txt := range []string{"ok", "好的哈", "我先看看", "收到~", "谢谢", "对呀"} {
+		if _, ok := ShouldAcceptDingTalkEvent("direct", DingTalkEventMeta{CID: "cidDM1", Sender: "李立龙", Text: txt}, cfg, nil, false, mon1500); ok {
+			t.Fatalf("expected trivial DM %q to be pre-filtered", txt)
+		}
+	}
+
+	// 2. Offline fallback must SKIP casual DM chatter / peer-self-action / context remarks instead of creating "处理：..." garbage!
+	noiseSamples := []string{
+		"我知道哈，没事，先看看接口咋用的，我再看看怎么处理哈",
+		"我先看看",
+		"对呀，很慢，也更消耗 token",
+		"因为之前在测试环境嘛",
+		"当前推荐这边写入是写到测试环境中",
+	}
+	for _, txt := range noiseSamples {
+		dec := fallbackDingTalkTriage(DingTalkTriageInput{
+			EventKind: "direct",
+			Meta:      DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", Text: txt},
+		})
+		if dec.Action != "skip" {
+			t.Fatalf("expected DM noise %q to fallback skip, got %+v", txt, dec)
+		}
+	}
+
+	// 3. When an open task ALREADY exists in that DM, offline fallback merges actionable follow-up as progress (never creates duplicate).
+	decMerge := fallbackDingTalkTriage(DingTalkTriageInput{
+		EventKind:     "direct",
+		Meta:          DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", Text: "现在线上环境数据获取是在哪里获取呀？"},
+		ExistingTasks: []domain.Task{{ID: "dt_existing", Title: "确认推荐算法数据库配置"}},
+	})
+	if decMerge.Action != "progress" || decMerge.TargetTaskID != "dt_existing" {
+		t.Fatalf("expected DM follow-up with existing task to fallback progress, got %+v", decMerge)
+	}
+
+	// 4. Genuine new actionable DM question with no existing task still creates safely.
+	decCreate := fallbackDingTalkTriage(DingTalkTriageInput{
+		EventKind: "direct",
+		Meta:      DingTalkEventMeta{CID: "cidNew", Sender: "伍娟娟", Text: "精灵ces，预计啥时候提测？给我个时间咯，"},
+	})
+	if decCreate.Action != "create" {
+		t.Fatalf("expected genuine actionable DM to fallback create, got %+v", decCreate)
+	}
+}

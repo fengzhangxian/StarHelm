@@ -3837,8 +3837,24 @@ func (t *T3CodeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 	if spec.ResumeSessionID != "" && strings.TrimSpace(spec.ResumePrompt) != "" {
 		fallbackPrompt = spec.ResumePrompt
 	}
-	for _, cand := range []string{"claude.cmd", "claude.exe", "claude"} {
-		if claudePath, err := exec.LookPath(cand); err == nil {
+	claudeCands := []string{"claude.exe"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		claudeCands = append(claudeCands, filepath.Join(home, ".local", "bin", "claude.exe"))
+	}
+	if appData := os.Getenv("APPDATA"); appData != "" {
+		claudeCands = append(claudeCands, filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
+	}
+	claudeCands = append(claudeCands, "claude", "claude.cmd")
+	for _, cand := range claudeCands {
+		var claudePath string
+		if filepath.IsAbs(cand) {
+			if _, stErr := os.Stat(cand); stErr == nil {
+				claudePath = cand
+			}
+		} else if p, err := exec.LookPath(cand); err == nil {
+			claudePath = p
+		}
+		if claudePath != "" {
 			sub := spec
 			sub.ExecutablePath = claudePath
 			sess := &streamSession{

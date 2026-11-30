@@ -115,7 +115,7 @@ func OpenTextScriptSafe(filePath string) error {
 		return nil
 	}
 	cmd := exec.Command("explorer.exe", "/select,"+filepath.Clean(p))
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -138,7 +138,7 @@ func OpenDingTalk() error {
 func OpenInExplorer(dir string) error {
 	clean := filepath.Clean(dir)
 	cmd := exec.Command("explorer.exe", clean)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -153,7 +153,7 @@ func OpenExternalURL(rawURL string) error {
 		return errors.New("仅允许打开 http/https 来源链接")
 	}
 	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", u.String())
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
 		return err
 	}

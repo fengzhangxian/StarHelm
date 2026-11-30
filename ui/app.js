@@ -1287,8 +1287,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     for (const tid of Object.keys(ui.composerStaged)) {
       const tk = taskById.get(tid);
-      // Keep staged follow-up attachments while task is in `review`!
-      if (!tk || tk.st === 'done' || tk.st === 'cancelled' || tk.st === 'archived') {
+      // Keep staged follow-up attachments while task is in `review`, clear on inbox/terminal states!
+      if (!tk || tk.st === 'inbox' || tk.st === 'done' || tk.st === 'cancelled' || tk.st === 'archived') {
         delete ui.composerStaged[tid];
       }
     }
@@ -1329,7 +1329,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           delete ui.drafts[k];
         } else if (prefix === 'livecfg' && (tk.st === 'inbox' || tk.st === 'review' || tk.st === 'failed' || tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled')) {
           delete ui.drafts[k];
-        } else if ((prefix === 'steer' || prefix === 'cp' || prefix === 'cpmodal' || prefix === 'rw' || prefix === 'term' || prefix === 'mterm' || prefix === 'mchat') && (tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled')) {
+        } else if ((prefix === 'steer' || prefix === 'cp' || prefix === 'cpmodal' || prefix === 'rw' || prefix === 'term' || prefix === 'mterm' || prefix === 'mchat') && (tk.st === 'inbox' || tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled')) {
           delete ui.drafts[k];
         }
       }
@@ -3738,7 +3738,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isRunning = t.st === 'running';
     const parts = renderNativeTerminalParts(t.liveScreen || '', isRunning, 0);
     const titleLabel = `${t.bayName || 'Orca'} 终端${t.repo ? ' · ' + t.repo : ''}`;
-    const canInteract = t.bay === 'orca' && !!t.sessionId && !String(t.sessionId).startsWith('orca_session_id:');
+    const canInteract = t.bay === 'orca' && !!t.sessionId && !String(t.sessionId).startsWith('orca_session_id:') &&
+      t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived';
     const termDraft = ui.drafts['term:' + t.id] || '';
     const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
     const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
@@ -5277,18 +5278,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     const tagCls = t.st === 'needs_me' || t.st === 'paused' || t.stalled ? 'warn' : t.st === 'review' || t.st === 'done' ? 'ok' : t.st === 'failed' ? 'err' : '';
+    const isTerminalBanner = t.st === 'done' || t.st === 'failed' || t.st === 'cancelled';
+    const isClosedAtSource = t.sourceStatus === 'closed_at_source';
     const sourceBanner = t.sourceChanged ? `
       <div class="banner-strip">
         <span><i class="s-dot warn" style="margin-right:6px"></i>${esc(t.sourceUpdateMsg || '来源侧有新进展')}</span>
-        <button class="btn" data-sync-upd="${esc(t.id)}" style="height:23px;font-size:11px">一键同步增量给智能体</button>
+        ${isTerminalBanner
+          ? `<button class="btn" data-reset-inbox="${esc(t.id)}" style="height:23px;font-size:11px">退回待派发</button>`
+          : !isClosedAtSource
+            ? `<button class="btn" data-sync-upd="${esc(t.id)}" style="height:23px;font-size:11px">一键同步增量给智能体</button>`
+            : ''}
       </div>` : '';
 
     const isDesktopBay = t.bay === 'orca' || t.bay === 't3code';
     const isOrcaChatSession = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
     const desktopOpenLabel = t.bay === 'orca' ? '在 Orca 桌面端查看会话' : '在 T3 Code 桌面端打开';
     const highlightDesktopOpen = t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'queued';
-    const desktopSyncBtn = isDesktopBay && t.sessionId ? `<button class="btn" data-sync-desktop="${esc(t.id)}" title="从桌面端拉取最新回复、文件改动或继续追踪新对话">同步桌面端</button>` : '';
-    const desktopOpenBtn = isDesktopBay ? `<button class="btn${highlightDesktopOpen ? ' primary' : ''}" data-open-desktop="${esc(t.id)}" title="直接在桌面客户端中打开并继续对话">${ICONS.ext}${desktopOpenLabel}</button>` : '';
+    const isTerminalState = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
+    const desktopSyncBtn = isDesktopBay && t.sessionId && !isTerminalState ? `<button class="btn" data-sync-desktop="${esc(t.id)}" title="从桌面端拉取最新回复、文件改动或继续追踪新对话">同步桌面端</button>` : '';
+    const desktopOpenBtn = isDesktopBay && !isTerminalState ? `<button class="btn${highlightDesktopOpen ? ' primary' : ''}" data-open-desktop="${esc(t.id)}" title="直接在桌面客户端中打开并继续对话">${ICONS.ext}${desktopOpenLabel}</button>` : '';
 
     let callout = '';
     if (t.st === 'needs_me' || t.st === 'paused') {
@@ -5322,7 +5330,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (t.st === 'review') {
       const wbDraft = ui.drafts['wb:' + t.id] ?? cleanLegacyWritebackText(t.wb || '');
       const rwDraft = ui.drafts['rw:' + t.id] || '';
-      const canWB = t.source !== 'local' || (t.subtasks && t.subtasks.length > 0);
+      const isPureNativeDt = t.source === 'dingtalk_dida' && !t.sourceProjectId;
+      const batchHasRemoteSub = Array.isArray(t.subtasks) && t.subtasks.length > 0 && t.subtasks.some(sub => {
+        const sid = String(sub?.id || sub?.taskId || '').trim();
+        const real = (ui.snap?.tasks || []).find(x => x.id === sid);
+        const lbl = String(sub?.srcLbl || real?.srcLbl || '');
+        const src = real?.source || sub?.source || (lbl.includes('云效') ? 'yunxiao' : lbl.includes('钉钉') ? 'dingtalk_dida' : lbl.includes('滴答') ? 'dida365' : 'local');
+        return src === 'yunxiao' || src === 'dida365' || (src === 'dingtalk_dida' && Boolean(real?.sourceProjectId));
+      });
+      const canWB = (t.source !== 'local' && !isPureNativeDt) || batchHasRemoteSub;
       const readyStations = (ui.snap.stations || []).filter(s => s.ready);
       const curView = getTaskStreamView(t);
       const hasReplyAlready = curView === 'term' || (t.steps || []).some(s => s.kind === 'OUT' && !isLegacySystemNotice(s.title));
@@ -5385,23 +5401,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
           </div>
         </div>`;
-    } else if (t.st === 'done' && t.writebackStatus === 'failed') {
+    } else if (t.st === 'done' && (t.writebackStatus === 'failed' || t.writebackStatus === 'pending')) {
       const wbDraft = ui.drafts['wb:' + t.id] ?? (t.wb || '');
       callout = `
         <div class="action-card err">
-          <h4><i class="s-dot err"></i>回写失败 · 请恢复网络后重试（已做幂等保护）</h4>
-          <p>${esc(t.writebackError || '来源回写失败')}</p>
+          <h4><i class="s-dot err"></i>${t.writebackStatus === 'pending' ? '回写未完成 · 可立即重试（已做幂等保护）' : '回写失败 · 请恢复网络后重试（已做幂等保护）'}</h4>
+          <p>${esc(t.writebackError || '来源回写未完成或失败，请点击重试')}</p>
           <textarea id="wbEditInput" class="native-ta" style="min-height:48px">${esc(wbDraft)}</textarea>
           <div><button class="btn primary" data-retry-wb="${esc(t.id)}">重试回写</button></div>
         </div>`;
     } else if (t.st === 'failed' || t.st === 'cancelled') {
+      const canReconnectDesktop = t.st === 'failed' && isDesktopBay && t.sessionId;
       callout = `
         <div class="action-card ${t.st === 'failed' ? 'err' : ''}">
           <h4>${t.st === 'failed' ? '任务异常中断' : '任务已人工中止'}</h4>
           <p>${esc(t.lastError || '工作目录与中间产物已保留，可重新派发、换工位重跑或归档。')}</p>
           <div style="display:flex;gap:7px;flex-wrap:wrap">
-            ${isDesktopBay && t.sessionId ? `<button class="btn primary" data-sync-desktop="${esc(t.id)}">重连桌面端会话</button>` : ''}
-            <button class="btn ${!(isDesktopBay && t.sessionId) ? 'primary' : ''}" data-redispatch="${esc(t.id)}">重新派发 / 换工位</button>
+            ${canReconnectDesktop ? `<button class="btn primary" data-sync-desktop="${esc(t.id)}">重连桌面端会话</button>` : ''}
+            <button class="btn ${!canReconnectDesktop ? 'primary' : ''}" data-redispatch="${esc(t.id)}">重新派发 / 换工位</button>
             <button class="btn" data-archive="${esc(t.id)}">归档</button>
           </div>
         </div>`;
@@ -5476,7 +5493,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${!isTermFocus ? `<button type="button" class="scroll-bottom-btn" data-scroll-bottom="stream" aria-label="回到底部">↓ 回到底部</button>` : ''}
           </div>
           ${(() => {
-            const canInteractTerm = t.bay === 'orca' && !!t.sessionId && !isOrcaChatSession;
+            const canInteractTerm = t.bay === 'orca' && !!t.sessionId && !isOrcaChatSession &&
+              t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived';
             if (isTermFocus && canInteractTerm) return '';
             const canFollowUpReview = t.st === 'review' && !isTermFocus && t.detachable && !!t.sessionId && !isOrcaChatSession;
             if (!(t.st === 'running' || t.st === 'needs_me' || t.st === 'queued' || t.st === 'paused' || canFollowUpReview)) return '';
@@ -6104,6 +6122,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
     const list = getMatrixTasks();
     if (!list.length) {
+      ui.matrixMaxTaskId = '';
       $('#mainStage').innerHTML = `<div style="margin:auto;color:var(--text-3)">当前没有运行中或待处理任务</div>`;
       clearMatrixConnectors();
       ui.lastMatrixSig = '';
@@ -8692,8 +8711,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         try {
           const meta = ui.editTaskMeta;
           const statusSel = $('#etStatus');
-          const statusId = statusSel && !statusSel.disabled ? statusSel.value : '';
-          const statusName = statusSel && !statusSel.disabled && statusSel.selectedOptions[0] ? statusSel.selectedOptions[0].textContent : '';
+          const statusDirty = Boolean(statusSel && !statusSel.disabled && statusSel.dataset.dirty === '1' && statusSel.value !== '');
+          const statusId = statusDirty ? statusSel.value : '';
+          const statusName = statusDirty && statusSel.selectedOptions[0] ? statusSel.selectedOptions[0].textContent : '';
+          const curEditTask = (ui.snap?.tasks || []).find(x => x.id === ui.editTaskId);
+          if (statusDirty && curEditTask && Array.isArray(curEditTask.subtasks) && curEditTask.subtasks.length > 0) {
+            const sk = String(statusId || statusName || '').toLowerCase();
+            if (sk === 'done' || sk === 'completed' || sk === 'cancelled' || sk === '已完成' || sk === '已中止' || sk === '已关闭') {
+              closeModalLayer($('#editTaskModal'));
+              openCloseTaskModal(curEditTask);
+              return;
+            }
+          }
           const assigneeVal = ($('#etAssignee')?.value || '').trim();
           let assigneeId = assigneeVal, assigneeName = assigneeVal;
           if (meta?.members?.length) {
@@ -10323,6 +10352,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       return;
     }
+    const rInbox = e.target.closest('[data-reset-inbox]');
+    if (rInbox) {
+      const tid = rInbox.dataset.resetInbox;
+      await runGuardedAction('lifecycle:' + tid, rInbox, async () => {
+        try {
+          const snap = await callBackend('resetTaskToInbox', { taskId: tid });
+          delete ui.streamViewByTask[tid];
+          delete ui.matrixViewByTask[tid];
+          delete ui.reviewDrawerPref[tid];
+          setSnapshot(snap);
+          toast('已退回待派发并关闭关联会话，可重新派发');
+        } catch (err) { toast('退回待派发失败：' + (err?.message || err)); }
+      });
+      return;
+    }
     const odDir = e.target.closest('[data-open-dir]');
     if (odDir) { try { await callBackend('openFolder', { path: odDir.dataset.openDir }); } catch (err) { toast(err?.message || String(err)); } return; }
     const ouUrl = e.target.closest('[data-open-url]');
@@ -10944,9 +10988,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const statuses = meta?.statuses || [];
       if (statuses.length) {
         stSel.disabled = false;
-        stSel.innerHTML = statuses.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
-        const curStLbl = formatSourceStatus(t.sourceStatus, t);
+        const curStLbl = formatSourceStatus(t.sourceStatus, t) || ST_LBL[t.st] || '当前状态';
         const match = (prevPicked && statuses.find(s => s.id === prevPicked)) || statuses.find(s => s.id === t.sourceStatusId || s.id === t.sourceStatus || s.name === t.sourceStatus || s.name === curStLbl);
+        const keepOpt = match ? '' : `<option value="" selected>当前：${esc(curStLbl)}（保持不变）</option>`;
+        stSel.innerHTML = keepOpt + statuses.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
         if (match) stSel.value = match.id;
       } else {
         stSel.disabled = true;
@@ -12903,8 +12948,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         tags: patch.tags !== undefined ? patch.tags : (t.tags || []),
         assignee: patch.assignee !== undefined ? patch.assignee : (t.sourceAssignee || ''),
         assigneeId: patch.assigneeId !== undefined ? patch.assigneeId : (t.sourceAssigneeId || ''),
-        statusId: patch.statusId !== undefined ? patch.statusId : (t.sourceStatusId || ''),
-        statusName: patch.statusName !== undefined ? patch.statusName : (t.sourceStatus || ''),
+        statusId: patch.statusId !== undefined ? patch.statusId : '',
+        statusName: patch.statusName !== undefined ? patch.statusName : '',
         progress: patch.progress !== undefined ? patch.progress : (t.progress || 0),
         hasProgress: patch.hasProgress !== undefined ? patch.hasProgress : false,
       };
@@ -12960,11 +13005,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     if (field === 'status') {
+      const isPureNativeDt = t.source === 'dingtalk_dida' && (!t.sourceProjectId || String(t.externalId || '').startsWith('dingtalk:'));
       let opts = (meta?.statuses || []).map(s => ({ id: s.id, name: s.name }));
       if (!opts.length) {
-        if (t.source === 'dida365' || t.source === 'dingtalk_dida') {
+        if (t.source === 'dida365' || (t.source === 'dingtalk_dida' && !isPureNativeDt)) {
           opts = [{ id: 'undone', name: '未完成' }, { id: 'completed', name: '已完成' }, { id: 'abandoned', name: '已放弃' }];
-        } else if (t.source === 'local') {
+        } else if (t.source === 'local' || isPureNativeDt) {
           opts = [{ id: 'inbox', name: '待派发' }, { id: 'done', name: '已完成' }, { id: 'cancelled', name: '已中止' }];
         }
       }
@@ -12973,7 +13019,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         positionInlinePop(pop, anchorEl);
         return;
       }
-      pop.innerHTML = `<div class="inline-pop-hd"><span>切换状态</span><small>${t.source === 'local' ? '本地' : '双向同步'}</small></div>
+      pop.innerHTML = `<div class="inline-pop-hd"><span>切换状态</span><small>${(t.source === 'local' || isPureNativeDt) ? '本地' : '双向同步'}</small></div>
         <div class="inline-pop-list">${opts.map(o => {
           const curStLbl = formatSourceStatus(t.sourceStatus, t);
           const active = o.id === t.sourceStatusId || o.id === t.sourceStatus || o.name === t.sourceStatus || o.name === curStLbl;
@@ -12983,6 +13029,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pop.querySelectorAll('[data-pick-st-id]').forEach(btn => {
         btn.onclick = () => {
           closeInlinePop();
+          const k = String(btn.dataset.pickStId || btn.dataset.pickStName || '').toLowerCase();
+          if (Array.isArray(t.subtasks) && t.subtasks.length > 0 && (k === 'done' || k === 'completed' || k === 'cancelled' || k === '已完成' || k === '已中止' || k === '已关闭')) {
+            openCloseTaskModal(t);
+            return;
+          }
           saveInlineTaskPatch(taskId, { statusId: btn.dataset.pickStId, statusName: btn.dataset.pickStName });
         };
       });
@@ -13259,7 +13310,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const stWrap = $('#ctStatusWrap');
     const isYunxiao = t?.source === 'yunxiao';
     const hasDida = t?.source === 'dida365' || (t?.source === 'dingtalk_dida' && Boolean(t?.sourceProjectId));
-    if (stWrap) stWrap.style.display = (syncOn && (isYunxiao || hasDida)) ? 'flex' : 'none';
+    const hasBatchStatusOpts = Boolean($('#ctTargetStatus')?.options?.length) && $('#ctStatusWrap')?.dataset.batchAllowed === '1';
+    if (stWrap) stWrap.style.display = (syncOn && (isYunxiao || hasDida || hasBatchStatusOpts)) ? 'flex' : 'none';
     const btn = $('#confirmCloseTask');
     if (btn) {
       btn.textContent = isYunxiao
@@ -13367,6 +13419,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#ctOpenDtReply')) $('#ctOpenDtReply').checked = false;
 
     const hintEl = $('#ctStatusHint');
+    const stWrapEl = $('#ctStatusWrap');
+    if (stWrapEl) stWrapEl.dataset.batchAllowed = '0';
+    const remoteSubs = isBatch ? subInfos.filter(s => s.hasRemote) : [];
+    const batchAllYunxiao = remoteSubs.length > 0 && remoteSubs.every(s => s.src === 'yunxiao');
+    const batchAllDida = remoteSubs.length > 0 && remoteSubs.every(s => s.src === 'dida365' || s.src === 'dingtalk_dida');
     if (isYunxiao) {
       const cached = ui.taskMetaCache[t.id];
       populateCloseStatusOptions(t, cached?.statuses || []);
@@ -13385,11 +13442,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (seq === ui.closeTaskSeq && hintEl) hintEl.textContent = '默认工作流选项';
         });
       }
-    } else if (isDidaBacked || batchHasRemote) {
+    } else if (isBatch && batchAllYunxiao) {
+      const sel = $('#ctTargetStatus');
+      if (sel) {
+        sel.innerHTML = [
+          { id: '', name: '按各云效工作项智能默认（缺陷→已修复 / 任务→已完成）' },
+          { id: '29', name: '统一流转：已修复' },
+          { id: '100011', name: '统一流转：开发完成' },
+          { id: '100014', name: '统一流转：已完成' },
+          { id: '31', name: '统一流转：暂不修复' },
+        ].map((s, idx) => `<option value="${esc(s.id)}" data-st-name="${esc(s.id ? s.name.replace(/^统一流转：/, '') : '')}" ${idx === 0 ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+      }
+      if (stWrapEl) stWrapEl.dataset.batchAllowed = '1';
+      if (hintEl) hintEl.textContent = '已勾选的云效子项将按所选规则同步流转';
+    } else if (isDidaBacked || (isBatch && batchAllDida && ui.closeTaskMode !== 'accept')) {
       populateCloseStatusOptions(t, [{ id: 'completed', name: '已完成' }, { id: 'abandoned', name: '已放弃' }]);
-      if (hintEl) hintEl.textContent = isBatch ? '已勾选的子项将同步跟随此状态' : '支持完成或放弃';
+      if (isBatch && stWrapEl) stWrapEl.dataset.batchAllowed = '1';
+      if (hintEl) hintEl.textContent = isBatch ? '已勾选的滴答子项将同步跟随此状态' : '支持完成或放弃';
     } else {
-      if ($('#ctStatusWrap')) $('#ctStatusWrap').style.display = 'none';
+      if ($('#ctTargetStatus')) $('#ctTargetStatus').innerHTML = '';
+      if (stWrapEl) stWrapEl.style.display = 'none';
     }
     syncCloseModalConfirmLabel(t);
     openModalLayer($('#closeTaskModal'));
@@ -13483,6 +13555,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const isArchived = t.st === 'archived';
     const canDispatch = t.st === 'inbox' || t.st === 'paused' || t.st === 'failed' || t.st === 'cancelled';
+    const canResetToInbox = !isArchived && t.st !== 'inbox' && t.st !== 'queued';
     const isRunning = t.st === 'running' || t.st === 'needs_me' || t.st === 'paused';
     const isQueued = t.st === 'queued';
     const canArchive = !isArchived && !isRunning && !isQueued && !(t.st === 'done' && (t.writebackStatus === 'pending' || t.writebackStatus === 'failed'));
@@ -13505,7 +13578,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="ctx-sep"></div>
         <button type="button" class="ctx-item" data-ctx-act="pin"><span>${t.pinned ? '取消置顶' : '置顶到最前'}</span><small>★</small></button>
         ${t.st === 'inbox' ? `<button type="button" class="ctx-item" data-ctx-act="quick-run"><span>一键按默认配置直跑</span><small>▶</small></button>` : ''}
-        ${canDispatch ? `<button type="button" class="ctx-item" data-ctx-act="dispatch"><span>${t.st === 'inbox' ? '派发给智能体…' : '重新派发 / 换工位…'}</span></button>` : ''}
+        ${canDispatch ? `<button type="button" class="ctx-item" data-ctx-act="dispatch"><span>${t.st === 'inbox' ? '派发给智能体…' : '立即换工位重跑…'}</span></button>` : ''}
+        ${canResetToInbox ? `<button type="button" class="ctx-item" data-ctx-act="reset-inbox"><span>重新派发（退回待派发）</span><small>↺</small></button>` : ''}
         ${canClose ? `<button type="button" class="ctx-item" data-ctx-act="close"><span>${t.source === 'yunxiao' ? '流转状态并写备注…' : '完结任务并写备注…'}</span></button>` : ''}
         <button type="button" class="ctx-item" data-ctx-act="dt-reply"><span>回复钉钉…</span></button>
         <button type="button" class="ctx-item" data-ctx-act="edit"><span>编辑任务属性…</span></button>
@@ -13630,7 +13704,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (stBtn) {
       const sid = stBtn.dataset.ctxStId;
       const sname = stBtn.dataset.ctxStName;
+      const tCur = (ui.snap?.tasks || []).find(x => x.id === tid);
       closeTaskCtxMenu();
+      const k = String(sid || sname || '').toLowerCase();
+      if (tCur && Array.isArray(tCur.subtasks) && tCur.subtasks.length > 0 && (k === 'done' || k === 'completed' || k === 'cancelled' || k === '已完成' || k === '已中止')) {
+        openCloseTaskModal(tCur);
+        return;
+      }
       await saveInlineTaskPatch(tid, { statusId: sid, statusName: sname });
       return;
     }
@@ -13649,6 +13729,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await quickDispatchWithDefaults(tid);
     } else if (act === 'dispatch') {
       openDispatchModal([tid], t.bay || '');
+    } else if (act === 'reset-inbox') {
+      await runGuardedAction('lifecycle:' + tid, null, async () => {
+        try {
+          const snap = await callBackend('resetTaskToInbox', { taskId: tid });
+          delete ui.streamViewByTask[tid];
+          delete ui.matrixViewByTask[tid];
+          delete ui.reviewDrawerPref[tid];
+          setSnapshot(snap);
+          toast('已退回待派发并关闭关联会话，可重新派发');
+        } catch (err) {
+          toast('退回待派发失败：' + (err?.message || err));
+        }
+      });
     } else if (act === 'close') {
       openCloseTaskModal(t);
     } else if (act === 'dt-reply') {
@@ -14356,7 +14449,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       hideMdHoverTip();
     }
     const inlinePop = document.getElementById('inlineEditPop');
-    if (inlinePop?.classList.contains('open') && !e.target?.closest?.('#inlineEditPop, [data-inline-field]')) {
+    if (inlinePop?.classList.contains('open') && !e.target?.closest?.('#inlineEditPop, [data-inline-pop]')) {
       closeInlinePop();
     }
     const ctxMenu = document.getElementById('taskCtxMenu');

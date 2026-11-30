@@ -1269,6 +1269,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.Snapshot(ctx)
 
+	case "resetTaskToInbox":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.ResetTaskToInbox(ctx, p.TaskID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
 	case "withdrawQueued":
 		var p struct {
 			TaskID string `json:"taskId"`

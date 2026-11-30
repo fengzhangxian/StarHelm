@@ -174,13 +174,14 @@ func (s *Scheduler) Bootstrap(ctx context.Context) error {
 			s.emit("state:changed", nil)
 		}()
 	}
-	s.RefreshProbes(ctx)
+	s.refreshProbes(ctx, true)
 	// Safety net: if a custom station path was only discovered by RefreshProbes, re-trigger recovery for any still-reconnecting task.
 	if s.hasPendingStartupReconnect(ctx) {
 		go s.ReconcileDesktopSessions(ctx)
 	}
 	s.backfillTaskProvenance(ctx)
 	s.AutoArchiveStaleHistory(ctx, time.Now())
+	s.PromoteQueue(ctx)
 	s.retentionDue.Store(int32(s.workspace.CountExpiredWorkspaces(ctx, cfg.RetentionDays)))
 	s.refreshTrayBadge(ctx)
 	return nil
@@ -285,8 +286,18 @@ func (s *Scheduler) backfillTaskProvenance(ctx context.Context) {
 
 // RefreshProbes runs live hot re-detection of all 4 agent stations, sources & T3 DingTalk health (§4.1 / J1-J2).
 func (s *Scheduler) RefreshProbes(ctx context.Context) ([]domain.StationProbe, []domain.SourceStatus, []domain.DingTalkJobHealth) {
+	return s.refreshProbes(ctx, false)
+}
+
+func (s *Scheduler) refreshProbes(ctx context.Context, fast bool) ([]domain.StationProbe, []domain.SourceStatus, []domain.DingTalkJobHealth) {
 	cfg, _ := s.store.LoadSettings(ctx)
-	stations := s.prober.ApplyCachedUpdates(s.prober.ProbeStations(ctx, cfg.StationOverrides))
+	var rawStations []domain.StationProbe
+	if fast {
+		rawStations = s.prober.ProbeStationsFast(ctx, cfg.StationOverrides)
+	} else {
+		rawStations = s.prober.ProbeStations(ctx, cfg.StationOverrides)
+	}
+	stations := s.prober.ApplyCachedUpdates(rawStations)
 	srcs, jobs := s.prober.ProbeSources(ctx, cfg)
 	_ = sources.ProbeDWS(ctx, cfg)
 
@@ -708,7 +719,12 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 	if title == "" {
 		return nil, errors.New("任务标题不能为空")
 	}
+	var (
+		preEditSnap   domain.Task
+		statusChanged bool
+	)
 	updated, err := s.store.UpdateTask(ctx, req.TaskID, func(cur *domain.Task) (bool, error) {
+		preEditSnap = *cur
 		cur.Title = title
 		cur.Description = strings.TrimSpace(req.Description)
 		cur.ExtraNotes = strings.TrimSpace(req.ExtraNotes)
@@ -745,14 +761,29 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				cur.SourceAssignee = cur.SourceAssigneeID
 			}
 		}
-		if strings.TrimSpace(req.StatusID) != "" || strings.TrimSpace(req.StatusName) != "" {
-			prevStatus := cur.Status
-			if strings.TrimSpace(req.StatusID) != "" {
-				cur.SourceStatusID = strings.TrimSpace(req.StatusID)
+		reqSID := strings.TrimSpace(req.StatusID)
+		reqSName := strings.TrimSpace(req.StatusName)
+		curSID := strings.TrimSpace(cur.SourceStatusID)
+		curSName := strings.TrimSpace(cur.SourceStatus)
+		sidDiff := reqSID != "" && reqSID != curSID
+		snameDiff := reqSName != "" && reqSName != curSName
+		if sidDiff && !snameDiff && curSID == "" && reqSName != "" && reqSName == curSName {
+			// Caller merely backfilled the missing SourceStatusID while keeping the exact same status name.
+			cur.SourceStatusID = reqSID
+			sidDiff = false
+		}
+		if sidDiff || snameDiff {
+			if cur.Status == domain.StatusArchived {
+				return false, errors.New("已归档任务请先通过「恢复到待派发」取消归档后再更改状态")
 			}
-			if strings.TrimSpace(req.StatusName) != "" {
-				cur.SourceStatus = strings.TrimSpace(req.StatusName)
-			} else if cur.SourceStatusID != "" {
+			statusChanged = true
+			prevStatus := cur.Status
+			if reqSID != "" {
+				cur.SourceStatusID = reqSID
+			}
+			if reqSName != "" {
+				cur.SourceStatus = reqSName
+			} else if cur.SourceStatus == "" && cur.SourceStatusID != "" {
 				cur.SourceStatus = cur.SourceStatusID
 			}
 			stKey := strings.ToLower(strings.TrimSpace(cur.SourceStatusID))
@@ -772,7 +803,7 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				cur.Status = domain.StatusCancelled
 			} else if isDoneSourceStatus(stKey, cur.SourceStatus) {
 				cur.Status = domain.StatusDone
-			} else if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled {
+			} else if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusFailed {
 				cur.Status = domain.StatusInbox
 			}
 			if cur.Status == domain.StatusDone && prevStatus != domain.StatusDone {
@@ -784,6 +815,41 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				freezeElapsed(cur, time.Now().UTC())
 				cur.CompletedAt = nil
 				cur.Pinned = false
+			} else if cur.Status == domain.StatusInbox && prevStatus != domain.StatusInbox {
+				cur.QueueOrder = 0
+				cur.ActiveRunID = ""
+				cur.SessionID = ""
+				cur.OrcaPaneKey = ""
+				cur.OrcaSessionID = ""
+				cur.OrcaWorktreeID = ""
+				cur.OrcaResumeCmd = ""
+				cur.Detachable = false
+				cur.WorkspacePath = ""
+				cur.BranchName = ""
+				cur.Phase = ""
+				cur.ElapsedSec = 0
+				cur.StartedAt = nil
+				cur.Stalled = false
+				cur.LastOutputAt = nil
+				cur.NeedsMeSince = nil
+				cur.CompletedAt = nil
+				cur.Summary = ""
+				cur.VerifyResult = ""
+				cur.Caveats = ""
+				cur.ArtifactRef = ""
+				cur.LastError = ""
+				cur.Files = nil
+				cur.LiveScreen = ""
+				cur.WritebackStatus = domain.WritebackNone
+				cur.WritebackError = ""
+				cur.WritebackKey = ""
+				cur.WritebackDraft = ""
+				cur.SourceChanged = false
+				cur.SourceUpdateMsg = ""
+				cur.ManuallyArchived = false
+				for i := range cur.Subtasks {
+					cur.Subtasks[i].Done = false
+				}
 			} else if cur.Status != domain.StatusDone && cur.Status != domain.StatusArchived && cur.CompletedAt != nil {
 				cur.CompletedAt = nil
 			}
@@ -812,20 +878,32 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		}
 		return true, nil
 	})
-	if err != nil || updated == nil {
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
 		return nil, errors.New("任务不存在")
 	}
-	if !updated.Status.OccupiesSlot() {
-		if updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled {
-			s.closeDesktopSessionForTask(ctx, *updated)
+	if statusChanged && !updated.Status.OccupiesSlot() {
+		if updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled || (updated.Status == domain.StatusInbox && preEditSnap.Status != domain.StatusInbox) {
+			if updated.Status == domain.StatusInbox {
+				_ = s.store.SaveTaskScreen(ctx, updated.ID, "")
+				_ = s.store.ClearTaskSteps(ctx, updated.ID)
+				_ = s.store.DeleteWritebackKeysForTask(ctx, updated.ID)
+				_ = s.store.ResolveAllCheckpoints(ctx, updated.ID, "任务已退回待派发")
+			}
+			s.closeDesktopSessionForTask(ctx, preEditSnap)
 		} else if updated.StationID == domain.StationOrca || updated.StationID == domain.StationT3Code {
 			s.detachActiveSession(ctx, updated.ID)
 		} else {
 			s.abortActiveSession(ctx, updated.ID)
 		}
+		if preEditSnap.Status.OccupiesSlot() {
+			s.PromoteQueue(ctx)
+		}
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
-	if len(updated.Subtasks) > 0 && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
+	if statusChanged && len(updated.Subtasks) > 0 && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
 		_, subErrs := s.finalizeBatchSubtasks(ctx, cfg, *updated, updated.Status, true, true, updated.WritebackDraft, updated.SourceStatusID, updated.SourceStatus, nil, false)
 		if ref, rErr := s.store.GetTask(ctx, updated.ID); rErr == nil && ref != nil {
 			updated = ref
@@ -1244,7 +1322,7 @@ func (s *Scheduler) AddTaskCommentWithReply(ctx context.Context, taskID, content
 	cfg, _ := s.store.LoadSettings(ctx)
 	nowTime := time.Now()
 	var comment domain.TaskComment
-	if t.Source == domain.SourceLocal || t.ExternalID == "" {
+	if t.Source == domain.SourceLocal || t.ExternalID == "" || sources.IsPureNativeDingTalk(*t) {
 		comment = domain.TaskComment{
 			ID:            "loc_c_" + uuid.NewString()[:8],
 			Author:        "我",
@@ -1533,6 +1611,9 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 	// Once a task is completed/closed in StarHelm, stop active runner process trees (Claude/Agy/Orca/T3Code)
 	// and close any desktop session tab opened for this task.
 	s.closeDesktopSessionForTask(ctx, taskSnap)
+	if t.Status.OccupiesSlot() {
+		s.PromoteQueue(ctx)
+	}
 
 	// Batch task: propagate final status (and optional remote Dida/Yunxiao close) to selected merged child subtasks,
 	// and cleanly return any unchecked subtasks back to StatusInbox.
@@ -1589,8 +1670,11 @@ func (s *Scheduler) finalizeBatchSubtasks(
 		checked := !hasSelection || selectedSet[subID]
 		sub, sErr := s.store.GetTask(ctx, subID)
 		if !checked {
-			if sErr == nil && sub != nil {
+			if sErr == nil && sub != nil && sub.ParentBatchID == batch.ID {
 				_, _ = s.store.UpdateTask(ctx, sub.ID, func(cur *domain.Task) (bool, error) {
+					if cur.ParentBatchID != batch.ID {
+						return false, nil
+					}
 					cur.Status = domain.StatusInbox
 					cur.ParentBatchID = ""
 					cur.Phase = ""
@@ -1605,8 +1689,12 @@ func (s *Scheduler) finalizeBatchSubtasks(
 			doneIdx[i] = true
 			continue
 		}
-		canRemote := syncRemote && sub.Source != domain.SourceLocal && sub.ExternalID != "" &&
-			!(sub.Source == domain.SourceDingTalkDida && strings.TrimSpace(sub.SourceProjectID) == "")
+		// Never clobber a subtask that was already detached/returned to inbox or is running independently!
+		if sub.ParentBatchID != batch.ID {
+			continue
+		}
+		canRemote := syncRemote && sub.Source != domain.SourceLocal && sub.ExternalID != "" && !sources.IsPureNativeDingTalk(*sub) &&
+			sub.WritebackStatus != domain.WritebackSucceeded
 
 		var (
 			rID   = strings.TrimSpace(targetStatusID)
@@ -1926,6 +2014,14 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 	if strings.TrimSpace(t.SessionID) == "" && t.StationID != domain.StationOrca {
 		return nil, "", errors.New("该任务尚未建立桌面端会话标识")
 	}
+	prevStatus := t.Status
+	if prevStatus == domain.StatusInbox {
+		return t, "任务已在待派发状态，无需同步旧桌面会话", nil
+	}
+	isTerminal := prevStatus == domain.StatusDone || prevStatus == domain.StatusCancelled || prevStatus == domain.StatusArchived
+	if isTerminal {
+		allowReopen = false
+	}
 	station, ok := s.stationProbe(t.StationID)
 	if !ok || station.EffectivePath == "" {
 		return nil, "", fmt.Errorf("工位 %s 未就绪", t.StationID)
@@ -1987,6 +2083,9 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 	}
 
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status == domain.StatusInbox || cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusArchived {
+			return false, nil
+		}
 		changed := false
 		if info.SessionID != "" && info.SessionID != cur.SessionID {
 			cur.SessionID = info.SessionID
@@ -2021,7 +2120,7 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 			cur.LiveScreen = mergedSyncScreen
 			changed = true
 		}
-		if info.LatestMessage != "" && info.LatestMessage != cur.Summary {
+		if !isTerminal && info.LatestMessage != "" && info.LatestMessage != cur.Summary {
 			cur.Summary = info.LatestMessage
 			cur.WritebackDraft = sources.FormatDidaCompletionNote(now, fmt.Sprintf("%s（工位：%s）", firstSentence(info.LatestMessage), cur.StationName))
 			cur.LastOutputAt = &now
@@ -2029,7 +2128,7 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 			updatedSummary = info.LatestMessage
 			changed = true
 		}
-		if !hasWatcher && info.Found && (info.State == "working" || info.State == "waiting") &&
+		if !isTerminal && !hasWatcher && info.Found && (info.State == "working" || info.State == "waiting") &&
 			(cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusReview || cur.Status == domain.StatusPaused || cur.Status == domain.StatusFailed) {
 			cur.Status = domain.StatusQueued
 			cur.Phase = "正在重连桌面端实时追踪"
@@ -2039,7 +2138,7 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 			cur.QueueOrder = nextOrd
 			reattached = true
 			changed = true
-		} else if !hasWatcher && info.Found && info.State == "done" &&
+		} else if !isTerminal && !hasWatcher && info.Found && info.State == "done" &&
 			((cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe) ||
 				(cur.Status == domain.StatusPaused && (replyChanged || cur.Phase == "重启待续接" || cur.Phase == "正在自动重连…" || info.Rebound || info.Reopened))) {
 			freezeElapsed(cur, now)
@@ -2049,7 +2148,7 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 			cur.ActiveCheckpoint = nil
 			cur.Stalled = false
 			changed = true
-		} else if !hasWatcher && info.Found && cur.Status == domain.StatusFailed && info.State == "done" && (info.Rebound || info.Reopened) {
+		} else if !isTerminal && !hasWatcher && info.Found && cur.Status == domain.StatusFailed && info.State == "done" && (info.Rebound || info.Reopened) {
 			cur.Status = domain.StatusReview
 			cur.Phase = "待验收"
 			cur.LastError = ""
@@ -2057,7 +2156,7 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 			cur.ActiveCheckpoint = nil
 			cur.Stalled = false
 			changed = true
-		} else if !hasWatcher && info.Found && (cur.Status == domain.StatusPaused || cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe) && info.State == "failed" {
+		} else if !isTerminal && !hasWatcher && info.Found && (cur.Status == domain.StatusPaused || cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe) && info.State == "failed" {
 			freezeElapsed(cur, now)
 			cur.Status = domain.StatusFailed
 			cur.Phase = "执行异常"
@@ -2111,6 +2210,8 @@ func (s *Scheduler) syncDesktopSessionWithOpts(ctx context.Context, taskID strin
 		if ref, rErr := s.store.GetTask(ctx, taskID); rErr == nil && ref != nil {
 			updated = ref
 		}
+	} else if prevStatus.OccupiesSlot() && updated != nil && !updated.Status.OccupiesSlot() {
+		s.PromoteQueue(ctx)
 	}
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
@@ -2210,6 +2311,7 @@ func (s *Scheduler) settleUnreachableStartupDesktopTasks(ctx context.Context) {
 		changed = true
 	}
 	if changed {
+		s.PromoteQueue(ctx)
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
 	}
@@ -2531,8 +2633,11 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 			rCancel()
 			if rErr == nil && screen != "" {
 				if agents.IsOrcaTUIPickerScreen(screen) {
-					// Deduplicate static TUI picker frames and never erase preserved scrollback history!
-					if screen != lastEmitted {
+					s.mu.Lock()
+					genValid := !s.quitting.Load() && s.termBurstActive[taskID] && s.termBurstGen[taskID] == curGen
+					s.mu.Unlock()
+					// Deduplicate static TUI picker frames and never emit after reset/generation bump!
+					if genValid && screen != lastEmitted {
 						lastEmitted = screen
 						s.emit("task:screen", map[string]string{
 							"taskId":  taskID,
@@ -2892,10 +2997,11 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			if s.activeCount.Load() > 0 {
 				s.watchdogTick(ctx, now)
 			}
-			// Reload cadence periodically (every 15s) so user switching intervals/schedule takes effect immediately
+			// Reload cadence periodically (every 15s) and keep queued tasks promoted if any slot freed up
 			if now.Sub(lastCadenceCheck) >= 15*time.Second {
 				lastCadenceCheck = now
 				reloadCadence()
+				s.PromoteQueue(ctx)
 			}
 			if now.Sub(lastRetCheck) >= 30*time.Minute {
 				lastRetCheck = now
@@ -3232,6 +3338,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		for i := range targets {
 			tid := targets[i].ID
 			clearedSess := false
+			var preDispSnap domain.Task
 			updatedTask, uErr := s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
 				if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusQueued {
 					return false, fmt.Errorf("任务「%s」当前已有活跃执行实例（%s），禁止重复派发", cur.Title, cur.Status)
@@ -3242,9 +3349,15 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				if cur.Status == domain.StatusDone || cur.Status == domain.StatusReview {
 					return false, fmt.Errorf("任务「%s」当前状态为「%s」，请通过验收退回或新建任务再派发", cur.Title, cur.Status)
 				}
-				// Clear stale SessionID and LiveScreen when switching stations or re-dispatching from failed/cancelled
+				preDispSnap = *cur
+				// Clear stale SessionID, Orca recovery handles, and LiveScreen when switching stations or re-dispatching from failed/cancelled
 				if cur.StationID != station.ID || cur.Status == domain.StatusFailed || cur.Status == domain.StatusCancelled {
 					cur.SessionID = ""
+					cur.OrcaPaneKey = ""
+					cur.OrcaSessionID = ""
+					cur.OrcaWorktreeID = ""
+					cur.OrcaResumeCmd = ""
+					cur.Detachable = false
 					cur.LiveScreen = ""
 					clearedSess = true
 				}
@@ -3273,8 +3386,15 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				return nil, fmt.Errorf("任务不存在：%s", tid)
 			}
 			t := *updatedTask
+			if clearedSess && (preDispSnap.SessionID != "" || preDispSnap.OrcaPaneKey != "" || preDispSnap.OrcaSessionID != "") {
+				s.closeDesktopSessionForTask(ctx, preDispSnap)
+			}
 			s.mu.Lock()
-			delete(s.pendingResumePrompt, t.ID)
+			if !clearedSess && preDispSnap.Status == domain.StatusPaused && strings.TrimSpace(req.ExtraNotes) != "" {
+				s.pendingResumePrompt[t.ID] = strings.TrimSpace(req.ExtraNotes)
+			} else {
+				delete(s.pendingResumePrompt, t.ID)
+			}
 			if clearedSess {
 				delete(s.liveScreens, t.ID)
 			}
@@ -3532,11 +3652,14 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		t.LiveScreen = prevScr
 	}
 
-	// Register activeRunID BEFORE runner.Start so AbortTask/CloseTask/PrepareQuit racing with startup marks abortedRuns[runID]=true.
-	// Also seed s.liveScreens from persisted task_screens so resumed runs never lose prior scrollback history.
+	// Register activeRunID BEFORE runner.Start so AbortTask/ResetTaskToInbox/CloseTask/PrepareQuit racing with startup
+	// is detected immediately — never delete(s.abortedRuns, runID) because runID is a fresh UUID!
 	s.mu.Lock()
+	if _, alreadyAborted := s.abortedRuns[runID]; alreadyAborted || s.quitting.Load() {
+		s.mu.Unlock()
+		return false, nil
+	}
 	s.activeRunID[t.ID] = runID
-	delete(s.abortedRuns, runID)
 	delete(s.lastStepTouch, t.ID)
 	if t.LiveScreen != "" && s.liveScreens[t.ID] == "" {
 		s.liveScreens[t.ID] = t.LiveScreen
@@ -4478,6 +4601,7 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 			return true, nil
 		})
 		if queuedOK {
+			_ = s.store.ResolveAllCheckpoints(ctx, taskID, "已提交新指令并续接")
 			s.mu.Lock()
 			s.pendingResumePrompt[taskID] = mergeNotes(s.pendingResumePrompt[taskID], text)
 			s.mu.Unlock()
@@ -4855,6 +4979,9 @@ func (s *Scheduler) ReviewAcceptWithSubtasks(ctx context.Context, taskID string,
 	resID, resName, hint, wbErr := s.syncer.WritebackWithStatus(ctx, cfg, *t, t.WritebackDraft, targetStatusID, targetStatusName)
 	if wbErr != nil {
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			if cur.Status != domain.StatusDone {
+				return false, nil
+			}
 			cur.WritebackStatus = domain.WritebackFailed
 			cur.WritebackError = wbErr.Error()
 			return true, nil
@@ -4864,6 +4991,9 @@ func (s *Scheduler) ReviewAcceptWithSubtasks(ctx context.Context, taskID string,
 		return "", wbErr
 	}
 	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status != domain.StatusDone {
+			return false, nil
+		}
 		cur.WritebackStatus = domain.WritebackSucceeded
 		cur.WritebackError = ""
 		if resID != "" {
@@ -4880,9 +5010,34 @@ func (s *Scheduler) ReviewAcceptWithSubtasks(ctx context.Context, taskID string,
 	return hint, nil
 }
 
-// RetryWriteback retries a failed/pending writeback on a completed task (§4.7 / F4).
+// RetryWriteback retries a failed/pending writeback on a completed task (§4.7 / F4),
+// preserving chosen final workflow status (never passing stale open status like "处理中")
+// and avoiding re-closing previously unchecked batch subtasks.
 func (s *Scheduler) RetryWriteback(ctx context.Context, taskID, editedNote string) (string, error) {
-	return s.ReviewAccept(ctx, taskID, true, editedNote)
+	t, err := s.store.GetTask(ctx, taskID)
+	if err != nil || t == nil {
+		return "", errors.New("任务不存在")
+	}
+	targetSID, targetSName := "", ""
+	stKey := strings.ToLower(strings.TrimSpace(t.SourceStatusID))
+	if stKey == "" {
+		stKey = strings.ToLower(strings.TrimSpace(t.SourceStatus))
+	}
+	if isDoneSourceStatus(stKey, t.SourceStatus) || isCancelledSourceStatus(stKey, t.SourceStatus) {
+		targetSID = t.SourceStatusID
+		targetSName = t.SourceStatus
+	}
+	if len(t.Subtasks) > 0 {
+		var keepIDs []string
+		for _, ref := range t.Subtasks {
+			sub, sErr := s.store.GetTask(ctx, ref.TaskID)
+			if sErr == nil && sub != nil && sub.ParentBatchID == t.ID {
+				keepIDs = append(keepIDs, ref.TaskID)
+			}
+		}
+		return s.ReviewAcceptWithSubtasks(ctx, taskID, true, editedNote, targetSID, targetSName, keepIDs, true)
+	}
+	return s.ReviewAcceptWithStatus(ctx, taskID, true, editedNote, targetSID, targetSName)
 }
 
 // ReviewRework sends a review/failed/cancelled task back into the queue with feedback (§4.7 / F2).
@@ -4900,19 +5055,37 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 	}
 	nextOrd := s.nextQueueOrder(ctx)
 	fb := strings.TrimSpace(feedback)
+	var (
+		preReworkSnap domain.Task
+		clearedSess   bool
+	)
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Status != domain.StatusReview && cur.Status != domain.StatusFailed && cur.Status != domain.StatusCancelled {
 			return false, fmt.Errorf("当前状态（%s）不支持退回重做", cur.Status)
 		}
+		preReworkSnap = *cur
 		if targetStation != nil {
 			cur.StationID = targetStation.ID
 			cur.StationName = targetStation.Name
 			cur.SessionID = "" // Switching station starts fresh session on same worktree
+			cur.OrcaPaneKey = ""
+			cur.OrcaSessionID = ""
+			cur.OrcaWorktreeID = ""
+			cur.OrcaResumeCmd = ""
+			cur.Detachable = false
+			clearedSess = true
 		} else if strings.HasPrefix(cur.SessionID, "orca_session_id:") {
 			// Orca Chat sessions cannot be resumed via CLI terminal; start a fresh trackable session on rework.
 			cur.SessionID = ""
+			cur.OrcaPaneKey = ""
+			cur.OrcaSessionID = ""
+			cur.OrcaWorktreeID = ""
+			cur.OrcaResumeCmd = ""
+			cur.Detachable = false
+			clearedSess = true
 		}
 		cur.Status = domain.StatusQueued
+		cur.ActiveRunID = ""
 		cur.Phase = "退回排队"
 		cur.QueueOrder = nextOrd
 		cur.LastError = ""
@@ -4927,6 +5100,9 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 	}
 	if updated == nil {
 		return errors.New("任务不存在")
+	}
+	if clearedSess && (preReworkSnap.SessionID != "" || preReworkSnap.OrcaPaneKey != "" || preReworkSnap.OrcaSessionID != "") {
+		s.closeDesktopSessionForTask(ctx, preReworkSnap)
 	}
 	_ = s.store.ResolveAllCheckpoints(ctx, taskID, "退回重做自动清理")
 	if fb != "" {
@@ -5000,18 +5176,38 @@ func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
 		_ = h.Abort()
 	}
 	s.closeDesktopSessionForTask(ctx, *t)
-	// Restore unfinished merged subtasks back to inbox so user never loses original cards
+	// Restore unfinished merged subtasks back to inbox so user never loses original cards,
+	// and prune restored subtasks from the cancelled batch (archiving it if empty) to prevent split-brain duplicates.
+	restoredIDs := map[string]bool{}
 	for _, st := range t.Subtasks {
 		if !st.Done {
 			_, _ = s.store.UpdateTask(ctx, st.TaskID, func(sub *domain.Task) (bool, error) {
 				if sub.ParentBatchID == t.ID && sub.Status == domain.StatusArchived {
 					sub.Status = domain.StatusInbox
 					sub.ParentBatchID = ""
+					restoredIDs[st.TaskID] = true
 					return true, nil
 				}
 				return false, nil
 			})
 		}
+	}
+	if len(restoredIDs) > 0 {
+		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			remaining := cur.Subtasks[:0]
+			for _, ref := range cur.Subtasks {
+				if !restoredIDs[ref.TaskID] {
+					remaining = append(remaining, ref)
+				}
+			}
+			cur.Subtasks = remaining
+			if len(cur.Subtasks) == 0 {
+				cur.Status = domain.StatusArchived
+				cur.Phase = "已中止并拆解回待派发"
+				cur.ManuallyArchived = true
+			}
+			return true, nil
+		})
 	}
 	abortMsg := "任务已人工中止，子进程已终止，工作目录与中间产物已保留。"
 	if t.StationID == domain.StationT3Code {
@@ -5027,17 +5223,173 @@ func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
 	return nil
 }
 
+// ResetTaskToInbox returns a dispatched/review/running/failed/cancelled/done task cleanly back to StatusInbox,
+// stopping any running process tree, closing its associated desktop session (Orca/T3Code/Claude/Agy),
+// and clearing stale session/screen/step state so the next dispatch starts completely fresh.
+func (s *Scheduler) ResetTaskToInbox(ctx context.Context, taskID string) error {
+	t, err := s.store.GetTask(ctx, taskID)
+	if err != nil || t == nil {
+		return errors.New("任务不存在")
+	}
+	if t.Status == domain.StatusArchived {
+		return errors.New("已归档任务请通过「恢复到待派发」取消归档")
+	}
+	if strings.TrimSpace(t.ParentBatchID) != "" {
+		return errors.New("该子任务当前归属于批处理任务，请操作对应的批处理主卡片")
+	}
+	taskSnap := *t
+
+	// For batch tasks, keep only child subtasks still bound to this batch so detached/independent cards are never duplicated.
+	var boundSubIDs map[string]bool
+	if len(taskSnap.Subtasks) > 0 {
+		boundSubIDs = map[string]bool{}
+		for _, st := range taskSnap.Subtasks {
+			sub, sErr := s.store.GetTask(ctx, st.TaskID)
+			if sErr == nil && sub != nil && sub.ParentBatchID == taskSnap.ID {
+				boundSubIDs[st.TaskID] = true
+			}
+		}
+		if len(boundSubIDs) == 0 {
+			return errors.New("该批处理的子任务均已拆解或独立完成，请直接派发原待办")
+		}
+	}
+
+	s.mu.Lock()
+	h := s.sessions[taskID]
+	rid := s.activeRunID[taskID]
+	if rid == "" {
+		rid = t.ActiveRunID
+	}
+	if rid != "" {
+		s.abortedRuns[rid] = time.Now()
+	}
+	delete(s.sessions, taskID)
+	delete(s.activeRunID, taskID)
+	delete(s.lastStepTouch, taskID)
+	delete(s.pendingResumePrompt, taskID)
+	delete(s.liveScreens, taskID)
+	s.termBurstHotUntil[taskID] = time.Time{}
+	s.termBurstUntil[taskID] = time.Time{}
+	delete(s.termSyncPending, taskID)
+	s.termBurstGen[taskID]++
+	if wakeCh := s.termBurstWake[taskID]; wakeCh != nil {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+	s.mu.Unlock()
+
+	if taskSnap.Status == domain.StatusQueued {
+		s.promoteMu.Lock()
+	}
+	_, err = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusInbox
+		cur.ManuallyArchived = false
+		cur.QueueOrder = 0
+		cur.ActiveRunID = ""
+		cur.SessionID = ""
+		cur.OrcaPaneKey = ""
+		cur.OrcaSessionID = ""
+		cur.OrcaWorktreeID = ""
+		cur.OrcaResumeCmd = ""
+		cur.Detachable = false
+		cur.WorkspacePath = ""
+		cur.BranchName = ""
+		cur.Phase = ""
+		cur.ElapsedSec = 0
+		cur.StartedAt = nil
+		cur.Stalled = false
+		cur.LastOutputAt = nil
+		cur.NeedsMeSince = nil
+		cur.CompletedAt = nil
+		cur.Summary = ""
+		cur.VerifyResult = ""
+		cur.Caveats = ""
+		cur.ArtifactRef = ""
+		cur.LastError = ""
+		cur.WritebackStatus = domain.WritebackNone
+		cur.WritebackError = ""
+		cur.WritebackKey = ""
+		cur.WritebackDraft = ""
+		cur.SourceChanged = false
+		cur.SourceUpdateMsg = ""
+		if cur.Source == domain.SourceLocal {
+			cur.SourceStatusID = "inbox"
+			cur.SourceStatus = "待派发"
+		} else if cur.SourceStatus == "closed_at_source" {
+			cur.SourceStatus = ""
+		}
+		cur.Files = nil
+		cur.LiveScreen = ""
+		if boundSubIDs != nil {
+			kept := cur.Subtasks[:0]
+			for _, ref := range cur.Subtasks {
+				if boundSubIDs[ref.TaskID] {
+					ref.Done = false
+					kept = append(kept, ref)
+				}
+			}
+			cur.Subtasks = kept
+		}
+		return true, nil
+	})
+	if taskSnap.Status == domain.StatusQueued {
+		s.promoteMu.Unlock()
+	}
+	if err != nil {
+		if h != nil {
+			_ = h.Abort()
+		}
+		return err
+	}
+
+	_ = s.store.ResolveAllCheckpoints(ctx, taskID, "已退回待派发并重置会话")
+	_ = s.store.SaveTaskScreen(ctx, taskID, "")
+	_ = s.store.ClearTaskSteps(ctx, taskID)
+	_ = s.store.DeleteWritebackKeysForTask(ctx, taskID)
+
+	// If a completed batch task is reset back to inbox, re-archive ONLY bound child subtasks and clear their writeback ledger.
+	if boundSubIDs != nil && (taskSnap.Status == domain.StatusDone || taskSnap.Status == domain.StatusCancelled) {
+		for subID := range boundSubIDs {
+			_ = s.store.DeleteWritebackKeysForTask(ctx, subID)
+			_, _ = s.store.UpdateTask(ctx, subID, func(sub *domain.Task) (bool, error) {
+				if sub.ParentBatchID == taskSnap.ID && (sub.Status == domain.StatusDone || sub.Status == domain.StatusCancelled) {
+					sub.Status = domain.StatusArchived
+					sub.CompletedAt = nil
+					sub.Phase = ""
+					sub.WritebackStatus = domain.WritebackNone
+					sub.WritebackError = ""
+					sub.WritebackKey = ""
+					return true, nil
+				}
+				return false, nil
+			})
+		}
+	}
+
+	if h != nil {
+		_ = h.Abort()
+	}
+	s.closeDesktopSessionForTask(ctx, taskSnap)
+	s.PromoteQueue(ctx)
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	return nil
+}
+
 // WithdrawQueued returns a queued card back to inbox (restoring subtasks if merged batch) (§4.4 / B3).
 func (s *Scheduler) WithdrawQueued(ctx context.Context, taskID string) error {
 	s.promoteMu.Lock()
-	defer s.promoteMu.Unlock()
-
+	var preSnap domain.Task
 	t, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Status != domain.StatusQueued {
 			return false, errors.New("仅排队中的任务支持撤回到待派发")
 		}
+		preSnap = *cur
 		if len(cur.Subtasks) > 0 {
 			cur.Status = domain.StatusArchived
+			cur.ManuallyArchived = true
 			cur.Phase = "已拆解撤回"
 			cur.QueueOrder = 0
 		} else {
@@ -5045,8 +5397,19 @@ func (s *Scheduler) WithdrawQueued(ctx context.Context, taskID string) error {
 			cur.Phase = ""
 			cur.QueueOrder = 0
 		}
+		cur.ActiveRunID = ""
+		cur.SessionID = ""
+		cur.OrcaPaneKey = ""
+		cur.OrcaSessionID = ""
+		cur.OrcaWorktreeID = ""
+		cur.OrcaResumeCmd = ""
+		cur.Detachable = false
 		return true, nil
 	})
+	s.promoteMu.Unlock()
+	if s.promotePending.Load() {
+		s.PromoteQueue(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -5055,7 +5418,11 @@ func (s *Scheduler) WithdrawQueued(ctx context.Context, taskID string) error {
 	}
 	s.mu.Lock()
 	delete(s.pendingResumePrompt, taskID)
+	delete(s.liveScreens, taskID)
 	s.mu.Unlock()
+	if preSnap.SessionID != "" || preSnap.OrcaPaneKey != "" || preSnap.OrcaSessionID != "" {
+		s.closeDesktopSessionForTask(ctx, preSnap)
+	}
 	if len(t.Subtasks) > 0 {
 		for _, st := range t.Subtasks {
 			_, _ = s.store.UpdateTask(ctx, st.TaskID, func(sub *domain.Task) (bool, error) {
@@ -5089,6 +5456,7 @@ func (s *Scheduler) ReorderQueue(ctx context.Context, orderedIDs []string) error
 }
 
 func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
+	var prevStatus domain.TaskStatus
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Status == domain.StatusDone && (cur.WritebackStatus == domain.WritebackPending || cur.WritebackStatus == domain.WritebackFailed) {
 			return false, errors.New("仅当回写成功或无需回写时允许归档")
@@ -5099,8 +5467,13 @@ func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
 		if cur.Status == domain.StatusQueued {
 			return false, errors.New("排队中的任务需先撤回队列后才能归档")
 		}
+		prevStatus = cur.Status
 		cur.Status = domain.StatusArchived
+		cur.ManuallyArchived = true
 		cur.Pinned = false
+		if len(cur.Subtasks) > 0 && prevStatus != domain.StatusDone && prevStatus != domain.StatusCancelled {
+			cur.Phase = "已归档并拆解"
+		}
 		return true, nil
 	})
 	if err != nil {
@@ -5129,12 +5502,28 @@ func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
 	})
 	s.mu.Unlock()
 	s.closeDesktopSessionForTask(ctx, *updated)
-	// Archive completed/cancelled child subtasks together when their parent batch is archived.
+	// Batch subtask handling on archive:
+	// - Finished batch (done/cancelled): archive its done/cancelled subtasks together.
+	// - Unfinished batch (inbox/review/failed): restore its hidden subtasks back to inbox so open tasks are never orphaned!
+	isFinishedBatch := prevStatus == domain.StatusDone || prevStatus == domain.StatusCancelled
 	for _, st := range updated.Subtasks {
 		_, _ = s.store.UpdateTask(ctx, st.TaskID, func(sub *domain.Task) (bool, error) {
-			if sub.ParentBatchID == updated.ID && (sub.Status == domain.StatusDone || sub.Status == domain.StatusCancelled) {
-				sub.Status = domain.StatusArchived
-				sub.Pinned = false
+			if sub.ParentBatchID != updated.ID {
+				return false, nil
+			}
+			if isFinishedBatch {
+				if sub.Status == domain.StatusDone || sub.Status == domain.StatusCancelled {
+					sub.Status = domain.StatusArchived
+					sub.ManuallyArchived = true
+					sub.Pinned = false
+					return true, nil
+				}
+				return false, nil
+			}
+			if sub.Status == domain.StatusArchived {
+				sub.Status = domain.StatusInbox
+				sub.ParentBatchID = ""
+				sub.ManuallyArchived = false
 				return true, nil
 			}
 			return false, nil
@@ -5182,6 +5571,16 @@ func (s *Scheduler) ArchiveAllHistory(ctx context.Context) (int, error) {
 
 // UnarchiveTask restores an archived task back to inbox (default) or done.
 func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus string) error {
+	pre, pErr := s.store.GetTask(ctx, taskID)
+	if pErr != nil || pre == nil {
+		return errors.New("任务不存在")
+	}
+	if strings.TrimSpace(pre.ParentBatchID) != "" {
+		if parent, parErr := s.store.GetTask(ctx, pre.ParentBatchID); parErr == nil && parent != nil &&
+			parent.Status != domain.StatusDone && parent.Status != domain.StatusCancelled && parent.Status != domain.StatusArchived {
+			return errors.New("该子任务所属的批处理任务仍在进行中，请直接操作批处理主卡片")
+		}
+	}
 	target := domain.StatusInbox
 	phase := "待派发"
 	if strings.EqualFold(strings.TrimSpace(targetStatus), string(domain.StatusDone)) {
@@ -5192,11 +5591,40 @@ func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus stri
 		if cur.Status != domain.StatusArchived {
 			return false, errors.New("仅已归档的任务可取消归档")
 		}
+		if cur.Phase == "已拆解撤回" || cur.Phase == "已中止并拆解回待派发" || cur.Phase == "已归档并拆解" {
+			return false, errors.New("该批处理已拆解并恢复子任务，不支持恢复旧批次卡片（请直接派发原待办）")
+		}
 		cur.Status = target
+		cur.ManuallyArchived = false
 		cur.Phase = phase
 		if target == domain.StatusInbox {
 			cur.CompletedAt = nil
 			cur.ParentBatchID = ""
+			cur.ActiveRunID = ""
+			cur.SessionID = ""
+			cur.OrcaPaneKey = ""
+			cur.OrcaSessionID = ""
+			cur.OrcaWorktreeID = ""
+			cur.OrcaResumeCmd = ""
+			cur.Detachable = false
+			cur.WorkspacePath = ""
+			cur.BranchName = ""
+			cur.Summary = ""
+			cur.VerifyResult = ""
+			cur.Caveats = ""
+			cur.LastError = ""
+			cur.Files = nil
+			cur.LiveScreen = ""
+			cur.WritebackStatus = domain.WritebackNone
+			cur.WritebackError = ""
+			cur.WritebackKey = ""
+			for i := range cur.Subtasks {
+				cur.Subtasks[i].Done = false
+			}
+			if cur.Source == domain.SourceLocal {
+				cur.SourceStatusID = "inbox"
+				cur.SourceStatus = "待派发"
+			}
 		}
 		return true, nil
 	})
@@ -5205,6 +5633,15 @@ func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus stri
 	}
 	if updated == nil {
 		return errors.New("任务不存在")
+	}
+	if target == domain.StatusInbox {
+		_ = s.store.SaveTaskScreen(ctx, taskID, "")
+		_ = s.store.DeleteWritebackKeysForTask(ctx, taskID)
+		for _, st := range updated.Subtasks {
+			if sub, sErr := s.store.GetTask(ctx, st.TaskID); sErr == nil && sub != nil && sub.ParentBatchID == updated.ID {
+				_ = s.store.DeleteWritebackKeysForTask(ctx, sub.ID)
+			}
+		}
 	}
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
@@ -5389,6 +5826,19 @@ func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
 	}
 	changed := false
 	for _, t := range tasks {
+		if t.Status == domain.StatusDone && t.WritebackStatus == domain.WritebackPending {
+			// Recover crash-interrupted writeback so user can immediately retry or archive instead of hitting a dead-end.
+			_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+				if cur.Status == domain.StatusDone && cur.WritebackStatus == domain.WritebackPending {
+					cur.WritebackStatus = domain.WritebackFailed
+					cur.WritebackError = "上次写回未完成（程序已退出），请点击重试回写"
+					return true, nil
+				}
+				return false, nil
+			})
+			changed = true
+			continue
+		}
 		if t.Status != domain.StatusRunning && t.Status != domain.StatusNeedsMe {
 			continue
 		}

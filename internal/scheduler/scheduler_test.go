@@ -1059,3 +1059,229 @@ func TestBatchTaskCompletionPropagatesToAllSubtasks(t *testing.T) {
 		t.Fatalf("expected sub_a to archive alongside parent batch, got %+v", subAArch)
 	}
 }
+
+func TestResetTaskToInboxClosesSessionAndClearsState(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	reg := agents.NewRegistry()
+	pr := probe.New()
+	sy := sources.NewSyncer(st)
+	sched := New(st, pr, sy, reg, nil, nil)
+	sched.stations = []domain.StationProbe{
+		{ID: domain.StationOrca, Name: "Orca", Ready: true, EffectivePath: "orca.exe"},
+	}
+
+	var (
+		closedMu  sync.Mutex
+		closedReq agents.OrcaRecoveryRequest
+		closedCh  = make(chan struct{}, 1)
+	)
+	sched.closeDesktopFn = func(_ context.Context, _ domain.StationID, _ string, req agents.OrcaRecoveryRequest) error {
+		closedMu.Lock()
+		closedReq = req
+		closedMu.Unlock()
+		select {
+		case closedCh <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:             "task_lost_ctx",
+		Source:         domain.SourceDingTalkDida,
+		ExternalID:     "dt:1",
+		Title:          "梳理推荐系统已接入的API接口",
+		Status:         domain.StatusReview,
+		StationID:      domain.StationOrca,
+		StationName:    "Orca",
+		ActiveRunID:    "run-old-1",
+		SessionID:      "orca_pty:pane-42",
+		OrcaPaneKey:    "pane-42",
+		OrcaSessionID:  "sess-42",
+		OrcaWorktreeID: "wt-42",
+		WorkspacePath:  "D:/work/repo",
+		BranchName:     "feat/old",
+		Phase:          "已就绪",
+		Summary:        "上下文丢失",
+		LastError:      "stale",
+	})
+	_ = st.SaveTaskScreen(ctx, "task_lost_ctx", "Antigravity CLI 1.5.20 blank prompt")
+	_, _ = st.AppendStep(ctx, domain.StepEvent{TaskID: "task_lost_ctx", RunID: "run-old-1", Kind: "OUT", Title: "old output"})
+
+	sess := &mockSession{sid: "orca_pty:pane-42", detachable: true}
+	sched.mu.Lock()
+	sched.sessions["task_lost_ctx"] = sess
+	sched.activeRunID["task_lost_ctx"] = "run-old-1"
+	sched.liveScreens["task_lost_ctx"] = "Antigravity CLI 1.5.20 blank prompt"
+	sched.mu.Unlock()
+
+	if err := sched.ResetTaskToInbox(ctx, "task_lost_ctx"); err != nil {
+		t.Fatalf("ResetTaskToInbox: %v", err)
+	}
+	sess.mu.Lock()
+	wasAborted := sess.aborted
+	sess.mu.Unlock()
+	if !wasAborted {
+		t.Fatalf("expected active session handle Abort() to be called")
+	}
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected closeDesktopFn to be invoked for Orca session")
+	}
+	closedMu.Lock()
+	gotReq := closedReq
+	closedMu.Unlock()
+	if gotReq.SessionID != "orca_pty:pane-42" || gotReq.OrcaPaneKey != "pane-42" || gotReq.OrcaSessionID != "sess-42" {
+		t.Fatalf("expected original Orca handles passed to closeDesktopFn, got %+v", gotReq)
+	}
+
+	got, err := st.GetTask(ctx, "task_lost_ctx")
+	if err != nil || got == nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.Status != domain.StatusInbox {
+		t.Fatalf("expected StatusInbox, got %s", got.Status)
+	}
+	if got.SessionID != "" || got.OrcaPaneKey != "" || got.OrcaSessionID != "" || got.OrcaWorktreeID != "" || got.ActiveRunID != "" || got.WorkspacePath != "" || got.Summary != "" || got.LastError != "" {
+		t.Fatalf("expected stale session/run fields cleared, got %+v", got)
+	}
+	if scr, _ := st.GetTaskScreen(ctx, "task_lost_ctx"); scr != "" {
+		t.Fatalf("expected task screen cleared, got %q", scr)
+	}
+	if len(got.Steps) != 0 {
+		t.Fatalf("expected old steps cleared, got %d", len(got.Steps))
+	}
+}
+
+func TestLifecycleClosureGuards(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+
+	// 1. EditTask title-only change on a running task with stale SourceStatus="closed_at_source" must NOT kill it.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "run_edit_1", Source: domain.SourceYunxiao, ExternalID: "yx-1", Title: "原标题",
+		Status: domain.StatusRunning, SourceStatusID: "closed_at_source", SourceStatus: "closed_at_source",
+	})
+	if _, err := sched.EditTask(ctx, domain.TaskEditRequest{
+		TaskID: "run_edit_1", Title: "新标题", StatusID: "closed_at_source", StatusName: "closed_at_source",
+	}); err != nil {
+		t.Fatalf("EditTask run_edit_1: %v", err)
+	}
+	gotRun, _ := st.GetTask(ctx, "run_edit_1")
+	if gotRun == nil || gotRun.Status != domain.StatusRunning || gotRun.Title != "新标题" {
+		t.Fatalf("expected running task preserved after title edit, got %+v", gotRun)
+	}
+
+	// 2. EditTask title-only change on a done batch must NOT clobber an unchecked subtask returned to inbox.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_unchecked", Source: domain.SourceLocal, ExternalID: "su", Title: "未勾选子项",
+		Status: domain.StatusInbox, ParentBatchID: "",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "batch_done_edit", Source: domain.SourceLocal, ExternalID: "bde", Title: "已完成批次",
+		Status: domain.StatusDone, SourceStatusID: "done", SourceStatus: "已完成",
+		Subtasks: []domain.BatchSubtask{{TaskID: "sub_unchecked", Title: "未勾选子项", Done: false}},
+	})
+	if _, err := sched.EditTask(ctx, domain.TaskEditRequest{
+		TaskID: "batch_done_edit", Title: "已完成批次（改名）", StatusID: "done", StatusName: "已完成",
+	}); err != nil {
+		t.Fatalf("EditTask batch_done_edit: %v", err)
+	}
+	gotUnchecked, _ := st.GetTask(ctx, "sub_unchecked")
+	if gotUnchecked == nil || gotUnchecked.Status != domain.StatusInbox {
+		t.Fatalf("expected unchecked subtask to stay StatusInbox, got %+v", gotUnchecked)
+	}
+
+	// 3. AbortTask on batch dismantles empty batch & prevents UnarchiveTask from duplicating subtasks.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_ab_1", Source: domain.SourceLocal, ExternalID: "sab1", Title: "子项1",
+		Status: domain.StatusArchived, ParentBatchID: "batch_ab",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "batch_ab", Source: domain.SourceLocal, ExternalID: "bab", Title: "运行中批次",
+		Status: domain.StatusRunning, Subtasks: []domain.BatchSubtask{{TaskID: "sub_ab_1", Title: "子项1"}},
+	})
+	if err := sched.AbortTask(ctx, "batch_ab"); err != nil {
+		t.Fatalf("AbortTask batch_ab: %v", err)
+	}
+	subAb, _ := st.GetTask(ctx, "sub_ab_1")
+	if subAb == nil || subAb.Status != domain.StatusInbox || subAb.ParentBatchID != "" {
+		t.Fatalf("expected aborted batch child restored to inbox, got %+v", subAb)
+	}
+	bAb, _ := st.GetTask(ctx, "batch_ab")
+	if bAb == nil || bAb.Status != domain.StatusArchived || !bAb.ManuallyArchived {
+		t.Fatalf("expected empty aborted batch archived cleanly, got %+v", bAb)
+	}
+	if err := sched.UnarchiveTask(ctx, "batch_ab", "inbox"); err == nil {
+		t.Fatalf("expected UnarchiveTask to reject aborted dismantled empty batch")
+	}
+
+	// 4. Archiving an unfinished batch (review) must restore its hidden subtasks to inbox.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_rev_1", Source: domain.SourceLocal, ExternalID: "srev1", Title: "待验收子项",
+		Status: domain.StatusArchived, ParentBatchID: "batch_rev_arch",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "batch_rev_arch", Source: domain.SourceLocal, ExternalID: "bra", Title: "待验收批次",
+		Status: domain.StatusReview, Subtasks: []domain.BatchSubtask{{TaskID: "sub_rev_1", Title: "待验收子项"}},
+	})
+	if err := sched.ArchiveTask(ctx, "batch_rev_arch"); err != nil {
+		t.Fatalf("ArchiveTask batch_rev_arch: %v", err)
+	}
+	subRev, _ := st.GetTask(ctx, "sub_rev_1")
+	if subRev == nil || subRev.Status != domain.StatusInbox || subRev.ParentBatchID != "" {
+		t.Fatalf("expected unfinished archived batch child restored to inbox, got %+v", subRev)
+	}
+	if err := sched.UnarchiveTask(ctx, "batch_rev_arch", "inbox"); err == nil {
+		t.Fatalf("expected UnarchiveTask to reject dismantled batch")
+	}
+	if err := sched.ResetTaskToInbox(ctx, "batch_rev_arch"); err == nil {
+		t.Fatalf("expected ResetTaskToInbox to reject archived task")
+	}
+
+	// 5. Crash-stranded StatusDone + WritebackPending recovers to WritebackFailed on startup.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "done_wb_pending", Source: domain.SourceDida, ExternalID: "dida-1", Title: "中断回写任务",
+		Status: domain.StatusDone, WritebackStatus: domain.WritebackPending,
+	})
+	sched.RecoverOnStartup(ctx)
+	wbRec, _ := st.GetTask(ctx, "done_wb_pending")
+	if wbRec == nil || wbRec.WritebackStatus != domain.WritebackFailed {
+		t.Fatalf("expected WritebackPending recovered to WritebackFailed, got %+v", wbRec)
+	}
+
+	// 6. ResetTaskToInbox clears writeback_ledger so future writebacks are not skipped.
+	_ = st.RecordWritebackSuccess(ctx, "dida365:dida-1:done_wb_pending", "done_wb_pending", domain.SourceDida, "dida-1", "done")
+	if err := sched.ResetTaskToInbox(ctx, "done_wb_pending"); err != nil {
+		t.Fatalf("ResetTaskToInbox done_wb_pending: %v", err)
+	}
+	hasKey, _ := st.HasWritebackKey(ctx, "dida365:dida-1:done_wb_pending")
+	if hasKey {
+		t.Fatalf("expected writeback_ledger cleared on ResetTaskToInbox")
+	}
+
+	// 7. Burst coalescing merges Owen's 3-message DM burst within 3 minutes into ONE triage event preserving all MsgIDs.
+	burst := coalesceDingTalkBurstEvents([]dingTalkQueuedEvent{
+		{kind: "direct", prio: 2, meta: sources.DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", MsgID: "m1", CreatedAt: "2026-11-30 17:14:01", Text: "当前推荐这边写入是写到测试环境中"}},
+		{kind: "direct", prio: 2, meta: sources.DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", MsgID: "m2", CreatedAt: "2026-11-30 17:14:08", Text: "因为之前在测试环境嘛"}},
+		{kind: "direct", prio: 2, meta: sources.DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", MsgID: "m3", CreatedAt: "2026-11-30 17:14:15", Text: "现在线上环境数据获取是在哪里获取呀"}},
+	})
+	if len(burst) != 1 || burst[0].meta.MsgID != "m3" || len(burst[0].extraMsgIDs) != 2 {
+		t.Fatalf("expected 3-message burst coalesced into 1 event with 2 extraMsgIDs, got %+v", burst)
+	}
+	if !strings.Contains(burst[0].meta.Text, "测试环境中") || !strings.Contains(burst[0].meta.Text, "线上环境数据获取") {
+		t.Fatalf("expected merged text to preserve all burst lines, got %q", burst[0].meta.Text)
+	}
+}
+

@@ -21,9 +21,10 @@ import (
 )
 
 type dingTalkQueuedEvent struct {
-	kind string
-	prio int
-	meta sources.DingTalkEventMeta
+	kind        string
+	prio        int
+	meta        sources.DingTalkEventMeta
+	extraMsgIDs []string
 }
 
 // dingTalkWorker runs StarHelm's native DingTalk DWS real-time listener + periodic fallback + AI agent triage.
@@ -49,6 +50,7 @@ type dingTalkWorker struct {
 	activeCIDCache map[string]bool
 	activeCIDAt    time.Time
 	cidNames       map[string]string // cid -> resolved group/chat display name
+	cidTypes       map[string]string // cid -> "dm" | "group"
 
 	seenMu        sync.Mutex
 	seenMsgIDs    map[string]int  // msgID -> committed priority (ONLY marked AFTER processEventWithAgent succeeds!)
@@ -68,6 +70,7 @@ func newDingTalkWorker(s *Scheduler) *dingTalkWorker {
 	return &dingTalkWorker{
 		sched:         s,
 		cidNames:      map[string]string{},
+		cidTypes:      map[string]string{},
 		seenMsgIDs:    map[string]int{},
 		inFlightMsg:   map[string]bool{},
 		recentInbound: map[string]time.Time{},
@@ -97,6 +100,38 @@ func (w *dingTalkWorker) lookupCIDName(cid string) string {
 	w.cacheMu.Lock()
 	defer w.cacheMu.Unlock()
 	return w.cidNames[cid]
+}
+
+func (w *dingTalkWorker) rememberCIDType(cid, convType string) {
+	cid = strings.TrimSpace(cid)
+	if cid == "" {
+		return
+	}
+	norm := ""
+	switch strings.ToLower(strings.TrimSpace(convType)) {
+	case "direct", "dm", "p2p":
+		norm = "dm"
+	case "group":
+		norm = "group"
+	default:
+		return
+	}
+	w.cacheMu.Lock()
+	if w.cidTypes == nil {
+		w.cidTypes = map[string]string{}
+	}
+	w.cidTypes[cid] = norm
+	w.cacheMu.Unlock()
+}
+
+func (w *dingTalkWorker) lookupCIDType(cid string) string {
+	cid = strings.TrimSpace(cid)
+	if cid == "" {
+		return ""
+	}
+	w.cacheMu.Lock()
+	defer w.cacheMu.Unlock()
+	return w.cidTypes[cid]
 }
 
 func dingTalkKindPriority(kind string) int {
@@ -658,6 +693,9 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 	} else if cachedName := w.lookupCIDName(meta.CID); cachedName != "" {
 		meta.ConvName = cachedName
 	}
+	if kind == "direct" || kind == "group" {
+		w.rememberCIDType(meta.CID, kind)
+	}
 	var activeCIDs map[string]bool
 	if kind == "group" || kind == "self-reply" || meta.IsSelf {
 		activeCIDs = w.getCachedActiveCIDs(ctx)
@@ -787,6 +825,72 @@ func (w *dingTalkWorker) enqueuePending(ctx context.Context, key, effKind string
 	}
 }
 
+// coalesceDingTalkBurstEvents merges consecutive messages from the same sender in the same conversation
+// (e.g. a peer splitting one topic into 3 short DM bubbles within seconds/minutes) into a single combined event
+// so AI triage sees the complete thought in one call and never creates fragmented duplicate todos.
+func coalesceDingTalkBurstEvents(items []dingTalkQueuedEvent) []dingTalkQueuedEvent {
+	if len(items) <= 1 {
+		return items
+	}
+	var out []dingTalkQueuedEvent
+	for _, it := range items {
+		merged := false
+		if len(out) > 0 {
+			prev := &out[len(out)-1]
+			sameCID := prev.meta.CID != "" && prev.meta.CID == it.meta.CID
+			sameSender := prev.meta.IsSelf == it.meta.IsSelf &&
+				(strings.EqualFold(strings.TrimSpace(prev.meta.Sender), strings.TrimSpace(it.meta.Sender)) ||
+					(prev.meta.SenderID != "" && prev.meta.SenderID == it.meta.SenderID))
+			withinWindow := true
+			if t1, ok1 := sources.ParseDingTalkTime(prev.meta.CreatedAt); ok1 {
+				if t2, ok2 := sources.ParseDingTalkTime(it.meta.CreatedAt); ok2 {
+					diff := t2.Sub(t1)
+					if diff < 0 {
+						diff = -diff
+					}
+					withinWindow = diff <= 3*time.Minute
+				}
+			}
+			if sameCID && sameSender && withinWindow {
+				if prev.meta.MsgID != "" && prev.meta.MsgID != it.meta.MsgID {
+					prev.extraMsgIDs = append(prev.extraMsgIDs, prev.meta.MsgID)
+				}
+				prev.extraMsgIDs = append(prev.extraMsgIDs, it.extraMsgIDs...)
+				if it.meta.MsgID != "" {
+					prev.meta.MsgID = it.meta.MsgID
+				}
+				if it.prio > prev.prio {
+					prev.prio = it.prio
+					prev.kind = it.kind
+				}
+				tPrev := strings.TrimSpace(prev.meta.Text)
+				tCur := strings.TrimSpace(it.meta.Text)
+				if tCur != "" && tCur != tPrev {
+					if tPrev == "" {
+						prev.meta.Text = tCur
+					} else if !strings.Contains(tPrev, tCur) {
+						prev.meta.Text = tPrev + "\n" + tCur
+					}
+				}
+				prev.meta.IsFileOrMedia = prev.meta.IsFileOrMedia || it.meta.IsFileOrMedia
+				prev.meta.IsAtAll = prev.meta.IsAtAll || it.meta.IsAtAll
+				prev.meta.IsReply = prev.meta.IsReply || it.meta.IsReply
+				if strings.TrimSpace(prev.meta.QuotedText) == "" && strings.TrimSpace(it.meta.QuotedText) != "" {
+					prev.meta.QuotedText = it.meta.QuotedText
+				}
+				if strings.TrimSpace(it.meta.CreatedAt) != "" {
+					prev.meta.CreatedAt = it.meta.CreatedAt
+				}
+				merged = true
+			}
+		}
+		if !merged {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 func (w *dingTalkWorker) flushPending(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -794,7 +898,7 @@ func (w *dingTalkWorker) flushPending(ctx context.Context) {
 	w.batchMu.Lock()
 	var items []dingTalkQueuedEvent
 	for _, list := range w.pending {
-		items = append(items, list...)
+		items = append(items, coalesceDingTalkBurstEvents(list)...)
 	}
 	w.pending = map[string][]dingTalkQueuedEvent{}
 	w.batchTimer = nil
@@ -807,6 +911,9 @@ func (w *dingTalkWorker) flushPending(ctx context.Context) {
 			if it.meta.MsgID != "" {
 				delete(w.inFlightMsg, it.meta.MsgID)
 			}
+			for _, mid := range it.extraMsgIDs {
+				delete(w.inFlightMsg, mid)
+			}
 		}
 		w.seenMu.Unlock()
 	}()
@@ -815,7 +922,7 @@ func (w *dingTalkWorker) flushPending(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		w.processEventWithAgent(ctx, item.kind, item.meta)
+		w.processEventWithAgent(ctx, item.kind, item.meta, item.extraMsgIDs...)
 	}
 }
 
@@ -1033,6 +1140,9 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 		} else {
 			for _, c := range recentConvs {
 				w.rememberCIDName(c.CID, c.Name)
+				if c.CID != "" && c.Type != "" {
+					w.rememberCIDType(c.CID, c.Type)
+				}
 			}
 		}
 
@@ -1042,7 +1152,8 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 				convFetchErr = true
 				return
 			}
-			// Iterate oldest -> newest and DO NOT break after 1 message so multiple tasks/bursts aren't dropped!
+			// Collect oldest -> newest, then coalesce consecutive same-sender burst messages into one triage turn!
+			var queued []dingTalkQueuedEvent
 			for i := len(convMsgs) - 1; i >= 0; i-- {
 				m := convMsgs[i]
 				if m.CID == "" {
@@ -1071,7 +1182,10 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 				if isAlreadyInSnapshot(m.MsgID) || w.isAlreadyCommitted(m.MsgID, effKind) {
 					continue
 				}
-				if w.processEventWithAgent(ctx, effKind, m) {
+				queued = append(queued, dingTalkQueuedEvent{kind: effKind, prio: dingTalkKindPriority(effKind), meta: m})
+			}
+			for _, ev := range coalesceDingTalkBurstEvents(queued) {
+				if w.processEventWithAgent(ctx, ev.kind, ev.meta, ev.extraMsgIDs...) {
 					created++
 				}
 			}
@@ -1190,35 +1304,44 @@ func (w *dingTalkWorker) alreadyProcessed(ctx context.Context, cid, msgID string
 }
 
 func (w *dingTalkWorker) openTasksForCID(ctx context.Context, cid, convName string) []domain.Task {
+	open, _ := w.tasksForCID(ctx, cid, convName)
+	return open
+}
+
+func (w *dingTalkWorker) tasksForCID(ctx context.Context, cid, convName string) (open []domain.Task, recentClosed []domain.Task) {
 	tasks, err := w.sched.store.ListTasksLight(ctx)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	normConv := normalizeDingTalkChannelName(convName)
-	var out []domain.Task
+	recentCutoff := time.Now().Add(-6 * time.Hour)
 	for _, t := range tasks {
 		if t.Source != domain.SourceDingTalkDida {
 			continue
 		}
-		if t.Status == domain.StatusDone || t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
+		tCID := extractDingTalkCIDFromTask(t)
+		matched := false
+		if cid != "" && tCID != "" {
+			matched = tCID == cid
+		} else if normConv != "" && normalizeDingTalkChannelName(t.SourceChannel) == normConv {
+			matched = true
+		}
+		if !matched {
 			continue
 		}
-		tCID := extractDingTalkCIDFromTask(t)
-		if cid != "" && tCID != "" {
-			if tCID == cid {
-				out = append(out, t)
+		if t.Status == domain.StatusDone || t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
+			refTime := t.UpdatedAt
+			if t.CompletedAt != nil && !t.CompletedAt.IsZero() {
+				refTime = *t.CompletedAt
+			}
+			if !refTime.IsZero() && refTime.After(recentCutoff) && len(recentClosed) < 5 {
+				recentClosed = append(recentClosed, t)
 			}
 			continue
 		}
-		if cid != "" && tCID == cid {
-			out = append(out, t)
-			continue
-		}
-		if normConv != "" && normalizeDingTalkChannelName(t.SourceChannel) == normConv {
-			out = append(out, t)
-		}
+		open = append(open, t)
 	}
-	return out
+	return open, recentClosed
 }
 
 func resolveValidTargetTask(rawID string, existing []domain.Task) (string, bool) {
@@ -1273,12 +1396,15 @@ func buildPendingMediaStubs(items []dingTalkMediaDownloadItem) []domain.SourceMe
 	return out
 }
 
-func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string, meta sources.DingTalkEventMeta) bool {
+func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string, meta sources.DingTalkEventMeta, extraMsgIDs ...string) bool {
 	w.triageMu.Lock()
 	defer w.triageMu.Unlock()
 
 	if meta.MsgID != "" && kind != "self-reply" && w.alreadyProcessed(ctx, meta.CID, meta.MsgID) {
 		w.dedupMark(meta.MsgID, kind)
+		for _, mid := range extraMsgIDs {
+			w.dedupMark(mid, kind)
+		}
 		return false
 	}
 
@@ -1288,7 +1414,7 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 	w.sched.mu.Unlock()
 
 	ctxMsgs := sources.FetchDingTalkContextMessages(ctx, cfg, meta.CID, meta.ConvName, 12)
-	existing := w.openTasksForCID(ctx, meta.CID, meta.ConvName)
+	existing, recentClosed := w.tasksForCID(ctx, meta.CID, meta.ConvName)
 	// Resolve missing conversation name from context messages, CID cache, or existing tasks sharing the same CID
 	if strings.TrimSpace(meta.ConvName) != "" {
 		w.rememberCIDName(meta.CID, meta.ConvName)
@@ -1318,12 +1444,13 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 	}
 
 	dec, engine, _ := sources.TriageDingTalkWithAgent(ctx, cfg, stations, sources.DingTalkTriageInput{
-		EventKind:      kind,
-		Meta:           meta,
-		ContextMsgs:    ctxMsgs,
-		ExistingTasks:  existing,
-		SelfAliases:    cfg.DingTalkSelfAliases,
-		CurrentTimeStr: time.Now().Local().Format("2006-01-02 15:04 (Mon)"),
+		EventKind:         kind,
+		Meta:              meta,
+		ContextMsgs:       ctxMsgs,
+		ExistingTasks:     existing,
+		RecentClosedTasks: recentClosed,
+		SelfAliases:       cfg.DingTalkSelfAliases,
+		CurrentTimeStr:    time.Now().Local().Format("2006-01-02 15:04 (Mon)"),
 	})
 
 	nowStr := time.Now().Local().Format("15:04")
@@ -1340,6 +1467,12 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		if meta.MsgID != "" {
 			w.dedupMark(meta.MsgID, kind)
 			w.persistProcessedMsgID(ctx, meta.MsgID)
+		}
+		for _, mid := range extraMsgIDs {
+			if strings.TrimSpace(mid) != "" {
+				w.dedupMark(mid, kind)
+				w.persistProcessedMsgID(ctx, mid)
+			}
 		}
 	}
 
@@ -1379,9 +1512,12 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			}
 		}
 
-		convType := "group"
-		if kind == "dm" || kind == "direct" || kind == "p2p" || ch == "单聊" {
-			convType = "dm"
+		convType := w.lookupCIDType(meta.CID)
+		if convType == "" {
+			convType = "group"
+			if kind == "dm" || kind == "direct" || kind == "p2p" || ch == "单聊" || strings.EqualFold(ch, sender) {
+				convType = "dm"
+			}
 		}
 		task := domain.Task{
 			ID:               "dt_" + uuid.NewString()[:8],
@@ -1546,8 +1682,8 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			if len(stubs) > 0 {
 				cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, stubs)
 			}
-			// Never clobber an active AI session (running / needs_me / review); surface a gentle banner instead.
-			if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusReview {
+			// Never clobber an active AI session (running / needs_me / paused / review); surface a gentle banner instead.
+			if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused || cur.Status == domain.StatusReview {
 				cur.SourceChanged = true
 				cur.SourceUpdateMsg = "钉钉侧已回复闭环，请核对当前智能体进度后再决定是否验收"
 				return true, nil
@@ -1567,9 +1703,13 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		if uErr != nil || updatedTask == nil {
 			return false
 		}
+		if closedDirectly {
+			_ = w.sched.store.ResolveAllCheckpoints(ctx, updatedTask.ID, "钉钉侧已闭环")
+			w.sched.closeDesktopSessionForTask(ctx, *updatedTask)
+		}
 		commitDone()
 		// Mirror closure / completion comment back to Dida365 so next sync won't revert SourceStatus to "未完成"!
-		if cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !strings.HasPrefix(updatedTask.ExternalID, "dingtalk:") {
+		if cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !sources.IsPureNativeDingTalk(*updatedTask) {
 			taskCopy := *updatedTask
 			noteCopy := note
 			closeNow := closedDirectly

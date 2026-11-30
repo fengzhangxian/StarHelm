@@ -95,9 +95,17 @@ func (s *Syncer) CreateRemoteTask(ctx context.Context, cfg domain.AppSettings, t
 	return task, fmt.Errorf("未找到来源 %s 的同步适配器", targetAdapterID)
 }
 
+// IsPureNativeDingTalk reports whether a DingTalk task was ingested purely via native dws (no Dida365 backing project/task).
+func IsPureNativeDingTalk(task domain.Task) bool {
+	if task.Source != domain.SourceDingTalkDida {
+		return false
+	}
+	return strings.TrimSpace(task.SourceProjectID) == "" || strings.HasPrefix(strings.TrimSpace(task.ExternalID), "dingtalk:")
+}
+
 // UpdateRemoteTask pushes local task edits back to Dida365 or Yunxiao when two-way sync is enabled.
 func (s *Syncer) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
 		return nil
 	}
 	if (task.Source == domain.SourceDida || task.Source == domain.SourceDingTalkDida) && !cfg.DidaTwoWaySync {
@@ -116,7 +124,7 @@ func (s *Syncer) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, t
 
 // FetchTaskMeta retrieves tool-specific comments, workflow statuses, and assignable members for a task.
 func (s *Syncer) FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.TaskRemoteMeta, error) {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
 		return domain.TaskRemoteMeta{
 			TaskID:           task.ID,
 			Source:           task.Source,
@@ -145,6 +153,9 @@ func (s *Syncer) FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task
 
 // AddRemoteComment posts a comment directly to Dida365 or Yunxiao.
 func (s *Syncer) AddRemoteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error) {
+	if IsPureNativeDingTalk(task) {
+		return domain.TaskComment{}, fmt.Errorf("钉钉直收任务仅保存本地评论")
+	}
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
 			if tm, ok := a.(TaskManagerAdapter); ok {
@@ -157,6 +168,9 @@ func (s *Syncer) AddRemoteComment(ctx context.Context, cfg domain.AppSettings, t
 
 // UpdateRemoteComment updates a comment on the remote source when supported.
 func (s *Syncer) UpdateRemoteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID, newContent string) (domain.TaskComment, bool, string, error) {
+	if IsPureNativeDingTalk(task) {
+		return domain.TaskComment{ID: commentID, Content: newContent, Edited: true, IsMine: true}, false, "", nil
+	}
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
 			if cm, ok := a.(CommentMutatorAdapter); ok {
@@ -174,6 +188,9 @@ type CommentFetcherAdapter interface {
 
 // FetchRemoteComments retrieves the latest remote comments for a task (e.g. Yunxiao work item comments).
 func (s *Syncer) FetchRemoteComments(ctx context.Context, cfg domain.AppSettings, task domain.Task) ([]domain.TaskComment, error) {
+	if IsPureNativeDingTalk(task) {
+		return nil, nil
+	}
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
 			if cf, ok := a.(CommentFetcherAdapter); ok {
@@ -230,6 +247,9 @@ func DiffRemoteComments(prev, next []domain.TaskComment) (changed bool, notifyAu
 
 // DeleteRemoteComment deletes a comment on the remote source when supported.
 func (s *Syncer) DeleteRemoteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID string) (bool, string, error) {
+	if IsPureNativeDingTalk(task) {
+		return false, "", nil
+	}
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
 			if cm, ok := a.(CommentMutatorAdapter); ok {
@@ -252,6 +272,9 @@ func (s *Syncer) FetchYunxiaoStatuses(ctx context.Context, cfg domain.AppSetting
 
 // CloseRemoteTask closes/completes/transitions a task directly on Dida365 or Yunxiao with an optional closing note and target status.
 func (s *Syncer) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
+		return targetStatusID, targetStatusName, nil
+	}
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
 			if tm, ok := a.(TaskManagerAdapter); ok {
@@ -282,6 +305,9 @@ func (s *Syncer) Writeback(ctx context.Context, cfg domain.AppSettings, task dom
 
 // WritebackWithStatus invokes the matching source adapter with idempotency protection and an optional target workflow status.
 func (s *Syncer) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (resolvedID, resolvedName, manualHint string, err error) {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
+		return targetStatusID, targetStatusName, "", nil
+	}
 	if task.WritebackKey == "" {
 		task.WritebackKey = fmt.Sprintf("%s:%s:%s", task.Source, task.ExternalID, task.ID)
 	}
@@ -429,6 +455,8 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 
 	// Use atomic SQLite transaction so sync never clobbers Status/SessionID/Summary/Files written by a running agent!
 	updated, err := s.store.UpdateTask(ctx, existing.ID, func(cur *domain.Task) (bool, error) {
+		prevSrcStatus := strings.TrimSpace(cur.SourceStatus)
+		prevSrcStatusID := strings.TrimSpace(cur.SourceStatusID)
 		changed := cur.Title != inc.Title ||
 			cur.DueAt != inc.DueAt ||
 			(inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress) ||
@@ -503,12 +531,12 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			cur.CompletedAt = &prev
 		}
 
-		// Restore previously archived tasks if they match the user's widened source filter again (e.g., today -> 7d/all)
+		// Restore auto-archived tasks (never user-manually-archived tasks!) if they match the user's widened source filter again
 		incStatus := inc.Status
 		if incStatus == "" {
 			incStatus = domain.StatusInbox
 		}
-		if cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && incStatus == domain.StatusInbox {
+		if cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && !cur.ManuallyArchived && incStatus == domain.StatusInbox {
 			cur.Status = domain.StatusInbox
 			cur.CompletedAt = nil
 			cur.SourceChanged = false
@@ -523,6 +551,21 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 					c := now
 					cur.CompletedAt = &c
 				}
+			}
+		} else if (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusFailed) && incStatus == domain.StatusInbox {
+			// Remote source reopened a previously completed/closed task (including status-only reopens without title/desc edits).
+			prevWasClosed := prevSrcStatus == "closed_at_source" ||
+				strings.Contains(prevSrcStatus, "完成") || strings.Contains(prevSrcStatus, "修复") ||
+				strings.Contains(prevSrcStatus, "关闭") || strings.Contains(prevSrcStatus, "取消") ||
+				strings.Contains(prevSrcStatus, "放弃") || prevSrcStatusID == "completed" || prevSrcStatusID == "done" || prevSrcStatusID == "29"
+			statusReopened := prevWasClosed && (strings.TrimSpace(inc.SourceStatus) != prevSrcStatus || (inc.SourceStatusID != "" && inc.SourceStatusID != prevSrcStatusID))
+			if (changed || statusReopened) && !cur.SourceChanged {
+				reopenLbl := strings.TrimSpace(inc.SourceStatus)
+				if reopenLbl == "" {
+					reopenLbl = "待处理"
+				}
+				cur.SourceChanged = true
+				cur.SourceUpdateMsg = fmt.Sprintf("远端已重新打开（%s），可退回待派发重新处理", reopenLbl)
 			}
 		}
 

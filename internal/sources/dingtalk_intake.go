@@ -37,7 +37,7 @@ func allowBackgroundCLICall() bool {
 			kept = append(kept, ts)
 		}
 	}
-	if len(kept) >= 6 {
+	if len(kept) >= 12 {
 		bgCLICallTimes = kept
 		return false
 	}
@@ -126,12 +126,13 @@ type DingTalkEventMeta struct {
 // DingTalkTriageInput is passed to a StarHelm local AI agent to decide whether a DingTalk event
 // should create a new todo, update progress, mark complete, or be skipped.
 type DingTalkTriageInput struct {
-	EventKind      string
-	Meta           DingTalkEventMeta
-	ContextMsgs    []DingTalkEventMeta
-	ExistingTasks  []domain.Task
-	SelfAliases    []string
-	CurrentTimeStr string
+	EventKind         string
+	Meta              DingTalkEventMeta
+	ContextMsgs       []DingTalkEventMeta
+	ExistingTasks     []domain.Task
+	RecentClosedTasks []domain.Task
+	SelfAliases       []string
+	CurrentTimeStr    string
 }
 
 // DingTalkTriageDecision is the structured JSON verdict produced by the StarHelm AI agent.
@@ -163,6 +164,15 @@ var (
 		"在吗": true, "在不": true, "在吗？": true, "在不？": true, "方便吗": true,
 		"有空吗": true, "打扰一下": true, "你好": true, "您好": true, "hi": true, "hello": true,
 	}
+	dtDMAckMsgs = map[string]bool{
+		"ok": true, "okay": true, "好": true, "好的": true, "好哒": true, "好滴": true, "好嘞": true,
+		"收到": true, "嗯": true, "嗯嗯": true, "哦": true, "哦哦": true, "哈哈": true, "哈哈哈": true,
+		"谢谢": true, "感谢": true, "辛苦": true, "辛苦了": true, "没事": true, "没关系": true, "不客气": true,
+		"知道": true, "知道了": true, "我知道": true, "我知道了": true, "了解": true, "明白": true, "明白了": true,
+		"行": true, "行吧": true, "可以": true, "没问题": true, "不用了": true, "算了": true,
+		"我先看看": true, "我看看": true, "我看下": true, "先看看": true, "我再看看": true, "稍等": true, "等下": true,
+		"对": true, "对呀": true, "对的": true, "是的": true, "确实": true, "赞": true, "666": true, "+1": true, "1": true,
+	}
 	dtSelfReplyKeywords = []string{
 		"好了", "搞定", "处理", "改好", "加好", "替换", "提测", "上线", "发了", "已发",
 		"是的", "可以", "需要", "不需要", "不用", "确认", "收到", "结论", "方案", "分支",
@@ -175,6 +185,59 @@ var (
 	dtHTTPURLRe        = regexp.MustCompile(`https?://[^\s\)\]>\"']+`)
 	dtLinkWrapRe       = regexp.MustCompile(`dingtalk://[^\s\)\]>\"']+`)
 )
+
+// IsTrivialDMMessage reports whether a DM message is purely a casual acknowledgement, greeting, or short filler
+// (e.g. "ok", "好的哈", "我先看看", "收到~") that should never trigger creating a standalone todo.
+func IsTrivialDMMessage(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(stripMediaTokensForTitle(raw)))
+	if s == "" {
+		return true
+	}
+	if dtDMOpeners[s] || dtDMAckMsgs[s] || dtTrivialMsgs[s] {
+		return true
+	}
+	trimmed := strings.TrimRight(s, " ~～!！?？.。,，、哈呀啊哦吧啦嘛咯呢了")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" {
+		return true
+	}
+	return dtDMOpeners[trimmed] || dtDMAckMsgs[trimmed] || dtTrivialMsgs[trimmed]
+}
+
+// isActionableDMFallback checks whether a DM message clearly expresses a concrete request, question, or issue
+// worth creating a task for when the AI triage engine is offline or rate-limited.
+func isActionableDMFallback(clean string, isFileOrMedia bool) bool {
+	if isFileOrMedia {
+		return true
+	}
+	s := strings.TrimSpace(clean)
+	if s == "" || IsTrivialDMMessage(s) {
+		return false
+	}
+	low := strings.ToLower(s)
+	// Peer explicitly saying they will handle/check it themselves or making casual remarks without asking us
+	if !strings.ContainsAny(s, "?？") && !strings.Contains(s, "麻烦") && !strings.Contains(s, "帮我") && !strings.Contains(s, "请你") {
+		for _, selfPhrase := range []string{"我知道", "没事", "我先看", "我再看", "我看看", "我自己看", "对呀", "确实", "不用了", "算了"} {
+			if strings.HasPrefix(s, selfPhrase) {
+				return false
+			}
+		}
+	}
+	if strings.ContainsAny(s, "?？") || dtHTTPURLRe.MatchString(s) {
+		return true
+	}
+	for _, kw := range []string{
+		"麻烦", "帮我", "帮看", "帮忙", "请看", "看下", "看一下", "查下", "查一下", "核实", "核对", "确认",
+		"排查", "修复", "改下", "改一下", "更新", "升级", "部署", "发布", "提测", "发包", "上线",
+		"报错", "异常", "故障", "失败", "超时", "不生效", "加载不出", "无法", "没有返回", "bug", "500", "504", "422",
+		"什么时候", "啥时候", "多久", "怎么", "咋", "哪个", "哪里", "能否", "能不能", "需要你", "给我", "发我", "提供",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
 
 // stripAtMentionsSafe removes @mentions without ever corrupting DingTalk `(mediaId=@lQLP...)` tokens.
 func stripAtMentionsSafe(s string) string {
@@ -731,7 +794,7 @@ func ShouldAcceptDingTalkEventWithOptions(kind string, meta DingTalkEventMeta, c
 			return "", false
 		}
 		clean := strings.ToLower(strings.TrimSpace(meta.Text))
-		if !meta.IsFileOrMedia && (clean == "" || dtDMOpeners[clean]) {
+		if !meta.IsFileOrMedia && (clean == "" || dtDMOpeners[clean] || (!inActiveTodo && IsTrivialDMMessage(meta.Text))) {
 			return "", false
 		}
 		return "direct", true
@@ -1129,15 +1192,31 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 		}
 	}
 
+	if len(in.RecentClosedTasks) > 0 {
+		b.WriteString("\n【该会话近期已完结待办（仅供防重复参考，不可作为 targetTaskId）】\n")
+		for i, t := range in.RecentClosedTasks {
+			if i >= 5 {
+				break
+			}
+			b.WriteString(fmt.Sprintf("- [已完结] 标题=%s | 提出人=%s\n", t.Title, t.SourceRequester))
+		}
+	}
+
 	b.WriteString(`
 【判定规则】
-1. 建新待办（action="create"）须同时满足：① 明确要求本人做具体动作（排查/修复/确认/评估/部署/提供/跟进等）或发异常/报错/文件/截图并 @我 或私聊我；② 目前没人接手且需要本人处理；③ 上下文中尚未做完/未给最终答复。注意：若触发消息很短（如"ok/看下这个"），必须结合紧邻上文确认真实事项与内容。
-2. 群内 @所有人（触发类型为 at-all 或 isAtAll=true）：仅当消息明确要求全员或研发/本人执行具体行动（如填写表格、确认排期、提交周报、自查/修复问题、配合发版/升级、按截止时间反馈等）且尚未完成时建单（action="create"）；纯行政公告、放假/活动通知、纯进度播报、表扬祝贺等不需要本人动手的 @所有人 一律 skip。
-3. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
-4. 更新进展（action="progress"）：**仅当与已有未完成待办属于同一具体事项**时，才选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把新事项硬塞进同群其他无关待办。
-5. 标记完成（action="complete"）：**仅当与已有未完成待办属于同一具体事项**且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
-6. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
-7. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
+1. 建新待办（action="create"）须同时满足：① 明确要求本人做具体动作（排查/修复/确认/评估/部署/提供/跟进等）或发来需要本人处理的异常/报错/文件/截图；② 目前没人接手且需要本人处理；③ 上下文中尚未做完/未给最终答复。
+2. 私聊（触发类型为 direct）从严防噪与防重复规则：
+   - 私聊里大量消息是日常附和、感叹、背景铺垫或对方自己要做的事（例如“对呀，很慢，也更消耗 token”“我知道哈，没事，先看看接口咋用的，我再看看怎么处理哈”“我先看看”“因为之前在测试环境嘛”“ok/好的/收到/谢谢”）。只要没有明确要求**本人**执行具体动作或回答具体问题，一律 action="skip"，绝不建单！
+   - **禁止由纯确认语反推建单**：像“ok / 好的 / 收到 / 嗯 / 我先看看 / 没事”这类纯回应，绝不可拿上文反推出一条新待办（仅当它明确表示某条已有未完成待办已完结时选 complete，否则一律 skip）。
+   - **同主题强合并**：私聊中对方常把同一件事拆成多句连发，或围绕已有待办继续补充背景/追问细节。只要与【该会话当前未完成待办】属于同一主题或同一业务模块排查，优先选 action="progress" 并入对应待办，严禁拆成多条重复待办！只有明确开启了完全不同的新需求/新故障，才允许 create。
+   - 若话题与【近期已完结待办】一致且仅是收尾致谢/随口讨论，选 skip；只有对方明确提出新的后续动作或重新报障时才建新单。
+3. 本人发言（触发类型为 self-reply）：主要用于给已有未完成待办记录 progress 或 complete。本人顺口解释“我没时间/我要处理某某事/先忙别的”等推脱或闲聊，一律 skip，绝不给自己建新待办；仅当对方刚刚明确提了需求、且本人在回复中明确承诺“我来处理/今天给/我改下”且尚无对应待办时，才可 create。
+4. 群内 @所有人（触发类型为 at-all 或 isAtAll=true）：仅当消息明确要求全员或研发/本人执行具体行动（如填写表格、确认排期、提交周报、自查/修复问题、配合发版/升级、按截止时间反馈等）且尚未完成时建单（action="create"）；纯行政公告、放假/活动通知、纯进度播报、表扬祝贺等不需要本人动手的 @所有人 一律 skip。
+5. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/情绪附和/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
+6. 更新进展（action="progress"）：当与已有未完成待办属于同一具体事项或同一主题跟进时，选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把无关的新事项塞进旧待办。
+7. 标记完成（action="complete"）：当与已有未完成待办属于同一具体事项且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
+8. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
+9. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
 
 请严格返回如下 JSON 格式：
 {"action":"create|progress|complete|skip","reason":"一句话说明判定理由","targetTaskId":"","title":"≤30字动词开头标题","category":"问题排查","priority":3,"due":"YYYY-MM-DD HH:MM 或留空","todoSummary":"一句话写清要做和期望结果（≤60字）","acceptance":"怎么算做完（≤40字，可留空）","progressNote":"【进展】或【完成】说明"}
@@ -1200,14 +1279,11 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		}
 		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(cCtx, claudePath, "-p", "--output-format", "text", "--tools", "")
-		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.Output()
-		if err != nil || strings.TrimSpace(string(out)) == "" {
+		out, err := runClaudeHeadlessPrompt(cCtx, claudePath, prompt)
+		if err != nil || strings.TrimSpace(out) == "" {
 			return "", "", fmt.Errorf("Claude Code 调用失败: %w", err)
 		}
-		return string(out), "Claude Code", nil
+		return out, "Claude Code", nil
 	}
 	runCodex := func() (string, string, error) {
 		if codexPath == "" {
@@ -1253,25 +1329,89 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		return out, "API (" + model + ")", nil
 	}
 
-	switch pref {
-	case "claude":
-		return runClaude()
-	case "codex":
-		return runCodex()
-	case "agy":
-		return runAgy()
-	case "api":
-		return runAPI()
+	type namedEngine struct {
+		key string
+		fn  func() (string, string, error)
+	}
+	order := []namedEngine{
+		{key: "api", fn: runAPI},
+		{key: "claude", fn: runClaude},
+		{key: "codex", fn: runCodex},
+		{key: "agy", fn: runAgy},
+	}
+	if pref != "" {
+		// Try the user's preferred triage engine first, then gracefully fall back to remaining ready AI engines
+		// so a single engine error (e.g. proxy model mismatch) never silently degrades all triage to rule fallback.
+		reordered := make([]namedEngine, 0, len(order))
+		for _, item := range order {
+			if item.key == pref {
+				reordered = append(reordered, item)
+			}
+		}
+		for _, item := range order {
+			if item.key != pref {
+				reordered = append(reordered, item)
+			}
+		}
+		order = reordered
 	}
 
-	// Auto order: prefer user's explicit API key for automated background triage first (zero subscription CLI load),
-	// then fall back to official local CLIs (Claude Code -> Codex CLI -> Antigravity) with rate-limit protection.
-	for _, fn := range []func() (string, string, error){runAPI, runClaude, runCodex, runAgy} {
-		if out, eng, err := fn(); err == nil && strings.TrimSpace(out) != "" {
+	var firstErr error
+	for _, item := range order {
+		out, eng, err := item.fn()
+		if err == nil && strings.TrimSpace(out) != "" {
 			return out, eng, nil
 		}
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return "", "", firstErr
 	}
 	return "", "", errors.New("本机暂无可用的智能体工位")
+}
+
+// runClaudeHeadlessPrompt executes a single-turn headless `claude -p` call with all user hooks and MCP servers
+// disabled so background DingTalk triage / reply polish never boots bash/PowerShell/MCP subprocess trees or flashes windows.
+func runClaudeHeadlessPrompt(ctx context.Context, claudePath, prompt string) (string, error) {
+	args := []string{
+		"-p",
+		"--output-format", "text",
+		"--strict-mcp-config",
+		"--mcp-config", `{"mcpServers":{}}`,
+		"--settings", `{"disableAllHooks":true}`,
+		"--no-session-persistence",
+		"--disable-slash-commands",
+		"--tools", "",
+	}
+	cmd := exec.CommandContext(ctx, claudePath, args...)
+	cmd.Stdin = strings.NewReader(prompt)
+	sysutil.ConfigureCmdLifecycle(cmd)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	out, err := cmd.Output()
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		return string(out), nil
+	}
+	// Backward compatibility: older Claude Code CLIs may reject newer isolation flags.
+	errLow := strings.ToLower(stderrBuf.String())
+	if err != nil && (strings.Contains(errLow, "unknown option") || strings.Contains(errLow, "unrecognized")) && !strings.Contains(errLow, "unrecognized_model") {
+		legacy := exec.CommandContext(ctx, claudePath, "-p", "--output-format", "text", "--tools", "")
+		legacy.Stdin = strings.NewReader(prompt)
+		sysutil.ConfigureCmdLifecycle(legacy)
+		out2, err2 := legacy.Output()
+		if err2 == nil && strings.TrimSpace(string(out2)) != "" {
+			return string(out2), nil
+		}
+		if err2 != nil {
+			return "", err2
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 func extractBalancedJSONObject(b []byte) []byte {
@@ -1400,9 +1540,25 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 		}
 		return DingTalkTriageDecision{Action: "skip", Reason: "群消息且智能体离线，保守跳过"}
 	}
-	// Direct trivial acknowledgement with no actionable context -> skip instead of creating garbage "处理：ok"
-	if in.EventKind == "direct" && isTrivialAck {
-		return DingTalkTriageDecision{Action: "skip", Reason: "私聊简短确认语，无需建单"}
+	// Direct message offline fallback: strictly filter chitchat/acknowledgements and avoid creating duplicate cards!
+	if in.EventKind == "direct" {
+		if isTrivialAck || IsTrivialDMMessage(clean) {
+			return DingTalkTriageDecision{Action: "skip", Reason: "私聊简短确认或闲聊，无需建单"}
+		}
+		if len(in.ExistingTasks) > 0 {
+			if len(in.ExistingTasks) == 1 && isActionableDMFallback(clean, in.Meta.IsFileOrMedia) {
+				return DingTalkTriageDecision{
+					Action:       "progress",
+					TargetTaskID: in.ExistingTasks[0].ID,
+					Reason:       "私聊已有活跃待办且智能体离线，保守归并进展避免重复建单",
+					ProgressNote: fmt.Sprintf("【进展】%s：%s", fallbackStr(in.Meta.Sender, "对方"), truncate(clean, 100)),
+				}
+			}
+			return DingTalkTriageDecision{Action: "skip", Reason: "私聊已有未完成待办且智能体离线，保守跳过避免重复建单"}
+		}
+		if !isActionableDMFallback(clean, in.Meta.IsFileOrMedia) {
+			return DingTalkTriageDecision{Action: "skip", Reason: "私聊消息偏讨论/自述且无明确待办动作，智能体离线保守跳过"}
+		}
 	}
 	if clean == "" {
 		clean = "查看钉钉附件或图片消息"

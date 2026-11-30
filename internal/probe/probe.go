@@ -24,7 +24,9 @@ import (
 
 // Prober performs non-blocking auto-detection of local agent CLIs, MCP endpoints, T3 Code DingTalk jobs, and git repos (§4.1).
 type Prober struct {
-	httpClient *http.Client
+	httpClient   *http.Client
+	agyModelsMu  sync.Mutex
+	agyModels    []string
 }
 
 func New() *Prober {
@@ -35,8 +37,29 @@ func New() *Prober {
 
 var semverRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 
+var defaultAgyModels = []string{
+	"gemini-4-neon-high",
+	"gemini-4-neon-xhigh",
+	"gemini-4-neon-medium",
+	"gemini-4-neon-low",
+	"gemini-4-carbon-high",
+	"gemini-4-carbon-medium",
+	"claude-opus-5-5-high",
+	"claude-sonnet-4-6-high",
+}
+
 // ProbeStations detects all 4 agent engines concurrently while strictly honoring manual overrides (§4.1 / J1-J2).
 func (p *Prober) ProbeStations(ctx context.Context, overrides map[domain.StationID]domain.StationOverride) []domain.StationProbe {
+	return p.probeStationsOpts(ctx, overrides, false)
+}
+
+// ProbeStationsFast detects all 4 agent engines without running slow/noisy subcommands (like `agy models`,
+// which boots every configured local MCP server & PowerShell/cmd hook on startup).
+func (p *Prober) ProbeStationsFast(ctx context.Context, overrides map[domain.StationID]domain.StationOverride) []domain.StationProbe {
+	return p.probeStationsOpts(ctx, overrides, true)
+}
+
+func (p *Prober) probeStationsOpts(ctx context.Context, overrides map[domain.StationID]domain.StationOverride, fast bool) []domain.StationProbe {
 	ids := []domain.StationID{
 		domain.StationClaude,
 		domain.StationOrca,
@@ -56,14 +79,14 @@ func (p *Prober) ProbeStations(ctx context.Context, overrides map[domain.Station
 					ov = &cp
 				}
 			}
-			results[idx] = p.probeOneStation(ctx, sid, ov)
+			results[idx] = p.probeOneStation(ctx, sid, ov, fast)
 		}(i, id)
 	}
 	wg.Wait()
 	return results
 }
 
-func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *domain.StationOverride) domain.StationProbe {
+func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *domain.StationOverride, fast bool) domain.StationProbe {
 	now := time.Now().UTC()
 	base := domain.StationProbe{ID: id, CheckedAt: now}
 	switch id {
@@ -76,14 +99,16 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsHardDeny = true
 		base.AvailableModels = []string{"sonnet", "opus", "haiku", "fable"}
 		base.CapabilityNote = "支持 stream-json 流式输出、--resume 会话续接、模型/推理强度动态切换与跳过审批模式"
-		claudeCandidates := []string{"claude.exe", "claude"}
+		// Prefer direct native claude.exe binaries BEFORE generic "claude" / "claude.cmd"
+		// so Windows never resolves the npm claude.cmd batch shim (which spawns cmd.exe on startup & triage).
+		claudeCandidates := []string{"claude.exe"}
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			claudeCandidates = append(claudeCandidates, filepath.Join(home, ".local", "bin", "claude.exe"))
 		}
 		if appData := os.Getenv("APPDATA"); appData != "" {
 			claudeCandidates = append(claudeCandidates, filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
 		}
-		claudeCandidates = append(claudeCandidates, "claude.cmd")
+		claudeCandidates = append(claudeCandidates, "claude", "claude.cmd")
 		return p.probeCLI(ctx, base, ov, claudeCandidates, []string{"--version"}, "npm i -g @anthropic-ai/claude-code")
 
 	case domain.StationOrca:
@@ -148,20 +173,39 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		}
 		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装 Antigravity CLI 并确认 agy.exe 可执行")
 		if res.Ready {
-			mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
-			if mOut, mErr := runHiddenCmd(mCtx, res.EffectivePath, "models"); mErr == nil {
-				for _, ln := range strings.Split(mOut, "\n") {
-					ln = strings.TrimSpace(ln)
-					if ln == "" || strings.HasPrefix(ln, "Fetching") {
-						continue
+			p.agyModelsMu.Lock()
+			cached := append([]string(nil), p.agyModels...)
+			p.agyModelsMu.Unlock()
+			if len(cached) > 0 {
+				res.AvailableModels = cached
+			} else {
+				res.AvailableModels = append([]string(nil), defaultAgyModels...)
+			}
+			// `agy models` boots all local MCP servers (pwsh/powershell/cmd hooks, 7-10s),
+			// so skip it during fast cold startup and only live-refresh on explicit probe calls.
+			if !fast {
+				mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
+				if mOut, mErr := runHiddenCmd(mCtx, res.EffectivePath, "models"); mErr == nil {
+					var discovered []string
+					for _, ln := range strings.Split(mOut, "\n") {
+						ln = strings.TrimSpace(ln)
+						if ln == "" || strings.HasPrefix(ln, "Fetching") {
+							continue
+						}
+						fields := strings.Fields(ln)
+						if len(fields) >= 1 && !strings.HasPrefix(fields[0], "-") {
+							discovered = append(discovered, fields[0])
+						}
 					}
-					fields := strings.Fields(ln)
-					if len(fields) >= 1 && !strings.HasPrefix(fields[0], "-") {
-						res.AvailableModels = append(res.AvailableModels, fields[0])
+					if len(discovered) > 0 {
+						res.AvailableModels = discovered
+						p.agyModelsMu.Lock()
+						p.agyModels = append([]string(nil), discovered...)
+						p.agyModelsMu.Unlock()
 					}
 				}
+				mCancel()
 			}
-			mCancel()
 		}
 		return res
 
@@ -310,9 +354,11 @@ func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *
 	if noManualOverride {
 		serverBin := ""
 		if exePath != "" {
-			candBin := filepath.Join(filepath.Dir(exePath), "resources", "server.asar", "apps", "server", "dist", "bin.mjs")
-			if info, sErr := os.Stat(candBin); sErr == nil && !info.IsDir() {
-				serverBin = candBin
+			asarPath := filepath.Join(filepath.Dir(exePath), "resources", "server.asar")
+			// On Windows/macOS Electron packages server.asar as a single archive file (not an OS directory),
+			// so stat server.asar itself before passing the virtual inner path to ELECTRON_RUN_AS_NODE=1.
+			if info, sErr := os.Stat(asarPath); sErr == nil && !info.IsDir() {
+				serverBin = filepath.Join(asarPath, "apps", "server", "dist", "bin.mjs")
 			}
 		}
 		if (exePath != "" && serverBin != "") || cliPath != "" {

@@ -256,9 +256,10 @@ type Task struct {
 	SourceMedia     []SourceMedia   `json:"sourceMedia,omitempty"`
 	LatestProgress  string          `json:"latestProgress,omitempty"`
 
-	Status          TaskStatus      `json:"st"`
-	Pinned          bool            `json:"pinned,omitempty"`
-	QueueOrder      int             `json:"queueOrder"`
+	Status           TaskStatus      `json:"st"`
+	Pinned           bool            `json:"pinned,omitempty"`
+	ManuallyArchived bool            `json:"manuallyArchived,omitempty"`
+	QueueOrder       int             `json:"queueOrder"`
 	StationID       StationID       `json:"bay,omitempty"`
 	StationName     string          `json:"bayName,omitempty"`
 	ActiveRunID     string          `json:"activeRunId,omitempty"`

@@ -944,6 +944,15 @@ SELECT id, task_id, run_id, ts, kind, title, diff, raw, created_at FROM (
 	return out, rows.Err()
 }
 
+// ClearTaskSteps deletes persisted execution trace steps for a task so a reset-to-inbox task starts fresh.
+func (s *Store) ClearTaskSteps(ctx context.Context, taskID string) error {
+	if taskID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM task_steps WHERE task_id = ?`, taskID)
+	return err
+}
+
 // SaveCheckpoint inserts or updates a human-in-the-loop checkpoint.
 func (s *Store) SaveCheckpoint(ctx context.Context, cp domain.Checkpoint) error {
 	if cp.CreatedAt.IsZero() {
@@ -1069,6 +1078,15 @@ func (s *Store) RecordWritebackSuccess(ctx context.Context, key, taskID string, 
 INSERT OR IGNORE INTO writeback_ledger(idempotency_key, task_id, source, external_id, content, created_at)
 VALUES(?, ?, ?, ?, ?, ?)
 `, key, taskID, string(src), extID, content, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// DeleteWritebackKeysForTask clears recorded writeback idempotency keys for a task (used when resetting to inbox or reopening).
+func (s *Store) DeleteWritebackKeysForTask(ctx context.Context, taskID string) error {
+	if taskID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM writeback_ledger WHERE task_id = ?`, taskID)
 	return err
 }
 
