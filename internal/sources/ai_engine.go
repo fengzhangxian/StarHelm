@@ -1,0 +1,300 @@
+package sources
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"starhelm/internal/agents"
+	"starhelm/internal/domain"
+	"starhelm/internal/sysutil"
+)
+
+func isLocalEndpointURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
+}
+
+// HelperAIOptions configures a lightweight single-turn AI helper call (DingTalk triage, reply polish, etc.).
+type HelperAIOptions struct {
+	PreferredEngine  string
+	SystemPrompt     string
+	UserPrompt       string
+	Temperature      float64
+	Timeout          time.Duration
+	BackgroundBudget bool // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
+}
+
+// RunUnifiedHelperAI dispatches a lightweight AI helper prompt to ANY configured StarHelm station:
+// Custom Agents (OpenAI/Anthropic HTTP), legacy custom API, Claude Code, Codex, Cursor, DeepSeek Harness, or Antigravity.
+// Honors the user's preferred station first and gracefully falls back to other ready stations on error/timeout.
+func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, opts HelperAIOptions) (string, string, error) {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 50 * time.Second
+	}
+
+	cliBudgetChecked := false
+	cliBudgetAllowed := true
+	checkCLIBudget := func() bool {
+		if !opts.BackgroundBudget {
+			return true
+		}
+		if !cliBudgetChecked {
+			cliBudgetChecked = true
+			cliBudgetAllowed = allowBackgroundCLICall()
+		}
+		return cliBudgetAllowed
+	}
+
+	probeByID := make(map[domain.StationID]domain.StationProbe, len(stations))
+	for _, st := range stations {
+		probeByID[st.ID] = st
+	}
+
+	type aiCandidate struct {
+		key  string
+		name string
+		run  func(context.Context) (string, error)
+	}
+
+	var candidates []aiCandidate
+
+	// 1. Legacy custom polish API (backward compatible with existing PolishBaseURL / PolishAPIKey settings)
+	if strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != "" {
+		candidates = append(candidates, aiCandidate{
+			key:  "api",
+			name: "自定义 API (" + firstNonEmptyStr(strings.TrimSpace(cfg.PolishModel), "gpt-4o-mini") + ")",
+			run: func(cCtx context.Context) (string, error) {
+				out, _, err := callOpenAICompatChat(cCtx, cfg, opts.SystemPrompt, opts.UserPrompt, opts.Temperature)
+				return out, err
+			},
+		})
+	}
+
+	// 2. Enabled Custom Agent stations (direct HTTP OpenAI/Anthropic calls — fastest, no CLI boot overhead!)
+	for _, ca := range cfg.CustomAgents {
+		if !ca.Enabled || strings.TrimSpace(ca.BaseURL) == "" || strings.TrimSpace(ca.Model) == "" {
+			continue
+		}
+		if strings.TrimSpace(ca.APIKey) == "" && !isLocalEndpointURL(ca.BaseURL) {
+			continue
+		}
+		caCopy := ca
+		stID := string(domain.StationIDForCustomAgent(caCopy.ID))
+		label := strings.TrimSpace(caCopy.Name)
+		if label == "" {
+			label = caCopy.Model
+		}
+		candidates = append(candidates, aiCandidate{
+			key:  stID,
+			name: label + " (" + caCopy.Model + ")",
+			run: func(cCtx context.Context) (string, error) {
+				return agents.RunCustomAgentSingleTurn(cCtx, caCopy, opts.SystemPrompt, opts.UserPrompt, opts.Temperature)
+			},
+		})
+	}
+
+	// Combined prompt for CLI engines that take a single prompt payload
+	combinedPrompt := opts.UserPrompt
+	if sp := strings.TrimSpace(opts.SystemPrompt); sp != "" && !strings.Contains(opts.UserPrompt, sp) {
+		combinedPrompt = sp + "\n\n" + opts.UserPrompt
+	}
+
+	// 3. Built-in CLI stations (Claude Code, Codex, Cursor, DeepSeek Harness, Antigravity)
+	if st, ok := probeByID[domain.StationClaude]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+		path := st.EffectivePath
+		candidates = append(candidates, aiCandidate{
+			key:  string(domain.StationClaude),
+			name: "Claude Code",
+			run: func(cCtx context.Context) (string, error) {
+				if !checkCLIBudget() {
+					return "", errors.New("后台自动调用频控已触发")
+				}
+				return runClaudeHeadlessPrompt(cCtx, path, combinedPrompt)
+			},
+		})
+	}
+
+	codexPath := ""
+	if st, ok := probeByID[domain.StationCodex]; ok {
+		if st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+			codexPath = st.EffectivePath
+		}
+	} else if p, err := exec.LookPath("codex"); err == nil && p != "" {
+		codexPath = p
+	}
+	if codexPath != "" {
+		path := codexPath
+		candidates = append(candidates, aiCandidate{
+			key:  string(domain.StationCodex),
+			name: "Codex",
+			run: func(cCtx context.Context) (string, error) {
+				if !checkCLIBudget() {
+					return "", errors.New("后台自动调用频控已触发")
+				}
+				return runCodexHeadlessPrompt(cCtx, path, combinedPrompt)
+			},
+		})
+	}
+
+	if st, ok := probeByID[domain.StationCursor]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+		path := st.EffectivePath
+		candidates = append(candidates, aiCandidate{
+			key:  string(domain.StationCursor),
+			name: "Cursor",
+			run: func(cCtx context.Context) (string, error) {
+				if !checkCLIBudget() {
+					return "", errors.New("后台自动调用频控已触发")
+				}
+				return runCursorHeadlessPrompt(cCtx, path, combinedPrompt)
+			},
+		})
+	}
+
+	if st, ok := probeByID[domain.StationDeepSeekHarness]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+		path := st.EffectivePath
+		ov := cfg.StationOverrides[domain.StationDeepSeekHarness]
+		candidates = append(candidates, aiCandidate{
+			key:  string(domain.StationDeepSeekHarness),
+			name: "DeepSeek Harness",
+			run: func(cCtx context.Context) (string, error) {
+				if !checkCLIBudget() {
+					return "", errors.New("后台自动调用频控已触发")
+				}
+				return runDeepSeekHarnessPrompt(cCtx, path, ov, combinedPrompt)
+			},
+		})
+	}
+
+	if st, ok := probeByID[domain.StationAgy]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+		path := st.EffectivePath
+		candidates = append(candidates, aiCandidate{
+			key:  string(domain.StationAgy),
+			name: "Antigravity",
+			run: func(cCtx context.Context) (string, error) {
+				if !checkCLIBudget() {
+					return "", errors.New("后台自动调用频控已触发")
+				}
+				return runOfficialAgyPrompt(cCtx, path, combinedPrompt)
+			},
+		})
+	}
+
+	// Reorder so preferred engine is tried first, keeping others as resilient fallback
+	pref := strings.TrimSpace(opts.PreferredEngine)
+	if pref != "" {
+		ordered := make([]aiCandidate, 0, len(candidates))
+		for _, c := range candidates {
+			if strings.EqualFold(c.key, pref) {
+				ordered = append(ordered, c)
+			}
+		}
+		for _, c := range candidates {
+			if !strings.EqualFold(c.key, pref) {
+				ordered = append(ordered, c)
+			}
+		}
+		candidates = ordered
+	}
+
+	if len(candidates) == 0 {
+		return "", "", errors.New("本机暂无可用的 AI 智能体或自定义模型")
+	}
+
+	var errs []string
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		cCtx, cancel := context.WithTimeout(ctx, timeout)
+		out, err := cand.run(cCtx)
+		timedOut := cCtx.Err() == context.DeadlineExceeded
+		cancel()
+		if err == nil && strings.TrimSpace(out) != "" {
+			return strings.TrimSpace(out), cand.name, nil
+		}
+		if timedOut {
+			errs = append(errs, fmt.Sprintf("%s 超时(>%ds)", cand.name, int(timeout.Seconds())))
+		} else if err != nil {
+			detail := strings.TrimSpace(err.Error())
+			if runes := []rune(detail); len(runes) > 90 {
+				detail = string(runes[:90]) + "…"
+			}
+			errs = append(errs, fmt.Sprintf("%s 失败(%s)", cand.name, detail))
+		}
+	}
+	if len(errs) > 0 {
+		return "", "", errors.New(strings.Join(errs, "，"))
+	}
+	return "", "", errors.New("所有候选 AI 引擎均未返回有效内容")
+}
+
+func runCodexHeadlessPrompt(ctx context.Context, codexPath, prompt string) (string, error) {
+	// --ephemeral ensures helper calls never pollute the user's ~/.codex/sessions/ desktop history
+	cmd := exec.CommandContext(ctx, codexPath, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-")
+	cmd.Stdin = strings.NewReader(prompt)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	sysutil.ConfigureCmdLifecycle(cmd)
+	out, err := cmd.Output()
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		return strings.TrimSpace(string(out)), nil
+	}
+	// Fallback ONLY when an older Codex CLI rejects --ephemeral, keeping -s read-only intact
+	errLow := strings.ToLower(stderrBuf.String())
+	if err != nil && ctx.Err() == nil && (strings.Contains(errLow, "ephemeral") || strings.Contains(errLow, "unexpected argument") || strings.Contains(errLow, "unknown option")) {
+		cmd2 := exec.CommandContext(ctx, codexPath, "exec", "--skip-git-repo-check", "-s", "read-only", "-")
+		cmd2.Stdin = strings.NewReader(prompt)
+		sysutil.ConfigureCmdLifecycle(cmd2)
+		out2, err2 := cmd2.Output()
+		if err2 == nil && strings.TrimSpace(string(out2)) != "" {
+			return strings.TrimSpace(string(out2)), nil
+		}
+		if err2 != nil {
+			return "", err2
+		}
+	}
+	return strings.TrimSpace(string(out)), err
+}
+
+func runCursorHeadlessPrompt(ctx context.Context, cursorPath, prompt string) (string, error) {
+	cmd := agents.BuildCursorCommand(ctx, cursorPath, "-p", "--output-format", "text", "--mode", "ask")
+	cmd.Stdin = strings.NewReader(prompt)
+	sysutil.ConfigureCmdLifecycle(cmd)
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func runDeepSeekHarnessPrompt(ctx context.Context, dshPath string, ov domain.StationOverride, prompt string) (string, error) {
+	args := []string{"--profile", "headless"}
+	if m := strings.TrimSpace(ov.DefaultModel); m != "" {
+		args = append(args, "--model", m)
+	}
+	cmd := exec.CommandContext(ctx, dshPath, args...)
+	env := os.Environ()
+	if k := strings.TrimSpace(ov.APIKey); k != "" {
+		env = append(env, "DEEPSEEK_API_KEY="+k)
+	}
+	if b := strings.TrimSpace(ov.BaseURL); b != "" {
+		env = append(env, "DEEPSEEK_BASE_URL="+b)
+	}
+	if m := strings.TrimSpace(ov.DefaultModel); m != "" {
+		env = append(env, "DEEPSEEK_MODEL="+m)
+	}
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(prompt)
+	sysutil.ConfigureCmdLifecycle(cmd)
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}

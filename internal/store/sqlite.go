@@ -604,9 +604,9 @@ func (s *Store) FindByExternalID(ctx context.Context, src domain.SourceKind, ext
 	return &t, nil
 }
 
-// ListTasksLight returns all tasks ordered by queue_order / updated_at desc WITHOUT child hydration (1 query).
+// ListTasksLight returns all tasks ordered by queue_order / updated_at desc / id asc WITHOUT child hydration (1 query).
 func (s *Store) ListTasksLight(ctx context.Context) ([]domain.Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM tasks ORDER BY queue_order ASC, updated_at DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM tasks ORDER BY queue_order ASC, updated_at DESC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list tasks: %w", err)
 	}
@@ -913,6 +913,300 @@ ON CONFLICT(id) DO UPDATE SET
 		return err
 	}
 	return tx.Commit()
+}
+
+// AppendSubtasksTx atomically appends pending inbox tasks into an active/queued/paused/review target task,
+// archiving the appended child tasks with ParentBatchID = targetID and updating the target task in one transaction.
+func (s *Store) AppendSubtasksTx(
+	ctx context.Context,
+	targetID string,
+	addIDs []string,
+	mutate func(target *domain.Task, added []domain.Task, existingSubs []domain.Task, now time.Time) error,
+) (*domain.Task, []domain.Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC()
+
+	readOne := func(id string) (*domain.Task, error) {
+		var raw string
+		qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw)
+		if qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, qErr
+		}
+		var t domain.Task
+		if err := json.Unmarshal([]byte(raw), &t); err != nil {
+			return nil, err
+		}
+		return &t, nil
+	}
+	saveOne := func(t domain.Task) error {
+		if t.CreatedAt.IsZero() {
+			t.CreatedAt = now
+		}
+		t.UpdatedAt = now
+		stored := t
+		stored.Steps = nil
+		stored.Attachments = nil
+		stored.ActiveCheckpoint = nil
+		stored.LiveScreen = ""
+		raw, mErr := json.Marshal(stored)
+		if mErr != nil {
+			return mErr
+		}
+		_, eErr := tx.ExecContext(ctx, `
+INSERT INTO tasks(id, source, external_id, payload_json, status, queue_order, writeback_status, created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	source = excluded.source,
+	external_id = excluded.external_id,
+	payload_json = excluded.payload_json,
+	status = excluded.status,
+	queue_order = excluded.queue_order,
+	writeback_status = excluded.writeback_status,
+	updated_at = excluded.updated_at
+`, t.ID, string(t.Source), t.ExternalID, string(raw), string(t.Status), t.QueueOrder, string(t.WritebackStatus), t.CreatedAt.Format(time.RFC3339Nano), t.UpdatedAt.Format(time.RFC3339Nano))
+		return eErr
+	}
+
+	target, err := readOne(targetID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if target == nil {
+		return nil, nil, errors.New("目标任务不存在")
+	}
+	if strings.TrimSpace(target.ParentBatchID) != "" {
+		return nil, nil, errors.New("该任务已归属于其他批处理，请直接操作对应的批处理主卡片")
+	}
+	switch target.Status {
+	case domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview:
+	default:
+		return nil, nil, fmt.Errorf("当前任务状态为「%s」，仅支持向执行中、排队中、卡点、已暂停或待验收任务追加待办", target.Status)
+	}
+
+	existing := map[string]bool{target.ID: true}
+	for _, ref := range target.Subtasks {
+		existing[strings.TrimSpace(ref.TaskID)] = true
+	}
+
+	added := make([]domain.Task, 0, len(addIDs))
+	seenAdd := map[string]bool{}
+	for _, rawID := range addIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seenAdd[id] {
+			continue
+		}
+		seenAdd[id] = true
+		if id == target.ID {
+			return nil, nil, errors.New("不能将任务追加到自身")
+		}
+		if existing[id] {
+			continue
+		}
+		sub, rErr := readOne(id)
+		if rErr != nil {
+			return nil, nil, rErr
+		}
+		if sub == nil {
+			return nil, nil, fmt.Errorf("待追加任务 %s 不存在", id)
+		}
+		if strings.TrimSpace(sub.ParentBatchID) != "" {
+			return nil, nil, fmt.Errorf("任务「%s」已合并到其他批处理中", sub.Title)
+		}
+		if len(sub.Subtasks) > 0 {
+			return nil, nil, fmt.Errorf("任务「%s」已是批处理任务，暂不支持嵌套追加", sub.Title)
+		}
+		if sub.Status != domain.StatusInbox {
+			return nil, nil, fmt.Errorf("任务「%s」当前不是待派发状态，无法追加", sub.Title)
+		}
+		subSnap := *sub
+		sub.ParentBatchID = target.ID
+		sub.Status = domain.StatusArchived
+		sub.QueueOrder = 0
+		sub.Pinned = false
+		if err := saveOne(*sub); err != nil {
+			return nil, nil, err
+		}
+		if err := resolveAllCheckpointsTx(ctx, tx, sub.ID, "appended_into_batch", now); err != nil {
+			return nil, nil, err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, sub.ID)
+		added = append(added, subSnap)
+		existing[id] = true
+	}
+	if len(added) == 0 {
+		return nil, nil, errors.New("没有可追加的待办任务")
+	}
+
+	existingSubs := make([]domain.Task, 0, len(target.Subtasks))
+	for _, ref := range target.Subtasks {
+		if ref.IsHost || strings.TrimSpace(ref.TaskID) == target.ID {
+			continue
+		}
+		if subTask, gErr := readOne(strings.TrimSpace(ref.TaskID)); gErr == nil && subTask != nil {
+			existingSubs = append(existingSubs, *subTask)
+		}
+	}
+
+	if mutate != nil {
+		if err := mutate(target, added, existingSubs, now); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := saveOne(*target); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return target, added, nil
+}
+
+// RemoveSubtaskTx atomically removes one non-host subtask from an active/queued/paused/review batch task,
+// restoring the removed child task cleanly back to StatusInbox and updating the parent task in one transaction.
+func (s *Store) RemoveSubtaskTx(
+	ctx context.Context,
+	targetID string,
+	subID string,
+	mutate func(target *domain.Task, removed domain.BatchSubtask, remainingSubs []domain.Task, now time.Time) error,
+) (*domain.Task, domain.BatchSubtask, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, domain.BatchSubtask{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC()
+
+	readOne := func(id string) (*domain.Task, error) {
+		var raw string
+		qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw)
+		if qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, qErr
+		}
+		var t domain.Task
+		if err := json.Unmarshal([]byte(raw), &t); err != nil {
+			return nil, err
+		}
+		return &t, nil
+	}
+	saveOne := func(t domain.Task) error {
+		if t.CreatedAt.IsZero() {
+			t.CreatedAt = now
+		}
+		t.UpdatedAt = now
+		stored := t
+		stored.Steps = nil
+		stored.Attachments = nil
+		stored.ActiveCheckpoint = nil
+		stored.LiveScreen = ""
+		raw, mErr := json.Marshal(stored)
+		if mErr != nil {
+			return mErr
+		}
+		_, eErr := tx.ExecContext(ctx, `
+INSERT INTO tasks(id, source, external_id, payload_json, status, queue_order, writeback_status, created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	source = excluded.source,
+	external_id = excluded.external_id,
+	payload_json = excluded.payload_json,
+	status = excluded.status,
+	queue_order = excluded.queue_order,
+	writeback_status = excluded.writeback_status,
+	updated_at = excluded.updated_at
+`, t.ID, string(t.Source), t.ExternalID, string(raw), string(t.Status), t.QueueOrder, string(t.WritebackStatus), t.CreatedAt.Format(time.RFC3339Nano), t.UpdatedAt.Format(time.RFC3339Nano))
+		return eErr
+	}
+
+	target, err := readOne(targetID)
+	if err != nil {
+		return nil, domain.BatchSubtask{}, err
+	}
+	if target == nil {
+		return nil, domain.BatchSubtask{}, errors.New("目标任务不存在")
+	}
+	switch target.Status {
+	case domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview:
+	default:
+		return nil, domain.BatchSubtask{}, fmt.Errorf("当前任务状态为「%s」，不支持移出子任务", target.Status)
+	}
+	if len(target.Subtasks) == 0 {
+		return nil, domain.BatchSubtask{}, errors.New("当前任务不是多子项任务，没有可移出的子任务")
+	}
+
+	subID = strings.TrimSpace(subID)
+	foundIdx := -1
+	for i, ref := range target.Subtasks {
+		if strings.TrimSpace(ref.TaskID) == subID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx < 0 {
+		return nil, domain.BatchSubtask{}, errors.New("该子任务不在当前执行清单中")
+	}
+	removed := target.Subtasks[foundIdx]
+	if removed.IsHost || strings.TrimSpace(removed.TaskID) == target.ID {
+		return nil, domain.BatchSubtask{}, errors.New("当前主任务正在承载运行会话，不支持直接移出；如需停止请中止任务")
+	}
+	if len(target.Subtasks) <= 1 {
+		return nil, domain.BatchSubtask{}, errors.New("批处理至少保留 1 个执行子项；如需全部停止请直接中止或撤回任务")
+	}
+
+	// Restore removed child subtask cleanly back to StatusInbox if still bound to this parent.
+	child, rErr := readOne(subID)
+	if rErr != nil {
+		return nil, domain.BatchSubtask{}, rErr
+	}
+	if child != nil && child.ParentBatchID == target.ID {
+		child.Status = domain.StatusInbox
+		child.ParentBatchID = ""
+		child.Phase = ""
+		child.CompletedAt = nil
+		child.QueueOrder = 0
+		child.Pinned = false
+		child.ManuallyArchived = false
+		if err := saveOne(*child); err != nil {
+			return nil, domain.BatchSubtask{}, err
+		}
+	}
+
+	remainingRefs := make([]domain.BatchSubtask, 0, len(target.Subtasks)-1)
+	remainingSubs := make([]domain.Task, 0, len(target.Subtasks)-1)
+	for i, ref := range target.Subtasks {
+		if i == foundIdx {
+			continue
+		}
+		remainingRefs = append(remainingRefs, ref)
+		if !ref.IsHost && strings.TrimSpace(ref.TaskID) != target.ID {
+			if subTask, gErr := readOne(strings.TrimSpace(ref.TaskID)); gErr == nil && subTask != nil {
+				remainingSubs = append(remainingSubs, *subTask)
+			}
+		}
+	}
+	target.Subtasks = remainingRefs
+
+	if mutate != nil {
+		if err := mutate(target, removed, remainingSubs, now); err != nil {
+			return nil, domain.BatchSubtask{}, err
+		}
+	}
+	if err := saveOne(*target); err != nil {
+		return nil, domain.BatchSubtask{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, domain.BatchSubtask{}, err
+	}
+	return target, removed, nil
 }
 
 // ListSteps returns the most recent `limit` steps for a task in chronological order.

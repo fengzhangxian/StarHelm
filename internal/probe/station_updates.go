@@ -75,6 +75,10 @@ func (p *Prober) ApplyCachedUpdates(stations []domain.StationProbe) []domain.Sta
 				s.CanAutoUpdate = true
 			}
 		}
+		// Windows MSIX-bundled Codex Desktop CLI cannot be updated via `npm install -g @openai/codex`.
+		if s.ID == domain.StationCodex && strings.Contains(strings.ToLower(s.EffectivePath), "windowsapps") {
+			s.CanAutoUpdate = false
+		}
 		out[i] = s
 	}
 	return out
@@ -98,6 +102,18 @@ func applyStaticStationCapabilities(s domain.StationProbe, hasNpm bool) domain.S
 		s.DownloadURL = "https://antigravity.google"
 		s.CanAutoInstall = false
 		s.CanAutoUpdate = true
+	case domain.StationCodex:
+		s.DownloadURL = "https://openai.com/codex"
+		s.CanAutoInstall = hasNpm
+		s.CanAutoUpdate = hasNpm
+	case domain.StationCursor:
+		s.DownloadURL = "https://cursor.com/cli"
+		s.CanAutoInstall = false
+		s.CanAutoUpdate = true
+	case domain.StationDeepSeekHarness:
+		s.DownloadURL = "https://github.com/deepseek-ai/deepseek-harness"
+		s.CanAutoInstall = false
+		s.CanAutoUpdate = false
 	}
 	return s
 }
@@ -190,6 +206,40 @@ func fetchStationUpdateMeta(ctx context.Context, id domain.StationID, hasNpm boo
 			CanAutoInstall: false,
 			CanAutoUpdate:  true,
 		}, true
+
+	case domain.StationCodex:
+		meta := stationUpdateMeta{
+			DownloadURL:    "https://openai.com/codex",
+			CanAutoInstall: hasNpm,
+			CanAutoUpdate:  hasNpm,
+		}
+		if ver, err := fetchNPMRegistryLatest(ctx, "@openai/codex"); err == nil && ver != "" {
+			meta.LatestVersion = "v" + strings.TrimPrefix(ver, "v")
+			return meta, true
+		}
+		return meta, false
+
+	case domain.StationCursor:
+		return stationUpdateMeta{
+			DownloadURL:    "https://cursor.com/cli",
+			CanAutoInstall: false,
+			CanAutoUpdate:  true,
+		}, true
+
+	case domain.StationDeepSeekHarness:
+		meta := stationUpdateMeta{
+			DownloadURL:    "https://github.com/deepseek-ai/deepseek-harness",
+			CanAutoInstall: false,
+			CanAutoUpdate:  false,
+		}
+		if rel, err := fetchGitHubLatestRelease(ctx, "deepseek-ai", "deepseek-harness"); err == nil && rel.Tag != "" {
+			meta.LatestVersion = "v" + strings.TrimPrefix(rel.Tag, "v")
+			if rel.HTMLURL != "" {
+				meta.DownloadURL = rel.HTMLURL
+			}
+			return meta, true
+		}
+		return meta, false
 	}
 	return stationUpdateMeta{}, false
 }
@@ -416,6 +466,75 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 		return StationActionResult{
 			Message:       fmt.Sprintf("已下载 %s %s 安装包并启动%s向导，完成后点击「重新检测」即可", label, rel.Tag, verb),
 			InstallerPath: dst,
+		}, nil
+
+	case domain.StationCodex:
+		if isUpdate && strings.Contains(strings.ToLower(st.EffectivePath), "windowsapps") {
+			return StationActionResult{
+				Message: "当前使用 Windows 商店版 Codex 桌面端内置 CLI，请通过 Microsoft Store 或 Codex 桌面端更新（已打开官方页面）",
+				OpenURL: "https://openai.com/codex",
+			}, nil
+		}
+		npmBin := resolveExecutable([]string{"npm.cmd", "npm.exe", "npm"})
+		if npmBin == "" {
+			return StationActionResult{
+				Message: "本机未检测到 npm，已打开 Codex 官方页面",
+				OpenURL: "https://openai.com/codex",
+			}, nil
+		}
+		iCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(iCtx, npmBin, "install", "-g", "@openai/codex@latest")
+		sysutil.ConfigureCmdLifecycle(cmd)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return StationActionResult{}, fmt.Errorf("npm 安装/更新 Codex CLI 失败: %v%s", err, suffixParen(firstLine(string(out))))
+		}
+		verb := "安装"
+		if isUpdate {
+			verb = "更新"
+		}
+		return StationActionResult{
+			Message:     fmt.Sprintf("Codex CLI 已通过 npm %s到最新版本", verb),
+			NeedReprobe: true,
+		}, nil
+
+	case domain.StationCursor:
+		if isUpdate && st.EffectivePath != "" {
+			uCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+			defer cancel()
+			var cmd *exec.Cmd
+			if strings.HasSuffix(strings.ToLower(st.EffectivePath), ".js") {
+				nodeExe := filepath.Join(filepath.Dir(st.EffectivePath), "node.exe")
+				if _, stErr := os.Stat(nodeExe); stErr != nil {
+					nodeExe = resolveExecutable([]string{"node.exe", "node"})
+				}
+				if nodeExe == "" {
+					return StationActionResult{}, errors.New("未找到运行 Cursor CLI 所需的 node.exe")
+				}
+				cmd = exec.CommandContext(uCtx, nodeExe, st.EffectivePath, "update")
+			} else {
+				cmd = exec.CommandContext(uCtx, st.EffectivePath, "update")
+			}
+			sysutil.ConfigureCmdLifecycle(cmd)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				return StationActionResult{}, fmt.Errorf("Cursor CLI 更新失败: %v%s", err, suffixParen(firstLine(string(out))))
+			}
+			return StationActionResult{
+				Message:     fallbackMsg(firstLine(string(out)), "Cursor CLI 更新完成"),
+				NeedReprobe: true,
+			}, nil
+		}
+		return StationActionResult{
+			Message: "已打开 Cursor CLI 官方安装页面，安装并登录后点击「重新检测」即可",
+			OpenURL: "https://cursor.com/cli",
+		}, nil
+
+	case domain.StationDeepSeekHarness:
+		return StationActionResult{
+			Message: "已打开 DeepSeek Harness 官方仓库，安装 dsh 后点击「重新检测」即可",
+			OpenURL: "https://github.com/deepseek-ai/deepseek-harness",
 		}, nil
 	}
 	return StationActionResult{}, fmt.Errorf("不支持的工位类型：%s", st.ID)

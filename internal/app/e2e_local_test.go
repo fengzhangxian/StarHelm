@@ -285,6 +285,34 @@ __es.onmessage = (e) => {
 		broadcast("state:changed", nil)
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("/e2e/seed-term-task", func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			ID     string `json:"id"`
+			Screen string `json:"screen"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if p.ID == "" {
+			p.ID = "orca_term_render_e2e"
+		}
+		_ = st.SaveTask(ctx, domain.Task{
+			ID:          p.ID,
+			Source:      domain.SourceLocal,
+			ExternalID:  p.ID,
+			Title:       "实时终端渲染综合验收",
+			Status:      domain.StatusReview,
+			StationID:   domain.StationOrca,
+			StationName: "Orca",
+			SessionID:   "orca_pty:term-e2e-1",
+			Phase:       "待验收",
+			Detachable:  true,
+		})
+		_ = st.SaveTaskScreen(ctx, p.ID, p.Screen)
+		broadcast("state:changed", nil)
+		w.WriteHeader(http.StatusOK)
+	})
 	mux.HandleFunc("/e2e/session-aborted", func(w http.ResponseWriter, r *http.Request) {
 		tid := r.URL.Query().Get("taskId")
 		runner.mu.Lock()

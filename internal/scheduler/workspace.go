@@ -317,6 +317,83 @@ func (w *WorkspaceManager) AddAttachment(ctx context.Context, taskID, srcPath st
 	return att, nil
 }
 
+// CopyAttachment copies an existing stored attachment into taskID's isolated directory while preserving its clean
+// display Name and deduplicating against attachments already present on the target task.
+func (w *WorkspaceManager) CopyAttachment(ctx context.Context, taskID string, srcAtt domain.Attachment) (domain.Attachment, bool, error) {
+	if strings.TrimSpace(srcAtt.StoredPath) == "" {
+		return domain.Attachment{}, false, errors.New("源附件路径为空")
+	}
+	cleanName := sanitizeFilename(strings.TrimSpace(srcAtt.Name))
+	if cleanName == "" || cleanName == "attachment" {
+		cleanName = sanitizeFilename(filepath.Base(srcAtt.StoredPath))
+	}
+	existing, err := w.store.ListAttachments(ctx, taskID)
+	if err == nil {
+		for _, ex := range existing {
+			if strings.EqualFold(strings.TrimSpace(ex.Name), cleanName) && (srcAtt.SizeBytes <= 0 || ex.SizeBytes == srcAtt.SizeBytes) {
+				return ex, false, nil
+			}
+		}
+	}
+	info, err := os.Stat(srcAtt.StoredPath)
+	if err != nil {
+		return domain.Attachment{}, false, fmt.Errorf("无法读取附件：%w", err)
+	}
+	if info.IsDir() {
+		return domain.Attachment{}, false, errors.New("暂不支持直接拖入文件夹")
+	}
+	if info.Size() > MaxAttachmentBytes {
+		return domain.Attachment{}, false, fmt.Errorf("单文件大小超过 50MB 上限")
+	}
+	dir := w.AttachDir(taskID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return domain.Attachment{}, false, err
+	}
+	attID := "att_" + uuid.NewString()[:8]
+	dst := filepath.Join(dir, attID+"_"+cleanName)
+	in, err := os.Open(srcAtt.StoredPath)
+	if err != nil {
+		return domain.Attachment{}, false, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return domain.Attachment{}, false, err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, MaxAttachmentBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil || n > MaxAttachmentBytes {
+		_ = os.Remove(dst)
+		if copyErr != nil {
+			return domain.Attachment{}, false, copyErr
+		}
+		if closeErr != nil {
+			return domain.Attachment{}, false, closeErr
+		}
+		return domain.Attachment{}, false, errors.New("文件大小超过 50MB 上限")
+	}
+	_ = os.Chmod(dst, 0o444)
+	mimeType := srcAtt.MimeType
+	if mimeType == "" {
+		mimeType = mime.TypeByExtension(strings.ToLower(filepath.Ext(cleanName)))
+	}
+	att := domain.Attachment{
+		ID:         attID,
+		TaskID:     taskID,
+		Name:       cleanName,
+		StoredPath: dst,
+		SizeBytes:  n,
+		MimeType:   mimeType,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := w.store.SaveAttachment(ctx, att); err != nil {
+		_ = os.Chmod(dst, 0o644)
+		_ = os.Remove(dst)
+		return domain.Attachment{}, false, err
+	}
+	return att, true, nil
+}
+
 // RemoveAttachment deletes a task attachment record from SQLite and removes its read-only copy from the task's isolated directory.
 func (w *WorkspaceManager) RemoveAttachment(ctx context.Context, taskID, attachmentID string) (domain.Attachment, error) {
 	taskID = strings.TrimSpace(taskID)

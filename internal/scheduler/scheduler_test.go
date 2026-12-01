@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1284,4 +1285,592 @@ func TestLifecycleClosureGuards(t *testing.T) {
 		t.Fatalf("expected merged text to preserve all burst lines, got %q", burst[0].meta.Text)
 	}
 }
+
+func TestSeamlessExternalAutoSync(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var stateChanges atomic.Int32
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(ev string, _ any) {
+		if ev == "state:changed" {
+			stateChanges.Add(1)
+		}
+	})
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "codex_ext_1",
+		Source:      domain.SourceLocal,
+		ExternalID:  "cx-1",
+		Title:       "Codex 双向无感同步测试",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationCodex,
+		StationName: "Codex",
+		SessionID:   "019d3e11-test-codex",
+		Summary:     "第一轮结果",
+		Phase:       "待验收",
+		Detachable:  true,
+	})
+
+	var (
+		mu       sync.Mutex
+		mockInfo = agents.DesktopSessionInfo{Found: true, State: "done", LatestMessage: "第一轮结果"}
+	)
+	sched.inspectDesktopFn = func(_ context.Context, _ domain.StationID, _ string, _ string) (agents.DesktopSessionInfo, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return mockInfo, nil
+	}
+
+	// 1. No-op sync MUST NOT emit state:changed (zero idle UI churn!)
+	if _, _, err := sched.syncDesktopSessionInternal(ctx, "codex_ext_1", false, true, true, true); err != nil {
+		t.Fatalf("no-op sync: %v", err)
+	}
+	if got := stateChanges.Load(); got != 0 {
+		t.Fatalf("expected 0 state:changed events on no-op sync, got %d", got)
+	}
+
+	// 2. External Codex desktop starts a new turn -> mirrors passively to StatusRunning WITHOUT spawning a second runner
+	mu.Lock()
+	mockInfo = agents.DesktopSessionInfo{Found: true, State: "working", LatestMessage: "第一轮结果"}
+	mu.Unlock()
+	if _, _, err := sched.syncDesktopSessionInternal(ctx, "codex_ext_1", false, true, true, true); err != nil {
+		t.Fatalf("working sync: %v", err)
+	}
+	gotWorking, _ := st.GetTask(ctx, "codex_ext_1")
+	if gotWorking == nil || gotWorking.Status != domain.StatusRunning || gotWorking.Phase != "外部会话执行中（自动同步）" {
+		t.Fatalf("expected passive StatusRunning mirror for external Codex turn, got %+v", gotWorking)
+	}
+	if stateChanges.Load() == 0 {
+		t.Fatalf("expected state:changed when external session transitioned to running")
+	}
+
+	// 3. External Codex finishes turn -> SetFocusedTask catches up automatically to StatusReview + appends OUT step
+	sched.desktopStartupReady.Store(true)
+	mu.Lock()
+	mockInfo = agents.DesktopSessionInfo{Found: true, State: "done", LatestMessage: "第二轮：桌面端自动同步成功"}
+	mu.Unlock()
+	sched.SetFocusedTask(ctx, "codex_ext_1")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetTask(ctx, "codex_ext_1")
+		if cur != nil && cur.Status == domain.StatusReview && cur.Summary == "第二轮：桌面端自动同步成功" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	gotDone, _ := st.GetTask(ctx, "codex_ext_1")
+	if gotDone == nil || gotDone.Status != domain.StatusReview || gotDone.Summary != "第二轮：桌面端自动同步成功" {
+		t.Fatalf("expected SetFocusedTask to auto-sync Codex reply to StatusReview, got %+v", gotDone)
+	}
+	foundStep := false
+	for _, step := range gotDone.Steps {
+		if step.Kind == "OUT" && strings.Contains(step.Title, "桌面端自动同步成功") {
+			foundStep = true
+			break
+		}
+	}
+	if !foundStep {
+		t.Fatalf("expected appended OUT step from automatic external sync, got %+v", gotDone.Steps)
+	}
+
+	// 4. Verify tryAcquireAutoReopen enforces cooldown + backoff and resets cleanly
+	if !sched.tryAcquireAutoReopen("orca_cool_1") {
+		t.Fatalf("first tryAcquireAutoReopen should be allowed")
+	}
+	if sched.tryAcquireAutoReopen("orca_cool_1") {
+		t.Fatalf("second immediate tryAcquireAutoReopen should be blocked by cooldown")
+	}
+	sched.resetAutoReopenBackoff("orca_cool_1")
+	if !sched.tryAcquireAutoReopen("orca_cool_1") {
+		t.Fatalf("tryAcquireAutoReopen should succeed after resetAutoReopenBackoff")
+	}
+
+	// 5. Idle Orca sync with UNCHANGED LiveScreen MUST NOT emit state:changed or churn SQLite (prevLiveScreen guard)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "orca_idle_screen_1",
+		Source:      domain.SourceLocal,
+		ExternalID:  "orca-idle-1",
+		Title:       "Orca 静止画面零刷新测试",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "orca_pty:pane-99",
+		Summary:     "已完成",
+		Phase:       "待验收",
+		Detachable:  true,
+	})
+	_ = st.SaveTaskScreen(ctx, "orca_idle_screen_1", "claude > same idle screen")
+	mu.Lock()
+	mockInfo = agents.DesktopSessionInfo{
+		Found:         true,
+		State:         "done",
+		LatestMessage: "已完成",
+		LiveScreen:    "claude > same idle screen",
+	}
+	mu.Unlock()
+	beforeIdle := stateChanges.Load()
+	if _, _, err := sched.syncDesktopSessionInternal(ctx, "orca_idle_screen_1", false, true, true, true); err != nil {
+		t.Fatalf("idle orca screen sync: %v", err)
+	}
+	if afterIdle := stateChanges.Load(); afterIdle != beforeIdle {
+		t.Fatalf("expected 0 state:changed events when LiveScreen is unchanged, got delta=%d", afterIdle-beforeIdle)
+	}
+}
+
+func TestBidirectionalSyncAntiFlapAndSessionAutoRecovery(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	reg := agents.NewRegistry()
+	orcaMock := &mockRunner{id: domain.StationOrca}
+	reg.Register(orcaMock)
+
+	notif := &mockNotifier{}
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, notif, nil)
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{
+		{ID: domain.StationOrca, Name: "Orca", Ready: true, SupportsDetach: true, EffectivePath: "orca.exe"},
+		{ID: domain.StationCodex, Name: "Codex", Ready: true, SupportsDetach: true},
+	}
+	sched.mu.Unlock()
+
+	var mockMu sync.Mutex
+	mockResponses := map[string]agents.DesktopSessionInfo{}
+	sched.inspectDesktopFn = func(_ context.Context, _ domain.StationID, _, sid string) (agents.DesktopSessionInfo, error) {
+		mockMu.Lock()
+		defer mockMu.Unlock()
+		return mockResponses[sid], nil
+	}
+
+	// 1. Stage-2 Orca Reopened while StatusRunning -> transitions to StatusPaused (NEVER StatusReview!), clears stale OrcaSessionID, plays 0 sounds!
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:            "orca_reopen_running",
+		Source:        domain.SourceLocal,
+		ExternalID:    "ext-reopen-running",
+		Title:         "运行中被关闭的 Orca 任务",
+		Status:        domain.StatusRunning,
+		StationID:     domain.StationOrca,
+		StationName:   "Orca",
+		SessionID:     "term_old_1",
+		OrcaSessionID: "osid_old_stale",
+		Phase:         "正在执行",
+		Detachable:    true,
+	}); err != nil {
+		t.Fatalf("save task 1: %v", err)
+	}
+	mockMu.Lock()
+	mockResponses["term_old_1"] = agents.DesktopSessionInfo{
+		Found:         true,
+		State:         "done",
+		SessionID:     "term_new_reopened_1",
+		OrcaPaneKey:   "tab_new:leaf_1",
+		OrcaSessionID: "",
+		Rebound:       true,
+		Reopened:      true,
+	}
+	mockMu.Unlock()
+	upd, _, err := sched.syncDesktopSessionInternal(ctx, "orca_reopen_running", true, true, true, false)
+	if err != nil {
+		t.Fatalf("sync reopen running: %v", err)
+	}
+	if upd.Status != domain.StatusPaused || upd.Phase != "终端已自动恢复，待继续" {
+		t.Fatalf("reopened running task must become paused (not review!), got status=%s phase=%q", upd.Status, upd.Phase)
+	}
+	if upd.SessionID != "term_new_reopened_1" || upd.OrcaSessionID != "" {
+		t.Fatalf("expected new handle & cleared stale OrcaSessionID, got sid=%q osid=%q", upd.SessionID, upd.OrcaSessionID)
+	}
+
+	// 2. Stage-2 Orca Reopened while StatusNeedsMe -> transitions to StatusPaused ("终端已自动恢复，待继续"), preserves ActiveCheckpoint,
+	//    and on Tick 2 (Stage-0 alive, idle/done) stays StatusPaused instead of falsely promoting to StatusReview!
+	cp := &domain.Checkpoint{ID: "cp_keep_1", TaskID: "orca_reopen_needsme", Kind: "question", Title: "请确认", Prompt: "继续吗？"}
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "orca_reopen_needsme",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-reopen-needsme",
+		Title:       "待我处理中被关闭的 Orca 任务",
+		Status:      domain.StatusNeedsMe,
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_old_2",
+		Phase:       "待我处理",
+		Detachable:  true,
+	}); err != nil {
+		t.Fatalf("save task 2: %v", err)
+	}
+	_ = st.SaveCheckpoint(ctx, *cp)
+	mockMu.Lock()
+	mockResponses["term_old_2"] = agents.DesktopSessionInfo{
+		Found:       true,
+		State:       "done",
+		SessionID:   "term_new_reopened_2",
+		OrcaPaneKey: "tab_new:leaf_2",
+		Rebound:     true,
+		Reopened:    true,
+	}
+	mockResponses["term_new_reopened_2"] = agents.DesktopSessionInfo{
+		Found:       true,
+		State:       "done",
+		SessionID:   "term_new_reopened_2",
+		OrcaPaneKey: "tab_new:leaf_2",
+	}
+	mockMu.Unlock()
+	upd2, _, err := sched.syncDesktopSessionInternal(ctx, "orca_reopen_needsme", true, true, true, false)
+	if err != nil {
+		t.Fatalf("sync reopen needs_me: %v", err)
+	}
+	if upd2.Status != domain.StatusPaused || upd2.Phase != "终端已自动恢复，待继续" {
+		t.Fatalf("reopened needs_me task must pause cleanly (not review!), got status=%s phase=%q", upd2.Status, upd2.Phase)
+	}
+	if gotCP, _ := st.ActiveCheckpoint(ctx, "orca_reopen_needsme"); gotCP == nil || gotCP.ID != "cp_keep_1" {
+		t.Fatalf("reopened needs_me task must preserve ActiveCheckpoint, got %+v", gotCP)
+	}
+	// Tick 2 on the freshly reopened idle terminal MUST stay paused and keep checkpoint!
+	upd2Tick2, _, err := sched.syncDesktopSessionInternal(ctx, "orca_reopen_needsme", true, true, true, false)
+	if err != nil {
+		t.Fatalf("sync reopen needs_me tick2: %v", err)
+	}
+	if upd2Tick2.Status != domain.StatusPaused {
+		t.Fatalf("tick 2 after reopen must stay paused (never falsely promote to review!), got %s", upd2Tick2.Status)
+	}
+
+	// 3. 30-min watchdog auto-pause ("超时已暂停") MUST NOT ping-pong back to StatusQueued when desktop stays "waiting" (even with LatestMessage != cur.Summary)!
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "orca_timeout_paused",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-timeout-paused",
+		Title:       "超时暂停的任务",
+		Status:      domain.StatusPaused,
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_wait_3",
+		Phase:       "超时已暂停",
+		Detachable:  true,
+	}); err != nil {
+		t.Fatalf("save task 3: %v", err)
+	}
+	mockMu.Lock()
+	mockResponses["term_wait_3"] = agents.DesktopSessionInfo{
+		Found:         true,
+		State:         "waiting",
+		LatestMessage: "请确认是否继续执行？（Turn 1 summary was empty）",
+	}
+	mockMu.Unlock()
+	upd3, _, err := sched.syncDesktopSessionInternal(ctx, "orca_timeout_paused", false, true, true, false)
+	if err != nil {
+		t.Fatalf("sync timeout paused: %v", err)
+	}
+	if upd3.Status != domain.StatusPaused {
+		t.Fatalf("timeout-paused task must NOT ping-pong to queued on waiting state with LatestMessage, got %s", upd3.Status)
+	}
+
+	// 4. Zero-output reattach from StatusReview MUST NOT play completed sound or overwrite real Summary!
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "orca_review_bounce",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-review-bounce",
+		Title:       "已完成待验收任务",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_bounce_1",
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_rev_4",
+		Summary:     "真实的详细交付摘要内容",
+		Phase:       "正在重连桌面端实时追踪",
+	}); err != nil {
+		t.Fatalf("save task 4: %v", err)
+	}
+	sched.mu.Lock()
+	sched.activeRunID["orca_review_bounce"] = "run_bounce_1"
+	sched.reattachRuns["run_bounce_1"] = reattachRunMeta{fromReview: true, prevSummary: "真实的详细交付摘要内容"}
+	sched.mu.Unlock()
+	soundsBefore := len(notif.sounds)
+	sched.handleAgentEvent("orca_review_bounce", "run_bounce_1", agents.AgentEvent{
+		Kind:    agents.EventCompleted,
+		Summary: "Orca 桌面端本轮执行已完成（会话标签页保持打开，可随时切回 Orca 继续对话）。",
+	})
+	if len(notif.sounds) != soundsBefore {
+		t.Fatalf("zero-output reattach bounce must suppress completed sound, got sounds=%v", notif.sounds)
+	}
+	gotRev, _ := st.GetTask(ctx, "orca_review_bounce")
+	if gotRev.Summary != "真实的详细交付摘要内容" {
+		t.Fatalf("generic boilerplate must NOT clobber real Summary, got %q", gotRev.Summary)
+	}
+	if !sched.inReattachBackoff("orca_review_bounce") {
+		t.Fatalf("expected zero-output reattach bounce to arm backoff")
+	}
+
+	// 5. EventFailed arriving while task is StatusNeedsMe MUST STILL clean up activeRunID & sessions (zero zombie watcher leak!)
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "orca_zombie_guard",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-zombie-guard",
+		Title:       "等待确认中的任务",
+		Status:      domain.StatusNeedsMe,
+		ActiveRunID: "run_zombie_1",
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_z_5",
+	}); err != nil {
+		t.Fatalf("save task 5: %v", err)
+	}
+	sched.mu.Lock()
+	sched.activeRunID["orca_zombie_guard"] = "run_zombie_1"
+	sched.sessions["orca_zombie_guard"] = &mockSession{sid: "term_z_5"}
+	sched.mu.Unlock()
+	sched.handleAgentEvent("orca_zombie_guard", "run_zombie_1", agents.AgentEvent{
+		Kind:  agents.EventFailed,
+		Error: "Orca 终端会话已关闭",
+	})
+	sched.mu.Lock()
+	_, hasSess := sched.sessions["orca_zombie_guard"]
+	_, hasRun := sched.activeRunID["orca_zombie_guard"]
+	sched.mu.Unlock()
+	if hasSess || hasRun {
+		t.Fatalf("EventFailed while StatusNeedsMe leaked zombie session/runID: hasSess=%v hasRun=%v", hasSess, hasRun)
+	}
+
+	// 6. EventPaused transitions StatusRunning -> StatusPaused cleanly with 0 completed sounds & cleans up session map!
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "orca_ev_paused",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-ev-paused",
+		Title:       "运行中关闭恢复暂停",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_pause_1",
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_p_6",
+	}); err != nil {
+		t.Fatalf("save task 6: %v", err)
+	}
+	sched.mu.Lock()
+	sched.activeRunID["orca_ev_paused"] = "run_pause_1"
+	sched.sessions["orca_ev_paused"] = &mockSession{sid: "term_p_6"}
+	sched.mu.Unlock()
+	soundsBeforePause := len(notif.sounds)
+	sched.handleAgentEvent("orca_ev_paused", "run_pause_1", agents.AgentEvent{
+		Kind:    agents.EventPaused,
+		Phase:   "终端已自动恢复，待继续",
+		Summary: "已自动在 Orca 恢复终端",
+	})
+	gotPaused, _ := st.GetTask(ctx, "orca_ev_paused")
+	if gotPaused.Status != domain.StatusPaused || gotPaused.Phase != "终端已自动恢复，待继续" {
+		t.Fatalf("expected StatusPaused, got status=%s phase=%q", gotPaused.Status, gotPaused.Phase)
+	}
+	if len(notif.sounds) != soundsBeforePause {
+		t.Fatalf("EventPaused must not play sound, got %v", notif.sounds)
+	}
+
+	// 7. Codex "interrupted" -> StatusPaused (never StatusReview!) and frozen JSONL mtime must NOT hijack StatusFailed!
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "codex_interrupted_1",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-codex-int-1",
+		Title:       "Codex 中断任务",
+		Status:      domain.StatusRunning,
+		StationID:   domain.StationCodex,
+		StationName: "Codex",
+		SessionID:   "codex_sid_1",
+	}); err != nil {
+		t.Fatalf("save task 7a: %v", err)
+	}
+	mockMu.Lock()
+	mockResponses["codex_sid_1"] = agents.DesktopSessionInfo{
+		Found: true,
+		State: "interrupted",
+	}
+	mockMu.Unlock()
+	updCodex, _, err := sched.syncDesktopSessionInternal(ctx, "codex_interrupted_1", false, true, true, false)
+	if err != nil {
+		t.Fatalf("sync codex interrupted: %v", err)
+	}
+	if updCodex.Status != domain.StatusPaused {
+		t.Fatalf("interrupted codex session must become paused, got %s", updCodex.Status)
+	}
+
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "codex_failed_frozen",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-codex-failed-1",
+		Title:       "Codex 刚失败任务",
+		Status:      domain.StatusFailed,
+		StationID:   domain.StationCodex,
+		StationName: "Codex",
+		SessionID:   "codex_sid_2",
+		LastError:   "exit code 1",
+	}); err != nil {
+		t.Fatalf("save task 7b: %v", err)
+	}
+	mockMu.Lock()
+	mockResponses["codex_sid_2"] = agents.DesktopSessionInfo{
+		Found:     true,
+		State:     "working",
+		UpdatedAt: time.Now().Add(-5 * time.Second), // NOT newer than task.UpdatedAt + 3s!
+	}
+	mockMu.Unlock()
+	updFailed, _, err := sched.syncDesktopSessionInternal(ctx, "codex_failed_frozen", false, true, true, false)
+	if err != nil {
+		t.Fatalf("sync codex failed frozen: %v", err)
+	}
+	if updFailed.Status != domain.StatusFailed {
+		t.Fatalf("frozen codex JSONL must NOT hijack StatusFailed back to running, got %s", updFailed.Status)
+	}
+
+	// 8. Auto-reopen backoff: stability gate preserves backoff during first 2 minutes, and 30m decay unblocks lockout!
+	if !sched.tryAcquireAutoReopen("reopen_backoff_task") {
+		t.Fatalf("first tryAcquireAutoReopen should succeed")
+	}
+	sched.resetAutoReopenBackoffIfStable("reopen_backoff_task", domain.StatusPaused)
+	if sched.tryAcquireAutoReopen("reopen_backoff_task") {
+		t.Fatalf("backoff must NOT be cleared immediately within 2 minutes of reopen")
+	}
+	sched.mu.Lock()
+	sched.autoReopenAttempts["reopen_backoff_task"] = 5
+	sched.lastAutoReopen["reopen_backoff_task"] = time.Now().Add(-35 * time.Minute)
+	sched.mu.Unlock()
+	if !sched.tryAcquireAutoReopen("reopen_backoff_task") {
+		t.Fatalf("expected 30m decay to unblock 5-failure auto-reopen lockout")
+	}
+
+	// 9. EventCheckpoint deduplication across restart/reattach reuses existing unresolved checkpoint ID (no duplicate rows!)
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "orca_cp_dedup",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-cp-dedup",
+		Title:       "审批去重测试",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_cp_2",
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_cp_1",
+	}); err != nil {
+		t.Fatalf("save task 9: %v", err)
+	}
+	_ = st.SaveCheckpoint(ctx, domain.Checkpoint{
+		ID: "cp_existing_orig", TaskID: "orca_cp_dedup", Kind: "question", Title: "请确认", Prompt: "是否继续部署？",
+	})
+	sched.mu.Lock()
+	sched.activeRunID["orca_cp_dedup"] = "run_cp_2"
+	sched.mu.Unlock()
+	sched.handleAgentEvent("orca_cp_dedup", "run_cp_2", agents.AgentEvent{
+		Kind: agents.EventCheckpoint,
+		Checkpoint: &domain.Checkpoint{
+			ID:     "cp_new_dup",
+			TaskID: "orca_cp_dedup",
+			Kind:   "question",
+			Title:  "请确认",
+			Prompt: "是否继续部署？",
+		},
+	})
+	if activeCP, _ := st.ActiveCheckpoint(ctx, "orca_cp_dedup"); activeCP == nil || activeCP.ID != "cp_existing_orig" {
+		t.Fatalf("expected EventCheckpoint to reuse existing checkpoint ID across restart, got %+v", activeCP)
+	}
+
+	// 10. StatusPaused with preserved ActiveCheckpoint resolves checkpoint when user continues externally in desktop!
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "orca_paused_ext_resume",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-paused-resume",
+		Title:       "暂停后在桌面端继续执行",
+		Status:      domain.StatusPaused,
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_paused_res_1",
+		Phase:       "终端已自动恢复，待继续",
+		Detachable:  true,
+	}); err != nil {
+		t.Fatalf("save task 10: %v", err)
+	}
+	_ = st.SaveCheckpoint(ctx, domain.Checkpoint{
+		ID: "cp_stale_paused", TaskID: "orca_paused_ext_resume", Kind: "question", Title: "旧确认", Prompt: "继续？",
+	})
+	mockMu.Lock()
+	mockResponses["term_paused_res_1"] = agents.DesktopSessionInfo{
+		Found: true,
+		State: "working",
+	}
+	mockMu.Unlock()
+	updPausedRes, _, err := sched.syncDesktopSessionInternal(ctx, "orca_paused_ext_resume", false, true, true, false)
+	if err != nil {
+		t.Fatalf("sync paused external resume: %v", err)
+	}
+	if updPausedRes.Status != domain.StatusQueued && updPausedRes.Status != domain.StatusRunning {
+		t.Fatalf("expected paused task working externally to re-enter active tracking, got %s", updPausedRes.Status)
+	}
+	if activeCP, _ := st.ActiveCheckpoint(ctx, "orca_paused_ext_resume"); activeCP != nil {
+		t.Fatalf("expected stale checkpoint on paused task to be resolved on external resume, got %+v", activeCP)
+	}
+
+	// 11. Local-file sync (Codex) StatusPaused/StatusFailed with empty Summary MUST NOT falsely flip to StatusReview from stale pre-existing JSONL!
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "codex_paused_stale",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-codex-paused-stale",
+		Title:       "Codex 重启待续接",
+		Status:      domain.StatusPaused,
+		StationID:   domain.StationCodex,
+		StationName: "Codex",
+		SessionID:   "codex_sid_stale",
+		Summary:     "",
+		Phase:       "重启待续接",
+	}); err != nil {
+		t.Fatalf("save task 11a: %v", err)
+	}
+	mockMu.Lock()
+	mockResponses["codex_sid_stale"] = agents.DesktopSessionInfo{
+		Found:         true,
+		State:         "done",
+		LatestMessage: "旧轮次助手消息",
+		UpdatedAt:     time.Now().Add(-10 * time.Second),
+	}
+	mockMu.Unlock()
+	updCodexStale, _, err := sched.syncDesktopSessionInternal(ctx, "codex_paused_stale", false, true, true, false)
+	if err != nil {
+		t.Fatalf("sync codex paused stale: %v", err)
+	}
+	if updCodexStale.Status != domain.StatusPaused || updCodexStale.Summary != "" {
+		t.Fatalf("stale Codex JSONL with empty Summary must NOT promote StatusPaused to StatusReview, got status=%s summary=%q", updCodexStale.Status, updCodexStale.Summary)
+	}
+
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          "codex_failed_stale_done",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-codex-failed-stale-done",
+		Title:       "Codex 失败后点击卡片",
+		Status:      domain.StatusFailed,
+		StationID:   domain.StationCodex,
+		StationName: "Codex",
+		SessionID:   "codex_sid_failed_done",
+		Summary:     "",
+		LastError:   "exit code 1",
+	}); err != nil {
+		t.Fatalf("save task 11b: %v", err)
+	}
+	mockMu.Lock()
+	mockResponses["codex_sid_failed_done"] = agents.DesktopSessionInfo{
+		Found:         true,
+		State:         "done",
+		LatestMessage: "失败前已写入的旧文本",
+		UpdatedAt:     time.Now().Add(-10 * time.Second),
+	}
+	mockMu.Unlock()
+	updCodexFailedStale, _, err := sched.syncDesktopSessionInternal(ctx, "codex_failed_stale_done", false, true, true, false)
+	if err != nil {
+		t.Fatalf("sync codex failed stale done: %v", err)
+	}
+	if updCodexFailedStale.Status != domain.StatusFailed || updCodexFailedStale.LastError != "exit code 1" {
+		t.Fatalf("stale Codex JSONL must NOT flip StatusFailed to StatusReview on focus sync, got status=%s err=%q", updCodexFailedStale.Status, updCodexFailedStale.LastError)
+	}
+}
+
+
+
 

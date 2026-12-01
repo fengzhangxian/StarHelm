@@ -871,3 +871,35 @@ func TestDingTalkMediaOwnerExtractionAndIndex(t *testing.T) {
 		t.Fatalf("expected indexDingTalkOwnerMessages to map exact & clean keys to msgTrueImgOwner==, got exact=%+v clean=%+v", exact, clean)
 	}
 }
+
+func TestSyncerNoOpSyncPreservesUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	yx := &fakeAdapter{
+		id:   "yunxiao",
+		name: "云效",
+		items: []domain.Task{
+			{Source: domain.SourceYunxiao, ExternalID: "yx-1", SourceProjectID: "p1", Title: "稳定排序任务A", SourceCreatedAt: "11-30 21:20"},
+			{Source: domain.SourceYunxiao, ExternalID: "yx-2", SourceProjectID: "p1", Title: "稳定排序任务B", SourceCreatedAt: "11-30 21:20"},
+		},
+	}
+	syncer := NewSyncer(st, yx)
+	cfg := domain.DefaultSettings()
+	syncer.SyncAll(ctx, cfg)
+	t1Before, _ := st.FindByExternalID(ctx, domain.SourceYunxiao, "yx-1")
+	t2Before, _ := st.FindByExternalID(ctx, domain.SourceYunxiao, "yx-2")
+	time.Sleep(15 * time.Millisecond)
+
+	// Re-sync identical payload: UpdatedAt MUST NOT churn!
+	syncer.SyncAll(ctx, cfg)
+	t1After, _ := st.FindByExternalID(ctx, domain.SourceYunxiao, "yx-1")
+	t2After, _ := st.FindByExternalID(ctx, domain.SourceYunxiao, "yx-2")
+	if !t1After.UpdatedAt.Equal(t1Before.UpdatedAt) || !t2After.UpdatedAt.Equal(t2Before.UpdatedAt) {
+		t.Fatalf("expected no-op sync to preserve UpdatedAt: before=(%v,%v) after=(%v,%v)",
+			t1Before.UpdatedAt, t2Before.UpdatedAt, t1After.UpdatedAt, t2After.UpdatedAt)
+	}
+}

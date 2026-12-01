@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+	"starhelm/internal/agents"
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
@@ -143,6 +145,56 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if strings.TrimSpace(next.PolishAPIKey) == "" && next.HasPolishAPIKey {
 				next.PolishAPIKey = cur.PolishAPIKey
 			}
+			// Preserve masked per-station API keys (e.g. DeepSeek Harness override) & recompute HasAPIKey accurately
+			if len(next.StationOverrides) > 0 {
+				for k, v := range next.StationOverrides {
+					if strings.TrimSpace(v.APIKey) == "" && v.HasAPIKey {
+						if prevOv, ok := cur.StationOverrides[k]; ok {
+							v.APIKey = prevOv.APIKey
+						}
+					}
+					v.HasAPIKey = strings.TrimSpace(v.APIKey) != ""
+					next.StationOverrides[k] = v
+				}
+			}
+			// Preserve masked CustomAgent API keys, assign missing IDs, & recompute HasAPIKey accurately
+			prevAgentsByID := make(map[string]domain.CustomAgentConfig, len(cur.CustomAgents))
+			for _, pa := range cur.CustomAgents {
+				prevAgentsByID[pa.ID] = pa
+			}
+			for i := range next.CustomAgents {
+				if strings.TrimSpace(next.CustomAgents[i].ID) == "" {
+					next.CustomAgents[i].ID = "ca_" + uuid.NewString()[:8]
+				}
+				if strings.TrimSpace(next.CustomAgents[i].APIKey) == "" && next.CustomAgents[i].HasAPIKey {
+					if pa, ok := prevAgentsByID[next.CustomAgents[i].ID]; ok {
+						next.CustomAgents[i].APIKey = pa.APIKey
+					}
+				}
+				next.CustomAgents[i].HasAPIKey = strings.TrimSpace(next.CustomAgents[i].APIKey) != ""
+			}
+			// Preserve masked MCPServer Env / Headers, assign missing IDs, & recompute HasEnv/HasHeaders accurately
+			prevMCPByID := make(map[string]domain.MCPServerConfig, len(cur.MCPServers))
+			for _, pm := range cur.MCPServers {
+				prevMCPByID[pm.ID] = pm
+			}
+			for i := range next.MCPServers {
+				if strings.TrimSpace(next.MCPServers[i].ID) == "" {
+					next.MCPServers[i].ID = "mcp_" + uuid.NewString()[:8]
+				}
+				if len(next.MCPServers[i].Env) == 0 && next.MCPServers[i].HasEnv {
+					if pm, ok := prevMCPByID[next.MCPServers[i].ID]; ok {
+						next.MCPServers[i].Env = pm.Env
+					}
+				}
+				if len(next.MCPServers[i].Headers) == 0 && next.MCPServers[i].HasHeaders {
+					if pm, ok := prevMCPByID[next.MCPServers[i].ID]; ok {
+						next.MCPServers[i].Headers = pm.Headers
+					}
+				}
+				next.MCPServers[i].HasEnv = len(next.MCPServers[i].Env) > 0
+				next.MCPServers[i].HasHeaders = len(next.MCPServers[i].Headers) > 0
+			}
 			// Normalize & validate optional DefaultWorkspace and auto-register it into Repos
 			if dw := strings.TrimSpace(next.DefaultWorkspace); dw != "" && dw != "__noncode__" {
 				cleanDW := filepath.Clean(dw)
@@ -184,33 +236,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if !s.skipAutostartSync && (cfg.AutostartEnabled != prevCfg.AutostartEnabled || cfg.AutostartSilent != prevCfg.AutostartSilent) {
 			_ = desktop.SetAutostart(cfg.AutostartEnabled, cfg.AutostartSilent, s.extraArgs)
 		}
-		stationPathChanged := len(cfg.StationOverrides) != len(prevCfg.StationOverrides)
+		stationPathChanged := false
+		seenOv := make(map[domain.StationID]bool)
+		for k, v := range cfg.StationOverrides {
+			seenOv[k] = true
+			pv := prevCfg.StationOverrides[k]
+			if v.CustomPath != pv.CustomPath || v.CustomPort != pv.CustomPort || v.LaunchMode != pv.LaunchMode || v.Profile != pv.Profile {
+				stationPathChanged = true
+				break
+			}
+		}
 		if !stationPathChanged {
-			for k, v := range cfg.StationOverrides {
-				pv, ok := prevCfg.StationOverrides[k]
-				if !ok || v.CustomPath != pv.CustomPath || v.CustomPort != pv.CustomPort || v.Enabled != pv.Enabled {
+			for k, pv := range prevCfg.StationOverrides {
+				if !seenOv[k] && (pv.CustomPath != "" || pv.CustomPort != 0 || pv.LaunchMode != "" || pv.Profile != "") {
 					stationPathChanged = true
 					break
-				}
-			}
-		} else {
-			// Check whether only default runtime parameters changed (no customPath/port change)
-			stationPathChanged = false
-			seen := make(map[domain.StationID]bool)
-			for k, v := range cfg.StationOverrides {
-				seen[k] = true
-				pv := prevCfg.StationOverrides[k]
-				if v.CustomPath != pv.CustomPath || v.CustomPort != pv.CustomPort {
-					stationPathChanged = true
-					break
-				}
-			}
-			if !stationPathChanged {
-				for k, pv := range prevCfg.StationOverrides {
-					if !seen[k] && (pv.CustomPath != "" || pv.CustomPort != 0) {
-						stationPathChanged = true
-						break
-					}
 				}
 			}
 		}
@@ -226,6 +266,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			cfg.DingTalkToken != prevCfg.DingTalkToken ||
 			cfg.DWSPath != prevCfg.DWSPath ||
 			cfg.T3DBPath != prevCfg.T3DBPath
+		// Always sync custom agents & dock visibility synchronously (<1ms) so the returned snapshot is immediately up-to-date.
+		s.sched.RefreshCustomStationsFast(ctx)
 		if probesChanged {
 			go s.sched.RefreshProbes(context.Background())
 		}
@@ -335,6 +377,119 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		s.sched.RefreshProbes(ctx)
 		return s.sched.Snapshot(ctx)
+
+	case "toggleStationDock":
+		var p struct {
+			StationID  domain.StationID `json:"stationId"`
+			ShowInDock bool             `json:"showInDock"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			if domain.IsCustomStationID(p.StationID) {
+				caID := domain.CustomAgentIDFromStation(p.StationID)
+				for i := range c.CustomAgents {
+					if c.CustomAgents[i].ID == caID {
+						c.CustomAgents[i].ShowInDock = p.ShowInDock
+						break
+					}
+				}
+			} else {
+				if c.StationOverrides == nil {
+					c.StationOverrides = map[domain.StationID]domain.StationOverride{}
+				}
+				ov := c.StationOverrides[p.StationID]
+				ov.StationID = p.StationID
+				ov.HiddenInDock = !p.ShowInDock
+				c.StationOverrides[p.StationID] = ov
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		s.sched.RefreshCustomStationsFast(ctx)
+		return s.sched.Snapshot(ctx)
+
+	case "testCustomAgent":
+		var ca domain.CustomAgentConfig
+		if err := json.Unmarshal(raw, &ca); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(ca.APIKey) == "" && ca.HasAPIKey && strings.TrimSpace(ca.ID) != "" {
+			if cfg, err := s.store.LoadSettings(ctx); err == nil {
+				for _, saved := range cfg.CustomAgents {
+					if saved.ID == ca.ID {
+						ca.APIKey = saved.APIKey
+						break
+					}
+				}
+			}
+		}
+		start := time.Now()
+		tCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		reply, err := agents.RunCustomAgentSingleTurn(tCtx, ca, "You are a connectivity check. Reply briefly with OK.", "Ping", 0.1)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":        true,
+			"reply":     reply,
+			"latencyMs": time.Since(start).Milliseconds(),
+		}, nil
+
+	case "discoverLocalMCPs":
+		cfg, err := s.store.LoadSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		previews, _ := probe.DiscoverLocalMCPConfigs(cfg.MCPServers)
+		return map[string]any{"servers": previews}, nil
+
+	case "importLocalMCPs":
+		var p struct {
+			Keys []string `json:"keys"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if len(p.Keys) == 0 {
+			return nil, errors.New("请先选择要导入的 MCP 服务")
+		}
+		imported := 0
+		if _, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			_, fullMap := probe.DiscoverLocalMCPConfigs(c.MCPServers)
+			existingByName := make(map[string]int, len(c.MCPServers))
+			for i, ex := range c.MCPServers {
+				existingByName[strings.ToLower(strings.TrimSpace(ex.Name))] = i
+			}
+			for _, key := range p.Keys {
+				srv, ok := fullMap[key]
+				if !ok {
+					continue
+				}
+				srv.ID = "mcp_" + uuid.NewString()[:8]
+				srv.Enabled = true
+				if idx, dup := existingByName[strings.ToLower(strings.TrimSpace(srv.Name))]; dup {
+					srv.ID = c.MCPServers[idx].ID
+					c.MCPServers[idx] = srv
+				} else {
+					existingByName[strings.ToLower(strings.TrimSpace(srv.Name))] = len(c.MCPServers)
+					c.MCPServers = append(c.MCPServers, srv)
+				}
+				imported++
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		s.sched.RefreshCustomStationsFast(ctx)
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"imported": imported, "snapshot": snap}, nil
 
 	case "addRepo":
 		if s.ctrl == nil {
@@ -622,6 +777,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": task, "hint": hint, "snapshot": snap}, nil
 
+	case "notifyFocusTask":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		s.sched.SetFocusedTask(ctx, p.TaskID)
+		return map[string]bool{"ok": true}, nil
+
 	case "sendTerminalInput":
 		var p struct {
 			TaskID    string `json:"taskId"`
@@ -633,7 +798,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		tCtx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+		tCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		screen, err := s.sched.SendTerminalInput(tCtx, p.TaskID, p.Text, p.Enter, p.Interrupt, p.Raw)
 		if err != nil {
@@ -1268,6 +1433,39 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)
+
+	case "appendSubtasks":
+		var p struct {
+			TaskID     string   `json:"taskId"`
+			AddTaskIDs []string `json:"addTaskIds"`
+			Note       string   `json:"note"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		res, err := s.sched.AppendSubtasksToTask(ctx, p.TaskID, p.AddTaskIDs, p.Note)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"result": res, "snapshot": snap}, nil
+
+	case "removeSubtask":
+		var p struct {
+			TaskID        string `json:"taskId"`
+			SubtaskID     string `json:"subtaskId"`
+			Note          string `json:"note"`
+			RevertChanges bool   `json:"revertChanges"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		res, err := s.sched.RemoveSubtaskFromTask(ctx, p.TaskID, p.SubtaskID, p.Note, p.RevertChanges)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"result": res, "snapshot": snap}, nil
 
 	case "resetTaskToInbox":
 		var p struct {

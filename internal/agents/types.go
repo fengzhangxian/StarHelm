@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"time"
 
 	"starhelm/internal/domain"
 )
@@ -29,8 +30,12 @@ type RunSpec struct {
 	Effort            string // optional CLI --effort (low|medium|high|xhigh|max)
 	Sandbox           string // "" (follow mode) | on | off
 	IsolationPolicy   domain.IsolationPolicy
-	EmptyMCPConfig    string // path to {"mcpServers":{}} for Claude Code full_isolation mode
-	AgySettingsConfig string // path to official Antigravity CLI settings.json (permissions.deny)
+	EmptyMCPConfig    string                   // path to {"mcpServers":{}} for Claude Code full_isolation mode
+	AgySettingsConfig string                   // path to official Antigravity CLI settings.json (permissions.deny)
+	StationOverride   domain.StationOverride   // full station override (launchMode, profile, baseUrl, apiKey, etc.)
+	CustomAgent       *domain.CustomAgentConfig // populated for custom:* agent stations
+	MCPServers        []domain.MCPServerConfig // resolved enabled MCP servers mounted on a custom agent
+	UsedHandles       map[string]bool          // Orca handles already owned by other active tasks
 }
 
 // EventKind categorizes live events emitted by a running agent session.
@@ -43,6 +48,7 @@ const (
 	EventCheckpoint        EventKind = "checkpoint"
 	EventCheckpointCleared EventKind = "checkpoint_cleared"
 	EventHeartbeat         EventKind = "heartbeat"
+	EventPaused            EventKind = "paused"
 	EventCompleted         EventKind = "completed"
 	EventFailed            EventKind = "failed"
 )
@@ -58,6 +64,8 @@ type AgentEvent struct {
 	OrcaSessionID  string
 	OrcaWorktreeID string
 	OrcaResumeCmd  string
+	Reopened       bool   // true when Orca Stage-2 opened a brand-new terminal tab (stale OrcaSessionID must be cleared)
+	Phase          string // optional task phase hint (e.g. for EventPaused)
 	WorkspacePath  string // optional updated workspace path (e.g., Orca-created worktree or resolved T3 project dir)
 	BranchName     string // optional updated git branch (e.g., Orca-created worktree branch)
 	Checkpoint     *domain.Checkpoint
@@ -70,24 +78,32 @@ type AgentEvent struct {
 
 // OrcaRecoveryRequest carries durable metadata used to rebind rotated Orca handles or reopen closed sessions after reboot.
 type OrcaRecoveryRequest struct {
-	SessionID      string
-	TaskTitle      string
-	RepoPath       string
-	WorkspacePath  string
-	OrcaPaneKey    string
-	OrcaSessionID  string
-	OrcaWorktreeID string
+	TaskID                 string
+	SessionID              string
+	TaskTitle              string
+	RepoPath               string
+	WorkspacePath          string
+	OrcaPaneKey            string
+	OrcaSessionID          string
+	OrcaWorktreeID         string
 	OrcaResumeCmd          string
+	PermissionMode         domain.PermissionMode
+	Sandbox                string
 	AllowReopen            bool
-	SkipFullScreenIfActive bool // fast startup path: reuse agent-list cache and avoid slow 4-page full-screen scrollback reads
-	SkipScreenIfIdle       bool // fast startup path for already-StatusReview tasks: skip screen read when agent is still idle/done
-	UsedHandles            map[string]bool
+	BypassCache            bool
+	ExactOnly              bool            // true for CloseDesktopSession: never fuzzy-match Stage 1c (prevents closing unrelated tabs!)
+	TryAcquireReopen       func() bool     // optional gate called ONLY right before Stage-2 reopen (never burns cooldown for live sessions)
+	SkipFullScreenIfActive bool            // fast startup path: reuse agent-list cache and avoid slow 4-page full-screen scrollback reads
+	SkipScreenIfIdle       bool            // fast startup path for already-StatusReview tasks: skip screen read when agent is still idle/done
+	UsedHandles            map[string]bool // handles owned by other active tasks
+	ExcludeHandles         map[string]bool // exited/broken handles that must NOT be re-matched by Stage 0/1/recent-reopen
 }
 
 // DesktopSessionInfo summarizes the live state of an Orca or T3 Code desktop session for bidirectional sync.
 type DesktopSessionInfo struct {
 	Found          bool
-	State          string // working | waiting | done | failed | unknown
+	State          string    // working | waiting | done | failed | interrupted | unknown
+	UpdatedAt      time.Time // file mtime or remote session timestamp when available
 	LatestMessage  string
 	LiveScreen     string
 	WorkspacePath  string

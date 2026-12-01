@@ -60,10 +60,13 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 	}
 
 	stationNames := map[domain.StationID]string{
-		domain.StationOrca:   "Orca",
-		domain.StationT3Code: "T3 Code",
-		domain.StationClaude: "Claude Code",
-		domain.StationAgy:    "Antigravity",
+		domain.StationOrca:            "Orca",
+		domain.StationT3Code:          "T3 Code",
+		domain.StationClaude:          "Claude Code",
+		domain.StationAgy:             "Antigravity",
+		domain.StationCodex:           "Codex",
+		domain.StationCursor:          "Cursor",
+		domain.StationDeepSeekHarness: "DeepSeek Harness",
 	}
 	stMap := map[domain.StationID]*domain.DashboardStationStat{}
 	getStationStat := func(id domain.StationID, fallbackName string) *domain.DashboardStationStat {
@@ -143,8 +146,9 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 	}
 
 	for _, t := range tasks {
-		// Skip archived child rows that belong to a merged batch mission so we don't double-count.
-		if t.Status == domain.StatusArchived && t.ParentBatchID != "" {
+		// Skip in-progress archived child rows belonging to an active merged batch so we don't double-count,
+		// while preserving completed archived children in historical completion metrics.
+		if t.Status == domain.StatusArchived && t.ParentBatchID != "" && t.CompletedAt == nil {
 			continue
 		}
 		stats.TotalTasks++
@@ -198,9 +202,16 @@ func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.
 		}
 
 		// Pending remote writeback count: excludes local tasks and pure native-dws DingTalk tasks;
-		// for StatusDone only counts explicitly pending/failed writebacks (not intentional writeback=false/WritebackNone).
+		// for host-promoted tasks whose own host subtask already succeeded, avoid double-counting alongside failed children.
 		hasRemoteOrigin := t.Source != domain.SourceLocal && !(t.Source == domain.SourceDingTalkDida && strings.TrimSpace(t.SourceProjectID) == "")
-		if hasRemoteOrigin {
+		hostAlreadyDone := false
+		for _, ref := range t.Subtasks {
+			if (ref.IsHost || strings.TrimSpace(ref.TaskID) == t.ID) && ref.Done {
+				hostAlreadyDone = true
+				break
+			}
+		}
+		if hasRemoteOrigin && !hostAlreadyDone {
 			if (t.Status == domain.StatusReview && t.WritebackStatus != domain.WritebackSucceeded) ||
 				(t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed)) {
 				stats.PendingWritebackCount++

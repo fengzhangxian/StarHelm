@@ -1077,29 +1077,28 @@ func StyleLabelFor(style string) (label string, guide string) {
 // 1. Custom OpenAI-compatible API if configured in Settings
 // 2. Locally ready agent CLI (Claude Code / Antigravity) lightweight single-turn text generation
 // 3. Clean deterministic local fallback so the user always gets an editable draft
+// PolishDingTalkReply runs multi-style AI reply polishing via any configured StarHelm station
+// (per-request choice, PolishAgentStation, DingTalkAgentStation, Custom Agents, built-in CLIs, or legacy API).
 func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *domain.Task, req domain.PolishReplyRequest, stations []domain.StationProbe) (domain.PolishReplyResult, error) {
 	styleLabel, styleGuide := StyleLabelFor(req.Style)
 	prompt := buildPolishPrompt(task, req, styleLabel, styleGuide)
 
-	var errDetails []string
-
-	// 1. Custom OpenAI-compatible model API if user explicitly configured it
-	if strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != "" {
-		reply, modelName, err := callOpenAICompatPolish(ctx, cfg, prompt)
-		if err == nil && strings.TrimSpace(reply) != "" {
-			return domain.PolishReplyResult{
-				Reply:      cleanPolishedOutput(reply),
-				Engine:     "自定义模型 · " + modelName,
-				StyleLabel: styleLabel,
-			}, nil
-		}
-		if err != nil {
-			errDetails = append(errDetails, "自定义API: "+err.Error())
-		}
+	pref := strings.TrimSpace(req.Engine)
+	if pref == "" {
+		pref = strings.TrimSpace(cfg.PolishAgentStation)
+	}
+	if pref == "" {
+		pref = strings.TrimSpace(cfg.DingTalkAgentStation)
 	}
 
-	// 2. Reuse locally ready Claude Code / Codex / Antigravity CLI with low effort & generous timeout
-	reply, engine, err := callLocalAgentPolish(ctx, cfg, stations, prompt)
+	reply, engine, err := RunUnifiedHelperAI(ctx, cfg, stations, HelperAIOptions{
+		PreferredEngine:  pref,
+		SystemPrompt:     "你是简洁专业的中文职场钉钉回复助手，只输出可直接发送到钉钉的纯文本回复正文，严禁使用任何 Markdown 语法。",
+		UserPrompt:       prompt,
+		Temperature:      0.4,
+		Timeout:          50 * time.Second,
+		BackgroundBudget: false,
+	})
 	if err == nil && strings.TrimSpace(reply) != "" {
 		return domain.PolishReplyResult{
 			Reply:      cleanPolishedOutput(reply),
@@ -1107,17 +1106,18 @@ func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *doma
 			StyleLabel: styleLabel,
 		}, nil
 	}
-	if err != nil {
-		errDetails = append(errDetails, err.Error())
-	}
 
-	// 3. Offline deterministic fallback
+	errDetail := ""
+	if err != nil {
+		errDetail = err.Error()
+	}
+	// Offline deterministic fallback
 	return domain.PolishReplyResult{
 		Reply:       localFallbackPolish(task, req),
 		Engine:      "本地规则模板（未连到 AI 引擎）",
 		StyleLabel:  styleLabel,
 		Fallback:    true,
-		ErrorDetail: strings.Join(errDetails, "；"),
+		ErrorDetail: errDetail,
 	}, nil
 }
 
@@ -1158,10 +1158,6 @@ func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLa
 		b.WriteString("\n【用户草稿】未提供草稿，请结合上述任务上下文和当前状态起草一条恰当的钉钉回复。\n")
 	}
 	return b.String()
-}
-
-func callOpenAICompatPolish(ctx context.Context, cfg domain.AppSettings, prompt string) (string, string, error) {
-	return callOpenAICompatChat(ctx, cfg, "你是简洁专业的中文职场钉钉回复助手，只输出可直接发送到钉钉的纯文本回复正文，严禁使用任何 Markdown 语法。", prompt, 0.4)
 }
 
 func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPrompt, userPrompt string, temperature float64) (string, string, error) {
@@ -1213,102 +1209,6 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 		return "", model, errors.New("响应解析失败")
 	}
 	return parsed.Choices[0].Message.Content, model, nil
-}
-
-func callLocalAgentPolish(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, prompt string) (string, string, error) {
-	var claudePath, codexPath, agyPath string
-	for _, st := range stations {
-		if !st.Ready || strings.TrimSpace(st.EffectivePath) == "" {
-			continue
-		}
-		if st.ID == domain.StationClaude {
-			claudePath = st.EffectivePath
-		} else if st.ID == domain.StationAgy {
-			agyPath = st.EffectivePath
-		}
-	}
-	if p, err := exec.LookPath("codex"); err == nil && p != "" {
-		codexPath = p
-	}
-
-	type polishEngine struct {
-		key  string
-		name string
-		path string
-		run  func(context.Context) (string, error)
-	}
-	engines := []polishEngine{
-		{
-			key:  "claude",
-			name: "本机 Claude Code",
-			path: claudePath,
-			run: func(cCtx context.Context) (string, error) {
-				return runClaudeHeadlessPrompt(cCtx, claudePath, prompt)
-			},
-		},
-		{
-			key:  "codex",
-			name: "本机 Codex CLI",
-			path: codexPath,
-			run: func(cCtx context.Context) (string, error) {
-				cmd := exec.CommandContext(cCtx, codexPath, "exec", "--skip-git-repo-check", "-")
-				cmd.Stdin = strings.NewReader(prompt)
-				sysutil.ConfigureCmdLifecycle(cmd)
-				out, err := cmd.Output()
-				return string(out), err
-			},
-		},
-		{
-			key:  "agy",
-			name: "本机 Antigravity",
-			path: agyPath,
-			run: func(cCtx context.Context) (string, error) {
-				return runOfficialAgyPrompt(cCtx, agyPath, prompt)
-			},
-		},
-	}
-
-	pref := strings.ToLower(strings.TrimSpace(cfg.DingTalkAgentStation))
-	if pref != "" && pref != "api" {
-		ordered := make([]polishEngine, 0, len(engines))
-		for _, e := range engines {
-			if e.key == pref {
-				ordered = append(ordered, e)
-			}
-		}
-		for _, e := range engines {
-			if e.key != pref {
-				ordered = append(ordered, e)
-			}
-		}
-		engines = ordered
-	}
-
-	var errs []string
-	for _, eng := range engines {
-		if eng.path == "" {
-			continue
-		}
-		if ctx.Err() != nil {
-			return "", "", ctx.Err()
-		}
-		cCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
-		out, err := eng.run(cCtx)
-		timedOut := cCtx.Err() == context.DeadlineExceeded
-		cancel()
-		if err == nil && strings.TrimSpace(out) != "" {
-			return out, eng.name, nil
-		}
-		if timedOut {
-			errs = append(errs, eng.name+" 超时(>50s)")
-		} else if err != nil {
-			errs = append(errs, eng.name+" 失败")
-		}
-	}
-	if len(errs) > 0 {
-		return "", "", errors.New(strings.Join(errs, "，"))
-	}
-	return "", "", errors.New("未找到可用的本机 AI 润色引擎")
 }
 
 func localFallbackPolish(task *domain.Task, req domain.PolishReplyRequest) string {

@@ -52,7 +52,7 @@ func TestSchedulerRound2OrcaAndT3Guards(t *testing.T) {
 		Detachable:  true,
 		ActiveRunID: "run-1",
 	})
-	if err := sched.SendSteer(ctx, "orca-chat-1", "继续做"); err == nil || !strings.Contains(err.Error(), "Orca 桌面端") {
+	if err := sched.SendSteer(ctx, "orca-chat-1", "继续做"); err == nil || !strings.Contains(err.Error(), "Orca") || !strings.Contains(err.Error(), "自动同步") {
 		t.Fatalf("expected explicit Orca desktop handoff error on SendSteer, got: %v", err)
 	}
 

@@ -1,7 +1,9 @@
 package sources
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -455,6 +457,12 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 
 	// Use atomic SQLite transaction so sync never clobbers Status/SessionID/Summary/Files written by a running agent!
 	updated, err := s.store.UpdateTask(ctx, existing.ID, func(cur *domain.Task) (bool, error) {
+		hadSyncedBefore := cur.LastSyncedAt != nil
+		beforeSnap := *cur
+		beforeSnap.LastSyncedAt = nil
+		beforeSnap.UpdatedAt = time.Time{}
+		beforeBytes, _ := json.Marshal(beforeSnap)
+
 		prevSrcStatus := strings.TrimSpace(cur.SourceStatus)
 		prevSrcStatusID := strings.TrimSpace(cur.SourceStatusID)
 		changed := cur.Title != inc.Title ||
@@ -494,6 +502,11 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			cur.SourceCategory = inc.SourceCategory
 		}
 		cur.Title = inc.Title
+		for i := range cur.Subtasks {
+			if cur.Subtasks[i].IsHost || strings.TrimSpace(cur.Subtasks[i].TaskID) == cur.ID {
+				cur.Subtasks[i].Title = inc.Title
+			}
+		}
 		cur.Description = inc.Description
 		if inc.StartAt != "" {
 			cur.StartAt = inc.StartAt
@@ -577,6 +590,15 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			} else {
 				cur.SourceUpdateMsg = "来源标题/描述或截止时间已更新，可一键同步给当前智能体"
 			}
+		}
+		// Skip no-op SQLite UPDATE when nothing changed after initial sync so unchanged tasks never churn
+		// updated_at timestamps or trigger spurious sidebar order shifts/re-renders.
+		afterSnap := *cur
+		afterSnap.LastSyncedAt = nil
+		afterSnap.UpdatedAt = time.Time{}
+		afterBytes, _ := json.Marshal(afterSnap)
+		if hadSyncedBefore && bytes.Equal(beforeBytes, afterBytes) {
+			return false, nil
 		}
 		return true, nil
 	})

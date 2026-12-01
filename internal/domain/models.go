@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // TaskStatus defines the 9 main states + archived from §4.4 / §4.10.
 type TaskStatus string
@@ -51,15 +54,40 @@ const (
 	IsolationFull       IsolationPolicy = "full_isolation"
 )
 
-// StationID identifies one of the 4 supported agent engines (§1.2 / §3.1).
+// StationID identifies one of the built-in agent engines or a user-defined custom station ("custom:<id>").
 type StationID string
 
 const (
-	StationClaude StationID = "claude"
-	StationOrca   StationID = "orca"
-	StationAgy    StationID = "agy"
-	StationT3Code StationID = "t3code"
+	StationClaude          StationID = "claude"
+	StationOrca            StationID = "orca"
+	StationAgy             StationID = "agy"
+	StationT3Code          StationID = "t3code"
+	StationCodex           StationID = "codex"
+	StationCursor          StationID = "cursor"
+	StationDeepSeekHarness StationID = "deepseek_harness"
 )
+
+const CustomStationPrefix = "custom:"
+
+// IsCustomStationID reports whether id refers to a user-defined custom agent station.
+func IsCustomStationID(id StationID) bool {
+	return strings.HasPrefix(string(id), CustomStationPrefix) && len(string(id)) > len(CustomStationPrefix)
+}
+
+// CustomAgentIDFromStation extracts the underlying CustomAgentConfig.ID from a custom StationID.
+func CustomAgentIDFromStation(id StationID) string {
+	return strings.TrimPrefix(string(id), CustomStationPrefix)
+}
+
+// StationIDForCustomAgent builds the canonical StationID for a custom agent config ID.
+func StationIDForCustomAgent(agentID string) StationID {
+	return StationID(CustomStationPrefix + strings.TrimSpace(agentID))
+}
+
+// DefaultBuiltinTools lists the built-in tool names exposed by StarHelm's custom agent tool loop.
+func DefaultBuiltinTools() []string {
+	return []string{"read_file", "write_file", "edit_file", "list_dir", "search_files", "run_command"}
+}
 
 // SourceKind identifies where a task originated.
 type SourceKind string
@@ -86,11 +114,20 @@ type FileChange struct {
 
 // BatchSubtask represents a sub-item when multiple inbox items are merged into a single run.
 type BatchSubtask struct {
-	TaskID     string `json:"id"`
-	Title      string `json:"title"`
-	SourceLbl  string `json:"srcLbl"`
-	Done       bool   `json:"done"`
-	Writeback  string `json:"wb,omitempty"`
+	TaskID    string `json:"id"`
+	Title     string `json:"title"`
+	SourceLbl string `json:"srcLbl"`
+	Done      bool   `json:"done"`
+	Writeback string `json:"wb,omitempty"`
+	IsHost    bool   `json:"isHost,omitempty"`  // true when representing the original single task promoted in-place
+	AddedAt   string `json:"addedAt,omitempty"` // RFC3339 timestamp when dynamically appended
+}
+
+// DynamicSubtaskResult reports the updated task and agent notification outcome after appending or removing subtasks.
+type DynamicSubtaskResult struct {
+	Task         *Task  `json:"task,omitempty"`
+	NotifyStatus string `json:"notifyStatus"` // sent_live | resumed | queued_updated | recorded_only | not_needed
+	NotifyHint   string `json:"notifyHint"`
 }
 
 // Checkpoint represents an active human-in-the-loop question, permission request, or high-risk gate (§4.5).
@@ -324,7 +361,67 @@ type StationOverride struct {
 	DefaultEffort  string         `json:"defaultEffort,omitempty"`  // "" | low | medium | high | xhigh | max
 	DefaultMode    PermissionMode `json:"defaultMode,omitempty"`    // "" | autonomous_local | editable | readonly
 	DefaultSandbox string         `json:"defaultSandbox,omitempty"` // "" | on | off
+	LaunchMode     string         `json:"launchMode,omitempty"`     // codex: cli|desktop; cursor: headless|acp; deepseek_harness: acp|headless|custom
+	Profile        string         `json:"profile,omitempty"`        // deepseek_harness custom profile name
+	BaseURL        string         `json:"baseUrl,omitempty"`        // optional API base URL override
+	APIKey         string         `json:"apiKey,omitempty"`         // optional API key override (masked on snapshot)
+	HasAPIKey      bool           `json:"hasApiKey,omitempty"`
+	HiddenInDock   bool           `json:"hiddenInDock,omitempty"`
 	Enabled        bool           `json:"enabled"`
+}
+
+// MCPServerConfig defines a reusable MCP server managed in StarHelm's MCP library.
+type MCPServerConfig struct {
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	Transport  string            `json:"transport"` // "stdio" | "http"
+	Command    string            `json:"command,omitempty"`
+	Args       []string          `json:"args,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	HasEnv     bool              `json:"hasEnv,omitempty"`
+	URL        string            `json:"url,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	HasHeaders bool              `json:"hasHeaders,omitempty"`
+	Enabled    bool              `json:"enabled"`
+	SourceHint string            `json:"sourceHint,omitempty"` // manual | claude | codex | agy | cursor
+}
+
+// DiscoveredMCPServer is a read-only preview of a locally configured MCP server that can be imported into StarHelm.
+type DiscoveredMCPServer struct {
+	SourceKey       string   `json:"sourceKey"`
+	Name            string   `json:"name"`
+	Transport       string   `json:"transport"` // "stdio" | "http"
+	Command         string   `json:"command,omitempty"`
+	Args            []string `json:"args,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	HasEnv          bool     `json:"hasEnv,omitempty"`
+	HasHeaders      bool     `json:"hasHeaders,omitempty"`
+	SourceHint      string   `json:"sourceHint"` // claude | codex | agy | cursor
+	SourceFile      string   `json:"sourceFile,omitempty"`
+	AlreadyImported bool     `json:"alreadyImported,omitempty"`
+}
+
+// CustomAgentConfig defines a user-created LLM agent station with toggleable built-in tools and MCP mounting.
+type CustomAgentConfig struct {
+	ID           string         `json:"id"`
+	Name         string         `json:"name"`
+	Role         string         `json:"role,omitempty"`
+	Protocol     string         `json:"protocol"` // "openai" | "anthropic"
+	BaseURL      string         `json:"baseUrl"`
+	APIKey       string         `json:"apiKey,omitempty"`
+	HasAPIKey    bool           `json:"hasApiKey,omitempty"`
+	Model        string         `json:"model"`
+	SystemPrompt string         `json:"systemPrompt,omitempty"`
+	Temperature  *float64       `json:"temperature,omitempty"`
+	MaxTokens    int            `json:"maxTokens,omitempty"`
+	MaxToolTurns int            `json:"maxToolTurns,omitempty"`
+	ToolsEnabled bool           `json:"toolsEnabled"`
+	EnabledTools []string       `json:"enabledTools,omitempty"`
+	MCPServerIDs []string       `json:"mcpServerIds,omitempty"`
+	DefaultMode  PermissionMode `json:"defaultMode,omitempty"` // autonomous_local | editable | readonly
+	Enabled      bool           `json:"enabled"`
+	ShowInDock   bool           `json:"showInDock"`
+	AccentColor  string         `json:"accentColor,omitempty"`
 }
 
 // StationProbe reports live detected status of an agent engine (§4.1 / J1-J2).
@@ -351,6 +448,12 @@ type StationProbe struct {
 	DownloadURL          string    `json:"downloadUrl,omitempty"`
 	CanAutoInstall       bool      `json:"canAutoInstall,omitempty"`
 	CanAutoUpdate        bool      `json:"canAutoUpdate,omitempty"`
+	IsCustom             bool      `json:"isCustom,omitempty"`
+	ShowInDock           bool      `json:"showInDock"`
+	LaunchMode           string    `json:"launchMode,omitempty"`
+	DesktopReady         bool      `json:"desktopReady,omitempty"`
+	DesktopPath          string    `json:"desktopPath,omitempty"`
+	Protocol             string    `json:"protocol,omitempty"`
 	CheckedAt            time.Time `json:"checkedAt"`
 }
 
@@ -491,6 +594,7 @@ type AppSettings struct {
 	DingTalkAppSecret    string                        `json:"dingTalkAppSecret,omitempty"`
 	HasDingTalkAppSecret bool                          `json:"hasDingTalkAppSecret,omitempty"`
 	DWSPath              string                        `json:"dwsPath,omitempty"`
+	PolishAgentStation   string                        `json:"polishAgentStation,omitempty"` // "" (auto/follow DingTalkAgentStation) | any StationID | api
 	PolishBaseURL        string                        `json:"polishBaseUrl,omitempty"`
 	PolishAPIKey         string                        `json:"polishApiKey,omitempty"`
 	HasPolishAPIKey      bool                          `json:"hasPolishApiKey,omitempty"`
@@ -499,6 +603,8 @@ type AppSettings struct {
 	PromptTemplates      []PromptTemplate              `json:"promptTemplates,omitempty"`
 	Repos                []RepoEntry                   `json:"repos"`
 	StationOverrides     map[StationID]StationOverride `json:"stationOverrides"`
+	CustomAgents         []CustomAgentConfig           `json:"customAgents,omitempty"`
+	MCPServers           []MCPServerConfig             `json:"mcpServers,omitempty"`
 }
 
 // PromptTemplate is a reusable user-defined dispatch note snippet.
@@ -580,6 +686,8 @@ func DefaultSettings() AppSettings {
 		DingTalkSelfAliases:      []string{},
 		DingTalkSelfOpenID:       "",
 		StationOverrides:       map[StationID]StationOverride{},
+		CustomAgents:           []CustomAgentConfig{},
+		MCPServers:             []MCPServerConfig{},
 		Repos:                  []RepoEntry{},
 	}
 }
@@ -748,6 +856,7 @@ type PolishReplyRequest struct {
 	Style        string `json:"style"` // professional | tech_report | sync_progress | schedule | one_liner | custom
 	CustomPrompt string `json:"customPrompt,omitempty"`
 	Target       string `json:"target,omitempty"`
+	Engine       string `json:"engine,omitempty"` // optional per-request AI station/engine override
 }
 
 // PolishReplyResult holds the polished DingTalk reply text and engine attribution.

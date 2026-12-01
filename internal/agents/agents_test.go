@@ -641,6 +641,63 @@ func TestParseOrcaTerminalQuestion(t *testing.T) {
 	if pq3.HasInteractiveMenu || len(pq3.Options) != 0 || !strings.Contains(pq3.Prompt, "双向通话") {
 		t.Fatalf("expected free-text fallback with 0 options, got %+v", pq3)
 	}
+
+	// 4. Finished assistant reply containing a numbered markdown list + idle `>` input prompt MUST NOT trigger waiting menu (prevents running<->review sound loop!)
+	finishedProse := []string{
+		"  本次主要调整",
+		"  1. 补齐完整目录与 APP 侧变更清单表格",
+		"  2. 所有接口补全入参表、返回值表与完整请求/响应示例（含 Allow CORS 说明）",
+		"  3. 新增 4 张 APP 与服务端交互时序图",
+		"  4. 彻底清理无关内容与服务端内部细节",
+		"────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────",
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+		"\ue0b6 ⏳ ●••••••••••• 97.0% 剩余 │ 🔄 重置: 4h 38m \ue0b4",
+	}
+	pq4 := parseOrcaTerminalQuestion(finishedProse, "已按要求重写并同步更新 APP 对接文档")
+	if pq4.HasInteractiveMenu || len(pq4.Options) != 0 {
+		t.Fatalf("finished prose numbered list with idle prompt must NOT be parsed as interactive menu, got %+v", pq4)
+	}
+
+	// 5. Numbered prose list without cursor/checkbox/nav-footer/header (even without idle `>` line) must NOT trigger menu
+	proseOnly := []string{
+		"  1. 第一步改动已完成",
+		"  2. 第二步验证通过",
+		"  3. Other notes",
+	}
+	pq5 := parseOrcaTerminalQuestion(proseOnly, "全部完成")
+	if pq5.HasInteractiveMenu || len(pq5.Options) != 0 {
+		t.Fatalf("plain numbered prose without TUI menu signals must NOT trigger menu, got %+v", pq5)
+	}
+
+	// 6. Claude Code idle prompt with `? for shortcuts` footer + markdown checklist MUST NOT trigger interactive menu
+	claudeIdleWithCheckboxes := []string{
+		"Checklist:",
+		"  1. [x] Fix backend",
+		"  2. [ ] Update docs",
+		"────────────────────────────────",
+		`❯ Try "refactor this function"`,
+		"────────────────────────────────",
+		"? for shortcuts",
+	}
+	pq6 := parseOrcaTerminalQuestion(claudeIdleWithCheckboxes, "Done")
+	if pq6.HasInteractiveMenu || len(pq6.Options) != 0 {
+		t.Fatalf("Claude idle prompt with `? for shortcuts` and markdown checklist must NOT trigger menu, got %+v", pq6)
+	}
+
+	// 7. Codex CLI idle prompt `› ` with numbered list MUST NOT trigger menu
+	codexIdle := []string{
+		"Summary:",
+		"  1. Updated sync loop",
+		"  2. Added unit tests",
+		"› ",
+		"100% context left",
+	}
+	pq7 := parseOrcaTerminalQuestion(codexIdle, "Summary done")
+	if pq7.HasInteractiveMenu || len(pq7.Options) != 0 {
+		t.Fatalf("Codex idle prompt with numbered list must NOT trigger menu, got %+v", pq7)
+	}
 }
 
 func TestOrcaRebootRecoveryAndResumeCmdNormalization(t *testing.T) {
@@ -694,9 +751,136 @@ func TestOrcaRebootRecoveryAndResumeCmdNormalization(t *testing.T) {
 		t.Fatalf("Title rebind failed: h=%s pk=%s osid=%s found=%v rebound=%v", h, pk, osid, found, rebound)
 	}
 
-	// Internal triage prompt filter
+	// Stage 1b.5: Match live Orca terminal by conversation UUID embedded in terminal Title (even when agent sessionId is empty!)
+	agyTerms := []orcaTerminalListEntry{
+		{
+			Handle:     "term_agy_live",
+			TabID:      "tab_agy",
+			LeafID:     "leaf_agy",
+			WorktreeID: "folder:w1",
+			Title:      `C:\WINDOWS\SYSTEM32\cmd.exe - agy --dangerously-skip-permissions --conversation "b60121dd-03b6-476f-be4d-59dde4921a99"`,
+		},
+	}
+	agyAgents := []orcaAgentListEntry{
+		{OrcaSessionID: "", Kind: "terminal", PaneKey: "tab_agy:leaf_agy", Title: "oona-设计卡款式归类失效了", State: "done", UpdatedAt: 400},
+	}
+	h, pk, _, _, found, rebound = matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID:     "term_old_gone",
+		TaskTitle:     "oona-设计卡款式归类失效了",
+		OrcaResumeCmd: `agy --conversation "b60121dd-03b6-476f-be4d-59dde4921a99"`,
+	}, agyTerms, agyAgents)
+	if !found || !rebound || h != "term_agy_live" || pk != "tab_agy:leaf_agy" {
+		t.Fatalf("Stage 1b.5 conversation-UUID rebind failed: h=%s pk=%s found=%v rebound=%v", h, pk, found, rebound)
+	}
+
+	// Stage 1c: Match agy terminal with empty OrcaSessionID but explicit State != "" by exact Title
+	agyRenamedTerms := []orcaTerminalListEntry{
+		{Handle: "term_agy_renamed", TabID: "tab_agy", LeafID: "leaf_agy", WorktreeID: "folder:w1", Title: "oona-设计卡款式归类失效了"},
+	}
+	h, pk, _, _, found, rebound = matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID: "term_old_gone",
+		TaskTitle: "oona-设计卡款式归类失效了",
+	}, agyRenamedTerms, agyAgents)
+	if !found || !rebound || h != "term_agy_renamed" || pk != "tab_agy:leaf_agy" {
+		t.Fatalf("Stage 1c agy null-sessionId title rebind failed: h=%s pk=%s found=%v rebound=%v", h, pk, found, rebound)
+	}
+
+	// Internal triage prompt filter (including DingTalk realtime todo recorder)
 	if !isStarHelmInternalSearchTitle("你是星舵（StarHelm）的钉钉待办智能判定与闭环引擎") {
 		t.Fatalf("expected StarHelm triage prompt to be filtered out")
+	}
+	if !isStarHelmInternalSearchTitle("钉钉@事件 · 实时待办记录器") {
+		t.Fatalf("expected DingTalk realtime todo recorder title to be filtered out")
+	}
+
+	// Stage 1c safety guards: ExactOnly, contradicting OrcaSessionID/WorktreeID/convID, and short title rejection
+	if h, _, _, _, ok, _ := matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID: "term_old_gone",
+		TaskTitle: "oona-设计卡款式归类失效了",
+		ExactOnly: true,
+	}, agyRenamedTerms, agyAgents); ok || h != "" {
+		t.Fatalf("ExactOnly=true must NOT fuzzy-match by Title, got h=%q", h)
+	}
+	if h, _, _, _, ok, _ := matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID:     "term_old_gone",
+		TaskTitle:     "oona-设计卡款式归类失效了",
+		OrcaSessionID: "osid_different",
+	}, agyRenamedTerms, []orcaAgentListEntry{
+		{OrcaSessionID: "osid_other_task", Kind: "terminal", PaneKey: "tab_agy:leaf_agy", Title: "oona-设计卡款式归类失效了", State: "done", UpdatedAt: 400},
+	}); ok || h != "" {
+		t.Fatalf("Stage 1c must reject contradicting OrcaSessionID, got h=%q", h)
+	}
+	if h, _, _, _, ok, _ := matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID:      "term_old_gone",
+		TaskTitle:      "oona-设计卡款式归类失效了",
+		OrcaWorktreeID: "folder:w2",
+	}, agyRenamedTerms, agyAgents); ok || h != "" {
+		t.Fatalf("Stage 1c must reject contradicting WorktreeID, got h=%q", h)
+	}
+	if h, _, _, _, ok, _ := matchOrcaRecoveredTerminal(OrcaRecoveryRequest{
+		SessionID: "term_old_gone",
+		TaskTitle: "修复",
+	}, []orcaTerminalListEntry{{Handle: "term_short", TabID: "ts", LeafID: "ls"}}, []orcaAgentListEntry{
+		{Kind: "terminal", PaneKey: "ts:ls", Title: "修复线上支付超时和订单重复扣款", State: "done", UpdatedAt: 500},
+	}); ok || h != "" {
+		t.Fatalf("Stage 1c must reject short prefix title match (<8 runes), got h=%q", h)
+	}
+
+	// extractOrcaResumeConversationID: handles codex --cd/-C/--config/-p and claude -r= while rejecting paths/flags
+	if cid := extractOrcaResumeConversationID(`codex resume --cd "D:\mywork\app" -c sandbox_mode=workspace-write "019d3e11-dead-beef-cafe-1234567890ab"`); cid != "019d3e11-dead-beef-cafe-1234567890ab" {
+		t.Fatalf("extractOrcaResumeConversationID(codex with --cd/-c) = %q", cid)
+	}
+	if cid := extractOrcaResumeConversationID(`claude -r=9b17114e-35b6-4149-9505-9073bf34201c`); cid != "9b17114e-35b6-4149-9505-9073bf34201c" {
+		t.Fatalf("extractOrcaResumeConversationID(claude -r=) = %q", cid)
+	}
+	if isValidResumeSessionToken(`D:\mywork\app`) || isValidResumeSessionToken(`foo=bar`) {
+		t.Fatalf("isValidResumeSessionToken must reject paths and key=value tokens")
+	}
+
+	// pickBestOrcaSearchResumeCmd: rejects DingTalk triage snippet hijack & picks true title+cwd hit while honoring usedConvIDs
+	hits := []orcaSearchHit{
+		{
+			Agent:         "claude",
+			SessionID:     "dingtalk-triage-uuid",
+			Title:         "钉钉@事件 · 实时待办记录器",
+			Cwd:           `D:\mywork`,
+			ResumeCommand: `claude --resume "dingtalk-triage-uuid"`,
+			Evidence:      struct{ Snippet string `json:"snippet"` }{Snippet: `提到 oona-设计卡款式归类失效了`},
+		},
+		{
+			Agent:         "claude",
+			SessionID:     "random-mention-uuid",
+			Title:         "周报汇总与项目排期",
+			Cwd:           `D:\other`,
+			ResumeCommand: `claude --resume "random-mention-uuid"`,
+			Evidence:      struct{ Snippet string `json:"snippet"` }{Snippet: `本周跟踪了 oona-设计卡款式归类失效了 进展`},
+		},
+		{
+			Agent:         "agy",
+			SessionID:     "real-agy-conv-uuid",
+			Title:         "oona-设计卡款式归类失效了",
+			Cwd:           `D:\赢他科技`,
+			ResumeCommand: `agy --conversation "real-agy-conv-uuid"`,
+		},
+	}
+	gotBest := pickBestOrcaSearchResumeCmd(hits, "tsk_0cc4bba4", "oona-设计卡款式归类失效了", `D:\赢他科技`, nil)
+	if gotBest != `agy --conversation "real-agy-conv-uuid"` {
+		t.Fatalf("pickBestOrcaSearchResumeCmd = %q, want real agy conv", gotBest)
+	}
+	if blocked := pickBestOrcaSearchResumeCmd(hits, "tsk_0cc4bba4", "oona-设计卡款式归类失效了", `D:\赢他科技`, map[string]bool{"real-agy-conv-uuid": true}); blocked != "" {
+		t.Fatalf("pickBestOrcaSearchResumeCmd must skip usedConvIDs, got %q", blocked)
+	}
+
+	// matchOrcaAgentStatus: must NOT fall back to unrelated sibling WorktreeID tab when TerminalHandle is known
+	stCross := matchOrcaAgentStatus([]orcaAgentListEntry{
+		{OrcaSessionID: "osid_sibling", Kind: "terminal", PaneKey: "tab_other:leaf_other", WorktreeID: "folder:w1", State: "done", UpdatedAt: 999},
+	}, orcaLaunchInfo{
+		TerminalHandle: "term_mine",
+		PaneKey:        "tab_mine:leaf_mine",
+		WorktreeID:     "folder:w1",
+	})
+	if stCross.Found {
+		t.Fatalf("matchOrcaAgentStatus must NOT match sibling tab via WorktreeID when TerminalHandle is set, got %+v", stCross)
 	}
 }
 

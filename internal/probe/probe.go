@@ -36,6 +36,7 @@ func New() *Prober {
 }
 
 var semverRe = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
+var cursorVerDirRe = regexp.MustCompile(`^\d{4}\.\d{1,2}\.\d{1,2}(?:-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$`)
 
 var defaultAgyModels = []string{
 	"gemini-4-neon-high",
@@ -48,20 +49,162 @@ var defaultAgyModels = []string{
 	"claude-sonnet-4-6-high",
 }
 
-// ProbeStations detects all 4 agent engines concurrently while strictly honoring manual overrides (§4.1 / J1-J2).
+var defaultCodexModels = []string{
+	"gpt-5.4",
+	"gpt-5.3-codex",
+	"gpt-5.2-codex",
+	"o3",
+}
+
+var defaultCursorModels = []string{
+	"auto",
+	"claude-4-sonnet",
+	"claude-4-opus",
+	"gpt-5",
+	"gemini-2.5-pro",
+}
+
+var defaultDeepSeekHarnessModels = []string{
+	"deepseek-chat",
+	"deepseek-reasoner",
+}
+
+// ProbeStations detects all built-in agent engines concurrently while strictly honoring manual overrides (§4.1 / J1-J2).
 func (p *Prober) ProbeStations(ctx context.Context, overrides map[domain.StationID]domain.StationOverride) []domain.StationProbe {
 	return p.probeStationsOpts(ctx, overrides, false)
 }
 
-// ProbeStationsFast detects all 4 agent engines without running slow/noisy subcommands (like `agy models`,
+// ProbeStationsFast detects all built-in agent engines without running slow/noisy subcommands (like `agy models`,
 // which boots every configured local MCP server & PowerShell/cmd hook on startup).
 func (p *Prober) ProbeStationsFast(ctx context.Context, overrides map[domain.StationID]domain.StationOverride) []domain.StationProbe {
 	return p.probeStationsOpts(ctx, overrides, true)
 }
 
+// ProbeAllStations detects all 7 built-in stations plus all configured custom agent stations.
+func (p *Prober) ProbeAllStations(ctx context.Context, cfg domain.AppSettings, fast bool) []domain.StationProbe {
+	builtIn := p.probeStationsOpts(ctx, cfg.StationOverrides, fast)
+	custom := BuildCustomStationProbes(cfg.CustomAgents, cfg.StationOverrides, cfg.MCPServers)
+	return append(builtIn, custom...)
+}
+
+// BuildCustomStationProbes synthesizes live StationProbe entries for every configured custom agent.
+func BuildCustomStationProbes(agents []domain.CustomAgentConfig, overrides map[domain.StationID]domain.StationOverride, mcps []domain.MCPServerConfig) []domain.StationProbe {
+	if len(agents) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	enabledMCP := make(map[string]bool, len(mcps))
+	for _, m := range mcps {
+		if m.Enabled {
+			enabledMCP[m.ID] = true
+		}
+	}
+	out := make([]domain.StationProbe, 0, len(agents))
+	for _, ca := range agents {
+		id := domain.StationIDForCustomAgent(ca.ID)
+		ov := overrides[id]
+		proto := strings.ToLower(strings.TrimSpace(ca.Protocol))
+		if proto != "anthropic" {
+			proto = "openai"
+		}
+		protoLbl := "OpenAI 兼容"
+		if proto == "anthropic" {
+			protoLbl = "Anthropic 兼容"
+		}
+		role := strings.TrimSpace(ca.Role)
+		if role == "" {
+			role = "自定义大模型智能体"
+		}
+		model := strings.TrimSpace(ca.Model)
+		baseURL := strings.TrimSpace(ca.BaseURL)
+		hasKey := strings.TrimSpace(ca.APIKey) != "" || ca.HasAPIKey
+		localEp := isLocalLLMEndpoint(baseURL)
+
+		ready := ca.Enabled && baseURL != "" && model != "" && (hasKey || localEp)
+		reason := ""
+		fixHint := ""
+		if !ca.Enabled {
+			reason = "已停用"
+			fixHint = "在工位设置中重新启用即可派发"
+		} else if baseURL == "" {
+			reason = "未配置 API Base URL"
+			fixHint = "请填写模型接口地址"
+		} else if model == "" {
+			reason = "未配置模型名"
+			fixHint = "请填写模型标识"
+		} else if !hasKey && !localEp {
+			reason = "未配置 API Key"
+			fixHint = "请填写 API Key（本地 Ollama/vLLM 地址可免填）"
+		}
+
+		mcpCount := 0
+		for _, mid := range ca.MCPServerIDs {
+			if enabledMCP[mid] {
+				mcpCount++
+			}
+		}
+		var capParts []string
+		capParts = append(capParts, protoLbl)
+		if model != "" {
+			capParts = append(capParts, "模型 "+model)
+		}
+		if ca.ToolsEnabled {
+			capParts = append(capParts, "内置工具已开启")
+		} else {
+			capParts = append(capParts, "纯对话模式")
+		}
+		if mcpCount > 0 {
+			capParts = append(capParts, fmt.Sprintf("挂载 %d 个 MCP", mcpCount))
+		}
+
+		verRunes := []rune(model)
+		ver := model
+		if len(verRunes) > 24 {
+			ver = string(verRunes[:24]) + "…"
+		}
+		var models []string
+		if model != "" {
+			models = []string{model}
+		}
+		out = append(out, domain.StationProbe{
+			ID:                   id,
+			Name:                 strings.TrimSpace(ca.Name),
+			Role:                 role,
+			Ready:                ready,
+			Version:              ver,
+			EffectivePath:        baseURL,
+			AvailableModels:      models,
+			Reason:               reason,
+			FixHint:              fixHint,
+			SupportsDetach:       true,
+			SupportsResume:       true,
+			SupportsNativePrompt: true,
+			SupportsHardDeny:     true,
+			CapabilityNote:       strings.Join(capParts, " · "),
+			IsCustom:             true,
+			ShowInDock:           ca.Enabled && ca.ShowInDock && !ov.HiddenInDock,
+			Protocol:             proto,
+			CheckedAt:            now,
+		})
+	}
+	return out
+}
+
+func isLocalLLMEndpoint(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0"
+}
+
 func (p *Prober) probeStationsOpts(ctx context.Context, overrides map[domain.StationID]domain.StationOverride, fast bool) []domain.StationProbe {
 	ids := []domain.StationID{
 		domain.StationClaude,
+		domain.StationCodex,
+		domain.StationCursor,
+		domain.StationDeepSeekHarness,
 		domain.StationOrca,
 		domain.StationAgy,
 		domain.StationT3Code,
@@ -74,7 +217,7 @@ func (p *Prober) probeStationsOpts(ctx context.Context, overrides map[domain.Sta
 			defer wg.Done()
 			var ov *domain.StationOverride
 			if overrides != nil {
-				if v, ok := overrides[sid]; ok && (strings.TrimSpace(v.CustomPath) != "" || strings.TrimSpace(v.CustomArgs) != "" || v.CustomPort > 0) {
+				if v, ok := overrides[sid]; ok {
 					cp := v
 					ov = &cp
 				}
@@ -88,7 +231,11 @@ func (p *Prober) probeStationsOpts(ctx context.Context, overrides map[domain.Sta
 
 func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *domain.StationOverride, fast bool) domain.StationProbe {
 	now := time.Now().UTC()
-	base := domain.StationProbe{ID: id, CheckedAt: now}
+	base := domain.StationProbe{
+		ID:         id,
+		CheckedAt:  now,
+		ShowInDock: ov == nil || !ov.HiddenInDock,
+	}
 	switch id {
 	case domain.StationClaude:
 		base.Name = "Claude Code"
@@ -209,6 +356,108 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		}
 		return res
 
+	case domain.StationCodex:
+		base.Name = "Codex"
+		base.Role = "OpenAI 深度代码工程与自动化改造（CLI + 桌面端联动）"
+		base.SupportsDetach = true
+		base.SupportsResume = true
+		base.SupportsNativePrompt = true
+		base.SupportsHardDeny = false
+		base.AvailableModels = discoverCodexModels()
+		bundledCLI, desktopReady, desktopPath := ResolveCodexDesktopCLI()
+		base.DesktopReady = desktopReady
+		base.DesktopPath = desktopPath
+		launchMode := ""
+		if ov != nil {
+			launchMode = strings.ToLower(strings.TrimSpace(ov.LaunchMode))
+		}
+		if launchMode != "cli" && launchMode != "desktop" {
+			if desktopReady {
+				launchMode = "desktop"
+			} else {
+				launchMode = "cli"
+			}
+		}
+		base.LaunchMode = launchMode
+		candidates := []string{"codex.exe", "codex", "codex.cmd"}
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			candidates = append(candidates, filepath.Join(appData, "npm", "codex.cmd"))
+		}
+		if bundledCLI != "" {
+			if launchMode == "desktop" {
+				candidates = append([]string{bundledCLI}, candidates...)
+			} else {
+				candidates = append(candidates, bundledCLI)
+			}
+		}
+		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "npm i -g @openai/codex 或安装官方 Codex 桌面端")
+		if res.Ready {
+			if desktopReady {
+				res.CapabilityNote = "官方 Codex CLI + 桌面端就绪 · 支持 exec --json 流式执行、resume 续聊与 codex:// 一键跳转桌面端"
+			} else {
+				res.CapabilityNote = "官方 Codex CLI 就绪 · 支持 exec --json 流式执行与 resume 会话续聊（零凭据侵入）"
+			}
+		}
+		return res
+
+	case domain.StationCursor:
+		base.Name = "Cursor"
+		base.Role = "Cursor Agent 编码、审查与 IDE 联动"
+		base.SupportsDetach = true
+		base.SupportsResume = true
+		base.SupportsNativePrompt = true
+		base.SupportsHardDeny = false
+		base.AvailableModels = append([]string(nil), defaultCursorModels...)
+		launchMode := "headless"
+		if ov != nil && strings.EqualFold(strings.TrimSpace(ov.LaunchMode), "acp") {
+			launchMode = "acp"
+		}
+		base.LaunchMode = launchMode
+		cliPath, desktopReady, desktopPath := ResolveCursorAgentCLI()
+		base.DesktopReady = desktopReady
+		base.DesktopPath = desktopPath
+		return p.probeCursorCLI(ctx, base, ov, cliPath)
+
+	case domain.StationDeepSeekHarness:
+		base.Name = "DeepSeek Harness"
+		base.Role = "DeepSeek 官方 Agent Harness（ACP 双向流式）"
+		base.SupportsDetach = true
+		base.SupportsResume = true
+		base.SupportsNativePrompt = true
+		base.SupportsHardDeny = false
+		base.AvailableModels = append([]string(nil), defaultDeepSeekHarnessModels...)
+		launchMode := "acp"
+		if ov != nil {
+			switch strings.ToLower(strings.TrimSpace(ov.LaunchMode)) {
+			case "headless", "custom", "acp":
+				launchMode = strings.ToLower(strings.TrimSpace(ov.LaunchMode))
+			}
+		}
+		base.LaunchMode = launchMode
+		candidates := []string{"dsh.exe", "dsh", "dsh.cmd"}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			candidates = append(candidates,
+				filepath.Join(home, ".local", "bin", "dsh.exe"),
+				filepath.Join(home, ".local", "bin", "dsh"),
+				filepath.Join(home, ".cargo", "bin", "dsh.exe"),
+				filepath.Join(home, ".cargo", "bin", "dsh"),
+			)
+		}
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			candidates = append(candidates, filepath.Join(appData, "npm", "dsh.cmd"))
+		}
+		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装 deepseek-harness (dsh) 并确保在 PATH 中")
+		if res.Ready {
+			profNote := "默认 --profile acp 双向流式"
+			if launchMode == "headless" {
+				profNote = "headless 无头模式"
+			} else if launchMode == "custom" && ov != nil && strings.TrimSpace(ov.Profile) != "" {
+				profNote = "自定义 Profile: " + strings.TrimSpace(ov.Profile)
+			}
+			res.CapabilityNote = "官方 dsh 就绪 · " + profNote + " · 支持复用本地配置或星舵内覆写 Key/模型"
+		}
+		return res
+
 	case domain.StationT3Code:
 		base.Name = "T3 Code"
 		base.Role = "长程持久线程、定时校准与自动闭环"
@@ -220,6 +469,110 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		return p.probeT3Code(ctx, base, ov)
 	}
 	base.Reason = "未知工位类型"
+	return base
+}
+
+func discoverCodexModels() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return append([]string(nil), defaultCodexModels...)
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".codex", "models_cache.json"))
+	if err != nil || len(data) == 0 {
+		return append([]string(nil), defaultCodexModels...)
+	}
+	var cache struct {
+		Models []struct {
+			Slug string `json:"slug"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(data, &cache); err != nil || len(cache.Models) == 0 {
+		return append([]string(nil), defaultCodexModels...)
+	}
+	seen := make(map[string]bool, len(cache.Models))
+	var out []string
+	for _, m := range cache.Models {
+		slug := strings.TrimSpace(m.Slug)
+		if slug == "" || seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		out = append(out, slug)
+		if len(out) >= 24 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return append([]string(nil), defaultCodexModels...)
+	}
+	return out
+}
+
+func (p *Prober) probeCursorCLI(ctx context.Context, base domain.StationProbe, ov *domain.StationOverride, detected string) domain.StationProbe {
+	const fixHint = "安装官方 Cursor CLI（Windows: irm 'https://cursor.com/install?win32=true' | iex）并执行 cursor-agent login"
+	base.DetectedPath = detected
+	effective := detected
+	if ov != nil && strings.TrimSpace(ov.CustomPath) != "" {
+		effective = strings.TrimSpace(ov.CustomPath)
+		base.Overridden = true
+	}
+	base.EffectivePath = effective
+	if effective == "" {
+		base.Ready = false
+		base.Reason = "未检测到官方 Cursor CLI (cursor-agent)"
+		base.FixHint = fixHint
+		return base
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	var out string
+	var err error
+	if strings.HasSuffix(strings.ToLower(effective), ".js") {
+		nodeExe := filepath.Join(filepath.Dir(effective), "node.exe")
+		if _, stErr := os.Stat(nodeExe); stErr != nil {
+			nodeExe = resolveExecutable([]string{"node.exe", "node"})
+		}
+		if nodeExe == "" {
+			base.Ready = false
+			base.Reason = "未找到配套 node.exe 运行 Cursor CLI"
+			base.FixHint = fixHint
+			return base
+		}
+		cmd := exec.CommandContext(vCtx, nodeExe, effective, "--version")
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			cmd.Env = append(os.Environ(), "NODE_COMPILE_CACHE="+filepath.Join(local, "cursor-compile-cache"))
+		}
+		hideWindow(cmd)
+		rawOut, cErr := cmd.CombinedOutput()
+		out, err = string(rawOut), cErr
+	} else {
+		out, err = runHiddenCmd(vCtx, effective, "--version")
+	}
+	if err != nil {
+		base.Ready = false
+		if vCtx.Err() == context.DeadlineExceeded {
+			base.Reason = "版本探测超时（>12s，可点击「重新检测」重试）"
+		} else {
+			base.Reason = fmt.Sprintf("版本探测失败：%v", err)
+		}
+		base.FixHint = fixHint
+		return base
+	}
+	if m := semverRe.FindString(out); m != "" {
+		base.Version = "v" + m
+	} else {
+		base.Version = strings.TrimSpace(firstLine(out))
+	}
+	base.Ready = true
+	modeLbl := "Headless stream-json 流式执行"
+	if base.LaunchMode == "acp" {
+		modeLbl = "官方 ACP 协议模式"
+	}
+	if base.DesktopReady {
+		base.CapabilityNote = "官方 Cursor CLI 就绪（" + modeLbl + "）· 支持 --resume 续聊与一键用 Cursor IDE 打开目录"
+	} else {
+		base.CapabilityNote = "官方 Cursor CLI 就绪（" + modeLbl + "）· 支持 --resume 会话续聊与三档权限"
+	}
 	return base
 }
 

@@ -239,6 +239,14 @@
     <!-- Animated Glowing Dashed SVG Links (Multi-Screen Watch Mode) -->
     <svg class="matrix-links-svg" id="matrixLinksSvg" aria-hidden="true"></svg>
 
+    <!-- Drag-Triggered Spatial Zone Edge Cue (Sidebar Append vs Right Dock Dispatch) -->
+    <div class="sb-drag-edge-cue" id="sbDragEdgeCue" aria-hidden="true">
+      <div class="sb-drag-edge-pill">
+        <span class="sb-drag-edge-arrow">→</span>
+        <span class="sb-drag-edge-txt">向右拖出 · 派发新工位</span>
+      </div>
+    </div>
+
     <!-- Drag-Triggered Native Spotlight Workstation Sheet -->
     <section class="dock-overlay" id="dockOverlay" aria-hidden="true"></section>
   </div>
@@ -633,8 +641,9 @@
           </div>
         </div>
 
-        <div style="display:flex;gap:6px;align-items:center">
-          <input id="dtCustomPrompt" type="text" class="native-input" style="height:28px;font-size:12px;flex:1" placeholder="可选：补充润色要求（例如：语气更委婉、加上今天18点前完成、顺便确认下测试账号）..." />
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <input id="dtCustomPrompt" type="text" class="native-input" style="height:28px;font-size:12px;flex:1;min-width:180px" placeholder="可选：补充润色要求（例如：语气更委婉、加上今天18点前完成、顺便确认下测试账号）..." />
+          <select id="dtPolishEngineSel" class="native-sel" style="height:28px;font-size:11.5px;max-width:190px" title="临时指定本次润色使用的 AI 智能体或自定义模型"></select>
           <button class="btn" id="btnDtPolish" style="height:28px;flex-shrink:0">AI 一键润色</button>
         </div>
 
@@ -681,7 +690,6 @@
       <div class="modal-ft">
         <span style="font-size:11px;color:var(--text-3)">支持勾选选项 + 输入文字 + Ctrl+V 贴图 + 拖入文件 · Ctrl+Enter 提交</span>
         <div style="display:flex;gap:7px">
-          <button class="btn" id="btnCpOpenDesktop" style="display:none">在桌面端查看</button>
           <button class="btn" id="btnCpDefer">稍后处理</button>
           <button class="btn primary" id="btnCpSubmit">提交并恢复执行</button>
         </div>
@@ -817,6 +825,281 @@
       </div>
       <div class="modal-ft" style="justify-content:flex-end">
         <button class="btn primary" id="okShortcuts">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Agent Editor Modal -->
+  <div class="modal-layer" id="customAgentModal">
+    <div class="modal-box" style="width:min(680px,95vw);max-height:90vh">
+      <div class="modal-hd">
+        <div>
+          <h3 id="caModalTitle">新建自定义智能体</h3>
+          <p>接入 OpenAI 兼容或 Anthropic 兼容大模型，可选开启星舵内置文件/终端工具闭环并挂载 MCP 服务。</p>
+        </div>
+        <button class="icon-btn" id="closeCaModal" type="button">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px;overflow-y:auto">
+        <input type="hidden" id="caId" />
+        <input type="hidden" id="caHasKey" />
+        <div class="s-field">
+          <label><span>常用模型服务快捷预设（点击填充地址与默认模型）</span></label>
+          <div class="chip-row" id="caPresetChips">
+            <button type="button" class="qchip" data-ca-preset="deepseek">DeepSeek</button>
+            <button type="button" class="qchip" data-ca-preset="qwen">阿里百炼 Qwen</button>
+            <button type="button" class="qchip" data-ca-preset="glm">智谱 GLM</button>
+            <button type="button" class="qchip" data-ca-preset="kimi">Moonshot Kimi</button>
+            <button type="button" class="qchip" data-ca-preset="anthropic">Anthropic Claude</button>
+            <button type="button" class="qchip" data-ca-preset="ollama">Ollama 本地</button>
+          </div>
+        </div>
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label><span>智能体名称 *</span></label>
+            <input class="native-input" id="caName" placeholder="例如：DeepSeek 研发助手 / 审查专家" />
+          </div>
+          <div class="s-field">
+            <label><span>协议类型</span></label>
+            <select class="native-sel" id="caProtocol">
+              <option value="openai">OpenAI 兼容（/chat/completions）</option>
+              <option value="anthropic">Anthropic 兼容（/messages）</option>
+            </select>
+          </div>
+        </div>
+        <div class="s-field">
+          <label><span>角色定位说明（可选）</span></label>
+          <input class="native-input" id="caRole" placeholder="例如：低成本快速排查、代码评审与日常文档润色" />
+        </div>
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label><span>API Base URL *</span></label>
+            <input class="native-input" id="caBaseUrl" style="font-family:var(--font-mono);font-size:11.5px" placeholder="https://api.deepseek.com/v1" />
+          </div>
+          <div class="s-field">
+            <label><span>模型名称 *</span></label>
+            <input class="native-input" id="caModel" style="font-family:var(--font-mono);font-size:11.5px" placeholder="deepseek-chat" />
+          </div>
+        </div>
+        <div class="s-field">
+          <label><span>API Key（本地 Ollama 可留空）</span></label>
+          <input class="native-input" id="caApiKey" type="password" placeholder="输入 API Key（不会输出到日志或界面明文）" />
+        </div>
+        <div class="s-field">
+          <label><span>系统提示词 System Prompt（可选）</span></label>
+          <textarea class="native-ta" id="caSysPrompt" style="min-height:66px;font-size:12px" placeholder="定义该智能体的人设、代码规范或回复风格..."></textarea>
+        </div>
+        <div class="station-param-grid">
+          <div class="s-field">
+            <label><span>默认权限模式</span></label>
+            <select class="native-sel" id="caDefaultMode" style="height:28px;font-size:11.5px">
+              <option value="autonomous_local">自主执行（本地自主）</option>
+              <option value="editable">半自动可改（操作需确认）</option>
+              <option value="readonly">只读分析</option>
+            </select>
+          </div>
+          <div class="s-field">
+            <label><span>温度 Temperature</span></label>
+            <input class="native-input" id="caTemp" type="number" step="0.1" min="0" max="2" style="height:28px" value="0.2" />
+          </div>
+          <div class="s-field">
+            <label><span>最大输出 Tokens</span></label>
+            <input class="native-input" id="caMaxTokens" type="number" min="256" max="65536" style="height:28px" value="4096" />
+          </div>
+          <div class="s-field">
+            <label><span>最大工具循环轮数</span></label>
+            <input class="native-input" id="caMaxTurns" type="number" min="1" max="40" style="height:28px" value="16" />
+          </div>
+        </div>
+        <div class="s-sec" style="padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--surf-sub)">
+          <div class="s-row">
+            <span><strong>启用星舵内置 Agent 工具闭环</strong>（关闭则作为纯对话/文档/润色助手）</span>
+            <button type="button" class="sw on" id="caToolsEnabled"></button>
+          </div>
+          <div id="caToolsGrid" class="ca-check-grid">
+            <label class="ca-chk"><input type="checkbox" data-ca-tool="read_file" checked /> read_file（读文件）</label>
+            <label class="ca-chk"><input type="checkbox" data-ca-tool="write_file" checked /> write_file（写文件）</label>
+            <label class="ca-chk"><input type="checkbox" data-ca-tool="edit_file" checked /> edit_file（改文件）</label>
+            <label class="ca-chk"><input type="checkbox" data-ca-tool="list_dir" checked /> list_dir（列目录）</label>
+            <label class="ca-chk"><input type="checkbox" data-ca-tool="search_files" checked /> search_files（搜代码）</label>
+            <label class="ca-chk"><input type="checkbox" data-ca-tool="run_command" checked /> run_command（跑命令）</label>
+          </div>
+        </div>
+        <div class="s-sec" style="padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--surf-sub)">
+          <div class="s-row">
+            <span><strong>挂载 MCP 服务</strong>（按需勾选星舵 MCP 库中的服务）</span>
+            <span id="caMcpCountHint" style="font-size:11px;color:var(--text-3)"></span>
+          </div>
+          <div id="caMcpList" class="ca-check-grid"></div>
+        </div>
+        <div class="s-grid-2">
+          <div class="s-row"><span>启用此工位</span><button type="button" class="sw on" id="caEnabled"></button></div>
+          <div class="s-row"><span>在左侧工位坞显示</span><button type="button" class="sw on" id="caShowInDock"></button></div>
+        </div>
+        <div id="caTestResult" class="ca-test-res" style="display:none"></div>
+      </div>
+      <div class="modal-ft">
+        <button class="btn" id="btnTestCa" type="button">测试连接</button>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelCaModal" type="button">取消</button>
+          <button class="btn primary" id="saveCaModal" type="button">保存智能体</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MCP Server Manual Add/Edit Modal -->
+  <div class="modal-layer" id="mcpEditModal">
+    <div class="modal-box" style="width:min(540px,94vw)">
+      <div class="modal-hd">
+        <div>
+          <h3 id="mcpEditTitle">添加 MCP 服务</h3>
+          <p>支持本地命令行（stdio）与远程 Streamable HTTP / SSE MCP 服务。</p>
+        </div>
+        <button class="icon-btn" id="closeMcpEdit" type="button">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+        <input type="hidden" id="mcpId" />
+        <input type="hidden" id="mcpHasEnv" />
+        <input type="hidden" id="mcpHasHeaders" />
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label><span>MCP 名称 *</span></label>
+            <input class="native-input" id="mcpName" placeholder="例如：filesystem / github / context7" />
+          </div>
+          <div class="s-field">
+            <label><span>传输类型</span></label>
+            <select class="native-sel" id="mcpTransport">
+              <option value="stdio">stdio（本地命令）</option>
+              <option value="http">HTTP / SSE（远程 URL）</option>
+            </select>
+          </div>
+        </div>
+        <div id="mcpStdioFields" style="display:flex;flex-direction:column;gap:8px">
+          <div class="s-field">
+            <label><span>启动命令 Command *</span></label>
+            <input class="native-input" id="mcpCommand" style="font-family:var(--font-mono);font-size:11.5px" placeholder="例如：npx / uvx / node" />
+          </div>
+          <div class="s-field">
+            <label><span>命令参数 Args（每行一个参数，或空格分隔）</span></label>
+            <textarea class="native-ta" id="mcpArgs" style="min-height:56px;font-family:var(--font-mono);font-size:11.5px" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;D:/workspace"></textarea>
+          </div>
+          <div class="s-field">
+            <label><span>环境变量 Env（可选，每行 KEY=VALUE）</span></label>
+            <textarea class="native-ta" id="mcpEnv" style="min-height:52px;font-family:var(--font-mono);font-size:11.5px" placeholder="已保存的敏感环境变量留空保持不变"></textarea>
+          </div>
+        </div>
+        <div id="mcpHttpFields" style="display:none;flex-direction:column;gap:8px">
+          <div class="s-field">
+            <label><span>MCP 服务端点 URL *</span></label>
+            <input class="native-input" id="mcpUrl" style="font-family:var(--font-mono);font-size:11.5px" placeholder="http://127.0.0.1:3000/mcp" />
+          </div>
+          <div class="s-field">
+            <label><span>自定义请求头 Headers（可选，每行 Key: Value）</span></label>
+            <textarea class="native-ta" id="mcpHeaders" style="min-height:56px;font-family:var(--font-mono);font-size:11.5px" placeholder="Authorization: Bearer ...（已保存留空保持不变）"></textarea>
+          </div>
+        </div>
+        <div class="s-row"><span>启用该 MCP 服务</span><button type="button" class="sw on" id="mcpEnabled"></button></div>
+      </div>
+      <div class="modal-ft" style="justify-content:flex-end;gap:7px">
+        <button class="btn" id="cancelMcpEdit" type="button">取消</button>
+        <button class="btn primary" id="saveMcpEdit" type="button">保存 MCP</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Discover & Import Local MCP Servers Modal -->
+  <div class="modal-layer" id="mcpImportModal">
+    <div class="modal-box" style="width:min(620px,94vw);max-height:86vh">
+      <div class="modal-hd">
+        <div>
+          <h3>从本机已有工具一键导入 MCP</h3>
+          <p>只读扫描 Claude Code / Codex / Cursor / Antigravity 本地配置，凭据在服务端安全导入，不暴露明文。</p>
+        </div>
+        <button class="icon-btn" id="closeMcpImport" type="button">✕</button>
+      </div>
+      <div class="modal-body" id="mcpImportBody" style="overflow-y:auto;display:flex;flex-direction:column;gap:8px">
+        <div style="color:var(--text-3);font-size:12px">正在扫描本机 MCP 配置…</div>
+      </div>
+      <div class="modal-ft">
+        <button class="btn" id="btnMcpImportSelectAll" type="button">全选未导入</button>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelMcpImport" type="button">取消</button>
+          <button class="btn primary" id="confirmMcpImport" type="button">导入所选 MCP</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dynamic Append Subtasks Modal (Drag-to-Active / Inspector / Context Menu) -->
+  <div class="modal-layer" id="appendSubtaskModal">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="asTitle" style="width:min(540px,94vw);max-height:84vh">
+      <div class="modal-hd">
+        <div>
+          <h3 id="asTitle">追加待办到当前会话</h3>
+          <p id="asSubtitle">将待办并入正在执行或排队中的任务，保留当前上下文一并处理。</p>
+        </div>
+        <button class="icon-btn" id="closeAppendSubModal" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:11px">
+        <div class="dyn-target-card" id="asTargetCard"></div>
+        <div id="asPreselectedWrap" style="display:none;flex-direction:column;gap:6px">
+          <div class="dyn-sec-lbl">
+            <span id="asPreselectedLbl">本次将追加以下待办</span>
+            <button type="button" class="sb-mini-act" id="btnAsSwitchPicker">修改选择</button>
+          </div>
+          <div class="dyn-chip-list" id="asPreselectedChips"></div>
+        </div>
+        <div id="asPickerWrap" style="display:none;flex-direction:column;gap:7px">
+          <div class="dyn-sec-lbl">
+            <span id="asPickerLbl">选择要追加的待派发任务</span>
+            <span id="asPickerCount" class="dyn-count-hint">已选 0 项</span>
+          </div>
+          <input type="text" class="native-input" id="asSearchInput" placeholder="搜索待办标题、来源或提出人..." autocomplete="off" />
+          <div class="dyn-picker-list" id="asPickerList"></div>
+        </div>
+        <div class="form-row">
+          <label for="asNote">附言给智能体（可选，支持 Ctrl+Enter 提交）</label>
+          <textarea class="native-ta" id="asNote" style="min-height:58px" placeholder="例如：新追加这项优先级更高，请先做这一项；或补充相关上下文说明..."></textarea>
+        </div>
+      </div>
+      <div class="modal-ft">
+        <span id="asNotifyHint" style="font-size:11.5px;color:var(--text-3)">将自动通知智能体</span>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelAppendSub" type="button">取消</button>
+          <button class="btn primary" id="confirmAppendSub" type="button">确认追加</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dynamic Remove Subtask Modal -->
+  <div class="modal-layer" id="removeSubtaskModal">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="rsTitle" style="width:min(480px,94vw)">
+      <div class="modal-hd">
+        <div>
+          <h3 id="rsTitle">移出子任务并退回待办</h3>
+          <p id="rsSubtitle">移出的子任务会立刻回到左侧「待派发」，不再跟随本次任务完结回写。</p>
+        </div>
+        <button class="icon-btn" id="closeRemoveSubModal" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:11px">
+        <div class="dyn-remove-preview" id="rsPreviewCard"></div>
+        <label class="dyn-chk-row" id="rsRevertWrap">
+          <input type="checkbox" id="rsRevertChk" />
+          <span>同时要求智能体回滚该子任务已产生的改动（不影响其他子任务）</span>
+        </label>
+        <div class="form-row" id="rsNoteWrap">
+          <label for="rsNote">附言给智能体（可选）</label>
+          <input type="text" class="native-input" id="rsNote" placeholder="例如：这项需求暂缓，先专注完成其余子任务即可" autocomplete="off" />
+        </div>
+        <div class="dyn-soft-note" id="rsStateNotice"></div>
+      </div>
+      <div class="modal-ft">
+        <span style="font-size:11.5px;color:var(--text-3)">支持随时重新追加</span>
+        <div style="display:flex;gap:7px">
+          <button class="btn" id="cancelRemoveSub" type="button">取消</button>
+          <button class="btn danger" id="confirmRemoveSub" type="button">确认移出并退回待办</button>
+        </div>
       </div>
     </div>
   </div>

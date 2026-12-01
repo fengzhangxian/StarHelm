@@ -1274,132 +1274,14 @@ func TriageDingTalkWithAgent(ctx context.Context, cfg domain.AppSettings, statio
 }
 
 func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, pref, prompt string) (string, string, error) {
-	var claudePath, codexPath, agyPath string
-	for _, st := range stations {
-		if !st.Ready || strings.TrimSpace(st.EffectivePath) == "" {
-			continue
-		}
-		switch st.ID {
-		case domain.StationClaude:
-			claudePath = st.EffectivePath
-		case domain.StationAgy:
-			agyPath = st.EffectivePath
-		}
-	}
-	if p, err := exec.LookPath("codex"); err == nil && p != "" {
-		codexPath = p
-	}
-
-	cliBudgetChecked := false
-	cliBudgetAllowed := true
-	checkCLIBudget := func() bool {
-		if !cliBudgetChecked {
-			cliBudgetChecked = true
-			cliBudgetAllowed = allowBackgroundCLICall()
-		}
-		return cliBudgetAllowed
-	}
-
-	runClaude := func() (string, string, error) {
-		if claudePath == "" {
-			return "", "", errors.New("Claude Code 未就绪")
-		}
-		if !checkCLIBudget() {
-			return "", "", errors.New("后台自动调用频控已触发（保护账号安全），转规则兜底")
-		}
-		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		defer cancel()
-		out, err := runClaudeHeadlessPrompt(cCtx, claudePath, prompt)
-		if err != nil || strings.TrimSpace(out) == "" {
-			return "", "", fmt.Errorf("Claude Code 调用失败: %w", err)
-		}
-		return out, "Claude Code", nil
-	}
-	runCodex := func() (string, string, error) {
-		if codexPath == "" {
-			return "", "", errors.New("Codex CLI 未就绪")
-		}
-		if !checkCLIBudget() {
-			return "", "", errors.New("后台自动调用频控已触发（保护账号安全），转规则兜底")
-		}
-		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(cCtx, codexPath, "exec", "--skip-git-repo-check", "-")
-		cmd.Stdin = strings.NewReader(prompt)
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.Output()
-		if err != nil || strings.TrimSpace(string(out)) == "" {
-			return "", "", fmt.Errorf("Codex CLI 调用失败: %w", err)
-		}
-		return string(out), "Codex CLI", nil
-	}
-	runAgy := func() (string, string, error) {
-		if agyPath == "" {
-			return "", "", errors.New("Antigravity CLI 未就绪")
-		}
-		if !checkCLIBudget() {
-			return "", "", errors.New("后台自动调用频控已触发（保护账号安全），转规则兜底")
-		}
-		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		defer cancel()
-		out, err := runOfficialAgyPrompt(cCtx, agyPath, prompt)
-		if err != nil || strings.TrimSpace(out) == "" {
-			return "", "", fmt.Errorf("Antigravity CLI 调用失败: %w", err)
-		}
-		return out, "Antigravity", nil
-	}
-	runAPI := func() (string, string, error) {
-		if strings.TrimSpace(cfg.PolishBaseURL) == "" || strings.TrimSpace(cfg.PolishAPIKey) == "" {
-			return "", "", errors.New("未配置自定义 API")
-		}
-		out, model, err := callOpenAICompatChat(ctx, cfg, "你是星舵任务研判引擎，只输出单个合法 JSON 对象，不要输出 Markdown 代码块或任何解释文字。", prompt, 0.1)
-		if err != nil {
-			return "", "", err
-		}
-		return out, "API (" + model + ")", nil
-	}
-
-	type namedEngine struct {
-		key string
-		fn  func() (string, string, error)
-	}
-	order := []namedEngine{
-		{key: "api", fn: runAPI},
-		{key: "claude", fn: runClaude},
-		{key: "codex", fn: runCodex},
-		{key: "agy", fn: runAgy},
-	}
-	if pref != "" {
-		// Try the user's preferred triage engine first, then gracefully fall back to remaining ready AI engines
-		// so a single engine error (e.g. proxy model mismatch) never silently degrades all triage to rule fallback.
-		reordered := make([]namedEngine, 0, len(order))
-		for _, item := range order {
-			if item.key == pref {
-				reordered = append(reordered, item)
-			}
-		}
-		for _, item := range order {
-			if item.key != pref {
-				reordered = append(reordered, item)
-			}
-		}
-		order = reordered
-	}
-
-	var firstErr error
-	for _, item := range order {
-		out, eng, err := item.fn()
-		if err == nil && strings.TrimSpace(out) != "" {
-			return out, eng, nil
-		}
-		if firstErr == nil && err != nil {
-			firstErr = err
-		}
-	}
-	if firstErr != nil {
-		return "", "", firstErr
-	}
-	return "", "", errors.New("本机暂无可用的智能体工位")
+	return RunUnifiedHelperAI(ctx, cfg, stations, HelperAIOptions{
+		PreferredEngine:  pref,
+		SystemPrompt:     "你是星舵任务研判引擎，只输出单个合法 JSON 对象，不要输出 Markdown 代码块或任何解释文字。",
+		UserPrompt:       prompt,
+		Temperature:      0.1,
+		Timeout:          40 * time.Second,
+		BackgroundBudget: true,
+	})
 }
 
 // runClaudeHeadlessPrompt executes a single-turn headless `claude -p` call with all user hooks and MCP servers
