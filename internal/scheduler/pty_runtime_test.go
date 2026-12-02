@@ -1,0 +1,289 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/base64"
+	"strings"
+	"sync"
+	"testing"
+
+	"starhelm/internal/agents"
+	"starhelm/internal/domain"
+	"starhelm/internal/probe"
+	"starhelm/internal/sources"
+	"starhelm/internal/store"
+)
+
+type mockNativePTYHandle struct {
+	mu           sync.Mutex
+	sid          string
+	runID        string
+	alive        bool
+	gracefulQuit int
+	aborted      int
+	detached     int
+	written      []byte
+	cols, rows   int
+	snap         []byte
+	seq          uint64
+	plain        string
+}
+
+func (m *mockNativePTYHandle) SendInput(_ context.Context, text string) error {
+	m.mu.Lock()
+	m.written = append(m.written, []byte(text+"\r")...)
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) SendTerminalInput(_ context.Context, text string, enter, interrupt, raw bool) error {
+	m.mu.Lock()
+	if interrupt {
+		m.written = append(m.written, 0x03)
+	} else {
+		m.written = append(m.written, []byte(text)...)
+		if enter && !raw {
+			m.written = append(m.written, '\r')
+		}
+	}
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) WriteRaw(data []byte) error {
+	m.mu.Lock()
+	m.written = append(m.written, data...)
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) Resize(cols, rows int) error {
+	m.mu.Lock()
+	m.cols, m.rows = cols, rows
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) ReplaySnapshot() ([]byte, uint64, int, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]byte(nil), m.snap...), m.seq, m.cols, m.rows
+}
+func (m *mockNativePTYHandle) PlainScreen() string { return m.plain }
+func (m *mockNativePTYHandle) IsAlive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.alive
+}
+func (m *mockNativePTYHandle) GracefulQuit() error {
+	m.mu.Lock()
+	m.gracefulQuit++
+	m.alive = false
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) SetRunID(rid string) {
+	m.mu.Lock()
+	m.runID = rid
+	m.mu.Unlock()
+}
+func (m *mockNativePTYHandle) Abort() error {
+	m.mu.Lock()
+	m.aborted++
+	m.alive = false
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) Detach() error {
+	m.mu.Lock()
+	m.detached++
+	m.alive = false
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) SessionID() string { return m.sid }
+func (m *mockNativePTYHandle) Detachable() bool  { return false }
+
+func TestPrepareQuitGracefullyStopsManagedPTYWhileDetachingOrca(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_pty_active",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-pty-1",
+		Title:       "Claude 原生终端任务",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_pty_1",
+		StationID:   domain.StationClaude,
+		StationName: "Claude Code",
+		SessionID:   "claude-uuid-1",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_pty_parked",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-pty-2",
+		Title:       "Codex 待验收驻留终端",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationCodex,
+		StationName: "Codex",
+		SessionID:   "codex-uuid-2",
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_orca_remote",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-orca-3",
+		Title:       "Orca 远程保活任务",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_orca_3",
+		StationID:   domain.StationOrca,
+		StationName: "Orca",
+		SessionID:   "term_orca_live",
+		Detachable:  true,
+	})
+
+	activePTY := &mockNativePTYHandle{sid: "claude-uuid-1", alive: true, plain: "Claude final screen"}
+	parkedPTY := &mockNativePTYHandle{sid: "codex-uuid-2", alive: true, plain: "Codex parked screen"}
+	orcaSess := &mockSession{sid: "term_orca_live", detachable: true}
+
+	sched.mu.Lock()
+	sched.sessions["task_pty_active"] = activePTY
+	sched.activeRunID["task_pty_active"] = "run_pty_1"
+	sched.registerManagedPTYLocked("task_pty_active", domain.StationClaude, "fp1", activePTY)
+	sched.registerManagedPTYLocked("task_pty_parked", domain.StationCodex, "fp2", parkedPTY)
+	sched.sessions["task_orca_remote"] = orcaSess
+	sched.activeRunID["task_orca_remote"] = "run_orca_3"
+	sched.mu.Unlock()
+
+	// Normal StarHelm quit (keepDetachable=true):
+	// - StarHelm-managed PTYs (active & parked) MUST gracefully stop & pause active as "重启待续接"
+	// - Orca-managed session MUST Detach (NOT Abort!)
+	sched.PrepareQuit(ctx, true)
+
+	if activePTY.gracefulQuit != 1 || parkedPTY.gracefulQuit != 1 {
+		t.Fatalf("expected both StarHelm-managed PTYs to GracefulQuit once, got active=%d parked=%d", activePTY.gracefulQuit, parkedPTY.gracefulQuit)
+	}
+	if !orcaSess.detached || orcaSess.aborted {
+		t.Fatalf("expected Orca session to Detach (not Abort), got detached=%v aborted=%v", orcaSess.detached, orcaSess.aborted)
+	}
+	gotActive, _ := st.GetTask(ctx, "task_pty_active")
+	if gotActive.Status != domain.StatusPaused || gotActive.Phase != "重启待续接" || gotActive.SessionID != "claude-uuid-1" {
+		t.Fatalf("expected active managed PTY task to pause cleanly for --resume, got status=%s phase=%q sid=%q", gotActive.Status, gotActive.Phase, gotActive.SessionID)
+	}
+	if gotActive.LiveScreen != "Claude final screen" {
+		t.Fatalf("expected final PTY screen persisted on quit, got %q", gotActive.LiveScreen)
+	}
+}
+
+func TestAttachWriteResizeAndWarmPTYTurnActive(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_pty_warm",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-pty-warm",
+		Title:       "Claude 待验收终端交互",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationClaude,
+		StationName: "Claude Code",
+		SessionID:   "claude-warm-1",
+	})
+
+	warmPTY := &mockNativePTYHandle{
+		sid:   "claude-warm-1",
+		alive: true,
+		cols:  120,
+		rows:  36,
+		snap:  []byte("\x1b[32mReady>\x1b[0m "),
+		seq:   15,
+	}
+	sched.mu.Lock()
+	sched.registerManagedPTYLocked("task_pty_warm", domain.StationClaude, "fp_warm", warmPTY)
+	sched.mu.Unlock()
+
+	info, err := sched.AttachPTY(ctx, "task_pty_warm")
+	if err != nil || !info.Supported || !info.Live || info.Seq != 15 {
+		t.Fatalf("AttachPTY unexpected: %+v err=%v", info, err)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(info.SnapshotB64)
+	if string(raw) != "\x1b[32mReady>\x1b[0m " {
+		t.Fatalf("AttachPTY snapshot mismatch: %q", string(raw))
+	}
+
+	if err := sched.ResizePTY(ctx, "task_pty_warm", 140, 42); err != nil {
+		t.Fatalf("ResizePTY: %v", err)
+	}
+	if warmPTY.cols != 140 || warmPTY.rows != 42 {
+		t.Fatalf("expected resize 140x42, got %dx%d", warmPTY.cols, warmPTY.rows)
+	}
+
+	if err := sched.WritePTYInput(ctx, "task_pty_warm", "/model\r", false); err != nil {
+		t.Fatalf("WritePTYInput: %v", err)
+	}
+	if string(warmPTY.written) != "/model\r" {
+		t.Fatalf("unexpected written bytes: %q", string(warmPTY.written))
+	}
+
+	// Simulate user typing a follow-up prompt directly inside the parked xterm.js -> EventTurnActive transitions StatusReview back to StatusRunning!
+	sched.handleAgentEvent("task_pty_warm", "old_run", agents.AgentEvent{Kind: agents.EventTurnActive})
+	got, _ := st.GetTask(ctx, "task_pty_warm")
+	if got.Status != domain.StatusRunning || got.ActiveRunID == "" {
+		t.Fatalf("expected parked PTY EventTurnActive to transition StatusReview -> StatusRunning, got status=%s run=%q", got.Status, got.ActiveRunID)
+	}
+}
+
+func TestAttachPTYHealsCorruptedLegacyDormantVTScreen(t *testing.T) {
+	ctx := context.Background()
+	_, sched := newDestructiveHarness(t, 2, &destructiveRunner{id: domain.StationClaude})
+	corrupted := strings.Join([]string{
+		strings.Repeat(" ", 100) + "┌──────────┬──────",
+		"──────┐" + strings.Repeat(" ", 95) + "│ 时间     │ 结果",
+		"      │" + strings.Repeat(" ", 95) + "╞══════════╪══════════",
+		"══════╡" + strings.Repeat(" ", 95) + "│ 16:44:26 │ 诺维签票成功",
+	}, "\n")
+	if !isCorruptedLegacyVTScreen(corrupted) {
+		t.Fatalf("expected corrupted legacy CJK-drift VTScreen to be detected")
+	}
+	clean := "┌──────────┬──────────┐\n│ 时间     │ 结果     │\n└──────────┴──────────┘"
+	if isCorruptedLegacyVTScreen(clean) {
+		t.Fatalf("expected clean VTScreen NOT to be flagged as corrupted")
+	}
+
+	task := domain.Task{
+		ID:         "pty_heal_1",
+		Source:     domain.SourceLocal,
+		ExternalID: "pty_heal_1",
+		Title:      "测试休眠终端快照自愈",
+		Status:     domain.StatusPaused,
+		StationID:  domain.StationClaude,
+		Summary:    "已从测试环境 K8s 查到通话成功。",
+	}
+	if err := sched.store.SaveTask(ctx, task); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	if err := sched.store.SaveTaskScreen(ctx, task.ID, corrupted); err != nil {
+		t.Fatalf("SaveTaskScreen: %v", err)
+	}
+	_, _ = sched.store.AppendStep(ctx, domain.StepEvent{
+		TaskID: task.ID, RunID: "r1", Kind: "OUT", Title: "已从测试环境 K8s 查到通话成功。", Raw: `{"type":"assistant"}`,
+	})
+
+	info, err := sched.AttachPTY(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("AttachPTY: %v", err)
+	}
+	if strings.Contains(info.PlainScreen, "┌──────────┬──────") || strings.Contains(info.PlainScreen, `{"type":"assistant"}`) {
+		t.Fatalf("expected AttachPTY to replace corrupted snapshot with clean readable fallback, got:\n%s", info.PlainScreen)
+	}
+	if !strings.Contains(info.PlainScreen, "已从测试环境 K8s 查到通话成功。") {
+		t.Fatalf("expected fallback to include clean assistant reply, got:\n%s", info.PlainScreen)
+	}
+}

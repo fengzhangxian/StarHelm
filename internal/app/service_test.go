@@ -270,6 +270,15 @@ func TestServiceSecretMaskingCommentsAndLifecycle(t *testing.T) {
 	if _, err := svc.Call(ctx, "openLocalFile", mustMarshal(map[string]any{"path": `\\attacker.invalid\share\secret.txt`})); err == nil {
 		t.Fatalf("expected UNC path to be rejected in openLocalFile")
 	}
+	if _, err := svc.Call(ctx, "revealLocalFile", mustMarshal(map[string]any{"path": `\\attacker.invalid\share\secret.txt`})); err == nil {
+		t.Fatalf("expected UNC path to be rejected in revealLocalFile")
+	}
+	if _, err := svc.Call(ctx, "revealLocalFile", mustMarshal(map[string]any{"path": filepath.Join(t.TempDir(), "missing.txt")})); err == nil {
+		t.Fatalf("expected non-existent path to be rejected in revealLocalFile")
+	}
+	if _, err := svc.Call(ctx, "revealLocalFile", mustMarshal(map[string]any{"path": "   "})); err == nil {
+		t.Fatalf("expected empty path to be rejected in revealLocalFile")
+	}
 	if _, err := svc.Call(ctx, "openFolder", mustMarshal(map[string]any{"path": `\\attacker.invalid\share`})); err == nil {
 		t.Fatalf("expected UNC path to be rejected in openFolder")
 	}

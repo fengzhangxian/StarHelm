@@ -903,3 +903,349 @@ func TestSyncerNoOpSyncPreservesUpdatedAt(t *testing.T) {
 			t1Before.UpdatedAt, t2Before.UpdatedAt, t1After.UpdatedAt, t2After.UpdatedAt)
 	}
 }
+
+func TestDWSAuthStatusRefreshTokenAndTransientTimeout(t *testing.T) {
+	// 1. Access token expired (token_valid=false) while refresh_token_valid=true -> STILL Ready, NeedsAuth=false!
+	st1, ok := parseDWSAuthStatusJSON(`C:\bin\dws.exe`, []byte(`{"authenticated":true,"token_valid":false,"refresh_token_valid":true,"corp_name":"测试公司"}`))
+	if !ok || !st1.Ready || st1.NeedsAuth {
+		t.Fatalf("expected refresh_token_valid=true to stay Ready without NeedsAuth, got %+v (ok=%v)", st1, ok)
+	}
+	// 2. Both token_valid and refresh_token_valid false -> NeedsAuth=true
+	st2, ok := parseDWSAuthStatusJSON(`C:\bin\dws.exe`, []byte(`{"authenticated":true,"token_valid":false,"refresh_token_valid":false}`))
+	if !ok || st2.Ready || !st2.NeedsAuth {
+		t.Fatalf("expected fully expired token to set NeedsAuth=true, got %+v (ok=%v)", st2, ok)
+	}
+	// 3. Unauthenticated -> NeedsAuth=true
+	st3, ok := parseDWSAuthStatusJSON(`C:\bin\dws.exe`, []byte(`{"authenticated":false,"token_valid":false}`))
+	if !ok || st3.Ready || !st3.NeedsAuth {
+		t.Fatalf("expected unauthenticated to set NeedsAuth=true, got %+v (ok=%v)", st3, ok)
+	}
+	// 4. Transient timeout when previously Ready preserves Ready=true (never pops fake QR login!)
+	fakeBin := filepath.Join(t.TempDir(), "dws.exe")
+	if err := os.WriteFile(fakeBin, []byte("stub"), 0o644); err != nil {
+		t.Fatalf("write fakeBin: %v", err)
+	}
+	storeDWSProbeCache(domain.DWSStatus{Ready: true, Authenticated: true, Path: fakeBin, CorpName: "测试公司"}, fakeBin, 5*time.Minute)
+	preserved := preserveOrMarkTransientDWS(fakeBin, fakeBin, "dws 状态检查超时，稍后自动重试")
+	if !preserved.Ready || preserved.NeedsAuth || preserved.TransientError {
+		t.Fatalf("expected transient timeout after Ready to preserve Ready=true, got %+v", preserved)
+	}
+	// 5. Cold-boot transient timeout sets TransientError=true and NeedsAuth=false (still never pops fake QR login!)
+	dwsProbeMu.Lock()
+	dwsProbeAt = time.Time{}
+	dwsProbeStatus = domain.DWSStatus{}
+	dwsProbeMu.Unlock()
+	cold := preserveOrMarkTransientDWS(fakeBin, fakeBin, "dws 状态检查超时，稍后自动重试")
+	if cold.Ready || cold.NeedsAuth || !cold.TransientError {
+		t.Fatalf("expected cold-boot transient timeout to set TransientError=true and NeedsAuth=false, got %+v", cold)
+	}
+}
+
+func TestDingTalkDeduplicatesCardURLsAndBurstContext(t *testing.T) {
+	docURL := "https://alidocs.dingtalk.com/i/nodes/1OQX0akWmX1PvYpXCN90EvOZ8GlDd3mE?iframeQuery=utm_medium%3Dim_card%26utm_source%3Dim"
+	applyPermURL := "https://alidocs.dingtalk.com/i/u/apply-permission/dentry/1OQX0akWmX1PvYpXCN90EvOZ8GlDd3mE?mainsiteOrigin=true&card_data=%7B%22shareCardType%22%3A0%7D&embed=true"
+	cardRaw := "2026-12-01-v120-backend-handoff.md\n7.2KB\n\n[" + docURL + "](" + docURL + ")\n[" + docURL + "](" + docURL + ")\n" + applyPermURL
+
+	// 1. CleanDingTalkTextLinks collapses [url](url) duplicates and strips redundant Alidocs apply-permission button URL
+	cleaned := CleanDingTalkTextLinks(cardRaw)
+	if strings.Count(cleaned, docURL) != 1 {
+		t.Fatalf("expected docURL exactly once, got %d:\n%s", strings.Count(cleaned, docURL), cleaned)
+	}
+	if strings.Contains(cleaned, "apply-permission") {
+		t.Fatalf("expected redundant apply-permission button URL to be stripped:\n%s", cleaned)
+	}
+
+	// 2. Burst-merged message (m3 absorbed into m4) must NOT repeat inside 上下文, while earlier m1/m2 stay!
+	ctxMsgs := []DingTalkEventMeta{
+		{MsgID: "m1", CID: "cidCN", Sender: "陈念鹏", CreatedAt: "2026-12-01 18:25:00", Text: "我看一下代码确认一下"},
+		{MsgID: "m2", CID: "cidCN", Sender: "陈念鹏", CreatedAt: "2026-12-01 18:26:00", Text: "[图片消息](mediaId=@lQLPJxCAc2o1I0HNAcDNBfiwLde6KOIPgrQK3ee15Ur7AA)不能哦 要在 1.2.0 加吗"},
+		{MsgID: "m3", CID: "cidCN", Sender: "陈念鹏", CreatedAt: "2026-12-01 18:30:50", Text: cardRaw},
+		{MsgID: "m4", CID: "cidCN", Sender: "陈念鹏", CreatedAt: "2026-12-01 18:31:00", Text: "看下把这几个点先调整一下哈"},
+	}
+	mergedMeta := DingTalkEventMeta{
+		MsgID:        "m4",
+		MergedMsgIDs: []string{"m3"},
+		CID:          "cidCN",
+		ConvName:     "陈念鹏",
+		Sender:       "陈念鹏",
+		CreatedAt:    "2026-12-01 18:31:00",
+		Text:         cardRaw + "\n看下把这几个点先调整一下哈",
+	}
+	body := FormatDingTalkTaskBody(mergedMeta, DingTalkTriageDecision{
+		Title: "调整 1.2.0 联调涉及的后端接口", TodoSummary: "查阅 1.2.0 后端交接文档并调整",
+	}, ctxMsgs)
+	parsed := ParseDingTalkFromDida("任务", "调整 1.2.0 联调涉及的后端接口", body, []string{"钉钉待办"}, nil)
+	fMap := map[string]string{}
+	for _, f := range parsed.Fields {
+		fMap[f.Key] = f.Value
+	}
+	if strings.Count(fMap["原话"], docURL) != 1 {
+		t.Fatalf("expected 原话 to contain docURL once, got:\n%s", fMap["原话"])
+	}
+	if strings.Contains(fMap["上下文"], "2026-12-01-v120-backend-handoff.md") || strings.Contains(fMap["上下文"], docURL) {
+		t.Fatalf("expected burst-merged card NOT to repeat in 上下文, got:\n%s", fMap["上下文"])
+	}
+	if !strings.Contains(fMap["上下文"], "我看一下代码确认一下") || !strings.Contains(fMap["上下文"], "@lQLPJxCAc2o1I0HNAcDNBfiwLde6KOIPgrQK3ee15Ur7AA") {
+		t.Fatalf("expected genuine earlier context messages to remain in 上下文, got:\n%s", fMap["上下文"])
+	}
+
+	// 3. SanitizeDingTalkFields heals pre-fix legacy tasks (duplicated URLs, truncated URL + full URL, repeated burst card in 上下文)
+	legacyFields := []domain.TaskField{
+		{Key: "原话", Value: "2026-12-01-v120-backend-handoff.md\n7.2KB\n\n[" + docURL + "](" + docURL + ")\n[" + docURL + "](" + docURL + ")\n\n看下把这几个点先调整一下哈\n" + applyPermURL[:90] + "...\n" + applyPermURL},
+		{Key: "上下文", Value: "陈念鹏：我看一下代码确认一下\n陈念鹏：[图片消息](mediaId=@lQLP1)不能哦\n陈念鹏：2026-12-01-v120-backend-handoff.md\n7.2KB\n\n[" + docURL + "](" + docURL + ")\n[https://alidocs.dingtalk.com/i/nodes/1OQX0akWmX1PvYpXCN90EvOZ8GlDd3mE?if..."},
+	}
+	healed := SanitizeDingTalkFields(legacyFields)
+	hMap := map[string]string{}
+	for _, f := range healed {
+		hMap[f.Key] = f.Value
+	}
+	if strings.Count(hMap["原话"], docURL) != 1 || strings.Contains(hMap["原话"], "apply-permission") {
+		t.Fatalf("expected legacy 原话 to be healed cleanly, got:\n%s", hMap["原话"])
+	}
+	if strings.Contains(hMap["上下文"], "2026-12-01-v120-backend-handoff.md") || strings.Contains(hMap["上下文"], "1OQX0akWmX1PvYpXCN90EvOZ8GlDd3mE") {
+		t.Fatalf("expected legacy duplicate card entry stripped from 上下文, got:\n%s", hMap["上下文"])
+	}
+	if !strings.Contains(hMap["上下文"], "我看一下代码确认一下") || !strings.Contains(hMap["上下文"], "@lQLP1") {
+		t.Fatalf("expected genuine legacy context entries preserved, got:\n%s", hMap["上下文"])
+	}
+}
+
+func TestSyncerSuppressesStaleProgressAndDismissedBanner(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Seed a running task that already has a newer 12-01 progress & comment, while its remote description still contains an older 11-27 【进展】.
+	oldProg := "【进展】11-27 15:54 Protea · 截图仅含1.0.3样本"
+	newProg := "【进展】12-01 17:58 已在群内分享 v1.1.1 性能验证报告"
+	desc := "验证新版上线后的接口性能\n" + oldProg
+	task := domain.Task{
+		ID:             "t-stale-prog",
+		Source:         domain.SourceDingTalkDida,
+		ExternalID:     "dida-stale-1",
+		SourceProjectID: "p1",
+		Title:          "验证新版上线后的接口性能",
+		Description:    desc,
+		Status:         domain.StatusRunning,
+		LatestProgress: newProg,
+		Comments:       []domain.TaskComment{{ID: "c1", Content: oldProg}, {ID: "c2", Content: newProg}},
+	}
+	if err := st.SaveTask(ctx, task); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	sy := NewSyncer(st)
+	// Remote Dida list_tasks returns the task with oldProg parsed from description -> must NOT clobber newProg or raise SourceChanged!
+	_, updated, err := sy.upsertIncoming(ctx, domain.Task{
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "dida-stale-1",
+		SourceProjectID: "p1",
+		Title:           "验证新版上线后的接口性能",
+		Description:     desc,
+		LatestProgress:  oldProg,
+	})
+	if err != nil {
+		t.Fatalf("upsertIncomingTask stale: %v", err)
+	}
+	if updated.SourceChanged {
+		t.Fatalf("expected stale 11-27 progress NOT to raise SourceChanged, got msg=%q", updated.SourceUpdateMsg)
+	}
+	if updated.LatestProgress != newProg {
+		t.Fatalf("expected newer LatestProgress preserved, got %q", updated.LatestProgress)
+	}
+
+	// Now suppose a genuinely new progress arrives, user dismisses it, and another sync repeats it -> must stay dismissed!
+	freshProg := "【进展】12-01 19:30 压测已通过"
+	_, updated2, err := sy.upsertIncoming(ctx, domain.Task{
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "dida-stale-1",
+		SourceProjectID: "p1",
+		Title:           "验证新版上线后的接口性能",
+		Description:     desc,
+		LatestProgress:  freshProg,
+	})
+	if err != nil {
+		t.Fatalf("upsertIncomingTask fresh: %v", err)
+	}
+	if !updated2.SourceChanged || !strings.Contains(updated2.SourceUpdateMsg, freshProg) {
+		t.Fatalf("expected fresh progress to raise SourceChanged, got %+v", updated2)
+	}
+	// Simulate DismissSourceUpdate
+	_, err = st.UpdateTask(ctx, updated2.ID, func(cur *domain.Task) (bool, error) {
+		cur.SourceChanged = false
+		cur.SourceUpdateMsg = ""
+		cur.DismissedSourceSig = SourceUpdateSignature(*cur)
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("dismiss UpdateTask: %v", err)
+	}
+	// Re-sync same freshProg -> must NOT re-raise banner!
+	_, updated3, err := sy.upsertIncoming(ctx, domain.Task{
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "dida-stale-1",
+		SourceProjectID: "p1",
+		Title:           "验证新版上线后的接口性能",
+		Description:     desc,
+		LatestProgress:  freshProg,
+	})
+	if err != nil {
+		t.Fatalf("upsertIncomingTask after dismiss: %v", err)
+	}
+	if updated3.SourceChanged {
+		t.Fatalf("expected dismissed banner to stay hidden on repeat sync, got msg=%q", updated3.SourceUpdateMsg)
+	}
+}
+
+func TestIsYunxiaoRecycledOrDeletedErr(t *testing.T) {
+	if !isYunxiaoRecycledOrDeletedErr(errors.New("Yunxiao API error (400): 操作失败，当前工作项已进回收站！")) {
+		t.Fatalf("expected recycle bin error to be detected")
+	}
+	if !isYunxiaoRecycledOrDeletedErr(errors.New("work item not found")) {
+		t.Fatalf("expected not-found error to be detected")
+	}
+	if isYunxiaoRecycledOrDeletedErr(errors.New("context deadline exceeded")) {
+		t.Fatalf("expected timeout error NOT to be classified as recycled/deleted")
+	}
+	if got := StripInternalStationTag("【完成】11-30 16:14 依据：已发布（工位：Orca）"); strings.Contains(got, "工位") || got != "【完成】11-30 16:14 依据：已发布" {
+		t.Fatalf("expected internal station tag stripped, got %q", got)
+	}
+}
+
+func TestDingTalkContextSelectionPreventsCrossTaskContamination(t *testing.T) {
+	ctxMsgs := []DingTalkEventMeta{
+		{MsgID: "msgPerf", CID: "cidOona", Sender: "Protea", CreatedAt: "2026-12-02 08:58:00", Text: "[图片消息](mediaId=@lQLPPerfShot) performance，总体看起来没有大问题，有一个成功率有点低了@冯彰显(冯彰显(黄芥子))", IsFileOrMedia: true},
+		{MsgID: "msgOther", CID: "cidOona", Sender: "Protea", CreatedAt: "2026-12-02 08:59:00", Text: "@陈念鹏(陈念鹏) 接口是不是还没配置完？"},
+		{MsgID: "msgTriv", CID: "cidOona", Sender: "Protea", CreatedAt: "2026-12-02 08:59:30", Text: "都没有"},
+		{MsgID: "msgTag", CID: "cidOona", Sender: "Protea", CreatedAt: "2026-12-02 09:00:00", Text: "首页标签那个部分，昨天算法说没做，你这边有处理吗？@冯彰显(冯彰显(黄芥子))"},
+	}
+	existing := []domain.Task{
+		{ID: "dt_perf", DingTalkAnchor: "dingtalk:cidOona:msgPerf", Title: "核查性能监控中偏低的成功率"},
+	}
+	aliases := []string{"冯彰显", "黄芥子"}
+
+	// 1. AI explicitly returns contextIndices: [] -> MUST keep 上下文 completely empty!
+	decEmpty, err := parseDingTalkTriageJSON(`{"action":"create","title":"确认首页标签处理状态","category":"后续跟踪","priority":3,"todoSummary":"核实首页标签状态","contextIndices":[]}`)
+	if err != nil || !decEmpty.HasContextSelection || len(decEmpty.ContextIndices) != 0 {
+		t.Fatalf("parseDingTalkTriageJSON empty contextIndices failed: dec=%+v err=%v", decEmpty, err)
+	}
+	sel1 := ResolveSelectedContextMsgs(ctxMsgs[3], decEmpty, ctxMsgs, existing, nil, aliases)
+	if len(sel1) != 0 {
+		t.Fatalf("expected empty context when AI returned contextIndices=[], got %+v", sel1)
+	}
+
+	// 2. Even in offline fallback (HasContextSelection=false), self-contained msgTag must NOT pull unrelated msgPerf / @陈念鹏 / 都没有!
+	decNoAI := DingTalkTriageDecision{Action: "create", Title: "确认首页标签处理状态"}
+	sel2 := ResolveSelectedContextMsgs(ctxMsgs[3], decNoAI, ctxMsgs, existing, nil, aliases)
+	if len(sel2) != 0 {
+		t.Fatalf("expected self-contained message fallback to pull 0 unrelated context msgs, got %+v", sel2)
+	}
+
+	// 3. Even if AI mistakenly selects a message owned by another task (C1=msgPerf) or @someoneElse (C2=msgOther), guardrails block both!
+	decBadAI, err := parseDingTalkTriageJSON(`{"action":"create","title":"测试","contextIndices":["C1","C2"]}`)
+	if err != nil {
+		t.Fatalf("parseDingTalkTriageJSON failed: %v", err)
+	}
+	sel3 := ResolveSelectedContextMsgs(ctxMsgs[3], decBadAI, ctxMsgs, existing, nil, aliases)
+	if len(sel3) != 0 {
+		t.Fatalf("expected occupied-task and @other-only guardrails to block C1/C2, got %+v", sel3)
+	}
+
+	// 4. Genuine related context (short referential message + preceding image of the SAME topic) IS preserved!
+	sameTopicMsgs := []DingTalkEventMeta{
+		{MsgID: "mImg", CID: "cidDM", Sender: "Protea", CreatedAt: "2026-12-02 09:10:00", Text: "[图片消息](mediaId=@lQLPPreview) 是不是可以和这个结合起来？", IsFileOrMedia: true},
+		{MsgID: "mAsk", CID: "cidDM", Sender: "Protea", CreatedAt: "2026-12-02 09:10:20", Text: "再加个作品预览，就很方便核对了"},
+	}
+	decGoodAI, _ := parseDingTalkTriageJSON(`{"action":"create","title":"补充作品预览","contextIndices":["C1"]}`)
+	sel4 := ResolveSelectedContextMsgs(sameTopicMsgs[1], decGoodAI, sameTopicMsgs, nil, nil, aliases)
+	if len(sel4) != 1 || sel4[0].MsgID != "mImg" {
+		t.Fatalf("expected AI-selected related image C1 preserved, got %+v", sel4)
+	}
+	sel4Fallback := ResolveSelectedContextMsgs(sameTopicMsgs[1], DingTalkTriageDecision{Action: "create"}, sameTopicMsgs, nil, nil, aliases)
+	if len(sel4Fallback) != 1 || sel4Fallback[0].MsgID != "mImg" {
+		t.Fatalf("expected short referential fallback to preserve related image mImg, got %+v", sel4Fallback)
+	}
+}
+
+func TestHealDingTalkTasksContextCleansLegacySiblingLeakage(t *testing.T) {
+	tasks := []domain.Task{
+		{
+			ID:             "dt_perf",
+			Source:         domain.SourceDingTalkDida,
+			DingTalkAnchor: "dingtalk:cidOona:msgPerf",
+			Fields: []domain.TaskField{
+				{Key: "原话", Value: "[图片消息](mediaId=@lQLPPerfShot)performance，总体看起来没有大问题，前三个看着是新版本的数量也少，有一个成功率有点低了@冯彰显(冯彰显(黄芥子))"},
+				{Key: "会话锚点", Value: "dingtalk:cidOona:msgPerf"},
+			},
+		},
+		{
+			ID:             "dt_tag",
+			Source:         domain.SourceDingTalkDida,
+			DingTalkAnchor: "dingtalk:cidOona:msgTag",
+			Description:    "钉钉 · 单聊\nProtea · 12-02 09:00\n\n要做\n核实首页标签状态\n\n原话\n首页标签那个部分，昨天算法说没做，你这边有处理吗？@冯彰显(冯彰显(黄芥子))\n\n上下文\nProtea：[图片消息](mediaId=@lQLPPerfShot)performance，总体看起来没有大问题，前三个看着是新版本的数量也少，有一个成功率有点低了@冯彰显(冯彰显(黄芥子))\nProtea：@陈念鹏(陈念鹏) 接口是不是还没配置完？\n\ndingtalk:cidOona:msgTag",
+			Fields: []domain.TaskField{
+				{Key: "要做", Value: "核实首页标签状态"},
+				{Key: "原话", Value: "首页标签那个部分，昨天算法说没做，你这边有处理吗？@冯彰显(冯彰显(黄芥子))"},
+				{Key: "上下文", Value: "Protea：[图片消息](mediaId=@lQLPPerfShot)performance，总体看起来没有大问题，前三个看着是新版本的数量也少，有一个成功率有点低了@冯彰显(冯彰显(黄芥子))\nProtea：@陈念鹏(陈念鹏) 接口是不是还没配置完？"},
+				{Key: "会话锚点", Value: "dingtalk:cidOona:msgTag"},
+			},
+			SourceMedia: []domain.SourceMedia{
+				{ID: "m1", RemoteID: "@lQLPPerfShot", RemoteMsgID: "msgPerf"},
+			},
+		},
+		{
+			ID:             "dt_triv",
+			Source:         domain.SourceDingTalkDida,
+			DingTalkAnchor: "dingtalk:cidGuan:msgGuan",
+			Fields: []domain.TaskField{
+				{Key: "原话", Value: "先做好社区看板，用户分层"},
+				{Key: "上下文", Value: "关建文：都没有"},
+			},
+		},
+		{
+			ID:             "dt_valid",
+			Source:         domain.SourceDingTalkDida,
+			DingTalkAnchor: "dingtalk:cidProtea:msgPreview",
+			Fields: []domain.TaskField{
+				{Key: "原话", Value: "再加个作品预览，就很方便核对了"},
+				{Key: "上下文", Value: "Protea：[图片消息](mediaId=@lQLPPreview)\nProtea：是不是可以和这个结合起来？"},
+			},
+		},
+	}
+
+	mod := HealDingTalkTasksContext(tasks, []string{"冯彰显", "黄芥子"})
+	if len(mod) != 2 {
+		t.Fatalf("expected exactly 2 legacy tasks healed (dt_tag, dt_triv), got %v", mod)
+	}
+	for _, f := range tasks[1].Fields {
+		if f.Key == "上下文" {
+			t.Fatalf("expected dt_tag contaminated 上下文 to be completely removed, got %q", f.Value)
+		}
+	}
+	if strings.Contains(tasks[1].Description, "performance") || strings.Contains(tasks[1].Description, "陈念鹏") || strings.Contains(tasks[1].Description, "上下文") {
+		t.Fatalf("expected dt_tag Description cleaned of polluted 上下文, got:\n%s", tasks[1].Description)
+	}
+	if !strings.Contains(tasks[1].Description, "dingtalk:cidOona:msgTag") {
+		t.Fatalf("expected dt_tag Description to preserve anchor:\n%s", tasks[1].Description)
+	}
+	if len(tasks[1].SourceMedia) != 0 {
+		t.Fatalf("expected sibling-only SourceMedia stripped from dt_tag, got %+v", tasks[1].SourceMedia)
+	}
+	for _, f := range tasks[2].Fields {
+		if f.Key == "上下文" {
+			t.Fatalf("expected dt_triv trivial 上下文 removed, got %q", f.Value)
+		}
+	}
+	keptValid := false
+	for _, f := range tasks[3].Fields {
+		if f.Key == "上下文" && strings.Contains(f.Value, "@lQLPPreview") && strings.Contains(f.Value, "结合起来") {
+			keptValid = true
+		}
+	}
+	if !keptValid {
+		t.Fatalf("expected genuine related 上下文 on dt_valid preserved, got %+v", tasks[3].Fields)
+	}
+}

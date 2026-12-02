@@ -276,6 +276,7 @@ type Task struct {
 	SourceCategory       string          `json:"sourceCategory,omitempty"`
 	SourceChanged        bool            `json:"sourceChanged"`
 	SourceUpdateMsg      string          `json:"sourceUpdateMsg,omitempty"`
+	DismissedSourceSig   string          `json:"dismissedSourceSig,omitempty"`
 	DingTalkAnchor       string          `json:"dingTalkAnchor,omitempty"`
 	DingTalkCat          string          `json:"dingTalkCat,omitempty"`
 	DingTalkConvType     string          `json:"dingTalkConvType,omitempty"` // group | dm
@@ -451,6 +452,8 @@ type StationProbe struct {
 	IsCustom             bool      `json:"isCustom,omitempty"`
 	ShowInDock           bool      `json:"showInDock"`
 	LaunchMode           string    `json:"launchMode,omitempty"`
+	SupportsNativePTY    bool      `json:"supportsNativePty,omitempty"`
+	SupportedModes       []string  `json:"supportedModes,omitempty"`
 	DesktopReady         bool      `json:"desktopReady,omitempty"`
 	DesktopPath          string    `json:"desktopPath,omitempty"`
 	Protocol             string    `json:"protocol,omitempty"`
@@ -731,6 +734,7 @@ type Snapshot struct {
 	InDND             bool                   `json:"inDnd"`
 	RetentionDue      int                    `json:"retentionDue"`
 	StartupRecovering bool                   `json:"startupRecovering,omitempty"`
+	StateVersion      uint64                 `json:"stateVersion"`
 }
 
 // DispatchRequest carries the preflight form data for single or multi-task dispatch.
@@ -768,13 +772,15 @@ type QuitPlan struct {
 
 // DWSStatus reports live availability of DingTalk Workspace CLI (dws) for direct reply delivery.
 type DWSStatus struct {
-	Ready         bool   `json:"ready"`
-	Checking      bool   `json:"checking,omitempty"`
-	Path          string `json:"path,omitempty"`
-	Version       string `json:"version,omitempty"`
-	Authenticated bool   `json:"authenticated"`
-	CorpName      string `json:"corpName,omitempty"`
-	Reason        string `json:"reason,omitempty"`
+	Ready          bool   `json:"ready"`
+	Checking       bool   `json:"checking,omitempty"`
+	NeedsAuth      bool   `json:"needsAuth,omitempty"`
+	TransientError bool   `json:"transientError,omitempty"`
+	Path           string `json:"path,omitempty"`
+	Version        string `json:"version,omitempty"`
+	Authenticated  bool   `json:"authenticated"`
+	CorpName       string `json:"corpName,omitempty"`
+	Reason         string `json:"reason,omitempty"`
 }
 
 // DingTalkMention represents a DingTalk user to @mention in a group message.

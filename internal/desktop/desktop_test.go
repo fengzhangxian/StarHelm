@@ -5,6 +5,9 @@ package desktop
 import (
 	"bytes"
 	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,5 +103,55 @@ func TestSoundPresetWAVGeneration(t *testing.T) {
 	pHigh := peak(buildPresetWAV("success", 90))
 	if pLow == 0 || pLow >= pHigh {
 		t.Fatalf("expected higher volume to have larger peak: low=%d high=%d", pLow, pHigh)
+	}
+}
+
+func TestEvalEventPriorityCoalescing(t *testing.T) {
+	c := NewController()
+	c.evalMu.Lock()
+	c.evalStateChanged = true
+	c.evalScreens["t1"] = queuedScreen{payload: map[string]any{"taskId": "t1", "screen": "hello"}, prepend: true}
+	c.evalScreenOrder = append(c.evalScreenOrder, "t1")
+	c.evalSteps = append(c.evalSteps, AppEventPayload{Event: "task:step", Payload: map[string]any{"taskId": "t1"}})
+	c.evalQueue = append(c.evalQueue, AppEventPayload{Event: "app:quit-prompt"})
+	c.evalMu.Unlock()
+
+	// Priority order: critical control queue -> state:changed -> coalesced screen (preserving prepend) -> task:step
+	ev1, ok1 := c.popNextEvalEvent()
+	ev2, ok2 := c.popNextEvalEvent()
+	ev3, ok3 := c.popNextEvalEvent()
+	ev4, ok4 := c.popNextEvalEvent()
+	_, ok5 := c.popNextEvalEvent()
+	if !ok1 || ev1.Event != "app:quit-prompt" || !ok2 || ev2.Event != "state:changed" ||
+		!ok3 || ev3.Event != "task:screen" || !ok4 || ev4.Event != "task:step" || ok5 {
+		t.Fatalf("unexpected priority pop sequence: %+v %+v %+v %+v ok5=%v", ev1, ev2, ev3, ev4, ok5)
+	}
+	scrMap, _ := ev3.Payload.(map[string]any)
+	if scrMap["prepend"] != true {
+		t.Fatalf("expected coalesced screen to preserve prepend=true, got %+v", scrMap)
+	}
+}
+
+func TestResolveWebViewUserDataFallbackWhenLocked(t *testing.T) {
+	tmp := t.TempDir()
+	lockDir := filepath.Join(tmp, "星舵 StarHelm", "WebView2", "EBWebView", "Default")
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	lockPath := filepath.Join(lockDir, "LOCK")
+	if err := os.WriteFile(lockPath, []byte("lock"), 0o600); err != nil {
+		t.Fatalf("write lock: %v", err)
+	}
+	if got := resolveWebViewUserDataFallback(tmp, "星舵 StarHelm", 150*time.Millisecond); got != "" {
+		t.Fatalf("expected empty fallback when LOCK is free, got %q", got)
+	}
+	fh, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open lock: %v", err)
+	}
+	defer fh.Close()
+	got := resolveWebViewUserDataFallback(tmp, "星舵 StarHelm", 250*time.Millisecond)
+	if got == "" || !strings.Contains(got, "WebView2-recovery-") {
+		t.Fatalf("expected recovery fallback dir when LOCK is held, got %q", got)
 	}
 }

@@ -26,6 +26,9 @@ func (c *CursorRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 	if strings.TrimSpace(spec.ExecutablePath) == "" {
 		return nil, errors.New("Cursor CLI 未就绪，请先安装 cursor-agent 并执行 cursor-agent login")
 	}
+	if ShouldUseNativePTY(domain.StationCursor, spec.StationOverride.LaunchMode) {
+		return startPTYSession(spec, emit)
+	}
 
 	if strings.EqualFold(strings.TrimSpace(spec.StationOverride.LaunchMode), "acp") {
 		return startACPSession(spec, func(cCtx context.Context, sp RunSpec) *exec.Cmd {

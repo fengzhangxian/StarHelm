@@ -124,6 +124,7 @@ type DingTalkEventMeta struct {
 	IsAtAll       bool
 	IsFileOrMedia bool
 	MediaOwners   map[string]string // resourceId -> true owning messageId (from resourceRefs.download.arguments.message-id or burst source msg)
+	MergedMsgIDs  []string          // earlier message IDs already coalesced into Text so context burst never repeats them
 }
 
 // DingTalkTriageInput is passed to a StarHelm local AI agent to decide whether a DingTalk event
@@ -140,16 +141,18 @@ type DingTalkTriageInput struct {
 
 // DingTalkTriageDecision is the structured JSON verdict produced by the StarHelm AI agent.
 type DingTalkTriageDecision struct {
-	Action       string `json:"action"` // create | progress | complete | skip
-	Reason       string `json:"reason"`
-	TargetTaskID string `json:"targetTaskId,omitempty"`
-	Title        string `json:"title,omitempty"`
-	Category     string `json:"category,omitempty"`
-	Priority     int    `json:"priority,omitempty"`
-	Due          string `json:"due,omitempty"`
-	TodoSummary  string `json:"todoSummary,omitempty"`
-	Acceptance   string `json:"acceptance,omitempty"`
-	ProgressNote string `json:"progressNote,omitempty"`
+	Action              string   `json:"action"` // create | progress | complete | skip
+	Reason              string   `json:"reason"`
+	TargetTaskID        string   `json:"targetTaskId,omitempty"`
+	Title               string   `json:"title,omitempty"`
+	Category            string   `json:"category,omitempty"`
+	Priority            int      `json:"priority,omitempty"`
+	Due                 string   `json:"due,omitempty"`
+	TodoSummary         string   `json:"todoSummary,omitempty"`
+	Acceptance          string   `json:"acceptance,omitempty"`
+	ProgressNote        string   `json:"progressNote,omitempty"`
+	ContextIndices      []string `json:"contextIndices,omitempty"` // e.g. ["C3"] or [] — only messages belonging to THIS same task
+	HasContextSelection bool     `json:"-"`                        // true when AI explicitly provided "contextIndices" in JSON
 }
 
 var (
@@ -185,8 +188,14 @@ var (
 	}
 	dtAtMentionStripRe = regexp.MustCompile(`(?m)(^|[\s，。！？,;:；：(\[【])@[^\s()\]】]+`)
 	dtAtAllRe          = regexp.MustCompile(`(?i)(?:^|[\s，。！？,;:；：(\[【])@(?:所有人|all)(?:$|[\s，。！？,;:；：)\]】])`)
-	dtHTTPURLRe        = regexp.MustCompile(`https?://[^\s\)\]>\"']+`)
-	dtLinkWrapRe       = regexp.MustCompile(`dingtalk://[^\s\)\]>\"']+`)
+	dtHTTPURLRe          = regexp.MustCompile(`https?://[^\s\)\]>\"']+`)
+	dtLinkWrapRe         = regexp.MustCompile(`dingtalk://[^\s\)\]>\"']+`)
+	dtAlidocsIconRe      = regexp.MustCompile(`!\[[^\]]*\]\(https?://img\.alicdn\.com/imgextra/[^)\s]*-(?:96-96|64-64|48-48)\.[^)\s]+\)`)
+	dtEmptyMdLinkRe      = regexp.MustCompile(`\[[^\]]*\]\(\s*\)`)
+	dtSelfMdLinkRe       = regexp.MustCompile(`\[(https?://[^\]\s]+)\]\((https?://[^)\s]+)\)`)
+	dtAlidocsNodeRe      = regexp.MustCompile(`(?i)alidocs\.dingtalk\.com/i/nodes/([A-Za-z0-9_-]+)`)
+	dtAlidocsApplyPermRe = regexp.MustCompile(`(?i)alidocs\.dingtalk\.com/i/u/apply-permission/dentry/([A-Za-z0-9_-]+)`)
+	dtTruncMediaTokRe    = regexp.MustCompile(`\[[^\]]{1,40}\]\((mediaId|fileId)=([A-Za-z0-9@$_=+/\-.]{12,})(?:\.\.\.|…)[ \t]*`)
 )
 
 // IsTrivialDMMessage reports whether a DM message is purely a casual acknowledgement, greeting, or short filler
@@ -1183,21 +1192,18 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 	}
 
 	if len(in.ContextMsgs) > 0 {
-		asc := sortDingTalkMsgsAsc(in.ContextMsgs)
-		if len(asc) > 12 {
-			asc = asc[len(asc)-12:]
-		}
-		b.WriteString("\n【最近会话上下文（按时间旧到新）】\n")
-		for _, cm := range asc {
+		asc := preparePromptContextWindow(in.ContextMsgs)
+		b.WriteString("\n【最近会话上下文（按时间旧到新，C1..Cn 为编号）】\n")
+		for idx, cm := range asc {
 			selfTag := ""
 			if cm.IsSelf {
 				selfTag = "（本人）"
 			}
 			trigTag := ""
-			if in.Meta.MsgID != "" && cm.MsgID == in.Meta.MsgID {
+			if (in.Meta.MsgID != "" && cm.MsgID == in.Meta.MsgID) || sliceContainsStr(in.Meta.MergedMsgIDs, cm.MsgID) {
 				trigTag = " [触发消息]"
 			}
-			b.WriteString(fmt.Sprintf("- [%s] %s%s%s: %s\n", cm.CreatedAt, fallbackStr(cm.Sender, "?"), selfTag, trigTag, truncate(cm.Text, 360)))
+			b.WriteString(fmt.Sprintf("- [C%d | %s] %s%s%s: %s\n", idx+1, cm.CreatedAt, fallbackStr(cm.Sender, "?"), selfTag, trigTag, truncate(CleanDingTalkTextLinks(cm.Text), 360)))
 		}
 	}
 
@@ -1247,9 +1253,10 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 7. 标记完成（action="complete"）：当与已有未完成待办属于同一具体事项且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
 8. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
 9. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
+10. 关联上下文 contextIndices（仅 action="create" 时填写，数组，如 ["C3"] 或 []）：只填写**与本条新待办属于同一具体事项**且为理解或执行本待办所必需的上文编号（如紧邻配图、文件、报错日志或前置铺垫）。**严禁**把同一人前面聊的另一件无关事项、已归属【该会话当前未完成待办】的消息、@其他人 处理的消息、或“好的/都没有/收到”等无关短句选入！若触发消息本身已说清楚，直接返回 []。
 
 请严格返回如下 JSON 格式：
-{"action":"create|progress|complete|skip","reason":"一句话说明判定理由","targetTaskId":"","title":"≤30字动词开头标题","category":"问题排查","priority":3,"due":"YYYY-MM-DD HH:MM 或留空","todoSummary":"一句话写清要做和期望结果（≤60字）","acceptance":"怎么算做完（≤40字，可留空）","progressNote":"【进展】或【完成】说明"}
+{"action":"create|progress|complete|skip","reason":"一句话说明判定理由","targetTaskId":"","title":"≤30字动词开头标题","category":"问题排查","priority":3,"due":"YYYY-MM-DD HH:MM 或留空","todoSummary":"一句话写清要做和期望结果（≤60字）","acceptance":"怎么算做完（≤40字，可留空）","progressNote":"【进展】或【完成】说明","contextIndices":[]}
 `)
 	return b.String()
 }
@@ -1372,6 +1379,15 @@ func parseDingTalkTriageJSON(raw string) (DingTalkTriageDecision, error) {
 	var dec DingTalkTriageDecision
 	if err := json.Unmarshal(blob, &dec); err != nil {
 		return DingTalkTriageDecision{}, err
+	}
+	var rawMap map[string]json.RawMessage
+	if json.Unmarshal(blob, &rawMap) == nil {
+		for k := range rawMap {
+			if strings.EqualFold(k, "contextIndices") {
+				dec.HasContextSelection = true
+				break
+			}
+		}
 	}
 	dec.Action = strings.ToLower(strings.TrimSpace(dec.Action))
 	switch dec.Action {
@@ -1498,15 +1514,46 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 	}
 }
 
-// CleanDingTalkTextLinks unwraps `dingtalk://.../page/link?url=...` links into clean `https://...` URLs
-// and strips noisy duplicate dingtalk:// hybrid panel URLs & decorative 96x96 alicdn icon thumbnails.
+func sliceContainsStr(list []string, target string) bool {
+	if target == "" {
+		return false
+	}
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isNoisyDingTalkIconURL(u string) bool {
+	low := strings.ToLower(u)
+	return strings.Contains(low, "img.alicdn.com/imgextra/") &&
+		(strings.Contains(low, "-96-96.") || strings.Contains(low, "-64-64.") || strings.Contains(low, "-48-48."))
+}
+
+// isRedundantAlidocsApplyPermURL reports whether u is an Alidocs "apply-permission" card button link
+// whose actual document URL (`/i/nodes/<docId>`) is already present in nodeIDs.
+func isRedundantAlidocsApplyPermURL(u string, nodeIDs map[string]bool) bool {
+	if len(nodeIDs) == 0 {
+		return false
+	}
+	if m := dtAlidocsApplyPermRe.FindStringSubmatch(u); len(m) == 2 && nodeIDs[strings.ToLower(m[1])] {
+		return true
+	}
+	return false
+}
+
+// CleanDingTalkTextLinks unwraps `dingtalk://.../page/link?url=...` links into clean `https://...` URLs,
+// strips noisy duplicate dingtalk:// hybrid panel URLs, redundant Alidocs apply-permission button URLs,
+// decorative 96x96 alicdn icon thumbnails, self-linked `[url](url)` wrappers, and duplicate/truncated URL lines.
 func CleanDingTalkTextLinks(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	// Remove decorative 96x96 Alidocs card icons (`![image](https://img.alicdn.com/imgextra/...-96-96.png)`)
-	s = regexp.MustCompile(`!\[[^\]]*\]\(https?://img\.alicdn\.com/imgextra/[^)\s]*-96-96\.[^)\s]+\)`).ReplaceAllString(s, "")
+	s = dtAlidocsIconRe.ReplaceAllString(s, "")
 	// Unwrap dingtalk:// link cards containing a target `url=` or `redirect_url=`
 	var extractedURLs []string
 	s = dtLinkWrapRe.ReplaceAllStringFunc(s, func(tok string) string {
@@ -1514,7 +1561,9 @@ func CleanDingTalkTextLinks(raw string) string {
 			q := u.Query()
 			for _, k := range []string{"url", "redirect_url", "pageUrl"} {
 				if val := strings.TrimSpace(q.Get(k)); strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
-					extractedURLs = append(extractedURLs, val)
+					if !isNoisyDingTalkIconURL(val) {
+						extractedURLs = append(extractedURLs, val)
+					}
 					return ""
 				}
 			}
@@ -1522,17 +1571,103 @@ func CleanDingTalkTextLinks(raw string) string {
 		return ""
 	})
 	// Clean empty markdown links left behind after stripping `dingtalk://` (`[...]()`)
-	s = regexp.MustCompile(`\[[^\]]*\]\(\s*\)`).ReplaceAllString(s, "")
+	s = dtEmptyMdLinkRe.ReplaceAllString(s, "")
+	// Simplify self-linked markdown `[https://foo](https://foo)` into clean `https://foo` so it doesn't waste budget or double-render
+	s = dtSelfMdLinkRe.ReplaceAllStringFunc(s, func(tok string) string {
+		m := dtSelfMdLinkRe.FindStringSubmatch(tok)
+		if len(m) == 3 && m[1] == m[2] {
+			return m[1]
+		}
+		return tok
+	})
+
+	// Remove dangling truncated `[图片消息](mediaId=xxx...` tokens when the complete token with the same prefix already exists!
+	if strings.Contains(s, "mediaId=") || strings.Contains(s, "fileId=") {
+		fullRefs := ExtractDingTalkMediaRefs(s)
+		if len(fullRefs) > 0 {
+			s = dtTruncMediaTokRe.ReplaceAllStringFunc(s, func(tok string) string {
+				m := dtTruncMediaTokRe.FindStringSubmatch(tok)
+				if len(m) == 3 {
+					prefix := m[2]
+					for _, fr := range fullRefs {
+						if len(fr.ResourceID) > len(prefix) && strings.HasPrefix(fr.ResourceID, prefix) {
+							return ""
+						}
+					}
+				}
+				return tok
+			})
+		}
+	}
+
+	// Collect all Alidocs node document IDs across text + extracted URLs so redundant apply-permission button links can be dropped.
+	nodeIDs := map[string]bool{}
+	collectNodes := func(src string) {
+		for _, m := range dtAlidocsNodeRe.FindAllStringSubmatch(src, -1) {
+			if len(m) == 2 {
+				nodeIDs[strings.ToLower(m[1])] = true
+			}
+		}
+	}
+	collectNodes(s)
 	for _, eu := range extractedURLs {
+		collectNodes(eu)
+	}
+
+	seenExtracted := map[string]bool{}
+	for _, eu := range extractedURLs {
+		eu = strings.TrimRight(strings.TrimSpace(eu), ".,;。，；")
+		if eu == "" || seenExtracted[eu] || isNoisyDingTalkIconURL(eu) || isRedundantAlidocsApplyPermURL(eu, nodeIDs) {
+			continue
+		}
+		seenExtracted[eu] = true
 		if !strings.Contains(s, eu) {
 			s = strings.TrimSpace(s) + "\n" + eu
 		}
 	}
-	// Collapse excessive blank lines
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+
+	rawLines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	// Pre-collect all complete (non-truncated) URLs so any half-truncated duplicate URL line (`https://...?foo...`) can be removed.
+	var completeURLs []string
+	for _, ln := range rawLines {
+		tr := strings.TrimSpace(ln)
+		if tr == "" {
+			continue
+		}
+		for _, u := range dtHTTPURLRe.FindAllString(tr, -1) {
+			u = strings.TrimRight(u, ".,;。，；")
+			if strings.HasSuffix(u, "...") || strings.HasSuffix(u, "…") {
+				continue
+			}
+			completeURLs = append(completeURLs, u)
+		}
+	}
+	isTruncatedDupOfComplete := func(candidate string) bool {
+		cand := strings.TrimPrefix(strings.TrimSpace(candidate), "[")
+		var prefix string
+		if strings.HasSuffix(cand, "...") {
+			prefix = strings.TrimSuffix(cand, "...")
+		} else if strings.HasSuffix(cand, "…") {
+			prefix = strings.TrimSuffix(cand, "…")
+		} else {
+			return false
+		}
+		if len(prefix) < 16 || (!strings.HasPrefix(prefix, "http://") && !strings.HasPrefix(prefix, "https://")) {
+			return false
+		}
+		for _, full := range completeURLs {
+			if len(full) > len(prefix) && strings.HasPrefix(full, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var out []string
+	seenStandaloneURL := map[string]bool{}
 	prevEmpty := false
-	for _, ln := range lines {
+	prevNonEmpty := ""
+	for _, ln := range rawLines {
 		tr := strings.TrimSpace(ln)
 		if tr == "" {
 			if !prevEmpty && len(out) > 0 {
@@ -1541,34 +1676,349 @@ func CleanDingTalkTextLinks(raw string) string {
 			}
 			continue
 		}
+		// Strip dangling unclosed truncated markdown link line (`[https://...?if...`)
+		if strings.HasPrefix(tr, "[http") && !strings.Contains(tr, "]") && (strings.HasSuffix(tr, "...") || strings.HasSuffix(tr, "…")) {
+			if isTruncatedDupOfComplete(tr) {
+				continue
+			}
+			tr = strings.TrimPrefix(tr, "[")
+		}
+		// Standalone URL line deduplication & noise filtering
+		if strings.HasPrefix(tr, "http://") || strings.HasPrefix(tr, "https://") {
+			if !strings.ContainsAny(tr, " \t") {
+				u := strings.TrimRight(tr, ".,;。，；")
+				if isNoisyDingTalkIconURL(u) || isRedundantAlidocsApplyPermURL(u, nodeIDs) || isTruncatedDupOfComplete(u) {
+					continue
+				}
+				if seenStandaloneURL[u] {
+					continue
+				}
+				seenStandaloneURL[u] = true
+			}
+		}
+		if tr == prevNonEmpty {
+			continue
+		}
 		out = append(out, tr)
+		prevNonEmpty = tr
 		prevEmpty = false
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
-// SelectRelevantContextBurst picks the immediately relevant surrounding context messages (ordered oldest -> newest)
-// before the triggering message:
-// - consecutive same-sender burst messages within 10 minutes before `meta` (fixes `原话: ok` when real request was 1-2 lines earlier!)
-// - any recent message within 5 minutes before `meta` carrying media/files/URLs when `meta` itself has none or is short/refers to an image/file.
-func SelectRelevantContextBurst(meta DingTalkEventMeta, ctxMsgs []DingTalkEventMeta) []DingTalkEventMeta {
+// truncatePreservingTokens truncates s to at most maxRunes without leaving a half-chopped HTTP URL
+// or unclosed Markdown link (`[label](url`) at the cut boundary.
+func truncatePreservingTokens(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= maxRunes || maxRunes <= 0 {
+		return s
+	}
+	cut := string(runes[:maxRunes])
+	// If truncation split a URL or `[http...` token mid-word, trim back to before that token
+	nextRune := runes[maxRunes]
+	if nextRune != ' ' && nextRune != '\t' && nextRune != '\n' && nextRune != '\r' {
+		if idx := strings.LastIndexAny(cut, " \t\n\r"); idx >= 0 {
+			tail := cut[idx+1:]
+			if strings.HasPrefix(tail, "http://") || strings.HasPrefix(tail, "https://") ||
+				strings.HasPrefix(tail, "[http://") || strings.HasPrefix(tail, "[https://") {
+				cut = cut[:idx]
+			}
+		} else if strings.HasPrefix(cut, "http://") || strings.HasPrefix(cut, "https://") {
+			// Single giant URL line — keep intact prefix via fallback below
+			return truncate(s, maxRunes)
+		}
+	}
+	// If truncation left an unclosed markdown link `[...` or `[...](...`, trim back before `[`
+	if lastOpen := strings.LastIndex(cut, "["); lastOpen >= 0 {
+		after := cut[lastOpen:]
+		if !strings.Contains(after, ")") && (strings.Contains(after, "http://") || strings.Contains(after, "https://") || strings.Contains(after, "](")) {
+			cut = cut[:lastOpen]
+		}
+	}
+	cut = strings.TrimRight(cut, " \t\n\r")
+	if cut == "" {
+		return truncate(s, maxRunes)
+	}
+	return cut + "..."
+}
+
+// isDingTalkTextCoveredBy reports whether every substantive line of candidate already appears in container
+// (preventing burst-merged messages in `原话` from being duplicated again under `上下文`).
+func isDingTalkTextCoveredBy(candidate, container string) bool {
+	cand := strings.TrimSpace(candidate)
+	cont := strings.TrimSpace(container)
+	if cand == "" {
+		return true
+	}
+	if cont == "" {
+		return false
+	}
+	if cand == cont {
+		return true
+	}
+	var contLines []string
+	for _, ln := range strings.Split(strings.ReplaceAll(cont, "\r\n", "\n"), "\n") {
+		if tr := strings.TrimSpace(ln); tr != "" {
+			contLines = append(contLines, tr)
+		}
+	}
+	if len(contLines) == 0 {
+		return false
+	}
+	checked := 0
+	for _, ln := range strings.Split(strings.ReplaceAll(cand, "\r\n", "\n"), "\n") {
+		tr := strings.TrimSpace(ln)
+		if tr == "" {
+			continue
+		}
+		checked++
+		norm := strings.TrimPrefix(tr, "[")
+		truncatedLine := false
+		if strings.HasSuffix(norm, "...") {
+			norm = strings.TrimSuffix(norm, "...")
+			truncatedLine = true
+		} else if strings.HasSuffix(norm, "…") {
+			norm = strings.TrimSuffix(norm, "…")
+			truncatedLine = true
+		}
+		matched := false
+		for _, cl := range contLines {
+			if cl == tr || cl == norm {
+				matched = true
+				break
+			}
+			if truncatedLine && len([]rune(norm)) >= 12 && strings.HasPrefix(cl, norm) {
+				matched = true
+				break
+			}
+			if len([]rune(tr)) >= 12 && strings.Contains(cl, tr) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return checked > 0
+}
+
+func preparePromptContextWindow(ctxMsgs []DingTalkEventMeta) []DingTalkEventMeta {
+	asc := sortDingTalkMsgsAsc(ctxMsgs)
+	if len(asc) > 12 {
+		asc = asc[len(asc)-12:]
+	}
+	return asc
+}
+
+var (
+	dtAtTargetRe        = regexp.MustCompile(`@([^\s@，,。！？!?：:；;]+)`)
+	dtMediaTokenStripRe = regexp.MustCompile(`\[[^\]]*\]\((?:mediaId|fileId|videoId|downloadCode)=[^)]+\)`)
+)
+
+// isDingTalkDirectedAtOtherOnly reports whether text explicitly @mentions someone else (e.g. `@陈念鹏`)
+// without mentioning any of the current user's aliases or `@所有人`.
+func isDingTalkDirectedAtOtherOnly(text string, selfAliases []string) bool {
+	// Strip media/file tokens (`[图片消息](mediaId=@lQLP...)`) so `@` inside resource IDs never false-triggers!
+	clean := dtMediaTokenStripRe.ReplaceAllString(CleanDingTalkTextLinks(text), " ")
+	matches := dtAtTargetRe.FindAllStringSubmatchIndex(clean, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	normAliases := make([]string, 0, len(selfAliases))
+	for _, a := range selfAliases {
+		if s := strings.ToLower(strings.TrimSpace(a)); s != "" {
+			normAliases = append(normAliases, s)
+		}
+	}
+	if len(normAliases) == 0 {
+		return false
+	}
+	validMentions := 0
+	for _, loc := range matches {
+		if len(loc) < 4 {
+			continue
+		}
+		// Ignore `@` preceded by ASCII word char or `=` (e.g. email@domain or mediaId=@lQLP...)
+		if loc[0] > 0 {
+			prev := clean[loc[0]-1]
+			if prev == '=' || (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '.' {
+				continue
+			}
+		}
+		target := strings.ToLower(strings.TrimSpace(clean[loc[2]:loc[3]]))
+		if target == "" {
+			continue
+		}
+		validMentions++
+		if strings.Contains(target, "所有人") || target == "all" {
+			return false
+		}
+		for _, alias := range normAliases {
+			if strings.Contains(target, alias) || strings.Contains(alias, target) {
+				return false
+			}
+		}
+	}
+	return validMentions > 0
+}
+
+func isTrivialContextChatter(text string) bool {
+	plain := strings.TrimSpace(stripMediaTokensForTitle(CleanDingTalkTextLinks(text)))
+	if plain == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimRight(plain, "。！!？?~～哈啊呀哦啦咯"))
+	if dtDMAckMsgs[low] || dtTrivialMsgs[low] {
+		return true
+	}
+	switch low {
+	case "都没有", "没有", "都没", "不是", "是的", "对", "对的", "可以", "行", "行吧", "没问题", "还没", "还没有":
+		return true
+	}
+	return false
+}
+
+func collectOccupiedDingTalkMsgIDs(tasks ...[]domain.Task) map[string]bool {
+	out := map[string]bool{}
+	addAnchor := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if !strings.HasPrefix(raw, "dingtalk:") {
+			return
+		}
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) == 3 && strings.TrimSpace(parts[2]) != "" {
+			out[strings.TrimSpace(parts[2])] = true
+		}
+	}
+	for _, list := range tasks {
+		for _, t := range list {
+			addAnchor(t.DingTalkAnchor)
+			addAnchor(t.ExternalID)
+			for _, f := range t.Fields {
+				if f.Key == "会话锚点" || f.Key == "锚点" {
+					addAnchor(f.Value)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func dingTalkMetaNeedsPrecedingContext(meta DingTalkEventMeta) bool {
+	metaText := strings.TrimSpace(meta.Text)
+	plain := strings.TrimSpace(stripMediaTokensForTitle(CleanDingTalkTextLinks(metaText)))
+	// Strip trailing @mentions so `@冯彰显(冯彰显(黄芥子))` does not inflate rune count of short messages.
+	plainNoAt := strings.TrimSpace(dtAtTargetRe.ReplaceAllString(plain, ""))
+	if meta.IsReply || len([]rune(plainNoAt)) <= 24 {
+		return true
+	}
+	for _, kw := range []string{"图", "截图", "文件", "文档", "视频", "附件", "链接", "这个", "这几个", "上面", "上方", "这条", "那版", "那一版", "结合", "看下", "帮看", "详见"} {
+		if strings.Contains(plainNoAt, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveSelectedContextMsgs chooses ONLY the context messages that genuinely belong to the same task:
+//  1. When the AI triage agent explicitly returned `contextIndices` (even `[]`), honor its semantic selection
+//     while still guarding against trigger duplicates, bot messages, and messages already anchored to another task.
+//  2. Otherwise (offline fallback / legacy callers), apply tightened deterministic burst rules that refuse to
+//     pull unrelated earlier topics, messages owned by other tasks, `@other` messages, or trivial chatter.
+func ResolveSelectedContextMsgs(meta DingTalkEventMeta, dec DingTalkTriageDecision, ctxMsgs []DingTalkEventMeta, existingTasks, recentClosedTasks []domain.Task, selfAliases []string) []DingTalkEventMeta {
 	if len(ctxMsgs) == 0 {
+		return nil
+	}
+	occupied := collectOccupiedDingTalkMsgIDs(existingTasks, recentClosedTasks)
+	if !dec.HasContextSelection {
+		return selectRelevantContextBurstFiltered(meta, ctxMsgs, occupied, selfAliases)
+	}
+	if len(dec.ContextIndices) == 0 {
+		return nil
+	}
+	asc := preparePromptContextWindow(ctxMsgs)
+	excluded := map[string]bool{}
+	if meta.MsgID != "" {
+		excluded[meta.MsgID] = true
+	}
+	for _, mid := range meta.MergedMsgIDs {
+		if mid = strings.TrimSpace(mid); mid != "" {
+			excluded[mid] = true
+		}
+	}
+	for mid := range occupied {
+		excluded[mid] = true
+	}
+
+	pickedIdx := map[int]bool{}
+	for _, rawTok := range dec.ContextIndices {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" {
+			continue
+		}
+		tokClean := strings.TrimPrefix(strings.TrimPrefix(strings.ToUpper(tok), "C"), "#")
+		if n, err := strconv.Atoi(tokClean); err == nil && n >= 1 && n <= len(asc) {
+			pickedIdx[n-1] = true
+			continue
+		}
+		for i, cm := range asc {
+			if cm.MsgID != "" && cm.MsgID == tok {
+				pickedIdx[i] = true
+				break
+			}
+		}
+	}
+	var out []DingTalkEventMeta
+	for i, cm := range asc {
+		if !pickedIdx[i] {
+			continue
+		}
+		if cm.IsBot || (cm.MsgID != "" && excluded[cm.MsgID]) {
+			continue
+		}
+		if isDingTalkDirectedAtOtherOnly(cm.Text, selfAliases) {
+			continue
+		}
+		out = append(out, cm)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+// SelectRelevantContextBurst picks the immediately relevant surrounding context messages (ordered oldest -> newest)
+// before the triggering message when AI semantic selection is unavailable.
+func SelectRelevantContextBurst(meta DingTalkEventMeta, ctxMsgs []DingTalkEventMeta) []DingTalkEventMeta {
+	return selectRelevantContextBurstFiltered(meta, ctxMsgs, nil, nil)
+}
+
+func selectRelevantContextBurstFiltered(meta DingTalkEventMeta, ctxMsgs []DingTalkEventMeta, occupiedMsgIDs map[string]bool, selfAliases []string) []DingTalkEventMeta {
+	if len(ctxMsgs) == 0 {
+		return nil
+	}
+	if !dingTalkMetaNeedsPrecedingContext(meta) {
 		return nil
 	}
 	asc := sortDingTalkMsgsAsc(ctxMsgs)
 	metaTS, hasMetaTS := ParseDingTalkTime(meta.CreatedAt)
-	metaText := strings.TrimSpace(meta.Text)
-	metaIsShortOrRef := len([]rune(stripMediaTokensForTitle(metaText))) <= 24 ||
-		strings.Contains(metaText, "图") || strings.Contains(metaText, "文件") ||
-		strings.Contains(metaText, "文档") || strings.Contains(metaText, "视频") ||
-		strings.Contains(metaText, "这个") || strings.Contains(metaText, "上面") ||
-		strings.Contains(metaText, "那版") || strings.Contains(metaText, "那一版") ||
-		meta.IsReply
 
-	// Locate trigger position (or end of list)
+	excludedIDs := map[string]bool{}
+	if meta.MsgID != "" {
+		excludedIDs[meta.MsgID] = true
+	}
+	for _, mid := range meta.MergedMsgIDs {
+		if mid = strings.TrimSpace(mid); mid != "" {
+			excludedIDs[mid] = true
+		}
+	}
+
+	// Anchor at the earliest message in asc belonging to this trigger/burst so context only picks strictly earlier messages.
 	trigIdx := len(asc)
 	for i, cm := range asc {
-		if meta.MsgID != "" && cm.MsgID == meta.MsgID {
+		if cm.MsgID != "" && excludedIDs[cm.MsgID] {
 			trigIdx = i
 			break
 		}
@@ -1576,7 +2026,15 @@ func SelectRelevantContextBurst(meta DingTalkEventMeta, ctxMsgs []DingTalkEventM
 	var picked []DingTalkEventMeta
 	for i := trigIdx - 1; i >= 0 && len(picked) < 4; i-- {
 		cm := asc[i]
-		if cm.IsBot || (meta.MsgID != "" && cm.MsgID == meta.MsgID) {
+		if cm.IsBot || (cm.MsgID != "" && excludedIDs[cm.MsgID]) {
+			continue
+		}
+		// Never cross a message that already owns another task!
+		if cm.MsgID != "" && occupiedMsgIDs[cm.MsgID] {
+			break
+		}
+		// Skip unrelated messages directed exclusively at someone else (`@陈念鹏 ...`)
+		if isDingTalkDirectedAtOtherOnly(cm.Text, selfAliases) {
 			continue
 		}
 		cmTS, hasCmTS := ParseDingTalkTime(cm.CreatedAt)
@@ -1586,13 +2044,16 @@ func SelectRelevantContextBurst(meta DingTalkEventMeta, ctxMsgs []DingTalkEventM
 				continue
 			}
 		}
-		sameSender := meta.Sender != "" && cm.Sender == meta.Sender
 		hasRichAsset := cm.IsFileOrMedia || len(ExtractDingTalkMediaRefs(cm.Text)) > 0 || dtHTTPURLRe.MatchString(cm.Text)
+		if !hasRichAsset && isTrivialContextChatter(cm.Text) {
+			continue
+		}
+		sameSender := meta.Sender != "" && cm.Sender == meta.Sender
 		if sameSender {
 			picked = append(picked, cm)
 			continue
 		}
-		if metaIsShortOrRef && hasRichAsset {
+		if hasRichAsset {
 			if !hasMetaTS || !hasCmTS || metaTS.Sub(cmTS) <= 5*time.Minute {
 				picked = append(picked, cm)
 			}
@@ -1608,6 +2069,16 @@ func SelectRelevantContextBurst(meta DingTalkEventMeta, ctxMsgs []DingTalkEventM
 // FormatDingTalkTaskBody formats a clean, standardized DingTalk task body with anchor metadata,
 // preserving relevant preceding context messages, embedded media/file/video tokens, and actionable URLs.
 func FormatDingTalkTaskBody(meta DingTalkEventMeta, dec DingTalkTriageDecision, ctxMsgsOpt ...[]DingTalkEventMeta) string {
+	var ctxMsgs []DingTalkEventMeta
+	if len(ctxMsgsOpt) > 0 {
+		ctxMsgs = ctxMsgsOpt[0]
+	}
+	burst := ResolveSelectedContextMsgs(meta, dec, ctxMsgs, nil, nil, nil)
+	return FormatDingTalkTaskBodyWithContext(meta, dec, burst)
+}
+
+// FormatDingTalkTaskBodyWithContext formats a DingTalk task body using an already-filtered relevant context slice.
+func FormatDingTalkTaskBodyWithContext(meta DingTalkEventMeta, dec DingTalkTriageDecision, burst []DingTalkEventMeta) string {
 	ch := fallbackStr(meta.ConvName, "单聊")
 	var tm string
 	if parsed, ok := ParseDingTalkTime(meta.CreatedAt); ok {
@@ -1618,50 +2089,47 @@ func FormatDingTalkTaskBody(meta DingTalkEventMeta, dec DingTalkTriageDecision, 
 		tm = time.Now().Local().Format("01-02 15:04")
 	}
 
-	var ctxMsgs []DingTalkEventMeta
-	if len(ctxMsgsOpt) > 0 {
-		ctxMsgs = ctxMsgsOpt[0]
-	}
-	burst := SelectRelevantContextBurst(meta, ctxMsgs)
-
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("钉钉 · %s\n", ch))
 	b.WriteString(fmt.Sprintf("%s · %s\n\n", fallbackStr(meta.Sender, "同事"), tm))
 	b.WriteString("要做\n")
-	b.WriteString(fallbackStr(strings.TrimSpace(dec.TodoSummary), truncate(CleanDingTalkTextLinks(meta.Text), 100)) + "\n")
+	rawText := CleanDingTalkTextLinks(meta.Text)
+	b.WriteString(fallbackStr(strings.TrimSpace(dec.TodoSummary), truncate(rawText, 100)) + "\n")
 	if strings.TrimSpace(dec.Acceptance) != "" {
 		b.WriteString("验收：" + strings.TrimSpace(dec.Acceptance) + "\n")
 	}
 
 	b.WriteString("\n原话\n")
-	rawText := CleanDingTalkTextLinks(meta.Text)
-	origQuote := truncate(rawText, 800)
-	// Rescue any media/file/video tokens or actionable HTTP URLs truncated past 800 runes
+	origQuote := truncatePreservingTokens(rawText, 1200)
+	// Rescue any media/file/video tokens or actionable HTTP URLs truncated past 1200 runes (deduplicated!)
 	for _, ref := range ExtractDingTalkMediaRefs(rawText) {
 		if !strings.Contains(origQuote, ref.ResourceID) {
 			lbl := fallbackStr(ref.Label, "附件消息")
 			origQuote += fmt.Sprintf("\n[%s](%s=%s)", lbl, ref.IDType, ref.ResourceID)
 		}
 	}
+	seenRescuedURL := map[string]bool{}
 	for _, rawURL := range dtHTTPURLRe.FindAllString(rawText, -1) {
 		u := strings.TrimRight(rawURL, ".,;。，；")
-		if u != "" && !strings.Contains(origQuote, u) {
-			origQuote += "\n" + u
+		if u == "" || seenRescuedURL[u] || strings.Contains(origQuote, u) {
+			continue
 		}
+		seenRescuedURL[u] = true
+		origQuote += "\n" + u
 	}
 	b.WriteString(origQuote)
 
-	// Include quoted message or relevant preceding burst messages (including their media/files/links) in 上下文
+	// Include quoted message or relevant preceding burst messages (excluding anything already covered by 原话) in 上下文
 	var ctxLines []string
-	if q := CleanDingTalkTextLinks(meta.QuotedText); q != "" && !strings.Contains(origQuote, q) {
-		ctxLines = append(ctxLines, "引用："+truncate(q, 300))
+	if q := CleanDingTalkTextLinks(meta.QuotedText); q != "" && !isDingTalkTextCoveredBy(q, rawText) {
+		ctxLines = append(ctxLines, "引用："+truncatePreservingTokens(q, 300))
 	}
 	for _, bm := range burst {
 		cleanBm := CleanDingTalkTextLinks(bm.Text)
-		if cleanBm == "" || cleanBm == rawText {
+		if cleanBm == "" || isDingTalkTextCoveredBy(cleanBm, rawText) {
 			continue
 		}
-		line := fmt.Sprintf("%s：%s", fallbackStr(bm.Sender, "同事"), truncate(cleanBm, 360))
+		line := fmt.Sprintf("%s：%s", fallbackStr(bm.Sender, "同事"), truncatePreservingTokens(cleanBm, 360))
 		// Rescue any media/file tokens from burst message if truncated
 		for _, ref := range ExtractDingTalkMediaRefs(cleanBm) {
 			if !strings.Contains(line, ref.ResourceID) {

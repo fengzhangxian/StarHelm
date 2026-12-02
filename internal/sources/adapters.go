@@ -799,7 +799,7 @@ func (d *DidaAdapter) AddComment(ctx context.Context, cfg domain.AppSettings, ta
 		return domain.TaskComment{}, errors.New("缺少滴答清单 project_id 或 task_id")
 	}
 	client := NewMCPClient(ep, cfg.DidaToken, 12*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
-	clean := truncate(strings.TrimSpace(content), 1020)
+	clean := truncate(StripInternalStationTag(content), 1020)
 	raw, err := client.CallTool(ctx, "add_comment", map[string]any{
 		"project_id": task.SourceProjectID,
 		"task_id":    task.ExternalID,
@@ -994,11 +994,11 @@ func (d *DidaAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSetting
 		return "", "", errors.New("缺少滴答清单 project_id 或 task_id")
 	}
 	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
-	if strings.TrimSpace(note) != "" {
+	if cleanNote := StripInternalStationTag(note); cleanNote != "" {
 		if _, err := client.CallTool(ctx, "add_comment", map[string]any{
 			"project_id": task.SourceProjectID,
 			"task_id":    task.ExternalID,
-			"title":      truncate(strings.TrimSpace(note), 1020),
+			"title":      truncate(cleanNote, 1020),
 		}); err != nil {
 			return "", "", fmt.Errorf("关闭前追加滴答备注失败: %w", err)
 		}
@@ -2028,22 +2028,86 @@ func (y *YunxiaoAdapter) resolveTargetStatus(ctx context.Context, cfg domain.App
 	return statusID, statusName
 }
 
+// isYunxiaoRecycledOrDeletedErr detects when a Yunxiao work item was already moved to the Recycle Bin or
+// deleted remotely, so closing/archiving it locally (or inside a batch) completes cleanly instead of failing forever.
+func isYunxiaoRecycledOrDeletedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "已进回收站") ||
+		strings.Contains(msg, "回收站") ||
+		strings.Contains(msg, "已删除") ||
+		strings.Contains(msg, "工作项不存在") ||
+		strings.Contains(msg, "work item not found") ||
+		strings.Contains(msg, "workitem not found") ||
+		strings.Contains(msg, "not_found")
+}
+
+// humanizeYunxiaoErr strips raw MCP/API/errorCode/Suggestion boilerplate from Yunxiao tool errors
+// so user-facing notices stay concise and readable instead of dumping internal stack/code text.
+func humanizeYunxiaoErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(err.Error())
+	low := strings.ToLower(raw)
+	switch {
+	case isYunxiaoRecycledOrDeletedErr(err):
+		return "原平台工作项已进回收站或已被删除"
+	case strings.Contains(low, "context deadline exceeded") || strings.Contains(low, "timeout") || strings.Contains(low, "timed out"):
+		return "云效接口请求超时，请稍后重试"
+	case strings.Contains(low, "connection refused") || strings.Contains(low, "no such host") || strings.Contains(low, "dial tcp") || strings.Contains(low, "eof"):
+		return "云效网络连接异常，请检查网络后重试"
+	case strings.Contains(low, "401") || strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid token"):
+		return "云效授权凭证已失效，请在设置中更新 Token"
+	case strings.Contains(low, "403") || strings.Contains(low, "forbidden") || strings.Contains(raw, "无权限"):
+		return "当前账号无权操作该云效工作项"
+	case strings.Contains(low, "429") || strings.Contains(low, "rate limit"):
+		return "云效请求过于频繁，请稍后重试"
+	}
+	// Extract the human-readable Chinese/API reason if present, stripping errorCode & Suggestion tails.
+	s := raw
+	for _, marker := range []string{"Yunxiao API error", "API error"} {
+		if idx := strings.LastIndex(s, marker); idx >= 0 {
+			rest := s[idx+len(marker):]
+			if colon := strings.Index(rest, ":"); colon >= 0 {
+				s = strings.TrimSpace(rest[colon+1:])
+			}
+		}
+	}
+	for _, cut := range []string{"\nerrorCode:", " errorCode:", "\nSuggestion:", " Suggestion:"} {
+		if idx := strings.Index(s, cut); idx >= 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+	}
+	s = strings.TrimPrefix(s, "操作失败，")
+	s = strings.TrimSpace(s)
+	if s == "" || strings.Contains(strings.ToLower(s), "mcp tool ") || strings.Contains(strings.ToLower(s), "couldn't run") {
+		return "云效同步暂时失败，请稍后重试"
+	}
+	return truncate(s, 120)
+}
+
 // CloseRemoteTask posts an optional comment and transitions a Yunxiao work item to the chosen workflow status
 // (defaulting to 已修复 for defects or 已完成/开发完成 for tasks/reqs instead of blindly forcing 已关闭).
 func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
 	if task.SourceOrgID == "" || task.ExternalID == "" {
-		return "", "", errors.New("缺少云效 organizationId 或 workItemId")
+		return "", "", errors.New("缺少云效组织或工作项信息，请重新同步任务后再试")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
 	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
-	if strings.TrimSpace(note) != "" {
+	if cleanNote := StripInternalStationTag(note); cleanNote != "" {
 		if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
 			"organizationId": task.SourceOrgID,
 			"workItemId":     task.ExternalID,
 			"formatType":     "MARKDOWN",
-			"content":        strings.TrimSpace(note),
+			"content":        cleanNote,
 		}); err != nil {
-			return "", "", fmt.Errorf("关闭前发表云效评论失败: %w", err)
+			if isYunxiaoRecycledOrDeletedErr(err) {
+				return "recycled", "原平台已进回收站", nil
+			}
+			return "", "", fmt.Errorf("发表云效评论失败（%s）", humanizeYunxiaoErr(err))
 		}
 	}
 	closeStatusID, closeStatusName := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
@@ -2054,7 +2118,10 @@ func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSett
 			"status": closeStatusID,
 		},
 	}); err != nil {
-		return "", "", fmt.Errorf("云效工作项流转「%s」失败: %w", closeStatusName, err)
+		if isYunxiaoRecycledOrDeletedErr(err) {
+			return "recycled", "原平台已进回收站", nil
+		}
+		return "", "", fmt.Errorf("流转「%s」失败（%s）", closeStatusName, humanizeYunxiaoErr(err))
 	}
 	return closeStatusID, closeStatusName, nil
 }
@@ -2063,19 +2130,23 @@ func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSett
 func (y *YunxiaoAdapter) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, string, error) {
 	ep := resolveYunxiaoEndpoint(cfg)
 	if task.SourceOrgID == "" || task.ExternalID == "" {
-		return "", "", "", errors.New("缺少云效 organizationId 或 workItemId")
+		return "", "", "", errors.New("缺少云效组织或工作项信息，请重新同步任务后再试")
 	}
 	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
 
-	commented := strings.TrimSpace(note) != ""
+	cleanNote := StripInternalStationTag(note)
+	commented := cleanNote != ""
 	if commented {
 		if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
 			"organizationId": task.SourceOrgID,
 			"workItemId":     task.ExternalID,
 			"formatType":     "MARKDOWN",
-			"content":        strings.TrimSpace(note),
+			"content":        cleanNote,
 		}); err != nil {
-			return "", "", "", fmt.Errorf("云效发表评论失败: %w", err)
+			if isYunxiaoRecycledOrDeletedErr(err) {
+				return "recycled", "原平台已进回收站", "原平台工作项已进回收站，已跳过远端回写并完成本地归档。", nil
+			}
+			return "", "", "", fmt.Errorf("发表云效评论失败（%s）", humanizeYunxiaoErr(err))
 		}
 	}
 
@@ -2087,8 +2158,11 @@ func (y *YunxiaoAdapter) WritebackWithStatus(ctx context.Context, cfg domain.App
 			"status": nextStatusID,
 		},
 	}); err != nil {
+		if isYunxiaoRecycledOrDeletedErr(err) {
+			return "recycled", "原平台已进回收站", "原平台工作项已进回收站，已跳过远端回写并完成本地归档。", nil
+		}
 		if !commented {
-			return "", "", "", fmt.Errorf("云效工作项流转「%s」失败: %w", nextStatusName, err)
+			return "", "", "", fmt.Errorf("流转「%s」失败（%s）", nextStatusName, humanizeYunxiaoErr(err))
 		}
 		return "", "", fmt.Sprintf("已发表云效评论，但自动流转「%s」失败，请按需在云效手工流转。", nextStatusName), nil
 	}

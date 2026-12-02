@@ -20,7 +20,27 @@ import (
 
 const frontendURL = "mygo://localhost/"
 
-// Preload bridge exposing window.starhelmCall strictly to the embedded mygo://localhost/ page (§4.9).
+// PtyChunkPayload streams coalesced raw ANSI/UTF-8 bytes from a StarHelm-managed ConPTY/PTY to xterm.js
+// via mygo.Event (fire-and-forget Window.enqueue batching, zero CDP Page.Eval round-trip blocking).
+type PtyChunkPayload struct {
+	TaskID string `json:"taskId"`
+	Seq    uint64 `json:"seq"`
+	Data   string `json:"data"`
+	Reset  bool   `json:"reset,omitempty"`
+}
+
+var ptyChunkEvent = mygo.NewEvent[PtyChunkPayload]("starhelm:pty")
+
+// AppEventPayload streams non-PTY UI events via mygo.Event (fire-and-forget Window.enqueue batching),
+// eliminating blocking CDP Page.Eval round-trips that could stall permanently on renderer hiccups or modal loops.
+type AppEventPayload struct {
+	Event   string `json:"event"`
+	Payload any    `json:"payload,omitempty"`
+}
+
+var appEvent = mygo.NewEvent[AppEventPayload]("starhelm:event")
+
+// Preload bridge exposing window.starhelmCall and window.starhelmOnPty strictly to the embedded mygo://localhost/ page (§4.9).
 const bridgeScript = `
 (() => {
   if (window !== window.top || !window.mygo) return;
@@ -29,6 +49,20 @@ const bridgeScript = `
   Object.defineProperty(window, 'starhelmCall', {
     value: (action, payload) => window.mygo.call('StarHelm.Call', action, payload ?? null)
   });
+  Object.defineProperty(window, 'starhelmOnPty', {
+    value: (listener) => typeof window.mygo.on === 'function' ? window.mygo.on('starhelm:pty', listener) : () => {}
+  });
+  if (typeof window.mygo.on === 'function') {
+    window.mygo.on('starhelm:event', (ev) => {
+      if (!ev || !ev.event) return;
+      if (typeof window.__starhelmEvent === 'function') {
+        try { window.__starhelmEvent(ev.event, ev.payload ?? null); } catch (_) {}
+      } else {
+        const q = window.__starhelmEventBacklog || (window.__starhelmEventBacklog = []);
+        if (q.length < 64) q.push(ev);
+      }
+    });
+  }
 })();`
 
 type Options struct {
@@ -60,15 +94,23 @@ type Controller struct {
 	lastBadge      atomic.Bool
 	dialogBusy     atomic.Bool
 	pendingShow    atomic.Bool
+	pageTrusted    atomic.Bool
 
 	evalMu           sync.Mutex
 	evalNotify       chan struct{}
-	evalQueue        []string
+	evalQueue        []AppEventPayload
 	evalStateChanged bool
+	evalStateVersion uint64
 	evalScreens      map[string]queuedScreen
 	evalScreenOrder  []string
-	evalSteps        []string
+	evalSteps        []AppEventPayload
 	evalOnce         sync.Once
+	trayMu           sync.Mutex
+	trayNotify       chan struct{}
+	trayOnce         sync.Once
+	trayPendingTip   string
+	trayPendingAttn  bool
+	trayPendingDirty bool
 	dropMu           sync.Mutex
 	droppedPaths     map[string]time.Time
 	mu               sync.Mutex
@@ -80,6 +122,7 @@ func NewController() *Controller {
 	c := &Controller{
 		evalNotify:   make(chan struct{}, 1),
 		evalScreens:  map[string]queuedScreen{},
+		trayNotify:   make(chan struct{}, 1),
 		droppedPaths: map[string]time.Time{},
 	}
 	c.winVisible.Store(true)
@@ -232,11 +275,21 @@ func (c *Controller) RequestQuit() {
 
 func (c *Controller) ForceQuit() {
 	c.quitting.Store(true)
+	c.pageTrusted.Store(false)
 	select {
 	case c.evalNotify <- struct{}{}:
 	default:
 	}
+	select {
+	case c.trayNotify <- struct{}{}:
+	default:
+	}
 	mygo.RunOnMain(func() {
+		// Explicitly destroy the native window BEFORE mygo.App.Quit() so ICoreWebView2Controller::Close()
+		// runs synchronously and msedgewebview2.exe exits cleanly instead of lingering as an orphan!
+		if w := c.window.Swap(nil); w != nil && !w.IsDestroyed() {
+			w.Destroy()
+		}
 		mygo.App.Quit()
 	})
 }
@@ -274,16 +327,21 @@ func vibrancyFor(glassEnabled bool, blurStrength string) mygo.Vibrancy {
 	return mygo.VibrancyAcrylic
 }
 
-// Notify displays a native Windows desktop notification and restores the window on click (§4.5 / D1).
+// Notify displays a native Windows desktop notification asynchronously and restores the window on click (§4.5 / D1).
 func (c *Controller) Notify(title, body string, silent bool) {
-	n := mygo.NewNotification(mygo.NotificationOptions{
-		Title:  title,
-		Body:   body,
-		Silent: silent,
-		Image:  AppIcon(true),
-	})
-	n.OnClick(func() { c.ShowAndFocus() })
-	_ = n.Show()
+	if c == nil || c.quitting.Load() {
+		return
+	}
+	go func() {
+		n := mygo.NewNotification(mygo.NotificationOptions{
+			Title:  title,
+			Body:   body,
+			Silent: silent,
+			Image:  AppIcon(true),
+		})
+		n.OnClick(func() { c.ShowAndFocus() })
+		_ = n.Show()
+	}()
 }
 
 // PlaySound plays one of the built-in notification sound presets via native Windows audio.
@@ -291,9 +349,44 @@ func (c *Controller) PlaySound(preset string, volume int) {
 	PlaySoundPreset(preset, volume)
 }
 
+func (c *Controller) startTrayWorker() {
+	c.trayOnce.Do(func() {
+		go func() {
+			for range c.trayNotify {
+				for {
+					if c.quitting.Load() {
+						return
+					}
+					c.trayMu.Lock()
+					if !c.trayPendingDirty {
+						c.trayMu.Unlock()
+						break
+					}
+					tip := c.trayPendingTip
+					hasAttn := c.trayPendingAttn
+					c.trayPendingDirty = false
+					c.trayMu.Unlock()
+
+					mygo.RunOnMain(func() {
+						tr := c.tray.Load()
+						if tr == nil || c.quitting.Load() {
+							return
+						}
+						tr.SetToolTip(tip)
+						if c.lastBadge.Swap(hasAttn) != hasAttn {
+							_ = tr.SetIcon(AppIcon(hasAttn), false)
+						}
+					})
+				}
+			}
+		}()
+	})
+}
+
 // UpdateTray refreshes the system tray tooltip (separate running / needsMe / review counts) and badge icon (§5.1).
+// Coalesced onto a background worker so callers never block waiting on the Win32 main UI thread during modal loops.
 func (c *Controller) UpdateTray(running, needsMe, review int) {
-	if c.tray.Load() == nil {
+	if c == nil || c.quitting.Load() || c.tray.Load() == nil {
 		return
 	}
 	hasAttn := (needsMe + review) > 0
@@ -307,35 +400,40 @@ func (c *Controller) UpdateTray(running, needsMe, review int) {
 	if unchanged {
 		return
 	}
-	mygo.RunOnMain(func() {
-		tr := c.tray.Load()
-		if tr == nil {
-			return
-		}
-		tr.SetToolTip(tip)
-		if c.lastBadge.Swap(hasAttn) != hasAttn {
-			_ = tr.SetIcon(AppIcon(hasAttn), false)
-		}
-	})
+	c.startTrayWorker()
+	c.trayMu.Lock()
+	c.trayPendingTip = tip
+	c.trayPendingAttn = hasAttn
+	c.trayPendingDirty = true
+	c.trayMu.Unlock()
+	select {
+	case c.trayNotify <- struct{}{}:
+	default:
+	}
 }
 
-func (c *Controller) popNextEvalJS() (string, bool) {
+func (c *Controller) popNextEvalEvent() (AppEventPayload, bool) {
 	for {
 		c.evalMu.Lock()
 		if len(c.evalQueue) > 0 {
-			js := c.evalQueue[0]
-			c.evalQueue[0] = ""
+			ev := c.evalQueue[0]
+			c.evalQueue[0] = AppEventPayload{}
 			c.evalQueue = c.evalQueue[1:]
 			if len(c.evalQueue) == 0 {
 				c.evalQueue = nil
 			}
 			c.evalMu.Unlock()
-			return js, true
+			return ev, true
 		}
 		if c.evalStateChanged {
 			c.evalStateChanged = false
+			ver := c.evalStateVersion
 			c.evalMu.Unlock()
-			return `window.__starhelmEvent && window.__starhelmEvent("state:changed", null);`, true
+			var p any
+			if ver > 0 {
+				p = map[string]uint64{"v": ver}
+			}
+			return AppEventPayload{Event: "state:changed", Payload: p}, true
 		}
 		if len(c.evalScreenOrder) > 0 {
 			tid := c.evalScreenOrder[0]
@@ -353,25 +451,20 @@ func (c *Controller) popNextEvalJS() (string, bool) {
 			if entry.prepend {
 				entry.payload["prepend"] = true
 			}
-			// Marshal potentially large 512KB screen payload OUTSIDE evalMu so concurrent PushEvent callers never stall!
-			plJSON, err := json.Marshal(entry.payload)
-			if err != nil {
-				continue
-			}
-			return fmt.Sprintf(`window.__starhelmEvent && window.__starhelmEvent("task:screen", %s);`, string(plJSON)), true
+			return AppEventPayload{Event: "task:screen", Payload: entry.payload}, true
 		}
 		if len(c.evalSteps) > 0 {
-			js := c.evalSteps[0]
-			c.evalSteps[0] = ""
+			ev := c.evalSteps[0]
+			c.evalSteps[0] = AppEventPayload{}
 			c.evalSteps = c.evalSteps[1:]
 			if len(c.evalSteps) == 0 {
 				c.evalSteps = nil
 			}
 			c.evalMu.Unlock()
-			return js, true
+			return ev, true
 		}
 		c.evalMu.Unlock()
-		return "", false
+		return AppEventPayload{}, false
 	}
 }
 
@@ -383,7 +476,7 @@ func (c *Controller) startEvalWorker() {
 					if c.quitting.Load() {
 						return
 					}
-					js, ok := c.popNextEvalJS()
+					ev, ok := c.popNextEvalEvent()
 					if !ok {
 						break
 					}
@@ -391,7 +484,7 @@ func (c *Controller) startEvalWorker() {
 					if win == nil || win.IsDestroyed() {
 						continue
 					}
-					_, _ = win.Page().Eval(js)
+					_ = appEvent.Emit(win, ev)
 				}
 			}
 		}()
@@ -420,20 +513,60 @@ func (c *Controller) PushEvent(event string, payload any) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
+	// Fast path: stream native PTY chunks over mygo.Event (fire-and-forget batched enqueue, zero CDP round-trip!).
+	if event == "task:pty" {
+		if !c.winVisible.Load() {
+			return
+		}
+		if m, ok := payload.(map[string]any); ok {
+			tid, _ := m["taskId"].(string)
+			data, _ := m["data"].(string)
+			seq, _ := m["seq"].(uint64)
+			reset, _ := m["reset"].(bool)
+			if tid != "" && (data != "" || reset) {
+				_ = ptyChunkEvent.Emit(win, PtyChunkPayload{
+					TaskID: tid,
+					Seq:    seq,
+					Data:   data,
+					Reset:  reset,
+				})
+			}
+		}
+		return
+	}
 	// While hidden/minimized, skip noisy incremental stream & state:changed pushes; visibility restore triggers a fresh snapshot (§5.4 / I3)
 	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen" || event == "state:changed") {
 		return
 	}
 	c.startEvalWorker()
-	if event == "state:changed" && payload == nil {
-		c.evalMu.Lock()
-		c.evalStateChanged = true
-		c.evalMu.Unlock()
-		select {
-		case c.evalNotify <- struct{}{}:
-		default:
+	if event == "state:changed" {
+		var ver uint64
+		switch m := payload.(type) {
+		case map[string]uint64:
+			ver = m["v"]
+		case map[string]any:
+			switch v := m["v"].(type) {
+			case uint64:
+				ver = v
+			case int:
+				if v > 0 {
+					ver = uint64(v)
+				}
+			}
 		}
-		return
+		if payload == nil || ver > 0 {
+			c.evalMu.Lock()
+			c.evalStateChanged = true
+			if ver > c.evalStateVersion {
+				c.evalStateVersion = ver
+			}
+			c.evalMu.Unlock()
+			select {
+			case c.evalNotify <- struct{}{}:
+			default:
+			}
+			return
+		}
 	}
 	if event == "task:screen" {
 		copied := map[string]any{}
@@ -477,29 +610,21 @@ func (c *Controller) PushEvent(event string, payload any) {
 		}
 		return
 	}
-	evJSON, err := json.Marshal(event)
-	if err != nil {
-		return
-	}
-	plJSON, err := json.Marshal(payload)
-	if err != nil {
-		plJSON = []byte("null")
-	}
-	js := fmt.Sprintf(`window.__starhelmEvent && window.__starhelmEvent(%s, %s);`, string(evJSON), string(plJSON))
+	ev := AppEventPayload{Event: event, Payload: payload}
 	c.evalMu.Lock()
 	switch event {
 	case "task:step":
 		if len(c.evalSteps) >= 64 {
-			c.evalSteps[0] = ""
+			c.evalSteps[0] = AppEventPayload{}
 			c.evalSteps = c.evalSteps[1:]
 		}
-		c.evalSteps = append(c.evalSteps, js)
+		c.evalSteps = append(c.evalSteps, ev)
 	default:
 		if len(c.evalQueue) >= 256 {
-			c.evalQueue[0] = ""
+			c.evalQueue[0] = AppEventPayload{}
 			c.evalQueue = c.evalQueue[1:]
 		}
-		c.evalQueue = append(c.evalQueue, js)
+		c.evalQueue = append(c.evalQueue, ev)
 	}
 	c.evalMu.Unlock()
 	select {
@@ -556,7 +681,7 @@ type bridge struct {
 func (b bridge) Call(ctx context.Context, action string, payload json.RawMessage) (any, error) {
 	win := b.ctrl.window.Load()
 	page := mygo.CallerPage(ctx)
-	if page == nil || win == nil || page != win.Page() || !isFrontendURL(page.URL()) {
+	if page == nil || win == nil || page != win.Page() || !b.ctrl.pageTrusted.Load() {
 		return nil, errors.New("desktop: bridge restricted to embedded StarHelm UI")
 	}
 	return b.call(ctx, action, payload)
@@ -582,6 +707,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	c.onBeforeExit = opts.OnBeforeExit
 	c.mu.Unlock()
 
+	prepareWebViewUserData("星舵 StarHelm")
 	mygo.App.SetName("星舵 StarHelm")
 	mygo.SetFrontend(assets)
 	mygo.BindAs("StarHelm", bridge{ctrl: c, call: call})
@@ -589,13 +715,20 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	var startupErr error
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		c.quitting.Store(true)
-		c.window.Store(nil)
+		c.pageTrusted.Store(false)
 		select {
 		case c.evalNotify <- struct{}{}:
 		default:
 		}
+		select {
+		case c.trayNotify <- struct{}{}:
+		default:
+		}
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if w := c.window.Swap(nil); w != nil && !w.IsDestroyed() {
+			w.Destroy()
+		}
 		if tr := c.tray.Swap(nil); tr != nil {
 			tr.Destroy()
 		}
@@ -761,7 +894,9 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		win.OnReadyToShow(showMain)
 
 		c.window.Store(win)
+		c.pageTrusted.Store(true)
 		if err := win.Page().LoadURL(frontendURL); err != nil {
+			c.pageTrusted.Store(false)
 			startupErr = fmt.Errorf("desktop: load frontend: %w", err)
 			mygo.App.Quit()
 			return

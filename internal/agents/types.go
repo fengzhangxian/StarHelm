@@ -44,6 +44,8 @@ type EventKind string
 const (
 	EventStep              EventKind = "step"
 	EventTermScreen        EventKind = "term_screen"
+	EventPtyChunk          EventKind = "pty_chunk"
+	EventTurnActive        EventKind = "turn_active" // interactive live PTY started a new user-initiated turn while parked in StatusReview/Paused
 	EventSessionID         EventKind = "session"
 	EventCheckpoint        EventKind = "checkpoint"
 	EventCheckpointCleared EventKind = "checkpoint_cleared"
@@ -56,9 +58,13 @@ const (
 // AgentEvent is emitted asynchronously from an agent runner to the scheduler.
 type AgentEvent struct {
 	Kind           EventKind
+	RunID          string // optional stamped runID from warm-reusable sessions (e.g. NativePTYHandle)
 	Step           *domain.StepEvent
 	Screen         string // full rendered native terminal screen snapshot (for Orca / TUI agents)
 	ReplaceScreen  bool   // true when Screen is an authoritative full-history backfill rather than a viewport delta
+	PtyData        []byte // raw ANSI/UTF-8 bytes from a StarHelm-managed native PTY
+	PtySeq         uint64 // monotonic byte sequence end for RingBuffer synchronization
+	PtyReset       bool   // true when frontend xterm should clear before writing PtyData
 	SessionID      string
 	OrcaPaneKey    string
 	OrcaSessionID  string
@@ -142,6 +148,20 @@ type PendingPromptDrainer interface {
 // sequences (Esc/Ctrl+C/Ctrl+O/Tab/Arrows), and interactive line submission.
 type TerminalInteractiveHandle interface {
 	SendTerminalInput(ctx context.Context, text string, enter, interrupt, raw bool) error
+}
+
+// NativePTYHandle is implemented by StarHelm-managed ConPTY/PTY interactive CLI sessions.
+// Unlike external desktop sessions (Orca/T3), StarHelm owns the PTY process tree and always
+// stops it gracefully on app exit while preserving SessionID for --resume continuation.
+type NativePTYHandle interface {
+	TerminalInteractiveHandle
+	WriteRaw(data []byte) error
+	Resize(cols, rows int) error
+	ReplaySnapshot() (data []byte, seq uint64, cols, rows int)
+	PlainScreen() string
+	IsAlive() bool
+	GracefulQuit() error
+	SetRunID(runID string)
 }
 
 // StructuredCheckpointHandle is optionally implemented by interactive TUI sessions (such as Orca Desktop

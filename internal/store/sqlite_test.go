@@ -149,3 +149,43 @@ func TestSaveBatchMergePreservesConcurrentEditsAndResolvesCheckpoints(t *testing
 		t.Fatalf("expected SaveBatchMerge to reject running subtask")
 	}
 }
+
+func TestReadPoolAndFastAggregates(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	if st.readDB == nil {
+		t.Fatalf("expected dedicated readDB pool to be opened")
+	}
+
+	// Empty DB bounds
+	maxAll, minQ, hasQ, err := st.QueueOrderBounds(ctx)
+	if err != nil || maxAll != 0 || minQ != 1 || hasQ {
+		t.Fatalf("empty QueueOrderBounds = (%d, %d, %v, %v), want (0, 1, false, nil)", maxAll, minQ, hasQ, err)
+	}
+
+	tasks := []domain.Task{
+		{ID: "t-run", Source: domain.SourceLocal, ExternalID: "r1", Title: "run", Status: domain.StatusRunning, QueueOrder: 5},
+		{ID: "t-nm", Source: domain.SourceLocal, ExternalID: "nm1", Title: "nm", Status: domain.StatusNeedsMe, QueueOrder: 2},
+		{ID: "t-rev", Source: domain.SourceLocal, ExternalID: "rv1", Title: "rev", Status: domain.StatusReview, QueueOrder: 9},
+		{ID: "t-q1", Source: domain.SourceLocal, ExternalID: "q1", Title: "q1", Status: domain.StatusQueued, QueueOrder: 4},
+		{ID: "t-q2", Source: domain.SourceLocal, ExternalID: "q2", Title: "q2", Status: domain.StatusQueued, QueueOrder: 7},
+	}
+	for _, tk := range tasks {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	run, nm, rev, err := st.CountTaskBadge(ctx)
+	if err != nil || run != 1 || nm != 1 || rev != 1 {
+		t.Fatalf("CountTaskBadge = (%d, %d, %d, %v), want (1, 1, 1, nil)", run, nm, rev, err)
+	}
+	maxAll, minQ, hasQ, err = st.QueueOrderBounds(ctx)
+	if err != nil || maxAll != 9 || minQ != 4 || !hasQ {
+		t.Fatalf("QueueOrderBounds = (%d, %d, %v, %v), want (9, 4, true, nil)", maxAll, minQ, hasQ, err)
+	}
+}

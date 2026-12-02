@@ -880,8 +880,10 @@ func coalesceDingTalkBurstEvents(items []dingTalkQueuedEvent) []dingTalkQueuedEv
 				}
 				if prev.meta.MsgID != "" && prev.meta.MsgID != it.meta.MsgID {
 					prev.extraMsgIDs = append(prev.extraMsgIDs, prev.meta.MsgID)
+					prev.meta.MergedMsgIDs = append(prev.meta.MergedMsgIDs, prev.meta.MsgID)
 				}
 				prev.extraMsgIDs = append(prev.extraMsgIDs, it.extraMsgIDs...)
+				prev.meta.MergedMsgIDs = append(prev.meta.MergedMsgIDs, it.extraMsgIDs...)
 				if it.meta.MsgID != "" {
 					prev.meta.MsgID = it.meta.MsgID
 				}
@@ -1457,6 +1459,21 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 	stations := append([]domain.StationProbe(nil), w.sched.stations...)
 	w.sched.mu.Unlock()
 
+	for _, mid := range extraMsgIDs {
+		if mid = strings.TrimSpace(mid); mid != "" {
+			dup := false
+			for _, ex := range meta.MergedMsgIDs {
+				if ex == mid {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				meta.MergedMsgIDs = append(meta.MergedMsgIDs, mid)
+			}
+		}
+	}
+
 	ctxMsgs := sources.FetchDingTalkContextMessages(ctx, cfg, meta.CID, meta.ConvName, 12)
 	existing, recentClosed := w.tasksForCID(ctx, meta.CID, meta.ConvName)
 	// Resolve missing conversation name from context messages, CID cache, or existing tasks sharing the same CID
@@ -1534,11 +1551,12 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		if cat == "" {
 			cat = "任务"
 		}
-		body := sources.FormatDingTalkTaskBody(meta, dec, ctxMsgs)
+		selectedCtx := sources.ResolveSelectedContextMsgs(meta, dec, ctxMsgs, existing, recentClosed, cfg.DingTalkSelfAliases)
+		body := sources.FormatDingTalkTaskBodyWithContext(meta, dec, selectedCtx)
 		parsedInit := sources.ParseDingTalkFromDida(cat, title, body, []string{"钉钉待办"}, nil)
 		dueStr := sources.NormalizeDingTalkDue(dec.Due)
 
-		// Collect ALL media/file/video items from trigger message AND relevant context burst (any sender!)
+		// Collect ALL media/file/video items from trigger message AND ONLY the selected relevant context messages!
 		var createMediaItems []dingTalkMediaDownloadItem
 		seenRes := map[string]bool{}
 		for _, ref := range sources.ExtractDingTalkMediaRefs(meta.Text) {
@@ -1547,7 +1565,7 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 				createMediaItems = append(createMediaItems, dingTalkMediaDownloadItem{Ref: ref, CID: meta.CID, MsgID: resolveMediaOwnerMsgID(ref.ResourceID, meta, ctxMsgs)})
 			}
 		}
-		for _, cm := range sources.SelectRelevantContextBurst(meta, ctxMsgs) {
+		for _, cm := range selectedCtx {
 			for _, ref := range sources.ExtractDingTalkMediaRefs(cm.Text) {
 				if !seenRes[ref.ResourceID] {
 					seenRes[ref.ResourceID] = true
@@ -1651,18 +1669,22 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		}
 		stubs := buildPendingMediaStubs(items)
 
+		var dupProgress bool
 		updatedTask, uErr := w.sched.store.UpdateTask(ctx, targetID, func(cur *domain.Task) (bool, error) {
 			nowC := time.Now()
 			cur.LatestProgress = note
-			cur.Comments = append([]domain.TaskComment{{
-				ID:          "dt_p_" + uuid.NewString()[:8],
-				Author:      sender,
-				Content:     note,
-				CreatedAt:   nowC.Local().Format("01-02 15:04"),
-				CreatedAtMs: nowC.UnixMilli(),
-				Source:      "dingtalk_dida",
-				IsMine:      meta.IsSelf,
-			}}, cur.Comments...)
+			dupProgress = hasDuplicateCommentContent(cur.Comments, note)
+			if !dupProgress {
+				cur.Comments = append([]domain.TaskComment{{
+					ID:          "dt_p_" + uuid.NewString()[:8],
+					Author:      sender,
+					Content:     note,
+					CreatedAt:   nowC.Local().Format("01-02 15:04"),
+					CreatedAtMs: nowC.UnixMilli(),
+					Source:      "dingtalk_dida",
+					IsMine:      meta.IsSelf,
+				}}, cur.Comments...)
+			}
 			if len(stubs) > 0 {
 				cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, stubs)
 			}
@@ -1673,7 +1695,7 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		}
 		commitDone()
 		// Sync progress comment to Dida365 asynchronously when mirrored so Dida & StarHelm stay consistent
-		if cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !strings.HasPrefix(updatedTask.ExternalID, "dingtalk:") {
+		if !dupProgress && cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !strings.HasPrefix(updatedTask.ExternalID, "dingtalk:") {
 			taskCopy := *updatedTask
 			noteCopy := note
 			go func() {
@@ -1715,18 +1737,22 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		stubs := buildPendingMediaStubs(items)
 
 		var closedDirectly bool
+		var dupComplete bool
 		updatedTask, uErr := w.sched.store.UpdateTask(ctx, targetID, func(cur *domain.Task) (bool, error) {
 			nowC := time.Now()
 			cur.LatestProgress = note
-			cur.Comments = append([]domain.TaskComment{{
-				ID:          "dt_c_" + uuid.NewString()[:8],
-				Author:      sender,
-				Content:     note,
-				CreatedAt:   nowC.Local().Format("01-02 15:04"),
-				CreatedAtMs: nowC.UnixMilli(),
-				Source:      "dingtalk_dida",
-				IsMine:      meta.IsSelf,
-			}}, cur.Comments...)
+			dupComplete = hasDuplicateCommentContent(cur.Comments, note)
+			if !dupComplete {
+				cur.Comments = append([]domain.TaskComment{{
+					ID:          "dt_c_" + uuid.NewString()[:8],
+					Author:      sender,
+					Content:     note,
+					CreatedAt:   nowC.Local().Format("01-02 15:04"),
+					CreatedAtMs: nowC.UnixMilli(),
+					Source:      "dingtalk_dida",
+					IsMine:      meta.IsSelf,
+				}}, cur.Comments...)
+			}
 			if len(stubs) > 0 {
 				cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, stubs)
 			}
@@ -1761,12 +1787,13 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			taskCopy := *updatedTask
 			noteCopy := note
 			closeNow := closedDirectly
+			skipDupRemoteCmt := dupComplete
 			go func() {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
 				if closeNow {
 					_, _, _ = w.sched.syncer.CloseRemoteTask(bgCtx, cfg, taskCopy, noteCopy, "completed", "已完成")
-				} else {
+				} else if !skipDupRemoteCmt {
 					_, _ = w.sched.syncer.AddRemoteComment(bgCtx, cfg, taskCopy, noteCopy)
 				}
 			}()

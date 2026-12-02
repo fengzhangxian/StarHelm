@@ -104,3 +104,43 @@ func TestExtractAndMergeYunxiaoMembers(t *testing.T) {
 		t.Fatalf("expected keyman ID upgraded and role kept, got %+v", merged[0])
 	}
 }
+
+func TestForwardedChatMediaOuterMsgIDAndTruncatedTokenCleanup(t *testing.T) {
+	outerMID := "msgOuterGroupFwd123=="
+	innerMID := "msgInnerDM456=="
+	resID := "@lQDPKH5UB7goRvHNBQDNAk-w2Che1rM_rWgK3d3i2b5KAA"
+	objs := []map[string]any{
+		{
+			"messageId":      outerMID,
+			"conversationId": "cidGroup1==",
+			"resourceRefs": []any{
+				map[string]any{
+					"resourceId":     resID,
+					"resourceIdType": "mediaId",
+					"download": map[string]any{
+						"arguments": map[string]any{
+							"message-id":           innerMID,
+							"open-conversation-id": "cidPrivateDM==",
+							"resource-id":          resID,
+							"type":                 "mediaId",
+						},
+					},
+				},
+			},
+		},
+	}
+	exact := map[string]dtResourceOwnerHit{}
+	clean := map[string]dtResourceOwnerHit{}
+	indexDingTalkOwnerMessages(objs, exact, clean)
+	hit, ok := exact[resID]
+	if !ok || hit.MsgID != innerMID || hit.OuterMsgID != outerMID {
+		t.Fatalf("expected MsgID=%q OuterMsgID=%q, got %+v (ok=%v)", innerMID, outerMID, hit, ok)
+	}
+
+	// Verify CleanDingTalkTextLinks removes dangling truncated `[图片消息](mediaId=...` when complete token exists
+	raw := "[图片消息](mediaId=$iwEcAqNqcGcDAQTRDAAF0RAABrC1S6rXuX... [图片消息](mediaId=$iwEcAqNqcGcDAQTRDAAF0RAABrC1S6rXuX_full_id)"
+	cleaned := CleanDingTalkTextLinks(raw)
+	if cleaned != "[图片消息](mediaId=$iwEcAqNqcGcDAQTRDAAF0RAABrC1S6rXuX_full_id)" {
+		t.Fatalf("expected dangling truncated mediaId token removed, got %q", cleaned)
+	}
+}

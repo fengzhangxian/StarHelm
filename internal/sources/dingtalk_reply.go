@@ -82,7 +82,7 @@ func GetCachedDWSStatus(cfg domain.AppSettings) (domain.DWSStatus, bool) {
 	dwsProbeMu.Lock()
 	ttl := dwsProbeTTL
 	if ttl <= 0 {
-		ttl = 60 * time.Second
+		ttl = 5 * time.Minute
 	}
 	if !dwsProbeAt.IsZero() && dwsProbePath == wantPath {
 		st := dwsProbeStatus
@@ -107,12 +107,12 @@ func GetCachedDWSStatus(cfg domain.AppSettings) (domain.DWSStatus, bool) {
 	}, false
 }
 
-// ProbeDWSCached returns a cached DWS probe result (60s for normal results, 15s for transient errors) to avoid spawning dws.exe repeatedly.
+// ProbeDWSCached returns a cached DWS probe result (5m for healthy results, 45s for transient errors) to avoid spawning dws.exe repeatedly.
 func ProbeDWSCached(ctx context.Context, cfg domain.AppSettings) domain.DWSStatus {
 	dwsProbeMu.Lock()
 	ttl := dwsProbeTTL
 	if ttl <= 0 {
-		ttl = 60 * time.Second
+		ttl = 5 * time.Minute
 	}
 	if !dwsProbeAt.IsZero() && time.Since(dwsProbeAt) < ttl && dwsProbePath == strings.TrimSpace(cfg.DWSPath) {
 		st := dwsProbeStatus
@@ -132,50 +132,102 @@ func storeDWSProbeCache(st domain.DWSStatus, cfgPath string, ttl time.Duration) 
 	dwsProbeMu.Unlock()
 }
 
+func parseDWSAuthStatusJSON(bin string, raw []byte) (domain.DWSStatus, bool) {
+	st := domain.DWSStatus{Path: bin}
+	var obj map[string]any
+	if json.Unmarshal(extractJSONBlob(raw), &obj) != nil || len(obj) == 0 {
+		return st, false
+	}
+	if vc, ok := obj["version_check"].(map[string]any); ok {
+		st.Version = strAny(vc["current"])
+	}
+	auth, hasAuth := obj["authenticated"].(bool)
+	tokValid, _ := obj["token_valid"].(bool)
+	refreshValid, _ := obj["refresh_token_valid"].(bool)
+	if !hasAuth {
+		return st, false
+	}
+	st.Authenticated = auth
+	st.CorpName = strAny(obj["corp_name"])
+	// dws access_token expires every ~2h and auto-refreshes transparently whenever refresh_token_valid is true!
+	if auth && (tokValid || refreshValid) {
+		st.Ready = true
+		st.NeedsAuth = false
+	} else if auth {
+		st.NeedsAuth = true
+		st.Reason = "dws 登录令牌已过期，请先运行 dws auth login"
+	} else {
+		st.NeedsAuth = true
+		st.Reason = "dws 尚未登录钉钉账号（发送时将自动复制回复并打开钉钉）"
+	}
+	return st, true
+}
+
+func preserveOrMarkTransientDWS(bin, cfgPath, reason string) domain.DWSStatus {
+	wantPath := strings.TrimSpace(cfgPath)
+	dwsProbeMu.Lock()
+	prev := dwsProbeStatus
+	hadPrev := !dwsProbeAt.IsZero() && dwsProbePath == wantPath
+	dwsProbeMu.Unlock()
+
+	// If dws was already confirmed Ready and the binary is still on disk, a single timeout / transient error
+	// MUST NOT kick the user to a false "钉钉尚未扫码授权" popup! Keep Ready=true and retry quietly in 45s.
+	if hadPrev && prev.Ready && bin != "" {
+		if _, err := os.Stat(bin); err == nil {
+			prev.Path = bin
+			prev.Checking = false
+			prev.NeedsAuth = false
+			prev.TransientError = false
+			storeDWSProbeCache(prev, cfgPath, 45*time.Second)
+			return prev
+		}
+	}
+	st := domain.DWSStatus{
+		Path:           bin,
+		Ready:          false,
+		NeedsAuth:      false,
+		TransientError: true,
+		Reason:         reason,
+	}
+	storeDWSProbeCache(st, cfgPath, 20*time.Second)
+	return st
+}
+
 // ProbeDWS checks whether `dws` is installed and authenticated for direct DingTalk messaging.
 func ProbeDWS(ctx context.Context, cfg domain.AppSettings) domain.DWSStatus {
 	bin := FindDWSBinary(cfg.DWSPath)
 	if bin == "" {
 		st := domain.DWSStatus{
-			Ready:  false,
-			Reason: "未检测到本机 dws CLI（发送时将自动复制回复并打开钉钉）",
+			Ready:     false,
+			NeedsAuth: true,
+			Reason:    "未检测到本机 dws CLI（发送时将自动复制回复并打开钉钉）",
 		}
 		storeDWSProbeCache(st, cfg.DWSPath, 60*time.Second)
 		return st
 	}
-	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	// `dws auth status` routinely takes 4-6s even when idle; give it an 18s budget so load spikes don't trigger false timeouts.
+	pCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(pCtx, bin, "auth", "status", "-f", "json")
 	sysutil.ConfigureCmdLifecycle(cmd)
 	raw, err := cmd.CombinedOutput()
-	st := domain.DWSStatus{Path: bin}
 	if err != nil && len(raw) == 0 {
-		st.Reason = "dws 状态检查失败：" + err.Error()
-		storeDWSProbeCache(st, cfg.DWSPath, 15*time.Second)
-		return st
+		reason := "dws 状态检查超时，稍后自动重试"
+		if pCtx.Err() != context.DeadlineExceeded {
+			reason = "dws 状态检查暂时失败：" + err.Error()
+		}
+		return preserveOrMarkTransientDWS(bin, cfg.DWSPath, reason)
 	}
-	var obj map[string]any
-	if json.Unmarshal(extractJSONBlob(raw), &obj) != nil {
-		st.Reason = "dws 返回结果无法解析，将回退为复制并打开钉钉"
-		storeDWSProbeCache(st, cfg.DWSPath, 15*time.Second)
-		return st
+	st, ok := parseDWSAuthStatusJSON(bin, raw)
+	if !ok {
+		return preserveOrMarkTransientDWS(bin, cfg.DWSPath, "dws 状态响应暂时无法解析，稍后自动重试")
 	}
-	if vc, ok := obj["version_check"].(map[string]any); ok {
-		st.Version = strAny(vc["current"])
+	ttl := 5 * time.Minute
+	if !st.Ready {
+		ttl = 60 * time.Second
 	}
-	auth, _ := obj["authenticated"].(bool)
-	tokValid, _ := obj["token_valid"].(bool)
-	st.Authenticated = auth
-	st.CorpName = strAny(obj["corp_name"])
-	if auth && tokValid {
-		st.Ready = true
-	} else if auth {
-		st.Reason = "dws 登录令牌已过期，请先运行 dws auth login"
-	} else {
-		st.Reason = "dws 尚未登录钉钉账号（发送时将自动复制回复并打开钉钉）"
-	}
-	storeDWSProbeCache(st, cfg.DWSPath, 60*time.Second)
+	storeDWSProbeCache(st, cfg.DWSPath, ttl)
 	return st
 }
 
@@ -656,7 +708,7 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 		if mSenderNm != "" {
 			out.RefSenderName = mSenderNm
 		}
-		out.RefText = truncate(strings.TrimSpace(mText), 180)
+		out.RefText = truncate(strings.TrimSpace(mText), 4000)
 	}
 
 	// Determine authoritative conversation type: DingTalk conversationInfo > persisted DingTalkConvType > heuristic.

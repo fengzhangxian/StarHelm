@@ -4,9 +4,12 @@ package desktop
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -114,13 +117,7 @@ func OpenTextScriptSafe(filePath string) error {
 	if r > 32 {
 		return nil
 	}
-	cmd := exec.Command("explorer.exe", "/select,"+filepath.Clean(p))
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	return RevealInExplorer(p)
 }
 
 // OpenDingTalk opens the local DingTalk desktop client via its registered URI scheme.
@@ -134,16 +131,91 @@ func OpenDingTalk() error {
 	return nil
 }
 
-// OpenInExplorer opens a local directory in Windows Explorer and reaps the child handle cleanly.
+// OpenInExplorer opens a local directory in Windows Explorer and brings it to the foreground.
 func OpenInExplorer(dir string) error {
-	clean := filepath.Clean(dir)
-	cmd := exec.Command("explorer.exe", clean)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" {
+		return errors.New("目录路径为空")
+	}
+	verb, _ := syscall.UTF16PtrFromString("explore")
+	target, _ := syscall.UTF16PtrFromString(clean)
+	r, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	if r > 32 {
+		return nil
+	}
+	cmd := exec.Command("explorer.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf(`explorer.exe "%s"`, clean)}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	go func() { _ = cmd.Wait() }()
 	return nil
+}
+
+// RevealInExplorer opens Windows Explorer with the specified local file or directory highlighted.
+// Primary path uses native Shell API `SHOpenFolderAndSelectItems` (immune to path-quoting / HideWindow bugs);
+// fallback spawns `explorer.exe /select,"<path>"` visibly without HideWindow or CREATE_NO_WINDOW.
+func RevealInExplorer(targetPath string) error {
+	p := strings.TrimSpace(targetPath)
+	if p == "" {
+		return errors.New("文件路径为空")
+	}
+	clean, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		clean = filepath.Clean(p)
+	}
+	if _, err := os.Stat(clean); err != nil {
+		return errors.New("本地文件或目录不存在: " + clean)
+	}
+	if err := revealViaShellSelect(clean); err == nil {
+		return nil
+	}
+	cmd := exec.Command("explorer.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf(`explorer.exe /select,"%s"`, clean)}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func revealViaShellSelect(absPath string) error {
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		hrInit, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+		if int32(hrInit) >= 0 {
+			defer procCoUninitialize.Call()
+		}
+		pathPtr, err := syscall.UTF16PtrFromString(absPath)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		var pidl uintptr
+		hr, _, _ := procSHParseDisplayName.Call(
+			uintptr(unsafe.Pointer(pathPtr)),
+			0,
+			uintptr(unsafe.Pointer(&pidl)),
+			0,
+			0,
+		)
+		if int32(hr) < 0 || pidl == 0 {
+			errCh <- fmt.Errorf("SHParseDisplayName failed: 0x%08x", uint32(hr))
+			return
+		}
+		defer procCoTaskMemFree.Call(pidl)
+
+		hrSel, _, _ := procSHOpenFolderAndSelectItems.Call(pidl, 0, 0, 0)
+		if int32(hrSel) < 0 {
+			errCh <- fmt.Errorf("SHOpenFolderAndSelectItems failed: 0x%08x", uint32(hrSel))
+			return
+		}
+		errCh <- nil
+	}()
+	return <-errCh
 }
 
 // OpenExternalURL opens a validated http/https source link in the system default browser (§4.2).

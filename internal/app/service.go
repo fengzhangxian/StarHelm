@@ -306,7 +306,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			go s.sched.SyncSources(context.Background())
 		}
 		if cfg.MaxConcurrency > prevCfg.MaxConcurrency {
-			s.sched.PromoteQueue(ctx)
+			go s.sched.PromoteQueue(context.Background())
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -821,6 +821,43 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"ok": true, "screen": screen}, nil
 
+	case "ptyAttach":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("任务 ID 不能为空")
+		}
+		return s.sched.AttachPTY(ctx, p.TaskID)
+
+	case "ptyInput":
+		var p struct {
+			TaskID   string `json:"taskId"`
+			Data     string `json:"data"`
+			IsBase64 bool   `json:"isBase64"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("参数无效")
+		}
+		if err := s.sched.WritePTYInput(ctx, p.TaskID, p.Data, p.IsBase64); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "ptyResize":
+		var p struct {
+			TaskID string `json:"taskId"`
+			Cols   int    `json:"cols"`
+			Rows   int    `json:"rows"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("参数无效")
+		}
+		if err := s.sched.ResizePTY(ctx, p.TaskID, p.Cols, p.Rows); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+
 	case "listLocalSkills":
 		skills := s.discoverLocalSkills(ctx)
 		return map[string]any{"skills": skills}, nil
@@ -1021,6 +1058,52 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return map[string]any{"ok": true, "localPath": absPath, "name": filepath.Base(absPath)}, desktop.OpenTextScriptSafe(absPath)
 		}
 		return map[string]any{"ok": true, "localPath": absPath, "name": filepath.Base(absPath)}, desktop.OpenLocalFile(absPath)
+
+	case "revealLocalFile":
+		var p struct {
+			Path   string `json:"path"`
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+			return nil, errors.New("文件路径为空")
+		}
+		if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
+			if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
+				if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
+					return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.OpenInExplorer(absDir)
+				}
+			}
+		}
+		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "localPath": absPath, "name": filepath.Base(absPath)}, desktop.RevealInExplorer(absPath)
+
+	case "startNativeFileDrag":
+		var p struct {
+			Path   string `json:"path"`
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+			return nil, errors.New("文件路径为空")
+		}
+		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		fi, sErr := os.Stat(absPath)
+		if sErr != nil {
+			return nil, errors.New("本地文件不存在：" + filepath.Base(absPath))
+		}
+		if fi.IsDir() {
+			return nil, errors.New("仅支持拖拽文件（目录请使用打开或定位）")
+		}
+		effect, dErr := desktop.StartNativeFileDrag(absPath)
+		if dErr != nil {
+			return nil, dErr
+		}
+		return map[string]any{"ok": true, "effect": effect, "localPath": absPath, "name": filepath.Base(absPath)}, nil
 
 	case "previewLocalImage":
 		var p struct {
@@ -1271,6 +1354,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if err := s.sched.SyncSourceUpdateToAgent(ctx, p.TaskID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "dismissSourceUpdate":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.DismissSourceUpdate(ctx, p.TaskID); err != nil {
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)

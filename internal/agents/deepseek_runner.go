@@ -21,6 +21,9 @@ func (d *DeepSeekHarnessRunner) Start(ctx context.Context, spec RunSpec, emit fu
 	if strings.TrimSpace(spec.ExecutablePath) == "" {
 		return nil, errors.New("DeepSeek Harness (dsh) 未就绪，请先安装并确保 dsh 在 PATH 中")
 	}
+	if ShouldUseNativePTY(domain.StationDeepSeekHarness, spec.StationOverride.LaunchMode) {
+		return startPTYSession(spec, emit)
+	}
 
 	launchMode := strings.ToLower(strings.TrimSpace(spec.StationOverride.LaunchMode))
 	if launchMode == "" {

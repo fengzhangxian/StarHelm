@@ -154,12 +154,446 @@ func EnsureAgySettingsConfig(dataRoot string, policy domain.IsolationPolicy, mod
 	return p, nil
 }
 
+var (
+	promptDtMediaRefRe     = regexp.MustCompile(`\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)`)
+	promptDtPlainFileRefRe = regexp.MustCompile(`\[(文件|附件)\]\s+([^\r\n]+?)\s+fileId[:：=]\s*([A-Za-z0-9@$_=+/\-.]+)`)
+	promptDtPlainMediaRe   = regexp.MustCompile(`\[(图片|视频|语音)(?:消息)?\]\s*(?:([^\r\n]*?)\s+)?mediaId[:：=]\s*([A-Za-z0-9@$_=+/\-.]+)`)
+	promptMdImgRe          = regexp.MustCompile(`!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)`)
+	promptMdLinkRe         = regexp.MustCompile(`\[([^\]]+)\]\((https?://(?:[^()\s]+|\([^()\s]*\))+)\)`)
+	promptHTMLImgRe        = regexp.MustCompile(`(?is)<img\b[^>]*>`)
+	promptHTMLSrcRe        = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']+)["']`)
+	promptHTMLAltRe        = regexp.MustCompile(`(?is)\balt\s*=\s*["']([^"']*)["']`)
+	promptYxFileIDRe       = regexp.MustCompile(`(?i)(?:fileIdentifier=|fileId=|/files/|/attachments/)([a-f0-9]{16,64}|\d{5,16})`)
+)
+
+func isAuthGatedRemoteURL(rawURL string) bool {
+	l := strings.ToLower(strings.TrimSpace(rawURL))
+	if l == "" {
+		return false
+	}
+	return strings.HasPrefix(l, "dingtalk-media://") ||
+		strings.HasPrefix(l, "dingtalk-file://") ||
+		strings.Contains(l, "devops.aliyun.com/projex/api/workitem/file/url") ||
+		strings.Contains(l, "fileidentifier=") ||
+		strings.Contains(l, "api.dida365.com/api/v1/attachment/")
+}
+
+func isDirectlyAccessibleURL(rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	l := strings.ToLower(u)
+	if !strings.HasPrefix(l, "http://") && !strings.HasPrefix(l, "https://") {
+		return false
+	}
+	return !isAuthGatedRemoteURL(u)
+}
+
+func stripURLQuery(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		return u[:i]
+	}
+	return u
+}
+
+func extractPromptYunxiaoFileID(rawURL string) string {
+	if m := promptYxFileIDRe.FindStringSubmatch(strings.TrimSpace(rawURL)); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+type promptMediaLookup struct {
+	byID  map[string]domain.SourceMedia
+	byURL map[string]domain.SourceMedia
+	items []domain.SourceMedia
+}
+
+func buildPromptMediaLookup(media []domain.SourceMedia) promptMediaLookup {
+	lk := promptMediaLookup{
+		byID:  make(map[string]domain.SourceMedia, len(media)*3),
+		byURL: make(map[string]domain.SourceMedia, len(media)*2),
+		items: media,
+	}
+	prefer := func(cur, prev domain.SourceMedia, hasPrev bool) domain.SourceMedia {
+		if !hasPrev {
+			return cur
+		}
+		if strings.TrimSpace(cur.LocalPath) != "" && strings.TrimSpace(prev.LocalPath) == "" {
+			return cur
+		}
+		if strings.TrimSpace(prev.LocalPath) != "" {
+			return prev
+		}
+		if isDirectlyAccessibleURL(cur.RemoteURL) && !isDirectlyAccessibleURL(prev.RemoteURL) {
+			return cur
+		}
+		return prev
+	}
+	putID := func(k string, m domain.SourceMedia) {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return
+		}
+		prev, ok := lk.byID[k]
+		lk.byID[k] = prefer(m, prev, ok)
+	}
+	putURL := func(u string, m domain.SourceMedia) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		prev, ok := lk.byURL[u]
+		lk.byURL[u] = prefer(m, prev, ok)
+		// Never index query-stripped URL when query carries file identity (e.g. Yunxiao ?fileIdentifier=...).
+		if !isAuthGatedRemoteURL(u) && extractPromptYunxiaoFileID(u) == "" {
+			if stripped := stripURLQuery(u); stripped != "" && stripped != u {
+				prevS, okS := lk.byURL[stripped]
+				lk.byURL[stripped] = prefer(m, prevS, okS)
+			}
+		}
+	}
+
+	for _, m := range media {
+		if rid := strings.TrimSpace(m.RemoteID); rid != "" {
+			putID(rid, m)
+			if clean := strings.TrimLeft(rid, "@$"); clean != "" && clean != rid {
+				putID(clean, m)
+			}
+		}
+		if ru := strings.TrimSpace(m.RemoteURL); ru != "" {
+			putURL(ru, m)
+			if strings.HasPrefix(ru, "dingtalk-media://") || strings.HasPrefix(ru, "dingtalk-file://") {
+				rawSpec := strings.TrimPrefix(strings.TrimPrefix(ru, "dingtalk-file://"), "dingtalk-media://")
+				if parts := strings.SplitN(rawSpec, ":", 2); len(parts) == 2 && (parts[0] == "mediaId" || parts[0] == "fileId") {
+					rawSpec = parts[1]
+				}
+				putID(rawSpec, m)
+				if clean := strings.TrimLeft(rawSpec, "@$"); clean != "" {
+					putID(clean, m)
+				}
+			}
+			if yxID := extractPromptYunxiaoFileID(ru); yxID != "" {
+				putID(yxID, m)
+			}
+		}
+	}
+	return lk
+}
+
+func (lk promptMediaLookup) findByID(id string) (domain.SourceMedia, bool) {
+	id = strings.TrimRight(strings.TrimSpace(id), ".,;。，；)]")
+	if id == "" {
+		return domain.SourceMedia{}, false
+	}
+	if m, ok := lk.byID[id]; ok {
+		return m, true
+	}
+	clean := strings.TrimLeft(id, "@$")
+	if clean != "" {
+		if m, ok := lk.byID[clean]; ok {
+			return m, true
+		}
+		if len(clean) >= 12 {
+			for _, m := range lk.items {
+				if strings.TrimSpace(m.LocalPath) != "" && (strings.Contains(m.Name, clean) || strings.Contains(filepath.Base(m.LocalPath), clean)) {
+					return m, true
+				}
+			}
+		}
+	}
+	return domain.SourceMedia{}, false
+}
+
+func (lk promptMediaLookup) findByURL(rawURL string) (domain.SourceMedia, bool) {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return domain.SourceMedia{}, false
+	}
+	if m, ok := lk.byURL[u]; ok {
+		return m, true
+	}
+	if yxID := extractPromptYunxiaoFileID(u); yxID != "" {
+		if m, ok := lk.byID[yxID]; ok {
+			return m, true
+		}
+		return domain.SourceMedia{}, false
+	}
+	if !isAuthGatedRemoteURL(u) {
+		if stripped := stripURLQuery(u); stripped != "" && stripped != u {
+			if m, ok := lk.byURL[stripped]; ok {
+				return m, true
+			}
+		}
+	}
+	return domain.SourceMedia{}, false
+}
+
+// ResolveMediaReferencesInText rewrites bare DingTalk mediaId/fileId tokens and auth-gated Yunxiao/Dida URLs
+// in prompt text into verified local file paths (or directly accessible URLs when local cache is unavailable).
+func ResolveMediaReferencesInText(text string, media []domain.SourceMedia) string {
+	if strings.TrimSpace(text) == "" {
+		return text
+	}
+	lk := buildPromptMediaLookup(media)
+
+	resolveTarget := func(m domain.SourceMedia, found bool) (ref string, isLocal bool) {
+		if !found {
+			return "", false
+		}
+		if lp := strings.TrimSpace(m.LocalPath); lp != "" {
+			return lp, true
+		}
+		if isDirectlyAccessibleURL(m.RemoteURL) {
+			return strings.TrimSpace(m.RemoteURL), false
+		}
+		return "", false
+	}
+
+	// 1. DingTalk inline markdown token: [图片消息](mediaId=@lQLP...) / [design.html](fileId=fid123)
+	out := promptDtMediaRefRe.ReplaceAllStringFunc(text, func(match string) string {
+		sub := promptDtMediaRefRe.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		lbl, idType, resID := strings.TrimSpace(sub[1]), strings.TrimSpace(sub[2]), strings.TrimSpace(sub[3])
+		if lbl == "" {
+			lbl = "图片消息"
+		}
+		m, ok := lk.findByID(resID)
+		target, isLocal := resolveTarget(m, ok)
+		if isLocal {
+			return fmt.Sprintf("[%s](本地文件: %s)", lbl, target)
+		}
+		if target != "" {
+			return fmt.Sprintf("[%s](%s)", lbl, target)
+		}
+		return fmt.Sprintf("[%s](%s=%s，本地下载失败，暂无法直接读取)", lbl, idType, resID)
+	})
+
+	// 2. DingTalk plain file ref: [文件] design.html fileId: fidABC123
+	out = promptDtPlainFileRefRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := promptDtPlainFileRefRe.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		tag, name, resID := sub[1], strings.TrimSpace(sub[2]), strings.TrimSpace(sub[3])
+		m, ok := lk.findByID(resID)
+		target, isLocal := resolveTarget(m, ok)
+		if isLocal {
+			return fmt.Sprintf("[%s] %s (本地文件: %s)", tag, name, target)
+		}
+		if target != "" {
+			return fmt.Sprintf("[%s] %s (%s)", tag, name, target)
+		}
+		return fmt.Sprintf("[%s] %s (fileId=%s，本地下载失败，暂无法直接读取)", tag, name, resID)
+	})
+
+	// 3. DingTalk plain media ref: [图片] foo.png mediaId: @lQLP...
+	out = promptDtPlainMediaRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := promptDtPlainMediaRe.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		kindTag, name, resID := sub[1], strings.TrimSpace(sub[2]), strings.TrimSpace(sub[3])
+		prefix := fmt.Sprintf("[%s消息]", kindTag)
+		if name != "" {
+			prefix = fmt.Sprintf("[%s] %s", kindTag, name)
+		}
+		m, ok := lk.findByID(resID)
+		target, isLocal := resolveTarget(m, ok)
+		if isLocal {
+			return fmt.Sprintf("%s (本地文件: %s)", prefix, target)
+		}
+		if target != "" {
+			return fmt.Sprintf("%s (%s)", prefix, target)
+		}
+		return fmt.Sprintf("%s (mediaId=%s，本地下载失败，暂无法直接读取)", prefix, resID)
+	})
+
+	// 4. Markdown images ![alt](url)
+	out = promptMdImgRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := promptMdImgRe.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+		alt, rawRef := strings.TrimSpace(sub[1]), strings.TrimSpace(sub[2])
+		if strings.HasPrefix(rawRef, "本地文件:") {
+			return match
+		}
+		if alt == "" {
+			alt = "图片"
+		}
+		m, ok := lk.findByURL(rawRef)
+		target, isLocal := resolveTarget(m, ok)
+		if isLocal {
+			return fmt.Sprintf("![%s](本地文件: %s)", alt, target)
+		}
+		if target != "" && isAuthGatedRemoteURL(rawRef) {
+			return fmt.Sprintf("![%s](%s)", alt, target)
+		}
+		if isAuthGatedRemoteURL(rawRef) {
+			return fmt.Sprintf("![%s](%s · 需登录鉴权且本地下载失败，暂无法直接读取)", alt, rawRef)
+		}
+		return match
+	})
+
+	// 5. Markdown file/attachment links [label](https://...) — only rewrite when matched in SourceMedia or auth-gated attachment URL
+	out = promptMdLinkRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := promptMdLinkRe.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+		label, rawRef := strings.TrimSpace(sub[1]), strings.TrimSpace(sub[2])
+		m, ok := lk.findByURL(rawRef)
+		target, isLocal := resolveTarget(m, ok)
+		if isLocal {
+			return fmt.Sprintf("[%s](本地文件: %s)", label, target)
+		}
+		if target != "" && isAuthGatedRemoteURL(rawRef) {
+			return fmt.Sprintf("[%s](%s)", label, target)
+		}
+		if isAuthGatedRemoteURL(rawRef) {
+			return fmt.Sprintf("[%s](%s · 需登录鉴权且本地下载失败，暂无法直接读取)", label, rawRef)
+		}
+		return match
+	})
+
+	// 6. Raw HTML <img src="..."> tags
+	out = promptHTMLImgRe.ReplaceAllStringFunc(out, func(tag string) string {
+		srcM := promptHTMLSrcRe.FindStringSubmatch(tag)
+		if len(srcM) < 2 {
+			return tag
+		}
+		rawRef := strings.TrimSpace(srcM[1])
+		alt := "图片"
+		if altM := promptHTMLAltRe.FindStringSubmatch(tag); len(altM) >= 2 && strings.TrimSpace(altM[1]) != "" {
+			alt = strings.TrimSpace(altM[1])
+		}
+		m, ok := lk.findByURL(rawRef)
+		target, isLocal := resolveTarget(m, ok)
+		if isLocal {
+			return fmt.Sprintf("![%s](本地文件: %s)", alt, target)
+		}
+		if target != "" && isAuthGatedRemoteURL(rawRef) {
+			return fmt.Sprintf("![%s](%s)", alt, target)
+		}
+		if isAuthGatedRemoteURL(rawRef) {
+			return fmt.Sprintf("![%s](%s · 需登录鉴权且本地下载失败，暂无法直接读取)", alt, rawRef)
+		}
+		return tag
+	})
+
+	return out
+}
+
+func sourceMediaKindTag(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "image":
+		return "图片"
+	case "video":
+		return "视频"
+	case "audio":
+		return "语音"
+	default:
+		return "文件"
+	}
+}
+
+// FormatPromptMediaLines formats verified local paths (and accessible URLs when offline) for SourceMedia & Attachments.
+func FormatPromptMediaLines(media []domain.SourceMedia, atts []domain.Attachment) []string {
+	var lines []string
+	seenPath := map[string]bool{}
+	seenURL := map[string]bool{}
+	seenID := map[string]bool{}
+
+	normPath := func(p string) string {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return ""
+		}
+		return strings.ToLower(filepath.Clean(p))
+	}
+
+	for _, m := range media {
+		lp := strings.TrimSpace(m.LocalPath)
+		ru := strings.TrimSpace(m.RemoteURL)
+		rid := strings.TrimSpace(m.RemoteID)
+		name := strings.TrimSpace(m.Name)
+		if name == "" && lp != "" {
+			name = filepath.Base(lp)
+		}
+		if name == "" {
+			name = rid
+		}
+		if name == "" {
+			name = "未命名文件"
+		}
+		tag := sourceMediaKindTag(m.Kind)
+		if lp != "" {
+			np := normPath(lp)
+			if seenPath[np] {
+				continue
+			}
+			seenPath[np] = true
+			if rid != "" {
+				seenID[rid] = true
+			}
+			lines = append(lines, fmt.Sprintf("- [%s] %s -> %s", tag, name, lp))
+			continue
+		}
+		if isDirectlyAccessibleURL(ru) {
+			key := stripURLQuery(ru)
+			if seenURL[key] {
+				continue
+			}
+			seenURL[key] = true
+			lines = append(lines, fmt.Sprintf("- [%s] %s -> %s（远程链接，本地缓存未就绪）", tag, name, ru))
+			continue
+		}
+		if rid != "" {
+			if seenID[rid] {
+				continue
+			}
+			seenID[rid] = true
+			lines = append(lines, fmt.Sprintf("- [%s] %s -> （来源媒体下载失败，ID: %s，暂无法直接读取）", tag, name, rid))
+		} else if ru != "" {
+			key := ru
+			if !isAuthGatedRemoteURL(ru) {
+				key = stripURLQuery(ru)
+			}
+			if seenURL[key] {
+				continue
+			}
+			seenURL[key] = true
+			lines = append(lines, fmt.Sprintf("- [%s] %s -> （来源媒体下载失败，暂无法直接读取）", tag, name))
+		}
+	}
+
+	for _, a := range atts {
+		sp := strings.TrimSpace(a.StoredPath)
+		if sp == "" {
+			continue
+		}
+		np := normPath(sp)
+		if seenPath[np] {
+			continue
+		}
+		seenPath[np] = true
+		name := strings.TrimSpace(a.Name)
+		if name == "" {
+			name = filepath.Base(sp)
+		}
+		lines = append(lines, fmt.Sprintf("- [附件] %s (%s)", name, sp))
+	}
+	return lines
+}
+
 // BuildUnifiedPrompt assembles a minimal, freedom-first task prompt without injecting restrictive rules
 // that could conflict with the user's own agent instructions (CLAUDE.md / AGENTS.md / skills).
 func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ string, _ domain.IsolationPolicy) string {
 	var sb strings.Builder
 	title := strings.TrimSpace(task.Title)
-	desc := strings.TrimSpace(task.Description)
+	rawDesc := strings.TrimSpace(task.Description)
+	desc := ResolveMediaReferencesInText(rawDesc, task.SourceMedia)
 	if title != "" {
 		sb.WriteString(title)
 	}
@@ -177,10 +611,11 @@ func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ stri
 			if k == "" || v == "" {
 				continue
 			}
-			if (k == "描述" || k == "说明") && v == desc {
+			if (k == "描述" || k == "说明") && (v == rawDesc || v == desc) {
 				continue
 			}
-			extra = append(extra, fmt.Sprintf("- %s：%s", truncateRunes(k, 80), truncateRunes(v, 1000)))
+			resolvedVal := ResolveMediaReferencesInText(v, task.SourceMedia)
+			extra = append(extra, fmt.Sprintf("- %s：%s", truncateRunes(k, 80), truncateRunes(resolvedVal, 1000)))
 		}
 		if len(extra) > 0 {
 			sb.WriteString("\n\n")
@@ -189,7 +624,7 @@ func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ stri
 	}
 	if prog := strings.TrimSpace(task.LatestProgress); prog != "" {
 		sb.WriteString("\n\n最新进展：\n")
-		sb.WriteString(truncateRunes(prog, 2000))
+		sb.WriteString(truncateRunes(ResolveMediaReferencesInText(prog, task.SourceMedia), 2000))
 	}
 	if len(subtasks) > 0 {
 		sb.WriteString("\n\n合并子任务：\n")
@@ -199,12 +634,13 @@ func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ stri
 	}
 	if notes := strings.TrimSpace(task.ExtraNotes); notes != "" {
 		sb.WriteString("\n\n补充说明：\n")
-		sb.WriteString(truncateRunes(notes, 8000))
+		sb.WriteString(truncateRunes(ResolveMediaReferencesInText(notes, task.SourceMedia), 8000))
 	}
-	if len(task.Attachments) > 0 {
-		sb.WriteString("\n\n附件：\n")
-		for _, a := range task.Attachments {
-			sb.WriteString(fmt.Sprintf("- %s (%s)\n", a.Name, a.StoredPath))
+	if mediaLines := FormatPromptMediaLines(task.SourceMedia, task.Attachments); len(mediaLines) > 0 {
+		sb.WriteString("\n\n关联文件与图片（可直接读取本机路径）：\n")
+		for _, line := range mediaLines {
+			sb.WriteString(line)
+			sb.WriteByte('\n')
 		}
 	}
 	if u := strings.TrimSpace(task.SourceURL); u != "" {

@@ -192,4 +192,18 @@ func TestIncomingToastOnlyAfterInitialSyncAndRichAttachments(t *testing.T) {
 	if afterCP.Status != domain.StatusRunning || len(afterCP.Attachments) != 1 {
 		t.Fatalf("expected running + 1 attachment after rich checkpoint reply, got st=%s atts=%d", afterCP.Status, len(afterCP.Attachments))
 	}
+
+	// Verify Snapshot().StateVersion monotonically increments on state:changed emissions for UI dedup.
+	snap1, err := sc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot 1 failed: %v", err)
+	}
+	sc.emit("state:changed", nil)
+	snap2, err := sc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot 2 failed: %v", err)
+	}
+	if snap2.StateVersion <= snap1.StateVersion {
+		t.Fatalf("expected Snapshot().StateVersion to advance after state:changed, got v1=%d v2=%d", snap1.StateVersion, snap2.StateVersion)
+	}
 }

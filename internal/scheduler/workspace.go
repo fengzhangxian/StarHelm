@@ -394,6 +394,108 @@ func (w *WorkspaceManager) CopyAttachment(ctx context.Context, taskID string, sr
 	return att, true, nil
 }
 
+// StageSourceMediaToAttachDir stages a verified local SourceMedia file into `<AttachDir>/source_media/`
+// with 0o444 read-only permissions so every sandboxed agent (`--add-dir <AttachDir>`, Custom Agent builtin
+// tools, etc.) can reliably read the file without touching the original download cache.
+func (w *WorkspaceManager) StageSourceMediaToAttachDir(taskID string, m domain.SourceMedia) (string, error) {
+	srcPath := strings.TrimSpace(m.LocalPath)
+	if srcPath == "" {
+		return "", errors.New("来源媒体本地路径为空")
+	}
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() || info.Size() <= 0 {
+		return "", errors.New("来源媒体文件无效或为空")
+	}
+	if info.Size() > MaxAttachmentBytes {
+		return "", fmt.Errorf("来源媒体超过 50MB 上限")
+	}
+
+	attachDir := filepath.Clean(w.AttachDir(taskID))
+	cleanSrc := filepath.Clean(srcPath)
+	if rel, rErr := filepath.Rel(attachDir, cleanSrc); rErr == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+		return cleanSrc, nil
+	}
+
+	stageDir := filepath.Join(attachDir, "source_media")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return "", err
+	}
+
+	// Pick a clean, human-readable filename preserving the real extension from disk when m.Name lacks one.
+	nameCand := sanitizeFilename(strings.TrimSpace(m.Name))
+	diskBase := sanitizeFilename(filepath.Base(cleanSrc))
+	if nameCand == "" || nameCand == "attachment.txt" || strings.EqualFold(nameCand, "dingtalk-file") || strings.EqualFold(nameCand, "inline-image.png") {
+		if diskBase != "" && diskBase != "attachment.txt" {
+			nameCand = diskBase
+		}
+	}
+	if filepath.Ext(nameCand) == "" {
+		if diskExt := filepath.Ext(diskBase); diskExt != "" {
+			nameCand += diskExt
+		}
+	}
+	// Trim overly long basenames (e.g. raw DingTalk IDs) safely while preserving extension.
+	ext := filepath.Ext(nameCand)
+	stem := strings.TrimSuffix(nameCand, ext)
+	if r := []rune(stem); len(r) > 80 {
+		stem = string(r[:80])
+	}
+	nameCand = stem + ext
+
+	// Stable short prefix avoids collisions across subtasks (e.g. multiple "image.png") while staying idempotent.
+	key := strings.TrimSpace(m.RemoteID) + "|" + strings.TrimSpace(m.ID) + "|" + strings.ToLower(cleanSrc)
+	h := sha1.Sum([]byte(key))
+	prefix := hex.EncodeToString(h[:4]) + "_"
+	if !strings.HasPrefix(nameCand, prefix) {
+		nameCand = prefix + nameCand
+	}
+	dst := filepath.Join(stageDir, nameCand)
+
+	if dstInfo, dErr := os.Stat(dst); dErr == nil && !dstInfo.IsDir() && dstInfo.Size() == info.Size() && !dstInfo.ModTime().Before(info.ModTime()) {
+		return dst, nil
+	}
+
+	in, err := os.Open(cleanSrc)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	// Make existing read-only copy writable before replacing (Windows requires this before truncate/rename).
+	_ = os.Chmod(dst, 0o644)
+	tmpFile, err := os.CreateTemp(stageDir, ".stage-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	n, copyErr := io.Copy(tmpFile, io.LimitReader(in, MaxAttachmentBytes+1))
+	closeErr := tmpFile.Close()
+	if copyErr != nil || closeErr != nil || n > MaxAttachmentBytes {
+		_ = os.Remove(tmpPath)
+		if copyErr != nil {
+			return "", copyErr
+		}
+		if closeErr != nil {
+			return "", closeErr
+		}
+		return "", errors.New("来源媒体超过 50MB 上限")
+	}
+	_ = os.Chmod(tmpPath, 0o444)
+	if rErr := os.Rename(tmpPath, dst); rErr != nil {
+		_ = os.Chmod(dst, 0o644)
+		_ = os.Remove(dst)
+		if rErr2 := os.Rename(tmpPath, dst); rErr2 != nil {
+			_ = os.Chmod(tmpPath, 0o644)
+			_ = os.Remove(tmpPath)
+			return "", rErr2
+		}
+	}
+	return dst, nil
+}
+
 // RemoveAttachment deletes a task attachment record from SQLite and removes its read-only copy from the task's isolated directory.
 func (w *WorkspaceManager) RemoveAttachment(ctx context.Context, taskID, attachmentID string) (domain.Attachment, error) {
 	taskID = strings.TrimSpace(taskID)

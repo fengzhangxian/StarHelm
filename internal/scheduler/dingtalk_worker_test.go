@@ -202,10 +202,22 @@ func TestPreserveDingTalkMediaAndLinksAndLocalCommentsMerge(t *testing.T) {
 	if len(merged) != 2 || merged[0].ID != "dt_p_1" || merged[1].ID != "dt_c_2" {
 		t.Fatalf("expected only local dt_p_*/dt_c_* preserved, got %+v", merged)
 	}
-	// Deduplicate if remote already contains identical content
-	mergedDedup := mergeTaskCommentsPreservingLocal([]domain.TaskComment{{ID: "dida_9", Author: "我", Content: "【进展】第一条进展"}}, existing)
+	// Deduplicate if remote already contains identical content (and preserve real DingTalk speaker over generic "我")
+	mergedDedup := mergeTaskCommentsPreservingLocal([]domain.TaskComment{
+		{ID: "dida_9", Author: "我", IsMine: true, Content: "【进展】第一条进展"},
+		{ID: "dida_10", Author: "我", IsMine: true, Content: "【进展】第一条进展\r\n"},
+	}, existing)
 	if len(mergedDedup) != 2 {
-		t.Fatalf("expected content dedup when merging remote + local, got %+v", mergedDedup)
+		t.Fatalf("expected content dedup for both remote-vs-remote and remote-vs-local, got %+v", mergedDedup)
+	}
+	if mergedDedup[0].ID != "dida_9" || mergedDedup[0].Author != "Protea" || mergedDedup[0].IsMine {
+		t.Fatalf("expected real DingTalk speaker Protea preserved on mirrored Dida comment, got %+v", mergedDedup[0])
+	}
+	if !hasDuplicateCommentContent(existing, "  【进展】第一条进展 \r\n") {
+		t.Fatalf("expected hasDuplicateCommentContent to match normalized progress text")
+	}
+	if hasDuplicateCommentContent(existing, "【进展】全新的一条进展") {
+		t.Fatalf("expected hasDuplicateCommentContent to return false for distinct text")
 	}
 
 	// 3. resolveValidTargetTask must NOT guess existing[0] when multiple open tasks exist in the same group

@@ -974,3 +974,349 @@ func TestResolveDesktopStationPathFindsOrcaInPATH(t *testing.T) {
 		t.Fatalf("expected ResolveDesktopStationPath(StationOrca) to return %q, got %q", fakePath, got)
 	}
 }
+
+func TestMergeOrcaScreenHistoryDeduplicatesLiveStepsChecklist(t *testing.T) {
+	frame1 := strings.Join([]string{
+		"> /test-defect-workflow 在iot_core上推进修复这个问题。解绑时踢掉旧连接。",
+		`● Ran (git -C "D:\赢他科技\iot_core" ls-remote --symref origin HEAD)`,
+		"⣿ 0/6 steps · Initial placement of configuration loading inside the constructor. Shifting",
+		"initialization to a dedicated lifec",
+		"y",
+		"  ⎿  ● 核实规范、EMQX 能力与仓库状态",
+		"     ○ 设计并实现解绑踢出 EMQX 连接",
+		"     ○ 编写测试并完成本地构建自审",
+		"     ○ 部署测试环境并核验 K8s 实例",
+	}, "\n")
+	frame2 := strings.Join([]string{
+		`● Ran (git -C "D:\赢他科技\iot_core" ls-remote --symref origin HEAD)`,
+		"⣾ 0/6 steps · Initial placement of configuration loading inside the constructor. Shifting",
+		"initialization to a dedicated life█",
+		"  ⎿  ● 核实规范、EMQX 能力与仓库状态",
+		"     ○ 设计并实现解绑踢出 EMQX 连接",
+		"     ○ 编写测试并完成本地构建自审",
+		"     ○ 部署测试环境并核验 K8s 实例",
+	}, "\n")
+	frame3 := strings.Join([]string{
+		`● Ran (git -C "D:\赢他科技\iot_core" ls-remote --symref origin HEAD)`,
+		"⣷ 2/6 steps · Working...",
+		"  ⎿  ✓ 核实规范、EMQX 能力与仓库状态",
+		"     ✓ 设计并实现解绑踢出 EMQX 连接",
+		"     ● 编写测试并完成本地构建自审",
+		"     ○ 部署测试环境并核验 K8s 实例",
+	}, "\n")
+
+	merged := MergeOrcaScreenHistory(frame1, frame2)
+	merged = MergeOrcaScreenHistory(merged, frame3)
+	if cnt := strings.Count(merged, "● Ran (git -C"); cnt != 1 {
+		t.Fatalf("expected ● Ran anchor once, got %d:\n%s", cnt, merged)
+	}
+	if cnt := strings.Count(merged, "部署测试环境并核验 K8s 实例"); cnt != 1 {
+		t.Fatalf("expected checklist rendered once without duplication, got %d:\n%s", cnt, merged)
+	}
+	if !strings.Contains(merged, "⣷ 2/6 steps · Working...") || !strings.Contains(merged, "> /test-defect-workflow") {
+		t.Fatalf("expected prompt and latest live checklist preserved, got:\n%s", merged)
+	}
+
+	// Self-heal already-duplicated persisted SQLite screens via CleanOrcaStartupPreamble.
+	polluted := frame1 + "\n" + frame2 + "\n" + frame3
+	healed := CleanOrcaStartupPreamble(polluted)
+	if cnt := strings.Count(healed, "● Ran (git -C"); cnt != 1 {
+		t.Fatalf("expected CleanOrcaStartupPreamble to collapse duplicate ● Ran blocks to 1, got %d:\n%s", cnt, healed)
+	}
+	if cnt := strings.Count(healed, "部署测试环境并核验 K8s 实例"); cnt != 1 {
+		t.Fatalf("expected CleanOrcaStartupPreamble to collapse duplicate checklists to 1, got %d:\n%s", cnt, healed)
+	}
+
+	// Clean normal screen without startup noise or duplicate checklists should return verbatim (fast-path).
+	normal := "❯ 正常用户输入\n● Explored 2 files\n已完成分析。"
+	if got := CleanOrcaStartupPreamble(normal); got != normal {
+		t.Fatalf("expected CleanOrcaStartupPreamble fast-path to preserve clean screen verbatim, got %q", got)
+	}
+}
+
+func TestSplitAndMergeOrcaScreenStripsUnsentBottomInputBoxDraft(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	frame1 := strings.Join([]string{
+		"> 还有你看下设计稿，看下是不是漏了社区看板这个页面。",
+		"● Called 2 MCP tools (magpie/dbx__dbx_execute_query ×2)",
+		"1. From OONA 菜单顺序已调整完成",
+		"  ──────",
+		"2. 关于「社区看板」：请确认两件事，我马上改并上线：",
+		rule,
+		"> 经确认现在的Want this 意向 合并到了社区看板里了。",
+		"  1.可以，按照最新的设计稿来",
+		rule,
+		"                                                        auto · Gemini 4 Neon · high",
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+	frame2 := strings.Join([]string{
+		"> 还有你看下设计稿，看下是不是漏了社区看板这个页面。",
+		"● Called 2 MCP tools (magpie/dbx__dbx_execute_query ×2)",
+		"1. From OONA 菜单顺序已调整完成",
+		"  ──────",
+		"2. 关于「社区看板」：请确认两件事，我马上改并上线：",
+		rule,
+		"> 经确认现在的Want this 意向 合并到了社区看板里了。",
+		"  1.可以，按照最新的设计稿来",
+		"  2.",
+		rule,
+		"                                                        auto · Gemini 4 Neon · high",
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+
+	main1, footer1 := splitOrcaScreenFooter(strings.Split(frame1, "\n"))
+	joinedMain1 := strings.Join(main1, "\n")
+	if strings.Contains(joinedMain1, "经确认现在的Want this") {
+		t.Fatalf("expected unsent input-box draft stripped into footer, got main:\n%s", joinedMain1)
+	}
+	if !strings.Contains(joinedMain1, "还有你看下设计稿") || !strings.Contains(joinedMain1, "2. 关于「社区看板」") {
+		t.Fatalf("expected sent prompt and assistant reply preserved in main, got:\n%s", joinedMain1)
+	}
+	if !strings.Contains(strings.Join(footer1, "\n"), "经确认现在的Want this") {
+		t.Fatalf("expected input-box draft retained in footer slice")
+	}
+
+	// Typing more draft lines across polls must never duplicate the unsent draft in merged history.
+	merged := MergeOrcaScreenHistory(frame1, frame2)
+	if cnt := strings.Count(merged, "经确认现在的Want this"); cnt != 1 {
+		t.Fatalf("expected at most 1 live footer copy of unsent draft, got %d:\n%s", cnt, merged)
+	}
+	if act := extractOrcaCurrentActivity(strings.Split(frame2, "\n")); strings.Contains(act, "2.") && !strings.Contains(act, "社区看板") {
+		t.Fatalf("expected sidebar activity to ignore unsent draft line '2.', got %q", act)
+	}
+}
+
+func TestMergeAndCleanOrcaScreenDeduplicatesBlinkingTimerLines(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	timerLine := "● Scheduling 1 timer (35s: 检查云效流水线 5329764 (pipelineRunId=39)) (ctrl+o to expand)"
+	polluted := strings.Join([]string{
+		"● Called 3 MCP tools (magpie/dbx__dbx_execute_query ×2)",
+		timerLine,
+		timerLine,
+		timerLine + "tool..",
+		"●",
+		strings.Replace(timerLine, "● ", "○ ", 1),
+		"",
+		strings.Replace(timerLine, "● ", "○ ", 1) + "Scheduling...",
+		"○ Thought for 10s",
+		rule,
+		">",
+		rule,
+		"  ● [22:31:28] 35s timer running",
+		rule,
+		"esc to cancel  auto · Gemini 4 Neon · high",
+	}, "\n")
+
+	healed := CleanOrcaStartupPreamble(polluted)
+	if cnt := strings.Count(healed, "Scheduling 1 timer"); cnt != 1 {
+		t.Fatalf("expected blinking timer line collapsed to 1 copy, got %d:\n%s", cnt, healed)
+	}
+	if strings.Contains(healed, "expand)tool..") || strings.Contains(healed, "expand)Scheduling...") {
+		t.Fatalf("expected trailing ConPTY cursor garbage stripped, got:\n%s", healed)
+	}
+
+	// Verify footer splitter peels `● [22:31:28] 35s timer running` and empty input box cleanly
+	mainLines, _ := splitOrcaScreenFooter(strings.Split(healed, "\n"))
+	joinedMain := strings.Join(mainLines, "\n")
+	if strings.Contains(joinedMain, "timer running") {
+		t.Fatalf("expected live timer running bar stripped into footer, got main:\n%s", joinedMain)
+	}
+
+	// Verify MergeOrcaScreenHistory matches blinking `●` <-> `○` anchor without appending duplicates
+	f1 := strings.Join([]string{
+		"● Called 3 MCP tools",
+		timerLine,
+		rule, ">", rule, "  ● [22:31:28] 35s timer running",
+	}, "\n")
+	f2 := strings.Join([]string{
+		"● Called 3 MCP tools",
+		strings.Replace(timerLine, "● ", "○ ", 1) + "ling M",
+		rule, ">", rule, "  ● [22:31:29] 35s timer running",
+	}, "\n")
+	merged := MergeOrcaScreenHistory(f1, f2)
+	if cnt := strings.Count(merged, "Scheduling 1 timer"); cnt != 1 {
+		t.Fatalf("expected MergeOrcaScreenHistory to keep 1 blinking timer line, got %d:\n%s", cnt, merged)
+	}
+}
+
+func TestMergeOrcaScreenPreservesHistoryOnScrolledUpViewportAndTranscriptMatch(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	// Simulate 40 lines of accumulated Turn 1..3 history
+	var fullLines []string
+	fullLines = append(fullLines,
+		"> 请核查全部 12 个页面与设计稿一致",
+		"● Explored 12 files (oona-web)",
+		"最终比对结论：全部在用页面（9 个 v1.2.0 主页面 + 3 个 12/01 更新页面）一致。",
+		"社区看板 │ PASS │ 一体化页头与三段合一看板核验通过",
+		"运营笔记 │ PASS │ 单行筛选栏与官方发帖管理核验通过",
+	)
+	for i := 1; i <= 25; i++ {
+		fullLines = append(fullLines, fmt.Sprintf("后续推进步骤 #%02d：完成测试环境部署与接口实测验证", i))
+	}
+	fullLines = append(fullLines,
+		"> 去掉的菜单，相关代码是否也去掉了。",
+		"结论：目前只去掉了 OONA 的数据库菜单项以及社区看板里的跳转入口。",
+		rule, ">", rule, "? for shortcuts  auto · Gemini 4 Neon · high",
+	)
+	prevFull := strings.Join(fullLines, "\n")
+
+	// Now user scrolls UP inside Orca Desktop, so `--screen` only returns the earlier 4 lines + live statusline!
+	scrolledUp := strings.Join([]string{
+		"最终比对结论：全部在用页面（9 个 v1.2.0 主页面 + 3 个 12/01 更新页面）一致。",
+		"社区看板 │ PASS │ 一体化页头与三段合一看板核验通过",
+		"运营笔记 │ PASS │ 单行筛选栏与官方发帖管理核验通过",
+		rule, ">", rule, "\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+
+	merged := MergeOrcaScreenHistory(prevFull, scrolledUp)
+	if !strings.Contains(merged, "去掉的菜单，相关代码是否也去掉了。") || !strings.Contains(merged, "后续推进步骤 #25") {
+		t.Fatalf("scrolled-up viewport truncated newer history!\n%s", merged)
+	}
+	if cnt := strings.Count(merged, "社区看板 │ PASS"); cnt != 1 {
+		t.Fatalf("scrolled-up viewport duplicated earlier lines (%d copies)!\n%s", cnt, merged)
+	}
+
+	// Verify combineOrcaTranscriptWithLiveFrame keeps Turn 1..N markdown transcript intact without duplicating scrolled-up rendered table
+	mdTranscript := strings.Join([]string{
+		"> 任务：《批处理：测试任务》。请阅读并执行：C:\\Data\\tasks\\batch_bf4d6e48\\prompt.md",
+		"**最终比对结论：全部在用页面（9 个 v1.2.0 主页面 + 3 个 12/01 更新页面）一致。**",
+		"| 社区看板 | PASS | 一体化页头与三段合一看板核验通过 |",
+		"> 去掉的菜单，相关代码是否也去掉了。",
+		"结论：目前只去掉了 OONA 的数据库菜单项以及社区看板里的跳转入口。",
+	}, "\n")
+	combined := combineOrcaTranscriptWithLiveFrame(mdTranscript, scrolledUp)
+	if !strings.Contains(combined, "去掉的菜单，相关代码是否也去掉了。") {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame lost latest turn:\n%s", combined)
+	}
+	if cnt := strings.Count(combined, "最终比对结论"); cnt != 1 {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame duplicated scrolled-up table (%d copies):\n%s", cnt, combined)
+	}
+	if !strings.Contains(combined, "Gemini 4 Neon") {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame dropped live status footer:\n%s", combined)
+	}
+
+	// Verify transcriptOwnedByTaskID accepts real worker transcript and rejects unrelated chats mentioning the ID
+	dir := t.TempDir()
+	workerFile := filepath.Join(dir, "transcript.jsonl")
+	workerFull := filepath.Join(dir, "transcript_full.jsonl")
+	_ = os.WriteFile(workerFile, []byte(`{"type":"USER_INPUT","content":"请阅读并执行：C:\\Data\\tasks\\batch_bf4d6e48\\brief.md"}`+"\n"), 0o644)
+	_ = os.WriteFile(workerFull, []byte(`{"type":"USER_INPUT","content":"请阅读并执行：C:\\Data\\tasks\\batch_bf4d6e48\\brief.md"}`+"\n"), 0o644)
+	unrelatedFile := filepath.Join(dir, "other.jsonl")
+	_ = os.WriteFile(unrelatedFile, []byte(`{"type":"USER_INPUT","content":"这是另一个对话"}`+"\n"), 0o644)
+
+	if !transcriptOwnedByTaskID(workerFile, "", "batch_bf4d6e48") {
+		t.Fatalf("expected workerFile to match taskID batch_bf4d6e48")
+	}
+	if transcriptOwnedByTaskID(unrelatedFile, "开发对话提到 batch_bf4d6e48", "batch_bf4d6e48") {
+		t.Fatalf("expected unrelated conversation merely mentioning batch_bf4d6e48 NOT to match as owner")
+	}
+	if got := upgradeToFullTranscriptPath(workerFile); got != workerFull {
+		t.Fatalf("expected upgradeToFullTranscriptPath -> %q, got %q", workerFull, got)
+	}
+	if !transcriptOwnedByDifferentTask(workerFile, "", "dt_brandnew99") {
+		t.Fatalf("expected workerFile belonging to batch_bf4d6e48 to be rejected for dt_brandnew99")
+	}
+	if transcriptOwnedByDifferentTask(workerFile, "", "batch_bf4d6e48") {
+		t.Fatalf("expected workerFile NOT to be flagged as different task for its own owner batch_bf4d6e48")
+	}
+	splash := strings.Join([]string{
+		"Antigravity CLI 1.5.21",
+		"fzx1623447144@gmail.com",
+		"D:/赢他科技",
+		"Gemini 4 Neon (High)",
+	}, "\n")
+	if anchors := extractOrcaSearchAnchors(splash); len(anchors) != 0 {
+		t.Fatalf("expected boot splash lines NOT to produce fuzzy search anchors, got %#v", anchors)
+	}
+}
+
+func TestOrcaTerminalRenderingIntegrityAndFenceSafety(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+
+	// 1. Mid-fence splice: Markdown transcript has ```java ... ```, live TUI starts at the code line without closing ```
+	prevMd := strings.Join([]string{
+		"> 为什么1.2.0版本服务端要改这个？",
+		"2. 为什么文档写成了 post_id",
+		"     ```java",
+		`     ToggleRequest(@JsonProperty("post_id") String postId, @JsonProperty("id") String id)`,
+		"     ```",
+		"   - 结论如上。",
+	}, "\n")
+	liveTUI := strings.Join([]string{
+		`     ToggleRequest(@JsonProperty("post_id") String postId, @JsonProperty("id") String id)`,
+		"• 补充 device_id / platform 参数说明时参考了 ToggleRequest",
+		rule,
+		"> 这种兼容没有意义，id语义明确。",
+		"▸ Thought for 17s, 622 tokens",
+		"同意，对外一直用 id。",
+		rule, ">", rule, "\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+	merged := MergeOrcaScreenHistory(prevMd, liveTUI)
+	if open, _, _ := orcaOpenFenceState(strings.Split(merged, "\n")); open {
+		t.Fatalf("MergeOrcaScreenHistory left an unclosed code fence that swallows subsequent turns!\n%s", merged)
+	}
+	if !strings.Contains(merged, "同意，对外一直用 id。") {
+		t.Fatalf("MergeOrcaScreenHistory dropped newer turn after fence closure!\n%s", merged)
+	}
+
+	// 2. Transient empty newMain frame (footer-only) MUST NOT wipe accumulated scrollback
+	footerOnly := strings.Join([]string{
+		rule, ">", rule, "\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+	kept := MergeOrcaScreenHistory(merged, footerOnly)
+	if !strings.Contains(kept, "为什么1.2.0版本服务端要改这个？") || !strings.Contains(kept, "同意，对外一直用 id。") {
+		t.Fatalf("footer-only transient frame wiped accumulated scrollback!\n%s", kept)
+	}
+
+	// 3. Assistant Markdown blockquotes converted to `│ ` (not blue user prompt `> `), while code blocks keep `> ` intact
+	mdReply := strings.Join([]string{
+		"### 群内可直接回复的参考文案",
+		"> @陈念鹏 @Protea 排查定位清楚了：",
+		">",
+		"> 报错原因是**入参字段名不一致**。",
+		"```sh",
+		"> echo ok",
+		"```",
+	}, "\n")
+	fmtLines := formatAssistantTranscriptLines(mdReply)
+	joinedFmt := strings.Join(fmtLines, "\n")
+	if strings.Contains(joinedFmt, "\n> @陈念鹏") || strings.Contains(joinedFmt, "\n>\n") {
+		t.Fatalf("assistant Markdown blockquote leaked raw `> ` prefix!\n%s", joinedFmt)
+	}
+	if !strings.Contains(joinedFmt, "│ @陈念鹏 @Protea 排查定位清楚了：") || !strings.Contains(joinedFmt, "\n> echo ok\n") {
+		t.Fatalf("expected `│ ` for prose quote and preserved `> echo ok` inside fenced code:\n%s", joinedFmt)
+	}
+
+	// 4. combineOrcaTranscriptWithLiveFrame preserves genuinely newer streaming lines while NOT duplicating covered lines
+	hist := strings.Join([]string{
+		"> 排查点赞报错",
+		"- 底层 community 同时声明了 post_id 和 id",
+		"- 结论：bffoona 入口层一直只认 id",
+	}, "\n")
+	liveNext := strings.Join([]string{
+		"• 底层 community 同时声明了 post_id 和 id",
+		"• 结论：bffoona 入口层一直只认 id",
+		"   Generating...",
+		"> 纠正文档错误",
+		"已更正文档并同步到笔记镜像。",
+		rule, ">", rule, "\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+	stitched := combineOrcaTranscriptWithLiveFrame(hist, liveNext)
+	if !strings.Contains(stitched, "已更正文档并同步到笔记镜像。") {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame dropped newer live turn!\n%s", stitched)
+	}
+	if strings.Contains(stitched, "Generating...") {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame leaked transient Generating... spinner!\n%s", stitched)
+	}
+	if cnt := strings.Count(stitched, "bffoona 入口层一直只认 id"); cnt != 1 {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame duplicated covered line (%d copies)!\n%s", cnt, stitched)
+	}
+
+	// 5. Markdown table separators and prose mentioning Tip:/working... must NOT be dropped as chrome
+	if isOrcaFooterOrChrome("| --- | --- |") {
+		t.Fatalf("Markdown table separator row falsely classified as footer/chrome")
+	}
+	if isOrcaFooterOrChrome("This helper handles ToolTip: rendering when background jobs are still working... in production.") {
+		t.Fatalf("normal prose mentioning ToolTip:/working... falsely classified as footer/chrome")
+	}
+}

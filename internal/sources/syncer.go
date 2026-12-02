@@ -465,10 +465,9 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 
 		prevSrcStatus := strings.TrimSpace(cur.SourceStatus)
 		prevSrcStatusID := strings.TrimSpace(cur.SourceStatusID)
-		changed := cur.Title != inc.Title ||
-			cur.DueAt != inc.DueAt ||
-			(inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress) ||
-			cur.Description != inc.Description
+		progressChanged := inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress && !isStaleIncomingProgress(*cur, inc.LatestProgress)
+		metaChanged := cur.Title != inc.Title || cur.DueAt != inc.DueAt || cur.Description != inc.Description
+		changed := metaChanged || progressChanged
 
 		cur.Source = inc.Source
 		cur.SourceLabel = inc.SourceLabel
@@ -531,7 +530,7 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 		}
 		cur.LastSyncedAt = &now
 
-		if changed && inc.LatestProgress != "" && inc.LatestProgress != cur.LatestProgress {
+		if progressChanged || (cur.LatestProgress == "" && inc.LatestProgress != "") {
 			cur.LatestProgress = inc.LatestProgress
 		}
 
@@ -584,11 +583,14 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 
 		// Running/NeedsMe/Paused/Review cards: flag "来源有新进展/更新" without resetting agent context (§4.2)
 		if changed && (cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused || cur.Status == domain.StatusReview) {
-			cur.SourceChanged = true
-			if inc.LatestProgress != "" {
-				cur.SourceUpdateMsg = "来源有新进展：" + inc.LatestProgress
-			} else {
-				cur.SourceUpdateMsg = "来源标题/描述或截止时间已更新，可一键同步给当前智能体"
+			sig := SourceUpdateSignature(*cur)
+			if cur.DismissedSourceSig == "" || cur.DismissedSourceSig != sig {
+				cur.SourceChanged = true
+				if progressChanged {
+					cur.SourceUpdateMsg = "来源有新进展：" + inc.LatestProgress
+				} else {
+					cur.SourceUpdateMsg = "来源标题/描述或截止时间已更新，可一键同步给当前智能体"
+				}
 			}
 		}
 		// Skip no-op SQLite UPDATE when nothing changed after initial sync so unchanged tasks never churn
@@ -606,6 +608,35 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 		return false, domain.Task{}, err
 	}
 	return false, *updated, nil
+}
+
+// SourceUpdateSignature returns a deterministic fingerprint of a task's remote source fields so dismissing
+// or syncing a source-update banner suppresses duplicate notifications until remote content genuinely changes.
+func SourceUpdateSignature(t domain.Task) string {
+	return strings.TrimSpace(t.Title) + "\x00" +
+		strings.TrimSpace(t.DueAt) + "\x00" +
+		strings.TrimSpace(t.LatestProgress) + "\x00" +
+		strings.TrimSpace(t.SourceStatus) + "\x00" +
+		strings.TrimSpace(t.Description)
+}
+
+// isStaleIncomingProgress prevents an older 【进展】 line embedded in a remote task's description (e.g. Dida365
+// list_tasks without comments) from clobbering a newer local/DingTalk LatestProgress or re-triggering an old banner.
+func isStaleIncomingProgress(cur domain.Task, incProg string) bool {
+	incProg = strings.TrimSpace(incProg)
+	if incProg == "" {
+		return true
+	}
+	for _, c := range cur.Comments {
+		body := strings.TrimSpace(c.Content)
+		if body == incProg || (len(incProg) >= 12 && strings.Contains(body, incProg)) {
+			return true
+		}
+	}
+	if strings.TrimSpace(cur.LatestProgress) != "" && strings.Contains(cur.Description, incProg) {
+		return true
+	}
+	return false
 }
 
 func (s *Syncer) handleSourceClosed(ctx context.Context, taskID string) {

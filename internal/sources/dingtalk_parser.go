@@ -21,6 +21,7 @@ var (
 	dingSectionInlineRe = regexp.MustCompile(`^(?:#+\s*|\*\*)?(出处|要做|验收|原话|上下文|文档链接|截图要点)(?:\*\*)?[:：]\s*(.*)$`)
 	dingSectionHeadRe   = regexp.MustCompile(`^(?:#+\s*|\*\*)?(出处|要做|验收|原话|上下文|文档链接|截图要点)(?:\*\*)?\s*$`)
 	dingSectionOrder    = []string{"出处", "要做", "验收", "原话", "上下文", "截图要点", "文档链接"}
+	dingCtxEntryHeadRe  = regexp.MustCompile(`^([^：\r\n]{1,32})：(.*)$`)
 )
 
 // DingTalkParsed holds structured fields extracted from a DingTalk-via-Dida task (§4.2).
@@ -188,7 +189,343 @@ func extractDingTalkSections(content string) []domain.TaskField {
 			}
 		}
 	}
+	return SanitizeDingTalkFields(out)
+}
+
+// SanitizeDingTalkFields deduplicates repeated card URLs / truncated URL duplicates inside `原话`
+// and strips `上下文` entries that are already covered by `原话` (also healing pre-fix legacy tasks in Snapshot).
+func SanitizeDingTalkFields(fields []domain.TaskField) []domain.TaskField {
+	if len(fields) == 0 {
+		return fields
+	}
+	origCleaned := ""
+	for _, f := range fields {
+		if f.Key == "原话" {
+			origCleaned = CleanDingTalkTextLinks(f.Value)
+			break
+		}
+	}
+	out := make([]domain.TaskField, 0, len(fields))
+	for _, f := range fields {
+		switch f.Key {
+		case "原话":
+			cleaned := CleanDingTalkTextLinks(f.Value)
+			if cleaned == "" {
+				cleaned = strings.TrimSpace(f.Value)
+			}
+			if cleaned != "" {
+				out = append(out, domain.TaskField{Key: f.Key, Value: cleaned})
+			}
+		case "上下文":
+			cleanedCtx := sanitizeDingTalkContextField(f.Value, origCleaned)
+			if cleanedCtx != "" {
+				out = append(out, domain.TaskField{Key: f.Key, Value: cleanedCtx})
+			}
+		default:
+			out = append(out, f)
+		}
+	}
 	return out
+}
+
+type dingTalkCtxEntry struct {
+	prefix string
+	lines  []string
+}
+
+func parseDingTalkContextEntries(ctxVal string) []dingTalkCtxEntry {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(ctxVal), "\r\n", "\n"), "\n")
+	var entries []dingTalkCtxEntry
+	for _, raw := range lines {
+		tr := strings.TrimSpace(raw)
+		if m := dingCtxEntryHeadRe.FindStringSubmatch(tr); len(m) == 3 {
+			sender := strings.TrimSpace(m[1])
+			// Avoid mis-splitting URLs/time lines containing `：` as a new sender header
+			if sender != "" && !strings.HasPrefix(sender, "http") && !strings.HasPrefix(sender, "[http") {
+				entries = append(entries, dingTalkCtxEntry{
+					prefix: sender + "：",
+					lines:  []string{strings.TrimSpace(m[2])},
+				})
+				continue
+			}
+		}
+		if len(entries) == 0 {
+			if tr != "" {
+				entries = append(entries, dingTalkCtxEntry{lines: []string{tr}})
+			}
+			continue
+		}
+		entries[len(entries)-1].lines = append(entries[len(entries)-1].lines, tr)
+	}
+	return entries
+}
+
+func sanitizeDingTalkContextField(ctxVal, origCleaned string) string {
+	entries := parseDingTalkContextEntries(ctxVal)
+	var kept []string
+	seenEntry := map[string]bool{}
+	for _, e := range entries {
+		body := CleanDingTalkTextLinks(strings.Join(e.lines, "\n"))
+		if body == "" {
+			continue
+		}
+		if origCleaned != "" && isDingTalkTextCoveredBy(body, origCleaned) {
+			continue
+		}
+		rendered := e.prefix + body
+		if seenEntry[rendered] {
+			continue
+		}
+		seenEntry[rendered] = true
+		kept = append(kept, rendered)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+func extractDingTalkAnchorParts(t domain.Task) (cid, msgID string) {
+	check := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if !strings.HasPrefix(raw, "dingtalk:") {
+			return false
+		}
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) >= 2 && strings.TrimSpace(parts[1]) != "" {
+			cid = strings.TrimSpace(parts[1])
+			if len(parts) == 3 {
+				msgID = strings.TrimSpace(parts[2])
+			}
+			return true
+		}
+		return false
+	}
+	if check(t.DingTalkAnchor) || check(t.ExternalID) {
+		return cid, msgID
+	}
+	for _, f := range t.Fields {
+		if (f.Key == "会话锚点" || f.Key == "锚点") && check(f.Value) {
+			return cid, msgID
+		}
+	}
+	if m := dingExplicitAncRe.FindString(t.Description); m != "" {
+		check(m)
+	}
+	return cid, msgID
+}
+
+func isContextEntryOwnedBySibling(entryBody string, siblingOrigs []string) bool {
+	if len(siblingOrigs) == 0 {
+		return false
+	}
+	cleanBody := CleanDingTalkTextLinks(entryBody)
+	plainBody := strings.TrimSpace(stripMediaTokensForTitle(cleanBody))
+	for _, sibOrig := range siblingOrigs {
+		if sibOrig == "" {
+			continue
+		}
+		if cleanBody != "" && isDingTalkTextCoveredBy(cleanBody, sibOrig) {
+			return true
+		}
+		plainSib := strings.TrimSpace(stripMediaTokensForTitle(sibOrig))
+		if len([]rune(plainBody)) >= 8 && plainSib != "" {
+			if isDingTalkTextCoveredBy(plainBody, plainSib) {
+				return true
+			}
+			if len([]rune(plainSib)) >= 14 && isDingTalkTextCoveredBy(plainSib, plainBody) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func replaceDingTalkDescriptionContext(desc, newCtx string) string {
+	norm := strings.ReplaceAll(desc, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	out := make([]string, 0, len(lines))
+	inCtx := false
+	replaced := false
+	flushCtx := func() {
+		if replaced {
+			return
+		}
+		replaced = true
+		if strings.TrimSpace(newCtx) != "" {
+			out = append(out, "上下文", strings.TrimSpace(newCtx), "")
+		}
+	}
+	for _, raw := range lines {
+		tr := strings.TrimSpace(raw)
+		if !inCtx {
+			if m := dingSectionHeadRe.FindStringSubmatch(tr); len(m) == 2 && m[1] == "上下文" {
+				inCtx = true
+				continue
+			}
+			if m := dingSectionInlineRe.FindStringSubmatch(tr); len(m) == 3 && m[1] == "上下文" {
+				inCtx = true
+				continue
+			}
+			out = append(out, raw)
+			continue
+		}
+		// Inside `上下文` block: end when hitting next section header or anchor/progress footer
+		isBoundary := strings.HasPrefix(tr, "dingtalk:") || strings.HasPrefix(tr, "【进展】") || strings.HasPrefix(tr, "【完成】")
+		if !isBoundary {
+			if m := dingSectionHeadRe.FindStringSubmatch(tr); len(m) == 2 && m[1] != "上下文" {
+				isBoundary = true
+			} else if m := dingSectionInlineRe.FindStringSubmatch(tr); len(m) == 3 && m[1] != "上下文" {
+				isBoundary = true
+			}
+		}
+		if isBoundary {
+			inCtx = false
+			flushCtx()
+			out = append(out, raw)
+		}
+	}
+	if inCtx {
+		flushCtx()
+	}
+	// Collapse excessive blank lines left behind when `上下文` was removed
+	cleaned := make([]string, 0, len(out))
+	blankRun := 0
+	for _, ln := range out {
+		if strings.TrimSpace(ln) == "" {
+			blankRun++
+			if blankRun <= 1 {
+				cleaned = append(cleaned, "")
+			}
+			continue
+		}
+		blankRun = 0
+		cleaned = append(cleaned, ln)
+	}
+	return strings.TrimSpace(strings.Join(cleaned, "\n"))
+}
+
+// HealDingTalkTasksContext heals pre-fix legacy DingTalk tasks in-place by removing cross-task
+// contaminated `上下文` entries (messages that are actually another sibling task's `原话` in the
+// same conversation, messages directed exclusively at someone else, or pure trivial chatter) along
+// with any sibling-only `SourceMedia` references, and keeps `Description` in sync.
+// Returns the indices of tasks whose Fields/Description/SourceMedia were modified.
+func HealDingTalkTasksContext(tasks []domain.Task, selfAliases []string) []int {
+	type sibInfo struct {
+		id   string
+		orig string
+	}
+	cidSiblings := map[string][]sibInfo{}
+	msgOwners := map[string]string{}
+	taskCID := make([]string, len(tasks))
+	for i := range tasks {
+		if tasks[i].Source != domain.SourceDingTalkDida {
+			continue
+		}
+		cid, msgID := extractDingTalkAnchorParts(tasks[i])
+		taskCID[i] = cid
+		if msgID != "" {
+			msgOwners[msgID] = tasks[i].ID
+		}
+		orig := ""
+		for _, f := range tasks[i].Fields {
+			if f.Key == "原话" {
+				orig = CleanDingTalkTextLinks(f.Value)
+				break
+			}
+		}
+		if cid != "" && orig != "" {
+			cidSiblings[cid] = append(cidSiblings[cid], sibInfo{id: tasks[i].ID, orig: orig})
+		}
+	}
+
+	var modified []int
+	for i := range tasks {
+		if tasks[i].Source != domain.SourceDingTalkDida || len(tasks[i].Fields) == 0 {
+			continue
+		}
+		sanitized := SanitizeDingTalkFields(tasks[i].Fields)
+		origVal := ""
+		ctxIdx := -1
+		for idx, f := range sanitized {
+			if f.Key == "原话" {
+				origVal = f.Value
+			} else if f.Key == "上下文" {
+				ctxIdx = idx
+			}
+		}
+		tasks[i].Fields = sanitized
+		if ctxIdx < 0 {
+			continue
+		}
+
+		cid := taskCID[i]
+		var sibOrigs []string
+		for _, sib := range cidSiblings[cid] {
+			if sib.id != tasks[i].ID {
+				sibOrigs = append(sibOrigs, sib.orig)
+			}
+		}
+
+		oldCtx := sanitized[ctxIdx].Value
+		entries := parseDingTalkContextEntries(oldCtx)
+		var kept []string
+		var droppedBodies []string
+		for _, e := range entries {
+			body := CleanDingTalkTextLinks(strings.Join(e.lines, "\n"))
+			if body == "" {
+				continue
+			}
+			hasRich := len(ExtractDingTalkMediaRefs(body)) > 0 || dtHTTPURLRe.MatchString(body)
+			if isContextEntryOwnedBySibling(body, sibOrigs) ||
+				isDingTalkDirectedAtOtherOnly(body, selfAliases) ||
+				(!hasRich && isTrivialContextChatter(body)) {
+				droppedBodies = append(droppedBodies, body)
+				continue
+			}
+			kept = append(kept, e.prefix+body)
+		}
+		if len(droppedBodies) == 0 {
+			continue
+		}
+		newCtx := strings.TrimSpace(strings.Join(kept, "\n"))
+		if newCtx == "" {
+			tasks[i].Fields = append(sanitized[:ctxIdx], sanitized[ctxIdx+1:]...)
+		} else {
+			sanitized[ctxIdx].Value = newCtx
+			tasks[i].Fields = sanitized
+		}
+		if strings.TrimSpace(tasks[i].Description) != "" {
+			tasks[i].Description = replaceDingTalkDescriptionContext(tasks[i].Description, newCtx)
+		}
+
+		// Clean sibling-only SourceMedia that was pulled in exclusively via the stripped context entries
+		if len(tasks[i].SourceMedia) > 0 {
+			droppedMedia := map[string]bool{}
+			for _, db := range droppedBodies {
+				for _, ref := range ExtractDingTalkMediaRefs(db) {
+					if ref.ResourceID != "" {
+						droppedMedia[ref.ResourceID] = true
+					}
+				}
+			}
+			keptText := origVal + "\n" + newCtx + "\n" + tasks[i].LatestProgress
+			keptMedia := make([]domain.SourceMedia, 0, len(tasks[i].SourceMedia))
+			for _, m := range tasks[i].SourceMedia {
+				rid := strings.TrimSpace(m.RemoteID)
+				referencedInKept := rid != "" && strings.Contains(keptText, rid)
+				if !referencedInKept && rid != "" && droppedMedia[rid] {
+					continue
+				}
+				if !referencedInKept && m.RemoteMsgID != "" {
+					if owner, ok := msgOwners[strings.TrimSpace(m.RemoteMsgID)]; ok && owner != tasks[i].ID {
+						continue
+					}
+				}
+				keptMedia = append(keptMedia, m)
+			}
+			tasks[i].SourceMedia = keptMedia
+		}
+		modified = append(modified, i)
+	}
+	return modified
 }
 
 func prependUniqueField(fields []domain.TaskField, key, val string) []domain.TaskField {
@@ -200,10 +537,17 @@ func prependUniqueField(fields []domain.TaskField, key, val string) []domain.Tas
 	return append([]domain.TaskField{{Key: key, Value: val}}, fields...)
 }
 
+var internalStationTagRe = regexp.MustCompile(`\s*[（(]\s*工位\s*[:：][^）)]+[）)]`)
+
+// StripInternalStationTag removes internal StarHelm station tags like "（工位：Orca）" so they never leak into external comments.
+func StripInternalStationTag(s string) string {
+	return strings.TrimSpace(internalStationTagRe.ReplaceAllString(strings.TrimSpace(s), ""))
+}
+
 // FormatDidaCompletionNote formats a completion comment compatible with the existing DingTalk closer (§4.7 / F3).
 // Format: 【完成】MM-DD HH:MM 依据：<结论与验证摘要>
 func FormatDidaCompletionNote(now time.Time, summary string) string {
-	clean := strings.TrimSpace(summary)
+	clean := StripInternalStationTag(summary)
 	if clean == "" {
 		clean = "已完成并通过本地验证"
 	}

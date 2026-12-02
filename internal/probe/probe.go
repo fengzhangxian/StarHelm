@@ -87,6 +87,30 @@ func (p *Prober) ProbeAllStations(ctx context.Context, cfg domain.AppSettings, f
 	return append(builtIn, custom...)
 }
 
+// ProbeSingleStation runs a targeted live probe for one station ID (used for on-demand self-healing before failing dispatch).
+func (p *Prober) ProbeSingleStation(ctx context.Context, cfg domain.AppSettings, id domain.StationID) (domain.StationProbe, bool) {
+	if domain.IsCustomStationID(id) {
+		for _, st := range BuildCustomStationProbes(cfg.CustomAgents, cfg.StationOverrides, cfg.MCPServers) {
+			if st.ID == id {
+				return st, true
+			}
+		}
+		return domain.StationProbe{}, false
+	}
+	var ov *domain.StationOverride
+	if cfg.StationOverrides != nil {
+		if v, ok := cfg.StationOverrides[id]; ok {
+			cp := v
+			ov = &cp
+		}
+	}
+	st := p.probeOneStation(ctx, id, ov, true)
+	if st.Name == "" && st.EffectivePath == "" {
+		return domain.StationProbe{}, false
+	}
+	return st, true
+}
+
 // BuildCustomStationProbes synthesizes live StationProbe entries for every configured custom agent.
 func BuildCustomStationProbes(agents []domain.CustomAgentConfig, overrides map[domain.StationID]domain.StationOverride, mcps []domain.MCPServerConfig) []domain.StationProbe {
 	if len(agents) == 0 {
@@ -244,8 +268,14 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsResume = true
 		base.SupportsNativePrompt = true
 		base.SupportsHardDeny = true
+		base.SupportsNativePTY = true
+		base.SupportedModes = []string{"pty", "stream"}
+		base.LaunchMode = "pty"
+		if ov != nil && strings.EqualFold(strings.TrimSpace(ov.LaunchMode), "stream") {
+			base.LaunchMode = "stream"
+		}
 		base.AvailableModels = []string{"sonnet", "opus", "haiku", "fable"}
-		base.CapabilityNote = "支持 stream-json 流式输出、--resume 会话续接、模型/推理强度动态切换与跳过审批模式"
+		base.CapabilityNote = "默认原生交互终端（ConPTY + xterm.js）与结构化对话流双视图同步，支持 /model、Shift+Tab 与 --resume 续接"
 		// Prefer direct native claude.exe binaries BEFORE generic "claude" / "claude.cmd"
 		// so Windows never resolves the npm claude.cmd batch shim (which spawns cmd.exe on startup & triage).
 		claudeCandidates := []string{"claude.exe"}
@@ -278,6 +308,7 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 			out, err := runHiddenStdout(stCtx, res.EffectivePath, "status", "--json")
 			cancel()
 			var stResp struct {
+				OK     bool `json:"ok"`
 				Result struct {
 					App struct {
 						Running bool `json:"running"`
@@ -288,9 +319,12 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 					} `json:"runtime"`
 				} `json:"result"`
 			}
-			if err == nil && json.Unmarshal([]byte(out), &stResp) == nil && stResp.Result.Runtime.AppVersion != "" {
+			if err == nil && json.Unmarshal([]byte(out), &stResp) == nil &&
+				(stResp.OK || stResp.Result.Runtime.AppVersion != "" || stResp.Result.App.Running || stResp.Result.Runtime.Reachable) {
 				if !res.Ready {
-					res.Version = "v" + strings.TrimPrefix(stResp.Result.Runtime.AppVersion, "v")
+					if stResp.Result.Runtime.AppVersion != "" {
+						res.Version = "v" + strings.TrimPrefix(stResp.Result.Runtime.AppVersion, "v")
+					}
 					res.Ready = true
 					res.Reason = ""
 					res.FixHint = ""
@@ -313,7 +347,13 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsResume = true
 		base.SupportsNativePrompt = true
 		base.SupportsHardDeny = true
-		base.CapabilityNote = "官方 stream-json 无头协议、--conversation 续接、模型/推理强度切换与自主执行模式"
+		base.SupportsNativePTY = true
+		base.SupportedModes = []string{"pty", "stream"}
+		base.LaunchMode = "pty"
+		if ov != nil && strings.EqualFold(strings.TrimSpace(ov.LaunchMode), "stream") {
+			base.LaunchMode = "stream"
+		}
+		base.CapabilityNote = "默认原生交互终端与对话流双视图同步，支持 --conversation 续接、模型/推理强度切换与自主执行"
 		candidates := []string{"agy.exe", "agy"}
 		if local := os.Getenv("LOCALAPPDATA"); local != "" {
 			candidates = append(candidates, filepath.Join(local, "agy", "bin", "agy.exe"))
@@ -363,19 +403,26 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsResume = true
 		base.SupportsNativePrompt = true
 		base.SupportsHardDeny = false
+		base.SupportsNativePTY = true
+		base.SupportedModes = []string{"pty", "stream"}
 		base.AvailableModels = discoverCodexModels()
 		bundledCLI, desktopReady, desktopPath := ResolveCodexDesktopCLI()
 		base.DesktopReady = desktopReady
 		base.DesktopPath = desktopPath
-		launchMode := ""
+		launchMode := "pty"
+		preferDesktopBin := desktopReady
 		if ov != nil {
-			launchMode = strings.ToLower(strings.TrimSpace(ov.LaunchMode))
-		}
-		if launchMode != "cli" && launchMode != "desktop" {
-			if desktopReady {
-				launchMode = "desktop"
-			} else {
-				launchMode = "cli"
+			switch strings.ToLower(strings.TrimSpace(ov.LaunchMode)) {
+			case "stream", "headless":
+				launchMode = "stream"
+			case "cli":
+				launchMode = "pty"
+				preferDesktopBin = false
+			case "desktop":
+				launchMode = "pty"
+				preferDesktopBin = true
+			case "pty":
+				launchMode = "pty"
 			}
 		}
 		base.LaunchMode = launchMode
@@ -384,7 +431,7 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 			candidates = append(candidates, filepath.Join(appData, "npm", "codex.cmd"))
 		}
 		if bundledCLI != "" {
-			if launchMode == "desktop" {
+			if preferDesktopBin {
 				candidates = append([]string{bundledCLI}, candidates...)
 			} else {
 				candidates = append(candidates, bundledCLI)
@@ -393,9 +440,9 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "npm i -g @openai/codex 或安装官方 Codex 桌面端")
 		if res.Ready {
 			if desktopReady {
-				res.CapabilityNote = "官方 Codex CLI + 桌面端就绪 · 支持 exec --json 流式执行、resume 续聊与 codex:// 一键跳转桌面端"
+				res.CapabilityNote = "官方 Codex CLI + 桌面端就绪 · 原生交互终端与对话流双视图同步，支持 resume 续聊与一键跳转桌面端"
 			} else {
-				res.CapabilityNote = "官方 Codex CLI 就绪 · 支持 exec --json 流式执行与 resume 会话续聊（零凭据侵入）"
+				res.CapabilityNote = "官方 Codex CLI 就绪 · 原生交互终端与对话流双视图同步，支持 resume 会话续聊"
 			}
 		}
 		return res
@@ -407,10 +454,15 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsResume = true
 		base.SupportsNativePrompt = true
 		base.SupportsHardDeny = false
+		base.SupportsNativePTY = true
+		base.SupportedModes = []string{"pty", "headless", "acp"}
 		base.AvailableModels = append([]string(nil), defaultCursorModels...)
-		launchMode := "headless"
-		if ov != nil && strings.EqualFold(strings.TrimSpace(ov.LaunchMode), "acp") {
-			launchMode = "acp"
+		launchMode := "pty"
+		if ov != nil {
+			switch strings.ToLower(strings.TrimSpace(ov.LaunchMode)) {
+			case "acp", "headless", "pty":
+				launchMode = strings.ToLower(strings.TrimSpace(ov.LaunchMode))
+			}
 		}
 		base.LaunchMode = launchMode
 		cliPath, desktopReady, desktopPath := ResolveCursorAgentCLI()
@@ -420,16 +472,18 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 
 	case domain.StationDeepSeekHarness:
 		base.Name = "DeepSeek Harness"
-		base.Role = "DeepSeek 官方 Agent Harness（ACP 双向流式）"
+		base.Role = "DeepSeek 官方 Agent Harness（原生终端 / ACP 双模式）"
 		base.SupportsDetach = true
 		base.SupportsResume = true
 		base.SupportsNativePrompt = true
 		base.SupportsHardDeny = false
+		base.SupportsNativePTY = true
+		base.SupportedModes = []string{"pty", "acp", "headless", "custom"}
 		base.AvailableModels = append([]string(nil), defaultDeepSeekHarnessModels...)
-		launchMode := "acp"
+		launchMode := "pty"
 		if ov != nil {
 			switch strings.ToLower(strings.TrimSpace(ov.LaunchMode)) {
-			case "headless", "custom", "acp":
+			case "headless", "custom", "acp", "pty":
 				launchMode = strings.ToLower(strings.TrimSpace(ov.LaunchMode))
 			}
 		}

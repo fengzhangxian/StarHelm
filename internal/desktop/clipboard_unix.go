@@ -5,6 +5,7 @@ package desktop
 import (
 	"errors"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -63,6 +64,27 @@ func OpenDingTalk() error {
 // OpenInExplorer reveals or opens a local directory in Finder (macOS) or file manager (Linux).
 func OpenInExplorer(dir string) error {
 	return startDetachedOpen(filepath.Clean(dir))
+}
+
+// RevealInExplorer highlights a local file in Finder (macOS) or opens its containing folder (Linux).
+func RevealInExplorer(targetPath string) error {
+	p := strings.TrimSpace(targetPath)
+	if p == "" {
+		return errors.New("文件路径为空")
+	}
+	clean := filepath.Clean(p)
+	if runtime.GOOS == "darwin" {
+		cmd := exec.Command("open", "-R", clean)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
+	}
+	if fi, err := os.Stat(clean); err == nil && fi.IsDir() {
+		return startDetachedOpen(clean)
+	}
+	return startDetachedOpen(filepath.Dir(clean))
 }
 
 // OpenExternalURL opens a validated http/https link in the system default browser.

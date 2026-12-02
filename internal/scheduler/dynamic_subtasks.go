@@ -11,6 +11,7 @@ import (
 
 	"starhelm/internal/agents"
 	"starhelm/internal/domain"
+	"starhelm/internal/sources"
 )
 
 func hasHostSubtask(subs []domain.BatchSubtask, taskID string) bool {
@@ -84,7 +85,7 @@ func rebuildClassicBatchMetadata(target *domain.Task, subsByID map[string]domain
 	}
 }
 
-func buildDynamicAppendPrompt(target *domain.Task, added []domain.Task, carriedAtts []domain.Attachment, note string) string {
+func buildDynamicAppendPrompt(target *domain.Task, added []domain.Task, carriedAtts []domain.Attachment, carriedMedia []domain.SourceMedia, note string) string {
 	var sb strings.Builder
 	sb.WriteString("【星舵任务清单动态变更 · 追加待办】\n")
 	if len(added) == 1 {
@@ -93,13 +94,18 @@ func buildDynamicAppendPrompt(target *domain.Task, added []domain.Task, carriedA
 		fmt.Fprintf(&sb, "请在当前同一会话中顺带一并完成以下新追加的 %d 项子任务：\n\n", len(added))
 	}
 	for idx, t := range added {
-		sb.WriteString(formatBatchSubtaskSection(idx+1, t))
+		sec := formatBatchSubtaskSection(idx+1, t)
+		if len(carriedMedia) > 0 || len(t.SourceMedia) > 0 {
+			sec = agents.ResolveMediaReferencesInText(sec, sources.MergeSourceMedia(t.SourceMedia, carriedMedia))
+		}
+		sb.WriteString(sec)
 		sb.WriteString("\n\n")
 	}
-	if len(carriedAtts) > 0 {
-		sb.WriteString("新追加附件（只读隔离目录）：\n")
-		for _, a := range carriedAtts {
-			fmt.Fprintf(&sb, "- %s (%s)\n", a.Name, a.StoredPath)
+	if mediaLines := agents.FormatPromptMediaLines(carriedMedia, carriedAtts); len(mediaLines) > 0 {
+		sb.WriteString("新追加关联文件与图片（可直接读取本机路径）：\n")
+		for _, line := range mediaLines {
+			sb.WriteString(line)
+			sb.WriteByte('\n')
 		}
 		sb.WriteString("\n")
 	}
@@ -157,6 +163,18 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 	}
 	note = strings.TrimSpace(note)
 
+	// Pre-materialize any remote SourceMedia on the incoming subtasks BEFORE taking dispatchMu/promoteMu
+	// so network downloads never block queue promotion or concurrent UI operations.
+	if cfg, cErr := s.store.LoadSettings(ctx); cErr == nil {
+		prepCtx, prepCancel := context.WithTimeout(ctx, 12*time.Second)
+		for _, aid := range addTaskIDs {
+			if cleanID := strings.TrimSpace(aid); cleanID != "" {
+				_ = s.ensureTaskSourceMediaMaterialized(prepCtx, cleanID, cfg)
+			}
+		}
+		prepCancel()
+	}
+
 	s.dispatchMu.Lock()
 	// Always hold promoteMu across the tx + attachment copy + queued notice write (dispatchMu -> promoteMu order)
 	// so a task transitioning into StatusQueued concurrently can never race ahead of CopyAttachment/pendingResumePrompt.
@@ -183,6 +201,9 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 				SourceLbl: sub.SourceLabel,
 				AddedAt:   addedAt,
 			})
+			if len(sub.SourceMedia) > 0 {
+				target.SourceMedia = sources.MergeSourceMedia(target.SourceMedia, sub.SourceMedia)
+			}
 		}
 		// Classic batch: keep SourceLabel/Title/Description in sync with the expanded subtask list.
 		if !hasHostSubtask(target.Subtasks, target.ID) {
@@ -210,9 +231,14 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 		return domain.DynamicSubtaskResult{}, err
 	}
 
-	// Carry over pre-staged attachments BEFORE releasing promoteMu so queued tasks always launch with their attachments!
+	// Carry over pre-staged attachments & stage materialized SourceMedia BEFORE releasing promoteMu
+	// so queued tasks always launch with their readable files in AttachDir!
 	var carriedAtts []domain.Attachment
+	var rawCarriedMedia []domain.SourceMedia
 	for _, sub := range added {
+		if len(sub.SourceMedia) > 0 {
+			rawCarriedMedia = sources.MergeSourceMedia(rawCarriedMedia, sub.SourceMedia)
+		}
 		atts, aErr := s.store.ListAttachments(ctx, sub.ID)
 		if aErr != nil {
 			continue
@@ -226,6 +252,7 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 			}
 		}
 	}
+	carriedMedia := s.stageMediaListForTask(updated.ID, rawCarriedMedia)
 
 	addedTitles := make([]string, 0, len(added))
 	for _, sub := range added {
@@ -239,7 +266,7 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 		TaskID: updated.ID, RunID: updated.ActiveRunID, Kind: "USER", Title: stepTitle,
 	})
 
-	prompt := buildDynamicAppendPrompt(updated, added, carriedAtts, note)
+	prompt := buildDynamicAppendPrompt(updated, added, carriedAtts, carriedMedia, note)
 	var notifyStatus, notifyHint string
 	if updated.Status == domain.StatusQueued {
 		notifyStatus, notifyHint = s.deliverDynamicSubtaskNotice(ctx, updated, prompt, true, false, true)

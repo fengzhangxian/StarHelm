@@ -21,6 +21,7 @@ import (
 // Store provides transactional SQLite persistence for StarHelm tasks, steps, checkpoints, attachments & settings.
 type Store struct {
 	db              *sql.DB
+	readDB          *sql.DB
 	rootDir         string
 	settingsMu      sync.Mutex
 	settingsCacheMu sync.RWMutex
@@ -29,7 +30,15 @@ type Store struct {
 	settingsRaw     string
 }
 
-// Open initializes (or opens) the SQLite database under rootDir with WAL mode and schema migrations.
+func (s *Store) rdb() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+// Open initializes (or opens) the SQLite database under rootDir with WAL mode, separate single-writer
+// and concurrent read-only connection pools, and schema migrations.
 func Open(rootDir string) (*Store, error) {
 	if rootDir == "" {
 		return nil, errors.New("store: rootDir is required")
@@ -50,6 +59,8 @@ func Open(rootDir string) (*Store, error) {
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "temp_store(MEMORY)")
 	q.Add("_pragma", "cache_size(-16000)")
+	q.Add("_pragma", "wal_autocheckpoint(2000)")
+	q.Add("_pragma", "journal_size_limit(33554432)")
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
@@ -63,16 +74,39 @@ func Open(rootDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+
+	// Open a dedicated concurrent read-only pool leveraging WAL snapshot isolation so UI Snapshot / AttachPTY
+	// reads never stall behind write transactions.
+	ru := &url.URL{Scheme: "file", Path: uriPath}
+	rq := url.Values{}
+	rq.Add("_pragma", "query_only(ON)")
+	rq.Add("_pragma", "busy_timeout(5000)")
+	rq.Add("_pragma", "temp_store(MEMORY)")
+	rq.Add("_pragma", "cache_size(-16000)")
+	ru.RawQuery = rq.Encode()
+	readDB, rErr := sql.Open("sqlite", ru.String())
+	if rErr == nil {
+		readDB.SetMaxOpenConns(6)
+		readDB.SetMaxIdleConns(6)
+		s.readDB = readDB
+	}
 	return s, nil
 }
 
 func (s *Store) RootDir() string { return s.rootDir }
 
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var errR, errW error
+	if s.readDB != nil {
+		errR = s.readDB.Close()
+	}
+	if s.db != nil {
+		errW = s.db.Close()
+	}
+	return errors.Join(errR, errW)
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -144,6 +178,7 @@ CREATE TABLE IF NOT EXISTS writeback_ledger (
 	content TEXT NOT NULL,
 	created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_writeback_task ON writeback_ledger(task_id);
 
 CREATE TABLE IF NOT EXISTS task_screens (
 	task_id TEXT PRIMARY KEY,
@@ -151,6 +186,7 @@ CREATE TABLE IF NOT EXISTS task_screens (
 	updated_at TEXT NOT NULL,
 	FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS idx_steps_task_desc ON task_steps(task_id, id DESC);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
 	if err != nil {
@@ -181,7 +217,7 @@ func (s *Store) loadSettingsLocked(ctx context.Context) (domain.AppSettings, err
 	raw := s.settingsRaw
 	s.settingsCacheMu.RUnlock()
 	if !cached {
-		err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
+		err := s.rdb().QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			s.settingsCacheMu.Lock()
 			s.settingsCached = true
@@ -473,7 +509,7 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 // GetTaskScreen loads a single task's persisted terminal screen buffer.
 func (s *Store) GetTaskScreen(ctx context.Context, taskID string) (string, error) {
 	var scr string
-	err := s.db.QueryRowContext(ctx, `SELECT screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&scr)
+	err := s.rdb().QueryRowContext(ctx, `SELECT screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&scr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -549,7 +585,7 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 // Used on latency-sensitive hot paths like SendTerminalInput and allowedLocalRoots.
 func (s *Store) GetTaskMeta(ctx context.Context, id string) (*domain.Task, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw)
+	err := s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -578,7 +614,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (*domain.Task, error) {
 // FindByExternalID returns an existing task matching (source, externalId) for idempotent sync (§4.2).
 func (s *Store) FindByExternalID(ctx context.Context, src domain.SourceKind, extID string) (*domain.Task, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE source = ? AND external_id = ?`, string(src), extID).Scan(&raw)
+	err := s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE source = ? AND external_id = ?`, string(src), extID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Also check DingTalk-via-Dida when Dida syncer probes by external_id
 		if src == domain.SourceDida || src == domain.SourceDingTalkDida {
@@ -586,7 +622,7 @@ func (s *Store) FindByExternalID(ctx context.Context, src domain.SourceKind, ext
 			if src == domain.SourceDingTalkDida {
 				alt = domain.SourceDida
 			}
-			err = s.db.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE source = ? AND external_id = ?`, string(alt), extID).Scan(&raw)
+			err = s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE source = ? AND external_id = ?`, string(alt), extID).Scan(&raw)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, nil
 			}
@@ -604,9 +640,37 @@ func (s *Store) FindByExternalID(ctx context.Context, src domain.SourceKind, ext
 	return &t, nil
 }
 
+// CountTaskBadge returns running, needs_me, and review task counts in a single indexed SQL aggregate (zero JSON decode).
+func (s *Store) CountTaskBadge(ctx context.Context) (running, needsMe, review int, err error) {
+	err = s.rdb().QueryRowContext(ctx, `
+SELECT
+	COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status = 'needs_me' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END), 0)
+FROM tasks
+`).Scan(&running, &needsMe, &review)
+	return running, needsMe, review, err
+}
+
+// QueueOrderBounds returns the max queue_order across all tasks and min queue_order among queued tasks in O(1) SQL.
+func (s *Store) QueueOrderBounds(ctx context.Context) (maxAll int, minQueued int, hasQueued bool, err error) {
+	var queuedCnt int
+	err = s.rdb().QueryRowContext(ctx, `
+SELECT
+	COALESCE(MAX(queue_order), 0),
+	COALESCE(MIN(CASE WHEN status = 'queued' THEN queue_order END), 1),
+	COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
+FROM tasks
+`).Scan(&maxAll, &minQueued, &queuedCnt)
+	if maxAll < 0 {
+		maxAll = 0
+	}
+	return maxAll, minQueued, queuedCnt > 0, err
+}
+
 // ListTasksLight returns all tasks ordered by queue_order / updated_at desc / id asc WITHOUT child hydration (1 query).
 func (s *Store) ListTasksLight(ctx context.Context) ([]domain.Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM tasks ORDER BY queue_order ASC, updated_at DESC, id ASC`)
+	rows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM tasks ORDER BY queue_order ASC, updated_at DESC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list tasks: %w", err)
 	}
@@ -639,7 +703,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 	}
 
 	// 1. Batch-load attachments for non-archived tasks only
-	attRows, err := s.db.QueryContext(ctx, `
+	attRows, err := s.rdb().QueryContext(ctx, `
 SELECT a.id, a.task_id, a.name, a.stored_path, a.size_bytes, a.mime_type, a.delivered, a.created_at
 FROM task_attachments a
 INNER JOIN tasks t ON t.id = a.task_id
@@ -667,7 +731,7 @@ ORDER BY a.created_at ASC`)
 	}
 
 	// 2. Batch-load oldest unresolved checkpoint per task (FIFO)
-	cpRows, err := s.db.QueryContext(ctx, `
+	cpRows, err := s.rdb().QueryContext(ctx, `
 SELECT task_id, payload_json FROM task_checkpoints WHERE resolved = 0 ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list checkpoints: %w", err)
@@ -689,15 +753,23 @@ SELECT task_id, payload_json FROM task_checkpoints WHERE resolved = 0 ORDER BY c
 		return nil, fmt.Errorf("store: scan checkpoints: %w", cpErr)
 	}
 
-	// 3. Batch-load up to 120 latest steps per non-archived task using window function (cap raw to 2KB for fast snapshot serialization)
-	stRows, err := s.db.QueryContext(ctx, `
-SELECT id, task_id, run_id, ts, kind, title, diff, SUBSTR(raw, 1, 2048), created_at FROM (
+	// 3. Batch-load bounded latest steps per non-archived task: up to 120 for active tasks, 15 for historical
+	// (done/cancelled/failed/inbox) tasks, with field caps so Snapshot stays compact and fast to serialize.
+	stRows, err := s.rdb().QueryContext(ctx, `
+SELECT id, task_id, run_id, ts, kind,
+       CASE WHEN is_active = 1 THEN SUBSTR(title, 1, 8192) ELSE SUBSTR(title, 1, 2048) END,
+       SUBSTR(diff, 1, 4096),
+       CASE WHEN is_active = 1 THEN SUBSTR(raw, 1, 2048) ELSE SUBSTR(raw, 1, 1024) END,
+       created_at
+FROM (
 	SELECT s.id, s.task_id, s.run_id, s.ts, s.kind, s.title, s.diff, s.raw, s.created_at,
+	       CASE WHEN t.status IN ('running', 'needs_me', 'review', 'paused', 'queued') THEN 1 ELSE 0 END AS is_active,
 	       ROW_NUMBER() OVER (PARTITION BY s.task_id ORDER BY s.id DESC) AS rn
 	FROM task_steps s
 	INNER JOIN tasks t ON t.id = s.task_id
 	WHERE t.status != 'archived'
-) WHERE rn <= 120 ORDER BY task_id ASC, id ASC`)
+) WHERE (is_active = 1 AND rn <= 120) OR (is_active = 0 AND rn <= 15)
+ORDER BY task_id ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list steps: %w", err)
 	}
@@ -716,12 +788,12 @@ SELECT id, task_id, run_id, ts, kind, title, diff, SUBSTR(raw, 1, 2048), created
 	if stErr != nil {
 		return nil, fmt.Errorf("store: scan steps: %w", stErr)
 	}
-	// 4. Batch-load persisted terminal screens: full blob for interactive tasks, bounded 16KB tail preview for completed/failed/cancelled tasks!
-	scrRows, err := s.db.QueryContext(ctx, `
+	// 4. Batch-load persisted terminal screens: full blob for interactive tasks, bounded 4KB tail preview for completed/failed/cancelled tasks!
+	scrRows, err := s.rdb().QueryContext(ctx, `
 SELECT sc.task_id,
        CASE WHEN t.status IN ('running', 'needs_me', 'review', 'paused')
             THEN sc.screen
-            ELSE SUBSTR(sc.screen, -16384)
+            ELSE SUBSTR(sc.screen, -4096)
        END AS scr
 FROM task_screens sc
 INNER JOIN tasks t ON t.id = sc.task_id
@@ -1214,7 +1286,7 @@ func (s *Store) ListSteps(ctx context.Context, taskID string, limit int) ([]doma
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb().QueryContext(ctx, `
 SELECT id, task_id, run_id, ts, kind, title, diff, raw, created_at FROM (
 	SELECT id, task_id, run_id, ts, kind, title, diff, raw, created_at
 	FROM task_steps WHERE task_id = ? ORDER BY id DESC LIMIT ?
@@ -1271,7 +1343,7 @@ ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json, resolved=exclu
 // ActiveCheckpoint returns the oldest unresolved checkpoint for a task (FIFO serial queue per §4.5).
 func (s *Store) ActiveCheckpoint(ctx context.Context, taskID string) (*domain.Checkpoint, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb().QueryRowContext(ctx, `
 SELECT payload_json FROM task_checkpoints WHERE task_id = ? AND resolved = 0 ORDER BY created_at ASC LIMIT 1
 `, taskID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1306,7 +1378,7 @@ ON CONFLICT(id) DO UPDATE SET delivered=excluded.delivered
 
 // ListAttachments returns all attachments associated with a task.
 func (s *Store) ListAttachments(ctx context.Context, taskID string) ([]domain.Attachment, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb().QueryContext(ctx, `
 SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, created_at
 FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC
 `, taskID)
@@ -1359,7 +1431,7 @@ func (s *Store) HasWritebackKey(ctx context.Context, key string) (bool, error) {
 		return false, nil
 	}
 	var dummy string
-	err := s.db.QueryRowContext(ctx, `SELECT idempotency_key FROM writeback_ledger WHERE idempotency_key = ?`, key).Scan(&dummy)
+	err := s.rdb().QueryRowContext(ctx, `SELECT idempotency_key FROM writeback_ledger WHERE idempotency_key = ?`, key).Scan(&dummy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1387,7 +1459,7 @@ func (s *Store) DeleteWritebackKeysForTask(ctx context.Context, taskID string) e
 // HasPendingOrFailedWritebacks reports whether any completed task has pending/failed writeback (§4.8).
 func (s *Store) HasPendingOrFailedWritebacks(ctx context.Context) (bool, error) {
 	var cnt int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM tasks WHERE status = 'done' AND writeback_status IN ('pending', 'failed')
 `).Scan(&cnt)
 	return cnt > 0, err
@@ -1399,7 +1471,7 @@ func (s *Store) GetKV(ctx context.Context, key string) (string, error) {
 		return "", nil
 	}
 	var val string
-	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = ?`, key).Scan(&val)
+	err := s.rdb().QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = ?`, key).Scan(&val)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

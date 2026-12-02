@@ -24,6 +24,9 @@ func (c *CodexRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentEv
 	if strings.TrimSpace(spec.ExecutablePath) == "" {
 		return nil, errors.New("Codex 未就绪，请安装官方 Codex CLI 或 Codex 桌面端")
 	}
+	if ShouldUseNativePTY(domain.StationCodex, spec.StationOverride.LaunchMode) {
+		return startPTYSession(spec, emit)
+	}
 	sess := &streamSession{
 		spec:             spec,
 		emit:             emit,
@@ -87,6 +90,9 @@ func buildCodexArgs(spec RunSpec, resumeID string) []string {
 	}
 	if ef := strings.TrimSpace(spec.Effort); ef != "" {
 		args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort=%q`, ef))
+	}
+	if dirHasFiles(spec.AttachDir) {
+		args = append(args, "--add-dir", spec.AttachDir)
 	}
 	sb := strings.ToLower(strings.TrimSpace(spec.Sandbox))
 	switch mode {
