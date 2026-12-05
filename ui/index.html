@@ -635,6 +635,26 @@
             </div>
           </div>
         </div>
+        <div class="s-field ct-release-wrap" id="ctReleaseWrap" style="display:none">
+          <label for="ctReleaseStage">
+            <span>生产发布追踪</span>
+            <small id="ctReleaseHint" style="color:var(--text-3);font-weight:400"></small>
+          </label>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="ctReleaseStage" class="native-sel" style="flex:1;min-width:200px">
+              <option value="pending_prod">🚀 测试通过 · 记入待发生产清单</option>
+              <option value="released_prod">✅ 已直发生产 · 记入发布历史</option>
+              <option value="none">仅完结，不记入发版中心</option>
+            </select>
+            <input id="ctReleaseBatch" type="text" class="native-input" style="width:150px;height:34px;font-size:12px" placeholder="批次/版本（可选）" />
+          </div>
+        </div>
+        <div class="s-field ct-release-source-wrap" id="ctReleaseSourceWrap" style="display:none">
+          <label>
+            <span>勾选本次已实际发布到生产的关联待发项（未勾选项将留在待发布清单）</span>
+          </label>
+          <div id="ctReleaseSourceList" class="ct-batch-subs"></div>
+        </div>
         <label id="ctRemoteWrap" style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);cursor:pointer">
           <input type="checkbox" id="ctSyncRemote" checked /> <span id="ctSyncRemoteLbl">同步更新到原平台</span>
         </label>

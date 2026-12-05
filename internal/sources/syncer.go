@@ -571,6 +571,8 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 	}
 
 	reopenedToInbox := false
+	reopenedParentBatchID := ""
+	reopenedParentReason := ""
 	// Use atomic SQLite transaction so sync never clobbers Status/SessionID/Summary/Files written by a running agent!
 	updated, err := s.store.UpdateTask(ctx, existing.ID, func(cur *domain.Task) (bool, error) {
 		hadSyncedBefore := cur.LastSyncedAt != nil
@@ -674,6 +676,11 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			cur.CompletedAt = nil
 			cur.SourceChanged = false
 			cur.SourceUpdateMsg = ""
+			if cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd {
+				cur.Release.Blocked = true
+				cur.Release.BlockedReason = "任务已重新进入待派发"
+				cur.Release.UpdatedAt = now
+			}
 		} else if cur.Status == domain.StatusInbox && (incStatus == domain.StatusDone || incStatus == domain.StatusCancelled) {
 			cur.Status = incStatus
 			if incStatus == domain.StatusDone && cur.CompletedAt == nil {
@@ -702,6 +709,7 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 				if reopenLbl == "" {
 					reopenLbl = "再次打开"
 				}
+				prevParentID := strings.TrimSpace(cur.ParentBatchID)
 				cur.Status = domain.StatusInbox
 				cur.CompletedAt = nil
 				cur.ParentBatchID = ""
@@ -723,6 +731,15 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 				})
 				if len(cur.ReworkHistory) > 20 {
 					cur.ReworkHistory = cur.ReworkHistory[len(cur.ReworkHistory)-20:]
+				}
+				if cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd {
+					cur.Release.Blocked = true
+					cur.Release.BlockedReason = fmt.Sprintf("远端已重新打开（%s）", reopenLbl)
+					cur.Release.UpdatedAt = now
+				}
+				if prevParentID != "" {
+					reopenedParentBatchID = prevParentID
+					reopenedParentReason = fmt.Sprintf("批处理子项「%s」远端已重新打开（%s）", cur.Title, reopenLbl)
 				}
 				reopenedToInbox = true
 			}
@@ -775,6 +792,17 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 	})
 	if err != nil || updated == nil {
 		return false, domain.Task{}, err
+	}
+	if reopenedToInbox && reopenedParentBatchID != "" {
+		_, _ = s.store.UpdateTask(ctx, reopenedParentBatchID, func(par *domain.Task) (bool, error) {
+			if par.Release == nil || par.Release.Stage != domain.ReleaseStagePendingProd {
+				return false, nil
+			}
+			par.Release.Blocked = true
+			par.Release.BlockedReason = reopenedParentReason
+			par.Release.UpdatedAt = now
+			return true, nil
+		})
 	}
 	return reopenedToInbox, *updated, nil
 }

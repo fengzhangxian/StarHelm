@@ -16,6 +16,7 @@ import (
 
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/domain"
+	"starhelm/internal/scheduler"
 	"starhelm/internal/store"
 
 	"github.com/google/uuid"
@@ -245,15 +246,20 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "close_task",
-			Description: "完成或流转任务状态（支持单个任务和批处理子项逐个指定目标状态，并同步回写云效/滴答）。",
+			Description: "完成或流转任务状态（支持单个任务和批处理子项逐个指定目标状态，并同步回写云效/滴答；可选同时记入发版中心）。",
 			InputSchema: objSchema(map[string]any{
-				"taskId":          map[string]any{"type": "string"},
-				"note":            map[string]any{"type": "string", "description": "完结备注/评论"},
-				"syncRemote":      map[string]any{"type": "boolean", "description": "是否同步远端平台"},
-				"statusId":        map[string]any{"type": "string", "description": "目标状态 ID"},
-				"statusName":      map[string]any{"type": "string", "description": "目标状态名称"},
-				"subtaskIds":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"subtaskStatuses": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"taskId":                map[string]any{"type": "string"},
+				"note":                  map[string]any{"type": "string", "description": "完结备注/评论"},
+				"syncRemote":            map[string]any{"type": "boolean", "description": "是否同步远端平台"},
+				"statusId":              map[string]any{"type": "string", "description": "目标状态 ID"},
+				"statusName":            map[string]any{"type": "string", "description": "目标状态名称"},
+				"subtaskIds":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"subtaskStatuses":       map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"releaseStage":          map[string]any{"type": "string", "description": "可选：pending_prod | released_prod"},
+				"releaseBatch":          map[string]any{"type": "string", "description": "可选发版批次/版本号"},
+				"releaseNotes":          map[string]any{"type": "string", "description": "可选发布备注"},
+				"directProd":            map[string]any{"type": "boolean", "description": "是否为直发生产"},
+				"markSourceReleasedIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "当完结发版任务时，同步标记已发布的源待发任务 ID 列表"},
 			}, []string{"taskId"}),
 		},
 		{
@@ -391,15 +397,20 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "review_accept",
-			Description: "验收通过待验收任务并可选回写云效/滴答状态与备注。",
+			Description: "验收通过待验收任务并可选回写云效/滴答状态与备注，同时可一步记入待发生产清单或标记已直发生产。",
 			InputSchema: objSchema(map[string]any{
-				"taskId":          map[string]any{"type": "string"},
-				"writeback":       map[string]any{"type": "boolean"},
-				"note":            map[string]any{"type": "string"},
-				"statusId":        map[string]any{"type": "string"},
-				"statusName":      map[string]any{"type": "string"},
-				"subtaskIds":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"subtaskStatuses": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"taskId":                map[string]any{"type": "string"},
+				"writeback":             map[string]any{"type": "boolean"},
+				"note":                  map[string]any{"type": "string"},
+				"statusId":              map[string]any{"type": "string"},
+				"statusName":            map[string]any{"type": "string"},
+				"subtaskIds":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"subtaskStatuses":       map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"releaseStage":          map[string]any{"type": "string", "description": "可选：pending_prod（测试通过记入待发生产）| released_prod（直发生产并归档发布记录）"},
+				"releaseBatch":          map[string]any{"type": "string", "description": "可选发版批次/版本号，如 v1.2.0 或 2026-12-05"},
+				"releaseNotes":          map[string]any{"type": "string", "description": "可选发布备注"},
+				"directProd":            map[string]any{"type": "boolean", "description": "是否一次完成测试与生产发布"},
+				"markSourceReleasedIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "当验收的是发版任务时，勾选实际已上线的源待发任务 ID 列表以批量标记已发生产"},
 			}, []string{"taskId"}),
 		},
 		{
@@ -681,6 +692,74 @@ func ToolDefinitions() []ToolDefinition {
 			}, []string{"callback"}),
 		},
 		{
+			Name:        "list_release_center",
+			Description: "查询发版中心数据：待发生产清单、已发布历史（含直发生产）、跨任务重叠提示与可选实时 Git 落后/新增提交检查。",
+			InputSchema: objSchema(map[string]any{
+				"refreshGit": map[string]any{"type": "boolean", "description": "是否实时探测本地 Git 仓库最新提交与远端状态"},
+			}, nil),
+		},
+		{
+			Name:        "stage_task_release",
+			Description: "设置或切换任务的生产发布阶段（加入待发生产 pending_prod、标记直发生产 released_prod、或从发版中心移除）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":     map[string]any{"type": "string"},
+				"stage":      map[string]any{"type": "string", "description": "pending_prod | released_prod | 空字符串(移除)"},
+				"batch":      map[string]any{"type": "string", "description": "可选批次/版本标签"},
+				"notes":      map[string]any{"type": "string", "description": "可选发布备注"},
+				"directProd": map[string]any{"type": "boolean", "description": "是否为直发生产"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "save_release_manifest",
+			Description: "保存或手工登记一条待发生产发布清单（支持修改配置变更、SQL/脚本、依赖顺序、验证要点、多仓库分支/提交，或 taskId 留空手工登记非星舵改动项）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":       map[string]any{"type": "string", "description": "已有任务 ID；留空则手工新建一条待发项"},
+				"title":        map[string]any{"type": "string", "description": "手工新建待发项时必填标题"},
+				"stage":        map[string]any{"type": "string", "description": "pending_prod | released_prod"},
+				"batch":        map[string]any{"type": "string"},
+				"repos":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "仓库分支/提交/MR 清单"},
+				"configs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "配置中心/环境变量变更条目"},
+				"migrations":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "SQL/脚本/缓存清理清单"},
+				"dependencies": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "服务联动/发布顺序说明"},
+				"verifyPoints": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "线上回归/验证要点"},
+				"notes":        map[string]any{"type": "string"},
+				"directProd":   map[string]any{"type": "boolean"},
+				"releaseTag":   map[string]any{"type": "string", "description": "可选 Git Release Tag / 版本号"},
+				"autoExtract":  map[string]any{"type": "boolean", "description": "true 表示重新从 Git 与摘要自动提取"},
+			}, nil),
+		},
+		{
+			Name:        "mark_tasks_released",
+			Description: "将全部或勾选的待发生产任务标记为已发布到生产（或 revert=true 撤回回滚至待发生产，remove=true 移出发版中心）。",
+			InputSchema: objSchema(map[string]any{
+				"taskIds":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "目标任务 ID 列表；留空且 revert/remove 均为 false 时标记全部非阻塞待发项"},
+				"batch":      map[string]any{"type": "string", "description": "发布批次/版本号"},
+				"releaseTag": map[string]any{"type": "string", "description": "可选发布 Tag"},
+				"notes":      map[string]any{"type": "string", "description": "发布说明或回滚原因"},
+				"revert":     map[string]any{"type": "boolean", "description": "true 表示撤回/回滚回 pending_prod"},
+				"remove":     map[string]any{"type": "boolean", "description": "true 表示清除任务的发版追踪记录"},
+			}, nil),
+		},
+		{
+			Name:        "analyze_release_plan",
+			Description: "统一分析整体或自选待发生产清单：实时核对多仓库 Git 现状、检测跨任务代码/配置覆盖与自选遗漏耦合，并用 AI（或离线规则兜底）合成最终发版真相、技术发版单和群发通告。",
+			InputSchema: objSchema(map[string]any{
+				"taskIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "留空表示整体发布分析全部待发项；传入 ID 列表表示自选发布分析"},
+				"useAI":   map[string]any{"type": "boolean", "description": "是否调用 AI 深度合成（默认 true，未配置 AI 时自动降级离线规则合成）"},
+			}, nil),
+		},
+		{
+			Name:        "create_release_deploy_task",
+			Description: "根据待发生产清单（整体或自选）生成一条带完整发版核对上下文的发版/核对任务卡片，并关联源待发任务 ID。",
+			InputSchema: objSchema(map[string]any{
+				"taskIds":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "留空表示全部非阻塞待发项；传入 ID 表示自选发布"},
+				"mode":     map[string]any{"type": "string", "description": "verify（只读核对清单）| deploy（协助执行发版流程）"},
+				"batch":    map[string]any{"type": "string"},
+				"repoPath": map[string]any{"type": "string", "description": "可选指定工作区/仓库路径"},
+				"useAi":    map[string]any{"type": "boolean"},
+			}, nil),
+		},
+		{
 			Name:        "call_action",
 			Description: "高级通用入口：按动作名与 JSON 参数直接调用星舵底层任意 RPC 操作（支持全部操作）。",
 			InputSchema: objSchema(map[string]any{
@@ -940,6 +1019,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) any {
 					{"uri": "starhelm://automations", "name": "StarHelm Automation Rules", "mimeType": "application/json"},
 					{"uri": "starhelm://quality-lessons", "name": "StarHelm Quality Lessons", "mimeType": "application/json"},
 					{"uri": "starhelm://dashboard", "name": "StarHelm Dashboard Stats", "mimeType": "application/json"},
+					{"uri": "starhelm://releases", "name": "StarHelm Release Center (Pending & Released Production Items)", "mimeType": "application/json"},
 				},
 			},
 		}
@@ -1103,6 +1183,8 @@ func (s *Server) readResource(ctx context.Context, uri string) (any, error) {
 		return s.callTool(ctx, "list_quality_lessons", json.RawMessage(`{}`))
 	case "starhelm://dashboard":
 		return s.callTool(ctx, "get_dashboard_stats", json.RawMessage(`{"days":14}`))
+	case "starhelm://releases":
+		return s.callTool(ctx, "list_release_center", json.RawMessage(`{"refreshGit":false}`))
 	default:
 		return nil, fmt.Errorf("unknown resource URI: %s", uri)
 	}
@@ -1611,6 +1693,28 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			cbRaw = wrap.Callback
 		}
 		return s.proxyAction(ctx, "testAutomationCallback", cbRaw)
+	case "list_release_center":
+		if res, ok, err := s.rpcCall(ctx, "listReleaseCenter", args); ok {
+			return compactMCPResult("listReleaseCenter", res), err
+		}
+		if s.store != nil {
+			tasks, err := s.store.ListTasksLight(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return scheduler.BuildReleaseCenterViewFromTasks(tasks), nil
+		}
+		return nil, errors.New("store unavailable")
+	case "stage_task_release":
+		return s.proxyAction(ctx, "stageTaskRelease", args)
+	case "save_release_manifest":
+		return s.proxyAction(ctx, "saveReleaseManifest", args)
+	case "mark_tasks_released":
+		return s.proxyAction(ctx, "markTasksReleased", args)
+	case "analyze_release_plan":
+		return s.proxyAction(ctx, "analyzeReleasePlan", args)
+	case "create_release_deploy_task":
+		return s.proxyAction(ctx, "createReleaseDeployTask", args)
 	case "call_action":
 		var p struct {
 			Action  string          `json:"action"`

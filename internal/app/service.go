@@ -1271,13 +1271,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "closeTask":
 		var p struct {
-			TaskID          string                       `json:"taskId"`
-			Note            string                       `json:"note"`
-			SyncRemote      bool                         `json:"syncRemote"`
-			StatusID        string                       `json:"statusId"`
-			StatusName      string                       `json:"statusName"`
-			SubtaskIDs      *[]string                    `json:"subtaskIds,omitempty"`
-			SubtaskStatuses []domain.SubtaskTargetStatus `json:"subtaskStatuses,omitempty"`
+			TaskID                string                       `json:"taskId"`
+			Note                  string                       `json:"note"`
+			SyncRemote            bool                         `json:"syncRemote"`
+			StatusID              string                       `json:"statusId"`
+			StatusName            string                       `json:"statusName"`
+			SubtaskIDs            *[]string                    `json:"subtaskIds,omitempty"`
+			SubtaskStatuses       []domain.SubtaskTargetStatus `json:"subtaskStatuses,omitempty"`
+			ReleaseStage          domain.ReleaseStage          `json:"releaseStage,omitempty"`
+			ReleaseBatch          string                       `json:"releaseBatch,omitempty"`
+			ReleaseNotes          string                       `json:"releaseNotes,omitempty"`
+			DirectProd            bool                         `json:"directProd,omitempty"`
+			MarkSourceReleasedIDs []string                     `json:"markSourceReleasedIds,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1290,6 +1295,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := s.sched.CloseTaskWithSubtaskStatuses(ctx, p.TaskID, p.Note, p.SyncRemote, p.StatusID, p.StatusName, selIDs, hasSel, p.SubtaskStatuses); err != nil {
 			return nil, err
+		}
+		if len(p.MarkSourceReleasedIDs) > 0 {
+			if _, mErr := s.sched.MarkTasksReleased(ctx, domain.MarkReleasedRequest{
+				TaskIDs: p.MarkSourceReleasedIDs,
+				Batch:   p.ReleaseBatch,
+				Notes:   p.ReleaseNotes,
+			}); mErr != nil {
+				return nil, mErr
+			}
+		} else if p.ReleaseStage != "" {
+			if closedTask, gErr := s.store.GetTask(ctx, p.TaskID); gErr == nil && closedTask != nil &&
+				closedTask.Status != domain.StatusCancelled &&
+				(closedTask.Release == nil || (len(closedTask.Release.SourceTaskIDs) == 0 && closedTask.Release.DeployMode == "")) {
+				if _, stErr := s.sched.StageTaskRelease(ctx, p.TaskID, p.ReleaseStage, p.ReleaseBatch, p.ReleaseNotes, p.DirectProd); stErr != nil {
+					return nil, stErr
+				}
+			}
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -1635,13 +1657,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "reviewAccept":
 		var p struct {
-			TaskID          string                       `json:"taskId"`
-			Writeback       bool                         `json:"writeback"`
-			Note            string                       `json:"note"`
-			StatusID        string                       `json:"statusId"`
-			StatusName      string                       `json:"statusName"`
-			SubtaskIDs      *[]string                    `json:"subtaskIds,omitempty"`
-			SubtaskStatuses []domain.SubtaskTargetStatus `json:"subtaskStatuses,omitempty"`
+			TaskID                string                       `json:"taskId"`
+			Writeback             bool                         `json:"writeback"`
+			Note                  string                       `json:"note"`
+			StatusID              string                       `json:"statusId"`
+			StatusName            string                       `json:"statusName"`
+			SubtaskIDs            *[]string                    `json:"subtaskIds,omitempty"`
+			SubtaskStatuses       []domain.SubtaskTargetStatus `json:"subtaskStatuses,omitempty"`
+			ReleaseStage          domain.ReleaseStage          `json:"releaseStage,omitempty"`
+			ReleaseBatch          string                       `json:"releaseBatch,omitempty"`
+			ReleaseNotes          string                       `json:"releaseNotes,omitempty"`
+			DirectProd            bool                         `json:"directProd,omitempty"`
+			MarkSourceReleasedIDs []string                     `json:"markSourceReleasedIds,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1656,8 +1683,40 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		var releaseRec *domain.ReleaseRecord
+		markedReleasedCount := 0
+		if len(p.MarkSourceReleasedIDs) > 0 {
+			if n, mErr := s.sched.MarkTasksReleased(ctx, domain.MarkReleasedRequest{
+				TaskIDs: p.MarkSourceReleasedIDs,
+				Batch:   p.ReleaseBatch,
+				Notes:   p.ReleaseNotes,
+			}); mErr == nil {
+				markedReleasedCount = n
+			} else if hint == "" {
+				hint = "已验收，但批量标记关联待发项失败：" + mErr.Error()
+			} else {
+				hint += "；批量标记关联待发项失败：" + mErr.Error()
+			}
+		} else if p.ReleaseStage != "" {
+			if accTask, gErr := s.store.GetTask(ctx, p.TaskID); gErr == nil && accTask != nil &&
+				accTask.Status != domain.StatusCancelled &&
+				(accTask.Release == nil || (len(accTask.Release.SourceTaskIDs) == 0 && accTask.Release.DeployMode == "")) {
+				if rec, stErr := s.sched.StageTaskRelease(ctx, p.TaskID, p.ReleaseStage, p.ReleaseBatch, p.ReleaseNotes, p.DirectProd); stErr == nil {
+					releaseRec = rec
+				} else if hint == "" {
+					hint = "已验收，但更新待发清单失败：" + stErr.Error()
+				} else {
+					hint += "；更新待发清单失败：" + stErr.Error()
+				}
+			}
+		}
 		snap, _ := s.sched.Snapshot(ctx)
-		return map[string]any{"hint": hint, "snapshot": snap}, nil
+		return map[string]any{
+			"hint":                hint,
+			"release":             releaseRec,
+			"markedReleasedCount": markedReleasedCount,
+			"snapshot":            snap,
+		}, nil
 
 	case "retryWriteback":
 		var p struct {
@@ -2252,6 +2311,83 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"devOps": st, "snapshot": snap}, nil
+
+	case "listReleaseCenter":
+		var p struct {
+			RefreshGit bool `json:"refreshGit"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		return s.sched.ListReleaseCenter(ctx, p.RefreshGit)
+
+	case "stageTaskRelease":
+		var p struct {
+			TaskID     string              `json:"taskId"`
+			Stage      domain.ReleaseStage `json:"stage"`
+			Batch      string              `json:"batch"`
+			Notes      string              `json:"notes"`
+			DirectProd bool                `json:"directProd"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		rec, err := s.sched.StageTaskRelease(ctx, p.TaskID, p.Stage, p.Batch, p.Notes, p.DirectProd)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"release": rec, "snapshot": snap}, nil
+
+	case "saveReleaseManifest":
+		var req domain.SaveReleaseManifestRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.SaveReleaseManifest(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
+	case "markTasksReleased":
+		var req domain.MarkReleasedRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		count, err := s.sched.MarkTasksReleased(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"count": count, "snapshot": snap}, nil
+
+	case "analyzeReleasePlan":
+		var p struct {
+			TaskIDs []string `json:"taskIds"`
+			UseAI   *bool    `json:"useAI"`
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		return s.sched.AnalyzeReleasePlan(ctx, p.TaskIDs, useAI)
+
+	case "createReleaseDeployTask":
+		var req domain.CreateReleaseDeployTaskRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		task, analysis, err := s.sched.CreateReleaseDeployTask(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "analysis": analysis, "snapshot": snap}, nil
 
 	case "applyRoleProfile":
 		var p struct {

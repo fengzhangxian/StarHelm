@@ -61,6 +61,23 @@
     swimSource: 'all',
     swimDragId: '',
 
+    relTab: 'pending',
+    relView: 'repo',
+    relSearch: '',
+    relBatch: 'all',
+    relSelected: new Set(),
+    relData: null,
+    relLoading: false,
+    relRefreshingGit: false,
+    relSeq: 0,
+    relAnalysis: null,
+    relAnalysisTab: 'tech',
+    relEditTaskId: '',
+    relMarkIds: [],
+    relRenderSig: '',
+    relSnapSig: '',
+    relReloadTimer: 0,
+
     pfCache: Object.create(null),
     pfSeq: 0,
     pfTaskId: '',
@@ -267,9 +284,22 @@
   function jumpToTask(taskId) {
     const core = C();
     if (!core || !taskId) return;
+    const target = getTaskById(taskId);
+    if (target) {
+      if (target.st === 'done' || target.st === 'failed' || target.st === 'cancelled') {
+        core.ui.showHistory = true;
+        core.ui.showOlderHistory = true;
+      } else if (target.st === 'archived') {
+        core.ui.showArchived = true;
+      } else if (target.st === 'shelved') {
+        core.ui.showShelved = true;
+      }
+    }
     core.ui.selectedId = taskId;
     core.activatePanel('tasks');
-    core.renderAll();
+    requestAnimationFrame(() => {
+      document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(taskId)}"]`)?.scrollIntoView({ block: 'nearest' });
+    });
   }
 
   function hasRemoteCloseSupport(t) {
@@ -3337,6 +3367,8 @@
       core?.openSettingsModal?.(obOpenSet.dataset.obOpenSettings);
       return;
     }
+
+    if (await handleReleaseCenterClick(target)) return;
   }
 
   function handleDocumentInput(e) {
@@ -3358,6 +3390,11 @@
       if (board) board.innerHTML = renderSwimlaneBoardInner();
       return;
     }
+    if (t.matches('[data-sm-rel-search]')) {
+      S.relSearch = t.value;
+      rerenderReleaseCenterIfOpen();
+      return;
+    }
     if (t.matches('[data-sm-split-field]')) {
       const idx = Number(t.dataset.smSplitIdx);
       const field = t.dataset.smSplitField;
@@ -3376,6 +3413,31 @@
   async function handleDocumentChange(e) {
     const t = e.target;
     const core = C();
+
+    // Release Center controls
+    if (t.matches('[data-sm-rel-batch]')) {
+      S.relBatch = t.value || 'all';
+      rerenderReleaseCenterIfOpen();
+      return;
+    }
+    if (t.matches('[data-sm-rel-check]')) {
+      const tid = t.dataset.smRelCheck;
+      if (tid) {
+        if (t.checked) S.relSelected.add(tid);
+        else S.relSelected.delete(tid);
+        rerenderReleaseCenterIfOpen();
+      }
+      return;
+    }
+    if (t.matches('[data-sm-rel-repo-check]')) {
+      const ids = String(t.dataset.smRelRepoCheck || '').split(',').map(x => x.trim()).filter(Boolean);
+      for (const id of ids) {
+        if (t.checked) S.relSelected.add(id);
+        else S.relSelected.delete(id);
+      }
+      rerenderReleaseCenterIfOpen();
+      return;
+    }
 
     // Dispatch modal repo changed -> re-run preflight conflict/repo check
     if (t.id === 'pfRepo' && $('#dispatchModal')?.classList.contains('open') && S.pfTaskId) {
@@ -3563,7 +3625,7 @@
         toggleActivityPopover(false);
         return;
       }
-      const smartModals = ['inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal', 'quickCaptureModal', 'reviewWorkbenchModal'];
+      const smartModals = ['inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal', 'quickCaptureModal', 'reviewWorkbenchModal', 'smRelManifestModal', 'smRelAnalysisModal', 'smRelMarkModal'];
       if (core?.getTopOpenModal) {
         const top = core.getTopOpenModal();
         if (top && smartModals.includes(top.id)) {
@@ -3903,6 +3965,903 @@
     updateActivityBellBadge();
   }
 
+  // =========================================================================
+  // 14. Production Release Center (发版中心 · 测试验收与生产发布解耦闭环)
+  // =========================================================================
+  function relBuildFallbackView() {
+    const tasks = getTasks();
+    const pending = [];
+    const released = [];
+    let blockedCount = 0;
+    for (const t of tasks) {
+      if (!t.release || !t.release.stage) continue;
+      const item = {
+        taskId: t.id,
+        title: t.title,
+        taskStatus: t.st,
+        source: t.source,
+        sourceLabel: t.srcLbl,
+        sourceUrl: t.sourceUrl,
+        subtasks: t.subtasks || [],
+        release: t.release,
+        overlaps: [],
+        staleCommits: 0,
+        hasWorktree: Boolean(t.useWorktree || t.orcaWorktreeId),
+        summary: t.summary || '',
+      };
+      if (t.release.stage === 'pending_prod') {
+        pending.push(item);
+        if (t.release.blocked) blockedCount++;
+      } else if (t.release.stage === 'released_prod') {
+        released.push(item);
+      }
+    }
+    return { pending, released, pendingCount: pending.length, blockedCount, overlapCount: 0, staleCount: 0 };
+  }
+
+  function relCurrentData() {
+    return S.relData || relBuildFallbackView();
+  }
+
+  function relComputeSnapSig(snap) {
+    const tasks = snap?.tasks || [];
+    const parts = [];
+    for (const t of tasks) {
+      if (!t.release || !t.release.stage) continue;
+      const r = t.release;
+      parts.push(`${t.id}:${t.st}:${t.title}:${r.stage}:${r.blocked ? 1 : 0}:${r.batch || ''}:${r.updatedAt || ''}:${(r.repos || []).length}:${(r.configs || []).length}`);
+    }
+    return parts.join('|');
+  }
+
+  function onSnapshotUpdated(snap) {
+    const nextSig = relComputeSnapSig(snap);
+    if (nextSig === S.relSnapSig) return;
+    S.relSnapSig = nextSig;
+    S.relData = null;
+    S.relRenderSig = '';
+    const core = C();
+    if (core?.ui?.activePanel === 'releases' && !S.relRefreshingGit) {
+      clearTimeout(S.relReloadTimer);
+      S.relReloadTimer = setTimeout(() => {
+        S.relReloadTimer = 0;
+        if (C()?.ui?.activePanel === 'releases' && !S.relRefreshingGit) {
+          loadReleaseCenter(false);
+        }
+      }, 220);
+    }
+  }
+
+  function rerenderReleaseCenterIfOpen(force = false) {
+    const core = C();
+    if (core?.ui?.activePanel !== 'releases') return;
+    if (force) S.relRenderSig = '';
+    const stage = $('#mainStage');
+    if (stage) renderReleaseCenterPanel(stage);
+  }
+
+  async function loadReleaseCenter(refreshGit = false) {
+    const seq = ++S.relSeq;
+    S.relLoading = true;
+    S.relRefreshingGit = Boolean(refreshGit);
+    if (refreshGit) rerenderReleaseCenterIfOpen(true);
+    try {
+      const data = await callBackend('listReleaseCenter', { refreshGit: Boolean(refreshGit) });
+      if (seq !== S.relSeq) return data;
+      S.relData = data || relBuildFallbackView();
+      const validIds = new Set((S.relData.pending || []).filter(it => !it.release?.blocked).map(it => it.taskId));
+      for (const id of [...S.relSelected]) {
+        if (!validIds.has(id)) S.relSelected.delete(id);
+      }
+      return S.relData;
+    } catch (err) {
+      if (seq === S.relSeq && !S.relData) S.relData = relBuildFallbackView();
+      if (refreshGit) toast('刷新 Git 实况失败：' + errMsg(err));
+      return S.relData;
+    } finally {
+      if (seq === S.relSeq) {
+        S.relLoading = false;
+        S.relRefreshingGit = false;
+        rerenderReleaseCenterIfOpen(true);
+      }
+    }
+  }
+
+  function relFormatTime(iso) {
+    if (!iso) return '';
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16);
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    } catch { return ''; }
+  }
+
+  function relFilterItems(items) {
+    const q = String(S.relSearch || '').trim().toLowerCase();
+    const batch = S.relBatch || 'all';
+    return (items || []).filter(it => {
+      if (batch !== 'all' && String(it.release?.batch || '') !== batch) return false;
+      if (!q) return true;
+      const rel = it.release || {};
+      const hay = [
+        it.title, it.sourceLabel, rel.batch, rel.notes,
+        ...(rel.repos || []).map(r => `${r.name || ''} ${r.branch || ''} ${r.commit || ''} ${r.mrUrl || ''}`),
+        ...(rel.configs || []),
+        ...(rel.migrations || []),
+        ...(rel.dependencies || []),
+        ...(rel.verifyPoints || []),
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function relRenderItemCard(it, isReleased) {
+    const rel = it.release || {};
+    const repos = rel.repos || [];
+    const configs = rel.configs || [];
+    const migrations = rel.migrations || [];
+    const deps = rel.dependencies || [];
+    const verifies = rel.verifyPoints || [];
+    const overlaps = it.overlaps || [];
+    const blocked = Boolean(rel.blocked);
+    const checked = !isReleased && !blocked && S.relSelected.has(it.taskId);
+    const newerOverlaps = overlaps.filter(o => o.newerThanSelf);
+
+    const badges = [];
+    if (!isReleased && blocked) {
+      badges.push(`<span class="sm-rel-pill is-danger" title="${esc(rel.blockedReason || '任务已重新进入处理')}">⚠️ 返工阻塞${rel.blockedReason ? ' · ' + esc(rel.blockedReason) : ''}</span>`);
+    }
+    if (!isReleased && it.staleCommits > 0) {
+      badges.push(`<span class="sm-rel-pill is-warn" title="记入待发布后，该分支又产生了新提交，建议发布前执行统一分析">🔄 含 +${it.staleCommits} 新提交</span>`);
+    }
+    if (!isReleased && overlaps.length > 0) {
+      const tip = overlaps.map(o => `${o.otherTaskTitle || o.otherTaskId}${o.newerThanSelf ? '（较新，可能覆盖当前项）' : ''}：${[...(o.sharedFiles || []), ...(o.sharedConfigs || [])].slice(0, 3).join(', ')}`).join('\n');
+      badges.push(`<span class="sm-rel-pill ${newerOverlaps.length ? 'is-danger' : 'is-warn'}" title="${esc(tip)}">⚡ 与 ${overlaps.length} 项重叠${newerOverlaps.length ? '（有后续覆盖）' : ''}</span>`);
+    }
+    if (it.hasWorktree && !isReleased) {
+      badges.push(`<span class="sm-rel-pill is-muted" title="该任务关联了独立 Worktree，发版后可前往 Worktree 清理">🌿 Worktree</span>`);
+    }
+    if (rel.manualEntry) {
+      badges.push(`<span class="sm-rel-pill is-muted">✋ 手工登记</span>`);
+    }
+    if (isReleased && rel.directProd) {
+      badges.push(`<span class="sm-rel-pill is-ok">⚡ 直发生产</span>`);
+    }
+    if (rel.batch) {
+      badges.push(`<span class="sm-rel-pill is-accent">🏷️ ${esc(rel.batch)}</span>`);
+    }
+
+    const repoRows = repos.map(r => {
+      const staleTag = r.aheadCommits > 0 ? `<span class="sm-rel-inline-warn">+${r.aheadCommits} 提交</span>` : '';
+      const behindTag = r.behindOrigin > 0 ? `<span class="sm-rel-inline-warn">落后远端 ${r.behindOrigin}</span>` : '';
+      const driftTag = r.driftWarning ? `<span class="sm-rel-inline-warn" title="${esc(r.driftWarning)}">⚠️ 漂移</span>` : '';
+      const mrLink = safeHttpUrl(r.mrUrl) ? `<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(r.mrUrl)}">MR ↗</a>` : '';
+      return `<span class="sm-rel-repo-chip"><strong>${esc(r.name || '仓库')}</strong>${r.branch ? `<code>${esc(r.branch)}</code>` : ''}${r.commit ? `<span class="sm-rel-sha">${esc(r.commit)}</span>` : ''}${staleTag}${behindTag}${driftTag}${mrLink}</span>`;
+    }).join('');
+
+    const detailBlocks = [];
+    if (configs.length) {
+      detailBlocks.push(`<div class="sm-rel-meta-row"><span class="sm-rel-meta-k">⚙️ 配置</span><span class="sm-rel-meta-v">${configs.slice(0, 3).map(c => `<code>${esc(c)}</code>`).join(' ')}${configs.length > 3 ? ` <small>+${configs.length - 3} 项</small>` : ''}</span></div>`);
+    }
+    if (migrations.length) {
+      detailBlocks.push(`<div class="sm-rel-meta-row"><span class="sm-rel-meta-k">🗄️ SQL/脚本</span><span class="sm-rel-meta-v">${migrations.slice(0, 2).map(m => `<span>${esc(m)}</span>`).join('；')}${migrations.length > 2 ? ` <small>+${migrations.length - 2} 项</small>` : ''}</span></div>`);
+    }
+    if (deps.length) {
+      detailBlocks.push(`<div class="sm-rel-meta-row"><span class="sm-rel-meta-k">🔗 顺序/依赖</span><span class="sm-rel-meta-v">${esc(deps.slice(0, 2).join('；'))}</span></div>`);
+    }
+    if (verifies.length) {
+      detailBlocks.push(`<div class="sm-rel-meta-row"><span class="sm-rel-meta-k">✅ 回归要点</span><span class="sm-rel-meta-v">${esc(verifies.slice(0, 2).join('；'))}</span></div>`);
+    }
+    if (rel.notes) {
+      detailBlocks.push(`<div class="sm-rel-meta-row"><span class="sm-rel-meta-k">📝 备注</span><span class="sm-rel-meta-v">${esc(rel.notes)}</span></div>`);
+    }
+    if (overlaps.length && !isReleased) {
+      const sortedOv = [...overlaps].sort((a, b) => Number(Boolean(b.newerThanSelf)) - Number(Boolean(a.newerThanSelf)));
+      const renderOvLine = o => `<div>⚡ 与「<strong>${esc(o.otherTaskTitle || o.otherTaskId)}</strong>」${o.newerThanSelf ? '（较新提交，建议 AI 统一核对最终值）' : '存在共享改动'}：${esc([...(o.sharedConfigs || []).map(c => '配置:' + c), ...(o.sharedFiles || [])].slice(0, 4).join('、'))}</div>`;
+      const topLines = sortedOv.slice(0, 2).map(renderOvLine).join('');
+      const moreLines = sortedOv.length > 2
+        ? `<details class="sm-rel-overlap-more"><summary>展开其余 ${sortedOv.length - 2} 项重叠明细</summary>${sortedOv.slice(2, 20).map(renderOvLine).join('')}${sortedOv.length > 20 ? `<div>…其余 ${sortedOv.length - 20} 项请点击上方「AI 统一分析」汇总查看</div>` : ''}</details>`
+        : '';
+      detailBlocks.push(`<div class="sm-rel-overlap-box">${topLines}${moreLines}</div>`);
+    }
+
+    const timeStr = isReleased ? relFormatTime(rel.releasedAt || rel.updatedAt) : relFormatTime(rel.stagedAt || rel.updatedAt);
+
+    return `
+      <div class="sm-rel-card${blocked ? ' is-blocked' : ''}${checked ? ' is-selected' : ''}" data-sm-rel-card="${esc(it.taskId)}">
+        <div class="sm-rel-card-top">
+          <div class="sm-rel-card-title-row">
+            ${!isReleased ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${blocked ? 'disabled title="该任务正在返工/重开中，重新验收后自动解除阻塞"' : ''} />` : ''}
+            <button type="button" class="sm-rel-title-btn" data-sm-jump-task="${esc(it.taskId)}" title="点击跳转到原任务详情">${esc(it.title)}</button>
+            ${Array.isArray(it.subtasks) && it.subtasks.length > 0 ? `<span class="sm-rel-pill is-muted">含 ${it.subtasks.length} 子项</span>` : ''}
+            ${timeStr ? `<span class="sm-rel-time">${isReleased ? '发布于 ' : '记入于 '}${esc(timeStr)}</span>` : ''}
+          </div>
+          <div class="sm-rel-card-acts">
+            <button type="button" class="btn sm-btn-xs" data-sm-rel-edit="${esc(it.taskId)}">编辑清单</button>
+            ${!isReleased
+              ? `<button type="button" class="btn sm-btn-xs" data-sm-rel-mark-one="${esc(it.taskId)}" ${blocked ? 'disabled' : ''}>标记已发</button>
+                 <button type="button" class="btn sm-btn-xs" data-sm-rel-unstage="${esc(it.taskId)}" title="移出待发布清单（不影响原已完成任务）">移出</button>`
+              : `<button type="button" class="btn sm-btn-xs" data-sm-rel-revert="${esc(it.taskId)}" title="撤回或回滚回待发生产清单">↩ 撤回待发</button>`}
+          </div>
+        </div>
+        ${badges.length ? `<div class="sm-rel-badges">${badges.join('')}</div>` : ''}
+        ${repoRows ? `<div class="sm-rel-repos">${repoRows}</div>` : ''}
+        ${detailBlocks.length ? `<div class="sm-rel-meta">${detailBlocks.join('')}</div>` : ''}
+      </div>`;
+  }
+
+  function renderReleaseCenterPanel(stage) {
+    if (!stage) return;
+    const data = relCurrentData();
+    const pendingAll = data.pending || [];
+    const releasedAll = data.released || [];
+    const isPendingTab = S.relTab !== 'released';
+
+    // Distinct batches for filter select + auto-reset stale batch filter
+    const batchSet = new Set();
+    [...pendingAll, ...releasedAll].forEach(it => {
+      const b = String(it.release?.batch || '').trim();
+      if (b) batchSet.add(b);
+    });
+    if (S.relBatch !== 'all' && !batchSet.has(S.relBatch)) {
+      S.relBatch = 'all';
+    }
+    const batches = [...batchSet].sort();
+
+    // Anti-thrash render signature: skip full DOM rebuild on no-op SSE/snapshot ticks so scroll/selection/dropdowns stay rock-solid!
+    const selKey = [...S.relSelected].sort().join(',');
+    const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.batch || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
+    const renderSig = [
+      S.relTab, S.relView, S.relSearch, S.relBatch, S.relRefreshingGit ? 1 : 0, selKey,
+      data.checkedAt || '', itemSig(pendingAll), itemSig(releasedAll),
+    ].join('||');
+    if (stage.querySelector('.sm-rel-panel') && renderSig === S.relRenderSig) {
+      return;
+    }
+    S.relRenderSig = renderSig;
+
+    const prevBodyEl = stage.querySelector('.sm-rel-body');
+    const prevScrollTop = prevBodyEl ? prevBodyEl.scrollTop : 0;
+    const prevSearchEl = document.activeElement?.matches?.('[data-sm-rel-search]') ? document.activeElement : null;
+    const prevSelStart = prevSearchEl ? prevSearchEl.selectionStart : null;
+    const prevSelEnd = prevSearchEl ? prevSearchEl.selectionEnd : null;
+
+    const visiblePending = relFilterItems(pendingAll);
+    const visibleReleased = relFilterItems(releasedAll);
+    const readyPending = pendingAll.filter(it => !it.release?.blocked);
+    const selectedReady = readyPending.filter(it => S.relSelected.has(it.taskId));
+    const isSelective = selectedReady.length > 0;
+    const targetCount = isSelective ? selectedReady.length : readyPending.length;
+
+    // Distinct repo & overlap/stale counts across pending
+    const repoNameSet = new Set();
+    let overlapCount = 0;
+    let staleCount = 0;
+    pendingAll.forEach(it => {
+      (it.release?.repos || []).forEach(r => { if (r.name) repoNameSet.add(r.name); });
+      if ((it.overlaps || []).length > 0) overlapCount++;
+      if ((it.staleCommits || 0) > 0) staleCount++;
+    });
+
+    let bodyHTML = '';
+    if (isPendingTab) {
+      if (visiblePending.length === 0) {
+        bodyHTML = `
+          <div class="sm-rel-empty">
+            <div class="sm-rel-empty-ico">🚀</div>
+            <div class="sm-rel-empty-title">${pendingAll.length ? '当前筛选条件下暂无待发生产项' : '暂无待发生产任务'}</div>
+            <div class="sm-rel-empty-sub">测试环境验收代码任务时，选择「🚀 测试通过·待发生产」即可立即释放会话并自动汇总分支、配置与 SQL；也可点击右上角「+ 手动登记待发项」录入非星舵改动。</div>
+          </div>`;
+      } else if (S.relView === 'repo') {
+        const groups = new Map();
+        for (const it of visiblePending) {
+          const rs = it.release?.repos || [];
+          const keys = rs.length ? [...new Set(rs.map(r => r.name || '未命名仓库'))] : ['⚙️ 独立配置 / SQL / 手工项'];
+          for (const k of keys) {
+            if (!groups.has(k)) groups.set(k, { name: k, items: [], branches: new Set(), stale: 0 });
+            const g = groups.get(k);
+            g.items.push(it);
+            rs.forEach(r => {
+              if ((r.name || '未命名仓库') === k) {
+                if (r.branch) g.branches.add(r.branch);
+                if (r.aheadCommits > 0) g.stale += r.aheadCommits;
+              }
+            });
+          }
+        }
+        bodyHTML = [...groups.values()].map(g => {
+          const selectableIds = g.items.filter(x => !x.release?.blocked).map(x => x.taskId);
+          const allChecked = selectableIds.length > 0 && selectableIds.every(id => S.relSelected.has(id));
+          return `
+            <div class="sm-rel-repo-group">
+              <div class="sm-rel-repo-group-hd">
+                <label class="sm-rel-repo-group-l">
+                  ${selectableIds.length ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-repo-check="${esc(selectableIds.join(','))}" ${allChecked ? 'checked' : ''} />` : ''}
+                  <span class="sm-rel-repo-group-name">📦 ${esc(g.name)}</span>
+                  <span class="sm-rel-pill is-muted">${g.items.length} 项</span>
+                  ${[...g.branches].slice(0, 3).map(b => `<code class="sm-rel-branch-code">${esc(b)}</code>`).join('')}
+                  ${g.stale > 0 ? `<span class="sm-rel-pill is-warn">+${g.stale} 新提交</span>` : ''}
+                </label>
+              </div>
+              <div class="sm-rel-card-list">${g.items.map(it => relRenderItemCard(it, false)).join('')}</div>
+            </div>`;
+        }).join('');
+      } else {
+        bodyHTML = `<div class="sm-rel-card-list">${visiblePending.map(it => relRenderItemCard(it, false)).join('')}</div>`;
+      }
+    } else {
+      if (visibleReleased.length === 0) {
+        bodyHTML = `
+          <div class="sm-rel-empty">
+            <div class="sm-rel-empty-ico">📦</div>
+            <div class="sm-rel-empty-title">暂无已发布历史记录</div>
+            <div class="sm-rel-empty-sub">直发生产的任务（验收时选择「✅ 已直发生产·归档」）或从待发布清单标记已上线的任务都会沉淀在这里，支持追溯、回滚撤回与 MCP 周报查询。</div>
+          </div>`;
+      } else {
+        bodyHTML = `<div class="sm-rel-card-list">${visibleReleased.map(it => relRenderItemCard(it, true)).join('')}</div>`;
+      }
+    }
+
+    stage.innerHTML = `
+      <div class="sm-rel-panel">
+        <div class="sm-rel-hd">
+          <div class="sm-rel-hd-l">
+            <div class="sm-rel-title">🚀 生产发布中心</div>
+            <div class="sm-rel-sub">测试验收与生产发布解耦：先安心释放智能体会话，发版日再整体或自选统一核对并交付</div>
+            <div class="sm-rel-kpis">
+              <span class="sm-rel-kpi"><strong>${pendingAll.length}</strong> 待发生产</span>
+              <span class="sm-rel-kpi"><strong>${repoNameSet.size}</strong> 涉及仓库</span>
+              ${(data.blockedCount || 0) > 0 ? `<span class="sm-rel-kpi is-danger"><strong>${data.blockedCount}</strong> 返工阻塞</span>` : ''}
+              ${overlapCount > 0 ? `<span class="sm-rel-kpi is-warn"><strong>${overlapCount}</strong> 跨任务重叠</span>` : ''}
+              ${staleCount > 0 ? `<span class="sm-rel-kpi is-warn"><strong>${staleCount}</strong> 含新提交</span>` : ''}
+              <span class="sm-rel-kpi is-ok"><strong>${releasedAll.length}</strong> 已发历史</span>
+            </div>
+          </div>
+          <div class="sm-rel-hd-r">
+            <button type="button" class="btn" data-sm-rel-refresh="1" ${S.relRefreshingGit ? 'disabled' : ''}>${S.relRefreshingGit ? '正在刷新 Git…' : '↻ 刷新 Git 实况'}</button>
+            <button type="button" class="btn primary" data-sm-rel-manual="1">＋ 手动登记待发项</button>
+          </div>
+        </div>
+
+        <div class="sm-rel-toolbar">
+          <div class="sm-rel-tabs">
+            <button type="button" class="sm-rel-tab${isPendingTab ? ' active' : ''}" data-sm-rel-tab="pending">待发生产 (${pendingAll.length})</button>
+            <button type="button" class="sm-rel-tab${!isPendingTab ? ' active' : ''}" data-sm-rel-tab="released">已发布历史 (${releasedAll.length})</button>
+          </div>
+          <div class="sm-rel-filters">
+            ${isPendingTab ? `
+              <div class="sm-rel-view-seg">
+                <button type="button" class="sm-rel-seg-btn${S.relView === 'repo' ? ' active' : ''}" data-sm-rel-view="repo">按仓库分组</button>
+                <button type="button" class="sm-rel-seg-btn${S.relView === 'list' ? ' active' : ''}" data-sm-rel-view="list">按任务列表</button>
+              </div>` : ''}
+            <input type="search" class="native-input sm-rel-search" data-sm-rel-search="1" value="${esc(S.relSearch)}" placeholder="搜任务、仓库、分支、配置、SQL…" />
+            ${batches.length ? `
+              <select class="native-sel sm-rel-batch-sel" data-sm-rel-batch="1">
+                <option value="all" ${S.relBatch === 'all' ? 'selected' : ''}>全部批次</option>
+                ${batches.map(b => `<option value="${esc(b)}" ${S.relBatch === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
+              </select>` : ''}
+          </div>
+        </div>
+
+        ${isPendingTab && readyPending.length > 0 ? `
+          <div class="sm-rel-action-bar${isSelective ? ' is-selective' : ''}">
+            <div class="sm-rel-scope">
+              <span class="sm-rel-scope-badge">${isSelective ? '🎯 自选发布模式' : '📦 整体发布模式'}</span>
+              <span class="sm-rel-scope-txt">${isSelective
+                ? `已勾选 <strong>${selectedReady.length}</strong> / ${readyPending.length} 项（未勾选项留在待发清单）`
+                : `默认作用于全部 <strong>${readyPending.length}</strong> 项非阻塞待发任务（勾选卡片可切换自选）`}</span>
+              ${isSelective ? `<button type="button" class="btn sm-btn-xs" data-sm-rel-clear-sel="1">恢复整体发布</button>` : ''}
+            </div>
+            <div class="sm-rel-action-btns">
+              <button type="button" class="btn primary" data-sm-rel-analyze="ai">🧠 AI 统一分析 (${targetCount})</button>
+              <button type="button" class="btn" data-sm-rel-analyze="fast">📋 快速发版单</button>
+              <button type="button" class="btn" data-sm-rel-dispatch="verify" title="创建一个只读智能体任务，逐仓库核对分支/配置/SQL 现状">🔍 派发核对</button>
+              <button type="button" class="btn" data-sm-rel-dispatch="deploy" title="创建一个执行发版任务，验收时可一键勾选已上线源任务">🚀 派发发布</button>
+              <button type="button" class="btn primary is-cta-ok" data-sm-rel-mark-scope="1">✅ 标记已发生产 (${targetCount})</button>
+            </div>
+          </div>` : ''}
+
+        <div class="sm-rel-body">${bodyHTML}</div>
+      </div>`;
+    if (prevScrollTop > 0) {
+      const nextBody = stage.querySelector('.sm-rel-body');
+      if (nextBody) nextBody.scrollTop = prevScrollTop;
+    }
+    if (prevSearchEl) {
+      const nextSearch = stage.querySelector('[data-sm-rel-search]');
+      if (nextSearch) {
+        nextSearch.focus();
+        try {
+          if (prevSelStart !== null && prevSelEnd !== null) nextSearch.setSelectionRange(prevSelStart, prevSelEnd);
+        } catch {}
+      }
+    }
+  }
+
+  function ensureReleaseModals() {
+    if (!$('#smRelManifestModal')) {
+      const m = document.createElement('div');
+      m.className = 'modal-layer';
+      m.id = 'smRelManifestModal';
+      m.innerHTML = `
+        <div class="modal-box sm-rel-modal-box">
+          <div class="modal-hd">
+            <div>
+              <h3 id="smRelManTitle">编辑生产发布清单</h3>
+              <p id="smRelManSub">补充或修正分支、配置项、SQL 脚本、发布顺序与回归要点（手动编辑的内容不会被自动刷新覆盖）</p>
+            </div>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelManifestModal">✕</button>
+          </div>
+          <div class="modal-body sm-rel-modal-body">
+            <div class="sm-rel-form-grid">
+              <div class="s-field" style="grid-column:1 / -1">
+                <label for="smRelManName">待发项标题</label>
+                <input id="smRelManName" type="text" class="native-input" placeholder="例如：Apollo 生产新增订单超时开关 / 热修复退款逻辑" />
+              </div>
+              <div class="s-field">
+                <label for="smRelManStage">发布阶段</label>
+                <select id="smRelManStage" class="native-sel">
+                  <option value="pending_prod">🚀 待发生产</option>
+                  <option value="released_prod">✅ 已发生产</option>
+                </select>
+              </div>
+              <div class="s-field">
+                <label for="smRelManBatch">发版批次 / 版本号（可选）</label>
+                <input id="smRelManBatch" type="text" class="native-input" placeholder="例如：2026-12-05 或 v1.8.0" />
+              </div>
+              <div class="s-field" style="grid-column:1 / -1">
+                <label for="smRelManRepos">关联代码仓库（每行一条，格式：仓库名 | 分支 | Commit | MR链接，字段可省略）</label>
+                <textarea id="smRelManRepos" class="native-ta sm-rel-ta" placeholder="order-service | release/20261205 | a1b2c3d | https://..."></textarea>
+              </div>
+              <div class="s-field">
+                <label for="smRelManConfigs">⚙️ 配置中心 / 环境变量变更（每行一条）</label>
+                <textarea id="smRelManConfigs" class="native-ta sm-rel-ta" placeholder="Apollo application: order.timeout=30s"></textarea>
+              </div>
+              <div class="s-field">
+                <label for="smRelManMigs">🗄️ SQL / 数据迁移 / 缓存脚本（每行一条）</label>
+                <textarea id="smRelManMigs" class="native-ta sm-rel-ta" placeholder="执行 db/20261205_add_idx.sql（发版前执行）"></textarea>
+              </div>
+              <div class="s-field">
+                <label for="smRelManDeps">🔗 服务依赖与发布顺序（每行一条）</label>
+                <textarea id="smRelManDeps" class="native-ta sm-rel-ta" placeholder="先发 user-service，再发 api-gateway"></textarea>
+              </div>
+              <div class="s-field">
+                <label for="smRelManVerify">✅ 线上回归 / 验证要点（每行一条）</label>
+                <textarea id="smRelManVerify" class="native-ta sm-rel-ta" placeholder="验证下单超时自动取消及退款回调"></textarea>
+              </div>
+              <div class="s-field" style="grid-column:1 / -1">
+                <label for="smRelManNotes">📝 发布备注</label>
+                <textarea id="smRelManNotes" class="native-ta" style="min-height:58px" placeholder="灰度策略、回滚预案或特殊说明…"></textarea>
+              </div>
+            </div>
+          </div>
+          <div class="modal-ft" style="justify-content:flex-end">
+            <button type="button" class="btn" data-sm-close-modal="smRelManifestModal">取消</button>
+            <button type="button" class="btn primary" id="smRelManSaveBtn" data-sm-rel-save-manifest="1">保存清单</button>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+    }
+
+    if (!$('#smRelAnalysisModal')) {
+      const m = document.createElement('div');
+      m.className = 'modal-layer';
+      m.id = 'smRelAnalysisModal';
+      m.innerHTML = `
+        <div class="modal-box sm-rel-analysis-box">
+          <div class="modal-hd">
+            <div>
+              <h3 id="smRelAnaTitle">🧠 统一发版分析与核对结论</h3>
+              <p id="smRelAnaSub">结合最新 Git 实况、跨任务覆盖关系与配置/SQL 清单合成最终发版真相</p>
+            </div>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelAnalysisModal">✕</button>
+          </div>
+          <div class="modal-body sm-rel-modal-body" id="smRelAnaBody"></div>
+          <div class="modal-ft sm-rel-ana-ft">
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn" data-sm-rel-copy-ana="tech">📋 复制技术发版单</button>
+              <button type="button" class="btn" data-sm-rel-copy-ana="ann">📣 复制群发通告</button>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn" data-sm-rel-ana-dispatch="verify">🔍 派发只读核对</button>
+              <button type="button" class="btn primary" data-sm-rel-ana-dispatch="deploy">🚀 派发执行发布</button>
+              <button type="button" class="btn primary is-cta-ok" data-sm-rel-ana-mark="1">✅ 标记已发生产</button>
+            </div>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+    }
+
+    if (!$('#smRelMarkModal')) {
+      const m = document.createElement('div');
+      m.className = 'modal-layer';
+      m.id = 'smRelMarkModal';
+      m.innerHTML = `
+        <div class="modal-box" style="width:480px;max-width:92vw">
+          <div class="modal-hd">
+            <div>
+              <h3 id="smRelMarkTitle">✅ 标记已发布到生产</h3>
+              <p id="smRelMarkSub">确认后将移入「已发布历史」，如需回滚可随时一键撤回</p>
+            </div>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelMarkModal">✕</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <div id="smRelMarkPreview" class="sm-rel-mark-preview"></div>
+            <div class="s-field">
+              <label for="smRelMarkBatch">发布批次 / 版本标签（可选）</label>
+              <input id="smRelMarkBatch" type="text" class="native-input" placeholder="例如：2026-12-05 或 v1.8.0" />
+            </div>
+            <div class="s-field">
+              <label for="smRelMarkNotes">发布备注（可选）</label>
+              <textarea id="smRelMarkNotes" class="native-ta" style="min-height:66px" placeholder="例如：灰度 10% 无异常后全量发布完成"></textarea>
+            </div>
+          </div>
+          <div class="modal-ft" style="justify-content:flex-end">
+            <button type="button" class="btn" data-sm-close-modal="smRelMarkModal">取消</button>
+            <button type="button" class="btn primary is-cta-ok" id="smRelMarkConfirmBtn" data-sm-rel-confirm-mark="1">确认标记已发生产</button>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+    }
+  }
+
+  function openReleaseManifestModal(taskId = '') {
+    ensureReleaseModals();
+    S.relEditTaskId = taskId || '';
+    const data = relCurrentData();
+    const allItems = [...(data.pending || []), ...(data.released || [])];
+    const item = taskId ? allItems.find(x => x.taskId === taskId) : null;
+    const rel = item?.release || {};
+
+    $('#smRelManTitle').textContent = item ? '编辑生产发布清单' : '手动登记待发生产项';
+    $('#smRelManName').value = item ? item.title : '';
+    $('#smRelManName').readOnly = Boolean(item && !rel.manualEntry);
+    $('#smRelManStage').value = rel.stage === 'released_prod' ? 'released_prod' : 'pending_prod';
+    $('#smRelManBatch').value = rel.batch || '';
+    $('#smRelManRepos').value = (rel.repos || []).map(r => {
+      const cols = [r.name || '', r.branch || '', r.commit || '', r.mrUrl || ''];
+      while (cols.length > 2 && !cols[cols.length - 1]) cols.pop();
+      return cols.join(' | ');
+    }).join('\n');
+    $('#smRelManConfigs').value = (rel.configs || []).join('\n');
+    $('#smRelManMigs').value = (rel.migrations || []).join('\n');
+    $('#smRelManDeps').value = (rel.dependencies || []).join('\n');
+    $('#smRelManVerify').value = (rel.verifyPoints || []).join('\n');
+    $('#smRelManNotes').value = rel.notes || '';
+    openModal($('#smRelManifestModal'));
+  }
+
+  function openReleaseMarkModal(ids) {
+    ensureReleaseModals();
+    const data = relCurrentData();
+    const pendingMap = new Map((data.pending || []).map(it => [it.taskId, it]));
+    const targetIds = (ids && ids.length) ? ids : (data.pending || []).filter(it => !it.release?.blocked).map(it => it.taskId);
+    if (!targetIds.length) {
+      toast('当前没有可标记已发生产的待发布项');
+      return;
+    }
+    S.relMarkIds = targetIds;
+    const titles = targetIds.map(id => pendingMap.get(id)?.title || id);
+    const today = new Date().toISOString().slice(0, 10);
+    $('#smRelMarkTitle').textContent = `✅ 标记 ${targetIds.length} 项已发布到生产`;
+    $('#smRelMarkPreview').innerHTML = titles.map((t, i) => `<div>${i + 1}. ${esc(t)}</div>`).join('');
+    const existingBatch = targetIds.map(id => pendingMap.get(id)?.release?.batch).find(Boolean) || today;
+    $('#smRelMarkBatch').value = existingBatch;
+    $('#smRelMarkNotes').value = '';
+    openModal($('#smRelMarkModal'));
+  }
+
+  function renderReleaseAnalysisModalContent() {
+    const ana = S.relAnalysis;
+    const body = $('#smRelAnaBody');
+    if (!body) return;
+    if (!ana) {
+      body.innerHTML = `<div class="sm-rel-loading">⏳ 正在扫描各仓库最新 Git 状态、检测跨任务代码/配置覆盖并合成最终发版结论…</div>`;
+      return;
+    }
+    const tab = S.relAnalysisTab === 'ann' ? 'ann' : 'tech';
+    const isAI = !ana.fallback && ana.engine && ana.engine !== 'deterministic';
+    $('#smRelAnaTitle').textContent = `${isAI ? '🧠 AI 统一发版分析' : '📐 规则统一发版分析'}（${ana.scopeLabel || `${ana.selectedTaskIds?.length || 0} 项`}）`;
+    $('#smRelAnaSub').textContent = `${isAI ? `引擎：${ana.engine}` : '离线本地确定性合成（不依赖外部 AI）'} · 生成于 ${relFormatTime(ana.generatedAt)}`;
+
+    const warnHTML = (ana.warnings || []).length ? `
+      <div class="sm-rel-ana-warns">
+        <div class="sm-rel-ana-sec-hd">⚠️ 重点风险与冲突提醒</div>
+        ${ana.warnings.map(w => `<div class="sm-rel-ana-warn-item">• ${esc(w)}</div>`).join('')}
+      </div>` : '';
+
+    const cfgHTML = (ana.configDecisions || []).length ? `
+      <div class="sm-rel-ana-sec">
+        <div class="sm-rel-ana-sec-hd">⚙️ 最终生效配置清单（已自动消解跨任务覆盖）</div>
+        <div class="sm-rel-ana-list">${ana.configDecisions.map(c => `<div class="sm-rel-ana-chip">${esc(c)}</div>`).join('')}</div>
+      </div>` : '';
+
+    const repoPlans = ana.repoPlans || [];
+    const repoHTML = repoPlans.length ? `
+      <div class="sm-rel-ana-sec">
+        <div class="sm-rel-ana-sec-hd">📦 仓库发布现状（${repoPlans.length} 个仓库）</div>
+        <div class="sm-rel-ana-repo-grid">
+          ${repoPlans.map(r => `
+            <div class="sm-rel-ana-repo-card">
+              <div class="sm-rel-ana-repo-hd">
+                <strong>${esc(r.repo || '仓库')}</strong>
+                ${r.branch ? `<code>${esc(r.branch)}</code>` : ''}
+                ${r.latestCommit ? `<span class="sm-rel-sha">${esc(r.latestCommit)}</span>` : ''}
+              </div>
+              <div class="sm-rel-ana-repo-meta">
+                <span>涉及 ${(r.taskTitles || []).length} 个任务</span>
+                ${r.staleCommits > 0 ? `<span class="sm-rel-inline-warn">+${r.staleCommits} 后续提交</span>` : ''}
+              </div>
+              ${(r.couplingRisks || []).length ? `<div class="sm-rel-ana-repo-note">⚡ ${esc(r.couplingRisks.join('；'))}</div>` : ''}
+            </div>`).join('')}
+        </div>
+      </div>` : '';
+
+    const migs = ana.migrationOrder || [];
+    const migHTML = migs.length ? `
+      <div class="sm-rel-ana-sec">
+        <div class="sm-rel-ana-sec-hd">🗄️ 建议执行顺序（SQL / 脚本 / 缓存）</div>
+        <ol class="sm-rel-ana-ol">${migs.map(m => `<li>${esc(m)}</li>`).join('')}</ol>
+      </div>` : '';
+
+    const verHTML = (ana.verifyChecklist || []).length ? `
+      <div class="sm-rel-ana-sec">
+        <div class="sm-rel-ana-sec-hd">✅ 线上回归检查单</div>
+        <ul class="sm-rel-ana-ul">${ana.verifyChecklist.map(v => `<li>${esc(v)}</li>`).join('')}</ul>
+      </div>` : '';
+
+    const activeMd = tab === 'ann' ? (ana.announcementMarkdown || '') : (ana.techMarkdown || '');
+    body.innerHTML = `
+      ${ana.summary ? `<div class="sm-rel-ana-summary">${esc(ana.summary)}</div>` : ''}
+      ${warnHTML}
+      ${repoHTML}
+      ${cfgHTML}
+      ${migHTML}
+      ${verHTML}
+      <div class="sm-rel-ana-sec">
+        <div class="sm-rel-ana-md-bar">
+          <div class="sm-rel-tabs">
+            <button type="button" class="sm-rel-tab${tab === 'tech' ? ' active' : ''}" data-sm-rel-ana-tab="tech">📋 技术发版单 (Markdown)</button>
+            <button type="button" class="sm-rel-tab${tab === 'ann' ? ' active' : ''}" data-sm-rel-ana-tab="ann">📣 群发通告 (大白话)</button>
+          </div>
+          <button type="button" class="btn sm-btn-xs" data-sm-rel-copy-ana="${tab}">复制下方全文</button>
+        </div>
+        <pre class="sm-rel-ana-pre">${esc(activeMd)}</pre>
+      </div>`;
+  }
+
+  function relCurrentScopeTaskIds() {
+    const data = relCurrentData();
+    const readyIds = (data.pending || []).filter(it => !it.release?.blocked).map(it => it.taskId);
+    const chosen = readyIds.filter(id => S.relSelected.has(id));
+    return chosen.length ? chosen : []; // empty slice tells backend: whole release (all non-blocked pending)
+  }
+
+  async function runReleaseAnalysis(useAI, btn) {
+    ensureReleaseModals();
+    S.relAnalysis = null;
+    S.relAnalysisTab = 'tech';
+    openModal($('#smRelAnalysisModal'));
+    renderReleaseAnalysisModalContent();
+    await runGuarded('relAnalyze', btn, async () => {
+      try {
+        const res = await callBackend('analyzeReleasePlan', {
+          taskIds: relCurrentScopeTaskIds(),
+          useAI: Boolean(useAI),
+        });
+        S.relAnalysis = res;
+        renderReleaseAnalysisModalContent();
+      } catch (err) {
+        const body = $('#smRelAnaBody');
+        if (body) body.innerHTML = `<div class="sm-rel-ana-warns">分析失败：${esc(errMsg(err))}</div>`;
+      }
+    }, useAI ? 'AI 分析中…' : '生成中…');
+  }
+
+  async function dispatchReleaseTask(mode, taskIds, btn) {
+    await runGuarded('relDispatch:' + mode, btn, async () => {
+      try {
+        const res = await callBackend('createReleaseDeployTask', {
+          taskIds: Array.isArray(taskIds) ? taskIds : relCurrentScopeTaskIds(),
+          mode: mode === 'deploy' ? 'deploy' : 'verify',
+          useAi: false,
+        });
+        if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+        closeModal($('#smRelAnalysisModal'));
+        const created = res?.task;
+        toast(mode === 'deploy' ? '已生成「生产发布执行任务」，请选择工位派发' : '已生成「发版前核对任务」，请选择工位派发');
+        if (created?.id) {
+          C()?.activatePanel?.('tasks');
+          C()?.openDispatchModal?.([created.id], '');
+        }
+      } catch (err) {
+        toast('生成发版任务失败：' + errMsg(err));
+      }
+    }, '生成任务中…');
+  }
+
+  async function handleReleaseCenterClick(target) {
+    const tabBtn = target.closest('[data-sm-rel-tab]');
+    if (tabBtn) {
+      S.relTab = tabBtn.dataset.smRelTab || 'pending';
+      rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    const viewBtn = target.closest('[data-sm-rel-view]');
+    if (viewBtn) {
+      S.relView = viewBtn.dataset.smRelView || 'repo';
+      rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    if (target.closest('[data-sm-rel-clear-sel]')) {
+      S.relSelected.clear();
+      rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    const refreshBtn = target.closest('[data-sm-rel-refresh]');
+    if (refreshBtn) {
+      await loadReleaseCenter(true);
+      toast('已刷新本地各仓库 Git 实况与重叠检测');
+      return true;
+    }
+    if (target.closest('[data-sm-rel-manual]')) {
+      openReleaseManifestModal('');
+      return true;
+    }
+    const editBtn = target.closest('[data-sm-rel-edit]');
+    if (editBtn) {
+      openReleaseManifestModal(editBtn.dataset.smRelEdit);
+      return true;
+    }
+    const urlBtn = target.closest('[data-sm-rel-url]');
+    if (urlBtn) {
+      const u = safeHttpUrl(urlBtn.dataset.smRelUrl);
+      if (u) callBackend('openExternalURL', { url: u }).catch(err => toast('打开链接失败：' + errMsg(err)));
+      return true;
+    }
+    const saveBtn = target.closest('[data-sm-rel-save-manifest]');
+    if (saveBtn) {
+      const parseLines = id => String($(id)?.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const repos = parseLines('#smRelManRepos').map(line => {
+        const parts = line.split('|').map(s => s.trim());
+        return {
+          name: parts[0] || '',
+          branch: parts[1] || '',
+          commit: parts[2] || '',
+          mrUrl: parts[3] || '',
+        };
+      }).filter(r => r.name || r.branch);
+      const payload = {
+        taskId: S.relEditTaskId || '',
+        title: String($('#smRelManName')?.value || '').trim(),
+        stage: $('#smRelManStage')?.value || 'pending_prod',
+        batch: String($('#smRelManBatch')?.value || '').trim(),
+        repos,
+        configs: parseLines('#smRelManConfigs'),
+        migrations: parseLines('#smRelManMigs'),
+        dependencies: parseLines('#smRelManDeps'),
+        verifyPoints: parseLines('#smRelManVerify'),
+        notes: String($('#smRelManNotes')?.value || '').trim(),
+      };
+      if ((!payload.taskId || !$('#smRelManName')?.readOnly) && !payload.title) {
+        toast('请填写待发项标题');
+        return true;
+      }
+      await runGuarded('relSaveMan', saveBtn, async () => {
+        try {
+          const res = await callBackend('saveReleaseManifest', payload);
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          closeModal($('#smRelManifestModal'));
+          await loadReleaseCenter(false);
+          toast(payload.taskId ? '发布清单已更新' : '已手工登记待发生产项');
+        } catch (err) {
+          toast('保存发布清单失败：' + errMsg(err));
+        }
+      }, '保存中…');
+      return true;
+    }
+    const anaBtn = target.closest('[data-sm-rel-analyze]');
+    if (anaBtn) {
+      await runReleaseAnalysis(anaBtn.dataset.smRelAnalyze === 'ai', anaBtn);
+      return true;
+    }
+    const anaTabBtn = target.closest('[data-sm-rel-ana-tab]');
+    if (anaTabBtn) {
+      S.relAnalysisTab = anaTabBtn.dataset.smRelAnaTab === 'ann' ? 'ann' : 'tech';
+      renderReleaseAnalysisModalContent();
+      return true;
+    }
+    const copyAnaBtn = target.closest('[data-sm-rel-copy-ana]');
+    if (copyAnaBtn && S.relAnalysis) {
+      const kind = copyAnaBtn.dataset.smRelCopyAna;
+      const text = kind === 'ann' ? (S.relAnalysis.announcementMarkdown || '') : (S.relAnalysis.techMarkdown || '');
+      callBackend('copyText', { text }).catch(() => navigator.clipboard?.writeText(text));
+      toast(kind === 'ann' ? '已复制群发通告文案' : '已复制技术发版单 Markdown');
+      return true;
+    }
+    const dispBtn = target.closest('[data-sm-rel-dispatch]');
+    if (dispBtn) {
+      await dispatchReleaseTask(dispBtn.dataset.smRelDispatch, null, dispBtn);
+      return true;
+    }
+    const anaDispBtn = target.closest('[data-sm-rel-ana-dispatch]');
+    if (anaDispBtn) {
+      await dispatchReleaseTask(anaDispBtn.dataset.smRelAnaDispatch, S.relAnalysis?.selectedTaskIds || null, anaDispBtn);
+      return true;
+    }
+    if (target.closest('[data-sm-rel-ana-mark]')) {
+      closeModal($('#smRelAnalysisModal'));
+      openReleaseMarkModal(S.relAnalysis?.selectedTaskIds || []);
+      return true;
+    }
+    if (target.closest('[data-sm-rel-mark-scope]')) {
+      openReleaseMarkModal(relCurrentScopeTaskIds());
+      return true;
+    }
+    const markOneBtn = target.closest('[data-sm-rel-mark-one]');
+    if (markOneBtn) {
+      openReleaseMarkModal([markOneBtn.dataset.smRelMarkOne]);
+      return true;
+    }
+    const confirmMarkBtn = target.closest('[data-sm-rel-confirm-mark]');
+    if (confirmMarkBtn) {
+      await runGuarded('relMarkConfirm', confirmMarkBtn, async () => {
+        try {
+          const res = await callBackend('markTasksReleased', {
+            taskIds: S.relMarkIds || [],
+            batch: String($('#smRelMarkBatch')?.value || '').trim(),
+            notes: String($('#smRelMarkNotes')?.value || '').trim(),
+            revert: false,
+          });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          S.relSelected.clear();
+          closeModal($('#smRelMarkModal'));
+          await loadReleaseCenter(false);
+          toast(`已标记 ${res?.count || 0} 项发布到生产`);
+        } catch (err) {
+          toast('标记发布失败：' + errMsg(err));
+        }
+      }, '标记中…');
+      return true;
+    }
+    const revertBtn = target.closest('[data-sm-rel-revert]');
+    if (revertBtn) {
+      const tid = revertBtn.dataset.smRelRevert;
+      await runGuarded('relRevert:' + tid, revertBtn, async () => {
+        try {
+          const res = await callBackend('markTasksReleased', { taskIds: [tid], revert: true });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          await loadReleaseCenter(false);
+          toast('已撤回至「待发生产」清单');
+        } catch (err) {
+          toast('撤回失败：' + errMsg(err));
+        }
+      });
+      return true;
+    }
+    const unstageBtn = target.closest('[data-sm-rel-unstage]');
+    if (unstageBtn) {
+      const tid = unstageBtn.dataset.smRelUnstage;
+      await runGuarded('relUnstage:' + tid, unstageBtn, async () => {
+        try {
+          const res = await callBackend('stageTaskRelease', { taskId: tid, stage: '' });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          S.relSelected.delete(tid);
+          await loadReleaseCenter(false);
+          toast('已从待发布清单移出');
+        } catch (err) {
+          toast('移出失败：' + errMsg(err));
+        }
+      });
+      return true;
+    }
+    return false;
+  }
+
   window.StarHelmSmart = {
     init,
     updateActivityBellBadge,
@@ -3911,6 +4870,9 @@
     openEnhancedCommandPalette,
     openQuickCapture,
     renderSwimlanePanel,
+    renderReleaseCenterPanel,
+    loadReleaseCenter,
+    onSnapshotUpdated,
     renderInboxSmartStrip,
     renderPreflightSmartSlot,
     loadPreflightReport,

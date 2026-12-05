@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"starhelm/internal/domain"
 	"starhelm/internal/store"
 )
 
@@ -187,5 +189,26 @@ func TestMCPServerCompleteToolCoverageAndAutomationsCRUD(t *testing.T) {
 	afterDel, _ := st.ListAutomations(context.Background())
 	if len(afterDel) != 0 {
 		t.Fatalf("expected 0 automations after delete, got %d", len(afterDel))
+	}
+
+	// Verify Release Center MCP tools + starhelm://releases offline SQLite fallback
+	now := time.Now().UTC()
+	_ = st.SaveTask(context.Background(), domain.Task{
+		ID: "rel_mcp_1", Title: "订单超时配置优化", Source: domain.SourceLocal, Status: domain.StatusDone,
+		Release: &domain.ReleaseRecord{
+			Stage:     domain.ReleaseStagePendingProd,
+			Configs:   []string{"order.timeout=30s"},
+			StagedAt:  &now,
+			UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	relRes, err := offlineSrv.readResource(context.Background(), "starhelm://releases")
+	if err != nil {
+		t.Fatalf("starhelm://releases failed: %v", err)
+	}
+	rb, _ := json.Marshal(relRes)
+	if !strings.Contains(string(rb), "rel_mcp_1") || !strings.Contains(string(rb), "order.timeout=30s") {
+		t.Fatalf("expected starhelm://releases to return staged task, got %s", string(rb))
 	}
 }

@@ -1098,6 +1098,7 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				cur.CompletedAt = nil
 				cur.Pinned = false
 			} else if cur.Status == domain.StatusInbox && prevStatus != domain.StatusInbox {
+				markReleaseBlockedLocked(cur, "任务已重开/退回待派发")
 				cur.QueueOrder = 0
 				cur.ActiveRunID = ""
 				cur.SessionID = ""
@@ -5123,6 +5124,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 					cur.Phase = "排队中"
 					cur.QueueOrder = maxOrd + i
 				}
+				markReleaseBlockedLocked(cur, "任务已重新派发执行")
 				cur.LastError = ""
 				cur.Stalled = false
 				return true, nil
@@ -7569,6 +7571,7 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 		if fb != "" {
 			cur.ExtraNotes = mergeNotes(cur.ExtraNotes, "验收退回意见："+fb)
 		}
+		markReleaseBlockedLocked(cur, "任务已退回重做")
 		return true, nil
 	})
 	if err != nil {
@@ -7864,6 +7867,7 @@ func (s *Scheduler) ResetTaskToInbox(ctx context.Context, taskID string) error {
 			}
 			cur.Subtasks = kept
 		}
+		markReleaseBlockedLocked(cur, "任务已重置回待派发")
 		return true, nil
 	})
 	if taskSnap.Status == domain.StatusQueued {
@@ -8318,6 +8322,9 @@ func (s *Scheduler) ArchiveAllHistory(ctx context.Context) (int, error) {
 		if t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed) {
 			continue
 		}
+		if isPendingProdRelease(t) {
+			continue
+		}
 		if err := s.archiveTaskQuiet(ctx, t.ID); err == nil {
 			count++
 		}
@@ -8391,6 +8398,7 @@ func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus stri
 				cur.SourceStatusID = "inbox"
 				cur.SourceStatus = "待派发"
 			}
+			markReleaseBlockedLocked(cur, "任务已从归档恢复待派发")
 		}
 		return true, nil
 	})
@@ -8454,6 +8462,9 @@ func (s *Scheduler) AutoArchiveStaleHistory(ctx context.Context, now time.Time) 
 			continue
 		}
 		if t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed) {
+			continue
+		}
+		if isPendingProdRelease(t) {
 			continue
 		}
 		refTime := t.UpdatedAt

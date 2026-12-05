@@ -709,6 +709,9 @@ func (s *Scheduler) ScanWorktreeCleanup(ctx context.Context, olderThanDays int) 
 		if activeWS[strings.ToLower(filepath.Clean(absWS))] {
 			safe = false
 			unsafeReason = "仍有活跃任务正在使用该工作区"
+		} else if isPendingProdRelease(t) {
+			safe = false
+			unsafeReason = "该任务位于「发版中心 · 待发生产」清单中，请发布到生产后再清理工作树"
 		} else if gitOpsIsGitRepo(ctx, absWS) {
 			statusOut, stErr := gitOpsRun(ctx, absWS, "-c", "core.quotepath=false", "status", "--porcelain")
 			if stErr != nil {

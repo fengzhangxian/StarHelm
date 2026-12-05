@@ -53,8 +53,8 @@
     extrasOpenByTask: {}, // taskId -> true (bottom requirement/media/comments drawer expanded)
     sourceNoticeHistOpenByTask: {}, // taskId -> true (collapsible source-notice history drawer expanded)
     termHistAutoLoaded: new Set(), // taskIds whose Orca scrollback history was auto-backfilled once
-    termExpanded: false,
-    termShortcutsOpen: false,
+    termExpanded: (() => { try { return localStorage.getItem('starhelm_pref_term_expanded') === '1'; } catch (_) { return false; } })(),
+    termShortcutsOpen: (() => { try { return localStorage.getItem('starhelm_pref_term_shortcuts') === '1'; } catch (_) { return false; } })(),
     ptyQuickBarByTask: {},
     termHistory: [],
     termHistIdx: -1,
@@ -72,14 +72,14 @@
     quickPinnedOnly: false,
     lastQuickPillsSig: '',
     attThumbCache: {},
-    sortBy: 'default',
-    sortDir: 'desc',
+    sortBy: (() => { try { const v = localStorage.getItem('starhelm_pref_sort_by'); return ['default', 'priority', 'time_created', 'time_due', 'requester', 'title'].includes(v) ? v : 'default'; } catch (_) { return 'default'; } })(),
+    sortDir: (() => { try { return localStorage.getItem('starhelm_pref_sort_dir') === 'asc' ? 'asc' : 'desc'; } catch (_) { return 'desc'; } })(),
     sortPanelOpen: false,
     filterPanelOpen: false,
     searchQuery: '',
-    showHistory: false,
-    showShelved: true,
-    dashDays: 7,
+    showHistory: (() => { try { return localStorage.getItem('starhelm_pref_show_history') === '1'; } catch (_) { return false; } })(),
+    showShelved: (() => { try { return localStorage.getItem('starhelm_pref_show_shelved') !== '0'; } catch (_) { return true; } })(),
+    dashDays: (() => { try { const n = Number(localStorage.getItem('starhelm_pref_dash_days')); return [7, 14, 30].includes(n) ? n : 7; } catch (_) { return 7; } })(),
     dashStats: null,
     dashLoading: false,
     dashError: '',
@@ -161,7 +161,7 @@
     taskMetaLoading: new Set(),
     editingComment: null, // { taskId, commentId, content }
     replyingComment: null, // { taskId, commentId, author, snippet }
-    cmtSourceMain: false, // false = WYSIWYG preview mode (default), true = raw Markdown source mode
+    cmtSourceMain: (() => { try { return localStorage.getItem('starhelm_pref_cmt_source_main') === '1'; } catch (_) { return false; } })(), // false = WYSIWYG preview mode (default), true = raw Markdown source mode
     cmtSourceEdit: false,
     yxStatusesCatalog: null, // Cached live Yunxiao workflow statuses for multi-select chips
     yxStatusesLoading: false,
@@ -181,7 +181,7 @@
     metaSeq: {},
     sbSearchTimer: 0,
     inlinePopSeq: 0,
-    cmtSortDesc: localStorage.getItem('starhelm_cmt_sort') !== 'asc',
+    cmtSortDesc: (() => { try { return localStorage.getItem('starhelm_cmt_sort') !== 'asc'; } catch (_) { return true; } })(),
     dispatchSubmitting: false,
     cpSubmitting: false,
     inFlightActions: new Set(),
@@ -200,12 +200,15 @@
     ctxMenuSeq: 0,
     ctxMenuTaskId: '',
     ctxMenuBatchIds: [],
-    showOlderHistory: false,
-    showArchived: false,
+    showOlderHistory: (() => { try { return localStorage.getItem('starhelm_pref_show_older_history') === '1'; } catch (_) { return false; } })(),
+    showArchived: (() => { try { return localStorage.getItem('starhelm_pref_show_archived') === '1'; } catch (_) { return false; } })(),
     lastCheckedInboxId: '',
-    termCompactMode: localStorage.getItem('starhelm_term_compact') === '1',
+    termCompactMode: (() => { try { return localStorage.getItem('starhelm_term_compact') === '1'; } catch (_) { return false; } })(),
     topModalZ: 94,
   };
+  function saveUiPref(key, val) {
+    try { localStorage.setItem(key, typeof val === 'boolean' ? (val ? '1' : '0') : String(val)); } catch (_) {}
+  }
   function closeFloatingPopovers() {
     try { closeInlinePop(); } catch {}
     try { closeTaskCtxMenu(); } catch {}
@@ -1684,6 +1687,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.selectedId = pref ? pref.id : '';
     }
     ui.batchChecked = ui.batchChecked.filter(id => snap.tasks.some(t => t.id === id && t.st === 'inbox'));
+    window.StarHelmSmart?.onSnapshotUpdated?.(snap);
     renderAll(prevTasks.length > 0);
     window.StarHelmSmart?.refreshReviewWorkbenchModal?.();
     refreshTaskReqModal();
@@ -1874,7 +1878,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   // Extensible Multi-Panel Registry (Built-in Core Panels + Future Plugin Panels)
-  const CORE_PANEL_IDS = new Set(['tasks', 'focus', 'matrix', 'swimlane', 'dashboard', 'automations']);
+  const CORE_PANEL_IDS = new Set(['tasks', 'focus', 'matrix', 'swimlane', 'releases', 'dashboard', 'automations']);
   const PANEL_REGISTRY = [
     {
       id: 'tasks',
@@ -1912,6 +1916,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="5" height="16" rx="1.2"/><rect x="9.5" y="4" width="5" height="11" rx="1.2"/><rect x="16" y="4" width="5" height="14" rx="1.2"/></svg>',
       badge: () => null,
       render: stage => window.StarHelmSmart?.renderSwimlanePanel?.(stage),
+    },
+    {
+      id: 'releases',
+      canvasMode: 'releases',
+      label: '发版',
+      title: '生产发布中心 · 待发清单、AI 统一核对与发布历史 (Ctrl+6)',
+      group: 'core',
+      hasTaskSidebar: false,
+      visible: snap => canFeature('gitWorkbench') || (snap?.tasks || []).some(t => Boolean(t.release?.stage)),
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>',
+      badge: snap => {
+        const cnt = (snap?.tasks || []).filter(t => t.release?.stage === 'pending_prod' && !t.release?.blocked).length;
+        return cnt > 0 ? { count: cnt, tone: 'accent' } : null;
+      },
+      onActivate: () => window.StarHelmSmart?.loadReleaseCenter?.(false),
+      render: stage => window.StarHelmSmart?.renderReleaseCenterPanel?.(stage),
     },
     {
       id: 'dashboard',
@@ -1978,8 +1998,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<span style="font-size:14px;line-height:1">${esc(s.slice(0, 4))}</span>`;
   }
 
+  function isPanelVisible(panel) {
+    if (!panel) return false;
+    if (typeof panel.visible !== 'function') return true;
+    try { return Boolean(panel.visible(ui.snap)); } catch { return true; }
+  }
+
   function getActivePanel() {
-    return PANEL_REGISTRY.find(p => p.id === ui.activePanel) || PANEL_REGISTRY[0];
+    const found = PANEL_REGISTRY.find(p => p.id === ui.activePanel);
+    if (found && isPanelVisible(found)) return found;
+    return PANEL_REGISTRY[0];
   }
 
   function renderNavRail() {
@@ -1992,7 +2020,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const readyCnt = stations.filter(s => s.ready).length;
     const dockDotCls = readyCnt > 0 ? 'ok' : (stations.length > 0 ? 'warn' : 'muted');
 
-    const items = PANEL_REGISTRY.map(p => {
+    const items = PANEL_REGISTRY.filter(p => {
+      if (typeof p.visible !== 'function') return true;
+      try { return Boolean(p.visible(ui.snap)); } catch { return true; }
+    }).map(p => {
       let b = null;
       try { b = typeof p.badge === 'function' ? p.badge(ui.snap) : null; } catch {}
       const cnt = b && Number(b.count) > 0 ? Number(b.count) : 0;
@@ -2039,14 +2070,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#sbFilterPanel')?.classList.remove('open');
     const hasCustomSort = ui.sortBy !== 'default' || ui.sortDir !== 'desc';
     $('#btnSbSortToggle')?.classList.toggle('active', hasCustomSort);
-    const activeCnt = [ui.timeFilter !== 'all', ui.prioFilter !== 'all', ui.reqFilter !== 'all', ui.catFilter !== 'all'].filter(Boolean).length;
+    const activeCnt = [ui.timeFilter !== 'all', ui.prioFilter !== 'all', ui.reqFilter !== 'all', ui.catFilter !== 'all', ui.showArchived].filter(Boolean).length;
     $('#btnSbFilterToggle')?.classList.toggle('active', activeCnt > 0);
     if (ui.canvasMode === 'matrix') scheduleMatrixLinks();
   }
 
   function activatePanel(panelId) {
     const mapped = panelId === 'focus' ? 'tasks' : panelId;
-    const panel = PANEL_REGISTRY.find(p => p.id === mapped) || PANEL_REGISTRY[0];
+    let panel = PANEL_REGISTRY.find(p => p.id === mapped) || PANEL_REGISTRY[0];
+    if (panel && !isPanelVisible(panel)) panel = PANEL_REGISTRY[0];
     if (!panel) return;
     closeMentionMenu();
     closeInlinePop();
@@ -2145,10 +2177,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ].join('');
       }
     }
+    const curPanel = getActivePanel();
+    if (curPanel.id !== ui.activePanel) {
+      ui.activePanel = curPanel.id;
+      ui.canvasMode = curPanel.canvasMode || curPanel.id;
+      ui.lastNavRailSig = '';
+    }
     renderNavRail();
     window.StarHelmSmart?.updateActivityBellBadge?.();
 
-    const curPanel = getActivePanel();
     const wsEl = $('#workspace');
     if (wsEl) wsEl.classList.toggle('no-task-sidebar', !curPanel.hasTaskSidebar);
 
@@ -7566,6 +7603,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="review-dock-acts">
               ${window.StarHelmSmart?.renderReviewWorkbenchTrigger?.(t) || ''}
               ${hasSummary && !showInlineOutcome ? `<button type="button" class="btn" data-open-outcome="${esc(t.id)}" title="打开宽屏阅读大窗查看完整成果与表格">✨ 成果全文 ⤢</button><button type="button" class="btn" data-copy-plain-summary="${esc(t.id)}" title="一键复制纯文本摘要">复制</button>` : ''}
+              ${(() => {
+                if (!isReleaseEligibleTask(t) || t.release?.deployMode || (Array.isArray(t.release?.sourceTaskIds) && t.release.sourceTaskIds.length > 0)) return '';
+                const curStage = ui.drafts['rvrel:' + t.id] || defaultReleaseStageForTask(t);
+                const directHint = detectDirectProdHint(t);
+                return `<select id="rvReleaseStage" data-rv-rel-task="${esc(t.id)}" class="native-sel rv-rel-sel" style="height:26px;font-size:11.5px;max-width:176px" title="${directHint ? '检测到摘要已发布生产，已智能预选「已直发生产」' : '验收后自动释放会话，并按需记入发版中心'}">
+                  <option value="pending_prod" ${curStage === 'pending_prod' ? 'selected' : ''}>🚀 测试通过·待发生产</option>
+                  <option value="released_prod" ${curStage === 'released_prod' ? 'selected' : ''}>✅ 已直发生产·归档</option>
+                  <option value="none" ${curStage === 'none' ? 'selected' : ''}>仅完结不记发版</option>
+                </select>`;
+              })()}
               ${canWB ? `<button class="btn primary is-cta-ok" data-accept="${esc(t.id)}" data-wb="1">验收并回写来源</button>` : ''}
               <button class="btn ${!canWB ? 'primary is-cta-ok' : ''}" data-accept="${esc(t.id)}" data-wb="0">${canWB ? '仅本地完成' : '确认完成'}</button>
               <button class="btn" data-shelve="${esc(t.id)}" title="暂时搁置，自动关闭关联会话并保留上下文">搁置</button>
@@ -12049,6 +12096,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const nextDays = Number(dashDaysBtn.dataset.dashDays) || 7;
       if (nextDays !== ui.dashDays || ui.dashError) {
         ui.dashDays = nextDays;
+        saveUiPref('starhelm_pref_dash_days', nextDays);
         loadDashboardStats(false);
       }
       return;
@@ -12121,6 +12169,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.showOlderHistory = true;
         } else if (item.st === 'archived') {
           ui.showArchived = true;
+        } else if (item.st === 'shelved') {
+          ui.showShelved = true;
         }
       }
       ui.selectedId = tid;
@@ -12140,8 +12190,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const qbay = e.target.closest('[data-quick-bay]');
     if (qbay && ui.selectedId) { openDispatchModal([ui.selectedId], qbay.dataset.quickBay); return; }
-    if (id === 'btnToggleHistory') { ui.showHistory = !ui.showHistory; renderSidebar(); return; }
-    if (id === 'btnToggleShelved') { ui.showShelved = !ui.showShelved; renderSidebar(); return; }
+    if (id === 'btnToggleHistory') { ui.showHistory = !ui.showHistory; saveUiPref('starhelm_pref_show_history', ui.showHistory); renderSidebar(); return; }
+    if (id === 'btnToggleShelved') { ui.showShelved = !ui.showShelved; saveUiPref('starhelm_pref_show_shelved', ui.showShelved); renderSidebar(); return; }
     if (id === 'btnOpenShortcuts') { openModalLayer($('#shortcutsModal')); return; }
     if (id === 'closeShortcuts' || id === 'okShortcuts') { closeModalLayer($('#shortcutsModal')); return; }
     const jumpTaskBtn = e.target.closest('[data-jump-task]');
@@ -12303,7 +12353,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       return;
     }
-    if (id === 'btnShowOlderHistory') { ui.showOlderHistory = !ui.showOlderHistory; renderSidebar(); return; }
+    if (id === 'btnShowOlderHistory') { ui.showOlderHistory = !ui.showOlderHistory; saveUiPref('starhelm_pref_show_older_history', ui.showOlderHistory); renderSidebar(); return; }
     if (id === 'btnArchiveAllHistory') {
       await runGuardedAction('archiveAllHistory', e.target, async () => {
         try {
@@ -12338,7 +12388,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'btnToggleTermCompact') {
       ui.termCompactMode = !ui.termCompactMode;
-      localStorage.setItem('starhelm_term_compact', ui.termCompactMode ? '1' : '0');
+      saveUiPref('starhelm_term_compact', ui.termCompactMode);
       const shell = $('#termShell');
       if (shell) shell.classList.toggle('is-compact-term', ui.termCompactMode);
       const btn = $('#btnToggleTermCompact');
@@ -12497,7 +12547,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeMentionMenu();
       closeInlinePop();
       ui.cmtSortDesc = ui.cmtSortDesc === false;
-      localStorage.setItem('starhelm_cmt_sort', ui.cmtSortDesc ? 'desc' : 'asc');
+      saveUiPref('starhelm_cmt_sort', ui.cmtSortDesc ? 'desc' : 'asc');
       renderFocus();
       refreshTaskReqModal(true);
       setTimeout(() => {
@@ -12632,6 +12682,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       const uncheckedCnt = isBatch ? (subChecks.length - selectedSubtaskIds.length) : 0;
 
+      const relStageVal = ($('#ctReleaseWrap')?.style.display !== 'none' && $('#ctReleaseStage')) ? ($('#ctReleaseStage').value || 'none') : 'none';
+      const relStage = (relStageVal === 'pending_prod' || relStageVal === 'released_prod') ? relStageVal : '';
+      const relBatch = ($('#ctReleaseWrap')?.style.display !== 'none' && $('#ctReleaseBatch')) ? ($('#ctReleaseBatch').value || '').trim() : '';
+      const relSourceChecks = ($('#ctReleaseSourceWrap')?.style.display !== 'none')
+        ? [...($('#ctReleaseSourceList')?.querySelectorAll('input[data-ct-rel-src-id]:checked') || [])].map(cb => cb.dataset.ctRelSrcId)
+        : [];
+
       const confirmBtn = $('#confirmCloseTask');
       const cancelBtn = $('#cancelCloseTask');
       const loadingTxt = isBatch
@@ -12646,29 +12703,48 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               payload.subtaskIds = selectedSubtaskIds;
               if (subtaskStatuses.length) payload.subtaskStatuses = subtaskStatuses;
             }
+            if (relStage) {
+              payload.releaseStage = relStage;
+              payload.directProd = relStage === 'released_prod';
+              if (relBatch) payload.releaseBatch = relBatch;
+            }
+            if (relSourceChecks.length) payload.markSourceReleasedIds = relSourceChecks;
             const res = await callBackend('reviewAccept', payload);
             closeModalLayer($('#closeTaskModal'));
             if ($('#wbEditInput')) $('#wbEditInput').value = '';
             delete ui.drafts['wb:' + tid];
             delete ui.drafts['rvst:' + tid];
+            delete ui.drafts['rvrel:' + tid];
             if (res?.snapshot) setSnapshot(res.snapshot);
+            const relMsg = relSourceChecks.length
+              ? `已验收，并标记 ${relSourceChecks.length} 项关联待发任务为「已发生产」`
+              : (relStage === 'pending_prod' ? '已验收并记入「发版中心 · 待发生产」' : relStage === 'released_prod' ? '已验收并归档为「已发生产」' : '');
             const batchMsg = isBatch
               ? (uncheckedCnt > 0 ? `批处理已验收（${selectedSubtaskIds.length} 项完成，${uncheckedCnt} 项已退回待派发）` : `批处理及全部 ${selectedSubtaskIds.length} 个子项已完成`)
               : '';
-            toast(res?.hint || batchMsg || (syncRemote ? '已验收并完成回写' : '已标记仅本地完成'));
+            toast(res?.hint || relMsg || batchMsg || (syncRemote ? '已验收并完成回写' : '已标记仅本地完成'));
           } else {
             const payload = { taskId: tid, note: noteVal, syncRemote, statusId, statusName };
             if (isBatch) {
               payload.subtaskIds = selectedSubtaskIds;
               if (subtaskStatuses.length) payload.subtaskStatuses = subtaskStatuses;
             }
+            if (relStage) {
+              payload.releaseStage = relStage;
+              payload.directProd = relStage === 'released_prod';
+              if (relBatch) payload.releaseBatch = relBatch;
+            }
+            if (relSourceChecks.length) payload.markSourceReleasedIds = relSourceChecks;
             const snap = await callBackend('closeTask', payload);
             closeModalLayer($('#closeTaskModal'));
             setSnapshot(snap);
+            const relMsg = relSourceChecks.length
+              ? `已完结，并标记 ${relSourceChecks.length} 项关联待发任务为「已发生产」`
+              : (relStage === 'pending_prod' ? '已完结并记入「发版中心 · 待发生产」' : relStage === 'released_prod' ? '已完结并归档为「已发生产」' : '');
             const batchMsg = isBatch
               ? (uncheckedCnt > 0 ? `批处理已完结（${selectedSubtaskIds.length} 项完成，${uncheckedCnt} 项已退回待派发）` : `批处理及全部 ${selectedSubtaskIds.length} 个子项已完成`)
               : '';
-            toast(batchMsg || (statusName && syncRemote ? `已流转至「${statusName}」并完结任务` : '任务已完结'));
+            toast(relMsg || batchMsg || (statusName && syncRemote ? `已流转至「${statusName}」并完结任务` : '任务已完结'));
           }
           if (openDtAfter && t) {
             openDingTalkReplyModal(tid);
@@ -12869,6 +12945,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } else {
         if (cmtTid) ui.drafts['cmt:' + cmtTid] = getEditorMarkdown('main', cmtTid);
         ui.cmtSourceMain = !ui.cmtSourceMain;
+        saveUiPref('starhelm_pref_cmt_source_main', ui.cmtSourceMain);
       }
       closeMentionMenu();
       renderFocus();
@@ -13409,10 +13486,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (sortOpt) {
       ui.sortBy = sortOpt.dataset.sortBy;
       ui.sortDir = (ui.sortBy === 'time_due' || ui.sortBy === 'requester' || ui.sortBy === 'title') ? 'asc' : 'desc';
+      saveUiPref('starhelm_pref_sort_by', ui.sortBy);
+      saveUiPref('starhelm_pref_sort_dir', ui.sortDir);
       ui.sortPanelOpen = false;
       renderSidebar(); return;
     }
-    if (id === 'btnSbSortDir') { ui.sortDir = ui.sortDir === 'asc' ? 'desc' : 'asc'; renderSidebar(); return; }
+    if (id === 'btnSbSortDir') { ui.sortDir = ui.sortDir === 'asc' ? 'desc' : 'asc'; saveUiPref('starhelm_pref_sort_dir', ui.sortDir); renderSidebar(); return; }
     if (id === 'btnClearSbSearch') {
       clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
       ui.searchQuery = '';
@@ -13422,6 +13501,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnSbResetFilters' || id === 'btnSbQuickReset') {
       clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
       ui.searchQuery = ''; ui.srcFilter = 'all'; ui.timeFilter = 'all'; ui.prioFilter = 'all'; ui.reqFilter = 'all'; ui.catFilter = 'all'; ui.showArchived = false;
+      saveUiPref('starhelm_pref_show_archived', false);
       ui.quickDueOnly = false; ui.quickPinnedOnly = false;
       if ($('#sbSearch')) $('#sbSearch').value = '';
       renderSidebar(); return;
@@ -13945,6 +14025,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'btnToggleTermExpand') {
       ui.termExpanded = !ui.termExpanded;
+      saveUiPref('starhelm_pref_term_expanded', ui.termExpanded);
       $('#termShell')?.classList.toggle('is-expanded', ui.termExpanded);
       const b = $('#btnToggleTermExpand');
       if (b) b.textContent = ui.termExpanded ? '还原高度' : '放大终端';
@@ -13952,6 +14033,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'btnToggleTermKeys') {
       ui.termShortcutsOpen = !ui.termShortcutsOpen;
+      saveUiPref('starhelm_pref_term_shortcuts', ui.termShortcutsOpen);
       $('#termKeysBar')?.classList.toggle('open', ui.termShortcutsOpen);
       return;
     }
@@ -13968,6 +14050,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         document.querySelector(`[data-m-keys="${CSS.escape(tid)}"]`)?.classList.toggle('open', ui.matrixKeysOpen.has(tid));
       } else {
         ui.termShortcutsOpen = !ui.termShortcutsOpen;
+        saveUiPref('starhelm_pref_term_shortcuts', ui.termShortcutsOpen);
         $('#termKeysBar')?.classList.toggle('open', ui.termShortcutsOpen);
       }
       return;
@@ -14599,22 +14682,39 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const wbInp = $('#wbEditInput');
       const note = wbInp?.value || '';
       const wb = acc.dataset.wb === '1';
-      // Batch task: open the subtask checklist confirmation modal (all checked by default) so user can pick which subtasks completed!
-      if (tObj && Array.isArray(tObj.subtasks) && tObj.subtasks.length > 0) {
-        openCloseTaskModal(tObj, { mode: 'accept', writeback: wb, note: note || cleanLegacyWritebackText(tObj.wb || '') });
+      const relSel = $('#rvReleaseStage');
+      const isReleaseAuxTask = Boolean(tObj?.release?.deployMode || (Array.isArray(tObj?.release?.sourceTaskIds) && tObj.release.sourceTaskIds.length > 0));
+      const selRelVal = isReleaseAuxTask
+        ? 'none'
+        : (relSel ? (relSel.value || 'none') : (isReleaseEligibleTask(tObj) ? defaultReleaseStageForTask(tObj) : 'none'));
+      const isLinkedDeployWithPending = tObj?.release?.deployMode === 'deploy' &&
+        Array.isArray(tObj.release.sourceTaskIds) &&
+        tObj.release.sourceTaskIds.some(sid => (ui.snap?.tasks || []).some(x => x.id === sid && x.release?.stage === 'pending_prod'));
+      // Batch task OR linked deploy task with remaining pending_prod sources: open confirmation modal so user picks completed subtasks / shipped source release items!
+      if ((tObj && Array.isArray(tObj.subtasks) && tObj.subtasks.length > 0) || isLinkedDeployWithPending) {
+        openCloseTaskModal(tObj, { mode: 'accept', writeback: wb, note: note || cleanLegacyWritebackText(tObj.wb || ''), releaseStage: selRelVal });
         return;
       }
       await runGuardedAction('lifecycle:' + tid, acc, async () => {
         const stSel = wb ? $('#rvTargetStatus') : null;
         const statusId = stSel ? (stSel.value || '') : '';
         const statusName = stSel ? (stSel.selectedOptions?.[0]?.dataset?.stName || '') : '';
+        const payload = { taskId: tid, writeback: wb, note, statusId, statusName };
+        if (selRelVal === 'pending_prod' || selRelVal === 'released_prod') {
+          payload.releaseStage = selRelVal;
+          payload.directProd = selRelVal === 'released_prod';
+        }
         try {
-          const res = await callBackend('reviewAccept', { taskId: tid, writeback: wb, note, statusId, statusName });
+          const res = await callBackend('reviewAccept', payload);
           if (wbInp) wbInp.value = '';
           delete ui.drafts['wb:' + tid];
           delete ui.drafts['rvst:' + tid];
+          delete ui.drafts['rvrel:' + tid];
           if (res?.snapshot) setSnapshot(res.snapshot);
-          toast(res?.hint || (wb ? (statusName ? `已验收并流转「${statusName}」` : '已验收并完成回写') : '已标记仅本地完成'));
+          const relSuffix = selRelVal === 'pending_prod'
+            ? ' · 已记入待发生产'
+            : (selRelVal === 'released_prod' ? ' · 已归档生产记录' : '');
+          toast((res?.hint || (wb ? (statusName ? `已验收并流转「${statusName}」` : '已验收并完成回写') : '已标记仅本地完成')) + relSuffix);
         } catch (err) {
           await refreshSnapshot();
           toast('验收/回写失败：' + (err?.message || err));
@@ -15367,10 +15467,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (e.target.id === 'sbPrioFilter') { ui.prioFilter = e.target.value; renderSidebar(); }
     if (e.target.id === 'sbReqFilter') { ui.reqFilter = e.target.value; renderSidebar(); }
     if (e.target.id === 'pfRepo') { syncPfDefaultRepoBtn(); }
-    if (e.target.id === 'sbShowArchived') { ui.showArchived = Boolean(e.target.checked); renderSidebar(); }
+    if (e.target.id === 'sbShowArchived') { ui.showArchived = Boolean(e.target.checked); saveUiPref('starhelm_pref_show_archived', ui.showArchived); renderSidebar(); }
     if (e.target.id === 'rvTargetStatus') {
       const rtid = e.target.dataset.rvTask;
       if (rtid) ui.drafts['rvst:' + rtid] = e.target.value;
+    }
+    if (e.target.id === 'rvReleaseStage') {
+      const rtid = e.target.dataset.rvRelTask;
+      if (rtid) ui.drafts['rvrel:' + rtid] = e.target.value;
     }
     if (e.target.id === 'setDidaTime' || e.target.id === 'setYxTime' || e.target.id === 'setYxStatus') {
       captureActiveSettingsTab();
@@ -18129,6 +18233,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (e.key === '3') { e.preventDefault(); activatePanel('dashboard'); return; }
       if (e.key === '4') { e.preventDefault(); activatePanel('automations'); return; }
       if (e.key === '5') { e.preventDefault(); activatePanel('swimlane'); return; }
+      if (e.key === '6' && (canFeature('gitWorkbench') || (ui.snap?.tasks || []).some(t => Boolean(t.release?.stage)))) { e.preventDefault(); activatePanel('releases'); return; }
     }
     if (e.key === 'Escape') {
       if (document.activeElement?.id === 'sbSearch') {
@@ -19337,6 +19442,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
   });
 
+  const DIRECT_PROD_HINT_RE = /(?:生产环境.{0,8}(?:已发布|已上线|验收通过|部署完成|更新完成)|已发布(?:到|至)?生产|线上.{0,6}(?:已发布|验收通过|已验证|生效)|hotfix.{0,8}(?:已上线|已发布)|prod.{0,8}(?:deployed|released))/i;
+  function detectDirectProdHint(t) {
+    if (!t) return false;
+    const hay = `${t.summary || ''}\n${t.latestProgress || ''}`.trim();
+    return Boolean(hay && DIRECT_PROD_HINT_RE.test(hay));
+  }
+  function isReleaseEligibleTask(t) {
+    if (!t) return false;
+    if (!canFeature('gitWorkbench') && !t.release?.stage) return false;
+    return Boolean(t.isCodeTask || t.repoPath || t.branchName || (Array.isArray(t.files) && t.files.length > 0) || t.release?.stage);
+  }
+  function defaultReleaseStageForTask(t) {
+    if (!t) return 'none';
+    if (t.release?.stage === 'pending_prod') return 'pending_prod';
+    if (detectDirectProdHint(t)) return 'released_prod';
+    return 'pending_prod';
+  }
+
   function openCloseTaskModal(t, opts = {}) {
     if (!t) return;
     const seq = ++ui.closeTaskSeq;
@@ -19481,6 +19604,48 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         : '同步更新滴答清单任务状态';
     $('#ctDingTalkReplyWrap').style.display = (t.source === 'dingtalk_dida' || batchHasDingTalk) ? 'flex' : 'none';
     if ($('#ctOpenDtReply')) $('#ctOpenDtReply').checked = false;
+
+    // Production Release Center controls (3-way delivery split + linked deploy-task source checklist)
+    const relWrap = $('#ctReleaseWrap');
+    const relStageSel = $('#ctReleaseStage');
+    const relBatchInp = $('#ctReleaseBatch');
+    const relHintEl = $('#ctReleaseHint');
+    const relSrcWrap = $('#ctReleaseSourceWrap');
+    const relSrcList = $('#ctReleaseSourceList');
+    const linkedSrcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
+    const isReleaseAux = linkedSrcIds.length > 0 || Boolean(t.release?.deployMode);
+    const linkedPendingTasks = t.release?.deployMode === 'deploy'
+      ? linkedSrcIds
+        .map(id => (ui.snap?.tasks || []).find(x => x.id === id))
+        .filter(x => x && x.release?.stage === 'pending_prod')
+      : [];
+    if (relSrcWrap && relSrcList) {
+      if (linkedPendingTasks.length > 0) {
+        relSrcWrap.style.display = 'flex';
+        relSrcList.innerHTML = linkedPendingTasks.map((st, idx) => `
+          <div class="ct-batch-sub-item">
+            <label class="ct-batch-sub-main">
+              <input type="checkbox" data-ct-rel-src-id="${esc(st.id)}" checked />
+              <span class="ct-batch-sub-src">待发</span>
+              <span class="ct-batch-sub-title" title="${esc(st.title)}">${idx + 1}. ${esc(st.title)}</span>
+            </label>
+          </div>`).join('');
+      } else {
+        relSrcWrap.style.display = 'none';
+        relSrcList.innerHTML = '';
+      }
+    }
+    if (relWrap && relStageSel) {
+      const showRel = !isReleaseAux && (isReleaseEligibleTask(t) || Boolean(opts.releaseStage && opts.releaseStage !== 'none'));
+      relWrap.style.display = showRel ? 'flex' : 'none';
+      if (showRel) {
+        const directHint = detectDirectProdHint(t);
+        const initStage = opts.releaseStage || (opts.mode === 'accept' ? defaultReleaseStageForTask(t) : (t.release?.stage || 'none'));
+        relStageSel.value = (initStage === 'pending_prod' || initStage === 'released_prod') ? initStage : 'none';
+        if (relBatchInp) relBatchInp.value = t.release?.batch || '';
+        if (relHintEl) relHintEl.textContent = directHint ? '✨ 检测到摘要已发生产，已预选归档' : '验收后自动释放会话，发版清单保存在左侧「发版」';
+      }
+    }
 
     const hintEl = $('#ctStatusHint');
     const stWrapEl = $('#ctStatusWrap');
@@ -19850,6 +20015,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${isArchived ? `
         <button type="button" class="ctx-item" data-ctx-act="unarchive-inbox"><span>恢复到待派发</span></button>
         <button type="button" class="ctx-item" data-ctx-act="unarchive-done"><span>移回已完成列表</span></button>
+        ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage !== 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>🚀 补录到待发生产清单</span></button>` : ''}
         <div class="ctx-sep"></div>
       ` : `
         <div class="ctx-sec-lbl"><span>更改任务状态</span><small>${syncHint}</small></div>
@@ -19866,6 +20032,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ` : (t.st !== 'done' && t.st !== 'cancelled' ? `<button type="button" class="ctx-item" data-ctx-act="shelve"><span>搁置（关闭 Orca 会话）</span><small>⏸</small></button>` : '')}
         ${canResetToInbox ? `<button type="button" class="ctx-item" data-ctx-act="reset-inbox"><span>重新派发（退回待派发）</span><small>↺</small></button>` : ''}
         ${canClose ? `<button type="button" class="ctx-item" data-ctx-act="close"><span>${t.source === 'yunxiao' ? '流转状态并写备注…' : '完结任务并写备注…'}</span></button>` : ''}
+        ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage === 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="open-release-center"><span>🚀 在发版中心查看</span></button>` : ((canFeature('gitWorkbench') || t.isCodeTask) && (t.st === 'done' || t.st === 'review') ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>🚀 记入待发生产清单</span></button>` : '')}
         <button type="button" class="ctx-item" data-ctx-act="dt-reply"><span>回复钉钉…</span></button>
         <button type="button" class="ctx-item" data-ctx-act="edit"><span>编辑任务属性…</span></button>
         ${isQueued ? `<button type="button" class="ctx-item" data-ctx-act="withdraw"><span>撤回排队</span></button>` : ''}
@@ -20122,6 +20289,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         try { setSnapshot(await callBackend('unarchiveTask', { taskId: tid, targetStatus: 'done' })); toast('已移回已完成列表'); }
         catch (err) { toast('恢复失败：' + (err?.message || err)); }
       });
+    } else if (act === 'stage-pending-prod') {
+      await runGuardedAction('relStage:' + tid, null, async () => {
+        try {
+          const res = await callBackend('stageTaskRelease', { taskId: tid, stage: 'pending_prod' });
+          if (res?.snapshot) setSnapshot(res.snapshot);
+          toast('已记入「发版中心 · 待发生产」');
+        } catch (err) { toast('加入待发生产失败：' + (err?.message || err)); }
+      });
+    } else if (act === 'open-release-center') {
+      activatePanel('releases');
     } else if (act === 'open-url' && t.sourceUrl) {
       callBackend('openExternalURL', { url: t.sourceUrl }).catch(err => toast('打开失败：' + (err?.message || err)));
     } else if (act === 'copy-title') {
