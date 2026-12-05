@@ -95,3 +95,97 @@ func TestMCPServerStdioInitializeAndTools(t *testing.T) {
 		t.Fatalf("expected get_task_screen to prefer live RPC memory screen, got %s", string(sb))
 	}
 }
+
+func TestMCPServerCompleteToolCoverageAndAutomationsCRUD(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	defs := ToolDefinitions()
+	if len(defs) < 60 {
+		t.Fatalf("expected complete MCP toolset (>=60 tools), got %d", len(defs))
+	}
+
+	seen := map[string]bool{}
+	var hasSaveAutoSchema bool
+	for _, d := range defs {
+		if d.Name == "" || d.Description == "" || d.InputSchema == nil {
+			t.Fatalf("invalid tool definition: %+v", d)
+		}
+		if seen[d.Name] {
+			t.Fatalf("duplicate MCP tool name: %s", d.Name)
+		}
+		seen[d.Name] = true
+		if d.Name == "save_automation" {
+			props, _ := d.InputSchema["properties"].(map[string]any)
+			ruleObj, _ := props["rule"].(map[string]any)
+			ruleProps, _ := ruleObj["properties"].(map[string]any)
+			if ruleProps["trigger"] != nil && ruleProps["callbacks"] != nil && ruleProps["prompt"] != nil {
+				hasSaveAutoSchema = true
+			}
+		}
+	}
+	if !hasSaveAutoSchema {
+		t.Fatal("save_automation must expose full nested trigger/callbacks/prompt JSON schema")
+	}
+
+	// Verify EVERY declared tool routes cleanly (never hits "unknown tool") and snapshot bloat is stripped
+	var lastAction string
+	proxySrv := NewServer(dir, st, func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+		lastAction = action
+		return map[string]any{
+			"ok":       true,
+			"action":   action,
+			"snapshot": map[string]any{"tasks": []any{"HUGE_SNAPSHOT_DATA"}},
+		}, nil
+	})
+	for _, d := range defs {
+		res, callErr := proxySrv.callTool(context.Background(), d.Name, json.RawMessage(`{"taskId":"t1","id":"r1","query":"q","title":"T","rule":{"name":"R","prompt":"P","trigger":{"kind":"manual"}},"content":"C","commentId":"c1","paths":["a.go"],"text":"hi","filePath":"a.go","line":1,"comment":"fix","feedback":"fb","taskIds":["t1"],"stationId":"cloud_ai","addTaskIds":["t2"],"subtaskId":"s1","items":[{"taskId":"t1","title":"s"}],"rawText":"r","draft":"d","action":"appInfo","callback":{"kind":"notify"}}`))
+		if callErr != nil && strings.Contains(callErr.Error(), "unknown tool") {
+			t.Fatalf("tool %s is declared in ToolDefinitions but missing handler in callTool!", d.Name)
+		}
+		b, _ := json.Marshal(res)
+		if strings.Contains(string(b), "HUGE_SNAPSHOT_DATA") {
+			t.Fatalf("tool %s leaked bloated embedded snapshot payload: %s", d.Name, string(b))
+		}
+	}
+	if lastAction == "" {
+		t.Fatal("expected proxy calls to hit backend RPC")
+	}
+
+	// Verify offline SQLite full automation CRUD lifecycle (save_automation -> list -> toggle -> delete)
+	offlineSrv := NewServer(dir, st, nil)
+	saveRes, err := offlineSrv.callTool(context.Background(), "save_automation", json.RawMessage(`{"rule":{"name":"每日巡检","enabled":true,"trigger":{"kind":"daily","timeOfDay":"09:30"},"prompt":"巡检当日高优任务","stationId":"cloud_ai"}}`))
+	if err != nil {
+		t.Fatalf("offline save_automation failed: %v", err)
+	}
+	sb, _ := json.Marshal(saveRes)
+	var saved struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}
+	_ = json.Unmarshal(sb, &saved)
+	if saved.ID == "" || saved.Name != "每日巡检" || !saved.Enabled {
+		t.Fatalf("unexpected saved automation: %s", string(sb))
+	}
+
+	togRes, err := offlineSrv.callTool(context.Background(), "toggle_automation", json.RawMessage(`{"id":"`+saved.ID+`","enabled":false}`))
+	if err != nil {
+		t.Fatalf("offline toggle_automation failed: %v", err)
+	}
+	if tb, _ := json.Marshal(togRes); !strings.Contains(string(tb), `"enabled":false`) {
+		t.Fatalf("expected toggled enabled=false, got %s", string(tb))
+	}
+
+	if _, err := offlineSrv.callTool(context.Background(), "delete_automation", json.RawMessage(`{"id":"`+saved.ID+`"}`)); err != nil {
+		t.Fatalf("offline delete_automation failed: %v", err)
+	}
+	afterDel, _ := st.ListAutomations(context.Background())
+	if len(afterDel) != 0 {
+		t.Fatalf("expected 0 automations after delete, got %d", len(afterDel))
+	}
+}

@@ -92,8 +92,30 @@ func ToolDefinitions() []ToolDefinition {
 			InputSchema: objSchema(nil, nil),
 		},
 		{
+			Name:        "global_search",
+			Description: "全局检索星舵内的任务、评论、自动化规则与质量经验。",
+			InputSchema: objSchema(map[string]any{
+				"query": map[string]any{"type": "string", "description": "搜索关键词"},
+				"limit": map[string]any{"type": "integer", "description": "返回最大条数，默认 30"},
+			}, []string{"query"}),
+		},
+		{
+			Name:        "get_dashboard_stats",
+			Description: "获取星舵效能看板统计：日吞吐曲线、来源分布、工位耗时与近期活跃/完成任务摘要。",
+			InputSchema: objSchema(map[string]any{
+				"days": map[string]any{"type": "integer", "description": "统计天数窗口，如 7 / 14 / 30，默认 14"},
+			}, nil),
+		},
+		{
+			Name:        "get_quality_radar",
+			Description: "获取交付质量雷达指标：返工率、复审问题热点、高发仓库与改进趋势。",
+			InputSchema: objSchema(map[string]any{
+				"days": map[string]any{"type": "integer", "description": "统计天数窗口，默认 30"},
+			}, nil),
+		},
+		{
 			Name:        "list_tasks",
-			Description: "列出星舵管理的任务清单，支持按状态（inbox/queued/running/needs_me/paused/review/done/failed/cancelled/archived）、来源（yunxiao/dida365/dingtalk_dida/local）和关键词过滤。",
+			Description: "列出星舵管理的任务清单，支持按状态（inbox/queued/running/needs_me/paused/review/shelved/done/failed/cancelled/archived）、来源（yunxiao/dida365/dingtalk_dida/local）和关键词过滤。",
 			InputSchema: objSchema(map[string]any{
 				"status": map[string]any{"type": "string", "description": "可选任务状态过滤，留空返回全部未归档任务"},
 				"source": map[string]any{"type": "string", "description": "可选来源过滤：yunxiao | dida365 | dingtalk_dida | local"},
@@ -118,24 +140,28 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "create_task",
-			Description: "在星舵收件箱中创建一条新的本地待办任务。",
+			Description: "在星舵收件箱中创建一条新任务（支持纯本地任务或指定同步到滴答清单/云效）。",
 			InputSchema: objSchema(map[string]any{
-				"title":       map[string]any{"type": "string", "description": "任务标题"},
-				"description": map[string]any{"type": "string", "description": "任务详细描述"},
-				"priority":    map[string]any{"type": "integer", "description": "优先级 0-5"},
-				"due":         map[string]any{"type": "string", "description": "截止时间，如 2026-12-05 或 今日 18:00"},
-				"tags":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"repoPath":    map[string]any{"type": "string", "description": "关联工作区/仓库路径"},
+				"title":        map[string]any{"type": "string", "description": "任务标题"},
+				"description":  map[string]any{"type": "string", "description": "任务详细描述"},
+				"priority":     map[string]any{"type": "integer", "description": "优先级 0-5"},
+				"due":          map[string]any{"type": "string", "description": "截止时间，如 2026-12-05 或 今日 18:00"},
+				"tags":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"repoPath":     map[string]any{"type": "string", "description": "关联工作区/仓库路径"},
+				"isCodeTask":   map[string]any{"type": "boolean", "description": "是否为代码开发任务"},
+				"targetSource": map[string]any{"type": "string", "description": "可选创建目标：local（默认）| dida365 | yunxiao"},
+				"projectId":    map[string]any{"type": "string", "description": "可选目标清单/项目 ID"},
 			}, []string{"title"}),
 		},
 		{
 			Name:        "update_task",
-			Description: "更新任务的标题、描述、补充说明、优先级、截止时间、标签或状态（可同步至云效/滴答）。",
+			Description: "更新任务的标题、描述、补充说明、优先级、开始/截止时间、标签或状态（可同步至云效/滴答）。",
 			InputSchema: objSchema(map[string]any{
 				"taskId":      map[string]any{"type": "string"},
 				"title":       map[string]any{"type": "string"},
 				"description": map[string]any{"type": "string"},
 				"extraNotes":  map[string]any{"type": "string"},
+				"startAt":     map[string]any{"type": "string"},
 				"due":         map[string]any{"type": "string"},
 				"priority":    map[string]any{"type": "integer"},
 				"tags":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -152,12 +178,56 @@ func ToolDefinitions() []ToolDefinition {
 			}, []string{"taskId", "content"}),
 		},
 		{
+			Name:        "edit_comment",
+			Description: "原位修改指定任务的一条已有评论并按配置同步远端。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":    map[string]any{"type": "string"},
+				"commentId": map[string]any{"type": "string"},
+				"content":   map[string]any{"type": "string"},
+			}, []string{"taskId", "commentId", "content"}),
+		},
+		{
+			Name:        "delete_comment",
+			Description: "删除指定任务的一条评论并按配置同步远端。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":    map[string]any{"type": "string"},
+				"commentId": map[string]any{"type": "string"},
+			}, []string{"taskId", "commentId"}),
+		},
+		{
+			Name:        "attach_files",
+			Description: "向任务附加本地文件路径或纯文本说明附件，可选立即发送给运行中的智能体。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":     map[string]any{"type": "string", "description": "任务 ID"},
+				"paths":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本地文件路径列表（与 name/content 二选一）"},
+				"deliverNow": map[string]any{"type": "boolean", "description": "附加文件后是否立即推送给运行中智能体，默认 true"},
+				"name":       map[string]any{"type": "string", "description": "纯文本附件文件名（如 spec.md）"},
+				"content":    map[string]any{"type": "string", "description": "纯文本附件正文"},
+			}, []string{"taskId"}),
+		},
+		{
 			Name:        "pin_task",
 			Description: "置顶或取消置顶任务。",
 			InputSchema: objSchema(map[string]any{
 				"taskId": map[string]any{"type": "string"},
 				"pinned": map[string]any{"type": "boolean"},
 			}, []string{"taskId", "pinned"}),
+		},
+		{
+			Name:        "shelve_task",
+			Description: "搁置单个或多个任务（关闭后台会话但完整保留上下文与终端输出，可随时恢复）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":  map[string]any{"type": "string", "description": "单个任务 ID"},
+				"taskIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "批量搁置任务 ID 列表"},
+			}, nil),
+		},
+		{
+			Name:        "unshelve_task",
+			Description: "将已搁置任务恢复回收件箱或待验收状态。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":       map[string]any{"type": "string"},
+				"targetStatus": map[string]any{"type": "string", "description": "可选目标状态：inbox | review（留空按原状态恢复）"},
+			}, []string{"taskId"}),
 		},
 		{
 			Name:        "archive_task",
@@ -187,11 +257,42 @@ func ToolDefinitions() []ToolDefinition {
 			}, []string{"taskId"}),
 		},
 		{
+			Name:        "batch_close_tasks",
+			Description: "批量完结或归档多条待验收/活跃任务，支持逐条自定义完结备注、远端回写与目标状态。",
+			InputSchema: objSchema(map[string]any{
+				"items": map[string]any{
+					"type":        "array",
+					"description": "批量完结条目数组",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"taskId":         map[string]any{"type": "string"},
+							"note":           map[string]any{"type": "string"},
+							"writeback":      map[string]any{"type": "boolean"},
+							"targetStatusId": map[string]any{"type": "string"},
+							"targetStatus":   map[string]any{"type": "string"},
+							"action":         map[string]any{"type": "string", "description": "close（默认）| archive"},
+						},
+						"required": []string{"taskId"},
+					},
+				},
+			}, []string{"items"}),
+		},
+		{
+			Name:        "set_task_dependency",
+			Description: "为任务设置或清除前置依赖任务（留空 dependsOnId 即清除依赖；支持前置完成后自动派发）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":       map[string]any{"type": "string", "description": "下游任务 ID"},
+				"dependsOnId":  map[string]any{"type": "string", "description": "前置依赖任务 ID，留空则清除依赖"},
+				"autoDispatch": map[string]any{"type": "boolean", "description": "前置任务验收通过后是否自动派发下游任务"},
+			}, []string{"taskId"}),
+		},
+		{
 			Name:        "dispatch_tasks",
 			Description: "将一条或多条待办任务派发到星舵智能体工位执行（需要星舵桌面端运行中）。",
 			InputSchema: objSchema(map[string]any{
 				"taskIds":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"stationId":  map[string]any{"type": "string", "description": "工位 ID：orca | claude | codex | agy | t3code | cursor | custom:<id>"},
+				"stationId":  map[string]any{"type": "string", "description": "工位 ID：cloud_ai | orca | claude | codex | agy | t3code | cursor | custom:<id>"},
 				"strategy":   map[string]any{"type": "string", "description": "merge（合并为一个会话）| split（拆分独立会话）"},
 				"repoPath":   map[string]any{"type": "string"},
 				"isCodeTask": map[string]any{"type": "boolean"},
@@ -203,8 +304,19 @@ func ToolDefinitions() []ToolDefinition {
 			}, []string{"taskIds", "stationId"}),
 		},
 		{
+			Name:        "update_task_run_config",
+			Description: "动态调整任务的运行模型、推理强度、审批权限模式或沙箱策略。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":  map[string]any{"type": "string"},
+				"model":   map[string]any{"type": "string"},
+				"effort":  map[string]any{"type": "string", "description": "low | medium | high"},
+				"mode":    map[string]any{"type": "string", "description": "readonly | editable | autonomous_local"},
+				"sandbox": map[string]any{"type": "string"},
+			}, []string{"taskId"}),
+		},
+		{
 			Name:        "send_steer",
-			Description: "向运行中、暂停或待验收任务的智能体会话发送追问/纠偏指令。",
+			Description: "向运行中、暂停、已搁置或待验收任务的智能体会话发送追问/纠偏指令。",
 			InputSchema: objSchema(map[string]any{
 				"taskId": map[string]any{"type": "string"},
 				"text":   map[string]any{"type": "string"},
@@ -231,8 +343,21 @@ func ToolDefinitions() []ToolDefinition {
 			}, []string{"taskId"}),
 		},
 		{
+			Name:        "advise_checkpoint",
+			Description: "利用 AI 分析当前检查点上下文并给出推荐决策建议。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string"},
+				"useAi":  map[string]any{"type": "boolean", "description": "是否调用 AI 分析，默认 true"},
+			}, []string{"taskId"}),
+		},
+		{
 			Name:        "reset_task_to_inbox",
 			Description: "将已暂停、失败、取消或待验收的任务退回「待派发」收件箱。",
+			InputSchema: objSchema(map[string]any{"taskId": map[string]any{"type": "string"}}, []string{"taskId"}),
+		},
+		{
+			Name:        "withdraw_queued",
+			Description: "将排队等待执行中的任务撤回「待派发」收件箱。",
 			InputSchema: objSchema(map[string]any{"taskId": map[string]any{"type": "string"}}, []string{"taskId"}),
 		},
 		{
@@ -248,6 +373,16 @@ func ToolDefinitions() []ToolDefinition {
 				"addTaskIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"note":       map[string]any{"type": "string"},
 			}, []string{"taskId", "addTaskIds"}),
+		},
+		{
+			Name:        "remove_subtask",
+			Description: "从批处理任务中移除指定子项（可选通知智能体回退对应改动）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":        map[string]any{"type": "string"},
+				"subtaskId":     map[string]any{"type": "string"},
+				"note":          map[string]any{"type": "string"},
+				"revertChanges": map[string]any{"type": "boolean"},
+			}, []string{"taskId", "subtaskId"}),
 		},
 		{
 			Name:        "abort_task",
@@ -276,9 +411,90 @@ func ToolDefinitions() []ToolDefinition {
 			}, []string{"taskId", "feedback"}),
 		},
 		{
+			Name:        "refresh_task_git_changes",
+			Description: "纯本地扫描任务关联的 Git 仓库当前分支与改动文件清单（不依赖云效）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":       map[string]any{"type": "string"},
+				"forceRefresh": map[string]any{"type": "boolean", "description": "是否强制重扫，默认 true"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "get_task_file_diff",
+			Description: "获取任务指定改动文件的统一格式行级 Git Diff。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":   map[string]any{"type": "string"},
+				"filePath": map[string]any{"type": "string", "description": "文件相对路径（如 app.go 或 subrepo/app.go）"},
+			}, []string{"taskId", "filePath"}),
+		},
+		{
+			Name:        "send_line_review_feedback",
+			Description: "对指定改动文件的某一行提交行级评审批注并打回智能体修复。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":   map[string]any{"type": "string"},
+				"filePath": map[string]any{"type": "string"},
+				"line":     map[string]any{"type": "integer", "description": "目标行号"},
+				"comment":  map[string]any{"type": "string", "description": "评审修改意见"},
+			}, []string{"taskId", "filePath", "line", "comment"}),
+		},
+		{
+			Name:        "run_cross_review",
+			Description: "触发独立双视角复审，扫描任务本次代码改动的潜在缺陷、安全与回归风险。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string"},
+				"useAi":  map[string]any{"type": "boolean", "description": "是否启用 AI 深度复审，默认 true"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "generate_review_checklist",
+			Description: "对照任务需求与实际代码改动自动生成验收核对清单。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string"},
+				"useAi":  map[string]any{"type": "boolean", "description": "是否启用 AI 分析，默认 true"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "preview_agent_rollback",
+			Description: "预览安全回滚智能体改动将还原/删除/保护的文件清单（只读，不修改磁盘）。",
+			InputSchema: objSchema(map[string]any{"taskId": map[string]any{"type": "string"}}, []string{"taskId"}),
+		},
+		{
+			Name:        "rollback_agent_changes",
+			Description: "执行外科手术式安全回滚：仅还原智能体修改与新增文件，严格保护用户原有未提交修改。",
+			InputSchema: objSchema(map[string]any{"taskId": map[string]any{"type": "string"}}, []string{"taskId"}),
+		},
+		{
+			Name:        "get_task_devops_status",
+			Description: "查询任务可选关联的云效 Codeup MR 与 Flow 流水线运行状态（未配置云效时安全跳过）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":       map[string]any{"type": "string"},
+				"forceRefresh": map[string]any{"type": "boolean"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "scan_worktree_cleanup",
+			Description: "扫描可安全清理的过期 Git worktree 候选目录。",
+			InputSchema: objSchema(map[string]any{
+				"olderThanDays": map[string]any{"type": "integer", "description": "仅列出超过指定天数未更新的候选，默认 7"},
+			}, nil),
+		},
+		{
+			Name:        "clean_worktree_candidates",
+			Description: "清理指定任务 ID 对应的过期 Git worktree 目录。",
+			InputSchema: objSchema(map[string]any{
+				"taskIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			}, []string{"taskIds"}),
+		},
+		{
 			Name:        "sync_sources",
-			Description: "立即触发云效、滴答清单与钉钉来源同步。",
+			Description: "立即触发已配置的云效、滴答清单与钉钉来源同步。",
 			InputSchema: objSchema(nil, nil),
+		},
+		{
+			Name:        "dismiss_source_updates",
+			Description: "批量忽略多条任务的来源动态变更提醒（可在已忽略列表随时恢复）。",
+			InputSchema: objSchema(map[string]any{
+				"taskIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			}, []string{"taskIds"}),
 		},
 		{
 			Name:        "recommend_task_batches",
@@ -286,6 +502,67 @@ func ToolDefinitions() []ToolDefinition {
 			InputSchema: objSchema(map[string]any{
 				"refresh": map[string]any{"type": "boolean", "description": "是否强制重新分析"},
 			}, nil),
+		},
+		{
+			Name:        "analyze_task_preflight",
+			Description: "派发前 AI 预检：评估任务复杂度、推荐工位/仓库、匹配历史经验与潜在冲突。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":   map[string]any{"type": "string"},
+				"repoPath": map[string]any{"type": "string", "description": "可选目标仓库路径"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "find_similar_tasks",
+			Description: "检索与指定任务高度相似的历史任务及其解决经验。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string"},
+				"limit":  map[string]any{"type": "integer", "description": "最多返回条数，默认 5"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "detect_workspace_conflicts",
+			Description: "检测指定任务派发到目标仓库/分支时是否与正在运行的任务存在并发写入冲突。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":     map[string]any{"type": "string"},
+				"repoPath":   map[string]any{"type": "string"},
+				"branchName": map[string]any{"type": "string"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "split_task_proposal",
+			Description: "利用 AI 将大型复杂任务拆分为可执行、带依赖关系的子任务建议方案。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string"},
+				"useAi":  map[string]any{"type": "boolean", "description": "默认 true"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "apply_task_split",
+			Description: "应用任务拆解方案，在星舵中批量创建子任务并自动建立前置依赖链。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string", "description": "父任务 ID"},
+				"items": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"title":          map[string]any{"type": "string"},
+							"description":    map[string]any{"type": "string"},
+							"acceptance":     map[string]any{"type": "string"},
+							"dependsOnIndex": map[string]any{"type": "integer", "description": "-1 表示独立；>=0 表示依赖 items 中对应下标子任务"},
+						},
+						"required": []string{"title"},
+					},
+				},
+			}, []string{"taskId", "items"}),
+		},
+		{
+			Name:        "parse_quick_capture",
+			Description: "将一段自然语言速记文本智能解析为结构化任务标题、描述、优先级、截止时间与标签。",
+			InputSchema: objSchema(map[string]any{
+				"rawText":  map[string]any{"type": "string"},
+				"hasImage": map[string]any{"type": "boolean"},
+			}, []string{"rawText"}),
 		},
 		{
 			Name:        "generate_close_comment",
@@ -298,16 +575,88 @@ func ToolDefinitions() []ToolDefinition {
 			}, []string{"taskId"}),
 		},
 		{
+			Name:        "list_quality_lessons",
+			Description: "列出星舵质量经验库中的所有防复发规则。",
+			InputSchema: objSchema(nil, nil),
+		},
+		{
+			Name:        "save_quality_lesson",
+			Description: "新增或更新一条质量经验库防复发规则（会在后续派发预检与提示词中自动生效）。",
+			InputSchema: objSchema(map[string]any{
+				"id":      map[string]any{"type": "string", "description": "可选，留空新建，填写则更新"},
+				"title":   map[string]any{"type": "string", "description": "规则标题"},
+				"rule":    map[string]any{"type": "string", "description": "具体避坑要求与检查规范"},
+				"project": map[string]any{"type": "string", "description": "可选适用项目名"},
+				"repo":    map[string]any{"type": "string", "description": "可选适用仓库名"},
+			}, []string{"title", "rule"}),
+		},
+		{
+			Name:        "delete_quality_lesson",
+			Description: "删除一条质量经验库规则。",
+			InputSchema: objSchema(map[string]any{
+				"id": map[string]any{"type": "string"},
+			}, []string{"id"}),
+		},
+		{
+			Name:        "analyze_rework_lessons",
+			Description: "让 AI 自动复盘近期打回返工历史，提炼出新的质量经验规则候选。",
+			InputSchema: objSchema(map[string]any{
+				"useAi": map[string]any{"type": "boolean", "description": "默认 true"},
+			}, nil),
+		},
+		{
+			Name:        "polish_dingtalk_reply",
+			Description: "使用 AI 按指定风格润色对外回复或钉钉消息草稿。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":       map[string]any{"type": "string"},
+				"draft":        map[string]any{"type": "string", "description": "原始回复草稿"},
+				"style":        map[string]any{"type": "string", "description": "professional | tech_report | sync_progress | schedule | one_liner | custom"},
+				"customPrompt": map[string]any{"type": "string"},
+				"target":       map[string]any{"type": "string", "description": "可选回复对象称呼"},
+			}, []string{"taskId", "draft"}),
+		},
+		{
+			Name:        "send_dingtalk_reply",
+			Description: "发送钉钉群聊或单聊回复（已接入 dws 时直接发出，否则自动复制并唤起钉钉）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":     map[string]any{"type": "string"},
+				"targetMode": map[string]any{"type": "string", "description": "group（群聊）| dm（单聊）"},
+				"target":     map[string]any{"type": "string", "description": "群名或联系人名称"},
+				"targetId":   map[string]any{"type": "string", "description": "可选 openConversationId 或 openDingTalkId"},
+				"content":    map[string]any{"type": "string", "description": "回复正文"},
+			}, []string{"taskId", "content"}),
+		},
+		{
 			Name:        "list_automations",
 			Description: "列出星舵所有自动化规则及其调度状态与最近执行记录摘要。",
 			InputSchema: objSchema(nil, nil),
 		},
 		{
+			Name:        "list_automation_templates",
+			Description: "列出星舵内置的全部自动化规则模板（可直接参考结构或修改后调用 save_automation 创建）。",
+			InputSchema: objSchema(nil, nil),
+		},
+		{
 			Name:        "save_automation",
-			Description: "新增或更新一条星舵自动化规则（支持 cron/interval/daily/weekly/manual/event 触发器、智能体/模型/提示词与回调配置）。",
+			Description: "创建或更新一条星舵自动化规则（id 留空即新建；支持 cron/interval/daily/weekly/manual/event 触发器、智能体/模型/提示词与 Webhook/钉钉/通知/续建任务回调）。",
 			InputSchema: objSchema(map[string]any{
-				"rule": map[string]any{"type": "object", "description": "AutomationRule JSON 对象"},
+				"rule": automationRuleSchema(),
 			}, []string{"rule"}),
+		},
+		{
+			Name:        "toggle_automation",
+			Description: "启用或停用一条自动化规则。",
+			InputSchema: objSchema(map[string]any{
+				"id":      map[string]any{"type": "string", "description": "自动化规则 ID"},
+				"enabled": map[string]any{"type": "boolean", "description": "true 启用 / false 停用"},
+			}, []string{"id", "enabled"}),
+		},
+		{
+			Name:        "delete_automation",
+			Description: "删除一条自动化规则及其历史执行记录。",
+			InputSchema: objSchema(map[string]any{
+				"id": map[string]any{"type": "string", "description": "自动化规则 ID"},
+			}, []string{"id"}),
 		},
 		{
 			Name:        "run_automation",
@@ -321,17 +670,87 @@ func ToolDefinitions() []ToolDefinition {
 			Description: "查看自动化规则的执行历史记录、任务关联与回调送达状态。",
 			InputSchema: objSchema(map[string]any{
 				"automationId": map[string]any{"type": "string", "description": "可选规则 ID，留空返回全部最近记录"},
-				"limit":        map[string]any{"type": "integer"},
+				"limit":        map[string]any{"type": "integer", "description": "最大返回条数，默认 30"},
 			}, nil),
+		},
+		{
+			Name:        "test_automation_callback",
+			Description: "测试一条自动化回调配置（Webhook / 钉钉 / 系统通知）是否可达并验证签名格式。",
+			InputSchema: objSchema(map[string]any{
+				"callback": automationCallbackSchema(),
+			}, []string{"callback"}),
 		},
 		{
 			Name:        "call_action",
 			Description: "高级通用入口：按动作名与 JSON 参数直接调用星舵底层任意 RPC 操作（支持全部操作）。",
 			InputSchema: objSchema(map[string]any{
-				"action":  map[string]any{"type": "string", "description": "星舵 RPC 动作名，如 snapshot、appendSubtasks、syncDesktopSession 等"},
+				"action":  map[string]any{"type": "string", "description": "星舵 RPC 动作名，如 snapshot、listLocalSkills、appInfo 等"},
 				"payload": map[string]any{"type": "object", "description": "传递给该动作的 JSON 参数对象"},
 			}, []string{"action"}),
 		},
+	}
+}
+
+func automationCallbackSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "自动化执行完成后的回调配置",
+		"properties": map[string]any{
+			"id":             map[string]any{"type": "string", "description": "可选回调 ID"},
+			"kind":           map[string]any{"type": "string", "enum": []string{"webhook", "dingtalk", "notify", "create_task"}, "description": "回调类型：webhook | dingtalk | notify | create_task"},
+			"enabled":        map[string]any{"type": "boolean", "description": "是否启用，默认 true"},
+			"onStatus":       map[string]any{"type": "string", "enum": []string{"all", "completed", "failed"}, "description": "触发条件：all | completed | failed"},
+			"url":            map[string]any{"type": "string", "description": "Webhook URL（kind=webhook 时必填）"},
+			"headers":        map[string]any{"type": "object", "description": "可选 Webhook 自定义请求头"},
+			"secret":         map[string]any{"type": "string", "description": "可选 Webhook HMAC 签名密钥"},
+			"dingTalkTarget": map[string]any{"type": "string", "description": "钉钉群名/联系人或 openConversationId（kind=dingtalk 时填写）"},
+			"dingTalkMode":   map[string]any{"type": "string", "enum": []string{"group", "dm"}, "description": "钉钉投递模式：group | dm"},
+			"followUpTitle":  map[string]any{"type": "string", "description": "续建任务标题（kind=create_task 时填写）"},
+			"followUpPrompt": map[string]any{"type": "string", "description": "续建任务说明（kind=create_task 时填写）"},
+		},
+		"required": []string{"kind"},
+	}
+}
+
+func automationRuleSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "AutomationRule 完整配置对象（id 留空即新建）",
+		"properties": map[string]any{
+			"id":          map[string]any{"type": "string", "description": "规则 ID，新建时留空，更新时传入已有 ID"},
+			"name":        map[string]any{"type": "string", "description": "自动化规则名称（必填）"},
+			"description": map[string]any{"type": "string", "description": "可选规则用途说明"},
+			"enabled":     map[string]any{"type": "boolean", "description": "是否立即启用调度（默认 true）"},
+			"trigger": map[string]any{
+				"type":        "object",
+				"description": "触发器配置",
+				"properties": map[string]any{
+					"kind":            map[string]any{"type": "string", "enum": []string{"cron", "interval", "daily", "weekly", "manual", "event"}, "description": "触发类型：cron | interval | daily | weekly | manual | event"},
+					"cronExpr":        map[string]any{"type": "string", "description": "标准 5 段 Cron 表达式（kind=cron 时必填，如 0 9 * * 1-5）"},
+					"intervalMinutes": map[string]any{"type": "integer", "description": "间隔分钟数（kind=interval 时必填，如 60）"},
+					"timeOfDay":       map[string]any{"type": "string", "description": "本地执行时刻 HH:MM（kind=daily/weekly 时填写，如 09:30）"},
+					"weekdays":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "每周执行星期（0=周日..6=周六，kind=weekly 时填写）"},
+					"eventKind":       map[string]any{"type": "string", "enum": []string{"task_completed", "task_failed"}, "description": "事件类型（kind=event 时填写）：task_completed | task_failed"},
+				},
+				"required": []string{"kind"},
+			},
+			"prompt":         map[string]any{"type": "string", "description": "执行提示词正文（必填，支持说明执行目标与产出格式）"},
+			"stationId":      map[string]any{"type": "string", "description": "执行工位 ID：cloud_ai | orca | claude | codex | agy | t3code | cursor | custom:<id>"},
+			"subAgent":       map[string]any{"type": "string", "description": "可选子智能体名称"},
+			"model":          map[string]any{"type": "string", "description": "可选运行模型名称"},
+			"effort":         map[string]any{"type": "string", "description": "可选推理强度：low | medium | high"},
+			"repoPath":       map[string]any{"type": "string", "description": "可选关联代码仓库或工作区目录路径"},
+			"isCodeTask":     map[string]any{"type": "boolean", "description": "是否为代码类任务（决定是否启用 Git 基线与验收工作台）"},
+			"permissionMode": map[string]any{"type": "string", "enum": []string{"readonly", "editable", "autonomous_local"}, "description": "权限模式：readonly | editable | autonomous_local"},
+			"sandbox":        map[string]any{"type": "string", "description": "可选沙箱策略"},
+			"autoAccept":     map[string]any{"type": "boolean", "description": "执行完毕后是否自动验收完结"},
+			"callbacks": map[string]any{
+				"type":        "array",
+				"description": "可选执行后回调动作列表（Webhook / 钉钉 / 系统通知 / 续建任务）",
+				"items":       automationCallbackSchema(),
+			},
+		},
+		"required": []string{"name", "trigger", "prompt"},
 	}
 }
 
@@ -519,6 +938,8 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) any {
 					{"uri": "starhelm://inbox", "name": "StarHelm Pending Inbox Tasks", "mimeType": "application/json"},
 					{"uri": "starhelm://checkpoints", "name": "StarHelm Active Checkpoints", "mimeType": "application/json"},
 					{"uri": "starhelm://automations", "name": "StarHelm Automation Rules", "mimeType": "application/json"},
+					{"uri": "starhelm://quality-lessons", "name": "StarHelm Quality Lessons", "mimeType": "application/json"},
+					{"uri": "starhelm://dashboard", "name": "StarHelm Dashboard Stats", "mimeType": "application/json"},
 				},
 			},
 		}
@@ -609,11 +1030,45 @@ func (s *Server) callRunningGUI(ctx context.Context, action string, raw json.Raw
 	return rpcResp.Result, true, nil
 }
 
+func compactMCPResult(action string, res any) any {
+	if action == "snapshot" {
+		return res
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		return res
+	}
+	// Strip bloated embedded UI snapshots so MCP responses stay concise and token-friendly.
+	if _, hasSnap := m["snapshot"]; hasSnap {
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			if k == "snapshot" {
+				continue
+			}
+			out[k] = v
+		}
+		if len(out) == 0 {
+			out["ok"] = true
+		}
+		return out
+	}
+	// If the underlying UI RPC returned a raw full Snapshot object directly, summarize cleanly.
+	if tasksRaw, hasTasks := m["tasks"].([]any); hasTasks {
+		if _, hasSettings := m["settings"]; hasSettings {
+			return map[string]any{"ok": true, "action": action, "taskCount": len(tasksRaw)}
+		}
+	}
+	return res
+}
+
 func (s *Server) proxyAction(ctx context.Context, action string, raw json.RawMessage) (any, error) {
 	if s.rpcCall != nil {
 		res, connected, err := s.rpcCall(ctx, action, raw)
 		if connected {
-			return res, err
+			if err != nil {
+				return nil, err
+			}
+			return compactMCPResult(action, res), nil
 		}
 	}
 	return nil, fmt.Errorf("此操作（%s）需要星舵桌面端（StarHelm.exe）处于运行状态", action)
@@ -644,6 +1099,10 @@ func (s *Server) readResource(ctx context.Context, uri string) (any, error) {
 		return out, nil
 	case "starhelm://automations":
 		return s.callTool(ctx, "list_automations", json.RawMessage(`{}`))
+	case "starhelm://quality-lessons":
+		return s.callTool(ctx, "list_quality_lessons", json.RawMessage(`{}`))
+	case "starhelm://dashboard":
+		return s.callTool(ctx, "get_dashboard_stats", json.RawMessage(`{"days":14}`))
 	default:
 		return nil, fmt.Errorf("unknown resource URI: %s", uri)
 	}
@@ -911,63 +1370,228 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			return nil, err
 		}
 		return s.proxyAction(ctx, "editTask", mergedBytes)
+	case "global_search":
+		return s.proxyAction(ctx, "globalSearch", args)
+	case "get_dashboard_stats":
+		return s.proxyAction(ctx, "dashboardStats", args)
+	case "get_quality_radar":
+		return s.proxyAction(ctx, "getQualityRadar", args)
 	case "add_comment":
 		return s.proxyAction(ctx, "addTaskComment", args)
+	case "edit_comment":
+		return s.proxyAction(ctx, "editTaskComment", args)
+	case "delete_comment":
+		return s.proxyAction(ctx, "deleteTaskComment", args)
+	case "attach_files":
+		var p struct {
+			TaskID     string   `json:"taskId"`
+			Paths      []string `json:"paths"`
+			DeliverNow *bool    `json:"deliverNow"`
+			Name       string   `json:"name"`
+			Content    string   `json:"content"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("taskId 不能为空")
+		}
+		if len(p.Paths) > 0 {
+			return s.proxyAction(ctx, "attachFilePaths", args)
+		}
+		if strings.TrimSpace(p.Content) != "" {
+			return s.proxyAction(ctx, "attachText", args)
+		}
+		return nil, errors.New("请提供 paths 或 content")
 	case "pin_task":
 		return s.proxyAction(ctx, "togglePinTask", args)
+	case "shelve_task":
+		var p struct {
+			TaskID  string   `json:"taskId"`
+			TaskIDs []string `json:"taskIds"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		if len(p.TaskIDs) > 0 {
+			return s.proxyAction(ctx, "shelveTasks", args)
+		}
+		if strings.TrimSpace(p.TaskID) != "" {
+			return s.proxyAction(ctx, "shelveTask", args)
+		}
+		return nil, errors.New("taskId 或 taskIds 不能为空")
+	case "unshelve_task":
+		return s.proxyAction(ctx, "unshelveTask", args)
 	case "archive_task":
 		return s.proxyAction(ctx, "archiveTask", args)
 	case "restore_task":
 		return s.proxyAction(ctx, "unarchiveTask", args)
 	case "close_task":
 		return s.proxyAction(ctx, "closeTask", args)
+	case "batch_close_tasks":
+		return s.proxyAction(ctx, "batchCloseTasks", args)
+	case "set_task_dependency":
+		return s.proxyAction(ctx, "setTaskDependency", args)
 	case "dispatch_tasks":
 		return s.proxyAction(ctx, "dispatch", args)
+	case "update_task_run_config":
+		return s.proxyAction(ctx, "updateTaskRunConfig", args)
 	case "send_steer":
 		return s.proxyAction(ctx, "sendSteer", args)
 	case "send_terminal_input":
 		return s.proxyAction(ctx, "sendTerminalInput", args)
 	case "reply_checkpoint":
 		return s.proxyAction(ctx, "replyCheckpoint", args)
+	case "advise_checkpoint":
+		return s.proxyAction(ctx, "adviseCheckpoint", args)
 	case "reset_task_to_inbox":
 		return s.proxyAction(ctx, "resetTaskToInbox", args)
+	case "withdraw_queued":
+		return s.proxyAction(ctx, "withdrawQueued", args)
 	case "sync_desktop_session":
 		return s.proxyAction(ctx, "syncDesktopSession", args)
 	case "append_subtasks":
 		return s.proxyAction(ctx, "appendSubtasks", args)
+	case "remove_subtask":
+		return s.proxyAction(ctx, "removeSubtask", args)
 	case "abort_task":
 		return s.proxyAction(ctx, "abortTask", args)
 	case "review_accept":
 		return s.proxyAction(ctx, "reviewAccept", args)
 	case "review_rework":
 		return s.proxyAction(ctx, "reviewRework", args)
+	case "refresh_task_git_changes":
+		return s.proxyAction(ctx, "refreshTaskGitChanges", args)
+	case "get_task_file_diff":
+		return s.proxyAction(ctx, "getTaskFileDiff", args)
+	case "send_line_review_feedback":
+		return s.proxyAction(ctx, "sendLineReviewFeedback", args)
+	case "run_cross_review":
+		return s.proxyAction(ctx, "runCrossReview", args)
+	case "generate_review_checklist":
+		return s.proxyAction(ctx, "generateReviewChecklist", args)
+	case "preview_agent_rollback":
+		return s.proxyAction(ctx, "previewAgentRollback", args)
+	case "rollback_agent_changes":
+		return s.proxyAction(ctx, "rollbackAgentChanges", args)
+	case "get_task_devops_status":
+		return s.proxyAction(ctx, "getTaskDevOpsStatus", args)
+	case "scan_worktree_cleanup":
+		return s.proxyAction(ctx, "scanWorktreeCleanup", args)
+	case "clean_worktree_candidates":
+		return s.proxyAction(ctx, "cleanWorktreeCandidates", args)
 	case "sync_sources":
 		return s.proxyAction(ctx, "syncSources", json.RawMessage(`{}`))
+	case "dismiss_source_updates":
+		return s.proxyAction(ctx, "dismissSourceUpdates", args)
 	case "recommend_task_batches":
 		return s.proxyAction(ctx, "recommendTaskBatches", args)
+	case "analyze_task_preflight":
+		return s.proxyAction(ctx, "analyzeTaskPreflight", args)
+	case "find_similar_tasks":
+		return s.proxyAction(ctx, "findSimilarTasks", args)
+	case "detect_workspace_conflicts":
+		return s.proxyAction(ctx, "detectWorkspaceConflicts", args)
+	case "split_task_proposal":
+		return s.proxyAction(ctx, "splitTaskProposal", args)
+	case "apply_task_split":
+		return s.proxyAction(ctx, "applyTaskSplit", args)
+	case "parse_quick_capture":
+		return s.proxyAction(ctx, "parseQuickCapture", args)
 	case "generate_close_comment":
 		return s.proxyAction(ctx, "generateCloseComment", args)
+	case "list_quality_lessons":
+		return s.proxyAction(ctx, "listQualityLessons", json.RawMessage(`{}`))
+	case "save_quality_lesson":
+		return s.proxyAction(ctx, "saveQualityLesson", args)
+	case "delete_quality_lesson":
+		return s.proxyAction(ctx, "deleteQualityLesson", args)
+	case "analyze_rework_lessons":
+		return s.proxyAction(ctx, "analyzeReworkLessons", args)
+	case "polish_dingtalk_reply":
+		return s.proxyAction(ctx, "polishDingTalkReply", args)
+	case "send_dingtalk_reply":
+		return s.proxyAction(ctx, "sendDingTalkReply", args)
 	case "list_automations":
 		if res, ok, err := s.rpcCall(ctx, "listAutomations", json.RawMessage(`{}`)); ok {
-			return res, err
+			return compactMCPResult("listAutomations", res), err
 		}
 		if s.store != nil {
 			return s.store.ListAutomations(ctx)
 		}
 		return nil, errors.New("store unavailable")
+	case "list_automation_templates":
+		return s.proxyAction(ctx, "listAutomationTemplates", json.RawMessage(`{}`))
 	case "save_automation":
-		var p struct {
+		var wrap struct {
 			Rule json.RawMessage `json:"rule"`
 		}
-		if err := json.Unmarshal(args, &p); err != nil || len(bytes.TrimSpace(p.Rule)) == 0 {
-			return nil, errors.New("rule 不能为空")
+		ruleRaw := args
+		if json.Unmarshal(args, &wrap) == nil && len(bytes.TrimSpace(wrap.Rule)) > 0 {
+			ruleRaw = wrap.Rule
 		}
-		return s.proxyAction(ctx, "saveAutomation", p.Rule)
+		var rule domain.AutomationRule
+		if err := json.Unmarshal(ruleRaw, &rule); err != nil || strings.TrimSpace(rule.Name) == "" {
+			return nil, errors.New("rule.name 不能为空，请传入有效的 AutomationRule JSON 对象")
+		}
+		if res, ok, err := s.rpcCall(ctx, "saveAutomation", ruleRaw); ok {
+			return compactMCPResult("saveAutomation", res), err
+		}
+		if s.store == nil {
+			return nil, errors.New("store unavailable")
+		}
+		if strings.TrimSpace(rule.ID) == "" {
+			rule.ID = "auto_" + uuid.NewString()[:8]
+		}
+		if err := s.store.SaveAutomation(ctx, rule); err != nil {
+			return nil, err
+		}
+		return rule, nil
+	case "toggle_automation":
+		var p struct {
+			ID      string `json:"id"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("id 不能为空")
+		}
+		if res, ok, err := s.rpcCall(ctx, "toggleAutomation", args); ok {
+			return compactMCPResult("toggleAutomation", res), err
+		}
+		if s.store == nil {
+			return nil, errors.New("store unavailable")
+		}
+		existing, err := s.store.GetAutomation(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		if existing == nil {
+			return nil, errors.New("自动化规则不存在")
+		}
+		existing.Enabled = p.Enabled
+		if err := s.store.SaveAutomation(ctx, *existing); err != nil {
+			return nil, err
+		}
+		return existing, nil
+	case "delete_automation":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("id 不能为空")
+		}
+		if res, ok, err := s.rpcCall(ctx, "deleteAutomation", args); ok {
+			return compactMCPResult("deleteAutomation", res), err
+		}
+		if s.store == nil {
+			return nil, errors.New("store unavailable")
+		}
+		if err := s.store.DeleteAutomation(ctx, p.ID); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
 	case "run_automation":
 		return s.proxyAction(ctx, "runAutomationNow", args)
 	case "list_automation_runs":
 		if res, ok, err := s.rpcCall(ctx, "listAutomationRuns", args); ok {
-			return res, err
+			return compactMCPResult("listAutomationRuns", res), err
 		}
 		if s.store != nil {
 			var p struct {
@@ -978,6 +1602,15 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			return s.store.ListAutomationRuns(ctx, p.AutomationID, p.Limit)
 		}
 		return nil, errors.New("store unavailable")
+	case "test_automation_callback":
+		var wrap struct {
+			Callback json.RawMessage `json:"callback"`
+		}
+		cbRaw := args
+		if json.Unmarshal(args, &wrap) == nil && len(bytes.TrimSpace(wrap.Callback)) > 0 {
+			cbRaw = wrap.Callback
+		}
+		return s.proxyAction(ctx, "testAutomationCallback", cbRaw)
 	case "call_action":
 		var p struct {
 			Action  string          `json:"action"`
