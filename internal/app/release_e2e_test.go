@@ -312,9 +312,11 @@ func TestReleaseCenterStressAndVisualAudit(t *testing.T) {
 		_ = st.SaveTask(ctx, domain.Task{
 			ID:          fmt.Sprintf("pend_%d", i),
 			ExternalID:  fmt.Sprintf("ext_pend_%d", i),
-			Source:      domain.SourceLocal,
-			SourceLabel: "本地任务",
+			Source:      domain.SourceYunxiao,
+			SourceLabel: "云效 · WTFP-1485",
+			SourceURL:   "https://devops.aliyun.com/projex/project/demo/workitem/1485",
 			Title:       fmt.Sprintf("[%s] 需求交付项 #%02d", repos[ri], i+1),
+			Description: fmt.Sprintf("原始需求背景：为 %s 补充批量操作能力并同步调整配置 %s。", repos[ri], cfgLine),
 			Status:      domain.StatusDone,
 			IsCodeTask:  true,
 			RepoPath:    repoDirs[ri],
@@ -334,9 +336,18 @@ func TestReleaseCenterStressAndVisualAudit(t *testing.T) {
 					MRURL:  mrURL,
 					Files:  []string{fileName},
 				}},
-				Files:        []string{fileName},
-				Configs:      []string{cfgLine},
-				Migrations:   []string{fmt.Sprintf("migrations/00%d_idx.sql", (i%4)+1)},
+				Files:      []string{fileName},
+				Configs:    []string{cfgLine},
+				Migrations: []string{fmt.Sprintf("migrations/00%d_idx.sql", (i%4)+1)},
+				CustomChanges: func() []domain.ReleaseCustomChange {
+					if i%5 == 0 {
+						return []domain.ReleaseCustomChange{
+							{Category: "Kafka", Detail: "新增 Topic oona.material.events（6 分区）"},
+							{Category: "Elasticsearch", Detail: "索引 oona_materials_v2 新增 batch_tag 字段"},
+						}
+					}
+					return nil
+				}(),
 				VerifyPoints: []string{"核心下单与回调冒烟验证"},
 				StagedAt:     &ts,
 				UpdatedAt:    ts,
@@ -374,9 +385,11 @@ func TestReleaseCenterStressAndVisualAudit(t *testing.T) {
 	_ = st.SaveTask(ctx, domain.Task{
 		ID: "t_verify_rev", ExternalID: "ext_verify_rev", Source: domain.SourceLocal, SourceLabel: "发版任务",
 		Title: "发版前核对：v1.8.0（2项）", Status: domain.StatusReview, IsCodeTask: true, RepoPath: repoDirs[0],
-		Summary: "已完成只读发版核对，无冲突。",
-		Release: &domain.ReleaseRecord{DeployMode: "verify", SourceTaskIDs: []string{"pend_0", "pend_1"}, Batch: "v1.8.0", UpdatedAt: now},
-		CreatedAt: now, UpdatedAt: now,
+		StationID: domain.StationOrca, StationName: "Orca",
+		LiveScreen: "> 检查发版清单\n核对通过，无冲突。\n",
+		Summary:    "已完成只读发版核对，无冲突。",
+		Release:    &domain.ReleaseRecord{DeployMode: "verify", SourceTaskIDs: []string{"pend_0", "pend_1"}, Batch: "v1.8.0", UpdatedAt: now},
+		CreatedAt:  now, UpdatedAt: now,
 	})
 	_ = st.SaveTask(ctx, domain.Task{
 		ID: "t_deploy_rev", ExternalID: "ext_deploy_rev", Source: domain.SourceLocal, SourceLabel: "发版任务",

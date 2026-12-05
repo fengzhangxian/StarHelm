@@ -1546,30 +1546,41 @@ type ReleaseRepoEntry struct {
 	DriftWarning  string   `json:"driftWarning,omitempty"`
 }
 
+// ReleaseCustomChange represents any flexible non-code release change (Kafka, Elasticsearch, Redis, K8s, Cron, etc.).
+type ReleaseCustomChange struct {
+	Category string `json:"category"`
+	Detail   string `json:"detail"`
+}
+
 // ReleaseRecord stores a task's structured production release manifest and lifecycle state.
 // It is orthogonal to Task.Status so AI sessions can be cleanly closed after test verification
 // while retaining full production release tracking (two-stage, direct-to-prod, or manual).
 type ReleaseRecord struct {
-	Stage         ReleaseStage       `json:"stage,omitempty"` // "" | pending_prod | released_prod
-	Blocked       bool               `json:"blocked,omitempty"`
-	BlockedReason string             `json:"blockedReason,omitempty"`
-	Batch         string             `json:"batch,omitempty"`
-	DirectProd    bool               `json:"directProd,omitempty"`
-	ManualEntry   bool               `json:"manualEntry,omitempty"`
-	DeployMode    string             `json:"deployMode,omitempty"` // "" | verify | deploy (set on dispatched release/verify tasks)
-	Repos         []ReleaseRepoEntry `json:"repos,omitempty"`
-	Files         []string           `json:"files,omitempty"`
-	Configs       []string           `json:"configs,omitempty"`
-	Migrations    []string           `json:"migrations,omitempty"`
-	Dependencies  []string           `json:"dependencies,omitempty"`
-	VerifyPoints  []string           `json:"verifyPoints,omitempty"`
-	Notes         string             `json:"notes,omitempty"`
-	UserEdited    bool               `json:"userEdited,omitempty"`
-	SourceTaskIDs []string           `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy task: linked pending_prod task IDs
-	StagedAt      *time.Time         `json:"stagedAt,omitempty"`
-	ReleasedAt    *time.Time         `json:"releasedAt,omitempty"`
-	ReleaseTag    string             `json:"releaseTag,omitempty"`
-	UpdatedAt     time.Time          `json:"updatedAt,omitempty"`
+	Stage         ReleaseStage          `json:"stage,omitempty"` // "" | pending_prod | released_prod
+	Blocked       bool                  `json:"blocked,omitempty"`
+	BlockedReason string                `json:"blockedReason,omitempty"`
+	Batch         string                `json:"batch,omitempty"`
+	DirectProd    bool                  `json:"directProd,omitempty"`
+	ManualEntry   bool                  `json:"manualEntry,omitempty"`
+	DeployMode    string                `json:"deployMode,omitempty"` // "" | verify | deploy (set on dispatched release/verify tasks)
+	Repos         []ReleaseRepoEntry    `json:"repos,omitempty"`
+	Files         []string              `json:"files,omitempty"`
+	Configs       []string              `json:"configs,omitempty"`
+	Migrations    []string              `json:"migrations,omitempty"`
+	CustomChanges []ReleaseCustomChange `json:"customChanges,omitempty"`
+	Dependencies  []string              `json:"dependencies,omitempty"`
+	VerifyPoints  []string              `json:"verifyPoints,omitempty"`
+	Notes           string                `json:"notes,omitempty"`
+	UserEdited      bool                  `json:"userEdited,omitempty"`
+	VerifiedByUser  bool                  `json:"verifiedByUser,omitempty"`
+	Refining        bool                  `json:"refining,omitempty"`
+	ExtractSource   string                `json:"extractSource,omitempty"` // ai:<engine> | rules | manual
+	ExtractWarnings []string              `json:"extractWarnings,omitempty"`
+	SourceTaskIDs   []string              `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy task: linked pending_prod task IDs
+	StagedAt        *time.Time            `json:"stagedAt,omitempty"`
+	ReleasedAt      *time.Time            `json:"releasedAt,omitempty"`
+	ReleaseTag      string                `json:"releaseTag,omitempty"`
+	UpdatedAt       time.Time             `json:"updatedAt,omitempty"`
 }
 
 // ReleaseOverlapHint warns when another pending/newer task modified overlapping files or configs.
@@ -1584,20 +1595,37 @@ type ReleaseOverlapHint struct {
 	NewerThanSelf  bool     `json:"newerThanSelf,omitempty"`
 }
 
-// ReleaseItemView enriches a task's ReleaseRecord with live Git freshness and cross-task overlap diagnostics.
+// ReleaseOriginRef identifies an original TODO / external ticket that this release item fulfills.
+type ReleaseOriginRef struct {
+	TaskID      string `json:"taskId,omitempty"`
+	Title       string `json:"title"`
+	Source      string `json:"source,omitempty"`
+	SourceLabel string `json:"sourceLabel,omitempty"`
+	ExternalID  string `json:"externalId,omitempty"`
+	SourceURL   string `json:"sourceUrl,omitempty"`
+	Requester   string `json:"requester,omitempty"`
+	Done        bool   `json:"done,omitempty"`
+}
+
+// ReleaseItemView enriches a task's ReleaseRecord with live Git freshness, original TODO provenance, and overlap diagnostics.
 type ReleaseItemView struct {
-	TaskID       string               `json:"taskId"`
-	Title        string               `json:"title"`
-	TaskStatus   TaskStatus           `json:"taskStatus"`
-	Source       SourceKind           `json:"source"`
-	SourceLabel  string               `json:"sourceLabel,omitempty"`
-	SourceURL    string               `json:"sourceUrl,omitempty"`
-	Subtasks     []BatchSubtask       `json:"subtasks,omitempty"`
-	Release      ReleaseRecord        `json:"release"`
-	Overlaps     []ReleaseOverlapHint `json:"overlaps,omitempty"`
-	StaleCommits int                  `json:"staleCommits,omitempty"`
-	HasWorktree  bool                 `json:"hasWorktree,omitempty"`
-	Summary      string               `json:"summary,omitempty"`
+	TaskID          string               `json:"taskId"`
+	Title           string               `json:"title"`
+	TaskStatus      TaskStatus           `json:"taskStatus"`
+	Source          SourceKind           `json:"source"`
+	SourceLabel     string               `json:"sourceLabel,omitempty"`
+	ExternalID      string               `json:"externalId,omitempty"`
+	SourceURL       string               `json:"sourceUrl,omitempty"`
+	SourceRequester string               `json:"sourceRequester,omitempty"`
+	Description     string               `json:"description,omitempty"`
+	FullSummary     string               `json:"fullSummary,omitempty"`
+	Origins         []ReleaseOriginRef   `json:"origins,omitempty"`
+	Subtasks        []BatchSubtask       `json:"subtasks,omitempty"`
+	Release         ReleaseRecord        `json:"release"`
+	Overlaps        []ReleaseOverlapHint `json:"overlaps,omitempty"`
+	StaleCommits    int                  `json:"staleCommits,omitempty"`
+	HasWorktree     bool                 `json:"hasWorktree,omitempty"`
+	Summary         string               `json:"summary,omitempty"`
 }
 
 // ReleaseCenterView is the complete payload rendered by the Release Center panel and MCP tools.
@@ -1613,16 +1641,18 @@ type ReleaseCenterView struct {
 
 // ReleaseRepoPlan aggregates the reconciled final deployment plan for one repository/service.
 type ReleaseRepoPlan struct {
-	Repo          string   `json:"repo"`
-	Branch        string   `json:"branch,omitempty"`
-	LatestCommit  string   `json:"latestCommit,omitempty"`
-	MRs           []string `json:"mrs,omitempty"`
-	TaskTitles    []string `json:"taskTitles,omitempty"`
-	Configs       []string `json:"configs,omitempty"`
-	Migrations    []string `json:"migrations,omitempty"`
-	Dependencies  []string `json:"dependencies,omitempty"`
-	StaleCommits  int      `json:"staleCommits,omitempty"`
-	CouplingRisks []string `json:"couplingRisks,omitempty"`
+	Repo          string                `json:"repo"`
+	Branch        string                `json:"branch,omitempty"`
+	LatestCommit  string                `json:"latestCommit,omitempty"`
+	MRs           []string              `json:"mrs,omitempty"`
+	TaskTitles    []string              `json:"taskTitles,omitempty"`
+	OriginLabels  []string              `json:"originLabels,omitempty"`
+	Configs       []string              `json:"configs,omitempty"`
+	Migrations    []string              `json:"migrations,omitempty"`
+	CustomChanges []ReleaseCustomChange `json:"customChanges,omitempty"`
+	Dependencies  []string              `json:"dependencies,omitempty"`
+	StaleCommits  int                   `json:"staleCommits,omitempty"`
+	CouplingRisks []string              `json:"couplingRisks,omitempty"`
 }
 
 // ReleaseAnalysisResult holds the unified AI (or deterministic fallback) synthesis for a release scope.
@@ -1646,19 +1676,21 @@ type ReleaseAnalysisResult struct {
 
 // SaveReleaseManifestRequest creates or updates a task's ReleaseRecord (or creates a manual release entry).
 type SaveReleaseManifestRequest struct {
-	TaskID       string             `json:"taskId,omitempty"`
-	Title        string             `json:"title,omitempty"` // Required when creating a manual standalone release entry (TaskID == "")
-	Stage        ReleaseStage       `json:"stage,omitempty"`
-	Batch        string             `json:"batch,omitempty"`
-	DirectProd   bool               `json:"directProd,omitempty"`
-	Repos        []ReleaseRepoEntry `json:"repos,omitempty"`
-	Configs      []string           `json:"configs,omitempty"`
-	Migrations   []string           `json:"migrations,omitempty"`
-	Dependencies []string           `json:"dependencies,omitempty"`
-	VerifyPoints []string           `json:"verifyPoints,omitempty"`
-	Notes        string             `json:"notes,omitempty"`
-	ReleaseTag   string             `json:"releaseTag,omitempty"`
-	AutoExtract  bool               `json:"autoExtract,omitempty"`
+	TaskID        string                `json:"taskId,omitempty"`
+	Title         string                `json:"title,omitempty"` // Required when creating a manual standalone release entry (TaskID == "")
+	Stage         ReleaseStage          `json:"stage,omitempty"`
+	Batch         string                `json:"batch,omitempty"`
+	DirectProd    bool                  `json:"directProd,omitempty"`
+	Repos         []ReleaseRepoEntry    `json:"repos,omitempty"`
+	Configs       []string              `json:"configs,omitempty"`
+	Migrations    []string              `json:"migrations,omitempty"`
+	CustomChanges []ReleaseCustomChange `json:"customChanges,omitempty"`
+	Dependencies  []string              `json:"dependencies,omitempty"`
+	VerifyPoints  []string              `json:"verifyPoints,omitempty"`
+	Notes          string                `json:"notes,omitempty"`
+	ReleaseTag     string                `json:"releaseTag,omitempty"`
+	AutoExtract    bool                  `json:"autoExtract,omitempty"`
+	ConfirmOnly    bool                  `json:"confirmOnly,omitempty"`
 }
 
 // MarkReleasedRequest marks one or more pending_prod tasks as released_prod (or reverts them back to pending_prod).

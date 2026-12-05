@@ -26,11 +26,34 @@ var (
 	relConfigFileRe   = regexp.MustCompile(`(?i)(?:apollo|application[\w\-]*\.(?:ya?ml|properties)|config[\w\-]*\.(?:ya?ml|json|toml|ini|properties)|\.env(?:\.\w+)?|nginx[\w\-]*\.conf|settings\.ya?ml|values[\w\-]*\.ya?ml)$`)
 	relConfigLineRe   = regexp.MustCompile(`(?i)(?:apollo|配置中心|新增配置|修改配置|配置项|环境变量|nginx\s*配置|开关配置|config\s*key)`)
 	relMigFileRe      = regexp.MustCompile(`(?i)(?:\.sql$|migrations?[/\\]|flyway|liquibase|schema[\w\-]*\.sql)`)
-	relMigLineRe      = regexp.MustCompile(`(?i)(?:执行\s*sql|数据库变更|建表|加字段|新增字段|索引变更|数据迁移|刷数据|清理缓存|清\s*redis|初始化脚本|迁移脚本)`)
-	relDepLineRe      = regexp.MustCompile(`(?i)(?:先发|后发|发布顺序|依赖服务|重启.{0,8}服务|联动|前置条件|注意顺序)`)
-	relVerifyLineRe   = regexp.MustCompile(`(?i)(?:回归|验收要点|线上验证|发布后检查|验证点|冒烟)`)
+	relMigLineRe      = regexp.MustCompile(`(?i)(?:执行\s*sql|数据库变更|建表|加字段|新增字段|索引变更|数据迁移|刷数据|初始化脚本|迁移脚本)`)
+	relDepLineRe      = regexp.MustCompile(`(?i)(?:先发|后发|发布顺序|上线顺序|发版顺序|依赖服务|服务依赖|重启.{0,8}服务|前置条件|注意顺序)`)
+	relVerifyLineRe   = regexp.MustCompile(`(?i)(?:回归|验收要点|线上验证|发布后检查|验证点|冒烟|实测|单元测试|全部通过)`)
 	relConfigAssignRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9_.\-]{1,64})\s*[:=：]\s*[^\s,，;；)）]+`)
 	relConfigKeyRe    = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_.\-]{3,64}`)
+	relMdLinkRe       = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	relCodeupMRRe     = regexp.MustCompile(`https?://codeup\.aliyun\.com/[^\s)\]]+/([A-Za-z0-9._\-]+)/change/(\d+)`)
+	relGitHubPRRe     = regexp.MustCompile(`https?://github\.com/[^/\s)\]]+/([A-Za-z0-9._\-]+)/pull/(\d+)`)
+	relGitLabMRRe     = regexp.MustCompile(`https?://[^\s)\]]+/([A-Za-z0-9._\-]+)/-/merge_requests/(\d+)`)
+	relFileURIRe      = regexp.MustCompile(`file:///([A-Za-z]:/[^\s)\]"'<>]+|/[^\s)\]"'<>]+)`)
+	relMergeCommitRe  = regexp.MustCompile(`(?i)(?:合并提交(?:号)?|merge\s+commit)[^0-9a-f\n]{0,12}([0-9a-f]{7,40})`)
+	relBizCommitRe    = regexp.MustCompile(`(?i)(?:业务提交|提交(?:号)?)[^0-9a-f\n]{0,12}([0-9a-f]{7,40})`)
+	relMergeBranchRe  = regexp.MustCompile(`(?i)(?:合入|合并(?:到|至)|已合并(?:到|至))\s*[\x60「"']?([A-Za-z0-9._/\-]{2,64})[\x60」"']?`)
+	relPipelineRe     = regexp.MustCompile(`流水线\s*[\x60「"']?([A-Za-z0-9._\-]{3,80})[\x60」"']?(?:[^\n#]{0,20}#(\d+))?`)
+	relOriginHdrRe    = regexp.MustCompile(`(?m)^###\s*\d+\.\s*\[([^\]]+)\]\s*(.+)$`)
+	relOriginURLRe    = regexp.MustCompile(`(?m)(?:原任务链接|链接|URL)[:：]\s*(https?://\S+)`)
+	relTicketIDRe     = regexp.MustCompile(`\b([A-Z]{2,10}-\d{1,8})\b`)
+	relCustomRules    = []struct {
+		Category string
+		Re       *regexp.Regexp
+	}{
+		{Category: "Kafka", Re: regexp.MustCompile(`(?i)(?:(?:新增|创建|修改|调整|变更|扩容|配置|删除)\s*kafka|kafka\s*(?:topic|消费组|分区|变更|配置|新增|扩容)|新增\s*topic|创建\s*topic|topic\s*变更|consumer\s*group|消费组|死信队列|分区扩容)`)},
+		{Category: "Elasticsearch", Re: regexp.MustCompile(`(?i)(?:(?:新增|创建|修改|调整|变更|重建|切换)\s*(?:elasticsearch|es)|es\s*(?:索引|mapping|别名|模板|集群)|elasticsearch\s*(?:索引|mapping|别名|模板)|reindex|索引重建|mapping\s*变更)`)},
+		{Category: "Redis", Re: regexp.MustCompile(`(?i)(?:清\s*redis|清理\s*redis|刷新\s*redis|redis\s*(?:清|删|刷|配置|集群|迁移|变更|key)|清理缓存|刷新缓存|缓存键)`)},
+		{Category: "K8s/网关", Re: regexp.MustCompile(`(?i)(?:(?:修改|新增|更新|调整|变更)\s*(?:k8s|kubernetes|helm|ingress|deployment|configmap)|k8s\s*(?:配置|yaml|ingress|deployment|configmap|变更)|gateway\s*路由|网关路由)`)},
+		{Category: "定时任务/MQ", Re: regexp.MustCompile(`(?i)(?:xxl-?job|定时任务\s*(?:新增|修改|变更|调整|配置)|cron\s*变更|(?:新增|修改|变更)\s*(?:rocketmq|rabbitmq|emqx|mqtt)|(?:rocketmq|rabbitmq|emqx|mqtt)\s*(?:topic|队列|规则|变更|配置))`)},
+	}
+	relNegationRe = regexp.MustCompile(`(?i)(?:无需|不需要|不涉及|未修改|无变更|无新增|未改动|没有改动|不用改|不用执行|无\s*sql|无配置|无数据库|无迁移|无\s*kafka|无\s*es|no\s+config|no\s+sql|no\s+migration)`)
 )
 
 // DetectDirectProdHint reports whether a task's output indicates production deployment was already completed in-session.
@@ -123,12 +146,34 @@ func relDedupeStrings(in []string, maxN int) []string {
 	return out
 }
 
+func relCleanMarkdownLine(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Skip Markdown table rows, horizontal rules, and code fences.
+	if strings.HasPrefix(s, "|") || strings.HasPrefix(s, "```") || s == "---" || s == "***" {
+		return ""
+	}
+	// Convert [label](url) -> label so local file:/// paths never leak into human-readable items.
+	s = relMdLinkRe.ReplaceAllString(s, "$1")
+	s = relFileURIRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "__", "")
+	s = strings.ReplaceAll(s, "`", "")
+	s = strings.TrimLeft(s, "-*•▪#0123456789.、)）> ")
+	s = strings.TrimSpace(s)
+	// Collapse excessive spaces.
+	for strings.Contains(s, "  ") {
+		s = strings.ReplaceAll(s, "  ", " ")
+	}
+	return strings.TrimSpace(s)
+}
+
 func relExtractLinesByPattern(text string, re *regexp.Regexp, maxN int) []string {
 	var out []string
 	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(raw)
-		line = strings.TrimLeft(line, "-*•▪#0123456789.、)） ")
-		line = strings.TrimSpace(line)
+		line := relCleanMarkdownLine(raw)
 		if len([]rune(line)) < 4 {
 			continue
 		}
@@ -140,6 +185,395 @@ func relExtractLinesByPattern(text string, re *regexp.Regexp, maxN int) []string
 		}
 	}
 	return relDedupeStrings(out, maxN)
+}
+
+func relDedupeCustomChanges(in []domain.ReleaseCustomChange, maxN int) []domain.ReleaseCustomChange {
+	seen := make(map[string]bool, len(in))
+	out := make([]domain.ReleaseCustomChange, 0, len(in))
+	for _, item := range in {
+		cat := strings.TrimSpace(item.Category)
+		det := strings.TrimSpace(item.Detail)
+		if det == "" {
+			continue
+		}
+		if cat == "" {
+			cat = "其他变更"
+		}
+		key := strings.ToLower(cat + "|" + det)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, domain.ReleaseCustomChange{Category: cat, Detail: det})
+		if maxN > 0 && len(out) >= maxN {
+			break
+		}
+	}
+	return out
+}
+
+func relIsNegatedLine(line string) bool {
+	return relNegationRe.MatchString(line)
+}
+
+func relExtractLinesByPatternSafe(text string, re *regexp.Regexp, maxN int, rejectNegation bool) []string {
+	var out []string
+	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line := relCleanMarkdownLine(raw)
+		if len([]rune(line)) < 4 {
+			continue
+		}
+		if rejectNegation && relIsNegatedLine(line) {
+			continue
+		}
+		if re.MatchString(line) {
+			if len([]rune(line)) > 140 {
+				line = string([]rune(line)[:140]) + "…"
+			}
+			out = append(out, line)
+		}
+	}
+	return relDedupeStrings(out, maxN)
+}
+
+func relExtractCustomChanges(summary string) []domain.ReleaseCustomChange {
+	var out []domain.ReleaseCustomChange
+	for _, raw := range strings.Split(strings.ReplaceAll(summary, "\r\n", "\n"), "\n") {
+		line := relCleanMarkdownLine(raw)
+		if len([]rune(line)) < 4 || relIsNegatedLine(line) {
+			continue
+		}
+		for _, rule := range relCustomRules {
+			if rule.Re.MatchString(line) {
+				det := line
+				if len([]rune(det)) > 140 {
+					det = string([]rune(det)[:140]) + "…"
+				}
+				out = append(out, domain.ReleaseCustomChange{Category: rule.Category, Detail: det})
+			}
+		}
+	}
+	return relDedupeCustomChanges(out, 16)
+}
+
+func relComputeExtractWarnings(t domain.Task, rec domain.ReleaseRecord, usedAI bool) []string {
+	if rec.ManualEntry || rec.VerifiedByUser {
+		return nil
+	}
+	var warns []string
+	if !usedAI {
+		warns = append(warns, "本次由本地规则提炼（未经过 AI 语义核验），建议发版前核对")
+	}
+	if t.IsCodeTask && len(rec.Repos) == 0 && len(rec.Configs) == 0 && len(rec.Migrations) == 0 && len(rec.CustomChanges) == 0 {
+		warns = append(warns, "未识别到具体工程或变更项，请打开上下文核对补充")
+	}
+	for _, r := range rec.Repos {
+		if strings.TrimSpace(r.Name) != "" && strings.TrimSpace(r.Branch) == "" && strings.TrimSpace(r.Commit) == "" && strings.TrimSpace(r.MRID) == "" {
+			warns = append(warns, fmt.Sprintf("工程 %s 缺少明确分支、Commit 或 MR 信息，请核实", r.Name))
+		}
+	}
+	// Cross-check non-negated summary mentions against empty fields to catch silent omissions!
+	sum := strings.TrimSpace(t.Summary)
+	if sum != "" {
+		hasNonNegSQL := false
+		hasNonNegCfg := false
+		for _, raw := range strings.Split(strings.ReplaceAll(sum, "\r\n", "\n"), "\n") {
+			ln := relCleanMarkdownLine(raw)
+			if ln == "" || relIsNegatedLine(ln) {
+				continue
+			}
+			if relMigLineRe.MatchString(ln) {
+				hasNonNegSQL = true
+			}
+			if relConfigLineRe.MatchString(ln) {
+				hasNonNegCfg = true
+			}
+		}
+		if hasNonNegSQL && len(rec.Migrations) == 0 {
+			warns = append(warns, "交付总结提及 SQL/数据库相关内容，但清单中未录入，请核对是否遗漏")
+		}
+		if hasNonNegCfg && len(rec.Configs) == 0 {
+			warns = append(warns, "交付总结提及配置变更，但清单中未录入，请核对是否遗漏")
+		}
+	}
+	return relDedupeStrings(warns, 6)
+}
+
+func relIsJunkOrBaselineFile(relPath string, baseline *domain.WorkspaceBaseline) bool {
+	np := strings.ToLower(relNormalizeFilePath(relPath))
+	if np == "" || np == "nul" || np == ".claude" || strings.HasPrefix(np, ".claude/") ||
+		np == ".git" || strings.HasPrefix(np, ".git/") || strings.HasPrefix(np, "node_modules/") ||
+		strings.HasSuffix(np, "/.ds_store") || np == ".ds_store" || np == "thumbs.db" {
+		return true
+	}
+	if baseline == nil || len(baseline.PreExistingDirty) == 0 {
+		return false
+	}
+	for dirtyKey := range baseline.PreExistingDirty {
+		dk := strings.ToLower(relNormalizeFilePath(dirtyKey))
+		if dk == "" {
+			continue
+		}
+		if np == dk || strings.HasPrefix(dk, np+"/") || strings.HasPrefix(np, dk+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func relFindGitRootForPath(filePath string) (string, string) {
+	cleaned := filepath.Clean(strings.TrimSpace(filePath))
+	if cleaned == "" {
+		return "", ""
+	}
+	cur := filepath.Dir(cleaned)
+	for i := 0; i < 8; i++ {
+		if cur == "" || cur == filepath.Dir(cur) {
+			break
+		}
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			rel, rErr := filepath.Rel(cur, cleaned)
+			if rErr == nil {
+				return cur, relNormalizeFilePath(rel)
+			}
+			return cur, filepath.Base(cleaned)
+		}
+		cur = filepath.Dir(cur)
+	}
+	return "", ""
+}
+
+func relExtractDeliveryFromSummary(summary, workspacePath string, knownRepoDirs map[string]string) ([]domain.ReleaseRepoEntry, []string) {
+	if strings.TrimSpace(summary) == "" {
+		return nil, nil
+	}
+	byKey := map[string]*domain.ReleaseRepoEntry{}
+	var order []string
+	ensure := func(name string) *domain.ReleaseRepoEntry {
+		clean := strings.TrimSpace(name)
+		if clean == "" {
+			return nil
+		}
+		k := strings.ToLower(clean)
+		if cur, ok := byKey[k]; ok {
+			return cur
+		}
+		e := &domain.ReleaseRepoEntry{Name: clean}
+		if dir, ok := knownRepoDirs[k]; ok && dir != "" {
+			e.Dir = dir
+		} else if ws := strings.TrimSpace(workspacePath); ws != "" {
+			sib := filepath.Join(filepath.Dir(ws), clean)
+			if st, err := os.Stat(filepath.Join(sib, ".git")); err == nil && (st.IsDir() || !st.IsDir()) {
+				e.Dir = filepath.Clean(sib)
+			}
+		}
+		byKey[k] = e
+		order = append(order, k)
+		return e
+	}
+
+	// 1. Parse Codeup / GitHub / GitLab MR/PR URLs
+	for _, re := range []*regexp.Regexp{relCodeupMRRe, relGitHubPRRe, relGitLabMRRe} {
+		for _, m := range re.FindAllStringSubmatch(summary, 8) {
+			if len(m) >= 3 {
+				e := ensure(m[1])
+				if e != nil {
+					if e.MRID == "" {
+						e.MRID = strings.TrimSpace(m[2])
+					}
+					if e.MRURL == "" {
+						e.MRURL = strings.TrimSpace(m[0])
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Parse file:/// links pointing to local Git repositories
+	for _, m := range relFileURIRe.FindAllStringSubmatch(summary, 24) {
+		if len(m) < 2 {
+			continue
+		}
+		rawPath := strings.TrimSpace(m[1])
+		root, rel := relFindGitRootForPath(rawPath)
+		if root == "" {
+			// Fallback: detect repo segment right under parent of workspacePath
+			if ws := strings.TrimSpace(workspacePath); ws != "" {
+				parentNorm := strings.ToLower(relNormalizeFilePath(filepath.Dir(ws)))
+				rawNorm := relNormalizeFilePath(rawPath)
+				if parentNorm != "" && strings.HasPrefix(strings.ToLower(rawNorm), parentNorm+"/") {
+					rest := rawNorm[len(parentNorm)+1:]
+					if slash := strings.IndexByte(rest, '/'); slash > 0 {
+						repoName := rest[:slash]
+						rel = rest[slash+1:]
+						root = filepath.Join(filepath.Dir(ws), repoName)
+					}
+				}
+			}
+		}
+		if root != "" {
+			e := ensure(filepath.Base(root))
+			if e != nil {
+				if e.Dir == "" {
+					e.Dir = filepath.Clean(root)
+				}
+				if rel != "" {
+					e.Files = relDedupeStrings(append(e.Files, rel), 60)
+				}
+			}
+		}
+	}
+
+	// 3. Extract merge branch & merge/business commit SHA and attach to summary repo(s)
+	var commitSHA string
+	if m := relMergeCommitRe.FindStringSubmatch(summary); len(m) >= 2 {
+		commitSHA = m[1]
+	} else if m := relBizCommitRe.FindStringSubmatch(summary); len(m) >= 2 {
+		commitSHA = m[1]
+	}
+	if len(commitSHA) > 8 {
+		commitSHA = commitSHA[:8]
+	}
+	var mergeBranch string
+	if m := relMergeBranchRe.FindStringSubmatch(summary); len(m) >= 2 {
+		cand := strings.TrimSpace(m[1])
+		if cand != "" && !strings.EqualFold(cand, "PASS") && !strings.EqualFold(cand, "MR") {
+			mergeBranch = cand
+		}
+	}
+	if len(order) == 1 {
+		e := byKey[order[0]]
+		if e.Commit == "" && commitSHA != "" {
+			e.Commit = commitSHA
+		}
+		if e.Branch == "" && mergeBranch != "" {
+			e.Branch = mergeBranch
+		}
+	} else {
+		for _, k := range order {
+			e := byKey[k]
+			if e.Branch == "" && mergeBranch != "" {
+				e.Branch = mergeBranch
+			}
+			if e.Commit == "" && commitSHA != "" && e.MRID != "" {
+				e.Commit = commitSHA
+			}
+		}
+	}
+
+	// 4. Extract test pipeline summary lines
+	var extraVerifies []string
+	for _, m := range relPipelineRe.FindAllStringSubmatch(summary, 4) {
+		if len(m) >= 2 {
+			lbl := "测试流水线 " + strings.TrimSpace(m[1])
+			if len(m) >= 3 && strings.TrimSpace(m[2]) != "" {
+				lbl += " #" + strings.TrimSpace(m[2])
+			}
+			extraVerifies = append(extraVerifies, lbl)
+		}
+	}
+
+	out := make([]domain.ReleaseRepoEntry, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
+	}
+	return out, relDedupeStrings(extraVerifies, 4)
+}
+
+func relBuildOrigins(t domain.Task, taskByID map[string]domain.Task) []domain.ReleaseOriginRef {
+	// Parse "### N. [SourceLabel] Title\n原任务链接：https://..." sections from batch task Description.
+	type parsedOrigin struct {
+		label string
+		title string
+		url   string
+		extID string
+	}
+	var parsed []parsedOrigin
+	if strings.TrimSpace(t.Description) != "" {
+		desc := strings.ReplaceAll(t.Description, "\r\n", "\n")
+		locs := relOriginHdrRe.FindAllStringSubmatchIndex(desc, 30)
+		for i, loc := range locs {
+			lbl := strings.TrimSpace(desc[loc[2]:loc[3]])
+			ttl := strings.TrimSpace(desc[loc[4]:loc[5]])
+			segEnd := len(desc)
+			if i+1 < len(locs) {
+				segEnd = locs[i+1][0]
+			}
+			seg := desc[loc[1]:segEnd]
+			urlStr := ""
+			if um := relOriginURLRe.FindStringSubmatch(seg); len(um) >= 2 {
+				urlStr = strings.TrimSpace(um[1])
+			}
+			extID := ""
+			if tm := relTicketIDRe.FindStringSubmatch(lbl + " " + ttl); len(tm) >= 2 {
+				extID = tm[1]
+			}
+			parsed = append(parsed, parsedOrigin{label: lbl, title: ttl, url: urlStr, extID: extID})
+		}
+	}
+
+	var origins []domain.ReleaseOriginRef
+	if len(t.Subtasks) > 0 {
+		for i, sub := range t.Subtasks {
+			ref := domain.ReleaseOriginRef{
+				TaskID:      sub.TaskID,
+				Title:       strings.TrimSpace(sub.Title),
+				SourceLabel: strings.TrimSpace(sub.SourceLbl),
+				Done:        sub.Done,
+			}
+			if orig, ok := taskByID[sub.TaskID]; ok {
+				ref.Source = string(orig.Source)
+				if ref.SourceLabel == "" {
+					ref.SourceLabel = strings.TrimSpace(orig.SourceLabel)
+				}
+				ref.ExternalID = strings.TrimSpace(orig.ExternalID)
+				ref.SourceURL = strings.TrimSpace(orig.SourceURL)
+				ref.Requester = strings.TrimSpace(orig.SourceRequester)
+			}
+			// Enrich from parsed description block (handles batch tasks where original subtask isn't separate in store).
+			for _, po := range parsed {
+				if strings.EqualFold(po.title, ref.Title) || (i < len(parsed) && strings.Contains(strings.ToLower(po.title), strings.ToLower(ref.Title))) {
+					if ref.SourceURL == "" && po.url != "" {
+						ref.SourceURL = po.url
+					}
+					if ref.ExternalID == "" && po.extID != "" {
+						ref.ExternalID = po.extID
+					}
+					if ref.SourceLabel == "" && po.label != "" {
+						ref.SourceLabel = po.label
+					}
+					break
+				}
+			}
+			if ref.ExternalID == "" {
+				if tm := relTicketIDRe.FindStringSubmatch(ref.SourceLabel + " " + ref.Title); len(tm) >= 2 {
+					ref.ExternalID = tm[1]
+				}
+			}
+			origins = append(origins, ref)
+		}
+		return origins
+	}
+
+	// Single task origin
+	extID := strings.TrimSpace(t.ExternalID)
+	if extID == t.ID {
+		extID = ""
+		if tm := relTicketIDRe.FindStringSubmatch(t.SourceLabel + " " + t.Title); len(tm) >= 2 {
+			extID = tm[1]
+		}
+	}
+	origins = append(origins, domain.ReleaseOriginRef{
+		TaskID:      t.ID,
+		Title:       strings.TrimSpace(t.Title),
+		Source:      string(t.Source),
+		SourceLabel: strings.TrimSpace(t.SourceLabel),
+		ExternalID:  extID,
+		SourceURL:   strings.TrimSpace(t.SourceURL),
+		Requester:   strings.TrimSpace(t.SourceRequester),
+		Done:        t.Status == domain.StatusDone || t.Status == domain.StatusArchived,
+	})
+	return origins
 }
 
 func relExtractConfigKeys(items []string) []string {
@@ -204,12 +638,13 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 		}
 	}
 
-	// Group changed files by lowercase repo prefix when multi-repo workspace is used.
+	// Filter out pre-existing baseline dirty files and junk paths (.claude, NUL, .git)
+	// so untouched dirty files in a starting workspace never pollute the release manifest!
 	normFiles := make([]string, 0, len(files))
 	filesByPrefix := make(map[string][]string)
 	for _, f := range files {
 		np := relNormalizeFilePath(f.Path)
-		if np == "" {
+		if np == "" || relIsJunkOrBaselineFile(np, t.Baseline) {
 			continue
 		}
 		normFiles = append(normFiles, np)
@@ -220,10 +655,34 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 	}
 	normFiles = relDedupeStrings(normFiles, 120)
 
+	// Build known repo dir lookup from settings (helps resolve summary-referenced repos like oona-web).
+	knownRepoDirs := map[string]string{}
+	if s != nil && s.store != nil {
+		if cfg, cErr := s.store.LoadSettings(ctx); cErr == nil {
+			for _, re := range cfg.Repos {
+				rn := strings.ToLower(strings.TrimSpace(re.Name))
+				if rn != "" && strings.TrimSpace(re.Path) != "" {
+					knownRepoDirs[rn] = filepath.Clean(strings.TrimSpace(re.Path))
+				}
+			}
+		}
+	}
+
+	// Extract authoritative delivery repos / MRs / commits / pipelines from task Summary.
+	summaryRepos, pipelineVerifies := relExtractDeliveryFromSummary(t.Summary, gitOpsResolveTaskWorkspace(&t), knownRepoDirs)
+	summaryRepoByKey := make(map[string]domain.ReleaseRepoEntry, len(summaryRepos))
+	for _, sr := range summaryRepos {
+		summaryRepoByKey[strings.ToLower(strings.TrimSpace(sr.Name))] = sr
+	}
+
 	// Discover Git repos & capture live branch + short HEAD commit in ONE git spawn per repo.
 	taskRepos := gitOpsDiscoverTaskRepos(ctx, &t)
 	var repos []domain.ReleaseRepoEntry
 	seenRepo := map[string]bool{}
+	baselineCommitLower := ""
+	if t.Baseline != nil {
+		baselineCommitLower = strings.ToLower(strings.TrimSpace(t.Baseline.Commit))
+	}
 	for _, tr := range taskRepos {
 		name := strings.TrimSpace(tr.Name)
 		if name == "" {
@@ -233,6 +692,22 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 		if branch == "" || branch == "HEAD" {
 			branch = strings.TrimSpace(t.BranchName)
 		}
+		pfxKey := strings.ToLower(strings.TrimSpace(tr.Name))
+		var repoFiles []string
+		if pfxKey != "" && len(filesByPrefix[pfxKey]) > 0 {
+			repoFiles = relDedupeStrings(filesByPrefix[pfxKey], 60)
+		} else if len(taskRepos) == 1 && len(normFiles) > 0 {
+			repoFiles = normFiles
+		}
+		// If summary explicitly delivered OTHER repo(s) (e.g. oona-web) AND this starting workspace repo
+		// had ZERO non-baseline changed files and an unchanged HEAD commit vs baseline, skip it!
+		if len(summaryRepos) > 0 {
+			_, mentionedInSummary := summaryRepoByKey[strings.ToLower(name)]
+			unchangedHead := baselineCommitLower != "" && head != "" && strings.HasPrefix(baselineCommitLower, strings.ToLower(head))
+			if !mentionedInSummary && len(repoFiles) == 0 && (unchangedHead || t.Baseline != nil) {
+				continue
+			}
+		}
 		entry := domain.ReleaseRepoEntry{
 			Name:          name,
 			Dir:           tr.Dir,
@@ -240,23 +715,63 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 			Commit:        head,
 			CurrentBranch: branch,
 			CurrentHead:   head,
+			Files:         repoFiles,
 		}
-		pfxKey := strings.ToLower(strings.TrimSpace(tr.Name))
-		if pfxKey != "" && len(filesByPrefix[pfxKey]) > 0 {
-			entry.Files = relDedupeStrings(filesByPrefix[pfxKey], 60)
-		} else if len(taskRepos) == 1 && len(normFiles) > 0 {
-			entry.Files = normFiles
+		if sr, ok := summaryRepoByKey[strings.ToLower(name)]; ok {
+			if sr.MRID != "" {
+				entry.MRID = sr.MRID
+			}
+			if sr.MRURL != "" {
+				entry.MRURL = sr.MRURL
+			}
+			if len(sr.Files) > 0 {
+				entry.Files = relDedupeStrings(append(entry.Files, sr.Files...), 60)
+			}
+			if sr.Branch != "" && entry.Branch == "" {
+				entry.Branch = sr.Branch
+			}
+			if sr.Commit != "" && entry.Commit == "" {
+				entry.Commit = sr.Commit
+			}
 		}
 		if t.DevOps != nil {
 			if t.DevOps.RepoName == "" || strings.EqualFold(t.DevOps.RepoName, name) || len(taskRepos) == 1 {
-				entry.MRID = strings.TrimSpace(t.DevOps.MRID)
-				entry.MRURL = strings.TrimSpace(t.DevOps.MRURL)
+				if entry.MRID == "" {
+					entry.MRID = strings.TrimSpace(t.DevOps.MRID)
+				}
+				if entry.MRURL == "" {
+					entry.MRURL = strings.TrimSpace(t.DevOps.MRURL)
+				}
 			}
 		}
 		key := strings.ToLower(name)
 		if !seenRepo[key] {
 			seenRepo[key] = true
 			repos = append(repos, entry)
+		}
+	}
+	// Add summary-delivered repos that were not in the task's initial workspace (e.g. oona-web worked in a temp worktree).
+	for _, sr := range summaryRepos {
+		key := strings.ToLower(strings.TrimSpace(sr.Name))
+		if key == "" || seenRepo[key] {
+			continue
+		}
+		seenRepo[key] = true
+		if sr.Dir != "" {
+			if liveBr, liveHd, ok := relGitBranchAndHead(ctx, sr.Dir); ok {
+				sr.CurrentBranch = liveBr
+				sr.CurrentHead = liveHd
+				if sr.Branch == "" {
+					sr.Branch = liveBr
+				}
+				if sr.Commit == "" {
+					sr.Commit = liveHd
+				}
+			}
+		}
+		repos = append(repos, sr)
+		if len(sr.Files) > 0 {
+			normFiles = relDedupeStrings(append(normFiles, sr.Files...), 120)
 		}
 	}
 	// Fallback single repo entry when task has repo label / DevOps info without local .git access.
@@ -289,8 +804,9 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 		}
 	}
 
-	// Auto-extract configs, migrations, dependencies, and verify points from files + summary.
-	combinedText := strings.TrimSpace(t.Summary + "\n" + t.ExtraNotes + "\n" + t.Description)
+	// Auto-extract configs, migrations, custom infra changes, dependencies, and verify points
+	// strictly from execution Summary + non-baseline changed files (never from prompt/description!).
+	summaryText := strings.TrimSpace(t.Summary)
 	var autoConfigs []string
 	var autoMigs []string
 	for _, f := range normFiles {
@@ -301,13 +817,13 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 			autoMigs = append(autoMigs, "SQL/迁移文件："+f)
 		}
 	}
-	autoConfigs = relDedupeStrings(append(autoConfigs, relExtractLinesByPattern(combinedText, relConfigLineRe, 6)...), 10)
-	autoMigs = relDedupeStrings(append(autoMigs, relExtractLinesByPattern(combinedText, relMigLineRe, 6)...), 10)
-	autoDeps := relExtractLinesByPattern(combinedText, relDepLineRe, 5)
-	autoVerify := relExtractLinesByPattern(combinedText, relVerifyLineRe, 5)
-	if len(autoVerify) == 0 && strings.TrimSpace(t.Summary) != "" {
-		firstLine := strings.TrimSpace(strings.Split(strings.ReplaceAll(t.Summary, "\r\n", "\n"), "\n")[0])
-		firstLine = strings.TrimLeft(firstLine, "#-*• ")
+	autoConfigs = relDedupeStrings(append(autoConfigs, relExtractLinesByPatternSafe(summaryText, relConfigLineRe, 6, true)...), 10)
+	autoMigs = relDedupeStrings(append(autoMigs, relExtractLinesByPatternSafe(summaryText, relMigLineRe, 6, true)...), 10)
+	autoCustom := relExtractCustomChanges(summaryText)
+	autoDeps := relExtractLinesByPatternSafe(summaryText, relDepLineRe, 5, true)
+	autoVerify := relDedupeStrings(append(pipelineVerifies, relExtractLinesByPattern(summaryText, relVerifyLineRe, 5)...), 6)
+	if len(autoVerify) == 0 && summaryText != "" {
+		firstLine := relCleanMarkdownLine(strings.Split(strings.ReplaceAll(summaryText, "\r\n", "\n"), "\n")[0])
 		if len([]rune(firstLine)) > 120 {
 			firstLine = string([]rune(firstLine)[:120]) + "…"
 		}
@@ -366,13 +882,266 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 	if !rec.UserEdited {
 		rec.Configs = relDedupeStrings(append(rec.Configs, autoConfigs...), 24)
 		rec.Migrations = relDedupeStrings(append(rec.Migrations, autoMigs...), 24)
+		rec.CustomChanges = relDedupeCustomChanges(append(rec.CustomChanges, autoCustom...), 20)
 		rec.Dependencies = relDedupeStrings(append(rec.Dependencies, autoDeps...), 16)
 		rec.VerifyPoints = relDedupeStrings(append(rec.VerifyPoints, autoVerify...), 16)
+		if rec.ExtractSource == "" {
+			rec.ExtractSource = "rules"
+		}
+		rec.ExtractWarnings = relComputeExtractWarnings(t, rec, strings.HasPrefix(rec.ExtractSource, "ai:"))
 	} else if len(rec.VerifyPoints) == 0 && len(autoVerify) > 0 {
 		rec.VerifyPoints = relDedupeStrings(autoVerify, 16)
 	}
 	rec.UpdatedAt = now
 	return rec
+}
+
+func buildReleaseExtractPrompt(t domain.Task, base domain.ReleaseRecord) string {
+	var sb strings.Builder
+	sb.WriteString("请从以下任务的交付记录与真实 Git 证据中，精准提炼「生产发布清单」。\n\n")
+	sb.WriteString("【任务标题】" + strings.TrimSpace(t.Title) + "\n")
+	if t.SourceLabel != "" {
+		sb.WriteString("【任务来源】" + strings.TrimSpace(t.SourceLabel) + "\n")
+	}
+	if desc := strings.TrimSpace(t.Description); desc != "" {
+		if len([]rune(desc)) > 900 {
+			desc = string([]rune(desc)[:900]) + "…"
+		}
+		sb.WriteString("【原始需求背景（仅作理解意图，切勿把未做的需求当成已变更项）】\n" + desc + "\n\n")
+	}
+	if len(base.Repos) > 0 {
+		sb.WriteString("【已探测到的工程候选】\n")
+		for _, r := range base.Repos {
+			sb.WriteString(fmt.Sprintf("- 工程:%s 分支:%s Commit:%s MR:%s %s 文件数:%d\n", r.Name, r.Branch, r.Commit, r.MRID, r.MRURL, len(r.Files)))
+		}
+		sb.WriteString("\n")
+	}
+	if len(base.Files) > 0 {
+		maxF := len(base.Files)
+		if maxF > 30 {
+			maxF = 30
+		}
+		sb.WriteString("【真实非基线改动文件】" + strings.Join(base.Files[:maxF], ", ") + "\n\n")
+	}
+	sum := strings.TrimSpace(t.Summary)
+	if len([]rune(sum)) > 6000 {
+		sum = string([]rune(sum)[:6000]) + "\n…"
+	}
+	sb.WriteString("【完整交付与验收总结（核心依据）】\n" + sum + "\n\n")
+	sb.WriteString(`请严格遵守以下防错铁律：
+1. 只提取本次「实际已完成且生产发布时必须交付/执行」的变更。
+2. 明确写着「无需/不涉及/未修改/未改动」或仅仅是代码类名（如修复 KafkaConsumer 空指针、RedisTemplate 异常）的，绝不能提取为配置/SQL/中间件变更。
+3. 绝不编造输入中不存在的工程名、分支、Commit 号、MR 链接、配置或脚本。如果任务从某个无关目录启动但实际改的是另一个工程，只保留真正有改动的工程。
+4. 除了代码工程、配置中心(configs)、SQL迁移(migrations)，任何其他基础设施/中间件/运维变更（Kafka、Elasticsearch、Redis、K8s、Nginx、定时任务、MQ、第三方回调、权限/证书等）都准确归入 customChanges，category 用简短准确的中文或技术名。
+5. 如果有缺失信息或不确定是否需要生产执行的内容，务必写入 uncertainties 数组明确提醒人工核对。
+
+只输出严格合法的 JSON 对象（不要 markdown 代码块）：
+{
+  "repos": [{"name": "工程名", "branch": "目标分支", "commit": "短SHA", "mrId": "数字ID", "mrUrl": "完整链接"}],
+  "configs": ["配置项变更描述（无则空数组）"],
+  "migrations": ["SQL或数据迁移脚本（无则空数组）"],
+  "customChanges": [{"category": "Kafka", "detail": "具体变更（无则空数组）"}],
+  "dependencies": ["明确的发布先后顺序或服务重启依赖（无则空数组）"],
+  "verifyPoints": ["简洁清晰的线上回归验证要点（3-5条，不含原始Markdown符号或本地file:///路径）"],
+  "uncertainties": ["需要人工确认的缺口或风险点（无则空数组）"]
+}`)
+	return sb.String()
+}
+
+func mergeAIExtractedManifest(t domain.Task, base domain.ReleaseRecord, raw, engine string) (domain.ReleaseRecord, bool) {
+	cleaned := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(cleaned, '{'); idx >= 0 {
+		cleaned = cleaned[idx:]
+	}
+	if idx := strings.LastIndexByte(cleaned, '}'); idx >= 0 {
+		cleaned = cleaned[:idx+1]
+	}
+	var parsed struct {
+		Repos []struct {
+			Name   string `json:"name"`
+			Branch string `json:"branch"`
+			Commit string `json:"commit"`
+			MRID   string `json:"mrId"`
+			MRURL  string `json:"mrUrl"`
+		} `json:"repos"`
+		Configs       []string                     `json:"configs"`
+		Migrations    []string                     `json:"migrations"`
+		CustomChanges []domain.ReleaseCustomChange `json:"customChanges"`
+		Dependencies  []string                     `json:"dependencies"`
+		VerifyPoints  []string                     `json:"verifyPoints"`
+		Uncertainties []string                     `json:"uncertainties"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+		return base, false
+	}
+
+	next := base
+	baseRepoByKey := make(map[string]domain.ReleaseRepoEntry, len(base.Repos))
+	for _, r := range base.Repos {
+		baseRepoByKey[strings.ToLower(strings.TrimSpace(r.Name))] = r
+	}
+	if len(parsed.Repos) > 0 {
+		var mergedRepos []domain.ReleaseRepoEntry
+		seen := map[string]bool{}
+		for _, pr := range parsed.Repos {
+			name := strings.TrimSpace(pr.Name)
+			if name == "" {
+				continue
+			}
+			k := strings.ToLower(name)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			entry := domain.ReleaseRepoEntry{
+				Name:   name,
+				Branch: strings.TrimSpace(pr.Branch),
+				Commit: strings.TrimSpace(pr.Commit),
+				MRID:   strings.TrimPrefix(strings.TrimSpace(pr.MRID), "#"),
+				MRURL:  strings.TrimSpace(pr.MRURL),
+			}
+			if len(entry.Commit) > 8 {
+				entry.Commit = entry.Commit[:8]
+			}
+			if old, ok := baseRepoByKey[k]; ok {
+				entry.Dir = old.Dir
+				entry.Files = old.Files
+				entry.CurrentBranch = old.CurrentBranch
+				entry.CurrentHead = old.CurrentHead
+				if entry.Branch == "" {
+					entry.Branch = old.Branch
+				}
+				if entry.Commit == "" {
+					entry.Commit = old.Commit
+				}
+				if entry.MRID == "" {
+					entry.MRID = old.MRID
+				}
+				if entry.MRURL == "" {
+					entry.MRURL = old.MRURL
+				}
+			}
+			mergedRepos = append(mergedRepos, entry)
+		}
+		if len(mergedRepos) > 0 {
+			next.Repos = mergedRepos
+		}
+	}
+
+	cleanList := func(in []string, maxN int) []string {
+		var out []string
+		for _, item := range in {
+			c := relCleanMarkdownLine(item)
+			if c != "" {
+				out = append(out, c)
+			}
+		}
+		return relDedupeStrings(out, maxN)
+	}
+	next.Configs = cleanList(parsed.Configs, 24)
+	next.Migrations = cleanList(parsed.Migrations, 24)
+	var cleanCC []domain.ReleaseCustomChange
+	for _, cc := range parsed.CustomChanges {
+		det := relCleanMarkdownLine(cc.Detail)
+		if det != "" {
+			cleanCC = append(cleanCC, domain.ReleaseCustomChange{Category: strings.TrimSpace(cc.Category), Detail: det})
+		}
+	}
+	next.CustomChanges = relDedupeCustomChanges(cleanCC, 20)
+	next.Dependencies = cleanList(parsed.Dependencies, 16)
+	next.VerifyPoints = cleanList(parsed.VerifyPoints, 16)
+	if len(next.VerifyPoints) == 0 {
+		next.VerifyPoints = base.VerifyPoints
+	}
+	next.ExtractSource = "ai:" + strings.TrimSpace(engine)
+	next.Refining = false
+	warns := relComputeExtractWarnings(t, next, true)
+	warns = append(warns, cleanList(parsed.Uncertainties, 6)...)
+	next.ExtractWarnings = relDedupeStrings(warns, 8)
+	next.UpdatedAt = time.Now().UTC()
+	return next, true
+}
+
+func (s *Scheduler) extractReleaseManifestWithAI(ctx context.Context, t domain.Task, base domain.ReleaseRecord) domain.ReleaseRecord {
+	if s == nil || s.store == nil || strings.TrimSpace(t.Summary) == "" {
+		return base
+	}
+	cfg, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return base
+	}
+	stations := s.intelSnapshotStations()
+	if !intelHasReadyAI(cfg, stations) {
+		return base
+	}
+	aiCtx, cancel := context.WithTimeout(ctx, 24*time.Second)
+	defer cancel()
+	raw, engine, aiErr := sources.RunUnifiedHelperAI(aiCtx, cfg, stations, sources.HelperAIOptions{
+		PreferredEngine:  intelPreferredEngine(cfg),
+		SystemPrompt:     "你是严谨的发布工程专家。请严格依据交付总结与 Git 事实提炼准确、零幻觉的生产发布清单，只输出合法 JSON 对象。",
+		UserPrompt:       buildReleaseExtractPrompt(t, base),
+		Temperature:      0.1,
+		Timeout:          22 * time.Second,
+		BackgroundBudget: false,
+	})
+	if aiErr != nil || strings.TrimSpace(raw) == "" {
+		return base
+	}
+	if merged, ok := mergeAIExtractedManifest(t, base, raw, engine); ok {
+		return merged
+	}
+	return base
+}
+
+func (s *Scheduler) canRunHelperAI(ctx context.Context) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	cfg, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return false
+	}
+	return intelHasReadyAI(cfg, s.intelSnapshotStations())
+}
+
+func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+	defer cancel()
+	t, err := s.store.GetTask(ctx, taskID)
+	if err != nil || t == nil || t.Release == nil || t.Release.UserEdited || t.Release.ManualEntry {
+		return
+	}
+	base := *t.Release
+	refined := s.extractReleaseManifestWithAI(ctx, *t, base)
+	refined.Refining = false
+	mutated := false
+	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Release == nil || cur.Release.UserEdited {
+			if cur.Release != nil && cur.Release.Refining {
+				cur.Release.Refining = false
+				mutated = true
+				return true, nil
+			}
+			return false, nil
+		}
+		refined.Stage = cur.Release.Stage
+		refined.Batch = cur.Release.Batch
+		refined.Notes = cur.Release.Notes
+		refined.DirectProd = cur.Release.DirectProd
+		refined.Blocked = cur.Release.Blocked
+		refined.BlockedReason = cur.Release.BlockedReason
+		refined.StagedAt = cur.Release.StagedAt
+		refined.ReleasedAt = cur.Release.ReleasedAt
+		refined.ReleaseTag = cur.Release.ReleaseTag
+		copyRec := refined
+		cur.Release = &copyRec
+		cur.UpdatedAt = time.Now().UTC()
+		mutated = true
+		return true, nil
+	})
+	if mutated {
+		s.emit("state:changed", nil)
+	}
 }
 
 // StageTaskRelease attaches or updates a task's production release stage (used right after ReviewAccept or manually).
@@ -469,6 +1238,10 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 				cur.Phase = "已发生产"
 			}
 		}
+		shouldRefine := stage == domain.ReleaseStagePendingProd && !next.UserEdited && !next.ManualEntry && strings.TrimSpace(cur.Summary) != "" && s.canRunHelperAI(ctx)
+		if shouldRefine {
+			next.Refining = true
+		}
 		next.UpdatedAt = now
 		copyRec := next
 		cur.Release = &copyRec
@@ -480,6 +1253,9 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 		return nil, err
 	}
 	s.emit("state:changed", nil)
+	if saved.Refining {
+		go s.refineReleaseManifestAsync(id)
+	}
 	return &saved, nil
 }
 
@@ -502,20 +1278,23 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 			stage = domain.ReleaseStagePendingProd
 		}
 		rec := domain.ReleaseRecord{
-			Stage:        stage,
-			Batch:        strings.TrimSpace(req.Batch),
-			DirectProd:   req.DirectProd,
-			ManualEntry:  true,
-			Repos:        req.Repos,
-			Configs:      relDedupeStrings(req.Configs, 24),
-			Migrations:   relDedupeStrings(req.Migrations, 24),
-			Dependencies: relDedupeStrings(req.Dependencies, 16),
-			VerifyPoints: relDedupeStrings(req.VerifyPoints, 16),
-			Notes:        strings.TrimSpace(req.Notes),
-			ReleaseTag:   strings.TrimSpace(req.ReleaseTag),
-			UserEdited:   true,
-			StagedAt:     &now,
-			UpdatedAt:    now,
+			Stage:          stage,
+			Batch:          strings.TrimSpace(req.Batch),
+			DirectProd:     req.DirectProd,
+			ManualEntry:    true,
+			Repos:          req.Repos,
+			Configs:        relDedupeStrings(req.Configs, 24),
+			Migrations:     relDedupeStrings(req.Migrations, 24),
+			CustomChanges:  relDedupeCustomChanges(req.CustomChanges, 24),
+			Dependencies:   relDedupeStrings(req.Dependencies, 16),
+			VerifyPoints:   relDedupeStrings(req.VerifyPoints, 16),
+			Notes:          strings.TrimSpace(req.Notes),
+			ReleaseTag:     strings.TrimSpace(req.ReleaseTag),
+			UserEdited:     true,
+			VerifiedByUser: true,
+			ExtractSource:  "manual",
+			StagedAt:       &now,
+			UpdatedAt:      now,
 		}
 		if stage == domain.ReleaseStageReleasedProd {
 			rec.ReleasedAt = &now
@@ -560,8 +1339,25 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 	}
 
 	var autoExtracted *domain.ReleaseRecord
-	if req.AutoExtract || t.Release == nil {
-		b := s.buildAutoReleaseManifest(ctx, *t, t.Release)
+	if req.AutoExtract {
+		// Explicit user re-extract: rebuild cleanly from scratch with AI-first extraction + rule fallback!
+		b := s.buildAutoReleaseManifest(ctx, *t, nil)
+		b = s.extractReleaseManifestWithAI(ctx, *t, b)
+		if t.Release != nil {
+			b.Stage = t.Release.Stage
+			b.Batch = t.Release.Batch
+			b.Notes = t.Release.Notes
+			b.DirectProd = t.Release.DirectProd
+			b.StagedAt = t.Release.StagedAt
+			b.ReleasedAt = t.Release.ReleasedAt
+			b.ReleaseTag = t.Release.ReleaseTag
+		}
+		b.UserEdited = false
+		b.VerifiedByUser = false
+		b.Refining = false
+		autoExtracted = &b
+	} else if t.Release == nil {
+		b := s.buildAutoReleaseManifest(ctx, *t, nil)
 		autoExtracted = &b
 	}
 	fullFormSave := req.Repos != nil && req.Configs != nil && req.Migrations != nil
@@ -590,7 +1386,12 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 		if req.DirectProd {
 			base.DirectProd = true
 		}
-		if !req.AutoExtract {
+		if req.ConfirmOnly {
+			base.VerifiedByUser = true
+			base.UserEdited = true
+			base.Refining = false
+			base.ExtractWarnings = nil
+		} else if !req.AutoExtract {
 			if base.ManualEntry && strings.TrimSpace(req.Title) != "" {
 				cur.Title = strings.TrimSpace(req.Title)
 			}
@@ -613,6 +1414,9 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 			if req.Migrations != nil {
 				base.Migrations = relDedupeStrings(req.Migrations, 24)
 			}
+			if req.CustomChanges != nil {
+				base.CustomChanges = relDedupeCustomChanges(req.CustomChanges, 24)
+			}
 			if req.Dependencies != nil {
 				base.Dependencies = relDedupeStrings(req.Dependencies, 16)
 			}
@@ -626,6 +1430,9 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 				base.ReleaseTag = strings.TrimSpace(req.ReleaseTag)
 			}
 			base.UserEdited = true
+			base.VerifiedByUser = true
+			base.Refining = false
+			base.ExtractWarnings = nil
 		}
 		if cur.Status == domain.StatusDone || cur.Status == domain.StatusArchived {
 			base.Blocked = false
@@ -944,6 +1751,11 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 		}
 	}
 
+	taskByID := make(map[string]domain.Task, len(tasks))
+	for _, t := range tasks {
+		taskByID[t.ID] = t
+	}
+
 	batchSet := map[string]bool{}
 	var allTracked []domain.ReleaseItemView
 
@@ -1018,22 +1830,43 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 			}
 		}
 
-		sum := strings.TrimSpace(t.Summary)
-		if len([]rune(sum)) > 220 {
-			sum = string([]rune(sum)[:220]) + "…"
+		fullSum := strings.TrimSpace(t.Summary)
+		if len([]rune(fullSum)) > 4000 {
+			fullSum = string([]rune(fullSum)[:4000]) + "\n…"
+		}
+		sum := fullSum
+		if first := strings.Split(strings.ReplaceAll(fullSum, "\r\n", "\n"), "\n")[0]; first != "" {
+			sum = relCleanMarkdownLine(first)
+		}
+		if len([]rune(sum)) > 180 {
+			sum = string([]rune(sum)[:180]) + "…"
+		}
+		desc := strings.TrimSpace(t.Description)
+		if len([]rune(desc)) > 2400 {
+			desc = string([]rune(desc)[:2400]) + "\n…"
+		}
+		origins := relBuildOrigins(t, taskByID)
+		extID := strings.TrimSpace(t.ExternalID)
+		if extID == t.ID {
+			extID = ""
 		}
 		item := domain.ReleaseItemView{
-			TaskID:       t.ID,
-			Title:        t.Title,
-			TaskStatus:   t.Status,
-			Source:       t.Source,
-			SourceLabel:  t.SourceLabel,
-			SourceURL:    t.SourceURL,
-			Subtasks:     doneSubs,
-			Release:      rec,
-			StaleCommits: staleTotal,
-			HasWorktree:  hasWT,
-			Summary:      sum,
+			TaskID:          t.ID,
+			Title:           t.Title,
+			TaskStatus:      t.Status,
+			Source:          t.Source,
+			SourceLabel:     t.SourceLabel,
+			ExternalID:      extID,
+			SourceURL:       t.SourceURL,
+			SourceRequester: t.SourceRequester,
+			Description:     desc,
+			FullSummary:     fullSum,
+			Origins:         origins,
+			Subtasks:        doneSubs,
+			Release:         rec,
+			StaleCommits:    staleTotal,
+			HasWorktree:     hasWT,
+			Summary:         sum,
 		}
 		allTracked = append(allTracked, item)
 	}
@@ -1129,6 +1962,16 @@ func relAnnotateOverlaps(items []domain.ReleaseItemView) {
 		cm := map[string]bool{}
 		for _, k := range relExtractConfigKeys(it.Release.Configs) {
 			cm[k] = true
+		}
+		for _, cc := range it.Release.CustomChanges {
+			cat := strings.ToLower(strings.TrimSpace(cc.Category))
+			for _, k := range relExtractConfigKeys([]string{cc.Detail}) {
+				if cat != "" {
+					cm[cat+":"+k] = true
+				} else {
+					cm[k] = true
+				}
+			}
 		}
 		fps[i] = fpInfo{files: fm, cfgKeys: cm, repos: rm, ts: relItemTime(it), id: it.TaskID}
 	}
@@ -1294,10 +2137,13 @@ func buildDeterministicReleaseAnalysis(scopeLabel string, chosen, unselected []d
 
 	for _, it := range chosen {
 		if it.Release.Blocked {
-			warnings = append(warnings, fmt.Sprintf("⛔ 「%s」当前处于返工/未就绪状态（%s），请确认是否移出本次发布", it.Title, it.Release.BlockedReason))
+			warnings = append(warnings, fmt.Sprintf("返工阻塞：「%s」当前未就绪（%s），请确认是否移出本次发布", it.Title, it.Release.BlockedReason))
+		}
+		if !it.Release.VerifiedByUser && len(it.Release.ExtractWarnings) > 0 {
+			warnings = append(warnings, fmt.Sprintf("待人工核对：「%s」（%s）", it.Title, strings.Join(it.Release.ExtractWarnings, "；")))
 		}
 		if it.StaleCommits > 0 {
-			warnings = append(warnings, fmt.Sprintf("⏱ 「%s」入清单后关联仓库已前进 +%d 个提交，发布前请核对最新主干/分支代码", it.Title, it.StaleCommits))
+			warnings = append(warnings, fmt.Sprintf("提交落后：「%s」入清单后关联仓库已前进 +%d 个提交，发布前请核对最新代码", it.Title, it.StaleCommits))
 		}
 		for _, ov := range it.Overlaps {
 			sharedAll := make([]string, 0, len(ov.SharedFiles)+len(ov.SharedConfigs))
@@ -1306,7 +2152,7 @@ func buildDeterministicReleaseAnalysis(scopeLabel string, chosen, unselected []d
 			reason := strings.Join(sharedAll, ", ")
 
 			if ov.NewerThanSelf && ov.OtherStage == string(domain.ReleaseStageReleasedProd) {
-				warnings = append(warnings, fmt.Sprintf("🔥 线上热修叠加风险：「%s」入清单后，已直发/已上线的「%s」也修改了 %s，发布前务必先拉取生产主干并合入冲突", it.Title, ov.OtherTaskTitle, reason))
+				warnings = append(warnings, fmt.Sprintf("线上热修叠加风险：「%s」入清单后，已直发/已上线的「%s」也修改了 %s，发布前务必先拉取生产主干并合入冲突", it.Title, ov.OtherTaskTitle, reason))
 				continue
 			}
 			if ov.NewerThanSelf && chosenMap[ov.OtherTaskID] {
@@ -1314,16 +2160,16 @@ func buildDeterministicReleaseAnalysis(scopeLabel string, chosen, unselected []d
 					configDecisions = append(configDecisions, fmt.Sprintf("配置重叠（%s）：「%s」之后被「%s」再次修改，请以后者最终值为准", strings.Join(ov.SharedConfigs, ", "), it.Title, ov.OtherTaskTitle))
 				}
 				if len(ov.SharedFiles) > 0 {
-					warnings = append(warnings, fmt.Sprintf("⚡ 代码叠加：「%s」与后续「%s」共同改动了 %s，已按最新顺序归并", it.Title, ov.OtherTaskTitle, strings.Join(ov.SharedFiles, ", ")))
+					warnings = append(warnings, fmt.Sprintf("代码叠加：「%s」与后续「%s」共同改动了 %s，已按最新顺序归并", it.Title, ov.OtherTaskTitle, strings.Join(ov.SharedFiles, ", ")))
 				}
 			}
 			if !chosenMap[ov.OtherTaskID] {
 				if other, ok := unselectedMap[ov.OtherTaskID]; ok {
 					coupledIDs[other.TaskID] = true
 					if isPartial {
-						warnings = append(warnings, fmt.Sprintf("⚠️ 部分发布耦合风险：已选「%s」与未勾选的「%s」重叠修改了 %s，单独发布可能连带上线或冲突", it.Title, other.Title, reason))
+						warnings = append(warnings, fmt.Sprintf("部分发布耦合风险：已选「%s」与未勾选的「%s」重叠修改了 %s，单独发布可能连带上线或冲突", it.Title, other.Title, reason))
 					} else if other.Release.Blocked {
-						warnings = append(warnings, fmt.Sprintf("⚠️ 关联返工风险：已选「%s」与返工中的「%s」重叠修改了 %s，请核实代码隔离", it.Title, other.Title, reason))
+						warnings = append(warnings, fmt.Sprintf("关联返工风险：已选「%s」与返工中的「%s」重叠修改了 %s，请核实代码隔离", it.Title, other.Title, reason))
 					}
 				}
 			}
@@ -1365,9 +2211,19 @@ func buildDeterministicReleaseAnalysis(scopeLabel string, chosen, unselected []d
 				plan.MRs = relDedupeStrings(append(plan.MRs, mrLbl), 20)
 			}
 			plan.TaskTitles = relDedupeStrings(append(plan.TaskTitles, it.Title), 30)
+			for _, orig := range it.Origins {
+				lbl := strings.TrimSpace(orig.ExternalID)
+				if lbl == "" {
+					lbl = strings.TrimSpace(orig.SourceLabel)
+				}
+				if lbl != "" && lbl != "拆分任务" && lbl != "手动登记发布项" {
+					plan.OriginLabels = relDedupeStrings(append(plan.OriginLabels, lbl+" "+orig.Title), 30)
+				}
+			}
 			if !multiRepoTask || idxR == 0 {
 				plan.Configs = relDedupeStrings(append(plan.Configs, it.Release.Configs...), 24)
 				plan.Migrations = relDedupeStrings(append(plan.Migrations, it.Release.Migrations...), 24)
+				plan.CustomChanges = relDedupeCustomChanges(append(plan.CustomChanges, it.Release.CustomChanges...), 24)
 				plan.Dependencies = relDedupeStrings(append(plan.Dependencies, it.Release.Dependencies...), 16)
 			}
 			if r.AheadCommits > plan.StaleCommits {
@@ -1378,7 +2234,7 @@ func buildDeterministicReleaseAnalysis(scopeLabel string, chosen, unselected []d
 			}
 			if r.DriftWarning != "" {
 				plan.CouplingRisks = relDedupeStrings(append(plan.CouplingRisks, r.DriftWarning), 8)
-				warnings = append(warnings, fmt.Sprintf("⚠️ 仓库漂移（%s）：%s", rName, r.DriftWarning))
+				warnings = append(warnings, fmt.Sprintf("仓库漂移（%s）：%s", rName, r.DriftWarning))
 			}
 		}
 
@@ -1437,9 +2293,39 @@ func buildReleaseAnalysisPrompt(chosen, unselected []domain.ReleaseItemView, bas
 	sb.WriteString("【拟发布任务明细（按入清单时间先后排序）】\n")
 	for idx, it := range chosen {
 		sb.WriteString(fmt.Sprintf("%d. [%s] %s (入清单:%s)\n", idx+1, it.TaskID, it.Title, relItemTime(it).Local().Format("01-02 15:04")))
+		if len(it.Origins) > 0 {
+			var origParts []string
+			for _, o := range it.Origins {
+				tag := strings.TrimSpace(o.SourceLabel)
+				if o.ExternalID != "" && !strings.Contains(tag, o.ExternalID) {
+					if tag != "" {
+						tag += " · " + o.ExternalID
+					} else {
+						tag = o.ExternalID
+					}
+				}
+				if tag != "" {
+					origParts = append(origParts, fmt.Sprintf("[%s] %s", tag, o.Title))
+				} else {
+					origParts = append(origParts, o.Title)
+				}
+			}
+			sb.WriteString("   - 关联原始待办: " + strings.Join(origParts, "；") + "\n")
+		}
+		if it.Description != "" {
+			dClip := it.Description
+			if len([]rune(dClip)) > 360 {
+				dClip = string([]rune(dClip)[:360]) + "…"
+			}
+			sb.WriteString("   - 原始需求背景: " + strings.ReplaceAll(dClip, "\n", " ") + "\n")
+		}
 		for _, r := range it.Release.Repos {
-			sb.WriteString(fmt.Sprintf("   - 仓库:%s 分支:%s(当前:%s) 快照Commit:%s(当前HEAD:%s, 前进+%d)\n",
-				r.Name, r.Branch, r.CurrentBranch, r.Commit, r.CurrentHead, r.AheadCommits))
+			mrPart := ""
+			if r.MRID != "" {
+				mrPart = " MR:#" + r.MRID
+			}
+			sb.WriteString(fmt.Sprintf("   - 仓库:%s 分支:%s(当前:%s) 快照Commit:%s(当前HEAD:%s, 前进+%d)%s\n",
+				r.Name, r.Branch, r.CurrentBranch, r.Commit, r.CurrentHead, r.AheadCommits, mrPart))
 		}
 		if len(it.Release.Configs) > 0 {
 			sb.WriteString("   - 配置变更: " + strings.Join(it.Release.Configs, "；") + "\n")
@@ -1447,14 +2333,28 @@ func buildReleaseAnalysisPrompt(chosen, unselected []domain.ReleaseItemView, bas
 		if len(it.Release.Migrations) > 0 {
 			sb.WriteString("   - SQL/脚本: " + strings.Join(it.Release.Migrations, "；") + "\n")
 		}
+		if len(it.Release.CustomChanges) > 0 {
+			var ccParts []string
+			for _, cc := range it.Release.CustomChanges {
+				ccParts = append(ccParts, fmt.Sprintf("[%s] %s", cc.Category, cc.Detail))
+			}
+			sb.WriteString("   - 扩展变更(Kafka/ES等): " + strings.Join(ccParts, "；") + "\n")
+		}
 		if len(it.Release.Dependencies) > 0 {
 			sb.WriteString("   - 依赖/顺序: " + strings.Join(it.Release.Dependencies, "；") + "\n")
 		}
 		if it.Release.Notes != "" {
 			sb.WriteString("   - 备注: " + it.Release.Notes + "\n")
 		}
-		if it.Summary != "" {
-			sb.WriteString("   - 成果摘要: " + it.Summary + "\n")
+		sumCtx := it.FullSummary
+		if sumCtx == "" {
+			sumCtx = it.Summary
+		}
+		if len([]rune(sumCtx)) > 600 {
+			sumCtx = string([]rune(sumCtx)[:600]) + "…"
+		}
+		if sumCtx != "" {
+			sb.WriteString("   - 交付与验收摘要: " + strings.ReplaceAll(sumCtx, "\n", " ") + "\n")
 		}
 	}
 	if len(unselected) > 0 {
@@ -1556,6 +2456,9 @@ func renderReleaseTechMarkdown(res domain.ReleaseAnalysisResult, chosen []domain
 		if len(meta) > 0 {
 			sb.WriteString("- " + strings.Join(meta, " · ") + "\n")
 		}
+		if len(rp.OriginLabels) > 0 {
+			sb.WriteString("- 关联待办：" + strings.Join(rp.OriginLabels, "；") + "\n")
+		}
 		if len(rp.TaskTitles) > 0 {
 			sb.WriteString("- 包含任务：" + strings.Join(rp.TaskTitles, "；") + "\n")
 		}
@@ -1569,6 +2472,12 @@ func renderReleaseTechMarkdown(res domain.ReleaseAnalysisResult, chosen []domain
 			sb.WriteString("- SQL / 脚本：\n")
 			for _, m := range rp.Migrations {
 				sb.WriteString("  - " + m + "\n")
+			}
+		}
+		if len(rp.CustomChanges) > 0 {
+			sb.WriteString("- 扩展变更（中间件 / 基础设施）：\n")
+			for _, cc := range rp.CustomChanges {
+				sb.WriteString(fmt.Sprintf("  - [%s] %s\n", cc.Category, cc.Detail))
 			}
 		}
 		if len(rp.Dependencies) > 0 {

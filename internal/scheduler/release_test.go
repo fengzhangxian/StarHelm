@@ -415,3 +415,177 @@ func TestReleaseCenterHardenedEdgeCases(t *testing.T) {
 		t.Fatalf("expected empty TaskIDs MarkTasksReleased to mark 2 pending tasks, got %d err=%v", markedAll, err)
 	}
 }
+
+func TestReleaseExtractionBaselineSummaryOriginsAndCustomChanges(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, nil, sources.NewSyncer(st), nil, nil, nil)
+	untouchedDir := initTestGitRepoForRelease(t)
+	_, baseHead, _ := relGitBranchAndHead(ctx, untouchedDir)
+	now := time.Now().UTC()
+
+	// Reproduce real-world batch_1f41cf86 case:
+	// - Started in untouched workspace repo with pre-existing dirty SQL/junk files
+	// - Actual delivery happened in another repo (oona-web) via Codeup MR #127 -> main (743299f2)
+	// - Summary has Markdown table & "三态联动" (NOT a deploy dependency!) + Kafka/ES changes
+	tBatch := domain.Task{
+		ID:          "batch_real_1",
+		ExternalID:  "batch_real_1",
+		Source:      domain.SourceLocal,
+		SourceLabel: "批量 2 项",
+		Title:       "批处理：素材后台-选择素材时加个全选单页 等 2 项",
+		Description: "### 1. [云效 · WTFP-1485] 素材后台-选择素材时加个全选单页\n原任务链接：https://devops.aliyun.com/projex/project/abc/workitem/12345\n\n### 2. [拆分任务] 回归测试与验收\n验证所有分页场景。",
+		Status:      domain.StatusDone,
+		IsCodeTask:  true,
+		RepoPath:    untouchedDir,
+		Files: []domain.FileChange{
+			{Path: ".claude", Add: "+new", Del: "-0"},
+			{Path: "NUL", Add: "+new", Del: "-0"},
+			{Path: "db/V20261104__sync_test_schema_for_production.sql", Add: "+new", Del: "-0"},
+		},
+		Baseline: &domain.WorkspaceBaseline{
+			RepoPath: untouchedDir,
+			Commit:   baseHead,
+			Branch:   "release/prod-test",
+			PreExistingDirty: map[string]string{
+				".claude/worktrees/agent-1":                       "dir",
+				"NUL":                                             "e3b0c442",
+				"db/V20261104__sync_test_schema_for_production.sql": "852a4629",
+			},
+			CapturedAt: now.Add(-10 * time.Minute),
+		},
+		Subtasks: []domain.BatchSubtask{
+			{TaskID: "sub_1", Title: "素材后台-选择素材时加个全选单页", SourceLbl: "云效 · WTFP-1485", Done: true},
+			{TaskID: "sub_2", Title: "回归测试与验收", SourceLbl: "拆分任务", Done: true},
+		},
+		Summary: strings.Join([]string{
+			"已完成 **WTFP-1485（素材后台-选择素材时加个全选单页）** 交付。",
+			"| 样式与单测 | [formal-catalog.css](file:///D:/work/oona-web/public/legacy/formal-catalog.css) | 回归测试 |",
+			"- **三态联动**：单项取消勾选后自动切为半选态。",
+			"- 流水线 `iot-web-oona-aliyun-ack-test` 运行 `#124` 状态：`SUCCESS`。",
+			"- 云效 MR：已创建 [MR #127](https://codeup.aliyun.com/org/app/oona-web/change/127) 并合入 `main`，合并提交号：`743299f204461dd2644d07951eed163373ac8e09`。",
+			"- Kafka 新增 Topic `oona.material.events`（6 分区），Elasticsearch 索引 `oona_materials_v2` 新增 mapping 字段。",
+		}, "\n"),
+		CompletedAt: &now,
+		CreatedAt:   now.Add(-5 * time.Minute),
+		UpdatedAt:   now,
+	}
+	if err := st.SaveTask(ctx, tBatch); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := sched.StageTaskRelease(ctx, "batch_real_1", domain.ReleaseStagePendingProd, "v1.3.0", "", false)
+	if err != nil {
+		t.Fatalf("StageTaskRelease batch_real_1: %v", err)
+	}
+	// 1. Untouched baseline workspace & pre-existing SQL/junk must be excluded; real oona-web MR #127 extracted!
+	if len(rec.Repos) != 1 || rec.Repos[0].Name != "oona-web" || rec.Repos[0].MRID != "127" || rec.Repos[0].Branch != "main" || rec.Repos[0].Commit != "743299f2" {
+		t.Fatalf("expected sole real repo oona-web MR #127 main@743299f2, got %+v", rec.Repos)
+	}
+	if len(rec.Migrations) != 0 {
+		t.Fatalf("pre-existing baseline SQL must NOT leak into Migrations, got %v", rec.Migrations)
+	}
+	if len(rec.Dependencies) != 0 {
+		t.Fatalf("generic UI '三态联动' must NOT leak into Dependencies, got %v", rec.Dependencies)
+	}
+	for _, vp := range rec.VerifyPoints {
+		if strings.Contains(vp, "file:///") || strings.HasPrefix(vp, "|") {
+			t.Fatalf("raw Markdown table or file:/// path leaked into VerifyPoints: %q", vp)
+		}
+	}
+	// 2. Kafka & Elasticsearch auto-extracted into flexible CustomChanges!
+	hasKafka, hasES := false, false
+	for _, cc := range rec.CustomChanges {
+		if cc.Category == "Kafka" {
+			hasKafka = true
+		}
+		if cc.Category == "Elasticsearch" {
+			hasES = true
+		}
+	}
+	if !hasKafka || !hasES {
+		t.Fatalf("expected Kafka & Elasticsearch in CustomChanges, got %+v", rec.CustomChanges)
+	}
+
+	// 3. Origins provenance & custom-change overlap detection!
+	tOtherKafka := domain.Task{
+		ID: "t_kafka_2", ExternalID: "t_kafka_2", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "调整素材事件分区",
+		Release: &domain.ReleaseRecord{
+			Stage:         domain.ReleaseStagePendingProd,
+			CustomChanges: []domain.ReleaseCustomChange{{Category: "Kafka", Detail: "Topic oona.material.events 扩容至 12 分区"}},
+			StagedAt:      &now,
+			UpdatedAt:     now.Add(time.Minute),
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	_ = st.SaveTask(ctx, tOtherKafka)
+
+	view, err := sched.ListReleaseCenter(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batchView *domain.ReleaseItemView
+	for i := range view.Pending {
+		if view.Pending[i].TaskID == "batch_real_1" {
+			batchView = &view.Pending[i]
+		}
+	}
+	if batchView == nil {
+		t.Fatal("batch_real_1 missing from ReleaseCenterView")
+	}
+	if len(batchView.Origins) != 2 || batchView.Origins[0].ExternalID != "WTFP-1485" || !strings.Contains(batchView.Origins[0].SourceURL, "devops.aliyun.com") {
+		t.Fatalf("expected enriched WTFP-1485 origin with Yunxiao URL, got %+v", batchView.Origins)
+	}
+	if batchView.Description == "" || batchView.FullSummary == "" {
+		t.Fatal("expected full Description and FullSummary context on ReleaseItemView")
+	}
+	if len(batchView.Overlaps) == 0 {
+		t.Fatalf("expected Kafka topic oona.material.events overlap with t_kafka_2, got none")
+	}
+
+	// 4. Negation & code-class guard: "无需修改 Apollo 配置 / 无需执行 SQL / 修复 KafkaConsumer 空指针" -> ZERO false positives!
+	tNeg := domain.Task{
+		ID:          "t_neg_guard",
+		ExternalID:  "t_neg_guard",
+		Source:      domain.SourceLocal,
+		Status:      domain.StatusDone,
+		IsCodeTask:  true,
+		Title:       "修复消息消费空指针",
+		Summary:     "本次无需修改 Apollo 配置，也无需执行 SQL 迁移脚本；仅修复了 KafkaConsumer 和 RedisTemplate 回调中的空指针异常，并合入 main（合并提交号：abcdef12）。",
+		CompletedAt: &now,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	_ = st.SaveTask(ctx, tNeg)
+	negRec, err := sched.StageTaskRelease(ctx, "t_neg_guard", domain.ReleaseStagePendingProd, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(negRec.Configs) != 0 || len(negRec.Migrations) != 0 || len(negRec.CustomChanges) != 0 {
+		t.Fatalf("negation/code-ref summary must produce zero false changes, got configs=%v migs=%v custom=%v", negRec.Configs, negRec.Migrations, negRec.CustomChanges)
+	}
+	if len(negRec.ExtractWarnings) == 0 {
+		t.Fatalf("expected rule-extracted unverified record to carry ExtractWarnings")
+	}
+
+	// 5. AI structured extraction merge preserves local Dir/MRURL + propagates AI uncertainties + 1-click ConfirmOnly clears warnings!
+	aiRaw := `{"repos":[{"name":"oona-web","branch":"main","commit":"743299f2"}],"configs":["apollo: material.page.size=60"],"migrations":[],"customChanges":[{"category":"Nacos","detail":"更新灰度开关 gray.ratio=10%"}],"dependencies":[],"verifyPoints":["验证三类素材单页全选"],"uncertainties":["请确认测试环境 Nacos 与生产命名空间一致"]}`
+	merged, ok := mergeAIExtractedManifest(tBatch, *rec, aiRaw, "test-ai")
+	if !ok || merged.ExtractSource != "ai:test-ai" || len(merged.CustomChanges) != 1 || merged.CustomChanges[0].Category != "Nacos" {
+		t.Fatalf("unexpected AI merged manifest: ok=%v rec=%+v", ok, merged)
+	}
+	if len(merged.Repos) != 1 || merged.Repos[0].MRID != "127" {
+		t.Fatalf("expected AI merge to preserve verified MRID #127 from deterministic repo, got %+v", merged.Repos)
+	}
+	if len(merged.ExtractWarnings) == 0 || !strings.Contains(strings.Join(merged.ExtractWarnings, " "), "Nacos") {
+		t.Fatalf("expected AI uncertainty warning to propagate, got %v", merged.ExtractWarnings)
+	}
+	confirmedTask, err := sched.SaveReleaseManifest(ctx, domain.SaveReleaseManifestRequest{TaskID: "t_neg_guard", ConfirmOnly: true})
+	if err != nil || !confirmedTask.Release.VerifiedByUser || len(confirmedTask.Release.ExtractWarnings) != 0 {
+		t.Fatalf("expected ConfirmOnly to mark VerifiedByUser and clear warnings, got %+v err=%v", confirmedTask, err)
+	}
+}

@@ -79,6 +79,10 @@
     searchQuery: '',
     showHistory: (() => { try { return localStorage.getItem('starhelm_pref_show_history') === '1'; } catch (_) { return false; } })(),
     showShelved: (() => { try { return localStorage.getItem('starhelm_pref_show_shelved') !== '0'; } catch (_) { return true; } })(),
+    showAttn: (() => { try { return localStorage.getItem('starhelm_pref_show_attn') !== '0'; } catch (_) { return true; } })(),
+    showActive: (() => { try { return localStorage.getItem('starhelm_pref_show_active') !== '0'; } catch (_) { return true; } })(),
+    showInbox: (() => { try { return localStorage.getItem('starhelm_pref_show_inbox') !== '0'; } catch (_) { return true; } })(),
+    showArchivedGrp: (() => { try { return localStorage.getItem('starhelm_pref_show_archived_grp') !== '0'; } catch (_) { return true; } })(),
     dashDays: (() => { try { const n = Number(localStorage.getItem('starhelm_pref_dash_days')); return [7, 14, 30].includes(n) ? n : 7; } catch (_) { return 7; } })(),
     dashStats: null,
     dashLoading: false,
@@ -1234,38 +1238,38 @@
     const isLight = th.mode === 'light';
     const lowGlass = glassEnabled && rawOp < 45;
 
-    // Smooth perceptual curve: honors low-opacity glass sliders faithfully (e.g. 26% -> genuinely translucent
-    // Windows 11 DWM Acrylic frosted glass across sidebar, center stage, live terminal, and inspector alike!).
-    const pStage = Math.pow(op, isLight ? 0.42 : 0.56);
-    const pChrome = Math.pow(op, isLight ? 0.40 : 0.52);
-    const stageOp = glassEnabled ? (op === 0 ? (isLight ? 0.18 : 0.14) : pStage) : 1;
-    const chromeOp = glassEnabled ? (op === 0 ? 0.08 : Math.min(1, pChrome * 0.92 + 0.06)) : 1;
+    // Smooth perceptual curve: honors low-opacity glass sliders faithfully in BOTH Dark & Light modes
+    // without double-stacking child panels into solid white (so Windows 11 DWM Acrylic shines through!).
+    const pStage = Math.pow(op, isLight ? 0.78 : 0.56);
+    const pChrome = Math.pow(op, isLight ? 0.72 : 0.52);
+    const stageOp = glassEnabled ? (op === 0 ? (isLight ? 0.10 : 0.14) : pStage) : 1;
+    const chromeOp = glassEnabled ? (op === 0 ? 0.08 : Math.min(1, pChrome * 0.90 + 0.06)) : 1;
     const stageHiOp = glassEnabled ? (op === 0 ? 0.06 : Math.min(1, pStage * 0.88 + 0.06)) : 1;
-    const cardOp = glassEnabled ? (op === 0 ? (isLight ? 0.22 : 0.12) : Math.min(1, pChrome * 0.68 + (isLight ? 0.20 : 0.10))) : 0.94;
-    const outOp = glassEnabled ? (op === 0 ? (isLight ? 0.26 : 0.14) : Math.min(1, pChrome * 0.64 + (isLight ? 0.24 : 0.14))) : 0.96;
-    const subOp = glassEnabled ? (op === 0 ? (isLight ? 0.16 : 0.08) : Math.min(1, pChrome * 0.56 + (isLight ? 0.20 : 0.10))) : 0.88;
-    const inputOp = glassEnabled ? (op === 0 ? (isLight ? 0.20 : 0.12) : Math.min(1, pChrome * 0.60 + (isLight ? 0.22 : 0.12))) : 0.94;
-    const modalOp = glassEnabled ? (op === 0 ? (isLight ? 0.68 : 0.62) : Math.min(1, pChrome * 0.30 + (isLight ? 0.68 : 0.64))) : 1;
-    const barOp = glassEnabled ? (op === 0 ? 0.06 : Math.min(1, pChrome * 0.84 + 0.06)) : 0.96;
-    // Live Terminal adapts naturally to both Dark and Light themes (using the active theme's elevated/panel RGB
-    // in Light Mode instead of a jarring black box, while staying transparent in dark glass mode!).
+    const cardOp = glassEnabled ? (op === 0 ? 0.10 : Math.min(0.86, pChrome * (isLight ? 0.46 : 0.68) + (isLight ? 0.06 : 0.10))) : 0.94;
+    const outOp = glassEnabled ? (op === 0 ? 0.14 : Math.min(0.88, pChrome * (isLight ? 0.48 : 0.64) + (isLight ? 0.10 : 0.14))) : 0.96;
+    const subOp = glassEnabled ? (op === 0 ? 0.06 : Math.min(0.78, pChrome * (isLight ? 0.38 : 0.56) + (isLight ? 0.05 : 0.10))) : 0.88;
+    const inputOp = glassEnabled ? (op === 0 ? 0.08 : Math.min(0.82, pChrome * (isLight ? 0.44 : 0.60) + (isLight ? 0.06 : 0.12))) : 0.94;
+    const modalOp = glassEnabled ? (op === 0 ? (isLight ? 0.64 : 0.62) : Math.min(0.96, pChrome * 0.30 + (isLight ? 0.64 : 0.64))) : 1;
+    // .session-bar sits inside .main-stage, so keep it a subtle tint when glass is enabled (no double-stacking!).
+    const barOp = glassEnabled ? (op === 0 ? 0.04 : Math.min(0.32, pChrome * 0.24 + 0.04)) : 0.96;
+    // Live Terminal adapts naturally to both Dark and Light themes without stacking an opaque sheet over .main-stage!
     const termRgb = isLight ? tk.elevRgb : tk.bgRgb;
     const termShellOp = glassEnabled
-      ? (isLight ? Math.min(0.94, pStage * 0.36 + 0.56) : 0.00)
+      ? (isLight ? (op === 0 ? 0.00 : Math.min(0.22, pStage * 0.20)) : 0.00)
       : (isLight ? 0.98 : 0.98);
     const matrixPaneOp = glassEnabled
-      ? (isLight ? (op === 0 ? 0.14 : Math.min(0.42, pStage * 0.30 + 0.08)) : (op === 0 ? 0.04 : Math.min(0.22, pStage * 0.16)))
+      ? (isLight ? (op === 0 ? 0.08 : Math.min(0.34, pStage * 0.26 + 0.05)) : (op === 0 ? 0.04 : Math.min(0.22, pStage * 0.16)))
       : 1;
     // Lightweight child tint for panels nested inside .main-stage so they never double-stack to opaque bands!
     const panelTintOp = glassEnabled
-      ? (op === 0 ? 0.05 : Math.min(0.28, pChrome * 0.22 + 0.04))
+      ? (op === 0 ? 0.04 : Math.min(0.26, pChrome * 0.20 + 0.04))
       : 0.96;
-    const lightRowOp = glassEnabled ? Math.min(0.86, pChrome * 0.48 + 0.34) : 0.86;
-    const lightRowHoverOp = glassEnabled ? Math.min(0.96, lightRowOp + 0.14) : 0.98;
-    const termChromeOp = glassEnabled ? (isLight ? Math.min(0.90, pChrome * 0.38 + 0.50) : (op === 0 ? 0.03 : Math.min(0.16, pStage * 0.12 + 0.02))) : (isLight ? 0.96 : 0.14);
-    const termInputOp = glassEnabled ? (isLight ? Math.min(0.96, pStage * 0.32 + 0.62) : (op === 0 ? 0.05 : Math.min(0.22, pStage * 0.16 + 0.03))) : (isLight ? 0.99 : 0.24);
-    const termPanelOp = glassEnabled ? (isLight ? Math.min(0.94, pChrome * 0.34 + 0.58) : (op === 0 ? 0.14 : Math.min(0.56, pChrome * 0.42 + 0.10))) : (isLight ? 0.98 : 0.95);
-    const termSubOp = glassEnabled ? (isLight ? Math.min(0.86, pChrome * 0.34 + 0.48) : (op === 0 ? 0.04 : Math.min(0.24, pChrome * 0.18 + 0.04))) : (isLight ? 0.95 : 0.55);
+    const lightRowOp = glassEnabled ? (op === 0 ? 0.08 : Math.min(0.46, pChrome * 0.34 + 0.06)) : 0.86;
+    const lightRowHoverOp = glassEnabled ? Math.min(0.68, lightRowOp + 0.16) : 0.98;
+    const termChromeOp = glassEnabled ? (isLight ? (op === 0 ? 0.04 : Math.min(0.26, pChrome * 0.20 + 0.03)) : (op === 0 ? 0.03 : Math.min(0.16, pStage * 0.12 + 0.02))) : (isLight ? 0.96 : 0.14);
+    const termInputOp = glassEnabled ? (isLight ? (op === 0 ? 0.06 : Math.min(0.34, pStage * 0.26 + 0.05)) : (op === 0 ? 0.05 : Math.min(0.22, pStage * 0.16 + 0.03))) : (isLight ? 0.99 : 0.24);
+    const termPanelOp = glassEnabled ? (isLight ? (op === 0 ? 0.14 : Math.min(0.56, pChrome * 0.42 + 0.10)) : (op === 0 ? 0.14 : Math.min(0.56, pChrome * 0.42 + 0.10))) : (isLight ? 0.98 : 0.95);
+    const termSubOp = glassEnabled ? (isLight ? (op === 0 ? 0.04 : Math.min(0.22, pChrome * 0.16 + 0.04)) : (op === 0 ? 0.04 : Math.min(0.24, pChrome * 0.18 + 0.04))) : (isLight ? 0.95 : 0.55);
     const blurStrength = cfg.blurStrength || 'standard';
     // Skip expensive CSS backdrop-filter compositing at near-opaque (>=96%) slider values
     const blurCss = (!glassEnabled || rawOp >= 96)
@@ -1334,6 +1338,7 @@
   --accent-fg: ${accentFg};
   --glow-alpha: ${tk.glow};
   --glass-opacity: ${stageOp.toFixed(3)};
+  --glass-blur: ${blurCss};
   --stage-opacity: ${stageOp.toFixed(3)};
   --chrome-opacity: ${chromeOp.toFixed(3)};
   --card-opacity: ${cardOp.toFixed(3)};
@@ -2914,7 +2919,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.srcFilter, ui.catFilter, ui.timeFilter,
       ui.prioFilter, ui.reqFilter, ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0,
       ui.sortBy, ui.sortDir, ui.searchQuery,
-      ui.showHistory ? 1 : 0, ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0, ui.showArchived ? 1 : 0, ui.batchChecked.join(','),
+      ui.showHistory ? 1 : 0, ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
+      ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
+      ui.showArchived ? 1 : 0, ui.batchChecked.join(','),
       smartStateSig
     ].join('|');
     const uiStatePart = `${ui.canvasMode}|${ui.selectedId}|${uiStructPart}`;
@@ -3184,54 +3191,61 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     let freshStagger = 0;
+    const sbChevSvg = '<svg class="sb-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 2.75 7.5 6 4.25 9.25"/></svg>';
+    const sbArchiveIco = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>';
+    const sbGroupHd = ({ id = '', key, title, count, expanded, tone = '', cntId = '', rightHtml = '' }) => `
+      <div class="sb-group-hd${expanded ? ' is-open' : ' is-collapsed'}">
+        <button type="button" class="sb-group-toggle"${id ? ` id="${id}"` : ''} data-toggle-sb-group="${key}" aria-expanded="${expanded ? 'true' : 'false'}">
+          ${sbChevSvg}
+          ${tone ? `<i class="sb-grp-dot is-${tone}"></i>` : ''}
+          <span class="sb-group-title">${title}</span>
+          <span class="sb-cnt"${cntId ? ` id="${cntId}"` : ''}>${count}</span>
+        </button>
+        ${rightHtml ? `<div class="sb-group-acts">${rightHtml}</div>` : ''}
+      </div>`;
+
     sbScrollEl.innerHTML = `
       ${dwsBannerHTML}
       ${activeFilterStrip}
       <div class="sb-group${shelved.length ? '' : ' is-empty-shelved'}" id="sbShelvedGroup">
         ${shelved.length ? `
-          <div class="sb-group-hd">
-            <span class="sb-group-hd-l">搁置 <span class="sb-cnt">${shelved.length}</span></span>
-            <button class="sb-mini-act" id="btnToggleShelved">${ui.showShelved ? '收起' : '展开'}</button>
-          </div>
+          ${sbGroupHd({ id: 'btnToggleShelved', key: 'shelved', title: '搁置', count: shelved.length, expanded: ui.showShelved, tone: 'shelved' })}
           ${ui.showShelved ? shelved.map(t => rowHTML(t, 0)).join('') : ''}
         ` : ''}
-        <div class="sb-drop-zone is-shelve-zone" id="sbShelvedDropZone">⏸ 拖到此处搁置（关闭 Orca 会话，保留续聊上下文）</div>
+        <div class="sb-drop-zone is-shelve-zone" id="sbShelvedDropZone">拖到此处搁置</div>
       </div>
       ${attn.length ? (() => {
         const revCnt = attn.filter(x => x.st === 'review').length;
-        return `<div class="sb-group" id="sbAttnGroup"><div class="sb-group-hd"><span class="sb-group-hd-l">需要你确认 <span class="sb-cnt">${attn.length}</span></span>${revCnt >= 1 ? `<button type="button" class="sb-mini-act" data-sm-open-batch-close="1" title="勾选多条待验收任务批量生成评论并一键流转">批量验收 (${revCnt})</button>` : ''}</div>${attn.map(t => rowHTML(t, 0)).join('')}</div>`;
-      })() : '<div class="sb-group is-empty-restore" id="sbAttnGroup"><div class="sb-drop-zone is-restore-zone" id="sbRestoreReviewDrop">↩ 松手恢复到「待验收」</div></div>'}
-      ${active.length ? `<div class="sb-group"><div class="sb-group-hd"><span class="sb-group-hd-l">执行与排队 <span class="sb-cnt">${active.length}</span></span></div>${active.map(t => rowHTML(t, 0)).join('')}</div>` : ''}
+        const rightBtn = revCnt >= 1
+          ? `<button type="button" class="sb-mini-act" data-sm-open-batch-close="1" title="勾选多条待验收任务批量流转">批量验收${revCnt > 1 ? ` (${revCnt})` : ''}</button>`
+          : '';
+        return `<div class="sb-group" id="sbAttnGroup">${sbGroupHd({ key: 'attn', title: '需要你确认', count: attn.length, expanded: ui.showAttn, tone: 'attn', rightHtml: rightBtn })}${ui.showAttn ? attn.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
+      })() : '<div class="sb-group is-empty-restore" id="sbAttnGroup"><div class="sb-drop-zone is-restore-zone" id="sbRestoreReviewDrop">松手恢复到「待验收」</div></div>'}
+      ${active.length ? `<div class="sb-group">${sbGroupHd({ key: 'active', title: '执行与排队', count: active.length, expanded: ui.showActive, tone: 'active' })}${ui.showActive ? active.map(t => rowHTML(t, 0)).join('') : ''}</div>` : ''}
       <div class="sb-group" id="sbInboxGroup">
-        <div class="sb-group-hd">
-          <span class="sb-group-hd-l">待派发 <span class="sb-cnt" id="sbInboxCnt">${inbox.length}</span></span>
-          ${inbox.length > 1 ? `<button class="sb-mini-act" id="btnSelectAllInbox">${allChecked ? '取消多选' : '全选打包'}</button>` : ''}
-        </div>
-        ${inbox.length ? inbox.map(t => rowHTML(t, ui.freshIds.has(t.id) ? (freshStagger++) * 70 : 0)).join('') : `<div data-inbox-empty="1" style="padding:5px 10px;font-size:11.5px;color:var(--text-3)">收件箱已清空（点顶部 + 可新建临时任务）</div>`}
+        ${sbGroupHd({
+          key: 'inbox', title: '待派发', count: inbox.length, expanded: ui.showInbox, cntId: 'sbInboxCnt',
+          rightHtml: inbox.length > 1 ? `<button type="button" class="sb-mini-act" id="btnSelectAllInbox" title="${allChecked ? '取消多选' : '全选待派发任务打包'}">${allChecked ? '取消' : '全选'}</button>` : '',
+        })}
+        ${ui.showInbox ? (inbox.length ? inbox.map(t => rowHTML(t, ui.freshIds.has(t.id) ? (freshStagger++) * 70 : 0)).join('') : `<div data-inbox-empty="1" style="padding:5px 10px;font-size:11.5px;color:var(--text-3)">收件箱已清空</div>`) : ''}
       </div>
       ${history.length ? `
         <div class="sb-group">
-          <div class="sb-group-hd">
-            <span class="sb-group-hd-l">已完成与异常 <span class="sb-cnt">${history.length}</span></span>
-            <div style="display:flex;align-items:center;gap:4px">
-              ${archivableHistCnt > 0 ? `<button class="sb-mini-act" id="btnArchiveAllHistory" title="一键归档全部已完成/异常记录（保留回写失败项）">归档全部</button>` : ''}
-              <button class="sb-mini-act" id="btnToggleHistory">${ui.showHistory ? '收起' : '展开'}</button>
-            </div>
-          </div>
+          ${sbGroupHd({
+            id: 'btnToggleHistory', key: 'history', title: '已完成与异常', count: history.length, expanded: ui.showHistory,
+            rightHtml: archivableHistCnt > 0 ? `<button type="button" class="sb-icon-act" id="btnArchiveAllHistory" title="归档全部已完成/异常记录">${sbArchiveIco}</button>` : '',
+          })}
           ${ui.showHistory ? (
             shownHistory.map(t => rowHTML(t, 0)).join('') +
             (olderHistory.length > 0
-              ? `<button type="button" class="sb-hist-more" id="btnShowOlderHistory">${ui.showOlderHistory ? '仅显示近 7 天' : `显示 7 天前更早记录 (${olderHistory.length})`}</button>`
+              ? `<button type="button" class="sb-hist-more" id="btnShowOlderHistory">${ui.showOlderHistory ? '仅显示近 7 天' : `显示 7 天前 (${olderHistory.length})`}</button>`
               : '')
           ) : ''}
         </div>` : ''}
       ${archived.length ? `
         <div class="sb-group">
-          <div class="sb-group-hd">
-            <span class="sb-group-hd-l">已归档 <span class="sb-cnt">${archived.length}</span></span>
-            <span style="font-size:10.5px;color:var(--text-3)">右键可恢复</span>
-          </div>
-          ${archived.map(t => rowHTML(t, 0)).join('')}
+          ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp })}
+          ${ui.showArchivedGrp ? archived.map(t => rowHTML(t, 0)).join('') : ''}
         </div>` : ''}`;
     if (sbScrollEl && prevScrollTop > 0) sbScrollEl.scrollTop = prevScrollTop;
 
@@ -5615,8 +5629,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${canInteract ? `<span class="term-kbd-badge">⌨ 已就绪</span>` : ''}
           </div>
           <div class="term-hd-r">
-            <button type="button" class="term-btn" data-term-jump="prev" title="跳到上一轮提问">↑</button>
-            <button type="button" class="term-btn" data-term-jump="next" title="跳到下一轮提问">↓</button>
+            <button type="button" class="term-btn term-btn-ico" data-term-jump="prev" title="上一轮提问 / 回到顶部" aria-label="上一轮提问或回到顶部"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
+            <button type="button" class="term-btn term-btn-ico" data-term-jump="next" title="下一轮提问 / 回到底部" aria-label="下一轮提问或回到底部"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg></button>
             <button type="button" class="term-btn${ui.termCompactMode ? ' is-active' : ''}" id="btnToggleTermCompact" title="精简视图：隐藏思考过程与工具调用，只看对话与结论">${ui.termCompactMode ? '精简中' : '精简'}</button>
             ${canInteract ? `<button type="button" class="term-btn" data-load-term-hist="${esc(t.id)}" title="从 Orca 桌面端拉取完整早期滚动历史">早期记录</button>` : ''}
             <button type="button" class="term-btn" id="btnCopyTermScreen" data-copy-term="${esc(t.id)}" style="${t.liveScreen ? '' : 'display:none'}">复制画面</button>
@@ -7602,21 +7616,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
             <div class="review-dock-acts">
               ${window.StarHelmSmart?.renderReviewWorkbenchTrigger?.(t) || ''}
-              ${hasSummary && !showInlineOutcome ? `<button type="button" class="btn" data-open-outcome="${esc(t.id)}" title="打开宽屏阅读大窗查看完整成果与表格">✨ 成果全文 ⤢</button><button type="button" class="btn" data-copy-plain-summary="${esc(t.id)}" title="一键复制纯文本摘要">复制</button>` : ''}
               ${(() => {
                 if (!isReleaseEligibleTask(t) || t.release?.deployMode || (Array.isArray(t.release?.sourceTaskIds) && t.release.sourceTaskIds.length > 0)) return '';
                 const curStage = ui.drafts['rvrel:' + t.id] || defaultReleaseStageForTask(t);
                 const directHint = detectDirectProdHint(t);
-                return `<select id="rvReleaseStage" data-rv-rel-task="${esc(t.id)}" class="native-sel rv-rel-sel" style="height:26px;font-size:11.5px;max-width:176px" title="${directHint ? '检测到摘要已发布生产，已智能预选「已直发生产」' : '验收后自动释放会话，并按需记入发版中心'}">
-                  <option value="pending_prod" ${curStage === 'pending_prod' ? 'selected' : ''}>🚀 测试通过·待发生产</option>
-                  <option value="released_prod" ${curStage === 'released_prod' ? 'selected' : ''}>✅ 已直发生产·归档</option>
-                  <option value="none" ${curStage === 'none' ? 'selected' : ''}>仅完结不记发版</option>
-                </select>`;
+                const relOpts = [
+                  { val: 'pending_prod', label: '待发生产', dot: 'is-accent' },
+                  { val: 'released_prod', label: '已直发生产', dot: 'is-ok' },
+                  { val: 'none', label: '不记发版', dot: 'is-muted' },
+                ];
+                const curOpt = relOpts.find(o => o.val === curStage) || relOpts[0];
+                const icoChk = '<svg class="rv-rel-chk" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+                return `<div class="rv-rel-wrap" data-rv-rel-wrap="${esc(t.id)}">
+                  <input type="hidden" id="rvReleaseStage" data-rv-rel-task="${esc(t.id)}" value="${esc(curOpt.val)}" />
+                  <button type="button" class="btn rv-rel-trigger" data-rv-rel-toggle="${esc(t.id)}" aria-haspopup="listbox" aria-expanded="false" title="${directHint ? '已检测到生产发布记录，预选已直发生产' : '生产发布去向'}">
+                    <span class="rv-rel-dot ${curOpt.dot}"></span>
+                    <span class="rv-rel-label">${esc(curOpt.label)}</span>
+                    <svg class="rv-rel-chev" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 6.5L8 10l3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <div class="rv-rel-menu" role="listbox" aria-label="生产发布去向">
+                    ${relOpts.map(o => `<button type="button" class="rv-rel-opt${o.val === curOpt.val ? ' is-selected' : ''}" role="option" aria-selected="${o.val === curOpt.val ? 'true' : 'false'}" data-rv-rel-pick="${o.val}" data-rv-rel-task="${esc(t.id)}"><span class="rv-rel-opt-l"><span class="rv-rel-dot ${o.dot}"></span><span>${esc(o.label)}</span></span>${icoChk}</button>`).join('')}
+                  </div>
+                </div>`;
               })()}
-              ${canWB ? `<button class="btn primary is-cta-ok" data-accept="${esc(t.id)}" data-wb="1">验收并回写来源</button>` : ''}
-              <button class="btn ${!canWB ? 'primary is-cta-ok' : ''}" data-accept="${esc(t.id)}" data-wb="0">${canWB ? '仅本地完成' : '确认完成'}</button>
-              <button class="btn" data-shelve="${esc(t.id)}" title="暂时搁置，自动关闭关联会话并保留上下文">搁置</button>
-              <button class="btn" data-toggle-review-drawer="${esc(t.id)}">${drawerOpen ? '收起详情' : '编辑回写 / 重做'}</button>
+              ${canWB
+                ? `<button type="button" class="btn primary is-cta-ok" data-accept="${esc(t.id)}" data-wb="1">验收并回写</button>`
+                : `<button type="button" class="btn primary is-cta-ok" data-accept="${esc(t.id)}" data-wb="0">确认完成</button>`}
+              <div class="rv-more-wrap">
+                <button type="button" class="btn rv-more-btn${drawerOpen ? ' is-active' : ''}" data-rv-more-toggle="${esc(t.id)}" title="更多操作" aria-haspopup="menu" aria-label="更多操作"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
+                <div class="rv-more-menu" role="menu">
+                  ${hasSummary && !showInlineOutcome ? `
+                    <button type="button" class="rv-more-item" data-open-outcome="${esc(t.id)}"><span class="rv-mi-l"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>查看成果全文</span></button>
+                    <button type="button" class="rv-more-item" data-copy-plain-summary="${esc(t.id)}"><span class="rv-mi-l"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制纯文本摘要</span></button>
+                    <div class="rv-more-sep"></div>` : ''}
+                  ${canWB ? `<button type="button" class="rv-more-item" data-accept="${esc(t.id)}" data-wb="0"><span class="rv-mi-l"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>仅本地完成</span></button>` : ''}
+                  <button type="button" class="rv-more-item" data-shelve="${esc(t.id)}"><span class="rv-mi-l"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>搁置任务</span></button>
+                  <button type="button" class="rv-more-item" data-toggle-review-drawer="${esc(t.id)}"><span class="rv-mi-l"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg><span data-rv-drawer-lbl="1">${drawerOpen ? '收起回写 / 重做' : '编辑回写 / 退回重做'}</span></span></button>
+                </div>
+              </div>
             </div>
           </div>
           <div class="review-dock-drawer">
@@ -11979,6 +12016,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!e.target.closest?.('.sb-more-menu') || e.target.closest?.('.sb-more-item')) {
       document.querySelectorAll('.sb-more-menu.open').forEach(m => m.classList.remove('open'));
     }
+    if (!e.target.closest?.('.rv-more-wrap')) {
+      document.querySelectorAll('.rv-more-menu.open').forEach(m => m.classList.remove('open'));
+    }
+    if (!e.target.closest?.('.rv-rel-wrap')) {
+      document.querySelectorAll('.rv-rel-wrap.is-open').forEach(w => {
+        w.classList.remove('is-open');
+        w.querySelector('.rv-rel-trigger')?.setAttribute('aria-expanded', 'false');
+      });
+    }
     if ((ui.sortPanelOpen || ui.filterPanelOpen) && !e.target.closest('.sb-filter-bar')) {
       closeSidebarPopovers();
     }
@@ -12169,8 +12215,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.showOlderHistory = true;
         } else if (item.st === 'archived') {
           ui.showArchived = true;
+          ui.showArchivedGrp = true;
         } else if (item.st === 'shelved') {
           ui.showShelved = true;
+        } else if (item.st === 'inbox') {
+          ui.showInbox = true;
+        } else if (item.st === 'running' || item.st === 'queued') {
+          ui.showActive = true;
+        } else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') {
+          ui.showAttn = true;
         }
       }
       ui.selectedId = tid;
@@ -12190,14 +12243,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const qbay = e.target.closest('[data-quick-bay]');
     if (qbay && ui.selectedId) { openDispatchModal([ui.selectedId], qbay.dataset.quickBay); return; }
-    if (id === 'btnToggleHistory') { ui.showHistory = !ui.showHistory; saveUiPref('starhelm_pref_show_history', ui.showHistory); renderSidebar(); return; }
-    if (id === 'btnToggleShelved') { ui.showShelved = !ui.showShelved; saveUiPref('starhelm_pref_show_shelved', ui.showShelved); renderSidebar(); return; }
+    const grpToggle = e.target.closest?.('[data-toggle-sb-group]');
+    if (grpToggle) {
+      const gk = grpToggle.dataset.toggleSbGroup;
+      const map = {
+        shelved: ['showShelved', 'starhelm_pref_show_shelved'],
+        attn: ['showAttn', 'starhelm_pref_show_attn'],
+        active: ['showActive', 'starhelm_pref_show_active'],
+        inbox: ['showInbox', 'starhelm_pref_show_inbox'],
+        history: ['showHistory', 'starhelm_pref_show_history'],
+        archived: ['showArchivedGrp', 'starhelm_pref_show_archived_grp'],
+      };
+      const entry = map[gk];
+      if (entry) {
+        ui[entry[0]] = !ui[entry[0]];
+        saveUiPref(entry[1], ui[entry[0]]);
+        renderSidebar();
+      }
+      return;
+    }
     if (id === 'btnOpenShortcuts') { openModalLayer($('#shortcutsModal')); return; }
     if (id === 'closeShortcuts' || id === 'okShortcuts') { closeModalLayer($('#shortcutsModal')); return; }
     const jumpTaskBtn = e.target.closest('[data-jump-task]');
     if (jumpTaskBtn) {
       const tid = jumpTaskBtn.dataset.jumpTask;
-      if (tid) { saveDrafts(); ui.selectedId = tid; activatePanel('tasks'); }
+      if (tid) {
+        saveDrafts();
+        const item = (ui.snap?.tasks || []).find(x => x.id === tid);
+        if (item) {
+          if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; }
+          else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; }
+          else if (item.st === 'shelved') { ui.showShelved = true; }
+          else if (item.st === 'inbox') { ui.showInbox = true; }
+          else if (item.st === 'running' || item.st === 'queued') { ui.showActive = true; }
+          else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') { ui.showAttn = true; }
+        }
+        ui.selectedId = tid;
+        activatePanel('tasks');
+      }
       return;
     }
     const pinBtn = e.target.closest('[data-pin-task]');
@@ -12400,10 +12483,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (tJump) {
       const body = $('#termScreenBody');
       if (!body) return;
-      const prompts = [...body.querySelectorAll('.term-line.t-prompt')];
-      if (!prompts.length) { toast('当前终端暂无可跳转的提问轮次'); return; }
       const dir = tJump.dataset.termJump;
       const curTop = body.scrollTop;
+      const maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
+      const prompts = [...body.querySelectorAll('.term-line.t-prompt')];
       const bodyTop = body.getBoundingClientRect().top;
       const offsets = prompts.map(el => Math.round(el.getBoundingClientRect().top - bodyTop + curTop));
       let targetIdx = -1;
@@ -12411,21 +12494,50 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         for (let i = offsets.length - 1; i >= 0; i--) {
           if (offsets[i] < curTop - 16) { targetIdx = i; break; }
         }
-        if (targetIdx === -1) targetIdx = 0;
+        if (targetIdx !== -1) {
+          const el = prompts[targetIdx];
+          delete body.dataset.autoScrollingBottom;
+          setScrollStickyBottom(body, false);
+          body.dataset.progScrollUntil = String(performance.now() + 450);
+          body.scrollTo({ top: Math.max(0, offsets[targetIdx] - 12), behavior: 'smooth' });
+          el.classList.remove('is-jump-flash');
+          void el.offsetWidth;
+          el.classList.add('is-jump-flash');
+          setTimeout(() => el.classList.remove('is-jump-flash'), 900);
+        } else {
+          delete body.dataset.autoScrollingBottom;
+          setScrollStickyBottom(body, false);
+          body.dataset.progScrollUntil = String(performance.now() + 450);
+          body.scrollTo({ top: 0, behavior: 'smooth' });
+          if (prompts[0]) {
+            prompts[0].classList.remove('is-jump-flash');
+            void prompts[0].offsetWidth;
+            prompts[0].classList.add('is-jump-flash');
+            setTimeout(() => prompts[0].classList.remove('is-jump-flash'), 900);
+          }
+        }
       } else {
         for (let i = 0; i < offsets.length; i++) {
           if (offsets[i] > curTop + 24) { targetIdx = i; break; }
         }
-        if (targetIdx === -1) targetIdx = prompts.length - 1;
+        if (targetIdx !== -1) {
+          const el = prompts[targetIdx];
+          delete body.dataset.autoScrollingBottom;
+          setScrollStickyBottom(body, false);
+          body.dataset.progScrollUntil = String(performance.now() + 450);
+          body.scrollTo({ top: Math.max(0, offsets[targetIdx] - 12), behavior: 'smooth' });
+          el.classList.remove('is-jump-flash');
+          void el.offsetWidth;
+          el.classList.add('is-jump-flash');
+          setTimeout(() => el.classList.remove('is-jump-flash'), 900);
+        } else {
+          body.dataset.autoScrollingBottom = '1';
+          body.dataset.progScrollUntil = String(performance.now() + 450);
+          setScrollStickyBottom(body, true);
+          body.scrollTo({ top: maxScroll, behavior: 'smooth' });
+          body.closest('#termShell')?.querySelector('[data-scroll-bottom="term"]')?.classList.remove('is-visible');
+        }
       }
-      const el = prompts[targetIdx];
-      delete body.dataset.autoScrollingBottom;
-      setScrollStickyBottom(body, false);
-      body.scrollTo({ top: Math.max(0, offsets[targetIdx] - 12), behavior: 'smooth' });
-      el.classList.remove('is-jump-flash');
-      void el.offsetWidth;
-      el.classList.add('is-jump-flash');
-      setTimeout(() => el.classList.remove('is-jump-flash'), 900);
       return;
     }
     if (id === 'btnSyncNow' || id === 'btnEmptySync' || id === 'btnSettingsSync') {
@@ -14268,6 +14380,71 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       return;
     }
+    const rvRelToggle = e.target.closest('[data-rv-rel-toggle]');
+    if (rvRelToggle) {
+      e.stopPropagation();
+      const wrap = rvRelToggle.closest('.rv-rel-wrap');
+      const wasOpen = Boolean(wrap?.classList.contains('is-open'));
+      document.querySelectorAll('.rv-more-menu.open').forEach(m => m.classList.remove('open'));
+      document.querySelectorAll('.rv-rel-wrap.is-open').forEach(w => {
+        w.classList.remove('is-open');
+        w.querySelector('.rv-rel-trigger')?.setAttribute('aria-expanded', 'false');
+      });
+      if (wrap && !wasOpen) {
+        wrap.classList.add('is-open');
+        rvRelToggle.setAttribute('aria-expanded', 'true');
+      }
+      return;
+    }
+    const rvRelPick = e.target.closest('[data-rv-rel-pick]');
+    if (rvRelPick) {
+      e.stopPropagation();
+      const val = rvRelPick.dataset.rvRelPick || 'none';
+      const tid = rvRelPick.dataset.rvRelTask || '';
+      const wrap = rvRelPick.closest('.rv-rel-wrap');
+      const hidden = wrap?.querySelector('#rvReleaseStage');
+      if (hidden) hidden.value = val;
+      if (tid) ui.drafts['rvrel:' + tid] = val;
+      const meta = {
+        pending_prod: { label: '待发生产', dot: 'is-accent' },
+        released_prod: { label: '已直发生产', dot: 'is-ok' },
+        none: { label: '不记发版', dot: 'is-muted' },
+      }[val] || { label: '不记发版', dot: 'is-muted' };
+      const trig = wrap?.querySelector('.rv-rel-trigger');
+      if (trig) {
+        const lbl = trig.querySelector('.rv-rel-label');
+        if (lbl) lbl.textContent = meta.label;
+        const dot = trig.querySelector('.rv-rel-dot');
+        if (dot) dot.className = 'rv-rel-dot ' + meta.dot;
+        trig.setAttribute('aria-expanded', 'false');
+      }
+      wrap?.querySelectorAll('.rv-rel-opt').forEach(opt => {
+        const sel = opt.dataset.rvRelPick === val;
+        opt.classList.toggle('is-selected', sel);
+        opt.setAttribute('aria-selected', sel ? 'true' : 'false');
+      });
+      wrap?.classList.remove('is-open');
+      return;
+    }
+    const rvMoreBtn = e.target.closest('[data-rv-more-toggle]');
+    if (rvMoreBtn) {
+      e.stopPropagation();
+      const wrap = rvMoreBtn.closest('.rv-more-wrap');
+      const menu = wrap?.querySelector('.rv-more-menu');
+      const wasOpen = Boolean(menu?.classList.contains('open'));
+      document.querySelectorAll('.rv-more-menu.open').forEach(m => m.classList.remove('open'));
+      document.querySelectorAll('.rv-rel-wrap.is-open').forEach(w => {
+        w.classList.remove('is-open');
+        w.querySelector('.rv-rel-trigger')?.setAttribute('aria-expanded', 'false');
+      });
+      if (menu && !wasOpen) menu.classList.add('open');
+      return;
+    }
+    if (e.target.closest('.rv-more-menu .rv-more-item')) {
+      document.querySelectorAll('.rv-more-menu.open').forEach(m => m.classList.remove('open'));
+    } else if (!e.target.closest('.rv-more-wrap')) {
+      document.querySelectorAll('.rv-more-menu.open').forEach(m => m.classList.remove('open'));
+    }
     const toggleRevBtn = e.target.closest('[data-toggle-review-drawer]');
     if (toggleRevBtn) {
       e.stopPropagation();
@@ -14276,7 +14453,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const nextOpen = !dock?.classList.contains('is-open');
       ui.reviewDrawerPref[tid] = nextOpen;
       dock?.classList.toggle('is-open', nextOpen);
-      toggleRevBtn.textContent = nextOpen ? '收起详情' : '编辑回写 / 重做';
+      const sp = toggleRevBtn.querySelector('[data-rv-drawer-lbl]') || toggleRevBtn.querySelector('span');
+      const nextLbl = nextOpen ? '收起回写 / 重做' : '编辑回写 / 退回重做';
+      if (sp) sp.textContent = nextLbl;
+      else toggleRevBtn.textContent = nextOpen ? '收起详情' : '编辑回写 / 重做';
+      dock?.querySelector('.rv-more-btn')?.classList.toggle('is-active', nextOpen);
       return;
     }
     const copyFileBtn = e.target.closest('[data-copy-file-path]');
@@ -18257,8 +18438,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         finishDrag(true);
         return;
       }
-      if (document.querySelector('.sb-more-menu.open')) {
-        document.querySelectorAll('.sb-more-menu.open').forEach(m => m.classList.remove('open'));
+      if (document.querySelector('.sb-more-menu.open') || document.querySelector('.rv-more-menu.open') || document.querySelector('.rv-rel-wrap.is-open')) {
+        document.querySelectorAll('.sb-more-menu.open, .rv-more-menu.open').forEach(m => m.classList.remove('open'));
+        document.querySelectorAll('.rv-rel-wrap.is-open').forEach(w => {
+          w.classList.remove('is-open');
+          w.querySelector('.rv-rel-trigger')?.setAttribute('aria-expanded', 'false');
+        });
         return;
       }
       if ($('#dtPickerPop')?.classList.contains('open')) { closeDateTimePicker(); return; }
@@ -19643,7 +19828,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const initStage = opts.releaseStage || (opts.mode === 'accept' ? defaultReleaseStageForTask(t) : (t.release?.stage || 'none'));
         relStageSel.value = (initStage === 'pending_prod' || initStage === 'released_prod') ? initStage : 'none';
         if (relBatchInp) relBatchInp.value = t.release?.batch || '';
-        if (relHintEl) relHintEl.textContent = directHint ? '✨ 检测到摘要已发生产，已预选归档' : '验收后自动释放会话，发版清单保存在左侧「发版」';
+        if (relHintEl) relHintEl.textContent = directHint ? '已检测到生产发布记录' : '';
       }
     }
 
