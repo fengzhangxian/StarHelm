@@ -15,8 +15,8 @@ $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($GoExe)) {
     $cmd = Get-Command go -ErrorAction SilentlyContinue
     if ($cmd) { $GoExe = $cmd.Source }
-    elseif (Test-Path 'D:\DevTools\go1.27.3\go\bin\go.exe') { $GoExe = 'D:\DevTools\go1.27.3\go\bin\go.exe' }
-    else { throw 'Go toolchain not found in PATH' }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:STARHELM_GO_EXE) -and (Test-Path $env:STARHELM_GO_EXE)) { $GoExe = $env:STARHELM_GO_EXE }
+    else { throw 'Go toolchain not found in PATH (set $env:STARHELM_GO_EXE or add go to PATH)' }
 }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -83,7 +83,9 @@ try {
         $issFile = Join-Path $projectRoot 'build\starhelm.iss'
         if ($iscc -and (Test-Path $issFile)) {
             Write-Host "Building Inno Setup installer via $iscc ..."
-            & $iscc "/DAppVersion=$verClean" "/DAppArch=$Arch" "/DSourceDir=$OutputDir" "/DOutputDir=$OutputDir" $issFile
+            $verNumeric = ($verClean -replace '[^0-9.].*$', '')
+            if ([string]::IsNullOrWhiteSpace($verNumeric)) { $verNumeric = '0.1.0' }
+            & $iscc "/DAppVersion=$verClean" "/DAppVersionNumeric=$verNumeric" "/DAppArch=$Arch" "/DSourceDir=$OutputDir" "/DOutputDir=$OutputDir" $issFile
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
             $setupExe = Join-Path $OutputDir "StarHelm-v$verClean-windows-$Arch-setup.exe"
             Write-Host ("Built installer EXE: {0} ({1:N2} MB)" -f $setupExe, ((Get-Item $setupExe).Length / 1MB))

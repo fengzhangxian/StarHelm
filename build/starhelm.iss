@@ -18,13 +18,17 @@
   #define OutputBaseFilename "StarHelm-v" + AppVersion + "-windows-" + AppArch + "-setup"
 #endif
 
+#ifndef AppVersionNumeric
+  #define AppVersionNumeric AppVersion
+#endif
+
 [Setup]
 AppId={{4A8E2B61-9F14-4C32-A7D1-6E93F0B5C28A}
 AppName=星舵 StarHelm
 AppVersion={#AppVersion}
 AppVerName=星舵 StarHelm {#AppVersion}
-VersionInfoVersion={#AppVersion}.0
-VersionInfoProductVersion={#AppVersion}.0
+VersionInfoVersion={#AppVersionNumeric}.0
+VersionInfoProductVersion={#AppVersionNumeric}.0
 AppPublisher=StarHelm
 AppPublisherURL=https://github.com/fengzhangxian/StarHelm
 AppSupportURL=https://github.com/fengzhangxian/StarHelm/issues

@@ -3,21 +3,46 @@
 package desktop
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
-// SingleInstance ensures only one StarHelm process runs per dataRoot on macOS/Linux using flock + loopback /wake.
+// RPCHandlerFunc handles authenticated local loopback RPC requests from `StarHelm --mcp`.
+type RPCHandlerFunc func(ctx context.Context, action string, raw json.RawMessage) (any, error)
+
+// SingleInstance ensures only one StarHelm process runs per dataRoot on macOS/Linux using flock + loopback /wake & /rpc.
 type SingleInstance struct {
-	lockFile *os.File
-	listener net.Listener
-	portFile string
+	lockFile   *os.File
+	listener   net.Listener
+	portFile   string
+	pidFile    string
+	tokenFile  string
+	rpcToken   string
+	rpcMu      sync.RWMutex
+	rpcHandler RPCHandlerFunc
+}
+
+// SetRPCHandler attaches the live StarHelm service dispatcher so `--mcp` clients execute directly against the running GUI.
+func (s *SingleInstance) SetRPCHandler(fn RPCHandlerFunc) {
+	if s == nil {
+		return
+	}
+	s.rpcMu.Lock()
+	s.rpcHandler = fn
+	s.rpcMu.Unlock()
 }
 
 func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, bool, error) {
@@ -26,6 +51,8 @@ func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, boo
 	}
 	lockPath := filepath.Join(dataRoot, "instance.lock")
 	portFile := filepath.Join(dataRoot, "wake.addr")
+	pidFile := filepath.Join(dataRoot, "wake.pid")
+	tokenFile := filepath.Join(dataRoot, "wake.token")
 
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -36,7 +63,9 @@ func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, boo
 		if b, readErr := os.ReadFile(portFile); readErr == nil {
 			addr := strings.TrimSpace(string(b))
 			if strings.HasPrefix(addr, "127.0.0.1:") {
-				client := &http.Client{Timeout: 1500 * time.Millisecond}
+				tr := &http.Transport{Proxy: nil}
+				defer tr.CloseIdleConnections()
+				client := &http.Client{Timeout: 1500 * time.Millisecond, Transport: tr}
 				resp, reqErr := client.Post("http://"+addr+"/wake", "text/plain", nil)
 				if reqErr == nil && resp != nil {
 					_ = resp.Body.Close()
@@ -52,7 +81,22 @@ func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, boo
 		_ = f.Close()
 		return nil, false, fmt.Errorf("listen single-instance wake loopback: %w", err)
 	}
+	tokBuf := make([]byte, 32)
+	_, _ = rand.Read(tokBuf)
+	rpcToken := hex.EncodeToString(tokBuf)
+	// Write token and PID BEFORE wake.addr so MCP clients reading wake.addr never observe a missing/stale token.
+	_ = os.WriteFile(tokenFile, []byte(rpcToken), 0o600)
+	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	_ = os.WriteFile(portFile, []byte(ln.Addr().String()), 0o600)
+
+	inst := &SingleInstance{
+		lockFile:  f,
+		listener:  ln,
+		portFile:  portFile,
+		pidFile:   pidFile,
+		tokenFile: tokenFile,
+		rpcToken:  rpcToken,
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/wake", func(w http.ResponseWriter, r *http.Request) {
@@ -65,10 +109,53 @@ func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, boo
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
+	mux.HandleFunc("/rpc", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		auth := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+		if len(auth) != len(inst.rpcToken) || subtle.ConstantTimeCompare([]byte(auth), []byte(inst.rpcToken)) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		inst.rpcMu.RLock()
+		handler := inst.rpcHandler
+		inst.rpcMu.RUnlock()
+		if handler == nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "StarHelm RPC 尚未就绪"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
+		defer r.Body.Close()
+		var req struct {
+			Action  string          `json:"action"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Action) == "" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid rpc payload"})
+			return
+		}
+		trimmedPayload := strings.TrimSpace(string(req.Payload))
+		if trimmedPayload == "" || trimmedPayload == "null" {
+			req.Payload = json.RawMessage(`{}`)
+		}
+		res, err := handler(r.Context(), strings.TrimSpace(req.Action), req.Payload)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": res})
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 
-	return &SingleInstance{lockFile: f, listener: ln, portFile: portFile}, false, nil
+	return inst, false, nil
 }
 
 func (s *SingleInstance) Close() {
@@ -77,9 +164,19 @@ func (s *SingleInstance) Close() {
 	}
 	if s.listener != nil {
 		_ = s.listener.Close()
+		s.listener = nil
 	}
 	if s.portFile != "" {
 		_ = os.Remove(s.portFile)
+		s.portFile = ""
+	}
+	if s.pidFile != "" {
+		_ = os.Remove(s.pidFile)
+		s.pidFile = ""
+	}
+	if s.tokenFile != "" {
+		_ = os.Remove(s.tokenFile)
+		s.tokenFile = ""
 	}
 	if s.lockFile != nil {
 		_ = syscall.Flock(int(s.lockFile.Fd()), syscall.LOCK_UN)

@@ -70,6 +70,20 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 
 	var candidates []aiCandidate
 
+	// 0. Zero-dependency Cloud AI Assistant (explicit CloudAI* settings)
+	if strings.TrimSpace(cfg.CloudAIBaseURL) != "" {
+		if ca, ready := cfg.EffectiveCloudAgentConfig(); ready {
+			caCopy := ca
+			candidates = append(candidates, aiCandidate{
+				key:  string(domain.StationCloudAI),
+				name: "AI 助手（云端 · " + caCopy.Model + "）",
+				run: func(cCtx context.Context) (string, error) {
+					return agents.RunCustomAgentSingleTurn(cCtx, caCopy, opts.SystemPrompt, opts.UserPrompt, opts.Temperature)
+				},
+			})
+		}
+	}
+
 	// 1. Legacy custom polish API (backward compatible with existing PolishBaseURL / PolishAPIKey settings)
 	if strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != "" {
 		candidates = append(candidates, aiCandidate{

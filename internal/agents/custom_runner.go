@@ -376,11 +376,15 @@ func (s *customAgentSession) runTurnLoop(prompt string) {
 		if s.httpClient != nil {
 			s.httpClient.CloseIdleConnections()
 		}
+		verifyRes := "已完成内容生成，请核对上方对话流中的成果与草稿"
+		if s.cfg.ToolsEnabled {
+			verifyRes = "请核对上方步骤流中的本地构建与单测结果"
+		}
 		s.emit(AgentEvent{
 			Kind:         EventCompleted,
 			SessionID:    s.sessionID,
 			Summary:      truncateMarkdown(summary, 16000),
-			VerifyResult: "请核对上方步骤流中的本地构建与单测结果",
+			VerifyResult: verifyRes,
 		})
 		return
 	}
@@ -547,13 +551,15 @@ func (s *customAgentSession) buildSystemPrompt() string {
 	} else {
 		b.WriteString("你是星舵（StarHelm）调度的专业智能体助手。请准确、高效地完成用户交代的任务。\n\n")
 	}
-	if wd != "" {
-		b.WriteString("当前工作目录：")
-		b.WriteString(wd)
-		b.WriteString("\n")
-	}
-	if mode == domain.PermReadOnly {
-		b.WriteString("当前处于只读模式：禁止修改文件或执行写入命令，仅做分析与建议。\n")
+	if s.cfg.ToolsEnabled || len(s.spec.MCPServers) > 0 {
+		if wd != "" {
+			b.WriteString("当前工作目录：")
+			b.WriteString(wd)
+			b.WriteString("\n")
+		}
+		if mode == domain.PermReadOnly {
+			b.WriteString("当前处于只读模式：禁止修改文件或执行写入命令，仅做分析与建议。\n")
+		}
 	}
 	return strings.TrimSpace(b.String())
 }

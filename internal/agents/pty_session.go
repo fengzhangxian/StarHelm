@@ -235,6 +235,11 @@ type ptySession struct {
 	tailer *localTranscriptTailer
 
 	mu                 sync.Mutex
+	writeMu            sync.Mutex // serializes all PTY writes & inter-send pacing so consecutive sends never coalesce
+	lastPromptSubmitAt time.Time
+	steerGraceUntil    time.Time
+	steerSubmittedAt   time.Time
+	steerRetriedEnter  bool
 	runID              string
 	sessionID          string
 	cols               int
@@ -456,6 +461,8 @@ func (s *ptySession) WriteRaw(data []byte) error {
 	if shouldEmitActive {
 		s.emitEvent(AgentEvent{Kind: EventTurnActive})
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.proc.Write(data)
 	return err
 }
@@ -482,36 +489,73 @@ func (s *ptySession) SendInput(_ context.Context, text string) error {
 }
 
 func (s *ptySession) sendFormattedPrompt(text string, enter bool) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	s.mu.Lock()
 	if !s.alive {
 		s.mu.Unlock()
 		return pty.ErrClosed
 	}
+	lastSubmit := s.lastPromptSubmitAt
 	trimmed := strings.TrimSpace(text)
 	isSlash := strings.HasPrefix(trimmed, "/")
-	wasIdle := !s.turnActive
+	s.mu.Unlock()
+
+	// Enforce minimum inter-send cooldown on ConPTY so back-to-back sends never coalesce inside TUI paste-burst windows.
+	if enter && !lastSubmit.IsZero() {
+		if wait := 180*time.Millisecond - time.Since(lastSubmit); wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+
+	now := time.Now()
+	shouldEmitActive := false
+	s.mu.Lock()
+	if !s.alive {
+		s.mu.Unlock()
+		return pty.ErrClosed
+	}
 	if enter && trimmed != "" && !isSlash {
 		s.lastSentUserText = trimmed
-		s.lastSentUserAt = time.Now()
-		s.turnActive = true
-		s.lastTurnStartedAt = time.Now()
-		s.turnOutputBytes = 0
+		s.lastSentUserAt = now
+		if !s.turnActive {
+			s.turnActive = true
+			s.lastTurnStartedAt = now
+			s.turnOutputBytes = 0
+			s.steerGraceUntil = time.Time{}
+			s.steerSubmittedAt = time.Time{}
+			s.steerRetriedEnter = false
+			shouldEmitActive = true
+		} else {
+			// Mid-turn follow-up: arm steer grace so Turn 1 completing doesn't freeze Turn 2!
+			s.steerSubmittedAt = now
+			s.steerGraceUntil = now.Add(15 * time.Second)
+			s.steerRetriedEnter = false
+		}
 	}
 	s.mu.Unlock()
 
-	if enter && trimmed != "" && !isSlash && wasIdle {
+	if shouldEmitActive {
 		s.emitEvent(AgentEvent{Kind: EventTurnActive})
 	}
 
-	// Deliver multi-line prompts via Bracketed Paste (\x1b[200~...\x1b[201~) so TUIs keep them as one single message!
+	// Use Bracketed Paste (\x1b[200~...\x1b[201~) for multi-line prompts AND non-slash natural-language prompts
+	// (leaving short interactive answers like y/n/1 and /commands raw) with a safe ConPTY settle delay before \r.
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	if strings.Contains(normalized, "\n") {
+	isMultiLine := strings.Contains(normalized, "\n")
+	useBracketed := isMultiLine || (!isSlash && len([]rune(trimmed)) >= 6)
+	if useBracketed && normalized != "" {
 		payload := "\x1b[200~" + normalized + "\x1b[201~"
 		if _, err := s.proc.Write([]byte(payload)); err != nil {
 			return err
 		}
 		if enter {
-			time.Sleep(80 * time.Millisecond)
+			delay := 140 * time.Millisecond
+			if isMultiLine || len(normalized) > 256 {
+				delay = 190 * time.Millisecond
+			}
+			time.Sleep(delay)
 			if _, err := s.proc.Write([]byte("\r")); err != nil {
 				return err
 			}
@@ -523,11 +567,16 @@ func (s *ptySession) sendFormattedPrompt(text string, enter bool) error {
 			}
 		}
 		if enter {
-			time.Sleep(40 * time.Millisecond)
+			time.Sleep(110 * time.Millisecond)
 			if _, err := s.proc.Write([]byte("\r")); err != nil {
 				return err
 			}
 		}
+	}
+	if enter {
+		s.mu.Lock()
+		s.lastPromptSubmitAt = time.Now()
+		s.mu.Unlock()
 	}
 	return nil
 }
@@ -844,13 +893,38 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				s.emitEvent(AgentEvent{Kind: EventFailed, Error: msg})
 			}
 		} else if delta.TurnDone {
+			// Check whether a mid-turn follow-up was just sent: if Turn 1 finished right after Send #2,
+			// inspect the composer box for unsubmitted text (press \r once) and keep tracking Turn 2!
+			tailLines := s.vt.TailLines(18)
+			dirtyInput := orcaInputBoxDirtyContent(tailLines)
 			s.mu.Lock()
+			inSteerGrace := !s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil)
+			sentText := s.lastSentUserText
+			sentRecently := !s.steerSubmittedAt.IsZero() && time.Since(s.steerSubmittedAt) < 2*time.Second
+			needRetryEnter := inSteerGrace && !s.steerRetriedEnter && dirtyInput != "" && sentText != "" && orcaDirtyMatchesSent(dirtyInput, sentText)
+			if needRetryEnter {
+				s.steerRetriedEnter = true
+				s.steerGraceUntil = time.Now().Add(12 * time.Second)
+				s.mu.Unlock()
+				go func() {
+					_ = s.WriteRaw([]byte("\r"))
+				}()
+				return
+			}
+			if inSteerGrace && sentRecently {
+				// Turn 1 finished milliseconds after Turn 2 was submitted; keep turnActive for Turn 2.
+				s.mu.Unlock()
+				return
+			}
 			wasActive := s.turnActive
 			reply := s.lastReply
 			if delta.LastReply != "" {
 				reply = delta.LastReply
 			}
 			s.turnActive = false
+			s.steerGraceUntil = time.Time{}
+			s.steerSubmittedAt = time.Time{}
+			s.steerRetriedEnter = false
 			hadCP := s.waitingCheckpoint
 			s.waitingCheckpoint = false
 			s.lastCheckpointSig = ""

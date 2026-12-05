@@ -70,11 +70,12 @@ type Options struct {
 	CloseToTray    bool
 	MinimizeToTray bool
 	GlassEnabled   bool
-	BlurStrength   string
-	ColorMode      string // dark | light | system
-	OnSyncTray     func()
-	OnToggleDND    func()
-	OnBeforeExit   func() bool // lock-free check; returns true if quit can proceed immediately
+	BlurStrength       string
+	ColorMode          string // dark | light | system
+	QuickCaptureHotkey string // e.g. "Alt+Shift+N"
+	OnSyncTray         func()
+	OnToggleDND        func()
+	OnBeforeExit       func() bool // lock-free check; returns true if quit can proceed immediately
 }
 
 type queuedScreen struct {
@@ -86,6 +87,7 @@ type queuedScreen struct {
 type Controller struct {
 	window         atomic.Pointer[mygo.Window]
 	tray           atomic.Pointer[mygo.Tray]
+	hotkey         atomic.Pointer[GlobalHotkey]
 	closeToTray    atomic.Bool
 	minimizeToTray atomic.Bool
 	quitting       atomic.Bool
@@ -103,6 +105,7 @@ type Controller struct {
 	evalStateVersion uint64
 	evalScreens      map[string]queuedScreen
 	evalScreenOrder  []string
+	evalFocusedTask  string
 	evalSteps        []AppEventPayload
 	evalOnce         sync.Once
 	trayMu           sync.Mutex
@@ -192,11 +195,17 @@ func (c *Controller) SetTrayBehavior(minimize, close bool) {
 }
 
 func (c *Controller) ShowAndFocus() {
+	if c.quitting.Load() {
+		return
+	}
 	if c.window.Load() == nil {
 		c.pendingShow.Store(true)
 		return
 	}
 	mygo.RunOnMain(func() {
+		if c.quitting.Load() {
+			return
+		}
 		win := c.window.Load()
 		if win == nil || win.IsDestroyed() {
 			return
@@ -436,9 +445,19 @@ func (c *Controller) popNextEvalEvent() (AppEventPayload, bool) {
 			return AppEventPayload{Event: "state:changed", Payload: p}, true
 		}
 		if len(c.evalScreenOrder) > 0 {
-			tid := c.evalScreenOrder[0]
-			c.evalScreenOrder[0] = ""
-			c.evalScreenOrder = c.evalScreenOrder[1:]
+			pickIdx := 0
+			if c.evalFocusedTask != "" {
+				for i, id := range c.evalScreenOrder {
+					if id == c.evalFocusedTask {
+						pickIdx = i
+						break
+					}
+				}
+			}
+			tid := c.evalScreenOrder[pickIdx]
+			copy(c.evalScreenOrder[pickIdx:], c.evalScreenOrder[pickIdx+1:])
+			c.evalScreenOrder[len(c.evalScreenOrder)-1] = ""
+			c.evalScreenOrder = c.evalScreenOrder[:len(c.evalScreenOrder)-1]
 			if len(c.evalScreenOrder) == 0 {
 				c.evalScreenOrder = nil
 			}
@@ -503,6 +522,24 @@ func (c *Controller) IsWindowVisible() bool {
 // (guaranteeing it is not occluded, locked, or on another virtual desktop before deferring incoming sound to WebView2).
 func (c *Controller) IsWindowActiveForeground() bool {
 	return c != nil && c.winVisible.Load() && c.winFocused.Load()
+}
+
+// MarkVisible self-heals window visibility state when active UI RPCs prove the window is visible.
+func (c *Controller) MarkVisible() {
+	if c == nil {
+		return
+	}
+	c.winVisible.Store(true)
+}
+
+// SetFocusedTask prioritizes queued task:screen IPC pushes for the currently focused task.
+func (c *Controller) SetFocusedTask(taskID string) {
+	if c == nil {
+		return
+	}
+	c.evalMu.Lock()
+	c.evalFocusedTask = strings.TrimSpace(taskID)
+	c.evalMu.Unlock()
 }
 
 func (c *Controller) PushEvent(event string, payload any) {
@@ -726,6 +763,9 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if hk := c.hotkey.Swap(nil); hk != nil {
+			hk.Stop()
+		}
 		if w := c.window.Swap(nil); w != nil && !w.IsDestroyed() {
 			w.Destroy()
 		}
@@ -796,9 +836,8 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			}
 		})
 		win.OnRestore(func() {
-			if !c.winVisible.Swap(true) {
-				c.PushEvent("window:visibility", map[string]bool{"visible": true})
-			}
+			c.winVisible.Store(true)
+			c.PushEvent("window:visibility", map[string]bool{"visible": true})
 		})
 		win.OnHide(func() {
 			c.winVisible.Store(false)
@@ -811,9 +850,8 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		})
 		win.OnFocus(func() {
 			c.winFocused.Store(true)
-			if !c.winVisible.Swap(true) {
-				c.PushEvent("window:visibility", map[string]bool{"visible": true})
-			}
+			c.winVisible.Store(true)
+			c.PushEvent("window:visibility", map[string]bool{"visible": true})
 		})
 		win.OnBlur(func() {
 			c.winFocused.Store(false)
@@ -838,6 +876,10 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			Icon:    icon,
 			Menu: mygo.NewMenu([]*mygo.MenuItem{
 				{Label: "打开星舵主面板", Click: func(*mygo.MenuItem, *mygo.Window) { c.ShowAndFocus() }},
+				{Label: "极速捕获待办", Click: func(*mygo.MenuItem, *mygo.Window) {
+					c.ShowAndFocus()
+					c.PushEvent("quick_capture:open", nil)
+				}},
 				{Label: "立即同步来源", Click: func(*mygo.MenuItem, *mygo.Window) {
 					if opts.OnSyncTray != nil {
 						go opts.OnSyncTray()
@@ -861,6 +903,9 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		} else {
 			tr.OnClick(func() { c.ShowAndFocus() })
 			c.tray.Store(tr)
+		}
+		if hkSpec := strings.TrimSpace(opts.QuickCaptureHotkey); hkSpec != "" {
+			c.SetQuickCaptureHotkey(hkSpec)
 		}
 
 		var showOnce sync.Once
@@ -908,6 +953,29 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 
 	err := mygo.App.Run()
 	return errors.Join(startupErr, err)
+}
+
+// SetQuickCaptureHotkey (re)registers the OS-level quick-capture shortcut cleanly.
+func (c *Controller) SetQuickCaptureHotkey(spec string) {
+	if c == nil {
+		return
+	}
+	if prev := c.hotkey.Swap(nil); prev != nil {
+		prev.Stop()
+	}
+	spec = strings.TrimSpace(spec)
+	if spec == "" || strings.EqualFold(spec, "off") || strings.EqualFold(spec, "none") {
+		return
+	}
+	hk, err := StartGlobalHotkey(spec, func() {
+		c.ShowAndFocus()
+		c.PushEvent("quick_capture:open", nil)
+	})
+	if err != nil {
+		log.Printf("StarHelm global hotkey (%s): %v", spec, err)
+		return
+	}
+	c.hotkey.Store(hk)
 }
 
 func createWindowSafe(opts mygo.WindowOptions) (win *mygo.Window, err error) {

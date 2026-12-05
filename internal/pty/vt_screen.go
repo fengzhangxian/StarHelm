@@ -17,6 +17,8 @@ const (
 	vtOSC
 	vtOSCEsc
 	vtCharset
+	vtStringST
+	vtStringSTEsc
 )
 
 // wideTrail marks the second cell occupied by a double-width (CJK/emoji) character.
@@ -294,6 +296,8 @@ func (s *VTScreen) Write(p []byte) {
 			case ']':
 				s.state = vtOSC
 				s.oscBuf = s.oscBuf[:0]
+			case 'P', '_', '^': // DCS / APC / PM string terminated by ST (ESC \ or 0x9c)
+				s.state = vtStringST
 			case '(', ')', '*', '+':
 				s.state = vtCharset
 			case '7':
@@ -360,6 +364,21 @@ func (s *VTScreen) Write(p []byte) {
 				s.execOSC(string(s.oscBuf))
 			}
 			s.state = vtGround
+		case vtStringST:
+			i++
+			// Only terminate on 7-bit ESC \ or BEL (never raw 0x9c which collides with UTF-8 continuation bytes in CJK like 本/机/未/术!).
+			if b == 0x1b {
+				s.state = vtStringSTEsc
+			} else if b == 0x07 {
+				s.state = vtGround
+			}
+		case vtStringSTEsc:
+			i++
+			if b == '\\' {
+				s.state = vtGround
+			} else if b != 0x1b {
+				s.state = vtStringST
+			}
 		}
 	}
 }

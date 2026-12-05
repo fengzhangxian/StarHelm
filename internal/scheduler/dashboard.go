@@ -617,6 +617,12 @@ func isTaskDueOverdue(raw string, nowLocal, todayStart time.Time, loc *time.Loca
 	for _, layout := range []string{"01-02 15:04", "01-02"} {
 		if tm, err := time.ParseInLocation(layout, s, loc); err == nil {
 			due := time.Date(nowLocal.Year(), tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), 0, 0, loc)
+			// Adjust across Dec/Jan boundary (>180d gap) so "01-05" on Dec 28 is next year, not overdue.
+			if nowLocal.Sub(due) > 180*24*time.Hour {
+				due = time.Date(nowLocal.Year()+1, tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), 0, 0, loc)
+			} else if due.Sub(nowLocal) > 180*24*time.Hour {
+				due = time.Date(nowLocal.Year()-1, tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), 0, 0, loc)
+			}
 			if layout == "01-02" {
 				return due.Before(todayStart)
 			}

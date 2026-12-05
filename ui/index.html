@@ -6,6 +6,7 @@
 <title>星舵 StarHelm</title>
 <link rel="stylesheet" href="vendor/xterm/xterm.css" />
 <link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="smart-suite.css" />
 <script>
 (() => {
   try {
@@ -97,6 +98,15 @@
     </div>
 
     <div class="tb-right">
+      <div class="tb-bell-wrap">
+        <button class="icon-btn tb-bell-btn" id="btnActivityBell" title="全局动态中心：待拍板、来源变更、已忽略通知与自动化记录">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span class="tb-bell-badge" id="activityBellBadge" style="display:none">0</span>
+        </button>
+      </div>
+      <button class="icon-btn" id="btnQuickCapture" title="极速捕获待办（支持贴截图/报错日志，AI 自动提炼 · Ctrl+Shift+N / Alt+Shift+N）">
+        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      </button>
       <button class="icon-btn" id="btnSyncNow" title="立即同步滴答与云效来源">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
       </button>
@@ -288,6 +298,14 @@
         <nav class="settings-nav" id="settingsNav"></nav>
         <div class="settings-pane" id="settingsPane"></div>
       </div>
+      <div class="settings-unsaved-bar" id="settingsUnsavedBar" style="display:none">
+        <span>检测到未保存的设置修改，关闭前如何处理？</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn primary" id="btnSettingsSaveClose" style="height:26px;font-size:11.5px">保存并关闭</button>
+          <button type="button" class="btn danger" id="btnSettingsDiscardClose" style="height:26px;font-size:11.5px">放弃修改</button>
+          <button type="button" class="btn" id="btnSettingsKeepEdit" style="height:26px;font-size:11.5px">继续编辑</button>
+        </div>
+      </div>
       <div class="modal-ft">
         <span id="settingsFootHint" style="font-size:11px;color:var(--text-3)">凭据仅保存在本机数据库，不回显明文、不写入日志</span>
         <div style="display:flex;gap:8px">
@@ -376,6 +394,10 @@
               </select>
             </div>
           </div>
+          <div id="pfSubAgentWrap" style="display:none;flex-direction:column;gap:4px">
+            <label for="pfSubAgent" style="font-size:11.5px;color:var(--text-2);font-weight:500"><span id="pfSubAgentLabel">内部智能体</span><span style="font-size:10.5px;color:var(--text-3);font-weight:400;margin-left:4px">（固定启动代理，不随桌面端默认漂移）</span></label>
+            <select class="native-sel" id="pfSubAgent"></select>
+          </div>
           <div class="pf-grid-3">
             <div style="display:flex;flex-direction:column;gap:4px">
               <label for="pfModel" style="font-size:11.5px;color:var(--text-2);font-weight:500">运行模型（留空跟随工位默认）</label>
@@ -402,6 +424,7 @@
               </select>
             </div>
           </div>
+          <div id="pfSmartSlot" class="pf-smart-panel"></div>
         </div>
       </div>
 
@@ -557,20 +580,26 @@
     </div>
   </div>
 
-  <!-- Source-Aware Direct Complete / Status Transition Modal -->
+  <!-- Source-Aware Direct Complete / Status Transition Modal (Per-Task Status + AI Comment Generator) -->
   <div class="modal-layer" id="closeTaskModal">
-    <div class="modal-box compact-modal-box">
+    <div class="modal-box close-task-modal-box">
       <div class="modal-hd">
         <div>
           <h3 id="ctTitle">完成 / 流转任务状态</h3>
-          <p id="ctSubtitle">无需切换原平台，可直接选择目标状态并附带结论备注</p>
+          <p id="ctSubtitle">无需切换原平台，可逐项查看当前状态、自定义目标状态并由 AI 生成完结评论</p>
         </div>
         <button class="icon-btn" id="closeCloseTask">✕</button>
       </div>
       <div class="modal-body">
+        <div class="ct-single-st-bar" id="ctSingleStatusBar" style="display:none">
+          <span class="ct-cur-st-lbl">当前状态</span>
+          <span class="ct-cur-st-pill" id="ctSingleCurStatus">—</span>
+          <span class="ct-st-arrow">→</span>
+          <span class="ct-cur-st-lbl" id="ctSingleTargetLbl">目标状态</span>
+        </div>
         <div class="s-field" id="ctBatchSubsWrap" style="display:none">
           <label>
-            <span id="ctBatchSubsLbl">勾选已完成的子项（未勾选将退回「待派发」）</span>
+            <span id="ctBatchSubsLbl">勾选已完成的子项（可逐个修改目标状态；未勾选将退回「待派发」）</span>
             <span style="display:flex;gap:6px">
               <button class="sb-mini-act" id="btnCtSubsAll" type="button">全选</button>
               <button class="sb-mini-act" id="btnCtSubsNone" type="button">全不选</button>
@@ -579,12 +608,32 @@
           <div id="ctBatchSubsList" class="ct-batch-subs"></div>
         </div>
         <div class="s-field" id="ctStatusWrap" style="display:none">
-          <label><span>流转目标状态</span><small id="ctStatusHint" style="color:var(--text-3);font-weight:400"></small></label>
+          <label><span id="ctStatusLabel">流转目标状态</span><small id="ctStatusHint" style="color:var(--text-3);font-weight:400"></small></label>
           <select id="ctTargetStatus" class="native-sel"></select>
         </div>
         <div class="s-field ct-note-field">
-          <label for="ctNote"><span>备注 / 评论（可选，将自动追加到任务记录）</span></label>
-          <textarea id="ctNote" class="native-ta" placeholder="例如：已定位并修复，已部署测试环境待验证。"></textarea>
+          <label for="ctNote">
+            <span>备注 / 评论（可选，将自动追加到任务记录）</span>
+            <span class="dt-ver-bar" id="ctVersionBar" style="display:none">
+              <button type="button" class="sb-mini-act" id="btnCtUseOrig">原稿</button>
+              <button type="button" class="sb-mini-act is-on" id="btnCtUseGen">AI 生成版</button>
+            </span>
+          </label>
+          <textarea id="ctNote" class="native-ta" placeholder="例如：已定位并修复，已部署测试环境待验证。也可点击下方「AI 生成评论」自动起草。"></textarea>
+          <div class="ct-ai-bar">
+            <div class="chip-row" id="ctAiStylePills">
+              <button type="button" class="chip-toggle active" data-ct-style="concise">简明结论</button>
+              <button type="button" class="chip-toggle" data-ct-style="bugfix">缺陷修复</button>
+              <button type="button" class="chip-toggle" data-ct-style="qa_handoff">提测验证</button>
+              <button type="button" class="chip-toggle" data-ct-style="detailed">详细说明</button>
+              <span id="ctAiEngineLbl" style="font-size:11px;color:var(--text-3);margin-left:auto"></span>
+            </div>
+            <div class="ct-ai-row">
+              <input id="ctAiCustomPrompt" type="text" class="native-input" style="height:28px;font-size:12px;flex:1;min-width:160px" placeholder="可选：补充生成要求（如：强调已部署测试环境、附影响范围）..." />
+              <select id="ctAiEngineSel" class="native-sel" style="height:28px;font-size:11.5px;max-width:185px" title="临时指定本次评论生成使用的 AI 引擎"></select>
+              <button type="button" class="btn" id="btnCtAiGenerate" style="height:28px;flex-shrink:0">AI 生成评论</button>
+            </div>
+          </div>
         </div>
         <label id="ctRemoteWrap" style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);cursor:pointer">
           <input type="checkbox" id="ctSyncRemote" checked /> <span id="ctSyncRemoteLbl">同步更新到原平台</span>
@@ -714,23 +763,23 @@
     </div>
   </div>
 
-  <!-- Centered Interactive Checkpoint Decision Modal (with Context, Multi-Select Options, Paste Image & Drag File) -->
+  <!-- Centered Interactive Checkpoint Decision Modal (Two-Pane Decision Studio: Full AI Context + Actionable Options) -->
   <div class="modal-layer" id="checkpointModal">
     <div class="modal-box cp-modal-box">
       <div class="modal-hd">
-        <div style="min-width:0">
+        <div style="min-width:0;flex:1">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span class="cp-urgent-badge"><i class="s-dot warn pulse"></i>需要你立即处理</span>
-            <h3 id="cpModalTitle" style="margin:0">智能体等待你的决定</h3>
+            <span class="cp-urgent-badge" id="cpModalKindBadge"><i class="s-dot warn pulse"></i>需要你立即处理</span>
+            <h3 id="cpModalTitle" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%">智能体等待你的决定</h3>
             <div id="cpModalSwitcher" style="display:flex;gap:4px"></div>
           </div>
           <p id="cpModalSub" style="margin-top:4px"></p>
         </div>
         <button class="icon-btn" id="closeCpModal" title="稍后处理（保留左侧高亮）">✕</button>
       </div>
-      <div class="modal-body" id="cpModalBody"></div>
+      <div class="modal-body cp-modal-body" id="cpModalBody"></div>
       <div class="modal-ft">
-        <span style="font-size:11px;color:var(--text-3)">支持勾选选项 + 输入文字 + Ctrl+V 贴图 + 拖入文件 · Ctrl+Enter 提交</span>
+        <span class="cp-ft-hint">快捷键：Alt+1~9 选方案 · Ctrl+V 贴图 · Ctrl+Enter 提交</span>
         <div style="display:flex;gap:7px">
           <button class="btn" id="btnCpDefer">稍后处理</button>
           <button class="btn primary" id="btnCpSubmit">提交并恢复执行</button>
@@ -834,10 +883,11 @@
         <div class="kbd-grid">
           <div class="kbd-group">
             <h4>导航与面板</h4>
-            <div class="kbd-row"><span>全局命令面板</span><span class="kbd-keys"><kbd>Ctrl</kbd><kbd>K</kbd></span></div>
+            <div class="kbd-row"><span>全局命令与穿透搜索</span><span class="kbd-keys"><kbd>Ctrl</kbd><kbd>K</kbd></span></div>
+            <div class="kbd-row"><span>极速捕获待办（应用内 / 系统全局）</span><span class="kbd-keys"><kbd>Ctrl+Shift+N</kbd> / <kbd>Alt+Shift+N</kbd></span></div>
             <div class="kbd-row"><span>聚焦任务搜索框</span><span class="kbd-keys"><kbd>Ctrl</kbd><kbd>F</kbd></span></div>
             <div class="kbd-row"><span>打开系统设置</span><span class="kbd-keys"><kbd>Ctrl</kbd><kbd>,</kbd></span></div>
-            <div class="kbd-row"><span>切换任务 / 矩阵 / 看板</span><span class="kbd-keys"><kbd>Ctrl</kbd><kbd>1/2/3</kbd></span></div>
+            <div class="kbd-row"><span>切换任务 / 盯盘 / 看板 / 自动化 / 泳道</span><span class="kbd-keys"><kbd>Ctrl</kbd><kbd>1~5</kbd></span></div>
             <div class="kbd-row"><span>打开快捷键速查表</span><span class="kbd-keys"><kbd>?</kbd></span></div>
             <div class="kbd-row"><span>逐层关闭浮层与弹窗</span><span class="kbd-keys"><kbd>Esc</kbd></span></div>
           </div>
@@ -1152,6 +1202,18 @@
     </div>
   </div>
 
+  <!-- Smart Suite Popover & Modals (#2, #6, #7, #12, #14, #18, #22, #25) -->
+  <div class="activity-pop" id="activityPop" role="dialog" aria-label="全局动态中心" aria-hidden="true"></div>
+  <div class="modal-layer" id="quickCaptureModal" role="dialog" aria-modal="true" aria-label="极速捕获待办"></div>
+  <div class="modal-layer" id="reviewWorkbenchModal" role="dialog" aria-modal="true" aria-label="交付验收工作台"></div>
+  <div class="modal-layer" id="inlineDiffModal" role="dialog" aria-modal="true" aria-label="代码变更 Diff 与逐行批注"></div>
+  <div class="modal-layer" id="rollbackModal" role="dialog" aria-modal="true" aria-label="安全回滚智能体改动"></div>
+  <div class="modal-layer" id="taskSplitModal" role="dialog" aria-modal="true" aria-label="AI 智能拆解子任务"></div>
+  <div class="modal-layer" id="batchCloseModal" role="dialog" aria-modal="true" aria-label="批量验收与流转"></div>
+  <div class="modal-layer" id="worktreeCleanModal" role="dialog" aria-modal="true" aria-label="工作区与 Worktree 智能清理"></div>
+  <div class="modal-layer" id="onboardingModal" role="dialog" aria-modal="true" aria-label="欢迎使用星舵 · 岗位模式向导"></div>
+  <div class="modal-layer" id="outcomeReaderModal" role="dialog" aria-modal="true" aria-label="成果全文阅读"></div>
+
   <!-- Floating Inline Field Edit Popover (Status / Assignee / Priority / Progress / Tags) -->
   <div class="inline-pop" id="inlineEditPop" role="dialog" aria-hidden="true"></div>
   <!-- Unified Theme-Aware DateTime Picker Popover (Modals + Detail Bar + Sidebar Quick Due) -->
@@ -1159,6 +1221,8 @@
   <div class="path-act-pop" id="pathActPop" role="toolbar" aria-label="文件路径快捷操作" aria-hidden="true"></div>
   <!-- Left Sidebar Task Right-Click Context Menu -->
   <div class="ctx-menu" id="taskCtxMenu" role="menu" aria-hidden="true"></div>
+  <!-- Global Context-Aware Native Desktop Context Menu -->
+  <div class="ctx-menu is-global-ctx" id="globalCtxMenu" role="menu" aria-hidden="true"></div>
 </div>
 
 <script src="vendor/xterm/xterm.js"></script>
@@ -1167,5 +1231,6 @@
 <script src="vendor/xterm/addon-unicode11.js"></script>
 <script src="pty_terminal.js"></script>
 <script src="app.js"></script>
+<script src="smart-suite.js"></script>
 </body>
 </html>

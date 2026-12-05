@@ -256,6 +256,138 @@ func stripAtMentionsSafe(s string) string {
 	return strings.TrimSpace(dtAtMentionStripRe.ReplaceAllString(s, "$1"))
 }
 
+// ExtractDingTalkAtMentions extracts human @mentions from a DingTalk message text after stripping
+// media/file tokens (so `(mediaId=@lQDP...)` is never misread as a mention, while `@李立龙(李立龙)`
+// immediately following `)` IS cleanly detected). Email addresses like `user@example.com` are ignored.
+func ExtractDingTalkAtMentions(raw string) []string {
+	clean := dtMediaRefRe.ReplaceAllString(raw, " ")
+	clean = dtPlainFileRefRe.ReplaceAllString(clean, " ")
+	clean = dtPlainMediaRefRe.ReplaceAllString(clean, " ")
+	runes := []rune(clean)
+	var out []string
+	seen := map[string]bool{}
+	isEmailPrev := func(r rune) bool {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+	}
+	isMentionStop := func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\r', '\n', '，', '。', '！', '？', ',', ';', ':', '；', '：', '[', ']', '【', '】', '"', '\'':
+			return true
+		}
+		return false
+	}
+	for i := 0; i < len(runes); i++ {
+		if runes[i] != '@' {
+			continue
+		}
+		if i > 0 && isEmailPrev(runes[i-1]) {
+			continue
+		}
+		j := i + 1
+		parenDepth := 0
+		for j < len(runes) {
+			r := runes[j]
+			if r == '(' || r == '（' {
+				parenDepth++
+				j++
+				continue
+			}
+			if (r == ')' || r == '）') && parenDepth > 0 {
+				parenDepth--
+				j++
+				continue
+			}
+			if parenDepth == 0 && (isMentionStop(r) || r == ')' || r == '）' || r == '@') {
+				break
+			}
+			j++
+		}
+		tok := strings.TrimSpace(string(runes[i+1 : j]))
+		if tok != "" && !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+		i = j - 1
+	}
+	return out
+}
+
+// GroupMentionsOnlyOthers reports whether a group message explicitly @mentions other colleague(s)
+// without mentioning the current user (any of selfAliases) or @所有人/@all.
+func GroupMentionsOnlyOthers(meta DingTalkEventMeta, selfAliases []string) (bool, []string) {
+	if meta.IsSelf || meta.IsAtAll {
+		return false, nil
+	}
+	mentions := ExtractDingTalkAtMentions(meta.Text)
+	if len(mentions) == 0 {
+		return false, nil
+	}
+	for _, m := range mentions {
+		low := strings.ToLower(strings.TrimSpace(m))
+		if low == "所有人" || low == "all" || strings.HasPrefix(low, "所有人(") || strings.HasPrefix(low, "all(") {
+			return false, nil
+		}
+		for _, alias := range selfAliases {
+			a := strings.ToLower(strings.TrimSpace(alias))
+			if a != "" && strings.Contains(low, a) {
+				return false, nil
+			}
+		}
+	}
+	return true, mentions
+}
+
+// EnforceDingTalkTriageGuard applies deterministic safety rules on top of AI/fallback triage decisions
+// so non-@me group messages that explicitly @other colleagues (or unaddressed normal group chatter)
+// can NEVER falsely create a new todo for the user.
+func EnforceDingTalkTriageGuard(in DingTalkTriageInput, dec DingTalkTriageDecision, cfg domain.AppSettings) DingTalkTriageDecision {
+	if dec.Action != "create" || in.EventKind != "group" || in.Meta.IsAtAll || in.Meta.IsSelf {
+		return dec
+	}
+	aliases := in.SelfAliases
+	if len(aliases) == 0 {
+		aliases = cfg.DingTalkSelfAliases
+	}
+	if onlyOthers, targets := GroupMentionsOnlyOthers(in.Meta, aliases); onlyOthers {
+		dec.Action = "skip"
+		dec.Title = ""
+		dec.TodoSummary = ""
+		dec.Acceptance = ""
+		dec.Reason = fmt.Sprintf("群消息仅 @%s 处理且未 @本人，已拦截自动建单", strings.Join(targets, "/"))
+		return dec
+	}
+	// For ordinary groups (not explicitly configured in DingTalkWatchGroups) that only entered triage
+	// because another active todo exists in the group, require explicit self-alias mention to create a brand-new todo.
+	inWatchGroup := false
+	convName := strings.TrimSpace(in.Meta.ConvName)
+	for _, g := range cfg.DingTalkWatchGroups {
+		if strings.TrimSpace(g) != "" && strings.EqualFold(strings.TrimSpace(g), convName) {
+			inWatchGroup = true
+			break
+		}
+	}
+	if !inWatchGroup {
+		lowText := strings.ToLower(stripMediaTokensForTitle(in.Meta.Text))
+		mentionsSelf := false
+		for _, alias := range aliases {
+			a := strings.ToLower(strings.TrimSpace(alias))
+			if a != "" && strings.Contains(lowText, a) {
+				mentionsSelf = true
+				break
+			}
+		}
+		if !mentionsSelf {
+			dec.Action = "skip"
+			dec.Title = ""
+			dec.TodoSummary = ""
+			dec.Acceptance = ""
+			dec.Reason = "普通群聊未 @本人且未点名本人，仅用于已有待办进展跟踪，不新建待办"
+			return dec
+		}
+	}
+	return dec
+}
+
 // stripMediaTokensForTitle removes `[label](mediaId=...)` / `[文件] name fileId: ...` tokens when building human-readable titles.
 func stripMediaTokensForTitle(s string) string {
 	out := dtMediaRefRe.ReplaceAllString(s, " ")
@@ -1248,12 +1380,13 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
    - 若话题与【近期已完结待办】一致且仅是收尾致谢/随口讨论，选 skip；只有对方明确提出新的后续动作或重新报障时才建新单。
 3. 本人发言（触发类型为 self-reply）：主要用于给已有未完成待办记录 progress 或 complete。本人顺口解释“我没时间/我要处理某某事/先忙别的”等推脱或闲聊，一律 skip，绝不给自己建新待办；仅当对方刚刚明确提了需求、且本人在回复中明确承诺“我来处理/今天给/我改下”且尚无对应待办时，才可 create。
 4. 群内 @所有人（触发类型为 at-all 或 isAtAll=true）：仅当消息明确要求全员或研发/本人执行具体行动（如填写表格、确认排期、提交周报、自查/修复问题、配合发版/升级、按截止时间反馈等）且尚未完成时建单（action="create"）；纯行政公告、放假/活动通知、纯进度播报、表扬祝贺等不需要本人动手的 @所有人 一律 skip。
-5. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/情绪附和/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
-6. 更新进展（action="progress"）：当与已有未完成待办属于同一具体事项或同一主题跟进时，选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把无关的新事项塞进旧待办。
-7. 标记完成（action="complete"）：当与已有未完成待办属于同一具体事项且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
-8. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
-9. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
-10. 关联上下文 contextIndices（仅 action="create" 时填写，数组，如 ["C3"] 或 []）：只填写**与本条新待办属于同一具体事项**且为理解或执行本待办所必需的上文编号（如紧邻配图、文件、报错日志或前置铺垫）。**严禁**把同一人前面聊的另一件无关事项、已归属【该会话当前未完成待办】的消息、@其他人 处理的消息、或“好的/都没有/收到”等无关短句选入！若触发消息本身已说清楚，直接返回 []。
+5. 群内普通消息（触发类型为 group，既非 at-me 也非 at-all）：主要用于跟进【该会话当前未完成待办】的 progress/complete。**若消息明确 @了其他人（例如 @李立龙）且没有 @本人或 @所有人，即使涉及本人熟悉的模块，也绝对禁止 action="create"**；普通群里未 @本人且未点名本人的新话题一律 skip，不要越权给本人建新待办！
+6. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/情绪附和/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
+7. 更新进展（action="progress"）：当与已有未完成待办属于同一具体事项或同一主题跟进时，选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把无关的新事项塞进旧待办。
+8. 标记完成（action="complete"）：当与已有未完成待办属于同一具体事项且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
+9. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
+10. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
+11. 关联上下文 contextIndices（仅 action="create" 时填写，数组，如 ["C3"] 或 []）：只填写**与本条新待办属于同一具体事项**且为理解或执行本待办所必需的上文编号（如紧邻配图、文件、报错日志或前置铺垫）。**严禁**把同一人前面聊的另一件无关事项、已归属【该会话当前未完成待办】的消息、@其他人 处理的消息、或“好的/都没有/收到”等无关短句选入！若触发消息本身已说清楚，直接返回 []。
 
 请严格返回如下 JSON 格式：
 {"action":"create|progress|complete|skip","reason":"一句话说明判定理由","targetTaskId":"","title":"≤30字动词开头标题","category":"问题排查","priority":3,"due":"YYYY-MM-DD HH:MM 或留空","todoSummary":"一句话写清要做和期望结果（≤60字）","acceptance":"怎么算做完（≤40字，可留空）","progressNote":"【进展】或【完成】说明","contextIndices":[]}
@@ -1271,13 +1404,13 @@ func TriageDingTalkWithAgent(ctx context.Context, cfg domain.AppSettings, statio
 	if err == nil && strings.TrimSpace(raw) != "" {
 		dec, parseErr := parseDingTalkTriageJSON(raw)
 		if parseErr == nil {
-			return dec, engine, nil
+			return EnforceDingTalkTriageGuard(in, dec, cfg), engine, nil
 		}
 		err = parseErr
 	}
 
 	// Deterministic safe fallback so explicit @me / direct messages aren't silently lost if LLM CLI times out.
-	return fallbackDingTalkTriage(in), "内置规则兜底", err
+	return EnforceDingTalkTriageGuard(in, fallbackDingTalkTriage(in), cfg), "内置规则兜底", err
 }
 
 func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, pref, prompt string) (string, string, error) {

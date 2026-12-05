@@ -1537,6 +1537,21 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		}
 	}
 
+	// Same-topic auto-merge guard (#17): if triage proposed creating a new task but an active task
+	// in the same conversation strongly matches this follow-up topic/quote, merge as progress instead!
+	if dec.Action == "create" && len(existing) > 0 {
+		if matched, score := sources.FindMatchingActiveTaskForDingTalk(existing, meta); matched != nil && score >= 0.45 {
+			dec.Action = "progress"
+			dec.TargetTaskID = matched.ID
+			if strings.TrimSpace(dec.ProgressNote) == "" {
+				dec.ProgressNote = strings.TrimSpace(dec.TodoSummary)
+			}
+			if strings.TrimSpace(dec.ProgressNote) == "" {
+				dec.ProgressNote = strings.TrimSpace(meta.Text)
+			}
+		}
+	}
+
 	switch dec.Action {
 	case "create":
 		extID := fmt.Sprintf("dingtalk:%s:%s", meta.CID, meta.MsgID)

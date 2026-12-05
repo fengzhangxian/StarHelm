@@ -57,6 +57,34 @@ type CommentMutatorAdapter interface {
 	DeleteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID string) (remoteSynced bool, notice string, err error)
 }
 
+// RemoteTaskStateKind classifies the verified remote state of a task that was absent from FetchOpen.
+type RemoteTaskStateKind string
+
+const (
+	RemoteStateUnknown    RemoteTaskStateKind = "unknown"    // Network/API error during single-item lookup
+	RemoteStateCompleted  RemoteTaskStateKind = "completed"  // Verified closed/completed/fixed/cancelled at source
+	RemoteStateDeleted    RemoteTaskStateKind = "deleted"    // Verified deleted / recycled / 404 not found
+	RemoteStateReassigned RemoteTaskStateKind = "reassigned" // Still open, but reassigned to another user
+	RemoteStateFiltered   RemoteTaskStateKind = "filtered"   // Still open & mine, excluded by current Settings filter
+	RemoteStateOpen       RemoteTaskStateKind = "open"       // Still open & matches filter (transient list miss)
+)
+
+// RemoteTaskInspection carries the exact verified remote truth for a missing task.
+type RemoteTaskInspection struct {
+	Kind       RemoteTaskStateKind
+	StatusID   string
+	StatusName string
+	Assignee   string
+	AssigneeID string
+	Reason     string
+}
+
+// MissingTaskInspector is optionally implemented by adapters that can verify a single task's exact remote state
+// before archiving or notifying the user, preventing vague guesses like "completed or deleted".
+type MissingTaskInspector interface {
+	InspectMissingTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) RemoteTaskInspection
+}
+
 // decodeJSONObjects decodes ANY JSON shape returned by MCP servers:
 // 1. Concatenated multi-object stream ("{...}\n{...}") — used by mcp.dida365.com!
 // 2. Standard JSON array ("[{...}, {...}]")
@@ -117,10 +145,30 @@ func resolveYunxiaoEndpoint(cfg domain.AppSettings) string {
 		return ep
 	}
 	_, yxURL := probe.DiscoverLocalMCPEndpoints()
-	if strings.TrimSpace(yxURL) != "" {
-		return strings.TrimSpace(yxURL)
+	return strings.TrimSpace(yxURL)
+}
+
+// IsSourceConfigured reports whether the user actually configured (or has local auto-discovered) credentials/endpoints
+// for an optional external source so virgin machines without Dida365/Yunxiao never spam background network errors.
+func IsSourceConfigured(cfg domain.AppSettings, adapterID string) bool {
+	switch adapterID {
+	case "dida365":
+		ep := resolveDidaEndpoint(cfg)
+		if ep == "" {
+			return false
+		}
+		if strings.HasPrefix(ep, "https://mcp.dida365.com") {
+			return strings.TrimSpace(cfg.DidaToken) != "" || strings.TrimSpace(cfg.DidaMCPHeaders) != ""
+		}
+		return true
+	case "yunxiao":
+		if !cfg.EffectiveFeatures().YunxiaoSource {
+			return false
+		}
+		return resolveYunxiaoEndpoint(cfg) != ""
+	default:
+		return true
 	}
-	return "http://127.0.0.1:3425/mcp/magpie/hub/claude"
 }
 
 func computeDateWindow(preset, customStart, customEnd string) (startISO, endISO, startDay, endDay string) {
@@ -641,11 +689,22 @@ func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettin
 	if len(task.Tags) > 0 {
 		inp["tags"] = task.Tags
 	}
-	if iso := toDidaISO(task.DueAt); iso != "" {
-		inp["dueDate"] = iso
+	dueISO, dueAllDay, dueOK := parseDidaDateInput(task.DueAt)
+	startISO, startAllDay, startOK := parseDidaDateInput(task.StartAt)
+	if dueOK {
+		inp["dueDate"] = dueISO
 	}
-	if sIso := toDidaISO(task.StartAt); sIso != "" {
-		inp["startDate"] = sIso
+	if startOK {
+		inp["startDate"] = startISO
+	} else if dueOK {
+		// Dida365 Today / Next 7 Days views anchor on startDate; mirror dueDate when startAt wasn't separately specified.
+		inp["startDate"] = dueISO
+		startAllDay = dueAllDay
+		startOK = true
+	}
+	if startOK || dueOK {
+		inp["timeZone"] = "Asia/Shanghai"
+		inp["isAllDay"] = (!startOK || startAllDay) && (!dueOK || dueAllDay)
 	}
 	raw, err := client.CallTool(ctx, "create_task", map[string]any{
 		"task":            inp,
@@ -692,11 +751,35 @@ func (d *DidaAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettin
 	if task.SourceProjectID != "" {
 		inp["projectId"] = task.SourceProjectID
 	}
-	if iso := toDidaISO(task.StartAt); iso != "" {
-		inp["startDate"] = iso
+	rawStart := strings.TrimSpace(task.StartAt)
+	rawDue := strings.TrimSpace(task.DueAt)
+	startISO, startAllDay, startOK := parseDidaDateInput(rawStart)
+	dueISO, dueAllDay, dueOK := parseDidaDateInput(rawDue)
+	if rawDue == "" {
+		// Dida365 update_task preserves omitted fields and requires explicit null to clear dueDate/startDate.
+		inp["dueDate"] = nil
+		if rawStart == "" {
+			inp["startDate"] = nil
+		} else if startOK {
+			inp["startDate"] = startISO
+		}
+	} else {
+		if dueOK {
+			inp["dueDate"] = dueISO
+		}
+		if startOK {
+			inp["startDate"] = startISO
+		} else if dueOK {
+			// When startAt is empty (or unparseable) while dueDate is set, keep startDate aligned so Dida365
+			// does not retain an earlier overdue startDate under "已过期".
+			inp["startDate"] = dueISO
+			startAllDay = dueAllDay
+			startOK = true
+		}
 	}
-	if iso := toDidaISO(task.DueAt); iso != "" {
-		inp["dueDate"] = iso
+	if startOK || dueOK {
+		inp["timeZone"] = "Asia/Shanghai"
+		inp["isAllDay"] = (!startOK || startAllDay) && (!dueOK || dueAllDay)
 	}
 	if task.Tags != nil {
 		inp["tags"] = task.Tags
@@ -1054,6 +1137,67 @@ func (d *DidaAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, tas
 	return "", nil
 }
 
+// InspectMissingTask queries Dida365 directly by task_id to verify whether a task absent from FetchOpen
+// was actually completed, abandoned, deleted, or merely filtered out by local Settings.
+func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) RemoteTaskInspection {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" || strings.TrimSpace(task.ExternalID) == "" {
+		return RemoteTaskInspection{Kind: RemoteStateUnknown}
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	client := NewMCPClient(ep, cfg.DidaToken, 8*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	rawT, err := client.CallTool(qCtx, "get_task_by_id", map[string]any{"task_id": task.ExternalID})
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "404") || strings.Contains(low, "not found") || strings.Contains(low, "not_found") ||
+			strings.Contains(low, "不存在") || strings.Contains(low, "已删除") || strings.Contains(low, "deleted") {
+			return RemoteTaskInspection{Kind: RemoteStateDeleted, StatusID: "deleted", StatusName: "已删除"}
+		}
+		return RemoteTaskInspection{Kind: RemoteStateUnknown}
+	}
+	objs := decodeJSONObjects(rawT, "task", "data", "result")
+	if len(objs) == 0 {
+		low := strings.ToLower(strings.TrimSpace(rawT))
+		if low == "" || low == "null" || low == "{}" || strings.Contains(low, "not found") || strings.Contains(low, "不存在") {
+			return RemoteTaskInspection{Kind: RemoteStateDeleted, StatusID: "deleted", StatusName: "已删除"}
+		}
+		return RemoteTaskInspection{Kind: RemoteStateUnknown}
+	}
+	m := objs[0]
+	if boolAny(m["deleted"]) || intAny(m["deleted"]) == 1 || boolAny(m["isDeleted"]) {
+		return RemoteTaskInspection{Kind: RemoteStateDeleted, StatusID: "deleted", StatusName: "已删除"}
+	}
+	st := intAny(m["status"])
+	compTime := strings.TrimSpace(strAny(m["completedTime"]))
+	if st == 2 || compTime != "" {
+		return RemoteTaskInspection{Kind: RemoteStateCompleted, StatusID: "completed", StatusName: "已完成"}
+	}
+	if st == -1 {
+		return RemoteTaskInspection{Kind: RemoteStateCompleted, StatusID: "abandoned", StatusName: "已放弃"}
+	}
+	// Still open (status == 0): determine whether local Settings filters excluded it vs. transient list miss
+	pid := fallbackStr(strAny(m["projectId"]), task.SourceProjectID)
+	pName := fallbackStr(strAny(m["projectName"]), task.SourceProject)
+	isInbox := strings.HasPrefix(strings.ToLower(pid), "inbox") || pid == ""
+	if isInbox && !cfg.DidaIncludeInbox {
+		return RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "已关闭同步「收集箱」"}
+	}
+	startISO, endISO, _, _ := computeDateWindow(cfg.DidaTimeRange, cfg.DidaStartDate, cfg.DidaEndDate)
+	if startISO != "" || endISO != "" {
+		if !didaTaskMatchesWindow(strAny(m["startDate"]), strAny(m["dueDate"]), startISO, endISO) {
+			return RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "截止时间超出当前同步时间范围"}
+		}
+	}
+	excludeSet := toTrimmedSet(cfg.ExcludedDidaLists)
+	includeSet := toTrimmedSet(cfg.DidaIncludeLists)
+	if excludeSet[pid] || (pName != "" && excludeSet[pName]) ||
+		(len(includeSet) > 0 && !includeSet[pid] && (pName == "" || !includeSet[pName])) {
+		return RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "所属清单不在当前同步范围内"}
+	}
+	return RemoteTaskInspection{Kind: RemoteStateOpen, StatusID: "undone", StatusName: "未完成"}
+}
+
 // =========================================================================
 // 2. Yunxiao Adapter (Rich Filters + Parallel Fetch + Two-Way Create/Update/Writeback)
 // =========================================================================
@@ -1104,6 +1248,9 @@ func (y *YunxiaoAdapter) Name() string { return "云效工作项" }
 
 func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (FetchResult, error) {
 	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" {
+		return FetchResult{}, errors.New("云效 MCP 尚未配置（可选，可在「设置 → 云效」填写端点）")
+	}
 	client := NewMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
 
 	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
@@ -1661,6 +1808,19 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 			if objs := decodeJSONObjects(rawWI, "workitem", "data", "result"); len(objs) > 0 {
 				wiObj := objs[0]
 				foundWt := extractObjectID(wiObj["workitemType"], wiObj["workitemTypeId"], wiObj["workItemTypeId"])
+				liveStName := strAny(wiObj["statusName"])
+				liveStID := strAny(wiObj["statusId"])
+				if stObj, ok := wiObj["status"].(map[string]any); ok {
+					if liveStName == "" {
+						liveStName = strAny(stObj["name"], stObj["displayName"])
+					}
+					if liveStID == "" {
+						liveStID = strAny(stObj["id"], stObj["identifier"])
+					}
+				} else if liveStID == "" {
+					liveStID = strAny(wiObj["status"])
+				}
+				liveAssignee := extractPersonName(wiObj["assignedTo"], wiObj["assignee"], wiObj["assignedToName"])
 				var dm []domain.SourceMedia
 				var cleaned string
 				if rawDesc := strAny(wiObj["description"]); rawDesc != "" {
@@ -1671,6 +1831,15 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 				mu.Lock()
 				if wtID == "" && foundWt != "" {
 					wtID = foundWt
+				}
+				if liveStName != "" {
+					meta.CurrentStatus = liveStName
+				}
+				if liveStID != "" {
+					meta.CurrentStatusID = liveStID
+				}
+				if liveAssignee != "" {
+					meta.CurrentAssignee = liveAssignee
 				}
 				descMedia = dm
 				if cleaned != "" {
@@ -2175,6 +2344,130 @@ func (y *YunxiaoAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, 
 	return hint, err
 }
 
+// InspectMissingTask queries Yunxiao directly by workItemId to verify the exact reason a work item
+// disappeared from FetchOpen: exact closed status name, deleted/recycled, reassigned to someone else,
+// excluded by current status/project filter, or transient search miss.
+func (y *YunxiaoAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) RemoteTaskInspection {
+	ep := resolveYunxiaoEndpoint(cfg)
+	orgID := fallbackStr(strings.TrimSpace(task.SourceOrgID), strings.TrimSpace(cfg.YunxiaoOrgID))
+	if ep == "" || orgID == "" || strings.TrimSpace(task.ExternalID) == "" {
+		return RemoteTaskInspection{Kind: RemoteStateUnknown}
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
+	rawWI, err := client.CallTool(qCtx, "yunxiao__get_work_item", map[string]any{
+		"organizationId": orgID,
+		"workItemId":     task.ExternalID,
+	})
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		if isYunxiaoRecycledOrDeletedErr(err) || strings.Contains(low, "404") || strings.Contains(low, "not found") {
+			return RemoteTaskInspection{Kind: RemoteStateDeleted, StatusID: "deleted", StatusName: "已删除"}
+		}
+		return RemoteTaskInspection{Kind: RemoteStateUnknown}
+	}
+	objs := decodeJSONObjects(rawWI, "workitem", "data", "result")
+	if len(objs) == 0 {
+		return RemoteTaskInspection{Kind: RemoteStateUnknown}
+	}
+	m := objs[0]
+	if boolAny(m["deleted"]) || boolAny(m["isDeleted"]) || intAny(m["deleted"]) == 1 || strings.EqualFold(strAny(m["logicalStatus"]), "DELETED") {
+		return RemoteTaskInspection{Kind: RemoteStateDeleted, StatusID: "deleted", StatusName: "已删除"}
+	}
+	stName := strAny(m["statusName"])
+	stID := strAny(m["statusId"])
+	if stObj, ok := m["status"].(map[string]any); ok {
+		if stName == "" {
+			stName = strAny(stObj["name"], stObj["displayName"])
+		}
+		if stID == "" {
+			stID = strAny(stObj["id"], stObj["identifier"])
+		}
+	} else if stID == "" {
+		stID = strAny(m["status"])
+	}
+	assignee := extractPersonName(m["assignedTo"], m["assignee"], m["assignedToName"])
+	assigneeID := extractObjectID(m["assignedTo"], m["assignee"])
+
+	// 1. Confirmed closed/completed/fixed/cancelled workflow status
+	if isYunxiaoClosedStatus(stName) || stID == "29" || stID == "31" || stID == "100011" || stID == "100014" || stID == "141230" {
+		return RemoteTaskInspection{
+			Kind:       RemoteStateCompleted,
+			StatusID:   stID,
+			StatusName: fallbackStr(stName, "已完成"),
+			Assignee:   assignee,
+			AssigneeID: assigneeID,
+		}
+	}
+	// 2. Confirmed reassigned to another person (when YunxiaoScope targets assigned_self, or both when user isn't creator)
+	scope := strings.ToLower(strings.TrimSpace(cfg.YunxiaoScope))
+	if scope == "" || scope == "assigned_self" || scope == "both" {
+		myUID, myName := y.currentUser(qCtx, cfg)
+		reassigned := false
+		if myUID != "" && assigneeID != "" && !strings.EqualFold(myUID, assigneeID) {
+			reassigned = true
+		} else if myName != "" && assignee != "" && !strings.EqualFold(myName, assignee) && (myUID == "" || assigneeID == "") {
+			reassigned = true
+		} else if myUID == "" && myName == "" && assignee != "" && task.SourceAssignee != "" && !strings.EqualFold(assignee, task.SourceAssignee) {
+			reassigned = true
+		}
+		if reassigned && scope == "both" {
+			creatorID := extractObjectID(m["creator"], m["creatorId"])
+			creatorName := extractPersonName(m["creator"], m["creatorName"])
+			if (myUID != "" && creatorID != "" && strings.EqualFold(myUID, creatorID)) ||
+				(myName != "" && creatorName != "" && strings.EqualFold(myName, creatorName)) {
+				reassigned = false
+			}
+		}
+		if reassigned {
+			return RemoteTaskInspection{
+				Kind:       RemoteStateReassigned,
+				StatusID:   stID,
+				StatusName: fallbackStr(stName, task.SourceStatus),
+				Assignee:   fallbackStr(assignee, assigneeID),
+				AssigneeID: assigneeID,
+			}
+		}
+	}
+	// 3. Excluded by user's current status/project filter
+	statusScope := strings.TrimSpace(cfg.YunxiaoStatusScope)
+	if statusScope == "" {
+		statusScope = "open"
+	}
+	if stName != "" && !matchesYunxiaoStatusFilter(statusScope, cfg.YunxiaoSelectedStatuses, cfg.YunxiaoCustomStatus, stName, stID) {
+		return RemoteTaskInspection{
+			Kind:       RemoteStateFiltered,
+			StatusID:   stID,
+			StatusName: stName,
+			Assignee:   assignee,
+			AssigneeID: assigneeID,
+			Reason:     fmt.Sprintf("当前同步筛选范围不含「%s」", stName),
+		}
+	}
+	if len(cfg.IncludedYXProjects) > 0 {
+		projName := fallbackStr(extractObjectName(m["space"], m["project"], m["spaceName"], m["projectName"]), task.SourceProject)
+		projID := fallbackStr(extractObjectID(m["space"], m["project"], m["spaceId"], m["projectId"]), task.SourceProjectID)
+		inSet := toTrimmedSet(cfg.IncludedYXProjects)
+		if !inSet[projName] && !inSet[projID] {
+			return RemoteTaskInspection{
+				Kind:       RemoteStateFiltered,
+				StatusID:   stID,
+				StatusName: fallbackStr(stName, task.SourceStatus),
+				Reason:     "所属项目不在当前同步筛选范围内",
+			}
+		}
+	}
+	// 4. Still open, still mine, matches filters -> transient list/pagination miss!
+	return RemoteTaskInspection{
+		Kind:       RemoteStateOpen,
+		StatusID:   stID,
+		StatusName: stName,
+		Assignee:   assignee,
+		AssigneeID: assigneeID,
+	}
+}
+
 type yxProject struct{ ID, Name string }
 type yxWorkitem struct {
 	ID             string
@@ -2392,30 +2685,135 @@ func fallbackStr(v, def string) string {
 }
 
 func toDidaISO(due string) string {
-	s := strings.TrimSpace(due)
-	if s == "" {
+	iso, _, ok := parseDidaDateInput(due)
+	if !ok {
 		return ""
 	}
-	now := time.Now().Local()
-	switch strings.ToLower(s) {
-	case "今日", "今天", "today":
-		return time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 0, 0, time.Local).Format("2006-01-02T15:04:05-0700")
-	case "明日", "明天", "tomorrow":
-		tm := now.AddDate(0, 0, 1)
-		return time.Date(tm.Year(), tm.Month(), tm.Day(), 23, 59, 0, 0, time.Local).Format("2006-01-02T15:04:05-0700")
-	case "后天":
-		tm := now.AddDate(0, 0, 2)
-		return time.Date(tm.Year(), tm.Month(), tm.Day(), 23, 59, 0, 0, time.Local).Format("2006-01-02T15:04:05-0700")
+	return iso
+}
+
+// parseDidaDateInput parses all StarHelm / Dida365 date strings (including short display formats like
+// "今日 23:59", "明日 18:00", "12-04 23:59", "12-04", "2026-12-04 23:59", "2026-12-04", and RFC3339)
+// into a local Dida365 ISO timestamp plus an isAllDay flag.
+func parseDidaDateInput(raw string) (iso string, isAllDay bool, ok bool) {
+	t, allDay, parsed := parseDidaLocalTime(raw, time.Now().Local())
+	if !parsed {
+		return "", false, false
 	}
-	if t, ok := parseSourceTime(s); ok {
-		return t.Local().Format("2006-01-02T15:04:05-0700")
+	return t.Local().Format("2006-01-02T15:04:05-0700"), allDay, true
+}
+
+func parseDidaLocalTime(raw string, now time.Time) (time.Time, bool, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false, false
 	}
-	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02"} {
-		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
-			return t.Local().Format("2006-01-02T15:04:05-0700")
+	now = now.Local()
+	low := strings.ToLower(s)
+	// Relative Chinese / English dates, with optional "HH:MM" clock time (e.g. "今日", "今日 23:59", "明日 18:00")
+	relDays := map[string]int{
+		"今日": 0, "今天": 0, "today": 0,
+		"明日": 1, "明天": 1, "tomorrow": 1,
+		"后天": 2,
+		"昨日": -1, "昨天": -1, "yesterday": -1,
+	}
+	for prefix, delta := range relDays {
+		if low == prefix || strings.HasPrefix(low, prefix+" ") || strings.HasPrefix(low, prefix+"\t") {
+			day := now.AddDate(0, 0, delta)
+			rest := strings.TrimSpace(s[len(prefix):])
+			if rest == "" {
+				return time.Date(day.Year(), day.Month(), day.Day(), 23, 59, 0, 0, time.Local), false, true
+			}
+			if hm, err := time.Parse("15:04", rest); err == nil {
+				return time.Date(day.Year(), day.Month(), day.Day(), hm.Hour(), hm.Minute(), 0, 0, time.Local), false, true
+			}
+			if hms, err := time.Parse("15:04:05", rest); err == nil {
+				return time.Date(day.Year(), day.Month(), day.Day(), hms.Hour(), hms.Minute(), hms.Second(), 0, time.Local), false, true
+			}
 		}
 	}
-	return ""
+	// Full date-only formats -> all-day
+	for _, layout := range []string{"2006-01-02", "2006/01/02"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, true, true
+		}
+	}
+	// Full date + time formats -> timed (not all-day)
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02 15:04:05", "2006/01/02 15:04", "2006/01/02 15:04:05"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, false, true
+		}
+	}
+	// Short "MM-DD" or "MM-DD HH:MM" produced by formatShortDue (infer year closest to now)
+	if t, err := time.ParseInLocation("01-02 15:04", s, time.Local); err == nil {
+		return inferShortDateYear(now, t.Month(), t.Day(), t.Hour(), t.Minute()), false, true
+	}
+	if t, err := time.ParseInLocation("01-02", s, time.Local); err == nil {
+		return inferShortDateYear(now, t.Month(), t.Day(), 0, 0), true, true
+	}
+	// ISO / RFC3339 timestamps
+	if t, ok := parseSourceTime(s); ok {
+		return t.Local(), false, true
+	}
+	return time.Time{}, false, false
+}
+
+func inferShortDateYear(now time.Time, month time.Month, day, hour, minute int) time.Time {
+	cand := time.Date(now.Year(), month, day, hour, minute, 0, 0, time.Local)
+	if now.Sub(cand) > 180*24*time.Hour {
+		cand = time.Date(now.Year()+1, month, day, hour, minute, 0, 0, time.Local)
+	} else if cand.Sub(now) > 180*24*time.Hour {
+		cand = time.Date(now.Year()-1, month, day, hour, minute, 0, 0, time.Local)
+	}
+	return cand
+}
+
+// AlignDidaStartWithDue keeps Dida365's startDate in sync when a user edits only the due time
+// (e.g. via Quick Due Picker, Batch Reschedule, or Edit Modal due-only change), preventing Dida365
+// from retaining yesterday's startDate and continuing to display the task under "已过期".
+func AlignDidaStartWithDue(prevStart, prevDue, nextStart, nextDue string) string {
+	prevStart = strings.TrimSpace(prevStart)
+	prevDue = strings.TrimSpace(prevDue)
+	nextStart = strings.TrimSpace(nextStart)
+	nextDue = strings.TrimSpace(nextDue)
+	if nextStart != prevStart || nextDue == prevDue {
+		return nextStart
+	}
+	now := time.Now().Local()
+	oldStartT, _, hasOldStart := parseDidaLocalTime(prevStart, now)
+	oldDueT, _, hasOldDue := parseDidaLocalTime(prevDue, now)
+	samePoint := prevStart == "" || prevStart == prevDue || (hasOldStart && hasOldDue && oldStartT.Equal(oldDueT))
+	if nextDue == "" {
+		if samePoint {
+			return ""
+		}
+		return nextStart
+	}
+	if samePoint {
+		return nextDue
+	}
+	newDueT, newDueAllDay, hasNewDue := parseDidaLocalTime(nextDue, now)
+	if !hasOldStart || !hasNewDue {
+		return nextDue
+	}
+	// If new due is earlier than old start, snap start to new due so Dida365 does not reject startDate > dueDate.
+	if newDueT.Before(oldStartT) {
+		return nextDue
+	}
+	// If old start & old due were on the same calendar day (e.g. 12-03 10:00 ~ 12-03 18:00) and due moved to
+	// another day, shift start onto the new day preserving its start clock time (clamped <= newDue).
+	if hasOldDue && oldStartT.Year() == oldDueT.Year() && oldStartT.YearDay() == oldDueT.YearDay() &&
+		(newDueT.Year() != oldDueT.Year() || newDueT.YearDay() != oldDueT.YearDay()) {
+		if newDueAllDay {
+			return nextDue
+		}
+		shifted := time.Date(newDueT.Year(), newDueT.Month(), newDueT.Day(), oldStartT.Hour(), oldStartT.Minute(), 0, 0, time.Local)
+		if shifted.After(newDueT) {
+			return nextDue
+		}
+		return shifted.Format("2006-01-02 15:04")
+	}
+	return nextStart
 }
 
 func parseSourceTime(iso string) (time.Time, bool) {

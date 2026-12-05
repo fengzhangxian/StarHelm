@@ -640,7 +640,8 @@ func (w *WorkspaceManager) ReadAttachmentPreview(ctx context.Context, taskID, at
 	return "", errors.New("未找到指定附件")
 }
 
-// CollectGitChanges inspects a git worktree for modified and untracked files to populate the Review panel (§4.7 / F1).
+// CollectGitChanges inspects a git worktree for modified, staged, deleted, renamed, and untracked files
+// to populate the Review Workbench, preserving UTF-8 filenames via core.quotepath=false (§4.7 / F1).
 func (w *WorkspaceManager) CollectGitChanges(ctx context.Context, workDir string) []domain.FileChange {
 	if strings.TrimSpace(workDir) == "" {
 		return nil
@@ -653,15 +654,23 @@ func (w *WorkspaceManager) CollectGitChanges(ctx context.Context, workDir string
 	var out []domain.FileChange
 	seen := map[string]bool{}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", workDir, "diff", "--numstat")
-	sysutil.HideCmdWindow(cmd)
-	if raw, err := cmd.Output(); err == nil {
-		for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+	parseNumstat := func(raw string) {
+		for _, ln := range strings.Split(strings.TrimRight(raw, "\r\n"), "\n") {
+			ln = strings.TrimRight(ln, "\r")
 			parts := strings.Split(ln, "\t")
-			if len(parts) >= 3 && parts[2] != "" {
-				seen[parts[2]] = true
+			if len(parts) < 3 {
+				continue
+			}
+			rel := gitOpsNormalizeRel(gitOpsUnquotePath(parts[2]))
+			if rel == "" || seen[strings.ToLower(rel)] {
+				continue
+			}
+			seen[strings.ToLower(rel)] = true
+			if parts[0] == "-" || parts[1] == "-" {
+				out = append(out, domain.FileChange{Path: rel, Add: "bin", Del: "-"})
+			} else {
 				out = append(out, domain.FileChange{
-					Path: parts[2],
+					Path: rel,
 					Add:  "+" + parts[0],
 					Del:  "-" + parts[1],
 				})
@@ -669,17 +678,40 @@ func (w *WorkspaceManager) CollectGitChanges(ctx context.Context, workDir string
 		}
 	}
 
-	cmd2 := exec.CommandContext(ctx, "git", "-C", workDir, "status", "--porcelain")
+	// Prefer combined staged + unstaged diff against HEAD; fall back to cached + unstaged on unborn repos.
+	headCheck := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--verify", "HEAD")
+	sysutil.HideCmdWindow(headCheck)
+	if headCheck.Run() == nil {
+		cmd := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "diff", "--no-renames", "--numstat", "HEAD")
+		sysutil.HideCmdWindow(cmd)
+		if raw, err := cmd.Output(); err == nil {
+			parseNumstat(string(raw))
+		}
+	} else {
+		cmdCached := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--numstat")
+		sysutil.HideCmdWindow(cmdCached)
+		if raw, err := cmdCached.Output(); err == nil {
+			parseNumstat(string(raw))
+		}
+		cmdWT := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "diff", "--no-renames", "--numstat")
+		sysutil.HideCmdWindow(cmdWT)
+		if raw, err := cmdWT.Output(); err == nil {
+			parseNumstat(string(raw))
+		}
+	}
+
+	cmd2 := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall")
 	sysutil.HideCmdWindow(cmd2)
 	if raw, err := cmd2.Output(); err == nil {
-		for _, ln := range strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n") {
-			if len(ln) < 4 {
+		for _, e := range gitOpsParseStatusPorcelain(string(raw)) {
+			if e.RelPath == "" || seen[strings.ToLower(e.RelPath)] {
 				continue
 			}
-			p := strings.TrimSpace(ln[3:])
-			if p != "" && !seen[p] {
-				seen[p] = true
-				out = append(out, domain.FileChange{Path: p, Add: "+new", Del: "-0"})
+			seen[strings.ToLower(e.RelPath)] = true
+			if e.X == 'D' || e.Y == 'D' {
+				out = append(out, domain.FileChange{Path: e.RelPath, Add: "+0", Del: "-del"})
+			} else {
+				out = append(out, domain.FileChange{Path: e.RelPath, Add: "+new", Del: "-0"})
 			}
 		}
 	}

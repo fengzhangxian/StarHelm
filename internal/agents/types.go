@@ -21,11 +21,13 @@ type RunSpec struct {
 	Prompt            string
 	ResumePrompt      string // delta-only message sent when resuming an existing session (rework/steer/checkpoint reply)
 	ResumeSessionID   string
-	OrcaPaneKey       string // durable Orca tabId:leafId surviving Orca restart & PC reboot
-	OrcaSessionID     string // durable Orca session UUID
-	OrcaWorktreeID    string // durable Orca worktree/folder selector
-	OrcaResumeCmd     string // underlying agent CLI resume command (e.g. agy --conversation "...")
-	PermissionMode    domain.PermissionMode
+	OrcaPaneKey          string // durable Orca tabId:leafId surviving Orca restart & PC reboot
+	OrcaSessionID        string // durable Orca session UUID
+	OrcaWorktreeID       string // durable Orca worktree/folder selector
+	OrcaResumeCmd        string // underlying agent CLI resume command (e.g. agy --conversation "...")
+	SubAgent             string // explicit internal agent/provider id (Orca --agent or T3 Code --provider)
+	SubAgentDefaultModel string // fallback model slug when T3 Code --provider requires an explicit --model
+	PermissionMode       domain.PermissionMode
 	Model             string // optional CLI --model slug/alias
 	Effort            string // optional CLI --effort (low|medium|high|xhigh|max)
 	Sandbox           string // "" (follow mode) | on | off
@@ -168,6 +170,12 @@ type NativePTYHandle interface {
 // managed terminals) so structured checkpoint option selections can drive native TUI checkboxes/menus or Write-in cleanly.
 type StructuredCheckpointHandle interface {
 	ReplyCheckpointOptions(ctx context.Context, selectedOptions []string, extraText string, fallbackCombined string) error
+}
+
+// FastRefreshHandle is optionally implemented by live polling sessions so UI focus changes
+// or interactive user actions can immediately wake the watcher and async state reader.
+type FastRefreshHandle interface {
+	TriggerFastRefresh()
 }
 
 // Runner launches or resumes a session on a specific agent engine.

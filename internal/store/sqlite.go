@@ -187,6 +187,28 @@ CREATE TABLE IF NOT EXISTS task_screens (
 	FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_steps_task_desc ON task_steps(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS automations (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	next_run_at TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automations_enabled ON automations(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+	id TEXT PRIMARY KEY,
+	automation_id TEXT NOT NULL,
+	task_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	started_at TEXT NOT NULL,
+	payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_auto ON automation_runs(automation_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_task ON automation_runs(task_id);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
 	if err != nil {
@@ -246,6 +268,23 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 	}
 	if err := json.Unmarshal([]byte(raw), &def); err != nil {
 		return domain.DefaultSettings(), fmt.Errorf("store: decode settings: %w", err)
+	}
+	// Seamless upgrade for existing users: legacy kv_settings rows without roleProfile/onboardingCompleted
+	// stay on full RoleDev with onboarding already completed so they see zero interruption.
+	var rawKeys map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &rawKeys) == nil {
+		_, hasRole := rawKeys["roleProfile"]
+		_, hasOnboard := rawKeys["onboardingCompleted"]
+		if !hasRole && !hasOnboard {
+			def.RoleProfile = domain.RoleDev
+			f := domain.FeaturesForRole(domain.RoleDev)
+			def.Features = &f
+			def.OnboardingCompleted = true
+		}
+	}
+	if def.Features == nil {
+		f := domain.FeaturesForRole(def.EffectiveRoleProfile())
+		def.Features = &f
 	}
 	if def.GlassOpacity < 0 {
 		def.GlassOpacity = 0
@@ -1488,4 +1527,77 @@ INSERT INTO kv_settings(key, value_json, updated_at) VALUES(?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
 `, key, val, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+// SearchTaskLogs performs a fast, bounded SQLite LIKE pre-filter across task_steps and task_screens
+// (including archived tasks) so GlobalSearch never hydrates full step histories for every task.
+func (s *Store) SearchTaskLogs(ctx context.Context, term string, limit int) (map[string][]string, error) {
+	term = strings.TrimSpace(term)
+	if term == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 400 {
+		limit = 200
+	}
+	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(term))
+	pat := "%" + esc + "%"
+	out := make(map[string][]string)
+
+	// 1. Search task_steps (title, raw, diff) newest first, bounded
+	rows, err := s.rdb().QueryContext(ctx, `
+SELECT task_id, title, raw, diff FROM task_steps
+WHERE LOWER(title) LIKE ? ESCAPE '\' OR LOWER(raw) LIKE ? ESCAPE '\' OR LOWER(diff) LIKE ? ESCAPE '\'
+ORDER BY id DESC LIMIT ?
+`, pat, pat, pat, limit)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var tid, title, raw, diff string
+			if err := rows.Scan(&tid, &title, &raw, &diff); err != nil {
+				continue
+			}
+			if len(out[tid]) >= 4 {
+				continue
+			}
+			var parts []string
+			if t := strings.TrimSpace(title); t != "" {
+				parts = append(parts, t)
+			}
+			if r := strings.TrimSpace(raw); r != "" {
+				if len(r) > 1200 {
+					r = r[:1200]
+				}
+				parts = append(parts, r)
+			}
+			if d := strings.TrimSpace(diff); d != "" && len(parts) < 2 {
+				if len(d) > 800 {
+					d = d[:800]
+				}
+				parts = append(parts, d)
+			}
+			if len(parts) > 0 {
+				out[tid] = append(out[tid], strings.Join(parts, " | "))
+			}
+		}
+	}
+
+	// 2. Search persisted task_screens (bounded)
+	sRows, sErr := s.rdb().QueryContext(ctx, `
+SELECT task_id, screen FROM task_screens
+WHERE LOWER(screen) LIKE ? ESCAPE '\'
+LIMIT ?
+`, pat, limit)
+	if sErr == nil {
+		defer sRows.Close()
+		for sRows.Next() {
+			var tid, scr string
+			if err := sRows.Scan(&tid, &scr); err != nil {
+				continue
+			}
+			if strings.TrimSpace(scr) != "" {
+				out[tid] = append(out[tid], scr)
+			}
+		}
+	}
+	return out, nil
 }

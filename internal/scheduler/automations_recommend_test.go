@@ -1,0 +1,235 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"starhelm/internal/agents"
+	"starhelm/internal/domain"
+	"starhelm/internal/probe"
+	"starhelm/internal/sources"
+	"starhelm/internal/store"
+)
+
+func TestCronNextTimeAndAutomationCallbacks(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	base := time.Date(2026, 12, 3, 8, 45, 0, 0, loc) // Thursday 08:45
+	next, err := NextCronTime("0 9 * * 1-5", base)
+	if err != nil {
+		t.Fatalf("NextCronTime error: %v", err)
+	}
+	want := time.Date(2026, 12, 3, 9, 0, 0, 0, loc).UTC()
+	if !next.Equal(want) {
+		t.Fatalf("expected %v, got %v", want, next)
+	}
+
+	// Step syntax
+	nextStep, err := NextCronTime("*/15 * * * *", base)
+	if err != nil {
+		t.Fatalf("NextCronTime step error: %v", err)
+	}
+	if !nextStep.Equal(want) {
+		t.Fatalf("expected step %v, got %v", want, nextStep)
+	}
+
+	// Invalid cron rejected
+	if _, err := NextCronTime("invalid cron", base); err == nil {
+		t.Fatalf("expected error on invalid cron expression")
+	}
+
+	// Store + Scheduler automation CRUD + Webhook callback delivery with HMAC signature
+	var gotSig string
+	var gotBody map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSig = r.Header.Get("X-StarHelm-Signature")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"received":true}`))
+	}))
+	defer ts.Close()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+
+	saved, err := sched.SaveAutomation(context.Background(), domain.AutomationRule{
+		Name:      "每日巡检",
+		Enabled:   true,
+		Trigger:   domain.AutomationTrigger{Kind: "cron", CronExpr: "0 9 * * 1-5"},
+		Prompt:    "汇总昨日缺陷",
+		StationID: domain.StationOrca,
+		Callbacks: []domain.AutomationCallback{
+			{Kind: "webhook", Enabled: true, OnStatus: "all", URL: ts.URL, Secret: "top-secret"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation error: %v", err)
+	}
+	if saved.ID == "" || saved.NextRunAt == nil {
+		t.Fatalf("expected ID and NextRunAt populated, got %+v", saved)
+	}
+
+	cbRes := sched.TestAutomationCallback(context.Background(), saved.Callbacks[0])
+	if !cbRes.Success || cbRes.StatusCode != 200 {
+		t.Fatalf("expected webhook callback 200 OK, got %+v", cbRes)
+	}
+	if !strings.HasPrefix(gotSig, "sha256=") {
+		t.Fatalf("expected X-StarHelm-Signature sha256 header, got %q", gotSig)
+	}
+	if gotBody["event"] != "starhelm.automation.completed" {
+		t.Fatalf("unexpected webhook payload: %+v", gotBody)
+	}
+}
+
+func TestHeuristicSmartRecommendationsGuardrails(t *testing.T) {
+	inbox := []domain.Task{
+		{ID: "t1", Title: "OONA-后台-活动管理-问题1", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "t2", Title: "OONA-后台-活动管理-问题2", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "t3", Title: "OONA-后台-活动管理-问题3", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "t4", Title: "OONA-后台-活动管理-问题4", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "t5", Title: "OONA-后台-活动管理-问题5", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "t6", Title: "OONA-后台-活动管理-问题6", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "t7", Title: "OONA-后台-活动管理-问题7", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "t_reopen", Title: "OONA-后台-通知-二次打开缺陷", Source: domain.SourceYunxiao, SourceStatus: "再次打开", SourceChanged: true},
+	}
+	res := buildHeuristicSmartRecommendations(inbox)
+	if len(res.Groups) != 2 {
+		t.Fatalf("expected 7 defects split into 2 safe batches (5 + 2), got %d groups: %+v", len(res.Groups), res.Groups)
+	}
+	if len(res.Groups[0].TaskIDs) != 5 || len(res.Groups[1].TaskIDs) != 2 {
+		t.Fatalf("expected chunk sizes 5 and 2, got %d and %d", len(res.Groups[0].TaskIDs), len(res.Groups[1].TaskIDs))
+	}
+	foundReopenSolo := false
+	for _, id := range res.SoloTaskIDs {
+		if id == "t_reopen" {
+			foundReopenSolo = true
+		}
+	}
+	if !foundReopenSolo {
+		t.Fatalf("expected reopened defect routed to soloTaskIds, got %+v", res.SoloTaskIDs)
+	}
+}
+
+func TestCronEdgeCasesDSTLeapDayAndWeekdaySeven(t *testing.T) {
+	// 1. Weekday ranges ending in 7 (5-7 = Fri/Sat/Sun, 0-7 = every day)
+	satSet, err := ParseCronField("5-7", 0, 6, true)
+	if err != nil {
+		t.Fatalf("ParseCronField 5-7 failed: %v", err)
+	}
+	if !satSet[5] || !satSet[6] || !satSet[0] || len(satSet) != 3 {
+		t.Fatalf("expected {5,6,0} for 5-7, got %+v", satSet)
+	}
+	allSet, err := ParseCronField("0-7", 0, 6, true)
+	if err != nil {
+		t.Fatalf("ParseCronField 0-7 failed: %v", err)
+	}
+	if len(allSet) != 7 {
+		t.Fatalf("expected all 7 weekdays for 0-7, got %+v", allSet)
+	}
+
+	// 2. Leap day cron (2026 -> 2028-02-29) must not fail 2-year cap
+	loc := time.FixedZone("CST", 8*3600)
+	base := time.Date(2026, 3, 1, 0, 0, 0, 0, loc)
+	leapNext, err := NextCronTime("0 9 29 2 *", base)
+	if err != nil {
+		t.Fatalf("expected leap-day cron to succeed, got %v", err)
+	}
+	if leapNext.In(loc).Year() != 2028 || leapNext.In(loc).Month() != 2 || leapNext.In(loc).Day() != 29 {
+		t.Fatalf("unexpected leap-day next time: %v", leapNext.In(loc))
+	}
+
+	// 3. DST fall-back must not infinite-loop
+	if nyLoc, lErr := time.LoadLocation("America/New_York"); lErr == nil {
+		dstBase := time.Date(2026, 11, 1, 0, 55, 0, 0, nyLoc)
+		dstNext, dErr := NextCronTime("0 3 * * *", dstBase)
+		if dErr != nil {
+			t.Fatalf("DST NextCronTime failed: %v", dErr)
+		}
+		if dstNext.In(nyLoc).Hour() != 3 {
+			t.Fatalf("expected 03:00 after DST fall-back, got %v", dstNext.In(nyLoc))
+		}
+	}
+}
+
+func TestHeuristicSmartRecommendTwoPassRollup(t *testing.T) {
+	inbox := []domain.Task{
+		{ID: "a1", Title: "OONA-后台-登录报错", Source: domain.SourceYunxiao, SourceCategory: "缺陷", SourceChanged: true},
+		{ID: "a2", Title: "OONA-后台-导出失败", Source: domain.SourceYunxiao, SourceCategory: "缺陷"},
+		{ID: "b1", Title: "【支付】退款回调超时", Source: domain.SourceYunxiao},
+		{ID: "b2", Title: "【支付】对账单字段缺失", Source: domain.SourceYunxiao},
+		{ID: "r1", Title: "OONA-后台-通知重复发送", Source: domain.SourceYunxiao, SourceStatus: "再次打开"},
+	}
+	res := buildHeuristicSmartRecommendations(inbox)
+	if len(res.Groups) != 2 {
+		t.Fatalf("expected 2 rolled-up groups (oona/后台 + 支付), got %d: %+v", len(res.Groups), res.Groups)
+	}
+	if len(res.SoloTaskIDs) != 1 || res.SoloTaskIDs[0] != "r1" {
+		t.Fatalf("expected only reopened r1 in soloTaskIds, got %+v", res.SoloTaskIDs)
+	}
+}
+
+func TestCloseTaskWithSubtaskStatusesHostOverrideAndCancelledDefault(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	host := domain.Task{
+		ID:         "host_1",
+		Source:     domain.SourceLocal,
+		ExternalID: "host_1",
+		Title:      "批处理主任务",
+		Status:     domain.StatusReview,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		Subtasks: []domain.BatchSubtask{
+			{TaskID: "host_1", Title: "批处理主任务", IsHost: true},
+			{TaskID: "sub_2", Title: "子任务2"},
+		},
+	}
+	sub := domain.Task{
+		ID:            "sub_2",
+		Source:        domain.SourceLocal,
+		ExternalID:    "sub_2",
+		Title:         "子任务2",
+		Status:        domain.StatusArchived,
+		ParentBatchID: "host_1",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := st.SaveTask(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveTask(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host overridden to 已取消, sub_2 overridden to 已修复 (must stay StatusDone even though host is StatusCancelled!)
+	err = sched.CloseTaskWithSubtaskStatuses(ctx, "host_1", "逐项流转测试", false, "141230", "已取消", []string{"host_1", "sub_2"}, true, []domain.SubtaskTargetStatus{
+		{TaskID: "host_1", StatusID: "141230", StatusName: "已取消"},
+		{TaskID: "sub_2", StatusID: "29", StatusName: "已修复"},
+	})
+	if err != nil {
+		t.Fatalf("CloseTaskWithSubtaskStatuses failed: %v", err)
+	}
+	gotHost, _ := st.GetTask(ctx, "host_1")
+	gotSub, _ := st.GetTask(ctx, "sub_2")
+	if gotHost.Status != domain.StatusCancelled || gotHost.SourceStatus != "已取消" {
+		t.Fatalf("expected host StatusCancelled/已取消, got %s/%s", gotHost.Status, gotHost.SourceStatus)
+	}
+	if gotSub.Status != domain.StatusDone || gotSub.SourceStatus != "已修复" {
+		t.Fatalf("expected sub_2 StatusDone/已修复, got %s/%s", gotSub.Status, gotSub.SourceStatus)
+	}
+}

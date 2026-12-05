@@ -182,6 +182,11 @@
   function detachEntry(entry) {
     if (!entry) return;
     saveScrollPos(entry);
+    if (entry.hydrating) {
+      entry.needsResync = true;
+      entry.hydrating = false;
+      entry.hydrateGen++;
+    }
     entry.onStatus = null;
     entry.onToast = null;
     if (entry.resizeTimer) {
@@ -319,8 +324,33 @@
     });
 
     term.onData((data) => {
-      if (!data || !entry.live) return;
-      callBackendSafe('ptyInput', { taskId, data }).catch(() => {});
+      if (!data) return;
+      if (!entry.live) {
+        const now = Date.now();
+        if (!entry._lastDormantProbe || now - entry._lastDormantProbe > 1200) {
+          entry._lastDormantProbe = now;
+          hydrateFromBackend(entry, false).then(() => {
+            if (entry.live) {
+              callBackendSafe('ptyInput', { taskId, data }).catch(() => {});
+            } else if (typeof entry.onToast === 'function' && (data === '\r' || data.trim().length > 0)) {
+              entry.onToast('原生终端已休眠，请使用下方快捷输入框发送消息以自动续接会话');
+            }
+          });
+        }
+        return;
+      }
+      callBackendSafe('ptyInput', { taskId, data }).catch(() => {
+        // Guard against rapid-typing IPC/toast storm: only flip & re-hydrate once when transitioning live -> dormant!
+        if (!entry.live) return;
+        entry.live = false;
+        notifyStatusIfActive(entry, false, { live: false });
+        hydrateFromBackend(entry, false);
+        const now = Date.now();
+        if (typeof entry.onToast === 'function' && (!entry._lastDeadToast || now - entry._lastDeadToast > 1500)) {
+          entry._lastDeadToast = now;
+          entry.onToast('终端会话已休眠，请通过下方快捷输入框发送指令自动续接');
+        }
+      });
     });
 
     return entry;
@@ -424,9 +454,11 @@
           if (info.snapshotB64 && needReplay) {
             entry.term.reset();
             entry.offlineRendered = '';
-            entry.seq = info.seq || 0;
             const bytes = b64ToBytes(info.snapshotB64);
-            writeBytesChunked(entry, bytes, gen, finishLive);
+            writeBytesChunked(entry, bytes, gen, () => {
+              entry.seq = info.seq || 0;
+              finishLive();
+            });
             return;
           }
           if (typeof info.seq === 'number') {
@@ -550,7 +582,15 @@
 
   function sendRaw(taskId, data) {
     if (!taskId || !data) return Promise.resolve();
-    return callBackendSafe('ptyInput', { taskId, data }).catch(() => {});
+    const entry = pool.get(taskId);
+    return callBackendSafe('ptyInput', { taskId, data }).catch((err) => {
+      if (entry) {
+        entry.live = false;
+        notifyStatusIfActive(entry, false, { live: false });
+        hydrateFromBackend(entry, false);
+      }
+      return Promise.reject(err);
+    });
   }
 
   function focus(taskId) {

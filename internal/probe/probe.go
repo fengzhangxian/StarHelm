@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -80,15 +81,28 @@ func (p *Prober) ProbeStationsFast(ctx context.Context, overrides map[domain.Sta
 	return p.probeStationsOpts(ctx, overrides, true)
 }
 
-// ProbeAllStations detects all 7 built-in stations plus all configured custom agent stations.
+// ProbeAllStations detects enabled stations according to the active feature flags (Cloud AI, local CLI, custom agents).
 func (p *Prober) ProbeAllStations(ctx context.Context, cfg domain.AppSettings, fast bool) []domain.StationProbe {
-	builtIn := p.probeStationsOpts(ctx, cfg.StationOverrides, fast)
+	feats := cfg.EffectiveFeatures()
+	var out []domain.StationProbe
+	if feats.CloudAIStation && !feats.CLIStations {
+		out = append(out, BuildCloudAIStationProbe(cfg))
+	}
+	if feats.CLIStations {
+		out = append(out, p.probeStationsOpts(ctx, cfg.StationOverrides, fast)...)
+	}
+	if feats.CloudAIStation && feats.CLIStations {
+		out = append(out, BuildCloudAIStationProbe(cfg))
+	}
 	custom := BuildCustomStationProbes(cfg.CustomAgents, cfg.StationOverrides, cfg.MCPServers)
-	return append(builtIn, custom...)
+	return append(out, custom...)
 }
 
 // ProbeSingleStation runs a targeted live probe for one station ID (used for on-demand self-healing before failing dispatch).
 func (p *Prober) ProbeSingleStation(ctx context.Context, cfg domain.AppSettings, id domain.StationID) (domain.StationProbe, bool) {
+	if id == domain.StationCloudAI {
+		return BuildCloudAIStationProbe(cfg), true
+	}
 	if domain.IsCustomStationID(id) {
 		for _, st := range BuildCustomStationProbes(cfg.CustomAgents, cfg.StationOverrides, cfg.MCPServers) {
 			if st.ID == id {
@@ -105,10 +119,72 @@ func (p *Prober) ProbeSingleStation(ctx context.Context, cfg domain.AppSettings,
 		}
 	}
 	st := p.probeOneStation(ctx, id, ov, true)
+	switch id {
+	case domain.StationOrca:
+		p.populateOrcaAgentModels(&st, nil, ov)
+	case domain.StationT3Code:
+		p.populateT3SubAgents(ctx, &st, nil, ov)
+	}
 	if st.Name == "" && st.EffectivePath == "" {
 		return domain.StationProbe{}, false
 	}
 	return st, true
+}
+
+// BuildCloudAIStationProbe synthesizes the zero-dependency Cloud AI Assistant station probe
+// so product managers, QA, and operations teammates can run tasks without installing any CLI tools.
+func BuildCloudAIStationProbe(cfg domain.AppSettings) domain.StationProbe {
+	ca, ready := cfg.EffectiveCloudAgentConfig()
+	ov := cfg.StationOverrides[domain.StationCloudAI]
+	protoLbl := "OpenAI 兼容"
+	if ca.Protocol == "anthropic" {
+		protoLbl = "Anthropic 兼容"
+	}
+	reason := ""
+	fixHint := ""
+	if !ready {
+		if strings.TrimSpace(ca.BaseURL) == "" {
+			reason = "未配置云端 AI 接口地址"
+			fixHint = "前往「设置 → 模式与协作」填写接口地址、API Key 与模型名，或导入团队配置模板"
+		} else if !ca.HasAPIKey && !isLocalLLMEndpoint(ca.BaseURL) {
+			reason = "未配置 API Key"
+			fixHint = "填写 API Key（本地 Ollama/vLLM 地址可免填）"
+		} else if strings.TrimSpace(ca.Model) == "" {
+			reason = "未配置模型名"
+			fixHint = "请填写模型标识（如 gpt-4o-mini / deepseek-chat / claude-sonnet-4）"
+		}
+	}
+	ver := ca.Model
+	if r := []rune(ver); len(r) > 24 {
+		ver = string(r[:24]) + "…"
+	}
+	var models []string
+	if strings.TrimSpace(ca.Model) != "" {
+		models = []string{strings.TrimSpace(ca.Model)}
+	}
+	capNote := protoLbl + " · 免本地环境 · 纯对话协作"
+	if ca.Model != "" {
+		capNote = protoLbl + " · 模型 " + ca.Model + " · 免本地环境"
+	}
+	return domain.StationProbe{
+		ID:                   domain.StationCloudAI,
+		Name:                 "AI 助手（云端）",
+		Role:                 ca.Role,
+		Ready:                ready,
+		Version:              ver,
+		EffectivePath:        ca.BaseURL,
+		AvailableModels:      models,
+		Reason:               reason,
+		FixHint:              fixHint,
+		SupportsDetach:       true,
+		SupportsResume:       true,
+		SupportsNativePrompt: true,
+		SupportsHardDeny:     true,
+		CapabilityNote:       capNote,
+		ShowInDock:           !ov.HiddenInDock,
+		Protocol:             ca.Protocol,
+		CheckedAt:            time.Now().UTC(),
+	}
 }
 
 // BuildCustomStationProbes synthesizes live StationProbe entries for every configured custom agent.
@@ -250,7 +326,485 @@ func (p *Prober) probeStationsOpts(ctx context.Context, overrides map[domain.Sta
 		}(i, id)
 	}
 	wg.Wait()
+	for i := range results {
+		switch results[i].ID {
+		case domain.StationOrca:
+			var orcaOv *domain.StationOverride
+			if overrides != nil {
+				if v, ok := overrides[domain.StationOrca]; ok {
+					cp := v
+					orcaOv = &cp
+				}
+			}
+			p.populateOrcaAgentModels(&results[i], results, orcaOv)
+		case domain.StationT3Code:
+			var t3Ov *domain.StationOverride
+			if overrides != nil {
+				if v, ok := overrides[domain.StationT3Code]; ok {
+					cp := v
+					t3Ov = &cp
+				}
+			}
+			p.populateT3SubAgents(ctx, &results[i], results, t3Ov)
+		}
+	}
 	return results
+}
+
+func (p *Prober) populateOrcaAgentModels(orcaProbe *domain.StationProbe, stations []domain.StationProbe, ov *domain.StationOverride) {
+	if orcaProbe == nil {
+		return
+	}
+	p.agyModelsMu.Lock()
+	cachedAgy := append([]string(nil), p.agyModels...)
+	p.agyModelsMu.Unlock()
+	if len(cachedAgy) == 0 {
+		cachedAgy = append([]string(nil), defaultAgyModels...)
+	}
+	modelsByAgent := map[string][]string{
+		"claude":      {"sonnet", "opus", "haiku", "fable"},
+		"antigravity": cachedAgy,
+		"agy":         cachedAgy,
+		"codex":       discoverCodexModels(),
+		"cursor":      append([]string(nil), defaultCursorModels...),
+	}
+	readyByAgent := map[string]bool{}
+	for _, s := range stations {
+		switch s.ID {
+		case domain.StationClaude:
+			if len(s.AvailableModels) > 0 {
+				modelsByAgent["claude"] = append([]string(nil), s.AvailableModels...)
+			}
+			readyByAgent["claude"] = s.Ready
+		case domain.StationAgy:
+			if len(s.AvailableModels) > 0 {
+				modelsByAgent["antigravity"] = append([]string(nil), s.AvailableModels...)
+				modelsByAgent["agy"] = append([]string(nil), s.AvailableModels...)
+			}
+			readyByAgent["antigravity"] = s.Ready
+		case domain.StationCodex:
+			if len(s.AvailableModels) > 0 {
+				modelsByAgent["codex"] = append([]string(nil), s.AvailableModels...)
+			}
+			readyByAgent["codex"] = s.Ready
+		case domain.StationCursor:
+			if len(s.AvailableModels) > 0 {
+				modelsByAgent["cursor"] = append([]string(nil), s.AvailableModels...)
+			}
+			readyByAgent["cursor"] = s.Ready
+		}
+	}
+	if len(orcaProbe.SubAgents) == 0 {
+		fallbackOrder := []domain.SubAgentOption{
+			{ID: "claude", Name: "Claude Code"},
+			{ID: "antigravity", Name: "Antigravity"},
+			{ID: "codex", Name: "Codex"},
+			{ID: "cursor", Name: "Cursor"},
+		}
+		var detected []domain.SubAgentOption
+		for _, opt := range fallbackOrder {
+			if readyByAgent[opt.ID] {
+				detected = append(detected, opt)
+			}
+		}
+		if len(detected) > 0 {
+			orcaProbe.SubAgents = detected
+		} else {
+			orcaProbe.SubAgents = fallbackOrder
+		}
+	}
+	for i := range orcaProbe.SubAgents {
+		aid := strings.ToLower(strings.TrimSpace(orcaProbe.SubAgents[i].ID))
+		if mods, ok := modelsByAgent[aid]; ok && len(mods) > 0 {
+			orcaProbe.SubAgents[i].AvailableModels = append([]string(nil), mods...)
+			if orcaProbe.SubAgents[i].DefaultModel == "" {
+				orcaProbe.SubAgents[i].DefaultModel = mods[0]
+			}
+		}
+	}
+	preferredAgent := ""
+	if ov != nil {
+		preferredAgent = strings.ToLower(strings.TrimSpace(ov.DefaultSubAgent))
+	}
+	if preferredAgent == "" {
+		for _, a := range orcaProbe.SubAgents {
+			if a.Default && strings.TrimSpace(a.ID) != "" {
+				preferredAgent = strings.ToLower(strings.TrimSpace(a.ID))
+				break
+			}
+		}
+	}
+	if preferredAgent == "" && len(orcaProbe.SubAgents) > 0 {
+		preferredAgent = strings.ToLower(strings.TrimSpace(orcaProbe.SubAgents[0].ID))
+	}
+	if preferredAgent != "" {
+		for _, a := range orcaProbe.SubAgents {
+			if strings.EqualFold(strings.TrimSpace(a.ID), preferredAgent) && len(a.AvailableModels) > 0 {
+				orcaProbe.AvailableModels = append([]string(nil), a.AvailableModels...)
+				return
+			}
+		}
+		if mods, ok := modelsByAgent[preferredAgent]; ok && len(mods) > 0 {
+			orcaProbe.AvailableModels = append([]string(nil), mods...)
+		}
+	}
+}
+
+func (p *Prober) populateT3SubAgents(ctx context.Context, t3Probe *domain.StationProbe, stations []domain.StationProbe, ov *domain.StationOverride) {
+	if t3Probe == nil {
+		return
+	}
+	userDir := ""
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cand := filepath.Join(home, ".t3", "userdata")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			userDir = cand
+		}
+	}
+	p.populateT3SubAgentsFromDir(ctx, t3Probe, userDir, stations, ov)
+}
+
+func (p *Prober) populateT3SubAgentsFromDir(ctx context.Context, t3Probe *domain.StationProbe, userDir string, stations []domain.StationProbe, ov *domain.StationOverride) {
+	if t3Probe == nil {
+		return
+	}
+	dbPath := ""
+	if userDir != "" {
+		cand := filepath.Join(userDir, "statev2.sqlite")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			dbPath = cand
+		}
+	}
+	opts := discoverT3SubAgents(ctx, userDir, dbPath, stations, ov)
+	t3Probe.SubAgents = opts
+
+	preferred := ""
+	if ov != nil {
+		preferred = strings.ToLower(strings.TrimSpace(ov.DefaultSubAgent))
+	}
+	if preferred == "" {
+		for _, a := range opts {
+			if a.Default && strings.TrimSpace(a.ID) != "" {
+				preferred = strings.ToLower(strings.TrimSpace(a.ID))
+				break
+			}
+		}
+	}
+	if preferred == "" && len(opts) > 0 {
+		preferred = strings.ToLower(strings.TrimSpace(opts[0].ID))
+	}
+	if preferred != "" {
+		for _, a := range opts {
+			if strings.EqualFold(strings.TrimSpace(a.ID), preferred) && len(a.AvailableModels) > 0 {
+				t3Probe.AvailableModels = append([]string(nil), a.AvailableModels...)
+				return
+			}
+		}
+	}
+}
+
+func mergeUniqueStrings(lists ...[]string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, list := range lists {
+		for _, raw := range list {
+			s := strings.TrimSpace(raw)
+			if s == "" || seen[s] {
+				continue
+			}
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func friendlyT3AgentName(id, driver, displayName string) string {
+	if dn := strings.TrimSpace(displayName); dn != "" {
+		return dn
+	}
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "claudeagent", "claude":
+		return "Claude Code"
+	case "antigravity", "agy":
+		return "Antigravity"
+	case "codex":
+		return "Codex"
+	case "cursor":
+		return "Cursor"
+	}
+	switch strings.ToLower(strings.TrimSpace(driver)) {
+	case "claudeagent":
+		return id + " (Claude Code)"
+	case "antigravity":
+		return id + " (Antigravity)"
+	case "codex":
+		return id + " (Codex)"
+	}
+	return id
+}
+
+func discoverT3SubAgents(ctx context.Context, userDir, dbPath string, stations []domain.StationProbe, ov *domain.StationOverride) []domain.SubAgentOption {
+	type instCfg struct {
+		Driver       string
+		DisplayName  string
+		Enabled      *bool
+		CustomModels []string
+	}
+	var (
+		defaultInstID   string
+		defaultModel    string
+		instances       = map[string]instCfg{}
+		instanceOrder   []string
+		manifestModels  = map[string][]string{}
+		manifestDefault = map[string]string{}
+		dbModelsByInst  = map[string][]string{}
+	)
+
+	if userDir != "" {
+		// 1. Read ~/.t3/userdata/settings.json for defaultModelSelection and providerInstances
+		if raw, err := os.ReadFile(filepath.Join(userDir, "settings.json")); err == nil && len(raw) > 0 {
+			var sObj struct {
+				DefaultModelSelection struct {
+					InstanceID string `json:"instanceId"`
+					Model      string `json:"model"`
+				} `json:"defaultModelSelection"`
+				ProviderInstances map[string]struct {
+					Driver      string `json:"driver"`
+					DisplayName string `json:"displayName"`
+					Enabled     *bool  `json:"enabled"`
+					Config      struct {
+						CustomModels []struct {
+							Slug string `json:"slug"`
+						} `json:"customModels"`
+					} `json:"config"`
+				} `json:"providerInstances"`
+			}
+			if json.Unmarshal(raw, &sObj) == nil {
+				defaultInstID = strings.TrimSpace(sObj.DefaultModelSelection.InstanceID)
+				defaultModel = strings.TrimSpace(sObj.DefaultModelSelection.Model)
+				for pid, pcfg := range sObj.ProviderInstances {
+					id := strings.TrimSpace(pid)
+					if id == "" {
+						continue
+					}
+					var cmods []string
+					for _, cm := range pcfg.Config.CustomModels {
+						if sl := strings.TrimSpace(cm.Slug); sl != "" {
+							cmods = append(cmods, sl)
+						}
+					}
+					instances[id] = instCfg{
+						Driver:       strings.TrimSpace(pcfg.Driver),
+						DisplayName:  strings.TrimSpace(pcfg.DisplayName),
+						Enabled:      pcfg.Enabled,
+						CustomModels: cmods,
+					}
+					instanceOrder = append(instanceOrder, id)
+				}
+				sort.Strings(instanceOrder)
+			}
+		}
+
+		// 2. Read ~/.t3/userdata/model-manifest.json for built-in driver model catalogs and default chat models
+		if raw, err := os.ReadFile(filepath.Join(userDir, "model-manifest.json")); err == nil && len(raw) > 0 {
+			var mObj struct {
+				Manifest struct {
+					CurrentModels map[string][]string `json:"currentModels"`
+					Providers     map[string]struct {
+						Defaults map[string]string `json:"defaults"`
+						Models   json.RawMessage   `json:"models"`
+					} `json:"providers"`
+				} `json:"manifest"`
+			}
+			if json.Unmarshal(raw, &mObj) == nil {
+				for drv, mods := range mObj.Manifest.CurrentModels {
+					manifestModels[drv] = mergeUniqueStrings(manifestModels[drv], mods)
+				}
+				for drv, pcfg := range mObj.Manifest.Providers {
+					if defChat := strings.TrimSpace(pcfg.Defaults["chat"]); defChat != "" {
+						manifestDefault[drv] = defChat
+					}
+					if len(pcfg.Models) > 0 {
+						var arr []struct {
+							Slug string `json:"slug"`
+							ID   string `json:"id"`
+						}
+						if json.Unmarshal(pcfg.Models, &arr) == nil {
+							var slugs []string
+							for _, item := range arr {
+								if s := strings.TrimSpace(item.Slug); s != "" {
+									slugs = append(slugs, s)
+								} else if s := strings.TrimSpace(item.ID); s != "" {
+									slugs = append(slugs, s)
+								}
+							}
+							manifestModels[drv] = mergeUniqueStrings(manifestModels[drv], slugs)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Read recent (instanceId, model) usage from statev2.sqlite so real active models appear first
+	if dbPath != "" {
+		uriPath := filepath.ToSlash(dbPath)
+		if !strings.HasPrefix(uriPath, "/") {
+			uriPath = "/" + uriPath
+		}
+		u := &url.URL{Scheme: "file", Path: uriPath}
+		q := url.Values{}
+		q.Set("mode", "ro")
+		q.Add("_pragma", "busy_timeout(1500)")
+		u.RawQuery = q.Encode()
+		if db, err := sql.Open("sqlite", u.String()); err == nil {
+			qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			if rows, err := db.QueryContext(qCtx, `SELECT payload_json FROM orchestration_v2_projection_threads WHERE payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 120`); err == nil {
+				for rows.Next() {
+					var pj string
+					if rows.Scan(&pj) != nil || pj == "" {
+						continue
+					}
+					var obj map[string]any
+					if json.Unmarshal([]byte(pj), &obj) != nil {
+						continue
+					}
+					inst, _ := obj["providerInstanceId"].(string)
+					mod, _ := obj["model"].(string)
+					if sel, ok := obj["modelSelection"].(map[string]any); ok {
+						if v, ok := sel["instanceId"].(string); ok && strings.TrimSpace(v) != "" {
+							inst = v
+						}
+						if v, ok := sel["model"].(string); ok && strings.TrimSpace(v) != "" {
+							mod = v
+						}
+					}
+					inst = strings.TrimSpace(inst)
+					mod = strings.TrimSpace(mod)
+					if inst != "" && mod != "" {
+						dbModelsByInst[inst] = mergeUniqueStrings(dbModelsByInst[inst], []string{mod})
+					}
+				}
+				rows.Close()
+			}
+			cancel()
+			_ = db.Close()
+		}
+	}
+
+	// Station fallback models by driver
+	fallbackByDriver := map[string][]string{
+		"claudeAgent": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
+		"antigravity": append([]string(nil), defaultAgyModels...),
+		"codex":       discoverCodexModels(),
+	}
+	for _, s := range stations {
+		switch s.ID {
+		case domain.StationAgy:
+			if len(s.AvailableModels) > 0 {
+				fallbackByDriver["antigravity"] = append([]string(nil), s.AvailableModels...)
+			}
+		case domain.StationCodex:
+			if len(s.AvailableModels) > 0 {
+				fallbackByDriver["codex"] = append([]string(nil), s.AvailableModels...)
+			}
+		}
+	}
+
+	overrideSubAgent := ""
+	if ov != nil {
+		overrideSubAgent = strings.TrimSpace(ov.DefaultSubAgent)
+	}
+
+	seen := map[string]bool{}
+	var out []domain.SubAgentOption
+	addOption := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			return
+		}
+		cfg, hasCfg := instances[id]
+		isDefault := defaultInstID != "" && strings.EqualFold(id, defaultInstID)
+		isOverridden := overrideSubAgent != "" && strings.EqualFold(id, overrideSubAgent)
+		// Skip explicitly disabled provider instances unless selected as default or manually overridden
+		if hasCfg && cfg.Enabled != nil && !*cfg.Enabled && !isDefault && !isOverridden {
+			return
+		}
+		seen[key] = true
+		drv := cfg.Driver
+		if drv == "" {
+			switch key {
+			case "claudeagent", "claude":
+				drv = "claudeAgent"
+			case "antigravity", "agy":
+				drv = "antigravity"
+			case "codex":
+				drv = "codex"
+			}
+		}
+		var defModList []string
+		if isDefault && defaultModel != "" {
+			defModList = []string{defaultModel}
+		}
+		var manDefList []string
+		if dm := manifestDefault[drv]; dm != "" {
+			manDefList = []string{dm}
+		}
+		models := mergeUniqueStrings(
+			defModList,
+			cfg.CustomModels,
+			dbModelsByInst[id],
+			manDefList,
+			manifestModels[drv],
+			fallbackByDriver[drv],
+		)
+		defMod := ""
+		if isDefault && defaultModel != "" {
+			defMod = defaultModel
+		} else if len(cfg.CustomModels) > 0 {
+			defMod = cfg.CustomModels[0]
+		} else if dm := manifestDefault[drv]; dm != "" {
+			defMod = dm
+		} else if len(models) > 0 {
+			defMod = models[0]
+		}
+		out = append(out, domain.SubAgentOption{
+			ID:              id,
+			Name:            friendlyT3AgentName(id, drv, cfg.DisplayName),
+			Driver:          drv,
+			Default:         isDefault,
+			DefaultModel:    defMod,
+			AvailableModels: models,
+		})
+	}
+
+	// Deterministic ordering: T3 default instance first -> core built-in agents -> remaining enabled custom instances
+	if defaultInstID != "" {
+		addOption(defaultInstID)
+	}
+	for _, coreID := range []string{"claudeAgent", "antigravity", "codex"} {
+		addOption(coreID)
+	}
+	for _, pid := range instanceOrder {
+		addOption(pid)
+	}
+	var dbInstKeys []string
+	for k := range dbModelsByInst {
+		dbInstKeys = append(dbInstKeys, k)
+	}
+	sort.Strings(dbInstKeys)
+	for _, pid := range dbInstKeys {
+		addOption(pid)
+	}
+	if overrideSubAgent != "" {
+		addOption(overrideSubAgent)
+	}
+	return out
 }
 
 func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *domain.StationOverride, fast bool) domain.StationProbe {
@@ -303,10 +857,67 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		}
 		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装或启动 Orca Desktop 并确保 orca.exe 在 PATH 中")
 		if res.EffectivePath != "" {
-			// Check whether Orca runtime is reachable (stdout-only JSON so stderr warnings never break parsing).
-			stCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			out, err := runHiddenStdout(stCtx, res.EffectivePath, "status", "--json")
-			cancel()
+			// Check whether Orca runtime is reachable and fetch installed Orca sub-agents concurrently.
+			var (
+				stOut     string
+				stErr     error
+				agentsOut string
+				agentsErr error
+				orcaWG    sync.WaitGroup
+			)
+			orcaWG.Add(2)
+			go func() {
+				defer orcaWG.Done()
+				stCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				stOut, stErr = runHiddenStdout(stCtx, res.EffectivePath, "status", "--json")
+			}()
+			go func() {
+				defer orcaWG.Done()
+				agCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				agentsOut, agentsErr = runHiddenStdout(agCtx, res.EffectivePath, "agent", "installed", "--json")
+			}()
+			orcaWG.Wait()
+
+			agentsOut = strings.TrimPrefix(strings.TrimSpace(agentsOut), "\xef\xbb\xbf")
+			stOut = strings.TrimPrefix(strings.TrimSpace(stOut), "\xef\xbb\xbf")
+			if agentsErr == nil && agentsOut != "" {
+				var agResp struct {
+					OK     bool `json:"ok"`
+					Result struct {
+						Agents []struct {
+							ID      string `json:"id"`
+							Name    string `json:"name"`
+							Default bool   `json:"default"`
+						} `json:"agents"`
+					} `json:"result"`
+				}
+				if json.Unmarshal([]byte(agentsOut), &agResp) == nil && len(agResp.Result.Agents) > 0 {
+					seen := make(map[string]bool, len(agResp.Result.Agents))
+					for _, a := range agResp.Result.Agents {
+						aid := strings.TrimSpace(a.ID)
+						if aid == "" {
+							continue
+						}
+						key := strings.ToLower(aid)
+						if seen[key] {
+							continue
+						}
+						seen[key] = true
+						name := strings.TrimSpace(a.Name)
+						if name == "" {
+							name = aid
+						}
+						res.SubAgents = append(res.SubAgents, domain.SubAgentOption{
+							ID:      aid,
+							Name:    name,
+							Default: a.Default,
+						})
+					}
+				}
+			}
+
 			var stResp struct {
 				OK     bool `json:"ok"`
 				Result struct {
@@ -319,7 +930,7 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 					} `json:"runtime"`
 				} `json:"result"`
 			}
-			if err == nil && json.Unmarshal([]byte(out), &stResp) == nil &&
+			if stErr == nil && json.Unmarshal([]byte(stOut), &stResp) == nil &&
 				(stResp.OK || stResp.Result.Runtime.AppVersion != "" || stResp.Result.App.Running || stResp.Result.Runtime.Reachable) {
 				if !res.Ready {
 					if stResp.Result.Runtime.AppVersion != "" {
@@ -929,31 +1540,32 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 
 	var sources []domain.SourceStatus
 
-	// 1. Yunxiao via Magpie Hub or custom MCP
+	// 1. Yunxiao via custom MCP or local auto-discovered gateway (skipped cleanly when disabled or unconfigured)
 	yx := domain.SourceStatus{ID: "yunxiao", Name: "云效工作项", Endpoint: yxURL}
-	if yxURL == "" {
-		yx.Reason = "未检测到云效 MCP 入口（请在「设置 → 云效」填写端点或确认 Magpie Hub 运行中）"
+	if !cfg.EffectiveFeatures().YunxiaoSource {
+		yx.Unconfigured = true
+		yx.Detail = "当前模式已关闭云效同步"
+	} else if yxURL == "" {
+		yx.Unconfigured = true
+		yx.Detail = "未接入（可选，如需同步云效可在「设置 → 云效」填写端点）"
 	} else if err := p.pingMCP(ctx, yxURL, cfg.YunxiaoToken, ""); err != nil {
 		yx.Reason = fmt.Sprintf("连接未就绪：%v", err)
 		yx.LastError = err.Error()
 	} else {
 		yx.Ready = true
-		if strings.Contains(yxURL, "127.0.0.1:3425") {
-			yx.Detail = "已通过本机 Magpie Hub 自动识别"
-		} else {
-			yx.Detail = "云效 MCP 连通正常"
-		}
+		yx.Detail = "云效 MCP 连通正常"
 	}
 	sources = append(sources, yx)
 
 	// 2. Dida365
 	dida := domain.SourceStatus{ID: "dida365", Name: "滴答清单", Endpoint: didaURL}
 	if didaURL == "" {
-		dida.Reason = "未检测到滴答清单 MCP 配置"
+		dida.Unconfigured = true
+		dida.Detail = "未接入（可选，可在「设置 → 滴答清单」按需开启）"
 	} else if strings.TrimSpace(cfg.DidaToken) == "" && strings.TrimSpace(cfg.DidaMCPHeaders) == "" && strings.HasPrefix(didaURL, "https://mcp.dida365.com") {
 		dida.Ready = false
-		dida.Reason = "需要授权登录：请在「设置 → 滴答清单」点击一键浏览器授权或填入令牌"
-		dida.Detail = "已识别远程端点 https://mcp.dida365.com，待完成 OAuth 授权或配置令牌"
+		dida.Unconfigured = true
+		dida.Detail = "未接入（可选，可在「设置 → 滴答清单」一键浏览器授权或填入令牌）"
 	} else if err := p.pingMCP(ctx, didaURL, cfg.DidaToken, cfg.DidaMCPHeaders); err != nil {
 		dida.Reason = fmt.Sprintf("连接未就绪：%v", err)
 		dida.LastError = err.Error()
@@ -1012,7 +1624,8 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 			if customPath != "" {
 				dt.Reason = "配置的 dws 路径无效或文件不存在：" + customPath
 			} else {
-				dt.Reason = "未检测到 dws 组件（可在「设置 → 钉钉」一键下载安装）"
+				dt.Unconfigured = true
+				dt.Detail = "未接入（可选，如需直收钉钉消息可在「设置 → 钉钉」一键安装）"
 			}
 		} else {
 			dt.Ready = true

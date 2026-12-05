@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"time"
 
 	"starhelm/internal/agents"
 	"starhelm/internal/app"
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
+	"starhelm/internal/mcpserver"
 	"starhelm/internal/probe"
 	"starhelm/internal/scheduler"
 	"starhelm/internal/sources"
@@ -24,9 +26,18 @@ import (
 var embeddedUI embed.FS
 
 func main() {
+	isMCP := false
+	for _, a := range os.Args[1:] {
+		if a == "--mcp" {
+			isMCP = true
+			break
+		}
+	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "StarHelm:", err)
-		showFatalDialog("星舵 · StarHelm", err.Error())
+		if !isMCP {
+			showFatalDialog("星舵 · StarHelm", err.Error())
+		}
 		os.Exit(1)
 	}
 }
@@ -35,10 +46,13 @@ func run(args []string) error {
 	var dataOverride string
 	var isAutostart bool
 	var noAutostartSync bool
+	var isMCPMode bool
 	var extraAutostartArgs []string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "--mcp":
+			isMCPMode = true
 		case "--autostart":
 			isAutostart = true
 		case "--no-autostart-sync":
@@ -56,6 +70,11 @@ func run(args []string) error {
 	root, err := buildinfo.ResolveDataRoot(dataOverride)
 	if err != nil {
 		return err
+	}
+	if isMCPMode {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+		return mcpserver.RunStdio(ctx, root, os.Stdin, os.Stdout)
 	}
 
 	ctrl := desktop.NewController()
@@ -118,7 +137,10 @@ func run(args []string) error {
 		subWG.Add(2)
 		go func() {
 			defer subWG.Done()
-			sched.SyncSources(ctx)
+			// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
+			if curCfg, cErr := st.LoadSettings(ctx); cErr == nil && curCfg.OnboardingCompleted {
+				sched.SyncSources(ctx)
+			}
 		}()
 		go func() {
 			defer subWG.Done()
@@ -127,7 +149,8 @@ func run(args []string) error {
 		subWG.Wait()
 	}()
 
-	svc := app.NewService(st, sched, ctrl, extraAutostartArgs, noAutostartSync)
+	svc := app.NewService(st, sched, ctrl, extraAutostartArgs, noAutostartSync || buildinfo.IsPortable())
+	single.SetRPCHandler(svc.Call)
 	uiFS, err := fs.Sub(embeddedUI, "ui")
 	if err != nil {
 		return err
@@ -146,10 +169,11 @@ func run(args []string) error {
 		StartSilent:    startSilent,
 		CloseToTray:    cfg.CloseToTray,
 		MinimizeToTray: cfg.MinimizeToTray,
-		GlassEnabled:   cfg.GlassEnabled,
-		BlurStrength:   cfg.BlurStrength,
-		ColorMode:      cfg.ColorMode,
-		OnSyncTray:     func() { sched.SyncSources(ctx) },
+		GlassEnabled:       cfg.GlassEnabled,
+		BlurStrength:       cfg.BlurStrength,
+		ColorMode:          cfg.ColorMode,
+		QuickCaptureHotkey: cfg.QuickCaptureHotkey,
+		OnSyncTray:         func() { sched.SyncSources(ctx) },
 		OnToggleDND: func() {
 			if _, err := st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
 				c.DNDEnabled = !c.DNDEnabled
@@ -163,8 +187,21 @@ func run(args []string) error {
 		},
 	}, svc.Call)
 	close(doneRun)
-	sched.PrepareQuit(context.Background(), true)
+	// Release single-instance mutex & wake loopback immediately once the UI window exits so a relaunch
+	// never blocks behind background teardown; bound shutdown to 8s so StarHelm never lingers as a zombie.
+	single.Close()
+	quitCtx, quitCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	sched.PrepareQuit(quitCtx, true)
+	quitCancel()
 	cancel()
-	bgWG.Wait()
+	bgDone := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-time.After(3 * time.Second):
+	}
 	return runErr
 }

@@ -1173,6 +1173,133 @@ func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *doma
 	}, nil
 }
 
+func CloseCommentStyleLabelFor(style string) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "bugfix":
+		return "缺陷修复说明", "说明问题根因、修复方案和验证结果，简洁明确，便于测试快速复测确认。"
+	case "qa_handoff":
+		return "提测 / 待验证说明", "重点交代已部署环境、核心验证路径及关注边界，方便测试同学直接开展验收。"
+	case "detailed":
+		return "详细排查与交付", "条理清晰地列出处理内容、涉及模块、验证情况与注意事项，专业详实但不冗长。"
+	case "custom":
+		return "自定义生成", "严格按照用户补充要求生成任务完结/流转评论。"
+	default:
+		return "简明结论", "一到三句直接给出最终处理结论与当前状态，干脆利落，适合云效/滴答直接回填。"
+	}
+}
+
+// GenerateCloseComment drafts or polishes a completion/transition comment for closeTaskModal using the unified Helper AI chain.
+func GenerateCloseComment(ctx context.Context, cfg domain.AppSettings, task *domain.Task, req domain.GenerateCloseCommentRequest, stations []domain.StationProbe) (domain.GenerateCloseCommentResult, error) {
+	styleLabel, styleGuide := CloseCommentStyleLabelFor(req.Style)
+	var b strings.Builder
+	b.WriteString("你是研发任务交付评论助手。请根据任务上下文、执行结果和已有草稿，生成一条可直接填写到云效/滴答/本地任务完结备注里的中文评论正文。\n")
+	b.WriteString("要求：只输出最终评论正文，不要加引号、不要写“好的/以下是评论”等前后缀，避免花哨 Markdown 语法（可用简明分点 1. 2.）。\n\n")
+	b.WriteString("【评论风格】" + styleLabel + "：" + styleGuide + "\n")
+	if strings.TrimSpace(req.CustomPrompt) != "" {
+		b.WriteString("【用户补充要求】" + strings.TrimSpace(req.CustomPrompt) + "\n")
+	}
+	if task != nil {
+		b.WriteString("\n【任务上下文】\n")
+		b.WriteString("- 标题：" + task.Title + "\n")
+		if task.SourceStatus != "" {
+			b.WriteString("- 当前来源状态：" + task.SourceStatus + "\n")
+		}
+		if len(task.Subtasks) > 0 {
+			b.WriteString("- 批处理子项：\n")
+			selSet := map[string]bool{}
+			for _, id := range req.SubtaskIDs {
+				selSet[strings.TrimSpace(id)] = true
+			}
+			selectedTotal := 0
+			for _, sub := range task.Subtasks {
+				if len(selSet) == 0 || selSet[sub.TaskID] {
+					selectedTotal++
+				}
+			}
+			included := 0
+			for _, sub := range task.Subtasks {
+				if len(selSet) > 0 && !selSet[sub.TaskID] {
+					continue
+				}
+				if included >= 12 {
+					b.WriteString(fmt.Sprintf("  ... 等共 %d 项\n", selectedTotal))
+					break
+				}
+				included++
+				b.WriteString(fmt.Sprintf("  %d. %s\n", included, sub.Title))
+			}
+		}
+		if task.Description != "" {
+			b.WriteString("- 任务描述：" + truncate(task.Description, 480) + "\n")
+		}
+		if task.Summary != "" {
+			b.WriteString("- 智能体交付摘要：" + truncate(task.Summary, 680) + "\n")
+		}
+		if task.VerifyResult != "" {
+			b.WriteString("- 验证结果：" + truncate(task.VerifyResult, 300) + "\n")
+		}
+		if len(task.Files) > 0 {
+			names := make([]string, 0, min(len(task.Files), 6))
+			for _, f := range task.Files {
+				if len(names) >= 6 {
+					break
+				}
+				names = append(names, f.Path)
+			}
+			b.WriteString("- 涉及文件：" + strings.Join(names, ", ") + "\n")
+		}
+	}
+	if strings.TrimSpace(req.Draft) != "" {
+		b.WriteString("\n【用户已有备注草稿（请在此基础上润色完善）】\n" + strings.TrimSpace(req.Draft) + "\n")
+	} else {
+		b.WriteString("\n【用户草稿】未提供草稿，请结合上述任务上下文与交付摘要直接起草一条高质量完结/流转评论。\n")
+	}
+
+	pref := strings.TrimSpace(req.Engine)
+	if pref == "" {
+		pref = strings.TrimSpace(cfg.PolishAgentStation)
+	}
+	if pref == "" {
+		pref = strings.TrimSpace(cfg.DingTalkAgentStation)
+	}
+
+	reply, engine, err := RunUnifiedHelperAI(ctx, cfg, stations, HelperAIOptions{
+		PreferredEngine:  pref,
+		SystemPrompt:     "你是简洁专业的研发任务完结评论助手，只输出可直接提交到云效或任务平台的纯文本中文评论正文。",
+		UserPrompt:       b.String(),
+		Temperature:      0.35,
+		Timeout:          50 * time.Second,
+		BackgroundBudget: false,
+	})
+	if err == nil && strings.TrimSpace(reply) != "" {
+		return domain.GenerateCloseCommentResult{
+			Comment:    cleanPolishedOutput(reply),
+			Engine:     engine,
+			StyleLabel: styleLabel,
+		}, nil
+	}
+
+	errDetail := ""
+	if err != nil {
+		errDetail = err.Error()
+	}
+	fallback := strings.TrimSpace(req.Draft)
+	if fallback == "" && task != nil {
+		if s := strings.TrimSpace(task.Summary); s != "" {
+			fallback = truncate(cleanPolishedOutput(s), 260)
+		} else {
+			fallback = fmt.Sprintf("「%s」已处理完成，请验证确认。", task.Title)
+		}
+	}
+	return domain.GenerateCloseCommentResult{
+		Comment:     fallback,
+		Engine:      "本地规则模板（未连到 AI 引擎）",
+		StyleLabel:  styleLabel,
+		Fallback:    true,
+		ErrorDetail: errDetail,
+	}, nil
+}
+
 func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLabel, styleGuide string) string {
 	var b strings.Builder
 	b.WriteString("你是钉钉工作消息润色助手。请根据以下任务上下文和草稿，直接输出一条可直接发送到钉钉的最终中文回复正文。\n")

@@ -1871,6 +1871,132 @@ func TestBidirectionalSyncAntiFlapAndSessionAutoRecovery(t *testing.T) {
 	}
 }
 
+func TestShelveAndUnshelveClosesOrcaAndPreservesResumeContext(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	// Inject a ready Orca station + capture closeDesktopFn calls
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{
+		{ID: domain.StationOrca, Name: "Orca", Ready: true, SupportsDetach: true, EffectivePath: "orca.exe"},
+	}
+	sched.mu.Unlock()
+
+	closedCh := make(chan agents.OrcaRecoveryRequest, 4)
+	sched.closeDesktopFn = func(_ context.Context, _ domain.StationID, _ string, req agents.OrcaRecoveryRequest) error {
+		closedCh <- req
+		return nil
+	}
+
+	// 1. Shelving a StatusReview Orca task must close its Orca session, save live screen,
+	//    preserve OrcaResumeCmd/Summary, and NOT reopen during background silent sync.
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:            "tsk_rev_shelve",
+		Source:        domain.SourceDida,
+		ExternalID:    "ext_rev_shelve",
+		Title:         "待验收任务搁置测试",
+		Status:        domain.StatusReview,
+		StationID:     domain.StationOrca,
+		StationName:   "Orca",
+		SessionID:     "term_live_123",
+		OrcaPaneKey:   "pane_abc:def",
+		OrcaSessionID: "orca_sid_999",
+		OrcaResumeCmd: `agy --conversation "11111111-2222-3333-4444-555555555555"`,
+		Detachable:    true,
+		Summary:       "已完成代码修改与单测，待发版窗口验收",
+	}); err != nil {
+		t.Fatalf("SaveTask review: %v", err)
+	}
+	sched.mu.Lock()
+	sched.liveScreens["tsk_rev_shelve"] = "保留的终端输出快照"
+	sched.mu.Unlock()
+
+	shelved, err := sched.ShelveTask(ctx, "tsk_rev_shelve")
+	if err != nil {
+		t.Fatalf("ShelveTask review: %v", err)
+	}
+	if shelved.Status != domain.StatusShelved || shelved.ShelvedFrom != domain.StatusReview || shelved.ShelvedAt == nil {
+		t.Fatalf("unexpected shelved state: %+v", shelved)
+	}
+	if shelved.SessionID != "" || shelved.OrcaPaneKey != "" {
+		t.Fatalf("expected ephemeral closed Orca tab handles cleared, got sid=%q pane=%q", shelved.SessionID, shelved.OrcaPaneKey)
+	}
+	if shelved.OrcaResumeCmd == "" || shelved.OrcaSessionID != "orca_sid_999" || shelved.Summary == "" {
+		t.Fatalf("expected resume context and summary preserved, got %+v", shelved)
+	}
+	select {
+	case req := <-closedCh:
+		if req.SessionID != "term_live_123" || req.OrcaPaneKey != "pane_abc:def" {
+			t.Fatalf("closeDesktopFn called with wrong handle: %+v", req)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected closeDesktopFn to be invoked when shelving an Orca task")
+	}
+	if savedScr, _ := st.GetTaskScreen(ctx, "tsk_rev_shelve"); savedScr != "保留的终端输出快照" {
+		t.Fatalf("expected live screen persisted before shelving, got %q", savedScr)
+	}
+
+	// Background silent sync must skip shelved tasks without reopening Orca tabs.
+	reopenCalled := false
+	sched.inspectDesktopFn = func(_ context.Context, _ domain.StationID, _ string, _ string) (agents.DesktopSessionInfo, error) {
+		reopenCalled = true
+		return agents.DesktopSessionInfo{}, nil
+	}
+	if _, _, err := sched.syncDesktopSessionInternal(ctx, "tsk_rev_shelve", true, true, true, false); err != nil {
+		t.Fatalf("silent sync shelved: %v", err)
+	}
+	if reopenCalled {
+		t.Fatalf("background silent sync must NOT inspect/reopen a shelved Orca task")
+	}
+
+	// Unshelve with empty targetStatus smartly restores back to StatusReview because it had prior output!
+	restored, err := sched.UnshelveTask(ctx, "tsk_rev_shelve", "")
+	if err != nil {
+		t.Fatalf("UnshelveTask review: %v", err)
+	}
+	if restored.Status != domain.StatusReview || restored.ShelvedFrom != "" || restored.OrcaResumeCmd == "" {
+		t.Fatalf("expected restore to StatusReview preserving resume cmd, got %+v", restored)
+	}
+
+	// Re-shelve and verify ReviewRework works directly from StatusShelved preserving OrcaResumeCmd!
+	if _, err := sched.ShelveTask(ctx, "tsk_rev_shelve"); err != nil {
+		t.Fatalf("re-shelve: %v", err)
+	}
+	if err := sched.ReviewRework(ctx, "tsk_rev_shelve", "请继续核验线上日志", ""); err != nil {
+		t.Fatalf("ReviewRework from shelved: %v", err)
+	}
+	afterRework, _ := st.GetTask(ctx, "tsk_rev_shelve")
+	if afterRework == nil || (afterRework.Status != domain.StatusQueued && afterRework.Status != domain.StatusRunning) || afterRework.OrcaResumeCmd == "" || afterRework.ShelvedFrom != "" {
+		t.Fatalf("expected ReviewRework from shelved to queue/run with preserved OrcaResumeCmd, got %+v", afterRework)
+	}
+
+	// 2. Shelving a plain StatusInbox task and unshelving with empty target restores to StatusInbox.
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:         "tsk_inb_shelve",
+		Source:     domain.SourceLocal,
+		ExternalID: "ext_inb_shelve",
+		Title:      "待派发搁置测试",
+		Status:     domain.StatusInbox,
+	}); err != nil {
+		t.Fatalf("SaveTask inbox: %v", err)
+	}
+	if _, err := sched.ShelveTask(ctx, "tsk_inb_shelve"); err != nil {
+		t.Fatalf("ShelveTask inbox: %v", err)
+	}
+	restoredInb, err := sched.UnshelveTask(ctx, "tsk_inb_shelve", "")
+	if err != nil {
+		t.Fatalf("UnshelveTask inbox: %v", err)
+	}
+	if restoredInb.Status != domain.StatusInbox {
+		t.Fatalf("expected shelved inbox task to restore to StatusInbox, got %s", restoredInb.Status)
+	}
+}
+
 
 
 

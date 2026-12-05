@@ -1,0 +1,718 @@
+package scheduler
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"starhelm/internal/domain"
+
+	"github.com/google/uuid"
+)
+
+// ParseCronField parses a standard cron field (min/hour/dom/mon/dow) supporting *, */n, a-b, a-b/n, and comma lists.
+func ParseCronField(expr string, minVal, maxVal int, allowSevenAsZero bool) (map[int]bool, error) {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return nil, errors.New("cron 字段为空")
+	}
+	res := map[int]bool{}
+	for _, part := range strings.Split(expr, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("无效 cron 片段：%q", expr)
+		}
+		step := 1
+		rangeStr := part
+		if idx := strings.IndexByte(part, '/'); idx >= 0 {
+			rangeStr = part[:idx]
+			st, err := strconv.Atoi(strings.TrimSpace(part[idx+1:]))
+			if err != nil || st <= 0 {
+				return nil, fmt.Errorf("无效 cron 步长：%q", part)
+			}
+			step = st
+		}
+		var lo, hi int
+		if rangeStr == "*" || rangeStr == "" {
+			lo, hi = minVal, maxVal
+		} else if dash := strings.IndexByte(rangeStr, '-'); dash >= 0 {
+			a, err1 := strconv.Atoi(strings.TrimSpace(rangeStr[:dash]))
+			b, err2 := strconv.Atoi(strings.TrimSpace(rangeStr[dash+1:]))
+			if err1 != nil || err2 != nil {
+				return nil, fmt.Errorf("无效 cron 区间：%q", part)
+			}
+			lo, hi = a, b
+		} else {
+			v, err := strconv.Atoi(strings.TrimSpace(rangeStr))
+			if err != nil {
+				return nil, fmt.Errorf("无效 cron 数值：%q", part)
+			}
+			lo, hi = v, v
+			if strings.Contains(part, "/") {
+				hi = maxVal
+			}
+		}
+		maxAllowed := maxVal
+		if allowSevenAsZero && maxAllowed < 7 {
+			maxAllowed = 7
+		}
+		if lo < minVal || hi > maxAllowed || lo > hi {
+			return nil, fmt.Errorf("cron 数值越界：%q (允许 %d..%d)", part, minVal, maxAllowed)
+		}
+		for v := lo; v <= hi; v += step {
+			if allowSevenAsZero && v == 7 {
+				res[0] = true
+			} else {
+				res[v] = true
+			}
+		}
+	}
+	if len(res) == 0 {
+		return nil, fmt.Errorf("cron 字段无匹配值：%q", expr)
+	}
+	return res, nil
+}
+
+// NextCronTime computes the next local wall-clock time strictly after `after` matching a 5-field cron expression.
+func NextCronTime(expr string, after time.Time) (time.Time, error) {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return time.Time{}, fmt.Errorf("Cron 表达式需为 5 段（分 时 日 月 周），例如 '0 9 * * 1-5'")
+	}
+	mins, err := ParseCronField(fields[0], 0, 59, false)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("分钟字段错误：%w", err)
+	}
+	hours, err := ParseCronField(fields[1], 0, 23, false)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("小时字段错误：%w", err)
+	}
+	doms, err := ParseCronField(fields[2], 1, 31, false)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("日期字段错误：%w", err)
+	}
+	mons, err := ParseCronField(fields[3], 1, 12, false)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("月份字段错误：%w", err)
+	}
+	dows, err := ParseCronField(fields[4], 0, 6, true)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("星期字段错误：%w", err)
+	}
+	domWild := fields[2] == "*"
+	dowWild := fields[4] == "*"
+
+	loc := after.Location()
+	cur := after.In(loc).Truncate(time.Minute).Add(time.Minute)
+	limit := cur.AddDate(8, 0, 0)
+
+	for cur.Before(limit) {
+		if !mons[int(cur.Month())] {
+			cur = time.Date(cur.Year(), cur.Month()+1, 1, 0, 0, 0, 0, loc)
+			continue
+		}
+		dayOK := false
+		if domWild && dowWild {
+			dayOK = true
+		} else if domWild {
+			dayOK = dows[int(cur.Weekday())]
+		} else if dowWild {
+			dayOK = doms[cur.Day()]
+		} else {
+			dayOK = doms[cur.Day()] || dows[int(cur.Weekday())]
+		}
+		if !dayOK {
+			cur = time.Date(cur.Year(), cur.Month(), cur.Day()+1, 0, 0, 0, 0, loc)
+			continue
+		}
+		if !hours[cur.Hour()] {
+			// Advance strictly forward across DST fall-back ambiguous wall-clock hours without looping
+			next := time.Date(cur.Year(), cur.Month(), cur.Day(), cur.Hour()+1, 0, 0, 0, loc)
+			if !next.After(cur) {
+				next = cur.Truncate(time.Hour).Add(time.Hour)
+			}
+			cur = next
+			continue
+		}
+		if !mins[cur.Minute()] {
+			cur = cur.Add(time.Minute)
+			continue
+		}
+		return cur.UTC(), nil
+	}
+	return time.Time{}, errors.New("未来 8 年内没有匹配该 Cron 表达式的时间")
+}
+
+// ComputeNextAutomationRun calculates the next scheduled fire time (UTC) for an enabled automation rule.
+func ComputeNextAutomationRun(rule domain.AutomationRule, now time.Time) (*time.Time, error) {
+	if !rule.Enabled {
+		return nil, nil
+	}
+	nowLocal := now.Local()
+	switch strings.ToLower(strings.TrimSpace(rule.Trigger.Kind)) {
+	case "cron":
+		t, err := NextCronTime(rule.Trigger.CronExpr, nowLocal)
+		if err != nil {
+			return nil, err
+		}
+		return &t, nil
+	case "interval":
+		mins := rule.Trigger.IntervalMinutes
+		if mins < 1 {
+			return nil, errors.New("固定间隔分钟数须 >= 1")
+		}
+		t := now.UTC().Add(time.Duration(mins) * time.Minute)
+		return &t, nil
+	case "daily":
+		h, m, err := parseAutoHHMM(rule.Trigger.TimeOfDay)
+		if err != nil {
+			return nil, err
+		}
+		cand := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), h, m, 0, 0, nowLocal.Location())
+		if !cand.After(nowLocal) {
+			cand = cand.AddDate(0, 0, 1)
+		}
+		utc := cand.UTC()
+		return &utc, nil
+	case "weekly":
+		h, m, err := parseAutoHHMM(rule.Trigger.TimeOfDay)
+		if err != nil {
+			return nil, err
+		}
+		daySet := map[int]bool{}
+		for _, wd := range rule.Trigger.Weekdays {
+			if wd >= 0 && wd <= 6 {
+				daySet[wd] = true
+			}
+		}
+		if len(daySet) == 0 {
+			return nil, errors.New("每周定时至少需要选择 1 个星期日")
+		}
+		for offset := 0; offset <= 7; offset++ {
+			d := nowLocal.AddDate(0, 0, offset)
+			if !daySet[int(d.Weekday())] {
+				continue
+			}
+			cand := time.Date(d.Year(), d.Month(), d.Day(), h, m, 0, 0, nowLocal.Location())
+			if cand.After(nowLocal) {
+				utc := cand.UTC()
+				return &utc, nil
+			}
+		}
+		return nil, errors.New("无法计算下一次每周执行时间")
+	case "manual", "event", "":
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("不支持的触发方式：%s", rule.Trigger.Kind)
+	}
+}
+
+func parseAutoHHMM(s string) (int, int, error) {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) != 2 {
+		return 0, 0, errors.New("时间格式需为 HH:MM，例如 09:30")
+	}
+	h, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	m, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, 0, errors.New("时间格式需为合法 24 小时制 HH:MM")
+	}
+	return h, m, nil
+}
+
+func (s *Scheduler) ListAutomations(ctx context.Context) ([]domain.AutomationRule, error) {
+	return s.store.ListAutomations(ctx)
+}
+
+func (s *Scheduler) ListAutomationRuns(ctx context.Context, automationID string, limit int) ([]domain.AutomationRun, error) {
+	return s.store.ListAutomationRuns(ctx, automationID, limit)
+}
+
+func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRule) (domain.AutomationRule, error) {
+	rule.Name = strings.TrimSpace(rule.Name)
+	rule.Prompt = strings.TrimSpace(rule.Prompt)
+	if rule.Name == "" {
+		return domain.AutomationRule{}, errors.New("自动化名称不能为空")
+	}
+	if rule.Prompt == "" {
+		return domain.AutomationRule{}, errors.New("执行提示词不能为空")
+	}
+	if rule.ID == "" {
+		rule.ID = "auto_" + uuid.NewString()[:8]
+	} else if existing, err := s.store.GetAutomation(ctx, rule.ID); err == nil && existing != nil {
+		rule.CreatedAt = existing.CreatedAt
+		rule.LastRunAt = existing.LastRunAt
+		rule.LastStatus = existing.LastStatus
+		rule.RunCount = existing.RunCount
+	}
+	if rule.Trigger.Kind == "" {
+		rule.Trigger.Kind = "cron"
+	}
+	if rule.StationID == "" {
+		cfg, _ := s.store.LoadSettings(ctx)
+		if !cfg.EffectiveFeatures().CLIStations && cfg.EffectiveFeatures().CloudAIStation {
+			rule.StationID = domain.StationCloudAI
+		} else {
+			rule.StationID = domain.StationOrca
+		}
+	}
+	if rule.PermissionMode == "" {
+		rule.PermissionMode = domain.PermEditable
+	}
+	for i := range rule.Callbacks {
+		if strings.TrimSpace(rule.Callbacks[i].ID) == "" {
+			rule.Callbacks[i].ID = "cb_" + uuid.NewString()[:6]
+		}
+		if strings.TrimSpace(rule.Callbacks[i].OnStatus) == "" {
+			rule.Callbacks[i].OnStatus = "all"
+		}
+	}
+	nextRun, err := ComputeNextAutomationRun(rule, time.Now())
+	if err != nil {
+		return domain.AutomationRule{}, err
+	}
+	rule.NextRunAt = nextRun
+	if err := s.store.SaveAutomation(ctx, rule); err != nil {
+		return domain.AutomationRule{}, err
+	}
+	s.emit("automation:changed", nil)
+	return rule, nil
+}
+
+func (s *Scheduler) DeleteAutomation(ctx context.Context, id string) error {
+	if err := s.store.DeleteAutomation(ctx, id); err != nil {
+		return err
+	}
+	s.emit("automation:changed", nil)
+	return nil
+}
+
+func (s *Scheduler) ToggleAutomation(ctx context.Context, id string, enabled bool) (domain.AutomationRule, error) {
+	rule, err := s.store.GetAutomation(ctx, id)
+	if err != nil || rule == nil {
+		return domain.AutomationRule{}, errors.New("自动化规则不存在")
+	}
+	rule.Enabled = enabled
+	nextRun, err := ComputeNextAutomationRun(*rule, time.Now())
+	if err != nil {
+		return domain.AutomationRule{}, err
+	}
+	rule.NextRunAt = nextRun
+	if err := s.store.SaveAutomation(ctx, *rule); err != nil {
+		return domain.AutomationRule{}, err
+	}
+	s.emit("automation:changed", nil)
+	return *rule, nil
+}
+
+// RunAutomationNow creates a real StarHelm task from the rule, dispatches it to the configured agent/model,
+// and records a live AutomationRun that automatically triggers callbacks once the task completes or fails.
+func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerReason, eventContext string) (domain.AutomationRun, error) {
+	rule, err := s.store.GetAutomation(ctx, automationID)
+	if err != nil || rule == nil {
+		return domain.AutomationRun{}, errors.New("自动化规则不存在")
+	}
+	if triggerReason == "" {
+		triggerReason = "manual"
+	}
+	now := time.Now().UTC()
+	runID := "arun_" + uuid.NewString()[:8]
+
+	promptText := rule.Prompt
+	if strings.TrimSpace(eventContext) != "" {
+		promptText = promptText + "\n\n【触发事件上下文】\n" + strings.TrimSpace(eventContext)
+	}
+
+	taskID := "auto_tsk_" + uuid.NewString()[:8]
+	t := domain.Task{
+		ID:          taskID,
+		Source:      domain.SourceLocal,
+		SourceLabel: "自动化",
+		Title:       fmt.Sprintf("[自动] %s", rule.Name),
+		Description: promptText,
+		Tags:        []string{"自动化", rule.ID},
+		RepoPath:    strings.TrimSpace(rule.RepoPath),
+		IsCodeTask:  rule.IsCodeTask,
+		Status:      domain.StatusInbox,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.store.SaveTask(ctx, t); err != nil {
+		return domain.AutomationRun{}, err
+	}
+
+	run := domain.AutomationRun{
+		ID:             runID,
+		AutomationID:   rule.ID,
+		AutomationName: rule.Name,
+		TriggerReason:  triggerReason,
+		TaskID:         taskID,
+		Status:         "running",
+		StartedAt:      now,
+	}
+	_ = s.store.SaveAutomationRun(ctx, run)
+
+	rule.LastRunAt = &now
+	rule.LastStatus = "running"
+	rule.RunCount++
+	if nextRun, nErr := ComputeNextAutomationRun(*rule, now); nErr == nil {
+		rule.NextRunAt = nextRun
+	}
+	_ = s.store.SaveAutomation(ctx, *rule)
+
+	_, dispErr := s.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs:        []string{taskID},
+		StationID:      rule.StationID,
+		Strategy:       "single",
+		RepoPath:       strings.TrimSpace(rule.RepoPath),
+		IsCodeTask:     rule.IsCodeTask,
+		PermissionMode: rule.PermissionMode,
+		Model:          strings.TrimSpace(rule.Model),
+		Effort:         strings.TrimSpace(rule.Effort),
+		Sandbox:        strings.TrimSpace(rule.Sandbox),
+		SubAgent:       strings.TrimSpace(rule.SubAgent),
+		ExtraNotes:     "",
+	})
+	if dispErr != nil {
+		fin := time.Now().UTC()
+		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			cur.Status = domain.StatusFailed
+			cur.Phase = "自动化派发失败"
+			cur.LastError = dispErr.Error()
+			return true, nil
+		})
+		run.Status = "failed"
+		run.FinishedAt = &fin
+		run.DurationSec = max(0, int(fin.Sub(run.StartedAt).Seconds()))
+		run.Error = dispErr.Error()
+		_ = s.store.SaveAutomationRun(ctx, run)
+		run.CallbackResults = s.executeAutomationCallbacks(ctx, *rule, run)
+		_ = s.store.SaveAutomationRun(ctx, run)
+		if freshRule, rErr := s.store.GetAutomation(ctx, rule.ID); rErr == nil && freshRule != nil {
+			freshRule.LastStatus = "failed"
+			_ = s.store.SaveAutomation(ctx, *freshRule)
+		}
+		s.emit("automation:changed", nil)
+		s.emit("state:changed", nil)
+		return run, dispErr
+	}
+
+	s.emit("automation:changed", nil)
+	s.emit("state:changed", nil)
+	return run, nil
+}
+
+// tickAutomations evaluates all enabled time-based automation rules every 5 seconds in RunBackgroundLoops.
+func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
+	if s.quitting.Load() || ctx.Err() != nil {
+		return
+	}
+	rules, err := s.store.ListAutomations(ctx)
+	if err != nil || len(rules) == 0 {
+		return
+	}
+	nowUTC := now.UTC()
+	for _, rule := range rules {
+		if !rule.Enabled || rule.NextRunAt == nil || rule.NextRunAt.IsZero() {
+			continue
+		}
+		if nowUTC.Before(*rule.NextRunAt) {
+			continue
+		}
+		// Advance NextRunAt immediately before async launch so the 5s ticker never double-fires!
+		nextRun, nErr := ComputeNextAutomationRun(rule, nowUTC)
+		if nErr != nil {
+			continue
+		}
+		rule.NextRunAt = nextRun
+		_ = s.store.SaveAutomation(ctx, rule)
+		rCopy := rule
+		go func() {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer rCancel()
+			_, _ = s.RunAutomationNow(rCtx, rCopy.ID, rCopy.Trigger.Kind, "")
+		}()
+	}
+}
+
+// onTaskTerminalForAutomation closes the automation execution loop when a task finishes (completed/failed):
+// updates the AutomationRun, fires configured callbacks (Webhook/DingTalk/Notify/Follow-up task),
+// and triggers any event-based automations subscribed to task_completed / task_failed.
+func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, finalStatus, summary, errMsg string) {
+	if strings.TrimSpace(taskID) == "" || s.quitting.Load() {
+		return
+	}
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+
+		// 1. Complete any AutomationRun that owns this taskID and fire its callbacks
+		if run, err := s.store.GetAutomationRunByTask(bgCtx, taskID); err == nil && run != nil && run.Status == "running" {
+			fin := time.Now().UTC()
+			run.Status = finalStatus
+			run.FinishedAt = &fin
+			run.DurationSec = max(0, int(fin.Sub(run.StartedAt).Seconds()))
+			run.Summary = strings.TrimSpace(summary)
+			run.Error = strings.TrimSpace(errMsg)
+			// Persist terminal status immediately so slow callbacks can never leave a run stuck as "running"
+			_ = s.store.SaveAutomationRun(bgCtx, *run)
+
+			if rule, rErr := s.store.GetAutomation(bgCtx, run.AutomationID); rErr == nil && rule != nil {
+				run.CallbackResults = s.executeAutomationCallbacks(bgCtx, *rule, *run)
+				persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = s.store.SaveAutomationRun(persistCtx, *run)
+				// Re-fetch rule before writing LastStatus so user edits/toggles during callback I/O are never clobbered
+				if freshRule, fErr := s.store.GetAutomation(persistCtx, rule.ID); fErr == nil && freshRule != nil {
+					freshRule.LastStatus = finalStatus
+					_ = s.store.SaveAutomation(persistCtx, *freshRule)
+				}
+				if finalStatus == "completed" && rule.AutoAccept {
+					_, _ = s.ReviewAccept(persistCtx, taskID, false, "自动化规则执行完成并自动归档验收")
+				}
+				persistCancel()
+			}
+			s.emit("automation:changed", nil)
+		}
+
+		// 2. Evaluate event-triggered automations (skip tasks created by automations to prevent infinite recursion!)
+		if strings.HasPrefix(taskID, "auto_tsk_") {
+			return
+		}
+		eventName := "task_completed"
+		if finalStatus == "failed" {
+			eventName = "task_failed"
+		}
+		rules, err := s.store.ListAutomations(bgCtx)
+		if err != nil {
+			return
+		}
+		taskObj, _ := s.store.GetTask(bgCtx, taskID)
+		taskTitle := taskID
+		if taskObj != nil {
+			taskTitle = taskObj.Title
+		}
+		for _, rule := range rules {
+			if !rule.Enabled || strings.ToLower(strings.TrimSpace(rule.Trigger.Kind)) != "event" {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(rule.Trigger.EventKind), eventName) {
+				continue
+			}
+			evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)
+			_, _ = s.RunAutomationNow(bgCtx, rule.ID, "event:"+eventName, evCtx)
+		}
+	}()
+}
+
+// TestAutomationCallback executes a single callback immediately with a test payload for user verification.
+func (s *Scheduler) TestAutomationCallback(ctx context.Context, cb domain.AutomationCallback) domain.AutomationCallbackResult {
+	now := time.Now().UTC()
+	sampleRule := domain.AutomationRule{
+		ID:   "auto_test",
+		Name: "回调连通性测试",
+	}
+	sampleRun := domain.AutomationRun{
+		ID:             "arun_test",
+		AutomationID:   "auto_test",
+		AutomationName: "回调连通性测试",
+		TriggerReason:  "manual_test",
+		Status:         "completed",
+		StartedAt:      now,
+		FinishedAt:     &now,
+		DurationSec:    1,
+		Summary:        "这是一条来自星舵（StarHelm）自动化面板的回调测试消息。",
+	}
+	cb.Enabled = true
+	cb.OnStatus = "all"
+	results := s.executeAutomationCallbacks(ctx, sampleRule, sampleRun, cb)
+	if len(results) > 0 {
+		return results[0]
+	}
+	return domain.AutomationCallbackResult{
+		CallbackID: cb.ID,
+		Kind:       cb.Kind,
+		Success:    false,
+		Detail:     "未匹配到可执行回调",
+		SentAt:     time.Now().UTC(),
+	}
+}
+
+func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.AutomationRule, run domain.AutomationRun, override ...domain.AutomationCallback) []domain.AutomationCallbackResult {
+	cbs := rule.Callbacks
+	if len(override) > 0 {
+		cbs = override
+	}
+	if len(cbs) == 0 {
+		return nil
+	}
+	results := make([]domain.AutomationCallbackResult, 0, len(cbs))
+	for _, cb := range cbs {
+		if !cb.Enabled {
+			continue
+		}
+		onSt := strings.ToLower(strings.TrimSpace(cb.OnStatus))
+		if onSt != "" && onSt != "all" && onSt != strings.ToLower(run.Status) {
+			continue
+		}
+		res := domain.AutomationCallbackResult{
+			CallbackID: cb.ID,
+			Kind:       cb.Kind,
+			SentAt:     time.Now().UTC(),
+		}
+		switch strings.ToLower(strings.TrimSpace(cb.Kind)) {
+		case "webhook":
+			code, detail, err := fireAutomationWebhook(ctx, cb, rule, run)
+			res.StatusCode = code
+			res.Detail = detail
+			res.Success = err == nil
+			if err != nil {
+				res.Detail = err.Error()
+			}
+		case "dingtalk":
+			target := strings.TrimSpace(cb.DingTalkTarget)
+			mode := strings.TrimSpace(cb.DingTalkMode)
+			if mode == "" {
+				mode = "group"
+			}
+			body := fmt.Sprintf("【星舵自动化：%s】状态：%s（耗时 %ds）\n%s",
+				rule.Name, run.Status, run.DurationSec, firstNonEmpty(run.Summary, run.Error, "执行已结束"))
+			if target == "" {
+				res.Detail = "未配置钉钉目标群聊或人员"
+			} else {
+				dtRes, err := s.SendDingTalkReply(ctx, domain.DingTalkReplyRequest{
+					TaskID:     run.TaskID,
+					TargetMode: mode,
+					Target:     target,
+					Content:    body,
+				}, nil)
+				if err != nil {
+					res.Detail = err.Error()
+				} else if !dtRes.Sent {
+					res.Success = false
+					res.Detail = "钉钉直发未送达（dws 不可用或未登录）：" + firstNonEmpty(dtRes.Message, "未发送")
+				} else {
+					res.Success = true
+					res.Detail = firstNonEmpty(dtRes.Message, "已发送钉钉消息")
+				}
+			}
+		case "notify":
+			title := fmt.Sprintf("星舵自动化 · %s (%s)", rule.Name, run.Status)
+			msg := firstNonEmpty(run.Summary, run.Error, "自动化执行已完成")
+			if r := []rune(msg); len(r) > 140 {
+				msg = string(r[:140]) + "…"
+			}
+			s.notifyWithSound(ctx, title, msg, "completed")
+			res.Success = true
+			res.Detail = "已推送桌面通知"
+		case "create_task":
+			ft := strings.TrimSpace(cb.FollowUpTitle)
+			if ft == "" {
+				ft = fmt.Sprintf("[自动化后续] %s", rule.Name)
+			}
+			fp := strings.TrimSpace(cb.FollowUpPrompt)
+			desc := fp
+			if run.Summary != "" {
+				if desc != "" {
+					desc += "\n\n"
+				}
+				desc += "【前置自动化产出】\n" + run.Summary
+			}
+			now := time.Now().UTC()
+			newT := domain.Task{
+				ID:          "loc_" + uuid.NewString()[:8],
+				Source:      domain.SourceLocal,
+				SourceLabel: "自动化后续",
+				Title:       ft,
+				Description: desc,
+				RepoPath:    rule.RepoPath,
+				Status:      domain.StatusInbox,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			if err := s.store.SaveTask(ctx, newT); err != nil {
+				res.Detail = err.Error()
+			} else {
+				res.Success = true
+				res.Detail = "已创建后续待办：" + newT.ID
+				s.emit("state:changed", nil)
+			}
+		default:
+			res.Detail = "未知回调类型：" + cb.Kind
+		}
+		results = append(results, res)
+	}
+	return results
+}
+
+func fireAutomationWebhook(ctx context.Context, cb domain.AutomationCallback, rule domain.AutomationRule, run domain.AutomationRun) (int, string, error) {
+	u := strings.TrimSpace(cb.URL)
+	if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) {
+		return 0, "", errors.New("Webhook URL 必须以 http:// 或 https:// 开头")
+	}
+	payload := map[string]any{
+		"event":          "starhelm.automation." + run.Status,
+		"automationId":   rule.ID,
+		"automationName": rule.Name,
+		"runId":          run.ID,
+		"taskId":         run.TaskID,
+		"triggerReason":  run.TriggerReason,
+		"status":         run.Status,
+		"durationSec":    run.DurationSec,
+		"summary":        run.Summary,
+		"error":          run.Error,
+		"timestamp":      time.Now().UTC().Format(time.RFC3339),
+	}
+	rawBody, _ := json.Marshal(payload)
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(rawBody))
+	if err != nil {
+		return 0, "", err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("User-Agent", "StarHelm-Automation/1.0")
+	for k, v := range cb.Headers {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
+	if sec := strings.TrimSpace(cb.Secret); sec != "" {
+		mac := hmac.New(sha256.New, []byte(sec))
+		mac.Write(rawBody)
+		req.Header.Set("X-StarHelm-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	respSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+	snippet := strings.TrimSpace(string(respSnippet))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, snippet, fmt.Errorf("HTTP %d %s", resp.StatusCode, snippet)
+	}
+	if snippet == "" {
+		snippet = fmt.Sprintf("HTTP %d OK", resp.StatusCode)
+	}
+	return resp.StatusCode, snippet, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}

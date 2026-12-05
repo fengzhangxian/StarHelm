@@ -321,16 +321,29 @@ func (s *Scheduler) preparePromptTaskMedia(ctx context.Context, hostTask *domain
 func formatSourceUpdateSteerMessage(task domain.Task) string {
 	prog := agents.ResolveMediaReferencesInText(strings.TrimSpace(task.LatestProgress), task.SourceMedia)
 	updateMsg := agents.ResolveMediaReferencesInText(strings.TrimSpace(task.SourceUpdateMsg), task.SourceMedia)
+	desc := agents.ResolveMediaReferencesInText(strings.TrimSpace(task.Description), task.SourceMedia)
 	var sb strings.Builder
 	sb.WriteString("【来源更新同步】")
 	sb.WriteString(updateMsg)
 	sb.WriteString("（最新标题：")
 	sb.WriteString(strings.TrimSpace(task.Title))
+	if due := strings.TrimSpace(task.DueAt); due != "" {
+		sb.WriteString("；截止时间：")
+		sb.WriteString(due)
+	}
 	if prog != "" {
 		sb.WriteString("；最新进展：")
 		sb.WriteString(prog)
 	}
 	sb.WriteString("）")
+	if desc != "" && strings.Contains(updateMsg, "描述") {
+		sb.WriteString("\n最新描述正文：\n")
+		if r := []rune(desc); len(r) > 1600 {
+			sb.WriteString(string(r[:1600]) + "…")
+		} else {
+			sb.WriteString(desc)
+		}
+	}
 	if lines := agents.FormatPromptMediaLines(task.SourceMedia, nil); len(lines) > 0 {
 		sb.WriteString("\n关联文件与图片（可直接读取本机路径）：\n")
 		sb.WriteString(strings.Join(lines, "\n"))

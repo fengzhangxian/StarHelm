@@ -1,0 +1,3870 @@
+(() => {
+  'use strict';
+
+  const C = () => window.StarHelmCore || null;
+  const $ = (sel, root = document) => (C()?.$ && root === document ? C().$(sel) : root.querySelector(sel));
+  const $$ = (sel, root = document) => (C()?.$$ && root === document ? C().$$(sel) : [...root.querySelectorAll(sel)]);
+  const esc = s => {
+    if (C()?.esc) return C().esc(s);
+    return String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+  };
+  const toast = (msg, opts) => { if (C()?.toast) C().toast(msg, opts); };
+  const callBackend = (action, payload) => {
+    const core = C();
+    if (!core?.callBackend) return Promise.reject(new Error('StarHelmCore 未就绪'));
+    return core.callBackend(action, payload);
+  };
+  const errMsg = err => (C()?.humanizeErrorText ? C().humanizeErrorText(err) : String(err?.message || err || '未知错误'));
+  const getTasks = () => (C()?.ui?.snap?.tasks || []);
+  const getTaskById = id => getTasks().find(t => t.id === id) || null;
+  const openModal = el => { if (!el) return; if (C()?.openModalLayer) C().openModalLayer(el); else el.classList.add('open'); };
+  const closeModal = el => { if (!el) return; if (C()?.closeModalLayer) C().closeModalLayer(el); else el.classList.remove('open'); };
+  const safeHttpUrl = url => {
+    const s = String(url || '').trim();
+    return /^https?:\/\//i.test(s) ? s : '';
+  };
+  const localLocks = new Set();
+  async function runGuarded(key, btn, fn, loadingLabel) {
+    if (C()?.runGuardedAction) return C().runGuardedAction(key, btn, fn, loadingLabel);
+    if (localLocks.has(key)) return;
+    localLocks.add(key);
+    const prevTxt = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; if (loadingLabel) btn.textContent = loadingLabel; }
+    try { return await fn(); }
+    finally {
+      localLocks.delete(key);
+      if (btn?.isConnected) { btn.disabled = false; if (loadingLabel) btn.textContent = prevTxt; }
+    }
+  }
+
+  const S = {
+    initialized: false,
+    actTab: 'all',
+    actOpen: false,
+    actSelected: new Set(),
+
+    cmdTab: 'all',
+    cmdQuery: '',
+    cmdHits: [],
+    cmdLoading: false,
+    cmdSeq: 0,
+    cmdTimer: null,
+    cmdActiveIdx: 0,
+    cmdItems: [],
+
+    qcImage: null,
+    wbModalTaskId: '',
+    qcParsing: false,
+    qcSeq: 0,
+
+    swimSearch: '',
+    swimSource: 'all',
+    swimDragId: '',
+
+    pfCache: Object.create(null),
+    pfSeq: 0,
+    pfTaskId: '',
+    pfRepoPath: '',
+    pfLoading: false,
+    pfState: {
+      dependsOnTaskId: '',
+      autoDispatchOnDep: true,
+      autoCrossReview: false,
+      referenceTaskIds: [],
+      useWorktree: false,
+    },
+
+    inboxPfByTask: Object.create(null),
+    inboxPfLoading: Object.create(null),
+    depPickerTaskId: '',
+
+    splitTaskId: '',
+    splitProposal: null,
+    splitItems: [],
+    splitLoading: false,
+    splitSeq: 0,
+
+    cpAdviceCache: Object.create(null),
+    cpAdviceLoading: Object.create(null),
+    cpAdviceSeq: 0,
+
+    termErrCursor: Object.create(null),
+
+    checklistByTask: Object.create(null),
+    checklistLoading: Object.create(null),
+    devopsLoading: Object.create(null),
+    crossReviewLoading: Object.create(null),
+    workbenchCollapsed: Object.create(null),
+    workbenchAutoProbed: Object.create(null),
+
+    diffTaskId: '',
+    diffFilePath: '',
+    diffData: null,
+    diffLoading: false,
+    diffError: '',
+    diffSeq: 0,
+    diffOpenRowIdx: -1,
+    diffTargetLine: 0,
+    diffParsedText: '',
+    diffParsedRows: [],
+
+    rollbackTaskId: '',
+    rollbackData: null,
+    rollbackLoading: false,
+    rollbackError: '',
+    rollbackSeq: 0,
+
+    batchCloseRows: Object.create(null),
+    batchCloseOrder: [],
+
+    radarData: null,
+    radarDays: 30,
+    radarFetchedAt: 0,
+    radarUserPickedDays: false,
+    radarLoading: false,
+    radarError: '',
+    radarSeq: 0,
+    radarAddingLesson: false,
+
+    wtCandidates: [],
+    wtLoading: false,
+    wtError: '',
+    wtSeq: 0,
+    wtOlderDays: 7,
+    wtSelected: new Set(),
+
+    autoTemplates: null,
+    autoTemplatesLoading: false,
+    autoTemplatesSeq: 0,
+
+    obStep: 1,
+    obRole: 'ops',
+    obApplyTemplates: true,
+    obCloudProto: 'openai',
+    obCloudBase: '',
+    obCloudKey: '',
+    obCloudModel: '',
+    obCloudTestRes: null,
+    obCloudTesting: false,
+    obSaving: false,
+    obCanClose: false,
+    obReturnOnSettingsClose: false,
+  };
+
+  /* ========================================================================
+     Formatting & DOM Helpers
+     ======================================================================== */
+
+  function stripAnsi(str) {
+    return String(str || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g, '');
+  }
+
+  function fmtDur(sec) {
+    const n = Math.max(0, Math.round(Number(sec || 0)));
+    if (n < 60) return `${n}s`;
+    const m = Math.floor(n / 60);
+    const s = n % 60;
+    if (m < 60) return s ? `${m}m${s}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm ? `${h}h${rm}m` : `${h}h`;
+  }
+
+  function fmtBytes(bytes) {
+    const n = Math.max(0, Number(bytes || 0));
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function fmtShortTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16);
+    const now = Date.now();
+    const diff = Math.max(0, Math.floor((now - d.getTime()) / 1000));
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${mm}-${dd} ${hh}:${mi}`;
+  }
+
+  function statusLabel(st) {
+    const map = {
+      inbox: '待派发',
+      queued: '排队中',
+      running: '执行中',
+      needs_me: '待拍板',
+      paused: '已暂停',
+      review: '待验收',
+      done: '已闭环',
+      failed: '执行失败',
+      cancelled: '已取消',
+      archived: '已归档',
+    };
+    return map[st] || st || '未知';
+  }
+
+  function statusDotClass(st) {
+    if (st === 'running') return 'accent pulse';
+    if (st === 'needs_me' || st === 'paused') return 'warn pulse';
+    if (st === 'review') return 'accent';
+    if (st === 'done') return 'ok';
+    if (st === 'failed') return 'danger';
+    return '';
+  }
+
+  function priorityLabel(p) {
+    const n = Number(p || 0);
+    if (n >= 5) return '高优';
+    if (n >= 3) return '中优';
+    if (n >= 1) return '低优';
+    return '普通';
+  }
+
+  function highlightEsc(text, query) {
+    const raw = String(text || '');
+    const q = String(query || '').trim();
+    if (!q) return esc(raw);
+    const terms = q.split(/\s+/).filter(Boolean).slice(0, 5);
+    if (!terms.length) return esc(raw);
+    const escapedTerms = terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const re = new RegExp(`(${escapedTerms.join('|')})`, 'gi');
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) out += esc(raw.slice(last, m.index));
+      out += `<mark class="cmd-mark">${esc(m[0])}</mark>`;
+      last = m.index + m[0].length;
+      if (m[0].length === 0) break;
+    }
+    if (last < raw.length) out += esc(raw.slice(last));
+    return out;
+  }
+
+  function ensureModalBox(modalEl, extraClass) {
+    if (!modalEl) return null;
+    let box = modalEl.querySelector(':scope > .modal-box');
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'modal-box';
+      modalEl.innerHTML = '';
+      modalEl.appendChild(box);
+    }
+    if (extraClass) {
+      extraClass.split(/\s+/).filter(Boolean).forEach(cls => box.classList.add(cls));
+    }
+    return box;
+  }
+
+  function jumpToTask(taskId) {
+    const core = C();
+    if (!core || !taskId) return;
+    core.ui.selectedId = taskId;
+    core.activatePanel('tasks');
+    core.renderAll();
+  }
+
+  function hasRemoteCloseSupport(t) {
+    if (!t) return false;
+    return t.source === 'yunxiao'
+      || t.source === 'dida365'
+      || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId));
+  }
+
+  // Styles live in ui/smart-suite.css (single source of truth for Dark & Light modes).
+
+  /* ========================================================================
+     #6 Global Activity Center (Bell Badge + Popover)
+     ======================================================================== */
+
+  function collectActivityData() {
+    const tasks = getTasks();
+    const checkpoints = tasks.filter(t => (t.st === 'needs_me' || t.st === 'paused') && t.activeCheckpoint);
+    const activeSources = [];
+    const dismissed = [];
+
+    for (const t of tasks) {
+      const evs = Array.isArray(t.sourceEvents) ? t.sourceEvents : [];
+      if (t.sourceChanged && t.st !== 'archived') {
+        const latestUndismissed = [...evs].reverse().find(ev => !ev.dismissed) || null;
+        activeSources.push({
+          task: t,
+          event: latestUndismissed,
+          message: t.sourceUpdateMsg || latestUndismissed?.message || '远端来源状态有新变化',
+          kind: latestUndismissed?.kind || 'updated',
+          createdAt: latestUndismissed?.createdAt || t.updatedAt,
+        });
+      }
+      for (const ev of evs) {
+        if (ev.dismissed) {
+          dismissed.push({ task: t, event: ev });
+        }
+      }
+    }
+    dismissed.sort((a, b) => new Date(b.event.createdAt || 0) - new Date(a.event.createdAt || 0));
+    const autoRuns = [...(C()?.ui?.automationRuns || [])]
+      .sort((a, b) => new Date(b.startedAt || b.createdAt || 0) - new Date(a.startedAt || a.createdAt || 0))
+      .slice(0, 18);
+
+    return { checkpoints, activeSources, dismissed, autoRuns };
+  }
+
+  function updateActivityBellBadge() {
+    const badge = $('#activityBellBadge');
+    const data = collectActivityData();
+    const count = data.checkpoints.length + data.activeSources.length;
+    if (badge) {
+      badge.textContent = count > 99 ? '99+' : String(count);
+      badge.style.display = count > 0 ? '' : 'none';
+      badge.classList.toggle('is-empty', count === 0);
+      badge.classList.toggle('has-badge', count > 0);
+    }
+    const pop = $('#activityPop');
+    if (pop && (S.actOpen || pop.classList.contains('open'))) {
+      renderActivityPopover();
+    }
+  }
+
+  function toggleActivityPopover(force) {
+    const pop = $('#activityPop');
+    if (!pop) return;
+    const next = typeof force === 'boolean' ? force : !pop.classList.contains('open');
+    S.actOpen = next;
+    pop.classList.toggle('open', next);
+    pop.setAttribute('aria-hidden', next ? 'false' : 'true');
+    pop.style.display = '';
+    const bell = $('#btnActivityBell');
+    if (bell) bell.setAttribute('aria-expanded', next ? 'true' : 'false');
+    if (next) {
+      if (bell) {
+        const rect = bell.getBoundingClientRect();
+        pop.style.top = `${Math.min(window.innerHeight - 120, Math.max(40, rect.bottom + 8))}px`;
+        pop.style.right = `${Math.max(12, window.innerWidth - rect.right)}px`;
+      }
+      renderActivityPopover();
+    }
+  }
+
+  function renderActivityPopover() {
+    const pop = $('#activityPop');
+    if (!pop) return;
+    const prevScroll = pop.querySelector('.sm-act-body')?.scrollTop || 0;
+    const data = collectActivityData();
+    const activeSrcIds = new Set(data.activeSources.map(it => it.task.id));
+    for (const id of [...S.actSelected]) {
+      if (!activeSrcIds.has(id)) S.actSelected.delete(id);
+    }
+    const selCount = S.actSelected.size;
+    const allSrcSelected = data.activeSources.length > 0 && selCount === data.activeSources.length;
+    const totalActive = data.checkpoints.length + data.activeSources.length;
+    const tabs = [
+      { id: 'all', label: '全部', cnt: totalActive + data.autoRuns.length },
+      { id: 'checkpoint', label: '待拍板', cnt: data.checkpoints.length },
+      { id: 'source', label: '来源动态', cnt: data.activeSources.length },
+      { id: 'dismissed', label: '已忽略', cnt: data.dismissed.length },
+      { id: 'automation', label: '自动化', cnt: data.autoRuns.length },
+    ];
+
+    const renderCpCard = t => `
+      <div class="sm-act-item">
+        <div class="sm-act-item-top">
+          <span class="sm-badge-pill warn"><i class="s-dot warn pulse"></i>待拍板</span>
+          <span class="sm-act-title" data-sm-jump-task="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</span>
+          <span class="sm-muted">${esc(fmtShortTime(t.needsMeSince || t.updatedAt))}</span>
+        </div>
+        <div class="sm-act-msg">${esc(t.activeCheckpoint?.title || t.activeCheckpoint?.prompt || '智能体正在等待你的决策')}</div>
+        <div class="sm-act-acts">
+          <button type="button" class="btn primary sm-mini-btn" data-sm-act-cp="${esc(t.id)}">前往拍板</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(t.id)}">查看任务</button>
+        </div>
+      </div>`;
+
+    const showSrcCheck = data.activeSources.length >= 2;
+    const renderSourceCard = it => `
+      <div class="sm-act-item${S.actSelected.has(it.task.id) ? ' is-selected' : ''}">
+        <div class="sm-act-item-top">
+          ${showSrcCheck ? `<input type="checkbox" class="sm-act-chk" data-sm-act-check="${esc(it.task.id)}" ${S.actSelected.has(it.task.id) ? 'checked' : ''} title="勾选以批量忽略" />` : ''}
+          <span class="sm-badge-pill accent">${esc(it.task.srcLbl || it.kind || '来源动态')}</span>
+          <span class="sm-act-title" data-sm-jump-task="${esc(it.task.id)}" title="${esc(it.task.title)}">${esc(it.task.title)}</span>
+          <span class="sm-muted">${esc(fmtShortTime(it.createdAt))}</span>
+        </div>
+        <div class="sm-act-msg">${esc(it.message)}</div>
+        <div class="sm-act-acts">
+          <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(it.task.id)}">定位任务</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-act-close="${esc(it.task.id)}">本地完结</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-act-dismiss="${esc(it.task.id)}">忽略</button>
+        </div>
+      </div>`;
+
+    const renderDismissedCard = it => `
+      <div class="sm-act-item">
+        <div class="sm-act-item-top">
+          <span class="sm-badge-pill">${esc(it.task.srcLbl || '已忽略')}</span>
+          <span class="sm-act-title" data-sm-jump-task="${esc(it.task.id)}" title="${esc(it.task.title)}">${esc(it.task.title)}</span>
+          <span class="sm-muted">${esc(fmtShortTime(it.event.createdAt))}</span>
+        </div>
+        <div class="sm-act-msg">${esc(it.event.message || '远端动态通知')}</div>
+        <div class="sm-act-acts">
+          <button type="button" class="btn primary sm-mini-btn" data-sm-act-restore="${esc(it.task.id)}" data-sm-event-id="${esc(it.event.id)}">恢复提醒</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-act-close="${esc(it.task.id)}">本地完结</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(it.task.id)}">查看</button>
+        </div>
+      </div>`;
+
+    const renderAutoCard = r => {
+      const ok = ['completed', 'succeeded', 'done', 'ok'].includes(r.status);
+      const bad = r.status === 'failed' || r.status === 'error';
+      const cls = ok ? 'ok' : (bad ? 'danger' : 'accent');
+      return `
+      <div class="sm-act-item">
+        <div class="sm-act-item-top">
+          <span class="sm-badge-pill ${cls}">${esc(r.status || '运行中')}</span>
+          <span class="sm-act-title" title="${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}">${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}</span>
+          <span class="sm-muted">${esc(fmtShortTime(r.finishedAt || r.startedAt || r.createdAt))}</span>
+        </div>
+        ${r.summary || r.error ? `<div class="sm-act-msg">${esc(r.error || r.summary)}</div>` : ''}
+        <div class="sm-act-acts">
+          <button type="button" class="btn sm-mini-btn" data-sm-act-auto="1">查看自动化</button>
+        </div>
+      </div>`;
+    };
+
+    const showBatchBar = (S.actTab === 'all' || S.actTab === 'source') && data.activeSources.length >= 2;
+    const batchBarHtml = showBatchBar ? `
+      <div class="sm-act-batch-bar">
+        <label class="sm-act-selall">
+          <input type="checkbox" data-sm-act-select-all="1" ${allSrcSelected ? 'checked' : ''} />
+          <span>${selCount > 0 ? `已选 ${selCount}/${data.activeSources.length} 条` : `全选来源动态 (${data.activeSources.length})`}</span>
+        </label>
+        <div style="display:flex;gap:5px;align-items:center">
+          ${selCount > 0 ? `<button type="button" class="btn primary sm-mini-btn" data-sm-act-dismiss-batch="selected">批量忽略所选 (${selCount})</button>` : ''}
+          <button type="button" class="btn sm-mini-btn" data-sm-act-dismiss-batch="all" title="一键忽略全部来源动态（可在「已忽略」随时恢复）">全部忽略 (${data.activeSources.length})</button>
+        </div>
+      </div>` : '';
+
+    let bodyHtml = '';
+    if (S.actTab === 'checkpoint') {
+      bodyHtml = data.checkpoints.length ? data.checkpoints.map(renderCpCard).join('') : '<div class="sm-empty">当前没有待拍板任务</div>';
+    } else if (S.actTab === 'source') {
+      bodyHtml = data.activeSources.length ? data.activeSources.map(renderSourceCard).join('') : '<div class="sm-empty">当前没有未处理的来源动态</div>';
+    } else if (S.actTab === 'dismissed') {
+      bodyHtml = data.dismissed.length ? data.dismissed.map(renderDismissedCard).join('') : '<div class="sm-empty">暂无已忽略的来源通知记录</div>';
+    } else if (S.actTab === 'automation') {
+      bodyHtml = data.autoRuns.length ? data.autoRuns.map(renderAutoCard).join('') : '<div class="sm-empty">近期暂无自动化运行记录</div>';
+    } else {
+      const parts = [];
+      if (data.checkpoints.length) parts.push(...data.checkpoints.map(renderCpCard));
+      if (data.activeSources.length) parts.push(...data.activeSources.map(renderSourceCard));
+      if (data.autoRuns.length) parts.push(...data.autoRuns.slice(0, 6).map(renderAutoCard));
+      bodyHtml = parts.length ? parts.join('') : '<div class="sm-empty">全局动态清空，节奏非常顺畅 ✨</div>';
+    }
+
+    pop.innerHTML = `
+      <div class="sm-act-hd">
+        <span class="sm-sec-title">🔔 全局动态中心</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn sm-mini-btn" data-sm-open-batch-close="1">批量验收</button>
+          <button type="button" class="icon-btn" data-sm-act-close-pop="1" title="关闭">✕</button>
+        </div>
+      </div>
+      <div class="sm-act-tabs">
+        ${tabs.map(tb => `<button type="button" class="chip-toggle${S.actTab === tb.id ? ' active' : ''}" data-sm-act-tab="${tb.id}">${esc(tb.label)}${tb.cnt ? ` (${tb.cnt})` : ''}</button>`).join('')}
+      </div>
+      ${batchBarHtml}
+      <div class="sm-act-body">${bodyHtml}</div>`;
+    const nextBody = pop.querySelector('.sm-act-body');
+    if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+  }
+
+  /* ========================================================================
+     #6 + #24 Enhanced Ctrl+K Command Palette + Full-Text Search
+     ======================================================================== */
+
+  function buildLocalCommands() {
+    const core = C();
+    const can = k => (core?.canFeature ? core.canFeature(k) : true);
+    const stCount = (core?.ui?.snap?.stations || []).length || 4;
+    return [
+      { kind: 'cmd', badge: '模式', lbl: '切换岗位模式 / 打开 3 步新手引导', kw: 'role profile mode onboarding 岗位 模式 引导 分享', run: () => openOnboardingWizard(true) },
+      { kind: 'cmd', badge: '视图', lbl: '打开泳道视图（看板总览）', kw: 'swimlane kanban 看板 泳道', run: () => core?.activatePanel('swimlane') },
+      { kind: 'cmd', badge: '动态', lbl: '打开全局动态中心', kw: 'activity bell 通知 动态 拍板 来源', run: () => toggleActivityPopover(true) },
+      { kind: 'cmd', badge: '捕获', lbl: '打开极速捕获（随手记 / 贴图入单）', kw: 'quick capture 捕获 新建 临时 截图', run: () => openQuickCapture() },
+      ...(can('gitWorkbench') ? [{ kind: 'cmd', badge: '清理', lbl: '工作区大扫除（清理过期 Worktree）', kw: 'worktree clean 清理 磁盘 大扫除', run: () => openWorktreeCleanModal() }] : []),
+      { kind: 'cmd', badge: '验收', lbl: '批量验收待确认任务', kw: 'batch close 批量 验收 完结', run: () => openBatchCloseModal() },
+      {
+        kind: 'cmd', badge: '质量', lbl: '打开质量雷达与避坑规范库', kw: 'radar quality 质量 雷达 返工 教训',
+        run: () => {
+          core?.activatePanel('dashboard');
+          setTimeout(() => $('#smQualityRadar')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
+        }
+      },
+      { kind: 'cmd', badge: '同步', lbl: '立即同步滴答清单与来源任务', kw: 'sync 同步 滴答 云效', run: () => $('#btnSyncNow')?.click() },
+      {
+        kind: 'cmd', badge: '探测', lbl: `重新探测 ${stCount} 个${core?.tLbl?.('stationNoun') || '智能体工位'}`, kw: 'probe 探测 工位',
+        run: () => runGuarded('refreshProbes', null, async () => {
+          toast('正在重新探测环境与来源...');
+          try { core.setSnapshot(await callBackend('refreshProbes')); toast('环境探测已刷新'); }
+          catch (err) { toast('环境探测失败：' + errMsg(err), 'warn'); }
+        })
+      },
+      { kind: 'cmd', badge: '视图', lbl: '切换：任务聚焦', kw: 'focus tasks 任务 聚焦', run: () => core?.activatePanel('tasks') },
+      { kind: 'cmd', badge: '视图', lbl: '切换：多屏盯盘', kw: 'matrix 盯盘 多屏', run: () => core?.activatePanel('matrix') },
+      { kind: 'cmd', badge: '视图', lbl: '切换：数据看板', kw: 'dashboard 看板 统计', run: () => core?.activatePanel('dashboard') },
+      { kind: 'cmd', badge: '自动', lbl: '切换：自动化工作流', kw: 'automations 定时 自动化', run: () => core?.activatePanel('automations') },
+      { kind: 'cmd', badge: '外观', lbl: '切换：深色 / 浅色模式', kw: 'theme dark light 主题 深色 浅色', run: () => $('#btnToggleMode')?.click() },
+    ];
+  }
+
+  function renderEnhancedCmdList() {
+    const listEl = $('#cmdList');
+    if (!listEl) return;
+    const q = S.cmdQuery.trim();
+    const ql = q.toLowerCase();
+    const items = [];
+
+    if (S.cmdTab === 'all' || S.cmdTab === 'cmd') {
+      const cmds = buildLocalCommands().filter(c => !ql || c.lbl.toLowerCase().includes(ql) || c.kw.toLowerCase().includes(ql));
+      cmds.forEach(c => items.push({
+        type: 'cmd',
+        badge: c.badge,
+        badgeCls: 'accent',
+        titleHtml: highlightEsc(c.lbl, q),
+        snippetHtml: '',
+        run: c.run,
+      }));
+    }
+
+    if (S.cmdTab === 'all' || S.cmdTab === 'task') {
+      const tasks = getTasks().filter(t => t.st !== 'archived').filter(t => {
+        if (!ql) return true;
+        const hay = `${t.title || ''} ${t.sourceProject || ''} ${t.srcLbl || ''} ${t.externalId || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
+        return hay.includes(ql);
+      }).slice(0, S.cmdTab === 'task' ? 40 : 12);
+      tasks.forEach(t => items.push({
+        type: 'task',
+        _tid: t.id,
+        badge: statusLabel(t.st),
+        badgeCls: t.st === 'needs_me' ? 'warn' : (t.st === 'done' ? 'ok' : ''),
+        titleHtml: highlightEsc(t.title, q),
+        snippetHtml: esc([t.srcLbl, t.sourceProject, t.externalId].filter(Boolean).join(' · ')),
+        run: () => jumpToTask(t.id),
+      }));
+    }
+
+    if ((S.cmdTab === 'all' || S.cmdTab === 'fulltext') && q.length >= 1) {
+      const existingTaskIds = new Set(S.cmdTab === 'all' ? items.filter(i => i.type === 'task').map(i => i._tid) : []);
+      (S.cmdHits || []).forEach(h => {
+        if (S.cmdTab === 'all' && h.matchField === '标题' && existingTaskIds.has(h.taskId)) return;
+        items.push({
+          type: 'fulltext',
+          badge: h.matchField || '全文',
+          badgeCls: 'warn',
+          titleHtml: `${highlightEsc(h.title, q)} <span class="sm-muted">· ${esc(h.srcLbl || statusLabel(h.st))}</span>`,
+          snippetHtml: h.snippet ? highlightEsc(h.snippet, q) : '',
+          run: () => jumpToTask(h.taskId),
+        });
+      });
+    }
+
+    S.cmdItems = items;
+    if (S.cmdActiveIdx >= items.length) S.cmdActiveIdx = Math.max(0, items.length - 1);
+
+    // Update tab bar active states & loading hint
+    const tabBar = $('#smCmdTabs');
+    if (tabBar) {
+      tabBar.querySelectorAll('[data-sm-cmd-tab]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.smCmdTab === S.cmdTab);
+      });
+      const hint = $('#smCmdHint');
+      if (hint) {
+        hint.textContent = S.cmdLoading
+          ? '全文穿透检索中…'
+          : (q ? `命中 ${items.length} 项（↑↓ 移动 · Enter 执行 · Esc 关闭）` : '支持命令、任务与全文穿透（评论 / 日志 / 改动文件）');
+      }
+    }
+
+    if (!items.length) {
+      listEl.innerHTML = `<div class="sm-empty">${S.cmdLoading ? '正在穿透检索历史记录、评论、改动文件与终端日志…' : (S.cmdTab === 'fulltext' && !q ? '输入关键词即可穿透搜索标题、描述、评论、来源通知、改动文件与终端日志' : '没有匹配的命令或任务')}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = items.map((it, idx) => `
+      <button type="button" class="sm-cmd-item${idx === S.cmdActiveIdx ? ' active' : ''}" data-sm-cmd-idx="${idx}">
+        <div class="sm-cmd-row-top">
+          <span class="sm-badge-pill ${it.badgeCls || ''}">${esc(it.badge)}</span>
+          <span class="sm-cmd-lbl">${it.titleHtml}</span>
+        </div>
+        ${it.snippetHtml ? `<div class="sm-cmd-snip">${it.snippetHtml}</div>` : ''}
+      </button>`).join('');
+    listEl.querySelector('.sm-cmd-item.active')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function scheduleGlobalSearch() {
+    clearTimeout(S.cmdTimer);
+    const q = S.cmdQuery.trim();
+    if (!q || (q.length < 2 && !/[\u4e00-\u9fa5]/.test(q))) {
+      S.cmdSeq++;
+      S.cmdHits = [];
+      S.cmdLoading = false;
+      renderEnhancedCmdList();
+      return;
+    }
+    const seq = ++S.cmdSeq;
+    S.cmdLoading = true;
+    renderEnhancedCmdList();
+    S.cmdTimer = setTimeout(async () => {
+      try {
+        const hits = await callBackend('globalSearch', { query: q, limit: 25 });
+        if (S.cmdSeq !== seq) return;
+        S.cmdHits = Array.isArray(hits) ? hits : [];
+      } catch {
+        if (S.cmdSeq !== seq) return;
+        S.cmdHits = [];
+      } finally {
+        if (S.cmdSeq === seq) {
+          S.cmdLoading = false;
+          renderEnhancedCmdList();
+        }
+      }
+    }, 180);
+  }
+
+  function openEnhancedCommandPalette() {
+    const modal = $('#cmdModal');
+    const inp = $('#cmdInput');
+    const listEl = $('#cmdList');
+    if (!modal || !inp || !listEl) return;
+
+    // Ensure tabs bar exists above #cmdList
+    const box = modal.querySelector('.modal-box') || listEl.parentElement;
+    if (box && !$('#smCmdTabs', box)) {
+      const bar = document.createElement('div');
+      bar.id = 'smCmdTabs';
+      bar.className = 'sm-cmd-tabs';
+      bar.innerHTML = `
+        <button type="button" class="chip-toggle active" data-sm-cmd-tab="all">全部</button>
+        <button type="button" class="chip-toggle" data-sm-cmd-tab="cmd">命令</button>
+        <button type="button" class="chip-toggle" data-sm-cmd-tab="task">任务</button>
+        <button type="button" class="chip-toggle" data-sm-cmd-tab="fulltext">全文穿透</button>
+        <span id="smCmdHint" class="sm-muted" style="margin-left:auto"></span>`;
+      box.insertBefore(bar, listEl);
+    }
+
+    S.cmdTab = 'all';
+    S.cmdQuery = '';
+    S.cmdHits = [];
+    S.cmdLoading = false;
+    S.cmdActiveIdx = 0;
+    listEl.dataset.smartEnhanced = '1';
+    listEl._acts = [];
+
+    inp.value = '';
+    inp.placeholder = '输入命令、任务标题，或任意报错/文件名/评论关键词进行全文穿透…';
+    inp.oninput = () => {
+      S.cmdQuery = inp.value;
+      S.cmdActiveIdx = 0;
+      renderEnhancedCmdList();
+      scheduleGlobalSearch();
+    };
+
+    openModal(modal);
+    renderEnhancedCmdList();
+    setTimeout(() => inp.focus(), 25);
+  }
+
+  /* ========================================================================
+     #18 Quick Capture Floating Overlay
+     ======================================================================== */
+
+  function renderQuickCaptureModal() {
+    const modal = $('#quickCaptureModal');
+    const box = ensureModalBox(modal, 'sm-qc-modal-box');
+    if (!box) return;
+    box.style.width = 'min(580px, 92vw)';
+    box.innerHTML = `
+      <div class="modal-hd">
+        <div style="display:flex;align-items:center;gap:8px">
+          <strong style="font-size:13.5px">⚡ 极速捕获</strong>
+          <span class="sm-muted">直接输入、粘贴报错日志或 Ctrl+V 贴截图</span>
+        </div>
+        <button type="button" class="icon-btn" data-sm-close-modal="quickCaptureModal" title="关闭 (Esc)">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+        <textarea id="smQcRaw" class="native-ta" style="min-height:110px" placeholder="粘贴一句临时需求、微信/钉钉聊天记录、报错堆栈，或直接 Ctrl+V 粘贴截图…"></textarea>
+        <div id="smQcImgSlot"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn sm-mini-btn" id="smQcAiBtn" data-sm-qc-parse="1">✦ AI 智能提炼</button>
+          <span id="smQcEngineLbl" class="sm-muted">支持 Ctrl+Enter 直接入待派发</span>
+        </div>
+        <div class="sm-card" style="gap:8px">
+          <div style="display:flex;flex-direction:column;gap:4px">
+            <label class="sm-muted">任务标题（留空则自动取首行）</label>
+            <input id="smQcTitle" class="native-input" placeholder="简明任务标题" />
+          </div>
+          <div style="display:grid;grid-template-columns:120px 1fr 1fr;gap:8px">
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label class="sm-muted">优先级</label>
+              <select id="smQcPriority" class="native-sel">
+                <option value="0">普通</option>
+                <option value="1">低优</option>
+                <option value="3" selected>中优</option>
+                <option value="5">高优</option>
+              </select>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label class="sm-muted">所属项目</label>
+              <input id="smQcProject" class="native-input" placeholder="如：移动端 / 后端服务" />
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label class="sm-muted">标签（逗号分隔）</label>
+              <input id="smQcTags" class="native-input" placeholder="bug, 紧急" />
+            </div>
+          </div>
+          ${C()?.canFeature?.('codeWorkspace') !== false ? `
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
+            <input type="checkbox" id="smQcIsCode" checked />
+            <span>标记为代码任务（派发时展示仓库与分支预检）</span>
+          </label>` : '<input type="checkbox" id="smQcIsCode" style="display:none" />'}
+        </div>
+      </div>
+      <div class="modal-ft">
+        <span class="sm-muted">Enter / Ctrl+Enter 极速入待派发</span>
+        <div style="display:flex;gap:7px">
+          <button type="button" class="btn" data-sm-close-modal="quickCaptureModal">取消</button>
+          <button type="button" class="btn primary" id="smQcSubmitBtn" data-sm-qc-submit="1">立即入待派发</button>
+        </div>
+      </div>`;
+    renderQuickCaptureImageSlot();
+  }
+
+  function renderQuickCaptureImageSlot() {
+    const slot = $('#smQcImgSlot');
+    if (!slot) return;
+    if (!S.qcImage) {
+      slot.innerHTML = '';
+      return;
+    }
+    slot.innerHTML = `
+      <div class="sm-qc-img-preview">
+        <img src="${esc(S.qcImage.dataUrl)}" alt="已粘贴截图" />
+        <div style="flex:1;min-width:0">
+          <div style="font-size:12px;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(S.qcImage.name)}</div>
+          <div class="sm-muted">${esc(S.qcImage.mimeType)} · 入单后自动挂为只读附件</div>
+        </div>
+        <button type="button" class="btn sm-mini-btn" data-sm-qc-clear-img="1">移除截图</button>
+      </div>`;
+  }
+
+  function openQuickCapture() {
+    S.qcImage = null;
+    S.qcParsing = false;
+    S.qcSeq++;
+    renderQuickCaptureModal();
+    openModal($('#quickCaptureModal'));
+    setTimeout(() => $('#smQcRaw')?.focus(), 30);
+  }
+
+  async function runQuickCaptureParse(btn) {
+    const rawText = ($('#smQcRaw')?.value || '').trim();
+    if (!rawText && !S.qcImage) {
+      toast('请先输入内容或粘贴截图', 'warn');
+      return;
+    }
+    const seq = ++S.qcSeq;
+    S.qcParsing = true;
+    if (btn) { btn.disabled = true; btn.textContent = 'AI 提炼中…'; }
+    try {
+      const draft = await callBackend('parseQuickCapture', { rawText, hasImage: Boolean(S.qcImage) });
+      if (S.qcSeq !== seq) return;
+      if (draft?.title && $('#smQcTitle')) $('#smQcTitle').value = draft.title;
+      if (draft?.description && $('#smQcRaw') && !rawText) $('#smQcRaw').value = draft.description;
+      if (draft?.description && $('#smQcRaw')) $('#smQcRaw').dataset.aiDesc = draft.description;
+      if (draft?.priority !== undefined && $('#smQcPriority')) $('#smQcPriority').value = String(draft.priority);
+      if (draft?.project && $('#smQcProject')) $('#smQcProject').value = draft.project;
+      if (Array.isArray(draft?.tags) && $('#smQcTags')) $('#smQcTags').value = draft.tags.join(', ');
+      if ($('#smQcEngineLbl')) $('#smQcEngineLbl').textContent = `已完成提炼（${draft?.engine || '规则/AI'}）`;
+      toast('已完成结构化提炼，可直接确认入单');
+    } catch (err) {
+      if (S.qcSeq === seq) toast('AI 提炼失败：' + errMsg(err), 'warn');
+    } finally {
+      if (S.qcSeq === seq) S.qcParsing = false;
+      if (btn?.isConnected) { btn.disabled = false; btn.textContent = '✦ AI 智能提炼'; }
+    }
+  }
+
+  async function submitQuickCapture(btn) {
+    const raw = ($('#smQcRaw')?.value || '').trim();
+    const aiDesc = ($('#smQcRaw')?.dataset?.aiDesc || '').trim();
+    const titleInput = ($('#smQcTitle')?.value || '').trim();
+    const firstLine = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+    const title = titleInput || firstLine.slice(0, 64) || (S.qcImage ? `截图待办 (${S.qcImage.name})` : '');
+    if (!title) {
+      toast('请先输入待办内容或标题', 'warn');
+      $('#smQcRaw')?.focus();
+      return;
+    }
+    const project = ($('#smQcProject')?.value || '').trim();
+    const tags = ($('#smQcTags')?.value || '').split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+    if (project && !tags.includes(project)) tags.unshift(project);
+    const priority = Number($('#smQcPriority')?.value || 0);
+    const isCodeTask = Boolean($('#smQcIsCode')?.checked);
+    const description = raw || aiDesc || title;
+    const prevIds = new Set(getTasks().map(t => t.id));
+    const imgToAttach = S.qcImage;
+
+    const core = C();
+    const run = async () => {
+      try {
+        const snap = await callBackend('createLocalTask', {
+          title,
+          description,
+          due: '',
+          priority,
+          isCodeTask,
+          targetSource: 'local',
+          projectId: '',
+          tags,
+        });
+        if (snap) core?.setSnapshot(snap);
+        const allTasks = snap?.tasks || getTasks();
+        const created = allTasks.find(t => !prevIds.has(t.id))
+          || allTasks.filter(t => t.source === 'local' && t.title === title).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))[0];
+
+        if (created && imgToAttach) {
+          try {
+            const attRes = await callBackend('attachBytes', {
+              taskId: created.id,
+              name: imgToAttach.name,
+              mimeType: imgToAttach.mimeType,
+              dataBase64: imgToAttach.dataBase64,
+              deliverNow: false,
+            });
+            if (attRes?.snapshot) core?.setSnapshot(attRes.snapshot);
+          } catch (attErr) {
+            toast('任务已创建，但截图挂载失败：' + errMsg(attErr), 'warn');
+          }
+        }
+        S.qcImage = null;
+        closeModal($('#quickCaptureModal'));
+        if (created && core) {
+          core.ui.selectedId = created.id;
+          core.renderAll();
+        }
+        toast(`已极速入待派发：${title}`);
+      } catch (err) {
+        toast('创建失败：' + errMsg(err), 'warn');
+      }
+    };
+
+    if (core?.runGuardedAction) {
+      await core.runGuardedAction('sm:quickCapture', btn, run, '创建中…');
+    } else {
+      await run();
+    }
+  }
+
+  /* ========================================================================
+     #26 Swimlane Kanban Board
+     ======================================================================== */
+
+  function swimlaneColForTask(t) {
+    if (!t || t.st === 'archived') return '';
+    if (t.st === 'inbox' || t.st === 'failed' || t.st === 'cancelled') return 'inbox';
+    if (t.st === 'queued' || t.st === 'running') return 'active';
+    if (t.st === 'needs_me' || t.st === 'paused') return 'gate';
+    if (t.st === 'review') return 'review';
+    if (t.st === 'done') return 'done';
+    return '';
+  }
+
+  function renderSwimlaneBoardInner() {
+    const tasks = getTasks().filter(t => t.st !== 'archived');
+    const q = S.swimSearch.trim().toLowerCase();
+    const src = S.swimSource;
+    const byId = new Map(tasks.map(t => [t.id, t]));
+
+    const filtered = tasks.filter(t => {
+      if (src !== 'all') {
+        if (src === 'dingtalk' && t.source !== 'dingtalk_dida') return false;
+        if (src !== 'dingtalk' && t.source !== src) return false;
+      }
+      if (q) {
+        const hay = `${t.title || ''} ${t.sourceProject || ''} ${t.srcLbl || ''} ${t.repo || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const cols = [
+      { id: 'inbox', title: '待派发', dot: 'muted' },
+      { id: 'active', title: '排队 / 执行中', dot: 'run pulse' },
+      { id: 'gate', title: '待拍板', dot: 'warn pulse' },
+      { id: 'review', title: '待验收', dot: 'accent' },
+      { id: 'done', title: '已闭环', dot: 'ok' },
+    ];
+
+    const grouped = { inbox: [], active: [], gate: [], review: [], done: [] };
+    for (const t of filtered) {
+      const c = swimlaneColForTask(t);
+      if (c && grouped[c]) grouped[c].push(t);
+    }
+    grouped.done.sort((a, b) => new Date(b.completedAt || b.updatedAt || 0) - new Date(a.completedAt || a.updatedAt || 0));
+
+    return cols.map(col => {
+      const list = col.id === 'done' ? grouped[col.id].slice(0, 30) : grouped[col.id];
+      const total = grouped[col.id].length;
+      const cardsHtml = list.length ? list.map(t => {
+        const dep = t.dependsOnTaskId ? byId.get(t.dependsOnTaskId) : null;
+        const fileCnt = (t.files || []).length;
+        return `
+          <div class="sm-swim-card" draggable="true" data-sm-swim-card="${esc(t.id)}" data-sm-swim-col="${col.id}">
+            <div style="display:flex;align-items:flex-start;gap:6px">
+              <i class="s-dot ${statusDotClass(t.st)}" style="margin-top:5px;flex-shrink:0"></i>
+              <div class="sm-swim-card-title" title="${esc(t.title)}">${esc(t.title)}</div>
+            </div>
+            <div class="sm-swim-card-meta">
+              <span class="sm-badge-pill">${esc(t.sourceProject || t.srcLbl || '本地')}</span>
+              ${t.sec > 0 ? `<span>⏱ ${esc(fmtDur(t.sec))}</span>` : ''}
+              ${fileCnt > 0 ? `<span>✎ ${fileCnt} 文件</span>` : ''}
+              ${t.dependsOnTaskId ? `<span class="sm-badge-pill accent" title="依赖：${esc(dep?.title || t.dependsOnTaskId)}">🔗 依赖前置</span>` : ''}
+              ${t.reworkCount > 0 ? `<span class="sm-badge-pill warn">↺ 返工 ${t.reworkCount}</span>` : ''}
+              ${t.sourceChanged ? `<span class="sm-badge-pill warn">● 来源更新</span>` : ''}
+              ${t.crossReviewStatus === 'issues' ? `<span class="sm-badge-pill danger">复审待修</span>` : ''}
+              ${t.crossReviewStatus === 'passed' ? `<span class="sm-badge-pill ok">复审 ✓</span>` : ''}
+            </div>
+          </div>`;
+      }).join('') : `<div class="sm-empty">拖拽任务至此列</div>`;
+
+      return `
+        <div class="sm-swim-col" data-sm-swim-drop="${col.id}">
+          <div class="sm-swim-col-hd">
+            <span style="display:inline-flex;align-items:center;gap:6px"><i class="s-dot ${col.dot}"></i>${esc(col.title)}</span>
+            <span class="sm-badge-pill">${total}</span>
+          </div>
+          <div class="sm-swim-col-body">${cardsHtml}</div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderSwimlanePanel(stage) {
+    const target = stage || $('#mainStage');
+    if (!target) return;
+    window.StarHelmPTY?.unmountAll?.();
+    const reviewCnt = getTasks().filter(t => t.st === 'review').length;
+    const existingBoard = $('#smSwimBoard', target);
+    if (existingBoard && target.querySelector('#smSwimWrap')) {
+      existingBoard.innerHTML = renderSwimlaneBoardInner();
+      const batchBtn = $('#smSwimBatchBtn', target);
+      if (batchBtn) batchBtn.textContent = `✓ 批量验收${reviewCnt ? ` (${reviewCnt})` : ''}`;
+      return;
+    }
+
+    const sources = [
+      { id: 'all', lbl: '全部来源' },
+      { id: 'yunxiao', lbl: '云效' },
+      { id: 'dida365', lbl: '滴答' },
+      { id: 'dingtalk', lbl: '钉钉' },
+      { id: 'local', lbl: '本地' },
+    ];
+
+    target.innerHTML = `
+      <div class="sm-swim-wrap" id="smSwimWrap">
+        <div class="sm-swim-bar">
+          <div class="sm-swim-filters">
+            <input id="smSwimSearch" class="native-input" style="width:210px;height:28px" value="${esc(S.swimSearch)}" placeholder="筛选任务标题、项目、标签…" data-sm-swim-search="1" />
+            ${sources.map(s => `<button type="button" class="chip-toggle${S.swimSource === s.id ? ' active' : ''}" data-sm-swim-src="${s.id}">${s.lbl}</button>`).join('')}
+          </div>
+          <div class="sm-swim-filters">
+            <button type="button" class="btn sm-mini-btn" data-sm-open-qc="1">⚡ 极速捕获</button>
+            <button type="button" class="btn sm-mini-btn" id="smSwimBatchBtn" data-sm-open-batch-close="1">✓ 批量验收${reviewCnt ? ` (${reviewCnt})` : ''}</button>
+            <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">🧹 工作区大扫除</button>
+          </div>
+        </div>
+        <div class="sm-swim-board" id="smSwimBoard">${renderSwimlaneBoardInner()}</div>
+      </div>`;
+  }
+
+  async function handleSwimlaneDrop(taskId, targetCol) {
+    const core = C();
+    const t = getTaskById(taskId);
+    if (!t || !core) return;
+    const fromCol = swimlaneColForTask(t);
+    if (fromCol === targetCol) return;
+
+    if (targetCol === 'active') {
+      if (fromCol === 'inbox') {
+        core.openDispatchModal([t.id]);
+      } else {
+        toast('该任务当前无法直接拖入执行中，请先回到待派发或继续当前会话', 'warn');
+      }
+      return;
+    }
+    if (targetCol === 'done') {
+      core.openCloseTaskModal(t, { mode: fromCol === 'review' ? 'accept' : 'close' });
+      return;
+    }
+    if (targetCol === 'inbox') {
+      await core.runGuardedAction('sm:swimReset:' + t.id, null, async () => {
+        try {
+          const action = t.st === 'archived' ? 'unarchiveTask' : 'resetTaskToInbox';
+          const payload = action === 'unarchiveTask' ? { taskId: t.id, targetStatus: 'inbox' } : { taskId: t.id };
+          const snap = await callBackend(action, payload);
+          if (snap) core.setSnapshot(snap);
+          toast(`已将「${t.title}」移回待派发`);
+        } catch (err) {
+          toast('移回待派发失败：' + errMsg(err), 'warn');
+        }
+      });
+      return;
+    }
+    if (targetCol === 'gate') {
+      toast('「待拍板」由智能体运行时触发，无需手动拖入', 'warn');
+      return;
+    }
+    if (targetCol === 'review') {
+      toast('请先派发智能体执行完成后进入「待验收」', 'warn');
+    }
+  }
+
+  /* ========================================================================
+     #1/#13/#15/#22 Inbox Smart Strip
+     ======================================================================== */
+
+  function renderInboxSmartStrip(t) {
+    if (!t) return '';
+    const depTask = t.dependsOnTaskId ? getTaskById(t.dependsOnTaskId) : null;
+    const pf = S.inboxPfByTask[t.id] || null;
+    const pfLoading = Boolean(S.inboxPfLoading[t.id]);
+    const showDepPicker = S.depPickerTaskId === t.id;
+    const candidates = getTasks().filter(x => x.id !== t.id && x.st !== 'archived' && x.st !== 'done');
+
+    let depPickerHtml = '';
+    if (showDepPicker) {
+      depPickerHtml = `
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:4px;border-top:1px dashed var(--line)">
+          <select id="smInboxDepSel" class="native-sel" style="height:26px;font-size:11.5px;max-width:260px">
+            <option value="">无前置依赖</option>
+            ${candidates.map(c => `<option value="${esc(c.id)}"${c.id === t.dependsOnTaskId ? ' selected' : ''}>[${esc(statusLabel(c.st))}] ${esc(c.title.slice(0, 38))}</option>`).join('')}
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-2);cursor:pointer">
+            <input type="checkbox" id="smInboxDepAuto"${t.autoDispatchOnDep !== false ? ' checked' : ''} />
+            <span>前置完结后自动派发</span>
+          </label>
+          <button type="button" class="btn primary sm-mini-btn" data-sm-save-dep="${esc(t.id)}">保存依赖</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="">取消</button>
+        </div>`;
+    }
+
+    let pfHtml = '';
+    if (pf) {
+      const cls = pf.clarityLevel === 'good' ? 'ok' : (pf.clarityLevel === 'warn' ? 'warn' : 'danger');
+      pfHtml = `
+        <div style="display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px dashed var(--line)">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="sm-badge-pill ${cls}">需求清晰度 ${Number(pf.clarityScore || 0)}/100</span>
+            ${pf.suggestedRepo ? `<span class="sm-muted">推荐仓库：${esc(pf.suggestedRepo)}</span>` : ''}
+            ${pf.followUpDraft ? `<button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(t.id)}" data-sm-followup-src="inbox">💬 生成钉钉追问</button>` : ''}
+            <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-inbox-pf-close="${esc(t.id)}">收起</button>
+          </div>
+          ${(pf.issues || []).length ? `<ul style="margin:0;padding-left:16px;font-size:11.5px;color:var(--text-2);line-height:1.5">${pf.issues.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '<div class="sm-muted">需求描述关键信息完整，可直接派发。</div>'}
+        </div>`;
+    }
+
+    return `
+      <div class="sm-inbox-strip" data-sm-inbox-strip="${esc(t.id)}">
+        <div class="sm-inbox-strip-row">
+          <span class="sm-muted" style="font-weight:600">智能预检</span>
+          <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}">✦ AI 智能拆单</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : '🔍 需求体检'}</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}">🔗 设置前置依赖</button>
+          ${t.dependsOnTaskId ? `
+            <span class="sm-badge-pill accent" title="${esc(depTask?.title || t.dependsOnTaskId)}">
+              前置：${esc((depTask?.title || t.dependsOnTaskId).slice(0, 22))}${t.autoDispatchOnDep ? ' · 自动接力' : ''}
+              <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px" data-sm-clear-dep="${esc(t.id)}" title="清除依赖">✕</button>
+            </span>` : ''}
+        </div>
+        ${depPickerHtml}
+        ${pfHtml}
+      </div>`;
+  }
+
+  /* ========================================================================
+     #1/#3/#13/#15/#20/#22 Dispatch Preflight Smart Slot
+     ======================================================================== */
+
+  function renderPreflightSlotHTML(taskId, report, loading) {
+    const t = getTaskById(taskId);
+    const otherTasks = getTasks().filter(x => x.id !== taskId && x.st !== 'archived' && x.st !== 'done');
+    const st = S.pfState;
+
+    let reportHtml = '';
+    if (loading && !report) {
+      reportHtml = `<div class="sm-muted">正在执行派发前体检（需求清晰度、冲突雷达、历史经验与避坑规范）…</div>`;
+    } else if (report) {
+      const score = Number(report.clarityScore || 0);
+      const lvl = report.clarityLevel || (score >= 75 ? 'good' : score >= 45 ? 'warn' : 'sparse');
+      const badgeCls = lvl === 'good' ? 'ok' : (lvl === 'warn' ? 'warn' : 'danger');
+      const curRepo = normalizePreflightRepo($('#pfRepo')?.value || '');
+      const showRepoSuggest = report.suggestedRepo && report.suggestedRepo !== curRepo;
+
+      const issuesHtml = (report.issues || []).length
+        ? `<div style="display:flex;flex-direction:column;gap:4px">
+            <ul style="margin:0;padding-left:16px;font-size:11.5px;color:var(--text-2);line-height:1.48">
+              ${report.issues.map(i => `<li>${esc(i)}</li>`).join('')}
+            </ul>
+            ${report.followUpDraft ? `<div><button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(taskId)}" data-sm-followup-src="pf">💬 生成钉钉追问</button></div>` : ''}
+          </div>`
+        : '';
+
+      const conflictsHtml = (report.conflicts || []).length
+        ? `<div style="display:flex;flex-direction:column;gap:6px">
+            <div class="sm-sec-title" style="color:var(--danger)">⚠ 工作区冲突雷达（${report.conflicts.length}）</div>
+            ${report.conflicts.map(c => `
+              <div class="sm-conflict-card ${c.severity === 'medium' ? 'medium' : 'high'}">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+                  <strong style="font-size:11.5px;color:var(--text-1)">与「${esc(c.otherTaskTitle || c.otherTaskId)}」存在冲突</strong>
+                  <span class="sm-badge-pill ${c.severity === 'medium' ? 'warn' : 'danger'}">${c.severity === 'medium' ? '中风险' : '高风险'}</span>
+                </div>
+                <div class="sm-muted" style="color:var(--text-2)">${esc(c.message)}</div>
+                ${(c.overlapFiles || []).length ? `<div class="sm-muted">重叠文件：${esc(c.overlapFiles.slice(0, 4).join(', '))}</div>` : ''}
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn sm-mini-btn${st.useWorktree ? ' primary' : ''}" data-sm-pf-action-wt="1">切独立 Worktree</button>
+                  <button type="button" class="btn sm-mini-btn${st.dependsOnTaskId === c.otherTaskId ? ' primary' : ''}" data-sm-pf-action-dep="${esc(c.otherTaskId)}">设为后置依赖</button>
+                </div>
+              </div>`).join('')}
+          </div>`
+        : '';
+
+      const lessonsHtml = (report.lessons || []).length
+        ? `<div style="display:flex;flex-direction:column;gap:4px">
+            <div class="sm-sec-title">🛡 自动注入质量避坑规范（${report.lessons.length}）</div>
+            ${report.lessons.slice(0, 4).map(l => `<div class="sm-muted" style="color:var(--text-2)">• <strong>${esc(l.title)}</strong>：${esc(l.rule)}</div>`).join('')}
+          </div>`
+        : '';
+
+      const simHtml = (report.similarTasks || []).length
+        ? `<div style="display:flex;flex-direction:column;gap:5px">
+            <div class="sm-sec-title">📚 相似历史交付参考（勾选注入上下文）</div>
+            ${report.similarTasks.slice(0, 4).map(m => {
+              const checked = st.referenceTaskIds.includes(m.taskId);
+              const pct = m.score <= 1 ? Math.round(m.score * 100) : Math.round(m.score);
+              return `
+                <label style="display:flex;align-items:flex-start;gap:7px;font-size:11.5px;color:var(--text-2);cursor:pointer;padding:4px 6px;border-radius:6px;background:var(--surf-card);border:1px solid var(--line)">
+                  <input type="checkbox" data-sm-pf-ref="${esc(m.taskId)}"${checked ? ' checked' : ''} style="margin-top:2px" />
+                  <span style="flex:1;min-width:0">
+                    <strong style="color:var(--text-1)">${esc(m.title)}</strong>
+                    <span class="sm-badge-pill" style="margin-left:5px">匹配 ${pct}%</span>
+                    ${m.summary ? `<div class="sm-muted" style="margin-top:2px">${esc(m.summary.slice(0, 90))}</div>` : ''}
+                  </span>
+                </label>`;
+            }).join('')}
+          </div>`
+        : '';
+
+      reportHtml = `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="sm-badge-pill ${badgeCls}">需求清晰度 ${score}/100</span>
+          <div class="sm-clarity-track"><div class="sm-clarity-fill ${lvl}" style="width:${Math.max(4, Math.min(100, score))}%"></div></div>
+          ${showRepoSuggest ? `<button type="button" class="btn sm-mini-btn" data-sm-pf-apply-repo="${esc(report.suggestedRepo)}">采用推荐仓库</button>` : ''}
+          <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(taskId)}">✦ AI 拆解子任务</button>
+        </div>
+        ${issuesHtml}
+        ${conflictsHtml}
+        ${lessonsHtml}
+        ${simHtml}`;
+    } else {
+      reportHtml = `<div class="sm-muted">暂无预检数据 ${t ? `<button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(taskId)}">✦ AI 拆解子任务</button>` : ''}</div>`;
+    }
+
+    return `
+      <div class="sm-pf-box" data-sm-pf-task="${esc(taskId)}">
+        <div class="sm-sec-hd">
+          <span class="sm-sec-title">🔍 智能派发体检</span>
+          <span class="sm-muted">${report?.engine ? esc(report.engine) : ''}</span>
+        </div>
+        ${reportHtml}
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--line)">
+          <div style="display:inline-flex;align-items:center;gap:5px">
+            <span class="sm-muted">前置依赖</span>
+            <select id="smPfDepSel" class="native-sel" style="height:26px;font-size:11.5px;max-width:210px">
+              <option value="">无前置依赖</option>
+              ${otherTasks.map(o => `<option value="${esc(o.id)}"${st.dependsOnTaskId === o.id ? ' selected' : ''}>[${esc(statusLabel(o.st))}] ${esc(o.title.slice(0, 28))}</option>`).join('')}
+            </select>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:pointer">
+            <input type="checkbox" id="smPfDepAuto"${st.autoDispatchOnDep ? ' checked' : ''} />
+            <span>前置完结后自动派发</span>
+          </label>
+          ${(C()?.canFeature ? C().canFeature('gitWorkbench') : true) ? `
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:pointer">
+            <input type="checkbox" id="smPfUseWorktree"${st.useWorktree ? ' checked' : ''} />
+            <span>切独立 Worktree</span>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:pointer">
+            <input type="checkbox" id="smPfAutoCrossReview"${st.autoCrossReview ? ' checked' : ''} />
+            <span>交付前自动双视角复审</span>
+          </label>` : ''}
+        </div>
+      </div>`;
+  }
+
+  function normalizePreflightRepo(repoPath) {
+    return repoPath === '__noncode__' ? '' : String(repoPath || '').trim();
+  }
+
+  function renderPreflightSmartSlot(taskIds) {
+    const slot = $('#pfSmartSlot');
+    if (!slot) return;
+    const primaryId = Array.isArray(taskIds) && taskIds.length ? taskIds[0] : (C()?.ui?.pfOrder?.[0] || '');
+    if (!primaryId) {
+      slot.innerHTML = '';
+      return;
+    }
+    const t = getTaskById(primaryId);
+    if (S.pfTaskId !== primaryId) {
+      S.pfTaskId = primaryId;
+      S.pfRepoPath = '';
+      S.pfLoading = false;
+      S.pfState = {
+        dependsOnTaskId: t?.dependsOnTaskId || '',
+        autoDispatchOnDep: t ? t.autoDispatchOnDep !== false : true,
+        autoCrossReview: Boolean(t?.autoCrossReview ?? C()?.ui?.snap?.settings?.autoCrossReviewDefault),
+        referenceTaskIds: [],
+        useWorktree: false,
+      };
+    }
+    const rawRepo = $('#pfRepo')?.value ?? t?.repoPath ?? '';
+    const rp = normalizePreflightRepo(rawRepo);
+    const cached = S.pfCache[`${primaryId}|${rp}`] || null;
+    slot.innerHTML = renderPreflightSlotHTML(primaryId, cached, !cached);
+    loadPreflightReport(primaryId, rp, false);
+  }
+
+  async function loadPreflightReport(taskId, repoPath, force = false) {
+    const slot = $('#pfSmartSlot');
+    if (!taskId) return null;
+    const rawRepo = repoPath !== undefined ? repoPath : ($('#pfRepo')?.value || '');
+    const rp = normalizePreflightRepo(rawRepo);
+    const key = `${taskId}|${rp}`;
+    if (!force && S.pfTaskId === taskId && S.pfRepoPath === rp && (S.pfLoading || S.pfCache[key])) {
+      return S.pfCache[key] || null;
+    }
+    if (!force && S.pfCache[key]) {
+      S.pfTaskId = taskId;
+      S.pfRepoPath = rp;
+      S.pfLoading = false;
+      if (slot && $('#dispatchModal')?.classList.contains('open')) {
+        slot.innerHTML = renderPreflightSlotHTML(taskId, S.pfCache[key], false);
+      }
+      return S.pfCache[key];
+    }
+    const seq = ++S.pfSeq;
+    S.pfTaskId = taskId;
+    S.pfRepoPath = rp;
+    S.pfLoading = true;
+    try {
+      const report = await callBackend('analyzeTaskPreflight', { taskId, repoPath: rp });
+      if (S.pfSeq !== seq) return null;
+      S.pfCache[key] = report;
+      S.pfLoading = false;
+      if (slot && $('#dispatchModal')?.classList.contains('open') && S.pfTaskId === taskId) {
+        slot.innerHTML = renderPreflightSlotHTML(taskId, report, false);
+      }
+      return report;
+    } catch (err) {
+      if (S.pfSeq === seq) {
+        S.pfLoading = false;
+        if (slot && $('#dispatchModal')?.classList.contains('open') && S.pfTaskId === taskId) {
+          slot.innerHTML = renderPreflightSlotHTML(taskId, null, false);
+        }
+      }
+      return null;
+    }
+  }
+
+  function collectPreflightExtras() {
+    const depSel = $('#smPfDepSel');
+    const depAuto = $('#smPfDepAuto');
+    const crossCb = $('#smPfAutoCrossReview');
+    const wtCb = $('#smPfUseWorktree');
+    if (depSel) S.pfState.dependsOnTaskId = depSel.value || '';
+    if (depAuto) S.pfState.autoDispatchOnDep = Boolean(depAuto.checked);
+    if (crossCb) S.pfState.autoCrossReview = Boolean(crossCb.checked);
+    if (wtCb) S.pfState.useWorktree = Boolean(wtCb.checked);
+    const refCbs = $$('[data-sm-pf-ref]');
+    if (refCbs.length) {
+      S.pfState.referenceTaskIds = refCbs.filter(cb => cb.checked).map(cb => cb.dataset.smPfRef);
+    }
+    return {
+      dependsOnTaskId: S.pfState.dependsOnTaskId || '',
+      autoDispatchOnDep: Boolean(S.pfState.autoDispatchOnDep),
+      autoCrossReview: Boolean(S.pfState.autoCrossReview),
+      referenceTaskIds: [...(S.pfState.referenceTaskIds || [])],
+      useWorktree: Boolean(S.pfState.useWorktree),
+    };
+  }
+
+  /* ========================================================================
+     #22 AI Task Split Modal
+     ======================================================================== */
+
+  function renderTaskSplitModal() {
+    const modal = $('#taskSplitModal');
+    const box = ensureModalBox(modal, 'sm-split-modal-box');
+    if (!box) return;
+    box.style.width = 'min(740px, 92vw)';
+    box.style.maxHeight = '86vh';
+    const t = getTaskById(S.splitTaskId);
+
+    let bodyHtml = '';
+    if (S.splitLoading) {
+      bodyHtml = `<div class="sm-empty">✦ 正在分析任务边界并拆解可执行子任务，请稍候…</div>`;
+    } else if (!S.splitItems.length) {
+      bodyHtml = `<div class="sm-empty">暂无拆解项，可点击下方「新增子任务」手动添加或重新生成。</div>`;
+    } else {
+      bodyHtml = `
+        ${S.splitProposal?.rationale ? `<div class="sm-card" style="background:var(--accent-soft);border-color:var(--accent-border)"><div style="font-size:12px;color:var(--text-1)"><strong>拆解思路：</strong>${esc(S.splitProposal.rationale)} <span class="sm-muted">(${esc(S.splitProposal.engine || 'AI')})</span></div></div>` : ''}
+        <div style="display:flex;flex-direction:column;gap:8px">
+          ${S.splitItems.map((it, idx) => `
+            <div class="sm-split-item" data-sm-split-row="${idx}">
+              <div style="display:flex;align-items:center;gap:7px">
+                <span class="sm-badge-pill accent">#${idx + 1}</span>
+                <input class="native-input" style="flex:1;height:28px" data-sm-split-field="title" data-sm-split-idx="${idx}" value="${esc(it.title || '')}" placeholder="子任务标题" />
+                <select class="native-sel" style="height:28px;width:155px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
+                  <option value="-1"${Number(it.dependsOnIndex) < 0 ? ' selected' : ''}>无前置依赖</option>
+                  ${S.splitItems.map((_, j) => j === idx ? '' : `<option value="${j}"${Number(it.dependsOnIndex) === j ? ' selected' : ''}>依赖子任务 #${j + 1}</option>`).join('')}
+                </select>
+                <button type="button" class="icon-btn" data-sm-split-del="${idx}" title="删除该子任务">✕</button>
+              </div>
+              <textarea class="native-ta" style="min-height:54px;font-size:12px" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="子任务具体范围与执行说明">${esc(it.description || '')}</textarea>
+              <input class="native-input" style="height:26px;font-size:11.5px" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" value="${esc(it.acceptance || '')}" placeholder="验收标准（可选）" />
+            </div>`).join('')}
+        </div>`;
+    }
+
+    box.innerHTML = `
+      <div class="modal-hd">
+        <div style="min-width:0;flex:1">
+          <strong style="font-size:13.5px">✦ AI 智能拆单</strong>
+          <div class="sm-muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">原任务：${esc(t?.title || S.splitTaskId)}</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>重新 AI 拆解</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule"${S.splitLoading ? ' disabled' : ''}>规则快速拆解</button>
+          <button type="button" class="icon-btn" data-sm-close-modal="taskSplitModal">✕</button>
+        </div>
+      </div>
+      <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
+      <div class="modal-ft">
+        <button type="button" class="btn sm-mini-btn" data-sm-split-add="1"${S.splitLoading ? ' disabled' : ''}>+ 新增子任务</button>
+        <div style="display:flex;gap:7px">
+          <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
+          <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${S.splitLoading || !S.splitItems.length ? ' disabled' : ''}>确认拆分为子任务 (${S.splitItems.length})</button>
+        </div>
+      </div>`;
+  }
+
+  async function fetchSplitProposal(taskId, useAi) {
+    const seq = ++S.splitSeq;
+    S.splitLoading = true;
+    renderTaskSplitModal();
+    try {
+      const prop = await callBackend('splitTaskProposal', { taskId, useAi });
+      if (S.splitSeq !== seq) return;
+      S.splitProposal = prop;
+      S.splitItems = (prop?.items || []).map(it => ({
+        title: it.title || '',
+        description: it.description || '',
+        acceptance: it.acceptance || '',
+        dependsOnIndex: typeof it.dependsOnIndex === 'number' ? it.dependsOnIndex : -1,
+      }));
+    } catch (err) {
+      if (S.splitSeq === seq) toast('拆解方案生成失败：' + errMsg(err), 'warn');
+    } finally {
+      if (S.splitSeq === seq) {
+        S.splitLoading = false;
+        renderTaskSplitModal();
+      }
+    }
+  }
+
+  function openTaskSplitModal(taskId) {
+    if (!taskId) return;
+    S.splitTaskId = taskId;
+    S.splitProposal = null;
+    S.splitItems = [];
+    openModal($('#taskSplitModal'));
+    fetchSplitProposal(taskId, true);
+  }
+
+  /* ========================================================================
+     #2 Checkpoint AI Copilot
+     ======================================================================== */
+
+  function renderCheckpointAdvisorBody(t, advice, loading) {
+    const cpId = t?.activeCheckpoint?.id || '';
+    if (loading && !advice) {
+      return `<div class="sm-cp-advisor-line"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">正在分析当前卡点风险与最优选择…</span></div>`;
+    }
+    if (!advice) {
+      return `<div class="sm-cp-advisor-line"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">点击获取当前卡点的风险评估与推荐方案</span><button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-cp-advise="${esc(t.id)}">生成建议</button></div>`;
+    }
+    const riskMap = { low: ['低风险', 'ok'], medium: ['中风险', 'warn'], high: ['高风险', 'danger'] };
+    const [rLbl, rCls] = riskMap[advice.riskLevel] || ['中风险', 'warn'];
+    const canFastApprove = Boolean(advice.autoApproveSafe && advice.recommendedOption);
+
+    return `
+      <div class="sm-cp-advisor-line">
+        <span class="sm-badge-pill accent">✦ AI 参谋</span>
+        <span class="sm-badge-pill ${rCls}">${rLbl}</span>
+        <span><strong>纠结点：</strong>${esc(advice.summary || '请确认是否继续')}</span>
+        ${advice.recommendedOption ? `<span class="sm-badge-pill ok">推荐：${esc(advice.recommendedOption)}</span>` : ''}
+        <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-cp-advise="${esc(t.id)}" title="重新分析">↻</button>
+      </div>
+      <div class="sm-cp-advisor-line" style="font-size:11.5px;color:var(--text-2)">
+        <span style="flex:1;min-width:180px"><strong>选错后果：</strong>${esc(advice.consequence || '可能偏离预期或增加返工成本')}</span>
+        ${canFastApprove ? `<button type="button" class="btn primary sm-mini-btn" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(advice.recommendedOption)}" data-sm-cp-id="${esc(cpId)}">⚡ 按推荐快速放行</button>` : ''}
+      </div>`;
+  }
+
+  function renderCheckpointAdvisorSlot(t) {
+    if (!t || !t.activeCheckpoint) return '';
+    const key = `${t.id}|${t.activeCheckpoint.id || ''}`;
+    const cached = S.cpAdviceCache[key] || null;
+    const loading = Boolean(S.cpAdviceLoading[key]);
+    return `<div class="sm-cp-advisor" id="smCpAdvisor" data-sm-cp-task="${esc(t.id)}" data-sm-cp-key="${esc(key)}">${renderCheckpointAdvisorBody(t, cached, loading)}</div>`;
+  }
+
+  async function loadCheckpointAdvice(taskId, force = false) {
+    const t = getTaskById(taskId);
+    if (!t || !t.activeCheckpoint) return null;
+    const cpId = t.activeCheckpoint.id || '';
+    const key = `${t.id}|${cpId}`;
+    if (!force && (S.cpAdviceLoading[key] || S.cpAdviceCache[key])) {
+      if (S.cpAdviceCache[key]) {
+        const slot = $('#smCpAdvisor');
+        if (slot && slot.dataset.smCpKey === key) slot.innerHTML = renderCheckpointAdvisorBody(t, S.cpAdviceCache[key], false);
+      }
+      return S.cpAdviceCache[key] || null;
+    }
+    const seq = ++S.cpAdviceSeq;
+    S.cpAdviceLoading[key] = true;
+    const slotNow = $('#smCpAdvisor');
+    if (slotNow && slotNow.dataset.smCpKey === key) {
+      slotNow.innerHTML = renderCheckpointAdvisorBody(t, S.cpAdviceCache[key] || null, true);
+    }
+    try {
+      const advice = await callBackend('adviseCheckpoint', { taskId: t.id, useAi: true });
+      S.cpAdviceCache[key] = advice;
+      delete S.cpAdviceLoading[key];
+      const slot = $('#smCpAdvisor');
+      if (slot && slot.dataset.smCpKey === key) {
+        slot.innerHTML = renderCheckpointAdvisorBody(t, advice, false);
+      }
+      return advice;
+    } catch {
+      delete S.cpAdviceLoading[key];
+      if (S.cpAdviceSeq === seq) {
+        const slot = $('#smCpAdvisor');
+        if (slot && slot.dataset.smCpKey === key) {
+          slot.innerHTML = renderCheckpointAdvisorBody(t, null, false);
+        }
+      }
+      return null;
+    }
+  }
+
+  /* ========================================================================
+     #12/#14/#20/#21 Review & Active Workbench Card
+     ======================================================================== */
+
+  async function autoProbeWorkbench(tid) {
+    if (!tid || S.devopsLoading[tid]) return;
+    const core = C();
+    S.devopsLoading[tid] = true;
+    if (core?.ui?.selectedId === tid) core?.renderFocus();
+    refreshReviewWorkbenchModal();
+    try {
+      const res = await callBackend('getTaskDevOpsStatus', { taskId: tid, forceRefresh: false });
+      if (res?.snapshot) core?.setSnapshot(res.snapshot);
+    } catch (_) {
+      // Silent background probe: manual refresh button still exposes detailed errors.
+    } finally {
+      delete S.devopsLoading[tid];
+      if (core?.ui?.selectedId === tid) core?.renderFocus();
+      refreshReviewWorkbenchModal();
+    }
+  }
+
+  function buildReviewWorkbenchModel(t) {
+    if (!t) return null;
+    const core = C();
+    const canGit = core?.canFeature ? core.canFeature('gitWorkbench') : true;
+    const canDevops = core?.canFeature ? core.canFeature('devopsPipeline') : true;
+    if (!canGit && !canDevops) return null;
+
+    const eligibleSt = t.st === 'review' || t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'shelved' || t.st === 'done';
+    const hasWorkspace = Boolean(t.workspacePath || t.repoPath) && t.bay !== 'cloud_ai';
+    const hasRelevantData = t.isCodeTask || t.source === 'yunxiao' || (t.files || []).length > 0 || Boolean(t.devOps) || (t.reviewFindings || []).length > 0 || Boolean(t.baseline) || Boolean(t.branchName) || (canGit && hasWorkspace);
+    if (!eligibleSt || !hasRelevantData) return null;
+
+    if (t.st === 'running') {
+      delete S.workbenchAutoProbed[t.id];
+      delete S.checklistByTask[t.id];
+    }
+
+    const files = t.files || [];
+    const devOps = t.devOps || null;
+    const findings = t.reviewFindings || [];
+    const crStatus = t.crossReviewStatus || '';
+    const crLoading = Boolean(S.crossReviewLoading[t.id]);
+    const devopsLoading = Boolean(S.devopsLoading[t.id]);
+    const clLoading = Boolean(S.checklistLoading[t.id]);
+    const checklist = S.checklistByTask[t.id] || null;
+
+    const crBadge = (() => {
+      if (crLoading || crStatus === 'running') return '<span class="sm-badge-pill accent">复审中…</span>';
+      if (crStatus === 'passed') return '<span class="sm-badge-pill ok">复审通过 ✓</span>';
+      if (crStatus === 'issues' || findings.length > 0) return `<span class="sm-badge-pill warn">发现 ${findings.length || 1} 项待关注</span>`;
+      return '<span class="sm-badge-pill">待复审</span>';
+    })();
+
+    const isTerminal = t.st === 'done' || t.st === 'archived' || t.st === 'cancelled';
+    const isGenericBranch = /^(?:main|master|dev|develop|development|test|staging|release|head)$/i.test(String(t.branchName || '').trim());
+    const showDevops = canDevops && (t.source === 'yunxiao' || Boolean(devOps) || (Boolean(t.branchName) && !isGenericBranch));
+    if (!showDevops && !canGit) return null;
+
+    const devopsHtml = showDevops ? (() => {
+      const mrSt = devOps?.mrStatus || 'none';
+      const mrCls = mrSt === 'merged' ? 'ok' : (mrSt === 'opened' ? 'accent' : '');
+      const pipeSt = devOps?.pipelineStatus || 'none';
+      const pipeCls = pipeSt === 'success' ? 'ok' : (pipeSt === 'fail' ? 'danger' : (pipeSt === 'running' ? 'accent' : ''));
+      const mrPrefix = devOps?.mrId ? `MR #${devOps.mrId} ` : '';
+      const mrLbl = { opened: `${mrPrefix}评审中`, merged: `${mrPrefix}已合入`, closed: `${mrPrefix}已关闭`, none: '暂无 MR' }[mrSt] || mrSt;
+      const pipeBaseLbl = { running: '流水线运行中', success: '流水线通过 ✓', fail: '流水线失败 ✕', canceled: '已取消', none: '无流水线' }[pipeSt] || pipeSt;
+      const pipeLbl = (pipeSt !== 'none' && devOps?.pipelineName) ? `${pipeBaseLbl} · ${devOps.pipelineName}` : pipeBaseLbl;
+      const tailLines = (devOps?.failureLogTail || '').split(/\r?\n/).slice(-30).join('\n').trim();
+
+      return `
+        <div class="sm-wb-sec">
+          <div class="sm-sec-hd">
+            <span class="sm-sec-title">🚀 云效 DevOps & 流水线</span>
+            <button type="button" class="btn sm-mini-btn" data-sm-devops-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? '刷新中…' : '↻ 刷新流水线'}</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            ${devOps?.repoName ? `<span class="sm-badge-pill">仓库：${esc(devOps.repoName)}</span>` : ''}
+            <span class="sm-badge-pill">分支：${esc(devOps?.branch || t.branchName || '未关联')}</span>
+            ${safeHttpUrl(devOps?.mrUrl) ? `<a class="sm-badge-pill ${mrCls}" href="${esc(safeHttpUrl(devOps.mrUrl))}" target="_blank" rel="noreferrer" title="${esc(devOps?.mrTitle || '')}">${esc(mrLbl)}</a>` : `<span class="sm-badge-pill ${mrCls}" title="${esc(devOps?.mrTitle || '')}">${esc(mrLbl)}</span>`}
+            ${safeHttpUrl(devOps?.pipelineUrl) ? `<a class="sm-badge-pill ${pipeCls}" href="${esc(safeHttpUrl(devOps.pipelineUrl))}" target="_blank" rel="noreferrer" title="${esc(devOps?.pipelineName || '')}">${esc(pipeLbl)}</a>` : `<span class="sm-badge-pill ${pipeCls}" title="${esc(devOps?.pipelineName || '')}">${esc(pipeLbl)}</span>`}
+            ${devOps?.deployEnv ? `<span class="sm-badge-pill accent">部署：${esc(devOps.deployEnv)}</span>` : ''}
+            ${devOps?.error ? `<span class="sm-muted" style="color:var(--warn)">${esc(devOps.error)}</span>` : ''}
+          </div>
+          ${(pipeSt === 'fail' || tailLines) ? `
+            <details style="margin-top:2px">
+              <summary style="cursor:pointer;font-size:11.5px;color:var(--danger)">查看构建报错日志（末 30 行）</summary>
+              <pre style="margin:6px 0 0;padding:8px;border-radius:7px;background:var(--surf-sub);border:1px solid var(--line);font-family:var(--font-mono);font-size:11px;max-height:180px;overflow:auto;white-space:pre-wrap;color:var(--text-2)">${esc(tailLines || '未拉取到详细日志')}</pre>
+            </details>
+            ${!isTerminal ? `<div><button type="button" class="btn sm-mini-btn" style="color:var(--danger);border-color:rgba(var(--danger-rgb,255,156,165),.4)" data-sm-devops-fix="${esc(t.id)}">🔧 发给智能体修构建报错</button></div>` : ''}` : ''}
+        </div>`;
+    })() : '';
+
+    const crossReviewHtml = `
+      <div class="sm-wb-sec">
+        <div class="sm-sec-hd">
+          <div style="display:flex;align-items:center;gap:7px">
+            <span class="sm-sec-title">🛡 独立双视角复审</span>
+            ${crBadge}
+          </div>
+          <button type="button" class="btn sm-mini-btn" data-sm-cross-review="${esc(t.id)}"${crLoading ? ' disabled' : ''}>${crLoading ? '复审中…' : '独立复审'}</button>
+        </div>
+        ${findings.length ? `
+          <div style="display:flex;flex-direction:column;gap:6px">
+            ${findings.map((f, i) => {
+              const sCls = f.severity === 'high' ? 'danger' : (f.severity === 'medium' ? 'warn' : '');
+              const sLbl = f.severity === 'high' ? '高' : (f.severity === 'medium' ? '中' : '低');
+              return `
+                <div style="border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="sm-badge-pill ${sCls}">${sLbl}</span>
+                    <strong style="font-size:12px;color:var(--text-1)">${esc(f.title)}</strong>
+                    ${f.file ? `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.file)}" data-task-id="${esc(t.id)}" data-diff-line="${Number(f.line || 0)}">${esc(f.file)}${f.line ? `:${f.line}` : ''}</button>` : ''}
+                    ${!isTerminal ? `<button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-fix-finding="${esc(t.id)}" data-sm-finding-idx="${i}">🔧 发给智能体修复</button>` : ''}
+                  </div>
+                  ${f.detail ? `<div style="font-size:11.5px;color:var(--text-2);line-height:1.45">${esc(f.detail)}</div>` : ''}
+                  ${f.suggestion ? `<div class="sm-muted">建议：${esc(f.suggestion)}</div>` : ''}
+                </div>`;
+            }).join('')}
+          </div>` : `<div class="sm-muted">${crStatus === 'passed' ? '独立复审未发现明显缺陷或回归风险。' : '点击「独立复审」让独立视角自动扫描本次改动风险。'}</div>`}
+      </div>`;
+
+    const checklistHtml = checklist ? `
+      <div style="display:flex;flex-direction:column;gap:5px;margin-top:4px">
+        ${checklist.summary ? `<div class="sm-muted" style="color:var(--text-2)">${esc(checklist.summary)} <span class="sm-muted">(${esc(checklist.engine || '')})</span></div>` : ''}
+        ${(checklist.items || []).map(it => {
+          const stCls = it.status === 'verified' ? 'ok' : (it.status === 'partial' ? 'warn' : 'danger');
+          const stTxt = it.status === 'verified' ? '已验证' : (it.status === 'partial' ? '部分覆盖' : '待核实');
+          return `
+            <div style="border:1px solid var(--line);border-radius:7px;padding:6px 8px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="sm-badge-pill ${stCls}">${stTxt}</span>
+                <span style="font-size:12px;color:var(--text-1)">${esc(it.requirement)}</span>
+              </div>
+              ${it.evidence ? `<div class="sm-muted">${esc(it.evidence)}</div>` : ''}
+              ${(it.files || []).length ? `<div style="display:flex;gap:5px;flex-wrap:wrap">${it.files.map(fp => `<button type="button" class="sm-file-chip" data-open-diff="${esc(fp)}" data-task-id="${esc(t.id)}">${esc(fp)}</button>`).join('')}</div>` : ''}
+            </div>`;
+        }).join('')}
+      </div>` : '';
+
+    const diffAndRollbackHtml = `
+      <div class="sm-wb-sec">
+        <div class="sm-sec-hd">
+          <span class="sm-sec-title">📋 验收对照 · 行级 Diff · 安全回滚</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? '扫描中…' : '↻ 刷新改动'}</button>` : ''}
+            <button type="button" class="btn sm-mini-btn" data-sm-gen-checklist="${esc(t.id)}"${clLoading ? ' disabled' : ''}>${clLoading ? '生成中…' : '生成验收对照清单'}</button>
+            ${(!isTerminal && (files.length > 0 || t.baseline)) ? `<button type="button" class="btn sm-mini-btn" style="color:var(--warn);border-color:rgba(var(--warn-rgb,229,170,66),.4)" data-sm-open-rollback="${esc(t.id)}">↩ 安全回滚智能体改动</button>` : ''}
+          </div>
+        </div>
+        ${files.length >= 10 ? `<input type="search" id="smWbFileFilter" class="native-input" style="height:26px;font-size:11.5px;max-width:300px" placeholder="筛选改动文件（共 ${files.length} 个）…" />` : ''}
+        ${files.length ? `
+          <div class="sm-wb-files-wrap" data-sm-wb-files-list="${esc(t.id)}">
+            ${files.map(f => `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.name)}" data-task-id="${esc(t.id)}" title="点击查看行级 Diff${isTerminal ? '（只读）' : '并批注打回'}"><span>${esc(f.name)}</span>${f.add ? `<span style="color:var(--ok)">${esc(f.add)}</span>` : ''}${f.del ? `<span style="color:var(--danger)">${esc(f.del)}</span>` : ''}</button>`).join('')}
+          </div>` : `<div class="sm-muted">${devopsLoading ? '正在扫描关联仓库、提交记录与改动文件…' : '当前尚未检测到代码文件改动'}</div>`}
+        ${checklistHtml}
+      </div>`;
+
+    const pipeShortLbl = { running: '运行中', success: '通过 ✓', fail: '失败 ✕', canceled: '已取消' }[devOps?.pipelineStatus] || devOps?.pipelineStatus;
+    const bodyHtml = `${devopsHtml}${canGit ? crossReviewHtml + diffAndRollbackHtml : ''}`;
+    return {
+      canGit,
+      canDevops,
+      hasWorkspace,
+      showDevops,
+      files,
+      devOps,
+      findings,
+      crStatus,
+      crBadge,
+      devopsLoading,
+      pipeShortLbl,
+      bodyHtml,
+    };
+  }
+
+  // Plan A: Zero permanent vertical footprint — expose a crisp trigger button for .review-dock-acts / .session-bar,
+  // opening the spacious centered #reviewWorkbenchModal on demand (consistent with 「成果速览」)!
+  function renderReviewWorkbenchTrigger(t) {
+    const m = buildReviewWorkbenchModel(t);
+    if (!m) return '';
+    let toneCls = '';
+    if (m.showDevops && m.devOps?.pipelineStatus === 'fail') toneCls = ' is-danger';
+    else if (m.crStatus === 'issues' || m.findings.length > 0) toneCls = ' is-warn';
+    else if (m.crStatus === 'passed') toneCls = ' is-ok';
+    const metaParts = [];
+    if (m.canGit && m.files.length) metaParts.push(`${m.files.length} 文件`);
+    if (m.findings.length) metaParts.push(`${m.findings.length} 风险`);
+    else if (m.crStatus === 'passed') metaParts.push('复审 ✓');
+    else if (m.showDevops && m.devOps?.pipelineStatus === 'fail') metaParts.push('流水线 ✕');
+    const suffix = metaParts.length ? ` · ${metaParts.join(' · ')}` : '';
+    return `<button type="button" class="btn sm-wb-trigger-btn${toneCls}" data-sm-open-wb="${esc(t.id)}" title="打开宽屏交付验收工作台（行级 Diff / 独立双视角复审 / 云效流水线 / 安全回滚）">🔍 验收工作台${esc(suffix)} ⤢</button>`;
+  }
+
+  function renderReviewWorkbenchModalContent(t) {
+    const modal = $('#reviewWorkbenchModal');
+    if (!modal || !t) return false;
+    const m = buildReviewWorkbenchModel(t);
+    if (!m) return false;
+
+    const prevBody = modal.querySelector('.sm-wb-modal-body');
+    const prevScroll = prevBody ? prevBody.scrollTop : 0;
+    const prevFilterEl = modal.querySelector('#smWbFileFilter');
+    const prevFilterVal = prevFilterEl ? prevFilterEl.value : '';
+    const wasFilterFocused = Boolean(prevFilterEl && document.activeElement === prevFilterEl);
+
+    modal.innerHTML = `
+      <div class="modal-box" role="document" data-sm-wb-task="${esc(t.id)}">
+        <div class="modal-hd">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap">
+            <strong style="font-size:14px;flex-shrink:0">🔍 交付验收工作台</strong>
+            <span style="font-size:12px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px" title="${esc(t.title)}">${esc(t.title)}</span>
+            ${m.canGit ? m.crBadge : ''}
+            ${m.canGit && m.files.length ? `<span class="sm-badge-pill">✎ ${m.files.length} 文件</span>` : ''}
+            ${m.showDevops && m.devOps?.pipelineStatus && m.devOps.pipelineStatus !== 'none' ? `<span class="sm-badge-pill ${m.devOps.pipelineStatus === 'fail' ? 'danger' : (m.devOps.pipelineStatus === 'success' ? 'ok' : 'accent')}">流水线：${esc(m.pipeShortLbl)}</span>` : ''}
+          </div>
+          <button type="button" class="icon-btn" data-sm-close-wb="1" title="关闭 (Esc)">✕</button>
+        </div>
+        <div class="sm-wb-modal-body">${m.bodyHtml}</div>
+        <div class="modal-ft">
+          <span style="font-size:11.5px;color:var(--text-3)">点击任意文件芯片打开行级 Diff 并批注打回 · 按 Esc 或点击空白区域关闭</span>
+          <button type="button" class="btn" data-sm-close-wb="1">关闭</button>
+        </div>
+      </div>`;
+
+    const nextBody = modal.querySelector('.sm-wb-modal-body');
+    if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+    if (prevFilterVal) {
+      const nextFilterEl = modal.querySelector('#smWbFileFilter');
+      if (nextFilterEl) {
+        nextFilterEl.value = prevFilterVal;
+        nextFilterEl.dispatchEvent(new Event('input', { bubbles: true }));
+        if (wasFilterFocused) nextFilterEl.focus();
+      }
+    }
+    return true;
+  }
+
+  function openReviewWorkbenchModal(tid) {
+    const t = getTaskById(tid);
+    const modal = $('#reviewWorkbenchModal');
+    if (!t || !modal) return;
+    S.wbModalTaskId = t.id;
+    if (!renderReviewWorkbenchModalContent(t)) {
+      toast('当前任务暂无可验收的代码或流水线信息');
+      return;
+    }
+    openModal(modal);
+
+    // Auto-probe Git changes & DevOps status on first open for review tasks (same lazy strategy as before!)
+    const m = buildReviewWorkbenchModel(t);
+    const probeKey = `${t.activeRunId || ''}:${t.st}`;
+    if (m && t.st === 'review' && S.workbenchAutoProbed[t.id] !== probeKey && !m.devopsLoading) {
+      const needsProbe = (m.canDevops && !m.devOps && (t.source === 'yunxiao' || Boolean(t.branchName))) || (m.canGit && m.files.length === 0 && m.hasWorkspace);
+      if (needsProbe) {
+        S.workbenchAutoProbed[t.id] = probeKey;
+        setTimeout(() => autoProbeWorkbench(t.id), 40);
+      }
+    }
+  }
+
+  function refreshReviewWorkbenchModal() {
+    const modal = $('#reviewWorkbenchModal');
+    if (!modal || !modal.classList.contains('open') || !S.wbModalTaskId) return;
+    const t = getTaskById(S.wbModalTaskId);
+    if (!t || !renderReviewWorkbenchModalContent(t)) {
+      closeModal(modal);
+      S.wbModalTaskId = '';
+    }
+  }
+
+  function renderReviewWorkbench() {
+    return '';
+  }
+
+  /* ========================================================================
+     #12 Inline Diff Viewer & Line-Level Review Feedback Modal
+     ======================================================================== */
+
+  function parseUnifiedDiff(diffText) {
+    const lines = String(diffText || '').split(/\r?\n/);
+    const rows = [];
+    let oldLn = 0;
+    let newLn = 0;
+    let inHunk = false;
+    const isMetaLine = (s) =>
+      s.startsWith('+++') || s.startsWith('---') || s.startsWith('diff --git') ||
+      s.startsWith('index ') || s.startsWith('new file mode ') || s.startsWith('deleted file mode ') ||
+      s.startsWith('old mode ') || s.startsWith('new mode ') || s.startsWith('rename from ') ||
+      s.startsWith('rename to ') || s.startsWith('copy from ') || s.startsWith('copy to ') ||
+      s.startsWith('similarity index ') || s.startsWith('dissimilarity index ') ||
+      s.startsWith('Binary files ') || s.startsWith('\\ No newline at end of file');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (i === lines.length - 1 && line === '') continue;
+      if (line.startsWith('@@')) {
+        const m = /@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/.exec(line);
+        if (m) {
+          oldLn = Number(m[1]);
+          newLn = Number(m[2]);
+          inHunk = true;
+        }
+        rows.push({ kind: 'hunk', oldLn: '', newLn: '', text: line, commentLine: 0 });
+      } else if (isMetaLine(line) || !inHunk) {
+        if (line.startsWith('diff --git')) inHunk = false;
+        rows.push({ kind: 'meta', oldLn: '', newLn: '', text: line, commentLine: 0 });
+      } else if (line.startsWith('+')) {
+        rows.push({ kind: 'add', oldLn: '', newLn, text: line, commentLine: newLn });
+        newLn++;
+      } else if (line.startsWith('-')) {
+        rows.push({ kind: 'del', oldLn, newLn: '', text: line, commentLine: oldLn });
+        oldLn++;
+      } else {
+        rows.push({ kind: 'ctx', oldLn: oldLn || '', newLn: newLn || '', text: line, commentLine: newLn || oldLn });
+        if (oldLn) oldLn++;
+        if (newLn) newLn++;
+      }
+    }
+    return rows;
+  }
+
+  function renderInlineDiffModal(preserveScroll = false) {
+    const modal = $('#inlineDiffModal');
+    const box = ensureModalBox(modal, 'sm-diff-modal-box');
+    if (!box) return;
+    const prevWrap = preserveScroll ? box.querySelector('.sm-diff-wrap') : null;
+    const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
+    const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
+
+    const t = getTaskById(S.diffTaskId);
+    const isReadOnlyTask = Boolean(t && (t.st === 'done' || t.st === 'archived' || t.st === 'cancelled'));
+    const files = t?.files || [];
+    const d = S.diffData;
+    const hasCurrentInFiles = files.some(f => f.name === S.diffFilePath);
+    const fileIdx = files.findIndex(f => f.name === S.diffFilePath);
+
+    let bodyHtml = '';
+    if (S.diffLoading) {
+      bodyHtml = `<div class="sm-empty">正在加载文件 Diff…</div>`;
+    } else if (S.diffError) {
+      bodyHtml = `<div class="sm-empty" style="color:var(--danger)">加载失败：${esc(S.diffError)}</div>`;
+    } else if (d?.isBinary) {
+      bodyHtml = `<div class="sm-empty">该文件为二进制文件，暂不支持行级文本 Diff。</div>`;
+    } else if (!d?.diff) {
+      bodyHtml = `<div class="sm-empty">该文件当前无差异内容。</div>`;
+    } else {
+      if (S.diffParsedText !== d.diff) {
+        S.diffParsedText = d.diff;
+        S.diffParsedRows = parseUnifiedDiff(d.diff);
+      }
+      const rows = S.diffParsedRows;
+      let targetMatched = false;
+      bodyHtml = `
+        <div class="sm-diff-wrap">
+          <table class="sm-diff-tbl">
+            <tbody>
+              ${rows.map((r, rowIdx) => {
+                const clickable = !isReadOnlyTask && r.commentLine > 0;
+                const isCommentOpen = clickable && S.diffOpenRowIdx === rowIdx;
+                let isTarget = false;
+                if (!targetMatched && S.diffTargetLine > 0 && (r.newLn === S.diffTargetLine || (r.kind === 'del' && r.oldLn === S.diffTargetLine))) {
+                  isTarget = true;
+                  targetMatched = true;
+                }
+                const rowHtml = `
+                  <tr class="sm-diff-row is-${r.kind}${isTarget ? ' is-target-line' : ''}"${isTarget ? ' data-sm-diff-target="1"' : ''}>
+                    <td class="sm-diff-ln"${clickable ? ` data-sm-diff-row="${rowIdx}" title="点击对该行添加批注并打回智能体"` : ''}>${r.oldLn || ''}</td>
+                    <td class="sm-diff-ln"${clickable ? ` data-sm-diff-row="${rowIdx}" title="点击对该行添加批注并打回智能体"` : ''}>${r.newLn || ''}</td>
+                    <td>${esc(r.text)}</td>
+                  </tr>`;
+                if (!isCommentOpen) return rowHtml;
+                return rowHtml + `
+                  <tr class="sm-diff-comment-row">
+                    <td colspan="3">
+                      <div style="display:flex;flex-direction:column;gap:6px">
+                        <div class="sm-muted">对 <strong style="color:var(--text-1)">${esc(S.diffFilePath)}:${r.commentLine}</strong> 添加行级批注并打回修改（Ctrl+Enter 发送）：</div>
+                        <textarea id="smDiffLineComment" class="native-ta" style="min-height:60px" placeholder="说明此处逻辑问题或期望改动…"></textarea>
+                        <div style="display:flex;gap:6px;justify-content:flex-end">
+                          <button type="button" class="btn sm-mini-btn" data-sm-diff-row="-1">取消</button>
+                          <button type="button" class="btn primary sm-mini-btn" data-sm-diff-send="${r.commentLine}">打回修改</button>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    }
+
+    const navBtnsHtml = files.length > 1 ? `
+      <div style="display:inline-flex;align-items:center;gap:3px">
+        <button type="button" class="btn sm-mini-btn" data-sm-diff-nav="-1"${fileIdx <= 0 ? ' disabled' : ''} title="上一个文件 ( [ 或 Alt+← )">‹</button>
+        <span class="sm-muted" style="font-size:11px;min-width:28px;text-align:center">${fileIdx >= 0 ? `${fileIdx + 1}/${files.length}` : `-/${files.length}`}</span>
+        <button type="button" class="btn sm-mini-btn" data-sm-diff-nav="1"${fileIdx < 0 || fileIdx >= files.length - 1 ? ' disabled' : ''} title="下一个文件 ( ] 或 Alt+→ )">›</button>
+      </div>` : '';
+
+    box.innerHTML = `
+      <div class="modal-hd">
+        <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:0;flex-wrap:wrap">
+          <strong style="font-size:13px">✎ 行级 Diff 审阅</strong>
+          ${(files.length > 1 || (files.length === 1 && !hasCurrentInFiles)) ? `
+            <select id="smDiffFileSel" class="native-sel" style="height:26px;font-size:11.5px;max-width:340px">
+              ${!hasCurrentInFiles && S.diffFilePath ? `<option value="${esc(S.diffFilePath)}" selected>${esc(S.diffFilePath)}</option>` : ''}
+              ${files.map(f => `<option value="${esc(f.name)}"${f.name === S.diffFilePath ? ' selected' : ''}>${esc(f.name)} (${esc(f.add || '+0')}/${esc(f.del || '-0')})</option>`).join('')}
+            </select>` : `<code style="font-size:12px;color:var(--text-1)">${esc(S.diffFilePath)}</code>`}
+          ${navBtnsHtml}
+          ${d ? `<span class="sm-badge-pill ok">+${Number(d.additions || 0)}</span><span class="sm-badge-pill danger">-${Number(d.deletions || 0)}</span>` : ''}
+          ${d?.isNew ? `<span class="sm-badge-pill accent">新建文件</span>` : ''}
+          ${d?.truncated ? `<span class="sm-badge-pill warn">已截断大文件</span>` : ''}
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${d?.diff && !d?.isBinary ? `<button type="button" class="btn sm-mini-btn" data-sm-diff-copy="1">复制 Diff</button>` : ''}
+          <button type="button" class="icon-btn" data-sm-close-modal="inlineDiffModal">✕</button>
+        </div>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;min-height:0;overflow:hidden">${bodyHtml}</div>
+      <div class="modal-ft">
+        <span class="sm-muted">${isReadOnlyTask ? '该任务已完结，当前为只读 Diff 审阅模式' : '提示：点击左侧任意行号即可就地批注并打回智能体修复 · 支持 [ / ] 切换文件'}</span>
+        <button type="button" class="btn" data-sm-close-modal="inlineDiffModal">关闭</button>
+      </div>`;
+
+    const nextWrap = box.querySelector('.sm-diff-wrap');
+    if (nextWrap) {
+      if (preserveScroll) {
+        nextWrap.scrollTop = prevScrollTop;
+        nextWrap.scrollLeft = prevScrollLeft;
+      } else if (S.diffTargetLine > 0) {
+        const targetRow = nextWrap.querySelector('[data-sm-diff-target="1"]');
+        if (targetRow) {
+          requestAnimationFrame(() => targetRow.scrollIntoView({ block: 'center' }));
+        }
+      }
+    }
+  }
+
+  async function openInlineDiffModal(taskId, filePath, targetLine = 0) {
+    if (!taskId || !filePath) return;
+    S.diffTaskId = taskId;
+    S.diffFilePath = filePath;
+    S.diffData = null;
+    S.diffError = '';
+    S.diffOpenRowIdx = -1;
+    S.diffTargetLine = Number(targetLine) || 0;
+    S.diffParsedText = '';
+    S.diffParsedRows = [];
+    S.diffLoading = true;
+    const seq = ++S.diffSeq;
+    renderInlineDiffModal(false);
+    openModal($('#inlineDiffModal'));
+    try {
+      const res = await callBackend('getTaskFileDiff', { taskId, filePath });
+      if (S.diffSeq !== seq) return;
+      S.diffData = res;
+    } catch (err) {
+      if (S.diffSeq !== seq) return;
+      S.diffError = errMsg(err);
+    } finally {
+      if (S.diffSeq === seq) {
+        S.diffLoading = false;
+        renderInlineDiffModal(false);
+      }
+    }
+  }
+
+  /* ========================================================================
+     #14 Safe Agent-Only Rollback Modal
+     ======================================================================== */
+
+  function renderRollbackModal() {
+    const modal = $('#rollbackModal');
+    const box = ensureModalBox(modal, 'sm-rollback-modal-box');
+    if (!box) return;
+    box.style.width = 'min(640px, 92vw)';
+    box.style.maxHeight = '84vh';
+    const d = S.rollbackData;
+    const toRevert = d?.toRevert || [];
+    const toDelete = d?.toDelete || [];
+    const protectedFiles = d?.protectedUserFiles || [];
+    const hasActionable = toRevert.length > 0 || toDelete.length > 0;
+
+    let bodyHtml = '';
+    if (S.rollbackLoading) {
+      bodyHtml = `<div class="sm-empty">正在比对任务基线快照与当前工作区差异…</div>`;
+    } else if (S.rollbackError) {
+      bodyHtml = `<div class="sm-empty" style="color:var(--danger)">预演失败：${esc(S.rollbackError)}</div>`;
+    } else if (d) {
+      bodyHtml = `
+        <div class="sm-card">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            ${d.baselineBranch ? `<span class="sm-badge-pill accent">基线分支：${esc(d.baselineBranch)}</span>` : ''}
+            ${d.baselineCommit ? `<span class="sm-badge-pill">Commit：${esc(d.baselineCommit.slice(0, 10))}</span>` : ''}
+          </div>
+          <div class="sm-muted" style="color:var(--text-2)">${esc(d.summary || '仅回滚智能体在基线后产生的改动，绝不触碰你原有的未提交修改。')}</div>
+        </div>
+        <div class="sm-card">
+          <div class="sm-sec-title" style="color:var(--warn)">↩ 将被还原的智能体改动（${toRevert.length}）</div>
+          ${toRevert.length ? `<div style="display:flex;flex-direction:column;gap:3px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-2)">${toRevert.map(f => `<div>• ${esc(f)}</div>`).join('')}</div>` : '<div class="sm-muted">无</div>'}
+        </div>
+        <div class="sm-card">
+          <div class="sm-sec-title" style="color:var(--danger)">🗑 将被删除的新建文件（${toDelete.length}）</div>
+          ${toDelete.length ? `<div style="display:flex;flex-direction:column;gap:3px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-2)">${toDelete.map(f => `<div>• ${esc(f)}</div>`).join('')}</div>` : '<div class="sm-muted">无</div>'}
+        </div>
+        <div class="sm-card" style="border-color:rgba(var(--ok-rgb,79,208,139),.35);background:rgba(var(--ok-rgb,79,208,139),.06)">
+          <div class="sm-sec-title" style="color:var(--ok)">🛡 受保护的用户原有修改（绝不触碰 · ${protectedFiles.length}）</div>
+          ${protectedFiles.length ? `<div style="display:flex;flex-direction:column;gap:3px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-1)">${protectedFiles.map(f => `<div>✓ ${esc(f)}</div>`).join('')}</div>` : '<div class="sm-muted">当前无重叠的用户未提交修改</div>'}
+        </div>`;
+    }
+
+    box.innerHTML = `
+      <div class="modal-hd">
+        <strong style="font-size:13.5px">↩ 安全回滚智能体改动</strong>
+        <button type="button" class="icon-btn" data-sm-close-modal="rollbackModal">✕</button>
+      </div>
+      <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
+      <div class="modal-ft">
+        <span class="sm-muted">${hasActionable ? '确认后仅撤销智能体改动，用户原有修改严格保留' : '没有可回滚的智能体改动'}</span>
+        <div style="display:flex;gap:7px">
+          <button type="button" class="btn" data-sm-close-modal="rollbackModal">取消</button>
+          <button type="button" class="btn primary" id="smConfirmRollbackBtn" data-sm-confirm-rollback="${esc(S.rollbackTaskId)}"${S.rollbackLoading || !hasActionable ? ' disabled' : ''}>确认仅回滚智能体改动</button>
+        </div>
+      </div>`;
+  }
+
+  async function openRollbackModal(taskId) {
+    if (!taskId) return;
+    S.rollbackTaskId = taskId;
+    S.rollbackData = null;
+    S.rollbackError = '';
+    S.rollbackLoading = true;
+    const seq = ++S.rollbackSeq;
+    renderRollbackModal();
+    openModal($('#rollbackModal'));
+    try {
+      const preview = await callBackend('previewAgentRollback', { taskId });
+      if (S.rollbackSeq !== seq) return;
+      S.rollbackData = preview;
+    } catch (err) {
+      if (S.rollbackSeq !== seq) return;
+      S.rollbackError = errMsg(err);
+    } finally {
+      if (S.rollbackSeq === seq) {
+        S.rollbackLoading = false;
+        renderRollbackModal();
+      }
+    }
+  }
+
+  /* ========================================================================
+     #7 Batch Close Modal
+     ======================================================================== */
+
+  function renderBatchCloseModal() {
+    const modal = $('#batchCloseModal');
+    const box = ensureModalBox(modal, 'sm-bc-modal-box');
+    if (!box) return;
+    box.style.width = 'min(760px, 92vw)';
+    box.style.maxHeight = '86vh';
+
+    const ids = S.batchCloseOrder.filter(id => Boolean(getTaskById(id)));
+    const selectedIds = ids.filter(id => S.batchCloseRows[id]?.checked);
+
+    const rowsHtml = ids.length ? ids.map(id => {
+      const t = getTaskById(id);
+      const r = S.batchCloseRows[id];
+      const remoteOk = hasRemoteCloseSupport(t);
+      return `
+        <div class="sm-bc-row" data-sm-bc-row="${esc(id)}">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <input type="checkbox" data-sm-bc-check="${esc(id)}"${r.checked ? ' checked' : ''} />
+            <strong style="font-size:12.5px;color:var(--text-1);flex:1;min-width:140px">${esc(t.title)}</strong>
+            <span class="sm-badge-pill">${esc(t.srcLbl || '本地')}</span>
+            ${(t.files || []).length ? `<span class="sm-badge-pill">✎ ${t.files.length} 文件</span>` : ''}
+            <button type="button" class="btn sm-mini-btn" data-sm-bc-ai="${esc(id)}"${r.loadingAi ? ' disabled' : ''}>${r.loadingAi ? '生成中…' : '✦ AI 生成评论'}</button>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:${remoteOk ? 'var(--text-2)' : 'var(--text-3)'};cursor:${remoteOk ? 'pointer' : 'not-allowed'}">
+              <input type="checkbox" data-sm-bc-sync="${esc(id)}"${remoteOk && r.syncRemote ? ' checked' : ''}${remoteOk ? '' : ' disabled'} />
+              <span>同步远端</span>
+            </label>
+          </div>
+          <input class="native-input" style="height:28px;font-size:12px" data-sm-bc-note="${esc(id)}" value="${esc(r.note || '')}" placeholder="输入完结备注或点击「AI 生成评论」…" />
+        </div>`;
+    }).join('') : `<div class="sm-empty">当前没有处于「待验收」状态的任务。</div>`;
+
+    box.innerHTML = `
+      <div class="modal-hd">
+        <div style="display:flex;align-items:center;gap:8px">
+          <strong style="font-size:13.5px">✓ 批量验收与完结</strong>
+          <span class="sm-badge-pill accent">已选 ${selectedIds.length} / ${ids.length}</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn sm-mini-btn" data-sm-bc-toggle-all="1">${selectedIds.length === ids.length && ids.length ? '取消全选' : '全选'}</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-bc-ai-all="1"${!selectedIds.length ? ' disabled' : ''}>✦ 批量生成评论</button>
+          <button type="button" class="icon-btn" data-sm-close-modal="batchCloseModal">✕</button>
+        </div>
+      </div>
+      <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:8px">${rowsHtml}</div>
+      <div class="modal-ft">
+        <span class="sm-muted">支持按条自定义完结备注与是否回写云效 / 滴答远端</span>
+        <div style="display:flex;gap:7px">
+          <button type="button" class="btn" data-sm-close-modal="batchCloseModal">取消</button>
+          <button type="button" class="btn primary" id="smBcSubmitBtn" data-sm-bc-submit="1"${!selectedIds.length ? ' disabled' : ''}>批量完结所选 (${selectedIds.length})</button>
+        </div>
+      </div>`;
+  }
+
+  function openBatchCloseModal(presetTaskIds) {
+    const presetSet = new Set(Array.isArray(presetTaskIds) ? presetTaskIds : []);
+    const reviewTasks = getTasks().filter(t => t.st === 'review' || (presetSet.has(t.id) && t.st !== 'archived'));
+    S.batchCloseRows = Object.create(null);
+    S.batchCloseOrder = reviewTasks.map(t => t.id);
+    for (const t of reviewTasks) {
+      S.batchCloseRows[t.id] = {
+        checked: presetSet.size ? presetSet.has(t.id) : true,
+        note: (t.wb || t.summary || '').trim(),
+        syncRemote: hasRemoteCloseSupport(t),
+        loadingAi: false,
+      };
+    }
+    renderBatchCloseModal();
+    openModal($('#batchCloseModal'));
+  }
+
+  async function generateBatchCloseNoteFor(taskId) {
+    const r = S.batchCloseRows[taskId];
+    if (!r || r.loadingAi) return;
+    r.loadingAi = true;
+    renderBatchCloseModal();
+    try {
+      const res = await callBackend('generateCloseComment', {
+        taskId,
+        draft: r.note || '',
+        style: 'concise',
+      });
+      if (S.batchCloseRows[taskId]) {
+        const text = String(res?.comment || '').trim();
+        if (text) S.batchCloseRows[taskId].note = text;
+      }
+    } catch (err) {
+      toast('生成评论失败：' + errMsg(err), 'warn');
+    } finally {
+      if (S.batchCloseRows[taskId]) {
+        S.batchCloseRows[taskId].loadingAi = false;
+        renderBatchCloseModal();
+      }
+    }
+  }
+
+  /* ========================================================================
+     #4 + #19 Dashboard Quality & Anti-Rework Radar + Lessons
+     ======================================================================== */
+
+  function renderQualityRadarInner() {
+    const d = S.radarData;
+    const headerHtml = `
+      <div class="sm-sec-hd">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13.5px;color:var(--text-1)">📡 质量与防返工雷达</strong>
+          <div style="display:inline-flex;gap:4px">
+            ${[7, 30, 90].map(days => `<button type="button" class="chip-toggle${S.radarDays === days ? ' active' : ''}" data-sm-radar-days="${days}">近 ${days} 天</button>`).join('')}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn sm-mini-btn" data-sm-radar-refresh="1"${S.radarLoading ? ' disabled' : ''}>${S.radarLoading ? '刷新中…' : '↻ 刷新'}</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">🧹 工作区大扫除</button>
+        </div>
+      </div>`;
+
+    if (S.radarLoading && !d) {
+      return `${headerHtml}<div class="sm-card"><div class="sm-empty">正在聚合交付质量、返工样本与避坑规范…</div></div>`;
+    }
+    if (S.radarError && !d) {
+      return `${headerHtml}<div class="sm-card"><div class="sm-empty" style="color:var(--danger)">加载失败：${esc(S.radarError)}</div></div>`;
+    }
+    if (!d) {
+      return `${headerHtml}<div class="sm-card"><div class="sm-empty">暂无质量雷达数据</div></div>`;
+    }
+
+    const fpRate = Number(d.firstPassRate || 0).toFixed(1);
+    const projects = d.topReworkProjects || [];
+    const maxDeliv = Math.max(1, ...projects.map(p => Number(p.delivered || 0)));
+    const recentReworks = d.recentReworks || [];
+    const lessons = d.lessons || [];
+
+    const projHtml = projects.length ? projects.map(p => {
+      const pct = Math.max(6, Math.round((Number(p.delivered || 0) / maxDeliv) * 100));
+      const rateCls = p.firstPassRate >= 85 ? 'ok' : (p.firstPassRate >= 65 ? 'warn' : 'danger');
+      return `
+        <div style="display:flex;flex-direction:column;gap:4px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px">
+            <strong style="color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</strong>
+            <span class="sm-muted">交付 ${p.delivered} · 返工 ${p.reworkEvents} 次 · <span class="sm-badge-pill ${rateCls}">通过率 ${Number(p.firstPassRate || 0).toFixed(0)}%</span></span>
+          </div>
+          <div class="sm-clarity-track"><div class="sm-clarity-fill ${rateCls === 'danger' ? 'sparse' : rateCls}" style="width:${pct}%"></div></div>
+        </div>`;
+    }).join('') : `<div class="sm-empty">统计周期内暂无返工项目分布</div>`;
+
+    const samplesHtml = recentReworks.length ? recentReworks.slice(0, 6).map(r => `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;background:var(--surf-sub);cursor:pointer" data-sm-jump-task="${esc(r.taskId)}">
+        <div style="min-width:0;flex:1">
+          <div style="font-size:12px;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title)}</div>
+          <div class="sm-muted">${esc([r.project || r.repo, r.latestReason].filter(Boolean).join(' · ') || '返工记录')}</div>
+        </div>
+        <span class="sm-badge-pill warn">返工 ${r.reworkCount} 次</span>
+      </div>`).join('') : `<div class="sm-empty">周期内零返工样本，交付非常稳定 ✨</div>`;
+
+    const addFormHtml = S.radarAddingLesson ? `
+      <div style="display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--accent-border);border-radius:8px;background:var(--surf-sub)">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+          <input id="smLessonTitle" class="native-input" style="height:26px;font-size:11.5px" placeholder="规范标题（必填，如：接口必验鉴权）" />
+          <input id="smLessonProject" class="native-input" style="height:26px;font-size:11.5px" placeholder="适用项目/仓库（留空为全局）" />
+        </div>
+        <textarea id="smLessonRule" class="native-ta" style="min-height:54px;font-size:11.5px" placeholder="具体避坑规则内容（派发时将自动注入智能体上下文）…"></textarea>
+        <div style="display:flex;gap:6px;justify-content:flex-end">
+          <button type="button" class="btn sm-mini-btn" data-sm-lesson-cancel="1">取消</button>
+          <button type="button" class="btn primary sm-mini-btn" data-sm-lesson-save="1">保存规范</button>
+        </div>
+      </div>` : '';
+
+    const lessonsHtml = lessons.length ? lessons.map(l => `
+      <div style="border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px;opacity:${l.enabled ? '1' : '.58'}">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;flex:1;min-width:120px">
+            <input type="checkbox" data-sm-lesson-toggle="${esc(l.id)}"${l.enabled ? ' checked' : ''} />
+            <strong style="font-size:12px;color:var(--text-1)">${esc(l.title)}</strong>
+          </label>
+          ${l.project || l.repo ? `<span class="sm-badge-pill">${esc(l.project || l.repo)}</span>` : '<span class="sm-badge-pill accent">全局</span>'}
+          <button type="button" class="icon-btn" data-sm-lesson-del="${esc(l.id)}" title="删除该规范">✕</button>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-2);line-height:1.45">${esc(l.rule)}</div>
+      </div>`).join('') : `<div class="sm-empty">尚未沉淀避坑规范，可点击「AI 复盘沉淀教训」或手动新增。</div>`;
+
+    return `
+      ${headerHtml}
+      <div class="sm-kpi-grid">
+        <div class="sm-kpi-card">
+          <span class="sm-muted">一次交付通过率</span>
+          <span class="sm-kpi-val" style="color:var(--ok)">${fpRate}%</span>
+          <span class="sm-muted">一次通过 ${Number(d.firstPassCount || 0)} 项</span>
+        </div>
+        <div class="sm-kpi-card">
+          <span class="sm-muted">累计交付数</span>
+          <span class="sm-kpi-val">${Number(d.totalDelivered || 0)}</span>
+          <span class="sm-muted">近 ${Number(d.days || S.radarDays)} 天</span>
+        </div>
+        <div class="sm-kpi-card">
+          <span class="sm-muted">返工任务 / 次数</span>
+          <span class="sm-kpi-val" style="color:${(d.totalReworkEvents || 0) > 0 ? 'var(--warn)' : 'var(--text-1)'}">${Number(d.totalReworkTasks || 0)} / ${Number(d.totalReworkEvents || 0)}</span>
+          <span class="sm-muted">自动统计远端重开与打回</span>
+        </div>
+        <div class="sm-kpi-card">
+          <span class="sm-muted">平均等拍板耗时</span>
+          <span class="sm-kpi-val">${esc(fmtDur(d.avgCheckpointWaitSec || 0))}</span>
+          <span class="sm-muted">人工卡点响应效率</span>
+        </div>
+      </div>
+      <div class="sm-radar-cols">
+        <div class="sm-card">
+          <div class="sm-sec-title">📊 高返工项目分布</div>
+          ${projHtml}
+          <div class="sm-sec-title" style="margin-top:6px">🔎 近期返工样本</div>
+          ${samplesHtml}
+        </div>
+        <div class="sm-card">
+          <div class="sm-sec-hd">
+            <span class="sm-sec-title">🛡 质量避坑规范库（${lessons.length}）</span>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <button type="button" class="btn sm-mini-btn" data-sm-lesson-analyze="1">✦ AI 复盘沉淀教训</button>
+              <button type="button" class="btn sm-mini-btn" data-sm-lesson-add-toggle="1">+ 新增规范</button>
+            </div>
+          </div>
+          ${addFormHtml}
+          <div style="display:flex;flex-direction:column;gap:6px;max-height:340px;overflow-y:auto">${lessonsHtml}</div>
+        </div>
+      </div>`;
+  }
+
+  function renderQualityRadarSlot() {
+    return `<div class="sm-radar-wrap" id="smQualityRadar">${renderQualityRadarInner()}</div>`;
+  }
+
+  async function loadQualityRadar(days, force = false) {
+    const requestedDays = Number(days || S.radarDays || 30);
+    const targetDays = (!force && S.radarUserPickedDays) ? S.radarDays : requestedDays;
+    if (!force && (S.radarLoading || S.radarAddingLesson || (S.radarData && S.radarDays === targetDays && Date.now() - (S.radarFetchedAt || 0) < 10000))) {
+      return S.radarData;
+    }
+    S.radarDays = targetDays;
+    S.radarLoading = true;
+    S.radarError = '';
+    const seq = ++S.radarSeq;
+    const host = $('#smQualityRadar');
+    if (host) host.innerHTML = renderQualityRadarInner();
+    try {
+      const stats = await callBackend('getQualityRadar', { days: targetDays });
+      if (S.radarSeq !== seq) return null;
+      S.radarData = stats;
+      S.radarFetchedAt = Date.now();
+    } catch (err) {
+      if (S.radarSeq !== seq) return null;
+      S.radarError = errMsg(err);
+    } finally {
+      if (S.radarSeq === seq) {
+        S.radarLoading = false;
+        const el = $('#smQualityRadar');
+        if (el) el.innerHTML = renderQualityRadarInner();
+      }
+    }
+    return S.radarData;
+  }
+
+  /* ========================================================================
+     #25 Worktree Cleanup Modal
+     ======================================================================== */
+
+  function renderWorktreeCleanModal() {
+    const modal = $('#worktreeCleanModal');
+    const box = ensureModalBox(modal, 'sm-wt-modal-box');
+    if (!box) return;
+    box.style.width = 'min(720px, 92vw)';
+    box.style.maxHeight = '85vh';
+
+    const list = S.wtCandidates || [];
+    const safeList = list.filter(c => c.safeToClean);
+    const totalSafeBytes = safeList.reduce((acc, c) => acc + Number(c.sizeBytes || 0), 0);
+    const selectedSafe = safeList.filter(c => S.wtSelected.has(c.taskId));
+    const selectedBytes = selectedSafe.reduce((acc, c) => acc + Number(c.sizeBytes || 0), 0);
+
+    let bodyHtml = '';
+    if (S.wtLoading) {
+      bodyHtml = `<div class="sm-empty">正在扫描本地隔离 Worktree 目录与未提交改动状态…</div>`;
+    } else if (S.wtError) {
+      bodyHtml = `<div class="sm-empty" style="color:var(--danger)">扫描失败：${esc(S.wtError)}</div>`;
+    } else if (!list.length) {
+      bodyHtml = `<div class="sm-empty">当前没有超过 ${S.wtOlderDays} 天的过期 Worktree，磁盘很干净 ✨</div>`;
+    } else {
+      bodyHtml = `
+        <div class="sm-card" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap">
+          <div style="font-size:12px;color:var(--text-1)">共发现 <strong>${list.length}</strong> 个候选，可安全清理 <strong>${safeList.length}</strong> 个，预计可释放 <strong style="color:var(--ok)">${esc(fmtBytes(totalSafeBytes))}</strong></div>
+          <span class="sm-muted">已选 ${selectedSafe.length} 项（${esc(fmtBytes(selectedBytes))}）</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px">
+          ${list.map(c => {
+            const safe = Boolean(c.safeToClean);
+            const checked = safe && S.wtSelected.has(c.taskId);
+            return `
+              <label class="sm-wt-row" style="cursor:${safe ? 'pointer' : 'not-allowed'};opacity:${safe ? '1' : '.72'}">
+                <input type="checkbox" data-sm-wt-check="${esc(c.taskId)}"${checked ? ' checked' : ''}${safe ? '' : ' disabled'} style="margin-top:3px" />
+                <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:3px">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong style="font-size:12px;color:var(--text-1)">${esc(c.taskTitle || c.taskId)}</strong>
+                    ${safe
+                      ? `<span class="sm-badge-pill ok">可安全清理</span>`
+                      : `<span class="sm-badge-pill warn">🔒 脏工作区保护：${esc(c.unsafeReason || '存在未提交改动')}</span>`}
+                    <span class="sm-badge-pill">${esc(fmtBytes(c.sizeBytes))}</span>
+                    <span class="sm-muted">${Number(c.ageDays || 0)} 天前</span>
+                  </div>
+                  <div class="sm-muted" style="font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(c.path)}">${esc(c.branch ? `[${c.branch}] ` : '')}${esc(c.path)}</div>
+                </div>
+              </label>`;
+          }).join('')}
+        </div>`;
+    }
+
+    box.innerHTML = `
+      <div class="modal-hd">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13.5px">🧹 工作区大扫除</strong>
+          <select id="smWtDaysSel" class="native-sel" style="height:26px;font-size:11.5px">
+            ${[[0, '全部已完成'], [3, '超过 3 天'], [7, '超过 7 天'], [14, '超过 14 天'], [30, '超过 30 天']].map(([d, l]) => `<option value="${d}"${S.wtOlderDays === d ? ' selected' : ''}>${l}</option>`).join('')}
+          </select>
+        </div>
+        <button type="button" class="icon-btn" data-sm-close-modal="worktreeCleanModal">✕</button>
+      </div>
+      <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
+      <div class="modal-ft">
+        <button type="button" class="btn sm-mini-btn" data-sm-wt-select-safe="1"${!safeList.length ? ' disabled' : ''}>全选安全项</button>
+        <div style="display:flex;gap:7px">
+          <button type="button" class="btn" data-sm-close-modal="worktreeCleanModal">关闭</button>
+          <button type="button" class="btn primary" id="smWtCleanBtn" data-sm-wt-clean="1"${S.wtLoading || !selectedSafe.length ? ' disabled' : ''}>安全清理所选 (${selectedSafe.length})</button>
+        </div>
+      </div>`;
+  }
+
+  async function scanWorktreeClean(days) {
+    S.wtOlderDays = Number(days ?? S.wtOlderDays);
+    S.wtLoading = true;
+    S.wtError = '';
+    const seq = ++S.wtSeq;
+    renderWorktreeCleanModal();
+    try {
+      const items = await callBackend('scanWorktreeCleanup', { olderThanDays: S.wtOlderDays });
+      if (S.wtSeq !== seq) return;
+      S.wtCandidates = Array.isArray(items) ? items : [];
+      S.wtSelected = new Set(S.wtCandidates.filter(c => c.safeToClean).map(c => c.taskId));
+    } catch (err) {
+      if (S.wtSeq !== seq) return;
+      S.wtError = errMsg(err);
+    } finally {
+      if (S.wtSeq === seq) {
+        S.wtLoading = false;
+        renderWorktreeCleanModal();
+      }
+    }
+  }
+
+  function openWorktreeCleanModal() {
+    openModal($('#worktreeCleanModal'));
+    scanWorktreeClean(S.wtOlderDays);
+  }
+
+  /* ========================================================================
+     #10 Automation Preset Template Library
+     ======================================================================== */
+
+  function renderAutomationTemplatesInner() {
+    if (S.autoTemplatesLoading && !S.autoTemplates) {
+      return `<div class="sm-muted">正在加载官方自动化预设模板…</div>`;
+    }
+    const list = S.autoTemplates || [];
+    if (!list.length) {
+      return `<div class="sm-muted">暂无预设模板</div>`;
+    }
+    return `
+      <div class="sm-sec-hd">
+        <span class="sm-sec-title">✨ 快捷预设模板（开箱即用）</span>
+        <span class="sm-muted">支持一键直接启用，或载入编辑器按需微调</span>
+      </div>
+      <div class="sm-auto-tpl-grid">
+        ${list.map(tpl => {
+          const trig = tpl.cronExpr ? `Cron: ${tpl.cronExpr}` : (tpl.intervalMin ? `每 ${tpl.intervalMin} 分钟` : (tpl.triggerType || '定时'));
+          return `
+            <div class="sm-auto-tpl-card">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                <strong style="font-size:12.5px;color:var(--text-1)">${esc(tpl.name)}</strong>
+                <span class="sm-badge-pill accent">${esc(tpl.category || '效率')}</span>
+              </div>
+              <div class="sm-muted" style="font-size:11px">${esc(trig)}</div>
+              <div style="font-size:11.5px;color:var(--text-2);line-height:1.45;flex:1">${esc(tpl.description)}</div>
+              <div style="display:flex;gap:6px;margin-top:2px">
+                <button type="button" class="btn primary sm-mini-btn" style="flex:1;justify-content:center" data-sm-tpl-enable="${esc(tpl.id)}">⚡ 一键启用</button>
+                <button type="button" class="btn sm-mini-btn" data-sm-tpl-load="${esc(tpl.id)}">载入编辑</button>
+              </div>
+            </div>`;
+        }).join('')}
+      </div>`;
+  }
+
+  function renderAutomationTemplatesSlot() {
+    return `<div class="sm-card" id="smAutoTemplates" style="margin-bottom:10px">${renderAutomationTemplatesInner()}</div>`;
+  }
+
+  async function loadAutomationTemplates(force = false) {
+    if (!force && (S.autoTemplates !== null || S.autoTemplatesLoading)) {
+      return S.autoTemplates;
+    }
+    const seq = ++S.autoTemplatesSeq;
+    S.autoTemplatesLoading = true;
+    try {
+      const list = await callBackend('listAutomationTemplates', {});
+      if (S.autoTemplatesSeq !== seq) return null;
+      S.autoTemplates = Array.isArray(list) ? list : [];
+    } catch {
+      if (S.autoTemplatesSeq !== seq) return null;
+      S.autoTemplates = [];
+    } finally {
+      if (S.autoTemplatesSeq === seq) {
+        S.autoTemplatesLoading = false;
+        const slot = $('#smAutoTemplates');
+        if (slot) slot.innerHTML = renderAutomationTemplatesInner();
+      }
+    }
+    return S.autoTemplates;
+  }
+
+  /* ========================================================================
+     Event Delegation & Global Bindings (init)
+     ======================================================================== */
+
+  function openFollowUpDingTalk(taskId, draftText) {
+    const core = C();
+    if (!core?.openDingTalkReplyModal) return;
+    closeModal($('#dispatchModal'));
+    core.openDingTalkReplyModal(taskId);
+    setTimeout(() => {
+      const ta = $('#dtReplyText');
+      if (ta && draftText) {
+        ta.value = draftText;
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.focus();
+      }
+    }, 35);
+  }
+
+  async function handleDocumentClick(e) {
+    const core = C();
+    const target = e.target;
+
+    // Close activity popover when clicking outside
+    const actPop = $('#activityPop');
+    if (actPop?.classList.contains('open') && !target.closest('#activityPop') && !target.closest('#btnActivityBell')) {
+      toggleActivityPopover(false);
+    }
+
+    // Generic modal close
+    const closeBtn = target.closest('[data-sm-close-modal]');
+    if (closeBtn) {
+      closeModal($('#' + closeBtn.dataset.smCloseModal));
+      return;
+    }
+
+    // Activity Popover actions
+    if (target.closest('[data-sm-act-close-pop]')) { toggleActivityPopover(false); return; }
+    const actTabBtn = target.closest('[data-sm-act-tab]');
+    if (actTabBtn) { S.actTab = actTabBtn.dataset.smActTab; renderActivityPopover(); return; }
+
+    const jumpEl = target.closest('[data-sm-jump-task]');
+    if (jumpEl) {
+      toggleActivityPopover(false);
+      jumpToTask(jumpEl.dataset.smJumpTask);
+      return;
+    }
+
+    const actCpBtn = target.closest('[data-sm-act-cp]');
+    if (actCpBtn) {
+      toggleActivityPopover(false);
+      core?.openCheckpointModal(actCpBtn.dataset.smActCp);
+      return;
+    }
+
+    const actCloseBtn = target.closest('[data-sm-act-close]');
+    if (actCloseBtn) {
+      const t = getTaskById(actCloseBtn.dataset.smActClose);
+      if (t) { toggleActivityPopover(false); core?.openCloseTaskModal(t); }
+      return;
+    }
+
+    const actDismissBatchBtn = target.closest('[data-sm-act-dismiss-batch]');
+    if (actDismissBatchBtn) {
+      const mode = actDismissBatchBtn.dataset.smActDismissBatch;
+      const data = collectActivityData();
+      const ids = mode === 'selected'
+        ? data.activeSources.map(it => it.task.id).filter(id => S.actSelected.has(id))
+        : data.activeSources.map(it => it.task.id);
+      if (!ids.length) return;
+      await runGuarded('sm:dismissSrcBatch:' + mode, actDismissBatchBtn, async () => {
+        try {
+          const res = await callBackend('dismissSourceUpdates', { taskIds: ids });
+          ids.forEach(id => S.actSelected.delete(id));
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          updateActivityBellBadge();
+          renderActivityPopover();
+          toast(`已批量忽略 ${Number(res?.dismissed || ids.length)} 条来源动态（可在「已忽略」随时恢复）`);
+        } catch (err) { toast('批量忽略失败：' + errMsg(err), 'warn'); }
+      }, '忽略中…');
+      return;
+    }
+
+    const actDismissBtn = target.closest('[data-sm-act-dismiss]');
+    if (actDismissBtn) {
+      const tid = actDismissBtn.dataset.smActDismiss;
+      await runGuarded('sm:dismissSrc:' + tid, actDismissBtn, async () => {
+        try {
+          S.actSelected.delete(tid);
+          core.setSnapshot(await callBackend('dismissSourceUpdate', { taskId: tid }));
+          updateActivityBellBadge();
+          toast('已忽略该条来源动态（可在「已忽略」随时恢复）');
+        } catch (err) { toast('操作失败：' + errMsg(err), 'warn'); }
+      });
+      return;
+    }
+
+    const actRestoreBtn = target.closest('[data-sm-act-restore]');
+    if (actRestoreBtn) {
+      const tid = actRestoreBtn.dataset.smActRestore;
+      const eid = actRestoreBtn.dataset.smEventId || '';
+      await runGuarded('sm:restoreSrc:' + tid + ':' + eid, actRestoreBtn, async () => {
+        try {
+          core.setSnapshot(await callBackend('restoreSourceNotice', { taskId: tid, eventId: eid }));
+          updateActivityBellBadge();
+          toast('已恢复该条来源动态提醒');
+        } catch (err) { toast('恢复失败：' + errMsg(err), 'warn'); }
+      });
+      return;
+    }
+
+    if (target.closest('[data-sm-act-auto]')) {
+      toggleActivityPopover(false);
+      core?.activatePanel('automations');
+      return;
+    }
+
+    // Enhanced Command Palette clicks
+    const cmdTabBtn = target.closest('[data-sm-cmd-tab]');
+    if (cmdTabBtn) {
+      S.cmdTab = cmdTabBtn.dataset.smCmdTab;
+      S.cmdActiveIdx = 0;
+      renderEnhancedCmdList();
+      if (S.cmdTab === 'fulltext' && S.cmdQuery.trim() && !S.cmdHits.length && !S.cmdLoading) {
+        scheduleGlobalSearch();
+      }
+      $('#cmdInput')?.focus();
+      return;
+    }
+    const cmdItemBtn = target.closest('[data-sm-cmd-idx]');
+    if (cmdItemBtn) {
+      const idx = Number(cmdItemBtn.dataset.smCmdIdx);
+      const item = S.cmdItems[idx];
+      closeModal($('#cmdModal'));
+      if (item?.run) item.run();
+      return;
+    }
+
+    // Quick Capture buttons
+    if (target.closest('[data-sm-open-qc]')) { openQuickCapture(); return; }
+    if (target.closest('[data-sm-qc-clear-img]')) { S.qcImage = null; renderQuickCaptureImageSlot(); return; }
+    const qcParseBtn = target.closest('[data-sm-qc-parse]');
+    if (qcParseBtn) { await runQuickCaptureParse(qcParseBtn); return; }
+    const qcSubmitBtn = target.closest('[data-sm-qc-submit]');
+    if (qcSubmitBtn) { await submitQuickCapture(qcSubmitBtn); return; }
+
+    // Swimlane actions & card jump
+    const swimSrcBtn = target.closest('[data-sm-swim-src]');
+    if (swimSrcBtn) {
+      S.swimSource = swimSrcBtn.dataset.smSwimSrc;
+      $$('[data-sm-swim-src]').forEach(b => b.classList.toggle('active', b.dataset.smSwimSrc === S.swimSource));
+      const board = $('#smSwimBoard');
+      if (board) board.innerHTML = renderSwimlaneBoardInner();
+      return;
+    }
+    const swimCard = target.closest('[data-sm-swim-card]');
+    if (swimCard) { jumpToTask(swimCard.dataset.smSwimCard); return; }
+
+    // Open Batch Close / Worktree Clean / Task Split / Rollback / Inline Diff
+    if (target.closest('[data-sm-open-batch-close], [data-open-batch-close]')) { toggleActivityPopover(false); openBatchCloseModal(); return; }
+    if (target.closest('[data-sm-open-wt-clean]')) { openWorktreeCleanModal(); return; }
+
+    const openSplitBtn = target.closest('[data-sm-open-split]');
+    if (openSplitBtn) { openTaskSplitModal(openSplitBtn.dataset.smOpenSplit); return; }
+
+    const openRollbackBtn = target.closest('[data-sm-open-rollback]');
+    if (openRollbackBtn) { openRollbackModal(openRollbackBtn.dataset.smOpenRollback); return; }
+
+    const openDiffBtn = target.closest('[data-open-diff]');
+    if (openDiffBtn) {
+      const filePath = openDiffBtn.dataset.diffFile || openDiffBtn.dataset.openDiff;
+      const tid = openDiffBtn.dataset.taskId || (openDiffBtn.dataset.diffFile ? openDiffBtn.dataset.openDiff : core?.ui?.selectedId);
+      const targetLine = Number(openDiffBtn.dataset.diffLine || 0);
+      openInlineDiffModal(tid, filePath, targetLine);
+      return;
+    }
+
+    // Inbox smart strip actions
+    const inboxPfBtn = target.closest('[data-sm-inbox-preflight]');
+    if (inboxPfBtn) {
+      const tid = inboxPfBtn.dataset.smInboxPreflight;
+      const t = getTaskById(tid);
+      S.inboxPfLoading[tid] = true;
+      core?.renderFocus();
+      try {
+        S.inboxPfByTask[tid] = await callBackend('analyzeTaskPreflight', { taskId: tid, repoPath: t?.repoPath || '' });
+      } catch (err) {
+        toast('需求体检失败：' + errMsg(err), 'warn');
+      } finally {
+        delete S.inboxPfLoading[tid];
+        core?.renderFocus();
+      }
+      return;
+    }
+
+    const inboxPfClose = target.closest('[data-sm-inbox-pf-close]');
+    if (inboxPfClose) {
+      delete S.inboxPfByTask[inboxPfClose.dataset.smInboxPfClose];
+      core?.renderFocus();
+      return;
+    }
+
+    const toggleDepBtn = target.closest('[data-sm-toggle-dep]');
+    if (toggleDepBtn) {
+      const tid = toggleDepBtn.dataset.smToggleDep;
+      S.depPickerTaskId = S.depPickerTaskId === tid ? '' : tid;
+      core?.renderFocus();
+      return;
+    }
+
+    const saveDepBtn = target.closest('[data-sm-save-dep]');
+    if (saveDepBtn) {
+      const tid = saveDepBtn.dataset.smSaveDep;
+      const dependsOnId = ($('#smInboxDepSel')?.value || '').trim();
+      const autoDispatch = Boolean($('#smInboxDepAuto')?.checked);
+      await runGuarded('sm:setDep:' + tid, saveDepBtn, async () => {
+        try {
+          core.setSnapshot(await callBackend('setTaskDependency', { taskId: tid, dependsOnId, autoDispatch }));
+          S.depPickerTaskId = '';
+          toast(dependsOnId ? '已设置前置任务依赖' : '已清除前置依赖');
+        } catch (err) { toast('设置依赖失败：' + errMsg(err), 'warn'); }
+      });
+      return;
+    }
+
+    const clearDepBtn = target.closest('[data-sm-clear-dep]');
+    if (clearDepBtn) {
+      const tid = clearDepBtn.dataset.smClearDep;
+      await runGuarded('sm:clearDep:' + tid, clearDepBtn, async () => {
+        try {
+          core.setSnapshot(await callBackend('setTaskDependency', { taskId: tid, dependsOnId: '', autoDispatch: false }));
+          toast('已清除前置依赖');
+        } catch (err) { toast('清除失败：' + errMsg(err), 'warn'); }
+      });
+      return;
+    }
+
+    // DingTalk follow-up draft button (from Preflight or Inbox)
+    const followUpBtn = target.closest('[data-sm-followup-dt]');
+    if (followUpBtn) {
+      const tid = followUpBtn.dataset.smFollowupDt;
+      const src = followUpBtn.dataset.smFollowupSrc;
+      const rep = src === 'inbox' ? S.inboxPfByTask[tid] : S.pfCache[`${tid}|${S.pfRepoPath}`];
+      openFollowUpDingTalk(tid, rep?.followUpDraft || '');
+      return;
+    }
+
+    // Dispatch Preflight quick action buttons
+    const applyRepoBtn = target.closest('[data-sm-pf-apply-repo]');
+    if (applyRepoBtn) {
+      const repoVal = applyRepoBtn.dataset.smPfApplyRepo;
+      const sel = $('#pfRepo');
+      if (sel && [...sel.options].some(o => o.value === repoVal)) {
+        sel.value = repoVal;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        toast('已切换到推荐仓库');
+      } else {
+        toast(`推荐仓库：${repoVal}（请先在设置中登记该路径）`, 'warn');
+      }
+      return;
+    }
+
+    if (target.closest('[data-sm-pf-action-wt]')) {
+      S.pfState.useWorktree = true;
+      const cb = $('#smPfUseWorktree');
+      if (cb) cb.checked = true;
+      const rep = S.pfCache[`${S.pfTaskId}|${S.pfRepoPath}`];
+      if ($('#pfSmartSlot')) $('#pfSmartSlot').innerHTML = renderPreflightSlotHTML(S.pfTaskId, rep, false);
+      toast('已勾选独立 Worktree 隔离');
+      return;
+    }
+
+    const pfActionDep = target.closest('[data-sm-pf-action-dep]');
+    if (pfActionDep) {
+      S.pfState.dependsOnTaskId = pfActionDep.dataset.smPfActionDep;
+      S.pfState.autoDispatchOnDep = true;
+      const rep = S.pfCache[`${S.pfTaskId}|${S.pfRepoPath}`];
+      if ($('#pfSmartSlot')) $('#pfSmartSlot').innerHTML = renderPreflightSlotHTML(S.pfTaskId, rep, false);
+      toast('已设为后置依赖并开启自动接力');
+      return;
+    }
+
+    // Task Split Modal buttons
+    const regenBtn = target.closest('[data-sm-split-regen]');
+    if (regenBtn && S.splitTaskId) {
+      await fetchSplitProposal(S.splitTaskId, regenBtn.dataset.smSplitRegen === 'ai');
+      return;
+    }
+    if (target.closest('[data-sm-split-add]')) {
+      S.splitItems.push({ title: '', description: '', acceptance: '', dependsOnIndex: -1 });
+      renderTaskSplitModal();
+      return;
+    }
+    const delSplitBtn = target.closest('[data-sm-split-del]');
+    if (delSplitBtn) {
+      const idx = Number(delSplitBtn.dataset.smSplitDel);
+      S.splitItems.splice(idx, 1);
+      S.splitItems.forEach(it => {
+        if (it.dependsOnIndex === idx) it.dependsOnIndex = -1;
+        else if (it.dependsOnIndex > idx) it.dependsOnIndex--;
+      });
+      renderTaskSplitModal();
+      return;
+    }
+    const applySplitBtn = target.closest('[data-sm-split-apply]');
+    if (applySplitBtn && S.splitTaskId) {
+      const idxMap = new Map();
+      const validItems = [];
+      S.splitItems.forEach((it, origIdx) => {
+        const title = (it.title || '').trim();
+        if (title) {
+          idxMap.set(origIdx, validItems.length);
+          validItems.push({ ...it, title });
+        }
+      });
+      if (!validItems.length) { toast('请至少填写一个子任务标题', 'warn'); return; }
+      validItems.forEach((it, newIdx) => {
+        const origDep = Number(it.dependsOnIndex);
+        if (origDep >= 0 && idxMap.has(origDep) && idxMap.get(origDep) !== newIdx) {
+          it.dependsOnIndex = idxMap.get(origDep);
+        } else {
+          it.dependsOnIndex = -1;
+        }
+      });
+      await runGuarded('sm:applySplit:' + S.splitTaskId, applySplitBtn, async () => {
+        try {
+          const res = await callBackend('applyTaskSplit', { taskId: S.splitTaskId, items: validItems });
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          closeModal($('#taskSplitModal'));
+          closeModal($('#dispatchModal'));
+          toast(`已拆分为 ${(res?.created || validItems).length} 个子任务`);
+        } catch (err) { toast('拆单失败：' + errMsg(err), 'warn'); }
+      }, '拆分中…');
+      return;
+    }
+
+    // Checkpoint Advisor actions
+    const cpAdvBtn = target.closest('[data-sm-cp-advise]');
+    if (cpAdvBtn) {
+      await loadCheckpointAdvice(cpAdvBtn.dataset.smCpAdvise, true);
+      return;
+    }
+    const cpFastBtn = target.closest('[data-sm-cp-fast]');
+    if (cpFastBtn) {
+      const tid = cpFastBtn.dataset.smCpFast;
+      const opt = cpFastBtn.dataset.smCpOpt;
+      await runGuarded('sm:cpFast:' + tid, cpFastBtn, async () => {
+        try {
+          const snap = await callBackend('replyCheckpoint', { taskId: tid, options: [opt], answer: '' });
+          if (snap) core.setSnapshot(snap);
+          closeModal($('#checkpointModal'));
+          toast(`已按推荐方案「${opt}」快速放行`);
+        } catch (err) { toast('放行失败：' + errMsg(err), 'warn'); }
+      }, '放行中…');
+      return;
+    }
+
+    // Review Workbench modal open/close & actions
+    const openWbBtn = target.closest('[data-sm-open-wb], [data-sm-wb-toggle]');
+    if (openWbBtn) {
+      const tid = openWbBtn.dataset.smOpenWb || openWbBtn.dataset.smWbToggle;
+      if (tid) openReviewWorkbenchModal(tid);
+      return;
+    }
+    if (target.closest('[data-sm-close-wb]')) {
+      closeModal($('#reviewWorkbenchModal'));
+      S.wbModalTaskId = '';
+      return;
+    }
+
+    const devopsRefreshBtn = target.closest('[data-sm-devops-refresh], [data-sm-files-refresh]');
+    if (devopsRefreshBtn) {
+      const isFilesOnly = Boolean(devopsRefreshBtn.dataset.smFilesRefresh);
+      const tid = devopsRefreshBtn.dataset.smDevopsRefresh || devopsRefreshBtn.dataset.smFilesRefresh;
+      S.devopsLoading[tid] = true;
+      if (core?.ui?.selectedId === tid) core?.renderFocus();
+      refreshReviewWorkbenchModal();
+      try {
+        const res = await callBackend('getTaskDevOpsStatus', { taskId: tid, forceRefresh: true });
+        if (res?.snapshot) core?.setSnapshot(res.snapshot);
+        toast(isFilesOnly ? '已重新扫描关联仓库与代码改动' : '已刷新云效 MR、流水线与代码改动');
+      } catch (err) {
+        toast((isFilesOnly ? '刷新改动失败：' : '刷新流水线失败：') + errMsg(err), 'warn');
+      } finally {
+        delete S.devopsLoading[tid];
+        if (core?.ui?.selectedId === tid) core?.renderFocus();
+        refreshReviewWorkbenchModal();
+      }
+      return;
+    }
+
+    const devopsFixBtn = target.closest('[data-sm-devops-fix]');
+    if (devopsFixBtn) {
+      const tid = devopsFixBtn.dataset.smDevopsFix;
+      const t = getTaskById(tid);
+      const log = (t?.devOps?.failureLogTail || '').split(/\r?\n/).slice(-30).join('\n').trim();
+      const fixMsg = `云效流水线构建失败，请根据以下报错日志定位并修复：\n${log || '请检查最近一次流水线构建报错'}`;
+      const useRework = Boolean(t && (t.st === 'review' || t.st === 'shelved' || t.st === 'failed') && !(t.detachable && t.sessionId));
+      await runGuarded('sm:fixPipe:' + tid, devopsFixBtn, async () => {
+        try {
+          const snap = useRework
+            ? await callBackend('reviewRework', { taskId: tid, feedback: fixMsg, stationId: '' })
+            : await callBackend('sendSteer', { taskId: tid, text: fixMsg });
+          if (snap) core.setSnapshot(snap);
+          closeModal($('#reviewWorkbenchModal'));
+          S.wbModalTaskId = '';
+          toast('已将流水线报错发给智能体修复');
+        } catch (err) { toast('发送失败：' + errMsg(err), 'warn'); }
+      }, '发送中…');
+      return;
+    }
+
+    const crossRevBtn = target.closest('[data-sm-cross-review]');
+    if (crossRevBtn) {
+      const tid = crossRevBtn.dataset.smCrossReview;
+      S.crossReviewLoading[tid] = true;
+      if (core?.ui?.selectedId === tid) core?.renderFocus();
+      refreshReviewWorkbenchModal();
+      try {
+        const res = await callBackend('runCrossReview', { taskId: tid, useAi: true });
+        if (res?.snapshot) core?.setSnapshot(res.snapshot);
+        const cnt = (res?.findings || []).length;
+        toast(cnt ? `独立复审完成，发现 ${cnt} 项待关注问题` : '独立复审通过，未发现明显风险 ✓');
+      } catch (err) {
+        toast('独立复审失败：' + errMsg(err), 'warn');
+      } finally {
+        delete S.crossReviewLoading[tid];
+        if (core?.ui?.selectedId === tid) core?.renderFocus();
+        refreshReviewWorkbenchModal();
+      }
+      return;
+    }
+
+    const fixFindingBtn = target.closest('[data-sm-fix-finding]');
+    if (fixFindingBtn) {
+      const tid = fixFindingBtn.dataset.smFixFinding;
+      const idx = Number(fixFindingBtn.dataset.smFindingIdx);
+      const t = getTaskById(tid);
+      const f = (t?.reviewFindings || [])[idx];
+      if (!f) return;
+      const loc = f.file ? `${f.file}${f.line ? ':' + f.line : ''}` : '';
+      const msg = `请修复独立复审发现的问题：\n【${f.title}】${loc ? ` (${loc})` : ''}\n${f.detail || ''}${f.suggestion ? `\n建议：${f.suggestion}` : ''}`;
+      const useRework = Boolean(t && (t.st === 'review' || t.st === 'shelved' || t.st === 'failed') && !(t.detachable && t.sessionId));
+      await runGuarded(`sm:fixFinding:${tid}:${idx}`, fixFindingBtn, async () => {
+        try {
+          const snap = useRework
+            ? await callBackend('reviewRework', { taskId: tid, feedback: msg, stationId: '' })
+            : await callBackend('sendSteer', { taskId: tid, text: msg });
+          if (snap) core.setSnapshot(snap);
+          closeModal($('#reviewWorkbenchModal'));
+          S.wbModalTaskId = '';
+          toast('已将该复审项发给智能体修复');
+        } catch (err) { toast('发送失败：' + errMsg(err), 'warn'); }
+      }, '发送中…');
+      return;
+    }
+
+    const genClBtn = target.closest('[data-sm-gen-checklist]');
+    if (genClBtn) {
+      const tid = genClBtn.dataset.smGenChecklist;
+      S.checklistLoading[tid] = true;
+      if (core?.ui?.selectedId === tid) core?.renderFocus();
+      refreshReviewWorkbenchModal();
+      try {
+        S.checklistByTask[tid] = await callBackend('generateReviewChecklist', { taskId: tid, useAi: true });
+        toast('已生成需求验收对照清单');
+      } catch (err) {
+        toast('生成验收清单失败：' + errMsg(err), 'warn');
+      } finally {
+        delete S.checklistLoading[tid];
+        if (core?.ui?.selectedId === tid) core?.renderFocus();
+        refreshReviewWorkbenchModal();
+      }
+      return;
+    }
+
+    // Inline Diff Modal actions
+    const diffNavBtn = target.closest('[data-sm-diff-nav]');
+    if (diffNavBtn) {
+      const delta = Number(diffNavBtn.dataset.smDiffNav || 0);
+      const t = getTaskById(S.diffTaskId);
+      const files = t?.files || [];
+      const curIdx = files.findIndex(f => f.name === S.diffFilePath);
+      const nextIdx = curIdx + delta;
+      if (nextIdx >= 0 && nextIdx < files.length) {
+        openInlineDiffModal(S.diffTaskId, files[nextIdx].name, 0);
+      }
+      return;
+    }
+
+    const diffCopyBtn = target.closest('[data-sm-diff-copy]');
+    if (diffCopyBtn) {
+      const diffTxt = S.diffData?.diff || '';
+      if (diffTxt) {
+        const done = () => {
+          diffCopyBtn.textContent = '已复制 ✓';
+          setTimeout(() => { if (diffCopyBtn.isConnected) diffCopyBtn.textContent = '复制 Diff'; }, 1200);
+        };
+        callBackend('copyText', { text: diffTxt })
+          .then(done)
+          .catch(() => navigator.clipboard?.writeText(diffTxt).then(done).catch(() => toast('复制失败', 'warn')));
+      }
+      return;
+    }
+
+    const diffRowEl = target.closest('[data-sm-diff-row]');
+    if (diffRowEl) {
+      const rIdx = Number(diffRowEl.dataset.smDiffRow);
+      S.diffOpenRowIdx = (rIdx < 0 || S.diffOpenRowIdx === rIdx) ? -1 : rIdx;
+      renderInlineDiffModal(true);
+      if (S.diffOpenRowIdx >= 0) {
+        setTimeout(() => {
+          const ta = $('#smDiffLineComment');
+          if (ta) { ta.scrollIntoView({ block: 'nearest' }); ta.focus(); }
+        }, 20);
+      }
+      return;
+    }
+
+    const diffSendBtn = target.closest('[data-sm-diff-send]');
+    if (diffSendBtn) {
+      const line = Number(diffSendBtn.dataset.smDiffSend);
+      const comment = ($('#smDiffLineComment')?.value || '').trim();
+      if (!comment) { toast('请先输入批注意见', 'warn'); return; }
+      await runGuarded('sm:lineReview', diffSendBtn, async () => {
+        try {
+          const snap = await callBackend('sendLineReviewFeedback', {
+            taskId: S.diffTaskId,
+            filePath: S.diffFilePath,
+            line,
+            comment,
+          });
+          if (snap) core.setSnapshot(snap);
+          S.diffOpenRowIdx = -1;
+          closeModal($('#inlineDiffModal'));
+          toast(`已将 ${S.diffFilePath}:${line} 的批注打回给智能体修改`);
+        } catch (err) { toast('打回失败：' + errMsg(err), 'warn'); }
+      }, '打回中…');
+      return;
+    }
+
+    // Rollback Confirm
+    const confirmRbBtn = target.closest('[data-sm-confirm-rollback]');
+    if (confirmRbBtn) {
+      const tid = confirmRbBtn.dataset.smConfirmRollback;
+      await runGuarded('sm:rollback:' + tid, confirmRbBtn, async () => {
+        try {
+          const res = await callBackend('rollbackAgentChanges', { taskId: tid });
+          delete S.checklistByTask[tid];
+          delete S.workbenchAutoProbed[tid];
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          closeModal($('#rollbackModal'));
+          toast(res?.result?.summary || '已安全回滚智能体改动');
+        } catch (err) { toast('回滚失败：' + errMsg(err), 'warn'); }
+      }, '回滚中…');
+      return;
+    }
+
+    // Batch Close actions
+    if (target.closest('[data-sm-bc-toggle-all]')) {
+      const allChecked = S.batchCloseOrder.length > 0 && S.batchCloseOrder.every(id => S.batchCloseRows[id]?.checked);
+      S.batchCloseOrder.forEach(id => { if (S.batchCloseRows[id]) S.batchCloseRows[id].checked = !allChecked; });
+      renderBatchCloseModal();
+      return;
+    }
+    const bcAiBtn = target.closest('[data-sm-bc-ai]');
+    if (bcAiBtn) {
+      await generateBatchCloseNoteFor(bcAiBtn.dataset.smBcAi);
+      return;
+    }
+    if (target.closest('[data-sm-bc-ai-all]')) {
+      const sel = S.batchCloseOrder.filter(id => S.batchCloseRows[id]?.checked);
+      await Promise.all(sel.map(id => generateBatchCloseNoteFor(id)));
+      return;
+    }
+    const bcSubmitBtn = target.closest('[data-sm-bc-submit]');
+    if (bcSubmitBtn) {
+      const items = S.batchCloseOrder
+        .filter(id => S.batchCloseRows[id]?.checked)
+        .map(id => ({
+          taskId: id,
+          note: S.batchCloseRows[id].note || '',
+          syncRemote: Boolean(S.batchCloseRows[id].syncRemote),
+          action: 'close',
+        }));
+      if (!items.length) return;
+      await runGuarded('sm:batchClose', bcSubmitBtn, async () => {
+        try {
+          const res = await callBackend('batchCloseTasks', { items });
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          closeModal($('#batchCloseModal'));
+          const ok = Number(res?.result?.succeeded || 0);
+          const fail = Number(res?.result?.failed || 0);
+          toast(fail ? `批量完结完成：成功 ${ok} 项，失败 ${fail} 项` : `已成功批量完结 ${ok} 项任务`, fail ? 'warn' : undefined);
+        } catch (err) { toast('批量完结失败：' + errMsg(err), 'warn'); }
+      }, '完结中…');
+      return;
+    }
+
+    // Quality Radar & Lessons actions
+    const radarDayBtn = target.closest('[data-sm-radar-days]');
+    if (radarDayBtn) {
+      S.radarUserPickedDays = true;
+      await loadQualityRadar(Number(radarDayBtn.dataset.smRadarDays), true);
+      return;
+    }
+    if (target.closest('[data-sm-radar-refresh]')) { await loadQualityRadar(S.radarDays, true); return; }
+    if (target.closest('[data-sm-lesson-add-toggle]')) {
+      S.radarAddingLesson = !S.radarAddingLesson;
+      const host = $('#smQualityRadar');
+      if (host) host.innerHTML = renderQualityRadarInner();
+      return;
+    }
+    if (target.closest('[data-sm-lesson-cancel]')) {
+      S.radarAddingLesson = false;
+      const host = $('#smQualityRadar');
+      if (host) host.innerHTML = renderQualityRadarInner();
+      return;
+    }
+    const saveLessonBtn = target.closest('[data-sm-lesson-save]');
+    if (saveLessonBtn) {
+      const title = ($('#smLessonTitle')?.value || '').trim();
+      const project = ($('#smLessonProject')?.value || '').trim();
+      const rule = ($('#smLessonRule')?.value || '').trim();
+      if (!title || !rule) { toast('请填写规范标题与规则内容', 'warn'); return; }
+      await runGuarded('sm:saveLesson', saveLessonBtn, async () => {
+        try {
+          await callBackend('saveQualityLesson', { id: '', project, repo: '', title, rule, enabled: true });
+          S.radarAddingLesson = false;
+          toast('已保存质量避坑规范');
+          await loadQualityRadar(S.radarDays, true);
+        } catch (err) { toast('保存失败：' + errMsg(err), 'warn'); }
+      }, '保存中…');
+      return;
+    }
+    const analyzeLessonBtn = target.closest('[data-sm-lesson-analyze]');
+    if (analyzeLessonBtn) {
+      await runGuarded('sm:analyzeLessons', analyzeLessonBtn, async () => {
+        try {
+          const res = await callBackend('analyzeReworkLessons', { useAi: true });
+          const cnt = (res?.lessons || []).length;
+          toast(cnt ? `已复盘提炼 ${cnt} 条避坑教训（${res?.engine || 'AI'}）` : '暂无新的可提炼返工教训');
+          await loadQualityRadar(S.radarDays, true);
+        } catch (err) { toast('复盘失败：' + errMsg(err), 'warn'); }
+      }, '复盘中…');
+      return;
+    }
+    const delLessonBtn = target.closest('[data-sm-lesson-del]');
+    if (delLessonBtn) {
+      const id = delLessonBtn.dataset.smLessonDel;
+      await runGuarded('sm:delLesson:' + id, delLessonBtn, async () => {
+        try {
+          const next = await callBackend('deleteQualityLesson', { id });
+          if (S.radarData) S.radarData.lessons = Array.isArray(next) ? next : [];
+          const host = $('#smQualityRadar');
+          if (host) host.innerHTML = renderQualityRadarInner();
+          toast('已删除避坑规范');
+        } catch (err) { toast('删除失败：' + errMsg(err), 'warn'); }
+      });
+      return;
+    }
+
+    // Worktree Cleanup Modal actions
+    if (target.closest('[data-sm-wt-select-safe]')) {
+      S.wtSelected = new Set((S.wtCandidates || []).filter(c => c.safeToClean).map(c => c.taskId));
+      renderWorktreeCleanModal();
+      return;
+    }
+    const wtCleanBtn = target.closest('[data-sm-wt-clean]');
+    if (wtCleanBtn) {
+      const taskIds = (S.wtCandidates || []).filter(c => c.safeToClean && S.wtSelected.has(c.taskId)).map(c => c.taskId);
+      if (!taskIds.length) return;
+      await runGuarded('sm:wtClean', wtCleanBtn, async () => {
+        try {
+          const res = await callBackend('cleanWorktreeCandidates', { taskIds });
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          const freed = fmtBytes(res?.result?.freedBytes || 0);
+          toast(res?.result?.summary || `已安全清理 ${taskIds.length} 个工作区，释放 ${freed}`);
+          await scanWorktreeClean(S.wtOlderDays);
+        } catch (err) { toast('清理失败：' + errMsg(err), 'warn'); }
+      }, '清理中…');
+      return;
+    }
+
+    // Automation Templates actions
+    const tplEnableBtn = target.closest('[data-sm-tpl-enable]');
+    if (tplEnableBtn) {
+      const tpl = (S.autoTemplates || []).find(x => x.id === tplEnableBtn.dataset.smTplEnable);
+      if (!tpl?.rule) return;
+      const rule = JSON.parse(JSON.stringify(tpl.rule));
+      rule.id = '';
+      rule.enabled = true;
+      await runGuarded('sm:tplEnable:' + tpl.id, tplEnableBtn, async () => {
+        try {
+          const saved = await callBackend('saveAutomation', rule);
+          if (core?.ui && saved?.id) {
+            core.ui.autoSelectedId = saved.id;
+            core.ui.autoDraft = JSON.parse(JSON.stringify(saved));
+          }
+          await core?.loadAutomationsData(true);
+          toast(`已一键启用自动化「${tpl.name}」`);
+        } catch (err) { toast('启用失败：' + errMsg(err), 'warn'); }
+      }, '启用中…');
+      return;
+    }
+
+    const tplLoadBtn = target.closest('[data-sm-tpl-load]');
+    if (tplLoadBtn) {
+      const tpl = (S.autoTemplates || []).find(x => x.id === tplLoadBtn.dataset.smTplLoad);
+      if (!tpl?.rule || !core) return;
+      const draft = JSON.parse(JSON.stringify(tpl.rule));
+      draft.id = '';
+      core.ui.autoSelectedId = '';
+      core.ui.autoDraft = draft;
+      core.ui.autoTab = 'editor';
+      core.renderAutomationsPanel($('#mainStage'));
+      toast(`已载入模板「${tpl.name}」，可按需调整后保存`);
+      return;
+    }
+
+    // Onboarding 3-step wizard actions
+    const obRoleBtn = target.closest('[data-ob-role]');
+    if (obRoleBtn) {
+      S.obRole = obRoleBtn.dataset.obRole || 'ops';
+      renderOnboardingModal();
+      return;
+    }
+    const obStepEl = target.closest('[data-ob-step]');
+    if (obStepEl) {
+      captureOnboardingInputs();
+      S.obStep = Number(obStepEl.dataset.obStep) || 1;
+      renderOnboardingModal();
+      return;
+    }
+    if (target.id === 'obPrevBtn') {
+      captureOnboardingInputs();
+      S.obStep = Math.max(1, S.obStep - 1);
+      renderOnboardingModal();
+      return;
+    }
+    if (target.id === 'obNextBtn') {
+      captureOnboardingInputs();
+      S.obStep = Math.min(3, S.obStep + 1);
+      renderOnboardingModal();
+      return;
+    }
+    if (target.id === 'obSkipBtn') {
+      await finishOnboardingWizard(true);
+      return;
+    }
+    if (target.id === 'obFinishBtn') {
+      captureOnboardingInputs();
+      await finishOnboardingWizard(false);
+      return;
+    }
+    if (target.id === 'obTestCloudBtn') {
+      captureOnboardingInputs();
+      S.obCloudTesting = true;
+      S.obCloudTestRes = null;
+      renderOnboardingModal();
+      try {
+        const res = await callBackend('testCloudAI', {
+          protocol: S.obCloudProto || 'openai',
+          baseUrl: S.obCloudBase || '',
+          apiKey: S.obCloudKey || '',
+          model: S.obCloudModel || '',
+        });
+        S.obCloudTestRes = res || { ok: false, error: '无返回结果' };
+        toast(S.obCloudTestRes.ok ? `云端 AI 连通成功（${S.obCloudTestRes.latencyMs || 0}ms）` : ('连接失败：' + (S.obCloudTestRes.error || '未知错误')));
+      } catch (err) {
+        S.obCloudTestRes = { ok: false, error: errMsg(err) };
+      } finally {
+        S.obCloudTesting = false;
+        renderOnboardingModal();
+      }
+      return;
+    }
+    if (target.id === 'obImportPresetBtn') {
+      const inp = $('#obImportPresetFile');
+      if (inp) {
+        inp.value = '';
+        inp.onchange = async () => {
+          const f = inp.files?.[0];
+          if (!f) return;
+          try {
+            const text = await f.text();
+            const res = await callBackend('importTeamPreset', { json: text, completeOnboarding: false });
+            if (res?.snapshot) core?.setSnapshot(res.snapshot);
+            const p = res?.preset || {};
+            if (p.defaultRole) S.obRole = p.defaultRole;
+            S.obImportedFeatures = p.features || null;
+            if (p.cloudAiProtocol) S.obCloudProto = p.cloudAiProtocol;
+            if (p.cloudAiBaseUrl) S.obCloudBase = p.cloudAiBaseUrl;
+            if (p.cloudAiModel) S.obCloudModel = p.cloudAiModel;
+            if (p.includeSharedApiKey && p.sharedCloudAiApiKey) S.obCloudKey = p.sharedCloudAiApiKey;
+            toast(`已载入团队模板「${p.presetName || f.name}」，可直接核对后进入`);
+            renderOnboardingModal();
+          } catch (err) {
+            toast('导入团队模板失败：' + errMsg(err), 'warn');
+          }
+        };
+        inp.click();
+      }
+      return;
+    }
+    const obOpenSet = target.closest('[data-ob-open-settings]');
+    if (obOpenSet) {
+      captureOnboardingInputs();
+      S.obReturnOnSettingsClose = true;
+      closeModal($('#onboardingModal'));
+      core?.openSettingsModal?.(obOpenSet.dataset.obOpenSettings);
+      return;
+    }
+  }
+
+  function handleDocumentInput(e) {
+    const t = e.target;
+    if (t.id === 'smWbFileFilter') {
+      const q = String(t.value || '').trim().toLowerCase();
+      const wrap = t.parentElement?.querySelector('.sm-wb-files-wrap');
+      if (wrap) {
+        wrap.querySelectorAll('.sm-file-chip').forEach(btn => {
+          const fp = String(btn.dataset.openDiff || btn.textContent || '').toLowerCase();
+          btn.style.display = (!q || fp.includes(q)) ? '' : 'none';
+        });
+      }
+      return;
+    }
+    if (t.matches('[data-sm-swim-search]')) {
+      S.swimSearch = t.value;
+      const board = $('#smSwimBoard');
+      if (board) board.innerHTML = renderSwimlaneBoardInner();
+      return;
+    }
+    if (t.matches('[data-sm-split-field]')) {
+      const idx = Number(t.dataset.smSplitIdx);
+      const field = t.dataset.smSplitField;
+      if (S.splitItems[idx]) {
+        S.splitItems[idx][field] = field === 'dependsOnIndex' ? Number(t.value) : t.value;
+      }
+      return;
+    }
+    if (t.matches('[data-sm-bc-note]')) {
+      const id = t.dataset.smBcNote;
+      if (S.batchCloseRows[id]) S.batchCloseRows[id].note = t.value;
+      return;
+    }
+  }
+
+  async function handleDocumentChange(e) {
+    const t = e.target;
+    const core = C();
+
+    // Dispatch modal repo changed -> re-run preflight conflict/repo check
+    if (t.id === 'pfRepo' && $('#dispatchModal')?.classList.contains('open') && S.pfTaskId) {
+      loadPreflightReport(S.pfTaskId, t.value);
+      return;
+    }
+
+    if (t.id === 'smPfDepSel') { S.pfState.dependsOnTaskId = t.value || ''; return; }
+    if (t.id === 'smPfDepAuto') { S.pfState.autoDispatchOnDep = Boolean(t.checked); return; }
+    if (t.id === 'smPfUseWorktree') { S.pfState.useWorktree = Boolean(t.checked); return; }
+    if (t.id === 'smPfAutoCrossReview') { S.pfState.autoCrossReview = Boolean(t.checked); return; }
+    if (t.matches('[data-sm-pf-ref]')) {
+      S.pfState.referenceTaskIds = $$('[data-sm-pf-ref]').filter(cb => cb.checked).map(cb => cb.dataset.smPfRef);
+      return;
+    }
+
+    if (t.matches('[data-sm-split-field="dependsOnIndex"]')) {
+      const idx = Number(t.dataset.smSplitIdx);
+      if (S.splitItems[idx]) S.splitItems[idx].dependsOnIndex = Number(t.value);
+      return;
+    }
+
+    if (t.id === 'smDiffFileSel') {
+      openInlineDiffModal(S.diffTaskId, t.value);
+      return;
+    }
+
+    if (t.matches('[data-sm-act-check]')) {
+      const id = t.dataset.smActCheck;
+      if (t.checked) S.actSelected.add(id); else S.actSelected.delete(id);
+      renderActivityPopover();
+      return;
+    }
+    if (t.matches('[data-sm-act-select-all]')) {
+      const data = collectActivityData();
+      if (t.checked) data.activeSources.forEach(it => S.actSelected.add(it.task.id));
+      else S.actSelected.clear();
+      renderActivityPopover();
+      return;
+    }
+
+    if (t.matches('[data-sm-bc-check]')) {
+      const id = t.dataset.smBcCheck;
+      if (S.batchCloseRows[id]) S.batchCloseRows[id].checked = Boolean(t.checked);
+      renderBatchCloseModal();
+      return;
+    }
+    if (t.matches('[data-sm-bc-sync]')) {
+      const id = t.dataset.smBcSync;
+      if (S.batchCloseRows[id]) S.batchCloseRows[id].syncRemote = Boolean(t.checked);
+      return;
+    }
+
+    if (t.id === 'smWtDaysSel') {
+      await scanWorktreeClean(Number(t.value));
+      return;
+    }
+    if (t.matches('[data-sm-wt-check]')) {
+      const id = t.dataset.smWtCheck;
+      if (t.checked) S.wtSelected.add(id); else S.wtSelected.delete(id);
+      renderWorktreeCleanModal();
+      return;
+    }
+
+    if (t.matches('[data-sm-lesson-toggle]')) {
+      const id = t.dataset.smLessonToggle;
+      const ls = (S.radarData?.lessons || []).find(l => l.id === id);
+      if (!ls) return;
+      const prev = ls.enabled;
+      ls.enabled = Boolean(t.checked);
+      try {
+        await callBackend('saveQualityLesson', {
+          id: ls.id,
+          project: ls.project || '',
+          repo: ls.repo || '',
+          title: ls.title,
+          rule: ls.rule,
+          enabled: ls.enabled,
+          evidenceCount: Number(ls.evidenceCount || 0),
+          sourceTaskIds: Array.isArray(ls.sourceTaskIds) ? ls.sourceTaskIds : [],
+        });
+        toast(ls.enabled ? '已启用该避坑规范' : '已停用该避坑规范');
+      } catch (err) {
+        ls.enabled = prev;
+        toast('更新状态失败：' + errMsg(err), 'warn');
+      }
+      const host = $('#smQualityRadar');
+      if (host) host.innerHTML = renderQualityRadarInner();
+      return;
+    }
+  }
+
+  function handleWindowKeydownCapture(e) {
+    if (e.isComposing || e.keyCode === 229) return;
+    const core = C();
+    const topModal = core?.getTopOpenModal ? core.getTopOpenModal() : null;
+
+    // Enhanced Command Palette navigation
+    const cmdModal = $('#cmdModal');
+    if (cmdModal?.classList.contains('open') && (!topModal || topModal === cmdModal) && $('#cmdList')?.dataset?.smartEnhanced === '1') {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (S.cmdItems.length) {
+          S.cmdActiveIdx = (S.cmdActiveIdx + 1) % S.cmdItems.length;
+          renderEnhancedCmdList();
+        }
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (S.cmdItems.length) {
+          S.cmdActiveIdx = (S.cmdActiveIdx - 1 + S.cmdItems.length) % S.cmdItems.length;
+          renderEnhancedCmdList();
+        }
+        return;
+      }
+      if (e.key === 'Enter') {
+        if (e.target?.closest?.('[data-sm-cmd-tab]')) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const item = S.cmdItems[S.cmdActiveIdx];
+        closeModal(cmdModal);
+        if (item?.run) item.run();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeModal(cmdModal);
+        return;
+      }
+    }
+
+    // Quick Capture submit shortcut (Ctrl+Enter or Enter inside single-line input)
+    const qcModal = $('#quickCaptureModal');
+    if (qcModal?.classList.contains('open') && (!topModal || topModal === qcModal)) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submitQuickCapture($('#smQcSubmitBtn'));
+        return;
+      }
+      if (e.key === 'Enter' && e.target?.tagName === 'INPUT') {
+        e.preventDefault();
+        submitQuickCapture($('#smQcSubmitBtn'));
+        return;
+      }
+    }
+
+    // Inline diff comment Ctrl+Enter submit & keyboard file switching ([ / ] or Alt+Arrow)
+    const diffModal = $('#inlineDiffModal');
+    if (diffModal?.classList.contains('open') && (!topModal || topModal === diffModal)) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && e.target?.id === 'smDiffLineComment') {
+        e.preventDefault();
+        $('[data-sm-diff-send]')?.click();
+        return;
+      }
+      const inField = e.target && (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT');
+      if (!inField && (e.key === '[' || (e.altKey && e.key === 'ArrowLeft'))) {
+        e.preventDefault();
+        $('#inlineDiffModal [data-sm-diff-nav="-1"]:not(:disabled)')?.click();
+        return;
+      }
+      if (!inField && (e.key === ']' || (e.altKey && e.key === 'ArrowRight'))) {
+        e.preventDefault();
+        $('#inlineDiffModal [data-sm-diff-nav="1"]:not(:disabled)')?.click();
+        return;
+      }
+    }
+
+    // Escape closes activity popover or topmost smart modal without double-closing modals underneath
+    if (e.key === 'Escape') {
+      // Let higher-layer popovers/menus (global right-click menu, date picker, slash menu, overflow menu) handle Esc first!
+      if ($('#globalCtxMenu')?.classList.contains('open')
+        || $('#taskCtxMenu')?.classList.contains('open')
+        || $('#dtPickerPop')?.classList.contains('open')
+        || $('#inlineEditPop')?.classList.contains('open')
+        || document.querySelector('.term-slash-menu.open, .sb-more-menu.open')) {
+        return;
+      }
+      if (S.actOpen || $('#activityPop')?.classList.contains('open')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toggleActivityPopover(false);
+        return;
+      }
+      const smartModals = ['inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal', 'quickCaptureModal', 'reviewWorkbenchModal'];
+      if (core?.getTopOpenModal) {
+        const top = core.getTopOpenModal();
+        if (top && smartModals.includes(top.id)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          closeModal(top);
+          if (top.id === 'reviewWorkbenchModal') S.wbModalTaskId = '';
+          return;
+        }
+      } else {
+        for (const mid of smartModals) {
+          const m = $('#' + mid);
+          if (m?.classList.contains('open')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            closeModal(m);
+            if (mid === 'reviewWorkbenchModal') S.wbModalTaskId = '';
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  function handleDocumentPaste(e) {
+    if (!$('#quickCaptureModal')?.classList.contains('open')) return;
+    const items = [...(e.clipboardData?.items || [])];
+    const imgItem = items.find(it => it.type && it.type.startsWith('image/'));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx < 0) return;
+      const ext = (file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+      S.qcImage = {
+        name: file.name || `capture-${Date.now()}.${ext}`,
+        mimeType: file.type || 'image/png',
+        dataBase64: dataUrl.slice(commaIdx + 1),
+        dataUrl,
+      };
+      renderQuickCaptureImageSlot();
+      toast('已捕获剪贴板截图，入单时自动挂载');
+    };
+    reader.readAsDataURL(file);
+  }
+
+  /* ========================================================================
+     3-Step First-Run Onboarding Wizard (Role Profile + Sources + Cloud AI)
+     ======================================================================== */
+
+  function captureOnboardingInputs() {
+    if ($('#obCloudProto')) S.obCloudProto = $('#obCloudProto').value || 'openai';
+    if ($('#obCloudBase')) S.obCloudBase = $('#obCloudBase').value.trim();
+    if ($('#obCloudKey')) S.obCloudKey = $('#obCloudKey').value.trim();
+    if ($('#obCloudModel')) S.obCloudModel = $('#obCloudModel').value.trim();
+    if ($('#obApplyTplCb')) S.obApplyTemplates = Boolean($('#obApplyTplCb').checked);
+  }
+
+  function onSettingsModalClosed() {
+    if (!S.obReturnOnSettingsClose) return;
+    S.obReturnOnSettingsClose = false;
+    setTimeout(() => {
+      renderOnboardingModal();
+      openModal($('#onboardingModal'));
+    }, 60);
+  }
+
+  function openOnboardingWizard(allowClose = true) {
+    const core = C();
+    const cfg = core?.ui?.snap?.settings || {};
+    S.obStep = 1;
+    // On a brand-new first run (allowClose === false), default highlight to zero-setup 'ops' so Skip never traps a non-dev user!
+    S.obRole = allowClose
+      ? (cfg.roleProfile && cfg.roleProfile !== 'custom' ? cfg.roleProfile : (core?.getRoleProfile?.() || 'dev'))
+      : 'ops';
+    S.obImportedFeatures = null;
+    const hasCustomTpls = Array.isArray(cfg.promptTemplates) && cfg.promptTemplates.length > 0;
+    S.obApplyTemplates = !allowClose || !hasCustomTpls;
+    S.obCloudProto = cfg.cloudAiProtocol || 'openai';
+    S.obCloudBase = cfg.cloudAiBaseUrl || cfg.polishBaseUrl || '';
+    S.obCloudKey = '';
+    S.obCloudModel = cfg.cloudAiModel || cfg.polishModel || '';
+    S.obCloudTestRes = null;
+    S.obCloudTesting = false;
+    S.obSaving = false;
+    S.obCanClose = Boolean(allowClose);
+    renderOnboardingModal();
+    openModal($('#onboardingModal'));
+  }
+
+  async function finishOnboardingWizard(skipped) {
+    if (S.obSaving) return;
+    S.obSaving = true;
+    renderOnboardingModal();
+    const core = C();
+    try {
+      const role = S.obRole || 'ops';
+      const payload = {
+        roleProfile: role,
+        applyPromptTemplates: !skipped && Boolean(S.obApplyTemplates),
+        completeOnboarding: true,
+      };
+      if (S.obImportedFeatures) {
+        payload.features = S.obImportedFeatures;
+      }
+      if (!skipped) {
+        if (S.obCloudProto) payload.cloudAiProtocol = S.obCloudProto;
+        if (S.obCloudBase) payload.cloudAiBaseUrl = S.obCloudBase;
+        if (S.obCloudKey) payload.cloudAiApiKey = S.obCloudKey;
+        if (S.obCloudModel) payload.cloudAiModel = S.obCloudModel;
+      }
+      const snap = await callBackend('applyRoleProfile', payload);
+      if (snap) core?.setSnapshot(snap);
+      closeModal($('#onboardingModal'));
+      toast('配置已生效，欢迎使用星舵！随时可在「设置 → 模式与协作」调整');
+    } catch (err) {
+      toast('保存引导配置失败：' + errMsg(err), 'warn');
+    } finally {
+      S.obSaving = false;
+      if ($('#onboardingModal')?.classList.contains('open')) renderOnboardingModal();
+    }
+  }
+
+  function renderOnboardingModal() {
+    const modal = $('#onboardingModal');
+    const box = ensureModalBox(modal, 'onboard-box');
+    if (!box) return;
+    const core = C();
+    const cfg = core?.ui?.snap?.settings || {};
+    const srcs = core?.ui?.snap?.sources || [];
+    const stations = core?.ui?.snap?.stations || [];
+    const roles = core?.ROLE_META || [];
+    const featMap = core?.DEFAULT_FEATURES_BY_ROLE?.[S.obRole] || {};
+    const findSrc = id => srcs.find(s => s.id === id) || { ready: false };
+    const dtReady = findSrc('dingtalk_t3').ready;
+    const didaReady = findSrc('dida365').ready;
+    const yxReady = findSrc('yunxiao').ready;
+    const cliReadyCnt = stations.filter(s => s.id !== 'cloud_ai' && !s.isCustom && s.ready).length;
+
+    const steps = [
+      { n: 1, title: '选择你的岗位模式' },
+      { n: 2, title: '接入消息与待办' },
+      { n: 3, title: '配置 AI 助手' },
+    ];
+
+    let bodyHtml = '';
+    if (S.obStep === 1) {
+      bodyHtml = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div class="sm-muted">星舵会根据岗位自动裁剪不需要的按钮与术语；也可以直接导入同事分享的团队配置模板。</div>
+          <div>
+            <button type="button" class="btn" id="obImportPresetBtn" style="height:28px;font-size:12px">导入团队配置 (.json)</button>
+            <input type="file" id="obImportPresetFile" accept=".json,application/json" style="display:none" />
+          </div>
+        </div>
+        <div class="role-grid">
+          ${roles.map(r => `
+            <button type="button" class="role-card ${S.obRole === r.id ? 'active' : ''}" data-ob-role="${esc(r.id)}">
+              <div class="role-card-hd">
+                <span class="role-card-title">${esc(r.title)}</span>
+                <span class="role-card-badge">${S.obRole === r.id ? '已选择 ✓' : esc(r.badge)}</span>
+              </div>
+              <div class="role-card-desc">${esc(r.desc)}</div>
+            </button>`).join('')}
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
+          <input type="checkbox" id="obApplyTplCb" ${S.obApplyTemplates ? 'checked' : ''} />
+          <span>同时装载该岗位的常用 AI 快捷指令模板（推荐）</span>
+        </label>`;
+    } else if (S.obStep === 2) {
+      bodyHtml = `
+        <div class="sm-muted">所有来源都是可选的——你可以先跳过直接当「本地待办 + AI 助手」使用，之后随时到设置页补充。</div>
+        <div class="ob-src-card">
+          <div class="ob-src-info">
+            <strong>钉钉消息自动建待办 · ${dtReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
+            <span>自动识别群聊 @我 与私聊任务，支持一键 AI 润色后直接回复钉钉。</span>
+          </div>
+          <button type="button" class="btn" data-ob-open-settings="dingtalk">${dtReady ? '查看配置' : '去扫码 / 配置'}</button>
+        </div>
+        <div class="ob-src-card">
+          <div class="ob-src-info">
+            <strong>滴答清单双向同步 · ${didaReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
+            <span>同步清单任务与截止时间，在星舵里修改时间或完结会双向回写滴答。</span>
+          </div>
+          <button type="button" class="btn" data-ob-open-settings="dida">${didaReady ? '查看配置' : '去授权'}</button>
+        </div>
+        ${featMap.yunxiaoSource ? `
+        <div class="ob-src-card">
+          <div class="ob-src-info">
+            <strong>云效需求 / 缺陷同步 · ${yxReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
+            <span>自动同步指派给你的云效工作项，验收完成后可一键流转状态并发表评论。</span>
+          </div>
+          <button type="button" class="btn" data-ob-open-settings="yunxiao">${yxReady ? '查看配置' : '去配置'}</button>
+        </div>` : ''}`;
+    } else {
+      const testRes = S.obCloudTestRes;
+      bodyHtml = `
+        ${S.obRole === 'dev' ? `
+          <div class="ob-src-card">
+            <div class="ob-src-info">
+              <strong>本地研发工位（Orca / Claude / Codex / AGY 等）</strong>
+              <span>当前已探测到 ${cliReadyCnt} 个可用本地工位；下方也可顺手配置一个免环境的云端 AI 助手备用。</span>
+            </div>
+            <button type="button" class="btn" data-ob-open-settings="stations">管理工位</button>
+          </div>` : `
+          <div class="sm-muted">填写一个大模型 API 接口（如公司统一中转地址、DeepSeek、OpenAI 或 Anthropic），无需安装任何开发软件就能直接让 AI 帮你写文档、理需求、拆待办与起草回复。</div>`}
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label><span>接口协议</span></label>
+            <select class="native-sel" id="obCloudProto">
+              <option value="openai" ${S.obCloudProto !== 'anthropic' ? 'selected' : ''}>OpenAI 兼容</option>
+              <option value="anthropic" ${S.obCloudProto === 'anthropic' ? 'selected' : ''}>Anthropic 兼容</option>
+            </select>
+          </div>
+          <div class="s-field">
+            <label><span>模型名称</span></label>
+            <input class="native-input" id="obCloudModel" style="font-family:var(--font-mono);font-size:12px" value="${esc(S.obCloudModel)}" placeholder="如 gpt-4o-mini / deepseek-chat" />
+          </div>
+        </div>
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label><span>API Base URL</span></label>
+            <input class="native-input" id="obCloudBase" style="font-family:var(--font-mono);font-size:12px" value="${esc(S.obCloudBase)}" placeholder="如 https://api.openai.com/v1" />
+          </div>
+          <div class="s-field">
+            <label><span>API Key</span></label>
+            <input class="native-input" id="obCloudKey" type="password" value="${esc(S.obCloudKey)}" placeholder="${cfg.hasCloudAiApiKey ? '已保存密钥（留空保持不变）' : '输入 API Key（可留空稍后填）'}" />
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn" id="obTestCloudBtn" ${S.obCloudTesting ? 'disabled' : ''}>${S.obCloudTesting ? '测试中…' : '测试连通性'}</button>
+          ${testRes ? `<span style="font-size:11.5px;color:${testRes.ok ? 'var(--ok)' : 'var(--danger)'}">${testRes.ok ? `✓ 连通成功（${esc(testRes.model || '')} · ${testRes.latencyMs || 0}ms）` : `✕ ${esc(testRes.error || '连接失败')}`}</span>` : ''}
+        </div>`;
+    }
+
+    box.innerHTML = `
+      <div class="modal-hd">
+        <div>
+          <h3>欢迎使用星舵 StarHelm</h3>
+          <p>3 步定制你的个人工作台，随时可在「设置 → 模式与协作」修改</p>
+        </div>
+        ${S.obCanClose ? `<button type="button" class="icon-btn" data-sm-close-modal="onboardingModal">✕</button>` : ''}
+      </div>
+      <div class="onboard-steps">
+        ${steps.map(st => `
+          <div class="onboard-step ${S.obStep === st.n ? 'active' : (S.obStep > st.n ? 'done' : '')}" data-ob-step="${st.n}" style="cursor:pointer">
+            <span class="ob-num">${S.obStep > st.n ? '✓' : st.n}</span>
+            <span>${esc(st.title)}</span>
+          </div>`).join('')}
+      </div>
+      <div class="onboard-body">${bodyHtml}</div>
+      <div class="modal-ft">
+        <button type="button" class="btn" id="obSkipBtn" ${S.obSaving ? 'disabled' : ''}>先跳过，稍后在设置里配</button>
+        <div style="display:flex;gap:7px">
+          ${S.obStep > 1 ? `<button type="button" class="btn" id="obPrevBtn" ${S.obSaving ? 'disabled' : ''}>上一步</button>` : ''}
+          ${S.obStep < 3
+            ? `<button type="button" class="btn primary" id="obNextBtn">下一步 →</button>`
+            : `<button type="button" class="btn primary" id="obFinishBtn" ${S.obSaving ? 'disabled' : ''}>${S.obSaving ? '正在保存…' : '完成并进入星舵 ✓'}</button>`}
+        </div>
+      </div>`;
+  }
+
+  function init() {
+    if (S.initialized) return;
+    S.initialized = true;
+
+    const core = C();
+    const bindBackdrop = (id, fn) => {
+      const el = $('#' + id);
+      if (!el) return;
+      if (core?.bindSafeBackdropDismiss) core.bindSafeBackdropDismiss(el, fn);
+      else el.addEventListener('click', ev => { if (ev.target === el) fn(); });
+    };
+
+    ['quickCaptureModal', 'reviewWorkbenchModal', 'inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal'].forEach(id => {
+      bindBackdrop(id, () => {
+        closeModal($('#' + id));
+        if (id === 'reviewWorkbenchModal') S.wbModalTaskId = '';
+      });
+    });
+    bindBackdrop('onboardingModal', () => { if (S.obCanClose) closeModal($('#onboardingModal')); });
+
+    $('#btnActivityBell')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      toggleActivityPopover();
+    });
+    $('#btnQuickCapture')?.addEventListener('click', () => openQuickCapture());
+
+    document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('input', handleDocumentInput);
+    document.addEventListener('change', handleDocumentChange);
+    document.addEventListener('paste', handleDocumentPaste);
+    window.addEventListener('keydown', handleWindowKeydownCapture, true);
+
+    // Swimlane HTML5 Drag & Drop delegation
+    document.addEventListener('dragstart', e => {
+      const card = e.target?.closest?.('[data-sm-swim-card]');
+      if (!card) return;
+      S.swimDragId = card.dataset.smSwimCard || '';
+      card.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', S.swimDragId);
+      }
+    });
+    document.addEventListener('dragend', () => {
+      S.swimDragId = '';
+      $$('.sm-swim-card.is-dragging').forEach(el => el.classList.remove('is-dragging'));
+      $$('.sm-swim-col.is-drop-over').forEach(el => el.classList.remove('is-drop-over'));
+    });
+    document.addEventListener('dragover', e => {
+      const col = e.target?.closest?.('[data-sm-swim-drop]');
+      if (!col || !S.swimDragId) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      $$('.sm-swim-col.is-drop-over').forEach(el => { if (el !== col) el.classList.remove('is-drop-over'); });
+      col.classList.add('is-drop-over');
+    });
+    document.addEventListener('dragleave', e => {
+      const col = e.target?.closest?.('[data-sm-swim-drop]');
+      if (col && !col.contains(e.relatedTarget)) col.classList.remove('is-drop-over');
+    });
+    document.addEventListener('drop', e => {
+      const col = e.target?.closest?.('[data-sm-swim-drop]');
+      if (!col) return;
+      e.preventDefault();
+      col.classList.remove('is-drop-over');
+      const tid = S.swimDragId || e.dataTransfer?.getData('text/plain') || '';
+      S.swimDragId = '';
+      if (tid) handleSwimlaneDrop(tid, col.dataset.smSwimDrop);
+    });
+
+    updateActivityBellBadge();
+  }
+
+  window.StarHelmSmart = {
+    init,
+    updateActivityBellBadge,
+    toggleActivityPopover,
+    renderActivityPopover,
+    openEnhancedCommandPalette,
+    openQuickCapture,
+    renderSwimlanePanel,
+    renderInboxSmartStrip,
+    renderPreflightSmartSlot,
+    loadPreflightReport,
+    collectPreflightExtras,
+    openTaskSplitModal,
+    renderCheckpointAdvisorSlot,
+    loadCheckpointAdvice,
+    renderReviewWorkbench,
+    renderReviewWorkbenchTrigger,
+    openReviewWorkbenchModal,
+    refreshReviewWorkbenchModal,
+    openInlineDiffModal,
+    openRollbackModal,
+    openBatchCloseModal,
+    renderQualityRadarSlot,
+    loadQualityRadar,
+    openWorktreeCleanModal,
+    openOnboardingWizard,
+    onSettingsModalClosed,
+    renderAutomationTemplatesSlot,
+    loadAutomationTemplates,
+  };
+
+  if (window.StarHelmCore) init();
+})();

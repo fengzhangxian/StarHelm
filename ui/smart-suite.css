@@ -1,0 +1,1405 @@
+/* ==========================================================================
+   StarHelm Smart Suite — Unified Native Desktop Stylesheet
+   Single source of truth for all .sm-* components and topbar activity center.
+   Aligned with StarHelm v5 surface tokens and WCAG AA contrast across both
+   Dark ([data-mode="dark"]) and Light ([data-mode="light"]) themes.
+   ========================================================================== */
+
+/* ==========================================================================
+   0. Shared Thin Scrollbars & Keyframes
+   ========================================================================== */
+.sm-act-body::-webkit-scrollbar,
+.sm-swim-board::-webkit-scrollbar,
+.sm-swim-col-body::-webkit-scrollbar,
+.sm-diff-wrap::-webkit-scrollbar,
+.sm-wb-body pre::-webkit-scrollbar,
+.sm-radar-wrap ::-webkit-scrollbar,
+.sm-qc-modal-box .modal-body::-webkit-scrollbar,
+.sm-split-modal-box .modal-body::-webkit-scrollbar,
+.sm-rollback-modal-box .modal-body::-webkit-scrollbar,
+.sm-bc-modal-box .modal-body::-webkit-scrollbar,
+.sm-wt-modal-box .modal-body::-webkit-scrollbar {
+  width: 5px;
+  height: 6px;
+}
+
+.sm-act-body::-webkit-scrollbar-track,
+.sm-swim-board::-webkit-scrollbar-track,
+.sm-swim-col-body::-webkit-scrollbar-track,
+.sm-diff-wrap::-webkit-scrollbar-track,
+.sm-wb-body pre::-webkit-scrollbar-track,
+.sm-radar-wrap ::-webkit-scrollbar-track,
+.sm-qc-modal-box .modal-body::-webkit-scrollbar-track,
+.sm-split-modal-box .modal-body::-webkit-scrollbar-track,
+.sm-rollback-modal-box .modal-body::-webkit-scrollbar-track,
+.sm-bc-modal-box .modal-body::-webkit-scrollbar-track,
+.sm-wt-modal-box .modal-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sm-act-body::-webkit-scrollbar-thumb,
+.sm-swim-board::-webkit-scrollbar-thumb,
+.sm-swim-col-body::-webkit-scrollbar-thumb,
+.sm-diff-wrap::-webkit-scrollbar-thumb,
+.sm-wb-body pre::-webkit-scrollbar-thumb,
+.sm-radar-wrap ::-webkit-scrollbar-thumb,
+.sm-qc-modal-box .modal-body::-webkit-scrollbar-thumb,
+.sm-split-modal-box .modal-body::-webkit-scrollbar-thumb,
+.sm-rollback-modal-box .modal-body::-webkit-scrollbar-thumb,
+.sm-bc-modal-box .modal-body::-webkit-scrollbar-thumb,
+.sm-wt-modal-box .modal-body::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb, rgba(148, 163, 184, 0.24));
+  border-radius: 999px;
+}
+
+.sm-act-body::-webkit-scrollbar-thumb:hover,
+.sm-swim-board::-webkit-scrollbar-thumb:hover,
+.sm-swim-col-body::-webkit-scrollbar-thumb:hover,
+.sm-diff-wrap::-webkit-scrollbar-thumb:hover,
+.sm-wb-body pre::-webkit-scrollbar-thumb:hover,
+.sm-radar-wrap ::-webkit-scrollbar-thumb:hover,
+.sm-qc-modal-box .modal-body::-webkit-scrollbar-thumb:hover,
+.sm-split-modal-box .modal-body::-webkit-scrollbar-thumb:hover,
+.sm-rollback-modal-box .modal-body::-webkit-scrollbar-thumb:hover,
+.sm-bc-modal-box .modal-body::-webkit-scrollbar-thumb:hover,
+.sm-wt-modal-box .modal-body::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hi, rgba(148, 163, 184, 0.44));
+}
+
+@keyframes smFlashPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(var(--warn-rgb, 229, 170, 66), 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(var(--warn-rgb, 229, 170, 66), 0.16);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(var(--warn-rgb, 229, 170, 66), 0);
+  }
+}
+
+/* ==========================================================================
+   1. Shared Smart Suite Primitives
+   ========================================================================== */
+.sm-badge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: calc(11px * var(--font-scale, 1));
+  font-weight: 500;
+  line-height: 1.4;
+  border: 1px solid var(--line);
+  background: var(--surf-sub);
+  color: var(--text-2);
+  white-space: nowrap;
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+a.sm-badge-pill:hover {
+  border-color: var(--accent-border);
+  filter: brightness(1.06);
+}
+
+.sm-badge-pill.ok {
+  color: var(--ok);
+  border-color: rgba(var(--ok-rgb, 79, 208, 139), 0.36);
+  background: rgba(var(--ok-rgb, 79, 208, 139), 0.12);
+}
+
+.sm-badge-pill.warn {
+  color: var(--warn);
+  border-color: rgba(var(--warn-rgb, 229, 170, 66), 0.4);
+  background: rgba(var(--warn-rgb, 229, 170, 66), 0.13);
+}
+
+.sm-badge-pill.danger {
+  color: var(--danger);
+  border-color: rgba(var(--danger-rgb, 255, 156, 165), 0.42);
+  background: rgba(var(--danger-rgb, 255, 156, 165), 0.13);
+}
+
+.sm-badge-pill.accent {
+  color: var(--accent-text, var(--accent));
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+[data-mode="light"] .sm-badge-pill {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+[data-mode="light"] .sm-badge-pill.ok {
+  background: rgba(var(--ok-rgb, 15, 99, 57), 0.10);
+  border-color: rgba(var(--ok-rgb, 15, 99, 57), 0.28);
+}
+
+[data-mode="light"] .sm-badge-pill.warn {
+  background: rgba(var(--warn-rgb, 133, 74, 6), 0.11);
+  border-color: rgba(var(--warn-rgb, 133, 74, 6), 0.30);
+}
+
+[data-mode="light"] .sm-badge-pill.danger {
+  background: rgba(var(--danger-rgb, 168, 36, 50), 0.10);
+  border-color: rgba(var(--danger-rgb, 168, 36, 50), 0.30);
+}
+
+[data-mode="light"] .sm-badge-pill.accent {
+  color: var(--accent);
+}
+
+.sm-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  font-size: calc(11.2px * var(--font-scale, 1));
+  font-weight: 500;
+  line-height: 1;
+  border-radius: 6px;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.sm-mini-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.sm-card {
+  background: var(--surf-card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+[data-mode="light"] .sm-card {
+  background: var(--surf-elev-solid);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+.sm-sec-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sm-sec-title {
+  font-size: calc(12.2px * var(--font-scale, 1));
+  font-weight: 600;
+  color: var(--text-1);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  letter-spacing: -0.005em;
+}
+
+.sm-muted {
+  font-size: calc(11.4px * var(--font-scale, 1));
+  color: var(--text-3);
+  line-height: 1.45;
+}
+
+.sm-empty {
+  padding: 20px 14px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: calc(12px * var(--font-scale, 1));
+  line-height: 1.5;
+}
+
+/* ==========================================================================
+   2. Topbar Global Activity Bell, Quick Capture & Activity Popover
+   ========================================================================== */
+.tb-bell-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  --app-region: no-drag;
+}
+
+.tb-bell-btn,
+#btnActivityBell,
+#btnQuickCapture {
+  --app-region: no-drag;
+}
+
+.tb-bell-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: calc(12px * var(--font-scale, 1));
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.tb-bell-btn:hover {
+  background: var(--hover-rgba, rgba(255, 255, 255, 0.06));
+  border-color: var(--line);
+  color: var(--text-1);
+}
+
+.tb-bell-btn:active {
+  transform: scale(0.96);
+}
+
+.tb-bell-btn[aria-expanded="true"],
+.tb-bell-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-1);
+}
+
+.tb-bell-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.tb-bell-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #16090c;
+  font-size: 9.8px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  border: 1.5px solid var(--surf-elev-solid);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+[data-mode="light"] .tb-bell-badge {
+  color: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+}
+
+.tb-bell-badge:empty,
+.tb-bell-badge.is-empty,
+.tb-bell-badge[data-count="0"] {
+  display: none;
+}
+
+#activityPop,
+.activity-pop {
+  position: fixed;
+  top: 46px;
+  right: 16px;
+  z-index: 210;
+  width: min(432px, calc(100vw - 24px));
+  max-height: min(74vh, 600px);
+  display: none;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--line-hi);
+  background: var(--surf-elev-solid);
+  color: var(--text-1);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 0 var(--accent-top-line, var(--line-hi));
+  overflow: hidden;
+  --app-region: no-drag;
+}
+
+[data-mode="light"] #activityPop,
+[data-mode="light"] .activity-pop {
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.06);
+}
+
+#activityPop.open,
+.activity-pop.open {
+  display: flex;
+  animation: menuPopIn 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+body.has-open-modal #activityPop,
+body.has-open-modal .activity-pop {
+  display: none !important;
+}
+
+.sm-act-hd {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surf-sub);
+}
+
+[data-mode="light"] .sm-act-hd {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.sm-act-tabs {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surf-elev-solid);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sm-act-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.sm-act-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sm-act-item {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: var(--surf-sub);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+}
+
+.sm-act-item:hover {
+  border-color: var(--line-hi);
+  background: var(--hover-rgba, rgba(255, 255, 255, 0.05));
+}
+
+[data-mode="light"] .sm-act-item {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+[data-mode="light"] .sm-act-item:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+.sm-act-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sm-act-title {
+  font-size: calc(12.2px * var(--font-scale, 1));
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.sm-act-title:hover {
+  color: var(--accent-text, var(--accent));
+}
+
+.sm-act-msg {
+  font-size: calc(11.6px * var(--font-scale, 1));
+  color: var(--text-2);
+  line-height: 1.48;
+  word-break: break-word;
+}
+
+.sm-act-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+/* ==========================================================================
+   3. Enhanced Command Palette & Full-Text Search
+   ========================================================================== */
+.sm-cmd-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px 8px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.sm-cmd-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-1);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.sm-cmd-item:hover,
+.sm-cmd-item.active {
+  background: var(--sel-rgba);
+  border-color: var(--accent-border);
+}
+
+.sm-cmd-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sm-cmd-lbl {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: calc(12.6px * var(--font-scale, 1));
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+.sm-cmd-snip {
+  font-size: calc(11.2px * var(--font-scale, 1));
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 2px;
+}
+
+.cmd-mark {
+  background: var(--accent-soft);
+  color: var(--text-1);
+  border-radius: 3px;
+  padding: 0 3px;
+  font-weight: 600;
+}
+
+[data-mode="light"] .cmd-mark {
+  background: rgba(var(--accent-rgb, 37, 99, 235), 0.16);
+  color: var(--accent);
+}
+
+/* ==========================================================================
+   4. Quick Capture Floating Modal
+   ========================================================================== */
+.sm-qc-modal-box {
+  width: min(590px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+
+.sm-qc-img-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surf-sub);
+  transition: border-color 0.14s ease;
+}
+
+.sm-qc-img-preview:hover {
+  border-color: var(--line-hi);
+}
+
+.sm-qc-img-preview img {
+  width: 58px;
+  height: 42px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  flex-shrink: 0;
+  background: var(--surf-card);
+}
+
+/* ==========================================================================
+   5. Swimlane Kanban Board
+   ========================================================================== */
+.sm-swim-wrap {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 13px 16px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sm-swim-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sm-swim-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sm-swim-board {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(220px, 1fr));
+  gap: 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 4px;
+}
+
+.sm-swim-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--surf-sub);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  overflow: hidden;
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+[data-mode="light"] .sm-swim-col {
+  background: rgba(15, 23, 42, 0.032);
+}
+
+.sm-swim-col.is-drop-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.sm-swim-col-hd {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 11px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surf-card);
+  font-size: calc(12.2px * var(--font-scale, 1));
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+[data-mode="light"] .sm-swim-col-hd {
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.sm-swim-col-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sm-swim-card {
+  background: var(--surf-card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.13s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.sm-swim-card:hover {
+  border-color: var(--line-hi);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22);
+}
+
+[data-mode="light"] .sm-swim-card {
+  background: var(--surf-elev-solid);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+[data-mode="light"] .sm-swim-card:hover {
+  border-color: var(--accent-border);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.10);
+}
+
+.sm-swim-card.is-dragging {
+  opacity: 0.45;
+  transform: scale(0.98);
+}
+
+.sm-swim-card-title {
+  font-size: calc(12.2px * var(--font-scale, 1));
+  font-weight: 500;
+  color: var(--text-1);
+  line-height: 1.44;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.sm-swim-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: calc(10.8px * var(--font-scale, 1));
+  color: var(--text-3);
+}
+
+/* ==========================================================================
+   6. Inbox Smart Strip & Dispatch Preflight Panel
+   ========================================================================== */
+.sm-inbox-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surf-sub);
+  margin: 8px 0;
+}
+
+[data-mode="light"] .sm-inbox-strip {
+  background: rgba(15, 23, 42, 0.028);
+}
+
+.sm-inbox-strip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pf-smart-panel,
+#pfSmartSlot {
+  width: 100%;
+}
+
+.sm-pf-box {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surf-sub);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 6px;
+}
+
+[data-mode="light"] .sm-pf-box {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.sm-clarity-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+  flex: 1;
+  min-width: 84px;
+}
+
+.sm-clarity-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ok);
+  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease;
+}
+
+.sm-clarity-fill.good,
+.sm-clarity-fill.ok {
+  background: var(--ok);
+}
+
+.sm-clarity-fill.warn {
+  background: var(--warn);
+}
+
+.sm-clarity-fill.sparse {
+  background: var(--danger);
+}
+
+.sm-conflict-card {
+  border: 1px solid rgba(var(--danger-rgb, 255, 156, 165), 0.42);
+  border-left: 3px solid var(--danger);
+  background: rgba(var(--danger-rgb, 255, 156, 165), 0.09);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sm-conflict-card.medium {
+  border-color: rgba(var(--warn-rgb, 229, 170, 66), 0.42);
+  border-left-color: var(--warn);
+  background: rgba(var(--warn-rgb, 229, 170, 66), 0.09);
+}
+
+[data-mode="light"] .sm-conflict-card {
+  background: rgba(var(--danger-rgb, 168, 36, 50), 0.06);
+}
+
+[data-mode="light"] .sm-conflict-card.medium {
+  background: rgba(var(--warn-rgb, 133, 74, 6), 0.07);
+}
+
+/* ==========================================================================
+   7. AI Task Split Modal
+   ========================================================================== */
+.sm-split-modal-box {
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+
+.sm-split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sm-split-item {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 11px;
+  background: var(--surf-sub);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.14s ease;
+}
+
+.sm-split-item:hover {
+  border-color: var(--line-hi);
+}
+
+[data-mode="light"] .sm-split-item {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+/* ==========================================================================
+   8. Checkpoint AI Copilot & Terminal Key Anchors
+   ========================================================================== */
+.sm-cp-advisor {
+  border: 1px solid var(--accent-border);
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 9px;
+  padding: 9px 11px;
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+[data-mode="light"] .sm-cp-advisor {
+  background: rgba(var(--accent-rgb, 37, 99, 235), 0.07);
+}
+
+.sm-cp-advisor-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: calc(12px * var(--font-scale, 1));
+  color: var(--text-1);
+  line-height: 1.48;
+}
+
+.s-dot.accent { background: var(--accent); }
+
+#dispatchModal .modal-col-side { gap: 8px; }
+#dispatchModal .pf-smart-panel { margin-top: 2px; }
+
+/* ==========================================================================
+   9. Review & Active Workbench Card
+   ========================================================================== */
+.sm-wb-card {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surf-card);
+  overflow: hidden;
+  margin: 8px 0;
+  transition: border-color 0.15s ease;
+}
+
+[data-mode="light"] .sm-wb-card {
+  background: var(--surf-elev-solid);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+.sm-wb-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  cursor: pointer;
+  background: var(--surf-sub);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+  transition: background 0.14s ease;
+}
+
+.sm-wb-hd:hover {
+  background: var(--hover-rgba, rgba(255, 255, 255, 0.05));
+}
+
+[data-mode="light"] .sm-wb-hd {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+[data-mode="light"] .sm-wb-hd:hover {
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.sm-wb-body {
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.sm-wb-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sm-wb-sec:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.sm-wb-files-wrap {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-height: 152px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.sm-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surf-sub);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--font-scale, 1));
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+}
+
+.sm-file-chip:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.sm-file-chip:active {
+  transform: scale(0.98);
+}
+
+[data-mode="light"] .sm-file-chip {
+  background: rgba(15, 23, 42, 0.035);
+}
+
+[data-mode="light"] .sm-file-chip:hover {
+  background: rgba(var(--accent-rgb, 37, 99, 235), 0.10);
+}
+
+/* Plan A: Compact Trigger Button + Wide Review Workbench Modal */
+.sm-wb-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sm-wb-trigger-btn.is-warn {
+  border-color: rgba(var(--warn-rgb, 229, 170, 66), 0.45);
+  color: var(--warn);
+}
+.sm-wb-trigger-btn.is-danger {
+  border-color: rgba(var(--danger-rgb, 255, 156, 165), 0.48);
+  color: var(--danger);
+}
+.sm-wb-trigger-btn.is-ok {
+  border-color: rgba(var(--ok-rgb, 74, 222, 128), 0.42);
+}
+#reviewWorkbenchModal .modal-box {
+  width: clamp(760px, 80vw, 1180px);
+  max-width: calc(100vw - 36px);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.sm-wb-modal-body {
+  padding: 16px 20px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  user-select: text;
+}
+#reviewWorkbenchModal .sm-wb-files-wrap {
+  max-height: 280px;
+}
+
+/* ==========================================================================
+   10. Inline Colored Diff Modal (Crisp Dark & Light Mode Syntax Highlights)
+   ========================================================================== */
+.sm-diff-modal-box {
+  width: min(1020px, calc(100vw - 32px));
+  max-height: min(88vh, calc(100vh - 32px));
+  display: flex;
+  flex-direction: column;
+}
+
+.sm-diff-wrap {
+  flex: 1;
+  min-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surf-sub);
+  font-family: var(--font-mono);
+  font-size: calc(11.6px * var(--font-scale, 1));
+  user-select: text;
+}
+
+[data-mode="light"] .sm-diff-wrap {
+  background: #ffffff;
+  border-color: var(--line-hi);
+}
+
+.sm-diff-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.sm-diff-tbl td {
+  padding: 1.5px 9px;
+  vertical-align: top;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.58;
+  tab-size: 4;
+}
+
+.sm-diff-ln {
+  width: 50px;
+  text-align: right;
+  color: var(--text-3);
+  user-select: none;
+  cursor: pointer;
+  border-right: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.sm-diff-ln:hover {
+  color: var(--accent-text, var(--accent));
+  background: var(--accent-soft);
+}
+
+/* Default / Dark Mode Diff Colors — crisp pastel highlights */
+.sm-diff-row {
+  color: var(--text-2);
+  transition: background 0.08s ease;
+}
+
+.sm-diff-row:hover {
+  background: var(--hover-rgba, rgba(255, 255, 255, 0.04));
+}
+
+.sm-diff-row.is-meta {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-3);
+  font-style: italic;
+}
+
+.sm-diff-row.is-add {
+  background: rgba(74, 222, 128, 0.12);
+  color: #bbf7d0;
+}
+
+.sm-diff-row.is-add:hover {
+  background: rgba(74, 222, 128, 0.19);
+}
+
+.sm-diff-row.is-add .sm-diff-ln {
+  background: rgba(74, 222, 128, 0.16);
+  color: #86efac;
+}
+
+.sm-diff-row.is-del {
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+
+.sm-diff-row.is-del:hover {
+  background: rgba(248, 113, 113, 0.19);
+}
+
+.sm-diff-row.is-del .sm-diff-ln {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+}
+
+.sm-diff-row.is-hunk {
+  background: rgba(34, 211, 238, 0.11);
+  color: #67e8f9;
+  font-weight: 600;
+}
+
+.sm-diff-row.is-hunk .sm-diff-ln {
+  background: rgba(34, 211, 238, 0.14);
+  color: #67e8f9;
+}
+
+/* Light Mode Diff Colors — high-contrast dark ink on soft translucent bands */
+[data-mode="light"] .sm-diff-row {
+  color: var(--text-1);
+}
+
+[data-mode="light"] .sm-diff-row:hover {
+  background: rgba(15, 23, 42, 0.035);
+}
+
+[data-mode="light"] .sm-diff-row.is-meta {
+  background: rgba(15, 23, 42, 0.04);
+  color: var(--text-3);
+}
+
+[data-mode="light"] .sm-diff-row.is-add {
+  background: rgba(34, 197, 94, 0.14);
+  color: #166534;
+}
+
+[data-mode="light"] .sm-diff-row.is-add:hover {
+  background: rgba(34, 197, 94, 0.22);
+}
+
+[data-mode="light"] .sm-diff-row.is-add .sm-diff-ln {
+  background: rgba(34, 197, 94, 0.20);
+  color: #15803d;
+}
+
+[data-mode="light"] .sm-diff-row.is-del {
+  background: rgba(239, 68, 68, 0.14);
+  color: #991b1b;
+}
+
+[data-mode="light"] .sm-diff-row.is-del:hover {
+  background: rgba(239, 68, 68, 0.22);
+}
+
+[data-mode="light"] .sm-diff-row.is-del .sm-diff-ln {
+  background: rgba(239, 68, 68, 0.20);
+  color: #b91c1c;
+}
+
+[data-mode="light"] .sm-diff-row.is-hunk {
+  background: rgba(6, 182, 212, 0.12);
+  color: #0e7490;
+}
+
+.sm-diff-row.is-target-line {
+  background: rgba(var(--accent-rgb, 68, 102, 238), 0.22) !important;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+[data-mode="light"] .sm-diff-row.is-target-line {
+  background: rgba(var(--accent-rgb, 37, 99, 235), 0.16) !important;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.sm-act-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surf-sub);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+[data-mode="light"] .sm-act-batch-bar {
+  background: rgba(15, 23, 42, 0.03);
+}
+.sm-act-selall {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.sm-act-chk {
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+.sm-act-item.is-selected {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surf-card));
+}
+
+[data-mode="light"] .sm-diff-row.is-hunk .sm-diff-ln {
+  background: rgba(6, 182, 212, 0.17);
+  color: #0e7490;
+}
+
+.sm-diff-comment-row td {
+  background: var(--surf-elev-solid);
+  padding: 10px 12px;
+  border-top: 1px solid var(--accent-border);
+  border-bottom: 1px solid var(--accent-border);
+  border-left: 3px solid var(--accent);
+  font-family: var(--font-sans);
+}
+
+/* ==========================================================================
+   11. Rollback, Batch Close & Worktree Cleanup Modals
+   ========================================================================== */
+.sm-rollback-modal-box {
+  width: min(650px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+
+.sm-bc-modal-box {
+  width: min(780px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+
+.sm-bc-row {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: var(--surf-sub);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.14s ease;
+}
+
+.sm-bc-row:hover {
+  border-color: var(--line-hi);
+}
+
+[data-mode="light"] .sm-bc-row {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.sm-wt-modal-box {
+  width: min(740px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+
+.sm-wt-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surf-sub);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.sm-wt-row:hover {
+  border-color: var(--line-hi);
+}
+
+[data-mode="light"] .sm-wt-row {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+/* ==========================================================================
+   12. Quality & Anti-Rework Radar + Automation Preset Templates
+   ========================================================================== */
+.sm-radar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.sm-kpi-grid,
+.sm-qr-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.sm-kpi-card {
+  background: var(--surf-card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.sm-kpi-card:hover {
+  border-color: var(--line-hi);
+}
+
+[data-mode="light"] .sm-kpi-card {
+  background: var(--surf-elev-solid);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+.sm-kpi-val {
+  font-size: calc(21px * var(--font-scale, 1));
+  font-weight: 700;
+  color: var(--text-1);
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.sm-radar-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.sm-auto-tpl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.sm-auto-tpl-card {
+  background: var(--surf-sub);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+.sm-auto-tpl-card:hover {
+  border-color: var(--accent-border);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16);
+}
+
+[data-mode="light"] .sm-auto-tpl-card {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+[data-mode="light"] .sm-auto-tpl-card:hover {
+  background: var(--surf-elev-solid);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.09);
+}
+
+/* ==========================================================================
+   13. Responsive Breakpoints
+   ========================================================================== */
+@media (max-width: 1120px) {
+  .sm-swim-board {
+    grid-template-columns: repeat(5, minmax(210px, 1fr));
+  }
+}
+
+@media (max-width: 960px) {
+  .sm-kpi-grid,
+  .sm-qr-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sm-radar-cols {
+    grid-template-columns: 1fr;
+  }
+  .sm-auto-tpl-grid {
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .sm-split-grid,
+  .sm-kpi-grid,
+  .sm-qr-kpi-grid,
+  .sm-auto-tpl-grid {
+    grid-template-columns: 1fr;
+  }
+  .sm-swim-board {
+    grid-template-columns: repeat(5, minmax(225px, 1fr));
+  }
+}

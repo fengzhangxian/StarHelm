@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"starhelm/internal/domain"
 )
@@ -122,6 +123,20 @@ func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
 			t.Fatalf("missing expected orca flag %q in %v", want, orcaArgs)
 		}
 	}
+	// Explicit spec.SubAgent MUST override dynamic defaultAgent so dispatch never drifts between claude and antigravity
+	explicitOrcaArgs := buildOrcaLaunchArgs(RunSpec{
+		TaskID:   "t100",
+		SubAgent: "antigravity",
+		Model:    "gemini-4-neon-high",
+		Effort:   "high",
+	}, "", orcaLaunchTarget{WorktreeSelector: "id:wt-123"}, "claude")
+	idxAgent := slices.Index(explicitOrcaArgs, "--agent")
+	if idxAgent < 0 || idxAgent+1 >= len(explicitOrcaArgs) || explicitOrcaArgs[idxAgent+1] != "antigravity" {
+		t.Fatalf("expected explicit spec.SubAgent=antigravity to override defaultAgent=claude, got %v", explicitOrcaArgs)
+	}
+	if slices.Contains(explicitOrcaArgs, "claude") {
+		t.Fatalf("unexpected fallback agent claude in %v", explicitOrcaArgs)
+	}
 	info := extractOrcaLaunchInfo([]byte(`{"result":{"worktreeId":"wt-1","launch":{"orcaSessionId":"os-9","outcome":{"handle":"term_7","paneKey":"pk-2"}}}}`))
 	if info.TerminalHandle != "term_7" || info.OrcaSessionID != "os-9" || info.WorktreeID != "wt-1" || info.PaneKey != "pk-2" {
 		t.Fatalf("extractOrcaLaunchInfo unexpected: %+v", info)
@@ -142,6 +157,28 @@ func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
 	for _, want := range []string{"thread", "start", "--json", "--title", "排查推送延迟", "--model", "opus", "--option", "effort=high", "--provider", "claudeAgent", `/workspace/demo-repo`, "-"} {
 		if !slices.Contains(t3Args, want) {
 			t.Fatalf("missing expected t3 flag %q in %v", want, t3Args)
+		}
+	}
+	// T3 Code explicit SubAgent + default fallback model + codex reasoningEffort option
+	t3AgyArgs := buildT3ThreadStartArgs(RunSpec{
+		TaskTitle:            "排查推送延迟",
+		SubAgent:             "antigravity",
+		SubAgentDefaultModel: "gemini-4-neon",
+		Effort:               "high",
+	}, `/workspace/demo-repo`)
+	for _, want := range []string{"--provider", "antigravity", "--model", "gemini-4-neon", "--option", "effort=high"} {
+		if !slices.Contains(t3AgyArgs, want) {
+			t.Fatalf("missing expected t3 sub-agent flag %q in %v", want, t3AgyArgs)
+		}
+	}
+	t3CodexArgs := buildT3ThreadStartArgs(RunSpec{
+		SubAgent: "codex",
+		Model:    "gpt-6-astra",
+		Effort:   "xhigh",
+	}, `/workspace/demo-repo`)
+	for _, want := range []string{"--provider", "codex", "--model", "gpt-6-astra", "--option", "reasoningEffort=xhigh"} {
+		if !slices.Contains(t3CodexArgs, want) {
+			t.Fatalf("missing expected t3 codex flag %q in %v", want, t3CodexArgs)
 		}
 	}
 	if got := extractT3ThreadID([]byte(`{"threadId":"thread:project:abc:123"}`)); got != "thread:project:abc:123" {
@@ -1318,5 +1355,559 @@ func TestOrcaTerminalRenderingIntegrityAndFenceSafety(t *testing.T) {
 	}
 	if isOrcaFooterOrChrome("This helper handles ToolTip: rendering when background jobs are still working... in production.") {
 		t.Fatalf("normal prose mentioning ToolTip:/working... falsely classified as footer/chrome")
+	}
+}
+
+func TestMergeOrcaScreenHealsBrailleWorkingSpinnerAndAppendsNewTail(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	// Exact regression for real production mismatch:
+	// prevFull stalled mid-stream with a truncated line + Braille spinner ("⢿  Working..."),
+	// "└ Tip: ...", stale input box + "esc to cancel", and a second stacked idle footer.
+	prevFull := strings.Join([]string{
+		"  1. 批注映射：用红箭头把现有的一级标签列标为设计快照标签，把二级标签列标为 AI 标签。",
+		"  2. 结合现有页面：希望依托现有的「帖子数据」页面来承接标签查看与人工纠偏。",
+		"  3. 增加作品预览：核对标签时能直接预览作品，对照画面判断标签和作品归属是否准确。",
+		"  ──────",
+		"  二、结合现有代码与方案的 4 点关键理解",
+		"  1. 页面结合：覆盖“全量帖子”，而不只是存量清洗队列",
+		"  • 现状：现有的「帖子数据」列表和详情抽屉是纯只读的，看不到多维美甲标签，也不能修改。",
+		"  • 方案差异：现有底打标详细设计文档原本设计的是独立工作台，覆盖不到新版 App 正常发出的帖子。",
+		"  • 结合价值：把作品预览和标签人工修改纳入「帖子数据」，让运营在一个入口核对标签。",
+		"  2. 隐藏语义差异：现有的「一级标签 / 二级标签」其实是内容分类",
+		"  • 列表上目前叫一级标签 / 二级标签，但底层字段其实是 primary_cat / secondary_cat。",
+		"  • 真正给推荐和搜索用的美甲标签存在 cc_post_tag 表里（15 个维度、每帖多个标签），按来源分成三类：",
+		"      • 设计快照标签（MACHINE）：从用户美甲设计快照自动算出的颜色、甲型、长度、质感、图案等客观标签；",
+		"      • AI 标签（ALGO）：首图视觉审核/算法识别出的风格（style）等标签；",
+		"      • 人工标签（MANUAL）：人工新增确认或排除的纠偏标签，带人工锁定（locked=1）。",
+		"  • 因此在方案里要明确：如何调整「帖子数据」的列表列与筛选项（例如把“设计快",
+		"⢿  Working...",
+		"└ Tip: Use /btw to ask a question without breaking context.",
+		rule,
+		">",
+		rule,
+		"esc to cancel                                                              auto · Gemini 4 Neon · high",
+		rule,
+		">",
+		rule,
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+
+	// Live final frame from Orca Desktop: overlaps on section 2, completes the truncated line,
+	// and outputs sections 3, 4, and "三、等待您的进一步指示".
+	liveFinal := strings.Join([]string{
+		"  • 列表上目前叫一级标签 / 二级标签，但底层字段其实是 primary_cat / secondary_cat。",
+		"  • 真正给推荐和搜索用的美甲标签存在 cc_post_tag 表里（15 个维度、每帖多个标签），按来源分成三类：",
+		"      • 设计快照标签（MACHINE）：从用户美甲设计快照自动算出的颜色、甲型、长度、质感、图案等客观标签；",
+		"      • AI 标签（ALGO）：首图视觉审核/算法识别出的风格（style）等标签；",
+		"      • 人工标签（MANUAL）：人工新增确认或排除的纠偏标签，带人工锁定（locked=1）。",
+		"  • 因此在方案里要明确：如何调整「帖子数据」的列表列与筛选项（例如把“设计快照标签”“AI 标签”和原“内容分类”区分开）。",
+		"  3. 「作品预览」的两层含义",
+		"  • 关联作品预览（核心）：通过 bffoona 内部接口展示该帖已绑定的美甲作品渲染原图及设计快照摘要。",
+		"  • 快捷大图交互：在列表或抽屉内直接支持大图预览和快速切下一条，减少来回跳转。",
+		"  4. 「标签人工修改」已有后端基础，主要补齐方案口径与后台接入",
+		"  • community 侧的 AdminPostTagController 已经具备管理端查标与差量改标接口。",
+		"  ──────",
+		"  三、等待您的进一步指示",
+		"  请确认以上需求理解是否符合预期，并告诉我下一步希望怎么推进：",
+		"  1. 目标文档：是直接把上述要求修订进详细设计文档，还是先整理一版精简方案说明？",
+		"  2. 如需继续完善方案：我会先按模块和您逐一确认两个产品口径，再落成正式方案。",
+		rule,
+		">",
+		rule,
+		"? for shortcuts                                                            auto · Gemini 4 Neon · high",
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+
+	merged := MergeOrcaScreenHistory(prevFull, liveFinal)
+	for _, mustHave := range []string{
+		"1. 批注映射：用红箭头把现有的一级标签列标为设计快照标签",
+		"（例如把“设计快照标签”“AI 标签”和原“内容分类”区分开）",
+		"3. 「作品预览」的两层含义",
+		"4. 「标签人工修改」已有后端基础",
+		"三、等待您的进一步指示",
+		"2. 如需继续完善方案：我会先按模块和您逐一确认两个产品口径",
+	} {
+		if !strings.Contains(merged, mustHave) {
+			t.Fatalf("merged screen missing expected content %q:\n%s", mustHave, merged)
+		}
+	}
+	for _, mustNotHave := range []string{
+		"Working...",
+		"Use /btw to ask a question",
+		"esc to cancel",
+	} {
+		if strings.Contains(merged, mustNotHave) {
+			t.Fatalf("merged screen leaked stale streaming chrome %q:\n%s", mustNotHave, merged)
+		}
+	}
+	if cnt := strings.Count(merged, "人工标签（MANUAL）"); cnt != 1 {
+		t.Fatalf("expected overlap line once, got %d:\n%s", cnt, merged)
+	}
+	if cnt := strings.Count(merged, "Gemini 4 Neon (High)"); cnt != 1 {
+		t.Fatalf("expected single live statusline footer, got %d:\n%s", cnt, merged)
+	}
+}
+
+func TestOrcaInputBoxDirtyContentDetectsOSC7501Leak(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	leakedTail := []string{
+		"Antigravity CLI 1.5.22",
+		"Gemini 4 Neon (High)",
+		rule,
+		"> ]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth",
+		rule,
+		"? for shortcuts                                         auto · Gemini 4 Neon · high",
+	}
+	dirty := orcaInputBoxDirtyContent(leakedTail)
+	if !strings.Contains(dirty, "]7501;?:states=idle") || !isLikelyTerminalHandshakeLeak(dirty) {
+		t.Fatalf("expected OSC 7501 leak to be detected, got dirty=%q", dirty)
+	}
+
+	cleanTail := []string{
+		"Antigravity CLI 1.5.22",
+		rule,
+		"> Type a message...",
+		rule,
+		"? for shortcuts",
+	}
+	if got := orcaInputBoxDirtyContent(cleanTail); got != "" {
+		t.Fatalf("placeholder must not be flagged as dirty input, got %q", got)
+	}
+
+	emptyTail := []string{
+		"Antigravity CLI 1.5.22",
+		rule,
+		">",
+		rule,
+		"? for shortcuts",
+	}
+	if got := orcaInputBoxDirtyContent(emptyTail); got != "" {
+		t.Fatalf("empty prompt must not be flagged as dirty input, got %q", got)
+	}
+}
+
+func TestCleanAndMergeOrcaScreenEliminatesRepeatedBootLogosAndPartialPrompts(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	// Exact regression from real production `batch_d24792b0`: 6x repeated logo + progressive `> ]750` prompts
+	polluted := strings.Join([]string{
+		"⣷  ▄▀▀▄        Antigravity CLI 1.5.22",
+		"     ▀▀▀▀▀▀       fzx1623447144@gmail.com",
+		"    ▀▀▀▀▀▀▀▀      D:/赢他科技",
+		"> ]750",
+		"> ]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth",
+		"    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+		"> ]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth",
+		" Gemini 4 Neon · high",
+		"   ▄▀▀    ▀▀▄     D:/赢他科技auto ·",
+		"> 任务：《批处理：OONA-后台-活动运营-banner管理》",
+		"  项》。请阅读并执行：C:\\Data\\starhelm-prompt.md",
+		"   ▄▀▀    ▀▀▄     D:/赢他科技",
+		"> 任务：《批处理：OONA-后台-活动运营-banner管理》",
+		"▄▀▀▄        Antigravity CLI 1.5.22",
+		"     ▀▀▀▀▀▀       fzx1623447144@gmail.com (Google AI Ultra)",
+		"    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+		"   ▄▀▀    ▀▀▄     D:/赢他科技",
+		"  ▄▀▀      ▀▀▄",
+		rule,
+		"> 任务：《批处理：OONA-后台-活动运营-banner管理》",
+		"  项》。请阅读并执行：C:\\Data\\starhelm-prompt.md",
+		"○ Thought for 30.7s (Initial review...)",
+		"● Explored 8 files (starhelm-prompt.md, SKILL.md)",
+		rule,
+		">",
+		rule,
+		"esc to cancel                                         auto · Gemini 4 Neon · high",
+	}, "\n")
+
+	cleaned := CleanOrcaStartupPreamble(polluted)
+	if cnt := strings.Count(cleaned, "Antigravity CLI 1.5.22"); cnt != 1 {
+		t.Fatalf("expected exactly 1 boot banner after CleanOrcaStartupPreamble, got %d:\n%s", cnt, cleaned)
+	}
+	if cnt := strings.Count(cleaned, "> 任务：《批处理：OONA-后台-活动运营-banner管理》"); cnt != 1 {
+		t.Fatalf("expected exactly 1 prompt after CleanOrcaStartupPreamble, got %d:\n%s", cnt, cleaned)
+	}
+	if strings.Contains(cleaned, "> ]750") || strings.Contains(cleaned, "D:/赢他科技auto ·") {
+		t.Fatalf("partial boot redraw garbage leaked after CleanOrcaStartupPreamble:\n%s", cleaned)
+	}
+	if !strings.Contains(cleaned, "● Explored 8 files") || !strings.Contains(cleaned, "Google AI Ultra") {
+		t.Fatalf("legitimate final banner or assistant output lost:\n%s", cleaned)
+	}
+
+	// Merging a fresh boot frame over an earlier partial boot frame must replace cleanly (1 banner, 1 prompt)
+	boot1 := strings.Join([]string{
+		"⣷  ▄▀▀▄        Antigravity CLI 1.5.22",
+		"     ▀▀▀▀▀▀       fzx1623447144@gmail.com",
+		"> ]750",
+		rule, ">", rule,
+	}, "\n")
+	boot2 := strings.Join([]string{
+		"▄▀▀▄        Antigravity CLI 1.5.22",
+		"     ▀▀▀▀▀▀       fzx1623447144@gmail.com (Google AI Ultra)",
+		"    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+		"> 任务：《正常首轮提示词》",
+		"● Explored 2 files",
+		rule, ">", rule,
+	}, "\n")
+	merged := MergeOrcaScreenHistory(boot1, boot2)
+	if cnt := strings.Count(merged, "Antigravity CLI 1.5.22"); cnt != 1 {
+		t.Fatalf("MergeOrcaScreenHistory stacked duplicate boot banners (%d):\n%s", cnt, merged)
+	}
+	if strings.Contains(merged, "> ]750") || !strings.Contains(merged, "● Explored 2 files") {
+		t.Fatalf("MergeOrcaScreenHistory did not replace partial boot frame cleanly:\n%s", merged)
+	}
+}
+
+func TestMergeOrcaScreenHistoryWideningBoxTable(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	// Frame 1: table rendered at narrow column widths (33 cols) while Row 3 is half-streamed
+	frame1 := strings.Join([]string{
+		"  二、4 处实质性差异（为什么不能直接划等号）",
+		"",
+		"   对比维度                      │ 测试环境已上线的「标签核验」(/community/tagBackfill) │ 产品需求（基于「帖子数据」截图）                │ 实际影响",
+		"",
+		"   1. 覆盖的帖子范围（最大差异） │ 只收“缺设计快照的帖子”。后端                         │ 面向 社区 / 帖子数据 里的全量线上帖子（包括新版 │ 新版 App",
+		"                                 │ DefaultPostDesignBackfillService                     │ App 正常发出的带作品快照帖子）。                │ 正常发的帖子根本不会出现在「标签核验」里。以后旧版淘汰、存量洗",
+		"   2. 页面入口与融合方式         │ 独立的新菜单 社区 → 标签核验；现有的 社区 →          │ 截的是「帖子数据」页，明确提出“是不是可以和这个 │ 「帖子数据」里目前仍是只读的：列表的 一级标签/二级标签",
+		"   3. 「作品预览」仍有两处盲区   │ ① 列表缩略图写了                                     │                                                 │",
+		"                                 │ preview={false}（[tagBackfillColumns.tsx](file:///D: │                                                 │",
+		rule,
+		">",
+		rule,
+		"? for shortcuts                                         auto · Gemini 4 Neon · high",
+	}, "\n")
+
+	// Frame 2: Row 4 arrives, widening column 1 from 33 -> 37 cols & re-wrapping later columns,
+	// while the header row scrolls 1 line off the top leaving `───┼───` as line 0.
+	frame2 := strings.Join([]string{
+		"  ───────────────────────────────────┼──────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────┼────────────────────────────────────────────────────",
+		"   1. 覆盖的帖子范围（最大差异）     │ 只收“缺设计快照的帖子”。后端                                 │ 面向 社区 / 帖子数据 里的全量线上帖子（包括新版  │ 新版 App",
+		"                                     │ DefaultPostDesignBackfillService                             │ App 正常发出的带作品快照帖子）。                 │ 正常发的帖子根本不会出现在「标签核验」里。以后旧版",
+		"                                     │ 在入队时明确跳过已有设计快照的帖子。                         │                                                  │ 淘汰、存量洗完后在「帖子数据」里改不了。",
+		"   2. 页面入口与融合方式             │ 独立的新菜单 社区 → 标签核验；现有的 社区 →                  │ 截的是「帖子数据」页，明确提出“是不是可以和这个  │ 「帖子数据」里目前仍是只读的：列表的",
+		"   3. 「作品预览」仍有两处盲区       │ ① 列表缩略图写了                                             │ “再加个作品预览，就很方便核对了”                 │ 在「帖子数据」里根本看不到关联的云端作品渲染图。",
+		"                                     │ preview={false}（_worktrees/appmng-wtfp-1380/tagBackfill.tsx │                                                  │",
+		"   4. 标签来源区分（设计快照 vs AI） │ 列表页不展示标签；抽屉左栏未区分来源。                       │ 截图里专门把两类标签拆开标为设计快照和 AI 标签。 │ 核对人员分不清标签来源。",
+		"  ──────",
+		"  三、结论与落地建议",
+		rule,
+		">",
+		rule,
+		"? for shortcuts                                         auto · Gemini 4 Neon · high",
+	}, "\n")
+
+	if !orcaScreensShareOverlap(frame1, frame2) {
+		t.Fatalf("orcaScreensShareOverlap returned false for in-place column-widened table (would falsely trigger raw --cursor dump!)")
+	}
+
+	merged := MergeOrcaScreenHistory(frame1, frame2)
+	if !strings.Contains(merged, "对比维度") || !strings.Contains(merged, "4. 标签来源区分（设计快照 vs AI）") || !strings.Contains(merged, "三、结论与落地建议") {
+		t.Fatalf("MergeOrcaScreenHistory lost header or tail after column-width widening:\n%s", merged)
+	}
+	if strings.Contains(merged, "[tagBackfillColumns.tsx](file:///D:") {
+		t.Fatalf("MergeOrcaScreenHistory leaked half-streamed Row 3 fragment:\n%s", merged)
+	}
+	for _, rowKey := range []string{"1. 覆盖的帖子范围（最大差异）", "2. 页面入口与融合方式", "3. 「作品预览」仍有两处盲区"} {
+		if cnt := strings.Count(merged, rowKey); cnt != 1 {
+			t.Fatalf("expected exactly 1 occurrence of %q, got %d:\n%s", rowKey, cnt, merged)
+		}
+	}
+}
+
+func TestCleanOrcaHistoryStreamLinesCollapsesStreamingTableRedraws(t *testing.T) {
+	footer1 := "\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4"
+	footer2 := "\ue0b6 ⏳ ••••••●••••• 87.1% 剩余 │ 🔄 重置: 2h 14m \ue0b4"
+	// Reproduces raw `orca terminal read --cursor` output during streaming of a wide Markdown table:
+	// clipped initial tail + multiple full-screen TUI redraws separated by Powerline footer rows.
+	raw := []string{
+		"   3. 「作品预览」仍有两处盲区   │ ① 列表缩略图写了                                     │",
+		"                                 │ preview={false}（[tagBackfillColumns.tsx](file:///D: │",
+		footer1,
+		footer2,
+		"  核心结论",
+		"",
+		"  不是完全同一回事，但核心能力重合了约 70%–80%。",
+		"  一、哪些已经对齐（测试环境已具备的能力）",
+		"   对比维度                      │ 测试环境 │ 产品需求",
+		"   3. 「作品预览」仍有两处盲区   │ ① 列表缩略图写了                                     │",
+		"                                 │ /赢他科技/_worktrees/appmng-wtfp-                    │",
+		footer1,
+		footer2,
+		"  核心结论",
+		"",
+		"  不是完全同一回事，但核心能力重合了约 70%–80%。",
+		"  一、哪些已经对齐（测试环境已具备的能力）",
+		"   对比维度                      │ 测试环境 │ 产品需求",
+		"   3. 「作品预览」仍有两处盲区   │ ① 列表缩略图写了                                     │",
+		"                                 │ /赢他科技/_worktrees/appmng-wtfp-1380/appmng-        │",
+		footer1,
+		footer2,
+		"  核心结论",
+		"",
+		"  不是完全同一回事，但核心能力重合了约 70%–80%。",
+		"  一、哪些已经对齐（测试环境已具备的能力）",
+		"   对比维度                          │ 测试环境 │ 产品需求",
+		"   3. 「作品预览」仍有两处盲区       │ ① 列表缩略图写了 preview={false}                     │ 需要能直接看到作品画面",
+		"   4. 标签来源区分（设计快照 vs AI） │ 列表页不展示标签                                     │ 区分设计快照与 AI 标签",
+		"  三、结论与落地建议",
+	}
+
+	cleaned := cleanOrcaHistoryStreamLines(raw)
+	joined := strings.Join(cleaned, "\n")
+	if cnt := strings.Count(joined, "核心结论"); cnt != 1 {
+		t.Fatalf("expected exactly 1 '核心结论', got %d:\n%s", cnt, joined)
+	}
+	if strings.Contains(joined, "/赢他科技/_worktrees/appmng-wtfp-") || strings.Contains(joined, "[tagBackfillColumns.tsx](file:///D:") {
+		t.Fatalf("partial streaming table redraw fragments leaked into cleaned history:\n%s", joined)
+	}
+	if !strings.Contains(joined, "4. 标签来源区分（设计快照 vs AI）") || !strings.Contains(joined, "三、结论与落地建议") {
+		t.Fatalf("final complete table rows or conclusion lost:\n%s", joined)
+	}
+}
+
+func TestOrcaScreenShowsActiveWorkDetectsAcceptedPrompt(t *testing.T) {
+	idleBoot := []string{
+		"Antigravity CLI 1.5.22",
+		"Gemini 4 Neon (High)",
+		"────────────────────────────────",
+		">",
+		"────────────────────────────────",
+		"? for shortcuts   auto · Gemini 4 Neon · high",
+	}
+	if orcaScreenShowsActiveWork(idleBoot) {
+		t.Fatalf("idle boot screen should NOT be classified as active work")
+	}
+
+	activeWork := []string{
+		"○ Thought for 10.3s (Reviewing defect tracking identifiers...)",
+		"● Explored 7 files (SKILL.md, dev-workflow.md)",
+		"● Spawned 1 subagent (ctrl+o to expand)",
+		"● Agent(research: Screenshot Analyst) · Gemini 4 Neon Reading file · 21s",
+		"auto · Gemini 4 Neon · high · 1 subagent(s)",
+	}
+	if !orcaScreenShowsActiveWork(activeWork) {
+		t.Fatalf("active agent execution screen MUST be classified as accepted work")
+	}
+}
+
+func TestExtractOrcaLaunchInfoWithBOMAndAliveCache(t *testing.T) {
+	// Reproduces Run 1 JSON payload with UTF-8 BOM prefix
+	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{
+  "id": "65740a9d-b9d5-4107-9424-716fd173454e",
+  "ok": true,
+  "result": {
+    "outcome": {
+      "kind": "terminal",
+      "handle": "term_255a9b95-a00b-4eec-baba-1f8af07ab514",
+      "paneKey": "a27f5d7f-6d64-4dfd-9111-222233334444:leaf1"
+    }
+  }
+}`)...)
+	info := extractOrcaLaunchInfo(raw)
+	if info.TerminalHandle != "term_255a9b95-a00b-4eec-baba-1f8af07ab514" {
+		t.Fatalf("expected TerminalHandle from BOM JSON, got %+v", info)
+	}
+	if info.PaneKey != "a27f5d7f-6d64-4dfd-9111-222233334444:leaf1" {
+		t.Fatalf("expected PaneKey from BOM JSON, got %+v", info)
+	}
+
+	fakeExe := `C:\fake\orca-alive-test.exe`
+	if isOrcaRecentlyAlive(fakeExe, 30*time.Second) {
+		t.Fatalf("unexpected alive cache hit before markOrcaAlive")
+	}
+	markOrcaAlive(fakeExe)
+	if !isOrcaRecentlyAlive(fakeExe, 30*time.Second) {
+		t.Fatalf("expected alive cache hit right after markOrcaAlive")
+	}
+}
+
+func TestPickBestOrcaSearchResumeCmdRejectsUnrelatedSnippetMention(t *testing.T) {
+	// Reproduces exact dt_482a8d3b hijack: an unrelated StarHelm debugging conversation in D:\mywork
+	// casually mentions "dt_482a8d3b" and "填写 OONA 项目周报" in its snippet!
+	var unrelated orcaSearchHit
+	unrelated.Agent = "antigravity"
+	unrelated.SessionID = "36b90288-c788-4170-9a38-93a655a2dd9f"
+	unrelated.Title = "星舵派发时选择 orca 智能体与模型"
+	unrelated.Cwd = `D:\mywork`
+	unrelated.ResumeCommand = `agy --conversation "36b90288-c788-4170-9a38-93a655a2dd9f"`
+	unrelated.Evidence.Snippet = `这条任务（dt_482a8d3b「填写 OONA 项目周报」）一共派发了两次，因为共用 45 秒超时导致失败`
+
+	got := pickBestOrcaSearchResumeCmd([]orcaSearchHit{unrelated}, "dt_482a8d3b", "填写 OONA 项目周报", `D:\赢他科技`, nil)
+	if got != "" {
+		t.Fatalf("expected unrelated debug conversation mentioning taskID in snippet to be REJECTED, got %q", got)
+	}
+
+	// Meanwhile, a genuine task conversation referencing `tasks/dt_482a8d3b` MUST still match cleanly!
+	var owned orcaSearchHit
+	owned.Agent = "antigravity"
+	owned.SessionID = "11111111-2222-3333-4444-555555555555"
+	owned.Title = "任务：《填写 OONA 项目周报》"
+	owned.Cwd = `D:\赢他科技`
+	owned.ResumeCommand = `agy --conversation "11111111-2222-3333-4444-555555555555"`
+	owned.Evidence.Snippet = `请阅读并执行：C:\Users\27083\AppData\Local\StarHelm\Data\tasks\dt_482a8d3b\attachments\starhelm-prompt.md`
+
+	got2 := pickBestOrcaSearchResumeCmd([]orcaSearchHit{unrelated, owned}, "dt_482a8d3b", "填写 OONA 项目周报", `D:\赢他科技`, nil)
+	if !strings.Contains(got2, "11111111-2222-3333-4444-555555555555") {
+		t.Fatalf("expected genuine task conversation to be selected, got %q", got2)
+	}
+
+	// combineOrcaTranscriptWithLiveFrame MUST NEVER glue an unrelated transcript above a fresh boot banner!
+	unrelatedHist := "已做的修复（runners.go）：\n1. 准备阶段与启动阶段彻底拆开独立计时\n2. 给 Orca 存活状态加上缓存"
+	freshLive := strings.Join([]string{
+		"   ▄▀▀▄        Antigravity CLI 1.5.22",
+		"  ▀▀▀▀▀▀       fzx1623447144@gmail.com (Google AI Ultra)",
+		" ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+		"▄▀▀    ▀▀▄     D:/赢他科技",
+		"> 任务：《填写 OONA 项目周报》。请阅读并执行：C:\\Users\\27083\\AppData\\Local\\StarHelm\\Data\\tasks\\dt_482a8d3b\\attachments\\starhelm-prompt.md",
+		"○ Thought for 17.8s",
+	}, "\n")
+	combined := combineOrcaTranscriptWithLiveFrame(unrelatedHist, freshLive)
+	if strings.Contains(combined, "准备阶段与启动阶段彻底拆开独立计时") {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame glued unrelated transcript above fresh boot banner:\n%s", combined)
+	}
+	if !strings.Contains(combined, "Antigravity CLI 1.5.22") || !strings.Contains(combined, "填写 OONA 项目周报") {
+		t.Fatalf("combineOrcaTranscriptWithLiveFrame lost live boot screen:\n%s", combined)
+	}
+}
+
+func TestMergeOrcaScreenHistoryActionCollapseAndLongThoughtWrapNeverFreeze(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	// Build a realistic Antigravity live screen with 18 expanded tool calls + a 6-line wrapped live steps checklist.
+	var frame1Lines []string
+	frame1Lines = append(frame1Lines,
+		"> 执行线上生产发布，按步骤推进",
+		"● Explored 6 files (SKILL.md, envdock__config_list.json, +4)",
+	)
+	for i := 1; i <= 18; i++ {
+		frame1Lines = append(frame1Lines, fmt.Sprintf("● Called MCP tool #%02d (magpie/dbx__dbx_execute_batch step=%d)", i, i))
+	}
+	frame1Lines = append(frame1Lines,
+		"⣟  1/7 steps · Database execution failure stems from explicit transaction statements",
+		"   injected into the SQL payload, which the protocol layer rejects. Removing these",
+		"   transactional wrappers allows sequential idempotent execution to proceed normally.",
+		"   Meanwhile, external production flags confirm that legacy data synchronization",
+		"   interface remains idle standby with zero lag across all production clusters.",
+		"   Proceeding with standard stabilization protocol per deployment guide... 31s",
+		"  ⎿  ✓ 阶段 0：群通知与生产通道就绪",
+		"     ● 阶段 1：OpenSearch、DB 脚本与路由报备",
+		"     ○ 阶段 2：生产 Apollo 配置预发布与校验",
+		rule, ">", rule, "esc to cancel  auto · Gemini 4 Neon · high",
+	)
+	frame1 := strings.Join(frame1Lines, "\n")
+
+	// Frame 2: Antigravity collapses the 18 actions into a single `… 18 more actions …` line
+	// AND appends fresh new live steps below! (Previously prefixEnd+len(newMain)+12 < len(prevMain) froze!)
+	frame2 := strings.Join([]string{
+		"● Explored 6 files (SKILL.md, envdock__config_list.json, +4)",
+		"… 18 more actions (4 reads, 2 edits, 1 command, 11 tools) …",
+		"● Ran (ego-browser nodejs -e \"ego_04_kuboard_and_sync.mjs\")",
+		"● Calling 1 MCP tool (magpie/dbx__dbx_close_session) (ctrl+o to expand)",
+		"⢸  2/7 steps · Running command... 5s",
+		"  ⎿  ✓ 阶段 0：群通知与生产通道就绪",
+		"     ✓ 阶段 1：OpenSearch、DB 脚本与路由报备",
+		"     ● 阶段 2：生产 Apollo 配置预发布与校验",
+		rule, ">", rule, "esc to cancel  auto · Gemini 4 Neon · high",
+	}, "\n")
+
+	merged := MergeOrcaScreenHistory(frame1, frame2)
+	if !strings.Contains(merged, "… 18 more actions") || !strings.Contains(merged, "ego_04_kuboard_and_sync.mjs") {
+		t.Fatalf("MergeOrcaScreenHistory froze and dropped live output after TUI action collapse:\n%s", merged)
+	}
+	if !strings.Contains(merged, "⢸  2/7 steps · Running command... 5s") || !strings.Contains(merged, "● 阶段 2：生产 Apollo 配置预发布与校验") {
+		t.Fatalf("MergeOrcaScreenHistory froze on old 1/7 steps checklist instead of updating to 2/7 steps:\n%s", merged)
+	}
+	if strings.Contains(merged, "31s") {
+		t.Fatalf("MergeOrcaScreenHistory leaked stale 6-line wrapped 1/7 steps thought into main history:\n%s", merged)
+	}
+
+	// Frame 3: subsequent live timer tick (5s -> 12s) + new completed tool call must also advance cleanly!
+	frame3 := strings.Join([]string{
+		"● Explored 6 files (SKILL.md, envdock__config_list.json, +4)",
+		"… 18 more actions (4 reads, 2 edits, 1 command, 11 tools) …",
+		"● Ran (ego-browser nodejs -e \"ego_04_kuboard_and_sync.mjs\")",
+		"● Called 1 MCP tool (magpie/dbx__dbx_close_session)",
+		"● Edited 1 file (apollo_prod_release.py) (ctrl+o to expand)",
+		"⣯  2/7 steps · Editing files... 12s",
+		"  ⎿  ✓ 阶段 0：群通知与生产通道就绪",
+		"     ✓ 阶段 1：OpenSearch、DB 脚本与路由报备",
+		"     ● 阶段 2：生产 Apollo 配置预发布与校验",
+		rule, ">", rule, "esc to cancel  auto · Gemini 4 Neon · high",
+	}, "\n")
+	merged2 := MergeOrcaScreenHistory(merged, frame3)
+	if !strings.Contains(merged2, "apollo_prod_release.py") || !strings.Contains(merged2, "Editing files... 12s") {
+		t.Fatalf("MergeOrcaScreenHistory failed to advance on Frame 3:\n%s", merged2)
+	}
+}
+
+func TestMergeOrcaScreenHistoryDeduplicatesSubagentFooterPanel(t *testing.T) {
+	rule := strings.Repeat("─", 140)
+	wideHint := "? for shortcuts" + strings.Repeat(" ", 120) + "auto · Gemini 4 Neon · high · 2 subagent(s)"
+	pill1 := "\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4"
+	pill2 := "\ue0b6 ⏳ •••••••●•••• 92.3% 剩余 │ 🔄 重置: 1h 46m \ue0b4"
+
+	frame1 := strings.Join([]string{
+		"> 你确认下改动是否会有影响。",
+		"● Spawned 2 subagents",
+		"  正在并行审查 6 个代码仓的源码定时任务、数据库读写和序列化时区逻辑。",
+		rule,
+		">",
+		rule,
+		"  ● Agent(research: push_center and appmng TZ Auditor) · Gemini 4 Neon  Configuration properties reveal explicit Jackson date serialization formats targeting the Shanghai time zone... · 2m40s",
+		"  ● Agent(research: bffoona and community TZ Auditor) · Gemini 4 Neon  Unexpectedly, the community module contains zero non-UTC SQL functions in runtime code, diverging from initia... · 2m42s",
+		rule,
+		wideHint,
+		pill1,
+		pill2,
+	}, "\n")
+
+	frame2 := strings.Join([]string{
+		"> 你确认下改动是否会有影响。",
+		"● Spawned 2 subagents",
+		"  正在并行审查 6 个代码仓的源码定时任务、数据库读写和序列化时区逻辑。",
+		rule,
+		">",
+		rule,
+		"  ● Agent(research: push_center and appmng TZ Auditor) · Gemini 4 Neon  External property sources define explicit timezone parameters, yet the application codebase mixes local time... · 2m44s",
+		"  ● Agent(research: bffoona and community TZ Auditor) · Gemini 4 Neon  Running command · 2m46s",
+		rule,
+		wideHint,
+		pill1,
+		pill2,
+	}, "\n")
+
+	merged := MergeOrcaScreenHistory(frame1, frame2)
+	if cnt := strings.Count(merged, "Agent(research: push_center"); cnt != 1 {
+		t.Fatalf("expected subagent footer to appear once (latest only), got %d:\n%s", cnt, merged)
+	}
+	if cnt := strings.Count(merged, "\n>\n"); cnt != 1 {
+		t.Fatalf("expected empty prompt box '>' to appear once (footer only), got %d:\n%s", cnt, merged)
+	}
+	if strings.Contains(merged, "2m40s") || !strings.Contains(merged, "2m46s") {
+		t.Fatalf("expected latest subagent frame (2m46s) without stale 2m40s, got:\n%s", merged)
+	}
+
+	// Self-heal already-polluted multi-stack history (like pre-fix task_screens) via CleanOrcaStartupPreamble & MergeOrcaScreenHistory!
+	polluted := strings.Join([]string{
+		"> 你确认下改动是否会有影响。",
+		"● Spawned 2 subagents",
+		"  正在并行审查 6 个代码仓的源码定时任务、数据库读写和序列化时区逻辑。",
+		rule, ">", rule,
+		"  ● Agent(research: push_center and appmng TZ Auditor) · Gemini 4 Neon  Old snapshot A... · 2m40s",
+		"  ● Agent(research: bffoona and community TZ Auditor) · Gemini 4 Neon  Old snapshot B... · 2m42s",
+		rule, ">", rule,
+		"  ● Agent(research: push_center and appmng TZ Auditor) · Gemini 4 Neon  Old snapshot C... · 2m44s",
+		"  ● Agent(research: bffoona and community TZ Auditor) · Gemini 4 Neon  Old snapshot D... · 2m46s",
+		rule, ">", rule,
+		"  ● Agent(research: push_center and appmng TZ Auditor) · Gemini 4 Neon  Latest live... · 5m59s",
+		"  ● Agent(research: bffoona and community TZ Auditor) · Gemini 4 Neon  Running command · 6m1s",
+		rule,
+		wideHint,
+		pill1,
+	}, "\n")
+	healed := CleanOrcaStartupPreamble(polluted)
+	if strings.Contains(healed, "Old snapshot A") || strings.Contains(healed, "Old snapshot C") {
+		t.Fatalf("CleanOrcaStartupPreamble failed to remove leaked stacked subagent footers:\n%s", healed)
+	}
+	if !strings.Contains(healed, "5m59s") || !strings.Contains(healed, "正在并行审查 6 个代码仓") {
+		t.Fatalf("CleanOrcaStartupPreamble lost main body or latest subagent footer:\n%s", healed)
 	}
 }

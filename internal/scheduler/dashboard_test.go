@@ -150,4 +150,13 @@ func TestGetDashboardStatsAggregation(t *testing.T) {
 	if !isTaskDueOverdue("昨日 18:00", now, todayStart, loc) {
 		t.Fatalf("昨日 18:00 MUST be overdue")
 	}
+	if isTaskDueOverdue("12-05", time.Date(2026, 12, 3, 15, 0, 0, 0, loc), time.Date(2026, 12, 3, 0, 0, 0, 0, loc), loc) {
+		t.Fatalf("12-05 must NOT be overdue on 2026-12-03")
+	}
+	if isTaskDueOverdue("01-05", time.Date(2026, 12, 28, 15, 0, 0, 0, loc), time.Date(2026, 12, 28, 0, 0, 0, 0, loc), loc) {
+		t.Fatalf("01-05 on 2026-12-28 must be treated as next year (NOT overdue)")
+	}
+	if !isTaskDueOverdue("12-28", time.Date(2027, 1, 3, 15, 0, 0, 0, loc), time.Date(2027, 1, 3, 0, 0, 0, 0, loc), loc) {
+		t.Fatalf("12-28 on 2027-01-03 must be treated as last year (overdue)")
+	}
 }

@@ -40,6 +40,15 @@ func (s *Syncer) SyncAll(ctx context.Context, cfg domain.AppSettings) []domain.S
 	return sts
 }
 
+func isBuiltInSourceAdapter(ad SourceAdapter) bool {
+	switch ad.(type) {
+	case *DidaAdapter, *YunxiaoAdapter:
+		return true
+	default:
+		return false
+	}
+}
+
 // SyncAllWithNew fetches all configured sources concurrently and returns newly inserted tasks for incoming toast notifications.
 func (s *Syncer) SyncAllWithNew(ctx context.Context, cfg domain.AppSettings) ([]domain.SourceStatus, []domain.Task) {
 	var wg sync.WaitGroup
@@ -48,6 +57,22 @@ func (s *Syncer) SyncAllWithNew(ctx context.Context, cfg domain.AppSettings) ([]
 	var newlyAdded []domain.Task
 
 	for i, ad := range s.adapters {
+		if ad.ID() == "yunxiao" && !cfg.EffectiveFeatures().YunxiaoSource {
+			st := domain.SourceStatus{ID: "yunxiao", Name: ad.Name(), Unconfigured: true, Detail: "当前模式已关闭云效同步"}
+			out[i] = st
+			s.mu.Lock()
+			s.statuses[ad.ID()] = st
+			s.mu.Unlock()
+			continue
+		}
+		if isBuiltInSourceAdapter(ad) && !IsSourceConfigured(cfg, ad.ID()) {
+			st := domain.SourceStatus{ID: ad.ID(), Name: ad.Name(), Unconfigured: true, Detail: "未接入（可选，纯本地待办模式可直接正常使用）"}
+			out[i] = st
+			s.mu.Lock()
+			s.statuses[ad.ID()] = st
+			s.mu.Unlock()
+			continue
+		}
 		wg.Add(1)
 		go func(idx int, a SourceAdapter) {
 			defer wg.Done()
@@ -77,6 +102,20 @@ func (s *Syncer) SyncByID(ctx context.Context, cfg domain.AppSettings, adapterID
 func (s *Syncer) SyncByIDWithNew(ctx context.Context, cfg domain.AppSettings, adapterID string) (domain.SourceStatus, []domain.Task, bool) {
 	for _, a := range s.adapters {
 		if a.ID() == adapterID {
+			if a.ID() == "yunxiao" && !cfg.EffectiveFeatures().YunxiaoSource {
+				st := domain.SourceStatus{ID: "yunxiao", Name: a.Name(), Unconfigured: true, Detail: "当前模式已关闭云效同步"}
+				s.mu.Lock()
+				s.statuses[a.ID()] = st
+				s.mu.Unlock()
+				return st, nil, true
+			}
+			if isBuiltInSourceAdapter(a) && !IsSourceConfigured(cfg, a.ID()) {
+				st := domain.SourceStatus{ID: a.ID(), Name: a.Name(), Unconfigured: true, Detail: "未接入（可选，纯本地待办模式可直接正常使用）"}
+				s.mu.Lock()
+				s.statuses[a.ID()] = st
+				s.mu.Unlock()
+				return st, nil, true
+			}
 			st, added := s.syncOne(ctx, cfg, a)
 			s.mu.Lock()
 			s.statuses[a.ID()] = st
@@ -384,6 +423,17 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 	//   (mapping inbox<userId> -> "inbox") so failed projects never lose tasks.
 	existing, err := s.store.ListTasksLight(ctx)
 	if err == nil {
+		activeBatchIDs := map[string]bool{}
+		for _, ex := range existing {
+			if len(ex.Subtasks) > 0 {
+				switch ex.Status {
+				case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
+					activeBatchIDs[ex.ID] = true
+				}
+			}
+		}
+		var missingActive []domain.Task
+		var missingOther []domain.Task
 		for _, ex := range existing {
 			if !matchesAdapter(ex.Source, a.ID()) || ex.ExternalID == "" || seen[ex.ExternalID] {
 				continue
@@ -417,7 +467,52 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 					continue
 				}
 			}
-			s.handleSourceClosed(ctx, ex.ID)
+			switch ex.Status {
+			case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
+				// Skip already-verified tasks unless they still carry a legacy vague "closed_at_source" placeholder
+				needsVerify := ex.SourceStatus == "closed_at_source" ||
+					strings.Contains(ex.SourceUpdateMsg, "已完成或已删除") ||
+					!ex.SourceChanged
+				if needsVerify {
+					missingActive = append(missingActive, ex)
+				}
+			case domain.StatusArchived:
+				// Keep subtasks belonging to an active batch synced with their real remote status (e.g. 已修复/已关闭)
+				if ex.ParentBatchID != "" && activeBatchIDs[ex.ParentBatchID] {
+					missingActive = append(missingActive, ex)
+				}
+			case domain.StatusInbox:
+				missingOther = append(missingOther, ex)
+			case domain.StatusDone, domain.StatusFailed, domain.StatusCancelled:
+				if ex.SourceStatus == "" {
+					missingOther = append(missingOther, ex)
+				}
+			}
+		}
+
+		if insp, ok := a.(MissingTaskInspector); ok {
+			// Actively verify exact remote state (up to 12 items per cycle, active tasks prioritized first)
+			ordered := append(missingActive, missingOther...)
+			if len(ordered) > 12 {
+				ordered = ordered[:12]
+			}
+			sem := make(chan struct{}, 4)
+			var wg sync.WaitGroup
+			for _, ex := range ordered {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(task domain.Task) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					info := insp.InspectMissingTask(ctx, cfg, task)
+					s.applyRemoteInspection(ctx, task.ID, a.Name(), info)
+				}(ex)
+			}
+			wg.Wait()
+		} else {
+			for _, ex := range append(missingActive, missingOther...) {
+				s.handleSourceClosed(ctx, ex.ID, a.Name())
+			}
 		}
 	}
 
@@ -431,6 +526,16 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 		st.Detail = fmt.Sprintf("部分项目同步异常 · 已获取 %d 项（未触发误归档）", len(res.Tasks))
 	}
 	return st, newlyAdded
+}
+
+func isExplicitReopenSourceStatus(name, id string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	sid := strings.ToLower(strings.TrimSpace(id))
+	return sid == "30" ||
+		strings.Contains(n, "再次打开") ||
+		strings.Contains(n, "重新打开") ||
+		strings.Contains(n, "重开") ||
+		strings.Contains(n, "reopen")
 }
 
 func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, domain.Task, error) {
@@ -455,6 +560,17 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 		return true, inc, nil
 	}
 
+	parentBatchActive := false
+	if existing.Status == domain.StatusArchived && strings.TrimSpace(existing.ParentBatchID) != "" {
+		if parent, pErr := s.store.GetTask(ctx, existing.ParentBatchID); pErr == nil && parent != nil {
+			switch parent.Status {
+			case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
+				parentBatchActive = true
+			}
+		}
+	}
+
+	reopenedToInbox := false
 	// Use atomic SQLite transaction so sync never clobbers Status/SessionID/Summary/Files written by a running agent!
 	updated, err := s.store.UpdateTask(ctx, existing.ID, func(cur *domain.Task) (bool, error) {
 		hadSyncedBefore := cur.LastSyncedAt != nil
@@ -465,8 +581,13 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 
 		prevSrcStatus := strings.TrimSpace(cur.SourceStatus)
 		prevSrcStatusID := strings.TrimSpace(cur.SourceStatusID)
+		prevTitle := cur.Title
+		prevDue := cur.DueAt
+		prevDesc := cur.Description
+		prevDueRef := taskDueRefTime(*cur, now)
 		progressChanged := inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress && !isStaleIncomingProgress(*cur, inc.LatestProgress)
-		metaChanged := cur.Title != inc.Title || cur.DueAt != inc.DueAt || cur.Description != inc.Description
+		metaDiffMsg := describeSourceMetaDiffAt(prevTitle, inc.Title, prevDue, inc.DueAt, prevDesc, inc.Description, prevDueRef, now)
+		metaChanged := metaDiffMsg != ""
 		changed := metaChanged || progressChanged
 
 		cur.Source = inc.Source
@@ -507,7 +628,7 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			}
 		}
 		cur.Description = inc.Description
-		if inc.StartAt != "" {
+		if inc.StartAt != "" || inc.Source == domain.SourceDida || inc.Source == domain.SourceDingTalkDida {
 			cur.StartAt = inc.StartAt
 		}
 		cur.DueAt = inc.DueAt
@@ -564,12 +685,53 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 					cur.CompletedAt = &c
 				}
 			}
-		} else if (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusFailed) && incStatus == domain.StatusInbox {
-			// Remote source reopened a previously completed/closed task (including status-only reopens without title/desc edits).
+		} else if (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || (cur.Status == domain.StatusArchived && cur.ParentBatchID != "" && !parentBatchActive)) && incStatus == domain.StatusInbox {
+			// Remote source reopened a previously completed/closed task (including batch subtasks & status-only reopens):
+			// automatically return it to StatusInbox and detach ParentBatchID so it re-enters the user's todo list!
 			prevWasClosed := prevSrcStatus == "closed_at_source" ||
 				strings.Contains(prevSrcStatus, "完成") || strings.Contains(prevSrcStatus, "修复") ||
 				strings.Contains(prevSrcStatus, "关闭") || strings.Contains(prevSrcStatus, "取消") ||
-				strings.Contains(prevSrcStatus, "放弃") || prevSrcStatusID == "completed" || prevSrcStatusID == "done" || prevSrcStatusID == "29"
+				strings.Contains(prevSrcStatus, "放弃") || strings.Contains(prevSrcStatus, "删除") ||
+				prevSrcStatusID == "completed" || prevSrcStatusID == "done" || prevSrcStatusID == "29" || prevSrcStatusID == "deleted"
+			statusReopened := prevWasClosed && (strings.TrimSpace(inc.SourceStatus) != prevSrcStatus || (inc.SourceStatusID != "" && inc.SourceStatusID != prevSrcStatusID))
+			alreadyFlaggedReopen := cur.SourceChanged && strings.Contains(cur.SourceUpdateMsg, "远端已重新打开")
+			explicitReopen := isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID) &&
+				(!isExplicitReopenSourceStatus(prevSrcStatus, prevSrcStatusID) || cur.ParentBatchID != "" || alreadyFlaggedReopen)
+			if statusReopened || alreadyFlaggedReopen || explicitReopen {
+				reopenLbl := strings.TrimSpace(inc.SourceStatus)
+				if reopenLbl == "" {
+					reopenLbl = "再次打开"
+				}
+				cur.Status = domain.StatusInbox
+				cur.CompletedAt = nil
+				cur.ParentBatchID = ""
+				cur.Phase = ""
+				cur.LastError = ""
+				cur.Stalled = false
+				cur.WritebackStatus = ""
+				cur.SourceChanged = true
+				cur.SourceUpdateMsg = fmt.Sprintf("远端已重新打开（%s），已自动重新收入待派发", reopenLbl)
+				AppendSourceNoticeEvent(cur, "reopened", reopenLbl, cur.SourceAssignee, cur.SourceUpdateMsg, false)
+				// Record verified rework sample for Quality Radar & Self-Evolution (#4/#19)
+				cur.ReworkCount++
+				cur.ReworkHistory = append(cur.ReworkHistory, domain.ReworkRecord{
+					ID:           fmt.Sprintf("rw_%d", now.UnixNano()),
+					Reason:       fmt.Sprintf("远端重新打开（%s）", reopenLbl),
+					SourceStatus: reopenLbl,
+					PrevSummary:  strings.TrimSpace(cur.Summary),
+					HappenedAt:   now,
+				})
+				if len(cur.ReworkHistory) > 20 {
+					cur.ReworkHistory = cur.ReworkHistory[len(cur.ReworkHistory)-20:]
+				}
+				reopenedToInbox = true
+			}
+		} else if cur.Status == domain.StatusFailed && incStatus == domain.StatusInbox {
+			prevWasClosed := prevSrcStatus == "closed_at_source" ||
+				strings.Contains(prevSrcStatus, "完成") || strings.Contains(prevSrcStatus, "修复") ||
+				strings.Contains(prevSrcStatus, "关闭") || strings.Contains(prevSrcStatus, "取消") ||
+				strings.Contains(prevSrcStatus, "放弃") || strings.Contains(prevSrcStatus, "删除") ||
+				prevSrcStatusID == "completed" || prevSrcStatusID == "done" || prevSrcStatusID == "29" || prevSrcStatusID == "deleted"
 			statusReopened := prevWasClosed && (strings.TrimSpace(inc.SourceStatus) != prevSrcStatus || (inc.SourceStatusID != "" && inc.SourceStatusID != prevSrcStatusID))
 			if (changed || statusReopened) && !cur.SourceChanged {
 				reopenLbl := strings.TrimSpace(inc.SourceStatus)
@@ -578,20 +740,27 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 				}
 				cur.SourceChanged = true
 				cur.SourceUpdateMsg = fmt.Sprintf("远端已重新打开（%s），可退回待派发重新处理", reopenLbl)
+				AppendSourceNoticeEvent(cur, "reopened", reopenLbl, cur.SourceAssignee, cur.SourceUpdateMsg, false)
 			}
 		}
 
-		// Running/NeedsMe/Paused/Review cards: flag "来源有新进展/更新" without resetting agent context (§4.2)
-		if changed && (cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused || cur.Status == domain.StatusReview) {
+		// Running/NeedsMe/Paused/Review/Shelved cards: flag "来源有新进展/更新" without resetting agent context (§4.2)
+		if changed && (cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused || cur.Status == domain.StatusReview || cur.Status == domain.StatusShelved) {
 			sig := SourceUpdateSignature(*cur)
 			if cur.DismissedSourceSig == "" || cur.DismissedSourceSig != sig {
 				cur.SourceChanged = true
 				if progressChanged {
 					cur.SourceUpdateMsg = "来源有新进展：" + inc.LatestProgress
-				} else {
-					cur.SourceUpdateMsg = "来源标题/描述或截止时间已更新，可一键同步给当前智能体"
+					AppendSourceNoticeEvent(cur, "progress", cur.SourceStatus, cur.SourceAssignee, cur.SourceUpdateMsg, false)
+				} else if metaDiffMsg != "" {
+					cur.SourceUpdateMsg = metaDiffMsg + "，可一键同步给当前智能体"
+					AppendSourceNoticeEvent(cur, "updated", cur.SourceStatus, cur.SourceAssignee, cur.SourceUpdateMsg, false)
 				}
 			}
+		} else if !changed && cur.SourceChanged && isStaleCrossMidnightDueNotice(cur.SourceUpdateMsg, *cur, now) {
+			// Auto-clear previously persisted cross-midnight relative-date false alarms (e.g. "截止时间：今日 23:59 → 12-04 23:59").
+			cur.SourceChanged = false
+			cur.SourceUpdateMsg = ""
 		}
 		// Skip no-op SQLite UPDATE when nothing changed after initial sync so unchanged tasks never churn
 		// updated_at timestamps or trigger spurious sidebar order shifts/re-renders.
@@ -607,17 +776,254 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 	if err != nil || updated == nil {
 		return false, domain.Task{}, err
 	}
-	return false, *updated, nil
+	return reopenedToInbox, *updated, nil
 }
 
 // SourceUpdateSignature returns a deterministic fingerprint of a task's remote source fields so dismissing
 // or syncing a source-update banner suppresses duplicate notifications until remote content genuinely changes.
 func SourceUpdateSignature(t domain.Task) string {
+	normDue := strings.TrimSpace(t.DueAt)
+	if dt, allDay, ok := parseDidaLocalTime(normDue, taskDueRefTime(t, time.Now().Local())); ok {
+		if allDay || isBareRelativeDue(normDue) {
+			normDue = dt.Local().Format("2006-01-02")
+		} else {
+			normDue = dt.Local().Format("2006-01-02T15:04:05-0700")
+		}
+	}
 	return strings.TrimSpace(t.Title) + "\x00" +
-		strings.TrimSpace(t.DueAt) + "\x00" +
+		normDue + "\x00" +
 		strings.TrimSpace(t.LatestProgress) + "\x00" +
 		strings.TrimSpace(t.SourceStatus) + "\x00" +
-		strings.TrimSpace(t.Description)
+		normalizeSourceTextForDiff(t.Description)
+}
+
+func normalizeSourceTextForDiff(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func taskDueRefTime(t domain.Task, fallback time.Time) time.Time {
+	if t.LastSyncedAt != nil && !t.LastSyncedAt.IsZero() {
+		return t.LastSyncedAt.Local()
+	}
+	if isRelativeDueLabel(t.DueAt) && !t.CreatedAt.IsZero() {
+		return t.CreatedAt.Local()
+	}
+	if !t.UpdatedAt.IsZero() {
+		return t.UpdatedAt.Local()
+	}
+	if !t.CreatedAt.IsZero() {
+		return t.CreatedAt.Local()
+	}
+	return fallback.Local()
+}
+
+func isRelativeDueLabel(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	for _, prefix := range []string{"今日", "今天", "today", "明日", "明天", "tomorrow", "后天", "昨日", "昨天", "yesterday"} {
+		if low == prefix || strings.HasPrefix(low, prefix+" ") || strings.HasPrefix(low, prefix+"\t") {
+			return true
+		}
+	}
+	return false
+}
+
+func isBareRelativeDue(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "今日", "今天", "today", "明日", "明天", "tomorrow", "后天", "昨日", "昨天", "yesterday":
+		return true
+	}
+	return false
+}
+
+func sameCalendarDay(a, b time.Time) bool {
+	al := a.Local()
+	bl := b.Local()
+	return al.Year() == bl.Year() && al.Month() == bl.Month() && al.Day() == bl.Day()
+}
+
+func sameSourceDueMoment(a, b string) bool {
+	now := time.Now().Local()
+	return sameSourceDueMomentAt(a, b, now, now)
+}
+
+func sameSourceDueMomentAt(oldDue, newDue string, oldRef, now time.Time) bool {
+	a := strings.TrimSpace(oldDue)
+	b := strings.TrimSpace(newDue)
+	if a == "" && b == "" {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b && (!isRelativeDueLabel(a) || sameCalendarDay(oldRef, now)) {
+		return true
+	}
+	ta, allA, okA := parseDidaLocalTime(a, oldRef)
+	tb, allB, okB := parseDidaLocalTime(b, now)
+	if okA && okB {
+		bareA := allA || isBareRelativeDue(a)
+		bareB := allB || isBareRelativeDue(b)
+		if bareA && bareB {
+			return sameCalendarDay(ta, tb)
+		}
+		return ta.Unix() == tb.Unix()
+	}
+	return a == b
+}
+
+func formatDueForDiffLabel(raw string, ref, now time.Time) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !isRelativeDueLabel(s) || sameCalendarDay(ref, now) {
+		return s
+	}
+	t, allDay, ok := parseDidaLocalTime(s, ref)
+	if !ok {
+		return s
+	}
+	if allDay || isBareRelativeDue(s) {
+		return t.Local().Format("01-02")
+	}
+	return t.Local().Format("01-02 15:04")
+}
+
+// isStaleCrossMidnightDueNotice detects a previously persisted false banner caused by a relative due label
+// crossing midnight (e.g. "截止时间：今日 23:59 → 12-04 23:59，可一键同步给当前智能体") so it self-heals on sync.
+func isStaleCrossMidnightDueNotice(msg string, cur domain.Task, now time.Time) bool {
+	s := strings.TrimSpace(msg)
+	if !strings.HasPrefix(s, "截止时间：") || strings.Contains(s, "；") {
+		return false
+	}
+	body := strings.TrimPrefix(s, "截止时间：")
+	body = strings.TrimSuffix(body, "，可一键同步给当前智能体")
+	parts := strings.Split(body, " → ")
+	if len(parts) != 2 {
+		return false
+	}
+	od := strings.TrimSpace(parts[0])
+	nd := strings.TrimSpace(parts[1])
+	if !isRelativeDueLabel(od) && !isRelativeDueLabel(nd) {
+		return false
+	}
+	candidates := []time.Time{now.Local().AddDate(0, 0, -1), now.Local().AddDate(0, 0, -2)}
+	if !cur.CreatedAt.IsZero() {
+		candidates = append(candidates, cur.CreatedAt.Local())
+	}
+	if cur.LastSyncedAt != nil && !cur.LastSyncedAt.IsZero() {
+		candidates = append(candidates, cur.LastSyncedAt.Local())
+	}
+	for _, ref := range candidates {
+		if sameSourceDueMomentAt(od, nd, ref, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// describeSourceMetaDiff computes an explicit, human-readable summary of exactly which fields changed
+// (title, due date, description excerpt), returning "" when differences are purely cosmetic (e.g.
+// "2026-12-04 23:59" normalizing to "今日 23:59" or CRLF/trailing-space noise).
+func describeSourceMetaDiff(oldTitle, newTitle, oldDue, newDue, oldDesc, newDesc string) string {
+	now := time.Now().Local()
+	return describeSourceMetaDiffAt(oldTitle, newTitle, oldDue, newDue, oldDesc, newDesc, now, now)
+}
+
+func describeSourceMetaDiffAt(oldTitle, newTitle, oldDue, newDue, oldDesc, newDesc string, oldRef, now time.Time) string {
+	var parts []string
+	ot := strings.TrimSpace(oldTitle)
+	nt := strings.TrimSpace(newTitle)
+	if ot != nt && nt != "" {
+		if ot != "" {
+			parts = append(parts, fmt.Sprintf("标题变更为「%s」（原「%s」）", truncate(nt, 40), truncate(ot, 30)))
+		} else {
+			parts = append(parts, fmt.Sprintf("标题变更为「%s」", truncate(nt, 40)))
+		}
+	}
+	od := strings.TrimSpace(oldDue)
+	nd := strings.TrimSpace(newDue)
+	if !sameSourceDueMomentAt(od, nd, oldRef, now) {
+		switch {
+		case od == "" && nd != "":
+			parts = append(parts, fmt.Sprintf("新增截止时间：%s", nd))
+		case od != "" && nd == "":
+			parts = append(parts, fmt.Sprintf("截止时间已清除（原 %s）", formatDueForDiffLabel(od, oldRef, now)))
+		default:
+			parts = append(parts, fmt.Sprintf("截止时间：%s → %s", formatDueForDiffLabel(od, oldRef, now), nd))
+		}
+	}
+	nOldDesc := normalizeSourceTextForDiff(oldDesc)
+	nNewDesc := normalizeSourceTextForDiff(newDesc)
+	if nOldDesc != nNewDesc {
+		parts = append(parts, summarizeDescriptionChange(nOldDesc, nNewDesc))
+	}
+	return strings.Join(parts, "；")
+}
+
+func summarizeDescriptionChange(oldDesc, newDesc string) string {
+	if newDesc == "" {
+		return "描述已清空"
+	}
+	if oldDesc == "" {
+		return fmt.Sprintf("新增描述：「%s」", truncate(firstNonEmptyLine(newDesc), 60))
+	}
+	oldSet := map[string]bool{}
+	for _, ln := range strings.Split(oldDesc, "\n") {
+		if tr := strings.TrimSpace(ln); tr != "" {
+			oldSet[tr] = true
+		}
+	}
+	var added []string
+	for _, ln := range strings.Split(newDesc, "\n") {
+		tr := strings.TrimSpace(ln)
+		if tr == "" || oldSet[tr] {
+			continue
+		}
+		// Skip internal anchor footers when summarizing human-visible diff
+		if strings.HasPrefix(strings.ToLower(tr), "dingtalk:") {
+			continue
+		}
+		added = append(added, tr)
+		if len(added) >= 2 {
+			break
+		}
+	}
+	if len(added) > 0 {
+		snippet := truncate(strings.Join(added, " / "), 72)
+		if len(newDesc) > len(oldDesc) {
+			return fmt.Sprintf("描述新增：「%s」", snippet)
+		}
+		return fmt.Sprintf("描述已修改：「%s」", snippet)
+	}
+	// Only deletions occurred
+	newSet := map[string]bool{}
+	for _, ln := range strings.Split(newDesc, "\n") {
+		if tr := strings.TrimSpace(ln); tr != "" {
+			newSet[tr] = true
+		}
+	}
+	for _, ln := range strings.Split(oldDesc, "\n") {
+		tr := strings.TrimSpace(ln)
+		if tr != "" && !newSet[tr] && !strings.HasPrefix(strings.ToLower(tr), "dingtalk:") {
+			return fmt.Sprintf("描述删减：「%s」", truncate(tr, 60))
+		}
+	}
+	return "描述内容已微调"
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, ln := range strings.Split(s, "\n") {
+		if tr := strings.TrimSpace(ln); tr != "" {
+			return tr
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 // isStaleIncomingProgress prevents an older 【进展】 line embedded in a remote task's description (e.g. Dida365
@@ -639,21 +1045,180 @@ func isStaleIncomingProgress(cur domain.Task, incProg string) bool {
 	return false
 }
 
-func (s *Syncer) handleSourceClosed(ctx context.Context, taskID string) {
+// AppendSourceNoticeEvent records a verified source notice on the task (deduping consecutive identical
+// messages and capping history at 30 entries) so ignored notices can always be inspected or restored.
+func AppendSourceNoticeEvent(t *domain.Task, kind, statusName, assignee, msg string, dismissed bool) {
+	if t == nil {
+		return
+	}
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = "updated"
+	}
+	if n := len(t.SourceEvents); n > 0 {
+		last := &t.SourceEvents[n-1]
+		if strings.TrimSpace(last.Message) == msg && last.Kind == kind {
+			if !dismissed && last.Dismissed {
+				last.Dismissed = false
+				last.CreatedAt = time.Now().UTC()
+			}
+			return
+		}
+	}
+	now := time.Now().UTC()
+	ev := domain.SourceNoticeEvent{
+		ID:         fmt.Sprintf("sev_%d_%d", now.UnixNano(), len(t.SourceEvents)+1),
+		Kind:       kind,
+		StatusName: strings.TrimSpace(statusName),
+		Assignee:   strings.TrimSpace(assignee),
+		Message:    msg,
+		Dismissed:  dismissed,
+		CreatedAt:  now,
+	}
+	t.SourceEvents = append(t.SourceEvents, ev)
+	if len(t.SourceEvents) > 30 {
+		t.SourceEvents = t.SourceEvents[len(t.SourceEvents)-30:]
+	}
+}
+
+// applyRemoteInspection applies a verified single-item remote inspection result cleanly without vague guesses.
+func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName string, info RemoteTaskInspection) {
+	if info.Kind == RemoteStateUnknown || info.Kind == RemoteStateOpen {
+		// Transient network failure or pagination miss: do NOT falsely archive or spam a vague banner!
+		if info.Kind == RemoteStateOpen {
+			// Self-heal if a previous legacy sync had mistakenly marked this open task as closed_at_source
+			_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+				if t.SourceStatus == "closed_at_source" || strings.Contains(t.SourceUpdateMsg, "已完成或已删除") {
+					if info.StatusName != "" {
+						t.SourceStatus = info.StatusName
+					} else {
+						t.SourceStatus = ""
+					}
+					if info.StatusID != "" {
+						t.SourceStatusID = info.StatusID
+					}
+					t.SourceChanged = false
+					t.SourceUpdateMsg = ""
+					return true, nil
+				}
+				return false, nil
+			})
+		}
+		return
+	}
+	src := strings.TrimSpace(sourceName)
+	if src == "" {
+		src = "远端来源"
+	}
+	_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+		prevStatus := t.SourceStatus
+		prevMsg := t.SourceUpdateMsg
+		prevChanged := t.SourceChanged
+
+		if info.StatusName != "" {
+			t.SourceStatus = info.StatusName
+		}
+		if info.StatusID != "" {
+			t.SourceStatusID = info.StatusID
+		}
+		if info.Assignee != "" {
+			t.SourceAssignee = info.Assignee
+		}
+		if info.AssigneeID != "" {
+			t.SourceAssigneeID = info.AssigneeID
+		}
+
+		switch t.Status {
+		case domain.StatusInbox:
+			t.Status = domain.StatusArchived
+			switch info.Kind {
+			case RemoteStateCompleted:
+				t.SourceUpdateMsg = fmt.Sprintf("%s状态已变更为「%s」，已自动归档", src, fallbackStr(info.StatusName, "已完成"))
+			case RemoteStateDeleted:
+				t.SourceUpdateMsg = fmt.Sprintf("%s已删除该任务（或已移入回收站），已自动归档", src)
+			case RemoteStateReassigned:
+				t.SourceUpdateMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），已自动移出待办", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
+			case RemoteStateFiltered:
+				reason := fallbackStr(info.Reason, fmt.Sprintf("当前状态「%s」不在同步筛选范围内", fallbackStr(info.StatusName, "未匹配")))
+				t.SourceUpdateMsg = fmt.Sprintf("%s：%s，已自动移出待办", src, reason)
+			}
+			AppendSourceNoticeEvent(t, string(info.Kind), info.StatusName, info.Assignee, t.SourceUpdateMsg, false)
+			return true, nil
+
+		case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
+			var nextMsg string
+			switch info.Kind {
+			case RemoteStateCompleted:
+				stLbl := fallbackStr(info.StatusName, "已完成")
+				if t.Status == domain.StatusReview || t.Status == domain.StatusShelved {
+					nextMsg = fmt.Sprintf("%s状态已变更为「%s」，无需重复回写，可直接本地完结", src, stLbl)
+				} else if t.Status == domain.StatusQueued {
+					nextMsg = fmt.Sprintf("%s状态已变更为「%s」，建议撤回排队并归档", src, stLbl)
+				} else {
+					nextMsg = fmt.Sprintf("%s状态已变更为「%s」，建议确认是否中止当前执行", src, stLbl)
+				}
+			case RemoteStateDeleted:
+				if t.Status == domain.StatusReview || t.Status == domain.StatusShelved {
+					nextMsg = fmt.Sprintf("%s已删除该任务（或已移入回收站），可直接归档", src)
+				} else {
+					nextMsg = fmt.Sprintf("%s已删除该任务（或已移入回收站），建议中止并归档", src)
+				}
+			case RemoteStateReassigned:
+				nextMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），建议确认是否中止或归档", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
+			case RemoteStateFiltered:
+				// Still open & assigned to me, only excluded by Settings filter: update status silently unless status changed meaningfully
+				if prevStatus == "closed_at_source" || strings.Contains(prevMsg, "已完成或已删除") {
+					t.SourceChanged = false
+					t.SourceUpdateMsg = ""
+					return true, nil
+				}
+				if info.StatusName != "" && info.StatusName != prevStatus {
+					nextMsg = fmt.Sprintf("%s状态已变更为「%s」（%s）", src, info.StatusName, fallbackStr(info.Reason, "超出当前同步筛选范围"))
+				} else {
+					return t.SourceStatus != prevStatus, nil
+				}
+			}
+			sig := SourceUpdateSignature(*t)
+			if t.DismissedSourceSig != "" && t.DismissedSourceSig == sig && !strings.Contains(prevMsg, "已完成或已删除") {
+				return t.SourceStatus != prevStatus, nil
+			}
+			t.SourceChanged = true
+			t.SourceUpdateMsg = nextMsg
+			AppendSourceNoticeEvent(t, string(info.Kind), info.StatusName, info.Assignee, nextMsg, false)
+			return t.SourceStatus != prevStatus || t.SourceUpdateMsg != prevMsg || !prevChanged, nil
+
+		case domain.StatusDone, domain.StatusFailed, domain.StatusCancelled:
+			return t.SourceStatus != prevStatus, nil
+		case domain.StatusArchived:
+			if t.ParentBatchID != "" {
+				return t.SourceStatus != prevStatus, nil
+			}
+		}
+		return false, nil
+	})
+}
+
+func (s *Syncer) handleSourceClosed(ctx context.Context, taskID, sourceName string) {
+	src := fallbackStr(strings.TrimSpace(sourceName), "远端来源")
 	_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 		switch t.Status {
 		case domain.StatusInbox:
 			// 待派发 -> 自动归档，移出收件箱 (§4.2)
 			t.Status = domain.StatusArchived
 			t.SourceStatus = "closed_at_source"
-			t.SourceUpdateMsg = "来源侧已完成或已删除，已自动归档"
+			t.SourceUpdateMsg = fmt.Sprintf("%s未完成清单已不包含此任务，已自动归档", src)
+			AppendSourceNoticeEvent(t, "closed_at_source", t.SourceStatus, t.SourceAssignee, t.SourceUpdateMsg, false)
 			return true, nil
-		case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview:
-			// 不强行中断会话或验收，标记来源已变更由本人决定 (§4.2)
+		case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
 			if !t.SourceChanged || t.SourceStatus != "closed_at_source" {
 				t.SourceChanged = true
 				t.SourceStatus = "closed_at_source"
-				t.SourceUpdateMsg = "来源侧已完成或已删除，可自行决定中止、撤回还是继续"
+				t.SourceUpdateMsg = fmt.Sprintf("%s未完成清单已不包含此任务，建议核对远端状态后决定是否归档", src)
+				AppendSourceNoticeEvent(t, "closed_at_source", t.SourceStatus, t.SourceAssignee, t.SourceUpdateMsg, false)
 				return true, nil
 			}
 		case domain.StatusDone, domain.StatusFailed, domain.StatusCancelled:

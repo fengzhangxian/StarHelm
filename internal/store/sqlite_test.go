@@ -21,7 +21,7 @@ func TestStoreCRUDAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings: %v", err)
 	}
-	if cfg.MaxConcurrency != 4 || cfg.IsolationPolicy != domain.IsolationHardDeny || !cfg.AutostartEnabled {
+	if cfg.MaxConcurrency != 4 || cfg.IsolationPolicy != domain.IsolationHardDeny || cfg.AutostartEnabled {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	cfg.GlassOpacity = -5 // must clamp to 0 (0-100% range)

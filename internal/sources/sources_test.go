@@ -1249,3 +1249,437 @@ func TestHealDingTalkTasksContextCleansLegacySiblingLeakage(t *testing.T) {
 		t.Fatalf("expected genuine related 上下文 on dt_valid preserved, got %+v", tasks[3].Fields)
 	}
 }
+
+func TestDingTalkGroupMentionsOthersOnlyBlocksCreate(t *testing.T) {
+	cfg := domain.DefaultSettings()
+	cfg.DingTalkSelfAliases = []string{"冯彰显", "黄芥子"}
+
+	// Exact real message: image token immediately followed by `@李立龙(李立龙)` without space
+	msg := DingTalkEventMeta{
+		CID:      "cidvUU4qZHezX6rSkJ8fv5T+w==",
+		ConvName: "精灵设计开发沟通",
+		Sender:   "邵德",
+		Text:     "[图片消息](mediaId=@lQDPJwRG4R1FMHHNCfzNBJuwIHB1RNFydecK3wl3FEA7AA)@李立龙(李立龙) 电量和位置没了，是不是设备端没报上去",
+	}
+	mentions := ExtractDingTalkAtMentions(msg.Text)
+	if len(mentions) != 1 || mentions[0] != "李立龙(李立龙)" {
+		t.Fatalf("expected only [李立龙(李立龙)] without mediaId leak, got %v", mentions)
+	}
+	onlyOthers, targets := GroupMentionsOnlyOthers(msg, cfg.DingTalkSelfAliases)
+	if !onlyOthers || len(targets) != 1 || targets[0] != "李立龙(李立龙)" {
+		t.Fatalf("expected GroupMentionsOnlyOthers=true, got %v %v", onlyOthers, targets)
+	}
+
+	// 1. Even if AI erroneously proposes action="create", deterministic guard forces "skip"
+	guarded := EnforceDingTalkTriageGuard(
+		DingTalkTriageInput{EventKind: "group", Meta: msg, SelfAliases: cfg.DingTalkSelfAliases},
+		DingTalkTriageDecision{Action: "create", Title: "排查新版SOS推送丢失电量与位置字段"},
+		cfg,
+	)
+	if guarded.Action != "skip" {
+		t.Fatalf("expected group @other-only create to be blocked to skip, got %+v", guarded)
+	}
+
+	// 2. Same @other message updating progress on an existing todo is still allowed
+	prog := EnforceDingTalkTriageGuard(
+		DingTalkTriageInput{EventKind: "group", Meta: msg, SelfAliases: cfg.DingTalkSelfAliases},
+		DingTalkTriageDecision{Action: "progress", TargetTaskID: "dt_old", ProgressNote: "【进展】已同步李立龙排查"},
+		cfg,
+	)
+	if prog.Action != "progress" {
+		t.Fatalf("expected progress action to pass guard, got %+v", prog)
+	}
+
+	// 3. Explicit @me (or co-@me with another person) is allowed to create
+	coAtMe := msg
+	coAtMe.Text = "@李立龙(李立龙) @冯彰显(冯彰显(黄芥子)) 你们一起查下 SOS 推送"
+	okCo := EnforceDingTalkTriageGuard(
+		DingTalkTriageInput{EventKind: "group", Meta: coAtMe, SelfAliases: cfg.DingTalkSelfAliases},
+		DingTalkTriageDecision{Action: "create", Title: "联合排查SOS推送"},
+		cfg,
+	)
+	if okCo.Action != "create" {
+		t.Fatalf("expected co-@me group message to allow create, got %+v", okCo)
+	}
+
+	// 4. Ordinary non-watched group message with no @me and no self-alias mention cannot create a new todo
+	unaddressed := DingTalkEventMeta{
+		CID:      "cidvUU4qZHezX6rSkJ8fv5T+w==",
+		ConvName: "精灵设计开发沟通",
+		Sender:   "邵德",
+		Text:     "设备端蓝牙配网有个偶发超时，硬件那边看下",
+	}
+	blockedUnaddr := EnforceDingTalkTriageGuard(
+		DingTalkTriageInput{EventKind: "group", Meta: unaddressed, SelfAliases: cfg.DingTalkSelfAliases},
+		DingTalkTriageDecision{Action: "create", Title: "排查蓝牙配网超时"},
+		cfg,
+	)
+	if blockedUnaddr.Action != "skip" {
+		t.Fatalf("expected unaddressed non-watch group create to be blocked to skip, got %+v", blockedUnaddr)
+	}
+}
+
+func TestYunxiaoReopenedTaskAutoRestoresToInboxAndClearsBatchParent(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "reopen.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	// 1. Defect closed inside a batch (`已随批处理流转：已修复`) -> QA reopens to `再次打开` (statusId=30)
+	closedInBatch := domain.Task{
+		ID:             "tsk_reopen_1",
+		Source:         domain.SourceYunxiao,
+		ExternalID:     "ext_wtfp_1375",
+		Title:          "OONA-后台-通知的from oona里人群编号名单识别仅支持内部ID",
+		Status:         domain.StatusDone,
+		Phase:          "已随批处理流转：已修复",
+		SourceStatus:   "已修复",
+		SourceStatusID: "29",
+		ParentBatchID:  "batch_4f922256",
+		CompletedAt:    &now,
+		LastSyncedAt:   &now,
+	}
+	// 2. Legacy already-flagged reopened task stuck in StatusDone (exact real state of tsk_f57fef49)
+	legacyStuck := domain.Task{
+		ID:              "tsk_reopen_legacy",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "ext_wtfp_legacy",
+		Title:           "已标远端重开但滞留已完成",
+		Status:          domain.StatusDone,
+		Phase:           "已随批处理流转：已修复",
+		SourceStatus:    "再次打开",
+		SourceStatusID:  "30",
+		SourceChanged:   true,
+		SourceUpdateMsg: "远端已重新打开（再次打开），可退回待派发重新处理",
+		ParentBatchID:   "batch_4f922256",
+		CompletedAt:     &now,
+		LastSyncedAt:    &now,
+	}
+	// 3. Task manually closed locally ("仅本地完成") while remote was already `再次打开` (no ParentBatchID, SourceChanged=false) -> must NOT ping-pong back to inbox!
+	localOnlyDone := domain.Task{
+		ID:             "tsk_local_done",
+		Source:         domain.SourceYunxiao,
+		ExternalID:     "ext_wtfp_local_done",
+		Title:          "仅本地完成的重开缺陷",
+		Status:         domain.StatusDone,
+		Phase:          "已手动完成",
+		SourceStatus:   "再次打开",
+		SourceStatusID: "30",
+		SourceChanged:  false,
+		CompletedAt:    &now,
+		LastSyncedAt:   &now,
+	}
+	for _, tk := range []domain.Task{closedInBatch, legacyStuck, localOnlyDone} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	adapter := &fakeAdapter{
+		id:   "yunxiao",
+		name: "云效",
+		items: []domain.Task{
+			{Source: domain.SourceYunxiao, ExternalID: "ext_wtfp_1375", Title: closedInBatch.Title, Status: domain.StatusInbox, SourceStatus: "再次打开", SourceStatusID: "30"},
+			{Source: domain.SourceYunxiao, ExternalID: "ext_wtfp_legacy", Title: legacyStuck.Title, Status: domain.StatusInbox, SourceStatus: "再次打开", SourceStatusID: "30"},
+			{Source: domain.SourceYunxiao, ExternalID: "ext_wtfp_local_done", Title: localOnlyDone.Title, Status: domain.StatusInbox, SourceStatus: "再次打开", SourceStatusID: "30"},
+		},
+	}
+	syncer := NewSyncer(st, adapter)
+	_, newlyAdded := syncer.SyncAllWithNew(ctx, domain.DefaultSettings())
+
+	if len(newlyAdded) != 2 {
+		t.Fatalf("expected 2 reopened tasks reported as newlyAdded, got %d: %+v", len(newlyAdded), newlyAdded)
+	}
+
+	for _, id := range []string{"tsk_reopen_1", "tsk_reopen_legacy"} {
+		got, err := st.GetTask(ctx, id)
+		if err != nil || got == nil {
+			t.Fatalf("GetTask %s: %v", id, err)
+		}
+		if got.Status != domain.StatusInbox {
+			t.Fatalf("expected %s restored to StatusInbox, got %s", id, got.Status)
+		}
+		if got.ParentBatchID != "" {
+			t.Fatalf("expected %s ParentBatchID cleared so it is visible in inbox, got %q", id, got.ParentBatchID)
+		}
+		if got.CompletedAt != nil {
+			t.Fatalf("expected %s CompletedAt cleared, got %v", id, got.CompletedAt)
+		}
+		if !got.SourceChanged || !strings.Contains(got.SourceUpdateMsg, "重新收入待派发") {
+			t.Fatalf("expected %s reopen banner, got changed=%v msg=%q", id, got.SourceChanged, got.SourceUpdateMsg)
+		}
+	}
+
+	gotLocal, _ := st.GetTask(ctx, "tsk_local_done")
+	if gotLocal == nil || gotLocal.Status != domain.StatusDone {
+		t.Fatalf("expected local-only done task to stay StatusDone without ping-pong, got %+v", gotLocal)
+	}
+}
+
+type inspectingFakeAdapter struct {
+	fakeAdapter
+	inspections map[string]RemoteTaskInspection
+}
+
+func (f *inspectingFakeAdapter) InspectMissingTask(_ context.Context, _ domain.AppSettings, task domain.Task) RemoteTaskInspection {
+	if info, ok := f.inspections[task.ExternalID]; ok {
+		return info
+	}
+	return RemoteTaskInspection{Kind: RemoteStateUnknown}
+}
+
+func TestSyncerVerifiedMissingTaskInspection(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+
+	seed := []domain.Task{
+		// 1. Active review task with legacy vague banner -> verified as 已修复 -> self-heals to exact status & message!
+		{ID: "t_fixed", Source: domain.SourceYunxiao, ExternalID: "ext_fixed", Title: "已修复任务", Status: domain.StatusReview, SourceStatus: "closed_at_source", SourceChanged: true, SourceUpdateMsg: "来源侧已完成或已删除，可自行决定中止、撤回还是继续", CreatedAt: now, UpdatedAt: now},
+		// 2. Running task deleted remotely -> exact deleted message
+		{ID: "t_deleted", Source: domain.SourceYunxiao, ExternalID: "ext_deleted", Title: "被删任务", Status: domain.StatusRunning, SourceStatus: "处理中", CreatedAt: now, UpdatedAt: now},
+		// 3. Running task reassigned to 李四 -> exact reassigned message + updated assignee
+		{ID: "t_reassigned", Source: domain.SourceYunxiao, ExternalID: "ext_reassigned", Title: "转派任务", Status: domain.StatusRunning, SourceStatus: "处理中", SourceAssignee: "张三", CreatedAt: now, UpdatedAt: now},
+		// 4. Review task still open remotely (transient search miss) -> self-heals & clears legacy false banner!
+		{ID: "t_transient_open", Source: domain.SourceYunxiao, ExternalID: "ext_open", Title: "瞬时漏拉任务", Status: domain.StatusReview, SourceStatus: "closed_at_source", SourceChanged: true, SourceUpdateMsg: "来源侧已完成或已删除，可自行决定中止、撤回还是继续", CreatedAt: now, UpdatedAt: now},
+		// 5. Running task with network error during inspect -> stays quiet (NEVER emits vague banner!)
+		{ID: "t_unknown_err", Source: domain.SourceYunxiao, ExternalID: "ext_unknown", Title: "网络超时任务", Status: domain.StatusRunning, SourceStatus: "处理中", CreatedAt: now, UpdatedAt: now},
+		// 6. Inbox task verified as reassigned -> archived with exact reason
+		{ID: "t_inbox_reassigned", Source: domain.SourceYunxiao, ExternalID: "ext_inbox_reassigned", Title: "待办转派", Status: domain.StatusInbox, SourceStatus: "待处理", CreatedAt: now, UpdatedAt: now},
+		// 7. Active batch + merged archived Yunxiao subtask -> sync must still update subtask's SourceStatus from 处理中 -> 已修复!
+		{ID: "batch_active_1", Source: domain.SourceLocal, ExternalID: "batch_active_1", Title: "批处理测试", Status: domain.StatusReview, Subtasks: []domain.BatchSubtask{{TaskID: "t_batch_sub_1", Title: "批处理子缺陷", SourceLbl: "云效 · WTFP-1457"}}, CreatedAt: now, UpdatedAt: now},
+		{ID: "t_batch_sub_1", Source: domain.SourceYunxiao, ExternalID: "ext_batch_sub_fixed", Title: "批处理子缺陷", Status: domain.StatusArchived, ParentBatchID: "batch_active_1", SourceStatus: "处理中", SourceStatusID: "100010", CreatedAt: now, UpdatedAt: now},
+	}
+	for _, tk := range seed {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	ad := &inspectingFakeAdapter{
+		fakeAdapter: fakeAdapter{id: "yunxiao", name: "云效工作项", items: nil},
+		inspections: map[string]RemoteTaskInspection{
+			"ext_fixed":            {Kind: RemoteStateCompleted, StatusID: "29", StatusName: "已修复"},
+			"ext_deleted":          {Kind: RemoteStateDeleted, StatusID: "deleted", StatusName: "已删除"},
+			"ext_reassigned":       {Kind: RemoteStateReassigned, StatusID: "28", StatusName: "处理中", Assignee: "李四", AssigneeID: "u_lisi"},
+			"ext_open":             {Kind: RemoteStateOpen, StatusID: "28", StatusName: "处理中"},
+			"ext_unknown":          {Kind: RemoteStateUnknown},
+			"ext_inbox_reassigned": {Kind: RemoteStateReassigned, StatusID: "28", StatusName: "处理中", Assignee: "王五"},
+			"ext_batch_sub_fixed":  {Kind: RemoteStateCompleted, StatusID: "29", StatusName: "已修复"},
+		},
+	}
+	syncer := NewSyncer(st, ad)
+	syncer.SyncAll(ctx, domain.DefaultSettings())
+
+	gFixed, _ := st.GetTask(ctx, "t_fixed")
+	if gFixed.SourceStatus != "已修复" || !strings.Contains(gFixed.SourceUpdateMsg, "已变更为「已修复」") || strings.Contains(gFixed.SourceUpdateMsg, "已完成或已删除") {
+		t.Fatalf("expected exact 已修复 message, got status=%q msg=%q", gFixed.SourceStatus, gFixed.SourceUpdateMsg)
+	}
+	if len(gFixed.SourceEvents) != 1 || gFixed.SourceEvents[0].Kind != "completed" || gFixed.SourceEvents[0].StatusName != "已修复" || gFixed.SourceEvents[0].Dismissed {
+		t.Fatalf("expected recorded active completed SourceEvent, got %+v", gFixed.SourceEvents)
+	}
+	gDel, _ := st.GetTask(ctx, "t_deleted")
+	if gDel.SourceStatus != "已删除" || !strings.Contains(gDel.SourceUpdateMsg, "已删除该任务") {
+		t.Fatalf("expected exact deleted message, got status=%q msg=%q", gDel.SourceStatus, gDel.SourceUpdateMsg)
+	}
+	if len(gDel.SourceEvents) != 1 || gDel.SourceEvents[0].Kind != "deleted" {
+		t.Fatalf("expected recorded deleted SourceEvent, got %+v", gDel.SourceEvents)
+	}
+	gRe, _ := st.GetTask(ctx, "t_reassigned")
+	if gRe.SourceAssignee != "李四" || !strings.Contains(gRe.SourceUpdateMsg, "已转派给「李四」") {
+		t.Fatalf("expected exact reassigned message, got assignee=%q msg=%q", gRe.SourceAssignee, gRe.SourceUpdateMsg)
+	}
+	if len(gRe.SourceEvents) != 1 || gRe.SourceEvents[0].Kind != "reassigned" || gRe.SourceEvents[0].Assignee != "李四" {
+		t.Fatalf("expected recorded reassigned SourceEvent, got %+v", gRe.SourceEvents)
+	}
+	gOpen, _ := st.GetTask(ctx, "t_transient_open")
+	if gOpen.SourceChanged || gOpen.SourceStatus != "处理中" || gOpen.SourceUpdateMsg != "" || len(gOpen.SourceEvents) != 0 {
+		t.Fatalf("expected transient open miss to clear legacy false banner without events, got changed=%v status=%q msg=%q events=%+v", gOpen.SourceChanged, gOpen.SourceStatus, gOpen.SourceUpdateMsg, gOpen.SourceEvents)
+	}
+	gUnk, _ := st.GetTask(ctx, "t_unknown_err")
+	if gUnk.SourceChanged || gUnk.SourceUpdateMsg != "" || len(gUnk.SourceEvents) != 0 {
+		t.Fatalf("expected unknown network error to stay quiet without vague guess, got changed=%v msg=%q events=%+v", gUnk.SourceChanged, gUnk.SourceUpdateMsg, gUnk.SourceEvents)
+	}
+	gInbox, _ := st.GetTask(ctx, "t_inbox_reassigned")
+	if gInbox.Status != domain.StatusArchived || !strings.Contains(gInbox.SourceUpdateMsg, "已转派给「王五」") || len(gInbox.SourceEvents) != 1 {
+		t.Fatalf("expected inbox reassigned archived with exact reason and history event, got status=%s msg=%q events=%+v", gInbox.Status, gInbox.SourceUpdateMsg, gInbox.SourceEvents)
+	}
+	gBatchSub, _ := st.GetTask(ctx, "t_batch_sub_1")
+	if gBatchSub.Status != domain.StatusArchived || gBatchSub.ParentBatchID != "batch_active_1" || gBatchSub.SourceStatus != "已修复" || gBatchSub.SourceStatusID != "29" {
+		t.Fatalf("expected active batch subtask to refresh SourceStatus to 已修复 while staying in batch, got st=%s parent=%q srcSt=%q srcStId=%q", gBatchSub.Status, gBatchSub.ParentBatchID, gBatchSub.SourceStatus, gBatchSub.SourceStatusID)
+	}
+}
+
+func TestDidaDateParsingAlignStartWithDueAndUpdateRemoteTask(t *testing.T) {
+	// 1. Short display formats ("今日 23:59", "明日 18:00", "12-03 23:59", "12-05", "2026-12-05") must all parse cleanly.
+	if iso, allDay, ok := parseDidaDateInput("今日 18:30"); !ok || allDay || !strings.Contains(iso, "T18:30:00") {
+		t.Fatalf("parseDidaDateInput(今日 18:30) = (%q, allDay=%v, ok=%v)", iso, allDay, ok)
+	}
+	if iso, allDay, ok := parseDidaDateInput("12-03 23:59"); !ok || allDay || !strings.Contains(iso, "-12-03T23:59:00") {
+		t.Fatalf("parseDidaDateInput(12-03 23:59) = (%q, allDay=%v, ok=%v)", iso, allDay, ok)
+	}
+	if iso, allDay, ok := parseDidaDateInput("2026-12-05"); !ok || !allDay || !strings.HasPrefix(iso, "2026-12-05T00:00:00") {
+		t.Fatalf("parseDidaDateInput(2026-12-05) = (%q, allDay=%v, ok=%v)", iso, allDay, ok)
+	}
+
+	// 2. AlignDidaStartWithDue must move startAt together when due changes on single-point or same-day tasks.
+	if got := AlignDidaStartWithDue("12-03 23:59", "12-03 23:59", "12-03 23:59", "2026-12-04 23:59"); got != "2026-12-04 23:59" {
+		t.Fatalf("expected single-point task startAt to align with new due, got %q", got)
+	}
+	if got := AlignDidaStartWithDue("12-03 10:00", "12-03 18:00", "12-03 10:00", "2026-12-05 18:00"); got != "2026-12-05 10:00" {
+		t.Fatalf("expected same-day window startAt to shift onto new due day preserving 10:00, got %q", got)
+	}
+	if got := AlignDidaStartWithDue("12-03 23:59", "12-03 23:59", "12-03 23:59", ""); got != "" {
+		t.Fatalf("expected clearing due on single-point task to also clear startAt, got %q", got)
+	}
+	// Explicit user change to startAt must be preserved untouched.
+	if got := AlignDidaStartWithDue("12-03 10:00", "12-03 18:00", "2026-12-04 09:00", "2026-12-06 18:00"); got != "2026-12-04 09:00" {
+		t.Fatalf("expected explicit startAt edit to be preserved, got %q", got)
+	}
+
+	// 3. Verify DidaAdapter.UpdateRemoteTask sends startDate + dueDate + isAllDay + timeZone, and explicit null when clearing!
+	var captured []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		method, _ := rpc["method"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		if method == "initialize" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc["id"], "result": map[string]any{"protocolVersion": "2025-03-26"}})
+			return
+		}
+		if method == "tools/call" {
+			params, _ := rpc["params"].(map[string]any)
+			args, _ := params["arguments"].(map[string]any)
+			if taskMap, ok := args["task"].(map[string]any); ok {
+				captured = append(captured, taskMap)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc["id"],
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": `{"id":"ext_1"}`}}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc["id"], "result": map[string]any{}})
+	}))
+	defer srv.Close()
+
+	adapter := &DidaAdapter{}
+	cfg := domain.DefaultSettings()
+	cfg.DidaEndpoint = srv.URL
+
+	// Case A: Rescheduled timed task (both startAt and dueAt set)
+	err := adapter.UpdateRemoteTask(context.Background(), cfg, domain.Task{
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "ext_1",
+		SourceProjectID: "proj_1",
+		Title:           "测试待办",
+		StartAt:         "2026-12-04 23:59",
+		DueAt:           "2026-12-04 23:59",
+	})
+	if err != nil {
+		t.Fatalf("UpdateRemoteTask timed: %v", err)
+	}
+	// Case B: Date-only task with empty startAt -> mirrors startDate and sets isAllDay=true
+	err = adapter.UpdateRemoteTask(context.Background(), cfg, domain.Task{
+		Source:          domain.SourceDida,
+		ExternalID:      "ext_1",
+		SourceProjectID: "proj_1",
+		Title:           "测试全天待办",
+		StartAt:         "",
+		DueAt:           "2026-12-05",
+	})
+	if err != nil {
+		t.Fatalf("UpdateRemoteTask all-day: %v", err)
+	}
+	// Case C: Cleared dates -> sends explicit null for both startDate and dueDate
+	err = adapter.UpdateRemoteTask(context.Background(), cfg, domain.Task{
+		Source:          domain.SourceDida,
+		ExternalID:      "ext_1",
+		SourceProjectID: "proj_1",
+		Title:           "测试清除时间",
+		StartAt:         "",
+		DueAt:           "",
+	})
+	if err != nil {
+		t.Fatalf("UpdateRemoteTask clear: %v", err)
+	}
+
+	if len(captured) != 3 {
+		t.Fatalf("expected 3 update_task calls, got %d", len(captured))
+	}
+	c0 := captured[0]
+	if !strings.HasPrefix(strAny(c0["startDate"]), "2026-12-04T23:59:00") || !strings.HasPrefix(strAny(c0["dueDate"]), "2026-12-04T23:59:00") || c0["isAllDay"] != false || c0["timeZone"] != "Asia/Shanghai" {
+		t.Fatalf("unexpected timed update payload: %+v", c0)
+	}
+	c1 := captured[1]
+	if !strings.HasPrefix(strAny(c1["startDate"]), "2026-12-05T00:00:00") || !strings.HasPrefix(strAny(c1["dueDate"]), "2026-12-05T00:00:00") || c1["isAllDay"] != true {
+		t.Fatalf("unexpected all-day update payload: %+v", c1)
+	}
+	c2 := captured[2]
+	if v, exists := c2["dueDate"]; !exists || v != nil {
+		t.Fatalf("expected explicit dueDate: null when cleared, got exists=%v val=%#v", exists, v)
+	}
+	if v, exists := c2["startDate"]; !exists || v != nil {
+		t.Fatalf("expected explicit startDate: null when cleared, got exists=%v val=%#v", exists, v)
+	}
+}
+
+func TestDescribeSourceMetaDiffExplicitAndNoFalseAlarms(t *testing.T) {
+	todayYMD := time.Now().Local().Format("2006-01-02")
+	// 1. Equivalent date display ("YYYY-MM-DD 23:59" vs "今日 23:59") & CRLF noise must NOT raise a false update banner!
+	if diff := describeSourceMetaDiff("验证时区", "验证时区", todayYMD+" 23:59", "今日 23:59", "第一行\r\n第二行  ", "第一行\n第二行"); diff != "" {
+		t.Fatalf("expected cosmetic date/CRLF normalization to produce empty diff, got %q", diff)
+	}
+	// 2. Real due-date change states exact old -> new transition.
+	if diff := describeSourceMetaDiff("验证时区", "验证时区", "今日 23:59", "12-06 18:00", "内容", "内容"); !strings.Contains(diff, "截止时间：今日 23:59 → 12-06 18:00") {
+		t.Fatalf("expected explicit due diff, got %q", diff)
+	}
+	// 3. Real description addition extracts exact added line instead of generic "标题/描述或截止时间已更新".
+	if diff := describeSourceMetaDiff("旧标题", "新标题", "12-04 23:59", "12-04 23:59", "原需求内容", "原需求内容\n补充：需要同时检查 apigw 日志时区"); !strings.Contains(diff, "标题变更为「新标题」（原「旧标题」）") || !strings.Contains(diff, "描述新增：「补充：需要同时检查 apigw 日志时区」") {
+		t.Fatalf("expected explicit title + description diff, got %q", diff)
+	}
+	// 4. Cross-midnight rollover ("今日 23:59" on Dec 4 -> "12-04 23:59" on Dec 5, and bare "今日" -> "12-04") must NOT raise a false banner!
+	day1 := time.Date(2026, 12, 4, 22, 0, 0, 0, time.Local)
+	day2 := time.Date(2026, 12, 5, 8, 50, 0, 0, time.Local)
+	if diff := describeSourceMetaDiffAt("验证时区", "验证时区", "今日 23:59", "12-04 23:59", "内容", "内容", day1, day2); diff != "" {
+		t.Fatalf("expected cross-midnight '今日 23:59' -> '12-04 23:59' to be silent, got %q", diff)
+	}
+	if diff := describeSourceMetaDiffAt("验证时区", "验证时区", "今日", "12-04", "内容", "内容", day1, day2); diff != "" {
+		t.Fatalf("expected cross-midnight bare '今日' -> '12-04' to be silent, got %q", diff)
+	}
+	if diff := describeSourceMetaDiffAt("验证时区", "验证时区", "明日 18:00", "今日 18:00", "内容", "内容", day1, day2); diff != "" {
+		t.Fatalf("expected cross-midnight '明日 18:00' -> '今日 18:00' to be silent, got %q", diff)
+	}
+	// 5. Real cross-midnight reschedule ("今日 23:59" on Dec 4 -> "今日 23:59" on Dec 5) DOES notify with resolved old date!
+	if diff := describeSourceMetaDiffAt("验证时区", "验证时区", "今日 23:59", "今日 23:59", "内容", "内容", day1, day2); diff != "截止时间：12-04 23:59 → 今日 23:59" {
+		t.Fatalf("expected real reschedule across midnight to show resolved date, got %q", diff)
+	}
+	// 6. Previously persisted cross-midnight bogus notice self-heals on next sync.
+	staleTask := domain.Task{
+		DueAt:           "12-04 23:59",
+		CreatedAt:       day1,
+		SourceChanged:   true,
+		SourceUpdateMsg: "截止时间：今日 23:59 → 12-04 23:59，可一键同步给当前智能体",
+	}
+	if !isStaleCrossMidnightDueNotice(staleTask.SourceUpdateMsg, staleTask, day2) {
+		t.Fatalf("expected stale cross-midnight notice to be detected for auto-clear")
+	}
+	realTask := domain.Task{
+		DueAt:           "12-06 18:00",
+		CreatedAt:       day1,
+		SourceChanged:   true,
+		SourceUpdateMsg: "截止时间：今日 23:59 → 12-06 18:00，可一键同步给当前智能体",
+	}
+	if isStaleCrossMidnightDueNotice(realTask.SourceUpdateMsg, realTask, day2) {
+		t.Fatalf("expected real due-date change notice NOT to be cleared")
+	}
+}

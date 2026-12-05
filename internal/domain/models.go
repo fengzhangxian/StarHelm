@@ -15,6 +15,7 @@ const (
 	StatusNeedsMe   TaskStatus = "needs_me"
 	StatusPaused    TaskStatus = "paused"
 	StatusReview    TaskStatus = "review"
+	StatusShelved   TaskStatus = "shelved"
 	StatusDone      TaskStatus = "done"
 	StatusFailed    TaskStatus = "failed"
 	StatusCancelled TaskStatus = "cancelled"
@@ -58,6 +59,7 @@ const (
 type StationID string
 
 const (
+	StationCloudAI         StationID = "cloud_ai"
 	StationClaude          StationID = "claude"
 	StationOrca            StationID = "orca"
 	StationAgy             StationID = "agy"
@@ -132,18 +134,20 @@ type DynamicSubtaskResult struct {
 
 // Checkpoint represents an active human-in-the-loop question, permission request, or high-risk gate (§4.5).
 type Checkpoint struct {
-	ID         string    `json:"id"`
-	TaskID     string    `json:"taskId"`
-	RunID      string    `json:"runId"`
-	Kind       string    `json:"kind"` // question | permission | high_risk | failure
-	Title      string    `json:"title"`
-	Prompt     string    `json:"prompt"`
-	Command    string    `json:"command,omitempty"`
-	Options    []string  `json:"options,omitempty"`
-	HighRisk   bool      `json:"highRisk"`
-	CreatedAt  time.Time `json:"createdAt"`
-	ResolvedAt *time.Time `json:"resolvedAt,omitempty"`
-	Resolution string    `json:"resolution,omitempty"`
+	ID          string     `json:"id"`
+	TaskID      string     `json:"taskId"`
+	RunID       string     `json:"runId"`
+	Kind        string     `json:"kind"` // question | permission | high_risk | failure
+	Title       string     `json:"title"`
+	Prompt      string     `json:"prompt"`
+	Context     string     `json:"context,omitempty"`
+	Command     string     `json:"command,omitempty"`
+	Options     []string   `json:"options,omitempty"`
+	MultiSelect bool       `json:"multiSelect,omitempty"`
+	HighRisk    bool       `json:"highRisk"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	ResolvedAt  *time.Time `json:"resolvedAt,omitempty"`
+	Resolution  string     `json:"resolution,omitempty"`
 }
 
 // StepEvent is a single structured trace line emitted during agent execution (§4.4).
@@ -228,6 +232,9 @@ type TaskRemoteMeta struct {
 	SourceMedia      []SourceMedia      `json:"sourceMedia,omitempty"`
 	Statuses         []TaskStatusOption `json:"statuses,omitempty"`
 	Members          []TaskMemberOption `json:"members,omitempty"`
+	CurrentStatus    string             `json:"currentStatus,omitempty"`
+	CurrentStatusID  string             `json:"currentStatusId,omitempty"`
+	CurrentAssignee  string             `json:"currentAssignee,omitempty"`
 	SupportsAssignee bool               `json:"supportsAssignee"`
 	SupportsStatus   bool               `json:"supportsStatus"`
 	SupportsStartDue bool               `json:"supportsStartDue"`
@@ -255,6 +262,18 @@ type TaskEditRequest struct {
 	HasProgress  bool     `json:"hasProgress,omitempty"`
 }
 
+// SourceNoticeEvent records a verified remote source notification so ignored notices
+// remain auditable in history and can be restored or acted on later.
+type SourceNoticeEvent struct {
+	ID         string    `json:"id"`
+	Kind       string    `json:"kind"` // completed | deleted | reassigned | filtered | reopened | progress | updated | closed_at_source
+	StatusName string    `json:"statusName,omitempty"`
+	Assignee   string    `json:"assignee,omitempty"`
+	Message    string    `json:"message"`
+	Dismissed  bool      `json:"dismissed,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
 // Task is the unified card record persisted in SQLite (§4.2–§4.8).
 type Task struct {
 	ID                   string          `json:"id"`
@@ -274,10 +293,11 @@ type Task struct {
 	SourceAssigneeID     string          `json:"sourceAssigneeId,omitempty"`
 	SourceCreatedAt      string          `json:"sourceCreatedAt,omitempty"`
 	SourceCategory       string          `json:"sourceCategory,omitempty"`
-	SourceChanged        bool            `json:"sourceChanged"`
-	SourceUpdateMsg      string          `json:"sourceUpdateMsg,omitempty"`
-	DismissedSourceSig   string          `json:"dismissedSourceSig,omitempty"`
-	DingTalkAnchor       string          `json:"dingTalkAnchor,omitempty"`
+	SourceChanged        bool                `json:"sourceChanged"`
+	SourceUpdateMsg      string              `json:"sourceUpdateMsg,omitempty"`
+	DismissedSourceSig   string              `json:"dismissedSourceSig,omitempty"`
+	SourceEvents         []SourceNoticeEvent `json:"sourceEvents,omitempty"`
+	DingTalkAnchor       string              `json:"dingTalkAnchor,omitempty"`
 	DingTalkCat          string          `json:"dingTalkCat,omitempty"`
 	DingTalkConvType     string          `json:"dingTalkConvType,omitempty"` // group | dm
 	DingTalkSenderID     string          `json:"dingTalkSenderId,omitempty"` // original sender openDingTalkId
@@ -295,6 +315,8 @@ type Task struct {
 	LatestProgress  string          `json:"latestProgress,omitempty"`
 
 	Status           TaskStatus      `json:"st"`
+	ShelvedFrom      TaskStatus      `json:"shelvedFrom,omitempty"`
+	ShelvedAt        *time.Time      `json:"shelvedAt,omitempty"`
 	Pinned           bool            `json:"pinned,omitempty"`
 	ManuallyArchived bool            `json:"manuallyArchived,omitempty"`
 	QueueOrder       int             `json:"queueOrder"`
@@ -306,6 +328,7 @@ type Task struct {
 	OrcaSessionID   string          `json:"orcaSessionId,omitempty"`
 	OrcaWorktreeID  string          `json:"orcaWorktreeId,omitempty"`
 	OrcaResumeCmd   string          `json:"orcaResumeCmd,omitempty"`
+	SubAgent        string          `json:"subAgent,omitempty"`
 	Detachable      bool            `json:"detachable"`
 
 	RepoPath        string          `json:"repoPath,omitempty"`
@@ -340,6 +363,20 @@ type Task struct {
 	Subtasks        []BatchSubtask  `json:"subtasks,omitempty"`
 	ParentBatchID   string          `json:"parentBatchId,omitempty"`
 
+	// Smart orchestration, safety baseline, cross-review, DevOps & rework tracking
+	DependsOnTaskID   string             `json:"dependsOnTaskId,omitempty"`
+	AutoDispatchOnDep bool               `json:"autoDispatchOnDep,omitempty"`
+	HandoffContext    string             `json:"handoffContext,omitempty"`
+	UseWorktree       bool               `json:"useWorktree,omitempty"`
+	Baseline          *WorkspaceBaseline `json:"baseline,omitempty"`
+	AutoCrossReview   bool               `json:"autoCrossReview,omitempty"`
+	CrossReviewStatus string             `json:"crossReviewStatus,omitempty"` // "" | running | passed | issues
+	ReviewFindings    []ReviewFinding    `json:"reviewFindings,omitempty"`
+	ReworkCount       int                `json:"reworkCount,omitempty"`
+	ReworkHistory     []ReworkRecord     `json:"reworkHistory,omitempty"`
+	CheckpointWaitSec int                `json:"checkpointWaitSec,omitempty"`
+	DevOps            *DevOpsStatus      `json:"devOps,omitempty"`
+
 	// Hydrated views (loaded alongside Task for UI snapshots)
 	Steps            []StepEvent `json:"steps,omitempty"`
 	Attachments      []Attachment `json:"attachments,omitempty"`
@@ -358,11 +395,12 @@ type StationOverride struct {
 	CustomPath     string         `json:"customPath,omitempty"`
 	CustomArgs     string         `json:"customArgs,omitempty"`
 	CustomPort     int            `json:"customPort,omitempty"`
-	DefaultModel   string         `json:"defaultModel,omitempty"`
-	DefaultEffort  string         `json:"defaultEffort,omitempty"`  // "" | low | medium | high | xhigh | max
-	DefaultMode    PermissionMode `json:"defaultMode,omitempty"`    // "" | autonomous_local | editable | readonly
-	DefaultSandbox string         `json:"defaultSandbox,omitempty"` // "" | on | off
-	LaunchMode     string         `json:"launchMode,omitempty"`     // codex: cli|desktop; cursor: headless|acp; deepseek_harness: acp|headless|custom
+	DefaultModel    string         `json:"defaultModel,omitempty"`
+	DefaultEffort   string         `json:"defaultEffort,omitempty"`   // "" | low | medium | high | xhigh | max
+	DefaultMode     PermissionMode `json:"defaultMode,omitempty"`     // "" | autonomous_local | editable | readonly
+	DefaultSandbox  string         `json:"defaultSandbox,omitempty"`  // "" | on | off
+	DefaultSubAgent string         `json:"defaultSubAgent,omitempty"` // default internal sub-agent/provider id for Orca (claude|antigravity|codex|cursor) or T3 Code (claudeAgent|antigravity|codex|magpie)
+	LaunchMode      string         `json:"launchMode,omitempty"`      // codex: cli|desktop; cursor: headless|acp; deepseek_harness: acp|headless|custom
 	Profile        string         `json:"profile,omitempty"`        // deepseek_harness custom profile name
 	BaseURL        string         `json:"baseUrl,omitempty"`        // optional API base URL override
 	APIKey         string         `json:"apiKey,omitempty"`         // optional API key override (masked on snapshot)
@@ -425,17 +463,29 @@ type CustomAgentConfig struct {
 	AccentColor  string         `json:"accentColor,omitempty"`
 }
 
+// SubAgentOption describes one selectable internal agent/provider exposed by a host station
+// such as Orca (claude, antigravity, codex, cursor) or T3 Code (claudeAgent, antigravity, codex, custom provider instances).
+type SubAgentOption struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Driver          string   `json:"driver,omitempty"`
+	Default         bool     `json:"default,omitempty"`
+	DefaultModel    string   `json:"defaultModel,omitempty"`
+	AvailableModels []string `json:"availableModels,omitempty"`
+}
+
 // StationProbe reports live detected status of an agent engine (§4.1 / J1-J2).
 type StationProbe struct {
-	ID                   StationID `json:"id"`
-	Name                 string    `json:"name"`
-	Role                 string    `json:"role"`
-	Ready                bool      `json:"ready"`
-	Version              string    `json:"ver"`
-	DetectedPath         string    `json:"detectedPath,omitempty"`
-	EffectivePath        string    `json:"effectivePath,omitempty"`
-	Overridden           bool      `json:"overridden"`
-	AvailableModels      []string  `json:"availableModels,omitempty"`
+	ID                   StationID        `json:"id"`
+	Name                 string           `json:"name"`
+	Role                 string           `json:"role"`
+	Ready                bool             `json:"ready"`
+	Version              string           `json:"ver"`
+	DetectedPath         string           `json:"detectedPath,omitempty"`
+	EffectivePath        string           `json:"effectivePath,omitempty"`
+	Overridden           bool             `json:"overridden"`
+	AvailableModels      []string         `json:"availableModels,omitempty"`
+	SubAgents            []SubAgentOption `json:"subAgents,omitempty"`
 	Reason               string    `json:"reason,omitempty"`
 	FixHint              string    `json:"fixHint,omitempty"`
 	SupportsDetach       bool      `json:"supportsDetach"`
@@ -465,6 +515,7 @@ type SourceStatus struct {
 	ID            string     `json:"id"`
 	Name          string     `json:"name"`
 	Ready         bool       `json:"ready"`
+	Unconfigured  bool       `json:"unconfigured,omitempty"`
 	Endpoint      string     `json:"endpoint,omitempty"`
 	Reason        string     `json:"reason,omitempty"`
 	LastSuccessAt *time.Time `json:"lastSuccessAt,omitempty"`
@@ -606,8 +657,21 @@ type AppSettings struct {
 	PromptTemplates      []PromptTemplate              `json:"promptTemplates,omitempty"`
 	Repos                []RepoEntry                   `json:"repos"`
 	StationOverrides     map[StationID]StationOverride `json:"stationOverrides"`
-	CustomAgents         []CustomAgentConfig           `json:"customAgents,omitempty"`
-	MCPServers           []MCPServerConfig             `json:"mcpServers,omitempty"`
+	CustomAgents           []CustomAgentConfig           `json:"customAgents,omitempty"`
+	MCPServers             []MCPServerConfig             `json:"mcpServers,omitempty"`
+	AutoCrossReviewDefault bool                          `json:"autoCrossReviewDefault"`
+	QuickCaptureHotkey     string                        `json:"quickCaptureHotkey,omitempty"` // default "Alt+Shift+N"
+
+	// Role Profile, Capability Flags, Onboarding & Zero-Dependency Cloud AI Assistant
+	RoleProfile         RoleProfile   `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
+	Features            *FeatureFlags `json:"features,omitempty"`
+	OnboardingCompleted bool          `json:"onboardingCompleted"`
+	CloudAIProtocol     string        `json:"cloudAiProtocol,omitempty"` // openai | anthropic
+	CloudAIBaseURL      string        `json:"cloudAiBaseUrl,omitempty"`
+	CloudAIAPIKey       string        `json:"cloudAiApiKey,omitempty"`
+	HasCloudAIAPIKey    bool          `json:"hasCloudAiApiKey,omitempty"`
+	CloudAIModel        string        `json:"cloudAiModel,omitempty"`
+	CloudAISystemPrompt string        `json:"cloudAiSystemPrompt,omitempty"`
 }
 
 // PromptTemplate is a reusable user-defined dispatch note snippet.
@@ -627,7 +691,7 @@ func DefaultSettings() AppSettings {
 		GlassOpacity:           72,
 		BlurStrength:           "standard",
 		MotionLevel:            "full",
-		AutostartEnabled:       true,
+		AutostartEnabled:       false,
 		AutostartSilent:        true,
 		CloseToTray:            true,
 		MinimizeToTray:         false,
@@ -645,6 +709,7 @@ func DefaultSettings() AppSettings {
 		IsolationPolicy:        IsolationHardDeny,
 		RetentionDays:          30,
 		AutoArchiveDays:        14,
+		QuickCaptureHotkey:     "Alt+Shift+N",
 		DidaIncludeLists:       []string{},
 		ExcludedDidaLists:      []string{},
 		DidaIncludeInbox:       true,
@@ -667,7 +732,7 @@ func DefaultSettings() AppSettings {
 		YunxiaoTwoWaySync:      true,
 		DidaEndpoint:           "https://mcp.dida365.com",
 		DidaAuthMode:           "oauth",
-		YunxiaoEndpoint:        "http://127.0.0.1:3425/mcp/magpie/hub/claude",
+		YunxiaoEndpoint:        "",
 		DingTalkMode:           "native_dws",
 		DingTalkActiveDays:     []int{1, 2, 3, 4, 5},
 		DingTalkStartTime:      "09:00",
@@ -748,8 +813,14 @@ type DispatchRequest struct {
 	Model          string         `json:"model,omitempty"`
 	Effort         string         `json:"effort,omitempty"`
 	Sandbox        string         `json:"sandbox,omitempty"`
-	ExtraNotes     string         `json:"extraNotes"`
-	AttachmentIDs  []string       `json:"attachmentIds,omitempty"`
+	SubAgent       string         `json:"subAgent,omitempty"`
+	ExtraNotes        string         `json:"extraNotes"`
+	AttachmentIDs     []string       `json:"attachmentIds,omitempty"`
+	DependsOnTaskID   string         `json:"dependsOnTaskId,omitempty"`
+	AutoDispatchOnDep bool           `json:"autoDispatchOnDep,omitempty"`
+	AutoCrossReview   bool           `json:"autoCrossReview,omitempty"`
+	ReferenceTaskIDs  []string       `json:"referenceTaskIds,omitempty"`
+	UseWorktree       bool           `json:"useWorktree,omitempty"`
 }
 
 // UpdateTaskRunConfigRequest updates a task's live agent parameters (model, reasoning effort, approval mode, sandbox)
@@ -872,6 +943,135 @@ type PolishReplyResult struct {
 	StyleLabel  string `json:"styleLabel"`
 	Fallback    bool   `json:"fallback,omitempty"`
 	ErrorDetail string `json:"errorDetail,omitempty"`
+}
+
+// SubtaskTargetStatus carries an individual target workflow status override for one subtask in a batch close/accept.
+type SubtaskTargetStatus struct {
+	TaskID     string `json:"taskId"`
+	StatusID   string `json:"statusId"`
+	StatusName string `json:"statusName"`
+}
+
+// GenerateCloseCommentRequest requests an AI-generated completion / status-transition comment.
+type GenerateCloseCommentRequest struct {
+	TaskID       string   `json:"taskId"`
+	Draft        string   `json:"draft"`
+	Style        string   `json:"style"` // concise | bugfix | qa_handoff | detailed | custom
+	CustomPrompt string   `json:"customPrompt,omitempty"`
+	Engine       string   `json:"engine,omitempty"`
+	SubtaskIDs   []string `json:"subtaskIds,omitempty"`
+}
+
+// GenerateCloseCommentResult holds the AI-generated completion comment and engine metadata.
+type GenerateCloseCommentResult struct {
+	Comment     string `json:"comment"`
+	Engine      string `json:"engine"`
+	StyleLabel  string `json:"styleLabel"`
+	Fallback    bool   `json:"fallback,omitempty"`
+	ErrorDetail string `json:"errorDetail,omitempty"`
+}
+
+// TaskBatchRecommendation describes one AI-recommended batch grouping of pending inbox tasks.
+type TaskBatchRecommendation struct {
+	ID               string   `json:"id"`
+	Title            string   `json:"title"`
+	Reason           string   `json:"reason"`
+	TaskIDs          []string `json:"taskIds"`
+	SuggestedRepo    string   `json:"suggestedRepo,omitempty"`
+	SuggestedStation string   `json:"suggestedStation,omitempty"`
+	Strategy         string   `json:"strategy"` // merge | split
+	RiskNote         string   `json:"riskNote,omitempty"`
+	Confidence       string   `json:"confidence,omitempty"` // high | medium
+}
+
+// SmartRecommendResult holds AI batching recommendations for current inbox tasks.
+type SmartRecommendResult struct {
+	Groups      []TaskBatchRecommendation `json:"groups"`
+	SoloTaskIDs []string                  `json:"soloTaskIds,omitempty"`
+	Summary     string                    `json:"summary"`
+	Engine      string                    `json:"engine"`
+	Fallback    bool                      `json:"fallback,omitempty"`
+	ErrorDetail string                    `json:"errorDetail,omitempty"`
+	GeneratedAt string                    `json:"generatedAt"`
+	InboxCount  int                       `json:"inboxCount"`
+	Fingerprint string                    `json:"fingerprint"`
+}
+
+// AutomationTrigger defines when an automation rule fires.
+type AutomationTrigger struct {
+	Kind            string `json:"kind"` // cron | interval | daily | weekly | manual | event
+	CronExpr        string `json:"cronExpr,omitempty"`
+	IntervalMinutes int    `json:"intervalMinutes,omitempty"`
+	TimeOfDay       string `json:"timeOfDay,omitempty"` // HH:MM (local time)
+	Weekdays        []int  `json:"weekdays,omitempty"`  // 0=Sun..6=Sat
+	EventKind       string `json:"eventKind,omitempty"` // task_completed | task_failed
+}
+
+// AutomationCallback defines a post-execution notification or downstream action.
+type AutomationCallback struct {
+	ID             string            `json:"id"`
+	Kind           string            `json:"kind"` // webhook | dingtalk | notify | create_task
+	Enabled        bool              `json:"enabled"`
+	OnStatus       string            `json:"onStatus,omitempty"` // all | completed | failed
+	URL            string            `json:"url,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Secret         string            `json:"secret,omitempty"`
+	DingTalkTarget string            `json:"dingTalkTarget,omitempty"`
+	DingTalkMode   string            `json:"dingTalkMode,omitempty"` // group | dm
+	FollowUpTitle  string            `json:"followUpTitle,omitempty"`
+	FollowUpPrompt string            `json:"followUpPrompt,omitempty"`
+}
+
+// AutomationRule represents a full closed-loop scheduled or event-driven agent automation.
+type AutomationRule struct {
+	ID             string               `json:"id"`
+	Name           string               `json:"name"`
+	Description    string               `json:"description,omitempty"`
+	Enabled        bool                 `json:"enabled"`
+	Trigger        AutomationTrigger    `json:"trigger"`
+	Prompt         string               `json:"prompt"`
+	StationID      StationID            `json:"stationId"`
+	SubAgent       string               `json:"subAgent,omitempty"`
+	Model          string               `json:"model,omitempty"`
+	Effort         string               `json:"effort,omitempty"`
+	RepoPath       string               `json:"repoPath,omitempty"`
+	IsCodeTask     bool                 `json:"isCodeTask"`
+	PermissionMode PermissionMode       `json:"permissionMode,omitempty"`
+	Sandbox        string               `json:"sandbox,omitempty"`
+	AutoAccept     bool                 `json:"autoAccept,omitempty"`
+	Callbacks      []AutomationCallback `json:"callbacks,omitempty"`
+	LastRunAt      *time.Time           `json:"lastRunAt,omitempty"`
+	NextRunAt      *time.Time           `json:"nextRunAt,omitempty"`
+	LastStatus     string               `json:"lastStatus,omitempty"` // running | completed | failed
+	RunCount       int                  `json:"runCount,omitempty"`
+	CreatedAt      time.Time            `json:"createdAt"`
+	UpdatedAt      time.Time            `json:"updatedAt"`
+}
+
+// AutomationCallbackResult records the delivery outcome of one callback invocation.
+type AutomationCallbackResult struct {
+	CallbackID string    `json:"callbackId"`
+	Kind       string    `json:"kind"`
+	Success    bool      `json:"success"`
+	StatusCode int       `json:"statusCode,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+	SentAt     time.Time `json:"sentAt"`
+}
+
+// AutomationRun records one execution instance of an AutomationRule and its callback audit trail.
+type AutomationRun struct {
+	ID              string                     `json:"id"`
+	AutomationID    string                     `json:"automationId"`
+	AutomationName  string                     `json:"automationName"`
+	TriggerReason   string                     `json:"triggerReason"` // cron | interval | daily | weekly | manual | event
+	TaskID          string                     `json:"taskId,omitempty"`
+	Status          string                     `json:"status"` // running | completed | failed
+	StartedAt       time.Time                  `json:"startedAt"`
+	FinishedAt      *time.Time                 `json:"finishedAt,omitempty"`
+	DurationSec     int                        `json:"durationSec,omitempty"`
+	Summary         string                     `json:"summary,omitempty"`
+	Error           string                     `json:"error,omitempty"`
+	CallbackResults []AutomationCallbackResult `json:"callbackResults,omitempty"`
 }
 
 // AttachmentInput carries a clipboard screenshot or dragged file uploaded from the UI.
@@ -1007,4 +1207,315 @@ type DashboardStats struct {
 	RecentDone            []DashboardTaskItem    `json:"recentDone"`
 	WeeklyDone            []DashboardTaskItem    `json:"weeklyDone"`
 	WeeklyActive          []DashboardTaskItem    `json:"weeklyActive"`
+}
+
+// =========================================================================
+// Smart Suite Domain Contracts (#1-#10, #12-#15, #17-#22, #24-#26)
+// =========================================================================
+
+// WorkspaceBaseline snapshots the repository HEAD and pre-existing dirty file hashes before dispatch (#14)
+// so surgical rollback only reverts agent-touched files and never touches user's pre-existing local edits.
+type WorkspaceBaseline struct {
+	RepoPath         string            `json:"repoPath,omitempty"`
+	Commit           string            `json:"commit,omitempty"`
+	Branch           string            `json:"branch,omitempty"`
+	PreExistingDirty map[string]string `json:"preExistingDirty,omitempty"` // relPath -> sha256 hex or "deleted"
+	CapturedAt       time.Time         `json:"capturedAt"`
+}
+
+// RollbackPreview lists exact agent-touched files eligible for surgical rollback vs protected user files (#14).
+type RollbackPreview struct {
+	TaskID             string   `json:"taskId"`
+	WorkspacePath      string   `json:"workspacePath"`
+	BaselineBranch     string   `json:"baselineBranch,omitempty"`
+	BaselineCommit     string   `json:"baselineCommit,omitempty"`
+	ToRevert           []string `json:"toRevert"`
+	ToDelete           []string `json:"toDelete"`
+	ProtectedUserFiles []string `json:"protectedUserFiles"`
+	Summary            string   `json:"summary"`
+}
+
+// RollbackResult summarizes the outcome of a surgical agent-only rollback (#14).
+type RollbackResult struct {
+	TaskID             string   `json:"taskId"`
+	RevertedFiles      []string `json:"revertedFiles"`
+	DeletedFiles       []string `json:"deletedFiles"`
+	ProtectedUserFiles []string `json:"protectedUserFiles"`
+	Summary            string   `json:"summary"`
+}
+
+// ReviewFinding is an individual issue surfaced by independent cross-review (#20).
+type ReviewFinding struct {
+	ID         string `json:"id"`
+	Severity   string `json:"severity"` // high | medium | low
+	File       string `json:"file,omitempty"`
+	Line       int    `json:"line,omitempty"`
+	Title      string `json:"title"`
+	Detail     string `json:"detail"`
+	Suggestion string `json:"suggestion,omitempty"`
+	Resolved   bool   `json:"resolved,omitempty"`
+}
+
+// ReviewChecklistItem maps a requirement point to changed files and verification evidence (#12).
+type ReviewChecklistItem struct {
+	ID          string   `json:"id"`
+	Requirement string   `json:"requirement"`
+	Status      string   `json:"status"` // verified | partial | unverified
+	Files       []string `json:"files,omitempty"`
+	Evidence    string   `json:"evidence,omitempty"`
+}
+
+// ReviewChecklist aggregates the structured review table for a task (#12).
+type ReviewChecklist struct {
+	TaskID      string                `json:"taskId"`
+	Items       []ReviewChecklistItem `json:"items"`
+	Summary     string                `json:"summary"`
+	Engine      string                `json:"engine"`
+	GeneratedAt string                `json:"generatedAt"`
+}
+
+// FileDiffResult returns a scoped unified diff for inline review (#12).
+type FileDiffResult struct {
+	TaskID    string `json:"taskId"`
+	FilePath  string `json:"filePath"`
+	Diff      string `json:"diff"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	IsNew     bool   `json:"isNew,omitempty"`
+	IsBinary  bool   `json:"isBinary,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// ReworkRecord logs a verified rework event (e.g., Yunxiao reopen after delivery) (#4/#19).
+type ReworkRecord struct {
+	ID           string    `json:"id"`
+	Reason       string    `json:"reason"`
+	SourceStatus string    `json:"sourceStatus,omitempty"`
+	PrevSummary  string    `json:"prevSummary,omitempty"`
+	HappenedAt   time.Time `json:"happenedAt"`
+}
+
+// QualityLesson is a distilled rule learned from past rework/defects that feeds back into preflight & prompts (#4).
+type QualityLesson struct {
+	ID            string    `json:"id"`
+	Project       string    `json:"project,omitempty"`
+	Repo          string    `json:"repo,omitempty"`
+	Title         string    `json:"title"`
+	Rule          string    `json:"rule"`
+	EvidenceCount int       `json:"evidenceCount"`
+	SourceTaskIDs []string  `json:"sourceTaskIds,omitempty"`
+	Enabled       bool      `json:"enabled"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// ReworkProjectStat aggregates delivery and rework metrics per project/repo (#19).
+type ReworkProjectStat struct {
+	Name          string  `json:"name"`
+	Delivered     int     `json:"delivered"`
+	FirstPass     int     `json:"firstPass"`
+	ReworkTasks   int     `json:"reworkTasks"`
+	ReworkEvents  int     `json:"reworkEvents"`
+	FirstPassRate float64 `json:"firstPassRate"`
+}
+
+// ReworkSampleItem summarizes a recent reworked task for quick review/retrospective (#4/#19).
+type ReworkSampleItem struct {
+	TaskID       string `json:"taskId"`
+	Title        string `json:"title"`
+	Project      string `json:"project,omitempty"`
+	Repo         string `json:"repo,omitempty"`
+	ReworkCount  int    `json:"reworkCount"`
+	LatestReason string `json:"latestReason,omitempty"`
+	HappenedAt   string `json:"happenedAt,omitempty"`
+}
+
+// QualityRadarStats powers the Dashboard Quality & Efficiency Radar view (#4/#19).
+type QualityRadarStats struct {
+	Days                 int                 `json:"days"`
+	GeneratedAt          string              `json:"generatedAt"`
+	TotalDelivered       int                 `json:"totalDelivered"`
+	FirstPassCount       int                 `json:"firstPassCount"`
+	FirstPassRate        float64             `json:"firstPassRate"`
+	TotalReworkTasks     int                 `json:"totalReworkTasks"`
+	TotalReworkEvents    int                 `json:"totalReworkEvents"`
+	AvgCheckpointWaitSec int                 `json:"avgCheckpointWaitSec"`
+	TopReworkProjects    []ReworkProjectStat `json:"topReworkProjects"`
+	RecentReworks        []ReworkSampleItem  `json:"recentReworks"`
+	Lessons              []QualityLesson     `json:"lessons"`
+}
+
+// SimilarTaskMatch represents a historically completed task relevant to the current task (#13).
+type SimilarTaskMatch struct {
+	TaskID        string   `json:"taskId"`
+	Title         string   `json:"title"`
+	SourceProject string   `json:"sourceProject,omitempty"`
+	Repo          string   `json:"repo,omitempty"`
+	Score         float64  `json:"score"`
+	Summary       string   `json:"summary,omitempty"`
+	Files         []string `json:"files,omitempty"`
+	CompletedAt   string   `json:"completedAt,omitempty"`
+}
+
+// ConflictWarning warns about overlapping repo/branch/files between active tasks (#3).
+type ConflictWarning struct {
+	Severity        string   `json:"severity"` // high | medium
+	OtherTaskID     string   `json:"otherTaskId"`
+	OtherTaskTitle  string   `json:"otherTaskTitle"`
+	OtherTaskStatus string   `json:"otherTaskStatus"`
+	RepoPath        string   `json:"repoPath,omitempty"`
+	BranchName      string   `json:"branchName,omitempty"`
+	OverlapFiles    []string `json:"overlapFiles,omitempty"`
+	Message         string   `json:"message"`
+	SuggestedAction string   `json:"suggestedAction"` // worktree | depend | review
+}
+
+// PreflightReport combines pre-dispatch requirement clarity, repo match, pitfalls, similar history, and conflict radar (#1/#3/#13).
+type PreflightReport struct {
+	TaskID          string             `json:"taskId"`
+	ClarityScore    int                `json:"clarityScore"` // 0-100
+	ClarityLevel    string             `json:"clarityLevel"` // good | warn | sparse
+	Issues          []string           `json:"issues,omitempty"`
+	SuggestedRepo   string             `json:"suggestedRepo,omitempty"`
+	SuggestedBranch string             `json:"suggestedBranch,omitempty"`
+	FollowUpDraft   string             `json:"followUpDraft,omitempty"`
+	Lessons         []QualityLesson    `json:"lessons,omitempty"`
+	SimilarTasks    []SimilarTaskMatch `json:"similarTasks,omitempty"`
+	Conflicts       []ConflictWarning  `json:"conflicts,omitempty"`
+	Engine          string             `json:"engine"`
+}
+
+// SubtaskSplitItem describes one proposed child task from AI task splitting (#22).
+type SubtaskSplitItem struct {
+	Title          string `json:"title"`
+	Description    string `json:"description"`
+	Acceptance     string `json:"acceptance,omitempty"`
+	DependsOnIndex int    `json:"dependsOnIndex"` // -1 = independent; >=0 = index of predecessor in Items
+}
+
+// SubtaskSplitProposal holds an AI-generated split plan for a coarse task (#22).
+type SubtaskSplitProposal struct {
+	TaskID    string             `json:"taskId"`
+	Items     []SubtaskSplitItem `json:"items"`
+	Rationale string             `json:"rationale,omitempty"`
+	Engine    string             `json:"engine"`
+}
+
+// CheckpointAdvice gives a concise AI recommendation & risk assessment inside the checkpoint modal (#2).
+type CheckpointAdvice struct {
+	TaskID            string `json:"taskId"`
+	CheckpointID      string `json:"checkpointId"`
+	Summary           string `json:"summary"`
+	RecommendedOption string `json:"recommendedOption,omitempty"`
+	RiskLevel         string `json:"riskLevel"` // low | medium | high
+	Consequence       string `json:"consequence"`
+	AutoApproveSafe   bool   `json:"autoApproveSafe"`
+	Engine            string `json:"engine"`
+	GeneratedAt       string `json:"generatedAt"`
+}
+
+// DevOpsStatus tracks live Yunxiao Codeup MR and Flow pipeline progress attached to a task (#21).
+type DevOpsStatus struct {
+	RepoName       string    `json:"repoName,omitempty"`
+	Branch         string    `json:"branch,omitempty"`
+	MRID           string    `json:"mrId,omitempty"`
+	MRTitle        string    `json:"mrTitle,omitempty"`
+	MRStatus       string    `json:"mrStatus,omitempty"` // opened | merged | closed | none
+	MRURL          string    `json:"mrUrl,omitempty"`
+	PipelineID     string    `json:"pipelineId,omitempty"`
+	PipelineName   string    `json:"pipelineName,omitempty"`
+	PipelineStatus string    `json:"pipelineStatus,omitempty"` // running | success | fail | canceled | none
+	PipelineURL    string    `json:"pipelineUrl,omitempty"`
+	DeployEnv      string    `json:"deployEnv,omitempty"`
+	FailureLogTail string    `json:"failureLogTail,omitempty"`
+	CheckedAt      time.Time `json:"checkedAt"`
+	Error          string    `json:"error,omitempty"`
+}
+
+// GlobalSearchHit represents one full-text match across tasks, comments, notices, files, and logs (#24).
+type GlobalSearchHit struct {
+	TaskID      string `json:"taskId"`
+	Title       string `json:"title"`
+	Status      string `json:"st"`
+	SourceLabel string `json:"srcLbl"`
+	MatchField  string `json:"matchField"` // 标题 | 描述 | 评论 | 来源通知 | 改动文件 | 终端日志
+	Snippet     string `json:"snippet"`
+	Score       int    `json:"score"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
+}
+
+// WorktreeCleanupCandidate describes an isolated workspace/branch eligible for safe cleanup (#25).
+type WorktreeCleanupCandidate struct {
+	TaskID       string `json:"taskId"`
+	TaskTitle    string `json:"taskTitle"`
+	TaskStatus   string `json:"taskStatus"`
+	Path         string `json:"path"`
+	RepoPath     string `json:"repoPath,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	AgeDays      int    `json:"ageDays"`
+	SafeToClean  bool   `json:"safeToClean"`
+	UnsafeReason string `json:"unsafeReason,omitempty"`
+}
+
+// WorktreeCleanupResult summarizes freed disk space & removed worktrees (#25).
+type WorktreeCleanupResult struct {
+	CleanedPaths []string `json:"cleanedPaths"`
+	SkippedPaths []string `json:"skippedPaths,omitempty"`
+	FreedBytes   int64    `json:"freedBytes"`
+	Summary      string   `json:"summary"`
+}
+
+// QuickCaptureDraft holds AI-extracted structured fields from a raw quick-capture note/error (#18).
+type QuickCaptureDraft struct {
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	Priority    int      `json:"priority"` // 0, 1, 3, 5
+	Project     string   `json:"project,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	Engine      string   `json:"engine"`
+}
+
+// AutomationTemplate is a one-click ready-to-enable automation preset (#10).
+type AutomationTemplate struct {
+	ID           string                 `json:"id"`
+	Name         string                 `json:"name"`
+	Category     string                 `json:"category"`
+	Description  string                 `json:"description"`
+	TriggerType  string                 `json:"triggerType"`
+	CronExpr     string                 `json:"cronExpr,omitempty"`
+	IntervalMin  int                    `json:"intervalMin,omitempty"`
+	Prompt       string                 `json:"prompt"`
+	CallbackHint string                 `json:"callbackHint,omitempty"`
+	Rule         AutomationRule         `json:"rule"`
+}
+
+// BatchCloseItemRequest specifies per-task close/transition parameters inside a batch close operation (#7).
+type BatchCloseItemRequest struct {
+	TaskID         string `json:"taskId"`
+	Note           string `json:"note"`
+	SyncRemote     bool   `json:"syncRemote"`
+	TargetStatusID string `json:"targetStatusId,omitempty"`
+	TargetStatus   string `json:"targetStatus,omitempty"`
+	Action         string `json:"action,omitempty"` // close | archive
+}
+
+// BatchCloseRequest submits multiple review/active tasks for unified closure (#7).
+type BatchCloseRequest struct {
+	Items []BatchCloseItemRequest `json:"items"`
+}
+
+// BatchCloseItemResult reports the per-task outcome of BatchCloseTasks (#7).
+type BatchCloseItemResult struct {
+	TaskID string `json:"taskId"`
+	Title  string `json:"title,omitempty"`
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"`
+}
+
+// BatchCloseResult aggregates batch closure outcomes (#7).
+type BatchCloseResult struct {
+	Succeeded int                    `json:"succeeded"`
+	Failed    int                    `json:"failed"`
+	Results   []BatchCloseItemResult `json:"results"`
 }

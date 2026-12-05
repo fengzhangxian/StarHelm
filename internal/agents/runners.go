@@ -54,7 +54,7 @@ func (r *Registry) Get(id domain.StationID) (Runner, bool) {
 	if rn, ok := r.runners[id]; ok {
 		return rn, true
 	}
-	if domain.IsCustomStationID(id) && r.customRunner != nil {
+	if (id == domain.StationCloudAI || domain.IsCustomStationID(id)) && r.customRunner != nil {
 		return r.customRunner, true
 	}
 	return nil, false
@@ -1023,6 +1023,7 @@ func (o *OrcaRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentEve
 		ctx:       sCtx,
 		cancel:    sCancel,
 		pollNow:   make(chan struct{}, 1),
+		stateWake: make(chan struct{}, 1),
 	}
 	go s.run()
 	return s, nil
@@ -1034,13 +1035,17 @@ type orcaSession struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	pollNow          chan struct{}
+	stateWake        chan struct{}
 	mu               sync.Mutex
+	sendMu           sync.Mutex // serializes all `orca terminal send` calls on this session
 	sessionID        string
 	aborted          bool
 	detached         bool
 	cmd              *exec.Cmd
 	steerPending     bool
 	steerGraceUntil  time.Time
+	steerSentAtMs    int64
+	steerSentText    string
 	sendInFlight     int
 	hotPollUntil     time.Time
 	fastPollUntil    time.Time
@@ -1058,6 +1063,20 @@ func (o *orcaSession) triggerPoll() {
 	}
 }
 
+func (o *orcaSession) triggerStateWake() {
+	if o == nil || o.stateWake == nil {
+		return
+	}
+	select {
+	case o.stateWake <- struct{}{}:
+	default:
+	}
+}
+
+func (o *orcaSession) TriggerFastRefresh() {
+	o.triggerFastRefresh()
+}
+
 func (o *orcaSession) triggerFastRefresh() {
 	if o == nil {
 		return
@@ -1068,6 +1087,7 @@ func (o *orcaSession) triggerFastRefresh() {
 	o.fastPollUntil = now.Add(8 * time.Second)
 	o.mu.Unlock()
 	o.triggerPoll()
+	o.triggerStateWake()
 }
 
 func (o *orcaSession) fastPollWait() (time.Duration, bool) {
@@ -1177,8 +1197,17 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 			payload = truncateLine(payload, 2400)
 		}
 	}
+	// Serialize sends per session so rapid SendInput / SendTerminalInput / resume deliveries never collide on ConPTY.
+	o.sendMu.Lock()
+	defer o.sendMu.Unlock()
+
 	// Protect watcher from prematurely completing while send is in flight, and overlap read startup at 150ms.
 	o.mu.Lock()
+	if o.aborted || o.detached {
+		o.mu.Unlock()
+		return errors.New("Orca 会话已停止或已分离")
+	}
+	sid = o.sessionID
 	o.sendInFlight++
 	o.mu.Unlock()
 	defer func() {
@@ -1193,31 +1222,23 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 			o.triggerFastRefresh()
 		}
 	})
-	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", payload, "--enter", "--json")
+	sendStartMs := time.Now().UnixMilli()
+	err := SendOrcaTerminalInput(ctx, exePath, sid, payload, true, false, false)
 	if err != nil {
-		detail := formatCmdErrDetail(out, errOut)
-		if strings.Contains(strings.ToLower(detail), "agent_prompt_blocked") {
-			if _, _, e1 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", payload, "--json"); e1 == nil {
-				time.Sleep(60 * time.Millisecond)
-				if _, _, e2 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", "\r", "--json"); e2 == nil {
-					err = nil
-				}
-			}
-		}
-		if err != nil {
-			specTimer.Stop()
-			o.mu.Lock()
-			o.hotPollUntil = time.Time{}
-			o.fastPollUntil = time.Time{}
-			o.mu.Unlock()
-			return fmt.Errorf("发送到 Orca 终端失败: %s (%v)", truncateLine(detail, 180), err)
-		}
+		specTimer.Stop()
+		o.mu.Lock()
+		o.hotPollUntil = time.Time{}
+		o.fastPollUntil = time.Time{}
+		o.mu.Unlock()
+		return err
 	}
 	specTimer.Stop()
-	// Only arm steerPending + grace window AFTER send succeeds so failed sends never poison watcher state.
+	// Only arm steerPending + grace window AFTER send succeeds (using pre-send timestamp so fast replies never stall!).
 	if !strings.HasPrefix(payload, "/") {
 		o.mu.Lock()
 		o.steerPending = true
+		o.steerSentAtMs = sendStartMs
+		o.steerSentText = payload
 		o.steerGraceUntil = time.Now().Add(18 * time.Second)
 		o.mu.Unlock()
 	}
@@ -1250,10 +1271,19 @@ func (o *orcaSession) ReplyCheckpointOptions(ctx context.Context, selectedOption
 		return o.SendInput(ctx, fallbackCombined)
 	}
 
-	// Mark sendInFlight & arm steer grace ONLY when send succeeds (avoid poisoning watchTerminal on failed sends!)
+	// Serialize multi-step checkpoint keystrokes via sendMu (acquired AFTER o.SendInput fallbacks above to avoid self-deadlock).
+	o.sendMu.Lock()
+	defer o.sendMu.Unlock()
+
 	o.mu.Lock()
+	if o.aborted || o.detached {
+		o.mu.Unlock()
+		return errors.New("Orca 会话已停止或已分离")
+	}
+	sid = o.sessionID
 	o.sendInFlight++
 	o.mu.Unlock()
+	cpStartMs := time.Now().UnixMilli()
 	defer func() {
 		o.mu.Lock()
 		if o.sendInFlight > 0 {
@@ -1261,6 +1291,8 @@ func (o *orcaSession) ReplyCheckpointOptions(ctx context.Context, selectedOption
 		}
 		if retErr == nil {
 			o.steerPending = true
+			o.steerSentAtMs = cpStartMs
+			o.steerSentText = ""
 			o.steerGraceUntil = time.Now().Add(18 * time.Second)
 		}
 		o.mu.Unlock()
@@ -1309,8 +1341,17 @@ func (o *orcaSession) ReplyCheckpointOptions(ctx context.Context, selectedOption
 		if selNorm == "" {
 			continue
 		}
+		selLabel := selNorm
+		if idxSep := strings.Index(selNorm, " — "); idxSep > 0 {
+			selLabel = strings.TrimSpace(selNorm[:idxSep])
+		}
 		for idx, opt := range pq.Options {
-			if strings.TrimSpace(opt) == selNorm {
+			optNorm := strings.TrimSpace(opt)
+			optLabel := optNorm
+			if idxSep := strings.Index(optNorm, " — "); idxSep > 0 {
+				optLabel = strings.TrimSpace(optNorm[:idxSep])
+			}
+			if optNorm == selNorm || optLabel == selLabel || (len([]rune(selLabel)) >= 6 && (strings.HasPrefix(optNorm, selLabel) || strings.HasPrefix(selLabel, optNorm))) {
 				num := idx + 1
 				if idx < len(pq.OptionNums) && pq.OptionNums[idx] > 0 {
 					num = pq.OptionNums[idx]
@@ -1418,27 +1459,204 @@ func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 		}
 		return nil
 	}
-	args := []string{"terminal", "send", "--terminal", termID, "--text", text}
-	if enter {
-		args = append(args, "--enter")
+	trimText := strings.TrimSpace(text)
+	isNormalPrompt := enter && !raw && !interrupt && trimText != "" && !strings.HasPrefix(trimText, "/")
+	_, noWaitSubmit := orcaNoWaitSubmitExes.Load(exePath)
+	buildArgs := func(withWaitSubmit bool) []string {
+		a := []string{"terminal", "send", "--terminal", termID, "--text", text}
+		if enter {
+			a = append(a, "--enter")
+			if withWaitSubmit {
+				// Observe submission briefly (never resends on timeout) so we know immediately whether ConPTY dropped Enter.
+				a = append(a, "--wait-submit", "3")
+			}
+		}
+		return append(a, "--json")
 	}
-	args = append(args, "--json")
-	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, args...)
+	usedWaitSubmit := isNormalPrompt && !noWaitSubmit
+	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, buildArgs(usedWaitSubmit)...)
+	if err != nil && usedWaitSubmit && isOrcaUnknownFlagErr(formatCmdErrDetail(out, errOut), "wait-submit") {
+		// Older Orca CLI binary does not support --wait-submit: remember & retry once cleanly without it!
+		orcaNoWaitSubmitExes.Store(exePath, true)
+		usedWaitSubmit = false
+		out, errOut, err = runCmdSplitOutput(ctx, "", "", exePath, buildArgs(false)...)
+	}
+	receipt := parseOrcaTerminalSendResp(out)
+	if err == nil && receipt.hasJSON && receipt.explicitFail {
+		err = errors.New(receipt.errMsg)
+	}
 	if err != nil {
 		detail := formatCmdErrDetail(out, errOut)
+		if detail == "" && receipt.errMsg != "" {
+			detail = receipt.errMsg
+		}
 		// If Orca refuses text+enter because an interactive menu/picker is open (agent_prompt_blocked),
-		// fall back to raw verbatim text + Enter so the user can answer menus smoothly.
+		// fall back to bracketed-pasted (for multi-line) raw text + Enter so the user can answer menus smoothly.
 		if enter && strings.Contains(strings.ToLower(detail), "agent_prompt_blocked") {
-			if _, _, e1 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", text, "--json"); e1 == nil {
-				time.Sleep(60 * time.Millisecond)
+			rawPayload := strings.ReplaceAll(text, "\r\n", "\n")
+			if strings.Contains(rawPayload, "\n") {
+				rawPayload = "\x1b[200~" + rawPayload + "\x1b[201~"
+			}
+			if _, _, e1 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", rawPayload, "--json"); e1 == nil {
+				time.Sleep(150 * time.Millisecond)
 				if _, _, e2 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json"); e2 == nil {
 					return nil
+				} else {
+					return fmt.Errorf("发送文本后补发回车失败: %v", e2)
+				}
+			}
+		}
+		// On busy Windows ConPTY, --wait-submit can time out even after delivering the bytes: probe screen once before failing!
+		if isNormalPrompt && usedWaitSubmit && !IsOrcaTerminalGoneErr(detail, err) {
+			probeCtx, probeCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			rawScr, _, probeErr := runCmdSplitOutput(probeCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+			probeCancel()
+			if probeErr == nil {
+				if sResp, sOK := parseOrcaTerminalReadResp(rawScr); sOK && len(sResp.Result.Terminal.Tail) > 0 {
+					if dirty := orcaInputBoxDirtyContent(sResp.Result.Terminal.Tail); dirty != "" && orcaDirtyMatchesSent(dirty, trimText) {
+						eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
+						_, _, _ = runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+						eCancel()
+						return nil
+					}
+					if strings.Contains(strings.ToLower(detail), "timeout") || strings.Contains(strings.ToLower(detail), "timed out") || strings.Contains(strings.ToLower(detail), "queued") {
+						return nil
+					}
 				}
 			}
 		}
 		return fmt.Errorf("发送到 Orca 终端失败: %s (%v)", truncateLine(detail, 160), err)
 	}
+	// If Orca accepted the input bytes without observing turn submission (common on Windows ConPTY when sending
+	// a 2nd consecutive prompt while the TUI is busy), probe the composer box once and nudge a bare \r if text is stranded!
+	if isNormalPrompt && !receipt.submitted {
+		time.Sleep(240 * time.Millisecond)
+		probeCtx, probeCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		rawScr, _, probeErr := runCmdSplitOutput(probeCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+		probeCancel()
+		if probeErr == nil {
+			if sResp, sOK := parseOrcaTerminalReadResp(rawScr); sOK && len(sResp.Result.Terminal.Tail) > 0 {
+				if dirty := orcaInputBoxDirtyContent(sResp.Result.Terminal.Tail); dirty != "" && orcaDirtyMatchesSent(dirty, trimText) {
+					eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
+					_, _, _ = runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+					eCancel()
+				}
+			}
+		}
+	}
 	return nil
+}
+
+var orcaNoWaitSubmitExes sync.Map
+
+func isOrcaUnknownFlagErr(detail, flag string) bool {
+	low := strings.ToLower(detail)
+	if !strings.Contains(low, strings.ToLower(flag)) {
+		return false
+	}
+	return strings.Contains(low, "unknown") || strings.Contains(low, "unexpected") || strings.Contains(low, "unrecognized") || strings.Contains(low, "invalid")
+}
+
+type orcaSendReceipt struct {
+	hasJSON      bool
+	explicitFail bool
+	submitted    bool
+	errMsg       string
+}
+
+// parseOrcaTerminalSendResp parses `orca terminal send --json` output so exit-0 failures or unsubmitted
+// receipts are never silently ignored.
+func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
+	s := strings.TrimSpace(string(raw))
+	idx := strings.IndexByte(s, '{')
+	if idx < 0 {
+		return orcaSendReceipt{}
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s[idx:]), &m); err != nil {
+		return orcaSendReceipt{}
+	}
+	r := orcaSendReceipt{hasJSON: true}
+	if okVal, hasOK := m["ok"].(bool); hasOK && !okVal {
+		r.explicitFail = true
+	}
+	if errVal, ok := m["error"].(string); ok && strings.TrimSpace(errVal) != "" {
+		r.explicitFail = true
+		r.errMsg = strings.TrimSpace(errVal)
+	} else if errMap, ok := m["error"].(map[string]any); ok {
+		r.explicitFail = true
+		if code, _ := errMap["code"].(string); code != "" {
+			r.errMsg = code
+		}
+		if msg, _ := errMap["message"].(string); msg != "" {
+			if r.errMsg != "" {
+				r.errMsg += ": " + msg
+			} else {
+				r.errMsg = msg
+			}
+		}
+	}
+	// Check top-level or nested `result` submission fields across Orca CLI versions.
+	checkMap := func(obj map[string]any) {
+		if obj == nil {
+			return
+		}
+		if b, ok := obj["submitted"].(bool); ok && b {
+			r.submitted = true
+		}
+		if b, ok := obj["turnStarted"].(bool); ok && b {
+			r.submitted = true
+		}
+		if st, ok := obj["submissionState"].(string); ok {
+			low := strings.ToLower(strings.TrimSpace(st))
+			if low == "submitted" || low == "started" || low == "turn_started" {
+				r.submitted = true
+			}
+		}
+		if st, ok := obj["state"].(string); ok {
+			low := strings.ToLower(strings.TrimSpace(st))
+			if low == "submitted" || low == "working" || low == "running" {
+				r.submitted = true
+			}
+		}
+	}
+	checkMap(m)
+	if res, ok := m["result"].(map[string]any); ok {
+		checkMap(res)
+		if sub, ok := res["submission"].(map[string]any); ok {
+			checkMap(sub)
+		}
+	}
+	return r
+}
+
+// orcaDirtyMatchesSent reports whether text currently sitting unsubmitted inside a CLI composer box
+// matches a prompt we just sent (prefix/substring overlap ignoring whitespace differences).
+func orcaDirtyMatchesSent(dirty, sent string) bool {
+	norm := func(v string) string {
+		v = strings.TrimSpace(v)
+		v = strings.Join(strings.Fields(v), " ")
+		return strings.ToLower(v)
+	}
+	nd := norm(dirty)
+	ns := norm(sent)
+	if nd == "" || ns == "" {
+		return false
+	}
+	if nd == ns || strings.Contains(nd, ns) || strings.Contains(ns, nd) {
+		return true
+	}
+	// Compare first 16 runes so wrapped/truncated composer lines still match reliably.
+	rd := []rune(nd)
+	rs := []rune(ns)
+	n := min(len(rd), len(rs))
+	if n >= 6 {
+		if n > 16 {
+			n = 16
+		}
+		return string(rd[:n]) == string(rs[:n])
+	}
+	return false
 }
 
 // ReadOrcaTerminalScreen fetches a single rendered terminal screen snapshot and activity summary on demand.
@@ -1457,6 +1675,201 @@ func ReadOrcaTerminalScreen(ctx context.Context, exePath, termID string) (screen
 		return "", "", "", errors.New("终端画面返回为空")
 	}
 	return formatOrcaScreen(resp.Result.Terminal.Tail), extractOrcaCurrentActivity(resp.Result.Terminal.Tail), strings.ToLower(strings.TrimSpace(resp.Result.Terminal.Status)), nil
+}
+
+var orcaInputPlaceholderRe = regexp.MustCompile(`(?i)^(?:type a message|ask anything|message\b|send a message|try\s+"|输入消息|问我任何)`)
+
+// orcaInputBoxDirtyContent inspects the live bottom input box (`>` / `❯`) of a freshly booted Orca
+// TUI terminal and returns any unexpected pre-filled text (such as ConPTY-mangled OSC 7501 / DA
+// capability replies like "]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth").
+func orcaInputBoxDirtyContent(tail []string) string {
+	if len(tail) == 0 {
+		return ""
+	}
+	// Scan bottom 18 lines for the active prompt line (`>` or `❯`) inside the bottom input box.
+	start := max(0, len(tail)-18)
+	promptIdx := -1
+	for i := len(tail) - 1; i >= start; i-- {
+		plain := strings.TrimRight(orcaANSIRe.ReplaceAllString(tail[i], ""), " \t\r")
+		tr := strings.TrimSpace(plain)
+		if tr == "" || isOrcaFullWidthRuleLine(tr) || isOrcaFooterOrChrome(tr) {
+			continue
+		}
+		if strings.HasPrefix(tr, ">") || strings.HasPrefix(tr, "❯") || strings.HasPrefix(tr, "›") {
+			rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(tr, ">"), "❯"), "›"))
+			if rest != "" && !orcaInputPlaceholderRe.MatchString(rest) {
+				promptIdx = i
+			}
+			break
+		}
+	}
+	if promptIdx < 0 {
+		return ""
+	}
+	var parts []string
+	for i := promptIdx; i < len(tail); i++ {
+		plain := strings.TrimRight(orcaANSIRe.ReplaceAllString(tail[i], ""), " \t\r")
+		tr := strings.TrimSpace(plain)
+		if i > promptIdx && (tr == "" || isOrcaFullWidthRuleLine(tr) || isOrcaFooterOrChrome(tr)) {
+			break
+		}
+		if i == promptIdx {
+			tr = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(tr, ">"), "❯"), "›"))
+		}
+		if tr != "" && !orcaInputPlaceholderRe.MatchString(tr) {
+			parts = append(parts, tr)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+// isLikelyTerminalHandshakeLeak reports whether pre-filled input text looks like an escaped
+// terminal capability/color/OSC reply (e.g. OSC 7501, OSC 10/11 rgb, DA1/DA2) that leaked into stdin.
+func isLikelyTerminalHandshakeLeak(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	for _, sig := range []string{
+		"]7501;", "7501;?:", "states=idle", "kinds=permission",
+		"]10;rgb:", "]11;rgb:", "]12;rgb:", "10;rgb:", "11;rgb:",
+		"[?1;", "[?6", "[>0;", "[>1;", ";1r",
+	} {
+		if strings.Contains(low, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// clearOrcaInitialInputNoise waits briefly after `tui-idle` so late startup OSC 7501 / DA replies
+// finish landing in the PTY, then clears any leaked control text from the input box via Ctrl+E + Ctrl+U
+// before StarHelm sends the initial task prompt.
+func clearOrcaInitialInputNoise(ctx context.Context, exePath, termID string) {
+	exePath = resolveOrcaCLIPath(exePath)
+	termID = strings.TrimSpace(termID)
+	if exePath == "" || termID == "" || strings.HasPrefix(termID, "orca_session_id:") {
+		return
+	}
+	sleepCtx := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+	// Give startup OSC 7501 / DA handshake responses ~300ms to finish arriving before inspecting the prompt box.
+	if !sleepCtx(300 * time.Millisecond) {
+		return
+	}
+	clearSeqs := []string{"\x05\x15", "\x01\x0b\x15"}
+	for attempt := 0; attempt < len(clearSeqs); attempt++ {
+		rCtx, rCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		raw, _, _ := runCmdSplitOutput(rCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+		rCancel()
+		resp, ok := parseOrcaTerminalReadResp(raw)
+		if !ok {
+			return
+		}
+		dirty := orcaInputBoxDirtyContent(resp.Result.Terminal.Tail)
+		if dirty == "" {
+			return
+		}
+		// Only clear when it's an obvious terminal handshake leak OR on a freshly launched blank session.
+		_ = isLikelyTerminalHandshakeLeak(dirty)
+		sCtx, sCancel := context.WithTimeout(ctx, 3*time.Second)
+		_, _, _ = runCmdSplitOutput(sCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", clearSeqs[attempt], "--json")
+		sCancel()
+		if !sleepCtx(150 * time.Millisecond) {
+			return
+		}
+	}
+}
+
+// orcaScreenShowsActiveWork reports whether a freshly launched Orca terminal screen already shows
+// that the initial prompt was accepted and the agent is actively executing (or has queued follow-ups).
+func orcaScreenShowsActiveWork(tail []string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	for _, raw := range tail {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		if plain == "" {
+			continue
+		}
+		low := strings.ToLower(plain)
+		if isOrcaTransientStreamingLine(plain) ||
+			strings.Contains(low, "esc to cancel") ||
+			strings.Contains(low, "esc to interrupt") ||
+			strings.Contains(low, "subagent(s)") ||
+			strings.Contains(low, "alt+m to send immediately") ||
+			strings.Contains(low, "thought for ") ||
+			strings.HasPrefix(plain, "● Explored ") ||
+			strings.HasPrefix(plain, "● Exploring ") ||
+			strings.HasPrefix(plain, "● Spawned ") ||
+			strings.HasPrefix(plain, "● Read ") ||
+			strings.HasPrefix(plain, "● Reading ") ||
+			strings.HasPrefix(plain, "● Called ") ||
+			strings.HasPrefix(plain, "● Ran ") ||
+			strings.HasPrefix(plain, "● Used ") ||
+			strings.HasPrefix(plain, "● Agent(") ||
+			strings.HasPrefix(plain, "○ Thought for ") ||
+			strings.HasPrefix(plain, "▸ Thought for ") {
+			return true
+		}
+	}
+	return false
+}
+
+// OrcaScreenShowsActiveWork reports whether a rendered Orca terminal screen shows active agent execution.
+func OrcaScreenShowsActiveWork(screen string) bool {
+	if strings.TrimSpace(screen) == "" {
+		return false
+	}
+	lines := strings.Split(screen, "\n")
+	if len(lines) > 36 {
+		lines = lines[len(lines)-36:]
+	}
+	return orcaScreenShowsActiveWork(lines)
+}
+
+// verifyOrcaPromptAccepted inspects the live Orca terminal screen and agent state after a
+// `terminal send --wait-submit` error to distinguish "already accepted & running" from "sitting unsubmitted
+// in input box" vs "never delivered", preventing duplicate queued prompts and false EventFailed aborts.
+func verifyOrcaPromptAccepted(ctx context.Context, exePath, termID string, info orcaLaunchInfo, launchStartMs int64) (accepted bool, dirtyInput bool) {
+	exePath = resolveOrcaCLIPath(exePath)
+	termID = strings.TrimSpace(termID)
+	if exePath == "" || termID == "" || strings.HasPrefix(termID, "orca_session_id:") {
+		return false, false
+	}
+	rCtx, rCancel := context.WithTimeout(ctx, 4*time.Second)
+	raw, _, _ := runCmdSplitOutput(rCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+	rCancel()
+	if resp, ok := parseOrcaTerminalReadResp(raw); ok && len(resp.Result.Terminal.Tail) > 0 {
+		if orcaScreenShowsActiveWork(resp.Result.Terminal.Tail) {
+			return true, false
+		}
+		if d := orcaInputBoxDirtyContent(resp.Result.Terminal.Tail); d != "" && !isLikelyTerminalHandshakeLeak(d) {
+			dirtyInput = true
+		}
+	}
+	stCtx, stCancel := context.WithTimeout(ctx, 4*time.Second)
+	st := queryOrcaAgentStateOnce(stCtx, exePath, info)
+	stCancel()
+	if st.Found && st.ExactMatch {
+		switch st.State {
+		case "working", "running", "waiting", "needs_input", "approval":
+			return true, false
+		case "done", "idle", "completed":
+			if st.UpdatedAt > launchStartMs && (st.LastAssistantMessage != "" || st.OrcaSessionID != "") {
+				return true, false
+			}
+		}
+	}
+	return false, dirtyInput
 }
 
 // ReadOrcaTerminalFullScreen fetches the crisp current rendered frame (--screen), backfills Turn 1..N from
@@ -1506,6 +1919,11 @@ func ReadOrcaTerminalFullScreenForTask(ctx context.Context, exePath, termID, tas
 	// Step 2: Otherwise page Orca's append-only retained stream scrollback (`--cursor <oldestCursor> --limit 1000`),
 	// which is independent of where the user scrolled inside Orca Desktop's viewport.
 	// NOTE: Calling `orca terminal read --limit 1000` WITHOUT `--cursor` returns only the ~50-line current viewport!
+	// If curScreen ALREADY starts with the CLI boot banner, nothing has scrolled off the top yet — NEVER prepend
+	// raw `--cursor` redraw fragments onto a fresh viewport (which would duplicate boot logos & partial prompts)!
+	if linesStartWithCLIBanner(strings.Split(curScreen, "\n")) {
+		return curScreen, summary, status, false, nil
+	}
 	var streamLines []string
 	if tMeta.OldestCursor.Valid && tMeta.LatestCursor.Valid && tMeta.LatestCursor.Value > tMeta.OldestCursor.Value {
 		cur := tMeta.OldestCursor.Value
@@ -1538,6 +1956,9 @@ func ReadOrcaTerminalFullScreenForTask(ctx context.Context, exePath, termID, tas
 }
 
 func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter, interrupt, raw bool) error {
+	o.sendMu.Lock()
+	defer o.sendMu.Unlock()
+
 	o.mu.Lock()
 	if o.aborted || o.detached {
 		o.mu.Unlock()
@@ -1560,6 +1981,7 @@ func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter,
 			o.triggerFastRefresh()
 		}
 	})
+	sendStartMs := time.Now().UnixMilli()
 	if err := SendOrcaTerminalInput(ctx, exePath, sid, text, enter, interrupt, raw); err != nil {
 		specTimer.Stop()
 		o.mu.Lock()
@@ -1573,6 +1995,8 @@ func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter,
 	if enter && !raw && !interrupt && trimText != "" && !strings.HasPrefix(trimText, "/") {
 		o.mu.Lock()
 		o.steerPending = true
+		o.steerSentAtMs = sendStartMs
+		o.steerSentText = trimText
 		o.steerGraceUntil = time.Now().Add(18 * time.Second)
 		o.mu.Unlock()
 	}
@@ -1610,6 +2034,59 @@ func isPathInside(child, parent string) bool {
 	return strings.HasPrefix(c, p)
 }
 
+type orcaWtEntry struct {
+	ID             string
+	Selector       string
+	RepoID         string
+	Path           string
+	DisplayName    string
+	WorkspaceKind  string
+	IsMainWorktree bool
+	IsActive       bool
+	HasActivity    bool
+	BotHome        bool
+}
+
+var (
+	orcaAliveMu           sync.Mutex
+	orcaAliveAt           time.Time
+	orcaAliveExe          string
+	orcaWorktreeCacheMu   sync.Mutex
+	orcaWorktreeCacheAt   time.Time
+	orcaWorktreeCacheExe  string
+	orcaWorktreeCacheList []orcaWtEntry
+)
+
+func markOrcaAlive(exePath string) {
+	if exePath == "" {
+		return
+	}
+	orcaAliveMu.Lock()
+	orcaAliveExe = exePath
+	orcaAliveAt = time.Now()
+	orcaAliveMu.Unlock()
+}
+
+func isOrcaRecentlyAlive(exePath string, maxAge time.Duration) bool {
+	if exePath == "" || maxAge <= 0 {
+		return false
+	}
+	orcaAliveMu.Lock()
+	ok := orcaAliveExe == exePath && !orcaAliveAt.IsZero() && time.Since(orcaAliveAt) <= maxAge
+	orcaAliveMu.Unlock()
+	if ok {
+		return true
+	}
+	orcaAgentCacheMu.Lock()
+	ok = orcaAgentCacheExe == exePath && !orcaAgentCacheAt.IsZero() && time.Since(orcaAgentCacheAt) <= maxAge
+	orcaAgentCacheMu.Unlock()
+	return ok
+}
+
+func stripUTF8BOM(b []byte) []byte {
+	return bytes.TrimPrefix(bytes.TrimSpace(b), []byte{0xEF, 0xBB, 0xBF})
+}
+
 // resolveOrcaDesktopTarget ensures Orca launches into a workspace visibly active in Orca Desktop's sidebar
 // (supporting BOTH git worktrees AND folder-workspaces via `orca worktree ps --json`).
 func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec) orcaLaunchTarget {
@@ -1621,81 +2098,83 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 		candidates = append(candidates, wd)
 	}
 
-	type wtEntry struct {
-		ID             string
-		Selector       string
-		RepoID         string
-		Path           string
-		DisplayName    string
-		WorkspaceKind  string
-		IsMainWorktree bool
-		IsActive       bool
-		HasActivity    bool
-		BotHome        bool
+	var wts []orcaWtEntry
+	orcaWorktreeCacheMu.Lock()
+	if orcaWorktreeCacheExe == exePath && !orcaWorktreeCacheAt.IsZero() && time.Since(orcaWorktreeCacheAt) <= 60*time.Second && len(orcaWorktreeCacheList) > 0 {
+		wts = append([]orcaWtEntry(nil), orcaWorktreeCacheList...)
 	}
-	var wts []wtEntry
+	orcaWorktreeCacheMu.Unlock()
 
-	// Prefer `orca worktree ps --json` because it includes BOTH git worktrees AND folder-workspaces (`folder:...`),
+	// Prefer `orca worktree ps --limit 30 --json` because it includes BOTH git worktrees AND folder-workspaces (`folder:...`),
 	// along with `isActive` and canonical `address.worktree` selectors!
-	if raw, _, err := runCmdSplitOutput(ctx, "", "", exePath, "worktree", "ps", "--json"); err == nil {
-		var psResp struct {
-			Result struct {
-				Worktrees []struct {
-					WorkspaceKind          string `json:"workspaceKind"`
-					WorktreeID             string `json:"worktreeId"`
-					RepoID                 string `json:"repoId"`
-					Path                   string `json:"path"`
-					DisplayName            string `json:"displayName"`
-					Repo                   string `json:"repo"`
-					IsMainWorktree         bool   `json:"isMainWorktree"`
-					IsActive               bool   `json:"isActive"`
-					HasHostSidebarActivity bool   `json:"hasHostSidebarActivity"`
-					BotHome                bool   `json:"botHome"`
-					IsArchived             bool   `json:"isArchived"`
-					Address                struct {
-						Worktree string `json:"worktree"`
-					} `json:"address"`
-				} `json:"worktrees"`
-			} `json:"result"`
-		}
-		if json.Unmarshal(raw, &psResp) == nil {
-			for _, w := range psResp.Result.Worktrees {
-				if w.IsArchived || w.WorktreeID == "" {
-					continue
-				}
-				sel := strings.TrimSpace(w.Address.Worktree)
-				if sel == "" {
-					if strings.HasPrefix(w.WorktreeID, "folder:") {
-						sel = w.WorktreeID
-					} else {
-						sel = "id:" + w.WorktreeID
+	if len(wts) == 0 {
+		psCtx, psCancel := context.WithTimeout(ctx, 12*time.Second)
+		raw, _, err := runCmdSplitOutput(psCtx, "", "", exePath, "worktree", "ps", "--limit", "30", "--json")
+		psCancel()
+		if err == nil {
+			var psResp struct {
+				Result struct {
+					Worktrees []struct {
+						WorkspaceKind          string `json:"workspaceKind"`
+						WorktreeID             string `json:"worktreeId"`
+						RepoID                 string `json:"repoId"`
+						Path                   string `json:"path"`
+						DisplayName            string `json:"displayName"`
+						Repo                   string `json:"repo"`
+						IsMainWorktree         bool   `json:"isMainWorktree"`
+						IsActive               bool   `json:"isActive"`
+						HasHostSidebarActivity bool   `json:"hasHostSidebarActivity"`
+						BotHome                bool   `json:"botHome"`
+						IsArchived             bool   `json:"isArchived"`
+						Address                struct {
+							Worktree string `json:"worktree"`
+						} `json:"address"`
+					} `json:"worktrees"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(stripUTF8BOM(raw), &psResp) == nil {
+				markOrcaAlive(exePath)
+				for _, w := range psResp.Result.Worktrees {
+					if w.IsArchived || w.WorktreeID == "" {
+						continue
 					}
+					sel := strings.TrimSpace(w.Address.Worktree)
+					if sel == "" {
+						if strings.HasPrefix(w.WorktreeID, "folder:") {
+							sel = w.WorktreeID
+						} else {
+							sel = "id:" + w.WorktreeID
+						}
+					}
+					lbl := w.DisplayName
+					if lbl == "" {
+						lbl = w.Repo
+					}
+					if lbl == "" && w.Path != "" {
+						lbl = filepath.Base(w.Path)
+					}
+					wts = append(wts, orcaWtEntry{
+						ID:             w.WorktreeID,
+						Selector:       sel,
+						RepoID:         w.RepoID,
+						Path:           w.Path,
+						DisplayName:    lbl,
+						WorkspaceKind:  w.WorkspaceKind,
+						IsMainWorktree: w.IsMainWorktree,
+						IsActive:       w.IsActive,
+						HasActivity:    w.HasHostSidebarActivity,
+						BotHome:        w.BotHome,
+					})
 				}
-				lbl := w.DisplayName
-				if lbl == "" {
-					lbl = w.Repo
-				}
-				if lbl == "" && w.Path != "" {
-					lbl = filepath.Base(w.Path)
-				}
-				wts = append(wts, wtEntry{
-					ID:             w.WorktreeID,
-					Selector:       sel,
-					RepoID:         w.RepoID,
-					Path:           w.Path,
-					DisplayName:    lbl,
-					WorkspaceKind:  w.WorkspaceKind,
-					IsMainWorktree: w.IsMainWorktree,
-					IsActive:       w.IsActive,
-					HasActivity:    w.HasHostSidebarActivity,
-					BotHome:        w.BotHome,
-				})
 			}
 		}
 	}
 	// Fallback to `orca worktree list --json` on older Orca versions
-	if len(wts) == 0 {
-		if raw, _, err := runCmdSplitOutput(ctx, "", "", exePath, "worktree", "list", "--json"); err == nil {
+	if len(wts) == 0 && ctx.Err() == nil {
+		lsCtx, lsCancel := context.WithTimeout(ctx, 8*time.Second)
+		raw, _, err := runCmdSplitOutput(lsCtx, "", "", exePath, "worktree", "list", "--json")
+		lsCancel()
+		if err == nil {
 			var resp struct {
 				Result struct {
 					Worktrees []struct {
@@ -1707,7 +2186,8 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 					} `json:"worktrees"`
 				} `json:"result"`
 			}
-			if json.Unmarshal(raw, &resp) == nil {
+			if json.Unmarshal(stripUTF8BOM(raw), &resp) == nil {
+				markOrcaAlive(exePath)
 				for _, w := range resp.Result.Worktrees {
 					if w.ID == "" {
 						continue
@@ -1716,7 +2196,7 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 					if lbl == "" && w.Path != "" {
 						lbl = filepath.Base(w.Path)
 					}
-					wts = append(wts, wtEntry{
+					wts = append(wts, orcaWtEntry{
 						ID:             w.ID,
 						Selector:       "id:" + w.ID,
 						RepoID:         w.RepoID,
@@ -1728,6 +2208,13 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 			}
 		}
 	}
+	if len(wts) > 0 {
+		orcaWorktreeCacheMu.Lock()
+		orcaWorktreeCacheExe = exePath
+		orcaWorktreeCacheAt = time.Now()
+		orcaWorktreeCacheList = append([]orcaWtEntry(nil), wts...)
+		orcaWorktreeCacheMu.Unlock()
+	}
 
 	isGitRepo := func(dir string) bool {
 		if strings.TrimSpace(dir) == "" {
@@ -1736,7 +2223,7 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 		_, err := os.Stat(filepath.Join(dir, ".git"))
 		return err == nil
 	}
-	wtRank := func(w wtEntry) int {
+	wtRank := func(w orcaWtEntry) int {
 		score := 0
 		if w.IsActive {
 			score += 100
@@ -1754,7 +2241,7 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 	for _, cand := range candidates {
 		nc := normWinPath(cand)
 		candIsGit := isGitRepo(cand)
-		var best *wtEntry
+		var best *orcaWtEntry
 		bestScore := -1
 		for i := range wts {
 			wt := &wts[i]
@@ -1803,7 +2290,7 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 	}
 
 	// 1c. Closest registered ancestor workspace in Orca Desktop (e.g. D:\mywork\starhelm -> D:\mywork)
-	var bestWT *wtEntry
+	var bestWT *orcaWtEntry
 	bestLen := -1
 	bestScore := -1
 	for _, cand := range candidates {
@@ -1830,7 +2317,7 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 	// 1d. For non-code tasks without a chosen repo, prefer the user's currently active non-bot workspace in Orca
 	// so the session opens RIGHT where the user is looking instead of hiding in an unfamiliar temp folder!
 	if strings.TrimSpace(spec.RepoPath) == "" {
-		var bestActive *wtEntry
+		var bestActive *orcaWtEntry
 		bestActScore := -1
 		for i := range wts {
 			wt := &wts[i]
@@ -1896,12 +2383,13 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 // resolveDefaultOrcaAgent reads Orca's installed agent list and selects the user's configured default
 // (e.g. antigravity or claude), falling back to claude if none is marked default.
 func resolveDefaultOrcaAgent(ctx context.Context, exePath string) string {
-	cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	raw, _, err := runCmdSplitOutput(cCtx, "", "", exePath, "agent", "installed", "--json")
 	if err != nil {
 		return "claude"
 	}
+	raw = bytes.TrimPrefix(bytes.TrimSpace(raw), []byte{0xEF, 0xBB, 0xBF})
 	var resp struct {
 		Result struct {
 			Agents []struct {
@@ -1924,8 +2412,12 @@ func resolveDefaultOrcaAgent(ctx context.Context, exePath string) string {
 }
 
 // ensureOrcaRunning checks `orca status --json` and wakes Orca Desktop via `orca open` if it is currently closed.
+// Skips the CLI round-trip when Orca already responded cleanly within the last 30s (e.g. active parallel tasks).
 func ensureOrcaRunning(ctx context.Context, exePath string) {
-	sCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if isOrcaRecentlyAlive(exePath, 30*time.Second) {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	raw, _, err := runCmdSplitOutput(sCtx, "", "", exePath, "status", "--json")
 	cancel()
 	if err == nil {
@@ -1939,11 +2431,12 @@ func ensureOrcaRunning(ctx context.Context, exePath string) {
 				} `json:"runtime"`
 			} `json:"result"`
 		}
-		if json.Unmarshal(raw, &st) == nil && st.Result.App.Running && st.Result.Runtime.Reachable {
+		if json.Unmarshal(stripUTF8BOM(raw), &st) == nil && st.Result.App.Running && st.Result.Runtime.Reachable {
+			markOrcaAlive(exePath)
 			return
 		}
 	}
-	oCtx, oCancel := context.WithTimeout(ctx, 12*time.Second)
+	oCtx, oCancel := context.WithTimeout(ctx, 10*time.Second)
 	_, _, _ = runCmdSplitOutput(oCtx, "", "", exePath, "open")
 	oCancel()
 }
@@ -1995,8 +2488,12 @@ func buildOrcaLaunchArgs(spec RunSpec, promptArg string, target orcaLaunchTarget
 		}
 		return false
 	}
-	if strings.TrimSpace(defaultAgent) == "" {
-		defaultAgent = "claude"
+	agentID := strings.TrimSpace(spec.SubAgent)
+	if agentID == "" {
+		agentID = strings.TrimSpace(defaultAgent)
+	}
+	if agentID == "" {
+		agentID = "claude"
 	}
 
 	var args []string
@@ -2030,7 +2527,7 @@ func buildOrcaLaunchArgs(spec RunSpec, promptArg string, target orcaLaunchTarget
 		}
 	}
 	if !hasFlag("--agent") {
-		args = append(args, "--agent", defaultAgent)
+		args = append(args, "--agent", agentID)
 	}
 	if !hasFlag("--surface") {
 		args = append(args, "--surface", "terminal")
@@ -2075,9 +2572,10 @@ type orcaLaunchInfo struct {
 
 func extractOrcaLaunchInfo(raw []byte) orcaLaunchInfo {
 	var info orcaLaunchInfo
-	info.TerminalHandle = extractOrcaTerminalHandle(raw)
+	clean := stripUTF8BOM(raw)
+	info.TerminalHandle = extractOrcaTerminalHandle(clean)
 	var parsed map[string]any
-	if json.Unmarshal(raw, &parsed) != nil {
+	if json.Unmarshal(clean, &parsed) != nil {
 		return info
 	}
 	applyOutcome := func(outcome map[string]any) {
@@ -2314,8 +2812,9 @@ func (o *orcaSession) run() {
 	cleanPrompt := strings.TrimSpace(o.spec.Prompt)
 	promptArg := ""
 	var tempPromptFile string
-	// Pass concise prompts directly so Orca shows the natural user prompt & clean conversation title without extra file-read hops!
-	if len([]rune(cleanPrompt)) <= 1800 {
+	// Pass concise single-paragraph prompts directly so Orca shows the natural user prompt & clean conversation title;
+	// route long or heavily multi-line prompts through starhelm-prompt.md so ConPTY paste never stalls `--wait-submit`.
+	if len([]rune(cleanPrompt)) <= 800 && strings.Count(cleanPrompt, "\n") <= 8 {
 		promptArg = cleanPrompt
 	} else {
 		titlePrefix := ""
@@ -2356,31 +2855,41 @@ func (o *orcaSession) run() {
 		}()
 	}
 
-	lCtx, lCancel := context.WithTimeout(o.ctx, 45*time.Second)
-	defer lCancel()
+	// Use a dedicated prep timeout (25s) so slow `orca status` / `worktree ps` under heavy CPU load can NEVER
+	// burn through the launch command's own deadline and cause `cmd.Start(): context deadline exceeded`!
+	prepCtx, prepCancel := context.WithTimeout(o.ctx, 25*time.Second)
 	o.mu.Lock()
 	spec := o.spec
 	o.mu.Unlock()
 	if o.isStopped() {
+		prepCancel()
 		return
 	}
-	ensureOrcaRunning(lCtx, spec.ExecutablePath)
+	ensureOrcaRunning(prepCtx, spec.ExecutablePath)
 	if o.isStopped() {
+		prepCancel()
 		return
 	}
 	var defaultAgent string
 	var target orcaLaunchTarget
-	var prepWG sync.WaitGroup
-	prepWG.Add(2)
-	go func() {
-		defer prepWG.Done()
-		defaultAgent = resolveDefaultOrcaAgent(lCtx, spec.ExecutablePath)
-	}()
-	go func() {
-		defer prepWG.Done()
-		target = resolveOrcaDesktopTarget(lCtx, spec.ExecutablePath, spec)
-	}()
-	prepWG.Wait()
+	explicitAgent := strings.TrimSpace(spec.SubAgent)
+	if explicitAgent != "" {
+		defaultAgent = explicitAgent
+		target = resolveOrcaDesktopTarget(prepCtx, spec.ExecutablePath, spec)
+	} else {
+		var prepWG sync.WaitGroup
+		prepWG.Add(2)
+		go func() {
+			defer prepWG.Done()
+			defaultAgent = resolveDefaultOrcaAgent(prepCtx, spec.ExecutablePath)
+		}()
+		go func() {
+			defer prepWG.Done()
+			target = resolveOrcaDesktopTarget(prepCtx, spec.ExecutablePath, spec)
+		}()
+		prepWG.Wait()
+	}
+	prepCancel()
 	if o.isStopped() {
 		return
 	}
@@ -2393,7 +2902,18 @@ func (o *orcaSession) run() {
 	}
 	launchStartMs := time.Now().UnixMilli()
 	args := buildOrcaLaunchArgs(spec, launchPromptArg, target, defaultAgent)
-	cmd := exec.CommandContext(lCtx, spec.ExecutablePath, args...)
+	launchDesc := "Orca · 启动智能体 " + defaultAgent
+	if m := strings.TrimSpace(spec.Model); m != "" {
+		launchDesc += "（模型：" + m
+		if ef := strings.TrimSpace(spec.Effort); ef != "" {
+			launchDesc += " · 推理：" + ef
+		}
+		launchDesc += "）"
+	}
+	emitStep("TOOL", launchDesc)
+	launchCtx, launchCancel := context.WithTimeout(o.ctx, 60*time.Second)
+	defer launchCancel()
+	cmd := exec.CommandContext(launchCtx, spec.ExecutablePath, args...)
 	if spec.WorkDir != "" {
 		cmd.Dir = spec.WorkDir
 	}
@@ -2429,12 +2949,17 @@ func (o *orcaSession) run() {
 		return
 	}
 	out := outBuf.Bytes()
-	if err != nil {
+	info := extractOrcaLaunchInfo(out)
+	// Even if the CLI wrapper returned a non-zero exit / teardown timeout after Orca already printed a valid
+	// `"ok": true` terminal handle or session ID to stdout, accept the launched session instead of orphaning it!
+	if err != nil && info.TerminalHandle == "" && info.OrcaSessionID == "" {
 		detail := formatCmdErrDetail(out, errBuf.Bytes())
 		o.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("Orca 启动失败: %s (%v)", truncateLine(detail, 220), err)})
 		return
 	}
-	info := extractOrcaLaunchInfo(out)
+	if info.TerminalHandle != "" || info.OrcaSessionID != "" {
+		markOrcaAlive(spec.ExecutablePath)
+	}
 	if info.WorktreeID == "" && strings.HasPrefix(target.WorktreeSelector, "id:") {
 		info.WorktreeID = strings.TrimPrefix(target.WorktreeSelector, "id:")
 	}
@@ -2491,34 +3016,77 @@ func (o *orcaSession) run() {
 			if o.isStopped() {
 				return
 			}
+			// Let any startup OSC 7501 / DA terminal handshake replies settle and clear leaked input-box
+			// control noise (e.g. "]7501;?:states=idle,working,...") before pasting the initial prompt.
+			clearOrcaInitialInputNoise(o.ctx, spec.ExecutablePath, termID)
+			if o.isStopped() {
+				return
+			}
 			launchStartMs = time.Now().UnixMilli()
 			sendPrompt := func() error {
-				sCtx, sCancel := context.WithTimeout(o.ctx, 18*time.Second)
+				sCtx, sCancel := context.WithTimeout(o.ctx, 25*time.Second)
 				defer sCancel()
-				sOut, sErrOut, sErr := runCmdSplitOutput(sCtx, "", "", spec.ExecutablePath, "terminal", "send", "--terminal", termID, "--text", promptArg, "--enter", "--wait-submit", "8", "--json")
+				_, noWS := orcaNoWaitSubmitExes.Load(spec.ExecutablePath)
+				args := []string{"terminal", "send", "--terminal", termID, "--text", promptArg, "--enter"}
+				if !noWS {
+					args = append(args, "--wait-submit", "8")
+				}
+				args = append(args, "--json")
+				sOut, sErrOut, sErr := runCmdSplitOutput(sCtx, "", "", spec.ExecutablePath, args...)
+				if sErr != nil && !noWS && isOrcaUnknownFlagErr(formatCmdErrDetail(sOut, sErrOut), "wait-submit") {
+					orcaNoWaitSubmitExes.Store(spec.ExecutablePath, true)
+					sOut, sErrOut, sErr = runCmdSplitOutput(sCtx, "", "", spec.ExecutablePath, "terminal", "send", "--terminal", termID, "--text", promptArg, "--enter", "--json")
+				}
 				if sErr != nil {
-					return fmt.Errorf("%s (%v)", truncateLine(formatCmdErrDetail(sOut, sErrOut), 180), sErr)
+					detail := truncateLine(formatCmdErrDetail(sOut, sErrOut), 180)
+					if detail != "" {
+						return fmt.Errorf("%s (%v)", detail, sErr)
+					}
+					return sErr
 				}
 				return nil
 			}
 			if sErr := sendPrompt(); sErr != nil && !o.isStopped() {
+				// Before blindly pasting a duplicate prompt or failing the task, verify whether Orca/CLI
+				// ALREADY accepted the prompt (`--wait-submit` can time out on busy ConPTY right as the agent starts!).
 				select {
 				case <-o.ctx.Done():
 					return
-				case <-time.After(2 * time.Second):
+				case <-time.After(1500 * time.Millisecond):
 				}
-				if sErr2 := sendPrompt(); sErr2 != nil {
-					if !o.isStopped() {
-						o.emit(AgentEvent{Kind: EventFailed, Error: "向 Orca 终端发送任务内容失败：" + sErr2.Error()})
+				accepted, dirtyInput := verifyOrcaPromptAccepted(o.ctx, spec.ExecutablePath, termID, info, launchStartMs)
+				if accepted {
+					emitStep("TOOL", "Orca · 任务内容已送达并开始执行，直接进入实时追踪")
+				} else if dirtyInput {
+					// Prompt text is already inside the input box: press Enter only instead of pasting a duplicate!
+					eCtx, eCancel := context.WithTimeout(o.ctx, 8*time.Second)
+					_, _, eErr := runCmdSplitOutput(eCtx, "", "", spec.ExecutablePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+					eCancel()
+					if eErr != nil && !o.isStopped() {
+						time.Sleep(1500 * time.Millisecond)
+						if ok2, _ := verifyOrcaPromptAccepted(o.ctx, spec.ExecutablePath, termID, info, launchStartMs); !ok2 {
+							o.emit(AgentEvent{Kind: EventFailed, Error: "向 Orca 终端发送任务内容失败：" + sErr.Error()})
+							return
+						}
 					}
-					return
+				} else {
+					if sErr2 := sendPrompt(); sErr2 != nil && !o.isStopped() {
+						time.Sleep(1500 * time.Millisecond)
+						if ok2, _ := verifyOrcaPromptAccepted(o.ctx, spec.ExecutablePath, termID, info, launchStartMs); !ok2 {
+							o.emit(AgentEvent{Kind: EventFailed, Error: "向 Orca 终端发送任务内容失败：" + sErr2.Error()})
+							return
+						}
+						emitStep("TOOL", "Orca · 重试发送确认任务已启动，继续实时追踪")
+					}
 				}
 			}
 			o.triggerFastRefresh()
 		}
 
 		emitStep("SYSTEM", fmt.Sprintf("Orca 桌面端已打开可见会话（工作区：%s · 引擎：%s · 终端：%s），可随时切到 Orca 继续对话", target.DisplayWorkspace, defaultAgent, termID))
-		o.watchTerminal(termID, info, launchStartMs, "", false, false, emitStep)
+		// Freshly launched session: skip initial `--cursor` raw stream backfill so startup logo/prompt redraw
+		// fragments never pollute frame 1; live `--screen` polling owns the viewport cleanly from line 1.
+		o.watchTerminal(termID, info, launchStartMs, "", false, true, emitStep)
 		return
 	}
 	if info.OrcaSessionID != "" {
@@ -3008,7 +3576,10 @@ type orcaSearchHit struct {
 	UpdatedAt     string  `json:"updatedAt"`
 	Score         float64 `json:"score"`
 	ResumeCommand string  `json:"resumeCommand"`
-	Evidence      struct {
+	Source        struct {
+		FilePath string `json:"filePath"`
+	} `json:"source"`
+	Evidence struct {
 		Snippet string `json:"snippet"`
 	} `json:"evidence"`
 }
@@ -3091,9 +3662,26 @@ func pickBestOrcaSearchResumeCmd(hits []orcaSearchHit, taskID, taskTitle, worksp
 		}
 		ht := normalizeOrcaTitleKey(h.Title)
 		hs := normalizeOrcaTitleKey(strings.ReplaceAll(strings.ReplaceAll(h.Evidence.Snippet, "[[", ""), "]]", ""))
+		lowTitle := strings.ToLower(h.Title)
+		lowSnippet := strings.ToLower(h.Evidence.Snippet)
+		fp := strings.TrimSpace(h.Source.FilePath)
+		if fp != "" {
+			fp = upgradeToFullTranscriptPath(fp)
+		}
+		if taskIDLow != "" && fp != "" && transcriptOwnedByDifferentTask(fp, h.Title, taskID) {
+			continue
+		}
+		ownedByTask := taskIDLow != "" && (strings.Contains(lowTitle, "tasks/"+taskIDLow) ||
+			strings.Contains(lowTitle, `tasks\`+taskIDLow) ||
+			strings.Contains(lowSnippet, "tasks/"+taskIDLow) ||
+			strings.Contains(lowSnippet, `tasks\`+taskIDLow) ||
+			(fp != "" && transcriptOwnedByTaskID(fp, h.Title, taskID)))
+
 		score := 0
-		if taskIDLow != "" && (strings.Contains(strings.ToLower(h.Title), taskIDLow) || strings.Contains(strings.ToLower(h.Evidence.Snippet), taskIDLow)) {
+		if ownedByTask {
 			score = 140
+		} else if taskIDLow != "" && strings.Contains(lowTitle, taskIDLow) {
+			score = 130
 		} else if wantNorm != "" && strings.HasPrefix(ht, wantNorm) {
 			score = 120
 		} else if wantNorm != "" && strings.Contains(ht, wantNorm) {
@@ -3111,6 +3699,11 @@ func pickBestOrcaSearchResumeCmd(hits []orcaSearchHit, taskID, taskTitle, worksp
 			if hc == wantCwd {
 				score += 25
 			} else if !strings.HasPrefix(hc, wantCwd) && !strings.HasPrefix(wantCwd, hc) {
+				// Never let a conversation from an unrelated workspace hijack resumeCmd via casual snippet/title overlap
+				// unless its transcript is positively verified as owned by this taskID!
+				if !ownedByTask {
+					continue
+				}
 				score -= 20
 			}
 		}
@@ -3648,6 +4241,18 @@ func (o *orcaSession) consumeSteerPending() (bool, int64, string) {
 	return true, o.lastObsUpdatedAt, o.lastObsMsg
 }
 
+func (o *orcaSession) steerGuardSnapshot() (int64, string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.steerSentAtMs, o.steerSentText
+}
+
+func (o *orcaSession) extendSteerGrace(d time.Duration) {
+	o.mu.Lock()
+	o.steerGraceUntil = time.Now().Add(d)
+	o.mu.Unlock()
+}
+
 func (o *orcaSession) watchOrcaAgent(info orcaLaunchInfo, baseUpdatedAt int64, baseLastMsg string, reattachNoPrompt bool, emitStep func(string, string)) {
 	sawWorking := false
 	doneTicks := 0
@@ -3867,6 +4472,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	go func() {
 		localInfo := info
 		metaRetries := 0
+		forceFresh := false
 		for {
 			if watchCtx.Err() != nil || o.isStopped() {
 				return
@@ -3904,7 +4510,15 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					}
 				}
 			}
-			st := queryOrcaAgentStateCached(watchCtx, o.spec.ExecutablePath, localInfo, 1400*time.Millisecond)
+			_, fastActive := o.fastPollWait()
+			maxAge := 1400 * time.Millisecond
+			if forceFresh {
+				maxAge = 0
+				forceFresh = false
+			} else if fastActive {
+				maxAge = 500 * time.Millisecond
+			}
+			st := queryOrcaAgentStateCached(watchCtx, o.spec.ExecutablePath, localInfo, maxAge)
 			if st.Found {
 				if st.ExactMatch && st.OrcaSessionID != "" && localInfo.OrcaSessionID == "" {
 					localInfo.OrcaSessionID = st.OrcaSessionID
@@ -3925,15 +4539,18 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					}
 				}
 			}
-			interval := 2400 * time.Millisecond
+			interval := 1600 * time.Millisecond
 			if _, fast := o.fastPollWait(); fast {
-				interval = 1200 * time.Millisecond
+				interval = 750 * time.Millisecond
 			}
 			t := time.NewTimer(interval)
 			select {
 			case <-watchCtx.Done():
 				t.Stop()
 				return
+			case <-o.stateWake:
+				t.Stop()
+				forceFresh = true
 			case <-t.C:
 			}
 		}
@@ -4146,6 +4763,30 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			tailForParse = strings.Split(lastScreen, "\n")
 		}
 		pq := parseOrcaTerminalQuestion(tailForParse, lastAgentMsg)
+		metaMu.Lock()
+		resumeCmdSnap := curResumeCmd
+		metaMu.Unlock()
+		// Enrich with authoritative local transcript (full AI Markdown analysis + untruncated ask_question options/multiSelect)
+		wantQIdx := parseQuestionIndexHint(pq.Title, pq.Prompt)
+		if tq := extractTranscriptWaitingQuestion(resumeCmdSnap, o.spec.TaskID, wantQIdx); tq.Prompt != "" || tq.Context != "" || len(tq.Options) > 0 {
+			if len([]rune(tq.Context)) > len([]rune(pq.Context)) {
+				pq.Context = tq.Context
+			}
+			if !pq.IsApproval {
+				if tq.Prompt != "" && (pq.Prompt == "" || len([]rune(tq.Prompt)) >= len([]rune(pq.Prompt))-4) {
+					pq.Prompt = tq.Prompt
+				}
+				if len(tq.Options) > 0 && (len(pq.Options) == 0 || len(tq.Options) >= len(pq.Options)) {
+					pq.Options = tq.Options
+				}
+				if tq.MultiSelect {
+					pq.MultiSelect = true
+				}
+				if tq.Title != "" && pq.Title == "" {
+					pq.Title = tq.Title
+				}
+			}
+		}
 		cpTitle := pq.Title
 		if cpTitle == "" {
 			if stateKind == "approval" {
@@ -4158,11 +4799,19 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 		if cpPrompt == "" {
 			cpPrompt = "Orca 桌面端智能体正在等待你的回复；可直接在下方输入回复，或直接在 Orca 中操作（星舵会自动同步）。"
 		}
+		cpContext := strings.TrimSpace(pq.Context)
+		if cpContext == strings.TrimSpace(cpPrompt) {
+			cpContext = ""
+		}
 		cpKind := "question"
 		if stateKind == "approval" || pq.IsApproval {
 			cpKind = "permission"
 		}
-		sig := cpKind + "|" + cpTitle + "|" + cpPrompt + "|" + strings.Join(pq.Options, "\x1f")
+		msFlag := "0"
+		if pq.MultiSelect {
+			msFlag = "1"
+		}
+		sig := cpKind + "|" + cpTitle + "|" + cpPrompt + "|" + cpContext + "|" + pq.Command + "|" + msFlag + "|" + strings.Join(pq.Options, "\x1f")
 		if !waitingNotified || sig != lastWaitingSig {
 			waitingNotified = true
 			waitingStateKind = stateKind
@@ -4173,24 +4822,30 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			o.emit(AgentEvent{
 				Kind: EventCheckpoint,
 				Checkpoint: &domain.Checkpoint{
-					ID:        activeCPID,
-					TaskID:    o.spec.TaskID,
-					RunID:     o.spec.RunID,
-					Kind:      cpKind,
-					Title:     cpTitle,
-					Prompt:    cpPrompt,
-					Command:   pq.Command,
-					Options:   pq.Options,
-					CreatedAt: time.Now().UTC(),
+					ID:          activeCPID,
+					TaskID:      o.spec.TaskID,
+					RunID:       o.spec.RunID,
+					Kind:        cpKind,
+					Title:       cpTitle,
+					Prompt:      cpPrompt,
+					Context:     cpContext,
+					Command:     pq.Command,
+					Options:     pq.Options,
+					MultiSelect: pq.MultiSelect,
+					CreatedAt:   time.Now().UTC(),
 				},
 			})
 		}
 	}
 
+	var steerGuardMs int64
+	var steerSentText string
+	var steerRetriedEnter bool
+
 	for {
 		if didInitialBackfill {
 			var target time.Duration
-			minSleep := 50 * time.Millisecond
+			minSleep := 40 * time.Millisecond
 			if consecErrs >= 3 {
 				// Gentle backoff during transient Orca/CPU hiccups (max 6s, recovers immediately on next success)
 				target = time.Duration(min(consecErrs, 4)) * 1500 * time.Millisecond
@@ -4200,13 +4855,13 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				target = fw
 				minSleep = 25 * time.Millisecond
 			} else if lastAgentState == "working" || lastAgentState == "running" || time.Since(lastScreenChangeAt) < 12*time.Second {
-				// Smooth ~550ms real-time pacing (~1.8fps) while actively streaming or running so timers tick every second!
-				target = 550 * time.Millisecond
-				minSleep = 60 * time.Millisecond
+				// Crisp ~280ms real-time pacing while actively streaming or running
+				target = 280 * time.Millisecond
+				minSleep = 35 * time.Millisecond
 			} else {
-				// Gently relax when screen has been static and agent is waiting/idle
-				target = 1100 * time.Millisecond
-				minSleep = 120 * time.Millisecond
+				// Responsive 650ms idle/waiting pacing
+				target = 650 * time.Millisecond
+				minSleep = 80 * time.Millisecond
 			}
 			wait := target
 			if !lastPollStart.IsZero() {
@@ -4234,6 +4889,8 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				baseUpdatedAt = obsTs
 				baseLastMsg = obsMsg
 			}
+			steerGuardMs, steerSentText = o.steerGuardSnapshot()
+			steerRetriedEnter = false
 			sawWorking = false
 			observedTailChange = false
 			doneTicks = 0
@@ -4273,7 +4930,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			}
 		}
 		lastPollStart = time.Now()
-		ctx, cancel := context.WithTimeout(o.ctx, 5*time.Second)
+		ctx, cancel := context.WithTimeout(o.ctx, 8*time.Second)
 		raw, errOut, err := runCmdSplitOutput(ctx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
 		cancel()
 		if o.isStopped() {
@@ -4376,6 +5033,11 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				if waitingNotified {
 					// Immediately refresh waiting checkpoint options when new TUI question lines finish rendering
 					emitWaitingCheckpoint(waitingStateKind)
+				} else if !inPicker && (lastAgentState == "working" || lastAgentState == "running") {
+					// Wake async state reader immediately when a live screen transitions to an interactive question or idle prompt
+					if pqProbe := parseOrcaTerminalQuestion(resp.Result.Terminal.Tail, ""); pqProbe.HasInteractiveMenu || pqProbe.IsApproval {
+						o.triggerStateWake()
+					}
 				}
 				if !inPicker {
 					// Record only genuine new completed milestones in the step timeline (never transient spinner footers!)
@@ -4426,6 +5088,11 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					sawWorking = true
 					doneTicks = 0
 					nonWaitingTicks = 0
+					if steerGuardMs > 0 && st.UpdatedAt >= steerGuardMs {
+						// Agent confirmed active work AFTER our follow-up send: clear steer guard so fast replies complete promptly!
+						steerGuardMs = 0
+						steerSentText = ""
+					}
 					if waitingNotified {
 						waitingNotified = false
 						waitingStateKind = ""
@@ -4463,6 +5130,43 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						nonWaitingTicks = 0
 						continue
 					}
+					if !o.inSteerGrace() && steerGuardMs > 0 {
+						steerGuardMs = 0
+						steerSentText = ""
+					}
+					// If a follow-up prompt was just sent while Turn 1 was still running, Turn 1 finishing seconds later
+					// must NOT prematurely exit watchTerminal (and if Send #2 is sitting unsubmitted in the composer box,
+					// press Enter once automatically via sendMu so Turn 2 actually starts!).
+					if o.inSteerGrace() && steerGuardMs > 0 {
+						ageMs := time.Now().UnixMilli() - steerGuardMs
+						if !steerRetriedEnter && steerSentText != "" && ageMs >= 400 {
+							steerRetriedEnter = true // latch so we never spam extra subprocesses on every done tick!
+							pCtx, pCancel := context.WithTimeout(o.ctx, 2500*time.Millisecond)
+							pRaw, _, pErr := runCmdSplitOutput(pCtx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+							pCancel()
+							if pErr == nil {
+								if pResp, pOK := parseOrcaTerminalReadResp(pRaw); pOK && len(pResp.Result.Terminal.Tail) > 0 {
+									if dirty := orcaInputBoxDirtyContent(pResp.Result.Terminal.Tail); dirty != "" && orcaDirtyMatchesSent(dirty, steerSentText) {
+										o.extendSteerGrace(12 * time.Second)
+										o.sendMu.Lock()
+										eCtx, eCancel := context.WithTimeout(o.ctx, 4*time.Second)
+										_, _, _ = runCmdSplitOutput(eCtx, "", "", o.spec.ExecutablePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+										eCancel()
+										o.sendMu.Unlock()
+										doneTicks = 0
+										nonWaitingTicks = 0
+										o.triggerFastRefresh()
+										continue
+									}
+								}
+							}
+						}
+						if ageMs < 3500 || (st.UpdatedAt > 0 && st.UpdatedAt < steerGuardMs) {
+							doneTicks = 0
+							nonWaitingTicks = 0
+							continue
+						}
+					}
 					nonWaitingTicks++
 					if waitingNotified && nonWaitingTicks >= 2 {
 						waitingNotified = false
@@ -4473,17 +5177,67 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					}
 					doneTicks++
 					if (sawWorking && doneTicks >= 2) || (reattachNoPrompt && doneTicks >= 2) || (fastAdvanced && doneTicks >= 2) || (observedTailChange && doneTicks >= 3) {
+						// Capture one final live viewport frame right before completing so trailing streamed lines
+						// and spinner teardown (e.g. `Working...` -> idle prompt) are never missed when freezing!
+						if !o.isStopped() {
+							fScrCtx, fScrCancel := context.WithTimeout(o.ctx, 3*time.Second)
+							fRaw, _, _ := runCmdSplitOutput(fScrCtx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+							fScrCancel()
+							if fResp, fOK := parseOrcaTerminalReadResp(fRaw); fOK && len(fResp.Result.Terminal.Tail) > 0 {
+								if finalFrame := formatOrcaScreen(fResp.Result.Terminal.Tail); finalFrame != "" && !isOrcaTUIPickerScreen(finalFrame) {
+									curCursor := fResp.Result.Terminal.LatestCursor
+									if curCursor.Valid && lastLatestCursor > 0 && curCursor.Value > lastLatestCursor+40 && !orcaScreensShareOverlap(lastScreen, finalFrame) {
+										dCtx, dCancel := context.WithTimeout(o.ctx, 3*time.Second)
+										dRaw, _, _ := runCmdSplitOutput(dCtx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--cursor", fmt.Sprintf("%d", lastLatestCursor), "--limit", "1000", "--json")
+										dCancel()
+										if dResp, dOK := parseOrcaTerminalReadResp(dRaw); dOK && len(dResp.Result.Terminal.Tail) > 0 {
+											finalFrame = stitchOrcaHistoryAndScreen(dResp.Result.Terminal.Tail, finalFrame)
+										}
+									}
+									if finalFrame != lastScreen {
+										lastScreen = finalFrame
+										o.emit(AgentEvent{
+											Kind:    EventTermScreen,
+											Screen:  finalFrame,
+											Summary: extractOrcaCurrentActivity(fResp.Result.Terminal.Tail),
+										})
+									}
+								}
+							}
+						}
 						// Best-effort synchronous resumeCmd lookup before completing if still missing (so closing later always recovers!)
 						metaMu.Lock()
-						needFinalLookup := curResumeCmd == ""
+						resumeCmdFinal := curResumeCmd
 						osidFinal := info.OrcaSessionID
 						metaMu.Unlock()
-						if needFinalLookup && !o.isStopped() {
+						if resumeCmdFinal == "" && !o.isStopped() {
 							fCtx, fCancel := context.WithTimeout(o.ctx, 4*time.Second)
 							if cmd := normalizeOrcaResumeCommand(searchOrcaResumeCommand(fCtx, o.spec.ExecutablePath, osidFinal, o.spec.TaskID, o.spec.TaskTitle, o.spec.WorkDir, nil)); cmd != "" {
+								resumeCmdFinal = cmd
+								metaMu.Lock()
+								curResumeCmd = cmd
+								metaMu.Unlock()
 								o.emit(AgentEvent{Kind: EventSessionID, OrcaResumeCmd: cmd})
 							}
 							fCancel()
+						}
+						// Reconcile the completed turn with the authoritative local transcript (when available) so wide
+						// Markdown tables, links, and multi-turn scrollback render losslessly without ConPTY wrap artifacts.
+						if !o.isStopped() && !isOrcaTUIPickerScreen(lastScreen) && (resumeCmdFinal != "" || strings.TrimSpace(o.spec.TaskID) != "") {
+							tCtx, tCancel := context.WithTimeout(o.ctx, 4*time.Second)
+							transcriptHist := loadOrcaTranscriptHistory(tCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeCmdFinal, lastScreen)
+							tCancel()
+							if transcriptHist != "" {
+								if reconciled := combineOrcaTranscriptWithLiveFrame(transcriptHist, lastScreen); reconciled != "" && reconciled != lastScreen {
+									lastScreen = reconciled
+									o.emit(AgentEvent{
+										Kind:          EventTermScreen,
+										Screen:        reconciled,
+										ReplaceScreen: true,
+										Summary:       extractOrcaCurrentActivity(lastTail),
+									})
+								}
+							}
 						}
 						sum := truncateMarkdown(lastAgentMsg, 16000)
 						if sum == "" {
@@ -4502,6 +5256,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 type orcaParsedQuestion struct {
 	Title              string
 	Prompt             string
+	Context            string
 	Command            string
 	Options            []string
 	OptionNums         []int
@@ -4526,20 +5281,286 @@ var (
 	orcaDividerLineRe    = regexp.MustCompile(`^[\s─━═\-─_]{6,}$`)
 )
 
-// parseOrcaTerminalQuestion extracts the live question prompt, interactive numbered/checkbox options,
-// cursor position, and Write-in state from an Orca managed terminal screen (agy / Claude Code / Codex / OpenCode).
+var questionRatioHintRe = regexp.MustCompile(`(?i)Question\s+(\d+)\s*/\s*(\d+)`)
+
+func parseQuestionIndexHint(title, prompt string) int {
+	for _, s := range []string{title, prompt} {
+		if m := questionRatioHintRe.FindStringSubmatch(s); len(m) >= 3 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 1 {
+				return n - 1
+			}
+		}
+	}
+	return 0
+}
+
+// extractTranscriptWaitingQuestion reads the tail of the authoritative local Antigravity or Claude Code
+// transcript JSONL (0-2ms) to recover the full AI Markdown analysis and untruncated ask_question prompt/options.
+func extractTranscriptWaitingQuestion(resumeCmd, taskID string, wantQIdx int) orcaParsedQuestion {
+	var res orcaParsedQuestion
+	if wantQIdx < 0 {
+		wantQIdx = 0
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return res
+	}
+	var candPath string
+	if m := orcaResumeConvUUIDRe.FindStringSubmatch(strings.TrimSpace(resumeCmd)); len(m) >= 2 {
+		convUUID := strings.TrimSpace(m[1])
+		for _, fname := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
+			p := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convUUID, ".system_generated", "logs", fname)
+			if fi, sErr := os.Stat(p); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
+				if taskID != "" && transcriptOwnedByDifferentTask(p, "", taskID) {
+					break
+				}
+				candPath = p
+				break
+			}
+		}
+		if candPath == "" {
+			if matches, gErr := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", convUUID+".jsonl")); gErr == nil {
+				for _, p := range matches {
+					if fi, sErr := os.Stat(p); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
+						if taskID != "" && transcriptOwnedByDifferentTask(p, "", taskID) {
+							continue
+						}
+						candPath = p
+						break
+					}
+				}
+			}
+		}
+	}
+	if candPath == "" {
+		return res
+	}
+	f, err := os.Open(candPath)
+	if err != nil {
+		return res
+	}
+	defer f.Close()
+	const tailWindow = 512 * 1024
+	var r io.Reader = f
+	if fi, sErr := f.Stat(); sErr == nil && fi.Size() > tailWindow {
+		if _, seekErr := f.Seek(-tailWindow, io.SeekEnd); seekErr == nil {
+			br := bufio.NewReaderSize(f, 32*1024)
+			_, _ = br.ReadBytes('\n')
+			r = br
+		}
+	}
+	var lastAssistantTexts []string
+	var lastQuestion string
+	var lastOptions []string
+	var lastMulti bool
+	var lastQRatio string
+	clearQuestion := func() {
+		lastQuestion = ""
+		lastOptions = nil
+		lastMulti = false
+		lastQRatio = ""
+	}
+	applyAskArgs := func(argsMap map[string]any) {
+		if argsMap == nil {
+			return
+		}
+		var qs []any
+		switch rawQ := argsMap["questions"].(type) {
+		case []any:
+			qs = rawQ
+		case string:
+			_ = json.Unmarshal([]byte(rawQ), &qs)
+		}
+		if len(qs) == 0 {
+			return
+		}
+		pickIdx := wantQIdx
+		if pickIdx < 0 || pickIdx >= len(qs) {
+			pickIdx = 0
+		}
+		if qItem, ok := qs[pickIdx].(map[string]any); ok {
+			qStr, _ := qItem["question"].(string)
+			qStr = strings.TrimSpace(qStr)
+			if qStr != "" {
+				lastQuestion = qStr
+				lastQRatio = fmt.Sprintf("%d/%d", pickIdx+1, len(qs))
+			}
+			lastMulti = false
+			if ms, ok := qItem["is_multi_select"].(bool); ok {
+				lastMulti = ms
+			} else if ms, ok := qItem["multiSelect"].(bool); ok {
+				lastMulti = ms
+			}
+			var opts []string
+			if rawOpts, ok := qItem["options"].([]any); ok {
+				for _, ro := range rawOpts {
+					switch v := ro.(type) {
+					case string:
+						if s := strings.TrimSpace(v); s != "" {
+							opts = append(opts, s)
+						}
+					case map[string]any:
+						lbl, _ := v["label"].(string)
+						desc, _ := v["description"].(string)
+						lbl = strings.TrimSpace(lbl)
+						desc = strings.TrimSpace(desc)
+						if lbl != "" && desc != "" {
+							opts = append(opts, lbl+" — "+desc)
+						} else if lbl != "" {
+							opts = append(opts, lbl)
+						}
+					}
+				}
+			}
+			lastOptions = opts
+		}
+	}
+	readLinesBoundedWhile(r, 2*1024*1024, func(rawLine string) bool {
+		line := bytes.TrimSpace([]byte(rawLine))
+		if len(line) == 0 {
+			return true
+		}
+		var ev map[string]any
+		if json.Unmarshal(line, &ev) != nil {
+			return true
+		}
+		evType, _ := ev["type"].(string)
+		switch evType {
+		case "USER_INPUT":
+			body := extractUserRequestBody(fmt.Sprint(ev["content"]))
+			if !isTranscriptSystemWrapperOnly(body) {
+				lastAssistantTexts = nil
+				clearQuestion()
+			}
+		case "TOOL_RESPONSE", "TOOL_RESULT":
+			clearQuestion()
+		case "PLANNER_RESPONSE":
+			clearQuestion()
+			if txt, _ := ev["content"].(string); strings.TrimSpace(txt) != "" {
+				lastAssistantTexts = append(lastAssistantTexts, strings.TrimSpace(txt))
+				if len(lastAssistantTexts) > 3 {
+					lastAssistantTexts = lastAssistantTexts[len(lastAssistantTexts)-3:]
+				}
+			}
+			if tcs, ok := ev["tool_calls"].([]any); ok {
+				for _, tc := range tcs {
+					m, _ := tc.(map[string]any)
+					name, _ := m["name"].(string)
+					if name != "ask_question" && name != "AskUserQuestion" {
+						continue
+					}
+					var argsMap map[string]any
+					switch a := m["args"].(type) {
+					case map[string]any:
+						argsMap = a
+					case string:
+						_ = json.Unmarshal([]byte(a), &argsMap)
+					}
+					applyAskArgs(argsMap)
+				}
+			}
+		case "user", "assistant":
+			msg, _ := ev["message"].(map[string]any)
+			if msg == nil {
+				return true
+			}
+			role, _ := msg["role"].(string)
+			if role == "" {
+				role = evType
+			}
+			if role == "user" {
+				clearQuestion()
+				hasToolRes := false
+				hasUserText := false
+				switch c := msg["content"].(type) {
+				case string:
+					if !isTranscriptSystemWrapperOnly(extractUserRequestBody(c)) {
+						hasUserText = true
+					}
+				case []any:
+					for _, blk := range c {
+						bm, _ := blk.(map[string]any)
+						bt, _ := bm["type"].(string)
+						if bt == "tool_result" {
+							hasToolRes = true
+						} else if bt == "text" {
+							if tx, _ := bm["text"].(string); !isTranscriptSystemWrapperOnly(extractUserRequestBody(tx)) {
+								hasUserText = true
+							}
+						}
+					}
+				}
+				if hasUserText && !hasToolRes {
+					lastAssistantTexts = nil
+				}
+			} else if role == "assistant" {
+				clearQuestion()
+				switch c := msg["content"].(type) {
+				case string:
+					if strings.TrimSpace(c) != "" {
+						lastAssistantTexts = append(lastAssistantTexts, strings.TrimSpace(c))
+					}
+				case []any:
+					var texts []string
+					for _, blk := range c {
+						bm, _ := blk.(map[string]any)
+						bt, _ := bm["type"].(string)
+						if bt == "text" {
+							if tx, _ := bm["text"].(string); strings.TrimSpace(tx) != "" {
+								texts = append(texts, strings.TrimSpace(tx))
+							}
+						} else if bt == "tool_use" {
+							tn, _ := bm["name"].(string)
+							if tn == "AskUserQuestion" || tn == "ask_question" {
+								if inp, ok := bm["input"].(map[string]any); ok {
+									applyAskArgs(inp)
+								}
+							}
+						}
+					}
+					if len(texts) > 0 {
+						lastAssistantTexts = append(lastAssistantTexts, strings.Join(texts, "\n\n"))
+					}
+				}
+				if len(lastAssistantTexts) > 3 {
+					lastAssistantTexts = lastAssistantTexts[len(lastAssistantTexts)-3:]
+				}
+			}
+		}
+		return true
+	})
+	if len(lastAssistantTexts) > 0 {
+		res.Context = truncateMarkdown(strings.Join(lastAssistantTexts, "\n\n"), 12000)
+	}
+	if lastQuestion != "" {
+		if lastQRatio != "" {
+			res.Title = fmt.Sprintf("Orca 提问（Question %s）", lastQRatio)
+			res.Prompt = fmt.Sprintf("**Question %s**：%s", lastQRatio, lastQuestion)
+		} else {
+			res.Prompt = lastQuestion
+		}
+		res.Options = lastOptions
+		res.MultiSelect = lastMulti
+	}
+	return res
+}
+
+// parseOrcaTerminalQuestion extracts the live question prompt, AI pre-question context, interactive
+// numbered/checkbox options, approval command, cursor position, and Write-in state from an Orca terminal screen.
 func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParsedQuestion {
 	res := orcaParsedQuestion{Checked: map[int]bool{}}
+	if msg := strings.TrimSpace(lastAssistantMsg); msg != "" {
+		res.Context = truncateMarkdown(msg, 12000)
+	}
 	if len(tail) == 0 {
-		if msg := strings.TrimSpace(lastAssistantMsg); msg != "" {
-			res.Prompt = truncateMarkdown(msg, 1200)
+		if res.Context != "" {
+			res.Prompt = truncateMarkdown(res.Context, 2000)
 		}
 		return res
 	}
-	// Interactive TUI question/approval menus always render at the bottom of the viewport;
-	// cap to the bottom 36 lines so historical prose or answered menus in scrollback are never misread.
-	if len(tail) > 36 {
-		tail = tail[len(tail)-36:]
+	// Keep up to 80 trailing lines so both the full pre-question AI analysis and multi-line interactive menus are captured.
+	if len(tail) > 80 {
+		tail = tail[len(tail)-80:]
 	}
 
 	// Normalize lines & detect interactive footer hints vs bare idle chat prompt
@@ -4547,7 +5568,7 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 	hasNavFooter := false
 	idlePromptIdx := -1
 	for _, raw := range tail {
-		ln := strings.TrimRight(orcaANSIRe.ReplaceAllString(raw, ""), " \t\r")
+		ln := strings.TrimRight(orcaAnsiRe.ReplaceAllString(raw, ""), " \t\r")
 		tr := strings.TrimSpace(ln)
 		low := strings.ToLower(tr)
 		if orcaNavFooterRe.MatchString(tr) {
@@ -4579,8 +5600,8 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 			break
 		}
 		if !hasContentAfterIdle || idlePromptIdx >= len(cleaned)-5 {
-			if msg := strings.TrimSpace(lastAssistantMsg); msg != "" {
-				res.Prompt = truncateMarkdown(msg, 1200)
+			if res.Context != "" {
+				res.Prompt = truncateMarkdown(res.Context, 2000)
 			}
 			return res
 		}
@@ -4590,7 +5611,8 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 	qIdx := -1
 	qRatio := ""
 	qText := ""
-	for i := len(cleaned) - 1; i >= 0; i-- {
+	minQScan := max(0, len(cleaned)-44)
+	for i := len(cleaned) - 1; i >= minQScan; i-- {
 		tr := strings.TrimSpace(cleaned[i])
 		if tr == "" || orcaFooterNoiseRe.MatchString(tr) || orcaDividerLineRe.MatchString(tr) {
 			continue
@@ -4625,7 +5647,7 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 	// Parse numbered options following qIdx (or near the bottom if no explicit Question header was matched)
 	optStart := qIdx + 1
 	if qIdx < 0 {
-		optStart = len(cleaned) - 14
+		optStart = len(cleaned) - 18
 		if optStart < 0 {
 			optStart = 0
 		}
@@ -4639,6 +5661,7 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 		isBox   bool
 	}
 	var opts []parsedOpt
+	var qExtraLines []string
 	for i := optStart; i < len(cleaned); i++ {
 		ln := cleaned[i]
 		tr := strings.TrimSpace(ln)
@@ -4651,7 +5674,8 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 			}
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(tr), "your answer:") {
+		lowTr := strings.ToLower(tr)
+		if strings.HasPrefix(lowTr, "your answer:") || strings.HasPrefix(lowTr, "your answer：") {
 			res.InWriteInMode = true
 			break
 		}
@@ -4681,9 +5705,70 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 				continue
 			}
 		}
+		// Wrapped continuation lines belonging to the question text BEFORE option 1
+		if qIdx >= 0 && len(opts) == 0 && len(qExtraLines) < 6 && !strings.HasPrefix(tr, "● ") && !strings.HasPrefix(tr, "○ ") && !strings.HasPrefix(tr, "▸ ") {
+			qExtraLines = append(qExtraLines, tr)
+			continue
+		}
 		// Indented continuation line of the previous wrapped option
 		if len(opts) > 0 && (strings.HasPrefix(ln, "    ") || strings.HasPrefix(ln, "\t")) && !strings.HasPrefix(tr, "?") && !strings.HasPrefix(tr, "●") && !strings.HasPrefix(tr, "○") {
 			opts[len(opts)-1].text += " " + tr
+		}
+	}
+	if len(qExtraLines) > 0 && qText != "" {
+		qText = qText + "\n" + strings.Join(qExtraLines, "\n")
+	}
+
+	// Capture pre-question AI prose from the terminal viewport (between the last user prompt and qIdx)
+	// so even without a transcript file, the user still sees the full AI explanation above the question!
+	ctxEnd := qIdx
+	if ctxEnd < 0 {
+		ctxEnd = optStart
+	}
+	if ctxEnd > 0 {
+		ctxStart := 0
+		for i := ctxEnd - 1; i >= 0; i-- {
+			tr := strings.TrimSpace(cleaned[i])
+			if strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") {
+				ctxStart = i + 1
+				break
+			}
+		}
+		var preLines []string
+		for i := ctxStart; i < ctxEnd; i++ {
+			ln := cleaned[i]
+			tr := strings.TrimSpace(ln)
+			if tr == "" {
+				if len(preLines) > 0 && preLines[len(preLines)-1] != "" {
+					preLines = append(preLines, "")
+				}
+				continue
+			}
+			if orcaFooterNoiseRe.MatchString(tr) || isOrcaTransientStreamingLine(tr) || isOrcaLiveStepsHeaderLine(tr) {
+				continue
+			}
+			if orcaDividerLineRe.MatchString(tr) && !strings.Contains(tr, "|") {
+				continue
+			}
+			preLines = append(preLines, ln)
+		}
+		for len(preLines) > 0 && preLines[len(preLines)-1] == "" {
+			preLines = preLines[:len(preLines)-1]
+		}
+		if res.IsApproval && len(preLines) > 0 {
+			for i := len(preLines) - 1; i >= max(0, len(preLines)-8); i-- {
+				tr := strings.TrimSpace(preLines[i])
+				if strings.HasPrefix(tr, "Bash(") || strings.HasPrefix(tr, "Run ") || strings.HasPrefix(tr, "$ ") || strings.HasPrefix(tr, "PS ") || strings.HasPrefix(preLines[i], "  ") {
+					res.Command = truncateLine(tr, 400)
+					break
+				}
+			}
+		}
+		if len(preLines) > 0 {
+			preText := strings.TrimSpace(strings.Join(preLines, "\n"))
+			if len([]rune(preText)) > len([]rune(res.Context)) {
+				res.Context = truncateMarkdown(preText, 12000)
+			}
 		}
 	}
 
@@ -4731,8 +5816,8 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 			res.Title = "Orca 会话等待你确认"
 			res.Prompt = qText
 		}
-	} else if msg := strings.TrimSpace(lastAssistantMsg); msg != "" {
-		res.Prompt = truncateMarkdown(msg, 1200)
+	} else if res.Context != "" {
+		res.Prompt = truncateMarkdown(res.Context, 2000)
 	}
 	return res
 }
@@ -5045,10 +6130,23 @@ func buildT3ThreadStartArgs(spec RunSpec, projectArg string) []string {
 	if title != "" && title != promptFirstLine && !hasFlag("--title") {
 		args = append(args, "--title", truncateLine(title, 80))
 	}
-	if m := strings.TrimSpace(spec.Model); m != "" && !hasFlag("--model") {
-		args = append(args, "--model", m)
-		if ef := strings.TrimSpace(spec.Effort); ef != "" && hasFlag("--provider") && !hasFlag("--option") {
-			args = append(args, "--option", "effort="+ef)
+	provider := strings.TrimSpace(spec.SubAgent)
+	if provider != "" && !hasFlag("--provider") {
+		args = append(args, "--provider", provider)
+	}
+	model := strings.TrimSpace(spec.Model)
+	if model == "" && provider != "" && !hasFlag("--model") {
+		model = strings.TrimSpace(spec.SubAgentDefaultModel)
+	}
+	hasProvider := provider != "" || hasFlag("--provider")
+	if model != "" && !hasFlag("--model") {
+		args = append(args, "--model", model)
+		if ef := strings.TrimSpace(spec.Effort); ef != "" && hasProvider && !hasFlag("--option") {
+			optKey := "effort"
+			if strings.Contains(strings.ToLower(provider), "codex") {
+				optKey = "reasoningEffort"
+			}
+			args = append(args, "--option", optKey+"="+ef)
 		}
 	}
 	if len(custom) > 0 {
@@ -5279,15 +6377,42 @@ func (s *t3Session) run() {
 		return outBuf.Bytes(), errBuf.Bytes(), err
 	}
 
+	if prov := strings.TrimSpace(spec.SubAgent); prov != "" {
+		effModel := strings.TrimSpace(spec.Model)
+		if effModel == "" {
+			effModel = strings.TrimSpace(spec.SubAgentDefaultModel)
+		}
+		desc := "T3 Code · 启动内部智能体 " + prov
+		if effModel != "" {
+			desc += "（模型：" + effModel
+			if ef := strings.TrimSpace(spec.Effort); ef != "" {
+				desc += " · 推理：" + ef
+			}
+			desc += "）"
+		}
+		emitStep("TOOL", desc)
+	}
+
 	outBytes, errBytes, err := launchThread(spec)
-	if err != nil && !s.isStopped() && strings.TrimSpace(spec.Model) != "" {
+	if err != nil && !s.isStopped() && (strings.TrimSpace(spec.Model) != "" || strings.TrimSpace(spec.SubAgent) != "") {
 		low := strings.ToLower(formatCmdErrDetail(outBytes, errBytes))
 		if strings.Contains(low, "model") || strings.Contains(low, "provider") || strings.Contains(low, "unknown") {
-			emitStep("SYSTEM", fmt.Sprintf("T3 Code 不识别模型 %q，已自动回退使用项目默认模型启动", spec.Model))
-			fallbackSpec := spec
-			fallbackSpec.Model = ""
-			fallbackSpec.Effort = ""
-			outBytes, errBytes, err = launchThread(fallbackSpec)
+			if strings.TrimSpace(spec.SubAgent) != "" && strings.TrimSpace(spec.Model) != "" && strings.TrimSpace(spec.SubAgentDefaultModel) != "" && strings.TrimSpace(spec.Model) != strings.TrimSpace(spec.SubAgentDefaultModel) {
+				emitStep("SYSTEM", fmt.Sprintf("T3 Code 智能体 %q 不识别模型 %q，已尝试使用其默认模型 %q 启动", spec.SubAgent, spec.Model, spec.SubAgentDefaultModel))
+				retrySpec := spec
+				retrySpec.Model = spec.SubAgentDefaultModel
+				retrySpec.Effort = ""
+				outBytes, errBytes, err = launchThread(retrySpec)
+			}
+			if err != nil && !s.isStopped() {
+				emitStep("SYSTEM", fmt.Sprintf("T3 Code 不识别所选智能体/模型（%s / %s），已自动回退使用项目默认配置启动", spec.SubAgent, spec.Model))
+				fallbackSpec := spec
+				fallbackSpec.SubAgent = ""
+				fallbackSpec.SubAgentDefaultModel = ""
+				fallbackSpec.Model = ""
+				fallbackSpec.Effort = ""
+				outBytes, errBytes, err = launchThread(fallbackSpec)
+			}
 		}
 	}
 
@@ -5450,6 +6575,11 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 			}
 			if key != lastPendingRun {
 				lastPendingRun = key
+				cpPrompt := "T3 Code 桌面端线程正在等待你的确认或补充信息；可直接在下方输入回复，或直接在 T3 Code 中操作（星舵会自动同步）。"
+				cpContext := truncateMarkdown(latestAssistant, 12000)
+				if latestAssistant != "" {
+					cpPrompt = truncateMarkdown(latestAssistant, 600)
+				}
 				s.emit(AgentEvent{
 					Kind: EventCheckpoint,
 					Checkpoint: &domain.Checkpoint{
@@ -5458,7 +6588,8 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 						RunID:     s.spec.RunID,
 						Kind:      "question",
 						Title:     "T3 Code 线程等待你回复",
-						Prompt:    "T3 Code 桌面端线程正在等待你的确认或补充信息；可直接在下方输入回复，或直接在 T3 Code 中操作（星舵会自动同步）。",
+						Prompt:    cpPrompt,
+						Context:   cpContext,
 						CreatedAt: time.Now().UTC(),
 					},
 				})
@@ -5850,41 +6981,52 @@ func collapseTerminalCarriageReturns(ln string) string {
 	}
 	parts := strings.Split(ln, "\r")
 	last := ""
-	for _, seg := range parts {
-		// Strip leading/trailing CSI erase-in-line codes (\x1b[K, \x1b[0K, \x1b[2K) emitted by progress spinners
-		cleaned := seg
-		for _, code := range []string{"\x1b[2K", "\x1b[0K", "\x1b[K"} {
+	for segIdx, seg := range parts {
+		erasedLine := strings.Contains(seg, "\x1b[2K") || strings.Contains(seg, "\x1b[1K") ||
+			(segIdx > 0 && (strings.HasPrefix(seg, "\x1b[K") || strings.HasPrefix(seg, "\x1b[0K")))
+		work := seg
+		for _, fullErase := range []string{"\x1b[2K", "\x1b[1K"} {
+			if idx := strings.LastIndex(work, fullErase); idx >= 0 {
+				work = work[idx+len(fullErase):]
+			}
+		}
+		cleaned := work
+		for _, code := range []string{"\x1b[2K", "\x1b[1K", "\x1b[0K", "\x1b[K"} {
 			cleaned = strings.ReplaceAll(cleaned, code, "")
 		}
 		if strings.TrimSpace(orcaAnsiRe.ReplaceAllString(cleaned, "")) != "" {
 			last = cleaned
+		} else if erasedLine {
+			last = ""
 		}
 	}
 	return last
 }
 
-var orcaFenceLineRe = regexp.MustCompile("^\\s*(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\\s+[^\\r\\n`~]*)?\\s*$")
+var (
+	orcaFenceLineRe  = regexp.MustCompile("^\\s*(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\\s+[^\\r\\n`~]*)?\\s*$")
+	orcaFenceCloseRe = regexp.MustCompile("^[ \\t]*(`{3,}|~{3,})[ \\t]*$")
+)
 
 // orcaOpenFenceState tracks Markdown code-fence parity across lines and reports whether
 // the sequence ends inside an unclosed fenced block (ch = '`' or '~', n >= 3).
 func orcaOpenFenceState(lines []string) (open bool, ch byte, n int) {
 	for _, raw := range lines {
 		plain := orcaAnsiRe.ReplaceAllString(raw, "")
-		m := orcaFenceLineRe.FindStringSubmatch(plain)
-		if len(m) < 2 {
-			continue
-		}
-		fCh := m[1][0]
-		fLen := len(m[1])
-		lang := strings.TrimSpace(m[2])
 		if !open {
+			m := orcaFenceLineRe.FindStringSubmatch(plain)
+			if len(m) < 2 {
+				continue
+			}
 			open = true
-			ch = fCh
-			n = fLen
-		} else if fCh == ch && fLen >= n && lang == "" {
-			open = false
-			ch = 0
-			n = 0
+			ch = m[1][0]
+			n = len(m[1])
+		} else {
+			if m := orcaFenceCloseRe.FindStringSubmatch(plain); len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n {
+				open = false
+				ch = 0
+				n = 0
+			}
 		}
 	}
 	return open, ch, n
@@ -5900,8 +7042,7 @@ func balanceHeadTruncatedFences(dropped, kept []string) []string {
 	}
 	for i, raw := range kept {
 		plain := orcaAnsiRe.ReplaceAllString(raw, "")
-		m := orcaFenceLineRe.FindStringSubmatch(plain)
-		if len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n && strings.TrimSpace(m[2]) == "" {
+		if m := orcaFenceCloseRe.FindStringSubmatch(plain); len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n {
 			if i+1 < len(kept) {
 				return kept[i+1:]
 			}
@@ -6065,10 +7206,15 @@ func isOrcaChecklistItemLine(tr string) bool {
 	}
 	for _, pfx := range []string{"○ ", "✓ ", "✔ ", "✗ ", "✕ ", "● "} {
 		if strings.HasPrefix(tr, pfx) {
-			// Guard against permanent tool-call lines like "● Ran (...)", "● Read (...)", "● Called ..."
+			// Guard against permanent tool-call lines like "● Ran (...)", "● Read (...)", "● Explored ...", "● Called ..."
 			if pfx == "● " {
 				rest := strings.TrimSpace(tr[len(pfx):])
-				for _, perm := range []string{"Ran ", "Ran(", "Read ", "Read(", "Edit ", "Edit(", "Write ", "Write(", "Called ", "Searched ", "Updated ", "Created ", "Deleted ", "Tool "} {
+				for _, perm := range []string{
+					"Ran ", "Ran(", "Read ", "Read(", "Edit ", "Edit(", "Write ", "Write(",
+					"Called ", "Searched ", "Updated ", "Created ", "Deleted ", "Tool ",
+					"Explored ", "Exploring ", "Used ", "Listed ", "Checked ", "Found ",
+					"Grepped ", "Viewed ", "Opened ", "Agent(", "Spawned ", "Thinking ", "Running ",
+				} {
 					if strings.HasPrefix(rest, perm) {
 						return false
 					}
@@ -6084,29 +7230,30 @@ func isOrcaChecklistItemLine(tr string) bool {
 // "⣿ 0/6 steps · <thought> / ⎿ ● ... / ○ ..." progress checklist widget and returns the index before it
 // so MergeOrcaScreenHistory treats the whole animated widget as transient footer rather than permanent scrollback.
 func stripOrcaLiveChecklistFooter(lines []string, cut int) int {
+	plainTrim := func(s string) string { return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, "")) }
 	i := cut
-	for i > 0 && strings.TrimSpace(lines[i-1]) == "" {
+	for i > 0 && plainTrim(lines[i-1]) == "" {
 		i--
 	}
 	if i == 0 {
 		return cut
 	}
 	// Direct single/multi-line live steps spinner with no checklist items beneath it
-	if isOrcaLiveStepsHeaderLine(strings.TrimSpace(lines[i-1])) {
+	if isOrcaLiveStepsHeaderLine(plainTrim(lines[i-1])) {
 		return i - 1
 	}
-	// Walk upward across checklist items (○ / ● / ✓ / ⎿ ...) and up to 4 wrapped thought-preview lines
+	// Walk upward across checklist items (○ / ● / ✓ / ⎿ ...) and up to 10 wrapped thought-preview lines
 	// to locate the owning braille-spinner `N/M steps` header.
 	sawItem := false
 	sawTreeRoot := false
 	wrappedThought := 0
-	limit := max(0, i-28)
+	limit := max(0, i-38)
 	for j := i - 1; j >= limit; j-- {
-		tr := strings.TrimSpace(lines[j])
+		tr := plainTrim(lines[j])
 		if tr == "" {
 			if sawTreeRoot {
 				wrappedThought++
-				if wrappedThought > 4 {
+				if wrappedThought > 10 {
 					break
 				}
 				continue
@@ -6114,7 +7261,7 @@ func stripOrcaLiveChecklistFooter(lines []string, cut int) int {
 			break
 		}
 		if isOrcaLiveStepsHeaderLine(tr) {
-			if sawItem || wrappedThought <= 4 {
+			if sawItem || wrappedThought <= 10 {
 				return j
 			}
 			return cut
@@ -6126,9 +7273,9 @@ func stripOrcaLiveChecklistFooter(lines []string, cut int) int {
 			}
 			continue
 		}
-		// Between the `N/M steps · <long thought...>` header and `⎿ ● ...`, the thought text may wrap 1-4 lines
-		// (e.g. "initialization to a dedicated lifec" / "y").
-		if sawItem && wrappedThought < 4 && !strings.HasPrefix(tr, "> ") && !strings.HasPrefix(tr, "● Ran") && !strings.HasPrefix(tr, "● Read") && !strings.HasPrefix(tr, "● Called") {
+		// Between the `N/M steps · <long thought...>` header and `⎿ ● ...`, the thought text may wrap 1-10 lines
+		// in narrower viewports (e.g. long Antigravity reasoning summary lines).
+		if sawItem && wrappedThought < 10 && !strings.HasPrefix(tr, "> ") && !strings.HasPrefix(tr, "● Ran") && !strings.HasPrefix(tr, "● Read") && !strings.HasPrefix(tr, "● Called") && !strings.HasPrefix(tr, "● Explored") && !strings.HasPrefix(tr, "● Edited") && !strings.HasPrefix(tr, "● Calling") {
 			wrappedThought++
 			continue
 		}
@@ -6141,6 +7288,7 @@ func stripOrcaLiveChecklistFooter(lines []string, cut int) int {
 // `N/M steps` + `⎿` checklist block (and any identical immediately preceding anchor line like `● Ran (...)`)
 // so neither live polling nor raw ConPTY scrollback retains repeated spinner frames.
 func collapseOrcaLiveChecklistDuplicates(lines []string) []string {
+	plainTrim := func(s string) string { return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, "")) }
 	type liveBlock struct {
 		start int // inclusive: live steps header (or immediately preceding anchor line when duplicated)
 		hdr   int // index of isOrcaLiveStepsHeaderLine
@@ -6149,7 +7297,7 @@ func collapseOrcaLiveChecklistDuplicates(lines []string) []string {
 	var blocks []liveBlock
 	n := len(lines)
 	for i := 0; i < n; i++ {
-		tr := strings.TrimSpace(lines[i])
+		tr := plainTrim(lines[i])
 		if !isOrcaLiveStepsHeaderLine(tr) {
 			continue
 		}
@@ -6158,7 +7306,7 @@ func collapseOrcaLiveChecklistDuplicates(lines []string) []string {
 		wrapped := 0
 		sawTree := false
 		for j < n && j-i <= 26 {
-			tj := strings.TrimSpace(lines[j])
+			tj := plainTrim(lines[j])
 			if tj == "" {
 				if sawTree {
 					break
@@ -6200,7 +7348,7 @@ func collapseOrcaLiveChecklistDuplicates(lines []string) []string {
 		nonEmptyBetween := 0
 		betweenIdx := -1
 		for k := cur.end; k < nxt.hdr; k++ {
-			if strings.TrimSpace(lines[k]) != "" {
+			if plainTrim(lines[k]) != "" {
 				nonEmptyBetween++
 				betweenIdx = k
 			}
@@ -6212,10 +7360,10 @@ func collapseOrcaLiveChecklistDuplicates(lines []string) []string {
 		} else if nonEmptyBetween == 1 && betweenIdx >= 0 {
 			// Look for the nearest non-empty line right before cur.hdr
 			prevAnchor := cur.hdr - 1
-			for prevAnchor >= 0 && (drop[prevAnchor] || strings.TrimSpace(lines[prevAnchor]) == "") {
+			for prevAnchor >= 0 && (drop[prevAnchor] || plainTrim(lines[prevAnchor]) == "") {
 				prevAnchor--
 			}
-			if prevAnchor >= 0 && strings.TrimSpace(lines[prevAnchor]) == strings.TrimSpace(lines[betweenIdx]) {
+			if prevAnchor >= 0 && plainTrim(lines[prevAnchor]) == plainTrim(lines[betweenIdx]) {
 				// Drop the earlier duplicate checklist block AND the duplicated anchor line before nxt
 				for k := cur.hdr; k < cur.end; k++ {
 					drop[k] = true
@@ -6231,6 +7379,222 @@ func collapseOrcaLiveChecklistDuplicates(lines []string) []string {
 		}
 	}
 	return out
+}
+
+var orcaSubagentDurationRe = regexp.MustCompile(`·\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*$`)
+
+// isOrcaLiveSubagentLine detects live Antigravity/Orca subagent status footer lines rendered below
+// the prompt box, both bordered (`│ ● Agent(...)`) and borderless (`  ● Agent(research: ...) · Gemini 4 Neon ... · 2m40s`).
+func isOrcaLiveSubagentLine(s string) bool {
+	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	if tr == "" || !strings.Contains(tr, "Agent(") || !strings.Contains(tr, ")") {
+		return false
+	}
+	if strings.HasPrefix(tr, "|") || strings.HasPrefix(tr, "│") || strings.Contains(tr, "| ● Agent(") || strings.Contains(tr, "│ ● Agent(") || strings.Contains(tr, "| ○ Agent(") || strings.Contains(tr, "│ ○ Agent(") {
+		return true
+	}
+	// Strip leading bullet/spinner glyph (`●`, `○`, braille spinner) and check for `Agent(...) · ...`
+	rest := strings.TrimSpace(strings.TrimLeftFunc(tr, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '●' || r == '○' || r == '◐' || r == '◑' || r == '◒' || r == '◓' || (r >= 0x2800 && r <= 0x28FF)
+	}))
+	if !strings.HasPrefix(rest, "Agent(") {
+		return false
+	}
+	return strings.Contains(rest, "· ") || orcaSubagentDurationRe.MatchString(tr)
+}
+
+// stripOrcaLiveSubagentFooter peels one or more live `● Agent(...)` subagent footer lines (including
+// 1-2 wrapped continuation lines ending with `· 2m42s` in narrower viewports) from the tail of lines[:cut].
+func stripOrcaLiveSubagentFooter(lines []string, cut int) int {
+	i := cut
+	for i > 0 && strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[i-1], "")) == "" {
+		i--
+	}
+	if i == 0 {
+		return cut
+	}
+	cur := i
+	strippedAny := false
+	for cur > 0 {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[cur-1], ""))
+		if tr == "" {
+			if strippedAny {
+				cur--
+				continue
+			}
+			break
+		}
+		if isOrcaLiveSubagentLine(tr) {
+			cur--
+			strippedAny = true
+			continue
+		}
+		// Check for a 1-2 line wrapped continuation of an immediately preceding `● Agent(...)` line
+		if orcaSubagentDurationRe.MatchString(tr) || strippedAny {
+			foundOwner := -1
+			for back := 1; back <= 3 && cur-1-back >= 0; back++ {
+				cand := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[cur-1-back], ""))
+				if cand == "" || isOrcaFullWidthRuleLine(cand) {
+					break
+				}
+				if isOrcaLiveSubagentLine(cand) {
+					foundOwner = cur - 1 - back
+					break
+				}
+			}
+			if foundOwner >= 0 {
+				cur = foundOwner
+				strippedAny = true
+				continue
+			}
+		}
+		break
+	}
+	if strippedAny {
+		return cur
+	}
+	return cut
+}
+
+// collapseOrcaSubagentFooterDuplicates removes any leaked transient `─── / > / ─── / ● Agent(...)`
+// subagent footer chrome blocks that were previously accumulated into scrollback mainLines.
+func collapseOrcaSubagentFooterDuplicates(lines []string) []string {
+	if len(lines) == 0 {
+		return lines
+	}
+	hasAgent := false
+	for _, ln := range lines {
+		if strings.Contains(ln, "Agent(") {
+			hasAgent = true
+			break
+		}
+	}
+	if !hasAgent {
+		return lines
+	}
+	n := len(lines)
+	drop := make([]bool, n)
+	plainOf := func(s string) string {
+		return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	}
+	for i := 0; i < n; i++ {
+		if drop[i] || !isOrcaLiveSubagentLine(lines[i]) {
+			continue
+		}
+		// Mark this live subagent line and any 1-2 wrapped continuation lines right below it
+		start := i
+		end := i + 1
+		for end < n && end-i <= 3 {
+			tr := plainOf(lines[end])
+			if tr == "" || isOrcaFullWidthRuleLine(tr) || isOrcaLiveSubagentLine(tr) || strings.HasPrefix(tr, ">") || strings.HasPrefix(tr, "● ") || strings.HasPrefix(tr, "○ ") {
+				break
+			}
+			// Wrapped continuation line belonging to the subagent summary (typically ends with `· 2m42s`)
+			if orcaSubagentDurationRe.MatchString(tr) || (end+1 < n && orcaSubagentDurationRe.MatchString(plainOf(lines[end+1]))) {
+				end++
+				continue
+			}
+			break
+		}
+		for k := start; k < end; k++ {
+			drop[k] = true
+		}
+		// Also strip an immediately preceding empty prompt box (`─── / > / ───`) that belonged exclusively to this leaked footer!
+		p := start - 1
+		for p >= 0 && (drop[p] || plainOf(lines[p]) == "") {
+			p--
+		}
+		if p >= 0 && isOrcaFullWidthRuleLine(plainOf(lines[p])) {
+			ruleBot := p
+			q := ruleBot - 1
+			for q >= 0 && plainOf(lines[q]) == "" {
+				q--
+			}
+			if q >= 0 && (plainOf(lines[q]) == ">" || plainOf(lines[q]) == "❯") {
+				r := q - 1
+				for r >= 0 && plainOf(lines[r]) == "" {
+					r--
+				}
+				from := q
+				if r >= 0 && isOrcaFullWidthRuleLine(plainOf(lines[r])) {
+					from = r
+				}
+				for k := from; k <= ruleBot; k++ {
+					drop[k] = true
+				}
+			}
+		}
+		// Also strip a trailing divider rule right after the leaked subagent block if followed by another prompt box/agent block
+		t := end
+		for t < n && plainOf(lines[t]) == "" {
+			t++
+		}
+		if t < n && isOrcaFullWidthRuleLine(plainOf(lines[t])) {
+			drop[t] = true
+		}
+		i = end - 1
+	}
+	out := make([]string, 0, n)
+	for i, ln := range lines {
+		if !drop[i] {
+			out = append(out, ln)
+		}
+	}
+	return out
+}
+
+// keepLatestOrcaFooterSubagentBlock trims any earlier stacked `─── / > / ─── / ● Agent(...)` copies
+// inside a peeled footer slice, keeping only the latest prompt-box + live subagent status + bottom bar.
+func keepLatestOrcaFooterSubagentBlock(footer []string) []string {
+	if len(footer) == 0 {
+		return footer
+	}
+	plainOf := func(s string) string {
+		return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	}
+	// Count distinct `● Agent(...)` groups separated by non-subagent chrome (e.g. `─── / > / ───`)
+	lastGroupStart := -1
+	groups := 0
+	inGroup := false
+	for i, ln := range footer {
+		if isOrcaLiveSubagentLine(ln) {
+			if !inGroup {
+				groups++
+				lastGroupStart = i
+				inGroup = true
+			}
+		} else if plainOf(ln) != "" && !orcaSubagentDurationRe.MatchString(plainOf(ln)) {
+			inGroup = false
+		}
+	}
+	if groups <= 1 || lastGroupStart <= 0 {
+		return footer
+	}
+	// Walk upward from lastGroupStart to include its immediately owning `─── / > / ───` prompt box (if present)
+	keepFrom := lastGroupStart
+	p := lastGroupStart - 1
+	for p >= 0 && plainOf(footer[p]) == "" {
+		p--
+	}
+	if p >= 0 && isOrcaFullWidthRuleLine(plainOf(footer[p])) {
+		q := p - 1
+		for q >= 0 && plainOf(footer[q]) == "" {
+			q--
+		}
+		if q >= 0 && (plainOf(footer[q]) == ">" || plainOf(footer[q]) == "❯") {
+			keepFrom = q
+			r := q - 1
+			for r >= 0 && plainOf(footer[r]) == "" {
+				r--
+			}
+			if r >= 0 && isOrcaFullWidthRuleLine(plainOf(footer[r])) {
+				keepFrom = r
+			}
+		} else {
+			keepFrom = p
+		}
+	}
+	return footer[keepFrom:]
 }
 
 // cleanOrcaExpandSuffix removes trailing ConPTY cursor-overwrite garbage after "(ctrl+o to expand)"
@@ -6250,7 +7614,7 @@ func cleanOrcaExpandSuffix(ln string) string {
 
 func normalizeOrcaBlinkingLineKey(ln string) (key string, cleanLine string, ok bool) {
 	cleanLine = cleanOrcaExpandSuffix(ln)
-	tr := strings.TrimSpace(cleanLine)
+	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(cleanLine, ""))
 	if tr == "" {
 		return "", cleanLine, false
 	}
@@ -6269,10 +7633,62 @@ func normalizeOrcaBlinkingLineKey(ln string) (key string, cleanLine string, ok b
 	return "", cleanLine, false
 }
 
+func parseOrcaBoxTableCells(s string) ([]string, bool) {
+	clean := orcaAnsiRe.ReplaceAllString(s, "")
+	if !strings.Contains(clean, "│") {
+		return nil, false
+	}
+	tr := strings.TrimSpace(clean)
+	if tr == "" || strings.Trim(tr, "-─━═_+┼┬┴├┤╠╣┌┐└┘╭╮╰╯│| ") == "" {
+		return nil, false
+	}
+	if strings.HasPrefix(tr, "│") && strings.HasSuffix(tr, "│") && len(tr) >= len("││") {
+		tr = strings.TrimSuffix(strings.TrimPrefix(tr, "│"), "│")
+	}
+	parts := strings.Split(tr, "│")
+	if len(parts) < 2 {
+		return nil, false
+	}
+	cells := make([]string, len(parts))
+	nonEmpty := 0
+	for i, p := range parts {
+		c := strings.Join(strings.Fields(p), " ")
+		cells[i] = c
+		if c != "" {
+			nonEmpty++
+		}
+	}
+	if nonEmpty == 0 {
+		return nil, false
+	}
+	return cells, true
+}
+
+func isOrcaTableSepLine(s string) bool {
+	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	if tr == "" || !strings.ContainsAny(tr, "┼╪╬+") {
+		return false
+	}
+	return strings.Trim(tr, "-─━═_+┼╪╬┬┴├┤╠╣│| ") == ""
+}
+
+func commonPrefixRuneCount(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	n := min(len(ra), len(rb))
+	i := 0
+	for i < n && ra[i] == rb[i] {
+		i++
+	}
+	return i
+}
+
 func normalizeOrcaAnchorLine(s string) string {
 	key, clean, ok := normalizeOrcaBlinkingLineKey(s)
 	if ok {
 		return "● " + key
+	}
+	if cells, isTbl := parseOrcaBoxTableCells(clean); isTbl {
+		return strings.Join(cells, " │ ")
 	}
 	return strings.TrimSpace(clean)
 }
@@ -6348,7 +7764,7 @@ func stripOrcaInputBoxFooter(lines []string, cut int, sawBottomRule bool) int {
 	limit := max(0, cut-40)
 	topRuleIdx := -1
 	for j := cut - 1; j >= limit; j-- {
-		tr := strings.TrimSpace(lines[j])
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[j], ""))
 		if isOrcaFullWidthRuleLine(tr) {
 			topRuleIdx = j
 			break
@@ -6359,7 +7775,7 @@ func stripOrcaInputBoxFooter(lines []string, cut int, sawBottomRule bool) int {
 	}
 	firstInner := -1
 	for k := topRuleIdx + 1; k < cut; k++ {
-		tr := strings.TrimSpace(lines[k])
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[k], ""))
 		if tr == "" {
 			continue
 		}
@@ -6390,14 +7806,17 @@ func stripOrcaInputBoxFooter(lines []string, cut int, sawBottomRule bool) int {
 }
 
 func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []string) {
+	plainOf := func(s string) string {
+		return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	}
 	end := len(lines)
-	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+	for end > 0 && plainOf(lines[end-1]) == "" {
 		end--
 	}
 	cut := end
 	sawBottomRule := false
 	for cut > 0 {
-		tr := strings.TrimSpace(lines[cut-1])
+		tr := plainOf(lines[cut-1])
 		if tr == "" {
 			cut--
 			continue
@@ -6420,43 +7839,68 @@ func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []st
 			}
 			sawBottomRule = false
 		}
-		nextCut := stripOrcaLiveChecklistFooter(lines, cut)
+		nextCut := stripOrcaLiveSubagentFooter(lines, cut)
+		if nextCut < cut {
+			cut = nextCut
+			continue
+		}
+		nextCut = stripOrcaLiveChecklistFooter(lines, cut)
 		if nextCut < cut {
 			cut = nextCut
 			continue
 		}
 		break
 	}
-	for cut > 0 && strings.TrimSpace(lines[cut-1]) == "" {
+	for cut > 0 && plainOf(lines[cut-1]) == "" {
 		cut--
 	}
 	return lines[:cut], lines[cut:end]
 }
 
 func isMeaningfulAnchorLine(s string) bool {
-	tr := strings.TrimSpace(s)
+	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
 	if len([]rune(tr)) < 4 {
 		return false
 	}
 	if isOrcaFooterOrChrome(tr) {
 		return false
 	}
-	trimmedRule := strings.Trim(tr, "-─━═_+┼┬┴ ")
-	return trimmedRule != ""
+	trimmedRule := strings.Trim(tr, "-─━═_+┼╪╬┬┴├┤╠╣┌┐└┘╭╮╰╯│| ")
+	return len([]rune(trimmedRule)) >= 3
+}
+
+// stripOrcaSpinnerPrefix removes leading ANSI sequences, whitespace, and Braille/TUI spinner glyphs
+// (e.g. "⢿  Working...", "⠋ Thinking...") so transient streaming rows match cleanly regardless of frame.
+func stripOrcaSpinnerPrefix(s string) string {
+	clean := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	return strings.TrimSpace(strings.TrimLeftFunc(clean, func(r rune) bool {
+		return r == ' ' || r == '\t' || (r >= 0x2800 && r <= 0x28FF) ||
+			r == '◐' || r == '◓' || r == '◑' || r == '◒' || r == '◴' || r == '◷' || r == '◶' || r == '◵' ||
+			r == '✳' || r == '✻' || r == '✽' || r == '✶' || r == '✢'
+	}))
 }
 
 // isOrcaTransientStreamingLine detects ephemeral CLI streaming status rows ("Generating...",
-// truncated ConPTY redraw remnants like "ating..", "Thinking...") that must not poison overlap
-// alignment or persist as permanent duplicate noise in scrollback history.
+// "⢿  Working...", "└ Tip: ...", truncated ConPTY redraw remnants like "ating..", "Thinking...")
+// that must not poison overlap alignment or persist as permanent duplicate noise in scrollback history.
 func isOrcaTransientStreamingLine(tr string) bool {
-	low := strings.ToLower(strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tr, "")))
+	low := strings.ToLower(stripOrcaSpinnerPrefix(tr))
 	if low == "" {
 		return false
 	}
 	switch low {
 	case "generating...", "generating…", "thinking...", "thinking…", "working...", "working…",
-		"loading...", "loading…", "ating...", "ating..", "erating...", "erating..", "nerating...", "nerating..":
+		"loading...", "loading…", "running...", "running…", "streaming...", "streaming…",
+		"ating...", "ating..", "erating...", "erating..", "nerating...", "nerating..":
 		return true
+	}
+	if len([]rune(low)) <= 120 {
+		if strings.HasPrefix(low, "└ tip:") ||
+			strings.HasPrefix(low, "working ·") ||
+			strings.HasPrefix(low, "thinking ·") ||
+			strings.HasPrefix(low, "generating ·") {
+			return true
+		}
 	}
 	return false
 }
@@ -6506,7 +7950,7 @@ func spliceOrcaMainSafe(prevPrefix, newSuffix []string) []string {
 	insertAt := 0
 	for idx, ln := range newSuffix {
 		plain := orcaAnsiRe.ReplaceAllString(ln, "")
-		if m := orcaFenceLineRe.FindStringSubmatch(plain); len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n && strings.TrimSpace(m[2]) == "" {
+		if m := orcaFenceCloseRe.FindStringSubmatch(plain); len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n {
 			closeBeforeBoundary = true
 			break
 		}
@@ -6535,7 +7979,7 @@ func spliceOrcaMainSafe(prevPrefix, newSuffix []string) []string {
 }
 
 // orcaScreensShareOverlap checks whether two consecutive `--screen` frames still overlap in their
-// main body (meaning normal streaming/spinner updates without a >1-viewport scroll jump).
+// main body (meaning normal streaming/spinner updates or in-place table re-wrapping without a >1-viewport scroll jump).
 func orcaScreensShareOverlap(prevScreen, curScreen string) bool {
 	if strings.TrimSpace(prevScreen) == "" || strings.TrimSpace(curScreen) == "" {
 		return true
@@ -6546,13 +7990,20 @@ func orcaScreensShareOverlap(prevScreen, curScreen string) bool {
 		return true
 	}
 	prevSet := make(map[string]bool, len(prevMain))
+	prevTableCol0 := make(map[string]bool)
 	for _, ln := range prevMain {
 		if norm := normalizeOrcaAnchorLine(ln); len([]rune(norm)) >= 8 {
 			prevSet[norm] = true
 		}
+		if cells, ok := parseOrcaBoxTableCells(ln); ok && len([]rune(cells[0])) >= 4 {
+			prevTableCol0[cells[0]] = true
+		}
 	}
 	for _, ln := range curMain {
 		if norm := normalizeOrcaAnchorLine(ln); len([]rune(norm)) >= 8 && prevSet[norm] {
+			return true
+		}
+		if cells, ok := parseOrcaBoxTableCells(ln); ok && len([]rune(cells[0])) >= 4 && prevTableCol0[cells[0]] {
 			return true
 		}
 	}
@@ -6587,6 +8038,17 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 	newMain = stripOrcaTransientStreamingLines(newMain)
 	if len(prevMain) == 0 {
 		return newScreen
+	}
+	// If newMain itself starts with the CLI boot banner, nothing has scrolled off the top of the session:
+	// replace any partial startup-redraw prevMain directly instead of stacking duplicate boot logos!
+	if linesStartWithCLIBanner(newMain) && !orcaLinesHaveSubstantialBodyBeforeBanner(prevMain, newMain) {
+		mergedMain := collapseOrcaSubagentFooterDuplicates(collapseOrcaStartupBannerDuplicates(collapseOrcaBlinkingToolLineDuplicates(collapseOrcaLiveChecklistDuplicates(newMain))))
+		combined := make([]string, 0, len(mergedMain)+len(newFooter)+1)
+		combined = append(combined, mergedMain...)
+		if len(newFooter) > 0 {
+			combined = append(combined, newFooter...)
+		}
+		return formatOrcaScreen(combined)
 	}
 	if len(newMain) == 0 {
 		footer := newFooter
@@ -6655,8 +8117,72 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 				if prefixEnd < 0 {
 					prefixEnd = 0
 				}
-				// Refuse to chop off >12 lines of already-accumulated newer output when newMain is scrolled up.
-				if prefixEnd+len(newMain)+12 < len(prevMain) {
+				// Refuse to chop off >12 lines of already-accumulated newer output when newMain is scrolled up,
+				// EXCEPT when newMain ends with genuinely fresh live lines (e.g. after a TUI collapses old tool calls into `… N more actions …`).
+				if prefixEnd+len(newMain)+12 < len(prevMain) && !orcaNewMainHasFreshTail(prevMain, newMain) {
+					mergedMain = prevMain
+					matched = true
+					break
+				}
+				mergedMain = spliceOrcaMainSafe(prevMain[:prefixEnd], newMain)
+				matched = true
+				break
+			}
+		}
+	}
+	// Pass 1.5: Table-row anchor alignment when a live CLI table widens its column widths or re-wraps cells
+	// mid-stream (so exact line comparison in Pass 1 misses because later columns wrapped onto adjacent lines).
+	if !matched {
+		maxTblScan := min(16, len(newMain))
+		for anchorNewIdx := 0; anchorNewIdx < maxTblScan && !matched; anchorNewIdx++ {
+			newCells, ok := parseOrcaBoxTableCells(newMain[anchorNewIdx])
+			if !ok || len([]rune(newCells[0])) < 4 {
+				continue
+			}
+			col0 := newCells[0]
+			for p := len(prevMain) - 1; p >= minP; p-- {
+				prevCells, pOK := parseOrcaBoxTableCells(prevMain[p])
+				if !pOK || prevCells[0] != col0 {
+					continue
+				}
+				// Verify genuine table match via either a second matching col0 row below, a strong col1 prefix
+				// match (>=4 runes), or a distinctive long col0 (>=8 runes) near the tail of prevMain.
+				verified := false
+				if len(newCells) >= 2 && len(prevCells) >= 2 && newCells[1] != "" && prevCells[1] != "" {
+					if commonPrefixRuneCount(newCells[1], prevCells[1]) >= 4 {
+						verified = true
+					}
+				}
+				if !verified {
+					prevLaterCol0 := map[string]bool{}
+					for q := p + 1; q < len(prevMain); q++ {
+						if pc, ok2 := parseOrcaBoxTableCells(prevMain[q]); ok2 && len([]rune(pc[0])) >= 4 {
+							prevLaterCol0[pc[0]] = true
+						}
+					}
+					for k := anchorNewIdx + 1; k < len(newMain); k++ {
+						if nc, ok2 := parseOrcaBoxTableCells(newMain[k]); ok2 && nc[0] != col0 && prevLaterCol0[nc[0]] {
+							verified = true
+							break
+						}
+					}
+				}
+				if !verified && len([]rune(col0)) >= 8 && len(prevMain)-p <= 60 {
+					verified = true
+				}
+				if !verified {
+					continue
+				}
+				prefixEnd := p - anchorNewIdx
+				if prefixEnd < 0 {
+					prefixEnd = 0
+				}
+				// If newMain starts with a table header separator (`───┼───`) right above the matched row and
+				// prevMain had a blank line right above `p`, preserve the header row above `p-1` cleanly!
+				if anchorNewIdx == 1 && isOrcaTableSepLine(newMain[0]) && p >= 1 && strings.TrimSpace(prevMain[p-1]) == "" {
+					prefixEnd = p - 1
+				}
+				if prefixEnd+len(newMain)+12 < len(prevMain) && !orcaNewMainHasFreshTail(prevMain, newMain) {
 					mergedMain = prevMain
 					matched = true
 					break
@@ -6668,20 +8194,35 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 		}
 	}
 	// Pass 2: if no top line matched, match the first user prompt line (`> ...`) within the bounded tail window
-	// (requiring either >=10 runes or a matching neighbor line so short repeated prompts like `> 继续` never truncate earlier turns).
+	// (precompute ANSI-stripped lines once to avoid O(N*M) regex churn!).
 	if !matched {
-		for i := 0; i < len(newMain) && i < 20; i++ {
-			tr := strings.TrimSpace(newMain[i])
-			if !strings.HasPrefix(tr, "> ") || len([]rune(tr)) < 4 {
+		plainLine := func(s string) string {
+			if strings.IndexByte(s, 0x1b) < 0 {
+				return strings.TrimSpace(s)
+			}
+			return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+		}
+		prevPlain := make([]string, len(prevMain)-minP)
+		for p := minP; p < len(prevMain); p++ {
+			prevPlain[p-minP] = plainLine(prevMain[p])
+		}
+		maxI := min(len(newMain), 20)
+		newPlain := make([]string, maxI+1)
+		for i := 0; i < min(len(newMain), maxI+1); i++ {
+			newPlain[i] = plainLine(newMain[i])
+		}
+		for i := 0; i < maxI; i++ {
+			tr := newPlain[i]
+			if (!strings.HasPrefix(tr, "> ") && !strings.HasPrefix(tr, "❯ ")) || len([]rune(tr)) < 4 {
 				continue
 			}
 			for p := len(prevMain) - 1; p >= minP; p-- {
-				if strings.TrimSpace(prevMain[p]) != tr {
+				if prevPlain[p-minP] != tr {
 					continue
 				}
 				neighborOK := len([]rune(tr)) >= 10 || p == len(prevMain)-1 || i == len(newMain)-1
 				if !neighborOK && p+1 < len(prevMain) && i+1 < len(newMain) {
-					neighborOK = strings.TrimSpace(prevMain[p+1]) == strings.TrimSpace(newMain[i+1])
+					neighborOK = prevPlain[p+1-minP] == newPlain[i+1]
 				}
 				if !neighborOK {
 					continue
@@ -6690,7 +8231,7 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 				if prefixEnd < 0 {
 					prefixEnd = 0
 				}
-				if prefixEnd+len(newMain)+12 < len(prevMain) {
+				if prefixEnd+len(newMain)+12 < len(prevMain) && !orcaNewMainHasFreshTail(prevMain, newMain) {
 					mergedMain = prevMain
 					matched = true
 					break
@@ -6715,7 +8256,7 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 	if !matched {
 		// Pass 3: mode-vote alignment on delta = prevIdx - newIdx across meaningful normalized lines in the tail window,
 		// enforcing anti-truncation so a single repeated line can never chop or duplicate earlier history.
-		tailStart := max(0, len(prevMain)-len(newMain)-32)
+		tailStart := max(0, len(prevMain)-len(newMain)-220)
 		tailPos := make(map[string][]int, len(prevMain)-tailStart)
 		for idx := tailStart; idx < len(prevMain); idx++ {
 			if !isMeaningfulAnchorLine(prevMain[idx]) {
@@ -6752,18 +8293,60 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 		}
 		if bestVotes >= 3 {
 			cut := max(0, bestDelta)
-			if cut+len(newMain)+12 < len(prevMain) {
+			if cut+len(newMain)+12 < len(prevMain) && !orcaNewMainHasFreshTail(prevMain, newMain) {
 				mergedMain = prevMain
 			} else {
 				mergedMain = spliceOrcaMainSafe(prevMain[:cut], newMain)
 			}
 		} else if len(prevMain) >= 12 {
-			mergedMain = spliceOrcaMainSafe(append(append([]string(nil), prevMain...), ""), newMain)
+			// Before blind append, trim any normalized suffix-of-prevMain / prefix-of-newMain overlap (precomputing plain slices once -> O(maxOv) regex!).
+			plainTrim := func(s string) string {
+				if strings.IndexByte(s, 0x1b) < 0 {
+					return strings.TrimSpace(s)
+				}
+				return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+			}
+			maxOv := min(len(prevMain), len(newMain))
+			if maxOv > 120 {
+				maxOv = 120
+			}
+			prevTailPlain := make([]string, maxOv)
+			newHeadPlain := make([]string, maxOv)
+			baseOff := len(prevMain) - maxOv
+			for k := 0; k < maxOv; k++ {
+				prevTailPlain[k] = plainTrim(prevMain[baseOff+k])
+				newHeadPlain[k] = plainTrim(newMain[k])
+			}
+			ovFound := 0
+			for ov := maxOv; ov >= 2; ov-- {
+				eq := true
+				nonBlank := 0
+				pOff := maxOv - ov
+				for k := 0; k < ov; k++ {
+					a := prevTailPlain[pOff+k]
+					if a != newHeadPlain[k] {
+						eq = false
+						break
+					}
+					if a != "" {
+						nonBlank++
+					}
+				}
+				if eq && nonBlank >= 2 {
+					ovFound = ov
+					break
+				}
+			}
+			if ovFound > 0 {
+				mergedMain = spliceOrcaMainSafe(prevMain[:len(prevMain)-ovFound], newMain)
+			} else {
+				mergedMain = spliceOrcaMainSafe(append(append([]string(nil), prevMain...), ""), newMain)
+			}
 		} else {
 			mergedMain = newMain
 		}
 	}
-	mergedMain = collapseOrcaBlinkingToolLineDuplicates(collapseOrcaLiveChecklistDuplicates(mergedMain))
+	mergedMain = collapseOrcaSubagentFooterDuplicates(collapseOrcaStartupBannerDuplicates(collapseOrcaBlinkingToolLineDuplicates(collapseOrcaLiveChecklistDuplicates(mergedMain))))
 	combined := make([]string, 0, len(mergedMain)+len(newFooter)+1)
 	combined = append(combined, mergedMain...)
 	if len(newFooter) > 0 {
@@ -6773,9 +8356,9 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 }
 
 var (
-	orcaAnsiRe         = regexp.MustCompile(`\x1b\[[0-9;:?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()#][0-9A-Za-z]`)
+	orcaAnsiRe         = regexp.MustCompile(`\x1b\[[0-9;:?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^][^\x1b]*(?:\x1b\\|\x9c)|\x1b[()#][0-9A-Za-z]`)
 	orcaPastedGlueRe   = regexp.MustCompile(`\[Pasted text #\d+\s+\+\d+\s+lines?\]\s*$`)
-	orcaShellPromptRe  = regexp.MustCompile(`^(?:❯|PS\s+[A-Za-z]:\\[^>]*>|[A-Za-z]:\\[^>]*>|[$%#]\s+)`)
+	orcaShellPromptRe  = regexp.MustCompile(`^(?:❯|PS\s+[A-Za-z]:\\[^>]*>|[A-Za-z]:\\[^>]*>|[$%]\s+)`)
 	orcaBannerGlyphsRe = regexp.MustCompile(`[▄▀█]{3,}`)
 )
 
@@ -7037,20 +8620,194 @@ func cleanOrcaStartupPreambleLines(lines []string) []string {
 		}
 		cleaned = append(cleaned, ln)
 	}
-	return cleaned
+	return collapseOrcaStartupBannerDuplicates(cleaned)
+}
+
+func isOrcaCLIBannerHeaderLine(ln string) bool {
+	low := strings.ToLower(stripOrcaSpinnerPrefix(ln))
+	if low == "" || len([]rune(low)) > 120 {
+		return false
+	}
+	for _, sig := range []string{
+		"antigravity cli ", "claude code", "openai codex", "codex cli", "cursor agent", "welcome to claude",
+	} {
+		if strings.Contains(low, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func linesStartWithCLIBanner(lines []string) bool {
+	seen := 0
+	for _, ln := range lines {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+		if tr == "" {
+			continue
+		}
+		if isOrcaCLIBannerHeaderLine(tr) || orcaBannerGlyphsRe.MatchString(tr) {
+			return true
+		}
+		seen++
+		if seen >= 8 {
+			break
+		}
+	}
+	return false
+}
+
+func isOrcaAssistantOutputLine(ln string) bool {
+	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+	if tr == "" || isOrcaCLIBannerHeaderLine(tr) || orcaBannerGlyphsRe.MatchString(tr) {
+		return false
+	}
+	if strings.HasPrefix(tr, "● ") || strings.HasPrefix(tr, "○ Thought") || strings.HasPrefix(tr, "▸ Thought") ||
+		strings.HasPrefix(tr, "▾ Thought") || strings.HasPrefix(tr, "✓ ") || strings.HasPrefix(tr, "✔ ") ||
+		strings.HasPrefix(tr, "```") || strings.Contains(tr, "Thought for ") {
+		return true
+	}
+	return false
+}
+
+func orcaLinesHaveSubstantialBodyBeforeBanner(prevMain, newMain []string) bool {
+	if len(prevMain) <= len(newMain)+16 {
+		return false
+	}
+	promptCnt := 0
+	assistCnt := 0
+	for _, ln := range prevMain {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+		if strings.HasPrefix(tr, "> ") && len([]rune(tr)) >= 4 && !isLikelyTerminalHandshakeLeak(tr) {
+			promptCnt++
+		}
+		if isOrcaAssistantOutputLine(tr) {
+			assistCnt++
+		}
+	}
+	return promptCnt >= 2 && assistCnt >= 2
+}
+
+// collapseOrcaStartupBannerDuplicates removes repeated startup logo/banner redraws and progressive
+// partial prompt echoes (e.g. `> ]750` -> `> ]7501;...` -> full `> 任务：《...》`) that occur before
+// the first real assistant output when ConPTY/TUI redraws the boot screen multiple times.
+func collapseOrcaStartupBannerDuplicates(lines []string) []string {
+	if len(lines) < 3 {
+		return lines
+	}
+	startupEnd := min(len(lines), 90)
+	for i := 0; i < startupEnd; i++ {
+		if isOrcaAssistantOutputLine(lines[i]) {
+			startupEnd = i
+			break
+		}
+	}
+	if startupEnd < 2 {
+		return lines
+	}
+
+	// Step 1: If the CLI boot banner header appears multiple times before any assistant output,
+	// drop all partial boot frames before the LAST complete boot banner.
+	lastBannerIdx := -1
+	bannerCount := 0
+	for i := 0; i < startupEnd; i++ {
+		if isOrcaCLIBannerHeaderLine(lines[i]) {
+			bannerCount++
+			lastBannerIdx = i
+		}
+	}
+	if bannerCount >= 2 && lastBannerIdx > 0 {
+		keepFrom := lastBannerIdx
+		for keepFrom > 0 && keepFrom > lastBannerIdx-3 {
+			prevTr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[keepFrom-1], ""))
+			if prevTr != "" && orcaBannerGlyphsRe.MatchString(prevTr) && !isOrcaCLIBannerHeaderLine(prevTr) {
+				keepFrom--
+			} else {
+				break
+			}
+		}
+		if keepFrom > 0 {
+			lines = lines[keepFrom:]
+			startupEnd -= keepFrom
+		}
+	}
+
+	// Step 2: Within the remaining pre-assistant startup zone, collapse repeated / progressively-grown
+	// user prompt blocks (`> ...`) keeping only the final most complete prompt block.
+	type promptSpan struct {
+		start int
+		end   int
+		body  string
+	}
+	var spans []promptSpan
+	for i := 0; i < startupEnd; i++ {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[i], ""))
+		if !strings.HasPrefix(tr, "> ") {
+			continue
+		}
+		j := i + 1
+		parts := []string{strings.TrimSpace(strings.TrimPrefix(tr, "> "))}
+		for j < startupEnd {
+			ntr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[j], ""))
+			if ntr == "" || strings.HasPrefix(ntr, "> ") || isOrcaFullWidthRuleLine(ntr) ||
+				isOrcaCLIBannerHeaderLine(ntr) || orcaBannerGlyphsRe.MatchString(ntr) || isOrcaFooterOrChrome(ntr) {
+				break
+			}
+			parts = append(parts, ntr)
+			j++
+		}
+		spans = append(spans, promptSpan{start: i, end: j, body: strings.TrimSpace(strings.Join(parts, " "))})
+		i = j - 1
+	}
+	if len(spans) >= 2 {
+		last := spans[len(spans)-1]
+		dropRange := make([]bool, len(lines))
+		droppedAny := false
+		for k := 0; k < len(spans)-1; k++ {
+			prevBody := spans[k].body
+			sameOrPrefix := prevBody == last.body ||
+				(len(prevBody) >= 3 && strings.HasPrefix(last.body, prevBody)) ||
+				isLikelyTerminalHandshakeLeak(prevBody)
+			if !sameOrPrefix {
+				pr := []rune(prevBody)
+				lr := []rune(last.body)
+				if len(pr) >= 12 && len(lr) >= 12 && string(pr[:12]) == string(lr[:12]) {
+					sameOrPrefix = true
+				}
+			}
+			if sameOrPrefix {
+				clearUntil := spans[k+1].start
+				for idx := spans[k].start; idx < clearUntil; idx++ {
+					dropRange[idx] = true
+				}
+				droppedAny = true
+			}
+		}
+		if droppedAny {
+			out := make([]string, 0, len(lines))
+			for idx, ln := range lines {
+				if dropRange[idx] {
+					continue
+				}
+				if strings.TrimSpace(ln) == "" && (len(out) == 0 || strings.TrimSpace(out[len(out)-1]) == "") {
+					continue
+				}
+				out = append(out, ln)
+			}
+			return out
+		}
+	}
+	return lines
 }
 
 // CleanOrcaStartupPreamble performs an O(1) startup-window check and removes PowerShell/oh-my-posh/PSReadLine
-// redraw noise from stored or streamed Orca terminal screens.
+// redraw noise and duplicated startup boot banners from stored or streamed Orca terminal screens.
 func CleanOrcaStartupPreamble(screen string) string {
 	if screen == "" {
 		return ""
 	}
-	// Ultra-fast prefix guard (~3.5KB) so already-clean screens allocate nothing!
-	// Avoid matching bare "❯" or bare braille spinners (which occur in almost every active terminal).
 	head := screen
-	if len(head) > 3500 {
-		head = head[:3500]
+	if len(head) > 4096 {
+		head = head[:4096]
 	}
 	hasStartupNoise := strings.Contains(head, "oh-my-posh") ||
 		strings.Contains(head, "You are currently not signed in.") ||
@@ -7059,14 +8816,23 @@ func CleanOrcaStartupPreamble(screen string) string {
 		strings.Contains(head, "Windows PowerShell") ||
 		strings.Contains(head, "PowerShell 7.") ||
 		(strings.Contains(head, "❯") && (strings.Contains(head, "agy") || strings.Contains(head, "claude") || strings.Contains(head, "codex") || strings.Contains(head, "opencode") || strings.Contains(head, "cursor") || strings.Contains(head, "--dangerously")))
+	hasDupBanner := strings.Count(head, "Antigravity CLI ") >= 2 ||
+		strings.Count(head, "Claude Code") >= 2 ||
+		strings.Count(head, "OpenAI Codex") >= 2 ||
+		strings.Contains(head, "]750") ||
+		strings.Count(head, "\n> ") >= 2
 	hasDupChecklist := strings.Count(screen, "steps ·") >= 2 || (strings.Count(screen, "⎿") >= 2 && strings.Contains(screen, "剩余 │"))
 	hasDupBlinking := strings.Count(screen, "(ctrl+o to expand)") >= 2 || strings.Count(screen, "Scheduling 1 timer") >= 2
-	if !hasStartupNoise && !hasDupChecklist && !hasDupBlinking {
+	hasDupSubagent := strings.Count(screen, "Agent(") >= 2
+	if !hasStartupNoise && !hasDupBanner && !hasDupChecklist && !hasDupBlinking && !hasDupSubagent {
 		return screen
 	}
 	lines := strings.Split(screen, "\n")
 	if hasStartupNoise {
 		lines = cleanOrcaStartupPreambleLines(lines)
+	}
+	if hasDupBanner {
+		lines = collapseOrcaStartupBannerDuplicates(lines)
 	}
 	if hasDupChecklist {
 		lines = collapseOrcaLiveChecklistDuplicates(lines)
@@ -7074,29 +8840,161 @@ func CleanOrcaStartupPreamble(screen string) string {
 	if hasDupBlinking {
 		lines = collapseOrcaBlinkingToolLineDuplicates(lines)
 	}
+	if hasDupSubagent {
+		mainPart, footerPart := splitOrcaScreenFooter(lines)
+		mainPart = collapseOrcaSubagentFooterDuplicates(mainPart)
+		footerPart = keepLatestOrcaFooterSubagentBlock(footerPart)
+		lines = append(append([]string(nil), mainPart...), footerPart...)
+	}
 	return strings.Join(lines, "\n")
 }
 
-func cleanOrcaHistoryStreamLines(rawLines []string) []string {
-	cleaned := make([]string, 0, len(rawLines))
-	var prevTrim string
-	for _, ln := range rawLines {
-		s := orcaAnsiRe.ReplaceAllString(ln, "")
-		// Resolve embedded carriage returns (`\r` spinner/progress overwrites): keep text after the last non-trailing `\r`.
-		s = strings.TrimRight(s, "\r")
-		if cr := strings.LastIndexByte(s, '\r'); cr >= 0 {
-			s = s[cr+1:]
+func mergeOrcaStreamRedrawFrame(acc, frame []string) []string {
+	if len(frame) == 0 {
+		return acc
+	}
+	if len(acc) == 0 {
+		return append([]string(nil), frame...)
+	}
+	// 1. If `acc` was clipped mid-frame at oldestCursor (short clipped prefix only!) and `frame` is a newer fuller
+	//    redraw that contains `acc`'s leading meaningful lines deeper inside `frame`, replace `acc` cleanly without ever wiping long scrollback!
+	if len(acc) <= 60 {
+		for ai := 0; ai < len(acc) && ai < 6; ai++ {
+		if !isMeaningfulAnchorLine(acc[ai]) {
+			continue
 		}
+		aNorm := normalizeOrcaAnchorLine(acc[ai])
+		if len([]rune(aNorm)) < 6 {
+			continue
+		}
+		for fi := 1; fi < len(frame); fi++ {
+			if normalizeOrcaAnchorLine(frame[fi]) != aNorm {
+				continue
+			}
+			// Require a second matching non-empty neighbor line or a long distinctive anchor (>=14 runes)
+			secondOK := len([]rune(aNorm)) >= 14
+			if !secondOK {
+				for d := 1; d <= 3 && ai+d < len(acc) && fi+d < len(frame); d++ {
+					na := normalizeOrcaAnchorLine(acc[ai+d])
+					nf := normalizeOrcaAnchorLine(frame[fi+d])
+					if na != "" && na == nf {
+						secondOK = true
+						break
+					}
+				}
+			}
+			if secondOK && fi > ai {
+				return append([]string(nil), frame...)
+			}
+			break
+		}
+		break
+	}
+	}
+	// 2. If `frame` starts with (or near its top matches) a line already in `acc` (including short 4-rune headings
+	//    like `核心结论` when followed by a matching next non-empty line, or table col0 rows), splice in place!
+	minP := max(0, len(acc)-len(frame)-160)
+	maxScan := min(14, len(frame))
+	for fi := 0; fi < maxScan; fi++ {
+		fNorm := normalizeOrcaAnchorLine(frame[fi])
+		if fNorm == "" || isOrcaTableSepLine(frame[fi]) {
+			continue
+		}
+		fRunes := len([]rune(fNorm))
+		if fRunes < 4 {
+			continue
+		}
+		for p := len(acc) - 1; p >= minP; p-- {
+			if normalizeOrcaAnchorLine(acc[p]) != fNorm {
+				continue
+			}
+			// Verify match: either >=12 runes + 1 neighbor or >=2 non-empty neighbors (so short headings like `核心结论` match cleanly!)
+			matches := 1
+			matchedRunes := fRunes
+			mismatches := 0
+			for d := 1; d <= 5 && fi+d < len(frame) && p+d < len(acc); d++ {
+				na := normalizeOrcaAnchorLine(acc[p+d])
+				nf := normalizeOrcaAnchorLine(frame[fi+d])
+				if na == "" && nf == "" {
+					continue
+				}
+				if na == nf {
+					matches++
+					matchedRunes += len([]rune(nf))
+					if matches >= 2 && matchedRunes >= 12 {
+						break
+					}
+				} else {
+					mismatches++
+					break
+				}
+			}
+			if (matches >= 2 && matchedRunes >= 12) || (mismatches == 0 && fRunes >= 16) {
+				cut := max(0, p-fi)
+				return spliceOrcaMainSafe(acc[:cut], frame)
+			}
+		}
+	}
+	// 3. Table-row col0 match when a streaming table re-wrapped column widths between consecutive redraw frames
+	for fi := 0; fi < maxScan; fi++ {
+		fCells, ok := parseOrcaBoxTableCells(frame[fi])
+		if !ok || len([]rune(fCells[0])) < 4 {
+			continue
+		}
+		for p := len(acc) - 1; p >= minP; p-- {
+			aCells, aOK := parseOrcaBoxTableCells(acc[p])
+			if !aOK || aCells[0] != fCells[0] {
+				continue
+			}
+			if (len(fCells) >= 2 && len(aCells) >= 2 && commonPrefixRuneCount(fCells[1], aCells[1]) >= 4) || len([]rune(fCells[0])) >= 8 {
+				cut := max(0, p-fi)
+				if fi == 1 && isOrcaTableSepLine(frame[0]) && p >= 1 && strings.TrimSpace(acc[p-1]) == "" {
+					cut = p - 1
+				}
+				return spliceOrcaMainSafe(acc[:cut], frame)
+			}
+		}
+	}
+	// 4. Disjoint sequential chunk (e.g. startup banner followed by Turn 1 prompt): preserve both!
+	out := make([]string, 0, len(acc)+len(frame)+1)
+	out = append(out, acc...)
+	if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+		out = append(out, "")
+	}
+	out = append(out, frame...)
+	return out
+}
+
+func cleanOrcaHistoryStreamLines(rawLines []string) []string {
+	// Split raw PTY `--cursor` stream on footer/chrome boundaries into discrete TUI redraw frames
+	// so repeated full-screen redraws during streaming (especially wide/re-wrapping tables!) collapse
+	// into one clean timeline instead of stacking every partial streaming redraw on top of each other.
+	var frames [][]string
+	var curFrame []string
+	var prevTrim string
+	flushFrame := func() {
+		if len(curFrame) > 0 {
+			frames = append(frames, curFrame)
+			curFrame = nil
+		}
+		prevTrim = ""
+	}
+	for _, ln := range rawLines {
+		// Collapse CR + CSI erase sequences BEFORE stripping ANSI so `\r\x1b[2K` / `\r\x1b[K` erased spinners never resurrect!
+		s := orcaAnsiRe.ReplaceAllString(collapseTerminalCarriageReturns(ln), "")
 		clean := strings.TrimRight(s, " \t")
 		tr := strings.TrimSpace(clean)
 		if tr == "" {
-			if len(cleaned) > 0 && cleaned[len(cleaned)-1] != "" {
-				cleaned = append(cleaned, "")
+			if len(curFrame) > 0 && curFrame[len(curFrame)-1] != "" {
+				curFrame = append(curFrame, "")
 			}
 			prevTrim = ""
 			continue
 		}
-		if isOrcaFooterOrChrome(tr) || isOrcaTransientPickerLine(tr) || isOrcaStandaloneSpinnerLine(tr) {
+		if isOrcaFooterOrChrome(tr) || isOrcaTransientPickerLine(tr) || isOrcaStandaloneSpinnerLine(tr) || isOrcaTransientStreamingLine(tr) {
+			if isOrcaFooterOrChrome(tr) && len(curFrame) > 0 {
+				flushFrame()
+			}
 			continue
 		}
 		if isOrcaShellAgentLaunchLine(tr) {
@@ -7107,39 +9005,53 @@ func cleanOrcaHistoryStreamLines(rawLines []string) []string {
 			continue
 		}
 		// Collapse progressive streaming prefix redraws (e.g., partial line immediately overwritten by its longer continuation).
-		if prevTrim != "" && len([]rune(prevTrim)) >= 10 && strings.HasPrefix(tr, prevTrim) && len(cleaned) > 0 {
-			cleaned[len(cleaned)-1] = clean
+		if prevTrim != "" && len([]rune(prevTrim)) >= 10 && strings.HasPrefix(tr, prevTrim) && len(curFrame) > 0 {
+			curFrame[len(curFrame)-1] = clean
 			prevTrim = tr
 			continue
 		}
 		prevTrim = tr
-		cleaned = append(cleaned, clean)
+		curFrame = append(curFrame, clean)
 	}
-	// Deduplicate TUI screen-redraw loops: require >= 2 NON-EMPTY matching consecutive lines
-	// so legitimate repeated single lines followed by blank lines are never stripped!
+	flushFrame()
+
+	var cleaned []string
+	if len(frames) >= 2 {
+		cleaned = frames[0]
+		for _, f := range frames[1:] {
+			cleaned = mergeOrcaStreamRedrawFrame(cleaned, f)
+		}
+	} else if len(frames) == 1 {
+		cleaned = frames[0]
+	}
+
+	// Deduplicate any remaining TUI screen-redraw loops without footer separators: require >= 2 NON-EMPTY
+	// matching consecutive lines (with combined >= 14 runes so short headings like `核心结论` + body dedup cleanly!).
 	out := make([]string, 0, len(cleaned))
 	recentIdx := make(map[string]int, 256)
 	i := 0
 	for i < len(cleaned) {
 		ln := cleaned[i]
-		tr := strings.TrimSpace(ln)
-		if tr != "" && len([]rune(tr)) >= 8 {
+		tr := normalizeOrcaAnchorLine(ln)
+		if tr != "" && len([]rune(tr)) >= 4 {
 			if prevPos, ok := recentIdx[tr]; ok && len(out)-prevPos <= 140 {
 				matchLen := 1
 				nonEmptyMatches := 1
+				matchedRunes := len([]rune(tr))
 				for prevPos+matchLen < len(out) && i+matchLen < len(cleaned) {
-					a := strings.TrimSpace(out[prevPos+matchLen])
-					b := strings.TrimSpace(cleaned[i+matchLen])
+					a := normalizeOrcaAnchorLine(out[prevPos+matchLen])
+					b := normalizeOrcaAnchorLine(cleaned[i+matchLen])
 					if a == b {
 						if a != "" {
 							nonEmptyMatches++
+							matchedRunes += len([]rune(a))
 						}
 						matchLen++
 					} else {
 						break
 					}
 				}
-				if nonEmptyMatches >= 2 {
+				if nonEmptyMatches >= 2 && matchedRunes >= 14 {
 					i += matchLen
 					continue
 				}
@@ -7151,7 +9063,7 @@ func cleanOrcaHistoryStreamLines(rawLines []string) []string {
 		out = append(out, ln)
 		i++
 	}
-	return cleanOrcaStartupPreambleLines(collapseOrcaBlinkingToolLineDuplicates(collapseOrcaLiveChecklistDuplicates(out)))
+	return cleanOrcaStartupPreambleLines(collapseOrcaSubagentFooterDuplicates(collapseOrcaStartupBannerDuplicates(collapseOrcaBlinkingToolLineDuplicates(collapseOrcaLiveChecklistDuplicates(out)))))
 }
 
 func stitchOrcaHistoryAndScreen(historyRaw []string, curScreen string) string {
@@ -7320,11 +9232,34 @@ func alignNormalizedTranscriptAndLiveMain(prevMain, curMain []string) ([]string,
 		}
 	}
 	if checked == 0 {
+		// Short lines (<10 runes) may still carry genuinely new content (e.g. "OK", "Done", short errors)
+		for _, ln := range curMain {
+			if isOrcaTransientStreamingLine(ln) {
+				continue
+			}
+			normLn := normalizeTranscriptMatchText(ln)
+			if len([]rune(normLn)) >= 2 && !strings.Contains(normTail, normLn) {
+				return nil, false
+			}
+		}
 		return prevMain, true
 	}
-	// User scrolled UP in Orca (matches earlier part of prevMain, not tail): preserve prevMain intact!
+	// User scrolled UP in Orca (matches earlier part of prevMain, not tail):
+	// Only treat as scrolled-up if no substantial unmatched live lines follow lastFullMatchIdx!
 	if matchedFull >= 2 && matchedTail == 0 {
-		return prevMain, true
+		trailingNew := 0
+		for _, ln := range curMain[lastFullMatchIdx+1:] {
+			if isOrcaTransientStreamingLine(ln) {
+				continue
+			}
+			if len([]rune(normalizeTranscriptMatchText(ln))) >= 4 {
+				trailingNew++
+			}
+		}
+		if trailingNew <= 2 {
+			return prevMain, true
+		}
+		return nil, false
 	}
 	if matchedTail == 0 {
 		return nil, false
@@ -7333,6 +9268,22 @@ func alignNormalizedTranscriptAndLiveMain(prevMain, curMain []string) ([]string,
 	cutIdx := lastFullMatchIdx
 	if lastTailMatchIdx > cutIdx {
 		cutIdx = lastTailMatchIdx
+	}
+	// Guard against a single incidental match near the bottom dropping substantial brand-new lines above cutIdx
+	if matchedTail < 2 && cutIdx > 0 {
+		unmatchedBefore := 0
+		for _, ln := range curMain[:cutIdx] {
+			if isOrcaTransientStreamingLine(ln) {
+				continue
+			}
+			norm := normalizeTranscriptMatchText(ln)
+			if len([]rune(norm)) >= 4 && !strings.Contains(normFull, norm) {
+				unmatchedBefore++
+			}
+		}
+		if unmatchedBefore >= 3 {
+			return nil, false
+		}
 	}
 	tailSlice := curMain[cutIdx+1:]
 	hasNewContent := false
@@ -7352,10 +9303,50 @@ func alignNormalizedTranscriptAndLiveMain(prevMain, curMain []string) ([]string,
 	return spliceOrcaMainSafe(prevMain, tailSlice), true
 }
 
+// orcaNewMainHasFreshTail reports whether newMain ends with genuinely brand-new meaningful lines
+// that do NOT appear anywhere in prevMain's recent tail (e.g. when a TUI collapses earlier expanded
+// tool calls into `… N more actions …` and continues streaming new steps below).
+func orcaNewMainHasFreshTail(prevMain, newMain []string) bool {
+	if len(newMain) == 0 {
+		return false
+	}
+	prevSet := make(map[string]bool, min(len(prevMain), 400))
+	startPrev := max(0, len(prevMain)-400)
+	for i := startPrev; i < len(prevMain); i++ {
+		if norm := normalizeOrcaAnchorLine(prevMain[i]); len([]rune(norm)) >= 8 {
+			prevSet[norm] = true
+		}
+	}
+	checked := 0
+	unseen := 0
+	for i := len(newMain) - 1; i >= 0 && checked < 4; i-- {
+		if !isMeaningfulAnchorLine(newMain[i]) {
+			continue
+		}
+		norm := normalizeOrcaAnchorLine(newMain[i])
+		if len([]rune(norm)) < 8 {
+			continue
+		}
+		checked++
+		if !prevSet[norm] {
+			unseen++
+		}
+	}
+	return checked > 0 && unseen > 0
+}
+
 // isScrolledUpOrcaViewport detects when a newly read `--screen` frame is merely an earlier slice of
 // prevMain (because the user scrolled up in Orca Desktop) with substantial newer history still below it.
+// Crucially, it inspects ALL meaningful anchors across newMain (including its tail): if newMain ends
+// with brand-new lines not present in prevMain, it is live new output — NEVER a scrolled-up viewport!
 func isScrolledUpOrcaViewport(prevMain, newMain []string) bool {
 	if len(prevMain) <= len(newMain)+6 || len(newMain) == 0 {
+		return false
+	}
+	// If prevMain's tail merely contains a leaked live steps checklist that was stripped in newMain,
+	// trim that transient checklist before comparing so a live frame is never mistaken for scrolled-up!
+	effectivePrevEnd := stripOrcaLiveChecklistFooter(prevMain, len(prevMain))
+	if effectivePrevEnd <= len(newMain)+6 {
 		return false
 	}
 	var anchors []string
@@ -7366,35 +9357,37 @@ func isScrolledUpOrcaViewport(prevMain, newMain []string) bool {
 		norm := normalizeOrcaAnchorLine(ln)
 		if len([]rune(norm)) >= 10 {
 			anchors = append(anchors, norm)
-			if len(anchors) >= 6 {
-				break
-			}
 		}
 	}
 	if len(anchors) < 2 {
 		return false
 	}
-	prevNorm := make([]string, len(prevMain))
-	for i, ln := range prevMain {
-		prevNorm[i] = normalizeOrcaAnchorLine(ln)
+	prevNorm := make([]string, effectivePrevEnd)
+	for i := 0; i < effectivePrevEnd; i++ {
+		prevNorm[i] = normalizeOrcaAnchorLine(prevMain[i])
 	}
-	searchLimit := len(prevMain) - 6
+	searchLimit := effectivePrevEnd - 6
 	for start := 0; start < searchLimit; start++ {
 		if prevNorm[start] != anchors[0] {
 			continue
 		}
-		windowEnd := min(len(prevMain), start+len(newMain)+16)
+		windowEnd := min(effectivePrevEnd, start+len(newMain)+16)
 		hits := 1
 		lastPos := start
+		lastMatchedAnchorIdx := 0
 		ai := 1
 		for j := start + 1; j < windowEnd && ai < len(anchors); j++ {
 			if prevNorm[j] == anchors[ai] {
 				hits++
 				lastPos = j
+				lastMatchedAnchorIdx = ai
 				ai++
 			}
 		}
-		if hits >= 2 && lastPos < len(prevMain)-6 {
+		// True scrolled-up viewport: almost all anchors match in order within prevMain (allowing at most
+		// 1 bottom-clipped edge line) AND the matched region ends well above prevMain's newest tail.
+		unmatchedTailAnchors := (len(anchors) - 1) - lastMatchedAnchorIdx
+		if hits >= 2 && lastPos < effectivePrevEnd-6 && unmatchedTailAnchors <= 1 && hits*4 >= len(anchors)*3 {
 			return true
 		}
 	}
@@ -7424,6 +9417,11 @@ func combineOrcaTranscriptWithLiveFrame(transcriptHist, curScreen string) string
 			combined = append(combined, curFooter...)
 		}
 		return formatOrcaTranscriptScreen(combined)
+	}
+	// If the live viewport STILL begins with the CLI boot banner (nothing scrolled off top yet) and had zero
+	// overlap with transcriptHist, transcriptHist cannot belong to this session — NEVER glue it above the banner!
+	if linesStartWithCLIBanner(curMain) {
+		return curScreen
 	}
 	return MergeOrcaScreenHistory(transcriptHist, curScreen)
 }
@@ -7520,14 +9518,33 @@ func loadOrcaTranscriptHistory(ctx context.Context, exePath, termID, taskID, res
 	}
 
 	// Tier 0: Direct Antigravity transcript lookup when resumeCmd already carries `--conversation <uuid>` (0ms).
+	// Always guard against stale/misbound resumeCmd pointing to a DIFFERENT conversation: verify either
+	// Turn-1 ownership (`tasks/<taskID>`) OR live-screen overlap before trusting the candidate transcript!
 	if m := orcaResumeConvUUIDRe.FindStringSubmatch(strings.TrimSpace(resumeCmd)); len(m) >= 2 {
 		convUUID := strings.TrimSpace(m[1])
 		for _, fname := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
 			candPath := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convUUID, ".system_generated", "logs", fname)
 			if isSafeTranscriptPath(candPath) {
 				if fi, statErr := os.Stat(candPath); statErr == nil && !fi.IsDir() && fi.Size() > 0 {
+					if taskID != "" && transcriptOwnedByDifferentTask(candPath, "", taskID) {
+						break
+					}
+					owned := taskID != "" && transcriptOwnedByTaskID(candPath, "", taskID)
 					if lines := parseAgentTranscriptLines(ctx, candPath); len(lines) > 0 {
-						return formatOrcaTranscriptScreen(lines)
+						if owned || strings.TrimSpace(curScreen) == "" {
+							return formatOrcaTranscriptScreen(lines)
+						}
+						// Without Turn-1 taskID ownership, require positive live-screen text overlap
+						// (at least one meaningful anchor from curScreen must appear in the transcript!)
+						if len(extractOrcaSearchAnchors(curScreen)) > 0 {
+							curMain, _ := splitOrcaScreenFooter(strings.Split(curScreen, "\n"))
+							curMain = stripOrcaTransientStreamingLines(curMain)
+							if _, aligned := alignNormalizedTranscriptAndLiveMain(lines, curMain); aligned {
+								return formatOrcaTranscriptScreen(lines)
+							}
+						}
+						// Mismatched conversation (neither owns taskID nor overlaps live screen): reject and fall through!
+						break
 					}
 				}
 			}
@@ -7799,6 +9816,60 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 
 	var out []string
 	outBytes := 0
+	// Group consecutive tool-call-only turns so long tool chains render as one clean summary line instead of 30+ repetitive rows.
+	pendingToolTotal := 0
+	pendingToolCounts := map[string]int{}
+	var pendingToolOrder []string
+	flushPendingTools := func() {
+		if pendingToolTotal == 0 {
+			return
+		}
+		parts := make([]string, 0, min(len(pendingToolOrder), 4))
+		for i, name := range pendingToolOrder {
+			if i >= 3 {
+				parts = append(parts, fmt.Sprintf("+%d", len(pendingToolOrder)-3))
+				break
+			}
+			if cnt := pendingToolCounts[name]; cnt > 1 {
+				parts = append(parts, fmt.Sprintf("%s×%d", name, cnt))
+			} else {
+				parts = append(parts, name)
+			}
+		}
+		out = append(out, fmt.Sprintf("● Called %d tool(s) (%s)", pendingToolTotal, strings.Join(parts, ", ")))
+		pendingToolTotal = 0
+		pendingToolCounts = map[string]int{}
+		pendingToolOrder = nil
+	}
+	recordTools := func(names []string, total int) {
+		if total <= 0 {
+			return
+		}
+		pendingToolTotal += total
+		for _, name := range names {
+			if name == "" {
+				continue
+			}
+			if _, ok := pendingToolCounts[name]; !ok {
+				pendingToolOrder = append(pendingToolOrder, name)
+			}
+			pendingToolCounts[name]++
+		}
+	}
+	stripInlineSystemTags := func(s string) string {
+		for {
+			start := strings.Index(s, "<system-reminder>")
+			if start < 0 {
+				break
+			}
+			end := strings.Index(s[start:], "</system-reminder>")
+			if end < 0 {
+				break
+			}
+			s = strings.TrimSpace(s[:start] + "\n" + s[start+end+len("</system-reminder>"):])
+		}
+		return strings.TrimSpace(s)
+	}
 	readLinesBoundedWhile(r, 4*1024*1024, func(rawLine string) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
@@ -7838,10 +9909,11 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 		case "USER_INPUT":
 			// Antigravity CLI user turn
 			content, _ := ev["content"].(string)
-			body := extractUserRequestBody(content)
+			body := stripInlineSystemTags(extractUserRequestBody(content))
 			if isTranscriptSystemWrapperOnly(body) {
 				return true
 			}
+			flushPendingTools()
 			if len(out) > 0 {
 				out = append(out, "")
 			}
@@ -7853,10 +9925,14 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 				}
 			}
 		case "PLANNER_RESPONSE":
-			// Antigravity CLI assistant / tool turn
+			// Antigravity CLI assistant / tool turn — emit introductory text BEFORE recording same-turn tool calls
+			if respTxt, _ := ev["content"].(string); strings.TrimSpace(respTxt) != "" {
+				flushPendingTools()
+				out = append(out, "")
+				out = append(out, formatAssistantTranscriptLines(respTxt)...)
+			}
 			if tcs, ok := ev["tool_calls"].([]any); ok && len(tcs) > 0 {
-				names := make([]string, 0, 3)
-				seenT := map[string]bool{}
+				names := make([]string, 0, len(tcs))
 				for _, tc := range tcs {
 					m, _ := tc.(map[string]any)
 					name, _ := m["name"].(string)
@@ -7865,21 +9941,11 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 							name, _ = fn["name"].(string)
 						}
 					}
-					if name != "" && !seenT[name] {
-						seenT[name] = true
+					if name != "" {
 						names = append(names, name)
 					}
 				}
-				if len(names) > 3 {
-					names = append(names[:3], fmt.Sprintf("+%d", len(names)-3))
-				}
-				if len(names) > 0 {
-					out = append(out, fmt.Sprintf("● Called %d tool(s) (%s)", len(tcs), strings.Join(names, ", ")))
-				}
-			}
-			if respTxt, _ := ev["content"].(string); strings.TrimSpace(respTxt) != "" {
-				out = append(out, "")
-				out = append(out, formatAssistantTranscriptLines(respTxt)...)
+				recordTools(names, len(tcs))
 			}
 		case "user", "assistant":
 			// Claude Code JSONL turn
@@ -7914,10 +9980,11 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 				}
 			}
 			if role == "user" && len(texts) > 0 {
-				joined := strings.Join(texts, "\n")
+				joined := stripInlineSystemTags(strings.Join(texts, "\n"))
 				if isTranscriptSystemWrapperOnly(joined) {
 					return true
 				}
+				flushPendingTools()
 				if len(out) > 0 {
 					out = append(out, "")
 				}
@@ -7929,12 +9996,13 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 					}
 				}
 			} else if role == "assistant" {
-				if len(tools) > 0 {
-					out = append(out, fmt.Sprintf("● Called %d tool(s) (%s)", len(tools), strings.Join(tools, ", ")))
-				}
 				if len(texts) > 0 {
+					flushPendingTools()
 					out = append(out, "")
 					out = append(out, formatAssistantTranscriptLines(strings.Join(texts, "\n"))...)
+				}
+				if len(tools) > 0 {
+					recordTools(tools, len(tools))
 				}
 			}
 		case "response_item":
@@ -7956,10 +10024,11 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 				return true
 			}
 			if role == "user" {
-				joined := strings.Join(texts, "\n")
+				joined := stripInlineSystemTags(strings.Join(texts, "\n"))
 				if isTranscriptSystemWrapperOnly(joined) {
 					return true
 				}
+				flushPendingTools()
 				if len(out) > 0 {
 					out = append(out, "")
 				}
@@ -7971,18 +10040,21 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 					}
 				}
 			} else if role == "assistant" {
+				flushPendingTools()
 				out = append(out, "")
 				out = append(out, formatAssistantTranscriptLines(strings.Join(texts, "\n"))...)
 			}
 		}
 		return true
 	})
+	flushPendingTools()
 	return out
 }
 
 // isOrcaFooterOrChrome reports whether a terminal line is transient TUI chrome (status bar, spinner footer,
 // hint/tip bar, horizontal divider) that should NOT pollute the milestone step log or sidebar subtitle.
 func isOrcaFooterOrChrome(s string) bool {
+	s = strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
 	if s == "" {
 		return true
 	}
@@ -7994,16 +10066,21 @@ func isOrcaFooterOrChrome(s string) bool {
 	if (strings.Contains(s, "|") && strings.Contains(s, "-")) || strings.ContainsAny(s, "╭╮╰╯") {
 		return false
 	}
-	if len([]rune(low)) <= 120 {
+	// Collapse wide terminal right-padding spaces before length-gating footer hint rows
+	// (e.g. "? for shortcuts   <130 spaces>   auto · Gemini 4 Neon · high · 2 subagent(s)").
+	compactLow := strings.Join(strings.Fields(low), " ")
+	if len([]rune(compactLow)) <= 140 {
 		for _, kw := range []string{
-			"press up to edit", "shift+tab", "esc to interrupt", "esc to cancel", "? for shortcuts",
-			"剩余 │", "重置:", "subagent(s)", "working ·", "timer running",
+			"press up to edit", "? for shortcuts", "剩余 │", "重置:", "subagent(s)", "working ·", "timer running",
 		} {
-			if strings.Contains(low, kw) {
+			if strings.Contains(compactLow, kw) {
 				return true
 			}
 		}
-		if strings.HasPrefix(low, "tip:") || strings.HasPrefix(low, "└ tip:") || low == "working..." || low == "generating..." {
+		// Match shortcut hints strictly when formatted as TUI footer hints (not inside Chinese/English prose sentences)
+		if ((strings.Contains(compactLow, "esc to cancel") || strings.Contains(compactLow, "esc to interrupt") || strings.Contains(compactLow, "shift+tab")) && !strings.ContainsAny(s, "。，！？")) ||
+			strings.HasPrefix(compactLow, "tip:") || strings.HasPrefix(compactLow, "└ tip:") ||
+			compactLow == "working..." || compactLow == "generating..." || isOrcaTransientStreamingLine(s) {
 			return true
 		}
 	}
@@ -8012,22 +10089,33 @@ func isOrcaFooterOrChrome(s string) bool {
 	}
 	// Mode/model footer line right below input box: e.g. "auto · Gemini 4 Neon · high", "plan · Claude ..."
 	for _, pfx := range []string{"auto ·", "plan ·", "default ·", "request-review ·", "ask ·", "accept edits ·"} {
-		if strings.HasPrefix(low, pfx) {
+		if strings.HasPrefix(compactLow, pfx) {
 			return true
 		}
 	}
-	// Subagent live spinner footer line: "| ● Agent(research: ...) · Gemini ..." or "> | ● Agent(...)"
-	if strings.Contains(s, "Agent(") && (strings.HasPrefix(s, "|") || strings.HasPrefix(s, "│") || strings.Contains(s, "| ● Agent(") || strings.Contains(s, "│ ● Agent(")) {
+	// Subagent live spinner footer line: bordered ("| ● Agent(...)") or borderless ("  ● Agent(research: ...) · Gemini 4 Neon ... · 2m40s")
+	if isOrcaLiveSubagentLine(s) {
 		return true
 	}
-	nonRule := 0
+	// Do not misclassify short Markdown horizontal rules (`---`, `===`) as TUI chrome; require >= 8 chars or box-drawing glyphs.
+	ruleChars := 0
+	hasBoxRule := false
 	for _, r := range s {
-		if r != '─' && r != '━' && r != '═' && r != '-' && r != '=' && r != '_' && r != ' ' && r != '\t' && r != '>' {
-			nonRule++
-			break
+		if r == '─' || r == '━' || r == '═' {
+			hasBoxRule = true
+			ruleChars++
+			continue
 		}
+		if r == '-' || r == '=' || r == '_' {
+			ruleChars++
+			continue
+		}
+		if r == ' ' || r == '\t' || r == '>' {
+			continue
+		}
+		return false
 	}
-	return nonRule == 0
+	return hasBoxRule || ruleChars >= 8
 }
 
 // extractOrcaCurrentActivity picks the most meaningful single-line status for the sidebar row subtitle.
@@ -8037,17 +10125,18 @@ func extractOrcaCurrentActivity(lines []string) string {
 		lines = mainLines
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
-		s := strings.Join(strings.Fields(lines[i]), " ")
+		s := strings.Join(strings.Fields(orcaAnsiRe.ReplaceAllString(lines[i], "")), " ")
 		if isOrcaFooterOrChrome(s) {
 			continue
 		}
 		// Prefer active/completed semantic action lines
 		if strings.HasPrefix(s, "○ ") || strings.HasPrefix(s, "● ") || strings.HasPrefix(s, "✓ ") || strings.HasPrefix(s, "✔ ") {
+			s = strings.TrimSpace(strings.TrimSuffix(s, "(ctrl+o to expand)"))
 			return truncateLine(strings.TrimLeft(s, "○●✓✔ "), 96)
 		}
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
-		s := strings.Join(strings.Fields(lines[i]), " ")
+		s := strings.Join(strings.Fields(orcaAnsiRe.ReplaceAllString(lines[i], "")), " ")
 		if !isOrcaFooterOrChrome(s) {
 			return truncateLine(s, 96)
 		}
@@ -8058,16 +10147,23 @@ func extractOrcaCurrentActivity(lines []string) string {
 // extractOrcaMilestones extracts newly completed top-level action lines (e.g., "● Explored 4 files (...)",
 // "● Used ...", "✓ ...") from the rendered terminal screen so the Step Timeline stays clean and non-spammy.
 func extractOrcaMilestones(lines []string) []string {
+	mainLines, _ := splitOrcaScreenFooter(lines)
+	if len(mainLines) > 0 {
+		lines = mainLines
+	}
 	var out []string
 	for _, ln := range lines {
-		trim := strings.TrimSpace(ln)
+		trim := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
 		if trim == "" || isOrcaFooterOrChrome(trim) {
 			continue
 		}
 		if strings.HasPrefix(trim, "● ") || strings.HasPrefix(trim, "✓ ") || strings.HasPrefix(trim, "✔ ") {
 			s := strings.Join(strings.Fields(trim), " ")
+			s = strings.TrimSpace(strings.TrimSuffix(s, "(ctrl+o to expand)"))
 			// Skip transient subagent status lines even if border char was stripped
-			if strings.Contains(s, "Agent(") && (strings.Contains(s, "Working") || strings.Contains(s, "Reading file") || strings.Contains(s, "Messaging")) {
+			if strings.Contains(s, "Agent(") && (strings.Contains(s, "Working") || strings.Contains(s, "Reading") ||
+				strings.Contains(s, "Messaging") || strings.Contains(s, "Thinking") ||
+				strings.Contains(s, "Searching") || strings.Contains(s, "Executing") || strings.Contains(s, "Running")) {
 				continue
 			}
 			out = append(out, truncateLine(s, 240))

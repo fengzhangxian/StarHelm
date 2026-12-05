@@ -22,6 +22,7 @@ import (
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
+	"starhelm/internal/mcpserver"
 	"starhelm/internal/probe"
 	"starhelm/internal/scheduler"
 	"starhelm/internal/sources"
@@ -145,6 +146,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if strings.TrimSpace(next.PolishAPIKey) == "" && next.HasPolishAPIKey {
 				next.PolishAPIKey = cur.PolishAPIKey
 			}
+			if strings.TrimSpace(next.CloudAIAPIKey) == "" && next.HasCloudAIAPIKey {
+				next.CloudAIAPIKey = cur.CloudAIAPIKey
+			}
+			next.HasCloudAIAPIKey = strings.TrimSpace(next.CloudAIAPIKey) != ""
+			if strings.TrimSpace(string(next.RoleProfile)) != "" {
+				next.RoleProfile = domain.NormalizeRoleProfile(string(next.RoleProfile))
+			} else if cur.RoleProfile != "" {
+				next.RoleProfile = cur.RoleProfile
+			}
+			if next.Features == nil {
+				f := next.EffectiveFeatures()
+				next.Features = &f
+			}
+			// Never allow disabling all station capabilities when no custom agents are configured (prevents 0-station lockout).
+			if !next.Features.CloudAIStation && !next.Features.CLIStations && len(next.CustomAgents) == 0 {
+				next.Features.CloudAIStation = true
+			}
 			// Preserve masked per-station API keys (e.g. DeepSeek Harness override) & recompute HasAPIKey accurately
 			if len(next.StationOverrides) > 0 {
 				for k, v := range next.StationOverrides {
@@ -232,8 +250,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if cfg.GlassEnabled != prevCfg.GlassEnabled || cfg.BlurStrength != prevCfg.BlurStrength || cfg.ColorMode != prevCfg.ColorMode || cfg.ThemeID != prevCfg.ThemeID {
 				s.ctrl.ApplyVibrancy(cfg.GlassEnabled, cfg.BlurStrength, cfg.ColorMode)
 			}
+			if strings.TrimSpace(cfg.QuickCaptureHotkey) != strings.TrimSpace(prevCfg.QuickCaptureHotkey) {
+				s.ctrl.SetQuickCaptureHotkey(cfg.QuickCaptureHotkey)
+			}
 		}
-		if !s.skipAutostartSync && (cfg.AutostartEnabled != prevCfg.AutostartEnabled || cfg.AutostartSilent != prevCfg.AutostartSilent) {
+		if !s.skipAutostartSync && !buildinfo.IsPortable() && (cfg.AutostartEnabled != prevCfg.AutostartEnabled || cfg.AutostartSilent != prevCfg.AutostartSilent) {
 			_ = desktop.SetAutostart(cfg.AutostartEnabled, cfg.AutostartSilent, s.extraArgs)
 		}
 		stationPathChanged := false
@@ -255,6 +276,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 		}
 		probesChanged := stationPathChanged ||
+			cfg.EffectiveFeatures().CLIStations != prevCfg.EffectiveFeatures().CLIStations ||
+			cfg.EffectiveFeatures().CloudAIStation != prevCfg.EffectiveFeatures().CloudAIStation ||
+			cfg.CloudAIBaseURL != prevCfg.CloudAIBaseURL ||
+			cfg.CloudAIAPIKey != prevCfg.CloudAIAPIKey ||
+			cfg.CloudAIModel != prevCfg.CloudAIModel ||
+			cfg.CloudAIProtocol != prevCfg.CloudAIProtocol ||
 			cfg.YunxiaoEndpoint != prevCfg.YunxiaoEndpoint ||
 			cfg.YunxiaoToken != prevCfg.YunxiaoToken ||
 			cfg.YunxiaoOrgID != prevCfg.YunxiaoOrgID ||
@@ -674,21 +701,37 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "createLocalTask":
 		var p struct {
-			Title        string `json:"title"`
-			Description  string `json:"description"`
-			Due          string `json:"due"`
-			Priority     int    `json:"priority"`
-			IsCodeTask   bool   `json:"isCodeTask"`
-			TargetSource string `json:"targetSource"` // local | dida365 | yunxiao
-			ProjectID    string `json:"projectId"`
+			Title        string   `json:"title"`
+			Description  string   `json:"description"`
+			Due          string   `json:"due"`
+			Priority     int      `json:"priority"`
+			IsCodeTask   bool     `json:"isCodeTask"`
+			TargetSource string   `json:"targetSource"` // local | dida365 | yunxiao
+			ProjectID    string   `json:"projectId"`
+			Tags         []string `json:"tags"`
+			RepoPath     string   `json:"repoPath"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if _, err := s.sched.CreateTask(ctx, p.TargetSource, p.Title, p.Description, p.Due, p.ProjectID, p.Priority, p.IsCodeTask); err != nil {
+		created, err := s.sched.CreateTask(ctx, p.TargetSource, p.Title, p.Description, p.Due, p.ProjectID, p.Priority, p.IsCodeTask)
+		if err != nil {
 			return nil, err
 		}
+		if created != nil && (len(p.Tags) > 0 || strings.TrimSpace(p.RepoPath) != "") {
+			_, _ = s.sched.UpdateTaskMetaExtras(ctx, created.ID, p.Tags, strings.TrimSpace(p.RepoPath))
+		}
 		return s.sched.Snapshot(ctx)
+
+	case "getTaskScreen":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("taskId 不能为空")
+		}
+		scr := s.sched.GetLiveOrStoredScreen(ctx, strings.TrimSpace(p.TaskID))
+		return map[string]any{"taskId": strings.TrimSpace(p.TaskID), "screen": scr}, nil
 
 	case "updateTask":
 		var p struct {
@@ -784,7 +827,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if s.ctrl != nil {
+			if strings.TrimSpace(p.TaskID) != "" {
+				s.ctrl.MarkVisible()
+			}
+			s.ctrl.SetFocusedTask(p.TaskID)
+		}
 		s.sched.SetFocusedTask(ctx, p.TaskID)
+		return map[string]bool{"ok": true}, nil
+
+	case "setVisibleTasks":
+		var p struct {
+			TaskIDs []string `json:"taskIds"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		s.sched.SetVisibleTasks(ctx, p.TaskIDs)
 		return map[string]bool{"ok": true}, nil
 
 	case "sendTerminalInput":
@@ -1212,12 +1271,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "closeTask":
 		var p struct {
-			TaskID     string    `json:"taskId"`
-			Note       string    `json:"note"`
-			SyncRemote bool      `json:"syncRemote"`
-			StatusID   string    `json:"statusId"`
-			StatusName string    `json:"statusName"`
-			SubtaskIDs *[]string `json:"subtaskIds,omitempty"`
+			TaskID          string                       `json:"taskId"`
+			Note            string                       `json:"note"`
+			SyncRemote      bool                         `json:"syncRemote"`
+			StatusID        string                       `json:"statusId"`
+			StatusName      string                       `json:"statusName"`
+			SubtaskIDs      *[]string                    `json:"subtaskIds,omitempty"`
+			SubtaskStatuses []domain.SubtaskTargetStatus `json:"subtaskStatuses,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1228,10 +1288,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			selIDs = *p.SubtaskIDs
 			hasSel = true
 		}
-		if err := s.sched.CloseTaskWithSubtasks(ctx, p.TaskID, p.Note, p.SyncRemote, p.StatusID, p.StatusName, selIDs, hasSel); err != nil {
+		if err := s.sched.CloseTaskWithSubtaskStatuses(ctx, p.TaskID, p.Note, p.SyncRemote, p.StatusID, p.StatusName, selIDs, hasSel, p.SubtaskStatuses); err != nil {
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)
+
+	case "generateCloseComment":
+		var req domain.GenerateCloseCommentRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.sched.GenerateCloseComment(ctx, req)
 
 	case "probeDWS":
 		sources.InvalidateDWSProbeCache()
@@ -1328,6 +1395,79 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"ok": true}, nil
 
+	case "recommendTaskBatches":
+		var p struct {
+			Refresh bool   `json:"refresh"`
+			Engine  string `json:"engine"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.sched.RecommendTaskBatches(ctx, p.Refresh, p.Engine)
+
+	case "getMCPServerConfig":
+		exePath, _ := os.Executable()
+		customDir := len(s.extraArgs) > 0
+		return mcpserver.BuildClientConfigs(exePath, s.store.RootDir(), customDir), nil
+
+	case "listAutomations":
+		return s.sched.ListAutomations(ctx)
+
+	case "saveAutomation":
+		var rule domain.AutomationRule
+		if err := json.Unmarshal(raw, &rule); err != nil {
+			return nil, err
+		}
+		return s.sched.SaveAutomation(ctx, rule)
+
+	case "deleteAutomation":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("规则 ID 不能为空")
+		}
+		if err := s.sched.DeleteAutomation(ctx, p.ID); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "toggleAutomation":
+		var p struct {
+			ID      string `json:"id"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("规则 ID 不能为空")
+		}
+		return s.sched.ToggleAutomation(ctx, p.ID, p.Enabled)
+
+	case "runAutomationNow":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("规则 ID 不能为空")
+		}
+		return s.sched.RunAutomationNow(ctx, p.ID, "manual", "")
+
+	case "listAutomationRuns":
+		var p struct {
+			AutomationID string `json:"automationId"`
+			Limit        int    `json:"limit"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.sched.ListAutomationRuns(ctx, p.AutomationID, p.Limit)
+
+	case "testAutomationCallback":
+		var cb domain.AutomationCallback
+		if err := json.Unmarshal(raw, &cb); err != nil {
+			return nil, err
+		}
+		return s.sched.TestAutomationCallback(ctx, cb), nil
+
 	case "previewSound":
 		var p struct {
 			Preset string `json:"preset"`
@@ -1366,6 +1506,36 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if err := s.sched.DismissSourceUpdate(ctx, p.TaskID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "dismissSourceUpdates":
+		var p struct {
+			TaskIDs []string `json:"taskIds"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		cnt, err := s.sched.DismissSourceUpdates(ctx, p.TaskIDs)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"dismissed": cnt, "snapshot": snap}, nil
+
+	case "restoreSourceNotice":
+		var p struct {
+			TaskID  string `json:"taskId"`
+			EventID string `json:"eventId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.RestoreSourceNotice(ctx, p.TaskID, p.EventID); err != nil {
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)
@@ -1465,12 +1635,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "reviewAccept":
 		var p struct {
-			TaskID     string    `json:"taskId"`
-			Writeback  bool      `json:"writeback"`
-			Note       string    `json:"note"`
-			StatusID   string    `json:"statusId"`
-			StatusName string    `json:"statusName"`
-			SubtaskIDs *[]string `json:"subtaskIds,omitempty"`
+			TaskID          string                       `json:"taskId"`
+			Writeback       bool                         `json:"writeback"`
+			Note            string                       `json:"note"`
+			StatusID        string                       `json:"statusId"`
+			StatusName      string                       `json:"statusName"`
+			SubtaskIDs      *[]string                    `json:"subtaskIds,omitempty"`
+			SubtaskStatuses []domain.SubtaskTargetStatus `json:"subtaskStatuses,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1481,7 +1652,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			selIDs = *p.SubtaskIDs
 			hasSel = true
 		}
-		hint, err := s.sched.ReviewAcceptWithSubtasks(ctx, p.TaskID, p.Writeback, p.Note, p.StatusID, p.StatusName, selIDs, hasSel)
+		hint, err := s.sched.ReviewAcceptWithSubtaskStatuses(ctx, p.TaskID, p.Writeback, p.Note, p.StatusID, p.StatusName, selIDs, hasSel, p.SubtaskStatuses)
 		if err != nil {
 			return nil, err
 		}
@@ -1618,6 +1789,45 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"count": count, "snapshot": snap}, nil
 
+	case "shelveTask":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.ShelveTask(ctx, p.TaskID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "shelveTasks":
+		var p struct {
+			TaskIDs []string `json:"taskIds"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		count, err := s.sched.ShelveTasks(ctx, p.TaskIDs)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"count": count, "snapshot": snap}, nil
+
+	case "unshelveTask":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			TargetStatus string `json:"targetStatus"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.UnshelveTask(ctx, p.TaskID, p.TargetStatus); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
 	case "unarchiveTask":
 		var p struct {
 			TaskID       string `json:"taskId"`
@@ -1733,6 +1943,465 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			s.ctrl.RequestClose()
 		}
 		return nil, nil
+
+	// ===== Smart Suite RPCs (#1-#10, #12-#15, #17-#22, #24-#26) =====
+	case "analyzeTaskPreflight":
+		var p struct {
+			TaskID   string `json:"taskId"`
+			RepoPath string `json:"repoPath"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.AnalyzeTaskPreflight(ctx, p.TaskID, p.RepoPath)
+
+	case "findSimilarTasks":
+		var p struct {
+			TaskID string `json:"taskId"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.FindSimilarTasks(ctx, p.TaskID, p.Limit)
+
+	case "detectWorkspaceConflicts":
+		var p struct {
+			TaskID     string `json:"taskId"`
+			RepoPath   string `json:"repoPath"`
+			BranchName string `json:"branchName"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.DetectWorkspaceConflicts(ctx, p.TaskID, p.RepoPath, p.BranchName)
+
+	case "splitTaskProposal":
+		var p struct {
+			TaskID string `json:"taskId"`
+			UseAI  *bool  `json:"useAi"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		return s.sched.SplitTaskProposal(ctx, p.TaskID, useAI)
+
+	case "applyTaskSplit":
+		var p struct {
+			TaskID string                    `json:"taskId"`
+			Items  []domain.SubtaskSplitItem `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		created, err := s.sched.ApplyTaskSplit(ctx, p.TaskID, p.Items)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"created": created, "snapshot": snap}, nil
+
+	case "adviseCheckpoint":
+		var p struct {
+			TaskID string `json:"taskId"`
+			UseAI  *bool  `json:"useAi"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		return s.sched.AdviseCheckpoint(ctx, p.TaskID, useAI)
+
+	case "runCrossReview":
+		var p struct {
+			TaskID string `json:"taskId"`
+			UseAI  *bool  `json:"useAi"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		findings, engine, err := s.sched.RunCrossReview(ctx, p.TaskID, useAI)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"findings": findings, "engine": engine, "snapshot": snap}, nil
+
+	case "parseQuickCapture":
+		var p struct {
+			RawText  string `json:"rawText"`
+			HasImage bool   `json:"hasImage"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.ParseQuickCapture(ctx, p.RawText, p.HasImage)
+
+	case "previewAgentRollback":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.PreviewAgentRollback(ctx, p.TaskID)
+
+	case "rollbackAgentChanges":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		res, err := s.sched.RollbackAgentChanges(ctx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"result": res, "snapshot": snap}, nil
+
+	case "getTaskFileDiff":
+		var p struct {
+			TaskID   string `json:"taskId"`
+			FilePath string `json:"filePath"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.GetTaskFileDiff(ctx, p.TaskID, p.FilePath)
+
+	case "generateReviewChecklist":
+		var p struct {
+			TaskID string `json:"taskId"`
+			UseAI  *bool  `json:"useAi"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		return s.sched.GenerateReviewChecklist(ctx, p.TaskID, useAI)
+
+	case "sendLineReviewFeedback":
+		var p struct {
+			TaskID   string `json:"taskId"`
+			FilePath string `json:"filePath"`
+			Line     int    `json:"line"`
+			Comment  string `json:"comment"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.SendLineReviewFeedback(ctx, p.TaskID, p.FilePath, p.Line, p.Comment); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "scanWorktreeCleanup":
+		var p struct {
+			OlderThanDays int `json:"olderThanDays"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		return s.sched.ScanWorktreeCleanup(ctx, p.OlderThanDays)
+
+	case "cleanWorktreeCandidates":
+		var p struct {
+			TaskIDs []string `json:"taskIds"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		res, err := s.sched.CleanWorktreeCandidates(ctx, p.TaskIDs)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"result": res, "snapshot": snap}, nil
+
+	case "setTaskDependency":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			DependsOnID  string `json:"dependsOnId"`
+			AutoDispatch bool   `json:"autoDispatch"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.SetTaskDependency(ctx, p.TaskID, p.DependsOnID, p.AutoDispatch); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "batchCloseTasks":
+		var p domain.BatchCloseRequest
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		res, err := s.sched.BatchCloseTasks(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"result": res, "snapshot": snap}, nil
+
+	case "listQualityLessons":
+		return s.sched.ListQualityLessons(ctx)
+
+	case "saveQualityLesson":
+		var p domain.QualityLesson
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.SaveQualityLesson(ctx, p)
+
+	case "deleteQualityLesson":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.DeleteQualityLesson(ctx, p.ID); err != nil {
+			return nil, err
+		}
+		return s.sched.ListQualityLessons(ctx)
+
+	case "analyzeReworkLessons":
+		var p struct {
+			UseAI *bool `json:"useAi"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		lessons, engine, err := s.sched.AnalyzeReworkLessons(ctx, useAI)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"lessons": lessons, "engine": engine}, nil
+
+	case "getQualityRadar":
+		var p struct {
+			Days int `json:"days"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		return s.sched.GetQualityRadar(ctx, p.Days)
+
+	case "globalSearch":
+		var p struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.sched.GlobalSearch(ctx, p.Query, p.Limit)
+
+	case "listAutomationTemplates":
+		return s.sched.ListAutomationTemplates(), nil
+
+	case "getTaskDevOpsStatus":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			ForceRefresh bool   `json:"forceRefresh"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		st, err := s.sched.GetTaskDevOpsStatus(ctx, p.TaskID, p.ForceRefresh)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"devOps": st, "snapshot": snap}, nil
+
+	case "applyRoleProfile":
+		var p struct {
+			RoleProfile          string               `json:"roleProfile"`
+			Features             *domain.FeatureFlags `json:"features"`
+			ApplyPromptTemplates bool                 `json:"applyPromptTemplates"`
+			CompleteOnboarding   bool                 `json:"completeOnboarding"`
+			CloudAIProtocol      string               `json:"cloudAiProtocol"`
+			CloudAIBaseURL       string               `json:"cloudAiBaseUrl"`
+			CloudAIAPIKey        string               `json:"cloudAiApiKey"`
+			CloudAIModel         string               `json:"cloudAiModel"`
+			CloudAISystemPrompt  string               `json:"cloudAiSystemPrompt"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		var prevCLI bool
+		var prevYx bool
+		cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+			prevCLI = cur.EffectiveFeatures().CLIStations
+			prevYx = cur.EffectiveFeatures().YunxiaoSource
+			role := domain.NormalizeRoleProfile(p.RoleProfile)
+			cur.RoleProfile = role
+			if p.Features != nil {
+				f := *p.Features
+				if !f.CloudAIStation && !f.CLIStations && len(cur.CustomAgents) == 0 {
+					f.CloudAIStation = true
+				}
+				cur.Features = &f
+			} else {
+				f := domain.FeaturesForRole(role)
+				cur.Features = &f
+			}
+			if p.CompleteOnboarding {
+				cur.OnboardingCompleted = true
+			}
+			if !cur.EffectiveFeatures().CodeWorkspace && strings.TrimSpace(cur.DefaultWorkspace) == "" {
+				cur.DefaultWorkspace = "__noncode__"
+			}
+			if p.ApplyPromptTemplates || (p.CompleteOnboarding && len(cur.PromptTemplates) == 0) {
+				cur.PromptTemplates = domain.DefaultPromptTemplatesForRole(role)
+			}
+			if proto := strings.ToLower(strings.TrimSpace(p.CloudAIProtocol)); proto == "openai" || proto == "anthropic" {
+				cur.CloudAIProtocol = proto
+			}
+			if strings.TrimSpace(p.CloudAIBaseURL) != "" {
+				cur.CloudAIBaseURL = strings.TrimSpace(p.CloudAIBaseURL)
+			}
+			if strings.TrimSpace(p.CloudAIAPIKey) != "" {
+				cur.CloudAIAPIKey = strings.TrimSpace(p.CloudAIAPIKey)
+				cur.HasCloudAIAPIKey = true
+			}
+			if strings.TrimSpace(p.CloudAIModel) != "" {
+				cur.CloudAIModel = strings.TrimSpace(p.CloudAIModel)
+			}
+			if strings.TrimSpace(p.CloudAISystemPrompt) != "" {
+				cur.CloudAISystemPrompt = strings.TrimSpace(p.CloudAISystemPrompt)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		// For brand-new teammates finishing onboarding with zero tasks (including archived), seed 1 friendly role sample task.
+		if p.CompleteOnboarding {
+			if existing, lErr := s.store.ListTasksLight(ctx); lErr == nil && len(existing) == 0 {
+				_ = s.store.SaveTask(ctx, domain.SampleTaskForRole(cfg.EffectiveRoleProfile()))
+			}
+		}
+		s.sched.RefreshCustomStationsFast(ctx)
+		if (cfg.EffectiveFeatures().CLIStations != prevCLI) || (cfg.EffectiveFeatures().YunxiaoSource != prevYx) {
+			go s.sched.RefreshProbes(context.Background())
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "testCloudAI":
+		var p struct {
+			Protocol string `json:"protocol"`
+			BaseURL  string `json:"baseUrl"`
+			APIKey   string `json:"apiKey"`
+			Model    string `json:"model"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		cfg, _ := s.store.LoadSettings(ctx)
+		ca, _ := cfg.EffectiveCloudAgentConfig()
+		if proto := strings.ToLower(strings.TrimSpace(p.Protocol)); proto == "openai" || proto == "anthropic" {
+			ca.Protocol = proto
+		}
+		if u := strings.TrimSpace(p.BaseURL); u != "" {
+			ca.BaseURL = u
+		}
+		if k := strings.TrimSpace(p.APIKey); k != "" {
+			ca.APIKey = k
+			ca.HasAPIKey = true
+		}
+		if m := strings.TrimSpace(p.Model); m != "" {
+			ca.Model = m
+		}
+		if strings.TrimSpace(ca.BaseURL) == "" || strings.TrimSpace(ca.Model) == "" {
+			return map[string]any{"ok": false, "error": "请先填写云端 AI 接口地址与模型名"}, nil
+		}
+		t0 := time.Now()
+		tCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		defer cancel()
+		reply, err := agents.RunCustomAgentSingleTurn(tCtx, ca, "你是连通性测试助手。", "请只回复：OK", 0)
+		ms := time.Since(t0).Milliseconds()
+		if err != nil {
+			return map[string]any{"ok": false, "latencyMs": ms, "error": err.Error()}, nil
+		}
+		return map[string]any{"ok": true, "latencyMs": ms, "reply": strings.TrimSpace(reply), "model": ca.Model}, nil
+
+	case "exportTeamPreset":
+		var p struct {
+			PresetName          string `json:"presetName"`
+			DefaultRole         string `json:"defaultRole"`
+			IncludeSharedAPIKey bool   `json:"includeSharedApiKey"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		cfg, err := s.store.LoadSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		preset := domain.BuildSanitizedTeamPreset(cfg, p.PresetName, domain.RoleProfile(p.DefaultRole), p.IncludeSharedAPIKey)
+		b, err := json.MarshalIndent(preset, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"preset":   preset,
+			"json":     string(b),
+			"filename": "starhelm-team-preset.json",
+		}, nil
+
+	case "importTeamPreset":
+		var p struct {
+			JSON               string `json:"json"`
+			RoleOverride       string `json:"roleOverride"`
+			CompleteOnboarding bool   `json:"completeOnboarding"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		var preset domain.TeamPreset
+		if err := json.Unmarshal([]byte(strings.TrimSpace(p.JSON)), &preset); err != nil {
+			return nil, fmt.Errorf("团队配置模板 JSON 解析失败：%v", err)
+		}
+		if preset.SchemaVersion <= 0 && preset.DefaultRole == "" && preset.CloudAIBaseURL == "" && len(preset.PromptTemplates) == 0 {
+			return nil, errors.New("未识别到有效的星舵团队配置模板内容")
+		}
+		cfgImp, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+			domain.ApplyTeamPreset(cur, preset, domain.RoleProfile(p.RoleOverride))
+			if p.CompleteOnboarding {
+				cur.OnboardingCompleted = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if p.CompleteOnboarding {
+			if existing, lErr := s.store.ListTasksLight(ctx); lErr == nil && len(existing) == 0 {
+				_ = s.store.SaveTask(ctx, domain.SampleTaskForRole(cfgImp.EffectiveRoleProfile()))
+			}
+		}
+		s.sched.RefreshCustomStationsFast(ctx)
+		go s.sched.RefreshProbes(context.Background())
+		go s.sched.ReconcileDingTalk(context.Background())
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"preset": preset, "snapshot": snap}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown action: %s", action)
