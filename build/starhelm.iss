@@ -55,6 +55,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
+CloseApplicationsFilter=*.starhelm_never_match
 RestartApplications=no
 RestartIfNeededByRun=no
 AlwaysRestart=no
@@ -105,33 +106,6 @@ begin
   Sleep(450);
 end;
 
-procedure PrepareStarHelmReplace;
-var
-  AppDir, ExePath, BackupPath: String;
-begin
-  AppDir := ExpandConstant('{app}');
-  ExePath := AppDir + '\StarHelm.exe';
-  CleanupOldBackups(AppDir);
-  StopRunningStarHelm;
-  if FileExists(ExePath) then
-  begin
-    if not DeleteFile(ExePath) then
-    begin
-      BackupPath := ExePath + '.old.' + GetDateTimeString('yyyymmddhhnnss', '', '');
-      RenameFile(ExePath, BackupPath);
-    end;
-  end;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if CurUninstallStep = usUninstall then
-  begin
-    StopRunningStarHelm;
-    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'StarHelm');
-  end;
-end;
-
 function ShouldLaunchAfterSilent: Boolean;
 var
   I: Integer;
@@ -146,5 +120,39 @@ begin
       Result := True;
       Exit;
     end;
+  end;
+end;
+
+procedure PrepareStarHelmReplace;
+var
+  AppDir, ExePath, BackupPath: String;
+  Attempt: Integer;
+begin
+  AppDir := ExpandConstant('{app}');
+  ExePath := AppDir + '\StarHelm.exe';
+  CleanupOldBackups(AppDir);
+  if ShouldLaunchAfterSilent then
+    Sleep(700);
+  StopRunningStarHelm;
+  if FileExists(ExePath) then
+  begin
+    for Attempt := 1 to 5 do
+    begin
+      if DeleteFile(ExePath) then
+        Break;
+      BackupPath := ExePath + '.old.' + GetDateTimeString('yyyymmddhhnnss', '', '') + '.' + IntToStr(Attempt);
+      if RenameFile(ExePath, BackupPath) then
+        Break;
+      Sleep(200);
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    StopRunningStarHelm;
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'StarHelm');
   end;
 end;
