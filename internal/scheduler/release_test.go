@@ -589,3 +589,190 @@ func TestReleaseExtractionBaselineSummaryOriginsAndCustomChanges(t *testing.T) {
 		t.Fatalf("expected ConfirmOnly to mark VerifiedByUser and clear warnings, got %+v err=%v", confirmedTask, err)
 	}
 }
+
+func TestReleaseForceAIAndCollabAutoDiscovery(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, nil, sources.NewSyncer(st), nil, nil, nil)
+	now := time.Now().UTC()
+
+	// 1. Opaque ID filter & trailing-colon verify subheader filter
+	if !relIsOpaqueOrInternalID("10daf15a0e8af40aa05c5838c7") || !relIsOpaqueOrInternalID("tsk_35d9321f") {
+		t.Fatal("expected 24-hex Yunxiao UUID and tsk_* internal ID to be flagged opaque/internal")
+	}
+	if relIsOpaqueOrInternalID("WTFP-1485") {
+		t.Fatal("human-readable ticket ID WTFP-1485 must NOT be flagged opaque")
+	}
+	verLines := relExtractLinesByPattern("单元测试与构建（独立 worktree 基线 origin/main）：\n测试流水线 iot-web-oona #124 已通过", relVerifyLineRe, 5)
+	for _, vl := range verLines {
+		if strings.HasSuffix(vl, "：") || strings.HasSuffix(vl, ":") {
+			t.Fatalf("trailing-colon subheading must not leak into verifyPoints: %q", vl)
+		}
+	}
+
+	// 2. ForceAI=true fails explicitly when no AI engine is ready (never silently downgrades to rules)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "t_force_ai", ExternalID: "WTFP-2001", Source: domain.SourceLocal, Status: domain.StatusDone,
+		Title: "测试强制 AI 提炼", Summary: "已修复支付超时回调。", CreatedAt: now, UpdatedAt: now,
+	})
+	if _, err := sched.SaveReleaseManifest(ctx, domain.SaveReleaseManifestRequest{
+		TaskID:      "t_force_ai",
+		AutoExtract: true,
+		ForceAI:     true,
+		AIEngine:    "auto",
+	}); err == nil {
+		t.Fatal("expected ForceAI=true to return explicit error when no AI engine is configured/ready")
+	}
+
+	// 3. ParseReleaseCollabText: ForceAI=true fails when no AI ready; ForceAI=false falls back to rules cleanly
+	if _, err := sched.ParseReleaseCollabText(ctx, domain.ParseReleaseCollabTextRequest{
+		Text:    "帮我把 WTFP-2002 也发一下，需要执行 db/20261205_add_col.sql，Apollo 加 order.limit=50",
+		ForceAI: true,
+	}); err == nil {
+		t.Fatal("expected ParseReleaseCollabText with ForceAI=true to fail when no AI engine is ready")
+	}
+	parsedRule, err := sched.ParseReleaseCollabText(ctx, domain.ParseReleaseCollabTextRequest{
+		Text:    "帮我把 WTFP-2002 也发一下\nSQL脚本：db/20261205_add_col.sql\nApollo配置：order.limit=50",
+		ForceAI: false,
+	})
+	if err != nil || !parsedRule.Fallback || len(parsedRule.Migrations) == 0 || len(parsedRule.Configs) == 0 {
+		t.Fatalf("expected non-forced ParseReleaseCollabText to extract SQL & config by rules, got %+v err=%v", parsedRule, err)
+	}
+
+	// 4. Real temporary Git repo: auto-detect colleague's uncaptured commit (zero hardcoded branch names!)
+	repoDir := filepath.Join(t.TempDir(), "order-service")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, gErr := cmd.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "release-next")
+	runGit("config", "user.name", "MeOwner")
+	runGit("config", "user.email", "me@example.com")
+	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "chore: initial baseline")
+	baseSHA := runGit("rev-parse", "--short=8", "HEAD")
+
+	// My own feature commit (staged in my pending_prod release manifest)
+	_ = os.WriteFile(filepath.Join(repoDir, "my_feature.go"), []byte("package main\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "feat: my own feature WTFP-2010")
+	mySHA := runGit("rev-parse", "--short=8", "HEAD")
+
+	// Colleague Alice's commit landed on the SAME custom branch `release-next` with SQL + application.yml!
+	_ = os.MkdirAll(filepath.Join(repoDir, "db", "migrations"), 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, "db", "migrations", "V20261205__colleague_idx.sql"), []byte("CREATE INDEX idx_a ON t(a);\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "application-prod.yml"), []byte("feature.alice: true\n"), 0o644)
+	runGit("add", ".")
+	runGit("-c", "user.name=ColleagueAlice", "-c", "user.email=alice@example.com", "commit", "-m", "feat: 优惠券并发限流 [WTFP-2099]")
+
+	past := now.Add(-2 * time.Hour)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "rel_prev_prod", ExternalID: "rel_prev_prod", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "上次生产基线",
+		Release: &domain.ReleaseRecord{
+			Stage:      domain.ReleaseStageReleasedProd,
+			Repos:      []domain.ReleaseRepoEntry{{Name: "order-service", Dir: repoDir, Branch: "release-next", Commit: baseSHA}},
+			ReleasedAt: &past,
+			UpdatedAt:  past,
+		},
+		CreatedAt: past, UpdatedAt: past,
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "t_my_pending", ExternalID: "WTFP-2010", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "我的功能",
+		RepoPath: repoDir, BranchName: "release-next",
+		Release: &domain.ReleaseRecord{
+			Stage:     domain.ReleaseStagePendingProd,
+			Repos:     []domain.ReleaseRepoEntry{{Name: "order-service", Dir: repoDir, Branch: "release-next", Commit: mySHA}},
+			StagedAt:  &now,
+			UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	// Also add a 2nd commit by ColleagueAlice (with a Chinese SQL path to verify -c core.quotepath=false)
+	_ = os.WriteFile(filepath.Join(repoDir, "coupon_extra.go"), []byte("package main\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "db", "migrations", "20261205_新增索引.sql"), []byte("ALTER TABLE t ADD COLUMN c INT;\n"), 0o644)
+	runGit("add", ".")
+	runGit("-c", "user.name=ColleagueAlice", "-c", "user.email=alice@example.com", "commit", "-m", "test: 补全优惠券限流单测 [WTFP-2099]")
+
+	scan, err := sched.scanReleaseCollabInternal(ctx, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("ScanReleaseCollab failed: %v", err)
+	}
+	if len(scan.Candidates) != 1 {
+		t.Fatalf("expected exactly 1 grouped colleague candidate on custom branch release-next, got %+v", scan.Candidates)
+	}
+	cand := scan.Candidates[0]
+	if !cand.IsColleague || cand.Contributor != "ColleagueAlice" || cand.ExternalID != "WTFP-2099" || cand.Branch != "release-next" || len(cand.Commits) != 2 {
+		t.Fatalf("unexpected candidate metadata: %+v", cand)
+	}
+	if len(cand.Migrations) == 0 || len(cand.Configs) == 0 {
+		t.Fatalf("expected auto-inferred SQL migration & config from colleague files, got migs=%v cfgs=%v", cand.Migrations, cand.Configs)
+	}
+	if !strings.Contains(strings.Join(cand.Migrations, "\n"), "新增索引.sql") {
+		t.Fatalf("expected unquoted UTF-8 Chinese SQL filename in migrations, got %v", cand.Migrations)
+	}
+
+	// AnalyzeReleasePlan BEFORE adopting must emit a 协同遗漏预警
+	anaBefore, err := sched.AnalyzeReleasePlan(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasCollabAlert := false
+	for _, w := range anaBefore.Warnings {
+		if strings.Contains(w, "协同遗漏预警") && strings.Contains(w, "ColleagueAlice") {
+			hasCollabAlert = true
+		}
+	}
+	if !hasCollabAlert {
+		t.Fatalf("expected AnalyzeReleasePlan to warn about uncaptured colleague commit, got %v", anaBefore.Warnings)
+	}
+
+	// 1-click AdoptReleaseCollab creates pending_prod task with Collaborative=true & Contributor & ALL commits, and is idempotent!
+	adopted, err := sched.AdoptReleaseCollab(ctx, cand, "v2.5.0")
+	if err != nil || adopted == nil || adopted.Release == nil || !adopted.Release.Collaborative || adopted.Release.Contributor != "ColleagueAlice" || len(adopted.Release.Repos[0].Commits) != 2 {
+		t.Fatalf("unexpected adopted task: %+v err=%v", adopted, err)
+	}
+	adopted2, err := sched.AdoptReleaseCollab(ctx, cand, "v2.5.0")
+	if err != nil || adopted2.ID != adopted.ID {
+		t.Fatalf("expected AdoptReleaseCollab to be idempotent, got %v vs %v (err=%v)", adopted2, adopted.ID, err)
+	}
+
+	// Editing the adopted manifest via form save (omitting Dir/MRID/Commits/Files) must preserve metadata & extract MRID from MRURL!
+	edited, err := sched.SaveReleaseManifest(ctx, domain.SaveReleaseManifestRequest{
+		TaskID: adopted.ID,
+		Batch:  "v2.5.0",
+		Repos: []domain.ReleaseRepoEntry{{
+			Name:   "order-service",
+			Branch: "release-next",
+			Commit: adopted.Release.Repos[0].Commit,
+			MRURL:  "https://codeup.aliyun.com/org/app/order-service/change/88",
+		}},
+		Notes: "人工补充确认",
+	})
+	if err != nil || edited == nil || edited.Release == nil || len(edited.Release.Repos) != 1 {
+		t.Fatalf("SaveReleaseManifest form edit failed: %+v err=%v", edited, err)
+	}
+	edRepo := edited.Release.Repos[0]
+	if edRepo.Dir != repoDir || edRepo.MRID != "88" || len(edRepo.Commits) != 2 || len(edRepo.Files) == 0 {
+		t.Fatalf("expected form save to preserve Dir/Commits/Files and extract MRID=88, got %+v", edRepo)
+	}
+
+	// Re-scanning after adopting & form-editing multi-commit candidate must still return 0 candidates (no N-1 resurfacing!)
+	scanAfter, err := sched.scanReleaseCollabInternal(ctx, false, false, false, nil)
+	if err != nil || len(scanAfter.Candidates) != 0 {
+		t.Fatalf("expected 0 uncaptured candidates after adopting & editing multi-commit colleague candidate, got %+v err=%v", scanAfter.Candidates, err)
+	}
+}

@@ -25,9 +25,10 @@ func isLocalEndpointURL(rawURL string) bool {
 	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
 }
 
-// HelperAIOptions configures a lightweight single-turn AI helper call (DingTalk triage, reply polish, etc.).
+// HelperAIOptions configures a lightweight single-turn AI helper call (DingTalk triage, reply polish, release extract, etc.).
 type HelperAIOptions struct {
 	PreferredEngine  string
+	StrictEngine     bool // when true with a specific PreferredEngine (not "" / "auto"), only try that engine and fail directly if unavailable/errored
 	SystemPrompt     string
 	UserPrompt       string
 	Temperature      float64
@@ -70,10 +71,18 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 
 	var candidates []aiCandidate
 
-	// 0. Zero-dependency Cloud AI Assistant (explicit CloudAI* settings)
-	if strings.TrimSpace(cfg.CloudAIBaseURL) != "" {
+	// 0. Zero-dependency Cloud AI Assistant (explicit CloudAI* or Polish fallback via EffectiveCloudAgentConfig)
+	// Avoid adding both "cloud_ai" and legacy "api" pointing to the exact same PolishBaseURL so fallback never burns 2x timeout on the same endpoint.
+	hasExplicitCloud := strings.TrimSpace(cfg.CloudAIBaseURL) != ""
+	hasLegacyPolish := strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != ""
+	preferLegacyAPI := strings.EqualFold(strings.TrimSpace(opts.PreferredEngine), "api")
+	cloudAddedViaPolish := false
+	if hasExplicitCloud || (hasLegacyPolish && !preferLegacyAPI) {
 		if ca, ready := cfg.EffectiveCloudAgentConfig(); ready {
 			caCopy := ca
+			if !hasExplicitCloud {
+				cloudAddedViaPolish = true
+			}
 			candidates = append(candidates, aiCandidate{
 				key:  string(domain.StationCloudAI),
 				name: "AI 助手（云端 · " + caCopy.Model + "）",
@@ -84,8 +93,8 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		}
 	}
 
-	// 1. Legacy custom polish API (backward compatible with existing PolishBaseURL / PolishAPIKey settings)
-	if strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != "" {
+	// 1. Legacy custom polish API (only when distinct from CloudAI or explicitly preferred as "api")
+	if hasLegacyPolish && !cloudAddedViaPolish {
 		candidates = append(candidates, aiCandidate{
 			key:  "api",
 			name: "自定义 API (" + firstNonEmptyStr(strings.TrimSpace(cfg.PolishModel), "gpt-4o-mini") + ")",
@@ -205,21 +214,26 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		})
 	}
 
-	// Reorder so preferred engine is tried first, keeping others as resilient fallback
+	// Reorder so preferred engine is tried first; in StrictEngine mode, only run the chosen engine
 	pref := strings.TrimSpace(opts.PreferredEngine)
-	if pref != "" {
-		ordered := make([]aiCandidate, 0, len(candidates))
+	if pref != "" && !strings.EqualFold(pref, "auto") {
+		matched := make([]aiCandidate, 0, 1)
+		others := make([]aiCandidate, 0, len(candidates))
 		for _, c := range candidates {
 			if strings.EqualFold(c.key, pref) {
-				ordered = append(ordered, c)
+				matched = append(matched, c)
+			} else {
+				others = append(others, c)
 			}
 		}
-		for _, c := range candidates {
-			if !strings.EqualFold(c.key, pref) {
-				ordered = append(ordered, c)
+		if opts.StrictEngine {
+			if len(matched) == 0 {
+				return "", "", fmt.Errorf("指定的 AI 引擎「%s」当前未就绪或未配置", pref)
 			}
+			candidates = matched
+		} else {
+			candidates = append(matched, others...)
 		}
-		candidates = ordered
 	}
 
 	if len(candidates) == 0 {
@@ -233,7 +247,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		}
 		cCtx, cancel := context.WithTimeout(ctx, timeout)
 		out, err := cand.run(cCtx)
-		timedOut := cCtx.Err() == context.DeadlineExceeded
+		timedOut := ctx.Err() == nil && cCtx.Err() == context.DeadlineExceeded
 		cancel()
 		if err == nil && strings.TrimSpace(out) != "" {
 			return strings.TrimSpace(out), cand.name, nil

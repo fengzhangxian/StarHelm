@@ -2377,6 +2377,48 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.AnalyzeReleasePlan(ctx, p.TaskIDs, useAI)
 
+	case "scanReleaseCollab":
+		var p struct {
+			IncludeAllRepos *bool `json:"includeAllRepos"`
+			FetchRemote     *bool `json:"fetchRemote"`
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		incAll := true
+		if p.IncludeAllRepos != nil {
+			incAll = *p.IncludeAllRepos
+		}
+		fetchRem := true
+		if p.FetchRemote != nil {
+			fetchRem = *p.FetchRemote
+		}
+		return s.sched.ScanReleaseCollab(ctx, incAll, fetchRem)
+
+	case "adoptReleaseCollab":
+		var p struct {
+			Candidate domain.ReleaseCollabCandidate `json:"candidate"`
+			Batch     string                        `json:"batch,omitempty"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.AdoptReleaseCollab(ctx, p.Candidate, p.Batch)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
+	case "parseReleaseCollabText":
+		var req domain.ParseReleaseCollabTextRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.sched.ParseReleaseCollabText(ctx, req)
+
 	case "createReleaseDeployTask":
 		var req domain.CreateReleaseDeployTaskRequest
 		if err := json.Unmarshal(raw, &req); err != nil {

@@ -221,6 +221,7 @@
     try { hideMdHoverTip(); } catch {}
     try { hidePathActPop(); } catch {}
     try { window.StarHelmSmart?.toggleActivityPopover?.(false); } catch {}
+    try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
   }
   function openModalLayer(el) {
     if (!el) return;
@@ -240,6 +241,7 @@
   function closeModalLayer(el) {
     if (!el) return;
     if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
+    try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
     el.classList.remove('open', 'is-stacked-modal');
     el.style.zIndex = '';
     const remaining = [...document.querySelectorAll('.modal-layer.open')];
@@ -385,7 +387,7 @@
   function renderMdInline(raw, taskId, opts) {
     const scopedTid = taskId || ui.selectedId || '';
     const isPlain = Boolean(opts?.plain);
-    let s = esc(raw);
+    let s = esc(String(raw ?? '').replace(/\u0000/g, ''));
     const codeTokens = [];
     const codeRaw = [];
     s = s.replace(/`([^`\n]+)`/g, (_, code) => {
@@ -403,8 +405,11 @@
     const imgTokens = [];
     s = s.replace(/!\[([^\]]{0,240})\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (full, alt, rawTarget) => {
       if (!rawTarget) return full;
-      const cleanAltRaw = restoreCodeRaw(alt) || '图片';
-      const cleanAlt = esc(cleanAltRaw);
+      const cleanAltRaw = restoreCodeRaw(alt) || '';
+      if (isPlain) {
+        return esc(cleanAltRaw ? `[图片: ${cleanAltRaw}]` : '[图片]');
+      }
+      const cleanAlt = esc(cleanAltRaw || '图片');
       const target = restoreCodeRaw(rawTarget);
       const safeTargetAttr = esc(target);
       let html;
@@ -426,7 +431,7 @@
         const key = `local:${scopedTid}:${filePart}`;
         const cached = ui.mediaPreviewCache[key];
         const src = safeImgSrc(cached?.dataUrl || '');
-        const cap = restoreCodeRaw(alt) || baseName || '本地图片';
+        const cap = cleanAltRaw || baseName || '本地图片';
         html = `<span class="md-img-wrap" data-open-local-image="${esc(filePart)}" data-inline-local-path="${esc(filePart)}" data-inline-alt="${esc(cap)}" data-file-task="${esc(scopedTid)}" title="点击放大查看本地图片：${esc(filePart)}"><img data-inline-local-img="${esc(filePart)}" src="${esc(src)}" alt="${esc(cap)}" style="${src ? '' : 'display:none'}" /><span class="md-img-loading" style="${src ? 'display:none' : ''}">${ICONS.image}<span>加载本地图片…</span></span><span class="md-img-cap"><span>${esc(cap)}</span><span>点击放大 / 系统打开</span></span></span>`;
       }
       const idx = imgTokens.push(html) - 1;
@@ -439,7 +444,7 @@
       s = s.replace(/\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)/g, (_, rawLbl, idType, rawResId) => {
         const lbl = restoreCodeRaw(rawLbl).trim();
         const resId = restoreCodeRaw(rawResId).trim();
-        if (!resId) return lbl || '[附件]';
+        if (!resId) return esc(lbl || '[附件]');
         const lowLbl = lbl.toLowerCase();
         const isImg = idType === 'mediaId' && (lbl.includes('图片') || lowLbl.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif|avif)$/i.test(lowLbl));
         if (isImg) {
@@ -468,7 +473,7 @@
         s = s.replace(/\[(?:文件|附件)\][ \t]+([^\r\n\s](?:[^\r\n]{0,180}?[^\r\n\s])?)[ \t]+fileId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/g, (_, rawName, rawId) => {
           const fname = restoreCodeRaw(rawName).trim();
           const fid = restoreCodeRaw(rawId).trim().replace(/[.,;。，；)\]]+$/, '');
-          if (!fid) return fname || '[文件]';
+          if (!fid) return esc(fname || '[文件]');
           const isVideo = /\.(mp4|mov|mkv|avi|webm|m4v|flv|wmv)$/i.test(fname);
           const isAudio = /\.(mp3|wav|m4a|amr|ogg|aac|flac)$/i.test(fname);
           const icon = isVideo ? '🎬' : isAudio ? '🎵' : '📄';
@@ -511,6 +516,7 @@
     }
     // Tokenize Markdown links [label](https://...) BEFORE bare URL linking so nested <a> tags can never happen
     s = s.replace(/\[([^\]]{1,240})\]\((https?:\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, lbl, url) => {
+      if (isPlain) return lbl;
       const cleanUrl = esc(restoreCodeRaw(url));
       const idx = linkTokens.push(`<a class="md-link" href="#" data-open-url="${cleanUrl}">${lbl}</a>`) - 1;
       return `\u0000LINK${idx}\u0000`;
@@ -525,14 +531,16 @@
         return `\u0000LINK${idx}\u0000`;
       });
     }
-    // Safely render inline <br> / <br/> tags BEFORE bare URL and file-path linking so URLs never swallow <br>!
-    s = s.replace(/&lt;br\s*\/?&gt;/gi, '<br />');
-    // Bare https:// links (not already tokenized)
-    s = s.replace(/(^|[\s(>：:])((?:https?:\/\/)[^\s<)"'\u0000]+)/g, (_, pre, url) => {
-      const cleanUrl = esc(restoreCodeRaw(url));
-      const idx = linkTokens.push(`<a class="md-link" href="#" data-open-url="${cleanUrl}">${cleanUrl}</a>`) - 1;
-      return `${pre}\u0000LINK${idx}\u0000`;
-    });
+    // Safely render inline <br> / <br/> tags BEFORE bare URL and file-path linking (flatten to space in compact plain mode!)
+    s = s.replace(/&lt;br\s*\/?&gt;/gi, isPlain ? ' ' : '<br />');
+    // Bare https:// links (not already tokenized; skip inside plain compact contexts where parent may be <label>/<button>)
+    if (!isPlain) {
+      s = s.replace(/(^|[\s(>：:])((?:https?:\/\/)[^\s<)"'\u0000]+)/g, (_, pre, url) => {
+        const cleanUrl = esc(restoreCodeRaw(url));
+        const idx = linkTokens.push(`<a class="md-link" href="#" data-open-url="${cleanUrl}">${cleanUrl}</a>`) - 1;
+        return `${pre}\u0000LINK${idx}\u0000`;
+      });
+    }
     // Bare local file & image paths in prose (D:\repo\shot.png, community/tag.java:66, docs/plan.md)
     if (!isPlain) {
       s = s.replace(BARE_FILE_PATH_RE, (full, pre, candidate) => {
@@ -667,13 +675,17 @@
       str = str.replace(/\[(图片|视频|语音)(?:消息)?\][ \t]*(?:[^\r\n\s](?:[^\r\n]{0,120}?[^\r\n\s])?[ \t]+)?mediaId[:：=][ \t]*\S+/g, '[$1]');
     }
     return str
-      .replace(/\[([^\]]{1,240})\]\((?:https?:\/\/|file:\/\/\/)[^)\s]+\)/g, '$1')
+      .replace(/!\[([^\]]{0,240})\]\([^)\s]*\)/g, (_, a) => a.trim() ? `[图片: ${a.trim()}]` : '[图片]')
+      .replace(/\[([^\]]{1,240})\]\([^)\s]+\)/g, '$1')
       .replace(/(^|\n)[ \t]*[-─━═]{3,}[ \t]*(?=\n|$)/g, ' ')
       .replace(/(^|\n)[ \t]*\|?(?:[ \t]*:?-{2,}:?[ \t]*\|)+(?:[ \t]*:?-{2,}:?[ \t]*)?\|?[ \t]*(?=\n|$)/g, ' ')
       .replace(/(^|\n)\s*#{1,6}\s+/g, '$1')
       .replace(/\s+#{1,6}\s+/g, ' ')
       .replace(/(^|\n)\s*[-*•>]\s+/g, '$1')
       .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/~~([^~]+)~~/g, '$1')
+      .replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s)）.,;:!?，。；：！？]|$)/g, '$1$2')
       .replace(/`([^`]+)`/g, '$1')
       .replace(/\s*\|\s*/g, ' · ')
       .replace(/\s+/g, ' ')
@@ -1728,7 +1740,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           return JSON.stringify([cp.id, cp.kind, cp.title, cp.prompt, cp.context || '', cp.command || '', Boolean(cp.multiSelect), cp.options || [], outStep ? fastHashStr(String(outStep.title)) : '', scrSig]);
         };
         if (mkSig(prevCpTask) !== mkSig(curCpTask)) {
-          $('#cpModalTitle').textContent = curCpTask.activeCheckpoint.title || '智能体需要你拍板';
+          $('#cpModalTitle').innerHTML = renderMdInline(curCpTask.activeCheckpoint.title || '智能体需要你拍板', curCpTask.id, { plain: true });
           // Drop stale selections that are no longer in the updated real option list
           const validOpts = new Set(curCpTask.activeCheckpoint.options || []);
           if (Array.isArray(ui.cpSelectedByTask[curCpTask.id])) {
@@ -2553,7 +2565,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <button type="button" class="sb-mini-act" id="btnRefreshSmartRec" ${loading ? 'disabled' : ''}>${loading ? '分析中…' : '重新分析'}</button>
         </div>
         <div class="smart-rec-hd-meta">
-          ${rec?.summary ? esc(rec.summary) : `基于当前 ${inboxTasks.length} 条待派发任务的模块关联与质量护栏自动分组`}
+          ${rec?.summary ? renderMdInline(rec.summary, '', { plain: true }) : `基于当前 ${inboxTasks.length} 条待派发任务的模块关联与质量护栏自动分组`}
         </div>
         ${rec?.engine ? `<div class="smart-rec-engine">${esc(rec.engine)}${rec.generatedAt ? ' · ' + esc(rec.generatedAt) : ''}</div>` : ''}
       </div>`;
@@ -2585,8 +2597,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <span class="smart-rec-title" title="${esc(g.title)}">${esc(g.title)}</span>
             <span class="smart-rec-cnt">${g.validTasks.length} 项</span>
           </div>
-          <div class="smart-rec-reason">${esc(g.reason)}</div>
-          ${g.riskNote ? `<div class="smart-rec-risk">⚠ ${esc(g.riskNote)}</div>` : ''}
+          <div class="smart-rec-reason">${renderMdInline(g.reason, '', { plain: true })}</div>
+          ${g.riskNote ? `<div class="smart-rec-risk">⚠ ${renderMdInline(g.riskNote, '', { plain: true })}</div>` : ''}
           <div class="smart-rec-tasks">
             ${g.validTasks.map((t, i) => `
               <button type="button" class="smart-rec-task-row${ui.selectedId === t.id ? ' is-sel' : ''}" data-select="${esc(t.id)}" title="${esc(t.title)}">
@@ -6000,17 +6012,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return k === 'THINK' || k === 'TOOL' || k === 'CMD' || k === 'EDIT';
   }
 
-  function renderWorkItemHTML(s, isLiveCur) {
+  function renderWorkItemHTML(s, isLiveCur, taskId = '') {
     const liveCur = isLiveCur ? '<span class="blink-cur"></span>' : '';
     const kCls = stepKindClass(s.kind);
     const kLbl = STEP_KIND_ZH[s.kind] || s.kind;
+    const isThink = String(s.kind || '').toUpperCase() === 'THINK';
+    const txtHtml = isThink ? renderMdInline(s.title, taskId, { plain: true }) : esc(s.title);
     const diff = s.diff
       ? `<div class="t3-wl-diff">${s.diff.split('\n').map(l => l.startsWith('+') ? `<span class="d-add">${esc(l)}</span>` : l.startsWith('-') ? `<span class="d-del">${esc(l)}</span>` : esc(l)).join('\n')}</div>`
       : '';
     return `<div class="t3-wl-item ${kCls}">
       <div class="t3-wl-row">
         <span class="step-k ${kCls}">${esc(kLbl)}</span>
-        <span class="t3-wl-txt">${esc(s.title)}${liveCur}</span>
+        <span class="t3-wl-txt">${txtHtml}${liveCur}</span>
         ${s.ts ? `<span class="t3-wl-ts">${esc(s.ts)}</span>` : ''}
       </div>
       ${diff}
@@ -6027,7 +6041,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (counts.EDIT) parts.push(`${counts.EDIT} 次修改`);
     const last = items[items.length - 1];
     const title = isActiveRunning ? `正在执行 · ${STEP_KIND_ZH[last?.kind] || '处理中'}` : `执行过程 · ${items.length} 步`;
-    const meta = parts.join(' · ') + (last?.title ? ` — ${last.title}` : '');
+    const meta = parts.join(' · ') + (last?.title ? ` — ${stripMdPlain(last.title)}` : '');
     const isOpen = isActiveRunning || ui.openWorklogs.has(blockKey);
     const chev = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
     return `<details class="t3-worklog" data-wl-key="${esc(blockKey)}"${isOpen ? ' open' : ''}>
@@ -6038,7 +6052,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <span class="t3-wl-meta">${esc(meta)}</span>
         ${last?.ts ? `<span class="t3-wl-ts">${esc(last.ts)}</span>` : ''}
       </summary>
-      <div class="t3-worklog-list">${items.map((s, idx) => renderWorkItemHTML(s, isActiveRunning && idx === items.length - 1)).join('')}</div>
+      <div class="t3-worklog-list">${items.map((s, idx) => renderWorkItemHTML(s, isActiveRunning && idx === items.length - 1, taskId)).join('')}</div>
     </details>`;
   }
 
@@ -6055,7 +6069,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `<div class="t3-sys-pill">${s.ts ? `${esc(s.ts)} · ` : ''}终端命令：${esc(tr)}</div>`;
       }
       return `<div class="t3-user-turn">
-        <div class="t3-user-bubble">${esc(s.title)}</div>
+        <div class="t3-user-bubble md-prose">${renderMarkdown(s.title, t?.id || '')}</div>
         ${s.ts ? `<span class="t3-turn-ts">${esc(s.ts)}</span>` : ''}
       </div>`;
     }
@@ -6344,12 +6358,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return false;
   }
   function commentSnippet(content) {
-    const plain = String(content || '')
-      .replace(/^>\s?.*$/gm, '')
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, '[图片]')
-      .replace(/[#*`~]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const cleaned = String(content || '').replace(/^>\s?.*$/gm, '');
+    const plain = stripMdPlain(cleaned).replace(/\s+/g, ' ').trim();
     return plain.length > 56 ? plain.slice(0, 56) + '…' : plain;
   }
 
@@ -7351,7 +7361,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   ${ev.statusName ? `<span class="notice-hist-tag status">${esc(ev.statusName)}</span>` : ''}
                   ${ev.createdAt ? `<span class="notice-hist-time">${esc(formatSourceNoticeTime(ev.createdAt))}</span>` : ''}
                 </div>
-                <div class="notice-hist-msg">${esc(ev.message)}</div>
+                <div class="notice-hist-msg">${renderMdInline(ev.message, t.id)}</div>
               </div>
               <div class="notice-hist-acts">
                 ${!isCurrentActive ? `<button type="button" class="btn" data-restore-notice="${esc(t.id)}" data-notice-id="${esc(ev.id)}" style="height:23px;font-size:11px" title="恢复此条通知到顶部提醒栏以便继续处理">恢复提醒</button>` : ''}
@@ -7428,7 +7438,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const inboxDot = inboxTone === 'danger' ? 'err' : inboxTone === 'info' ? 'run' : 'warn';
       const inboxBanner = t.sourceChanged ? `
         <div class="banner-strip is-${inboxTone}">
-          <span class="banner-msg" title="${esc(t.sourceUpdateMsg || '')}"><i class="s-dot ${inboxDot}" style="margin-right:6px"></i>${esc(t.sourceUpdateMsg || '来源侧有新进展')}</span>
+          <span class="banner-msg" title="${esc(stripMdPlain(t.sourceUpdateMsg || ''))}"><i class="s-dot ${inboxDot}" style="margin-right:6px"></i>${renderMdInline(t.sourceUpdateMsg || '来源侧有新进展', t.id, { plain: true })}</span>
           <div class="banner-acts">
             ${(t.sourceEvents || []).length ? `<button type="button" class="btn" data-toggle-notice-hist="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px">历史 (${(t.sourceEvents || []).length})</button>` : ''}
             <button type="button" class="btn" data-dismiss-upd="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="忽略并收起到来源历史（随时可找回）">忽略</button>
@@ -7523,7 +7533,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const bannerDot = bannerTone === 'danger' ? 'err' : bannerTone === 'info' ? 'run' : 'warn';
     const sourceBanner = t.sourceChanged ? `
       <div class="banner-strip is-${bannerTone}">
-        <span class="banner-msg" title="${esc(updMsg || '来源侧有新进展')}"><i class="s-dot ${bannerDot}" style="margin-right:6px"></i>${esc(updMsg || '来源侧有新进展')}</span>
+        <span class="banner-msg" title="${esc(stripMdPlain(updMsg || '来源侧有新进展'))}"><i class="s-dot ${bannerDot}" style="margin-right:6px"></i>${renderMdInline(updMsg || '来源侧有新进展', t.id, { plain: true })}</span>
         <div class="banner-acts">
           ${smartBannerAction}
           ${noticeHistCount > 0 ? `<button type="button" class="btn" data-toggle-notice-hist="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="查看全部来源变更通知历史">历史 (${noticeHistCount})</button>` : ''}
@@ -7545,7 +7555,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       callout = `
         <div class="action-card warn">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <h4><i class="s-dot warn"></i>${t.st === 'paused' ? '超时已暂停（补答后自动重新排队恢复）' : esc(cp?.title || '智能体需要你拍板')}</h4>
+            <h4><i class="s-dot warn"></i>${t.st === 'paused' ? '超时已暂停（补答后自动重新排队恢复）' : renderMdInline(cp?.title || '智能体需要你拍板', t.id, { plain: true })}</h4>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn primary" data-open-cp-modal="${esc(t.id)}" style="height:26px;font-size:11.5px">${isMultiInline ? '打开多选决策弹窗（支持多选/贴图）' : '打开居中决策弹窗（支持贴图/拖文件/多选）'}</button>
             </div>
@@ -7665,7 +7675,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 </div>
                 <div class="review-md-body">${renderMarkdown(t.summary || '智能体已报告完成，请核对改动和验证输出。', t.id)}</div>
               </div>` : ''}
-            ${t.verifyResult ? `<div style="font-size:11.5px;color:var(--text-2)">验证结果：${esc(t.verifyResult)}</div>` : ''}
+            ${t.verifyResult ? `<div style="font-size:11.5px;color:var(--text-2)">验证结果：${renderMdInline(t.verifyResult, t.id)}</div>` : ''}
             ${canWB ? `
               ${t.source === 'yunxiao' && !(Array.isArray(t.subtasks) && t.subtasks.length > 0) ? (() => {
                 const cachedSt = ui.taskMetaCache[t.id]?.statuses || [];
@@ -8214,7 +8224,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else {
       const draft = ui.drafts['mchat:' + t.id] || '';
       const alertStrip = t.st === 'needs_me'
-        ? `<div class="m-inline-alert is-warn"><span>卡点待拍板：${esc(t.activeCheckpoint?.title || t.activeCheckpoint?.prompt || '智能体等待你的确认')}</span><button type="button" class="sb-mini-act" data-open-cp-modal="${esc(t.id)}">处理卡点</button></div>`
+        ? `<div class="m-inline-alert is-warn"><span>卡点待拍板：${esc(stripMdPlain(t.activeCheckpoint?.title || t.activeCheckpoint?.prompt || '智能体等待你的确认'))}</span><button type="button" class="sb-mini-act" data-open-cp-modal="${esc(t.id)}">处理卡点</button></div>`
         : t.st === 'review'
           ? `<div class="m-inline-alert is-ok"><span>执行完毕待验收</span><button type="button" class="sb-mini-act" data-focus-task="${esc(t.id)}">去验收 →</button></div>`
           : '';
@@ -8508,14 +8518,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (isWorkStepKind(payload.kind) && lastEl && lastEl.classList.contains('t3-worklog')) {
       const listEl = lastEl.querySelector('.t3-worklog-list');
       if (listEl) {
-        listEl.insertAdjacentHTML('beforeend', renderWorkItemHTML(payload, t.st === 'running'));
+        listEl.insertAdjacentHTML('beforeend', renderWorkItemHTML(payload, t.st === 'running', t.id));
         while (listEl.children.length > 150) listEl.firstElementChild.remove();
         const cnt = listEl.children.length;
         const titleEl = lastEl.querySelector('.t3-wl-title');
         const metaEl = lastEl.querySelector('.t3-wl-meta');
         const tsEl = lastEl.querySelector('.t3-wl-ts');
         if (titleEl) titleEl.textContent = t.st === 'running' ? `正在执行 · ${STEP_KIND_ZH[payload.kind] || '处理中'}` : `执行过程 · ${cnt} 步`;
-        if (metaEl) metaEl.textContent = `${cnt} 步 — ${payload.title}`;
+        if (metaEl) metaEl.textContent = `${cnt} 步 — ${stripMdPlain(payload.title || '')}`;
         if (tsEl && payload.ts) tsEl.textContent = payload.ts;
       }
     } else if (isWorkStepKind(payload.kind)) {
@@ -10494,7 +10504,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${isNative && rt?.logs?.length ? `
             <div style="display:flex;flex-direction:column;gap:3px;padding-top:6px;margin-top:4px;border-top:1px solid var(--line);font-size:11px;color:var(--text-3)">
               <div style="font-weight:600;color:var(--text-2)">最近智能体判定记录</div>
-              ${rt.logs.slice(0, 5).map(l => `<div>• <span style="font-family:var(--font-mono)">${esc(l.time)}</span> [${esc(actTagMap[l.action] || l.action)}] <strong>${esc(l.channel)}</strong> · ${esc(l.sender)} — ${esc(l.summary)}${l.engine ? ` <span style="opacity:.7">(${esc(l.engine)})</span>` : ''}</div>`).join('')}
+              ${rt.logs.slice(0, 5).map(l => `<div>• <span style="font-family:var(--font-mono)">${esc(l.time)}</span> [${esc(actTagMap[l.action] || l.action)}] <strong>${esc(l.channel)}</strong> · ${esc(l.sender)} — ${renderMdInline(l.summary, '', { plain: true })}${l.engine ? ` <span style="opacity:.7">(${esc(l.engine)})</span>` : ''}</div>`).join('')}
             </div>` : ''}
         </div>
         <div class="s-row">
@@ -14066,7 +14076,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (chatBody) {
         const label = txt || `（已附 ${staged.length} 个文件）`;
         chatBody.insertAdjacentHTML('beforeend',
-          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble">${esc(label)}</div><span class="t3-turn-ts">刚刚</span></div>` +
+          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble md-prose">${renderMarkdown(label, tid)}</div><span class="t3-turn-ts">刚刚</span></div>` +
           `<div class="t3-pending-pill"><i class="s-dot run pulse"></i><span>正在送达并等待响应…</span></div>`);
         pinScrollToBottom(chatBody);
       }
@@ -14646,7 +14656,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (spine && !spine.querySelector('.term-shell')) {
         const label = txt || `（已附 ${staged.length} 个文件）`;
         spine.insertAdjacentHTML('beforeend',
-          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble">${esc(label)}</div><span class="t3-turn-ts">刚刚</span></div>` +
+          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble md-prose">${renderMarkdown(label, tid)}</div><span class="t3-turn-ts">刚刚</span></div>` +
           `<div class="t3-pending-pill"><i class="s-dot run pulse"></i><span>正在送达并等待响应…</span></div>`);
         if (sc) pinScrollToBottom(sc);
       }
@@ -14809,6 +14819,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const ouUrl = e.target.closest('[data-open-url]');
     if (ouUrl) {
       e.preventDefault();
+      e.stopPropagation();
       if (ouUrl.closest('.md-wysiwyg')) return;
       try { await callBackend('openExternalURL', { url: ouUrl.dataset.openUrl }); } catch (err) { toast(err?.message || String(err)); }
       return;
@@ -16772,7 +16783,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest' });
 
     refreshCheckpointSwitcher();
-    $('#cpModalTitle').textContent = t.activeCheckpoint.title || '智能体需要你拍板';
+    $('#cpModalTitle').innerHTML = renderMdInline(t.activeCheckpoint.title || '智能体需要你拍板', t.id, { plain: true });
     $('#cpModalSub').textContent = `当前任务：${t.title} · 工位：${t.bayName || t.bay || '-'}`;
     renderCheckpointModalBody(false);
     window.StarHelmSmart?.loadCheckpointAdvice?.(t.id);
@@ -16899,7 +16910,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${recentWorkSteps.length ? `
               <details class="cp-ctx-det">
                 <summary>最近执行轨迹（${recentWorkSteps.length} 条）</summary>
-                <div class="cp-ctx-steps">${recentWorkSteps.map(s => `<div><span class="cp-step-ts">[${esc(s.ts)}]</span><strong>${esc(s.kind)}</strong> ${esc(s.title)}</div>`).join('')}</div>
+                <div class="cp-ctx-steps">${recentWorkSteps.map(s => `<div><span class="cp-step-ts">[${esc(s.ts)}]</span><strong>${esc(s.kind)}</strong> ${(s.kind === 'THINK' || s.kind === 'USER') ? renderMdInline(s.title, t.id, { plain: true }) : esc(s.title)}</div>`).join('')}</div>
               </details>
             ` : ''}
             ${files.length ? `
@@ -17818,7 +17829,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!payload || !payload.taskId) return;
     const host = $('#incomingToastHost');
     if (!host) {
-      toast(`${payload.author || '同事'} ${payload.kind === 'edited' ? '更新了评论' : '发表了新评论'}：${payload.snippet || ''}`);
+      toast(`${payload.author || '同事'} ${payload.kind === 'edited' ? '更新了评论' : '发表了新评论'}：${stripMdPlain(payload.snippet || '')}`);
       return;
     }
     const sec = ui.snap?.settings?.incomingToastSec ?? 6;
@@ -17836,7 +17847,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span>${esc(payload.author || '同事')} · ${esc(payload.sourceKey || '云效')}</span>
         </div>
         <div class="it-item-title">${esc(payload.taskTitle || '云效任务')}</div>
-        ${payload.snippet ? `<div style="font-size:11.5px;color:var(--text-2);line-height:1.45">${esc(payload.snippet)}</div>` : ''}
+        ${payload.snippet ? `<div style="font-size:11.5px;color:var(--text-2);line-height:1.45">${renderMdInline(payload.snippet, payload.taskId, { plain: true })}</div>` : ''}
       </div>
       <div class="it-ft">
         <span style="font-size:11px;color:var(--text-3)">已自动同步最新评论</span>
@@ -17944,7 +17955,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         <div class="outcome-reader-body md-prose">${renderMarkdown(t.summary, t.id)}</div>
         <div class="modal-ft">
-          <span style="font-size:11.5px;color:var(--text-3)">${t.verifyResult ? `验证记录：${esc(t.verifyResult)}` : '按 Esc 或点击空白区域关闭阅读大窗'}</span>
+          <span style="font-size:11.5px;color:var(--text-3)">${t.verifyResult ? `验证记录：${renderMdInline(t.verifyResult, t.id, { plain: true })}` : '按 Esc 或点击空白区域关闭阅读大窗'}</span>
           <button type="button" class="btn" data-close-outcome-modal="1">关闭</button>
         </div>
       </div>`;
@@ -22616,7 +22627,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               </div>
               ${run.taskId ? `<button type="button" class="sb-mini-act" data-auto-jump-task="${esc(run.taskId)}">查看任务终端 →</button>` : ''}
             </div>
-            ${run.summary ? `<div class="auto-run-sum">${esc(run.summary)}</div>` : ''}
+            ${run.summary ? `<div class="auto-run-sum md-prose">${renderMarkdown(run.summary, run.taskId || '')}</div>` : ''}
             ${run.error ? `<div style="font-size:11.5px;color:var(--danger)">错误：${esc(run.error)}</div>` : ''}
             ${cbPills ? `<div class="auto-cb-pills">${cbPills}</div>` : ''}
           </div>`;
@@ -22679,6 +22690,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const ds = $('#autoStudio .auto-detail-scroll');
       if (ds) ds.scrollTop = prevDetailScroll;
     }
+    hydrateInlineImages(stage);
   }
 
   document.addEventListener('click', async e => {
@@ -22979,7 +22991,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
-    ui, $, $$, esc,
+    ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
     callBackend, setSnapshot, refreshSnapshot, toast,
     activatePanel, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss,

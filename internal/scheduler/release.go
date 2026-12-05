@@ -26,7 +26,7 @@ var (
 	relConfigFileRe   = regexp.MustCompile(`(?i)(?:apollo|application[\w\-]*\.(?:ya?ml|properties)|config[\w\-]*\.(?:ya?ml|json|toml|ini|properties)|\.env(?:\.\w+)?|nginx[\w\-]*\.conf|settings\.ya?ml|values[\w\-]*\.ya?ml)$`)
 	relConfigLineRe   = regexp.MustCompile(`(?i)(?:apollo|配置中心|新增配置|修改配置|配置项|环境变量|nginx\s*配置|开关配置|config\s*key)`)
 	relMigFileRe      = regexp.MustCompile(`(?i)(?:\.sql$|migrations?[/\\]|flyway|liquibase|schema[\w\-]*\.sql)`)
-	relMigLineRe      = regexp.MustCompile(`(?i)(?:执行\s*sql|数据库变更|建表|加字段|新增字段|索引变更|数据迁移|刷数据|初始化脚本|迁移脚本)`)
+	relMigLineRe      = regexp.MustCompile(`(?i)(?:执行\s*sql|sql\s*脚本|\b[\w./-]+\.sql\b|数据库变更|建表|加字段|新增字段|索引变更|数据迁移|刷数据|初始化脚本|迁移脚本)`)
 	relDepLineRe      = regexp.MustCompile(`(?i)(?:先发|后发|发布顺序|上线顺序|发版顺序|依赖服务|服务依赖|重启.{0,8}服务|前置条件|注意顺序)`)
 	relVerifyLineRe   = regexp.MustCompile(`(?i)(?:回归|验收要点|线上验证|发布后检查|验证点|冒烟|实测|单元测试|全部通过)`)
 	relConfigAssignRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9_.\-]{1,64})\s*[:=：]\s*[^\s,，;；)）]+`)
@@ -174,7 +174,7 @@ func relExtractLinesByPattern(text string, re *regexp.Regexp, maxN int) []string
 	var out []string
 	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		line := relCleanMarkdownLine(raw)
-		if len([]rune(line)) < 4 {
+		if len([]rune(line)) < 4 || strings.HasSuffix(line, "：") || strings.HasSuffix(line, ":") {
 			continue
 		}
 		if re.MatchString(line) {
@@ -220,7 +220,7 @@ func relExtractLinesByPatternSafe(text string, re *regexp.Regexp, maxN int, reje
 	var out []string
 	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		line := relCleanMarkdownLine(raw)
-		if len([]rune(line)) < 4 {
+		if len([]rune(line)) < 4 || strings.HasSuffix(line, "：") || strings.HasSuffix(line, ":") {
 			continue
 		}
 		if rejectNegation && relIsNegatedLine(line) {
@@ -480,6 +480,31 @@ func relExtractDeliveryFromSummary(summary, workspacePath string, knownRepoDirs 
 	return out, relDedupeStrings(extraVerifies, 4)
 }
 
+func relIsOpaqueOrInternalID(id string) bool {
+	s := strings.TrimSpace(id)
+	if s == "" {
+		return true
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "tsk_") || strings.HasPrefix(low, "loc_") || strings.HasPrefix(low, "batch_") || strings.HasPrefix(low, "rel_") {
+		return true
+	}
+	// Long pure hex IDs (e.g. Yunxiao 24-char workitem UUIDs like 10daf15a0e8af40aa05c5838c7) are internal machine IDs.
+	if len(s) >= 20 {
+		allHex := true
+		for _, r := range s {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			return true
+		}
+	}
+	return false
+}
+
 func relBuildOrigins(t domain.Task, taskByID map[string]domain.Task) []domain.ReleaseOriginRef {
 	// Parse "### N. [SourceLabel] Title\n原任务链接：https://..." sections from batch task Description.
 	type parsedOrigin struct {
@@ -526,7 +551,9 @@ func relBuildOrigins(t domain.Task, taskByID map[string]domain.Task) []domain.Re
 				if ref.SourceLabel == "" {
 					ref.SourceLabel = strings.TrimSpace(orig.SourceLabel)
 				}
-				ref.ExternalID = strings.TrimSpace(orig.ExternalID)
+				if !relIsOpaqueOrInternalID(orig.ExternalID) {
+					ref.ExternalID = strings.TrimSpace(orig.ExternalID)
+				}
 				ref.SourceURL = strings.TrimSpace(orig.SourceURL)
 				ref.Requester = strings.TrimSpace(orig.SourceRequester)
 			}
@@ -557,7 +584,7 @@ func relBuildOrigins(t domain.Task, taskByID map[string]domain.Task) []domain.Re
 
 	// Single task origin
 	extID := strings.TrimSpace(t.ExternalID)
-	if extID == t.ID {
+	if extID == t.ID || relIsOpaqueOrInternalID(extID) {
 		extID = ""
 		if tm := relTicketIDRe.FindStringSubmatch(t.SourceLabel + " " + t.Title); len(tm) >= 2 {
 			extID = tm[1]
@@ -1062,35 +1089,81 @@ func mergeAIExtractedManifest(t domain.Task, base domain.ReleaseRecord, raw, eng
 	return next, true
 }
 
-func (s *Scheduler) extractReleaseManifestWithAI(ctx context.Context, t domain.Task, base domain.ReleaseRecord) domain.ReleaseRecord {
-	if s == nil || s.store == nil || strings.TrimSpace(t.Summary) == "" {
-		return base
+func (s *Scheduler) extractReleaseManifestWithAI(ctx context.Context, t domain.Task, base domain.ReleaseRecord, timeout time.Duration, enginePref string, forceAI bool, strictEngine bool) (domain.ReleaseRecord, error) {
+	if s == nil || s.store == nil {
+		if forceAI {
+			return base, errors.New("调度器未初始化，无法执行 AI 提炼")
+		}
+		return base, nil
+	}
+	hasContext := strings.TrimSpace(t.Summary) != "" || strings.TrimSpace(t.Description) != "" || len(base.Repos) > 0 || len(base.Files) > 0 || len(t.Subtasks) > 0
+	if !hasContext {
+		if forceAI {
+			return base, errors.New("该任务缺少交付总结与需求上下文，无法进行 AI 提炼")
+		}
+		return base, nil
 	}
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil {
-		return base
+		if forceAI {
+			return base, fmt.Errorf("读取配置失败：%w", err)
+		}
+		return base, nil
 	}
 	stations := s.intelSnapshotStations()
 	if !intelHasReadyAI(cfg, stations) {
-		return base
+		if forceAI {
+			return base, errors.New("当前没有可用的 AI 引擎，请先配置云端 AI 或确保本地 AI CLI 已就绪")
+		}
+		return base, nil
 	}
-	aiCtx, cancel := context.WithTimeout(ctx, 24*time.Second)
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	pref := strings.TrimSpace(enginePref)
+	pinnedEngine := pref != "" && !strings.EqualFold(pref, "auto")
+	strict := pinnedEngine && strictEngine
+	if !pinnedEngine {
+		pref = intelPreferredEngine(cfg)
+	}
+	totalBudget := timeout + 6*time.Second
+	if !strict {
+		totalBudget = timeout*2 + 8*time.Second
+	}
+	aiCtx, cancel := context.WithTimeout(ctx, totalBudget)
 	defer cancel()
 	raw, engine, aiErr := sources.RunUnifiedHelperAI(aiCtx, cfg, stations, sources.HelperAIOptions{
-		PreferredEngine:  intelPreferredEngine(cfg),
+		PreferredEngine:  pref,
+		StrictEngine:     strict,
 		SystemPrompt:     "你是严谨的发布工程专家。请严格依据交付总结与 Git 事实提炼准确、零幻觉的生产发布清单，只输出合法 JSON 对象。",
 		UserPrompt:       buildReleaseExtractPrompt(t, base),
 		Temperature:      0.1,
-		Timeout:          22 * time.Second,
+		Timeout:          timeout,
 		BackgroundBudget: false,
 	})
 	if aiErr != nil || strings.TrimSpace(raw) == "" {
-		return base
+		errTxt := "AI 调用未返回有效内容"
+		if aiErr != nil {
+			errTxt = strings.TrimSpace(aiErr.Error())
+		}
+		if forceAI {
+			return base, fmt.Errorf("强制 AI 提炼失败：%s", errTxt)
+		}
+		shortErr := errTxt
+		if len([]rune(shortErr)) > 80 {
+			shortErr = string([]rune(shortErr)[:80]) + "…"
+		}
+		base.ExtractWarnings = relDedupeStrings(append([]string{"AI 提炼失败（" + shortErr + "），已回退本地规则提炼，建议人工核对"}, base.ExtractWarnings...), 6)
+		return base, nil
 	}
 	if merged, ok := mergeAIExtractedManifest(t, base, raw, engine); ok {
-		return merged
+		return merged, nil
 	}
-	return base
+	if forceAI {
+		return base, fmt.Errorf("AI（%s）返回的内容不是有效 JSON，已中止覆盖（强制 AI 模式）", strings.TrimSpace(engine))
+	}
+	base.ExtractWarnings = relDedupeStrings(append([]string{"AI 返回格式非有效 JSON，已回退本地规则提炼，建议人工核对"}, base.ExtractWarnings...), 6)
+	return base, nil
 }
 
 func (s *Scheduler) canRunHelperAI(ctx context.Context) bool {
@@ -1105,14 +1178,14 @@ func (s *Scheduler) canRunHelperAI(ctx context.Context) bool {
 }
 
 func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil || t.Release == nil || t.Release.UserEdited || t.Release.ManualEntry {
 		return
 	}
 	base := *t.Release
-	refined := s.extractReleaseManifestWithAI(ctx, *t, base)
+	refined, _ := s.extractReleaseManifestWithAI(ctx, *t, base, 40*time.Second, "", false, false)
 	refined.Refining = false
 	mutated := false
 	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
@@ -1128,6 +1201,12 @@ func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
 		refined.Batch = cur.Release.Batch
 		refined.Notes = cur.Release.Notes
 		refined.DirectProd = cur.Release.DirectProd
+		refined.ManualEntry = cur.Release.ManualEntry
+		refined.Collaborative = cur.Release.Collaborative
+		refined.Contributor = cur.Release.Contributor
+		refined.CollabCandidateID = cur.Release.CollabCandidateID
+		refined.DeployMode = cur.Release.DeployMode
+		refined.SourceTaskIDs = cur.Release.SourceTaskIDs
 		refined.Blocked = cur.Release.Blocked
 		refined.BlockedReason = cur.Release.BlockedReason
 		refined.StagedAt = cur.Release.StagedAt
@@ -1282,6 +1361,8 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 			Batch:          strings.TrimSpace(req.Batch),
 			DirectProd:     req.DirectProd,
 			ManualEntry:    true,
+			Collaborative:  req.Collaborative || strings.TrimSpace(req.Contributor) != "",
+			Contributor:    strings.TrimSpace(req.Contributor),
 			Repos:          req.Repos,
 			Configs:        relDedupeStrings(req.Configs, 24),
 			Migrations:     relDedupeStrings(req.Migrations, 24),
@@ -1303,12 +1384,17 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 			rec.Files = relDedupeStrings(append(rec.Files, r.Files...), 120)
 		}
 		manID := "rel_" + uuid.NewString()[:8]
+		manSrcLbl := "手动登记发布项"
+		if contrib := strings.TrimSpace(req.Contributor); contrib != "" {
+			manSrcLbl = "协同 · " + contrib
+		}
 		t := domain.Task{
-			ID:          manID,
-			ExternalID:  manID,
-			Source:      domain.SourceLocal,
-			SourceLabel: "手动登记发布项",
-			Title:       title,
+			ID:              manID,
+			ExternalID:      manID,
+			Source:          domain.SourceLocal,
+			SourceLabel:     manSrcLbl,
+			SourceRequester: strings.TrimSpace(req.Contributor),
+			Title:           title,
 			Description: strings.TrimSpace(req.Notes),
 			Summary:     strings.TrimSpace(req.Notes),
 			Status:      domain.StatusDone,
@@ -1340,17 +1426,12 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 
 	var autoExtracted *domain.ReleaseRecord
 	if req.AutoExtract {
-		// Explicit user re-extract: rebuild cleanly from scratch with AI-first extraction + rule fallback!
+		// Explicit user re-extract: rebuild cleanly from scratch with AI-first (or ForceAI) extraction!
 		b := s.buildAutoReleaseManifest(ctx, *t, nil)
-		b = s.extractReleaseManifestWithAI(ctx, *t, b)
-		if t.Release != nil {
-			b.Stage = t.Release.Stage
-			b.Batch = t.Release.Batch
-			b.Notes = t.Release.Notes
-			b.DirectProd = t.Release.DirectProd
-			b.StagedAt = t.Release.StagedAt
-			b.ReleasedAt = t.Release.ReleasedAt
-			b.ReleaseTag = t.Release.ReleaseTag
+		var aiErr error
+		b, aiErr = s.extractReleaseManifestWithAI(ctx, *t, b, 50*time.Second, req.AIEngine, req.ForceAI, req.StrictEngine)
+		if aiErr != nil {
+			return nil, aiErr
 		}
 		b.UserEdited = false
 		b.VerifiedByUser = false
@@ -1366,6 +1447,24 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 		var base domain.ReleaseRecord
 		if autoExtracted != nil && (req.AutoExtract || cur.Release == nil) {
 			base = *autoExtracted
+			// Preserve all live ownership, lifecycle, and collaborative fields from current DB state (avoids clobbering concurrent edits!)
+			if cur.Release != nil {
+				base.Stage = cur.Release.Stage
+				base.Batch = cur.Release.Batch
+				base.Notes = cur.Release.Notes
+				base.DirectProd = cur.Release.DirectProd
+				base.ManualEntry = cur.Release.ManualEntry
+				base.Collaborative = cur.Release.Collaborative
+				base.Contributor = cur.Release.Contributor
+				base.CollabCandidateID = cur.Release.CollabCandidateID
+				base.Blocked = cur.Release.Blocked
+				base.BlockedReason = cur.Release.BlockedReason
+				base.DeployMode = cur.Release.DeployMode
+				base.SourceTaskIDs = cur.Release.SourceTaskIDs
+				base.StagedAt = cur.Release.StagedAt
+				base.ReleasedAt = cur.Release.ReleasedAt
+				base.ReleaseTag = cur.Release.ReleaseTag
+			}
 		} else if cur.Release != nil {
 			base = *cur.Release
 		}
@@ -1399,11 +1498,59 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 				base.Batch = strings.TrimSpace(req.Batch)
 			}
 			if req.Repos != nil {
-				base.Repos = req.Repos
-				var fAll []string
-				for _, r := range req.Repos {
-					fAll = append(fAll, r.Files...)
+				// Preserve existing Dir, MRID, Files, and multi-commit Commits when the UI manifest form omits them!
+				oldByName := map[string]domain.ReleaseRepoEntry{}
+				oldByNameBranch := map[string]domain.ReleaseRepoEntry{}
+				for _, oldR := range base.Repos {
+					nk := strings.ToLower(strings.TrimSpace(oldR.Name))
+					if nk != "" {
+						if _, ok := oldByName[nk]; !ok {
+							oldByName[nk] = oldR
+						}
+						oldByNameBranch[nk+"|"+strings.ToLower(strings.TrimSpace(oldR.Branch))] = oldR
+					}
 				}
+				mergedRepos := make([]domain.ReleaseRepoEntry, 0, len(req.Repos))
+				var fAll []string
+				for _, nr := range req.Repos {
+					nk := strings.ToLower(strings.TrimSpace(nr.Name))
+					oldR, found := oldByNameBranch[nk+"|"+strings.ToLower(strings.TrimSpace(nr.Branch))]
+					if !found && nk != "" {
+						oldR, found = oldByName[nk]
+					}
+					if found {
+						if strings.TrimSpace(nr.Dir) == "" {
+							nr.Dir = oldR.Dir
+						}
+						if strings.TrimSpace(nr.MRID) == "" {
+							nr.MRID = oldR.MRID
+						}
+						if len(nr.Files) == 0 && len(oldR.Files) > 0 {
+							nr.Files = oldR.Files
+						}
+						if len(nr.Commits) == 0 && len(oldR.Commits) > 0 {
+							inSHA := strings.ToLower(strings.TrimSpace(nr.Commit))
+							if inSHA == "" || strings.EqualFold(inSHA, strings.TrimSpace(oldR.Commit)) {
+								nr.Commits = oldR.Commits
+							} else {
+								for _, oc := range oldR.Commits {
+									if strings.EqualFold(strings.TrimSpace(oc), inSHA) {
+										nr.Commits = oldR.Commits
+										break
+									}
+								}
+							}
+						}
+					}
+					if strings.TrimSpace(nr.MRID) == "" && strings.TrimSpace(nr.MRURL) != "" {
+						if m := relMRURLNumRe.FindStringSubmatch(nr.MRURL); len(m) > 1 {
+							nr.MRID = m[1]
+						}
+					}
+					mergedRepos = append(mergedRepos, nr)
+					fAll = append(fAll, nr.Files...)
+				}
+				base.Repos = mergedRepos
 				if len(fAll) > 0 {
 					base.Files = relDedupeStrings(fAll, 120)
 				}
@@ -1425,6 +1572,10 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 			}
 			if fullFormSave || strings.TrimSpace(req.Notes) != "" {
 				base.Notes = strings.TrimSpace(req.Notes)
+			}
+			if fullFormSave || req.Collaborative || strings.TrimSpace(req.Contributor) != "" {
+				base.Contributor = strings.TrimSpace(req.Contributor)
+				base.Collaborative = req.Collaborative || base.Contributor != ""
 			}
 			if strings.TrimSpace(req.ReleaseTag) != "" {
 				base.ReleaseTag = strings.TrimSpace(req.ReleaseTag)
@@ -1847,7 +1998,7 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 		}
 		origins := relBuildOrigins(t, taskByID)
 		extID := strings.TrimSpace(t.ExternalID)
-		if extID == t.ID {
+		if extID == t.ID || relIsOpaqueOrInternalID(extID) {
 			extID = ""
 		}
 		item := domain.ReleaseItemView{
@@ -2083,6 +2234,11 @@ func (s *Scheduler) AnalyzeReleasePlan(ctx context.Context, taskIDs []string, us
 	}
 
 	res := buildDeterministicReleaseAnalysis(scopeLabel, chosen, unselectedPending, explicitSelection)
+	if collabWarns := s.detectUncapturedCollabWarnings(ctx, chosen, center); len(collabWarns) > 0 {
+		res.Warnings = relDedupeStrings(append(res.Warnings, collabWarns...), 24)
+		res.TechMarkdown = renderReleaseTechMarkdown(res, chosen)
+		res.AnnouncementMarkdown = renderReleaseAnnouncementMarkdown(res, chosen)
+	}
 
 	if useAI {
 		cfg, _ := s.store.LoadSettings(ctx)

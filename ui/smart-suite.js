@@ -23,6 +23,21 @@
     const s = String(url || '').trim();
     return /^https?:\/\//i.test(s) ? s : '';
   };
+  const mdBlock = (text, taskId = '') => {
+    const s = String(text ?? '');
+    if (!s) return '';
+    return C()?.renderMarkdown ? C().renderMarkdown(s, taskId) : esc(s);
+  };
+  const mdInline = (text, taskId = '', opts) => {
+    const s = String(text ?? '');
+    if (!s) return '';
+    return C()?.renderMdInline ? C().renderMdInline(s, taskId, opts) : esc(s);
+  };
+  const mdPlain = text => {
+    const s = String(text ?? '');
+    if (!s) return '';
+    return C()?.stripMdPlain ? C().stripMdPlain(s) : s;
+  };
   const localLocks = new Set();
   async function runGuarded(key, btn, fn, loadingLabel) {
     if (C()?.runGuardedAction) return C().runGuardedAction(key, btn, fn, loadingLabel);
@@ -78,6 +93,27 @@
     relAnalysis: null,
     relAnalysisTab: 'tech',
     relEditTaskId: '',
+    relAiEngine: (() => {
+      try { return localStorage.getItem('starhelm_pref_rel_ai_engine') || 'auto'; } catch { return 'auto'; }
+    })(),
+    relForceAi: (() => {
+      try {
+        const v = localStorage.getItem('starhelm_pref_rel_force_ai');
+        return v === null ? true : v === '1';
+      } catch { return true; }
+    })(),
+    relExtractTargetId: '',
+    relCollabData: null,
+    relCollabLoading: false,
+    relCollabOpen: false,
+    relCollabColleagueOnly: true,
+    relCollabIncludeAllRepos: true,
+    relCollabDismissed: (() => {
+      try {
+        const raw = JSON.parse(localStorage.getItem('starhelm_rel_collab_dismissed') || '[]');
+        return new Set(Array.isArray(raw) ? raw : []);
+      } catch { return new Set(); }
+    })(),
     relMarkIds: [],
     relRenderSig: '',
     relSnapSig: '',
@@ -422,7 +458,7 @@
           <span class="sm-act-title" data-sm-jump-task="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</span>
           <span class="sm-muted">${esc(fmtShortTime(t.needsMeSince || t.updatedAt))}</span>
         </div>
-        <div class="sm-act-msg">${esc(t.activeCheckpoint?.title || t.activeCheckpoint?.prompt || '智能体正在等待你的决策')}</div>
+        <div class="sm-act-msg">${mdInline(t.activeCheckpoint?.title || t.activeCheckpoint?.prompt || '智能体正在等待你的决策', t.id, { plain: true })}</div>
         <div class="sm-act-acts">
           <button type="button" class="btn primary sm-mini-btn" data-sm-act-cp="${esc(t.id)}">前往拍板</button>
           <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(t.id)}">查看任务</button>
@@ -438,7 +474,7 @@
           <span class="sm-act-title" data-sm-jump-task="${esc(it.task.id)}" title="${esc(it.task.title)}">${esc(it.task.title)}</span>
           <span class="sm-muted">${esc(fmtShortTime(it.createdAt))}</span>
         </div>
-        <div class="sm-act-msg">${esc(it.message)}</div>
+        <div class="sm-act-msg">${mdInline(it.message, it.task.id, { plain: true })}</div>
         <div class="sm-act-acts">
           <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(it.task.id)}">定位任务</button>
           <button type="button" class="btn sm-mini-btn" data-sm-act-close="${esc(it.task.id)}">本地完结</button>
@@ -453,7 +489,7 @@
           <span class="sm-act-title" data-sm-jump-task="${esc(it.task.id)}" title="${esc(it.task.title)}">${esc(it.task.title)}</span>
           <span class="sm-muted">${esc(fmtShortTime(it.event.createdAt))}</span>
         </div>
-        <div class="sm-act-msg">${esc(it.event.message || '远端动态通知')}</div>
+        <div class="sm-act-msg">${mdInline(it.event.message || '远端动态通知', it.task.id, { plain: true })}</div>
         <div class="sm-act-acts">
           <button type="button" class="btn primary sm-mini-btn" data-sm-act-restore="${esc(it.task.id)}" data-sm-event-id="${esc(it.event.id)}">恢复提醒</button>
           <button type="button" class="btn sm-mini-btn" data-sm-act-close="${esc(it.task.id)}">本地完结</button>
@@ -472,7 +508,7 @@
           <span class="sm-act-title" title="${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}">${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}</span>
           <span class="sm-muted">${esc(fmtShortTime(r.finishedAt || r.startedAt || r.createdAt))}</span>
         </div>
-        ${r.summary || r.error ? `<div class="sm-act-msg">${esc(r.error || r.summary)}</div>` : ''}
+        ${r.error ? `<div class="sm-act-msg">${esc(r.error)}</div>` : (r.summary ? `<div class="sm-act-msg">${mdInline(r.summary, r.taskId || '', { plain: true })}</div>` : '')}
         <div class="sm-act-acts">
           <button type="button" class="btn sm-mini-btn" data-sm-act-auto="1">查看自动化</button>
         </div>
@@ -610,7 +646,7 @@
           badge: h.matchField || '全文',
           badgeCls: 'warn',
           titleHtml: `${highlightEsc(h.title, q)} <span class="sm-muted">· ${esc(h.srcLbl || statusLabel(h.st))}</span>`,
-          snippetHtml: h.snippet ? highlightEsc(h.snippet, q) : '',
+          snippetHtml: h.snippet ? highlightEsc(mdPlain(h.snippet), q) : '',
           run: () => jumpToTask(h.taskId),
         });
       });
@@ -1116,7 +1152,7 @@
             ${pf.followUpDraft ? `<button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(t.id)}" data-sm-followup-src="inbox">💬 生成钉钉追问</button>` : ''}
             <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-inbox-pf-close="${esc(t.id)}">收起</button>
           </div>
-          ${(pf.issues || []).length ? `<ul style="margin:0;padding-left:16px;font-size:11.5px;color:var(--text-2);line-height:1.5">${pf.issues.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '<div class="sm-muted">需求描述关键信息完整，可直接派发。</div>'}
+          ${(pf.issues || []).length ? `<ul style="margin:0;padding-left:16px;font-size:11.5px;color:var(--text-2);line-height:1.5">${pf.issues.map(x => `<li>${mdInline(x, t.id, { plain: true })}</li>`).join('')}</ul>` : '<div class="sm-muted">需求描述关键信息完整，可直接派发。</div>'}
         </div>`;
     }
 
@@ -1160,7 +1196,7 @@
       const issuesHtml = (report.issues || []).length
         ? `<div style="display:flex;flex-direction:column;gap:4px">
             <ul style="margin:0;padding-left:16px;font-size:11.5px;color:var(--text-2);line-height:1.48">
-              ${report.issues.map(i => `<li>${esc(i)}</li>`).join('')}
+              ${report.issues.map(i => `<li>${mdInline(i, taskId, { plain: true })}</li>`).join('')}
             </ul>
             ${report.followUpDraft ? `<div><button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(taskId)}" data-sm-followup-src="pf">💬 生成钉钉追问</button></div>` : ''}
           </div>`
@@ -1175,7 +1211,7 @@
                   <strong style="font-size:11.5px;color:var(--text-1)">与「${esc(c.otherTaskTitle || c.otherTaskId)}」存在冲突</strong>
                   <span class="sm-badge-pill ${c.severity === 'medium' ? 'warn' : 'danger'}">${c.severity === 'medium' ? '中风险' : '高风险'}</span>
                 </div>
-                <div class="sm-muted" style="color:var(--text-2)">${esc(c.message)}</div>
+                <div class="sm-muted" style="color:var(--text-2)">${mdInline(c.message, taskId, { plain: true })}</div>
                 ${(c.overlapFiles || []).length ? `<div class="sm-muted">重叠文件：${esc(c.overlapFiles.slice(0, 4).join(', '))}</div>` : ''}
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                   <button type="button" class="btn sm-mini-btn${st.useWorktree ? ' primary' : ''}" data-sm-pf-action-wt="1">切独立 Worktree</button>
@@ -1188,7 +1224,7 @@
       const lessonsHtml = (report.lessons || []).length
         ? `<div style="display:flex;flex-direction:column;gap:4px">
             <div class="sm-sec-title">🛡 自动注入质量避坑规范（${report.lessons.length}）</div>
-            ${report.lessons.slice(0, 4).map(l => `<div class="sm-muted" style="color:var(--text-2)">• <strong>${esc(l.title)}</strong>：${esc(l.rule)}</div>`).join('')}
+            ${report.lessons.slice(0, 4).map(l => `<div class="sm-muted" style="color:var(--text-2)">• <strong>${mdInline(l.title, '', { plain: true })}</strong>：${mdInline(l.rule, '', { plain: true })}</div>`).join('')}
           </div>`
         : '';
 
@@ -1204,7 +1240,7 @@
                   <span style="flex:1;min-width:0">
                     <strong style="color:var(--text-1)">${esc(m.title)}</strong>
                     <span class="sm-badge-pill" style="margin-left:5px">匹配 ${pct}%</span>
-                    ${m.summary ? `<div class="sm-muted" style="margin-top:2px">${esc(m.summary.slice(0, 90))}</div>` : ''}
+                    ${m.summary ? `<div class="sm-muted" style="margin-top:2px">${esc(mdPlain(m.summary).slice(0, 90))}</div>` : ''}
                   </span>
                 </label>`;
             }).join('')}
@@ -1373,7 +1409,7 @@
       bodyHtml = `<div class="sm-empty">暂无拆解项，可点击下方「新增子任务」手动添加或重新生成。</div>`;
     } else {
       bodyHtml = `
-        ${S.splitProposal?.rationale ? `<div class="sm-card" style="background:var(--accent-soft);border-color:var(--accent-border)"><div style="font-size:12px;color:var(--text-1)"><strong>拆解思路：</strong>${esc(S.splitProposal.rationale)} <span class="sm-muted">(${esc(S.splitProposal.engine || 'AI')})</span></div></div>` : ''}
+        ${S.splitProposal?.rationale ? `<div class="sm-card" style="background:var(--accent-soft);border-color:var(--accent-border)"><div style="font-size:12px;color:var(--text-1)"><strong>拆解思路：</strong>${mdInline(S.splitProposal.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(S.splitProposal.engine || 'AI')})</span></div></div>` : ''}
         <div style="display:flex;flex-direction:column;gap:8px">
           ${S.splitItems.map((it, idx) => `
             <div class="sm-split-item" data-sm-split-row="${idx}">
@@ -1467,12 +1503,12 @@
       <div class="sm-cp-advisor-line">
         <span class="sm-badge-pill accent">✦ AI 参谋</span>
         <span class="sm-badge-pill ${rCls}">${rLbl}</span>
-        <span><strong>纠结点：</strong>${esc(advice.summary || '请确认是否继续')}</span>
-        ${advice.recommendedOption ? `<span class="sm-badge-pill ok">推荐：${esc(advice.recommendedOption)}</span>` : ''}
+        <span><strong>纠结点：</strong>${mdInline(advice.summary || '请确认是否继续', t.id, { plain: true })}</span>
+        ${advice.recommendedOption ? `<span class="sm-badge-pill ok">推荐：${esc(mdPlain(advice.recommendedOption))}</span>` : ''}
         <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-cp-advise="${esc(t.id)}" title="重新分析">↻</button>
       </div>
       <div class="sm-cp-advisor-line" style="font-size:11.5px;color:var(--text-2)">
-        <span style="flex:1;min-width:180px"><strong>选错后果：</strong>${esc(advice.consequence || '可能偏离预期或增加返工成本')}</span>
+        <span style="flex:1;min-width:180px"><strong>选错后果：</strong>${mdInline(advice.consequence || '可能偏离预期或增加返工成本', t.id, { plain: true })}</span>
         ${canFastApprove ? `<button type="button" class="btn primary sm-mini-btn" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(advice.recommendedOption)}" data-sm-cp-id="${esc(cpId)}">⚡ 按推荐快速放行</button>` : ''}
       </div>`;
   }
@@ -1673,12 +1709,12 @@
                 <div style="border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                     <span class="sm-badge-pill ${sCls}">${sLbl}</span>
-                    <strong style="font-size:12px;color:var(--text-1)">${esc(f.title)}</strong>
+                    <strong style="font-size:12px;color:var(--text-1)">${mdInline(f.title, t.id, { plain: true })}</strong>
                     ${f.file ? `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.file)}" data-task-id="${esc(t.id)}" data-diff-line="${Number(f.line || 0)}">${esc(f.file)}${f.line ? `:${f.line}` : ''}</button>` : ''}
                     ${!isTerminal ? `<button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-fix-finding="${esc(t.id)}" data-sm-finding-idx="${i}">🔧 发给智能体修复</button>` : ''}
                   </div>
-                  ${f.detail ? `<div style="font-size:11.5px;color:var(--text-2);line-height:1.45">${esc(f.detail)}</div>` : ''}
-                  ${f.suggestion ? `<div class="sm-muted">建议：${esc(f.suggestion)}</div>` : ''}
+                  ${f.detail ? `<div class="sm-md-compact md-prose" style="font-size:11.5px;color:var(--text-2);line-height:1.5">${mdBlock(f.detail, t.id)}</div>` : ''}
+                  ${f.suggestion ? `<div class="sm-muted sm-md-compact md-prose"><strong>建议：</strong>${mdInline(f.suggestion, t.id)}</div>` : ''}
                 </div>`;
             }).join('')}
           </div>` : `<div class="sm-muted">${crStatus === 'passed' ? '独立复审未发现明显缺陷或回归风险。' : '点击「独立复审」让独立视角自动扫描本次改动风险。'}</div>`}
@@ -1686,7 +1722,7 @@
 
     const checklistHtml = checklist ? `
       <div style="display:flex;flex-direction:column;gap:5px;margin-top:4px">
-        ${checklist.summary ? `<div class="sm-muted" style="color:var(--text-2)">${esc(checklist.summary)} <span class="sm-muted">(${esc(checklist.engine || '')})</span></div>` : ''}
+        ${checklist.summary ? `<div class="sm-muted" style="color:var(--text-2)">${mdInline(checklist.summary, t.id, { plain: true })} <span class="sm-muted">(${esc(checklist.engine || '')})</span></div>` : ''}
         ${(checklist.items || []).map(it => {
           const stCls = it.status === 'verified' ? 'ok' : (it.status === 'partial' ? 'warn' : 'danger');
           const stTxt = it.status === 'verified' ? '已验证' : (it.status === 'partial' ? '部分覆盖' : '待核实');
@@ -1694,9 +1730,9 @@
             <div style="border:1px solid var(--line);border-radius:7px;padding:6px 8px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <span class="sm-badge-pill ${stCls}">${stTxt}</span>
-                <span style="font-size:12px;color:var(--text-1)">${esc(it.requirement)}</span>
+                <span style="font-size:12px;color:var(--text-1)">${mdInline(it.requirement, t.id, { plain: true })}</span>
               </div>
-              ${it.evidence ? `<div class="sm-muted">${esc(it.evidence)}</div>` : ''}
+              ${it.evidence ? `<div class="sm-muted sm-md-compact md-prose">${mdBlock(it.evidence, t.id)}</div>` : ''}
               ${(it.files || []).length ? `<div style="display:flex;gap:5px;flex-wrap:wrap">${it.files.map(fp => `<button type="button" class="sm-file-chip" data-open-diff="${esc(fp)}" data-task-id="${esc(t.id)}">${esc(fp)}</button>`).join('')}</div>` : ''}
             </div>`;
         }).join('')}
@@ -2067,7 +2103,7 @@
             ${d.baselineBranch ? `<span class="sm-badge-pill accent">基线分支：${esc(d.baselineBranch)}</span>` : ''}
             ${d.baselineCommit ? `<span class="sm-badge-pill">Commit：${esc(d.baselineCommit.slice(0, 10))}</span>` : ''}
           </div>
-          <div class="sm-muted" style="color:var(--text-2)">${esc(d.summary || '仅回滚智能体在基线后产生的改动，绝不触碰你原有的未提交修改。')}</div>
+          <div class="sm-muted" style="color:var(--text-2)">${mdInline(d.summary || '仅回滚智能体在基线后产生的改动，绝不触碰你原有的未提交修改。', '', { plain: true })}</div>
         </div>
         <div class="sm-card">
           <div class="sm-sec-title" style="color:var(--warn)">↩ 将被还原的智能体改动（${toRevert.length}）</div>
@@ -2274,7 +2310,7 @@
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;background:var(--surf-sub);cursor:pointer" data-sm-jump-task="${esc(r.taskId)}">
         <div style="min-width:0;flex:1">
           <div style="font-size:12px;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title)}</div>
-          <div class="sm-muted">${esc([r.project || r.repo, r.latestReason].filter(Boolean).join(' · ') || '返工记录')}</div>
+          <div class="sm-muted">${esc([r.project || r.repo, mdPlain(r.latestReason || '')].filter(Boolean).join(' · ') || '返工记录')}</div>
         </div>
         <span class="sm-badge-pill warn">返工 ${r.reworkCount} 次</span>
       </div>`).join('') : `<div class="sm-empty">周期内零返工样本，交付非常稳定 ✨</div>`;
@@ -2297,12 +2333,12 @@
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;flex:1;min-width:120px">
             <input type="checkbox" data-sm-lesson-toggle="${esc(l.id)}"${l.enabled ? ' checked' : ''} />
-            <strong style="font-size:12px;color:var(--text-1)">${esc(l.title)}</strong>
+            <strong style="font-size:12px;color:var(--text-1)">${mdInline(l.title, '', { plain: true })}</strong>
           </label>
           ${l.project || l.repo ? `<span class="sm-badge-pill">${esc(l.project || l.repo)}</span>` : '<span class="sm-badge-pill accent">全局</span>'}
           <button type="button" class="icon-btn" data-sm-lesson-del="${esc(l.id)}" title="删除该规范">✕</button>
         </div>
-        <div style="font-size:11.5px;color:var(--text-2);line-height:1.45">${esc(l.rule)}</div>
+        <div class="sm-md-compact md-prose" style="font-size:11.5px;color:var(--text-2);line-height:1.45">${mdBlock(l.rule)}</div>
       </div>`).join('') : `<div class="sm-empty">尚未沉淀避坑规范，可点击「AI 复盘沉淀教训」或手动新增。</div>`;
 
     return `
@@ -2511,7 +2547,7 @@
                 <span class="sm-badge-pill accent">${esc(tpl.category || '效率')}</span>
               </div>
               <div class="sm-muted" style="font-size:11px">${esc(trig)}</div>
-              <div style="font-size:11.5px;color:var(--text-2);line-height:1.45;flex:1">${esc(tpl.description)}</div>
+              <div style="font-size:11.5px;color:var(--text-2);line-height:1.45;flex:1">${mdInline(tpl.description, '', { plain: true })}</div>
               <div style="display:flex;gap:6px;margin-top:2px">
                 <button type="button" class="btn primary sm-mini-btn" style="flex:1;justify-content:center" data-sm-tpl-enable="${esc(tpl.id)}">⚡ 一键启用</button>
                 <button type="button" class="btn sm-mini-btn" data-sm-tpl-load="${esc(tpl.id)}">载入编辑</button>
@@ -2571,10 +2607,13 @@
     const core = C();
     const target = e.target;
 
-    // Close activity popover when clicking outside
+    // Close activity popover and release extract popover when clicking outside
     const actPop = $('#activityPop');
     if (actPop?.classList.contains('open') && !target.closest('#activityPop') && !target.closest('#btnActivityBell')) {
       toggleActivityPopover(false);
+    }
+    if ($('#smRelExtractPopover') && !target.closest('#smRelExtractPopover') && !target.closest('[data-sm-rel-reextract], [data-sm-rel-modal-reextract], #smRelCtxReextractBtn')) {
+      closeReleaseExtractPopover();
     }
 
     // Generic modal close
@@ -3451,6 +3490,26 @@
       rerenderReleaseCenterIfOpen();
       return;
     }
+    if (t.id === 'smRelEpForceCb') {
+      S.relForceAi = Boolean(t.checked);
+      try { localStorage.setItem('starhelm_pref_rel_force_ai', S.relForceAi ? '1' : '0'); } catch {}
+      return;
+    }
+    if (t.matches('[data-sm-rel-collab-toggle]')) {
+      const k = t.dataset.smRelCollabToggle;
+      if (k === 'colleagueOnly') {
+        S.relCollabColleagueOnly = Boolean(t.checked);
+        rerenderReleaseCenterIfOpen();
+      } else if (k === 'includeAllRepos') {
+        if (S.relCollabLoading) {
+          t.checked = Boolean(S.relCollabIncludeAllRepos);
+          return;
+        }
+        S.relCollabIncludeAllRepos = Boolean(t.checked);
+        runReleaseCollabScan(null);
+      }
+      return;
+    }
 
     // Dispatch modal repo changed -> re-run preflight conflict/repo check
     if (t.id === 'pfRepo' && $('#dispatchModal')?.classList.contains('open') && S.pfTaskId) {
@@ -3630,6 +3689,12 @@
         || $('#dtPickerPop')?.classList.contains('open')
         || $('#inlineEditPop')?.classList.contains('open')
         || document.querySelector('.term-slash-menu.open, .sb-more-menu.open')) {
+        return;
+      }
+      if ($('#smRelExtractPopover')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeReleaseExtractPopover();
         return;
       }
       if (S.actOpen || $('#activityPop')?.classList.contains('open')) {
@@ -4054,10 +4119,12 @@
   }
 
   async function loadReleaseCenter(refreshGit = false) {
+    clearTimeout(S.relReloadTimer);
+    S.relReloadTimer = 0;
     const seq = ++S.relSeq;
     S.relLoading = true;
     S.relRefreshingGit = Boolean(refreshGit);
-    if (refreshGit) rerenderReleaseCenterIfOpen(true);
+    if (refreshGit) rerenderReleaseCenterIfOpen(false);
     try {
       const data = await callBackend('listReleaseCenter', { refreshGit: Boolean(refreshGit) });
       if (seq !== S.relSeq) return data;
@@ -4075,7 +4142,7 @@
       if (seq === S.relSeq) {
         S.relLoading = false;
         S.relRefreshingGit = false;
-        rerenderReleaseCenterIfOpen(true);
+        rerenderReleaseCenterIfOpen(false);
       }
     }
   }
@@ -4111,9 +4178,16 @@
     });
   }
 
+  function relIsOpaqueId(id) {
+    const s = String(id || '').trim();
+    return !s || /^(?:tsk_|loc_|rel_|batch_|dep_)/i.test(s) || /^[0-9a-f]{20,}$/i.test(s);
+  }
+
   function relRenderInlineMd(raw) {
-    let s = String(raw || '').trim();
+    let s = String(raw || '').replace(/\u0000/g, '').trim();
     if (!s) return '';
+    // Strip leading block-level Markdown markers (headings / bullets)
+    s = s.replace(/^\s*#{1,6}\s+/, '').replace(/^\s*[-*•]\s+/, '');
     // Clean stray table pipes from legacy extracted lines
     if (s.startsWith('|')) {
       s = s.split('|').map(x => x.trim()).filter(Boolean).join(' · ');
@@ -4124,6 +4198,8 @@
       tokens.push(html);
       return `\u0000T${idx}\u0000`;
     };
+    // 0. Markdown images ![alt](url) -> compact text marker
+    s = s.replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt) => (alt && alt.trim()) ? `[图片: ${alt.trim()}]` : '[图片]');
     // 1. Markdown links [label](url): local file:/// -> code pill, http(s) -> external link
     s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, lbl, url) => {
       const u = String(url || '').trim();
@@ -4136,11 +4212,17 @@
     s = s.replace(/file:\/\/\/[^\s)\]"'<>]+/g, '');
     // 2. Inline code `...`
     s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${esc(code)}</code>`));
-    // 3. Bold **...** (and strip any unbalanced stray **)
+    // 3. Bold **...** / __...__ & Strikethrough ~~...~~
     s = s.replace(/\*\*([^*]+)\*\*/g, (_, b) => stash(`<strong>${esc(b)}</strong>`));
+    s = s.replace(/__([^_\s][^_]*?)__/g, (_, b) => stash(`<strong>${esc(b)}</strong>`));
+    s = s.replace(/~~([^~]+)~~/g, (_, d) => stash(`<del>${esc(d)}</del>`));
     s = s.replace(/\*\*/g, '');
     let out = esc(s);
-    out = out.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+    // Iteratively resolve nested stashed tokens (e.g. **`code`** or **[link](url)**)
+    let guard = 0;
+    while (/\u0000T\d+\u0000/.test(out) && guard++ < 8) {
+      out = out.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+    }
     return out;
   }
 
@@ -4166,7 +4248,7 @@
     if (!isReleased && rel.refining) {
       statusPills.push(`<span class="sm-rel-pill is-accent" title="AI 正在后台精炼核对发布清单…">AI 提炼中</span>`);
     } else if (!isReleased && !rel.verifiedByUser && Array.isArray(rel.extractWarnings) && rel.extractWarnings.length > 0) {
-      statusPills.push(`<button type="button" class="sm-rel-pill is-warn is-clickable" data-sm-rel-context="${esc(it.taskId)}" title="${esc(rel.extractWarnings.join('\n'))}">待核对</button>`);
+      statusPills.push(`<button type="button" class="sm-rel-pill is-warn is-clickable" data-sm-rel-context="${esc(it.taskId)}" title="${esc(rel.extractWarnings.map(mdPlain).join('\n'))}">待核对</button>`);
     } else if (!isReleased && rel.verifiedByUser && !rel.manualEntry) {
       statusPills.push(`<span class="sm-rel-pill is-ok" title="已人工确认清单无误">已核对</span>`);
     }
@@ -4174,29 +4256,38 @@
       statusPills.push(`<span class="sm-rel-pill is-warn" title="记入待发布后，该分支又产生了新提交">+${it.staleCommits} 新提交</span>`);
     }
     if (!isReleased && overlaps.length > 0) {
-      const tip = overlaps.map(o => `${o.otherTaskTitle || o.otherTaskId}${o.newerThanSelf ? '（较新，可能覆盖当前项）' : ''}：${[...(o.sharedFiles || []), ...(o.sharedConfigs || [])].slice(0, 3).join(', ')}`).join('\n');
+      const tip = overlaps.map(o => `${o.otherTaskTitle || o.otherTaskId}${o.newerThanSelf ? '（较新，可能覆盖当前项）' : ''}：${[...(o.sharedFiles || []), ...(o.sharedConfigs || []).map(mdPlain)].slice(0, 3).join(', ')}`).join('\n');
       statusPills.push(`<span class="sm-rel-pill ${newerOverlaps.length ? 'is-danger' : 'is-warn'}" title="${esc(tip)}">与 ${overlaps.length} 项重叠</span>`);
     }
     if (rel.batch) {
       statusPills.push(`<span class="sm-rel-pill is-accent">${esc(rel.batch)}</span>`);
     }
+    if (rel.collaborative || rel.contributor) {
+      statusPills.push(`<span class="sm-rel-pill is-collab" title="多人协同纳入的发布项">${esc(rel.contributor ? `协同 · ${rel.contributor}` : '协同变更')}</span>`);
+    }
     if (isReleased && rel.directProd) {
       statusPills.push(`<span class="sm-rel-pill is-ok">直发生产</span>`);
     }
-    if (rel.manualEntry) {
+    if (rel.manualEntry && !rel.collaborative && !rel.contributor) {
       statusPills.push(`<span class="sm-rel-pill is-muted">手工登记</span>`);
     }
 
-    // Linked original TODOs / tickets strip (shows WHY this release exists at a glance!)
+    // Linked original TODOs / tickets strip (clean business origins only; hide internal tsk_* / 24-hex IDs!)
     const icoExt = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
     const icoTicket = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>';
-    const primaryOrigins = origins.filter(o => o.sourceUrl || o.externalId || (o.sourceLabel && o.sourceLabel !== '拆分任务' && o.sourceLabel !== '手动登记发布项'));
+    const isInternalOrigin = o => ['拆分任务', '手动登记发布项', '本地任务'].includes(String(o.sourceLabel || '').trim());
+    const primaryOrigins = origins.filter(o => !isInternalOrigin(o) && (safeHttpUrl(o.sourceUrl) || !relIsOpaqueId(o.externalId) || o.sourceLabel));
+    const isRedundantSelfOrigin = origins.length === 1 && primaryOrigins.length === 1
+      && !safeHttpUrl(primaryOrigins[0].sourceUrl)
+      && String(primaryOrigins[0].title || '').trim() === String(it.title || '').trim()
+      && (relIsOpaqueId(primaryOrigins[0].externalId) || String(it.title || '').includes(String(primaryOrigins[0].externalId || '').trim()));
     const extraOriginCount = Math.max(0, origins.length - Math.min(primaryOrigins.length, 2));
     let originRowHTML = '';
-    if (primaryOrigins.length > 0 || origins.length > 1) {
+    if (!isRedundantSelfOrigin && (primaryOrigins.length > 0 || origins.length > 1)) {
       const chips = primaryOrigins.slice(0, 2).map(o => {
-        const badge = o.externalId || o.sourceLabel || '原待办';
-        const label = o.title && !o.title.includes(badge) ? `${badge} · ${o.title}` : (o.title || badge);
+        const cleanExt = relIsOpaqueId(o.externalId) ? '' : String(o.externalId || '').trim();
+        const badge = cleanExt || (o.sourceLabel && !isInternalOrigin(o) ? o.sourceLabel : '');
+        const label = badge && o.title && !o.title.includes(badge) ? `${badge} · ${o.title}` : (o.title || badge || '原待办');
         if (safeHttpUrl(o.sourceUrl)) {
           return `<button type="button" class="sm-rel-origin-chip is-link" data-sm-rel-url="${esc(o.sourceUrl)}" title="打开原始外部工单">${icoTicket}<span>${esc(label)}</span>${icoExt}</button>`;
         }
@@ -4253,7 +4344,7 @@
     let overlapHTML = '';
     if (overlaps.length && !isReleased) {
       const sortedOv = [...overlaps].sort((a, b) => Number(Boolean(b.newerThanSelf)) - Number(Boolean(a.newerThanSelf)));
-      const renderOvLine = o => `<div>与「<strong>${esc(o.otherTaskTitle || o.otherTaskId)}</strong>」${o.newerThanSelf ? '（较新提交，建议 AI 分析核对最终值）' : '存在共享改动'}：${esc([...(o.sharedConfigs || []).map(c => '配置:' + c), ...(o.sharedFiles || [])].slice(0, 4).join('、'))}</div>`;
+      const renderOvLine = o => `<div>与「<strong>${esc(o.otherTaskTitle || o.otherTaskId)}</strong>」${o.newerThanSelf ? '（较新提交，建议 AI 分析核对最终值）' : '存在共享改动'}：${esc([...(o.sharedConfigs || []).map(c => '配置:' + mdPlain(c)), ...(o.sharedFiles || [])].slice(0, 4).join('、'))}</div>`;
       const topLines = sortedOv.slice(0, 2).map(renderOvLine).join('');
       const moreLines = sortedOv.length > 2
         ? `<details class="sm-rel-overlap-more"><summary>其余 ${sortedOv.length - 2} 项重叠明细</summary>${sortedOv.slice(2, 20).map(renderOvLine).join('')}${sortedOv.length > 20 ? `<div>…其余 ${sortedOv.length - 20} 项请点击「AI 分析」汇总查看</div>` : ''}</details>`
@@ -4390,10 +4481,11 @@
 
     // Anti-thrash render signature
     const selKey = [...S.relSelected].sort().join(',');
-    const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
+    const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.release?.contributor || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
+    const collabSig = `${S.relCollabOpen ? 1 : 0}:${S.relCollabLoading ? 1 : 0}:${S.relCollabColleagueOnly ? 1 : 0}:${S.relCollabIncludeAllRepos ? 1 : 0}:${S.relCollabDismissed.size}:${S.relCollabData?.scannedAt || ''}:${(S.relCollabData?.candidates || []).map(c => c.id).join(',')}`;
     const renderSig = [
-      S.relTab, S.relView, S.relSearch, S.relBatch, S.relRefreshingGit ? 1 : 0, selKey,
-      data.checkedAt || '', itemSig(pendingAll), itemSig(releasedAll),
+      S.relTab, S.relView, S.relSearch, S.relBatch, S.relRefreshingGit ? 1 : 0, selKey, collabSig,
+      itemSig(pendingAll), itemSig(releasedAll),
     ].join('||');
     if (stage.querySelector('.sm-rel-panel') && renderSig === S.relRenderSig) {
       return;
@@ -4456,6 +4548,10 @@
     if (overlapCount > 0) riskHints.push(`<span class="sm-rel-stat-dot is-warn">${overlapCount} 重叠</span>`);
     if (staleCount > 0) riskHints.push(`<span class="sm-rel-stat-dot is-warn">${staleCount} 新提交</span>`);
 
+    const icoCollab = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
+    const collabVisibleCands = relVisibleCollabCandidates();
+    const collabPanelHTML = (isPendingTab && (S.relCollabOpen || S.relCollabLoading)) ? relRenderCollabPanelHTML(collabVisibleCands) : '';
+
     stage.innerHTML = `
       <div class="sm-rel-panel">
         <header class="sm-rel-header">
@@ -4473,6 +4569,7 @@
                 <option value="all" ${S.relBatch === 'all' ? 'selected' : ''}>全部批次</option>
                 ${batches.map(b => `<option value="${esc(b)}" ${S.relBatch === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
               </select>` : ''}
+            <button type="button" class="btn sm-rel-btn-ico sm-rel-collab-btn${collabVisibleCands.length ? ' has-hits' : ''}${S.relCollabOpen ? ' is-open' : ''}" data-sm-rel-collab-scan="1" title="自动识别同事在 Git 分支或云效中已完成但不在清单里的协同变更" ${S.relCollabLoading ? 'disabled' : ''}>${icoCollab}<span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span>${collabVisibleCands.length ? `<span class="sm-rel-collab-cnt">${collabVisibleCands.length}</span>` : ''}</button>
             <button type="button" class="sm-rel-icon-btn is-lg" data-sm-rel-refresh="1" title="${S.relRefreshingGit ? '正在刷新 Git 实况…' : '刷新 Git 实况'}" aria-label="刷新 Git 实况" ${S.relRefreshingGit ? 'disabled' : ''}>${icoRefresh}</button>
             <button type="button" class="btn sm-rel-btn-ico sm-rel-add-btn" data-sm-rel-manual="1">${icoPlus}<span>手动登记</span></button>
           </div>
@@ -4506,7 +4603,7 @@
             </div>` : ''}
         </div>
 
-        <div class="sm-rel-body">${bodyHTML}</div>
+        <div class="sm-rel-body">${collabPanelHTML}${bodyHTML}</div>
       </div>`;
     if (prevScrollTop > 0) {
       const nextBody = stage.querySelector('.sm-rel-body');
@@ -4519,6 +4616,16 @@
         try {
           if (prevSelStart !== null && prevSelEnd !== null) nextSearch.setSelectionRange(prevSelStart, prevSelEnd);
         } catch {}
+      }
+    }
+    if ($('#smRelExtractPopover') && !S.relExtractAnchorBtn?.closest?.('.modal-layer')) {
+      const nextAnchor = S.relExtractTargetId
+        ? stage.querySelector(`[data-sm-rel-reextract="${CSS.escape(S.relExtractTargetId)}"]`)
+        : null;
+      if (nextAnchor) {
+        S.relExtractAnchorBtn = nextAnchor;
+      } else {
+        closeReleaseExtractPopover();
       }
     }
   }
@@ -4545,6 +4652,16 @@
             <button type="button" class="icon-btn" data-sm-close-modal="smRelManifestModal">✕</button>
           </div>
           <div class="modal-body sm-rel-modal-body">
+            <details class="sm-rel-paste-box" id="smRelPasteBox">
+              <summary class="sm-rel-paste-sum">✦ 从同事发版消息 / 工单文本 AI 自动识别填充</summary>
+              <div class="sm-rel-paste-body">
+                <textarea id="smRelPasteInput" class="native-ta" style="min-height:66px" placeholder="粘贴同事在钉钉/飞书发来的发版说明、MR 链接、配置或 SQL 变更，AI 将自动识别并填入下方表单…"></textarea>
+                <div class="sm-rel-paste-acts">
+                  <span class="sm-muted" id="smRelPasteEngineHint">使用当前 AI 提炼引擎</span>
+                  <button type="button" class="btn primary sm-btn-xs" id="smRelPasteParseBtn" data-sm-rel-parse-collab="1">AI 解析填充</button>
+                </div>
+              </div>
+            </details>
             <div class="sm-rel-form-grid">
               <div class="s-field" style="grid-column:1 / -1">
                 <label for="smRelManName">待发项标题</label>
@@ -4560,6 +4677,10 @@
               <div class="s-field">
                 <label for="smRelManBatch">发版批次 / 版本号</label>
                 <input id="smRelManBatch" type="text" class="native-input" placeholder="例如：2026-12-05 或 v1.8.0" />
+              </div>
+              <div class="s-field" style="grid-column:1 / -1">
+                <label for="smRelManContributor">协同开发 / 提交人（同事托发时填写，可选）</label>
+                <input id="smRelManContributor" type="text" class="native-input" placeholder="例如：张三（留空表示本人任务）" />
               </div>
               <div class="s-field" style="grid-column:1 / -1">
                 <label for="smRelManRepos">关联代码工程（每行：工程名 | 分支 | Commit | MR 链接，字段可省略）</label>
@@ -4598,7 +4719,7 @@
           </div>
           <div class="modal-ft" style="justify-content:space-between">
             <div>
-              <button type="button" class="btn" id="smRelManReextractBtn" data-sm-rel-modal-reextract="1" style="display:none">重新智能提炼</button>
+              <button type="button" class="btn" id="smRelManReextractBtn" data-sm-rel-modal-reextract="1" style="display:none">AI 重新提炼 ▾</button>
             </div>
             <div style="display:flex;gap:8px">
               <button type="button" class="btn" data-sm-close-modal="smRelManifestModal">取消</button>
@@ -4626,7 +4747,7 @@
           <div class="modal-ft sm-rel-ana-ft">
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button type="button" class="btn" id="smRelCtxJumpBtn">跳转到原任务</button>
-              <button type="button" class="btn" id="smRelCtxReextractBtn">AI 重新提炼</button>
+              <button type="button" class="btn" id="smRelCtxReextractBtn">AI 重新提炼 ▾</button>
             </div>
             <div style="display:flex;gap:8px">
               <button type="button" class="btn" id="smRelCtxEditBtn">编辑清单</button>
@@ -4717,40 +4838,45 @@
     if (confirmBtn) confirmBtn.style.display = (!item.release?.verifiedByUser && item.release?.stage === 'pending_prod') ? '' : 'none';
     const extractWarns = Array.isArray(item.release?.extractWarnings) ? item.release.extractWarnings : [];
     const warnsHTML = (!item.release?.verifiedByUser && extractWarns.length) ? `
-      <div class="sm-rel-ana-warns">
+      <div class="sm-rel-ana-warns is-soft">
         <div class="sm-rel-ana-sec-hd">提炼自检提醒</div>
-        ${extractWarns.map(w => `<div class="sm-rel-ana-warn-item">• ${esc(w)}</div>`).join('')}
+        ${extractWarns.map(w => `<div class="sm-rel-ana-warn-item">• ${mdInline(w, item.taskId, { plain: true })}</div>`).join('')}
       </div>` : '';
     const origins = Array.isArray(item.origins) ? item.origins : [];
     const originsHTML = origins.length ? `
       <div class="sm-rel-ana-sec">
         <div class="sm-rel-ana-sec-hd">关联原始待办（${origins.length} 项）</div>
         <div class="sm-rel-ctx-origins">
-          ${origins.map(o => `
+          ${origins.map(o => {
+            const extBadge = (!relIsOpaqueId(o.externalId) && !(o.sourceLabel || '').includes(o.externalId)) ? `<span class="sm-rel-pill is-accent">${esc(o.externalId)}</span>` : '';
+            return `
             <div class="sm-rel-ctx-origin-row">
               <span class="sm-rel-ctx-origin-dot${o.done ? ' is-done' : ''}"></span>
               ${o.sourceLabel ? `<span class="sm-rel-pill is-muted">${esc(o.sourceLabel)}</span>` : ''}
-              ${o.externalId && !(o.sourceLabel || '').includes(o.externalId) ? `<span class="sm-rel-pill is-accent">${esc(o.externalId)}</span>` : ''}
+              ${extBadge}
               <span class="sm-rel-ctx-origin-title">${esc(o.title)}</span>
               ${safeHttpUrl(o.sourceUrl) ? `<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(o.sourceUrl)}">打开原工单 ↗</a>` : ''}
-            </div>`).join('')}
+            </div>`;
+          }).join('')}
         </div>
       </div>` : '';
 
     const descHTML = item.description ? `
       <div class="sm-rel-ana-sec">
         <div class="sm-rel-ana-sec-hd">原始需求背景</div>
-        <div class="sm-rel-ctx-md md-prose">${renderMd ? renderMd(item.description, item.taskId) : `<pre class="sm-rel-ana-pre">${esc(item.description)}</pre>`}</div>
+        <div class="sm-rel-ctx-md md-prose">${renderMd ? renderMd(item.description, item.taskId) : esc(item.description)}</div>
       </div>` : '';
 
     const sumText = item.fullSummary || item.summary || '';
     const sumHTML = sumText ? `
       <div class="sm-rel-ana-sec">
         <div class="sm-rel-ana-sec-hd">完整交付与验收总结</div>
-        <div class="sm-rel-ctx-md md-prose">${renderMd ? renderMd(sumText, item.taskId) : `<pre class="sm-rel-ana-pre">${esc(sumText)}</pre>`}</div>
+        <div class="sm-rel-ctx-md md-prose">${renderMd ? renderMd(sumText, item.taskId) : esc(sumText)}</div>
       </div>` : '';
 
-    $('#smRelCtxBody').innerHTML = (warnsHTML + originsHTML + descHTML + sumHTML) || `<div class="sm-rel-empty"><div class="sm-rel-empty-title">暂无更多上下文记录</div></div>`;
+    const ctxBody = $('#smRelCtxBody');
+    ctxBody.innerHTML = (warnsHTML + originsHTML + descHTML + sumHTML) || `<div class="sm-rel-empty"><div class="sm-rel-empty-title">暂无更多上下文记录</div></div>`;
+    C()?.hydrateInlineImages?.(ctxBody);
     openModal($('#smRelContextModal'));
   }
 
@@ -4762,11 +4888,25 @@
     const item = taskId ? allItems.find(x => x.taskId === taskId) : null;
     const rel = item?.release || {};
 
-    $('#smRelManTitle').textContent = item ? '编辑生产发布清单' : '手动登记待发生产项';
+    $('#smRelManTitle').textContent = item ? '编辑生产发布清单' : '登记待发生产项';
     $('#smRelManName').value = item ? item.title : '';
     $('#smRelManName').readOnly = Boolean(item && !rel.manualEntry);
     $('#smRelManStage').value = rel.stage === 'released_prod' ? 'released_prod' : 'pending_prod';
     $('#smRelManBatch').value = rel.batch || '';
+    const contribEl = $('#smRelManContributor');
+    if (contribEl) contribEl.value = rel.contributor || '';
+    const pasteBox = $('#smRelPasteBox');
+    if (pasteBox) {
+      pasteBox.style.display = item ? 'none' : '';
+      pasteBox.open = false;
+      const pIn = $('#smRelPasteInput');
+      if (pIn) pIn.value = '';
+      const hintEl = $('#smRelPasteEngineHint');
+      if (hintEl) {
+        const eng = relAvailableAIEngines().find(e => e.key === S.relAiEngine) || relAvailableAIEngines()[0];
+        hintEl.textContent = `引擎：${eng?.shortLabel || '自动 AI'}${S.relForceAi ? ' · 强制 AI' : ''}`;
+      }
+    }
     $('#smRelManRepos').value = (rel.repos || []).map(r => {
       const cols = [r.name || '', r.branch || '', r.commit || '', r.mrUrl || ''];
       while (cols.length > 2 && !cols[cols.length - 1]) cols.pop();
@@ -4817,19 +4957,19 @@
     }
     const tab = S.relAnalysisTab === 'ann' ? 'ann' : 'tech';
     const isAI = !ana.fallback && ana.engine && ana.engine !== 'deterministic';
-    $('#smRelAnaTitle').textContent = `${isAI ? 'AI 统一发版分析' : '规则统一发版分析'}（${ana.scopeLabel || `${ana.selectedTaskIds?.length || 0} 项`}）`;
+    $('#smRelAnaTitle').textContent = `${isAI ? 'AI 统一发版分析' : '规则统一发版分析'} · ${ana.scopeLabel || `${ana.selectedTaskIds?.length || 0} 项`}`;
     $('#smRelAnaSub').textContent = `${isAI ? `引擎：${ana.engine}` : '本地确定性归并'} · ${relFormatTime(ana.generatedAt)}`;
 
     const warnHTML = (ana.warnings || []).length ? `
       <div class="sm-rel-ana-warns">
         <div class="sm-rel-ana-sec-hd">重点风险与冲突提醒</div>
-        ${ana.warnings.map(w => `<div class="sm-rel-ana-warn-item">• ${esc(w)}</div>`).join('')}
+        ${ana.warnings.map(w => `<div class="sm-rel-ana-warn-item">• ${mdInline(w, '', { plain: true })}</div>`).join('')}
       </div>` : '';
 
     const cfgHTML = (ana.configDecisions || []).length ? `
       <div class="sm-rel-ana-sec">
         <div class="sm-rel-ana-sec-hd">最终生效配置清单</div>
-        <div class="sm-rel-ana-list">${ana.configDecisions.map(c => `<div class="sm-rel-ana-chip">${esc(c)}</div>`).join('')}</div>
+        <div class="sm-rel-ana-list">${ana.configDecisions.map(c => `<div class="sm-rel-ana-chip">${relRenderInlineMd(c)}</div>`).join('')}</div>
       </div>` : '';
 
     const repoPlans = ana.repoPlans || [];
@@ -4849,7 +4989,7 @@
                 ${r.staleCommits > 0 ? `<span class="sm-rel-inline-warn">+${r.staleCommits} 后续提交</span>` : ''}
                 ${(r.customChanges || []).length ? `<span>· ${r.customChanges.length} 项扩展变更</span>` : ''}
               </div>
-              ${(r.couplingRisks || []).length ? `<div class="sm-rel-ana-repo-note">${esc(r.couplingRisks.join('；'))}</div>` : ''}
+              ${(r.couplingRisks || []).length ? `<div class="sm-rel-ana-repo-note">${mdInline(r.couplingRisks.join('；'), '', { plain: true })}</div>` : ''}
             </div>`).join('')}
         </div>
       </div>` : '';
@@ -4858,18 +4998,19 @@
     const migHTML = migs.length ? `
       <div class="sm-rel-ana-sec">
         <div class="sm-rel-ana-sec-hd">建议执行顺序（SQL / 脚本 / 中间件）</div>
-        <ol class="sm-rel-ana-ol">${migs.map(m => `<li>${esc(m)}</li>`).join('')}</ol>
+        <ol class="sm-rel-ana-ol">${migs.map(m => `<li>${relRenderInlineMd(m)}</li>`).join('')}</ol>
       </div>` : '';
 
     const verHTML = (ana.verifyChecklist || []).length ? `
       <div class="sm-rel-ana-sec">
         <div class="sm-rel-ana-sec-hd">线上回归检查单</div>
-        <ul class="sm-rel-ana-ul">${ana.verifyChecklist.map(v => `<li>${esc(v)}</li>`).join('')}</ul>
+        <ul class="sm-rel-ana-ul">${ana.verifyChecklist.map(v => `<li>${relRenderInlineMd(v)}</li>`).join('')}</ul>
       </div>` : '';
 
     const activeMd = tab === 'ann' ? (ana.announcementMarkdown || '') : (ana.techMarkdown || '');
+    const renderMd = C()?.renderMarkdown;
     body.innerHTML = `
-      ${ana.summary ? `<div class="sm-rel-ana-summary">${esc(ana.summary)}</div>` : ''}
+      ${ana.summary ? `<div class="sm-rel-ana-summary">${mdInline(ana.summary, '', { plain: true })}</div>` : ''}
       ${warnHTML}
       ${repoHTML}
       ${cfgHTML}
@@ -4883,8 +5024,9 @@
           </div>
           <button type="button" class="btn sm-btn-xs" data-sm-rel-copy-ana="${tab}">复制全文</button>
         </div>
-        <pre class="sm-rel-ana-pre">${esc(activeMd)}</pre>
+        <div class="sm-rel-ana-md md-prose">${renderMd ? renderMd(activeMd) : esc(activeMd)}</div>
       </div>`;
+    C()?.hydrateInlineImages?.(body);
   }
 
   function relCurrentScopeTaskIds() {
@@ -4937,7 +5079,400 @@
     }, '生成任务中…');
   }
 
+  /* --- Release Center: Multi-Engine Force-AI Picker & 3-Layer Collab Discovery --- */
+
+  function relAvailableAIEngines() {
+    const snap = C()?.ui?.snap || {};
+    const cfg = snap.settings || {};
+    const stations = Array.isArray(snap.stations) ? snap.stations : [];
+    const opts = [];
+    const isLocalEndpoint = u => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|::1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(String(u || '').trim());
+    if (String(cfg.cloudAiBaseUrl || '').trim() && (cfg.hasCloudAiApiKey || cfg.cloudAiApiKey || isLocalEndpoint(cfg.cloudAiBaseUrl))) {
+      const m = String(cfg.cloudAiModel || '云端模型').trim();
+      opts.push({ key: 'cloud_ai', label: `云端 AI 助手`, shortLabel: `云端 AI`, sub: m, ready: true });
+    }
+    if (String(cfg.polishBaseUrl || '').trim() && (cfg.hasPolishApiKey || cfg.polishApiKey || isLocalEndpoint(cfg.polishBaseUrl))) {
+      const m = String(cfg.polishModel || 'gpt-4o-mini').trim();
+      opts.push({ key: 'api', label: `自定义 API`, shortLabel: `自定义 API`, sub: m, ready: true });
+    }
+    for (const ca of (cfg.customAgents || [])) {
+      if (!ca?.enabled || !String(ca.baseUrl || '').trim() || !String(ca.model || '').trim()) continue;
+      if (!ca.hasApiKey && !ca.apiKey && !isLocalEndpoint(ca.baseUrl)) continue;
+      const lbl = String(ca.name || ca.model).trim();
+      opts.push({ key: 'custom:' + ca.id, label: lbl, shortLabel: lbl, sub: ca.model, ready: true });
+    }
+    const cliNames = {
+      claude: 'Claude Code',
+      codex: 'Codex',
+      cursor: 'Cursor',
+      deepseek_harness: 'DeepSeek Harness',
+      agy: 'Antigravity',
+    };
+    for (const st of stations) {
+      if (!st?.id || !cliNames[st.id] || !st.ready) continue;
+      opts.push({ key: st.id, label: cliNames[st.id], shortLabel: cliNames[st.id], sub: st.ver || '本地 CLI 已就绪', ready: true });
+    }
+    const anyReady = opts.length > 0;
+    return [
+      { key: 'auto', label: '自动选择（按顺位尝试全部可用 AI）', shortLabel: '自动 AI', sub: anyReady ? `已检测到 ${opts.length} 个可用引擎` : '当前无可用 AI 引擎', ready: anyReady },
+      ...opts,
+    ];
+  }
+
+  let relPopDismissListeners = null;
+  function closeReleaseExtractPopover() {
+    const pop = $('#smRelExtractPopover');
+    if (pop) pop.remove();
+    S.relExtractTargetId = '';
+    S.relExtractAnchorBtn = null;
+    if (relPopDismissListeners) {
+      window.removeEventListener('resize', relPopDismissListeners.onResize);
+      document.removeEventListener('scroll', relPopDismissListeners.onScroll, true);
+      relPopDismissListeners = null;
+    }
+  }
+
+  function openReleaseExtractPopover(taskId, anchorBtn) {
+    if (!taskId || !anchorBtn) return;
+    if ($('#smRelExtractPopover') && S.relExtractTargetId === taskId) {
+      closeReleaseExtractPopover();
+      return;
+    }
+    closeReleaseExtractPopover();
+    S.relExtractTargetId = taskId;
+    S.relExtractAnchorBtn = anchorBtn;
+    const engines = relAvailableAIEngines();
+    if (!engines.some(e => e.key === S.relAiEngine)) S.relAiEngine = 'auto';
+
+    const pop = document.createElement('div');
+    pop.id = 'smRelExtractPopover';
+    pop.className = 'sm-rel-extract-pop';
+    pop.innerHTML = `
+      <div class="sm-rel-ep-hd">
+        <span>选择 AI 提炼引擎</span>
+        <button type="button" class="sm-rel-icon-btn" data-sm-rel-ep-close="1" title="关闭">✕</button>
+      </div>
+      <div class="sm-rel-ep-list">
+        ${engines.map(e => `
+          <button type="button" class="sm-rel-ep-item${S.relAiEngine === e.key ? ' is-active' : ''}${!e.ready ? ' is-disabled' : ''}" data-sm-rel-ep-engine="${esc(e.key)}" ${!e.ready && e.key !== 'auto' ? 'disabled' : ''}>
+            <span class="sm-rel-ep-dot-slot"><span class="sm-rel-ep-dot${e.ready ? ' is-ok' : ''}"></span></span>
+            <span class="sm-rel-ep-main">
+              <strong>${esc(e.label)}</strong>
+              ${e.sub ? `<small>${esc(e.sub)}</small>` : ''}
+            </span>
+            <span class="sm-rel-ep-chk">${S.relAiEngine === e.key ? '✓' : ''}</span>
+          </button>`).join('')}
+      </div>
+      <label class="sm-rel-ep-force">
+        <input type="checkbox" id="smRelEpForceCb" ${S.relForceAi ? 'checked' : ''} />
+        <span><strong>强制使用 AI</strong><small>失败直接报错提示，不静默降级为本地规则</small></span>
+      </label>
+      <div class="sm-rel-ep-ft">
+        <button type="button" class="btn primary sm-rel-ep-run-btn" data-sm-rel-ep-run="${esc(taskId)}">立即提炼</button>
+      </div>`;
+    document.body.appendChild(pop);
+
+    // Smart positioning: left-align in left half or modal footers; open upward inside modals or near bottom
+    const rect = anchorBtn.getBoundingClientRect();
+    const inModalFt = Boolean(anchorBtn.closest('.modal-ft'));
+    const pw = pop.offsetWidth || 304;
+    const ph = pop.offsetHeight || 260;
+    const alignLeft = inModalFt || rect.left < window.innerWidth / 2;
+    let left = alignLeft
+      ? Math.min(window.innerWidth - pw - 12, Math.max(12, rect.left))
+      : Math.min(window.innerWidth - pw - 12, Math.max(12, rect.right - pw));
+    let top = (inModalFt && rect.top - ph - 8 >= 12) ? (rect.top - ph - 8) : (rect.bottom + 6);
+    if (top + ph > window.innerHeight - 12) top = Math.max(12, rect.top - ph - 6);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+
+    const onResize = () => closeReleaseExtractPopover();
+    const onScroll = ev => {
+      if (ev.target && (ev.target === pop || pop.contains(ev.target))) return;
+      closeReleaseExtractPopover();
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    document.addEventListener('scroll', onScroll, true);
+    relPopDismissListeners = { onResize, onScroll };
+  }
+
+  function relVisibleCollabCandidates() {
+    const all = Array.isArray(S.relCollabData?.candidates) ? S.relCollabData.candidates : [];
+    return all.filter(c => {
+      if (S.relCollabDismissed.has(c.id)) return false;
+      if (S.relCollabColleagueOnly && !c.isColleague) return false;
+      return true;
+    });
+  }
+
+  function relSaveDismissedCollab() {
+    try {
+      localStorage.setItem('starhelm_rel_collab_dismissed', JSON.stringify([...S.relCollabDismissed].slice(-120)));
+    } catch {}
+  }
+
+  function relRenderCollabPanelHTML(visibleCands) {
+    const d = S.relCollabData;
+    const rawAll = Array.isArray(d?.candidates) ? d.candidates : [];
+    const allCount = rawAll.filter(c => !S.relCollabDismissed.has(c.id)).length;
+    const currentDismissedCount = rawAll.filter(c => S.relCollabDismissed.has(c.id)).length;
+    const sourcesTxt = (d?.scannedSources || []).join(' + ') || 'Git + 云效';
+    const metaTxt = d
+      ? `已扫描 ${d.scannedRepos || 0} 个仓库（${sourcesTxt}）`
+      : '正在自动识别各分支未登记提交与云效协同变更…';
+    return `
+      <section class="sm-rel-collab-panel" id="smRelCollabPanel">
+        <div class="sm-rel-collab-hd">
+          <div class="sm-rel-collab-hd-l">
+            ${S.relCollabLoading ? '<span class="sm-rel-scan-dot"></span>' : ''}
+            <strong>多人协同变更雷达</strong>
+            <span class="sm-rel-collab-meta">${esc(metaTxt)}</span>
+          </div>
+          <div class="sm-rel-collab-hd-r">
+            <label class="sm-rel-collab-chk"><input type="checkbox" data-sm-rel-collab-toggle="colleagueOnly" ${S.relCollabColleagueOnly ? 'checked' : ''} /><span>仅同事</span></label>
+            <label class="sm-rel-collab-chk"><input type="checkbox" data-sm-rel-collab-toggle="includeAllRepos" ${S.relCollabIncludeAllRepos ? 'checked' : ''} ${S.relCollabLoading ? 'disabled' : ''} /><span>扫描全部配置仓库</span></label>
+            ${currentDismissedCount > 0 ? `<button type="button" class="sm-rel-text-btn" data-sm-rel-collab-reset-dismiss="1">恢复已忽略 (${currentDismissedCount})</button>` : ''}
+            <span class="sm-rel-collab-sep" aria-hidden="true"></span>
+            <button type="button" class="btn sm-btn-xs" data-sm-rel-collab-rescan="1" ${S.relCollabLoading ? 'disabled' : ''}>${S.relCollabLoading ? '扫描中…' : '重新扫描'}</button>
+            <button type="button" class="sm-rel-icon-btn" data-sm-rel-collab-close="1" title="收起">✕</button>
+          </div>
+        </div>
+        ${(d?.warnings || []).length ? `<div class="sm-rel-collab-warns">${d.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
+        ${S.relCollabLoading && !d ? `<div class="sm-rel-collab-empty">正在自动比对本地/远端分支提交与云效协同记录，无需手工配置分支名…</div>` : visibleCands.length === 0 ? `
+          <div class="sm-rel-collab-empty">
+            ${allCount > 0 && S.relCollabColleagueOnly
+              ? `未发现同事未登记改动（另有 ${allCount} 项本人未登记提交，取消勾选「仅同事」可查看）`
+              : '暂未发现遗漏在清单外的协同提交或已验收工单。如同事只改了配置/SQL，可在「手动登记」里直接粘贴消息 AI 解析。'}
+          </div>` : `
+          <div class="sm-rel-collab-list">
+            ${visibleCands.map(c => {
+              const srcCls = c.source === 'git' ? 'is-accent' : c.source === 'yunxiao_mr' ? 'is-ok' : 'is-warn';
+              const shaStr = (c.commits || []).slice(0, 3).join(', ');
+              const extraHints = [];
+              if ((c.migrations || []).length) extraHints.push(`SQL ${c.migrations.length}`);
+              if ((c.configs || []).length) extraHints.push(`配置 ${c.configs.length}`);
+              if ((c.customChanges || []).length) extraHints.push(`扩展 ${c.customChanges.length}`);
+              if ((c.files || []).length) extraHints.push(`${c.files.length} 文件`);
+              const cleanExt = relIsOpaqueId(c.externalId) ? '' : String(c.externalId || '').trim();
+              const linkUrl = safeHttpUrl(c.sourceUrl || c.mrUrl);
+              return `
+                <div class="sm-rel-collab-card" data-sm-rel-collab-id="${esc(c.id)}">
+                  <div class="sm-rel-collab-card-main">
+                    <div class="sm-rel-collab-card-top">
+                      <span class="sm-rel-pill ${srcCls}">${esc(c.sourceLabel || '协同')}</span>
+                      ${c.contributor ? `<span class="sm-rel-pill is-collab">协同 · ${esc(c.contributor)}</span>` : ''}
+                      ${cleanExt ? `<span class="sm-rel-pill is-muted">${esc(cleanExt)}</span>` : ''}
+                      <strong class="sm-rel-collab-title">${esc(c.title)}</strong>
+                      ${linkUrl ? `<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(linkUrl)}">查看 ↗</a>` : ''}
+                    </div>
+                    <div class="sm-rel-collab-sub">
+                      ${c.repoName ? `<span class="sm-rel-repo-chip"><strong>${esc(c.repoName)}</strong>${c.branch ? `<code>${esc(c.branch)}</code>` : ''}${shaStr ? `<span class="sm-rel-sha">${esc(shaStr)}</span>` : ''}</span>` : ''}
+                      ${extraHints.length ? `<span class="sm-rel-collab-hints">${esc(extraHints.join(' · '))}</span>` : ''}
+                      ${c.reason ? `<span class="sm-rel-collab-reason">${esc(c.reason)}</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="sm-rel-collab-card-acts">
+                    <button type="button" class="btn primary sm-btn-xs" data-sm-rel-collab-adopt="${esc(c.id)}">纳入清单</button>
+                    <button type="button" class="btn sm-btn-xs" data-sm-rel-collab-dismiss="${esc(c.id)}">忽略</button>
+                  </div>
+                </div>`;
+            }).join('')}
+          </div>`}
+      </section>`;
+  }
+
+  async function runReleaseCollabScan(btn) {
+    await runGuarded('relCollabScan', btn, async () => {
+      S.relTab = 'pending';
+      S.relCollabOpen = true;
+      S.relCollabLoading = true;
+      rerenderReleaseCenterIfOpen();
+      try {
+        const res = await callBackend('scanReleaseCollab', {
+          includeAllRepos: Boolean(S.relCollabIncludeAllRepos),
+          fetchRemote: true,
+        });
+        S.relCollabData = res;
+        const hits = relVisibleCollabCandidates().length;
+        toast(hits > 0 ? `协同扫描完成：发现 ${hits} 项未纳入清单的变更` : '协同扫描完成：当前分支与云效无遗漏协同项');
+      } catch (err) {
+        toast('协同扫描失败：' + errMsg(err));
+      } finally {
+        S.relCollabLoading = false;
+        rerenderReleaseCenterIfOpen();
+      }
+    });
+  }
+
   async function handleReleaseCenterClick(target) {
+    if (target.closest('[data-sm-rel-ep-close]')) {
+      closeReleaseExtractPopover();
+      return true;
+    }
+    const epEngineBtn = target.closest('[data-sm-rel-ep-engine]');
+    if (epEngineBtn) {
+      if (epEngineBtn.disabled || (epEngineBtn.classList.contains('is-disabled') && epEngineBtn.dataset.smRelEpEngine !== 'auto')) return true;
+      S.relAiEngine = epEngineBtn.dataset.smRelEpEngine || 'auto';
+      try { localStorage.setItem('starhelm_pref_rel_ai_engine', S.relAiEngine); } catch {}
+      const pop = $('#smRelExtractPopover');
+      if (pop) {
+        pop.querySelectorAll('[data-sm-rel-ep-engine]').forEach(el => {
+          const active = el.dataset.smRelEpEngine === S.relAiEngine;
+          el.classList.toggle('is-active', active);
+          const chk = el.querySelector('.sm-rel-ep-chk');
+          if (chk) chk.textContent = active ? '✓' : '';
+        });
+      }
+      return true;
+    }
+    const epRunBtn = target.closest('[data-sm-rel-ep-run]');
+    if (epRunBtn) {
+      const tid = epRunBtn.dataset.smRelEpRun;
+      const forceCb = $('#smRelEpForceCb');
+      if (forceCb) {
+        S.relForceAi = Boolean(forceCb.checked);
+        try { localStorage.setItem('starhelm_pref_rel_force_ai', S.relForceAi ? '1' : '0'); } catch {}
+      }
+      const engineKey = S.relAiEngine || 'auto';
+      const forceAi = Boolean(S.relForceAi);
+      const engObj = relAvailableAIEngines().find(e => e.key === engineKey);
+      const engLabel = engObj?.shortLabel || (engineKey === 'auto' ? '自动 AI' : engineKey);
+      const triggerBtn = (S.relExtractAnchorBtn && S.relExtractAnchorBtn.isConnected)
+        ? S.relExtractAnchorBtn
+        : (document.querySelector(`[data-sm-rel-reextract="${CSS.escape(tid)}"]`) || $('#smRelCtxReextractBtn') || $('#smRelManReextractBtn'));
+      closeReleaseExtractPopover();
+      if (tid) {
+        await runGuarded('relReextract:' + tid, triggerBtn, async () => {
+          try {
+            toast(`正在调用 ${engLabel} 提炼发布清单…`);
+            const res = await callBackend('saveReleaseManifest', {
+              taskId: tid,
+              autoExtract: true,
+              aiEngine: engineKey,
+              forceAi,
+              strictEngine: engineKey !== 'auto',
+            });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            await loadReleaseCenter(false);
+            if ($('#smRelManifestModal')?.classList.contains('open') && S.relEditTaskId === tid) openReleaseManifestModal(tid);
+            if ($('#smRelContextModal')?.classList.contains('open') && S.relCtxTaskId === tid) openReleaseContextModal(tid);
+            const src = String(res?.task?.release?.extractSource || '');
+            if (src.startsWith('ai:')) {
+              toast(`已由 ${src.slice(3)} 重新提炼清单完成`);
+            } else {
+              toast('AI 不可用，已回退本地规则提炼（详见提炼自检提醒）');
+            }
+          } catch (err) {
+            toast('提炼失败：' + errMsg(err));
+          }
+        });
+      }
+      return true;
+    }
+    const collabScanBtn = target.closest('[data-sm-rel-collab-scan]');
+    if (collabScanBtn) {
+      if (S.relTab === 'pending' && S.relCollabOpen && S.relCollabData && !S.relCollabLoading) {
+        S.relCollabOpen = false;
+        rerenderReleaseCenterIfOpen();
+      } else {
+        await runReleaseCollabScan(collabScanBtn);
+      }
+      return true;
+    }
+    const collabRescanBtn = target.closest('[data-sm-rel-collab-rescan]');
+    if (collabRescanBtn) {
+      await runReleaseCollabScan(collabRescanBtn);
+      return true;
+    }
+    if (target.closest('[data-sm-rel-collab-close]')) {
+      S.relCollabOpen = false;
+      rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    if (target.closest('[data-sm-rel-collab-reset-dismiss]')) {
+      S.relCollabDismissed.clear();
+      relSaveDismissedCollab();
+      rerenderReleaseCenterIfOpen();
+      toast('已恢复全部忽略的协同候选项');
+      return true;
+    }
+    const collabAdoptBtn = target.closest('[data-sm-rel-collab-adopt]');
+    if (collabAdoptBtn) {
+      const cid = collabAdoptBtn.dataset.smRelCollabAdopt;
+      const cand = (S.relCollabData?.candidates || []).find(x => x.id === cid);
+      if (cand) {
+        await runGuarded('relCollabAdopt:' + cid, collabAdoptBtn, async () => {
+          try {
+            const batchVal = S.relBatch && S.relBatch !== 'all' ? S.relBatch : '';
+            const res = await callBackend('adoptReleaseCollab', { candidate: cand, batch: batchVal });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            if (S.relCollabData?.candidates) {
+              S.relCollabData.candidates = S.relCollabData.candidates.filter(x => x.id !== cid);
+            }
+            await loadReleaseCenter(false);
+            toast(`已纳入协同发布项：${cand.title}`);
+          } catch (err) {
+            toast('纳入失败：' + errMsg(err));
+          }
+        }, '纳入中…');
+      }
+      return true;
+    }
+    const collabDismissBtn = target.closest('[data-sm-rel-collab-dismiss]');
+    if (collabDismissBtn) {
+      const cid = collabDismissBtn.dataset.smRelCollabDismiss;
+      if (cid) {
+        S.relCollabDismissed.add(cid);
+        relSaveDismissedCollab();
+        rerenderReleaseCenterIfOpen();
+      }
+      return true;
+    }
+    const parseCollabBtn = target.closest('[data-sm-rel-parse-collab]');
+    if (parseCollabBtn) {
+      const text = String($('#smRelPasteInput')?.value || '').trim();
+      if (!text) {
+        toast('请先粘贴同事发来的发版说明或工单内容');
+        return true;
+      }
+      const engineKey = S.relAiEngine || 'auto';
+      await runGuarded('relParseCollab', parseCollabBtn, async () => {
+        try {
+          const res = await callBackend('parseReleaseCollabText', {
+            text,
+            aiEngine: engineKey,
+            forceAi: Boolean(S.relForceAi),
+            strictEngine: engineKey !== 'auto',
+          });
+          // Guard against async race: ensure modal is still open in manual-create mode!
+          if (!$('#smRelManifestModal')?.classList.contains('open') || S.relEditTaskId) return;
+          if (res?.title && !$('#smRelManName')?.readOnly) $('#smRelManName').value = res.title;
+          if (res?.contributor && $('#smRelManContributor')) $('#smRelManContributor').value = res.contributor;
+          if (res?.batch) $('#smRelManBatch').value = res.batch;
+          if (Array.isArray(res?.repos) && res.repos.length) {
+            $('#smRelManRepos').value = res.repos.map(r => {
+              const cols = [r.name || '', r.branch || '', r.commit || '', r.mrUrl || ''];
+              while (cols.length > 2 && !cols[cols.length - 1]) cols.pop();
+              return cols.join(' | ');
+            }).join('\n');
+          }
+          if (Array.isArray(res?.configs) && res.configs.length) $('#smRelManConfigs').value = res.configs.join('\n');
+          if (Array.isArray(res?.migrations) && res.migrations.length) $('#smRelManMigs').value = res.migrations.join('\n');
+          if (Array.isArray(res?.dependencies) && res.dependencies.length) $('#smRelManDeps').value = res.dependencies.join('\n');
+          if (Array.isArray(res?.verifyPoints) && res.verifyPoints.length) $('#smRelManVerify').value = res.verifyPoints.join('\n');
+          if (res?.notes) $('#smRelManNotes').value = res.notes;
+          if (Array.isArray(res?.customChanges) && res.customChanges.length) {
+            const cList = $('#smRelCustomList');
+            if (cList) cList.innerHTML = res.customChanges.map(c => relCustomRowHTML(c.category, c.detail)).join('');
+          }
+          toast(`已由 ${res?.engine || 'AI'} 自动识别并填充表单，核对后点保存即可`);
+        } catch (err) {
+          toast('解析失败：' + errMsg(err));
+        }
+      }, '解析中…');
+      return true;
+    }
+
     const tabBtn = target.closest('[data-sm-rel-tab]');
     if (tabBtn) {
       S.relTab = tabBtn.dataset.smRelTab || 'pending';
@@ -4964,6 +5499,13 @@
     }
     if (target.closest('[data-sm-rel-manual]')) {
       openReleaseManifestModal('');
+      return true;
+    }
+    // Handle external URL clicks BEFORE [data-sm-rel-context] so links inside summary lines open cleanly!
+    const urlBtn = target.closest('[data-sm-rel-url]');
+    if (urlBtn) {
+      const u = safeHttpUrl(urlBtn.dataset.smRelUrl);
+      if (u) callBackend('openExternalURL', { url: u }).catch(err => toast('打开链接失败：' + errMsg(err)));
       return true;
     }
     const ctxBtn = target.closest('[data-sm-rel-context]');
@@ -5001,18 +5543,7 @@
     if (reextractBtn) {
       const tid = reextractBtn.dataset.smRelReextract || (reextractBtn.id === 'smRelCtxReextractBtn' ? S.relCtxTaskId : S.relEditTaskId);
       if (tid) {
-        await runGuarded('relReextract:' + tid, reextractBtn, async () => {
-          try {
-            const res = await callBackend('saveReleaseManifest', { taskId: tid, autoExtract: true });
-            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
-            await loadReleaseCenter(false);
-            if ($('#smRelManifestModal')?.classList.contains('open')) openReleaseManifestModal(tid);
-            if ($('#smRelContextModal')?.classList.contains('open')) openReleaseContextModal(tid);
-            toast('已根据最新交付摘要与 Git 实况重新提炼清单');
-          } catch (err) {
-            toast('重新提炼失败：' + errMsg(err));
-          }
-        });
+        openReleaseExtractPopover(tid, reextractBtn);
       }
       return true;
     }
@@ -5038,12 +5569,6 @@
       openReleaseManifestModal(editBtn.dataset.smRelEdit);
       return true;
     }
-    const urlBtn = target.closest('[data-sm-rel-url]');
-    if (urlBtn) {
-      const u = safeHttpUrl(urlBtn.dataset.smRelUrl);
-      if (u) callBackend('openExternalURL', { url: u }).catch(err => toast('打开链接失败：' + errMsg(err)));
-      return true;
-    }
     const saveBtn = target.closest('[data-sm-rel-save-manifest]');
     if (saveBtn) {
       const parseLines = id => String($(id)?.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -5060,11 +5585,14 @@
         category: String(row.querySelector('.sm-rel-custom-cat')?.value || '').trim() || '其他变更',
         detail: String(row.querySelector('.sm-rel-custom-det')?.value || '').trim(),
       })).filter(c => c.detail);
+      const contributor = String($('#smRelManContributor')?.value || '').trim();
       const payload = {
         taskId: S.relEditTaskId || '',
         title: String($('#smRelManName')?.value || '').trim(),
         stage: $('#smRelManStage')?.value || 'pending_prod',
         batch: String($('#smRelManBatch')?.value || '').trim(),
+        contributor,
+        collaborative: Boolean(contributor),
         repos,
         configs: parseLines('#smRelManConfigs'),
         migrations: parseLines('#smRelManMigs'),
@@ -5198,6 +5726,7 @@
     renderSwimlanePanel,
     renderReleaseCenterPanel,
     loadReleaseCenter,
+    closeReleaseExtractPopover,
     onSnapshotUpdated,
     renderInboxSmartStrip,
     renderPreflightSmartSlot,

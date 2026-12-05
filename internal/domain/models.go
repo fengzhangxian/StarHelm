@@ -1536,6 +1536,7 @@ type ReleaseRepoEntry struct {
 	Dir           string   `json:"dir,omitempty"`
 	Branch        string   `json:"branch,omitempty"`
 	Commit        string   `json:"commit,omitempty"`
+	Commits       []string `json:"commits,omitempty"` // All commit SHAs covered by this entry (e.g. multi-commit adopted collab item)
 	MRID          string   `json:"mrId,omitempty"`
 	MRURL         string   `json:"mrUrl,omitempty"`
 	Files         []string `json:"files,omitempty"`
@@ -1561,26 +1562,29 @@ type ReleaseRecord struct {
 	BlockedReason string                `json:"blockedReason,omitempty"`
 	Batch         string                `json:"batch,omitempty"`
 	DirectProd    bool                  `json:"directProd,omitempty"`
-	ManualEntry   bool                  `json:"manualEntry,omitempty"`
-	DeployMode    string                `json:"deployMode,omitempty"` // "" | verify | deploy (set on dispatched release/verify tasks)
-	Repos         []ReleaseRepoEntry    `json:"repos,omitempty"`
-	Files         []string              `json:"files,omitempty"`
-	Configs       []string              `json:"configs,omitempty"`
-	Migrations    []string              `json:"migrations,omitempty"`
-	CustomChanges []ReleaseCustomChange `json:"customChanges,omitempty"`
-	Dependencies  []string              `json:"dependencies,omitempty"`
-	VerifyPoints  []string              `json:"verifyPoints,omitempty"`
-	Notes           string                `json:"notes,omitempty"`
-	UserEdited      bool                  `json:"userEdited,omitempty"`
-	VerifiedByUser  bool                  `json:"verifiedByUser,omitempty"`
-	Refining        bool                  `json:"refining,omitempty"`
-	ExtractSource   string                `json:"extractSource,omitempty"` // ai:<engine> | rules | manual
-	ExtractWarnings []string              `json:"extractWarnings,omitempty"`
-	SourceTaskIDs   []string              `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy task: linked pending_prod task IDs
-	StagedAt        *time.Time            `json:"stagedAt,omitempty"`
-	ReleasedAt      *time.Time            `json:"releasedAt,omitempty"`
-	ReleaseTag      string                `json:"releaseTag,omitempty"`
-	UpdatedAt       time.Time             `json:"updatedAt,omitempty"`
+	ManualEntry       bool                  `json:"manualEntry,omitempty"`
+	Collaborative     bool                  `json:"collaborative,omitempty"`
+	Contributor       string                `json:"contributor,omitempty"`
+	CollabCandidateID string                `json:"collabCandidateId,omitempty"`
+	DeployMode        string                `json:"deployMode,omitempty"` // "" | verify | deploy (set on dispatched release/verify tasks)
+	Repos             []ReleaseRepoEntry    `json:"repos,omitempty"`
+	Files             []string              `json:"files,omitempty"`
+	Configs           []string              `json:"configs,omitempty"`
+	Migrations        []string              `json:"migrations,omitempty"`
+	CustomChanges     []ReleaseCustomChange `json:"customChanges,omitempty"`
+	Dependencies      []string              `json:"dependencies,omitempty"`
+	VerifyPoints      []string              `json:"verifyPoints,omitempty"`
+	Notes             string                `json:"notes,omitempty"`
+	UserEdited        bool                  `json:"userEdited,omitempty"`
+	VerifiedByUser    bool                  `json:"verifiedByUser,omitempty"`
+	Refining          bool                  `json:"refining,omitempty"`
+	ExtractSource     string                `json:"extractSource,omitempty"` // ai:<engine> | rules | manual | collab
+	ExtractWarnings   []string              `json:"extractWarnings,omitempty"`
+	SourceTaskIDs     []string              `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy task: linked pending_prod task IDs
+	StagedAt          *time.Time            `json:"stagedAt,omitempty"`
+	ReleasedAt        *time.Time            `json:"releasedAt,omitempty"`
+	ReleaseTag        string                `json:"releaseTag,omitempty"`
+	UpdatedAt         time.Time             `json:"updatedAt,omitempty"`
 }
 
 // ReleaseOverlapHint warns when another pending/newer task modified overlapping files or configs.
@@ -1687,10 +1691,74 @@ type SaveReleaseManifestRequest struct {
 	CustomChanges []ReleaseCustomChange `json:"customChanges,omitempty"`
 	Dependencies  []string              `json:"dependencies,omitempty"`
 	VerifyPoints  []string              `json:"verifyPoints,omitempty"`
-	Notes          string                `json:"notes,omitempty"`
-	ReleaseTag     string                `json:"releaseTag,omitempty"`
-	AutoExtract    bool                  `json:"autoExtract,omitempty"`
-	ConfirmOnly    bool                  `json:"confirmOnly,omitempty"`
+	Notes         string                `json:"notes,omitempty"`
+	Contributor   string                `json:"contributor,omitempty"`
+	Collaborative bool                  `json:"collaborative,omitempty"`
+	ReleaseTag    string                `json:"releaseTag,omitempty"`
+	AutoExtract   bool                  `json:"autoExtract,omitempty"`
+	ForceAI       bool                  `json:"forceAi,omitempty"`      // true = require AI extraction; fail instead of falling back to local rules
+	AIEngine      string                `json:"aiEngine,omitempty"`     // "" / "auto" or specific station/engine key (cloud_ai, api, custom:<id>, claude, codex, cursor, deepseek_harness, agy)
+	StrictEngine  bool                  `json:"strictEngine,omitempty"` // true = only use AIEngine without falling back to other engines
+	ConfirmOnly   bool                  `json:"confirmOnly,omitempty"`
+}
+
+// ReleaseCollabCandidate represents a colleague's or otherwise uncaptured change automatically discovered
+// from Git branch diffs, Yunxiao merged MRs, or Yunxiao team accepted work items.
+type ReleaseCollabCandidate struct {
+	ID            string                `json:"id"`
+	Source        string                `json:"source"`      // "git" | "yunxiao_mr" | "yunxiao_workitem"
+	SourceLabel   string                `json:"sourceLabel"` // e.g. "Git 未登记提交" | "云效已合并 MR" | "云效已验收待发"
+	Contributor   string                `json:"contributor,omitempty"`
+	Title         string                `json:"title"`
+	Summary       string                `json:"summary,omitempty"`
+	ExternalID    string                `json:"externalId,omitempty"`
+	SourceURL     string                `json:"sourceUrl,omitempty"`
+	RepoName      string                `json:"repoName,omitempty"`
+	RepoDir       string                `json:"repoDir,omitempty"`
+	Branch        string                `json:"branch,omitempty"`
+	MRID          string                `json:"mrId,omitempty"`
+	MRURL         string                `json:"mrUrl,omitempty"`
+	Commits       []string              `json:"commits,omitempty"`
+	Files         []string              `json:"files,omitempty"`
+	Configs       []string              `json:"configs,omitempty"`
+	Migrations    []string              `json:"migrations,omitempty"`
+	CustomChanges []ReleaseCustomChange `json:"customChanges,omitempty"`
+	DetectedAt    time.Time             `json:"detectedAt"`
+	Reason        string                `json:"reason,omitempty"`
+	IsColleague   bool                  `json:"isColleague"`
+}
+
+// ReleaseCollabScanResult is returned by ScanReleaseCollab for the Release Center collaborative discovery radar.
+type ReleaseCollabScanResult struct {
+	Candidates     []ReleaseCollabCandidate `json:"candidates"`
+	ScannedRepos   int                      `json:"scannedRepos"`
+	ScannedSources []string                 `json:"scannedSources,omitempty"`
+	Warnings       []string                 `json:"warnings,omitempty"`
+	ScannedAt      time.Time                `json:"scannedAt"`
+}
+
+// ParseReleaseCollabTextRequest parses a pasted colleague release message/ticket/MR description into a structured manifest draft.
+type ParseReleaseCollabTextRequest struct {
+	Text         string `json:"text"`
+	ForceAI      bool   `json:"forceAi,omitempty"`
+	AIEngine     string `json:"aiEngine,omitempty"`
+	StrictEngine bool   `json:"strictEngine,omitempty"`
+}
+
+// ParseReleaseCollabTextResult holds the extracted structured manifest fields ready to populate the Release Manifest modal.
+type ParseReleaseCollabTextResult struct {
+	Title         string                `json:"title"`
+	Contributor   string                `json:"contributor,omitempty"`
+	Batch         string                `json:"batch,omitempty"`
+	Repos         []ReleaseRepoEntry    `json:"repos,omitempty"`
+	Configs       []string              `json:"configs,omitempty"`
+	Migrations    []string              `json:"migrations,omitempty"`
+	CustomChanges []ReleaseCustomChange `json:"customChanges,omitempty"`
+	Dependencies  []string              `json:"dependencies,omitempty"`
+	VerifyPoints  []string              `json:"verifyPoints,omitempty"`
+	Notes         string                `json:"notes,omitempty"`
+	Engine        string                `json:"engine"`
+	Fallback      bool                  `json:"fallback,omitempty"`
 }
 
 // MarkReleasedRequest marks one or more pending_prod tasks as released_prod (or reverts them back to pending_prod).

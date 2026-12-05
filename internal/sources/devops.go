@@ -1154,3 +1154,372 @@ func devopsAnyStr(v any) string {
 		return ""
 	}
 }
+
+// FetchYunxiaoCollabCandidates discovers colleague-authored merged Codeup MRs and post-test/ready-to-release
+// Projex work items across the organization without binding to any team-specific branch or status names.
+func FetchYunxiaoCollabCandidates(ctx context.Context, cfg domain.AppSettings, sinceDays int) ([]domain.ReleaseCollabCandidate, []string) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	if strings.TrimSpace(ep) == "" {
+		return nil, nil
+	}
+	if sinceDays <= 0 || sinceDays > 60 {
+		sinceDays = 14
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, 16*time.Second)
+	defer cancel()
+
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
+	if orgID == "" {
+		orgRaw, err := client.CallTool(scanCtx, "yunxiao__get_current_organization_info", map[string]any{})
+		if err != nil {
+			return nil, []string{"云效组织查询失败：" + err.Error()}
+		}
+		orgID = strings.TrimSpace(extractJSONField(orgRaw, "lastOrganization", "organizationId", "id"))
+	}
+	if orgID == "" {
+		return nil, nil
+	}
+
+	// Identify current user dynamically so we can tag colleague-authored items without hardcoding names.
+	selfNames := map[string]bool{}
+	var initWarnings []string
+	if uRaw, err := client.CallTool(scanCtx, "yunxiao__get_current_user", map[string]any{}); err == nil && strings.TrimSpace(uRaw) != "" {
+		for _, k := range []string{"name", "displayName", "nickName", "nickname", "realName", "username", "userName", "login", "id", "userId", "email"} {
+			if v := strings.ToLower(strings.TrimSpace(extractJSONField(uRaw, k))); v != "" {
+				selfNames[v] = true
+			}
+		}
+	}
+	selfKnown := len(selfNames) > 0
+	if !selfKnown {
+		initWarnings = append(initWarnings, "未能识别当前云效用户身份，云效协同项暂不自动归类为同事变更")
+	}
+	isSelfPerson := func(vals ...string) bool {
+		for _, v := range vals {
+			low := strings.ToLower(strings.TrimSpace(v))
+			if low != "" && selfNames[low] {
+				return true
+			}
+		}
+		return false
+	}
+
+	cutoff := time.Now().UTC().AddDate(0, 0, -sinceDays)
+	sinceDay := cutoff.Format("2006-01-02")
+
+	var (
+		mu       sync.Mutex
+		out      []domain.ReleaseCollabCandidate
+		warnings = append([]string(nil), initWarnings...)
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+
+	// 1. Codeup recently merged MRs across accessible repos
+	go func() {
+		defer wg.Done()
+		raw, err := client.CallTool(scanCtx, "yunxiao__list_change_requests", map[string]any{
+			"organizationId": orgID,
+			"state":          "merged",
+			"perPage":        40,
+			"orderBy":        "updated_at",
+			"sort":           "desc",
+		})
+		if err != nil {
+			mu.Lock()
+			warnings = append(warnings, "云效 Codeup 已合并 MR 扫描失败："+err.Error())
+			mu.Unlock()
+			return
+		}
+		objs := decodeJSONObjects(raw, "changeRequests", "items", "data", "result")
+		var local []domain.ReleaseCollabCandidate
+		for _, obj := range objs {
+			st := devopsNormalizeMRState(devopsMapStr(obj, "status", "state"))
+			if st != "merged" {
+				continue
+			}
+			updatedAt := parseYunxiaoFlexibleTime(devopsMapStr(obj, "updatedAt", "updated_at", "mergedAt", "merged_at", "createdAt"))
+			if !updatedAt.IsZero() && updatedAt.Before(cutoff) {
+				continue
+			}
+			if updatedAt.IsZero() {
+				updatedAt = time.Now().UTC()
+			}
+			mrID := strings.TrimPrefix(devopsMapStr(obj, "localId", "local_id", "iid", "id"), "#")
+			title := devopsMapStr(obj, "title", "subject")
+			if title == "" {
+				continue
+			}
+			mrURL := devopsMapStr(obj, "webUrl", "web_url", "detailUrl", "url")
+			targetBranch := devopsMapStr(obj, "targetBranch", "target_branch")
+			sourceBranch := devopsMapStr(obj, "sourceBranch", "source_branch")
+			var commits []string
+			seenSHA := map[string]bool{}
+			for _, k := range []string{"mergeCommitSha", "merge_commit_sha", "lastCommitId", "headCommitId"} {
+				sha := devopsMapStr(obj, k)
+				if len(sha) > 8 {
+					sha = sha[:8]
+				}
+				if sha != "" && !seenSHA[strings.ToLower(sha)] {
+					seenSHA[strings.ToLower(sha)] = true
+					commits = append(commits, sha)
+				}
+			}
+			primarySHA := ""
+			if len(commits) > 0 {
+				primarySHA = commits[0]
+			}
+			repoName := devopsMapStr(obj, "projectName", "repositoryName", "repoName")
+			if repoName == "" && mrURL != "" {
+				if u, uErr := url.Parse(mrURL); uErr == nil {
+					segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+					for i, seg := range segs {
+						if (seg == "change" || seg == "merge_requests") && i > 0 {
+							repoName = segs[i-1]
+							break
+						}
+					}
+				}
+			}
+			author := extractPersonName(obj["author"])
+			if author == "" {
+				author = devopsMapStr(obj, "authorName", "creatorName", "creator")
+			}
+			var authorIdentities []string
+			authorIdentities = append(authorIdentities, author)
+			if am, ok := obj["author"].(map[string]any); ok {
+				for _, ak := range []string{"id", "userId", "username", "userName", "login", "email", "name", "displayName", "nickName"} {
+					if v := devopsMapStr(am, ak); v != "" {
+						authorIdentities = append(authorIdentities, v)
+					}
+				}
+			}
+			isColleague := selfKnown && author != "" && !isSelfPerson(authorIdentities...)
+			reason := fmt.Sprintf("已合并至 %s 分支", fallbackStr(targetBranch, "默认"))
+			if mrID != "" && sourceBranch != "" && targetBranch != "" {
+				reason = fmt.Sprintf("MR #%s（%s → %s）已合并", mrID, sourceBranch, targetBranch)
+			} else if sourceBranch != "" && targetBranch != "" {
+				reason = fmt.Sprintf("（%s → %s）已合并", sourceBranch, targetBranch)
+			}
+			candKey := fallbackStr(mrID, primarySHA)
+			if candKey == "" {
+				candKey = title
+			}
+			local = append(local, domain.ReleaseCollabCandidate{
+				ID:          fmt.Sprintf("yx_mr:%s:%s", strings.ToLower(fallbackStr(repoName, "repo")), candKey),
+				Source:      "yunxiao_mr",
+				SourceLabel: "云效已合并 MR",
+				Contributor: author,
+				Title:       title,
+				Summary:     devopsMapStr(obj, "description"),
+				ExternalID:  func() string { if mrID != "" { return "MR #" + mrID }; return "" }(),
+				SourceURL:   mrURL,
+				RepoName:    repoName,
+				Branch:      targetBranch,
+				MRID:        mrID,
+				MRURL:       mrURL,
+				Commits:     commits,
+				DetectedAt:  updatedAt,
+				Reason:      reason,
+				IsColleague: isColleague,
+			})
+		}
+		if len(local) > 0 {
+			mu.Lock()
+			out = append(out, local...)
+			mu.Unlock()
+		}
+	}()
+
+	// 2. Projex team work items in dynamically recognized post-test / ready-to-release statuses (concurrent per project)
+	go func() {
+		defer wg.Done()
+		projRaw, err := client.CallTool(scanCtx, "yunxiao__search_projects", map[string]any{
+			"organizationId": orgID,
+			"perPage":        30,
+		})
+		if err != nil {
+			mu.Lock()
+			warnings = append(warnings, "云效项目列表查询失败："+err.Error())
+			mu.Unlock()
+			return
+		}
+		projects := parseYunxiaoProjects(projRaw)
+		if len(cfg.IncludedYXProjects) > 0 {
+			allow := toTrimmedSet(cfg.IncludedYXProjects)
+			var filtered []yxProject
+			for _, p := range projects {
+				if allow[p.ID] || allow[p.Name] {
+					filtered = append(filtered, p)
+				}
+			}
+			projects = filtered
+		}
+		if len(projects) > 8 {
+			projects = projects[:8]
+		}
+		var (
+			pwg sync.WaitGroup
+			sem = make(chan struct{}, 4)
+		)
+		for _, proj := range projects {
+			pwg.Add(1)
+			go func(p yxProject) {
+				defer pwg.Done()
+				if scanCtx.Err() != nil {
+					return
+				}
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				raw, wErr := client.CallTool(scanCtx, "yunxiao__search_workitems", map[string]any{
+					"organizationId": orgID,
+					"spaceId":        p.ID,
+					"spaceType":      "Project",
+					"category":       "Req,Task,Bug",
+					"perPage":        50,
+					"orderBy":        "gmtModified",
+					"sort":           "desc",
+					"updatedAfter":   sinceDay,
+				})
+				if wErr != nil {
+					mu.Lock()
+					warnings = append(warnings, fmt.Sprintf("云效项目「%s」工单扫描失败：%v", p.Name, wErr))
+					mu.Unlock()
+					return
+				}
+				rawObjs := decodeJSONObjects(raw, "workitems", "items", "data", "result")
+				rawTimeByID := map[string]time.Time{}
+				for _, ro := range rawObjs {
+					id := devopsMapStr(ro, "id", "identifier", "workitemId")
+					if id == "" {
+						continue
+					}
+					if ts := parseYunxiaoFlexibleTime(devopsMapStr(ro, "gmtModified", "updatedAt", "updateTime", "gmtCreate", "createdAt")); !ts.IsZero() {
+						rawTimeByID[id] = ts
+					}
+				}
+				items := parseYunxiaoWorkitems(raw)
+				var local []domain.ReleaseCollabCandidate
+				for _, it := range items {
+					if !isReleaseReadyWorkflowStatus(it.StatusName) {
+						continue
+					}
+					assignee := strings.TrimSpace(it.Assignee)
+					if assignee == "" {
+						continue
+					}
+					if isSelfPerson(assignee, it.AssigneeID) {
+						continue
+					}
+					extID := strings.TrimSpace(it.SerialNumber)
+					ts := rawTimeByID[it.ID]
+					if ts.IsZero() {
+						ts = parseYunxiaoFlexibleTime(it.CreatedAt)
+					}
+					if !ts.IsZero() && ts.Before(cutoff) {
+						continue
+					}
+					if ts.IsZero() {
+						ts = time.Now().UTC()
+					}
+					wiURL := ""
+					if p.ID != "" && it.ID != "" {
+						wiURL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", p.ID, it.ID)
+					}
+					local = append(local, domain.ReleaseCollabCandidate{
+						ID:          "yx_wi:" + fallbackStr(it.ID, extID),
+						Source:      "yunxiao_workitem",
+						SourceLabel: "云效已验收待发",
+						Contributor: assignee,
+						Title:       strings.TrimSpace(it.Subject),
+						Summary:     cleanRichDescription(it.Description),
+						ExternalID:  extID,
+						SourceURL:   wiURL,
+						DetectedAt:  ts,
+						Reason:      fmt.Sprintf("项目「%s」状态已进入「%s」", p.Name, strings.TrimSpace(it.StatusName)),
+						IsColleague: selfKnown,
+					})
+				}
+				if len(local) > 0 {
+					mu.Lock()
+					out = append(out, local...)
+					mu.Unlock()
+				}
+			}(proj)
+		}
+		pwg.Wait()
+	}()
+
+	wg.Wait()
+	return out, warnings
+}
+
+var releaseReadyEnglishPosRe = regexp.MustCompile(`\b(?:qa\s*pass(?:ed)?|test\s*(?:pass(?:ed)?|done|complete(?:d)?)|verified|approved|staging|to\s+(?:be\s+)?release[d]?|ready\s+for\s+(?:prod|production|release|deploy))\b`)
+
+// isReleaseReadyWorkflowStatus dynamically recognizes universal post-test / accepted / ready-to-release
+// workflow state names across teams without hardcoding a single team's exact status label.
+func isReleaseReadyWorkflowStatus(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	if s == "" {
+		return false
+	}
+	for _, neg := range []string{
+		"待验收", "验收中", "验收不通过", "验收驳回", "验收失败", "不通过", "驳回", "打回", "失败",
+		"测试中", "预发测试中", "待测试", "待提测", "待处理", "待开发", "开发中", "进行中", "需求", "设计", "评审",
+		"已发布", "已上线", "已关闭", "已取消", "已拒绝", "作废", "不处理", "重复", "重新打开",
+		"unverified", "unapproved", "not ready", "ready for dev", "ready for qa", "ready for test",
+		"fail", "reject", "cancel", "reopen", "block", "in progress", "todo", "closed", "deployed",
+	} {
+		if strings.Contains(s, neg) {
+			return false
+		}
+	}
+	for _, pos := range []string{
+		"测试通过", "测试已完成", "测试完成", "测完", "验收通过", "验收已完成", "验收完成", "已验收",
+		"待发布", "待上线", "可发布", "可上线", "准发布", "预发通过", "已预发", "预发环境",
+	} {
+		if strings.Contains(s, pos) {
+			return true
+		}
+	}
+	if releaseReadyEnglishPosRe.MatchString(s) {
+		return true
+	}
+	for _, genNeg := range []string{"已完成", "done", "released", "open", "pending"} {
+		if strings.Contains(s, genNeg) {
+			return false
+		}
+	}
+	return false
+}
+
+func parseYunxiaoFlexibleTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil && ms > 1_000_000_000 {
+		if ms > 1_000_000_000_000 {
+			return time.UnixMilli(ms).UTC()
+		}
+		return time.Unix(ms, 0).UTC()
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.000-0700",
+		"2006-01-02T15:04:05-0700",
+		"2006-01-02T15:04:05+08:00",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
