@@ -237,13 +237,18 @@
     el.style.zIndex = String(ui.topModalZ);
     el.classList.add('open');
     document.body.classList.add('has-open-modal');
+    syncModalGeometry(el);
   }
   function closeModalLayer(el) {
     if (!el) return;
+    if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp();
     if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
     try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
     el.classList.remove('open', 'is-stacked-modal');
     el.style.zIndex = '';
+    el.style.cursor = '';
+    const box = el.querySelector(':scope > .modal-box');
+    if (box) box.style.cursor = '';
     const remaining = [...document.querySelectorAll('.modal-layer.open')];
     document.body.classList.toggle('has-open-modal', remaining.length > 0);
     ui.topModalZ = remaining.reduce((mx, m) => Math.max(mx, parseInt(m.style.zIndex || getComputedStyle(m).zIndex || '94', 10) || 94), 94);
@@ -258,6 +263,268 @@
     });
     return open[open.length - 1];
   }
+
+  // Global Modal Drag-to-Move & 8-Direction Drag-to-Resize Controller
+  const modalGeomCache = new Map();
+  let modalDragSuppressClickUntil = 0;
+  let activeModalOp = null;
+
+  function modalMinSize() {
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    return {
+      minW: Math.min(340, Math.max(240, vw - 24)),
+      minH: Math.min(220, Math.max(160, vh - 24)),
+      maxW: Math.max(240, vw - 16),
+      maxH: Math.max(160, vh - 16),
+      vw,
+      vh,
+    };
+  }
+  function clampModalGeom(g) {
+    const { minW, minH, maxW, maxH, vw, vh } = modalMinSize();
+    const width = Math.round(Math.min(maxW, Math.max(minW, Number(g.width) || minW)));
+    const height = Math.round(Math.min(maxH, Math.max(minH, Number(g.height) || minH)));
+    const minVisibleX = Math.min(120, Math.floor(width / 2));
+    const left = Math.round(Math.min(vw - minVisibleX, Math.max(-(width - minVisibleX), Number(g.left) || 8)));
+    const top = Math.round(Math.min(Math.max(8, vh - 48), Math.max(8, Number(g.top) || 8)));
+    return { left, top, width, height };
+  }
+  function applyModalGeom(box, geom) {
+    if (!box || !geom) return null;
+    const g = clampModalGeom(geom);
+    box.classList.add('is-modal-positioned');
+    box.style.left = `${g.left}px`;
+    box.style.top = `${g.top}px`;
+    box.style.width = `${g.width}px`;
+    box.style.height = `${g.height}px`;
+    return g;
+  }
+  function syncModalGeometry(layer) {
+    if (!layer || !layer.id || !modalGeomCache.has(layer.id)) return;
+    const box = layer.querySelector(':scope > .modal-box');
+    if (!box) return;
+    const g = applyModalGeom(box, modalGeomCache.get(layer.id));
+    if (g) modalGeomCache.set(layer.id, g);
+  }
+  function resetModalGeometry(layer) {
+    if (!layer) return;
+    if (layer.id) modalGeomCache.delete(layer.id);
+    const box = layer.querySelector(':scope > .modal-box');
+    if (!box) return;
+    box.classList.remove('is-modal-positioned', 'is-modal-dragging', 'is-modal-resizing');
+    box.style.left = '';
+    box.style.top = '';
+    box.style.width = '';
+    box.style.height = '';
+    box.style.cursor = '';
+  }
+  function modalDirCursor(dir) {
+    if (dir === 'nw' || dir === 'se') return 'nwse-resize';
+    if (dir === 'ne' || dir === 'sw') return 'nesw-resize';
+    if (dir === 'e' || dir === 'w') return 'ew-resize';
+    if (dir === 'n' || dir === 's') return 'ns-resize';
+    return '';
+  }
+  function detectModalResizeDir(box, clientX, clientY, target) {
+    if (!box) return '';
+    const r = box.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return '';
+    const OUT = 7;
+    const IN = 3;
+    if (clientX < r.left - OUT || clientX > r.right + OUT || clientY < r.top - OUT || clientY > r.bottom + OUT) {
+      return '';
+    }
+    const strictlyInside = clientX > r.left + 1 && clientX < r.right - 1 && clientY > r.top + 1 && clientY < r.bottom - 1;
+    const isInteractive = Boolean(target?.closest?.('button, a, input, select, textarea, [role="button"], [contenteditable="true"]'));
+    if (strictlyInside && isInteractive) return '';
+
+    // Generous bottom-right corner grip grab zone (16px)
+    if (clientX >= r.right - 16 && clientX <= r.right + OUT && clientY >= r.bottom - 16 && clientY <= r.bottom + OUT) {
+      return 'se';
+    }
+    // Corner grab zones (12px) for sw / nw / ne
+    const C = 12;
+    if (clientX <= r.left + C && clientY >= r.bottom - C) return 'sw';
+    if (clientX <= r.left + C && clientY <= r.top + C) return 'nw';
+    if (clientX >= r.right - C && clientY <= r.top + C) return 'ne';
+
+    const onL = clientX >= r.left - OUT && clientX <= r.left + IN;
+    const onR = clientX >= r.right - IN && clientX <= r.right + OUT;
+    const onT = clientY >= r.top - OUT && clientY <= r.top + IN;
+    const onB = clientY >= r.bottom - IN && clientY <= r.bottom + OUT;
+    return (onT ? 'n' : onB ? 's' : '') + (onL ? 'w' : onR ? 'e' : '');
+  }
+  function finishActiveModalOp() {
+    if (!activeModalOp) return;
+    const op = activeModalOp;
+    activeModalOp = null;
+    if (op.raf) cancelAnimationFrame(op.raf);
+    document.removeEventListener('mousemove', op.onMove, true);
+    document.removeEventListener('mouseup', op.onUp, true);
+    window.removeEventListener('blur', op.onUp);
+    document.body.classList.remove('is-modal-dragging', 'is-modal-resizing');
+    document.body.style.cursor = '';
+    if (op.box) {
+      op.box.classList.remove('is-modal-dragging', 'is-modal-resizing');
+      op.box.style.cursor = '';
+    }
+    if (op.layer) op.layer.style.cursor = '';
+    if (op.engaged) {
+      modalDragSuppressClickUntil = performance.now() + 260;
+      if (op.layer?.id && op.lastGeom) {
+        modalGeomCache.set(op.layer.id, op.lastGeom);
+      }
+    }
+  }
+  document.addEventListener('mousemove', e => {
+    if (activeModalOp || !document.body.classList.contains('has-open-modal')) return;
+    const topModal = getTopOpenModal();
+    if (!topModal) return;
+    const box = topModal.querySelector(':scope > .modal-box');
+    if (!box) return;
+    if (e.target?.closest?.('#smRelExtractPopover, #dtPickerPop, #inlineEditPop, .mention-popover, .ctx-menu')) {
+      topModal.style.cursor = '';
+      box.style.cursor = '';
+      return;
+    }
+    const dir = detectModalResizeDir(box, e.clientX, e.clientY, e.target);
+    const cur = modalDirCursor(dir);
+    topModal.style.cursor = cur;
+    box.style.cursor = cur;
+  }, { passive: true });
+  document.addEventListener('mousedown', e => {
+    if (e.button !== 0 || !document.body.classList.contains('has-open-modal')) return;
+    if (e.target?.closest?.('#smRelExtractPopover, #dtPickerPop, #inlineEditPop, .mention-popover, .ctx-menu')) return;
+    const topModal = getTopOpenModal();
+    if (!topModal) return;
+    if (e.target !== topModal && !topModal.contains(e.target)) return;
+    const box = topModal.querySelector(':scope > .modal-box');
+    if (!box) return;
+
+    const dir = detectModalResizeDir(box, e.clientX, e.clientY, e.target);
+    if (dir) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFloatingPopovers();
+      const startRect = box.getBoundingClientRect();
+      const startGeom = applyModalGeom(box, {
+        left: startRect.left, top: startRect.top, width: startRect.width, height: startRect.height,
+      });
+      const startX = e.clientX;
+      const startY = e.clientY;
+      box.classList.add('is-modal-resizing');
+      document.body.classList.add('is-modal-resizing');
+      document.body.style.cursor = modalDirCursor(dir);
+      const op = {
+        mode: 'resize', layer: topModal, box, engaged: true, lastGeom: startGeom, raf: 0,
+        pendingEvent: null,
+        onMove: ev => {
+          op.pendingEvent = ev;
+          if (op.raf) return;
+          op.raf = requestAnimationFrame(() => {
+            op.raf = 0;
+            const pe = op.pendingEvent;
+            if (!pe || activeModalOp !== op) return;
+            const dx = pe.clientX - startX;
+            const dy = pe.clientY - startY;
+            const { minW, minH, vw, vh } = modalMinSize();
+            let left = startGeom.left;
+            let top = startGeom.top;
+            let width = startGeom.width;
+            let height = startGeom.height;
+            if (dir.includes('e')) {
+              width = Math.min(vw - 8 - left, Math.max(minW, startGeom.width + dx));
+            }
+            if (dir.includes('s')) {
+              height = Math.min(vh - 8 - top, Math.max(minH, startGeom.height + dy));
+            }
+            if (dir.includes('w')) {
+              const rightEdge = startGeom.left + startGeom.width;
+              width = Math.min(rightEdge - 8, Math.max(minW, startGeom.width - dx));
+              left = rightEdge - width;
+            }
+            if (dir.includes('n')) {
+              const bottomEdge = startGeom.top + startGeom.height;
+              height = Math.min(bottomEdge - 8, Math.max(minH, startGeom.height - dy));
+              top = bottomEdge - height;
+            }
+            op.lastGeom = applyModalGeom(box, { left, top, width, height });
+          });
+        },
+        onUp: () => finishActiveModalOp(),
+      };
+      activeModalOp = op;
+      document.addEventListener('mousemove', op.onMove, true);
+      document.addEventListener('mouseup', op.onUp, true);
+      window.addEventListener('blur', op.onUp);
+      return;
+    }
+
+    // Move by dragging modal header (or headerless modal top padding strip)
+    const hd = e.target?.closest?.('.modal-hd');
+    const isCmdDragArea = !hd && box.classList.contains('cmd-modal-box') && e.target === box;
+    if (!hd && !isCmdDragArea) return;
+    if (hd && !box.contains(hd)) return;
+    if (e.target?.closest?.('button, a, input, select, textarea, label, [role="button"], [contenteditable="true"], .no-modal-drag')) return;
+
+    const startRect = box.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const op = {
+      mode: 'move', layer: topModal, box, engaged: false,
+      lastGeom: { left: startRect.left, top: startRect.top, width: startRect.width, height: startRect.height },
+      raf: 0,
+      pendingEvent: null,
+      onMove: ev => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!op.engaged) {
+          if (Math.hypot(dx, dy) < 3) return;
+          op.engaged = true;
+          closeFloatingPopovers();
+          op.lastGeom = applyModalGeom(box, op.lastGeom);
+          box.classList.add('is-modal-dragging');
+          document.body.classList.add('is-modal-dragging');
+        }
+        op.pendingEvent = ev;
+        if (op.raf) return;
+        op.raf = requestAnimationFrame(() => {
+          op.raf = 0;
+          const pe = op.pendingEvent;
+          if (!pe || activeModalOp !== op) return;
+          op.lastGeom = applyModalGeom(box, {
+            left: startRect.left + (pe.clientX - startX),
+            top: startRect.top + (pe.clientY - startY),
+            width: startRect.width,
+            height: startRect.height,
+          });
+        });
+      },
+      onUp: () => finishActiveModalOp(),
+    };
+    activeModalOp = op;
+    document.addEventListener('mousemove', op.onMove, true);
+    document.addEventListener('mouseup', op.onUp, true);
+    window.addEventListener('blur', op.onUp);
+  }, true);
+  document.addEventListener('dblclick', e => {
+    if (!document.body.classList.contains('has-open-modal')) return;
+    const hd = e.target?.closest?.('.modal-hd');
+    if (!hd) return;
+    if (e.target?.closest?.('button, a, input, select, textarea, label, [role="button"], [contenteditable="true"], .no-modal-drag')) return;
+    const layer = hd.closest('.modal-layer.open');
+    if (!layer || layer !== getTopOpenModal()) return;
+    resetModalGeometry(layer);
+  });
+  window.addEventListener('resize', () => {
+    document.querySelectorAll('.modal-layer.open > .modal-box.is-modal-positioned').forEach(box => {
+      const layer = box.closest('.modal-layer');
+      const r = box.getBoundingClientRect();
+      const g = applyModalGeom(box, { left: r.left, top: r.top, width: r.width, height: r.height });
+      if (layer?.id && g) modalGeomCache.set(layer.id, g);
+    });
+  }, { passive: true });
   document.addEventListener('compositionstart', () => { ui.imeComposing = true; }, true);
   const flushDeferredRenderIfIdle = () => {
     if (!ui.deferredRenderAll || !ui.snap || ui.imeComposing || isInlineTextEditing()) return;
@@ -15742,7 +16009,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let downOnBackdrop = false;
     modalEl.addEventListener('mousedown', e => { downOnBackdrop = (e.target === modalEl); });
     modalEl.addEventListener('click', e => {
-      const ok = downOnBackdrop && e.target === modalEl;
+      const ok = downOnBackdrop && e.target === modalEl && performance.now() > modalDragSuppressClickUntil;
       downOnBackdrop = false;
       if (ok) onClose();
     });
@@ -22994,7 +23261,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
     callBackend, setSnapshot, refreshSnapshot, toast,
     activatePanel, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal,
-    openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss,
+    openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
     saveDrafts, runGuardedAction, loadAutomationsData, humanizeErrorText,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,

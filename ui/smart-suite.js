@@ -1830,6 +1830,7 @@
         </div>
       </div>`;
 
+    C()?.syncModalGeometry?.(modal);
     const nextBody = modal.querySelector('.sm-wb-modal-body');
     if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
     if (prevFilterVal) {
@@ -4736,7 +4737,7 @@
       m.className = 'modal-layer';
       m.id = 'smRelContextModal';
       m.innerHTML = `
-        <div class="modal-box sm-rel-analysis-box">
+        <div class="modal-box sm-rel-analysis-box sm-rel-context-box">
           <div class="modal-hd">
             <div>
               <h3 id="smRelCtxTitle">原始待办与交付上下文</h3>

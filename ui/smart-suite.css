@@ -2200,25 +2200,27 @@ body.has-open-modal .activity-pop {
   min-width: 140px;
 }
 .sm-rel-ctx-md {
-  padding: 12px 14px;
+  padding: 13px 15px;
   border-radius: 9px;
   border: 1px solid var(--line);
   background: var(--surf-sub, rgba(255, 255, 255, 0.02));
   font-size: 12.5px;
-  line-height: 1.65;
-  max-height: 340px;
-  overflow-y: auto;
+  line-height: 1.68;
+  max-height: none;
+  overflow-x: auto;
+  overflow-y: visible;
   user-select: text;
 }
 .sm-rel-ana-md {
-  padding: 12px 15px;
+  padding: 13px 15px;
   border-radius: 9px;
   border: 1px solid var(--line);
   background: var(--surf-sub, rgba(255, 255, 255, 0.025));
   font-size: 12.5px;
-  line-height: 1.65;
-  max-height: 320px;
-  overflow-y: auto;
+  line-height: 1.68;
+  max-height: none;
+  overflow-x: auto;
+  overflow-y: visible;
   user-select: text;
 }
 .sm-rel-ctx-md .md-body > :first-child,
@@ -2258,10 +2260,17 @@ body.has-open-modal .activity-pop {
 }
 
 .modal-box.sm-rel-analysis-box {
-  width: 820px;
-  max-width: 95vw;
-  max-height: 90vh;
+  width: min(900px, calc(100vw - 36px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
   background: var(--surf-elev-solid, #1a1d24);
+}
+
+.modal-box.sm-rel-context-box {
+  width: min(1040px, calc(100vw - 36px));
+  min-height: min(620px, 76vh);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
 }
 
 #smRelMarkModal .modal-box {
