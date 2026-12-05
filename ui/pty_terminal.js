@@ -21,27 +21,27 @@
     const isLight = document.documentElement.dataset.mode === 'light';
     if (isLight) {
       return {
-        background: '#111622',
-        foreground: '#e6edf7',
-        cursor: '#60a5fa',
-        cursorAccent: '#111622',
-        selectionBackground: 'rgba(96, 165, 250, 0.34)',
-        black: '#1e2638',
-        red: '#f87171',
-        green: '#4ade80',
-        yellow: '#fbbf24',
-        blue: '#60a5fa',
-        magenta: '#c084fc',
-        cyan: '#22d3ee',
-        white: '#e2e8f0',
+        background: '#00000000',
+        foreground: '#1e293b',
+        cursor: '#2563eb',
+        cursorAccent: '#ffffff',
+        selectionBackground: 'rgba(37, 99, 235, 0.20)',
+        black: '#1e293b',
+        red: '#dc2626',
+        green: '#059669',
+        yellow: '#b45309',
+        blue: '#2563eb',
+        magenta: '#7c3aed',
+        cyan: '#0284c7',
+        white: '#475569',
         brightBlack: '#64748b',
-        brightRed: '#fca5a5',
-        brightGreen: '#86efac',
-        brightYellow: '#fde68a',
-        brightBlue: '#93c5fd',
-        brightMagenta: '#d8b4fe',
-        brightCyan: '#67e8f9',
-        brightWhite: '#f8fafc',
+        brightRed: '#b91c1c',
+        brightGreen: '#047857',
+        brightYellow: '#92400e',
+        brightBlue: '#1d4ed8',
+        brightMagenta: '#6d28d9',
+        brightCyan: '#0369a1',
+        brightWhite: '#0f172a',
       };
     }
     return {
@@ -229,7 +229,7 @@
       cursorStyle: 'bar',
       scrollback: 5000,
       convertEol: false,
-      allowTransparency: document.documentElement.dataset.mode !== 'light',
+      allowTransparency: true,
       allowProposedApi: true,
       macOptionIsMeta: true,
       rightClickSelectsWord: false,
@@ -559,11 +559,11 @@
     const theme = currentXtermTheme();
     const font = resolveMonoFont(true);
     const mode = document.documentElement.dataset.mode || 'dark';
-    const themeSig = `${mode}|${font}`;
-    const allowTrans = mode !== 'light';
+    const thId = document.documentElement.dataset.theme || '';
+    const themeSig = `${mode}|${thId}|${font}`;
     for (const entry of pool.values()) {
       try {
-        entry.term.options.allowTransparency = allowTrans;
+        entry.term.options.allowTransparency = true;
         entry.term.options.theme = theme;
         entry.term.options.fontFamily = font;
         entry.appliedThemeSig = themeSig;

@@ -2214,13 +2214,37 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "listAutomationTemplates":
 		return s.sched.ListAutomationTemplates(), nil
 
-	case "getTaskDevOpsStatus":
+	case "refreshTaskGitChanges":
 		var p struct {
 			TaskID       string `json:"taskId"`
 			ForceRefresh bool   `json:"forceRefresh"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		files, branch, err := s.sched.RefreshTaskGitChanges(ctx, p.TaskID, p.ForceRefresh)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"files": files, "branch": branch, "snapshot": snap}, nil
+
+	case "getTaskDevOpsStatus":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			ForceRefresh bool   `json:"forceRefresh"`
+			FilesOnly    bool   `json:"filesOnly"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.FilesOnly {
+			files, branch, err := s.sched.RefreshTaskGitChanges(ctx, p.TaskID, p.ForceRefresh)
+			if err != nil {
+				return nil, err
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{"files": files, "branch": branch, "snapshot": snap}, nil
 		}
 		st, err := s.sched.GetTaskDevOpsStatus(ctx, p.TaskID, p.ForceRefresh)
 		if err != nil {

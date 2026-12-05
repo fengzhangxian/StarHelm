@@ -93,6 +93,7 @@
     checklistByTask: Object.create(null),
     checklistLoading: Object.create(null),
     devopsLoading: Object.create(null),
+    filesLoading: Object.create(null),
     crossReviewLoading: Object.create(null),
     workbenchCollapsed: Object.create(null),
     workbenchAutoProbed: Object.create(null),
@@ -1485,6 +1486,24 @@
      #12/#14/#20/#21 Review & Active Workbench Card
      ======================================================================== */
 
+  async function autoProbeGitFiles(tid) {
+    if (!tid || S.filesLoading[tid]) return;
+    const core = C();
+    S.filesLoading[tid] = true;
+    if (core?.ui?.selectedId === tid) core?.renderFocus();
+    refreshReviewWorkbenchModal();
+    try {
+      const res = await callBackend('refreshTaskGitChanges', { taskId: tid, forceRefresh: false });
+      if (res?.snapshot) core?.setSnapshot(res.snapshot);
+    } catch (_) {
+      // Silent background local git scan: manual refresh button still exposes detailed errors.
+    } finally {
+      delete S.filesLoading[tid];
+      if (core?.ui?.selectedId === tid) core?.renderFocus();
+      refreshReviewWorkbenchModal();
+    }
+  }
+
   async function autoProbeWorkbench(tid) {
     if (!tid || S.devopsLoading[tid]) return;
     const core = C();
@@ -1503,12 +1522,18 @@
     }
   }
 
+  function hasYunxiaoDevOpsConfigured() {
+    const cfg = C()?.ui?.snap?.settings || {};
+    return Boolean((cfg.yunxiaoEndpoint || '').trim() || cfg.hasYunxiaoToken || (cfg.yunxiaoToken || '').trim());
+  }
+
   function buildReviewWorkbenchModel(t) {
     if (!t) return null;
     const core = C();
     const canGit = core?.canFeature ? core.canFeature('gitWorkbench') : true;
     const canDevops = core?.canFeature ? core.canFeature('devopsPipeline') : true;
-    if (!canGit && !canDevops) return null;
+    const hasYunxiaoCfg = hasYunxiaoDevOpsConfigured();
+    if (!canGit && !(canDevops && hasYunxiaoCfg)) return null;
 
     const eligibleSt = t.st === 'review' || t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'shelved' || t.st === 'done';
     const hasWorkspace = Boolean(t.workspacePath || t.repoPath) && t.bay !== 'cloud_ai';
@@ -1526,6 +1551,7 @@
     const crStatus = t.crossReviewStatus || '';
     const crLoading = Boolean(S.crossReviewLoading[t.id]);
     const devopsLoading = Boolean(S.devopsLoading[t.id]);
+    const filesLoading = Boolean(S.filesLoading[t.id]);
     const clLoading = Boolean(S.checklistLoading[t.id]);
     const checklist = S.checklistByTask[t.id] || null;
 
@@ -1538,7 +1564,19 @@
 
     const isTerminal = t.st === 'done' || t.st === 'archived' || t.st === 'cancelled';
     const isGenericBranch = /^(?:main|master|dev|develop|development|test|staging|release|head)$/i.test(String(t.branchName || '').trim());
-    const showDevops = canDevops && (t.source === 'yunxiao' || Boolean(devOps) || (Boolean(t.branchName) && !isGenericBranch));
+    // Decoupled optional Yunxiao DevOps plugin: only display when Yunxiao is actually configured
+    // OR when this task already has genuine synced MR/pipeline data (never show empty Yunxiao scaffolding without Yunxiao!).
+    const hasRealDevOpsData = Boolean(
+      devOps && (
+        devOps.mrUrl || devOps.pipelineUrl ||
+        (devOps.mrStatus && devOps.mrStatus !== 'none') ||
+        (devOps.pipelineStatus && devOps.pipelineStatus !== 'none')
+      )
+    );
+    const showDevops = canDevops && (
+      (hasYunxiaoCfg && (t.source === 'yunxiao' || Boolean(devOps) || (Boolean(t.branchName) && !isGenericBranch))) ||
+      hasRealDevOpsData
+    );
     if (!showDevops && !canGit) return null;
 
     const devopsHtml = showDevops ? (() => {
@@ -1627,7 +1665,7 @@
         <div class="sm-sec-hd">
           <span class="sm-sec-title">📋 验收对照 · 行级 Diff · 安全回滚</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? '扫描中…' : '↻ 刷新改动'}</button>` : ''}
+            ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${filesLoading ? ' disabled' : ''}>${filesLoading ? '扫描中…' : '↻ 刷新改动'}</button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-gen-checklist="${esc(t.id)}"${clLoading ? ' disabled' : ''}>${clLoading ? '生成中…' : '生成验收对照清单'}</button>
             ${(!isTerminal && (files.length > 0 || t.baseline)) ? `<button type="button" class="btn sm-mini-btn" style="color:var(--warn);border-color:rgba(var(--warn-rgb,229,170,66),.4)" data-sm-open-rollback="${esc(t.id)}">↩ 安全回滚智能体改动</button>` : ''}
           </div>
@@ -1636,15 +1674,16 @@
         ${files.length ? `
           <div class="sm-wb-files-wrap" data-sm-wb-files-list="${esc(t.id)}">
             ${files.map(f => `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.name)}" data-task-id="${esc(t.id)}" title="点击查看行级 Diff${isTerminal ? '（只读）' : '并批注打回'}"><span>${esc(f.name)}</span>${f.add ? `<span style="color:var(--ok)">${esc(f.add)}</span>` : ''}${f.del ? `<span style="color:var(--danger)">${esc(f.del)}</span>` : ''}</button>`).join('')}
-          </div>` : `<div class="sm-muted">${devopsLoading ? '正在扫描关联仓库、提交记录与改动文件…' : '当前尚未检测到代码文件改动'}</div>`}
+          </div>` : `<div class="sm-muted">${filesLoading ? '正在扫描本地 Git 仓库、提交记录与改动文件…' : '当前尚未检测到代码文件改动'}</div>`}
         ${checklistHtml}
       </div>`;
 
     const pipeShortLbl = { running: '运行中', success: '通过 ✓', fail: '失败 ✕', canceled: '已取消' }[devOps?.pipelineStatus] || devOps?.pipelineStatus;
-    const bodyHtml = `${devopsHtml}${canGit ? crossReviewHtml + diffAndRollbackHtml : ''}`;
+    const bodyHtml = `${canGit ? crossReviewHtml + diffAndRollbackHtml : ''}${devopsHtml}`;
     return {
       canGit,
       canDevops,
+      hasYunxiaoCfg,
       hasWorkspace,
       showDevops,
       files,
@@ -1653,6 +1692,7 @@
       crStatus,
       crBadge,
       devopsLoading,
+      filesLoading,
       pipeShortLbl,
       bodyHtml,
     };
@@ -1673,7 +1713,10 @@
     else if (m.crStatus === 'passed') metaParts.push('复审 ✓');
     else if (m.showDevops && m.devOps?.pipelineStatus === 'fail') metaParts.push('流水线 ✕');
     const suffix = metaParts.length ? ` · ${metaParts.join(' · ')}` : '';
-    return `<button type="button" class="btn sm-wb-trigger-btn${toneCls}" data-sm-open-wb="${esc(t.id)}" title="打开宽屏交付验收工作台（行级 Diff / 独立双视角复审 / 云效流水线 / 安全回滚）">🔍 验收工作台${esc(suffix)} ⤢</button>`;
+    const wbTitle = m.showDevops
+      ? '打开宽屏交付验收工作台（行级 Diff / 独立双视角复审 / 验收对照 / 安全回滚 / 云效流水线）'
+      : '打开宽屏交付验收工作台（行级 Diff / 独立双视角复审 / 验收对照 / 安全回滚）';
+    return `<button type="button" class="btn sm-wb-trigger-btn${toneCls}" data-sm-open-wb="${esc(t.id)}" title="${wbTitle}">🔍 验收工作台${esc(suffix)} ⤢</button>`;
   }
 
   function renderReviewWorkbenchModalContent(t) {
@@ -1696,6 +1739,7 @@
             <span style="font-size:12px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px" title="${esc(t.title)}">${esc(t.title)}</span>
             ${m.canGit ? m.crBadge : ''}
             ${m.canGit && m.files.length ? `<span class="sm-badge-pill">✎ ${m.files.length} 文件</span>` : ''}
+            ${!m.showDevops && t.branchName ? `<span class="sm-badge-pill">分支：${esc(t.branchName)}</span>` : ''}
             ${m.showDevops && m.devOps?.pipelineStatus && m.devOps.pipelineStatus !== 'none' ? `<span class="sm-badge-pill ${m.devOps.pipelineStatus === 'fail' ? 'danger' : (m.devOps.pipelineStatus === 'success' ? 'ok' : 'accent')}">流水线：${esc(m.pipeShortLbl)}</span>` : ''}
           </div>
           <button type="button" class="icon-btn" data-sm-close-wb="1" title="关闭 (Esc)">✕</button>
@@ -1726,20 +1770,25 @@
     if (!t || !modal) return;
     S.wbModalTaskId = t.id;
     if (!renderReviewWorkbenchModalContent(t)) {
-      toast('当前任务暂无可验收的代码或流水线信息');
+      toast('当前任务暂无可验收的代码改动');
       return;
     }
     openModal(modal);
 
-    // Auto-probe Git changes & DevOps status on first open for review tasks (same lazy strategy as before!)
+    // Decoupled auto-probe:
+    // 1) Local Git file/branch scan runs purely locally (zero Yunxiao dependency!).
+    // 2) Optional Yunxiao DevOps probe runs ONLY when Yunxiao is configured (also auto-heals stale errors).
     const m = buildReviewWorkbenchModel(t);
-    const probeKey = `${t.activeRunId || ''}:${t.st}`;
-    if (m && t.st === 'review' && S.workbenchAutoProbed[t.id] !== probeKey && !m.devopsLoading) {
-      const needsProbe = (m.canDevops && !m.devOps && (t.source === 'yunxiao' || Boolean(t.branchName))) || (m.canGit && m.files.length === 0 && m.hasWorkspace);
-      if (needsProbe) {
-        S.workbenchAutoProbed[t.id] = probeKey;
-        setTimeout(() => autoProbeWorkbench(t.id), 40);
-      }
+    if (!m) return;
+    const hasDevopsErr = Boolean(m.showDevops && m.hasYunxiaoCfg && m.devOps?.error);
+    const probeKey = `${t.activeRunId || ''}:${t.st}:${hasDevopsErr ? 'err' : 'ok'}`;
+    if (S.workbenchAutoProbed[t.id] === probeKey) return;
+    const needsGitProbe = m.canGit && t.st === 'review' && m.files.length === 0 && m.hasWorkspace && !m.filesLoading;
+    const needsDevopsProbe = m.showDevops && m.hasYunxiaoCfg && !m.devopsLoading && (hasDevopsErr || (t.st === 'review' && !m.devOps));
+    if (needsGitProbe || needsDevopsProbe) {
+      S.workbenchAutoProbed[t.id] = probeKey;
+      if (needsGitProbe) setTimeout(() => autoProbeGitFiles(t.id), 30);
+      if (needsDevopsProbe) setTimeout(() => autoProbeWorkbench(t.id), 60);
     }
   }
 
@@ -2826,19 +2875,38 @@
       return;
     }
 
-    const devopsRefreshBtn = target.closest('[data-sm-devops-refresh], [data-sm-files-refresh]');
+    const filesRefreshBtn = target.closest('[data-sm-files-refresh]');
+    if (filesRefreshBtn) {
+      const tid = filesRefreshBtn.dataset.smFilesRefresh;
+      S.filesLoading[tid] = true;
+      if (core?.ui?.selectedId === tid) core?.renderFocus();
+      refreshReviewWorkbenchModal();
+      try {
+        const res = await callBackend('refreshTaskGitChanges', { taskId: tid, forceRefresh: true });
+        if (res?.snapshot) core?.setSnapshot(res.snapshot);
+        toast('已重新扫描本地 Git 仓库与代码改动');
+      } catch (err) {
+        toast('刷新改动失败：' + errMsg(err), 'warn');
+      } finally {
+        delete S.filesLoading[tid];
+        if (core?.ui?.selectedId === tid) core?.renderFocus();
+        refreshReviewWorkbenchModal();
+      }
+      return;
+    }
+
+    const devopsRefreshBtn = target.closest('[data-sm-devops-refresh]');
     if (devopsRefreshBtn) {
-      const isFilesOnly = Boolean(devopsRefreshBtn.dataset.smFilesRefresh);
-      const tid = devopsRefreshBtn.dataset.smDevopsRefresh || devopsRefreshBtn.dataset.smFilesRefresh;
+      const tid = devopsRefreshBtn.dataset.smDevopsRefresh;
       S.devopsLoading[tid] = true;
       if (core?.ui?.selectedId === tid) core?.renderFocus();
       refreshReviewWorkbenchModal();
       try {
         const res = await callBackend('getTaskDevOpsStatus', { taskId: tid, forceRefresh: true });
         if (res?.snapshot) core?.setSnapshot(res.snapshot);
-        toast(isFilesOnly ? '已重新扫描关联仓库与代码改动' : '已刷新云效 MR、流水线与代码改动');
+        toast('已刷新云效 MR 与流水线状态');
       } catch (err) {
-        toast((isFilesOnly ? '刷新改动失败：' : '刷新流水线失败：') + errMsg(err), 'warn');
+        toast('刷新流水线失败：' + errMsg(err), 'warn');
       } finally {
         delete S.devopsLoading[tid];
         if (core?.ui?.selectedId === tid) core?.renderFocus();

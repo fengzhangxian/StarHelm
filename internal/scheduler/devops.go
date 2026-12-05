@@ -14,8 +14,70 @@ import (
 	"starhelm/internal/sysutil"
 )
 
-// GetTaskDevOpsStatus returns the Yunxiao Codeup MR & Flow pipeline status for a task,
+// RefreshTaskGitChanges performs a pure local Git file & branch scan for the Review Workbench,
+// completely decoupled from Yunxiao or any remote DevOps platform.
+func (s *Scheduler) RefreshTaskGitChanges(ctx context.Context, taskID string, forceRefresh bool) ([]domain.FileChange, string, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return nil, "", errors.New("taskId 不能为空")
+	}
+	t, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	if t == nil {
+		return nil, "", fmt.Errorf("任务不存在: %s", id)
+	}
+
+	taskCopy := *t
+	var discoveredFiles []domain.FileChange
+	scannedGit := false
+	if (forceRefresh || len(taskCopy.Files) == 0) && gitOpsResolveTaskWorkspace(&taskCopy) != "" {
+		gCtx, gCancel := context.WithTimeout(ctx, 8*time.Second)
+		discoveredFiles = s.CollectTaskGitChanges(gCtx, &taskCopy)
+		gCancel()
+		scannedGit = true
+		if len(discoveredFiles) > 0 {
+			taskCopy.Files = discoveredFiles
+		}
+	}
+	detectedBranch := strings.TrimSpace(taskCopy.BranchName)
+	if detectedBranch == "" {
+		if detected := devopsDetectTaskBranch(ctx, &taskCopy); detected != "" {
+			detectedBranch = detected
+		}
+	}
+
+	if _, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+		changed := false
+		if strings.TrimSpace(cur.BranchName) == "" && detectedBranch != "" {
+			cur.BranchName = detectedBranch
+			changed = true
+		}
+		if scannedGit && (forceRefresh || len(cur.Files) == 0) {
+			if len(discoveredFiles) > 0 {
+				cur.Files = discoveredFiles
+				changed = true
+			} else if forceRefresh && len(cur.Files) > 0 {
+				cur.Files = nil
+				changed = true
+			}
+		}
+		if changed {
+			cur.UpdatedAt = time.Now().UTC()
+		}
+		return changed, nil
+	}); uErr != nil {
+		return discoveredFiles, detectedBranch, uErr
+	}
+
+	s.emit("state:changed", nil)
+	return taskCopy.Files, detectedBranch, nil
+}
+
+// GetTaskDevOpsStatus returns the optional Yunxiao Codeup MR & Flow pipeline status for a task,
 // serving a 2-minute cache when fresh and healthy unless forceRefresh is true.
+// When Yunxiao is not configured, it cleanly skips remote calls without erroring and only updates local Git metadata.
 func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forceRefresh bool) (domain.DevOpsStatus, error) {
 	id := strings.TrimSpace(taskID)
 	if id == "" {
@@ -58,8 +120,9 @@ func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forc
 		cfg = domain.DefaultSettings()
 	}
 
+	yunxiaoReady := sources.IsSourceConfigured(cfg, "yunxiao")
 	shouldFetchYunxiao := cfg.EffectiveFeatures().DevOpsPipeline &&
-		strings.TrimSpace(cfg.YunxiaoEndpoint) != "" &&
+		yunxiaoReady &&
 		(taskCopy.Source == domain.SourceYunxiao || taskCopy.DevOps != nil || !gitOpsIsGenericBranchName(taskCopy.BranchName))
 
 	var status domain.DevOpsStatus
@@ -77,6 +140,11 @@ func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forc
 		changed := false
 		if shouldFetchYunxiao {
 			cur.DevOps = &statusCopy
+			changed = true
+		} else if !yunxiaoReady && cur.DevOps != nil && strings.TrimSpace(cur.DevOps.Error) != "" &&
+			strings.TrimSpace(cur.DevOps.MRURL) == "" && strings.TrimSpace(cur.DevOps.PipelineURL) == "" {
+			// Clear stale remote error stub when Yunxiao is not configured.
+			cur.DevOps = nil
 			changed = true
 		}
 		if strings.TrimSpace(cur.BranchName) == "" && strings.TrimSpace(statusCopy.Branch) != "" {

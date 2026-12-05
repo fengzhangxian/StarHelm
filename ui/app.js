@@ -1187,6 +1187,7 @@
     root.style.removeProperty('--boot-bg');
     const rawOp = typeof cfg.glassOpacity === 'number' ? cfg.glassOpacity : 72;
     const glassEnabled = Boolean(cfg.glassEnabled && (cfg.blurStrength || 'standard') !== 'off');
+    const prevMode = root.dataset.mode;
     root.dataset.theme = th.id;
     root.dataset.mode = th.mode;
     root.dataset.fontPreset = fontPreset;
@@ -1243,14 +1244,12 @@
     const inputOp = glassEnabled ? (op === 0 ? (isLight ? 0.20 : 0.12) : Math.min(1, pChrome * 0.60 + (isLight ? 0.22 : 0.12))) : 0.94;
     const modalOp = glassEnabled ? (op === 0 ? (isLight ? 0.68 : 0.62) : Math.min(1, pChrome * 0.30 + (isLight ? 0.68 : 0.64))) : 1;
     const barOp = glassEnabled ? (op === 0 ? 0.06 : Math.min(1, pChrome * 0.84 + 0.06)) : 0.96;
-    // Live Terminal sits directly inside .main-stage (which already carries surfStage over Windows 11 DWM Acrylic):
-    // keep .term-shell fully transparent in dark glass mode (ZERO double-stacking and ZERO nested backdrop-filter!)
-    // so the exact same global opacity & DWM frosted glass shine straight through the terminal!
-    const termRgb = isLight ? '15,20,30' : tk.bgRgb;
-    // Scale Light Mode terminal opacity smoothly with glassOpacity while keeping dark surface WCAG AA >= 4.5:1 even at 0% glass
+    // Live Terminal adapts naturally to both Dark and Light themes (using the active theme's elevated/panel RGB
+    // in Light Mode instead of a jarring black box, while staying transparent in dark glass mode!).
+    const termRgb = isLight ? tk.elevRgb : tk.bgRgb;
     const termShellOp = glassEnabled
-      ? (isLight ? Math.min(0.96, pStage * 0.06 + 0.90) : 0.00)
-      : (isLight ? 0.96 : 0.98);
+      ? (isLight ? Math.min(0.94, pStage * 0.36 + 0.56) : 0.00)
+      : (isLight ? 0.98 : 0.98);
     const matrixPaneOp = glassEnabled
       ? (isLight ? (op === 0 ? 0.14 : Math.min(0.42, pStage * 0.30 + 0.08)) : (op === 0 ? 0.04 : Math.min(0.22, pStage * 0.16)))
       : 1;
@@ -1260,10 +1259,10 @@
       : 0.96;
     const lightRowOp = glassEnabled ? Math.min(0.86, pChrome * 0.48 + 0.34) : 0.86;
     const lightRowHoverOp = glassEnabled ? Math.min(0.96, lightRowOp + 0.14) : 0.98;
-    const termChromeOp = glassEnabled ? (isLight ? Math.min(0.24, pStage * 0.16 + 0.08) : (op === 0 ? 0.03 : Math.min(0.16, pStage * 0.12 + 0.02))) : (isLight ? 0.94 : 0.14);
-    const termInputOp = glassEnabled ? (isLight ? Math.min(0.32, pStage * 0.20 + 0.12) : (op === 0 ? 0.05 : Math.min(0.22, pStage * 0.16 + 0.03))) : (isLight ? 0.96 : 0.24);
-    const termPanelOp = glassEnabled ? (isLight ? Math.min(0.96, pChrome * 0.05 + 0.91) : (op === 0 ? 0.14 : Math.min(0.56, pChrome * 0.42 + 0.10))) : 0.95;
-    const termSubOp = glassEnabled ? (isLight ? Math.min(0.28, pChrome * 0.18 + 0.08) : (op === 0 ? 0.04 : Math.min(0.24, pChrome * 0.18 + 0.04))) : 0.55;
+    const termChromeOp = glassEnabled ? (isLight ? Math.min(0.90, pChrome * 0.38 + 0.50) : (op === 0 ? 0.03 : Math.min(0.16, pStage * 0.12 + 0.02))) : (isLight ? 0.96 : 0.14);
+    const termInputOp = glassEnabled ? (isLight ? Math.min(0.96, pStage * 0.32 + 0.62) : (op === 0 ? 0.05 : Math.min(0.22, pStage * 0.16 + 0.03))) : (isLight ? 0.99 : 0.24);
+    const termPanelOp = glassEnabled ? (isLight ? Math.min(0.94, pChrome * 0.34 + 0.58) : (op === 0 ? 0.14 : Math.min(0.56, pChrome * 0.42 + 0.10))) : (isLight ? 0.98 : 0.95);
+    const termSubOp = glassEnabled ? (isLight ? Math.min(0.86, pChrome * 0.34 + 0.48) : (op === 0 ? 0.04 : Math.min(0.24, pChrome * 0.18 + 0.04))) : (isLight ? 0.95 : 0.55);
     const blurStrength = cfg.blurStrength || 'standard';
     // Skip expensive CSS backdrop-filter compositing at near-opaque (>=96%) slider values
     const blurCss = (!glassEnabled || rawOp >= 96)
@@ -1297,10 +1296,10 @@
     const surfSub = `rgba(${tk.bgRgb}, ${subOp.toFixed(3)})`;
     const surfInput = `rgba(${tk.bgRgb}, ${inputOp.toFixed(3)})`;
     const surfTermShell = `rgba(${termRgb}, ${termShellOp.toFixed(3)})`;
-    const surfTermChrome = `rgba(${termRgb}, ${termChromeOp.toFixed(3)})`;
-    const surfTermInput = `rgba(${termRgb}, ${termInputOp.toFixed(3)})`;
-    const surfTermPanel = `rgba(${isLight ? '18,23,34' : tk.panelRgb}, ${termPanelOp.toFixed(3)})`;
-    const surfTermSub = `rgba(${termRgb}, ${termSubOp.toFixed(3)})`;
+    const surfTermChrome = `rgba(${isLight ? tk.railRgb : termRgb}, ${termChromeOp.toFixed(3)})`;
+    const surfTermInput = `rgba(${isLight ? tk.elevRgb : termRgb}, ${termInputOp.toFixed(3)})`;
+    const surfTermPanel = `rgba(${tk.panelRgb}, ${termPanelOp.toFixed(3)})`;
+    const surfTermSub = `rgba(${isLight ? tk.panelRgb : termRgb}, ${termSubOp.toFixed(3)})`;
     const surfSolid = `rgb(${tk.elevRgb})`;
     const appGlow = `radial-gradient(920px 440px at 14% 0%, rgba(${accentRgb}, ${glowA.toFixed(3)}), transparent 66%), radial-gradient(760px 380px at 90% 100%, rgba(${accentRgb}, ${(glowA * 0.65).toFixed(3)}), transparent 68%)`;
     const accentSoft = `rgba(${accentRgb}, ${isLight ? '0.14' : '0.18'})`;
@@ -1390,6 +1389,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 .cmd-trigger, .seg-native, .sb-search, .sb-ico-btn:not(.active):not(:hover), .sb-sort-opt:not(.active), .sb-dir-btn, .sb-mini-sel, .composer-box, .native-input, .native-ta, .native-sel, .md-editor-shell { background: ${surfInput}; }
 .native-sel option, .sb-mini-sel option { background-color: ${surfSolid}; color: ${t1}; }`);
     window.StarHelmPTY?.syncTheme();
+    if (prevMode && prevMode !== th.mode) {
+      try { termLineHtmlCache?.clear?.(); } catch {}
+      try { termTableCache?.clear?.(); } catch {}
+      const tb = $('#termScreenBody');
+      if (tb) {
+        delete tb.dataset.rawSig;
+        delete tb.dataset.mainSig;
+        tb._renderedLines = null;
+        const curT = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+        if (curT && typeof syncFocusTerminalInPlace === 'function') syncFocusTerminalInPlace(curT);
+      }
+      document.querySelectorAll('#mainStage .m-pane-body.is-term').forEach(el => {
+        delete el.dataset.rawSig;
+        delete el.dataset.mainSig;
+        el._renderedLines = null;
+      });
+      if (ui.canvasMode === 'matrix' && typeof syncMatrixPaneInPlace === 'function') {
+        (ui.snap?.tasks || []).forEach(t => syncMatrixPaneInPlace(t));
+      }
+    }
   }
 
   function saveDrafts() {
@@ -3594,19 +3613,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   // Full ANSI SGR (16-color, 256-color, 24-bit TrueColor, bold/dim/italic/underline/inverse) -> HTML
-  // Foreground black/bright-black raised for >=4.5:1 legibility on dark terminal surfaces; BG retains true dark swatches.
-  const ANSI_16_FG = [
+  // Adapts both 16-color palettes and 256/TrueColor luminance clamping cleanly for Dark & Light terminal modes!
+  const ANSI_16_FG_DARK = [
     '#98a4ba', '#f87171', '#34d399', '#fbbf24', '#60a5fa', '#c084fc', '#22d3ee', '#d8dee9',
     '#9aa6bc', '#f87171', '#4ade80', '#fde047', '#93c5fd', '#d8b4fe', '#67e8f9', '#f8fafc',
   ];
-  const ANSI_16_BG = [
+  const ANSI_16_BG_DARK = [
     '#1e222a', '#b91c1c', '#047857', '#b45309', '#1d4ed8', '#7e22ce', '#0e7490', '#475569',
     '#334155', '#dc2626', '#059669', '#d97706', '#2563eb', '#9333ea', '#0891b2', '#64748b',
   ];
-  function ansi256Color(n, isBg) {
+  const ANSI_16_FG_LIGHT = [
+    '#1e293b', '#dc2626', '#059669', '#b45309', '#2563eb', '#7c3aed', '#0284c7', '#475569',
+    '#64748b', '#b91c1c', '#047857', '#92400e', '#1d4ed8', '#6d28d9', '#0369a1', '#0f172a',
+  ];
+  const ANSI_16_BG_LIGHT = [
+    'rgba(15,23,42,0.10)', 'rgba(220,38,38,0.14)', 'rgba(5,150,105,0.14)', 'rgba(217,119,6,0.16)',
+    'rgba(37,99,235,0.14)', 'rgba(124,58,237,0.14)', 'rgba(2,132,199,0.14)', 'rgba(100,116,139,0.14)',
+    'rgba(15,23,42,0.16)', 'rgba(220,38,38,0.20)', 'rgba(5,150,105,0.20)', 'rgba(217,119,6,0.22)',
+    'rgba(37,99,235,0.20)', 'rgba(124,58,237,0.20)', 'rgba(2,132,199,0.20)', 'rgba(148,163,184,0.18)',
+  ];
+  function isLightTermMode() {
+    return document.documentElement.dataset.mode === 'light';
+  }
+  function ansi16Color(idx, isBg, isLight) {
+    if (isLight) return isBg ? ANSI_16_BG_LIGHT[idx] : ANSI_16_FG_LIGHT[idx];
+    return isBg ? ANSI_16_BG_DARK[idx] : ANSI_16_FG_DARK[idx];
+  }
+  function ansi256Color(n, isBg, isLight) {
     const idx = Number(n);
     if (idx < 0 || idx > 255 || Number.isNaN(idx)) return '';
-    if (idx < 16) return isBg ? ANSI_16_BG[idx] : ANSI_16_FG[idx];
+    if (idx < 16) return ansi16Color(idx, isBg, isLight);
     if (idx >= 232) {
       const g = 8 + (idx - 232) * 10;
       return `rgb(${g},${g},${g})`;
@@ -3618,11 +3654,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const b = lv[c % 6];
     return `rgb(${r},${g},${b})`;
   }
-  function boostDarkTermFg(colorStr) {
+  function adaptTermFgForMode(colorStr, isLight) {
     const m = String(colorStr || '').match(/^rgb\((\d+),(\d+),(\d+)\)$/);
     if (!m) return colorStr;
     let r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (isLight) {
+      if (lum <= 155) return colorStr;
+      // Gently darken overly pale ANSI foreground colors (e.g. yellow/cyan/white) for >=4.5:1 legibility on light paper
+      const scale = Math.max(0.28, 132 / lum);
+      r = Math.max(15, Math.round(r * scale));
+      g = Math.max(20, Math.round(g * scale));
+      b = Math.max(30, Math.round(b * scale));
+      return `rgb(${r},${g},${b})`;
+    }
     if (lum >= 68) return colorStr;
     // Gently lift very dark ANSI foreground colors so they remain legible on dark terminal surfaces
     const lift = Math.round(78 - lum);
@@ -3662,6 +3707,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function ansiToTermHTML(rawLine) {
+    const lightMode = isLightTermMode();
     // Preserve OSC 8 hyperlinks while stripping other OSC / 2-byte ESC charset sequences cleanly
     const clean = String(rawLine ?? '')
       .replace(/\x1b\](?!8;)[^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
@@ -3676,7 +3722,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const sub = part.split(':').map(x => (x === '' ? -1 : Number(x)));
         const head = sub[0];
         if ((head === 38 || head === 48) && sub[1] === 5 && sub.length >= 3 && sub[2] >= 0) {
-          const col = ansi256Color(sub[2], head === 48);
+          const col = ansi256Color(sub[2], head === 48, lightMode);
           if (head === 38) st.fg = col; else st.bg = col;
         } else if ((head === 38 || head === 48) && sub[1] === 2) {
           const offset = sub.length >= 6 ? 3 : 2; // optional colorspace id slot
@@ -3714,9 +3760,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         htmlTxt = linkifyAnsiSegment(safeTxt);
       }
       const styles = [];
-      let fg = st.inv ? (st.bg || '#11141b') : st.fg;
-      const bg = st.inv ? (st.fg || '#dce3ee') : st.bg;
-      if (fg && !bg) fg = boostDarkTermFg(fg);
+      let fg = st.inv ? (st.bg || (lightMode ? '#f8fafc' : '#11141b')) : st.fg;
+      const bg = st.inv ? (st.fg || (lightMode ? '#1e293b' : '#dce3ee')) : st.bg;
+      if (fg && !bg) fg = adaptTermFgForMode(fg, lightMode);
       if (fg) styles.push(`color:${fg}`);
       if (bg) styles.push(`background:${bg};border-radius:2px`);
       if (st.bold) styles.push('font-weight:700');
@@ -3760,14 +3806,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         else if (c === 24) st.underline = false;
         else if (c === 27) st.inv = false;
         else if (c === 29) st.strike = false;
-        else if (c >= 30 && c <= 37) st.fg = ANSI_16_FG[c - 30];
-        else if (c >= 90 && c <= 97) st.fg = ANSI_16_FG[c - 90 + 8];
+        else if (c >= 30 && c <= 37) st.fg = ansi16Color(c - 30, false, lightMode);
+        else if (c >= 90 && c <= 97) st.fg = ansi16Color(c - 90 + 8, false, lightMode);
         else if (c === 39) st.fg = '';
-        else if (c >= 40 && c <= 47) st.bg = ANSI_16_BG[c - 40];
-        else if (c >= 100 && c <= 107) st.bg = ANSI_16_BG[c - 100 + 8];
+        else if (c >= 40 && c <= 47) st.bg = ansi16Color(c - 40, true, lightMode);
+        else if (c >= 100 && c <= 107) st.bg = ansi16Color(c - 100 + 8, true, lightMode);
         else if (c === 49) st.bg = '';
         else if ((c === 38 || c === 48) && Number(rawParts[i + 1]) === 5 && i + 2 < rawParts.length) {
-          const col = ansi256Color(Number(rawParts[i + 2]), c === 48);
+          const col = ansi256Color(Number(rawParts[i + 2]), c === 48, lightMode);
           if (c === 38) st.fg = col; else st.bg = col;
           i += 2;
         } else if ((c === 38 || c === 48) && Number(rawParts[i + 1]) === 2 && i + 4 < rawParts.length) {
