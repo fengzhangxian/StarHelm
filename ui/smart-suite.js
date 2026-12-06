@@ -341,6 +341,7 @@
     if (extraClass) {
       extraClass.split(/\s+/).filter(Boolean).forEach(cls => box.classList.add(cls));
     }
+    C()?.syncModalGeometry?.(modalEl);
     return box;
   }
 
@@ -788,7 +789,9 @@
     const modal = $('#quickCaptureModal');
     const box = ensureModalBox(modal, 'sm-qc-modal-box');
     if (!box) return;
-    box.style.width = 'min(580px, 92vw)';
+    if (!box.classList.contains('is-modal-positioned')) {
+      box.style.width = 'min(580px, 92vw)';
+    }
     box.innerHTML = `
       <div class="modal-hd">
         <div style="display:flex;align-items:center;gap:8px">
@@ -1420,8 +1423,10 @@
     const modal = $('#taskSplitModal');
     const box = ensureModalBox(modal, 'sm-split-modal-box');
     if (!box) return;
-    box.style.width = 'min(740px, 92vw)';
-    box.style.maxHeight = '86vh';
+    if (!box.classList.contains('is-modal-positioned')) {
+      box.style.width = 'min(740px, 92vw)';
+      box.style.maxHeight = '86vh';
+    }
     const t = getTaskById(S.splitTaskId);
 
     let bodyHtml = '';
@@ -2108,8 +2113,10 @@
     const modal = $('#rollbackModal');
     const box = ensureModalBox(modal, 'sm-rollback-modal-box');
     if (!box) return;
-    box.style.width = 'min(640px, 92vw)';
-    box.style.maxHeight = '84vh';
+    if (!box.classList.contains('is-modal-positioned')) {
+      box.style.width = 'min(640px, 92vw)';
+      box.style.maxHeight = '84vh';
+    }
     const d = S.rollbackData;
     const toRevert = d?.toRevert || [];
     const toDelete = d?.toDelete || [];
@@ -2191,8 +2198,10 @@
     const modal = $('#batchCloseModal');
     const box = ensureModalBox(modal, 'sm-bc-modal-box');
     if (!box) return;
-    box.style.width = 'min(760px, 92vw)';
-    box.style.maxHeight = '86vh';
+    if (!box.classList.contains('is-modal-positioned')) {
+      box.style.width = 'min(760px, 92vw)';
+      box.style.maxHeight = '86vh';
+    }
 
     const ids = S.batchCloseOrder.filter(id => Boolean(getTaskById(id)));
     const selectedIds = ids.filter(id => S.batchCloseRows[id]?.checked);
@@ -2456,8 +2465,10 @@
     const modal = $('#worktreeCleanModal');
     const box = ensureModalBox(modal, 'sm-wt-modal-box');
     if (!box) return;
-    box.style.width = 'min(720px, 92vw)';
-    box.style.maxHeight = '85vh';
+    if (!box.classList.contains('is-modal-positioned')) {
+      box.style.width = 'min(720px, 92vw)';
+      box.style.maxHeight = '85vh';
+    }
 
     const list = S.wtCandidates || [];
     const safeList = list.filter(c => c.safeToClean);

@@ -285,9 +285,44 @@
     return open[open.length - 1];
   }
 
-  // Global Modal Drag-to-Move & 8-Direction Drag-to-Resize Controller
+  // Global Modal Drag-to-Move & 8-Direction Drag-to-Resize Controller (persisted across restarts)
+  const MODAL_GEOM_STORAGE_KEY = 'starhelm_modal_geom_v1';
   const modalGeomCache = new Map();
-  const MODAL_POPOVER_SEL = '#smRelExtractPopover, #dtPickerPop, #inlineEditPop, #pathActPop, .activity-pop, .mention-popover, .term-slash-menu, .md-hover-tip, .ctx-menu';
+  (() => {
+    try {
+      const raw = localStorage.getItem(MODAL_GEOM_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [id, g] of Object.entries(parsed)) {
+        if (!id || !g || typeof g !== 'object') continue;
+        const left = Number(g.left), top = Number(g.top), width = Number(g.width), height = Number(g.height);
+        if (Number.isFinite(left) && Number.isFinite(top) && Number.isFinite(width) && Number.isFinite(height) && width >= 200 && height >= 140) {
+          modalGeomCache.set(id, { left: Math.round(left), top: Math.round(top), width: Math.round(width), height: Math.round(height) });
+        }
+      }
+    } catch (_) {}
+  })();
+  function persistModalGeomCache() {
+    try {
+      const obj = Object.create(null);
+      for (const [id, g] of modalGeomCache.entries()) {
+        if (id && g) obj[id] = { left: g.left, top: g.top, width: g.width, height: g.height };
+      }
+      localStorage.setItem(MODAL_GEOM_STORAGE_KEY, JSON.stringify(obj));
+    } catch (_) {}
+  }
+  function saveModalGeom(id, geom) {
+    if (!id || !geom) return;
+    modalGeomCache.set(id, { left: geom.left, top: geom.top, width: geom.width, height: geom.height });
+    persistModalGeomCache();
+  }
+  function removeModalGeom(id) {
+    if (!id || !modalGeomCache.has(id)) return;
+    modalGeomCache.delete(id);
+    persistModalGeomCache();
+  }
+  const MODAL_POPOVER_SEL = '#shSelectPop, #smRelExtractPopover, #dtPickerPop, #inlineEditPop, #pathActPop, .activity-pop, .mention-popover, .term-slash-menu, .md-hover-tip, .ctx-menu';
   let modalDragSuppressClickUntil = 0;
   let activeModalOp = null;
   let cachedTopModal = null;
@@ -347,12 +382,11 @@
     if (activeModalOp && activeModalOp.layer === layer) return;
     const box = layer.querySelector(':scope > .modal-box');
     if (!box) return;
-    const g = applyModalGeom(box, modalGeomCache.get(layer.id));
-    if (g) modalGeomCache.set(layer.id, g);
+    applyModalGeom(box, modalGeomCache.get(layer.id));
   }
   function resetModalGeometry(layer) {
     if (!layer) return;
-    if (layer.id) modalGeomCache.delete(layer.id);
+    if (layer.id) removeModalGeom(layer.id);
     const box = layer.querySelector(':scope > .modal-box');
     if (!box) return;
     box.classList.remove('is-modal-positioned', 'is-modal-dragging', 'is-modal-resizing');
@@ -446,12 +480,12 @@
       if (commit && op.lastGeom) {
         const committed = applyModalGeom(op.box, op.lastGeom);
         if (op.layer?.id && committed) {
-          modalGeomCache.set(op.layer.id, committed);
+          saveModalGeom(op.layer.id, committed);
         }
       } else if (!commit && op.layer) {
         if (op.prevPositioned && op.prevGeom) {
           const restored = applyModalGeom(op.box, op.prevGeom);
-          if (op.layer.id && restored) modalGeomCache.set(op.layer.id, restored);
+          if (op.layer.id && restored) saveModalGeom(op.layer.id, restored);
         } else {
           resetModalGeometry(op.layer);
         }
@@ -637,12 +671,12 @@
     resetModalGeometry(layer);
   });
   window.addEventListener('resize', () => {
+    if ((window.innerWidth || 0) < 200 || (window.innerHeight || 0) < 200) return;
     document.querySelectorAll('.modal-layer.open > .modal-box.is-modal-positioned').forEach(box => {
       if (activeModalOp && activeModalOp.box === box) return;
       const layer = box.closest('.modal-layer');
-      const r = box.getBoundingClientRect();
-      const g = applyModalGeom(box, { left: r.left, top: r.top, width: r.width, height: r.height });
-      if (layer?.id && g) modalGeomCache.set(layer.id, g);
+      const base = (layer?.id && modalGeomCache.get(layer.id)) || box.getBoundingClientRect();
+      applyModalGeom(box, { left: base.left, top: base.top, width: base.width, height: base.height });
     });
   }, { passive: true });
   document.addEventListener('compositionstart', () => { ui.imeComposing = true; }, true);
