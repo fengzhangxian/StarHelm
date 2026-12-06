@@ -7769,12 +7769,17 @@ func commonPrefixRuneCount(a, b string) int {
 func normalizeOrcaAnchorLine(s string) string {
 	key, clean, ok := normalizeOrcaBlinkingLineKey(s)
 	if ok {
-		return "● " + key
+		return "● " + stripOrcaElapsedTimerSuffix(key)
+	}
+	tr := strings.TrimSpace(clean)
+	if isOrcaBrailleSpinnerLine(tr) {
+		_, sz := utf8.DecodeRuneInString(tr)
+		return "⠋ " + strings.Join(strings.Fields(stripOrcaElapsedTimerSuffix(strings.TrimSpace(tr[sz:]))), " ")
 	}
 	if cells, isTbl := parseOrcaBoxTableCells(clean); isTbl {
 		return strings.Join(cells, " │ ")
 	}
-	return strings.TrimSpace(clean)
+	return tr
 }
 
 var (
@@ -8017,7 +8022,52 @@ func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 		out = append(out, clean)
 	}
 
-	// 4. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
+	// 4. Collapse duplicated short-prompt + live-spinner redraw stacks (`> 可以，补上。\n[spinner]\n> 可以，补上。\n[spinner 2s]` -> keep ONLY the latest copy!)
+	isPromptLine := func(tr string) bool {
+		return (strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ")) && len([]rune(tr)) >= 3
+	}
+	dedupPrompt := make([]string, 0, len(out))
+	for i := 0; i < len(out); i++ {
+		tr := plainTrim(out[i])
+		if isPromptLine(tr) {
+			// Scan forward over ONLY blanks and Braille spinner lines (including 1 wrapped continuation line)
+			// to see if the EXACT SAME prompt repeats immediately with zero real assistant output in between!
+			j := i + 1
+			sawOnlyTransient := true
+			steps := 0
+			for j < len(out) && steps < 10 {
+				jt := plainTrim(out[j])
+				if jt == "" {
+					j++
+					steps++
+					continue
+				}
+				if jt == tr {
+					// Duplicate prompt stack detected: skip the earlier transient copy [i .. j-1]!
+					break
+				}
+				if isOrcaBrailleSpinnerLine(jt) {
+					j++
+					steps++
+					if j < len(out) && !orcaWrappedEllipsisEnd.MatchString(jt) && isOrcaWrappedSpinnerCont(plainTrim(out[j])) {
+						j++
+						steps++
+					}
+					continue
+				}
+				sawOnlyTransient = false
+				break
+			}
+			if sawOnlyTransient && j < len(out) && plainTrim(out[j]) == tr {
+				i = j - 1 // loop i++ lands on j (the newer copy)
+				continue
+			}
+		}
+		dedupPrompt = append(dedupPrompt, out[i])
+	}
+	out = dedupPrompt
+
+	// 5. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
 	lastNonBlank := len(out) - 1
 	for lastNonBlank >= 0 && plainTrim(out[lastNonBlank]) == "" {
 		lastNonBlank--
@@ -8583,7 +8633,7 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 		}
 		for i := 0; i < maxI; i++ {
 			tr := newPlain[i]
-			if (!strings.HasPrefix(tr, "> ") && !strings.HasPrefix(tr, "❯ ")) || len([]rune(tr)) < 4 {
+			if (!strings.HasPrefix(tr, "> ") && !strings.HasPrefix(tr, "❯ ")) || len([]rune(tr)) < 3 {
 				continue
 			}
 			for p := len(prevMain) - 1; p >= minP; p-- {
@@ -8592,7 +8642,41 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 				}
 				neighborOK := len([]rune(tr)) >= 10 || p == len(prevMain)-1 || i == len(newMain)-1
 				if !neighborOK && p+1 < len(prevMain) && i+1 < len(newMain) {
-					neighborOK = prevPlain[p+1-minP] == newPlain[i+1]
+					if prevPlain[p+1-minP] == newPlain[i+1] || normalizeOrcaAnchorLine(prevMain[p+1]) == normalizeOrcaAnchorLine(newMain[i+1]) {
+						neighborOK = true
+					}
+				}
+				if !neighborOK && p > 0 && i > 0 {
+					// Check previous non-blank line right above both prompts
+					pp, ii := p-1, i-1
+					for pp >= minP && prevPlain[pp-minP] == "" {
+						pp--
+					}
+					for ii >= 0 && newPlain[ii] == "" {
+						ii--
+					}
+					if pp >= minP && ii >= 0 && normalizeOrcaAnchorLine(prevMain[pp]) == normalizeOrcaAnchorLine(newMain[ii]) {
+						neighborOK = true
+					}
+				}
+				if !neighborOK && len(prevMain)-p <= 20 {
+					// Short prompt near the live tail followed ONLY by blanks/spinners/blinking tool lines (no real reply & no newer prompt):
+					// always align in place so 2s thinking/spinner redraw ticks NEVER duplicate `> 可以，补上。`!
+					tailTransient := true
+					for q := p + 1; q < len(prevMain); q++ {
+						qt := prevPlain[q-minP]
+						if qt == "" || isOrcaBrailleSpinnerLine(qt) || isOrcaWrappedSpinnerCont(qt) {
+							continue
+						}
+						if _, _, isB := normalizeOrcaBlinkingLineKey(prevMain[q]); isB {
+							continue
+						}
+						tailTransient = false
+						break
+					}
+					if tailTransient {
+						neighborOK = true
+					}
 				}
 				if !neighborOK {
 					continue
@@ -9196,6 +9280,8 @@ func CleanOrcaStartupPreamble(screen string) string {
 		strings.Count(screen, "Scheduling 1 timer") >= 2 ||
 		strings.Contains(screen, "Running command") ||
 		strings.Contains(screen, "Running (") ||
+		strings.Count(screen, "\n> ") >= 2 ||
+		strings.Count(screen, "\n❯ ") >= 2 ||
 		containsOrcaBrailleSpinner(screen)
 	hasDupSubagent := strings.Count(screen, "Agent(") >= 2
 	if !hasStartupNoise && !hasDupBanner && !hasDupChecklist && !hasDupBlinking && !hasDupSubagent {
@@ -9306,6 +9392,25 @@ func mergeOrcaStreamRedrawFrame(acc, frame []string) []string {
 			if (matches >= 2 && matchedRunes >= 12) || (mismatches == 0 && fRunes >= 16) {
 				cut := max(0, p-fi)
 				return spliceOrcaMainSafe(acc[:cut], frame)
+			}
+			// Short user prompt (`> 可以，补上。`) near the live tail followed only by transient spinner/blinking lines: splice in place!
+			if (strings.HasPrefix(fNorm, "> ") || strings.HasPrefix(fNorm, "❯ ")) && len(acc)-p <= 20 {
+				tailTransient := true
+				for q := p + 1; q < len(acc); q++ {
+					qt := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(acc[q], ""))
+					if qt == "" || isOrcaBrailleSpinnerLine(qt) || isOrcaWrappedSpinnerCont(qt) {
+						continue
+					}
+					if _, _, isB := normalizeOrcaBlinkingLineKey(acc[q]); isB {
+						continue
+					}
+					tailTransient = false
+					break
+				}
+				if tailTransient {
+					cut := max(0, p-fi)
+					return spliceOrcaMainSafe(acc[:cut], frame)
+				}
 			}
 		}
 	}

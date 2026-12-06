@@ -2017,3 +2017,75 @@ func TestCollapseOrcaSpinnerAndRunningCommandDuplicates(t *testing.T) {
 		t.Fatalf("expected only latest live spinner tick (7s) kept, got:\n%s", healedLive)
 	}
 }
+
+func TestMergeOrcaScreenHistoryShortPromptWithLiveSpinner(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	footer := []string{rule, ">", rule, "esc to cancel  auto · Gemini 4 Neon · high"}
+
+	frame1 := strings.Join(append([]string{
+		"另外，云效上 WTFP-1483 和 WTFP-1484 目前挂的是第一版验收图，告诉我一声我顺手补上。",
+		"",
+		"> 可以，补上。",
+	}, footer...), "\n")
+
+	frame2 := strings.Join(append([]string{
+		"> 可以，补上。",
+		"⠇ Images require uploading via isolated execution....",
+	}, footer...), "\n")
+
+	frame3 := strings.Join(append([]string{
+		"> 可以，补上。",
+		"⠸ Images require uploading via isolated execution.... 2s",
+	}, footer...), "\n")
+
+	frame4 := strings.Join(append([]string{
+		"> 可以，补上。",
+		"⠴ Screenshots captured from the internal dashboard require sanitization...",
+		"concise documentation across target work items.... 6s",
+	}, footer...), "\n")
+
+	frame5 := strings.Join(append([]string{
+		"> 可以，补上。",
+		"⠦ Screenshots captured from the internal dashboard require sanitization...",
+		"concise documentation across target work items.... 8s",
+	}, footer...), "\n")
+
+	acc := MergeOrcaScreenHistory(frame1, frame2)
+	acc = MergeOrcaScreenHistory(acc, frame3)
+	acc = MergeOrcaScreenHistory(acc, frame4)
+	acc = MergeOrcaScreenHistory(acc, frame5)
+
+	if cnt := strings.Count(acc, "> 可以，补上。"); cnt != 1 {
+		t.Fatalf("expected short prompt '> 可以，补上。' to appear ONCE, got %d:\n%s", cnt, acc)
+	}
+	if strings.Contains(acc, "Images require") || strings.Contains(acc, "6s") {
+		t.Fatalf("expected superseded thinking ticks removed, got:\n%s", acc)
+	}
+	if !strings.Contains(acc, "另外，云效上 WTFP-1483") || !strings.Contains(acc, "8s") {
+		t.Fatalf("expected earlier assistant reply and latest 8s spinner preserved, got:\n%s", acc)
+	}
+
+	// Self-heal already-duplicated persisted SQLite screen via CleanOrcaStartupPreamble
+	polluted := strings.Join([]string{
+		"另外，云效上 WTFP-1483 和 WTFP-1484...",
+		"",
+		"> 可以，补上。",
+		"",
+		"> 可以，补上。",
+		"⠇ Images require uploading via isolated execution....",
+		"",
+		"> 可以，补上。",
+		"⠸ Images require uploading via isolated execution.... 2s",
+		"",
+		"> 可以，补上。",
+		"⠦ Screenshots captured from the internal dashboard require sanitization...",
+		"concise documentation across target work items.... 8s",
+	}, "\n")
+	healed := CleanOrcaStartupPreamble(polluted)
+	if cnt := strings.Count(healed, "> 可以，补上。"); cnt != 1 {
+		t.Fatalf("CleanOrcaStartupPreamble failed to collapse duplicate short prompt stacks, got %d:\n%s", cnt, healed)
+	}
+	if !strings.Contains(healed, "8s") || strings.Contains(healed, "2s") {
+		t.Fatalf("CleanOrcaStartupPreamble should keep only latest 8s thinking state, got:\n%s", healed)
+	}
+}

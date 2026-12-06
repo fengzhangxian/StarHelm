@@ -176,6 +176,9 @@
     checklistLoading: Object.create(null),
     devopsLoading: Object.create(null),
     filesLoading: Object.create(null),
+    filesRefreshedAt: Object.create(null),
+    devopsRefreshedAt: Object.create(null),
+    wbLiveTimer: 0,
     crossReviewLoading: Object.create(null),
     workbenchCollapsed: Object.create(null),
     workbenchAutoProbed: Object.create(null),
@@ -1516,29 +1519,62 @@
      #2 Checkpoint AI Copilot
      ======================================================================== */
 
+  function resolveCanonicalCheckpointOption(options, recommended) {
+    const rec = String(recommended || '').trim();
+    if (!rec) return '';
+    const opts = Array.isArray(options) ? options.map(o => String(o || '').trim()).filter(Boolean) : [];
+    if (!opts.length) return rec;
+    const exact = opts.find(o => o === rec);
+    if (exact) return exact;
+    const norm = s => s.replace(/\s*\((?:recommended|推荐)\)\s*/ig, '').replace(/\s*（推荐）\s*/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const recNorm = norm(rec);
+    const byNorm = opts.find(o => norm(o) === recNorm);
+    if (byNorm) return byNorm;
+    const byPrefix = opts.find(o => norm(o).startsWith(recNorm) || recNorm.startsWith(norm(o)));
+    if (byPrefix) return byPrefix;
+    const mCode = rec.match(/^(?:方案|option)\s*([A-Za-z0-9])/i);
+    if (mCode) {
+      const tag = mCode[1].toLowerCase();
+      const byCode = opts.find(o => {
+        const mo = o.match(/^(?:方案|option)\s*([A-Za-z0-9])/i);
+        return mo && mo[1].toLowerCase() === tag;
+      });
+      if (byCode) return byCode;
+    }
+    return rec;
+  }
+
   function renderCheckpointAdvisorBody(t, advice, loading) {
     const cpId = t?.activeCheckpoint?.id || '';
     if (loading && !advice) {
-      return `<div class="sm-cp-advisor-line"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">正在分析当前卡点风险与最优选择…</span></div>`;
+      return `<div class="sm-cp-adv-hd"><div class="sm-cp-adv-hd-l"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">正在分析当前卡点风险与最优选择…</span></div></div>`;
     }
     if (!advice) {
-      return `<div class="sm-cp-advisor-line"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">点击获取当前卡点的风险评估与推荐方案</span><button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-cp-advise="${esc(t.id)}">生成建议</button></div>`;
+      return `<div class="sm-cp-adv-hd"><div class="sm-cp-adv-hd-l"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">点击获取当前卡点的风险评估与推荐方案</span></div><button type="button" class="btn sm-mini-btn" data-sm-cp-advise="${esc(t.id)}">生成建议</button></div>`;
     }
     const riskMap = { low: ['低风险', 'ok'], medium: ['中风险', 'warn'], high: ['高风险', 'danger'] };
     const [rLbl, rCls] = riskMap[advice.riskLevel] || ['中风险', 'warn'];
-    const canFastApprove = Boolean(advice.autoApproveSafe && advice.recommendedOption);
+    const canonicalRec = resolveCanonicalCheckpointOption(t?.activeCheckpoint?.options, advice.recommendedOption);
+    const canFastApprove = Boolean(advice.autoApproveSafe && canonicalRec);
+    const recDisplay = mdPlain(advice.recommendedOption || canonicalRec || '')
+      .replace(/\s*\((?:recommended|推荐)\)\s*$/i, '')
+      .replace(/\s*（推荐）\s*$/, '');
 
     return `
-      <div class="sm-cp-advisor-line">
-        <span class="sm-badge-pill accent">✦ AI 参谋</span>
-        <span class="sm-badge-pill ${rCls}">${rLbl}</span>
-        <span><strong>纠结点：</strong>${mdInline(advice.summary || '请确认是否继续', t.id, { plain: true })}</span>
-        ${advice.recommendedOption ? `<span class="sm-badge-pill ok">推荐：${esc(mdPlain(advice.recommendedOption))}</span>` : ''}
-        <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-cp-advise="${esc(t.id)}" title="重新分析" aria-label="重新分析">${SM_ICONS.refresh}</button>
+      <div class="sm-cp-adv-hd">
+        <div class="sm-cp-adv-hd-l">
+          <span class="sm-badge-pill accent">✦ AI 参谋</span>
+          <span class="sm-badge-pill ${rCls}">${rLbl}</span>
+        </div>
+        <button type="button" class="btn sm-mini-btn" data-sm-cp-advise="${esc(t.id)}" title="重新分析" aria-label="重新分析">${SM_ICONS.refresh}</button>
       </div>
-      <div class="sm-cp-advisor-line" style="font-size:11.5px;color:var(--text-2)">
-        <span style="flex:1;min-width:180px"><strong>选错后果：</strong>${mdInline(advice.consequence || '可能偏离预期或增加返工成本', t.id, { plain: true })}</span>
-        ${canFastApprove ? `<button type="button" class="btn primary sm-mini-btn" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(advice.recommendedOption)}" data-sm-cp-id="${esc(cpId)}">${SM_ICONS.zap}<span>按推荐快速放行</span></button>` : ''}
+      <div class="sm-cp-advisor-line">
+        <span><strong>纠结点：</strong>${mdInline(advice.summary || '请确认是否继续', t.id, { plain: true })}</span>
+      </div>
+      ${recDisplay ? `<div class="sm-cp-adv-rec"><strong>推荐：</strong>${esc(recDisplay)}</div>` : ''}
+      <div class="sm-cp-adv-ft">
+        <span><strong>选错后果：</strong>${mdInline(advice.consequence || '可能偏离预期或增加返工成本', t.id, { plain: true })}</span>
+        ${canFastApprove ? `<button type="button" class="btn primary sm-mini-btn" style="flex-shrink:0" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(canonicalRec)}" data-sm-cp-id="${esc(cpId)}">${SM_ICONS.zap}<span>按推荐快速放行</span></button>` : ''}
       </div>`;
   }
 
@@ -1621,41 +1657,124 @@
      #12/#14/#20/#21 Review & Active Workbench Card
      ======================================================================== */
 
-  async function autoProbeGitFiles(tid) {
-    if (!tid || S.filesLoading[tid]) return;
+  function parseWbTimeMs(v) {
+    if (!v) return 0;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    const ms = Date.parse(String(v));
+    return Number.isFinite(ms) && ms > 946684800000 ? ms : 0;
+  }
+
+  function fmtWbRefreshBadge(ms) {
+    if (!ms || ms <= 0) return '';
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = n => String(n).padStart(2, '0');
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    const shortStr = sameDay
+      ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+      : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const fullStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    return `<span class="sm-wb-ts" title="最近刷新时间：${esc(fullStr)}">更新于 ${esc(shortStr)}</span>`;
+  }
+
+  function applyWorkbenchDelta(res) {
     const core = C();
+    if (res?.task && !res?.snapshot && core?.applyTaskDelta) {
+      core.applyTaskDelta(res.task, res.stateVersion, { metaOnly: true });
+      return;
+    }
+    if (res?.snapshot) core?.setSnapshot(res.snapshot);
+  }
+
+  async function probeWorkbenchGitFiles(tid, opts = {}) {
+    if (!tid || S.filesLoading[tid]) return false;
+    const { forceRefresh = false, silent = true } = opts;
     S.filesLoading[tid] = true;
-    if (core?.ui?.selectedId === tid) core?.renderFocus();
     refreshReviewWorkbenchModal();
     try {
-      const res = await callBackend('refreshTaskGitChanges', { taskId: tid, forceRefresh: false });
-      if (res?.snapshot) core?.setSnapshot(res.snapshot);
-    } catch (_) {
-      // Silent background local git scan: manual refresh button still exposes detailed errors.
+      const res = await callBackend('refreshTaskGitChanges', { taskId: tid, forceRefresh, lean: true });
+      S.filesRefreshedAt[tid] = Date.now();
+      applyWorkbenchDelta(res);
+      if (!silent) toast('已重新扫描本地 Git 仓库与代码改动');
+      return true;
+    } catch (err) {
+      if (!silent) toast('刷新改动失败：' + errMsg(err), 'warn');
+      return false;
     } finally {
       delete S.filesLoading[tid];
-      if (core?.ui?.selectedId === tid) core?.renderFocus();
       refreshReviewWorkbenchModal();
     }
   }
 
-  async function autoProbeWorkbench(tid) {
-    if (!tid || S.devopsLoading[tid]) return;
-    const core = C();
+  async function probeWorkbenchDevOps(tid, opts = {}) {
+    if (!tid || S.devopsLoading[tid]) return false;
+    const { forceRefresh = false, silent = true } = opts;
     S.devopsLoading[tid] = true;
-    if (core?.ui?.selectedId === tid) core?.renderFocus();
     refreshReviewWorkbenchModal();
     try {
-      const res = await callBackend('getTaskDevOpsStatus', { taskId: tid, forceRefresh: false });
-      if (res?.snapshot) core?.setSnapshot(res.snapshot);
-    } catch (_) {
-      // Silent background probe: manual refresh button still exposes detailed errors.
+      const res = await callBackend('getTaskDevOpsStatus', { taskId: tid, forceRefresh, lean: true });
+      S.devopsRefreshedAt[tid] = parseWbTimeMs(res?.devOps?.checkedAt) || Date.now();
+      applyWorkbenchDelta(res);
+      if (!silent) toast('已刷新云效 MR 与流水线状态');
+      return true;
+    } catch (err) {
+      if (!silent) toast('刷新流水线失败：' + errMsg(err), 'warn');
+      return false;
     } finally {
       delete S.devopsLoading[tid];
-      if (core?.ui?.selectedId === tid) core?.renderFocus();
       refreshReviewWorkbenchModal();
     }
   }
+
+  function stopWorkbenchLiveTicker() {
+    if (S.wbLiveTimer) {
+      clearInterval(S.wbLiveTimer);
+      S.wbLiveTimer = 0;
+    }
+  }
+
+  function syncWorkbenchLiveTicker() {
+    const modal = $('#reviewWorkbenchModal');
+    const isOpen = Boolean(modal && modal.classList.contains('open') && S.wbModalTaskId);
+    if (!isOpen) {
+      stopWorkbenchLiveTicker();
+      return;
+    }
+    const t = getTaskById(S.wbModalTaskId);
+    const m = t ? buildReviewWorkbenchModel(t) : null;
+    const needGitLive = Boolean(t && m && m.canGit && m.hasWorkspace && t.st === 'running');
+    const needPipeLive = Boolean(t && m && m.showDevops && m.hasYunxiaoCfg && m.devOps?.pipelineStatus === 'running');
+    if (!needGitLive && !needPipeLive) {
+      stopWorkbenchLiveTicker();
+      return;
+    }
+    if (S.wbLiveTimer) return;
+    S.wbLiveTimer = setInterval(() => {
+      const curModal = $('#reviewWorkbenchModal');
+      if (!curModal || !curModal.classList.contains('open') || !S.wbModalTaskId) {
+        stopWorkbenchLiveTicker();
+        return;
+      }
+      if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
+      const curT = getTaskById(S.wbModalTaskId);
+      const curM = curT ? buildReviewWorkbenchModel(curT) : null;
+      if (!curT || !curM) { stopWorkbenchLiveTicker(); return; }
+      const now = Date.now();
+      const wantGit = curM.canGit && curM.hasWorkspace && curT.st === 'running';
+      const wantPipe = curM.showDevops && curM.hasYunxiaoCfg && curM.devOps?.pipelineStatus === 'running';
+      if (!wantGit && !wantPipe) { stopWorkbenchLiveTicker(); return; }
+      if (wantGit && !S.filesLoading[curT.id] && (now - (S.filesRefreshedAt[curT.id] || 0) >= 12000)) {
+        probeWorkbenchGitFiles(curT.id, { forceRefresh: false, silent: true });
+      }
+      if (wantPipe && !S.devopsLoading[curT.id] && (now - (S.devopsRefreshedAt[curT.id] || 0) >= 15000)) {
+        probeWorkbenchDevOps(curT.id, { forceRefresh: true, silent: true });
+      }
+    }, 3000);
+  }
+
+  function autoProbeGitFiles(tid) { return probeWorkbenchGitFiles(tid, { forceRefresh: false, silent: true }); }
+  function autoProbeWorkbench(tid) { return probeWorkbenchDevOps(tid, { forceRefresh: false, silent: true }); }
 
   function hasYunxiaoDevOpsConfigured() {
     const cfg = C()?.ui?.snap?.settings || {};
@@ -1725,20 +1844,39 @@
       const pipeLbl = (pipeSt !== 'none' && devOps?.pipelineName) ? `${pipeBaseLbl} · ${devOps.pipelineName}` : pipeBaseLbl;
       const tailLines = (devOps?.failureLogTail || '').split(/\r?\n/).slice(-30).join('\n').trim();
 
+      const devopsTsMs = S.devopsRefreshedAt[t.id] || parseWbTimeMs(devOps?.checkedAt);
+      const devopsTsHtml = fmtWbRefreshBadge(devopsTsMs);
+      const pipeLiveHtml = (pipeSt === 'running' && hasYunxiaoCfg)
+        ? `<span class="sm-wb-live-pill"><i class="s-dot run pulse"></i>实时跟踪</span>`
+        : '';
+      const spinIco = SM_ICONS.refresh.replace('class="sm-ico"', 'class="sm-ico is-spin"');
+
       return `
         <div class="sm-wb-sec">
           <div class="sm-sec-hd">
-            <span class="sm-sec-title">${SM_ICONS.pipeline}<span>云效 DevOps &amp; 流水线</span></span>
-            <button type="button" class="btn sm-mini-btn" data-sm-devops-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? '刷新中…' : `${SM_ICONS.refresh}<span>刷新流水线</span>`}</button>
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0">
+              <span class="sm-sec-title">${SM_ICONS.pipeline}<span>云效 DevOps &amp; 流水线</span></span>
+              ${pipeLiveHtml}
+              ${devopsTsHtml}
+            </div>
+            <button type="button" class="btn sm-mini-btn" data-sm-devops-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? `${spinIco}<span>刷新中…</span>` : `${SM_ICONS.refresh}<span>刷新流水线</span>`}</button>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            ${devOps?.repoName ? `<span class="sm-badge-pill">仓库：${esc(devOps.repoName)}</span>` : ''}
-            <span class="sm-badge-pill">分支：${esc(devOps?.branch || t.branchName || '未关联')}</span>
-            ${safeHttpUrl(devOps?.mrUrl) ? `<a class="sm-badge-pill ${mrCls}" href="${esc(safeHttpUrl(devOps.mrUrl))}" target="_blank" rel="noreferrer" title="${esc(devOps?.mrTitle || '')}">${esc(mrLbl)}</a>` : `<span class="sm-badge-pill ${mrCls}" title="${esc(devOps?.mrTitle || '')}">${esc(mrLbl)}</span>`}
-            ${safeHttpUrl(devOps?.pipelineUrl) ? `<a class="sm-badge-pill ${pipeCls}" href="${esc(safeHttpUrl(devOps.pipelineUrl))}" target="_blank" rel="noreferrer" title="${esc(devOps?.pipelineName || '')}">${esc(pipeLbl)}</a>` : `<span class="sm-badge-pill ${pipeCls}" title="${esc(devOps?.pipelineName || '')}">${esc(pipeLbl)}</span>`}
-            ${devOps?.deployEnv ? `<span class="sm-badge-pill accent">部署：${esc(devOps.deployEnv)}</span>` : ''}
-            ${devOps?.error ? `<span class="sm-muted" style="color:var(--warn)">${esc(devOps.error)}</span>` : ''}
-          </div>
+          ${devopsLoading ? `<div class="sm-wb-load-bar" aria-label="正在加载云效流水线状态"></div>` : ''}
+          ${(devopsLoading && !devOps) ? `
+            <div class="sm-wb-skel-row">
+              <span class="sm-wb-skel" style="width:110px"></span>
+              <span class="sm-wb-skel" style="width:160px"></span>
+              <span class="sm-wb-skel" style="width:130px"></span>
+            </div>
+            <div class="sm-muted">正在查询云效 MR 与流水线最新状态…</div>` : `
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${devOps?.repoName ? `<span class="sm-badge-pill">仓库：${esc(devOps.repoName)}</span>` : ''}
+              <span class="sm-badge-pill">分支：${esc(devOps?.branch || t.branchName || '未关联')}</span>
+              ${safeHttpUrl(devOps?.mrUrl) ? `<a class="sm-badge-pill ${mrCls}" href="${esc(safeHttpUrl(devOps.mrUrl))}" target="_blank" rel="noreferrer" title="${esc(devOps?.mrTitle || '')}">${esc(mrLbl)}</a>` : `<span class="sm-badge-pill ${mrCls}" title="${esc(devOps?.mrTitle || '')}">${esc(mrLbl)}</span>`}
+              ${safeHttpUrl(devOps?.pipelineUrl) ? `<a class="sm-badge-pill ${pipeCls}" href="${esc(safeHttpUrl(devOps.pipelineUrl))}" target="_blank" rel="noreferrer" title="${esc(devOps?.pipelineName || '')}">${esc(pipeLbl)}</a>` : `<span class="sm-badge-pill ${pipeCls}" title="${esc(devOps?.pipelineName || '')}">${esc(pipeLbl)}</span>`}
+              ${devOps?.deployEnv ? `<span class="sm-badge-pill accent">部署：${esc(devOps.deployEnv)}</span>` : ''}
+              ${devOps?.error ? `<span class="sm-muted" style="color:var(--warn)">${esc(devOps.error)}</span>` : ''}
+            </div>`}
           ${(pipeSt === 'fail' || tailLines) ? `
             <details style="margin-top:2px">
               <summary style="cursor:pointer;font-size:11.5px;color:var(--danger)">查看构建报错日志（末 30 行）</summary>
@@ -1795,21 +1933,38 @@
         }).join('')}
       </div>` : '';
 
+    const filesTsMs = S.filesRefreshedAt[t.id] || (files.length > 0 ? parseWbTimeMs(t.updatedAt) : 0);
+    const filesTsHtml = fmtWbRefreshBadge(filesTsMs);
+    const gitLiveHtml = (t.st === 'running' && hasWorkspace)
+      ? `<span class="sm-wb-live-pill"><i class="s-dot run pulse"></i>实时同步</span>`
+      : '';
+    const gitSpinIco = SM_ICONS.refresh.replace('class="sm-ico"', 'class="sm-ico is-spin"');
     const diffAndRollbackHtml = `
       <div class="sm-wb-sec">
         <div class="sm-sec-hd">
-          <span class="sm-sec-title">${SM_ICONS.diff}<span>验收对照 · 行级 Diff · 安全回滚</span></span>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0">
+            <span class="sm-sec-title">${SM_ICONS.diff}<span>验收对照 · 行级 Diff · 安全回滚</span></span>
+            ${gitLiveHtml}
+            ${filesTsHtml}
+          </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${filesLoading ? ' disabled' : ''}>${filesLoading ? '扫描中…' : `${SM_ICONS.refresh}<span>刷新改动</span>`}</button>` : ''}
+            ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${filesLoading ? ' disabled' : ''}>${filesLoading ? `${gitSpinIco}<span>扫描中…</span>` : `${SM_ICONS.refresh}<span>刷新改动</span>`}</button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-gen-checklist="${esc(t.id)}"${clLoading ? ' disabled' : ''}>${clLoading ? '生成中…' : '生成验收对照清单'}</button>
             ${(!isTerminal && (files.length > 0 || t.baseline)) ? `<button type="button" class="btn sm-mini-btn" style="color:var(--warn);border-color:rgba(var(--warn-rgb,229,170,66),.4)" data-sm-open-rollback="${esc(t.id)}">${SM_ICONS.undo}<span>安全回滚智能体改动</span></button>` : ''}
           </div>
         </div>
+        ${filesLoading ? `<div class="sm-wb-load-bar" aria-label="正在扫描本地 Git 改动"></div>` : ''}
         ${files.length >= 10 ? `<input type="search" id="smWbFileFilter" class="native-input" style="height:26px;font-size:11.5px;max-width:300px" placeholder="筛选改动文件（共 ${files.length} 个）…" />` : ''}
         ${files.length ? `
           <div class="sm-wb-files-wrap" data-sm-wb-files-list="${esc(t.id)}">
             ${files.map(f => `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.name)}" data-task-id="${esc(t.id)}" title="点击查看行级 Diff${isTerminal ? '（只读）' : '并批注打回'}"><span>${esc(f.name)}</span>${f.add ? `<span style="color:var(--ok)">${esc(f.add)}</span>` : ''}${f.del ? `<span style="color:var(--danger)">${esc(f.del)}</span>` : ''}</button>`).join('')}
-          </div>` : `<div class="sm-muted">${filesLoading ? '正在扫描本地 Git 仓库、提交记录与改动文件…' : '当前尚未检测到代码文件改动'}</div>`}
+          </div>` : (filesLoading ? `
+          <div class="sm-wb-skel-row">
+            <span class="sm-wb-skel" style="width:240px"></span>
+            <span class="sm-wb-skel" style="width:190px"></span>
+            <span class="sm-wb-skel" style="width:210px"></span>
+          </div>
+          <div class="sm-muted">正在扫描本地 Git 仓库、提交记录与改动文件…</div>` : `<div class="sm-muted">当前尚未检测到代码文件改动</div>`)}
         ${checklistHtml}
       </div>`;
 
@@ -1914,31 +2069,33 @@
     }
     openModal(modal);
 
-    // Decoupled auto-probe:
-    // 1) Local Git file/branch scan runs purely locally (zero Yunxiao dependency!).
-    // 2) Optional Yunxiao DevOps probe runs ONLY when Yunxiao is configured (also auto-heals stale errors).
+    // Smart first-open auto-load (subsequent opens render instantly from cache with 0 redundant calls!):
+    // 1) Local Git scan triggers ONLY if files are empty AND never scanned yet for this task.
+    // 2) Yunxiao DevOps probe triggers ONLY if Yunxiao is configured AND (no devOps yet & never scanned, OR previous probe errored).
     const m = buildReviewWorkbenchModel(t);
     if (!m) return;
     const hasDevopsErr = Boolean(m.showDevops && m.hasYunxiaoCfg && m.devOps?.error);
-    const probeKey = `${t.activeRunId || ''}:${t.st}:${hasDevopsErr ? 'err' : 'ok'}`;
-    if (S.workbenchAutoProbed[t.id] === probeKey) return;
-    const needsGitProbe = m.canGit && t.st === 'review' && m.files.length === 0 && m.hasWorkspace && !m.filesLoading;
-    const needsDevopsProbe = m.showDevops && m.hasYunxiaoCfg && !m.devopsLoading && (hasDevopsErr || (t.st === 'review' && !m.devOps));
-    if (needsGitProbe || needsDevopsProbe) {
-      S.workbenchAutoProbed[t.id] = probeKey;
-      if (needsGitProbe) setTimeout(() => autoProbeGitFiles(t.id), 30);
-      if (needsDevopsProbe) setTimeout(() => autoProbeWorkbench(t.id), 60);
-    }
+    const needsGitProbe = m.canGit && m.hasWorkspace && !m.filesLoading && m.files.length === 0 && !S.filesRefreshedAt[t.id];
+    const needsDevopsProbe = m.showDevops && m.hasYunxiaoCfg && !m.devopsLoading && (hasDevopsErr || (!m.devOps && !S.devopsRefreshedAt[t.id]));
+    if (needsGitProbe) setTimeout(() => probeWorkbenchGitFiles(t.id, { forceRefresh: false, silent: true }), 20);
+    if (needsDevopsProbe) setTimeout(() => probeWorkbenchDevOps(t.id, { forceRefresh: hasDevopsErr, silent: true }), 45);
+    syncWorkbenchLiveTicker();
   }
 
   function refreshReviewWorkbenchModal() {
     const modal = $('#reviewWorkbenchModal');
-    if (!modal || !modal.classList.contains('open') || !S.wbModalTaskId) return;
+    if (!modal || !modal.classList.contains('open') || !S.wbModalTaskId) {
+      stopWorkbenchLiveTicker();
+      return;
+    }
     const t = getTaskById(S.wbModalTaskId);
     if (!t || !renderReviewWorkbenchModalContent(t)) {
       closeModal(modal);
       S.wbModalTaskId = '';
+      stopWorkbenchLiveTicker();
+      return;
     }
+    syncWorkbenchLiveTicker();
   }
 
   function renderReviewWorkbench() {
@@ -3011,13 +3168,22 @@
     const cpFastBtn = target.closest('[data-sm-cp-fast]');
     if (cpFastBtn) {
       const tid = cpFastBtn.dataset.smCpFast;
-      const opt = cpFastBtn.dataset.smCpOpt;
+      const tCur = getTaskById(tid);
+      const opt = resolveCanonicalCheckpointOption(tCur?.activeCheckpoint?.options, cpFastBtn.dataset.smCpOpt);
       await runGuarded('sm:cpFast:' + tid, cpFastBtn, async () => {
         try {
           const snap = await callBackend('replyCheckpoint', { taskId: tid, options: [opt], answer: '' });
+          if (core?.ui) {
+            core.ui.cpModalTaskId = '';
+            delete core.ui.cpSelectedByTask?.[tid];
+            delete core.ui.cpStagedByTask?.[tid];
+            delete core.ui.drafts?.['cpmodal:' + tid];
+          }
+          if (core?.closeModalLayer) core.closeModalLayer($('#checkpointModal'));
+          else closeModal($('#checkpointModal'));
           if (snap) core.setSnapshot(snap);
-          closeModal($('#checkpointModal'));
-          toast(`已按推荐方案「${opt}」快速放行`);
+          const shortOpt = opt.length > 34 ? opt.slice(0, 34) + '…' : opt;
+          toast(`已按推荐方案「${shortOpt}」快速放行`);
         } catch (err) { toast('放行失败：' + errMsg(err), 'warn'); }
       }, '放行中…');
       return;
@@ -3033,46 +3199,19 @@
     if (target.closest('[data-sm-close-wb]')) {
       closeModal($('#reviewWorkbenchModal'));
       S.wbModalTaskId = '';
+      stopWorkbenchLiveTicker();
       return;
     }
 
     const filesRefreshBtn = target.closest('[data-sm-files-refresh]');
     if (filesRefreshBtn) {
-      const tid = filesRefreshBtn.dataset.smFilesRefresh;
-      S.filesLoading[tid] = true;
-      if (core?.ui?.selectedId === tid) core?.renderFocus();
-      refreshReviewWorkbenchModal();
-      try {
-        const res = await callBackend('refreshTaskGitChanges', { taskId: tid, forceRefresh: true });
-        if (res?.snapshot) core?.setSnapshot(res.snapshot);
-        toast('已重新扫描本地 Git 仓库与代码改动');
-      } catch (err) {
-        toast('刷新改动失败：' + errMsg(err), 'warn');
-      } finally {
-        delete S.filesLoading[tid];
-        if (core?.ui?.selectedId === tid) core?.renderFocus();
-        refreshReviewWorkbenchModal();
-      }
+      await probeWorkbenchGitFiles(filesRefreshBtn.dataset.smFilesRefresh, { forceRefresh: true, silent: false });
       return;
     }
 
     const devopsRefreshBtn = target.closest('[data-sm-devops-refresh]');
     if (devopsRefreshBtn) {
-      const tid = devopsRefreshBtn.dataset.smDevopsRefresh;
-      S.devopsLoading[tid] = true;
-      if (core?.ui?.selectedId === tid) core?.renderFocus();
-      refreshReviewWorkbenchModal();
-      try {
-        const res = await callBackend('getTaskDevOpsStatus', { taskId: tid, forceRefresh: true });
-        if (res?.snapshot) core?.setSnapshot(res.snapshot);
-        toast('已刷新云效 MR 与流水线状态');
-      } catch (err) {
-        toast('刷新流水线失败：' + errMsg(err), 'warn');
-      } finally {
-        delete S.devopsLoading[tid];
-        if (core?.ui?.selectedId === tid) core?.renderFocus();
-        refreshReviewWorkbenchModal();
-      }
+      await probeWorkbenchDevOps(devopsRefreshBtn.dataset.smDevopsRefresh, { forceRefresh: true, silent: false });
       return;
     }
 

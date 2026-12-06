@@ -799,14 +799,14 @@
   <!-- Centered Interactive Checkpoint Decision Modal (Two-Pane Decision Studio: Full AI Context + Actionable Options) -->
   <div class="modal-layer" id="checkpointModal">
     <div class="modal-box cp-modal-box">
-      <div class="modal-hd">
-        <div style="min-width:0;flex:1">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <div class="modal-hd cp-modal-hd">
+        <div class="cp-hd-main">
+          <div class="cp-hd-row">
             <span class="cp-urgent-badge" id="cpModalKindBadge"><i class="s-dot warn pulse"></i>需要你立即处理</span>
-            <h3 id="cpModalTitle" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%">智能体等待你的决定</h3>
-            <div id="cpModalSwitcher" style="display:flex;gap:4px"></div>
+            <h3 id="cpModalTitle" class="cp-hd-title">智能体等待你的决定</h3>
           </div>
-          <p id="cpModalSub" style="margin-top:4px"></p>
+          <p id="cpModalSub" class="cp-hd-sub"></p>
+          <div id="cpModalSwitcher" class="cp-switcher-bar" style="display:none"></div>
         </div>
         <button class="icon-btn" id="closeCpModal" title="稍后处理（保留左侧高亮）" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>

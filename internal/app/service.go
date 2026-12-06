@@ -2403,6 +2403,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID       string `json:"taskId"`
 			ForceRefresh bool   `json:"forceRefresh"`
+			Lean         bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2410,6 +2411,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		files, branch, err := s.sched.RefreshTaskGitChanges(ctx, p.TaskID, p.ForceRefresh)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			if tk, gErr := s.store.GetTask(ctx, strings.TrimSpace(p.TaskID)); gErr == nil && tk != nil {
+				return map[string]any{"files": files, "branch": branch, "task": tk, "stateVersion": s.sched.CurrentStateVersion()}, nil
+			}
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"files": files, "branch": branch, "snapshot": snap}, nil
@@ -2419,6 +2425,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID       string `json:"taskId"`
 			ForceRefresh bool   `json:"forceRefresh"`
 			FilesOnly    bool   `json:"filesOnly"`
+			Lean         bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2428,12 +2435,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if err != nil {
 				return nil, err
 			}
+			if p.Lean {
+				if tk, gErr := s.store.GetTask(ctx, strings.TrimSpace(p.TaskID)); gErr == nil && tk != nil {
+					return map[string]any{"files": files, "branch": branch, "task": tk, "stateVersion": s.sched.CurrentStateVersion()}, nil
+				}
+			}
 			snap, _ := s.sched.Snapshot(ctx)
 			return map[string]any{"files": files, "branch": branch, "snapshot": snap}, nil
 		}
 		st, err := s.sched.GetTaskDevOpsStatus(ctx, p.TaskID, p.ForceRefresh)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			if tk, gErr := s.store.GetTask(ctx, strings.TrimSpace(p.TaskID)); gErr == nil && tk != nil {
+				return map[string]any{"devOps": st, "task": tk, "stateVersion": s.sched.CurrentStateVersion()}, nil
+			}
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"devOps": st, "snapshot": snap}, nil

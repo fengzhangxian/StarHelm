@@ -2248,6 +2248,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (!ui.knownTaskIds.has(tid)) delete ui.ptyQuickBarByTask[tid];
       }
     }
+    if (ui.termStagedByTask) {
+      for (const tid of Object.keys(ui.termStagedByTask)) {
+        const tk = taskById.get(tid);
+        if (!tk || tk.st === 'done' || tk.st === 'cancelled' || tk.st === 'archived') {
+          delete ui.termStagedByTask[tid];
+        }
+      }
+    }
     const focusState = captureFocusState();
     saveDrafts();
     for (const k of Object.keys(ui.drafts)) {
@@ -2393,7 +2401,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ui.cpSelectedByTask[curCpTask.id] = ui.cpSelectedByTask[curCpTask.id].filter(x => validOpts.has(x));
           }
           if (questionChanged) ui.cpRiskArmed = false;
-          renderCheckpointModalBody(true);
+          renderCheckpointModalBody(!questionChanged);
           if (questionChanged) {
             window.StarHelmSmart?.loadCheckpointAdvice?.(curCpTask.id);
           }
@@ -6185,16 +6193,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         deduped.push(rawLine);
       }
 
-      // 5. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
-      let lastNonBlankIdx = deduped.length - 1;
-      while (lastNonBlankIdx >= 0 && !stripAnsiPlain(deduped[lastNonBlankIdx] || '').trim()) lastNonBlankIdx--;
-      const finalDeduped = [];
+      // 5. Collapse duplicated short-prompt + live-spinner redraw stacks (`> 可以，补上。\n[spinner]\n> 可以，补上。\n[spinner 2s]` -> keep latest only!)
+      const isShortOrAnyPrompt = tr => (tr.startsWith('> ') || tr.startsWith('❯ ')) && tr.length >= 3;
+      const dedupPrompts = [];
       for (let k = 0; k < deduped.length; k++) {
         const tr = stripAnsiPlain(deduped[k] || '').trim();
+        if (isShortOrAnyPrompt(tr)) {
+          let j = k + 1;
+          let onlyTransient = true;
+          let steps = 0;
+          while (j < deduped.length && steps < 10) {
+            const jt = stripAnsiPlain(deduped[j] || '').trim();
+            if (!jt) { j++; steps++; continue; }
+            if (jt === tr) break;
+            if (isBrailleSpinnerLine(jt)) {
+              j++; steps++;
+              if (j < deduped.length && !/(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(jt) && isWrappedSpinnerCont(stripAnsiPlain(deduped[j] || '').trim())) {
+                j++; steps++;
+              }
+              continue;
+            }
+            onlyTransient = false;
+            break;
+          }
+          if (onlyTransient && j < deduped.length && stripAnsiPlain(deduped[j] || '').trim() === tr) {
+            k = j - 1;
+            continue;
+          }
+        }
+        dedupPrompts.push(deduped[k]);
+      }
+
+      // 6. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
+      let lastNonBlankIdx = dedupPrompts.length - 1;
+      while (lastNonBlankIdx >= 0 && !stripAnsiPlain(dedupPrompts[lastNonBlankIdx] || '').trim()) lastNonBlankIdx--;
+      const finalDeduped = [];
+      for (let k = 0; k < dedupPrompts.length; k++) {
+        const tr = stripAnsiPlain(dedupPrompts[k] || '').trim();
         if (k < lastNonBlankIdx && isBrailleSpinnerLine(tr) && isEphemeralSpinnerBody(tr.slice(1).trim())) {
           continue;
         }
-        finalDeduped.push(deduped[k]);
+        finalDeduped.push(dedupPrompts[k]);
       }
       seg = finalDeduped;
       // Collapse excessive consecutive blank lines (>1) for crisp visual rhythm
@@ -6636,6 +6675,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
           ${canLive ? `
           <div class="term-dock is-pty-dock" id="termDock">
+            ${renderTermStagedTrayHTML(t.id)}
             <div class="term-prompt-box${showQuickBar ? '' : ' is-collapsed'}" id="termPromptBox">
               <span class="term-prompt-glyph">&gt;</span>
               <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="多行追问、附加文件或输入 / 查看斜杠命令（Enter 发送，Shift+Enter 换行）" autocomplete="off">${esc(termDraft)}</textarea>
@@ -6693,6 +6733,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="term-activity-bar" id="termActivityBar" style="${effectiveActHtml ? '' : 'display:none'}">${effectiveActHtml}</div>
           <div class="term-status-bar" id="termStatusBar" style="display:none"><i class="s-dot ${isRunning ? 'run pulse' : 'muted'}"></i><span class="term-st-txt">${esc(parts.footerText)}</span></div>
           ${canInteract ? `
+          ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box" id="termPromptBox">
             <span class="term-prompt-glyph">&gt;</span>
             <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="输入消息或 / 查看命令（Enter 发送，Shift+Enter 换行，↑↓←→ 导航，Esc 取消）" autocomplete="off">${esc(termDraft)}</textarea>
@@ -8784,7 +8825,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="review-dock-l">
               <i class="s-dot ok" style="flex-shrink:0"></i>
               <strong>执行完毕 · ${esc(tLbl('review'))}</strong>
-              <span class="review-dock-snip${hasSummary ? ' is-clickable' : ''}"${hasSummary ? ` data-open-outcome="${esc(t.id)}" title="点击放大阅读完整成果"` : ''} data-md-tip-task="${esc(t.id)}">${esc(cleanSnip)}</span>
+              <span class="review-dock-snip${hasSummary ? ' is-clickable' : ''}"${hasSummary ? ` data-open-outcome="${esc(t.id)}"` : ''} data-md-tip-task="${esc(t.id)}">${esc(cleanSnip)}</span>
             </div>
             <div class="review-dock-acts">
               ${window.StarHelmSmart?.renderReviewWorkbenchTrigger?.(t) || ''}
@@ -9369,6 +9410,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="term-dock is-matrix" data-m-dock="${esc(t.id)}">
           <div class="term-activity-bar" data-m-act="${esc(t.id)}" style="${actHtml ? '' : 'display:none'}">${actHtml}</div>
           ${canInteractTerm ? `
+          ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box" data-m-prompt-box="${esc(t.id)}">
             <span class="term-prompt-glyph">&gt;</span>
             <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="输入消息或 / 查看命令（Enter 发送，Shift+Enter 换行，↑↓ 导航）" autocomplete="off">${esc(draft)}</textarea>
@@ -15480,7 +15522,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const box = pane?.querySelector('.term-prompt-box');
       if (!inp || !tid) return;
       closeTermSlashMenu(inp);
-      const txt = inp.value;
+      const rawTxt = inp.value;
+      const stagedItems = consumeTermStagedItems(tid);
+      const txt = composeTermPayloadWithStaged(stagedItems, rawTxt);
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['mterm:' + tid];
@@ -15737,7 +15781,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = shell?.dataset?.termTask || ui.selectedId;
       if (!inp || !tid) return;
       closeTermSlashMenu(inp);
-      const txt = inp.value;
+      const rawTxt = inp.value;
+      const stagedItems = consumeTermStagedItems(tid);
+      const txt = composeTermPayloadWithStaged(stagedItems, rawTxt);
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['term:' + tid];
@@ -15768,9 +15814,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               if (res) setSnapshot(res.snapshot || res);
               setTimeout(() => window.StarHelmPTY?.reattachActive?.(), 150);
             } catch (err) {
-              if (inp.isConnected && !inp.value) {
-                inp.value = txt;
-                ui.drafts['term:' + tid] = txt;
+              if (stagedItems.length) {
+                if (!ui.termStagedByTask) ui.termStagedByTask = Object.create(null);
+                ui.termStagedByTask[tid] = [...stagedItems, ...(ui.termStagedByTask[tid] || [])];
+                syncTermStagedTrayDOM(tid);
+              }
+              if (inp.isConnected && !inp.value && rawTxt) {
+                inp.value = rawTxt;
+                ui.drafts['term:' + tid] = rawTxt;
                 autoGrowTextarea(inp);
               }
               toast('续接终端失败：' + (err?.message || err));
@@ -15793,6 +15844,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.focus();
       if (!getPendingTermEchoes(tid).length) {
         flushDeferredRenderIfIdle();
+      }
+      return;
+    }
+    const rmTermAttBtn = e.target.closest('[data-rm-term-att]');
+    if (rmTermAttBtn) {
+      e.stopPropagation();
+      const tid = rmTermAttBtn.dataset.rmTermAtt;
+      const idx = Number(rmTermAttBtn.dataset.rmTermIdx);
+      if (tid && ui.termStagedByTask?.[tid] && idx >= 0 && idx < ui.termStagedByTask[tid].length) {
+        ui.termStagedByTask[tid].splice(idx, 1);
+        if (!ui.termStagedByTask[tid].length) delete ui.termStagedByTask[tid];
+        hideTermImgHoverPop();
+        syncTermStagedTrayDOM(tid);
       }
       return;
     }
@@ -15839,6 +15903,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       return;
     }
+    const positionReviewDockMenu = (menuEl, anchorEl) => {
+      if (!menuEl || !anchorEl) return;
+      const r = anchorEl.getBoundingClientRect();
+      const mw = menuEl.offsetWidth || 168;
+      const mh = menuEl.offsetHeight || 110;
+      const left = Math.max(8, Math.min(r.right - mw, window.innerWidth - mw - 8));
+      const openUp = (r.top - mh - 6 >= 8) || (window.innerHeight - r.bottom < mh + 12);
+      const top = openUp ? Math.max(8, r.top - mh - 6) : Math.min(window.innerHeight - mh - 8, r.bottom + 6);
+      menuEl.style.left = Math.round(left) + 'px';
+      menuEl.style.top = Math.round(top) + 'px';
+      menuEl.style.right = 'auto';
+      menuEl.style.bottom = 'auto';
+      menuEl.style.transformOrigin = openUp ? 'bottom right' : 'top right';
+    };
     const rvRelToggle = e.target.closest('[data-rv-rel-toggle]');
     if (rvRelToggle) {
       e.stopPropagation();
@@ -15852,6 +15930,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (wrap && !wasOpen) {
         wrap.classList.add('is-open');
         rvRelToggle.setAttribute('aria-expanded', 'true');
+        positionReviewDockMenu(wrap.querySelector('.rv-rel-menu'), rvRelToggle);
       }
       return;
     }
@@ -15896,7 +15975,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         w.classList.remove('is-open');
         w.querySelector('.rv-rel-trigger')?.setAttribute('aria-expanded', 'false');
       });
-      if (menu && !wasOpen) menu.classList.add('open');
+      if (menu && !wasOpen) {
+        menu.classList.add('open');
+        positionReviewDockMenu(menu, rvMoreBtn);
+      }
       return;
     }
     if (e.target.closest('.rv-more-menu .rv-more-item')) {
@@ -16156,8 +16238,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (res?.snapshot) {
             setSnapshot(res.snapshot);
             if (inTermPrompt && res.attachment?.storedPath) {
-              insertPathsIntoTermInput($('#termCmdInput'), [res.attachment.storedPath]);
-              toast(`已将文件路径填入终端输入框：${res.attachment.name}（Enter 发送）`);
+              stageItemsIntoTermTray(tid, [{
+                path: res.attachment.storedPath,
+                name: res.attachment.name || '',
+                mimeType: res.attachment.mimeType || '',
+              }], $('#termCmdInput'));
+              toast(`已附加到终端输入区：${shortTermAttName(res.attachment.storedPath, res.attachment.name)}（Enter 发送）`);
             } else if (res.attachment) {
               toast(`已附加只读文件：${res.attachment.name}`);
             }
@@ -18321,8 +18407,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const swHost = $('#cpModalSwitcher');
     if (!swHost) return;
     if (waiting.length > 1) {
-      swHost.innerHTML = waiting.map((w, i) => `<button class="sb-mini-act ${w.id === ui.cpModalTaskId ? 'active' : ''}" data-cp-switch="${esc(w.id)}" style="${w.id === ui.cpModalTaskId ? 'border-color:var(--warn);color:var(--warn);font-weight:600' : ''}">${i + 1}/${waiting.length}</button>`).join('');
+      swHost.style.display = 'flex';
+      swHost.innerHTML = `<span class="cp-sw-kicker">待拍板任务 (${waiting.length})</span>` +
+        waiting.map((w, i) => {
+          const active = w.id === ui.cpModalTaskId;
+          const cleanTitle = String(w.title || '未命名任务').replace(/^批处理[：:]\s*/, '').trim();
+          const shortTitle = cleanTitle.length > 16 ? cleanTitle.slice(0, 16) + '…' : cleanTitle;
+          return `<button type="button" class="cp-sw-tab${active ? ' active' : ''}" data-cp-switch="${esc(w.id)}" title="切换待拍板任务：${esc(w.title || '')}"><span class="cp-sw-idx">${i + 1}</span><span class="cp-sw-lbl">${esc(shortTitle)}</span></button>`;
+        }).join('');
     } else {
+      swHost.style.display = 'none';
       swHost.innerHTML = '';
     }
   }
@@ -18346,11 +18440,98 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     refreshCheckpointSwitcher();
     $('#cpModalTitle').innerHTML = renderMdInline(t.activeCheckpoint.title || '智能体需要你拍板', t.id, { plain: true });
-    $('#cpModalSub').textContent = `当前任务：${t.title} · 工位：${t.bayName || t.bay || '-'}`;
+    const subTxt = `当前任务：${t.title} · 工位：${t.bayName || t.bay || '-'}`;
+    $('#cpModalSub').textContent = subTxt;
+    $('#cpModalSub').title = subTxt;
     renderCheckpointModalBody(false);
     window.StarHelmSmart?.loadCheckpointAdvice?.(t.id);
     openModalLayer($('#checkpointModal'));
     setTimeout(() => ($('#cpModalAnswer') || $('#btnCpSubmit'))?.focus(), 40);
+  }
+
+  // Separate noisy internal CLI execution traces (Thought for ..., Explored N files, Called N MCP tools, (ctrl+o to expand), Braille spinners)
+  // from readable AI analysis so the left pane stays crisp & immediately legible, while tucking traces into a collapsible details block.
+  function cleanCheckpointContextMd(raw) {
+    const src = String(raw || '').trim();
+    if (!src) return { mainMd: '', traceLines: [] };
+    const lines = src.split(/\r?\n/);
+    const main = [];
+    const traces = [];
+    let skippingTraceWrap = false;
+    const isTraceHead = tr => (
+      /^[●○▸▾✓✔]\s+(?:Thought\s+for\b|Explored\s+\d+|Called\s+\d+|Calling\s+\d+|Ran(?:\s+\d+\s+commands?|\s*\()|Running\s*\(|Read\s+\d+|Edited\s+\d+|Spawned\s+\d+|Used\s+\d+|Agent\()/i.test(tr) ||
+      /^[\u2800-\u28FF]\s+\S/.test(tr) ||
+      /\(ctrl\+o to expand\)\s*$/i.test(tr)
+    );
+    const isStructuralStart = tr => (
+      /^(?:#{1,6}\s|\d+[.、)]\s|[-*•◦]\s|[>❯]\s|```|~~~|\|)/.test(tr) ||
+      /^[●○▸▾✓✔]/.test(tr) ||
+      /^已(?:完成|收到|确认|定位|排查)/.test(tr) ||
+      /^正在等待/.test(tr)
+    );
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      const tr = ln.trim();
+      if (!tr) {
+        skippingTraceWrap = false;
+        if (main.length && main[main.length - 1] !== '') main.push('');
+        continue;
+      }
+      if (isTraceHead(tr)) {
+        traces.push(tr.replace(/\s*\(ctrl\+o to expand\)\s*$/i, '').trim());
+        // If this trace line opened an unclosed paren (wrapped multi-line Thought/Called trace), absorb wrapped continuation lines too
+        const opens = (tr.match(/\(/g) || []).length;
+        const closes = (tr.match(/\)/g) || []).length;
+        skippingTraceWrap = opens > closes;
+        continue;
+      }
+      if (skippingTraceWrap) {
+        if (isStructuralStart(tr)) {
+          skippingTraceWrap = false;
+        } else {
+          traces[traces.length - 1] += ' ' + tr.replace(/\s*\(ctrl\+o to expand\)\s*$/i, '').trim();
+          const opens = (tr.match(/\(/g) || []).length;
+          const closes = (tr.match(/\)/g) || []).length;
+          if (closes > opens) skippingTraceWrap = false;
+          continue;
+        }
+      }
+      // Normalize Orca TUI hollow sub-bullets (`  ◦ foo`) into clean Markdown nested bullets (`  - foo`)
+      const normLn = ln.replace(/^(\s*)◦\s+/, (_, ind) => (ind.length >= 2 ? ind : '  ') + '- ');
+      main.push(normLn);
+    }
+    const mainMd = main.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    return { mainMd: mainMd || src, traceLines: mainMd ? traces : [] };
+  }
+
+  function focusMatchingCheckpointSection(ctxScrollEl, promptText) {
+    if (!ctxScrollEl || !promptText) return;
+    const replyEl = ctxScrollEl.querySelector('.cp-ai-reply');
+    if (!replyEl) return;
+    replyEl.querySelectorAll('.is-cp-focus-hit').forEach(el => el.classList.remove('is-cp-focus-hit'));
+    const tickets = String(promptText).match(/\b[A-Za-z]{2,12}-\d{1,8}\b/g) || [];
+    const candidates = [...tickets];
+    for (const part of String(promptText).split(/[()（）:：?？\n]/)) {
+      const p = part.trim();
+      if (p.length >= 4 && !/^question\s+\d/i.test(p)) candidates.push(p);
+    }
+    if (!candidates.length) return;
+    const blocks = [...replyEl.querySelectorAll('li, h1, h2, h3, h4, p')];
+    for (const needle of candidates) {
+      const low = needle.toLowerCase();
+      // Prefer a top-level heading or numbered item matching the ticket ID over an early passing mention
+      const hits = blocks.filter(el => (el.textContent || '').toLowerCase().includes(low));
+      if (!hits.length) continue;
+      const target = hits.find(el => el.tagName === 'LI' && el.parentElement?.tagName === 'OL')
+        || hits.find(el => /^H[1-4]$/.test(el.tagName))
+        || hits[hits.length - 1];
+      if (target) {
+        target.classList.add('is-cp-focus-hit');
+        const top = Math.max(0, target.offsetTop - ctxScrollEl.offsetTop - 14);
+        ctxScrollEl.scrollTop = top;
+        return;
+      }
+    }
   }
 
   function extractCpFallbackReplyFromScreen(liveScreen, promptText) {
@@ -18447,24 +18628,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.repo ? '仓库：' + t.repo : ''
     ].filter(Boolean).join(' · ');
 
-    const hasLeftContent = Boolean(aiContextMd || t.description || recentWorkSteps.length || files.length);
+    const cleanedCtx = cleanCheckpointContextMd(aiContextMd);
+    const displayCtxMd = cleanedCtx.mainMd;
+    const foldedTraces = cleanedCtx.traceLines;
+    const hasLeftContent = Boolean(displayCtxMd || t.description || recentWorkSteps.length || files.length);
 
     $('#cpModalBody').innerHTML = `
       <div class="cp-split-body${hasLeftContent ? '' : ' is-single-col'}">
         ${hasLeftContent ? `
         <section class="cp-pane-ctx">
           <div class="cp-pane-hd">
-            <span class="cp-pane-hd-title">${aiContextMd ? 'AI 回复与上下文分析' : '任务背景与执行上下文'}</span>
+            <span class="cp-pane-hd-title">${displayCtxMd ? 'AI 回复与上下文分析' : '任务背景与执行上下文'}</span>
             <span class="cp-pane-hd-meta">${esc(metaLine)}</span>
           </div>
           <div class="cp-pane-scroll">
-            ${aiContextMd ? `
-              <div class="cp-ai-reply md-prose">${renderMarkdown(aiContextMd, t.id)}</div>
+            ${displayCtxMd ? `
+              <div class="cp-ai-reply md-prose">${renderMarkdown(displayCtxMd, t.id)}</div>
             ` : `
               <div class="cp-ai-empty">当前智能体直接发起了提问，暂无前置长回复；可参考下方任务需求或切回实时终端查看。</div>
             `}
+            ${foldedTraces.length ? `
+              <details class="cp-ctx-det">
+                <summary>已折叠思考与工具调用记录（${foldedTraces.length} 条）</summary>
+                <div class="cp-ctx-steps">${foldedTraces.map(line => `<div>${esc(line)}</div>`).join('')}</div>
+              </details>
+            ` : ''}
             ${t.description ? `
-              <details class="cp-ctx-det"${aiContextMd ? '' : ' open'}>
+              <details class="cp-ctx-det"${displayCtxMd ? '' : ' open'}>
                 <summary>原任务需求描述</summary>
                 <div class="cp-ctx-sub-md md-prose">${renderMarkdown(t.description, t.id)}</div>
               </details>
@@ -18540,7 +18730,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const ctxPane = $('#cpModalBody .cp-pane-scroll');
     const actPane = $('#cpModalBody .cp-pane-act');
-    if (ctxPane && prevCtxScroll) ctxPane.scrollTop = prevCtxScroll;
+    if (ctxPane) {
+      if (preserveCurrentDom && prevCtxScroll) {
+        ctxPane.scrollTop = prevCtxScroll;
+      } else {
+        focusMatchingCheckpointSection(ctxPane, cp.prompt || cp.title || '');
+      }
+    }
     if (actPane && prevActScroll) actPane.scrollTop = prevActScroll;
     const ansEl = $('#cpModalAnswer');
     if (ansEl) {
@@ -18669,6 +18865,167 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
   }
 
+  function isTermImageFile(pathStr, mimeType) {
+    if (String(mimeType || '').toLowerCase().startsWith('image/')) return true;
+    return /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i.test(String(pathStr || '').trim());
+  }
+
+  function shortTermAttName(pathStr, rawName) {
+    const base = String(rawName || '').trim() || String(pathStr || '').replace(/\\/g, '/').split('/').pop() || '未命名文件';
+    return base.replace(/^att_[0-9a-f]{6,12}_/i, '') || base;
+  }
+
+  function renderTermStagedTrayHTML(taskId) {
+    const list = (taskId && ui.termStagedByTask?.[taskId]) ? ui.termStagedByTask[taskId] : [];
+    const inner = list.map((it, idx) => {
+      const safePath = esc(it.path || '');
+      const safeName = esc(shortTermAttName(it.path, it.name));
+      if (it.isImage) {
+        const preview = safeImgSrc(it.previewUrl || '');
+        const imgTag = preview
+          ? `<img src="${esc(preview)}" alt="${safeName}" draggable="false" />`
+          : `<img data-inline-local-img="${safePath}" data-file-task="${esc(taskId)}" alt="${safeName}" draggable="false" />`;
+        const openAttr = preview
+          ? `data-lb-src="${esc(preview)}" data-lb-title="${safeName}"`
+          : `data-open-local-image="${safePath}"`;
+        return `<div class="term-att-img" data-term-img-hover="1" data-term-img-name="${safeName}" data-term-img-path="${safePath}">
+          <button type="button" class="term-att-img-btn" ${openAttr} aria-label="预览图片 ${safeName}">${imgTag}</button>
+          <button type="button" class="term-att-img-rm" data-rm-term-att="${esc(taskId)}" data-rm-term-idx="${idx}" title="移除图片" aria-label="移除">×</button>
+        </div>`;
+      }
+      const extMatch = shortTermAttName(it.path, it.name).match(/\.([A-Za-z0-9]{1,6})$/);
+      const extBadge = extMatch ? `<span class="term-att-file-ext">${esc(extMatch[1])}</span>` : '';
+      return `<div class="term-att-file" title="点击打开文件：${safePath}">
+        <button type="button" class="term-att-file-btn" data-open-local-file="${safePath}">${ICONS.clip}<span class="term-att-file-name">${safeName}</span>${extBadge}</button>
+        <button type="button" class="term-att-file-rm" data-rm-term-att="${esc(taskId)}" data-rm-term-idx="${idx}" title="移除文件" aria-label="移除">×</button>
+      </div>`;
+    }).join('');
+    return `<div class="term-att-tray" data-term-att-tray="${esc(taskId)}">${inner}</div>`;
+  }
+
+  function syncTermStagedTrayDOM(taskId) {
+    if (!taskId) return;
+    document.querySelectorAll(`.term-att-tray[data-term-att-tray="${CSS.escape(taskId)}"]`).forEach(el => {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = renderTermStagedTrayHTML(taskId);
+      const next = wrap.firstElementChild;
+      if (next) {
+        el.innerHTML = next.innerHTML;
+        hydrateInlineImages(el);
+      }
+    });
+  }
+
+  function stageItemsIntoTermTray(taskId, items, focusInp) {
+    if (!taskId || !items?.length) return;
+    if (!ui.termStagedByTask) ui.termStagedByTask = Object.create(null);
+    if (!Array.isArray(ui.termStagedByTask[taskId])) ui.termStagedByTask[taskId] = [];
+    for (const raw of items) {
+      const p = String(raw?.path || '').trim();
+      if (!p) continue;
+      if (ui.termStagedByTask[taskId].some(x => x.path === p)) continue;
+      ui.termStagedByTask[taskId].push({
+        path: p,
+        name: shortTermAttName(p, raw.name),
+        isImage: isTermImageFile(p, raw.mimeType),
+        previewUrl: raw.previewUrl || '',
+      });
+    }
+    syncTermStagedTrayDOM(taskId);
+    if (focusInp && focusInp.isConnected) focusInp.focus();
+  }
+
+  function consumeTermStagedItems(taskId) {
+    const list = (taskId && Array.isArray(ui.termStagedByTask?.[taskId])) ? [...ui.termStagedByTask[taskId]] : [];
+    if (list.length) {
+      delete ui.termStagedByTask[taskId];
+      hideTermImgHoverPop();
+      syncTermStagedTrayDOM(taskId);
+    }
+    return list;
+  }
+
+  function composeTermPayloadWithStaged(stagedItems, rawText) {
+    const txt = String(rawText || '');
+    if (!stagedItems || !stagedItems.length) return txt;
+    const formatted = stagedItems
+      .map(it => String(it?.path || '').trim())
+      .filter(Boolean)
+      .map(p => /\s/.test(p) ? `"${p}"` : p)
+      .join(' ');
+    if (!formatted) return txt;
+    return txt.trim() ? `${formatted}\n${txt}` : formatted;
+  }
+
+  // Floating hover preview card for terminal thumbnail tiles
+  const termImgHoverState = { el: null, anchor: null, showTimer: 0, hideTimer: 0 };
+  function ensureTermImgHoverPop() {
+    if (termImgHoverState.el && termImgHoverState.el.isConnected) return termImgHoverState.el;
+    const pop = document.createElement('div');
+    pop.id = 'termImgHoverPop';
+    pop.className = 'term-img-hover-pop';
+    pop.innerHTML = `<img alt="" /><div class="term-img-hover-cap"></div>`;
+    document.body.appendChild(pop);
+    termImgHoverState.el = pop;
+    return pop;
+  }
+  function hideTermImgHoverPop() {
+    if (termImgHoverState.showTimer) { clearTimeout(termImgHoverState.showTimer); termImgHoverState.showTimer = 0; }
+    if (termImgHoverState.hideTimer) { clearTimeout(termImgHoverState.hideTimer); termImgHoverState.hideTimer = 0; }
+    termImgHoverState.anchor = null;
+    if (termImgHoverState.el) {
+      termImgHoverState.el.classList.remove('is-shown');
+      termImgHoverState.el.classList.remove('open');
+    }
+  }
+  function showTermImgHoverPop(anchor) {
+    if (!anchor || !anchor.isConnected) return;
+    const thumbImg = anchor.querySelector('img');
+    const src = thumbImg?.currentSrc || thumbImg?.getAttribute('src') || '';
+    if (!src) return;
+    const pop = ensureTermImgHoverPop();
+    const imgEl = pop.querySelector('img');
+    const capEl = pop.querySelector('.term-img-hover-cap');
+    const name = anchor.dataset.termImgName || '图片预览';
+    if (imgEl) imgEl.src = src;
+    if (capEl) capEl.textContent = `${name} · 点击放大预览`;
+    termImgHoverState.anchor = anchor;
+    const positionPop = () => {
+      if (termImgHoverState.anchor !== anchor || !pop.classList.contains('open')) return;
+      const r = anchor.getBoundingClientRect();
+      const pw = pop.offsetWidth || 260;
+      const ph = pop.offsetHeight || 180;
+      const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
+      const top = (r.top - ph - 10 >= 12) ? (r.top - ph - 10) : Math.min(window.innerHeight - ph - 12, r.bottom + 10);
+      pop.style.left = Math.round(left) + 'px';
+      pop.style.top = Math.round(top) + 'px';
+    };
+    pop.classList.add('open');
+    positionPop();
+    if (imgEl && !imgEl.complete) imgEl.onload = positionPop;
+    requestAnimationFrame(() => {
+      if (termImgHoverState.anchor === anchor && pop.classList.contains('open')) {
+        positionPop();
+        pop.classList.add('is-shown');
+      }
+    });
+  }
+  document.addEventListener('mouseover', e => {
+    const tile = e.target?.closest?.('[data-term-img-hover]');
+    if (!tile || e.target?.closest?.('.term-att-img-rm')) return;
+    if (termImgHoverState.hideTimer) { clearTimeout(termImgHoverState.hideTimer); termImgHoverState.hideTimer = 0; }
+    if (termImgHoverState.anchor === tile && termImgHoverState.el?.classList.contains('open')) return;
+    if (termImgHoverState.showTimer) clearTimeout(termImgHoverState.showTimer);
+    termImgHoverState.showTimer = setTimeout(() => showTermImgHoverPop(tile), 120);
+  });
+  document.addEventListener('mouseout', e => {
+    const tile = e.target?.closest?.('[data-term-img-hover]');
+    if (!tile) return;
+    if (tile.contains(e.relatedTarget) && !e.relatedTarget?.closest?.('.term-att-img-rm')) return;
+    if (termImgHoverState.showTimer) { clearTimeout(termImgHoverState.showTimer); termImgHoverState.showTimer = 0; }
+    termImgHoverState.hideTimer = setTimeout(hideTermImgHoverPop, 80);
+  });
+
   function insertPathsIntoTermInput(inp, paths) {
     if (!inp || !paths || !paths.length) return;
     const formatted = paths.map(p => /\s/.test(p) ? `"${p}"` : p).join(' ');
@@ -18683,7 +19040,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   async function attachFilesToTerminalPrompt(fileList, taskId, termInp) {
     if (!taskId || !fileList?.length) return;
     toast(`正在保存 ${fileList.length} 个文件/图片到隔离目录...`);
-    const savedPaths = [];
+    const savedItems = [];
     for (const f of fileList) {
       try {
         const staged = await readFileAsStaged(f);
@@ -18694,12 +19051,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           dataBase64: staged.dataBase64,
           deliverNow: false,
         });
-        if (res?.attachment?.storedPath) savedPaths.push(res.attachment.storedPath);
+        if (res?.attachment?.storedPath) {
+          savedItems.push({
+            path: res.attachment.storedPath,
+            name: staged.name || res.attachment.name || '',
+            mimeType: staged.mimeType || res.attachment.mimeType || '',
+            previewUrl: staged.previewUrl || '',
+          });
+        }
       } catch (err) {
         toast('附加失败：' + (err?.message || err));
       }
     }
-    if (savedPaths.length) {
+    if (savedItems.length) {
       const targetInp = (termInp && termInp.isConnected)
         ? termInp
         : (document.querySelector(`.m-pane[data-zoom="${CSS.escape(taskId)}"] .term-cmd-input`)
@@ -18710,10 +19074,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           $('#termPromptBox')?.classList.remove('is-collapsed');
           $('#btnTogglePtyQuickBar')?.classList.add('is-active');
         }
-        insertPathsIntoTermInput(targetInp, savedPaths);
-        toast(`已插入 ${savedPaths.length} 个文件/图片路径到终端输入框（Enter 发送）`);
+        stageItemsIntoTermTray(taskId, savedItems, targetInp);
+        toast(`已添加 ${savedItems.length} 个附件到终端输入区（Enter 发送路径给智能体）`);
       } else {
-        toast(`已附加 ${savedPaths.length} 个文件/图片到只读隔离目录`);
+        toast(`已附加 ${savedItems.length} 个文件/图片到只读隔离目录`);
       }
     }
   }
@@ -22504,8 +22868,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               $('#termPromptBox')?.classList.remove('is-collapsed');
               $('#btnTogglePtyQuickBar')?.classList.add('is-active');
             }
-            insertPathsIntoTermInput(activeTermInp, insertPaths);
-            toast(`已拖入 ${insertPaths.length} 个文件/图片到终端输入框（Enter 发送）`);
+            const attList = (r?.attachments || []).length
+              ? r.attachments.map(a => ({ path: a.storedPath, name: a.name, mimeType: a.mimeType }))
+              : insertPaths.map(p => ({ path: p }));
+            stageItemsIntoTermTray(targetId, attList, activeTermInp);
+            toast(`已拖入 ${attList.length} 个附件到终端输入区（Enter 发送路径给智能体）`);
           } else if (activeChatInp && !getTopOpenModal()) {
             insertPathsIntoTermInput(activeChatInp, insertPaths);
             toast(`已拖入 ${insertPaths.length} 个文件/图片到对话输入框（Enter 发送）`);
@@ -23898,7 +24265,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }, true);
 
   // Custom Interactive Markdown Hover Popover (replaces native browser title tooltips on Markdown summaries)
-  const mdTipState = { el: null, raw: '', anchor: null, showTimer: 0, hideTimer: 0 };
+  const mdTipState = { el: null, raw: '', taskId: '', anchor: null, showTimer: 0, hideTimer: 0 };
   function ensureMdHoverTip() {
     if (mdTipState.el && mdTipState.el.isConnected) return mdTipState.el;
     const tip = document.createElement('div');
@@ -23907,20 +24274,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     tip.setAttribute('role', 'tooltip');
     tip.innerHTML = `
       <div class="md-hover-tip-hd">
-        <span>执行结论预览</span>
-        <button type="button" class="t3-copy-btn" style="opacity:1" data-copy-md-tip="1">复制全文</button>
+        <span class="md-hover-tip-title">${ICONS.spark}<span>执行结论预览</span></span>
+        <div class="md-hover-tip-acts">
+          <button type="button" class="md-hover-tip-btn" data-expand-md-tip="1" style="display:none">放大阅读</button>
+          <button type="button" class="md-hover-tip-btn" data-copy-md-tip="1">复制全文</button>
+        </div>
       </div>
-      <div class="md-hover-tip-body"></div>`;
+      <div class="md-hover-tip-body"></div>
+      <div class="md-hover-tip-ft"><span>内容较多，可滚轮浏览或点击右上角放大阅读</span></div>`;
     tip.addEventListener('mouseenter', () => {
       if (mdTipState.hideTimer) { clearTimeout(mdTipState.hideTimer); mdTipState.hideTimer = 0; }
     });
     tip.addEventListener('mouseleave', () => scheduleHideMdTip(160));
     tip.addEventListener('click', ev => {
+      const exp = ev.target.closest('[data-expand-md-tip]');
+      if (exp && mdTipState.taskId) {
+        ev.stopPropagation();
+        const tid = mdTipState.taskId;
+        hideMdHoverTip();
+        openOutcomeReaderModal(tid);
+        return;
+      }
       const cp = ev.target.closest('[data-copy-md-tip]');
       if (cp && mdTipState.raw) {
         ev.stopPropagation();
         copyTextSafe(mdTipState.raw)
-          .then(() => { cp.textContent = '已复制'; setTimeout(() => { if (cp.isConnected) cp.textContent = '复制全文'; }, 1200); })
+          .then(() => { cp.textContent = '已复制 ✓'; setTimeout(() => { if (cp.isConnected) cp.textContent = '复制全文'; }, 1200); })
           .catch(() => toast('复制失败'));
       }
     });
@@ -23935,6 +24314,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (mdTipState.el) {
       mdTipState.el.classList.remove('is-shown');
       mdTipState.el.classList.remove('open');
+      mdTipState.el.classList.remove('is-scrollable');
     }
   }
   function scheduleHideMdTip(delayMs) {
@@ -23947,30 +24327,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!md || !anchor || !anchor.isConnected || document.querySelector('.modal-layer.open, .dock-overlay.open')) return;
     const tip = ensureMdHoverTip();
     mdTipState.raw = md;
+    mdTipState.taskId = taskId || '';
     mdTipState.anchor = anchor;
+    const expBtn = tip.querySelector('[data-expand-md-tip]');
+    if (expBtn) expBtn.style.display = taskId ? 'inline-flex' : 'none';
     const body = tip.querySelector('.md-hover-tip-body');
     if (body) {
       body.innerHTML = renderMarkdown(md, taskId || '');
+      body.scrollTop = 0;
       hydrateInlineImages(body);
     }
     const rect = anchor.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const spaceAbove = Math.max(0, rect.top - 14);
-    const spaceBelow = Math.max(0, vh - rect.bottom - 14);
+    const spaceAbove = Math.max(0, rect.top - 16);
+    const spaceBelow = Math.max(0, vh - rect.bottom - 16);
     const placeAbove = spaceAbove >= 220 || spaceAbove >= spaceBelow;
-    const availH = Math.max(120, Math.min(440, Math.floor((placeAbove ? spaceAbove : spaceBelow) - 8)));
+    const availH = Math.max(140, Math.min(460, Math.floor((placeAbove ? spaceAbove : spaceBelow) - 10)));
     tip.style.maxHeight = `${availH}px`;
+    tip.classList.remove('is-scrollable');
     tip.classList.add('open');
     tip.style.visibility = 'hidden';
-    tip.style.left = '14px';
-    tip.style.top = '14px';
-    const tw = tip.offsetWidth || 620;
-    const th = tip.offsetHeight || Math.min(280, availH);
-    const left = Math.max(14, Math.min(rect.left, vw - tw - 14));
+    tip.style.left = '16px';
+    tip.style.top = '16px';
+    if (body && body.scrollHeight > body.clientHeight + 4) {
+      tip.classList.add('is-scrollable');
+    }
+    const tw = tip.offsetWidth || 680;
+    const th = tip.offsetHeight || Math.min(300, availH);
+    const left = Math.max(16, Math.min(rect.left, vw - tw - 16));
     const top = placeAbove
-      ? Math.max(12, rect.top - th - 8)
-      : Math.min(vh - th - 12, rect.bottom + 8);
+      ? Math.max(12, rect.top - th - 10)
+      : Math.min(vh - th - 12, rect.bottom + 10);
     tip.style.left = `${Math.round(left)}px`;
     tip.style.top = `${Math.round(top)}px`;
     tip.style.visibility = '';
@@ -23992,7 +24380,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         rawMd = task?.summary || '';
       }
       showMdHoverTip(trg, rawMd, tipTid);
-    }, 180);
+    }, 240);
   });
   document.addEventListener('mouseout', e => {
     const trg = e.target?.closest?.('[data-md-tip-task], [data-md-tip-raw]');
@@ -25787,7 +26175,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
-    callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, refreshSnapshot, toast,
+    callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast,
     activatePanel, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
