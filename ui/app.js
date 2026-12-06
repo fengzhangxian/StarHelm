@@ -6177,6 +6177,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const termDraft = ui.drafts['term:' + t.id] || '';
     const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
     const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
+    const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
     const effectiveActHtml = actHtml || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
     const pillsHtml = renderTermPillsHTML(parts.pillRows);
