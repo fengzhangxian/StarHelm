@@ -4686,8 +4686,8 @@
               <div class="s-field">
                 <label for="smRelManStage">发布阶段</label>
                 <select id="smRelManStage" class="native-sel">
-                  <option value="pending_prod">待发生产</option>
-                  <option value="released_prod">已发生产</option>
+                  <option value="pending_prod" data-tone="accent">待发生产</option>
+                  <option value="released_prod" data-tone="ok">已发生产</option>
                 </select>
               </div>
               <div class="s-field">

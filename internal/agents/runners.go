@@ -7889,6 +7889,56 @@ func stripOrcaInputBoxFooter(lines []string, cut int, sawBottomRule bool) int {
 	return topRuleIdx
 }
 
+func isOrcaHintOrModeLine(tr string) bool {
+	tr = strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tr, ""))
+	if tr == "" {
+		return false
+	}
+	compactLow := strings.Join(strings.Fields(strings.ToLower(tr)), " ")
+	if len([]rune(compactLow)) > 140 {
+		return false
+	}
+	for _, kw := range []string{"? for shortcuts", "esc to cancel", "esc to interrupt", "shift+tab", "bypass permissions", "ctrl+c to"} {
+		if strings.Contains(compactLow, kw) && !strings.ContainsAny(tr, "。，！？") {
+			return true
+		}
+	}
+	for _, pfx := range []string{"auto ·", "plan ·", "default ·", "request-review ·", "ask ·", "accept edits ·"} {
+		if strings.HasPrefix(compactLow, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOrcaWrappedHintContinuation(tr string) bool {
+	tr = strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tr, ""))
+	r := []rune(tr)
+	if len(r) == 0 || len(r) > 80 {
+		return false
+	}
+	if strings.ContainsAny(tr, "。！？") || isOrcaFullWidthRuleLine(tr) {
+		return false
+	}
+	switch r[0] {
+	case '>', '❯', '●', '○', '✓', '✔', '▸', '▾', '#', '`', '|', '│', '┌', '╭', '└', '╰':
+		return false
+	}
+	if strings.Contains(tr, "·") {
+		return true
+	}
+	if len(r) > 32 {
+		return false
+	}
+	for _, ch := range r {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == ' ' || ch == '(' || ch == ')' || ch == '_' || ch == '.' || ch == '/' || ch == '+' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []string) {
 	plainOf := func(s string) string {
 		return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
@@ -7913,6 +7963,27 @@ func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []st
 		if isOrcaFooterOrChrome(tr) {
 			cut--
 			continue
+		}
+		if isOrcaWrappedHintContinuation(tr) {
+			hIdx := -1
+			for back := 1; back <= 2 && cut-1-back >= 0; back++ {
+				candIdx := cut - 1 - back
+				candTr := plainOf(lines[candIdx])
+				if candTr == "" || isOrcaFullWidthRuleLine(candTr) {
+					break
+				}
+				if isOrcaHintOrModeLine(candTr) {
+					hIdx = candIdx
+					break
+				}
+				if !isOrcaWrappedHintContinuation(candTr) {
+					break
+				}
+			}
+			if hIdx >= 0 {
+				cut = hIdx
+				continue
+			}
 		}
 		if sawBottomRule {
 			boxCut := stripOrcaInputBoxFooter(lines, cut, true)

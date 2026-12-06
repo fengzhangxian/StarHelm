@@ -644,9 +644,9 @@
           </label>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <select id="ctReleaseStage" class="native-sel" style="flex:1;min-width:200px">
-              <option value="pending_prod">🚀 测试通过 · 记入待发生产清单</option>
-              <option value="released_prod">✅ 已直发生产 · 记入发布历史</option>
-              <option value="none">仅完结，不记入发版中心</option>
+              <option value="pending_prod" data-tone="accent" data-sub="记入待发清单">待发生产</option>
+              <option value="released_prod" data-tone="ok" data-sub="记入发布历史">已发生产</option>
+              <option value="none" data-tone="muted" data-sub="不入发版中心">不记发版</option>
             </select>
             <input id="ctReleaseBatch" type="text" class="native-input" style="width:150px;height:34px;font-size:12px" placeholder="批次/版本（可选）" />
           </div>

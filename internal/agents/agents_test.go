@@ -1911,3 +1911,50 @@ func TestMergeOrcaScreenHistoryDeduplicatesSubagentFooterPanel(t *testing.T) {
 		t.Fatalf("CleanOrcaStartupPreamble lost main body or latest subagent footer:\n%s", healed)
 	}
 }
+
+func TestSplitOrcaScreenFooterStripsWrappedHintAndPromptBox(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	frame1 := strings.Join([]string{
+		"> 本周周报总结",
+		"● Edited 1 file (collect.py)",
+		"⣿ Running command... 1s",
+		rule,
+		">",
+		rule,
+		"esc to cancel                                          auto · Gemini 4",
+		"Neon · high",
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+
+	main1, footer1 := splitOrcaScreenFooter(strings.Split(frame1, "\n"))
+	joinedMain := strings.Join(main1, "\n")
+	if strings.Contains(joinedMain, "esc to cancel") || strings.Contains(joinedMain, "Neon · high") || strings.Contains(joinedMain, "\n>\n") || strings.HasSuffix(strings.TrimSpace(joinedMain), ">") {
+		t.Fatalf("expected wrapped hint and prompt box stripped into footer, got main:\n%s", joinedMain)
+	}
+	if !strings.Contains(joinedMain, "● Edited 1 file (collect.py)") {
+		t.Fatalf("expected main body preserved, got main:\n%s", joinedMain)
+	}
+	joinedFooter := strings.Join(footer1, "\n")
+	if !strings.Contains(joinedFooter, "esc to cancel") || !strings.Contains(joinedFooter, "Neon · high") {
+		t.Fatalf("expected wrapped hint retained in footer, got:\n%s", joinedFooter)
+	}
+
+	frame2 := strings.Join([]string{
+		"> 本周周报总结",
+		"● Edited 1 file (collect.py)",
+		"● Ran (python -X utf8 collect.py)",
+		rule,
+		">",
+		rule,
+		"esc to cancel                                          auto · Gemini 4",
+		"Neon · high",
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}, "\n")
+	merged := MergeOrcaScreenHistory(frame1, frame2)
+	if cnt := strings.Count(merged, "esc to cancel"); cnt != 1 {
+		t.Fatalf("expected at most 1 footer copy after merging wrapped hint frames, got %d:\n%s", cnt, merged)
+	}
+	if cnt := strings.Count(merged, "Neon · high"); cnt != 1 {
+		t.Fatalf("expected at most 1 wrapped continuation copy, got %d:\n%s", cnt, merged)
+	}
+}

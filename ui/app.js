@@ -58,6 +58,8 @@
     ptyQuickBarByTask: {},
     termHistory: [],
     termHistIdx: -1,
+    pendingTermEchoes: Object.create(null),
+    _echoSeq: 0,
     slashMenuIdx: 0,
     slashMenuItems: [],
     slashActiveInput: null,
@@ -210,10 +212,12 @@
     termCompactMode: (() => { try { return localStorage.getItem('starhelm_term_compact') === '1'; } catch (_) { return false; } })(),
     topModalZ: 94,
   };
+  const shSelectState = { sel: null, pop: null, items: [], activeIdx: -1, typeBuf: '', typeTimer: 0 };
   function saveUiPref(key, val) {
     try { localStorage.setItem(key, typeof val === 'boolean' ? (val ? '1' : '0') : String(val)); } catch (_) {}
   }
   function closeFloatingPopovers() {
+    try { closeShSelect(); } catch {}
     try { closeInlinePop(); } catch {}
     try { closeTaskCtxMenu(); } catch {}
     try { closeMentionMenu(); } catch {}
@@ -253,6 +257,7 @@
   function closeModalLayer(el) {
     if (!el) return;
     if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp(false);
+    try { closeShSelect(); } catch {}
     if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
     try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
     el.classList.remove('open', 'is-stacked-modal');
@@ -669,6 +674,7 @@
   document.addEventListener('compositionend', clearImeAndFlush, true);
   window.addEventListener('blur', clearImeAndFlush);
   const isInlineTextEditing = () => {
+    if (shSelectState?.sel) return true;
     if (ui.imeComposing) {
       const ae = document.activeElement;
       if (!ae || ae === document.body) ui.imeComposing = false;
@@ -2609,6 +2615,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let panel = PANEL_REGISTRY.find(p => p.id === mapped) || PANEL_REGISTRY[0];
     if (panel && !isPanelVisible(panel)) panel = PANEL_REGISTRY[0];
     if (!panel) return;
+    closeShSelect();
     closeMentionMenu();
     closeInlinePop();
     closeDateTimePicker();
@@ -3899,6 +3906,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return false;
   }
 
+  function isWrappedTermHintContinuation(line) {
+    const s = stripAnsiPlain(line).trim();
+    if (!s || s.length > 80) return false;
+    if (/[。！？]/.test(s)) return false;
+    if (isTermRuleLine(s) || /^[>❯●○✓✔▸▾#`|│┌╭└╰]/.test(s)) return false;
+    if (s.includes('·')) return true;
+    return s.length <= 32 && /^[A-Za-z0-9()_./+\-\s]+$/.test(s);
+  }
+
   function isTermActivityLine(line) {
     const s = stripAnsiPlain(line).trim();
     if (!s) return false;
@@ -4050,6 +4066,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         while (k >= 0 && !stripAnsiPlain(rawLines[k]).trim()) k--;
         if (k >= 0 && isTermActivityLine(rawLines[k])) {
           rawLines.pop();
+          continue;
+        }
+      }
+      // Handle wrapped hint/mode continuation lines (e.g. `esc to cancel ... auto · Gemini 4` wrapped onto `Neon · high`)
+      if (isWrappedTermHintContinuation(tr)) {
+        let hIdx = -1;
+        for (let back = 1; back <= 2 && rawLines.length - 1 - back >= 0; back++) {
+          const candIdx = rawLines.length - 1 - back;
+          const candTr = stripAnsiPlain(rawLines[candIdx]).trim();
+          if (!candTr || isTermRuleLine(candTr)) break;
+          if (isTermHintOrModeLine(candTr)) {
+            hIdx = candIdx;
+            break;
+          }
+          if (!isWrappedTermHintContinuation(candTr)) break;
+        }
+        if (hIdx >= 0) {
+          const base = stripAnsiPlain(rawLines[hIdx]).trim();
+          const tailCont = rawLines.slice(hIdx + 1).map(l => stripAnsiPlain(l).trim()).filter(Boolean).join(' ');
+          rawLines.length = hIdx;
+          hintLines.unshift(tailCont ? `${base} ${tailCont}` : base);
           continue;
         }
       }
@@ -4650,7 +4687,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     // User prompt echo: > title / ❯ prompt
     if (/^[>❯]\s+\S/.test(tr)) {
-      return `<div class="term-line t-prompt">${highlightTermInline(esc(line))}</div>`;
+      return renderTermPromptHTML(line);
     }
 
     // Markdown task list checkboxes (- [x] / - [ ])
@@ -5091,7 +5128,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!tr) return false;
     return /^Keyboard:\s*/i.test(tr) ||
       (/(?:↑\/↓|↑↓|←\/→)/.test(tr) && /(?:enter|select|view|toggle|esc|navigate|move|page|cancel|close|tab)/i.test(tr)) ||
-      (/(?:Enter to select|Enter to confirm|Enter to view|Space to toggle|Esc to cancel|Esc to close|Esc to go back|Press Esc to)/i.test(tr) && tr.length < 160);
+      (/(?:Enter to select|Enter to confirm|Enter to view|Enter to submit|Space to toggle|Tab to (?:cycle|switch|select)|Type to (?:filter|search)|Esc to close|Esc to go back|Press Esc to)/i.test(tr) && tr.length < 160);
   }
 
   function isTuiMetaRow(tr) {
@@ -5858,8 +5895,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             }
           }
           if (acceptMulti) {
-            const inner = cand.map(pl => highlightTermInline(esc(pl))).join('\n');
-            out.push(`<div class="term-line t-prompt t-prompt-multi">${inner}</div>`);
+            out.push(renderTermPromptHTML(cand, { multi: true }));
             i = j;
           } else {
             out.push(formatTermLineCached(startLine));
@@ -6141,7 +6177,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const termDraft = ui.drafts['term:' + t.id] || '';
     const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
     const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
-    const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
+    const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
+    const effectiveActHtml = actHtml || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
     const pillsHtml = renderTermPillsHTML(parts.pillRows);
     return `
       <div class="term-shell${ui.termExpanded ? ' is-expanded' : ''}${ui.termCompactMode ? ' is-compact-term' : ''}" id="termShell" data-term-task="${esc(t.id)}"${canInteract ? ` data-drop-scope="term:${esc(t.id)}"` : ''}>
@@ -6161,11 +6198,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>
         <div class="vp-scroll-wrap">
-          <div class="term-body" id="termScreenBody" tabindex="0" data-term-interactive="${canInteract ? '1' : '0'}" data-main-sig="${esc(parts.mainSig)}">${parts.bodyHtml}</div>
+          <div class="term-body" id="termScreenBody" tabindex="0" data-term-interactive="${canInteract ? '1' : '0'}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}">${parts.lines.length ? parts.bodyHtml : (echoState.html ? '' : parts.bodyHtml)}${echoState.html}</div>
           <button type="button" class="scroll-bottom-btn" data-scroll-bottom="term" aria-label="回到底部">↓ 回到底部</button>
         </div>
         <div class="term-dock" id="termDock">
-          <div class="term-activity-bar" id="termActivityBar" style="${actHtml ? '' : 'display:none'}">${actHtml}</div>
+          <div class="term-activity-bar" id="termActivityBar" style="${effectiveActHtml ? '' : 'display:none'}">${effectiveActHtml}</div>
           <div class="term-status-bar" id="termStatusBar" style="display:none"><i class="s-dot ${isRunning ? 'run pulse' : 'muted'}"></i><span class="term-st-txt">${esc(parts.footerText)}</span></div>
           ${canInteract ? `
           <div class="term-prompt-box" id="termPromptBox">
@@ -6287,6 +6324,39 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return ensureGlobalSlashMenu();
   }
 
+  const PENDING_TERM_ECHO_TTL_MS = 25000;
+
+  function renderTermPromptHTML(rawInput, opts = {}) {
+    const rawLines = Array.isArray(rawInput) ? rawInput : String(rawInput || '').split('\n');
+    const cleanLines = rawLines.map((ln, idx) => {
+      const s = String(ln || '');
+      if (idx === 0) return s.replace(/^\s*[>❯]\s+/, '');
+      return s.replace(/^ {1,2}/, '');
+    });
+    const bodyHtml = cleanLines.map((ln, idx) => {
+      if (idx === 0) {
+        const mCmd = ln.match(/^(\/[A-Za-z0-9._:-]+)(.*)$/);
+        if (mCmd) {
+          const rest = mCmd[2] ? highlightTermInline(esc(mCmd[2])) : '';
+          return `<span class="t-prompt-cmd">${esc(mCmd[1])}</span>${rest}`;
+        }
+      }
+      return highlightTermInline(esc(ln));
+    }).join('\n');
+    const isMulti = Boolean(opts.multi || cleanLines.length > 1);
+    const cls = [
+      'term-line',
+      't-prompt',
+      isMulti ? 't-prompt-multi' : '',
+      opts.isEcho ? 'is-echo' : '',
+      opts.isEcho && opts.isEnter ? 'is-enter' : '',
+      opts.isEcho && opts.delivered ? 'is-delivered' : '',
+    ].filter(Boolean).join(' ');
+    const echoAttr = opts.echoId ? ` data-echo-id="${esc(opts.echoId)}"` : '';
+    const stateHtml = opts.isEcho ? '<span class="t-prompt-state" aria-hidden="true"><i></i></span>' : '';
+    return `<div class="${cls}"${echoAttr}><span class="t-prompt-mark" aria-hidden="true">›</span><span class="t-prompt-body">${bodyHtml}</span>${stateHtml}</div>`;
+  }
+
   function countStrOccurrences(hay, needle) {
     if (!hay || !needle) return 0;
     let n = 0, pos = 0;
@@ -6296,55 +6366,149 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     return n;
   }
-  function appendOptimisticTermEcho(bodyEl, txt) {
-    if (!bodyEl || !txt || !txt.trim()) return;
-    const clean = txt.trim();
-    const list = Array.isArray(bodyEl._optimisticEchoes) ? bodyEl._optimisticEchoes : [];
-    const needle = clean.replace(/\s+/g, ' ').trim().toLowerCase();
-    const probe = needle.length > 16 ? needle.slice(0, 16) : needle;
-    const tailPlain = (bodyEl._renderedLines || []).slice(-40).map(l => stripAnsiPlain(l).replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
-    const priorSame = list.filter(it => {
-      const itN = (it.text || '').replace(/\s+/g, ' ').trim().toLowerCase();
-      return (itN.length > 16 ? itN.slice(0, 16) : itN) === probe;
-    }).length;
-    const baseCount = countStrOccurrences(tailPlain, probe) + priorSame;
-    list.push({ text: clean, ts: Date.now(), baseCount });
-    if (list.length > 6) list.shift();
-    bodyEl._optimisticEchoes = list;
-    const line = document.createElement('div');
-    line.className = 'term-line t-prompt is-echo';
-    line.textContent = '> ' + clean;
-    bodyEl.appendChild(line);
-    bodyEl.dataset.echoOptimistic = String(Date.now());
-    pinScrollToBottom(bodyEl);
+
+  function buildTermEchoProbes(txt) {
+    const clean = String(txt || '').trim();
+    const normFull = clean.replace(/\s+/g, ' ').trim().toLowerCase();
+    const firstNonEmpty = (clean.split('\n').map(l => l.trim()).find(Boolean) || clean).replace(/\s+/g, ' ').trim().toLowerCase();
+    const probeFull = normFull.length > 16 ? normFull.slice(0, 16) : normFull;
+    const probeFirst = firstNonEmpty.length > 16 ? firstNonEmpty.slice(0, 16) : firstNonEmpty;
+    return { probeFull, probeFirst };
   }
-  function reapplyPendingTermEchoes(bodyEl, renderedLines) {
-    if (!bodyEl || !Array.isArray(bodyEl._optimisticEchoes) || !bodyEl._optimisticEchoes.length) {
-      delete bodyEl?.dataset?.echoOptimistic;
-      return;
-    }
+
+  function getPendingTermEchoes(taskId) {
+    if (!taskId || !ui.pendingTermEchoes) return [];
+    const list = ui.pendingTermEchoes[taskId];
+    return Array.isArray(list) ? list : [];
+  }
+
+  function computePendingEchoesSig(items) {
+    if (!Array.isArray(items) || !items.length) return '';
+    return items.map(it => `${it.id}:${it.delivered ? '1' : '0'}`).join('|');
+  }
+
+  function reconcilePendingTermEchoes(taskId, renderedLines) {
+    const list = getPendingTermEchoes(taskId);
+    if (!list.length) return { items: [], sig: '', html: '' };
     const now = Date.now();
-    const tailPlain = (renderedLines || []).slice(-40).map(l => stripAnsiPlain(l).replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
-    const kept = bodyEl._optimisticEchoes.filter(item => {
-      if (now - item.ts > 4500) return false;
-      const needle = item.text.replace(/\s+/g, ' ').trim().toLowerCase();
-      if (!needle) return false;
-      const probe = needle.length > 16 ? needle.slice(0, 16) : needle;
+    const lines = Array.isArray(renderedLines) ? renderedLines : [];
+    const tailPlain = lines.slice(-60).map(l => stripAnsiPlain(l).replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
+    const hasTuiModal = Boolean(extractTermTUIPanel(lines));
+    const kept = list.filter(item => {
+      if (now - item.ts > PENDING_TERM_ECHO_TTL_MS) return false;
+      if (hasTuiModal && item.text.startsWith('/')) return false;
+      const { probeFull, probeFirst } = buildTermEchoProbes(item.text);
+      if (!probeFull && !probeFirst) return false;
       const base = Number.isFinite(item.baseCount) ? item.baseCount : 0;
-      return countStrOccurrences(tailPlain, probe) <= base;
+      const seenFull = probeFull ? countStrOccurrences(tailPlain, probeFull) : 0;
+      const seenFirst = (probeFirst && probeFirst !== probeFull) ? countStrOccurrences(tailPlain, probeFirst) : 0;
+      return Math.max(seenFull, seenFirst) <= base;
     });
-    bodyEl._optimisticEchoes = kept;
-    if (!kept.length) {
-      delete bodyEl.dataset.echoOptimistic;
-      return;
+    if (kept.length) ui.pendingTermEchoes[taskId] = kept;
+    else delete ui.pendingTermEchoes[taskId];
+    const sig = computePendingEchoesSig(kept);
+    const html = kept.map(item => renderTermPromptHTML(item.text, {
+      isEcho: true,
+      delivered: Boolean(item.delivered),
+      echoId: item.id,
+    })).join('');
+    return { items: kept, sig, html };
+  }
+
+  function findLiveTermBody(taskId) {
+    if (!taskId) return null;
+    if ($('#termShell')?.dataset?.termTask === taskId) return $('#termScreenBody');
+    return document.querySelector(`.m-pane[data-zoom="${CSS.escape(taskId)}"] .m-pane-body.is-term`);
+  }
+
+  function patchTermEchoNodesInPlace(bodyEl, echoState) {
+    if (!bodyEl) return;
+    bodyEl.querySelectorAll('.term-line.is-echo').forEach(el => el.remove());
+    if (echoState.html) {
+      bodyEl.querySelector('.term-empty')?.remove();
+      bodyEl.insertAdjacentHTML('beforeend', echoState.html);
     }
-    for (const item of kept) {
-      const line = document.createElement('div');
-      line.className = 'term-line t-prompt is-echo';
-      line.textContent = '> ' + item.text;
-      bodyEl.appendChild(line);
+    bodyEl.dataset.echoSig = echoState.sig;
+  }
+
+  function appendOptimisticTermEcho(taskId, bodyEl, txt) {
+    if (!taskId || !txt || !txt.trim()) return '';
+    const clean = txt.trim();
+    if (!ui.pendingTermEchoes) ui.pendingTermEchoes = Object.create(null);
+    const list = Array.isArray(ui.pendingTermEchoes[taskId]) ? ui.pendingTermEchoes[taskId] : [];
+    const { probeFull, probeFirst } = buildTermEchoProbes(clean);
+    const srcLines = (bodyEl && Array.isArray(bodyEl._renderedLines) && bodyEl._renderedLines.length)
+      ? bodyEl._renderedLines
+      : (ui._lastTermRenderedLines?.[taskId] || []);
+    const tailPlain = srcLines.slice(-60).map(l => stripAnsiPlain(l).replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
+    const priorSame = list.filter(it => {
+      const p = buildTermEchoProbes(it.text);
+      return p.probeFull === probeFull || (probeFirst && p.probeFirst === probeFirst);
+    }).length;
+    const baseCount = Math.max(
+      probeFull ? countStrOccurrences(tailPlain, probeFull) : 0,
+      probeFirst ? countStrOccurrences(tailPlain, probeFirst) : 0,
+    ) + priorSame;
+    const echoId = 'e' + (++ui._echoSeq);
+    list.push({ id: echoId, text: clean, ts: Date.now(), baseCount, delivered: false });
+    if (list.length > 6) list.shift();
+    ui.pendingTermEchoes[taskId] = list;
+    const targetBody = bodyEl || findLiveTermBody(taskId);
+    if (targetBody) {
+      targetBody.querySelector('.term-empty')?.remove();
+      targetBody.insertAdjacentHTML('beforeend', renderTermPromptHTML(clean, {
+        isEcho: true,
+        isEnter: true,
+        delivered: false,
+        echoId,
+      }));
+      targetBody.dataset.echoSig = computePendingEchoesSig(list);
+      pinScrollToBottom(targetBody);
+      const actEl = targetBody.id === 'termScreenBody'
+        ? $('#termActivityBar')
+        : targetBody.closest('.m-pane')?.querySelector(`[data-m-act="${CSS.escape(taskId)}"]`);
+      if (actEl && (actEl.style.display === 'none' || !actEl.innerHTML.trim())) {
+        const waitHtml = `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>正在发送到终端…</div>`;
+        actEl.dataset.sig = waitHtml;
+        actEl.innerHTML = waitHtml;
+        actEl.style.display = '';
+      }
     }
-    bodyEl.dataset.echoOptimistic = String(kept[kept.length - 1].ts);
+    return echoId;
+  }
+
+  function markOptimisticTermEchoDelivered(taskId, echoId) {
+    if (!taskId || !echoId) return;
+    const list = getPendingTermEchoes(taskId);
+    const hit = list.find(it => it.id === echoId);
+    if (!hit) return;
+    hit.delivered = true;
+    const bodyEl = findLiveTermBody(taskId);
+    if (bodyEl) {
+      const node = bodyEl.querySelector(`.term-line.is-echo[data-echo-id="${CSS.escape(echoId)}"]`);
+      if (node) node.classList.add('is-delivered');
+      bodyEl.dataset.echoSig = computePendingEchoesSig(list);
+    }
+  }
+
+  function removeOptimisticTermEcho(taskId, echoId, fallbackText) {
+    if (!taskId) return;
+    const list = getPendingTermEchoes(taskId);
+    const sentTrim = String(fallbackText || '').trim();
+    const next = list.filter(it => (echoId ? it.id !== echoId : (sentTrim ? it.text !== sentTrim : false)));
+    if (next.length) ui.pendingTermEchoes[taskId] = next;
+    else delete ui.pendingTermEchoes[taskId];
+    const bodyEl = findLiveTermBody(taskId);
+    if (bodyEl) {
+      if (echoId) {
+        bodyEl.querySelector(`.term-line.is-echo[data-echo-id="${CSS.escape(echoId)}"]`)?.remove();
+      } else {
+        bodyEl.querySelectorAll('.term-line.is-echo').forEach(el => {
+          if (!sentTrim || (el.querySelector('.t-prompt-body')?.textContent || el.textContent).trim() === sentTrim) el.remove();
+        });
+      }
+      bodyEl.dataset.echoSig = computePendingEchoesSig(next);
+    }
   }
 
   function positionTermSlashMenu(menu, inp) {
@@ -6483,22 +6647,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           interrupt: Boolean(opts.interrupt),
           raw: Boolean(opts.raw),
         });
+        if (opts.echoId) {
+          markOptimisticTermEchoDelivered(taskId, opts.echoId);
+        }
         if (res?.screen && ui.tuiKeySeq[taskId] === seq) {
           window.__starhelmEvent('task:screen', { taskId, screen: res.screen });
         }
       } catch (err) {
-        const tb = ($('#termShell')?.dataset?.termTask === taskId ? $('#termScreenBody') : null)
-          || document.querySelector(`.m-pane[data-zoom="${CSS.escape(taskId)}"] .m-pane-body.is-term`);
-        if (tb) {
-          const sentTrim = String(opts.text || '').trim();
-          if (Array.isArray(tb._optimisticEchoes) && sentTrim) {
-            tb._optimisticEchoes = tb._optimisticEchoes.filter(it => it.text !== sentTrim);
-          }
-          tb.querySelectorAll('.term-line.is-echo').forEach(el => {
-            if (!sentTrim || el.textContent === '> ' + sentTrim) el.remove();
-          });
-          if (!tb._optimisticEchoes?.length) delete tb.dataset.echoOptimistic;
-        }
+        removeOptimisticTermEcho(taskId, opts.echoId || '', opts.text || '');
         // Restore unsent user text into the composer when it is still empty so consecutive sends never lose typed text!
         const liveInp = getLiveBox()?.querySelector('.term-cmd-input');
         if (opts.enter && !opts.raw && !opts.interrupt && opts.text && liveInp && !liveInp.value) {
@@ -8689,7 +8845,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let mainAreaHtml = '';
     if (view === 'term') {
       const parts = renderNativeTerminalParts(t.liveScreen || '', isRunning, 180);
-      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
+      const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
+      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning) || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
       const pillsHtml = renderTermPillsHTML(parts.pillRows);
       const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
       const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
@@ -8697,7 +8854,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const keysOpen = ui.matrixKeysOpen.has(t.id);
       mainAreaHtml = `
         <div class="vp-scroll-wrap">
-          <div class="m-pane-body is-term" data-m-term-body="${esc(t.id)}" data-main-sig="${esc(parts.mainSig)}" tabindex="0">${parts.bodyHtml}</div>
+          <div class="m-pane-body is-term" data-m-term-body="${esc(t.id)}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}" tabindex="0">${parts.lines.length ? parts.bodyHtml : (echoState.html ? '' : parts.bodyHtml)}${echoState.html}</div>
           <button type="button" class="scroll-bottom-btn" data-scroll-bottom="matrix" aria-label="回到底部">↓ 回到底部</button>
         </div>
         <div class="term-dock is-matrix" data-m-dock="${esc(t.id)}">
@@ -8800,21 +8957,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // (prevents silent indefinite freeze if the user highlighted text earlier and then switched to watch Orca side-by-side).
     const userSelectingInTerm = Boolean(document.hasFocus?.() && selObj && selObj.toString().length > 0 && termBody.contains(selObj.anchorNode));
     const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
-    const pendingEchoes = Array.isArray(termBody._optimisticEchoes) ? termBody._optimisticEchoes : [];
-    const echoesStillFresh = pendingEchoes.length > 0 && pendingEchoes.every(it => Date.now() - it.ts <= 4500);
-    const hadOptimistic = Boolean(hadTuiOptimistic || termBody.dataset.echoOptimistic);
+    const pendingEchoes = getPendingTermEchoes(t.id);
+    const hasPendingEcho = pendingEchoes.length > 0;
     const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0');
     if (termBody.dataset.rawSig === rawHash && !isPrepend && !hadTuiOptimistic) {
-      if (!hadOptimistic) return;
-      if (echoesStillFresh && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) return;
+      const curEchoSig = computePendingEchoesSig(pendingEchoes);
+      if ((termBody.dataset.echoSig || '') === curEchoSig && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) {
+        return;
+      }
     }
     const stickBottom = isScrollStickyBottom(termBody);
-    const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 0, hadOptimistic ? '' : (termBody.dataset.mainSig || ''), true);
+    const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 0, termBody.dataset.mainSig || '', true);
+    if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
+    ui._lastTermRenderedLines[t.id] = parts.lines;
+    const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
     const isRunning = t.st === 'running';
     let dockChanged = false;
     const actBar = $('#termActivityBar');
     if (actBar) {
-      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
+      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning) || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
       if (actBar.dataset.sig !== actHtml) {
         actBar.dataset.sig = actHtml;
         actBar.innerHTML = actHtml;
@@ -8841,32 +9002,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
-    if (userSelectingInTerm && (termBody.dataset.mainSig !== parts.mainSig || hadOptimistic)) {
+    const mainChanged = termBody.dataset.mainSig !== parts.mainSig;
+    const echoChanged = (termBody.dataset.echoSig || '') !== echoState.sig || termBody.querySelectorAll('.term-line.is-echo').length !== echoState.items.length;
+    if (userSelectingInTerm && (mainChanged || hadTuiOptimistic || echoChanged)) {
       // Even while selecting text, pure bottom-appends via insertAdjacentHTML do not disturb existing selection nodes above!
-      if (!isPrepend && !hadOptimistic && tryIncrementalAppendTermLines(termBody, parts.lines, 'append_only')) {
+      if (!isPrepend && !hadTuiOptimistic && !echoState.items.length && !hasPendingEcho && tryIncrementalAppendTermLines(termBody, parts.lines, 'append_only')) {
         termBody.dataset.mainSig = parts.mainSig;
         termBody.dataset.rawSig = rawHash;
+        termBody.dataset.echoSig = '';
         if (stickBottom) pinScrollToBottom(termBody);
         syncScrollBottomBtn(termBody);
       } else {
         termBody.dataset.pendingSelFlush = '1';
       }
-    } else if (!userSelectingInTerm && (termBody.dataset.mainSig !== parts.mainSig || hadOptimistic)) {
+    } else if (!userSelectingInTerm && (mainChanged || hadTuiOptimistic || echoChanged)) {
       delete termBody.dataset.pendingSelFlush;
       const prevHeight = termBody.scrollHeight;
       const prevTop = termBody.scrollTop;
-      const didIncremental = !isPrepend && !hadOptimistic && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
-      if (!didIncremental) {
-        termBody.dataset.progScrollUntil = String(performance.now() + 200);
-        termBody.innerHTML = parts.lines.length
-          ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning))
-          : `<div class="term-empty">${t.st === 'running' ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`;
-        termBody._renderedLines = parts.lines;
+      if (!mainChanged && !hadTuiOptimistic && echoChanged) {
+        patchTermEchoNodesInPlace(termBody, echoState);
+        termBody.dataset.rawSig = rawHash;
+      } else {
+        const didIncremental = !isPrepend && !hadTuiOptimistic && !echoState.items.length && !termBody.dataset.echoSig && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
+        if (!didIncremental) {
+          termBody.dataset.progScrollUntil = String(performance.now() + 200);
+          const bodyHtml = parts.lines.length
+            ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning))
+            : (echoState.html ? '' : `<div class="term-empty">${t.st === 'running' ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`);
+          termBody.innerHTML = bodyHtml + echoState.html;
+          termBody._renderedLines = parts.lines;
+        }
+        termBody.dataset.mainSig = parts.mainSig;
+        termBody.dataset.rawSig = rawHash;
+        termBody.dataset.echoSig = echoState.sig;
+        delete termBody.dataset.tuiOptimistic;
       }
-      termBody.dataset.mainSig = parts.mainSig;
-      termBody.dataset.rawSig = rawHash;
-      delete termBody.dataset.tuiOptimistic;
-      reapplyPendingTermEchoes(termBody, parts.lines);
       const selTui = hadTuiOptimistic ? termBody.querySelector('.term-tui-item.is-selected') : null;
       if (selTui) {
         selTui.scrollIntoView({ block: 'nearest' });
@@ -8919,21 +9089,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const selObj = window.getSelection?.();
       const userSelecting = Boolean(document.hasFocus?.() && selObj && selObj.toString().length > 0 && termBody.contains(selObj.anchorNode));
       const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
-      const pendingEchoes = Array.isArray(termBody._optimisticEchoes) ? termBody._optimisticEchoes : [];
-      const echoesStillFresh = pendingEchoes.length > 0 && pendingEchoes.every(it => Date.now() - it.ts <= 4500);
-      const hadOptimistic = Boolean(hadTuiOptimistic || termBody.dataset.echoOptimistic);
+      const pendingEchoes = getPendingTermEchoes(t.id);
       const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0');
       if (termBody.dataset.rawSig === rawHash && !hadTuiOptimistic) {
-        if (!hadOptimistic) return;
-        if (echoesStillFresh && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) return;
+        const curEchoSig = computePendingEchoesSig(pendingEchoes);
+        if ((termBody.dataset.echoSig || '') === curEchoSig && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) {
+          return;
+        }
       }
       const stickBottom = isScrollStickyBottom(termBody);
-      const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 180, hadOptimistic ? '' : (termBody.dataset.mainSig || ''), true);
+      const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 180, termBody.dataset.mainSig || '', true);
+      const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
       const isRunning = t.st === 'running';
       let dockChanged = false;
       const actEl = pane.querySelector(`[data-m-act="${CSS.escape(t.id)}"]`);
       if (actEl) {
-        const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
+        const actHtml = renderTermActivityHTML(parts.activityLines, isRunning) || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
         if (actEl.dataset.sig !== actHtml) {
           actEl.dataset.sig = actHtml;
           actEl.innerHTML = actHtml;
@@ -8959,21 +9130,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
         }
       }
-      if (!userSelecting && (termBody.dataset.mainSig !== parts.mainSig || hadOptimistic)) {
+      const mainChanged = termBody.dataset.mainSig !== parts.mainSig;
+      const echoChanged = (termBody.dataset.echoSig || '') !== echoState.sig || termBody.querySelectorAll('.term-line.is-echo').length !== echoState.items.length;
+      if (!userSelecting && (mainChanged || hadTuiOptimistic || echoChanged)) {
         const prevTop = termBody.scrollTop;
-        const isRunning = t.st === 'running';
-        const didIncremental = !hadOptimistic && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
-        if (!didIncremental) {
-          termBody.dataset.progScrollUntil = String(performance.now() + 200);
-          termBody.innerHTML = parts.lines.length
-            ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning))
-            : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`;
-          termBody._renderedLines = parts.lines;
+        if (!mainChanged && !hadTuiOptimistic && echoChanged) {
+          patchTermEchoNodesInPlace(termBody, echoState);
+          termBody.dataset.rawSig = rawHash;
+        } else {
+          const didIncremental = !hadTuiOptimistic && !echoState.items.length && !termBody.dataset.echoSig && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
+          if (!didIncremental) {
+            termBody.dataset.progScrollUntil = String(performance.now() + 200);
+            const bodyHtml = parts.lines.length
+              ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning))
+              : (echoState.html ? '' : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`);
+            termBody.innerHTML = bodyHtml + echoState.html;
+            termBody._renderedLines = parts.lines;
+          }
+          termBody.dataset.mainSig = parts.mainSig;
+          termBody.dataset.rawSig = rawHash;
+          termBody.dataset.echoSig = echoState.sig;
+          delete termBody.dataset.tuiOptimistic;
         }
-        termBody.dataset.mainSig = parts.mainSig;
-        termBody.dataset.rawSig = rawHash;
-        delete termBody.dataset.tuiOptimistic;
-        reapplyPendingTermEchoes(termBody, parts.lines);
         const selTui = hadTuiOptimistic ? termBody.querySelector('.term-tui-item.is-selected') : null;
         if (selTui) {
           selTui.scrollIntoView({ block: 'nearest' });
@@ -12552,7 +12730,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         w.querySelector('.rv-rel-trigger')?.setAttribute('aria-expanded', 'false');
       });
     }
-    if ((ui.sortPanelOpen || ui.filterPanelOpen) && !e.target.closest('.sb-filter-bar')) {
+    if ((ui.sortPanelOpen || ui.filterPanelOpen) && !e.target.closest('.sb-filter-bar, #shSelectPop')) {
       closeSidebarPopovers();
     }
     const id = e.target.id;
@@ -14561,8 +14739,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (ui.termHistory.length > 50) ui.termHistory.shift();
         ui.termHistIdx = -1;
         ui.termHistDraft = '';
-        appendOptimisticTermEcho(pane?.querySelector('.m-pane-body.is-term'), txt);
-        sendTermPayload(tid, { text: txt, enter: true }, box);
+        const echoId = appendOptimisticTermEcho(tid, pane?.querySelector('.m-pane-body.is-term'), txt);
+        sendTermPayload(tid, { text: txt, enter: true, echoId }, box);
       } else {
         sendTermPayload(tid, { text: '\r', raw: true }, box);
       }
@@ -14857,13 +15035,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (ui.termHistory.length > 50) ui.termHistory.shift();
         ui.termHistIdx = -1;
         ui.termHistDraft = '';
-        appendOptimisticTermEcho($('#termScreenBody'), txt);
-        sendTermPayload(tid, { text: txt, enter: true }, $('#termPromptBox'));
+        const echoId = appendOptimisticTermEcho(tid, $('#termScreenBody'), txt);
+        sendTermPayload(tid, { text: txt, enter: true, echoId }, $('#termPromptBox'));
       } else {
         sendTermPayload(tid, { text: '\r', raw: true }, $('#termPromptBox'));
       }
       inp.focus();
-      flushDeferredRenderIfIdle();
+      if (!getPendingTermEchoes(tid).length) {
+        flushDeferredRenderIfIdle();
+      }
       return;
     }
     const copyCodeBtn = e.target.closest('[data-copy-code]');
@@ -20763,7 +20943,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ` : (t.st !== 'done' && t.st !== 'cancelled' ? `<button type="button" class="ctx-item" data-ctx-act="shelve"><span>搁置（关闭 Orca 会话）</span><small>⏸</small></button>` : '')}
         ${canResetToInbox ? `<button type="button" class="ctx-item" data-ctx-act="reset-inbox"><span>重新派发（退回待派发）</span><small>↺</small></button>` : ''}
         ${canClose ? `<button type="button" class="ctx-item" data-ctx-act="close"><span>${t.source === 'yunxiao' ? '流转状态并写备注…' : '完结任务并写备注…'}</span></button>` : ''}
-        ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage === 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="open-release-center"><span>🚀 在发版中心查看</span></button>` : ((canFeature('gitWorkbench') || t.isCodeTask) && (t.st === 'done' || t.st === 'review') ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>🚀 记入待发生产清单</span></button>` : '')}
+        ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage === 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="open-release-center"><span>在发版中心查看</span><small>↗</small></button>` : ((canFeature('gitWorkbench') || t.isCodeTask) && (t.st === 'done' || t.st === 'review') ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>记入待发生产清单</span></button>` : '')}
         <button type="button" class="ctx-item" data-ctx-act="dt-reply"><span>回复钉钉…</span></button>
         <button type="button" class="ctx-item" data-ctx-act="edit"><span>编辑任务属性…</span></button>
         ${isQueued ? `<button type="button" class="ctx-item" data-ctx-act="withdraw"><span>撤回排队</span></button>` : ''}
@@ -21861,7 +22041,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeInlinePop();
     }
     const dtpPop = document.getElementById('dtPickerPop');
-    if (dtpPop?.classList.contains('open') && !e.target?.closest?.('#dtPickerPop, .dtp-input-wrap, [data-quick-due-btn], [data-inline-pop="due"], #btnBatchDue')) {
+    if (dtpPop?.classList.contains('open') && !e.target?.closest?.('#dtPickerPop, #shSelectPop, .dtp-input-wrap, [data-quick-due-btn], [data-inline-pop="due"], #btnBatchDue')) {
       closeDateTimePicker();
     }
     const pathPop = document.getElementById('pathActPop');
@@ -21873,6 +22053,277 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeTaskCtxMenu();
     }
   });
+
+  // =========================================================================
+  // Unified Global Custom Dropdown Portal (#shSelectPop) for ALL <select>s
+  // =========================================================================
+  const SH_SEL_CHK_SVG = '<svg class="sh-sel-chk" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+
+  function ensureShSelectPop() {
+    if (shSelectState.pop && shSelectState.pop.isConnected) return shSelectState.pop;
+    const pop = document.createElement('div');
+    pop.id = 'shSelectPop';
+    pop.className = 'sh-sel-pop';
+    pop.setAttribute('role', 'listbox');
+    pop.setAttribute('aria-hidden', 'true');
+    pop.addEventListener('mousedown', e => {
+      const btn = e.target.closest?.('.sh-sel-opt');
+      e.preventDefault();
+      e.stopPropagation();
+      if (!btn || btn.disabled) return;
+      const idx = Number(btn.dataset.shIdx);
+      if (Number.isInteger(idx) && idx >= 0) commitShSelectOption(idx);
+    });
+    pop.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    pop.addEventListener('mousemove', e => {
+      const btn = e.target.closest?.('.sh-sel-opt');
+      if (!btn || btn.disabled) return;
+      const idx = Number(btn.dataset.shIdx);
+      if (Number.isInteger(idx) && idx !== shSelectState.activeIdx) setShSelectActive(idx, false);
+    });
+    document.body.appendChild(pop);
+    shSelectState.pop = pop;
+    return pop;
+  }
+
+  function setShSelectActive(idx, scrollIntoView = true) {
+    const pop = shSelectState.pop;
+    if (!pop) return;
+    const btns = [...pop.querySelectorAll('.sh-sel-opt')];
+    btns.forEach(b => b.classList.remove('is-active'));
+    shSelectState.activeIdx = idx;
+    const target = btns.find(b => Number(b.dataset.shIdx) === idx);
+    if (target) {
+      target.classList.add('is-active');
+      if (scrollIntoView) target.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function closeShSelect(refocus = false) {
+    const prevSel = shSelectState.sel;
+    clearTimeout(shSelectState.typeTimer);
+    shSelectState.typeBuf = '';
+    if (prevSel) {
+      prevSel.classList.remove('sh-sel-open');
+      prevSel.removeAttribute('aria-expanded');
+    }
+    shSelectState.sel = null;
+    shSelectState.items = [];
+    shSelectState.activeIdx = -1;
+    const pop = shSelectState.pop;
+    if (pop) {
+      pop.classList.remove('open', 'is-up', 'is-compact');
+      pop.setAttribute('aria-hidden', 'true');
+    }
+    if (refocus && prevSel && prevSel.isConnected) {
+      try { prevSel.focus({ preventScroll: true }); } catch {}
+    }
+    if (prevSel) {
+      setTimeout(() => flushDeferredRenderIfIdle(), 0);
+    }
+  }
+
+  function commitShSelectOption(idx) {
+    const sel = shSelectState.sel;
+    const entry = shSelectState.items[idx];
+    if (!sel || !entry || entry.disabled) return;
+    const opt = entry.opt;
+    const changed = sel.value !== opt.value || sel.selectedIndex !== opt.index;
+    sel.selectedIndex = opt.index;
+    sel.value = opt.value;
+    closeShSelect(true);
+    if (changed) {
+      sel.dispatchEvent(new Event('input', { bubbles: true }));
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  function openShSelect(sel) {
+    if (!sel || sel.disabled || sel.multiple || sel.size > 1) return;
+    const pop = ensureShSelectPop();
+    if (shSelectState.sel === sel && pop.classList.contains('open')) {
+      closeShSelect(true);
+      return;
+    }
+    closeShSelect(false);
+
+    const items = [];
+    const htmlParts = [];
+    const renderOpt = opt => {
+      if (opt.hidden) return;
+      const idx = items.length;
+      const isSelected = opt.index === sel.selectedIndex;
+      const tone = (opt.dataset?.tone || '').trim();
+      const sub = (opt.dataset?.sub || '').trim();
+      const label = (opt.textContent || '').trim();
+      items.push({ opt, idx, label, disabled: Boolean(opt.disabled) });
+      const dotHtml = tone ? `<span class="sh-sel-dot is-${esc(tone)}" aria-hidden="true"></span>` : '';
+      const subHtml = sub ? `<span class="sh-sel-sub">${esc(sub)}</span>` : '';
+      htmlParts.push(
+        `<button type="button" class="sh-sel-opt${isSelected ? ' is-selected' : ''}" role="option" aria-selected="${isSelected ? 'true' : 'false'}" data-sh-idx="${idx}"${opt.disabled ? ' disabled' : ''}>` +
+        `<span class="sh-sel-opt-main">${dotHtml}<span class="sh-sel-lbl">${esc(label)}</span>${subHtml}</span>${SH_SEL_CHK_SVG}</button>`
+      );
+    };
+    for (const child of sel.children) {
+      if (child.tagName === 'OPTGROUP') {
+        if (child.hidden) continue;
+        if (child.label) htmlParts.push(`<div class="sh-sel-grp">${esc(child.label)}</div>`);
+        for (const opt of child.children) {
+          if (opt.tagName === 'OPTION') renderOpt(opt);
+        }
+      } else if (child.tagName === 'OPTION') {
+        renderOpt(child);
+      }
+    }
+    if (!items.length) return;
+
+    const rect = sel.getBoundingClientRect();
+    const isCompact = sel.classList.contains('sb-mini-sel') || sel.classList.contains('dtp-time-sel') || rect.height <= 27;
+    pop.classList.toggle('is-compact', isCompact);
+    pop.innerHTML = htmlParts.join('');
+
+    const minW = Math.max(Math.round(rect.width), isCompact ? 92 : 156);
+    const maxW = Math.min(480, window.innerWidth - 16);
+    pop.style.minWidth = `${minW}px`;
+    pop.style.maxWidth = `${maxW}px`;
+    pop.style.width = '';
+    pop.style.visibility = 'hidden';
+    pop.classList.add('open');
+
+    const popW = Math.min(Math.max(pop.offsetWidth, minW), maxW);
+    const naturalH = pop.scrollHeight + 2;
+    const spaceBelow = window.innerHeight - rect.bottom - 10;
+    const spaceAbove = rect.top - 10;
+    const openUp = spaceBelow < Math.min(naturalH, 240) && spaceAbove > spaceBelow;
+    const maxAvailH = Math.max(100, Math.min(304, Math.floor((openUp ? spaceAbove : spaceBelow) - 4)));
+    pop.style.maxHeight = `${maxAvailH}px`;
+    const finalH = Math.min(naturalH, maxAvailH);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8));
+    const top = openUp ? Math.max(8, rect.top - finalH - 6) : Math.min(window.innerHeight - finalH - 8, rect.bottom + 6);
+
+    pop.classList.toggle('is-up', openUp);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.visibility = '';
+    pop.setAttribute('aria-hidden', 'false');
+
+    shSelectState.sel = sel;
+    shSelectState.items = items;
+    sel.classList.add('sh-sel-open');
+    sel.setAttribute('aria-expanded', 'true');
+
+    let initIdx = items.findIndex(it => it.opt.index === sel.selectedIndex && !it.disabled);
+    if (initIdx < 0) initIdx = items.findIndex(it => !it.disabled);
+    if (initIdx >= 0) {
+      setShSelectActive(initIdx, false);
+      const selBtn = pop.querySelector(`.sh-sel-opt[data-sh-idx="${initIdx}"]`);
+      if (selBtn) selBtn.scrollIntoView({ block: 'center' });
+    }
+  }
+
+  function moveShSelectActive(delta) {
+    const items = shSelectState.items;
+    if (!items.length) return;
+    let idx = shSelectState.activeIdx;
+    for (let step = 0; step < items.length; step++) {
+      idx = (idx + delta + items.length) % items.length;
+      if (!items[idx].disabled) {
+        setShSelectActive(idx, true);
+        return;
+      }
+    }
+  }
+
+  document.addEventListener('mousedown', e => {
+    const sel = e.target?.closest?.('select:not([multiple])');
+    if (sel && e.button === 0 && !sel.disabled && sel.size <= 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      try { sel.focus({ preventScroll: true }); } catch {}
+      openShSelect(sel);
+      return;
+    }
+    if (shSelectState.sel && !e.target?.closest?.('#shSelectPop')) {
+      closeShSelect(false);
+    }
+  }, true);
+
+  document.addEventListener('keydown', e => {
+    if (shSelectState.sel) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeShSelect(true);
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveShSelectActive(1);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveShSelectActive(-1);
+        return;
+      }
+      if (e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        const first = shSelectState.items.findIndex(it => !it.disabled);
+        if (first >= 0) setShSelectActive(first, true);
+        return;
+      }
+      if (e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        for (let i = shSelectState.items.length - 1; i >= 0; i--) {
+          if (!shSelectState.items[i].disabled) { setShSelectActive(i, true); break; }
+        }
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (shSelectState.activeIdx >= 0) commitShSelectOption(shSelectState.activeIdx);
+        else closeShSelect(true);
+        return;
+      }
+      if (e.key === 'Tab') {
+        closeShSelect(false);
+        return;
+      }
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        clearTimeout(shSelectState.typeTimer);
+        shSelectState.typeBuf = (shSelectState.typeBuf + e.key).toLowerCase();
+        shSelectState.typeTimer = setTimeout(() => { shSelectState.typeBuf = ''; }, 650);
+        const hit = shSelectState.items.find(it => !it.disabled && it.label.toLowerCase().startsWith(shSelectState.typeBuf))
+          || shSelectState.items.find(it => !it.disabled && it.label.toLowerCase().includes(shSelectState.typeBuf));
+        if (hit) setShSelectActive(hit.idx, true);
+      }
+      return;
+    }
+    const ae = document.activeElement;
+    if (ae && ae.tagName === 'SELECT' && !ae.multiple && !ae.disabled && ae.size <= 1) {
+      if (e.key === ' ' || e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        openShSelect(ae);
+      }
+    }
+  }, true);
+
+  document.addEventListener('scroll', e => {
+    if (!shSelectState.sel) return;
+    if (e.target === shSelectState.pop || shSelectState.pop?.contains?.(e.target)) return;
+    closeShSelect(false);
+  }, true);
+  window.addEventListener('resize', () => { if (shSelectState.sel) closeShSelect(false); }, { passive: true });
+  window.addEventListener('blur', () => { if (shSelectState.sel) closeShSelect(false); });
 
   // Floating File Path Quick-Action Bar (#4: Open / Reveal in Explorer / Copy Path)
   const pathActState = { showTimer: 0, hideTimer: 0, targetEl: null, rawPath: '', taskId: '' };
