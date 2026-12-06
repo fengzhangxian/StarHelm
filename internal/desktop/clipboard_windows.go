@@ -276,16 +276,101 @@ func revealViaShellSelect(absPath string) error {
 }
 
 // OpenExternalURL opens a validated http/https source link in the system default browser (§4.2).
+// Uses STA-initialized ShellExecuteW (immune to rundll32 SW_HIDE / query-string truncation bugs on Windows 10/11),
+// then falls back to launching an installed browser executable directly or explorer.exe visibly.
 func OpenExternalURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return errors.New("仅允许打开 http/https 来源链接")
 	}
-	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", u.String())
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	if err := cmd.Start(); err != nil {
-		return err
+	target := u.String()
+	shellErr := openURLViaShellExecute(target)
+	if shellErr == nil {
+		return nil
 	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	if browserExe := findInstalledBrowserWindows(); browserExe != "" {
+		cmd := exec.Command(browserExe, target)
+		if err := cmd.Start(); err == nil {
+			go func() { _ = cmd.Wait() }()
+			return nil
+		}
+	}
+	cmd := exec.Command("explorer.exe", target)
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
+		return nil
+	}
+	return fmt.Errorf("无法自动拉起系统浏览器（%v），请复制授权链接手动在浏览器打开", shellErr)
+}
+
+func openURLViaShellExecute(target string) error {
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		// COINIT_APARTMENTTHREADED (0x2) | COINIT_DISABLE_OLE1DDE (0x4) is required by ShellExecuteW
+		// for modern Windows 10/11 AppUserModelID / Store / Edge / Chromium protocol handlers.
+		hrInit, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|0x4)
+		if int32(hrInit) >= 0 {
+			defer procCoUninitialize.Call()
+		}
+		verbPtr, err := syscall.UTF16PtrFromString("open")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		targetPtr, err := syscall.UTF16PtrFromString(target)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		const swShowNormal = 1
+		r, _, callErr := procShellExecuteW.Call(
+			0,
+			uintptr(unsafe.Pointer(verbPtr)),
+			uintptr(unsafe.Pointer(targetPtr)),
+			0,
+			0,
+			swShowNormal,
+		)
+		if r <= 32 {
+			errCh <- fmt.Errorf("ShellExecuteW code=%d err=%v", r, callErr)
+			return
+		}
+		errCh <- nil
+	}()
+	return <-errCh
+}
+
+func findInstalledBrowserWindows() string {
+	pf := os.Getenv("ProgramFiles")
+	pf86 := os.Getenv("ProgramFiles(x86)")
+	localApp := os.Getenv("LOCALAPPDATA")
+	candidates := []string{}
+	add := func(base, rel string) {
+		if strings.TrimSpace(base) != "" {
+			candidates = append(candidates, filepath.Join(base, rel))
+		}
+	}
+	add(pf, `Google\Chrome\Application\chrome.exe`)
+	add(pf86, `Google\Chrome\Application\chrome.exe`)
+	add(localApp, `Google\Chrome\Application\chrome.exe`)
+	add(pf86, `Microsoft\Edge\Application\msedge.exe`)
+	add(pf, `Microsoft\Edge\Application\msedge.exe`)
+	add(pf, `Mozilla Firefox\firefox.exe`)
+	add(pf86, `Mozilla Firefox\firefox.exe`)
+	add(pf, `BraveSoftware\Brave-Browser\Application\brave.exe`)
+	add(localApp, `BraveSoftware\Brave-Browser\Application\brave.exe`)
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	for _, name := range []string{"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"} {
+		if p, err := exec.LookPath(name); err == nil && p != "" {
+			return p
+		}
+	}
+	return ""
 }

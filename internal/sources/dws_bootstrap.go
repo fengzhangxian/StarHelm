@@ -3,6 +3,8 @@ package sources
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -15,8 +17,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,8 +40,39 @@ var dwsReleaseAPIs = []struct {
 
 var (
 	dwsLoginInFlight   atomic.Bool
+	dwsLoginMu         sync.Mutex
+	dwsLoginCancel     context.CancelFunc
 	dwsInstallInFlight atomic.Bool
+	dwsURLRe           = regexp.MustCompile(`https?://[^\s"'<>]+`)
 )
+
+// ErrDWSLoginCancelled indicates the user cancelled an in-progress DingTalk dws QR login wait.
+var ErrDWSLoginCancelled = errors.New("已取消钉钉扫码授权")
+
+// CancelDWSLogin terminates an in-progress dws login subprocess so the user can retry immediately.
+func CancelDWSLogin() bool {
+	dwsLoginMu.Lock()
+	cancel := dwsLoginCancel
+	dwsLoginMu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+func extractFirstHTTPURL(line string) string {
+	m := dwsURLRe.FindString(line)
+	if m == "" {
+		return ""
+	}
+	m = strings.TrimRight(m, ".,;)]}>\"'")
+	u, err := url.Parse(m)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return u.String()
+}
 
 // ManagedDWSPath returns StarHelm's own app-managed dws binary path.
 func ManagedDWSPath(dataRoot string) string {
@@ -366,31 +401,126 @@ func InvalidateDWSProbeCache() {
 // StartDWSLogin launches `dws auth login --recommend` in the background so the user's browser opens
 // directly to DingTalk's QR scan authorization page. When login finishes, onDone is invoked with the fresh DWSStatus.
 func StartDWSLogin(parentCtx context.Context, cfg domain.AppSettings, onDone func(st domain.DWSStatus, err error)) error {
+	return StartDWSLoginWithHooks(parentCtx, cfg, nil, nil, onDone)
+}
+
+// StartDWSLoginWithHooks launches `dws auth login --recommend --no-browser`, streams its stdout/stderr to capture
+// the exact DingTalk OAuth URL immediately, opens it via StarHelm's native openBrowser hook (bypassing dws's
+// hidden-console rundll32 launch issues on Windows), and emits onURL so the UI can offer Copy/Reopen/Cancel fallback.
+func StartDWSLoginWithHooks(
+	parentCtx context.Context,
+	cfg domain.AppSettings,
+	openBrowser func(string) error,
+	onURL func(authURL string, openErr error),
+	onDone func(st domain.DWSStatus, err error),
+) error {
 	bin := FindDWSBinary(cfg.DWSPath)
 	if bin == "" {
 		return errors.New("未检测到 dws 组件，请先点击「一键下载安装 dws」")
 	}
 	if !dwsLoginInFlight.CompareAndSwap(false, true) {
-		return errors.New("钉钉扫码授权正在进行中，请在已打开的浏览器页面完成扫码确认")
+		return errors.New("钉钉扫码授权正在进行中，请在已打开的浏览器页面完成扫码确认，或点击「取消」重试")
 	}
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
-	go func() {
-		defer dwsLoginInFlight.Store(false)
-		lCtx, cancel := context.WithTimeout(parentCtx, 3*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(lCtx, bin, "auth", "login", "--recommend")
+	var userCancelled atomic.Bool
+	flowCtx, flowCancel := context.WithCancel(parentCtx)
+	dwsLoginMu.Lock()
+	dwsLoginCancel = func() {
+		userCancelled.Store(true)
+		flowCancel()
+	}
+	dwsLoginMu.Unlock()
+
+	runOnce := func(ctx context.Context, suppressBrowser bool) (string, bool, error) {
+		args := []string{"auth", "login", "--recommend"}
+		if suppressBrowser {
+			args = append(args, "--no-browser")
+		}
+		cmd := exec.CommandContext(ctx, bin, args...)
 		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.CombinedOutput()
+
+		pr, pw := io.Pipe()
+		cmd.Stdout = pw
+		cmd.Stderr = pw
+		if err := cmd.Start(); err != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+			return "", false, err
+		}
+
+		var buf bytes.Buffer
+		var urlSeen bool
+		scanDone := make(chan struct{})
+		go func() {
+			defer close(scanDone)
+			sc := bufio.NewScanner(pr)
+			sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+			for sc.Scan() {
+				ln := sc.Text()
+				if buf.Len() < 64*1024 {
+					buf.WriteString(ln)
+					buf.WriteByte('\n')
+				}
+				if !urlSeen {
+					if authURL := extractFirstHTTPURL(ln); authURL != "" {
+						urlSeen = true
+						var openErr error
+						if suppressBrowser && openBrowser != nil {
+							openErr = openBrowser(authURL)
+						}
+						if onURL != nil {
+							onURL(authURL, openErr)
+						}
+					}
+				}
+			}
+		}()
+
+		waitErr := cmd.Wait()
+		_ = pw.Close()
+		<-scanDone
+		_ = pr.Close()
+		return buf.String(), urlSeen, waitErr
+	}
+
+	go func() {
+		defer func() {
+			dwsLoginMu.Lock()
+			dwsLoginCancel = nil
+			dwsLoginMu.Unlock()
+			flowCancel()
+			dwsLoginInFlight.Store(false)
+		}()
+
+		lCtx, cancel := context.WithTimeout(flowCtx, 3*time.Minute)
+		defer cancel()
+
+		useNoBrowser := openBrowser != nil
+		out, urlSeen, err := runOnce(lCtx, useNoBrowser)
+		if useNoBrowser && !urlSeen && err != nil && !userCancelled.Load() &&
+			strings.Contains(strings.ToLower(out), "unknown flag") && strings.Contains(out, "--no-browser") {
+			// Backward-compatible fallback for older dws binaries without --no-browser
+			out, _, err = runOnce(lCtx, false)
+		}
+
 		if parentCtx.Err() != nil {
+			return
+		}
+		if userCancelled.Load() {
+			InvalidateDWSProbeCache()
+			st := ProbeDWS(parentCtx, cfg)
+			if onDone != nil {
+				onDone(st, ErrDWSLoginCancelled)
+			}
 			return
 		}
 		InvalidateDWSProbeCache()
 		st := ProbeDWS(parentCtx, cfg)
 		if err != nil && !st.Ready {
-			msg := parseDWSErrorHint(string(out), err)
+			msg := parseDWSErrorHint(out, err)
 			if onDone != nil {
 				onDone(st, fmt.Errorf("钉钉扫码登录未完成：%s", msg))
 			}

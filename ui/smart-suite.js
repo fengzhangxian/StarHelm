@@ -3462,12 +3462,90 @@
       }
       return;
     }
+    if (target.id === 'obInstallDwsBtn') {
+      captureOnboardingInputs();
+      if (core?.ui?.dwsInstalling) return;
+      core.ui.dwsInstalling = true;
+      renderOnboardingModal();
+      toast('正在自动下载安装 dws（优先官方镜像），请稍候...');
+      try {
+        const r = await callBackend('installDWS');
+        core.ui.dwsInstalling = false;
+        if (r?.snapshot) core?.setSnapshot(r.snapshot);
+        toast(`dws ${r?.install?.version || ''} 安装成功`);
+        renderOnboardingModal();
+      } catch (err) {
+        core.ui.dwsInstalling = false;
+        toast('安装 dws 失败：' + errMsg(err), 'warn');
+        renderOnboardingModal();
+      }
+      return;
+    }
+    if (target.id === 'obLoginDwsBtn') {
+      captureOnboardingInputs();
+      if (core?.ui?.dwsLoggingIn) return;
+      core.ui.dwsLoggingIn = true;
+      core.ui.dwsLoginURL = '';
+      core.ui.dwsLoginOpenErr = '';
+      renderOnboardingModal();
+      try {
+        await callBackend('startDWSLogin');
+        toast('正在拉起浏览器打开钉钉扫码授权页...');
+      } catch (err) {
+        core.ui.dwsLoggingIn = false;
+        core.ui.dwsLoginURL = '';
+        core.ui.dwsLoginOpenErr = '';
+        toast(errMsg(err), 'warn');
+        renderOnboardingModal();
+      }
+      return;
+    }
+    if (target.id === 'obDidaOAuthBtn') {
+      captureOnboardingInputs();
+      if (core?.ui?.didaOAuthInFlight) return;
+      core.ui.didaOAuthInFlight = true;
+      core.ui.didaOAuthURL = '';
+      core.ui.didaOAuthOpenErr = '';
+      renderOnboardingModal();
+      toast('正在向滴答清单请求授权链接...');
+      try {
+        const snap = await callBackend('startDidaOAuth');
+        core.ui.didaOAuthInFlight = false;
+        core.ui.didaOAuthURL = '';
+        core.ui.didaOAuthOpenErr = '';
+        if (snap) core?.setSnapshot(snap);
+        toast('滴答清单授权成功，已完成同步！');
+        renderOnboardingModal();
+      } catch (err) {
+        core.ui.didaOAuthInFlight = false;
+        core.ui.didaOAuthURL = '';
+        core.ui.didaOAuthOpenErr = '';
+        const msg = errMsg(err);
+        toast(msg.includes('已取消') ? msg : '滴答授权未完成：' + msg, 'warn');
+        renderOnboardingModal();
+      }
+      return;
+    }
+    if (target.id === 'obAddRepoBtn') {
+      captureOnboardingInputs();
+      await runGuarded('ob:addRepo', target, async () => {
+        try {
+          const snap = await callBackend('addRepo');
+          if (snap) core?.setSnapshot(snap);
+          renderOnboardingModal();
+        } catch (err) {
+          const msg = errMsg(err);
+          if (!msg.includes('取消')) toast('添加目录失败：' + msg, 'warn');
+        }
+      }, '选择目录中…');
+      return;
+    }
     const obOpenSet = target.closest('[data-ob-open-settings]');
     if (obOpenSet) {
       captureOnboardingInputs();
       S.obReturnOnSettingsClose = true;
       closeModal($('#onboardingModal'));
-      core?.openSettingsModal?.(obOpenSet.dataset.obOpenSettings);
+      core?.openSettingsModal?.(obOpenSet.dataset.obOpenSettings, obOpenSet.dataset.obOpenFocus || '');
       return;
     }
 
@@ -3815,6 +3893,16 @@
     if ($('#obCloudKey')) S.obCloudKey = $('#obCloudKey').value.trim();
     if ($('#obCloudModel')) S.obCloudModel = $('#obCloudModel').value.trim();
     if ($('#obApplyTplCb')) S.obApplyTemplates = Boolean($('#obApplyTplCb').checked);
+    if ($('#obDtSelfAliases')) S.obDtSelfAliases = $('#obDtSelfAliases').value.trim();
+    if ($('#obDtWatchGroups')) S.obDtWatchGroups = $('#obDtWatchGroups').value.trim();
+    if ($('#obAutostartCb')) S.obAutostart = Boolean($('#obAutostartCb').checked);
+  }
+
+  function refreshOnboardingIfOpen() {
+    if ($('#onboardingModal')?.classList.contains('open')) {
+      captureOnboardingInputs();
+      renderOnboardingModal();
+    }
   }
 
   function onSettingsModalClosed() {
@@ -3837,6 +3925,9 @@
     S.obImportedFeatures = null;
     const hasCustomTpls = Array.isArray(cfg.promptTemplates) && cfg.promptTemplates.length > 0;
     S.obApplyTemplates = !allowClose || !hasCustomTpls;
+    S.obDtSelfAliases = (cfg.dingTalkSelfAliases || []).join(', ');
+    S.obDtWatchGroups = (cfg.dingTalkWatchGroups || []).join(', ');
+    S.obAutostart = Boolean(cfg.autostartEnabled);
     S.obCloudProto = cfg.cloudAiProtocol || 'openai';
     S.obCloudBase = cfg.cloudAiBaseUrl || cfg.polishBaseUrl || '';
     S.obCloudKey = '';
@@ -3869,11 +3960,16 @@
         if (S.obCloudBase) payload.cloudAiBaseUrl = S.obCloudBase;
         if (S.obCloudKey) payload.cloudAiApiKey = S.obCloudKey;
         if (S.obCloudModel) payload.cloudAiModel = S.obCloudModel;
+        const aliases = String(S.obDtSelfAliases || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+        if (aliases.length) payload.dingTalkSelfAliases = aliases;
+        const groups = String(S.obDtWatchGroups || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+        if (groups.length) payload.dingTalkWatchGroups = groups;
+        if (typeof S.obAutostart === 'boolean') payload.autostartEnabled = S.obAutostart;
       }
       const snap = await callBackend('applyRoleProfile', payload);
       if (snap) core?.setSnapshot(snap);
       closeModal($('#onboardingModal'));
-      toast('配置已生效，欢迎使用星舵！随时可在「设置 → 模式与协作」调整');
+      toast(skipped ? '已跳过引导；如钉钉或来源有未就绪项，底部状态栏会标出并支持点击直达设置' : '配置已生效，欢迎使用星舵！随时可在「设置 → 模式与协作」调整');
     } catch (err) {
       toast('保存引导配置失败：' + errMsg(err), 'warn');
     } finally {
@@ -3898,10 +3994,26 @@
     const yxReady = findSrc('yunxiao').ready;
     const cliReadyCnt = stations.filter(s => s.id !== 'cloud_ai' && !s.isCustom && s.ready).length;
 
+    const dwsSt = core?.ui?.snap?.dwsStatus || {};
+    const dwsInstalled = Boolean(dwsSt.path);
+    const dwsReady = Boolean(dwsSt.ready);
+    const dwsUserName = String(dwsSt.userName || '').trim();
+    const dwsInstalling = Boolean(core?.ui?.dwsInstalling);
+    const dwsLoggingIn = Boolean(core?.ui?.dwsLoggingIn);
+    const dwsLoginURL = String(core?.ui?.dwsLoginURL || '');
+    const dwsLoginOpenErr = String(core?.ui?.dwsLoginOpenErr || '');
+    const didaInFlight = Boolean(core?.ui?.didaOAuthInFlight);
+    const didaOAuthURL = String(core?.ui?.didaOAuthURL || '');
+    const didaOAuthOpenErr = String(core?.ui?.didaOAuthOpenErr || '');
+    const repos = cfg.repos || [];
+    const hasCloudConfigured = Boolean((S.obCloudBase || cfg.cloudAiBaseUrl) && (S.obCloudKey || cfg.hasCloudAiApiKey));
+    const hasAnyAI = cliReadyCnt > 0 || hasCloudConfigured;
+    const isPortable = Boolean(core?.ui?.appInfo?.portable);
+
     const steps = [
       { n: 1, title: '选择你的岗位模式' },
       { n: 2, title: '接入消息与待办' },
-      { n: 3, title: '配置 AI 助手' },
+      { n: 3, title: 'AI 助手与工作区' },
     ];
 
     let bodyHtml = '';
@@ -3929,21 +4041,59 @@
           <span>同时装载该岗位的常用 AI 快捷指令模板（推荐）</span>
         </label>`;
     } else if (S.obStep === 2) {
+      const dtStatusBadge = dwsReady
+        ? `<span style="color:var(--ok)">已登录${dwsSt.corpName ? ' · ' + esc(dwsSt.corpName) : ''}${dwsUserName ? ' · ' + esc(dwsUserName) : ''}</span>`
+        : (dwsInstalled ? '<span style="color:var(--warn)">待扫码授权</span>' : '未安装 dws');
       bodyHtml = `
-        <div class="sm-muted">所有来源都是可选的——你可以先跳过直接当「本地待办 + AI 助手」使用，之后随时到设置页补充。</div>
-        <div class="ob-src-card">
-          <div class="ob-src-info">
-            <strong>钉钉消息自动建待办 · ${dtReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
-            <span>自动识别群聊 @我 与私聊任务，支持一键 AI 润色后直接回复钉钉。</span>
+        <div class="sm-muted">可直接在这里完成授权与关键项填写；所有来源也都可以先跳过，之后随时在设置页或底部状态栏补配。</div>
+        <div class="ob-sub-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div class="ob-src-info">
+              <strong>钉钉消息自动建待办 · ${dtStatusBadge}</strong>
+              <span>自动识别群聊 @我 与私聊任务，支持一键 AI 润色后直接回复钉钉。</span>
+            </div>
+            <div class="ob-src-acts">
+              ${!dwsInstalled ? `<button type="button" class="btn primary" id="obInstallDwsBtn" ${dwsInstalling ? 'disabled' : ''}>${dwsInstalling ? '正在安装 dws...' : '一键安装 dws'}</button>` : ''}
+              ${dwsInstalled && !dwsReady ? `<button type="button" class="btn primary" id="obLoginDwsBtn" ${dwsLoggingIn ? 'disabled' : ''}>${dwsLoggingIn ? '等待浏览器扫码...' : '浏览器扫码登录'}</button>` : ''}
+              <button type="button" class="btn" data-ob-open-settings="dingtalk">高级设置</button>
+            </div>
           </div>
-          <button type="button" class="btn" data-ob-open-settings="dingtalk">${dtReady ? '查看配置' : '去扫码 / 配置'}</button>
+          ${dwsLoggingIn ? `
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:2px">
+              ${dwsLoginURL ? `<button type="button" class="btn" id="btnDwsReopenAuth" style="height:24px;font-size:11px">重新打开浏览器</button><button type="button" class="btn" id="btnDwsCopyAuth" style="height:24px;font-size:11px">复制授权链接</button>` : ''}
+              <button type="button" class="btn" id="btnDwsCancelAuth" style="height:24px;font-size:11px">取消</button>
+              <span style="font-size:11px;color:${dwsLoginOpenErr ? 'var(--warn)' : 'var(--text-3)'}">${dwsLoginOpenErr ? esc(dwsLoginOpenErr) : (dwsLoginURL ? '浏览器未弹出时可复制链接手动打开扫码' : '正在获取钉钉授权链接...')}</span>
+            </div>` : ''}
+          <div class="s-grid-2" style="padding-top:4px;border-top:1px solid var(--line)">
+            <div class="s-field">
+              <label><span>本人称呼别名（重要 · 防自回复误建待办）</span></label>
+              <input class="native-input" id="obDtSelfAliases" style="height:28px" value="${esc(S.obDtSelfAliases || '')}" placeholder="${dwsUserName ? `已自动识别「${esc(dwsUserName)}」，可补花名如：老王, 小王` : '例如：张三, 小张（逗号分隔）'}" />
+              ${dwsUserName ? `<span style="font-size:10.5px;color:var(--ok)">已自动识别钉钉姓名「${esc(dwsUserName)}」兜底，可按需补充花名/简称</span>` : `<span style="font-size:10.5px;color:var(--text-3)">扫码后会自动读取钉钉姓名，也可提前填写常用称呼</span>`}
+            </div>
+            <div class="s-field">
+              <label><span>重点关注群（可选 · 不 @我 也会关注）</span></label>
+              <input class="native-input" id="obDtWatchGroups" style="height:28px" value="${esc(S.obDtWatchGroups || '')}" placeholder="例如：研发沟通群, 线上告警群" />
+              <span style="font-size:10.5px;color:var(--text-3)">逗号分隔；留空则默认监听 @我、单聊和已有待办群</span>
+            </div>
+          </div>
         </div>
-        <div class="ob-src-card">
-          <div class="ob-src-info">
-            <strong>滴答清单双向同步 · ${didaReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
-            <span>同步清单任务与截止时间，在星舵里修改时间或完结会双向回写滴答。</span>
+        <div class="ob-sub-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div class="ob-src-info">
+              <strong>滴答清单双向同步 · ${didaReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
+              <span>同步清单任务与截止时间，在星舵里修改时间或完结会双向回写滴答。</span>
+            </div>
+            <div class="ob-src-acts">
+              ${!didaReady ? `<button type="button" class="btn primary" id="obDidaOAuthBtn" ${didaInFlight ? 'disabled' : ''}>${didaInFlight ? (didaOAuthURL ? '等待浏览器授权...' : '正在获取链接...') : '浏览器一键授权'}</button>` : ''}
+              <button type="button" class="btn" data-ob-open-settings="dida">${didaReady ? '查看配置' : '高级设置'}</button>
+            </div>
           </div>
-          <button type="button" class="btn" data-ob-open-settings="dida">${didaReady ? '查看配置' : '去授权'}</button>
+          ${didaInFlight ? `
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:2px">
+              ${didaOAuthURL ? `<button type="button" class="btn" id="btnDidaReopenAuth" style="height:24px;font-size:11px">重新打开浏览器</button><button type="button" class="btn" id="btnDidaCopyAuth" style="height:24px;font-size:11px">复制授权链接</button>` : ''}
+              <button type="button" class="btn" id="btnDidaCancelAuth" style="height:24px;font-size:11px">取消</button>
+              <span style="font-size:11px;color:${didaOAuthOpenErr ? 'var(--warn)' : 'var(--text-3)'}">${didaOAuthOpenErr ? esc(didaOAuthOpenErr) : (didaOAuthURL ? '浏览器未弹出时可复制链接手动打开授权' : '正在连接滴答清单授权服务...')}</span>
+            </div>` : ''}
         </div>
         ${featMap.yunxiaoSource ? `
         <div class="ob-src-card">
@@ -3957,14 +4107,26 @@
       const testRes = S.obCloudTestRes;
       bodyHtml = `
         ${S.obRole === 'dev' ? `
-          <div class="ob-src-card">
-            <div class="ob-src-info">
-              <strong>本地研发工位（Orca / Claude / Codex / AGY 等）</strong>
-              <span>当前已探测到 ${cliReadyCnt} 个可用本地工位；下方也可顺手配置一个免环境的云端 AI 助手备用。</span>
+          <div class="ob-sub-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div class="ob-src-info">
+                <strong>本地研发工位（Orca / Claude / Codex / AGY 等）</strong>
+                <span>当前已探测到 ${cliReadyCnt} 个可用本地工位；下方也可配置免环境的云端 AI 助手备用。</span>
+              </div>
+              <button type="button" class="btn" data-ob-open-settings="stations">管理工位</button>
             </div>
-            <button type="button" class="btn" data-ob-open-settings="stations">管理工位</button>
+            <div style="padding-top:6px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <span style="font-size:12px;font-weight:600;color:var(--text-1)">常用本地代码仓库（跨平台目录选择 · 派发任务默认工作区）</span>
+                <button type="button" class="btn" id="obAddRepoBtn" style="height:25px;font-size:11.5px">+ 添加项目目录</button>
+              </div>
+              ${repos.length
+                ? `<div class="ob-repo-chips">${repos.slice(0, 6).map(r => `<span class="ob-repo-chip" title="${esc(r.path)}">${esc(r.name || r.path)}</span>`).join('')}${repos.length > 6 ? `<span class="sm-muted">等共 ${repos.length} 个</span>` : ''}</div>`
+                : `<span class="sm-muted">尚未添加本机代码目录；添加后派发研发任务会自动定位工作区并启用行级 Diff 与发版中心。</span>`}
+            </div>
           </div>` : `
           <div class="sm-muted">填写一个大模型 API 接口（如公司统一中转地址、DeepSeek、OpenAI 或 Anthropic），无需安装任何开发软件就能直接让 AI 帮你写文档、理需求、拆待办与起草回复。</div>`}
+        ${!hasAnyAI ? `<div style="font-size:11.5px;color:var(--warn);padding:7px 10px;border-radius:7px;border:1px solid rgba(var(--warn-rgb),0.36);background:rgba(var(--warn-rgb),0.08)">当前未检测到可用的本机 CLI 工位，建议配置下方云端 AI 接口，否则钉钉消息智能建待办和 AI 助手将无法运行。</div>` : ''}
         <div class="s-grid-2">
           <div class="s-field">
             <label><span>接口协议</span></label>
@@ -3988,9 +4150,16 @@
             <input class="native-input" id="obCloudKey" type="password" value="${esc(S.obCloudKey)}" placeholder="${cfg.hasCloudAiApiKey ? '已保存密钥（留空保持不变）' : '输入 API Key（可留空稍后填）'}" />
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn" id="obTestCloudBtn" ${S.obCloudTesting ? 'disabled' : ''}>${S.obCloudTesting ? '测试中…' : '测试连通性'}</button>
-          ${testRes ? `<span style="font-size:11.5px;color:${testRes.ok ? 'var(--ok)' : 'var(--danger)'}">${testRes.ok ? `✓ 连通成功（${esc(testRes.model || '')} · ${testRes.latencyMs || 0}ms）` : `✕ ${esc(testRes.error || '连接失败')}`}</span>` : ''}
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn" id="obTestCloudBtn" ${S.obCloudTesting ? 'disabled' : ''}>${S.obCloudTesting ? '测试中…' : '测试连通性'}</button>
+            ${testRes ? `<span style="font-size:11.5px;color:${testRes.ok ? 'var(--ok)' : 'var(--danger)'}">${testRes.ok ? `✓ 连通成功（${esc(testRes.model || '')} · ${testRes.latencyMs || 0}ms）` : `✕ ${esc(testRes.error || '连接失败')}`}</span>` : ''}
+          </div>
+          ${!isPortable ? `
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
+              <input type="checkbox" id="obAutostartCb" ${S.obAutostart ? 'checked' : ''} />
+              <span>开机自动静默启动（跨平台后台持续收消息）</span>
+            </label>` : ''}
         </div>`;
     }
 
@@ -5812,6 +5981,7 @@
     loadQualityRadar,
     openWorktreeCleanModal,
     openOnboardingWizard,
+    refreshOnboardingIfOpen,
     onSettingsModalClosed,
     renderAutomationTemplatesSlot,
     loadAutomationTemplates,

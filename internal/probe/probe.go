@@ -1666,7 +1666,12 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 		yx.Unconfigured = true
 		yx.Detail = "未接入（可选，如需同步云效可在「设置 → 云效」填写端点）"
 	} else if err := p.pingMCP(ctx, yxURL, cfg.YunxiaoToken, ""); err != nil {
-		yx.Reason = fmt.Sprintf("连接未就绪：%v", err)
+		errLow := strings.ToLower(err.Error())
+		if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "forbidden") {
+			yx.Reason = "云效访问令牌无效或已过期，请在「设置 → 云效」更新访问令牌"
+		} else {
+			yx.Reason = fmt.Sprintf("云效连接未就绪：%v", err)
+		}
 		yx.LastError = err.Error()
 	} else {
 		yx.Ready = true
@@ -1684,7 +1689,12 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 		dida.Unconfigured = true
 		dida.Detail = "未接入（可选，可在「设置 → 滴答清单」一键浏览器授权或填入令牌）"
 	} else if err := p.pingMCP(ctx, didaURL, cfg.DidaToken, cfg.DidaMCPHeaders); err != nil {
-		dida.Reason = fmt.Sprintf("连接未就绪：%v", err)
+		errLow := strings.ToLower(err.Error())
+		if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "token") {
+			dida.Reason = "滴答授权令牌已失效或过期，请重新点击「浏览器一键授权登录滴答清单」"
+		} else {
+			dida.Reason = fmt.Sprintf("滴答清单连接未就绪：%v", err)
+		}
 		dida.LastError = err.Error()
 	} else {
 		dida.Ready = true

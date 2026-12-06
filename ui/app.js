@@ -179,6 +179,11 @@
     lbMeta: null, // { localPath, taskId, mediaId }
     dwsInstalling: false,
     dwsLoggingIn: false,
+    dwsLoginURL: '',
+    dwsLoginOpenErr: '',
+    didaOAuthInFlight: false,
+    didaOAuthURL: '',
+    didaOAuthOpenErr: '',
     appearanceSig: '',
     snapSeq: 0,
     saveSeq: 0,
@@ -2763,10 +2768,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const devMode = isDevProfile();
       const cpLbl = devMode ? '卡点' : '待补充';
       const revLbl = tLbl('review');
-      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}`;
+      const dtIssues = ui.snap.dingTalkRuntime?.issues || [];
+      const dtErrIssue = dtIssues.find(x => x.severity === 'error');
+      const dtWarnIssue = dtIssues.find(x => x.severity === 'warn' && x.code !== 'dws_missing');
+      const dtTopIssue = dtErrIssue || dtWarnIssue || null;
+      const srcErrOf = id => (sources || []).find(s => s.id === id && !s.ready && !s.unconfigured && (s.lastError || s.reason));
+      const didaErrSrc = srcErrOf('dida365');
+      const yxErrSrc = canFeature('yunxiaoSource') ? srcErrOf('yunxiao') : null;
+      const didaFocus = didaErrSrc ? ((/401|403|token|授权|令牌/i.test(didaErrSrc.reason + ' ' + didaErrSrc.lastError) || !settings.didaEndpoint || settings.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp') : '';
+      const yxFocus = yxErrSrc ? (/401|403|token|令牌|unauth/i.test(yxErrSrc.reason + ' ' + yxErrSrc.lastError) ? 'setYxTok' : 'setYxEp') : '';
+      const noAiReady = (stations || []).length > 0 && !(stations || []).some(s => s.ready);
+      const aiFixTab = canFeature('cliStations') ? 'stations' : 'profile';
+      const aiFixFocus = canFeature('cliStations') ? 'btnReprobe' : 'setCloudBase';
+      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}|dt:${dtTopIssue ? dtTopIssue.code + ':' + dtTopIssue.severity : ''}|dida:${didaErrSrc ? 1 : 0}|yx:${yxErrSrc ? 1 : 0}|ai:${noAiReady ? 1 : 0}`;
       if (pillHost.dataset.sig !== sig) {
         pillHost.dataset.sig = sig;
         pillHost.innerHTML = [
+          dtTopIssue ? `<button type="button" class="tb-stat-pill ${dtTopIssue.severity === 'error' ? 'is-danger' : 'is-warn'}" data-open-stab="${esc(dtTopIssue.actionTab || 'dingtalk')}" data-open-focus="${esc(dtTopIssue.actionFocus || '')}" title="${esc(dtTopIssue.detail || dtTopIssue.title)}（点击直达修复）"><i class="s-dot ${dtTopIssue.severity === 'error' ? 'err pulse' : 'warn'}"></i>钉钉${dtTopIssue.severity === 'error' ? '异常' : '提示'} · ${esc(dtTopIssue.title)}</button>` : '',
+          didaErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="dida" data-open-focus="${didaFocus}" title="${esc(didaErrSrc.reason || didaErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>滴答异常</button>` : '',
+          yxErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="yunxiao" data-open-focus="${yxFocus}" title="${esc(yxErrSrc.reason || yxErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>云效异常</button>` : '',
+          noAiReady && !dtTopIssue?.code?.includes('no_ai') ? `<button type="button" class="tb-stat-pill is-warn" data-open-stab="${aiFixTab}" data-open-focus="${aiFixFocus}" title="当前没有可用的本机 CLI 工位或云端 AI 助手，点击前往安装或配置"><i class="s-dot warn"></i>未配置 AI</button>` : '',
           cpCnt ? `<button type="button" class="tb-stat-pill is-warn" data-jump-task="${esc(firstCp.id)}" title="有 ${cpCnt} 条任务${devMode ? '需要你拍板' : '需要你补充确认'}（点击直达）"><i class="s-dot warn pulse"></i>${cpCnt} ${esc(cpLbl)}</button>` : '',
           revCnt ? `<button type="button" class="tb-stat-pill is-ok" data-jump-task="${esc(firstRev.id)}" title="有 ${revCnt} 条任务${esc(revLbl)}（点击直达）"><i class="s-dot ok"></i>${revCnt} ${esc(revLbl)}</button>` : ''
         ].join('');
@@ -2796,16 +2817,46 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       dockReadyEl.innerHTML = dockReadyHtml;
     }
 
-    // Bottom status bar source health (hide disabled sources like Yunxiao in Ops mode; calm muted dot for optional unconfigured sources!)
+    // Bottom status bar source & AI health (calm muted dot for optional unconfigured sources; clear clickable alert for any broken source or missing AI!)
     const visibleSources = (sources || []).filter(src => !(src.id === 'yunxiao' && !canFeature('yunxiaoSource')));
-    const srcHtml = visibleSources.map(src => {
+    const dtIssuesAll = ui.snap.dingTalkRuntime?.issues || [];
+    const dtErrSt = dtIssuesAll.find(x => x.severity === 'error');
+    const dtWarnSt = dtIssuesAll.find(x => x.severity === 'warn' && x.code !== 'dws_missing');
+    const renderDtIssueBtn = iss => {
+      const isErr = iss.severity === 'error';
+      const dot = isErr ? 'err pulse' : 'warn';
+      const lbl = isErr ? `钉钉异常 · ${iss.title}` : `钉钉 · ${iss.title}`;
+      const tip = `${iss.title}：${iss.detail}（点击直接定位到需要修复的设置）`;
+      return `<button class="st-btn ${isErr ? 'is-issue-err' : 'is-issue-warn'}" data-open-stab="${esc(iss.actionTab || 'dingtalk')}" data-open-focus="${esc(iss.actionFocus || '')}" title="${esc(tip)}" style="display:inline-flex;align-items:center;gap:5px"><i class="s-dot ${dot}"></i>${esc(lbl)}</button>`;
+    };
+    const srcParts = visibleSources.map(src => {
       const isUnconf = Boolean(src.unconfigured) || (!src.ready && !src.lastError && !src.reason);
+      if (src.id === 'dingtalk_t3' && (dtErrSt || dtWarnSt)) {
+        return renderDtIssueBtn(dtErrSt || dtWarnSt);
+      }
+      const tab = src.id === 'dida365' ? 'dida' : src.id === 'yunxiao' ? 'yunxiao' : 'dingtalk';
+      if (!src.ready && !isUnconf) {
+        const rawErr = `${src.reason || ''} ${src.lastError || ''}`;
+        const focusId = src.id === 'dida365'
+          ? ((/401|403|token|授权|令牌/i.test(rawErr) || !settings.didaEndpoint || settings.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp')
+          : (src.id === 'yunxiao' ? (/401|403|token|令牌|unauth/i.test(rawErr) ? 'setYxTok' : 'setYxEp') : 'btnLoginDWS');
+        const tip = `${src.reason || src.lastError || '连接异常'}（点击直接定位到需要修复的设置）`;
+        return `<button class="st-btn is-issue-err" data-open-stab="${tab}" data-open-focus="${focusId}" title="${esc(tip)}" style="display:inline-flex;align-items:center;gap:5px"><i class="s-dot err pulse"></i>${esc(src.name)}异常</button>`;
+      }
       const dot = src.ready ? 'ok' : (isUnconf ? 'muted' : 'err');
       const ts = src.lastSuccessAt ? ` · 最近成功 ${new Date(src.lastSuccessAt).toTimeString().slice(0, 8)}` : '';
       const title = (src.detail || src.reason || (isUnconf ? '未接入（可选）' : '')) + ts + '（点击按需配置）';
-      const tab = src.id === 'dida365' ? 'dida' : src.id === 'yunxiao' ? 'yunxiao' : 'dingtalk';
       return `<button class="st-btn" data-open-stab="${tab}" title="${esc(title)}" style="display:inline-flex;align-items:center;gap:5px"><i class="s-dot ${dot}"></i>${esc(src.name)}</button>`;
-    }).join('');
+    });
+    if ((dtErrSt || dtWarnSt) && !visibleSources.some(s => s.id === 'dingtalk_t3')) {
+      srcParts.push(renderDtIssueBtn(dtErrSt || dtWarnSt));
+    }
+    if ((stations || []).length > 0 && readyCnt === 0) {
+      const aiTab = canFeature('cliStations') ? 'stations' : 'profile';
+      const aiFocus = canFeature('cliStations') ? 'btnReprobe' : 'setCloudBase';
+      srcParts.push(`<button class="st-btn is-issue-warn" data-open-stab="${aiTab}" data-open-focus="${aiFocus}" title="当前未检测到可用的本机 CLI 工位或云端 AI 接口，点击前往配置" style="display:inline-flex;align-items:center;gap:5px"><i class="s-dot warn"></i>AI 工位未就绪</button>`);
+    }
+    const srcHtml = srcParts.join('');
     const srcEl = $('#sbSourceStatus');
     if (srcEl && srcEl.dataset.sig !== srcHtml) {
       srcEl.dataset.sig = srcHtml;
@@ -3525,7 +3576,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       shelved.map(sidebarTaskDigest).join('\n'),
       history.map(sidebarTaskDigest).join('\n'),
       archived.map(sidebarTaskDigest).join('\n'),
-      `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.snap.dwsStatus?.ready ? 1 : 0}:${ui.snap.dwsStatus?.needsAuth ? 1 : 0}:${ui.snap.dwsStatus?.transientError ? 1 : 0}:${ui.snap.dwsStatus?.path ? 1 : 0}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}`
+      `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.snap.dwsStatus?.ready ? 1 : 0}:${ui.snap.dwsStatus?.needsAuth ? 1 : 0}:${ui.snap.dwsStatus?.transientError ? 1 : 0}:${ui.snap.dwsStatus?.path ? 1 : 0}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => x.code).join(',')}`
     ].join('##');
     const inboxDigest = inbox.map(sidebarTaskDigest).join('\n');
     const corePart = uiStatePart + '||' + listsDigest;
@@ -3730,23 +3781,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#sbScroll').classList.toggle('has-batch', ui.batchChecked.length > 0);
     const dwsSt = ui.snap?.dwsStatus || null;
     const dwsDismissed = Boolean(ui.dwsOnboardDismissed) || localStorage.getItem('starhelm_dws_banner_dismissed') === '1';
-    // Only prompt QR re-login when the user actually installed dws; never nag clean PCs that don't use DingTalk!
+    const dtBannerIssues = ui.snap?.dingTalkRuntime?.issues || [];
+    const dtBannerBlocker = dtBannerIssues.find(x => x.severity === 'error') || dtBannerIssues.find(x => x.severity === 'warn' && x.code !== 'dws_missing') || null;
+    // Surface actionable DingTalk anomaly banner whenever dws is installed/configured and blocked (never nag clean PCs without dws!).
     const needDwsSetup = (ui.snap?.settings?.dingTalkMode || 'native_dws') === 'native_dws'
-      && dwsSt && !dwsSt.checking && !dwsSt.ready && !dwsSt.transientError
-      && Boolean(dwsSt.path && dwsSt.needsAuth) && !dwsDismissed;
+      && Boolean(dtBannerBlocker) && !dwsDismissed;
+    const isAuthBlocker = dtBannerBlocker?.code === 'dws_auth';
     const dwsBannerHTML = needDwsSetup ? `
-      <div id="dtOnboardBanner" style="margin:2px 2px 8px;padding:9px 10px;border-radius:10px;background:color-mix(in srgb,var(--accent) 12%,var(--surf-card));border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line));display:flex;flex-direction:column;gap:6px">
+      <div id="dtOnboardBanner" style="margin:2px 2px 8px;padding:9px 10px;border-radius:10px;background:color-mix(in srgb,${dtBannerBlocker.severity === 'error' ? 'var(--danger)' : 'var(--warn)'} 10%,var(--surf-card));border:1px solid color-mix(in srgb,${dtBannerBlocker.severity === 'error' ? 'var(--danger)' : 'var(--warn)'} 34%,var(--line));display:flex;flex-direction:column;gap:6px">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <strong style="font-size:12px;color:var(--text-1)">${dwsSt.path ? '钉钉尚未扫码授权' : '首次使用 · 需安装钉钉组件'}</strong>
-          <button class="icon-btn" type="button" id="btnDismissDwsBanner" style="width:18px;height:18px;font-size:10px" title="稍后在设置里配置">✕</button>
+          <strong style="font-size:12px;color:var(--text-1);display:inline-flex;align-items:center;gap:5px"><i class="s-dot ${dtBannerBlocker.severity === 'error' ? 'err pulse' : 'warn'}"></i>${esc(dtBannerBlocker.title)}</strong>
+          <button class="icon-btn" type="button" id="btnDismissDwsBanner" style="width:18px;height:18px;font-size:10px" title="暂时收起（底部状态栏仍可随时点击修复）">${ICONS.close}</button>
         </div>
-        <div style="font-size:11px;color:var(--text-2);line-height:1.45">${dwsSt.path ? '点击下方打开浏览器扫码授权钉钉，完成后立即自动收消息建待办。' : '当前电脑尚未安装 dws 组件，点击下方自动下载安装并触发扫码登录。'}</div>
+        <div style="font-size:11px;color:var(--text-2);line-height:1.45">${esc(dtBannerBlocker.detail)}</div>
         <div style="display:flex;gap:6px">
-          ${dwsSt.path
+          ${isAuthBlocker
             ? `<button class="btn primary" type="button" id="btnQuickLoginDWS" ${ui.dwsLoggingIn ? 'disabled' : ''} style="flex:1;height:26px;font-size:11.5px;justify-content:center;text-align:center">${ui.dwsLoggingIn ? '等待浏览器扫码...' : '去扫码登录钉钉'}</button>`
-            : `<button class="btn primary" type="button" id="btnQuickInstallLoginDWS" ${ui.dwsInstalling ? 'disabled' : ''} style="flex:1;height:26px;font-size:11.5px;justify-content:center;text-align:center">${ui.dwsInstalling ? '正在下载安装...' : '一键安装并扫码'}</button>`}
-          <button class="btn" type="button" data-open-stab="dingtalk" style="height:26px;padding:0 8px;font-size:11px">设置</button>
+            : `<button class="btn primary" type="button" data-open-stab="${esc(dtBannerBlocker.actionTab || 'dingtalk')}" data-open-focus="${esc(dtBannerBlocker.actionFocus || '')}" style="flex:1;height:26px;font-size:11.5px;justify-content:center;text-align:center">${esc(dtBannerBlocker.actionLabel || '前往修复设置')}</button>`}
+          <button class="btn" type="button" data-open-stab="${esc(dtBannerBlocker.actionTab || 'dingtalk')}" data-open-focus="${esc(dtBannerBlocker.actionFocus || '')}" style="height:26px;padding:0 8px;font-size:11px">设置</button>
         </div>
+        ${ui.dwsLoggingIn ? `
+        <div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:2px">
+          ${ui.dwsLoginURL ? `<button class="btn" type="button" id="btnDwsReopenAuth" style="height:22px;padding:0 7px;font-size:10.5px">重开浏览器</button><button class="btn" type="button" id="btnDwsCopyAuth" style="height:22px;padding:0 7px;font-size:10.5px">复制链接</button>` : ''}
+          <button class="btn" type="button" id="btnDwsCancelAuth" style="height:22px;padding:0 7px;font-size:10.5px">取消</button>
+        </div>` : ''}
       </div>` : '';
     const recentHistory = [];
     const olderHistory = [];
@@ -10529,8 +10587,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function focusSettingsTarget(focusId) {
+    if (!focusId) return;
+    setTimeout(() => {
+      const target = document.getElementById(focusId);
+      if (!target) return;
+      try { target.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
+      const hiEl = target.closest('.s-field, .probe-card') || target;
+      hiEl.classList.remove('s-focus-highlight');
+      void hiEl.offsetWidth;
+      hiEl.classList.add('s-focus-highlight');
+      if (!target.disabled && typeof target.focus === 'function') {
+        try { target.focus({ preventScroll: true }); } catch {}
+      }
+      setTimeout(() => hiEl.classList.remove('s-focus-highlight'), 2200);
+    }, 80);
+  }
+
   // Two-Pane Centered Desktop Settings Modal (Left Nav + Right Detail Pane)
-  function openSettingsModal(tab) {
+  function openSettingsModal(tab, focusId = '') {
     if (!ui.snap?.settings) {
       toast('正在初始化配置，请稍候...');
       return;
@@ -10548,7 +10623,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.settingsDraft = JSON.parse(JSON.stringify(ui.snap.settings));
     openModalLayer($('#settingsModal'));
     renderSettingsModal();
-    setTimeout(() => $('#settingsModal')?.querySelector('.s-nav-item.active, button:not(:disabled), input:not(:disabled)')?.focus(), 40);
+    if (focusId) {
+      focusSettingsTarget(focusId);
+    } else {
+      setTimeout(() => $('#settingsModal')?.querySelector('.s-nav-item.active, button:not(:disabled), input:not(:disabled)')?.focus(), 40);
+    }
   }
 
   function stripZeroValues(val) {
@@ -10824,15 +10903,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
     const repoCnt = (cfg.repos || []).length;
 
+    const dtIssuesNav = ui.snap.dingTalkRuntime?.issues || [];
+    const dtHasErrNav = dtIssuesNav.some(x => x.severity === 'error');
+    const dtHasWarnNav = dtIssuesNav.some(x => x.severity === 'warn' && x.code !== 'dws_missing');
+    const dtNavBadge = dtHasErrNav
+      ? `<span class="s-nav-badge is-err"><i class="s-dot err"></i>异常</span>`
+      : (dtHasWarnNav
+        ? `<span class="s-nav-badge is-warn"><i class="s-dot warn"></i>待补全</span>`
+        : statusBadge(dtSrc, '正常', '未就绪'));
     $('#settingsNav').innerHTML = `
       <div class="s-nav-group">工作模式</div>
       ${navItem('profile', '模式与协作', `<span class="s-nav-badge is-ok">${esc(roleShortLbl)}</span>`)}
       <div class="s-nav-group">来源与凭据（可选）</div>
       ${navItem('dida', '滴答清单', statusBadge(didaSrc, '在线', '待授权'))}
       ${draftFeats.yunxiaoSource ? navItem('yunxiao', '云效', statusBadge(yxSrc, '在线', '异常')) : ''}
-      ${navItem('dingtalk', '钉钉', statusBadge(dtSrc, '正常', '未就绪'))}
+      ${navItem('dingtalk', '钉钉', dtNavBadge)}
       <div class="s-nav-group">${draftFeats.cliStations ? '工位与桌面' : '助手与外观'}</div>
-      ${navItem('stations', draftFeats.cliStations ? '智能体工位' : 'AI 助手', `<span class="s-nav-badge is-mono">${readyStCnt}/${stations.length}</span>`)}
+      ${navItem('stations', draftFeats.cliStations ? '智能体工位' : 'AI 助手', `<span class="s-nav-badge ${readyStCnt === 0 && stations.length > 0 ? 'is-err' : 'is-mono'}">${readyStCnt}/${stations.length}</span>`)}
       ${draftFeats.cliStations ? navItem('mcp_server', '星舵 MCP', `<span class="s-nav-badge is-ok">就绪</span>`) : ''}
       ${draftFeats.codeWorkspace ? navItem('projects', '项目', repoCnt ? `<span class="s-nav-badge is-mono">${repoCnt}</span>` : '') : ''}
       ${navItem('appearance', '外观与主题', '')}
@@ -10967,6 +11054,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button class="btn" id="btnSettingsSync">立即同步</button>
           </div>
         </div>
+        ${!didaSrc.ready && !didaSrc.unconfigured && (didaSrc.reason || didaSrc.lastError) ? `
+          <div class="dt-issue-strip">
+            <div class="dt-issue-row">
+              <div class="dt-issue-txt">
+                <strong><i class="s-dot err" style="margin-right:5px"></i>滴答清单连接异常</strong>
+                <span>${esc(didaSrc.reason || didaSrc.lastError)}</span>
+              </div>
+              <button class="btn primary" type="button" data-focus-setting="${(/401|403|token|授权|令牌/i.test((didaSrc.reason || '') + ' ' + (didaSrc.lastError || '')) || !cfg.didaEndpoint || cfg.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp'}" style="height:24px;font-size:11px;flex-shrink:0">定位修复</button>
+            </div>
+          </div>` : ''}
         <div class="probe-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong><i class="s-dot ${didaSrc.ready ? 'ok' : 'err'}" style="margin-right:6px"></i>${didaSrc.ready ? '已连接' : '未就绪'}${didaSrc.itemCount ? ` · 已采集 ${didaSrc.itemCount} 项` : ''}${esc(ts)}</strong>
@@ -10974,9 +11071,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
           <div style="color:var(--text-2);font-size:11.5px">${esc(didaSrc.detail || didaSrc.reason || '')}</div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:4px">
-            <button class="btn primary" id="btnDidaOAuth">浏览器一键授权登录滴答清单</button>
+            <button class="btn primary" id="btnDidaOAuth" ${ui.didaOAuthInFlight ? 'disabled' : ''}>${ui.didaOAuthInFlight ? (ui.didaOAuthURL ? '等待浏览器授权...' : '正在获取授权链接...') : '浏览器一键授权登录滴答清单'}</button>
+            ${ui.didaOAuthInFlight && ui.didaOAuthURL ? `<button class="btn" type="button" id="btnDidaReopenAuth">重新打开浏览器</button><button class="btn" type="button" id="btnDidaCopyAuth">复制授权链接</button>` : ''}
+            ${ui.didaOAuthInFlight ? `<button class="btn" type="button" id="btnDidaCancelAuth">取消</button>` : ''}
             ${(cfg.hasDidaToken || cfg.didaToken) ? `<button class="btn danger" id="btnClearDidaTok">清除已存令牌</button>` : ''}
           </div>
+          ${ui.didaOAuthInFlight ? `<div style="color:${ui.didaOAuthOpenErr ? 'var(--warn)' : 'var(--text-3)'};font-size:11px;line-height:1.45">${ui.didaOAuthOpenErr ? esc(ui.didaOAuthOpenErr) : (ui.didaOAuthURL ? '如果浏览器没有自动弹出，可点上方「重新打开浏览器」或「复制授权链接」粘贴到浏览器完成授权。' : '正在连接滴答清单授权服务，请稍候...')}</div>` : ''}
         </div>
 
         <div class="s-sec">
@@ -11069,6 +11169,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button class="btn" id="btnSettingsSync">立即同步</button>
           </div>
         </div>
+        ${!yxSrc.ready && !yxSrc.unconfigured && (yxSrc.reason || yxSrc.lastError) ? `
+          <div class="dt-issue-strip">
+            <div class="dt-issue-row">
+              <div class="dt-issue-txt">
+                <strong><i class="s-dot err" style="margin-right:5px"></i>云效连接异常</strong>
+                <span>${esc(yxSrc.reason || yxSrc.lastError)}</span>
+              </div>
+              <button class="btn primary" type="button" data-focus-setting="${/401|403|token|令牌|unauth/i.test((yxSrc.reason || '') + ' ' + (yxSrc.lastError || '')) ? 'setYxTok' : 'setYxEp'}" style="height:24px;font-size:11px;flex-shrink:0">定位修复</button>
+            </div>
+          </div>` : ''}
         <div class="probe-card">
           <div style="display:flex;justify-content:space-between">
             <strong><i class="s-dot ${yxSrc.ready ? 'ok' : 'err'}" style="margin-right:6px"></i>${yxSrc.ready ? '云效连接正常' : '云效未就绪'}${esc(ts)}</strong>
@@ -11238,6 +11348,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           : (rt?.lastError || `${dwsSt?.corpName ? dwsSt.corpName + ' · ' : ''}生效规则：${rt?.scheduleText || '周一至周五 09:00–22:00'} · 已智能判定 ${rt?.handledCount || 0} 条，建单 ${rt?.createdCount || 0} 条${rt?.agentEngine ? ' · 引擎：' + rt.agentEngine : ''}${rt?.lastSyncAt ? ' · 上次巡检 ' + rt.lastSyncAt : ''}`))
         : (dtSrc.detail || dtSrc.reason || '');
       const actTagMap = { create: '已建待办', progress: '更新进展', complete: '自动闭环', skip: '智能跳过' };
+      const dtIssues = (rt?.issues || []).filter(x => !(x.code === 'dws_missing' && x.severity === 'warn'));
+      const dtIssueStripHtml = isNative && dtIssues.length ? `
+        <div class="dt-issue-strip ${dtIssues.some(x => x.severity === 'error') ? '' : 'is-warn'}">
+          ${dtIssues.map(iss => `
+            <div class="dt-issue-row">
+              <div class="dt-issue-txt">
+                <strong><i class="s-dot ${iss.severity === 'error' ? 'err' : 'warn'}" style="margin-right:5px"></i>${esc(iss.title)}</strong>
+                <span>${esc(iss.detail)}</span>
+              </div>
+              ${iss.actionTab && iss.actionTab !== 'dingtalk'
+                ? `<button class="btn primary" type="button" data-open-stab="${esc(iss.actionTab)}" data-open-focus="${esc(iss.actionFocus || '')}" style="height:24px;font-size:11px;flex-shrink:0">${esc(iss.actionLabel || '前往配置')}</button>`
+                : (iss.actionFocus ? `<button class="btn" type="button" data-focus-setting="${esc(iss.actionFocus)}" style="height:24px;font-size:11px;flex-shrink:0">${esc(iss.actionLabel || '定位到此项')}</button>` : '')}
+            </div>`).join('')}
+        </div>` : '';
       pane = `
         <div class="s-pane-hd">
           <div>
@@ -11249,6 +11373,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button class="btn" data-test-src="dingtalk" type="button">检测链路</button>
           </div>
         </div>
+        ${dtIssueStripHtml}
         <div class="probe-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong><i class="s-dot ${rtOk ? 'ok' : (dwsChecking ? 'muted' : 'err')}" style="margin-right:6px"></i>${esc(rtTitle)}</strong>
@@ -11260,8 +11385,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${!dwsInstalled ? `<button class="btn primary" type="button" id="btnInstallDWS" ${ui.dwsInstalling ? 'disabled' : ''} style="height:26px;font-size:11.5px">${ui.dwsInstalling ? '正在下载安装 dws...' : '一键下载安装 dws'}</button>` : ''}
               ${dwsInstalled && !dwsReady && !dwsChecking ? `<button class="btn primary" type="button" id="btnLoginDWS" ${ui.dwsLoggingIn ? 'disabled' : ''} style="height:26px;font-size:11.5px">${ui.dwsLoggingIn ? '等待浏览器扫码...' : '扫码登录钉钉'}</button>` : ''}
               ${dwsReady ? `<button class="btn" type="button" id="btnLoginDWS" ${ui.dwsLoggingIn ? 'disabled' : ''} style="height:24px;font-size:11px">${ui.dwsLoggingIn ? '等待浏览器扫码...' : '重新扫码 / 切换企业'}</button>` : ''}
+              ${ui.dwsLoggingIn && ui.dwsLoginURL ? `<button class="btn" type="button" id="btnDwsReopenAuth" style="height:26px;font-size:11.5px">重新打开浏览器</button><button class="btn" type="button" id="btnDwsCopyAuth" style="height:26px;font-size:11.5px">复制授权链接</button>` : ''}
+              ${ui.dwsLoggingIn ? `<button class="btn" type="button" id="btnDwsCancelAuth" style="height:26px;font-size:11.5px">取消</button>` : ''}
               ${dwsInstalled ? `<button class="btn" type="button" id="btnInstallDWS" ${ui.dwsInstalling ? 'disabled' : ''} style="height:24px;font-size:11px">${ui.dwsInstalling ? '正在更新 dws...' : '更新 / 重装 dws'}</button>` : ''}
-            </div>` : ''}
+            </div>
+            ${ui.dwsLoggingIn ? `<div style="color:${ui.dwsLoginOpenErr ? 'var(--warn)' : 'var(--text-3)'};font-size:11px;line-height:1.45">${ui.dwsLoginOpenErr ? esc(ui.dwsLoginOpenErr) : (ui.dwsLoginURL ? '如果浏览器没有自动弹出，可点上方「重新打开浏览器」或「复制授权链接」粘贴到浏览器完成扫码。' : '正在向 dws 获取钉钉扫码授权链接...')}</div>` : ''}` : ''}
           ${isNative && rt?.logs?.length ? `
             <div style="display:flex;flex-direction:column;gap:3px;padding-top:6px;margin-top:4px;border-top:1px solid var(--line);font-size:11px;color:var(--text-3)">
               <div style="font-weight:600;color:var(--text-2)">最近智能体判定记录</div>
@@ -11342,7 +11470,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
             <div class="s-field">
               <label><span>本人称呼别名（逗号分隔，帮智能体识别自回复）</span></label>
-              <input class="native-input" id="setDtSelfAliases" style="height:28px" value="${esc((cfg.dingTalkSelfAliases || []).join(', '))}" placeholder="例如：张三, 小张" />
+              <input class="native-input" id="setDtSelfAliases" style="height:28px" value="${esc((cfg.dingTalkSelfAliases || []).join(', '))}" placeholder="${dwsSt?.userName ? `已自动识别「${esc(dwsSt.userName)}」，可补花名如：老王, 小王` : '例如：张三, 小张（必填，避免自回复误建待办）'}" />
+              ${dwsSt?.userName ? `<span style="font-size:11px;color:var(--ok)">已从 dws 自动识别当前钉钉姓名「${esc(dwsSt.userName)}」作为本人兜底，可按需补充花名或简称。</span>` : `<span style="font-size:11px;color:var(--text-3)">未填且未自动识别时，自己发的消息可能被误判为他人发来的待办。</span>`}
             </div>
           </div>
           <div class="s-grid-2">
@@ -11418,14 +11547,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const customAgents = Array.isArray(cfg.customAgents) ? cfg.customAgents : [];
       const mcpServers = Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [];
       pane = `
+        ${readyStCnt === 0 && stations.length > 0 ? `
+          <div class="dt-issue-strip is-warn" style="margin-bottom:12px">
+            <div class="dt-issue-row">
+              <div class="dt-issue-txt">
+                <strong><i class="s-dot warn" style="margin-right:5px"></i>当前没有可用的 AI 工位或云端助手</strong>
+                <span>请安装并登录至少一个本机 CLI（如 Claude Code / Codex / Cursor / Orca），或直接配置免环境的云端 AI 接口，否则无法派发任务与自动研判钉钉消息。</span>
+              </div>
+              <button class="btn primary" type="button" data-open-stab="profile" data-open-focus="setCloudBase" style="height:24px;font-size:11px;flex-shrink:0">配置云端 AI</button>
+            </div>
+          </div>` : ''}
         ${cloudSt ? `
           <div class="s-card" style="margin-bottom:12px">
             <div class="s-pane-hd" style="margin-bottom:0">
               <div>
-                <h4 style="font-size:13px">☁️ ${esc(cloudSt.name)} · ${cloudSt.ready ? '在线可用' : '待配置'}</h4>
+                <h4 style="font-size:13px">${esc(cloudSt.name)} · ${cloudSt.ready ? '在线可用' : '待配置'}</h4>
                 <p>${esc(cloudSt.ready ? (cloudSt.capabilityNote || '免本地环境直接运行') : (cloudSt.fixHint || cloudSt.reason || '前往「模式与协作」填写大模型接口即可使用'))}</p>
               </div>
-              <button class="btn" type="button" data-stab="profile">配置云端 AI</button>
+              <button class="btn" type="button" data-open-stab="profile" data-open-focus="setCloudBase">配置云端 AI</button>
             </div>
           </div>` : ''}
         ${draftFeats.cliStations ? `
@@ -15771,7 +15910,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     // Settings modal navigation & actions
     const openStab = e.target.closest('[data-open-stab]');
-    if (openStab) { closeDockOverlay(); openSettingsModal(openStab.dataset.openStab); return; }
+    if (openStab) { closeDockOverlay(); openSettingsModal(openStab.dataset.openStab, openStab.dataset.openFocus || ''); return; }
+    const focusSetBtn = e.target.closest('[data-focus-setting]');
+    if (focusSetBtn) { focusSettingsTarget(focusSetBtn.dataset.focusSetting || ''); return; }
     const stab = e.target.closest('[data-stab]');
     if (stab) { captureActiveSettingsTab(); ui.settingsTab = stab.dataset.stab; saveUiPref('starhelm_pref_settings_tab', ui.settingsTab); renderSettingsModal(); return; }
     const roleBtn = e.target.closest('[data-set-role-profile]');
@@ -15949,14 +16090,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         toast(`dws ${r?.install?.version || ''} 安装成功（${r?.install?.source || '官方源'}）`);
         if (autoLogin || !r?.status?.ready) {
           ui.dwsLoggingIn = true;
+          ui.dwsLoginURL = '';
+          ui.dwsLoginOpenErr = '';
           renderSidebar();
           if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
           await callBackend('startDWSLogin');
-          toast('已在浏览器打开钉钉扫码授权页，扫码确认后星舵会自动启用收消息');
+          toast('正在拉起浏览器打开钉钉扫码授权页...');
         }
       } catch (err) {
         ui.dwsInstalling = false;
         ui.dwsLoggingIn = false;
+        ui.dwsLoginURL = '';
+        ui.dwsLoginOpenErr = '';
         renderSidebar();
         if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
         toast('安装 dws 失败：' + (err?.message || err));
@@ -15966,17 +16111,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnLoginDWS' || id === 'btnQuickLoginDWS') {
       if (ui.dwsLoggingIn) return;
       ui.dwsLoggingIn = true;
+      ui.dwsLoginURL = '';
+      ui.dwsLoginOpenErr = '';
       renderSidebar();
       if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
       try {
         await callBackend('startDWSLogin');
-        toast('已在浏览器打开钉钉扫码授权页，扫码确认后星舵会自动启用收消息');
+        toast('正在拉起浏览器打开钉钉扫码授权页...');
       } catch (err) {
         ui.dwsLoggingIn = false;
+        ui.dwsLoginURL = '';
+        ui.dwsLoginOpenErr = '';
         renderSidebar();
         if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
         toast(err?.message || String(err));
       }
+      return;
+    }
+    if (id === 'btnDwsReopenAuth') {
+      if (ui.dwsLoginURL) {
+        callBackend('openExternalURL', { url: ui.dwsLoginURL })
+          .then(() => toast('已重新尝试打开系统浏览器'))
+          .catch(err => toast(err?.message || '打开浏览器失败，请点击「复制授权链接」手动打开'));
+      }
+      return;
+    }
+    if (id === 'btnDwsCopyAuth') {
+      if (ui.dwsLoginURL) {
+        copyTextSafe(ui.dwsLoginURL).then(() => toast('已复制钉钉授权链接，粘贴到任意浏览器打开扫码即可')).catch(() => toast('复制失败'));
+      }
+      return;
+    }
+    if (id === 'btnDwsCancelAuth') {
+      callBackend('cancelDWSLogin').catch(() => {});
+      ui.dwsLoggingIn = false;
+      ui.dwsLoginURL = '';
+      ui.dwsLoginOpenErr = '';
+      renderSidebar();
+      if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
       return;
     }
     if (id === 'btnSyncDtNow') {
@@ -16073,19 +16245,50 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnDidaOAuth') {
+      if (ui.didaOAuthInFlight) return;
       await runGuardedAction('startDidaOAuth', $('#btnDidaOAuth'), async () => {
         if (!(await saveCurrentSettings())) return;
-        toast('已打开浏览器，请在滴答清单页面点击授权...');
+        ui.didaOAuthInFlight = true;
+        ui.didaOAuthURL = '';
+        ui.didaOAuthOpenErr = '';
+        if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
+        toast('正在向滴答清单请求授权链接...');
         try {
           const snap = await callBackend('startDidaOAuth');
+          ui.didaOAuthInFlight = false;
+          ui.didaOAuthURL = '';
+          ui.didaOAuthOpenErr = '';
           ui.settingsDraft = JSON.parse(JSON.stringify(snap.settings));
           setSnapshot(snap);
           if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
           toast('滴答清单授权成功，已完成同步！');
         } catch (err) {
-          toast('滴答授权未完成：' + (err?.message || err));
+          ui.didaOAuthInFlight = false;
+          ui.didaOAuthURL = '';
+          ui.didaOAuthOpenErr = '';
+          if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
+          const msg = err?.message || String(err);
+          toast(msg.includes('已取消') ? msg : '滴答授权未完成：' + msg);
         }
       });
+      return;
+    }
+    if (id === 'btnDidaReopenAuth') {
+      if (ui.didaOAuthURL) {
+        callBackend('openExternalURL', { url: ui.didaOAuthURL })
+          .then(() => toast('已重新尝试打开系统浏览器'))
+          .catch(err => toast(err?.message || '打开浏览器失败，请点击「复制授权链接」手动打开'));
+      }
+      return;
+    }
+    if (id === 'btnDidaCopyAuth') {
+      if (ui.didaOAuthURL) {
+        copyTextSafe(ui.didaOAuthURL).then(() => toast('已复制滴答授权链接，粘贴到任意浏览器打开授权即可')).catch(() => toast('复制失败'));
+      }
+      return;
+    }
+    if (id === 'btnDidaCancelAuth') {
+      callBackend('cancelDidaOAuth').catch(() => {});
       return;
     }
     if (id === 'btnClearDidaTok') { if (await saveCurrentSettings(c => { c.didaToken = ''; c.hasDidaToken = false; c.didaTokenExpiresAt = ''; })) toast('已清除滴答令牌'); return; }
@@ -21362,14 +21565,45 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       return;
     }
+    if (event === 'dida:oauth_url') {
+      ui.didaOAuthURL = String(payload?.url || '');
+      ui.didaOAuthOpenErr = String(payload?.openError || '');
+      if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'dida') renderSettingsModal();
+      window.StarHelmSmart?.refreshOnboardingIfOpen?.();
+      if (ui.didaOAuthOpenErr) {
+        toast('未能自动弹出浏览器，请点击「复制授权链接」粘贴到浏览器完成滴答授权');
+      } else if (ui.didaOAuthURL) {
+        toast('已在浏览器打开滴答清单授权页，完成后会自动同步');
+      }
+      return;
+    }
+    if (event === 'dws:login_url') {
+      ui.dwsLoginURL = String(payload?.url || '');
+      ui.dwsLoginOpenErr = String(payload?.openError || '');
+      renderSidebar();
+      if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'dingtalk') renderSettingsModal();
+      window.StarHelmSmart?.refreshOnboardingIfOpen?.();
+      if (ui.dwsLoginOpenErr) {
+        toast('未能自动弹出浏览器，请点击「复制授权链接」粘贴到浏览器扫码登录钉钉');
+      } else if (ui.dwsLoginURL) {
+        toast('已在浏览器打开钉钉扫码授权页，扫码确认后星舵会自动启用收消息');
+      }
+      return;
+    }
     if (event === 'dws:login_result') {
       ui.dwsLoggingIn = false;
+      ui.dwsLoginURL = '';
+      ui.dwsLoginOpenErr = '';
+      renderSidebar();
       refreshSnapshot().then(() => {
         if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'dingtalk') renderSettingsModal();
+        window.StarHelmSmart?.refreshOnboardingIfOpen?.();
       });
       if (payload?.ok) {
         const corp = payload?.status?.corpName ? `（${payload.status.corpName}）` : '';
         toast(`钉钉扫码授权成功${corp}，星舵已自动开启实时收消息`);
+      } else if (payload?.cancelled) {
+        toast('已取消钉钉扫码授权');
       } else if (payload?.error) {
         toast(payload.error);
       }

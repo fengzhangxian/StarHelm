@@ -3,13 +3,16 @@
 package desktop
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // CopyTextToClipboard writes UTF-8 text to the macOS (pbcopy) or Linux clipboard.
@@ -110,13 +113,71 @@ func RevealInExplorer(targetPath string) error {
 	return startDetachedOpen(filepath.Dir(clean))
 }
 
-// OpenExternalURL opens a validated http/https link in the system default browser.
+// OpenExternalURL opens a validated http/https link in the system default browser across macOS & Linux.
 func OpenExternalURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return errors.New("仅允许打开 http/https 来源链接")
 	}
-	return startDetachedOpen(u.String())
+	target := u.String()
+	if runtime.GOOS == "darwin" {
+		return openExternalURLDarwin(target)
+	}
+	return openExternalURLLinux(target)
+}
+
+func openExternalURLDarwin(target string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	openBin := "/usr/bin/open"
+	if _, err := os.Stat(openBin); err != nil {
+		openBin = "open"
+	}
+	if err := exec.CommandContext(ctx, openBin, target).Run(); err == nil {
+		return nil
+	}
+	for _, app := range []string{"Google Chrome", "Microsoft Edge", "Safari", "Firefox", "Arc", "Brave Browser"} {
+		c2, cancel2 := context.WithTimeout(context.Background(), 4*time.Second)
+		err := exec.CommandContext(c2, openBin, "-a", app, target).Run()
+		cancel2()
+		if err == nil {
+			return nil
+		}
+	}
+	return errors.New("无法自动拉起 macOS 浏览器，请复制授权链接手动打开")
+}
+
+func openExternalURLLinux(target string) error {
+	candidates := [][]string{
+		{"xdg-open", target},
+		{"gio", "open", target},
+		{"sensible-browser", target},
+		{"google-chrome", target},
+		{"google-chrome-stable", target},
+		{"chromium", target},
+		{"chromium-browser", target},
+		{"microsoft-edge", target},
+		{"firefox", target},
+		{"brave-browser", target},
+	}
+	var lastErr error
+	for _, argv := range candidates {
+		bin, err := exec.LookPath(argv[0])
+		if err != nil {
+			continue
+		}
+		cmd := exec.Command(bin, argv[1:]...)
+		if err := cmd.Start(); err != nil {
+			lastErr = err
+			continue
+		}
+		go func(c *exec.Cmd) { _ = c.Wait() }(cmd)
+		return nil
+	}
+	if lastErr != nil {
+		return fmt.Errorf("无法自动拉起 Linux 浏览器（%v），请复制授权链接手动打开", lastErr)
+	}
+	return errors.New("未检测到可用的系统浏览器，请复制授权链接手动打开")
 }
 
 func startDetachedOpen(target string) error {

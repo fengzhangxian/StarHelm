@@ -4364,8 +4364,9 @@ func (s *Scheduler) InstallDWS(ctx context.Context) (sources.DWSInstallResult, d
 	return res, st, nil
 }
 
-// StartDWSLogin launches `dws auth login --recommend` to open DingTalk QR scan login in the default browser.
-func (s *Scheduler) StartDWSLogin(ctx context.Context) error {
+// StartDWSLogin launches `dws auth login --recommend --no-browser`, streams the OAuth URL immediately,
+// opens it via StarHelm's native browser opener, and emits `dws:login_url` + `dws:login_result` events.
+func (s *Scheduler) StartDWSLogin(ctx context.Context, openBrowser func(string) error) error {
 	cfg, _ := s.store.LoadSettings(ctx)
 	s.mu.Lock()
 	parent := s.bgCtx
@@ -4373,20 +4374,38 @@ func (s *Scheduler) StartDWSLogin(ctx context.Context) error {
 	if parent == nil {
 		parent = context.Background()
 	}
-	return sources.StartDWSLogin(parent, cfg, func(st domain.DWSStatus, err error) {
+	return sources.StartDWSLoginWithHooks(parent, cfg, openBrowser, func(authURL string, openErr error) {
+		payload := map[string]any{"url": authURL}
+		if openErr != nil {
+			payload["openError"] = openErr.Error()
+		}
+		s.emit("dws:login_url", payload)
+	}, func(st domain.DWSStatus, err error) {
 		bg := context.Background()
 		s.RefreshProbes(bg)
 		s.ReconcileDingTalk(bg)
+		cancelled := errors.Is(err, sources.ErrDWSLoginCancelled)
 		payload := map[string]any{
-			"ok":     err == nil && st.Ready,
-			"status": st,
+			"ok":        err == nil && st.Ready,
+			"status":    st,
+			"cancelled": cancelled,
 		}
-		if err != nil {
+		if err != nil && !cancelled {
 			payload["error"] = err.Error()
 		}
 		s.emit("dws:login_result", payload)
 		s.emit("state:changed", nil)
 	})
+}
+
+// CancelDWSLogin cancels an in-progress DingTalk dws QR login flow.
+func (s *Scheduler) CancelDWSLogin() bool {
+	return sources.CancelDWSLogin()
+}
+
+// EmitEvent broadcasts an event to connected UI listeners via the scheduler event channel.
+func (s *Scheduler) EmitEvent(ev string, payload any) {
+	s.emit(ev, payload)
 }
 
 // RunBackgroundLoops runs independent Dida365, Yunxiao, and native DingTalk real-time/fallback loops, 5s watchdog, and 60s retention check.
@@ -4882,12 +4901,17 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	if jobs == nil {
 		jobs = []domain.DingTalkJobHealth{}
 	}
+	dtRuntime := s.dtWorker.Status(cfg)
+	dtIssues := evaluateDingTalkHealthIssues(cfg, dwsSt, dtRuntime, stations)
+	dtRuntime.Issues = dtIssues
+	srcs = syncDingTalkSourceStatus(srcs, cfg, dwsSt, dtRuntime, dtIssues)
+
 	return domain.Snapshot{
 		Tasks:           tasks,
 		Stations:        stations,
 		Sources:         srcs,
 		DingTalkJobs:    jobs,
-		DingTalkRuntime: s.dtWorker.Status(cfg),
+		DingTalkRuntime: dtRuntime,
 		DWSStatus:       &dwsSt,
 		Settings:        cfg,
 		UsedSlots:       used,
@@ -4898,6 +4922,166 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		StartupRecovering: !s.desktopStartupReady.Load() && s.hasPendingDesktopRecovery(tasks),
 		StateVersion:      snapVer,
 	}, nil
+}
+
+func hasUsableDingTalkAIEngine(cfg domain.AppSettings, stations []domain.StationProbe) bool {
+	if strings.TrimSpace(cfg.PolishBaseURL) != "" && (cfg.HasPolishAPIKey || strings.TrimSpace(cfg.PolishAPIKey) != "") {
+		return true
+	}
+	if strings.TrimSpace(cfg.CloudAIBaseURL) != "" && (cfg.HasCloudAIAPIKey || strings.TrimSpace(cfg.CloudAIAPIKey) != "") {
+		return true
+	}
+	for _, st := range stations {
+		if st.Ready {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateDingTalkHealthIssues(cfg domain.AppSettings, dwsSt domain.DWSStatus, rt *domain.DingTalkRuntimeStatus, stations []domain.StationProbe) []domain.DingTalkHealthIssue {
+	mode := strings.TrimSpace(cfg.DingTalkMode)
+	if mode == "" {
+		mode = "native_dws"
+	}
+	if mode != "native_dws" {
+		return nil
+	}
+	var issues []domain.DingTalkHealthIssue
+	if dwsSt.Path == "" {
+		if strings.TrimSpace(cfg.DWSPath) != "" {
+			issues = append(issues, domain.DingTalkHealthIssue{
+				Code:        "dws_missing",
+				Severity:    "error",
+				Title:       "dws 路径无效",
+				Detail:      "配置的 dws 可执行文件不存在，钉钉消息直收无法启动。",
+				ActionTab:   "dingtalk",
+				ActionFocus: "setDwsPath",
+				ActionLabel: "检查 dws 路径",
+			})
+		} else {
+			issues = append(issues, domain.DingTalkHealthIssue{
+				Code:        "dws_missing",
+				Severity:    "warn",
+				Title:       "尚未安装 dws 组件",
+				Detail:      "安装 dws 并扫码后即可自动接收钉钉消息并建待办。",
+				ActionTab:   "dingtalk",
+				ActionFocus: "btnInstallDWS",
+				ActionLabel: "去一键安装 dws",
+			})
+		}
+		return issues
+	}
+	if !dwsSt.Checking && !dwsSt.Ready && !dwsSt.TransientError {
+		issues = append(issues, domain.DingTalkHealthIssue{
+			Code:        "dws_auth",
+			Severity:    "error",
+			Title:       "钉钉尚未扫码授权",
+			Detail:      "dws 已就绪但尚未登录钉钉账号（或令牌已过期），目前无法收消息与直发回复。",
+			ActionTab:   "dingtalk",
+			ActionFocus: "btnLoginDWS",
+			ActionLabel: "去扫码授权钉钉",
+		})
+	}
+	if !hasUsableDingTalkAIEngine(cfg, stations) {
+		targetTab := "dingtalk"
+		targetFocus := "setDtAgent"
+		if !cfg.EffectiveFeatures().CLIStations {
+			targetTab = "profile"
+			targetFocus = "setCloudBase"
+		}
+		issues = append(issues, domain.DingTalkHealthIssue{
+			Code:        "no_ai_engine",
+			Severity:    "error",
+			Title:       "缺少可用的 AI 研判引擎",
+			Detail:      "未检测到可用的本机 AI 工位或云端大模型 API，收到钉钉消息后无法智能建待办。",
+			ActionTab:   targetTab,
+			ActionFocus: targetFocus,
+			ActionLabel: "去配置 AI 助手",
+		})
+	}
+	if dwsSt.Ready && rt != nil && strings.TrimSpace(rt.LastError) != "" {
+		issues = append(issues, domain.DingTalkHealthIssue{
+			Code:        "listener_error",
+			Severity:    "error",
+			Title:       "钉钉实时监听异常",
+			Detail:      strings.TrimSpace(rt.LastError),
+			ActionTab:   "dingtalk",
+			ActionFocus: "btnSyncDtNow",
+			ActionLabel: "查看异常并重试",
+		})
+	}
+	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)
+	if dwsSt.Ready && len(effAliases) == 0 && strings.TrimSpace(cfg.DingTalkSelfOpenID) == "" {
+		issues = append(issues, domain.DingTalkHealthIssue{
+			Code:        "missing_self_alias",
+			Severity:    "warn",
+			Title:       "未设置本人称呼别名",
+			Detail:      "未能识别你的钉钉姓名且未填别名，你的自回复可能被误建待办且无法自动闭环。",
+			ActionTab:   "dingtalk",
+			ActionFocus: "setDtSelfAliases",
+			ActionLabel: "去设置本人别名",
+		})
+	}
+	return issues
+}
+
+func syncDingTalkSourceStatus(srcs []domain.SourceStatus, cfg domain.AppSettings, dwsSt domain.DWSStatus, rt *domain.DingTalkRuntimeStatus, issues []domain.DingTalkHealthIssue) []domain.SourceStatus {
+	mode := strings.TrimSpace(cfg.DingTalkMode)
+	if mode == "" {
+		mode = "native_dws"
+	}
+	if mode != "native_dws" {
+		return srcs
+	}
+	out := make([]domain.SourceStatus, len(srcs))
+	copy(out, srcs)
+	for i := range out {
+		if out[i].ID != "dingtalk_t3" {
+			continue
+		}
+		var firstErr *domain.DingTalkHealthIssue
+		var firstWarn *domain.DingTalkHealthIssue
+		for idx := range issues {
+			if issues[idx].Severity == "error" && firstErr == nil {
+				firstErr = &issues[idx]
+			} else if issues[idx].Severity == "warn" && firstWarn == nil {
+				firstWarn = &issues[idx]
+			}
+		}
+		if dwsSt.Path == "" && strings.TrimSpace(cfg.DWSPath) == "" {
+			out[i].Ready = false
+			out[i].Unconfigured = true
+			out[i].Detail = "未接入（可选，如需直收钉钉消息可在「设置 → 钉钉」一键安装）"
+			out[i].Reason = ""
+		} else if firstErr != nil {
+			out[i].Ready = false
+			out[i].Unconfigured = false
+			out[i].Reason = firstErr.Title + "：" + firstErr.Detail
+			out[i].Detail = firstErr.Title
+		} else if dwsSt.Checking {
+			out[i].Ready = false
+			out[i].Unconfigured = false
+			out[i].Detail = "正在检测本机 dws 登录状态…"
+			out[i].Reason = ""
+		} else if firstWarn != nil {
+			out[i].Ready = true
+			out[i].Unconfigured = false
+			out[i].Detail = "监听已运行（提示：" + firstWarn.Title + "）"
+			out[i].Reason = firstWarn.Detail
+		} else {
+			out[i].Ready = true
+			out[i].Unconfigured = false
+			if rt != nil && rt.Running {
+				out[i].Detail = "星舵内置 dws 实时监听运行中"
+			} else {
+				out[i].Detail = "星舵内置 dws 已就绪"
+			}
+			out[i].Reason = ""
+		}
+		break
+	}
+	return out
 }
 
 func (s *Scheduler) hasPendingDesktopRecovery(tasks []domain.Task) bool {

@@ -225,6 +225,96 @@ func TestDidaOAuthPKCEAndCustomHeaders(t *testing.T) {
 	}
 }
 
+func TestDidaOAuthHooksFallbackCancelAndDWSURLExtract(t *testing.T) {
+	// 1. Real dws auth login output URL extraction
+	dwsLine := "  https://login.dingtalk.com/oauth2/auth?caller=dws&client_id=dingmbw5n9ktkkbbjv3g&redirect_uri=http%3A%2F%2F127.0.0.1%3A4055%2Fcallback&response_type=code&scope=openid+corpid"
+	gotURL := extractFirstHTTPURL(dwsLine)
+	if gotURL != strings.TrimSpace(dwsLine) {
+		t.Fatalf("extractFirstHTTPURL mismatch:\n got: %q\nwant: %q", gotURL, strings.TrimSpace(dwsLine))
+	}
+	if extractFirstHTTPURL("Please complete QR code authorization in the browser.") != "" {
+		t.Fatalf("expected empty URL for plain text line")
+	}
+
+	// 1b. dws auth status JSON parses user_name & user_id and merges into EffectiveDingTalkSelfAliases
+	rawStatus := []byte(`{"authenticated":true,"token_valid":true,"refresh_token_valid":true,"corp_name":"测试科技","user_name":"冯彰显","user_id":"u_123"}`)
+	st, ok := parseDWSAuthStatusJSON("/bin/dws", rawStatus)
+	if !ok || !st.Ready || st.UserName != "冯彰显" || st.UserID != "u_123" {
+		t.Fatalf("parseDWSAuthStatusJSON failed to extract user info: ok=%v st=%+v", ok, st)
+	}
+	eff := EffectiveDingTalkSelfAliases(domain.AppSettings{DingTalkSelfAliases: []string{"老冯", "冯彰显"}}, st)
+	if len(eff) != 2 || eff[0] != "老冯" || eff[1] != "冯彰显" {
+		t.Fatalf("EffectiveDingTalkSelfAliases dedupe mismatch: %+v", eff)
+	}
+
+	// 2. AuthorizeDidaOAuthWithHooks keeps loopback alive when openBrowser fails & completes on manual open
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"authorization_endpoint": srv.URL + "/oauth/authorize",
+			"token_endpoint":         srv.URL + "/oauth/token",
+			"registration_endpoint":  srv.URL + "/oauth/register",
+		})
+	})
+	mux.HandleFunc("/oauth/register", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"client_id": "dyn-fallback-1"})
+	})
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-fallback-ok", "expires_in": 3600})
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	var hookURL string
+	var hookOpenErr error
+	res, err := AuthorizeDidaOAuthWithHooks(context.Background(), srv.URL, func(string) error {
+		return errors.New("simulated browser launch error")
+	}, func(authURL string, openErr error) {
+		hookURL = authURL
+		hookOpenErr = openErr
+		u, _ := url.Parse(authURL)
+		q := u.Query()
+		cb := q.Get("redirect_uri") + "?code=manual-code&state=" + url.QueryEscape(q.Get("state"))
+		go func() {
+			if resp, gErr := http.Get(cb); gErr == nil && resp != nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	})
+	if err != nil {
+		t.Fatalf("AuthorizeDidaOAuthWithHooks should succeed via manual fallback: %v", err)
+	}
+	if hookURL == "" || hookOpenErr == nil {
+		t.Fatalf("expected hookURL & openErr, got url=%q err=%v", hookURL, hookOpenErr)
+	}
+	if res.AccessToken != "tok-fallback-ok" {
+		t.Fatalf("unexpected access token: %+v", res)
+	}
+
+	// 3. CancelDidaOAuth aborts an in-flight wait immediately with ErrDidaOAuthCancelled
+	doneCh := make(chan error, 1)
+	go func() {
+		_, cErr := AuthorizeDidaOAuthWithHooks(context.Background(), srv.URL, func(string) error {
+			return nil
+		}, func(string, error) {
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				CancelDidaOAuth()
+			}()
+		})
+		doneCh <- cErr
+	}()
+	select {
+	case cErr := <-doneCh:
+		if !errors.Is(cErr, ErrDidaOAuthCancelled) {
+			t.Fatalf("expected ErrDidaOAuthCancelled, got %v", cErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("CancelDidaOAuth did not abort in-flight wait promptly")
+	}
+}
+
 func TestTimeRangeTimezoneAndFilterPruning(t *testing.T) {
 	// 1. Timezone parsing: +0800 must NOT shift by +8h (regression for 18:00+0800 -> 11-29 02:00 bug)
 	lt, ok := parseSourceTime("2026-11-28T18:00:00+0800")

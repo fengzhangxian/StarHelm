@@ -771,18 +771,31 @@ type DingTalkIntakeLog struct {
 	Engine  string `json:"engine,omitempty"`
 }
 
+// DingTalkHealthIssue describes a blocking or degraded DingTalk intake condition with direct fix target.
+type DingTalkHealthIssue struct {
+	Code        string `json:"code"`                  // dws_missing | dws_auth | no_ai_engine | listener_error | missing_self_alias
+	Severity    string `json:"severity"`              // error | warn
+	Title       string `json:"title"`
+	Detail      string `json:"detail"`
+	ActionTab   string `json:"actionTab"`             // dingtalk | stations | profile
+	ActionFocus string `json:"actionFocus,omitempty"` // target element id inside settings to scroll & highlight
+	ActionLabel string `json:"actionLabel,omitempty"`
+}
+
 // DingTalkRuntimeStatus reports live state of StarHelm's built-in DingTalk listener & agent triage worker.
 type DingTalkRuntimeStatus struct {
-	Mode         string              `json:"mode"`
-	Running      bool                `json:"running"`
-	InActiveTime bool                `json:"inActiveTime"`
-	ScheduleText string              `json:"scheduleText"`
-	AgentEngine  string              `json:"agentEngine,omitempty"`
-	LastSyncAt   string              `json:"lastSyncAt,omitempty"`
-	LastError    string              `json:"lastError,omitempty"`
-	HandledCount int                 `json:"handledCount"`
-	CreatedCount int                 `json:"createdCount"`
-	Logs         []DingTalkIntakeLog `json:"logs,omitempty"`
+	Mode                 string                `json:"mode"`
+	Running              bool                  `json:"running"`
+	InActiveTime         bool                  `json:"inActiveTime"`
+	ScheduleText         string                `json:"scheduleText"`
+	AgentEngine          string                `json:"agentEngine,omitempty"`
+	LastSyncAt           string                `json:"lastSyncAt,omitempty"`
+	LastError            string                `json:"lastError,omitempty"`
+	HandledCount         int                   `json:"handledCount"`
+	CreatedCount         int                   `json:"createdCount"`
+	EffectiveSelfAliases []string              `json:"effectiveSelfAliases,omitempty"`
+	Issues               []DingTalkHealthIssue `json:"issues,omitempty"`
+	Logs                 []DingTalkIntakeLog   `json:"logs,omitempty"`
 }
 
 // Snapshot is the complete state pushed to the UI on boot or refresh.
@@ -852,6 +865,8 @@ type DWSStatus struct {
 	Version        string `json:"version,omitempty"`
 	Authenticated  bool   `json:"authenticated"`
 	CorpName       string `json:"corpName,omitempty"`
+	UserName       string `json:"userName,omitempty"`
+	UserID         string `json:"userId,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 }
 

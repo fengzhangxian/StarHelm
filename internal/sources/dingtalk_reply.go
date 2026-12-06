@@ -114,7 +114,9 @@ func parseDWSAuthStatusJSON(bin string, raw []byte) (domain.DWSStatus, bool) {
 		return st, false
 	}
 	st.Authenticated = auth
-	st.CorpName = strAny(obj["corp_name"])
+	st.CorpName = strAny(obj["corp_name"], obj["corpName"])
+	st.UserName = strAny(obj["user_name"], obj["userName"], obj["nick"])
+	st.UserID = strAny(obj["user_id"], obj["userId"])
 	// dws access_token expires every ~2h and auto-refreshes transparently whenever refresh_token_valid is true!
 	if auth && (tokValid || refreshValid) {
 		st.Ready = true
@@ -127,6 +129,32 @@ func parseDWSAuthStatusJSON(bin string, raw []byte) (domain.DWSStatus, bool) {
 		st.Reason = "dws 尚未登录钉钉账号（发送时将自动复制回复并打开钉钉）"
 	}
 	return st, true
+}
+
+// EffectiveDingTalkSelfAliases merges user-configured self aliases with the authenticated DingTalk user's
+// real display name reported by `dws auth status` so self-reply detection works out of the box cross-platform.
+func EffectiveDingTalkSelfAliases(cfg domain.AppSettings, dwsSt domain.DWSStatus) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	for _, a := range cfg.DingTalkSelfAliases {
+		add(a)
+	}
+	if dwsSt.UserName != "" {
+		add(dwsSt.UserName)
+	}
+	return out
 }
 
 func preserveOrMarkTransientDWS(bin, cfgPath, reason string) domain.DWSStatus {

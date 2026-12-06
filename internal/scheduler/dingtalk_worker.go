@@ -156,17 +156,20 @@ func (w *dingTalkWorker) Status(cfg domain.AppSettings) *domain.DingTalkRuntimeS
 	}
 	logsCopy := make([]domain.DingTalkIntakeLog, len(w.logs))
 	copy(logsCopy, w.logs)
+	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
+	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)
 	return &domain.DingTalkRuntimeStatus{
-		Mode:         mode,
-		Running:      w.running,
-		InActiveTime: sources.IsDingTalkActiveTime(cfg, time.Now()),
-		ScheduleText: sources.FormatDingTalkScheduleSummary(cfg),
-		AgentEngine:  w.lastEngine,
-		LastSyncAt:   w.lastSyncAt,
-		LastError:    w.lastError,
-		HandledCount: w.handledCount,
-		CreatedCount: w.createdCount,
-		Logs:         logsCopy,
+		Mode:                 mode,
+		Running:              w.running,
+		InActiveTime:         sources.IsDingTalkActiveTime(cfg, time.Now()),
+		ScheduleText:         sources.FormatDingTalkScheduleSummary(cfg),
+		AgentEngine:          w.lastEngine,
+		LastSyncAt:           w.lastSyncAt,
+		LastError:            w.lastError,
+		HandledCount:         w.handledCount,
+		CreatedCount:         w.createdCount,
+		EffectiveSelfAliases: effAliases,
+		Logs:                 logsCopy,
 	}
 }
 
@@ -682,7 +685,9 @@ func extractDingTalkCIDFromTask(t domain.Task) string {
 
 func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map[string]any) {
 	cfg := w.getCachedSettings(ctx)
-	meta := sources.ExtractDingTalkEventMeta(ev, cfg.DingTalkSelfAliases, cfg.DingTalkSelfOpenID)
+	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
+	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)
+	meta := sources.ExtractDingTalkEventMeta(ev, effAliases, cfg.DingTalkSelfOpenID)
 	// Fast pre-filter before hitting SQLite / active-CID cache
 	if meta.IsBot || (strings.TrimSpace(meta.Text) == "" && !meta.IsFileOrMedia) {
 		return
@@ -1504,13 +1509,15 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		}
 	}
 
+	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
+	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)
 	dec, engine, _ := sources.TriageDingTalkWithAgent(ctx, cfg, stations, sources.DingTalkTriageInput{
 		EventKind:         kind,
 		Meta:              meta,
 		ContextMsgs:       ctxMsgs,
 		ExistingTasks:     existing,
 		RecentClosedTasks: recentClosed,
-		SelfAliases:       cfg.DingTalkSelfAliases,
+		SelfAliases:       effAliases,
 		CurrentTimeStr:    time.Now().Local().Format("2006-01-02 15:04 (Mon)"),
 	})
 
@@ -1566,7 +1573,7 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		if cat == "" {
 			cat = "任务"
 		}
-		selectedCtx := sources.ResolveSelectedContextMsgs(meta, dec, ctxMsgs, existing, recentClosed, cfg.DingTalkSelfAliases)
+		selectedCtx := sources.ResolveSelectedContextMsgs(meta, dec, ctxMsgs, existing, recentClosed, effAliases)
 		body := sources.FormatDingTalkTaskBodyWithContext(meta, dec, selectedCtx)
 		parsedInit := sources.ParseDingTalkFromDida(cat, title, body, []string{"钉钉待办"}, nil)
 		dueStr := sources.NormalizeDingTalkDue(dec.Due)

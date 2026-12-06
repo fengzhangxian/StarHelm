@@ -14,11 +14,31 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-var didaOAuthInFlight atomic.Bool
+var (
+	didaOAuthInFlight atomic.Bool
+	didaOAuthMu       sync.Mutex
+	didaOAuthCancel   context.CancelFunc
+)
+
+// ErrDidaOAuthCancelled indicates the user cancelled an in-progress Dida365 OAuth flow.
+var ErrDidaOAuthCancelled = errors.New("已取消滴答清单授权")
+
+// CancelDidaOAuth cancels an in-progress Dida365 browser OAuth wait so the user can retry immediately.
+func CancelDidaOAuth() bool {
+	didaOAuthMu.Lock()
+	cancel := didaOAuthCancel
+	didaOAuthMu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
 
 // OAuthResult holds the tokens obtained from a standard MCP OAuth 2.0 PKCE browser authorization flow.
 type OAuthResult struct {
@@ -36,10 +56,31 @@ type oauthMeta struct {
 // AuthorizeDidaOAuth executes standard RFC 8414 + RFC 7591 + PKCE S256 OAuth 2.0 login against mcp.dida365.com
 // (or any compliant Streamable-HTTP MCP server), opening the user's browser and capturing the loopback callback.
 func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser func(string) error) (OAuthResult, error) {
+	return AuthorizeDidaOAuthWithHooks(ctx, mcpEndpoint, openBrowser, nil)
+}
+
+// AuthorizeDidaOAuthWithHooks runs the Dida365 OAuth 2.0 PKCE flow and invokes onAuthURL as soon as the
+// authorization URL is ready (including any openBrowser error so the UI can offer manual copy/open fallback).
+func AuthorizeDidaOAuthWithHooks(ctx context.Context, mcpEndpoint string, openBrowser func(string) error, onAuthURL func(authURL string, openErr error)) (OAuthResult, error) {
 	if !didaOAuthInFlight.CompareAndSwap(false, true) {
-		return OAuthResult{}, errors.New("滴答清单浏览器授权正在进行中，请在已打开的浏览器页面完成授权")
+		return OAuthResult{}, errors.New("滴答清单浏览器授权正在进行中，请在已打开的浏览器页面完成授权，或点击「取消」重试")
 	}
 	defer didaOAuthInFlight.Store(false)
+
+	var userCancelled atomic.Bool
+	flowCtx, flowCancel := context.WithCancel(ctx)
+	didaOAuthMu.Lock()
+	didaOAuthCancel = func() {
+		userCancelled.Store(true)
+		flowCancel()
+	}
+	didaOAuthMu.Unlock()
+	defer func() {
+		didaOAuthMu.Lock()
+		didaOAuthCancel = nil
+		didaOAuthMu.Unlock()
+		flowCancel()
+	}()
 
 	ep := strings.TrimSpace(mcpEndpoint)
 	if ep == "" {
@@ -52,8 +93,11 @@ func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser fun
 	baseOrigin := u.Scheme + "://" + u.Host
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
-	meta, err := fetchOAuthMetadata(ctx, httpClient, baseOrigin)
+	meta, err := fetchOAuthMetadata(flowCtx, httpClient, baseOrigin)
 	if err != nil {
+		if userCancelled.Load() {
+			return OAuthResult{}, ErrDidaOAuthCancelled
+		}
 		return OAuthResult{}, err
 	}
 
@@ -66,8 +110,11 @@ func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser fun
 	redirectURI := fmt.Sprintf("http://%s/callback", ln.Addr().String())
 
 	// Dynamic Client Registration (RFC 7591)
-	clientID, clientSecret, err := registerOAuthClient(ctx, httpClient, meta.RegistrationEndpoint, redirectURI)
+	clientID, clientSecret, err := registerOAuthClient(flowCtx, httpClient, meta.RegistrationEndpoint, redirectURI)
 	if err != nil {
+		if userCancelled.Load() {
+			return OAuthResult{}, ErrDidaOAuthCancelled
+		}
 		return OAuthResult{}, err
 	}
 
@@ -141,13 +188,18 @@ func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser fun
 	q.Set("code_challenge_method", "S256")
 	authURL.RawQuery = q.Encode()
 
+	fullAuthURL := authURL.String()
+	var openErr error
 	if openBrowser != nil {
-		if err := openBrowser(authURL.String()); err != nil {
-			return OAuthResult{}, fmt.Errorf("打开系统浏览器进行授权失败: %w", err)
-		}
+		openErr = openBrowser(fullAuthURL)
+	}
+	if onAuthURL != nil {
+		onAuthURL(fullAuthURL, openErr)
+	} else if openErr != nil {
+		return OAuthResult{}, fmt.Errorf("打开系统浏览器进行授权失败: %w", openErr)
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	waitCtx, cancel := context.WithTimeout(flowCtx, 3*time.Minute)
 	defer cancel()
 
 	var authCode string
@@ -156,6 +208,9 @@ func AuthorizeDidaOAuth(ctx context.Context, mcpEndpoint string, openBrowser fun
 	case e := <-errCh:
 		return OAuthResult{}, e
 	case <-waitCtx.Done():
+		if userCancelled.Load() {
+			return OAuthResult{}, ErrDidaOAuthCancelled
+		}
 		return OAuthResult{}, errors.New("等待滴答清单浏览器授权超时（3 分钟）")
 	}
 

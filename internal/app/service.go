@@ -349,7 +349,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if ep == "" {
 			ep = "https://mcp.dida365.com"
 		}
-		res, err := sources.AuthorizeDidaOAuth(ctx, ep, desktop.OpenExternalURL)
+		res, err := sources.AuthorizeDidaOAuthWithHooks(ctx, ep, desktop.OpenExternalURL, func(authURL string, openErr error) {
+			payload := map[string]any{"url": authURL}
+			if openErr != nil {
+				payload["openError"] = openErr.Error()
+			}
+			s.sched.EmitEvent("dida:oauth_url", payload)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -369,6 +375,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		s.sched.RefreshProbes(ctx)
 		s.sched.SyncSources(ctx)
 		return s.sched.Snapshot(ctx)
+
+	case "cancelDidaOAuth":
+		return map[string]bool{"cancelled": sources.CancelDidaOAuth()}, nil
 
 	case "testSourceConnection":
 		var p struct {
@@ -1341,10 +1350,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return map[string]any{"install": res, "status": st, "snapshot": snap}, nil
 
 	case "startDWSLogin":
-		if err := s.sched.StartDWSLogin(ctx); err != nil {
+		if err := s.sched.StartDWSLogin(ctx, desktop.OpenExternalURL); err != nil {
 			return nil, err
 		}
 		return map[string]bool{"started": true}, nil
+
+	case "cancelDWSLogin":
+		return map[string]bool{"cancelled": s.sched.CancelDWSLogin()}, nil
 
 	case "syncDingTalkNow":
 		created, err := s.sched.SyncDingTalkNow(ctx)
@@ -2455,15 +2467,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			CloudAIAPIKey        string               `json:"cloudAiApiKey"`
 			CloudAIModel         string               `json:"cloudAiModel"`
 			CloudAISystemPrompt  string               `json:"cloudAiSystemPrompt"`
+			DingTalkSelfAliases  []string             `json:"dingTalkSelfAliases"`
+			DingTalkWatchGroups  []string             `json:"dingTalkWatchGroups"`
+			Repos                []domain.RepoEntry   `json:"repos"`
+			AutostartEnabled     *bool                `json:"autostartEnabled"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		var prevCLI bool
 		var prevYx bool
+		var prevAutostart bool
+		var prevAutostartSilent bool
 		cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
 			prevCLI = cur.EffectiveFeatures().CLIStations
 			prevYx = cur.EffectiveFeatures().YunxiaoSource
+			prevAutostart = cur.AutostartEnabled
+			prevAutostartSilent = cur.AutostartSilent
 			role := domain.NormalizeRoleProfile(p.RoleProfile)
 			cur.RoleProfile = role
 			if p.Features != nil {
@@ -2501,10 +2521,69 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if strings.TrimSpace(p.CloudAISystemPrompt) != "" {
 				cur.CloudAISystemPrompt = strings.TrimSpace(p.CloudAISystemPrompt)
 			}
+			if len(p.DingTalkSelfAliases) > 0 {
+				seen := map[string]bool{}
+				var merged []string
+				for _, rawA := range append(append([]string{}, cur.DingTalkSelfAliases...), p.DingTalkSelfAliases...) {
+					a := strings.TrimSpace(rawA)
+					if a == "" || seen[strings.ToLower(a)] {
+						continue
+					}
+					seen[strings.ToLower(a)] = true
+					merged = append(merged, a)
+				}
+				cur.DingTalkSelfAliases = merged
+			}
+			if len(p.DingTalkWatchGroups) > 0 {
+				seen := map[string]bool{}
+				var merged []string
+				for _, rawG := range append(append([]string{}, cur.DingTalkWatchGroups...), p.DingTalkWatchGroups...) {
+					g := strings.TrimSpace(rawG)
+					if g == "" || seen[strings.ToLower(g)] {
+						continue
+					}
+					seen[strings.ToLower(g)] = true
+					merged = append(merged, g)
+				}
+				cur.DingTalkWatchGroups = merged
+			}
+			if len(p.Repos) > 0 {
+				seenPath := map[string]bool{}
+				for _, r := range cur.Repos {
+					seenPath[strings.ToLower(filepath.Clean(strings.TrimSpace(r.Path)))] = true
+				}
+				for _, r := range p.Repos {
+					rp := strings.TrimSpace(r.Path)
+					if rp == "" {
+						continue
+					}
+					cleanP := filepath.Clean(rp)
+					key := strings.ToLower(cleanP)
+					if seenPath[key] {
+						continue
+					}
+					seenPath[key] = true
+					name := strings.TrimSpace(r.Name)
+					if name == "" {
+						name = filepath.Base(cleanP)
+					}
+					cur.Repos = append(cur.Repos, domain.RepoEntry{Name: name, Path: cleanP})
+				}
+				if cur.EffectiveFeatures().CodeWorkspace && (strings.TrimSpace(cur.DefaultWorkspace) == "" || cur.DefaultWorkspace == "__noncode__") && len(cur.Repos) > 0 {
+					cur.DefaultWorkspace = cur.Repos[0].Path
+				}
+			}
+			if p.AutostartEnabled != nil {
+				cur.AutostartEnabled = *p.AutostartEnabled
+				cur.AutostartInitDone = true
+			}
 			return nil
 		})
 		if err != nil {
 			return nil, err
+		}
+		if !s.skipAutostartSync && !buildinfo.IsPortable() && (cfg.AutostartEnabled != prevAutostart || cfg.AutostartSilent != prevAutostartSilent) {
+			_ = desktop.SetAutostart(cfg.AutostartEnabled, cfg.AutostartSilent, s.extraArgs)
 		}
 		// For brand-new teammates finishing onboarding with zero tasks (including archived), seed 1 friendly role sample task.
 		if p.CompleteOnboarding {
@@ -2513,6 +2592,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 		}
 		s.sched.RefreshCustomStationsFast(ctx)
+		go s.sched.ReconcileDingTalk(context.Background())
 		if (cfg.EffectiveFeatures().CLIStations != prevCLI) || (cfg.EffectiveFeatures().YunxiaoSource != prevYx) {
 			go s.sched.RefreshProbes(context.Background())
 		}

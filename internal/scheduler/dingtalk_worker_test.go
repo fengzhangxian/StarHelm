@@ -243,3 +243,52 @@ func TestPreserveDingTalkMediaAndLinksAndLocalCommentsMerge(t *testing.T) {
 		t.Fatalf("expected exact anchor msg123 to match")
 	}
 }
+
+func TestDingTalkHealthBlockersAndSourceSync(t *testing.T) {
+	cfg := domain.DefaultSettings()
+	baseSrcs := []domain.SourceStatus{{ID: "dingtalk_t3", Name: "钉钉消息直收", Ready: true}}
+	readyStations := []domain.StationProbe{{ID: domain.StationClaude, Ready: true}}
+
+	// 1. Clean PC without dws installed: unconfigured (no fake green, no noisy error)
+	issues := evaluateDingTalkHealthIssues(cfg, domain.DWSStatus{}, &domain.DingTalkRuntimeStatus{Mode: "native_dws"}, readyStations)
+	synced := syncDingTalkSourceStatus(baseSrcs, cfg, domain.DWSStatus{}, &domain.DingTalkRuntimeStatus{Mode: "native_dws"}, issues)
+	if synced[0].Ready || !synced[0].Unconfigured {
+		t.Fatalf("expected clean PC to be unconfigured & not ready, got %+v", synced[0])
+	}
+
+	// 2. dws installed but NOT logged in: MUST report dws_auth error and clear fake green dot
+	unauth := domain.DWSStatus{Path: "/usr/local/bin/dws", NeedsAuth: true}
+	issues = evaluateDingTalkHealthIssues(cfg, unauth, &domain.DingTalkRuntimeStatus{Mode: "native_dws"}, readyStations)
+	synced = syncDingTalkSourceStatus(baseSrcs, cfg, unauth, &domain.DingTalkRuntimeStatus{Mode: "native_dws"}, issues)
+	if synced[0].Ready || synced[0].Unconfigured {
+		t.Fatalf("expected unauth dws to mark source NOT ready (error), got %+v", synced[0])
+	}
+	if len(issues) == 0 || issues[0].Code != "dws_auth" || issues[0].ActionFocus != "btnLoginDWS" {
+		t.Fatalf("expected dws_auth blocker pointing to btnLoginDWS, got %+v", issues)
+	}
+
+	// 3. dws ready, but NO AI engine at all: MUST report no_ai_engine error
+	readyNoName := domain.DWSStatus{Path: "/usr/local/bin/dws", Ready: true, Authenticated: true}
+	issues = evaluateDingTalkHealthIssues(cfg, readyNoName, &domain.DingTalkRuntimeStatus{Mode: "native_dws"}, nil)
+	foundNoAI := false
+	foundNoAlias := false
+	for _, iss := range issues {
+		if iss.Code == "no_ai_engine" && iss.Severity == "error" {
+			foundNoAI = true
+		}
+		if iss.Code == "missing_self_alias" && iss.Severity == "warn" && iss.ActionFocus == "setDtSelfAliases" {
+			foundNoAlias = true
+		}
+	}
+	if !foundNoAI || !foundNoAlias {
+		t.Fatalf("expected both no_ai_engine and missing_self_alias, got %+v", issues)
+	}
+
+	// 4. dws ready WITH auto-detected UserName + valid AI engine: ZERO issues, healthy out of the box!
+	readyWithUser := domain.DWSStatus{Path: "/usr/local/bin/dws", Ready: true, Authenticated: true, UserName: "冯彰显"}
+	issues = evaluateDingTalkHealthIssues(cfg, readyWithUser, &domain.DingTalkRuntimeStatus{Mode: "native_dws", Running: true}, readyStations)
+	synced = syncDingTalkSourceStatus(baseSrcs, cfg, readyWithUser, &domain.DingTalkRuntimeStatus{Mode: "native_dws", Running: true}, issues)
+	if len(issues) != 0 || !synced[0].Ready {
+		t.Fatalf("expected healthy DingTalk with auto UserName, got issues=%+v src=%+v", issues, synced[0])
+	}
+}
