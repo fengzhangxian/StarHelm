@@ -635,6 +635,34 @@
     return Boolean(entry && entry.live);
   }
 
+  function getSelection(taskId) {
+    const entry = pool.get(taskId || activeTaskId);
+    if (!entry || !entry.opened || !entry.term) return '';
+    try {
+      return entry.term.hasSelection() ? String(entry.term.getSelection() || '') : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function clearSelection(taskId) {
+    const entry = pool.get(taskId || activeTaskId);
+    if (!entry || !entry.opened || !entry.term) return;
+    try { entry.term.clearSelection(); } catch (_) {}
+  }
+
+  function pasteText(taskId, text) {
+    const entry = pool.get(taskId || activeTaskId);
+    if (!entry || !entry.opened || !entry.live || !entry.term || !text) return false;
+    try {
+      entry.term.focus();
+      entry.term.paste(String(text));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   window.StarHelmPTY = {
     mount,
     unmountAll,
@@ -644,5 +672,8 @@
     focus,
     getPlainText,
     isLive,
+    getSelection,
+    clearSelection,
+    pasteText,
   };
 })();

@@ -249,3 +249,40 @@ func TestShelvingClearsPendingScheduledDispatch(t *testing.T) {
 		t.Fatalf("expected shelving to clear scheduled dispatch, got status=%s at=%v", shelved.Status, shelved.ScheduledDispatchAt)
 	}
 }
+
+func TestEditTaskAsyncRemoteSyncCommitsLocallyAndBumpsVersion(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sc := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	created, err := sc.CreateTask(ctx, "local", "设置截止时间性能测试", "原描述", "", "", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vBefore := sc.CurrentStateVersion()
+	updated, err := sc.EditTask(ctx, domain.TaskEditRequest{
+		TaskID:          created.ID,
+		Title:           created.Title,
+		Description:     created.Description,
+		Due:             "2026-12-10 18:00",
+		Priority:        5,
+		AsyncRemoteSync: true,
+	})
+	if err != nil {
+		t.Fatalf("EditTask(AsyncRemoteSync) failed: %v", err)
+	}
+	if updated.DueAt != "2026-12-10 18:00" || updated.Priority != 5 {
+		t.Fatalf("unexpected updated task: due=%q prio=%d", updated.DueAt, updated.Priority)
+	}
+	if sc.CurrentStateVersion() <= vBefore {
+		t.Fatalf("expected stateVersion > %d after EditTask, got %d", vBefore, sc.CurrentStateVersion())
+	}
+	persisted, err := st.GetTask(ctx, created.ID)
+	if err != nil || persisted.DueAt != "2026-12-10 18:00" || persisted.Priority != 5 {
+		t.Fatalf("expected durable SQLite persistence, got task=%+v err=%v", persisted, err)
+	}
+}

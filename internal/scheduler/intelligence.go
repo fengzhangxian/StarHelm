@@ -541,7 +541,7 @@ func (s *Scheduler) AdviseCheckpoint(ctx context.Context, taskID string, useAI b
 			prompt := intelBuildCheckpointPrompt(*task, cp)
 			raw, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, sources.HelperAIOptions{
 				PreferredEngine:  intelPreferredEngine(cfg),
-				SystemPrompt:     "你是严谨的研发安全与工程顾问。请用简洁中文输出合法 JSON，不带多余说明。",
+				SystemPrompt:     "你是严谨的研发安全与工程顾问。如果所属任务是批处理或多轮追问，你必须只针对当前这一道待拍板问题和它的可选项做分析，绝不分析其他子任务或上一题。请用简洁中文输出合法 JSON，不带多余说明。",
 				UserPrompt:       prompt,
 				Temperature:      0.1,
 				Timeout:          25 * time.Second,
@@ -549,6 +549,8 @@ func (s *Scheduler) AdviseCheckpoint(ctx context.Context, taskID string, useAI b
 			})
 			if aiErr == nil && strings.TrimSpace(raw) != "" {
 				if parsed, ok := intelParseCheckpointAdviceJSON(task.ID, cp.ID, raw); ok {
+					parsed.QuestionTitle = strings.TrimSpace(cp.Title)
+					parsed.QuestionPrompt = strings.TrimSpace(cp.Prompt)
 					parsed.Engine = engine
 					parsed.GeneratedAt = time.Now().Format("15:04:05")
 					if strings.TrimSpace(parsed.RecommendedOption) == "" {
@@ -1523,7 +1525,8 @@ func intelExtractClauseTitle(clause string, maxRunes int) string {
 }
 
 func intelDetectHighRiskCheckpoint(cp domain.Checkpoint) (bool, string) {
-	combined := strings.ToLower(strings.TrimSpace(cp.Title + "\n" + cp.Prompt + "\n" + cp.Command + "\n" + cp.Context))
+	// Scan ONLY the current checkpoint's own title, prompt, command, and options — never unrelated subtasks in cp.Context!
+	combined := strings.ToLower(strings.TrimSpace(cp.Title + "\n" + cp.Prompt + "\n" + cp.Command + "\n" + strings.Join(cp.Options, "\n")))
 	type intelRiskPattern struct {
 		needle string
 		label  string
@@ -1595,7 +1598,8 @@ func intelPickRecommendedOption(options []string, highRisk bool) string {
 }
 
 func intelDeterministicCheckpointAdvice(task domain.Task, cp domain.Checkpoint, highRisk bool, riskReason string) domain.CheckpointAdvice {
-	combined := strings.ToLower(cp.Title + "\n" + cp.Prompt + "\n" + cp.Command + "\n" + cp.Context)
+	// Evaluate risk ONLY against the current question/command/options so multi-task batch context never leaks across questions.
+	combined := strings.ToLower(cp.Title + "\n" + cp.Prompt + "\n" + cp.Command + "\n" + strings.Join(cp.Options, "\n"))
 	riskLevel := "low"
 	if highRisk {
 		riskLevel = "high"
@@ -1605,9 +1609,11 @@ func intelDeterministicCheckpointAdvice(task domain.Task, cp domain.Checkpoint, 
 	}
 
 	rec := intelPickRecommendedOption(cp.Options, highRisk)
-	subject := strings.TrimSpace(cp.Title)
-	if subject == "" {
-		subject = intelTruncateRunes(strings.TrimSpace(cp.Prompt), 40)
+	subject := strings.TrimSpace(cp.Prompt)
+	if subject != "" {
+		subject = intelTruncateRunes(subject, 48)
+	} else if strings.TrimSpace(cp.Title) != "" {
+		subject = strings.TrimSpace(cp.Title)
 	}
 	if subject == "" && strings.TrimSpace(cp.Command) != "" {
 		subject = "执行命令 " + intelTruncateRunes(strings.TrimSpace(cp.Command), 36)
@@ -1633,6 +1639,8 @@ func intelDeterministicCheckpointAdvice(task domain.Task, cp domain.Checkpoint, 
 	return domain.CheckpointAdvice{
 		TaskID:            task.ID,
 		CheckpointID:      cp.ID,
+		QuestionTitle:     strings.TrimSpace(cp.Title),
+		QuestionPrompt:    strings.TrimSpace(cp.Prompt),
 		Summary:           summary,
 		RecommendedOption: rec,
 		RiskLevel:         riskLevel,
@@ -1643,28 +1651,136 @@ func intelDeterministicCheckpointAdvice(task domain.Task, cp domain.Checkpoint, 
 	}
 }
 
+var intelTicketIDRe = regexp.MustCompile(`(?i)\b[A-Z]{2,12}-\d{1,8}\b`)
+
+// intelExtractRelevantCheckpointContext slices only the portion of cp.Context relevant to the
+// current question (e.g. matching a specific ticket ID like WTFP-1468 in a batch task), so
+// earlier subtasks in a long multi-item analysis never hijack the AI advisor's focus.
+func intelExtractRelevantCheckpointContext(prompt, contextText string, maxRunes int) string {
+	ctxClean := strings.TrimSpace(contextText)
+	if ctxClean == "" || maxRunes <= 0 {
+		return ""
+	}
+	// 1. Prefer exact ticket ID match from current question prompt (e.g., WTFP-1468)
+	tickets := intelTicketIDRe.FindAllString(prompt, 3)
+	lowerCtx := strings.ToLower(ctxClean)
+	for _, tk := range tickets {
+		needle := strings.ToLower(tk)
+		// Prefer a section header occurrence (e.g. "3. WTFP-1468" or "## WTFP-1468") over an early summary list mention
+		bestIdx := -1
+		searchFrom := 0
+		for {
+			rel := strings.Index(lowerCtx[searchFrom:], needle)
+			if rel < 0 {
+				break
+			}
+			pos := searchFrom + rel
+			lineStart := strings.LastIndexByte(ctxClean[:pos], '\n') + 1
+			linePrefix := strings.TrimSpace(ctxClean[lineStart:pos])
+			if bestIdx < 0 {
+				bestIdx = pos
+			}
+			if linePrefix == "" || strings.HasSuffix(linePrefix, ".") || strings.HasSuffix(linePrefix, "、") || strings.HasPrefix(linePrefix, "#") || strings.HasPrefix(linePrefix, "**") {
+				bestIdx = pos
+			}
+			searchFrom = pos + len(needle)
+		}
+		if bestIdx >= 0 {
+			start := strings.LastIndexByte(ctxClean[:bestIdx], '\n')
+			if start < 0 {
+				start = 0
+			} else {
+				start++
+			}
+			slice := strings.TrimSpace(ctxClean[start:])
+			// Stop before the next section header for a DIFFERENT ticket (e.g. "3. WTFP-1499 ...")
+			lines := strings.Split(slice, "\n")
+			var kept []string
+			for i, ln := range lines {
+				if i > 0 {
+					tr := strings.TrimSpace(ln)
+					if otherTks := intelTicketIDRe.FindAllString(tr, 2); len(otherTks) > 0 {
+						isOther := true
+						for _, ot := range otherTks {
+							if strings.EqualFold(ot, tk) {
+								isOther = false
+								break
+							}
+						}
+						if isOther && (strings.HasPrefix(tr, "#") || strings.HasPrefix(tr, "**") || (len(tr) > 2 && tr[0] >= '1' && tr[0] <= '9' && (tr[1] == '.' || tr[1] == ')' || strings.HasPrefix(tr[1:], "、")))) {
+							break
+						}
+					}
+				}
+				kept = append(kept, ln)
+			}
+			return intelTruncateRunes(strings.TrimSpace(strings.Join(kept, "\n")), maxRunes)
+		}
+	}
+	// 2. Fallback: look for distinctive CJK phrase inside parentheses or after colon in prompt
+	if pClean := strings.TrimSpace(prompt); pClean != "" {
+		var keywords []string
+		for _, part := range strings.FieldsFunc(pClean, func(r rune) bool {
+			return r == '(' || r == ')' || r == '（' || r == '）' || r == ':' || r == '：' || r == '?' || r == '？' || r == '\n'
+		}) {
+			part = strings.TrimSpace(part)
+			if len([]rune(part)) >= 4 && !strings.HasPrefix(strings.ToLower(part), "question ") {
+				keywords = append(keywords, part)
+			}
+		}
+		for _, kw := range keywords {
+			if idx := strings.Index(lowerCtx, strings.ToLower(kw)); idx >= 0 {
+				start := strings.LastIndexByte(ctxClean[:idx], '\n')
+				if start < 0 {
+					start = 0
+				} else {
+					start++
+				}
+				return intelTruncateRunes(strings.TrimSpace(ctxClean[start:]), maxRunes)
+			}
+		}
+	}
+	// 3. No specific topic match: pass only a compact tail so recent reasoning helps without overwhelming the question
+	runes := []rune(ctxClean)
+	if len(runes) > maxRunes/2 {
+		return "…" + strings.TrimSpace(string(runes[len(runes)-maxRunes/2:]))
+	}
+	return ctxClean
+}
+
 func intelBuildCheckpointPrompt(task domain.Task, cp domain.Checkpoint) string {
 	var b strings.Builder
-	b.WriteString("请评估以下 AI 智能体暂停等待人工确认的节点，给出简洁的两行级中文建议。\n")
+	b.WriteString("请评估以下 AI 智能体暂停等待人工确认的【当前单个问题】，给出简洁的两行级中文建议。\n")
+	b.WriteString("重要规则：\n")
+	b.WriteString("1. 如果所属任务是批处理（包含多个子任务）或多轮提问（如 Question 2/3），你必须【只针对下方「当前待拍板问题」和「当前可选项」】进行分析！严禁分析任务标题或其他子任务的内容。\n")
+	b.WriteString("2. summary 必须直接概括当前这一题的核心纠结点；recommendedOption 必须严格从「当前可选项」中挑选（若无可选项则留空）。\n")
 	b.WriteString("只输出合法 JSON：\n")
-	b.WriteString(`{"summary":"一句话说明当前在问什么","recommendedOption":"推荐选项原文或留空","riskLevel":"low|medium|high","consequence":"选择后的影响","autoApproveSafe":false}` + "\n\n")
-	b.WriteString("任务：" + task.Title + "\n")
+	b.WriteString(`{"summary":"一句话说明当前这一题在问什么","recommendedOption":"推荐选项原文或留空","riskLevel":"low|medium|high","consequence":"选择后的影响","autoApproveSafe":false}` + "\n\n")
+	b.WriteString("=== 当前待拍板问题（分析的唯一主体） ===\n")
 	b.WriteString("节点类型：" + cp.Kind + "\n")
 	if cp.Title != "" {
 		b.WriteString("节点标题：" + cp.Title + "\n")
 	}
 	if cp.Prompt != "" {
-		b.WriteString("询问内容：" + intelTruncateRunes(cp.Prompt, 600) + "\n")
+		b.WriteString("当前询问内容：" + intelTruncateRunes(cp.Prompt, 800) + "\n")
 	}
 	if cp.Command != "" {
 		b.WriteString("待执行命令：" + cp.Command + "\n")
 	}
 	if len(cp.Options) > 0 {
-		b.WriteString("可选项：" + strings.Join(cp.Options, " | ") + "\n")
+		b.WriteString("当前可选项：\n")
+		for i, opt := range cp.Options {
+			b.WriteString(fmt.Sprintf("  %d. %s\n", i+1, opt))
+		}
 	}
 	if cp.HighRisk {
 		b.WriteString("系统标记：高风险（highRisk=true）\n")
 	}
+	if relCtx := intelExtractRelevantCheckpointContext(cp.Prompt, cp.Context, 1200); relCtx != "" {
+		b.WriteString("\n=== 与当前问题相关的上下文摘录（仅供参考，禁止跑题到其他问题） ===\n")
+		b.WriteString(relCtx + "\n")
+	}
+	b.WriteString("\n所属任务标题（可能包含其他批处理子任务，请勿据此跑题）：" + task.Title + "\n")
 	return b.String()
 }
 

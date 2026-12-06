@@ -7777,38 +7777,232 @@ func normalizeOrcaAnchorLine(s string) string {
 	return strings.TrimSpace(clean)
 }
 
+var (
+	orcaBareElapsedRe      = regexp.MustCompile(`(?i)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)+\s*$`)
+	orcaParenElapsedRe     = regexp.MustCompile(`(?i)\s*\((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s[^)]*\)\s*$`)
+	orcaForElapsedRe       = regexp.MustCompile(`(?i)\bfor\s+(?:\d+m\s*)?\d+(?:\.\d+)?s(?:,\s*[\d.,]+k?\s*tokens?)?\s*$`)
+	orcaChecklistStepsRe   = regexp.MustCompile(`(?i)\b\d+/\d+\s+steps\s*·`)
+	orcaWrappedEllipsisEnd = regexp.MustCompile(`(?i)(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$`)
+)
+
+func isOrcaBrailleSpinnerLine(tr string) bool {
+	r, sz := utf8.DecodeRuneInString(tr)
+	if r < 0x2800 || r > 0x28FF {
+		return false
+	}
+	rest := tr[sz:]
+	if len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+		return false
+	}
+	body := strings.TrimSpace(rest)
+	if body == "" || orcaChecklistStepsRe.MatchString(body) {
+		return false
+	}
+	return true
+}
+
+func containsOrcaBrailleSpinner(s string) bool {
+	for _, r := range s {
+		if r >= 0x2800 && r <= 0x28FF {
+			return true
+		}
+	}
+	return false
+}
+
+func stripOrcaElapsedTimerSuffix(s string) string {
+	s = orcaParenElapsedRe.ReplaceAllString(s, "")
+	s = orcaForElapsedRe.ReplaceAllString(s, "")
+	s = orcaBareElapsedRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+func isOrcaEphemeralSpinnerBody(body string) bool {
+	low := strings.ToLower(stripOrcaElapsedTimerSuffix(body))
+	low = strings.TrimRight(low, ".…")
+	switch low {
+	case "running command", "running commands", "running", "thinking", "working",
+		"generating", "loading", "streaming", "executing command", "executing",
+		"editing files", "reading files", "searching", "calling tool":
+		return true
+	}
+	return false
+}
+
+func isOrcaThoughtFinalLine(tr string) bool {
+	for _, pfx := range []string{"● Thought for", "○ Thought for", "▸ Thought for", "▾ Thought for"} {
+		if strings.HasPrefix(tr, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOrcaActiveRunningCmdLine(tr string) bool {
+	return strings.HasPrefix(tr, "● Running (") || strings.HasPrefix(tr, "○ Running (") ||
+		strings.HasPrefix(tr, "● Running(") || strings.HasPrefix(tr, "○ Running(")
+}
+
+func isOrcaFinalRanCmdLine(tr string) bool {
+	return strings.HasPrefix(tr, "● Ran (") || strings.HasPrefix(tr, "● Ran(") ||
+		strings.HasPrefix(tr, "○ Ran (") || strings.HasPrefix(tr, "○ Ran(") ||
+		strings.HasPrefix(tr, "● Ran ") || strings.HasPrefix(tr, "○ Ran ")
+}
+
+func isOrcaActiveCallingToolLine(tr string) bool {
+	return strings.HasPrefix(tr, "● Calling ") || strings.HasPrefix(tr, "○ Calling ")
+}
+
+func isOrcaFinalCalledToolLine(tr string) bool {
+	return strings.HasPrefix(tr, "● Called ") || strings.HasPrefix(tr, "○ Called ")
+}
+
+func isOrcaWrappedSpinnerCont(tr string) bool {
+	if tr == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(tr)
+	if r >= 0x2800 && r <= 0x28FF {
+		return false
+	}
+	switch r {
+	case '●', '○', '◯', '▸', '▾', '✓', '✔', '✗', '✘', '>', '❯', '│', '├', '└', '╰', '╭', '┌', '─', '━', '═', '#', '`', '~':
+		return false
+	}
+	return orcaWrappedEllipsisEnd.MatchString(tr)
+}
+
 // collapseOrcaBlinkingToolLineDuplicates collapses consecutive redraws of blinking `●` / `○` active
-// tool/timer lines (e.g. 20x repeated `●/○ Scheduling 1 timer (...) (ctrl+o to expand)` separated by
-// optional blank lines or bare `●`/`○` bullets) down to a single clean line.
+// tool/timer lines, ticking Braille-spinner thought/progress frames (`1s..7s` -> latest or dropped once
+// `○ Thought for ...` completes), buried `⠋ Running command... Ns` spinners, and in-progress
+// `●/○ Running (...)` lines superseded by `● Ran ...`.
 func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 	if len(lines) < 2 {
 		return lines
 	}
+	plainTrim := func(s string) string {
+		if strings.IndexByte(s, 0x1b) < 0 {
+			return strings.TrimSpace(s)
+		}
+		return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	}
 	out := make([]string, 0, len(lines))
 	lastKey := ""
-	lastIdx := -1
-	for _, raw := range lines {
-		key, clean, isBlink := normalizeOrcaBlinkingLineKey(raw)
-		tr := strings.TrimSpace(clean)
-		if isBlink {
-			if key == lastKey && lastIdx >= 0 {
-				// Trim any blank lines or bare standalone `●`/`○` bullets that sat between duplicate redraws
-				for len(out)-1 > lastIdx {
-					tailTr := strings.TrimSpace(out[len(out)-1])
-					if tailTr == "" || tailTr == "●" || tailTr == "○" {
-						out = out[:len(out)-1]
-					} else {
-						break
+	lastStart := -1
+	lastLen := 0
+	lastWasBraille := false
+
+	trimTailBlanks := func(stopAt int) {
+		for len(out) > stopAt {
+			tailTr := plainTrim(out[len(out)-1])
+			if tailTr == "" || tailTr == "●" || tailTr == "○" {
+				out = out[:len(out)-1]
+			} else {
+				break
+			}
+		}
+	}
+
+	for i := 0; i < len(lines); i++ {
+		raw := cleanOrcaExpandSuffix(lines[i])
+		tr := plainTrim(raw)
+
+		// 1. Braille spinner lines (single-line or 2-line wrapped thought/status preview)
+		if isOrcaBrailleSpinnerLine(tr) {
+			_, sz := utf8.DecodeRuneInString(tr)
+			chunk := []string{raw}
+			joined := strings.TrimSpace(tr[sz:])
+			if i+1 < len(lines) && !orcaWrappedEllipsisEnd.MatchString(tr) {
+				nextTr := plainTrim(lines[i+1])
+				if isOrcaWrappedSpinnerCont(nextTr) {
+					chunk = append(chunk, lines[i+1])
+					joined = joined + " " + nextTr
+					i++
+				}
+			}
+			bKey := "braille:" + strings.Join(strings.Fields(stripOrcaElapsedTimerSuffix(joined)), " ")
+			if bKey == lastKey && lastStart >= 0 && lastStart+lastLen <= len(out) {
+				trimTailBlanks(lastStart + lastLen)
+				out = append(out[:lastStart], chunk...)
+				lastLen = len(chunk)
+				continue
+			}
+			lastKey = bKey
+			lastStart = len(out)
+			lastLen = len(chunk)
+			lastWasBraille = true
+			out = append(out, chunk...)
+			continue
+		}
+
+		// 2. Finalized Thought line supersedes immediately preceding Braille-spinner thought preview
+		if isOrcaThoughtFinalLine(tr) && lastWasBraille && lastStart >= 0 && lastStart+lastLen <= len(out) {
+			onlyBlanks := true
+			for q := lastStart + lastLen; q < len(out); q++ {
+				qt := plainTrim(out[q])
+				if qt != "" && qt != "●" && qt != "○" {
+					onlyBlanks = false
+					break
+				}
+			}
+			if onlyBlanks {
+				out = out[:lastStart]
+			}
+			lastKey = ""
+			lastStart = -1
+			lastLen = 0
+			lastWasBraille = false
+		}
+
+		// 3. Finalized `● Ran ...` / `● Called ...` supersedes immediately preceding `●/○ Running (...)` / `Calling ...` + transient `Running command...` spinners
+		if isOrcaFinalRanCmdLine(tr) || isOrcaFinalCalledToolLine(tr) {
+			isRan := isOrcaFinalRanCmdLine(tr)
+			scan := len(out) - 1
+			foundSuperseded := false
+			for scan >= 0 {
+				st := plainTrim(out[scan])
+				if st == "" || st == "●" || st == "○" {
+					scan--
+					continue
+				}
+				if isOrcaBrailleSpinnerLine(st) {
+					_, sz := utf8.DecodeRuneInString(st)
+					if isOrcaEphemeralSpinnerBody(strings.TrimSpace(st[sz:])) {
+						scan--
+						foundSuperseded = true
+						continue
 					}
 				}
-				// Prefer the solid `● ` variant over hollow `○ ` when available
-				if strings.HasPrefix(tr, "● ") || !strings.HasPrefix(strings.TrimSpace(out[lastIdx]), "● ") {
-					out[lastIdx] = clean
+				if (isRan && isOrcaActiveRunningCmdLine(st)) || (!isRan && isOrcaActiveCallingToolLine(st)) {
+					scan--
+					foundSuperseded = true
+					continue
+				}
+				break
+			}
+			if foundSuperseded {
+				out = out[:scan+1]
+			}
+			lastKey = ""
+			lastStart = -1
+			lastLen = 0
+			lastWasBraille = false
+		}
+
+		key, clean, isBlink := normalizeOrcaBlinkingLineKey(raw)
+		if isBlink {
+			bKey := "dot:" + stripOrcaElapsedTimerSuffix(key)
+			if bKey == lastKey && lastStart >= 0 && lastLen == 1 {
+				trimTailBlanks(lastStart + 1)
+				if strings.HasPrefix(tr, "● ") || !strings.HasPrefix(plainTrim(out[lastStart]), "● ") {
+					out[lastStart] = clean
 				}
 				continue
 			}
-			lastKey = key
-			lastIdx = len(out)
+			lastKey = bKey
+			lastStart = len(out)
+			lastLen = 1
+			lastWasBraille = false
 			out = append(out, clean)
 			continue
 		}
@@ -7817,10 +8011,31 @@ func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 			continue
 		}
 		lastKey = ""
-		lastIdx = -1
+		lastStart = -1
+		lastLen = 0
+		lastWasBraille = false
 		out = append(out, clean)
 	}
-	return out
+
+	// 4. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
+	lastNonBlank := len(out) - 1
+	for lastNonBlank >= 0 && plainTrim(out[lastNonBlank]) == "" {
+		lastNonBlank--
+	}
+	finalOut := make([]string, 0, len(out))
+	for i, ln := range out {
+		if i < lastNonBlank {
+			tr := plainTrim(ln)
+			if isOrcaBrailleSpinnerLine(tr) {
+				_, sz := utf8.DecodeRuneInString(tr)
+				if isOrcaEphemeralSpinnerBody(strings.TrimSpace(tr[sz:])) {
+					continue
+				}
+			}
+		}
+		finalOut = append(finalOut, ln)
+	}
+	return finalOut
 }
 
 func isOrcaFullWidthRuleLine(tr string) bool {
@@ -8977,7 +9192,11 @@ func CleanOrcaStartupPreamble(screen string) string {
 		strings.Contains(head, "]750") ||
 		strings.Count(head, "\n> ") >= 2
 	hasDupChecklist := strings.Count(screen, "steps ·") >= 2 || (strings.Count(screen, "⎿") >= 2 && strings.Contains(screen, "剩余 │"))
-	hasDupBlinking := strings.Count(screen, "(ctrl+o to expand)") >= 2 || strings.Count(screen, "Scheduling 1 timer") >= 2
+	hasDupBlinking := strings.Count(screen, "(ctrl+o to expand)") >= 2 ||
+		strings.Count(screen, "Scheduling 1 timer") >= 2 ||
+		strings.Contains(screen, "Running command") ||
+		strings.Contains(screen, "Running (") ||
+		containsOrcaBrailleSpinner(screen)
 	hasDupSubagent := strings.Count(screen, "Agent(") >= 2
 	if !hasStartupNoise && !hasDupBanner && !hasDupChecklist && !hasDupBlinking && !hasDupSubagent {
 		return screen

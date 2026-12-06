@@ -439,3 +439,93 @@ func TestServiceDefaultWorkspaceAndRemoveRepo(t *testing.T) {
 		t.Fatalf("expected 0 attachments remaining in SQLite, got %d", len(remAtts))
 	}
 }
+
+func TestServiceLeanDeltaRPCs(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	reg := agents.NewRegistry()
+	reg.Register(&stubRunner{id: domain.StationClaude})
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.RefreshProbes(ctx)
+	svc := NewService(st, sched, nil, nil, true)
+
+	created, err := sched.CreateTask(ctx, "local", "Lean Delta 性能验证", "说明", "", "", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertLean := func(name string, resAny any, wantTask bool) uint64 {
+		t.Helper()
+		m, ok := resAny.(map[string]any)
+		if !ok {
+			t.Fatalf("%s: expected map response, got %T", name, resAny)
+		}
+		if _, hasSnap := m["snapshot"]; hasSnap {
+			t.Fatalf("%s: lean response must NOT include full snapshot", name)
+		}
+		sv, ok := m["stateVersion"].(uint64)
+		if !ok || sv == 0 {
+			t.Fatalf("%s: expected positive stateVersion, got %#v", name, m["stateVersion"])
+		}
+		if wantTask && m["task"] == nil {
+			t.Fatalf("%s: expected task delta in lean response", name)
+		}
+		return sv
+	}
+
+	v1 := assertLean("editTask", mustCall(t, svc, ctx, "editTask", map[string]any{
+		"taskId": created.ID, "title": created.Title, "description": created.Description,
+		"due": "2026-12-12 20:00", "priority": 5, "lean": true, "asyncSync": true,
+	}), true)
+
+	v2 := assertLean("togglePinTask", mustCall(t, svc, ctx, "togglePinTask", map[string]any{
+		"taskId": created.ID, "lean": true,
+	}), false)
+	if v2 <= v1 {
+		t.Fatalf("expected monotonic stateVersion on pin: v1=%d v2=%d", v1, v2)
+	}
+
+	v3 := assertLean("scheduleDispatch", mustCall(t, svc, ctx, "scheduleDispatch", map[string]any{
+		"taskId": created.ID, "runAt": "2099-12-12 09:00",
+		"dispatch": map[string]any{"stationId": "claude"},
+		"lean":     true,
+	}), true)
+	if v3 <= v2 {
+		t.Fatalf("expected monotonic stateVersion on scheduleDispatch: v2=%d v3=%d", v2, v3)
+	}
+
+	v4 := assertLean("cancelScheduledDispatch", mustCall(t, svc, ctx, "cancelScheduledDispatch", map[string]any{
+		"taskId": created.ID, "lean": true,
+	}), true)
+	if v4 <= v3 {
+		t.Fatalf("expected monotonic stateVersion on cancelScheduledDispatch: v3=%d v4=%d", v3, v4)
+	}
+
+	v5 := assertLean("shelveTask", mustCall(t, svc, ctx, "shelveTask", map[string]any{
+		"taskId": created.ID, "wakeAt": "2099-12-13 09:30", "lean": true,
+	}), true)
+	if v5 <= v4 {
+		t.Fatalf("expected monotonic stateVersion on shelveTask: v4=%d v5=%d", v4, v5)
+	}
+
+	v6 := assertLean("unshelveTask", mustCall(t, svc, ctx, "unshelveTask", map[string]any{
+		"taskId": created.ID, "lean": true,
+	}), true)
+	if v6 <= v5 {
+		t.Fatalf("expected monotonic stateVersion on unshelveTask: v5=%d v6=%d", v5, v6)
+	}
+}
+
+func mustCall(t *testing.T, svc *Service, ctx context.Context, action string, payload any) any {
+	t.Helper()
+	res, err := svc.Call(ctx, action, mustMarshal(payload))
+	if err != nil {
+		t.Fatalf("%s failed: %v", action, err)
+	}
+	return res
+}

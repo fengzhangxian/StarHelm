@@ -598,6 +598,51 @@ func TestCheckpointAdvice(t *testing.T) {
 	if _, err := sched.AdviseCheckpoint(ctx, noCPTask.ID, false); err == nil {
 		t.Fatalf("expected error when task has no active checkpoint")
 	}
+
+	// 4. Multi-question batch task: Question 2/3 (WTFP-1468) with same checkpoint ID must slice WTFP-1468 context,
+	// ignore production/DB keywords from other subtasks in cp.Context, and echo QuestionPrompt for frontend cache safety.
+	batchTask := domain.Task{
+		ID:         "tsk_cp_batch",
+		Source:     domain.SourceLocal,
+		ExternalID: "ext_cp_batch",
+		Title:      "批处理：oona-保存作品接口慢 等 4 项",
+		Status:     domain.StatusNeedsMe,
+	}
+	if err := st.SaveTask(ctx, batchTask); err != nil {
+		t.Fatal(err)
+	}
+	batchCtx := "1. WTFP-1507 (保存作品接口慢)\n生产环境实测读库慢，考虑新增贴纸引用表 DDL。\n\n2. WTFP-1468 (搜索支持搜索用户 ID)\n当前 community 搜用户仅查 nickname，可在 community 直接扩展 account_id 精确匹配，不重建 ES 索引。\n\n3. WTFP-1499 (新增用户留存口径)\n运营看板漏了白名单排除。\n"
+	cpQ2 := domain.Checkpoint{
+		ID:        "cp_shared_1",
+		TaskID:    batchTask.ID,
+		RunID:     "run_batch",
+		Kind:      "question",
+		Title:     "Orca 提问 (Question 2/3)",
+		Prompt:    "Question 2/3: WTFP-1468 (搜索支持搜索用户 ID): 希望按哪种匹配与生效范围实现？",
+		Context:   batchCtx,
+		Options:   []string{"方案 A: 仅改 community 搜用户+联想 (Recommended)", "方案 B: 升级 ES 索引 mapping"},
+		CreatedAt: now,
+	}
+	if err := st.SaveCheckpoint(ctx, cpQ2); err != nil {
+		t.Fatal(err)
+	}
+	builtPrompt := intelBuildCheckpointPrompt(batchTask, cpQ2)
+	if !strings.Contains(builtPrompt, "WTFP-1468") || !strings.Contains(builtPrompt, "community 搜用户仅查 nickname") {
+		t.Fatalf("expected prompt to include WTFP-1468 question & sliced context, got:\n%s", builtPrompt)
+	}
+	if strings.Contains(builtPrompt, "新增贴纸引用表 DDL") || strings.Contains(builtPrompt, "WTFP-1499") {
+		t.Fatalf("prompt should slice ONLY WTFP-1468 context and exclude WTFP-1507/WTFP-1499 sections, got:\n%s", builtPrompt)
+	}
+	advBatch, err := sched.AdviseCheckpoint(ctx, batchTask.ID, false)
+	if err != nil {
+		t.Fatalf("AdviseCheckpoint batch Q2 error: %v", err)
+	}
+	if advBatch.RiskLevel != "low" {
+		t.Fatalf("unrelated '生产环境' in WTFP-1507 context must NOT poison WTFP-1468 riskLevel, got %q (%+v)", advBatch.RiskLevel, advBatch)
+	}
+	if advBatch.QuestionPrompt != cpQ2.Prompt || !strings.Contains(advBatch.Summary, "WTFP-1468") {
+		t.Fatalf("expected advice anchored to WTFP-1468 prompt, got %+v", advBatch)
+	}
 }
 
 func TestCrossReviewOnGitRepo(t *testing.T) {

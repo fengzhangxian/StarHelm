@@ -1958,3 +1958,62 @@ func TestSplitOrcaScreenFooterStripsWrappedHintAndPromptBox(t *testing.T) {
 		t.Fatalf("expected at most 1 wrapped continuation copy, got %d:\n%s", cnt, merged)
 	}
 }
+
+func TestCollapseOrcaSpinnerAndRunningCommandDuplicates(t *testing.T) {
+	polluted := strings.Join([]string{
+		"> C:\\Users\\27083\\AppData\\Local\\StarHelm\\Data\\tasks\\batch_0ffc0c94\\attachments\\att_dc74f11d_screenshot-234250.png",
+		"  标签核验的分页组件显示和滚动条不对，你参考下其他页面的处理。",
+		"⠇ Initial assumption targeted a standard layout adjustment, revealing divergent component styling....",
+		"⠸ Initial assumption targeted a standard layout adjustment, revealing divergent component styling.... 1s",
+		"⠼ Initial assumption targeted a standard layout adjustment, revealing divergent component styling.... 2s",
+		"⠴ Initial assumption targeted a standard layout adjustment, revealing divergent component styling.... 3s",
+		"⠦ Initial assumption targeted a standard layout adjustment, revealing divergent component styling.... 5s",
+		"⠧ Initial assumption targeted a standard layout adjustment, revealing divergent component styling.... 6s",
+		"⠇ Initial assumption targeted a standard layout adjustment, revealing divergent component styling.... 7s",
+		"○ Thought for 18.3s (Initial assumption targeted a standard layout adjustment, revealing divergent component styling.)",
+		"● Spawned 1 subagent",
+		"● Explored 1 file (javascript.md)",
+		"● Running (python -X utf8 -c \"import subprocess ...\") (ctrl+o to expand)",
+		"⠋ Running command...",
+		"⠙ Running command... 1s",
+		"● Ran (python -X utf8 -c \"import subprocess ...\") (ctrl+o to expand)",
+		"⠋ Running command... 1s",
+		"● Running (python -X utf8 -c \"import subprocess ... e=200\") (ctrl+o to expand)",
+		"○ Running (python -X utf8 -c \"import subprocess ... e=120\") (ctrl+o to expand)",
+		"⠙ Running command... 2s",
+		"● Ran 2 commands (python -X utf8 -c \"... ×2\") (ctrl+o to expand)",
+	}, "\n")
+
+	healed := CleanOrcaStartupPreamble(polluted)
+	if strings.Contains(healed, "Initial assumption targeted a standard layout adjustment, revealing divergent component styling....") {
+		t.Fatalf("expected ticking Braille thought previews to be removed once Thought for 18.3s arrived:\n%s", healed)
+	}
+	if strings.Contains(healed, "Running command...") {
+		t.Fatalf("expected buried Running command... spinners removed:\n%s", healed)
+	}
+	if strings.Contains(healed, "Running (python") {
+		t.Fatalf("expected in-progress Running (...) lines superseded by Ran lines:\n%s", healed)
+	}
+	for _, mustKeep := range []string{
+		"○ Thought for 18.3s",
+		"● Spawned 1 subagent",
+		"● Explored 1 file (javascript.md)",
+		"● Ran (python -X utf8 -c",
+		"● Ran 2 commands (python -X utf8 -c",
+	} {
+		if !strings.Contains(healed, mustKeep) {
+			t.Fatalf("expected finalized line %q preserved, got:\n%s", mustKeep, healed)
+		}
+	}
+
+	// Live active thinking (before Thought for arrives) should keep ONLY the single latest tick (7s), not 1s..6s
+	stillThinking := strings.Join([]string{
+		"⠇ Initial assumption targeted a standard layout adjustment.... 1s",
+		"⠼ Initial assumption targeted a standard layout adjustment.... 2s",
+		"⠧ Initial assumption targeted a standard layout adjustment.... 7s",
+	}, "\n")
+	healedLive := CleanOrcaStartupPreamble(stillThinking)
+	if strings.Contains(healedLive, "1s") || strings.Contains(healedLive, "2s") || !strings.Contains(healedLive, "7s") {
+		t.Fatalf("expected only latest live spinner tick (7s) kept, got:\n%s", healedLive)
+	}
+}

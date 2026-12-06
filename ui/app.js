@@ -2125,6 +2125,56 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function patchInspectorMetaInPlace(task) {
+    if (!task || ui.canvasMode !== 'focus' || ui.selectedId !== task.id) return false;
+    const tid = CSS.escape(task.id);
+    let patched = false;
+    const dueEl = document.querySelector(`[data-inline-pop="due"][data-inline-task="${tid}"] strong`);
+    if (dueEl) { dueEl.textContent = task.due || '设置截止'; patched = true; }
+    const prioMap = { 5: '高', 3: '中', 1: '低', 0: '无' };
+    const prioEl = document.querySelector(`[data-inline-pop="priority"][data-inline-task="${tid}"] strong`);
+    if (prioEl) { prioEl.textContent = prioMap[Number(task.priority) || 0] || '无'; patched = true; }
+    const asgEl = document.querySelector(`[data-inline-pop="assignee"][data-inline-task="${tid}"] strong`);
+    if (asgEl) { asgEl.textContent = task.sourceAssignee || '未指定'; patched = true; }
+    const progEl = document.querySelector(`[data-inline-pop="progress"][data-inline-task="${tid}"] strong`);
+    if (progEl) { progEl.textContent = `${Number(task.progress) || 0}%`; patched = true; }
+    const tagsEl = document.querySelector(`[data-inline-pop="tags"][data-inline-task="${tid}"] strong`);
+    if (tagsEl) { tagsEl.textContent = (task.tags && task.tags.length) ? task.tags.join(', ') : '+ 标签'; patched = true; }
+    return patched;
+  }
+
+  // Ultra-fast single-task delta merge: avoids 2MB full Snapshot serialization + 5 SQLite queries + full DOM rebuild!
+  function applyTaskDelta(taskObj, stateVersion, opts = {}) {
+    if (!taskObj || !taskObj.id || !ui.snap?.tasks) return false;
+    const sv = Number(stateVersion || 0);
+    if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+    ui.snapSeq++;
+    const idx = ui.snap.tasks.findIndex(x => x.id === taskObj.id);
+    if (idx === -1) return false;
+    const prev = ui.snap.tasks[idx];
+    const merged = {
+      ...prev,
+      ...taskObj,
+      steps: taskObj.steps !== undefined ? taskObj.steps : prev.steps,
+      attachments: taskObj.attachments !== undefined ? taskObj.attachments : prev.attachments,
+      activeCheckpoint: taskObj.activeCheckpoint !== undefined ? taskObj.activeCheckpoint : prev.activeCheckpoint,
+      liveScreen: taskObj.liveScreen !== undefined ? taskObj.liveScreen : prev.liveScreen,
+    };
+    const statusChanged = prev.st !== merged.st;
+    ui.snap.tasks[idx] = merged;
+    renderSidebar();
+    if (ui.canvasMode === 'focus' && ui.selectedId === merged.id) {
+      if (opts.metaOnly && !statusChanged && patchInspectorMetaInPlace(merged)) {
+        // Zero-reflow surgical inspector patch (<0.2ms, skips full #mainStage Markdown rebuild!)
+      } else {
+        renderFocus();
+      }
+    } else if (ui.canvasMode === 'matrix' && statusChanged) {
+      renderMatrix();
+    }
+    return true;
+  }
+
   function setSnapshot(snap) {
     if (!snap) return;
     snap.tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
@@ -2322,6 +2372,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       } else {
         const prevCpTask = prevTasks.find(x => x.id === ui.cpModalTaskId);
+        const mkQuestionSig = x => {
+          if (!x?.activeCheckpoint) return '';
+          const cp = x.activeCheckpoint;
+          return JSON.stringify([cp.id, cp.kind, cp.title, cp.prompt, cp.command || '', cp.options || []]);
+        };
         const mkSig = x => {
           if (!x?.activeCheckpoint) return '';
           const cp = x.activeCheckpoint;
@@ -2330,13 +2385,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           return JSON.stringify([cp.id, cp.kind, cp.title, cp.prompt, cp.context || '', cp.command || '', Boolean(cp.multiSelect), cp.options || [], outStep ? fastHashStr(String(outStep.title)) : '', scrSig]);
         };
         if (mkSig(prevCpTask) !== mkSig(curCpTask)) {
+          const questionChanged = mkQuestionSig(prevCpTask) !== mkQuestionSig(curCpTask);
           $('#cpModalTitle').innerHTML = renderMdInline(curCpTask.activeCheckpoint.title || '智能体需要你拍板', curCpTask.id, { plain: true });
           // Drop stale selections that are no longer in the updated real option list
           const validOpts = new Set(curCpTask.activeCheckpoint.options || []);
           if (Array.isArray(ui.cpSelectedByTask[curCpTask.id])) {
             ui.cpSelectedByTask[curCpTask.id] = ui.cpSelectedByTask[curCpTask.id].filter(x => validOpts.has(x));
           }
+          if (questionChanged) ui.cpRiskArmed = false;
           renderCheckpointModalBody(true);
+          if (questionChanged) {
+            window.StarHelmSmart?.loadCheckpointAdvice?.(curCpTask.id);
+          }
         }
       }
     }
@@ -5994,10 +6054,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function renderTermMainLinesHTML(lines, isRunning) {
     const tui = extractTermTUIPanel(lines);
     const renderPlainRun = seg => {
-      // Collapse consecutive blinking `●`/`○`/spinner active tool/timer redraws (and trailing ConPTY garbage after `(ctrl+o to expand)`)
+      // Collapse consecutive blinking `●`/`○`/Braille-spinner active tool/timer redraws,
+      // superseded thought previews (`⠇ Initial... 1s..7s` -> `○ Thought for 18.3s`),
+      // buried `⠋ Running command... Ns` spinners, and `●/○ Running (...)` superseded by `● Ran ...`!
+      const stripElapsedTimer = s => String(s || '')
+        .replace(/\s*\((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s[^)]*\)\s*$/i, '')
+        .replace(/\bfor\s+(?:\d+m\s*)?\d+(?:\.\d+)?s(?:,\s*[\d.,]+k?\s*tokens?)?\s*$/i, '')
+        .replace(/(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)+\s*$/i, '')
+        .trim();
+      const isBrailleSpinnerLine = tr => /^[\u2800-\u28FF]\s+\S/.test(tr) && !/\b\d+\/\d+\s+steps\s*·/i.test(tr);
+      const isEphemeralSpinnerBody = body => /^(?:running command|running commands|running|thinking|working|generating|loading|streaming|executing command|executing|editing files|reading files|searching|calling tool)(?:\.{2,}|…)?$/i.test(stripElapsedTimer(body));
+      const isThoughtFinalLine = tr => /^[●○▸▾]\s+Thought\s+for\b/i.test(tr);
+      const isActiveRunningCmdLine = tr => /^[●○]\s+Running\s*\(/i.test(tr);
+      const isFinalRanCmdLine = tr => /^[●○]\s+Ran(?:\s*\(|\s+\d+\s+commands?\b)/i.test(tr);
+      const isActiveCallingToolLine = tr => /^[●○]\s+Calling\s+/i.test(tr);
+      const isFinalCalledToolLine = tr => /^[●○]\s+Called\s+/i.test(tr);
+      const isWrappedSpinnerCont = tr => Boolean(tr) && !/^[●○◯◌◐◑◒◓▸▾▶▼✓✔✗✘>❯│├└╰╭┌─━═#`~\u2800-\u28FF]/.test(tr) && /(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(tr);
+
       const deduped = [];
       let lastBlinkKey = '';
-      let lastBlinkIdx = -1;
+      let lastBlinkStart = -1;
+      let lastBlinkLen = 0;
+      let lastBlinkWasBraille = false;
+      const trimTrailingBlanksAndDots = stopAt => {
+        while (deduped.length > stopAt) {
+          const tailT = stripAnsiPlain(deduped[deduped.length - 1] || '').trim();
+          if (!tailT || tailT === '●' || tailT === '○') deduped.pop();
+          else break;
+        }
+      };
       for (let k = 0; k < seg.length; k++) {
         let rawLine = String(seg[k] || '');
         const pLine = stripAnsiPlain(rawLine);
@@ -6007,25 +6092,85 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (rawPos >= 0) rawLine = rawLine.slice(0, rawPos + 18);
         }
         const trLine = stripAnsiPlain(rawLine).trim();
-        if (/^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+\S/.test(trLine)) {
-          // Normalize ticking elapsed-time suffixes (`(12s)` / `for 12s, 400 tokens`) so timer redraws collapse cleanly!
-          const bKey = trLine.slice(1).trim()
-            .replace(/\s*\((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s[^)]*\)\s*$/i, '')
-            .replace(/\bfor\s+(?:\d+m\s*)?\d+(?:\.\d+)?s(?:,\s*\d+\s*tokens)?\s*$/i, '')
-            .trim();
-          if (bKey && bKey === lastBlinkKey && lastBlinkIdx >= 0) {
-            while (deduped.length - 1 > lastBlinkIdx) {
-              const tailT = stripAnsiPlain(deduped[deduped.length - 1] || '').trim();
-              if (!tailT || tailT === '●' || tailT === '○') deduped.pop();
-              else break;
+
+        // 1. Braille spinner lines (single-line or 2-line wrapped thought/status preview)
+        if (isBrailleSpinnerLine(trLine)) {
+          const chunk = [rawLine];
+          let joinedPlain = trLine.slice(1).trim();
+          if (k + 1 < seg.length && !/(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(trLine)) {
+            const nextTr = stripAnsiPlain(seg[k + 1] || '').trim();
+            if (isWrappedSpinnerCont(nextTr)) {
+              chunk.push(String(seg[k + 1] || ''));
+              joinedPlain = joinedPlain + ' ' + nextTr;
+              k++;
             }
-            if (trLine.startsWith('● ') || !stripAnsiPlain(deduped[lastBlinkIdx] || '').trim().startsWith('● ')) {
-              deduped[lastBlinkIdx] = rawLine;
+          }
+          const bKey = 'braille:' + stripElapsedTimer(joinedPlain).replace(/\s+/g, ' ');
+          if (bKey === lastBlinkKey && lastBlinkStart >= 0 && lastBlinkStart + lastBlinkLen <= deduped.length) {
+            trimTrailingBlanksAndDots(lastBlinkStart + lastBlinkLen);
+            deduped.splice(lastBlinkStart, lastBlinkLen, ...chunk);
+            lastBlinkLen = chunk.length;
+            continue;
+          }
+          lastBlinkKey = bKey;
+          lastBlinkStart = deduped.length;
+          lastBlinkLen = chunk.length;
+          lastBlinkWasBraille = true;
+          deduped.push(...chunk);
+          continue;
+        }
+
+        // 2. Finalized Thought line supersedes immediately preceding Braille-spinner thought preview
+        if (isThoughtFinalLine(trLine) && lastBlinkWasBraille && lastBlinkStart >= 0 && lastBlinkStart + lastBlinkLen <= deduped.length) {
+          let onlyBlanksAfter = true;
+          for (let q = lastBlinkStart + lastBlinkLen; q < deduped.length; q++) {
+            const qt = stripAnsiPlain(deduped[q] || '').trim();
+            if (qt && qt !== '●' && qt !== '○') { onlyBlanksAfter = false; break; }
+          }
+          if (onlyBlanksAfter) {
+            deduped.splice(lastBlinkStart);
+          }
+          lastBlinkKey = '';
+          lastBlinkStart = -1;
+          lastBlinkLen = 0;
+          lastBlinkWasBraille = false;
+        }
+
+        // 3. Finalized `● Ran (...)` / `● Called ...` supersedes immediately preceding `●/○ Running (...)` / `Calling ...` + transient `Running command...` spinners
+        if (isFinalRanCmdLine(trLine) || isFinalCalledToolLine(trLine)) {
+          const isRan = isFinalRanCmdLine(trLine);
+          let scan = deduped.length - 1;
+          let foundSuperseded = false;
+          while (scan >= 0) {
+            const st = stripAnsiPlain(deduped[scan] || '').trim();
+            if (!st || st === '●' || st === '○') { scan--; continue; }
+            if (isBrailleSpinnerLine(st) && isEphemeralSpinnerBody(st.slice(1).trim())) { scan--; foundSuperseded = true; continue; }
+            if (isRan ? isActiveRunningCmdLine(st) : isActiveCallingToolLine(st)) { scan--; foundSuperseded = true; continue; }
+            break;
+          }
+          if (foundSuperseded) {
+            deduped.length = scan + 1;
+          }
+          lastBlinkKey = '';
+          lastBlinkStart = -1;
+          lastBlinkLen = 0;
+          lastBlinkWasBraille = false;
+        }
+
+        // 4. Blinking `●`/`○`/spinner active tool/timer redraws
+        if (/^[●○◯◌◐◑◒◓✶✻✽✢✳]\s+\S/.test(trLine)) {
+          const bKey = 'dot:' + stripElapsedTimer(trLine.slice(1).trim());
+          if (bKey && bKey === lastBlinkKey && lastBlinkStart >= 0 && lastBlinkLen === 1) {
+            trimTrailingBlanksAndDots(lastBlinkStart + 1);
+            if (trLine.startsWith('● ') || !stripAnsiPlain(deduped[lastBlinkStart] || '').trim().startsWith('● ')) {
+              deduped[lastBlinkStart] = rawLine;
             }
             continue;
           }
           lastBlinkKey = bKey;
-          lastBlinkIdx = deduped.length;
+          lastBlinkStart = deduped.length;
+          lastBlinkLen = 1;
+          lastBlinkWasBraille = false;
           deduped.push(rawLine);
           continue;
         }
@@ -6034,10 +6179,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           continue;
         }
         lastBlinkKey = '';
-        lastBlinkIdx = -1;
+        lastBlinkStart = -1;
+        lastBlinkLen = 0;
+        lastBlinkWasBraille = false;
         deduped.push(rawLine);
       }
-      seg = deduped;
+
+      // 5. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
+      let lastNonBlankIdx = deduped.length - 1;
+      while (lastNonBlankIdx >= 0 && !stripAnsiPlain(deduped[lastNonBlankIdx] || '').trim()) lastNonBlankIdx--;
+      const finalDeduped = [];
+      for (let k = 0; k < deduped.length; k++) {
+        const tr = stripAnsiPlain(deduped[k] || '').trim();
+        if (k < lastNonBlankIdx && isBrailleSpinnerLine(tr) && isEphemeralSpinnerBody(tr.slice(1).trim())) {
+          continue;
+        }
+        finalDeduped.push(deduped[k]);
+      }
+      seg = finalDeduped;
       // Collapse excessive consecutive blank lines (>1) for crisp visual rhythm
       const out = [];
       let i = 0;
@@ -8559,35 +8718,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let callout = '';
     if (t.st === 'needs_me' || t.st === 'paused') {
       const cp = t.activeCheckpoint;
-      const cpDraft = ui.drafts['cp:' + t.id] || ui.drafts['cpmodal:' + t.id] || '';
       const opts = Array.isArray(cp?.options) ? cp.options.map(o => String(o || '').trim()).filter(Boolean) : [];
       const isMultiInline = Boolean(cp?.multiSelect);
+      const isHighRisk = Boolean(cp?.highRisk);
+      const statusLabel = t.st === 'paused'
+        ? '超时已暂停'
+        : (isHighRisk ? '高危确认' : (stripMdPlain(cp?.title || '') || '待你拍板'));
+      const promptRaw = stripMdPlain(cp?.prompt || cp?.command || (t.st === 'paused' ? '补答后自动重新排队恢复执行' : '请打开决策弹窗查看详情并拍板'));
+      const metaTag = opts.length
+        ? `<span class="cp-dock-tag">${isMultiInline ? `${opts.length} 项多选` : `${opts.length} 个方案`}</span>`
+        : '';
       callout = `
-        <div class="action-card warn">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <h4><i class="s-dot warn"></i>${t.st === 'paused' ? '超时已暂停（补答后自动重新排队恢复）' : renderMdInline(cp?.title || '智能体需要你拍板', t.id, { plain: true })}</h4>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn primary" data-open-cp-modal="${esc(t.id)}" style="height:26px;font-size:11.5px">${isMultiInline ? '打开多选决策弹窗（支持多选/贴图）' : '打开居中决策弹窗（支持贴图/拖文件/多选）'}</button>
+        <div class="cp-dock${isHighRisk ? ' is-risk' : ''}" data-cp-dock="${esc(t.id)}">
+          <div class="cp-dock-bar">
+            <div class="cp-dock-l">
+              <i class="s-dot ${isHighRisk ? 'err pulse' : (t.st === 'paused' ? 'warn' : 'warn pulse')}" style="flex-shrink:0"></i>
+              <strong>${esc(statusLabel)}</strong>
+              ${metaTag}
+              <span class="cp-dock-snip" data-open-cp-modal="${esc(t.id)}" title="${esc(promptRaw)}（点击打开决策弹窗）">${esc(promptRaw)}</span>
             </div>
-          </div>
-          ${cp?.context ? `<div class="md-prose" style="max-height:140px;overflow-y:auto;padding:8px 10px;border-radius:6px;background:var(--surf-sub);border:1px solid var(--line);font-size:12px">${renderMarkdown(cp.context, t.id)}</div>` : ''}
-          <div class="cp-prompt-md md-prose">${renderMarkdown(cp?.prompt || '请补充回复以继续推进当前任务。', t.id)}</div>
-          ${cp?.command ? `<div class="step-diff" style="border-radius:6px;border:1px solid var(--line)">${esc(cp.command)}</div>` : ''}
-          ${opts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${opts.map(opt => {
-              const isRisk = cp?.highRisk && opt.includes('放行');
-              const isRec = /\((?:recommended|推荐)\)|（推荐）|^推荐[:：]/i.test(opt);
-              const cleanOpt = opt.replace(/^\s*\((?:recommended|推荐)\)\s*/i, '').replace(/\s*\((?:recommended|推荐)\)\s*$/i, '').replace(/\s*（推荐）\s*$/, '');
-              const armed = isRisk && ui.pushArmedId === `${t.id}:${cp?.id || ''}:${opt}`;
-              const optHtml = highlightTermInline(esc(cleanOpt || opt));
-              return isMultiInline
-                ? `<button class="btn cp-inline-opt-btn" data-open-cp-modal="${esc(t.id)}" title="此问题支持多选，点击打开居中决策弹窗勾选"><span>${optHtml}</span>${isRec ? '<span class="cp-rec-badge">推荐</span>' : ''}</button>`
-                : `<button class="btn cp-inline-opt-btn ${isRisk ? 'primary' : ''}" data-cp-opt="${esc(t.id)}" data-opt="${esc(opt)}" data-risk="${isRisk ? '1' : '0'}"><span>${armed ? '再次点击确认放行' : optHtml}</span>${!armed && isRec ? '<span class="cp-rec-badge">推荐</span>' : ''}</button>`;
-            }).join('')}
-          </div>` : ''}
-          <div style="display:flex;gap:6px">
-            <input id="cpAnswerInput" type="text" class="native-input" value="${esc(cpDraft)}" placeholder="${opts.length ? '或直接输入文字回复智能体...' : '输入回复内容给智能体...'}" />
-            <button class="btn primary" data-cp-send="${esc(t.id)}">提交回复</button>
+            <div class="cp-dock-acts">
+              <button type="button" class="btn primary" data-open-cp-modal="${esc(t.id)}" title="打开居中决策弹窗（查看完整分析、AI 参谋、选方案与贴图）">${t.st === 'paused' ? '补答恢复 →' : '去拍板 →'}</button>
+            </div>
           </div>
         </div>`;
     } else if (t.st === 'review') {
@@ -13044,14 +13196,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!cleanIds.length) return;
     const prevMap = cleanIds.map(id => {
       const tk = (ui.snap?.tasks || []).find(x => x.id === id);
-      return { id, prevSt: tk?.st || 'review', prevWake: tk?.shelvedUntil || '', isOrca: tk?.bay === 'orca' };
+      return { id, snap: tk ? { ...tk } : null, prevSt: tk?.st || 'review', prevWake: tk?.shelvedUntil || '', isOrca: tk?.bay === 'orca' };
     });
     const wasAlreadyShelved = cleanIds.length === 1 && prevMap[0]?.prevSt === 'shelved';
     await runGuardedAction('shelve:' + cleanIds.join(','), null, async () => {
+      // Optimistic instant update (<1ms!)
+      if (cleanIds.length === 1 && prevMap[0]?.snap) {
+        const idx = (ui.snap?.tasks || []).findIndex(x => x.id === cleanIds[0]);
+        if (idx !== -1) {
+          const cur = ui.snap.tasks[idx];
+          ui.snap.tasks[idx] = {
+            ...cur,
+            st: 'shelved',
+            shelvedFrom: cur.st === 'shelved' ? cur.shelvedFrom : cur.st,
+            shelvedUntil: wakeAtISO || undefined,
+            scheduledDispatchAt: undefined,
+            scheduledDispatch: undefined,
+            pinned: false,
+            phase: '已搁置',
+          };
+          renderSidebar();
+          if (ui.canvasMode === 'focus' && ui.selectedId === cleanIds[0]) renderFocus();
+        }
+      }
       try {
         if (cleanIds.length === 1) {
-          const snap = await callBackend('shelveTask', { taskId: cleanIds[0], wakeAt: wakeAtISO || '' });
-          setSnapshot(snap);
+          const res = await callBackend('shelveTask', { taskId: cleanIds[0], wakeAt: wakeAtISO || '', lean: true });
+          if (res?.task) applyTaskDelta(res.task, res.stateVersion);
+          else if (res?.tasks) setSnapshot(res);
         } else {
           const res = await callBackend('shelveTasks', { taskIds: cleanIds, wakeAt: wakeAtISO || '' });
           if (res?.snapshot) setSnapshot(res.snapshot);
@@ -13064,20 +13236,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             : (wakeText ? `已搁置 ${cleanIds.length} 项任务，将在 ${wakeText} 自动唤醒` : `已搁置 ${cleanIds.length} 项任务（上下文已保留）`);
         toast(msg, {
           onUndo: async () => {
-            let lastSnap = null;
             for (const item of prevMap) {
               if (item.prevSt === 'shelved') {
-                try { lastSnap = await callBackend('shelveTask', { taskId: item.id, wakeAt: item.prevWake || '' }); } catch {}
+                try {
+                  const r = await callBackend('shelveTask', { taskId: item.id, wakeAt: item.prevWake || '', lean: true });
+                  if (r?.task) applyTaskDelta(r.task, r.stateVersion); else if (r?.tasks) setSnapshot(r);
+                } catch {}
               } else {
                 const target = (item.prevSt === 'inbox' || item.prevSt === 'queued') ? 'inbox' : 'review';
-                try { lastSnap = await callBackend('unshelveTask', { taskId: item.id, targetStatus: target }); } catch {}
+                try {
+                  const r = await callBackend('unshelveTask', { taskId: item.id, targetStatus: target, lean: true });
+                  if (r?.task) applyTaskDelta(r.task, r.stateVersion); else if (r?.tasks) setSnapshot(r);
+                } catch {}
               }
             }
-            if (lastSnap) setSnapshot(lastSnap);
             toast(wasAlreadyShelved ? '已恢复原唤醒设置' : '已撤销搁置');
           }
         });
       } catch (err) {
+        // Rollback optimistic update on failure
+        if (cleanIds.length === 1 && prevMap[0]?.snap) {
+          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === cleanIds[0]);
+          if (idx !== -1) { ui.snap.tasks[idx] = prevMap[0].snap; renderSidebar(); if (ui.selectedId === cleanIds[0]) renderFocus(); }
+        }
         toast('搁置失败：' + (err?.message || err), 'warn');
       }
     });
@@ -13085,20 +13266,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   async function unshelveTaskWithToast(taskId, targetStatus) {
     if (!taskId) return;
+    const prevIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+    const prevSnap = prevIdx !== -1 ? { ...ui.snap.tasks[prevIdx] } : null;
     await runGuardedAction('unshelve:' + taskId, null, async () => {
+      if (prevSnap) {
+        const hasPrior = Boolean(prevSnap.bay || prevSnap.summary || prevSnap.orcaResumeCmd || prevSnap.orcaSessionId || prevSnap.sessionId);
+        const nextSt = targetStatus || (hasPrior && prevSnap.shelvedFrom !== 'inbox' ? 'review' : 'inbox');
+        ui.snap.tasks[prevIdx] = { ...prevSnap, st: nextSt, shelvedUntil: undefined, phase: nextSt === 'inbox' ? '待派发' : '待验收' };
+        renderSidebar();
+        if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
+      }
       try {
-        const snap = await callBackend('unshelveTask', { taskId, targetStatus: targetStatus || '' });
-        setSnapshot(snap);
-        const restored = (snap?.tasks || []).find(x => x.id === taskId);
+        const res = await callBackend('unshelveTask', { taskId, targetStatus: targetStatus || '', lean: true });
+        if (res?.task) applyTaskDelta(res.task, res.stateVersion);
+        else if (res?.tasks) setSnapshot(res);
+        const restored = (ui.snap?.tasks || []).find(x => x.id === taskId);
         const lbl = restored?.st === 'inbox' ? '待派发' : tLbl('review');
         toast(`已恢复到「${lbl}」`, {
           onUndo: async () => {
-            const s2 = await callBackend('shelveTask', { taskId });
-            setSnapshot(s2);
+            const s2 = await callBackend('shelveTask', { taskId, wakeAt: prevSnap?.shelvedUntil || '', lean: true });
+            if (s2?.task) applyTaskDelta(s2.task, s2.stateVersion); else if (s2?.tasks) setSnapshot(s2);
             toast('已撤销恢复，重新搁置');
           }
         });
       } catch (err) {
+        if (prevSnap) {
+          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+          if (idx !== -1) { ui.snap.tasks[idx] = prevSnap; renderSidebar(); if (ui.selectedId === taskId) renderFocus(); }
+        }
         toast('恢复失败：' + (err?.message || err), 'warn');
       }
     });
@@ -13516,12 +13711,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         // Optimistic instant feedback (#9)
         if (tObj) { tObj.pinned = !prevPin; renderSidebar(); }
         try {
-          const res = await callBackend('togglePinTask', { taskId: tid });
+          const res = await callBackend('togglePinTask', { taskId: tid, lean: true });
+          const sv = Number(res?.stateVersion || 0);
+          if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
           if (res?.snapshot) setSnapshot(res.snapshot);
           const nowPinned = Boolean(res?.pinned);
+          if (tObj) { tObj.pinned = nowPinned; renderSidebar(); }
           toast(nowPinned ? '已置顶到顶部' : '已取消置顶', {
             onUndo: async () => {
-              const r2 = await callBackend('togglePinTask', { taskId: tid });
+              if (tObj) { tObj.pinned = !nowPinned; renderSidebar(); }
+              const r2 = await callBackend('togglePinTask', { taskId: tid, lean: true });
+              const sv2 = Number(r2?.stateVersion || 0);
+              if (sv2 > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv2;
               if (r2?.snapshot) setSnapshot(r2.snapshot);
               toast(r2?.pinned ? '已恢复置顶' : '已撤销置顶');
             }
@@ -20075,44 +20276,88 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function saveInlineTaskPatch(taskId, patch, opts = {}) {
+    const isStatusEdit = patch.statusId !== undefined || patch.statusName !== undefined;
+    const isMetaOnly = !isStatusEdit && patch.title === undefined && patch.description === undefined &&
+      patch.extraNotes === undefined && patch.startAt === undefined;
+
+    // Synchronous 0ms optimistic UI update right in the click frame (zero microtask/IPC/SQLite/HTTP wait!)
+    const snapIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+    const snapTask = snapIdx !== -1 ? ui.snap.tasks[snapIdx] : null;
+    if (!snapTask) return Promise.resolve(false);
+    const prevSnap = { ...snapTask };
+    const prevDue = snapTask.due || '';
+    const prevPrio = Number(snapTask.priority) || 0;
+    const prevSt = snapTask.st || 'inbox';
+    const prevStatusName = snapTask.sourceStatus || '';
+    const req = {
+      taskId: snapTask.id,
+      title: patch.title !== undefined ? patch.title : (snapTask.title || ''),
+      description: patch.description !== undefined ? patch.description : (snapTask.description || ''),
+      extraNotes: patch.extraNotes !== undefined ? patch.extraNotes : (snapTask.extraNotes || ''),
+      startAt: patch.startAt !== undefined ? patch.startAt : (snapTask.startAt || ''),
+      due: patch.due !== undefined ? patch.due : (snapTask.due || ''),
+      priority: patch.priority !== undefined ? patch.priority : (snapTask.priority || 0),
+      tags: patch.tags !== undefined ? patch.tags : (snapTask.tags || []),
+      assignee: patch.assignee !== undefined ? patch.assignee : (snapTask.sourceAssignee || ''),
+      assigneeId: patch.assigneeId !== undefined ? patch.assigneeId : (snapTask.sourceAssigneeId || ''),
+      statusId: patch.statusId !== undefined ? patch.statusId : '',
+      statusName: patch.statusName !== undefined ? patch.statusName : '',
+      progress: patch.progress !== undefined ? patch.progress : (snapTask.progress || 0),
+      hasProgress: patch.hasProgress !== undefined ? patch.hasProgress : false,
+      lean: !isStatusEdit,
+      asyncSync: !isStatusEdit,
+    };
+    if (!isStatusEdit) {
+      const optimistic = {
+        ...snapTask,
+        title: req.title,
+        description: req.description,
+        extraNotes: req.extraNotes,
+        startAt: req.startAt,
+        due: req.due,
+        priority: req.priority,
+        tags: req.tags,
+        sourceAssignee: patch.assignee !== undefined ? req.assignee : snapTask.sourceAssignee,
+        sourceAssigneeId: patch.assigneeId !== undefined ? req.assigneeId : snapTask.sourceAssigneeId,
+        progress: req.hasProgress ? req.progress : snapTask.progress,
+      };
+      ui.snap.tasks[snapIdx] = optimistic;
+      renderSidebar();
+      if (ui.canvasMode === 'focus' && ui.selectedId === taskId) {
+        if (isMetaOnly && patchInspectorMetaInPlace(optimistic)) {
+          // Zero-reflow surgical inspector patch (<0.2ms, preserves #mainStage scroll/selection/xterm!)
+        } else {
+          renderFocus();
+        }
+      }
+    }
+
     const prev = ui.inlinePatchQueue[taskId] || Promise.resolve();
     const run = prev.catch(() => {}).then(async () => {
-      const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
-      if (!t) return false;
-      const prevDue = t.due || '';
-      const prevPrio = Number(t.priority) || 0;
-      const prevSt = t.st || 'inbox';
-      const prevStatusName = t.sourceStatus || '';
-      const req = {
-        taskId: t.id,
-        title: patch.title !== undefined ? patch.title : (t.title || ''),
-        description: patch.description !== undefined ? patch.description : (t.description || ''),
-        extraNotes: patch.extraNotes !== undefined ? patch.extraNotes : (t.extraNotes || ''),
-        startAt: patch.startAt !== undefined ? patch.startAt : (t.startAt || ''),
-        due: patch.due !== undefined ? patch.due : (t.due || ''),
-        priority: patch.priority !== undefined ? patch.priority : (t.priority || 0),
-        tags: patch.tags !== undefined ? patch.tags : (t.tags || []),
-        assignee: patch.assignee !== undefined ? patch.assignee : (t.sourceAssignee || ''),
-        assigneeId: patch.assigneeId !== undefined ? patch.assigneeId : (t.sourceAssigneeId || ''),
-        statusId: patch.statusId !== undefined ? patch.statusId : '',
-        statusName: patch.statusName !== undefined ? patch.statusName : '',
-        progress: patch.progress !== undefined ? patch.progress : (t.progress || 0),
-        hasProgress: patch.hasProgress !== undefined ? patch.hasProgress : false,
-      };
       try {
         const res = await callBackend('editTask', req);
-        if (res?.snapshot) setSnapshot(res.snapshot);
+        const isLatest = ui.inlinePatchQueue[taskId] === run;
+        if (res?.stateVersion && Number(res.stateVersion) > (ui.appliedStateVersion || 0)) {
+          ui.appliedStateVersion = Number(res.stateVersion);
+        }
+        if (isLatest) {
+          if (res?.task && !res?.snapshot) {
+            applyTaskDelta(res.task, res.stateVersion, { metaOnly: isMetaOnly });
+          } else if (res?.snapshot) {
+            setSnapshot(res.snapshot);
+          }
+        }
         if (res?.syncError) {
           toast('已本地保存，远端同步失败：' + res.syncError, 'warn');
         } else {
-          const baseMsg = opts.customMsg || (t.source === 'local' ? '已保存修改' : '已保存并双向同步');
+          const baseMsg = opts.customMsg || (snapTask.source === 'local' ? '已保存修改' : '已保存并同步');
           let onUndo = null;
           if (!opts.skipUndo) {
             if (patch.due !== undefined && patch.due !== prevDue) {
               onUndo = () => saveInlineTaskPatch(taskId, { due: prevDue }, { skipUndo: true, customMsg: '已撤销截止时间修改' });
             } else if (patch.priority !== undefined && Number(patch.priority) !== prevPrio) {
               onUndo = () => saveInlineTaskPatch(taskId, { priority: prevPrio }, { skipUndo: true, customMsg: '已撤销优先级修改' });
-            } else if (patch.statusId !== undefined && t.source === 'local' && patch.statusId !== prevSt) {
+            } else if (patch.statusId !== undefined && snapTask.source === 'local' && patch.statusId !== prevSt) {
               onUndo = () => saveInlineTaskPatch(taskId, { statusId: prevSt, statusName: prevStatusName }, { skipUndo: true, customMsg: '已撤销状态修改' });
             }
           }
@@ -20120,6 +20365,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         return true;
       } catch (err) {
+        // Rollback optimistic change on failure (only if no newer edit superseded this one)
+        if (ui.inlinePatchQueue[taskId] === run && !isStatusEdit) {
+          const curIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+          if (curIdx !== -1) {
+            ui.snap.tasks[curIdx] = prevSnap;
+            renderSidebar();
+            if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
+          }
+        }
         toast('保存失败：' + (err?.message || err), 'warn');
         return false;
       } finally {
@@ -20135,39 +20389,76 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!ids.length) return;
     await runGuardedAction('batchPatch:' + field, null, async () => {
       const prevItems = [];
-      let ok = 0;
-      let lastSnap = null;
-      const syncErrs = [];
+      const jobs = [];
       for (const tid of ids) {
-        const t = (ui.snap?.tasks || []).find(x => x.id === tid);
+        const idx = (ui.snap?.tasks || []).findIndex(x => x.id === tid);
+        const t = idx !== -1 ? ui.snap.tasks[idx] : null;
         if (!t) continue;
         const prevVal = field === 'due' ? (t.due || '') : (Number(t.priority) || 0);
-        const req = {
-          taskId: t.id,
-          title: t.title || '',
-          description: t.description || '',
-          extraNotes: t.extraNotes || '',
-          startAt: t.startAt || '',
+        prevItems.push({ id: t.id, prevVal, snap: { ...t } });
+        // Optimistic instant batch update in 1 frame
+        ui.snap.tasks[idx] = {
+          ...t,
           due: field === 'due' ? nextVal : (t.due || ''),
           priority: field === 'priority' ? Number(nextVal) : (t.priority || 0),
-          tags: t.tags || [],
-          assignee: t.sourceAssignee || '',
-          assigneeId: t.sourceAssigneeId || '',
-          statusId: '',
-          statusName: '',
-          progress: t.progress || 0,
-          hasProgress: false,
         };
-        try {
-          const res = await callBackend('editTask', req);
-          if (res?.snapshot) lastSnap = res.snapshot;
-          if (res?.syncError) syncErrs.push(`${t.title || t.id}：${res.syncError}`);
-          prevItems.push({ id: t.id, prevVal });
-          ok++;
-        } catch {}
+        jobs.push({
+          t,
+          req: {
+            taskId: t.id,
+            title: t.title || '',
+            description: t.description || '',
+            extraNotes: t.extraNotes || '',
+            startAt: t.startAt || '',
+            due: field === 'due' ? nextVal : (t.due || ''),
+            priority: field === 'priority' ? Number(nextVal) : (t.priority || 0),
+            tags: t.tags || [],
+            assignee: t.sourceAssignee || '',
+            assigneeId: t.sourceAssigneeId || '',
+            statusId: '',
+            statusName: '',
+            progress: t.progress || 0,
+            hasProgress: false,
+            lean: true,
+            asyncSync: true,
+          },
+        });
       }
-      if (lastSnap) setSnapshot(lastSnap);
+      renderSidebar();
+      if (ui.canvasMode === 'focus' && ids.includes(ui.selectedId)) {
+        const curSel = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+        if (curSel) patchInspectorMetaInPlace(curSel);
+      }
+
+      let ok = 0;
+      const syncErrs = [];
+      let maxSV = 0;
+      const CONC = 4;
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < jobs.length) {
+          const job = jobs[cursor++];
+          try {
+            const res = await callBackend('editTask', job.req);
+            if (res?.stateVersion) maxSV = Math.max(maxSV, Number(res.stateVersion));
+            if (res?.task) {
+              const i = (ui.snap?.tasks || []).findIndex(x => x.id === res.task.id);
+              if (i !== -1) ui.snap.tasks[i] = { ...ui.snap.tasks[i], ...res.task };
+            }
+            if (res?.syncError) syncErrs.push(`${job.t.title || job.t.id}：${res.syncError}`);
+            ok++;
+          } catch {}
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(CONC, jobs.length) }, worker));
+      if (maxSV > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = maxSV;
+      renderSidebar();
       if (!ok) {
+        prevItems.forEach(it => {
+          const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
+          if (i !== -1) ui.snap.tasks[i] = it.snap;
+        });
+        renderSidebar();
         toast('批量修改失败', 'warn');
         return;
       }
@@ -20177,10 +20468,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       toast(`已批量更新 ${ok} 项任务（${label}）`, {
         onUndo: async () => {
-          let undoSnap = null;
           for (const it of prevItems) {
+            const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
+            if (i !== -1) {
+              ui.snap.tasks[i] = {
+                ...ui.snap.tasks[i],
+                due: field === 'due' ? it.prevVal : ui.snap.tasks[i].due,
+                priority: field === 'priority' ? Number(it.prevVal) : ui.snap.tasks[i].priority,
+              };
+            }
+          }
+          renderSidebar();
+          await Promise.all(prevItems.map(async it => {
             const cur = (ui.snap?.tasks || []).find(x => x.id === it.id);
-            if (!cur) continue;
+            if (!cur) return;
             try {
               const r = await callBackend('editTask', {
                 taskId: cur.id,
@@ -20197,11 +20498,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 statusName: '',
                 progress: cur.progress || 0,
                 hasProgress: false,
+                lean: true,
+                asyncSync: true,
               });
-              if (r?.snapshot) undoSnap = r.snapshot;
+              if (r?.stateVersion && Number(r.stateVersion) > (ui.appliedStateVersion || 0)) {
+                ui.appliedStateVersion = Number(r.stateVersion);
+              }
             } catch {}
-          }
-          if (undoSnap) setSnapshot(undoSnap);
+          }));
           toast(`已撤销 ${prevItems.length} 项任务的批量修改`);
         }
       });
@@ -20533,55 +20837,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ];
   }
 
-  function renderDateTimePicker() {
-    const pop = document.getElementById('dtPickerPop');
-    if (!pop) return;
-    const now = new Date();
-    const todayY = now.getFullYear(), todayM = now.getMonth() + 1, todayD = now.getDate();
-    const y = dtpState.viewY, m = dtpState.viewM;
-    const firstDow = (new Date(y, m - 1, 1).getDay() + 6) % 7; // Mon=0..Sun=6
-    const daysInMonth = new Date(y, m, 0).getDate();
-    const prevMonthDays = new Date(y, m - 1, 0).getDate();
-    const cells = [];
-    for (let i = firstDow - 1; i >= 0; i--) {
-      const dt = new Date(y, m - 2, prevMonthDays - i);
-      cells.push({ y: dt.getFullYear(), m: dt.getMonth() + 1, d: dt.getDate(), other: true });
-    }
-    for (let d = 1; d <= daysInMonth; d++) {
-      cells.push({ y, m, d, other: false });
-    }
-    let nxtD = 1;
-    while (cells.length < 42) {
-      const dt = new Date(y, m, nxtD++);
-      cells.push({ y: dt.getFullYear(), m: dt.getMonth() + 1, d: dt.getDate(), other: true });
-    }
-    const previewVal = formatDateTimePickerValue(dtpState.selY, dtpState.selM, dtpState.selD, dtpState.useTime, dtpState.hour, dtpState.min);
-    const presets = buildDateTimePresets();
-    const hourOpts = Array.from({ length: 24 }, (_, h) => `<option value="${h}"${h === dtpState.hour ? ' selected' : ''}>${pad2(h)}</option>`).join('');
-    const minOpts = Array.from({ length: 60 }, (_, mm) => `<option value="${mm}"${mm === dtpState.min ? ' selected' : ''}>${pad2(mm)}</option>`).join('');
-    const timeChips = [
-      { label: '仅日期', useTime: false, h: 0, m: 0 },
-      { label: '09:30', useTime: true, h: 9, m: 30 },
-      { label: '12:00', useTime: true, h: 12, m: 0 },
-      { label: '18:00', useTime: true, h: 18, m: 0 },
-      { label: '20:00', useTime: true, h: 20, m: 0 },
-      { label: '23:59', useTime: true, h: 23, m: 59 },
-    ];
+  const DTP_HOUR_OPTS = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${String(h).padStart(2, '0')}</option>`).join('');
+  const DTP_MIN_OPTS = Array.from({ length: 60 }, (_, mm) => `<option value="${mm}">${String(mm).padStart(2, '0')}</option>`).join('');
+  const DTP_TIME_CHIPS = [
+    { label: '仅日期', useTime: false, h: 0, m: 0 },
+    { label: '09:30', useTime: true, h: 9, m: 30 },
+    { label: '12:00', useTime: true, h: 12, m: 0 },
+    { label: '18:00', useTime: true, h: 18, m: 0 },
+    { label: '20:00', useTime: true, h: 20, m: 0 },
+    { label: '23:59', useTime: true, h: 23, m: 59 },
+  ];
 
+  function ensureDateTimePickerDOM(pop) {
+    if (pop.dataset.dtpReady === '1') return;
+    pop.dataset.dtpReady = '1';
     pop.innerHTML = `
       <div class="dtp-hd">
-        <span class="dtp-hd-title">${esc(dtpState.title)}</span>
-        <span class="dtp-hd-val">${esc(previewVal || '未选择')}</span>
+        <span class="dtp-hd-title" id="dtpTitleEl"></span>
+        <span class="dtp-hd-val" id="dtpValEl"></span>
       </div>
-      <div class="dtp-presets">
-        ${presets.map((p, idx) => `<button type="button" class="dtp-preset-btn" data-dtp-preset="${idx}">${p.label}</button>`).join('')}
-      </div>
+      <div class="dtp-presets" id="dtpPresetsEl"></div>
       <div class="dtp-cal-nav">
         <span class="dtp-nav-grp">
           <button type="button" class="dtp-nav-btn" data-dtp-nav="py" title="上一年">«</button>
           <button type="button" class="dtp-nav-btn" data-dtp-nav="pm" title="上一月">‹</button>
         </span>
-        <span class="dtp-month-lbl">${y}年 ${pad2(m)}月</span>
+        <span class="dtp-month-lbl" id="dtpMonthLbl"></span>
         <span class="dtp-nav-grp">
           <button type="button" class="dtp-nav-btn" data-dtp-nav="today" title="回到今天" style="width:auto;padding:0 6px;font-size:11px">今天</button>
           <button type="button" class="dtp-nav-btn" data-dtp-nav="nm" title="下一月">›</button>
@@ -20589,27 +20870,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </span>
       </div>
       <div class="dtp-cal-wk"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
-      <div class="dtp-cal-grid">
-        ${cells.map(c => {
-          const isToday = c.y === todayY && c.m === todayM && c.d === todayD;
-          const isSel = c.y === dtpState.selY && c.m === dtpState.selM && c.d === dtpState.selD;
-          return `<button type="button" class="dtp-day${c.other ? ' is-other' : ''}${isToday ? ' is-today' : ''}${isSel ? ' is-selected' : ''}" data-dtp-date="${c.y}-${c.m}-${c.d}">${c.d}</button>`;
-        }).join('')}
-      </div>
+      <div class="dtp-cal-grid" id="dtpCalGrid"></div>
       <div class="dtp-time-box">
         <div class="dtp-time-row">
-          <label class="dtp-time-lbl"><input type="checkbox" id="dtpUseTimeChk"${dtpState.useTime ? ' checked' : ''} /> 具体时刻</label>
+          <label class="dtp-time-lbl"><input type="checkbox" id="dtpUseTimeChk" /> 具体时刻</label>
           <div class="dtp-time-inputs">
-            <select id="dtpHourSel" class="dtp-time-sel"${dtpState.useTime ? '' : ' disabled'}>${hourOpts}</select>
+            <select id="dtpHourSel" class="dtp-time-sel">${DTP_HOUR_OPTS}</select>
             <span style="color:var(--text-3)">:</span>
-            <select id="dtpMinSel" class="dtp-time-sel"${dtpState.useTime ? '' : ' disabled'}>${minOpts}</select>
+            <select id="dtpMinSel" class="dtp-time-sel">${DTP_MIN_OPTS}</select>
           </div>
         </div>
-        <div class="dtp-time-chips">
-          ${timeChips.map((tc, idx) => {
-            const on = tc.useTime ? (dtpState.useTime && dtpState.hour === tc.h && dtpState.min === tc.m) : !dtpState.useTime;
-            return `<button type="button" class="dtp-time-chip${on ? ' active' : ''}" data-dtp-tchip="${idx}">${tc.label}</button>`;
-          }).join('')}
+        <div class="dtp-time-chips" id="dtpTimeChips">
+          ${DTP_TIME_CHIPS.map((tc, idx) => `<button type="button" class="dtp-time-chip" data-dtp-tchip="${idx}">${tc.label}</button>`).join('')}
         </div>
       </div>
       <div class="dtp-ft">
@@ -20620,63 +20892,144 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>`;
 
-    pop.querySelectorAll('[data-dtp-preset]').forEach(btn => {
-      btn.onclick = () => {
-        const p = presets[Number(btn.dataset.dtpPreset)];
+    // Single delegated listeners — zero per-click closure allocation or innerHTML teardown!
+    pop.addEventListener('click', ev => {
+      const presetBtn = ev.target.closest?.('[data-dtp-preset]');
+      if (presetBtn) {
+        const p = (dtpState._presets || [])[Number(presetBtn.dataset.dtpPreset)];
         if (!p) return;
         const val = formatDateTimePickerValue(p.y, p.m, p.d, p.useTime, p.hour, p.min);
         const cb = dtpState.onCommit;
         closeDateTimePicker();
         if (cb) cb(val);
-      };
-    });
-    pop.querySelectorAll('[data-dtp-nav]').forEach(btn => {
-      btn.onclick = () => {
-        const act = btn.dataset.dtpNav;
+        return;
+      }
+      const navBtn = ev.target.closest?.('[data-dtp-nav]');
+      if (navBtn) {
+        const now = new Date();
+        const act = navBtn.dataset.dtpNav;
         if (act === 'py') dtpState.viewY--;
         else if (act === 'ny') dtpState.viewY++;
         else if (act === 'pm') { dtpState.viewM--; if (dtpState.viewM < 1) { dtpState.viewM = 12; dtpState.viewY--; } }
         else if (act === 'nm') { dtpState.viewM++; if (dtpState.viewM > 12) { dtpState.viewM = 1; dtpState.viewY++; } }
-        else if (act === 'today') { dtpState.viewY = todayY; dtpState.viewM = todayM; dtpState.selY = todayY; dtpState.selM = todayM; dtpState.selD = todayD; }
-        renderDateTimePicker();
-      };
-    });
-    pop.querySelectorAll('[data-dtp-date]').forEach(btn => {
-      btn.onclick = () => {
-        const [cy, cm, cd] = btn.dataset.dtpDate.split('-').map(Number);
+        else if (act === 'today') { dtpState.viewY = now.getFullYear(); dtpState.viewM = now.getMonth() + 1; dtpState.selY = dtpState.viewY; dtpState.selM = dtpState.viewM; dtpState.selD = now.getDate(); }
+        renderDateTimePicker(false);
+        return;
+      }
+      const dayBtn = ev.target.closest?.('[data-dtp-date]');
+      if (dayBtn) {
+        const [cy, cm, cd] = dayBtn.dataset.dtpDate.split('-').map(Number);
         dtpState.selY = cy; dtpState.selM = cm; dtpState.selD = cd;
         dtpState.viewY = cy; dtpState.viewM = cm;
-        renderDateTimePicker();
-      };
-    });
-    const chk = pop.querySelector('#dtpUseTimeChk');
-    if (chk) chk.onchange = () => { dtpState.useTime = Boolean(chk.checked); renderDateTimePicker(); };
-    const hSel = pop.querySelector('#dtpHourSel');
-    if (hSel) hSel.onchange = () => { dtpState.hour = Number(hSel.value) || 0; renderDateTimePicker(); };
-    const mSel = pop.querySelector('#dtpMinSel');
-    if (mSel) mSel.onchange = () => { dtpState.min = Number(mSel.value) || 0; renderDateTimePicker(); };
-    pop.querySelectorAll('[data-dtp-tchip]').forEach(btn => {
-      btn.onclick = () => {
-        const tc = timeChips[Number(btn.dataset.dtpTchip)];
+        renderDateTimePicker(false);
+        return;
+      }
+      const chipBtn = ev.target.closest?.('[data-dtp-tchip]');
+      if (chipBtn) {
+        const tc = DTP_TIME_CHIPS[Number(chipBtn.dataset.dtpTchip)];
         if (!tc) return;
         dtpState.useTime = tc.useTime;
         if (tc.useTime) { dtpState.hour = tc.h; dtpState.min = tc.m; }
-        renderDateTimePicker();
-      };
+        renderDateTimePicker(false);
+        return;
+      }
+      if (ev.target.closest?.('#dtpClearAction')) {
+        const cb = dtpState.onCommit;
+        closeDateTimePicker();
+        if (cb) cb('');
+        return;
+      }
+      if (ev.target.closest?.('#dtpCancelAction')) {
+        closeDateTimePicker();
+        return;
+      }
+      if (ev.target.closest?.('#dtpConfirmAction')) {
+        const val = formatDateTimePickerValue(dtpState.selY, dtpState.selM, dtpState.selD, dtpState.useTime, dtpState.hour, dtpState.min);
+        const cb = dtpState.onCommit;
+        closeDateTimePicker();
+        if (cb) cb(val);
+      }
     });
-    pop.querySelector('#dtpClearAction').onclick = () => {
-      const cb = dtpState.onCommit;
-      closeDateTimePicker();
-      if (cb) cb('');
-    };
-    pop.querySelector('#dtpCancelAction').onclick = () => closeDateTimePicker();
-    pop.querySelector('#dtpConfirmAction').onclick = () => {
-      const val = formatDateTimePickerValue(dtpState.selY, dtpState.selM, dtpState.selD, dtpState.useTime, dtpState.hour, dtpState.min);
-      const cb = dtpState.onCommit;
-      closeDateTimePicker();
-      if (cb) cb(val);
-    };
-    positionDateTimePicker(pop, dtpState.anchorEl);
+    pop.addEventListener('change', ev => {
+      if (ev.target?.id === 'dtpUseTimeChk') { dtpState.useTime = Boolean(ev.target.checked); renderDateTimePicker(false); }
+      else if (ev.target?.id === 'dtpHourSel') { dtpState.hour = Number(ev.target.value) || 0; renderDateTimePicker(false); }
+      else if (ev.target?.id === 'dtpMinSel') { dtpState.min = Number(ev.target.value) || 0; renderDateTimePicker(false); }
+    });
+  }
+
+  function renderDateTimePicker(reposition = true) {
+    const pop = document.getElementById('dtPickerPop');
+    if (!pop) return;
+    ensureDateTimePickerDOM(pop);
+    const now = new Date();
+    const todayY = now.getFullYear(), todayM = now.getMonth() + 1, todayD = now.getDate();
+    const y = dtpState.viewY, m = dtpState.viewM;
+    const previewVal = formatDateTimePickerValue(dtpState.selY, dtpState.selM, dtpState.selD, dtpState.useTime, dtpState.hour, dtpState.min);
+
+    const titleEl = pop.querySelector('#dtpTitleEl');
+    if (titleEl && titleEl.textContent !== dtpState.title) titleEl.textContent = dtpState.title;
+    const valEl = pop.querySelector('#dtpValEl');
+    if (valEl) valEl.textContent = previewVal || '未选择';
+
+    // Refresh presets only when day rolls over or picker first renders
+    const todayKey = `${todayY}-${todayM}-${todayD}`;
+    if (dtpState._presetsDay !== todayKey) {
+      dtpState._presetsDay = todayKey;
+      dtpState._presets = buildDateTimePresets();
+      const presetsHost = pop.querySelector('#dtpPresetsEl');
+      if (presetsHost) {
+        presetsHost.innerHTML = dtpState._presets.map((p, idx) => `<button type="button" class="dtp-preset-btn" data-dtp-preset="${idx}">${p.label}</button>`).join('');
+      }
+    }
+
+    // Rebuild 42-day grid ONLY when month/year changes; otherwise toggle .is-selected in O(1)!
+    const monthKey = `${y}-${m}-${todayKey}`;
+    const gridEl = pop.querySelector('#dtpCalGrid');
+    const selKey = `${dtpState.selY}-${dtpState.selM}-${dtpState.selD}`;
+    if (gridEl && dtpState._gridMonthKey !== monthKey) {
+      dtpState._gridMonthKey = monthKey;
+      const monthLbl = pop.querySelector('#dtpMonthLbl');
+      if (monthLbl) monthLbl.textContent = `${y}年 ${pad2(m)}月`;
+      const firstDow = (new Date(y, m - 1, 1).getDay() + 6) % 7;
+      const daysInMonth = new Date(y, m, 0).getDate();
+      const prevMonthDays = new Date(y, m - 1, 0).getDate();
+      const parts = [];
+      for (let i = firstDow - 1; i >= 0; i--) {
+        const dt = new Date(y, m - 2, prevMonthDays - i);
+        const cy = dt.getFullYear(), cm = dt.getMonth() + 1, cd = dt.getDate();
+        const k = `${cy}-${cm}-${cd}`;
+        parts.push(`<button type="button" class="dtp-day is-other${cy === todayY && cm === todayM && cd === todayD ? ' is-today' : ''}${k === selKey ? ' is-selected' : ''}" data-dtp-date="${k}">${cd}</button>`);
+      }
+      for (let d = 1; d <= daysInMonth; d++) {
+        const k = `${y}-${m}-${d}`;
+        parts.push(`<button type="button" class="dtp-day${y === todayY && m === todayM && d === todayD ? ' is-today' : ''}${k === selKey ? ' is-selected' : ''}" data-dtp-date="${k}">${d}</button>`);
+      }
+      let nxtD = 1;
+      while (parts.length < 42) {
+        const dt = new Date(y, m, nxtD++);
+        const cy = dt.getFullYear(), cm = dt.getMonth() + 1, cd = dt.getDate();
+        const k = `${cy}-${cm}-${cd}`;
+        parts.push(`<button type="button" class="dtp-day is-other${cy === todayY && cm === todayM && cd === todayD ? ' is-today' : ''}${k === selKey ? ' is-selected' : ''}" data-dtp-date="${k}">${cd}</button>`);
+      }
+      gridEl.innerHTML = parts.join('');
+    } else if (gridEl) {
+      gridEl.querySelector('.dtp-day.is-selected')?.classList.remove('is-selected');
+      gridEl.querySelector(`.dtp-day[data-dtp-date="${selKey}"]`)?.classList.add('is-selected');
+    }
+
+    const chk = pop.querySelector('#dtpUseTimeChk');
+    if (chk) chk.checked = Boolean(dtpState.useTime);
+    const hSel = pop.querySelector('#dtpHourSel');
+    if (hSel) { hSel.disabled = !dtpState.useTime; hSel.value = String(dtpState.hour); }
+    const mSel = pop.querySelector('#dtpMinSel');
+    if (mSel) { mSel.disabled = !dtpState.useTime; mSel.value = String(dtpState.min); }
+    pop.querySelectorAll('#dtpTimeChips [data-dtp-tchip]').forEach((btn, idx) => {
+      const tc = DTP_TIME_CHIPS[idx];
+      const on = tc.useTime ? (dtpState.useTime && dtpState.hour === tc.h && dtpState.min === tc.m) : !dtpState.useTime;
+      btn.classList.toggle('active', on);
+    });
+
+    if (reposition) positionDateTimePicker(pop, dtpState.anchorEl);
   }
 
   function openDateTimePicker(anchorEl, opts) {
@@ -20700,7 +21053,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     dtpState.min = parsed.hasDate ? parsed.min : (opts?.defaultMin ?? 59);
     dtpState.title = opts?.title || '选择日期时间';
     dtpState.onCommit = typeof opts?.onCommit === 'function' ? opts.onCommit : null;
-    renderDateTimePicker();
+    renderDateTimePicker(true);
   }
 
   function openDateTimePickerForInput(inputEl) {
@@ -21781,18 +22134,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!t) return;
     if (act === 'pin') {
       await runGuardedAction('pin:' + tid, null, async () => {
+        const prevPin = Boolean(t.pinned);
+        t.pinned = !prevPin;
+        renderSidebar();
         try {
-          const res = await callBackend('togglePinTask', { taskId: tid });
+          const res = await callBackend('togglePinTask', { taskId: tid, lean: true });
+          const sv = Number(res?.stateVersion || 0);
+          if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
           if (res?.snapshot) setSnapshot(res.snapshot);
           const nowPinned = Boolean(res?.pinned);
+          t.pinned = nowPinned;
+          renderSidebar();
           toast(nowPinned ? '已置顶到顶部' : '已取消置顶', {
             onUndo: async () => {
-              const r2 = await callBackend('togglePinTask', { taskId: tid });
+              t.pinned = !nowPinned;
+              renderSidebar();
+              const r2 = await callBackend('togglePinTask', { taskId: tid, lean: true });
+              const sv2 = Number(r2?.stateVersion || 0);
+              if (sv2 > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv2;
               if (r2?.snapshot) setSnapshot(r2.snapshot);
               toast(r2?.pinned ? '已恢复置顶' : '已撤销置顶');
             }
           });
-        } catch (err) { toast('置顶失败：' + (err?.message || err)); }
+        } catch (err) {
+          t.pinned = prevPin;
+          renderSidebar();
+          toast('置顶失败：' + (err?.message || err));
+        }
       });
     } else if (act === 'quick-run') {
       await quickDispatchWithDefaults(tid);
@@ -21946,6 +22314,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         undoLabel: '查看',
         onUndo: () => { ui.selectedId = payload.taskId; activatePanel('tasks'); renderAll(); },
       });
+      return;
+    }
+    if (event === 'task:sync_error' && payload?.error) {
+      toast(`「${payload.title || '任务'}」远端同步失败：${payload.error}`, 'warn');
       return;
     }
     if (event === 'update:progress' && payload) {
@@ -22326,10 +22698,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (event === 'state:changed') {
       const evVer = Number(payload?.v || 0);
       if (evVer > 0 && evVer <= (ui.appliedStateVersion || 0)) return;
+      if (evVer > 0) {
+        ui.pendingRefreshVer = Math.max(ui.pendingRefreshVer || 0, evVer);
+      } else {
+        ui.pendingRefreshNeedsForce = true;
+      }
+    } else {
+      ui.pendingRefreshNeedsForce = true;
     }
     ui.sseSeq = (ui.sseSeq || 0) + 1;
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refreshSnapshot, 180);
+    refreshTimer = setTimeout(() => {
+      const needForce = Boolean(ui.pendingRefreshNeedsForce);
+      const pendingVer = ui.pendingRefreshVer || 0;
+      ui.pendingRefreshNeedsForce = false;
+      ui.pendingRefreshVer = 0;
+      // Skip redundant full Snapshot() if a lean RPC delta already applied this stateVersion during the 180ms window!
+      if (!needForce && pendingVer > 0 && pendingVer <= (ui.appliedStateVersion || 0)) return;
+      refreshSnapshot();
+    }, 180);
   };
 
   function scheduleRawStepsRender(taskId) {
@@ -24937,36 +25324,49 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       stationName = built.station?.name || dispatchReq.stationId;
     }
 
-    const prevTask = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const prevIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+    const prevTask = prevIdx !== -1 ? { ...ui.snap.tasks[prevIdx] } : null;
     const prevRunAt = prevTask?.scheduledDispatchAt || '';
     const prevReq = prevTask?.scheduledDispatch || null;
+    const iso = runAtDate.toISOString();
+    // Instant optimistic update (<1ms!)
+    if (prevTask) {
+      ui.snap.tasks[prevIdx] = { ...prevTask, scheduledDispatchAt: iso, scheduledDispatch: dispatchReq, phase: prevTask.st === 'inbox' ? '已预约开工' : prevTask.phase };
+      renderSidebar();
+      if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
+    }
+    if (mode === 'modal') {
+      closeTermSlashMenu();
+      closeModalLayer($('#dispatchModal'));
+    }
     ui.dispatchSubmitting = true;
     try {
-      const iso = runAtDate.toISOString();
-      const res = await callBackend('scheduleDispatch', { taskId, runAt: iso, dispatch: dispatchReq });
+      const res = await callBackend('scheduleDispatch', { taskId, runAt: iso, dispatch: dispatchReq, lean: true });
       localStorage.setItem('starhelm_last_bay', dispatchReq.stationId);
-      if (mode === 'modal') {
-        closeTermSlashMenu();
-        closeModalLayer($('#dispatchModal'));
-      }
       delete ui.drafts['inq:' + taskId];
-      if (res?.snapshot) setSnapshot(res.snapshot);
+      if (res?.task) applyTaskDelta(res.task, res.stateVersion);
+      else if (res?.snapshot) setSnapshot(res.snapshot);
       const timeLbl = fmtCompactScheduleTime(iso);
       toast(`已预约 ${timeLbl} 自动派发至 ${stationName}`, {
         onUndo: async () => {
           try {
             if (prevRunAt && prevReq) {
-              const r2 = await callBackend('scheduleDispatch', { taskId, runAt: prevRunAt, dispatch: prevReq });
-              if (r2?.snapshot) setSnapshot(r2.snapshot);
+              const r2 = await callBackend('scheduleDispatch', { taskId, runAt: prevRunAt, dispatch: prevReq, lean: true });
+              if (r2?.task) applyTaskDelta(r2.task, r2.stateVersion); else if (r2?.snapshot) setSnapshot(r2.snapshot);
               toast('已恢复原预约时间');
             } else {
-              setSnapshot(await callBackend('cancelScheduledDispatch', { taskId }));
+              const r2 = await callBackend('cancelScheduledDispatch', { taskId, lean: true });
+              if (r2?.task) applyTaskDelta(r2.task, r2.stateVersion); else if (r2?.tasks) setSnapshot(r2);
               toast('已取消预约开工');
             }
           } catch {}
         },
       });
     } catch (err) {
+      if (prevTask) {
+        const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+        if (idx !== -1) { ui.snap.tasks[idx] = prevTask; renderSidebar(); if (ui.selectedId === taskId) renderFocus(); }
+      }
       toast('预约开工失败：' + (err?.message || err), 'warn');
     } finally {
       ui.dispatchSubmitting = false;
@@ -24975,22 +25375,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   async function cancelScheduledDispatchWithToast(taskId) {
     if (!taskId) return;
-    const prev = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const prevIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+    const prev = prevIdx !== -1 ? { ...ui.snap.tasks[prevIdx] } : null;
     const prevAt = prev?.scheduledDispatchAt || '';
     const prevReq = prev?.scheduledDispatch || null;
     await runGuardedAction('cancelSched:' + taskId, null, async () => {
+      if (prev) {
+        ui.snap.tasks[prevIdx] = { ...prev, scheduledDispatchAt: undefined, scheduledDispatch: undefined, phase: prev.st === 'inbox' && prev.phase === '已预约开工' ? '待派发' : prev.phase };
+        renderSidebar();
+        if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
+      }
       try {
-        setSnapshot(await callBackend('cancelScheduledDispatch', { taskId }));
+        const res = await callBackend('cancelScheduledDispatch', { taskId, lean: true });
+        if (res?.task) applyTaskDelta(res.task, res.stateVersion);
+        else if (res?.tasks) setSnapshot(res);
         toast('已取消预约开工', {
           onUndo: prevAt && prevReq ? async () => {
             try {
-              const r = await callBackend('scheduleDispatch', { taskId, runAt: prevAt, dispatch: prevReq });
-              if (r?.snapshot) setSnapshot(r.snapshot);
+              const r = await callBackend('scheduleDispatch', { taskId, runAt: prevAt, dispatch: prevReq, lean: true });
+              if (r?.task) applyTaskDelta(r.task, r.stateVersion); else if (r?.snapshot) setSnapshot(r.snapshot);
               toast('已恢复预约开工');
             } catch {}
           } : undefined,
         });
       } catch (err) {
+        if (prev) {
+          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+          if (idx !== -1) { ui.snap.tasks[idx] = prev; renderSidebar(); if (ui.selectedId === taskId) renderFocus(); }
+        }
         toast('取消失败：' + (err?.message || err), 'warn');
       }
     });
@@ -25093,31 +25505,65 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   });
 
   // Output Selection Action Pill (#selActPop — Quote Follow-up / Split to Todo)
-  const SEL_ACTION_SCOPE = '.t3-msg-body, .review-md-body, .outcome-card-body, .cp-prompt-md, .inbox-sheet .md-body, .cmt-body, .comment-body, .step-raw';
-  const selActState = { text: '', taskId: '', timer: 0, creating: false };
+  const SEL_ACTION_SCOPE = [
+    '#streamScroll', '#termScreenBody', '.term-body', '#xtermMount',
+    '.m-pane-body', '.inbox-sheet', '.inspector', '.review-dock-drawer',
+    '.action-card', '.outcome-card',
+    '.outcome-reader-body', '.req-modal-body', '#taskReqModalBody', '.modal-body',
+    '.sm-md-compact', '.sm-rel-ctx-md', '.sm-rel-ana-md',
+    '.t3-msg-body', '.review-md-body', '.outcome-card-body', '.cp-prompt-md',
+    '.cmt-body', '.comment-body', '.step-raw',
+  ].join(', ');
+  const SEL_EXCLUDE_SCOPE = 'input, textarea, select, [contenteditable="true"], #selActPop, #shQuickPop, #dtPickerPop, #taskCtxMenu, #globalCtxMenu';
+  const selActState = { text: '', taskId: '', fromXterm: false, paneEl: null, timer: 0, creating: false };
 
   function hideSelActPop() {
     clearTimeout(selActState.timer);
     selActState.timer = 0;
     const pop = document.getElementById('selActPop');
     if (!pop) return;
-    pop.classList.remove('open');
+    pop.classList.remove('open', 'is-in-modal');
     pop.setAttribute('aria-hidden', 'true');
   }
 
-  function applySelectionQuoteToComposer(rawText) {
+  function applySelectionQuoteToComposer(rawText, taskId, opts = {}) {
     const text = String(rawText || '').trim();
     if (!text) return;
     const clipped = text.length > 800 ? text.slice(0, 800).trimEnd() + '…' : text;
     const quoted = clipped.split(/\r?\n/).map(l => `> ${l}`).join('\n') + '\n\n';
-    const tid = ui.selectedId || selActState.taskId || '';
-    const candidates = [
-      { el: $('#steerInput'), draftKey: tid ? 'steer:' + tid : '' },
+    const tid = taskId || ui.selectedId || selActState.taskId || '';
+    const candidates = [];
+    if (opts.fromXterm && tid) {
+      const termInp = (opts.paneEl && opts.paneEl.isConnected && opts.paneEl.querySelector('.term-cmd-input')) || $('#termCmdInput');
+      if (termInp && !termInp.disabled && termInp.getClientRects().length > 0) {
+        candidates.push({ el: termInp, draftKey: 'term:' + tid });
+      } else if (window.StarHelmPTY?.pasteText?.(tid, quoted)) {
+        toast('已将引用内容填入终端输入区');
+        return;
+      }
+    }
+    if (opts.paneEl && opts.paneEl.isConnected) {
+      const paneInp = opts.paneEl.querySelector('.m-chat-input, .term-cmd-input');
+      if (paneInp) candidates.push({ el: paneInp, draftKey: tid ? (paneInp.classList.contains('term-cmd-input') ? 'term:' + tid : 'steer:' + tid) : '' });
+    }
+    if (opts.fromTerm) {
+      candidates.push(
+        { el: $('#termCmdInput'), draftKey: tid ? 'term:' + tid : '' },
+        { el: $('#steerInput'), draftKey: tid ? 'steer:' + tid : '' },
+      );
+    } else {
+      candidates.push(
+        { el: $('#steerInput'), draftKey: tid ? 'steer:' + tid : '' },
+        { el: $('#termCmdInput'), draftKey: tid ? 'term:' + tid : '' },
+      );
+    }
+    candidates.push(
+      { el: $('#cpModalAnswer'), draftKey: tid ? 'cpmodal:' + tid : '' },
       { el: $('#inboxQuickInput'), draftKey: tid ? 'inq:' + tid : '' },
       { el: $('#cpAnswerInput'), draftKey: tid ? 'cp:' + tid : '' },
       { el: $('#rwFeedbackInput'), draftKey: tid ? 'rw:' + tid : '' },
-    ];
-    const hit = candidates.find(c => c.el && c.el.offsetParent !== null && !c.el.disabled);
+    );
+    const hit = candidates.find(c => c.el && !c.el.disabled && c.el.getClientRects().length > 0);
     if (!hit) {
       copyTextSafe(quoted.trim());
       toast('当前视图无追问输入框，已复制引用内容到剪贴板');
@@ -25176,33 +25622,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
-  function showSelActPopFromSelection() {
+  function openSelActPopAt(text, taskId, anchorRect, opts = {}) {
     const pop = document.getElementById('selActPop');
-    if (!pop) return;
-    if (document.body.classList.contains('has-open-dock')) { hideSelActPop(); return; }
-    const sel = window.getSelection?.();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) { hideSelActPop(); return; }
-    const text = String(sel.toString() || '').trim();
-    if (text.length < 2) { hideSelActPop(); return; }
-    const range = sel.getRangeAt(0);
-    const anc = range.commonAncestorContainer;
-    const hostEl = anc.nodeType === 1 ? anc : anc.parentElement;
-    if (!hostEl || hostEl.closest?.('input, textarea, [contenteditable="true"], .xterm, #selActPop, #shQuickPop, #dtPickerPop')) {
-      hideSelActPop();
-      return;
-    }
-    const scopeEl = hostEl.closest?.(SEL_ACTION_SCOPE);
-    if (!scopeEl) { hideSelActPop(); return; }
-    const topMod = document.body.classList.contains('has-open-modal') ? getTopOpenModal() : null;
-    if (topMod && !topMod.contains(scopeEl)) { hideSelActPop(); return; }
-    const rect = range.getBoundingClientRect();
-    if (!rect || (rect.width === 0 && rect.height === 0)) { hideSelActPop(); return; }
-
+    if (!pop || !text || text.length < 2) return;
     selActState.text = text;
-    selActState.taskId = ui.selectedId || '';
-    pop.classList.toggle('is-in-modal', Boolean(topMod));
+    selActState.taskId = taskId || ui.selectedId || '';
+    selActState.fromXterm = Boolean(opts.fromXterm);
+    selActState.fromTerm = Boolean(opts.fromTerm);
+    selActState.paneEl = opts.paneEl || null;
+    pop.classList.toggle('is-in-modal', Boolean(opts.inModal));
     pop.innerHTML = `
-      <button type="button" class="path-act-btn is-primary" data-sel-act="quote" title="引用选中内容到下方输入框">${ICONS.reply}<span>引用追问</span></button>
+      <button type="button" class="path-act-btn is-primary" data-sel-act="quote" title="引用选中内容到输入框">${ICONS.reply}<span>引用追问</span></button>
       <span class="sel-act-sep" aria-hidden="true"></span>
       <button type="button" class="path-act-btn" data-sel-act="todo" title="将选中内容一键拆为新待办">${ICONS.plus}<span>拆成待办</span></button>`;
     pop.style.visibility = 'hidden';
@@ -25216,10 +25646,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const ph = pop.offsetHeight || 30;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    let x = rect.left + (rect.width - pw) / 2;
+    let x = anchorRect.left + (anchorRect.width - pw) / 2;
     x = Math.max(10, Math.min(vw - pw - 10, x));
-    let y = rect.top - ph - 8;
-    if (y < 46) y = Math.min(vh - ph - 10, rect.bottom + 8);
+    let y = anchorRect.top - ph - 8;
+    if (y < 46) y = Math.min(vh - ph - 42, anchorRect.bottom + 8);
     pop.style.left = `${Math.round(x)}px`;
     pop.style.top = `${Math.round(y)}px`;
     pop.style.visibility = '';
@@ -25227,8 +25657,66 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     pop.style.animation = '';
   }
 
+  function showSelActPopFromSelection(mouseEv) {
+    const pop = document.getElementById('selActPop');
+    if (!pop) return;
+    if (document.body.classList.contains('has-open-dock')) { hideSelActPop(); return; }
+    const topMod = document.body.classList.contains('has-open-modal') ? getTopOpenModal() : null;
+
+    // Path A: Native xterm.js PTY selection (Claude Code / Codex / Cursor / AGY / DeepSeek)
+    const xtermHost = mouseEv?.target?.closest?.('#xtermMount') || (!topMod ? document.getElementById('xtermMount') : null);
+    if (xtermHost && !topMod && xtermHost.getClientRects().length > 0) {
+      const ptyTid = xtermHost.dataset.ptyTask || ui.selectedId || '';
+      const ptySel = String(window.StarHelmPTY?.getSelection?.(ptyTid) || '').trim();
+      if (ptySel.length >= 2) {
+        const xr = xtermHost.getBoundingClientRect();
+        const cx = typeof mouseEv?.clientX === 'number' ? Math.max(xr.left + 20, Math.min(xr.right - 20, mouseEv.clientX)) : (xr.left + xr.width / 2);
+        const cy = typeof mouseEv?.clientY === 'number' ? Math.max(xr.top + 16, Math.min(xr.bottom - 16, mouseEv.clientY)) : (xr.top + 48);
+        openSelActPopAt(ptySel, ptyTid, { left: cx, right: cx, top: cy - 6, bottom: cy + 12, width: 0, height: 18 }, { fromXterm: true });
+        return;
+      }
+    }
+
+    // Path B: Standard DOM text selection across dialogue stream, DOM terminal, inbox, review, inspector & modals
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) { hideSelActPop(); return; }
+    const text = String(sel.toString() || '').trim();
+    if (text.length < 2) { hideSelActPop(); return; }
+    const range = sel.getRangeAt(0);
+    const toEl = n => (n ? (n.nodeType === 1 ? n : n.parentElement) : null);
+    const startEl = toEl(range.startContainer);
+    const endEl = toEl(range.endContainer);
+    const ancEl = toEl(range.commonAncestorContainer);
+    if (!startEl || !endEl) { hideSelActPop(); return; }
+    if (startEl.closest?.(SEL_EXCLUDE_SCOPE) || endEl.closest?.(SEL_EXCLUDE_SCOPE)) {
+      hideSelActPop();
+      return;
+    }
+    const scopeEl = startEl.closest?.(SEL_ACTION_SCOPE) || endEl.closest?.(SEL_ACTION_SCOPE) || ancEl?.closest?.(SEL_ACTION_SCOPE);
+    if (!scopeEl) { hideSelActPop(); return; }
+    if (topMod && !topMod.contains(scopeEl)) { hideSelActPop(); return; }
+
+    let rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      const rects = range.getClientRects?.();
+      if (rects && rects.length) rect = rects[0];
+    }
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      if (typeof mouseEv?.clientX === 'number' && typeof mouseEv?.clientY === 'number') {
+        rect = { left: mouseEv.clientX, right: mouseEv.clientX, top: mouseEv.clientY - 6, bottom: mouseEv.clientY + 12, width: 0, height: 18 };
+      } else {
+        hideSelActPop();
+        return;
+      }
+    }
+    const paneEl = scopeEl.closest?.('.m-pane[data-zoom]') || null;
+    const fromTerm = Boolean(scopeEl.closest?.('#termScreenBody, .term-body'));
+    const tid = paneEl?.dataset?.zoom || ui.selectedId || '';
+    openSelActPopAt(text, tid, rect, { inModal: Boolean(topMod), paneEl, fromTerm });
+  }
+
   document.getElementById('selActPop')?.addEventListener('mousedown', e => {
-    // Keep browser selection intact until click handler executes
+    // Keep browser/xterm selection intact until click handler executes
     e.preventDefault();
     e.stopPropagation();
   });
@@ -25239,24 +25727,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const act = btn.dataset.selAct;
     const txt = selActState.text;
     const tid = selActState.taskId;
+    const fromXterm = selActState.fromXterm;
+    const fromTerm = selActState.fromTerm;
+    const paneEl = selActState.paneEl;
     hideSelActPop();
     try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
-    if (act === 'quote') applySelectionQuoteToComposer(txt);
+    if (fromXterm && tid) window.StarHelmPTY?.clearSelection?.(tid);
+    if (act === 'quote') applySelectionQuoteToComposer(txt, tid, { fromXterm, fromTerm, paneEl });
     else if (act === 'todo') createTodoFromSelection(txt, tid);
   });
 
-  document.addEventListener('mouseup', e => {
+  window.addEventListener('mouseup', e => {
     if (e.button !== 0) return;
-    if (e.target?.closest?.('#selActPop, #shQuickPop, #dtPickerPop, #taskCtxMenu')) return;
+    if (e.target?.closest?.('#selActPop, #shQuickPop, #dtPickerPop, #taskCtxMenu, #globalCtxMenu')) return;
+    const snapEv = { target: e.target, clientX: e.clientX, clientY: e.clientY };
     clearTimeout(selActState.timer);
-    selActState.timer = setTimeout(showSelActPopFromSelection, 24);
-  });
+    selActState.timer = setTimeout(() => showSelActPopFromSelection(snapEv), 32);
+  }, true);
   document.addEventListener('keyup', e => {
     if (!e.shiftKey && !e.key?.startsWith?.('Arrow')) return;
     clearTimeout(selActState.timer);
-    selActState.timer = setTimeout(showSelActPopFromSelection, 40);
+    selActState.timer = setTimeout(() => showSelActPopFromSelection(null), 40);
   });
-  document.getElementById('mainStage')?.addEventListener('scroll', () => {
+  document.addEventListener('scroll', () => {
     if (document.getElementById('selActPop')?.classList.contains('open')) hideSelActPop();
   }, { capture: true, passive: true });
 

@@ -1542,9 +1542,22 @@
       </div>`;
   }
 
+  function checkpointAdviceKey(t) {
+    const cp = t?.activeCheckpoint;
+    if (!t || !cp) return '';
+    const opts = Array.isArray(cp.options) ? cp.options.join('\u001f') : '';
+    const raw = [cp.id || '', cp.kind || '', cp.title || '', cp.prompt || '', cp.command || '', opts].join('\u001e');
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${t.id}|${cp.id || ''}|${(h >>> 0).toString(36)}`;
+  }
+
   function renderCheckpointAdvisorSlot(t) {
     if (!t || !t.activeCheckpoint) return '';
-    const key = `${t.id}|${t.activeCheckpoint.id || ''}`;
+    const key = checkpointAdviceKey(t);
     const cached = S.cpAdviceCache[key] || null;
     const loading = Boolean(S.cpAdviceLoading[key]);
     return `<div class="sm-cp-advisor" id="smCpAdvisor" data-sm-cp-task="${esc(t.id)}" data-sm-cp-key="${esc(key)}">${renderCheckpointAdvisorBody(t, cached, loading)}</div>`;
@@ -1553,8 +1566,8 @@
   async function loadCheckpointAdvice(taskId, force = false) {
     const t = getTaskById(taskId);
     if (!t || !t.activeCheckpoint) return null;
-    const cpId = t.activeCheckpoint.id || '';
-    const key = `${t.id}|${cpId}`;
+    const key = checkpointAdviceKey(t);
+    const expectedPrompt = String(t.activeCheckpoint.prompt || '').trim();
     if (!force && (S.cpAdviceLoading[key] || S.cpAdviceCache[key])) {
       if (S.cpAdviceCache[key]) {
         const slot = $('#smCpAdvisor');
@@ -1566,15 +1579,30 @@
     S.cpAdviceLoading[key] = true;
     const slotNow = $('#smCpAdvisor');
     if (slotNow && slotNow.dataset.smCpKey === key) {
-      slotNow.innerHTML = renderCheckpointAdvisorBody(t, S.cpAdviceCache[key] || null, true);
+      slotNow.innerHTML = renderCheckpointAdvisorBody(t, force ? null : (S.cpAdviceCache[key] || null), true);
     }
     try {
       const advice = await callBackend('adviseCheckpoint', { taskId: t.id, useAi: true });
-      S.cpAdviceCache[key] = advice;
       delete S.cpAdviceLoading[key];
+      const retPrompt = String(advice?.questionPrompt || '').trim();
+      const liveTask = getTaskById(taskId);
+      const liveKey = checkpointAdviceKey(liveTask);
+      const livePrompt = String(liveTask?.activeCheckpoint?.prompt || '').trim();
+      // Guard against multi-question race (Question 1/3 -> 2/3): only cache & render if the returned advice matches the displayed question!
+      let targetKey = key;
+      if (retPrompt && retPrompt !== expectedPrompt) {
+        if (liveTask && retPrompt === livePrompt && liveKey) {
+          targetKey = liveKey;
+        } else {
+          return null;
+        }
+      }
+      const cacheKeys = Object.keys(S.cpAdviceCache);
+      if (cacheKeys.length > 40) delete S.cpAdviceCache[cacheKeys[0]];
+      S.cpAdviceCache[targetKey] = advice;
       const slot = $('#smCpAdvisor');
-      if (slot && slot.dataset.smCpKey === key) {
-        slot.innerHTML = renderCheckpointAdvisorBody(t, advice, false);
+      if (slot && slot.dataset.smCpKey === targetKey) {
+        slot.innerHTML = renderCheckpointAdvisorBody(liveTask || t, advice, false);
       }
       return advice;
     } catch {

@@ -682,6 +682,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID string `json:"taskId"`
 			Pinned *bool  `json:"pinned"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, errors.New("任务 ID 不能为空")
@@ -689,6 +690,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		val, err := s.sched.SetTaskPinned(ctx, p.TaskID, p.Pinned)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"pinned": val, "taskId": strings.TrimSpace(p.TaskID), "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"pinned": val, "snapshot": snap}, nil
@@ -789,6 +793,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID   string                 `json:"taskId"`
 			RunAt    string                 `json:"runAt"`
 			Dispatch domain.DispatchRequest `json:"dispatch"`
+			Lean     bool                   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -801,6 +806,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
 		snap, err := s.sched.Snapshot(ctx)
 		if err != nil {
 			return nil, err
@@ -810,12 +818,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "cancelScheduledDispatch":
 		var p struct {
 			TaskID string `json:"taskId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if _, err := s.sched.CancelScheduledDispatch(ctx, p.TaskID); err != nil {
+		task, err := s.sched.CancelScheduledDispatch(ctx, p.TaskID)
+		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -1063,6 +1076,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		task, err := s.sched.EditTask(ctx, req)
+		if req.Lean && err == nil {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		if err != nil {
 			return map[string]any{"task": task, "snapshot": snap, "syncError": err.Error()}, nil
@@ -1912,6 +1928,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID string `json:"taskId"`
 			WakeAt string `json:"wakeAt"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1924,8 +1941,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			wakePtr = &wt
 		}
-		if _, err := s.sched.ShelveTaskUntil(ctx, p.TaskID, wakePtr); err != nil {
+		task, err := s.sched.ShelveTaskUntil(ctx, p.TaskID, wakePtr)
+		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -1956,12 +1977,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID       string `json:"taskId"`
 			TargetStatus string `json:"targetStatus"`
+			Lean         bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if _, err := s.sched.UnshelveTask(ctx, p.TaskID, p.TargetStatus); err != nil {
+		task, err := s.sched.UnshelveTask(ctx, p.TaskID, p.TargetStatus)
+		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		return s.sched.Snapshot(ctx)
 

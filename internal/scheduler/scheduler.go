@@ -1217,6 +1217,59 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		}
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
+	dueChanged := strings.TrimSpace(updated.DueAt) != strings.TrimSpace(preEditSnap.DueAt)
+	if req.AsyncRemoteSync && !statusChanged {
+		// Fast local-first path: SQLite is already durably committed; push remote Dida/Yunxiao updates
+		// asynchronously so due-date / priority / title / note edits feel instant (<2ms).
+		taskCopy := *updated
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if wbErr := s.syncer.UpdateRemoteTask(bgCtx, cfg, taskCopy); wbErr != nil {
+				s.emit("task:sync_error", map[string]any{
+					"taskId": taskCopy.ID,
+					"title":  taskCopy.Title,
+					"error":  wbErr.Error(),
+				})
+				return
+			}
+			if taskCopy.Source == domain.SourceLocal && len(taskCopy.Subtasks) > 0 && dueChanged {
+				var subSyncErrs []string
+				for _, st := range taskCopy.Subtasks {
+					subID := strings.TrimSpace(st.TaskID)
+					if subID == "" || subID == taskCopy.ID || st.Done {
+						continue
+					}
+					subUpdated, uErr := s.store.UpdateTask(bgCtx, subID, func(sub *domain.Task) (bool, error) {
+						if sub.Status == domain.StatusDone || sub.Status == domain.StatusCancelled {
+							return false, nil
+						}
+						if sub.Source != domain.SourceDida && sub.Source != domain.SourceDingTalkDida {
+							return false, nil
+						}
+						pStart, pDue := sub.StartAt, sub.DueAt
+						sub.DueAt = taskCopy.DueAt
+						sub.StartAt = sources.AlignDidaStartWithDue(pStart, pDue, sub.StartAt, sub.DueAt)
+						return true, nil
+					})
+					if uErr == nil && subUpdated != nil && (subUpdated.Source == domain.SourceDida || subUpdated.Source == domain.SourceDingTalkDida) {
+						if sErr := s.syncer.UpdateRemoteTask(bgCtx, cfg, *subUpdated); sErr != nil {
+							subSyncErrs = append(subSyncErrs, fmt.Sprintf("《%s》：%v", subUpdated.Title, sErr))
+						}
+					}
+				}
+				if len(subSyncErrs) > 0 {
+					s.emit("task:sync_error", map[string]any{
+						"taskId": taskCopy.ID,
+						"title":  taskCopy.Title,
+						"error":  strings.Join(subSyncErrs, "；"),
+					})
+				}
+			}
+		}()
+		s.emit("state:changed", nil)
+		return updated, nil
+	}
 	if statusChanged && len(updated.Subtasks) > 0 && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
 		_, subErrs := s.finalizeBatchSubtasks(ctx, cfg, *updated, updated.Status, true, true, updated.WritebackDraft, updated.SourceStatusID, updated.SourceStatus, nil, false, nil)
 		if ref, rErr := s.store.GetTask(ctx, updated.ID); rErr == nil && ref != nil {
@@ -1232,7 +1285,7 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		return updated, wbErr
 	}
 	// If user edited the due time on a local batch task, propagate the due-date change to its non-done Dida subtasks too.
-	if updated.Source == domain.SourceLocal && len(updated.Subtasks) > 0 && strings.TrimSpace(updated.DueAt) != strings.TrimSpace(preEditSnap.DueAt) {
+	if updated.Source == domain.SourceLocal && len(updated.Subtasks) > 0 && dueChanged {
 		var subSyncErrs []string
 		for _, st := range updated.Subtasks {
 			subID := strings.TrimSpace(st.TaskID)
@@ -1263,7 +1316,9 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 			return updated, errors.New(strings.Join(subSyncErrs, "；"))
 		}
 	}
-	s.refreshTrayBadge(ctx)
+	if statusChanged {
+		s.refreshTrayBadge(ctx)
+	}
 	s.emit("state:changed", nil)
 	return updated, nil
 }
@@ -9055,6 +9110,11 @@ func freezeElapsed(t *domain.Task, now time.Time) {
 		}
 		t.StartedAt = nil
 	}
+}
+
+// CurrentStateVersion returns the current monotonic state version for lean delta deduplication.
+func (s *Scheduler) CurrentStateVersion() uint64 {
+	return s.stateVersion.Load()
 }
 
 func (s *Scheduler) emit(ev string, payload any) {
