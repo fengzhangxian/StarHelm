@@ -43,4 +43,13 @@ func TestWindowsBrowserResolutionAndShellExecuteStruct(t *testing.T) {
 	if def == "" && inst == "" {
 		t.Fatalf("expected at least one browser detected on Windows")
 	}
+
+	// 4. Verify live Windows integrity-level reading works without error
+	selfIL, ok := getCurrentProcessIntegrityLevel()
+	if !ok || selfIL < ilLow {
+		t.Fatalf("expected valid current process integrity level, got ok=%v il=0x%X", ok, selfIL)
+	}
+	deskIL, hasDesk := getDesktopTrayIntegrityLevel(selfIL)
+	notice := CheckDesktopPrivilegeNotice()
+	t.Logf("selfIL=0x%X(%s) deskIL=0x%X(hasDesk=%v) notice=%+v", selfIL, formatIntegrityLevel(selfIL), deskIL, hasDesk, notice)
 }

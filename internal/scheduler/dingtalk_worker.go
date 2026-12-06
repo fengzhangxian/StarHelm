@@ -220,6 +220,21 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 		w.clearBatchTimer()
 		return
 	}
+	// Do not spawn `dws event +listen-im` while dws is known unauthenticated: otherwise dws exits with
+	// `token data not found` and leaves a stale listener error banner even after QR login succeeds!
+	if dwsSt, fresh := sources.GetCachedDWSStatus(cfg); fresh && !dwsSt.Ready && dwsSt.NeedsAuth {
+		if w.cancelRun != nil {
+			w.cancelRun()
+			w.cancelRun = nil
+		}
+		w.runCtx = nil
+		w.runSig = ""
+		w.running = false
+		w.lastError = ""
+		w.mu.Unlock()
+		w.clearBatchTimer()
+		return
+	}
 	sig := fmt.Sprintf("%s|%v|%v", bin, cfg.DingTalkWatchDirect, cfg.DingTalkWatchGroup)
 	if w.running && w.cancelRun != nil && w.runSig == sig {
 		w.mu.Unlock()

@@ -52,6 +52,7 @@ type Scheduler struct {
 	initialSyncDone       atomic.Bool
 	activeCount           atomic.Int32
 	retentionDue          atomic.Int32
+	privilegeNoticeFn     func() *domain.DesktopPrivilegeNotice
 
 	mu                  sync.Mutex
 	sessions            map[string]agents.SessionHandle // taskID -> active session
@@ -4325,8 +4326,27 @@ func (s *Scheduler) InvalidateDingTalkCache() {
 	s.dtWorker.invalidateCaches()
 }
 
+// SetPrivilegeNoticeProvider registers a platform callback that reports Windows UIPI integrity mismatches.
+func (s *Scheduler) SetPrivilegeNoticeProvider(fn func() *domain.DesktopPrivilegeNotice) {
+	s.mu.Lock()
+	s.privilegeNoticeFn = fn
+	s.mu.Unlock()
+}
+
 // SyncDingTalkNow manually triggers one immediate DingTalk @me & watch-group scan using StarHelm's AI agent.
+// If the live stream worker currently has a stale error, also force-restarts its streams cleanly.
 func (s *Scheduler) SyncDingTalkNow(ctx context.Context) (int, error) {
+	if cfg, err := s.store.LoadSettings(ctx); err == nil {
+		if st := s.dtWorker.Status(cfg); st != nil && strings.TrimSpace(st.LastError) != "" {
+			s.mu.Lock()
+			parent := s.bgCtx
+			s.mu.Unlock()
+			if parent == nil {
+				parent = context.Background()
+			}
+			s.dtWorker.RestartStreams(parent)
+		}
+	}
 	return s.dtWorker.RunFallbackPoll(ctx, true)
 }
 
@@ -4383,7 +4403,13 @@ func (s *Scheduler) StartDWSLogin(ctx context.Context, openBrowser func(string) 
 	}, func(st domain.DWSStatus, err error) {
 		bg := context.Background()
 		s.RefreshProbes(bg)
-		s.ReconcileDingTalk(bg)
+		if err == nil && st.Ready {
+			// Force-restart all dws event listeners cleanly with the newly issued token so any pre-login
+			// `token data not found` stream error is cleared immediately!
+			s.dtWorker.RestartStreams(parent)
+		} else {
+			s.ReconcileDingTalk(bg)
+		}
 		cancelled := errors.Is(err, sources.ErrDWSLoginCancelled)
 		payload := map[string]any{
 			"ok":        err == nil && st.Ready,
@@ -4906,17 +4932,26 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	dtRuntime.Issues = dtIssues
 	srcs = syncDingTalkSourceStatus(srcs, cfg, dwsSt, dtRuntime, dtIssues)
 
+	s.mu.Lock()
+	privFn := s.privilegeNoticeFn
+	s.mu.Unlock()
+	var privNotice *domain.DesktopPrivilegeNotice
+	if privFn != nil {
+		privNotice = privFn()
+	}
+
 	return domain.Snapshot{
-		Tasks:           tasks,
-		Stations:        stations,
-		Sources:         srcs,
-		DingTalkJobs:    jobs,
-		DingTalkRuntime: dtRuntime,
-		DWSStatus:       &dwsSt,
-		Settings:        cfg,
-		UsedSlots:       used,
-		MaxSlots:        cfg.MaxConcurrency,
-		AttentionCnt:    attn,
+		Tasks:             tasks,
+		Stations:          stations,
+		Sources:           srcs,
+		DingTalkJobs:      jobs,
+		DingTalkRuntime:   dtRuntime,
+		DWSStatus:         &dwsSt,
+		PrivilegeNotice:   privNotice,
+		Settings:          cfg,
+		UsedSlots:         used,
+		MaxSlots:          cfg.MaxConcurrency,
+		AttentionCnt:      attn,
 		InDND:             IsInDND(cfg, time.Now()),
 		RetentionDue:      int(s.retentionDue.Load()),
 		StartupRecovering: !s.desktopStartupReady.Load() && s.hasPendingDesktopRecovery(tasks),

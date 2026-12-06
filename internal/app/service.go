@@ -1979,6 +1979,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"ok": true}, desktop.OpenExternalURL(p.URL)
 
+	case "relaunchElevated":
+		args := append(append([]string{}, s.extraArgs...), "--wait-relaunch")
+		if err := desktop.RelaunchElevated(args); err != nil {
+			return nil, err
+		}
+		if s.ctrl != nil {
+			go func() {
+				time.Sleep(120 * time.Millisecond)
+				s.ctrl.ForceQuit()
+			}()
+		}
+		return map[string]bool{"relaunching": true}, nil
+
 	case "appInfo":
 		return buildinfo.Current(s.store.RootDir()), nil
 

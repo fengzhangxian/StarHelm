@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"starhelm/internal/domain"
 )
 
 // CopyTextToClipboard writes UTF-8 text to the macOS (pbcopy) or Linux clipboard.
@@ -191,4 +193,14 @@ func startDetachedOpen(target string) error {
 	}
 	go func() { _ = cmd.Wait() }()
 	return nil
+}
+
+// CheckDesktopPrivilegeNotice is a no-op on macOS and Linux (Windows UIPI does not apply).
+func CheckDesktopPrivilegeNotice() *domain.DesktopPrivilegeNotice {
+	return nil
+}
+
+// RelaunchElevated is only used on Windows for aligning with an elevated desktop/browser.
+func RelaunchElevated(_ []string) error {
+	return errors.New("当前系统无需提权重启")
 }

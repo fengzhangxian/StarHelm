@@ -798,22 +798,35 @@ type DingTalkRuntimeStatus struct {
 	Logs                 []DingTalkIntakeLog   `json:"logs,omitempty"`
 }
 
+// DesktopPrivilegeNotice warns when StarHelm runs at a lower Windows integrity level than explorer.exe or the default browser
+// (causing Windows UIPI to silently block system tray registration and browser link handoff).
+type DesktopPrivilegeNotice struct {
+	Code         string `json:"code"`         // uipi_lower_than_desktop | uipi_lower_than_browser
+	Title        string `json:"title"`
+	Detail       string `json:"detail"`
+	SelfLevel    string `json:"selfLevel"`    // low | medium | high
+	DesktopLevel string `json:"desktopLevel"` // medium | high
+	BrowserName  string `json:"browserName,omitempty"`
+	CanRelaunch  bool   `json:"canRelaunch"`
+}
+
 // Snapshot is the complete state pushed to the UI on boot or refresh.
 type Snapshot struct {
-	Tasks           []Task                 `json:"tasks"`
-	Stations        []StationProbe         `json:"stations"`
-	Sources         []SourceStatus         `json:"sources"`
-	DingTalkJobs    []DingTalkJobHealth    `json:"dingTalkJobs"`
-	DingTalkRuntime *DingTalkRuntimeStatus `json:"dingTalkRuntime,omitempty"`
-	DWSStatus       *DWSStatus             `json:"dwsStatus,omitempty"`
-	Settings        AppSettings            `json:"settings"`
-	UsedSlots       int                    `json:"usedSlots"`
-	MaxSlots        int                    `json:"maxSlots"`
-	AttentionCnt    int                    `json:"attentionCount"`
-	InDND             bool                   `json:"inDnd"`
-	RetentionDue      int                    `json:"retentionDue"`
-	StartupRecovering bool                   `json:"startupRecovering,omitempty"`
-	StateVersion      uint64                 `json:"stateVersion"`
+	Tasks             []Task                  `json:"tasks"`
+	Stations          []StationProbe          `json:"stations"`
+	Sources           []SourceStatus          `json:"sources"`
+	DingTalkJobs      []DingTalkJobHealth     `json:"dingTalkJobs"`
+	DingTalkRuntime   *DingTalkRuntimeStatus  `json:"dingTalkRuntime,omitempty"`
+	DWSStatus         *DWSStatus              `json:"dwsStatus,omitempty"`
+	PrivilegeNotice   *DesktopPrivilegeNotice `json:"privilegeNotice,omitempty"`
+	Settings          AppSettings             `json:"settings"`
+	UsedSlots         int                     `json:"usedSlots"`
+	MaxSlots          int                     `json:"maxSlots"`
+	AttentionCnt      int                     `json:"attentionCount"`
+	InDND             bool                    `json:"inDnd"`
+	RetentionDue      int                     `json:"retentionDue"`
+	StartupRecovering bool                    `json:"startupRecovering,omitempty"`
+	StateVersion      uint64                  `json:"stateVersion"`
 }
 
 // DispatchRequest carries the preflight form data for single or multi-task dispatch.

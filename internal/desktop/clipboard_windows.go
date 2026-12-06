@@ -18,6 +18,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows/registry"
+
+	"starhelm/internal/domain"
 )
 
 var clipboardMu sync.Mutex
@@ -145,10 +147,41 @@ func ReadClipboardText() (string, error) {
 
 var (
 	shell32Open                  = syscall.NewLazyDLL("shell32.dll")
+	advapi32IL                   = syscall.NewLazyDLL("advapi32.dll")
 	procShellExecuteW            = shell32Open.NewProc("ShellExecuteW")
 	procShellExecuteExW          = shell32Open.NewProc("ShellExecuteExW")
 	procAllowSetForegroundWindow = user32Clip.NewProc("AllowSetForegroundWindow")
+	procFindWindowW              = user32Clip.NewProc("FindWindowW")
+	procGetCurrentProcess        = kernel32Clip.NewProc("GetCurrentProcess")
+	procOpenProcess              = kernel32Clip.NewProc("OpenProcess")
+	procCloseHandleIL            = kernel32Clip.NewProc("CloseHandle")
+	procCreateToolhelp32Snapshot = kernel32Clip.NewProc("CreateToolhelp32Snapshot")
+	procProcess32FirstW          = kernel32Clip.NewProc("Process32FirstW")
+	procProcess32NextW           = kernel32Clip.NewProc("Process32NextW")
+	procOpenProcessToken         = advapi32IL.NewProc("OpenProcessToken")
+	procGetTokenInformation      = advapi32IL.NewProc("GetTokenInformation")
+	procGetSidSubAuthorityCount  = advapi32IL.NewProc("GetSidSubAuthorityCount")
+	procGetSidSubAuthority       = advapi32IL.NewProc("GetSidSubAuthority")
 )
+
+const (
+	ilLow    uint32 = 0x1000
+	ilMedium uint32 = 0x2000
+	ilHigh   uint32 = 0x3000
+)
+
+type processEntry32W struct {
+	Size              uint32
+	Usage             uint32
+	ProcessID         uint32
+	DefaultHeapID     uintptr
+	ModuleID          uint32
+	Threads           uint32
+	ParentProcessID   uint32
+	PriClassBase      int32
+	Flags             uint32
+	ExeFile           [260]uint16
+}
 
 type shellExecuteInfoW struct {
 	cbSize         uint32
@@ -298,22 +331,46 @@ func revealViaShellSelect(absPath string) error {
 }
 
 // OpenExternalURL opens a validated http/https source link in the system default browser (§4.2).
-// Tier 1 resolves the user's real default browser exe from Windows UserChoice and invokes it directly
-// (completely immune to ShellExecuteW async CoUninitialize aborts and rundll32 SW_HIDE bugs).
-// Tier 2 falls back to synchronous ShellExecuteExW(SEE_MASK_NOASYNC) for Store/AppX/custom handlers.
-// Tier 3/4 fall back to installed Chromium/Firefox/Ego binaries and explorer.exe.
+// Handles all 4 Windows integrity-level combinations:
+//  1. StarHelm < running browser/desktop (UIPI blocks WM_COPYDATA): returns a clear actionable error instead of fake success.
+//  2. StarHelm > desktop (e.g. elevated StarHelm on normal desktop): prefers explorer.exe handoff to medium-integrity shell first.
+//  3. Same integrity (normal or both elevated): resolves UserChoice default browser exe directly -> ShellExecuteExW(SEE_MASK_NOASYNC) -> fallback browsers -> explorer.exe.
 func OpenExternalURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return errors.New("仅允许打开 http/https 来源链接")
 	}
 	target := u.String()
-	// Permit the launched or existing browser process to come to the foreground on top of StarHelm.
 	const asfwAny = ^uintptr(0)
 	_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
 
+	defExe := resolveDefaultBrowserWindows(u.Scheme)
+	selfIL, hasSelf := getCurrentProcessIntegrityLevel()
+	desktopIL, hasDesktop := getDesktopTrayIntegrityLevel(selfIL)
+
+	if hasSelf && selfIL < ilHigh {
+		if defExe != "" && isRunningExeHigherIntegrity(defExe, selfIL) {
+			return fmt.Errorf("检测到默认浏览器（%s）以管理员权限运行，而星舵当前为普通权限，Windows 权限隔离拦截了自动打开网页。请点击顶部「权限不一致 · 一键重启修复」，或复制链接手动打开", filepath.Base(defExe))
+		}
+		if hasDesktop && desktopIL >= ilHigh {
+			return errors.New("检测到当前桌面为管理员权限而星舵为普通权限，Windows 权限隔离拦截了系统托盘与打开浏览器。请点击顶部「权限不一致 · 一键重启修复」，或复制链接手动打开")
+		}
+	}
+
 	var errs []string
-	if defExe := resolveDefaultBrowserWindows(u.Scheme); defExe != "" {
+	// Reverse case: StarHelm is elevated (HIGH) while desktop shell is normal (MEDIUM) -> hand off via explorer.exe first
+	// so the URL opens smoothly inside the user's normal-integrity browser without profile lock clashes.
+	if hasSelf && hasDesktop && selfIL >= ilHigh && desktopIL < ilHigh {
+		cmd := exec.Command("explorer.exe", target)
+		if err := cmd.Start(); err == nil {
+			go func() { _ = cmd.Wait() }()
+			return nil
+		} else {
+			errs = append(errs, "explorer(de-elev): "+err.Error())
+		}
+	}
+
+	if defExe != "" {
 		if err := startBrowserProcess(defExe, target); err == nil {
 			return nil
 		} else {
@@ -340,6 +397,230 @@ func OpenExternalURL(rawURL string) error {
 		errs = append(errs, "explorer: "+err.Error())
 	}
 	return fmt.Errorf("无法自动拉起系统浏览器（%s），请复制授权链接手动在浏览器打开", strings.Join(errs, "; "))
+}
+
+// CheckDesktopPrivilegeNotice checks whether StarHelm is running at a strictly lower Windows integrity level
+// than explorer.exe (Shell_TrayWnd) or the running default browser, which causes Windows UIPI to block
+// both the system tray icon and browser link handoff.
+func CheckDesktopPrivilegeNotice() *domain.DesktopPrivilegeNotice {
+	selfIL, ok := getCurrentProcessIntegrityLevel()
+	if !ok || selfIL >= ilHigh {
+		return nil
+	}
+	if desktopIL, hasDesk := getDesktopTrayIntegrityLevel(selfIL); hasDesk && desktopIL >= ilHigh {
+		return &domain.DesktopPrivilegeNotice{
+			Code:         "uipi_lower_than_desktop",
+			Title:        "权限不一致",
+			Detail:       "当前桌面与浏览器以管理员权限运行，而星舵为普通权限（常见于从浏览器下载栏直接安装启动），导致 Windows 安全隔离拦截了系统托盘图标和自动打开浏览器。点击「一键重启修复」即可永久对齐。",
+			SelfLevel:    formatIntegrityLevel(selfIL),
+			DesktopLevel: formatIntegrityLevel(desktopIL),
+			CanRelaunch:  true,
+		}
+	}
+	if defExe := resolveDefaultBrowserWindows("https"); defExe != "" && isRunningExeHigherIntegrity(defExe, selfIL) {
+		name := filepath.Base(defExe)
+		return &domain.DesktopPrivilegeNotice{
+			Code:         "uipi_lower_than_browser",
+			Title:        "权限不一致",
+			Detail:       fmt.Sprintf("检测到默认浏览器（%s）以管理员权限运行，而星舵为普通权限，Windows 安全隔离会拦截自动打开网页与扫码授权。点击「一键重启修复」对齐权限即可恢复。", name),
+			SelfLevel:    formatIntegrityLevel(selfIL),
+			DesktopLevel: "medium",
+			BrowserName:  name,
+			CanRelaunch:  true,
+		}
+	}
+	return nil
+}
+
+// RelaunchElevated launches a new instance of the current StarHelm executable via Windows' official
+// ShellExecuteW("runas") verb so the user can align StarHelm's integrity level with an elevated desktop/browser.
+func RelaunchElevated(extraArgs []string) error {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return errors.New("无法定位星舵程序路径")
+	}
+	workDir := filepath.Dir(exe)
+	var quoted []string
+	for _, a := range extraArgs {
+		if strings.TrimSpace(a) == "" {
+			continue
+		}
+		quoted = append(quoted, syscall.EscapeArg(a))
+	}
+	params := strings.Join(quoted, " ")
+
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		hrInit, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|0x4)
+		if int32(hrInit) >= 0 {
+			defer procCoUninitialize.Call()
+		}
+		verbPtr, err := syscall.UTF16PtrFromString("runas")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		filePtr, err := syscall.UTF16PtrFromString(exe)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		var paramPtr *uint16
+		if params != "" {
+			paramPtr, err = syscall.UTF16PtrFromString(params)
+			if err != nil {
+				errCh <- err
+				return
+			}
+		}
+		dirPtr, _ := syscall.UTF16PtrFromString(workDir)
+		const swShowNormal = 1
+		r, _, callErr := procShellExecuteW.Call(
+			0,
+			uintptr(unsafe.Pointer(verbPtr)),
+			uintptr(unsafe.Pointer(filePtr)),
+			uintptr(unsafe.Pointer(paramPtr)),
+			uintptr(unsafe.Pointer(dirPtr)),
+			swShowNormal,
+		)
+		if r <= 32 {
+			if r == 5 || errors.Is(callErr, syscall.Errno(1223)) {
+				errCh <- errors.New("已取消权限对齐重启")
+				return
+			}
+			errCh <- fmt.Errorf("重启星舵失败（code=%d）: %v", r, callErr)
+			return
+		}
+		errCh <- nil
+	}()
+	return <-errCh
+}
+
+func formatIntegrityLevel(il uint32) string {
+	switch {
+	case il >= ilHigh:
+		return "high"
+	case il >= ilMedium:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+func getCurrentProcessIntegrityLevel() (uint32, bool) {
+	hp, _, _ := procGetCurrentProcess.Call()
+	il, ok, _ := getIntegrityFromProcessHandle(hp)
+	return il, ok
+}
+
+func getDesktopTrayIntegrityLevel(selfIL uint32) (uint32, bool) {
+	clsPtr, err := syscall.UTF16PtrFromString("Shell_TrayWnd")
+	if err != nil {
+		return 0, false
+	}
+	hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(clsPtr)), 0)
+	if hwnd == 0 {
+		return 0, false
+	}
+	var pid uint32
+	_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return 0, false
+	}
+	il, ok, denied := getProcessIntegrityLevelByPID(pid)
+	if ok {
+		return il, true
+	}
+	if denied && selfIL < ilHigh {
+		// Opening explorer.exe with PROCESS_QUERY_LIMITED_INFORMATION failed with ACCESS_DENIED from a non-high process -> explorer.exe is higher integrity.
+		return ilHigh, true
+	}
+	return 0, false
+}
+
+func isRunningExeHigherIntegrity(exePath string, selfIL uint32) bool {
+	want := strings.ToLower(strings.TrimSpace(filepath.Base(exePath)))
+	if want == "" {
+		return false
+	}
+	const th32csSnapProcess = 0x00000002
+	snap, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
+	if snap == 0 || snap == ^uintptr(0) {
+		return false
+	}
+	defer procCloseHandleIL.Call(snap)
+
+	var entry processEntry32W
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	r, _, _ := procProcess32FirstW.Call(snap, uintptr(unsafe.Pointer(&entry)))
+	for r != 0 {
+		name := strings.ToLower(syscall.UTF16ToString(entry.ExeFile[:]))
+		if name == want && entry.ProcessID != 0 {
+			il, ok, denied := getProcessIntegrityLevelByPID(entry.ProcessID)
+			if (ok && il > selfIL) || (denied && selfIL < ilHigh) {
+				return true
+			}
+		}
+		entry.Size = uint32(unsafe.Sizeof(entry))
+		r, _, _ = procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&entry)))
+	}
+	return false
+}
+
+func getProcessIntegrityLevelByPID(pid uint32) (uint32, bool, bool) {
+	const processQueryLimitedInformation = 0x1000
+	hp, _, err := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
+	if hp == 0 {
+		return 0, false, errors.Is(err, syscall.ERROR_ACCESS_DENIED)
+	}
+	defer procCloseHandleIL.Call(hp)
+	return getIntegrityFromProcessHandle(hp)
+}
+
+func getIntegrityFromProcessHandle(hp uintptr) (uint32, bool, bool) {
+	const (
+		tokenQuery          = 0x0008
+		tokenIntegrityLevel = 25
+	)
+	var ht uintptr
+	ok, _, err := procOpenProcessToken.Call(hp, tokenQuery, uintptr(unsafe.Pointer(&ht)))
+	if ok == 0 || ht == 0 {
+		return 0, false, errors.Is(err, syscall.ERROR_ACCESS_DENIED)
+	}
+	defer procCloseHandleIL.Call(ht)
+
+	var need uint32
+	_, _, _ = procGetTokenInformation.Call(ht, tokenIntegrityLevel, 0, 0, uintptr(unsafe.Pointer(&need)))
+	if need == 0 || need > 4096 {
+		return 0, false, false
+	}
+	buf := make([]byte, need)
+	ok2, _, err2 := procGetTokenInformation.Call(ht, tokenIntegrityLevel, uintptr(unsafe.Pointer(&buf[0])), uintptr(need), uintptr(unsafe.Pointer(&need)))
+	if ok2 == 0 {
+		return 0, false, errors.Is(err2, syscall.ERROR_ACCESS_DENIED)
+	}
+	// TOKEN_MANDATORY_LABEL starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
+	sid := *(*uintptr)(unsafe.Pointer(&buf[0]))
+	if sid == 0 {
+		return 0, false, false
+	}
+	cntPtr, _, _ := procGetSidSubAuthorityCount.Call(sid)
+	if cntPtr == 0 {
+		return 0, false, false
+	}
+	cnt := *(*byte)(unsafe.Pointer(cntPtr))
+	if cnt == 0 {
+		return 0, false, false
+	}
+	subPtr, _, _ := procGetSidSubAuthority.Call(sid, uintptr(cnt-1))
+	if subPtr == 0 {
+		return 0, false, false
+	}
+	rid := *(*uint32)(unsafe.Pointer(subPtr))
+	return rid, true, false
 }
 
 func startBrowserProcess(exePath, targetURL string) error {

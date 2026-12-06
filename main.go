@@ -52,6 +52,7 @@ func run(args []string) error {
 	var isAutostart bool
 	var noAutostartSync bool
 	var isMCPMode bool
+	var waitRelaunch bool
 	var extraAutostartArgs []string
 
 	for i := 0; i < len(args); i++ {
@@ -62,6 +63,8 @@ func run(args []string) error {
 			isAutostart = true
 		case "--no-autostart-sync":
 			noAutostartSync = true
+		case "--wait-relaunch":
+			waitRelaunch = true
 		case "--data-dir":
 			if i+1 < len(args) {
 				dataOverride = args[i+1]
@@ -83,9 +86,24 @@ func run(args []string) error {
 	}
 
 	ctrl := desktop.NewController()
-	single, alreadyRunning, err := desktop.AcquireSingleInstance(root, func() {
-		ctrl.ShowAndFocus()
-	})
+	var single *desktop.SingleInstance
+	var alreadyRunning bool
+	if waitRelaunch {
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			single, alreadyRunning, err = desktop.AcquireSingleInstance(root, func() {
+				ctrl.ShowAndFocus()
+			})
+			if err != nil || !alreadyRunning || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	} else {
+		single, alreadyRunning, err = desktop.AcquireSingleInstance(root, func() {
+			ctrl.ShowAndFocus()
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -127,6 +145,7 @@ func run(args []string) error {
 	sched := scheduler.New(st, pr, sy, reg, ctrl, func(ev string, payload any) {
 		ctrl.PushEvent(ev, payload)
 	})
+	sched.SetPrivilegeNoticeProvider(desktop.CheckDesktopPrivilegeNotice)
 	// Recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
 	// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.
 	sched.RecoverOnStartup(ctx)
@@ -167,6 +186,12 @@ func run(args []string) error {
 	}
 
 	startSilent := isAutostart && cfg.AutostartSilent
+	closeToTray := cfg.CloseToTray
+	if notice := desktop.CheckDesktopPrivilegeNotice(); notice != nil && notice.Code == "uipi_lower_than_desktop" {
+		// Tray icon registration is blocked by Windows UIPI when StarHelm is lower integrity than explorer.exe;
+		// disable CloseToTray so closing the window never leaves the app hidden with no tray icon.
+		closeToTray = false
+	}
 	doneRun := make(chan struct{})
 	go func() {
 		select {
@@ -177,7 +202,7 @@ func run(args []string) error {
 	}()
 	runErr := ctrl.Run(uiFS, desktop.Options{
 		StartSilent:    startSilent,
-		CloseToTray:    cfg.CloseToTray,
+		CloseToTray:    closeToTray,
 		MinimizeToTray: cfg.MinimizeToTray,
 		GlassEnabled:       cfg.GlassEnabled,
 		BlurStrength:       cfg.BlurStrength,
