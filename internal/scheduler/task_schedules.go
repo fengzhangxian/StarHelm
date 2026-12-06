@@ -1,0 +1,400 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"starhelm/internal/domain"
+)
+
+// ParseFlexibleScheduleTime parses RFC3339 or local "YYYY-MM-DD HH:MM[:SS]" strings into a UTC time.
+func ParseFlexibleScheduleTime(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, errors.New("时间不能为空")
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	loc := time.Local
+	layouts := []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006/01/02 15:04:05",
+		"2006/01/02 15:04",
+	}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("无法解析时间格式：%s", s)
+}
+
+// ShelveTaskUntil moves a non-terminal task into StatusShelved with an optional auto-wake timestamp (Snooze).
+// If the task is already shelved, it updates or clears ShelvedUntil in place.
+func (s *Scheduler) ShelveTaskUntil(ctx context.Context, taskID string, wakeAt *time.Time) (*domain.Task, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	now := time.Now().UTC()
+	var wakeUTC *time.Time
+	if wakeAt != nil && !wakeAt.IsZero() {
+		w := wakeAt.UTC()
+		if w.Before(now.Add(-30 * time.Second)) {
+			return nil, errors.New("定时唤醒时间必须晚于当前时间")
+		}
+		wakeUTC = &w
+	}
+	var (
+		preSnap        domain.Task
+		prevStatus     domain.TaskStatus
+		alreadyShelved bool
+		changed        bool
+	)
+	s.mu.Lock()
+	liveScr := s.liveScreens[taskID]
+	s.mu.Unlock()
+
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status == domain.StatusShelved {
+			alreadyShelved = true
+			sameWake := (cur.ShelvedUntil == nil && wakeUTC == nil) ||
+				(cur.ShelvedUntil != nil && wakeUTC != nil && cur.ShelvedUntil.Equal(*wakeUTC))
+			if sameWake {
+				return false, nil
+			}
+			cur.ShelvedUntil = wakeUTC
+			cur.ScheduledDispatchAt = nil
+			cur.ScheduledDispatch = nil
+			changed = true
+			return true, nil
+		}
+		if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusArchived {
+			return false, errors.New("已完成、已中止或已归档的任务不支持搁置")
+		}
+		preSnap = *cur
+		prevStatus = cur.Status
+		cur.ShelvedFrom = prevStatus
+		cur.ShelvedAt = &now
+		cur.ShelvedUntil = wakeUTC
+		cur.ScheduledDispatchAt = nil
+		cur.ScheduledDispatch = nil
+		cur.Status = domain.StatusShelved
+		cur.Phase = "已搁置"
+		cur.Pinned = false
+		cur.Stalled = false
+		cur.NeedsMeSince = nil
+		cur.ActiveCheckpoint = nil
+		cur.QueueOrder = 0
+		cur.ActiveRunID = ""
+		freezeElapsed(cur, now)
+		if cur.StationID == domain.StationOrca || cur.StationID == domain.StationT3Code {
+			cur.SessionID = ""
+			cur.OrcaPaneKey = ""
+		}
+		changed = true
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	if wakeUTC != nil {
+		s.hasPendingTaskSchedules.Store(true)
+	}
+	if alreadyShelved {
+		if changed {
+			s.emit("state:changed", nil)
+		}
+		return updated, nil
+	}
+	if liveScr != "" {
+		_ = s.store.SaveTaskScreen(ctx, taskID, liveScr)
+	}
+	if prevStatus == domain.StatusNeedsMe || prevStatus == domain.StatusPaused || prevStatus == domain.StatusRunning {
+		_ = s.store.ResolveAllCheckpoints(ctx, taskID, "任务已搁置（可随时恢复继续）")
+	}
+	s.closeDesktopSessionForTask(ctx, preSnap)
+	if prevStatus.OccupiesSlot() {
+		s.PromoteQueue(ctx)
+	}
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	return updated, nil
+}
+
+// ShelveTasksUntil shelves one or more tasks in a single batch with an optional shared auto-wake timestamp.
+func (s *Scheduler) ShelveTasksUntil(ctx context.Context, taskIDs []string, wakeAt *time.Time) (int, error) {
+	count := 0
+	var lastErr error
+	seen := map[string]bool{}
+	for _, rawID := range taskIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if _, err := s.ShelveTaskUntil(ctx, id, wakeAt); err != nil {
+			lastErr = err
+			continue
+		}
+		count++
+	}
+	if count == 0 && lastErr != nil {
+		return 0, lastErr
+	}
+	return count, nil
+}
+
+// ScheduleDispatch schedules a single dispatchable task to launch automatically at runAt.
+func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt time.Time, req domain.DispatchRequest) (*domain.Task, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	now := time.Now().UTC()
+	runUTC := runAt.UTC()
+	if runUTC.IsZero() || runUTC.Before(now.Add(-30*time.Second)) {
+		return nil, errors.New("预约开工时间必须晚于当前时间")
+	}
+	// Resolve target station cleanly; allow specifying station or falling back to ready station.
+	stID := req.StationID
+	if stID == "" {
+		s.mu.Lock()
+		for _, st := range s.stations {
+			if st.Ready {
+				stID = st.ID
+				break
+			}
+		}
+		if stID == "" && len(s.stations) > 0 {
+			stID = s.stations[0].ID
+		}
+		s.mu.Unlock()
+	}
+	station, ok := s.stationProbe(stID)
+	if !ok {
+		return nil, fmt.Errorf("未知工位：%s", stID)
+	}
+
+	cleanReq := req
+	cleanReq.TaskIDs = []string{taskID}
+	cleanReq.StationID = station.ID
+	cleanReq.Strategy = "single"
+
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusQueued {
+			return false, fmt.Errorf("任务「%s」当前正在执行或排队中，无需预约开工", cur.Title)
+		}
+		if cur.Status == domain.StatusArchived || cur.ParentBatchID != "" {
+			return false, fmt.Errorf("任务「%s」已归档或已合并，无法预约开工", cur.Title)
+		}
+		if cur.Status == domain.StatusDone || cur.Status == domain.StatusReview {
+			return false, fmt.Errorf("任务「%s」已完成或待验收，无法预约开工", cur.Title)
+		}
+		if cur.Status == domain.StatusShelved {
+			return false, fmt.Errorf("任务「%s」当前已搁置，请先恢复后再预约开工", cur.Title)
+		}
+		cur.ScheduledDispatchAt = &runUTC
+		reqCopy := cleanReq
+		cur.ScheduledDispatch = &reqCopy
+		if cur.Status == domain.StatusInbox {
+			cur.Phase = "已预约开工"
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	s.hasPendingTaskSchedules.Store(true)
+	s.emit("state:changed", nil)
+	return updated, nil
+}
+
+// CancelScheduledDispatch removes a pending scheduled dispatch on a task.
+func (s *Scheduler) CancelScheduledDispatch(ctx context.Context, taskID string) (*domain.Task, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	changed := false
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.ScheduledDispatchAt == nil && cur.ScheduledDispatch == nil {
+			return false, nil
+		}
+		cur.ScheduledDispatchAt = nil
+		cur.ScheduledDispatch = nil
+		if cur.Status == domain.StatusInbox && cur.Phase == "已预约开工" {
+			cur.Phase = "待派发"
+		}
+		changed = true
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	if changed {
+		s.emit("state:changed", nil)
+	}
+	return updated, nil
+}
+
+// tickTaskSchedules checks for due snoozed tasks and due scheduled dispatches.
+// Uses an atomic fast-path flag so idle ticks do zero SQLite I/O.
+func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
+	if s.quitting.Load() || !s.hasPendingTaskSchedules.Load() {
+		return
+	}
+	if !s.taskSchedTickInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.taskSchedTickInFlight.Store(false)
+
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return
+	}
+	nowUTC := now.UTC()
+	remainingPending := false
+
+	for _, t := range tasks {
+		// 1. Snooze auto-wake for shelved tasks
+		if t.ShelvedUntil != nil {
+			if t.Status != domain.StatusShelved {
+				// Defensive cleanup of stale wake timestamp
+				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+					if cur.ShelvedUntil == nil {
+						return false, nil
+					}
+					cur.ShelvedUntil = nil
+					return true, nil
+				})
+				continue
+			}
+			if !nowUTC.Before(t.ShelvedUntil.UTC()) {
+				woken, uErr := s.UnshelveTask(ctx, t.ID, "")
+				if uErr == nil && woken != nil {
+					s.notifyWithSound(ctx, "定时唤醒", fmt.Sprintf("搁置任务「%s」已自动恢复", woken.Title), "incoming")
+					s.emit("task:woken", map[string]any{
+						"taskId": woken.ID,
+						"title":  woken.Title,
+						"status": woken.Status,
+					})
+				}
+			} else {
+				remainingPending = true
+			}
+		}
+
+		// 2. Single-task scheduled dispatch
+		if t.ScheduledDispatchAt != nil {
+			eligible := t.Status == domain.StatusInbox || t.Status == domain.StatusFailed ||
+				t.Status == domain.StatusCancelled || t.Status == domain.StatusPaused
+			if !eligible || t.ParentBatchID != "" {
+				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+					if cur.ScheduledDispatchAt == nil && cur.ScheduledDispatch == nil {
+						return false, nil
+					}
+					cur.ScheduledDispatchAt = nil
+					cur.ScheduledDispatch = nil
+					return true, nil
+				})
+				continue
+			}
+			if !nowUTC.Before(t.ScheduledDispatchAt.UTC()) {
+				// Avoid firing prematurely during cold boot before initial station probe completes.
+				s.mu.Lock()
+				stationsReady := len(s.stations) > 0
+				s.mu.Unlock()
+				if !stationsReady {
+					remainingPending = true
+					continue
+				}
+				// Atomically claim & clear schedule before firing so transient errors never loop infinitely.
+				var claimedReq *domain.DispatchRequest
+				claimed := false
+				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+					if cur.ScheduledDispatchAt == nil || nowUTC.Before(cur.ScheduledDispatchAt.UTC()) {
+						return false, nil
+					}
+					if cur.ScheduledDispatch != nil {
+						cp := *cur.ScheduledDispatch
+						claimedReq = &cp
+					}
+					cur.ScheduledDispatchAt = nil
+					cur.ScheduledDispatch = nil
+					if cur.Status == domain.StatusInbox && cur.Phase == "已预约开工" {
+						cur.Phase = "待派发"
+					}
+					claimed = true
+					return true, nil
+				})
+				if !claimed {
+					continue
+				}
+				if claimedReq == nil {
+					claimedReq = &domain.DispatchRequest{
+						TaskIDs:    []string{t.ID},
+						StationID:  t.StationID,
+						Strategy:   "single",
+						RepoPath:   t.RepoPath,
+						IsCodeTask: t.IsCodeTask,
+					}
+				}
+				claimedReq.TaskIDs = []string{t.ID}
+				claimedReq.Strategy = "single"
+
+				dispatched, dErr := s.Dispatch(ctx, *claimedReq)
+				if dErr != nil {
+					errMsg := "预约开工失败：" + dErr.Error()
+					_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+						cur.LastError = errMsg
+						return true, nil
+					})
+					s.notifyWithSound(ctx, "预约开工失败", fmt.Sprintf("任务「%s」未能启动：%s", t.Title, dErr.Error()), "attention")
+					s.emit("task:scheduled_failed", map[string]any{
+						"taskId": t.ID,
+						"title":  t.Title,
+						"error":  dErr.Error(),
+					})
+					s.emit("state:changed", nil)
+				} else if dispatched != nil {
+					stName := dispatched.StationName
+					if stName == "" {
+						stName = string(dispatched.StationID)
+					}
+					s.notifyWithSound(ctx, "预约开工已启动", fmt.Sprintf("任务「%s」已自动派发至 %s", dispatched.Title, stName), "incoming")
+					s.emit("task:scheduled_fired", map[string]any{
+						"taskId":      dispatched.ID,
+						"title":       dispatched.Title,
+						"stationName": stName,
+					})
+				}
+			} else {
+				remainingPending = true
+			}
+		}
+	}
+
+	if !remainingPending {
+		s.hasPendingTaskSchedules.Store(false)
+	}
+}

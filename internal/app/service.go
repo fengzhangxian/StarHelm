@@ -784,6 +784,41 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"task": task, "snapshot": snap}, nil
 
+	case "scheduleDispatch":
+		var p struct {
+			TaskID   string                 `json:"taskId"`
+			RunAt    string                 `json:"runAt"`
+			Dispatch domain.DispatchRequest `json:"dispatch"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		runAt, err := scheduler.ParseFlexibleScheduleTime(p.RunAt)
+		if err != nil {
+			return nil, err
+		}
+		task, err := s.sched.ScheduleDispatch(ctx, p.TaskID, runAt, p.Dispatch)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
+	case "cancelScheduledDispatch":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.CancelScheduledDispatch(ctx, p.TaskID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
 	case "updateTaskRunConfig":
 		var req domain.UpdateTaskRunConfigRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
@@ -1876,11 +1911,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "shelveTask":
 		var p struct {
 			TaskID string `json:"taskId"`
+			WakeAt string `json:"wakeAt"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if _, err := s.sched.ShelveTask(ctx, p.TaskID); err != nil {
+		var wakePtr *time.Time
+		if strings.TrimSpace(p.WakeAt) != "" {
+			wt, err := scheduler.ParseFlexibleScheduleTime(p.WakeAt)
+			if err != nil {
+				return nil, err
+			}
+			wakePtr = &wt
+		}
+		if _, err := s.sched.ShelveTaskUntil(ctx, p.TaskID, wakePtr); err != nil {
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)
@@ -1888,11 +1932,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "shelveTasks":
 		var p struct {
 			TaskIDs []string `json:"taskIds"`
+			WakeAt  string   `json:"wakeAt"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		count, err := s.sched.ShelveTasks(ctx, p.TaskIDs)
+		var wakePtr *time.Time
+		if strings.TrimSpace(p.WakeAt) != "" {
+			wt, err := scheduler.ParseFlexibleScheduleTime(p.WakeAt)
+			if err != nil {
+				return nil, err
+			}
+			wakePtr = &wt
+		}
+		count, err := s.sched.ShelveTasksUntil(ctx, p.TaskIDs, wakePtr)
 		if err != nil {
 			return nil, err
 		}

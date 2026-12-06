@@ -314,10 +314,13 @@ type Task struct {
 	SourceMedia     []SourceMedia   `json:"sourceMedia,omitempty"`
 	LatestProgress  string          `json:"latestProgress,omitempty"`
 
-	Status           TaskStatus      `json:"st"`
-	ShelvedFrom      TaskStatus      `json:"shelvedFrom,omitempty"`
-	ShelvedAt        *time.Time      `json:"shelvedAt,omitempty"`
-	Pinned           bool            `json:"pinned,omitempty"`
+	Status              TaskStatus       `json:"st"`
+	ShelvedFrom         TaskStatus       `json:"shelvedFrom,omitempty"`
+	ShelvedAt           *time.Time       `json:"shelvedAt,omitempty"`
+	ShelvedUntil        *time.Time       `json:"shelvedUntil,omitempty"`
+	ScheduledDispatchAt *time.Time       `json:"scheduledDispatchAt,omitempty"`
+	ScheduledDispatch   *DispatchRequest `json:"scheduledDispatch,omitempty"`
+	Pinned              bool             `json:"pinned,omitempty"`
 	ManuallyArchived bool            `json:"manuallyArchived,omitempty"`
 	QueueOrder       int             `json:"queueOrder"`
 	StationID       StationID       `json:"bay,omitempty"`

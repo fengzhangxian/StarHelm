@@ -49,9 +49,11 @@ type Scheduler struct {
 	yxCommentSyncInFlight atomic.Bool
 	dwsProbeInFlight      atomic.Bool
 	dwsInstalling         atomic.Bool
-	initialSyncDone       atomic.Bool
-	activeCount           atomic.Int32
-	retentionDue          atomic.Int32
+	initialSyncDone         atomic.Bool
+	hasPendingTaskSchedules atomic.Bool
+	taskSchedTickInFlight   atomic.Bool
+	activeCount             atomic.Int32
+	retentionDue            atomic.Int32
 	privilegeNoticeFn     func() *domain.DesktopPrivilegeNotice
 
 	mu                  sync.Mutex
@@ -173,6 +175,7 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		StallThreshold:       10 * time.Minute,
 		NeedsMeTimeout:       30 * time.Minute,
 	}
+	s.hasPendingTaskSchedules.Store(true)
 	s.dtWorker = newDingTalkWorker(s)
 	return s
 }
@@ -2344,6 +2347,11 @@ func (s *Scheduler) finalizeBatchSubtasks(
 			} else if hostResName != "" {
 				cur.Phase = "已流转：" + hostResName
 			}
+		}
+		if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled {
+			cur.ShelvedUntil = nil
+			cur.ScheduledDispatchAt = nil
+			cur.ScheduledDispatch = nil
 		}
 		if !wroteAny {
 			cur.WritebackStatus = domain.WritebackNone
@@ -4557,6 +4565,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 				s.watchdogTick(ctx, now)
 			}
 			s.tickAutomations(ctx, now)
+			s.tickTaskSchedules(ctx, now)
 			// Reload cadence periodically (every 15s) and keep queued tasks promoted if any slot freed up
 			if now.Sub(lastCadenceCheck) >= 15*time.Second {
 				lastCadenceCheck = now
@@ -5344,6 +5353,9 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 					cur.QueueOrder = maxOrd + i
 				}
 				markReleaseBlockedLocked(cur, "任务已重新派发执行")
+				cur.ShelvedUntil = nil
+				cur.ScheduledDispatchAt = nil
+				cur.ScheduledDispatch = nil
 				cur.LastError = ""
 				cur.Stalled = false
 				return true, nil
@@ -5429,6 +5441,9 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		descParts = append(descParts, sb.String())
 		t.ParentBatchID = batchID
 		t.Status = domain.StatusArchived
+		t.ShelvedUntil = nil
+		t.ScheduledDispatchAt = nil
+		t.ScheduledDispatch = nil
 		archivedSubs = append(archivedSubs, t)
 	}
 	batchExtraNotes := strings.TrimSpace(req.ExtraNotes)
@@ -7888,6 +7903,9 @@ func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
 		cur.Phase = "已取消"
 		cur.NeedsMeSince = nil
 		cur.Stalled = false
+		cur.ShelvedUntil = nil
+		cur.ScheduledDispatchAt = nil
+		cur.ScheduledDispatch = nil
 		return true, nil
 	})
 	if h != nil {
@@ -8286,6 +8304,9 @@ func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
 		cur.Status = domain.StatusArchived
 		cur.ManuallyArchived = true
 		cur.Pinned = false
+		cur.ShelvedUntil = nil
+		cur.ScheduledDispatchAt = nil
+		cur.ScheduledDispatch = nil
 		if len(cur.Subtasks) > 0 && prevStatus != domain.StatusDone && prevStatus != domain.StatusCancelled {
 			if hasHostSubtask(cur.Subtasks, cur.ID) {
 				// Host-promoted task is the user's real task: demote cleanly instead of marking "已归档并拆解"
@@ -8374,95 +8395,12 @@ func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
 // to free tabs & concurrency slots, and preserves resume command, terminal history, and summary
 // so the user can restore or follow up seamlessly at any time.
 func (s *Scheduler) ShelveTask(ctx context.Context, taskID string) (*domain.Task, error) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return nil, errors.New("任务 ID 不能为空")
-	}
-	now := time.Now().UTC()
-	var (
-		preSnap        domain.Task
-		prevStatus     domain.TaskStatus
-		alreadyShelved bool
-	)
-	// Snapshot freshest in-memory terminal screen before stopping watchers/closing Orca tab.
-	s.mu.Lock()
-	liveScr := s.liveScreens[taskID]
-	s.mu.Unlock()
-
-	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
-		if cur.Status == domain.StatusShelved {
-			alreadyShelved = true
-			return false, nil
-		}
-		if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusArchived {
-			return false, errors.New("已完成、已中止或已归档的任务不支持搁置")
-		}
-		preSnap = *cur
-		prevStatus = cur.Status
-		cur.ShelvedFrom = prevStatus
-		cur.ShelvedAt = &now
-		cur.Status = domain.StatusShelved
-		cur.Phase = "已搁置"
-		cur.Pinned = false
-		cur.Stalled = false
-		cur.NeedsMeSince = nil
-		cur.ActiveCheckpoint = nil
-		cur.QueueOrder = 0
-		cur.ActiveRunID = ""
-		freezeElapsed(cur, now)
-		// Clear ephemeral closed-tab handle while preserving OrcaResumeCmd / OrcaSessionID / OrcaWorktreeID
-		// so resuming later seamlessly reopens the exact same conversation in Orca!
-		if cur.StationID == domain.StationOrca || cur.StationID == domain.StationT3Code {
-			cur.SessionID = ""
-			cur.OrcaPaneKey = ""
-		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if updated == nil {
-		return nil, errors.New("任务不存在")
-	}
-	if alreadyShelved {
-		return updated, nil
-	}
-	if liveScr != "" {
-		_ = s.store.SaveTaskScreen(ctx, taskID, liveScr)
-	}
-	if prevStatus == domain.StatusNeedsMe || prevStatus == domain.StatusPaused || prevStatus == domain.StatusRunning {
-		_ = s.store.ResolveAllCheckpoints(ctx, taskID, "任务已搁置（可随时恢复继续）")
-	}
-	s.closeDesktopSessionForTask(ctx, preSnap)
-	if prevStatus.OccupiesSlot() {
-		s.PromoteQueue(ctx)
-	}
-	s.refreshTrayBadge(ctx)
-	s.emit("state:changed", nil)
-	return updated, nil
+	return s.ShelveTaskUntil(ctx, taskID, nil)
 }
 
 // ShelveTasks moves one or more tasks into StatusShelved in a single batch.
 func (s *Scheduler) ShelveTasks(ctx context.Context, taskIDs []string) (int, error) {
-	count := 0
-	var lastErr error
-	seen := map[string]bool{}
-	for _, rawID := range taskIDs {
-		id := strings.TrimSpace(rawID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		if _, err := s.ShelveTask(ctx, id); err != nil {
-			lastErr = err
-			continue
-		}
-		count++
-	}
-	if count == 0 && lastErr != nil {
-		return 0, lastErr
-	}
-	return count, nil
+	return s.ShelveTasksUntil(ctx, taskIDs, nil)
 }
 
 // UnshelveTask restores a shelved task back to review (default if it previously ran or has output)
@@ -8503,6 +8441,7 @@ func (s *Scheduler) UnshelveTask(ctx context.Context, taskID, targetStatus strin
 		cur.Phase = nextPhase
 		cur.ShelvedFrom = ""
 		cur.ShelvedAt = nil
+		cur.ShelvedUntil = nil
 		return true, nil
 	})
 	if err != nil {

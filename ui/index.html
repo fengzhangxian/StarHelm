@@ -236,10 +236,16 @@
           </div>
           <div class="sb-fp-foot">
             <label class="sb-fp-chk"><input type="checkbox" id="sbShowArchived" /><span>包含已归档</span></label>
-            <div style="display:flex;align-items:center;gap:6px">
+            <div style="display:flex;align-items:center;gap:5px">
               <span id="sbFilterSummary">已显示全部任务</span>
+              <button id="btnSbPinFilter" class="sb-mini-act" type="button" title="将当前筛选条件钉到快捷栏" style="display:none">钉为标签</button>
               <button id="btnSbResetFilters" class="sb-mini-act" type="button">重置筛选</button>
             </div>
+          </div>
+          <div class="sb-pin-row" id="sbPinFilterRow" style="display:none">
+            <input type="text" id="sbPinFilterName" class="sb-pin-input" maxlength="20" placeholder="输入快捷标签名…" autocomplete="off" />
+            <button type="button" id="btnSbPinFilterSave" class="sb-mini-act is-accent">保存</button>
+            <button type="button" id="btnSbPinFilterCancel" class="sb-mini-act">取消</button>
           </div>
         </div>
       </div>
@@ -434,7 +440,12 @@
         <span style="font-size:11px;color:var(--text-3)">Ctrl + Enter 快捷启动 · Esc 取消</span>
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelDispatch">暂不启动</button>
-          <button class="btn primary" id="confirmDispatch">确认并启动 →</button>
+          <div class="btn-split" id="dispatchSubmitGroup">
+            <button class="btn primary" id="confirmDispatch">确认并启动 →</button>
+            <button type="button" class="btn primary btn-split-caret" id="btnDispatchScheduleMenu" title="预约开工时间" aria-label="预约开工时间">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg>
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -1241,6 +1252,8 @@
   <!-- Unified Theme-Aware DateTime Picker Popover (Modals + Detail Bar + Sidebar Quick Due) -->
   <div class="dtp-pop" id="dtPickerPop" role="dialog" aria-label="日期时间选择器" aria-hidden="true"></div>
   <div class="path-act-pop" id="pathActPop" role="toolbar" aria-label="文件路径快捷操作" aria-hidden="true"></div>
+  <div class="path-act-pop sel-act-pop" id="selActPop" role="toolbar" aria-label="划词快捷操作" aria-hidden="true"></div>
+  <div class="sh-quick-pop" id="shQuickPop" role="menu" aria-label="快捷时间菜单" aria-hidden="true"></div>
   <!-- Left Sidebar Task Right-Click Context Menu -->
   <div class="ctx-menu" id="taskCtxMenu" role="menu" aria-hidden="true"></div>
   <!-- Global Context-Aware Native Desktop Context Menu -->

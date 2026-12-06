@@ -72,6 +72,16 @@
     reqFilter: 'all',
     quickDueOnly: false,
     quickPinnedOnly: false,
+    savedFilters: (() => {
+      try {
+        const raw = localStorage.getItem('starhelm_saved_filters_v1');
+        if (!raw) return [];
+        const arr = JSON.parse(raw);
+        return Array.isArray(arr) ? arr.filter(x => x && typeof x.id === 'string' && typeof x.name === 'string').slice(0, 6) : [];
+      } catch (_) { return []; }
+    })(),
+    activeSavedFilterId: '',
+    pinFilterNamingOpen: false,
     lastQuickPillsSig: '',
     attThumbCache: {},
     sortBy: (() => { try { const v = localStorage.getItem('starhelm_pref_sort_by'); return ['default', 'priority', 'time_created', 'time_due', 'requester', 'title'].includes(v) ? v : 'default'; } catch (_) { return 'default'; } })(),
@@ -229,6 +239,8 @@
     try { closeTermSlashMenu(); } catch {}
     try { hideMdHoverTip(); } catch {}
     try { hidePathActPop(); } catch {}
+    try { hideSelActPop(); } catch {}
+    try { closeShQuickPop(); } catch {}
     try { window.StarHelmSmart?.toggleActivityPopover?.(false); } catch {}
     try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
   }
@@ -263,6 +275,8 @@
     if (!el) return;
     if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp(false);
     try { closeShSelect(); } catch {}
+    try { closeShQuickPop(); } catch {}
+    try { hideSelActPop(); } catch {}
     if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
     try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
     el.classList.remove('open', 'is-stacked-modal');
@@ -1654,6 +1668,10 @@
     more:    '<svg class="ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
     kbd:     '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>',
     expand:  '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
+    clock:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+    pause:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/></svg>',
+    plus:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+    chevDn:  '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg>',
   };
 
   const ST_LBL = { inbox: '待派发', queued: '排队中', running: '执行中', needs_me: '待拍板', paused: '已暂停', review: '待验收', shelved: '已搁置', done: '已完成', failed: '异常中断', cancelled: '已中止', archived: '已归档' };
@@ -3271,20 +3289,194 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return (dMs > 0 && dMs < endOfToday) || String(t.due || '').includes('今日');
   }
 
+  function persistSavedFilters() {
+    try { localStorage.setItem('starhelm_saved_filters_v1', JSON.stringify(ui.savedFilters || [])); } catch (_) {}
+  }
+
+  function currentSidebarFilterObj() {
+    return {
+      srcFilter: ui.srcFilter === 'smart' ? 'all' : (ui.srcFilter || 'all'),
+      timeFilter: ui.timeFilter || 'all',
+      prioFilter: ui.prioFilter || 'all',
+      reqFilter: ui.reqFilter || 'all',
+      catFilter: ui.catFilter || 'all',
+      showArchived: Boolean(ui.showArchived),
+      quickDueOnly: Boolean(ui.quickDueOnly),
+      quickPinnedOnly: Boolean(ui.quickPinnedOnly),
+      searchQuery: String(ui.searchQuery || '').trim(),
+    };
+  }
+
+  function isFilterObjNonEmpty(f) {
+    if (!f) return false;
+    return Boolean(
+      (f.srcFilter && f.srcFilter !== 'all') ||
+      (f.timeFilter && f.timeFilter !== 'all') ||
+      (f.prioFilter && f.prioFilter !== 'all') ||
+      (f.reqFilter && f.reqFilter !== 'all') ||
+      (f.catFilter && f.catFilter !== 'all') ||
+      f.showArchived || f.quickDueOnly || f.quickPinnedOnly ||
+      String(f.searchQuery || '').trim()
+    );
+  }
+
+  function filterObjSig(f) {
+    return [
+      f.srcFilter || 'all', f.timeFilter || 'all', f.prioFilter || 'all',
+      f.reqFilter || 'all', f.catFilter || 'all', f.showArchived ? 1 : 0,
+      f.quickDueOnly ? 1 : 0, f.quickPinnedOnly ? 1 : 0, String(f.searchQuery || '').trim().toLowerCase()
+    ].join('|');
+  }
+
+  function syncActiveSavedFilterId() {
+    const cur = currentSidebarFilterObj();
+    if (!isFilterObjNonEmpty(cur)) { ui.activeSavedFilterId = ''; return; }
+    const curSig = filterObjSig(cur);
+    const hit = (ui.savedFilters || []).find(sv => filterObjSig(sv) === curSig);
+    ui.activeSavedFilterId = hit ? hit.id : '';
+  }
+
+  function buildAutoSavedFilterName(f) {
+    const parts = [];
+    const srcMap = { yunxiao: '云效', dida365: '滴答', dingtalk_dida: '钉钉', local: '本地' };
+    const timeMap = { today: '今日', '3d': '近3天', '7d': '近7天', overdue: '已逾期', has_due: '有截止' };
+    const prioMap = { '5': '高优', '3': '中优', '1': '低优', '0': '无优' };
+    if (f.srcFilter && f.srcFilter !== 'all') parts.push(srcMap[f.srcFilter] || f.srcFilter);
+    if (f.prioFilter && f.prioFilter !== 'all') parts.push(prioMap[String(f.prioFilter)] || '优先级');
+    if (f.timeFilter && f.timeFilter !== 'all') parts.push(timeMap[f.timeFilter] || f.timeFilter);
+    if (f.reqFilter && f.reqFilter !== 'all') parts.push(f.reqFilter);
+    if (f.catFilter && f.catFilter !== 'all') parts.push(f.catFilter);
+    if (f.quickDueOnly) parts.push('今日逾期');
+    if (f.quickPinnedOnly) parts.push('已置顶');
+    if (f.showArchived) parts.push('含归档');
+    if (f.searchQuery) parts.push(`「${f.searchQuery.slice(0, 6)}」`);
+    const joined = parts.slice(0, 2).join(' · ') || '常用筛选';
+    return joined.length > 18 ? joined.slice(0, 18) : joined;
+  }
+
+  function applySavedFilter(filterId) {
+    const sv = (ui.savedFilters || []).find(x => x.id === filterId);
+    if (!sv) return;
+    if (ui.activeSavedFilterId === filterId) {
+      clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
+      ui.srcFilter = 'all'; ui.timeFilter = 'all'; ui.prioFilter = 'all';
+      ui.reqFilter = 'all'; ui.catFilter = 'all'; ui.showArchived = false;
+      ui.quickDueOnly = false; ui.quickPinnedOnly = false; ui.searchQuery = '';
+      ui.activeSavedFilterId = '';
+      saveUiPref('starhelm_pref_show_archived', false);
+      if ($('#sbSearch')) $('#sbSearch').value = '';
+      renderSidebar();
+      return;
+    }
+    clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
+    ui.srcFilter = sv.srcFilter || 'all';
+    ui.timeFilter = sv.timeFilter || 'all';
+    ui.prioFilter = sv.prioFilter || 'all';
+    ui.reqFilter = sv.reqFilter || 'all';
+    ui.catFilter = sv.catFilter || 'all';
+    ui.showArchived = Boolean(sv.showArchived);
+    ui.quickDueOnly = Boolean(sv.quickDueOnly);
+    ui.quickPinnedOnly = Boolean(sv.quickPinnedOnly);
+    ui.searchQuery = String(sv.searchQuery || '');
+    ui.activeSavedFilterId = sv.id;
+    saveUiPref('starhelm_pref_show_archived', ui.showArchived);
+    if ($('#sbSearch')) $('#sbSearch').value = ui.searchQuery;
+    renderSidebar();
+  }
+
+  function removeSavedFilter(filterId) {
+    const idx = (ui.savedFilters || []).findIndex(x => x.id === filterId);
+    if (idx === -1) return;
+    const removed = ui.savedFilters[idx];
+    ui.savedFilters.splice(idx, 1);
+    if (ui.activeSavedFilterId === filterId) ui.activeSavedFilterId = '';
+    persistSavedFilters();
+    ui.lastQuickPillsSig = '';
+    renderSidebarQuickPills();
+    toast(`已移除快捷标签「${removed.name}」`, {
+      onUndo: () => {
+        ui.savedFilters.splice(Math.min(idx, ui.savedFilters.length), 0, removed);
+        persistSavedFilters();
+        ui.lastQuickPillsSig = '';
+        renderSidebarQuickPills();
+        toast(`已恢复快捷标签「${removed.name}」`);
+      },
+    });
+  }
+
+  function matchTaskWithFilterObj(t, f, ctxDates) {
+    if (!f.showArchived && t.st === 'archived' && !String(f.searchQuery || '').trim()) return false;
+    if (f.srcFilter && f.srcFilter !== 'all' && f.srcFilter !== 'smart' && t.source !== f.srcFilter) return false;
+    if (f.quickPinnedOnly && !t.pinned) return false;
+    const startOfToday = ctxDates.startOfToday;
+    const endOfToday = ctxDates.endOfToday;
+    if (f.quickDueOnly && !isTaskDueOrOverdue(t, endOfToday)) return false;
+    if (f.catFilter && f.catFilter !== 'all' && taskCategoryText(t) !== f.catFilter) return false;
+    if (f.reqFilter && f.reqFilter !== 'all' && String(t.sourceRequester || '').trim() !== f.reqFilter) return false;
+    if (f.prioFilter && f.prioFilter !== 'all') {
+      const p = Number(t.priority || 0);
+      const want = Number(f.prioFilter);
+      if (want === 5 && p < 4) return false;
+      if (want === 3 && (p < 2 || p > 3)) return false;
+      if (want === 1 && p !== 1) return false;
+      if (want === 0 && p !== 0) return false;
+    }
+    if (f.timeFilter && f.timeFilter !== 'all') {
+      const cMs = taskCreatedMs(t);
+      const dMs = taskDueMs(t);
+      const refMs = cMs || dMs;
+      if (f.timeFilter === 'today') {
+        const isDueToday = String(t.due || '').includes('今日') || (dMs >= startOfToday && dMs < endOfToday);
+        const isCreatedToday = String(t.sourceCreatedAt || '').includes('今日') || (cMs >= startOfToday && cMs < endOfToday);
+        if (!isDueToday && !isCreatedToday) return false;
+      } else if (f.timeFilter === '3d') {
+        if (!refMs || refMs < startOfToday - 2 * 86400000) return false;
+      } else if (f.timeFilter === '7d') {
+        if (!refMs || refMs < startOfToday - 6 * 86400000) return false;
+      } else if (f.timeFilter === 'overdue') {
+        if (!dMs || dMs >= endOfToday) return false;
+      } else if (f.timeFilter === 'has_due') {
+        if (!String(t.due || '').trim()) return false;
+      }
+    }
+    const q = String(f.searchQuery || '').trim().toLowerCase();
+    if (q) {
+      const hay = [
+        t.title, t.description, t.srcLbl, t.sourceRequester, t.sourceChannel,
+        t.sourceAssignee, t.sourceProject, t.sourceCategory, t.sourceStatus,
+        ...(t.tags || [])
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
   function renderSidebarQuickPills() {
     const host = $('#sbQuickPills');
     if (!host) return;
+    syncActiveSavedFilterId();
     const now = new Date();
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + 86400000;
-    const tasks = (ui.snap?.tasks || []).filter(t => t.st !== 'archived' && (ui.srcFilter === 'all' || ui.srcFilter === 'smart' || t.source === ui.srcFilter));
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const endOfToday = startOfToday + 86400000;
+    const ctxDates = { startOfToday, endOfToday };
+    const allTasks = ui.snap?.tasks || [];
+    const saved = ui.savedFilters || [];
+    const savedCounts = saved.length ? new Array(saved.length).fill(0) : [];
     let dueCnt = 0;
     let pinCnt = 0;
-    for (let i = 0; i < tasks.length; i++) {
-      const t = tasks[i];
-      if (isTaskDueOrOverdue(t, endOfToday)) dueCnt++;
-      if (t.pinned) pinCnt++;
+    const scopeAll = ui.srcFilter === 'all' || ui.srcFilter === 'smart';
+    for (let i = 0; i < allTasks.length; i++) {
+      const t = allTasks[i];
+      if (t.st !== 'archived' && (scopeAll || t.source === ui.srcFilter)) {
+        if (isTaskDueOrOverdue(t, endOfToday)) dueCnt++;
+        if (t.pinned) pinCnt++;
+      }
+      for (let j = 0; j < saved.length; j++) {
+        if (matchTaskWithFilterObj(t, saved[j], ctxDates)) savedCounts[j]++;
+      }
     }
-    const sig = `${ui.quickDueOnly ? 1 : 0}|${ui.quickPinnedOnly ? 1 : 0}|${dueCnt}|${pinCnt}`;
+    const savedSig = saved.map((s, i) => `${s.id}:${s.name}:${savedCounts[i]}:${ui.activeSavedFilterId === s.id ? 1 : 0}`).join(',');
+    const sig = `${ui.quickDueOnly ? 1 : 0}|${ui.quickPinnedOnly ? 1 : 0}|${dueCnt}|${pinCnt}|${savedSig}`;
     if (sig === ui.lastQuickPillsSig) return;
     ui.lastQuickPillsSig = sig;
     const dueBtn = host.querySelector('[data-quick-view="due"]');
@@ -3300,6 +3492,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (pinBtn) {
       pinBtn.classList.toggle('active', Boolean(ui.quickPinnedOnly));
       pinBtn.classList.toggle('has-items', pinCnt > 0);
+    }
+    host.querySelectorAll('[data-saved-filter]').forEach(el => el.remove());
+    if (saved.length) {
+      const frag = document.createDocumentFragment();
+      saved.forEach((sv, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `sb-qpill is-saved${ui.activeSavedFilterId === sv.id ? ' active' : ''}${savedCounts[idx] > 0 ? ' has-items' : ''}`;
+        btn.dataset.savedFilter = sv.id;
+        btn.title = `${sv.name}（点击切换，右键移除）`;
+        btn.innerHTML = `<span class="sb-qpill-lbl">${esc(sv.name)}</span><span class="sb-qpill-cnt">${savedCounts[idx]}</span><span class="sb-qpill-rm" data-rm-saved-filter="${esc(sv.id)}" title="移除快捷标签">×</span>`;
+        frag.appendChild(btn);
+      });
+      host.appendChild(frag);
     }
   }
 
@@ -3359,57 +3565,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (badge) { badge.textContent = String(activeCnt); badge.style.display = activeCnt > 0 ? 'inline-flex' : 'none'; }
     if (toggleBtn) toggleBtn.classList.toggle('active', ui.filterPanelOpen || activeCnt > 0);
     if ($('#sbFilterPanel')) $('#sbFilterPanel').classList.toggle('open', ui.filterPanelOpen);
+    const canPinNow = isFilterObjNonEmpty(currentSidebarFilterObj());
+    const pinFilterBtn = $('#btnSbPinFilter');
+    if (pinFilterBtn) pinFilterBtn.style.display = canPinNow ? 'inline-flex' : 'none';
+    const pinRow = $('#sbPinFilterRow');
+    if (pinRow) {
+      if (!ui.filterPanelOpen || !canPinNow) ui.pinFilterNamingOpen = false;
+      pinRow.style.display = ui.pinFilterNamingOpen ? 'flex' : 'none';
+    }
+  }
+
+  let _sbFilterFrameCache = null;
+  function getSidebarFilterFrame() {
+    if (_sbFilterFrameCache) return _sbFilterFrameCache;
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    return {
+      f: { ...currentSidebarFilterObj(), showArchived: true },
+      ctxDates: { startOfToday, endOfToday: startOfToday + 86400000 },
+    };
   }
 
   function matchSidebarFilter(t) {
-    if (ui.srcFilter !== 'all' && t.source !== ui.srcFilter) return false;
-    if (ui.quickPinnedOnly && !t.pinned) return false;
-    if (ui.quickDueOnly) {
-      const now = new Date();
-      const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + 86400000;
-      if (!isTaskDueOrOverdue(t, endOfToday)) return false;
-    }
-    if (ui.catFilter !== 'all' && taskCategoryText(t) !== ui.catFilter) return false;
-    if (ui.reqFilter !== 'all' && String(t.sourceRequester || '').trim() !== ui.reqFilter) return false;
-    if (ui.prioFilter !== 'all') {
-      const p = Number(t.priority || 0);
-      const want = Number(ui.prioFilter);
-      if (want === 5 && p < 4) return false;
-      if (want === 3 && (p < 2 || p > 3)) return false;
-      if (want === 1 && p !== 1) return false;
-      if (want === 0 && p !== 0) return false;
-    }
-    if (ui.timeFilter !== 'all') {
-      const now = new Date();
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-      const endOfToday = startOfToday + 86400000;
-      const cMs = taskCreatedMs(t);
-      const dMs = taskDueMs(t);
-      const refMs = cMs || dMs;
-      if (ui.timeFilter === 'today') {
-        const isDueToday = String(t.due || '').includes('今日') || (dMs >= startOfToday && dMs < endOfToday);
-        const isCreatedToday = String(t.sourceCreatedAt || '').includes('今日') || (cMs >= startOfToday && cMs < endOfToday);
-        if (!isDueToday && !isCreatedToday) return false;
-      } else if (ui.timeFilter === '3d') {
-        if (!refMs || refMs < startOfToday - 2 * 86400000) return false;
-      } else if (ui.timeFilter === '7d') {
-        if (!refMs || refMs < startOfToday - 6 * 86400000) return false;
-      } else if (ui.timeFilter === 'overdue') {
-        if (!dMs || dMs >= endOfToday) return false;
-      } else if (ui.timeFilter === 'has_due') {
-        if (!String(t.due || '').trim()) return false;
-      }
-    }
-    const q = ui.searchQuery.trim().toLowerCase();
-    if (q) {
-      const hay = [
-        t.title, t.description, t.srcLbl, t.sourceRequester, t.sourceChannel,
-        t.sourceAssignee, t.sourceProject, t.sourceCategory, t.sourceStatus,
-        ...(t.tags || [])
-      ].join(' ').toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
+    const fr = getSidebarFilterFrame();
+    return matchTaskWithFilterObj(t, fr.f, fr.ctxDates);
   }
 
   function cleanLegacyWritebackText(raw) {
@@ -3509,7 +3688,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return [
       t.id, t.st, t.pinned ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
       t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, t.sourceCreatedAt,
-      t.bayName, t.stalled ? 1 : 0, t.writebackStatus, t.queueOrder, subSig
+      t.bayName, t.stalled ? 1 : 0, t.writebackStatus, t.queueOrder, t.shelvedUntil || '', t.scheduledDispatchAt || '', subSig
     ].join('\u001f');
   }
 
@@ -3543,6 +3722,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     renderSidebarQuickPills();
     syncSidebarFilterOptions(tasks);
 
+    const nowFrame = new Date();
+    const startOfTodayFrame = new Date(nowFrame.getFullYear(), nowFrame.getMonth(), nowFrame.getDate()).getTime();
+    _sbFilterFrameCache = {
+      f: { ...currentSidebarFilterObj(), showArchived: true },
+      ctxDates: { startOfToday: startOfTodayFrame, endOfToday: startOfTodayFrame + 86400000 },
+    };
     const attn    = sortSidebarTasks(tasks.filter(t => (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') && matchSidebarFilter(t)));
     const active  = tasks.filter(t => (t.st === 'running' || t.st === 'queued') && matchSidebarFilter(t));
     const inbox   = sortSidebarTasks(tasks.filter(t => t.st === 'inbox' && matchSidebarFilter(t)));
@@ -3550,6 +3735,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const history = sortSidebarTasks(tasks.filter(t => (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') && matchSidebarFilter(t)));
     const showArchSection = ui.showArchived || ui.searchQuery.trim() !== '';
     const archived = showArchSection ? sortSidebarTasks(tasks.filter(t => t.st === 'archived' && matchSidebarFilter(t))) : [];
+    _sbFilterFrameCache = null;
 
     const smartInboxTasks = ui.srcFilter === 'smart'
       ? tasks.filter(t => t.st === 'inbox' && !t.parentBatchId)
@@ -3566,7 +3752,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // reuses existing DOM nodes via zero-reflow surgical .selected toggling instead of wiping #sbScroll.innerHTML.
     const uiStructPart = [
       ui.srcFilter, ui.catFilter, ui.timeFilter,
-      ui.prioFilter, ui.reqFilter, ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0,
+      ui.prioFilter, ui.reqFilter, ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0, ui.activeSavedFilterId || '',
       ui.sortBy, ui.sortDir, ui.searchQuery,
       ui.showHistory ? 1 : 0, ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
       ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
@@ -3675,13 +3861,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const canAppendTo = isAppendableTask(t);
       const canDragRow = t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived';
       const subCnt = Array.isArray(t.subtasks) ? t.subtasks.length : 0;
-      const rightTimeHtml = t.st === 'inbox'
-        ? (rightTxt
-            ? `<button type="button" class="ri-time is-quick-due ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${isOverdue ? '已逾期：' + esc(rightTxt) + '（点击快捷修改）' : isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）'}">${isOverdue ? '逾期 ' : ''}${esc(rightTxt)}</button>`
-            : `<button type="button" class="ri-time is-quick-due is-empty-due" data-quick-due-btn="${esc(t.id)}" title="点击快捷设置截止时间">设截止</button>`)
-        : (rightTxt
-            ? `<span class="ri-time ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(rightTxt) : isToday ? '今日截止' : esc(rightTxt)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--ok)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${isOverdue ? '逾期 ' : ''}${esc(rightTxt)}${qControls}</span>`
-            : '');
+      const schedTimeLabel = t.scheduledDispatchAt ? fmtCompactScheduleTime(t.scheduledDispatchAt) : '';
+      const wakeTimeLabel = t.st === 'shelved' && t.shelvedUntil ? fmtCompactScheduleTime(t.shelvedUntil) : '';
+      const rightTimeHtml = t.st === 'inbox' && schedTimeLabel
+        ? `<button type="button" class="ri-time is-sched" data-sched-badge="${esc(t.id)}" title="已预约 ${esc(schedTimeLabel)} 自动派发（点击调整或取消）">${ICONS.clock}<span>${esc(schedTimeLabel)}</span></button>`
+        : t.st === 'shelved' && wakeTimeLabel
+          ? `<button type="button" class="ri-time is-wake" data-shelve-wake="${esc(t.id)}" title="将于 ${esc(wakeTimeLabel)} 自动唤醒（点击调整或取消）">${ICONS.clock}<span>${esc(wakeTimeLabel)}</span></button>`
+          : t.st === 'inbox'
+            ? (rightTxt
+                ? `<button type="button" class="ri-time is-quick-due ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${isOverdue ? '已逾期：' + esc(rightTxt) + '（点击快捷修改）' : isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）'}">${isOverdue ? '逾期 ' : ''}${esc(rightTxt)}</button>`
+                : `<button type="button" class="ri-time is-quick-due is-empty-due" data-quick-due-btn="${esc(t.id)}" title="点击快捷设置截止时间">设截止</button>`)
+            : (rightTxt
+                ? `<span class="ri-time ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(rightTxt) : isToday ? '今日截止' : esc(rightTxt)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--ok)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${isOverdue ? '逾期 ' : ''}${esc(rightTxt)}${qControls}</span>`
+                : '');
       return `
         <div class="row-item ${sel} ${checked ? 'is-checked' : ''} ${t.pinned ? 'is-pinned' : ''} ${isUrgentCp ? 'is-urgent-cp' : ''} ${t.st === 'shelved' ? 'is-shelved' : ''} ${t.st === 'archived' ? 'is-archived' : ''} ${isFresh ? 'is-fresh' : ''}"${delayStyle} ${canDragRow ? `data-drag="${esc(t.id)}"` : ''} ${canAppendTo ? `data-append-target="${esc(t.id)}"` : ''} data-select="${esc(t.id)}">
           <div class="ri-top">
@@ -8223,7 +8415,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${quickTpls.length ? `<div class="inbox-quick-chips">${quickTpls.map(tpl => `<button type="button" class="qchip" data-inbox-quick-tpl="${esc(tpl.text)}" title="${esc(tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}</div>` : ''}
           <div class="inbox-quick-row">
             <textarea id="inboxQuickInput" data-inbox-quick-task="${esc(t.id)}" rows="1" placeholder="直接补充要求并按 Enter，立即交给 ${esc(defBay.name)} 开始处理…">${esc(inboxDraftNote)}</textarea>
-            <button type="button" class="btn primary" id="btnInboxQuickRun" data-inbox-quick-run="${esc(t.id)}" data-inbox-quick-bay="${esc(defBay.id)}" style="height:32px">立即开始 →</button>
+            <div class="btn-split">
+              <button type="button" class="btn primary" id="btnInboxQuickRun" data-inbox-quick-run="${esc(t.id)}" data-inbox-quick-bay="${esc(defBay.id)}" style="height:32px">立即开始 →</button>
+              <button type="button" class="btn primary btn-split-caret" id="btnInboxQuickSched" data-inbox-quick-sched="${esc(t.id)}" data-inbox-quick-bay="${esc(defBay.id)}" style="height:32px" title="预约开工时间" aria-label="预约开工时间">${ICONS.chevDn}</button>
+            </div>
             <button type="button" class="btn" id="btnInboxAdvDispatch" data-inbox-adv-task="${esc(t.id)}" data-inbox-adv-bay="${esc(defBay.id)}" style="height:32px;padding:0 9px" title="打开高级派发弹窗（切换工位 / 仓库 / 模型 / 批量）">${ICONS.sliders}</button>
           </div>
         </div>` : '';
@@ -8249,6 +8444,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button type="button" class="btn" data-dismiss-upd="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="忽略并收起到来源历史（随时可找回）">忽略</button>
           </div>
         </div>` : '';
+      const inboxSchedBayName = t.scheduledDispatch?.stationId
+        ? ((ui.snap?.stations || []).find(s => s.id === t.scheduledDispatch.stationId)?.name || t.scheduledDispatch.stationId)
+        : (t.bayName || t.bay || '默认工位');
+      const inboxSchedChip = t.scheduledDispatchAt ? `
+        <span class="sb-sched-chip" title="已预约定时派发至 ${esc(inboxSchedBayName)}">
+          <button type="button" class="sb-sched-chip-btn" data-sched-badge="${esc(t.id)}">${ICONS.clock}<span>预约 ${esc(fmtCompactScheduleTime(t.scheduledDispatchAt))} 开工</span></button>
+          <button type="button" class="sb-sched-chip-x" data-cancel-sched="${esc(t.id)}" title="取消预约开工" aria-label="取消预约开工">×</button>
+        </span>` : '';
+      try { hideSelActPop(); } catch {}
       window.StarHelmPTY?.unmountAll();
       $('#mainStage').innerHTML = `
         <div class="session-bar">
@@ -8256,11 +8460,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <span class="sb-tag">${esc(t.srcLbl)}</span>
             <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
             ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
+            ${inboxSchedChip}
           </div>
           <div class="sb-actions">
             <button class="btn primary" id="btnOpenPreflightSingle">${isDevProfile() ? '补充信息并派发' : tLbl('dispatch')} ${ICONS.arrow}</button>
             <button class="btn" data-dt-reply="${esc(t.id)}" title="${Boolean(isDt || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready) || ui.snap?.settings?.dingTalkMcpEndpoint) ? '通过钉钉回复并支持 AI 多风格润色' : 'AI 多风格润色回复并一键复制'}">${ICONS.reply}${Boolean(isDt || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready) || ui.snap?.settings?.dingTalkMcpEndpoint) ? (isDt ? '回复钉钉' : '钉钉回复') : 'AI 润色回复'}</button>
-            <button class="btn" data-shelve="${esc(t.id)}" title="暂时搁置此任务，随时可恢复">搁置</button>
+            <button class="btn" data-shelve="${esc(t.id)}" title="搁置或设置定时唤醒">搁置</button>
             <div class="sb-more-wrap">
               <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作" aria-label="更多操作">${ICONS.more}</button>
               <div class="sb-more-menu" id="sbMoreMenu">
@@ -8525,14 +8730,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (t.st === 'shelved') {
       const hasPriorRun = Boolean(t.bay || t.summary || t.orcaResumeCmd || t.orcaSessionId || t.sessionId);
       const rwDraft = ui.drafts['rw:' + t.id] || '';
+      const wakeLbl = t.shelvedUntil ? fmtCompactScheduleTime(t.shelvedUntil) : '';
       callout = `
         <div class="action-card shelved">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <h4><i class="s-dot shelved"></i>${t.bay === 'orca' ? '任务已搁置 · 关联 Orca 会话已关闭（上下文与输出已保留）' : '任务已搁置 · 上下文与输出已保留，随时可恢复'}</h4>
+            <h4><i class="s-dot shelved"></i>${wakeLbl ? `已搁置 · 将于 ${esc(wakeLbl)} 自动唤醒` : (t.bay === 'orca' ? '任务已搁置 · 关联 Orca 会话已关闭（上下文与输出已保留）' : '任务已搁置 · 上下文与输出已保留，随时可恢复')}</h4>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               ${hasPriorRun
                 ? `<button class="btn primary" data-unshelve="${esc(t.id)}" data-unshelve-target="review">恢复到${esc(tLbl('review'))}</button>`
                 : `<button class="btn primary" data-unshelve="${esc(t.id)}" data-unshelve-target="inbox">恢复到待派发</button>`}
+              <button class="btn" data-shelve-wake="${esc(t.id)}">${ICONS.clock}${wakeLbl ? '修改唤醒' : '定时唤醒'}</button>
               ${hasPriorRun ? `<button class="btn" data-unshelve="${esc(t.id)}" data-unshelve-target="inbox">退回待派发</button>` : ''}
               <button class="btn" data-open-close-task="${esc(t.id)}">${t.source === 'yunxiao' ? '流转 / 完结' : '完成 / 关闭'}</button>
             </div>
@@ -8565,8 +8772,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const cmtCount = taskCommentsList(t).length;
     const mediaCount = (t.sourceMedia || []).length;
     const extrasTitle = `需求内容 · 来源属性 · 评论 (${cmtCount})${mediaCount ? ` · 附件图 (${mediaCount})` : ''}`;
+    const activeHeaderTimeChip = t.st === 'shelved' && t.shelvedUntil
+      ? `<span class="sb-sched-chip is-wake" title="到期自动唤醒恢复">
+           <button type="button" class="sb-sched-chip-btn" data-shelve-wake="${esc(t.id)}">${ICONS.clock}<span>${esc(fmtCompactScheduleTime(t.shelvedUntil))} 唤醒</span></button>
+           <button type="button" class="sb-sched-chip-x" data-clear-wake="${esc(t.id)}" title="取消定时唤醒" aria-label="取消定时唤醒">×</button>
+         </span>`
+      : t.scheduledDispatchAt
+        ? `<span class="sb-sched-chip" title="已预约定时派发">
+             <button type="button" class="sb-sched-chip-btn" data-sched-badge="${esc(t.id)}">${ICONS.clock}<span>预约 ${esc(fmtCompactScheduleTime(t.scheduledDispatchAt))} 开工</span></button>
+             <button type="button" class="sb-sched-chip-x" data-cancel-sched="${esc(t.id)}" title="取消预约开工" aria-label="取消预约开工">×</button>
+           </span>`
+        : '';
 
     // Detach any mounted xterm.js DOM host before innerHTML replacement so LRU instances stay warm (0ms switch-back!)
+    try { hideSelActPop(); } catch {}
     window.StarHelmPTY?.unmountAll();
     $('#mainStage').innerHTML = `
       <div class="session-bar">
@@ -8575,6 +8794,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
           ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
           <span class="sb-tag ${tagCls}">${esc(t.bayName || t.srcLbl)} · ${esc(t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st))}</span>
+          ${activeHeaderTimeChip}
         </div>
         <div class="sb-actions">
           ${t.st === 'review' && canClose ? `<button class="btn primary is-cta-ok" data-open-close-task="${esc(t.id)}">${ICONS.check}${t.source === 'yunxiao' ? '流转 / 完结' : (isDevProfile() ? '验收完成' : '确认完成')}</button>` : ''}
@@ -8584,7 +8804,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${t.st !== 'review' ? (window.StarHelmSmart?.renderReviewWorkbenchTrigger?.(t) || '') : ''}
           <button class="btn" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、来源属性、附件与评论">${ICONS.doc}需求${cmtCount > 0 ? ` · ${cmtCount} 评论` : '详情'}</button>
           <button class="btn" data-dt-reply="${esc(t.id)}" title="AI 多风格润色回复（接入钉钉后可直接发送）">${ICONS.reply}${Boolean(t.source === 'dingtalk_dida' || t.dingTalkAnchor || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready)) ? '回复钉钉' : 'AI 润色回复'}</button>
-          ${t.st !== 'shelved' && t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived' ? `<button class="btn" data-shelve="${esc(t.id)}" title="搁置此任务并关闭关联会话（保留续聊上下文）">搁置</button>` : ''}
+          ${t.st !== 'shelved' && t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived' ? `<button class="btn" data-shelve="${esc(t.id)}" title="搁置或设置定时唤醒">搁置</button>` : ''}
           ${hasNativeTermScreen(t) ? `
           <span class="sb-act-sep" aria-hidden="true"></span>
           <div class="seg-native">
@@ -10252,10 +10472,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ].join('');
   }
 
-  async function quickDispatchWithDefaults(taskId, extraNotes = '', preferredStationId = '') {
-    if (!ui.snap || ui.dispatchSubmitting) return;
+  function buildQuickDispatchPayload(taskId, extraNotes = '', preferredStationId = '') {
+    if (!ui.snap) return { error: '数据尚未就绪' };
     const t = (ui.snap.tasks || []).find(x => x.id === taskId);
-    if (!t || t.st !== 'inbox') { toast('仅待派发任务支持一键直跑'); return; }
+    if (!t || !(t.st === 'inbox' || t.st === 'failed' || t.st === 'cancelled' || t.st === 'paused')) {
+      return { error: '当前任务状态不支持派发' };
+    }
     const stations = ui.snap.stations || [];
     const lastBay = localStorage.getItem('starhelm_last_bay') || '';
     const st = (preferredStationId && stations.find(s => s.id === preferredStationId && s.ready))
@@ -10263,13 +10485,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       || stations.find(s => s.id === t.bay && s.ready)
       || stations.find(s => s.ready && s.showInDock !== false)
       || stations.find(s => s.ready);
-    if (!st) {
-      toast(isDevProfile()
-        ? '尚未检测到可用 AI 工位，已为你打开设置（可一键配置免环境云端 AI 或安装本地 CLI）'
-        : '尚未配置云端 AI 助手，已为你打开「模式与协作」填写 API Key 即可使用');
-      openSettingsModal(isDevProfile() ? 'stations' : 'profile');
-      return;
-    }
+    if (!st) return { noStation: true };
     const cfg = ui.snap.settings || {};
     const ov = cfg.stationOverrides?.[st.id] || {};
     const ca = getCustomAgentByStationId(st.id);
@@ -10293,9 +10509,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const repoEntry = repos.find(r => sameP(r.path, repoPath));
     const isCode = st.id !== 'cloud_ai' && canFeature('codeWorkspace') && Boolean(repoPath && repoEntry?.isGit);
-    ui.dispatchSubmitting = true;
-    try {
-      const res = await callBackend('dispatch', {
+    return {
+      task: t,
+      station: st,
+      req: {
         taskIds: [t.id],
         stationId: st.id,
         strategy: 'single',
@@ -10307,7 +10524,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         sandbox: (ov.defaultSandbox || '').trim(),
         subAgent: isHostSubAgentStation(st.id) ? pickDefaultSubAgent(st, ov, t) : '',
         extraNotes: String(extraNotes || '').trim(),
-      });
+      },
+    };
+  }
+
+  async function quickDispatchWithDefaults(taskId, extraNotes = '', preferredStationId = '') {
+    if (!ui.snap || ui.dispatchSubmitting) return;
+    const t = (ui.snap.tasks || []).find(x => x.id === taskId);
+    if (!t || t.st !== 'inbox') { toast('仅待派发任务支持一键直跑'); return; }
+    const built = buildQuickDispatchPayload(taskId, extraNotes, preferredStationId);
+    if (built.noStation) {
+      toast(isDevProfile()
+        ? '尚未检测到可用 AI 工位，已为你打开设置（可一键配置免环境云端 AI 或安装本地 CLI）'
+        : '尚未配置云端 AI 助手，已为你打开「模式与协作」填写 API Key 即可使用');
+      openSettingsModal(isDevProfile() ? 'stations' : 'profile');
+      return;
+    }
+    if (built.error || !built.req) { toast(built.error || '无法派发'); return; }
+    const st = built.station;
+    ui.dispatchSubmitting = true;
+    try {
+      const res = await callBackend('dispatch', built.req);
       localStorage.setItem('starhelm_last_bay', st.id);
       delete ui.drafts['inq:' + t.id];
       if (res?.task?.id) ui.selectedId = res.task.id;
@@ -10470,6 +10707,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const confirmBtn = $('#confirmDispatch');
     confirmBtn.disabled = !st.ready || ui.dispatchSubmitting;
+    const schedGroup = $('#dispatchSubmitGroup');
+    if (schedGroup) schedGroup.classList.toggle('is-single-only', isMulti || !st.ready);
+    const schedCaret = $('#btnDispatchScheduleMenu');
+    if (schedCaret) schedCaret.disabled = !st.ready || ui.dispatchSubmitting || isMulti;
     if (isMulti) {
       $('#pfSingleHost').style.display = 'none';
       $('#pfMultiHost').style.display = 'flex';
@@ -10551,31 +10792,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     btn.disabled = isAlready;
   }
 
-  async function submitDispatch() {
-    if (ui.dispatchSubmitting || !ui.pfOrder.length) return;
+  function collectDispatchModalPayload() {
+    if (!ui.pfOrder.length) return null;
     const stations = ui.snap?.stations || [];
     const st = stations.find(s => s.id === ui.pfBay);
-    if (!st || !st.ready) { toast('所选智能体工位当前未就绪，无法派发'); return; }
+    if (!st || !st.ready) { toast('所选智能体工位当前未就绪，无法派发'); return null; }
     const repoSel = $('#pfRepo');
     const repoVal = repoSel.value;
     const selOpt = repoSel.options[repoSel.selectedIndex];
     const isCode = repoVal !== '__noncode__' && selOpt?.dataset.git !== '0';
     const dispatchedIds = [...ui.pfOrder];
-    const stationName = st.name || ui.pfBay;
-    const req = {
-      taskIds: dispatchedIds,
-      stationId: ui.pfBay,
-      strategy: dispatchedIds.length >= 2 ? ui.pfStrategy : 'single',
-      repoPath: repoVal === '__noncode__' ? '' : repoVal,
-      isCodeTask: isCode,
-      mode: $('#pfMode')?.value || 'autonomous_local',
-      model: ($('#pfModel')?.value || '').trim(),
-      effort: ($('#pfEffort')?.value || '').trim(),
-      sandbox: ($('#pfSandbox')?.value || '').trim(),
-      subAgent: isHostSubAgentStation(ui.pfBay) ? ($('#pfSubAgent')?.value || '').trim() : '',
-      extraNotes: ($('#pfNote').value || '').trim(),
-      ...(window.StarHelmSmart?.collectPreflightExtras?.() || {}),
+    return {
+      station: st,
+      dispatchedIds,
+      req: {
+        taskIds: dispatchedIds,
+        stationId: ui.pfBay,
+        strategy: dispatchedIds.length >= 2 ? ui.pfStrategy : 'single',
+        repoPath: repoVal === '__noncode__' ? '' : repoVal,
+        isCodeTask: isCode,
+        mode: $('#pfMode')?.value || 'autonomous_local',
+        model: ($('#pfModel')?.value || '').trim(),
+        effort: ($('#pfEffort')?.value || '').trim(),
+        sandbox: ($('#pfSandbox')?.value || '').trim(),
+        subAgent: isHostSubAgentStation(ui.pfBay) ? ($('#pfSubAgent')?.value || '').trim() : '',
+        extraNotes: ($('#pfNote').value || '').trim(),
+        ...(window.StarHelmSmart?.collectPreflightExtras?.() || {}),
+      },
     };
+  }
+
+  async function submitDispatch() {
+    if (ui.dispatchSubmitting || !ui.pfOrder.length) return;
+    const built = collectDispatchModalPayload();
+    if (!built) return;
+    const { station: st, dispatchedIds, req } = built;
+    const stationName = st.name || ui.pfBay;
     const btn = $('#confirmDispatch');
     ui.dispatchSubmitting = true;
     if (btn) { btn.disabled = true; btn.textContent = '派发启动中...'; }
@@ -12787,33 +13039,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
-  async function shelveTasksWithToast(taskIds) {
+  async function shelveTasksWithToast(taskIds, wakeAtISO = '', wakeLabel = '') {
     const cleanIds = [...new Set((taskIds || []).filter(Boolean))];
     if (!cleanIds.length) return;
     const prevMap = cleanIds.map(id => {
       const tk = (ui.snap?.tasks || []).find(x => x.id === id);
-      return { id, prevSt: tk?.st || 'review', isOrca: tk?.bay === 'orca' };
+      return { id, prevSt: tk?.st || 'review', prevWake: tk?.shelvedUntil || '', isOrca: tk?.bay === 'orca' };
     });
+    const wasAlreadyShelved = cleanIds.length === 1 && prevMap[0]?.prevSt === 'shelved';
     await runGuardedAction('shelve:' + cleanIds.join(','), null, async () => {
       try {
         if (cleanIds.length === 1) {
-          const snap = await callBackend('shelveTask', { taskId: cleanIds[0] });
+          const snap = await callBackend('shelveTask', { taskId: cleanIds[0], wakeAt: wakeAtISO || '' });
           setSnapshot(snap);
         } else {
-          const res = await callBackend('shelveTasks', { taskIds: cleanIds });
+          const res = await callBackend('shelveTasks', { taskIds: cleanIds, wakeAt: wakeAtISO || '' });
           if (res?.snapshot) setSnapshot(res.snapshot);
         }
-        toast(cleanIds.length === 1
-          ? (prevMap[0]?.isOrca ? '已搁置（关联 Orca 会话已关闭，上下文已保留）' : '已搁置（上下文与输出已保留，随时可恢复）')
-          : `已搁置 ${cleanIds.length} 项任务（上下文已保留）`, {
+        const wakeText = wakeLabel || (wakeAtISO ? fmtCompactScheduleTime(wakeAtISO) : '');
+        const msg = wasAlreadyShelved
+          ? (wakeText ? `已设为 ${wakeText} 自动唤醒` : '已取消定时唤醒（保留搁置状态）')
+          : cleanIds.length === 1
+            ? (wakeText ? `已搁置，将在 ${wakeText} 自动唤醒` : (prevMap[0]?.isOrca ? '已搁置（关联 Orca 会话已关闭，上下文已保留）' : '已搁置（上下文与输出已保留，随时可恢复）'))
+            : (wakeText ? `已搁置 ${cleanIds.length} 项任务，将在 ${wakeText} 自动唤醒` : `已搁置 ${cleanIds.length} 项任务（上下文已保留）`);
+        toast(msg, {
           onUndo: async () => {
             let lastSnap = null;
             for (const item of prevMap) {
-              const target = (item.prevSt === 'inbox' || item.prevSt === 'queued') ? 'inbox' : 'review';
-              try { lastSnap = await callBackend('unshelveTask', { taskId: item.id, targetStatus: target }); } catch {}
+              if (item.prevSt === 'shelved') {
+                try { lastSnap = await callBackend('shelveTask', { taskId: item.id, wakeAt: item.prevWake || '' }); } catch {}
+              } else {
+                const target = (item.prevSt === 'inbox' || item.prevSt === 'queued') ? 'inbox' : 'review';
+                try { lastSnap = await callBackend('unshelveTask', { taskId: item.id, targetStatus: target }); } catch {}
+              }
             }
             if (lastSnap) setSnapshot(lastSnap);
-            toast('已撤销搁置');
+            toast(wasAlreadyShelved ? '已恢复原唤醒设置' : '已撤销搁置');
           }
         });
       } catch (err) {
@@ -12968,12 +13229,48 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       openInlineFieldPopover(quickPrioBtn, quickPrioBtn.dataset.quickPrioBtn, 'priority');
       return;
     }
+    const rmSavedBtn = e.target.closest?.('[data-rm-saved-filter]');
+    if (rmSavedBtn) {
+      e.stopPropagation();
+      removeSavedFilter(rmSavedBtn.dataset.rmSavedFilter);
+      return;
+    }
+    const savedFilterBtn = e.target.closest?.('[data-saved-filter]');
+    if (savedFilterBtn) {
+      e.stopPropagation();
+      applySavedFilter(savedFilterBtn.dataset.savedFilter);
+      return;
+    }
     const quickViewBtn = e.target.closest?.('[data-quick-view]');
     if (quickViewBtn) {
       const v = quickViewBtn.dataset.quickView;
       if (v === 'due') ui.quickDueOnly = !ui.quickDueOnly;
       else if (v === 'pinned') ui.quickPinnedOnly = !ui.quickPinnedOnly;
       renderSidebar();
+      return;
+    }
+    const schedBadgeBtn = e.target.closest?.('[data-sched-badge]');
+    if (schedBadgeBtn) {
+      e.stopPropagation();
+      openScheduleDispatchMenu(schedBadgeBtn, schedBadgeBtn.dataset.schedBadge, { mode: 'edit' });
+      return;
+    }
+    const cancelSchedBtn = e.target.closest?.('[data-cancel-sched]');
+    if (cancelSchedBtn) {
+      e.stopPropagation();
+      await cancelScheduledDispatchWithToast(cancelSchedBtn.dataset.cancelSched);
+      return;
+    }
+    const shelveWakeBtn = e.target.closest?.('[data-shelve-wake]');
+    if (shelveWakeBtn) {
+      e.stopPropagation();
+      openSnoozeMenu(shelveWakeBtn, [shelveWakeBtn.dataset.shelveWake], { alreadyShelved: true });
+      return;
+    }
+    const clearWakeBtn = e.target.closest?.('[data-clear-wake]');
+    if (clearWakeBtn) {
+      e.stopPropagation();
+      await shelveTasksWithToast([clearWakeBtn.dataset.clearWake], '', '');
       return;
     }
     const dtpClearBtn = e.target.closest?.('[data-dtp-clear]');
@@ -13007,7 +13304,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Fast-path sidebar card selection BEFORE walking 80+ delegation checks:
     // skips full renderSidebar/sortSidebarTasks/renderAll on focus-to-focus card switches!
     const fastSel = e.target.closest?.('#sbScroll .row-item[data-select]');
-    if (fastSel && !e.target.closest?.('button, input, a, [data-chk], [data-pin-task], [data-quick-run], [data-quick-due-btn], [data-quick-prio-btn], [data-qup], [data-qdn]')) {
+    if (fastSel && !e.target.closest?.('button, input, a, [data-chk], [data-pin-task], [data-quick-run], [data-quick-due-btn], [data-quick-prio-btn], [data-sched-badge], [data-shelve-wake], [data-qup], [data-qdn]')) {
       const tid = fastSel.dataset.select;
       const item = (ui.snap?.tasks || []).find(x => x.id === tid);
       if (item?.st === 'inbox' && e.shiftKey) {
@@ -13376,7 +13673,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const shelveBtn = e.target.closest('[data-shelve]');
     if (shelveBtn) {
-      await shelveTasksWithToast([shelveBtn.dataset.shelve]);
+      e.stopPropagation();
+      openSnoozeMenu({ el: shelveBtn, x: e.clientX, y: e.clientY }, [shelveBtn.dataset.shelve], { alreadyShelved: false });
       return;
     }
     const unshelveBtn = e.target.closest('[data-unshelve]');
@@ -14536,11 +14834,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if ($('#sbSearch')) { $('#sbSearch').value = ''; $('#sbSearch').focus(); }
       renderSidebar(); return;
     }
+    if (id === 'btnSbPinFilter') {
+      e.stopPropagation();
+      if ((ui.savedFilters || []).length >= 6) {
+        toast('最多可钉 6 个快捷标签，请先移除不需要的标签', 'warn');
+        return;
+      }
+      ui.pinFilterNamingOpen = !ui.pinFilterNamingOpen;
+      const pinRow = $('#sbPinFilterRow');
+      if (pinRow) pinRow.style.display = ui.pinFilterNamingOpen ? 'flex' : 'none';
+      if (ui.pinFilterNamingOpen) {
+        const inp = $('#sbPinFilterName');
+        if (inp) {
+          inp.value = buildAutoSavedFilterName(currentSidebarFilterObj());
+          inp.focus();
+          inp.select();
+        }
+      }
+      return;
+    }
+    if (id === 'btnSbPinFilterCancel') {
+      e.stopPropagation();
+      ui.pinFilterNamingOpen = false;
+      if ($('#sbPinFilterRow')) $('#sbPinFilterRow').style.display = 'none';
+      return;
+    }
+    if (id === 'btnSbPinFilterSave') {
+      e.stopPropagation();
+      commitSaveCurrentFilter();
+      return;
+    }
     if (id === 'btnSbResetFilters' || id === 'btnSbQuickReset') {
       clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
       ui.searchQuery = ''; ui.srcFilter = 'all'; ui.timeFilter = 'all'; ui.prioFilter = 'all'; ui.reqFilter = 'all'; ui.catFilter = 'all'; ui.showArchived = false;
       saveUiPref('starhelm_pref_show_archived', false);
-      ui.quickDueOnly = false; ui.quickPinnedOnly = false;
+      ui.quickDueOnly = false; ui.quickPinnedOnly = false; ui.activeSavedFilterId = ''; ui.pinFilterNamingOpen = false;
       if ($('#sbSearch')) $('#sbSearch').value = '';
       renderSidebar(); return;
     }
@@ -15420,6 +15748,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const bay = inqRunBtn.dataset.inboxQuickBay || '';
       const note = ($('#inboxQuickInput')?.value || '').trim();
       await quickDispatchWithDefaults(tid, note, bay);
+      return;
+    }
+    const inqSchedBtn = e.target.closest('[data-inbox-quick-sched]');
+    if (inqSchedBtn) {
+      e.stopPropagation();
+      const tid = inqSchedBtn.dataset.inboxQuickSched;
+      const bay = inqSchedBtn.dataset.inboxQuickBay || '';
+      const note = ($('#inboxQuickInput')?.value || '').trim();
+      openScheduleDispatchMenu(inqSchedBtn, tid, { mode: 'quick', bay, note, preferUp: true });
+      return;
+    }
+    if (e.target.closest('#btnDispatchScheduleMenu')) {
+      e.stopPropagation();
+      const btn = $('#btnDispatchScheduleMenu');
+      if (btn && !btn.disabled && ui.pfOrder.length === 1) {
+        openScheduleDispatchMenu(btn, ui.pfOrder[0], { mode: 'modal', preferUp: true });
+      }
       return;
     }
     const inqAdvBtn = e.target.closest('[data-inbox-adv-task]');
@@ -19482,6 +19827,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
       if ($('#dtPickerPop')?.classList.contains('open')) { closeDateTimePicker(); return; }
+      if ($('#shQuickPop')?.classList.contains('open')) { closeShQuickPop(); return; }
+      if ($('#selActPop')?.classList.contains('open')) { hideSelActPop(); return; }
       if ($('#globalCtxMenu')?.classList.contains('open')) { closeGlobalCtxMenu(); return; }
       if ($('#taskCtxMenu')?.classList.contains('open')) { closeTaskCtxMenu(); return; }
       if ($('#inlineEditPop')?.classList.contains('open')) { closeInlinePop(); return; }
@@ -21244,12 +21591,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <button type="button" class="ctx-item" data-ctx-act="pin"><span>${t.pinned ? '取消置顶' : '置顶到最前'}</span><small>★</small></button>
         ${t.st === 'inbox' ? `<button type="button" class="ctx-item" data-ctx-act="quick-run"><span>一键按默认配置直跑</span><small>▶</small></button>` : ''}
         ${canDispatch ? `<button type="button" class="ctx-item" data-ctx-act="dispatch"><span>${t.st === 'inbox' ? '派发给智能体…' : '立即换工位重跑…'}</span></button>` : ''}
+        ${(t.st === 'inbox' || t.st === 'paused' || t.st === 'failed' || t.st === 'cancelled') ? `<button type="button" class="ctx-item" data-ctx-act="schedule-dispatch"><span>${t.scheduledDispatchAt ? '修改预约开工时间…' : '预约开工…'}</span><small>${t.scheduledDispatchAt ? esc(fmtCompactScheduleTime(t.scheduledDispatchAt)) : '⏱'}</small></button>` : ''}
         ${appendSingleSection}
         ${isAppendableTask(t) ? `<button type="button" class="ctx-item" data-ctx-act="append-here"><span>追加待办到此会话…</span><small>＋</small></button>` : ''}
         ${t.st === 'shelved' ? `
           ${(t.bay || t.summary || t.orcaResumeCmd || t.orcaSessionId || t.sessionId) ? `<button type="button" class="ctx-item" data-ctx-act="unshelve-review"><span>恢复到待验收</span><small>↩</small></button>` : ''}
           <button type="button" class="ctx-item" data-ctx-act="unshelve-inbox"><span>恢复到待派发</span><small>↩</small></button>
-        ` : (t.st !== 'done' && t.st !== 'cancelled' ? `<button type="button" class="ctx-item" data-ctx-act="shelve"><span>搁置（关闭 Orca 会话）</span><small>⏸</small></button>` : '')}
+          <button type="button" class="ctx-item" data-ctx-act="shelve-wake"><span>${t.shelvedUntil ? '修改定时唤醒…' : '设置定时唤醒…'}</span><small>${t.shelvedUntil ? esc(fmtCompactScheduleTime(t.shelvedUntil)) : '⏱'}</small></button>
+        ` : (t.st !== 'done' && t.st !== 'cancelled' ? `<button type="button" class="ctx-item" data-ctx-act="shelve"><span>搁置 / 定时唤醒…</span><small>⏸</small></button>` : '')}
         ${canResetToInbox ? `<button type="button" class="ctx-item" data-ctx-act="reset-inbox"><span>重新派发（退回待派发）</span><small>↺</small></button>` : ''}
         ${canClose ? `<button type="button" class="ctx-item" data-ctx-act="close"><span>${t.source === 'yunxiao' ? '流转状态并写备注…' : '完结任务并写备注…'}</span></button>` : ''}
         ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage === 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="open-release-center"><span>在发版中心查看</span><small>↗</small></button>` : ((canFeature('gitWorkbench') || t.isCodeTask) && (t.st === 'done' || t.st === 'review') ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>记入待发生产清单</span></button>` : '')}
@@ -21449,10 +21798,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await quickDispatchWithDefaults(tid);
     } else if (act === 'dispatch') {
       openDispatchModal([tid], t.bay || '');
+    } else if (act === 'schedule-dispatch') {
+      openScheduleDispatchMenu({ x: e.clientX, y: e.clientY }, tid, { mode: t.scheduledDispatchAt ? 'edit' : 'quick' });
     } else if (act === 'append-here') {
       openAppendSubtasksModal(tid, []);
     } else if (act === 'shelve') {
-      await shelveTasksWithToast([tid]);
+      openSnoozeMenu({ x: e.clientX, y: e.clientY }, [tid], { alreadyShelved: false });
+    } else if (act === 'shelve-wake') {
+      openSnoozeMenu({ x: e.clientX, y: e.clientY }, [tid], { alreadyShelved: true });
     } else if (act === 'unshelve-review') {
       await unshelveTaskWithToast(tid, 'review');
     } else if (act === 'unshelve-inbox') {
@@ -21568,6 +21921,31 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (event === 'quick_capture:open') { window.StarHelmSmart?.openQuickCapture?.(); return; }
     if (event === 'automation:changed') {
       loadAutomationsData(false);
+      return;
+    }
+    if (event === 'task:woken' && payload?.taskId) {
+      refreshSnapshot();
+      toast(`定时唤醒：「${payload.title || '搁置任务'}」已恢复`, {
+        undoLabel: '查看',
+        onUndo: () => { ui.selectedId = payload.taskId; activatePanel('tasks'); renderAll(); },
+      });
+      return;
+    }
+    if (event === 'task:scheduled_fired' && payload?.taskId) {
+      refreshSnapshot();
+      toast(`预约开工：「${payload.title || '任务'}」已派发至 ${payload.stationName || '工位'}`, {
+        undoLabel: '查看',
+        onUndo: () => { ui.selectedId = payload.taskId; activatePanel('tasks'); renderAll(); },
+      });
+      return;
+    }
+    if (event === 'task:scheduled_failed' && payload?.taskId) {
+      refreshSnapshot();
+      toast(`预约开工失败：「${payload.title || '任务'}」${payload.error ? ' · ' + payload.error : ''}`, {
+        kind: 'warn',
+        undoLabel: '查看',
+        onUndo: () => { ui.selectedId = payload.taskId; activatePanel('tasks'); renderAll(); },
+      });
       return;
     }
     if (event === 'update:progress' && payload) {
@@ -22381,8 +22759,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeInlinePop();
     }
     const dtpPop = document.getElementById('dtPickerPop');
-    if (dtpPop?.classList.contains('open') && !e.target?.closest?.('#dtPickerPop, #shSelectPop, .dtp-input-wrap, [data-quick-due-btn], [data-inline-pop="due"], #btnBatchDue')) {
+    if (dtpPop?.classList.contains('open') && !e.target?.closest?.('#dtPickerPop, #shSelectPop, #shQuickPop, .dtp-input-wrap, [data-quick-due-btn], [data-inline-pop="due"], #btnBatchDue')) {
       closeDateTimePicker();
+    }
+    const quickPop = document.getElementById('shQuickPop');
+    if (quickPop?.classList.contains('open') && !e.target?.closest?.('#shQuickPop, #dtPickerPop, [data-shelve], [data-shelve-wake], [data-sched-badge], [data-inbox-quick-sched], #btnDispatchScheduleMenu')) {
+      closeShQuickPop();
+    }
+    const selPop = document.getElementById('selActPop');
+    if (selPop?.classList.contains('open') && !e.target?.closest?.('#selActPop')) {
+      hideSelActPop();
     }
     const pathPop = document.getElementById('pathActPop');
     if (pathPop?.classList.contains('open') && !e.target?.closest?.('#pathActPop, .t-path.is-clickable, .md-file-pill')) {
@@ -24294,7 +24680,596 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       updateSettingsDirtyIndicator();
     }
   });
+  // =========================================================================
+  // Micro-UX Suite: Snooze (#3), Scheduled Dispatch (#4), Saved Filters (#5), Selection Actions (#2)
+  // =========================================================================
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  function fmtLocalDateTimeStr(d) {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function fmtCompactScheduleTime(raw) {
+    if (!raw) return '';
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const d0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const dayDiff = Math.round((d0 - today0) / 86400000);
+    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    if (dayDiff === 0) return `今日 ${hm}`;
+    if (dayDiff === 1) return `明日 ${hm}`;
+    if (dayDiff === 2) return `后天 ${hm}`;
+    return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${hm}`;
+  }
+
+  function buildSnoozePresets() {
+    const now = new Date();
+    const out = [];
+    const plus1h = new Date(now.getTime() + 60 * 60 * 1000);
+    plus1h.setSeconds(0, 0);
+    out.push({ label: '1 小时后', date: plus1h, sub: `${pad2(plus1h.getHours())}:${pad2(plus1h.getMinutes())}` });
+
+    const today17 = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 17, 0, 0, 0);
+    if (today17.getTime() - now.getTime() > 15 * 60 * 1000) {
+      out.push({ label: '今天下午', date: today17, sub: '17:00' });
+    }
+    const tom930 = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 30, 0, 0);
+    out.push({ label: '明天上午', date: tom930, sub: '09:30' });
+
+    const daysToMon = ((8 - now.getDay()) % 7) || 7;
+    if (daysToMon > 1) {
+      const nextMon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysToMon, 9, 30, 0, 0);
+      out.push({ label: '下周一', date: nextMon, sub: `${pad2(nextMon.getMonth() + 1)}/${pad2(nextMon.getDate())} 09:30` });
+    }
+    return out;
+  }
+
+  function buildScheduleDispatchPresets() {
+    const now = new Date();
+    const out = [];
+    const plus1h = new Date(now.getTime() + 60 * 60 * 1000);
+    plus1h.setSeconds(0, 0);
+    out.push({ label: '1 小时后', date: plus1h, sub: `${pad2(plus1h.getHours())}:${pad2(plus1h.getMinutes())}` });
+
+    const today1830 = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 18, 30, 0, 0);
+    if (today1830.getTime() - now.getTime() > 15 * 60 * 1000) {
+      out.push({ label: '下班后', date: today1830, sub: '18:30' });
+    }
+    const tonight23 = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 0, 0, 0);
+    if (tonight23.getTime() - now.getTime() > 15 * 60 * 1000) {
+      out.push({ label: '今晚深夜', date: tonight23, sub: '23:00' });
+    }
+    const tom9 = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0, 0);
+    out.push({ label: '明天早间', date: tom9, sub: '09:00' });
+    return out;
+  }
+
+  let shQuickPopKey = '';
+  function closeShQuickPop() {
+    const pop = document.getElementById('shQuickPop');
+    if (!pop) return;
+    pop.classList.remove('open');
+    pop.setAttribute('aria-hidden', 'true');
+    shQuickPopKey = '';
+  }
+
+  function parsePickerLocalDateTime(val, defH = 9, defM = 30) {
+    const s = String(val || '').trim();
+    if (!s) return null;
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2}))?/.exec(s);
+    if (m) {
+      const y = Number(m[1]), mo = Number(m[2]) - 1, d = Number(m[3]);
+      const hh = m[4] != null ? Number(m[4]) : defH;
+      const mm = m[5] != null ? Number(m[5]) : defM;
+      const dt = new Date(y, mo, d, hh, mm, 0, 0);
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+    const dt = new Date(s.replace(' ', 'T'));
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  function resolveAnchorRect(anchor) {
+    if (!anchor) return null;
+    const el = typeof anchor.getBoundingClientRect === 'function' ? anchor : anchor.el;
+    if (el && typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      if (r && (r.width > 0 || r.height > 0)) return r;
+    }
+    if (typeof anchor.x === 'number' && typeof anchor.y === 'number') {
+      return { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y, width: 0, height: 0 };
+    }
+    return null;
+  }
+
+  function positionShQuickPop(pop, anchor, opts = {}) {
+    pop.style.visibility = 'hidden';
+    pop.style.animation = 'none';
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    pop.classList.add('open');
+    pop.setAttribute('aria-hidden', 'false');
+    const pw = pop.offsetWidth || 210;
+    const ph = pop.offsetHeight || 190;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const bottomReserve = 42; // Keep crisp clearance above bottom status bar
+    let x, y;
+    const r = resolveAnchorRect(anchor);
+    if (r && (r.width > 0 || r.height > 0)) {
+      x = r.right - pw;
+      if (x < 10) x = r.left;
+      if (x + pw > vw - 10) x = vw - pw - 10;
+      const spaceBelow = vh - r.bottom - bottomReserve;
+      const spaceAbove = r.top - 48;
+      const openUp = opts.preferUp ? (spaceAbove >= ph || spaceAbove > spaceBelow) : (spaceBelow < ph && spaceAbove > spaceBelow);
+      if (openUp) {
+        y = Math.max(46, r.top - ph - 6);
+      } else {
+        y = Math.min(vh - ph - bottomReserve, r.bottom + 6);
+      }
+    } else if (r) {
+      x = Math.min(vw - pw - 10, Math.max(10, r.left));
+      y = Math.min(vh - ph - bottomReserve, Math.max(46, r.top));
+    } else {
+      x = 120;
+      y = 120;
+    }
+    pop.style.left = `${Math.round(x)}px`;
+    pop.style.top = `${Math.round(y)}px`;
+    pop.style.visibility = '';
+    void pop.offsetWidth;
+    pop.style.animation = '';
+  }
+
+  function makeVirtualAnchor(x, y) {
+    return {
+      getBoundingClientRect: () => ({ left: x, right: x, top: y, bottom: y, width: 0, height: 0 }),
+    };
+  }
+
+  function toDateTimeAnchor(anchor) {
+    const r = resolveAnchorRect(anchor);
+    if (anchor && typeof anchor.getBoundingClientRect === 'function' && r && (r.width > 0 || r.height > 0)) return anchor;
+    if (anchor?.el && typeof anchor.el.getBoundingClientRect === 'function' && r && (r.width > 0 || r.height > 0)) return anchor.el;
+    return makeVirtualAnchor(r?.left || 240, r?.top || 140);
+  }
+
+  function openSnoozeMenu(anchor, taskIds, opts = {}) {
+    const pop = document.getElementById('shQuickPop');
+    const cleanIds = [...new Set((taskIds || []).filter(Boolean))];
+    if (!pop || !cleanIds.length) return;
+    const key = `snooze:${cleanIds.join(',')}:${opts.alreadyShelved ? 1 : 0}`;
+    if (pop.classList.contains('open') && shQuickPopKey === key) {
+      closeShQuickPop();
+      return;
+    }
+    shQuickPopKey = key;
+    const firstTask = (ui.snap?.tasks || []).find(x => x.id === cleanIds[0]);
+    const alreadyShelved = Boolean(opts.alreadyShelved || firstTask?.st === 'shelved');
+    const presets = buildSnoozePresets();
+
+    pop.innerHTML = `
+      <div class="sh-qp-hd"><span>${alreadyShelved ? '定时唤醒' : '搁置任务'}</span></div>
+      ${!alreadyShelved ? `<button type="button" class="sh-qp-item" data-qp-act="shelve-now"><span class="sh-qp-l">${ICONS.pause}<span>立即搁置</span></span><span class="sh-qp-sub">手动恢复</span></button><div class="sh-qp-sep"></div>` : ''}
+      ${presets.map((p, i) => `<button type="button" class="sh-qp-item" data-qp-preset="${i}"><span class="sh-qp-l">${ICONS.clock}<span>${esc(p.label)}唤醒</span></span><span class="sh-qp-sub">${esc(p.sub)}</span></button>`).join('')}
+      <div class="sh-qp-sep"></div>
+      <button type="button" class="sh-qp-item is-accent" data-qp-act="custom"><span class="sh-qp-l">${ICONS.calendar}<span>自定义唤醒时间…</span></span></button>
+      ${alreadyShelved && firstTask?.shelvedUntil ? `<button type="button" class="sh-qp-item is-danger" data-qp-act="clear-wake"><span class="sh-qp-l">${ICONS.close}<span>取消定时唤醒</span></span></button>` : ''}`;
+
+    positionShQuickPop(pop, anchor, opts);
+    pop.onclick = ev => {
+      const btn = ev.target.closest?.('.sh-qp-item');
+      if (!btn) return;
+      ev.stopPropagation();
+      const act = btn.dataset.qpAct;
+      const presetIdx = btn.dataset.qpPreset;
+      closeShQuickPop();
+      if (act === 'shelve-now') {
+        shelveTasksWithToast(cleanIds, '', '');
+      } else if (act === 'clear-wake') {
+        shelveTasksWithToast(cleanIds, '', '');
+      } else if (act === 'custom') {
+        const dtpAnchor = toDateTimeAnchor(anchor);
+        const defDate = firstTask?.shelvedUntil ? new Date(firstTask.shelvedUntil) : new Date(Date.now() + 2 * 3600 * 1000);
+        requestAnimationFrame(() => {
+          openDateTimePicker(dtpAnchor, {
+            key: 'snooze-custom:' + cleanIds[0],
+            title: '选择自动唤醒时间',
+            value: fmtLocalDateTimeStr(defDate),
+            defaultUseTime: true,
+            defaultHour: defDate.getHours(),
+            defaultMin: defDate.getMinutes(),
+            onCommit: val => {
+              const dt = parsePickerLocalDateTime(val, 9, 30);
+              if (!dt || dt.getTime() <= Date.now()) {
+                toast('请选择晚于当前的时间', 'warn');
+                return;
+              }
+              shelveTasksWithToast(cleanIds, dt.toISOString(), fmtCompactScheduleTime(dt.toISOString()));
+            },
+          });
+        });
+      } else if (presetIdx != null) {
+        const p = presets[Number(presetIdx)];
+        if (p) shelveTasksWithToast(cleanIds, p.date.toISOString(), fmtCompactScheduleTime(p.date.toISOString()));
+      }
+    };
+  }
+
+  async function submitScheduleDispatch(taskId, runAtDate, modeOpts = {}) {
+    if (!taskId || !runAtDate || ui.dispatchSubmitting) return;
+    if (runAtDate.getTime() <= Date.now() - 15000) {
+      toast('预约开工时间需晚于当前时间', 'warn');
+      return;
+    }
+    const mode = modeOpts.mode || 'quick';
+    let stationName = '';
+    let dispatchReq = null;
+    if (mode === 'modal') {
+      const built = collectDispatchModalPayload();
+      if (!built || !built.req) return;
+      dispatchReq = { ...built.req, taskIds: [taskId], strategy: 'single' };
+      stationName = built.station?.name || dispatchReq.stationId;
+    } else if (mode === 'edit') {
+      const tk = (ui.snap?.tasks || []).find(x => x.id === taskId);
+      if (tk?.scheduledDispatch && tk.scheduledDispatch.stationId) {
+        dispatchReq = { ...tk.scheduledDispatch, taskIds: [taskId], strategy: 'single' };
+        const stObj = (ui.snap?.stations || []).find(s => s.id === dispatchReq.stationId);
+        stationName = stObj?.name || tk.bayName || dispatchReq.stationId;
+      } else {
+        const built = buildQuickDispatchPayload(taskId, '', tk?.bay || '');
+        if (built.noStation) { toast('尚未检测到可用 AI 工位，请先前往设置配置', 'warn'); return; }
+        if (built.error || !built.req) { toast(built.error || '无法预约开工', 'warn'); return; }
+        dispatchReq = built.req;
+        stationName = built.station?.name || dispatchReq.stationId;
+      }
+    } else {
+      const built = buildQuickDispatchPayload(taskId, modeOpts.note || '', modeOpts.bay || '');
+      if (built.noStation) {
+        toast(isDevProfile() ? '尚未检测到可用 AI 工位，请先前往设置配置' : '尚未配置云端 AI 助手，请先前往设置配置', 'warn');
+        openSettingsModal(isDevProfile() ? 'stations' : 'profile');
+        return;
+      }
+      if (built.error || !built.req) { toast(built.error || '无法预约开工', 'warn'); return; }
+      dispatchReq = built.req;
+      stationName = built.station?.name || dispatchReq.stationId;
+    }
+
+    const prevTask = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const prevRunAt = prevTask?.scheduledDispatchAt || '';
+    const prevReq = prevTask?.scheduledDispatch || null;
+    ui.dispatchSubmitting = true;
+    try {
+      const iso = runAtDate.toISOString();
+      const res = await callBackend('scheduleDispatch', { taskId, runAt: iso, dispatch: dispatchReq });
+      localStorage.setItem('starhelm_last_bay', dispatchReq.stationId);
+      if (mode === 'modal') {
+        closeTermSlashMenu();
+        closeModalLayer($('#dispatchModal'));
+      }
+      delete ui.drafts['inq:' + taskId];
+      if (res?.snapshot) setSnapshot(res.snapshot);
+      const timeLbl = fmtCompactScheduleTime(iso);
+      toast(`已预约 ${timeLbl} 自动派发至 ${stationName}`, {
+        onUndo: async () => {
+          try {
+            if (prevRunAt && prevReq) {
+              const r2 = await callBackend('scheduleDispatch', { taskId, runAt: prevRunAt, dispatch: prevReq });
+              if (r2?.snapshot) setSnapshot(r2.snapshot);
+              toast('已恢复原预约时间');
+            } else {
+              setSnapshot(await callBackend('cancelScheduledDispatch', { taskId }));
+              toast('已取消预约开工');
+            }
+          } catch {}
+        },
+      });
+    } catch (err) {
+      toast('预约开工失败：' + (err?.message || err), 'warn');
+    } finally {
+      ui.dispatchSubmitting = false;
+    }
+  }
+
+  async function cancelScheduledDispatchWithToast(taskId) {
+    if (!taskId) return;
+    const prev = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const prevAt = prev?.scheduledDispatchAt || '';
+    const prevReq = prev?.scheduledDispatch || null;
+    await runGuardedAction('cancelSched:' + taskId, null, async () => {
+      try {
+        setSnapshot(await callBackend('cancelScheduledDispatch', { taskId }));
+        toast('已取消预约开工', {
+          onUndo: prevAt && prevReq ? async () => {
+            try {
+              const r = await callBackend('scheduleDispatch', { taskId, runAt: prevAt, dispatch: prevReq });
+              if (r?.snapshot) setSnapshot(r.snapshot);
+              toast('已恢复预约开工');
+            } catch {}
+          } : undefined,
+        });
+      } catch (err) {
+        toast('取消失败：' + (err?.message || err), 'warn');
+      }
+    });
+  }
+
+  function openScheduleDispatchMenu(anchor, taskId, opts = {}) {
+    const pop = document.getElementById('shQuickPop');
+    if (!pop || !taskId) return;
+    const key = `sched:${taskId}:${opts.mode || 'quick'}`;
+    if (pop.classList.contains('open') && shQuickPopKey === key) {
+      closeShQuickPop();
+      return;
+    }
+    shQuickPopKey = key;
+    const tk = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const presets = buildScheduleDispatchPresets();
+    const curLbl = tk?.scheduledDispatchAt ? fmtCompactScheduleTime(tk.scheduledDispatchAt) : '';
+
+    pop.innerHTML = `
+      <div class="sh-qp-hd"><span>${curLbl ? '调整预约开工' : '预约开工'}</span>${curLbl ? `<span class="sh-qp-sub">${esc(curLbl)}</span>` : ''}</div>
+      ${presets.map((p, i) => `<button type="button" class="sh-qp-item" data-qp-preset="${i}"><span class="sh-qp-l">${ICONS.clock}<span>${esc(p.label)}开工</span></span><span class="sh-qp-sub">${esc(p.sub)}</span></button>`).join('')}
+      <div class="sh-qp-sep"></div>
+      <button type="button" class="sh-qp-item is-accent" data-qp-act="custom"><span class="sh-qp-l">${ICONS.calendar}<span>自定义开工时间…</span></span></button>
+      ${tk?.scheduledDispatchAt ? `<button type="button" class="sh-qp-item is-danger" data-qp-act="cancel-sched"><span class="sh-qp-l">${ICONS.close}<span>取消预约开工</span></span></button>` : ''}`;
+
+    positionShQuickPop(pop, anchor, opts);
+    pop.onclick = ev => {
+      const btn = ev.target.closest?.('.sh-qp-item');
+      if (!btn) return;
+      ev.stopPropagation();
+      const act = btn.dataset.qpAct;
+      const presetIdx = btn.dataset.qpPreset;
+      closeShQuickPop();
+      if (act === 'cancel-sched') {
+        cancelScheduledDispatchWithToast(taskId);
+      } else if (act === 'custom') {
+        const dtpAnchor = toDateTimeAnchor(anchor);
+        const defDate = tk?.scheduledDispatchAt ? new Date(tk.scheduledDispatchAt) : new Date(Date.now() + 2 * 3600 * 1000);
+        requestAnimationFrame(() => {
+          openDateTimePicker(dtpAnchor, {
+            key: 'sched-custom:' + taskId,
+            title: '选择预约开工时间',
+            value: fmtLocalDateTimeStr(defDate),
+            defaultUseTime: true,
+            defaultHour: defDate.getHours(),
+            defaultMin: defDate.getMinutes(),
+            onCommit: val => {
+              const dt = parsePickerLocalDateTime(val, 9, 0);
+              if (!dt || dt.getTime() <= Date.now()) {
+                toast('请选择晚于当前的时间', 'warn');
+                return;
+              }
+              submitScheduleDispatch(taskId, dt, opts);
+            },
+          });
+        });
+      } else if (presetIdx != null) {
+        const p = presets[Number(presetIdx)];
+        if (p) submitScheduleDispatch(taskId, p.date, opts);
+      }
+    };
+  }
+
+  function commitSaveCurrentFilter() {
+    const f = currentSidebarFilterObj();
+    if (!isFilterObjNonEmpty(f)) { toast('当前没有生效的筛选条件', 'warn'); return; }
+    const inp = $('#sbPinFilterName');
+    const name = String(inp?.value || '').trim() || buildAutoSavedFilterName(f);
+    const sig = filterObjSig(f);
+    const existing = (ui.savedFilters || []).find(x => filterObjSig(x) === sig);
+    if (existing) {
+      existing.name = name;
+      ui.activeSavedFilterId = existing.id;
+    } else {
+      if ((ui.savedFilters || []).length >= 6) {
+        toast('最多可钉 6 个快捷标签', 'warn');
+        return;
+      }
+      const id = 'sf_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+      ui.savedFilters.push({ id, name, ...f });
+      ui.activeSavedFilterId = id;
+    }
+    ui.pinFilterNamingOpen = false;
+    ui.filterPanelOpen = false;
+    if ($('#sbPinFilterRow')) $('#sbPinFilterRow').style.display = 'none';
+    if ($('#sbFilterPanel')) $('#sbFilterPanel').classList.remove('open');
+    persistSavedFilters();
+    ui.lastQuickPillsSig = '';
+    renderSidebar();
+    toast(`已钉到快捷栏「${name}」`);
+  }
+
+  // Right-click on saved filter pill removes it quickly
+  $('#sbQuickPills')?.addEventListener('contextmenu', e => {
+    const pill = e.target.closest?.('[data-saved-filter]');
+    if (!pill) return;
+    e.preventDefault();
+    e.stopPropagation();
+    removeSavedFilter(pill.dataset.savedFilter);
+  });
+
+  // Output Selection Action Pill (#selActPop — Quote Follow-up / Split to Todo)
+  const SEL_ACTION_SCOPE = '.t3-msg-body, .review-md-body, .outcome-card-body, .cp-prompt-md, .inbox-sheet .md-body, .cmt-body, .comment-body, .step-raw';
+  const selActState = { text: '', taskId: '', timer: 0, creating: false };
+
+  function hideSelActPop() {
+    clearTimeout(selActState.timer);
+    selActState.timer = 0;
+    const pop = document.getElementById('selActPop');
+    if (!pop) return;
+    pop.classList.remove('open');
+    pop.setAttribute('aria-hidden', 'true');
+  }
+
+  function applySelectionQuoteToComposer(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return;
+    const clipped = text.length > 800 ? text.slice(0, 800).trimEnd() + '…' : text;
+    const quoted = clipped.split(/\r?\n/).map(l => `> ${l}`).join('\n') + '\n\n';
+    const tid = ui.selectedId || selActState.taskId || '';
+    const candidates = [
+      { el: $('#steerInput'), draftKey: tid ? 'steer:' + tid : '' },
+      { el: $('#inboxQuickInput'), draftKey: tid ? 'inq:' + tid : '' },
+      { el: $('#cpAnswerInput'), draftKey: tid ? 'cp:' + tid : '' },
+      { el: $('#rwFeedbackInput'), draftKey: tid ? 'rw:' + tid : '' },
+    ];
+    const hit = candidates.find(c => c.el && c.el.offsetParent !== null && !c.el.disabled);
+    if (!hit) {
+      copyTextSafe(quoted.trim());
+      toast('当前视图无追问输入框，已复制引用内容到剪贴板');
+      return;
+    }
+    const el = hit.el;
+    const cur = el.value || '';
+    const sep = cur.trim() ? (cur.endsWith('\n') ? '\n' : '\n\n') : '';
+    el.value = cur + sep + quoted;
+    if (hit.draftKey) {
+      ui.drafts[hit.draftKey] = el.value;
+      saveDrafts();
+    }
+    if (el.tagName === 'TEXTAREA') {
+      if (el.id === 'steerInput') autoGrowTextarea(el);
+      else { el.style.height = 'auto'; el.style.height = Math.min(96, Math.max(32, el.scrollHeight)) + 'px'; }
+    }
+    try { el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch {}
+    el.focus();
+    try { el.setSelectionRange(el.value.length, el.value.length); } catch {}
+  }
+
+  async function createTodoFromSelection(rawText, sourceTaskId) {
+    const text = String(rawText || '').trim();
+    if (!text || selActState.creating) return;
+    selActState.creating = true;
+    const firstLine = text.split(/\r?\n/).map(l => l.replace(/^[#>*\-\d.\s`]+/, '').trim()).find(Boolean) || text;
+    const title = firstLine.length > 48 ? firstLine.slice(0, 48).trimEnd() + '…' : firstLine;
+    const srcTask = (ui.snap?.tasks || []).find(x => x.id === (sourceTaskId || ui.selectedId));
+    const desc = srcTask
+      ? `${text}\n\n---\n摘自任务「${srcTask.title}」`
+      : text;
+    const prevIds = new Set((ui.snap?.tasks || []).map(x => x.id));
+    try {
+      const snap = await callBackend('createLocalTask', {
+        title,
+        description: desc,
+        due: '',
+        priority: 0,
+        isCodeTask: Boolean(srcTask?.isCodeTask),
+        targetSource: 'local',
+        projectId: '',
+        tags: [],
+        repoPath: srcTask?.repoPath || '',
+      });
+      if (snap) setSnapshot(snap);
+      const created = (snap?.tasks || []).find(x => !prevIds.has(x.id));
+      toast(`已拆为待办「${title}」`, created ? {
+        undoLabel: '查看',
+        onUndo: () => { ui.selectedId = created.id; activatePanel('tasks'); renderAll(); },
+      } : undefined);
+    } catch (err) {
+      toast('拆成待办失败：' + (err?.message || err), 'warn');
+    } finally {
+      selActState.creating = false;
+    }
+  }
+
+  function showSelActPopFromSelection() {
+    const pop = document.getElementById('selActPop');
+    if (!pop) return;
+    if (document.body.classList.contains('has-open-dock')) { hideSelActPop(); return; }
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) { hideSelActPop(); return; }
+    const text = String(sel.toString() || '').trim();
+    if (text.length < 2) { hideSelActPop(); return; }
+    const range = sel.getRangeAt(0);
+    const anc = range.commonAncestorContainer;
+    const hostEl = anc.nodeType === 1 ? anc : anc.parentElement;
+    if (!hostEl || hostEl.closest?.('input, textarea, [contenteditable="true"], .xterm, #selActPop, #shQuickPop, #dtPickerPop')) {
+      hideSelActPop();
+      return;
+    }
+    const scopeEl = hostEl.closest?.(SEL_ACTION_SCOPE);
+    if (!scopeEl) { hideSelActPop(); return; }
+    const topMod = document.body.classList.contains('has-open-modal') ? getTopOpenModal() : null;
+    if (topMod && !topMod.contains(scopeEl)) { hideSelActPop(); return; }
+    const rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) { hideSelActPop(); return; }
+
+    selActState.text = text;
+    selActState.taskId = ui.selectedId || '';
+    pop.classList.toggle('is-in-modal', Boolean(topMod));
+    pop.innerHTML = `
+      <button type="button" class="path-act-btn is-primary" data-sel-act="quote" title="引用选中内容到下方输入框">${ICONS.reply}<span>引用追问</span></button>
+      <span class="sel-act-sep" aria-hidden="true"></span>
+      <button type="button" class="path-act-btn" data-sel-act="todo" title="将选中内容一键拆为新待办">${ICONS.plus}<span>拆成待办</span></button>`;
+    pop.style.visibility = 'hidden';
+    pop.style.animation = 'none';
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    pop.classList.add('open');
+    pop.setAttribute('aria-hidden', 'false');
+
+    const pw = pop.offsetWidth || 176;
+    const ph = pop.offsetHeight || 30;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let x = rect.left + (rect.width - pw) / 2;
+    x = Math.max(10, Math.min(vw - pw - 10, x));
+    let y = rect.top - ph - 8;
+    if (y < 46) y = Math.min(vh - ph - 10, rect.bottom + 8);
+    pop.style.left = `${Math.round(x)}px`;
+    pop.style.top = `${Math.round(y)}px`;
+    pop.style.visibility = '';
+    void pop.offsetWidth;
+    pop.style.animation = '';
+  }
+
+  document.getElementById('selActPop')?.addEventListener('mousedown', e => {
+    // Keep browser selection intact until click handler executes
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  document.getElementById('selActPop')?.addEventListener('click', e => {
+    const btn = e.target.closest?.('[data-sel-act]');
+    if (!btn) return;
+    e.stopPropagation();
+    const act = btn.dataset.selAct;
+    const txt = selActState.text;
+    const tid = selActState.taskId;
+    hideSelActPop();
+    try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+    if (act === 'quote') applySelectionQuoteToComposer(txt);
+    else if (act === 'todo') createTodoFromSelection(txt, tid);
+  });
+
+  document.addEventListener('mouseup', e => {
+    if (e.button !== 0) return;
+    if (e.target?.closest?.('#selActPop, #shQuickPop, #dtPickerPop, #taskCtxMenu')) return;
+    clearTimeout(selActState.timer);
+    selActState.timer = setTimeout(showSelActPopFromSelection, 24);
+  });
+  document.addEventListener('keyup', e => {
+    if (!e.shiftKey && !e.key?.startsWith?.('Arrow')) return;
+    clearTimeout(selActState.timer);
+    selActState.timer = setTimeout(showSelActPopFromSelection, 40);
+  });
+  document.getElementById('mainStage')?.addEventListener('scroll', () => {
+    if (document.getElementById('selActPop')?.classList.contains('open')) hideSelActPop();
+  }, { capture: true, passive: true });
+
   document.addEventListener('keydown', e => {
+    if (e.target?.id === 'sbPinFilterName' && !e.isComposing && e.keyCode !== 229) {
+      if (e.key === 'Enter') { e.preventDefault(); commitSaveCurrentFilter(); return; }
+      if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation();
+        ui.pinFilterNamingOpen = false;
+        if ($('#sbPinFilterRow')) $('#sbPinFilterRow').style.display = 'none';
+        return;
+      }
+    }
     if (e.target?.id === 'inboxQuickInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       $('#btnInboxQuickRun')?.click();
