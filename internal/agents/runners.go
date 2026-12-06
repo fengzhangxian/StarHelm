@@ -4881,6 +4881,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	var steerGuardMs int64
 	var steerSentText string
 	var steerRetriedEnter bool
+	var lastEmittedScreen string
 
 	for {
 		if didInitialBackfill {
@@ -4951,8 +4952,9 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						accScreen = ""
 					}
 					lastScreen = fullScr
+					lastEmittedScreen = fullScr
 					lastScreenChangeAt = time.Now()
-					o.emit(AgentEvent{Kind: EventTermScreen, Screen: fullScr, ReplaceScreen: !inPicker, Summary: act})
+					o.emit(AgentEvent{Kind: EventTermScreen, Screen: fullScr, ReplaceScreen: !inPicker, PrependScroll: !inPicker, Summary: act})
 					if strings.EqualFold(stStr, "exited") {
 						if recovered, shouldReturn := tryRecoverClosedTerminal(true); recovered {
 							if shouldReturn {
@@ -5035,11 +5037,30 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 		}
 		if frame := formatOrcaScreen(resp.Result.Terminal.Tail); frame != "" {
 			inPicker = isOrcaTUIPickerScreen(frame)
-			// Track append-only PTY stream cursor so even if the user scrolls up in Orca Desktop (making --screen
-			// show an old viewport) or a burst outputs >1 screen between polls, we still capture the real stream delta!
+			rawFrameChanged := frame != lastScreen
+			// Transcript-First SSOT: whenever a structured local JSONL transcript exists (Antigravity / Claude / Codex),
+			// compose conversation body purely from the stat-cached JSONL + single-frame live footer dock (ZERO stitching!).
+			var emitPayload string
+			var replaceScreen bool
+			usedSSOT := false
+			if !inPicker {
+				metaMu.Lock()
+				resumeSnap := curResumeCmd
+				metaMu.Unlock()
+				if resumeSnap == "" {
+					resumeSnap = o.spec.OrcaResumeCmd
+				}
+				ssotCtx, ssotCancel := context.WithTimeout(o.ctx, 3*time.Second)
+				if ssotScr, ok := ResolveOrcaTranscriptScreen(ssotCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeSnap, frame); ok && ssotScr != "" {
+					emitPayload = ssotScr
+					replaceScreen = true
+					usedSSOT = true
+				}
+				ssotCancel()
+			}
 			curCursor := resp.Result.Terminal.LatestCursor
 			if !inPicker && curCursor.Valid {
-				if lastLatestCursor > 0 && curCursor.Value > lastLatestCursor+40 && !orcaScreensShareOverlap(lastScreen, frame) {
+				if !usedSSOT && lastLatestCursor > 0 && curCursor.Value > lastLatestCursor+40 && !orcaScreensShareOverlap(lastScreen, frame) {
 					dCtx, dCancel := context.WithTimeout(o.ctx, 3*time.Second)
 					dRaw, _, _ := runCmdSplitOutput(dCtx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--cursor", fmt.Sprintf("%d", lastLatestCursor), "--limit", "1000", "--json")
 					dCancel()
@@ -5051,9 +5072,16 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					lastLatestCursor = curCursor.Value
 				}
 			}
-			// Emit frame directly WITHOUT running MergeOrcaScreenHistory here so scheduler.handleAgentEvent
-			// is the SINGLE owner of MergeOrcaScreenHistory (eliminates 30-50MB/s double-merge GC churn!).
-			if frame != lastScreen {
+			if !usedSSOT {
+				emitPayload = frame
+				if !inPicker {
+					fMain, _ := splitOrcaScreenFooter(strings.Split(frame, "\n"))
+					if linesStartWithCLIBanner(fMain) {
+						replaceScreen = true
+					}
+				}
+			}
+			if rawFrameChanged || emitPayload != lastEmittedScreen {
 				lastScreenChangeAt = time.Now()
 				if !inPicker {
 					frameMain, _ := splitOrcaScreenFooter(strings.Split(frame, "\n"))
@@ -5064,12 +5092,17 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					accScreen = curMain
 				}
 				lastScreen = frame
-				activity := extractOrcaCurrentActivity(resp.Result.Terminal.Tail)
-				o.emit(AgentEvent{
-					Kind:    EventTermScreen,
-					Screen:  frame,
-					Summary: activity,
-				})
+				if emitPayload != lastEmittedScreen {
+					lastEmittedScreen = emitPayload
+					activity := extractOrcaCurrentActivity(resp.Result.Terminal.Tail)
+					o.emit(AgentEvent{
+						Kind:          EventTermScreen,
+						Screen:        emitPayload,
+						ReplaceScreen: replaceScreen,
+						PrependScroll: false,
+						Summary:       activity,
+					})
+				}
 				if waitingNotified {
 					// Immediately refresh waiting checkpoint options when new TUI question lines finish rendering
 					emitWaitingCheckpoint(waitingStateKind)
@@ -5261,22 +5294,21 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 							}
 							fCancel()
 						}
-						// Reconcile the completed turn with the authoritative local transcript (when available) so wide
-						// Markdown tables, links, and multi-turn scrollback render losslessly without ConPTY wrap artifacts.
+						// Final SSOT reconciliation with the authoritative local transcript (when available) so the completed
+						// turn always ends cleanly from pure JSONL + live dock with zero stitching artifacts.
 						if !o.isStopped() && !isOrcaTUIPickerScreen(lastScreen) && (resumeCmdFinal != "" || strings.TrimSpace(o.spec.TaskID) != "") {
 							tCtx, tCancel := context.WithTimeout(o.ctx, 4*time.Second)
-							transcriptHist := loadOrcaTranscriptHistory(tCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeCmdFinal, lastScreen)
+							reconciled, ok := ResolveOrcaTranscriptScreen(tCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeCmdFinal, lastScreen)
 							tCancel()
-							if transcriptHist != "" {
-								if reconciled := combineOrcaTranscriptWithLiveFrame(transcriptHist, lastScreen); reconciled != "" && reconciled != lastScreen {
-									lastScreen = reconciled
-									o.emit(AgentEvent{
-										Kind:          EventTermScreen,
-										Screen:        reconciled,
-										ReplaceScreen: true,
-										Summary:       extractOrcaCurrentActivity(lastTail),
-									})
-								}
+							if ok && reconciled != "" && reconciled != lastEmittedScreen {
+								lastEmittedScreen = reconciled
+								o.emit(AgentEvent{
+									Kind:          EventTermScreen,
+									Screen:        reconciled,
+									ReplaceScreen: true,
+									PrependScroll: false,
+									Summary:       extractOrcaCurrentActivity(lastTail),
+								})
 							}
 						}
 						sum := truncateMarkdown(lastAgentMsg, 16000)
@@ -7239,6 +7271,12 @@ func isOrcaTUIPickerScreen(screen string) bool {
 		}
 		checked++
 		low := strings.ToLower(tr)
+		// Interactive ask_question / approval checkpoints are NOT slash-command pickers (/mcp, /model, /resume):
+		// never let them hijack livePickerScreens, hide the transcript, or suppress checkpoint wakeups!
+		if orcaTUIQuestionHeaderRe.MatchString(tr) || strings.Contains(low, "write-in...") ||
+			strings.Contains(low, "esc skip") || strings.Contains(low, "enter submit") {
+			return false
+		}
 		if isOrcaTransientPickerLine(tr) {
 			if strings.HasPrefix(low, "keyboard:") || strings.Contains(low, "(tab to cycle)") ||
 				strings.Contains(low, "loading conversations") || strings.Contains(low, "type to search conversations") ||
@@ -10044,8 +10082,10 @@ func isScrolledUpOrcaViewport(prevMain, newMain []string) bool {
 	return false
 }
 
-// combineOrcaTranscriptWithLiveFrame keeps the authoritative Turn 1..N transcript intact and appends ONLY
-// the live terminal's bottom status footer (plus genuinely newer tail lines if mid-stream, never a scrolled-up duplicate).
+// combineOrcaTranscriptWithLiveFrame uses the authoritative Turn 1..N structured transcript as the
+// SINGLE source of truth for conversation body, appends strictly post-anchor unflushed live lines
+// ONLY when verified overlap exists (never falling back to MergeOrcaScreenHistory), and appends
+// single-frame live footer/status chrome.
 func combineOrcaTranscriptWithLiveFrame(transcriptHist, curScreen string) string {
 	transcriptHist = strings.TrimSpace(transcriptHist)
 	curScreen = strings.TrimSpace(curScreen)
@@ -10055,16 +10095,18 @@ func combineOrcaTranscriptWithLiveFrame(transcriptHist, curScreen string) string
 	if curScreen == "" {
 		return transcriptHist
 	}
-	tLines := strings.Split(transcriptHist, "\n")
-	tMain, _ := splitOrcaScreenFooter(tLines)
+	tMain, _ := splitOrcaScreenFooter(strings.Split(transcriptHist, "\n"))
+	if len(tMain) == 0 {
+		return curScreen
+	}
 	curMain, curFooter := splitOrcaScreenFooter(strings.Split(curScreen, "\n"))
 	curMain = stripOrcaTransientStreamingLines(curMain)
-
 	if stitched, ok := alignNormalizedTranscriptAndLiveMain(tMain, curMain); ok {
-		combined := make([]string, 0, len(stitched)+len(curFooter))
+		cleanFooter := cleanOrcaSingleFrameFooter(curFooter)
+		combined := make([]string, 0, len(stitched)+len(cleanFooter))
 		combined = append(combined, stitched...)
-		if len(curFooter) > 0 {
-			combined = append(combined, curFooter...)
+		if len(cleanFooter) > 0 {
+			combined = append(combined, cleanFooter...)
 		}
 		return formatOrcaTranscriptScreen(combined)
 	}
@@ -10073,7 +10115,7 @@ func combineOrcaTranscriptWithLiveFrame(transcriptHist, curScreen string) string
 	if linesStartWithCLIBanner(curMain) {
 		return curScreen
 	}
-	return MergeOrcaScreenHistory(transcriptHist, curScreen)
+	return ComposeOrcaTranscriptScreen(tMain, curScreen)
 }
 
 func upgradeToFullTranscriptPath(fp string) string {
@@ -10441,7 +10483,9 @@ func isTranscriptSystemWrapperOnly(s string) bool {
 	tr := strings.TrimSpace(s)
 	return tr == "" ||
 		(strings.HasPrefix(tr, "<environment_context>") && strings.HasSuffix(tr, "</environment_context>")) ||
-		(strings.HasPrefix(tr, "<system-reminder>") && strings.HasSuffix(tr, "</system-reminder>"))
+		(strings.HasPrefix(tr, "<system-reminder>") && strings.HasSuffix(tr, "</system-reminder>")) ||
+		(strings.HasPrefix(tr, "<SYSTEM_MESSAGE>") && strings.HasSuffix(tr, "</SYSTEM_MESSAGE>")) ||
+		(strings.HasPrefix(tr, "<CONTEXT_SUMMARY>") && strings.HasSuffix(tr, "</CONTEXT_SUMMARY>"))
 }
 
 // parseAgentTranscriptLines reads a local Antigravity, Claude Code, or Codex JSONL transcript and formats
@@ -10658,9 +10702,19 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 				}
 			}
 		case "response_item":
-			// Codex rollout JSONL turn
+			// Codex rollout JSONL turn (messages + tool calls)
 			pl, _ := ev["payload"].(map[string]any)
-			if pl == nil || pl["type"] != "message" {
+			if pl == nil {
+				return true
+			}
+			plType, _ := pl["type"].(string)
+			if plType == "function_call" || plType == "custom_tool_call" {
+				if name, _ := pl["name"].(string); strings.TrimSpace(name) != "" {
+					recordTools([]string{strings.TrimSpace(name)}, 1)
+				}
+				return true
+			}
+			if plType != "message" {
 				return true
 			}
 			role, _ := pl["role"].(string)

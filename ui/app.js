@@ -4316,6 +4316,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!s) return false;
     // Live subagent status rows can carry long thinking previews (>120 chars) and punctuation; match them first!
     if (s.length <= 420 && (/^[\s│|]*[●○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\u2800-\u28FF]\s*Agent\([^)]*\)/i.test(s) || /^>\s*[│|]\s*[●○]\s*Agent\(/i.test(s))) return true;
+    // Live trailing Braille spinner thought/status ticks (e.g. `⠇ Analyzing... 4s`) belong in #termActivityBar so
+    // ticking timers never trigger full #termScreenBody innerHTML rebuilds or break text selection!
+    if (s.length <= 240 && /^[\s│|]*[\u2800-\u28FF]\s+\S/.test(s) && !/\b\d+\/\d+\s+steps\s*·/i.test(s) && !/。/.test(s)) return true;
     if (s.length > 120 || /。/.test(s)) return false;
     if (/^[└╰│|]?\s*tip:/i.test(s)) return true;
     // Exclude Markdown bullets (`•`, `*`) and colons (`:`) from spinner glyphs so real list items are never peeled out!
@@ -4566,6 +4569,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         activityLines.unshift(tr);
         rawLines.pop();
         continue;
+      }
+      // Handle 2-line wrapped trailing Braille spinner (e.g. `⠇ Analyzing...\n  across target items.... 6s`)
+      if (rawLines.length >= 2 && tr.length <= 200 && !tr.includes('。') &&
+          !(/^[\s│|]*[●○◯◌◐◑◒◓▸▾▶▼✓✔✗✘>❯│├└╰╭┌─━═#`~\u2800-\u28FF]/.test(tr)) &&
+          /(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(tr)) {
+        const prevTr = stripAnsiPlain(rawLines[rawLines.length - 2]).trim();
+        if (prevTr.length <= 240 && /^[\u2800-\u28FF]\s+\S/.test(prevTr) && !/\b\d+\/\d+\s+steps\s*·/i.test(prevTr) && !prevTr.includes('。')) {
+          activityLines.unshift(`${prevTr} ${tr}`);
+          rawLines.pop();
+          rawLines.pop();
+          continue;
+        }
       }
       if ((peeledPromptBox || activityLines.length) && isTermRuleLine(tr)) {
         rawLines.pop();
@@ -6315,19 +6330,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       while (lastNonBlankIdx >= 0 && !stripAnsiPlain(withoutQ[lastNonBlankIdx] || '').trim()) lastNonBlankIdx--;
       const finalDeduped = [];
       let prevWasMore = false;
+      let prevProseNorm = '';
+      let inCodeFenceDedup = false;
       for (let k = 0; k < withoutQ.length; k++) {
-        const tr = stripAnsiPlain(withoutQ[k] || '').trim();
+        const rawK = withoutQ[k] || '';
+        const tr = stripAnsiPlain(rawK).trim();
+        if (/^(?:`{3,}|~{3,})/.test(tr)) {
+          inCodeFenceDedup = !inCodeFenceDedup;
+          prevProseNorm = '';
+          prevWasMore = false;
+          finalDeduped.push(rawK);
+          continue;
+        }
+        if (inCodeFenceDedup) {
+          finalDeduped.push(rawK);
+          continue;
+        }
         if (isChecklistMoreLine(tr)) {
           if (prevWasMore) continue;
           prevWasMore = true;
-          finalDeduped.push(withoutQ[k]);
+          prevProseNorm = '';
+          finalDeduped.push(rawK);
           continue;
         }
         if (tr) prevWasMore = false;
         if (k < lastNonBlankIdx && isBrailleSpinnerLine(tr) && isEphemeralSpinnerBody(tr.slice(1).trim())) {
           continue;
         }
-        finalDeduped.push(withoutQ[k]);
+        // Self-heal already-persisted legacy indent-drift duplicate prose lines (e.g. 0-space transcript line + 2-space TUI line)
+        if (tr.length >= 12 && !/^[>❯│║┌╭└╰├┼─━═|•*\-+]\s?/.test(tr) && !/^\d+\.\s/.test(tr)) {
+          if (tr === prevProseNorm) continue;
+          prevProseNorm = tr;
+        } else if (tr) {
+          prevProseNorm = '';
+        }
+        finalDeduped.push(rawK);
       }
       seg = finalDeduped;
       // Collapse excessive consecutive blank lines (>1) for crisp visual rhythm

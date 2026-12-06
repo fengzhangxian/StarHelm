@@ -63,7 +63,8 @@ type AgentEvent struct {
 	RunID          string // optional stamped runID from warm-reusable sessions (e.g. NativePTYHandle)
 	Step           *domain.StepEvent
 	Screen         string // full rendered native terminal screen snapshot (for Orca / TUI agents)
-	ReplaceScreen  bool   // true when Screen is an authoritative full-history backfill rather than a viewport delta
+	ReplaceScreen  bool   // true when Screen is an authoritative SSOT snapshot (skip MergeOrcaScreenHistory stitching)
+	PrependScroll  bool   // true ONLY when older history was prepended at the top (anchors viewport scrollTop)
 	PtyData        []byte // raw ANSI/UTF-8 bytes from a StarHelm-managed native PTY
 	PtySeq         uint64 // monotonic byte sequence end for RingBuffer synchronization
 	PtyReset       bool   // true when frontend xterm should clear before writing PtyData

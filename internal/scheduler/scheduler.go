@@ -2905,7 +2905,14 @@ func (s *Scheduler) syncFocusedTaskSilent(ctx context.Context, taskID string) {
 			prevRev := s.liveScreenRev[taskID]
 			s.mu.Unlock()
 			prevBase := s.loadLiveScreenBase(ctx, taskID)
-			merged := agents.MergeOrcaScreenHistory(prevBase, scr)
+			var merged string
+			ssotCtx, ssotCancel := context.WithTimeout(ctx, 3*time.Second)
+			if ssotScr, ok := agents.ResolveOrcaTranscriptScreen(ssotCtx, stationExe, sid, taskID, t.OrcaResumeCmd, scr); ok && ssotScr != "" {
+				merged = ssotScr
+			} else {
+				merged = agents.MergeOrcaScreenHistory(prevBase, scr)
+			}
+			ssotCancel()
 			shouldPersist := false
 			shouldEmit := false
 			s.mu.Lock()
@@ -3212,11 +3219,26 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	syncPrevRev := s.liveScreenRev[taskID]
 	s.mu.Unlock()
 	if info.LiveScreen != "" && !agents.IsOrcaTUIPickerScreen(info.LiveScreen) {
-		prevScr := s.loadLiveScreenBase(persistCtx, taskID)
-		if prevScr != "" {
-			mergedSyncScreen = agents.MergeOrcaScreenHistory(prevScr, info.LiveScreen)
-		} else {
-			mergedSyncScreen = info.LiveScreen
+		resumeForSSOT := info.OrcaResumeCmd
+		if resumeForSSOT == "" {
+			resumeForSSOT = t.OrcaResumeCmd
+		}
+		sidForSSOT := info.SessionID
+		if sidForSSOT == "" {
+			sidForSSOT = t.SessionID
+		}
+		if t.StationID == domain.StationOrca {
+			if ssotScr, ok := agents.ResolveOrcaTranscriptScreen(persistCtx, exePath, sidForSSOT, taskID, resumeForSSOT, info.LiveScreen); ok && ssotScr != "" {
+				mergedSyncScreen = ssotScr
+			}
+		}
+		if mergedSyncScreen == "" {
+			prevScr := s.loadLiveScreenBase(persistCtx, taskID)
+			if prevScr != "" {
+				mergedSyncScreen = agents.MergeOrcaScreenHistory(prevScr, info.LiveScreen)
+			} else {
+				mergedSyncScreen = info.LiveScreen
+			}
 		}
 	}
 
@@ -4027,6 +4049,10 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 		var exitedClean bool
 		var triggeredActiveSync bool
 		var lastSeenGen uint64
+		var burstResumeCmd string
+		if meta, mErr := s.store.GetTaskMeta(context.Background(), taskID); mErr == nil && meta != nil {
+			burstResumeCmd = meta.OrcaResumeCmd
+		}
 		defer func() {
 			s.mu.Lock()
 			if !exitedClean {
@@ -4102,10 +4128,10 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 			screen, summary, _, rErr := agents.ReadOrcaTerminalScreen(rCtx, exePath, curSID)
 			rCancel()
 			if rErr == nil && screen != "" {
-				if screen == lastRawScreen {
-					continue
-				}
 				if agents.IsOrcaTUIPickerScreen(screen) {
+					if screen == lastRawScreen {
+						continue
+					}
 					s.mu.Lock()
 					genValid := !s.quitting.Load() && s.termBurstActive[taskID] && s.termBurstGen[taskID] == curGen
 					if genValid {
@@ -4126,16 +4152,34 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 						})
 					}
 				} else {
+					var merged string
+					usedSSOT := false
+					ssotCtx, ssotCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					if ssotScr, ok := agents.ResolveOrcaTranscriptScreen(ssotCtx, exePath, curSID, taskID, burstResumeCmd, screen); ok && ssotScr != "" {
+						merged = ssotScr
+						usedSSOT = true
+					}
+					ssotCancel()
+					if usedSSOT && merged == lastEmitted {
+						lastRawScreen = screen
+						continue
+					}
+					if !usedSSOT && screen == lastRawScreen {
+						continue
+					}
 					s.mu.Lock()
 					burstPrevRev := s.liveScreenRev[taskID]
 					s.mu.Unlock()
-					latestPrev := s.loadLiveScreenBase(context.Background(), taskID)
-					// Merge outside global s.mu so 512KB screen stitching never blocks Snapshot/SendTerminalInput!
-					merged := agents.MergeOrcaScreenHistory(latestPrev, screen)
+					var latestPrev string
+					if !usedSSOT {
+						latestPrev = s.loadLiveScreenBase(context.Background(), taskID)
+						// Merge outside global s.mu so 512KB screen stitching never blocks Snapshot/SendTerminalInput!
+						merged = agents.MergeOrcaScreenHistory(latestPrev, screen)
+					}
 					canUpdate := false
 					s.mu.Lock()
 					if !s.quitting.Load() && s.sessions[taskID] == nil && s.termBurstActive[taskID] && s.termBurstGen[taskID] == curGen {
-						if s.liveScreenRev[taskID] != burstPrevRev && s.liveScreens[taskID] != "" {
+						if !usedSSOT && s.liveScreenRev[taskID] != burstPrevRev && s.liveScreens[taskID] != "" {
 							newestBase := s.liveScreens[taskID]
 							s.mu.Unlock()
 							merged = agents.MergeOrcaScreenHistory(newestBase, screen)
@@ -6391,7 +6435,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				if focused {
 					minInterval = 80 * time.Millisecond
 				}
-				shouldEmitScreen := ev.ReplaceScreen || agents.IsOrcaTUIPickerScreen(ev.Screen) || now.Sub(s.lastScreenEmit[taskID]) >= minInterval
+				shouldEmitScreen := ev.PrependScroll || agents.IsOrcaTUIPickerScreen(ev.Screen) || now.Sub(s.lastScreenEmit[taskID]) >= minInterval
 				if shouldEmitScreen {
 					s.lastScreenEmit[taskID] = now
 				}
@@ -6401,7 +6445,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						"taskId":  taskID,
 						"screen":  emitScreen,
 						"summary": ev.Summary,
-						"prepend": ev.ReplaceScreen,
+						"prepend": ev.PrependScroll,
 					})
 				}
 			}
