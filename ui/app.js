@@ -6059,9 +6059,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<div class="term-quote-block">${body}</div>`;
   }
 
-  function renderTermMainLinesHTML(lines, isRunning) {
+  function isQuestionOrApprovalTUIPanel(panelLines) {
+    if (!Array.isArray(panelLines) || panelLines.length < 3) return false;
+    const trimmed = panelLines.map(l => stripAnsiPlain(l || '').trim()).filter(Boolean);
+    if (!trimmed.length) return false;
+    // Never classify slash-command / MCP / model / resume / settings pickers as Question prompts
+    if (trimmed.some(tr => TUI_MODAL_HEADING_RE.test(tr) || /\(tab to cycle\)|^\[\d+-\d+\s+of\s+\d+\s+items?\]$/i.test(tr))) {
+      return false;
+    }
+    const hasQHead = trimmed.some(tr => /^Question(?:\s+\d+\/\d+\s*[:：].*)?$/i.test(tr) || /^\?\s+\S/.test(tr));
+    const hasNumOpt = trimmed.some(tr => /^(?:[>❯▶●○]\s*)?\d+\.\s+(?:\[[ xX✓✔]\]\s*)?\S/.test(tr));
+    const hasQFooter = trimmed.some(tr => /(?:enter\s+(?:Submit|Select)|esc\s+Skip|←\s*Back\s*·\s*→\s*Next|Space\s+to\s+toggle)/i.test(tr));
+    const hasQMarker = trimmed.some(tr => /Write-in\.\.\.|\(Recommended\)|\[[ xX]\]/.test(tr));
+    if (hasQHead && (hasNumOpt || hasQMarker)) return true;
+    if (hasQFooter && hasNumOpt && hasQMarker) return true;
+    return false;
+  }
+
+  function renderTermMainLinesHTML(lines, isRunning, opts) {
+    const hideInterceptedQuestion = Boolean(opts && opts.hideInterceptedQuestion);
     const tui = extractTermTUIPanel(lines);
-    const renderPlainRun = seg => {
+    const renderPlainRun = (seg, hasTrailingContent) => {
       // Collapse consecutive blinking `●`/`○`/Braille-spinner active tool/timer redraws,
       // superseded thought previews (`⠇ Initial... 1s..7s` -> `○ Thought for 18.3s`),
       // buried `⠋ Running command... Ns` spinners, and `●/○ Running (...)` superseded by `● Ran ...`!
@@ -6224,16 +6242,92 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         dedupPrompts.push(deduped[k]);
       }
 
-      // 6. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
-      let lastNonBlankIdx = dedupPrompts.length - 1;
-      while (lastNonBlankIdx >= 0 && !stripAnsiPlain(dedupPrompts[lastNonBlankIdx] || '').trim()) lastNonBlankIdx--;
-      const finalDeduped = [];
+      // 6. Strip redundant interactive CLI Question TUI widgets (`Question N/M:` / `? ...` + options + `↑/↓ Navigate`):
+      //    - Buried/historical Question blocks (substantive output already appeared below) are ALWAYS stripped.
+      //    - Live trailing Question blocks are stripped ONLY when the external modal intercepted them (`hideInterceptedQuestion`);
+      //      if external modal did NOT intercept, keep rendering them so the user isn't left blind!
+      const unwrapBoxTrim = s => {
+        let tr = stripAnsiPlain(s || '').trim();
+        if (tr.startsWith('│') && tr.endsWith('│') && tr.length >= 2) tr = tr.slice(1, -1).trim();
+        else if (tr.startsWith('║') && tr.endsWith('║') && tr.length >= 2) tr = tr.slice(1, -1).trim();
+        return tr;
+      };
+      const isQHead = tr => /^(?:Question\s+\d+\/\d+\s*[:：]|\?\s+\S)/i.test(tr);
+      const isQOpt = tr => /^(?:[>❯●○]\s*)?\d+\.\s+(?:\[[ xX✓✔]\]\s*)?\S/.test(tr);
+      const isQNav = tr => /(?:↑\/↓\s*Navigate|enter\s+(?:Submit|Select)|esc\s+Skip|Enter\s+to\s+select|Esc\s+to\s+cancel|Space\s+to\s+toggle)/i.test(tr);
+      const isRule = tr => /^[-─━═]{12,}$/.test(tr) || (/^[╭┌].+[╮┐]$/.test(tr) && tr.length >= 10) || (/^[╰└].+[╯┘]$/.test(tr) && tr.length >= 10);
+      const dropQ = new Uint8Array(dedupPrompts.length);
       for (let k = 0; k < dedupPrompts.length; k++) {
-        const tr = stripAnsiPlain(dedupPrompts[k] || '').trim();
+        const tr = unwrapBoxTrim(dedupPrompts[k]);
+        if (!isQHead(tr)) continue;
+        let endK = k, hasOpt = false, hasTui = false;
+        for (let j = k + 1; j < dedupPrompts.length && j - k <= 36; j++) {
+          const tj = unwrapBoxTrim(dedupPrompts[j]);
+          if (!tj) continue;
+          if (isRule(tj)) { endK = j; if (hasTui) break; continue; }
+          if (isQNav(tj)) {
+            hasTui = true; endK = j;
+            if (j + 1 < dedupPrompts.length && isRule(unwrapBoxTrim(dedupPrompts[j + 1]))) endK = j + 1;
+            break;
+          }
+          if (isQOpt(tj)) {
+            hasOpt = true;
+            if (/^[>❯]/.test(tj) || /Write-in\.\.\.|\(Recommended\)|\[[ xX]\]/.test(tj)) hasTui = true;
+            endK = j;
+            continue;
+          }
+          if (/^[●○▸▾\u2800-\u28FF]/.test(tj) || isQHead(tj)) break;
+          if (!hasOpt && j - k <= 6) { endK = j; continue; }
+          if (hasOpt && !/^[>❯]\s/.test(tj)) { endK = j; continue; }
+          break;
+        }
+        if (hasOpt && hasTui) {
+          let isBuried = Boolean(hasTrailingContent);
+          if (!isBuried) {
+            for (let m = endK + 1; m < dedupPrompts.length; m++) {
+              const tm = unwrapBoxTrim(dedupPrompts[m]);
+              if (tm && !isRule(tm)) { isBuried = true; break; }
+            }
+          }
+          if (!isBuried && !hideInterceptedQuestion) {
+            k = endK;
+            continue;
+          }
+          let startK = k;
+          for (let b = k - 1; b >= Math.max(0, k - 4); b--) {
+            const tb = unwrapBoxTrim(dedupPrompts[b]);
+            if (!tb || isRule(tb) || /^Question$/i.test(tb)) startK = b;
+            else break;
+          }
+          for (let d = startK; d <= endK; d++) dropQ[d] = 1;
+          k = endK;
+        }
+      }
+      const withoutQ = [];
+      for (let k = 0; k < dedupPrompts.length; k++) {
+        if (!dropQ[k]) withoutQ.push(dedupPrompts[k]);
+      }
+
+      // 7. Collapse consecutive duplicate checklist overflow lines (`⋮ 2 more` ×N -> 1)
+      //    and strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
+      const isChecklistMoreLine = tr => /^(?:⋮|…|\.{3})\s*\d+\s+more\b/i.test(tr);
+      let lastNonBlankIdx = withoutQ.length - 1;
+      while (lastNonBlankIdx >= 0 && !stripAnsiPlain(withoutQ[lastNonBlankIdx] || '').trim()) lastNonBlankIdx--;
+      const finalDeduped = [];
+      let prevWasMore = false;
+      for (let k = 0; k < withoutQ.length; k++) {
+        const tr = stripAnsiPlain(withoutQ[k] || '').trim();
+        if (isChecklistMoreLine(tr)) {
+          if (prevWasMore) continue;
+          prevWasMore = true;
+          finalDeduped.push(withoutQ[k]);
+          continue;
+        }
+        if (tr) prevWasMore = false;
         if (k < lastNonBlankIdx && isBrailleSpinnerLine(tr) && isEphemeralSpinnerBody(tr.slice(1).trim())) {
           continue;
         }
-        finalDeduped.push(dedupPrompts[k]);
+        finalDeduped.push(withoutQ[k]);
       }
       seg = finalDeduped;
       // Collapse excessive consecutive blank lines (>1) for crisp visual rhythm
@@ -6436,8 +6530,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       while (out.length && out[out.length - 1] === '<div class="term-line is-blank"></div>') out.pop();
       return out.join('');
     };
-    if (!tui) return renderPlainRun(lines);
-    return renderPlainRun(tui.beforeLines) + renderTermTUIPanelHTML(tui.panelLines) + renderPlainRun(tui.afterLines);
+    if (!tui) return renderPlainRun(lines, false);
+    if (hideInterceptedQuestion && isQuestionOrApprovalTUIPanel(tui.panelLines)) {
+      const beforeClean = tui.beforeLines.slice();
+      while (beforeClean.length) {
+        const tb = stripAnsiPlain(beforeClean[beforeClean.length - 1] || '').trim();
+        if (!tb || /^[-─━═]{12,}$/.test(tb) || /^Question$/i.test(tb)) beforeClean.pop();
+        else break;
+      }
+      return renderPlainRun(beforeClean, true) + renderPlainRun(tui.afterLines, false);
+    }
+    return renderPlainRun(tui.beforeLines, true) + renderTermTUIPanelHTML(tui.panelLines) + renderPlainRun(tui.afterLines, false);
   }
 
   function autoGrowTextarea(el) {
@@ -6509,7 +6612,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return out;
   }
 
-  function renderNativeTerminalParts(screen, isRunning, maxLines, prevMainSig, skipBodyHtml) {
+  function renderNativeTerminalParts(screen, isRunning, maxLines, prevMainSig, skipBodyHtml, hideInterceptedQuestion) {
     const dock = parseNativeTermDock(screen);
     let lines = normalizeTermMainLines(dock.mainLines);
     if (maxLines && lines.length > maxLines) {
@@ -6539,14 +6642,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       while (lines.length && !stripAnsiPlain(lines[0] || '').trim()) lines.shift();
       if (openFenceLine) lines.unshift(openFenceLine);
     }
-    const mainSig = fastHashStr(lines.join('\n')) + '|' + (isRunning ? '1' : '0');
+    const hideQ = Boolean(hideInterceptedQuestion);
+    const mainSig = fastHashStr(lines.join('\n')) + '|' + (isRunning ? '1' : '0') + '|' + (hideQ ? 'hq1' : 'hq0');
     const unchanged = Boolean(prevMainSig && mainSig === prevMainSig);
     return {
       lines,
       bodyHtml: (unchanged || skipBodyHtml)
         ? null
         : (lines.length
-          ? renderTermMainLinesHTML(lines, isRunning)
+          ? renderTermMainLinesHTML(lines, isRunning, { hideInterceptedQuestion: hideQ })
           : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`),
       mainSig,
       footerText: dock.footerText,
@@ -6567,6 +6671,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (isTermAsciiTableLine(rawLine) || parseTermBoxTopBorder(ts) || isTermBoxBottomBorder(ts) || isTermBoxSideLine(ts)) return false;
     if (/^\s*(?:`{3,}|~{3,})/.test(ts) || isTermPromptStartLine(rawLine) || /^\s*│(?:\s+|$)/.test(ts) || /^\s*[\uE0B0-\uE0B7]/.test(ts) || /^\s{2,}>\s+/.test(ts)) return false;
     if (tt === '●' || tt === '○' || /^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+\S/.test(tt)) return false;
+    if (/^(?:Question(?:\s+\d+\/\d+\s*[:：].*)?|(?:⋮|…|\.{3})\s*\d+\s+more\b)/i.test(tt)) return false;
     return true;
   }
   function tryIncrementalAppendTermLines(termBody, nextLines, isRunning) {
@@ -6695,7 +6800,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>`;
     }
     const isRunning = t.st === 'running';
-    const parts = renderNativeTerminalParts(t.liveScreen || '', isRunning, 0);
+    const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
+    const parts = renderNativeTerminalParts(t.liveScreen || '', isRunning, 0, '', false, hideInterceptedQuestion);
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
     ui._lastTermRenderedLines[t.id] = parts.lines;
     const titleLabel = `${t.bayName || 'Orca'} 终端${t.repo ? ' · ' + t.repo : ''}`;
@@ -6726,7 +6832,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>
         <div class="vp-scroll-wrap">
-          <div class="term-body" id="termScreenBody" tabindex="0" data-term-interactive="${canInteract ? '1' : '0'}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}">${parts.lines.length ? parts.bodyHtml : (echoState.html ? '' : parts.bodyHtml)}${echoState.html}</div>
+          <div class="term-body" id="termScreenBody" tabindex="0" data-term-interactive="${canInteract ? '1' : '0'}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}" data-hide-q="${hideInterceptedQuestion ? '1' : '0'}">${parts.lines.length ? parts.bodyHtml : (echoState.html ? '' : parts.bodyHtml)}${echoState.html}</div>
           <button type="button" class="scroll-bottom-btn" data-scroll-bottom="term" aria-label="回到底部">↓ 回到底部</button>
         </div>
         <div class="term-dock" id="termDock">
@@ -9394,7 +9500,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     let mainAreaHtml = '';
     if (view === 'term') {
-      const parts = renderNativeTerminalParts(t.liveScreen || '', isRunning, 180);
+      const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
+      const parts = renderNativeTerminalParts(t.liveScreen || '', isRunning, 180, '', false, hideInterceptedQuestion);
       const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
       const actHtml = renderTermActivityHTML(parts.activityLines, isRunning) || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
       const pillsHtml = renderTermPillsHTML(parts.pillRows);
@@ -9404,7 +9511,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const keysOpen = ui.matrixKeysOpen.has(t.id);
       mainAreaHtml = `
         <div class="vp-scroll-wrap">
-          <div class="m-pane-body is-term" data-m-term-body="${esc(t.id)}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}" tabindex="0">${parts.lines.length ? parts.bodyHtml : (echoState.html ? '' : parts.bodyHtml)}${echoState.html}</div>
+          <div class="m-pane-body is-term" data-m-term-body="${esc(t.id)}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}" data-hide-q="${hideInterceptedQuestion ? '1' : '0'}" tabindex="0">${parts.lines.length ? parts.bodyHtml : (echoState.html ? '' : parts.bodyHtml)}${echoState.html}</div>
           <button type="button" class="scroll-bottom-btn" data-scroll-bottom="matrix" aria-label="回到底部">↓ 回到底部</button>
         </div>
         <div class="term-dock is-matrix" data-m-dock="${esc(t.id)}">
@@ -9510,7 +9617,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
     const pendingEchoes = getPendingTermEchoes(t.id);
     const hasPendingEcho = pendingEchoes.length > 0;
-    const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0');
+    const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
+    const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0') + '|' + (hideInterceptedQuestion ? 'hq1' : 'hq0');
     if (termBody.dataset.rawSig === rawHash && !isPrepend && !hadTuiOptimistic) {
       const curEchoSig = computePendingEchoesSig(pendingEchoes);
       if ((termBody.dataset.echoSig || '') === curEchoSig && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) {
@@ -9518,7 +9626,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     const stickBottom = isScrollStickyBottom(termBody);
-    const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 0, termBody.dataset.mainSig || '', true);
+    const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 0, termBody.dataset.mainSig || '', true, hideInterceptedQuestion);
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
     ui._lastTermRenderedLines[t.id] = parts.lines;
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
@@ -9554,13 +9662,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     const mainChanged = termBody.dataset.mainSig !== parts.mainSig;
+    const hideQChanged = (termBody.dataset.hideQ || '0') !== (hideInterceptedQuestion ? '1' : '0');
     const echoChanged = (termBody.dataset.echoSig || '') !== echoState.sig || termBody.querySelectorAll('.term-line.is-echo').length !== echoState.items.length;
     if (userSelectingInTerm && (mainChanged || hadTuiOptimistic || echoChanged)) {
       // Even while selecting text, pure bottom-appends via insertAdjacentHTML do not disturb existing selection nodes above!
-      if (!isPrepend && !hadTuiOptimistic && !echoState.items.length && !hasPendingEcho && tryIncrementalAppendTermLines(termBody, parts.lines, 'append_only')) {
+      if (!isPrepend && !hideQChanged && !hadTuiOptimistic && !echoState.items.length && !hasPendingEcho && tryIncrementalAppendTermLines(termBody, parts.lines, 'append_only')) {
         termBody.dataset.mainSig = parts.mainSig;
         termBody.dataset.rawSig = rawHash;
         termBody.dataset.echoSig = '';
+        termBody.dataset.hideQ = hideInterceptedQuestion ? '1' : '0';
         if (stickBottom) pinScrollToBottom(termBody);
         syncScrollBottomBtn(termBody);
       } else {
@@ -9574,11 +9684,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         patchTermEchoNodesInPlace(termBody, echoState);
         termBody.dataset.rawSig = rawHash;
       } else {
-        const didIncremental = !isPrepend && !hadTuiOptimistic && !echoState.items.length && !termBody.dataset.echoSig && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
+        const didIncremental = !isPrepend && !hideQChanged && !hadTuiOptimistic && !echoState.items.length && !termBody.dataset.echoSig && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
         if (!didIncremental) {
           termBody.dataset.progScrollUntil = String(performance.now() + 200);
           const bodyHtml = parts.lines.length
-            ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning))
+            ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning, { hideInterceptedQuestion }))
             : (echoState.html ? '' : `<div class="term-empty">${t.st === 'running' ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`);
           termBody.innerHTML = bodyHtml + echoState.html;
           termBody._renderedLines = parts.lines;
@@ -9586,6 +9696,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         termBody.dataset.mainSig = parts.mainSig;
         termBody.dataset.rawSig = rawHash;
         termBody.dataset.echoSig = echoState.sig;
+        termBody.dataset.hideQ = hideInterceptedQuestion ? '1' : '0';
         delete termBody.dataset.tuiOptimistic;
       }
       const selTui = hadTuiOptimistic ? termBody.querySelector('.term-tui-item.is-selected') : null;
@@ -9641,7 +9752,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const userSelecting = Boolean(document.hasFocus?.() && selObj && selObj.toString().length > 0 && termBody.contains(selObj.anchorNode));
       const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
       const pendingEchoes = getPendingTermEchoes(t.id);
-      const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0');
+      const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
+      const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0') + '|' + (hideInterceptedQuestion ? 'hq1' : 'hq0');
       if (termBody.dataset.rawSig === rawHash && !hadTuiOptimistic) {
         const curEchoSig = computePendingEchoesSig(pendingEchoes);
         if ((termBody.dataset.echoSig || '') === curEchoSig && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) {
@@ -9649,7 +9761,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
       const stickBottom = isScrollStickyBottom(termBody);
-      const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 180, termBody.dataset.mainSig || '', true);
+      const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 180, termBody.dataset.mainSig || '', true, hideInterceptedQuestion);
       const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
       const isRunning = t.st === 'running';
       let dockChanged = false;
@@ -9682,6 +9794,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
       const mainChanged = termBody.dataset.mainSig !== parts.mainSig;
+      const hideQChanged = (termBody.dataset.hideQ || '0') !== (hideInterceptedQuestion ? '1' : '0');
       const echoChanged = (termBody.dataset.echoSig || '') !== echoState.sig || termBody.querySelectorAll('.term-line.is-echo').length !== echoState.items.length;
       if (!userSelecting && (mainChanged || hadTuiOptimistic || echoChanged)) {
         const prevTop = termBody.scrollTop;
@@ -9689,11 +9802,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           patchTermEchoNodesInPlace(termBody, echoState);
           termBody.dataset.rawSig = rawHash;
         } else {
-          const didIncremental = !hadTuiOptimistic && !echoState.items.length && !termBody.dataset.echoSig && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
+          const didIncremental = !hideQChanged && !hadTuiOptimistic && !echoState.items.length && !termBody.dataset.echoSig && tryIncrementalAppendTermLines(termBody, parts.lines, isRunning);
           if (!didIncremental) {
             termBody.dataset.progScrollUntil = String(performance.now() + 200);
             const bodyHtml = parts.lines.length
-              ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning))
+              ? (parts.bodyHtml ?? renderTermMainLinesHTML(parts.lines, isRunning, { hideInterceptedQuestion }))
               : (echoState.html ? '' : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`);
             termBody.innerHTML = bodyHtml + echoState.html;
             termBody._renderedLines = parts.lines;
@@ -9701,6 +9814,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           termBody.dataset.mainSig = parts.mainSig;
           termBody.dataset.rawSig = rawHash;
           termBody.dataset.echoSig = echoState.sig;
+          termBody.dataset.hideQ = hideInterceptedQuestion ? '1' : '0';
           delete termBody.dataset.tuiOptimistic;
         }
         const selTui = hadTuiOptimistic ? termBody.querySelector('.term-tui-item.is-selected') : null;

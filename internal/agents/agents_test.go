@@ -2089,3 +2089,78 @@ func TestMergeOrcaScreenHistoryShortPromptWithLiveSpinner(t *testing.T) {
 		t.Fatalf("CleanOrcaStartupPreamble should keep only latest 8s thinking state, got:\n%s", healed)
 	}
 }
+
+func TestStripQuestionTUIAndCollapseChecklistMoreDuplicates(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	polluted := strings.Join([]string{
+		"Question",
+		rule,
+		"Question 3/3: WTFP-1500 (推荐池口径与 400 曝光死信) 是否按上述纯服务端零客户端改动方案一并修复？",
+		"> 1. (Recommended) 同意：修删帖时序+理论入池口径+快照标记",
+		"  2. 只修口径和删帖时序，暂不加 Redis 映射纠偏",
+		"  3. Write-in...",
+		"  ↑/↓ Navigate · ← Back · enter Submit All · esc Skip",
+		rule,
+		"○ Thought for 27.1s (Selected plan A)",
+		"● Called 3 MCP tools (magpie/dbx__dbx_execute_query ×3)",
+		"● Explored 3 files (yunxiao__get_work_item_workflow.json)",
+		"⣿ 1/8 steps · Calling MCP tool... 1s",
+		"  ⎿  ✓ Investigate root causes and align plan",
+		"     ● Verify 1.2.0 unknown cause and mark items in-progress",
+		"     ○ Merge MRs and deploy to test environment",
+		"     ⋮ 2 more",
+		"     ⋮ 2 more",
+		"     ⋮ 2 more",
+		"     ⋮ 2 more",
+	}, "\n")
+
+	healed := CleanOrcaStartupPreamble(polluted)
+	if strings.Contains(healed, "Question 3/3:") || strings.Contains(healed, "Write-in...") || strings.Contains(healed, "↑/↓ Navigate") {
+		t.Fatalf("expected interactive Question TUI widget stripped from terminal history:\n%s", healed)
+	}
+	if cnt := strings.Count(healed, "⋮ 2 more"); cnt != 1 {
+		t.Fatalf("expected '⋮ 2 more' collapsed to 1, got %d:\n%s", cnt, healed)
+	}
+	if !strings.Contains(healed, "○ Thought for 27.1s") || !strings.Contains(healed, "● Called 3 MCP tools") || !strings.Contains(healed, "1/8 steps") {
+		t.Fatalf("expected real execution output and checklist preserved:\n%s", healed)
+	}
+
+	// Verify live checklist with `⋮ 2 more` merges cleanly without stacking `⋮ 2 more` across ticks!
+	footer := []string{rule, ">", rule, "esc to cancel  auto · Gemini 4 Neon · high"}
+	f1 := strings.Join(append([]string{
+		"● Explored 3 files (a.go)",
+		"⣿ 1/8 steps · Calling MCP tool... 1s",
+		"  ⎿  ✓ Investigate root causes",
+		"     ● Verify 1.2.0",
+		"     ⋮ 2 more",
+	}, footer...), "\n")
+	f2 := strings.Join(append([]string{
+		"● Explored 3 files (a.go)",
+		"⣿ 1/8 steps · Calling MCP tool... 5s",
+		"  ⎿  ✓ Investigate root causes",
+		"     ● Verify 1.2.0",
+		"     ⋮ 2 more",
+	}, footer...), "\n")
+	merged := MergeOrcaScreenHistory(f1, f2)
+	if cnt := strings.Count(merged, "⋮ 2 more"); cnt != 1 {
+		t.Fatalf("expected merged checklist with '⋮ 2 more' to have count=1, got %d:\n%s", cnt, merged)
+	}
+
+	// Verify a LIVE trailing Question block at the bottom of the screen (only CLI footer chrome below)
+	// is PRESERVED by Go so the frontend can hide it when activeCheckpoint intercepts it and still show
+	// it when external modal did NOT intercept it!
+	liveQ := strings.Join(append([]string{
+		"已完成 4 项排查，请拍板：",
+		"Question",
+		rule,
+		"Question 2/3: WTFP-1468 (搜索支持搜索用户 ID): 希望按哪种匹配与生效范围实现?",
+		"> 1. (Recommended) 方案 A: 仅改 community 搜用户+联想",
+		"  2. 方案 B: 升级 ES 索引 mapping",
+		"  3. Write-in...",
+		"  ↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip",
+	}, footer...), "\n")
+	cleanedLiveQ := CleanOrcaStartupPreamble(liveQ)
+	if !strings.Contains(cleanedLiveQ, "Question 2/3:") || !strings.Contains(cleanedLiveQ, "方案 A") {
+		t.Fatalf("expected live trailing Question block preserved for frontend intercept check, got:\n%s", cleanedLiveQ)
+	}
+}

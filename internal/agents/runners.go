@@ -7275,9 +7275,18 @@ func isOrcaLiveStepsHeaderLine(tr string) bool {
 	return false
 }
 
+var orcaChecklistMoreRe = regexp.MustCompile(`(?i)^(?:⋮|…|\.{3})\s*\d+\s+more\b`)
+
+func isOrcaChecklistMoreLine(tr string) bool {
+	return orcaChecklistMoreRe.MatchString(strings.TrimSpace(tr))
+}
+
 func isOrcaChecklistItemLine(tr string) bool {
 	if tr == "" {
 		return false
+	}
+	if isOrcaChecklistMoreLine(tr) {
+		return true
 	}
 	if strings.HasPrefix(tr, "⎿") || strings.HasPrefix(tr, "└") {
 		rest := strings.TrimSpace(strings.TrimLeft(tr, "⎿└ "))
@@ -8067,15 +8076,32 @@ func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 	}
 	out = dedupPrompt
 
-	// 5. Strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
+	// 5. Strip redundant interactive CLI Question TUI widgets (`Question` / `Question N/M: ...` + numbered options + `↑/↓ Navigate · ... · esc Skip`)
+	//    because StarHelm presents interactive questions cleanly via the Centered Decision Modal & 1-row cp-dock!
+	out = stripOrcaInteractiveQuestionBlocks(out)
+
+	// 6. Collapse consecutive duplicate checklist overflow markers (`⋮ 2 more` stacked 10x+ -> 1)
+	//    and strip buried ephemeral `Running command... [Ns]` spinners (keep only if it is the live active tail line!)
 	lastNonBlank := len(out) - 1
 	for lastNonBlank >= 0 && plainTrim(out[lastNonBlank]) == "" {
 		lastNonBlank--
 	}
 	finalOut := make([]string, 0, len(out))
+	lastWasMore := false
 	for i, ln := range out {
+		tr := plainTrim(ln)
+		if isOrcaChecklistMoreLine(tr) {
+			if lastWasMore {
+				continue
+			}
+			lastWasMore = true
+			finalOut = append(finalOut, ln)
+			continue
+		}
+		if tr != "" {
+			lastWasMore = false
+		}
 		if i < lastNonBlank {
-			tr := plainTrim(ln)
 			if isOrcaBrailleSpinnerLine(tr) {
 				_, sz := utf8.DecodeRuneInString(tr)
 				if isOrcaEphemeralSpinnerBody(strings.TrimSpace(tr[sz:])) {
@@ -8086,6 +8112,148 @@ func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 		finalOut = append(finalOut, ln)
 	}
 	return finalOut
+}
+
+var (
+	orcaTUIQuestionHeaderRe  = regexp.MustCompile(`(?i)^(?:Question\s+\d+/\d+\s*[:：]|\?\s+\S)`)
+	orcaTUIQuestionOptRe     = regexp.MustCompile(`^(?:[>❯●○]\s*)?\d+\.\s+(?:\[[ xX✓✔]\]\s*)?\S`)
+	orcaTUIQuestionNavHintRe = regexp.MustCompile(`(?i)(?:↑/↓\s*Navigate|enter\s+(?:Submit|Select)|esc\s+Skip|Enter\s+to\s+select|Esc\s+to\s+cancel|Space\s+to\s+toggle)`)
+)
+
+func isOrcaBoxBorderLine(tr string) bool {
+	if isOrcaFullWidthRuleLine(tr) {
+		return true
+	}
+	if len(tr) < 10 {
+		return false
+	}
+	return (strings.HasPrefix(tr, "╭") && strings.HasSuffix(tr, "╮")) ||
+		(strings.HasPrefix(tr, "┌") && strings.HasSuffix(tr, "┐")) ||
+		(strings.HasPrefix(tr, "╰") && strings.HasSuffix(tr, "╯")) ||
+		(strings.HasPrefix(tr, "└") && strings.HasSuffix(tr, "┘"))
+}
+
+// stripOrcaInteractiveQuestionBlocks removes historical (buried/already-answered) interactive TUI
+// Question menus from merged/displayed terminal history. Live trailing Question blocks at the bottom
+// of the screen are intentionally preserved so the frontend can hide them when the external modal
+// intercepted them (`activeCheckpoint != nil`) and still render them if it did NOT intercept them.
+func stripOrcaInteractiveQuestionBlocks(lines []string) []string {
+	if len(lines) < 2 {
+		return lines
+	}
+	plainTrim := func(s string) string {
+		if strings.IndexByte(s, 0x1b) >= 0 {
+			s = orcaAnsiRe.ReplaceAllString(s, "")
+		}
+		tr := strings.TrimSpace(s)
+		if strings.HasPrefix(tr, "│") && strings.HasSuffix(tr, "│") && len(tr) >= len("││") {
+			tr = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(tr, "│"), "│"))
+		} else if strings.HasPrefix(tr, "║") && strings.HasSuffix(tr, "║") && len(tr) >= len("║║") {
+			tr = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(tr, "║"), "║"))
+		}
+		return tr
+	}
+	mainPart, _ := splitOrcaScreenFooter(lines)
+	mainLen := len(mainPart)
+	if mainLen < 2 {
+		return lines
+	}
+	drop := make([]bool, len(lines))
+	anyDropped := false
+	for i := 0; i < mainLen; i++ {
+		tr := plainTrim(lines[i])
+		if !orcaTUIQuestionHeaderRe.MatchString(tr) {
+			continue
+		}
+		// Scan forward up to 36 lines for numbered options, Write-in..., and/or interactive nav footer
+		endIdx := i
+		hasOpt := false
+		hasTuiMarker := false
+		for j := i + 1; j < mainLen && j-i <= 36; j++ {
+			tj := plainTrim(lines[j])
+			if tj == "" {
+				continue
+			}
+			if isOrcaBoxBorderLine(tj) {
+				endIdx = j
+				if hasTuiMarker {
+					break
+				}
+				continue
+			}
+			if orcaTUIQuestionNavHintRe.MatchString(tj) {
+				hasTuiMarker = true
+				endIdx = j
+				// Consume optional closing rule/box border right after nav hint
+				if j+1 < mainLen && isOrcaBoxBorderLine(plainTrim(lines[j+1])) {
+					endIdx = j + 1
+				}
+				break
+			}
+			if orcaTUIQuestionOptRe.MatchString(tj) {
+				hasOpt = true
+				if strings.HasPrefix(tj, ">") || strings.HasPrefix(tj, "❯") || strings.Contains(tj, "Write-in...") || strings.Contains(tj, "(Recommended)") || strings.Contains(tj, "[ ]") || strings.Contains(tj, "[x]") {
+					hasTuiMarker = true
+				}
+				endIdx = j
+				continue
+			}
+			// Wrapped continuation line of a multi-line Question prompt or option (never absorb new turn/tool/thought markers!)
+			if strings.HasPrefix(tj, "● ") || strings.HasPrefix(tj, "○ ") || strings.HasPrefix(tj, "▸ ") || strings.HasPrefix(tj, "▾ ") || isOrcaBrailleSpinnerLine(tj) || isOrcaLiveStepsHeaderLine(tj) || orcaTUIQuestionHeaderRe.MatchString(tj) {
+				break
+			}
+			if !hasOpt && j-i <= 6 {
+				endIdx = j
+				continue
+			}
+			if hasOpt && !strings.HasPrefix(tj, "> ") && !strings.HasPrefix(tj, "❯ ") {
+				endIdx = j
+				continue
+			}
+			break
+		}
+		if hasOpt && hasTuiMarker {
+			// Only strip buried/historical Question widgets (substantive content already appeared after them).
+			// Preserve a live trailing Question widget at the bottom so the UI can decide based on activeCheckpoint!
+			hasSubstantiveAfter := false
+			for m := endIdx + 1; m < mainLen; m++ {
+				tm := plainTrim(lines[m])
+				if tm != "" && !isOrcaBoxBorderLine(tm) {
+					hasSubstantiveAfter = true
+					break
+				}
+			}
+			if !hasSubstantiveAfter {
+				i = endIdx
+				continue
+			}
+			startIdx := i
+			// Also strip immediately preceding standalone "Question" label and horizontal rule/box dividers
+			for k := i - 1; k >= max(0, i-4); k-- {
+				tk := plainTrim(lines[k])
+				if tk == "" || isOrcaBoxBorderLine(tk) || strings.EqualFold(tk, "Question") {
+					startIdx = k
+				} else {
+					break
+				}
+			}
+			for k := startIdx; k <= endIdx; k++ {
+				drop[k] = true
+			}
+			anyDropped = true
+			i = endIdx
+		}
+	}
+	if !anyDropped {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	for i, ln := range lines {
+		if !drop[i] {
+			out = append(out, ln)
+		}
+	}
+	return out
 }
 
 func isOrcaFullWidthRuleLine(tr string) bool {
@@ -9282,6 +9450,9 @@ func CleanOrcaStartupPreamble(screen string) string {
 		strings.Contains(screen, "Running (") ||
 		strings.Count(screen, "\n> ") >= 2 ||
 		strings.Count(screen, "\n❯ ") >= 2 ||
+		strings.Contains(screen, "⋮ ") ||
+		strings.Contains(screen, "Question ") ||
+		strings.Contains(screen, "↑/↓ Navigate") ||
 		containsOrcaBrailleSpinner(screen)
 	hasDupSubagent := strings.Count(screen, "Agent(") >= 2
 	if !hasStartupNoise && !hasDupBanner && !hasDupChecklist && !hasDupBlinking && !hasDupSubagent {
