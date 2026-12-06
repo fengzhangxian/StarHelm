@@ -1968,7 +1968,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 .step-out { background: ${surfOut}; }
 .step-think, .step-diff, .pf-brief, .ord-item, .probe-card, .ws-rig, .ws-live-box, .ws-hatch, .prov-strip, .dws-status-bar, .dt-group-results, .cp-ctx-box, .cp-drop-zone, .media-img-box, .md-body blockquote, .md-body > pre.md-pre, .md-body table.md-table th, .dash-chart-tip, .dash-bar-track, .about-kv-item, .about-notes-box { background: ${surfSub}; }
 .md-body .t3-code-wrap pre.md-pre { background: transparent; }
-.cmd-trigger, .seg-native, .sb-search, .sb-ico-btn:not(.active):not(:hover), .sb-sort-opt:not(.active), .sb-dir-btn, .sb-mini-sel, .composer-box, .native-input, .native-ta, .native-sel, .md-editor-shell { background: ${surfInput}; }
+.cmd-trigger, .seg-native, .sb-search, .sb-ico-btn:not(.active):not(:hover), .sb-sort-opt:not(.active), .sb-dir-btn, .sb-mini-sel, .composer-box, .native-input, .native-ta, .native-sel, .md-editor-shell { background-color: ${surfInput}; }
 .native-sel option, .sb-mini-sel option { background-color: ${surfSolid}; color: ${t1}; }`);
     window.StarHelmPTY?.syncTheme();
     if (prevMode && prevMode !== th.mode) {

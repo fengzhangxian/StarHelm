@@ -298,7 +298,7 @@ input[type="checkbox"] {
   cursor: pointer; vertical-align: middle;
   transition: background-color 0.13s ease, border-color 0.13s ease, box-shadow 0.13s ease, transform 0.1s ease;
 }
-input[type="checkbox"]:hover:not(:disabled) {
+input[type="checkbox"]:hover:not(:disabled):not(:checked):not(:indeterminate) {
   border-color: rgba(var(--accent-rgb, 68, 102, 238), 0.68);
   background-color: rgba(var(--accent-rgb, 68, 102, 238), 0.08);
 }
@@ -309,6 +309,10 @@ input[type="checkbox"]:checked {
 input[type="checkbox"]:indeterminate {
   border-color: var(--accent); background-color: var(--accent);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 8H12' stroke='%23ffffff' stroke-width='2.3' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+input[type="checkbox"]:checked:hover:not(:disabled),
+input[type="checkbox"]:indeterminate:hover:not(:disabled) {
+  filter: brightness(1.08);
 }
 input[type="checkbox"]:active:not(:disabled) { transform: scale(0.92); }
 input[type="checkbox"]:focus-visible { box-shadow: 0 0 0 2.5px rgba(var(--accent-rgb, 68, 102, 238), 0.24); outline: none; }
@@ -703,7 +707,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
 .sb-mini-sel:hover:not(:disabled) { border-color: var(--line-hi); }
-.sb-mini-sel:focus, .sb-mini-sel.sh-sel-open {
+.sb-mini-sel:focus, .sb-mini-sel:focus-visible, .sb-mini-sel.sh-sel-open {
+  outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(var(--accent-rgb, 68, 102, 238), 0.16);
 }
@@ -3371,6 +3376,7 @@ body.is-modal-resizing * {
   width: auto !important; flex: 0 0 auto;
   height: 25px !important; padding: 0 22px 0 7px !important; font-size: 11.5px !important;
   min-width: 108px; max-width: 148px;
+  background-position: right 6px center; background-size: 11px 11px;
 }
 .ct-sub-local-pill {
   padding: 1px 7px; border-radius: 99px; font-size: 10.5px;
@@ -3418,7 +3424,8 @@ body.is-modal-resizing * {
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
 .native-input:hover:not(:disabled):not(:focus) { border-color: rgba(205, 218, 248, 0.28); }
-.native-input:focus {
+.native-input:focus, .native-input:focus-visible {
+  outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2.5px rgba(var(--accent-rgb, 68, 102, 238), 0.18);
 }
@@ -3429,7 +3436,8 @@ body.is-modal-resizing * {
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
 .native-ta:hover:not(:disabled):not(:focus) { border-color: rgba(205, 218, 248, 0.28); }
-.native-ta:focus {
+.native-ta:focus, .native-ta:focus-visible {
+  outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2.5px rgba(var(--accent-rgb, 68, 102, 238), 0.18);
 }
@@ -3451,7 +3459,8 @@ body.is-modal-resizing * {
   border-color: rgba(205, 218, 248, 0.28);
   background-color: var(--row-bg-hover, rgba(255, 255, 255, 0.06));
 }
-.native-sel:focus, .native-sel.sh-sel-open {
+.native-sel:focus, .native-sel:focus-visible, .native-sel.sh-sel-open {
+  outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2.5px rgba(var(--accent-rgb, 68, 102, 238), 0.18);
 }
@@ -3459,6 +3468,7 @@ body.is-modal-resizing * {
 .sb-mini-sel.sh-sel-open,
 .dtp-time-sel.sh-sel-open {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4.25 9.75L8 6l3.75 3.75' stroke='%23e2e8f0' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
 }
 [data-mode="light"] .native-sel,
 [data-mode="light"] .sb-mini-sel,
@@ -3972,7 +3982,8 @@ body.is-modal-resizing * {
   background-repeat: no-repeat; background-position: right 6px center; background-size: 11px 11px;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
-.dtp-time-sel:focus, .dtp-time-sel.sh-sel-open {
+.dtp-time-sel:focus, .dtp-time-sel:focus-visible, .dtp-time-sel.sh-sel-open {
+  outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(var(--accent-rgb, 68, 102, 238), 0.16);
 }
@@ -4210,6 +4221,11 @@ body.is-modal-resizing * {
   height: 23px !important; padding: 0 7px !important;
   font-size: 11px !important; border-radius: 5px !important;
   flex-shrink: 0; white-space: nowrap;
+}
+select.live-param-ctl {
+  padding: 0 22px 0 7px !important;
+  background-position: right 6px center;
+  background-size: 11px 11px;
 }
 .station-param-grid {
   display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.85fr) minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 6px;
