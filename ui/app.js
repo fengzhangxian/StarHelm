@@ -38,9 +38,9 @@
 
   const ui = {
     snap: null,
-    selectedId: '',
-    activePanel: 'tasks',
-    canvasMode: 'focus',
+    selectedId: (() => { try { return localStorage.getItem('starhelm_pref_selected_id') || ''; } catch (_) { return ''; } })(),
+    activePanel: (() => { try { return localStorage.getItem('starhelm_pref_active_panel') || 'tasks'; } catch (_) { return 'tasks'; } })(),
+    canvasMode: (() => { try { const p = localStorage.getItem('starhelm_pref_active_panel') || 'tasks'; return p === 'tasks' ? 'focus' : p; } catch (_) { return 'focus'; } })(),
     rawView: false,
     streamViewByTask: {}, // taskId -> 'term' | 'steps' | 'raw'
     matrixViewByTask: {}, // taskId -> 'term' | 'chat'
@@ -120,7 +120,7 @@
     dockPreviewOpen: false,
     attachTextTaskId: '',
     attachTextRefreshPf: false,
-    settingsTab: 'dida',
+    settingsTab: (() => { try { return localStorage.getItem('starhelm_pref_settings_tab') || 'dida'; } catch (_) { return 'dida'; } })(),
     settingsDraft: null,
     editTaskId: '',
     editTaskMeta: null,
@@ -1645,6 +1645,10 @@
     video:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>',
     audio:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
     warn:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    close:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+    more:    '<svg class="ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
+    kbd:     '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>',
+    expand:  '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
   };
 
   const ST_LBL = { inbox: '待派发', queued: '排队中', running: '执行中', needs_me: '待拍板', paused: '已暂停', review: '待验收', shelved: '已搁置', done: '已完成', failed: '异常中断', cancelled: '已中止', archived: '已归档' };
@@ -2032,24 +2036,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   let persistDraftsTimer = 0;
+  function persistDraftsNow() {
+    clearTimeout(persistDraftsTimer);
+    persistDraftsTimer = 0;
+    try {
+      const clean = {};
+      let total = 0;
+      for (const [k, v] of Object.entries(ui.drafts || {})) {
+        if (v === '' || v == null) continue;
+        const s = typeof v === 'string' ? v : JSON.stringify(v);
+        if (!s || total + s.length > 120000) continue;
+        clean[k] = v;
+        total += s.length;
+      }
+      localStorage.setItem('starhelm_drafts_v1', JSON.stringify(clean));
+    } catch (_) {}
+  }
   function schedulePersistDrafts() {
     clearTimeout(persistDraftsTimer);
-    persistDraftsTimer = setTimeout(() => {
-      persistDraftsTimer = 0;
-      try {
-        const clean = {};
-        let total = 0;
-        for (const [k, v] of Object.entries(ui.drafts || {})) {
-          if (v === '' || v == null) continue;
-          const s = typeof v === 'string' ? v : JSON.stringify(v);
-          if (!s || total + s.length > 120000) continue;
-          clean[k] = v;
-          total += s.length;
-        }
-        localStorage.setItem('starhelm_drafts_v1', JSON.stringify(clean));
-      } catch (_) {}
-    }, 260);
+    persistDraftsTimer = setTimeout(persistDraftsNow, 260);
   }
+  window.addEventListener('beforeunload', () => { try { saveDrafts(); persistDraftsNow(); } catch {} });
+  window.addEventListener('pagehide', () => { try { saveDrafts(); persistDraftsNow(); } catch {} });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { try { saveDrafts(); persistDraftsNow(); } catch {} } });
 
   function captureFocusState() {
     const el = document.activeElement;
@@ -2664,8 +2673,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (ui.dockPreviewOpen) closeDockOverlay();
     saveDrafts();
     closeSidebarPopovers();
+    ui._userSwitchedPanel = true;
     ui.activePanel = panel.id;
     ui.canvasMode = panel.canvasMode || panel.id;
+    saveUiPref('starhelm_pref_active_panel', panel.id);
     if (panel.id !== 'tasks') notifyBackendFocusTask('', false);
     if (panel.id !== 'matrix') {
       clearMatrixConnectors();
@@ -2706,7 +2717,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       else PANEL_REGISTRY.push(entry);
       ui.lastNavRailSig = '';
       renderNavRail();
-      if (ui.activePanel === id) renderAll(false);
+      const savedPanel = (() => { try { return localStorage.getItem('starhelm_pref_active_panel') || ''; } catch (_) { return ''; } })();
+      if (!ui._userSwitchedPanel && savedPanel === id && ui.activePanel !== id) {
+        ui.activePanel = id;
+        ui.canvasMode = entry.canvasMode || id;
+        try { entry.onActivate?.(ui.snap); } catch (err) { console.error(err); }
+        renderAll(false);
+      } else if (ui.activePanel === id) {
+        renderAll(false);
+      }
       return id;
     },
     unregister(id) {
@@ -2758,6 +2777,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.activePanel = curPanel.id;
       ui.canvasMode = curPanel.canvasMode || curPanel.id;
       ui.lastNavRailSig = '';
+    }
+    if (ui.selectedId !== ui._lastSavedSelectedId) {
+      ui._lastSavedSelectedId = ui.selectedId || '';
+      saveUiPref('starhelm_pref_selected_id', ui._lastSavedSelectedId);
     }
     renderNavRail();
     window.StarHelmSmart?.updateActivityBellBadge?.();
@@ -6228,7 +6251,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="term-title" title="${esc(t.workspacePath || titleLabel)}">${esc(titleLabel)}</span>
             <span class="term-live-badge ${isRunning ? '' : 'is-idle'}">${isRunning ? '● 实时同步' : '已定格'}</span>
-            ${canInteract ? `<span class="term-kbd-badge">⌨ 已就绪</span>` : ''}
+            ${canInteract ? `<span class="term-kbd-badge">${ICONS.kbd}<span>已就绪</span></span>` : ''}
           </div>
           <div class="term-hd-r">
             <button type="button" class="term-btn term-btn-ico" data-term-jump="prev" title="上一轮提问 / 回到顶部" aria-label="上一轮提问或回到顶部"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
@@ -6256,7 +6279,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="term-hint-row" id="termHintRow">
             <div class="term-hint-l">
               <button type="button" class="term-hint-act" id="btnTermHintLeft" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" title="点击执行或展开快捷键">${esc(leftHint)}</button>
-              <button type="button" class="term-hint-act" id="btnToggleTermKeys" title="展开/收起快捷键按钮">⌨ 快捷键</button>
+              <button type="button" class="term-hint-act" id="btnToggleTermKeys" title="展开/收起快捷键按钮">${ICONS.kbd}<span>快捷键</span></button>
             </div>
             <div class="term-hint-r">
               <button type="button" class="term-hint-act" id="btnTermHintRight" data-term-key="shift_tab" title="点击切换审批/执行模式（Shift+Tab）">${esc(rightHint)}</button>
@@ -7940,7 +7963,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <span class="sb-tag" id="taskReqModalBadge"></span>
               <h3 id="taskReqModalTitle" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></h3>
             </div>
-            <button type="button" class="icon-btn" id="btnCloseTaskReqModal" aria-label="关闭" title="关闭 (Esc)">✕</button>
+            <button type="button" class="icon-btn" id="btnCloseTaskReqModal" aria-label="关闭" title="关闭 (Esc)">${ICONS.close}</button>
           </div>
           <div class="req-modal-body" id="taskReqModalBody"></div>
           <div class="modal-ft">
@@ -8166,7 +8189,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button class="btn" data-dt-reply="${esc(t.id)}" title="${Boolean(isDt || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready) || ui.snap?.settings?.dingTalkMcpEndpoint) ? '通过钉钉回复并支持 AI 多风格润色' : 'AI 多风格润色回复并一键复制'}">${ICONS.reply}${Boolean(isDt || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready) || ui.snap?.settings?.dingTalkMcpEndpoint) ? (isDt ? '回复钉钉' : '钉钉回复') : 'AI 润色回复'}</button>
             <button class="btn" data-shelve="${esc(t.id)}" title="暂时搁置此任务，随时可恢复">搁置</button>
             <div class="sb-more-wrap">
-              <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作">···</button>
+              <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作" aria-label="更多操作">${ICONS.more}</button>
               <div class="sb-more-menu" id="sbMoreMenu">
                 <button class="sb-more-item" type="button" data-toggle-inspector="1"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span></button>
                 <button class="sb-more-item" type="button" data-open-close-task="${esc(t.id)}"><span>${t.source === 'yunxiao' ? '流转 / 完结' : '直接完成 / 关闭'}</span></button>
@@ -8316,7 +8339,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="outcome-card-hd">
             <span class="outcome-card-title">${ICONS.spark}<span>成果速览</span></span>
             <div class="outcome-card-acts">
-              <button type="button" class="btn" data-open-outcome="${esc(t.id)}" style="height:25px;font-size:11.5px;padding:0 9px" title="打开宽屏阅读大窗完整查看表格与全文">⤢ 放大阅读</button>
+              <button type="button" class="btn" data-open-outcome="${esc(t.id)}" style="height:25px;font-size:11.5px;padding:0 9px" title="打开宽屏阅读大窗完整查看表格与全文">${ICONS.expand}<span>放大阅读</span></button>
               <button type="button" class="btn" data-copy-plain-summary="${esc(t.id)}" style="height:25px;font-size:11.5px;padding:0 9px" title="去除 Markdown 符号复制纯文本，适合直接贴钉钉/微信/文档">复制纯文本</button>
               <button type="button" class="btn" data-copy-summary="${esc(t.id)}" style="height:25px;font-size:11.5px;padding:0 9px">复制 Markdown</button>
               <button type="button" class="btn" data-dt-reply="${esc(t.id)}" style="height:25px;font-size:11.5px;padding:0 9px">${ICONS.reply}${Boolean(t.source === 'dingtalk_dida' || t.dingTalkAnchor || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready)) ? '回复钉钉' : 'AI 润色回复'}</button>
@@ -8496,7 +8519,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button class="${curStreamView === 'steps' ? 'active' : ''}" data-rv="0">对话流</button>
           </div>` : ''}
           <div class="sb-more-wrap">
-            <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作（需求内容 / 原文 / 宽屏 / 归档）">···</button>
+            <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作（需求内容 / 原文 / 宽屏 / 归档）" aria-label="更多操作">${ICONS.more}</button>
             <div class="sb-more-menu" id="sbMoreMenu">
               <button class="sb-more-item" type="button" data-open-req="${esc(t.id)}"><span>查看完整需求内容</span></button>
               <button class="sb-more-item" type="button" data-rv="${curStreamView === 'raw' ? '0' : '1'}"><span>${curStreamView === 'raw' ? '切回对话流视图' : '查看原文日志'}</span></button>
@@ -8910,7 +8933,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="term-hint-row">
             <div class="term-hint-l">
               <button type="button" class="term-hint-act" data-m-hint-l="${esc(t.id)}" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" data-target-task="${esc(t.id)}">${esc(leftHint)}</button>
-              <button type="button" class="term-hint-act" data-m-toggle-keys="${esc(t.id)}">⌨ 快捷键</button>
+              <button type="button" class="term-hint-act" data-m-toggle-keys="${esc(t.id)}">${ICONS.kbd}<span>快捷键</span></button>
             </div>
             <div class="term-hint-r">
               <button type="button" class="term-hint-act" data-m-hint-r="${esc(t.id)}" data-term-key="shift_tab" data-target-task="${esc(t.id)}" title="点击切换模式（Shift+Tab）">${esc(rightHint)}</button>
@@ -9929,7 +9952,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="dock-hd-r">
             <span id="dockLiveTarget" style="color:var(--accent-text, var(--accent));font-weight:600"></span>
             <span>全局槽位 ${ui.snap.usedSlots}/${ui.snap.maxSlots}</span>
-            ${isPreview ? `<button class="icon-btn" id="btnCloseDockPreview">✕</button>` : ''}
+            ${isPreview ? `<button class="icon-btn" id="btnCloseDockPreview" aria-label="关闭">${ICONS.close}</button>` : ''}
           </div>
         </div>
         ${appendStripHtml}
@@ -10513,7 +10536,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open')) closeDockOverlay();
-    if (tab) ui.settingsTab = tab;
+    if (tab) {
+      ui.settingsTab = tab;
+      saveUiPref('starhelm_pref_settings_tab', ui.settingsTab);
+    }
     if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'appearance', 'projects', 'system', 'about'].includes(ui.settingsTab)) {
       ui.settingsTab = 'profile';
     }
@@ -15747,7 +15773,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const openStab = e.target.closest('[data-open-stab]');
     if (openStab) { closeDockOverlay(); openSettingsModal(openStab.dataset.openStab); return; }
     const stab = e.target.closest('[data-stab]');
-    if (stab) { captureActiveSettingsTab(); ui.settingsTab = stab.dataset.stab; renderSettingsModal(); return; }
+    if (stab) { captureActiveSettingsTab(); ui.settingsTab = stab.dataset.stab; saveUiPref('starhelm_pref_settings_tab', ui.settingsTab); renderSettingsModal(); return; }
     const roleBtn = e.target.closest('[data-set-role-profile]');
     if (roleBtn) {
       captureActiveSettingsTab();
@@ -18698,7 +18724,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button type="button" class="btn" data-copy-summary="${esc(t.id)}" style="height:26px;font-size:11.5px;padding:0 9px">复制 Markdown</button>
             <button type="button" class="btn" data-dt-reply="${esc(t.id)}" style="height:26px;font-size:11.5px;padding:0 9px">${ICONS.reply}${Boolean(t.source === 'dingtalk_dida' || t.dingTalkAnchor || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready)) ? '回复钉钉' : 'AI 润色回复'}</button>
             <button type="button" class="btn" data-focus-followup="${esc(t.id)}" style="height:26px;font-size:11.5px;padding:0 9px">继续追改</button>
-            <button type="button" class="icon-btn" data-close-outcome-modal="1" title="关闭 (Esc)">✕</button>
+            <button type="button" class="icon-btn" data-close-outcome-modal="1" title="关闭 (Esc)" aria-label="关闭">${ICONS.close}</button>
           </div>
         </div>
         <div class="outcome-reader-body md-prose">${renderMarkdown(t.summary, t.id)}</div>

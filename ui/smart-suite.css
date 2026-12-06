@@ -2560,6 +2560,8 @@ body.has-open-modal .activity-pop {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: top left;
 }
 [data-mode="light"] .sm-rel-extract-pop {
   background: var(--surf-elev-solid, #ffffff);

@@ -60,6 +60,8 @@
     lock:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
     spark:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>',
     undo:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>',
+    refresh:   '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
+    close:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
   };
   async function runGuarded(key, btn, fn, loadingLabel) {
     if (C()?.runGuardedAction) return C().runGuardedAction(key, btn, fn, loadingLabel);
@@ -76,7 +78,7 @@
 
   const S = {
     initialized: false,
-    actTab: 'all',
+    actTab: (() => { try { const v = localStorage.getItem('starhelm_pref_act_tab'); return ['all', 'checkpoint', 'source', 'automation', 'dismissed'].includes(v) ? v : 'all'; } catch { return 'all'; } })(),
     actOpen: false,
     actSelected: new Set(),
 
@@ -95,10 +97,10 @@
     qcSeq: 0,
 
     swimSearch: '',
-    swimSource: 'all',
+    swimSource: (() => { try { const v = localStorage.getItem('starhelm_pref_swim_src'); return ['all', 'yunxiao', 'dida365', 'dingtalk', 'local'].includes(v) ? v : 'all'; } catch { return 'all'; } })(),
     swimDragId: '',
 
-    relTab: 'pending',
+    relTab: (() => { try { return localStorage.getItem('starhelm_pref_rel_tab') === 'released' ? 'released' : 'pending'; } catch { return 'pending'; } })(),
     relView: (() => {
       try {
         const v = localStorage.getItem('starhelm_pref_rel_view');
@@ -199,9 +201,9 @@
     batchCloseOrder: [],
 
     radarData: null,
-    radarDays: 30,
+    radarDays: (() => { try { const n = Number(localStorage.getItem('starhelm_pref_radar_days')); return [7, 30, 90].includes(n) ? n : 30; } catch { return 30; } })(),
     radarFetchedAt: 0,
-    radarUserPickedDays: false,
+    radarUserPickedDays: (() => { try { return localStorage.getItem('starhelm_pref_radar_days') !== null; } catch { return false; } })(),
     radarLoading: false,
     radarError: '',
     radarSeq: 0,
@@ -211,7 +213,7 @@
     wtLoading: false,
     wtError: '',
     wtSeq: 0,
-    wtOlderDays: 7,
+    wtOlderDays: (() => { try { const raw = localStorage.getItem('starhelm_pref_wt_days'); if (raw === null) return 7; const n = Number(raw); return [0, 3, 7, 14, 30].includes(n) ? n : 7; } catch { return 7; } })(),
     wtSelected: new Set(),
 
     autoTemplates: null,
@@ -573,7 +575,7 @@
         <span class="sm-sec-title">${SM_ICONS.bell}<span>全局动态中心</span></span>
         <div style="display:flex;gap:6px;align-items:center">
           <button type="button" class="btn sm-mini-btn" data-sm-open-batch-close="1">批量验收</button>
-          <button type="button" class="icon-btn" data-sm-act-close-pop="1" title="关闭">✕</button>
+          <button type="button" class="icon-btn" data-sm-act-close-pop="1" title="关闭" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
       </div>
       <div class="sm-act-tabs">
@@ -798,7 +800,7 @@
           <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.zap}<span>极速捕获</span></strong>
           <span class="sm-muted">直接输入、粘贴报错日志或 Ctrl+V 贴截图</span>
         </div>
-        <button type="button" class="icon-btn" data-sm-close-modal="quickCaptureModal" title="关闭 (Esc)">✕</button>
+        <button type="button" class="icon-btn" data-sm-close-modal="quickCaptureModal" title="关闭 (Esc)" aria-label="关闭">${SM_ICONS.close}</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
         <textarea id="smQcRaw" class="native-ta" style="min-height:110px" placeholder="粘贴一句临时需求、微信/钉钉聊天记录、报错堆栈，或直接 Ctrl+V 粘贴截图…"></textarea>
@@ -1464,7 +1466,7 @@
         <div style="display:flex;gap:6px;align-items:center">
           <button type="button" class="btn sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>重新 AI 拆解</button>
           <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule"${S.splitLoading ? ' disabled' : ''}>规则快速拆解</button>
-          <button type="button" class="icon-btn" data-sm-close-modal="taskSplitModal">✕</button>
+          <button type="button" class="icon-btn" data-sm-close-modal="taskSplitModal" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
@@ -1532,7 +1534,7 @@
         <span class="sm-badge-pill ${rCls}">${rLbl}</span>
         <span><strong>纠结点：</strong>${mdInline(advice.summary || '请确认是否继续', t.id, { plain: true })}</span>
         ${advice.recommendedOption ? `<span class="sm-badge-pill ok">推荐：${esc(mdPlain(advice.recommendedOption))}</span>` : ''}
-        <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-cp-advise="${esc(t.id)}" title="重新分析">↻</button>
+        <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-cp-advise="${esc(t.id)}" title="重新分析" aria-label="重新分析">${SM_ICONS.refresh}</button>
       </div>
       <div class="sm-cp-advisor-line" style="font-size:11.5px;color:var(--text-2)">
         <span style="flex:1;min-width:180px"><strong>选错后果：</strong>${mdInline(advice.consequence || '可能偏离预期或增加返工成本', t.id, { plain: true })}</span>
@@ -1699,7 +1701,7 @@
         <div class="sm-wb-sec">
           <div class="sm-sec-hd">
             <span class="sm-sec-title">${SM_ICONS.pipeline}<span>云效 DevOps &amp; 流水线</span></span>
-            <button type="button" class="btn sm-mini-btn" data-sm-devops-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? '刷新中…' : '↻ 刷新流水线'}</button>
+            <button type="button" class="btn sm-mini-btn" data-sm-devops-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? '刷新中…' : `${SM_ICONS.refresh}<span>刷新流水线</span>`}</button>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             ${devOps?.repoName ? `<span class="sm-badge-pill">仓库：${esc(devOps.repoName)}</span>` : ''}
@@ -1770,9 +1772,9 @@
         <div class="sm-sec-hd">
           <span class="sm-sec-title">${SM_ICONS.diff}<span>验收对照 · 行级 Diff · 安全回滚</span></span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${filesLoading ? ' disabled' : ''}>${filesLoading ? '扫描中…' : '↻ 刷新改动'}</button>` : ''}
+            ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${filesLoading ? ' disabled' : ''}>${filesLoading ? '扫描中…' : `${SM_ICONS.refresh}<span>刷新改动</span>`}</button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-gen-checklist="${esc(t.id)}"${clLoading ? ' disabled' : ''}>${clLoading ? '生成中…' : '生成验收对照清单'}</button>
-            ${(!isTerminal && (files.length > 0 || t.baseline)) ? `<button type="button" class="btn sm-mini-btn" style="color:var(--warn);border-color:rgba(var(--warn-rgb,229,170,66),.4)" data-sm-open-rollback="${esc(t.id)}">↩ 安全回滚智能体改动</button>` : ''}
+            ${(!isTerminal && (files.length > 0 || t.baseline)) ? `<button type="button" class="btn sm-mini-btn" style="color:var(--warn);border-color:rgba(var(--warn-rgb,229,170,66),.4)" data-sm-open-rollback="${esc(t.id)}">${SM_ICONS.undo}<span>安全回滚智能体改动</span></button>` : ''}
           </div>
         </div>
         ${files.length >= 10 ? `<input type="search" id="smWbFileFilter" class="native-input" style="height:26px;font-size:11.5px;max-width:300px" placeholder="筛选改动文件（共 ${files.length} 个）…" />` : ''}
@@ -1850,7 +1852,7 @@
             ${!m.showDevops && t.branchName ? `<span class="sm-badge-pill">分支：${esc(t.branchName)}</span>` : ''}
             ${m.showDevops && m.devOps?.pipelineStatus && m.devOps.pipelineStatus !== 'none' ? `<span class="sm-badge-pill ${m.devOps.pipelineStatus === 'fail' ? 'danger' : (m.devOps.pipelineStatus === 'success' ? 'ok' : 'accent')}">流水线：${esc(m.pipeShortLbl)}</span>` : ''}
           </div>
-          <button type="button" class="icon-btn" data-sm-close-wb="1" title="关闭 (Esc)">✕</button>
+          <button type="button" class="icon-btn" data-sm-close-wb="1" title="关闭 (Esc)" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
         <div class="sm-wb-modal-body">${m.bodyHtml}</div>
         <div class="modal-ft">
@@ -2053,7 +2055,7 @@
         </div>
         <div style="display:flex;align-items:center;gap:6px">
           ${d?.diff && !d?.isBinary ? `<button type="button" class="btn sm-mini-btn" data-sm-diff-copy="1">复制 Diff</button>` : ''}
-          <button type="button" class="icon-btn" data-sm-close-modal="inlineDiffModal">✕</button>
+          <button type="button" class="icon-btn" data-sm-close-modal="inlineDiffModal" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;min-height:0;overflow:hidden">${bodyHtml}</div>
@@ -2154,7 +2156,7 @@
     box.innerHTML = `
       <div class="modal-hd">
         <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.undo}<span>安全回滚智能体改动</span></strong>
-        <button type="button" class="icon-btn" data-sm-close-modal="rollbackModal">✕</button>
+        <button type="button" class="icon-btn" data-sm-close-modal="rollbackModal" aria-label="关闭">${SM_ICONS.close}</button>
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
       <div class="modal-ft">
@@ -2236,7 +2238,7 @@
         <div style="display:flex;gap:6px;align-items:center">
           <button type="button" class="btn sm-mini-btn" data-sm-bc-toggle-all="1">${selectedIds.length === ids.length && ids.length ? '取消全选' : '全选'}</button>
           <button type="button" class="btn sm-mini-btn" data-sm-bc-ai-all="1"${!selectedIds.length ? ' disabled' : ''}>✦ 批量生成评论</button>
-          <button type="button" class="icon-btn" data-sm-close-modal="batchCloseModal">✕</button>
+          <button type="button" class="icon-btn" data-sm-close-modal="batchCloseModal" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:8px">${rowsHtml}</div>
@@ -2306,7 +2308,7 @@
           </div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="btn sm-mini-btn" data-sm-radar-refresh="1"${S.radarLoading ? ' disabled' : ''}>${S.radarLoading ? '刷新中…' : '↻ 刷新'}</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-radar-refresh="1"${S.radarLoading ? ' disabled' : ''}>${S.radarLoading ? '刷新中…' : `${SM_ICONS.refresh}<span>刷新</span>`}</button>
           <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">${SM_ICONS.clean}<span>工作区大扫除</span></button>
         </div>
       </div>`;
@@ -2431,6 +2433,9 @@
       return S.radarData;
     }
     S.radarDays = targetDays;
+    if (S.radarUserPickedDays) {
+      try { localStorage.setItem('starhelm_pref_radar_days', String(targetDays)); } catch {}
+    }
     S.radarLoading = true;
     S.radarError = '';
     const seq = ++S.radarSeq;
@@ -2520,7 +2525,7 @@
             ${[[0, '全部已完成'], [3, '超过 3 天'], [7, '超过 7 天'], [14, '超过 14 天'], [30, '超过 30 天']].map(([d, l]) => `<option value="${d}"${S.wtOlderDays === d ? ' selected' : ''}>${l}</option>`).join('')}
           </select>
         </div>
-        <button type="button" class="icon-btn" data-sm-close-modal="worktreeCleanModal">✕</button>
+        <button type="button" class="icon-btn" data-sm-close-modal="worktreeCleanModal" aria-label="关闭">${SM_ICONS.close}</button>
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
       <div class="modal-ft">
@@ -2534,6 +2539,7 @@
 
   async function scanWorktreeClean(days) {
     S.wtOlderDays = Number(days ?? S.wtOlderDays);
+    try { localStorage.setItem('starhelm_pref_wt_days', String(S.wtOlderDays)); } catch {}
     S.wtLoading = true;
     S.wtError = '';
     const seq = ++S.wtSeq;
@@ -2665,7 +2671,12 @@
     // Activity Popover actions
     if (target.closest('[data-sm-act-close-pop]')) { toggleActivityPopover(false); return; }
     const actTabBtn = target.closest('[data-sm-act-tab]');
-    if (actTabBtn) { S.actTab = actTabBtn.dataset.smActTab; renderActivityPopover(); return; }
+    if (actTabBtn) {
+      S.actTab = actTabBtn.dataset.smActTab;
+      try { localStorage.setItem('starhelm_pref_act_tab', S.actTab); } catch {}
+      renderActivityPopover();
+      return;
+    }
 
     const jumpEl = target.closest('[data-sm-jump-task]');
     if (jumpEl) {
@@ -2776,6 +2787,7 @@
     const swimSrcBtn = target.closest('[data-sm-swim-src]');
     if (swimSrcBtn) {
       S.swimSource = swimSrcBtn.dataset.smSwimSrc;
+      try { localStorage.setItem('starhelm_pref_swim_src', S.swimSource); } catch {}
       $$('[data-sm-swim-src]').forEach(b => b.classList.toggle('active', b.dataset.smSwimSrc === S.swimSource));
       const board = $('#smSwimBoard');
       if (board) board.innerHTML = renderSwimlaneBoardInner();
@@ -3988,7 +4000,7 @@
           <h3>欢迎使用星舵 StarHelm</h3>
           <p>3 步定制你的个人工作台，随时可在「设置 → 模式与协作」修改</p>
         </div>
-        ${S.obCanClose ? `<button type="button" class="icon-btn" data-sm-close-modal="onboardingModal">✕</button>` : ''}
+        ${S.obCanClose ? `<button type="button" class="icon-btn" data-sm-close-modal="onboardingModal" aria-label="关闭">${SM_ICONS.close}</button>` : ''}
       </div>
       <div class="onboard-steps">
         ${steps.map(st => `
@@ -4698,7 +4710,7 @@
             <div>
               <h3 id="smRelManTitle">编辑生产发布清单</h3>
             </div>
-            <button type="button" class="icon-btn" data-sm-close-modal="smRelManifestModal">✕</button>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelManifestModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
           <div class="modal-body sm-rel-modal-body">
             <details class="sm-rel-paste-box" id="smRelPasteBox">
@@ -4790,7 +4802,7 @@
             <div>
               <h3 id="smRelCtxTitle">原始待办与交付上下文</h3>
             </div>
-            <button type="button" class="icon-btn" data-sm-close-modal="smRelContextModal">✕</button>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelContextModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
           <div class="modal-body sm-rel-modal-body" id="smRelCtxBody"></div>
           <div class="modal-ft sm-rel-ana-ft">
@@ -4820,7 +4832,7 @@
               <h3 id="smRelAnaTitle">统一发版分析</h3>
               <p id="smRelAnaSub"></p>
             </div>
-            <button type="button" class="icon-btn" data-sm-close-modal="smRelAnalysisModal">✕</button>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelAnalysisModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
           <div class="modal-body sm-rel-modal-body" id="smRelAnaBody"></div>
           <div class="modal-ft sm-rel-ana-ft">
@@ -4849,7 +4861,7 @@
             <div>
               <h3 id="smRelMarkTitle">标记已发布到生产</h3>
             </div>
-            <button type="button" class="icon-btn" data-sm-close-modal="smRelMarkModal">✕</button>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelMarkModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
           <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
             <div id="smRelMarkPreview" class="sm-rel-mark-preview"></div>
@@ -5201,7 +5213,7 @@
     pop.innerHTML = `
       <div class="sm-rel-ep-hd">
         <span>选择 AI 提炼引擎</span>
-        <button type="button" class="sm-rel-icon-btn" data-sm-rel-ep-close="1" title="关闭">✕</button>
+        <button type="button" class="sm-rel-icon-btn" data-sm-rel-ep-close="1" title="关闭" aria-label="关闭">${SM_ICONS.close}</button>
       </div>
       <div class="sm-rel-ep-list">
         ${engines.map(e => `
@@ -5529,6 +5541,7 @@
     const tabBtn = target.closest('[data-sm-rel-tab]');
     if (tabBtn) {
       S.relTab = tabBtn.dataset.smRelTab || 'pending';
+      try { localStorage.setItem('starhelm_pref_rel_tab', S.relTab); } catch {}
       rerenderReleaseCenterIfOpen();
       return true;
     }

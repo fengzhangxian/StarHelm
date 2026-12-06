@@ -281,7 +281,7 @@
       <span class="st-item" id="sbIsoStatus">写隔离：硬禁写入</span>
       <span class="st-item" id="sbDndStatus" style="display:none;color:var(--warn)">免打扰中</span>
       <button class="st-btn" id="sbRetentionBtn" style="display:none;color:var(--warn)"></button>
-      <button class="st-btn" id="btnOpenShortcuts" title="查看全局快捷键速查表 (?)">⌨ 快捷键</button>
+      <button class="st-btn" id="btnOpenShortcuts" title="查看全局快捷键速查表 (?)"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg><span>快捷键</span></button>
       <span id="sbClock">00:00</span>
     </div>
   </footer>
@@ -294,7 +294,7 @@
           <h3>星舵系统设置</h3>
           <p>管理滴答清单、云效、钉钉来源与凭据、智能体工位、主题外观及调度策略</p>
         </div>
-        <button class="icon-btn" id="closeSettings">✕</button>
+        <button class="icon-btn" id="closeSettings" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="settings-shell">
         <nav class="settings-nav" id="settingsNav"></nav>
@@ -326,7 +326,7 @@
           <h3 id="pfTitle">派发前补充信息</h3>
           <p id="pfSub">拖入工位后不会直接执行，可先补充说明、附加只读文件或确认仓库与权限</p>
         </div>
-        <button class="icon-btn" id="closeDispatchModal">✕</button>
+        <button class="icon-btn" id="closeDispatchModal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
 
       <div class="modal-body modal-split-body is-dispatch-split">
@@ -448,7 +448,7 @@
           <h3>新建任务</h3>
           <p>可建为本地临时任务，或开启双向同步直接创建到滴答清单 / 云效</p>
         </div>
-        <button class="icon-btn" id="closeNewLocal">✕</button>
+        <button class="icon-btn" id="closeNewLocal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body">
         <div class="s-field">
@@ -503,7 +503,7 @@
           <h3 id="etModalTitle">编辑任务详情</h3>
           <p id="etHint">保存后将更新本地，并在开启双向同步时自动推送回原系统</p>
         </div>
-        <button class="icon-btn" id="closeEditTask">✕</button>
+        <button class="icon-btn" id="closeEditTask" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body modal-split-body is-edit-split">
         <div class="modal-col-main">
@@ -590,7 +590,7 @@
           <h3 id="ctTitle">完成 / 流转任务状态</h3>
           <p id="ctSubtitle">无需切换原平台，可逐项查看当前状态、自定义目标状态并由 AI 生成完结评论</p>
         </div>
-        <button class="icon-btn" id="closeCloseTask">✕</button>
+        <button class="icon-btn" id="closeCloseTask" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body">
         <div class="ct-single-st-bar" id="ctSingleStatusBar" style="display:none">
@@ -679,7 +679,7 @@
           <h3>回复钉钉 · AI 智能润色</h3>
           <p id="dtReplySub">支持多风格 AI 润色、自由编辑；确认后优先通过本机 dws 直发，不可用时自动复制并打开钉钉</p>
         </div>
-        <button class="icon-btn" id="closeDtReply">✕</button>
+        <button class="icon-btn" id="closeDtReply" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body modal-split-body is-dtreply-split">
         <div class="modal-col-top">
@@ -797,7 +797,7 @@
           </div>
           <p id="cpModalSub" style="margin-top:4px"></p>
         </div>
-        <button class="icon-btn" id="closeCpModal" title="稍后处理（保留左侧高亮）">✕</button>
+        <button class="icon-btn" id="closeCpModal" title="稍后处理（保留左侧高亮）" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body cp-modal-body" id="cpModalBody"></div>
       <div class="modal-ft">
@@ -825,7 +825,7 @@
           <button class="btn lb-tbtn" id="lbReset" title="重置适应窗口 (0)">重置</button>
           <button class="btn" id="lbOpenLocal" style="display:none;height:26px;font-size:11.5px">用本地工具打开</button>
           <button class="btn" id="lbOpenDir" style="display:none;height:26px;font-size:11.5px">打开目录</button>
-          <button class="icon-btn" id="closeLightbox" title="关闭 (Esc)">✕</button>
+          <button class="icon-btn" id="closeLightbox" title="关闭 (Esc)" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
       </div>
       <div class="lb-viewport" id="lbViewport" title="滚轮缩放 · 按住拖动平移 · 双击放大/还原">
@@ -844,7 +844,7 @@
   <!-- Attach Text / Link Modal (§4.6) -->
   <div class="modal-layer" id="attachTextModal">
     <div class="modal-box attach-modal-box">
-      <div class="modal-hd"><strong>粘贴文本或链接作为只读附件</strong><button class="icon-btn" id="closeAttachText">✕</button></div>
+      <div class="modal-hd"><strong>粘贴文本或链接作为只读附件</strong><button class="icon-btn" id="closeAttachText" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
       <div class="modal-body">
         <div style="display:flex;flex-direction:column;gap:4px">
           <label style="font-size:11px;color:var(--text-3)">附件名称（可选，默认自动命名 .txt）</label>
@@ -899,7 +899,7 @@
           <h3>全局快捷键速查</h3>
           <p>熟练组合键盘与右键菜单，无需频繁切换鼠标即可完成日常分拣与调度</p>
         </div>
-        <button class="icon-btn" id="closeShortcuts">✕</button>
+        <button class="icon-btn" id="closeShortcuts" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body">
         <div class="kbd-grid">
@@ -951,7 +951,7 @@
           <h3 id="caModalTitle">新建自定义智能体</h3>
           <p>接入 OpenAI 兼容或 Anthropic 兼容大模型，可选开启星舵内置文件/终端工具闭环并挂载 MCP 服务。</p>
         </div>
-        <button class="icon-btn" id="closeCaModal" type="button">✕</button>
+        <button class="icon-btn" id="closeCaModal" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:10px;overflow-y:auto">
         <input type="hidden" id="caId" />
@@ -1069,7 +1069,7 @@
           <h3 id="mcpEditTitle">添加 MCP 服务</h3>
           <p>支持本地命令行（stdio）与远程 Streamable HTTP / SSE MCP 服务。</p>
         </div>
-        <button class="icon-btn" id="closeMcpEdit" type="button">✕</button>
+        <button class="icon-btn" id="closeMcpEdit" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
         <input type="hidden" id="mcpId" />
@@ -1129,7 +1129,7 @@
           <h3>从本机已有工具一键导入 MCP</h3>
           <p>只读扫描 Claude Code / Codex / Cursor / Antigravity 本地配置，凭据在服务端安全导入，不暴露明文。</p>
         </div>
-        <button class="icon-btn" id="closeMcpImport" type="button">✕</button>
+        <button class="icon-btn" id="closeMcpImport" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body" id="mcpImportBody" style="overflow-y:auto;display:flex;flex-direction:column;gap:8px">
         <div style="color:var(--text-3);font-size:12px">正在扫描本机 MCP 配置…</div>
@@ -1152,7 +1152,7 @@
           <h3 id="asTitle">追加待办到当前会话</h3>
           <p id="asSubtitle">将待办并入正在执行或排队中的任务，保留当前上下文一并处理。</p>
         </div>
-        <button class="icon-btn" id="closeAppendSubModal" type="button" aria-label="关闭">✕</button>
+        <button class="icon-btn" id="closeAppendSubModal" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:11px">
         <div class="dyn-target-card" id="asTargetCard"></div>
@@ -1197,7 +1197,7 @@
           <h3 id="rsTitle">移出子任务并退回待办</h3>
           <p id="rsSubtitle">移出的子任务会立刻回到左侧「待派发」，不再跟随本次任务完结回写。</p>
         </div>
-        <button class="icon-btn" id="closeRemoveSubModal" type="button" aria-label="关闭">✕</button>
+        <button class="icon-btn" id="closeRemoveSubModal" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:11px">
         <div class="dyn-remove-preview" id="rsPreviewCard"></div>
