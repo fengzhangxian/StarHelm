@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,11 +24,38 @@ import (
 
 var (
 	collabTicketRe    = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,9}-\d{1,7})\b`)
-	collabMRNumRe     = regexp.MustCompile(`(?i)(?:MR|PR|merge\s+request|pull\s+request)\s*#?(\d{1,7})\b|!(\d{1,7})\b`)
+	collabMRNumRe     = regexp.MustCompile(`(?i)(?:MR|PR|merge\s+request|pull\s+request)\s*#?(\d{1,7})\b|(?:^|[\s(\[（])!([1-9]\d{0,6})\b`)
 	collabCommitHexRe = regexp.MustCompile(`^[0-9a-fA-F]{6,40}$`)
 	relMRURLNumRe     = regexp.MustCompile(`/(?:change|merge_requests)/(\d{1,8})(?:[/?#]|$)`)
 	collabAdoptMu     sync.Mutex
+	collabTechPrefix  = map[string]bool{
+		"UTF": true, "SHA": true, "JDK": true, "JRE": true, "ISO": true,
+		"HTTP": true, "AES": true, "RSA": true, "TLS": true, "SSL": true, "K8S": true,
+		"RFC": true, "CVE": true,
+	}
 )
+
+func isTechTokenNotTicket(tok string) bool {
+	u := strings.ToUpper(strings.TrimSpace(tok))
+	if u == "" {
+		return false
+	}
+	idx := strings.IndexByte(u, '-')
+	if idx <= 0 {
+		return false
+	}
+	return collabTechPrefix[u[:idx]]
+}
+
+func extractRealTickets(s string) []string {
+	var out []string
+	for _, m := range collabTicketRe.FindAllStringSubmatch(s, -1) {
+		if len(m) > 1 && !isTechTokenNotTicket(m[1]) {
+			out = append(out, strings.ToUpper(m[1]))
+		}
+	}
+	return out
+}
 
 func isSafeGitRefToken(ref string) bool {
 	s := strings.TrimSpace(ref)
@@ -118,7 +146,7 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 	scanCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 
-	tasks, err := s.store.ListTasks(scanCtx)
+	tasks, err := s.store.ListTasksLight(scanCtx)
 	if err != nil {
 		return out, err
 	}
@@ -183,10 +211,8 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 				knownExtIDs[rawEID] = true
 			}
 		}
-		for _, m := range collabTicketRe.FindAllStringSubmatch(t.SourceLabel+" "+t.Title, -1) {
-			if len(m) > 1 {
-				knownExtIDs[strings.ToLower(m[1])] = true
-			}
+		for _, tk := range extractRealTickets(t.SourceLabel + " " + t.Title) {
+			knownExtIDs[strings.ToLower(tk)] = true
 		}
 		if t.Release.Stage == domain.ReleaseStagePendingProd {
 			if ttl := strings.ToLower(strings.TrimSpace(t.Title)); ttl != "" {
@@ -194,10 +220,8 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 			}
 		}
 		for _, sub := range t.Subtasks {
-			for _, m := range collabTicketRe.FindAllStringSubmatch(sub.SourceLbl+" "+sub.Title, -1) {
-				if len(m) > 1 {
-					knownExtIDs[strings.ToLower(m[1])] = true
-				}
+			for _, tk := range extractRealTickets(sub.SourceLbl + " " + sub.Title) {
+				knownExtIDs[strings.ToLower(tk)] = true
 			}
 		}
 
@@ -305,6 +329,7 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 	)
 
 	// Layer 1: Local Git branch uncaptured commit radar
+	var fetchFailCount atomic.Int32
 	if len(targets) > 0 {
 		sourcesHit = append(sourcesHit, "Git 分支对比")
 		sem := make(chan struct{}, 4)
@@ -314,7 +339,11 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				cands, warn := scanSingleRepoCollabGit(scanCtx, *rt, fetchRemote, knownSHAs, isKnownMR, knownExtIDs)
+				doFetch := fetchRemote && fetchFailCount.Load() < 2
+				cands, warn, fetchFailed := scanSingleRepoCollabGit(scanCtx, *rt, doFetch, knownSHAs, isKnownMR, knownExtIDs)
+				if fetchFailed {
+					fetchFailCount.Add(1)
+				}
 				mu.Lock()
 				gitCands = append(gitCands, cands...)
 				if warn != "" {
@@ -351,10 +380,12 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 	extractCandTickets := func(c domain.ReleaseCollabCandidate) []string {
 		var keys []string
 		if ext := strings.ToLower(strings.TrimSpace(c.ExternalID)); ext != "" && !strings.HasPrefix(ext, "mr #") && !relIsOpaqueOrInternalID(ext) {
-			keys = append(keys, ext)
+			if c.Source == "yunxiao_workitem" || !isTechTokenNotTicket(ext) {
+				keys = append(keys, ext)
+			}
 		}
-		if m := collabTicketRe.FindStringSubmatch(c.Title); len(m) > 1 {
-			keys = append(keys, strings.ToLower(m[1]))
+		for _, tk := range extractRealTickets(c.Title) {
+			keys = append(keys, strings.ToLower(tk))
 		}
 		return keys
 	}
@@ -406,8 +437,12 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 		if matchIdx < 0 {
 			for _, tk := range candTickets {
 				if idx, ok := seenTicketIdx[tk]; ok {
-					matchIdx = idx
-					break
+					exRepo := strings.TrimSpace(merged[idx].RepoName)
+					inRepo := strings.TrimSpace(c.RepoName)
+					if exRepo == "" || inRepo == "" || strings.EqualFold(exRepo, inRepo) {
+						matchIdx = idx
+						break
+					}
 				}
 			}
 		}
@@ -424,8 +459,39 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 			}
 		}
 
+		indexCand := func(idx int, src domain.ReleaseCollabCandidate, srcKey string, srcTickets []string) {
+			if srcKey != "" {
+				seenByKey[srcKey] = idx
+			}
+			if src.MRID != "" {
+				mrKey := strings.ToLower(strings.TrimSpace(src.RepoName)) + "#" + strings.TrimPrefix(strings.TrimSpace(src.MRID), "#")
+				seenMRIdx[mrKey] = idx
+			}
+			for _, tk := range srcTickets {
+				seenTicketIdx[tk] = idx
+			}
+			for _, sha := range src.Commits {
+				k := strings.ToLower(sha)
+				if len(k) > 7 {
+					k = k[:7]
+				}
+				if k != "" {
+					seenSHAIdx[k] = idx
+				}
+			}
+		}
+
 		if matchIdx >= 0 {
 			cur := &merged[matchIdx]
+			if cur.RepoName == "" && c.RepoName != "" {
+				cur.RepoName = c.RepoName
+			}
+			if cur.RepoDir == "" && c.RepoDir != "" {
+				cur.RepoDir = c.RepoDir
+			}
+			if cur.Branch == "" && c.Branch != "" {
+				cur.Branch = c.Branch
+			}
 			if cur.SourceURL == "" && c.SourceURL != "" {
 				cur.SourceURL = c.SourceURL
 			}
@@ -435,7 +501,7 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 			if cur.MRURL == "" && c.MRURL != "" {
 				cur.MRURL = c.MRURL
 			}
-			if cur.ExternalID == "" && c.ExternalID != "" {
+			if c.ExternalID != "" && (cur.ExternalID == "" || (strings.HasPrefix(strings.ToLower(strings.TrimSpace(cur.ExternalID)), "mr #") && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.ExternalID)), "mr #"))) {
 				cur.ExternalID = c.ExternalID
 			}
 			if cur.Contributor == "" && c.Contributor != "" {
@@ -444,39 +510,51 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 			if c.IsColleague {
 				cur.IsColleague = true
 			}
-			if len(cur.Files) == 0 && len(c.Files) > 0 {
-				cur.Files = c.Files
+			if len(c.Files) > 0 {
+				cur.Files = relDedupeStrings(append(cur.Files, c.Files...), 30)
+			}
+			if len(c.Configs) > 0 {
+				cur.Configs = relDedupeStrings(append(cur.Configs, c.Configs...), 24)
+			}
+			if len(c.Migrations) > 0 {
+				cur.Migrations = relDedupeStrings(append(cur.Migrations, c.Migrations...), 24)
+			}
+			if len(c.CustomChanges) > 0 {
+				cur.CustomChanges = relDedupeCustomChanges(append(cur.CustomChanges, c.CustomChanges...), 24)
 			}
 			cur.Commits = relDedupeStrings(append(cur.Commits, c.Commits...), 24)
 			if len(cur.Summary) < len(c.Summary) {
 				cur.Summary = c.Summary
 			}
+			indexCand(matchIdx, c, idKey, candTickets)
+			indexCand(matchIdx, *cur, "", nil)
 			return
 		}
 
 		idx := len(merged)
 		merged = append(merged, c)
-		if idKey != "" {
-			seenByKey[idKey] = idx
-		}
-		if c.MRID != "" {
-			mrKey := strings.ToLower(strings.TrimSpace(c.RepoName)) + "#" + strings.TrimPrefix(strings.TrimSpace(c.MRID), "#")
-			seenMRIdx[mrKey] = idx
-		}
-		for _, tk := range candTickets {
-			seenTicketIdx[tk] = idx
-		}
-		for _, sha := range c.Commits {
-			k := strings.ToLower(sha)
-			if len(k) > 7 {
-				k = k[:7]
-			}
-			if k != "" {
-				seenSHAIdx[k] = idx
-			}
-		}
+		indexCand(idx, c, idKey, candTickets)
 	}
 
+	// Deterministic cross-layer merge: sorted Git -> Yunxiao Codeup MR -> Yunxiao Projex workitem
+	sort.SliceStable(gitCands, func(i, j int) bool {
+		ri, rj := strings.ToLower(gitCands[i].RepoName), strings.ToLower(gitCands[j].RepoName)
+		if ri != rj {
+			return ri < rj
+		}
+		return gitCands[i].ID < gitCands[j].ID
+	})
+	sort.SliceStable(yxCands, func(i, j int) bool {
+		pi := 1
+		if yxCands[i].Source == "yunxiao_mr" {
+			pi = 0
+		}
+		pj := 1
+		if yxCands[j].Source == "yunxiao_mr" {
+			pj = 0
+		}
+		return pi < pj
+	})
 	for _, c := range gitCands {
 		addCand(c)
 	}
@@ -511,9 +589,9 @@ func scanSingleRepoCollabGit(
 	knownSHAs map[string]bool,
 	isKnownMR func(repoName, mrID, mrURL string) bool,
 	knownExtIDs map[string]bool,
-) ([]domain.ReleaseCollabCandidate, string) {
+) ([]domain.ReleaseCollabCandidate, string, bool) {
 	if ctx.Err() != nil {
-		return nil, ""
+		return nil, "", false
 	}
 	runGit := func(timeout time.Duration, args ...string) (string, error) {
 		if ctx.Err() != nil {
@@ -528,32 +606,46 @@ func scanSingleRepoCollabGit(
 		return strings.TrimSpace(string(raw)), err
 	}
 
-	// Resolve remote dynamically (prefer tracking remote or first configured remote, fallback origin)
+	// Resolve remote dynamically (prefer origin or first configured remote; skip fetch for local-only repos!)
 	remoteName := "origin"
+	hasRemote := false
 	if remList, err := runGit(2*time.Second, "remote"); err == nil && remList != "" {
 		rems := strings.Fields(remList)
 		hasOrigin := false
 		for _, rm := range rems {
 			if rm == "origin" {
 				hasOrigin = true
+				hasRemote = true
 				break
 			}
 		}
 		if !hasOrigin && len(rems) > 0 && isSafeGitRefToken(rems[0]) {
 			remoteName = rems[0]
+			hasRemote = true
 		}
 	}
 
 	warnMsg := ""
-	if fetchRemote {
-		if _, fErr := runGit(7*time.Second, "fetch", "--no-tags", "--quiet", "--", remoteName); fErr != nil && ctx.Err() == nil {
+	fetchFailed := false
+	if fetchRemote && hasRemote {
+		if _, fErr := runGit(4*time.Second, "fetch", "--no-tags", "--quiet", "--", remoteName); fErr != nil && ctx.Err() == nil {
+			fetchFailed = true
 			warnMsg = fmt.Sprintf("仓库 %s 远端拉取未成功，已按本地最新分支对比", rt.Name)
 		}
 	}
 
-	// 1. Dynamically detect local git user identity (zero hardcoding!)
-	selfName, _ := runGit(2*time.Second, "config", "user.name")
-	selfEmail, _ := runGit(2*time.Second, "config", "user.email")
+	// 1. Dynamically detect local git user identity in a single git spawn (zero hardcoding!)
+	selfName, selfEmail := "", ""
+	if cfgRaw, err := runGit(2*time.Second, "config", "--get-regexp", `^user\.(name|email)$`); err == nil {
+		for _, line := range strings.Split(cfgRaw, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "user.name ") {
+				selfName = strings.TrimSpace(strings.TrimPrefix(line, "user.name "))
+			} else if strings.HasPrefix(line, "user.email ") {
+				selfEmail = strings.TrimSpace(strings.TrimPrefix(line, "user.email "))
+			}
+		}
+	}
 	isSelfCommit := func(author, email string) bool {
 		if selfEmail != "" && strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(selfEmail)) {
 			return true
@@ -566,6 +658,9 @@ func scanSingleRepoCollabGit(
 
 	// 2. Dynamically resolve target branch/ref (zero hardcoded branch names, strictly validated!)
 	targetBranch := strings.TrimSpace(rt.PreferredBranch)
+	targetBranch = strings.TrimPrefix(targetBranch, "refs/remotes/"+remoteName+"/")
+	targetBranch = strings.TrimPrefix(targetBranch, "refs/heads/")
+	targetBranch = strings.TrimPrefix(targetBranch, remoteName+"/")
 	if !isSafeGitRefToken(targetBranch) {
 		targetBranch = ""
 	}
@@ -623,7 +718,7 @@ func scanSingleRepoCollabGit(
 				cnt, _ := strconv.Atoi(strings.TrimSpace(cntStr))
 				if cnt == 0 {
 					// Target ref is right on the latest release tag -> zero unreleased commits!
-					return nil, warnMsg
+					return nil, warnMsg, fetchFailed
 				}
 				if cnt > 0 && cnt <= 100 {
 					baselineRef = tag
@@ -646,10 +741,10 @@ func scanSingleRepoCollabGit(
 		if warnMsg == "" && ctx.Err() == nil {
 			warnMsg = fmt.Sprintf("仓库 %s 提交日志读取失败", rt.Name)
 		}
-		return nil, warnMsg
+		return nil, warnMsg, fetchFailed
 	}
 	if rawLog == "" {
-		return nil, warnMsg
+		return nil, warnMsg, fetchFailed
 	}
 
 	// Parse commits using ASCII Unit Separator (\x1f) so author names containing '|' never corrupt fields
@@ -709,8 +804,8 @@ func scanSingleRepoCollabGit(
 			continue
 		}
 		ticket := ""
-		if m := collabTicketRe.FindStringSubmatch(c.Subject); len(m) > 1 {
-			ticket = strings.ToUpper(m[1])
+		if tks := extractRealTickets(c.Subject); len(tks) > 0 {
+			ticket = tks[0]
 			if knownExtIDs[strings.ToLower(ticket)] {
 				continue
 			}
@@ -815,7 +910,7 @@ func scanSingleRepoCollabGit(
 			IsColleague:   b.isColleague,
 		})
 	}
-	return out, warnMsg
+	return out, warnMsg, fetchFailed
 }
 
 func collabInferChangesFromFiles(files []string) (configs []string, migrations []string, custom []domain.ReleaseCustomChange) {
@@ -889,15 +984,20 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 	collabAdoptMu.Lock()
 	defer collabAdoptMu.Unlock()
 
-	// Idempotency guard: if already adopted into pending_prod or released_prod, return existing task
-	if cid := strings.TrimSpace(cand.ID); cid != "" {
-		if tasks, err := s.store.ListTasks(ctx); err == nil {
-			for i := range tasks {
-				t := &tasks[i]
-				if t.Release != nil && t.Release.Stage != domain.ReleaseStageNone && strings.EqualFold(t.Release.CollabCandidateID, cid) {
-					return t, nil
-				}
-			}
+	// Idempotency guard & local ExternalID collision check (tasks enforces UNIQUE(source, external_id))
+	localExtUsed := map[string]bool{}
+	cid := strings.TrimSpace(cand.ID)
+	tasks, listErr := s.store.ListTasksLight(ctx)
+	if listErr != nil {
+		return nil, listErr
+	}
+	for i := range tasks {
+		t := &tasks[i]
+		if cid != "" && t.Release != nil && t.Release.Stage != domain.ReleaseStageNone && strings.EqualFold(t.Release.CollabCandidateID, cid) {
+			return t, nil
+		}
+		if t.Source == domain.SourceLocal {
+			localExtUsed[strings.ToLower(strings.TrimSpace(t.ExternalID))] = true
 		}
 	}
 
@@ -932,6 +1032,15 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 	if contributor != "" {
 		srcLabel = "协同 · " + contributor
 	}
+	rawExtID := strings.TrimSpace(cand.ExternalID)
+	relID := "rel_" + uuid.NewString()[:8]
+	extID := rawExtID
+	if extID == "" || localExtUsed[strings.ToLower(extID)] {
+		if rawExtID != "" && !strings.Contains(strings.ToLower(srcLabel), strings.ToLower(rawExtID)) {
+			srcLabel = srcLabel + " · " + rawExtID
+		}
+		extID = relID
+	}
 	summaryParts := []string{}
 	if cand.Reason != "" {
 		summaryParts = append(summaryParts, cand.Reason)
@@ -946,7 +1055,7 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 		ManualEntry:       true,
 		Collaborative:     true,
 		Contributor:       contributor,
-		CollabCandidateID: strings.TrimSpace(cand.ID),
+		CollabCandidateID: cid,
 		Repos:             repos,
 		Files:             relDedupeStrings(cand.Files, 30),
 		Configs:           relDedupeStrings(cand.Configs, 24),
@@ -959,13 +1068,13 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 	}
 
 	t := domain.Task{
-		ID:              "rel_" + uuid.NewString()[:8],
+		ID:              relID,
 		Title:           title,
 		Description:     strings.TrimSpace(cand.Summary),
 		Summary:         strings.Join(summaryParts, "\n\n"),
 		Source:          domain.SourceLocal,
 		SourceLabel:     srcLabel,
-		ExternalID:      strings.TrimSpace(cand.ExternalID),
+		ExternalID:      extID,
 		SourceURL:       strings.TrimSpace(cand.SourceURL),
 		SourceRequester: contributor,
 		RepoPath:        strings.TrimSpace(cand.RepoDir),

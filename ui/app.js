@@ -225,6 +225,7 @@
   }
   function openModalLayer(el) {
     if (!el) return;
+    if (activeModalOp && activeModalOp.layer !== el) finishActiveModalOp(true);
     closeFloatingPopovers();
     const prevActive = document.activeElement;
     if (prevActive && prevActive !== document.body && !el.contains(prevActive)) {
@@ -232,26 +233,41 @@
     }
     const openOthers = [...document.querySelectorAll('.modal-layer.open')].filter(m => m !== el);
     el.classList.toggle('is-stacked-modal', openOthers.length > 0);
+    // Clear hover resize cursors on lower modals when stacking a new modal on top
+    openOthers.forEach(m => {
+      m.style.cursor = '';
+      const mb = m.querySelector(':scope > .modal-box');
+      if (mb) { mb.style.cursor = ''; delete mb.dataset.resizeDir; }
+    });
     const maxZ = openOthers.reduce((mx, m) => Math.max(mx, parseInt(m.style.zIndex || getComputedStyle(m).zIndex || '94', 10) || 94), 94);
-    ui.topModalZ = Math.min(130, maxZ + 1);
-    el.style.zIndex = String(ui.topModalZ);
+    const curZ = parseInt(el.style.zIndex || '0', 10) || 0;
+    if (!el.classList.contains('open') || curZ <= maxZ) {
+      ui.topModalZ = Math.min(130, maxZ + 1);
+      el.style.zIndex = String(ui.topModalZ);
+    }
     el.classList.add('open');
     document.body.classList.add('has-open-modal');
+    refreshTopModalCache();
     syncModalGeometry(el);
   }
   function closeModalLayer(el) {
     if (!el) return;
-    if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp();
+    if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp(false);
     if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
     try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
     el.classList.remove('open', 'is-stacked-modal');
     el.style.zIndex = '';
     el.style.cursor = '';
     const box = el.querySelector(':scope > .modal-box');
-    if (box) box.style.cursor = '';
+    if (box) { box.style.cursor = ''; box.style.animation = ''; delete box.dataset.resizeDir; }
     const remaining = [...document.querySelectorAll('.modal-layer.open')];
     document.body.classList.toggle('has-open-modal', remaining.length > 0);
-    ui.topModalZ = remaining.reduce((mx, m) => Math.max(mx, parseInt(m.style.zIndex || getComputedStyle(m).zIndex || '94', 10) || 94), 94);
+    if (!remaining.length) {
+      ui.topModalZ = 94;
+    } else {
+      ui.topModalZ = remaining.reduce((mx, m) => Math.max(mx, parseInt(m.style.zIndex || getComputedStyle(m).zIndex || '94', 10) || 94), 94);
+    }
+    refreshTopModalCache();
   }
   function getTopOpenModal() {
     const open = [...document.querySelectorAll('.modal-layer.open')];
@@ -266,8 +282,22 @@
 
   // Global Modal Drag-to-Move & 8-Direction Drag-to-Resize Controller
   const modalGeomCache = new Map();
+  const MODAL_POPOVER_SEL = '#smRelExtractPopover, #dtPickerPop, #inlineEditPop, #pathActPop, .activity-pop, .mention-popover, .term-slash-menu, .md-hover-tip, .ctx-menu';
   let modalDragSuppressClickUntil = 0;
   let activeModalOp = null;
+  let cachedTopModal = null;
+  let cachedTopBox = null;
+  let hoverModalRaf = 0;
+  let hoverModalEv = null;
+  let lastHoverCursor = '';
+  let lastHoverDir = '';
+
+  function refreshTopModalCache() {
+    cachedTopModal = getTopOpenModal();
+    cachedTopBox = cachedTopModal ? cachedTopModal.querySelector(':scope > .modal-box') : null;
+    lastHoverCursor = '';
+    lastHoverDir = '';
+  }
 
   function modalMinSize() {
     const vw = window.innerWidth || 1280;
@@ -283,11 +313,15 @@
   }
   function clampModalGeom(g) {
     const { minW, minH, maxW, maxH, vw, vh } = modalMinSize();
-    const width = Math.round(Math.min(maxW, Math.max(minW, Number(g.width) || minW)));
-    const height = Math.round(Math.min(maxH, Math.max(minH, Number(g.height) || minH)));
+    const rawW = Number(g.width);
+    const rawH = Number(g.height);
+    const rawL = Number(g.left);
+    const rawT = Number(g.top);
+    const width = Math.round(Math.min(maxW, Math.max(minW, Number.isFinite(rawW) ? rawW : minW)));
+    const height = Math.round(Math.min(maxH, Math.max(minH, Number.isFinite(rawH) ? rawH : minH)));
     const minVisibleX = Math.min(120, Math.floor(width / 2));
-    const left = Math.round(Math.min(vw - minVisibleX, Math.max(-(width - minVisibleX), Number(g.left) || 8)));
-    const top = Math.round(Math.min(Math.max(8, vh - 48), Math.max(8, Number(g.top) || 8)));
+    const left = Math.round(Math.min(vw - minVisibleX, Math.max(-(width - minVisibleX), Number.isFinite(rawL) ? rawL : 8)));
+    const top = Math.round(Math.min(Math.max(8, vh - 48), Math.max(8, Number.isFinite(rawT) ? rawT : 8)));
     return { left, top, width, height };
   }
   function applyModalGeom(box, geom) {
@@ -302,6 +336,7 @@
   }
   function syncModalGeometry(layer) {
     if (!layer || !layer.id || !modalGeomCache.has(layer.id)) return;
+    if (activeModalOp && activeModalOp.layer === layer) return;
     const box = layer.querySelector(':scope > .modal-box');
     if (!box) return;
     const g = applyModalGeom(box, modalGeomCache.get(layer.id));
@@ -317,7 +352,10 @@
     box.style.top = '';
     box.style.width = '';
     box.style.height = '';
+    box.style.transform = '';
+    box.style.animation = layer.classList.contains('open') ? 'none' : '';
     box.style.cursor = '';
+    delete box.dataset.resizeDir;
   }
   function modalDirCursor(dir) {
     if (dir === 'nw' || dir === 'se') return 'nwse-resize';
@@ -326,12 +364,24 @@
     if (dir === 'n' || dir === 's') return 'ns-resize';
     return '';
   }
+  function isOverVerticalScrollbar(target, clientX) {
+    let el = target;
+    while (el && el !== document.body && el.nodeType === 1) {
+      if (el.scrollHeight > el.clientHeight + 1 && el.offsetWidth > el.clientWidth) {
+        const er = el.getBoundingClientRect();
+        if (clientX >= er.left + el.clientWidth && clientX <= er.right) return true;
+      }
+      if (el.classList?.contains('modal-box')) break;
+      el = el.parentElement;
+    }
+    return false;
+  }
   function detectModalResizeDir(box, clientX, clientY, target) {
     if (!box) return '';
     const r = box.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) return '';
-    const OUT = 7;
-    const IN = 3;
+    const OUT = 8;
+    const IN = 1;
     if (clientX < r.left - OUT || clientX > r.right + OUT || clientY < r.top - OUT || clientY > r.bottom + OUT) {
       return '';
     }
@@ -343,83 +393,123 @@
     if (clientX >= r.right - 16 && clientX <= r.right + OUT && clientY >= r.bottom - 16 && clientY <= r.bottom + OUT) {
       return 'se';
     }
-    // Corner grab zones (12px) for sw / nw / ne
-    const C = 12;
+    // Corner grab zones (11px) for sw / nw / ne
+    const C = 11;
     if (clientX <= r.left + C && clientY >= r.bottom - C) return 'sw';
     if (clientX <= r.left + C && clientY <= r.top + C) return 'nw';
     if (clientX >= r.right - C && clientY <= r.top + C) return 'ne';
 
     const onL = clientX >= r.left - OUT && clientX <= r.left + IN;
-    const onR = clientX >= r.right - IN && clientX <= r.right + OUT;
+    const onR = clientX >= r.right - IN && clientX <= r.right + OUT && !isOverVerticalScrollbar(target, clientX);
     const onT = clientY >= r.top - OUT && clientY <= r.top + IN;
     const onB = clientY >= r.bottom - IN && clientY <= r.bottom + OUT;
     return (onT ? 'n' : onB ? 's' : '') + (onL ? 'w' : onR ? 'e' : '');
   }
-  function finishActiveModalOp() {
+  function captureCleanModalRect(box) {
+    // Cancel only a genuinely mid-flight modalBoxPopIn scale animation (ignore settled identity matrix)
+    const tf = getComputedStyle(box).transform;
+    if (!box.classList.contains('is-modal-positioned') && tf && tf !== 'none' && tf !== 'matrix(1, 0, 0, 1, 0, 0)') {
+      box.style.animation = 'none';
+      box.style.transform = 'none';
+    }
+    const r = box.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+  function finishActiveModalOp(commit = true) {
     if (!activeModalOp) return;
     const op = activeModalOp;
     activeModalOp = null;
     if (op.raf) cancelAnimationFrame(op.raf);
     document.removeEventListener('mousemove', op.onMove, true);
     document.removeEventListener('mouseup', op.onUp, true);
-    window.removeEventListener('blur', op.onUp);
+    window.removeEventListener('blur', op.onBlur);
     document.body.classList.remove('is-modal-dragging', 'is-modal-resizing');
     document.body.style.cursor = '';
+    document.body.style.removeProperty('--modal-resize-cursor');
     if (op.box) {
       op.box.classList.remove('is-modal-dragging', 'is-modal-resizing');
+      op.box.style.transform = '';
       op.box.style.cursor = '';
+      delete op.box.dataset.resizeDir;
     }
     if (op.layer) op.layer.style.cursor = '';
     if (op.engaged) {
       modalDragSuppressClickUntil = performance.now() + 260;
-      if (op.layer?.id && op.lastGeom) {
-        modalGeomCache.set(op.layer.id, op.lastGeom);
+      if (commit && op.lastGeom) {
+        const committed = applyModalGeom(op.box, op.lastGeom);
+        if (op.layer?.id && committed) {
+          modalGeomCache.set(op.layer.id, committed);
+        }
+      } else if (!commit && op.layer) {
+        if (op.prevPositioned && op.prevGeom) {
+          const restored = applyModalGeom(op.box, op.prevGeom);
+          if (op.layer.id && restored) modalGeomCache.set(op.layer.id, restored);
+        } else {
+          resetModalGeometry(op.layer);
+        }
       }
     }
   }
   document.addEventListener('mousemove', e => {
-    if (activeModalOp || !document.body.classList.contains('has-open-modal')) return;
-    const topModal = getTopOpenModal();
-    if (!topModal) return;
-    const box = topModal.querySelector(':scope > .modal-box');
-    if (!box) return;
-    if (e.target?.closest?.('#smRelExtractPopover, #dtPickerPop, #inlineEditPop, .mention-popover, .ctx-menu')) {
-      topModal.style.cursor = '';
-      box.style.cursor = '';
-      return;
-    }
-    const dir = detectModalResizeDir(box, e.clientX, e.clientY, e.target);
-    const cur = modalDirCursor(dir);
-    topModal.style.cursor = cur;
-    box.style.cursor = cur;
+    if (activeModalOp || e.buttons !== 0 || !document.body.classList.contains('has-open-modal')) return;
+    hoverModalEv = e;
+    if (hoverModalRaf) return;
+    hoverModalRaf = requestAnimationFrame(() => {
+      hoverModalRaf = 0;
+      const ev = hoverModalEv;
+      if (!ev || ev.buttons !== 0 || activeModalOp || !document.body.classList.contains('has-open-modal')) return;
+      if (!cachedTopModal || !cachedTopModal.classList.contains('open')) refreshTopModalCache();
+      const topModal = cachedTopModal;
+      const box = (cachedTopBox && cachedTopBox.isConnected) ? cachedTopBox : topModal?.querySelector(':scope > .modal-box');
+      if (!topModal || !box) return;
+      cachedTopBox = box;
+      let dir = '';
+      if (!ev.target?.closest?.(MODAL_POPOVER_SEL)) {
+        dir = detectModalResizeDir(box, ev.clientX, ev.clientY, ev.target);
+      }
+      const cur = modalDirCursor(dir);
+      if (cur !== lastHoverCursor || dir !== lastHoverDir) {
+        lastHoverCursor = cur;
+        lastHoverDir = dir;
+        topModal.style.cursor = cur;
+        box.style.cursor = cur;
+        if (dir) box.dataset.resizeDir = dir;
+        else delete box.dataset.resizeDir;
+      }
+    });
   }, { passive: true });
   document.addEventListener('mousedown', e => {
     if (e.button !== 0 || !document.body.classList.contains('has-open-modal')) return;
-    if (e.target?.closest?.('#smRelExtractPopover, #dtPickerPop, #inlineEditPop, .mention-popover, .ctx-menu')) return;
-    const topModal = getTopOpenModal();
+    if (e.target?.closest?.(MODAL_POPOVER_SEL)) return;
+    if (!cachedTopModal || !cachedTopModal.classList.contains('open')) refreshTopModalCache();
+    const topModal = cachedTopModal;
     if (!topModal) return;
     if (e.target !== topModal && !topModal.contains(e.target)) return;
     const box = topModal.querySelector(':scope > .modal-box');
     if (!box) return;
+    cachedTopBox = box;
 
     const dir = detectModalResizeDir(box, e.clientX, e.clientY, e.target);
     if (dir) {
       e.preventDefault();
       e.stopPropagation();
       closeFloatingPopovers();
-      const startRect = box.getBoundingClientRect();
-      const startGeom = applyModalGeom(box, {
-        left: startRect.left, top: startRect.top, width: startRect.width, height: startRect.height,
-      });
+      const prevPositioned = box.classList.contains('is-modal-positioned');
+      const startRect = captureCleanModalRect(box);
+      const startGeom = applyModalGeom(box, startRect);
       const startX = e.clientX;
       const startY = e.clientY;
+      const curCss = modalDirCursor(dir);
       box.classList.add('is-modal-resizing');
+      box.dataset.resizeDir = dir;
       document.body.classList.add('is-modal-resizing');
-      document.body.style.cursor = modalDirCursor(dir);
+      document.body.style.setProperty('--modal-resize-cursor', curCss);
       const op = {
-        mode: 'resize', layer: topModal, box, engaged: true, lastGeom: startGeom, raf: 0,
+        mode: 'resize', layer: topModal, box, engaged: true,
+        prevPositioned, prevGeom: { ...startGeom }, lastGeom: startGeom, raf: 0,
         pendingEvent: null,
         onMove: ev => {
+          if ((ev.buttons & 1) === 0) { finishActiveModalOp(true); return; }
           op.pendingEvent = ev;
           if (op.raf) return;
           op.raf = requestAnimationFrame(() => {
@@ -428,62 +518,70 @@
             if (!pe || activeModalOp !== op) return;
             const dx = pe.clientX - startX;
             const dy = pe.clientY - startY;
-            const { minW, minH, vw, vh } = modalMinSize();
+            const { minW, minH, maxW, maxH, vw, vh } = modalMinSize();
             let left = startGeom.left;
             let top = startGeom.top;
             let width = startGeom.width;
             let height = startGeom.height;
             if (dir.includes('e')) {
-              width = Math.min(vw - 8 - left, Math.max(minW, startGeom.width + dx));
+              width = Math.min(maxW, Math.max(minW, Math.min(vw - 8 - left, startGeom.width + dx)));
             }
             if (dir.includes('s')) {
-              height = Math.min(vh - 8 - top, Math.max(minH, startGeom.height + dy));
+              height = Math.min(maxH, Math.max(minH, Math.min(vh - 8 - top, startGeom.height + dy)));
             }
             if (dir.includes('w')) {
               const rightEdge = startGeom.left + startGeom.width;
-              width = Math.min(rightEdge - 8, Math.max(minW, startGeom.width - dx));
+              const maxAllowedW = Math.min(maxW, Math.max(minW, rightEdge - 8));
+              width = Math.min(maxAllowedW, Math.max(minW, startGeom.width - dx));
               left = rightEdge - width;
             }
             if (dir.includes('n')) {
               const bottomEdge = startGeom.top + startGeom.height;
-              height = Math.min(bottomEdge - 8, Math.max(minH, startGeom.height - dy));
+              const maxAllowedH = Math.min(maxH, Math.max(minH, bottomEdge - 8));
+              height = Math.min(maxAllowedH, Math.max(minH, startGeom.height - dy));
               top = bottomEdge - height;
             }
             op.lastGeom = applyModalGeom(box, { left, top, width, height });
           });
         },
-        onUp: () => finishActiveModalOp(),
+        onUp: () => finishActiveModalOp(true),
+        onBlur: () => finishActiveModalOp(true),
       };
       activeModalOp = op;
       document.addEventListener('mousemove', op.onMove, true);
       document.addEventListener('mouseup', op.onUp, true);
-      window.addEventListener('blur', op.onUp);
+      window.addEventListener('blur', op.onBlur);
       return;
     }
 
-    // Move by dragging modal header (or headerless modal top padding strip)
+    // Move by dragging modal header (or headerless #cmdModal padding strip)
     const hd = e.target?.closest?.('.modal-hd');
     const isCmdDragArea = !hd && box.classList.contains('cmd-modal-box') && e.target === box;
     if (!hd && !isCmdDragArea) return;
     if (hd && !box.contains(hd)) return;
     if (e.target?.closest?.('button, a, input, select, textarea, label, [role="button"], [contenteditable="true"], .no-modal-drag')) return;
 
-    const startRect = box.getBoundingClientRect();
+    e.preventDefault();
+    const prevPositioned = box.classList.contains('is-modal-positioned');
     const startX = e.clientX;
     const startY = e.clientY;
+    let baseGeom = null;
     const op = {
       mode: 'move', layer: topModal, box, engaged: false,
-      lastGeom: { left: startRect.left, top: startRect.top, width: startRect.width, height: startRect.height },
-      raf: 0,
+      prevPositioned, prevGeom: null, lastGeom: null, raf: 0,
       pendingEvent: null,
       onMove: ev => {
+        if ((ev.buttons & 1) === 0) { finishActiveModalOp(true); return; }
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
         if (!op.engaged) {
           if (Math.hypot(dx, dy) < 3) return;
           op.engaged = true;
           closeFloatingPopovers();
-          op.lastGeom = applyModalGeom(box, op.lastGeom);
+          const startRect = captureCleanModalRect(box);
+          op.prevGeom = { ...startRect };
+          baseGeom = applyModalGeom(box, startRect);
+          op.lastGeom = { ...baseGeom };
           box.classList.add('is-modal-dragging');
           document.body.classList.add('is-modal-dragging');
         }
@@ -492,33 +590,47 @@
         op.raf = requestAnimationFrame(() => {
           op.raf = 0;
           const pe = op.pendingEvent;
-          if (!pe || activeModalOp !== op) return;
-          op.lastGeom = applyModalGeom(box, {
-            left: startRect.left + (pe.clientX - startX),
-            top: startRect.top + (pe.clientY - startY),
-            width: startRect.width,
-            height: startRect.height,
+          if (!pe || activeModalOp !== op || !baseGeom) return;
+          const next = clampModalGeom({
+            left: baseGeom.left + (pe.clientX - startX),
+            top: baseGeom.top + (pe.clientY - startY),
+            width: baseGeom.width,
+            height: baseGeom.height,
           });
+          op.lastGeom = next;
+          // GPU-composited drag: zero main-thread layout/paint thrash on every frame
+          box.style.transform = `translate3d(${next.left - baseGeom.left}px, ${next.top - baseGeom.top}px, 0)`;
         });
       },
-      onUp: () => finishActiveModalOp(),
+      onUp: () => finishActiveModalOp(true),
+      onBlur: () => finishActiveModalOp(true),
     };
     activeModalOp = op;
     document.addEventListener('mousemove', op.onMove, true);
     document.addEventListener('mouseup', op.onUp, true);
-    window.addEventListener('blur', op.onUp);
+    window.addEventListener('blur', op.onBlur);
+  }, true);
+  // Capture on window so Escape during active drag/resize ALWAYS fires before any document-level modal Esc handler
+  window.addEventListener('keydown', ke => {
+    if (ke.key === 'Escape' && activeModalOp) {
+      ke.preventDefault();
+      ke.stopImmediatePropagation();
+      finishActiveModalOp(false);
+    }
   }, true);
   document.addEventListener('dblclick', e => {
     if (!document.body.classList.contains('has-open-modal')) return;
     const hd = e.target?.closest?.('.modal-hd');
-    if (!hd) return;
+    const cmdBox = !hd && e.target?.classList?.contains?.('cmd-modal-box') ? e.target : null;
+    if (!hd && !cmdBox) return;
     if (e.target?.closest?.('button, a, input, select, textarea, label, [role="button"], [contenteditable="true"], .no-modal-drag')) return;
-    const layer = hd.closest('.modal-layer.open');
+    const layer = (hd || cmdBox).closest('.modal-layer.open');
     if (!layer || layer !== getTopOpenModal()) return;
     resetModalGeometry(layer);
   });
   window.addEventListener('resize', () => {
     document.querySelectorAll('.modal-layer.open > .modal-box.is-modal-positioned').forEach(box => {
+      if (activeModalOp && activeModalOp.box === box) return;
       const layer = box.closest('.modal-layer');
       const r = box.getBoundingClientRect();
       const g = applyModalGeom(box, { left: r.left, top: r.top, width: r.width, height: r.height });
@@ -693,13 +805,15 @@
             ? `<span class="md-img-wrap" data-lb-src="${safeU}" data-lb-title="${cleanAlt}" title="点击放大查看（支持缩放/旋转/拖动）"><img src="${safeU}" alt="${cleanAlt}" /><span class="md-img-loading" style="display:none">${ICONS.image}<span>图片加载失败</span></span><span class="md-img-cap"><span>${cleanAlt}</span><span>点击放大</span></span></span>`
             : cleanAlt;
         }
-      } else {
+      } else if (/^file:\/\//i.test(target) || isLikelyLocalFilePath(target)) {
         const { filePart, baseName } = parseLocalFileRef(target);
         const key = `local:${scopedTid}:${filePart}`;
         const cached = ui.mediaPreviewCache[key];
         const src = safeImgSrc(cached?.dataUrl || '');
         const cap = cleanAltRaw || baseName || '本地图片';
         html = `<span class="md-img-wrap" data-open-local-image="${esc(filePart)}" data-inline-local-path="${esc(filePart)}" data-inline-alt="${esc(cap)}" data-file-task="${esc(scopedTid)}" title="点击放大查看本地图片：${esc(filePart)}"><img data-inline-local-img="${esc(filePart)}" src="${esc(src)}" alt="${esc(cap)}" style="${src ? '' : 'display:none'}" /><span class="md-img-loading" style="${src ? 'display:none' : ''}">${ICONS.image}<span>加载本地图片…</span></span><span class="md-img-cap"><span>${esc(cap)}</span><span>点击放大 / 系统打开</span></span></span>`;
+      } else {
+        return cleanAlt;
       }
       const idx = imgTokens.push(html) - 1;
       return `\u0000IMG${idx}\u0000`;
@@ -707,7 +821,19 @@
     // Render DingTalk inline resource tokens:
     // - Images (`[图片消息](mediaId=@...)`) -> actual inline clickable image preview (opens Lightbox)
     // - Videos / Files / Audio (`[视频消息](mediaId=@...)`, `[文件消息](fileId=...)`) -> clickable local-open button (downloads real file & opens with OS default player/app)
-    if (!isPlain) {
+    if (isPlain) {
+      // Collapse DingTalk & local link tokens cleanly to plain text in compact/button contexts
+      s = s.replace(/\[([^\]]*)\]\(\s*(?:mediaId|fileId)\s*=\s*[^)\s]+\s*\)/g, (_, rawLbl) => {
+        const l = restoreCodeRaw(rawLbl).trim();
+        return esc(l ? `[${l.replace(/消息$/, '')}]` : '[附件]');
+      });
+      if (s.includes('fileId')) {
+        s = s.replace(/\[(?:文件|附件)\][ \t]+([^\r\n\s](?:[^\r\n]{0,180}?[^\r\n\s])?)[ \t]+fileId[:：=][ \t]*[A-Za-z0-9@$_=+/\-.]+/g, (_, rawName) => `[文件: ${esc(restoreCodeRaw(rawName).trim())}]`);
+      }
+      if (s.includes('mediaId')) {
+        s = s.replace(/\[(图片|视频|语音)(?:消息)?\][ \t]*(?:[^\r\n\s](?:[^\r\n]{0,120}?[^\r\n\s])?[ \t]+)?mediaId[:：=][ \t]*[A-Za-z0-9@$_=+/\-.]+/g, '[$1]');
+      }
+    } else {
       s = s.replace(/\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)/g, (_, rawLbl, idType, rawResId) => {
         const lbl = restoreCodeRaw(rawLbl).trim();
         const resId = restoreCodeRaw(rawResId).trim();
@@ -773,31 +899,41 @@
         });
       }
     }
-    // Tokenize Markdown links [label](file:///... or local path) -> sleek clickable file/image pills (strictly linear O(N) regex)
+    const formatEmphasis = txt => String(txt)
+      .replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^A-Za-z0-9_])__([^_\n\s](?:[^_\n]*?[^_\n\s])?)__(?![A-Za-z0-9_])/g, '$1<strong>$2</strong>')
+      .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>')
+      .replace(/(^|[^*\w])\*([^*\n\s](?:[^*\n]*?[^*\n\s])?)\*(?![*\w])/g, '$1<em>$2</em>');
+    // Tokenize Markdown links [label](file:///... or local path) -> sleek clickable file/image pills (or plain label in isPlain mode)
     const linkTokens = [];
-    if (!isPlain) {
-      s = s.replace(/\[([^\]]{1,240})\]\((file:\/\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, lbl, rawHref) => {
-        const idx = linkTokens.push(buildLocalFilePillHTML(restoreCodeRaw(rawHref), restoreCodeRaw(lbl), scopedTid)) - 1;
-        return `\u0000LINK${idx}\u0000`;
-      });
-    }
+    s = s.replace(/\[([^\]]{1,240})\]\((file:\/\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, lbl, rawHref) => {
+      if (isPlain) return lbl;
+      const idx = linkTokens.push(buildLocalFilePillHTML(restoreCodeRaw(rawHref), restoreCodeRaw(lbl), scopedTid)) - 1;
+      return `\u0000LINK${idx}\u0000`;
+    });
     // Tokenize Markdown links [label](https://...) BEFORE bare URL linking so nested <a> tags can never happen
     s = s.replace(/\[([^\]]{1,240})\]\((https?:\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, lbl, url) => {
-      if (isPlain) return lbl;
+      if (isPlain) return formatEmphasis(lbl);
       const cleanUrl = esc(restoreCodeRaw(url));
-      const idx = linkTokens.push(`<a class="md-link" href="#" data-open-url="${cleanUrl}">${lbl}</a>`) - 1;
+      // Avoid invalid nested <button> inside <a> if code token inside link label was a local file pill
+      const safeLbl = formatEmphasis(lbl).replace(/\u0000CODE(\d+)\u0000/g, (m, i) => {
+        const rawCode = codeRaw[Number(i)];
+        return typeof rawCode === 'string' && String(codeTokens[Number(i)] || '').startsWith('<button')
+          ? `<code class="md-code">${esc(rawCode)}</code>`
+          : m;
+      });
+      const idx = linkTokens.push(`<a class="md-link" href="#" data-open-url="${cleanUrl}">${safeLbl}</a>`) - 1;
       return `\u0000LINK${idx}\u0000`;
     });
     // Local Markdown links [label](D:\...\foo.md or docs/guide.md)
-    if (!isPlain) {
-      s = s.replace(/\[([^\]]{1,240})\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (full, lbl, href) => {
-        if (!href) return full;
-        const unescHref = restoreCodeRaw(href);
-        if (!isLikelyLocalFilePath(unescHref)) return full;
-        const idx = linkTokens.push(buildLocalFilePillHTML(unescHref, restoreCodeRaw(lbl), scopedTid)) - 1;
-        return `\u0000LINK${idx}\u0000`;
-      });
-    }
+    s = s.replace(/\[([^\]]{1,240})\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (full, lbl, href) => {
+      if (!href) return full;
+      const unescHref = restoreCodeRaw(href);
+      if (!isLikelyLocalFilePath(unescHref)) return full;
+      if (isPlain) return lbl;
+      const idx = linkTokens.push(buildLocalFilePillHTML(unescHref, restoreCodeRaw(lbl), scopedTid)) - 1;
+      return `\u0000LINK${idx}\u0000`;
+    });
     // Safely render inline <br> / <br/> tags BEFORE bare URL and file-path linking (flatten to space in compact plain mode!)
     s = s.replace(/&lt;br\s*\/?&gt;/gi, isPlain ? ' ' : '<br />');
     // Bare https:// links (not already tokenized; skip inside plain compact contexts where parent may be <label>/<button>)
@@ -818,11 +954,8 @@
         return `${pre}\u0000LINK${idx}\u0000`;
       });
     }
-    // Bold, Italic, Strikethrough
-    s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/__([^_\n]+?)__/g, '<strong>$1</strong>');
-    s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
-    s = s.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, '$1<em>$2</em>');
+    // Bold, Italic, Strikethrough (word-boundary safe for V20261205__idx.sql & __init__.py!)
+    s = formatEmphasis(s);
     // Highlight @mentions (skip email addresses like a@b.com by requiring boundary before @)
     s = s.replace(/(^|[\s(>：:，,。；;（])(@[\u4e00-\u9fa5A-Za-z0-9_.\-]{1,24})/g, '$1<span class="md-mention">$2</span>');
     s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => linkTokens[Number(i)] || '');
@@ -897,7 +1030,12 @@
         if (ph) ph.style.display = 'none';
         return;
       }
-      if (ui.mediaPreviewPending.has(key) || ui.mediaPreviewFailed.has(key)) return;
+      if (ui.mediaPreviewFailed.has(key)) {
+        const span = ph?.querySelector('span');
+        if (span) span.textContent = '图片未找到，点击尝试打开';
+        return;
+      }
+      if (ui.mediaPreviewPending.has(key)) return;
       ui.mediaPreviewPending.add(key);
       callBackend('previewLocalImage', { path: localPath, taskId, thumb: true })
         .then(res => {
@@ -950,7 +1088,7 @@
       .replace(/\s+#{1,6}\s+/g, ' ')
       .replace(/(^|\n)\s*[-*•>]\s+/g, '$1')
       .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/__([^_]+)__/g, '$1')
+      .replace(/(^|[^A-Za-z0-9_])__([^_\s](?:[^_]*?[^_\s])?)__(?![A-Za-z0-9_])/g, '$1$2')
       .replace(/~~([^~]+)~~/g, '$1')
       .replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s)）.,;:!?，。；：！？]|$)/g, '$1$2')
       .replace(/`([^`]+)`/g, '$1')
@@ -988,12 +1126,15 @@
       const trim = ln.trim();
       if (!trim) { i++; continue; }
 
-      // Fenced code block ``` (plain <pre> in WYSIWYG editors; T3 header + copy button in read views)
-      if (trim.startsWith('```')) {
-        const lang = trim.slice(3).trim().replace(/[^a-zA-Z0-9_+#.-]/g, '');
+      // Fenced code block ``` (track exact fence length so 4-backtick blocks don't close early on inner ```)
+      const fenceMatch = trim.match(/^(`{3,})([^`]*)$/);
+      if (fenceMatch) {
+        const fenceLen = fenceMatch[1].length;
+        const lang = fenceMatch[2].trim().replace(/[^a-zA-Z0-9_+#.-]/g, '');
+        const closeRe = new RegExp(`^\`{${fenceLen},}\\s*$`);
         const buf = [];
         i++;
-        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        while (i < lines.length && !closeRe.test(lines[i].trim())) {
           buf.push(lines[i]);
           i++;
         }
@@ -1034,9 +1175,31 @@
         continue;
       }
 
-      // Markdown table
+      // Markdown table (respect backtick code spans & escaped \| inside cells)
       if (trim.includes('|') && i + 1 < lines.length && isMdTableSepLine(lines[i + 1])) {
-        const splitRow = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+        const splitRow = r => {
+          const s = r.trim().replace(/^\|/, '').replace(/(^|[^\\])\|$/, '$1');
+          const cells = [];
+          let cur = '';
+          let inCode = false;
+          for (let ci = 0; ci < s.length; ci++) {
+            const ch = s[ci];
+            if (ch === '\\' && s[ci + 1] === '|' && !inCode) {
+              cur += '|';
+              ci++;
+              continue;
+            }
+            if (ch === '`') inCode = !inCode;
+            if (ch === '|' && !inCode) {
+              cells.push(cur.trim());
+              cur = '';
+            } else {
+              cur += ch;
+            }
+          }
+          cells.push(cur.trim());
+          return cells;
+        };
         const headers = splitRow(ln);
         i += 2;
         const rows = [];
@@ -1048,12 +1211,13 @@
         continue;
       }
 
-      // Ordered or unordered list (supports -, *, +, • and indented sub-bullets inside both OL & UL!)
+      // Ordered or unordered list (supports -, *, +, •, <ol start>, and indented sub-bullets inside both OL & UL!)
       const isOL = s => /^\s*\d+\.\s+/.test(s);
       const isUL = s => /^\s*[-*+•]\s+/.test(s);
       const indentOf = s => (s.match(/^(\s*)/)?.[1] || '').replace(/\t/g, '  ').length;
       if (isOL(ln) || isUL(ln)) {
         const rootTag = isOL(ln) ? 'ol' : 'ul';
+        const olStartNum = rootTag === 'ol' ? parseInt((ln.match(/^\s*(\d+)\./)?.[1] || '1'), 10) : 1;
         const baseIndent = indentOf(ln);
         const items = [];
         while (i < lines.length) {
@@ -1063,11 +1227,11 @@
           if (rootTag === 'ol' && isOL(cur) && ind <= baseIndent + 1) {
             items.push({ text: cur.replace(/^\s*\d+\.\s+/, ''), sub: [] });
             i++;
-          } else if (rootTag === 'ol' && isUL(cur) && items.length) {
-            items[items.length - 1].sub.push(cur.replace(/^\s*[-*+•]\s+/, ''));
+          } else if (rootTag === 'ol' && (isUL(cur) || (isOL(cur) && ind > baseIndent + 1)) && items.length) {
+            items[items.length - 1].sub.push(cur.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ''));
             i++;
-          } else if (rootTag === 'ul' && isUL(cur) && ind > baseIndent + 1 && items.length) {
-            items[items.length - 1].sub.push(cur.replace(/^\s*[-*+•]\s+/, ''));
+          } else if (rootTag === 'ul' && (isUL(cur) || isOL(cur)) && ind > baseIndent + 1 && items.length) {
+            items[items.length - 1].sub.push(cur.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ''));
             i++;
           } else if (rootTag === 'ul' && isUL(cur)) {
             items.push({ text: cur.replace(/^\s*[-*+•]\s+/, ''), sub: [] });
@@ -1088,20 +1252,22 @@
           const subHtml = it.sub.length ? `<ul>${it.sub.map(sub => `<li>${renderListItem(sub)}</li>`).join('')}</ul>` : '';
           return `<li>${renderListItem(it.text)}${subHtml}</li>`;
         }).join('');
-        out.push(`<${rootTag}>${htmlItems}</${rootTag}>`);
+        const startAttr = rootTag === 'ol' && olStartNum > 1 ? ` start="${olStartNum}"` : '';
+        out.push(`<${rootTag}${startAttr}>${htmlItems}</${rootTag}>`);
         continue;
       }
 
-      // Paragraph (accumulate consecutive plain lines)
+      // Paragraph (accumulate consecutive plain lines; guaranteed forward progress)
       const para = [];
       while (i < lines.length) {
         const cur = lines[i];
         const ct = cur.trim();
-        if (!ct || ct.startsWith('```') || /^([-*_])\1{2,}$/.test(ct) || /^(#{1,6})\s+/.test(ct) || ct.startsWith('>') || isOL(cur) || isUL(cur) || (ct.includes('|') && i + 1 < lines.length && isMdTableSepLine(lines[i + 1]))) break;
+        if (!ct || /^`{3,}[^`]*$/.test(ct) || /^([-*_])\1{2,}$/.test(ct) || /^(#{1,6})\s+/.test(ct) || ct.startsWith('>') || isOL(cur) || isUL(cur) || (ct.includes('|') && i + 1 < lines.length && isMdTableSepLine(lines[i + 1]))) break;
         para.push(inline(ct));
         i++;
       }
       if (para.length) out.push(`<p>${para.join('<br />')}</p>`);
+      else { out.push(`<p>${inline(trim)}</p>`); i++; }
     }
     return `<div class="md-body">${out.join('')}</div>`;
   }
@@ -10050,6 +10216,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open')) closeDockOverlay();
     if (tab) ui.settingsTab = tab;
+    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'appearance', 'projects', 'system', 'about'].includes(ui.settingsTab)) {
+      ui.settingsTab = 'profile';
+    }
     const bar = $('#settingsUnsavedBar');
     if (bar) bar.style.display = 'none';
     ui.settingsDraft = JSON.parse(JSON.stringify(ui.snap.settings));
@@ -14621,9 +14790,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const codeEl = copyCodeBtn.closest('.t3-code-wrap, .term-code-block')?.querySelector('code, .term-code-pre');
       if (codeEl) {
-        navigator.clipboard?.writeText(codeEl.textContent || '')
-          .then(() => { copyCodeBtn.textContent = '已复制'; setTimeout(() => { if (copyCodeBtn.isConnected) copyCodeBtn.textContent = '复制代码'; }, 1200); })
-          .catch(() => toast('复制代码失败'));
+        const txt = codeEl.textContent || '';
+        const onCopied = () => { copyCodeBtn.textContent = '已复制'; setTimeout(() => { if (copyCodeBtn.isConnected) copyCodeBtn.textContent = '复制代码'; }, 1200); };
+        callBackend('copyText', { text: txt })
+          .then(onCopied)
+          .catch(() => navigator.clipboard?.writeText(txt).then(onCopied).catch(() => toast('复制代码失败')));
       }
       return;
     }
@@ -16007,7 +16178,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   const bindSafeBackdropDismiss = (modalEl, onClose) => {
     if (!modalEl) return;
     let downOnBackdrop = false;
-    modalEl.addEventListener('mousedown', e => { downOnBackdrop = (e.target === modalEl); });
+    modalEl.addEventListener('mousedown', e => {
+      if (e.target === modalEl && ($('#smRelExtractPopover') || $('#dtPickerPop')?.classList.contains('open'))) {
+        downOnBackdrop = false;
+        closeFloatingPopovers();
+        if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
+        return;
+      }
+      downOnBackdrop = (e.target === modalEl);
+    });
     modalEl.addEventListener('click', e => {
       const ok = downOnBackdrop && e.target === modalEl && performance.now() > modalDragSuppressClickUntil;
       downOnBackdrop = false;
@@ -18333,6 +18512,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
     vp.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
+      const lbBox = $('#imageLightboxModal .modal-box');
+      if (lbBox && detectModalResizeDir(lbBox, e.clientX, e.clientY, e.target)) return;
       lbState.dragging = true;
       lbState.sx = e.clientX; lbState.sy = e.clientY;
       lbState.bx = lbState.tx; lbState.by = lbState.ty;

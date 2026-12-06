@@ -775,4 +775,33 @@ func TestReleaseForceAIAndCollabAutoDiscovery(t *testing.T) {
 	if err != nil || len(scanAfter.Candidates) != 0 {
 		t.Fatalf("expected 0 uncaptured candidates after adopting & editing multi-commit colleague candidate, got %+v err=%v", scanAfter.Candidates, err)
 	}
+
+	// Updating MRURL from /change/88 to /change/99 must update MRID to 99 (never stay stuck at 88!)
+	edited2, err := sched.SaveReleaseManifest(ctx, domain.SaveReleaseManifestRequest{
+		TaskID: adopted.ID,
+		Batch:  "v2.5.0",
+		Repos: []domain.ReleaseRepoEntry{{
+			Name:   "order-service",
+			Branch: "release-next",
+			Commit: adopted.Release.Repos[0].Commit,
+			MRURL:  "https://codeup.aliyun.com/org/app/order-service/change/99",
+		}},
+		Notes: "更新 MR 链接",
+	})
+	if err != nil || edited2.Release.Repos[0].MRID != "99" {
+		t.Fatalf("expected updated MRURL to update MRID to 99, got %+v err=%v", edited2, err)
+	}
+
+	// Tech tokens like UTF-8 / SHA-256 must NOT be treated as issue tickets; adopting >=2 ticketless collab commits must NOT hit SQLite UNIQUE constraint!
+	if tks := extractRealTickets("fix UTF-8 and SHA-256 encoding for JDK-17"); len(tks) != 0 {
+		t.Fatalf("expected tech tokens to be ignored as tickets, got %v", tks)
+	}
+	a1, err := sched.AdoptReleaseCollab(ctx, domain.ReleaseCollabCandidate{ID: "git:repo:c1", Source: "git", Title: "无单号提交1", Contributor: "Bob"}, "v2.5.0")
+	if err != nil || a1 == nil {
+		t.Fatalf("AdoptReleaseCollab #1 without ExternalID failed: %v", err)
+	}
+	a2, err := sched.AdoptReleaseCollab(ctx, domain.ReleaseCollabCandidate{ID: "git:repo:c2", Source: "git", Title: "无单号提交2", Contributor: "Carol"}, "v2.5.0")
+	if err != nil || a2 == nil || a2.ID == a1.ID {
+		t.Fatalf("AdoptReleaseCollab #2 without ExternalID must succeed without SQLite UNIQUE collision: a1=%v a2=%v err=%v", a1, a2, err)
+	}
 }

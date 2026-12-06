@@ -23,6 +23,7 @@ type MCPClient struct {
 	httpClient *http.Client
 
 	mu        sync.Mutex
+	initMu    sync.Mutex
 	sessionID string
 	nextID    atomic.Int64
 }
@@ -92,6 +93,9 @@ func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map
 	if err := c.ensureSession(ctx); err != nil {
 		return "", err
 	}
+	c.mu.Lock()
+	usedSID := c.sessionID
+	c.mu.Unlock()
 	if arguments == nil {
 		arguments = map[string]any{}
 	}
@@ -100,14 +104,21 @@ func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map
 		"arguments": arguments,
 	})
 	if err != nil {
-		// Only retry once on expired session for idempotent/read tools when context is still live
-		if ctx.Err() != nil || isMutatingMCPTool(toolName) {
+		// Only retry once on session/auth error for idempotent/read tools when context is still live
+		errLow := strings.ToLower(err.Error())
+		looksSessionErr := strings.Contains(errLow, "session") || strings.Contains(errLow, "401") || strings.Contains(errLow, "404") || strings.Contains(errLow, "not initialized")
+		if ctx.Err() != nil || isMutatingMCPTool(toolName) || !looksSessionErr {
 			return "", err
 		}
+		c.initMu.Lock()
 		c.mu.Lock()
-		c.sessionID = ""
+		if c.sessionID == usedSID {
+			c.sessionID = ""
+		}
 		c.mu.Unlock()
-		if initErr := c.ensureSession(ctx); initErr != nil {
+		initErr := c.ensureSessionLocked(ctx)
+		c.initMu.Unlock()
+		if initErr != nil {
 			return "", err
 		}
 		raw, err = c.doRPC(ctx, "tools/call", map[string]any{
@@ -144,6 +155,18 @@ func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map
 }
 
 func (c *MCPClient) ensureSession(ctx context.Context) error {
+	c.mu.Lock()
+	sid := c.sessionID
+	c.mu.Unlock()
+	if sid != "" {
+		return nil
+	}
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+	return c.ensureSessionLocked(ctx)
+}
+
+func (c *MCPClient) ensureSessionLocked(ctx context.Context) error {
 	c.mu.Lock()
 	sid := c.sessionID
 	c.mu.Unlock()
@@ -188,14 +211,14 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		c.mu.Lock()
 		c.sessionID = sid
 		c.mu.Unlock()
-	}
-	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))

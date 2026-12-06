@@ -1810,8 +1810,10 @@
     const prevFilterVal = prevFilterEl ? prevFilterEl.value : '';
     const wasFilterFocused = Boolean(prevFilterEl && document.activeElement === prevFilterEl);
 
-    modal.innerHTML = `
-      <div class="modal-box" role="document" data-sm-wb-task="${esc(t.id)}">
+    const box = ensureModalBox(modal, '');
+    box.setAttribute('role', 'document');
+    box.dataset.smWbTask = String(t.id || '');
+    box.innerHTML = `
         <div class="modal-hd">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap">
             <strong style="font-size:14px;flex-shrink:0">🔍 交付验收工作台</strong>
@@ -1827,11 +1829,11 @@
         <div class="modal-ft">
           <span style="font-size:11.5px;color:var(--text-3)">点击任意文件芯片打开行级 Diff 并批注打回 · 按 Esc 或点击空白区域关闭</span>
           <button type="button" class="btn" data-sm-close-wb="1">关闭</button>
-        </div>
-      </div>`;
+        </div>`;
 
     C()?.syncModalGeometry?.(modal);
     const nextBody = modal.querySelector('.sm-wb-modal-body');
+    if (nextBody) C()?.hydrateInlineImages?.(nextBody);
     if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
     if (prevFilterVal) {
       const nextFilterEl = modal.querySelector('#smWbFileFilter');
@@ -2415,7 +2417,10 @@
       if (S.radarSeq === seq) {
         S.radarLoading = false;
         const el = $('#smQualityRadar');
-        if (el) el.innerHTML = renderQualityRadarInner();
+        if (el) {
+          el.innerHTML = renderQualityRadarInner();
+          C()?.hydrateInlineImages?.(el);
+        }
       }
     }
     return S.radarData;
@@ -4193,37 +4198,47 @@
     if (s.startsWith('|')) {
       s = s.split('|').map(x => x.trim()).filter(Boolean).join(' · ');
     }
+    const codeTokens = [];
     const tokens = [];
+    const stashCode = html => {
+      const idx = codeTokens.length;
+      codeTokens.push(html);
+      return `\u0000C${idx}\u0000`;
+    };
     const stash = html => {
       const idx = tokens.length;
       tokens.push(html);
       return `\u0000T${idx}\u0000`;
     };
-    // 0. Markdown images ![alt](url) -> compact text marker
+    // 0. Inline code `...` FIRST (isolated so links/file:/// inside backticks are NEVER mutated!)
+    s = s.replace(/`([^`]+)`/g, (_, code) => stashCode(`<code>${esc(code)}</code>`));
+    // 1. Markdown images ![alt](url) -> compact text marker
     s = s.replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt) => (alt && alt.trim()) ? `[图片: ${alt.trim()}]` : '[图片]');
-    // 1. Markdown links [label](url): local file:/// -> code pill, http(s) -> external link
-    s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, lbl, url) => {
+    // 2. Markdown links [label](url): local file:/// -> code pill, http(s) -> external link (supports balanced parens)
+    s = s.replace(/\[([^\]]+)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, lbl, url) => {
       const u = String(url || '').trim();
       if (/^https?:\/\//i.test(u)) {
-        return stash(`<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(u)}">${esc(lbl)} ↗</a>`);
+        return stash(`<a href="#" class="sm-rel-link" data-sm-rel-url="${esc(u)}">${esc(lbl)} ↗</a>`);
+      }
+      if (/^\s*\u0000C\d+\u0000\s*$/.test(lbl)) {
+        return lbl.trim();
       }
       return stash(`<code>${esc(lbl)}</code>`);
     });
-    // Strip any bare file:/// paths
+    // Strip any bare file:/// paths outside code spans
     s = s.replace(/file:\/\/\/[^\s)\]"'<>]+/g, '');
-    // 2. Inline code `...`
-    s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${esc(code)}</code>`));
-    // 3. Bold **...** / __...__ & Strikethrough ~~...~~
+    // 3. Bold **...** / word-boundary-safe __...__ & Strikethrough ~~...~~
     s = s.replace(/\*\*([^*]+)\*\*/g, (_, b) => stash(`<strong>${esc(b)}</strong>`));
-    s = s.replace(/__([^_\s][^_]*?)__/g, (_, b) => stash(`<strong>${esc(b)}</strong>`));
+    s = s.replace(/(^|[^A-Za-z0-9_])__([^_\s](?:[^_]*?[^_\s])?)__(?![A-Za-z0-9_])/g, (_, pre, b) => `${pre}${stash(`<strong>${esc(b)}</strong>`)}`);
     s = s.replace(/~~([^~]+)~~/g, (_, d) => stash(`<del>${esc(d)}</del>`));
     s = s.replace(/\*\*/g, '');
     let out = esc(s);
-    // Iteratively resolve nested stashed tokens (e.g. **`code`** or **[link](url)**)
+    // Iteratively resolve nested formatting tokens, then restore isolated code tokens last
     let guard = 0;
     while (/\u0000T\d+\u0000/.test(out) && guard++ < 8) {
       out = out.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
     }
+    out = out.replace(/\u0000C(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || '');
     return out;
   }
 
@@ -4796,7 +4811,7 @@
       m.className = 'modal-layer';
       m.id = 'smRelMarkModal';
       m.innerHTML = `
-        <div class="modal-box" style="width:480px;max-width:92vw">
+        <div class="modal-box sm-rel-mark-box">
           <div class="modal-hd">
             <div>
               <h3 id="smRelMarkTitle">标记已发布到生产</h3>
@@ -4904,7 +4919,9 @@
       if (pIn) pIn.value = '';
       const hintEl = $('#smRelPasteEngineHint');
       if (hintEl) {
-        const eng = relAvailableAIEngines().find(e => e.key === S.relAiEngine) || relAvailableAIEngines()[0];
+        const avail = relAvailableAIEngines();
+        if (!avail.some(e => e.key === S.relAiEngine)) S.relAiEngine = 'auto';
+        const eng = avail.find(e => e.key === S.relAiEngine) || avail[0];
         hintEl.textContent = `引擎：${eng?.shortLabel || '自动 AI'}${S.relForceAi ? ' · 强制 AI' : ''}`;
       }
     }
@@ -5436,6 +5453,8 @@
         toast('请先粘贴同事发来的发版说明或工单内容');
         return true;
       }
+      const avail = relAvailableAIEngines();
+      if (!avail.some(e => e.key === S.relAiEngine)) S.relAiEngine = 'auto';
       const engineKey = S.relAiEngine || 'auto';
       await runGuarded('relParseCollab', parseCollabBtn, async () => {
         try {

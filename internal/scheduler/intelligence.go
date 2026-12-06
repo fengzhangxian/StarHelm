@@ -740,11 +740,11 @@ func intelHasReadyAI(cfg domain.AppSettings, stations []domain.StationProbe) boo
 	if _, ok := cfg.EffectiveCloudAgentConfig(); ok {
 		return true
 	}
-	if strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != "" {
+	if strings.TrimSpace(cfg.PolishBaseURL) != "" && (strings.TrimSpace(cfg.PolishAPIKey) != "" || sources.IsLocalEndpointURL(cfg.PolishBaseURL)) {
 		return true
 	}
 	for _, ca := range cfg.CustomAgents {
-		if ca.Enabled && strings.TrimSpace(ca.BaseURL) != "" && strings.TrimSpace(ca.Model) != "" {
+		if ca.Enabled && strings.TrimSpace(ca.BaseURL) != "" && strings.TrimSpace(ca.Model) != "" && (strings.TrimSpace(ca.APIKey) != "" || sources.IsLocalEndpointURL(ca.BaseURL)) {
 			return true
 		}
 	}

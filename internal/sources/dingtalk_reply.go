@@ -1365,7 +1365,9 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 		return "", model, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.PolishAPIKey))
+	if apiKey := strings.TrimSpace(cfg.PolishAPIKey); apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 
 	cli := &http.Client{Timeout: 50 * time.Second}
 	resp, err := cli.Do(httpReq)

@@ -1185,9 +1185,22 @@ func FetchYunxiaoCollabCandidates(ctx context.Context, cfg domain.AppSettings, s
 	selfNames := map[string]bool{}
 	var initWarnings []string
 	if uRaw, err := client.CallTool(scanCtx, "yunxiao__get_current_user", map[string]any{}); err == nil && strings.TrimSpace(uRaw) != "" {
-		for _, k := range []string{"name", "displayName", "nickName", "nickname", "realName", "username", "userName", "login", "id", "userId", "email"} {
-			if v := strings.ToLower(strings.TrimSpace(extractJSONField(uRaw, k))); v != "" {
-				selfNames[v] = true
+		userObjs := decodeJSONObjects(uRaw, "data", "user", "result")
+		// Also unwrap single nested object payloads like {"data":{...}} or {"user":{...}}
+		var expanded []map[string]any
+		for _, obj := range userObjs {
+			expanded = append(expanded, obj)
+			for _, wrapKey := range []string{"data", "user", "result"} {
+				if sub, ok := obj[wrapKey].(map[string]any); ok && sub != nil {
+					expanded = append(expanded, sub)
+				}
+			}
+		}
+		for _, obj := range expanded {
+			for _, k := range []string{"name", "displayName", "nickName", "nickname", "realName", "username", "userName", "login", "id", "userId", "email"} {
+				if v := strings.ToLower(strings.TrimSpace(devopsMapStr(obj, k))); v != "" {
+					selfNames[v] = true
+				}
 			}
 		}
 	}
@@ -1357,7 +1370,11 @@ func FetchYunxiaoCollabCandidates(ctx context.Context, cfg domain.AppSettings, s
 			projects = filtered
 		}
 		if len(projects) > 8 {
+			totalProjs := len(projects)
 			projects = projects[:8]
+			mu.Lock()
+			warnings = append(warnings, fmt.Sprintf("云效项目共 %d 个，为保证扫描速度仅扫描前 8 个（可在设置中指定关注项目）", totalProjs))
+			mu.Unlock()
 		}
 		var (
 			pwg sync.WaitGroup
@@ -1372,6 +1389,9 @@ func FetchYunxiaoCollabCandidates(ctx context.Context, cfg domain.AppSettings, s
 				}
 				sem <- struct{}{}
 				defer func() { <-sem }()
+				if scanCtx.Err() != nil {
+					return
+				}
 				raw, wErr := client.CallTool(scanCtx, "yunxiao__search_workitems", map[string]any{
 					"organizationId": orgID,
 					"spaceId":        p.ID,
@@ -1383,9 +1403,11 @@ func FetchYunxiaoCollabCandidates(ctx context.Context, cfg domain.AppSettings, s
 					"updatedAfter":   sinceDay,
 				})
 				if wErr != nil {
-					mu.Lock()
-					warnings = append(warnings, fmt.Sprintf("云效项目「%s」工单扫描失败：%v", p.Name, wErr))
-					mu.Unlock()
+					if scanCtx.Err() == nil {
+						mu.Lock()
+						warnings = append(warnings, fmt.Sprintf("云效项目「%s」工单扫描失败：%v", p.Name, wErr))
+						mu.Unlock()
+					}
 					return
 				}
 				rawObjs := decodeJSONObjects(raw, "workitems", "items", "data", "result")

@@ -16,13 +16,18 @@ import (
 	"starhelm/internal/sysutil"
 )
 
-func isLocalEndpointURL(rawURL string) bool {
+// IsLocalEndpointURL reports whether rawURL points to a loopback/local endpoint that may not require an API key.
+func IsLocalEndpointURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return false
 	}
 	h := strings.ToLower(u.Hostname())
 	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
+}
+
+func isLocalEndpointURL(rawURL string) bool {
+	return IsLocalEndpointURL(rawURL)
 }
 
 // HelperAIOptions configures a lightweight single-turn AI helper call (DingTalk triage, reply polish, release extract, etc.).
@@ -74,7 +79,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	// 0. Zero-dependency Cloud AI Assistant (explicit CloudAI* or Polish fallback via EffectiveCloudAgentConfig)
 	// Avoid adding both "cloud_ai" and legacy "api" pointing to the exact same PolishBaseURL so fallback never burns 2x timeout on the same endpoint.
 	hasExplicitCloud := strings.TrimSpace(cfg.CloudAIBaseURL) != ""
-	hasLegacyPolish := strings.TrimSpace(cfg.PolishBaseURL) != "" && strings.TrimSpace(cfg.PolishAPIKey) != ""
+	hasLegacyPolish := strings.TrimSpace(cfg.PolishBaseURL) != "" && (strings.TrimSpace(cfg.PolishAPIKey) != "" || IsLocalEndpointURL(cfg.PolishBaseURL))
 	preferLegacyAPI := strings.EqualFold(strings.TrimSpace(opts.PreferredEngine), "api")
 	cloudAddedViaPolish := false
 	if hasExplicitCloud || (hasLegacyPolish && !preferLegacyAPI) {
@@ -260,6 +265,8 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 				detail = string(runes[:90]) + "…"
 			}
 			errs = append(errs, fmt.Sprintf("%s 失败(%s)", cand.name, detail))
+		} else {
+			errs = append(errs, fmt.Sprintf("%s 未返回有效内容", cand.name))
 		}
 	}
 	if len(errs) > 0 {

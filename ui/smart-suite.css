@@ -1019,7 +1019,7 @@ body.has-open-modal .activity-pop {
 
 .sm-diff-wrap {
   flex: 1;
-  min-height: 260px;
+  min-height: 80px;
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -2172,18 +2172,18 @@ body.has-open-modal .activity-pop {
 .sm-rel-ctx-origins {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 .sm-rel-ctx-origin-row {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 7px 10px;
-  border-radius: 8px;
+  padding: 5px 10px;
+  border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--surf-sub, rgba(255, 255, 255, 0.03));
-  font-size: 12.5px;
+  font-size: 12.2px;
 }
 .sm-rel-ctx-origin-dot {
   width: 7px;
@@ -2273,7 +2273,10 @@ body.has-open-modal .activity-pop {
   max-height: calc(100vh - 24px);
 }
 
-#smRelMarkModal .modal-box {
+#smRelMarkModal .modal-box,
+.modal-box.sm-rel-mark-box {
+  width: 480px;
+  max-width: 92vw;
   background: var(--surf-elev-solid, #1a1d24);
 }
 
@@ -2288,6 +2291,7 @@ body.has-open-modal .activity-pop {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  container-type: inline-size;
 }
 
 .sm-rel-modal-body > * {
@@ -2298,6 +2302,11 @@ body.has-open-modal .activity-pop {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 12px;
+}
+@container (max-width: 520px) {
+  .sm-rel-form-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .sm-rel-ta {

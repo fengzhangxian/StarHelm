@@ -1356,6 +1356,15 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 		if stage == domain.ReleaseStageNone {
 			stage = domain.ReleaseStagePendingProd
 		}
+		normRepos := make([]domain.ReleaseRepoEntry, 0, len(req.Repos))
+		for _, nr := range req.Repos {
+			if strings.TrimSpace(nr.MRID) == "" && strings.TrimSpace(nr.MRURL) != "" {
+				if m := relMRURLNumRe.FindStringSubmatch(nr.MRURL); len(m) > 1 {
+					nr.MRID = m[1]
+				}
+			}
+			normRepos = append(normRepos, nr)
+		}
 		rec := domain.ReleaseRecord{
 			Stage:          stage,
 			Batch:          strings.TrimSpace(req.Batch),
@@ -1363,7 +1372,7 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 			ManualEntry:    true,
 			Collaborative:  req.Collaborative || strings.TrimSpace(req.Contributor) != "",
 			Contributor:    strings.TrimSpace(req.Contributor),
-			Repos:          req.Repos,
+			Repos:          normRepos,
 			Configs:        relDedupeStrings(req.Configs, 24),
 			Migrations:     relDedupeStrings(req.Migrations, 24),
 			CustomChanges:  relDedupeCustomChanges(req.CustomChanges, 24),
@@ -1518,33 +1527,48 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 					if !found && nk != "" {
 						oldR, found = oldByName[nk]
 					}
+					if strings.TrimSpace(nr.MRID) == "" && strings.TrimSpace(nr.MRURL) != "" {
+						if m := relMRURLNumRe.FindStringSubmatch(nr.MRURL); len(m) > 1 {
+							nr.MRID = m[1]
+						}
+					}
 					if found {
 						if strings.TrimSpace(nr.Dir) == "" {
 							nr.Dir = oldR.Dir
 						}
 						if strings.TrimSpace(nr.MRID) == "" {
-							nr.MRID = oldR.MRID
+							oldURL := strings.TrimSpace(oldR.MRURL)
+							newURL := strings.TrimSpace(nr.MRURL)
+							if oldURL == "" || strings.EqualFold(oldURL, newURL) {
+								nr.MRID = oldR.MRID
+							}
 						}
 						if len(nr.Files) == 0 && len(oldR.Files) > 0 {
 							nr.Files = oldR.Files
 						}
 						if len(nr.Commits) == 0 && len(oldR.Commits) > 0 {
 							inSHA := strings.ToLower(strings.TrimSpace(nr.Commit))
-							if inSHA == "" || strings.EqualFold(inSHA, strings.TrimSpace(oldR.Commit)) {
+							shaMatches := func(a, b string) bool {
+								a = strings.ToLower(strings.TrimSpace(a))
+								b = strings.ToLower(strings.TrimSpace(b))
+								if a == "" || b == "" {
+									return false
+								}
+								if a == b {
+									return true
+								}
+								return len(a) >= 7 && len(b) >= 7 && (strings.HasPrefix(a, b) || strings.HasPrefix(b, a))
+							}
+							if inSHA == "" || shaMatches(inSHA, oldR.Commit) {
 								nr.Commits = oldR.Commits
 							} else {
 								for _, oc := range oldR.Commits {
-									if strings.EqualFold(strings.TrimSpace(oc), inSHA) {
+									if shaMatches(oc, inSHA) {
 										nr.Commits = oldR.Commits
 										break
 									}
 								}
 							}
-						}
-					}
-					if strings.TrimSpace(nr.MRID) == "" && strings.TrimSpace(nr.MRURL) != "" {
-						if m := relMRURLNumRe.FindStringSubmatch(nr.MRURL); len(m) > 1 {
-							nr.MRID = m[1]
 						}
 					}
 					mergedRepos = append(mergedRepos, nr)
@@ -1553,6 +1577,8 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 				base.Repos = mergedRepos
 				if len(fAll) > 0 {
 					base.Files = relDedupeStrings(fAll, 120)
+				} else if fullFormSave {
+					base.Files = nil
 				}
 			}
 			if req.Configs != nil {
@@ -1574,8 +1600,10 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 				base.Notes = strings.TrimSpace(req.Notes)
 			}
 			if fullFormSave || req.Collaborative || strings.TrimSpace(req.Contributor) != "" {
-				base.Contributor = strings.TrimSpace(req.Contributor)
-				base.Collaborative = req.Collaborative || base.Contributor != ""
+				if fullFormSave || strings.TrimSpace(req.Contributor) != "" {
+					base.Contributor = strings.TrimSpace(req.Contributor)
+				}
+				base.Collaborative = req.Collaborative || base.Contributor != "" || strings.TrimSpace(base.CollabCandidateID) != ""
 			}
 			if strings.TrimSpace(req.ReleaseTag) != "" {
 				base.ReleaseTag = strings.TrimSpace(req.ReleaseTag)
