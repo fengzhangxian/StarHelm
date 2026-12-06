@@ -1992,6 +1992,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"relaunching": true}, nil
 
+	case "quitForReopen":
+		if s.ctrl != nil {
+			go func() {
+				time.Sleep(180 * time.Millisecond)
+				s.ctrl.ForceQuit()
+			}()
+		}
+		return map[string]bool{"quitting": true}, nil
+
 	case "appInfo":
 		return buildinfo.Current(s.store.RootDir()), nil
 

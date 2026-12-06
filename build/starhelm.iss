@@ -1,4 +1,4 @@
-#ifndef AppVersion
+﻿#ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
 
@@ -148,11 +148,61 @@ begin
   end;
 end;
 
+function ShouldPurgeUserDataOnUninstall: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if UpperCase(ParamStr(I)) = '/PURGEDATA' then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  if not UninstallSilent then
+  begin
+    Result := MsgBox(
+      '是否同时彻底清除星舵本地数据与缓存（任务记录、系统配置、WebView2 状态）？' + #13#10 + #13#10 +
+      '选择「是」：彻底清空，重装后将重新进入首次引导；' + #13#10 +
+      '选择「否」：保留本地数据，重装后可继续使用原配置。',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir, RoamingDataDir, WebViewDir, AppDir: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
     StopRunningStarHelm;
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'StarHelm');
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    if ShouldPurgeUserDataOnUninstall then
+    begin
+      Sleep(400);
+      DataDir := ExpandConstant('{localappdata}\StarHelm');
+      RoamingDataDir := ExpandConstant('{userappdata}\StarHelm');
+      WebViewDir := ExpandConstant('{localappdata}\星舵 StarHelm');
+      AppDir := ExpandConstant('{app}');
+      if DirExists(DataDir) then
+        DelTree(DataDir, True, True, True);
+      if DirExists(RoamingDataDir) then
+        DelTree(RoamingDataDir, True, True, True);
+      if DirExists(WebViewDir) then
+      begin
+        if not DelTree(WebViewDir, True, True, True) then
+        begin
+          Sleep(600);
+          DelTree(WebViewDir, True, True, True);
+        end;
+      end;
+      if DirExists(AppDir) then
+        RemoveDir(AppDir);
+    end;
   end;
 end;

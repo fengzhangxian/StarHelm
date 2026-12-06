@@ -2781,11 +2781,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const aiFixTab = canFeature('cliStations') ? 'stations' : 'profile';
       const aiFixFocus = canFeature('cliStations') ? 'btnReprobe' : 'setCloudBase';
       const privNotice = ui.snap.privilegeNotice || null;
-      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}|dt:${dtTopIssue ? dtTopIssue.code + ':' + dtTopIssue.severity : ''}|dida:${didaErrSrc ? 1 : 0}|yx:${yxErrSrc ? 1 : 0}|ai:${noAiReady ? 1 : 0}|priv:${privNotice?.code || ''}`;
+      const privActAttr = privNotice?.canRelaunch ? 'data-relaunch-elevated="1"' : 'data-quit-for-reopen="1"';
+      const privActLbl = privNotice?.canRelaunch ? '一键重启修复' : '退出并从桌面重开';
+      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}|dt:${dtTopIssue ? dtTopIssue.code + ':' + dtTopIssue.severity : ''}|dida:${didaErrSrc ? 1 : 0}|yx:${yxErrSrc ? 1 : 0}|ai:${noAiReady ? 1 : 0}|priv:${privNotice?.code || ''}:${privNotice?.canRelaunch ? 1 : 0}`;
       if (pillHost.dataset.sig !== sig) {
         pillHost.dataset.sig = sig;
         pillHost.innerHTML = [
-          privNotice ? `<button type="button" class="tb-stat-pill is-danger" data-relaunch-elevated="1" title="${esc(privNotice.detail)}"><i class="s-dot err pulse"></i>${esc(privNotice.title)} · 一键重启修复</button>` : '',
+          privNotice ? `<button type="button" class="tb-stat-pill is-danger" ${privActAttr} title="${esc(privNotice.detail)}"><i class="s-dot err pulse"></i>${esc(privNotice.title)} · ${privActLbl}</button>` : '',
           dtTopIssue ? `<button type="button" class="tb-stat-pill ${dtTopIssue.severity === 'error' ? 'is-danger' : 'is-warn'}" data-open-stab="${esc(dtTopIssue.actionTab || 'dingtalk')}" data-open-focus="${esc(dtTopIssue.actionFocus || '')}" title="${esc(dtTopIssue.detail || dtTopIssue.title)}（点击直达修复）"><i class="s-dot ${dtTopIssue.severity === 'error' ? 'err pulse' : 'warn'}"></i>钉钉${dtTopIssue.severity === 'error' ? '异常' : '提示'} · ${esc(dtTopIssue.title)}</button>` : '',
           didaErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="dida" data-open-focus="${didaFocus}" title="${esc(didaErrSrc.reason || didaErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>滴答异常</button>` : '',
           yxErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="yunxiao" data-open-focus="${yxFocus}" title="${esc(yxErrSrc.reason || yxErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>云效异常</button>` : '',
@@ -3578,7 +3580,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       shelved.map(sidebarTaskDigest).join('\n'),
       history.map(sidebarTaskDigest).join('\n'),
       archived.map(sidebarTaskDigest).join('\n'),
-      `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.snap.dwsStatus?.ready ? 1 : 0}:${ui.snap.dwsStatus?.needsAuth ? 1 : 0}:${ui.snap.dwsStatus?.transientError ? 1 : 0}:${ui.snap.dwsStatus?.path ? 1 : 0}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => x.code).join(',')}:${ui.snap.privilegeNotice?.code || ''}`
+      `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.snap.dwsStatus?.ready ? 1 : 0}:${ui.snap.dwsStatus?.needsAuth ? 1 : 0}:${ui.snap.dwsStatus?.transientError ? 1 : 0}:${ui.snap.dwsStatus?.path ? 1 : 0}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => x.code).join(',')}:${ui.snap.privilegeNotice?.code || ''}:${ui.snap.privilegeNotice?.canRelaunch ? 1 : 0}`
     ].join('##');
     const inboxDigest = inbox.map(sidebarTaskDigest).join('\n');
     const corePart = uiStatePart + '||' + listsDigest;
@@ -3863,7 +3865,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div id="privMismatchBanner" style="margin:2px 2px 8px;padding:9px 10px;border-radius:10px;background:color-mix(in srgb,var(--danger) 11%,var(--surf-card));border:1px solid color-mix(in srgb,var(--danger) 38%,var(--line));display:flex;flex-direction:column;gap:6px">
         <strong style="font-size:12px;color:var(--text-1);display:inline-flex;align-items:center;gap:5px"><i class="s-dot err pulse"></i>${esc(privNotice.title)}（影响托盘与浏览器打开）</strong>
         <div style="font-size:11px;color:var(--text-2);line-height:1.45">${esc(privNotice.detail)}</div>
-        <button class="btn primary" type="button" data-relaunch-elevated="1" style="height:26px;font-size:11.5px;justify-content:center;text-align:center">一键重启星舵对齐权限</button>
+        ${privNotice.canRelaunch
+          ? `<button class="btn primary" type="button" data-relaunch-elevated="1" style="height:26px;font-size:11.5px;justify-content:center;text-align:center">一键重启星舵对齐权限</button>`
+          : `<button class="btn primary" type="button" data-quit-for-reopen="1" style="height:26px;font-size:11.5px;justify-content:center;text-align:center">退出星舵（请双击桌面图标重开）</button>`}
       </div>` : '';
 
     sbScrollEl.innerHTML = `
@@ -15926,6 +15930,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         toast('正在以与桌面一致的权限重启星舵...');
         try {
           await callBackend('relaunchElevated');
+        } catch (err) {
+          toast(err?.message || String(err));
+        }
+      });
+      return;
+    }
+    const quitReopenBtn = e.target.closest('[data-quit-for-reopen]');
+    if (quitReopenBtn) {
+      await runGuardedAction('quitForReopen', quitReopenBtn, async () => {
+        toast('正在退出星舵，请双击桌面「星舵 StarHelm」图标重开');
+        try {
+          await callBackend('quitForReopen');
         } catch (err) {
           toast(err?.message || String(err));
         }

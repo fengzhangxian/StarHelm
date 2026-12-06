@@ -145,6 +145,9 @@ func run(args []string) error {
 	sched := scheduler.New(st, pr, sy, reg, ctrl, func(ev string, payload any) {
 		ctrl.PushEvent(ev, payload)
 	})
+	if waitRelaunch && desktop.CheckDesktopPrivilegeNotice() != nil {
+		desktop.MarkRelaunchDidNotElevate()
+	}
 	sched.SetPrivilegeNoticeProvider(desktop.CheckDesktopPrivilegeNotice)
 	// Recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
 	// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.

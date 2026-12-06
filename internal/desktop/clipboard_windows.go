@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -169,6 +170,27 @@ const (
 	ilMedium uint32 = 0x2000
 	ilHigh   uint32 = 0x3000
 )
+
+var relaunchDidNotElevate atomic.Bool
+
+// MarkRelaunchDidNotElevate records that a `--wait-relaunch` restart did not change integrity level
+// (e.g. UAC EnableLUA=0), so UI switches from a relaunch loop to one-click Quit-and-Reopen guidance.
+func MarkRelaunchDidNotElevate() {
+	relaunchDidNotElevate.Store(true)
+}
+
+func isWindowsUACEnabled() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, registry.QUERY_VALUE)
+	if err != nil {
+		return true
+	}
+	defer k.Close()
+	val, _, err := k.GetIntegerValue("EnableLUA")
+	if err != nil {
+		return true
+	}
+	return val != 0
+}
 
 type processEntry32W struct {
 	Size              uint32
@@ -349,11 +371,15 @@ func OpenExternalURL(rawURL string) error {
 	desktopIL, hasDesktop := getDesktopTrayIntegrityLevel(selfIL)
 
 	if hasSelf && selfIL < ilHigh {
+		fixHint := "请点击顶部「权限不一致 · 一键重启修复」，或复制链接手动打开"
+		if !isWindowsUACEnabled() || relaunchDidNotElevate.Load() {
+			fixHint = "请点击顶部「权限不一致 · 退出并从桌面重开」，退出后双击桌面「星舵 StarHelm」图标重开，或复制链接手动打开"
+		}
 		if defExe != "" && isRunningExeHigherIntegrity(defExe, selfIL) {
-			return fmt.Errorf("检测到默认浏览器（%s）以管理员权限运行，而星舵当前为普通权限，Windows 权限隔离拦截了自动打开网页。请点击顶部「权限不一致 · 一键重启修复」，或复制链接手动打开", filepath.Base(defExe))
+			return fmt.Errorf("检测到默认浏览器（%s）以管理员权限运行，而星舵当前为普通权限，Windows 权限隔离拦截了自动打开网页。%s", filepath.Base(defExe), fixHint)
 		}
 		if hasDesktop && desktopIL >= ilHigh {
-			return errors.New("检测到当前桌面为管理员权限而星舵为普通权限，Windows 权限隔离拦截了系统托盘与打开浏览器。请点击顶部「权限不一致 · 一键重启修复」，或复制链接手动打开")
+			return fmt.Errorf("检测到当前桌面为管理员权限而星舵为普通权限，Windows 权限隔离拦截了系统托盘与打开浏览器。%s", fixHint)
 		}
 	}
 
@@ -407,26 +433,35 @@ func CheckDesktopPrivilegeNotice() *domain.DesktopPrivilegeNotice {
 	if !ok || selfIL >= ilHigh {
 		return nil
 	}
+	canAutoRelaunch := isWindowsUACEnabled() && !relaunchDidNotElevate.Load()
 	if desktopIL, hasDesk := getDesktopTrayIntegrityLevel(selfIL); hasDesk && desktopIL >= ilHigh {
+		detail := "当前桌面与浏览器以管理员权限运行，而星舵为普通权限（常见于从浏览器下载栏直接安装启动），导致 Windows 安全隔离拦截了系统托盘图标和自动打开浏览器。点击「一键重启对齐权限」即可永久恢复。"
+		if !canAutoRelaunch {
+			detail = "当前电脑关闭了 Windows UAC，软件内无法自动提升权限。请点击下方按钮彻底退出星舵，再双击桌面「星舵 StarHelm」图标（或开始菜单）重开，托盘图标和浏览器打开即可永久恢复。"
+		}
 		return &domain.DesktopPrivilegeNotice{
 			Code:         "uipi_lower_than_desktop",
 			Title:        "权限不一致",
-			Detail:       "当前桌面与浏览器以管理员权限运行，而星舵为普通权限（常见于从浏览器下载栏直接安装启动），导致 Windows 安全隔离拦截了系统托盘图标和自动打开浏览器。点击「一键重启修复」即可永久对齐。",
+			Detail:       detail,
 			SelfLevel:    formatIntegrityLevel(selfIL),
 			DesktopLevel: formatIntegrityLevel(desktopIL),
-			CanRelaunch:  true,
+			CanRelaunch:  canAutoRelaunch,
 		}
 	}
 	if defExe := resolveDefaultBrowserWindows("https"); defExe != "" && isRunningExeHigherIntegrity(defExe, selfIL) {
 		name := filepath.Base(defExe)
+		detail := fmt.Sprintf("检测到默认浏览器（%s）以管理员权限运行，而星舵为普通权限，Windows 安全隔离会拦截自动打开网页与扫码授权。点击「一键重启对齐权限」即可恢复。", name)
+		if !canAutoRelaunch {
+			detail = fmt.Sprintf("当前电脑关闭了 Windows UAC，且默认浏览器（%s）为管理员权限。请点击下方按钮彻底退出星舵，再双击桌面「星舵 StarHelm」图标（或开始菜单）重开即可恢复。", name)
+		}
 		return &domain.DesktopPrivilegeNotice{
 			Code:         "uipi_lower_than_browser",
 			Title:        "权限不一致",
-			Detail:       fmt.Sprintf("检测到默认浏览器（%s）以管理员权限运行，而星舵为普通权限，Windows 安全隔离会拦截自动打开网页与扫码授权。点击「一键重启修复」对齐权限即可恢复。", name),
+			Detail:       detail,
 			SelfLevel:    formatIntegrityLevel(selfIL),
 			DesktopLevel: "medium",
 			BrowserName:  name,
-			CanRelaunch:  true,
+			CanRelaunch:  canAutoRelaunch,
 		}
 	}
 	return nil

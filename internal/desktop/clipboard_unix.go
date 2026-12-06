@@ -200,6 +200,9 @@ func CheckDesktopPrivilegeNotice() *domain.DesktopPrivilegeNotice {
 	return nil
 }
 
+// MarkRelaunchDidNotElevate is a no-op on macOS and Linux.
+func MarkRelaunchDidNotElevate() {}
+
 // RelaunchElevated is only used on Windows for aligning with an elevated desktop/browser.
 func RelaunchElevated(_ []string) error {
 	return errors.New("当前系统无需提权重启")
