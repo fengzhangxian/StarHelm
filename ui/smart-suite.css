@@ -202,6 +202,32 @@ a.sm-badge-pill:hover {
   gap: 6px;
   letter-spacing: -0.005em;
 }
+.sm-ico {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: -2px;
+  opacity: 0.88;
+}
+.sm-badge-pill .sm-ico {
+  width: 11px;
+  height: 11px;
+  vertical-align: -1.5px;
+}
+.sm-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.sm-modal-title .sm-ico {
+  width: 14.5px;
+  height: 14.5px;
+  color: var(--accent-text, var(--accent));
+  opacity: 0.95;
+}
 
 .sm-muted {
   font-size: calc(11.4px * var(--font-scale, 1));

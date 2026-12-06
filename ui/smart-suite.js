@@ -39,6 +39,28 @@
     return C()?.stripMdPlain ? C().stripMdPlain(s) : s;
   };
   const localLocks = new Set();
+  const SM_ICONS = {
+    bell:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    zap:       '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    clock:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>',
+    edit:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+    link:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+    clean:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+    msg:       '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    search:    '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+    warn:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    shield:    '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+    book:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>',
+    pipeline:  '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
+    wrench:    '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+    checklist: '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="m9 15 2 2 4-4"/></svg>',
+    diff:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="9" x2="15" y2="9"/><line x1="12" y1="6" x2="12" y2="12"/><line x1="9" y1="16" x2="15" y2="16"/></svg>',
+    radar:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+    chart:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>',
+    lock:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+    spark:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>',
+    undo:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>',
+  };
   async function runGuarded(key, btn, fn, loadingLabel) {
     if (C()?.runGuardedAction) return C().runGuardedAction(key, btn, fn, loadingLabel);
     if (localLocks.has(key)) return;
@@ -542,12 +564,12 @@
       if (data.checkpoints.length) parts.push(...data.checkpoints.map(renderCpCard));
       if (data.activeSources.length) parts.push(...data.activeSources.map(renderSourceCard));
       if (data.autoRuns.length) parts.push(...data.autoRuns.slice(0, 6).map(renderAutoCard));
-      bodyHtml = parts.length ? parts.join('') : '<div class="sm-empty">全局动态清空，节奏非常顺畅 ✨</div>';
+      bodyHtml = parts.length ? parts.join('') : '<div class="sm-empty">全局动态清空，节奏非常顺畅</div>';
     }
 
     pop.innerHTML = `
       <div class="sm-act-hd">
-        <span class="sm-sec-title">🔔 全局动态中心</span>
+        <span class="sm-sec-title">${SM_ICONS.bell}<span>全局动态中心</span></span>
         <div style="display:flex;gap:6px;align-items:center">
           <button type="button" class="btn sm-mini-btn" data-sm-open-batch-close="1">批量验收</button>
           <button type="button" class="icon-btn" data-sm-act-close-pop="1" title="关闭">✕</button>
@@ -770,7 +792,7 @@
     box.innerHTML = `
       <div class="modal-hd">
         <div style="display:flex;align-items:center;gap:8px">
-          <strong style="font-size:13.5px">⚡ 极速捕获</strong>
+          <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.zap}<span>极速捕获</span></strong>
           <span class="sm-muted">直接输入、粘贴报错日志或 Ctrl+V 贴截图</span>
         </div>
         <button type="button" class="icon-btn" data-sm-close-modal="quickCaptureModal" title="关闭 (Esc)">✕</button>
@@ -1010,9 +1032,9 @@
             </div>
             <div class="sm-swim-card-meta">
               <span class="sm-badge-pill">${esc(t.sourceProject || t.srcLbl || '本地')}</span>
-              ${t.sec > 0 ? `<span>⏱ ${esc(fmtDur(t.sec))}</span>` : ''}
-              ${fileCnt > 0 ? `<span>✎ ${fileCnt} 文件</span>` : ''}
-              ${t.dependsOnTaskId ? `<span class="sm-badge-pill accent" title="依赖：${esc(dep?.title || t.dependsOnTaskId)}">🔗 依赖前置</span>` : ''}
+              ${t.sec > 0 ? `<span style="display:inline-flex;align-items:center;gap:3px">${SM_ICONS.clock}${esc(fmtDur(t.sec))}</span>` : ''}
+              ${fileCnt > 0 ? `<span style="display:inline-flex;align-items:center;gap:3px">${SM_ICONS.edit}${fileCnt} 文件</span>` : ''}
+              ${t.dependsOnTaskId ? `<span class="sm-badge-pill accent" title="依赖：${esc(dep?.title || t.dependsOnTaskId)}">${SM_ICONS.link}依赖前置</span>` : ''}
               ${t.reworkCount > 0 ? `<span class="sm-badge-pill warn">↺ 返工 ${t.reworkCount}</span>` : ''}
               ${t.sourceChanged ? `<span class="sm-badge-pill warn">● 来源更新</span>` : ''}
               ${t.crossReviewStatus === 'issues' ? `<span class="sm-badge-pill danger">复审待修</span>` : ''}
@@ -1061,9 +1083,9 @@
             ${sources.map(s => `<button type="button" class="chip-toggle${S.swimSource === s.id ? ' active' : ''}" data-sm-swim-src="${s.id}">${s.lbl}</button>`).join('')}
           </div>
           <div class="sm-swim-filters">
-            <button type="button" class="btn sm-mini-btn" data-sm-open-qc="1">⚡ 极速捕获</button>
+            <button type="button" class="btn sm-mini-btn" data-sm-open-qc="1">${SM_ICONS.zap}<span>极速捕获</span></button>
             <button type="button" class="btn sm-mini-btn" id="smSwimBatchBtn" data-sm-open-batch-close="1">✓ 批量验收${reviewCnt ? ` (${reviewCnt})` : ''}</button>
-            <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">🧹 工作区大扫除</button>
+            <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">${SM_ICONS.clean}<span>工作区大扫除</span></button>
           </div>
         </div>
         <div class="sm-swim-board" id="smSwimBoard">${renderSwimlaneBoardInner()}</div>
@@ -1149,7 +1171,7 @@
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="sm-badge-pill ${cls}">需求清晰度 ${Number(pf.clarityScore || 0)}/100</span>
             ${pf.suggestedRepo ? `<span class="sm-muted">推荐仓库：${esc(pf.suggestedRepo)}</span>` : ''}
-            ${pf.followUpDraft ? `<button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(t.id)}" data-sm-followup-src="inbox">💬 生成钉钉追问</button>` : ''}
+            ${pf.followUpDraft ? `<button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(t.id)}" data-sm-followup-src="inbox">${SM_ICONS.msg}<span>生成钉钉追问</span></button>` : ''}
             <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-inbox-pf-close="${esc(t.id)}">收起</button>
           </div>
           ${(pf.issues || []).length ? `<ul style="margin:0;padding-left:16px;font-size:11.5px;color:var(--text-2);line-height:1.5">${pf.issues.map(x => `<li>${mdInline(x, t.id, { plain: true })}</li>`).join('')}</ul>` : '<div class="sm-muted">需求描述关键信息完整，可直接派发。</div>'}
@@ -1160,9 +1182,9 @@
       <div class="sm-inbox-strip" data-sm-inbox-strip="${esc(t.id)}">
         <div class="sm-inbox-strip-row">
           <span class="sm-muted" style="font-weight:600">智能预检</span>
-          <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}">✦ AI 智能拆单</button>
-          <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : '🔍 需求体检'}</button>
-          <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}">🔗 设置前置依赖</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}">${SM_ICONS.spark}<span>AI 智能拆单</span></button>
+          <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : `${SM_ICONS.search}<span>需求体检</span>`}</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}">${SM_ICONS.link}<span>设置前置依赖</span></button>
           ${t.dependsOnTaskId ? `
             <span class="sm-badge-pill accent" title="${esc(depTask?.title || t.dependsOnTaskId)}">
               前置：${esc((depTask?.title || t.dependsOnTaskId).slice(0, 22))}${t.autoDispatchOnDep ? ' · 自动接力' : ''}
@@ -1198,13 +1220,13 @@
             <ul style="margin:0;padding-left:16px;font-size:11.5px;color:var(--text-2);line-height:1.48">
               ${report.issues.map(i => `<li>${mdInline(i, taskId, { plain: true })}</li>`).join('')}
             </ul>
-            ${report.followUpDraft ? `<div><button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(taskId)}" data-sm-followup-src="pf">💬 生成钉钉追问</button></div>` : ''}
+            ${report.followUpDraft ? `<div><button type="button" class="btn sm-mini-btn" data-sm-followup-dt="${esc(taskId)}" data-sm-followup-src="pf">${SM_ICONS.msg}<span>生成钉钉追问</span></button></div>` : ''}
           </div>`
         : '';
 
       const conflictsHtml = (report.conflicts || []).length
         ? `<div style="display:flex;flex-direction:column;gap:6px">
-            <div class="sm-sec-title" style="color:var(--danger)">⚠ 工作区冲突雷达（${report.conflicts.length}）</div>
+            <div class="sm-sec-title" style="color:var(--danger)">${SM_ICONS.warn}<span>工作区冲突雷达（${report.conflicts.length}）</span></div>
             ${report.conflicts.map(c => `
               <div class="sm-conflict-card ${c.severity === 'medium' ? 'medium' : 'high'}">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
@@ -1223,14 +1245,14 @@
 
       const lessonsHtml = (report.lessons || []).length
         ? `<div style="display:flex;flex-direction:column;gap:4px">
-            <div class="sm-sec-title">🛡 自动注入质量避坑规范（${report.lessons.length}）</div>
+            <div class="sm-sec-title">${SM_ICONS.shield}<span>自动注入质量避坑规范（${report.lessons.length}）</span></div>
             ${report.lessons.slice(0, 4).map(l => `<div class="sm-muted" style="color:var(--text-2)">• <strong>${mdInline(l.title, '', { plain: true })}</strong>：${mdInline(l.rule, '', { plain: true })}</div>`).join('')}
           </div>`
         : '';
 
       const simHtml = (report.similarTasks || []).length
         ? `<div style="display:flex;flex-direction:column;gap:5px">
-            <div class="sm-sec-title">📚 相似历史交付参考（勾选注入上下文）</div>
+            <div class="sm-sec-title">${SM_ICONS.book}<span>相似历史交付参考（勾选注入上下文）</span></div>
             ${report.similarTasks.slice(0, 4).map(m => {
               const checked = st.referenceTaskIds.includes(m.taskId);
               const pct = m.score <= 1 ? Math.round(m.score * 100) : Math.round(m.score);
@@ -1252,20 +1274,20 @@
           <span class="sm-badge-pill ${badgeCls}">需求清晰度 ${score}/100</span>
           <div class="sm-clarity-track"><div class="sm-clarity-fill ${lvl}" style="width:${Math.max(4, Math.min(100, score))}%"></div></div>
           ${showRepoSuggest ? `<button type="button" class="btn sm-mini-btn" data-sm-pf-apply-repo="${esc(report.suggestedRepo)}">采用推荐仓库</button>` : ''}
-          <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(taskId)}">✦ AI 拆解子任务</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(taskId)}">${SM_ICONS.spark}<span>AI 拆解子任务</span></button>
         </div>
         ${issuesHtml}
         ${conflictsHtml}
         ${lessonsHtml}
         ${simHtml}`;
     } else {
-      reportHtml = `<div class="sm-muted">暂无预检数据 ${t ? `<button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(taskId)}">✦ AI 拆解子任务</button>` : ''}</div>`;
+      reportHtml = `<div class="sm-muted">暂无预检数据 ${t ? `<button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(taskId)}">${SM_ICONS.spark}<span>AI 拆解子任务</span></button>` : ''}</div>`;
     }
 
     return `
       <div class="sm-pf-box" data-sm-pf-task="${esc(taskId)}">
         <div class="sm-sec-hd">
-          <span class="sm-sec-title">🔍 智能派发体检</span>
+          <span class="sm-sec-title">${SM_ICONS.search}<span>智能派发体检</span></span>
           <span class="sm-muted">${report?.engine ? esc(report.engine) : ''}</span>
         </div>
         ${reportHtml}
@@ -1509,7 +1531,7 @@
       </div>
       <div class="sm-cp-advisor-line" style="font-size:11.5px;color:var(--text-2)">
         <span style="flex:1;min-width:180px"><strong>选错后果：</strong>${mdInline(advice.consequence || '可能偏离预期或增加返工成本', t.id, { plain: true })}</span>
-        ${canFastApprove ? `<button type="button" class="btn primary sm-mini-btn" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(advice.recommendedOption)}" data-sm-cp-id="${esc(cpId)}">⚡ 按推荐快速放行</button>` : ''}
+        ${canFastApprove ? `<button type="button" class="btn primary sm-mini-btn" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(advice.recommendedOption)}" data-sm-cp-id="${esc(cpId)}">${SM_ICONS.zap}<span>按推荐快速放行</span></button>` : ''}
       </div>`;
   }
 
@@ -1671,7 +1693,7 @@
       return `
         <div class="sm-wb-sec">
           <div class="sm-sec-hd">
-            <span class="sm-sec-title">🚀 云效 DevOps & 流水线</span>
+            <span class="sm-sec-title">${SM_ICONS.pipeline}<span>云效 DevOps &amp; 流水线</span></span>
             <button type="button" class="btn sm-mini-btn" data-sm-devops-refresh="${esc(t.id)}"${devopsLoading ? ' disabled' : ''}>${devopsLoading ? '刷新中…' : '↻ 刷新流水线'}</button>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -1687,7 +1709,7 @@
               <summary style="cursor:pointer;font-size:11.5px;color:var(--danger)">查看构建报错日志（末 30 行）</summary>
               <pre style="margin:6px 0 0;padding:8px;border-radius:7px;background:var(--surf-sub);border:1px solid var(--line);font-family:var(--font-mono);font-size:11px;max-height:180px;overflow:auto;white-space:pre-wrap;color:var(--text-2)">${esc(tailLines || '未拉取到详细日志')}</pre>
             </details>
-            ${!isTerminal ? `<div><button type="button" class="btn sm-mini-btn" style="color:var(--danger);border-color:rgba(var(--danger-rgb,255,156,165),.4)" data-sm-devops-fix="${esc(t.id)}">🔧 发给智能体修构建报错</button></div>` : ''}` : ''}
+            ${!isTerminal ? `<div><button type="button" class="btn sm-mini-btn" style="color:var(--danger);border-color:rgba(var(--danger-rgb,255,156,165),.4)" data-sm-devops-fix="${esc(t.id)}">${SM_ICONS.wrench}<span>发给智能体修构建报错</span></button></div>` : ''}` : ''}
         </div>`;
     })() : '';
 
@@ -1695,7 +1717,7 @@
       <div class="sm-wb-sec">
         <div class="sm-sec-hd">
           <div style="display:flex;align-items:center;gap:7px">
-            <span class="sm-sec-title">🛡 独立双视角复审</span>
+            <span class="sm-sec-title">${SM_ICONS.shield}<span>独立双视角复审</span></span>
             ${crBadge}
           </div>
           <button type="button" class="btn sm-mini-btn" data-sm-cross-review="${esc(t.id)}"${crLoading ? ' disabled' : ''}>${crLoading ? '复审中…' : '独立复审'}</button>
@@ -1711,7 +1733,7 @@
                     <span class="sm-badge-pill ${sCls}">${sLbl}</span>
                     <strong style="font-size:12px;color:var(--text-1)">${mdInline(f.title, t.id, { plain: true })}</strong>
                     ${f.file ? `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.file)}" data-task-id="${esc(t.id)}" data-diff-line="${Number(f.line || 0)}">${esc(f.file)}${f.line ? `:${f.line}` : ''}</button>` : ''}
-                    ${!isTerminal ? `<button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-fix-finding="${esc(t.id)}" data-sm-finding-idx="${i}">🔧 发给智能体修复</button>` : ''}
+                    ${!isTerminal ? `<button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-fix-finding="${esc(t.id)}" data-sm-finding-idx="${i}">${SM_ICONS.wrench}<span>发给智能体修复</span></button>` : ''}
                   </div>
                   ${f.detail ? `<div class="sm-md-compact md-prose" style="font-size:11.5px;color:var(--text-2);line-height:1.5">${mdBlock(f.detail, t.id)}</div>` : ''}
                   ${f.suggestion ? `<div class="sm-muted sm-md-compact md-prose"><strong>建议：</strong>${mdInline(f.suggestion, t.id)}</div>` : ''}
@@ -1741,7 +1763,7 @@
     const diffAndRollbackHtml = `
       <div class="sm-wb-sec">
         <div class="sm-sec-hd">
-          <span class="sm-sec-title">📋 验收对照 · 行级 Diff · 安全回滚</span>
+          <span class="sm-sec-title">${SM_ICONS.diff}<span>验收对照 · 行级 Diff · 安全回滚</span></span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${filesLoading ? ' disabled' : ''}>${filesLoading ? '扫描中…' : '↻ 刷新改动'}</button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-gen-checklist="${esc(t.id)}"${clLoading ? ' disabled' : ''}>${clLoading ? '生成中…' : '生成验收对照清单'}</button>
@@ -1816,10 +1838,10 @@
     box.innerHTML = `
         <div class="modal-hd">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap">
-            <strong style="font-size:14px;flex-shrink:0">🔍 交付验收工作台</strong>
+            <strong class="sm-modal-title" style="font-size:14px;flex-shrink:0">${SM_ICONS.checklist}<span>交付验收工作台</span></strong>
             <span style="font-size:12px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px" title="${esc(t.title)}">${esc(t.title)}</span>
             ${m.canGit ? m.crBadge : ''}
-            ${m.canGit && m.files.length ? `<span class="sm-badge-pill">✎ ${m.files.length} 文件</span>` : ''}
+            ${m.canGit && m.files.length ? `<span class="sm-badge-pill">${SM_ICONS.edit}${m.files.length} 文件</span>` : ''}
             ${!m.showDevops && t.branchName ? `<span class="sm-badge-pill">分支：${esc(t.branchName)}</span>` : ''}
             ${m.showDevops && m.devOps?.pipelineStatus && m.devOps.pipelineStatus !== 'none' ? `<span class="sm-badge-pill ${m.devOps.pipelineStatus === 'fail' ? 'danger' : (m.devOps.pipelineStatus === 'success' ? 'ok' : 'accent')}">流水线：${esc(m.pipeShortLbl)}</span>` : ''}
           </div>
@@ -2013,7 +2035,7 @@
     box.innerHTML = `
       <div class="modal-hd">
         <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:0;flex-wrap:wrap">
-          <strong style="font-size:13px">✎ 行级 Diff 审阅</strong>
+          <strong class="sm-modal-title" style="font-size:13px">${SM_ICONS.diff}<span>行级 Diff 审阅</span></strong>
           ${(files.length > 1 || (files.length === 1 && !hasCurrentInFiles)) ? `
             <select id="smDiffFileSel" class="native-sel" style="height:26px;font-size:11.5px;max-width:340px">
               ${!hasCurrentInFiles && S.diffFilePath ? `<option value="${esc(S.diffFilePath)}" selected>${esc(S.diffFilePath)}</option>` : ''}
@@ -2109,22 +2131,22 @@
           <div class="sm-muted" style="color:var(--text-2)">${mdInline(d.summary || '仅回滚智能体在基线后产生的改动，绝不触碰你原有的未提交修改。', '', { plain: true })}</div>
         </div>
         <div class="sm-card">
-          <div class="sm-sec-title" style="color:var(--warn)">↩ 将被还原的智能体改动（${toRevert.length}）</div>
+          <div class="sm-sec-title" style="color:var(--warn)">${SM_ICONS.undo}<span>将被还原的智能体改动（${toRevert.length}）</span></div>
           ${toRevert.length ? `<div style="display:flex;flex-direction:column;gap:3px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-2)">${toRevert.map(f => `<div>• ${esc(f)}</div>`).join('')}</div>` : '<div class="sm-muted">无</div>'}
         </div>
         <div class="sm-card">
-          <div class="sm-sec-title" style="color:var(--danger)">🗑 将被删除的新建文件（${toDelete.length}）</div>
+          <div class="sm-sec-title" style="color:var(--danger)">${SM_ICONS.clean}<span>将被删除的新建文件（${toDelete.length}）</span></div>
           ${toDelete.length ? `<div style="display:flex;flex-direction:column;gap:3px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-2)">${toDelete.map(f => `<div>• ${esc(f)}</div>`).join('')}</div>` : '<div class="sm-muted">无</div>'}
         </div>
         <div class="sm-card" style="border-color:rgba(var(--ok-rgb,79,208,139),.35);background:rgba(var(--ok-rgb,79,208,139),.06)">
-          <div class="sm-sec-title" style="color:var(--ok)">🛡 受保护的用户原有修改（绝不触碰 · ${protectedFiles.length}）</div>
+          <div class="sm-sec-title" style="color:var(--ok)">${SM_ICONS.shield}<span>受保护的用户原有修改（绝不触碰 · ${protectedFiles.length}）</span></div>
           ${protectedFiles.length ? `<div style="display:flex;flex-direction:column;gap:3px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-1)">${protectedFiles.map(f => `<div>✓ ${esc(f)}</div>`).join('')}</div>` : '<div class="sm-muted">当前无重叠的用户未提交修改</div>'}
         </div>`;
     }
 
     box.innerHTML = `
       <div class="modal-hd">
-        <strong style="font-size:13.5px">↩ 安全回滚智能体改动</strong>
+        <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.undo}<span>安全回滚智能体改动</span></strong>
         <button type="button" class="icon-btn" data-sm-close-modal="rollbackModal">✕</button>
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
@@ -2185,7 +2207,7 @@
             <input type="checkbox" data-sm-bc-check="${esc(id)}"${r.checked ? ' checked' : ''} />
             <strong style="font-size:12.5px;color:var(--text-1);flex:1;min-width:140px">${esc(t.title)}</strong>
             <span class="sm-badge-pill">${esc(t.srcLbl || '本地')}</span>
-            ${(t.files || []).length ? `<span class="sm-badge-pill">✎ ${t.files.length} 文件</span>` : ''}
+            ${(t.files || []).length ? `<span class="sm-badge-pill">${SM_ICONS.edit}${t.files.length} 文件</span>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-bc-ai="${esc(id)}"${r.loadingAi ? ' disabled' : ''}>${r.loadingAi ? '生成中…' : '✦ AI 生成评论'}</button>
             <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:${remoteOk ? 'var(--text-2)' : 'var(--text-3)'};cursor:${remoteOk ? 'pointer' : 'not-allowed'}">
               <input type="checkbox" data-sm-bc-sync="${esc(id)}"${remoteOk && r.syncRemote ? ' checked' : ''}${remoteOk ? '' : ' disabled'} />
@@ -2269,14 +2291,14 @@
     const headerHtml = `
       <div class="sm-sec-hd">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <strong style="font-size:13.5px;color:var(--text-1)">📡 质量与防返工雷达</strong>
+          <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.radar}<span>质量与防返工雷达</span></strong>
           <div style="display:inline-flex;gap:4px">
             ${[7, 30, 90].map(days => `<button type="button" class="chip-toggle${S.radarDays === days ? ' active' : ''}" data-sm-radar-days="${days}">近 ${days} 天</button>`).join('')}
           </div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="btn sm-mini-btn" data-sm-radar-refresh="1"${S.radarLoading ? ' disabled' : ''}>${S.radarLoading ? '刷新中…' : '↻ 刷新'}</button>
-          <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">🧹 工作区大扫除</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">${SM_ICONS.clean}<span>工作区大扫除</span></button>
         </div>
       </div>`;
 
@@ -2316,7 +2338,7 @@
           <div class="sm-muted">${esc([r.project || r.repo, mdPlain(r.latestReason || '')].filter(Boolean).join(' · ') || '返工记录')}</div>
         </div>
         <span class="sm-badge-pill warn">返工 ${r.reworkCount} 次</span>
-      </div>`).join('') : `<div class="sm-empty">周期内零返工样本，交付非常稳定 ✨</div>`;
+      </div>`).join('') : `<div class="sm-empty">周期内零返工样本，交付非常稳定</div>`;
 
     const addFormHtml = S.radarAddingLesson ? `
       <div style="display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--accent-border);border-radius:8px;background:var(--surf-sub)">
@@ -2370,14 +2392,14 @@
       </div>
       <div class="sm-radar-cols">
         <div class="sm-card">
-          <div class="sm-sec-title">📊 高返工项目分布</div>
+          <div class="sm-sec-title">${SM_ICONS.chart}<span>高返工项目分布</span></div>
           ${projHtml}
-          <div class="sm-sec-title" style="margin-top:6px">🔎 近期返工样本</div>
+          <div class="sm-sec-title" style="margin-top:6px">${SM_ICONS.search}<span>近期返工样本</span></div>
           ${samplesHtml}
         </div>
         <div class="sm-card">
           <div class="sm-sec-hd">
-            <span class="sm-sec-title">🛡 质量避坑规范库（${lessons.length}）</span>
+            <span class="sm-sec-title">${SM_ICONS.shield}<span>质量避坑规范库（${lessons.length}）</span></span>
             <div style="display:flex;gap:5px;flex-wrap:wrap">
               <button type="button" class="btn sm-mini-btn" data-sm-lesson-analyze="1">✦ AI 复盘沉淀教训</button>
               <button type="button" class="btn sm-mini-btn" data-sm-lesson-add-toggle="1">+ 新增规范</button>
@@ -2449,7 +2471,7 @@
     } else if (S.wtError) {
       bodyHtml = `<div class="sm-empty" style="color:var(--danger)">扫描失败：${esc(S.wtError)}</div>`;
     } else if (!list.length) {
-      bodyHtml = `<div class="sm-empty">当前没有超过 ${S.wtOlderDays} 天的过期 Worktree，磁盘很干净 ✨</div>`;
+      bodyHtml = `<div class="sm-empty">当前没有超过 ${S.wtOlderDays} 天的过期 Worktree，磁盘很干净</div>`;
     } else {
       bodyHtml = `
         <div class="sm-card" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap">
@@ -2468,7 +2490,7 @@
                     <strong style="font-size:12px;color:var(--text-1)">${esc(c.taskTitle || c.taskId)}</strong>
                     ${safe
                       ? `<span class="sm-badge-pill ok">可安全清理</span>`
-                      : `<span class="sm-badge-pill warn">🔒 脏工作区保护：${esc(c.unsafeReason || '存在未提交改动')}</span>`}
+                      : `<span class="sm-badge-pill warn">${SM_ICONS.lock}脏工作区保护：${esc(c.unsafeReason || '存在未提交改动')}</span>`}
                     <span class="sm-badge-pill">${esc(fmtBytes(c.sizeBytes))}</span>
                     <span class="sm-muted">${Number(c.ageDays || 0)} 天前</span>
                   </div>
@@ -2482,7 +2504,7 @@
     box.innerHTML = `
       <div class="modal-hd">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <strong style="font-size:13.5px">🧹 工作区大扫除</strong>
+          <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.clean}<span>工作区大扫除</span></strong>
           <select id="smWtDaysSel" class="native-sel" style="height:26px;font-size:11.5px">
             ${[[0, '全部已完成'], [3, '超过 3 天'], [7, '超过 7 天'], [14, '超过 14 天'], [30, '超过 30 天']].map(([d, l]) => `<option value="${d}"${S.wtOlderDays === d ? ' selected' : ''}>${l}</option>`).join('')}
           </select>
@@ -2540,7 +2562,7 @@
     }
     return `
       <div class="sm-sec-hd">
-        <span class="sm-sec-title">✨ 快捷预设模板（开箱即用）</span>
+        <span class="sm-sec-title">${SM_ICONS.spark}<span>快捷预设模板（开箱即用）</span></span>
         <span class="sm-muted">支持一键直接启用，或载入编辑器按需微调</span>
       </div>
       <div class="sm-auto-tpl-grid">
@@ -2555,7 +2577,7 @@
               <div class="sm-muted" style="font-size:11px">${esc(trig)}</div>
               <div style="font-size:11.5px;color:var(--text-2);line-height:1.45;flex:1">${mdInline(tpl.description, '', { plain: true })}</div>
               <div style="display:flex;gap:6px;margin-top:2px">
-                <button type="button" class="btn primary sm-mini-btn" style="flex:1;justify-content:center" data-sm-tpl-enable="${esc(tpl.id)}">⚡ 一键启用</button>
+                <button type="button" class="btn primary sm-mini-btn" style="flex:1;justify-content:center" data-sm-tpl-enable="${esc(tpl.id)}">${SM_ICONS.zap}<span>一键启用</span></button>
                 <button type="button" class="btn sm-mini-btn" data-sm-tpl-load="${esc(tpl.id)}">载入编辑</button>
               </div>
             </div>`;

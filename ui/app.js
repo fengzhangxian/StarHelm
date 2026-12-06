@@ -865,12 +865,12 @@
         }
         const isVideo = lbl.includes('视频') || lowLbl.includes('video') || /\.(mp4|mov|mkv|avi|webm|m4v|flv|wmv)$/i.test(lowLbl);
         const isAudio = lbl.includes('语音') || lowLbl.includes('audio') || lowLbl.includes('voice') || /\.(mp3|wav|m4a|amr|ogg|aac|flac)$/i.test(lowLbl);
-        const icon = isVideo ? '🎬' : isAudio ? '🎵' : '📄';
+        const icon = isVideo ? ICONS.video : isAudio ? ICONS.audio : ICONS.doc;
         const cleanLabel = (lbl && !/^\[(图片|视频|文件|语音)消息\]$/.test(lbl) && lbl !== '图片消息' && lbl !== '视频消息' && lbl !== '文件消息' && lbl !== '语音消息')
           ? lbl
           : (isVideo ? '钉钉视频 · 点击用本地播放器打开' : isAudio ? '钉钉语音 · 点击用本地播放器打开' : '钉钉文件 · 点击用本地工具打开');
         const mediaRef = `dingtalk-file://${idType}:${resId}`;
-        const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon} ${esc(cleanLabel)}</button>`;
+        const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon}<span>${esc(cleanLabel)}</span></button>`;
         const idx = imgTokens.push(html) - 1;
         return `\u0000IMG${idx}\u0000`;
       });
@@ -882,9 +882,9 @@
           if (!fid) return esc(fname || '[文件]');
           const isVideo = /\.(mp4|mov|mkv|avi|webm|m4v|flv|wmv)$/i.test(fname);
           const isAudio = /\.(mp3|wav|m4a|amr|ogg|aac|flac)$/i.test(fname);
-          const icon = isVideo ? '🎬' : isAudio ? '🎵' : '📄';
+          const icon = isVideo ? ICONS.video : isAudio ? ICONS.audio : ICONS.doc;
           const mediaRef = `dingtalk-file://fileId:${fid}`;
-          const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon} ${esc(fname)}</button>`;
+          const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon}<span>${esc(fname)}</span></button>`;
           const idx = imgTokens.push(html) - 1;
           return `\u0000IMG${idx}\u0000`;
         });
@@ -903,10 +903,10 @@
             const idx = imgTokens.push(html) - 1;
             return `\u0000IMG${idx}\u0000`;
           }
-          const icon = kindLbl === '视频' ? '🎬' : '🎵';
+          const icon = kindLbl === '视频' ? ICONS.video : ICONS.audio;
           const lbl = restoreCodeRaw(rawExtra || '').trim() || (kindLbl === '视频' ? '钉钉视频 · 点击用本地播放器打开' : '钉钉语音 · 点击用本地播放器打开');
           const mediaRef = `dingtalk-file://mediaId:${mid}`;
-          const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon} ${esc(lbl)}</button>`;
+          const html = `<button type="button" class="md-file-pill" data-open-source-media="${esc(mediaRef)}" data-sm-task="${esc(scopedTid)}" title="提取真实文件并用本地默认应用打开">${icon}<span>${esc(lbl)}</span></button>`;
           const idx = imgTokens.push(html) - 1;
           return `\u0000IMG${idx}\u0000`;
         });
@@ -1596,15 +1596,21 @@
   };
 
   const ICONS = {
-    edit:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
-    clip:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
-    ext:     '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
-    folder:  '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
-    arrow:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>',
-    reply:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
-    calendar: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>',
-    check:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
-    image:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>',
+    edit:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+    clip:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+    ext:     '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+    folder:  '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+    arrow:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>',
+    reply:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    calendar: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>',
+    check:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
+    image:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>',
+    doc:     '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
+    spark:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>',
+    sliders: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+    video:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>',
+    audio:   '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+    warn:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
   };
 
   const ST_LBL = { inbox: '待派发', queued: '排队中', running: '执行中', needs_me: '待拍板', paused: '已暂停', review: '待验收', shelved: '已搁置', done: '已完成', failed: '异常中断', cancelled: '已中止', archived: '已归档' };
@@ -3117,7 +3123,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <span class="smart-rec-cnt">${g.validTasks.length} 项</span>
           </div>
           <div class="smart-rec-reason">${renderMdInline(g.reason, '', { plain: true })}</div>
-          ${g.riskNote ? `<div class="smart-rec-risk">⚠ ${renderMdInline(g.riskNote, '', { plain: true })}</div>` : ''}
+          ${g.riskNote ? `<div class="smart-rec-risk">${ICONS.warn} ${renderMdInline(g.riskNote, '', { plain: true })}</div>` : ''}
           <div class="smart-rec-tasks">
             ${g.validTasks.map((t, i) => `
               <button type="button" class="smart-rec-task-row${ui.selectedId === t.id ? ' is-sel' : ''}" data-select="${esc(t.id)}" title="${esc(t.title)}">
@@ -8088,7 +8094,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="inbox-quick-row">
             <textarea id="inboxQuickInput" data-inbox-quick-task="${esc(t.id)}" rows="1" placeholder="直接补充要求并按 Enter，立即交给 ${esc(defBay.name)} 开始处理…">${esc(inboxDraftNote)}</textarea>
             <button type="button" class="btn primary" id="btnInboxQuickRun" data-inbox-quick-run="${esc(t.id)}" data-inbox-quick-bay="${esc(defBay.id)}" style="height:32px">立即开始 →</button>
-            <button type="button" class="btn" id="btnInboxAdvDispatch" data-inbox-adv-task="${esc(t.id)}" data-inbox-adv-bay="${esc(defBay.id)}" style="height:32px;padding:0 9px" title="打开高级派发弹窗（切换工位 / 仓库 / 模型 / 批量）">⚙</button>
+            <button type="button" class="btn" id="btnInboxAdvDispatch" data-inbox-adv-task="${esc(t.id)}" data-inbox-adv-bay="${esc(defBay.id)}" style="height:32px;padding:0 9px" title="打开高级派发弹窗（切换工位 / 仓库 / 模型 / 批量）">${ICONS.sliders}</button>
           </div>
         </div>` : '';
       const quickBaysHtml = readyStations.length
@@ -8274,7 +8280,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const outcomeCardHtml = showInlineOutcome ? `
         <div class="outcome-card" id="reviewOutcomeCard">
           <div class="outcome-card-hd">
-            <span class="outcome-card-title">✨ 成果速览</span>
+            <span class="outcome-card-title">${ICONS.spark}<span>成果速览</span></span>
             <div class="outcome-card-acts">
               <button type="button" class="btn" data-open-outcome="${esc(t.id)}" style="height:25px;font-size:11.5px;padding:0 9px" title="打开宽屏阅读大窗完整查看表格与全文">⤢ 放大阅读</button>
               <button type="button" class="btn" data-copy-plain-summary="${esc(t.id)}" style="height:25px;font-size:11.5px;padding:0 9px" title="去除 Markdown 符号复制纯文本，适合直接贴钉钉/微信/文档">复制纯文本</button>
@@ -8446,7 +8452,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${t.st === 'archived' ? `<button class="btn primary" data-unarchive="${esc(t.id)}" title="将已归档任务恢复至待派发">恢复到待办</button>` : ''}
           ${t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' ? `<button class="btn danger" data-abort="${esc(t.id)}">中止</button>` : ''}
           ${t.st !== 'review' ? (window.StarHelmSmart?.renderReviewWorkbenchTrigger?.(t) || '') : ''}
-          <button class="btn" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、来源属性、附件与评论">📋 需求${cmtCount > 0 ? ` · ${cmtCount} 评论` : '详情'}</button>
+          <button class="btn" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、来源属性、附件与评论">${ICONS.doc}需求${cmtCount > 0 ? ` · ${cmtCount} 评论` : '详情'}</button>
           <button class="btn" data-dt-reply="${esc(t.id)}" title="AI 多风格润色回复（接入钉钉后可直接发送）">${ICONS.reply}${Boolean(t.source === 'dingtalk_dida' || t.dingTalkAnchor || ui.snap?.dwsStatus?.ready || ui.snap?.dwsStatus?.path || (ui.snap?.sources || []).some(s => s.id === 'dingtalk_t3' && s.ready)) ? '回复钉钉' : 'AI 润色回复'}</button>
           ${t.st !== 'shelved' && t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived' ? `<button class="btn" data-shelve="${esc(t.id)}" title="搁置此任务并关闭关联会话（保留续聊上下文）">搁置</button>` : ''}
           ${hasNativeTermScreen(t) ? `
@@ -10377,8 +10383,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             : `<img class="att-pill-thumb" data-pf-att-thumb="${esc(a.id)}" data-pf-att-task="${esc(taskId)}" data-pf-att-name="${esc(a.name)}" alt="" style="display:none" />`)
         : '';
       const nameHtml = isImg
-        ? `<button type="button" class="att-pill-name" data-preview-att="${esc(a.id)}" data-preview-task="${esc(taskId)}" data-preview-path="${esc(a.storedPath || '')}" title="${esc(a.name)}（点击预览）">${thumbHtml ? '' : '🖼 '}${esc(a.name)}</button>`
-        : `<button type="button" class="att-pill-name" data-open-local-file="${esc(a.storedPath || '')}" title="${esc(a.name)}（点击打开）">📎 ${esc(a.name)}</button>`;
+        ? `<button type="button" class="att-pill-name" data-preview-att="${esc(a.id)}" data-preview-task="${esc(taskId)}" data-preview-path="${esc(a.storedPath || '')}" title="${esc(a.name)}（点击预览）">${thumbHtml ? '' : ICONS.image + ' '}${esc(a.name)}</button>`
+        : `<button type="button" class="att-pill-name" data-open-local-file="${esc(a.storedPath || '')}" title="${esc(a.name)}（点击打开）">${ICONS.clip} ${esc(a.name)}</button>`;
       return `<span class="att-pill${isImg ? ' is-img-pill' : ''}">${thumbHtml}${nameHtml}<button type="button" class="att-pill-rm" data-rm-att="${esc(a.id)}" data-rm-att-task="${esc(taskId)}" title="移除该附件">✕</button></span>`;
     }).join('');
     $('#pfAttachList')?.querySelectorAll('img[data-pf-att-thumb]').forEach(img => {
@@ -18650,7 +18656,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="modal-box" role="document">
         <div class="modal-hd">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
-            <strong style="font-size:14px;flex-shrink:0">✨ 成果全文</strong>
+            <strong style="font-size:14px;flex-shrink:0;display:inline-flex;align-items:center;gap:6px">${ICONS.spark}<span>成果全文</span></strong>
             <span style="font-size:12px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(t.title)}">${esc(t.title)}</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
@@ -20927,7 +20933,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${isArchived ? `
         <button type="button" class="ctx-item" data-ctx-act="unarchive-inbox"><span>恢复到待派发</span></button>
         <button type="button" class="ctx-item" data-ctx-act="unarchive-done"><span>移回已完成列表</span></button>
-        ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage !== 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>🚀 补录到待发生产清单</span></button>` : ''}
+        ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage !== 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>补录到待发生产清单</span></button>` : ''}
         <div class="ctx-sep"></div>
       ` : `
         <div class="ctx-sec-lbl"><span>更改任务状态</span><small>${syncHint}</small></div>
