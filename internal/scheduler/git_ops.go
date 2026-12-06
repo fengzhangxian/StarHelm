@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,7 +25,6 @@ import (
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
-	"starhelm/internal/sysutil"
 )
 
 const (
@@ -656,8 +656,8 @@ func (s *Scheduler) ScanWorktreeCleanup(ctx context.Context, olderThanDays int) 
 	for _, t := range tasks {
 		if t.Status != domain.StatusDone && t.Status != domain.StatusCancelled && t.Status != domain.StatusArchived {
 			if ws := strings.TrimSpace(t.WorkspacePath); ws != "" {
-				if abs, aErr := filepath.Abs(ws); aErr == nil {
-					activeWS[strings.ToLower(filepath.Clean(abs))] = true
+				if key := gitOpsCanonicalKey(ws); key != "" {
+					activeWS[key] = true
 				}
 			}
 		}
@@ -706,7 +706,7 @@ func (s *Scheduler) ScanWorktreeCleanup(ctx context.Context, olderThanDays int) 
 		safe := true
 		unsafeReason := ""
 
-		if activeWS[strings.ToLower(filepath.Clean(absWS))] {
+		if activeWS[gitOpsCanonicalKey(absWS)] {
 			safe = false
 			unsafeReason = "仍有活跃任务正在使用该工作区"
 		} else if isPendingProdRelease(t) {
@@ -874,7 +874,7 @@ func gitOpsRun(ctx context.Context, dir string, args ...string) (string, error) 
 	fullArgs = append(fullArgs, "-C", dir)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
-	sysutil.HideCmdWindow(cmd)
+	configureGitCmd(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -986,16 +986,49 @@ func gitOpsResolveTaskWorkspace(t *domain.Task) string {
 	return strings.TrimSpace(t.RepoPath)
 }
 
+func gitOpsResolvePath(p string) (string, error) {
+	abs, err := filepath.Abs(strings.TrimSpace(p))
+	if err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(abs)
+	if resolved, rErr := filepath.EvalSymlinks(clean); rErr == nil && resolved != "" {
+		return filepath.Clean(resolved), nil
+	}
+	// If leaf doesn't exist yet, resolve existing parent directory (e.g. /var -> /private/var on macOS).
+	parent := filepath.Dir(clean)
+	if parent != clean {
+		if resolvedParent, rErr := filepath.EvalSymlinks(parent); rErr == nil && resolvedParent != "" {
+			return filepath.Clean(filepath.Join(resolvedParent, filepath.Base(clean))), nil
+		}
+	}
+	return clean, nil
+}
+
+func gitOpsCanonicalKey(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	resolved, err := gitOpsResolvePath(p)
+	if err != nil {
+		resolved = filepath.Clean(p)
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(resolved)
+	}
+	return resolved
+}
+
 func gitOpsSafePathInWorkspace(wsPath, targetPath string) (string, string, error) {
 	raw := strings.TrimSpace(targetPath)
 	if raw == "" {
 		return "", "", errors.New("文件路径不能为空")
 	}
-	absWS, err := filepath.Abs(wsPath)
+	absWS, err := gitOpsResolvePath(wsPath)
 	if err != nil {
 		return "", "", err
 	}
-	absWS = filepath.Clean(absWS)
 
 	// Reject explicit traversal segments up front.
 	slashNorm := strings.ReplaceAll(raw, "\\", "/")
@@ -1007,7 +1040,11 @@ func gitOpsSafePathInWorkspace(wsPath, targetPath string) (string, string, error
 
 	var candidate string
 	if filepath.IsAbs(raw) {
-		candidate = filepath.Clean(raw)
+		if resolved, rErr := gitOpsResolvePath(raw); rErr == nil {
+			candidate = resolved
+		} else {
+			candidate = filepath.Clean(raw)
+		}
 	} else {
 		candidate = filepath.Clean(filepath.Join(absWS, filepath.FromSlash(slashNorm)))
 	}
@@ -1027,27 +1064,21 @@ func gitOpsSafePathInWorkspace(wsPath, targetPath string) (string, string, error
 }
 
 func gitOpsSamePath(a, b string) bool {
-	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
-		return false
-	}
-	aa, err1 := filepath.Abs(strings.TrimSpace(a))
-	ab, err2 := filepath.Abs(strings.TrimSpace(b))
-	if err1 != nil || err2 != nil {
-		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-	}
-	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(ab))
+	ka := gitOpsCanonicalKey(a)
+	kb := gitOpsCanonicalKey(b)
+	return ka != "" && ka == kb
 }
 
 func gitOpsIsSubPath(baseDir, targetDir string) bool {
 	if strings.TrimSpace(baseDir) == "" || strings.TrimSpace(targetDir) == "" {
 		return false
 	}
-	absBase, err1 := filepath.Abs(strings.TrimSpace(baseDir))
-	absTarget, err2 := filepath.Abs(strings.TrimSpace(targetDir))
+	absBase, err1 := gitOpsResolvePath(baseDir)
+	absTarget, err2 := gitOpsResolvePath(targetDir)
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	rel, err := filepath.Rel(filepath.Clean(absBase), filepath.Clean(absTarget))
+	rel, err := filepath.Rel(absBase, absTarget)
 	if err != nil {
 		return false
 	}
@@ -1842,7 +1873,7 @@ func gitOpsBatchVerifyCommits(ctx context.Context, repoDir string, candidates []
 	cCtx, cancel := gitOpsTimeoutCtx(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cCtx, "git", "-C", repoDir, "cat-file", "--batch-check=%(objectname)\t%(objecttype)")
-	sysutil.HideCmdWindow(cmd)
+	configureGitCmd(cmd)
 	var inBuf bytes.Buffer
 	for _, c := range candidates {
 		inBuf.WriteString(c)

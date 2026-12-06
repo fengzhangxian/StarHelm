@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -36,43 +36,9 @@ type DingTalkGroupCandidate struct {
 	MemberCount int    `json:"memberCount,omitempty"`
 }
 
-// FindDWSBinary locates the DingTalk Workspace CLI (dws.exe) in priority order:
-// 1) custom setting, 2) bundled sibling tools/dws.exe or dws.exe, 3) StarHelm managed bin/dws.exe,
-// 4) PATH, 5) ~/.local/bin/dws.exe or ~/bin/dws.exe.
+// FindDWSBinary locates the DingTalk Workspace CLI (dws / dws.exe) across Windows, macOS, and Linux.
 func FindDWSBinary(customPath string) string {
-	if p := strings.TrimSpace(customPath); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	for _, c := range BundledDWSCandidates() {
-		if _, err := os.Stat(c); err == nil {
-			return c
-		}
-	}
-	if managed := ManagedDWSPath(""); managed != "" {
-		if _, err := os.Stat(managed); err == nil {
-			return managed
-		}
-	}
-	if p, err := exec.LookPath("dws"); err == nil && p != "" {
-		return p
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates := []string{
-			filepath.Join(home, ".local", "bin", "dws.EXE"),
-			filepath.Join(home, ".local", "bin", "dws.exe"),
-			filepath.Join(home, "bin", "dws.exe"),
-			filepath.Join(home, ".local", "bin", "dws"),
-			filepath.Join(home, "bin", "dws"),
-		}
-		for _, c := range candidates {
-			if _, err := os.Stat(c); err == nil {
-				return c
-			}
-		}
-	}
-	return ""
+	return sysutil.FindDWSBinary(customPath)
 }
 
 // GetCachedDWSStatus returns the latest cached DWS status immediately without spawning dws.exe.
@@ -1013,11 +979,15 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		if req.Target != "" {
 			targetHint = fmt.Sprintf("「%s」", req.Target)
 		}
+		pasteShortcut := "Ctrl+V"
+		if runtime.GOOS == "darwin" {
+			pasteShortcut = "Cmd+V"
+		}
 		return domain.DingTalkReplyResult{
 			Sent:    false,
 			Method:  "fallback_clipboard",
 			Target:  req.Target,
-			Message: fmt.Sprintf("已复制回复内容并打开钉钉，请定位 %s 后直接 Ctrl+V 发送（%s）", targetHint, reason),
+			Message: fmt.Sprintf("已复制回复内容并打开钉钉，请定位 %s 后直接 %s 发送（%s）", targetHint, pasteShortcut, reason),
 		}, nil
 	}
 

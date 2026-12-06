@@ -48,6 +48,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: starhelm-windows-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             dist/StarHelm-v*-windows-${{ matrix.arch }}-portable.zip
             dist/StarHelm-v*-windows-${{ matrix.arch }}-setup.exe
@@ -84,6 +85,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: starhelm-darwin-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             dist/StarHelm-v*-darwin-${{ matrix.arch }}.dmg
             dist/StarHelm-v*-darwin-${{ matrix.arch }}-portable.zip

@@ -321,7 +321,10 @@
     const height = Math.round(Math.min(maxH, Math.max(minH, Number.isFinite(rawH) ? rawH : minH)));
     const minVisibleX = Math.min(120, Math.floor(width / 2));
     const left = Math.round(Math.min(vw - minVisibleX, Math.max(-(width - minVisibleX), Number.isFinite(rawL) ? rawL : 8)));
-    const top = Math.round(Math.min(Math.max(8, vh - 48), Math.max(8, Number.isFinite(rawT) ? rawT : 8)));
+    const minTop = getHostOS() === 'darwin'
+      ? Math.max(40, parseInt(getComputedStyle(document.documentElement).getPropertyValue('--mygo-titlebar-controls-bottom'), 10) || 40)
+      : 8;
+    const top = Math.round(Math.min(Math.max(minTop, vh - 48), Math.max(minTop, Number.isFinite(rawT) ? rawT : minTop)));
     return { left, top, width, height };
   }
   function applyModalGeom(box, geom) {
@@ -728,10 +731,14 @@
   const BRAND_JS_RE = /^(?:node|next|nuxt|vue|react|nest|express|three|d3|chart|alpine|htmx|bun|deno|vite|electron|solid|angular|ember|backbone|moment|day|lodash|axios|socket|require|system|reveal|mermaid|pdf|prism|highlight)\.js$/i;
   const LOCAL_IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico)$/i;
   const LOCAL_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|pdf|docx?|xlsx?|pptx?|csv|txt|log|md|mdx|go|js|cjs|mjs|ts|tsx|jsx|py|java|kt|dart|vue|svelte|css|scss|less|html|htm|json|yaml|yml|toml|xml|sql|sh|bash|ps1|bat|cmd|iss|rs|rb|c|cc|cpp|h|hpp|cs|php|swift|gradle|properties|ini|conf|env)$/i;
-  const BARE_FILE_PATH_RE = /(^|[\s(（\[「『：:,，>*])((?:file:\/\/\/[^\s<)"'\]」』*]+|(?:[A-Za-z]:[\\/]|\/(?:Users|home|opt|var|tmp|mnt|Volumes)\/)[^\s<)"'\]」』<>|*?]+|[A-Za-z0-9_.\u4e00-\u9fa5-]+[\\/][A-Za-z0-9_.\/\\\u4e00-\u9fa5-]+\.[A-Za-z0-9]{1,10}|[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif|bmp|svg|pdf|docx?|xlsx?|pptx?|csv|md|go|js|cjs|mjs|ts|tsx|jsx|py|java|kt|dart|vue|css|html|json|yaml|yml|sql|sh|ps1|iss|rs|rb))(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)?)(?![A-Za-z0-9_])/g;
+  const BARE_FILE_PATH_RE = /(^|[\s(（\[「『：:,，>*])((?:file:\/\/\/[^\s<)"'\]」』*]+|(?:[A-Za-z]:[\\/]|\/(?:Users|home|opt|var|tmp|mnt|Volumes|private|Applications|Library)\/)[^\s<)"'\]」』<>|*?]+|[A-Za-z0-9_.\u4e00-\u9fa5-]+[\\/][A-Za-z0-9_.\/\\\u4e00-\u9fa5-]+\.[A-Za-z0-9]{1,10}|[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif|bmp|svg|pdf|docx?|xlsx?|pptx?|csv|md|go|js|cjs|mjs|ts|tsx|jsx|py|java|kt|dart|vue|css|html|json|yaml|yml|sql|sh|ps1|iss|rs|rb))(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)?)(?![A-Za-z0-9_])/g;
 
   function parseLocalFileRef(raw) {
-    let decoded = String(raw || '').replace(/^file:\/\/\//i, '').trim();
+    let decoded = String(raw || '')
+      .replace(/^file:\/\/\/(?=[A-Za-z]:)/i, '')
+      .replace(/^file:\/\/localhost(?=\/)/i, '')
+      .replace(/^file:\/\//i, '')
+      .trim();
     try { decoded = decodeURIComponent(decoded); } catch {}
     const mLine = decoded.match(/(#L?\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)$/);
     const linePart = mLine ? mLine[1].replace(/^[:#]/, '') : '';
@@ -1279,6 +1286,78 @@
     return await window.starhelmCall(action, payload ?? null);
   }
 
+  function getHostOS() {
+    const g = String(ui.appInfo?.goos || '').toLowerCase();
+    if (g) return g;
+    const plat = String(navigator.platform || navigator.userAgent || '').toLowerCase();
+    if (plat.includes('mac')) return 'darwin';
+    if (plat.includes('win')) return 'windows';
+    return 'linux';
+  }
+
+  function isMacOS() { return getHostOS() === 'darwin'; }
+  function osFileMgrName() {
+    const os = getHostOS();
+    return os === 'darwin' ? '访达' : os === 'windows' ? '资源管理器' : '文件管理器';
+  }
+  function localizeMacShortcutText(s) {
+    return String(s || '')
+      .replace(/Ctrl\s*\+\s*Shift\s*\+\s*/g, '⌘⇧')
+      .replace(/Alt\s*\+\s*Shift\s*\+\s*/g, '⌥⇧')
+      .replace(/Ctrl\s*\+\s*Enter/g, '⌘ + Enter')
+      .replace(/Ctrl\s*\+\s*/g, '⌘')
+      .replace(/\bCtrl\s+K\b/g, '⌘ K')
+      .replace(/Alt\s*\+\s*/g, '⌥');
+  }
+  let _macLabelsApplied = false;
+  function applyHostOSAttr(goos) {
+    const osName = String(goos || getHostOS()).toLowerCase();
+    if (osName) document.documentElement.dataset.os = osName;
+    if (osName === 'darwin' && !_macLabelsApplied) {
+      _macLabelsApplied = true;
+      try {
+        document.querySelectorAll('.kbd, #shortcutsModal kbd, #cpModalHint, #newLocalModal .modal-ft span, #editTaskModal .modal-ft span').forEach(el => {
+          if (el.childNodes.length === 1 && el.childNodes[0].nodeType === 3) {
+            el.textContent = localizeMacShortcutText(el.textContent);
+          }
+        });
+        document.querySelectorAll('[title*="Ctrl+"], [title*="Alt+"]').forEach(el => {
+          el.setAttribute('title', localizeMacShortcutText(el.getAttribute('title')));
+        });
+        const defWsInp = document.getElementById('newLocalDir');
+        if (defWsInp && /D:[/\\]/.test(defWsInp.placeholder || '')) {
+          defWsInp.placeholder = defWsInp.placeholder.replace(/D:[/\\]workspace/gi, '~/workspace');
+        }
+      } catch {}
+    }
+  }
+  applyHostOSAttr();
+
+  async function copyTextSafe(text) {
+    const s = String(text ?? '');
+    try {
+      await callBackend('copyText', { text: s });
+      return true;
+    } catch {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(s);
+        return true;
+      }
+      throw new Error('剪贴板不可用');
+    }
+  }
+
+  async function readClipboardTextSafe() {
+    try {
+      const res = await callBackend('readClipboardText');
+      if (res && typeof res.text === 'string') return res.text;
+    } catch {}
+    if (navigator.clipboard?.readText) {
+      return await navigator.clipboard.readText();
+    }
+    throw new Error('无法读取剪贴板');
+  }
+
   function humanizeErrorText(raw) {
     const text = String(raw || '').trim();
     if (!text) return '';
@@ -1489,24 +1568,24 @@
 
   const FONT_PRESETS = {
     modern: {
-      sans: '"Noto Sans SC", "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif',
-      mono: '"JetBrains Mono", "Cascadia Code", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
+      sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Noto Sans SC", "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif',
+      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
     },
     yahei: {
-      sans: '"Microsoft YaHei UI", "Segoe UI Variable Text", "Microsoft YaHei", system-ui, sans-serif',
-      mono: '"JetBrains Mono", "Cascadia Code", "Microsoft YaHei UI", Consolas, monospace',
+      sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable Text", "Microsoft YaHei", system-ui, sans-serif',
+      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Microsoft YaHei UI", Consolas, monospace',
     },
     serif: {
-      sans: '"Noto Serif SC", "Source Han Serif SC", "Segoe UI Variable Text", Georgia, serif',
-      mono: '"JetBrains Mono", "Cascadia Code", "Noto Serif SC", Consolas, monospace',
+      sans: '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "Segoe UI Variable Text", Georgia, serif',
+      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "Noto Serif SC", Consolas, monospace',
     },
     mono: {
-      sans: '"JetBrains Mono", "Noto Sans SC", "Cascadia Code", "Microsoft YaHei UI", Consolas, monospace',
-      mono: '"JetBrains Mono", "Cascadia Code", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
+      sans: '"SF Mono", Menlo, "JetBrains Mono", "PingFang SC", "Noto Sans SC", "Cascadia Code", "Microsoft YaHei UI", Consolas, monospace',
+      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
     },
     pure_mono: {
-      sans: '"JetBrains Mono", "Noto Sans SC", "Cascadia Code", "Microsoft YaHei UI", Consolas, monospace',
-      mono: '"JetBrains Mono", "Cascadia Code", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
+      sans: '"SF Mono", Menlo, "JetBrains Mono", "PingFang SC", "Noto Sans SC", "Cascadia Code", "Microsoft YaHei UI", Consolas, monospace',
+      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
     },
   };
 
@@ -10906,8 +10985,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           : !dwsReady ? '钉钉账号尚未扫码授权（请点下方扫码登录）'
           : (rt?.lastError ? '钉钉直收待检查' : (rt?.running ? (rt.inActiveTime ? '星舵钉钉直收运行中（当前在生效时段）' : '星舵钉钉直收待命（当前非生效时段）') : '星舵钉钉直收已就绪')))
         : (dtSrc.ready ? '钉钉 MCP 连通正常' : '钉钉 MCP 待检查');
+      const dwsBinLbl = getHostOS() === 'windows' ? 'dws.exe' : 'dws';
       const rtDetail = isNative
-        ? (!dwsInstalled ? '当前电脑未检测到 dws.exe，可点下方「一键下载安装 dws」自动从官方镜像安装并引导扫码。'
+        ? (!dwsInstalled ? `当前电脑未检测到 ${dwsBinLbl}，可点下方「一键下载安装 dws」自动从官方镜像安装并引导扫码。`
           : dwsChecking ? '正在后台校验本机 dws 登录态，马上就绪…'
           : !dwsReady ? (dwsSt?.reason || '已检测到 dws 组件，点击「扫码登录钉钉」在浏览器完成扫码授权后即自动启用实时收消息。')
           : (rt?.lastError || `${dwsSt?.corpName ? dwsSt.corpName + ' · ' : ''}生效规则：${rt?.scheduleText || '周一至周五 09:00–22:00'} · 已智能判定 ${rt?.handledCount || 0} 条，建单 ${rt?.createdCount || 0} 条${rt?.agentEngine ? ' · 引擎：' + rt.agentEngine : ''}${rt?.lastSyncAt ? ' · 上次巡检 ' + rt.lastSyncAt : ''}`))
@@ -11045,7 +11125,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <h4>dws CLI 通道与 AI 润色/判定引擎</h4>
           <div class="s-field">
             <label><span>dws 可执行文件路径（留空自动探测本机 dws）</span></label>
-            <input class="native-input" id="setDwsPath" style="font-family:var(--font-mono);font-size:12px" value="${esc(cfg.dwsPath || '')}" placeholder="留空自动探测 ~/.local/bin/dws.exe 或 PATH；用于收消息与直发回复" />
+            <input class="native-input" id="setDwsPath" style="font-family:var(--font-mono);font-size:12px" value="${esc(cfg.dwsPath || '')}" placeholder="留空自动探测 ~/.local/bin/${getHostOS() === 'windows' ? 'dws.exe' : 'dws'} 或 PATH；用于收消息与直发回复" />
           </div>
           <div class="s-grid-2">
             <div class="s-field">
@@ -11395,11 +11475,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="seg-native">${[['dark','深色'],['light','浅色'],['system','跟随系统']].map(([k,l]) => `<button class="${cfg.colorMode===k?'active':''}" data-set-cm="${k}">${l}</button>`).join('')}</div>
         </div>
         <div class="s-sec">
-          <h4>Windows 11 毛玻璃与透明度（0%–100%）</h4>
-          <div class="s-row"><span>系统毛玻璃（Acrylic / Mica）</span>
+          <h4>${isMacOS() ? 'macOS 毛玻璃与透明度（0%–100%）' : getHostOS() === 'windows' ? 'Windows 11 毛玻璃与透明度（0%–100%）' : '系统毛玻璃与透明度（0%–100%）'}</h4>
+          <div class="s-row"><span>${isMacOS() ? '系统毛玻璃（Vibrancy）' : '系统毛玻璃（Acrylic / Mica）'}</span>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end">
               <button class="sw ${cfg.glassEnabled ? 'on' : ''}" id="setGlass"></button>
-              <div class="seg-native">${[['off','关'],['soft','Mica'],['standard','Acrylic 标准'],['rich','Acrylic 浓郁']].map(([k,l]) => `<button class="${cfg.blurStrength===k?'active':''}" data-set-blur="${k}">${l}</button>`).join('')}</div>
+              <div class="seg-native">${[['off','关'],['soft', isMacOS() ? '柔和' : 'Mica'],['standard', isMacOS() ? '标准' : 'Acrylic 标准'],['rich', isMacOS() ? '浓郁' : 'Acrylic 浓郁']].map(([k,l]) => `<button class="${cfg.blurStrength===k?'active':''}" data-set-blur="${k}">${l}</button>`).join('')}</div>
             </div>
           </div>
           <div class="s-row"><span>背景不透明度 <strong id="setOpLbl" style="font-family:var(--font-mono)">${cfg.glassOpacity ?? 72}%</strong></span>
@@ -11419,7 +11499,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-sec">
           <h4>字体与排版（全局统一，中英数字一体）</h4>
           <div class="s-row"><span>全局字体</span>
-            <div class="seg-native">${[['modern','思源黑体（推荐）'],['yahei','微软雅黑'],['serif','思源宋体'],['mono','极客等宽']].map(([k,l]) => `<button class="${((cfg.fontPreset==='pure_mono'?'mono':cfg.fontPreset)||'modern')===k?'active':''}" data-set-font="${k}">${l}</button>`).join('')}</div>
+            <div class="seg-native">${[['modern','思源黑体（推荐）'],['yahei', isMacOS() ? '系统苹方' : '微软雅黑'],['serif','思源宋体'],['mono','极客等宽']].map(([k,l]) => `<button class="${((cfg.fontPreset==='pure_mono'?'mono':cfg.fontPreset)||'modern')===k?'active':''}" data-set-font="${k}">${l}</button>`).join('')}</div>
           </div>
           <div class="s-row"><span>字号缩放</span>
             <div class="seg-native">${[[92,'紧凑 92%'],[100,'标准 100%'],[108,'舒适 108%'],[116,'大号 116%']].map(([k,l]) => `<button class="${(Number(cfg.fontScale)||100)===k?'active':''}" data-set-fscale="${k}">${l}</button>`).join('')}</div>
@@ -11525,7 +11605,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
           <div class="s-row">
             <span>系统全局极速捕获快捷键（任意应用呼出）</span>
-            <input type="text" id="setQuickCaptureHotkey" value="${esc(cfg.quickCaptureHotkey || 'Alt+Shift+N')}" placeholder="如 Alt+Shift+N（留空或填 off 关闭）" class="native-input" style="width:176px;height:28px;font-family:var(--font-mono);font-size:12px" />
+            <input type="text" id="setQuickCaptureHotkey" value="${esc(cfg.quickCaptureHotkey || 'Alt+Shift+N')}" placeholder="${isMacOS() ? '如 Option+Shift+N 或 Cmd+Shift+N（填 off 关闭）' : '如 Alt+Shift+N（留空或填 off 关闭）'}" class="native-input" style="width:196px;height:28px;font-family:var(--font-mono);font-size:12px" />
           </div>
         </div>
         <div class="s-sec">
@@ -11573,7 +11653,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <h4>通知免打扰、新待办提示与托盘自启</h4>
           <div class="s-row"><span>新待办右下角提示自动消失时长（秒，默认 5，0=手动关闭）</span><div style="display:flex;align-items:center;gap:6px"><input type="number" id="setIncomingToastSec" min="0" max="60" value="${cfg.incomingToastSec ?? 5}" class="native-input" style="width:84px;height:28px" /><button class="btn" type="button" id="btnPreviewIncomingFx" style="height:28px;padding:0 10px;font-size:11.5px">预览飞入动效</button></div></div>
           <div class="s-row"><span>夜间免打扰时段</span><div style="display:flex;align-items:center;gap:6px"><input class="native-input" id="setDndStart" style="width:72px;height:26px;font-size:11.5px;font-family:var(--font-mono)" value="${esc(cfg.dndStart || '22:00')}" /><span>–</span><input class="native-input" id="setDndEnd" style="width:72px;height:26px;font-size:11.5px;font-family:var(--font-mono)" value="${esc(cfg.dndEnd || '08:00')}" /><button class="sw ${cfg.dndEnabled ? 'on' : ''}" id="setDnd"></button></div></div>
-          <div class="s-row"><span>${ui.appInfo?.portable ? '开机自启（免安装便携版不写入系统注册表）' : '开机自启'}</span><button class="sw ${(!ui.appInfo?.portable && cfg.autostartEnabled) ? 'on' : ''}" id="setAuto"${ui.appInfo?.portable ? ' disabled style="opacity:.45;cursor:not-allowed"' : ''}></button></div>
+          <div class="s-row"><span>${ui.appInfo?.portable ? '开机自启（免安装便携版不写入系统启动项）' : '开机自启'}</span><button class="sw ${(!ui.appInfo?.portable && cfg.autostartEnabled) ? 'on' : ''}" id="setAuto"${ui.appInfo?.portable ? ' disabled style="opacity:.45;cursor:not-allowed"' : ''}></button></div>
           <div class="s-row"><span>开机自启时静默最小化到系统托盘</span><button class="sw ${cfg.autostartSilent ? 'on' : ''}" id="setAutoSilent"${ui.appInfo?.portable ? ' disabled style="opacity:.45;cursor:not-allowed"' : ''}></button></div>
           <div class="s-row"><span>点击窗口关闭按钮时隐藏到系统托盘</span><button class="sw ${cfg.closeToTray ? 'on' : ''}" id="setCloseTray"></button></div>
           <div class="s-row"><span>点击最小化按钮时隐藏到系统托盘</span><button class="sw ${cfg.minimizeToTray ? 'on' : ''}" id="setMinTray"></button></div>
@@ -11584,7 +11664,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const upd = ui.updateInfo;
       const prog = ui.updateProgress;
       const modeLbl = info.portable ? '免安装便携版' : '标准安装版';
-      const osLbl = info.goos === 'darwin' ? 'macOS' : info.goos === 'windows' ? 'Windows' : (info.goos || '-');
+      const osLbl = info.goos === 'darwin' ? 'macOS' : info.goos === 'windows' ? 'Windows' : info.goos === 'linux' ? 'Linux' : (info.goos || '-');
       let updBadge = `<span class="dash-pill">尚未检查</span>`;
       if (ui.updateChecking) updBadge = `<span class="dash-pill accent">正在连接 GitHub...</span>`;
       else if (ui.updateError) updBadge = `<span class="dash-pill warn">检查失败</span>`;
@@ -11677,6 +11757,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const info = await callBackend('appInfo');
       if (info) {
         ui.appInfo = info;
+        applyHostOSAttr(info.goos);
         if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') {
           renderSettingsModal();
         }
@@ -13975,7 +14056,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           toast('已用系统看图打开：' + alt);
           return;
         } catch (err2) {
-          navigator.clipboard?.writeText(rawPath).catch(() => {});
+          copyTextSafe(rawPath).catch(() => {});
           toast(`未能打开图片（已复制路径）：${err2?.message || err?.message || err}`);
         }
       }
@@ -13991,7 +14072,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const res = await callBackend('openLocalFile', { path: rawPath, taskId: tid });
         toast('已打开文件：' + (res?.name || rawPath.split(/[\\/]/).pop()));
       } catch (err) {
-        navigator.clipboard?.writeText(rawPath).catch(() => {});
+        copyTextSafe(rawPath).catch(() => {});
         toast(`未能打开文件（已复制路径）：${err?.message || err}`);
       }
       return;
@@ -14575,7 +14656,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const t = (ui.snap?.tasks || []).find(x => x.id === tid);
       const copyTxt = window.StarHelmPTY?.getPlainText(tid) || t?.liveScreen || '';
       if (copyTxt) {
-        navigator.clipboard?.writeText(copyTxt)
+        copyTextSafe(copyTxt)
           .then(() => toast('已复制终端画面'))
           .catch(() => toast('复制失败，请手动选中终端文本复制'));
       }
@@ -14913,7 +14994,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const fp = copyFileBtn.dataset.copyFilePath || '';
       if (fp) {
-        navigator.clipboard?.writeText(fp)
+        copyTextSafe(fp)
           .then(() => toast('已复制文件路径：' + fp.split(/[\\/]/).pop()))
           .catch(() => toast('复制路径失败'));
       }
@@ -15025,7 +15106,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const bodyEl = copyMsgBtn.closest('.t3-asst-turn')?.querySelector('.t3-msg-body');
       const txt = bodyEl?.dataset?.rawMsg || bodyEl?.innerText || '';
       if (txt) {
-        navigator.clipboard?.writeText(txt)
+        copyTextSafe(txt)
           .then(() => { copyMsgBtn.textContent = '已复制'; setTimeout(() => { if (copyMsgBtn.isConnected) copyMsgBtn.textContent = '复制'; }, 1200); })
           .catch(() => toast('复制回复失败'));
       }
@@ -18556,11 +18637,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (topModal?.id === 'imageLightboxModal') {
       if (e.key === 'Escape') { closeModalLayer($('#imageLightboxModal')); return; }
-      if (e.key === '+' || e.key === '=') { e.preventDefault(); lbZoomBy(1.2); return; }
-      if (e.key === '-' || e.key === '_') { e.preventDefault(); lbZoomBy(0.83); return; }
-      if (e.key === '0') { e.preventDefault(); lbResetView(); return; }
-      if (e.key.toLowerCase() === 'r') { e.preventDefault(); lbState.rot = (lbState.rot + 90) % 360; applyLbTransform(); return; }
-      if (e.key.toLowerCase() === 'l') { e.preventDefault(); lbState.rot = (lbState.rot - 90) % 360; applyLbTransform(); return; }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === '+' || e.key === '=') { e.preventDefault(); lbZoomBy(1.2); return; }
+        if (e.key === '-' || e.key === '_') { e.preventDefault(); lbZoomBy(0.83); return; }
+        if (e.key === '0') { e.preventDefault(); lbResetView(); return; }
+        if (e.key.toLowerCase() === 'r') { e.preventDefault(); lbState.rot = (lbState.rot + 90) % 360; applyLbTransform(); return; }
+        if (e.key.toLowerCase() === 'l') { e.preventDefault(); lbState.rot = (lbState.rot - 90) % 360; applyLbTransform(); return; }
+      }
       // Prevent global shortcuts (Ctrl+K / Ctrl+,) from bleeding through lightbox
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key === ',')) { e.preventDefault(); return; }
       return;
@@ -18709,26 +18792,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const hasTuiPicker = Boolean(bodyEl?.querySelector('.term-tui-panel'));
           if (e.key === 'Tab' && e.shiftKey) { e.preventDefault(); sendTermPayload(tid, { text: '\x1b[Z', raw: true }); return; }
           if (e.key === 'Tab' && !e.target.value) { e.preventDefault(); sendTermPayload(tid, { text: '\t', raw: true }); return; }
-          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); sendTermPayload(tid, { text: '\x0f', raw: true }); return; }
+          if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'o') { e.preventDefault(); sendTermPayload(tid, { text: '\x0f', raw: true }); return; }
           if (e.key === 'Escape' && !e.target.value) { e.preventDefault(); sendTermPayload(tid, { text: '\x1b', raw: true }); return; }
-          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && !e.target.value) {
+          if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'c' && !e.target.value) {
             if (window.getSelection?.()?.toString()) return;
             e.preventDefault();
             sendTermPayload(tid, { interrupt: true });
             return;
           }
-          if (e.key === 'ArrowLeft' && !e.target.value && !e.ctrlKey && !e.altKey) {
+          if (e.key === 'ArrowLeft' && !e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey) {
             e.preventDefault();
             sendTermPayload(tid, { text: '\x1b[D', raw: true });
             return;
           }
-          if (e.key === 'ArrowRight' && !e.target.value && !e.ctrlKey && !e.altKey) {
+          if (e.key === 'ArrowRight' && !e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey) {
             e.preventDefault();
             sendTermPayload(tid, { text: '\x1b[C', raw: true });
             return;
           }
           if (e.key === 'ArrowUp') {
-            if (!e.target.value && !e.ctrlKey && !e.altKey && (hasTuiPicker || !ui.termHistory.length)) {
+            if (!e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey && (hasTuiPicker || !ui.termHistory.length)) {
               e.preventDefault();
               shiftOptimisticTuiSelection(bodyEl, -1);
               sendTermPayload(tid, { text: '\x1b[A', raw: true });
@@ -18747,7 +18830,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             }
           }
           if (e.key === 'ArrowDown') {
-            if (!e.target.value && !e.ctrlKey && !e.altKey && (hasTuiPicker || ui.termHistIdx < 0)) {
+            if (!e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey && (hasTuiPicker || ui.termHistIdx < 0)) {
               e.preventDefault();
               shiftOptimisticTuiSelection(bodyEl, 1);
               sendTermPayload(tid, { text: '\x1b[B', raw: true });
@@ -18773,14 +18856,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (focusedTermBody && !document.querySelector('.modal-layer.open')) {
       const tid = e.target.dataset?.mTermBody || $('#termShell')?.dataset?.termTask || ui.selectedId;
       const sel = window.getSelection?.()?.toString() || '';
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'c') {
         if (sel) return;
         e.preventDefault();
         sendTermPayload(tid, { interrupt: true });
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); sendTermPayload(tid, { text: '\x0f', raw: true }); return; }
+      if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'o') { e.preventDefault(); sendTermPayload(tid, { text: '\x0f', raw: true }); return; }
       const specialMap = {
         Escape: '\x1b',
         Enter: '\r',
@@ -18811,16 +18894,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       document.querySelector(`[data-cp-send="${CSS.escape(ui.selectedId)}"]`)?.click();
       return;
     }
-    if (topModal?.id === 'checkpointModal' && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)) {
-      const inTa = e.target && (e.target.tagName === 'TEXTAREA' || (e.target.tagName === 'INPUT' && !['radio', 'checkbox'].includes(e.target.type)));
-      if (e.altKey || !inTa) {
-        const optIdx = Number(e.key) - 1;
-        const optInp = $(`#cpOptList input[data-cp-chk="${optIdx}"]`);
-        if (optInp) {
-          e.preventDefault();
-          optInp.checked = !optInp.checked;
-          optInp.dispatchEvent(new Event('change'));
-          return;
+    if (topModal?.id === 'checkpointModal' && !e.ctrlKey && !e.metaKey) {
+      // On macOS, Option+1~9 produces composed characters in e.key (`¡`, `™`, ...), so fall back to e.code (`Digit1`..`Digit9`).
+      const cpDigit = /^[1-9]$/.test(e.key) ? e.key : (/^Digit([1-9])$/.exec(e.code || '')?.[1] || '');
+      if (cpDigit) {
+        const inTa = e.target && (e.target.tagName === 'TEXTAREA' || (e.target.tagName === 'INPUT' && !['radio', 'checkbox'].includes(e.target.type)));
+        if (e.altKey || !inTa) {
+          const optIdx = Number(cpDigit) - 1;
+          const optInp = $(`#cpOptList input[data-cp-chk="${optIdx}"]`);
+          if (optInp) {
+            e.preventDefault();
+            optInp.checked = !optInp.checked;
+            optInp.dispatchEvent(new Event('change'));
+            return;
+          }
         }
       }
     }
@@ -21818,10 +21905,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     pathActState.rawPath = rawPath;
     pathActState.taskId = tid;
     const shortName = rawPath.split(/[\\/]/).pop() || rawPath;
+    const canDragOut = getHostOS() === 'windows';
     pop.innerHTML = `
-      <span class="path-act-name is-draggable" data-open-local-file="${esc(rawPath)}" data-file-task="${esc(tid)}" title="按住可直接拖拽到钉钉/桌面发送文件：${esc(rawPath)}">⋮⋮ ${esc(shortName)}</span>
+      <span class="path-act-name${canDragOut ? ' is-draggable' : ''}" data-open-local-file="${esc(rawPath)}" data-file-task="${esc(tid)}" title="${canDragOut ? '按住可直接拖拽到钉钉/桌面发送文件：' : ''}${esc(rawPath)}">${canDragOut ? '⋮⋮ ' : ''}${esc(shortName)}</span>
       <button type="button" class="path-act-btn is-primary" data-path-act="open" title="用系统默认应用打开">打开</button>
-      <button type="button" class="path-act-btn" data-path-act="reveal" title="在资源管理器 / Finder 中定位">定位</button>
+      <button type="button" class="path-act-btn" data-path-act="reveal" title="在${osFileMgrName()}中定位">定位</button>
       <button type="button" class="path-act-btn" data-path-act="copy" title="复制完整路径">复制</button>`;
     pop.classList.add('open');
     pop.setAttribute('aria-hidden', 'false');
@@ -21860,6 +21948,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   let nativeDragCand = null;
   let suppressPathClickUntil = 0;
   document.addEventListener('pointerdown', e => {
+    if (getHostOS() !== 'windows') { nativeDragCand = null; return; }
     if (e.button !== 0) { nativeDragCand = null; return; }
     const hit = findNativeDraggableFileEl(e.target);
     if (!hit) { nativeDragCand = null; return; }
@@ -21898,7 +21987,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }, true);
   document.addEventListener('dragstart', e => {
     // Prevent Chromium/WebView2's built-in HTML5 image/link drag from hijacking our native OS CF_HDROP file drag!
-    if (findNativeDraggableFileEl(e.target)) {
+    if (getHostOS() === 'windows' && findNativeDraggableFileEl(e.target)) {
       e.preventDefault();
     }
   }, true);
@@ -21980,7 +22069,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       el.dispatchEvent(new Event('input', { bubbles: true }));
     } else if (act === 'paste' && st.editEl && !st.editEl.readOnly) {
       try {
-        const clip = await navigator.clipboard?.readText();
+        const clip = await readClipboardTextSafe();
         if (clip != null) {
           const el = st.editEl;
           const s = el.selectionStart ?? el.value.length, end = el.selectionEnd ?? el.value.length;
@@ -21990,7 +22079,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           el.dispatchEvent(new Event('input', { bubbles: true }));
         }
       } catch {
-        toast('请使用 Ctrl+V 粘贴', 'warn');
+        toast(`请使用 ${getHostOS() === 'darwin' ? 'Cmd+V' : 'Ctrl+V'} 粘贴`, 'warn');
       }
     } else if (act === 'select_all' && st.editEl) {
       st.editEl.focus();
@@ -22002,7 +22091,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (inp && st.selText) { inp.value = st.selText; inp.dispatchEvent(new Event('input', { bubbles: true })); }
       }, 40);
     } else if (act === 'open_link' && st.linkUrl) {
-      callBackend('openExternal', { url: st.linkUrl }).catch(() => window.open(st.linkUrl, '_blank', 'noopener'));
+      callBackend('openExternalURL', { url: st.linkUrl }).catch(() => window.open(st.linkUrl, '_blank', 'noopener'));
     } else if (act === 'copy_link' && st.linkUrl) {
       await copyPlain(st.linkUrl, '已复制链接地址');
     } else if (act === 'copy_title' && st.taskId) {
@@ -22014,7 +22103,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       openDingTalkReplyModal(st.taskId);
     } else if (act === 'open_dir' && st.taskId) {
       const tk = (ui.snap?.tasks || []).find(k => k.id === st.taskId);
-      if (tk?.workspacePath) callBackend('openDir', { path: tk.workspacePath }).catch(err => toast('打开目录失败：' + (err?.message || err), 'warn'));
+      if (tk?.workspacePath) callBackend('openFolder', { path: tk.workspacePath }).catch(err => toast('打开目录失败：' + (err?.message || err), 'warn'));
     } else if (act === 'toggle_insp') {
       document.querySelector('[data-toggle-inspector]')?.click();
     } else if (act === 'quick_capture') {
@@ -22052,19 +22141,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const res = await callBackend('openLocalFile', { path: rawPath, taskId: tid });
         toast('已打开文件：' + (res?.name || rawPath.split(/[\\/]/).pop()));
       } catch (err) {
-        callBackend('copyText', { text: rawPath }).catch(() => navigator.clipboard?.writeText(rawPath));
+        copyTextSafe(rawPath).catch(() => {});
         toast(`未能打开文件（已复制路径）：${err?.message || err}`, 'warn');
       }
     } else if (act === 'reveal') {
       try {
         const res = await callBackend('revealLocalFile', { path: rawPath, taskId: tid });
-        toast('已在资源管理器中定位：' + (res?.name || rawPath.split(/[\\/]/).pop()));
+        toast(`已在${osFileMgrName()}中定位：` + (res?.name || rawPath.split(/[\\/]/).pop()));
       } catch (err) {
         toast('定位文件失败：' + (err?.message || err), 'warn');
       }
     } else if (act === 'copy') {
-      try { await callBackend('copyText', { text: rawPath }); }
-      catch { await navigator.clipboard?.writeText(rawPath).catch(() => {}); }
+      await copyTextSafe(rawPath).catch(() => {});
       toast('已复制路径：' + (rawPath.split(/[\\/]/).pop() || rawPath));
     }
   });
@@ -22267,7 +22355,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const cp = ev.target.closest('[data-copy-md-tip]');
       if (cp && mdTipState.raw) {
         ev.stopPropagation();
-        navigator.clipboard?.writeText(mdTipState.raw)
+        copyTextSafe(mdTipState.raw)
           .then(() => { cp.textContent = '已复制'; setTimeout(() => { if (cp.isConnected) cp.textContent = '复制全文'; }, 1200); })
           .catch(() => toast('复制失败'));
       }
@@ -23440,7 +23528,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
-    callBackend, setSnapshot, refreshSnapshot, toast,
+    callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, refreshSnapshot, toast,
     activatePanel, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,

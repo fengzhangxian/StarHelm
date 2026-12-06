@@ -75,9 +75,12 @@ func (p *Prober) ApplyCachedUpdates(stations []domain.StationProbe) []domain.Sta
 				s.CanAutoUpdate = true
 			}
 		}
-		// Windows MSIX-bundled Codex Desktop CLI cannot be updated via `npm install -g @openai/codex`.
-		if s.ID == domain.StationCodex && strings.Contains(strings.ToLower(s.EffectivePath), "windowsapps") {
-			s.CanAutoUpdate = false
+		// Bundled Codex Desktop CLI (Windows MSIX WindowsApps or macOS Codex.app) cannot be updated via `npm install -g @openai/codex`.
+		if s.ID == domain.StationCodex {
+			lowPath := strings.ToLower(filepath.ToSlash(s.EffectivePath))
+			if strings.Contains(lowPath, "windowsapps") || strings.Contains(lowPath, ".app/") {
+				s.CanAutoUpdate = false
+			}
 		}
 		out[i] = s
 	}
@@ -469,9 +472,10 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 		}, nil
 
 	case domain.StationCodex:
-		if isUpdate && strings.Contains(strings.ToLower(st.EffectivePath), "windowsapps") {
+		lowPath := strings.ToLower(st.EffectivePath)
+		if isUpdate && (strings.Contains(lowPath, "windowsapps") || strings.Contains(lowPath, ".app/")) {
 			return StationActionResult{
-				Message: "当前使用 Windows 商店版 Codex 桌面端内置 CLI，请通过 Microsoft Store 或 Codex 桌面端更新（已打开官方页面）",
+				Message: "当前使用桌面端内置 Codex CLI，请通过应用商店或 Codex 桌面端更新（已打开官方页面）",
 				OpenURL: "https://openai.com/codex",
 			}, nil
 		}
@@ -505,12 +509,16 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 			defer cancel()
 			var cmd *exec.Cmd
 			if strings.HasSuffix(strings.ToLower(st.EffectivePath), ".js") {
-				nodeExe := filepath.Join(filepath.Dir(st.EffectivePath), "node.exe")
-				if _, stErr := os.Stat(nodeExe); stErr != nil {
+				nodeName := "node"
+				if runtime.GOOS == "windows" {
+					nodeName = "node.exe"
+				}
+				nodeExe := filepath.Join(filepath.Dir(st.EffectivePath), nodeName)
+				if !sysutil.IsExecutableFile(nodeExe) {
 					nodeExe = resolveExecutable([]string{"node.exe", "node"})
 				}
 				if nodeExe == "" {
-					return StationActionResult{}, errors.New("未找到运行 Cursor CLI 所需的 node.exe")
+					return StationActionResult{}, errors.New("未找到运行 Cursor CLI 所需的 Node.js")
 				}
 				cmd = exec.CommandContext(uCtx, nodeExe, st.EffectivePath, "update")
 			} else {

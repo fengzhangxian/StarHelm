@@ -10,7 +10,7 @@ import (
 
 // Build-time metadata injected via -ldflags "-X starhelm/internal/buildinfo.<Var>=..."
 var (
-	Version    = "0.1.27"
+	Version    = "0.1.28"
 	Commit     = "dev"
 	BuildDate  = ""
 	GitHubRepo = "fengzhangxian/StarHelm"
@@ -39,6 +39,9 @@ func ExeDir() string {
 	exe, err := os.Executable()
 	if err != nil {
 		return ""
+	}
+	if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+		exe = resolved
 	}
 	dir := filepath.Dir(filepath.Clean(exe))
 	// On macOS inside StarHelm.app/Contents/MacOS/StarHelm, treat the folder next to StarHelm.app as portable anchor.

@@ -25,13 +25,16 @@ var (
 	kernel32Clip        = syscall.NewLazyDLL("kernel32.dll")
 	procOpenClipboard   = user32Clip.NewProc("OpenClipboard")
 	procCloseClipboard  = user32Clip.NewProc("CloseClipboard")
-	procEmptyClipboard  = user32Clip.NewProc("EmptyClipboard")
-	procSetClipboard    = user32Clip.NewProc("SetClipboardData")
-	procGlobalAlloc     = kernel32Clip.NewProc("GlobalAlloc")
-	procGlobalLock      = kernel32Clip.NewProc("GlobalLock")
-	procGlobalUnlock    = kernel32Clip.NewProc("GlobalUnlock")
-	procGlobalFree      = kernel32Clip.NewProc("GlobalFree")
-	procRtlMoveMemory   = kernel32Clip.NewProc("RtlMoveMemory")
+	procEmptyClipboard             = user32Clip.NewProc("EmptyClipboard")
+	procSetClipboard               = user32Clip.NewProc("SetClipboardData")
+	procGetClipboardData           = user32Clip.NewProc("GetClipboardData")
+	procIsClipboardFormatAvailable = user32Clip.NewProc("IsClipboardFormatAvailable")
+	procGlobalAlloc                = kernel32Clip.NewProc("GlobalAlloc")
+	procGlobalLock                 = kernel32Clip.NewProc("GlobalLock")
+	procGlobalUnlock               = kernel32Clip.NewProc("GlobalUnlock")
+	procGlobalFree                 = kernel32Clip.NewProc("GlobalFree")
+	procGlobalSize                 = kernel32Clip.NewProc("GlobalSize")
+	procRtlMoveMemory              = kernel32Clip.NewProc("RtlMoveMemory")
 )
 
 const (
@@ -82,6 +85,60 @@ func CopyTextToClipboard(text string) error {
 		return errors.New("写入系统剪贴板失败: " + err.Error())
 	}
 	return nil
+}
+
+// ReadClipboardText reads UTF-16 plain text directly from the Windows system clipboard.
+func ReadClipboardText() (string, error) {
+	clipboardMu.Lock()
+	defer clipboardMu.Unlock()
+
+	avail, _, _ := procIsClipboardFormatAvailable.Call(cfUnicodeText)
+	if avail == 0 {
+		return "", nil
+	}
+
+	var r uintptr
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		r, _, err = procOpenClipboard.Call(0)
+		if r != 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if r == 0 {
+		return "", errors.New("无法打开系统剪贴板: " + err.Error())
+	}
+	defer procCloseClipboard.Call()
+
+	hMem, _, _ := procGetClipboardData.Call(cfUnicodeText)
+	if hMem == 0 {
+		return "", nil
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		return "", nil
+	}
+	defer procGlobalUnlock.Call(hMem)
+
+	sizeBytes, _, _ := procGlobalSize.Call(hMem)
+	maxUnits := int(sizeBytes / 2)
+	if maxUnits <= 0 {
+		return "", nil
+	}
+	const clipMaxUnits = 2 * 1024 * 1024
+	if maxUnits > clipMaxUnits {
+		maxUnits = clipMaxUnits
+	}
+	buf := make([]uint16, maxUnits)
+	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), ptr, uintptr(maxUnits*2))
+	for i, v := range buf {
+		if v == 0 {
+			buf = buf[:i]
+			break
+		}
+	}
+	return string(utf16.Decode(buf)), nil
 }
 
 var (

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/sysutil"
 
 	_ "modernc.org/sqlite"
 )
@@ -830,16 +831,29 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		}
 		base.AvailableModels = []string{"sonnet", "opus", "haiku", "fable"}
 		base.CapabilityNote = "默认原生交互终端（ConPTY + xterm.js）与结构化对话流双视图同步，支持 /model、Shift+Tab 与 --resume 续接"
-		// Prefer direct native claude.exe binaries BEFORE generic "claude" / "claude.cmd"
-		// so Windows never resolves the npm claude.cmd batch shim (which spawns cmd.exe on startup & triage).
-		claudeCandidates := []string{"claude.exe"}
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			claudeCandidates = append(claudeCandidates, filepath.Join(home, ".local", "bin", "claude.exe"))
+		// Prefer direct native binaries BEFORE generic npm .cmd shims on Windows, and check standard macOS/Linux paths.
+		var claudeCandidates []string
+		home, _ := os.UserHomeDir()
+		if runtime.GOOS == "windows" {
+			claudeCandidates = append(claudeCandidates, "claude.exe")
+			if home != "" {
+				claudeCandidates = append(claudeCandidates, filepath.Join(home, ".local", "bin", "claude.exe"))
+			}
+			if appData := os.Getenv("APPDATA"); appData != "" {
+				claudeCandidates = append(claudeCandidates, filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
+			}
+			claudeCandidates = append(claudeCandidates, "claude", "claude.cmd")
+		} else {
+			claudeCandidates = append(claudeCandidates, "claude")
+			if home != "" {
+				claudeCandidates = append(claudeCandidates,
+					filepath.Join(home, ".local", "bin", "claude"),
+					filepath.Join(home, ".npm-global", "bin", "claude"),
+					filepath.Join(home, ".volta", "bin", "claude"),
+				)
+			}
+			claudeCandidates = append(claudeCandidates, "/opt/homebrew/bin/claude", "/usr/local/bin/claude")
 		}
-		if appData := os.Getenv("APPDATA"); appData != "" {
-			claudeCandidates = append(claudeCandidates, filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
-		}
-		claudeCandidates = append(claudeCandidates, "claude", "claude.cmd")
 		return p.probeCLI(ctx, base, ov, claudeCandidates, []string{"--version"}, "npm i -g @anthropic-ai/claude-code")
 
 	case domain.StationOrca:
@@ -851,11 +865,29 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsHardDeny = false
 		base.AvailableModels = []string{"sonnet", "opus", "haiku", "gemini-4-neon-high", "claude-opus-5-5-high"}
 		base.CapabilityNote = "原生 worktree 与托管终端隔离；派发后直接在 Orca 桌面端工作区可见并可随时接管"
-		candidates := []string{"orca.exe", "orca"}
-		if local := os.Getenv("LOCALAPPDATA"); local != "" {
-			candidates = append(candidates, filepath.Join(local, "Programs", "orca", "resources", "bin", "orca.exe"))
+		var candidates []string
+		orcaHint := "安装或启动 Orca Desktop 并确保 orca 在 PATH 中"
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates, "orca.exe", "orca")
+			if local := os.Getenv("LOCALAPPDATA"); local != "" {
+				candidates = append(candidates, filepath.Join(local, "Programs", "orca", "resources", "bin", "orca.exe"))
+			}
+			orcaHint = "安装或启动 Orca Desktop 并确保 orca.exe 在 PATH 中"
+		} else {
+			candidates = append(candidates, "orca")
+			if home, _ := os.UserHomeDir(); home != "" {
+				candidates = append(candidates,
+					filepath.Join(home, ".local", "bin", "orca"),
+					filepath.Join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca"),
+				)
+			}
+			candidates = append(candidates,
+				"/Applications/Orca.app/Contents/Resources/bin/orca",
+				"/opt/homebrew/bin/orca",
+				"/usr/local/bin/orca",
+			)
 		}
-		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装或启动 Orca Desktop 并确保 orca.exe 在 PATH 中")
+		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, orcaHint)
 		if res.EffectivePath != "" {
 			// Check whether Orca runtime is reachable and fetch installed Orca sub-agents concurrently.
 			var (
@@ -965,11 +997,26 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 			base.LaunchMode = "stream"
 		}
 		base.CapabilityNote = "默认原生交互终端与对话流双视图同步，支持 --conversation 续接、模型/推理强度切换与自主执行"
-		candidates := []string{"agy.exe", "agy"}
-		if local := os.Getenv("LOCALAPPDATA"); local != "" {
-			candidates = append(candidates, filepath.Join(local, "agy", "bin", "agy.exe"))
+		var candidates []string
+		agyHint := "安装 Antigravity CLI 并确认 agy 可执行"
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates, "agy.exe", "agy")
+			if local := os.Getenv("LOCALAPPDATA"); local != "" {
+				candidates = append(candidates, filepath.Join(local, "agy", "bin", "agy.exe"))
+			}
+			agyHint = "安装 Antigravity CLI 并确认 agy.exe 可执行"
+		} else {
+			candidates = append(candidates, "agy")
+			if home, _ := os.UserHomeDir(); home != "" {
+				candidates = append(candidates,
+					filepath.Join(home, ".local", "bin", "agy"),
+					filepath.Join(home, ".agy", "bin", "agy"),
+					filepath.Join(home, "bin", "agy"),
+				)
+			}
+			candidates = append(candidates, "/opt/homebrew/bin/agy", "/usr/local/bin/agy")
 		}
-		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装 Antigravity CLI 并确认 agy.exe 可执行")
+		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, agyHint)
 		if res.Ready {
 			p.agyModelsMu.Lock()
 			cached := append([]string(nil), p.agyModels...)
@@ -1037,9 +1084,22 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 			}
 		}
 		base.LaunchMode = launchMode
-		candidates := []string{"codex.exe", "codex", "codex.cmd"}
-		if appData := os.Getenv("APPDATA"); appData != "" {
-			candidates = append(candidates, filepath.Join(appData, "npm", "codex.cmd"))
+		var candidates []string
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates, "codex.exe", "codex", "codex.cmd")
+			if appData := os.Getenv("APPDATA"); appData != "" {
+				candidates = append(candidates, filepath.Join(appData, "npm", "codex.cmd"))
+			}
+		} else {
+			candidates = append(candidates, "codex")
+			if home, _ := os.UserHomeDir(); home != "" {
+				candidates = append(candidates,
+					filepath.Join(home, ".local", "bin", "codex"),
+					filepath.Join(home, ".npm-global", "bin", "codex"),
+					filepath.Join(home, ".volta", "bin", "codex"),
+				)
+			}
+			candidates = append(candidates, "/opt/homebrew/bin/codex", "/usr/local/bin/codex")
 		}
 		if bundledCLI != "" {
 			if preferDesktopBin {
@@ -1099,17 +1159,27 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 			}
 		}
 		base.LaunchMode = launchMode
-		candidates := []string{"dsh.exe", "dsh", "dsh.cmd"}
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			candidates = append(candidates,
-				filepath.Join(home, ".local", "bin", "dsh.exe"),
-				filepath.Join(home, ".local", "bin", "dsh"),
-				filepath.Join(home, ".cargo", "bin", "dsh.exe"),
-				filepath.Join(home, ".cargo", "bin", "dsh"),
-			)
-		}
-		if appData := os.Getenv("APPDATA"); appData != "" {
-			candidates = append(candidates, filepath.Join(appData, "npm", "dsh.cmd"))
+		var candidates []string
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates, "dsh.exe", "dsh", "dsh.cmd")
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				candidates = append(candidates,
+					filepath.Join(home, ".local", "bin", "dsh.exe"),
+					filepath.Join(home, ".cargo", "bin", "dsh.exe"),
+				)
+			}
+			if appData := os.Getenv("APPDATA"); appData != "" {
+				candidates = append(candidates, filepath.Join(appData, "npm", "dsh.cmd"))
+			}
+		} else {
+			candidates = append(candidates, "dsh")
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				candidates = append(candidates,
+					filepath.Join(home, ".local", "bin", "dsh"),
+					filepath.Join(home, ".cargo", "bin", "dsh"),
+				)
+			}
+			candidates = append(candidates, "/opt/homebrew/bin/dsh", "/usr/local/bin/dsh")
 		}
 		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, "安装 deepseek-harness (dsh) 并确保在 PATH 中")
 		if res.Ready {
@@ -1174,7 +1244,10 @@ func discoverCodexModels() []string {
 }
 
 func (p *Prober) probeCursorCLI(ctx context.Context, base domain.StationProbe, ov *domain.StationOverride, detected string) domain.StationProbe {
-	const fixHint = "安装官方 Cursor CLI（Windows: irm 'https://cursor.com/install?win32=true' | iex）并执行 cursor-agent login"
+	fixHint := "安装官方 Cursor CLI（curl https://cursor.com/install -fsS | bash）并执行 cursor-agent login"
+	if runtime.GOOS == "windows" {
+		fixHint = "安装官方 Cursor CLI（Windows: irm 'https://cursor.com/install?win32=true' | iex）并执行 cursor-agent login"
+	}
 	base.DetectedPath = detected
 	effective := detected
 	if ov != nil && strings.TrimSpace(ov.CustomPath) != "" {
@@ -1193,13 +1266,17 @@ func (p *Prober) probeCursorCLI(ctx context.Context, base domain.StationProbe, o
 	var out string
 	var err error
 	if strings.HasSuffix(strings.ToLower(effective), ".js") {
-		nodeExe := filepath.Join(filepath.Dir(effective), "node.exe")
-		if _, stErr := os.Stat(nodeExe); stErr != nil {
+		nodeName := "node"
+		if runtime.GOOS == "windows" {
+			nodeName = "node.exe"
+		}
+		nodeExe := filepath.Join(filepath.Dir(effective), nodeName)
+		if !sysutil.IsExecutableFile(nodeExe) {
 			nodeExe = resolveExecutable([]string{"node.exe", "node"})
 		}
 		if nodeExe == "" {
 			base.Ready = false
-			base.Reason = "未找到配套 node.exe 运行 Cursor CLI"
+			base.Reason = "未找到配套 Node.js 运行 Cursor CLI"
 			base.FixHint = fixHint
 			return base
 		}
@@ -1307,20 +1384,51 @@ func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *
 	local := os.Getenv("LOCALAPPDATA")
 
 	// Prefer the official `t3` CLI launcher so dispatched tasks create real visible threads inside T3 Code Desktop!
-	cliCandidates := []string{"t3.cmd", "t3.exe", "t3"}
-	if home != "" {
-		cliCandidates = append(cliCandidates,
-			filepath.Join(home, ".t3", "bin", "t3.cmd"),
-			filepath.Join(home, ".t3", "bin", "t3.exe"),
-		)
+	var cliCandidates []string
+	if runtime.GOOS == "windows" {
+		cliCandidates = append(cliCandidates, "t3.cmd", "t3.exe", "t3")
+		if home != "" {
+			cliCandidates = append(cliCandidates,
+				filepath.Join(home, ".t3", "bin", "t3.cmd"),
+				filepath.Join(home, ".t3", "bin", "t3.exe"),
+			)
+		}
+	} else {
+		cliCandidates = append(cliCandidates, "t3")
+		if home != "" {
+			cliCandidates = append(cliCandidates,
+				filepath.Join(home, ".t3", "bin", "t3"),
+				filepath.Join(home, ".local", "bin", "t3"),
+			)
+		}
+		cliCandidates = append(cliCandidates, "/opt/homebrew/bin/t3", "/usr/local/bin/t3")
 	}
 	cliPath := resolveExecutable(cliCandidates)
 
 	exePath := ""
-	if local != "" {
-		cand := filepath.Join(local, "Programs", "t3code", "T3 Code (Nightly).exe")
-		if _, err := os.Stat(cand); err == nil {
-			exePath = cand
+	if runtime.GOOS == "windows" {
+		if local != "" {
+			cand := filepath.Join(local, "Programs", "t3code", "T3 Code (Nightly).exe")
+			if _, err := os.Stat(cand); err == nil {
+				exePath = cand
+			}
+		}
+	} else if runtime.GOOS == "darwin" {
+		macApps := []string{
+			"/Applications/T3 Code.app/Contents/MacOS/T3 Code",
+			"/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)",
+		}
+		if home != "" {
+			macApps = append(macApps,
+				filepath.Join(home, "Applications", "T3 Code.app", "Contents", "MacOS", "T3 Code"),
+				filepath.Join(home, "Applications", "T3 Code (Nightly).app", "Contents", "MacOS", "T3 Code (Nightly)"),
+			)
+		}
+		for _, cand := range macApps {
+			if sysutil.IsExecutableFile(cand) {
+				exePath = cand
+				break
+			}
 		}
 	}
 	dbPath := ""
@@ -1345,8 +1453,13 @@ func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *
 	base.EffectivePath = effective
 	if effective == "" {
 		base.Ready = false
-		base.Reason = "未检测到 T3 Code CLI（t3.cmd）或本地安装目录"
-		base.FixHint = "请安装并打开一次 T3 Code 桌面端以生成 ~/.t3/bin/t3.cmd，或在设置中指定路径"
+		if runtime.GOOS == "windows" {
+			base.Reason = "未检测到 T3 Code CLI（t3.cmd）或本地安装目录"
+			base.FixHint = "请安装并打开一次 T3 Code 桌面端以生成 ~/.t3/bin/t3.cmd，或在设置中指定路径"
+		} else {
+			base.Reason = "未检测到 T3 Code CLI（t3）或本地安装目录"
+			base.FixHint = "请安装并打开一次 T3 Code 桌面端以生成 ~/.t3/bin/t3，或在设置中指定路径"
+		}
 		return base
 	}
 
@@ -1372,11 +1485,15 @@ func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *
 	if noManualOverride {
 		serverBin := ""
 		if exePath != "" {
-			asarPath := filepath.Join(filepath.Dir(exePath), "resources", "server.asar")
-			// On Windows/macOS Electron packages server.asar as a single archive file (not an OS directory),
-			// so stat server.asar itself before passing the virtual inner path to ELECTRON_RUN_AS_NODE=1.
-			if info, sErr := os.Stat(asarPath); sErr == nil && !info.IsDir() {
-				serverBin = filepath.Join(asarPath, "apps", "server", "dist", "bin.mjs")
+			asarCands := []string{
+				filepath.Join(filepath.Dir(exePath), "resources", "server.asar"),
+				filepath.Join(filepath.Dir(filepath.Dir(exePath)), "Resources", "server.asar"),
+			}
+			for _, asarPath := range asarCands {
+				if info, sErr := os.Stat(asarPath); sErr == nil && !info.IsDir() {
+					serverBin = filepath.Join(asarPath, "apps", "server", "dist", "bin.mjs")
+					break
+				}
 			}
 		}
 		if (exePath != "" && serverBin != "") || cliPath != "" {
@@ -1579,45 +1696,14 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 	var jobs []domain.DingTalkJobHealth
 	dt := domain.SourceStatus{ID: "dingtalk_t3", Name: "钉钉消息直收"}
 	if cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws" {
-		dwsName := "dws"
-		if runtime.GOOS == "windows" {
-			dwsName = "dws.exe"
-		}
-		dwsBin := ""
 		customPath := strings.TrimSpace(cfg.DWSPath)
+		dwsBin := ""
 		if customPath != "" {
-			if st, sErr := os.Stat(customPath); sErr == nil && !st.IsDir() {
+			if sysutil.IsExecutableFile(customPath) {
 				dwsBin = customPath
 			}
 		} else {
-			var cands []string
-			if exe, e := os.Executable(); e == nil && exe != "" {
-				dir := filepath.Dir(exe)
-				cands = append(cands, filepath.Join(dir, "tools", dwsName), filepath.Join(dir, dwsName))
-			}
-			if runtime.GOOS == "windows" {
-				if local := os.Getenv("LOCALAPPDATA"); local != "" {
-					cands = append(cands, filepath.Join(local, "StarHelm", "bin", "dws.exe"))
-				}
-			}
-			if p, err := exec.LookPath("dws"); err == nil && p != "" {
-				cands = append(cands, p)
-			}
-			if home, _ := os.UserHomeDir(); home != "" {
-				if runtime.GOOS == "darwin" {
-					cands = append(cands, filepath.Join(home, "Library", "Application Support", "StarHelm", "bin", "dws"))
-				}
-				cands = append(cands, filepath.Join(home, ".local", "bin", dwsName), filepath.Join(home, "bin", dwsName))
-				if runtime.GOOS == "windows" {
-					cands = append(cands, filepath.Join(home, ".local", "bin", "dws.EXE"))
-				}
-			}
-			for _, c := range cands {
-				if st, sErr := os.Stat(c); sErr == nil && !st.IsDir() {
-					dwsBin = c
-					break
-				}
-			}
+			dwsBin = sysutil.FindDWSBinary("")
 		}
 		if dwsBin == "" {
 			dt.Ready = false
@@ -1794,13 +1880,17 @@ func DiscoverRepos(roots []string) []domain.RepoEntry {
 
 func resolveExecutable(candidates []string) string {
 	for _, c := range candidates {
+		low := strings.ToLower(c)
+		if runtime.GOOS != "windows" && (strings.HasSuffix(low, ".exe") || strings.HasSuffix(low, ".cmd") || strings.HasSuffix(low, ".bat")) {
+			continue
+		}
 		if filepath.IsAbs(c) {
-			if _, err := os.Stat(c); err == nil {
+			if sysutil.IsExecutableFile(c) {
 				return c
 			}
 			continue
 		}
-		if p, err := exec.LookPath(c); err == nil {
+		if p, err := exec.LookPath(c); err == nil && p != "" {
 			return p
 		}
 	}

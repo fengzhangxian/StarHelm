@@ -16,6 +16,8 @@
     const mt = localStorage.getItem('starhelm_boot_motion');
     const ac = localStorage.getItem('starhelm_boot_accent');
     const bg = localStorage.getItem('starhelm_boot_bg');
+    const plat = String(navigator.platform || navigator.userAgent || '').toLowerCase();
+    r.dataset.os = plat.includes('mac') ? 'darwin' : plat.includes('win') ? 'windows' : 'linux';
     if (th) r.dataset.theme = th;
     if (md === 'light' || md === 'dark') r.dataset.mode = md;
     if (mt) r.dataset.motion = mt;

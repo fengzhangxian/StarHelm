@@ -3,8 +3,13 @@
 package desktop
 
 import (
+	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/egoist/mygo"
 )
 
 const (
@@ -14,8 +19,12 @@ const (
 	hkModWin     uint32 = 0x0008
 )
 
-// GlobalHotkey is a no-op stub on non-Windows platforms.
-type GlobalHotkey struct{}
+// GlobalHotkey manages a native OS global shortcut via mygo.GlobalShortcut on macOS/Linux.
+type GlobalHotkey struct {
+	mu   sync.Mutex
+	acc  string
+	done bool
+}
 
 // ParseHotkeySpec parses shortcut strings such as "Alt+Shift+N", "Ctrl+Shift+Space", or "Win+F9"
 // into modifier bitflags and virtual-key code.
@@ -31,13 +40,13 @@ func ParseHotkeySpec(spec string) (mods uint32, vk uint32, ok bool) {
 			return 0, 0, false
 		}
 		switch tok {
-		case "ALT":
+		case "ALT", "OPTION", "OPT":
 			mods |= hkModAlt
 		case "CTRL", "CONTROL":
 			mods |= hkModControl
 		case "SHIFT":
 			mods |= hkModShift
-		case "WIN", "WINDOWS", "SUPER", "META", "CMD":
+		case "WIN", "WINDOWS", "SUPER", "META", "CMD", "COMMAND":
 			mods |= hkModWin
 		default:
 			if vk != 0 {
@@ -79,10 +88,62 @@ func hkParseKeyToken(tok string) (uint32, bool) {
 	return 0, false
 }
 
-// StartGlobalHotkey returns a no-op handle on non-Windows platforms.
-func StartGlobalHotkey(spec string, onTrigger func()) (*GlobalHotkey, error) {
-	return &GlobalHotkey{}, nil
+func formatMyGoAccelerator(mods, vk uint32) string {
+	var parts []string
+	if mods&hkModControl != 0 {
+		parts = append(parts, "Ctrl")
+	}
+	if mods&hkModAlt != 0 {
+		parts = append(parts, "Alt")
+	}
+	if mods&hkModShift != 0 {
+		parts = append(parts, "Shift")
+	}
+	if mods&hkModWin != 0 {
+		if runtime.GOOS == "darwin" {
+			parts = append(parts, "Cmd")
+		} else {
+			parts = append(parts, "Super")
+		}
+	}
+	switch {
+	case vk == 0x20:
+		parts = append(parts, "Space")
+	case vk >= 0x70 && vk <= 0x7B:
+		parts = append(parts, fmt.Sprintf("F%d", vk-0x70+1))
+	default:
+		parts = append(parts, string(rune(vk)))
+	}
+	return strings.Join(parts, "+")
 }
 
-// Stop is a no-op on non-Windows platforms.
-func (h *GlobalHotkey) Stop() {}
+// StartGlobalHotkey registers a macOS/Linux system-wide shortcut via mygo.GlobalShortcut.
+func StartGlobalHotkey(spec string, onTrigger func()) (*GlobalHotkey, error) {
+	mods, vk, ok := ParseHotkeySpec(spec)
+	if !ok {
+		return nil, fmt.Errorf("无效的快捷键格式: %q", spec)
+	}
+	acc := formatMyGoAccelerator(mods, vk)
+	if err := mygo.GlobalShortcut.Register(acc, func() {
+		if onTrigger != nil {
+			go onTrigger()
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return &GlobalHotkey{acc: acc}, nil
+}
+
+// Stop unregisters the macOS/Linux global shortcut.
+func (h *GlobalHotkey) Stop() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.done || h.acc == "" {
+		return
+	}
+	h.done = true
+	mygo.GlobalShortcut.Unregister(h.acc)
+}

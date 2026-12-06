@@ -14,12 +14,13 @@ import (
 func startSoundWorker() {
 	soundWorkerOn.Do(func() {
 		go func() {
-			cacheDir := filepath.Join(os.TempDir(), "starhelm-sounds")
+			cacheDir := filepath.Join(os.TempDir(), fmt.Sprintf("starhelm-sounds-%d", os.Getuid()))
 			_ = os.MkdirAll(cacheDir, 0o700)
 			for req := range soundQueue {
 				if runtime.GOOS == "darwin" {
 					if req.preset == "system" {
-						_ = exec.Command("afplay", "/System/Library/Sounds/Glass.aiff").Run()
+						vol := fmt.Sprintf("%.2f", float64(req.volume)/100.0)
+						_ = exec.Command("afplay", "-v", vol, "/System/Library/Sounds/Glass.aiff").Run()
 						continue
 					}
 					wav := getCachedPresetWAV(req.preset, req.volume)
@@ -31,6 +32,21 @@ func startSoundWorker() {
 						_ = os.WriteFile(fp, wav, 0o600)
 					}
 					_ = exec.Command("afplay", fp).Run()
+					continue
+				}
+				// Best-effort Linux audio playback via PulseAudio/PipeWire (`paplay`) or ALSA (`aplay`).
+				wav := getCachedPresetWAV(req.preset, req.volume)
+				if len(wav) == 0 {
+					continue
+				}
+				fp := filepath.Join(cacheDir, fmt.Sprintf("%s_%d.wav", req.preset, req.volume))
+				if _, err := os.Stat(fp); err != nil {
+					_ = os.WriteFile(fp, wav, 0o600)
+				}
+				if p, err := exec.LookPath("paplay"); err == nil {
+					_ = exec.Command(p, fp).Run()
+				} else if p, err := exec.LookPath("aplay"); err == nil {
+					_ = exec.Command(p, "-q", fp).Run()
 				}
 			}
 		}()

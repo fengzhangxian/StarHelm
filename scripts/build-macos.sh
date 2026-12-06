@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$PROJECT_ROOT/dist}"
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 COMMIT="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)"
 BUILD_DATE="$(date -u +%Y-%m-%d)"
@@ -37,7 +38,7 @@ if [[ "$(uname -s)" == "Darwin" && -f "$PNG_SRC" ]] && command -v sips >/dev/nul
   for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$PNG_SRC" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
     dbl=$((sz * 2))
-    if [[ "$dbl" -le 512 ]]; then
+    if [[ "$dbl" -le 1024 ]]; then
       sips -z "$dbl" "$dbl" "$PNG_SRC" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
     fi
   done
@@ -70,6 +71,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>${VER_CLEAN}</string>
   <key>CFBundleVersion</key>
   <string>${VER_CLEAN}</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -92,9 +95,9 @@ printf "portable=true\n" > "$PORTABLE_STAGE/StarHelm.portable"
 cat > "$PORTABLE_STAGE/README_PORTABLE.txt" <<EOF
 星舵 StarHelm v${VER_CLEAN} 免安装便携版 (macOS ${ARCH})
 ======================================================
-1. 直接双击 StarHelm.app 即可运行；若首次打开被 macOS 拦截，请右键选择「打开」或在终端执行：
+1. 首次启动前请先在终端对解压目录执行以下命令解除隔离标记（避免 macOS Gatekeeper 拦截或触发 App Translocation 导致便携数据目录失效）：
    xattr -cr StarHelm.app
-2. 同目录包含 StarHelm.portable 标记文件，数据将保存在同级 data/ 目录中。
+2. 解除隔离后双击 StarHelm.app 即可运行；同目录包含 StarHelm.portable 标记文件，数据将保存在同级 data/ 目录中。
 3. 开源仓库：https://github.com/fengzhangxian/StarHelm
 EOF
 
@@ -111,6 +114,13 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v hdiutil >/dev/null 2>&1; then
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_DIR" "$DMG_STAGE/StarHelm.app"
   ln -s /Applications "$DMG_STAGE/Applications"
+  cat > "$DMG_STAGE/首次打开说明.txt" <<EOF
+星舵 StarHelm v${VER_CLEAN} (macOS ${ARCH}) 安装说明
+==================================================
+1. 请先将 StarHelm.app 拖入右侧 Applications（应用程序）文件夹，不要直接在 DMG 镜像内运行。
+2. 如首次打开提示「已损坏」或「无法验证开发者」，请在终端执行一次：
+   xattr -cr /Applications/StarHelm.app
+EOF
   DMG_PATH="$OUT_DIR/StarHelm-v${VER_CLEAN}-darwin-${ARCH}.dmg"
   rm -f "$DMG_PATH"
   hdiutil create -volname "StarHelm ${VER_CLEAN}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"

@@ -205,9 +205,9 @@ func (w *WorkspaceManager) PrepareWorkspace(ctx context.Context, taskID, repoPat
 		// Verify existing worktree actually belongs to absRepo (avoid reusing RepoA's worktree when switched to RepoB).
 		sameRepo := false
 		c1 := exec.CommandContext(gitCtx, "git", "-C", wtDir, "rev-parse", "--git-common-dir")
-		sysutil.HideCmdWindow(c1)
+		configureGitCmd(c1)
 		c2 := exec.CommandContext(gitCtx, "git", "-C", absRepo, "rev-parse", "--git-common-dir")
-		sysutil.HideCmdWindow(c2)
+		configureGitCmd(c2)
 		if o1, e1 := c1.Output(); e1 == nil {
 			if o2, e2 := c2.Output(); e2 == nil {
 				p1 := strings.TrimSpace(string(o1))
@@ -218,12 +218,18 @@ func (w *WorkspaceManager) PrepareWorkspace(ctx context.Context, taskID, repoPat
 				if !filepath.IsAbs(p2) {
 					p2 = filepath.Join(absRepo, p2)
 				}
+				if r1, err := filepath.EvalSymlinks(p1); err == nil && r1 != "" {
+					p1 = r1
+				}
+				if r2, err := filepath.EvalSymlinks(p2); err == nil && r2 != "" {
+					p2 = r2
+				}
 				sameRepo = strings.EqualFold(filepath.Clean(p1), filepath.Clean(p2))
 			}
 		}
 		if sameRepo {
 			bCmd := exec.CommandContext(gitCtx, "git", "-C", wtDir, "rev-parse", "--abbrev-ref", "HEAD")
-			sysutil.HideCmdWindow(bCmd)
+			configureGitCmd(bCmd)
 			if bOut, bErr := bCmd.Output(); bErr == nil && strings.TrimSpace(string(bOut)) != "" {
 				branch = strings.TrimSpace(string(bOut))
 			}
@@ -234,15 +240,15 @@ func (w *WorkspaceManager) PrepareWorkspace(ctx context.Context, taskID, repoPat
 	}
 
 	pruneCmd := exec.CommandContext(gitCtx, "git", "-C", absRepo, "worktree", "prune")
-	sysutil.HideCmdWindow(pruneCmd)
+	configureGitCmd(pruneCmd)
 	_ = pruneCmd.Run()
 
 	cmd := exec.CommandContext(gitCtx, "git", "-C", absRepo, "worktree", "add", "-b", branch, wtDir)
-	sysutil.HideCmdWindow(cmd)
+	configureGitCmd(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		// Fallback to detached worktree if branch collision
 		cmd2 := exec.CommandContext(gitCtx, "git", "-C", absRepo, "worktree", "add", "--detach", wtDir)
-		sysutil.HideCmdWindow(cmd2)
+		configureGitCmd(cmd2)
 		if out2, err2 := cmd2.CombinedOutput(); err2 != nil {
 			return "", "", fmt.Errorf("创建独立 git worktree 失败: %s / %s", strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
 		}
@@ -680,28 +686,28 @@ func (w *WorkspaceManager) CollectGitChanges(ctx context.Context, workDir string
 
 	// Prefer combined staged + unstaged diff against HEAD; fall back to cached + unstaged on unborn repos.
 	headCheck := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--verify", "HEAD")
-	sysutil.HideCmdWindow(headCheck)
+	configureGitCmd(headCheck)
 	if headCheck.Run() == nil {
 		cmd := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "diff", "--no-renames", "--numstat", "HEAD")
-		sysutil.HideCmdWindow(cmd)
+		configureGitCmd(cmd)
 		if raw, err := cmd.Output(); err == nil {
 			parseNumstat(string(raw))
 		}
 	} else {
 		cmdCached := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--numstat")
-		sysutil.HideCmdWindow(cmdCached)
+		configureGitCmd(cmdCached)
 		if raw, err := cmdCached.Output(); err == nil {
 			parseNumstat(string(raw))
 		}
 		cmdWT := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "diff", "--no-renames", "--numstat")
-		sysutil.HideCmdWindow(cmdWT)
+		configureGitCmd(cmdWT)
 		if raw, err := cmdWT.Output(); err == nil {
 			parseNumstat(string(raw))
 		}
 	}
 
 	cmd2 := exec.CommandContext(ctx, "git", "-C", workDir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall")
-	sysutil.HideCmdWindow(cmd2)
+	configureGitCmd(cmd2)
 	if raw, err := cmd2.Output(); err == nil {
 		for _, e := range gitOpsParseStatusPorcelain(string(raw)) {
 			if e.RelPath == "" || seen[strings.ToLower(e.RelPath)] {
@@ -769,7 +775,7 @@ func (w *WorkspaceManager) CleanupExpiredWorkspaces(ctx context.Context, retenti
 					rel, relErr := filepath.Rel(filepath.Clean(dir), filepath.Clean(t.WorkspacePath))
 					if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 						wtRm := exec.CommandContext(ctx, "git", "-C", t.RepoPath, "worktree", "remove", "--force", t.WorkspacePath)
-						sysutil.HideCmdWindowNoConsole(wtRm)
+						configureGitCmd(wtRm)
 						_ = wtRm.Run()
 					}
 				}
@@ -783,6 +789,17 @@ func (w *WorkspaceManager) CleanupExpiredWorkspaces(ctx context.Context, retenti
 	}
 	w.pruneThumbCache(cutoff)
 	return removed, nil
+}
+
+// configureGitCmd hardens every background git invocation across Windows/macOS/Linux:
+// full process-group kill on timeout/cancel and non-interactive terminal prompt suppression.
+func configureGitCmd(cmd *exec.Cmd) {
+	sysutil.ConfigureCmdLifecycle(cmd)
+	base := cmd.Env
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+	cmd.Env = append(base, "GIT_TERMINAL_PROMPT=0")
 }
 
 func (w *WorkspaceManager) pruneThumbCache(cutoff time.Time) {

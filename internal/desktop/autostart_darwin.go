@@ -36,7 +36,14 @@ func SetAutostart(enable, silent bool, extraArgs []string) error {
 	if err != nil {
 		return fmt.Errorf("resolve StarHelm executable: %w", err)
 	}
-	args := []string{filepath.Clean(exe)}
+	if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+		exe = resolved
+	}
+	exe = filepath.Clean(exe)
+	if strings.HasPrefix(exe, "/Volumes/") || strings.Contains(exe, "/AppTranslocation/") {
+		return fmt.Errorf("当前正从临时镜像或隔离路径运行，请先将 StarHelm.app 拖入「应用程序」文件夹后再开启开机自启")
+	}
+	args := []string{exe}
 	if silent {
 		args = append(args, "--autostart")
 	}

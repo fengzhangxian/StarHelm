@@ -892,7 +892,7 @@ body.has-open-modal .activity-pop {
   cursor: pointer;
   background: var(--surf-sub);
   border-bottom: 1px solid var(--line);
-  user-select: none;
+  -webkit-user-select: none; user-select: none;
   transition: background 0.14s ease;
 }
 
@@ -1001,7 +1001,7 @@ body.has-open-modal .activity-pop {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  user-select: text;
+  -webkit-user-select: text; user-select: text;
 }
 #reviewWorkbenchModal .sm-wb-files-wrap {
   max-height: 280px;
@@ -1026,7 +1026,7 @@ body.has-open-modal .activity-pop {
   background: var(--surf-sub);
   font-family: var(--font-mono);
   font-size: calc(11.6px * var(--font-scale, 1));
-  user-select: text;
+  -webkit-user-select: text; user-select: text;
 }
 
 [data-mode="light"] .sm-diff-wrap {
@@ -1053,7 +1053,7 @@ body.has-open-modal .activity-pop {
   width: 50px;
   text-align: right;
   color: var(--text-3);
-  user-select: none;
+  -webkit-user-select: none; user-select: none;
   cursor: pointer;
   border-right: 1px solid var(--line);
   font-variant-numeric: tabular-nums;
@@ -1196,7 +1196,7 @@ body.has-open-modal .activity-pop {
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  user-select: none;
+  -webkit-user-select: none; user-select: none;
 }
 .sm-act-chk {
   margin: 0;
@@ -2108,7 +2108,7 @@ body.has-open-modal .activity-pop {
   cursor: pointer;
   font-weight: 600;
   opacity: 0.9;
-  user-select: none;
+  -webkit-user-select: none; user-select: none;
 }
 .sm-rel-overlap-more[open] summary { margin-bottom: 4px; }
 
@@ -2209,7 +2209,7 @@ body.has-open-modal .activity-pop {
   max-height: none;
   overflow-x: auto;
   overflow-y: visible;
-  user-select: text;
+  -webkit-user-select: text; user-select: text;
 }
 .sm-rel-ana-md {
   padding: 13px 15px;
@@ -2221,7 +2221,7 @@ body.has-open-modal .activity-pop {
   max-height: none;
   overflow-x: auto;
   overflow-y: visible;
-  user-select: text;
+  -webkit-user-select: text; user-select: text;
 }
 .sm-rel-ctx-md .md-body > :first-child,
 .sm-rel-ana-md .md-body > :first-child { margin-top: 0; }
@@ -2824,7 +2824,7 @@ body.has-open-modal .activity-pop {
   font-weight: 600;
   color: var(--text-1);
   list-style: none;
-  user-select: none;
+  -webkit-user-select: none; user-select: none;
   display: flex;
   align-items: center;
   justify-content: space-between;

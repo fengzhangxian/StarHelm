@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -159,7 +160,11 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 
 	case domain.StationCursor:
 		if strings.HasSuffix(strings.ToLower(exe), ".js") {
-			nodeExe := filepath.Join(filepath.Dir(exe), "node.exe")
+			nodeBin := "node"
+			if runtime.GOOS == "windows" {
+				nodeBin = "node.exe"
+			}
+			nodeExe := filepath.Join(filepath.Dir(exe), nodeBin)
 			if _, err := os.Stat(nodeExe); err != nil {
 				if found, err2 := exec.LookPath("node"); err2 == nil {
 					nodeExe = found

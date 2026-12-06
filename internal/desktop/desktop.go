@@ -750,7 +750,21 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	mygo.BindAs("StarHelm", bridge{ctrl: c, call: call})
 
 	var startupErr error
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
+		if !hasVisibleWindows {
+			c.ShowAndFocus()
+		}
+	})
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		// Intercept macOS Cmd+Q / Dock Quit when active agents are running so users get the quit confirmation modal.
+		if !c.quitting.Load() && (e == nil || !e.SessionEnding) && opts.OnBeforeExit != nil && !opts.OnBeforeExit() {
+			if e != nil {
+				e.PreventDefault()
+			}
+			c.ShowAndFocus()
+			c.PushEvent("app:quit-prompt", nil)
+			return
+		}
 		c.quitting.Store(true)
 		c.pageTrusted.Store(false)
 		select {
@@ -783,7 +797,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 		// Transparent: true + omitted BackgroundColor puts the window in WS_EX_NOREDIRECTIONBITMAP
 		// with RGBA(0,0,0,0) WebView2 default background so Windows 11 DWM Acrylic/Mica blur shines through at 0%-100%!
-		win, err := createWindowSafe(mygo.WindowOptions{
+		winOpts := mygo.WindowOptions{
 			Title:             "星舵 StarHelm",
 			Width:             1380,
 			Height:            860,
@@ -791,7 +805,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			MinHeight:         520,
 			TitleBarStyle:     mygo.TitleBarHidden,
 			TitleBarHeight:    40,
-			HideWindowButtons: true,
+			HideWindowButtons: runtime.GOOS != "darwin",
 			Transparent:       true,
 			Vibrancy:          vib,
 			Hidden:            true,
@@ -799,7 +813,12 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 				PreloadScript: preload,
 				DevTools:      mygo.DevToolsDisabled,
 			},
-		})
+		}
+		if runtime.GOOS == "darwin" {
+			// Vertically center macOS's 12px traffic lights inside StarHelm's 40px custom titlebar.
+			winOpts.TrafficLightPosition = &mygo.Point{X: 14, Y: 14}
+		}
+		win, err := createWindowSafe(winOpts)
 		if err != nil {
 			startupErr = err
 			mygo.App.Quit()

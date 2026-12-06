@@ -4,17 +4,10 @@ package probe
 
 import (
 	"os/exec"
-	"syscall"
-	"time"
+
+	"starhelm/internal/sysutil"
 )
 
 func hideWindow(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	sysutil.ConfigureCmdLifecycle(cmd)
 }

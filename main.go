@@ -20,6 +20,7 @@ import (
 	"starhelm/internal/scheduler"
 	"starhelm/internal/sources"
 	"starhelm/internal/store"
+	"starhelm/internal/sysutil"
 )
 
 //go:embed ui
@@ -43,6 +44,10 @@ func main() {
 }
 
 func run(args []string) error {
+	// On macOS/Linux GUI launches (.app bundle), hydrate login-shell PATH + Homebrew/nvm/local tool dirs
+	// before probing CLIs or spawning MCP/agent subprocesses.
+	sysutil.HydrateUserPATH()
+
 	var dataOverride string
 	var isAutostart bool
 	var noAutostartSync bool
@@ -104,11 +109,16 @@ func run(args []string) error {
 	}
 	// First launch: enable autostart + silent-to-tray by default (skip in portable mode to keep host zero-footprint)
 	if !cfg.AutostartInitDone {
+		initOK := true
 		if cfg.AutostartEnabled && !noAutostartSync && !buildinfo.IsPortable() {
-			_ = desktop.SetAutostart(true, cfg.AutostartSilent, extraAutostartArgs)
+			if err := desktop.SetAutostart(true, cfg.AutostartSilent, extraAutostartArgs); err != nil {
+				initOK = false
+			}
 		}
-		cfg.AutostartInitDone = true
-		_ = st.SaveSettings(ctx, cfg)
+		if initOK {
+			cfg.AutostartInitDone = true
+			_ = st.SaveSettings(ctx, cfg)
+		}
 	}
 
 	pr := probe.New()

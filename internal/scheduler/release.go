@@ -18,7 +18,6 @@ import (
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
-	"starhelm/internal/sysutil"
 )
 
 var (
@@ -94,7 +93,7 @@ func relRunGitStatus(ctx context.Context, dir string, args ...string) (string, b
 	gCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(gCtx, "git", append([]string{"-C", dir}, args...)...)
-	sysutil.HideCmdWindow(cmd)
+	configureGitCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", false

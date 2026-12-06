@@ -79,7 +79,7 @@
         return v;
       }
     } catch (_) {}
-    _cachedMonoFont = '"Cascadia Code", "JetBrains Mono", Consolas, "PingFang SC", "Microsoft YaHei", monospace';
+    _cachedMonoFont = '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", Consolas, "PingFang SC", "Microsoft YaHei", monospace';
     return _cachedMonoFont;
   }
 
@@ -280,21 +280,34 @@
       onToast: null,
     };
 
-    // Smart Ctrl+C (copy if selection exists, else SIGINT) & Ctrl+V (let browser native paste -> xterm handlePasteEvent handle bracketed paste cleanly once!)
+    const copySelectionText = (sel) => {
+      if (!sel) return Promise.resolve();
+      return callBackendSafe('copyText', { text: sel })
+        .catch(() => (navigator.clipboard?.writeText ? navigator.clipboard.writeText(sel) : Promise.reject()));
+    };
+    const readClipboardText = () => {
+      return callBackendSafe('readClipboardText')
+        .then((res) => (res && typeof res.text === 'string' ? res.text : ''))
+        .catch(() => (navigator.clipboard?.readText ? navigator.clipboard.readText() : ''));
+    };
+
+    // Smart Ctrl+C / Cmd+C (copy if selection exists, else SIGINT on Ctrl+C only) & Ctrl+V / Cmd+V (native paste -> xterm handlePasteEvent)
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== 'keydown') return true;
       const ctrlOrMeta = ev.ctrlKey || ev.metaKey;
       if (ctrlOrMeta && !ev.altKey && (ev.key === 'c' || ev.key === 'C')) {
         if (term.hasSelection()) {
           const sel = term.getSelection();
-          if (sel && navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(sel).then(() => {
+          if (sel) {
+            copySelectionText(sel).then(() => {
               term.clearSelection();
               if (typeof entry.onToast === 'function') entry.onToast('已复制终端选中文本');
             }).catch(() => {});
           }
           return false;
         }
+        // On macOS, Cmd+C without selection must not send SIGINT; only Ctrl+C interrupts.
+        if (ev.metaKey && !ev.ctrlKey) return false;
         return true; // let xterm send \x03 SIGINT
       }
       if (ctrlOrMeta && !ev.altKey && (ev.key === 'v' || ev.key === 'V')) {
@@ -310,14 +323,14 @@
       ev.preventDefault();
       if (term.hasSelection()) {
         const sel = term.getSelection();
-        if (sel && navigator.clipboard?.writeText) {
-          navigator.clipboard.writeText(sel).then(() => {
+        if (sel) {
+          copySelectionText(sel).then(() => {
             term.clearSelection();
             if (typeof entry.onToast === 'function') entry.onToast('已复制终端选中文本');
           }).catch(() => {});
         }
-      } else if (entry.live && navigator.clipboard?.readText) {
-        navigator.clipboard.readText().then((txt) => {
+      } else if (entry.live) {
+        readClipboardText().then((txt) => {
           if (txt) entry.term.paste(txt);
         }).catch(() => {});
       }

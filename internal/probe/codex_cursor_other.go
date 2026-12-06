@@ -36,12 +36,25 @@ func ResolveCodexDesktopCLI() (cliPath string, desktopReady bool, desktopPath st
 // ResolveCursorAgentCLI locates the Cursor CLI binary and Cursor Desktop IDE on macOS/Linux.
 func ResolveCursorAgentCLI() (effectivePath string, desktopReady bool, desktopPath string) {
 	home, _ := os.UserHomeDir()
-	if p := resolveExecutable([]string{"cursor"}); p != "" {
+	desktopCands := []string{"cursor", "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"}
+	if home != "" {
+		desktopCands = append(desktopCands, filepath.Join(home, "Applications", "Cursor.app", "Contents", "Resources", "app", "bin", "cursor"))
+	}
+	if p := resolveExecutable(desktopCands); p != "" {
 		desktopReady = true
 		desktopPath = p
-	} else if _, err := os.Stat("/Applications/Cursor.app"); err == nil {
-		desktopReady = true
-		desktopPath = "/Applications/Cursor.app"
+	} else {
+		appDirs := []string{"/Applications/Cursor.app"}
+		if home != "" {
+			appDirs = append(appDirs, filepath.Join(home, "Applications", "Cursor.app"))
+		}
+		for _, appDir := range appDirs {
+			if info, err := os.Stat(appDir); err == nil && info.IsDir() {
+				desktopReady = true
+				desktopPath = appDir
+				break
+			}
+		}
 	}
 
 	candidates := []string{"cursor-agent", "agent"}
@@ -49,8 +62,15 @@ func ResolveCursorAgentCLI() (effectivePath string, desktopReady bool, desktopPa
 		candidates = append(candidates,
 			filepath.Join(home, ".local", "bin", "cursor-agent"),
 			filepath.Join(home, ".local", "bin", "agent"),
+			filepath.Join(home, "bin", "cursor-agent"),
 		)
 	}
+	candidates = append(candidates,
+		"/opt/homebrew/bin/cursor-agent",
+		"/usr/local/bin/cursor-agent",
+		"/opt/homebrew/bin/agent",
+		"/usr/local/bin/agent",
+	)
 	effectivePath = resolveExecutable(candidates)
 	return effectivePath, desktopReady, desktopPath
 }

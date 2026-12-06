@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
+	"starhelm/internal/sysutil"
 )
 
 // Registry holds runners for all built-in stations plus dynamic custom agent stations.
@@ -2015,7 +2016,14 @@ func normWinPath(p string) string {
 	if p == "" {
 		return ""
 	}
-	return strings.ToLower(filepath.Clean(p))
+	cleaned := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
+		cleaned = filepath.Clean(resolved)
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
 }
 
 func isPathInside(child, parent string) bool {
@@ -3202,24 +3210,38 @@ var (
 func ResolveDesktopStationPath(stationID domain.StationID) string {
 	switch stationID {
 	case domain.StationOrca:
-		for _, cand := range []string{"orca.exe", "orca"} {
+		lookCands := []string{"orca"}
+		if runtime.GOOS == "windows" {
+			lookCands = []string{"orca.exe", "orca"}
+		}
+		for _, cand := range lookCands {
 			if lp, err := exec.LookPath(cand); err == nil && lp != "" {
 				return resolveOrcaCLIPath(lp)
 			}
 		}
 		var absCands []string
-		if local := os.Getenv("LOCALAPPDATA"); local != "" {
-			absCands = append(absCands, filepath.Join(local, "Programs", "orca", "resources", "bin", "orca.exe"))
-		}
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if runtime.GOOS == "windows" {
+			if local := os.Getenv("LOCALAPPDATA"); local != "" {
+				absCands = append(absCands, filepath.Join(local, "Programs", "orca", "resources", "bin", "orca.exe"))
+			}
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				absCands = append(absCands, filepath.Join(home, "AppData", "Local", "Programs", "orca", "resources", "bin", "orca.exe"))
+			}
+		} else {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				absCands = append(absCands,
+					filepath.Join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca"),
+					filepath.Join(home, ".local", "bin", "orca"),
+				)
+			}
 			absCands = append(absCands,
-				filepath.Join(home, "AppData", "Local", "Programs", "orca", "resources", "bin", "orca.exe"),
-				filepath.Join(home, ".local", "bin", "orca"),
+				"/Applications/Orca.app/Contents/Resources/bin/orca",
+				"/opt/homebrew/bin/orca",
+				"/usr/local/bin/orca",
 			)
 		}
-		absCands = append(absCands, "/Applications/Orca.app/Contents/Resources/bin/orca", "/usr/local/bin/orca")
 		for _, c := range absCands {
-			if _, err := os.Stat(c); err == nil {
+			if sysutil.IsExecutableFile(c) {
 				return resolveOrcaCLIPath(c)
 			}
 		}
@@ -3291,8 +3313,10 @@ func listOrcaTerminalsCached(ctx context.Context, exePath string, maxAge time.Du
 	}
 }
 
-// normalizeOrcaResumeCommand strips Windows `cmd(.exe) /d /s /c "cd /d ""..."" && ..."` or leading `cd ... &&`
-// wrappers returned by `orca search` so the direct CLI resume command works cleanly in PowerShell/cmd/bash terminals.
+var orcaUnixShellWrapRe = regexp.MustCompile(`(?i)^(.+?)\s+-[a-z]*c\s+(.+)$`)
+
+// normalizeOrcaResumeCommand strips Windows `cmd(.exe) /d /s /c "cd /d ""..."" && ..."` or Unix shell `-lc`/`-c` / leading `cd ... &&`
+// wrappers returned by `orca search` so the direct CLI resume command works cleanly in PowerShell/cmd/bash/zsh terminals.
 func normalizeOrcaResumeCommand(raw string) string {
 	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", ""), "\n", " "))
 	if s == "" {
@@ -3312,6 +3336,22 @@ func normalizeOrcaResumeCommand(raw string) string {
 			}
 			s = strings.TrimSpace(inner)
 			low = strings.ToLower(s)
+		}
+	} else if m := orcaUnixShellWrapRe.FindStringSubmatch(s); len(m) == 3 {
+		fields := strings.Fields(strings.TrimSpace(m[1]))
+		if len(fields) >= 1 {
+			base := strings.ToLower(filepath.Base(fields[0]))
+			if base == "sh" || base == "bash" || base == "zsh" || base == "fish" {
+				inner := strings.TrimSpace(m[2])
+				if len(inner) >= 2 && ((inner[0] == '\'' && inner[len(inner)-1] == '\'') || (inner[0] == '"' && inner[len(inner)-1] == '"')) {
+					inner = inner[1 : len(inner)-1]
+				}
+				if amp := strings.Index(inner, "&&"); amp >= 0 {
+					inner = strings.TrimSpace(inner[amp+2:])
+				}
+				s = strings.TrimSpace(inner)
+				low = strings.ToLower(s)
+			}
 		}
 	}
 	if strings.HasPrefix(low, "cd ") {
@@ -5276,7 +5316,7 @@ var (
 	orcaWriteInOptionRe  = regexp.MustCompile(`(?i)^(?:write-?in|other|type\s+something|custom|自定义|其他输入)`)
 	orcaNavFooterRe      = regexp.MustCompile(`(?i)(?:^esc\s+to\s+cancel|↑/↓\s*navigate|space\s+toggle|enter\s+submit|enter\s+to\s+select|esc\s+back|esc\s+skip)`)
 	orcaFooterNoiseRe    = regexp.MustCompile(`(?i)(?:^esc\s+to\s+cancel|↑/↓\s*navigate|space\s+toggle|enter\s+submit|enter\s+to\s+select|esc\s+back|esc\s+skip|剩余\s*[│|]|^|bypass\s+permissions|shift\+tab|context\s+left|auto\s*·\s*|\?\s*for\s+shortcuts|esc\s+to\s+interrupt|press\s+up\s+to\s+edit|ctrl\+c\s+to|tab\s+to\s+)`)
-	orcaIdlePromptLineRe = regexp.MustCompile(`^\s*(?:[>❯›]\s*(?:$|Type a message|Ask anything|Message |Send a message|Try\s+")|PS\s+[A-Za-z]:\\[^>]*>\s*$|[^\s]+\$\s*$)`)
+	orcaIdlePromptLineRe = regexp.MustCompile(`^\s*(?:[>❯›]\s*(?:$|Type a message|Ask anything|Message |Send a message|Try\s+")|PS\s+[A-Za-z]:\\[^>]*>\s*$|[^\s]+[%$]\s*$)`)
 	orcaANSIRe           = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
 	orcaDividerLineRe    = regexp.MustCompile(`^[\s─━═\-─_]{6,}$`)
 )
@@ -5830,21 +5870,42 @@ type T3CodeRunner struct{}
 func (t *T3CodeRunner) StationID() domain.StationID { return domain.StationT3Code }
 
 func resolveT3CLIPath(hint string) string {
-	lowBase := strings.ToLower(filepath.Base(strings.TrimSpace(hint)))
-	if lowBase == "t3" || lowBase == "t3.cmd" || lowBase == "t3.exe" {
-		return strings.TrimSpace(hint)
+	trimmed := strings.TrimSpace(hint)
+	lowBase := strings.ToLower(filepath.Base(trimmed))
+	if lowBase == "t3" || (runtime.GOOS == "windows" && (lowBase == "t3.cmd" || lowBase == "t3.exe")) {
+		if sysutil.IsExecutableFile(trimmed) {
+			return trimmed
+		}
 	}
-	for _, cand := range []string{"t3.cmd", "t3.exe", "t3"} {
+	lookCands := []string{"t3"}
+	if runtime.GOOS == "windows" {
+		lookCands = []string{"t3.cmd", "t3.exe", "t3"}
+	}
+	for _, cand := range lookCands {
 		if p, err := exec.LookPath(cand); err == nil {
 			return p
 		}
 	}
+	var absCands []string
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		for _, name := range []string{"t3.cmd", "t3.exe"} {
-			p := filepath.Join(home, ".t3", "bin", name)
-			if _, stErr := os.Stat(p); stErr == nil {
-				return p
-			}
+		if runtime.GOOS == "windows" {
+			absCands = append(absCands,
+				filepath.Join(home, ".t3", "bin", "t3.cmd"),
+				filepath.Join(home, ".t3", "bin", "t3.exe"),
+			)
+		} else {
+			absCands = append(absCands,
+				filepath.Join(home, ".t3", "bin", "t3"),
+				filepath.Join(home, ".local", "bin", "t3"),
+			)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		absCands = append(absCands, "/opt/homebrew/bin/t3", "/usr/local/bin/t3")
+	}
+	for _, p := range absCands {
+		if sysutil.IsExecutableFile(p) {
+			return p
 		}
 	}
 	return ""
@@ -5874,18 +5935,27 @@ func (t *T3CodeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 	if spec.ResumeSessionID != "" && strings.TrimSpace(spec.ResumePrompt) != "" {
 		fallbackPrompt = spec.ResumePrompt
 	}
-	claudeCands := []string{"claude.exe"}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		claudeCands = append(claudeCands, filepath.Join(home, ".local", "bin", "claude.exe"))
+	var claudeCands []string
+	if runtime.GOOS == "windows" {
+		claudeCands = append(claudeCands, "claude.exe")
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			claudeCands = append(claudeCands, filepath.Join(home, ".local", "bin", "claude.exe"))
+		}
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			claudeCands = append(claudeCands, filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
+		}
+		claudeCands = append(claudeCands, "claude", "claude.cmd")
+	} else {
+		claudeCands = append(claudeCands, "claude")
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			claudeCands = append(claudeCands, filepath.Join(home, ".local", "bin", "claude"))
+		}
+		claudeCands = append(claudeCands, "/opt/homebrew/bin/claude", "/usr/local/bin/claude")
 	}
-	if appData := os.Getenv("APPDATA"); appData != "" {
-		claudeCands = append(claudeCands, filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
-	}
-	claudeCands = append(claudeCands, "claude", "claude.cmd")
 	for _, cand := range claudeCands {
 		var claudePath string
 		if filepath.IsAbs(cand) {
-			if _, stErr := os.Stat(cand); stErr == nil {
+			if sysutil.IsExecutableFile(cand) {
 				claudePath = cand
 			}
 		} else if p, err := exec.LookPath(cand); err == nil {
@@ -5906,7 +5976,11 @@ func (t *T3CodeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 			return sess, nil
 		}
 	}
-	for _, cand := range []string{"agy.exe", "agy"} {
+	agyCands := []string{"agy"}
+	if runtime.GOOS == "windows" {
+		agyCands = []string{"agy.exe", "agy"}
+	}
+	for _, cand := range agyCands {
 		if agyPath, err := exec.LookPath(cand); err == nil {
 			sub := spec
 			sub.ExecutablePath = agyPath
@@ -5923,7 +5997,10 @@ func (t *T3CodeRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 			return sess, nil
 		}
 	}
-	return nil, errors.New("T3 Code 线程执行需要本机 t3 CLI（~/.t3/bin/t3.cmd）或 Claude/Antigravity CLI")
+	if runtime.GOOS == "windows" {
+		return nil, errors.New("T3 Code 线程执行需要本机 t3 CLI（~/.t3/bin/t3.cmd）或 Claude/Antigravity CLI")
+	}
+	return nil, errors.New("T3 Code 线程执行需要本机 t3 CLI（~/.t3/bin/t3）或 Claude/Antigravity CLI")
 }
 
 type t3Session struct {
@@ -6943,7 +7020,10 @@ func OpenInDesktopApp(ctx context.Context, stationID domain.StationID, exePath, 
 	case domain.StationT3Code:
 		t3CLI := resolveT3CLIPath(exePath)
 		if t3CLI == "" {
-			return errors.New("未找到官方 t3 CLI（~/.t3/bin/t3.cmd）")
+			if runtime.GOOS == "windows" {
+				return errors.New("未找到官方 t3 CLI（~/.t3/bin/t3.cmd）")
+			}
+			return errors.New("未找到官方 t3 CLI（~/.t3/bin/t3）")
 		}
 		targetDir := strings.TrimSpace(repoPath)
 		if targetDir == "" {
@@ -6953,10 +7033,14 @@ func OpenInDesktopApp(ctx context.Context, stationID domain.StationID, exePath, 
 		if targetDir != "" {
 			args = append(args, targetDir)
 		}
-		opCtx, opCancel := context.WithTimeout(ctx, 10*time.Second)
-		_, _, err := runCmdSplitOutput(opCtx, "", "", t3CLI, args...)
-		opCancel()
-		return err
+		// Start without killing the child process group on timeout so cold-starting the desktop GUI app survives.
+		cmd := exec.Command(t3CLI, args...)
+		sysutil.HideCmdWindow(cmd)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
 	case domain.StationCodex:
 		opCtx, opCancel := context.WithTimeout(ctx, 8*time.Second)
 		defer opCancel()
@@ -9087,7 +9171,7 @@ func countPromptLines(screen string) int {
 
 var (
 	orcaAnchorEmailRe     = regexp.MustCompile(`(?i)^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$`)
-	orcaAnchorDrivePathRe = regexp.MustCompile(`(?i)^[a-z]:[\\/][^\s]{1,120}$`)
+	orcaAnchorDrivePathRe = regexp.MustCompile(`(?i)^(?:[a-z]:[\\/]|(?:/|~/))[^\s]{1,120}$`)
 	orcaTaskDirRefRe      = regexp.MustCompile(`(?i)tasks[\\/]([a-z0-9][a-z0-9_-]{3,48})[\\/]`)
 )
 
@@ -9498,19 +9582,21 @@ func loadOrcaTranscriptHistory(ctx context.Context, exePath, termID, taskID, res
 		return ""
 	}
 	allowedDirs := []string{
-		filepath.Clean(filepath.Join(home, ".gemini")),
-		filepath.Clean(filepath.Join(home, ".claude")),
-		filepath.Clean(filepath.Join(home, ".codex")),
+		normWinPath(filepath.Join(home, ".gemini")),
+		normWinPath(filepath.Join(home, ".claude")),
+		normWinPath(filepath.Join(home, ".codex")),
 	}
 	isSafeTranscriptPath := func(fp string) bool {
-		clean := filepath.Clean(fp)
-		low := strings.ToLower(clean)
-		if !strings.HasSuffix(low, ".jsonl") {
+		norm := normWinPath(fp)
+		if !strings.HasSuffix(strings.ToLower(norm), ".jsonl") {
 			return false
 		}
 		for _, root := range allowedDirs {
-			rLow := strings.ToLower(root) + string(os.PathSeparator)
-			if strings.HasPrefix(low, rLow) {
+			if root == "" {
+				continue
+			}
+			rPrefix := root + string(os.PathSeparator)
+			if strings.HasPrefix(norm, rPrefix) {
 				return true
 			}
 		}

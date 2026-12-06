@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -79,6 +80,19 @@ func DiscoverLocalMCPConfigs(existing []domain.MCPServerConfig) ([]domain.Discov
 		{"cursor", filepath.Join(home, ".cursor", "mcp.json")},
 		{"agy", filepath.Join(home, ".gemini", "config", "mcp_config.json")},
 		{"agy", filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")},
+	}
+	if runtime.GOOS == "darwin" {
+		jsonSources = append(jsonSources, struct {
+			hint string
+			path string
+		}{"claude", filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")})
+	} else if runtime.GOOS == "windows" {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			jsonSources = append(jsonSources, struct {
+				hint string
+				path string
+			}{"claude", filepath.Join(appData, "Claude", "claude_desktop_config.json")})
+		}
 	}
 	for _, src := range jsonSources {
 		entries := parseJSONMCPFile(src.path)

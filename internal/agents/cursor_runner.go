@@ -62,7 +62,11 @@ func (c *CursorRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentE
 func BuildCursorCommand(ctx context.Context, exePath string, args ...string) *exec.Cmd {
 	exePath = strings.TrimSpace(exePath)
 	if strings.HasSuffix(strings.ToLower(exePath), ".js") {
-		nodeExe := filepath.Join(filepath.Dir(exePath), "node.exe")
+		nodeBin := "node"
+		if runtime.GOOS == "windows" {
+			nodeBin = "node.exe"
+		}
+		nodeExe := filepath.Join(filepath.Dir(exePath), nodeBin)
 		if _, err := os.Stat(nodeExe); err != nil {
 			if found, err2 := exec.LookPath("node"); err2 == nil {
 				nodeExe = found
@@ -304,6 +308,32 @@ func OpenCursorDesktop(_ context.Context, desktopPath, repoPath, workDir string)
 			}
 		} else if p, err := exec.LookPath("cursor"); err == nil {
 			exe = p
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if exe != "" && strings.HasSuffix(strings.ToLower(exe), ".app") {
+			openArgs := []string{"-a", exe}
+			if targetDir != "" {
+				openArgs = append(openArgs, targetDir)
+			}
+			cmd := exec.Command("open", openArgs...)
+			if err := cmd.Start(); err != nil {
+				return err
+			}
+			go func() { _ = cmd.Wait() }()
+			return nil
+		}
+		if exe == "" {
+			openArgs := []string{"-a", "Cursor"}
+			if targetDir != "" {
+				openArgs = append(openArgs, targetDir)
+			}
+			cmd := exec.Command("open", openArgs...)
+			if err := cmd.Start(); err != nil {
+				return errors.New("未检测到本机 Cursor 桌面端（Cursor.app / cursor）")
+			}
+			go func() { _ = cmd.Wait() }()
+			return nil
 		}
 	}
 	if exe == "" {

@@ -1,7 +1,9 @@
 package sources
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -38,40 +41,31 @@ var (
 
 // ManagedDWSPath returns StarHelm's own app-managed dws binary path.
 func ManagedDWSPath(dataRoot string) string {
-	root := strings.TrimSpace(dataRoot)
-	if root == "" {
-		if runtime.GOOS == "windows" {
-			if local := os.Getenv("LOCALAPPDATA"); local != "" {
-				root = filepath.Join(local, "StarHelm")
-			}
-		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-			root = filepath.Join(home, "Library", "Application Support", "StarHelm")
-		}
-	}
-	if root == "" {
-		return ""
-	}
-	binName := "dws"
-	if runtime.GOOS == "windows" {
-		binName = "dws.exe"
-	}
-	return filepath.Join(root, "bin", binName)
+	return sysutil.ManagedDWSPath(dataRoot)
 }
 
-// BundledDWSCandidates returns sibling paths next to StarHelm.exe for zero-download portable distribution.
+// BundledDWSCandidates returns sibling paths next to StarHelm (including macOS .app Resources/parent) for portable distribution.
 func BundledDWSCandidates() []string {
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		return nil
+	return sysutil.BundledDWSCandidates()
+}
+
+// dwsReleaseAssetCandidates returns ordered official release archive names for a given OS/arch.
+// DingTalk Workspace CLI publishes .zip on Windows and .tar.gz on macOS/Linux.
+func dwsReleaseAssetCandidates(goos, arch string) []string {
+	if arch != "arm64" {
+		arch = "amd64"
 	}
-	dir := filepath.Dir(exe)
-	binName := "dws"
-	if runtime.GOOS == "windows" {
-		binName = "dws.exe"
-	}
-	return []string{
-		filepath.Join(dir, "tools", binName),
-		filepath.Join(dir, binName),
+	switch goos {
+	case "darwin", "linux":
+		return []string{
+			fmt.Sprintf("dws-%s-%s.tar.gz", goos, arch),
+			fmt.Sprintf("dws-%s-%s.tgz", goos, arch),
+			fmt.Sprintf("dws-%s-%s.zip", goos, arch),
+		}
+	default:
+		return []string{
+			fmt.Sprintf("dws-windows-%s.zip", arch),
+		}
 	}
 }
 
@@ -98,17 +92,9 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 		return DWSInstallResult{}, fmt.Errorf("创建工具目录失败: %w", err)
 	}
 
-	arch := runtime.GOARCH
-	if arch != "arm64" {
-		arch = "amd64"
-	}
-	goos := runtime.GOOS
-	if goos != "darwin" && goos != "linux" {
-		goos = "windows"
-	}
-	wantAsset := fmt.Sprintf("dws-%s-%s.zip", goos, arch)
+	wantAssets := dwsReleaseAssetCandidates(runtime.GOOS, runtime.GOARCH)
 
-	var dlURL, tag, srcName string
+	var dlURL, matchedName, tag, srcName string
 	var lastErr error
 	metaCli := &http.Client{Timeout: 15 * time.Second}
 	for _, src := range dwsReleaseAPIs {
@@ -141,18 +127,24 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 			lastErr = err
 			continue
 		}
-		for _, a := range rel.Assets {
-			if strings.EqualFold(strings.TrimSpace(a.Name), wantAsset) && strings.TrimSpace(a.BrowserDownloadURL) != "" {
-				dlURL = strings.TrimSpace(a.BrowserDownloadURL)
-				tag = strings.TrimSpace(rel.TagName)
-				srcName = src.name
+		for _, want := range wantAssets {
+			for _, a := range rel.Assets {
+				if strings.EqualFold(strings.TrimSpace(a.Name), want) && strings.TrimSpace(a.BrowserDownloadURL) != "" {
+					dlURL = strings.TrimSpace(a.BrowserDownloadURL)
+					matchedName = strings.TrimSpace(a.Name)
+					tag = strings.TrimSpace(rel.TagName)
+					srcName = src.name
+					break
+				}
+			}
+			if dlURL != "" {
 				break
 			}
 		}
 		if dlURL != "" {
 			break
 		}
-		lastErr = fmt.Errorf("%s 未找到安装包 %s", src.name, wantAsset)
+		lastErr = fmt.Errorf("%s 未找到安装包 %s", src.name, wantAssets[0])
 	}
 	if dlURL == "" {
 		return DWSInstallResult{}, fmt.Errorf("获取 dws 官方下载地址失败: %v", lastErr)
@@ -186,12 +178,16 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 		return DWSInstallResult{}, fmt.Errorf("下载 dws 失败: HTTP %d", resp.StatusCode)
 	}
 
-	zf, err := os.CreateTemp(filepath.Dir(target), "dws-*.download.zip")
+	tmpPattern := "dws-*.download.zip"
+	if strings.HasSuffix(strings.ToLower(matchedName), ".tar.gz") || strings.HasSuffix(strings.ToLower(matchedName), ".tgz") {
+		tmpPattern = "dws-*.download.tar.gz"
+	}
+	zf, err := os.CreateTemp(filepath.Dir(target), tmpPattern)
 	if err != nil {
 		return DWSInstallResult{}, err
 	}
-	tmpZip := zf.Name()
-	defer os.Remove(tmpZip)
+	tmpArchive := zf.Name()
+	defer os.Remove(tmpArchive)
 	if _, err := io.Copy(zf, io.LimitReader(resp.Body, 160<<20)); err != nil {
 		zf.Close()
 		return DWSInstallResult{}, fmt.Errorf("写入下载包失败: %w", err)
@@ -200,8 +196,14 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 		return DWSInstallResult{}, err
 	}
 
-	if err := extractDWSFromZip(tmpZip, target); err != nil {
+	if err := extractDWSFromArchive(tmpArchive, matchedName, target); err != nil {
 		return DWSInstallResult{}, err
+	}
+	if runtime.GOOS == "darwin" {
+		// Best-effort clear macOS Gatekeeper quarantine xattr on freshly downloaded binary.
+		qCtx, qCancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = exec.CommandContext(qCtx, "xattr", "-d", "com.apple.quarantine", target).Run()
+		qCancel()
 	}
 
 	// Verify the extracted binary runs cleanly and invalidate probe cache
@@ -224,35 +226,18 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 	}, nil
 }
 
-func extractDWSFromZip(zipPath, targetExe string) error {
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return fmt.Errorf("解压 dws 安装包失败: %w", err)
+func extractDWSFromArchive(archivePath, assetName, targetExe string) error {
+	low := strings.ToLower(strings.TrimSpace(assetName))
+	if low == "" {
+		low = strings.ToLower(archivePath)
 	}
-	defer zr.Close()
+	if strings.HasSuffix(low, ".tar.gz") || strings.HasSuffix(low, ".tgz") {
+		return extractDWSFromTarGz(archivePath, targetExe)
+	}
+	return extractDWSFromZip(archivePath, targetExe)
+}
 
-	wantBin := "dws"
-	if runtime.GOOS == "windows" {
-		wantBin = "dws.exe"
-	}
-	var exeFile *zip.File
-	for _, f := range zr.File {
-		base := strings.ToLower(filepath.Base(f.Name))
-		if !f.FileInfo().IsDir() && base == wantBin {
-			exeFile = f
-			break
-		}
-	}
-	if exeFile == nil {
-		return fmt.Errorf("下载的压缩包内未找到 %s", wantBin)
-	}
-
-	rc, err := exeFile.Open()
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
-
+func writeDWSBinaryAtomically(rc io.Reader, targetExe, wantBin string) error {
 	out, err := os.CreateTemp(filepath.Dir(targetExe), "dws-*.tmp")
 	if err != nil {
 		return err
@@ -282,6 +267,73 @@ func extractDWSFromZip(zipPath, targetExe string) error {
 		return fmt.Errorf("替换 %s 失败: %w", wantBin, err)
 	}
 	return nil
+}
+
+func extractDWSFromTarGz(tarGzPath, targetExe string) error {
+	f, err := os.Open(tarGzPath)
+	if err != nil {
+		return fmt.Errorf("打开 dws 安装包失败: %w", err)
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("解压 dws gzip 失败: %w", err)
+	}
+	defer gr.Close()
+
+	wantBin := "dws"
+	if strings.HasSuffix(strings.ToLower(targetExe), ".exe") {
+		wantBin = "dws.exe"
+	}
+	tr := tar.NewReader(gr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("读取 dws tar 安装包失败: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		base := strings.ToLower(path.Base(strings.ReplaceAll(hdr.Name, "\\", "/")))
+		if base == wantBin {
+			return writeDWSBinaryAtomically(tr, targetExe, wantBin)
+		}
+	}
+	return fmt.Errorf("下载的压缩包内未找到 %s", wantBin)
+}
+
+func extractDWSFromZip(zipPath, targetExe string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("解压 dws 安装包失败: %w", err)
+	}
+	defer zr.Close()
+
+	wantBin := "dws"
+	if strings.HasSuffix(strings.ToLower(targetExe), ".exe") || runtime.GOOS == "windows" {
+		wantBin = "dws.exe"
+	}
+	var exeFile *zip.File
+	for _, f := range zr.File {
+		base := strings.ToLower(path.Base(strings.ReplaceAll(f.Name, "\\", "/")))
+		if !f.FileInfo().IsDir() && base == wantBin {
+			exeFile = f
+			break
+		}
+	}
+	if exeFile == nil {
+		return fmt.Errorf("下载的压缩包内未找到 %s", wantBin)
+	}
+
+	rc, err := exeFile.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	return writeDWSBinaryAtomically(rc, targetExe, wantBin)
 }
 
 func validateDWSDownloadURL(raw string) error {

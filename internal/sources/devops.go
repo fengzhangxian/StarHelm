@@ -59,7 +59,7 @@ var (
 	devopsRepoLabelRe     = regexp.MustCompile("(?i)(?:仓库|代码库|codeup\\s*仓库|repo(?:sitory)?)\\s*[:：=]?\\s*[`「\"']?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){0,2})[`」\"']?")
 	devopsBranchLabelRe   = regexp.MustCompile("(?i)(?:源?分支|sourceBranch|branch)\\s*[:：=]?\\s*[`「\"']?([A-Za-z0-9._-]+/[A-Za-z0-9._/-]{2,100})[`」\"']?")
 	devopsBranchConvRe    = regexp.MustCompile("(?:^|[\\s`「\"'(（,;；])((?:fix|feat|feature|bugfix|hotfix|chore|refactor|perf|release|test)/[A-Za-z0-9._/-]{2,100})")
-	devopsFileURLRe       = regexp.MustCompile(`file:///([A-Za-z]:/[^\s)）\]` + "`" + `"'<>#]+)`)
+	devopsFileURLRe       = regexp.MustCompile(`file://(?:localhost)?(/(?:[A-Za-z]:/)?[^\s)）\]` + "`" + `"'<>#]+)`)
 )
 
 // ExtractDevOpsSerial returns the best-effort issue/ticket serial (e.g. WTFP-1461) from a task.
@@ -605,6 +605,9 @@ func devopsExtractChildReposFromWorkspace(task domain.Task) []string {
 				continue
 			}
 			p := filepath.ToSlash(strings.TrimSpace(m[1]))
+			if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+				p = p[1:]
+			}
 			if strings.HasPrefix(strings.ToLower(p), wsSlash) {
 				rest := p[len(wsSlash):]
 				if idx := strings.IndexByte(rest, '/'); idx > 0 {

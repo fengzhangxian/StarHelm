@@ -1,8 +1,10 @@
 package sources
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -482,6 +484,59 @@ func TestInstallDWSFromMockReleaseZip(t *testing.T) {
 	got, err := os.ReadFile(wantPath)
 	if err != nil || string(got) != "MOCK_DWS_BINARY_PAYLOAD" {
 		t.Fatalf("unexpected extracted dws.exe content: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestInstallDWSFromTarGzAndAssetSelection(t *testing.T) {
+	// Verify real official asset preference per OS/arch (.tar.gz on macOS/Linux, .zip on Windows)
+	macArm := dwsReleaseAssetCandidates("darwin", "arm64")
+	if len(macArm) < 2 || macArm[0] != "dws-darwin-arm64.tar.gz" {
+		t.Fatalf("expected darwin/arm64 to prefer dws-darwin-arm64.tar.gz, got %v", macArm)
+	}
+	winAmd := dwsReleaseAssetCandidates("windows", "amd64")
+	if len(winAmd) != 1 || winAmd[0] != "dws-windows-amd64.zip" {
+		t.Fatalf("expected windows/amd64 to prefer dws-windows-amd64.zip, got %v", winAmd)
+	}
+	linArm := dwsReleaseAssetCandidates("linux", "arm64")
+	if len(linArm) < 2 || linArm[0] != "dws-linux-arm64.tar.gz" {
+		t.Fatalf("expected linux/arm64 to prefer dws-linux-arm64.tar.gz, got %v", linArm)
+	}
+
+	// Verify real .tar.gz archive extraction (matching official macOS release layout dws-darwin-arm64/dws)
+	tmpDir := t.TempDir()
+	tgzPath := filepath.Join(tmpDir, "dws-darwin-arm64.tar.gz")
+	f, err := os.Create(tgzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	payload := []byte("#!/bin/sh\necho dws-mac-mock\n")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "dws-darwin-arm64/dws",
+		Mode:     0o755,
+		Size:     int64(len(payload)),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	_ = f.Close()
+
+	target := filepath.Join(tmpDir, "bin", "dws")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractDWSFromArchive(tgzPath, "dws-darwin-arm64.tar.gz", target); err != nil {
+		t.Fatalf("extractDWSFromArchive(.tar.gz) failed: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("unexpected extracted macOS dws payload: err=%v got=%q", err, string(got))
 	}
 }
 

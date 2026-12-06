@@ -21,7 +21,6 @@ import (
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
-	"starhelm/internal/sysutil"
 )
 
 const (
@@ -1822,7 +1821,7 @@ func intelRunGit(ctx context.Context, dir string, timeout time.Duration, args ..
 	defer cancel()
 	cmd := exec.CommandContext(cCtx, "git", args...)
 	cmd.Dir = dir
-	sysutil.HideCmdWindow(cmd)
+	configureGitCmd(cmd)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

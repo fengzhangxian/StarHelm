@@ -1098,9 +1098,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("文件路径为空")
 		}
-		// Allow opening any existing local directory clicked as a path pill directly in Explorer (reject UNC paths)
+		// Allow opening any existing local directory clicked as a path pill directly in Explorer (reject UNC paths & executable bundles)
 		if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
 			if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
+				if isBlockedExecutableExt(filepath.Ext(absDir)) {
+					return nil, errors.New("安全限制：禁止直接运行本地可执行程序或应用包（" + filepath.Base(absDir) + "），请在访达/资源管理器中查看")
+				}
 				if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
 					return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.OpenInExplorer(absDir)
 				}
@@ -1129,6 +1132,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
 			if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
 				if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
+					if isBlockedExecutableExt(filepath.Ext(absDir)) {
+						return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.RevealInExplorer(absDir)
+					}
 					return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.OpenInExplorer(absDir)
 				}
 			}
@@ -1416,6 +1422,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		return map[string]bool{"ok": true}, nil
+
+	case "readClipboardText":
+		text, err := desktop.ReadClipboardText()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "text": text}, nil
 
 	case "recommendTaskBatches":
 		var p struct {
@@ -2675,7 +2688,9 @@ func cleanLocalFileRef(raw string) string {
 	p = fileLineSuffixRe.ReplaceAllString(p, "")
 	if strings.HasPrefix(strings.ToLower(p), "file://") {
 		rest := p[len("file://"):]
-		if strings.HasPrefix(rest, "/") {
+		if strings.HasPrefix(rest, "//") {
+			// Preserve UNC form `file:////server/share` -> `//server/share` so isUNCPath rejects it cleanly.
+		} else if strings.HasPrefix(rest, "/") {
 			rest = strings.TrimPrefix(rest, "/")
 			if runtime.GOOS != "windows" {
 				rest = "/" + rest

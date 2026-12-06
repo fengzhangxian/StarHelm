@@ -467,7 +467,7 @@ func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult,
 			Message:  "新版便携程序已就绪，星舵将自动重启完成覆盖升级",
 		}, nil
 
-	case "macos_dmg", "macos_portable":
+	case "macos_dmg":
 		if runtime.GOOS == "darwin" {
 			cmd := exec.Command("open", dstPath)
 			if err := cmd.Start(); err != nil {
@@ -479,7 +479,22 @@ func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult,
 			Started:  true,
 			NeedExit: false,
 			FilePath: dstPath,
-			Message:  "已下载并打开新版安装包，请拖入 Applications 完成替换",
+			Message:  "已下载并打开新版 DMG 安装包，请将 StarHelm.app 拖入 Applications 完成替换",
+		}, nil
+
+	case "macos_portable":
+		if runtime.GOOS == "darwin" {
+			cmd := exec.Command("open", "-R", dstPath)
+			if err := cmd.Start(); err != nil {
+				return ApplyResult{}, fmt.Errorf("无法在访达中定位更新包: %w", err)
+			}
+			go func() { _ = cmd.Wait() }()
+		}
+		return ApplyResult{
+			Started:  true,
+			NeedExit: false,
+			FilePath: dstPath,
+			Message:  "已下载新版便携压缩包并在访达中定位，请解压后替换当前 StarHelm.app（保留同级 StarHelm.portable 与 data/ 目录）",
 		}, nil
 
 	default:
