@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode/utf16"
 	"unsafe"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 var clipboardMu sync.Mutex
@@ -142,9 +144,29 @@ func ReadClipboardText() (string, error) {
 }
 
 var (
-	shell32Open       = syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteW = shell32Open.NewProc("ShellExecuteW")
+	shell32Open                  = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteW            = shell32Open.NewProc("ShellExecuteW")
+	procShellExecuteExW          = shell32Open.NewProc("ShellExecuteExW")
+	procAllowSetForegroundWindow = user32Clip.NewProc("AllowSetForegroundWindow")
 )
+
+type shellExecuteInfoW struct {
+	cbSize         uint32
+	fMask          uint32
+	hwnd           uintptr
+	lpVerb         *uint16
+	lpFile         *uint16
+	lpParameters   *uint16
+	lpDirectory    *uint16
+	nShow          int32
+	hInstApp       uintptr
+	lpIDList       uintptr
+	lpClass        *uint16
+	hkeyClass      uintptr
+	dwHotKey       uint32
+	hIconOrMonitor uintptr
+	hProcess       uintptr
+}
 
 // OpenLocalFile opens any existing local file (PDF, Office doc, archive, image, log, etc.) using Windows' registered default application.
 func OpenLocalFile(filePath string) error {
@@ -276,41 +298,181 @@ func revealViaShellSelect(absPath string) error {
 }
 
 // OpenExternalURL opens a validated http/https source link in the system default browser (§4.2).
-// Uses STA-initialized ShellExecuteW (immune to rundll32 SW_HIDE / query-string truncation bugs on Windows 10/11),
-// then falls back to launching an installed browser executable directly or explorer.exe visibly.
+// Tier 1 resolves the user's real default browser exe from Windows UserChoice and invokes it directly
+// (completely immune to ShellExecuteW async CoUninitialize aborts and rundll32 SW_HIDE bugs).
+// Tier 2 falls back to synchronous ShellExecuteExW(SEE_MASK_NOASYNC) for Store/AppX/custom handlers.
+// Tier 3/4 fall back to installed Chromium/Firefox/Ego binaries and explorer.exe.
 func OpenExternalURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return errors.New("仅允许打开 http/https 来源链接")
 	}
 	target := u.String()
-	shellErr := openURLViaShellExecute(target)
-	if shellErr == nil {
+	// Permit the launched or existing browser process to come to the foreground on top of StarHelm.
+	const asfwAny = ^uintptr(0)
+	_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
+
+	var errs []string
+	if defExe := resolveDefaultBrowserWindows(u.Scheme); defExe != "" {
+		if err := startBrowserProcess(defExe, target); err == nil {
+			return nil
+		} else {
+			errs = append(errs, fmt.Sprintf("default(%s): %v", filepath.Base(defExe), err))
+		}
+	}
+	if err := openURLViaShellExecuteEx(target); err == nil {
 		return nil
+	} else {
+		errs = append(errs, err.Error())
 	}
 	if browserExe := findInstalledBrowserWindows(); browserExe != "" {
-		cmd := exec.Command(browserExe, target)
-		if err := cmd.Start(); err == nil {
-			go func() { _ = cmd.Wait() }()
+		if err := startBrowserProcess(browserExe, target); err == nil {
 			return nil
+		} else {
+			errs = append(errs, fmt.Sprintf("fallback(%s): %v", filepath.Base(browserExe), err))
 		}
 	}
 	cmd := exec.Command("explorer.exe", target)
 	if err := cmd.Start(); err == nil {
 		go func() { _ = cmd.Wait() }()
 		return nil
+	} else {
+		errs = append(errs, "explorer: "+err.Error())
 	}
-	return fmt.Errorf("无法自动拉起系统浏览器（%v），请复制授权链接手动在浏览器打开", shellErr)
+	return fmt.Errorf("无法自动拉起系统浏览器（%s），请复制授权链接手动在浏览器打开", strings.Join(errs, "; "))
 }
 
-func openURLViaShellExecute(target string) error {
+func startBrowserProcess(exePath, targetURL string) error {
+	cmd := exec.Command(exePath, targetURL)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Release child handle asynchronously; existing Chromium instances exit 0 quickly after IPC handoff.
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func resolveDefaultBrowserWindows(scheme string) string {
+	if scheme != "http" && scheme != "https" {
+		scheme = "https"
+	}
+	progID := readUserChoiceProgID(scheme)
+	if progID == "" && scheme == "http" {
+		progID = readUserChoiceProgID("https")
+	}
+	if progID != "" {
+		for _, root := range []struct {
+			key  registry.Key
+			path string
+		}{
+			{registry.CURRENT_USER, `Software\Classes\` + progID + `\shell\open\command`},
+			{registry.LOCAL_MACHINE, `Software\Classes\` + progID + `\shell\open\command`},
+			{registry.CLASSES_ROOT, progID + `\shell\open\command`},
+		} {
+			if rawCmd := readRegDefaultString(root.key, root.path); rawCmd != "" {
+				if exe := parseBrowserExeFromCommand(rawCmd); exe != "" {
+					return exe
+				}
+			}
+		}
+	}
+	if rawCmd := readRegDefaultString(registry.CLASSES_ROOT, scheme+`\shell\open\command`); rawCmd != "" {
+		if exe := parseBrowserExeFromCommand(rawCmd); exe != "" {
+			return exe
+		}
+	}
+	return ""
+}
+
+func readUserChoiceProgID(scheme string) string {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\Shell\Associations\UrlAssociations\`+scheme+`\UserChoice`, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue("ProgId")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(val)
+}
+
+func readRegDefaultString(root registry.Key, subkey string) string {
+	k, err := registry.OpenKey(root, subkey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue("")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(val)
+}
+
+func parseBrowserExeFromCommand(rawCmd string) string {
+	s := strings.TrimSpace(rawCmd)
+	if s == "" {
+		return ""
+	}
+	var exe string
+	if strings.HasPrefix(s, `"`) {
+		if end := strings.Index(s[1:], `"`); end > 0 {
+			exe = s[1 : 1+end]
+		}
+	} else {
+		low := strings.ToLower(s)
+		if idx := strings.Index(low, ".exe"); idx > 0 {
+			exe = s[:idx+4]
+		} else if fields := strings.Fields(s); len(fields) > 0 {
+			exe = fields[0]
+		}
+	}
+	exe = strings.TrimSpace(expandWindowsEnvVars(exe))
+	if exe == "" {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(exe))
+	switch base {
+	case "rundll32.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "openwith.exe", "explorer.exe", "iexplore.exe":
+		return ""
+	}
+	if fi, err := os.Stat(exe); err == nil && !fi.IsDir() {
+		return exe
+	}
+	return ""
+}
+
+func expandWindowsEnvVars(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '%' {
+			if j := strings.IndexByte(s[i+1:], '%'); j > 0 {
+				name := s[i+1 : i+1+j]
+				if val := os.Getenv(name); val != "" {
+					b.WriteString(val)
+					i += j + 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func openURLViaShellExecuteEx(target string) error {
 	errCh := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
-		// COINIT_APARTMENTTHREADED (0x2) | COINIT_DISABLE_OLE1DDE (0x4) is required by ShellExecuteW
-		// for modern Windows 10/11 AppUserModelID / Store / Edge / Chromium protocol handlers.
+		// COINIT_APARTMENTTHREADED (0x2) | COINIT_DISABLE_OLE1DDE (0x4) + SEE_MASK_NOASYNC (0x100)
+		// ensures ShellExecuteExW finishes COM/DelegateExecute activation BEFORE CoUninitialize runs.
 		hrInit, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|0x4)
 		if int32(hrInit) >= 0 {
 			defer procCoUninitialize.Call()
@@ -325,17 +487,21 @@ func openURLViaShellExecute(target string) error {
 			errCh <- err
 			return
 		}
-		const swShowNormal = 1
-		r, _, callErr := procShellExecuteW.Call(
-			0,
-			uintptr(unsafe.Pointer(verbPtr)),
-			uintptr(unsafe.Pointer(targetPtr)),
-			0,
-			0,
-			swShowNormal,
+		const (
+			seeMaskNoAsync  = 0x00000100
+			seeMaskFlagNoUI = 0x00000400
+			swShowNormal    = 1
 		)
-		if r <= 32 {
-			errCh <- fmt.Errorf("ShellExecuteW code=%d err=%v", r, callErr)
+		sei := shellExecuteInfoW{
+			cbSize: uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+			fMask:  seeMaskNoAsync | seeMaskFlagNoUI,
+			lpVerb: verbPtr,
+			lpFile: targetPtr,
+			nShow:  swShowNormal,
+		}
+		ok, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+		if ok == 0 {
+			errCh <- fmt.Errorf("ShellExecuteExW hInst=%d err=%v", sei.hInstApp, callErr)
 			return
 		}
 		errCh <- nil
@@ -353,6 +519,8 @@ func findInstalledBrowserWindows() string {
 			candidates = append(candidates, filepath.Join(base, rel))
 		}
 	}
+	add(pf, `Citro Labs\ego lite\Application\ego.exe`)
+	add(localApp, `Citro Labs\ego lite\Application\ego.exe`)
 	add(pf, `Google\Chrome\Application\chrome.exe`)
 	add(pf86, `Google\Chrome\Application\chrome.exe`)
 	add(localApp, `Google\Chrome\Application\chrome.exe`)
@@ -367,7 +535,7 @@ func findInstalledBrowserWindows() string {
 			return p
 		}
 	}
-	for _, name := range []string{"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"} {
+	for _, name := range []string{"ego.exe", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"} {
 		if p, err := exec.LookPath(name); err == nil && p != "" {
 			return p
 		}

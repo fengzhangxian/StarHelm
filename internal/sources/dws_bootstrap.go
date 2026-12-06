@@ -44,6 +44,7 @@ var (
 	dwsLoginCancel     context.CancelFunc
 	dwsInstallInFlight atomic.Bool
 	dwsURLRe           = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	dwsANSIRe          = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
 
 // ErrDWSLoginCancelled indicates the user cancelled an in-progress DingTalk dws QR login wait.
@@ -62,7 +63,8 @@ func CancelDWSLogin() bool {
 }
 
 func extractFirstHTTPURL(line string) string {
-	m := dwsURLRe.FindString(line)
+	clean := dwsANSIRe.ReplaceAllString(line, "")
+	m := dwsURLRe.FindString(clean)
 	if m == "" {
 		return ""
 	}
