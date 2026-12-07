@@ -684,6 +684,17 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   background: rgba(var(--warn-rgb), 0.15); border-color: rgba(var(--warn-rgb), 0.45); color: var(--warn);
 }
 .sb-qpill.active[data-quick-view="due"] .sb-qpill-cnt { color: var(--warn); }
+.sb-qpill.has-items[data-quick-view="split_parent"] .sb-qpill-cnt { color: #34d399; }
+[data-mode="light"] .sb-qpill.has-items[data-quick-view="split_parent"] .sb-qpill-cnt { color: #059669; }
+.sb-qpill.active[data-quick-view="split_parent"] {
+  background: rgba(52, 211, 153, 0.15); border-color: rgba(52, 211, 153, 0.42); color: #34d399;
+}
+.sb-qpill.active[data-quick-view="split_parent"] .sb-qpill-cnt { color: #34d399; }
+[data-mode="light"] .sb-qpill.active[data-quick-view="split_parent"],
+[data-mode="light"] .sb-qpill.active[data-quick-view="split_parent"] .sb-qpill-cnt {
+  background: rgba(5, 150, 105, 0.12); border-color: rgba(5, 150, 105, 0.36); color: #047857;
+}
+.sb-fp-item.is-full { grid-column: 1 / -1; }
 .sb-qpill.is-saved {
   flex: 0 1 auto; max-width: 100%; height: 22px; padding: 0 5px 0 8px; gap: 4px;
   border-color: var(--line-hi); margin-top: 1px;
@@ -6249,6 +6260,78 @@ body.has-open-dock .incoming-toast {
   border-radius: 4px; font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums;
   background: var(--accent-soft); color: var(--accent-text, var(--accent));
   border: 1px solid var(--accent-border); flex-shrink: 0; margin-left: 4px;
+}
+/* Split-origin & already-split badges (Sidebar, Session Header, Smart Strip) */
+.ri-split-badge {
+  display: inline-flex; align-items: center; padding: 0 5px; height: 16px;
+  border-radius: 4px; font-size: 10px; font-weight: 600; line-height: 1;
+  flex-shrink: 0; margin-left: 4px; white-space: nowrap;
+}
+.ri-split-badge.is-child {
+  background: rgba(167, 139, 250, 0.16);
+  color: #c4b5fd;
+  border: 1px solid rgba(167, 139, 250, 0.36);
+}
+.ri-split-badge.is-parent {
+  background: rgba(52, 211, 153, 0.14);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.32);
+}
+[data-mode="light"] .ri-split-badge.is-child {
+  background: rgba(124, 58, 237, 0.10);
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.28);
+}
+[data-mode="light"] .ri-split-badge.is-parent {
+  background: rgba(5, 150, 105, 0.10);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.28);
+}
+.sb-split-pill {
+  display: inline-flex; align-items: center; gap: 3px; height: 21px; padding: 0 7px;
+  border-radius: 5px; font-size: 11px; font-weight: 600; white-space: nowrap; flex-shrink: 0;
+}
+.sb-split-pill.is-child {
+  background: rgba(167, 139, 250, 0.15);
+  color: #c4b5fd;
+  border: 1px solid rgba(167, 139, 250, 0.36);
+}
+button.sb-split-pill.is-child { cursor: pointer; }
+button.sb-split-pill.is-child:hover { background: rgba(167, 139, 250, 0.24); }
+.sb-split-pill.is-parent {
+  background: rgba(52, 211, 153, 0.14);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.32);
+}
+[data-mode="light"] .sb-split-pill.is-child {
+  background: rgba(124, 58, 237, 0.10);
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.28);
+}
+[data-mode="light"] .sb-split-pill.is-parent {
+  background: rgba(5, 150, 105, 0.10);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.28);
+}
+.sm-split-origin-chip {
+  display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px;
+  border-radius: 6px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  background: rgba(167, 139, 250, 0.15);
+  color: #c4b5fd;
+  border: 1px solid rgba(167, 139, 250, 0.36);
+}
+button.sm-split-origin-chip.is-link { cursor: pointer; }
+button.sm-split-origin-chip.is-link:hover { background: rgba(167, 139, 250, 0.24); }
+[data-mode="light"] .sm-split-origin-chip {
+  background: rgba(124, 58, 237, 0.10);
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.28);
+}
+.btn.sm-mini-btn.is-split-secondary {
+  opacity: 0.78;
+}
+.btn.sm-mini-btn.is-split-secondary:hover {
+  opacity: 1;
 }
 
 /* Spatial Drag Zone 1: Eligible Sidebar Append Targets (0px layout shift via outline + GPU-only badge) */

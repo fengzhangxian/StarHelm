@@ -182,6 +182,12 @@
           <button type="button" class="sb-qpill" data-quick-view="pinned" title="一键仅看已置顶的任务">
             <span>★ 已置顶</span><span class="sb-qpill-cnt" id="sbQuickPinCnt">0</span>
           </button>
+          <button type="button" class="sb-qpill" data-quick-view="unsplit" title="一键仅看尚未拆分且非拆分子单的待评估任务，方便批量拆单">
+            <span>未拆分</span><span class="sb-qpill-cnt" id="sbQuickUnsplitCnt">0</span>
+          </button>
+          <button type="button" class="sb-qpill" data-quick-view="split_parent" title="一键仅看已拆分出子单的原需求，方便追踪协作进度">
+            <span>已拆分</span><span class="sb-qpill-cnt" id="sbQuickSplitDoneCnt">0</span>
+          </button>
         </div>
         <div id="sbSortPanel" class="sb-pop-panel">
           <div class="sb-pop-hd">
@@ -230,6 +236,15 @@
               <span>类型 / 分类</span>
               <select id="sbCatFilter" class="sb-mini-sel" aria-label="按类型或分类筛选">
                 <option value="all">全部类型</option>
+              </select>
+            </label>
+            <label class="sb-fp-item is-full">
+              <span>拆单状态</span>
+              <select id="sbSplitFilter" class="sb-mini-sel" aria-label="按拆单状态筛选">
+                <option value="all">全部拆单状态</option>
+                <option value="unsplit">未拆分（待评估原需求）</option>
+                <option value="split_parent">已拆分（已拆出子单的原需求）</option>
+                <option value="split_child">拆分子单（来自原需求拆分）</option>
               </select>
             </label>
           </div>

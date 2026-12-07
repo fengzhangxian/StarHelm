@@ -1188,11 +1188,28 @@
         </div>`;
     }
 
+    const splitOrigin = C()?.getTaskSplitOrigin?.(t) || null;
+    const splitChildCnt = C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : (Array.isArray(t.splitChildren) ? t.splitChildren.length : 0);
+    const originChipHtml = splitOrigin
+      ? (splitOrigin.parentTaskId
+        ? `<button type="button" class="sm-split-origin-chip is-link" data-sm-jump-task="${esc(splitOrigin.parentTaskId)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击跳回原需求`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''}</button>`
+        : splitOrigin.parentUrl
+          ? `<button type="button" class="sm-split-origin-chip is-link" data-open-url="${esc(splitOrigin.parentUrl)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击打开原需求`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''} ↗</button>`
+          : `<span class="sm-split-origin-chip" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''}</span>`)
+      : '';
+    const splitBtnLabel = splitOrigin
+      ? (splitChildCnt > 0 ? `继续细拆 (${splitChildCnt})` : '再次细拆')
+      : (splitChildCnt > 0 ? `继续拆单 (已拆 ${splitChildCnt})` : 'AI 智能拆单');
+    const splitBtnTitle = splitOrigin
+      ? '该任务已由原需求拆分而来，通常无需重复拆单；如确需进一步细拆仍可点击'
+      : (splitChildCnt > 0 ? `已拆出 ${splitChildCnt} 条子单，点击可补充拆解` : '识别 APP / 算法 / 后端职能并拆分云效子单');
+
     return `
       <div class="sm-inbox-strip" data-sm-inbox-strip="${esc(t.id)}">
         <div class="sm-inbox-strip-row">
           <span class="sm-muted" style="font-weight:600">智能预检</span>
-          <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}">${SM_ICONS.spark}<span>AI 智能拆单</span></button>
+          ${originChipHtml}
+          <button type="button" class="btn sm-mini-btn${splitOrigin ? ' is-split-secondary' : ''}" data-sm-open-split="${esc(t.id)}" title="${esc(splitBtnTitle)}">${SM_ICONS.spark}<span>${esc(splitBtnLabel)}</span></button>
           <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : `${SM_ICONS.search}<span>需求体检</span>`}</button>
           <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}">${SM_ICONS.link}<span>设置前置依赖</span></button>
           ${t.dependsOnTaskId ? `
