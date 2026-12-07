@@ -979,6 +979,7 @@ func (s *Scheduler) GetLiveOrStoredScreen(ctx context.Context, taskID string) st
 	if scr == "" {
 		scr = s.liveScreens[taskID]
 	}
+	delete(s.lastSentMainHash, taskID)
 	s.mu.Unlock()
 	if scr != "" {
 		return scr
@@ -989,6 +990,17 @@ func (s *Scheduler) GetLiveOrStoredScreen(ctx context.Context, taskID string) st
 		}
 	}
 	return ""
+}
+
+// ClearSentScreenHashes resets the dockOnly main-body hash tracker so the next frame after
+// window restore or client reconnect always sends a full authoritative terminal screen.
+func (s *Scheduler) ClearSentScreenHashes() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.lastSentMainHash)
+	s.mu.Unlock()
 }
 
 // EditTask applies comprehensive edits (title, description, notes, start/due dates, priority, tags, assignee, status, progress)
@@ -1283,6 +1295,37 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 			s.refreshTrayBadge(ctx)
 			s.emit("state:changed", nil)
 			return updated, errors.New(strings.Join(subErrs, "；"))
+		}
+	} else if statusChanged && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) && updated.Source != domain.SourceLocal && updated.ExternalID != "" && !sources.IsPureNativeDingTalk(*updated) {
+		// Explicit terminal status change via EditTask/Inspector: always sync completion/close via CloseRemoteTask
+		// (using official Dida365 complete_task / Yunxiao workflow transition) and record WritebackStatus for retryability!
+		rID, rName, wbErr := s.syncer.CloseRemoteTask(ctx, cfg, *updated, "", updated.SourceStatusID, updated.SourceStatus)
+		if wbErr != nil {
+			_, _ = s.store.UpdateTask(ctx, updated.ID, func(cur *domain.Task) (bool, error) {
+				cur.WritebackStatus = domain.WritebackFailed
+				cur.WritebackError = wbErr.Error()
+				return true, nil
+			})
+			if ref, rErr := s.store.GetTask(ctx, updated.ID); rErr == nil && ref != nil {
+				updated = ref
+			}
+			s.refreshTrayBadge(ctx)
+			s.emit("state:changed", nil)
+			return updated, wbErr
+		}
+		_, _ = s.store.UpdateTask(ctx, updated.ID, func(cur *domain.Task) (bool, error) {
+			cur.WritebackStatus = domain.WritebackSucceeded
+			cur.WritebackError = ""
+			if rID != "" {
+				cur.SourceStatusID = rID
+			}
+			if rName != "" {
+				cur.SourceStatus = rName
+			}
+			return true, nil
+		})
+		if ref, rErr := s.store.GetTask(ctx, updated.ID); rErr == nil && ref != nil {
+			updated = ref
 		}
 	} else if wbErr := s.syncer.UpdateRemoteTask(ctx, cfg, *updated); wbErr != nil {
 		s.emit("state:changed", nil)

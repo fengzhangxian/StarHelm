@@ -101,6 +101,7 @@ type Controller struct {
 	evalMu           sync.Mutex
 	evalNotify       chan struct{}
 	evalQueue        []AppEventPayload
+	evalVisDirty     bool
 	evalStateChanged bool
 	evalStateVersion uint64
 	evalScreens      map[string]queuedScreen
@@ -119,6 +120,7 @@ type Controller struct {
 	mu               sync.Mutex
 	lastTrayTip      string
 	onBeforeExit     func() bool
+	onVisRestored    func()
 }
 
 func NewController() *Controller {
@@ -194,6 +196,27 @@ func (c *Controller) SetTrayBehavior(minimize, close bool) {
 	c.closeToTray.Store(close)
 }
 
+func (c *Controller) SetOnVisibilityRestored(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onVisRestored = fn
+	c.mu.Unlock()
+}
+
+func (c *Controller) notifyVisibilityRestored() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	fn := c.onVisRestored
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (c *Controller) ShowAndFocus() {
 	if c.quitting.Load() {
 		return
@@ -202,6 +225,9 @@ func (c *Controller) ShowAndFocus() {
 		c.pendingShow.Store(true)
 		return
 	}
+	c.winVisible.Store(true)
+	c.notifyVisibilityRestored()
+	c.PushEvent("window:visibility", map[string]bool{"visible": true})
 	mygo.RunOnMain(func() {
 		if c.quitting.Load() {
 			return
@@ -424,6 +450,12 @@ func (c *Controller) UpdateTray(running, needsMe, review int) {
 func (c *Controller) popNextEvalEvent() (AppEventPayload, bool) {
 	for {
 		c.evalMu.Lock()
+		if c.evalVisDirty {
+			c.evalVisDirty = false
+			vis := c.winVisible.Load()
+			c.evalMu.Unlock()
+			return AppEventPayload{Event: "window:visibility", Payload: map[string]bool{"visible": vis}}, true
+		}
 		if len(c.evalQueue) > 0 {
 			ev := c.evalQueue[0]
 			c.evalQueue[0] = AppEventPayload{}
@@ -529,7 +561,64 @@ func (c *Controller) MarkVisible() {
 	if c == nil {
 		return
 	}
-	c.winVisible.Store(true)
+	if !c.winVisible.Swap(true) {
+		c.notifyVisibilityRestored()
+	}
+}
+
+func (c *Controller) enqueueTaskScreen(payload any) bool {
+	copied := map[string]any{}
+	key := "_default"
+	incomingPrepend := false
+	switch m := payload.(type) {
+	case map[string]any:
+		for k, v := range m {
+			copied[k] = v
+		}
+		if id, _ := m["taskId"].(string); id != "" {
+			key = id
+		}
+		if pr, _ := m["prepend"].(bool); pr {
+			incomingPrepend = true
+		}
+	case map[string]string:
+		for k, v := range m {
+			copied[k] = v
+		}
+		if id := m["taskId"]; id != "" {
+			key = id
+		}
+	}
+	if len(copied) == 0 {
+		return false
+	}
+	incomingDockOnly, _ := copied["dockOnly"].(bool)
+	c.evalMu.Lock()
+	prev, exists := c.evalScreens[key]
+	if !exists {
+		c.evalScreenOrder = append(c.evalScreenOrder, key)
+	}
+	prevDockOnly := false
+	if exists && prev.payload != nil {
+		prevDockOnly, _ = prev.payload["dockOnly"].(bool)
+	}
+	if exists && prev.payload != nil && !prevDockOnly && incomingDockOnly {
+		// NEVER let a lightweight dockOnly tick overwrite and discard a queued FULL screen frame!
+		if s, _ := copied["summary"].(string); s != "" {
+			prev.payload["summary"] = s
+		}
+		c.evalScreens[key] = queuedScreen{
+			payload: prev.payload,
+			prepend: prev.prepend || incomingPrepend,
+		}
+	} else {
+		c.evalScreens[key] = queuedScreen{
+			payload: copied,
+			prepend: prev.prepend || incomingPrepend,
+		}
+	}
+	c.evalMu.Unlock()
+	return true
 }
 
 // SetFocusedTask prioritizes queued task:screen IPC pushes for the currently focused task.
@@ -576,6 +665,18 @@ func (c *Controller) PushEvent(event string, payload any) {
 		return
 	}
 	c.startEvalWorker()
+	if event == "window:visibility" {
+		// Always coalesce visibility notifications to latest live c.winVisible so a stale {visible:false}
+		// queued during minimize/hide can NEVER race and freeze a restored/visible window!
+		c.evalMu.Lock()
+		c.evalVisDirty = true
+		c.evalMu.Unlock()
+		select {
+		case c.evalNotify <- struct{}{}:
+		default:
+		}
+		return
+	}
 	if event == "state:changed" {
 		var ver uint64
 		switch m := payload.(type) {
@@ -606,44 +707,11 @@ func (c *Controller) PushEvent(event string, payload any) {
 		}
 	}
 	if event == "task:screen" {
-		copied := map[string]any{}
-		key := "_default"
-		incomingPrepend := false
-		switch m := payload.(type) {
-		case map[string]any:
-			for k, v := range m {
-				copied[k] = v
+		if c.enqueueTaskScreen(payload) {
+			select {
+			case c.evalNotify <- struct{}{}:
+			default:
 			}
-			if id, _ := m["taskId"].(string); id != "" {
-				key = id
-			}
-			if pr, _ := m["prepend"].(bool); pr {
-				incomingPrepend = true
-			}
-		case map[string]string:
-			for k, v := range m {
-				copied[k] = v
-			}
-			if id := m["taskId"]; id != "" {
-				key = id
-			}
-		}
-		if len(copied) == 0 {
-			return
-		}
-		c.evalMu.Lock()
-		prev, exists := c.evalScreens[key]
-		if !exists {
-			c.evalScreenOrder = append(c.evalScreenOrder, key)
-		}
-		c.evalScreens[key] = queuedScreen{
-			payload: copied,
-			prepend: prev.prepend || incomingPrepend,
-		}
-		c.evalMu.Unlock()
-		select {
-		case c.evalNotify <- struct{}{}:
-		default:
 		}
 		return
 	}
@@ -856,6 +924,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		})
 		win.OnRestore(func() {
 			c.winVisible.Store(true)
+			c.notifyVisibilityRestored()
 			c.PushEvent("window:visibility", map[string]bool{"visible": true})
 		})
 		win.OnHide(func() {
@@ -865,11 +934,14 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		})
 		win.OnShow(func() {
 			c.winVisible.Store(true)
+			c.notifyVisibilityRestored()
 			c.PushEvent("window:visibility", map[string]bool{"visible": true})
 		})
 		win.OnFocus(func() {
 			c.winFocused.Store(true)
-			c.winVisible.Store(true)
+			if !c.winVisible.Swap(true) {
+				c.notifyVisibilityRestored()
+			}
 			c.PushEvent("window:visibility", map[string]bool{"visible": true})
 		})
 		win.OnBlur(func() {

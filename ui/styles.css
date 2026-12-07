@@ -1913,7 +1913,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 
 /* Dual-mode Send (Queue button, Stop-turn button + Persistent FIFO Queue Tray with Edit & Drag-Reorder) */
 .term-stop-btn {
-  height: 26px; padding: 0 9px; border-radius: 6px; flex-shrink: 0;
+  height: 28px; padding: 0 9px; border-radius: 6px; flex-shrink: 0;
   border: 1px solid rgba(239, 68, 68, 0.42);
   background: rgba(239, 68, 68, 0.14);
   color: #fca5a5; font-size: 11.5px; font-weight: 600;
@@ -1922,8 +1922,19 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 }
 .term-stop-btn:hover { background: rgba(239, 68, 68, 0.28); border-color: rgba(239, 68, 68, 0.72); color: #fff; }
 .term-stop-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.term-stop-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 20px; padding: 0 7px; border-radius: 5px;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5; font-family: var(--font-mono); font-size: 10.8px; font-weight: 600;
+  cursor: pointer; white-space: nowrap; line-height: 1;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.term-stop-pill:hover { background: rgba(239, 68, 68, 0.30); border-color: rgba(239, 68, 68, 0.72); color: #fff; }
+.term-stop-pill:disabled { opacity: 0.45; cursor: not-allowed; }
 .term-queue-btn {
-  height: 26px; padding: 0 9px; border-radius: 6px; flex-shrink: 0;
+  height: 28px; padding: 0 9px; border-radius: 6px; flex-shrink: 0;
   border: 1px solid rgba(148, 163, 184, 0.28);
   background: rgba(255, 255, 255, 0.05);
   color: #cbd5e1; font-size: 11.5px; font-weight: 500;
@@ -2053,8 +2064,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 
 /* Native Hairline Prompt Box (`> ...`, supports Shift+Enter multiline auto-grow!) */
 .term-prompt-box {
-  position: relative; display: flex; align-items: flex-end; gap: 10px;
-  padding: 10px 14px; min-height: 48px; background: rgba(0, 0, 0, 0.16);
+  position: relative; display: flex; align-items: flex-end; gap: 7px;
+  padding: 9px 14px; min-height: 46px; background: rgba(0, 0, 0, 0.16);
   border-top: 1px solid rgba(148, 163, 184, 0.22);
   border-bottom: 1px solid rgba(148, 163, 184, 0.22);
   transition: background 0.14s ease, border-color 0.14s ease;
@@ -2078,13 +2089,10 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .term-cmd-input:focus,
 .term-cmd-input:focus-visible { outline: none !important; box-shadow: none !important; }
 .term-cmd-input::placeholder { color: #94a3b8; }
-.term-dock.is-matrix .term-cmd-input:placeholder-shown { overflow-y: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.term-cmd-input:placeholder-shown { overflow-y: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .term-cmd-input::-webkit-scrollbar { width: 5px; }
 .term-cmd-input::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 3px; }
-.term-sending-tag {
-  font-size: 10.5px; color: #60a5fa; flex-shrink: 0; display: none; line-height: 28px;
-}
-.term-prompt-box.is-sending .term-sending-tag { display: inline; }
+.term-prompt-box.is-sending .term-send-btn { opacity: 0.68; }
 .term-att-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 28px; height: 28px; border-radius: 6px; flex-shrink: 0;
@@ -2573,8 +2581,10 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 [data-mode="light"] .term-act-line.is-spin,
 [data-mode="light"] .term-act-line.is-agent { color: var(--text-2); }
 [data-mode="light"] .term-act-dot { color: #059669; }
-[data-mode="light"] .term-stop-btn { border-color: rgba(220, 38, 38, 0.34); background: rgba(239, 68, 68, 0.08); color: #dc2626; }
-[data-mode="light"] .term-stop-btn:hover { background: #dc2626; border-color: #dc2626; color: #fff; }
+[data-mode="light"] .term-stop-btn,
+[data-mode="light"] .term-stop-pill { border-color: rgba(220, 38, 38, 0.34); background: rgba(239, 68, 68, 0.08); color: #dc2626; }
+[data-mode="light"] .term-stop-btn:hover,
+[data-mode="light"] .term-stop-pill:hover { background: #dc2626; border-color: #dc2626; color: #fff; }
 [data-mode="light"] .term-queue-btn { border-color: var(--line-hi); background: var(--surf-card); color: var(--text-2); }
 [data-mode="light"] .term-queue-btn:hover { background: var(--hover-rgba); border-color: var(--accent-border); color: var(--text-1); }
 [data-mode="light"] .task-queue-tray { background: var(--surf-sub); border-color: var(--line); }

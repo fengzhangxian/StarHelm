@@ -794,9 +794,10 @@ func (d *DidaAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettin
 	if stKey == "" {
 		stKey = strings.ToLower(strings.TrimSpace(task.SourceStatus))
 	}
+	wantComplete := false
 	switch stKey {
 	case "completed", "已完成":
-		inp["status"] = 2
+		wantComplete = true
 	case "abandoned", "已放弃":
 		inp["status"] = -1
 	case "undone", "未完成":
@@ -809,6 +810,32 @@ func (d *DidaAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettin
 	})
 	if err != nil {
 		return fmt.Errorf("双向同步更新滴答任务失败: %w", err)
+	}
+	if wantComplete {
+		projID := strings.TrimSpace(task.SourceProjectID)
+		if projID == "" {
+			if rawT, gErr := client.CallTool(ctx, "get_task_by_id", map[string]any{"task_id": task.ExternalID}); gErr == nil {
+				if objs := decodeJSONObjects(rawT, "task", "data", "result"); len(objs) > 0 {
+					projID = strings.TrimSpace(strAny(objs[0]["projectId"]))
+				}
+			}
+		}
+		if projID != "" {
+			if _, cErr := client.CallTool(ctx, "complete_task", map[string]any{
+				"project_id": projID,
+				"task_id":    task.ExternalID,
+			}); cErr != nil {
+				return fmt.Errorf("双向同步完成滴答任务失败: %w", cErr)
+			}
+		} else {
+			if _, cErr := client.CallTool(ctx, "update_task", map[string]any{
+				"task_id":         task.ExternalID,
+				"task":            map[string]any{"id": task.ExternalID, "status": 2},
+				"client_timezone": "Asia/Shanghai",
+			}); cErr != nil {
+				return fmt.Errorf("双向同步完成滴答任务失败: %w", cErr)
+			}
+		}
 	}
 	return nil
 }
@@ -1073,10 +1100,19 @@ func (d *DidaAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSetting
 	if ep == "" {
 		return "", "", errors.New("未配置滴答清单 MCP 端点")
 	}
-	if task.SourceProjectID == "" || task.ExternalID == "" {
+	projID := strings.TrimSpace(task.SourceProjectID)
+	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	if projID == "" && strings.TrimSpace(task.ExternalID) != "" {
+		if rawT, gErr := client.CallTool(ctx, "get_task_by_id", map[string]any{"task_id": task.ExternalID}); gErr == nil {
+			if objs := decodeJSONObjects(rawT, "task", "data", "result"); len(objs) > 0 {
+				projID = strings.TrimSpace(strAny(objs[0]["projectId"]))
+			}
+		}
+	}
+	if projID == "" || strings.TrimSpace(task.ExternalID) == "" {
 		return "", "", errors.New("缺少滴答清单 project_id 或 task_id")
 	}
-	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	task.SourceProjectID = projID
 	if cleanNote := StripInternalStationTag(note); cleanNote != "" {
 		if _, err := client.CallTool(ctx, "add_comment", map[string]any{
 			"project_id": task.SourceProjectID,

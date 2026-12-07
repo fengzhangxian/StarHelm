@@ -2346,6 +2346,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.lastSidebarStructSig = '';
       ui.lastFocusSig = '';
     }
+    // Preserve client-side _liveMainHash / _liveDockScreen when snapshot carries the same liveScreen
+    // so subsequent dockOnly ticks stay matched without redundant full getTaskScreen re-fetches.
+    const prevTaskById = new Map(prevTasks.map(pt => [pt.id, pt]));
+    for (const nt of (snap.tasks || [])) {
+      const pt = prevTaskById.get(nt.id);
+      if (pt && pt._liveMainHash && pt.liveScreen && nt.liveScreen === pt.liveScreen) {
+        nt._liveMainHash = pt._liveMainHash;
+        if (pt._liveDockScreen !== undefined && pt._liveDockForMainHash === pt._liveMainHash) {
+          nt._liveDockScreen = pt._liveDockScreen;
+          nt._liveDockForMainHash = pt._liveDockForMainHash;
+        }
+      }
+    }
+    ui._lastLiveEventAt = Date.now();
     ui.snap = snap;
     applyAppearance(snap.settings);
     if (!ui.selectedId || !snap.tasks.some(t => t.id === ui.selectedId)) {
@@ -7303,16 +7317,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box" id="termPromptBox">
             <span class="term-prompt-glyph">&gt;</span>
-            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="输入消息或 / 查看命令（Enter 立即发送，Ctrl+Enter 排队，Shift+Enter 换行）" autocomplete="off">${esc(termDraft)}</textarea>
-            <span class="term-sending-tag">发送中…</span>
+            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="输入消息或 / 命令（Enter 立即发送 · Ctrl+Enter 排队 · Shift+Enter 换行）" autocomplete="off">${esc(termDraft)}</textarea>
             <button type="button" class="term-att-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
-            ${isRunning ? `<button type="button" class="term-stop-btn" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">停止</button>` : ''}
             <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" id="btnTermCmdSend" title="立即发送给智能体（Enter）">立即发送</button>
           </div>
           <div class="term-hint-row" id="termHintRow">
             <div class="term-hint-l">
-              <button type="button" class="term-hint-act" id="btnTermHintLeft" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" title="点击执行或展开快捷键">${esc(leftHint)}</button>
+              ${isRunning
+                ? `<button type="button" class="term-stop-pill" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">■ 停止本轮 (Esc)</button>`
+                : `<button type="button" class="term-hint-act" id="btnTermHintLeft" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" title="点击执行或展开快捷键">${esc(leftHint)}</button>`}
               <button type="button" class="term-hint-act" id="btnToggleTermKeys" title="展开/收起快捷键按钮">${ICONS.kbd}<span>快捷键</span></button>
             </div>
             <div class="term-hint-r">
@@ -9968,14 +9982,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="term-prompt-box" data-m-prompt-box="${esc(t.id)}">
             <span class="term-prompt-glyph">&gt;</span>
             <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）" autocomplete="off">${esc(draft)}</textarea>
-            <span class="term-sending-tag">发送中…</span>
-            ${isRunning ? `<button type="button" class="term-stop-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">停止</button>` : ''}
             <button type="button" class="term-queue-btn" data-m-term-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}" title="立即发送（Enter）">发送</button>
           </div>
           <div class="term-hint-row">
             <div class="term-hint-l">
-              <button type="button" class="term-hint-act" data-m-hint-l="${esc(t.id)}" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" data-target-task="${esc(t.id)}">${esc(leftHint)}</button>
+              ${isRunning
+                ? `<button type="button" class="term-stop-pill" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">■ 停止本轮 (Esc)</button>`
+                : `<button type="button" class="term-hint-act" data-m-hint-l="${esc(t.id)}" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" data-target-task="${esc(t.id)}">${esc(leftHint)}</button>`}
               <button type="button" class="term-hint-act" data-m-toggle-keys="${esc(t.id)}">${ICONS.kbd}<span>快捷键</span></button>
             </div>
             <div class="term-hint-r">
@@ -14811,7 +14825,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const clT = e.target.closest('[data-open-close-task]');
     if (clT) {
       const t = (ui.snap.tasks || []).find(x => x.id === clT.dataset.openCloseTask);
-      if (t) openCloseTaskModal(t);
+      if (t) {
+        if (t.st === 'review') {
+          openCloseTaskModal(t, { mode: 'accept', writeback: true, note: cleanLegacyWritebackText(t.wb || '') });
+        } else {
+          openCloseTaskModal(t);
+        }
+      }
       return;
     }
     if (id === 'closeCloseTask' || id === 'cancelCloseTask') { closeModalLayer($('#closeTaskModal')); return; }
@@ -23603,8 +23623,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (event === 'window:visibility') {
       const visible = Boolean(payload?.visible);
-      document.documentElement.dataset.winHidden = String(!visible);
-      if (!visible) clearMatrixConnectors();
+      // Never let a stale {visible:false} freeze a window that the browser already reports as focused/actively used!
+      const recentlyActive = Boolean(ui._recentUserInputAt && (Date.now() - ui._recentUserInputAt < 5000));
+      const effectiveVisible = visible || Boolean(document.hasFocus?.()) || (!document.hidden && recentlyActive);
+      document.documentElement.dataset.winHidden = String(!effectiveVisible);
+      if (!effectiveVisible) clearMatrixConnectors();
       else { triggerVisibilityCatchUp(); if (ui.canvasMode === 'matrix') scheduleMatrixLinks(); }
       return;
     }
@@ -23684,8 +23707,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (t) {
         const wasStalled = Boolean(t.stalled);
         t.stalled = false;
+        ui._lastLiveEventAt = Date.now();
         if (payload.dockOnly === true) {
-          const hashMismatch = Boolean(payload.mainHash && t._liveMainHash && payload.mainHash !== t._liveMainHash);
+          const hashMismatch = Boolean(payload.mainHash && payload.mainHash !== t._liveMainHash);
           const missingBase = !String(t.liveScreen || '').trim();
           if (hashMismatch || missingBase) {
             if (!ui._dockHydrateAt) ui._dockHydrateAt = Object.create(null);
@@ -23898,6 +23922,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     if (document.documentElement.dataset.winHidden === 'true') return;
+    ui._lastLiveEventAt = Date.now();
     if (event === 'state:changed') {
       const evVer = Number(payload?.v || 0);
       if (evVer > 0 && evVer <= (ui.appliedStateVersion || 0)) return;
@@ -23950,8 +23975,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   let lastClockStr = '';
+  let _lastLiveWatchdogAt = 0;
+  function healWinHiddenIfVisible(forceCatchUp) {
+    ui._recentUserInputAt = Date.now();
+    if (document.documentElement.dataset.winHidden === 'true' && !document.hidden) {
+      document.documentElement.dataset.winHidden = 'false';
+      triggerVisibilityCatchUp();
+      const activeTid = getActiveFocusSyncTaskId();
+      if (activeTid) notifyBackendFocusTask(activeTid, true);
+      if (ui.canvasMode === 'matrix') scheduleMatrixLinks();
+      return true;
+    }
+    if (forceCatchUp && !document.hidden) {
+      triggerVisibilityCatchUp();
+    }
+    return false;
+  }
+  ['pointerdown', 'keydown', 'wheel'].forEach(evName => {
+    window.addEventListener(evName, () => { healWinHiddenIfVisible(false); }, { passive: true, capture: true });
+  });
   setInterval(() => {
-    if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
+    if (document.hidden) return;
+    if (document.documentElement.dataset.winHidden === 'true') {
+      if (document.hasFocus?.()) {
+        healWinHiddenIfVisible(true);
+      } else {
+        return;
+      }
+    }
     const nowClock = new Date().toTimeString().slice(0, 5);
     if (nowClock !== lastClockStr) {
       lastClockStr = nowClock;
@@ -23960,11 +24011,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const tasks = ui.snap?.tasks;
     if (!tasks || !tasks.length) return;
+    let hasRunning = false;
     const sbRoot = $('#sbScroll');
     const mxRoot = ui.canvasMode === 'matrix' ? $('#matrixWrap') : null;
     for (let i = 0; i < tasks.length; i++) {
       const t = tasks[i];
       if (t.st === 'running') {
+        hasRunning = true;
         t.sec = (t.sec || 0) + 1;
         if (!t.stalled) {
           const sel = `[data-tm="${CSS.escape(t.id)}"]`;
@@ -23972,6 +24025,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (sbRoot) sbRoot.querySelectorAll(sel).forEach(el => { el.textContent = val; });
           if (mxRoot) mxRoot.querySelectorAll(sel).forEach(el => { el.textContent = val; });
         }
+      }
+    }
+    // Lightweight stall watchdog: if running tasks received zero live backend events for >12s while visible,
+    // silently pull a fresh snapshot & wake focused task stream so the UI can never stay frozen!
+    if (hasRunning) {
+      const nowMs = Date.now();
+      const silentMs = nowMs - (ui._lastLiveEventAt || 0);
+      if (silentMs > 12000 && nowMs - _lastLiveWatchdogAt > 12000) {
+        _lastLiveWatchdogAt = nowMs;
+        refreshSnapshot();
+        const activeTid = getActiveFocusSyncTaskId();
+        if (activeTid) notifyBackendFocusTask(activeTid, true);
       }
     }
   }, 1000);
@@ -23987,6 +24052,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function notifyBackendFocusTask(taskId, force = false) {
     const tid = String(taskId || '').trim();
     const now = Date.now();
+    if (tid && document.documentElement.dataset.winHidden === 'true' && !document.hidden) {
+      document.documentElement.dataset.winHidden = 'false';
+      triggerVisibilityCatchUp();
+    }
     if (!force && tid === _lastFocusSyncId) return;
     if (force && tid === _lastFocusSyncId && now - _lastFocusSyncAt < 500) return;
     _lastFocusSyncId = tid;

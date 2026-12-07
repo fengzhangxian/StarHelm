@@ -37,12 +37,13 @@ type dingTalkWorker struct {
 	runSig       string
 	running      bool
 	streamWG     *sync.WaitGroup
-	lastSyncAt   string
-	lastError    string
-	lastEngine   string
-	handledCount int
-	createdCount int
-	logs         []domain.DingTalkIntakeLog
+	lastSyncAt     string
+	lastError      string
+	pollFailStreak int
+	lastEngine     string
+	handledCount   int
+	createdCount   int
+	logs           []domain.DingTalkIntakeLog
 
 	cacheMu        sync.Mutex
 	cfgCache       domain.AppSettings
@@ -186,6 +187,52 @@ func (w *dingTalkWorker) appendLog(entry domain.DingTalkIntakeLog) {
 	if len(w.logs) > 12 {
 		w.logs = w.logs[:12]
 	}
+	w.mu.Unlock()
+}
+
+func isLikelyTransientDingTalkErr(errMsg string) bool {
+	low := strings.ToLower(strings.TrimSpace(errMsg))
+	if low == "" {
+		return false
+	}
+	for _, authTok := range []string{"unauthorized", "401", "forbidden", "403", "token", "login", "not logged", "未登录", "登录失效", "无权限", "未检测到本机 dws"} {
+		if strings.Contains(low, authTok) {
+			return false
+		}
+	}
+	for _, tok := range []string{"exit status 1", "超时", "timeout", "timed out", "deadline exceeded", "connection reset", "eof", "temporarily unavailable", "broken pipe", "监听中断", "监听异常退出"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordRuntimeError debounces transient high-CPU / network dws hiccups during background polling
+// so a single transient timeout never flashes a red "钉钉实时监听异常" popup while the stream is healthy.
+// Auth/config errors and manual syncs surface immediately.
+func (w *dingTalkWorker) recordRuntimeError(errMsg string, immediate bool) {
+	errMsg = strings.TrimSpace(errMsg)
+	if errMsg == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if immediate || !isLikelyTransientDingTalkErr(errMsg) {
+		w.pollFailStreak = 0
+		w.lastError = errMsg
+		return
+	}
+	w.pollFailStreak++
+	if w.pollFailStreak >= 3 {
+		w.lastError = errMsg
+	}
+}
+
+func (w *dingTalkWorker) clearRuntimeError() {
+	w.mu.Lock()
+	w.pollFailStreak = 0
+	w.lastError = ""
 	w.mu.Unlock()
 }
 
@@ -560,14 +607,15 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 		stderrMu.Lock()
 		errHint := lastStderrLine
 		stderrMu.Unlock()
+		if time.Since(started) > time.Minute {
+			w.mu.Lock()
+			w.pollFailStreak = 0
+			w.mu.Unlock()
+		}
 		if errHint != "" && time.Since(started) < time.Minute {
-			w.mu.Lock()
-			w.lastError = fmt.Sprintf("dws %s 监听中断: %s", kind, errHint)
-			w.mu.Unlock()
+			w.recordRuntimeError(fmt.Sprintf("dws %s 监听中断: %s", kind, errHint), false)
 		} else if waitErr != nil && time.Since(started) < 20*time.Second {
-			w.mu.Lock()
-			w.lastError = fmt.Sprintf("dws %s 监听异常退出: %v", kind, waitErr)
-			w.mu.Unlock()
+			w.recordRuntimeError(fmt.Sprintf("dws %s 监听异常退出: %v", kind, waitErr), false)
 		}
 		if time.Since(started) > time.Minute {
 			backoff = 5 * time.Second
@@ -1110,13 +1158,12 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 	msgs, err := sources.FetchDingTalkAtMeRecent(ctx, cfg, atMeDays)
 	w.mu.Lock()
 	w.lastSyncAt = now.Local().Format("15:04:05")
+	w.mu.Unlock()
 	if err != nil {
-		w.lastError = err.Error()
-		w.mu.Unlock()
+		w.recordRuntimeError(err.Error(), manual)
 		return 0, err
 	}
-	w.lastError = ""
-	w.mu.Unlock()
+	w.clearRuntimeError()
 
 	// Build a single in-memory snapshot of DingTalk tasks + persisted processed msgIDs
 	allTasks, _ := w.sched.store.ListTasksLight(ctx)
@@ -1182,10 +1229,9 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 		recentConvs, cErr := sources.FetchDingTalkRecentConversations(ctx, cfg, sinceConv)
 		if cErr != nil {
 			convFetchErr = true
-			w.mu.Lock()
-			w.lastError = cErr.Error()
-			w.mu.Unlock()
+			w.recordRuntimeError(cErr.Error(), manual)
 		} else {
+			w.clearRuntimeError()
 			for _, c := range recentConvs {
 				w.rememberCIDName(c.CID, c.Name)
 				if c.CID != "" && c.Type != "" {
@@ -1819,8 +1865,9 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			w.sched.closeDesktopSessionForTask(ctx, *updatedTask)
 		}
 		commitDone()
-		// Mirror closure / completion comment back to Dida365 so next sync won't revert SourceStatus to "未完成"!
-		if cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !sources.IsPureNativeDingTalk(*updatedTask) {
+		// Mirror closure / completion comment back to Dida365 so next sync won't revert SourceStatus to "未完成",
+		// and surface any remote sync failure via WritebackStatus so the user can retry with 1 click!
+		if strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !sources.IsPureNativeDingTalk(*updatedTask) {
 			taskCopy := *updatedTask
 			noteCopy := note
 			closeNow := closedDirectly
@@ -1829,7 +1876,25 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 				bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
 				if closeNow {
-					_, _, _ = w.sched.syncer.CloseRemoteTask(bgCtx, cfg, taskCopy, noteCopy, "completed", "已完成")
+					rID, rName, wbErr := w.sched.syncer.CloseRemoteTask(bgCtx, cfg, taskCopy, noteCopy, "completed", "已完成")
+					_, _ = w.sched.store.UpdateTask(bgCtx, taskCopy.ID, func(cur *domain.Task) (bool, error) {
+						if wbErr != nil {
+							cur.WritebackStatus = domain.WritebackFailed
+							cur.WritebackError = wbErr.Error()
+							return true, nil
+						}
+						cur.WritebackStatus = domain.WritebackSucceeded
+						cur.WritebackError = ""
+						if rID != "" {
+							cur.SourceStatusID = rID
+						}
+						if rName != "" {
+							cur.SourceStatus = rName
+						}
+						return true, nil
+					})
+					w.sched.refreshTrayBadge(bgCtx)
+					w.sched.emit("state:changed", nil)
 				} else if !skipDupRemoteCmt {
 					_, _ = w.sched.syncer.AddRemoteComment(bgCtx, cfg, taskCopy, noteCopy)
 				}

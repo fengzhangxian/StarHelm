@@ -132,6 +132,42 @@ func TestEvalEventPriorityCoalescing(t *testing.T) {
 	}
 }
 
+func TestEvalScreenCoalescingNeverDropsFullFrameBehindDockOnly(t *testing.T) {
+	c := NewController()
+	if !c.enqueueTaskScreen(map[string]any{"taskId": "t1", "screen": "full screen body", "mainHash": "H2"}) {
+		t.Fatal("expected full frame enqueue")
+	}
+	// Simulate a 16ms dockOnly tick arriving before the queued full frame has been popped.
+	if !c.enqueueTaskScreen(map[string]any{"taskId": "t1", "dockOnly": true, "mainHash": "H2", "dockScreen": "spinner", "summary": "Working..."}) {
+		t.Fatal("expected dockOnly tick enqueue")
+	}
+
+	// Also verify visibility coalescing always emits the latest live winVisible value!
+	c.winVisible.Store(false)
+	c.evalMu.Lock()
+	c.evalVisDirty = true
+	c.evalMu.Unlock()
+	c.winVisible.Store(true)
+
+	evVis, okVis := c.popNextEvalEvent()
+	if !okVis || evVis.Event != "window:visibility" {
+		t.Fatalf("expected coalesced window:visibility first, got %+v ok=%v", evVis, okVis)
+	}
+	visMap, _ := evVis.Payload.(map[string]bool)
+	if !visMap["visible"] {
+		t.Fatalf("expected visibility event to reflect latest live winVisible=true, got %+v", visMap)
+	}
+
+	evScr, okScr := c.popNextEvalEvent()
+	if !okScr || evScr.Event != "task:screen" {
+		t.Fatalf("expected task:screen, got %+v ok=%v", evScr, okScr)
+	}
+	m, _ := evScr.Payload.(map[string]any)
+	if m["dockOnly"] == true || m["screen"] != "full screen body" || m["summary"] != "Working..." {
+		t.Fatalf("full frame must never be overwritten by dockOnly tick, got %+v", m)
+	}
+}
+
 func TestResolveWebViewUserDataFallbackWhenLocked(t *testing.T) {
 	tmp := t.TempDir()
 	lockDir := filepath.Join(tmp, "星舵 StarHelm", "WebView2", "EBWebView", "Default")

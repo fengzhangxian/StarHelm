@@ -292,3 +292,39 @@ func TestDingTalkHealthBlockersAndSourceSync(t *testing.T) {
 		t.Fatalf("expected healthy DingTalk with auto UserName, got issues=%+v src=%+v", issues, synced[0])
 	}
 }
+
+func TestDingTalkWorkerDebouncesTransientPollErrors(t *testing.T) {
+	w := &dingTalkWorker{}
+	// 1-2 transient high-CPU timeouts during background poll must NOT alarm the UI!
+	w.recordRuntimeError("dws chat +recent-conversations 失败: exit status 1", false)
+	if w.lastError != "" {
+		t.Fatalf("1st transient failure must be debounced, got lastError=%q", w.lastError)
+	}
+	w.recordRuntimeError("dws chat +recent-conversations 超时（本机高负载或网络波动，稍后将自动重试）", false)
+	if w.lastError != "" {
+		t.Fatalf("2nd transient failure must still be debounced, got lastError=%q", w.lastError)
+	}
+	// A healthy poll clears the streak cleanly
+	w.clearRuntimeError()
+	w.recordRuntimeError("dws chat +recent-conversations 失败: exit status 1", false)
+	if w.lastError != "" {
+		t.Fatalf("streak should reset after clearRuntimeError, got lastError=%q", w.lastError)
+	}
+	// 3 consecutive transient failures DO surface the error
+	w.recordRuntimeError("dws chat +recent-conversations 失败: exit status 1", false)
+	w.recordRuntimeError("dws chat +recent-conversations 失败: exit status 1", false)
+	if w.lastError == "" {
+		t.Fatalf("expected 3 consecutive transient failures to surface lastError")
+	}
+	// Real auth error or manual sync error surfaces immediately on 1st failure
+	w.clearRuntimeError()
+	w.recordRuntimeError("dws chat +recent-conversations 失败: 401 unauthorized token expired", false)
+	if w.lastError == "" {
+		t.Fatalf("expected auth error to surface immediately without debounce")
+	}
+	w.clearRuntimeError()
+	w.recordRuntimeError("dws chat +recent-conversations 失败: exit status 1", true)
+	if w.lastError == "" {
+		t.Fatalf("expected manual sync error to surface immediately")
+	}
+}

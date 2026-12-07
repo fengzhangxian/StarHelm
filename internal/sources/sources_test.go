@@ -1828,3 +1828,106 @@ func TestDescribeSourceMetaDiffExplicitAndNoFalseAlarms(t *testing.T) {
 		t.Fatalf("expected real due-date change notice NOT to be cleared")
 	}
 }
+
+func TestSyncerReopenClearsWritebackLedgerForSecondWriteback(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	adapter := &fakeAdapter{
+		id:   "dida365",
+		name: "滴答清单",
+		items: []domain.Task{{
+			Source:          domain.SourceDida,
+			ExternalID:      "dida_reopen_1",
+			SourceProjectID: "proj_1",
+			Title:           "重开任务二次回写测试",
+			SourceStatus:    "未完成",
+			SourceStatusID:  "undone",
+		}},
+	}
+	syncer := NewSyncer(st, adapter)
+	cfg := domain.DefaultSettings()
+	ctx := context.Background()
+
+	// 1. Initial sync pulls open task
+	syncer.SyncAll(ctx, cfg)
+	t1, _ := st.FindByExternalID(ctx, domain.SourceDida, "dida_reopen_1")
+	if t1 == nil {
+		t.Fatal("expected synced task")
+	}
+
+	// 2. Complete & writeback #1 -> adapter.wbCount == 1
+	if _, err := syncer.Writeback(ctx, cfg, *t1, "第一次完成"); err != nil {
+		t.Fatalf("first writeback: %v", err)
+	}
+	if adapter.wbCount != 1 {
+		t.Fatalf("expected 1 writeback call, got %d", adapter.wbCount)
+	}
+	_, _ = st.UpdateTask(ctx, t1.ID, func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusDone
+		cur.SourceStatus = "已完成"
+		cur.SourceStatusID = "completed"
+		cur.WritebackStatus = domain.WritebackSucceeded
+		cur.WritebackKey = string(cur.Source) + ":" + cur.ExternalID + ":" + cur.ID
+		return true, nil
+	})
+
+	// 3. Remote reopens task -> SyncAll returns it to StatusInbox AND clears writeback_ledger!
+	syncer.SyncAll(ctx, cfg)
+	reopened, _ := st.GetTask(ctx, t1.ID)
+	if reopened == nil || reopened.Status != domain.StatusInbox || reopened.WritebackKey != "" {
+		t.Fatalf("expected reopened inbox task with cleared writeback key, got %+v", reopened)
+	}
+
+	// 4. Complete & writeback #2 -> MUST actually invoke adapter again (wbCount == 2, never silently skipped)!
+	if _, err := syncer.Writeback(ctx, cfg, *reopened, "第二次完成"); err != nil {
+		t.Fatalf("second writeback after reopen: %v", err)
+	}
+	if adapter.wbCount != 2 {
+		t.Fatalf("expected 2nd writeback call after remote reopen, got %d", adapter.wbCount)
+	}
+}
+
+func TestDidaUpdateRemoteTaskCallsCompleteTaskOnCompleted(t *testing.T) {
+	var calledTools []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		method, _ := req["method"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		if method == "initialize" {
+			w.Header().Set("Mcp-Session-Id", "sess-complete-1")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+			return
+		}
+		if method == "tools/call" {
+			params, _ := req["params"].(map[string]any)
+			name, _ := params["name"].(string)
+			calledTools = append(calledTools, name)
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}`))
+	}))
+	defer srv.Close()
+
+	cfg := domain.DefaultSettings()
+	cfg.DidaEndpoint = srv.URL
+	cfg.DidaToken = "tok"
+	adapter := &DidaAdapter{}
+	err := adapter.UpdateRemoteTask(context.Background(), cfg, domain.Task{
+		Source:          domain.SourceDida,
+		ExternalID:      "ext_done_1",
+		SourceProjectID: "proj_done_1",
+		Title:           "通过状态编辑完成滴答任务",
+		SourceStatusID:  "completed",
+		SourceStatus:    "已完成",
+	})
+	if err != nil {
+		t.Fatalf("UpdateRemoteTask completed: %v", err)
+	}
+	if len(calledTools) != 2 || calledTools[0] != "update_task" || calledTools[1] != "complete_task" {
+		t.Fatalf("expected [update_task complete_task], got %v", calledTools)
+	}
+}

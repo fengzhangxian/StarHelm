@@ -1076,6 +1076,35 @@ func decodeDingTalkObjects(raw []byte, cmdErr error, keys ...string) ([]map[stri
 	return nil, nil
 }
 
+func isTransientDWSCmdErr(cCtx context.Context, out []byte, err error) bool {
+	if err == nil {
+		return false
+	}
+	if cCtx != nil && cCtx.Err() == context.DeadlineExceeded {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(string(out)) + " " + err.Error())
+	// Never treat explicit auth/login/permission errors as transient!
+	for _, authTok := range []string{"unauthorized", "401", "forbidden", "403", "token", "login", "not logged", "未登录", "登录失效", "无权限", "invalid_grant"} {
+		if strings.Contains(low, authTok) {
+			return false
+		}
+	}
+	for _, tok := range []string{"timeout", "timed out", "deadline exceeded", "exit status 1", "connection reset", "eof", "temporarily unavailable", "broken pipe", "i/o timeout"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatDWSCmdErr(cmdLabel string, cCtx context.Context, decErr error) error {
+	if cCtx != nil && cCtx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("%s 超时（本机高负载或网络波动，稍后将自动重试）", cmdLabel)
+	}
+	return fmt.Errorf("%s 失败: %w", cmdLabel, decErr)
+}
+
 // FetchDingTalkAtMeRecent fetches recent @me messages from the last N days via `dws chat +at-me`.
 func FetchDingTalkAtMeRecent(ctx context.Context, cfg domain.AppSettings, days int) ([]DingTalkEventMeta, error) {
 	bin := FindDWSBinary(cfg.DWSPath)
@@ -1085,23 +1114,39 @@ func FetchDingTalkAtMeRecent(ctx context.Context, cfg domain.AppSettings, days i
 	if days < 1 {
 		days = 1
 	}
-	cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cCtx, bin, "chat", "+at-me", "--days", strconv.Itoa(days), "-f", "json")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.CombinedOutput()
-	objs, decErr := decodeDingTalkObjects(out, err, "messages", "items", "list", "result", "data")
-	if decErr != nil {
-		return nil, fmt.Errorf("dws chat +at-me 失败: %w", decErr)
-	}
-	res := make([]DingTalkEventMeta, 0, len(objs))
-	for _, o := range objs {
-		m := ExtractDingTalkEventMeta(o, cfg.DingTalkSelfAliases, cfg.DingTalkSelfOpenID)
-		if m.MsgID != "" || m.Text != "" || m.IsFileOrMedia {
-			res = append(res, m)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, lastErr
+			case <-time.After(2 * time.Second):
+			}
+		}
+		cCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		cmd := exec.CommandContext(cCtx, bin, "chat", "+at-me", "--days", strconv.Itoa(days), "-f", "json")
+		sysutil.ConfigureCmdLifecycle(cmd)
+		out, err := cmd.CombinedOutput()
+		objs, decErr := decodeDingTalkObjects(out, err, "messages", "items", "list", "result", "data")
+		if decErr == nil {
+			cancel()
+			res := make([]DingTalkEventMeta, 0, len(objs))
+			for _, o := range objs {
+				m := ExtractDingTalkEventMeta(o, cfg.DingTalkSelfAliases, cfg.DingTalkSelfOpenID)
+				if m.MsgID != "" || m.Text != "" || m.IsFileOrMedia {
+					res = append(res, m)
+				}
+			}
+			return res, nil
+		}
+		lastErr = formatDWSCmdErr("dws chat +at-me", cCtx, decErr)
+		retryable := attempt == 0 && ctx.Err() == nil && isTransientDWSCmdErr(cCtx, out, decErr)
+		cancel()
+		if !retryable {
+			break
 		}
 	}
-	return res, nil
+	return nil, lastErr
 }
 
 // DingTalkConversationSummary represents a conversation returned by `dws chat +recent-conversations`.
@@ -1215,21 +1260,38 @@ func FetchDingTalkRecentConversations(ctx context.Context, cfg domain.AppSetting
 		since = time.Now().Add(-4 * time.Hour)
 	}
 	startStr := since.Local().Truncate(time.Second).Format("2006-01-02 15:04:05")
-	cCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cCtx, bin, "chat", "+recent-conversations",
-		"--start", startStr,
-		"--limit", "100",
-		"--page-limit", "3",
-		"--total-timeout", "20",
-		"-f", "json",
-	)
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.CombinedOutput()
-	if _, decErr := decodeDingTalkObjects(out, err, "conversations", "items", "list", "result", "data"); decErr != nil {
-		return nil, fmt.Errorf("dws chat +recent-conversations 失败: %w", decErr)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, lastErr
+			case <-time.After(2 * time.Second):
+			}
+		}
+		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		cmd := exec.CommandContext(cCtx, bin, "chat", "+recent-conversations",
+			"--start", startStr,
+			"--limit", "100",
+			"--page-limit", "3",
+			"--total-timeout", "30",
+			"-f", "json",
+		)
+		sysutil.ConfigureCmdLifecycle(cmd)
+		out, err := cmd.CombinedOutput()
+		if _, decErr := decodeDingTalkObjects(out, err, "conversations", "items", "list", "result", "data"); decErr == nil {
+			cancel()
+			return ParseDingTalkRecentConversations(out), nil
+		} else {
+			lastErr = formatDWSCmdErr("dws chat +recent-conversations", cCtx, decErr)
+			retryable := attempt == 0 && ctx.Err() == nil && isTransientDWSCmdErr(cCtx, out, decErr)
+			cancel()
+			if !retryable {
+				break
+			}
+		}
 	}
-	return ParseDingTalkRecentConversations(out), nil
+	return nil, lastErr
 }
 
 // FetchDingTalkContextMessages fetches the latest messages in a conversation via `dws chat +chat-messages`

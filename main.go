@@ -145,6 +145,7 @@ func run(args []string) error {
 	sched := scheduler.New(st, pr, sy, reg, ctrl, func(ev string, payload any) {
 		ctrl.PushEvent(ev, payload)
 	})
+	ctrl.SetOnVisibilityRestored(sched.ClearSentScreenHashes)
 	if waitRelaunch && desktop.CheckDesktopPrivilegeNotice() != nil {
 		desktop.MarkRelaunchDidNotElevate()
 	}

@@ -717,6 +717,8 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 				cur.LastError = ""
 				cur.Stalled = false
 				cur.WritebackStatus = ""
+				cur.WritebackError = ""
+				cur.WritebackKey = ""
 				cur.SourceChanged = true
 				cur.SourceUpdateMsg = fmt.Sprintf("远端已重新打开（%s），已自动重新收入待派发", reopenLbl)
 				AppendSourceNoticeEvent(cur, "reopened", reopenLbl, cur.SourceAssignee, cur.SourceUpdateMsg, false)
@@ -792,6 +794,10 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 	})
 	if err != nil || updated == nil {
 		return false, domain.Task{}, err
+	}
+	if reopenedToInbox {
+		// Clear stale idempotency keys so completing this reopened task again actually writes back to Dida365/Yunxiao!
+		_ = s.store.DeleteWritebackKeysForTask(ctx, updated.ID)
 	}
 	if reopenedToInbox && reopenedParentBatchID != "" {
 		_, _ = s.store.UpdateTask(ctx, reopenedParentBatchID, func(par *domain.Task) (bool, error) {
