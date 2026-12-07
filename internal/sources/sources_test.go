@@ -2006,4 +2006,32 @@ func TestYunxiaoWrappedPayloadsAndReassignedColleagueSubtaskImport(t *testing.T)
 	if reloadedPar == nil || len(reloadedPar.SplitChildren) != 1 || reloadedPar.SplitChildren[0].YunxiaoStatus != "开发中" {
 		t.Fatalf("expected colleague split child YunxiaoStatus synced in place, got %+v", reloadedPar)
 	}
+
+	// 3. Self-owned split child (LocalTaskID != "") sync MUST also backfill YunxiaoSerial + status onto parent.SplitChildren!
+	parentSelf := domain.Task{
+		ID:         "tsk_parent_self_sync",
+		Source:     domain.SourceYunxiao,
+		ExternalID: "yx-parent-self",
+		Title:      "原需求：自研同步回填",
+		Status:     domain.StatusInbox,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "sc_self_1", Title: "后端自研", Role: "backend_self", OwnerScope: "self", YunxiaoID: "yx-child-self-1", YunxiaoSerial: "", YunxiaoStatus: "待处理", LocalTaskID: "tsk_local_self_1"},
+		},
+	}
+	if err := st.SaveTask(ctx, parentSelf); err != nil {
+		t.Fatal(err)
+	}
+	fakeYX.items = append(fakeYX.items, domain.Task{
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "yx-child-self-1",
+		SourceProjectID: "proj-1",
+		SourceLabel:     "云效 · WTFP-1559",
+		Title:           "后端自研",
+		SourceStatus:    "测试中",
+	})
+	sy.SyncAll(ctx, cfg)
+	reloadedSelfPar, _ := st.GetTask(ctx, parentSelf.ID)
+	if reloadedSelfPar == nil || len(reloadedSelfPar.SplitChildren) != 1 || reloadedSelfPar.SplitChildren[0].YunxiaoSerial != "WTFP-1559" || reloadedSelfPar.SplitChildren[0].YunxiaoStatus != "测试中" {
+		t.Fatalf("expected self split child YunxiaoSerial=WTFP-1559 & YunxiaoStatus=测试中 backfilled onto parent, got %+v", reloadedSelfPar.SplitChildren)
+	}
 }

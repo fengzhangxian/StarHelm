@@ -448,23 +448,28 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 		return st, nil
 	}
 
-	// Pre-load existing tasks to protect collaboration-only split subtasks (assigned to colleagues)
-	// from polluting the user's inbox even when YunxiaoScope includes "created_self"/"both"/"all",
-	// and to opportunistically keep parent.SplitChildren statuses fresh during normal sync.
+	// Pre-load existing tasks to:
+	// 1) Protect collaboration-only split subtasks (assigned to colleagues) from polluting the user's inbox.
+	// 2) Keep parent.SplitChildren status/serial/assignee fresh during normal sync for BOTH colleague and self children.
 	existingBefore, _ := s.store.ListTasksLight(ctx)
-	collabOnlyParentByYXID := map[string]string{}
+	allParentByYXID := map[string]string{}
+	collabOnlyYXIDs := map[string]bool{}
 	trackedSplitLocalIDs := map[string]bool{}
 	for _, ex := range existingBefore {
 		for _, ch := range ex.SplitChildren {
+			yxKey := strings.TrimSpace(ch.YunxiaoID)
+			if yxKey != "" && a.ID() == "yunxiao" {
+				allParentByYXID[yxKey] = ex.ID
+			}
 			if ch.LocalTaskID != "" {
 				trackedSplitLocalIDs[ch.LocalTaskID] = true
-			} else if a.ID() == "yunxiao" && strings.TrimSpace(ch.YunxiaoID) != "" {
-				collabOnlyParentByYXID[strings.TrimSpace(ch.YunxiaoID)] = ex.ID
+			} else if a.ID() == "yunxiao" && yxKey != "" {
+				collabOnlyYXIDs[yxKey] = true
 			}
 		}
 	}
 	var currentYXUserID string
-	if a.ID() == "yunxiao" && len(collabOnlyParentByYXID) > 0 {
+	if a.ID() == "yunxiao" && len(collabOnlyYXIDs) > 0 {
 		if ya, ok := a.(*YunxiaoAdapter); ok {
 			currentYXUserID, _ = ya.currentUser(ctx, cfg)
 		}
@@ -474,36 +479,16 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 	var newlyAdded []domain.Task
 	nowSync := time.Now().UTC()
 	for _, incoming := range res.Tasks {
+		extID := strings.TrimSpace(incoming.ExternalID)
 		seen[incoming.ExternalID] = true
-		if parentID, isCollabOnly := collabOnlyParentByYXID[strings.TrimSpace(incoming.ExternalID)]; isCollabOnly {
+		incSerial := extractYunxiaoSerialFromLabel(incoming.SourceLabel)
+		if collabOnlyYXIDs[extID] {
+			parentID := allParentByYXID[extID]
 			// Check whether this colleague-assigned subtask was later reassigned to ME on Yunxiao!
 			reassignedToMe := currentYXUserID != "" && strings.TrimSpace(incoming.SourceAssigneeID) != "" && strings.TrimSpace(incoming.SourceAssigneeID) == currentYXUserID
 			if !reassignedToMe {
 				// Still assigned to a colleague: do NOT import into user's inbox; update parent traceability instead.
-				_, _ = s.store.UpdateTask(ctx, parentID, func(par *domain.Task) (bool, error) {
-					changed := false
-					for i := range par.SplitChildren {
-						if strings.TrimSpace(par.SplitChildren[i].YunxiaoID) == strings.TrimSpace(incoming.ExternalID) {
-							if incoming.SourceStatus != "" && par.SplitChildren[i].YunxiaoStatus != incoming.SourceStatus {
-								par.SplitChildren[i].YunxiaoStatus = incoming.SourceStatus
-								changed = true
-							}
-							if incoming.SourceAssignee != "" && par.SplitChildren[i].AssigneeName != incoming.SourceAssignee {
-								par.SplitChildren[i].AssigneeName = incoming.SourceAssignee
-								changed = true
-							}
-							if incoming.SourceAssigneeID != "" && par.SplitChildren[i].AssigneeID != incoming.SourceAssigneeID {
-								par.SplitChildren[i].AssigneeID = incoming.SourceAssigneeID
-								changed = true
-							}
-							if changed {
-								tCopy := nowSync
-								par.SplitChildren[i].StatusUpdatedAt = &tCopy
-							}
-						}
-					}
-					return changed, nil
-				})
+				s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, "", nowSync)
 				continue
 			}
 			// Reassigned to ME on Yunxiao -> let upsertIncoming import it into inbox and link parent.SplitChildren[].LocalTaskID!
@@ -514,36 +499,21 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 				if created && saved.Status == domain.StatusInbox {
 					newlyAdded = append(newlyAdded, saved)
 				}
-				_, _ = s.store.UpdateTask(ctx, parentID, func(par *domain.Task) (bool, error) {
-					changed := false
-					for i := range par.SplitChildren {
-						if strings.TrimSpace(par.SplitChildren[i].YunxiaoID) == strings.TrimSpace(incoming.ExternalID) {
-							par.SplitChildren[i].LocalTaskID = saved.ID
-							par.SplitChildren[i].OwnerScope = "self"
-							if incoming.SourceStatus != "" {
-								par.SplitChildren[i].YunxiaoStatus = incoming.SourceStatus
-							}
-							if incoming.SourceAssignee != "" {
-								par.SplitChildren[i].AssigneeName = incoming.SourceAssignee
-							}
-							if incoming.SourceAssigneeID != "" {
-								par.SplitChildren[i].AssigneeID = incoming.SourceAssigneeID
-							}
-							tCopy := nowSync
-							par.SplitChildren[i].StatusUpdatedAt = &tCopy
-							changed = true
-						}
-					}
-					return changed, nil
-				})
+				s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
 			}
 			continue
 		}
 		created, saved, err := s.upsertIncoming(ctx, incoming)
 		if err != nil {
 			st.LastError = err.Error()
-		} else if created && saved.Status == domain.StatusInbox {
-			newlyAdded = append(newlyAdded, saved)
+		} else {
+			if created && saved.Status == domain.StatusInbox {
+				newlyAdded = append(newlyAdded, saved)
+			}
+			// Also sync fresh Yunxiao status/serial/assignee back to parent.SplitChildren for self-owned split subtasks!
+			if parentID, ok := allParentByYXID[extID]; ok {
+				s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
+			}
 		}
 	}
 
@@ -1370,6 +1340,97 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 			}
 		}
 		return false, nil
+	})
+	// Propagate inspected remote status/assignee (e.g. 已完成 / 已关闭 / 已转派) back to any parent task's SplitChildren!
+	if info.StatusName != "" || info.Kind == RemoteStateCompleted || info.Kind == RemoteStateDeleted || info.Assignee != "" {
+		if inspectedTask, _ := s.store.GetTask(ctx, taskID); inspectedTask != nil && inspectedTask.Source == domain.SourceYunxiao && strings.TrimSpace(inspectedTask.ExternalID) != "" {
+			extID := strings.TrimSpace(inspectedTask.ExternalID)
+			stName := strings.TrimSpace(info.StatusName)
+			if stName == "" && info.Kind == RemoteStateCompleted {
+				stName = "已完成"
+			} else if stName == "" && info.Kind == RemoteStateDeleted {
+				stName = "已删除"
+			}
+			ser := extractYunxiaoSerialFromLabel(inspectedTask.SourceLabel)
+			if allTasks, err := s.store.ListTasksLight(ctx); err == nil {
+				nowSync := time.Now().UTC()
+				for _, par := range allTasks {
+					for _, ch := range par.SplitChildren {
+						if strings.TrimSpace(ch.YunxiaoID) == extID {
+							s.syncSplitChildBackToParent(ctx, par.ID, extID, stName, ser, info.Assignee, info.AssigneeID, "", nowSync)
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func extractYunxiaoSerialFromLabel(srcLabel string) string {
+	s := strings.TrimSpace(srcLabel)
+	if s == "" {
+		return ""
+	}
+	for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '·' || r == '•' || r == '\t'
+	}) {
+		if idx := strings.IndexByte(tok, '-'); idx > 0 && idx < len(tok)-1 {
+			allDigits := true
+			for _, ch := range tok[idx+1:] {
+				if ch < '0' || ch > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return strings.ToUpper(tok)
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Syncer) syncSplitChildBackToParent(ctx context.Context, parentID, yxID, status, serial, assigneeName, assigneeID, bindLocalTaskID string, nowSync time.Time) {
+	if strings.TrimSpace(parentID) == "" || strings.TrimSpace(yxID) == "" {
+		return
+	}
+	_, _ = s.store.UpdateTask(ctx, parentID, func(par *domain.Task) (bool, error) {
+		changed := false
+		for i := range par.SplitChildren {
+			ch := &par.SplitChildren[i]
+			if strings.TrimSpace(ch.YunxiaoID) != yxID {
+				continue
+			}
+			rowChanged := false
+			if bindLocalTaskID != "" && ch.LocalTaskID != bindLocalTaskID {
+				ch.LocalTaskID = bindLocalTaskID
+				ch.OwnerScope = "self"
+				rowChanged = true
+			}
+			if status != "" && ch.YunxiaoStatus != status {
+				ch.YunxiaoStatus = status
+				rowChanged = true
+			}
+			if serial != "" && ch.YunxiaoSerial != serial {
+				ch.YunxiaoSerial = serial
+				rowChanged = true
+			}
+			if assigneeName != "" && ch.AssigneeName != assigneeName {
+				ch.AssigneeName = assigneeName
+				rowChanged = true
+			}
+			if assigneeID != "" && ch.AssigneeID != assigneeID {
+				ch.AssigneeID = assigneeID
+				rowChanged = true
+			}
+			if rowChanged {
+				tCopy := nowSync
+				ch.StatusUpdatedAt = &tCopy
+				changed = true
+			}
+		}
+		return changed, nil
 	})
 }
 

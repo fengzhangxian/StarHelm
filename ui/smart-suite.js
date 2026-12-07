@@ -356,29 +356,12 @@
   function jumpToTask(taskId) {
     const core = C();
     if (!core || !taskId) return;
-    const target = getTaskById(taskId);
-    if (target) {
-      if (target.st === 'done' || target.st === 'failed' || target.st === 'cancelled') {
-        core.ui.showHistory = true;
-        core.ui.showOlderHistory = true;
-      } else if (target.st === 'archived') {
-        core.ui.showArchived = true;
-        core.ui.showArchivedGrp = true;
-      } else if (target.st === 'shelved') {
-        core.ui.showShelved = true;
-      } else if (target.st === 'inbox') {
-        core.ui.showInbox = true;
-      } else if (target.st === 'running' || target.st === 'queued') {
-        core.ui.showActive = true;
-      } else if (target.st === 'needs_me' || target.st === 'paused' || target.st === 'review') {
-        core.ui.showAttn = true;
-      }
+    if (typeof core.jumpToTask === 'function') {
+      core.jumpToTask(taskId);
+      return;
     }
     core.ui.selectedId = taskId;
     core.activatePanel('tasks');
-    requestAnimationFrame(() => {
-      document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(taskId)}"]`)?.scrollIntoView({ block: 'nearest' });
-    });
   }
 
   function hasRemoteCloseSupport(t) {
@@ -1711,8 +1694,9 @@
         ? `<div class="sm-split-existing">当前原需求已拆过 <strong>${existingChildren.length}</strong> 条子单（${existingChildren.slice(0, 3).map(c => esc((c.roleLabel ? `[${c.roleLabel}] ` : '') + (c.yunxiaoSerial || c.title))).join('、')}${existingChildren.length > 3 ? ' 等' : ''}），本次新增将自动避重并追加记录。</div>`
         : '';
 
+      const totalSplitCnt = C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : existingChildren.length;
       const isSelfOnlyProposal = isReqMode && S.splitItems.length > 0 && S.splitItems.every(it => it.ownerScope === 'self');
-      const selfOnlyBanner = isSelfOnlyProposal && existingChildren.length === 0
+      const selfOnlyBanner = isSelfOnlyProposal && totalSplitCnt === 0
         ? `<div class="sm-split-selfonly-bar">
             <div class="sm-split-selfonly-txt">
               <strong>✦ 仅本人开发，推荐直接用原需求单</strong>
@@ -1835,7 +1819,7 @@
           <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
         </div>
         <div style="display:flex;gap:7px;flex-shrink:0">
-          ${!S.splitLoading && existingChildren.length === 0
+          ${!S.splitLoading && (C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : existingChildren.length) === 0
             ? (t?.splitReviewed
                 ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1" title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
                 : `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1" title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`)
@@ -3519,8 +3503,10 @@
       if (tid) {
         S.splitRefreshing[tid] = true;
         splitRefreshBtn.disabled = true;
-        const origLbl = splitRefreshBtn.textContent;
-        splitRefreshBtn.textContent = '刷新中…';
+        const origHtml = splitRefreshBtn.innerHTML;
+        const spanEl = splitRefreshBtn.querySelector('span');
+        if (spanEl) spanEl.textContent = '刷新中…';
+        else splitRefreshBtn.textContent = '刷新中…';
         try {
           const res = await callBackend('refreshSplitChildren', { taskId: tid });
           if (res?.snapshot) core.setSnapshot(res.snapshot);
@@ -3533,7 +3519,7 @@
           delete S.splitRefreshing[tid];
           if (splitRefreshBtn.isConnected) {
             splitRefreshBtn.disabled = false;
-            splitRefreshBtn.textContent = origLbl;
+            splitRefreshBtn.innerHTML = origHtml;
           }
           core?.refreshTaskReqModal?.(true);
         }

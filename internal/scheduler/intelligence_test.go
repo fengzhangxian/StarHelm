@@ -1161,3 +1161,17 @@ func TestSetTaskSplitReviewedToggleAndClearOnSplit(t *testing.T) {
 		t.Fatalf("expected SplitReviewed reverted to false, got %+v err=%v", reverted, err)
 	}
 }
+
+func TestParseSplitJSONPreservesForwardDepsAndBreaksCycles(t *testing.T) {
+	raw := `{"rationale":"APP依赖后端接口","items":[
+		{"role":"app","ownerScope":"other","title":"APP 端页面","dependsOnIndex":1},
+		{"role":"backend_self","ownerScope":"self","title":"后端接口","dependsOnIndex":-1}
+	]}`
+	prop, ok := intelParseSplitJSON("tsk_fwd_parse", raw, "requirement")
+	if !ok || len(prop.Items) != 2 {
+		t.Fatalf("expected 2 parsed items, got ok=%v prop=%+v", ok, prop)
+	}
+	if prop.Items[0].DependsOnIndex != 1 || prop.Items[1].DependsOnIndex != -1 {
+		t.Fatalf("expected forward dependency (0 -> 1) preserved, got [%d, %d]", prop.Items[0].DependsOnIndex, prop.Items[1].DependsOnIndex)
+	}
+}

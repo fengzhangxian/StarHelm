@@ -2585,7 +2585,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
-    const splitSig = `${t.splitReviewed ? 1 : 0}:${t.splitReviewNote || ''}:${getTaskSplitChildCount(t)}:` + (t.splitChildren || []).map(c => `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.syncError || ''}`).join('|');
+    const allTasksById = new Map((ui.snap?.tasks || []).map(x => [x.id, x]));
+    const originRec = getTaskSplitOrigin(t);
+    const splitSig = `${t.splitReviewed ? 1 : 0}:${t.splitReviewNote || ''}:${getTaskSplitChildCount(t)}:${originRec ? `${originRec.parentTaskId || ''}:${originRec.parentSerial || ''}` : ''}:` +
+      (t.splitChildren || []).map(c => {
+        const lt = c.localTaskId ? allTasksById.get(c.localTaskId) : null;
+        return `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoSerial || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.localTaskId || ''}:${lt?.st || ''}:${c.syncError || ''}`;
+      }).join('|');
     const qmSig = computeQueueSig(t);
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
@@ -3556,7 +3562,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isChild = Boolean(getTaskSplitOrigin(t));
       const isReviewed = Boolean(t.splitReviewed);
       if (f.splitFilter === 'unsplit') {
-        if (t.st === 'done' || t.st === 'cancelled' || t.st === 'archived' || childCnt > 0 || isChild || isReviewed) return false;
+        if (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled' || t.st === 'archived' || childCnt > 0 || isChild || isReviewed) return false;
       } else if (f.splitFilter === 'split_parent') {
         if (childCnt <= 0 && !isReviewed) return false;
       } else if (f.splitFilter === 'split_only') {
@@ -3630,7 +3636,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const isChild = Boolean(getTaskSplitOrigin(t));
         const isReviewed = Boolean(t.splitReviewed);
         if (childCnt > 0 || isReviewed) splitDoneCnt++;
-        else if (!isChild && t.st !== 'done' && t.st !== 'cancelled') unsplitCnt++;
+        else if (!isChild && t.st !== 'done' && t.st !== 'failed' && t.st !== 'cancelled') unsplitCnt++;
       }
       for (let j = 0; j < saved.length; j++) {
         if (matchTaskWithFilterObj(t, saved[j], ctxDates)) savedCounts[j]++;
@@ -3903,7 +3909,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // so parent requirements split on another device are ALSO accurately marked as `已拆`!
     for (let i = 0; i < tasks.length; i++) {
       const tk = tasks[i];
-      if (!tk || !tk.id) continue;
+      if (!tk || !tk.id || tk.st === 'archived' || tk.st === 'cancelled') continue;
       const org = getTaskSplitOrigin(tk);
       if (org && org.parentTaskId && org.parentTaskId !== tk.id) {
         let list = cache.inferredChildrenByParent.get(org.parentTaskId);
@@ -4163,7 +4169,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     const nonArchTotal = tasks.filter(t => t.st !== 'archived').length;
-    const totalMatched = attn.length + active.length + inbox.length + history.length;
+    const totalMatched = attn.length + active.length + inbox.length + shelved.length + history.length;
     const sumEl = $('#sbFilterSummary');
     if (sumEl) {
       if (ui.srcFilter === 'smart') {
@@ -4458,19 +4464,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         })}
         ${ui.showInbox ? (inbox.length ? inbox.map(t => rowHTML(t, ui.freshIds.has(t.id) ? (freshStagger++) * 70 : 0)).join('') : `<div data-inbox-empty="1" style="padding:5px 10px;font-size:11.5px;color:var(--text-3)">收件箱已清空</div>`) : ''}
       </div>
-      ${history.length ? `
+      ${history.length ? (() => {
+        const autoExpandHist = ui.showHistory || (hasAnyFilter && attn.length + active.length + inbox.length + shelved.length === 0);
+        const histRows = (ui.showOlderHistory || (hasAnyFilter && attn.length + active.length + inbox.length + shelved.length === 0)) ? history : shownHistory;
+        return `
         <div class="sb-group">
           ${sbGroupHd({
-            id: 'btnToggleHistory', key: 'history', title: '已完成与异常', count: history.length, expanded: ui.showHistory,
+            id: 'btnToggleHistory', key: 'history', title: '已完成与异常', count: history.length, expanded: autoExpandHist,
             rightHtml: archivableHistCnt > 0 ? `<button type="button" class="sb-icon-act" id="btnArchiveAllHistory" title="归档全部已完成/异常记录">${sbArchiveIco}</button>` : '',
           })}
-          ${ui.showHistory ? (
-            shownHistory.map(t => rowHTML(t, 0)).join('') +
-            (olderHistory.length > 0
+          ${autoExpandHist ? (
+            histRows.map(t => rowHTML(t, 0)).join('') +
+            (!hasAnyFilter && olderHistory.length > 0
               ? `<button type="button" class="sb-hist-more" id="btnShowOlderHistory">${ui.showOlderHistory ? '仅显示近 7 天' : `显示 7 天前 (${olderHistory.length})`}</button>`
               : '')
           ) : ''}
-        </div>` : ''}
+        </div>`;
+      })() : ''}
       ${archived.length ? `
         <div class="sb-group">
           ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp })}
@@ -9942,7 +9952,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <div class="cmt-body md-prose">${renderMarkdown(c.content || '', taskObj.id)}</div>
               </div>`).join('')}</div>
           </div>` : '');
+    const modalSplitPills = renderSplitHeaderPillHTML(taskObj);
     bodyEl.innerHTML = `
+      ${modalSplitPills ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">${modalSplitPills}</div>` : ''}
       ${renderProvenanceStrip(taskObj)}
       ${window.StarHelmSmart?.renderSplitChildrenSection?.(taskObj, { compact: false }) || ''}
       ${renderTaskRequirementHTML(taskObj, { compact: false })}
@@ -10783,7 +10795,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${renderExecutionListSection(t)}
       ${window.StarHelmSmart?.renderSplitChildrenSection?.(t, { compact: true }) || ''}
       <div class="insp-sec">
-        <div class="insp-hd"><span>需求内容</span><div style="display:flex;gap:4px"><button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="识别 APP / 算法 / 后端职能并拆分云效子单">智能拆单</button><button type="button" class="sb-mini-act" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、附件图与评论">放大查看</button></div></div>
+        <div class="insp-hd"><span>需求内容</span><div style="display:flex;gap:4px">${(() => {
+          const orig = getTaskSplitOrigin(t);
+          const scCnt = getTaskSplitChildCount(t);
+          const noSplitBtn = (!orig && scCnt === 0 && !t.splitReviewed)
+            ? `<button type="button" class="sb-mini-act" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="1" data-sm-reviewed-note="仅本人开发，直接用原需求单" title="无需拆子单时直接标记「不拆」（可随时撤销）">不拆</button>`
+            : '';
+          return `${noSplitBtn}<button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="识别 APP / 算法 / 后端职能并拆分云效子单">${scCnt > 0 ? '继续拆' : '拆单'}</button><button type="button" class="sb-mini-act" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、附件图与评论">详情</button>`;
+        })()}</div></div>
         ${renderTaskRequirementHTML(t, { compact: true })}
       </div>
       <div class="insp-sec">
@@ -15363,23 +15382,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const jumpTaskBtn = e.target.closest('[data-jump-task]');
     if (jumpTaskBtn) {
       const tid = jumpTaskBtn.dataset.jumpTask;
-      if (tid) {
-        const item = (ui.snap?.tasks || []).find(x => x.id === tid);
-        if (!item) {
-          toast('目标子任务已不在当前列表中');
-          return;
-        }
-        saveDrafts();
-        if ($('#taskReqModal')?.classList.contains('open')) closeModalLayer($('#taskReqModal'));
-        if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; }
-        else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; }
-        else if (item.st === 'shelved') { ui.showShelved = true; }
-        else if (item.st === 'inbox') { ui.showInbox = true; }
-        else if (item.st === 'running' || item.st === 'queued') { ui.showActive = true; }
-        else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') { ui.showAttn = true; }
-        ui.selectedId = tid;
-        activatePanel('tasks');
-      }
+      if (tid) jumpToTask(tid);
       return;
     }
     const pinBtn = e.target.closest('[data-pin-task]');
@@ -28313,11 +28316,60 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
 
+  function jumpToTask(tid) {
+    if (!tid) return;
+    const item = (ui.snap?.tasks || []).find(x => x.id === tid);
+    if (!item) {
+      toast('目标任务已不在当前列表中');
+      return;
+    }
+    saveDrafts();
+    if ($('#taskReqModal')?.classList.contains('open')) closeModalLayer($('#taskReqModal'));
+    if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; }
+    else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; saveUiPref('starhelm_pref_show_archived', true); }
+    else if (item.st === 'shelved') { ui.showShelved = true; }
+    else if (item.st === 'inbox') { ui.showInbox = true; }
+    else if (item.st === 'running' || item.st === 'queued') { ui.showActive = true; }
+    else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') { ui.showAttn = true; }
+
+    // If active sidebar filters hide the target task (e.g. jumping to child while filtered by `已拆分` or vice versa),
+    // relax conflicting filters automatically so the user ALWAYS lands on the target cleanly in BOTH main stage and sidebar!
+    const nowD = new Date();
+    const startOfToday = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime();
+    const ctxDates = { startOfToday, endOfToday: startOfToday + 86400000 };
+    if (!matchTaskWithFilterObj(item, currentSidebarFilterObj(), ctxDates)) {
+      let relaxed = false;
+      const relaxIfNeeded = (apply) => {
+        if (!matchTaskWithFilterObj(item, currentSidebarFilterObj(), ctxDates)) {
+          apply();
+          relaxed = true;
+        }
+      };
+      relaxIfNeeded(() => { ui.splitFilter = 'all'; });
+      relaxIfNeeded(() => { ui.quickDueOnly = false; ui.quickPinnedOnly = false; });
+      relaxIfNeeded(() => { ui.srcFilter = 'all'; });
+      relaxIfNeeded(() => { ui.timeFilter = 'all'; ui.prioFilter = 'all'; ui.reqFilter = 'all'; ui.catFilter = 'all'; });
+      relaxIfNeeded(() => { ui.searchQuery = ''; if ($('#sbSearch')) $('#sbSearch').value = ''; });
+      if (relaxed) {
+        ui.activeSavedFilterId = '';
+        ui.lastSidebarSig = '';
+        ui.lastSidebarStructSig = '';
+        toast('已自动放宽筛选以定位目标任务');
+      }
+    }
+
+    ui.selectedId = tid;
+    activatePanel('tasks');
+    requestAnimationFrame(() => {
+      document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(tid)}"]`)?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast,
-    activatePanel, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
+    activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
     saveDrafts, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, getTaskSplitChildCount,

@@ -1691,9 +1691,10 @@ type CreateLinkedWorkItemResult struct {
 	FellBackToSelf   bool
 }
 
-// SplitChildStatusUpdate carries refreshed remote status/assignee for a tracked Yunxiao child work item.
+// SplitChildStatusUpdate carries refreshed remote status/serial/assignee for a tracked Yunxiao child work item.
 type SplitChildStatusUpdate struct {
 	YunxiaoID    string
+	SerialNumber string
 	Status       string
 	AssigneeID   string
 	AssigneeName string
@@ -2218,6 +2219,7 @@ func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg d
 			wi := objs[0]
 			upd := SplitChildStatusUpdate{
 				YunxiaoID:    id,
+				SerialNumber: fallbackStr(strAny(wi["serialNumber"]), strAny(wi["identifier"])),
 				Status:       extractObjectName(wi["status"], wi["statusName"]),
 				AssigneeID:   extractObjectID(wi["assignedTo"], wi["assignee"]),
 				AssigneeName: extractObjectName(wi["assignedTo"], wi["assignee"]),

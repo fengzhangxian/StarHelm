@@ -865,7 +865,9 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 		}
 		if err := s.store.SaveTask(ctx, *localTasks[i]); err != nil {
 			saveErr = fmt.Errorf("保存拆分任务 %q 失败: %w", localTasks[i].Title, err)
-			newChildren[i].LocalTaskID = ""
+			for j := i; j < len(newChildren); j++ {
+				newChildren[j].LocalTaskID = ""
+			}
 			break
 		}
 		result.CreatedLocal = append(result.CreatedLocal, *localTasks[i])
@@ -929,6 +931,10 @@ func (s *Scheduler) RefreshSplitChildren(ctx context.Context, parentTaskID strin
 			upd, ok := updates[strings.TrimSpace(ch.YunxiaoID)]
 			if !ok {
 				continue
+			}
+			if upd.SerialNumber != "" && upd.SerialNumber != ch.YunxiaoSerial {
+				ch.YunxiaoSerial = upd.SerialNumber
+				changed = true
 			}
 			if upd.Status != "" && upd.Status != ch.YunxiaoStatus {
 				ch.YunxiaoStatus = upd.Status
@@ -1050,6 +1056,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 
 	// Perform CAS on parent.SplitChildren BEFORE re-binding LocalTaskID so a losing race can never split-brain LocalTaskID!
 	wonCAS := false
+	var latestChildren []domain.SplitChildRecord
 	_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
 		for i := range cur.SplitChildren {
 			if cur.SplitChildren[i].ID == ch.ID {
@@ -1058,6 +1065,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 					return false, nil
 				}
 				cur.SplitChildren[i] = ch
+				latestChildren = append([]domain.SplitChildRecord(nil), cur.SplitChildren...)
 				wonCAS = true
 				return true, nil
 			}
@@ -1068,15 +1076,15 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		return ch, nil
 	}
 
-	// Wire BOTH forward (ch -> dep) and reverse (sibling -> ch) DEPEND_ON relations on Yunxiao!
+	// Wire BOTH forward (ch -> dep) and reverse (sibling -> ch) DEPEND_ON relations on Yunxiao using latest CAS snapshot!
 	for _, depID := range ch.DependsOnChildIDs {
-		for _, sib := range parent.SplitChildren {
+		for _, sib := range latestChildren {
 			if sib.ID == depID && sib.YunxiaoID != "" {
 				_ = s.syncer.LinkWorkItemDependency(ctx, cfg, orgID, ch.YunxiaoID, sib.YunxiaoID)
 			}
 		}
 	}
-	for _, sib := range parent.SplitChildren {
+	for _, sib := range latestChildren {
 		if sib.ID == ch.ID || sib.YunxiaoID == "" {
 			continue
 		}
@@ -1119,11 +1127,13 @@ func (s *Scheduler) RemoveSplitChild(ctx context.Context, parentTaskID, childID 
 	if cid == "" {
 		return nil, errors.New("缺少子单记录 ID")
 	}
+	var removedRec domain.SplitChildRecord
 	updated, err := s.store.UpdateTask(ctx, strings.TrimSpace(parentTaskID), func(cur *domain.Task) (bool, error) {
 		next := make([]domain.SplitChildRecord, 0, len(cur.SplitChildren))
 		removed := false
 		for _, ch := range cur.SplitChildren {
 			if ch.ID == cid {
+				removedRec = ch
 				removed = true
 				continue
 			}
@@ -1137,6 +1147,29 @@ func (s *Scheduler) RemoveSplitChild(ctx context.Context, parentTaskID, childID 
 	})
 	if err != nil {
 		return nil, err
+	}
+	// If the removed record was a pure local split child (no Yunxiao work item), detach its "父需求" field
+	// so the parent doesn't stay stuck with a ghost inferred child count!
+	if strings.TrimSpace(removedRec.LocalTaskID) != "" && strings.TrimSpace(removedRec.YunxiaoID) == "" {
+		_, _ = s.store.UpdateTask(ctx, strings.TrimSpace(removedRec.LocalTaskID), func(lt *domain.Task) (bool, error) {
+			if len(lt.Fields) == 0 {
+				return false, nil
+			}
+			kept := make([]domain.TaskField, 0, len(lt.Fields))
+			dropped := false
+			for _, f := range lt.Fields {
+				if f.Key == "父需求" || f.Key == "拆分自" {
+					dropped = true
+					continue
+				}
+				kept = append(kept, f)
+			}
+			if !dropped {
+				return false, nil
+			}
+			lt.Fields = kept
+			return true, nil
+		})
 	}
 	s.emit("state:changed", nil)
 	if updated != nil {
@@ -2045,11 +2078,12 @@ func intelBuildSplitPromptWithContext(task domain.Task, mode string, cfg domain.
 	var b strings.Builder
 	b.WriteString("请作为研发技术负责人，分析下面的产品需求，识别真实涉及的职能角色（APP 开发、算法支持、后端自己负责的服务、后端其他服务、前端/Web 等），拆解为边界清晰、可独立落地验收的 1~6 个子任务，并标注合理的先后依赖关系。\n\n")
 	b.WriteString("【合理拆分铁律】\n")
-	b.WriteString("1. 绝不为了凑数硬拆：只有需求文本明确或强暗示需要某端/某职能改动时，才生成该角色子任务（例如纯后端需求不要生造 APP 或算法任务）。\n")
-	b.WriteString("2. 清晰区分归属：role 仅限 `app`、`algorithm`、`backend_self`、`backend_other`、`frontend`、`qa`；其中 ownerScope：`backend_self` 为 `self`，其余协作角色为 `other`。\n")
-	b.WriteString("3. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
-	b.WriteString("4. 每条子任务必须写明输入/输出契约（如接口入参出参、数据口径、UI 入口位置）、验收标准，以及一句简洁的拆分理由（rationale）。\n")
-	b.WriteString("5. 依赖关系要准确：例如 APP 通常依赖后端接口（dependsOnIndex 指向后端下标），后端若依赖算法模型/接口则指向算法下标；可并行开发则 dependsOnIndex 为 -1。\n\n")
+	b.WriteString("1. 绝不为了凑数硬拆：只有需求文本明确或强暗示需要某端/某职能改动时，才生成该角色子任务（例如纯后端需求不要生造 APP 或算法任务；常规提测回归不要单独拆 `qa`，仅当需求明确要求专项测试开发/自动化框架建设时才拆 `qa`）。\n")
+	b.WriteString("2. 仅本人开发的单人需求直接给 1 条：如果只需当前用户自己独立完成后端开发、不涉及任何其他同事协作，请只输出 1 条 `backend_self`（`ownerScope: \"self\"`），并在 rationale 中说明「仅本人开发，可直接用原需求单」。\n")
+	b.WriteString("3. 清晰区分归属：role 仅限 `app`、`algorithm`、`backend_self`、`backend_other`、`frontend`、`qa`；其中 ownerScope：`backend_self` 为 `self`，其余协作角色为 `other`。\n")
+	b.WriteString("4. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
+	b.WriteString("5. 每条子任务必须写明输入/输出契约（如接口入参出参、数据口径、UI 入口位置）、验收标准，以及一句简洁的拆分理由（rationale）。\n")
+	b.WriteString("6. 依赖关系要准确：例如 APP 通常依赖后端接口（dependsOnIndex 指向后端下标），后端若依赖算法模型/接口则指向算法下标；可并行开发则 dependsOnIndex 为 -1。\n\n")
 	b.WriteString("请只输出严格合法的 JSON 对象：\n")
 	b.WriteString(`{"rationale":"一句话整体拆解思路","items":[{"role":"app|algorithm|backend_self|backend_other|frontend|qa","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","title":"简洁明确的子任务标题（含端/模块前缀）","description":"具体实施范围、上下游接口/数据契约","acceptance":"明确验收标准","rationale":"为什么需要拆出该角色子任务","dependsOnIndex":-1,"workitemCategory":"Task"}]}` + "\n\n")
 
@@ -2158,9 +2192,8 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 		if title == "" {
 			continue
 		}
-		idx := len(clean)
 		dep := it.DependsOnIndex
-		if dep < -1 || dep >= idx {
+		if dep < -1 {
 			dep = -1
 		}
 		role := intelNormalizeSplitRole(it.Role)
@@ -2197,6 +2230,11 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 	}
 	if len(clean) < minItems {
 		return domain.SubtaskSplitProposal{}, false
+	}
+	// Preserve valid forward & backward DAG dependencies while eliminating out-of-range, self-loops, and cycles!
+	sanitizedDeps := intelSanitizeSplitDeps(clean)
+	for i := range clean {
+		clean[i].DependsOnIndex = sanitizedDeps[i]
 	}
 	rationale := strings.TrimSpace(payload.Rationale)
 	if rationale == "" {
@@ -2339,18 +2377,27 @@ func intelHeuristicSplitTaskWithMode(task domain.Task, mode string, cfg domain.A
 		}
 	}
 
-	// Otherwise reuse structured list / engineering heuristic and tag items as backend_self
-	prop := intelHeuristicSplitTask(task)
-	prop.Mode = "requirement"
-	for i := range prop.Items {
-		if prop.Items[i].Role == "" {
-			prop.Items[i].Role = "backend_self"
-			prop.Items[i].RoleLabel = intelSplitRoleLabel("backend_self")
-			prop.Items[i].OwnerScope = "self"
-			prop.Items[i].WorkitemCategory = "Task"
-		}
+	// No cross-role signals: for requirement mode without explicit multi-bullet list, return a single self-only summary item
+	// so the UI immediately offers the "仅本人开发，推荐直接用原需求单" 1-click no-split flow!
+	return domain.SubtaskSplitProposal{
+		TaskID: task.ID,
+		Mode:   "requirement",
+		Items: []domain.SubtaskSplitItem{
+			{
+				Title:            intelTruncateRunes(strings.TrimSpace(task.Title), 64),
+				Description:      intelFallbackStr(strings.TrimSpace(task.Description), "仅需本人后端独立开发与自测验收，不涉及跨端协作。"),
+				Acceptance:       "核心功能开发完成，单测与自测验收通过。",
+				Rationale:        "未检测到 APP / 算法 / 其他同事协作依赖，可直接使用原需求单开发。",
+				DependsOnIndex:   -1,
+				Role:             "backend_self",
+				RoleLabel:        intelSplitRoleLabel("backend_self"),
+				OwnerScope:       "self",
+				WorkitemCategory: "Task",
+			},
+		},
+		Rationale: "未识别到跨端或跨团队协作需求，仅本人后端开发即可完成，推荐直接标记「不拆」使用原需求单。",
+		Engine:    "本地需求规则拆分",
 	}
-	return prop
 }
 
 func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Task, cfg domain.AppSettings, yxCtx sources.YunxiaoSplitContext) {
