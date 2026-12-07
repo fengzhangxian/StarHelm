@@ -1192,3 +1192,99 @@ func TestParseSplitJSONPreservesForwardDepsAndBreaksCycles(t *testing.T) {
 		t.Fatalf("expected non-cycle edge 0 -> 1 preserved on rho-graph, got %v", rhoDeps)
 	}
 }
+
+func TestRecommendTaskBatchesExcludesSplitParents(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+
+	tasks := []domain.Task{
+		{
+			ID: "tsk_split_local_parent", Title: "已拆本地父需求", Source: domain.SourceYunxiao, ExternalID: "yx_3001",
+			SourceLabel: "云效 · WTFP-3001", SourceProject: "OONA", Status: domain.StatusInbox,
+			SplitChildren: []domain.SplitChildRecord{{ID: "sc_1", Title: "子单1", LocalTaskID: "tsk_split_child"}},
+		},
+		{
+			ID: "tsk_split_xdev_parent", Title: "跨端已拆父需求", Source: domain.SourceYunxiao, ExternalID: "yx_3002",
+			SourceLabel: "云效 · WTFP-3002", SourceProject: "OONA", Status: domain.StatusInbox,
+		},
+		{
+			ID: "tsk_split_child", Title: "子单1", Source: domain.SourceYunxiao, ExternalID: "yx_3011",
+			SourceLabel: "云效 · WTFP-3011", SourceProject: "OONA", Status: domain.StatusInbox,
+			Description: "关联原需求：WTFP-3001",
+		},
+		{
+			ID: "tsk_xdev_child", Title: "跨端子单", Source: domain.SourceYunxiao, ExternalID: "yx_3012",
+			SourceLabel: "云效 · WTFP-3012", SourceProject: "OONA", Status: domain.StatusInbox,
+			Description: "> **关联原需求**：[云效 · WTFP-3002 iOS-18 UTF-8 适配](https://devops.aliyun.com/org-1/workitem/a1b2c3-999)",
+		},
+		{
+			ID: "tsk_split_field_parent", Title: "通过字段识别的已拆父需求", Source: domain.SourceYunxiao, ExternalID: "yx_3003",
+			SourceLabel: "云效 · WTFP-3003", SourceProject: "OONA", Status: domain.StatusInbox,
+		},
+		{
+			ID: "tsk_field_child", Title: "仅靠父需求字段关联的子单", Source: domain.SourceYunxiao, ExternalID: "yx_3013",
+			SourceLabel: "云效 · WTFP-3013", SourceProject: "OONA", Status: domain.StatusInbox,
+			Fields: []domain.TaskField{{Key: "父需求", Value: "云效 · WTFP-3003"}},
+		},
+		{
+			ID: "tsk_no_split", Title: "标记不拆的需求", Source: domain.SourceYunxiao, ExternalID: "yx_3020",
+			SourceLabel: "云效 · WTFP-3020", SourceProject: "OONA", Status: domain.StatusInbox,
+			SplitReviewed: true,
+		},
+		{
+			ID: "tsk_unsplit", Title: "尚未拆分的普通需求", Source: domain.SourceYunxiao, ExternalID: "yx_3021",
+			SourceLabel: "云效 · WTFP-3021", SourceProject: "OONA", Status: domain.StatusInbox,
+		},
+	}
+	for _, tk := range tasks {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	res, err := sched.RecommendTaskBatches(ctx, true, "")
+	if err != nil {
+		t.Fatalf("RecommendTaskBatches: %v", err)
+	}
+	if res.InboxCount != 5 {
+		t.Fatalf("expected 5 eligible tasks (unsplit, no-split, 3 children), got %d: %+v", res.InboxCount, res)
+	}
+	seen := map[string]bool{}
+	for _, g := range res.Groups {
+		for _, id := range g.TaskIDs {
+			seen[id] = true
+		}
+	}
+	for _, id := range res.SoloTaskIDs {
+		seen[id] = true
+	}
+	if seen["tsk_split_local_parent"] || seen["tsk_split_xdev_parent"] || seen["tsk_split_field_parent"] {
+		t.Fatalf("already-split parent tasks must be excluded from smart batch recommendations, got seen=%v", seen)
+	}
+	for _, want := range []string{"tsk_split_child", "tsk_xdev_child", "tsk_field_child", "tsk_no_split", "tsk_unsplit"} {
+		if !seen[want] {
+			t.Fatalf("expected eligible task %s to be included in smart batch recommendations, got seen=%v", want, seen)
+		}
+	}
+
+	// Explicit taskIDs selection MUST filter to only selected eligible tasks AND still exclude split parents!
+	resSel, err := sched.RecommendTaskBatchesWithFilter(ctx, true, "", []string{"tsk_split_local_parent", "tsk_no_split", "tsk_unsplit"})
+	if err != nil {
+		t.Fatalf("RecommendTaskBatchesWithFilter: %v", err)
+	}
+	if resSel.InboxCount != 2 {
+		t.Fatalf("expected 2 selected eligible tasks (excluding local split parent), got %d: %+v", resSel.InboxCount, resSel)
+	}
+	seenSel := map[string]bool{}
+	for _, g := range resSel.Groups {
+		for _, id := range g.TaskIDs {
+			seenSel[id] = true
+		}
+	}
+	for _, id := range resSel.SoloTaskIDs {
+		seenSel[id] = true
+	}
+	if seenSel["tsk_split_local_parent"] || seenSel["tsk_split_child"] || !seenSel["tsk_no_split"] || !seenSel["tsk_unsplit"] {
+		t.Fatalf("unexpected selected batch tasks: %v", seenSel)
+	}
+}

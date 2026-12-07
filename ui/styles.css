@@ -664,6 +664,63 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .smart-rec-solo-hd { font-size: 11px; font-weight: 600; color: var(--text-3); padding: 0 2px; }
 .smart-rec-solo-row { display: flex; align-items: center; gap: 5px; }
 .smart-rec-solo-row .smart-rec-task-row { flex: 1; min-width: 0; }
+.smart-start-btn {
+  height: 24px !important; padding: 0 9px !important; font-size: 11px !important;
+  font-weight: 600; border-radius: 6px; white-space: nowrap;
+}
+.smart-pick-panel {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 7px 8px; border-radius: 8px;
+  background: var(--surf-card); border: 1px solid var(--line);
+}
+.smart-pick-kinds { display: flex; flex-wrap: wrap; gap: 4px; }
+.smart-kind-pill {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px;
+  border-radius: 99px; border: 1px solid var(--line); background: var(--surf-sub);
+  color: var(--text-2); font-size: 10.8px; font-weight: 500; cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.smart-kind-pill span { font-size: 10px; opacity: 0.78; font-variant-numeric: tabular-nums; }
+.smart-kind-pill:hover { border-color: var(--line-hi); color: var(--text-1); }
+.smart-kind-pill.active {
+  background: var(--accent-soft); border-color: var(--accent-border);
+  color: var(--accent-text, var(--accent)); font-weight: 600;
+}
+.smart-pick-conds { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.smart-pick-sel { flex: 1 1 88px; height: 24px; font-size: 10.8px; }
+.smart-pick-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding-top: 4px; border-top: 1px solid var(--line);
+}
+.smart-pick-stat { font-size: 10.8px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.smart-pick-stat strong { color: var(--text-1); }
+.smart-pick-acts { display: flex; align-items: center; gap: 3px; }
+.smart-pick-list { display: flex; flex-direction: column; gap: 4px; }
+.smart-pick-row {
+  display: flex; align-items: flex-start; gap: 7px; padding: 7px 8px;
+  border-radius: 7px; border: 1px solid var(--line); background: var(--row-bg);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.smart-pick-row:hover { background: var(--row-bg-hover); border-color: var(--line-hi); }
+.smart-pick-row.is-checked { border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); }
+.smart-pick-row.is-sel { background: var(--sel-rgba); border-color: var(--accent-border); }
+.smart-pick-row .chk-box { opacity: 1 !important; margin-top: 2px; flex-shrink: 0; }
+.smart-pick-main { flex: 1; min-width: 0; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
+.smart-pick-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 5px; }
+.smart-pick-title {
+  flex: 1; min-width: 0; font-size: 11.8px; font-weight: 500; color: var(--text-1); line-height: 1.38;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word;
+}
+.smart-pick-meta {
+  font-size: 10.4px; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.smart-pick-unsplit-tag {
+  display: inline-flex; align-items: center; padding: 0 5px; height: 16px;
+  border-radius: 4px; font-size: 10px; font-weight: 500; line-height: 1;
+  flex-shrink: 0; white-space: nowrap;
+  background: var(--surf-sub); color: var(--text-3); border: 1px solid var(--line);
+}
 .sb-quick-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .sb-qpill {
   flex: 1 1 calc(50% - 4px); min-width: 0; height: 22px; padding: 0 8px; border-radius: 99px;
@@ -1212,8 +1269,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .t3-thread > .t3-asst-turn,
 .t3-thread > .t3-user-turn,
 .t3-thread > .t3-worklog {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  contain: layout style;
 }
 
 .t3-user-turn { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0; padding-right: 4px; }
@@ -1440,8 +1496,6 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .term-body::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.24); border-radius: 4px; }
 .term-body::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.42); }
 .term-turn-blk {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
   contain: layout style paint;
 }
 .term-turn-blk.is-split-gap {
@@ -2044,6 +2098,16 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 }
 .term-stop-btn:hover { background: rgba(239, 68, 68, 0.28); border-color: rgba(239, 68, 68, 0.72); color: #fff; }
 .term-stop-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.term-stop-ico-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; border-radius: 6px; flex-shrink: 0;
+  border: 1px solid rgba(248, 113, 113, 0.30);
+  background: rgba(239, 68, 68, 0.10);
+  color: #f87171; cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.term-stop-ico-btn:hover { background: rgba(239, 68, 68, 0.24); border-color: rgba(248, 113, 113, 0.65); color: #fff; }
+.term-stop-ico-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .term-stop-pill {
   display: inline-flex; align-items: center; gap: 4px;
   height: 20px; padding: 0 7px; border-radius: 5px;
@@ -2766,6 +2830,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 [data-mode="light"] .term-act-line.is-agent { color: var(--text-2); }
 [data-mode="light"] .term-act-dot { color: #059669; }
 [data-mode="light"] .term-stop-btn,
+[data-mode="light"] .term-stop-ico-btn { border-color: rgba(220, 38, 38, 0.28); background: rgba(239, 68, 68, 0.07); color: #dc2626; }
+[data-mode="light"] .term-stop-ico-btn:hover { background: #dc2626; border-color: #dc2626; color: #fff; }
 [data-mode="light"] .term-stop-pill { border-color: rgba(220, 38, 38, 0.34); background: rgba(239, 68, 68, 0.08); color: #dc2626; }
 [data-mode="light"] .term-stop-btn:hover,
 [data-mode="light"] .term-stop-pill:hover { background: #dc2626; border-color: #dc2626; color: #fff; }

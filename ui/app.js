@@ -1032,6 +1032,17 @@
     return s;
   }
 
+  function repinStickyScrollForMedia(imgEl) {
+    if (!imgEl || !imgEl.isConnected) return;
+    const sc = imgEl.closest?.('#termScreenBody, #streamScroll, .m-pane-body');
+    if (!sc || sc.dataset.stickBottom !== '1') return;
+    pinScrollToBottom(sc);
+    if (!imgEl.complete) {
+      imgEl.addEventListener('load', () => {
+        if (sc.isConnected && sc.dataset.stickBottom === '1') pinScrollToBottom(sc);
+      }, { once: true });
+    }
+  }
   function hydrateInlineImages(root = document) {
     const scope = (root && typeof root.querySelectorAll === 'function') ? root : document;
     scope.querySelectorAll('.md-img-wrap[data-open-inline-url]').forEach(wrap => {
@@ -1044,7 +1055,7 @@
       const ph = wrap.querySelector('.md-img-loading');
       if (ui.mediaPreviewCache[key]?.dataUrl) {
         const s = safeImgSrc(ui.mediaPreviewCache[key].dataUrl);
-        if (img && s) { img.src = s; img.style.display = 'block'; img.dataset.hydrated = '1'; }
+        if (img && s) { img.src = s; img.style.display = 'block'; img.dataset.hydrated = '1'; repinStickyScrollForMedia(img); }
         if (ph) ph.style.display = 'none';
         return;
       }
@@ -1067,7 +1078,7 @@
               if (w.dataset.openInlineUrl !== rawUrl || wTid !== taskId) return;
               const im = w.querySelector('img[data-inline-img]');
               const ld = w.querySelector('.md-img-loading');
-              if (im) { im.src = s; im.style.display = 'block'; im.dataset.hydrated = '1'; }
+              if (im) { im.src = s; im.style.display = 'block'; im.dataset.hydrated = '1'; repinStickyScrollForMedia(im); }
               if (ld) ld.style.display = 'none';
             });
           } else {
@@ -1105,6 +1116,7 @@
           img.dataset.hydrated = '1';
           img.classList.add('is-loaded');
           wrap.classList.add('is-thumb-loaded');
+          repinStickyScrollForMedia(img);
         }
         if (ph) ph.style.display = 'none';
         return;
@@ -1135,6 +1147,7 @@
                 im.dataset.hydrated = '1';
                 im.classList.add('is-loaded');
                 w.classList.add('is-thumb-loaded');
+                repinStickyScrollForMedia(im);
               }
               if (ld) ld.style.display = 'none';
             });
@@ -2409,6 +2422,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.selectedId = pref ? pref.id : '';
     }
     ui.batchChecked = ui.batchChecked.filter(id => snap.tasks.some(t => t.id === id && t.st === 'inbox'));
+    if (ui.smartExcludedIds instanceof Set && ui.smartExcludedIds.size > 0) {
+      const inboxIdSet = new Set();
+      for (let i = 0; i < snap.tasks.length; i++) {
+        if (snap.tasks[i]?.st === 'inbox') inboxIdSet.add(snap.tasks[i].id);
+      }
+      for (const id of [...ui.smartExcludedIds]) {
+        if (!inboxIdSet.has(id)) ui.smartExcludedIds.delete(id);
+      }
+    }
     window.StarHelmSmart?.onSnapshotUpdated?.(snap);
     renderAll(prevTasks.length > 0);
     window.StarHelmSmart?.refreshReviewWorkbenchModal?.();
@@ -3305,11 +3327,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return defs.filter(d => d.show);
   }
 
+  function isSmartPackEligibleTask(t) {
+    if (!t || t.st !== 'inbox' || t.parentBatchId) return false;
+    return getTaskSplitChildCount(t) === 0;
+  }
+
   function renderSidebarSourcePills() {
     const host = $('#sbSrcPills');
     if (!host) return;
     const avail = getConnectedSourceKeys();
-    const inboxCnt = (ui.snap?.tasks || []).filter(t => t.st === 'inbox' && !t.parentBatchId).length;
+    const inboxCnt = (ui.snap?.tasks || []).filter(isSmartPackEligibleTask).length;
     const smartItem = { key: 'smart', label: '✦ 智能', count: inboxCnt };
     if (ui.srcFilter !== 'all' && ui.srcFilter !== 'smart' && !avail.some(a => a.key === ui.srcFilter)) {
       ui.srcFilter = 'all';
@@ -3330,65 +3357,289 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     host.innerHTML = items.map(it => {
       const cnt = counts[it.key] || 0;
       const cls = `${ui.srcFilter === it.key ? 'active' : ''}${it.key === 'smart' ? ' is-smart-pill' : ''}`.trim();
-      return `<button class="${cls}" data-sf="${it.key}"${it.key === 'smart' ? ' title="AI 分析全部待办，智能推荐合并打包方案"' : ''}><span>${it.label}</span><span class="sb-src-cnt">${cnt}</span></button>`;
+      return `<button class="${cls}" data-sf="${it.key}"${it.key === 'smart' ? ' title="AI 分析待派发中的未拆/不拆/子单任务（自动排除已拆父需求），智能推荐合并打包方案"' : ''}><span>${it.label}</span><span class="sb-src-cnt">${cnt}</span></button>`;
     }).join('');
   }
 
-  async function loadSmartBatchRecommendations(forceRefresh = false) {
+  function getSmartPackKind(t) {
+    if (getTaskSplitOrigin(t)) return 'child';
+    if (t?.splitReviewed) return 'skip';
+    return 'unsplit';
+  }
+
+  function ensureSmartPickState() {
+    if (!(ui.smartExcludedIds instanceof Set)) ui.smartExcludedIds = new Set();
+    if (!ui.smartKind) ui.smartKind = 'all';
+    if (!ui.smartSrc) ui.smartSrc = 'all';
+    if (!ui.smartProj) ui.smartProj = 'all';
+    if (!ui.smartPrio) ui.smartPrio = 'all';
+    if (ui.smartPickerOpen === undefined) ui.smartPickerOpen = true;
+  }
+
+  function getSmartPackFilteredState() {
+    ensureSmartPickState();
+    const allInbox = (ui.snap?.tasks || []).filter(t => t.st === 'inbox' && !t.parentBatchId);
+    const eligible = sortSidebarTasks(allInbox.filter(isSmartPackEligibleTask));
+    const excludedSplitParents = allInbox.length - eligible.length;
+
+    const kindCounts = { all: eligible.length, unsplit: 0, skip: 0, child: 0 };
+    const srcSet = new Set();
+    const projSet = new Set();
+    for (let i = 0; i < eligible.length; i++) {
+      const t = eligible[i];
+      kindCounts[getSmartPackKind(t)]++;
+      if (t.source) srcSet.add(t.source);
+      const proj = String(t.sourceProject || t.sourceChannel || '').trim();
+      if (proj) projSet.add(proj);
+    }
+    if (ui.smartSrc !== 'all' && !srcSet.has(ui.smartSrc)) ui.smartSrc = 'all';
+    if (ui.smartProj !== 'all' && !projSet.has(ui.smartProj)) ui.smartProj = 'all';
+
+    const q = String(ui.searchQuery || '').trim().toLowerCase();
+    const now = new Date();
+    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + 86400000;
+    const filtered = eligible.filter(t => {
+      if (ui.smartKind !== 'all' && getSmartPackKind(t) !== ui.smartKind) return false;
+      if (ui.smartSrc !== 'all' && t.source !== ui.smartSrc) return false;
+      if (ui.smartProj !== 'all') {
+        const proj = String(t.sourceProject || t.sourceChannel || '').trim();
+        if (proj !== ui.smartProj) return false;
+      }
+      if (ui.smartPrio === 'high' && Number(t.priority || 0) < 4) return false;
+      if (ui.smartPrio === 'due' && !isTaskDueOrOverdue(t, endOfToday)) return false;
+      if (q) {
+        const hay = [t.title, t.srcLbl, t.sourceRequester, t.sourceProject, t.sourceChannel, t.sourceCategory, ...(t.tags || [])].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const selected = filtered.filter(t => !ui.smartExcludedIds.has(t.id));
+    const hasCondFilter = Boolean(ui.smartKind !== 'all' || ui.smartSrc !== 'all' || ui.smartProj !== 'all' || ui.smartPrio !== 'all' || q);
+    return {
+      eligible,
+      excludedSplitParents,
+      kindCounts,
+      sources: [...srcSet],
+      projects: [...projSet].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+      filtered,
+      selected,
+      hasCondFilter,
+    };
+  }
+
+  async function loadSmartBatchRecommendations(forceRefresh = false, explicitTaskIds = null) {
+    const st = getSmartPackFilteredState();
+    const targetIds = Array.isArray(explicitTaskIds)
+      ? explicitTaskIds.filter(Boolean)
+      : st.selected.map(t => t.id);
+    if (!targetIds.length) {
+      toast('请先勾选至少 1 条要纳入分析的任务', 'warn');
+      return;
+    }
     const seq = (ui.smartRecSeq = (ui.smartRecSeq || 0) + 1);
     ui.smartRecLoading = true;
     ui.smartRecError = '';
+    ui.smartPendingIds = targetIds.slice();
+    ui.smartPickerOpen = false;
     if (ui.srcFilter === 'smart') renderSidebar();
     try {
-      const res = await callBackend('recommendTaskBatches', { refresh: Boolean(forceRefresh) });
+      const res = await callBackend('recommendTaskBatches', {
+        refresh: Boolean(forceRefresh),
+        taskIds: targetIds,
+      });
       if (ui.smartRecSeq !== seq) return;
       ui.smartRecData = res;
+      ui.smartAnalyzedIds = targetIds.slice();
+      ui.smartPendingIds = null;
       ui.smartRecLoading = false;
+      ui.smartPickerOpen = false;
       if (ui.srcFilter === 'smart') renderSidebar();
     } catch (err) {
       if (ui.smartRecSeq !== seq) return;
+      ui.smartPendingIds = null;
       ui.smartRecLoading = false;
       ui.smartRecError = String(err?.message || err);
+      toast('智能打包分析失败：' + ui.smartRecError, 'warn');
       if (ui.srcFilter === 'smart') renderSidebar();
     }
   }
 
   function renderSmartRecommendSidebarHTML() {
-    const inboxTasks = (ui.snap?.tasks || []).filter(t => t.st === 'inbox' && !t.parentBatchId);
-    const byId = new Map(inboxTasks.map(t => [t.id, t]));
+    const st = getSmartPackFilteredState();
+    const { eligible, excludedSplitParents, kindCounts, sources, projects, filtered, selected, hasCondFilter } = st;
     const rec = ui.smartRecData;
     const loading = Boolean(ui.smartRecLoading);
-    if (!inboxTasks.length) {
-      return `<div class="smart-rec-wrap"><div class="smart-rec-empty">当前待派发收件箱为空，暂无可智能推荐打包的任务。</div></div>`;
+    if (!eligible.length) {
+      const emptyTxt = excludedSplitParents > 0
+        ? `当前待派发中的 ${excludedSplitParents} 条均为已拆父需求（已自动排除），暂无可智能推荐打包的未拆/不拆/子单任务。`
+        : '当前待派发收件箱为空，暂无可智能推荐打包的任务。';
+      return `<div class="smart-rec-wrap"><div class="smart-rec-empty">${emptyTxt}</div></div>`;
     }
+
+    const excludedNote = excludedSplitParents > 0 ? `已排除 ${excludedSplitParents} 条已拆父需求` : '仅含未拆 / 不拆 / 子单';
+    const srcLabelMap = { yunxiao: '云效', dingtalk_dida: '钉钉', dingtalk: '钉钉', dida365: '滴答', local: '本地' };
+
+    // 1. Loading view (triggered manually by user)
+    if (loading) {
+      const cnt = (ui.smartPendingIds || []).length || selected.length;
+      return `
+        <div class="smart-rec-wrap">
+          <div class="smart-rec-hd">
+            <div class="smart-rec-hd-top">
+              <strong>✦ AI 智能打包分析</strong>
+              <button type="button" class="sb-mini-act" disabled>分析中…</button>
+            </div>
+            <div class="smart-rec-hd-meta">${excludedNote} · 正在分析已选的 ${cnt} 条任务</div>
+          </div>
+          <div class="smart-rec-loading"><span class="s-dot run pulse"></span><span>AI 正在分析所选的 ${cnt} 条待办任务并规划最佳打包方案…</span></div>
+        </div>`;
+    }
+
+    // 2. Scope Picker & Manual Trigger View (default before user clicks 开始分析, or after clicking 调范围)
+    const showPicker = Boolean(ui.smartPickerOpen) || (!rec && !ui.smartRecError);
+    if (showPicker) {
+      const kindPills = [
+        { k: 'all', lbl: '全部', cnt: kindCounts.all },
+        { k: 'unsplit', lbl: '未拆', cnt: kindCounts.unsplit },
+        { k: 'skip', lbl: '不拆', cnt: kindCounts.skip },
+        { k: 'child', lbl: '子单', cnt: kindCounts.child },
+      ];
+      const condSelects = [];
+      if (projects.length > 1 || (ui.smartProj !== 'all' && projects.length > 0)) {
+        condSelects.push(`
+          <select class="sb-mini-sel smart-pick-sel" data-smart-filter-sel="smartProj" title="按项目筛选">
+            <option value="all">全部项目</option>
+            ${projects.map(p => `<option value="${esc(p)}"${ui.smartProj === p ? ' selected' : ''}>${esc(p)}</option>`).join('')}
+          </select>`);
+      }
+      if (sources.length > 1 || (ui.smartSrc !== 'all' && sources.length > 0)) {
+        condSelects.push(`
+          <select class="sb-mini-sel smart-pick-sel" data-smart-filter-sel="smartSrc" title="按来源筛选">
+            <option value="all">全部来源</option>
+            ${sources.map(s => `<option value="${esc(s)}"${ui.smartSrc === s ? ' selected' : ''}>${esc(srcLabelMap[s] || s)}</option>`).join('')}
+          </select>`);
+      }
+      condSelects.push(`
+        <select class="sb-mini-sel smart-pick-sel" data-smart-filter-sel="smartPrio" title="按优先级/截止筛选">
+          <option value="all"${ui.smartPrio === 'all' ? ' selected' : ''}>全部级别</option>
+          <option value="high"${ui.smartPrio === 'high' ? ' selected' : ''}>高优 (P4-5)</option>
+          <option value="due"${ui.smartPrio === 'due' ? ' selected' : ''}>今日 / 逾期</option>
+        </select>`);
+
+      const kindBadge = t => {
+        const k = getSmartPackKind(t);
+        if (k === 'child') return '<span class="ri-split-badge is-child">子单</span>';
+        if (k === 'skip') return '<span class="ri-split-badge is-skip">不拆</span>';
+        return '<span class="smart-pick-unsplit-tag">未拆</span>';
+      };
+
+      const rowsHtml = filtered.length
+        ? filtered.map(t => {
+            const checked = !ui.smartExcludedIds.has(t.id);
+            const proj = String(t.sourceProject || t.sourceChannel || '').trim();
+            const metaParts = [];
+            if (srcLabelMap[t.source]) metaParts.push(srcLabelMap[t.source]);
+            if (proj) metaParts.push(proj);
+            if (t.sourceRequester) metaParts.push(t.sourceRequester);
+            return `
+              <div class="smart-pick-row${checked ? ' is-checked' : ''}${ui.selectedId === t.id ? ' is-sel' : ''}" data-smart-pick-row="${esc(t.id)}">
+                <button type="button" class="chk-box${checked ? ' on' : ''}" data-smart-pick-chk="${esc(t.id)}" aria-label="勾选纳入分析" aria-pressed="${checked ? 'true' : 'false'}" title="勾选/取消（支持 Shift 连选）">${checked ? '✓' : ''}</button>
+                <div class="smart-pick-main" data-select="${esc(t.id)}" title="${esc(t.title)}">
+                  <div class="smart-pick-top">
+                    <span class="smart-pick-title">${esc(t.title)}</span>
+                    ${kindBadge(t)}
+                  </div>
+                  ${metaParts.length ? `<div class="smart-pick-meta">${esc(metaParts.join(' · '))}</div>` : ''}
+                </div>
+              </div>`;
+          }).join('')
+        : `<div class="smart-rec-empty">当前筛选条件下没有匹配的可打包任务${hasCondFilter ? '，可点击上方「重置」清空条件。' : '。'}</div>`;
+
+      return `
+        <div class="smart-rec-wrap">
+          <div class="smart-rec-hd">
+            <div class="smart-rec-hd-top">
+              <strong>✦ AI 智能打包</strong>
+              <div style="display:flex;gap:4px;align-items:center">
+                ${rec ? `<button type="button" class="sb-mini-act" id="btnSmartShowResult" title="返回上次分析结果">看结果</button>` : ''}
+                <button type="button" class="btn primary smart-start-btn" id="btnStartSmartRec" ${selected.length === 0 ? 'disabled' : ''} title="仅对已勾选的 ${selected.length} 条任务执行 AI 打包分析">✦ 开始分析 (${selected.length})</button>
+              </div>
+            </div>
+            <div class="smart-rec-hd-meta">${excludedNote} · 筛选勾选后手动分析</div>
+          </div>
+          <div class="smart-pick-panel">
+            <div class="smart-pick-kinds">
+              ${kindPills.map(p => `<button type="button" class="smart-kind-pill${ui.smartKind === p.k ? ' active' : ''}" data-smart-kind="${p.k}">${p.lbl}<span>${p.cnt}</span></button>`).join('')}
+            </div>
+            <div class="smart-pick-conds">
+              ${condSelects.join('')}
+              ${hasCondFilter ? `<button type="button" class="sb-mini-act" data-smart-pick-act="reset" title="清空智能打包筛选条件">重置</button>` : ''}
+            </div>
+            <div class="smart-pick-bar">
+              <span class="smart-pick-stat">已选 <strong>${selected.length}</strong> / ${filtered.length} 条</span>
+              <div class="smart-pick-acts">
+                <button type="button" class="sb-mini-act" data-smart-pick-act="all">全选</button>
+                <button type="button" class="sb-mini-act" data-smart-pick-act="invert">反选</button>
+                <button type="button" class="sb-mini-act" data-smart-pick-act="none">清空</button>
+              </div>
+            </div>
+          </div>
+          <div class="smart-pick-list">${rowsHtml}</div>
+        </div>`;
+    }
+
+    // 3. Result view (after manual trigger)
+    const eligibleById = new Map(eligible.map(t => [t.id, t]));
+    const scopeIds = Array.isArray(ui.smartAnalyzedIds) && ui.smartAnalyzedIds.length
+      ? ui.smartAnalyzedIds.filter(id => eligibleById.has(id))
+      : selected.map(t => t.id);
+    const scopeSet = new Set(scopeIds);
+    const scopeTasks = scopeIds.map(id => eligibleById.get(id)).filter(Boolean);
+
     const header = `
       <div class="smart-rec-hd">
         <div class="smart-rec-hd-top">
           <strong>✦ AI 智能打包推荐</strong>
-          <button type="button" class="sb-mini-act" id="btnRefreshSmartRec" ${loading ? 'disabled' : ''}>${loading ? '分析中…' : '重新分析'}</button>
+          <div style="display:flex;gap:4px;align-items:center">
+            <button type="button" class="sb-mini-act" id="btnSmartTogglePicker" title="调整筛选条件与勾选范围">调范围</button>
+            <button type="button" class="sb-mini-act" id="btnRefreshSmartRec" ${selected.length === 0 ? 'disabled' : ''} title="按当前勾选重新分析">重析 (${selected.length})</button>
+          </div>
         </div>
         <div class="smart-rec-hd-meta">
-          ${rec?.summary ? renderMdInline(rec.summary, '', { plain: true }) : `基于当前 ${inboxTasks.length} 条待派发任务的模块关联与质量护栏自动分组`}
+          ${scopeTasks.length > 0 && rec?.summary ? renderMdInline(rec.summary, '', { plain: true }) : `本次分析 ${scopeTasks.length} 条任务`}${excludedSplitParents > 0 ? `<span class="sm-muted">（已排除 ${excludedSplitParents} 条已拆父需求）</span>` : ''}
         </div>
-        ${rec?.engine ? `<div class="smart-rec-engine">${esc(rec.engine)}${rec.generatedAt ? ' · ' + esc(rec.generatedAt) : ''}</div>` : ''}
+        ${rec?.engine ? `<div class="smart-rec-engine">${esc(rec.engine)}${rec.generatedAt ? ' · ' + esc(rec.generatedAt) : ''} · 范围 ${scopeTasks.length} 条</div>` : ''}
       </div>`;
-    if (loading && !rec) {
-      return `<div class="smart-rec-wrap">${header}<div class="smart-rec-loading"><span class="s-dot run pulse"></span><span>AI 正在分析 ${inboxTasks.length} 条待办任务并规划最佳打包方案…</span></div></div>`;
-    }
-    if (!rec && !ui.smartRecError) {
-      return `<div class="smart-rec-wrap">${header}<div class="smart-rec-loading"><span class="s-dot run pulse"></span><span>正在准备智能分组分析…</span></div></div>`;
-    }
+
+    const errBanner = ui.smartRecError
+      ? `<div class="smart-rec-risk">${ICONS.warn} 最近一次分析失败：${esc(ui.smartRecError)}</div>`
+      : '';
     if (ui.smartRecError && !rec) {
-      return `<div class="smart-rec-wrap">${header}<div class="smart-rec-empty">分析失败：${esc(ui.smartRecError)}</div></div>`;
+      return `<div class="smart-rec-wrap">${header}${errBanner}<div class="smart-rec-empty">请点「重析」重试，或点「调范围」调整勾选。</div></div>`;
+    }
+    if (scopeTasks.length === 0) {
+      return `
+        <div class="smart-rec-wrap">
+          ${header}
+          ${errBanner}
+          <div class="smart-rec-empty">
+            <div>上次分析的待办已全部派发或拆分完成。</div>
+            <div style="margin-top:8px"><button type="button" class="btn primary smart-start-btn" id="btnSmartTogglePickerEmpty">选择其他待办分析 (${eligible.length})</button></div>
+          </div>
+        </div>`;
     }
     const groups = (rec?.groups || []).map(g => ({
       ...g,
-      validTasks: (g.taskIds || []).map(id => byId.get(id)).filter(Boolean),
+      validTasks: (g.taskIds || []).filter(id => scopeSet.has(id)).map(id => eligibleById.get(id)).filter(Boolean),
     })).filter(g => g.validTasks.length >= 2);
     const groupedIds = new Set(groups.flatMap(g => g.validTasks.map(t => t.id)));
-    const solos = (rec?.soloTaskIds || []).map(id => byId.get(id)).filter(t => t && !groupedIds.has(t.id));
-    for (const t of inboxTasks) {
-      if (!groupedIds.has(t.id) && !solos.some(s => s.id === t.id)) solos.push(t);
+    const solos = (rec?.soloTaskIds || []).filter(id => scopeSet.has(id)).map(id => eligibleById.get(id)).filter(t => t && !groupedIds.has(t.id));
+    const soloIdSet = new Set(solos.map(s => s.id));
+    for (const t of scopeTasks) {
+      if (!groupedIds.has(t.id) && !soloIdSet.has(t.id)) {
+        solos.push(t);
+        soloIdSet.add(t.id);
+      }
     }
 
     const groupsHtml = groups.length ? groups.map(g => {
@@ -3414,7 +3665,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button type="button" class="btn smart-rec-btn" data-smart-select="${idsAttr}" title="勾选此组并回到列表微调">${stLabel} · 勾选</button>
           </div>
         </div>`;
-    }).join('') : `<div class="smart-rec-empty">当前待办关联度较低，建议按下方单独派发处理。</div>`;
+    }).join('') : `<div class="smart-rec-empty">所选待办关联度较低，建议按下方单独派发处理。</div>`;
 
     const solosHtml = solos.length ? `
       <div class="smart-rec-solo-sec">
@@ -3428,7 +3679,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>`).join('')}
       </div>` : '';
 
-    return `<div class="smart-rec-wrap">${header}${loading ? `<div class="smart-rec-loading"><span class="s-dot run pulse"></span><span>正在重新分析…</span></div>` : ''}${groupsHtml}${solosHtml}</div>`;
+    return `<div class="smart-rec-wrap">${header}${errBanner}${groupsHtml}${solosHtml}</div>`;
   }
 
   function isTaskDueOrOverdue(t, endOfToday) {
@@ -3509,7 +3760,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function applySavedFilter(filterId) {
     const sv = (ui.savedFilters || []).find(x => x.id === filterId);
     if (!sv) return;
-    if (ui.activeSavedFilterId === filterId) {
+    if (ui.srcFilter !== 'smart' && ui.activeSavedFilterId === filterId) {
       clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
       ui.srcFilter = 'all'; ui.timeFilter = 'all'; ui.prioFilter = 'all';
       ui.reqFilter = 'all'; ui.catFilter = 'all'; ui.splitFilter = 'all'; ui.showArchived = false;
@@ -3651,8 +3902,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (matchTaskWithFilterObj(t, saved[j], ctxDates)) savedCounts[j]++;
       }
     }
-    const savedSig = saved.map((s, i) => `${s.id}:${s.name}:${savedCounts[i]}:${ui.activeSavedFilterId === s.id ? 1 : 0}`).join(',');
-    const sig = `${ui.quickDueOnly ? 1 : 0}|${ui.quickPinnedOnly ? 1 : 0}|${ui.splitFilter || 'all'}|${dueCnt}|${pinCnt}|${unsplitCnt}|${splitDoneCnt}|${savedSig}`;
+    const inSmart = ui.srcFilter === 'smart';
+    const savedSig = saved.map((s, i) => `${s.id}:${s.name}:${savedCounts[i]}:${!inSmart && ui.activeSavedFilterId === s.id ? 1 : 0}`).join(',');
+    const sig = `${inSmart ? 1 : 0}|${ui.quickDueOnly ? 1 : 0}|${ui.quickPinnedOnly ? 1 : 0}|${ui.splitFilter || 'all'}|${dueCnt}|${pinCnt}|${unsplitCnt}|${splitDoneCnt}|${savedSig}`;
     if (sig === ui.lastQuickPillsSig) return;
     ui.lastQuickPillsSig = sig;
     const dueBtn = host.querySelector('[data-quick-view="due"]');
@@ -3668,19 +3920,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (unsplitCntEl) unsplitCntEl.textContent = String(unsplitCnt);
     if (splitDoneCntEl) splitDoneCntEl.textContent = String(splitDoneCnt);
     if (dueBtn) {
-      dueBtn.classList.toggle('active', Boolean(ui.quickDueOnly));
+      dueBtn.classList.toggle('active', !inSmart && Boolean(ui.quickDueOnly));
       dueBtn.classList.toggle('has-items', dueCnt > 0);
     }
     if (pinBtn) {
-      pinBtn.classList.toggle('active', Boolean(ui.quickPinnedOnly));
+      pinBtn.classList.toggle('active', !inSmart && Boolean(ui.quickPinnedOnly));
       pinBtn.classList.toggle('has-items', pinCnt > 0);
     }
     if (unsplitBtn) {
-      unsplitBtn.classList.toggle('active', ui.splitFilter === 'unsplit');
+      unsplitBtn.classList.toggle('active', !inSmart && ui.splitFilter === 'unsplit');
       unsplitBtn.classList.toggle('has-items', unsplitCnt > 0);
     }
     if (splitDoneBtn) {
-      splitDoneBtn.classList.toggle('active', ui.splitFilter === 'split_parent');
+      splitDoneBtn.classList.toggle('active', !inSmart && ui.splitFilter === 'split_parent');
       splitDoneBtn.classList.toggle('has-items', splitDoneCnt > 0);
     }
     host.querySelectorAll('[data-saved-filter]').forEach(el => el.remove());
@@ -3689,7 +3941,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       saved.forEach((sv, idx) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `sb-qpill is-saved${ui.activeSavedFilterId === sv.id ? ' active' : ''}${savedCounts[idx] > 0 ? ' has-items' : ''}`;
+        btn.className = `sb-qpill is-saved${!inSmart && ui.activeSavedFilterId === sv.id ? ' active' : ''}${savedCounts[idx] > 0 ? ' has-items' : ''}`;
         btn.dataset.savedFilter = sv.id;
         btn.title = `${sv.name}（点击切换，右键移除）`;
         btn.innerHTML = `<span class="sb-qpill-lbl">${esc(sv.name)}</span><span class="sb-qpill-cnt">${savedCounts[idx]}</span><span class="sb-qpill-rm" data-rm-saved-filter="${esc(sv.id)}" title="移除快捷标签">×</span>`;
@@ -3697,6 +3949,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       host.appendChild(frag);
     }
+  }
+
+  function syncSidebarHeaderControls() {
+    const dirBtn = $('#btnSbSortDir');
+    if (dirBtn) dirBtn.textContent = ui.sortDir === 'asc' ? '↑ 升序' : '↓ 降序';
+    $('#sbSortGrid')?.querySelectorAll('[data-sort-by]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.sortBy === ui.sortBy);
+    });
+    const hasCustomSort = ui.sortBy !== 'default' || ui.sortDir !== 'desc';
+    const sortDot = $('#sbSortDot');
+    if (sortDot) sortDot.style.display = hasCustomSort ? 'block' : 'none';
+    const sortToggleBtn = $('#btnSbSortToggle');
+    if (sortToggleBtn) sortToggleBtn.classList.toggle('active', ui.sortPanelOpen || hasCustomSort);
+    if ($('#sbSortPanel')) $('#sbSortPanel').classList.toggle('open', ui.sortPanelOpen);
+    const clrBtn = $('#btnClearSbSearch');
+    if (clrBtn) clrBtn.style.display = ui.searchQuery ? 'inline-flex' : 'none';
   }
 
   function syncSidebarFilterOptions(allTasks) {
@@ -3735,21 +4003,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#sbTimeFilter')) $('#sbTimeFilter').value = ui.timeFilter;
     if ($('#sbPrioFilter')) $('#sbPrioFilter').value = ui.prioFilter;
     if ($('#sbSplitFilter')) $('#sbSplitFilter').value = ui.splitFilter || 'all';
-    const dirBtn = $('#btnSbSortDir');
-    if (dirBtn) dirBtn.textContent = ui.sortDir === 'asc' ? '↑ 升序' : '↓ 降序';
-    $('#sbSortGrid')?.querySelectorAll('[data-sort-by]').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.sortBy === ui.sortBy);
-    });
-    const hasCustomSort = ui.sortBy !== 'default' || ui.sortDir !== 'desc';
-    const sortDot = $('#sbSortDot');
-    if (sortDot) sortDot.style.display = hasCustomSort ? 'block' : 'none';
-    const sortToggleBtn = $('#btnSbSortToggle');
-    if (sortToggleBtn) sortToggleBtn.classList.toggle('active', ui.sortPanelOpen || hasCustomSort);
-    if ($('#sbSortPanel')) $('#sbSortPanel').classList.toggle('open', ui.sortPanelOpen);
+    syncSidebarHeaderControls();
 
     if ($('#sbShowArchived')) $('#sbShowArchived').checked = Boolean(ui.showArchived);
-    const clrBtn = $('#btnClearSbSearch');
-    if (clrBtn) clrBtn.style.display = ui.searchQuery ? 'inline-flex' : 'none';
     const activeCnt = [ui.timeFilter !== 'all', ui.prioFilter !== 'all', ui.reqFilter !== 'all', ui.catFilter !== 'all', ui.splitFilter && ui.splitFilter !== 'all', ui.showArchived].filter(Boolean).length;
     const badge = $('#sbFilterBadge');
     const toggleBtn = $('#btnSbFilterToggle');
@@ -3873,7 +4129,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function extractTaskSerial(str) {
-    const m = String(str || '').match(/\b([A-Z][A-Z0-9_-]{1,15}-\d+)\b/);
+    const m = String(str || '').match(/\b([A-Z][A-Z0-9_-]{1,15}-\d+)\b/i);
     return m ? m[1].toUpperCase() : '';
   }
 
@@ -4117,6 +4373,51 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const tasks = ui.snap.tasks || [];
     renderSidebarSourcePills();
     renderSidebarQuickPills();
+
+    // Fast-path for ✦ 智能 mode: skip normal 6-group filtering/sorting/digests on 500+ tasks
+    // and support zero-reflow surgical .is-sel toggling when previewing tasks!
+    if (ui.srcFilter === 'smart') {
+      ensureSmartPickState();
+      syncSidebarHeaderControls();
+      if (ui.filterPanelOpen) {
+        ui.filterPanelOpen = false;
+        if ($('#sbFilterPanel')) $('#sbFilterPanel').classList.remove('open');
+        if ($('#btnSbFilterToggle')) $('#btnSbFilterToggle').classList.remove('active');
+      }
+      const smartInboxTasks = tasks.filter(isSmartPackEligibleTask);
+      const smartInboxSig = smartInboxTasks
+        .map(t => `${t.id}:${t.title}:${t.source || ''}:${t.sourceProject || ''}:${t.sourceChannel || ''}:${t.sourceRequester || ''}:${t.sourceStatus || ''}:${t.priority || 0}:${t.due || ''}:${t.splitReviewed ? 1 : 0}:${getTaskSplitOrigin(t) ? 1 : 0}`)
+        .sort().join('|');
+      const smartExcludedSig = ui.smartExcludedIds instanceof Set ? [...ui.smartExcludedIds].sort().join(',') : '';
+      const smartStructSig = `smart:${ui.smartPickerOpen ? 1 : 0}:${ui.smartKind || 'all'}:${ui.smartSrc || 'all'}:${ui.smartProj || 'all'}:${ui.smartPrio || 'all'}:${ui.searchQuery || ''}:${ui.sortBy}:${ui.sortDir}:${fastHashStr(smartExcludedSig)}:${ui.smartRecLoading ? 1 : 0}:${ui.smartRecSeq || 0}:${ui.smartRecError || ''}:${ui.smartRecData?.fingerprint || ''}:${ui.smartRecData?.generatedAt || ''}:${(ui.smartRecData?.groups || []).length}:${(ui.smartRecData?.soloTaskIds || []).length}:${(ui.smartAnalyzedIds || []).join(',')}:${(ui.smartPendingIds || []).length}:${fastHashStr(smartInboxSig)}`;
+      const smartFullSig = `${ui.canvasMode}|${ui.selectedId}|${smartStructSig}`;
+      if (smartFullSig === ui.lastSidebarSig) return;
+      const sbScrollEl = $('#sbScroll');
+      const sumEl = $('#sbFilterSummary');
+      if (sumEl) sumEl.textContent = `智能打包候选 ${smartInboxTasks.length} 条（未拆/不拆/子单）`;
+      if (smartStructSig === ui.lastSidebarStructSig && sbScrollEl?.querySelector('.smart-rec-wrap')) {
+        const wantSel = ui.selectedId || '';
+        sbScrollEl.querySelectorAll('.smart-pick-row.is-sel, .smart-rec-task-row.is-sel').forEach(el => {
+          const eid = el.dataset.smartPickRow || el.dataset.select || '';
+          if (eid !== wantSel) el.classList.remove('is-sel');
+        });
+        if (wantSel) {
+          sbScrollEl.querySelectorAll(`[data-smart-pick-row="${CSS.escape(wantSel)}"], .smart-rec-task-row[data-select="${CSS.escape(wantSel)}"]`).forEach(el => el.classList.add('is-sel'));
+        }
+        ui.lastSidebarSig = smartFullSig;
+        return;
+      }
+      const prevScrollTop = sbScrollEl ? sbScrollEl.scrollTop : 0;
+      ui.lastSidebarSig = smartFullSig;
+      ui.lastSidebarStructSig = smartStructSig;
+      ui.lastSidebarCoreSig = smartFullSig;
+      sbScrollEl.innerHTML = renderSmartRecommendSidebarHTML();
+      if (sbScrollEl && prevScrollTop > 0) sbScrollEl.scrollTop = prevScrollTop;
+      const host = $('#batchPillHost');
+      if (host) host.innerHTML = '';
+      return;
+    }
+
     syncSidebarFilterOptions(tasks);
 
     const nowFrame = new Date();
@@ -4134,15 +4435,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const archived = showArchSection ? sortSidebarTasks(tasks.filter(t => t.st === 'archived' && matchSidebarFilter(t))) : [];
     _sbFilterFrameCache = null;
 
-    const smartInboxTasks = ui.srcFilter === 'smart'
-      ? tasks.filter(t => t.st === 'inbox' && !t.parentBatchId)
-      : [];
-    const smartInboxSig = ui.srcFilter === 'smart'
-      ? smartInboxTasks.map(t => `${t.id}:${t.title}:${t.sourceStatus || ''}`).sort().join('|')
-      : '';
-    const smartStateSig = ui.srcFilter === 'smart'
-      ? `smart:${ui.smartRecLoading ? 1 : 0}:${ui.smartRecSeq || 0}:${ui.smartRecError || ''}:${ui.smartRecData?.fingerprint || ''}:${ui.smartRecData?.generatedAt || ''}:${(ui.smartRecData?.groups || []).length}:${(ui.smartRecData?.soloTaskIds || []).length}:${fastHashStr(smartInboxSig)}`
-      : '';
+    const smartStateSig = '';
 
     // Fingerprint guard: if periodic sync returned identical visible sidebar data & UI state, skip ALL DOM mutations!
     // Exclude ui.canvasMode and ui.selectedId from uiStructPart so clicking tasks or switching Tasks <-> Matrix <-> Dashboard
@@ -4202,13 +4495,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const totalMatched = attn.length + active.length + inbox.length + shelved.length + history.length;
     const sumEl = $('#sbFilterSummary');
     if (sumEl) {
-      if (ui.srcFilter === 'smart') {
-        sumEl.textContent = `智能分析 ${smartInboxTasks.length} 条待派发任务`;
-      } else {
-        sumEl.textContent = totalMatched === nonArchTotal && !archived.length
-          ? `共 ${nonArchTotal} 条任务`
-          : `已筛出 ${totalMatched}${archived.length ? `+${archived.length}归档` : ''} / ${nonArchTotal} 条`;
-      }
+      sumEl.textContent = totalMatched === nonArchTotal && !archived.length
+        ? `共 ${nonArchTotal} 条任务`
+        : `已筛出 ${totalMatched}${archived.length ? `+${archived.length}归档` : ''} / ${nonArchTotal} 条`;
     }
 
     const nowDate = new Date();
@@ -4434,20 +4723,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const sbScrollEl = $('#sbScroll');
     const prevScrollTop = sbScrollEl ? sbScrollEl.scrollTop : 0;
-    if (ui.srcFilter === 'smart') {
-      ui.lastSidebarSig = fullSig;
-      ui.lastSidebarStructSig = structSig;
-      ui.lastSidebarCoreSig = corePart;
-      sbScrollEl.innerHTML = renderSmartRecommendSidebarHTML();
-      if (sbScrollEl && prevScrollTop > 0) sbScrollEl.scrollTop = prevScrollTop;
-      const host = $('#batchPillHost');
-      if (host) host.innerHTML = '';
-      if (smartInboxTasks.length > 0 && !ui.smartRecLoading && ui._lastSmartInboxSig !== smartInboxSig) {
-        ui._lastSmartInboxSig = smartInboxSig;
-        loadSmartBatchRecommendations(false);
-      }
-      return;
-    }
     let freshStagger = 0;
     const sbChevSvg = '<svg class="sb-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 2.75 7.5 6 4.25 9.25"/></svg>';
     const sbArchiveIco = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>';
@@ -7845,10 +8120,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         cache.dock = tailDock;
         delete t._deltaKeepFrom;
         const mainSig = `${cache.mainBaseHash}:${cache.mainRev}|${isRunning ? '1' : '0'}|${hideQ ? 'hq1' : 'hq0'}`;
+        const incUnchanged = Boolean(prevMainSig && mainSig === prevMainSig);
+        let incBodyHtml = null;
+        if (!incUnchanged && !skipBodyHtml) {
+          if (cache.mainLines.length) {
+            const blks = buildTermTurnBlocksWithRanges(cache.mainLines, isRunning, hideQ, 0);
+            incBodyHtml = blks.map(b => b.html).join('');
+            ui._lastMountBlkRanges = {
+              taskId: t.id,
+              ranges: blks.map(b => ({ sig: b.sig, start: b.start, end: b.end, lines: b.lines, isTui: b.isTui })),
+            };
+          } else {
+            incBodyHtml = `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`;
+          }
+        }
         return {
           lines: cache.mainLines,
           dirtyMainFrom: mainDiffered ? (prefixMainLen + firstDiffOffset) : -1,
-          bodyHtml: null,
+          bodyHtml: incBodyHtml,
           mainSig,
           footerText: tailDock.footerText,
           activityLines: tailDock.activityLines,
@@ -8061,6 +8350,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
     const effectiveActHtml = renderTermActivityHTML(parts.activityLines, isRunning, echoState.items.length > 0);
     const pillsHtml = renderTermPillsHTML(parts.pillRows);
+    const safeBodyHtml = parts.bodyHtml != null
+      ? parts.bodyHtml
+      : (parts.lines.length
+        ? renderTermTurnBlocksHTML(parts.lines, isRunning, { hideInterceptedQuestion })
+        : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`);
     return `
       <div class="term-shell${ui.termExpanded ? ' is-expanded' : ''}${ui.termCompactMode ? ' is-compact-term' : ''}" id="termShell" data-term-task="${esc(t.id)}"${canInteract ? ` data-drop-scope="term:${esc(t.id)}"` : ''}>
         <div class="term-hd">
@@ -8079,7 +8373,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>
         <div class="vp-scroll-wrap">
-          <div class="term-body" id="termScreenBody" tabindex="0" data-term-interactive="${canInteract ? '1' : '0'}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}" data-hide-q="${hideInterceptedQuestion ? '1' : '0'}">${parts.lines.length ? parts.bodyHtml : (echoState.html ? '' : parts.bodyHtml)}${echoState.html}</div>
+          <div class="term-body" id="termScreenBody" tabindex="0" data-term-interactive="${canInteract ? '1' : '0'}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}" data-hide-q="${hideInterceptedQuestion ? '1' : '0'}">${parts.lines.length ? safeBodyHtml : (echoState.html ? '' : safeBodyHtml)}${echoState.html}</div>
           <button type="button" class="scroll-bottom-btn" data-scroll-bottom="term" aria-label="回到底部">↓ 回到底部</button>
         </div>
         <div class="term-dock" id="termDock">
@@ -8094,12 +8388,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button type="button" class="term-att-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
             <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" id="btnTermCmdSend" title="立即发送给智能体（Enter）">立即发送</button>
+            ${isRunning ? `<button type="button" class="term-stop-ico-btn" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
           </div>
           <div class="term-hint-row" id="termHintRow">
             <div class="term-hint-l">
-              ${isRunning
-                ? `<button type="button" class="term-stop-pill" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">■ 停止本轮 (Esc)</button>`
-                : `<button type="button" class="term-hint-act" id="btnTermHintLeft" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" title="点击执行或展开快捷键">${esc(leftHint)}</button>`}
+              <button type="button" class="term-hint-act" id="btnTermHintLeft" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" title="点击执行或展开快捷键">${esc(leftHint)}</button>
               <button type="button" class="term-hint-act" id="btnToggleTermKeys" title="展开/收起快捷键按钮">${ICONS.kbd}<span>快捷键</span></button>
             </div>
             <div class="term-hint-r">
@@ -10202,12 +10495,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const prevMountedTerm = $('#termScreenBody');
     if (prevMountedTerm && ui._lastTermTaskId === t.id) {
       ui._lastTermScrollTop = prevMountedTerm.scrollTop;
-      setScrollStickyBottom(prevMountedTerm, isScrollStickyBottom(prevMountedTerm));
+      const nearBottomNow = getScrollDistBottom(prevMountedTerm) <= SCROLL_STICK_THRESHOLD;
+      const prevPinning = _pinBottomRaf.has(prevMountedTerm) || prevMountedTerm.dataset.autoScrollingBottom === '1' || performance.now() < Number(prevMountedTerm.dataset.progScrollUntil || 0);
+      setScrollStickyBottom(prevMountedTerm, nearBottomNow || (prevPinning && isScrollStickyBottom(prevMountedTerm)));
     }
     const prevMountedStream = $('#streamScroll');
     if (prevMountedStream && ui._lastStreamTaskId === t.id) {
       ui._lastStreamScrollTop = prevMountedStream.scrollTop;
-      setScrollStickyBottom(prevMountedStream, isScrollStickyBottom(prevMountedStream));
+      const nearBottomNow = getScrollDistBottom(prevMountedStream) <= SCROLL_STICK_THRESHOLD;
+      const prevPinning = _pinBottomRaf.has(prevMountedStream) || prevMountedStream.dataset.autoScrollingBottom === '1' || performance.now() < Number(prevMountedStream.dataset.progScrollUntil || 0);
+      setScrollStickyBottom(prevMountedStream, nearBottomNow || (prevPinning && isScrollStickyBottom(prevMountedStream)));
     }
 
     ensureTaskMeta(t.id, false);
@@ -10742,12 +11039,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         termBody.addEventListener('pointerdown', e => {
           // Clicking the vertical scrollbar track/thumb immediately cancels programmatic scroll-lock
           if (e.offsetX >= termBody.clientWidth - 4) {
+            cancelPinScrollToBottom(termBody);
             delete termBody.dataset.progScrollUntil;
             delete termBody.dataset.autoScrollingBottom;
           }
         }, { passive: true });
         termBody.addEventListener('wheel', e => {
           if (e.deltaY < 0) {
+            cancelPinScrollToBottom(termBody);
             delete termBody.dataset.progScrollUntil;
             delete termBody.dataset.autoScrollingBottom;
             setScrollStickyBottom(termBody, false);
@@ -10756,6 +11055,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }, { passive: true });
         termBody.addEventListener('keydown', e => {
           if (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp') {
+            cancelPinScrollToBottom(termBody);
             delete termBody.dataset.progScrollUntil;
             delete termBody.dataset.autoScrollingBottom;
             setScrollStickyBottom(termBody, false);
@@ -10776,7 +11076,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } else {
         setScrollStickyBottom(termBody, false);
         if (typeof ui._lastTermScrollTop === 'number') {
+          termBody.dataset.progScrollUntil = String(performance.now() + 200);
           termBody.scrollTop = ui._lastTermScrollTop;
+          termBody._prevScrollTop = termBody.scrollTop;
+          termBody._prevScrollHeight = termBody.scrollHeight;
         }
       }
       syncScrollBottomBtn(termBody);
@@ -11032,12 +11335,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）" autocomplete="off">${esc(draft)}</textarea>
             <button type="button" class="term-queue-btn" data-m-term-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}" title="立即发送（Enter）">发送</button>
+            ${isRunning ? `<button type="button" class="term-stop-ico-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
           </div>
           <div class="term-hint-row">
             <div class="term-hint-l">
-              ${isRunning
-                ? `<button type="button" class="term-stop-pill" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">■ 停止本轮 (Esc)</button>`
-                : `<button type="button" class="term-hint-act" data-m-hint-l="${esc(t.id)}" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" data-target-task="${esc(t.id)}">${esc(leftHint)}</button>`}
+              <button type="button" class="term-hint-act" data-m-hint-l="${esc(t.id)}" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" data-target-task="${esc(t.id)}">${esc(leftHint)}</button>
               <button type="button" class="term-hint-act" data-m-toggle-keys="${esc(t.id)}">${ICONS.kbd}<span>快捷键</span></button>
             </div>
             <div class="term-hint-r">
@@ -11278,7 +11580,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (!userSelectingInTerm && (mainChanged || hadTuiOptimistic || echoChanged)) {
       delete termBody.dataset.pendingSelFlush;
       const prevHeight = isPrepend ? termBody.scrollHeight : 0;
-      const prevTop = isPrepend ? termBody.scrollTop : 0;
+      const prevTop = (!stickBottom || isPrepend) ? termBody.scrollTop : 0;
       if (!mainChanged && !hadTuiOptimistic && echoChanged) {
         patchTermEchoNodesInPlace(termBody, echoState);
         termBody.dataset.rawSig = rawHash;
@@ -11300,6 +11602,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } else if (isPrepend && termBody.scrollHeight > prevHeight) {
         termBody.dataset.progScrollUntil = String(performance.now() + 200);
         termBody.scrollTop = prevTop + (termBody.scrollHeight - prevHeight);
+        termBody._prevScrollTop = termBody.scrollTop;
+        termBody._prevScrollHeight = termBody.scrollHeight;
+      } else if (prevTop > 0 && Math.abs(termBody.scrollTop - prevTop) > 2) {
+        // Restore scrollTop if replacing trailing turn blocks temporarily clamped scrollTop upward!
+        termBody.dataset.progScrollUntil = String(performance.now() + 200);
+        termBody.scrollTop = prevTop;
         termBody._prevScrollTop = termBody.scrollTop;
         termBody._prevScrollHeight = termBody.scrollHeight;
       }
@@ -15172,11 +15480,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const quickViewBtn = e.target.closest?.('[data-quick-view]');
     if (quickViewBtn) {
+      const wasSmart = ui.srcFilter === 'smart';
+      if (wasSmart) ui.srcFilter = 'all';
       const v = quickViewBtn.dataset.quickView;
-      if (v === 'due') ui.quickDueOnly = !ui.quickDueOnly;
-      else if (v === 'pinned') ui.quickPinnedOnly = !ui.quickPinnedOnly;
+      if (v === 'due') ui.quickDueOnly = wasSmart ? true : !ui.quickDueOnly;
+      else if (v === 'pinned') ui.quickPinnedOnly = wasSmart ? true : !ui.quickPinnedOnly;
       else if (v === 'unsplit' || v === 'split_parent') {
-        ui.splitFilter = ui.splitFilter === v ? 'all' : v;
+        ui.splitFilter = (!wasSmart && ui.splitFilter === v) ? 'all' : v;
       }
       renderSidebar();
       return;
@@ -16812,19 +17122,94 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.srcFilter = sf.dataset.sf;
       ui.catFilter = 'all';
       ui.reqFilter = 'all';
-      renderSidebar();
       if (ui.srcFilter === 'smart') {
-        const inboxNow = (ui.snap?.tasks || []).filter(t => t.st === 'inbox' && !t.parentBatchId);
-        const curSig = inboxNow.map(t => `${t.id}:${t.title}:${t.sourceStatus || ''}`).sort().join('|');
-        if (inboxNow.length > 0 && !ui.smartRecLoading && (!ui.smartRecData || ui._lastSmartInboxSig !== curSig)) {
-          ui._lastSmartInboxSig = curSig;
-          loadSmartBatchRecommendations(false);
-        }
+        ensureSmartPickState();
+        if (!ui.smartRecData && !ui.smartRecLoading) ui.smartPickerOpen = true;
       }
+      renderSidebar();
+      return;
+    }
+    if (id === 'btnStartSmartRec') {
+      loadSmartBatchRecommendations(true);
       return;
     }
     if (id === 'btnRefreshSmartRec') {
       loadSmartBatchRecommendations(true);
+      return;
+    }
+    if (id === 'btnSmartTogglePicker' || id === 'btnSmartTogglePickerEmpty') {
+      ui.smartPickerOpen = true;
+      renderSidebar();
+      return;
+    }
+    if (id === 'btnSmartShowResult') {
+      ui.smartRecError = '';
+      ui.smartPickerOpen = false;
+      renderSidebar();
+      return;
+    }
+    const smartKindBtn = e.target.closest('[data-smart-kind]');
+    if (smartKindBtn) {
+      ensureSmartPickState();
+      ui.smartKind = smartKindBtn.dataset.smartKind || 'all';
+      renderSidebar();
+      return;
+    }
+    const smartPickAct = e.target.closest('[data-smart-pick-act]');
+    if (smartPickAct) {
+      ensureSmartPickState();
+      const act = smartPickAct.dataset.smartPickAct;
+      const st = getSmartPackFilteredState();
+      if (act === 'all') {
+        st.filtered.forEach(t => ui.smartExcludedIds.delete(t.id));
+      } else if (act === 'none') {
+        st.filtered.forEach(t => ui.smartExcludedIds.add(t.id));
+      } else if (act === 'invert') {
+        st.filtered.forEach(t => {
+          if (ui.smartExcludedIds.has(t.id)) ui.smartExcludedIds.delete(t.id);
+          else ui.smartExcludedIds.add(t.id);
+        });
+      } else if (act === 'reset') {
+        clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
+        ui.smartKind = 'all';
+        ui.smartSrc = 'all';
+        ui.smartProj = 'all';
+        ui.smartPrio = 'all';
+        if (ui.searchQuery || $('#sbSearch')?.value) {
+          ui.searchQuery = '';
+          if ($('#sbSearch')) $('#sbSearch').value = '';
+          if ($('#btnClearSbSearch')) $('#btnClearSbSearch').style.display = 'none';
+        }
+      }
+      renderSidebar();
+      return;
+    }
+    const smartPickChk = e.target.closest('[data-smart-pick-chk]');
+    if (smartPickChk) {
+      e.stopPropagation();
+      ensureSmartPickState();
+      const tid = smartPickChk.dataset.smartPickChk;
+      const st = getSmartPackFilteredState();
+      if (e.shiftKey && ui.smartPickAnchorId && ui.smartPickAnchorId !== tid) {
+        const ids = st.filtered.map(t => t.id);
+        const a = ids.indexOf(ui.smartPickAnchorId);
+        const b = ids.indexOf(tid);
+        if (a !== -1 && b !== -1) {
+          const wantChecked = ui.smartExcludedIds.has(tid);
+          const lo = Math.min(a, b), hi = Math.max(a, b);
+          for (let i = lo; i <= hi; i++) {
+            if (wantChecked) ui.smartExcludedIds.delete(ids[i]);
+            else ui.smartExcludedIds.add(ids[i]);
+          }
+          ui.smartPickAnchorId = tid;
+          renderSidebar();
+          return;
+        }
+      }
+      if (ui.smartExcludedIds.has(tid)) ui.smartExcludedIds.delete(tid);
+      else ui.smartExcludedIds.add(tid);
+      ui.smartPickAnchorId = tid;
+      renderSidebar();
       return;
     }
     const smartDisp = e.target.closest('[data-smart-dispatch]');
@@ -17081,7 +17466,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const sel = e.target.closest('[data-select]');
     if (sel) {
       const tid = sel.dataset.select, item = ui.snap.tasks.find(x => x.id === tid);
-      if (item?.st === 'inbox' && e.shiftKey) {
+      if (ui.srcFilter !== 'smart' && item?.st === 'inbox' && e.shiftKey) {
         e.preventDefault();
         const anchor = ui.lastCheckedInboxId || ui.selectedId || tid;
         const visibleInbox = [...document.querySelectorAll('#sbInboxGroup .row-item[data-select]')].map(el => el.dataset.select);
@@ -17095,7 +17480,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.lastCheckedInboxId = tid;
         renderSidebar(); return;
       }
-      if (item?.st === 'inbox' && (e.ctrlKey || e.metaKey)) {
+      if (ui.srcFilter !== 'smart' && item?.st === 'inbox' && (e.ctrlKey || e.metaKey)) {
         const i = ui.batchChecked.indexOf(tid);
         i === -1 ? ui.batchChecked.push(tid) : ui.batchChecked.splice(i, 1);
         ui.lastCheckedInboxId = tid;
@@ -17564,7 +17949,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const inp = clickedTermBody.id === 'termScreenBody'
           ? $('#termCmdInput')
           : clickedTermBody.closest('.m-pane')?.querySelector('.term-cmd-input');
-        if (inp) inp.focus();
+        if (inp) inp.focus({ preventScroll: true });
       }
       return;
     }
@@ -19126,7 +19511,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const val = e.target.value;
       if ($('#btnClearSbSearch')) $('#btnClearSbSearch').style.display = val ? 'inline-flex' : 'none';
       clearTimeout(ui.sbSearchTimer);
-      ui.sbSearchTimer = setTimeout(() => { ui.searchQuery = val; renderSidebar(); }, 90);
+      ui.sbSearchTimer = setTimeout(() => {
+        ui.searchQuery = val;
+        if (ui.srcFilter === 'smart' && val.trim()) ui.smartPickerOpen = true;
+        renderSidebar();
+      }, 90);
     }
     if (e.target.id === 'setOpSlider') {
       const v = Number(e.target.value);
@@ -23633,7 +24022,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!t) return 'none';
     if (t.release?.stage === 'pending_prod') return 'pending_prod';
     if (detectDirectProdHint(t)) return 'released_prod';
-    return 'pending_prod';
+    // Non-code admin/Dida/DingTalk tasks (e.g. 填写工时) shouldn't default to 待发生产 just because a default workspace was set.
+    const hasCodeSignal = Boolean(
+      t.isCodeTask ||
+      t.source === 'yunxiao' ||
+      (Array.isArray(t.files) && t.files.length > 0) ||
+      t.branchName ||
+      t.devOps?.mrUrl || t.devOps?.mrId ||
+      (Array.isArray(t.subtasks) && t.subtasks.some(st => st.source === 'yunxiao'))
+    );
+    return hasCodeSignal ? 'pending_prod' : 'none';
   }
 
   function openCloseTaskModal(t, opts = {}) {
@@ -25478,12 +25876,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     _scrollObservedEls.add(el);
     _scrollStickResizeObs.observe(el);
   }
+  const _pinBottomSettleRaf = new WeakMap();
+  function cancelPinScrollToBottom(el) {
+    const rec = _pinBottomRaf.get(el);
+    if (rec) {
+      if (rec.raf) cancelAnimationFrame(rec.raf);
+      if (rec.timer) clearTimeout(rec.timer);
+      _pinBottomRaf.delete(el);
+    }
+    const settleId = _pinBottomSettleRaf.get(el);
+    if (settleId) {
+      cancelAnimationFrame(settleId);
+      _pinBottomSettleRaf.delete(el);
+    }
+  }
   function pinScrollToBottom(el) {
     if (!el || el.nodeType !== 1) return;
     delete el.dataset.autoScrollingBottom;
     setScrollStickyBottom(el, true);
     el.dataset.progScrollUntil = String(performance.now() + 220);
+    const oldSettle = _pinBottomSettleRaf.get(el);
+    if (oldSettle) {
+      cancelAnimationFrame(oldSettle);
+      _pinBottomSettleRaf.delete(el);
+    }
     if (_pinBottomRaf.has(el)) return;
+    const applyPinNow = () => {
+      if (!el.isConnected || el.dataset.stickBottom !== '1') return false;
+      el.dataset.progScrollUntil = String(performance.now() + 220);
+      const sh = el.scrollHeight;
+      el.scrollTop = sh;
+      el._prevScrollTop = el.scrollTop;
+      el._prevScrollHeight = sh;
+      if (el.id === 'termScreenBody') ui._lastTermScrollTop = el._prevScrollTop;
+      else if (el.id === 'streamScroll') ui._lastStreamScrollTop = el._prevScrollTop;
+      return true;
+    };
     const flushPin = () => {
       const rec = _pinBottomRaf.get(el);
       if (rec) {
@@ -25492,16 +25920,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         _pinBottomRaf.delete(el);
       }
       if (!el.isConnected) return;
-      if (el.dataset.stickBottom === '1') {
-        el.dataset.progScrollUntil = String(performance.now() + 200);
-        const sh = el.scrollHeight;
-        el.scrollTop = sh;
-        el._prevScrollTop = el.scrollTop;
-        el._prevScrollHeight = sh;
-        if (el.id === 'termScreenBody') ui._lastTermScrollTop = el._prevScrollTop;
-        else if (el.id === 'streamScroll') ui._lastStreamScrollTop = el._prevScrollTop;
-      }
+      const pinned = applyPinNow();
       syncScrollBottomBtn(el);
+      // One lightweight post-layout settle frame catches any late image/font/dock height expansion
+      // without ever stalling unfocused-window pinning or overriding an explicit user scroll-up.
+      if (pinned) {
+        const sid = requestAnimationFrame(() => {
+          _pinBottomSettleRaf.delete(el);
+          if (!el.isConnected || el.dataset.stickBottom !== '1') return;
+          if (getScrollDistBottom(el) > 2) {
+            applyPinNow();
+            syncScrollBottomBtn(el);
+          }
+        });
+        _pinBottomSettleRaf.set(el, sid);
+      }
     };
     // Coalesce on rAF when focused (zero FSL), with a 48ms setTimeout fallback so unfocused/side-by-side WebView2
     // windows never stall auto-scrolling when Chromium throttles requestAnimationFrame!
@@ -25546,6 +25979,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const sc = e.target?.closest?.('#termScreenBody, #streamScroll, .m-pane-body');
     if (!sc) return;
     if (e.deltaY < 0) {
+      cancelPinScrollToBottom(sc);
       if (sc.dataset.autoScrollingBottom) delete sc.dataset.autoScrollingBottom;
       if (sc.dataset.stickBottom !== '0' && sc.scrollHeight > sc.clientHeight + 4) {
         sc.dataset.progScrollUntil = '0';
@@ -26376,8 +26810,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeDateTimePicker();
     }
     if (el.id === 'termScreenBody' || el.id === 'streamScroll' || el.classList?.contains('m-pane-body')) {
-      const prevTop = typeof el._prevScrollTop === 'number' ? el._prevScrollTop : el.scrollTop;
-      const prevH = typeof el._prevScrollHeight === 'number' ? el._prevScrollHeight : el.scrollHeight;
+      const hasPrevTop = typeof el._prevScrollTop === 'number';
+      const prevTop = hasPrevTop ? el._prevScrollTop : el.scrollTop;
       const isProg = performance.now() < Number(el.dataset.progScrollUntil || 0);
       el._prevScrollTop = el.scrollTop;
       el._prevScrollHeight = el.scrollHeight;
@@ -26391,7 +26825,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       } else if (dist <= SCROLL_STICK_THRESHOLD) {
         setScrollStickyBottom(el, true);
-      } else if (!isProg && (el.scrollTop < prevTop || (el.scrollHeight <= prevH + 4 && el.dataset.stickBottom === '1'))) {
+      } else if (!isProg && ((hasPrevTop && el.scrollTop < prevTop - 1) || (!hasPrevTop && el.dataset.stickBottom === '1'))) {
         setScrollStickyBottom(el, false);
       }
       syncScrollBottomBtn(el);
@@ -26404,6 +26838,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!sc) return;
     const rect = sc.getBoundingClientRect();
     if (e.clientX >= rect.right - 16) {
+      cancelPinScrollToBottom(sc);
       delete sc.dataset.progScrollUntil;
       delete sc.dataset.autoScrollingBottom;
     }
@@ -28347,6 +28782,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
   document.addEventListener('change', e => {
+    const smartSelEl = e.target.closest?.('[data-smart-filter-sel]');
+    if (smartSelEl) {
+      ensureSmartPickState();
+      const key = smartSelEl.dataset.smartFilterSel;
+      if (key === 'smartSrc' || key === 'smartProj' || key === 'smartPrio') {
+        ui[key] = smartSelEl.value || 'all';
+        renderSidebar();
+      }
+      return;
+    }
     const featCb = e.target.closest?.('[data-toggle-feature]');
     if (featCb && ui.settingsDraft) {
       captureActiveSettingsTab();

@@ -701,20 +701,44 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 		summaryRepoByKey[strings.ToLower(strings.TrimSpace(sr.Name))] = sr
 	}
 
-	// Discover Git repos & capture live branch + short HEAD commit in ONE git spawn per repo.
+	// Discover Git repos & capture live branch + short HEAD commit concurrently (bounded to 6 workers)
+	// so multi-repo workspaces don't pay N serial git.exe spawns!
 	taskRepos := gitOpsDiscoverTaskRepos(ctx, &t)
+	type repoHeadInfo struct {
+		branch string
+		head   string
+	}
+	repoHeads := make([]repoHeadInfo, len(taskRepos))
+	if len(taskRepos) == 1 {
+		b, h, _ := relGitBranchAndHead(ctx, taskRepos[0].Dir)
+		repoHeads[0] = repoHeadInfo{branch: b, head: h}
+	} else if len(taskRepos) > 1 {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 6)
+		for i, tr := range taskRepos {
+			wg.Add(1)
+			go func(idx int, dir string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				b, h, _ := relGitBranchAndHead(ctx, dir)
+				repoHeads[idx] = repoHeadInfo{branch: b, head: h}
+			}(i, tr.Dir)
+		}
+		wg.Wait()
+	}
 	var repos []domain.ReleaseRepoEntry
 	seenRepo := map[string]bool{}
 	baselineCommitLower := ""
 	if t.Baseline != nil {
 		baselineCommitLower = strings.ToLower(strings.TrimSpace(t.Baseline.Commit))
 	}
-	for _, tr := range taskRepos {
+	for i, tr := range taskRepos {
 		name := strings.TrimSpace(tr.Name)
 		if name == "" {
 			name = filepath.Base(tr.Dir)
 		}
-		branch, head, _ := relGitBranchAndHead(ctx, tr.Dir)
+		branch, head := repoHeads[i].branch, repoHeads[i].head
 		if branch == "" || branch == "HEAD" {
 			branch = strings.TrimSpace(t.BranchName)
 		}
@@ -1335,6 +1359,121 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 		go s.refineReleaseManifestAsync(id)
 	}
 	return &saved, nil
+}
+
+// StageTaskReleaseFast persists the chosen release stage immediately (<2ms) without blocking
+// the accept/close UI on multi-repo Git discovery, then populates the full release manifest
+// and optional AI refinement asynchronously in the background.
+func (s *Scheduler) StageTaskReleaseFast(ctx context.Context, taskID string, stage domain.ReleaseStage, batch, notes string, directProd bool) (*domain.ReleaseRecord, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return nil, errors.New("taskId 不能为空")
+	}
+	if !relValidStage(stage) {
+		return nil, fmt.Errorf("无效的发布阶段：%q（仅支持 pending_prod、released_prod 或空字符串）", stage)
+	}
+	if stage == domain.ReleaseStageNone {
+		return s.StageTaskRelease(ctx, id, stage, batch, notes, directProd)
+	}
+	now := time.Now().UTC()
+	var saved domain.ReleaseRecord
+	needExtract := false
+	_, err := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+		if relIsDeployOrVerifyTask(cur.Release) {
+			return false, errors.New("发版/核对任务本身不能加入待发生产清单，请直接勾选其关联的源待发任务")
+		}
+		var next domain.ReleaseRecord
+		if cur.Release != nil {
+			next = *cur.Release
+		}
+		needExtract = cur.Release == nil || cur.Release.Blocked || (!cur.Release.UserEdited && len(cur.Release.Repos) == 0)
+		next.Stage = stage
+		next.Blocked = false
+		next.BlockedReason = ""
+		if strings.TrimSpace(batch) != "" {
+			next.Batch = strings.TrimSpace(batch)
+		}
+		if strings.TrimSpace(notes) != "" {
+			nTrim := strings.TrimSpace(notes)
+			if strings.TrimSpace(next.Notes) == "" {
+				next.Notes = nTrim
+			} else if !strings.Contains(next.Notes, nTrim) {
+				next.Notes = strings.TrimSpace(next.Notes) + "\n" + nTrim
+			}
+		}
+		if stage == domain.ReleaseStagePendingProd {
+			if next.StagedAt == nil {
+				next.StagedAt = &now
+			}
+			next.ReleasedAt = nil
+			next.DirectProd = false
+			if next.ManualEntry {
+				cur.Phase = "待发生产"
+			}
+		} else if stage == domain.ReleaseStageReleasedProd {
+			next.ReleasedAt = &now
+			next.DirectProd = directProd || next.DirectProd
+			if next.StagedAt == nil {
+				next.StagedAt = &now
+			}
+			if next.ManualEntry {
+				cur.Phase = "已发生产"
+			}
+		}
+		if needExtract {
+			next.Refining = true
+		}
+		next.UpdatedAt = now
+		copyRec := next
+		cur.Release = &copyRec
+		cur.UpdatedAt = now
+		saved = next
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.emit("state:changed", nil)
+	if needExtract {
+		go s.populateAndRefineReleaseManifestAsync(id)
+	}
+	return &saved, nil
+}
+
+func (s *Scheduler) populateAndRefineReleaseManifestAsync(taskID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	t, err := s.store.GetTask(ctx, taskID)
+	if err != nil || t == nil || t.Release == nil || t.Release.UserEdited {
+		return
+	}
+	extracted := s.buildAutoReleaseManifest(ctx, *t, t.Release)
+	shouldRefine := t.Release.Stage == domain.ReleaseStagePendingProd && !extracted.UserEdited && !extracted.ManualEntry && strings.TrimSpace(t.Summary) != "" && s.canRunHelperAI(ctx)
+	_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Release == nil || cur.Release.UserEdited {
+			return false, nil
+		}
+		next := extracted
+		next.Stage = cur.Release.Stage
+		next.Batch = cur.Release.Batch
+		next.Notes = cur.Release.Notes
+		next.StagedAt = cur.Release.StagedAt
+		next.ReleasedAt = cur.Release.ReleasedAt
+		next.DirectProd = cur.Release.DirectProd
+		next.Blocked = cur.Release.Blocked
+		next.BlockedReason = cur.Release.BlockedReason
+		next.Refining = shouldRefine
+		next.UpdatedAt = time.Now().UTC()
+		cur.Release = &next
+		cur.UpdatedAt = next.UpdatedAt
+		return true, nil
+	})
+	if uErr == nil {
+		s.emit("state:changed", nil)
+	}
+	if shouldRefine {
+		s.refineReleaseManifestAsync(taskID)
+	}
 }
 
 // SaveReleaseManifest updates an existing task's release manifest OR creates a standalone manual release entry.

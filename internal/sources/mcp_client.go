@@ -9,11 +9,92 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// Shared keep-alive HTTP transport + short-TTL MCP session cache across NewMCPClient calls
+// so Dida365 / Yunxiao writebacks & closes reuse TLS connections and MCP sessions instead of
+// paying fresh DNS + TLS + initialize handshakes on every single click.
+var (
+	sharedMCPTransport = func() *http.Transport {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			t := base.Clone()
+			t.MaxIdleConns = 64
+			t.MaxIdleConnsPerHost = 16
+			t.IdleConnTimeout = 90 * time.Second
+			return t
+		}
+		return &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}
+	}()
+	mcpSessionCacheMu sync.Mutex
+	mcpSessionCache   = map[string]cachedMCPSession{}
+)
+
+type cachedMCPSession struct {
+	id        string
+	updatedAt time.Time
+}
+
+const mcpSessionCacheTTL = 3 * time.Minute
+
+func mcpSessionCacheKey(endpoint, bearer string, headers map[string]string) string {
+	if len(headers) == 0 {
+		return endpoint + "\x00" + bearer
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(endpoint)
+	b.WriteByte(0)
+	b.WriteString(bearer)
+	for _, k := range keys {
+		b.WriteByte(0)
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(headers[k])
+	}
+	return b.String()
+}
+
+func loadCachedMCPSession(endpoint, bearer string, headers map[string]string) string {
+	key := mcpSessionCacheKey(endpoint, bearer, headers)
+	mcpSessionCacheMu.Lock()
+	defer mcpSessionCacheMu.Unlock()
+	ent, ok := mcpSessionCache[key]
+	if !ok || ent.id == "" || time.Since(ent.updatedAt) > mcpSessionCacheTTL {
+		if ok {
+			delete(mcpSessionCache, key)
+		}
+		return ""
+	}
+	return ent.id
+}
+
+func saveCachedMCPSession(endpoint, bearer string, headers map[string]string, sid string) {
+	if endpoint == "" || sid == "" {
+		return
+	}
+	key := mcpSessionCacheKey(endpoint, bearer, headers)
+	mcpSessionCacheMu.Lock()
+	mcpSessionCache[key] = cachedMCPSession{id: sid, updatedAt: time.Now()}
+	mcpSessionCacheMu.Unlock()
+}
+
+func clearCachedMCPSession(endpoint, bearer string, headers map[string]string, sid string) {
+	key := mcpSessionCacheKey(endpoint, bearer, headers)
+	mcpSessionCacheMu.Lock()
+	if ent, ok := mcpSessionCache[key]; ok && (sid == "" || ent.id == sid) {
+		delete(mcpSessionCache, key)
+	}
+	mcpSessionCacheMu.Unlock()
+}
 
 // MCPClient is a minimal, thread-safe Streamable HTTP MCP JSON-RPC 2.0 client.
 type MCPClient struct {
@@ -25,6 +106,7 @@ type MCPClient struct {
 	mu        sync.Mutex
 	initMu    sync.Mutex
 	sessionID string
+	seededSID string
 	nextID    atomic.Int64
 }
 
@@ -32,10 +114,12 @@ func NewMCPClient(endpoint, bearer string, timeout time.Duration) *MCPClient {
 	if timeout <= 0 {
 		timeout = 18 * time.Second
 	}
+	ep := strings.TrimSpace(endpoint)
+	tok := strings.TrimSpace(bearer)
 	return &MCPClient{
-		endpoint:   strings.TrimSpace(endpoint),
-		bearer:     strings.TrimSpace(bearer),
-		httpClient: &http.Client{Timeout: timeout},
+		endpoint:   ep,
+		bearer:     tok,
+		httpClient: &http.Client{Timeout: timeout, Transport: sharedMCPTransport},
 	}
 }
 
@@ -95,6 +179,7 @@ func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map
 	}
 	c.mu.Lock()
 	usedSID := c.sessionID
+	wasSeeded := usedSID != "" && usedSID == c.seededSID
 	c.mu.Unlock()
 	if arguments == nil {
 		arguments = map[string]any{}
@@ -104,10 +189,13 @@ func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map
 		"arguments": arguments,
 	})
 	if err != nil {
-		// Only retry once on session/auth error for idempotent/read tools when context is still live
+		// Retry once on transport-level session rejection:
+		// - read-only tools: any session/401/404/not-initialized error
+		// - mutating tools: ONLY if we sent a pre-cached session ID and server rejected the session before executing
 		errLow := strings.ToLower(err.Error())
 		looksSessionErr := strings.Contains(errLow, "session") || strings.Contains(errLow, "401") || strings.Contains(errLow, "404") || strings.Contains(errLow, "not initialized")
-		if ctx.Err() != nil || isMutatingMCPTool(toolName) || !looksSessionErr {
+		preExecCachedReject := wasSeeded && (strings.Contains(errLow, "http 404") || strings.Contains(errLow, "session") || strings.Contains(errLow, "not initialized"))
+		if ctx.Err() != nil || !looksSessionErr || (isMutatingMCPTool(toolName) && !preExecCachedReject) {
 			return "", err
 		}
 		c.initMu.Lock()
@@ -115,7 +203,9 @@ func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map
 		if c.sessionID == usedSID {
 			c.sessionID = ""
 		}
+		c.seededSID = ""
 		c.mu.Unlock()
+		clearCachedMCPSession(c.endpoint, c.bearer, c.headers, usedSID)
 		initErr := c.ensureSessionLocked(ctx)
 		c.initMu.Unlock()
 		if initErr != nil {
@@ -157,6 +247,13 @@ func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map
 func (c *MCPClient) ensureSession(ctx context.Context) error {
 	c.mu.Lock()
 	sid := c.sessionID
+	if sid == "" {
+		if cached := loadCachedMCPSession(c.endpoint, c.bearer, c.headers); cached != "" {
+			c.sessionID = cached
+			c.seededSID = cached
+			sid = cached
+		}
+	}
 	c.mu.Unlock()
 	if sid != "" {
 		return nil
@@ -213,12 +310,28 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 404 {
+			c.mu.Lock()
+			badSID := c.sessionID
+			c.sessionID = ""
+			c.seededSID = ""
+			c.mu.Unlock()
+			clearCachedMCPSession(c.endpoint, c.bearer, c.headers, badSID)
+		}
 		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		c.mu.Lock()
 		c.sessionID = sid
 		c.mu.Unlock()
+		saveCachedMCPSession(c.endpoint, c.bearer, c.headers, sid)
+	} else {
+		c.mu.Lock()
+		curSID := c.sessionID
+		c.mu.Unlock()
+		if curSID != "" {
+			saveCachedMCPSession(c.endpoint, c.bearer, c.headers, curSID)
+		}
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))

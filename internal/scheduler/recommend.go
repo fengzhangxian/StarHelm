@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -14,16 +15,102 @@ import (
 	"starhelm/internal/sources"
 )
 
-// RecommendTaskBatches analyzes current StatusInbox tasks with Helper AI (falling back to smart
-// repo/module/theme clustering when offline) to recommend safe, high-cohesion batches.
+var (
+	smartTaskSerialRe    = regexp.MustCompile(`\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b`)
+	smartParentRefDescRe = regexp.MustCompile(`关联原需求\*{0,2}[：:]\*{0,2}[^\n]*?\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b`)
+)
+
+// smartSplitParentTaskIDs returns all task IDs that have already been split into child tasks
+// (either via direct local SplitChildren records or via cross-device child descriptions referencing `关联原需求：<SERIAL>`).
+// Already-split parent requirements are excluded from smart batch packing so only executable tasks
+// (未拆 / 不拆 / 子单) are analyzed and grouped.
+func smartSplitParentTaskIDs(allTasks []domain.Task) map[string]bool {
+	parents := make(map[string]bool)
+	taskBySerial := make(map[string]string, len(allTasks))
+	for _, t := range allTasks {
+		if len(t.SplitChildren) > 0 {
+			parents[t.ID] = true
+		}
+		if m := smartTaskSerialRe.FindStringSubmatch(t.SourceLabel); len(m) == 2 {
+			ser := strings.ToUpper(m[1])
+			if _, exists := taskBySerial[ser]; !exists {
+				taskBySerial[ser] = t.ID
+			}
+		}
+	}
+	for _, t := range allTasks {
+		if t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
+			continue
+		}
+		refSerial := ""
+		if strings.TrimSpace(t.Description) != "" {
+			if m := smartParentRefDescRe.FindStringSubmatch(t.Description); len(m) == 2 {
+				refSerial = strings.ToUpper(m[1])
+			}
+		}
+		if refSerial == "" && len(t.Fields) > 0 {
+			for _, f := range t.Fields {
+				lbl := strings.TrimSpace(f.Key)
+				val := strings.TrimSpace(f.Value)
+				if val == "" {
+					continue
+				}
+				if lbl == "父需求" || lbl == "拆分自" {
+					if m := smartTaskSerialRe.FindStringSubmatch(val); len(m) == 2 {
+						refSerial = strings.ToUpper(m[1])
+						break
+					}
+				} else if lbl == "描述" || lbl == "说明" {
+					if m := smartParentRefDescRe.FindStringSubmatch(val); len(m) == 2 {
+						refSerial = strings.ToUpper(m[1])
+						break
+					}
+				}
+			}
+		}
+		if refSerial != "" {
+			if pid, ok := taskBySerial[refSerial]; ok && pid != t.ID {
+				parents[pid] = true
+			}
+		}
+	}
+	return parents
+}
+
+// RecommendTaskBatches analyzes eligible StatusInbox tasks (未拆 / 不拆 / 子单, excluding already-split parents)
+// with Helper AI (falling back to smart repo/module/theme clustering when offline).
 func (s *Scheduler) RecommendTaskBatches(ctx context.Context, forceRefresh bool, preferredEngine string) (domain.SmartRecommendResult, error) {
+	return s.RecommendTaskBatchesWithFilter(ctx, forceRefresh, preferredEngine, nil)
+}
+
+// RecommendTaskBatchesWithFilter analyzes eligible StatusInbox tasks (optionally restricted to explicit taskIDs)
+// while always excluding already-split parent requirements.
+func (s *Scheduler) RecommendTaskBatchesWithFilter(ctx context.Context, forceRefresh bool, preferredEngine string, taskIDs []string) (domain.SmartRecommendResult, error) {
 	allTasks, err := s.store.ListTasks(ctx)
 	if err != nil {
 		return domain.SmartRecommendResult{}, err
 	}
+	var allowSet map[string]bool
+	if len(taskIDs) > 0 {
+		allowSet = make(map[string]bool, len(taskIDs))
+		for _, id := range taskIDs {
+			if clean := strings.TrimSpace(id); clean != "" {
+				allowSet[clean] = true
+			}
+		}
+	}
+	splitParents := smartSplitParentTaskIDs(allTasks)
 	var inbox []domain.Task
+	excludedSplitParents := 0
 	for _, t := range allTasks {
 		if t.Status == domain.StatusInbox && strings.TrimSpace(t.ParentBatchID) == "" {
+			if splitParents[t.ID] {
+				excludedSplitParents++
+				continue
+			}
+			if len(allowSet) > 0 && !allowSet[t.ID] {
+				continue
+			}
 			inbox = append(inbox, t)
 		}
 	}
@@ -36,8 +123,14 @@ func (s *Scheduler) RecommendTaskBatches(ctx context.Context, forceRefresh bool,
 	fp := smartRecommendFingerprint(inbox, strings.TrimSpace(preferredEngine))
 
 	if len(inbox) == 0 {
+		emptyMsg := "当前待派发收件箱为空，暂无可推荐打包的任务。"
+		if len(allowSet) > 0 {
+			emptyMsg = "所选任务中没有可参与打包分析的待派发项（已拆父需求会自动排除）。"
+		} else if excludedSplitParents > 0 {
+			emptyMsg = fmt.Sprintf("当前待派发中的 %d 条均为已拆父需求（已自动排除），暂无可推荐打包的未拆/不拆/子单任务。", excludedSplitParents)
+		}
 		return domain.SmartRecommendResult{
-			Summary:     "当前待派发收件箱为空，暂无可推荐打包的任务。",
+			Summary:     emptyMsg,
 			Engine:      "本地分析",
 			GeneratedAt: time.Now().Format("15:04:05"),
 			InboxCount:  0,
@@ -53,9 +146,13 @@ func (s *Scheduler) RecommendTaskBatches(ctx context.Context, forceRefresh bool,
 	}
 
 	if len(inbox) == 1 {
+		soloMsg := "当前仅有 1 条待派发任务，直接单独派发即可。"
+		if excludedSplitParents > 0 {
+			soloMsg = fmt.Sprintf("当前仅有 1 条可打包待办（已自动排除 %d 条已拆父需求），直接单独派发即可。", excludedSplitParents)
+		}
 		res := domain.SmartRecommendResult{
 			SoloTaskIDs: []string{inbox[0].ID},
-			Summary:     "当前仅有 1 条待派发任务，直接单独派发即可。",
+			Summary:     soloMsg,
 			Engine:      "本地分析",
 			GeneratedAt: time.Now().Format("15:04:05"),
 			InboxCount:  1,

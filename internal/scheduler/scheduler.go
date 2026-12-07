@@ -8338,14 +8338,6 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 	s.writebackMu.Lock()
 	defer s.writebackMu.Unlock()
 
-	// Capture any latest git edits made directly in Orca/T3 Desktop before finalizing StatusDone.
-	var freshGitFiles []domain.FileChange
-	if curPre, gErr := s.store.GetTask(ctx, taskID); gErr == nil && curPre != nil && (curPre.IsCodeTask || curPre.Source == domain.SourceYunxiao) && (curPre.WorkspacePath != "" || curPre.RepoPath != "") {
-		gCtx, gCancel := context.WithTimeout(ctx, 6*time.Second)
-		freshGitFiles = s.CollectTaskGitChanges(gCtx, curPre)
-		gCancel()
-	}
-
 	subtaskOverrides := subtaskStatusMap(subtaskStatuses)
 	effStatusID := strings.TrimSpace(targetStatusID)
 	effStatusName := strings.TrimSpace(targetStatusName)
@@ -8382,9 +8374,6 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 			nowDone := time.Now().UTC()
 			cur.CompletedAt = &nowDone
 		}
-		if len(freshGitFiles) > 0 {
-			cur.Files = freshGitFiles
-		}
 		if strings.TrimSpace(editedNote) != "" {
 			cur.WritebackDraft = strings.TrimSpace(editedNote)
 		}
@@ -8395,6 +8384,11 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 	}
 	if t == nil {
 		return "", errors.New("任务不存在")
+	}
+
+	// Refresh latest Git edits asynchronously in the background so ReviewAccept never blocks 5-6s on monorepo Git scans!
+	if (t.IsCodeTask || t.Source == domain.SourceYunxiao) && (t.WorkspacePath != "" || t.RepoPath != "") {
+		go s.refreshDoneTaskGitFilesAsync(taskID)
 	}
 
 	// Task has entered StatusDone: close the Orca / T3 Code agent session opened for this task.
@@ -8484,6 +8478,29 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return hint, nil
+}
+
+func (s *Scheduler) refreshDoneTaskGitFilesAsync(taskID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	cur, err := s.store.GetTask(ctx, taskID)
+	if err != nil || cur == nil {
+		return
+	}
+	fresh := s.CollectTaskGitChanges(ctx, cur)
+	if len(fresh) == 0 {
+		return
+	}
+	_, uErr := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+		if len(t.Files) == len(fresh) && len(fresh) > 0 && t.Files[0].Path == fresh[0].Path {
+			return false, nil
+		}
+		t.Files = fresh
+		return true, nil
+	})
+	if uErr == nil {
+		s.emit("state:changed", nil)
+	}
 }
 
 // RetryWriteback retries a failed/pending writeback on a completed task (§4.7 / F4),

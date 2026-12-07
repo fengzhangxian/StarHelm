@@ -509,9 +509,10 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "recommend_task_batches",
-			Description: "利用 AI 分析当前全部待派发任务，推荐合理的合并打包分组方案与单独处理项。",
+			Description: "利用 AI 分析待派发的未拆/不拆/子单任务（自动排除已拆父需求），推荐合理的合并打包分组方案与单独处理项；支持传 taskIds 指定分析范围。",
 			InputSchema: objSchema(map[string]any{
 				"refresh": map[string]any{"type": "boolean", "description": "是否强制重新分析"},
+				"taskIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：仅分析指定的任务 ID 列表"},
 			}, nil),
 		},
 		{
