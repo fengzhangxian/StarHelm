@@ -1111,3 +1111,30 @@ func TestQuickCaptureParsing(t *testing.T) {
 		t.Fatalf("unexpected AI quick capture draft: %+v", draftAI)
 	}
 }
+
+func TestRetrySplitChildYunxiaoRejectsConcurrentDuplicate(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+	parent := domain.Task{
+		ID:         "tsk_retry_lock",
+		Source:     domain.SourceYunxiao,
+		ExternalID: "yx_p_lock",
+		Title:      "并发重试保护测试",
+		Status:     domain.StatusInbox,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "sc_lock_1", Title: "失败子单", Role: "app", OwnerScope: "other", SyncError: "timeout"},
+		},
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an in-flight retry already holding the per-child lock
+	lockKey := parent.ID + ":" + "sc_lock_1"
+	sched.splitRetryInFlight.Store(lockKey, struct{}{})
+	defer sched.splitRetryInFlight.Delete(lockKey)
+
+	_, err := sched.RetrySplitChildYunxiao(ctx, parent.ID, "sc_lock_1")
+	if err == nil || !strings.Contains(err.Error(), "正在重试") {
+		t.Fatalf("expected concurrent retry to be rejected cleanly, got err=%v", err)
+	}
+}

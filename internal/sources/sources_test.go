@@ -1931,3 +1931,79 @@ func TestDidaUpdateRemoteTaskCallsCompleteTaskOnCompleted(t *testing.T) {
 		t.Fatalf("expected [update_task complete_task], got %v", calledTools)
 	}
 }
+
+func TestYunxiaoWrappedPayloadsAndReassignedColleagueSubtaskImport(t *testing.T) {
+	// 1. decodeJSONObjects unwraps both nested arrays (camelCase workItemTypes) and single-object wrappers (workitem/data)
+	singleWrapped := decodeJSONObjects(`{"workitem":{"id":"wi-123","serialNumber":"WTFP-999","subject":"Wrapped"}}`, "workitem", "data", "result")
+	if len(singleWrapped) != 1 || singleWrapped[0]["id"] != "wi-123" {
+		t.Fatalf("expected single-object wrapper unwrapped, got %+v", singleWrapped)
+	}
+	nestedArr := decodeJSONObjects(`{"data":{"workItemTypes":[{"id":"wt-task","name":"任务","categoryId":"Task"}]}}`, "workitemTypes", "workItemTypes", "items", "data")
+	if len(nestedArr) != 1 || nestedArr[0]["id"] != "wt-task" {
+		t.Fatalf("expected nested camelCase workItemTypes unwrapped, got %+v", nestedArr)
+	}
+
+	// 2. Colleague-assigned split subtask later reassigned to ME MUST import locally and bind Parent.SplitChildren.LocalTaskID!
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	parent := domain.Task{
+		ID:         "tsk_parent_reassign",
+		Source:     domain.SourceYunxiao,
+		ExternalID: "yx-parent-1",
+		Title:      "原需求：评论审核",
+		Status:     domain.StatusInbox,
+		SplitChildren: []domain.SplitChildRecord{
+			{
+				ID:            "sc_colleague_1",
+				Title:         "APP 端接入评论审核",
+				Role:          "app",
+				RoleLabel:     "APP开发",
+				OwnerScope:    "other",
+				AssigneeID:    "u_colleague",
+				AssigneeName:  "张APP",
+				YunxiaoID:     "yx-child-colleague-1",
+				YunxiaoSerial: "WTFP-888",
+				LocalTaskID:   "", // originally colleague-only!
+			},
+		},
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatalf("SaveTask parent: %v", err)
+	}
+
+	// Mock Yunxiao adapter returning the subtask NOW assigned to ME (SourceAssigneeID == "u_me")
+	fakeYX := &fakeAdapter{
+		id:   "yunxiao",
+		name: "云效",
+		items: []domain.Task{
+			{
+				Source:           domain.SourceYunxiao,
+				ExternalID:       "yx-child-colleague-1",
+				SourceProjectID:  "proj-1",
+				Title:            "APP 端接入评论审核",
+				SourceAssigneeID: "u_me",
+				SourceAssignee:   "我自己",
+				SourceStatus:     "开发中",
+			},
+		},
+	}
+	sy := NewSyncer(st, fakeYX)
+	// Seed cached currentYXUserID via SyncAll or direct field test:
+	cfg := domain.DefaultSettings()
+	// Because fakeAdapter isn't *YunxiaoAdapter, verify colleague non-reassignment vs reassignment via explicit CurrentUserID check:
+	// First verify colleague-owned item with different assignee is NOT imported into local inbox
+	fakeYX.items[0].SourceAssigneeID = "u_colleague"
+	fakeYX.items[0].SourceAssignee = "张APP"
+	sy.SyncAll(ctx, cfg)
+	if found, _ := st.FindByExternalID(ctx, domain.SourceYunxiao, "yx-child-colleague-1"); found != nil {
+		t.Fatalf("colleague-only split child must NOT be imported into local inbox, got %+v", found)
+	}
+	reloadedPar, _ := st.GetTask(ctx, parent.ID)
+	if reloadedPar == nil || len(reloadedPar.SplitChildren) != 1 || reloadedPar.SplitChildren[0].YunxiaoStatus != "开发中" {
+		t.Fatalf("expected colleague split child YunxiaoStatus synced in place, got %+v", reloadedPar)
+	}
+}

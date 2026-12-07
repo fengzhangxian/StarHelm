@@ -2278,6 +2278,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
+    if (ui.termHistoryBySession) {
+      for (const k of Object.keys(ui.termHistoryBySession)) {
+        const sep = k.indexOf(':');
+        const tid = sep > 0 ? k.slice(0, sep) : k;
+        if (tid && !ui.knownTaskIds.has(tid)) {
+          delete ui.termHistoryBySession[k];
+        }
+      }
+    }
     const focusState = captureFocusState();
     saveDrafts();
     for (const k of Object.keys(ui.drafts)) {
@@ -2435,7 +2444,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (!x?.activeCheckpoint) return '';
           const cp = x.activeCheckpoint;
           const outStep = [...(x.steps || [])].reverse().find(s => s?.kind === 'OUT' && String(s.title || '').trim());
-          const scrSig = (!cp.context && !outStep && x.liveScreen) ? fastHashStr(String(x.liveScreen).slice(-4000)) : '';
+          const scrTxt = (!cp.context && !outStep) ? getTaskLiveScreenText(x) : '';
+          const scrSig = scrTxt ? fastHashStr(scrTxt.slice(-4000)) : '';
           return JSON.stringify([cp.id, cp.kind, cp.title, cp.prompt, cp.context || '', cp.command || '', Boolean(cp.multiSelect), cp.options || [], outStep ? fastHashStr(String(outStep.title)) : '', scrSig]);
         };
         if (mkSig(prevCpTask) !== mkSig(curCpTask)) {
@@ -4299,7 +4309,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (isStationNativePTY(t.bay) && t.st !== 'inbox') return true;
     const isOrcaChat = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
     if (t.bay === 'orca' && !isOrcaChat && t.st !== 'inbox') return true;
-    return Boolean(String(t.liveScreen || '').trim());
+    return hasTaskLiveScreen(t);
   }
 
   function canInteractUnifiedTerm(t) {
@@ -4522,6 +4532,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t._liveScreenDirty = false;
     }
     return String(t.liveScreen || '');
+  }
+
+  function hasTaskLiveScreen(t) {
+    if (!t) return false;
+    if (t._liveScreenDirty && Array.isArray(t._rawScreenLines)) {
+      for (let i = t._rawScreenLines.length - 1; i >= 0; i--) {
+        if (String(t._rawScreenLines[i] || '').trim()) return true;
+      }
+      return false;
+    }
+    return Boolean(String(t.liveScreen || '').trim());
+  }
+
+  function isNodeSelectionInside(container) {
+    if (!container) return false;
+    const a = ui._activeSelAnchor;
+    const f = ui._activeSelFocus;
+    return Boolean((a && a.isConnected && container.contains(a)) || (f && f.isConnected && container.contains(f)));
   }
 
   function collapseTerminalCRLines(rawLinesInput) {
@@ -7210,8 +7238,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (isTermAsciiTableLine(prevRaw) || parseTermBoxTopBorder(prevTs) || isTermBoxSideLine(prevTs) || /^\s*(?:`{3,}|~{3,})/.test(prevTs) || /^\s*│(?:\s+|$)/.test(prevTs) || /^\s{2,}>\s+/.test(prevTs)) {
         return false;
       }
-      // If appending directly after a `> prompt` line with zero lines replaced, let block renderer check multi-line prompt rules
-      if (trimNodes === 0 && isTermPromptStartLine(prevRaw)) return false;
+      // If the line directly after a `> prompt` line looks like a multi-line prompt continuation, let block renderer merge it
+      if (isTermPromptStartLine(prevRaw) && firstDiff < nextBlkLines.length && isTermPromptContinuationLine(nextBlkLines[firstDiff])) return false;
     }
     let checkNode = blkEl.lastElementChild;
     for (let k = 0; k < trimNodes; k++) {
@@ -7525,8 +7553,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         for (let i = 0; i < tailMap.length; i++) cache.rawToMainLen.push(tailMap[i]);
         cache.rawToMainLen.push(prefixMainLen + tailNorm.length);
         if (mainDiffered) {
-          cache.mainLines.length = prefixMainLen;
-          for (let i = 0; i < tailNorm.length; i++) cache.mainLines.push(tailNorm[i]);
+          cache.mainLines = cache.mainLines.slice(0, prefixMainLen).concat(tailNorm);
           cache.mainRev++;
         }
         cache.dock = tailDock;
@@ -8623,8 +8650,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (steps.length) {
         parts.push(steps.map(s => `[${s.ts}] [${s.kind}] ${s.title}${s.raw ? '\n' + s.raw : ''}`).join('\n'));
       }
-      if (t.liveScreen && t.liveScreen.trim()) {
-        parts.push(`--- 终端实时画面 ---\n${t.liveScreen}`);
+      const liveScr = getTaskLiveScreenText(t);
+      if (liveScr && liveScr.trim()) {
+        parts.push(`--- 终端实时画面 ---\n${liveScr}`);
       }
       if (!parts.length) return `<div style="font-size:12px;color:var(--text-3)">暂无原始日志输出...</div>`;
       return `<div class="raw-log">${esc(parts.join('\n\n'))}${t.st === 'running' ? ' ▍' : ''}</div>`;
@@ -10447,6 +10475,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       ensureScrollStickyObserver(termBody);
       const switchedTask = ui._lastTermTaskId !== t.id;
+      if (switchedTask) {
+        ui._activeSelAnchor = null;
+        ui._activeSelFocus = null;
+      }
       const shouldStick = switchedTask || getSavedScrollSticky(termBody, ui._wasTermNearBottom !== false);
       ui._lastTermTaskId = t.id;
       if (shouldStick) {
@@ -10483,7 +10515,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.termHistAutoLoaded.delete(`${t.id}:done`);
       ui.termHistAutoLoaded.delete(`${t.id}:idle`);
     }
-    const isFreshBooting = t.st === 'running' && (t.sec || 0) < 6 && !String(t.liveScreen || '').trim();
+    const isFreshBooting = t.st === 'running' && (t.sec || 0) < 6 && !hasTaskLiveScreen(t);
     const histKey = `${t.id}:${t.st}`;
     if (isTermFocus && !isFreshBooting && t.bay === 'orca' && t.sessionId && !String(t.sessionId).startsWith('orca_session_id:') && !ui.termHistAutoLoaded.has(histKey)) {
       ui.termHistAutoLoaded.add(histKey);
@@ -10666,7 +10698,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const ov = ui.matrixViewByTask[t.id];
     if (ov === 'term' && hasNativeTermScreen(t)) return 'term';
     if (ov === 'chat') return 'chat';
-    return (String(t.liveScreen || '').trim() || hasNativeTermScreen(t)) ? 'term' : 'chat';
+    return (hasTaskLiveScreen(t) || hasNativeTermScreen(t)) ? 'term' : 'chat';
   }
 
   function renderMatrixPaneHTML(t) {
@@ -10680,7 +10712,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let mainAreaHtml = '';
     if (view === 'term') {
       const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
-      const parts = applyLiveDockOverride(t, renderNativeTerminalParts(t.liveScreen || '', isRunning, 180, '', false, hideInterceptedQuestion));
+      const parts = applyLiveDockOverride(t, renderNativeTerminalParts(getTaskLiveScreenText(t), isRunning, 180, '', false, hideInterceptedQuestion));
       const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
       const actHtml = renderTermActivityHTML(parts.activityLines, isRunning, echoState.items.length > 0);
       const pillsHtml = renderTermPillsHTML(parts.pillRows);
@@ -10887,7 +10919,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Zero-FSL selection check: Blink's DOMSelection::type/isCollapsed/anchorNode forces a full synchronous
     // UpdateStyleAndLayout (~2.5ms!) whenever DOM was dirtied by the previous streaming frame.
     // Read the passive selectionchange-cached anchor node instead (0.000ms, zero forced layout)!
-    const userSelectingInTerm = Boolean(ui._activeSelAnchor && ui._activeSelAnchor.isConnected && termBody.contains(ui._activeSelAnchor));
+    const userSelectingInTerm = isNodeSelectionInside(termBody);
     const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
     const pendingEchoes = getPendingTermEchoes(t.id);
     const hasPendingEcho = pendingEchoes.length > 0;
@@ -10991,7 +11023,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const hrEl = $('#btnTermHintRight');
     if (hrEl && parts.hintRight && hrEl.textContent !== parts.hintRight) hrEl.textContent = parts.hintRight;
     const copyBtn = $('#btnCopyTermScreen');
-    if (copyBtn) copyBtn.style.display = t.liveScreen ? '' : 'none';
+    if (copyBtn) copyBtn.style.display = hasTaskLiveScreen(t) ? '' : 'none';
     const statusBar = $('#termStatusBar');
     if (statusBar) {
       const stTxt = statusBar.querySelector('.term-st-txt');
@@ -11007,7 +11039,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const termBody = pane.querySelector('.m-pane-body.is-term');
       if (!termBody) return;
       ensureScrollStickyObserver(termBody);
-      const userSelecting = Boolean(ui._activeSelAnchor && ui._activeSelAnchor.isConnected && termBody.contains(ui._activeSelAnchor));
+      const userSelecting = isNodeSelectionInside(termBody);
       const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
       const pendingEchoes = getPendingTermEchoes(t.id);
       const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
@@ -11046,7 +11078,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       const mainChanged = termBody.dataset.mainSig !== parts.mainSig;
       const echoChanged = (termBody.dataset.echoSig || '') !== echoState.sig || termBody.querySelectorAll('.term-line.is-echo').length !== echoState.items.length;
-      if (!userSelecting && (mainChanged || hadTuiOptimistic || echoChanged)) {
+      if (userSelecting && (mainChanged || hadTuiOptimistic || echoChanged)) {
+        termBody.dataset.pendingSelFlush = '1';
+      } else if (!userSelecting && (mainChanged || hadTuiOptimistic || echoChanged)) {
+        delete termBody.dataset.pendingSelFlush;
         const prevTop = stickBottom ? 0 : termBody.scrollTop;
         if (!mainChanged && !hadTuiOptimistic && echoChanged) {
           patchTermEchoNodesInPlace(termBody, echoState);
@@ -11073,6 +11108,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         syncScrollBottomBtn(termBody);
       } else if (!userSelecting) {
+        delete termBody.dataset.pendingSelFlush;
         termBody.dataset.rawSig = rawHash;
         if (dockChanged && stickBottom) {
           pinScrollToBottom(termBody);
@@ -18752,15 +18788,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const sel = window.getSelection?.();
     const hasRange = Boolean(sel && sel.type === 'Range' && !sel.isCollapsed);
     ui._activeSelAnchor = hasRange ? sel.anchorNode : null;
+    ui._activeSelFocus = hasRange ? sel.focusNode : null;
     const tb = $('#termScreenBody');
     if (tb && tb.dataset.pendingSelFlush === '1') {
-      const stillSelecting = Boolean(ui._activeSelAnchor && ui._activeSelAnchor.isConnected && tb.contains(ui._activeSelAnchor));
+      const stillSelecting = isNodeSelectionInside(tb);
       if (!stillSelecting && ui.canvasMode === 'focus' && ui.selectedId) {
         const curT = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
         if (curT && getTaskStreamView(curT) === 'term') {
           syncFocusTerminalInPlace(curT, false);
         }
       }
+    }
+    if (ui.canvasMode === 'matrix') {
+      document.querySelectorAll('#mainStage .m-pane-body.is-term[data-pending-sel-flush="1"]').forEach(mtb => {
+        if (!isNodeSelectionInside(mtb)) {
+          const mtid = mtb.dataset.mTermBody || '';
+          const mt = (ui.snap?.tasks || []).find(x => x.id === mtid);
+          if (mt) syncMatrixPaneInPlace(mt);
+        }
+      });
     }
   });
   document.addEventListener('input', e => {
@@ -20119,8 +20165,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Pick the richest AI explanation/analysis available: cp.context (lossless transcript/pre-question prose) vs latestOut vs liveScreen fallback
     const cpCtxRaw = String(cp.context || '').trim();
     let aiContextMd = cpCtxRaw.length >= latestOut.length ? cpCtxRaw : latestOut;
-    if (!aiContextMd && t.liveScreen) {
-      aiContextMd = extractCpFallbackReplyFromScreen(t.liveScreen, cp.prompt);
+    const cpScr = !aiContextMd ? getTaskLiveScreenText(t) : '';
+    if (!aiContextMd && cpScr) {
+      aiContextMd = extractCpFallbackReplyFromScreen(cpScr, cp.prompt);
     }
     if (aiContextMd && aiContextMd.trim() === String(cp.prompt || '').trim()) {
       aiContextMd = '';
@@ -24446,7 +24493,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui._lastLiveEventAt = Date.now();
         if (payload.dockOnly === true) {
           const hashMismatch = Boolean(payload.mainHash && payload.mainHash !== t._liveMainHash);
-          const missingBase = !String(t.liveScreen || '').trim();
+          const missingBase = !hasTaskLiveScreen(t);
           if (hashMismatch || missingBase) {
             if (!ui._dockHydrateAt) ui._dockHydrateAt = Object.create(null);
             const nowMs = Date.now();
@@ -24454,7 +24501,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ui._dockHydrateAt[t.id] = nowMs;
               callBackend('getTaskScreen', { taskId: t.id }).then(res => {
                 if (res && typeof res.screen === 'string' && res.screen) {
-                  window.__starhelmEvent('task:screen', { taskId: t.id, screen: res.screen, mainHash: payload.mainHash || '' });
+                  window.__starhelmEvent('task:screen', { taskId: t.id, screen: res.screen, seq: Number(res.seq || 0) });
                 }
               }).catch(() => {});
             }
@@ -24492,7 +24539,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ui._dockHydrateAt[t.id] = nowMs;
               callBackend('getTaskScreen', { taskId: t.id }).then(res => {
                 if (res && typeof res.screen === 'string' && res.screen) {
-                  window.__starhelmEvent('task:screen', { taskId: t.id, screen: res.screen, mainHash: payload.mainHash || '' });
+                  window.__starhelmEvent('task:screen', { taskId: t.id, screen: res.screen, seq: Number(res.seq || 0) });
                 }
               }).catch(() => {});
             }

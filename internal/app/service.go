@@ -747,8 +747,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, errors.New("taskId 不能为空")
 		}
-		scr := s.sched.GetLiveOrStoredScreen(ctx, strings.TrimSpace(p.TaskID))
-		return map[string]any{"taskId": strings.TrimSpace(p.TaskID), "screen": scr}, nil
+		scr, seq := s.sched.GetLiveOrStoredScreenWithSeq(ctx, strings.TrimSpace(p.TaskID))
+		return map[string]any{"taskId": strings.TrimSpace(p.TaskID), "screen": scr, "seq": seq}, nil
 
 	case "updateTask":
 		var p struct {

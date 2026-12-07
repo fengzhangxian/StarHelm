@@ -5056,7 +5056,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 		}
 		lastPollStart = time.Now()
 		ctx, cancel := context.WithTimeout(o.ctx, 8*time.Second)
-		raw, errOut, err := runOrcaTerminalReadGated(ctx, o.spec.ExecutablePath, termID)
+		raw, errOut, err := runOrcaTerminalReadGated(ctx, o.spec.ExecutablePath, termID, isTaskFocused())
 		cancel()
 		if o.isStopped() {
 			return
@@ -5432,14 +5432,21 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	}
 }
 
-// orcaTermReadSem limits simultaneous `orca.exe terminal read --screen` subprocesses across all active
-// Orca sessions so background tasks never stampede Windows process creation and stall the focused terminal.
-var orcaTermReadSem = make(chan struct{}, 2)
+// Separate focused and background Orca read semaphores so hung background `orca.exe` reads
+// can NEVER saturate the pool and starve the user's currently focused terminal!
+var (
+	orcaFocusedReadSem    = make(chan struct{}, 1)
+	orcaBackgroundReadSem = make(chan struct{}, 1)
+)
 
-func runOrcaTerminalReadGated(ctx context.Context, exePath, termID string) ([]byte, []byte, error) {
+func runOrcaTerminalReadGated(ctx context.Context, exePath, termID string, focused bool) ([]byte, []byte, error) {
+	sem := orcaBackgroundReadSem
+	if focused {
+		sem = orcaFocusedReadSem
+	}
 	select {
-	case orcaTermReadSem <- struct{}{}:
-		defer func() { <-orcaTermReadSem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
 	}

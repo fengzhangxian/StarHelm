@@ -660,9 +660,17 @@ func (c *Controller) enqueueTaskScreen(payload any) bool {
 	}
 	prevDockOnly := false
 	prevDelta := false
+	var prevSeq uint64
 	if exists && prev.payload != nil {
 		prevDockOnly, _ = prev.payload["dockOnly"].(bool)
 		prevDelta, _ = prev.payload["delta"].(bool)
+		prevSeq = toUint64Any(prev.payload["seq"])
+	}
+	inSeq := toUint64Any(copied["seq"])
+	// Drop stale out-of-order frames when a newer seq is already queued for this task.
+	if exists && prev.payload != nil && !prevDockOnly && !incomingDockOnly && inSeq > 0 && prevSeq > 0 && inSeq < prevSeq {
+		c.evalMu.Unlock()
+		return true
 	}
 	if exists && prev.payload != nil && !prevDockOnly && incomingDockOnly {
 		// NEVER let a lightweight dockOnly tick overwrite and discard a queued FULL or DELTA screen frame!
@@ -675,7 +683,6 @@ func (c *Controller) enqueueTaskScreen(payload any) bool {
 		}
 	} else if exists && prev.payload != nil && !prevDockOnly && !prevDelta && incomingDelta {
 		// Fold incoming line-delta directly onto queued FULL screen frame when seq matches!
-		prevSeq := toUint64Any(prev.payload["seq"])
 		inBase := toUint64Any(copied["baseSeq"])
 		if prevSeq > 0 && inBase == prevSeq {
 			if prevScr, ok := prev.payload["screen"].(string); ok {
@@ -695,14 +702,14 @@ func (c *Controller) enqueueTaskScreen(payload any) bool {
 					prepend: prev.prepend || incomingPrepend,
 				}
 			} else {
-				c.evalScreens[key] = queuedScreen{payload: copied, prepend: prev.prepend || incomingPrepend}
+				c.evalScreens[key] = queuedScreen{payload: copied, prepend: false}
 			}
 		} else {
-			c.evalScreens[key] = queuedScreen{payload: copied, prepend: prev.prepend || incomingPrepend}
+			// Do NOT discard a queued FULL frame for a mismatched delta; keep the FULL frame intact!
+			c.evalScreens[key] = prev
 		}
 	} else if exists && prev.payload != nil && prevDelta && incomingDelta {
 		// Merge two consecutive queued line-deltas into a single valid delta preserving prev.baseSeq!
-		prevSeq := toUint64Any(prev.payload["seq"])
 		inBase := toUint64Any(copied["baseSeq"])
 		if prevSeq > 0 && inBase == prevSeq {
 			prevTail, _ := prev.payload["tail"].(string)
@@ -721,15 +728,15 @@ func (c *Controller) enqueueTaskScreen(payload any) bool {
 			}
 			c.evalScreens[key] = queuedScreen{
 				payload: prev.payload,
-				prepend: prev.prepend || incomingPrepend,
+				prepend: false,
 			}
 		} else {
-			c.evalScreens[key] = queuedScreen{payload: copied, prepend: prev.prepend || incomingPrepend}
+			c.evalScreens[key] = queuedScreen{payload: copied, prepend: false}
 		}
 	} else {
 		c.evalScreens[key] = queuedScreen{
 			payload: copied,
-			prepend: prev.prepend || incomingPrepend,
+			prepend: !incomingDelta && (prev.prepend || incomingPrepend),
 		}
 	}
 	c.evalMu.Unlock()

@@ -114,13 +114,38 @@ func decodeJSONObjects(raw string, wrapKeys ...string) []map[string]any {
 		case map[string]any:
 			unwrapped := false
 			for _, k := range wrapKeys {
-				if sub, ok := v[k].([]any); ok {
+				val, ok := v[k]
+				if !ok || val == nil {
+					continue
+				}
+				switch sub := val.(type) {
+				case []any:
 					for _, e := range sub {
 						if m, ok := e.(map[string]any); ok {
 							out = append(out, m)
 						}
 					}
 					unwrapped = true
+				case map[string]any:
+					// Also unwrap nested items/workitems array inside data/result wrapper, else append single object!
+					nestedArr := false
+					for _, nk := range []string{"items", "workitems", "workitemTypes", "workItemTypes", "data"} {
+						if arr, ok := sub[nk].([]any); ok {
+							for _, e := range arr {
+								if m, ok := e.(map[string]any); ok {
+									out = append(out, m)
+								}
+							}
+							nestedArr = true
+							break
+						}
+					}
+					if !nestedArr {
+						out = append(out, sub)
+					}
+					unwrapped = true
+				}
+				if unwrapped {
 					break
 				}
 			}
@@ -1275,8 +1300,17 @@ func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings
 	if err != nil {
 		return "", ""
 	}
-	id := strings.TrimSpace(extractJSONField(raw, "id", "userId"))
-	name := strings.TrimSpace(extractJSONField(raw, "name", "displayName", "nickName"))
+	var id, name string
+	if objs := decodeJSONObjects(raw, "user", "data", "result"); len(objs) > 0 {
+		id = strings.TrimSpace(fallbackStr(strAny(objs[0]["id"]), fallbackStr(strAny(objs[0]["userId"]), strAny(objs[0]["identifier"]))))
+		name = strings.TrimSpace(fallbackStr(strAny(objs[0]["name"]), fallbackStr(strAny(objs[0]["displayName"]), strAny(objs[0]["nickName"]))))
+	}
+	if id == "" {
+		id = strings.TrimSpace(extractJSONField(raw, "id", "userId", "identifier"))
+	}
+	if name == "" {
+		name = strings.TrimSpace(extractJSONField(raw, "name", "displayName", "nickName"))
+	}
 	if id != "" || name != "" {
 		y.memberMu.Lock()
 		y.curUserID = id
@@ -1691,7 +1725,8 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		if orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{}); err == nil {
 			orgID = strings.TrimSpace(extractJSONField(orgRaw, "lastOrganization", "organizationId", "id"))
 			if curUID == "" {
-				curUID = strings.TrimSpace(extractJSONField(orgRaw, "userId", "id"))
+				// Only extract explicit userId from org info — NEVER extract org "id" into curUID!
+				curUID = strings.TrimSpace(extractJSONField(orgRaw, "userId"))
 			}
 		}
 	}
@@ -1705,7 +1740,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	spaceID := strings.TrimSpace(parent.SourceProjectID)
 	spaceName := strings.TrimSpace(parent.SourceProject)
 	if spaceID == "" {
-		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 15}); pErr == nil {
+		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 50}); pErr == nil {
 			projs := parseYunxiaoProjects(projRaw)
 			if len(cfg.IncludedYXProjects) > 0 {
 				allow := toTrimmedSet(cfg.IncludedYXProjects)
@@ -1715,8 +1750,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 						break
 					}
 				}
-			}
-			if spaceID == "" && len(projs) > 0 {
+			} else if len(projs) > 0 {
 				spaceID, spaceName = projs[0].ID, projs[0].Name
 			}
 		}
@@ -1728,11 +1762,24 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	out.ProjectName = spaceName
 	out.CanCreate = true
 
+	// Lazily discover parent's workitemTypeId when missing on older pre-v0.1.50 Yunxiao tasks
+	parentWtID := strings.TrimSpace(parent.SourceWorkItemTypeID)
+	if parentWtID == "" && parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.ExternalID) != "" {
+		if rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
+			"organizationId": orgID,
+			"workItemId":     strings.TrimSpace(parent.ExternalID),
+		}); err == nil {
+			if objs := decodeJSONObjects(rawWI, "workitem", "data", "result"); len(objs) > 0 {
+				parentWtID = extractObjectID(objs[0]["workitemType"], objs[0]["workitemTypeId"], objs[0]["workItemTypeId"])
+			}
+		}
+	}
+
 	var wg sync.WaitGroup
 	var members []domain.TaskMemberOption
 	var subTypes, taskTypes, reqTypes []domain.YunxiaoWorkitemTypeOption
 
-	typeCacheKey := orgID + ":" + spaceID + ":" + strings.TrimSpace(parent.SourceWorkItemTypeID)
+	typeCacheKey := orgID + ":" + spaceID + ":" + parentWtID
 	var cachedTypes yxSplitTypeCacheEntry
 	hasCachedTypes := false
 	y.memberMu.Lock()
@@ -1772,15 +1819,14 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			parentWtID := strings.TrimSpace(parent.SourceWorkItemTypeID)
 			if parentWtID != "" {
 				if rawSub, err := client.CallTool(ctx, "yunxiao__list_work_item_relation_work_item_types", map[string]any{
 					"organizationId": orgID,
 					"workItemTypeId": parentWtID,
 					"relationType":   "SUB",
 				}); err == nil {
-					for _, obj := range decodeJSONObjects(rawSub, "workitemTypes", "items", "data", "result") {
-						id := strAny(obj["id"])
+					for _, obj := range decodeJSONObjects(rawSub, "workitemTypes", "workItemTypes", "items", "data", "result") {
+						id := fallbackStr(strAny(obj["id"]), strAny(obj["identifier"]))
 						if id == "" {
 							continue
 						}
@@ -1921,7 +1967,7 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 		}
 		orgID = strings.TrimSpace(extractJSONField(orgRaw, "lastOrganization", "organizationId", "id"))
 		if curUID == "" {
-			curUID = strings.TrimSpace(extractJSONField(orgRaw, "userId", "id"))
+			curUID = strings.TrimSpace(extractJSONField(orgRaw, "userId"))
 		}
 	}
 	if orgID == "" {
@@ -1931,7 +1977,7 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	spaceID := strings.TrimSpace(parent.SourceProjectID)
 	spaceName := strings.TrimSpace(parent.SourceProject)
 	if spaceID == "" {
-		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 15}); pErr == nil {
+		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 50}); pErr == nil {
 			projs := parseYunxiaoProjects(projRaw)
 			if len(cfg.IncludedYXProjects) > 0 {
 				allow := toTrimmedSet(cfg.IncludedYXProjects)
@@ -1941,14 +1987,13 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 						break
 					}
 				}
-			}
-			if spaceID == "" && len(projs) > 0 {
+			} else if len(projs) > 0 {
 				spaceID, spaceName = projs[0].ID, projs[0].Name
 			}
 		}
 	}
 	if spaceID == "" {
-		return CreateLinkedWorkItemResult{}, errors.New("未找到目标云效项目")
+		return CreateLinkedWorkItemResult{}, errors.New("未找到目标云效项目，请检查「设置 → 云效」中的目标项目配置")
 	}
 
 	cat := strings.TrimSpace(req.WorkitemCategory)
@@ -1963,8 +2008,8 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 			"projectId":      spaceID,
 			"category":       cat,
 		}); wErr == nil {
-			if objs := decodeJSONObjects(wtRaw, "workitemTypes", "items", "data", "result"); len(objs) > 0 {
-				wtID = strAny(objs[0]["id"])
+			if objs := decodeJSONObjects(wtRaw, "workitemTypes", "workItemTypes", "items", "data", "result"); len(objs) > 0 {
+				wtID = fallbackStr(strAny(objs[0]["id"]), strAny(objs[0]["identifier"]))
 				wtName = strAny(objs[0]["name"])
 			}
 		}
@@ -1974,8 +2019,8 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 				"projectId":      spaceID,
 				"category":       "Task",
 			}); wErr == nil {
-				if objs := decodeJSONObjects(wtRaw, "workitemTypes", "items", "data", "result"); len(objs) > 0 {
-					wtID = strAny(objs[0]["id"])
+				if objs := decodeJSONObjects(wtRaw, "workitemTypes", "workItemTypes", "items", "data", "result"); len(objs) > 0 {
+					wtID = fallbackStr(strAny(objs[0]["id"]), strAny(objs[0]["identifier"]))
 					wtName = strAny(objs[0]["name"])
 					cat = "Task"
 				}
@@ -2026,7 +2071,7 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 		if err == nil {
 			relType = "PARENT_CHILD"
 		} else if shouldFallbackYunxiaoParentID(ctx, err) {
-			// Only fall back without parentId on hierarchy/parent validation errors, NEVER on timeout/auth/network errors (prevents duplicate creation!)
+			// Only fall back without parentId on hierarchy/parent validation errors, NEVER on timeout/auth/network/500 errors (prevents duplicate creation!)
 			raw, err = client.CallTool(ctx, "yunxiao__create_work_item", baseArgs)
 		}
 	} else {
@@ -2053,8 +2098,8 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	}
 	objs := decodeJSONObjects(raw, "workitem", "data", "result")
 	if len(objs) > 0 {
-		out.WorkitemID = strAny(objs[0]["id"])
-		out.SerialNumber = strAny(objs[0]["serialNumber"])
+		out.WorkitemID = fallbackStr(strAny(objs[0]["id"]), fallbackStr(strAny(objs[0]["workitemId"]), strAny(objs[0]["identifier"])))
+		out.SerialNumber = fallbackStr(strAny(objs[0]["serialNumber"]), strAny(objs[0]["identifier"]))
 		if st := extractObjectName(objs[0]["status"], objs[0]["statusName"]); st != "" {
 			out.Status = st
 		}
@@ -2066,7 +2111,7 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 		}
 	}
 	if out.WorkitemID == "" {
-		out.WorkitemID = strings.TrimSpace(extractJSONField(raw, "id", "workitemId"))
+		out.WorkitemID = strings.TrimSpace(extractJSONField(raw, "id", "workitemId", "identifier"))
 	}
 	if out.WorkitemID == "" {
 		return out, errors.New("云效未返回新建工作项 ID")
@@ -2094,8 +2139,8 @@ func shouldFallbackYunxiaoParentID(ctx context.Context, err error) bool {
 		return false
 	}
 	low := strings.ToLower(err.Error())
-	// Never retry creation without parentId on timeout, auth, rate-limit, or transport failure (risks duplicate work items!)
-	for _, block := range []string{"deadline", "timeout", "timed out", "canceled", "cancelled", "401", "403", "unauthorized", "forbidden", "connection refused", "eof", "502", "503", "504", "rate limit", "too many"} {
+	// Never retry creation without parentId on timeout, auth, rate-limit, 5xx, or transport failure (risks duplicate work items!)
+	for _, block := range []string{"deadline", "timeout", "timed out", "canceled", "cancelled", "401", "403", "unauthorized", "forbidden", "connection refused", "reset by peer", "broken pipe", "eof", "500", "internal server error", "502", "503", "504", "rate limit", "too many"} {
 		if strings.Contains(low, block) {
 			return false
 		}

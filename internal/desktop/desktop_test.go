@@ -218,4 +218,17 @@ func TestEvalScreenCoalescingMergesLineDeltas(t *testing.T) {
 	if m2["delta"] != true || m2["baseSeq"] != uint64(2) || m2["seq"] != uint64(4) || m2["keepLines"] != 4 || m2["tail"] != "line4-v2\nline5-v2\nline6" || m2["summary"] != "Streaming..." {
 		t.Fatalf("unexpected merged delta frame: %+v", m2)
 	}
+
+	// 3) Out-of-order older frame (seq 3 < queued seq 5) MUST be dropped; mismatched delta MUST NOT clobber queued FULL frame!
+	c.enqueueTaskScreen(map[string]any{"taskId": "t2", "seq": uint64(5), "screen": "fresh-full-screen"})
+	c.enqueueTaskScreen(map[string]any{"taskId": "t2", "seq": uint64(3), "screen": "stale-old-screen"})
+	c.enqueueTaskScreen(map[string]any{"taskId": "t2", "delta": true, "baseSeq": uint64(9), "seq": uint64(10), "keepLines": 1, "tail": "mismatched-delta"})
+	ev3, ok3 := c.popNextEvalEvent()
+	if !ok3 {
+		t.Fatal("expected preserved full frame")
+	}
+	m3 := ev3.Payload.(map[string]any)
+	if m3["delta"] == true || m3["seq"] != uint64(5) || m3["screen"] != "fresh-full-screen" {
+		t.Fatalf("expected queued FULL frame seq=5 preserved against stale/mismatched frames, got %+v", m3)
+	}
 }

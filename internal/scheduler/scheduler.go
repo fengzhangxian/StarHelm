@@ -44,7 +44,9 @@ type Scheduler struct {
 	promoteMu             sync.Mutex  // serializes PromoteQueue / WithdrawQueued to prevent double-launching a queued card
 	promotePending        atomic.Bool // coalesces concurrent PromoteQueue triggers so AbortTask never deadlocks on promoteMu
 	writebackMu           sync.Mutex  // serializes ReviewAccept remote writebacks against double-click races
-	mediaLocks            sync.Map   // "taskID:mediaID" -> *sync.Mutex (deduplicates concurrent downloads)
+	mediaLocks            sync.Map    // "taskID:mediaID" -> *sync.Mutex (deduplicates concurrent downloads)
+	screenEmitLocks       sync.Map    // taskID -> *sync.Mutex (serializes per-task screen delta & seq emission)
+	splitRetryInFlight    sync.Map    // "parentID:childID" -> struct{} (prevents concurrent double-retry on Yunxiao)
 	syncInFlight          atomic.Bool
 	yxCommentSyncInFlight atomic.Bool
 	dwsProbeInFlight      atomic.Bool
@@ -978,24 +980,52 @@ func (s *Scheduler) UpdateTaskMetaExtras(ctx context.Context, taskID string, tag
 	})
 }
 
+func (s *Scheduler) taskScreenEmitMu(taskID string) *sync.Mutex {
+	if v, ok := s.screenEmitLocks.Load(taskID); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := s.screenEmitLocks.LoadOrStore(taskID, mu)
+	return actual.(*sync.Mutex)
+}
+
 // GetLiveOrStoredScreen returns the freshest live in-memory terminal screen if active, falling back to SQLite.
 func (s *Scheduler) GetLiveOrStoredScreen(ctx context.Context, taskID string) string {
+	scr, _ := s.GetLiveOrStoredScreenWithSeq(ctx, taskID)
+	return scr
+}
+
+// GetLiveOrStoredScreenWithSeq returns the freshest terminal screen along with an aligned monotonic seq
+// so subsequent line-delta IPC frames stay seamlessly synchronized with the client!
+func (s *Scheduler) GetLiveOrStoredScreenWithSeq(ctx context.Context, taskID string) (string, uint64) {
+	emitMu := s.taskScreenEmitMu(taskID)
+	emitMu.Lock()
+	defer emitMu.Unlock()
+
 	s.mu.Lock()
 	scr := s.livePickerScreens[taskID]
 	if scr == "" {
 		scr = s.liveScreens[taskID]
 	}
-	s.resetSentScreenLocked(taskID)
 	s.mu.Unlock()
-	if scr != "" {
-		return scr
-	}
-	if s.store != nil {
+	if scr == "" && s.store != nil {
 		if dbScr, err := s.store.GetTaskScreen(ctx, taskID); err == nil {
-			return dbScr
+			scr = dbScr
 		}
 	}
-	return ""
+	s.mu.Lock()
+	delete(s.lastSentMainHash, taskID)
+	var seq uint64
+	if scr != "" {
+		seq = s.lastSentSeq[taskID] + 1
+		s.lastSentSeq[taskID] = seq
+		s.lastSentScreen[taskID] = scr
+		s.lastSentLineCount[taskID] = strings.Count(scr, "\n")
+	} else {
+		s.resetSentScreenLocked(taskID)
+	}
+	s.mu.Unlock()
+	return scr, seq
 }
 
 func (s *Scheduler) resetSentScreenLocked(taskID string) {
@@ -6578,6 +6608,10 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 
 			// Emit unified SSOT terminal frame across ALL agents (Orca, Claude Code, Antigravity, Codex, Cursor, DeepSeek)
 			// with focused 16ms / background 800ms pacing + <300B dockOnly ticks + ~200B line-boundary delta IPC!
+			// Serialize per-task delta computation, seq/lastSentScreen update, and non-blocking emit under taskScreenEmitMu
+			// so concurrent 25ms fast-lane and main Orca viewport poller NEVER emit out-of-order or stale-base deltas!
+			emitMu := s.taskScreenEmitMu(taskID)
+			emitMu.Lock()
 			s.mu.Lock()
 			focused := s.focusedTaskID == "" || s.focusedTaskID == taskID
 			if !focused {
@@ -6605,12 +6639,6 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					prevSentNL = s.lastSentLineCount[taskID]
 					baseSeq = s.lastSentSeq[taskID]
 					nextSeq = baseSeq + 1
-					s.lastSentSeq[taskID] = nextSeq
-					if !isPicker && !ev.PrependScroll && ev.ReplaceScreen && ev.DockOnlySafe && ev.MainHash != "" {
-						s.lastSentMainHash[taskID] = ev.MainHash
-					} else {
-						delete(s.lastSentMainHash, taskID)
-					}
 				}
 			}
 			s.mu.Unlock()
@@ -6634,9 +6662,13 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						nextNL = strings.Count(emitScreen, "\n")
 					}
 					s.mu.Lock()
-					if s.lastSentSeq[taskID] == nextSeq {
-						s.lastSentScreen[taskID] = emitScreen
-						s.lastSentLineCount[taskID] = nextNL
+					s.lastSentSeq[taskID] = nextSeq
+					s.lastSentScreen[taskID] = emitScreen
+					s.lastSentLineCount[taskID] = nextNL
+					if !isPicker && !ev.PrependScroll && ev.ReplaceScreen && ev.DockOnlySafe && ev.MainHash != "" {
+						s.lastSentMainHash[taskID] = ev.MainHash
+					} else {
+						delete(s.lastSentMainHash, taskID)
 					}
 					s.mu.Unlock()
 					if useDelta {
@@ -6668,6 +6700,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					}
 				}
 			}
+			emitMu.Unlock()
 			if needMetaWrite {
 				s.mu.Lock()
 				alreadyTouching := s.termTouchInFlight[taskID]

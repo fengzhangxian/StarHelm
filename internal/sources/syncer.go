@@ -463,6 +463,12 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			}
 		}
 	}
+	var currentYXUserID string
+	if a.ID() == "yunxiao" && len(collabOnlyParentByYXID) > 0 {
+		if ya, ok := a.(*YunxiaoAdapter); ok {
+			currentYXUserID, _ = ya.currentUser(ctx, cfg)
+		}
+	}
 
 	seen := map[string]bool{}
 	var newlyAdded []domain.Task
@@ -470,27 +476,67 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 	for _, incoming := range res.Tasks {
 		seen[incoming.ExternalID] = true
 		if parentID, isCollabOnly := collabOnlyParentByYXID[strings.TrimSpace(incoming.ExternalID)]; isCollabOnly {
-			// Do NOT import colleague-assigned collaboration subtasks into user's inbox; update parent traceability instead.
-			_, _ = s.store.UpdateTask(ctx, parentID, func(par *domain.Task) (bool, error) {
-				changed := false
-				for i := range par.SplitChildren {
-					if strings.TrimSpace(par.SplitChildren[i].YunxiaoID) == strings.TrimSpace(incoming.ExternalID) {
-						if incoming.SourceStatus != "" && par.SplitChildren[i].YunxiaoStatus != incoming.SourceStatus {
-							par.SplitChildren[i].YunxiaoStatus = incoming.SourceStatus
-							changed = true
-						}
-						if incoming.SourceAssignee != "" && par.SplitChildren[i].AssigneeName != incoming.SourceAssignee {
-							par.SplitChildren[i].AssigneeName = incoming.SourceAssignee
-							changed = true
-						}
-						if changed {
-							tCopy := nowSync
-							par.SplitChildren[i].StatusUpdatedAt = &tCopy
+			// Check whether this colleague-assigned subtask was later reassigned to ME on Yunxiao!
+			reassignedToMe := currentYXUserID != "" && strings.TrimSpace(incoming.SourceAssigneeID) != "" && strings.TrimSpace(incoming.SourceAssigneeID) == currentYXUserID
+			if !reassignedToMe {
+				// Still assigned to a colleague: do NOT import into user's inbox; update parent traceability instead.
+				_, _ = s.store.UpdateTask(ctx, parentID, func(par *domain.Task) (bool, error) {
+					changed := false
+					for i := range par.SplitChildren {
+						if strings.TrimSpace(par.SplitChildren[i].YunxiaoID) == strings.TrimSpace(incoming.ExternalID) {
+							if incoming.SourceStatus != "" && par.SplitChildren[i].YunxiaoStatus != incoming.SourceStatus {
+								par.SplitChildren[i].YunxiaoStatus = incoming.SourceStatus
+								changed = true
+							}
+							if incoming.SourceAssignee != "" && par.SplitChildren[i].AssigneeName != incoming.SourceAssignee {
+								par.SplitChildren[i].AssigneeName = incoming.SourceAssignee
+								changed = true
+							}
+							if incoming.SourceAssigneeID != "" && par.SplitChildren[i].AssigneeID != incoming.SourceAssigneeID {
+								par.SplitChildren[i].AssigneeID = incoming.SourceAssigneeID
+								changed = true
+							}
+							if changed {
+								tCopy := nowSync
+								par.SplitChildren[i].StatusUpdatedAt = &tCopy
+							}
 						}
 					}
+					return changed, nil
+				})
+				continue
+			}
+			// Reassigned to ME on Yunxiao -> let upsertIncoming import it into inbox and link parent.SplitChildren[].LocalTaskID!
+			created, saved, err := s.upsertIncoming(ctx, incoming)
+			if err != nil {
+				st.LastError = err.Error()
+			} else {
+				if created && saved.Status == domain.StatusInbox {
+					newlyAdded = append(newlyAdded, saved)
 				}
-				return changed, nil
-			})
+				_, _ = s.store.UpdateTask(ctx, parentID, func(par *domain.Task) (bool, error) {
+					changed := false
+					for i := range par.SplitChildren {
+						if strings.TrimSpace(par.SplitChildren[i].YunxiaoID) == strings.TrimSpace(incoming.ExternalID) {
+							par.SplitChildren[i].LocalTaskID = saved.ID
+							par.SplitChildren[i].OwnerScope = "self"
+							if incoming.SourceStatus != "" {
+								par.SplitChildren[i].YunxiaoStatus = incoming.SourceStatus
+							}
+							if incoming.SourceAssignee != "" {
+								par.SplitChildren[i].AssigneeName = incoming.SourceAssignee
+							}
+							if incoming.SourceAssigneeID != "" {
+								par.SplitChildren[i].AssigneeID = incoming.SourceAssigneeID
+							}
+							tCopy := nowSync
+							par.SplitChildren[i].StatusUpdatedAt = &tCopy
+							changed = true
+						}
+					}
+					return changed, nil
+				})
+			}
 			continue
 		}
 		created, saved, err := s.upsertIncoming(ctx, incoming)
@@ -534,8 +580,9 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			if a.ID() == "dida365" && ex.DingTalkAnchor != "" && ex.LastSyncedAt == nil && !ex.CreatedAt.IsZero() && time.Since(ex.CreatedAt) < 2*time.Minute {
 				continue
 			}
-			// Grace period (2 min) for freshly created Yunxiao split subtasks in StatusInbox before Yunxiao search index catches up
-			if a.ID() == "yunxiao" && trackedSplitLocalIDs[ex.ID] && ex.Status == domain.StatusInbox && ex.LastSyncedAt == nil && !ex.CreatedAt.IsZero() && time.Since(ex.CreatedAt) < 2*time.Minute {
+			// Grace period (2 min) for freshly created or recently rebound Yunxiao split subtasks in StatusInbox
+			if a.ID() == "yunxiao" && trackedSplitLocalIDs[ex.ID] && ex.Status == domain.StatusInbox && ex.LastSyncedAt == nil &&
+				((!ex.CreatedAt.IsZero() && time.Since(ex.CreatedAt) < 2*time.Minute) || (!ex.UpdatedAt.IsZero() && time.Since(ex.UpdatedAt) < 2*time.Minute)) {
 				continue
 			}
 			// Native StarHelm-created DingTalk tasks (having DingTalkAnchor) should NOT be auto-archived merely because

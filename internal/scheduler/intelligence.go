@@ -805,6 +805,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 
 	// Pass 2: Resolve ALL DAG dependencies (both backward & forward DependsOnIndex), wire Yunxiao DEPEND_ON & local task deps!
 	var depWG sync.WaitGroup
+	var warnMu sync.Mutex
 	for i := range newChildren {
 		depIdx := sanitizedDeps[i]
 		if depIdx < 0 || depIdx >= len(newChildren) || depIdx == i {
@@ -824,10 +825,14 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 
 		if curRec.YunxiaoID != "" && predRec.YunxiaoID != "" && s.syncer != nil {
 			depWG.Add(1)
-			go func(depYX, preYX, org string) {
+			go func(depYX, preYX, org, curTitle string) {
 				defer depWG.Done()
-				_ = s.syncer.LinkWorkItemDependency(ctx, cfg, org, depYX, preYX)
-			}(curRec.YunxiaoID, predRec.YunxiaoID, intelFallbackStr(curRec.YunxiaoOrgID, yxOrgID))
+				if linkErr := s.syncer.LinkWorkItemDependency(ctx, cfg, org, depYX, preYX); linkErr != nil {
+					warnMu.Lock()
+					result.Warnings = append(result.Warnings, fmt.Sprintf("「%s」云效依赖关联写入失败：%v", curTitle, linkErr))
+					warnMu.Unlock()
+				}
+			}(curRec.YunxiaoID, predRec.YunxiaoID, intelFallbackStr(curRec.YunxiaoOrgID, yxOrgID), curRec.Title)
 		}
 
 		if localTasks[i] != nil {
@@ -851,18 +856,22 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 	}
 	depWG.Wait()
 
-	// Persist local tasks after Pass 2 so forward & backward DependsOnTaskID are saved in a single write!
+	// Persist local tasks after Pass 2; even if a later SaveTask fails, ALWAYS persist parent.SplitChildren
+	// so already-created Yunxiao work items never lose traceability or anti-pollution tracking!
+	var saveErr error
 	for i := range localTasks {
 		if localTasks[i] == nil {
 			continue
 		}
 		if err := s.store.SaveTask(ctx, *localTasks[i]); err != nil {
-			return result, fmt.Errorf("保存拆分任务 %q 失败: %w", localTasks[i].Title, err)
+			saveErr = fmt.Errorf("保存拆分任务 %q 失败: %w", localTasks[i].Title, err)
+			newChildren[i].LocalTaskID = ""
+			break
 		}
 		result.CreatedLocal = append(result.CreatedLocal, *localTasks[i])
 	}
 
-	// Persist full traceability records onto the parent requirement
+	// Persist full traceability records onto the parent requirement unconditionally
 	_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
 		cur.SplitChildren = append(cur.SplitChildren, newChildren...)
 		return true, nil
@@ -871,7 +880,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
-	return result, nil
+	return result, saveErr
 }
 
 // RefreshSplitChildren queries live Yunxiao status/assignee for all tracked Yunxiao child work items on a parent task.
@@ -948,9 +957,17 @@ func (s *Scheduler) RefreshSplitChildren(ctx context.Context, parentTaskID strin
 }
 
 // RetrySplitChildYunxiao retries creating a failed Yunxiao child work item without duplicating sibling subtasks,
-// re-binds any linked local task to the created Yunxiao ID, and wires both forward & reverse DEPEND_ON edges.
+// guarded by splitRetryInFlight against concurrent double-clicks, performing parent CAS before re-binding LocalTaskID.
 func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, childID string) (domain.SplitChildRecord, error) {
-	parent, err := s.store.GetTask(ctx, strings.TrimSpace(parentTaskID))
+	pid := strings.TrimSpace(parentTaskID)
+	cid := strings.TrimSpace(childID)
+	inFlightKey := pid + ":" + cid
+	if _, loaded := s.splitRetryInFlight.LoadOrStore(inFlightKey, struct{}{}); loaded {
+		return domain.SplitChildRecord{}, errors.New("该子单正在重试建单中，请勿重复点击")
+	}
+	defer s.splitRetryInFlight.Delete(inFlightKey)
+
+	parent, err := s.store.GetTask(ctx, pid)
 	if err != nil {
 		return domain.SplitChildRecord{}, err
 	}
@@ -962,7 +979,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 	}
 	var targetIdx = -1
 	for i := range parent.SplitChildren {
-		if parent.SplitChildren[i].ID == strings.TrimSpace(childID) {
+		if parent.SplitChildren[i].ID == cid {
 			targetIdx = i
 			break
 		}
@@ -1029,6 +1046,26 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 	ch.SyncError = ""
 	ch.StatusUpdatedAt = &now
 
+	// Perform CAS on parent.SplitChildren BEFORE re-binding LocalTaskID so a losing race can never split-brain LocalTaskID!
+	wonCAS := false
+	_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+		for i := range cur.SplitChildren {
+			if cur.SplitChildren[i].ID == ch.ID {
+				if cur.SplitChildren[i].YunxiaoID != "" {
+					ch = cur.SplitChildren[i]
+					return false, nil
+				}
+				cur.SplitChildren[i] = ch
+				wonCAS = true
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if !wonCAS {
+		return ch, nil
+	}
+
 	// Wire BOTH forward (ch -> dep) and reverse (sibling -> ch) DEPEND_ON relations on Yunxiao!
 	for _, depID := range ch.DependsOnChildIDs {
 		for _, sib := range parent.SplitChildren {
@@ -1070,19 +1107,6 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		})
 	}
 
-	_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
-		for i := range cur.SplitChildren {
-			if cur.SplitChildren[i].ID == ch.ID {
-				if cur.SplitChildren[i].YunxiaoID != "" {
-					ch = cur.SplitChildren[i]
-					return false, nil
-				}
-				cur.SplitChildren[i] = ch
-				return true, nil
-			}
-		}
-		return false, nil
-	})
 	s.emit("state:changed", nil)
 	return ch, nil
 }
