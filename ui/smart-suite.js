@@ -1541,29 +1541,45 @@
         </div>`;
     }).join('');
     const rowsHtml = directRowsHtml + inferredRowsHtml;
+    const prog = (typeof C()?.getTaskSplitProgress === 'function')
+      ? C().getTaskSplitProgress(t)
+      : { total: totalCount, done: 0, remaining: totalCount, allDone: false };
+    const pct = prog.total > 0 ? Math.round((prog.done / prog.total) * 100) : 0;
+    const isOpenParent = t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived';
+    const progPillHtml = `<span class="sm-spc-prog-pill${prog.allDone ? ' is-ready' : ''}">${prog.allDone ? `✓ 全部 ${prog.total}/${prog.total} 已完成` : `已完成 ${prog.done}/${prog.total}`}</span>`;
+    const progTrackHtml = `<div class="sm-spc-prog-track" aria-hidden="true"><div class="sm-spc-prog-fill${prog.allDone ? ' is-ready' : ''}" style="width:${pct}%"></div></div>`;
+    const readyBarHtml = (!compact && prog.allDone && isOpenParent)
+      ? `<div class="sm-spc-ready-bar" data-split-ready-bar="${esc(t.id)}">
+          <span><strong>✓ 全部 ${prog.total} 条拆分子单已完成</strong>，核对联调结果后可直接完结父需求</span>
+          <button type="button" class="btn primary is-cta-ok sm-mini-btn" data-open-close-task="${esc(t.id)}">${t.source === 'yunxiao' ? '✓ 验收并流转完结' : '✓ 验收并完结'}</button>
+        </div>`
+      : '';
 
     if (compact) {
       return `
         <div class="insp-sec sm-spc-sec">
           <div class="insp-hd">
-            <span>已拆子单（${totalCount}）</span>
+            <span>已拆子单（${prog.done}/${prog.total}）</span>
             <div style="display:flex;gap:4px">
               ${yxCount > 0 ? `<button type="button" class="sb-mini-act" data-sm-split-refresh="${esc(t.id)}" title="刷新云效子单最新状态"${refreshing ? ' disabled' : ''}>${refreshing ? '刷新中…' : '刷新'}</button>` : ''}
               <button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="补充拆解更多子单">+ 拆单</button>
             </div>
           </div>
+          ${progTrackHtml}
           <div class="sm-spc-list">${rowsHtml}</div>
         </div>`;
     }
     return `
       <div class="sheet-sec sm-spc-sec">
         <div class="sm-spc-hd">
-          <h4>已拆分子单 · 协作追踪（${totalCount}）</h4>
+          <h4><span>已拆分子单 · 协作追踪（${totalCount}）</span>${progPillHtml}</h4>
           <div style="display:flex;gap:6px;align-items:center">
-            ${yxCount > 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-refresh="${esc(t.id)}" title="拉取云效子单最新状态与负责人"${refreshing ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${refreshing ? '刷新中…' : '刷新'}</span></button>` : ''}
+            ${yxCount > 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-refresh="${esc(t.id)}" title="拉取云效子单最新状态与负责人"${refreshing ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${refreshing ? '刷新中…' : '刷新进度'}</span></button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}" title="继续拆解补充子单">${SM_ICONS.spark}<span>继续拆</span></button>
           </div>
         </div>
+        ${progTrackHtml}
+        ${readyBarHtml}
         <div class="sm-spc-list">${rowsHtml}</div>
       </div>`;
   }

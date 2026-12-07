@@ -2086,6 +2086,24 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.Snapshot(ctx)
 
+	case "reopenTask":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			TargetStatus string `json:"targetStatus"`
+			Lean         bool   `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.ReopenTask(ctx, p.TaskID, p.TargetStatus)
+		if err != nil {
+			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
+		return s.sched.Snapshot(ctx)
+
 	case "unarchiveTask":
 		var p struct {
 			TaskID       string `json:"taskId"`
@@ -2296,6 +2314,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "refreshSplitChildren":
 		var p struct {
 			TaskID string `json:"taskId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2304,8 +2323,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			task, _ := s.store.GetTask(ctx, strings.TrimSpace(p.TaskID))
+			return map[string]any{"splitChildren": children, "updatedCount": updatedCount, "task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"splitChildren": children, "updatedCount": updatedCount, "snapshot": snap}, nil
+
+	case "refreshAllSplitParents":
+		var p struct {
+			Force bool `json:"force"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		refreshed, promoted := s.sched.RefreshTrackedSplitParents(ctx, p.Force)
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"refreshedParents": refreshed, "promotedParents": promoted, "snapshot": snap}, nil
 
 	case "retrySplitChildYunxiao":
 		var p struct {

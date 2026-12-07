@@ -975,11 +975,286 @@ func (s *Scheduler) RefreshSplitChildren(ctx context.Context, parentTaskID strin
 	if err != nil {
 		return nil, 0, err
 	}
+	s.EvaluateSplitParentCompletion(ctx, parent.ID)
 	s.emit("state:changed", nil)
+	if latest, gErr := s.store.GetTask(ctx, parent.ID); gErr == nil && latest != nil {
+		return latest.SplitChildren, len(updates), nil
+	}
 	if updatedTask != nil {
 		return updatedTask.SplitChildren, len(updates), nil
 	}
 	return parent.SplitChildren, len(updates), nil
+}
+
+// isSplitChildDoneStatus reports whether a Yunxiao/local child status string represents completion/closure.
+func isSplitChildDoneStatus(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	if s == "" {
+		return false
+	}
+	for _, kw := range []string{"完成", "已修复", "已关闭", "已取消", "已拒绝", "暂不修复", "无需修复", "已放弃", "done", "closed", "resolved", "fixed", "completed", "cancelled"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateSplitParentCompletion inspects all tracked split children of a parent requirement.
+// When all children are done and the parent is still in StatusInbox (and hasn't already been prompted for this cycle),
+// it promotes the parent into StatusReview ("待验收") and emits a non-blocking split:parent_ready notification.
+func (s *Scheduler) EvaluateSplitParentCompletion(ctx context.Context, parentTaskID string) (bool, int, int) {
+	parentTaskID = strings.TrimSpace(parentTaskID)
+	if parentTaskID == "" {
+		return false, 0, 0
+	}
+	parent, err := s.store.GetTask(ctx, parentTaskID)
+	if err != nil || parent == nil || len(parent.SplitChildren) == 0 {
+		return false, 0, 0
+	}
+	allTasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return false, 0, len(parent.SplitChildren)
+	}
+	byID := make(map[string]domain.Task, len(allTasks))
+	byExt := make(map[string]domain.Task, len(allTasks))
+	for _, tk := range allTasks {
+		byID[tk.ID] = tk
+		if ext := strings.TrimSpace(tk.ExternalID); ext != "" {
+			byExt[ext] = tk
+		}
+	}
+
+	total := len(parent.SplitChildren)
+	doneCnt := 0
+	for _, ch := range parent.SplitChildren {
+		if strings.TrimSpace(ch.SyncError) != "" && strings.TrimSpace(ch.YunxiaoID) == "" && strings.TrimSpace(ch.LocalTaskID) == "" {
+			continue
+		}
+		isDone := isSplitChildDoneStatus(ch.YunxiaoStatus)
+		if !isDone && strings.TrimSpace(ch.LocalTaskID) != "" {
+			if lt, ok := byID[strings.TrimSpace(ch.LocalTaskID)]; ok {
+				if lt.Status == domain.StatusDone || lt.Status == domain.StatusCancelled ||
+					(lt.Status == domain.StatusArchived && lt.CompletedAt != nil) ||
+					isSplitChildDoneStatus(lt.SourceStatus) {
+					isDone = true
+				}
+			}
+		}
+		if !isDone && strings.TrimSpace(ch.YunxiaoID) != "" {
+			if lt, ok := byExt[strings.TrimSpace(ch.YunxiaoID)]; ok {
+				if lt.Status == domain.StatusDone || lt.Status == domain.StatusCancelled ||
+					(lt.Status == domain.StatusArchived && lt.CompletedAt != nil) ||
+					isSplitChildDoneStatus(lt.SourceStatus) {
+					isDone = true
+				}
+			}
+		}
+		if isDone {
+			doneCnt++
+		}
+	}
+
+	allDone := total > 0 && doneCnt == total
+	if !allDone {
+		if parent.SplitReadyPrompted {
+			_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+				if !cur.SplitReadyPrompted {
+					return false, nil
+				}
+				cur.SplitReadyPrompted = false
+				return true, nil
+			})
+		}
+		return false, doneCnt, total
+	}
+
+	if parent.Status != domain.StatusInbox || parent.SplitReadyPrompted {
+		return false, doneCnt, total
+	}
+
+	var promotedTitle string
+	promoted := false
+	_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+		if cur.Status != domain.StatusInbox || cur.SplitReadyPrompted || len(cur.SplitChildren) == 0 {
+			return false, nil
+		}
+		cur.Status = domain.StatusReview
+		cur.Phase = "待验收"
+		cur.SplitReadyPrompted = true
+		promotedTitle = cur.Title
+		promoted = true
+		return true, nil
+	})
+	if promoted {
+		_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+			TaskID: parent.ID,
+			RunID:  "split_ready",
+			Kind:   "SYSTEM",
+			Title:  fmt.Sprintf("已拆分的全部 %d 条子单均已完成，已自动移至「待验收」，核对联调结果后可直接一键完结父需求。", total),
+		})
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+		s.emit("split:parent_ready", map[string]any{
+			"taskId": parent.ID,
+			"title":  promotedTitle,
+			"total":  total,
+		})
+	}
+	return promoted, doneCnt, total
+}
+
+// RefreshTrackedSplitParents refreshes Yunxiao child statuses for open split parent requirements
+// (throttled to 90s per parent unless force=true) and promotes any parent whose children are all completed.
+func (s *Scheduler) RefreshTrackedSplitParents(ctx context.Context, force bool) (int, int) {
+	if s.syncer == nil {
+		return 0, 0
+	}
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil || len(tasks) == 0 {
+		return 0, 0
+	}
+	cfg, _ := s.store.LoadSettings(ctx)
+	now := time.Now().UTC()
+	refreshedParents := 0
+	promotedParents := 0
+	const maxPerCycle = 8
+	for _, t := range tasks {
+		if ctx.Err() != nil {
+			break
+		}
+		if t.Status != domain.StatusInbox && t.Status != domain.StatusReview && t.Status != domain.StatusShelved {
+			continue
+		}
+		if len(t.SplitChildren) == 0 {
+			continue
+		}
+		hasYX := false
+		newestTouch := time.Time{}
+		for _, ch := range t.SplitChildren {
+			if strings.TrimSpace(ch.YunxiaoID) != "" {
+				hasYX = true
+			}
+			if ch.StatusUpdatedAt != nil && ch.StatusUpdatedAt.After(newestTouch) {
+				newestTouch = *ch.StatusUpdatedAt
+			}
+		}
+		if hasYX && (force || newestTouch.IsZero() || now.Sub(newestTouch) >= 90*time.Second) {
+			if refreshedParents >= maxPerCycle && !force {
+				continue
+			}
+			orgID := strings.TrimSpace(t.SourceOrgID)
+			if orgID == "" {
+				for _, ch := range t.SplitChildren {
+					if strings.TrimSpace(ch.YunxiaoOrgID) != "" {
+						orgID = strings.TrimSpace(ch.YunxiaoOrgID)
+						break
+					}
+				}
+			}
+			if orgID == "" {
+				orgID = strings.TrimSpace(cfg.YunxiaoOrgID)
+			}
+			tCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			updates := s.syncer.RefreshSplitChildrenStatuses(tCtx, cfg, orgID, t.SplitChildren)
+			cancel()
+			if len(updates) > 0 {
+				refreshedParents++
+				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+					changed := false
+					for i := range cur.SplitChildren {
+						ch := &cur.SplitChildren[i]
+						upd, ok := updates[strings.TrimSpace(ch.YunxiaoID)]
+						if !ok {
+							continue
+						}
+						if upd.SerialNumber != "" && upd.SerialNumber != ch.YunxiaoSerial {
+							ch.YunxiaoSerial = upd.SerialNumber
+							changed = true
+						}
+						if upd.Status != "" && upd.Status != ch.YunxiaoStatus {
+							ch.YunxiaoStatus = upd.Status
+							changed = true
+						}
+						if upd.AssigneeName != "" && upd.AssigneeName != ch.AssigneeName {
+							ch.AssigneeName = upd.AssigneeName
+							changed = true
+						}
+						if upd.AssigneeID != "" && upd.AssigneeID != ch.AssigneeID {
+							ch.AssigneeID = upd.AssigneeID
+							changed = true
+						}
+						tc := now
+						ch.StatusUpdatedAt = &tc
+						changed = true
+					}
+					return changed, nil
+				})
+			}
+		}
+		if prom, _, _ := s.EvaluateSplitParentCompletion(ctx, t.ID); prom {
+			promotedParents++
+		}
+	}
+	if refreshedParents > 0 && promotedParents == 0 {
+		s.emit("state:changed", nil)
+	}
+	return refreshedParents, promotedParents
+}
+
+// notifySplitParentsOnChildDone updates any open split parent referencing the completed child task
+// and immediately evaluates whether all children of that parent are now complete.
+func (s *Scheduler) notifySplitParentsOnChildDone(ctx context.Context, childTaskID, childExtID, childStatus string) {
+	childTaskID = strings.TrimSpace(childTaskID)
+	childExtID = strings.TrimSpace(childExtID)
+	if childTaskID == "" && childExtID == "" {
+		return
+	}
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return
+	}
+	doneLbl := strings.TrimSpace(childStatus)
+	if !isSplitChildDoneStatus(doneLbl) {
+		doneLbl = "已完成"
+	}
+	now := time.Now().UTC()
+	for _, t := range tasks {
+		if t.ID == childTaskID || len(t.SplitChildren) == 0 {
+			continue
+		}
+		if t.Status != domain.StatusInbox && t.Status != domain.StatusReview && t.Status != domain.StatusShelved {
+			continue
+		}
+		matched := false
+		for _, ch := range t.SplitChildren {
+			if (childTaskID != "" && strings.TrimSpace(ch.LocalTaskID) == childTaskID) ||
+				(childExtID != "" && strings.TrimSpace(ch.YunxiaoID) == childExtID) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+			changed := false
+			for i := range cur.SplitChildren {
+				ch := &cur.SplitChildren[i]
+				if (childTaskID != "" && strings.TrimSpace(ch.LocalTaskID) == childTaskID) ||
+					(childExtID != "" && strings.TrimSpace(ch.YunxiaoID) == childExtID) {
+					if ch.YunxiaoStatus != doneLbl {
+						ch.YunxiaoStatus = doneLbl
+						tc := now
+						ch.StatusUpdatedAt = &tc
+						changed = true
+					}
+				}
+			}
+			return changed, nil
+		})
+		s.EvaluateSplitParentCompletion(ctx, t.ID)
+	}
 }
 
 // RetrySplitChildYunxiao retries creating a failed Yunxiao child work item without duplicating sibling subtasks,

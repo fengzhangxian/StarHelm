@@ -1845,15 +1845,12 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 				cur.SourceUpdateMsg = "钉钉侧已回复闭环，请核对当前智能体进度后再决定是否验收"
 				return true, nil
 			}
-			cur.Status = domain.StatusDone
+			doneAt := time.Now().UTC()
+			freezeElapsed(cur, doneAt)
+			recordTerminalTransition(cur, domain.StatusDone, doneAt)
 			cur.Phase = "钉钉已闭环"
 			cur.SourceStatusID = "completed"
 			cur.SourceStatus = "已完成"
-			doneAt := time.Now().UTC()
-			freezeElapsed(cur, doneAt)
-			if cur.CompletedAt == nil {
-				cur.CompletedAt = &doneAt
-			}
 			closedDirectly = true
 			return true, nil
 		})

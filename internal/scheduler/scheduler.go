@@ -676,6 +676,7 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 	}
 	if ctx.Err() == nil {
 		go s.CheckYunxiaoComments(ctx)
+		go s.RefreshTrackedSplitParents(ctx, false)
 	}
 	return merged
 }
@@ -730,6 +731,7 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 	}
 	if adapterID == "yunxiao" && ctx.Err() == nil {
 		go s.CheckYunxiaoComments(ctx)
+		go s.RefreshTrackedSplitParents(ctx, false)
 	}
 }
 
@@ -1214,10 +1216,14 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 			if cur.Status == domain.StatusDone && prevStatus != domain.StatusDone {
 				doneAt := time.Now().UTC()
 				freezeElapsed(cur, doneAt)
-				cur.CompletedAt = &doneAt
+				cur.Status = prevStatus
+				recordTerminalTransition(cur, domain.StatusDone, doneAt)
 				cur.Pinned = false
 			} else if cur.Status == domain.StatusCancelled && prevStatus != domain.StatusCancelled {
-				freezeElapsed(cur, time.Now().UTC())
+				cancelAt := time.Now().UTC()
+				freezeElapsed(cur, cancelAt)
+				cur.Status = prevStatus
+				recordTerminalTransition(cur, domain.StatusCancelled, cancelAt)
 				cur.CompletedAt = nil
 				cur.Pinned = false
 			} else if cur.Status == domain.StatusInbox && prevStatus != domain.StatusInbox {
@@ -2204,16 +2210,13 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		}
 		nowDone := time.Now().UTC()
 		freezeElapsed(cur, nowDone)
-		cur.Status = targetSt
+		recordTerminalTransition(cur, targetSt, nowDone)
 		if resName != "" {
 			cur.Phase = "已流转：" + resName
 		} else if targetSt == domain.StatusCancelled {
 			cur.Phase = "已取消"
 		} else {
 			cur.Phase = "已手动完成"
-		}
-		if cur.Status == domain.StatusDone && cur.CompletedAt == nil {
-			cur.CompletedAt = &nowDone
 		}
 		if resID != "" {
 			cur.SourceStatusID = resID
@@ -2275,6 +2278,9 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		if len(subErrs) > 0 {
 			batchErr = errors.New(strings.Join(subErrs, "；"))
 		}
+	}
+	if updated != nil && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
+		go s.notifySplitParentsOnChildDone(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
 	}
 	if !quiet {
 		s.playSoundForEvent(ctx, "completed")
@@ -2536,14 +2542,15 @@ func (s *Scheduler) finalizeBatchSubtasks(
 			cur.SourceStatus = hostResName
 		}
 		if hostResID != "" || hostResName != "" {
+			endNow := time.Now().UTC()
 			if isCancelledSourceStatus(strings.ToLower(hostResID), hostResName) {
-				cur.Status = domain.StatusCancelled
+				recordTerminalTransition(cur, domain.StatusCancelled, endNow)
 				cur.Phase = "已取消"
 				if hostResName != "" {
 					cur.Phase = "已流转：" + hostResName
 				}
 			} else if cur.Status == domain.StatusCancelled {
-				cur.Status = domain.StatusDone
+				recordTerminalTransition(cur, domain.StatusDone, endNow)
 				if hostResName != "" {
 					cur.Phase = "已流转：" + hostResName
 				} else {
@@ -3611,7 +3618,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 				resolveCheckpointsNote = "桌面端会话执行异常"
 			}
 			freezeElapsed(cur, now)
-			cur.Status = domain.StatusFailed
+			recordTerminalTransition(cur, domain.StatusFailed, now)
 			cur.Phase = "执行异常"
 			if cur.LastError == "" {
 				cur.LastError = "桌面端会话执行异常"
@@ -5900,8 +5907,9 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 				if cur.Status != domain.StatusQueued && cur.Status != domain.StatusRunning {
 					return false, nil
 				}
-				freezeElapsed(cur, time.Now().UTC())
-				cur.Status = domain.StatusFailed
+				nowFail := time.Now().UTC()
+				freezeElapsed(cur, nowFail)
+				recordTerminalTransition(cur, domain.StatusFailed, nowFail)
 				cur.LastError = err.Error()
 				cur.Phase = "启动失败"
 				return true, nil
@@ -6266,8 +6274,9 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			if cur.ActiveRunID != runID || cur.Status != domain.StatusRunning {
 				return false, nil
 			}
-			freezeElapsed(cur, time.Now().UTC())
-			cur.Status = domain.StatusFailed
+			nowFail := time.Now().UTC()
+			freezeElapsed(cur, nowFail)
+			recordTerminalTransition(cur, domain.StatusFailed, nowFail)
 			cur.LastError = err.Error()
 			cur.Phase = "启动失败"
 			return true, nil
@@ -7069,7 +7078,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				return false, nil
 			}
 			freezeElapsed(t, now)
-			t.Status = domain.StatusFailed
+			recordTerminalTransition(t, domain.StatusFailed, now)
 			t.Phase = "执行失败"
 			t.LastError = ev.Error
 			if finalScreen != "" {
@@ -7197,7 +7206,7 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 					return false, nil
 				}
 				freezeElapsed(cur, now)
-				cur.Status = domain.StatusFailed
+				recordTerminalTransition(cur, domain.StatusFailed, now)
 				cur.Phase = "会话已断开"
 				cur.LastError = "原智能体会话句柄已失效且不可续接，请重新派发"
 				cur.NeedsMeSince = nil
@@ -7298,7 +7307,7 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 				return false, nil
 			}
 			freezeElapsed(cur, now)
-			cur.Status = domain.StatusFailed
+			recordTerminalTransition(cur, domain.StatusFailed, now)
 			cur.Phase = "恢复发送失败"
 			cur.LastError = sendErr.Error()
 			cur.NeedsMeSince = nil
@@ -7428,7 +7437,7 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 								return false, nil
 							}
 							freezeElapsed(cur, now)
-							cur.Status = domain.StatusFailed
+							recordTerminalTransition(cur, domain.StatusFailed, now)
 							cur.Phase = "发送指令失败"
 							cur.LastError = sendErr.Error()
 							return true, nil
@@ -8367,13 +8376,10 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 				cur.SourceStatusID = effStatusID
 			}
 		}
-		cur.Status = hostSt
+		nowDone := time.Now().UTC()
+		recordTerminalTransition(cur, hostSt, nowDone)
 		cur.Phase = hostPhase
 		cur.Pinned = false
-		if cur.CompletedAt == nil {
-			nowDone := time.Now().UTC()
-			cur.CompletedAt = &nowDone
-		}
 		if strings.TrimSpace(editedNote) != "" {
 			cur.WritebackDraft = strings.TrimSpace(editedNote)
 		}
@@ -8390,6 +8396,7 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 	if (t.IsCodeTask || t.Source == domain.SourceYunxiao) && (t.WorkspacePath != "" || t.RepoPath != "") {
 		go s.refreshDoneTaskGitFilesAsync(taskID)
 	}
+	go s.notifySplitParentsOnChildDone(context.Background(), t.ID, t.ExternalID, t.SourceStatus)
 
 	// Task has entered StatusDone: close the Orca / T3 Code agent session opened for this task.
 	s.closeDesktopSessionForTask(ctx, *t)
@@ -8692,8 +8699,9 @@ func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
 		if cur.Status == domain.StatusDone || cur.Status == domain.StatusArchived || cur.Status == domain.StatusCancelled {
 			return false, nil
 		}
-		freezeElapsed(cur, time.Now().UTC())
-		cur.Status = domain.StatusCancelled
+		nowCancel := time.Now().UTC()
+		freezeElapsed(cur, nowCancel)
+		recordTerminalTransition(cur, domain.StatusCancelled, nowCancel)
 		cur.Phase = "已取消"
 		cur.NeedsMeSince = nil
 		cur.Stalled = false
@@ -9249,6 +9257,163 @@ func (s *Scheduler) UnshelveTask(ctx context.Context, taskID, targetStatus strin
 	return updated, nil
 }
 
+// recordTerminalTransition records the prior non-terminal status and exact completion/error timestamp
+// whenever a task enters done / failed / cancelled so history stays reverse-chronological and can be reopened cleanly.
+func recordTerminalTransition(cur *domain.Task, nextStatus domain.TaskStatus, at time.Time) {
+	if cur == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	} else {
+		at = at.UTC()
+	}
+	switch cur.Status {
+	case domain.StatusDone, domain.StatusFailed, domain.StatusCancelled, domain.StatusArchived, "":
+		// Already terminal or unset: preserve any previously captured EndedFrom.
+	default:
+		cur.EndedFrom = cur.Status
+	}
+	cur.Status = nextStatus
+	ts := at
+	cur.EndedAt = &ts
+	cur.ManuallyReopened = false
+	if nextStatus == domain.StatusDone && cur.CompletedAt == nil {
+		doneTS := at
+		cur.CompletedAt = &doneTS
+	}
+}
+
+// resolveReopenTarget chooses the safest actionable status to restore a done/failed/cancelled task into.
+func resolveReopenTarget(cur *domain.Task, targetStatus string) (domain.TaskStatus, string) {
+	want := strings.ToLower(strings.TrimSpace(targetStatus))
+	switch want {
+	case string(domain.StatusReview):
+		return domain.StatusReview, "已恢复 · 待验收"
+	case string(domain.StatusInbox):
+		return domain.StatusInbox, "待派发"
+	case string(domain.StatusShelved):
+		return domain.StatusShelved, "已搁置"
+	}
+	hasPriorRun := cur.StationID != "" || cur.Summary != "" || cur.OrcaResumeCmd != "" ||
+		cur.OrcaSessionID != "" || cur.SessionID != "" || len(cur.Files) > 0
+	switch cur.EndedFrom {
+	case domain.StatusReview, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused:
+		return domain.StatusReview, "已恢复 · 待验收"
+	case domain.StatusShelved:
+		return domain.StatusShelved, "已搁置"
+	case domain.StatusInbox, domain.StatusQueued:
+		if hasPriorRun {
+			return domain.StatusReview, "已恢复 · 待验收"
+		}
+		return domain.StatusInbox, "待派发"
+	default:
+		if hasPriorRun {
+			return domain.StatusReview, "已恢复 · 待验收"
+		}
+		return domain.StatusInbox, "待派发"
+	}
+}
+
+// ReopenTask restores a done, failed, or cancelled task back to its previous actionable status
+// (defaulting to StatusReview when prior work/session exists, or StatusInbox otherwise) while preserving
+// session metadata, diffs, terminal history, and summary so the user can continue reviewing or reworking it.
+func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string) (*domain.Task, error) {
+	taskID = strings.TrimSpace(taskID)
+	pre, err := s.store.GetTask(ctx, taskID)
+	if err != nil || pre == nil {
+		return nil, errors.New("任务不存在")
+	}
+	if strings.TrimSpace(pre.ParentBatchID) != "" {
+		return nil, errors.New("该子任务当前归属于批处理任务，请操作对应的批处理主卡片")
+	}
+	var (
+		prevStatus   domain.TaskStatus
+		chosenStatus domain.TaskStatus
+	)
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		isSplitReviewBack := cur.Status == domain.StatusReview && len(cur.SplitChildren) > 0 && strings.EqualFold(strings.TrimSpace(targetStatus), string(domain.StatusInbox))
+		if !isSplitReviewBack && cur.Status != domain.StatusDone && cur.Status != domain.StatusFailed && cur.Status != domain.StatusCancelled {
+			return false, errors.New("仅已完成、失败或已取消的任务支持回到上一状态")
+		}
+		if cur.Phase == "已拆解撤回" || cur.Phase == "已中止并拆解回待派发" || cur.Phase == "已归档并拆解" {
+			return false, errors.New("该批处理已拆解并恢复子任务，不支持恢复旧批次卡片（请直接派发原待办）")
+		}
+		prevStatus = cur.Status
+		nextStatus, nextPhase := resolveReopenTarget(cur, targetStatus)
+		if isSplitReviewBack {
+			nextStatus = domain.StatusInbox
+			nextPhase = "拆分追踪中"
+			cur.SplitReadyPrompted = true
+		}
+		chosenStatus = nextStatus
+		cur.Status = nextStatus
+		cur.Phase = nextPhase
+		cur.CompletedAt = nil
+		cur.EndedAt = nil
+		cur.EndedFrom = ""
+		cur.LastError = ""
+		cur.Stalled = false
+		cur.NeedsMeSince = nil
+		cur.WritebackStatus = domain.WritebackNone
+		cur.WritebackError = ""
+		cur.ManuallyReopened = true
+		if nextStatus == domain.StatusShelved {
+			nowS := time.Now().UTC()
+			cur.ShelvedAt = &nowS
+			hasPriorRun := cur.StationID != "" || cur.Summary != "" || cur.OrcaResumeCmd != "" ||
+				cur.OrcaSessionID != "" || cur.SessionID != "" || len(cur.Files) > 0
+			if hasPriorRun {
+				cur.ShelvedFrom = domain.StatusReview
+			} else {
+				cur.ShelvedFrom = domain.StatusInbox
+			}
+		} else {
+			cur.ShelvedAt = nil
+			cur.ShelvedUntil = nil
+			cur.ShelvedFrom = ""
+		}
+		for i := range cur.Subtasks {
+			cur.Subtasks[i].Done = false
+		}
+		if cur.Source == domain.SourceLocal {
+			cur.SourceStatusID = "inbox"
+			cur.SourceStatus = "待处理"
+		}
+		markReleaseBlockedLocked(cur, "任务已从已完成/异常恢复待继续处理")
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	s.resetAutoReopenBackoff(updated.ID)
+	s.clearReattachBackoff(updated.ID)
+	prevLbl := "已完成"
+	if prevStatus == domain.StatusFailed {
+		prevLbl = "异常失败"
+	} else if prevStatus == domain.StatusCancelled {
+		prevLbl = "已取消"
+	}
+	nextLbl := "待验收"
+	if chosenStatus == domain.StatusInbox {
+		nextLbl = "待派发"
+	} else if chosenStatus == domain.StatusShelved {
+		nextLbl = "搁置"
+	}
+	_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+		TaskID: updated.ID,
+		RunID:  "reopen",
+		Kind:   "SYSTEM",
+		Title:  fmt.Sprintf("已从「%s」恢复至「%s」，保留上下文可继续处理。", prevLbl, nextLbl),
+	})
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	return updated, nil
+}
+
 // ArchiveTask archives a done/failed/cancelled task, enforcing writeback guard (§4.7).
 func (s *Scheduler) ArchiveTask(ctx context.Context, taskID string) error {
 	if err := s.archiveTaskQuiet(ctx, taskID); err != nil {
@@ -9573,7 +9738,7 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 				t.Phase = "重启待续接"
 				t.Stalled = false
 			} else {
-				t.Status = domain.StatusCancelled
+				recordTerminalTransition(t, domain.StatusCancelled, time.Now().UTC())
 				t.Phase = "退出时已安全中止"
 			}
 			return true, nil
@@ -9610,8 +9775,9 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 					continue
 				}
 				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-					freezeElapsed(cur, time.Now().UTC())
-					cur.Status = domain.StatusCancelled
+					nowC := time.Now().UTC()
+					freezeElapsed(cur, nowC)
+					recordTerminalTransition(cur, domain.StatusCancelled, nowC)
 					cur.Phase = "退出时已安全中止"
 					return true, nil
 				})
@@ -9684,8 +9850,9 @@ func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
 			continue
 		}
 		_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-			freezeElapsed(cur, time.Now().UTC())
-			cur.Status = domain.StatusFailed
+			nowF := time.Now().UTC()
+			freezeElapsed(cur, nowF)
+			recordTerminalTransition(cur, domain.StatusFailed, nowF)
 			cur.Phase = "重启不可续接"
 			cur.LastError = "重启后会话不可续接"
 			return true, nil

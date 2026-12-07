@@ -327,6 +327,9 @@ type Task struct {
 	ShelvedFrom         TaskStatus       `json:"shelvedFrom,omitempty"`
 	ShelvedAt           *time.Time       `json:"shelvedAt,omitempty"`
 	ShelvedUntil        *time.Time       `json:"shelvedUntil,omitempty"`
+	EndedFrom           TaskStatus       `json:"endedFrom,omitempty"`
+	EndedAt             *time.Time       `json:"endedAt,omitempty"`
+	ManuallyReopened    bool             `json:"manuallyReopened,omitempty"`
 	ScheduledDispatchAt *time.Time       `json:"scheduledDispatchAt,omitempty"`
 	ScheduledDispatch   *DispatchRequest `json:"scheduledDispatch,omitempty"`
 	Pinned              bool             `json:"pinned,omitempty"`
@@ -390,9 +393,10 @@ type Task struct {
 	CheckpointWaitSec int                `json:"checkpointWaitSec,omitempty"`
 	DevOps            *DevOpsStatus      `json:"devOps,omitempty"`
 	Release           *ReleaseRecord     `json:"release,omitempty"`
-	SplitChildren     []SplitChildRecord `json:"splitChildren,omitempty"`
-	SplitReviewed     bool               `json:"splitReviewed,omitempty"`
-	SplitReviewNote   string             `json:"splitReviewNote,omitempty"`
+	SplitChildren      []SplitChildRecord `json:"splitChildren,omitempty"`
+	SplitReviewed      bool               `json:"splitReviewed,omitempty"`
+	SplitReviewNote    string             `json:"splitReviewNote,omitempty"`
+	SplitReadyPrompted bool               `json:"splitReadyPrompted,omitempty"`
 
 	// Hydrated views (loaded alongside Task for UI snapshots)
 	Steps            []StepEvent `json:"steps,omitempty"`

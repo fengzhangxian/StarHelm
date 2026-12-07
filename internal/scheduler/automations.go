@@ -386,7 +386,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	if dispErr != nil {
 		fin := time.Now().UTC()
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
-			cur.Status = domain.StatusFailed
+			recordTerminalTransition(cur, domain.StatusFailed, fin)
 			cur.Phase = "自动化派发失败"
 			cur.LastError = dispErr.Error()
 			return true, nil

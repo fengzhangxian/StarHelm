@@ -826,16 +826,19 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 				cur.Release.BlockedReason = "任务已重新进入待派发"
 				cur.Release.UpdatedAt = now
 			}
-		} else if cur.Status == domain.StatusInbox && (incStatus == domain.StatusDone || incStatus == domain.StatusCancelled) {
+		} else if cur.Status == domain.StatusInbox && !cur.ManuallyReopened && (incStatus == domain.StatusDone || incStatus == domain.StatusCancelled) {
+			cur.EndedFrom = cur.Status
 			cur.Status = incStatus
+			var endAt time.Time
+			if incStatus == domain.StatusDone && inc.CompletedAt != nil && !inc.CompletedAt.IsZero() {
+				endAt = *inc.CompletedAt
+			} else {
+				endAt = now
+			}
+			cur.EndedAt = &endAt
 			if incStatus == domain.StatusDone && cur.CompletedAt == nil {
-				if inc.CompletedAt != nil {
-					c := *inc.CompletedAt
-					cur.CompletedAt = &c
-				} else {
-					c := now
-					cur.CompletedAt = &c
-				}
+				c := endAt
+				cur.CompletedAt = &c
 			}
 		} else if (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || (cur.Status == domain.StatusArchived && cur.ParentBatchID != "" && !parentBatchActive)) && incStatus == domain.StatusInbox {
 			// Remote source reopened a previously completed/closed task (including batch subtasks & status-only reopens):
@@ -1313,6 +1316,10 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 
 		switch t.Status {
 		case domain.StatusInbox:
+			if t.ManuallyReopened {
+				// User explicitly reopened this task locally; never auto-archive it back out of inbox on next sync.
+				return t.SourceStatus != prevStatus, nil
+			}
 			t.Status = domain.StatusArchived
 			switch info.Kind {
 			case RemoteStateCompleted:
@@ -1499,6 +1506,9 @@ func (s *Syncer) handleSourceClosed(ctx context.Context, taskID, sourceName stri
 	_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 		switch t.Status {
 		case domain.StatusInbox:
+			if t.ManuallyReopened {
+				return false, nil
+			}
 			// 待派发 -> 自动归档，移出收件箱 (§4.2)
 			t.Status = domain.StatusArchived
 			t.SourceStatus = "closed_at_source"
