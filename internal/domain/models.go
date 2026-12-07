@@ -390,6 +390,7 @@ type Task struct {
 	CheckpointWaitSec int                `json:"checkpointWaitSec,omitempty"`
 	DevOps            *DevOpsStatus      `json:"devOps,omitempty"`
 	Release           *ReleaseRecord     `json:"release,omitempty"`
+	SplitChildren     []SplitChildRecord `json:"splitChildren,omitempty"`
 
 	// Hydrated views (loaded alongside Task for UI snapshots)
 	Steps            []StepEvent `json:"steps,omitempty"`
@@ -619,8 +620,9 @@ type AppSettings struct {
 	YunxiaoCustomStatus     string   `json:"yunxiaoCustomStatus,omitempty"`
 	YunxiaoPerPage         int      `json:"yunxiaoPerPage"`
 	YunxiaoOrderBy         string   `json:"yunxiaoOrderBy"`         // gmtCreate | gmtModified | priority | status
-	YunxiaoSyncIntervalSec int      `json:"yunxiaoSyncIntervalSec"` // 15=real-time, 30, 60, 300, 900, 0=manual
-	YunxiaoTwoWaySync      bool     `json:"yunxiaoTwoWaySync"`
+	YunxiaoSyncIntervalSec int                         `json:"yunxiaoSyncIntervalSec"` // 15=real-time, 30, 60, 300, 900, 0=manual
+	YunxiaoTwoWaySync      bool                        `json:"yunxiaoTwoWaySync"`
+	SplitRoleAssignees     map[string]SplitRoleAssignee `json:"splitRoleAssignees,omitempty"` // role -> default Yunxiao assignee
 
 	DidaEndpoint         string                        `json:"didaEndpoint,omitempty"`
 	DidaAuthMode         string                        `json:"didaAuthMode,omitempty"` // oauth | token | local_mcp
@@ -1427,20 +1429,97 @@ type PreflightReport struct {
 	Engine          string             `json:"engine"`
 }
 
-// SubtaskSplitItem describes one proposed child task from AI task splitting (#22).
-type SubtaskSplitItem struct {
-	Title          string `json:"title"`
-	Description    string `json:"description"`
-	Acceptance     string `json:"acceptance,omitempty"`
-	DependsOnIndex int    `json:"dependsOnIndex"` // -1 = independent; >=0 = index of predecessor in Items
+// SplitRoleAssignee remembers the preferred Yunxiao assignee for a functional role (app, algorithm, backend_other, etc.).
+type SplitRoleAssignee struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
-// SubtaskSplitProposal holds an AI-generated split plan for a coarse task (#22).
+// YunxiaoWorkitemTypeOption describes an available child work item type on Yunxiao (e.g. Task or Req).
+type YunxiaoWorkitemTypeOption struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Category string `json:"category"` // "Task" | "Req" | "Bug"
+}
+
+// SplitChildRecord tracks a subtask split from a parent requirement (both local self-owned tasks
+// and Yunxiao cross-role collaboration subtasks assigned to APP / Algorithm / other Backend developers).
+type SplitChildRecord struct {
+	ID                string     `json:"id"`
+	Title             string     `json:"title"`
+	Role              string     `json:"role"`                         // app | algorithm | backend_self | backend_other | frontend | qa | other
+	RoleLabel         string     `json:"roleLabel,omitempty"`          // human display label
+	ServiceName       string     `json:"serviceName,omitempty"`        // optional repo / service / platform name
+	Description       string     `json:"description,omitempty"`
+	Acceptance        string     `json:"acceptance,omitempty"`
+	Rationale         string     `json:"rationale,omitempty"`
+	OwnerScope        string     `json:"ownerScope"`                   // "self" | "other"
+	AssigneeID        string     `json:"assigneeId,omitempty"`
+	AssigneeName      string     `json:"assigneeName,omitempty"`
+	WorkitemCategory  string     `json:"workitemCategory,omitempty"`   // "Task" | "Req"
+	WorkitemTypeID    string     `json:"workitemTypeId,omitempty"`
+	WorkitemTypeName  string     `json:"workitemTypeName,omitempty"`
+	YunxiaoOrgID      string     `json:"yunxiaoOrgId,omitempty"`
+	YunxiaoID         string     `json:"yunxiaoId,omitempty"`
+	YunxiaoSerial     string     `json:"yunxiaoSerial,omitempty"`
+	YunxiaoURL        string     `json:"yunxiaoUrl,omitempty"`
+	YunxiaoStatus     string     `json:"yunxiaoStatus,omitempty"`
+	RelationType      string     `json:"relationType,omitempty"`       // "PARENT_CHILD" | "ASSOCIATED"
+	LocalTaskID       string     `json:"localTaskId,omitempty"`
+	DependsOnChildIDs []string   `json:"dependsOnChildIds,omitempty"`
+	DependsOnLabels   []string   `json:"dependsOnLabels,omitempty"`
+	SyncError         string     `json:"syncError,omitempty"`
+	CreatedAt         time.Time  `json:"createdAt"`
+	StatusUpdatedAt   *time.Time `json:"statusUpdatedAt,omitempty"`
+}
+
+// SubtaskSplitItem describes one proposed child task from AI task splitting (#22 + Requirement Decomposition).
+type SubtaskSplitItem struct {
+	Title            string `json:"title"`
+	Description      string `json:"description"`
+	Acceptance       string `json:"acceptance,omitempty"`
+	DependsOnIndex   int    `json:"dependsOnIndex"` // -1 = independent; >=0 = index of predecessor in Items
+	Role             string `json:"role,omitempty"`             // app | algorithm | backend_self | backend_other | frontend | qa | other
+	RoleLabel        string `json:"roleLabel,omitempty"`
+	ServiceName      string `json:"serviceName,omitempty"`
+	Rationale        string `json:"rationale,omitempty"`
+	OwnerScope       string `json:"ownerScope,omitempty"`       // "self" | "other"
+	AssigneeID       string `json:"assigneeId,omitempty"`
+	AssigneeName     string `json:"assigneeName,omitempty"`
+	CreateYunxiao    bool   `json:"createYunxiao,omitempty"`    // materialize as Yunxiao work item linked to original requirement
+	CreateLocalTask  *bool  `json:"createLocalTask,omitempty"`  // materialize in user's own local inbox (nil => legacy default true unless collaboration other)
+	WorkitemCategory string `json:"workitemCategory,omitempty"` // "Task" (default) | "Req"
+	WorkitemTypeID   string `json:"workitemTypeId,omitempty"`
+	WorkitemTypeName string `json:"workitemTypeName,omitempty"`
+}
+
+// SubtaskSplitProposal holds an AI-generated split plan for a coarse task or product requirement.
 type SubtaskSplitProposal struct {
-	TaskID    string             `json:"taskId"`
-	Items     []SubtaskSplitItem `json:"items"`
-	Rationale string             `json:"rationale,omitempty"`
-	Engine    string             `json:"engine"`
+	TaskID             string                         `json:"taskId"`
+	Mode               string                         `json:"mode,omitempty"` // "requirement" | "steps"
+	Items              []SubtaskSplitItem             `json:"items"`
+	Rationale          string                         `json:"rationale,omitempty"`
+	Engine             string                         `json:"engine"`
+	CanCreateYunxiao   bool                           `json:"canCreateYunxiao,omitempty"`
+	YunxiaoOrgID       string                         `json:"yunxiaoOrgId,omitempty"`
+	YunxiaoProjectID   string                         `json:"yunxiaoProjectId,omitempty"`
+	YunxiaoProjectName string                         `json:"yunxiaoProjectName,omitempty"`
+	CurrentUserID      string                         `json:"currentUserId,omitempty"`
+	CurrentUserName    string                         `json:"currentUserName,omitempty"`
+	Members            []TaskMemberOption             `json:"members,omitempty"`
+	WorkitemTypes      []YunxiaoWorkitemTypeOption    `json:"workitemTypes,omitempty"`
+	DefaultTaskTypeID  string                         `json:"defaultTaskTypeId,omitempty"`
+	DefaultReqTypeID   string                         `json:"defaultReqTypeId,omitempty"`
+	SavedRoleAssignees map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
+}
+
+// ApplyTaskSplitResult summarizes materialized local tasks and Yunxiao collaboration subtasks.
+type ApplyTaskSplitResult struct {
+	CreatedLocal   []Task             `json:"created"`
+	SplitChildren  []SplitChildRecord `json:"splitChildren"`
+	YunxiaoCreated int                `json:"yunxiaoCreated"`
+	YunxiaoFailed  int                `json:"yunxiaoFailed"`
+	Warnings       []string           `json:"warnings,omitempty"`
 }
 
 // CheckpointAdvice gives a concise AI recommendation & risk assessment inside the checkpoint modal (#2).

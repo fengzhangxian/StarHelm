@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -20,6 +21,23 @@ import (
 	"starhelm/internal/store"
 )
 
+type intelNoopAdapter struct{}
+
+func (intelNoopAdapter) ID() string   { return "noop" }
+func (intelNoopAdapter) Name() string { return "Noop" }
+func (intelNoopAdapter) FetchOpen(context.Context, domain.AppSettings) (sources.FetchResult, error) {
+	return sources.FetchResult{Complete: true}, nil
+}
+func (intelNoopAdapter) CreateRemoteTask(_ context.Context, _ domain.AppSettings, t domain.Task) (domain.Task, error) {
+	return t, nil
+}
+func (intelNoopAdapter) UpdateRemoteTask(context.Context, domain.AppSettings, domain.Task) error {
+	return nil
+}
+func (intelNoopAdapter) Writeback(context.Context, domain.AppSettings, domain.Task, string) (string, error) {
+	return "", nil
+}
+
 func intelTestNewScheduler(t *testing.T) (*Scheduler, *store.Store, *int) {
 	t.Helper()
 	st, err := store.Open(t.TempDir())
@@ -28,7 +46,7 @@ func intelTestNewScheduler(t *testing.T) (*Scheduler, *store.Store, *int) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	emitCount := 0
-	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(ev string, _ any) {
+	sched := New(st, probe.New(), sources.NewSyncer(st, intelNoopAdapter{}), agents.NewRegistry(), nil, func(ev string, _ any) {
 		if ev == "state:changed" {
 			emitCount++
 		}
@@ -503,6 +521,251 @@ func TestSplitTaskProposalAndApply(t *testing.T) {
 	loaded, err := st.GetTask(ctx, created[1].ID)
 	if err != nil || loaded == nil || loaded.DependsOnTaskID != created[0].ID {
 		t.Fatalf("expected persisted dependency in store, got %+v err=%v", loaded, err)
+	}
+}
+
+type mockReqSplitAdapter struct {
+	intelNoopAdapter
+	mu            sync.Mutex
+	failTitleOnce string
+	failedOnce    bool
+	nextSeq       int
+	createdReqs   []sources.CreateLinkedWorkItemRequest
+	depLinks      [][2]string
+	statusMap     map[string]sources.SplitChildStatusUpdate
+	openTasks     []domain.Task
+}
+
+func (m *mockReqSplitAdapter) FetchOpen(context.Context, domain.AppSettings) (sources.FetchResult, error) {
+	return sources.FetchResult{Tasks: m.openTasks, Complete: true}, nil
+}
+
+func (m *mockReqSplitAdapter) ID() string { return "yunxiao" }
+
+func (m *mockReqSplitAdapter) FetchSplitContext(_ context.Context, _ domain.AppSettings, parent domain.Task) sources.YunxiaoSplitContext {
+	return sources.YunxiaoSplitContext{
+		CanCreate:       true,
+		OrgID:           "org_1",
+		ProjectID:       parent.SourceProjectID,
+		ProjectName:     parent.SourceProject,
+		CurrentUserID:   "uid_me",
+		CurrentUserName: "我自己",
+		Members: []domain.TaskMemberOption{
+			{ID: "uid_me", Name: "我自己", Role: "我"},
+			{ID: "uid_app", Name: "陈念鹏", Role: "本项目成员"},
+			{ID: "uid_algo", Name: "欧阳文", Role: "本项目成员"},
+		},
+		WorkitemTypes: []domain.YunxiaoWorkitemTypeOption{
+			{ID: "wt_task", Name: "研发任务", Category: "Task"},
+			{ID: "wt_req", Name: "产品需求", Category: "Req"},
+		},
+		DefaultTaskTypeID: "wt_task",
+		DefaultReqTypeID:  "wt_req",
+	}
+}
+
+func (m *mockReqSplitAdapter) CreateLinkedSubWorkItem(_ context.Context, _ domain.AppSettings, parent domain.Task, req sources.CreateLinkedWorkItemRequest) (sources.CreateLinkedWorkItemResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failTitleOnce != "" && strings.Contains(req.Title, m.failTitleOnce) && !m.failedOnce {
+		m.failedOnce = true
+		return sources.CreateLinkedWorkItemResult{}, os.ErrDeadlineExceeded
+	}
+	m.nextSeq++
+	m.createdReqs = append(m.createdReqs, req)
+	id := "yx_sub_" + string(rune('0'+m.nextSeq))
+	serial := "WTFP-200" + string(rune('0'+m.nextSeq))
+	return sources.CreateLinkedWorkItemResult{
+		OrgID:            "org_1",
+		ProjectID:        parent.SourceProjectID,
+		ProjectName:      parent.SourceProject,
+		WorkitemID:       id,
+		SerialNumber:     serial,
+		URL:              "https://devops.aliyun.com/projex/project/" + parent.SourceProjectID + "/workitem/" + id,
+		Status:           "待处理",
+		WorkitemTypeID:   req.WorkitemTypeID,
+		WorkitemTypeName: "研发任务",
+		WorkitemCategory: req.WorkitemCategory,
+		RelationType:     "PARENT_CHILD",
+		AssignedToID:     req.AssigneeID,
+	}, nil
+}
+
+func (m *mockReqSplitAdapter) LinkWorkItemDependency(_ context.Context, _ domain.AppSettings, _, dependentID, prerequisiteID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.depLinks = append(m.depLinks, [2]string{dependentID, prerequisiteID})
+	return nil
+}
+
+func (m *mockReqSplitAdapter) RefreshSplitChildrenStatuses(_ context.Context, _ domain.AppSettings, _ string, _ []domain.SplitChildRecord) map[string]sources.SplitChildStatusUpdate {
+	return m.statusMap
+}
+
+func TestRequirementSplitCollaborationWithMockYunxiao(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	mockYX := &mockReqSplitAdapter{
+		failTitleOnce: "APP",
+		statusMap: map[string]sources.SplitChildStatusUpdate{
+			"yx_sub_1": {YunxiaoID: "yx_sub_1", Status: "开发中", AssigneeID: "uid_algo", AssigneeName: "欧阳文"},
+			"yx_sub_2": {YunxiaoID: "yx_sub_2", Status: "已完成", AssigneeID: "uid_me", AssigneeName: "我自己"},
+		},
+	}
+	sched := New(st, probe.New(), sources.NewSyncer(st, mockYX), agents.NewRegistry(), nil, nil)
+	ctx := context.Background()
+
+	// Seed remembered algorithm assignee to verify auto-prefill
+	cfg := domain.DefaultSettings()
+	cfg.SplitRoleAssignees = map[string]domain.SplitRoleAssignee{
+		"algorithm": {ID: "uid_algo", Name: "欧阳文"},
+	}
+	if err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	parent := domain.Task{
+		ID:              "tsk_prod_req_1",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "yx_req_1500",
+		SourceOrgID:     "org_1",
+		SourceProjectID: "proj_oona",
+		SourceProject:   "OONA",
+		SourceLabel:     "云效 · WTFP-1500",
+		SourceCategory:  "需求",
+		SourceURL:       "https://devops.aliyun.com/projex/project/proj_oona/workitem/yx_req_1500",
+		Title:           "首页作品卡片支持视觉风格标签筛选",
+		Description:     "产品需求：1）需要算法提供视觉识别风格打标接口；2）后端新增作品筛选 API 与索引查询；3）APP 端首页增加标签栏交互与接口联调。",
+		Status:          domain.StatusInbox,
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatalf("SaveTask parent: %v", err)
+	}
+
+	// 1. Offline requirement proposal recognizes Algorithm + Backend(self) + APP with right defaults
+	prop, err := sched.SplitTaskProposalWithMode(ctx, parent.ID, false, "requirement")
+	if err != nil {
+		t.Fatalf("SplitTaskProposalWithMode: %v", err)
+	}
+	if prop.Mode != "requirement" || !prop.CanCreateYunxiao || len(prop.Items) != 3 {
+		t.Fatalf("unexpected proposal: mode=%q canYX=%v items=%d (%+v)", prop.Mode, prop.CanCreateYunxiao, len(prop.Items), prop.Items)
+	}
+	if prop.Items[0].Role != "algorithm" || prop.Items[0].AssigneeID != "uid_algo" || !prop.Items[0].CreateYunxiao || *prop.Items[0].CreateLocalTask {
+		t.Fatalf("algorithm item should prefill saved assignee, create Yunxiao, and stay off local inbox: %+v", prop.Items[0])
+	}
+	if prop.Items[1].Role != "backend_self" || prop.Items[1].AssigneeID != "uid_me" || !prop.Items[1].CreateYunxiao || !*prop.Items[1].CreateLocalTask {
+		t.Fatalf("backend_self item should prefill self, create Yunxiao AND local inbox task: %+v", prop.Items[1])
+	}
+	if prop.Items[2].Role != "app" || prop.Items[2].OwnerScope != "other" || *prop.Items[2].CreateLocalTask {
+		t.Fatalf("app item should be other-owned and off local inbox: %+v", prop.Items[2])
+	}
+	// User assigns APP item to 陈念鹏 before applying
+	prop.Items[2].AssigneeID = "uid_app"
+	prop.Items[2].AssigneeName = "陈念鹏"
+
+	// 2. ApplyTaskSplitEx: APP intentionally fails once on Yunxiao; Algorithm & Backend succeed cleanly!
+	res, err := sched.ApplyTaskSplitEx(ctx, parent.ID, prop.Items)
+	if err != nil {
+		t.Fatalf("ApplyTaskSplitEx: %v", err)
+	}
+	if res.YunxiaoCreated != 2 || res.YunxiaoFailed != 1 {
+		t.Fatalf("expected 2 created + 1 failed Yunxiao items, got created=%d failed=%d", res.YunxiaoCreated, res.YunxiaoFailed)
+	}
+	if len(res.CreatedLocal) != 1 {
+		t.Fatalf("only self-owned backend task should enter user's local inbox, got %d", len(res.CreatedLocal))
+	}
+	if res.CreatedLocal[0].Source != domain.SourceYunxiao || res.CreatedLocal[0].ExternalID == "" {
+		t.Fatalf("self local task should bind to its created Yunxiao workitem ID, got %+v", res.CreatedLocal[0])
+	}
+	algoYXID := res.SplitChildren[0].YunxiaoID
+	beYXID := res.SplitChildren[1].YunxiaoID
+	if algoYXID == "" || beYXID == "" || res.CreatedLocal[0].ExternalID != beYXID {
+		t.Fatalf("expected algo=%q backend=%q localExt=%q", algoYXID, beYXID, res.CreatedLocal[0].ExternalID)
+	}
+	if len(mockYX.depLinks) != 1 || mockYX.depLinks[0] != [2]string{beYXID, algoYXID} {
+		t.Fatalf("expected backend Yunxiao task to DEPEND_ON algorithm task, got %+v", mockYX.depLinks)
+	}
+	// Verify newly assigned APP role was remembered into AppSettings (and backend_self was NOT overwritten!)
+	savedCfg, _ := st.LoadSettings(ctx)
+	if savedCfg.SplitRoleAssignees["app"].ID != "uid_app" || savedCfg.SplitRoleAssignees["app"].Name != "陈念鹏" {
+		t.Fatalf("expected APP assignee remembered in settings, got %+v", savedCfg.SplitRoleAssignees)
+	}
+
+	// Verify parent requirement persists all 3 SplitChildren for traceability
+	reloadedParent, _ := st.GetTask(ctx, parent.ID)
+	if reloadedParent == nil || len(reloadedParent.SplitChildren) != 3 {
+		t.Fatalf("expected 3 persisted SplitChildren on parent, got %+v", reloadedParent)
+	}
+	failedAppID := reloadedParent.SplitChildren[2].ID
+	if reloadedParent.SplitChildren[2].SyncError == "" {
+		t.Fatalf("expected SyncError recorded on failed APP child")
+	}
+
+	// 3. Retry failed APP child -> succeeds without duplicating Algorithm/Backend, AND wires DEPEND_ON -> Backend!
+	retried, err := sched.RetrySplitChildYunxiao(ctx, parent.ID, failedAppID)
+	if err != nil {
+		t.Fatalf("RetrySplitChildYunxiao: %v", err)
+	}
+	if retried.YunxiaoID == "" || retried.SyncError != "" || retried.RelationType != "PARENT_CHILD" {
+		t.Fatalf("unexpected retried child: %+v", retried)
+	}
+	if len(mockYX.depLinks) != 2 || mockYX.depLinks[1] != [2]string{retried.YunxiaoID, beYXID} {
+		t.Fatalf("expected retried APP task to DEPEND_ON backend task, got %+v", mockYX.depLinks)
+	}
+
+	// 4. RefreshSplitChildren updates live Yunxiao statuses on parent traceability records
+	mockYX.statusMap = map[string]sources.SplitChildStatusUpdate{
+		algoYXID: {YunxiaoID: algoYXID, Status: "开发中", AssigneeID: "uid_algo", AssigneeName: "欧阳文"},
+		beYXID:   {YunxiaoID: beYXID, Status: "已完成", AssigneeID: "uid_me", AssigneeName: "我自己"},
+	}
+	refreshed, updCnt, err := sched.RefreshSplitChildren(ctx, parent.ID)
+	if err != nil || updCnt != 2 {
+		t.Fatalf("RefreshSplitChildren: err=%v updCnt=%d", err, updCnt)
+	}
+	if refreshed[0].YunxiaoStatus != "开发中" || refreshed[1].YunxiaoStatus != "已完成" {
+		t.Fatalf("expected live Yunxiao statuses refreshed, got %+v", refreshed)
+	}
+
+	// 5. Syncer anti-pollution check: if Yunxiao returns the colleague-assigned Algorithm subtask in FetchOpen,
+	// it MUST NOT be imported into user's inbox, and instead updates parent.SplitChildren status live!
+	mockYX.openTasks = []domain.Task{
+		{
+			Source: domain.SourceYunxiao, ExternalID: algoYXID, Title: "[算法] 同步回来不应污染待办",
+			SourceStatus: "测试中", SourceAssignee: "欧阳文", Status: domain.StatusInbox,
+		},
+	}
+	syncer := sources.NewSyncer(st, mockYX)
+	_, newlyAdded := syncer.SyncAllWithNew(ctx, savedCfg)
+	if len(newlyAdded) != 0 {
+		t.Fatalf("colleague-assigned split child must NOT be imported into inbox, got %+v", newlyAdded)
+	}
+	afterSyncParent, _ := st.GetTask(ctx, parent.ID)
+	if afterSyncParent.SplitChildren[0].YunxiaoStatus != "测试中" {
+		t.Fatalf("expected opportunistic status sync on parent SplitChildren, got %q", afterSyncParent.SplitChildren[0].YunxiaoStatus)
+	}
+
+	// 6. Forward dependency (item 0 depends on item 1) + cycle breaking + ClearSplitRoleAssignee + RemoveSplitChild
+	fwdTrue := true
+	fwdRes, err := sched.ApplyTaskSplitEx(ctx, parent.ID, []domain.SubtaskSplitItem{
+		{Title: "后执行项", Role: "backend_self", OwnerScope: "self", CreateLocalTask: &fwdTrue, DependsOnIndex: 1},
+		{Title: "先执行项", Role: "backend_self", OwnerScope: "self", CreateLocalTask: &fwdTrue, DependsOnIndex: -1},
+	})
+	if err != nil || len(fwdRes.CreatedLocal) != 2 {
+		t.Fatalf("forward dep ApplyTaskSplitEx failed: err=%v res=%+v", err, fwdRes)
+	}
+	if fwdRes.CreatedLocal[0].DependsOnTaskID != fwdRes.CreatedLocal[1].ID {
+		t.Fatalf("expected forward dependency wired (0 -> 1), got dep=%q want=%q", fwdRes.CreatedLocal[0].DependsOnTaskID, fwdRes.CreatedLocal[1].ID)
+	}
+	cleared, err := sched.ClearSplitRoleAssignee(ctx, "app")
+	if err != nil || cleared["app"].ID != "" {
+		t.Fatalf("expected app default assignee cleared, got %+v err=%v", cleared, err)
+	}
+	remaining, err := sched.RemoveSplitChild(ctx, parent.ID, fwdRes.SplitChildren[0].ID)
+	if err != nil || len(remaining) != 4 {
+		t.Fatalf("expected 4 remaining split children after removal, got %d err=%v", len(remaining), err)
 	}
 }
 

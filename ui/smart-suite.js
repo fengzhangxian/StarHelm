@@ -161,10 +161,12 @@
     depPickerTaskId: '',
 
     splitTaskId: '',
+    splitMode: 'requirement',
     splitProposal: null,
     splitItems: [],
     splitLoading: false,
     splitSeq: 0,
+    splitRefreshing: Object.create(null),
 
     cpAdviceCache: Object.create(null),
     cpAdviceLoading: Object.create(null),
@@ -1424,47 +1426,271 @@
      #22 AI Task Split Modal
      ======================================================================== */
 
-  function renderTaskSplitModal() {
+  const SPLIT_ROLE_OPTIONS = [
+    { value: 'app', label: 'APP 开发', owner: 'other', tone: 'app' },
+    { value: 'algorithm', label: '算法支持', owner: 'other', tone: 'algo' },
+    { value: 'backend_self', label: '后端（自己）', owner: 'self', tone: 'self' },
+    { value: 'backend_other', label: '后端（其他服务）', owner: 'other', tone: 'other' },
+    { value: 'frontend', label: '前端 / Web', owner: 'other', tone: 'fe' },
+    { value: 'qa', label: '测试验收', owner: 'other', tone: 'qa' },
+  ];
+
+  function splitRoleMeta(role) {
+    const k = String(role || '').toLowerCase();
+    return SPLIT_ROLE_OPTIONS.find(r => r.value === k) || { value: k || 'backend_self', label: '后端（自己）', owner: 'self', tone: 'self' };
+  }
+
+  function resolveSplitTypeForCat(prop, cat) {
+    const types = Array.isArray(prop?.workitemTypes) ? prop.workitemTypes : [];
+    const want = cat === 'Req' ? 'Req' : 'Task';
+    if (want === 'Req' && prop?.defaultReqTypeId) {
+      const m = types.find(x => x.id === prop.defaultReqTypeId);
+      return { id: prop.defaultReqTypeId, name: m?.name || '需求' };
+    }
+    if (want === 'Task' && prop?.defaultTaskTypeId) {
+      const m = types.find(x => x.id === prop.defaultTaskTypeId);
+      return { id: prop.defaultTaskTypeId, name: m?.name || '任务' };
+    }
+    const found = types.find(x => x.category === want);
+    return found ? { id: found.id, name: found.name } : { id: '', name: want === 'Req' ? '需求' : '任务' };
+  }
+
+  const SPLIT_LOCAL_ST_LBL = {
+    inbox: '待派发', queued: '排队中', running: '执行中', needs_me: '待决策',
+    paused: '已暂停', review: '待验收', done: '已完成', shelved: '已搁置',
+    failed: '异常', cancelled: '已取消', archived: '已归档',
+  };
+
+  function renderSplitChildrenSection(t, opts = {}) {
+    if (!t || !Array.isArray(t.splitChildren) || !t.splitChildren.length) return '';
+    const compact = Boolean(opts.compact);
+    const refreshing = Boolean(S.splitRefreshing[t.id]);
+    const yxCount = t.splitChildren.filter(c => c.yunxiaoId).length;
+    const rowsHtml = t.splitChildren.map(ch => {
+      const rm = splitRoleMeta(ch.role);
+      const linkedLocal = ch.localTaskId ? getTaskById(ch.localTaskId) : null;
+      const localStLabel = ch.localTaskId
+        ? (linkedLocal ? (SPLIT_LOCAL_ST_LBL[linkedLocal.st] || linkedLocal.st || '本地待办') : '本地已移除')
+        : '';
+      const stTxt = ch.yunxiaoStatus || localStLabel || (ch.syncError ? '建单失败' : '已记录');
+      const stLow = stTxt.toLowerCase();
+      const stCls = /完成|已关闭|已修复|done|closed/.test(stLow)
+        ? 'ok'
+        : (ch.syncError ? 'danger' : (/^(开发中|进行中|处理中|测试中|执行中|待验收|in.?progress)/.test(stLow) ? 'accent' : ''));
+      const catTag = ch.workitemCategory === 'Req' ? '子需求' : '子任务';
+      const relTag = ch.relationType === 'PARENT_CHILD' ? '父子关联' : (ch.relationType === 'ASSOCIATED' ? '关联工作项' : '');
+      const deps = Array.isArray(ch.dependsOnLabels) ? ch.dependsOnLabels.filter(Boolean) : [];
+      const canDismiss = Boolean(ch.syncError || !ch.yunxiaoId);
+      return `
+        <div class="sm-spc-row${compact ? ' is-compact' : ''}">
+          <div class="sm-spc-top">
+            <span class="sm-role-pill is-${rm.tone}">${esc(ch.roleLabel || rm.label)}</span>
+            <strong class="sm-spc-title" title="${esc(ch.title)}">${esc(ch.title)}</strong>
+            <span class="sm-badge-pill ${stCls}">${esc(stTxt)}</span>
+            ${canDismiss ? `<button type="button" class="sm-spc-rm" data-sm-split-remove="${esc(ch.id)}" data-sm-split-parent="${esc(t.id)}" title="移除该条追踪记录">×</button>` : ''}
+          </div>
+          <div class="sm-spc-meta">
+            <span>负责人：<strong>${esc(ch.assigneeName || (ch.ownerScope === 'self' ? '我自己' : '未指定'))}</strong></span>
+            ${ch.yunxiaoId ? `<button type="button" class="sm-spc-link" data-open-url="${esc(ch.yunxiaoUrl || '')}" title="在云效打开该${catTag}">${esc(ch.yunxiaoSerial || '云效单')} ↗</button>` : ''}
+            ${relTag ? `<span class="sm-spc-tag">${esc(catTag)} · ${esc(relTag)}</span>` : ''}
+            ${ch.localTaskId ? (linkedLocal ? `<button type="button" class="sm-spc-jump" data-jump-task="${esc(ch.localTaskId)}" title="跳转到星舵本地任务">查看我的待办（${esc(localStLabel)}）→</button>` : `<span class="sm-spc-tag">本地任务已移除</span>`) : `<span class="sm-spc-tag is-collab">协作追踪</span>`}
+          </div>
+          ${deps.length ? `<div class="sm-spc-dep">前置依赖：${esc(deps.join('；'))}</div>` : ''}
+          ${ch.syncError ? `<div class="sm-spc-err"><span>云效建单失败：${esc(ch.syncError)}</span><button type="button" class="btn sm-mini-btn" data-sm-split-retry="${esc(ch.id)}" data-sm-split-parent="${esc(t.id)}">重试建单</button></div>` : ''}
+        </div>`;
+    }).join('');
+
+    if (compact) {
+      return `
+        <div class="insp-sec sm-spc-sec">
+          <div class="insp-hd">
+            <span>已拆分子单（${t.splitChildren.length}）</span>
+            <div style="display:flex;gap:4px">
+              ${yxCount > 0 ? `<button type="button" class="sb-mini-act" data-sm-split-refresh="${esc(t.id)}"${refreshing ? ' disabled' : ''}>${refreshing ? '刷新中…' : '刷新状态'}</button>` : ''}
+              <button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}">+ 继续拆</button>
+            </div>
+          </div>
+          <div class="sm-spc-list">${rowsHtml}</div>
+        </div>`;
+    }
+    return `
+      <div class="sheet-sec sm-spc-sec">
+        <div class="sm-spc-hd">
+          <h4>已拆分子单 · 协作追踪（${t.splitChildren.length}）</h4>
+          <div style="display:flex;gap:6px;align-items:center">
+            ${yxCount > 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-refresh="${esc(t.id)}"${refreshing ? ' disabled' : ''}>${refreshing ? '正在刷新云效状态…' : '刷新云效状态'}</button>` : ''}
+            <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}">${SM_ICONS.spark}<span>继续拆解</span></button>
+          </div>
+        </div>
+        <div class="sm-spc-list">${rowsHtml}</div>
+      </div>`;
+  }
+
+  function computeSplitFooterStats() {
+    const canYX = Boolean(S.splitProposal?.canCreateYunxiao);
+    const valid = S.splitItems.filter(it => (it.title || '').trim().length > 0);
+    const yxPlanCount = valid.filter(it => it.createYunxiao && canYX).length;
+    const localPlanCount = valid.filter(it => it.createLocalTask).length;
+    const collabOnlyCount = valid.filter(it => it.createYunxiao && canYX && !it.createLocalTask).length;
+    const unassignedOtherCount = valid.filter(it => it.createYunxiao && canYX && it.ownerScope === 'other' && !String(it.assigneeId || '').trim()).length;
+    const parts = [];
+    if (yxPlanCount > 0) parts.push(`建 ${yxPlanCount} 条云效子单`);
+    if (localPlanCount > 0) parts.push(`${localPlanCount} 条进我的待办`);
+    if (collabOnlyCount > 0) parts.push(`${collabOnlyCount} 条仅作协作追踪`);
+    if (unassignedOtherCount > 0) parts.push(`${unassignedOtherCount} 条待指定负责人`);
+    return { validCount: valid.length, yxPlanCount, localPlanCount, collabOnlyCount, unassignedOtherCount, summaryHint: parts.join(' · ') };
+  }
+
+  function syncSplitModalFooter() {
+    const sumEl = $('#smSplitSummaryHint');
+    const btnEl = $('#smSplitApplyBtn');
+    const st = computeSplitFooterStats();
+    if (sumEl) {
+      sumEl.textContent = st.summaryHint;
+      sumEl.style.display = st.summaryHint ? '' : 'none';
+      sumEl.classList.toggle('is-warn', st.unassignedOtherCount > 0);
+    }
+    if (btnEl) {
+      btnEl.disabled = S.splitLoading || st.validCount === 0;
+      btnEl.textContent = st.yxPlanCount > 0 ? `确认拆分并建单 (${st.validCount})` : `确认拆分为子任务 (${st.validCount})`;
+    }
+  }
+
+  function renderTaskSplitModal(opts = {}) {
     const modal = $('#taskSplitModal');
     const box = ensureModalBox(modal, 'sm-split-modal-box');
     if (!box) return;
+    const prevBodyScroll = box.querySelector('.modal-body')?.scrollTop || 0;
     if (!box.classList.contains('is-modal-positioned')) {
-      box.style.width = 'min(740px, 92vw)';
-      box.style.maxHeight = '86vh';
+      box.style.width = 'min(860px, 94vw)';
+      box.style.maxHeight = '88vh';
     }
     const t = getTaskById(S.splitTaskId);
+    const prop = S.splitProposal;
+    const mode = S.splitMode || prop?.mode || 'requirement';
+    const isReqMode = mode === 'requirement';
+    const canYX = Boolean(prop?.canCreateYunxiao);
+    const members = Array.isArray(prop?.members) ? prop.members : [];
+    const existingChildren = Array.isArray(t?.splitChildren) ? t.splitChildren : [];
+    const savedDefaults = prop?.savedRoleAssignees && typeof prop.savedRoleAssignees === 'object' ? Object.entries(prop.savedRoleAssignees).filter(([, v]) => v && (v.name || v.id)) : [];
+    const stats = computeSplitFooterStats();
 
     let bodyHtml = '';
     if (S.splitLoading) {
-      bodyHtml = `<div class="sm-empty">✦ 正在分析任务边界并拆解可执行子任务，请稍候…</div>`;
+      bodyHtml = `<div class="sm-empty">✦ ${isReqMode ? '正在识别产品需求涉及的 APP / 算法 / 后端职能并拉取云效成员…' : '正在分析任务边界并拆解可执行步骤，请稍候…'}</div>`;
     } else if (!S.splitItems.length) {
-      bodyHtml = `<div class="sm-empty">暂无拆解项，可点击下方「新增子任务」手动添加或重新生成。</div>`;
+      bodyHtml = `<div class="sm-empty">暂无拆解项，可点击下方「+ 新增子任务」手动添加或重新生成。</div>`;
     } else {
+      const yxBanner = isReqMode
+        ? (canYX
+          ? `<div class="sm-split-yx-bar">
+              <span class="sm-badge-pill ok">云效同项目直连</span>
+              <span>目标项目：<strong>${esc(prop.yunxiaoProjectName || t?.sourceProject || '默认项目')}</strong> · 创建后自动挂载到原需求「子工作项」树（默认「任务」，可按条切换为「子需求」）；指派给他人的单子仅在原需求下做协作追踪，不污染你的待派发清单。</span>
+            </div>`
+          : `<div class="sm-split-yx-bar is-muted">
+              <span class="sm-badge-pill">本地拆解</span>
+              <span>当前未连接云效，子任务将仅创建在星舵本地。配置云效后即可一键建单并指派给 APP / 算法 / 后端成员。</span>
+            </div>`)
+        : '';
+
+      const defaultsBar = isReqMode && savedDefaults.length
+        ? `<div class="sm-split-defaults-bar">
+            <span class="sm-muted">已记住角色默认负责人：</span>
+            ${savedDefaults.map(([rKey, a]) => {
+              const rm = splitRoleMeta(rKey);
+              return `<span class="sm-split-def-chip">${esc(rm.label)} → <strong>${esc(a.name || a.id)}</strong><button type="button" data-sm-split-clear-def="${esc(rKey)}" title="清除该角色的默认负责人记忆">×</button></span>`;
+            }).join('')}
+          </div>`
+        : '';
+
+      const existingHint = existingChildren.length
+        ? `<div class="sm-split-existing">当前原需求已拆过 <strong>${existingChildren.length}</strong> 条子单（${existingChildren.slice(0, 3).map(c => esc((c.roleLabel ? `[${c.roleLabel}] ` : '') + (c.yunxiaoSerial || c.title))).join('、')}${existingChildren.length > 3 ? ' 等' : ''}），本次新增将自动避重并追加记录。</div>`
+        : '';
+
       bodyHtml = `
-        ${S.splitProposal?.rationale ? `<div class="sm-card" style="background:var(--accent-soft);border-color:var(--accent-border)"><div style="font-size:12px;color:var(--text-1)"><strong>拆解思路：</strong>${mdInline(S.splitProposal.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(S.splitProposal.engine || 'AI')})</span></div></div>` : ''}
-        <div style="display:flex;flex-direction:column;gap:8px">
-          ${S.splitItems.map((it, idx) => `
-            <div class="sm-split-item" data-sm-split-row="${idx}">
-              <div style="display:flex;align-items:center;gap:7px">
+        ${yxBanner}
+        ${defaultsBar}
+        ${existingHint}
+        ${prop?.rationale ? `<div class="sm-card" style="background:var(--accent-soft);border-color:var(--accent-border)"><div style="font-size:12px;color:var(--text-1)"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(prop.engine || 'AI')})</span></div></div>` : ''}
+        <div style="display:flex;flex-direction:column;gap:9px">
+          ${S.splitItems.map((it, idx) => {
+            const rm = splitRoleMeta(it.role);
+            const curAssigneeId = String(it.assigneeId || '');
+            const curAssigneeName = String(it.assigneeName || '');
+            const hasCurInList = curAssigneeId && members.some(m => m.id === curAssigneeId);
+            const showCollabRow = isReqMode || canYX;
+            const warnUnassigned = Boolean(it.createYunxiao && canYX && it.ownerScope === 'other' && !curAssigneeId);
+            return `
+            <div class="sm-split-item is-role-${rm.tone}" data-sm-split-row="${idx}">
+              <div class="sm-split-row-top">
                 <span class="sm-badge-pill accent">#${idx + 1}</span>
-                <input class="native-input" style="flex:1;height:28px" data-sm-split-field="title" data-sm-split-idx="${idx}" value="${esc(it.title || '')}" placeholder="子任务标题" />
-                <select class="native-sel" style="height:28px;width:155px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
+                ${isReqMode ? `
+                <select class="native-sel sm-split-role-sel" data-sm-split-field="role" data-sm-split-idx="${idx}" title="选择职能角色">
+                  ${SPLIT_ROLE_OPTIONS.map(r => `<option value="${r.value}"${rm.value === r.value ? ' selected' : ''}>${r.label}</option>`).join('')}
+                </select>` : ''}
+                <input class="native-input" style="flex:1;height:28px;min-width:140px" data-sm-split-field="title" data-sm-split-idx="${idx}" value="${esc(it.title || '')}" placeholder="子任务标题" />
+                ${!showCollabRow ? `
+                <select class="native-sel" style="height:28px;width:148px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
                   <option value="-1"${Number(it.dependsOnIndex) < 0 ? ' selected' : ''}>无前置依赖</option>
                   ${S.splitItems.map((_, j) => j === idx ? '' : `<option value="${j}"${Number(it.dependsOnIndex) === j ? ' selected' : ''}>依赖子任务 #${j + 1}</option>`).join('')}
-                </select>
+                </select>` : ''}
                 <button type="button" class="icon-btn" data-sm-split-del="${idx}" title="删除该子任务">✕</button>
               </div>
-              <textarea class="native-ta" style="min-height:54px;font-size:12px" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="子任务具体范围与执行说明">${esc(it.description || '')}</textarea>
+              ${showCollabRow ? `
+              <div class="sm-split-collab-row">
+                <label class="sm-split-ctrl">
+                  <span>负责人</span>
+                  <select class="native-sel${warnUnassigned ? ' is-warn' : ''}" style="height:25px;min-width:118px;font-size:11.5px" data-sm-split-field="assigneeId" data-sm-split-idx="${idx}">
+                    <option value="">${it.ownerScope === 'self' ? (prop?.currentUserName ? `${prop.currentUserName}（我）` : '默认自己') : '请选择负责人…'}</option>
+                    ${!hasCurInList && curAssigneeId ? `<option value="${esc(curAssigneeId)}" selected>${esc(curAssigneeName || curAssigneeId)}</option>` : ''}
+                    ${members.map(m => `<option value="${esc(m.id)}"${curAssigneeId === m.id ? ' selected' : ''}>${esc(m.name)}${m.role === '我' ? '（我）' : ''}</option>`).join('')}
+                  </select>
+                </label>
+                <label class="sm-split-ctrl">
+                  <span>云效类型</span>
+                  <select class="native-sel" style="height:25px;min-width:120px;width:auto;font-size:11.5px" data-sm-split-field="workitemCategory" data-sm-split-idx="${idx}"${!it.createYunxiao ? ' disabled' : ''}>
+                    <option value="Task"${(it.workitemCategory || 'Task') === 'Task' ? ' selected' : ''}>任务 (推荐)</option>
+                    <option value="Req"${it.workitemCategory === 'Req' ? ' selected' : ''}>子需求 (Req)</option>
+                  </select>
+                </label>
+                <label class="sm-split-ctrl">
+                  <span>依赖</span>
+                  <select class="native-sel" style="height:25px;width:106px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
+                    <option value="-1"${Number(it.dependsOnIndex) < 0 ? ' selected' : ''}>可并行</option>
+                    ${S.splitItems.map((_, j) => j === idx ? '' : `<option value="${j}"${Number(it.dependsOnIndex) === j ? ' selected' : ''}>依赖 #${j + 1}</option>`).join('')}
+                  </select>
+                </label>
+                <div class="sm-split-checks">
+                  <label class="sm-split-chk${!canYX ? ' is-disabled' : ''}" title="${canYX ? '在云效同项目创建子单并关联原需求' : '尚未连接云效'}">
+                    <input type="checkbox" data-sm-split-toggle="createYunxiao" data-sm-split-idx="${idx}"${it.createYunxiao && canYX ? ' checked' : ''}${!canYX ? ' disabled' : ''} />
+                    <span>建云效子单</span>
+                  </label>
+                  <label class="sm-split-chk" title="勾选则同步加入你自己的星舵待派发列表；指派给他人时默认不勾选">
+                    <input type="checkbox" data-sm-split-toggle="createLocalTask" data-sm-split-idx="${idx}"${it.createLocalTask ? ' checked' : ''} />
+                    <span>进我的待办</span>
+                  </label>
+                </div>
+              </div>` : ''}
+              ${warnUnassigned ? `<div class="sm-split-warn-pill">尚未选择该协作角色的负责人，若直接提交将暂指派给当前账号</div>` : ''}
+              ${it.rationale ? `<div class="sm-split-rationale">拆分依据：${esc(it.rationale)}</div>` : ''}
+              <textarea class="native-ta" style="min-height:50px;font-size:12px" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="具体实施范围、上下游接口/字段契约">${esc(it.description || '')}</textarea>
               <input class="native-input" style="height:26px;font-size:11.5px" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" value="${esc(it.acceptance || '')}" placeholder="验收标准（可选）" />
-            </div>`).join('')}
+            </div>`;
+          }).join('')}
         </div>`;
     }
 
     box.innerHTML = `
       <div class="modal-hd">
         <div style="min-width:0;flex:1">
-          <strong style="font-size:13.5px">✦ AI 智能拆单</strong>
-          <div class="sm-muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">原任务：${esc(t?.title || S.splitTaskId)}</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:13.5px">✦ AI 智能拆单</strong>
+            <div class="sm-split-mode-seg" role="tablist">
+              <button type="button" class="${isReqMode ? 'active' : ''}" data-sm-split-mode="requirement"${S.splitLoading ? ' disabled' : ''}>需求协作拆解</button>
+              <button type="button" class="${!isReqMode ? 'active' : ''}" data-sm-split-mode="steps"${S.splitLoading ? ' disabled' : ''}>本地步骤拆解</button>
+            </div>
+          </div>
+          <div class="sm-muted" style="margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">原需求：${esc(t?.title || S.splitTaskId)}</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center">
           <button type="button" class="btn sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>重新 AI 拆解</button>
@@ -1474,28 +1700,66 @@
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:9px">${bodyHtml}</div>
       <div class="modal-ft">
-        <button type="button" class="btn sm-mini-btn" data-sm-split-add="1"${S.splitLoading ? ' disabled' : ''}>+ 新增子任务</button>
-        <div style="display:flex;gap:7px">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+          <button type="button" class="btn sm-mini-btn" data-sm-split-add="1"${S.splitLoading ? ' disabled' : ''}>+ 新增子任务</button>
+          <span id="smSplitSummaryHint" class="sm-muted${stats.unassignedOtherCount > 0 ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
+        </div>
+        <div style="display:flex;gap:7px;flex-shrink:0">
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
-          <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${S.splitLoading || !S.splitItems.length ? ' disabled' : ''}>确认拆分为子任务 (${S.splitItems.length})</button>
+          <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${S.splitLoading || !stats.validCount ? ' disabled' : ''}>${stats.yxPlanCount > 0 ? `确认拆分并建单 (${stats.validCount})` : `确认拆分为子任务 (${stats.validCount})`}</button>
         </div>
       </div>`;
+
+    const bodyEl = box.querySelector('.modal-body');
+    if (bodyEl) {
+      if (opts.scrollToBottom) {
+        bodyEl.scrollTop = bodyEl.scrollHeight;
+      } else if (prevBodyScroll > 0) {
+        bodyEl.scrollTop = prevBodyScroll;
+      }
+    }
+    if (typeof opts.focusIdx === 'number') {
+      const targetInput = box.querySelector(`[data-sm-split-field="title"][data-sm-split-idx="${opts.focusIdx}"]`);
+      targetInput?.focus();
+    }
   }
 
-  async function fetchSplitProposal(taskId, useAi) {
+  async function fetchSplitProposal(taskId, useAi, mode) {
     const seq = ++S.splitSeq;
     S.splitLoading = true;
+    if (mode) S.splitMode = mode;
     renderTaskSplitModal();
     try {
-      const prop = await callBackend('splitTaskProposal', { taskId, useAi });
+      const prop = await callBackend('splitTaskProposal', { taskId, useAi, mode: mode || '' });
       if (S.splitSeq !== seq) return;
       S.splitProposal = prop;
-      S.splitItems = (prop?.items || []).map(it => ({
-        title: it.title || '',
-        description: it.description || '',
-        acceptance: it.acceptance || '',
-        dependsOnIndex: typeof it.dependsOnIndex === 'number' ? it.dependsOnIndex : -1,
-      }));
+      S.splitMode = prop?.mode || mode || 'requirement';
+      S.splitItems = (prop?.items || []).map(it => {
+        const rm = splitRoleMeta(it.role);
+        const ownerScope = it.ownerScope || rm.owner;
+        const createYunxiao = Boolean(it.createYunxiao && prop?.canCreateYunxiao);
+        const createLocalTask = typeof it.createLocalTask === 'boolean'
+          ? it.createLocalTask
+          : !(createYunxiao && ownerScope === 'other');
+        return {
+          title: it.title || '',
+          description: it.description || '',
+          acceptance: it.acceptance || '',
+          rationale: it.rationale || '',
+          dependsOnIndex: typeof it.dependsOnIndex === 'number' ? it.dependsOnIndex : -1,
+          role: rm.value,
+          roleLabel: it.roleLabel || rm.label,
+          serviceName: it.serviceName || '',
+          ownerScope,
+          assigneeId: it.assigneeId || '',
+          assigneeName: it.assigneeName || '',
+          createYunxiao,
+          createLocalTask,
+          workitemCategory: it.workitemCategory === 'Req' ? 'Req' : 'Task',
+          workitemTypeId: it.workitemTypeId || '',
+          workitemTypeName: it.workitemTypeName || '',
+        };
+      });
     } catch (err) {
       if (S.splitSeq === seq) toast('拆解方案生成失败：' + errMsg(err), 'warn');
     } finally {
@@ -1509,10 +1773,11 @@
   function openTaskSplitModal(taskId) {
     if (!taskId) return;
     S.splitTaskId = taskId;
+    S.splitMode = '';
     S.splitProposal = null;
     S.splitItems = [];
     openModal($('#taskSplitModal'));
-    fetchSplitProposal(taskId, true);
+    fetchSplitProposal(taskId, true, '');
   }
 
   /* ========================================================================
@@ -3105,15 +3370,124 @@
       return;
     }
 
-    // Task Split Modal buttons
+    // Task Split Modal buttons & Collaboration Traceability buttons
+    const splitRefreshBtn = target.closest('[data-sm-split-refresh]');
+    if (splitRefreshBtn) {
+      const tid = splitRefreshBtn.dataset.smSplitRefresh;
+      if (tid) {
+        S.splitRefreshing[tid] = true;
+        splitRefreshBtn.disabled = true;
+        const origLbl = splitRefreshBtn.textContent;
+        splitRefreshBtn.textContent = '刷新中…';
+        try {
+          const res = await callBackend('refreshSplitChildren', { taskId: tid });
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          core?.refreshTaskReqModal?.(true);
+          const cnt = Number(res?.updatedCount || 0);
+          toast(cnt > 0 ? `已刷新 ${cnt} 条云效子单状态` : '云效子单状态已是最新');
+        } catch (err) {
+          toast('刷新子单状态失败：' + errMsg(err), 'warn');
+        } finally {
+          delete S.splitRefreshing[tid];
+          if (splitRefreshBtn.isConnected) {
+            splitRefreshBtn.disabled = false;
+            splitRefreshBtn.textContent = origLbl;
+          }
+          core?.refreshTaskReqModal?.(true);
+        }
+      }
+      return;
+    }
+    const splitRetryBtn = target.closest('[data-sm-split-retry]');
+    if (splitRetryBtn) {
+      const childId = splitRetryBtn.dataset.smSplitRetry;
+      const parentId = splitRetryBtn.dataset.smSplitParent;
+      if (childId && parentId) {
+        await runGuarded('sm:retrySplit:' + childId, splitRetryBtn, async () => {
+          try {
+            const res = await callBackend('retrySplitChildYunxiao', { taskId: parentId, childId });
+            if (res?.snapshot) core.setSnapshot(res.snapshot);
+            core?.refreshTaskReqModal?.(true);
+            toast(`已重试建单成功${res?.child?.yunxiaoSerial ? `（${res.child.yunxiaoSerial}）` : ''}`);
+          } catch (err) {
+            toast('重试云效建单失败：' + errMsg(err), 'warn');
+          }
+        }, '重试中…');
+      }
+      return;
+    }
+    const splitRemoveBtn = target.closest('[data-sm-split-remove]');
+    if (splitRemoveBtn) {
+      const childId = splitRemoveBtn.dataset.smSplitRemove;
+      const parentId = splitRemoveBtn.dataset.smSplitParent;
+      if (childId && parentId) {
+        await runGuarded('sm:rmSplit:' + childId, splitRemoveBtn, async () => {
+          try {
+            const res = await callBackend('removeSplitChild', { taskId: parentId, childId });
+            if (res?.snapshot) core.setSnapshot(res.snapshot);
+            core?.refreshTaskReqModal?.(true);
+            toast('已移除该条拆分子单记录');
+          } catch (err) {
+            toast('移除失败：' + errMsg(err), 'warn');
+          }
+        });
+      }
+      return;
+    }
+    const clearDefBtn = target.closest('[data-sm-split-clear-def]');
+    if (clearDefBtn) {
+      const roleKey = clearDefBtn.dataset.smSplitClearDef;
+      if (roleKey) {
+        try {
+          const res = await callBackend('clearSplitRoleAssignee', { role: roleKey });
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          if (S.splitProposal?.savedRoleAssignees) {
+            delete S.splitProposal.savedRoleAssignees[roleKey];
+          }
+          renderTaskSplitModal();
+          toast('已清除该角色的默认负责人记忆');
+        } catch (err) {
+          toast('清除失败：' + errMsg(err), 'warn');
+        }
+      }
+      return;
+    }
+    const modeBtn = target.closest('[data-sm-split-mode]');
+    if (modeBtn && S.splitTaskId) {
+      const nextMode = modeBtn.dataset.smSplitMode || 'requirement';
+      if (nextMode !== S.splitMode) {
+        await fetchSplitProposal(S.splitTaskId, true, nextMode);
+      }
+      return;
+    }
     const regenBtn = target.closest('[data-sm-split-regen]');
     if (regenBtn && S.splitTaskId) {
-      await fetchSplitProposal(S.splitTaskId, regenBtn.dataset.smSplitRegen === 'ai');
+      await fetchSplitProposal(S.splitTaskId, regenBtn.dataset.smSplitRegen === 'ai', S.splitMode || '');
       return;
     }
     if (target.closest('[data-sm-split-add]')) {
-      S.splitItems.push({ title: '', description: '', acceptance: '', dependsOnIndex: -1 });
-      renderTaskSplitModal();
+      const canYX = Boolean(S.splitProposal?.canCreateYunxiao);
+      const isReq = (S.splitMode || S.splitProposal?.mode) === 'requirement';
+      const defType = resolveSplitTypeForCat(S.splitProposal, 'Task');
+      const newIdx = S.splitItems.length;
+      S.splitItems.push({
+        title: '',
+        description: '',
+        acceptance: '',
+        rationale: '',
+        dependsOnIndex: -1,
+        role: 'backend_self',
+        roleLabel: '后端（自己）',
+        ownerScope: 'self',
+        assigneeId: S.splitProposal?.currentUserId || '',
+        assigneeName: S.splitProposal?.currentUserName || '',
+        createYunxiao: Boolean(isReq && canYX),
+        createLocalTask: true,
+        workitemCategory: 'Task',
+        workitemTypeId: defType.id,
+        workitemTypeName: defType.name,
+      });
+      renderTaskSplitModal({ scrollToBottom: true, focusIdx: newIdx });
       return;
     }
     const delSplitBtn = target.closest('[data-sm-split-del]');
@@ -3135,7 +3509,13 @@
         const title = (it.title || '').trim();
         if (title) {
           idxMap.set(origIdx, validItems.length);
-          validItems.push({ ...it, title });
+          const wt = resolveSplitTypeForCat(S.splitProposal, it.workitemCategory || 'Task');
+          validItems.push({
+            ...it,
+            title,
+            workitemTypeId: it.workitemTypeId || wt.id,
+            workitemTypeName: it.workitemTypeName || wt.name,
+          });
         }
       });
       if (!validItems.length) { toast('请至少填写一个子任务标题', 'warn'); return; }
@@ -3153,7 +3533,18 @@
           if (res?.snapshot) core.setSnapshot(res.snapshot);
           closeModal($('#taskSplitModal'));
           closeModal($('#dispatchModal'));
-          toast(`已拆分为 ${(res?.created || validItems).length} 个子任务`);
+          const yxOk = Number(res?.yunxiaoCreated || 0);
+          const yxFail = Number(res?.yunxiaoFailed || 0);
+          const locCnt = Array.isArray(res?.created) ? res.created.length : 0;
+          if (yxOk > 0 || yxFail > 0) {
+            const msgParts = [];
+            if (yxOk > 0) msgParts.push(`已建 ${yxOk} 条云效子单`);
+            if (locCnt > 0) msgParts.push(`${locCnt} 条进我的待办`);
+            if (yxFail > 0) msgParts.push(`${yxFail} 条建单失败（可在原需求下重试）`);
+            toast(msgParts.join('，'), yxFail > 0 ? 'warn' : undefined);
+          } else {
+            toast(`已拆分为 ${locCnt || validItems.length} 个子任务`);
+          }
         } catch (err) { toast('拆单失败：' + errMsg(err), 'warn'); }
       }, '拆分中…');
       return;
@@ -3748,6 +4139,7 @@
       const field = t.dataset.smSplitField;
       if (S.splitItems[idx]) {
         S.splitItems[idx][field] = field === 'dependsOnIndex' ? Number(t.value) : t.value;
+        if (field === 'title') syncSplitModalFooter();
       }
       return;
     }
@@ -3825,6 +4217,86 @@
     if (t.matches('[data-sm-split-field="dependsOnIndex"]')) {
       const idx = Number(t.dataset.smSplitIdx);
       if (S.splitItems[idx]) S.splitItems[idx].dependsOnIndex = Number(t.value);
+      return;
+    }
+    if (t.matches('[data-sm-split-field="role"]')) {
+      const idx = Number(t.dataset.smSplitIdx);
+      const it = S.splitItems[idx];
+      if (it) {
+        const rm = splitRoleMeta(t.value);
+        it.role = rm.value;
+        it.roleLabel = rm.label;
+        it.ownerScope = rm.owner;
+        const saved = S.splitProposal?.savedRoleAssignees?.[rm.value];
+        if (saved && saved.id) {
+          it.assigneeId = saved.id;
+          it.assigneeName = saved.name || saved.id;
+        } else if (rm.owner === 'self' && S.splitProposal?.currentUserId) {
+          it.assigneeId = S.splitProposal.currentUserId;
+          it.assigneeName = S.splitProposal.currentUserName || '';
+        } else {
+          // Clear stale self/previous assignee when switching to a colleague role with no saved default!
+          it.assigneeId = '';
+          it.assigneeName = '';
+        }
+        if (it.createYunxiao) {
+          it.createLocalTask = rm.owner === 'self';
+        }
+        renderTaskSplitModal();
+      }
+      return;
+    }
+    if (t.matches('[data-sm-split-field="assigneeId"]')) {
+      const idx = Number(t.dataset.smSplitIdx);
+      const it = S.splitItems[idx];
+      if (it) {
+        const uid = String(t.value || '');
+        const rm = splitRoleMeta(it.role);
+        const mem = (S.splitProposal?.members || []).find(m => m.id === uid);
+        it.assigneeId = uid;
+        it.assigneeName = mem ? mem.name : (uid ? (t.options?.[t.selectedIndex]?.textContent || uid) : '');
+        if (uid && S.splitProposal?.currentUserId) {
+          it.ownerScope = uid === S.splitProposal.currentUserId ? 'self' : 'other';
+        } else {
+          it.ownerScope = rm.owner;
+        }
+        if (it.createYunxiao && S.splitProposal?.canCreateYunxiao) {
+          it.createLocalTask = it.ownerScope === 'self';
+        }
+        renderTaskSplitModal();
+      }
+      return;
+    }
+    if (t.matches('[data-sm-split-field="workitemCategory"]')) {
+      const idx = Number(t.dataset.smSplitIdx);
+      const it = S.splitItems[idx];
+      if (it) {
+        const cat = t.value === 'Req' ? 'Req' : 'Task';
+        const wt = resolveSplitTypeForCat(S.splitProposal, cat);
+        it.workitemCategory = cat;
+        it.workitemTypeId = wt.id;
+        it.workitemTypeName = wt.name;
+      }
+      return;
+    }
+    if (t.matches('[data-sm-split-toggle]')) {
+      const idx = Number(t.dataset.smSplitIdx);
+      const key = t.dataset.smSplitToggle;
+      const it = S.splitItems[idx];
+      if (it && (key === 'createYunxiao' || key === 'createLocalTask')) {
+        it[key] = Boolean(t.checked);
+        // Never allow both toggles off simultaneously (prevents dead orphan split records)
+        if (!it.createYunxiao && !it.createLocalTask) {
+          if (key === 'createYunxiao') {
+            it.createLocalTask = true;
+          } else if (S.splitProposal?.canCreateYunxiao) {
+            it.createYunxiao = true;
+          } else {
+            it.createLocalTask = true;
+          }
+        }
+        renderTaskSplitModal();
+      }
       return;
     }
 
@@ -6135,6 +6607,7 @@
     loadPreflightReport,
     collectPreflightExtras,
     openTaskSplitModal,
+    renderSplitChildrenSection,
     renderCheckpointAdvisorSlot,
     loadCheckpointAdvice,
     renderReviewWorkbench,

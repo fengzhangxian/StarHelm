@@ -1242,14 +1242,22 @@ type yxMemberCacheEntry struct {
 	fetchedAt time.Time
 }
 
+type yxSplitTypeCacheEntry struct {
+	types             []domain.YunxiaoWorkitemTypeOption
+	defaultTaskTypeID string
+	defaultReqTypeID  string
+	fetchedAt         time.Time
+}
+
 type YunxiaoAdapter struct {
-	memberMu      sync.Mutex
-	memberCache   map[string]yxMemberCacheEntry
-	statusCache   []domain.TaskStatusOption
-	statusCacheAt time.Time
-	curUserID     string
-	curUserName   string
-	curUserAt     time.Time
+	memberMu       sync.Mutex
+	memberCache    map[string]yxMemberCacheEntry
+	splitTypeCache map[string]yxSplitTypeCacheEntry
+	statusCache    []domain.TaskStatusOption
+	statusCacheAt  time.Time
+	curUserID      string
+	curUserName    string
+	curUserAt      time.Time
 }
 
 func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings) (string, string) {
@@ -1605,6 +1613,577 @@ func (y *YunxiaoAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSet
 		task.IsCodeTask = true
 	}
 	return task, nil
+}
+
+// YunxiaoSplitContext provides project members, current user, and valid child work item types for requirement splitting.
+type YunxiaoSplitContext struct {
+	CanCreate         bool
+	OrgID             string
+	ProjectID         string
+	ProjectName       string
+	CurrentUserID     string
+	CurrentUserName   string
+	Members           []domain.TaskMemberOption
+	WorkitemTypes     []domain.YunxiaoWorkitemTypeOption
+	DefaultTaskTypeID string
+	DefaultReqTypeID  string
+}
+
+// CreateLinkedWorkItemRequest describes a child work item to materialize on Yunxiao linked to a parent requirement.
+type CreateLinkedWorkItemRequest struct {
+	Title            string
+	Description      string
+	AssigneeID       string
+	WorkitemCategory string // "Task" (default) | "Req"
+	WorkitemTypeID   string
+}
+
+// CreateLinkedWorkItemResult returns the created Yunxiao work item identity and link mode.
+type CreateLinkedWorkItemResult struct {
+	OrgID            string
+	ProjectID        string
+	ProjectName      string
+	WorkitemID       string
+	SerialNumber     string
+	URL              string
+	Status           string
+	WorkitemTypeID   string
+	WorkitemTypeName string
+	WorkitemCategory string
+	RelationType     string // "PARENT_CHILD" | "ASSOCIATED"
+	RelationWarning  string
+	AssignedToID     string
+	AssignedToName   string
+	FellBackToSelf   bool
+}
+
+// SplitChildStatusUpdate carries refreshed remote status/assignee for a tracked Yunxiao child work item.
+type SplitChildStatusUpdate struct {
+	YunxiaoID    string
+	Status       string
+	AssigneeID   string
+	AssigneeName string
+}
+
+// RequirementSplitAdapter is optionally implemented by adapters supporting linked child work item decomposition (Yunxiao).
+type RequirementSplitAdapter interface {
+	FetchSplitContext(ctx context.Context, cfg domain.AppSettings, parent domain.Task) YunxiaoSplitContext
+	CreateLinkedSubWorkItem(ctx context.Context, cfg domain.AppSettings, parent domain.Task, req CreateLinkedWorkItemRequest) (CreateLinkedWorkItemResult, error)
+	LinkWorkItemDependency(ctx context.Context, cfg domain.AppSettings, orgID, dependentID, prerequisiteID string) error
+	RefreshSplitChildrenStatuses(ctx context.Context, cfg domain.AppSettings, orgID string, children []domain.SplitChildRecord) map[string]SplitChildStatusUpdate
+}
+
+// FetchSplitContext loads project members, current user, and legal Task/Req child work item types on Yunxiao.
+func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSettings, parent domain.Task) YunxiaoSplitContext {
+	var out YunxiaoSplitContext
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" {
+		return out
+	}
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+
+	orgID := strings.TrimSpace(parent.SourceOrgID)
+	if orgID == "" {
+		orgID = strings.TrimSpace(cfg.YunxiaoOrgID)
+	}
+	curUID, curUName := y.currentUser(ctx, cfg)
+	if orgID == "" {
+		if orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{}); err == nil {
+			orgID = strings.TrimSpace(extractJSONField(orgRaw, "lastOrganization", "organizationId", "id"))
+			if curUID == "" {
+				curUID = strings.TrimSpace(extractJSONField(orgRaw, "userId", "id"))
+			}
+		}
+	}
+	if orgID == "" {
+		return out
+	}
+	out.OrgID = orgID
+	out.CurrentUserID = curUID
+	out.CurrentUserName = curUName
+
+	spaceID := strings.TrimSpace(parent.SourceProjectID)
+	spaceName := strings.TrimSpace(parent.SourceProject)
+	if spaceID == "" {
+		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 15}); pErr == nil {
+			projs := parseYunxiaoProjects(projRaw)
+			if len(cfg.IncludedYXProjects) > 0 {
+				allow := toTrimmedSet(cfg.IncludedYXProjects)
+				for _, p := range projs {
+					if allow[p.ID] || allow[p.Name] {
+						spaceID, spaceName = p.ID, p.Name
+						break
+					}
+				}
+			}
+			if spaceID == "" && len(projs) > 0 {
+				spaceID, spaceName = projs[0].ID, projs[0].Name
+			}
+		}
+	}
+	if spaceID == "" {
+		return out
+	}
+	out.ProjectID = spaceID
+	out.ProjectName = spaceName
+	out.CanCreate = true
+
+	var wg sync.WaitGroup
+	var members []domain.TaskMemberOption
+	var subTypes, taskTypes, reqTypes []domain.YunxiaoWorkitemTypeOption
+
+	typeCacheKey := orgID + ":" + spaceID + ":" + strings.TrimSpace(parent.SourceWorkItemTypeID)
+	var cachedTypes yxSplitTypeCacheEntry
+	hasCachedTypes := false
+	y.memberMu.Lock()
+	if y.splitTypeCache != nil {
+		if ce, ok := y.splitTypeCache[typeCacheKey]; ok && time.Since(ce.fetchedAt) < 15*time.Minute && len(ce.types) > 0 {
+			cachedTypes = ce
+			hasCachedTypes = true
+		}
+	}
+	y.memberMu.Unlock()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		projMembers := y.fetchProjectMembers(ctx, cfg, orgID, spaceID)
+		var all []domain.TaskMemberOption
+		if curUID != "" || curUName != "" {
+			// Avoid passing literal "我" as Name because MergeMemberOptions strips generic "我".
+			all = append(all, domain.TaskMemberOption{
+				ID:   fallbackStr(curUID, curUName),
+				Name: fallbackStr(curUName, curUID),
+				Role: "我",
+			})
+		}
+		if parent.SourceAssignee != "" || parent.SourceAssigneeID != "" {
+			all = append(all, domain.TaskMemberOption{
+				ID:   fallbackStr(parent.SourceAssigneeID, parent.SourceAssignee),
+				Name: fallbackStr(parent.SourceAssignee, parent.SourceAssigneeID),
+				Role: "原需求处理人",
+			})
+		}
+		all = append(all, projMembers...)
+		members = MergeMemberOptions(all)
+	}()
+
+	if !hasCachedTypes {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			parentWtID := strings.TrimSpace(parent.SourceWorkItemTypeID)
+			if parentWtID != "" {
+				if rawSub, err := client.CallTool(ctx, "yunxiao__list_work_item_relation_work_item_types", map[string]any{
+					"organizationId": orgID,
+					"workItemTypeId": parentWtID,
+					"relationType":   "SUB",
+				}); err == nil {
+					for _, obj := range decodeJSONObjects(rawSub, "workitemTypes", "items", "data", "result") {
+						id := strAny(obj["id"])
+						if id == "" {
+							continue
+						}
+						cat := normalizeYunxiaoTypeCat(strAny(obj["categoryId"]), strAny(obj["category"]), strAny(obj["name"]))
+						subTypes = append(subTypes, domain.YunxiaoWorkitemTypeOption{
+							ID:       id,
+							Name:     fallbackStr(strAny(obj["name"]), cat),
+							Category: cat,
+						})
+					}
+				}
+			}
+			if rawT, err := client.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
+				"organizationId": orgID,
+				"projectId":      spaceID,
+				"category":       "Task",
+			}); err == nil {
+				for _, obj := range decodeJSONObjects(rawT, "workitemTypes", "items", "data", "result") {
+					if id := strAny(obj["id"]); id != "" {
+						taskTypes = append(taskTypes, domain.YunxiaoWorkitemTypeOption{
+							ID:       id,
+							Name:     fallbackStr(strAny(obj["name"]), "任务"),
+							Category: "Task",
+						})
+					}
+				}
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+			if rawR, err := client.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
+				"organizationId": orgID,
+				"projectId":      spaceID,
+				"category":       "Req",
+			}); err == nil {
+				for _, obj := range decodeJSONObjects(rawR, "workitemTypes", "items", "data", "result") {
+					if id := strAny(obj["id"]); id != "" {
+						reqTypes = append(reqTypes, domain.YunxiaoWorkitemTypeOption{
+							ID:       id,
+							Name:     fallbackStr(strAny(obj["name"]), "需求"),
+							Category: "Req",
+						})
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	out.Members = members
+	if hasCachedTypes {
+		out.WorkitemTypes = append([]domain.YunxiaoWorkitemTypeOption(nil), cachedTypes.types...)
+		out.DefaultTaskTypeID = cachedTypes.defaultTaskTypeID
+		out.DefaultReqTypeID = cachedTypes.defaultReqTypeID
+		return out
+	}
+
+	seenType := map[string]bool{}
+	addType := func(opt domain.YunxiaoWorkitemTypeOption) {
+		if opt.ID == "" || seenType[opt.ID] {
+			return
+		}
+		seenType[opt.ID] = true
+		out.WorkitemTypes = append(out.WorkitemTypes, opt)
+		if opt.Category == "Task" && out.DefaultTaskTypeID == "" {
+			out.DefaultTaskTypeID = opt.ID
+		}
+		if opt.Category == "Req" && out.DefaultReqTypeID == "" {
+			out.DefaultReqTypeID = opt.ID
+		}
+	}
+	// Prefer parent-compatible SUB workitem types first (Task first, then Req), then project-wide Task/Req types.
+	for _, opt := range subTypes {
+		if opt.Category == "Task" {
+			addType(opt)
+		}
+	}
+	for _, opt := range taskTypes {
+		addType(opt)
+	}
+	for _, opt := range subTypes {
+		if opt.Category == "Req" {
+			addType(opt)
+		}
+	}
+	for _, opt := range reqTypes {
+		addType(opt)
+	}
+	if len(out.WorkitemTypes) > 0 {
+		y.memberMu.Lock()
+		if y.splitTypeCache == nil {
+			y.splitTypeCache = map[string]yxSplitTypeCacheEntry{}
+		}
+		y.splitTypeCache[typeCacheKey] = yxSplitTypeCacheEntry{
+			types:             append([]domain.YunxiaoWorkitemTypeOption(nil), out.WorkitemTypes...),
+			defaultTaskTypeID: out.DefaultTaskTypeID,
+			defaultReqTypeID:  out.DefaultReqTypeID,
+			fetchedAt:         time.Now(),
+		}
+		y.memberMu.Unlock()
+	}
+	return out
+}
+
+func normalizeYunxiaoTypeCat(catID, cat, name string) string {
+	s := strings.ToLower(strings.TrimSpace(catID + " " + cat + " " + name))
+	switch {
+	case strings.Contains(s, "task") || strings.Contains(s, "任务"):
+		return "Task"
+	case strings.Contains(s, "req") || strings.Contains(s, "需求") || strings.Contains(s, "story") || strings.Contains(s, "feature"):
+		return "Req"
+	case strings.Contains(s, "bug") || strings.Contains(s, "缺陷"):
+		return "Bug"
+	default:
+		return "Task"
+	}
+}
+
+// CreateLinkedSubWorkItem creates a Yunxiao work item in the same project and guarantees visibility on the original
+// requirement via parentId (子工作项) with automatic fallback to create_workitem_relation_record(ASSOCIATED).
+func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain.AppSettings, parent domain.Task, req CreateLinkedWorkItemRequest) (CreateLinkedWorkItemResult, error) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" {
+		return CreateLinkedWorkItemResult{}, errors.New("未配置云效 MCP")
+	}
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
+
+	orgID := strings.TrimSpace(parent.SourceOrgID)
+	if orgID == "" {
+		orgID = strings.TrimSpace(cfg.YunxiaoOrgID)
+	}
+	curUID, curUName := y.currentUser(ctx, cfg)
+	if orgID == "" {
+		orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
+		if err != nil {
+			return CreateLinkedWorkItemResult{}, fmt.Errorf("获取云效组织失败: %w", err)
+		}
+		orgID = strings.TrimSpace(extractJSONField(orgRaw, "lastOrganization", "organizationId", "id"))
+		if curUID == "" {
+			curUID = strings.TrimSpace(extractJSONField(orgRaw, "userId", "id"))
+		}
+	}
+	if orgID == "" {
+		return CreateLinkedWorkItemResult{}, errors.New("无法解析云效组织 ID")
+	}
+
+	spaceID := strings.TrimSpace(parent.SourceProjectID)
+	spaceName := strings.TrimSpace(parent.SourceProject)
+	if spaceID == "" {
+		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 15}); pErr == nil {
+			projs := parseYunxiaoProjects(projRaw)
+			if len(cfg.IncludedYXProjects) > 0 {
+				allow := toTrimmedSet(cfg.IncludedYXProjects)
+				for _, p := range projs {
+					if allow[p.ID] || allow[p.Name] {
+						spaceID, spaceName = p.ID, p.Name
+						break
+					}
+				}
+			}
+			if spaceID == "" && len(projs) > 0 {
+				spaceID, spaceName = projs[0].ID, projs[0].Name
+			}
+		}
+	}
+	if spaceID == "" {
+		return CreateLinkedWorkItemResult{}, errors.New("未找到目标云效项目")
+	}
+
+	cat := strings.TrimSpace(req.WorkitemCategory)
+	if cat != "Req" && cat != "Task" {
+		cat = "Task"
+	}
+	wtID := strings.TrimSpace(req.WorkitemTypeID)
+	wtName := ""
+	if wtID == "" {
+		if wtRaw, wErr := client.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
+			"organizationId": orgID,
+			"projectId":      spaceID,
+			"category":       cat,
+		}); wErr == nil {
+			if objs := decodeJSONObjects(wtRaw, "workitemTypes", "items", "data", "result"); len(objs) > 0 {
+				wtID = strAny(objs[0]["id"])
+				wtName = strAny(objs[0]["name"])
+			}
+		}
+		if wtID == "" && cat != "Task" {
+			if wtRaw, wErr := client.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
+				"organizationId": orgID,
+				"projectId":      spaceID,
+				"category":       "Task",
+			}); wErr == nil {
+				if objs := decodeJSONObjects(wtRaw, "workitemTypes", "items", "data", "result"); len(objs) > 0 {
+					wtID = strAny(objs[0]["id"])
+					wtName = strAny(objs[0]["name"])
+					cat = "Task"
+				}
+			}
+		}
+	}
+	if wtID == "" {
+		return CreateLinkedWorkItemResult{}, errors.New("无法获取云效工作项类型 ID")
+	}
+
+	assignedTo := strings.TrimSpace(req.AssigneeID)
+	fellBackToSelf := false
+	if assignedTo == "" {
+		assignedTo = curUID
+		fellBackToSelf = curUID != ""
+	}
+	if assignedTo == "" {
+		return CreateLinkedWorkItemResult{}, errors.New("未指定负责人且无法获取当前云效用户 ID")
+	}
+
+	parentExtID := ""
+	if parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.ExternalID) != "" {
+		parentExtID = strings.TrimSpace(parent.ExternalID)
+	}
+
+	baseArgs := map[string]any{
+		"organizationId": orgID,
+		"spaceId":        spaceID,
+		"subject":        strings.TrimSpace(req.Title),
+		"workitemTypeId": wtID,
+		"assignedTo":     assignedTo,
+		"formatType":     "MARKDOWN",
+	}
+	if strings.TrimSpace(req.Description) != "" {
+		baseArgs["description"] = req.Description
+	}
+
+	var raw string
+	var err error
+	relType := ""
+	if parentExtID != "" {
+		argsWithParent := make(map[string]any, len(baseArgs)+1)
+		for k, v := range baseArgs {
+			argsWithParent[k] = v
+		}
+		argsWithParent["parentId"] = parentExtID
+		raw, err = client.CallTool(ctx, "yunxiao__create_work_item", argsWithParent)
+		if err == nil {
+			relType = "PARENT_CHILD"
+		} else if shouldFallbackYunxiaoParentID(ctx, err) {
+			// Only fall back without parentId on hierarchy/parent validation errors, NEVER on timeout/auth/network errors (prevents duplicate creation!)
+			raw, err = client.CallTool(ctx, "yunxiao__create_work_item", baseArgs)
+		}
+	} else {
+		raw, err = client.CallTool(ctx, "yunxiao__create_work_item", baseArgs)
+	}
+	if err != nil {
+		return CreateLinkedWorkItemResult{}, fmt.Errorf("创建云效子工作项失败: %w", err)
+	}
+
+	out := CreateLinkedWorkItemResult{
+		OrgID:            orgID,
+		ProjectID:        spaceID,
+		ProjectName:      spaceName,
+		Status:           "待处理",
+		WorkitemTypeID:   wtID,
+		WorkitemTypeName: fallbackStr(wtName, map[string]string{"Task": "任务", "Req": "需求"}[cat]),
+		WorkitemCategory: cat,
+		RelationType:     relType,
+		AssignedToID:     assignedTo,
+		FellBackToSelf:   fellBackToSelf,
+	}
+	if fellBackToSelf && curUName != "" {
+		out.AssignedToName = curUName
+	}
+	objs := decodeJSONObjects(raw, "workitem", "data", "result")
+	if len(objs) > 0 {
+		out.WorkitemID = strAny(objs[0]["id"])
+		out.SerialNumber = strAny(objs[0]["serialNumber"])
+		if st := extractObjectName(objs[0]["status"], objs[0]["statusName"]); st != "" {
+			out.Status = st
+		}
+		if tn := extractObjectName(objs[0]["workitemType"], objs[0]["workitemTypeName"]); tn != "" {
+			out.WorkitemTypeName = tn
+		}
+		if an := extractObjectName(objs[0]["assignedTo"], objs[0]["assignee"]); an != "" {
+			out.AssignedToName = an
+		}
+	}
+	if out.WorkitemID == "" {
+		out.WorkitemID = strings.TrimSpace(extractJSONField(raw, "id", "workitemId"))
+	}
+	if out.WorkitemID == "" {
+		return out, errors.New("云效未返回新建工作项 ID")
+	}
+	out.URL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", spaceID, out.WorkitemID)
+
+	// If parentId fallback occurred, establish an explicit ASSOCIATED relation on Yunxiao so the original requirement displays it.
+	if parentExtID != "" && out.RelationType == "" {
+		if _, relErr := client.CallTool(ctx, "yunxiao__create_workitem_relation_record", map[string]any{
+			"organizationId":    orgID,
+			"workItemId":        parentExtID,
+			"relatedWorkItemId": out.WorkitemID,
+			"relationType":      "ASSOCIATED",
+		}); relErr == nil {
+			out.RelationType = "ASSOCIATED"
+		} else {
+			out.RelationWarning = fmt.Sprintf("工作项已建但自动关联原需求失败: %v", relErr)
+		}
+	}
+	return out, nil
+}
+
+func shouldFallbackYunxiaoParentID(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	// Never retry creation without parentId on timeout, auth, rate-limit, or transport failure (risks duplicate work items!)
+	for _, block := range []string{"deadline", "timeout", "timed out", "canceled", "cancelled", "401", "403", "unauthorized", "forbidden", "connection refused", "eof", "502", "503", "504", "rate limit", "too many"} {
+		if strings.Contains(low, block) {
+			return false
+		}
+	}
+	return true
+}
+
+// LinkWorkItemDependency records a DEPEND_ON relation between two Yunxiao subtasks.
+func (y *YunxiaoAdapter) LinkWorkItemDependency(ctx context.Context, cfg domain.AppSettings, orgID, dependentID, prerequisiteID string) error {
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" || orgID == "" || dependentID == "" || prerequisiteID == "" || dependentID == prerequisiteID {
+		return nil
+	}
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+	_, err := client.CallTool(ctx, "yunxiao__create_workitem_relation_record", map[string]any{
+		"organizationId":    orgID,
+		"workItemId":        dependentID,
+		"relatedWorkItemId": prerequisiteID,
+		"relationType":      "DEPEND_ON",
+	})
+	return err
+}
+
+// RefreshSplitChildrenStatuses fetches live Yunxiao status and assignee for tracked split subtasks.
+func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg domain.AppSettings, orgID string, children []domain.SplitChildRecord) map[string]SplitChildStatusUpdate {
+	res := make(map[string]SplitChildStatusUpdate)
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" || len(children) == 0 {
+		return res
+	}
+	client := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+	if orgID == "" {
+		for _, ch := range children {
+			if strings.TrimSpace(ch.YunxiaoOrgID) != "" {
+				orgID = strings.TrimSpace(ch.YunxiaoOrgID)
+				break
+			}
+		}
+	}
+	if orgID == "" {
+		orgID = strings.TrimSpace(cfg.YunxiaoOrgID)
+	}
+	if orgID == "" {
+		if orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{}); err == nil {
+			orgID = strings.TrimSpace(extractJSONField(orgRaw, "lastOrganization", "organizationId", "id"))
+		}
+	}
+	if orgID == "" {
+		return res
+	}
+	var mu sync.Mutex
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, ch := range children {
+		yxID := strings.TrimSpace(ch.YunxiaoID)
+		if yxID == "" {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(id string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
+				"organizationId": orgID,
+				"workItemId":     id,
+			})
+			if err != nil {
+				return
+			}
+			objs := decodeJSONObjects(rawWI, "workitem", "data", "result")
+			if len(objs) == 0 {
+				return
+			}
+			wi := objs[0]
+			upd := SplitChildStatusUpdate{
+				YunxiaoID:    id,
+				Status:       extractObjectName(wi["status"], wi["statusName"]),
+				AssigneeID:   extractObjectID(wi["assignedTo"], wi["assignee"]),
+				AssigneeName: extractObjectName(wi["assignedTo"], wi["assignee"]),
+			}
+			mu.Lock()
+			res[id] = upd
+			mu.Unlock()
+		}(yxID)
+	}
+	wg.Wait()
+	return res
 }
 
 // UpdateRemoteTask pushes subject/description/status/assignedTo edits back to Yunxiao for two-way sync.

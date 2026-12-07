@@ -2574,6 +2574,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
+    const splitSig = (t.splitChildren || []).map(c => `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.syncError || ''}`).join('|');
     const qmSig = computeQueueSig(t);
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
@@ -2594,7 +2595,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.workspacePath || '', t.repo || '', t.branchName || '',
       t.mode || '', t.model || '', t.effort || '', t.sandbox || '',
       (isLiveTermView && t.st === 'running') ? '' : t.summary, t.verifyResult, fileSig,
-      cmtSig, mediaSig, attSig, subSig, qmSig, (isLiveTermView && t.st === 'running') ? '' : stSig,
+      cmtSig, mediaSig, attSig, subSig, splitSig, qmSig, (isLiveTermView && t.st === 'running') ? '' : stSig,
       isLiveTermView ? 0 : (t.steps?.length || 0),
       isLiveTermView ? '' : (lastStep ? `${lastStep.id || ''}:${lastStep.ts || ''}:${lastStep.title || ''}` : ''),
       t.liveScreen ? 1 : 0,
@@ -9677,6 +9678,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>` : '');
     bodyEl.innerHTML = `
       ${renderProvenanceStrip(taskObj)}
+      ${window.StarHelmSmart?.renderSplitChildrenSection?.(taskObj, { compact: false }) || ''}
       ${renderTaskRequirementHTML(taskObj, { compact: false })}
       ${renderSourceMediaSection(taskObj)}
       ${commentsHtml}`;
@@ -9983,6 +9985,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <div class="inbox-sheet">
                 ${window.StarHelmSmart?.renderInboxSmartStrip?.(t) || ''}
                 ${renderProvenanceStrip(t)}
+                ${window.StarHelmSmart?.renderSplitChildrenSection?.(t, { compact: false }) || ''}
                 <div class="sheet-sec">
                   <h4>已解析来源上下文</h4>
                   <dl class="kv-table">
@@ -10506,8 +10509,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isDesktopBay = t.bay === 'orca' || t.bay === 't3code';
     return `
       ${renderExecutionListSection(t)}
+      ${window.StarHelmSmart?.renderSplitChildrenSection?.(t, { compact: true }) || ''}
       <div class="insp-sec">
-        <div class="insp-hd"><span>需求内容</span><button type="button" class="sb-mini-act" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、附件图与评论">放大查看</button></div>
+        <div class="insp-hd"><span>需求内容</span><div style="display:flex;gap:4px"><button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="识别 APP / 算法 / 后端职能并拆分云效子单">智能拆单</button><button type="button" class="sb-mini-act" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、附件图与评论">放大查看</button></div></div>
         ${renderTaskRequirementHTML(t, { compact: true })}
       </div>
       <div class="insp-sec">
@@ -15081,16 +15085,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (jumpTaskBtn) {
       const tid = jumpTaskBtn.dataset.jumpTask;
       if (tid) {
-        saveDrafts();
         const item = (ui.snap?.tasks || []).find(x => x.id === tid);
-        if (item) {
-          if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; }
-          else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; }
-          else if (item.st === 'shelved') { ui.showShelved = true; }
-          else if (item.st === 'inbox') { ui.showInbox = true; }
-          else if (item.st === 'running' || item.st === 'queued') { ui.showActive = true; }
-          else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') { ui.showAttn = true; }
+        if (!item) {
+          toast('目标子任务已不在当前列表中');
+          return;
         }
+        saveDrafts();
+        if ($('#taskReqModal')?.classList.contains('open')) closeModalLayer($('#taskReqModal'));
+        if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; }
+        else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; }
+        else if (item.st === 'shelved') { ui.showShelved = true; }
+        else if (item.st === 'inbox') { ui.showInbox = true; }
+        else if (item.st === 'running' || item.st === 'queued') { ui.showActive = true; }
+        else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') { ui.showAttn = true; }
         ui.selectedId = tid;
         activatePanel('tasks');
       }
@@ -28019,7 +28026,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast,
-    activatePanel, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal,
+    activatePanel, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
     saveDrafts, runGuardedAction, loadAutomationsData, humanizeErrorText,

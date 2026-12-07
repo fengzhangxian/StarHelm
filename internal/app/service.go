@@ -159,6 +159,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				f := next.EffectiveFeatures()
 				next.Features = &f
 			}
+			// Preserve remembered per-role split assignees when saving unrelated settings tabs
+			if next.SplitRoleAssignees == nil && len(cur.SplitRoleAssignees) > 0 {
+				next.SplitRoleAssignees = cur.SplitRoleAssignees
+			}
 			// Never allow disabling all station capabilities when no custom agents are configured (prevents 0-station lockout).
 			if !next.Features.CloudAIStation && !next.Features.CLIStations && len(next.CustomAgents) == 0 {
 				next.Features.CloudAIStation = true
@@ -2255,6 +2259,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID string `json:"taskId"`
 			UseAI  *bool  `json:"useAi"`
+			Mode   string `json:"mode"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2263,7 +2268,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if p.UseAI != nil {
 			useAI = *p.UseAI
 		}
-		return s.sched.SplitTaskProposal(ctx, p.TaskID, useAI)
+		return s.sched.SplitTaskProposalWithMode(ctx, p.TaskID, useAI, p.Mode)
 
 	case "applyTaskSplit":
 		var p struct {
@@ -2273,12 +2278,77 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		created, err := s.sched.ApplyTaskSplit(ctx, p.TaskID, p.Items)
+		res, err := s.sched.ApplyTaskSplitEx(ctx, p.TaskID, p.Items)
 		if err != nil {
 			return nil, err
 		}
 		snap, _ := s.sched.Snapshot(ctx)
-		return map[string]any{"created": created, "snapshot": snap}, nil
+		return map[string]any{
+			"created":        res.CreatedLocal,
+			"splitChildren":  res.SplitChildren,
+			"yunxiaoCreated": res.YunxiaoCreated,
+			"yunxiaoFailed":  res.YunxiaoFailed,
+			"warnings":       res.Warnings,
+			"snapshot":       snap,
+		}, nil
+
+	case "refreshSplitChildren":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		children, updatedCount, err := s.sched.RefreshSplitChildren(ctx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"splitChildren": children, "updatedCount": updatedCount, "snapshot": snap}, nil
+
+	case "retrySplitChildYunxiao":
+		var p struct {
+			TaskID  string `json:"taskId"`
+			ChildID string `json:"childId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		child, err := s.sched.RetrySplitChildYunxiao(ctx, p.TaskID, p.ChildID)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"child": child, "snapshot": snap}, nil
+
+	case "removeSplitChild":
+		var p struct {
+			TaskID  string `json:"taskId"`
+			ChildID string `json:"childId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		children, err := s.sched.RemoveSplitChild(ctx, p.TaskID, p.ChildID)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"splitChildren": children, "snapshot": snap}, nil
+
+	case "clearSplitRoleAssignee":
+		var p struct {
+			Role string `json:"role"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		saved, err := s.sched.ClearSplitRoleAssignee(ctx, p.Role)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"savedRoleAssignees": saved, "snapshot": snap}, nil
 
 	case "adviseCheckpoint":
 		var p struct {

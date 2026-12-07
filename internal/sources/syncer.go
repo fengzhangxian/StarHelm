@@ -136,6 +136,51 @@ func (s *Syncer) CreateRemoteTask(ctx context.Context, cfg domain.AppSettings, t
 	return task, fmt.Errorf("未找到来源 %s 的同步适配器", targetAdapterID)
 }
 
+func (s *Syncer) splitAdapter() RequirementSplitAdapter {
+	for _, a := range s.adapters {
+		if sa, ok := a.(RequirementSplitAdapter); ok {
+			return sa
+		}
+	}
+	return nil
+}
+
+// FetchSplitContext loads Yunxiao project members, current user, and legal child work item types for requirement splitting.
+func (s *Syncer) FetchSplitContext(ctx context.Context, cfg domain.AppSettings, parent domain.Task) YunxiaoSplitContext {
+	sa := s.splitAdapter()
+	if sa == nil {
+		return YunxiaoSplitContext{}
+	}
+	return sa.FetchSplitContext(ctx, cfg, parent)
+}
+
+// CreateLinkedSubWorkItem materializes a Yunxiao child work item linked to the original parent requirement.
+func (s *Syncer) CreateLinkedSubWorkItem(ctx context.Context, cfg domain.AppSettings, parent domain.Task, req CreateLinkedWorkItemRequest) (CreateLinkedWorkItemResult, error) {
+	sa := s.splitAdapter()
+	if sa == nil {
+		return CreateLinkedWorkItemResult{}, fmt.Errorf("未注册云效拆单适配器")
+	}
+	return sa.CreateLinkedSubWorkItem(ctx, cfg, parent, req)
+}
+
+// LinkWorkItemDependency links two Yunxiao work items with a DEPEND_ON relation.
+func (s *Syncer) LinkWorkItemDependency(ctx context.Context, cfg domain.AppSettings, orgID, dependentID, prerequisiteID string) error {
+	sa := s.splitAdapter()
+	if sa == nil {
+		return nil
+	}
+	return sa.LinkWorkItemDependency(ctx, cfg, orgID, dependentID, prerequisiteID)
+}
+
+// RefreshSplitChildrenStatuses queries live Yunxiao status & assignee for tracked split subtasks.
+func (s *Syncer) RefreshSplitChildrenStatuses(ctx context.Context, cfg domain.AppSettings, orgID string, children []domain.SplitChildRecord) map[string]SplitChildStatusUpdate {
+	sa := s.splitAdapter()
+	if sa == nil {
+		return nil
+	}
+	return sa.RefreshSplitChildrenStatuses(ctx, cfg, orgID, children)
+}
+
 // IsPureNativeDingTalk reports whether a DingTalk task was ingested purely via native dws (no Dida365 backing project/task).
 func IsPureNativeDingTalk(task domain.Task) bool {
 	if task.Source != domain.SourceDingTalkDida {
@@ -403,10 +448,51 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 		return st, nil
 	}
 
+	// Pre-load existing tasks to protect collaboration-only split subtasks (assigned to colleagues)
+	// from polluting the user's inbox even when YunxiaoScope includes "created_self"/"both"/"all",
+	// and to opportunistically keep parent.SplitChildren statuses fresh during normal sync.
+	existingBefore, _ := s.store.ListTasksLight(ctx)
+	collabOnlyParentByYXID := map[string]string{}
+	trackedSplitLocalIDs := map[string]bool{}
+	for _, ex := range existingBefore {
+		for _, ch := range ex.SplitChildren {
+			if ch.LocalTaskID != "" {
+				trackedSplitLocalIDs[ch.LocalTaskID] = true
+			} else if a.ID() == "yunxiao" && strings.TrimSpace(ch.YunxiaoID) != "" {
+				collabOnlyParentByYXID[strings.TrimSpace(ch.YunxiaoID)] = ex.ID
+			}
+		}
+	}
+
 	seen := map[string]bool{}
 	var newlyAdded []domain.Task
+	nowSync := time.Now().UTC()
 	for _, incoming := range res.Tasks {
 		seen[incoming.ExternalID] = true
+		if parentID, isCollabOnly := collabOnlyParentByYXID[strings.TrimSpace(incoming.ExternalID)]; isCollabOnly {
+			// Do NOT import colleague-assigned collaboration subtasks into user's inbox; update parent traceability instead.
+			_, _ = s.store.UpdateTask(ctx, parentID, func(par *domain.Task) (bool, error) {
+				changed := false
+				for i := range par.SplitChildren {
+					if strings.TrimSpace(par.SplitChildren[i].YunxiaoID) == strings.TrimSpace(incoming.ExternalID) {
+						if incoming.SourceStatus != "" && par.SplitChildren[i].YunxiaoStatus != incoming.SourceStatus {
+							par.SplitChildren[i].YunxiaoStatus = incoming.SourceStatus
+							changed = true
+						}
+						if incoming.SourceAssignee != "" && par.SplitChildren[i].AssigneeName != incoming.SourceAssignee {
+							par.SplitChildren[i].AssigneeName = incoming.SourceAssignee
+							changed = true
+						}
+						if changed {
+							tCopy := nowSync
+							par.SplitChildren[i].StatusUpdatedAt = &tCopy
+						}
+					}
+				}
+				return changed, nil
+			})
+			continue
+		}
 		created, saved, err := s.upsertIncoming(ctx, incoming)
 		if err != nil {
 			st.LastError = err.Error()
@@ -446,6 +532,10 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			// Grace period (2 min) for freshly created StarHelm DingTalk tasks before their first Dida sync round-trip
 			// so cloud indexing lag never flash-archives a brand-new DingTalk task (without blocking filter pruning on synced tasks).
 			if a.ID() == "dida365" && ex.DingTalkAnchor != "" && ex.LastSyncedAt == nil && !ex.CreatedAt.IsZero() && time.Since(ex.CreatedAt) < 2*time.Minute {
+				continue
+			}
+			// Grace period (2 min) for freshly created Yunxiao split subtasks in StatusInbox before Yunxiao search index catches up
+			if a.ID() == "yunxiao" && trackedSplitLocalIDs[ex.ID] && ex.Status == domain.StatusInbox && ex.LastSyncedAt == nil && !ex.CreatedAt.IsZero() && time.Since(ex.CreatedAt) < 2*time.Minute {
 				continue
 			}
 			// Native StarHelm-created DingTalk tasks (having DingTalkAnchor) should NOT be auto-archived merely because

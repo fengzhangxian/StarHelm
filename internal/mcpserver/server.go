@@ -541,31 +541,64 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "split_task_proposal",
-			Description: "利用 AI 将大型复杂任务拆分为可执行、带依赖关系的子任务建议方案。",
+			Description: "利用 AI 将产品需求或复杂任务拆分为跨职能（APP/算法/后端/前端）协作子单或本地执行步骤，并自动拉取云效成员与合法子工作项类型。",
 			InputSchema: objSchema(map[string]any{
 				"taskId": map[string]any{"type": "string"},
 				"useAi":  map[string]any{"type": "boolean", "description": "默认 true"},
+				"mode":   map[string]any{"type": "string", "description": "可选：requirement（产品需求多端协作拆解）或 steps（本地步骤拆解）；留空自动判断"},
 			}, []string{"taskId"}),
 		},
 		{
 			Name:        "apply_task_split",
-			Description: "应用任务拆解方案，在星舵中批量创建子任务并自动建立前置依赖链。",
+			Description: "应用需求/任务拆解方案：批量创建关联原需求的云效子单（父子挂载 + DEPEND_ON 依赖）及/或本地待派发子任务，并在原需求下记录协作追踪。",
 			InputSchema: objSchema(map[string]any{
-				"taskId": map[string]any{"type": "string", "description": "父任务 ID"},
+				"taskId": map[string]any{"type": "string", "description": "父需求/父任务 ID"},
 				"items": map[string]any{
 					"type": "array",
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"title":          map[string]any{"type": "string"},
-							"description":    map[string]any{"type": "string"},
-							"acceptance":     map[string]any{"type": "string"},
-							"dependsOnIndex": map[string]any{"type": "integer", "description": "-1 表示独立；>=0 表示依赖 items 中对应下标子任务"},
+							"title":            map[string]any{"type": "string"},
+							"description":      map[string]any{"type": "string"},
+							"acceptance":       map[string]any{"type": "string"},
+							"rationale":        map[string]any{"type": "string"},
+							"role":             map[string]any{"type": "string", "description": "app | algorithm | backend_self | backend_other | frontend | qa"},
+							"ownerScope":       map[string]any{"type": "string", "description": "self | other"},
+							"assigneeId":       map[string]any{"type": "string"},
+							"assigneeName":     map[string]any{"type": "string"},
+							"createYunxiao":    map[string]any{"type": "boolean"},
+							"createLocalTask":  map[string]any{"type": "boolean"},
+							"workitemCategory": map[string]any{"type": "string", "description": "Task（推荐）或 Req"},
+							"workitemTypeId":   map[string]any{"type": "string"},
+							"dependsOnIndex":   map[string]any{"type": "integer", "description": "-1 表示独立；>=0 表示依赖 items 中对应下标子任务（支持前向/后向依赖）"},
 						},
 						"required": []string{"title"},
 					},
 				},
 			}, []string{"taskId", "items"}),
+		},
+		{
+			Name:        "refresh_split_children",
+			Description: "刷新某需求下所有已拆分云效子单的实时状态与负责人。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string", "description": "父需求任务 ID"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "retry_split_child_yunxiao",
+			Description: "对单条云效建单失败的拆分子单发起重试（不重复创建已成功的兄弟子单）。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":  map[string]any{"type": "string", "description": "父需求任务 ID"},
+				"childId": map[string]any{"type": "string", "description": "拆分子单记录 ID"},
+			}, []string{"taskId", "childId"}),
+		},
+		{
+			Name:        "remove_split_child",
+			Description: "从父需求的拆分子单追踪记录中移除一条已废弃或失败的子单记录。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":  map[string]any{"type": "string", "description": "父需求任务 ID"},
+				"childId": map[string]any{"type": "string", "description": "拆分子单记录 ID"},
+			}, []string{"taskId", "childId"}),
 		},
 		{
 			Name:        "parse_quick_capture",
@@ -1575,6 +1608,12 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		return s.proxyAction(ctx, "splitTaskProposal", args)
 	case "apply_task_split":
 		return s.proxyAction(ctx, "applyTaskSplit", args)
+	case "refresh_split_children":
+		return s.proxyAction(ctx, "refreshSplitChildren", args)
+	case "retry_split_child_yunxiao":
+		return s.proxyAction(ctx, "retrySplitChildYunxiao", args)
+	case "remove_split_child":
+		return s.proxyAction(ctx, "removeSplitChild", args)
 	case "parse_quick_capture":
 		return s.proxyAction(ctx, "parseQuickCapture", args)
 	case "generate_close_comment":
