@@ -4035,7 +4035,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       parts.push(`<span class="sb-split-pill is-parent" title="该原需求已拆出 ${splitCnt} 条子单">已拆 ${splitCnt}</span>`);
     } else if (t.splitReviewed) {
       const skipTip = `${t.splitReviewNote || '已标记不拆，直接使用原需求单开发'} · 点击撤销为未拆分`;
-      parts.push(`<button type="button" class="sb-split-pill is-skip" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="0" title="${esc(skipTip)}">✓ 不拆 · 用原单 ×</button>`);
+      parts.push(`<button type="button" class="sb-split-pill is-skip" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="0" title="${esc(skipTip)}">✓ 不拆 ×</button>`);
     }
     return parts.join('');
   }

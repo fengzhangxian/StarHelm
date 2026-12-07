@@ -61,6 +61,7 @@
     spark:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>',
     undo:      '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>',
     refresh:   '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
+    check:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
     close:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
   };
   async function runGuarded(key, btn, fn, loadingLabel) {
@@ -1193,22 +1194,22 @@
     const isSplitReviewed = Boolean(t.splitReviewed && splitChildCnt === 0 && !splitOrigin);
     const originChipHtml = splitOrigin
       ? (splitOrigin.parentTaskId
-        ? `<button type="button" class="sm-split-origin-chip is-link" data-sm-jump-task="${esc(splitOrigin.parentTaskId)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击跳回原需求`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''}</button>`
+        ? `<button type="button" class="sm-split-origin-chip is-link" data-sm-jump-task="${esc(splitOrigin.parentTaskId)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击跳回原需求`)}">↳ ${splitOrigin.parentSerial ? `拆自 ${esc(splitOrigin.parentSerial)}` : '来自拆单'}</button>`
         : splitOrigin.parentUrl
-          ? `<button type="button" class="sm-split-origin-chip is-link" data-open-url="${esc(splitOrigin.parentUrl)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击打开原需求`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''} ↗</button>`
-          : `<span class="sm-split-origin-chip" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''}</span>`)
+          ? `<button type="button" class="sm-split-origin-chip is-link" data-open-url="${esc(splitOrigin.parentUrl)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击打开原需求`)}">↳ ${splitOrigin.parentSerial ? `拆自 ${esc(splitOrigin.parentSerial)}` : '来自拆单'} ↗</button>`
+          : `<span class="sm-split-origin-chip" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}`)}">↳ ${splitOrigin.parentSerial ? `拆自 ${esc(splitOrigin.parentSerial)}` : '来自拆单'}</span>`)
       : '';
     const splitReviewedHtml = isSplitReviewed
-      ? `<span class="sm-split-skip-chip" title="${esc(t.splitReviewNote || '已标记不拆，直接使用原需求单开发')}">✓ 已标不拆（用原单）<button type="button" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="0" title="撤销「不拆」标记，恢复为未拆分">×</button></span>`
+      ? `<span class="sm-split-skip-chip" title="${esc(t.splitReviewNote || '已标记不拆，直接使用原需求单开发')}">✓ 不拆<button type="button" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="0" title="撤销「不拆」标记，恢复为未拆分">×</button></span>`
       : (!splitOrigin && splitChildCnt === 0
-          ? `<button type="button" class="btn sm-mini-btn" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="1" data-sm-reviewed-note="仅本人开发，直接用原需求单" title="无需拆子单（如仅需本人开发）时直接标记「不拆」，可随时撤销">标记不拆</button>`
+          ? `<button type="button" class="btn sm-mini-btn" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="1" data-sm-reviewed-note="仅本人开发，直接用原需求单" title="无需拆子单（如仅需本人开发）时直接标记「不拆」，用原需求单开发，可随时撤销">${SM_ICONS.check}<span>不拆</span></button>`
           : '');
     const splitBtnLabel = splitOrigin
-      ? (splitChildCnt > 0 ? `继续细拆 (${splitChildCnt})` : '再次细拆')
-      : (splitChildCnt > 0 ? `继续拆单 (已拆 ${splitChildCnt})` : (isSplitReviewed ? '仍要拆单' : 'AI 智能拆单'));
+      ? (splitChildCnt > 0 ? `细拆 (${splitChildCnt})` : '细拆')
+      : (splitChildCnt > 0 ? `继续拆 (${splitChildCnt})` : '拆单');
     const splitBtnTitle = splitOrigin
       ? '该任务已由原需求拆分而来，通常无需重复拆单；如确需进一步细拆仍可点击'
-      : (splitChildCnt > 0 ? `已拆出 ${splitChildCnt} 条子单，点击可补充拆解` : (isSplitReviewed ? '已标记不拆，如需要仍可打开 AI 智能拆单' : '识别 APP / 算法 / 后端职能并拆分云效子单'));
+      : (splitChildCnt > 0 ? `已拆出 ${splitChildCnt} 条子单，点击可补充拆解` : (isSplitReviewed ? '已标记不拆，如需要仍可打开 AI 智能拆单' : 'AI 智能拆单：识别 APP / 算法 / 后端职能并拆分云效子单'));
 
     return `
       <div class="sm-inbox-strip" data-sm-inbox-strip="${esc(t.id)}">
@@ -1217,8 +1218,8 @@
           ${originChipHtml}
           <button type="button" class="btn sm-mini-btn${(splitOrigin || isSplitReviewed) ? ' is-split-secondary' : ''}" data-sm-open-split="${esc(t.id)}" title="${esc(splitBtnTitle)}">${SM_ICONS.spark}<span>${esc(splitBtnLabel)}</span></button>
           ${splitReviewedHtml}
-          <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : `${SM_ICONS.search}<span>需求体检</span>`}</button>
-          <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}">${SM_ICONS.link}<span>设置前置依赖</span></button>
+          <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}" title="AI 需求体检：检查清晰度与缺失信息"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : `${SM_ICONS.search}<span>体检</span>`}</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}" title="设置前置依赖任务与自动接力">${SM_ICONS.link}<span>依赖</span></button>
           ${t.dependsOnTaskId ? `
             <span class="sm-badge-pill accent" title="${esc(depTask?.title || t.dependsOnTaskId)}">
               前置：${esc((depTask?.title || t.dependsOnTaskId).slice(0, 22))}${t.autoDispatchOnDep ? ' · 自动接力' : ''}
@@ -1521,10 +1522,10 @@
               return `<button type="button" class="sm-spc-link" data-open-url="${esc(ch.yunxiaoUrl || '')}" title="在云效打开该${catTag}">${esc(linkLbl)} ↗</button>`;
             })() : ''}
             ${relTag ? `<span class="sm-spc-tag">${esc(catTag)} · ${esc(relTag)}</span>` : ''}
-            ${ch.localTaskId ? (linkedLocal ? `<button type="button" class="sm-spc-jump" data-jump-task="${esc(ch.localTaskId)}" title="跳转到星舵本地任务">查看我的待办（${esc(localStLabel)}）→</button>` : `<span class="sm-spc-tag">本地任务已移除</span>`) : `<span class="sm-spc-tag is-collab">协作追踪</span>`}
+            ${ch.localTaskId ? (linkedLocal ? `<button type="button" class="sm-spc-jump" data-jump-task="${esc(ch.localTaskId)}" title="跳转到星舵本地任务（${esc(localStLabel)}）">我的待办 →</button>` : `<span class="sm-spc-tag">本地任务已移除</span>`) : `<span class="sm-spc-tag is-collab">协作追踪</span>`}
           </div>
           ${deps.length ? `<div class="sm-spc-dep">前置依赖：${esc(deps.join('；'))}</div>` : ''}
-          ${ch.syncError ? `<div class="sm-spc-err"><span>云效建单失败：${esc(ch.syncError)}</span><button type="button" class="btn sm-mini-btn" data-sm-split-retry="${esc(ch.id)}" data-sm-split-parent="${esc(t.id)}">重试建单</button></div>` : ''}
+          ${ch.syncError ? `<div class="sm-spc-err"><span>云效建单失败：${esc(ch.syncError)}</span><button type="button" class="btn sm-mini-btn" data-sm-split-retry="${esc(ch.id)}" data-sm-split-parent="${esc(t.id)}">重试</button></div>` : ''}
         </div>`;
     }).join('');
 
@@ -1532,10 +1533,10 @@
       return `
         <div class="insp-sec sm-spc-sec">
           <div class="insp-hd">
-            <span>已拆分子单（${t.splitChildren.length}）</span>
+            <span>已拆子单（${t.splitChildren.length}）</span>
             <div style="display:flex;gap:4px">
-              ${yxCount > 0 ? `<button type="button" class="sb-mini-act" data-sm-split-refresh="${esc(t.id)}"${refreshing ? ' disabled' : ''}>${refreshing ? '刷新中…' : '刷新状态'}</button>` : ''}
-              <button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}">+ 继续拆</button>
+              ${yxCount > 0 ? `<button type="button" class="sb-mini-act" data-sm-split-refresh="${esc(t.id)}" title="刷新云效子单最新状态"${refreshing ? ' disabled' : ''}>${refreshing ? '刷新中…' : '刷新'}</button>` : ''}
+              <button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="补充拆解更多子单">+ 拆单</button>
             </div>
           </div>
           <div class="sm-spc-list">${rowsHtml}</div>
@@ -1546,8 +1547,8 @@
         <div class="sm-spc-hd">
           <h4>已拆分子单 · 协作追踪（${t.splitChildren.length}）</h4>
           <div style="display:flex;gap:6px;align-items:center">
-            ${yxCount > 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-refresh="${esc(t.id)}"${refreshing ? ' disabled' : ''}>${refreshing ? '正在刷新云效状态…' : '刷新云效状态'}</button>` : ''}
-            <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}">${SM_ICONS.spark}<span>继续拆解</span></button>
+            ${yxCount > 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-refresh="${esc(t.id)}" title="拉取云效子单最新状态与负责人"${refreshing ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${refreshing ? '刷新中…' : '刷新'}</span></button>` : ''}
+            <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}" title="继续拆解补充子单">${SM_ICONS.spark}<span>继续拆</span></button>
           </div>
         </div>
         <div class="sm-spc-list">${rowsHtml}</div>
@@ -1638,7 +1639,7 @@
     }
     if (btnEl) {
       btnEl.disabled = S.splitLoading || st.validCount === 0;
-      btnEl.textContent = st.yxPlanCount > 0 ? `确认拆分并建单 (${st.validCount})` : `确认拆分为子任务 (${st.validCount})`;
+      btnEl.textContent = st.yxPlanCount > 0 ? `拆分建单 (${st.validCount})` : `确认拆分 (${st.validCount})`;
     }
   }
 
@@ -1717,7 +1718,7 @@
               <strong>✦ 仅本人开发，推荐直接用原需求单</strong>
               <span>AI 分析该需求不涉及 APP / 算法 / 其他同事协作，可直接标记「不拆」并用原需求单推进，不必重复建云效子单。</span>
             </div>
-            <button type="button" class="btn primary sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="AI分析仅本人开发，直接用原需求单" data-sm-close-after="1">✓ 标记不拆（用原单）</button>
+            <button type="button" class="btn primary sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="AI分析仅本人开发，直接用原需求单" data-sm-close-after="1" title="不建云效子单，直接标记「不拆」并用原需求单推进">${SM_ICONS.check}<span>标为不拆</span></button>
           </div>`
         : '';
 
@@ -1822,25 +1823,25 @@
           <div class="sm-muted" style="margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">原需求：${esc(t?.title || S.splitTaskId)}</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center">
-          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>重新 AI 拆解</button>
-          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule"${S.splitLoading ? ' disabled' : ''}>规则快速拆解</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="ai" title="使用 AI 重新分析并生成拆解方案"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>AI 重拆</span></button>
+          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule" title="按规则快速拆解"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.zap}<span>规则拆</span></button>
           <button type="button" class="icon-btn" data-sm-close-modal="taskSplitModal" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
       </div>
       <div class="modal-body sm-split-modal-body">${bodyHtml}</div>
       <div class="modal-ft">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
-          <button type="button" class="btn sm-mini-btn" data-sm-split-add="1"${S.splitLoading ? ' disabled' : ''}>+ 新增子任务</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-split-add="1" title="手动新增一条子任务"${S.splitLoading ? ' disabled' : ''}>+ 子任务</button>
           <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
         </div>
         <div style="display:flex;gap:7px;flex-shrink:0">
           ${!S.splitLoading && existingChildren.length === 0
             ? (t?.splitReviewed
-                ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1" title="撤销「不拆」标记，恢复为未拆分">撤销不拆标记</button>`
-                : `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1" title="不创建子任务，直接将原需求标记为「不拆」（可随时撤销）">标记不拆（用原单）</button>`)
+                ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1" title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
+                : `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1" title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`)
             : ''}
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
-          <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${S.splitLoading || !stats.validCount ? ' disabled' : ''}>${stats.yxPlanCount > 0 ? `确认拆分并建单 (${stats.validCount})` : `确认拆分为子任务 (${stats.validCount})`}</button>
+          <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${S.splitLoading || !stats.validCount ? ' disabled' : ''}>${stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`}</button>
         </div>
       </div>`;
 
