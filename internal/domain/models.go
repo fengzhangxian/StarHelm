@@ -391,6 +391,8 @@ type Task struct {
 	DevOps            *DevOpsStatus      `json:"devOps,omitempty"`
 	Release           *ReleaseRecord     `json:"release,omitempty"`
 	SplitChildren     []SplitChildRecord `json:"splitChildren,omitempty"`
+	SplitReviewed     bool               `json:"splitReviewed,omitempty"`
+	SplitReviewNote   string             `json:"splitReviewNote,omitempty"`
 
 	// Hydrated views (loaded alongside Task for UI snapshots)
 	Steps            []StepEvent `json:"steps,omitempty"`

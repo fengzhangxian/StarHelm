@@ -2350,6 +2350,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"savedRoleAssignees": saved, "snapshot": snap}, nil
 
+	case "setTaskSplitReviewed":
+		var p struct {
+			TaskID   string `json:"taskId"`
+			Reviewed bool   `json:"reviewed"`
+			Note     string `json:"note"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.SetTaskSplitReviewed(ctx, p.TaskID, p.Reviewed, p.Note)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
 	case "adviseCheckpoint":
 		var p struct {
 			TaskID string `json:"taskId"`

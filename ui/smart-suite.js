@@ -1190,6 +1190,7 @@
 
     const splitOrigin = C()?.getTaskSplitOrigin?.(t) || null;
     const splitChildCnt = C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : (Array.isArray(t.splitChildren) ? t.splitChildren.length : 0);
+    const isSplitReviewed = Boolean(t.splitReviewed && splitChildCnt === 0 && !splitOrigin);
     const originChipHtml = splitOrigin
       ? (splitOrigin.parentTaskId
         ? `<button type="button" class="sm-split-origin-chip is-link" data-sm-jump-task="${esc(splitOrigin.parentTaskId)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击跳回原需求`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''}</button>`
@@ -1197,19 +1198,25 @@
           ? `<button type="button" class="sm-split-origin-chip is-link" data-open-url="${esc(splitOrigin.parentUrl)}" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''} · 点击打开原需求`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''} ↗</button>`
           : `<span class="sm-split-origin-chip" title="${esc(`该任务由原需求拆分而来${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}`)}">↳ 来自拆单${splitOrigin.parentSerial ? ` · ${esc(splitOrigin.parentSerial)}` : ''}</span>`)
       : '';
+    const splitReviewedHtml = isSplitReviewed
+      ? `<span class="sm-split-skip-chip" title="${esc(t.splitReviewNote || '已标记不拆，直接使用原需求单开发')}">✓ 已标不拆（用原单）<button type="button" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="0" title="撤销「不拆」标记，恢复为未拆分">×</button></span>`
+      : (!splitOrigin && splitChildCnt === 0
+          ? `<button type="button" class="btn sm-mini-btn" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="1" data-sm-reviewed-note="仅本人开发，直接用原需求单" title="无需拆子单（如仅需本人开发）时直接标记「不拆」，可随时撤销">标记不拆</button>`
+          : '');
     const splitBtnLabel = splitOrigin
       ? (splitChildCnt > 0 ? `继续细拆 (${splitChildCnt})` : '再次细拆')
-      : (splitChildCnt > 0 ? `继续拆单 (已拆 ${splitChildCnt})` : 'AI 智能拆单');
+      : (splitChildCnt > 0 ? `继续拆单 (已拆 ${splitChildCnt})` : (isSplitReviewed ? '仍要拆单' : 'AI 智能拆单'));
     const splitBtnTitle = splitOrigin
       ? '该任务已由原需求拆分而来，通常无需重复拆单；如确需进一步细拆仍可点击'
-      : (splitChildCnt > 0 ? `已拆出 ${splitChildCnt} 条子单，点击可补充拆解` : '识别 APP / 算法 / 后端职能并拆分云效子单');
+      : (splitChildCnt > 0 ? `已拆出 ${splitChildCnt} 条子单，点击可补充拆解` : (isSplitReviewed ? '已标记不拆，如需要仍可打开 AI 智能拆单' : '识别 APP / 算法 / 后端职能并拆分云效子单'));
 
     return `
       <div class="sm-inbox-strip" data-sm-inbox-strip="${esc(t.id)}">
         <div class="sm-inbox-strip-row">
           <span class="sm-muted" style="font-weight:600">智能预检</span>
           ${originChipHtml}
-          <button type="button" class="btn sm-mini-btn${splitOrigin ? ' is-split-secondary' : ''}" data-sm-open-split="${esc(t.id)}" title="${esc(splitBtnTitle)}">${SM_ICONS.spark}<span>${esc(splitBtnLabel)}</span></button>
+          <button type="button" class="btn sm-mini-btn${(splitOrigin || isSplitReviewed) ? ' is-split-secondary' : ''}" data-sm-open-split="${esc(t.id)}" title="${esc(splitBtnTitle)}">${SM_ICONS.spark}<span>${esc(splitBtnLabel)}</span></button>
+          ${splitReviewedHtml}
           <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : `${SM_ICONS.search}<span>需求体检</span>`}</button>
           <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}">${SM_ICONS.link}<span>设置前置依赖</span></button>
           ${t.dependsOnTaskId ? `
@@ -1703,11 +1710,23 @@
         ? `<div class="sm-split-existing">当前原需求已拆过 <strong>${existingChildren.length}</strong> 条子单（${existingChildren.slice(0, 3).map(c => esc((c.roleLabel ? `[${c.roleLabel}] ` : '') + (c.yunxiaoSerial || c.title))).join('、')}${existingChildren.length > 3 ? ' 等' : ''}），本次新增将自动避重并追加记录。</div>`
         : '';
 
+      const isSelfOnlyProposal = isReqMode && S.splitItems.length > 0 && S.splitItems.every(it => it.ownerScope === 'self');
+      const selfOnlyBanner = isSelfOnlyProposal && existingChildren.length === 0
+        ? `<div class="sm-split-selfonly-bar">
+            <div class="sm-split-selfonly-txt">
+              <strong>✦ 仅本人开发，推荐直接用原需求单</strong>
+              <span>AI 分析该需求不涉及 APP / 算法 / 其他同事协作，可直接标记「不拆」并用原需求单推进，不必重复建云效子单。</span>
+            </div>
+            <button type="button" class="btn primary sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="AI分析仅本人开发，直接用原需求单" data-sm-close-after="1">✓ 标记不拆（用原单）</button>
+          </div>`
+        : '';
+
       bodyHtml = `
         ${yxBanner}
         ${defaultsBar}
         ${existingHint}
         ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(prop.engine || 'AI')})</span></div>` : ''}
+        ${selfOnlyBanner}
         <div class="sm-split-list">
           ${S.splitItems.map((it, idx) => {
             const rm = splitRoleMeta(it.role);
@@ -1815,6 +1834,11 @@
           <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
         </div>
         <div style="display:flex;gap:7px;flex-shrink:0">
+          ${!S.splitLoading && existingChildren.length === 0
+            ? (t?.splitReviewed
+                ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1" title="撤销「不拆」标记，恢复为未拆分">撤销不拆标记</button>`
+                : `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1" title="不创建子任务，直接将原需求标记为「不拆」（可随时撤销）">标记不拆（用原单）</button>`)
+            : ''}
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
           <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${S.splitLoading || !stats.validCount ? ' disabled' : ''}>${stats.yxPlanCount > 0 ? `确认拆分并建单 (${stats.validCount})` : `确认拆分为子任务 (${stats.validCount})`}</button>
         </div>
@@ -3530,6 +3554,26 @@
             toast('重试云效建单失败：' + errMsg(err), 'warn');
           }
         }, '重试中…');
+      }
+      return;
+    }
+    const splitReviewedBtn = target.closest('[data-sm-split-reviewed]');
+    if (splitReviewedBtn) {
+      const tid = splitReviewedBtn.dataset.smSplitReviewed;
+      const reviewed = splitReviewedBtn.dataset.smReviewed === '1';
+      const note = splitReviewedBtn.dataset.smReviewedNote || '';
+      const closeAfter = splitReviewedBtn.dataset.smCloseAfter === '1';
+      if (tid) {
+        await runGuarded('sm:splitRev:' + tid, splitReviewedBtn, async () => {
+          try {
+            const res = await callBackend('setTaskSplitReviewed', { taskId: tid, reviewed, note });
+            if (res?.snapshot) core.setSnapshot(res.snapshot);
+            if (closeAfter) closeTaskSplitModal();
+            toast(reviewed ? '已标记「不拆」（直接使用原需求单，可随时撤销）' : '已撤销「不拆」标记，恢复为未拆分');
+          } catch (err) {
+            toast('更新拆单标记失败：' + errMsg(err), 'warn');
+          }
+        });
       }
       return;
     }

@@ -1138,3 +1138,26 @@ func TestRetrySplitChildYunxiaoRejectsConcurrentDuplicate(t *testing.T) {
 		t.Fatalf("expected concurrent retry to be rejected cleanly, got err=%v", err)
 	}
 }
+
+func TestSetTaskSplitReviewedToggleAndClearOnSplit(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+	tk := domain.Task{
+		ID:         "tsk_split_rev",
+		Source:     domain.SourceYunxiao,
+		ExternalID: "yx_rev_1",
+		Title:      "仅后端自研小需求",
+		Status:     domain.StatusInbox,
+	}
+	if err := st.SaveTask(ctx, tk); err != nil {
+		t.Fatal(err)
+	}
+	marked, err := sched.SetTaskSplitReviewed(ctx, tk.ID, true, "仅本人开发，直接用原需求单")
+	if err != nil || !marked.SplitReviewed || marked.SplitReviewNote == "" {
+		t.Fatalf("expected SplitReviewed=true with note, got %+v err=%v", marked, err)
+	}
+	reverted, err := sched.SetTaskSplitReviewed(ctx, tk.ID, false, "")
+	if err != nil || reverted.SplitReviewed || reverted.SplitReviewNote != "" {
+		t.Fatalf("expected SplitReviewed reverted to false, got %+v err=%v", reverted, err)
+	}
+}

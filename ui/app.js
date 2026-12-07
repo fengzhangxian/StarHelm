@@ -2585,7 +2585,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
-    const splitSig = (t.splitChildren || []).map(c => `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.syncError || ''}`).join('|');
+    const splitSig = `${t.splitReviewed ? 1 : 0}:${t.splitReviewNote || ''}:${getTaskSplitChildCount(t)}:` + (t.splitChildren || []).map(c => `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.syncError || ''}`).join('|');
     const qmSig = computeQueueSig(t);
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
@@ -3476,7 +3476,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const srcMap = { yunxiao: '云效', dida365: '滴答', dingtalk_dida: '钉钉', local: '本地' };
     const timeMap = { today: '今日', '3d': '近3天', '7d': '近7天', overdue: '已逾期', has_due: '有截止' };
     const prioMap = { '5': '高优', '3': '中优', '1': '低优', '0': '无优' };
-    const splitMap = { unsplit: '未拆分', split_parent: '已拆分', split_child: '拆分子单' };
+    const splitMap = { unsplit: '未拆分', split_parent: '已拆分', split_only: '已拆子单', split_skipped: '已标不拆', split_child: '拆分子单' };
     if (f.srcFilter && f.srcFilter !== 'all') parts.push(srcMap[f.srcFilter] || f.srcFilter);
     if (f.splitFilter && f.splitFilter !== 'all') parts.push(splitMap[f.splitFilter] || f.splitFilter);
     if (f.prioFilter && f.prioFilter !== 'all') parts.push(prioMap[String(f.prioFilter)] || '优先级');
@@ -3554,10 +3554,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (f.splitFilter && f.splitFilter !== 'all') {
       const childCnt = getTaskSplitChildCount(t);
       const isChild = Boolean(getTaskSplitOrigin(t));
+      const isReviewed = Boolean(t.splitReviewed);
       if (f.splitFilter === 'unsplit') {
-        if (t.st === 'done' || t.st === 'cancelled' || t.st === 'archived' || childCnt > 0 || isChild) return false;
+        if (t.st === 'done' || t.st === 'cancelled' || t.st === 'archived' || childCnt > 0 || isChild || isReviewed) return false;
       } else if (f.splitFilter === 'split_parent') {
+        if (childCnt <= 0 && !isReviewed) return false;
+      } else if (f.splitFilter === 'split_only') {
         if (childCnt <= 0) return false;
+      } else if (f.splitFilter === 'split_skipped') {
+        if (!isReviewed || childCnt > 0) return false;
       } else if (f.splitFilter === 'split_child') {
         if (!isChild) return false;
       }
@@ -3623,7 +3628,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (t.pinned) pinCnt++;
         const childCnt = getTaskSplitChildCount(t);
         const isChild = Boolean(getTaskSplitOrigin(t));
-        if (childCnt > 0) splitDoneCnt++;
+        const isReviewed = Boolean(t.splitReviewed);
+        if (childCnt > 0 || isReviewed) splitDoneCnt++;
         else if (!isChild && t.st !== 'done' && t.st !== 'cancelled') unsplitCnt++;
       }
       for (let j = 0; j < saved.length; j++) {
@@ -4027,6 +4033,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (splitCnt > 0) {
       parts.push(`<span class="sb-split-pill is-parent" title="该原需求已拆出 ${splitCnt} 条子单">已拆 ${splitCnt}</span>`);
+    } else if (t.splitReviewed) {
+      const skipTip = `${t.splitReviewNote || '已标记不拆，直接使用原需求单开发'} · 点击撤销为未拆分`;
+      parts.push(`<button type="button" class="sb-split-pill is-skip" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="0" title="${esc(skipTip)}">✓ 不拆 · 用原单 ×</button>`);
     }
     return parts.join('');
   }
@@ -4036,7 +4045,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // [data-sub] in place instead of wiping and rebuilding #sbScroll.innerHTML on every update!
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.done ? 1 : 0}`).join(',');
     const origin = getTaskSplitOrigin(t);
-    const splitSig = `${origin ? (origin.parentSerial || origin.parentTaskId || '1') : ''}:${getTaskSplitChildCount(t)}`;
+    const splitSig = `${origin ? (origin.parentSerial || origin.parentTaskId || '1') : ''}:${getTaskSplitChildCount(t)}:${t.splitReviewed ? 1 : 0}`;
     return [
       t.id, t.st, t.pinned ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
       t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, t.sourceCreatedAt,
@@ -4219,7 +4228,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? `<span class="ri-split-badge is-child" title="${esc(`拆自原需求${splitOrigin.parentSerial ? ` ${splitOrigin.parentSerial}` : ''}${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}（通常无需重复拆单）`)}">子单</span>`
         : (splitChildrenCnt > 0
             ? `<span class="ri-split-badge is-parent" title="${esc(`已从该需求拆出 ${splitChildrenCnt} 条子单`)}">已拆 ${splitChildrenCnt}</span>`
-            : '');
+            : (t.splitReviewed
+                ? `<span class="ri-split-badge is-skip" title="${esc(t.splitReviewNote || '已标记不拆（仅本人开发 / 直接用原需求单）')}">不拆</span>`
+                : ''));
       const schedTimeLabel = t.scheduledDispatchAt ? fmtCompactScheduleTime(t.scheduledDispatchAt) : '';
       const wakeTimeLabel = t.st === 'shelved' && t.shelvedUntil ? fmtCompactScheduleTime(t.shelvedUntil) : '';
       const rightTimeHtml = t.st === 'inbox' && schedTimeLabel

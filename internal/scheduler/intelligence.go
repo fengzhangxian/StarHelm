@@ -874,6 +874,8 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 	// Persist full traceability records onto the parent requirement unconditionally
 	_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
 		cur.SplitChildren = append(cur.SplitChildren, newChildren...)
+		cur.SplitReviewed = false
+		cur.SplitReviewNote = ""
 		return true, nil
 	})
 	result.SplitChildren = newChildren
@@ -1163,6 +1165,35 @@ func (s *Scheduler) ClearSplitRoleAssignee(ctx context.Context, role string) (ma
 	}
 	s.emit("state:changed", nil)
 	return cfg.SplitRoleAssignees, nil
+}
+
+// SetTaskSplitReviewed marks or unmarks a task as split-reviewed (no child subtasks needed; use original ticket directly).
+func (s *Scheduler) SetTaskSplitReviewed(ctx context.Context, taskID string, reviewed bool, note string) (domain.Task, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return domain.Task{}, errors.New("缺少任务 ID")
+	}
+	trimmedNote := strings.TrimSpace(note)
+	if !reviewed {
+		trimmedNote = ""
+	}
+	updated, err := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+		if cur.SplitReviewed == reviewed && cur.SplitReviewNote == trimmedNote {
+			return false, nil
+		}
+		cur.SplitReviewed = reviewed
+		cur.SplitReviewNote = trimmedNote
+		cur.UpdatedAt = time.Now().UTC()
+		return true, nil
+	})
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if updated == nil {
+		return domain.Task{}, errors.New("任务不存在")
+	}
+	s.emit("state:changed", nil)
+	return *updated, nil
 }
 
 // AdviseCheckpoint assesses risk and recommends a decision for a task's active checkpoint (#2).
