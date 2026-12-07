@@ -63,6 +63,9 @@ type AgentEvent struct {
 	RunID          string // optional stamped runID from warm-reusable sessions (e.g. NativePTYHandle)
 	Step           *domain.StepEvent
 	Screen         string // full rendered native terminal screen snapshot (for Orca / TUI agents)
+	MainHash       string // optional content hash of immutable SSOT main body (enables ultra-light dockOnly IPC when unchanged)
+	DockScreen     string // optional live-only footer/spinner/pills dock fragment (<500B) paired with MainHash
+	DockOnlySafe   bool   // true when DockScreen contains ONLY dock chrome (no Question TUI / checklist that renders inside termBody)
 	ReplaceScreen  bool   // true when Screen is an authoritative SSOT snapshot (skip MergeOrcaScreenHistory stitching)
 	PrependScroll  bool   // true ONLY when older history was prepended at the top (anchors viewport scrollTop)
 	PtyData        []byte // raw ANSI/UTF-8 bytes from a StarHelm-managed native PTY

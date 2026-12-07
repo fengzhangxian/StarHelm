@@ -1121,9 +1121,28 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .stream-col.is-term-view .stream-inner {
   flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 0;
 }
-.stream-col.is-term-view .term-shell { flex: 1; min-height: 180px; }
+.stream-col.is-term-view .term-shell { flex: 1; min-height: min(180px, 100%); }
 .stream-col.is-term-view .term-body { flex: 1; min-height: 0; max-height: none; }
 .stream-col.is-term-view .focus-below-stack { flex-shrink: 1; max-height: 48%; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+/* Pinned Bottom Action Dock (review-dock / cp-dock / action-card always docked flush above composer, never floating mid-screen!) */
+.focus-pinned-dock {
+  flex-shrink: 0;
+  padding: 6px 24px 10px;
+  max-height: 44%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stream-col.is-term-view .focus-pinned-dock {
+  padding: 0 12px 8px;
+  max-height: 48%;
+}
+.focus-pinned-dock .review-dock,
+.focus-pinned-dock .cp-dock,
+.focus-pinned-dock .action-card {
+  margin-top: 0;
+}
 .term-extras-det {
   border-radius: 8px; border: 1px solid var(--line); background: var(--surf-panel);
   overflow: hidden; flex-shrink: 0;
@@ -1176,7 +1195,13 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 /* =========================================================================
    T3 Code-Inspired Conversational Agent Timeline (对话流)
    ========================================================================= */
-.t3-thread { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.t3-thread { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 14px; contain: layout style; }
+.t3-thread > .t3-asst-turn,
+.t3-thread > .t3-user-turn,
+.t3-thread > .t3-worklog {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
 
 .t3-user-turn { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0; padding-right: 4px; }
 .t3-user-bubble {
@@ -1394,16 +1419,24 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   overflow-y: auto; overflow-x: hidden;
   overflow-anchor: none;
   scrollbar-gutter: stable;
+  contain: layout style;
   -webkit-user-select: text; user-select: text; outline: none; cursor: text;
 }
 .term-shell.is-expanded .term-body { max-height: clamp(500px, 74vh, 920px); }
 .term-body::-webkit-scrollbar { width: 8px; }
 .term-body::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.24); border-radius: 4px; }
 .term-body::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.42); }
+.term-turn-blk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+  contain: layout style;
+}
+.term-turn-blk.is-split-gap {
+  margin-top: 0.7em;
+}
 .term-line {
   min-height: 1.25em;
   flex-shrink: 0;
-  contain: layout style;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -1944,6 +1977,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .term-cmd-input:focus,
 .term-cmd-input:focus-visible { outline: none !important; box-shadow: none !important; }
 .term-cmd-input::placeholder { color: #94a3b8; }
+.term-dock.is-matrix .term-cmd-input:placeholder-shown { overflow-y: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .term-cmd-input::-webkit-scrollbar { width: 5px; }
 .term-cmd-input::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 3px; }
 .term-sending-tag {
@@ -3008,6 +3042,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   font-size: calc(12.4px * var(--font-scale, 1)); line-height: 1.58;
   tab-size: 4; cursor: text;
   scrollbar-gutter: stable;
+  contain: layout style;
 }
 .m-pane-body.is-term::-webkit-scrollbar { width: 7px; }
 .m-pane-body.is-term::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.24); border-radius: 4px; }

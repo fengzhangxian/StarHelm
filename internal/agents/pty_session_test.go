@@ -1,14 +1,20 @@
 package agents
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/pty"
 )
 
 func TestShouldUseNativePTYRouting(t *testing.T) {
@@ -189,5 +195,153 @@ func TestLocalTranscriptTailerDualViewAllThree(t *testing.T) {
 	ad := at.Poll("run3", false)
 	if !ad.TurnDone || len(ad.Steps) != 3 || ad.Steps[0].Kind != "USER" || ad.Steps[0].Title != "检查构建脚本" || ad.Steps[1].Kind != "TOOL" || ad.Steps[2].Kind != "OUT" {
 		t.Fatalf("unexpected agy poll: %+v", ad)
+	}
+}
+
+type fakePTYProcess struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (f *fakePTYProcess) Read([]byte) (int, error)          { return 0, io.EOF }
+func (f *fakePTYProcess) Write(p []byte) (int, error)       { f.mu.Lock(); defer f.mu.Unlock(); return f.buf.Write(p) }
+func (f *fakePTYProcess) Close() error                      { return nil }
+func (f *fakePTYProcess) Resize(int, int) error             { return nil }
+func (f *fakePTYProcess) Wait() (int, error)                { return 0, nil }
+func (f *fakePTYProcess) GracefulStop(time.Duration) error  { return nil }
+func (f *fakePTYProcess) Kill() error                       { return nil }
+func (f *fakePTYProcess) PID() int                          { return 42 }
+func (f *fakePTYProcess) Written() string                   { f.mu.Lock(); defer f.mu.Unlock(); return f.buf.String() }
+func (f *fakePTYProcess) Reset()                            { f.mu.Lock(); defer f.mu.Unlock(); f.buf.Reset() }
+
+func TestPTYSessionUnifiedSSOTAndCheckpointParity(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "transcript.jsonl")
+	entries := []map[string]any{
+		{"type": "USER_INPUT", "content": "<USER_REQUEST>\n检查 Claude 与反重力统一终端体验\n</USER_REQUEST>"},
+		{"type": "PLANNER_RESPONSE", "content": "已完成排查，发现两处核心差异，请确认落地方案：", "tool_calls": []map[string]any{
+			{
+				"name": "ask_question",
+				"args": map[string]any{
+					"questions": []map[string]any{
+						{
+							"question":        "需要开启哪些功能？",
+							"is_multi_select": true,
+							"options":         []string{"统一终端渲染", "统一问询弹窗", "自动隐藏已拦截问询"},
+						},
+					},
+				},
+			},
+		}},
+	}
+	var sb strings.Builder
+	for _, e := range entries {
+		b, _ := json.Marshal(e)
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	if err := os.WriteFile(logPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	taskID := "tsk_pty_unified_1"
+	ClearOrcaTranscriptCacheForKey(taskID)
+	defer ClearOrcaTranscriptCacheForKey(taskID)
+
+	// 1. ResolveOrcaTranscriptScreenByPath produces clean SSOT output (zero duplication + live footer preserved)
+	rule := strings.Repeat("─", 72)
+	liveVT := strings.Join([]string{
+		"  已完成排查，发现两处核心差异，请确认落地方案：",
+		"⠇ Waiting for confirmation.... 3s",
+		rule,
+		">",
+		rule,
+		"esc to cancel   auto · Claude Sonnet · high",
+	}, "\n")
+	ssotScr, ok := ResolveOrcaTranscriptScreenByPath(context.Background(), taskID, logPath, liveVT)
+	if !ok || ssotScr == "" {
+		t.Fatalf("expected ResolveOrcaTranscriptScreenByPath hit")
+	}
+	if cnt := strings.Count(ssotScr, "已完成排查，发现两处核心差异，请确认落地方案："); cnt != 1 {
+		t.Fatalf("expected prose exactly once, got %d:\n%s", cnt, ssotScr)
+	}
+	if !strings.Contains(ssotScr, "Waiting for confirmation.... 3s") || !strings.Contains(ssotScr, "esc to cancel") {
+		t.Fatalf("expected live dock preserved:\n%s", ssotScr)
+	}
+
+	// 2. extractTranscriptWaitingQuestionFromFile recovers rich Context + MultiSelect + Options
+	tq := extractTranscriptWaitingQuestionFromFile(logPath, 0)
+	if !tq.MultiSelect || len(tq.Options) != 3 || !strings.Contains(tq.Context, "发现两处核心差异") {
+		t.Fatalf("expected full Context + MultiSelect + 3 options from transcript, got %+v", tq)
+	}
+
+	// 3. ptySession.ReplyCheckpointOptions matches Orca's relative cursor nav, multi-select toggles, and Write-in!
+	fp := &fakePTYProcess{}
+	vt := pty.NewVTScreen(120, 36, 100)
+	sess := &ptySession{
+		spec:         RunSpec{TaskID: taskID, StationID: domain.StationAgy},
+		emit:         func(AgentEvent) {},
+		proc:         fp,
+		vt:           vt,
+		alive:        true,
+		turnActive:   true,
+		screenNotify: make(chan struct{}, 1),
+		ctrlEvCh:     make(chan AgentEvent, 16),
+	}
+
+	// 3a. Multi-select: cursor on #1 ([ ]), select #1 and #3 -> Space, Down, Down, Space, Enter
+	vt.Write([]byte("\x1b[2J\x1b[HQuestion 1/1: 需要开启哪些功能？\r\n> 1. [ ] 统一终端渲染\r\n  2. [ ] 统一问询弹窗\r\n  3. [ ] 自动隐藏已拦截问询\r\n  ↑/↓ Navigate · Space to toggle · enter Submit\r\n"))
+	if err := sess.ReplyCheckpointOptions(context.Background(), []string{"统一终端渲染", "自动隐藏已拦截问询"}, "", ""); err != nil {
+		t.Fatalf("multi-select reply failed: %v", err)
+	}
+	if got := fp.Written(); got != " \x1b[B\x1b[B \r" {
+		t.Fatalf("unexpected multi-select keystrokes: %q", got)
+	}
+
+	// 3b. Single-select: cursor already on #2, select #1 -> Up, Enter
+	fp.Reset()
+	vt.Write([]byte("\x1b[2J\x1b[HQuestion 1/2: 选哪个方案？\r\n  1. 方案 A\r\n> 2. 方案 B\r\n  3. Write-in...\r\n  ↑/↓ Navigate · enter Select · esc Skip\r\n"))
+	if err := sess.ReplyCheckpointOptions(context.Background(), []string{"方案 A"}, "", ""); err != nil {
+		t.Fatalf("single-select reply failed: %v", err)
+	}
+	if got := fp.Written(); got != "\x1b[A\r" {
+		t.Fatalf("unexpected single-select relative keystrokes: %q", got)
+	}
+
+	// 3c. Custom Write-in: cursor on #2 -> Down to #3 (Write-in...), Enter, send custom text + Enter
+	// Also verify fallback resolves extraText even when fallbackCombined is empty!
+	fp.Reset()
+	if err := sess.ReplyCheckpointOptions(context.Background(), nil, "自定义补充说明", ""); err != nil {
+		t.Fatalf("write-in reply failed: %v", err)
+	}
+	if got := fp.Written(); !strings.HasPrefix(got, "\x1b[B\r") || !strings.Contains(got, "自定义补充说明") {
+		t.Fatalf("unexpected write-in sequence: %q", got)
+	}
+
+	// 3d. Short option label (<6 runes) matching decorated "(Recommended)" VT option + activeCPID reset (while preserving lastCheckpointSig so Q1 doesn't re-pop!)
+	fp.Reset()
+	sess.activeCPID = "cp_old_q1"
+	sess.lastCheckpointSig = "sig_q1"
+	vt.Write([]byte("\x1b[2J\x1b[HQuestion 1/2: 选哪个？\r\n> 1. 方案A (Recommended)\r\n  2. 方案B\r\n  ↑/↓ Navigate · enter Select · esc Skip\r\n"))
+	if err := sess.ReplyCheckpointOptions(context.Background(), []string{"方案A"}, "", ""); err != nil {
+		t.Fatalf("short label reply failed: %v", err)
+	}
+	if got := fp.Written(); got != "\r" {
+		t.Fatalf("expected direct Enter on short decorated option, got %q", got)
+	}
+	if sess.activeCPID != "" {
+		t.Fatalf("expected activeCPID cleared after successful checkpoint reply so Question 2/2 gets fresh ID, got %q", sess.activeCPID)
+	}
+	if sess.lastCheckpointSig != "sig_q1" {
+		t.Fatalf("expected lastCheckpointSig preserved so still-visible Q1 stays deduplicated, got %q", sess.lastCheckpointSig)
+	}
+
+	// 4. PlainScreen() preserves SSOT snapshot instead of clobbering with raw VT viewport
+	sess.lastScreenSnapshot = "> 第一轮提问\n\n第一轮完整 SSOT 输出"
+	if got := sess.PlainScreen(); got != sess.lastScreenSnapshot {
+		t.Fatalf("expected PlainScreen() to return preserved SSOT snapshot, got %q", got)
+	}
+	if name := ptyStationDisplayName(domain.StationClaude); name != "Claude Code" {
+		t.Fatalf("expected Claude Code display name, got %q", name)
 	}
 }

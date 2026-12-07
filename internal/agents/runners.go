@@ -5041,6 +5041,9 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			// Transcript-First SSOT: whenever a structured local JSONL transcript exists (Antigravity / Claude / Codex),
 			// compose conversation body purely from the stat-cached JSONL + single-frame live footer dock (ZERO stitching!).
 			var emitPayload string
+			var emitMainHash string
+			var emitDockScreen string
+			var emitDockOnlySafe bool
 			var replaceScreen bool
 			usedSSOT := false
 			if !inPicker {
@@ -5051,8 +5054,11 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					resumeSnap = o.spec.OrcaResumeCmd
 				}
 				ssotCtx, ssotCancel := context.WithTimeout(o.ctx, 3*time.Second)
-				if ssotScr, ok := ResolveOrcaTranscriptScreen(ssotCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeSnap, frame); ok && ssotScr != "" {
+				if ssotScr, mHash, dockStr, dockSafe, ok := ResolveOrcaTranscriptScreenParts(ssotCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeSnap, frame); ok && ssotScr != "" {
 					emitPayload = ssotScr
+					emitMainHash = mHash
+					emitDockScreen = dockStr
+					emitDockOnlySafe = dockSafe
 					replaceScreen = true
 					usedSSOT = true
 				}
@@ -5098,6 +5104,9 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					o.emit(AgentEvent{
 						Kind:          EventTermScreen,
 						Screen:        emitPayload,
+						MainHash:      emitMainHash,
+						DockScreen:    emitDockScreen,
+						DockOnlySafe:  emitDockOnlySafe,
 						ReplaceScreen: replaceScreen,
 						PrependScroll: false,
 						Summary:       activity,
@@ -5407,6 +5416,21 @@ func extractTranscriptWaitingQuestion(resumeCmd, taskID string, wantQIdx int) or
 	if candPath == "" {
 		return res
 	}
+	return extractTranscriptWaitingQuestionFromFile(candPath, wantQIdx)
+}
+
+// extractTranscriptWaitingQuestionFromFile reads the tail of a known Antigravity or Claude Code JSONL
+// transcript file (0-2ms) to recover full AI Markdown analysis and untruncated ask_question prompt/options.
+func extractTranscriptWaitingQuestionFromFile(candPath string, wantQIdx int) orcaParsedQuestion {
+	var res orcaParsedQuestion
+	candPath = strings.TrimSpace(candPath)
+	if candPath == "" {
+		return res
+	}
+	candPath = upgradeToFullTranscriptPath(candPath)
+	if wantQIdx < 0 {
+		wantQIdx = 0
+	}
 	f, err := os.Open(candPath)
 	if err != nil {
 		return res
@@ -5646,7 +5670,7 @@ func parseOrcaTerminalQuestion(tail []string, lastAssistantMsg string) orcaParse
 		if orcaNavFooterRe.MatchString(tr) {
 			hasNavFooter = true
 		}
-		if strings.Contains(low, "space toggle") {
+		if strings.Contains(low, "space toggle") || strings.Contains(low, "space to toggle") {
 			res.MultiSelect = true
 		}
 		if strings.HasPrefix(low, "your answer:") || strings.HasPrefix(low, "your answer：") {
@@ -10491,270 +10515,11 @@ func isTranscriptSystemWrapperOnly(s string) bool {
 // parseAgentTranscriptLines reads a local Antigravity, Claude Code, or Codex JSONL transcript and formats
 // user prompts, compact tool summaries, and assistant responses into clean native terminal lines.
 func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
-	f, err := os.Open(filePath)
-	if err != nil {
+	p := newTranscriptIncrementalParser()
+	if _, _, _, _, ok := p.FeedFile(ctx, filePath); !ok {
 		return nil
 	}
-	defer f.Close()
-
-	// Cap scanning on gigantic multi-hundred-MB transcripts to the tail 10MB so backfill stays responsive & bounded.
-	const maxScanTailBytes = 10 * 1024 * 1024
-	const maxOutBytes = 1536 * 1024
-	var r io.Reader = f
-	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > maxScanTailBytes {
-		if _, sErr := f.Seek(-maxScanTailBytes, io.SeekEnd); sErr == nil {
-			// Reuse the same bufio.Reader after discarding the partial first line so no buffered bytes are lost.
-			br := bufio.NewReaderSize(f, 64*1024)
-			_, _ = br.ReadBytes('\n')
-			r = br
-		}
-	}
-
-	var out []string
-	outBytes := 0
-	// Group consecutive tool-call-only turns so long tool chains render as one clean summary line instead of 30+ repetitive rows.
-	pendingToolTotal := 0
-	pendingToolCounts := map[string]int{}
-	var pendingToolOrder []string
-	flushPendingTools := func() {
-		if pendingToolTotal == 0 {
-			return
-		}
-		parts := make([]string, 0, min(len(pendingToolOrder), 4))
-		for i, name := range pendingToolOrder {
-			if i >= 3 {
-				parts = append(parts, fmt.Sprintf("+%d", len(pendingToolOrder)-3))
-				break
-			}
-			if cnt := pendingToolCounts[name]; cnt > 1 {
-				parts = append(parts, fmt.Sprintf("%s×%d", name, cnt))
-			} else {
-				parts = append(parts, name)
-			}
-		}
-		out = append(out, fmt.Sprintf("● Called %d tool(s) (%s)", pendingToolTotal, strings.Join(parts, ", ")))
-		pendingToolTotal = 0
-		pendingToolCounts = map[string]int{}
-		pendingToolOrder = nil
-	}
-	recordTools := func(names []string, total int) {
-		if total <= 0 {
-			return
-		}
-		pendingToolTotal += total
-		for _, name := range names {
-			if name == "" {
-				continue
-			}
-			if _, ok := pendingToolCounts[name]; !ok {
-				pendingToolOrder = append(pendingToolOrder, name)
-			}
-			pendingToolCounts[name]++
-		}
-	}
-	stripInlineSystemTags := func(s string) string {
-		for {
-			start := strings.Index(s, "<system-reminder>")
-			if start < 0 {
-				break
-			}
-			end := strings.Index(s[start:], "</system-reminder>")
-			if end < 0 {
-				break
-			}
-			s = strings.TrimSpace(s[:start] + "\n" + s[start+end+len("</system-reminder>"):])
-		}
-		return strings.TrimSpace(s)
-	}
-	readLinesBoundedWhile(r, 4*1024*1024, func(rawLine string) bool {
-		if ctx != nil && ctx.Err() != nil {
-			return false
-		}
-		line := bytes.TrimSpace([]byte(rawLine))
-		if len(line) == 0 {
-			return true
-		}
-		var ev map[string]any
-		if json.Unmarshal(line, &ev) != nil {
-			return true
-		}
-		prevLen := len(out)
-		defer func() {
-			for i := prevLen; i < len(out); i++ {
-				outBytes += len(out[i]) + 1
-			}
-			// Keep the newest turns if output exceeds maxOutBytes instead of stopping early and dropping latest turns!
-			if outBytes > maxOutBytes && len(out) > 64 {
-				drop := 0
-				for drop < len(out)-64 && outBytes > maxOutBytes*4/5 {
-					outBytes -= len(out[drop]) + 1
-					drop++
-				}
-				if drop > 0 {
-					kept := balanceHeadTruncatedFences(out[:drop], out[drop:])
-					out = append([]string(nil), kept...)
-					outBytes = 0
-					for _, ln := range out {
-						outBytes += len(ln) + 1
-					}
-				}
-			}
-		}()
-		evType, _ := ev["type"].(string)
-		switch evType {
-		case "USER_INPUT":
-			// Antigravity CLI user turn
-			content, _ := ev["content"].(string)
-			body := stripInlineSystemTags(extractUserRequestBody(content))
-			if isTranscriptSystemWrapperOnly(body) {
-				return true
-			}
-			flushPendingTools()
-			if len(out) > 0 {
-				out = append(out, "")
-			}
-			for i, ln := range strings.Split(body, "\n") {
-				if i == 0 {
-					out = append(out, "> "+strings.TrimRight(ln, "\r"))
-				} else {
-					out = append(out, "  "+strings.TrimRight(ln, "\r"))
-				}
-			}
-		case "PLANNER_RESPONSE":
-			// Antigravity CLI assistant / tool turn — emit introductory text BEFORE recording same-turn tool calls
-			if respTxt, _ := ev["content"].(string); strings.TrimSpace(respTxt) != "" {
-				flushPendingTools()
-				out = append(out, "")
-				out = append(out, formatAssistantTranscriptLines(respTxt)...)
-			}
-			if tcs, ok := ev["tool_calls"].([]any); ok && len(tcs) > 0 {
-				names := make([]string, 0, len(tcs))
-				for _, tc := range tcs {
-					m, _ := tc.(map[string]any)
-					name, _ := m["name"].(string)
-					if name == "" {
-						if fn, ok := m["function"].(map[string]any); ok {
-							name, _ = fn["name"].(string)
-						}
-					}
-					if name != "" {
-						names = append(names, name)
-					}
-				}
-				recordTools(names, len(tcs))
-			}
-		case "user", "assistant":
-			// Claude Code JSONL turn
-			msg, _ := ev["message"].(map[string]any)
-			if msg == nil {
-				return true
-			}
-			role, _ := msg["role"].(string)
-			if role == "" {
-				role = evType
-			}
-			var texts []string
-			var tools []string
-			switch c := msg["content"].(type) {
-			case string:
-				if strings.TrimSpace(c) != "" {
-					texts = append(texts, strings.TrimSpace(c))
-				}
-			case []any:
-				for _, blk := range c {
-					bm, _ := blk.(map[string]any)
-					bt, _ := bm["type"].(string)
-					if bt == "text" {
-						if tx, _ := bm["text"].(string); strings.TrimSpace(tx) != "" {
-							texts = append(texts, strings.TrimSpace(tx))
-						}
-					} else if bt == "tool_use" {
-						if tn, _ := bm["name"].(string); tn != "" {
-							tools = append(tools, tn)
-						}
-					}
-				}
-			}
-			if role == "user" && len(texts) > 0 {
-				joined := stripInlineSystemTags(strings.Join(texts, "\n"))
-				if isTranscriptSystemWrapperOnly(joined) {
-					return true
-				}
-				flushPendingTools()
-				if len(out) > 0 {
-					out = append(out, "")
-				}
-				for i, ln := range strings.Split(joined, "\n") {
-					if i == 0 {
-						out = append(out, "> "+strings.TrimRight(ln, "\r"))
-					} else {
-						out = append(out, "  "+strings.TrimRight(ln, "\r"))
-					}
-				}
-			} else if role == "assistant" {
-				if len(texts) > 0 {
-					flushPendingTools()
-					out = append(out, "")
-					out = append(out, formatAssistantTranscriptLines(strings.Join(texts, "\n"))...)
-				}
-				if len(tools) > 0 {
-					recordTools(tools, len(tools))
-				}
-			}
-		case "response_item":
-			// Codex rollout JSONL turn (messages + tool calls)
-			pl, _ := ev["payload"].(map[string]any)
-			if pl == nil {
-				return true
-			}
-			plType, _ := pl["type"].(string)
-			if plType == "function_call" || plType == "custom_tool_call" {
-				if name, _ := pl["name"].(string); strings.TrimSpace(name) != "" {
-					recordTools([]string{strings.TrimSpace(name)}, 1)
-				}
-				return true
-			}
-			if plType != "message" {
-				return true
-			}
-			role, _ := pl["role"].(string)
-			items, _ := pl["content"].([]any)
-			var texts []string
-			for _, it := range items {
-				im, _ := it.(map[string]any)
-				if tx, _ := im["text"].(string); strings.TrimSpace(tx) != "" {
-					texts = append(texts, strings.TrimSpace(tx))
-				}
-			}
-			if len(texts) == 0 {
-				return true
-			}
-			if role == "user" {
-				joined := stripInlineSystemTags(strings.Join(texts, "\n"))
-				if isTranscriptSystemWrapperOnly(joined) {
-					return true
-				}
-				flushPendingTools()
-				if len(out) > 0 {
-					out = append(out, "")
-				}
-				for i, ln := range strings.Split(joined, "\n") {
-					if i == 0 {
-						out = append(out, "> "+strings.TrimRight(ln, "\r"))
-					} else {
-						out = append(out, "  "+strings.TrimRight(ln, "\r"))
-					}
-				}
-			} else if role == "assistant" {
-				flushPendingTools()
-				out = append(out, "")
-				out = append(out, formatAssistantTranscriptLines(strings.Join(texts, "\n"))...)
-			}
-		}
-		return true
-	})
-	flushPendingTools()
-	return out
+	return p.SnapshotLines()
 }
 
 // isOrcaFooterOrChrome reports whether a terminal line is transient TUI chrome (status bar, spinner footer,

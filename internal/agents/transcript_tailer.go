@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"starhelm/internal/domain"
@@ -29,6 +30,7 @@ type transcriptDelta struct {
 // localTranscriptTailer incrementally tails native CLI JSONL transcripts (Tier-1 dual-view channel)
 // to power the structured "对话流" view and accurate turn completion without screen-scraping noise.
 type localTranscriptTailer struct {
+	mu            sync.RWMutex
 	station       domain.StationID
 	taskID        string
 	workDir       string
@@ -65,7 +67,9 @@ func (t *localTranscriptTailer) PrepareBeforeStart(resumeExisting bool) {
 	}
 	if resumeExisting && t.sessionID != "" {
 		if p, _ := t.discoverFile(); p != "" {
+			t.mu.Lock()
 			t.filePath = p
+			t.mu.Unlock()
 			if fi, err := os.Stat(p); err == nil {
 				t.offset = fi.Size()
 			}
@@ -139,6 +143,17 @@ func (t *localTranscriptTailer) SetSessionID(sid string) {
 	}
 }
 
+// FilePath returns the bound local JSONL transcript path once discovered (empty before discovery).
+func (t *localTranscriptTailer) FilePath() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.RLock()
+	fp := t.filePath
+	t.mu.RUnlock()
+	return fp
+}
+
 // Poll discovers the transcript file if not bound yet, reads any newly appended JSONL lines,
 // and returns structured steps + turn lifecycle transitions.
 func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcriptDelta {
@@ -146,19 +161,23 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 	if !SupportsTier1Transcript(t.station) {
 		return out
 	}
-	if t.filePath == "" {
+	fp := t.FilePath()
+	if fp == "" {
 		foundPath, foundSID := t.discoverFile()
 		if foundPath == "" {
 			return out
 		}
+		t.mu.Lock()
 		t.filePath = foundPath
+		t.mu.Unlock()
+		fp = foundPath
 		if foundSID != "" && t.sessionID == "" {
 			t.sessionID = foundSID
 			out.SessionID = foundSID
 		}
 		// Only fast-forward if PrepareBeforeStart could not find the file pre-launch AND file wasn't modified after launch.
 		if resumeExisting && !t.seenPreload {
-			if fi, err := os.Stat(t.filePath); err == nil && fi.ModTime().Before(t.launchedAt) {
+			if fi, err := os.Stat(fp); err == nil && fi.ModTime().Before(t.launchedAt) {
 				t.offset = fi.Size()
 			}
 			t.seenPreload = true
@@ -169,7 +188,7 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 		t.seenPreload = true
 	}
 
-	fi, err := os.Stat(t.filePath)
+	fi, err := os.Stat(fp)
 	if err != nil {
 		return out
 	}
@@ -181,7 +200,7 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 		return out
 	}
 
-	f, err := os.Open(t.filePath)
+	f, err := os.Open(fp)
 	if err != nil {
 		return out
 	}

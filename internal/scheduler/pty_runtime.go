@@ -104,6 +104,13 @@ func (s *Scheduler) evictExcessParkedPTYs(ctx context.Context) {
 			delete(s.livePTYs, victim)
 			delete(s.livePTYStation, victim)
 			delete(s.livePTYFingerprint, victim)
+			if s.sessions[victim] == nil && !s.termBurstActive[victim] {
+				delete(s.livePickerScreens, victim)
+				delete(s.liveScreens, victim)
+				delete(s.lastSentMainHash, victim)
+				delete(s.lastStepTouch, victim)
+				delete(s.lastScreenEmit, victim)
+			}
 		}
 	}
 	keep := make([]string, 0, len(s.livePTYOrder))
@@ -137,6 +144,13 @@ func (s *Scheduler) closeManagedPTY(ctx context.Context, taskID string) {
 	delete(s.livePTYs, taskID)
 	delete(s.livePTYStation, taskID)
 	delete(s.livePTYFingerprint, taskID)
+	if s.sessions[taskID] == nil && !s.termBurstActive[taskID] {
+		delete(s.livePickerScreens, taskID)
+		delete(s.liveScreens, taskID)
+		delete(s.lastSentMainHash, taskID)
+		delete(s.lastStepTouch, taskID)
+		delete(s.lastScreenEmit, taskID)
+	}
 	if len(s.livePTYOrder) > 0 {
 		keep := make([]string, 0, len(s.livePTYOrder))
 		for _, id := range s.livePTYOrder {
@@ -355,10 +369,11 @@ func (s *Scheduler) handlePTYTurnActive(ctx context.Context, taskID string) {
 		return
 	}
 	newRunID := "run_" + uuid.NewString()[:8]
+	// Stamp newRunID onto the PTY BEFORE publishing s.activeRunID so early Turn-2 events aren't dropped with stale runID!
+	h.SetRunID(newRunID)
 	s.sessions[taskID] = h.(agents.SessionHandle)
 	s.activeRunID[taskID] = newRunID
 	s.mu.Unlock()
-	h.SetRunID(newRunID)
 
 	now := time.Now().UTC()
 	var moved bool

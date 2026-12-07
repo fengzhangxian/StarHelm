@@ -88,6 +88,7 @@ type Scheduler struct {
 	stateVersion         atomic.Uint64
 	lastStepTouch        map[string]time.Time
 	lastScreenEmit       map[string]time.Time
+	lastSentMainHash     map[string]string // taskID -> last emitted SSOT MainHash (enables <500B dockOnly IPC ticks)
 	liveScreens          map[string]string // taskID -> latest live native terminal screen snapshot
 	liveScreenRev        map[string]uint64 // taskID -> monotonic rev guarding against concurrent merge clobber
 	livePickerScreens    map[string]string // taskID -> active transient TUI modal (/mcp, /model, /resume) preserved across Snapshot()
@@ -155,6 +156,7 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		yxCommentSeeded:      map[string]bool{},
 		lastStepTouch:        map[string]time.Time{},
 		lastScreenEmit:       map[string]time.Time{},
+		lastSentMainHash:     map[string]string{},
 		liveScreens:          map[string]string{},
 		liveScreenRev:        map[string]uint64{},
 		livePickerScreens:    map[string]string{},
@@ -2782,6 +2784,7 @@ func (s *Scheduler) SetFocusedTask(ctx context.Context, taskID string) {
 	taskID = strings.TrimSpace(taskID)
 	s.mu.Lock()
 	s.focusedTaskID = taskID
+	delete(s.lastSentMainHash, taskID)
 	bg := s.bgCtx
 	sess := s.sessions[taskID]
 	cachedPicker := s.livePickerScreens[taskID]
@@ -2831,6 +2834,9 @@ func (s *Scheduler) SetVisibleTasks(ctx context.Context, taskIDs []string) {
 	}
 	s.mu.Lock()
 	s.visibleTaskIDs = clean
+	for _, id := range clean {
+		delete(s.lastSentMainHash, id)
+	}
 	s.mu.Unlock()
 }
 
@@ -4280,6 +4286,7 @@ func (s *Scheduler) LoadTerminalHistory(ctx context.Context, taskID string) (str
 		merged = agents.MergeOrcaScreenHistory(existing, fullScr)
 	}
 	s.mu.Lock()
+	delete(s.lastSentMainHash, taskID)
 	if s.sessions[taskID] != nil || s.termBurstActive[taskID] {
 		s.liveScreens[taskID] = merged
 		s.liveScreenRev[taskID]++
@@ -4931,6 +4938,8 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	now := time.Now().UTC()
 	used, attn := 0, 0
 	s.mu.Lock()
+	// Client just hydrated/reloaded via Snapshot(): clear dockOnly hash tracker so next live frame sends a clean full mainHash!
+	clear(s.lastSentMainHash)
 	screenCopy := make(map[string]string, len(s.liveScreens))
 	for k, v := range s.liveScreens {
 		screenCopy[k] = v
@@ -6243,21 +6252,8 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 	// Fast-path: live PTY byte chunks & user-initiated follow-up turns are delivered even while a
 	// warm PTY is parked in StatusReview/StatusPaused (when activeRunID has been cleared after turn completion).
 	if ev.Kind == agents.EventPtyChunk {
-		s.mu.Lock()
-		_, isAborted := s.abortedRuns[runID]
-		ptyAlive := s.livePTYs[taskID] != nil && s.livePTYs[taskID].IsAlive()
-		matchesActive := s.activeRunID[taskID] == runID
-		isFocused := s.focusedTaskID == "" || s.focusedTaskID == taskID
-		s.mu.Unlock()
-		if isAborted || (!matchesActive && !ptyAlive) || !isFocused {
-			return
-		}
-		s.emit("task:pty", map[string]any{
-			"taskId": taskID,
-			"seq":    ev.PtySeq,
-			"data":   base64.StdEncoding.EncodeToString(ev.PtyData),
-			"reset":  ev.PtyReset,
-		})
+		// Unified SSOT terminal UI consumes `task:screen` across all agents; raw PTY byte chunks remain
+		// in-process inside ptySession's RingBuffer & VTScreen with zero WebView2 base64 IPC overhead.
 		return
 	}
 	if ev.Kind == agents.EventTurnActive {
@@ -6375,9 +6371,18 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 
 	case agents.EventTermScreen:
 		if ev.Screen != "" {
+			isTermScreenValidLocked := func() bool {
+				if _, aborted := s.abortedRuns[runID]; aborted {
+					return false
+				}
+				curActive := s.activeRunID[taskID]
+				if curActive == runID {
+					return true
+				}
+				return curActive == "" && s.livePTYs[taskID] != nil && s.livePTYs[taskID].IsAlive()
+			}
 			s.mu.Lock()
-			_, isAborted := s.abortedRuns[runID]
-			if s.activeRunID[taskID] != runID || isAborted {
+			if !isTermScreenValidLocked() {
 				s.mu.Unlock()
 				return
 			}
@@ -6392,9 +6397,10 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 
 			// Perform potentially large O(N) screen merge OUTSIDE global s.mu so UI Snapshot/SendTerminalInput never block!
 			emitScreen := ev.Screen
-			if agents.IsOrcaTUIPickerScreen(ev.Screen) {
+			isPicker := agents.IsOrcaTUIPickerScreen(ev.Screen)
+			if isPicker {
 				s.mu.Lock()
-				if s.activeRunID[taskID] == runID {
+				if isTermScreenValidLocked() {
 					s.livePickerScreens[taskID] = emitScreen
 				}
 				s.mu.Unlock()
@@ -6408,7 +6414,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					}
 				}
 				s.mu.Lock()
-				if s.activeRunID[taskID] == runID {
+				if isTermScreenValidLocked() {
 					// If LoadTerminalHistory or another writer updated s.liveScreens while we merged unlocked, re-merge once so we never clobber it!
 					if !ev.ReplaceScreen && s.liveScreenRev[taskID] != prevRev && s.liveScreens[taskID] != "" {
 						newestBase := s.liveScreens[taskID]
@@ -6416,7 +6422,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						emitScreen = agents.MergeOrcaScreenHistory(newestBase, ev.Screen)
 						s.mu.Lock()
 					}
-					if s.activeRunID[taskID] == runID {
+					if isTermScreenValidLocked() {
 						delete(s.livePickerScreens, taskID)
 						s.liveScreens[taskID] = emitScreen
 						s.liveScreenRev[taskID]++
@@ -6425,28 +6431,47 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				s.mu.Unlock()
 			}
 
-			// Emit live terminal frame IMMEDIATELY before async SQLite metadata write so UI renders with zero DB lag!
-			// Skip pushing `task:screen` over WebView2 IPC when a live native PTY is streaming directly to xterm.js
-			// (xterm.js ignores `task:screen`, while SQLite below still persists the dormant fallback snapshot).
-			if !s.hasLiveManagedPTY(taskID) {
-				s.mu.Lock()
-				focused := s.focusedTaskID == "" || s.focusedTaskID == taskID
-				minInterval := 1500 * time.Millisecond
-				if focused {
-					minInterval = 80 * time.Millisecond
+			// Emit unified SSOT terminal frame across ALL agents (Orca, Claude Code, Antigravity, Codex, Cursor, DeepSeek)
+			// with focused 80ms / background 1500ms pacing + ultra-light dockOnly delta IPC (~300B vs 500KB)!
+			s.mu.Lock()
+			focused := s.focusedTaskID == "" || s.focusedTaskID == taskID
+			minInterval := 1500 * time.Millisecond
+			if focused {
+				minInterval = 80 * time.Millisecond
+			}
+			canDockOnly := !isPicker && !ev.PrependScroll && ev.ReplaceScreen && ev.DockOnlySafe && ev.MainHash != "" && s.lastSentMainHash[taskID] == ev.MainHash
+			shouldEmitScreen := ev.PrependScroll || isPicker || now.Sub(s.lastScreenEmit[taskID]) >= minInterval
+			if shouldEmitScreen {
+				s.lastScreenEmit[taskID] = now
+				if !canDockOnly {
+					if !isPicker && !ev.PrependScroll && ev.ReplaceScreen && ev.DockOnlySafe && ev.MainHash != "" {
+						s.lastSentMainHash[taskID] = ev.MainHash
+					} else {
+						delete(s.lastSentMainHash, taskID)
+					}
 				}
-				shouldEmitScreen := ev.PrependScroll || agents.IsOrcaTUIPickerScreen(ev.Screen) || now.Sub(s.lastScreenEmit[taskID]) >= minInterval
-				if shouldEmitScreen {
-					s.lastScreenEmit[taskID] = now
-				}
-				s.mu.Unlock()
-				if shouldEmitScreen {
+			}
+			s.mu.Unlock()
+			if shouldEmitScreen {
+				if canDockOnly {
 					s.emit("task:screen", map[string]any{
+						"taskId":     taskID,
+						"dockOnly":   true,
+						"mainHash":   ev.MainHash,
+						"dockScreen": ev.DockScreen,
+						"summary":    ev.Summary,
+					})
+				} else {
+					payload := map[string]any{
 						"taskId":  taskID,
 						"screen":  emitScreen,
 						"summary": ev.Summary,
 						"prepend": ev.PrependScroll,
-					})
+					}
+					if ev.MainHash != "" && ev.DockOnlySafe && !isPicker {
+						payload["mainHash"] = ev.MainHash
+					}
+					s.emit("task:screen", payload)
 				}
 			}
 			if needMetaWrite {
@@ -6652,6 +6677,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			delete(s.sessions, taskID)
 			delete(s.activeRunID, taskID)
 			delete(s.lastStepTouch, taskID)
+			delete(s.lastSentMainHash, taskID)
 			delete(s.livePickerScreens, taskID)
 			if !s.termBurstActive[taskID] {
 				delete(s.liveScreens, taskID)
@@ -6726,6 +6752,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			delete(s.sessions, taskID)
 			delete(s.activeRunID, taskID)
 			delete(s.lastStepTouch, taskID)
+			delete(s.lastSentMainHash, taskID)
 			delete(s.livePickerScreens, taskID)
 			if !s.termBurstActive[taskID] {
 				delete(s.liveScreens, taskID)
@@ -6805,6 +6832,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			delete(s.sessions, taskID)
 			delete(s.activeRunID, taskID)
 			delete(s.lastStepTouch, taskID)
+			delete(s.lastSentMainHash, taskID)
 			delete(s.livePickerScreens, taskID)
 			if !s.termBurstActive[taskID] {
 				delete(s.liveScreens, taskID)

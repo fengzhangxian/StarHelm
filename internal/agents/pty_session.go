@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -241,6 +242,7 @@ type ptySession struct {
 
 	mu                 sync.Mutex
 	writeMu            sync.Mutex // serializes all PTY writes & inter-send pacing so consecutive sends never coalesce
+	cpReplyMu          sync.Mutex // serializes multi-step checkpoint reply keystrokes (↑/↓/Space/Enter)
 	lastPromptSubmitAt time.Time
 	steerGraceUntil    time.Time
 	steerSubmittedAt   time.Time
@@ -260,12 +262,20 @@ type ptySession struct {
 	lastTurnStartedAt  time.Time
 	turnOutputBytes    int64
 	lastCheckpointSig  string
+	activeCPID         string
 	waitingCheckpoint  bool
 	seenMilestones     map[string]bool
 	lastScreenSnapshot string
+	lastScreenMainHash string
+	lastScreenDock     string
+	lastSlashCmdAt     time.Time
+	lastSlashMainHash  string
+	screenNotify       chan struct{}
 	pendingFollowUps   []string
 	tier2LineBuf       strings.Builder
 	doneCh             chan struct{}
+	ctx                context.Context
+	cancel             context.CancelFunc
 
 	evMu       sync.Mutex
 	evClosed   bool
@@ -298,6 +308,7 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 	}
 	hasInitialPrompt := strings.TrimSpace(initialPrompt) != ""
 
+	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s := &ptySession{
 		spec:              spec,
 		emit:              emit,
@@ -305,6 +316,8 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 		ring:              pty.NewRingBuffer(512 * 1024),
 		vt:                pty.NewVTScreen(cols, rows, 600),
 		tailer:            tailer,
+		ctx:               sessCtx,
+		cancel:            sessCancel,
 		runID:             spec.RunID,
 		sessionID:         preSID,
 		cols:              cols,
@@ -315,6 +328,7 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 		lastTurnStartedAt: launchedAt,
 		seenMilestones:    map[string]bool{},
 		doneCh:            make(chan struct{}),
+		screenNotify:      make(chan struct{}, 1),
 		ctrlEvCh:          make(chan AgentEvent, 256),
 		ctrlEvDone:        make(chan struct{}),
 	}
@@ -400,6 +414,12 @@ func (s *ptySession) ReplaySnapshot() ([]byte, uint64, int, int) {
 }
 
 func (s *ptySession) PlainScreen() string {
+	s.mu.Lock()
+	snap := s.lastScreenSnapshot
+	s.mu.Unlock()
+	if snap != "" && !isOrcaTUIPickerScreen(snap) {
+		return snap
+	}
 	return s.vt.PlainText(500)
 }
 
@@ -472,14 +492,29 @@ func (s *ptySession) WriteRaw(data []byte) error {
 	return err
 }
 
+func (s *ptySession) triggerScreenRefresh() {
+	if s.screenNotify == nil {
+		return
+	}
+	select {
+	case s.screenNotify <- struct{}{}:
+	default:
+	}
+}
+
 func (s *ptySession) SendTerminalInput(_ context.Context, text string, enter, interrupt, raw bool) error {
+	var err error
 	if interrupt {
-		return s.WriteRaw([]byte{0x03})
+		err = s.WriteRaw([]byte{0x03})
+	} else if raw {
+		err = s.WriteRaw([]byte(text))
+	} else {
+		err = s.sendFormattedPrompt(text, enter)
 	}
-	if raw {
-		return s.WriteRaw([]byte(text))
+	if err == nil {
+		s.triggerScreenRefresh()
 	}
-	return s.sendFormattedPrompt(text, enter)
+	return err
 }
 
 func (s *ptySession) SendInput(_ context.Context, text string) error {
@@ -521,7 +556,12 @@ func (s *ptySession) sendFormattedPrompt(text string, enter bool) error {
 		s.mu.Unlock()
 		return pty.ErrClosed
 	}
+	if enter && trimmed != "" && isSlash && !strings.EqualFold(trimmed, "/clear") {
+		s.lastSlashCmdAt = now
+		s.lastSlashMainHash = s.lastScreenMainHash
+	}
 	if enter && trimmed != "" && !isSlash {
+		s.lastSlashCmdAt = time.Time{}
 		s.lastSentUserText = trimmed
 		s.lastSentUserAt = now
 		if !s.turnActive {
@@ -605,7 +645,11 @@ func (s *ptySession) Abort() error {
 	}
 	s.aborted = true
 	s.alive = false
+	cancel := s.cancel
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	_ = s.proc.GracefulStop(800 * time.Millisecond)
 	return nil
 }
@@ -623,7 +667,11 @@ func (s *ptySession) GracefulQuit() error {
 	}
 	s.quitting = true
 	s.alive = false
+	cancel := s.cancel
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	_ = s.proc.GracefulStop(1500 * time.Millisecond)
 	return nil
 }
@@ -693,7 +741,7 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 	defer frameTicker.Stop()
 	syncTicker := time.NewTicker(350 * time.Millisecond)
 	defer syncTicker.Stop()
-	screenTicker := time.NewTicker(3 * time.Second)
+	screenTicker := time.NewTicker(250 * time.Millisecond)
 	defer screenTicker.Stop()
 
 	flushPending := func() {
@@ -706,19 +754,18 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 		rawPending = nil
 		rawMu.Unlock()
 
-		seq := s.ring.Write(batch)
+		_ = s.ring.Write(batch)
 		s.vt.Write(batch)
 		s.mu.Lock()
 		s.lastOutputAt = time.Now()
 		s.turnOutputBytes += int64(len(batch))
 		s.mu.Unlock()
-		if !s.isStopped() {
-			s.emitEvent(AgentEvent{Kind: EventPtyChunk, PtyData: batch, PtySeq: seq})
-		}
 	}
 
 	var lastPollOutputAt time.Time
 	var lastIdlePollAt time.Time
+	var lastScreenOutputAt time.Time
+	var lastScreenCheckAt time.Time
 
 	for {
 		select {
@@ -744,10 +791,37 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 			lastIdlePollAt = time.Now()
 			s.pollDualViewChannels(isResume)
 
+		case <-s.screenNotify:
+			flushPending()
+			if s.isStopped() {
+				continue
+			}
+			s.mu.Lock()
+			lastScreenOutputAt = s.lastOutputAt
+			s.mu.Unlock()
+			lastScreenCheckAt = time.Now()
+			s.persistScreenSnapshot(false)
+
 		case <-screenTicker.C:
 			if s.isStopped() {
 				continue
 			}
+			s.mu.Lock()
+			isActive := s.turnActive
+			outAt := s.lastOutputAt
+			s.mu.Unlock()
+			// Zero-idle-waste guard: skip redundant VT/SSOT screen builds when no new PTY bytes arrived!
+			if outAt.Equal(lastScreenOutputAt) {
+				minQuietCheck := time.Second
+				if !isActive {
+					minQuietCheck = 2 * time.Second
+				}
+				if !lastScreenCheckAt.IsZero() && time.Since(lastScreenCheckAt) < minQuietCheck {
+					continue
+				}
+			}
+			lastScreenOutputAt = outAt
+			lastScreenCheckAt = time.Now()
 			s.persistScreenSnapshot(false)
 
 		case code := <-exitCh:
@@ -860,7 +934,11 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			if st.Kind == "USER" && s.isDuplicateRecentUserStep(st.Title) {
 				continue
 			}
-			s.emitEvent(AgentEvent{Kind: EventStep, Step: &st})
+			stepCopy := st
+			s.emitEvent(AgentEvent{Kind: EventStep, Step: &stepCopy})
+		}
+		if len(delta.Steps) > 0 || delta.SessionID != "" {
+			s.triggerScreenRefresh()
 		}
 		if delta.LastReply != "" {
 			s.mu.Lock()
@@ -933,6 +1011,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			hadCP := s.waitingCheckpoint
 			s.waitingCheckpoint = false
 			s.lastCheckpointSig = ""
+			s.activeCPID = ""
 			s.mu.Unlock()
 			if hadCP {
 				s.emitEvent(AgentEvent{Kind: EventCheckpointCleared})
@@ -945,7 +1024,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 	}
 
 	// Tier-2: VT Screen Semantic & Checkpoint Scanner (all 5 stations for checkpoints; Cursor/dsh for steps & completion)
-	tail := s.vt.TailLines(28)
+	tail := s.vt.TailLines(32)
 	if len(tail) == 0 {
 		return
 	}
@@ -955,6 +1034,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 	turnAge := time.Since(s.lastTurnStartedAt)
 	turnBytes := s.turnOutputBytes
 	lastReply := s.lastReply
+	wasWaitingCP := s.waitingCheckpoint
 	s.mu.Unlock()
 
 	// Opportunistic session UUID discovery from screen/title for stations that print it (e.g. Cursor / agy)
@@ -968,55 +1048,123 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		}
 	}
 
-	// Interactive approval / question detection across ALL 5 CLI stations
-	if turnActive && quietFor >= 1500*time.Millisecond {
+	// Interactive approval / question detection across ALL 5 CLI stations (100% unified with Orca):
+	// enrich with full local JSONL transcript Context + untruncated Options + MultiSelect + stable activeCPID!
+	minQuietForCP := 1500 * time.Millisecond
+	if wasWaitingCP {
+		// While already in a multi-question flow (e.g. Question 1/3 -> 2/3), refresh quickly as soon as next question settles
+		minQuietForCP = 350 * time.Millisecond
+	}
+	if turnActive && quietFor >= minQuietForCP {
 		pq := parseOrcaTerminalQuestion(tail, lastReply)
 		if pq.HasInteractiveMenu && len(pq.Options) >= 2 {
-			sig := pq.Title + "|" + strings.Join(pq.Options, "|")
+			wantQIdx := parseQuestionIndexHint(pq.Title, pq.Prompt)
+			if tfp := s.tailer.FilePath(); tfp != "" {
+				if tq := extractTranscriptWaitingQuestionFromFile(tfp, wantQIdx); tq.Prompt != "" || tq.Context != "" || len(tq.Options) > 0 {
+					if len([]rune(tq.Context)) > len([]rune(pq.Context)) {
+						pq.Context = tq.Context
+					}
+					if !pq.IsApproval {
+						if tq.Prompt != "" && (pq.Prompt == "" || len([]rune(tq.Prompt)) >= len([]rune(pq.Prompt))-4) {
+							pq.Prompt = tq.Prompt
+						}
+						if len(tq.Options) > 0 && (len(pq.Options) == 0 || len(tq.Options) >= len(pq.Options)) {
+							pq.Options = tq.Options
+						}
+						if tq.MultiSelect {
+							pq.MultiSelect = true
+						}
+						if tq.Title != "" && pq.Title == "" {
+							pq.Title = tq.Title
+						}
+					}
+				}
+			}
+			stationLabel := ptyStationDisplayName(s.spec.StationID)
+			cpTitle := pq.Title
+			if strings.HasPrefix(cpTitle, "Orca ") {
+				cpTitle = stationLabel + strings.TrimPrefix(cpTitle, "Orca")
+			}
+			if cpTitle == "" {
+				if pq.IsApproval {
+					cpTitle = stationLabel + " 等待你确认授权"
+				} else {
+					cpTitle = stationLabel + " 等待你的确认"
+				}
+			}
+			cpPrompt := pq.Prompt
+			cpContext := strings.TrimSpace(pq.Context)
+			if cpContext == "" && strings.TrimSpace(lastReply) != "" {
+				cpContext = strings.TrimSpace(lastReply)
+			}
+			if cpContext == strings.TrimSpace(cpPrompt) {
+				cpContext = ""
+			}
+			cpKind := "question"
+			if pq.IsApproval {
+				cpKind = "permission"
+			}
+			msFlag := "0"
+			if pq.MultiSelect {
+				msFlag = "1"
+			}
+			sig := cpKind + "|" + cpTitle + "|" + cpPrompt + "|" + cpContext + "|" + pq.Command + "|" + msFlag + "|" + strings.Join(pq.Options, "\x1f")
 			s.mu.Lock()
 			alreadySent := s.waitingCheckpoint && s.lastCheckpointSig == sig
 			if !alreadySent {
 				s.waitingCheckpoint = true
 				s.lastCheckpointSig = sig
+				if s.activeCPID == "" {
+					s.activeCPID = "cp_" + uuid.NewString()[:8]
+				}
 			}
+			cpID := s.activeCPID
 			s.mu.Unlock()
 			if !alreadySent {
-				title := pq.Title
-				if title == "" {
-					title = "终端等待你的确认"
-				}
-				kind := "question"
-				if pq.IsApproval {
-					kind = "permission"
-				}
 				s.emitEvent(AgentEvent{
 					Kind: EventCheckpoint,
 					Checkpoint: &domain.Checkpoint{
-						ID:        "cp_" + uuid.NewString()[:8],
-						TaskID:    s.spec.TaskID,
-						RunID:     runID,
-						Kind:      kind,
-						Title:     title,
-						Prompt:    pq.Prompt,
-						Command:   pq.Command,
-						Options:   pq.Options,
-						CreatedAt: time.Now().UTC(),
+						ID:          cpID,
+						TaskID:      s.spec.TaskID,
+						RunID:       runID,
+						Kind:        cpKind,
+						Title:       cpTitle,
+						Prompt:      cpPrompt,
+						Context:     cpContext,
+						Command:     pq.Command,
+						Options:     pq.Options,
+						MultiSelect: pq.MultiSelect,
+						CreatedAt:   time.Now().UTC(),
 					},
 				})
+				s.triggerScreenRefresh()
 			}
-		}
-	} else {
-		s.mu.Lock()
-		hadCP := s.waitingCheckpoint
-		if hadCP && quietFor < 500*time.Millisecond {
+		} else if wasWaitingCP {
+			// Interactive menu disappeared after answering/skipping -> clear checkpoint cleanly
+			s.mu.Lock()
+			hadCP := s.waitingCheckpoint
 			s.waitingCheckpoint = false
 			s.lastCheckpointSig = ""
-		} else {
-			hadCP = false
+			s.activeCPID = ""
+			s.mu.Unlock()
+			if hadCP {
+				s.emitEvent(AgentEvent{Kind: EventCheckpointCleared})
+				s.triggerScreenRefresh()
+			}
 		}
-		s.mu.Unlock()
-		if hadCP {
-			s.emitEvent(AgentEvent{Kind: EventCheckpointCleared})
+	} else if wasWaitingCP && quietFor < 500*time.Millisecond {
+		// Check whether menu truly disappeared OUTSIDE s.mu so regex parsing never blocks WriteRaw/IsAlive!
+		if pqNow := parseOrcaTerminalQuestion(tail, lastReply); !pqNow.HasInteractiveMenu {
+			s.mu.Lock()
+			hadCP := s.waitingCheckpoint
+			s.waitingCheckpoint = false
+			s.lastCheckpointSig = ""
+			s.activeCPID = ""
+			s.mu.Unlock()
+			if hadCP {
+				s.emitEvent(AgentEvent{Kind: EventCheckpointCleared})
+				s.triggerScreenRefresh()
+			}
 		}
 	}
 
@@ -1086,24 +1234,100 @@ func (s *ptySession) isDuplicateRecentUserStep(title string) bool {
 	return false
 }
 
+func ptyStationDisplayName(id domain.StationID) string {
+	switch id {
+	case domain.StationClaude:
+		return "Claude Code"
+	case domain.StationAgy:
+		return "Antigravity"
+	case domain.StationCodex:
+		return "Codex"
+	case domain.StationCursor:
+		return "Cursor"
+	case domain.StationDeepSeekHarness:
+		return "DeepSeek"
+	default:
+		if s := strings.TrimSpace(string(id)); s != "" {
+			return s
+		}
+		return "终端"
+	}
+}
+
 func (s *ptySession) persistScreenSnapshot(force bool) {
-	plain := s.vt.PlainText(500)
-	if plain == "" {
+	vtPlain := s.vt.PlainText(300)
+	s.mu.Lock()
+	sessCtx := s.ctx
+	slashAt := s.lastSlashCmdAt
+	slashHash := s.lastSlashMainHash
+	prevMainHash := s.lastScreenMainHash
+	prevDock := s.lastScreenDock
+	s.mu.Unlock()
+	if sessCtx == nil {
+		sessCtx = context.Background()
+	}
+
+	var composed string
+	var mainHash string
+	var dockStr string
+	var dockSafe bool
+	inSlashWindow := !slashAt.IsZero() && time.Since(slashAt) < 18*time.Second
+	if vtPlain != "" && isOrcaTUIPickerScreen(vtPlain) {
+		// Active slash-command TUI picker (/mcp, /model, /resume...) -> render directly as live overlay!
+		composed = vtPlain
+	} else if tfp := s.tailer.FilePath(); tfp != "" {
+		// Transcript-First SSOT (identical to Orca): pure structured JSONL conversation body + single-frame live VT dock!
+		if ssotScr, mHash, dStr, dSafe, ok := ResolveOrcaTranscriptScreenByPathParts(sessCtx, s.spec.TaskID, tfp, vtPlain); ok && ssotScr != "" {
+			if inSlashWindow && mHash == slashHash && vtPlain != "" {
+				// Non-picker local slash command output (/status, /help, /cost, /context) prints only to VT, not JSONL!
+				composed = vtPlain
+			} else {
+				if mHash != "" && mHash != slashHash && !slashAt.IsZero() {
+					s.mu.Lock()
+					s.lastSlashCmdAt = time.Time{}
+					s.mu.Unlock()
+				}
+				// Fast zero-alloc skip when both mainHash and live dock string are completely identical!
+				if !force && mHash != "" && mHash == prevMainHash && dStr == prevDock {
+					return
+				}
+				composed = ssotScr
+				mainHash = mHash
+				dockStr = dStr
+				dockSafe = dSafe
+			}
+		}
+	}
+	if composed == "" {
+		composed = vtPlain
+	}
+	if composed == "" {
 		return
 	}
 	s.mu.Lock()
-	unchanged := !force && plain == s.lastScreenSnapshot
+	unchanged := !force && composed == s.lastScreenSnapshot && mainHash == s.lastScreenMainHash && dockStr == s.lastScreenDock
 	if !unchanged {
-		s.lastScreenSnapshot = plain
+		s.lastScreenSnapshot = composed
+		s.lastScreenMainHash = mainHash
+		s.lastScreenDock = dockStr
 	}
 	s.mu.Unlock()
 	if unchanged {
 		return
 	}
+	var summary string
+	if vtPlain != "" {
+		summary = extractOrcaCurrentActivity(strings.Split(vtPlain, "\n"))
+	}
 	s.emitEvent(AgentEvent{
 		Kind:          EventTermScreen,
-		Screen:        plain,
+		Screen:        composed,
+		MainHash:      mainHash,
+		DockScreen:    dockStr,
+		DockOnlySafe:  dockSafe,
 		ReplaceScreen: true,
+		PrependScroll: false,
+		Summary:       summary,
 	})
 }
 
@@ -1178,34 +1402,201 @@ func extractCleanTailSummary(tail []string) string {
 	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
-// ReplyCheckpointOptions maps structured checkpoint replies cleanly into native PTY keystrokes.
-func (s *ptySession) ReplyCheckpointOptions(_ context.Context, selectedOptions []string, extraText string, fallbackCombined string) error {
-	tail := s.vt.TailLines(28)
+// ReplyCheckpointOptions maps structured checkpoint replies cleanly into native PTY keystrokes,
+// matching Orca's exact multi-select checkbox, single-select cursor navigation, and Write-in behavior.
+func (s *ptySession) ReplyCheckpointOptions(_ context.Context, selectedOptions []string, extraText string, fallbackCombined string) (retErr error) {
+	s.cpReplyMu.Lock()
+	defer s.cpReplyMu.Unlock()
+	defer func() {
+		if retErr == nil {
+			// Reset activeCPID ONLY (keep lastCheckpointSig intact!) so the still-visible answered Question 1/1
+			// stays deduplicated until it clears from VT, while a genuinely new Question 2/2 (different sig)
+			// gets a brand-new checkpoint ID instead of overwriting resolved Question 1/2 in SQLite!
+			s.mu.Lock()
+			s.activeCPID = ""
+			s.mu.Unlock()
+			s.triggerScreenRefresh()
+		}
+	}()
+	resolveFallbackText := func() string {
+		msg := strings.TrimSpace(fallbackCombined)
+		if msg == "" {
+			msg = strings.TrimSpace(extraText)
+		}
+		if msg == "" && len(selectedOptions) > 0 {
+			msg = strings.Join(selectedOptions, "；")
+		}
+		return msg
+	}
+	normalizeOptLabel := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if idxSep := strings.Index(s, " — "); idxSep > 0 {
+			s = strings.TrimSpace(s[:idxSep])
+		}
+		for _, suffix := range []string{"(Recommended)", "(recommended)", "（推荐）", "…", "..."} {
+			if strings.HasSuffix(s, suffix) {
+				s = strings.TrimSpace(strings.TrimSuffix(s, suffix))
+			}
+		}
+		return s
+	}
+
+	tail := s.vt.TailLines(32)
 	pq := parseOrcaTerminalQuestion(tail, "")
-	if pq.HasInteractiveMenu && len(pq.Options) > 0 && len(selectedOptions) > 0 {
-		want := strings.TrimSpace(selectedOptions[0])
-		for idx, opt := range pq.Options {
-			if strings.EqualFold(strings.TrimSpace(opt), want) {
-				if idx < len(pq.OptionNums) && pq.OptionNums[idx] > 0 {
-					return s.sendFormattedPrompt(fmt.Sprintf("%d", pq.OptionNums[idx]), true)
+	var tqOptions []string
+	if s.tailer != nil {
+		if tfp := s.tailer.FilePath(); tfp != "" {
+			wantQIdx := parseQuestionIndexHint(pq.Title, pq.Prompt)
+			if tq := extractTranscriptWaitingQuestionFromFile(tfp, wantQIdx); len(tq.Options) > 0 || tq.MultiSelect {
+				if tq.MultiSelect {
+					pq.MultiSelect = true
 				}
-				var seq strings.Builder
-				for i := 0; i < idx; i++ {
-					seq.WriteString("\x1b[B")
-				}
-				seq.WriteString("\r")
-				return s.WriteRaw([]byte(seq.String()))
+				tqOptions = tq.Options
 			}
 		}
 	}
-	msg := strings.TrimSpace(fallbackCombined)
-	if msg == "" {
-		msg = strings.TrimSpace(extraText)
+	if !pq.HasInteractiveMenu && !pq.InWriteInMode {
+		return s.sendFormattedPrompt(resolveFallbackText(), true)
 	}
-	if msg == "" && len(selectedOptions) > 0 {
-		msg = strings.Join(selectedOptions, "；")
+
+	sendKey := func(rawSeq string, pause time.Duration) error {
+		if err := s.WriteRaw([]byte(rawSeq)); err != nil {
+			return err
+		}
+		if pause > 0 {
+			time.Sleep(pause)
+		}
+		return nil
 	}
-	return s.sendFormattedPrompt(msg, true)
+	moveCursor := func(from, to int) error {
+		if from <= 0 || to <= 0 || from == to {
+			return nil
+		}
+		seq := "\x1b[B"
+		steps := to - from
+		if steps < 0 {
+			seq = "\x1b[A"
+			steps = -steps
+		}
+		for i := 0; i < steps; i++ {
+			if err := sendKey(seq, 45*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Case 1: Already inside Write-in (`Your answer:` input open) -> send verbatim text + Enter
+	if pq.InWriteInMode {
+		return s.sendFormattedPrompt(resolveFallbackText(), true)
+	}
+
+	// Map selected option labels back to 1-based menu item indices (OptionNums)
+	optionMatches := func(opt, sel string) bool {
+		optNorm := strings.TrimSpace(opt)
+		selNorm := strings.TrimSpace(sel)
+		optLabel := normalizeOptLabel(optNorm)
+		selLabel := normalizeOptLabel(selNorm)
+		if strings.EqualFold(optNorm, selNorm) || (optLabel != "" && strings.EqualFold(optLabel, selLabel)) {
+			return true
+		}
+		if len([]rune(selLabel)) >= 4 && (strings.HasPrefix(optLabel, selLabel) || strings.HasPrefix(selLabel, optLabel)) {
+			return true
+		}
+		return len([]rune(selLabel)) >= 6 && (strings.HasPrefix(optNorm, selLabel) || strings.HasPrefix(selLabel, optNorm))
+	}
+	var matchedIndices []int
+	matchedSet := map[int]bool{}
+	for _, sel := range selectedOptions {
+		selNorm := strings.TrimSpace(sel)
+		if selNorm == "" {
+			continue
+		}
+		matched := false
+		for idx, opt := range pq.Options {
+			if optionMatches(opt, selNorm) {
+				num := idx + 1
+				if idx < len(pq.OptionNums) && pq.OptionNums[idx] > 0 {
+					num = pq.OptionNums[idx]
+				}
+				if !matchedSet[num] {
+					matchedSet[num] = true
+					matchedIndices = append(matchedIndices, num)
+				}
+				matched = true
+				break
+			}
+		}
+		// Fallback: match against index-aligned transcript options (when VT truncated or decorated labels)
+		if !matched && len(tqOptions) > 0 && len(tqOptions) == len(pq.Options) {
+			for idx, opt := range tqOptions {
+				if optionMatches(opt, selNorm) {
+					num := idx + 1
+					if idx < len(pq.OptionNums) && pq.OptionNums[idx] > 0 {
+						num = pq.OptionNums[idx]
+					}
+					if !matchedSet[num] {
+						matchedSet[num] = true
+						matchedIndices = append(matchedIndices, num)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	curIdx := pq.CursorIndex
+	if curIdx <= 0 {
+		curIdx = 1
+	}
+	hasExtra := strings.TrimSpace(extraText) != ""
+
+	// Case 2: Multi-select checkbox menu (`1. [ ] ...`) -> sync toggles & submit!
+	if pq.MultiSelect && !hasExtra && len(matchedIndices) > 0 && len(matchedIndices) == len(selectedOptions) {
+		var toToggle []int
+		for checkedIdx := range pq.Checked {
+			if !matchedSet[checkedIdx] {
+				toToggle = append(toToggle, checkedIdx)
+			}
+		}
+		for _, targetIdx := range matchedIndices {
+			if !pq.Checked[targetIdx] {
+				toToggle = append(toToggle, targetIdx)
+			}
+		}
+		sort.Ints(toToggle)
+		for _, targetIdx := range toToggle {
+			if err := moveCursor(curIdx, targetIdx); err != nil {
+				return err
+			}
+			curIdx = targetIdx
+			if err := sendKey(" ", 55*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		return sendKey("\r", 80*time.Millisecond)
+	}
+
+	// Case 3: Single-select menu (`1. Yes` / `2. No`) with 1 exact option selected and no extra text -> navigate & Enter!
+	if !pq.MultiSelect && !hasExtra && len(matchedIndices) == 1 && len(selectedOptions) == 1 {
+		if err := moveCursor(curIdx, matchedIndices[0]); err != nil {
+			return err
+		}
+		return sendKey("\r", 80*time.Millisecond)
+	}
+
+	// Case 4: Custom text / attachments / mixed selection and menu offers `Write-in...` -> open Write-in & submit text!
+	if pq.WriteInIndex > 0 {
+		if err := moveCursor(curIdx, pq.WriteInIndex); err != nil {
+			return err
+		}
+		if err := sendKey("\r", 150*time.Millisecond); err != nil {
+			return err
+		}
+		return s.sendFormattedPrompt(resolveFallbackText(), true)
+	}
+
+	return s.sendFormattedPrompt(resolveFallbackText(), true)
 }
 
 var _ NativePTYHandle = (*ptySession)(nil)
