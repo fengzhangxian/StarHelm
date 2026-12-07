@@ -789,7 +789,7 @@
   // Lightweight, XSS-safe Markdown Renderer (headings, bold/italic/strike, nested lists, code blocks, tables, hr, links, in-place images)
   const unescHtml = s => String(s ?? '').replace(/&(amp|lt|gt|quot|#39);/g, (_, k) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" }[k]));
   const BRAND_JS_RE = /^(?:node|next|nuxt|vue|react|nest|express|three|d3|chart|alpine|htmx|bun|deno|vite|electron|solid|angular|ember|backbone|moment|day|lodash|axios|socket|require|system|reveal|mermaid|pdf|prism|highlight)\.js$/i;
-  const LOCAL_IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico)$/i;
+  const LOCAL_IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
   const LOCAL_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|pdf|docx?|xlsx?|pptx?|csv|txt|log|md|mdx|go|js|cjs|mjs|ts|tsx|jsx|py|java|kt|dart|vue|svelte|css|scss|less|html|htm|json|yaml|yml|toml|xml|sql|sh|bash|ps1|bat|cmd|iss|rs|rb|c|cc|cpp|h|hpp|cs|php|swift|gradle|properties|ini|conf|env)$/i;
   const BARE_FILE_PATH_RE = /(^|[\s(（\[「『：:,，>*])((?:file:\/\/\/[^\s<)"'\]」』*]+|(?:[A-Za-z]:[\\/]|\/(?:Users|home|opt|var|tmp|mnt|Volumes|private|Applications|Library)\/)[^\s<)"'\]」』<>|*?]+|[A-Za-z0-9_.\u4e00-\u9fa5-]+[\\/][A-Za-z0-9_.\/\\\u4e00-\u9fa5-]+\.[A-Za-z0-9]{1,10}|[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif|bmp|svg|pdf|docx?|xlsx?|pptx?|csv|md|go|js|cjs|mjs|ts|tsx|jsx|py|java|kt|dart|vue|css|html|json|yaml|yml|sql|sh|ps1|iss|rs|rb))(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)?)(?![A-Za-z0-9_])/g;
 
@@ -1082,52 +1082,72 @@
           if (span) span.textContent = '加载失败，点击重试';
         });
     });
-    // Also hydrate inline local images ![alt](D:\...\img.png or docs/shot.png) using fast cached thumbnails!
-    scope.querySelectorAll('.md-img-wrap[data-inline-local-path]').forEach(wrap => {
+    // Also hydrate inline local images ![alt](D:\...\img.png) & sent prompt/queue thumbnails using fast cached thumbnails!
+    scope.querySelectorAll('[data-inline-local-path]').forEach(wrap => {
       const img = wrap.querySelector('img[data-inline-local-img]');
-      if (img && img.dataset.hydrated === '1' && img.getAttribute('src')) return;
+      if (img && img.dataset.hydrated === '1' && img.getAttribute('src')) {
+        wrap.classList.add('is-thumb-loaded');
+        return;
+      }
       const localPath = wrap.dataset.inlineLocalPath;
-      const taskId = wrap.dataset.fileTask || wrap.closest('.m-pane')?.dataset?.zoom || ui.selectedId;
+      const taskId = wrap.dataset.fileTask || wrap.closest('.m-pane')?.dataset?.zoom || wrap.closest('#termShell')?.dataset?.termTask || ui.selectedId || '';
       if (!localPath) return;
       const key = `local:${taskId}:${localPath}`;
+      const sharedKey = `local:${localPath}`;
       const ph = wrap.querySelector('.md-img-loading');
-      if (ui.mediaPreviewCache[key]?.dataUrl) {
-        const s = safeImgSrc(ui.mediaPreviewCache[key].dataUrl);
-        if (img && s) { img.src = s; img.style.display = 'block'; img.dataset.hydrated = '1'; }
+      const cachedHit = ui.mediaPreviewCache[key]?.dataUrl ? ui.mediaPreviewCache[key] : ui.mediaPreviewCache[sharedKey];
+      if (cachedHit?.dataUrl) {
+        const s = safeImgSrc(cachedHit.dataUrl);
+        if (img && s) {
+          img.src = s;
+          img.style.display = 'block';
+          img.dataset.hydrated = '1';
+          img.classList.add('is-loaded');
+          wrap.classList.add('is-thumb-loaded');
+        }
         if (ph) ph.style.display = 'none';
         return;
       }
-      if (ui.mediaPreviewFailed.has(key)) {
+      if (ui.mediaPreviewFailed.has(key) || ui.mediaPreviewFailed.has(sharedKey)) {
         const span = ph?.querySelector('span');
         if (span) span.textContent = '图片未找到，点击尝试打开';
         return;
       }
-      if (ui.mediaPreviewPending.has(key)) return;
-      ui.mediaPreviewPending.add(key);
+      if (ui.mediaPreviewPending.has(sharedKey) || ui.mediaPreviewPending.has(key)) return;
+      ui.mediaPreviewPending.add(sharedKey);
       callBackend('previewLocalImage', { path: localPath, taskId, thumb: true })
         .then(res => {
-          ui.mediaPreviewPending.delete(key);
+          ui.mediaPreviewPending.delete(sharedKey);
           const s = safeImgSrc(res?.dataUrl || '');
           if (s) {
             ui.mediaPreviewFailed.delete(key);
+            ui.mediaPreviewFailed.delete(sharedKey);
             cacheMediaPreview(key, res);
-            document.querySelectorAll('.md-img-wrap[data-inline-local-path]').forEach(w => {
-              const wTid = w.dataset.fileTask || w.closest('.m-pane')?.dataset?.zoom || ui.selectedId;
-              if (w.dataset.inlineLocalPath !== localPath || wTid !== taskId) return;
+            cacheMediaPreview(sharedKey, res);
+            document.querySelectorAll('[data-inline-local-path]').forEach(w => {
+              if (w.dataset.inlineLocalPath !== localPath) return;
               const im = w.querySelector('img[data-inline-local-img]');
               const ld = w.querySelector('.md-img-loading');
-              if (im) { im.src = s; im.style.display = 'block'; im.dataset.hydrated = '1'; }
+              if (im) {
+                im.src = s;
+                im.style.display = 'block';
+                im.dataset.hydrated = '1';
+                im.classList.add('is-loaded');
+                w.classList.add('is-thumb-loaded');
+              }
               if (ld) ld.style.display = 'none';
             });
           } else {
             ui.mediaPreviewFailed.add(key);
+            ui.mediaPreviewFailed.add(sharedKey);
             const span = ph?.querySelector('span');
             if (span) span.textContent = '图片未找到，点击尝试打开';
           }
         })
         .catch(() => {
-          ui.mediaPreviewPending.delete(key);
+          ui.mediaPreviewPending.delete(sharedKey);
           ui.mediaPreviewFailed.add(key);
+          ui.mediaPreviewFailed.add(sharedKey);
           const span = ph?.querySelector('span');
           if (span) span.textContent = '图片未找到，点击尝试打开';
         });
@@ -5301,11 +5321,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>`;
       }
-      const oneLine = String(m.text || '').replace(/\s+/g, ' ').trim();
+      const parsedQm = extractPromptAttachmentsAndText(String(m.text || '').split('\n'));
+      const qmAttHtml = parsedQm.attachments.length
+        ? parsedQm.attachments.map(p => renderQueueMiniAttHTML(p)).join('')
+        : '';
+      const oneLine = (parsedQm.textLines.length ? parsedQm.textLines.join(' ') : (parsedQm.attachments.length ? '' : String(m.text || ''))).replace(/\s+/g, ' ').trim();
+      const qmTextHtml = oneLine ? `<span class="task-qm-txt-body">${esc(oneLine)}</span>` : '';
       return `<div class="task-qm-item${canDrag ? ' is-draggable' : ''}" data-qm-row="${esc(m.id)}" data-qm-task="${esc(t.id)}"${canDrag ? ' draggable="true"' : ''}>
         ${canDrag ? `<span class="task-qm-drag" title="拖动调整顺序" aria-hidden="true">⋮⋮</span>` : ''}
         <span class="task-qm-idx">#${idx + 1}</span>
-        <span class="task-qm-txt" data-qm-dbl-edit="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="${esc(m.text || '')}（双击编辑）">${esc(oneLine)}</span>
+        <span class="task-qm-txt" data-qm-dbl-edit="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="${esc(m.text || '')}（双击编辑）">${qmAttHtml}${qmTextHtml}</span>
         <div class="task-qm-acts">
           <button type="button" class="task-qm-btn is-edit" data-qm-edit="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="编辑此条排队内容">编辑</button>
           <button type="button" class="task-qm-btn is-send" data-qm-send-now="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="立即插队发送此消息">立即发送</button>
@@ -5336,7 +5361,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tpl = document.createElement('template');
       tpl.innerHTML = html.trim();
       const nextTray = tpl.content.firstElementChild;
-      if (nextTray) oldTray.replaceWith(nextTray);
+      if (nextTray) {
+        oldTray.replaceWith(nextTray);
+        if (html.includes('data-inline-local-path')) hydrateInlineImages(nextTray);
+      }
     });
     if (focusEdit && ui.editingQM?.taskId === tid) {
       const inp = document.querySelector(`.task-qm-edit-inp[data-qm-edit-inp="${CSS.escape(tid)}"][data-qm-id="${CSS.escape(ui.editingQM.msgId)}"]`);
@@ -6771,8 +6799,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               const numCont = /^(?:[>❯]\s+)?1[.、)]\s*/.test(l1) && /^2[.、)]\s*/.test(l2);
               const startsList = /^(?:1[.、)]|[-*])\s*/.test(l2);
               const colonCont = /[：:]\s*$/.test(l1);
+              const attCont = tokenizeLeadingOrStandalonePromptPaths(l1.replace(/^[>❯]\s+/, '')).isStandalone;
               const looksLikeAiReply = /^(?:已确认|收到|可以验收|已完成|没有绝对|好的|明白|下面|以下是|核心结论|总结|结论)/.test(l2);
-              acceptMulti = (openBr || numCont || startsList || colonCont) && !looksLikeAiReply;
+              acceptMulti = (openBr || numCont || startsList || colonCont || attCont) && !looksLikeAiReply;
             }
           }
           if (acceptMulti) {
@@ -7082,7 +7111,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Cold/legacy mount without turn-block children -> single clean mount
     if (!prevBlks.length || hasNonBlockNonEcho) {
       if (!allowReplaceExisting) return false;
-      termBody.innerHTML = blocks.map(b => b.html).join('') + echoState.html;
+      const fullHtml = blocks.map(b => b.html).join('') + echoState.html;
+      termBody.innerHTML = fullHtml;
+      if (fullHtml.includes('data-inline-local-path')) hydrateInlineImages(termBody);
       termBody._renderedLines = nextLines;
       termBody._lastPatchStats = { total: blocks.length, reused: 0, patched: blocks.length };
       return true;
@@ -7102,6 +7133,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const appendHtml = blocks.slice(prefix).map(b => b.html).join('');
       if (appendHtml) {
         termBody.insertAdjacentHTML('beforeend', appendHtml);
+        if (appendHtml.includes('data-inline-local-path')) hydrateInlineImages(termBody);
       }
       termBody._renderedLines = nextLines;
       termBody._lastPatchStats = { total: blocks.length, reused: prefix, patched: blocks.length - prefix };
@@ -7116,6 +7148,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const deltaHtml = (prefix < blocks.length ? blocks.slice(prefix).map(b => b.html).join('') : '') + echoState.html;
     if (deltaHtml) {
       termBody.insertAdjacentHTML('beforeend', deltaHtml);
+      if (deltaHtml.includes('data-inline-local-path')) hydrateInlineImages(termBody);
     }
     termBody._renderedLines = nextLines;
     termBody._lastPatchStats = { total: blocks.length, reused: prefix, patched: blocks.length - prefix };
@@ -7438,6 +7471,207 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   const PENDING_TERM_ECHO_TTL_MS = 25000;
 
+  const PROMPT_ABS_PATH_PREFIX_RE = /^(?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?:Users|home|opt|var|tmp|mnt|Volumes|private|Applications|Library|data|workspace|root)\/)/i;
+  const PROMPT_INLINE_QUOTED_PATH_RE = /(["'`])((?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?:Users|home|opt|var|tmp|mnt|Volumes|private|Applications|Library|data|workspace|root)\/)[^"'`\r\n]{2,360})\1/g;
+  const PROMPT_INLINE_BARE_PATH_RE = /(^|[\s(（\[「『：:,，、])((?:file:\/\/\/[^\s<)"'\]」』*]+|(?:[A-Za-z]:[\\/]|\/(?:Users|home|opt|var|tmp|mnt|Volumes|private|Applications|Library|data|workspace|root)\/)[^\s<)"'\]」』<>|*?]+))/g;
+
+  function isAbsoluteLocalFilePath(raw) {
+    let s = String(raw || '').trim();
+    if (!s || s.length > 360 || /[\r\n;|&$<>]/.test(s)) return false;
+    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith('`') && s.endsWith('`'))) {
+      s = s.slice(1, -1).trim();
+    }
+    if (!s || /^https?:\/\//i.test(s) || /^\\\\/.test(s)) return false;
+    if (!PROMPT_ABS_PATH_PREFIX_RE.test(s)) return false;
+    const { filePart, baseName } = parseLocalFileRef(s);
+    if (!filePart || /[\\/]$/.test(filePart)) return false;
+    return /^.+?\.[A-Za-z0-9]{1,12}$/.test(baseName);
+  }
+
+  function getPromptFileMeta(rawPath) {
+    let s = String(rawPath || '').trim();
+    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith('`') && s.endsWith('`'))) {
+      s = s.slice(1, -1).trim();
+    }
+    const { filePart, linePart, baseName, isImg } = parseLocalFileRef(s);
+    const displayName = shortTermAttName(filePart, baseName);
+    const extMatch = displayName.match(/\.([A-Za-z0-9]{1,12})$/);
+    const ext = extMatch ? extMatch[1].toUpperCase() : '';
+    const extLow = ext.toLowerCase();
+    let extCat = '';
+    if (/^(?:pdf|ppt|pptx|key)$/.test(extLow)) extCat = 'is-pdf';
+    else if (/^(?:xls|xlsx|csv|tsv)$/.test(extLow)) extCat = 'is-sheet';
+    else if (/^(?:doc|docx|md|mdx|txt|rtf|log)$/.test(extLow)) extCat = 'is-doc';
+    else if (/^(?:zip|rar|7z|tar|gz|tgz|bz2|xz)$/.test(extLow)) extCat = 'is-arch';
+    else if (/^(?:json|yaml|yml|toml|xml|sql|go|js|cjs|mjs|ts|tsx|jsx|py|java|kt|rs|sh|ps1|css|html|vue)$/.test(extLow)) extCat = 'is-code';
+    return { filePart, linePart, baseName, displayName, ext, extCat, isImg };
+  }
+
+  function tokenizeLeadingOrStandalonePromptPaths(rawLine) {
+    const line = String(rawLine || '');
+    const len = line.length;
+    let pos = 0;
+    const items = [];
+    while (pos < len) {
+      while (pos < len && /[\s,，、]/.test(line[pos])) pos++;
+      if (pos >= len) break;
+      const start = pos;
+      const ch = line[pos];
+      if (ch === '"' || ch === "'" || ch === '`') {
+        const close = line.indexOf(ch, pos + 1);
+        if (close > pos + 1) {
+          const inner = line.slice(pos + 1, close);
+          if (isAbsoluteLocalFilePath(inner)) {
+            items.push(parseLocalFileRef(inner).filePart);
+            pos = close + 1;
+            continue;
+          }
+        }
+        pos = start;
+        break;
+      }
+      let end = pos;
+      while (end < len && !/\s/.test(line[end])) end++;
+      let tok = line.slice(pos, end);
+      let trimmedTok = tok.replace(/[,，、;；]+$/, '');
+      if (isAbsoluteLocalFilePath(trimmedTok)) {
+        items.push(parseLocalFileRef(trimmedTok).filePart);
+        pos = pos + trimmedTok.length;
+        continue;
+      }
+      pos = start;
+      break;
+    }
+    const rest = line.slice(pos).trimStart();
+    return { items, rest, isStandalone: items.length > 0 && rest.length === 0 };
+  }
+
+  function joinWrappedPromptPaths(cleanLines) {
+    const out = [];
+    for (let i = 0; i < cleanLines.length; i++) {
+      const cur = String(cleanLines[i] || '');
+      const tr = cur.trim();
+      if (
+        tr &&
+        !/\s/.test(tr) &&
+        PROMPT_ABS_PATH_PREFIX_RE.test(tr) &&
+        !isAbsoluteLocalFilePath(tr) &&
+        i + 1 < cleanLines.length
+      ) {
+        const nextTr = String(cleanLines[i + 1] || '').trim();
+        const mNext = nextTr.match(/^(\S+)([\s\S]*)$/);
+        if (mNext) {
+          const combined = tr + mNext[1];
+          if (isAbsoluteLocalFilePath(combined)) {
+            out.push(combined);
+            const rem = mNext[2].trim();
+            if (rem) out.push(rem);
+            i++;
+            continue;
+          }
+        }
+      }
+      out.push(cur);
+    }
+    return out;
+  }
+
+  function extractPromptAttachmentsAndText(cleanLines) {
+    const joined = joinWrappedPromptPaths(Array.isArray(cleanLines) ? cleanLines : []);
+    const attachments = [];
+    const seen = new Set();
+    const textLines = [];
+    const addPath = p => {
+      const key = String(p || '').toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      attachments.push(p);
+    };
+    for (let i = 0; i < joined.length; i++) {
+      const ln = String(joined[i] || '');
+      const tok = tokenizeLeadingOrStandalonePromptPaths(ln);
+      if (tok.isStandalone) {
+        tok.items.forEach(addPath);
+        continue;
+      }
+      if (textLines.length === 0 && tok.items.length > 0 && tok.rest) {
+        tok.items.forEach(addPath);
+        textLines.push(tok.rest);
+        continue;
+      }
+      textLines.push(ln);
+    }
+    if (attachments.length > 0) {
+      while (textLines.length && !textLines[0].trim()) textLines.shift();
+      while (textLines.length && !textLines[textLines.length - 1].trim()) textLines.pop();
+    }
+    return { attachments, textLines };
+  }
+
+  function renderPromptAttCardHTML(rawPath) {
+    const meta = getPromptFileMeta(rawPath);
+    const safePath = esc(meta.filePart);
+    const safeName = esc(meta.displayName);
+    if (meta.isImg) {
+      const extBadge = meta.ext ? `<span class="t-prompt-att-ext">${esc(meta.ext)}</span>` : '';
+      return `<button type="button" class="t-prompt-att is-img" data-open-local-image="${safePath}" data-inline-local-path="${safePath}" data-inline-alt="${safeName}" data-term-img-hover="1" data-term-img-name="${safeName}" title="点击预览图片：${safePath}"><span class="t-prompt-att-thumb"><span class="t-prompt-att-ph" aria-hidden="true">${PILL_IMG_ICO}</span><img data-inline-local-img="${safePath}" alt="${safeName}" draggable="false" /></span><span class="t-prompt-att-meta"><span class="t-prompt-att-name">${safeName}</span>${extBadge}</span></button>`;
+    }
+    const extBadge = meta.ext ? `<span class="t-prompt-att-ext">${esc(meta.ext)}</span>` : '';
+    const catCls = meta.extCat ? ` ${meta.extCat}` : '';
+    return `<button type="button" class="t-prompt-att is-file${catCls}" data-open-local-file="${safePath}" title="点击打开文件：${safePath}"><span class="t-prompt-att-ficon" aria-hidden="true">${PILL_FILE_ICO}</span><span class="t-prompt-att-name">${safeName}</span>${extBadge}</button>`;
+  }
+
+  function renderPromptInlineAttHTML(rawPath) {
+    const meta = getPromptFileMeta(rawPath);
+    const safePath = esc(meta.filePart);
+    const safeName = esc(meta.linePart ? `${meta.displayName}:${meta.linePart}` : meta.displayName);
+    if (meta.isImg) {
+      return `<button type="button" class="t-prompt-inline-att is-img" data-open-local-image="${safePath}" data-inline-local-path="${safePath}" data-inline-alt="${esc(meta.displayName)}" data-term-img-hover="1" data-term-img-name="${esc(meta.displayName)}" title="点击预览图片：${safePath}"><span class="t-prompt-inline-thumb"><span class="t-prompt-att-ph" aria-hidden="true">${PILL_IMG_ICO}</span><img data-inline-local-img="${safePath}" alt="${esc(meta.displayName)}" draggable="false" /></span><span class="t-prompt-att-name">${safeName}</span></button>`;
+    }
+    const extBadge = meta.ext ? `<span class="t-prompt-att-ext">${esc(meta.ext)}</span>` : '';
+    const catCls = meta.extCat ? ` ${meta.extCat}` : '';
+    return `<button type="button" class="t-prompt-inline-att is-file${catCls}" data-open-local-file="${safePath}" title="点击打开文件：${safePath}"><span class="t-prompt-inline-ficon" aria-hidden="true">${PILL_FILE_ICO}</span><span class="t-prompt-att-name">${safeName}</span>${extBadge}</button>`;
+  }
+
+  function renderQueueMiniAttHTML(rawPath) {
+    const meta = getPromptFileMeta(rawPath);
+    const safePath = esc(meta.filePart);
+    const safeName = esc(meta.displayName);
+    if (meta.isImg) {
+      return `<button type="button" class="task-qm-att is-img" data-open-local-image="${safePath}" data-inline-local-path="${safePath}" data-inline-alt="${safeName}" data-term-img-hover="1" data-term-img-name="${safeName}" title="点击预览图片：${safePath}"><span class="task-qm-att-thumb"><span class="t-prompt-att-ph" aria-hidden="true">${PILL_IMG_ICO}</span><img data-inline-local-img="${safePath}" alt="${safeName}" draggable="false" /></span><span class="task-qm-att-name">${safeName}</span></button>`;
+    }
+    const catCls = meta.extCat ? ` ${meta.extCat}` : '';
+    return `<button type="button" class="task-qm-att is-file${catCls}" data-open-local-file="${safePath}" title="点击打开文件：${safePath}"><span class="task-qm-att-ico" aria-hidden="true">${PILL_FILE_ICO}</span><span class="task-qm-att-name">${safeName}</span></button>`;
+  }
+
+  function renderTermPromptLineInlineHTML(rawLine) {
+    const tokens = [];
+    const stash = html => `\u0000PATT${tokens.push(html) - 1}\u0000`;
+    let s = String(rawLine || '');
+    s = s.replace(PROMPT_INLINE_QUOTED_PATH_RE, (full, q, inner) => {
+      if (!isAbsoluteLocalFilePath(inner)) return full;
+      return stash(renderPromptInlineAttHTML(inner));
+    });
+    s = s.replace(PROMPT_INLINE_BARE_PATH_RE, (full, pre, candidate) => {
+      if (candidate.includes('\u0000') || candidate.startsWith('http')) return full;
+      const cleanCand = candidate.replace(/[.,;:!?。，；：！？]+$/, '');
+      const trail = candidate.slice(cleanCand.length);
+      if (!isAbsoluteLocalFilePath(cleanCand)) return full;
+      return `${pre}${stash(renderPromptInlineAttHTML(cleanCand))}${trail}`;
+    });
+    let rendered = highlightTermInline(esc(s));
+    return rendered.replace(/\u0000PATT(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || '');
+  }
+
+  function renderUserBubbleHTML(rawText, taskId) {
+    const parsed = extractPromptAttachmentsAndText(String(rawText || '').split('\n'));
+    const attsHtml = parsed.attachments.length
+      ? `<div class="t-prompt-atts is-in-chat">${parsed.attachments.map(renderPromptAttCardHTML).join('')}</div>`
+      : '';
+    const textMd = parsed.textLines.length ? renderMarkdown(parsed.textLines.join('\n'), taskId || '') : '';
+    return attsHtml + textMd;
+  }
+
   function renderTermPromptHTML(rawInput, opts = {}) {
     const rawLines = Array.isArray(rawInput) ? rawInput : String(rawInput || '').split('\n');
     const cleanLines = rawLines.map((ln, idx) => {
@@ -7445,28 +7679,37 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (idx === 0) return s.replace(/^\s*[>❯]\s+/, '');
       return s.replace(/^ {1,2}/, '');
     });
-    const bodyHtml = cleanLines.map((ln, idx) => {
-      if (idx === 0) {
-        const mCmd = ln.match(/^(\/[A-Za-z0-9._:-]+)(.*)$/);
-        if (mCmd) {
-          const rest = mCmd[2] ? highlightTermInline(esc(mCmd[2])) : '';
-          return `<span class="t-prompt-cmd">${esc(mCmd[1])}</span>${rest}`;
-        }
-      }
-      return highlightTermInline(esc(ln));
-    }).join('\n');
-    const isMulti = Boolean(opts.multi || cleanLines.length > 1);
+    const parsed = extractPromptAttachmentsAndText(cleanLines);
+    const attsHtml = parsed.attachments.length
+      ? `<div class="t-prompt-atts">${parsed.attachments.map(renderPromptAttCardHTML).join('')}</div>`
+      : '';
+    const textHtml = parsed.textLines.length
+      ? `<div class="t-prompt-text">${parsed.textLines.map((ln, idx) => {
+          if (idx === 0 && !parsed.attachments.length) {
+            const mCmd = ln.match(/^(\/[A-Za-z0-9._:-]+)(.*)$/);
+            if (mCmd) {
+              const rest = mCmd[2] ? renderTermPromptLineInlineHTML(mCmd[2]) : '';
+              return `<span class="t-prompt-cmd">${esc(mCmd[1])}</span>${rest}`;
+            }
+          }
+          return renderTermPromptLineInlineHTML(ln);
+        }).join('\n')}</div>`
+      : '';
+    const bodyHtml = attsHtml + textHtml;
+    const isMulti = Boolean(opts.multi || cleanLines.length > 1 || (parsed.attachments.length > 0 && parsed.textLines.length > 0));
     const cls = [
       'term-line',
       't-prompt',
       isMulti ? 't-prompt-multi' : '',
+      parsed.attachments.length ? 'has-atts' : '',
       opts.isEcho ? 'is-echo' : '',
       opts.isEcho && opts.isEnter ? 'is-enter' : '',
       opts.isEcho && opts.delivered ? 'is-delivered' : '',
     ].filter(Boolean).join(' ');
     const echoAttr = opts.echoId ? ` data-echo-id="${esc(opts.echoId)}"` : '';
+    const rawAttr = opts.isEcho ? ` data-raw-prompt="${esc(cleanLines.join('\n').trim())}"` : '';
     const stateHtml = opts.isEcho ? '<span class="t-prompt-state" aria-hidden="true"><i></i></span>' : '';
-    return `<div class="${cls}"${echoAttr}><span class="t-prompt-mark" aria-hidden="true">›</span><span class="t-prompt-body">${bodyHtml}</span>${stateHtml}</div>`;
+    return `<div class="${cls}"${echoAttr}${rawAttr}><span class="t-prompt-mark" aria-hidden="true">›</span><span class="t-prompt-body">${bodyHtml}</span>${stateHtml}</div>`;
   }
 
   function countStrOccurrences(hay, needle) {
@@ -7539,6 +7782,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (echoState.html) {
       bodyEl.querySelector('.term-empty')?.remove();
       bodyEl.insertAdjacentHTML('beforeend', echoState.html);
+      if (echoState.html.includes('data-inline-local-path')) hydrateInlineImages(bodyEl);
     }
     bodyEl.dataset.echoSig = echoState.sig;
   }
@@ -7568,12 +7812,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const targetBody = bodyEl || findLiveTermBody(taskId);
     if (targetBody) {
       targetBody.querySelector('.term-empty')?.remove();
-      targetBody.insertAdjacentHTML('beforeend', renderTermPromptHTML(clean, {
+      const echoHtml = renderTermPromptHTML(clean, {
         isEcho: true,
         isEnter: true,
         delivered: false,
         echoId,
-      }));
+      });
+      targetBody.insertAdjacentHTML('beforeend', echoHtml);
+      if (echoHtml.includes('data-inline-local-path')) hydrateInlineImages(targetBody);
       targetBody.dataset.echoSig = computePendingEchoesSig(list);
       pinScrollToBottom(targetBody);
       const actEl = targetBody.id === 'termScreenBody'
@@ -7616,7 +7862,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         bodyEl.querySelector(`.term-line.is-echo[data-echo-id="${CSS.escape(echoId)}"]`)?.remove();
       } else {
         bodyEl.querySelectorAll('.term-line.is-echo').forEach(el => {
-          if (!sentTrim || (el.querySelector('.t-prompt-body')?.textContent || el.textContent).trim() === sentTrim) el.remove();
+          const rawP = (el.dataset.rawPrompt || '').trim();
+          const bodyT = (el.querySelector('.t-prompt-body')?.textContent || el.textContent).trim();
+          if (!sentTrim || rawP === sentTrim || bodyT === sentTrim) el.remove();
         });
       }
       bodyEl.dataset.echoSig = computePendingEchoesSig(next);
@@ -7849,7 +8097,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `<div class="t3-sys-pill">${s.ts ? `${esc(s.ts)} · ` : ''}终端命令：${esc(tr)}</div>`;
       }
       return `<div class="t3-user-turn">
-        <div class="t3-user-bubble md-prose">${renderMarkdown(s.title, t?.id || '')}</div>
+        <div class="t3-user-bubble md-prose">${renderUserBubbleHTML(s.title, t?.id || '')}</div>
         ${s.ts ? `<span class="t3-turn-ts">${esc(s.ts)}</span>` : ''}
       </div>`;
     }
@@ -16351,8 +16599,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (chatBody) {
         const label = txt || `（已附 ${staged.length} 个文件）`;
         chatBody.insertAdjacentHTML('beforeend',
-          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble md-prose">${renderMarkdown(label, tid)}</div><span class="t3-turn-ts">刚刚</span></div>` +
+          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble md-prose">${renderUserBubbleHTML(label, tid)}</div><span class="t3-turn-ts">刚刚</span></div>` +
           `<div class="t3-pending-pill"><i class="s-dot run pulse"></i><span>正在送达并等待响应…</span></div>`);
+        hydrateInlineImages(chatBody);
         pinScrollToBottom(chatBody);
       }
       try {
@@ -17008,8 +17257,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (spine && !spine.querySelector('.term-shell')) {
         const label = txt || `（已附 ${staged.length} 个文件）`;
         spine.insertAdjacentHTML('beforeend',
-          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble md-prose">${renderMarkdown(label, tid)}</div><span class="t3-turn-ts">刚刚</span></div>` +
+          `<div class="t3-user-turn is-optimistic"><div class="t3-user-bubble md-prose">${renderUserBubbleHTML(label, tid)}</div><span class="t3-turn-ts">刚刚</span></div>` +
           `<div class="t3-pending-pill"><i class="s-dot run pulse"></i><span>正在送达并等待响应…</span></div>`);
+        hydrateInlineImages(spine);
         if (sc) pinScrollToBottom(sc);
       }
       try {
@@ -19692,7 +19942,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const openAttr = preview
           ? `data-lb-src="${esc(preview)}" data-lb-title="${safeName}"`
           : `data-open-local-image="${safePath}"`;
-        return `<div class="term-att-img" data-term-img-hover="1" data-term-img-name="${safeName}" data-term-img-path="${safePath}">
+        const localHydrateAttrs = preview ? '' : ` data-inline-local-path="${safePath}" data-file-task="${esc(taskId)}"`;
+        return `<div class="term-att-img" data-term-img-hover="1" data-term-img-name="${safeName}" data-term-img-path="${safePath}"${localHydrateAttrs}>
           <button type="button" class="term-att-img-btn" ${openAttr} aria-label="预览图片 ${safeName}">${imgTag}</button>
           <button type="button" class="term-att-img-rm" data-rm-term-att="${esc(taskId)}" data-rm-term-idx="${idx}" title="移除图片" aria-label="移除">×</button>
         </div>`;
@@ -19728,11 +19979,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const p = String(raw?.path || '').trim();
       if (!p) continue;
       if (ui.termStagedByTask[taskId].some(x => x.path === p)) continue;
+      const dispName = shortTermAttName(p, raw.name);
+      const isImg = isTermImageFile(p, raw.mimeType);
+      const previewUrl = raw.previewUrl || '';
+      if (isImg && previewUrl && previewUrl.length <= 360000) {
+        const safeUrl = safeImgSrc(previewUrl);
+        if (safeUrl) {
+          const entry = { dataUrl: safeUrl, localPath: p, name: dispName };
+          cacheMediaPreview(`local:${taskId}:${p}`, entry);
+          cacheMediaPreview(`local:${p}`, entry);
+        }
+      }
       ui.termStagedByTask[taskId].push({
         path: p,
-        name: shortTermAttName(p, raw.name),
-        isImage: isTermImageFile(p, raw.mimeType),
-        previewUrl: raw.previewUrl || '',
+        name: dispName,
+        isImage: isImg,
+        previewUrl,
       });
     }
     syncTermStagedTrayDOM(taskId);

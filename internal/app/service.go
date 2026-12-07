@@ -1333,7 +1333,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		ext := strings.ToLower(filepath.Ext(absPath))
 		switch ext {
-		case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico":
+		case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif":
 		default:
 			return nil, errors.New("当前文件不是支持预览的图片格式")
 		}
@@ -1351,6 +1351,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				mt = "image/svg+xml"
 			case ".webp":
 				mt = "image/webp"
+			case ".avif":
+				mt = "image/avif"
 			default:
 				mt = "image/png"
 			}
