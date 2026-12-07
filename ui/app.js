@@ -2509,7 +2509,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function computeMatrixSig(list) {
     const activeMax = (ui.matrixMaxTaskId && list.some(t => t.id === ui.matrixMaxTaskId)) ? ui.matrixMaxTaskId : '';
-    return `${ui.matrixDensity || 'comfortable'}::${activeMax}::` + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}`).join('|');
+    return `${ui.matrixDensity || 'comfortable'}::${activeMax}::` + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}:${(t.queuedMessages || []).map(m => m.id).join(',')}`).join('|');
   }
 
   function computeSelectedTaskSig(t) {
@@ -2522,6 +2522,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
+    const qmSig = (t.queuedMessages || []).map(m => m.id).join(',');
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
     const isLiveTermView = view === 'term';
@@ -2541,7 +2542,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.workspacePath || '', t.repo || '', t.branchName || '',
       t.mode || '', t.model || '', t.effort || '', t.sandbox || '',
       (isLiveTermView && t.st === 'running') ? '' : t.summary, t.verifyResult, fileSig,
-      cmtSig, mediaSig, attSig, subSig, (isLiveTermView && t.st === 'running') ? '' : stSig,
+      cmtSig, mediaSig, attSig, subSig, qmSig, (isLiveTermView && t.st === 'running') ? '' : stSig,
       isLiveTermView ? 0 : (t.steps?.length || 0),
       isLiveTermView ? '' : (lastStep ? `${lastStep.id || ''}:${lastStep.ts || ''}:${lastStep.title || ''}` : ''),
       t.liveScreen ? 1 : 0,
@@ -5158,21 +5159,125 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<div class="term-line">${highlightTermInline(esc(line))}</div>`;
   }
 
-  function renderTermActivityHTML(activityLines, isRunning) {
+  function buildTermActivitySpec(activityLines, isRunning, hasPendingEcho) {
     const list = Array.isArray(activityLines) ? activityLines.filter(Boolean) : [];
     if (!list.length) {
-      return isRunning ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>实时输出中…</div>` : '';
+      if (hasPendingEcho) {
+        return {
+          cls: 'is-quiet',
+          badge: '',
+          bodyHtml: `<span class="term-act-dot">●</span>已发送，等待终端响应…`,
+          title: '已发送，等待终端响应…',
+        };
+      }
+      if (isRunning) {
+        return {
+          cls: 'is-quiet',
+          badge: '',
+          bodyHtml: `<span class="term-act-dot">●</span>实时输出中…`,
+          title: '实时输出中…',
+        };
+      }
+      return null;
     }
-    // Always render a single primary activity line so #termActivityBar keeps a rock-steady 28px height
-    // and never bounces #termScreenBody / #termPromptBox up and down during streaming!
+    // Always render a single primary activity line verbatim (no character-specific hardcoding!)
+    // so #termActivityBar stays a rock-steady 28px and reflects any CLI's native real-time output at 60fps.
     const agentLines = list.filter(l => /Agent\(/.test(l));
     const primary = list.filter(l => !/^[└╰│|]?\s*tip:/i.test(l)).slice(-1)[0] || list[list.length - 1];
     const cls = /^[└╰│|]?\s*tip:/i.test(primary) ? 'is-tip' : /Agent\(/.test(primary) ? 'is-agent' : 'is-spin';
-    const prefix = agentLines.length > 1 ? `<span class="term-act-badge" style="margin-right:6px;opacity:.85">[${agentLines.length} 个子智能体]</span>` : '';
+    const badge = agentLines.length > 1 ? `[${agentLines.length} 个子智能体]` : '';
     let inner = highlightTermInline(esc(primary));
     inner = inner.replace(/^(\s*)([●○•·*✶✻✽✢✳])(\s+)/, '$1<span class="term-act-dot">$2</span>$3');
-    const titleAttr = agentLines.length > 1 ? ` title="${esc(agentLines.join('\n'))}"` : ` title="${esc(primary)}"`;
-    return `<div class="term-act-line ${cls}"${titleAttr}>${prefix}${inner}</div>`;
+    const title = agentLines.length > 1 ? agentLines.join('\n') : primary;
+    return { cls, badge, bodyHtml: inner, title };
+  }
+
+  function renderTermActivitySpecHTML(spec) {
+    if (!spec) return '';
+    const badgeHtml = spec.badge ? `<span class="term-act-badge">${esc(spec.badge)}</span>` : '';
+    return `<div class="term-act-line ${spec.cls}" title="${esc(spec.title)}">${badgeHtml}<span class="term-act-body">${spec.bodyHtml}</span></div>`;
+  }
+
+  function renderTermActivityHTML(activityLines, isRunning, hasPendingEcho) {
+    return renderTermActivitySpecHTML(buildTermActivitySpec(activityLines, isRunning, hasPendingEcho));
+  }
+
+  // Generic zero-rebuild in-place activity bar updater: patches ONLY .term-act-body at 60fps
+  // without tearing down the container or causing layout thrash. Returns true iff display visibility changed.
+  function patchTermActivityBar(actEl, activityLines, isRunning, hasPendingEcho) {
+    if (!actEl) return false;
+    const spec = buildTermActivitySpec(activityLines, isRunning, hasPendingEcho);
+    if (!spec) {
+      const changed = actEl.style.display !== 'none';
+      if (actEl.dataset.sig !== '') {
+        actEl.dataset.sig = '';
+        actEl.innerHTML = '';
+      }
+      if (changed) actEl.style.display = 'none';
+      return changed;
+    }
+    const sig = `${spec.cls}|${spec.badge}|${spec.bodyHtml}`;
+    const wasHidden = actEl.style.display === 'none';
+    if (actEl.dataset.sig === sig && !wasHidden) {
+      return false;
+    }
+    actEl.dataset.sig = sig;
+    const existingLine = actEl.firstElementChild;
+    if (existingLine && existingLine.classList.contains('term-act-line')) {
+      existingLine.className = `term-act-line ${spec.cls}`;
+      if (existingLine.getAttribute('title') !== spec.title) existingLine.setAttribute('title', spec.title);
+      let badgeEl = existingLine.querySelector('.term-act-badge');
+      if (spec.badge) {
+        if (!badgeEl) {
+          badgeEl = document.createElement('span');
+          badgeEl.className = 'term-act-badge';
+          const bodyEl = existingLine.querySelector('.term-act-body');
+          existingLine.insertBefore(badgeEl, bodyEl || null);
+        }
+        if (badgeEl.textContent !== spec.badge) badgeEl.textContent = spec.badge;
+      } else if (badgeEl) {
+        badgeEl.remove();
+      }
+      const bodyEl = existingLine.querySelector('.term-act-body');
+      if (bodyEl) {
+        if (bodyEl.dataset.htmlSig !== spec.bodyHtml) {
+          bodyEl.dataset.htmlSig = spec.bodyHtml;
+          bodyEl.innerHTML = spec.bodyHtml;
+        }
+      } else {
+        actEl.innerHTML = renderTermActivitySpecHTML(spec);
+      }
+    } else {
+      actEl.innerHTML = renderTermActivitySpecHTML(spec);
+    }
+    if (wasHidden) {
+      actEl.style.display = '';
+      return true;
+    }
+    return false;
+  }
+
+  function renderTaskQueueTrayHTML(t, compact) {
+    const list = Array.isArray(t?.queuedMessages) ? t.queuedMessages : [];
+    if (!list.length) return '';
+    const rows = list.map((m, idx) => {
+      const oneLine = String(m.text || '').replace(/\s+/g, ' ').trim();
+      return `<div class="task-qm-item" data-qm-row="${esc(m.id)}">
+        <span class="task-qm-idx">#${idx + 1}</span>
+        <span class="task-qm-txt" title="${esc(m.text || '')}">${esc(oneLine)}</span>
+        <div class="task-qm-acts">
+          <button type="button" class="task-qm-btn is-send" data-qm-send-now="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="立即插队发送此消息">立即发送</button>
+          <button type="button" class="task-qm-btn is-del" data-qm-remove="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="移出待发队列" aria-label="移出待发队列">×</button>
+        </div>
+      </div>`;
+    }).join('');
+    return `<div class="task-queue-tray${compact ? ' is-compact' : ''}" data-queue-tray="${esc(t.id)}">
+      <div class="task-qm-hd">
+        <span class="task-qm-hd-l"><strong>待发队列 (${list.length})</strong>${compact ? '' : '<span>当前轮次完成后自动依次发送</span>'}</span>
+        <button type="button" class="task-qm-clear" data-qm-clear="${esc(t.id)}" title="清空全部待发消息">清空</button>
+      </div>
+      <div class="task-qm-list">${rows}</div>
+    </div>`;
   }
 
   function renderTermPillsHTML(pillRows) {
@@ -7082,9 +7187,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const termDraft = ui.drafts['term:' + t.id] || '';
     const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
     const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
-    const actHtml = renderTermActivityHTML(parts.activityLines, isRunning);
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
-    const effectiveActHtml = actHtml || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
+    const effectiveActHtml = renderTermActivityHTML(parts.activityLines, isRunning, echoState.items.length > 0);
     const pillsHtml = renderTermPillsHTML(parts.pillRows);
     return `
       <div class="term-shell${ui.termExpanded ? ' is-expanded' : ''}${ui.termCompactMode ? ' is-compact-term' : ''}" id="termShell" data-term-task="${esc(t.id)}"${canInteract ? ` data-drop-scope="term:${esc(t.id)}"` : ''}>
@@ -7111,13 +7215,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="term-activity-bar" id="termActivityBar" style="${effectiveActHtml ? '' : 'display:none'}">${effectiveActHtml}</div>
           <div class="term-status-bar" id="termStatusBar" style="display:none"><i class="s-dot ${isRunning ? 'run pulse' : 'muted'}"></i><span class="term-st-txt">${esc(parts.footerText)}</span></div>
           ${canInteract ? `
+          ${renderTaskQueueTrayHTML(t, false)}
           ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box" id="termPromptBox">
             <span class="term-prompt-glyph">&gt;</span>
-            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="输入消息或 / 查看命令（Enter 发送，Shift+Enter 换行，↑↓←→ 导航，Esc 取消）" autocomplete="off">${esc(termDraft)}</textarea>
+            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="输入消息或 / 查看命令（Enter 立即发送，Ctrl+Enter 排队，Shift+Enter 换行）" autocomplete="off">${esc(termDraft)}</textarea>
             <span class="term-sending-tag">发送中…</span>
             <button type="button" class="term-att-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
-            <button type="button" class="term-send-btn" id="btnTermCmdSend">发送</button>
+            <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
+            <button type="button" class="term-send-btn" id="btnTermCmdSend" title="立即发送给智能体（Enter）">立即发送</button>
           </div>
           <div class="term-hint-row" id="termHintRow">
             <div class="term-hint-l">
@@ -9471,12 +9577,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ? `<div class="banner-strip" style="margin-top:6px;border-radius:6px">
                   <span>该 Orca Chat 会话在桌面端继续对话后，星舵会自动实时同步最新进展。</span>
                 </div>`
-              : `${renderStagedChips(stagedList, 'composer')}
+              : `${renderTaskQueueTrayHTML(t, false)}${renderStagedChips(stagedList, 'composer')}
                 <div class="composer-box">
                   <button class="icon-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
                   <button class="icon-btn" data-att-txt="${esc(t.id)}" title="粘贴文本片段或链接作为只读附件">${ICONS.edit}</button>
                   <textarea id="steerInput" rows="1" placeholder="${composerPh}" autocomplete="off">${esc(steerDraft)}</textarea>
-                  <button class="btn primary" id="btnSteer" style="height:26px;padding:0 10px">发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
+                  <button type="button" class="btn" id="btnSteerQueue" style="height:26px;padding:0 9px;flex-shrink:0" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
+                  <button class="btn primary" id="btnSteer" style="height:26px;padding:0 10px;flex-shrink:0" title="立即发送（Enter）">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
                 </div>`;
             const hasComposerInput = t.st !== 'paused' && !isOrcaChatSession;
             return `<div class="composer-bar" id="liveComposerBar"${hasComposerInput ? ' data-drop-scope="composer"' : ''}>${paramsBarHtml}${composerHtml}</div>`;
@@ -9756,7 +9863,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
       const parts = applyLiveDockOverride(t, renderNativeTerminalParts(t.liveScreen || '', isRunning, 180, '', false, hideInterceptedQuestion));
       const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
-      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning) || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
+      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning, echoState.items.length > 0);
       const pillsHtml = renderTermPillsHTML(parts.pillRows);
       const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
       const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
@@ -9770,12 +9877,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="term-dock is-matrix" data-m-dock="${esc(t.id)}">
           <div class="term-activity-bar" data-m-act="${esc(t.id)}" style="${actHtml ? '' : 'display:none'}">${actHtml}</div>
           ${canInteractTerm ? `
+          ${renderTaskQueueTrayHTML(t, true)}
           ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box" data-m-prompt-box="${esc(t.id)}">
             <span class="term-prompt-glyph">&gt;</span>
-            <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="输入消息或 / 命令（Enter 发送）" autocomplete="off">${esc(draft)}</textarea>
+            <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）" autocomplete="off">${esc(draft)}</textarea>
             <span class="term-sending-tag">发送中…</span>
-            <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}">发送</button>
+            <button type="button" class="term-queue-btn" data-m-term-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
+            <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}" title="立即发送（Enter）">发送</button>
           </div>
           <div class="term-hint-row">
             <div class="term-hint-l">
@@ -9812,10 +9921,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const chatDock = isOrcaChat
         ? `<div class="m-chat-dock"><div style="font-size:11px;color:var(--text-3);text-align:center;padding:4px 6px">Orca Chat 会话 · 桌面端对话自动实时同步</div></div>`
         : `<div class="m-chat-dock">
+            ${renderTaskQueueTrayHTML(t, true)}
             ${renderStagedChips(mStaged, `mchat:${t.id}`)}
             <div class="m-chat-box">
-              <textarea class="m-chat-input" data-m-chat-input="${esc(t.id)}" rows="1" placeholder="补充指令、/ 技能或 Ctrl+V 贴图/拖文件（Enter 发送，Shift+Enter 换行）..." autocomplete="off">${esc(draft)}</textarea>
-              <button type="button" class="m-chat-send" data-m-chat-send="${esc(t.id)}">发送${mStaged.length ? `(${mStaged.length})` : ''}</button>
+              <textarea class="m-chat-input" data-m-chat-input="${esc(t.id)}" rows="1" placeholder="补充指令或 / 技能（Enter 立即发 · Ctrl+Enter 排队）..." autocomplete="off">${esc(draft)}</textarea>
+              <button type="button" class="term-queue-btn" data-m-chat-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
+              <button type="button" class="m-chat-send" data-m-chat-send="${esc(t.id)}" title="立即发送（Enter）">发送${mStaged.length ? `(${mStaged.length})` : ''}</button>
             </div>
           </div>`;
       const chatStepSig = `${(t.steps || []).length}:${t.steps?.length ? (t.steps[t.steps.length - 1].ts || '') + ':' + (t.steps[t.steps.length - 1].title || '').slice(-32) : ''}`;
@@ -9869,17 +9980,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const pendingEchoes = getPendingTermEchoes(t.id);
     let dockChanged = false;
     const actBar = $('#termActivityBar');
-    if (actBar) {
-      const actHtml = renderTermActivityHTML(dock.activityLines, isRunning) || (pendingEchoes.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
-      if (actBar.dataset.sig !== actHtml) {
-        actBar.dataset.sig = actHtml;
-        actBar.innerHTML = actHtml;
-        const nextDisp = actHtml ? '' : 'none';
-        if (actBar.style.display !== nextDisp) {
-          actBar.style.display = nextDisp;
-          dockChanged = true;
-        }
-      }
+    if (actBar && patchTermActivityBar(actBar, dock.activityLines, isRunning, pendingEchoes.length > 0)) {
+      dockChanged = true;
     }
     const pillsBar = $('#termPillsBar');
     if (pillsBar) {
@@ -9925,17 +10027,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const pendingEchoes = getPendingTermEchoes(t.id);
     let dockChanged = false;
     const actEl = pane.querySelector(`[data-m-act="${CSS.escape(t.id)}"]`);
-    if (actEl) {
-      const actHtml = renderTermActivityHTML(dock.activityLines, isRunning) || (pendingEchoes.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
-      if (actEl.dataset.sig !== actHtml) {
-        actEl.dataset.sig = actHtml;
-        actEl.innerHTML = actHtml;
-        const nextDisp = actHtml ? '' : 'none';
-        if (actEl.style.display !== nextDisp) {
-          actEl.style.display = nextDisp;
-          dockChanged = true;
-        }
-      }
+    if (actEl && patchTermActivityBar(actEl, dock.activityLines, isRunning, pendingEchoes.length > 0)) {
+      dockChanged = true;
     }
     const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
     if (pillsEl) {
@@ -9993,17 +10086,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isRunning = t.st === 'running';
     let dockChanged = false;
     const actBar = $('#termActivityBar');
-    if (actBar) {
-      const actHtml = renderTermActivityHTML(parts.activityLines, isRunning) || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
-      if (actBar.dataset.sig !== actHtml) {
-        actBar.dataset.sig = actHtml;
-        actBar.innerHTML = actHtml;
-        const nextDisp = actHtml ? '' : 'none';
-        if (actBar.style.display !== nextDisp) {
-          actBar.style.display = nextDisp;
-          dockChanged = true;
-        }
-      }
+    if (actBar && patchTermActivityBar(actBar, parts.activityLines, isRunning, echoState.items.length > 0)) {
+      dockChanged = true;
     }
     const pillsBar = $('#termPillsBar');
     if (pillsBar) {
@@ -10119,17 +10203,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isRunning = t.st === 'running';
       let dockChanged = false;
       const actEl = pane.querySelector(`[data-m-act="${CSS.escape(t.id)}"]`);
-      if (actEl) {
-        const actHtml = renderTermActivityHTML(parts.activityLines, isRunning) || (echoState.items.length ? `<div class="term-act-line is-quiet"><span class="term-act-dot">●</span>已发送，等待终端响应…</div>` : '');
-        if (actEl.dataset.sig !== actHtml) {
-          actEl.dataset.sig = actHtml;
-          actEl.innerHTML = actHtml;
-          const nextDisp = actHtml ? '' : 'none';
-          if (actEl.style.display !== nextDisp) {
-            actEl.style.display = nextDisp;
-            dockChanged = true;
-          }
-        }
+      if (actEl && patchTermActivityBar(actEl, parts.activityLines, isRunning, echoState.items.length > 0)) {
+        dockChanged = true;
       }
       const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
       if (pillsEl) {
@@ -15972,6 +16047,111 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       scrollBottomBtn.classList.remove('is-visible');
       return;
     }
+    const mTermQueueBtn = e.target.closest('[data-m-term-queue]');
+    if (mTermQueueBtn) {
+      e.stopPropagation();
+      const tid = mTermQueueBtn.dataset.mTermQueue;
+      const pane = mTermQueueBtn.closest('.m-pane');
+      const inp = pane?.querySelector(`[data-m-term-input="${CSS.escape(tid)}"]`);
+      if (!inp || !tid) return;
+      closeTermSlashMenu(inp);
+      const rawTxt = inp.value;
+      const stagedItems = consumeTermStagedItems(tid);
+      const txt = composeTermPayloadWithStaged(stagedItems, rawTxt).trim();
+      if (!txt) { toast('请输入要放入队列的内容'); inp.focus(); return; }
+      inp.value = '';
+      inp.style.height = '';
+      delete ui.drafts['mterm:' + tid];
+      try {
+        const snap = await callBackend('enqueueTaskMessage', { taskId: tid, text: txt });
+        if (snap) setSnapshot(snap);
+        toast('已放入待发队列，当前轮次完成后自动发送');
+      } catch (err) {
+        inp.value = rawTxt;
+        ui.drafts['mterm:' + tid] = rawTxt;
+        toast('加入队列失败：' + (err?.message || err));
+      }
+      inp.focus();
+      return;
+    }
+    const mChatQueueBtn = e.target.closest('[data-m-chat-queue]');
+    if (mChatQueueBtn) {
+      e.stopPropagation();
+      const tid = mChatQueueBtn.dataset.mChatQueue;
+      const pane = mChatQueueBtn.closest('.m-pane');
+      const inp = pane?.querySelector(`[data-m-chat-input="${CSS.escape(tid)}"]`);
+      if (!inp || !tid) return;
+      closeTermSlashMenu(inp);
+      const txt = (inp.value || '').trim();
+      const staged = [...(ui.composerStaged[tid] || [])];
+      if (!txt && !staged.length) { toast('请输入要放入队列的内容'); inp.focus(); return; }
+      inp.value = '';
+      inp.style.height = '';
+      delete ui.drafts['mchat:' + tid];
+      delete ui.composerStaged[tid];
+      updateStagedStripInPlace(tid, `mchat:${tid}`);
+      try {
+        const snap = await callBackend('enqueueTaskMessage', {
+          taskId: tid, text: txt,
+          attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
+        });
+        if (snap) setSnapshot(snap);
+        toast('已放入待发队列，当前轮次完成后自动发送');
+      } catch (err) {
+        inp.value = txt;
+        ui.drafts['mchat:' + tid] = txt;
+        if (staged.length) { ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])]; updateStagedStripInPlace(tid, `mchat:${tid}`); }
+        toast('加入队列失败：' + (err?.message || err));
+      }
+      inp.focus();
+      return;
+    }
+    const qmSendNowBtn = e.target.closest('[data-qm-send-now]');
+    if (qmSendNowBtn) {
+      e.stopPropagation();
+      const tid = qmSendNowBtn.dataset.qmSendNow;
+      const mid = qmSendNowBtn.dataset.qmId || '';
+      if (!tid) return;
+      qmSendNowBtn.disabled = true;
+      try {
+        const snap = await callBackend('sendQueuedMessageNow', { taskId: tid, msgId: mid });
+        if (snap) setSnapshot(snap);
+        toast('已立即插队发送');
+      } catch (err) {
+        toast('立即发送失败：' + (err?.message || err));
+      } finally {
+        if (qmSendNowBtn.isConnected) qmSendNowBtn.disabled = false;
+      }
+      return;
+    }
+    const qmRemoveBtn = e.target.closest('[data-qm-remove]');
+    if (qmRemoveBtn) {
+      e.stopPropagation();
+      const tid = qmRemoveBtn.dataset.qmRemove;
+      const mid = qmRemoveBtn.dataset.qmId || '';
+      if (!tid) return;
+      try {
+        const snap = await callBackend('removeQueuedMessage', { taskId: tid, msgId: mid });
+        if (snap) setSnapshot(snap);
+      } catch (err) {
+        toast('移出队列失败：' + (err?.message || err));
+      }
+      return;
+    }
+    const qmClearBtn = e.target.closest('[data-qm-clear]');
+    if (qmClearBtn) {
+      e.stopPropagation();
+      const tid = qmClearBtn.dataset.qmClear;
+      if (!tid) return;
+      try {
+        const snap = await callBackend('removeQueuedMessage', { taskId: tid, msgId: '' });
+        if (snap) setSnapshot(snap);
+        toast('已清空待发队列');
+      } catch (err) {
+        toast('清空队列失败：' + (err?.message || err));
+      }
+      return;
+    }
     const mTermSendBtn = e.target.closest('[data-m-term-send]');
     if (mTermSendBtn) {
       e.stopPropagation();
@@ -16224,6 +16404,37 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         shiftOptimisticTuiSelection(tb, k === 'up' ? -1 : 1);
       }
       if (keyMap[k]) sendTermPayload(tid, keyMap[k]);
+      return;
+    }
+    if (id === 'btnTermCmdQueue') {
+      const inp = $('#termCmdInput');
+      const shell = $('#termShell');
+      const tid = shell?.dataset?.termTask || ui.selectedId;
+      if (!inp || !tid) return;
+      closeTermSlashMenu(inp);
+      const rawTxt = inp.value;
+      const stagedItems = consumeTermStagedItems(tid);
+      const txt = composeTermPayloadWithStaged(stagedItems, rawTxt).trim();
+      if (!txt) { toast('请输入要放入队列的内容'); inp.focus(); return; }
+      inp.value = '';
+      inp.style.height = '';
+      delete ui.drafts['term:' + tid];
+      if (ui.termHistory[ui.termHistory.length - 1] !== txt) ui.termHistory.push(txt);
+      if (ui.termHistory.length > 50) ui.termHistory.shift();
+      ui.termHistIdx = -1;
+      ui.termHistDraft = '';
+      try {
+        const snap = await callBackend('enqueueTaskMessage', { taskId: tid, text: txt });
+        if (snap) setSnapshot(snap);
+        const curT = (ui.snap?.tasks || []).find(x => x.id === tid);
+        const qLen = curT?.queuedMessages?.length || 1;
+        toast(`已放入待发队列（第 ${qLen} 条），当前轮次完成后自动发送`);
+      } catch (err) {
+        inp.value = rawTxt;
+        ui.drafts['term:' + tid] = rawTxt;
+        toast('加入队列失败：' + (err?.message || err));
+      }
+      inp.focus();
       return;
     }
     if (id === 'btnTermCmdSend') {
@@ -16585,6 +16796,45 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
 
+    if (id === 'btnSteerQueue') {
+      const tid = ui.selectedId;
+      const inp = $('#steerInput');
+      if (!tid || !inp) return;
+      closeTermSlashMenu(inp);
+      const txt = (inp.value || '').trim();
+      const staged = [...(ui.composerStaged[tid] || [])];
+      if (!txt && !staged.length) { toast('请输入要放入队列的内容'); inp.focus(); return; }
+      const btn = $('#btnSteerQueue');
+      if (btn) btn.disabled = true;
+      inp.value = '';
+      inp.style.height = '';
+      delete ui.drafts['steer:' + tid];
+      delete ui.composerStaged[tid];
+      updateStagedStripInPlace(tid, 'composer');
+      try {
+        const snap = await callBackend('enqueueTaskMessage', {
+          taskId: tid, text: txt,
+          attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
+        });
+        if (snap) setSnapshot(snap);
+        const curT = (ui.snap?.tasks || []).find(x => x.id === tid);
+        const qLen = curT?.queuedMessages?.length || 1;
+        toast(`已放入待发队列（第 ${qLen} 条），当前轮次完成后自动发送`);
+      } catch (err) {
+        if (staged.length) {
+          ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])];
+          updateStagedStripInPlace(tid, 'composer');
+        }
+        inp.value = txt;
+        autoGrowTextarea(inp);
+        ui.drafts['steer:' + tid] = txt;
+        toast('加入队列失败：' + (err?.message || err));
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
+      inp.focus();
+      return;
+    }
     if (id === 'btnSteer') {
       const tid = ui.selectedId;
       const steerKey = 'steer:' + tid;
@@ -20574,6 +20824,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
       if (!isTaskSlashInp) {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+          e.preventDefault();
+          const queueBtn = e.target.id === 'termCmdInput'
+            ? $('#btnTermCmdQueue')
+            : e.target.id === 'steerInput'
+              ? $('#btnSteerQueue')
+              : isTermPromptInp
+                ? e.target.closest('.m-pane')?.querySelector(`[data-m-term-queue="${CSS.escape(tid)}"]`)
+                : e.target.closest('.m-pane')?.querySelector(`[data-m-chat-queue="${CSS.escape(tid)}"]`);
+          queueBtn?.click();
+          return;
+        }
         if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
           e.preventDefault();
           sendBtn?.click();
@@ -23371,8 +23633,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               } catch (err) {
                 console.error('syncFocusTerminalInPlace error:', err);
               }
-              // Use setTimeout (~50ms) instead of rAF-only gating so unfocused / side-by-side WebView2 windows
-              // never stall live terminal updates when Chromium throttles requestAnimationFrame!
+              // Coalesce at 16ms (60fps native frame budget) via setTimeout so unfocused / side-by-side
+              // WebView2 windows stay real-time even when Chromium throttles requestAnimationFrame!
               ui._termScreenTimer = setTimeout(() => {
                 ui._termScreenTimer = 0;
                 if (!ui._termScreenDirty || ui.selectedId !== targetTid) {
@@ -23392,7 +23654,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                     console.error('syncFocusTerminalInPlace flush error:', err);
                   }
                 }
-              }, 50);
+              }, 16);
             } else {
               ui._termScreenDirty = true;
               if (payload.prepend) ui._pendingTermPrepend = true;
@@ -23439,7 +23701,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                       try { syncMatrixPaneInPlace(mt); } catch (_) {}
                     }
                   }
-                }, 60);
+                }, 33);
               } else {
                 ui._pendingMatrixSync = ui._pendingMatrixSync || new Set();
                 ui._pendingMatrixSync.add(t.id);

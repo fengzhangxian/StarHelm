@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"starhelm/internal/agents"
 	"starhelm/internal/domain"
@@ -285,5 +286,102 @@ func TestAttachPTYHealsCorruptedLegacyDormantVTScreen(t *testing.T) {
 	}
 	if !strings.Contains(info.PlainScreen, "已从测试环境 K8s 查到通话成功。") {
 		t.Fatalf("expected fallback to include clean assistant reply, got:\n%s", info.PlainScreen)
+	}
+}
+
+func TestQueuedMessages_FIFOAutoDrainAndPreempt(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_qm_1",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-qm-1",
+		Title:       "测试立即发送与队列模式",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_qm_1",
+		StationID:   domain.StationClaude,
+		StationName: "Claude Code",
+		SessionID:   "claude-qm-1",
+		Detachable:  true,
+	})
+
+	livePTY := &mockNativePTYHandle{
+		sid:   "claude-qm-1",
+		alive: true,
+		cols:  120,
+		rows:  36,
+	}
+	sched.mu.Lock()
+	sched.sessions["task_qm_1"] = livePTY
+	sched.activeRunID["task_qm_1"] = "run_qm_1"
+	sched.registerManagedPTYLocked("task_qm_1", domain.StationClaude, "fp_qm", livePTY)
+	sched.mu.Unlock()
+
+	// 1. Enqueue 3 messages while agent is running (does NOT interrupt or write to PTY!)
+	q1, err := sched.EnqueueMessage(ctx, "task_qm_1", "第一条排队指令", nil)
+	if err != nil || len(q1) != 1 {
+		t.Fatalf("EnqueueMessage #1 failed: q=%+v err=%v", q1, err)
+	}
+	q2, err := sched.EnqueueMessage(ctx, "task_qm_1", "第二条排队指令", nil)
+	if err != nil || len(q2) != 2 {
+		t.Fatalf("EnqueueMessage #2 failed: q=%+v err=%v", q2, err)
+	}
+	q3, err := sched.EnqueueMessage(ctx, "task_qm_1", "第三条排队指令", nil)
+	if err != nil || len(q3) != 3 {
+		t.Fatalf("EnqueueMessage #3 failed: q=%+v err=%v", q3, err)
+	}
+	if len(livePTY.written) != 0 {
+		t.Fatalf("EnqueueMessage must NOT send immediately to PTY, got %q", string(livePTY.written))
+	}
+
+	// 2. Preempt #2 via SendQueuedMessageNow -> immediately delivers #2, leaves [#1, #3]
+	if err := sched.SendQueuedMessageNow(ctx, "task_qm_1", q2[1].ID); err != nil {
+		t.Fatalf("SendQueuedMessageNow failed: %v", err)
+	}
+	if !strings.Contains(string(livePTY.written), "第二条排队指令") {
+		t.Fatalf("expected #2 immediately sent to PTY, got %q", string(livePTY.written))
+	}
+	gotAfterPreempt, _ := st.GetTask(ctx, "task_qm_1")
+	if len(gotAfterPreempt.QueuedMessages) != 2 || gotAfterPreempt.QueuedMessages[0].Text != "第一条排队指令" || gotAfterPreempt.QueuedMessages[1].Text != "第三条排队指令" {
+		t.Fatalf("unexpected remaining queue after preempt: %+v", gotAfterPreempt.QueuedMessages)
+	}
+
+	// 3. Remove #3 -> leaves [#1]
+	rem, err := sched.RemoveQueuedMessage(ctx, "task_qm_1", q3[2].ID)
+	if err != nil || len(rem) != 1 || rem[0].Text != "第一条排队指令" {
+		t.Fatalf("RemoveQueuedMessage failed: rem=%+v err=%v", rem, err)
+	}
+
+	// 4. Current turn completes (EventCompleted) -> auto-drains #1 FIFO into the live parked PTY!
+	livePTY.mu.Lock()
+	livePTY.written = nil
+	livePTY.mu.Unlock()
+	sched.handleAgentEvent("task_qm_1", "run_qm_1", agents.AgentEvent{
+		Kind:    agents.EventCompleted,
+		Summary: "第 1 轮已完成",
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	var drainedOut string
+	for time.Now().Before(deadline) {
+		livePTY.mu.Lock()
+		drainedOut = string(livePTY.written)
+		livePTY.mu.Unlock()
+		if strings.Contains(drainedOut, "第一条排队指令") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !strings.Contains(drainedOut, "第一条排队指令") {
+		t.Fatalf("expected EventCompleted to auto-drain queued message #1 into PTY, got %q", drainedOut)
+	}
+	gotFinal, _ := st.GetTask(ctx, "task_qm_1")
+	if len(gotFinal.QueuedMessages) != 0 {
+		t.Fatalf("expected queue empty after auto-drain, got %+v", gotFinal.QueuedMessages)
 	}
 }

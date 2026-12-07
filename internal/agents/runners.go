@@ -4892,17 +4892,20 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				target = time.Duration(min(consecErrs, 4)) * 1500 * time.Millisecond
 				minSleep = 500 * time.Millisecond
 			} else if fw, ok := o.fastPollWait(); ok {
-				// Ultra-responsive interactive refresh after user input
+				// Ultra-responsive interactive refresh after user input (~40ms)
 				target = fw
-				minSleep = 25 * time.Millisecond
+				if target > 45*time.Millisecond {
+					target = 45 * time.Millisecond
+				}
+				minSleep = 16 * time.Millisecond
 			} else if lastAgentState == "working" || lastAgentState == "running" || time.Since(lastScreenChangeAt) < 12*time.Second {
-				// Crisp ~280ms real-time pacing while actively streaming or running
-				target = 280 * time.Millisecond
-				minSleep = 35 * time.Millisecond
+				// Real-time ~80ms streaming pacing while actively outputting or running
+				target = 80 * time.Millisecond
+				minSleep = 16 * time.Millisecond
 			} else {
-				// Responsive 650ms idle/waiting pacing
-				target = 650 * time.Millisecond
-				minSleep = 80 * time.Millisecond
+				// Responsive 250ms idle/waiting pacing
+				target = 250 * time.Millisecond
+				minSleep = 40 * time.Millisecond
 			}
 			wait := target
 			if !lastPollStart.IsZero() {

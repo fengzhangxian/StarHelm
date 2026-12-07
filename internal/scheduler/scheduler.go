@@ -6435,9 +6435,9 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			// with focused 80ms / background 1500ms pacing + ultra-light dockOnly delta IPC (~300B vs 500KB)!
 			s.mu.Lock()
 			focused := s.focusedTaskID == "" || s.focusedTaskID == taskID
-			minInterval := 1500 * time.Millisecond
+			minInterval := 800 * time.Millisecond
 			if focused {
-				minInterval = 80 * time.Millisecond
+				minInterval = 16 * time.Millisecond
 			}
 			canDockOnly := !isPicker && !ev.PrependScroll && ev.ReplaceScreen && ev.DockOnlySafe && ev.MainHash != "" && s.lastSentMainHash[taskID] == ev.MainHash
 			shouldEmitScreen := ev.PrependScroll || isPicker || now.Sub(s.lastScreenEmit[taskID]) >= minInterval
@@ -6784,23 +6784,43 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			s.PromoteQueue(ctx)
 			zeroOutputBounce := rm.fromReview && !rm.hadNewOutput &&
 				(strings.TrimSpace(ev.Summary) == strings.TrimSpace(rm.prevSummary) || isGenericCompletionSummary(ev.Summary))
-			if zeroOutputBounce {
-				s.armZeroOutputReattachBackoff(taskID)
-			} else {
-				s.clearReattachBackoff(taskID)
-				s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 已提交待验收", stationName), title, "completed")
-			}
-			s.refreshTrayBadge(ctx)
-			s.emit("state:changed", nil)
+			// Auto-drain the next user-queued follow-up message FIFO before declaring the task ready for review!
+			var nextQueued *domain.QueuedMessage
 			if !zeroOutputBounce {
-				s.onTaskTerminalForAutomation(ctx, taskID, "completed", ev.Summary, "")
-				go s.TriggerDependentTasks(context.Background(), taskID)
-				if finTask, gErr := s.store.GetTaskMeta(ctx, taskID); gErr == nil && finTask != nil && finTask.AutoCrossReview && finTask.IsCodeTask {
-					go func(tid string) {
-						rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
-						defer rCancel()
-						_, _, _ = s.RunCrossReview(rCtx, tid, true)
-					}(taskID)
+				_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+					if cur.Status != domain.StatusReview || len(cur.QueuedMessages) == 0 {
+						return false, nil
+					}
+					msg := cur.QueuedMessages[0]
+					nextQueued = &msg
+					cur.QueuedMessages = append([]domain.QueuedMessage(nil), cur.QueuedMessages[1:]...)
+					return true, nil
+				})
+			}
+			if nextQueued != nil {
+				s.clearReattachBackoff(taskID)
+				s.refreshTrayBadge(ctx)
+				s.emit("state:changed", nil)
+				go s.deliverQueuedMessageAsync(taskID, *nextQueued)
+			} else {
+				if zeroOutputBounce {
+					s.armZeroOutputReattachBackoff(taskID)
+				} else {
+					s.clearReattachBackoff(taskID)
+					s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 已提交待验收", stationName), title, "completed")
+				}
+				s.refreshTrayBadge(ctx)
+				s.emit("state:changed", nil)
+				if !zeroOutputBounce {
+					s.onTaskTerminalForAutomation(ctx, taskID, "completed", ev.Summary, "")
+					go s.TriggerDependentTasks(context.Background(), taskID)
+					if finTask, gErr := s.store.GetTaskMeta(ctx, taskID); gErr == nil && finTask != nil && finTask.AutoCrossReview && finTask.IsCodeTask {
+						go func(tid string) {
+							rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
+							defer rCancel()
+							_, _, _ = s.RunCrossReview(rCtx, tid, true)
+						}(taskID)
+					}
 				}
 			}
 		}
@@ -7270,6 +7290,206 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return nil
+}
+
+// EnqueueMessage appends a follow-up prompt (with optional attachments) into the task's persistent FIFO queue
+// so it will be delivered automatically as soon as the current turn completes without interrupting active work.
+func (s *Scheduler) EnqueueMessage(ctx context.Context, taskID, text string, attachments []domain.AttachmentInput) ([]domain.QueuedMessage, error) {
+	taskID = strings.TrimSpace(taskID)
+	text = strings.TrimSpace(text)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	if text == "" && len(attachments) == 0 {
+		return nil, errors.New("排队内容不能为空")
+	}
+	var attPaths []string
+	for _, a := range attachments {
+		saved, err := s.AttachBytes(ctx, taskID, a, false)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(saved.StoredPath) != "" {
+			attPaths = append(attPaths, saved.StoredPath)
+		}
+	}
+	if len(attPaths) > 0 {
+		prefix := "附件文件路径（只读隔离目录）：\n" + strings.Join(attPaths, "\n")
+		if text != "" {
+			text = prefix + "\n\n" + text
+		} else {
+			text = prefix
+		}
+	}
+	msg := domain.QueuedMessage{
+		ID:        "qm_" + uuid.NewString()[:8],
+		Text:      text,
+		CreatedAt: time.Now().UTC(),
+	}
+	var out []domain.QueuedMessage
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusArchived {
+			return false, errors.New("已结束的任务无法加入待发队列")
+		}
+		cur.QueuedMessages = append(cur.QueuedMessages, msg)
+		out = append([]domain.QueuedMessage(nil), cur.QueuedMessages...)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	s.emit("state:changed", nil)
+	return out, nil
+}
+
+// RemoveQueuedMessage deletes one queued message by ID, or clears the entire queue when msgID is empty.
+func (s *Scheduler) RemoveQueuedMessage(ctx context.Context, taskID, msgID string) ([]domain.QueuedMessage, error) {
+	taskID = strings.TrimSpace(taskID)
+	msgID = strings.TrimSpace(msgID)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	var out []domain.QueuedMessage
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if len(cur.QueuedMessages) == 0 {
+			return false, nil
+		}
+		if msgID == "" {
+			cur.QueuedMessages = nil
+			return true, nil
+		}
+		kept := make([]domain.QueuedMessage, 0, len(cur.QueuedMessages))
+		removed := false
+		for _, m := range cur.QueuedMessages {
+			if m.ID == msgID {
+				removed = true
+				continue
+			}
+			kept = append(kept, m)
+		}
+		if !removed {
+			out = append([]domain.QueuedMessage(nil), cur.QueuedMessages...)
+			return false, nil
+		}
+		cur.QueuedMessages = kept
+		out = append([]domain.QueuedMessage(nil), kept...)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	s.emit("state:changed", nil)
+	return out, nil
+}
+
+// SendQueuedMessageNow atomically pops one queued message and delivers it immediately (preempting the queue).
+func (s *Scheduler) SendQueuedMessageNow(ctx context.Context, taskID, msgID string) error {
+	taskID = strings.TrimSpace(taskID)
+	msgID = strings.TrimSpace(msgID)
+	if taskID == "" {
+		return errors.New("任务 ID 不能为空")
+	}
+	var popped *domain.QueuedMessage
+	var popIdx int
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if len(cur.QueuedMessages) == 0 {
+			return false, errors.New("队列为空")
+		}
+		idx := 0
+		if msgID != "" {
+			idx = -1
+			for i, m := range cur.QueuedMessages {
+				if m.ID == msgID {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return false, errors.New("该排队消息已发送或已移除")
+			}
+		}
+		msg := cur.QueuedMessages[idx]
+		popped = &msg
+		popIdx = idx
+		kept := make([]domain.QueuedMessage, 0, len(cur.QueuedMessages)-1)
+		kept = append(kept, cur.QueuedMessages[:idx]...)
+		kept = append(kept, cur.QueuedMessages[idx+1:]...)
+		cur.QueuedMessages = kept
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if updated == nil || popped == nil {
+		return errors.New("任务不存在")
+	}
+	if delErr := s.deliverQueuedMessageSync(ctx, taskID, popped.Text); delErr != nil {
+		// Restore message at its original position so user input is never lost on transient send failure!
+		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			ins := popIdx
+			if ins < 0 || ins > len(cur.QueuedMessages) {
+				ins = 0
+			}
+			restored := make([]domain.QueuedMessage, 0, len(cur.QueuedMessages)+1)
+			restored = append(restored, cur.QueuedMessages[:ins]...)
+			restored = append(restored, *popped)
+			restored = append(restored, cur.QueuedMessages[ins:]...)
+			cur.QueuedMessages = restored
+			return true, nil
+		})
+		s.emit("state:changed", nil)
+		return delErr
+	}
+	s.emit("state:changed", nil)
+	return nil
+}
+
+func (s *Scheduler) deliverQueuedMessageSync(ctx context.Context, taskID, text string) error {
+	s.mu.Lock()
+	h := s.sessions[taskID]
+	if h == nil {
+		if parked := s.livePTYs[taskID]; parked != nil && parked.IsAlive() {
+			h = parked.(agents.SessionHandle)
+		}
+	}
+	s.mu.Unlock()
+	if _, ok := h.(agents.TerminalInteractiveHandle); ok {
+		_, err := s.SendTerminalInput(ctx, taskID, text, true, false, false)
+		return err
+	}
+	t, _ := s.store.GetTaskMeta(ctx, taskID)
+	if t != nil && t.StationID == domain.StationOrca && !strings.HasPrefix(strings.TrimSpace(t.SessionID), "orca_session_id:") && strings.TrimSpace(t.SessionID) != "" {
+		_, err := s.SendTerminalInput(ctx, taskID, text, true, false, false)
+		return err
+	}
+	return s.SendSteer(ctx, taskID, text)
+}
+
+func (s *Scheduler) deliverQueuedMessageAsync(taskID string, msg domain.QueuedMessage) {
+	if s.quitting.Load() {
+		return
+	}
+	// Brief settle window so the CLI prompt cleanly returns to idle before injecting the next queued turn.
+	time.Sleep(220 * time.Millisecond)
+	if s.quitting.Load() {
+		return
+	}
+	dCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	if err := s.deliverQueuedMessageSync(dCtx, taskID, msg.Text); err != nil {
+		// Re-prepend failed message so user input is preserved cleanly
+		_, _ = s.store.UpdateTask(dCtx, taskID, func(cur *domain.Task) (bool, error) {
+			cur.QueuedMessages = append([]domain.QueuedMessage{msg}, cur.QueuedMessages...)
+			return true, nil
+		})
+	}
+	s.emit("state:changed", nil)
 }
 
 // SyncSourceUpdateToAgent forwards a newly arrived source update to a running agent without resetting context (§4.2 / A3).

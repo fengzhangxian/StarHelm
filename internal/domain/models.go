@@ -277,6 +277,13 @@ type SourceNoticeEvent struct {
 }
 
 // Task is the unified card record persisted in SQLite (§4.2–§4.8).
+// QueuedMessage is a user follow-up message queued to auto-send FIFO once the current turn completes.
+type QueuedMessage struct {
+	ID        string    `json:"id"`
+	Text      string    `json:"text"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
 type Task struct {
 	ID                   string          `json:"id"`
 	Source               SourceKind      `json:"source"`
@@ -379,6 +386,7 @@ type Task struct {
 	ReviewFindings    []ReviewFinding    `json:"reviewFindings,omitempty"`
 	ReworkCount       int                `json:"reworkCount,omitempty"`
 	ReworkHistory     []ReworkRecord     `json:"reworkHistory,omitempty"`
+	QueuedMessages    []QueuedMessage    `json:"queuedMessages,omitempty"`
 	CheckpointWaitSec int                `json:"checkpointWaitSec,omitempty"`
 	DevOps            *DevOpsStatus      `json:"devOps,omitempty"`
 	Release           *ReleaseRecord     `json:"release,omitempty"`

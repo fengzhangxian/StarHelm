@@ -739,16 +739,22 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 
 	frameTicker := time.NewTicker(16 * time.Millisecond)
 	defer frameTicker.Stop()
-	syncTicker := time.NewTicker(350 * time.Millisecond)
+	syncTicker := time.NewTicker(100 * time.Millisecond)
 	defer syncTicker.Stop()
-	screenTicker := time.NewTicker(250 * time.Millisecond)
+	screenTicker := time.NewTicker(400 * time.Millisecond)
 	defer screenTicker.Stop()
 
-	flushPending := func() {
+	var lastPollOutputAt time.Time
+	var lastIdlePollAt time.Time
+	var lastScreenOutputAt time.Time
+	var lastScreenCheckAt time.Time
+	screenDirty := false
+
+	flushPending := func() bool {
 		rawMu.Lock()
 		if len(rawPending) == 0 {
 			rawMu.Unlock()
-			return
+			return false
 		}
 		batch := rawPending
 		rawPending = nil
@@ -756,27 +762,43 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 
 		_ = s.ring.Write(batch)
 		s.vt.Write(batch)
+		now := time.Now()
 		s.mu.Lock()
-		s.lastOutputAt = time.Now()
+		s.lastOutputAt = now
 		s.turnOutputBytes += int64(len(batch))
 		s.mu.Unlock()
+		screenDirty = true
+		return true
 	}
 
-	var lastPollOutputAt time.Time
-	var lastIdlePollAt time.Time
-	var lastScreenOutputAt time.Time
-	var lastScreenCheckAt time.Time
+	maybeFlushLiveScreen := func() {
+		if !screenDirty || s.isStopped() {
+			return
+		}
+		if !lastScreenCheckAt.IsZero() && time.Since(lastScreenCheckAt) < 16*time.Millisecond {
+			return
+		}
+		screenDirty = false
+		s.mu.Lock()
+		lastScreenOutputAt = s.lastOutputAt
+		s.mu.Unlock()
+		lastScreenCheckAt = time.Now()
+		s.persistScreenSnapshot(false)
+	}
 
 	for {
 		select {
 		case <-rawNotify:
 			flushPending()
+			maybeFlushLiveScreen()
 
 		case <-frameTicker.C:
 			flushPending()
+			maybeFlushLiveScreen()
 
 		case <-syncTicker.C:
 			flushPending()
+			maybeFlushLiveScreen()
 			if s.isStopped() {
 				continue
 			}
@@ -796,6 +818,7 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 			if s.isStopped() {
 				continue
 			}
+			screenDirty = false
 			s.mu.Lock()
 			lastScreenOutputAt = s.lastOutputAt
 			s.mu.Unlock()
@@ -811,7 +834,7 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 			outAt := s.lastOutputAt
 			s.mu.Unlock()
 			// Zero-idle-waste guard: skip redundant VT/SSOT screen builds when no new PTY bytes arrived!
-			if outAt.Equal(lastScreenOutputAt) {
+			if !screenDirty && outAt.Equal(lastScreenOutputAt) {
 				minQuietCheck := time.Second
 				if !isActive {
 					minQuietCheck = 2 * time.Second
@@ -820,6 +843,7 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 					continue
 				}
 			}
+			screenDirty = false
 			lastScreenOutputAt = outAt
 			lastScreenCheckAt = time.Now()
 			s.persistScreenSnapshot(false)

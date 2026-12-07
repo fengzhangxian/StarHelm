@@ -1019,6 +1019,48 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.Snapshot(ctx)
 
+	case "enqueueTaskMessage":
+		var p struct {
+			TaskID      string                   `json:"taskId"`
+			Text        string                   `json:"text"`
+			Attachments []domain.AttachmentInput `json:"attachments"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.EnqueueMessage(ctx, p.TaskID, p.Text, p.Attachments); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "removeQueuedMessage":
+		var p struct {
+			TaskID string `json:"taskId"`
+			MsgID  string `json:"msgId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.RemoveQueuedMessage(ctx, p.TaskID, p.MsgID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "sendQueuedMessageNow":
+		var p struct {
+			TaskID string `json:"taskId"`
+			MsgID  string `json:"msgId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		tCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		if err := s.sched.SendQueuedMessageNow(tCtx, p.TaskID, p.MsgID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
 	case "attachBytes":
 		var p struct {
 			TaskID     string `json:"taskId"`
