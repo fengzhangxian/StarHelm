@@ -1689,6 +1689,8 @@
     const canYX = Boolean(prop?.canCreateYunxiao);
     const members = Array.isArray(prop?.members) ? prop.members : [];
     const existingChildren = Array.isArray(t?.splitChildren) ? t.splitChildren : [];
+    const totalSplitCnt = C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : existingChildren.length;
+    const isSplitChild = Boolean(C()?.getTaskSplitOrigin?.(t));
     const savedDefaults = prop?.savedRoleAssignees && typeof prop.savedRoleAssignees === 'object' ? Object.entries(prop.savedRoleAssignees).filter(([, v]) => v && (v.name || v.id)) : [];
     const stats = computeSplitFooterStats();
 
@@ -1724,9 +1726,8 @@
         ? `<div class="sm-split-existing">当前原需求已拆过 <strong>${existingChildren.length}</strong> 条子单（${existingChildren.slice(0, 3).map(c => esc((c.roleLabel ? `[${c.roleLabel}] ` : '') + (c.yunxiaoSerial || c.title))).join('、')}${existingChildren.length > 3 ? ' 等' : ''}），本次新增将自动避重并追加记录。</div>`
         : '';
 
-      const totalSplitCnt = C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : existingChildren.length;
       const isSelfOnlyProposal = isReqMode && S.splitItems.length > 0 && S.splitItems.every(it => it.ownerScope === 'self');
-      const selfOnlyBanner = isSelfOnlyProposal && totalSplitCnt === 0
+      const selfOnlyBanner = !isSplitChild && isSelfOnlyProposal && totalSplitCnt === 0
         ? `<div class="sm-split-selfonly-bar">
             <div class="sm-split-selfonly-txt">
               <strong>✦ 仅本人开发，推荐直接用原需求单</strong>
@@ -1849,10 +1850,12 @@
           <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
         </div>
         <div style="display:flex;gap:7px;flex-shrink:0">
-          ${!S.splitLoading && (C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : existingChildren.length) === 0
+          ${!S.splitLoading && totalSplitCnt === 0
             ? (t?.splitReviewed
                 ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1" title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
-                : `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1" title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`)
+                : (!isSplitChild
+                    ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1" title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`
+                    : ''))
             : ''}
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
           <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${S.splitLoading || !stats.validCount ? ' disabled' : ''}>${stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`}</button>

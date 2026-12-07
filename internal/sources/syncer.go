@@ -448,25 +448,58 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 		return st, nil
 	}
 
-	// Pre-load existing tasks to:
+	// Pre-load existing tasks (Yunxiao only) to:
 	// 1) Protect collaboration-only split subtasks (assigned to colleagues) from polluting the user's inbox.
-	// 2) Keep parent.SplitChildren status/serial/assignee fresh during normal sync for BOTH colleague and self children.
-	existingBefore, _ := s.store.ListTasksLight(ctx)
+	// 2) Keep parent.SplitChildren status/serial/assignee fresh during normal sync ONLY when fields actually changed.
+	type splitChildSnap struct {
+		status       string
+		serial       string
+		assigneeName string
+		assigneeID   string
+		localTaskID  string
+	}
 	allParentByYXID := map[string]string{}
 	collabOnlyYXIDs := map[string]bool{}
 	trackedSplitLocalIDs := map[string]bool{}
-	for _, ex := range existingBefore {
-		for _, ch := range ex.SplitChildren {
-			yxKey := strings.TrimSpace(ch.YunxiaoID)
-			if yxKey != "" && a.ID() == "yunxiao" {
-				allParentByYXID[yxKey] = ex.ID
-			}
-			if ch.LocalTaskID != "" {
-				trackedSplitLocalIDs[ch.LocalTaskID] = true
-			} else if a.ID() == "yunxiao" && yxKey != "" {
-				collabOnlyYXIDs[yxKey] = true
+	childSnapsByYXID := map[string][]splitChildSnap{}
+	if a.ID() == "yunxiao" {
+		existingBefore, _ := s.store.ListTasksLight(ctx)
+		for _, ex := range existingBefore {
+			for _, ch := range ex.SplitChildren {
+				yxKey := strings.TrimSpace(ch.YunxiaoID)
+				if yxKey != "" {
+					allParentByYXID[yxKey] = ex.ID
+					childSnapsByYXID[yxKey] = append(childSnapsByYXID[yxKey], splitChildSnap{
+						status:       ch.YunxiaoStatus,
+						serial:       ch.YunxiaoSerial,
+						assigneeName: ch.AssigneeName,
+						assigneeID:   ch.AssigneeID,
+						localTaskID:  ch.LocalTaskID,
+					})
+				}
+				if ch.LocalTaskID != "" {
+					trackedSplitLocalIDs[ch.LocalTaskID] = true
+				} else if yxKey != "" {
+					collabOnlyYXIDs[yxKey] = true
+				}
 			}
 		}
+	}
+	splitChildNeedsSync := func(yxKey, status, serial, assigneeName, assigneeID, bindLocalID string) bool {
+		snaps := childSnapsByYXID[yxKey]
+		if len(snaps) == 0 {
+			return true
+		}
+		for _, sn := range snaps {
+			if (bindLocalID != "" && sn.localTaskID != bindLocalID) ||
+				(status != "" && sn.status != status) ||
+				(serial != "" && sn.serial != serial) ||
+				(assigneeName != "" && sn.assigneeName != assigneeName) ||
+				(assigneeID != "" && sn.assigneeID != assigneeID) {
+				return true
+			}
+		}
+		return false
 	}
 	var currentYXUserID string
 	if a.ID() == "yunxiao" && len(collabOnlyYXIDs) > 0 {
@@ -487,8 +520,10 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			// Check whether this colleague-assigned subtask was later reassigned to ME on Yunxiao!
 			reassignedToMe := currentYXUserID != "" && strings.TrimSpace(incoming.SourceAssigneeID) != "" && strings.TrimSpace(incoming.SourceAssigneeID) == currentYXUserID
 			if !reassignedToMe {
-				// Still assigned to a colleague: do NOT import into user's inbox; update parent traceability instead.
-				s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, "", nowSync)
+				// Still assigned to a colleague: do NOT import into user's inbox; update parent traceability only when changed.
+				if splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, "") {
+					s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, "", nowSync)
+				}
 				continue
 			}
 			// Reassigned to ME on Yunxiao -> let upsertIncoming import it into inbox and link parent.SplitChildren[].LocalTaskID!
@@ -499,7 +534,9 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 				if created && saved.Status == domain.StatusInbox {
 					newlyAdded = append(newlyAdded, saved)
 				}
-				s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
+				if splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID) {
+					s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
+				}
 			}
 			continue
 		}
@@ -510,8 +547,8 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			if created && saved.Status == domain.StatusInbox {
 				newlyAdded = append(newlyAdded, saved)
 			}
-			// Also sync fresh Yunxiao status/serial/assignee back to parent.SplitChildren for self-owned split subtasks!
-			if parentID, ok := allParentByYXID[extID]; ok {
+			// Also sync fresh Yunxiao status/serial/assignee back to parent.SplitChildren when changed!
+			if parentID, ok := allParentByYXID[extID]; ok && splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID) {
 				s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
 			}
 		}

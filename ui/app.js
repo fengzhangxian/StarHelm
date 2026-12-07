@@ -2185,6 +2185,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
     const statusChanged = prev.st !== merged.st;
     ui.snap.tasks[idx] = merged;
+    invalidateSplitOriginCache();
     renderSidebar();
     if (ui.canvasMode === 'focus' && ui.selectedId === merged.id) {
       if (opts.metaOnly && !statusChanged && patchInspectorMetaInPlace(merged)) {
@@ -2585,15 +2586,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
-    const allTasksById = new Map((ui.snap?.tasks || []).map(x => [x.id, x]));
+    const splitCache = ensureSplitOriginCache();
     const originRec = getTaskSplitOrigin(t);
     const inferredChildren = getInferredSplitChildren(t);
-    const splitSig = `${t.splitReviewed ? 1 : 0}:${t.splitReviewNote || ''}:${getTaskSplitChildCount(t)}:${originRec ? `${originRec.parentTaskId || ''}:${originRec.parentSerial || ''}` : ''}:` +
-      (t.splitChildren || []).map(c => {
-        const lt = c.localTaskId ? allTasksById.get(c.localTaskId) : null;
-        return `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoSerial || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.localTaskId || ''}:${lt?.st || ''}:${c.syncError || ''}`;
-      }).join('|') + '||' +
-      inferredChildren.map(tk => `${tk.id}:${tk.st || ''}:${tk.sourceStatus || ''}:${tk.sourceAssignee || ''}:${tk.title || ''}`).join('|');
+    const directChildren = Array.isArray(t.splitChildren) ? t.splitChildren : [];
+    const totalSplitCnt = directChildren.length + inferredChildren.length;
+    const splitSig = `${t.splitReviewed ? 1 : 0}:${t.splitReviewNote || ''}:${totalSplitCnt}:${originRec ? `${originRec.parentTaskId || ''}:${originRec.parentSerial || ''}` : ''}:` +
+      (directChildren.length
+        ? directChildren.map(c => {
+            const lt = c.localTaskId ? splitCache.byTaskId.get(c.localTaskId) : null;
+            return `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoSerial || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.localTaskId || ''}:${lt?.st || ''}:${c.syncError || ''}`;
+          }).join('|')
+        : '') + '||' +
+      (inferredChildren.length
+        ? inferredChildren.map(tk => `${tk.id}:${tk.st || ''}:${tk.sourceStatus || ''}:${tk.sourceAssignee || ''}:${tk.title || ''}`).join('|')
+        : '');
     const qmSig = computeQueueSig(t);
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
@@ -3562,7 +3569,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (f.splitFilter && f.splitFilter !== 'all') {
       const childCnt = getTaskSplitChildCount(t);
       const isChild = Boolean(getTaskSplitOrigin(t));
-      const isReviewed = Boolean(t.splitReviewed);
+      const isReviewed = !isChild && Boolean(t.splitReviewed);
       if (f.splitFilter === 'unsplit') {
         if (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled' || t.st === 'archived' || childCnt > 0 || isChild || isReviewed) return false;
       } else if (f.splitFilter === 'split_parent') {
@@ -3636,7 +3643,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (t.pinned) pinCnt++;
         const childCnt = getTaskSplitChildCount(t);
         const isChild = Boolean(getTaskSplitOrigin(t));
-        const isReviewed = Boolean(t.splitReviewed);
+        const isReviewed = !isChild && Boolean(t.splitReviewed);
         if (childCnt > 0 || isReviewed) splitDoneCnt++;
         else if (!isChild && t.st !== 'done' && t.st !== 'failed' && t.st !== 'cancelled') unsplitCnt++;
       }
@@ -3870,9 +3877,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return m ? m[1].toUpperCase() : '';
   }
 
+  const EMPTY_SPLIT_LIST = Object.freeze([]);
+
+  function invalidateSplitOriginCache() {
+    ui._splitOriginCache = null;
+    ui._splitOriginSeq = -1;
+  }
+
   function ensureSplitOriginCache() {
     const snap = ui.snap;
-    if (ui._splitOriginSnap === snap && ui._splitOriginCache) return ui._splitOriginCache;
+    if (ui._splitOriginSnap === snap && ui._splitOriginSeq === ui.snapSeq && ui._splitOriginCache) return ui._splitOriginCache;
+    const byTaskId = new Map();
     const byLocalId = new Map();
     const byYxId = new Map();
     const byChildSerial = new Map();
@@ -3880,6 +3895,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const tasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
     for (let i = 0; i < tasks.length; i++) {
       const tk = tasks[i];
+      if (tk?.id) byTaskId.set(tk.id, tk);
       const ser = extractTaskSerial(tk?.srcLbl);
       if (ser && !taskBySerial.has(ser)) taskBySerial.set(ser, tk);
     }
@@ -3904,8 +3920,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (cSer && !byChildSerial.has(cSer)) byChildSerial.set(cSer, rec);
       }
     }
-    const cache = { byLocalId, byYxId, byChildSerial, taskBySerial, inferredChildrenByParent: new Map(), memo: new Map() };
+    const cache = { byTaskId, byLocalId, byYxId, byChildSerial, taskBySerial, inferredChildrenByParent: new Map(), memo: new Map(), inferredMemo: new Map() };
     ui._splitOriginSnap = snap;
+    ui._splitOriginSeq = ui.snapSeq;
     ui._splitOriginCache = cache;
     // Also index cross-device/synced children whose description references a parent serial (`关联原需求：WTFP-xxxx`)
     // so parent requirements split on another device are ALSO accurately marked as `已拆`!
@@ -3926,11 +3943,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function getInferredSplitChildren(t) {
-    if (!t || !t.id) return [];
-    const directList = Array.isArray(t.splitChildren) ? t.splitChildren : [];
+    if (!t || !t.id) return EMPTY_SPLIT_LIST;
     const cache = ensureSplitOriginCache();
+    if (cache.inferredMemo.has(t.id)) return cache.inferredMemo.get(t.id);
     const inferred = cache.inferredChildrenByParent.get(t.id);
-    if (!inferred || inferred.length === 0) return [];
+    if (!inferred || inferred.length === 0) {
+      cache.inferredMemo.set(t.id, EMPTY_SPLIT_LIST);
+      return EMPTY_SPLIT_LIST;
+    }
+    const directList = Array.isArray(t.splitChildren) ? t.splitChildren : [];
     const knownKeys = new Set();
     const addKey = (prefix, v) => {
       const s = String(v || '').trim();
@@ -3961,7 +3982,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       addKey('ser', tkSer);
       addKey('ttl', tkTtl);
     }
-    return extra;
+    const res = extra.length ? extra : EMPTY_SPLIT_LIST;
+    cache.inferredMemo.set(t.id, res);
+    return res;
   }
 
   function getTaskSplitChildCount(t) {
@@ -4046,7 +4069,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (splitCnt > 0) {
       parts.push(`<span class="sb-split-pill is-parent" title="该原需求已拆出 ${splitCnt} 条子单">已拆 ${splitCnt}</span>`);
-    } else if (t.splitReviewed) {
+    } else if (!origin && t.splitReviewed) {
       const skipTip = `${t.splitReviewNote || '已标记不拆，直接使用原需求单开发'} · 点击撤销为未拆分`;
       parts.push(`<button type="button" class="sb-split-pill is-skip" data-sm-split-reviewed="${esc(t.id)}" data-sm-reviewed="0" title="${esc(skipTip)}">✓ 不拆 ×</button>`);
     }
@@ -14924,6 +14947,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             pinned: false,
             phase: '已搁置',
           };
+          invalidateSplitOriginCache();
           renderSidebar();
           if (ui.canvasMode === 'focus' && ui.selectedId === cleanIds[0]) renderFocus();
         }
@@ -14966,7 +14990,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         // Rollback optimistic update on failure
         if (cleanIds.length === 1 && prevMap[0]?.snap) {
           const idx = (ui.snap?.tasks || []).findIndex(x => x.id === cleanIds[0]);
-          if (idx !== -1) { ui.snap.tasks[idx] = prevMap[0].snap; renderSidebar(); if (ui.selectedId === cleanIds[0]) renderFocus(); }
+          if (idx !== -1) { ui.snap.tasks[idx] = prevMap[0].snap; invalidateSplitOriginCache(); renderSidebar(); if (ui.selectedId === cleanIds[0]) renderFocus(); }
         }
         toast('搁置失败：' + (err?.message || err), 'warn');
       }
@@ -14982,6 +15006,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const hasPrior = Boolean(prevSnap.bay || prevSnap.summary || prevSnap.orcaResumeCmd || prevSnap.orcaSessionId || prevSnap.sessionId);
         const nextSt = targetStatus || (hasPrior && prevSnap.shelvedFrom !== 'inbox' ? 'review' : 'inbox');
         ui.snap.tasks[prevIdx] = { ...prevSnap, st: nextSt, shelvedUntil: undefined, phase: nextSt === 'inbox' ? '待派发' : '待验收' };
+        invalidateSplitOriginCache();
         renderSidebar();
         if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
       }
@@ -15001,7 +15026,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         if (prevSnap) {
           const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
-          if (idx !== -1) { ui.snap.tasks[idx] = prevSnap; renderSidebar(); if (ui.selectedId === taskId) renderFocus(); }
+          if (idx !== -1) { ui.snap.tasks[idx] = prevSnap; invalidateSplitOriginCache(); renderSidebar(); if (ui.selectedId === taskId) renderFocus(); }
         }
         toast('恢复失败：' + (err?.message || err), 'warn');
       }
@@ -22551,6 +22576,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         progress: req.hasProgress ? req.progress : snapTask.progress,
       };
       ui.snap.tasks[snapIdx] = optimistic;
+      invalidateSplitOriginCache();
       renderSidebar();
       if (ui.canvasMode === 'focus' && ui.selectedId === taskId) {
         if (isMetaOnly && patchInspectorMetaInPlace(optimistic)) {
@@ -22599,6 +22625,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const curIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
           if (curIdx !== -1) {
             ui.snap.tasks[curIdx] = prevSnap;
+            invalidateSplitOriginCache();
             renderSidebar();
             if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
           }
