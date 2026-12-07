@@ -1508,7 +1508,11 @@
           </div>
           <div class="sm-spc-meta">
             <span>负责人：<strong>${esc(ch.assigneeName || (ch.ownerScope === 'self' ? '我自己' : '未指定'))}</strong></span>
-            ${ch.yunxiaoId ? `<button type="button" class="sm-spc-link" data-open-url="${esc(ch.yunxiaoUrl || '')}" title="在云效打开该${catTag}">${esc(ch.yunxiaoSerial || '云效单')} ↗</button>` : ''}
+            ${ch.yunxiaoId ? (() => {
+              const serMatch = !ch.yunxiaoSerial && linkedLocal?.srcLbl ? String(linkedLocal.srcLbl).match(/\b([A-Z][A-Z0-9_-]{1,15}-\d+)\b/) : null;
+              const linkLbl = ch.yunxiaoSerial || (serMatch ? serMatch[1] : '') || '云效单';
+              return `<button type="button" class="sm-spc-link" data-open-url="${esc(ch.yunxiaoUrl || '')}" title="在云效打开该${catTag}">${esc(linkLbl)} ↗</button>`;
+            })() : ''}
             ${relTag ? `<span class="sm-spc-tag">${esc(catTag)} · ${esc(relTag)}</span>` : ''}
             ${ch.localTaskId ? (linkedLocal ? `<button type="button" class="sm-spc-jump" data-jump-task="${esc(ch.localTaskId)}" title="跳转到星舵本地任务">查看我的待办（${esc(localStLabel)}）→</button>` : `<span class="sm-spc-tag">本地任务已移除</span>`) : `<span class="sm-spc-tag is-collab">协作追踪</span>`}
           </div>

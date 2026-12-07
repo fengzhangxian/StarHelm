@@ -3900,13 +3900,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (!tk || !tk.id) continue;
       const org = getTaskSplitOrigin(tk);
       if (org && org.parentTaskId && org.parentTaskId !== tk.id) {
-        let set = cache.inferredChildrenByParent.get(org.parentTaskId);
-        if (!set) {
-          set = new Set();
-          cache.inferredChildrenByParent.set(org.parentTaskId, set);
+        let list = cache.inferredChildrenByParent.get(org.parentTaskId);
+        if (!list) {
+          list = [];
+          cache.inferredChildrenByParent.set(org.parentTaskId, list);
         }
-        const key = extractTaskSerial(tk.srcLbl) || tk.externalId || tk.id;
-        set.add(key);
+        list.push(tk);
       }
     }
     return cache;
@@ -3914,18 +3913,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function getTaskSplitChildCount(t) {
     if (!t || !t.id) return 0;
-    const direct = Array.isArray(t.splitChildren) ? t.splitChildren.length : 0;
+    const directList = Array.isArray(t.splitChildren) ? t.splitChildren : [];
+    const direct = directList.length;
     const cache = ensureSplitOriginCache();
     const inferred = cache.inferredChildrenByParent.get(t.id);
-    if (!inferred || inferred.size === 0) return direct;
-    if (direct === 0) return inferred.size;
-    const merged = new Set();
-    for (let i = 0; i < t.splitChildren.length; i++) {
-      const c = t.splitChildren[i];
-      merged.add(extractTaskSerial(c?.yunxiaoSerial) || c?.yunxiaoId || c?.localTaskId || c?.id || String(i));
+    if (!inferred || inferred.length === 0) return direct;
+    const knownKeys = new Set();
+    const addKey = (prefix, v) => {
+      const s = String(v || '').trim();
+      if (s) knownKeys.add(`${prefix}:${s}`);
+    };
+    for (let i = 0; i < directList.length; i++) {
+      const c = directList[i];
+      if (!c) continue;
+      addKey('id', c.localTaskId);
+      addKey('yx', c.yunxiaoId);
+      addKey('ser', extractTaskSerial(c.yunxiaoSerial));
+      addKey('ttl', String(c.title || '').trim().toLowerCase());
     }
-    inferred.forEach(k => merged.add(k));
-    return Math.max(direct, merged.size);
+    let extra = 0;
+    for (let i = 0; i < inferred.length; i++) {
+      const tk = inferred[i];
+      const tkSer = extractTaskSerial(tk.srcLbl);
+      const tkTtl = String(tk.title || '').trim().toLowerCase();
+      const alreadyTracked =
+        (tk.id && knownKeys.has(`id:${tk.id}`)) ||
+        (tk.externalId && knownKeys.has(`yx:${tk.externalId}`)) ||
+        (tkSer && knownKeys.has(`ser:${tkSer}`)) ||
+        (tkTtl && knownKeys.has(`ttl:${tkTtl}`));
+      if (alreadyTracked) continue;
+      extra++;
+      addKey('id', tk.id);
+      addKey('yx', tk.externalId);
+      addKey('ser', tkSer);
+      addKey('ttl', tkTtl);
+    }
+    return direct + extra;
   }
 
   function getTaskSplitOrigin(t) {
