@@ -38,6 +38,7 @@ type RunSpec struct {
 	CustomAgent       *domain.CustomAgentConfig // populated for custom:* agent stations
 	MCPServers        []domain.MCPServerConfig // resolved enabled MCP servers mounted on a custom agent
 	UsedHandles       map[string]bool          // Orca handles already owned by other active tasks
+	IsFocused         func() bool              // optional live focus/visibility probe so background pollers yield CPU to focused terminals
 }
 
 // EventKind categorizes live events emitted by a running agent session.

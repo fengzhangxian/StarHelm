@@ -431,3 +431,121 @@ func BenchmarkIncrementalTranscriptAppendVsFull(b *testing.B) {
 	})
 }
 
+func TestComposeOrcaTranscriptScreen_PreservesUnflushedLiveTurn(t *testing.T) {
+	rule := strings.Repeat("─", 72)
+	mainLines := []string{
+		"> 请帮我梳理本周重点工作",
+		"如果你认可这个方向，接下来需要我帮你做哪一步？",
+	}
+	mainStr := preformatOrcaTranscriptMain(mainLines)
+
+	// Live screen shows Turn 2 prompt + reply BEFORE JSONL flushes Turn 2!
+	liveScreen := strings.Join([]string{
+		"> 先帮我输出一份云侧未来工作安排清单文档",
+		"● Edited 1 file (oona-云侧未来工作安排清单.md)",
+		"  已输出《OONA 云侧未来工作安排清单》并同步至笔记镜像目录（两侧 SHA-256 一致，UTF-8 编码校验通过）。",
+		rule,
+		">",
+		rule,
+		"? for shortcuts   auto · gemini-4-neon-high · high",
+	}, "\n")
+
+	full, _, safe := composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen)
+	if safe {
+		t.Fatalf("expected dockOnlySafe=false when liveScreen has unflushed Turn 2 body")
+	}
+	if !strings.Contains(full, "先帮我输出一份云侧未来工作安排清单文档") || !strings.Contains(full, "已输出《OONA 云侧未来工作安排清单》") {
+		t.Fatalf("expected unflushed Turn 2 prompt & reply preserved in composed screen:\n%s", full)
+	}
+
+	// Once JSONL flushes Turn 2 into mainStr, duplication must be ZERO and dockOnlySafe returns true!
+	flushedMain := preformatOrcaTranscriptMain(append(mainLines,
+		"",
+		"> 先帮我输出一份云侧未来工作安排清单文档",
+		"● Edited 1 file (oona-云侧未来工作安排清单.md)",
+		"已输出《OONA 云侧未来工作安排清单》并同步至笔记镜像目录（两侧 SHA-256 一致，UTF-8 编码校验通过）。",
+	))
+	full2, _, safe2 := composePreformattedTranscriptWithLiveDockParts(flushedMain, liveScreen)
+	if !safe2 {
+		t.Fatalf("expected dockOnlySafe=true once Turn 2 is flushed into mainStr:\n%s", full2)
+	}
+	if cnt := strings.Count(full2, "已输出《OONA 云侧未来工作安排清单》"); cnt != 1 {
+		t.Fatalf("expected zero duplication after JSONL flush, got %d:\n%s", cnt, full2)
+	}
+}
+
+func TestResolveOrcaTranscriptScreen_AutoHealsStaleUUIDAndFastLanePeek(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+
+	taskID := "batch_120b67f9"
+	ClearOrcaTranscriptCacheForKey(taskID)
+	defer ClearOrcaTranscriptCacheForKey(taskID)
+
+	oldUUID := "d0dd4fae-7544-4f04-9585-85e7e9fb0f20"
+	newUUID := "5e3b688e-9b31-4536-b711-6ad0fbb5a93e"
+	mkLog := func(uid string, entries []map[string]any, modAge time.Duration) string {
+		dir := filepath.Join(tmpHome, ".gemini", "antigravity-cli", "brain", uid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		fp := filepath.Join(dir, "transcript_full.jsonl")
+		var sb strings.Builder
+		for _, e := range entries {
+			b, _ := json.Marshal(e)
+			sb.Write(b)
+			sb.WriteByte('\n')
+		}
+		if err := os.WriteFile(fp, []byte(sb.String()), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		ts := time.Now().Add(-modAge)
+		_ = os.Chtimes(fp, ts, ts)
+		return fp
+	}
+
+	turn1 := []map[string]any{
+		{"type": "USER_INPUT", "content": "<USER_REQUEST>\n任务：tasks/" + taskID + "/attachments/starhelm-prompt.md\n</USER_REQUEST>"},
+		{"type": "PLANNER_RESPONSE", "content": "如果你认可这个方向，接下来需要我帮你做哪一步？"},
+	}
+	mkLog(oldUUID, turn1, 72*time.Hour)
+	newPath := mkLog(newUUID, append(append([]map[string]any(nil), turn1...),
+		map[string]any{"type": "USER_INPUT", "content": "<USER_REQUEST>\n先帮我输出一份云侧未来工作安排清单文档\n</USER_REQUEST>"},
+		map[string]any{"type": "PLANNER_RESPONSE", "content": "已输出《OONA 云侧未来工作安排清单》并同步至笔记镜像目录（两侧 SHA-256 一致，UTF-8 编码校验通过）。"},
+	), 1*time.Second)
+
+	rule := strings.Repeat("─", 72)
+	liveScreen := strings.Join([]string{
+		"● Edited 1 file (oona-云侧未来工作安排清单.md)",
+		"  已输出《OONA 云侧未来工作安排清单》并同步至笔记镜像目录（两侧 SHA-256 一致，UTF-8 编码校验通过）。",
+		rule,
+		">",
+		rule,
+		"? for shortcuts   auto · gemini-4-neon-high · high",
+	}, "\n")
+
+	// Even when resumeCmd still points to the stale 3-day-old UUID, ResolveOrcaTranscriptScreenParts must
+	// automatically lock onto the fresher live conversation UUID containing both Turn 1 and Turn 2!
+	staleResumeCmd := `agy --conversation "` + oldUUID + `"`
+	full, hash1, _, _, ok := ResolveOrcaTranscriptScreenParts(context.Background(), "", "term_test", taskID, staleResumeCmd, liveScreen)
+	if !ok || !strings.Contains(full, "先帮我输出一份云侧未来工作安排清单文档") || !strings.Contains(full, "已输出《OONA 云侧未来工作安排清单》") {
+		t.Fatalf("expected auto-heal from stale UUID to live UUID, got ok=%v full:\n%s", ok, full)
+	}
+
+	// Now append Turn 3 directly to newPath -> PeekCachedOrcaTranscriptDelta must detect it in <1ms with ZERO subprocesses!
+	time.Sleep(15 * time.Millisecond)
+	f, err := os.OpenFile(newPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open append: %v", err)
+	}
+	_, _ = f.WriteString(`{"type":"PLANNER_RESPONSE","content":"第三轮新增回复：已补充钉钉同步稿。"}` + "\n")
+	_ = f.Close()
+
+	full3, hash3, _, _, changed := PeekCachedOrcaTranscriptDelta(context.Background(), taskID, "term_test", staleResumeCmd, liveScreen)
+	if !changed || hash3 == hash1 || !strings.Contains(full3, "第三轮新增回复：已补充钉钉同步稿。") {
+		t.Fatalf("expected PeekCachedOrcaTranscriptDelta to catch Turn 3 immediately, got changed=%v hash3=%q full3:\n%s", changed, hash3, full3)
+	}
+}
+
+

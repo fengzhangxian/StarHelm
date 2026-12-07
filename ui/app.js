@@ -56,8 +56,8 @@
     termExpanded: (() => { try { return localStorage.getItem('starhelm_pref_term_expanded') === '1'; } catch (_) { return false; } })(),
     termShortcutsOpen: (() => { try { return localStorage.getItem('starhelm_pref_term_shortcuts') === '1'; } catch (_) { return false; } })(),
     ptyQuickBarByTask: {},
-    termHistory: [],
-    termHistIdx: -1,
+    termHistoryBySession: Object.create(null), // "${taskId}:${sessionId}" -> { items: string[], idx: number, draft: string }
+    _navigatingTermHist: false,
     pendingTermEchoes: Object.create(null),
     _echoSeq: 0,
     slashMenuIdx: 0,
@@ -2041,7 +2041,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const steer = $('#steerInput');
     if (steer && ui.selectedId) ui.drafts['steer:' + ui.selectedId] = steer.value;
     const termInp = $('#termCmdInput');
-    if (termInp && ui.selectedId) ui.drafts['term:' + ui.selectedId] = termInp.value;
+    const termTid = $('#termShell')?.dataset?.termTask || ui.selectedId;
+    if (termInp && termTid) ui.drafts['term:' + termTid] = termInp.value;
     const cpInp = $('#cpAnswerInput');
     if (cpInp && ui.selectedId) ui.drafts['cp:' + ui.selectedId] = cpInp.value;
     const wbInp = $('#wbEditInput');
@@ -2366,16 +2367,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.lastSidebarStructSig = '';
       ui.lastFocusSig = '';
     }
-    // Preserve client-side _liveMainHash / _liveDockScreen when snapshot carries the same liveScreen
-    // so subsequent dockOnly ticks stay matched without redundant full getTaskScreen re-fetches.
+    // Preserve client-side _liveMainHash / _liveDockScreen / delta raw-line cache when snapshot carries
+    // the same liveScreen so subsequent dockOnly & line-delta ticks stay matched with zero re-fetches!
     const prevTaskById = new Map(prevTasks.map(pt => [pt.id, pt]));
     for (const nt of (snap.tasks || [])) {
       const pt = prevTaskById.get(nt.id);
-      if (pt && pt._liveMainHash && pt.liveScreen && nt.liveScreen === pt.liveScreen) {
-        nt._liveMainHash = pt._liveMainHash;
-        if (pt._liveDockScreen !== undefined && pt._liveDockForMainHash === pt._liveMainHash) {
-          nt._liveDockScreen = pt._liveDockScreen;
-          nt._liveDockForMainHash = pt._liveDockForMainHash;
+      if (!pt) continue;
+      const prevScr = getTaskLiveScreenText(pt);
+      if (prevScr && nt.liveScreen === prevScr) {
+        if (pt._liveMainHash) {
+          nt._liveMainHash = pt._liveMainHash;
+          if (pt._liveDockScreen !== undefined && pt._liveDockForMainHash === pt._liveMainHash) {
+            nt._liveDockScreen = pt._liveDockScreen;
+            nt._liveDockForMainHash = pt._liveDockForMainHash;
+          }
+        }
+        if (Array.isArray(pt._rawScreenLines)) {
+          nt._rawScreenLines = pt._rawScreenLines;
+          nt._incParseCache = pt._incParseCache;
+          nt._screenSeq = pt._screenSeq || 0;
+          nt._liveScreenDirty = false;
         }
       }
     }
@@ -4503,8 +4514,65 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return lines;
   }
 
-  function parseNativeTermDock(screen) {
-    const rawLines = collapseTerminalCR(screen);
+  function getTaskLiveScreenText(t) {
+    if (!t) return '';
+    if (t._liveScreenDirty && Array.isArray(t._rawScreenLines)) {
+      t.liveScreen = t._rawScreenLines.join('\n');
+      t._liveScreenDirty = false;
+    }
+    return String(t.liveScreen || '');
+  }
+
+  function collapseTerminalCRLines(rawLinesInput) {
+    const lines = Array.isArray(rawLinesInput) ? rawLinesInput.slice() : [''];
+    if (!lines.length) return [''];
+    let needsScan = false;
+    let hasPowerline = false;
+    for (let i = 0; i < lines.length; i++) {
+      const ln = String(lines[i] ?? '');
+      if (!needsScan && (ln.indexOf('\r') >= 0 || ln.indexOf('\b') >= 0 || /[\x00-\x06\x08\x0B\x0C\x0E-\x1A\x1C-\x1F\x7F\uE0B0-\uE0B7]/.test(ln))) {
+        needsScan = true;
+      }
+      if (!hasPowerline && /[\uE0B0-\uE0B7]/.test(ln)) {
+        hasPowerline = true;
+      }
+    }
+    if (!needsScan) return lines;
+    for (let i = 0; i < lines.length; i++) {
+      let ln = String(lines[i] ?? '');
+      if (ln.indexOf('\r') >= 0) {
+        if (ln.endsWith('\r')) ln = ln.slice(0, -1);
+        if (ln.indexOf('\r') >= 0) {
+          const segs = ln.split('\r');
+          let last = '';
+          for (let si = 0; si < segs.length; si++) {
+            let seg = segs[si];
+            const eraseMatch = seg.match(/^[\s\S]*\x1b\[[12]K/);
+            const erasedLine = Boolean(eraseMatch) || (si > 0 && /^\x1b\[0?K/.test(seg));
+            if (eraseMatch) seg = seg.slice(eraseMatch[0].length);
+            const cleaned = seg.replace(/\x1b\[[0-2]?K/g, '');
+            if (stripAnsiPlain(cleaned).trim() !== '') last = cleaned;
+            else if (erasedLine) last = '';
+          }
+          ln = last;
+        }
+      }
+      if (ln.indexOf('\b') >= 0) {
+        ln = applyAnsiSafeBackspaces(ln);
+      }
+      let cleanedLn = /[\x00-\x06\x08\x0B\x0C\x0E-\x1A\x1C-\x1F\x7F]/.test(ln)
+        ? ln.replace(/[\x00-\x06\x08\x0B\x0C\x0E-\x1A\x1C-\x1F\x7F]/g, '')
+        : ln;
+      if (hasPowerline && /\s{6,}(?:\x1b\[[0-9;]*m)*[\uE0B0-\uE0B7]+(?:\x1b\[[0-9;]*m)*\s*$/.test(cleanedLn) && !/^\s*[\uE0B0-\uE0B7]/.test(stripAnsiPlain(cleanedLn))) {
+        cleanedLn = cleanedLn.replace(/\s{6,}(?:\x1b\[[0-9;]*m)*[\uE0B0-\uE0B7]+(?:\x1b\[[0-9;]*m)*\s*$/, '');
+      }
+      lines[i] = cleanedLn;
+    }
+    return lines;
+  }
+
+  function parseNativeTermDockFromLines(rawLinesInput) {
+    const rawLines = Array.isArray(rawLinesInput) ? rawLinesInput.slice() : [''];
     while (rawLines.length && !stripAnsiPlain(rawLines[rawLines.length - 1]).trim()) rawLines.pop();
 
     const pillLines = [];
@@ -4678,6 +4746,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pillRows,
       footerText: footerSummary,
     };
+  }
+
+  function parseNativeTermDock(screen) {
+    return parseNativeTermDockFromLines(collapseTerminalCR(screen));
   }
 
   function splitTermScreen(screen) {
@@ -7071,6 +7143,131 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return out;
   }
 
+  let _incBlkSigSeq = 0;
+
+  // Builds blocks along with exact line start/end offsets in `lines` so subsequent streaming updates
+  // can skip scanning, splitting, and hashing all unchanged historical blocks (O(tail) instead of O(N))!
+  function buildTermTurnBlocksWithRanges(lines, isRunning, hideInterceptedQuestion, baseLineOffset = 0) {
+    if (!Array.isArray(lines) || !lines.length) return [];
+    const tui = extractTermTUIPanel(lines);
+    if (tui) {
+      const blocks = buildTermTurnBlocks(lines, isRunning, hideInterceptedQuestion);
+      return blocks.map((b, idx) => ({
+        ...b,
+        start: idx === 0 ? baseLineOffset : baseLineOffset + lines.length,
+        end: baseLineOffset + lines.length,
+        lines: null,
+        isTui: true,
+      }));
+    }
+    const rawBlocks = splitTermLinesIntoTurnBlocks(lines);
+    const lastIdx = rawBlocks.length - 1;
+    const out = new Array(rawBlocks.length);
+    let cursor = 0;
+    for (let i = 0; i < rawBlocks.length; i++) {
+      const rb = rawBlocks[i];
+      // Advance cursor past any blank separator lines stripped by flush() so start matches lines[] index accurately
+      while (cursor < lines.length && rb.length > 0 && lines[cursor] !== rb[0] && !stripAnsiPlain(lines[cursor] || '').trim()) {
+        cursor++;
+      }
+      const start = baseLineOffset + cursor;
+      cursor += rb.length;
+      const end = baseLineOffset + cursor;
+      const rendered = renderTermTurnBlockCached(rb, i === lastIdx, isRunning, hideInterceptedQuestion);
+      out[i] = {
+        sig: rendered.sig,
+        html: rendered.html,
+        start,
+        end,
+        lines: rb,
+        isTui: false,
+      };
+    }
+    return out;
+  }
+
+  function tryPatchSingleTurnBlockTailInPlace(blkEl, prevBlkLines, nextBlkLines, allowReplaceExisting) {
+    if (!blkEl || !Array.isArray(prevBlkLines) || !Array.isArray(nextBlkLines) || !nextBlkLines.length) return false;
+    if (ui.termCompactMode || nextBlkLines.length >= 100) return false;
+    if (blkEl.classList.contains('is-tui-blk')) return false;
+    const minLen = Math.min(prevBlkLines.length, nextBlkLines.length);
+    let firstDiff = 0;
+    while (firstDiff < minLen && prevBlkLines[firstDiff] === nextBlkLines[firstDiff]) firstDiff++;
+    if (firstDiff === prevBlkLines.length && firstDiff === nextBlkLines.length) return true;
+    if (!allowReplaceExisting && firstDiff < prevBlkLines.length) return false;
+    const trimNodes = prevBlkLines.length - firstDiff;
+    if (trimNodes > 8 || nextBlkLines.length - firstDiff > 40) return false;
+    if (blkEl.children.length < trimNodes) return false;
+    // Guard: every line being replaced (`firstDiff..end`) must be a plain 1-to-1 `.term-line`,
+    // and the immediate predecessor (`firstDiff-1`) must not be a table/box/quote/fence that could merge with it!
+    for (let i = firstDiff; i < prevBlkLines.length; i++) {
+      if (!isSimpleIncrementalTermLine(prevBlkLines[i])) return false;
+    }
+    if (firstDiff > 0) {
+      const prevRaw = prevBlkLines[firstDiff - 1] || '';
+      const prevTs = stripAnsiPlain(prevRaw);
+      if (isTermAsciiTableLine(prevRaw) || parseTermBoxTopBorder(prevTs) || isTermBoxSideLine(prevTs) || /^\s*(?:`{3,}|~{3,})/.test(prevTs) || /^\s*│(?:\s+|$)/.test(prevTs) || /^\s{2,}>\s+/.test(prevTs)) {
+        return false;
+      }
+      // If appending directly after a `> prompt` line with zero lines replaced, let block renderer check multi-line prompt rules
+      if (trimNodes === 0 && isTermPromptStartLine(prevRaw)) return false;
+    }
+    let checkNode = blkEl.lastElementChild;
+    for (let k = 0; k < trimNodes; k++) {
+      if (!checkNode || !checkNode.classList?.contains('term-line') || checkNode.classList.contains('t-prompt')) return false;
+      checkNode = checkNode.previousElementSibling;
+    }
+    // Check code-fence parity ONLY inside this single trailing turn block (<= 100 lines -> ~0.01ms!)
+    let inOpenFence = false;
+    let fenceCh = '';
+    let fenceN = 0;
+    let fenceIndent = 0;
+    let fenceCodeLines = 0;
+    for (let i = 0; i < firstDiff; i++) {
+      const ps = stripAnsiPlain(prevBlkLines[i] || '');
+      if (!inOpenFence) {
+        const mo = ps.match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\s+[^\r\n`~]*)?\s*$/);
+        if (mo) {
+          inOpenFence = true;
+          fenceIndent = mo[1].length;
+          fenceCh = mo[2][0];
+          fenceN = mo[2].length;
+          fenceCodeLines = 0;
+        }
+      } else if (new RegExp(`^\\s*${fenceCh === '~' ? '~' : '`'}{${fenceN},}\\s*$`).test(ps)) {
+        inOpenFence = false;
+      } else if (isTermFenceAutoCloseBoundary(prevBlkLines[i], fenceIndent, fenceCodeLines)) {
+        inOpenFence = false;
+      } else {
+        fenceCodeLines++;
+      }
+    }
+    if (inOpenFence) return false;
+    const tail = nextBlkLines.slice(firstDiff);
+    let prevBlank = false;
+    for (let i = 0; i < tail.length; i++) {
+      const tt = stripAnsiPlain(tail[i] || '').trim();
+      if (!tt) {
+        if (prevBlank) return false;
+        prevBlank = true;
+        continue;
+      }
+      prevBlank = false;
+      if (!isSimpleIncrementalTermLine(tail[i])) return false;
+    }
+    if (extractTermTUIPanel(nextBlkLines)) return false;
+    const patchHtml = tail.map(l => !stripAnsiPlain(l).trim() ? '<div class="term-line is-blank"></div>' : formatTermLineCached(l)).join('');
+    for (let k = 0; k < trimNodes; k++) {
+      blkEl.lastElementChild?.remove();
+    }
+    if (patchHtml) {
+      blkEl.insertAdjacentHTML('beforeend', patchHtml);
+      if (patchHtml.includes('data-inline-local-path')) hydrateInlineImages(blkEl);
+    }
+    blkEl.dataset.blkSig = 'inc:' + (++_incBlkSigSeq);
+    return true;
+  }
+
   function renderTermTurnBlocksHTML(lines, isRunning, opts) {
     const hideQ = Boolean(opts && opts.hideInterceptedQuestion);
     const blocks = buildTermTurnBlocks(lines, isRunning, hideQ);
@@ -7078,24 +7275,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return blocks.map(b => b.html).join('');
   }
 
-  // In-place Turn-Block DOM diff patcher: keeps all matching historical `.term-turn-blk` DOM nodes
-  // untouched (ZERO innerHTML wipe on multi-thousand-line sessions) and patches/appends ONLY changed trailing blocks!
+  // O(1) Incremental Turn-Block + Intra-Block Line-Level DOM diff patcher:
+  // 1) Fast Path A (Intra-block 1-line tail patch): patches ONLY the last 1-3 `.term-line` nodes inside the
+  //    active trailing `.term-turn-blk` (~0.06ms on a 3,000-line terminal, ZERO block/history re-scanning!).
+  // 2) Fast Path B (Tail-only block re-split): when a new turn/table/fence opens at the bottom, re-splits
+  //    ONLY from the last affected block start (skips 100% of unchanged historical blocks!).
+  // 3) Fallback (Full diff): keeps all matching historical `.term-turn-blk` DOM nodes untouched.
   function patchTermBodyTurnBlocks(termBody, nextLines, isRunning, opts) {
     if (!termBody) return false;
     const hideQ = Boolean(opts && opts.hideInterceptedQuestion);
     const echoState = (opts && opts.echoState) || { items: [], html: '', sig: '' };
     const allowReplaceExisting = !(opts && opts.allowReplaceExisting === false);
+    const dirtyMainFrom = Number.isFinite(opts?.dirtyMainFrom) ? opts.dirtyMainFrom : -1;
 
     if (!Array.isArray(nextLines) || !nextLines.length) {
       if (!allowReplaceExisting) return false;
       const emptyHtml = echoState.html ? '' : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`;
       termBody.innerHTML = emptyHtml + echoState.html;
       termBody._renderedLines = [];
+      termBody._blkRanges = [];
       termBody._lastPatchStats = { total: 0, reused: 0, patched: 0 };
       return true;
     }
 
-    const blocks = buildTermTurnBlocks(nextLines, isRunning, hideQ);
     const existingChildren = termBody.children;
     const prevBlks = [];
     let hasNonBlockNonEcho = false;
@@ -7108,6 +7310,80 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
 
+    // Adopt mount-time block range metadata on the very first live frame so Frame #1 hits O(1) immediately!
+    if (!termBody._blkRanges && ui._lastMountBlkRanges && ui._lastMountBlkRanges.ranges?.length === prevBlks.length) {
+      const shellTid = termBody.closest('#termShell')?.dataset?.termTask || '';
+      if (!shellTid || shellTid === ui._lastMountBlkRanges.taskId) {
+        termBody._blkRanges = ui._lastMountBlkRanges.ranges;
+      }
+    }
+    // Fast Path A & B: when we have block range metadata matching prevBlks AND dirtyMainFrom is near the tail!
+    const prevRanges = termBody._blkRanges;
+    if (
+      !hasNonBlockNonEcho &&
+      prevBlks.length > 0 &&
+      Array.isArray(prevRanges) &&
+      prevRanges.length === prevBlks.length &&
+      !prevRanges[prevRanges.length - 1]?.isTui &&
+      dirtyMainFrom >= 0
+    ) {
+      let firstAffected = prevRanges.length - 1;
+      while (firstAffected > 0 && prevRanges[firstAffected].start > dirtyMainFrom) {
+        firstAffected--;
+      }
+      const affStart = prevRanges[firstAffected].start;
+      // Fast Path A: Intra-block plain line tail patch inside the very last `.term-turn-blk`!
+      if (
+        firstAffected === prevRanges.length - 1 &&
+        !hideQ &&
+        !echoState.items.length &&
+        !termBody._hasEchoNodes &&
+        Array.isArray(prevRanges[firstAffected].lines)
+      ) {
+        const nextTailSlice = nextLines.slice(affStart);
+        if (tryPatchSingleTurnBlockTailInPlace(prevBlks[firstAffected], prevRanges[firstAffected].lines, nextTailSlice, allowReplaceExisting)) {
+          prevRanges[firstAffected].lines = nextTailSlice;
+          prevRanges[firstAffected].end = nextLines.length;
+          prevRanges[firstAffected].sig = prevBlks[firstAffected].dataset.blkSig || '';
+          termBody._renderedLines = nextLines;
+          termBody._lastPatchStats = { total: prevBlks.length, reused: prevBlks.length, patched: 0, intraLinePatched: 1 };
+          return true;
+        }
+      }
+      // Fast Path B: Tail-only block re-split (skips scanning & hashing ALL blocks 0 .. firstAffected - 1!)
+      if (firstAffected > 0 && allowReplaceExisting) {
+        const tailSlice = nextLines.slice(affStart);
+        const tailBlocks = buildTermTurnBlocksWithRanges(tailSlice, isRunning, hideQ, affStart);
+        if (tailBlocks.length > 0 && !tailBlocks[0].isTui) {
+          termBody.querySelectorAll('.term-line.is-echo').forEach(el => el.remove());
+          // Keep even matching leading tailBlocks when firstAffected didn't actually change its own sig!
+          let keepTail = 0;
+          const prevTailLen = prevBlks.length - firstAffected;
+          while (keepTail < prevTailLen && keepTail < tailBlocks.length && prevBlks[firstAffected + keepTail].dataset.blkSig === tailBlocks[keepTail].sig) {
+            keepTail++;
+          }
+          const cutIdx = firstAffected + keepTail;
+          for (let i = prevBlks.length - 1; i >= cutIdx; i--) {
+            prevBlks[i].remove();
+          }
+          const deltaHtml = (keepTail < tailBlocks.length ? tailBlocks.slice(keepTail).map(b => b.html).join('') : '') + echoState.html;
+          if (deltaHtml) {
+            termBody.insertAdjacentHTML('beforeend', deltaHtml);
+            if (deltaHtml.includes('data-inline-local-path')) hydrateInlineImages(termBody);
+          }
+          const nextRanges = prevRanges.slice(0, firstAffected).concat(tailBlocks.map(b => ({
+            sig: b.sig, start: b.start, end: b.end, lines: b.lines, isTui: b.isTui,
+          })));
+          termBody._blkRanges = nextRanges;
+          termBody._renderedLines = nextLines;
+          termBody._lastPatchStats = { total: nextRanges.length, reused: cutIdx, patched: tailBlocks.length - keepTail };
+          return true;
+        }
+      }
+    }
+
+    const blocks = buildTermTurnBlocksWithRanges(nextLines, isRunning, hideQ, 0);
+
     // Cold/legacy mount without turn-block children -> single clean mount
     if (!prevBlks.length || hasNonBlockNonEcho) {
       if (!allowReplaceExisting) return false;
@@ -7115,6 +7391,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       termBody.innerHTML = fullHtml;
       if (fullHtml.includes('data-inline-local-path')) hydrateInlineImages(termBody);
       termBody._renderedLines = nextLines;
+      termBody._blkRanges = blocks.map(b => ({ sig: b.sig, start: b.start, end: b.end, lines: b.lines, isTui: b.isTui }));
       termBody._lastPatchStats = { total: blocks.length, reused: 0, patched: blocks.length };
       return true;
     }
@@ -7136,6 +7413,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (appendHtml.includes('data-inline-local-path')) hydrateInlineImages(termBody);
       }
       termBody._renderedLines = nextLines;
+      termBody._blkRanges = blocks.map(b => ({ sig: b.sig, start: b.start, end: b.end, lines: b.lines, isTui: b.isTui }));
       termBody._lastPatchStats = { total: blocks.length, reused: prefix, patched: blocks.length - prefix };
       return true;
     }
@@ -7151,8 +7429,152 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (deltaHtml.includes('data-inline-local-path')) hydrateInlineImages(termBody);
     }
     termBody._renderedLines = nextLines;
+    termBody._blkRanges = blocks.map(b => ({ sig: b.sig, start: b.start, end: b.end, lines: b.lines, isTui: b.isTui }));
     termBody._lastPatchStats = { total: blocks.length, reused: prefix, patched: blocks.length - prefix };
     return true;
+  }
+
+  // O(tail) incremental parser for Focus Terminal streaming updates:
+  // Reuses pre-normalized historical lines [0 .. reparseRawFrom-1] and parses ONLY the changed trailing lines + dock!
+  function buildIncTermParseCacheFromRaw(rawLines, isRunning, hideQ) {
+    const cleanLines = collapseTerminalCRLines(rawLines);
+    const dock = parseNativeTermDockFromLines(cleanLines);
+    const dockStartRaw = dock.mainLines.length;
+    const mainLines = [];
+    const rawToMainLen = new Array(dockStartRaw + 1);
+    let blankRun = 0;
+    for (let i = 0; i < dockStartRaw; i++) {
+      rawToMainLen[i] = mainLines.length;
+      const ln = dock.mainLines[i];
+      if (!stripAnsiPlain(ln || '').trim()) {
+        blankRun++;
+        if (blankRun <= 1 && mainLines.length > 0) mainLines.push('');
+        continue;
+      }
+      blankRun = 0;
+      mainLines.push(ln);
+    }
+    rawToMainLen[dockStartRaw] = mainLines.length;
+    while (mainLines.length && !stripAnsiPlain(mainLines[mainLines.length - 1] || '').trim()) mainLines.pop();
+    const mainBaseHash = fastHashStr(mainLines.join('\n'));
+    return {
+      cleanLines,
+      dockStartRaw,
+      rawToMainLen,
+      mainLines,
+      mainBaseHash,
+      mainRev: 0,
+      dock,
+    };
+  }
+
+  function renderNativeTerminalPartsForTask(t, isRunning, maxLines, prevMainSig, skipBodyHtml, hideInterceptedQuestion) {
+    const hideQ = Boolean(hideInterceptedQuestion);
+    // Focus terminal O(tail) incremental fast path when backed by _rawScreenLines!
+    if (t && !maxLines && !Array.isArray(t._rawScreenLines) && typeof t.liveScreen === 'string') {
+      t._rawScreenLines = t.liveScreen ? t.liveScreen.split('\n') : [];
+      t._liveScreenDirty = false;
+    }
+    if (t && !maxLines && Array.isArray(t._rawScreenLines)) {
+      const rawLines = t._rawScreenLines;
+      let cache = t._incParseCache;
+      const keepFrom = t._deltaKeepFrom;
+      if (cache && Number.isFinite(keepFrom) && keepFrom >= 16 && keepFrom <= cache.cleanLines.length && cache.dockStartRaw >= 16) {
+        let r0 = Math.max(0, Math.min(keepFrom, cache.dockStartRaw) - 4);
+        while (r0 > 0 && !stripAnsiPlain(cache.cleanLines[r0 - 1] || '').trim()) r0--;
+        const prefixMainLen = cache.rawToMainLen[r0] ?? 0;
+        const tailClean = collapseTerminalCRLines(rawLines.slice(r0));
+        const tailDock = parseNativeTermDockFromLines(tailClean);
+        const tailMainRaw = tailDock.mainLines;
+        const tailNorm = [];
+        const tailMap = [];
+        let blankRun = 0;
+        for (let i = 0; i < tailMainRaw.length; i++) {
+          tailMap.push(prefixMainLen + tailNorm.length);
+          const ln = tailMainRaw[i];
+          if (!stripAnsiPlain(ln || '').trim()) {
+            blankRun++;
+            if (blankRun <= 1 && (prefixMainLen > 0 || tailNorm.length > 0)) tailNorm.push('');
+            continue;
+          }
+          blankRun = 0;
+          tailNorm.push(ln);
+        }
+        while (tailNorm.length && !stripAnsiPlain(tailNorm[tailNorm.length - 1] || '').trim()) tailNorm.pop();
+
+        // Check exact first differing line inside the trailing slice (O(tail) comparison!)
+        const oldTailLen = cache.mainLines.length - prefixMainLen;
+        const minTailLen = Math.min(oldTailLen, tailNorm.length);
+        let firstDiffOffset = -1;
+        for (let i = 0; i < minTailLen; i++) {
+          if (cache.mainLines[prefixMainLen + i] !== tailNorm[i]) {
+            firstDiffOffset = i;
+            break;
+          }
+        }
+        if (firstDiffOffset < 0 && oldTailLen !== tailNorm.length) {
+          firstDiffOffset = minTailLen;
+        }
+        const mainDiffered = firstDiffOffset >= 0;
+        // Update incremental cache in place
+        cache.cleanLines.length = r0;
+        for (let i = 0; i < tailClean.length; i++) cache.cleanLines.push(tailClean[i]);
+        cache.dockStartRaw = r0 + tailMainRaw.length;
+        cache.rawToMainLen.length = r0;
+        for (let i = 0; i < tailMap.length; i++) cache.rawToMainLen.push(tailMap[i]);
+        cache.rawToMainLen.push(prefixMainLen + tailNorm.length);
+        if (mainDiffered) {
+          cache.mainLines.length = prefixMainLen;
+          for (let i = 0; i < tailNorm.length; i++) cache.mainLines.push(tailNorm[i]);
+          cache.mainRev++;
+        }
+        cache.dock = tailDock;
+        delete t._deltaKeepFrom;
+        const mainSig = `${cache.mainBaseHash}:${cache.mainRev}|${isRunning ? '1' : '0'}|${hideQ ? 'hq1' : 'hq0'}`;
+        return {
+          lines: cache.mainLines,
+          dirtyMainFrom: mainDiffered ? (prefixMainLen + firstDiffOffset) : -1,
+          bodyHtml: null,
+          mainSig,
+          footerText: tailDock.footerText,
+          activityLines: tailDock.activityLines,
+          hintLeft: tailDock.hintLeft,
+          hintRight: tailDock.hintRight,
+          pillRows: tailDock.pillRows,
+        };
+      }
+      // Cold / full screen cache build
+      cache = buildIncTermParseCacheFromRaw(rawLines, isRunning, hideQ);
+      t._incParseCache = cache;
+      delete t._deltaKeepFrom;
+      const mainSig = `${cache.mainBaseHash}:0|${isRunning ? '1' : '0'}|${hideQ ? 'hq1' : 'hq0'}`;
+      const unchanged = Boolean(prevMainSig && mainSig === prevMainSig);
+      let coldBodyHtml = null;
+      if (!unchanged && !skipBodyHtml) {
+        if (cache.mainLines.length) {
+          const blks = buildTermTurnBlocksWithRanges(cache.mainLines, isRunning, hideQ, 0);
+          coldBodyHtml = blks.map(b => b.html).join('');
+          ui._lastMountBlkRanges = {
+            taskId: t.id,
+            ranges: blks.map(b => ({ sig: b.sig, start: b.start, end: b.end, lines: b.lines, isTui: b.isTui })),
+          };
+        } else {
+          coldBodyHtml = `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`;
+        }
+      }
+      return {
+        lines: cache.mainLines,
+        dirtyMainFrom: -1,
+        bodyHtml: coldBodyHtml,
+        mainSig,
+        footerText: cache.dock.footerText,
+        activityLines: cache.dock.activityLines,
+        hintLeft: cache.dock.hintLeft,
+        hintRight: cache.dock.hintRight,
+        pillRows: cache.dock.pillRows,
+      };
+    }
+    return renderNativeTerminalParts(getTaskLiveScreenText(t), isRunning, maxLines, prevMainSig, skipBodyHtml, hideQ);
   }
 
   function renderNativeTerminalParts(screen, isRunning, maxLines, prevMainSig, skipBodyHtml, hideInterceptedQuestion) {
@@ -7309,7 +7731,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function renderNativeTerminalHTML(t) {
     const isRunning = t.st === 'running';
     const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
-    const parts = applyLiveDockOverride(t, renderNativeTerminalParts(t.liveScreen || '', isRunning, 0, '', false, hideInterceptedQuestion));
+    const fullText = getTaskLiveScreenText(t);
+    if (!Array.isArray(t._rawScreenLines)) {
+      t._rawScreenLines = fullText ? fullText.split('\n') : [];
+    }
+    const parts = applyLiveDockOverride(t, renderNativeTerminalPartsForTask(t, isRunning, 0, '', false, hideInterceptedQuestion));
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
     ui._lastTermRenderedLines[t.id] = parts.lines;
     const titleLabel = `${t.bayName || t.bay || '终端'} 终端${t.repo ? ' · ' + t.repo : ''}`;
@@ -7731,6 +8157,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return { probeFull, probeFirst };
   }
 
+  function getTermHistoryKey(taskId) {
+    const id = String(taskId || '').trim();
+    if (!id) return '';
+    const t = (ui.snap?.tasks || []).find(x => x.id === id);
+    const sid = String(t?.sessionId || '').trim();
+    return sid ? `${id}:${sid}` : id;
+  }
+
+  function getTermHistoryState(taskId) {
+    if (!ui.termHistoryBySession) ui.termHistoryBySession = Object.create(null);
+    const key = getTermHistoryKey(taskId);
+    if (!key) return { items: [], idx: -1, draft: '' };
+    let st = ui.termHistoryBySession[key];
+    if (!st) {
+      st = { items: [], idx: -1, draft: '' };
+      ui.termHistoryBySession[key] = st;
+    }
+    return st;
+  }
+
+  function pushTermHistory(taskId, text) {
+    const txt = String(text || '');
+    if (!txt.trim()) return;
+    const st = getTermHistoryState(taskId);
+    if (st.items[st.items.length - 1] !== txt) st.items.push(txt);
+    if (st.items.length > 50) st.items.shift();
+    st.idx = -1;
+    st.draft = '';
+  }
+
+  function resetTermHistoryCursor(taskId) {
+    const key = getTermHistoryKey(taskId);
+    const st = key && ui.termHistoryBySession ? ui.termHistoryBySession[key] : null;
+    if (st && st.idx >= 0) st.idx = -1;
+  }
+
   function getPendingTermEchoes(taskId) {
     if (!taskId || !ui.pendingTermEchoes) return [];
     const list = ui.pendingTermEchoes[taskId];
@@ -7778,10 +8240,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function patchTermEchoNodesInPlace(bodyEl, echoState) {
     if (!bodyEl) return;
-    bodyEl.querySelectorAll('.term-line.is-echo').forEach(el => el.remove());
+    if (bodyEl._hasEchoNodes) {
+      bodyEl.querySelectorAll('.term-line.is-echo').forEach(el => el.remove());
+      bodyEl._hasEchoNodes = false;
+    }
     if (echoState.html) {
       bodyEl.querySelector('.term-empty')?.remove();
       bodyEl.insertAdjacentHTML('beforeend', echoState.html);
+      bodyEl._hasEchoNodes = true;
       if (echoState.html.includes('data-inline-local-path')) hydrateInlineImages(bodyEl);
     }
     bodyEl.dataset.echoSig = echoState.sig;
@@ -7819,6 +8285,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         echoId,
       });
       targetBody.insertAdjacentHTML('beforeend', echoHtml);
+      targetBody._hasEchoNodes = true;
       if (echoHtml.includes('data-inline-local-path')) hydrateInlineImages(targetBody);
       targetBody.dataset.echoSig = computePendingEchoesSig(list);
       pinScrollToBottom(targetBody);
@@ -10413,23 +10880,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const shell = $('#termShell');
     if (!termBody || !t || (shell && shell.dataset.termTask && shell.dataset.termTask !== t.id)) return;
     ensureScrollStickyObserver(termBody);
-    const selObj = window.getSelection?.();
-    // Only pause full DOM replacement while the StarHelm window actually has focus AND text is actively selected inside termBody
-    // (prevents silent indefinite freeze if the user highlighted text earlier and then switched to watch Orca side-by-side).
-    const userSelectingInTerm = Boolean(document.hasFocus?.() && selObj && selObj.toString().length > 0 && termBody.contains(selObj.anchorNode));
+    // Zero-FSL selection check: Blink's DOMSelection::type/isCollapsed/anchorNode forces a full synchronous
+    // UpdateStyleAndLayout (~2.5ms!) whenever DOM was dirtied by the previous streaming frame.
+    // Read the passive selectionchange-cached anchor node instead (0.000ms, zero forced layout)!
+    const userSelectingInTerm = Boolean(ui._activeSelAnchor && ui._activeSelAnchor.isConnected && termBody.contains(ui._activeSelAnchor));
     const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
     const pendingEchoes = getPendingTermEchoes(t.id);
     const hasPendingEcho = pendingEchoes.length > 0;
     const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
-    const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0') + '|' + (hideInterceptedQuestion ? 'hq1' : 'hq0');
+    const rawHash = (t._screenSeq > 0 && Array.isArray(t._rawScreenLines))
+      ? `seq:${t._screenSeq}:${t._rawScreenLines.length}|${t.st === 'running' ? '1' : '0'}|${hideInterceptedQuestion ? 'hq1' : 'hq0'}`
+      : (fastHashStr(getTaskLiveScreenText(t)) + '|' + (t.st === 'running' ? '1' : '0') + '|' + (hideInterceptedQuestion ? 'hq1' : 'hq0'));
     if (termBody.dataset.rawSig === rawHash && !isPrepend && !hadTuiOptimistic) {
       const curEchoSig = computePendingEchoesSig(pendingEchoes);
-      if ((termBody.dataset.echoSig || '') === curEchoSig && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) {
+      const echoDomCnt = (termBody._hasEchoNodes || hasPendingEcho) ? termBody.querySelectorAll('.term-line.is-echo').length : 0;
+      if ((termBody.dataset.echoSig || '') === curEchoSig && echoDomCnt === pendingEchoes.length) {
         return;
       }
     }
-    const stickBottom = isScrollStickyBottom(termBody);
-    const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 0, termBody.dataset.mainSig || '', true, hideInterceptedQuestion);
+    // Zero-FSL sticky check: when already pinned at bottom (`dataset.stickBottom === '1'`), avoid forced layout reads!
+    const stickBottom = termBody.dataset.stickBottom === '1' ? true : isScrollStickyBottom(termBody);
+    const parts = renderNativeTerminalPartsForTask(t, t.st === 'running', 0, termBody.dataset.mainSig || '', true, hideInterceptedQuestion);
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
     ui._lastTermRenderedLines[t.id] = parts.lines;
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
@@ -10457,10 +10928,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const mainChanged = termBody.dataset.mainSig !== parts.mainSig;
     const hideQChanged = (termBody.dataset.hideQ || '0') !== (hideInterceptedQuestion ? '1' : '0');
-    const echoChanged = (termBody.dataset.echoSig || '') !== echoState.sig || termBody.querySelectorAll('.term-line.is-echo').length !== echoState.items.length;
+    const echoDomCount = (termBody._hasEchoNodes || echoState.items.length > 0) ? termBody.querySelectorAll('.term-line.is-echo').length : 0;
+    const echoChanged = (termBody.dataset.echoSig || '') !== echoState.sig || echoDomCount !== echoState.items.length;
     if (userSelectingInTerm && (mainChanged || hadTuiOptimistic || echoChanged)) {
       // Even while selecting text, pure bottom-appends of new Turn Blocks never disturb existing selection nodes above!
-      if (!isPrepend && !hideQChanged && !hadTuiOptimistic && !echoState.items.length && !hasPendingEcho && patchTermBodyTurnBlocks(termBody, parts.lines, isRunning, { hideInterceptedQuestion, echoState, allowReplaceExisting: false })) {
+      if (!isPrepend && !hideQChanged && !hadTuiOptimistic && !echoState.items.length && !hasPendingEcho && patchTermBodyTurnBlocks(termBody, parts.lines, isRunning, { hideInterceptedQuestion, echoState, allowReplaceExisting: false, dirtyMainFrom: parts.dirtyMainFrom })) {
         termBody.dataset.mainSig = parts.mainSig;
         termBody.dataset.rawSig = rawHash;
         termBody.dataset.echoSig = '';
@@ -10473,13 +10945,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (!userSelectingInTerm && (mainChanged || hadTuiOptimistic || echoChanged)) {
       delete termBody.dataset.pendingSelFlush;
       const prevHeight = isPrepend ? termBody.scrollHeight : 0;
-      const prevTop = stickBottom ? 0 : termBody.scrollTop;
+      const prevTop = isPrepend ? termBody.scrollTop : 0;
       if (!mainChanged && !hadTuiOptimistic && echoChanged) {
         patchTermEchoNodesInPlace(termBody, echoState);
         termBody.dataset.rawSig = rawHash;
       } else {
         termBody.dataset.progScrollUntil = String(performance.now() + 200);
-        patchTermBodyTurnBlocks(termBody, parts.lines, isRunning, { hideInterceptedQuestion, echoState, allowReplaceExisting: true });
+        patchTermBodyTurnBlocks(termBody, parts.lines, isRunning, { hideInterceptedQuestion, echoState, allowReplaceExisting: true, dirtyMainFrom: parts.dirtyMainFrom });
+        termBody._hasEchoNodes = echoState.items.length > 0;
         termBody.dataset.mainSig = parts.mainSig;
         termBody.dataset.rawSig = rawHash;
         termBody.dataset.echoSig = echoState.sig;
@@ -10494,11 +10967,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } else if (isPrepend && termBody.scrollHeight > prevHeight) {
         termBody.dataset.progScrollUntil = String(performance.now() + 200);
         termBody.scrollTop = prevTop + (termBody.scrollHeight - prevHeight);
-        termBody._prevScrollTop = termBody.scrollTop;
-        termBody._prevScrollHeight = termBody.scrollHeight;
-      } else {
-        termBody.dataset.progScrollUntil = String(performance.now() + 200);
-        termBody.scrollTop = prevTop;
         termBody._prevScrollTop = termBody.scrollTop;
         termBody._prevScrollHeight = termBody.scrollHeight;
       }
@@ -10535,20 +11003,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const termBody = pane.querySelector('.m-pane-body.is-term');
       if (!termBody) return;
       ensureScrollStickyObserver(termBody);
-      const selObj = window.getSelection?.();
-      const userSelecting = Boolean(document.hasFocus?.() && selObj && selObj.toString().length > 0 && termBody.contains(selObj.anchorNode));
+      const userSelecting = Boolean(ui._activeSelAnchor && ui._activeSelAnchor.isConnected && termBody.contains(ui._activeSelAnchor));
       const hadTuiOptimistic = Boolean(termBody.dataset.tuiOptimistic);
       const pendingEchoes = getPendingTermEchoes(t.id);
       const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
-      const rawHash = fastHashStr(String(t.liveScreen || '')) + '|' + (t.st === 'running' ? '1' : '0') + '|' + (hideInterceptedQuestion ? 'hq1' : 'hq0');
+      const rawHash = (t._screenSeq > 0 && Array.isArray(t._rawScreenLines))
+        ? `seq:${t._screenSeq}:${t._rawScreenLines.length}|${t.st === 'running' ? '1' : '0'}|${hideInterceptedQuestion ? 'hq1' : 'hq0'}`
+        : (fastHashStr(getTaskLiveScreenText(t)) + '|' + (t.st === 'running' ? '1' : '0') + '|' + (hideInterceptedQuestion ? 'hq1' : 'hq0'));
       if (termBody.dataset.rawSig === rawHash && !hadTuiOptimistic) {
         const curEchoSig = computePendingEchoesSig(pendingEchoes);
         if ((termBody.dataset.echoSig || '') === curEchoSig && termBody.querySelectorAll('.term-line.is-echo').length === pendingEchoes.length) {
           return;
         }
       }
-      const stickBottom = isScrollStickyBottom(termBody);
-      const parts = renderNativeTerminalParts(t.liveScreen || '', t.st === 'running', 180, termBody.dataset.mainSig || '', true, hideInterceptedQuestion);
+      const stickBottom = termBody.dataset.stickBottom === '1' ? true : isScrollStickyBottom(termBody);
+      const parts = renderNativeTerminalParts(getTaskLiveScreenText(t), t.st === 'running', 180, termBody.dataset.mainSig || '', true, hideInterceptedQuestion);
       const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
       const isRunning = t.st === 'running';
       let dockChanged = false;
@@ -16418,6 +16887,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['mterm:' + tid];
+      pushTermHistory(tid, txt);
       try {
         const snap = await callBackend('enqueueTaskMessage', { taskId: tid, text: txt });
         if (snap) setSnapshot(snap);
@@ -16563,10 +17033,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.style.height = '';
       delete ui.drafts['mterm:' + tid];
       if (txt.trim()) {
-        ui.termHistory.push(txt);
-        if (ui.termHistory.length > 50) ui.termHistory.shift();
-        ui.termHistIdx = -1;
-        ui.termHistDraft = '';
+        pushTermHistory(tid, txt);
         const echoId = appendOptimisticTermEcho(tid, pane?.querySelector('.m-pane-body.is-term'), txt);
         sendTermPayload(tid, { text: txt, enter: true, echoId }, box);
       } else {
@@ -16661,7 +17128,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const tid = copyTermBtn.dataset.copyTerm;
       const t = (ui.snap?.tasks || []).find(x => x.id === tid);
-      const copyTxt = window.StarHelmPTY?.getPlainText(tid) || t?.liveScreen || '';
+      const copyTxt = window.StarHelmPTY?.getPlainText(tid) || getTaskLiveScreenText(t) || '';
       if (copyTxt) {
         copyTextSafe(copyTxt)
           .then(() => toast('已复制终端画面'))
@@ -16815,10 +17282,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['term:' + tid];
-      if (ui.termHistory[ui.termHistory.length - 1] !== txt) ui.termHistory.push(txt);
-      if (ui.termHistory.length > 50) ui.termHistory.shift();
-      ui.termHistIdx = -1;
-      ui.termHistDraft = '';
+      pushTermHistory(tid, txt);
       try {
         const snap = await callBackend('enqueueTaskMessage', { taskId: tid, text: txt });
         if (snap) setSnapshot(snap);
@@ -16846,10 +17310,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.style.height = '';
       delete ui.drafts['term:' + tid];
       if (txt.trim()) {
-        if (ui.termHistory[ui.termHistory.length - 1] !== txt) ui.termHistory.push(txt);
-        if (ui.termHistory.length > 50) ui.termHistory.shift();
-        ui.termHistIdx = -1;
-        ui.termHistDraft = '';
+        pushTermHistory(tid, txt);
         const echoId = appendOptimisticTermEcho(tid, $('#termScreenBody'), txt);
         sendTermPayload(tid, { text: txt, enter: true, echoId }, $('#termPromptBox'));
       } else {
@@ -18281,10 +18742,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   });
   document.addEventListener('selectionchange', () => {
     refreshToolbarActiveStates();
+    const sel = window.getSelection?.();
+    const hasRange = Boolean(sel && sel.type === 'Range' && !sel.isCollapsed);
+    ui._activeSelAnchor = hasRange ? sel.anchorNode : null;
     const tb = $('#termScreenBody');
     if (tb && tb.dataset.pendingSelFlush === '1') {
-      const sel = window.getSelection?.();
-      const stillSelecting = Boolean(sel && sel.toString().length > 0 && tb.contains(sel.anchorNode));
+      const stillSelecting = Boolean(ui._activeSelAnchor && ui._activeSelAnchor.isConnected && tb.contains(ui._activeSelAnchor));
       if (!stillSelecting && ui.canvasMode === 'focus' && ui.selectedId) {
         const curT = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
         if (curT && getTaskStreamView(curT) === 'term') {
@@ -21288,40 +21751,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             return;
           }
           if (e.key === 'ArrowUp') {
-            if (!e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey && (hasTuiPicker || !ui.termHistory.length)) {
+            if (!e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey && hasTuiPicker) {
               e.preventDefault();
               shiftOptimisticTuiSelection(bodyEl, -1);
               sendTermPayload(tid, { text: '\x1b[A', raw: true });
               return;
             }
+            const hist = getTermHistoryState(tid);
             const pos = typeof e.target.selectionStart === 'number' ? e.target.selectionStart : 0;
             const onFirstLine = !e.target.value.slice(0, pos).includes('\n');
-            if (onFirstLine && ui.termHistory.length && (!e.target.value || ui.termHistIdx >= 0)) {
+            if (onFirstLine && hist.items.length && (!e.target.value || hist.idx >= 0)) {
               e.preventDefault();
-              if (ui.termHistIdx < 0) ui.termHistDraft = e.target.value;
-              ui.termHistIdx = Math.max(0, (ui.termHistIdx < 0 ? ui.termHistory.length : ui.termHistIdx) - 1);
-              e.target.value = ui.termHistory[ui.termHistIdx] || '';
+              if (hist.idx < 0) hist.draft = e.target.value;
+              hist.idx = Math.max(0, (hist.idx < 0 ? hist.items.length : hist.idx) - 1);
+              e.target.value = hist.items[hist.idx] || '';
               autoGrowTextarea(e.target);
-              e.target.dispatchEvent(new Event('input', { bubbles: true }));
+              ui._navigatingTermHist = true;
+              try { e.target.dispatchEvent(new Event('input', { bubbles: true })); } finally { ui._navigatingTermHist = false; }
               return;
             }
           }
           if (e.key === 'ArrowDown') {
-            if (!e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey && (hasTuiPicker || ui.termHistIdx < 0)) {
+            if (!e.target.value && !e.ctrlKey && !e.metaKey && !e.altKey && hasTuiPicker) {
               e.preventDefault();
               shiftOptimisticTuiSelection(bodyEl, 1);
               sendTermPayload(tid, { text: '\x1b[B', raw: true });
               return;
             }
+            const hist = getTermHistoryState(tid);
             const posEnd = typeof e.target.selectionEnd === 'number' ? e.target.selectionEnd : e.target.value.length;
             const onLastLine = !e.target.value.slice(posEnd).includes('\n');
-            if (onLastLine && ui.termHistory.length && ui.termHistIdx >= 0) {
+            if (onLastLine && hist.items.length && hist.idx >= 0) {
               e.preventDefault();
-              ui.termHistIdx = Math.min(ui.termHistory.length, ui.termHistIdx + 1);
-              e.target.value = ui.termHistIdx >= ui.termHistory.length ? (ui.termHistDraft || '') : (ui.termHistory[ui.termHistIdx] || '');
-              if (ui.termHistIdx >= ui.termHistory.length) ui.termHistIdx = -1;
+              hist.idx = Math.min(hist.items.length, hist.idx + 1);
+              e.target.value = hist.idx >= hist.items.length ? (hist.draft || '') : (hist.items[hist.idx] || '');
+              if (hist.idx >= hist.items.length) hist.idx = -1;
               autoGrowTextarea(e.target);
-              e.target.dispatchEvent(new Event('input', { bubbles: true }));
+              ui._navigatingTermHist = true;
+              try { e.target.dispatchEvent(new Event('input', { bubbles: true })); } finally { ui._navigatingTermHist = false; }
               return;
             }
           }
@@ -24008,7 +24475,53 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
           return;
         }
-        t.liveScreen = String(payload.screen || '');
+        if (payload.delta === true) {
+          const baseSeq = Number(payload.baseSeq || 0);
+          const nextSeq = Number(payload.seq || 0);
+          if (!baseSeq || baseSeq !== t._screenSeq || !Array.isArray(t._rawScreenLines)) {
+            if (!ui._dockHydrateAt) ui._dockHydrateAt = Object.create(null);
+            const nowMs = Date.now();
+            if (nowMs - (ui._dockHydrateAt[t.id] || 0) > 1200) {
+              ui._dockHydrateAt[t.id] = nowMs;
+              callBackend('getTaskScreen', { taskId: t.id }).then(res => {
+                if (res && typeof res.screen === 'string' && res.screen) {
+                  window.__starhelmEvent('task:screen', { taskId: t.id, screen: res.screen, mainHash: payload.mainHash || '' });
+                }
+              }).catch(() => {});
+            }
+            return;
+          }
+          const keep = Math.max(0, Math.min(Number(payload.keepLines || 0), t._rawScreenLines.length));
+          const tailArr = String(payload.tail ?? '').split('\n');
+          t._rawScreenLines.length = keep;
+          for (let i = 0; i < tailArr.length; i++) t._rawScreenLines.push(tailArr[i]);
+          t._screenSeq = nextSeq || (t._screenSeq + 1);
+          t._deltaKeepFrom = Number.isFinite(t._deltaKeepFrom) ? Math.min(t._deltaKeepFrom, keep) : keep;
+          t._liveScreenDirty = true;
+          if (!t.liveScreen) t.liveScreen = ' ';
+        } else {
+          const fullStr = String(payload.screen || '');
+          const prevRaw = Array.isArray(t._rawScreenLines) ? t._rawScreenLines : null;
+          const nextRaw = fullStr ? fullStr.split('\n') : [];
+          t.liveScreen = fullStr;
+          t._rawScreenLines = nextRaw;
+          t._screenSeq = Number(payload.seq || 0);
+          t._liveScreenDirty = false;
+          let reusedPrefix = false;
+          if (t._incParseCache && prevRaw && prevRaw.length >= 16 && nextRaw.length >= 16) {
+            const minLen = Math.min(prevRaw.length, nextRaw.length);
+            let p = 0;
+            while (p < minLen && prevRaw[p] === nextRaw[p]) p++;
+            if (p >= 16) {
+              t._deltaKeepFrom = Number.isFinite(t._deltaKeepFrom) ? Math.min(t._deltaKeepFrom, p) : p;
+              reusedPrefix = true;
+            }
+          }
+          if (!reusedPrefix) {
+            delete t._deltaKeepFrom;
+            delete t._incParseCache;
+          }
+        }
         if (payload.mainHash) {
           t._liveMainHash = String(payload.mainHash);
         } else {
@@ -24017,7 +24530,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         delete t._liveDockScreen;
         delete t._liveDockForMainHash;
         if (document.documentElement.dataset.winHidden === 'true') return;
-        if (payload.summary) {
+        if (payload.summary && t._lastSubSummary !== payload.summary) {
+          t._lastSubSummary = payload.summary;
           const subEl = document.querySelector(`[data-sub="${CSS.escape(t.id)}"]`);
           if (subEl) subEl.textContent = `${t.bayName || t.srcLbl} · ${stripMdPlain(payload.summary)}`;
         }
@@ -24031,46 +24545,68 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const view = getTaskStreamView(t);
           const termBody = $('#termScreenBody');
           if (view === 'term' && termBody) {
-            if (ui._termScreenTimer && ui._termScreenTaskId !== t.id) {
-              clearTimeout(ui._termScreenTimer);
+            if ((ui._termScreenRaf || ui._termScreenTimer) && ui._termScreenTaskId !== t.id) {
+              if (ui._termScreenRaf) cancelAnimationFrame(ui._termScreenRaf);
+              if (ui._termScreenTimer) clearTimeout(ui._termScreenTimer);
+              ui._termScreenRaf = 0;
               ui._termScreenTimer = 0;
               ui._termScreenDirty = false;
               ui._pendingTermPrepend = false;
             }
-            if (!ui._termScreenTimer) {
-              const targetTid = t.id;
-              ui._termScreenTaskId = targetTid;
+            const flushTermFrame = () => {
+              if (ui._termScreenRaf) { cancelAnimationFrame(ui._termScreenRaf); ui._termScreenRaf = 0; }
+              if (ui._termScreenTimer) { clearTimeout(ui._termScreenTimer); ui._termScreenTimer = 0; }
+              const targetTid = ui._termScreenTaskId;
+              const prep = Boolean(ui._pendingTermPrepend);
+              ui._termScreenDirty = false;
+              ui._pendingTermPrepend = false;
+              if (ui.selectedId !== targetTid || ui.canvasMode !== 'focus') return;
+              const curT = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+              if (curT && getTaskStreamView(curT) === 'term') {
+                ui._lastTermSyncAt = performance.now();
+                try {
+                  syncFocusTerminalInPlace(curT, prep);
+                } catch (err) {
+                  console.error('syncFocusTerminalInPlace flush error:', err);
+                }
+              }
+            };
+            const nowPerf = performance.now();
+            const canLeadNow = !ui._termScreenRaf && !ui._termScreenTimer && (nowPerf - (ui._lastTermSyncAt || 0) >= 14);
+            if (canLeadNow) {
+              ui._termScreenTaskId = t.id;
+              ui._lastTermSyncAt = nowPerf;
               try {
                 syncFocusTerminalInPlace(t, Boolean(payload.prepend));
-                ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(t)}`;
               } catch (err) {
                 console.error('syncFocusTerminalInPlace error:', err);
               }
-              // Coalesce at 16ms (60fps native frame budget) via setTimeout so unfocused / side-by-side
-              // WebView2 windows stay real-time even when Chromium throttles requestAnimationFrame!
-              ui._termScreenTimer = setTimeout(() => {
-                ui._termScreenTimer = 0;
-                if (!ui._termScreenDirty || ui.selectedId !== targetTid) {
-                  ui._termScreenDirty = false;
-                  ui._pendingTermPrepend = false;
+              // Coalesce subsequent ticks strictly on VSync (requestAnimationFrame) with 33ms background fallback
+              // so focused windows lock to 60/120fps VSync with zero mid-frame tearing and unfocused windows stay live!
+              ui._termScreenRaf = requestAnimationFrame(() => {
+                if (!ui._termScreenDirty) {
+                  if (ui._termScreenTimer) { clearTimeout(ui._termScreenTimer); ui._termScreenTimer = 0; }
+                  ui._termScreenRaf = 0;
                   return;
                 }
-                ui._termScreenDirty = false;
-                const prep = Boolean(ui._pendingTermPrepend);
-                ui._pendingTermPrepend = false;
-                const curT = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
-                if (curT && ui.canvasMode === 'focus' && getTaskStreamView(curT) === 'term') {
-                  try {
-                    syncFocusTerminalInPlace(curT, prep);
-                    ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|term|${computeSelectedTaskSig(curT)}`;
-                  } catch (err) {
-                    console.error('syncFocusTerminalInPlace flush error:', err);
-                  }
+                flushTermFrame();
+              });
+              ui._termScreenTimer = setTimeout(() => {
+                if (!ui._termScreenDirty) {
+                  if (ui._termScreenRaf) { cancelAnimationFrame(ui._termScreenRaf); ui._termScreenRaf = 0; }
+                  ui._termScreenTimer = 0;
+                  return;
                 }
-              }, 16);
+                flushTermFrame();
+              }, 33);
             } else {
+              ui._termScreenTaskId = t.id;
               ui._termScreenDirty = true;
               if (payload.prepend) ui._pendingTermPrepend = true;
+              if (!ui._termScreenRaf && !ui._termScreenTimer) {
+                ui._termScreenRaf = requestAnimationFrame(flushTermFrame);
+                ui._termScreenTimer = setTimeout(flushTermFrame, 33);
+              }
             }
           } else if (view === 'term' && !termBody) {
             if (isInlineTextEditing()) {
@@ -24387,7 +24923,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     else if (tgt.id === 'wbEditInput' && ui.selectedId) ui.drafts['wb:' + ui.selectedId] = tgt.value;
     else if (tgt.id === 'rwFeedbackInput' && ui.selectedId) ui.drafts['rw:' + ui.selectedId] = tgt.value;
     if (tgt.id === 'termCmdInput') {
-      if (ui.selectedId) ui.drafts['term:' + ui.selectedId] = tgt.value;
+      const tid = $('#termShell')?.dataset?.termTask || ui.selectedId;
+      if (tid) {
+        ui.drafts['term:' + tid] = tgt.value;
+        if (!ui._navigatingTermHist) resetTermHistoryCursor(tid);
+      }
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
     } else if (tgt.id === 'steerInput') {
@@ -24395,7 +24935,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
     } else if (tgt.dataset?.mTermInput) {
-      ui.drafts['mterm:' + tgt.dataset.mTermInput] = tgt.value;
+      const tid = tgt.dataset.mTermInput;
+      ui.drafts['mterm:' + tid] = tgt.value;
+      if (!ui._navigatingTermHist) resetTermHistoryCursor(tid);
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
     } else if (tgt.dataset?.mChatInput) {
@@ -24577,12 +25119,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!el) return true;
     if (el.dataset.autoScrollingBottom === '1') return true;
     if (el.dataset.stickBottom === '1') return true;
-    // Respect explicit user scroll-up unlock BEFORE the 64px proximity shortcut so small upward scrolls never snap back!
-    if (el.dataset.stickBottom === '0') {
-      return getScrollDistBottom(el) <= 16;
-    }
-    if (getScrollDistBottom(el) <= SCROLL_STICK_THRESHOLD) return true;
-    return getSavedScrollSticky(el, true);
+    // Respect explicit user scroll-up unlock in O(1) without reading scrollHeight (zero Forced Synchronous Layout
+    // during 60fps streaming while reading history! The passive scroll listener re-arms stickBottom='1' at bottom).
+    if (el.dataset.stickBottom === '0') return false;
+    const saved = getSavedScrollSticky(el, true);
+    el.dataset.stickBottom = saved ? '1' : '0';
+    return saved;
   }
   function ensureScrollStickyObserver(el) {
     if (!el || !_scrollStickResizeObs || _scrollObservedEls.has(el)) return;

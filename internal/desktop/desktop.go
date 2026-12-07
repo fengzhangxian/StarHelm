@@ -566,6 +566,65 @@ func (c *Controller) MarkVisible() {
 	}
 }
 
+func toUint64Any(v any) uint64 {
+	switch n := v.(type) {
+	case uint64:
+		return n
+	case int64:
+		if n > 0 {
+			return uint64(n)
+		}
+	case int:
+		if n > 0 {
+			return uint64(n)
+		}
+	case float64:
+		if n > 0 {
+			return uint64(n)
+		}
+	}
+	return 0
+}
+
+func toIntAny(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case uint64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
+}
+
+func applyScreenLineDelta(screen string, keepLines int, tail string) string {
+	if keepLines <= 0 {
+		return tail
+	}
+	pos := 0
+	nlSeen := 0
+	for nlSeen < keepLines {
+		idx := strings.IndexByte(screen[pos:], '\n')
+		if idx < 0 {
+			return screen + "\n" + tail
+		}
+		pos += idx + 1
+		nlSeen++
+	}
+	return screen[:pos] + tail
+}
+
+func mergeScreenLineDeltas(prevKeep int, prevTail string, nextKeep int, nextTail string) (int, string) {
+	if nextKeep <= prevKeep {
+		return nextKeep, nextTail
+	}
+	needFromPrev := nextKeep - prevKeep
+	return prevKeep, applyScreenLineDelta(prevTail, needFromPrev, nextTail)
+}
+
 func (c *Controller) enqueueTaskScreen(payload any) bool {
 	copied := map[string]any{}
 	key := "_default"
@@ -593,23 +652,79 @@ func (c *Controller) enqueueTaskScreen(payload any) bool {
 		return false
 	}
 	incomingDockOnly, _ := copied["dockOnly"].(bool)
+	incomingDelta, _ := copied["delta"].(bool)
 	c.evalMu.Lock()
 	prev, exists := c.evalScreens[key]
 	if !exists {
 		c.evalScreenOrder = append(c.evalScreenOrder, key)
 	}
 	prevDockOnly := false
+	prevDelta := false
 	if exists && prev.payload != nil {
 		prevDockOnly, _ = prev.payload["dockOnly"].(bool)
+		prevDelta, _ = prev.payload["delta"].(bool)
 	}
 	if exists && prev.payload != nil && !prevDockOnly && incomingDockOnly {
-		// NEVER let a lightweight dockOnly tick overwrite and discard a queued FULL screen frame!
+		// NEVER let a lightweight dockOnly tick overwrite and discard a queued FULL or DELTA screen frame!
 		if s, _ := copied["summary"].(string); s != "" {
 			prev.payload["summary"] = s
 		}
 		c.evalScreens[key] = queuedScreen{
 			payload: prev.payload,
 			prepend: prev.prepend || incomingPrepend,
+		}
+	} else if exists && prev.payload != nil && !prevDockOnly && !prevDelta && incomingDelta {
+		// Fold incoming line-delta directly onto queued FULL screen frame when seq matches!
+		prevSeq := toUint64Any(prev.payload["seq"])
+		inBase := toUint64Any(copied["baseSeq"])
+		if prevSeq > 0 && inBase == prevSeq {
+			if prevScr, ok := prev.payload["screen"].(string); ok {
+				tailStr, _ := copied["tail"].(string)
+				prev.payload["screen"] = applyScreenLineDelta(prevScr, toIntAny(copied["keepLines"]), tailStr)
+				prev.payload["seq"] = copied["seq"]
+				if mh, _ := copied["mainHash"].(string); mh != "" {
+					prev.payload["mainHash"] = mh
+				} else {
+					delete(prev.payload, "mainHash")
+				}
+				if s, _ := copied["summary"].(string); s != "" {
+					prev.payload["summary"] = s
+				}
+				c.evalScreens[key] = queuedScreen{
+					payload: prev.payload,
+					prepend: prev.prepend || incomingPrepend,
+				}
+			} else {
+				c.evalScreens[key] = queuedScreen{payload: copied, prepend: prev.prepend || incomingPrepend}
+			}
+		} else {
+			c.evalScreens[key] = queuedScreen{payload: copied, prepend: prev.prepend || incomingPrepend}
+		}
+	} else if exists && prev.payload != nil && prevDelta && incomingDelta {
+		// Merge two consecutive queued line-deltas into a single valid delta preserving prev.baseSeq!
+		prevSeq := toUint64Any(prev.payload["seq"])
+		inBase := toUint64Any(copied["baseSeq"])
+		if prevSeq > 0 && inBase == prevSeq {
+			prevTail, _ := prev.payload["tail"].(string)
+			inTail, _ := copied["tail"].(string)
+			mk, mt := mergeScreenLineDeltas(toIntAny(prev.payload["keepLines"]), prevTail, toIntAny(copied["keepLines"]), inTail)
+			prev.payload["keepLines"] = mk
+			prev.payload["tail"] = mt
+			prev.payload["seq"] = copied["seq"]
+			if mh, _ := copied["mainHash"].(string); mh != "" {
+				prev.payload["mainHash"] = mh
+			} else {
+				delete(prev.payload, "mainHash")
+			}
+			if s, _ := copied["summary"].(string); s != "" {
+				prev.payload["summary"] = s
+			}
+			c.evalScreens[key] = queuedScreen{
+				payload: prev.payload,
+				prepend: prev.prepend || incomingPrepend,
+			}
+		} else {
+			c.evalScreens[key] = queuedScreen{payload: copied, prepend: prev.prepend || incomingPrepend}
 		}
 	} else {
 		c.evalScreens[key] = queuedScreen{

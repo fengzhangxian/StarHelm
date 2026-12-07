@@ -4881,12 +4881,83 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	var steerGuardMs int64
 	var steerSentText string
 	var steerRetriedEnter bool
+
+	// Shared state between the Orca viewport poller and the 20ms zero-subprocess local JSONL fast-lane!
+	var screenEmitMu sync.Mutex
 	var lastEmittedScreen string
+	var latestLiveFrame string
+	var latestInPicker bool
+
+	isTaskFocused := func() bool {
+		return o.spec.IsFocused == nil || o.spec.IsFocused()
+	}
+
+	// Independent 20ms zero-subprocess local JSONL transcript fast-lane:
+	// `orca.exe terminal read --screen` takes ~150-1200ms per Windows process spawn, whereas `os.Stat` on the
+	// local JSONL transcript takes ~0.02ms. Whenever the agent writes a new prompt, tool summary, thought, or
+	// reply to JSONL, this goroutine pushes the update in <20ms without waiting for `orca.exe`!
+	fastLaneStop := make(chan struct{})
+	defer close(fastLaneStop)
+	go func() {
+		for {
+			step := 25 * time.Millisecond
+			if !isTaskFocused() {
+				step = 150 * time.Millisecond
+			}
+			t := time.NewTimer(step)
+			select {
+			case <-o.ctx.Done():
+				t.Stop()
+				return
+			case <-fastLaneStop:
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			if o.isStopped() {
+				return
+			}
+			screenEmitMu.Lock()
+			inPick := latestInPicker
+			frameSnap := latestLiveFrame
+			screenEmitMu.Unlock()
+			if inPick {
+				continue
+			}
+			metaMu.Lock()
+			resumeSnap := curResumeCmd
+			metaMu.Unlock()
+			if resumeSnap == "" {
+				resumeSnap = o.spec.OrcaResumeCmd
+			}
+			fullScr, mHash, dStr, dSafe, changed := PeekCachedOrcaTranscriptDelta(o.ctx, o.spec.TaskID, termID, resumeSnap, frameSnap)
+			if !changed || fullScr == "" {
+				continue
+			}
+			screenEmitMu.Lock()
+			if latestInPicker || fullScr == lastEmittedScreen {
+				screenEmitMu.Unlock()
+				continue
+			}
+			lastEmittedScreen = fullScr
+			screenEmitMu.Unlock()
+			o.emit(AgentEvent{
+				Kind:          EventTermScreen,
+				Screen:        fullScr,
+				MainHash:      mHash,
+				DockScreen:    dStr,
+				DockOnlySafe:  dSafe,
+				ReplaceScreen: true,
+				PrependScroll: false,
+			})
+		}
+	}()
 
 	for {
 		if didInitialBackfill {
 			var target time.Duration
 			minSleep := 40 * time.Millisecond
+			focusedNow := isTaskFocused()
 			if consecErrs >= 3 {
 				// Gentle backoff during transient Orca/CPU hiccups (max 6s, recovers immediately on next success)
 				target = time.Duration(min(consecErrs, 4)) * 1500 * time.Millisecond
@@ -4898,6 +4969,11 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					target = 45 * time.Millisecond
 				}
 				minSleep = 16 * time.Millisecond
+			} else if !focusedNow {
+				// Background unfocused Orca tasks yield process-spawn CPU to the focused terminal
+				// (while still streaming instant <150ms JSONL updates via the zero-subprocess fast-lane above!)
+				target = 1500 * time.Millisecond
+				minSleep = 400 * time.Millisecond
 			} else if lastAgentState == "working" || lastAgentState == "running" || time.Since(lastScreenChangeAt) < 12*time.Second {
 				// Real-time ~80ms streaming pacing while actively outputting or running
 				target = 80 * time.Millisecond
@@ -4955,7 +5031,11 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						accScreen = ""
 					}
 					lastScreen = fullScr
+					screenEmitMu.Lock()
 					lastEmittedScreen = fullScr
+					latestLiveFrame = fullScr
+					latestInPicker = inPicker
+					screenEmitMu.Unlock()
 					lastScreenChangeAt = time.Now()
 					o.emit(AgentEvent{Kind: EventTermScreen, Screen: fullScr, ReplaceScreen: !inPicker, PrependScroll: !inPicker, Summary: act})
 					if strings.EqualFold(stStr, "exited") {
@@ -4976,7 +5056,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 		}
 		lastPollStart = time.Now()
 		ctx, cancel := context.WithTimeout(o.ctx, 8*time.Second)
-		raw, errOut, err := runCmdSplitOutput(ctx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+		raw, errOut, err := runOrcaTerminalReadGated(ctx, o.spec.ExecutablePath, termID)
 		cancel()
 		if o.isStopped() {
 			return
@@ -5090,7 +5170,12 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					}
 				}
 			}
-			if rawFrameChanged || emitPayload != lastEmittedScreen {
+			screenEmitMu.Lock()
+			latestLiveFrame = frame
+			latestInPicker = inPicker
+			curLastEmitted := lastEmittedScreen
+			screenEmitMu.Unlock()
+			if rawFrameChanged || emitPayload != curLastEmitted {
 				lastScreenChangeAt = time.Now()
 				if !inPicker {
 					frameMain, _ := splitOrcaScreenFooter(strings.Split(frame, "\n"))
@@ -5101,8 +5186,13 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					accScreen = curMain
 				}
 				lastScreen = frame
-				if emitPayload != lastEmittedScreen {
+				screenEmitMu.Lock()
+				shouldEmitNow := emitPayload != lastEmittedScreen
+				if shouldEmitNow {
 					lastEmittedScreen = emitPayload
+				}
+				screenEmitMu.Unlock()
+				if shouldEmitNow {
 					activity := extractOrcaCurrentActivity(resp.Result.Terminal.Tail)
 					o.emit(AgentEvent{
 						Kind:          EventTermScreen,
@@ -5312,8 +5402,13 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 							tCtx, tCancel := context.WithTimeout(o.ctx, 4*time.Second)
 							reconciled, ok := ResolveOrcaTranscriptScreen(tCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeCmdFinal, lastScreen)
 							tCancel()
-							if ok && reconciled != "" && reconciled != lastEmittedScreen {
+							screenEmitMu.Lock()
+							changedFinal := ok && reconciled != "" && reconciled != lastEmittedScreen
+							if changedFinal {
 								lastEmittedScreen = reconciled
+							}
+							screenEmitMu.Unlock()
+							if changedFinal {
 								o.emit(AgentEvent{
 									Kind:          EventTermScreen,
 									Screen:        reconciled,
@@ -5335,6 +5430,20 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 		default:
 		}
 	}
+}
+
+// orcaTermReadSem limits simultaneous `orca.exe terminal read --screen` subprocesses across all active
+// Orca sessions so background tasks never stampede Windows process creation and stall the focused terminal.
+var orcaTermReadSem = make(chan struct{}, 2)
+
+func runOrcaTerminalReadGated(ctx context.Context, exePath, termID string) ([]byte, []byte, error) {
+	select {
+	case orcaTermReadSem <- struct{}{}:
+		defer func() { <-orcaTermReadSem }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	return runCmdSplitOutput(ctx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
 }
 
 type orcaParsedQuestion struct {

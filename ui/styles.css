@@ -1429,7 +1429,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .term-turn-blk {
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
-  contain: layout style;
+  contain: layout style paint;
 }
 .term-turn-blk.is-split-gap {
   margin-top: 0.7em;

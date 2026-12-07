@@ -90,6 +90,9 @@ type Scheduler struct {
 	lastStepTouch        map[string]time.Time
 	lastScreenEmit       map[string]time.Time
 	lastSentMainHash     map[string]string // taskID -> last emitted SSOT MainHash (enables <500B dockOnly IPC ticks)
+	lastSentScreen       map[string]string // taskID -> last full emitted screen (enables ~200B line-delta IPC patches)
+	lastSentLineCount    map[string]int    // taskID -> newline count in lastSentScreen (O(tail) keepLines calculation)
+	lastSentSeq          map[string]uint64 // taskID -> monotonic per-task screen seq for lossless delta verification
 	liveScreens          map[string]string // taskID -> latest live native terminal screen snapshot
 	liveScreenRev        map[string]uint64 // taskID -> monotonic rev guarding against concurrent merge clobber
 	livePickerScreens    map[string]string // taskID -> active transient TUI modal (/mcp, /model, /resume) preserved across Snapshot()
@@ -159,6 +162,9 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		lastStepTouch:        map[string]time.Time{},
 		lastScreenEmit:       map[string]time.Time{},
 		lastSentMainHash:     map[string]string{},
+		lastSentScreen:       map[string]string{},
+		lastSentLineCount:    map[string]int{},
+		lastSentSeq:          map[string]uint64{},
 		liveScreens:          map[string]string{},
 		liveScreenRev:        map[string]uint64{},
 		livePickerScreens:    map[string]string{},
@@ -979,7 +985,7 @@ func (s *Scheduler) GetLiveOrStoredScreen(ctx context.Context, taskID string) st
 	if scr == "" {
 		scr = s.liveScreens[taskID]
 	}
-	delete(s.lastSentMainHash, taskID)
+	s.resetSentScreenLocked(taskID)
 	s.mu.Unlock()
 	if scr != "" {
 		return scr
@@ -992,15 +998,82 @@ func (s *Scheduler) GetLiveOrStoredScreen(ctx context.Context, taskID string) st
 	return ""
 }
 
-// ClearSentScreenHashes resets the dockOnly main-body hash tracker so the next frame after
+func (s *Scheduler) resetSentScreenLocked(taskID string) {
+	delete(s.lastSentMainHash, taskID)
+	delete(s.lastSentScreen, taskID)
+	delete(s.lastSentLineCount, taskID)
+	delete(s.lastSentSeq, taskID)
+}
+
+func (s *Scheduler) clearAllSentScreensLocked() {
+	clear(s.lastSentMainHash)
+	clear(s.lastSentScreen)
+	clear(s.lastSentLineCount)
+	clear(s.lastSentSeq)
+}
+
+// ClearSentScreenHashes resets the dockOnly & line-delta screen trackers so the next frame after
 // window restore or client reconnect always sends a full authoritative terminal screen.
 func (s *Scheduler) ClearSentScreenHashes() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	clear(s.lastSentMainHash)
+	s.clearAllSentScreensLocked()
 	s.mu.Unlock()
+}
+
+// computeScreenLineDelta compares two consecutive terminal screens using fast 4KB chunked equality
+// and returns a UTF-8/UTF-16-safe line-boundary tail patch when the unchanged prefix is substantial
+// (>=512 bytes) and the tail patch saves >50% bandwidth (typically >99% during live streaming).
+func computeScreenLineDelta(prev string, prevNL int, next string) (keepLines int, tail string, nextNL int, ok bool) {
+	if len(prev) < 512 || len(next) < 512 {
+		return 0, "", strings.Count(next, "\n"), false
+	}
+	minLen := len(prev)
+	if len(next) < minLen {
+		minLen = len(next)
+	}
+	// Fast 4KB chunk scan (compiles to SIMD memeq in Go runtime)
+	const chunk = 4096
+	i := 0
+	for i+chunk <= minLen && prev[i:i+chunk] == next[i:i+chunk] {
+		i += chunk
+	}
+	for i < minLen && prev[i] == next[i] {
+		i++
+	}
+	if i == len(prev) && i == len(next) {
+		return 0, "", prevNL, false
+	}
+	// Back up to the '\n' right before the first differing byte so cut point is strictly a line boundary!
+	var cutByte int
+	if i == len(prev) && i < len(next) && next[i] == '\n' {
+		// Pure newline-prefixed append right after prev!
+		keepLines = prevNL + 1
+		tail = next[i+1:]
+		nextNL = prevNL + 1 + strings.Count(tail, "\n")
+		if len(tail) < len(next)/2 {
+			return keepLines, tail, nextNL, true
+		}
+		return 0, "", nextNL, false
+	}
+	lastNL := strings.LastIndexByte(prev[:i], '\n')
+	if lastNL < 512 {
+		return 0, "", strings.Count(next, "\n"), false
+	}
+	cutByte = lastNL + 1
+	tail = next[cutByte:]
+	prevTailNL := strings.Count(prev[cutByte:], "\n")
+	keepLines = prevNL - prevTailNL
+	if keepLines < 1 {
+		return 0, "", strings.Count(next, "\n"), false
+	}
+	nextNL = keepLines + strings.Count(tail, "\n")
+	if len(tail) >= len(next)/2 {
+		return 0, "", nextNL, false
+	}
+	return keepLines, tail, nextNL, true
 }
 
 // EditTask applies comprehensive edits (title, description, notes, start/due dates, priority, tags, assignee, status, progress)
@@ -2829,11 +2902,25 @@ func (s *Scheduler) SetFocusedTask(ctx context.Context, taskID string) {
 	taskID = strings.TrimSpace(taskID)
 	s.mu.Lock()
 	s.focusedTaskID = taskID
-	delete(s.lastSentMainHash, taskID)
+	s.resetSentScreenLocked(taskID)
 	bg := s.bgCtx
 	sess := s.sessions[taskID]
 	cachedPicker := s.livePickerScreens[taskID]
 	cachedLive := s.liveScreens[taskID]
+	var focusSeq uint64
+	if sess != nil {
+		if scr := cachedPicker; scr != "" {
+			focusSeq = s.lastSentSeq[taskID] + 1
+			s.lastSentSeq[taskID] = focusSeq
+			s.lastSentScreen[taskID] = scr
+			s.lastSentLineCount[taskID] = strings.Count(scr, "\n")
+		} else if cachedLive != "" {
+			focusSeq = s.lastSentSeq[taskID] + 1
+			s.lastSentSeq[taskID] = focusSeq
+			s.lastSentScreen[taskID] = cachedLive
+			s.lastSentLineCount[taskID] = strings.Count(cachedLive, "\n")
+		}
+	}
 	s.mu.Unlock()
 	if taskID == "" || s.quitting.Load() {
 		return
@@ -2843,9 +2930,9 @@ func (s *Scheduler) SetFocusedTask(ctx context.Context, taskID string) {
 			fh.TriggerFastRefresh()
 		}
 		if scr := cachedPicker; scr != "" {
-			s.emit("task:screen", map[string]any{"taskId": taskID, "screen": scr})
+			s.emit("task:screen", map[string]any{"taskId": taskID, "screen": scr, "seq": focusSeq})
 		} else if cachedLive != "" {
-			s.emit("task:screen", map[string]any{"taskId": taskID, "screen": cachedLive})
+			s.emit("task:screen", map[string]any{"taskId": taskID, "screen": cachedLive, "seq": focusSeq})
 		}
 		return
 	}
@@ -2880,7 +2967,7 @@ func (s *Scheduler) SetVisibleTasks(ctx context.Context, taskIDs []string) {
 	s.mu.Lock()
 	s.visibleTaskIDs = clean
 	for _, id := range clean {
-		delete(s.lastSentMainHash, id)
+		s.resetSentScreenLocked(id)
 	}
 	s.mu.Unlock()
 }
@@ -4331,7 +4418,7 @@ func (s *Scheduler) LoadTerminalHistory(ctx context.Context, taskID string) (str
 		merged = agents.MergeOrcaScreenHistory(existing, fullScr)
 	}
 	s.mu.Lock()
-	delete(s.lastSentMainHash, taskID)
+	s.resetSentScreenLocked(taskID)
 	if s.sessions[taskID] != nil || s.termBurstActive[taskID] {
 		s.liveScreens[taskID] = merged
 		s.liveScreenRev[taskID]++
@@ -4983,8 +5070,8 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	now := time.Now().UTC()
 	used, attn := 0, 0
 	s.mu.Lock()
-	// Client just hydrated/reloaded via Snapshot(): clear dockOnly hash tracker so next live frame sends a clean full mainHash!
-	clear(s.lastSentMainHash)
+	// Client just hydrated/reloaded via Snapshot(): clear dockOnly & line-delta trackers so next live frame sends a clean full screen!
+	s.clearAllSentScreensLocked()
 	screenCopy := make(map[string]string, len(s.liveScreens))
 	for k, v := range s.liveScreens {
 		screenCopy[k] = v
@@ -6066,6 +6153,19 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		CustomAgent:       customAgentCfg,
 		MCPServers:        mountedMCPs,
 		UsedHandles:       usedOrcaHandles,
+		IsFocused: func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.focusedTaskID == "" || s.focusedTaskID == t.ID {
+				return true
+			}
+			for _, vid := range s.visibleTaskIDs {
+				if vid == t.ID {
+					return true
+				}
+			}
+			return false
+		},
 	}
 
 	// Warm PTY reuse: only reuse if alive, same station, EXACT same launch/permission/workdir fingerprint, AND a non-empty prompt to send!
@@ -6477,18 +6577,35 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			}
 
 			// Emit unified SSOT terminal frame across ALL agents (Orca, Claude Code, Antigravity, Codex, Cursor, DeepSeek)
-			// with focused 80ms / background 1500ms pacing + ultra-light dockOnly delta IPC (~300B vs 500KB)!
+			// with focused 16ms / background 800ms pacing + <300B dockOnly ticks + ~200B line-boundary delta IPC!
 			s.mu.Lock()
 			focused := s.focusedTaskID == "" || s.focusedTaskID == taskID
+			if !focused {
+				for _, vid := range s.visibleTaskIDs {
+					if vid == taskID {
+						focused = true
+						break
+					}
+				}
+			}
 			minInterval := 800 * time.Millisecond
 			if focused {
 				minInterval = 16 * time.Millisecond
 			}
 			canDockOnly := !isPicker && !ev.PrependScroll && ev.ReplaceScreen && ev.DockOnlySafe && ev.MainHash != "" && s.lastSentMainHash[taskID] == ev.MainHash
 			shouldEmitScreen := ev.PrependScroll || isPicker || now.Sub(s.lastScreenEmit[taskID]) >= minInterval
+			var prevSentStr string
+			var prevSentNL int
+			var baseSeq uint64
+			var nextSeq uint64
 			if shouldEmitScreen {
 				s.lastScreenEmit[taskID] = now
 				if !canDockOnly {
+					prevSentStr = s.lastSentScreen[taskID]
+					prevSentNL = s.lastSentLineCount[taskID]
+					baseSeq = s.lastSentSeq[taskID]
+					nextSeq = baseSeq + 1
+					s.lastSentSeq[taskID] = nextSeq
 					if !isPicker && !ev.PrependScroll && ev.ReplaceScreen && ev.DockOnlySafe && ev.MainHash != "" {
 						s.lastSentMainHash[taskID] = ev.MainHash
 					} else {
@@ -6507,16 +6624,48 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						"summary":    ev.Summary,
 					})
 				} else {
-					payload := map[string]any{
-						"taskId":  taskID,
-						"screen":  emitScreen,
-						"summary": ev.Summary,
-						"prepend": ev.PrependScroll,
+					var keepLines int
+					var tailStr string
+					var nextNL int
+					var useDelta bool
+					if !isPicker && !ev.PrependScroll && baseSeq > 0 && prevSentStr != "" {
+						keepLines, tailStr, nextNL, useDelta = computeScreenLineDelta(prevSentStr, prevSentNL, emitScreen)
+					} else {
+						nextNL = strings.Count(emitScreen, "\n")
 					}
-					if ev.MainHash != "" && ev.DockOnlySafe && !isPicker {
-						payload["mainHash"] = ev.MainHash
+					s.mu.Lock()
+					if s.lastSentSeq[taskID] == nextSeq {
+						s.lastSentScreen[taskID] = emitScreen
+						s.lastSentLineCount[taskID] = nextNL
 					}
-					s.emit("task:screen", payload)
+					s.mu.Unlock()
+					if useDelta {
+						payload := map[string]any{
+							"taskId":    taskID,
+							"delta":     true,
+							"baseSeq":   baseSeq,
+							"seq":       nextSeq,
+							"keepLines": keepLines,
+							"tail":      tailStr,
+							"summary":   ev.Summary,
+						}
+						if ev.MainHash != "" && ev.DockOnlySafe && !isPicker {
+							payload["mainHash"] = ev.MainHash
+						}
+						s.emit("task:screen", payload)
+					} else {
+						payload := map[string]any{
+							"taskId":  taskID,
+							"seq":     nextSeq,
+							"screen":  emitScreen,
+							"summary": ev.Summary,
+							"prepend": ev.PrependScroll,
+						}
+						if ev.MainHash != "" && ev.DockOnlySafe && !isPicker {
+							payload["mainHash"] = ev.MainHash
+						}
+						s.emit("task:screen", payload)
+					}
 				}
 			}
 			if needMetaWrite {
@@ -6722,7 +6871,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			delete(s.sessions, taskID)
 			delete(s.activeRunID, taskID)
 			delete(s.lastStepTouch, taskID)
-			delete(s.lastSentMainHash, taskID)
+			s.resetSentScreenLocked(taskID)
 			delete(s.livePickerScreens, taskID)
 			if !s.termBurstActive[taskID] {
 				delete(s.liveScreens, taskID)
@@ -6797,7 +6946,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			delete(s.sessions, taskID)
 			delete(s.activeRunID, taskID)
 			delete(s.lastStepTouch, taskID)
-			delete(s.lastSentMainHash, taskID)
+			s.resetSentScreenLocked(taskID)
 			delete(s.livePickerScreens, taskID)
 			if !s.termBurstActive[taskID] {
 				delete(s.liveScreens, taskID)
@@ -6903,7 +7052,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			delete(s.sessions, taskID)
 			delete(s.activeRunID, taskID)
 			delete(s.lastStepTouch, taskID)
-			delete(s.lastSentMainHash, taskID)
+			s.resetSentScreenLocked(taskID)
 			delete(s.livePickerScreens, taskID)
 			if !s.termBurstActive[taskID] {
 				delete(s.liveScreens, taskID)

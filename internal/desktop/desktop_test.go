@@ -191,3 +191,31 @@ func TestResolveWebViewUserDataFallbackWhenLocked(t *testing.T) {
 		t.Fatalf("expected recovery fallback dir when LOCK is held, got %q", got)
 	}
 }
+
+func TestEvalScreenCoalescingMergesLineDeltas(t *testing.T) {
+	c := NewController()
+	// 1) Full frame (seq 1) + Delta (baseSeq 1 -> seq 2) folds cleanly onto the full frame
+	c.enqueueTaskScreen(map[string]any{"taskId": "t1", "seq": uint64(1), "screen": "line0\nline1\nline2\nline3"})
+	c.enqueueTaskScreen(map[string]any{"taskId": "t1", "delta": true, "baseSeq": uint64(1), "seq": uint64(2), "keepLines": 3, "tail": "line3-edit\nline4"})
+	ev1, ok1 := c.popNextEvalEvent()
+	if !ok1 {
+		t.Fatal("expected folded full frame")
+	}
+	m1 := ev1.Payload.(map[string]any)
+	if m1["delta"] == true || m1["seq"] != uint64(2) || m1["screen"] != "line0\nline1\nline2\nline3-edit\nline4" {
+		t.Fatalf("unexpected folded full frame: %+v", m1)
+	}
+
+	// 2) Delta (baseSeq 2 -> seq 3) + Delta (baseSeq 3 -> seq 4) + dockOnly merges into one valid delta (baseSeq 2 -> seq 4)!
+	c.enqueueTaskScreen(map[string]any{"taskId": "t1", "delta": true, "baseSeq": uint64(2), "seq": uint64(3), "keepLines": 4, "tail": "line4-v2\nline5"})
+	c.enqueueTaskScreen(map[string]any{"taskId": "t1", "delta": true, "baseSeq": uint64(3), "seq": uint64(4), "keepLines": 5, "tail": "line5-v2\nline6"})
+	c.enqueueTaskScreen(map[string]any{"taskId": "t1", "dockOnly": true, "dockScreen": "spinner", "summary": "Streaming..."})
+	ev2, ok2 := c.popNextEvalEvent()
+	if !ok2 {
+		t.Fatal("expected merged delta frame")
+	}
+	m2 := ev2.Payload.(map[string]any)
+	if m2["delta"] != true || m2["baseSeq"] != uint64(2) || m2["seq"] != uint64(4) || m2["keepLines"] != 4 || m2["tail"] != "line4-v2\nline5-v2\nline6" || m2["summary"] != "Streaming..." {
+		t.Fatalf("unexpected merged delta frame: %+v", m2)
+	}
+}

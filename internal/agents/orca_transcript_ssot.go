@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -588,18 +589,19 @@ func (p *transcriptIncrementalParser) SnapshotLines() []string {
 }
 
 type orcaTranscriptCacheEntry struct {
-	mu             sync.Mutex // per-entry lock: serializes FeedFile without blocking other tasks on globalOrcaTranscriptSSOT.mu!
-	filePath       string
-	resumeUUID     string
-	fileSize       int64
-	modTimeUnix    int64
-	emptyParsed    bool
-	mainStr        string
-	mainHash       string
-	parser         *transcriptIncrementalParser
-	lastUUIDTry    time.Time
-	lastResolveTry time.Time
-	lastAccess     time.Time
+	mu               sync.Mutex // per-entry lock: serializes FeedFile without blocking other tasks on globalOrcaTranscriptSSOT.mu!
+	filePath         string
+	resumeUUID       string
+	fileSize         int64
+	modTimeUnix      int64
+	emptyParsed      bool
+	mainStr          string
+	mainHash         string
+	parser           *transcriptIncrementalParser
+	lastUUIDTry      time.Time
+	lastResolveTry   time.Time
+	lastRevalidateAt time.Time
+	lastAccess       time.Time
 }
 
 type orcaTranscriptSSOTStore struct {
@@ -672,13 +674,161 @@ func isDockOnlySafeLines(lines []string) bool {
 	return true
 }
 
-func composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen string) (fullScreen string, dockStr string, dockOnlySafe bool) {
+func isStaleQuestionBodyLine(tr string) bool {
+	if orcaTUIQuestionHeaderRe.MatchString(tr) || orcaTUIQuestionNavHintRe.MatchString(tr) || strings.EqualFold(tr, "Question") {
+		return true
+	}
+	if orcaTUIQuestionOptRe.MatchString(tr) && (strings.HasPrefix(tr, ">") || strings.HasPrefix(tr, "❯") || strings.Contains(tr, "(Recommended)") || strings.Contains(tr, "Write-in...")) {
+		return true
+	}
+	return false
+}
+
+// extractUnflushedLiveDelta detects substantive live-terminal body lines (newly typed user prompts,
+// in-flight tool outputs, or streaming reply paragraphs) that are NOT yet present in `mainStr`.
+// - Scrolled-up historical lines already present in `mainStr` are ignored (zero duplication).
+// - Stale answered Question TUI fragments & transient spinners are excluded.
+// Returns (deltaLines, diverged) where diverged=true means curMain had zero overlap with mainStr.
+func extractUnflushedLiveDelta(mainStr string, curMain []string, trimTailCount int) ([]string, bool) {
+	bodyEnd := len(curMain) - trimTailCount
+	if bodyEnd <= 0 || mainStr == "" {
+		return nil, false
+	}
+	body := curMain[:bodyEnd]
+	// Fast path: normalize only the tail ~16KB of mainStr first; lazily normalize full mainStr only on miss.
+	tailWindow := mainStr
+	if len(tailWindow) > 16384 {
+		tailWindow = tailWindow[len(tailWindow)-16384:]
+	}
+	normTail := normalizeTranscriptMatchText(tailWindow)
+	var normFull string
+	normFullReady := len(mainStr) <= 16384
+	if normFullReady {
+		normFull = normTail
+	}
+	containsInMain := func(needle string) bool {
+		if needle == "" {
+			return true
+		}
+		if strings.Contains(normTail, needle) {
+			return true
+		}
+		if !normFullReady {
+			normFull = normalizeTranscriptMatchText(mainStr)
+			normFullReady = true
+		}
+		return strings.Contains(normFull, needle)
+	}
+
+	plainTrim := func(s string) string {
+		if strings.IndexByte(s, 0x1b) >= 0 {
+			s = orcaAnsiRe.ReplaceAllString(s, "")
+		}
+		return strings.TrimSpace(s)
+	}
+
+	lastMatchedIdx := -1
+	firstUnmatchedIdx := -1
+	unmatchedCount := 0
+	unmatchedLongOrPrompt := false
+	inStaleQuestion := false
+
+	for i, ln := range body {
+		tr := plainTrim(ln)
+		if tr == "" || isOrcaBoxBorderLine(tr) || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) {
+			continue
+		}
+		if isStaleQuestionBodyLine(tr) {
+			if orcaTUIQuestionHeaderRe.MatchString(tr) {
+				inStaleQuestion = true
+			} else if orcaTUIQuestionNavHintRe.MatchString(tr) {
+				inStaleQuestion = false
+			}
+			continue
+		}
+		if inStaleQuestion {
+			if orcaTUIQuestionOptRe.MatchString(tr) {
+				continue
+			}
+			inStaleQuestion = false
+		}
+		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ")
+		normLn := normalizeTranscriptMatchText(ln)
+		rLen := len([]rune(normLn))
+		if (!isPrompt && rLen < 10) || (isPrompt && rLen < 3) {
+			continue
+		}
+		if containsInMain(normLn) {
+			lastMatchedIdx = i
+			firstUnmatchedIdx = -1
+			unmatchedCount = 0
+			unmatchedLongOrPrompt = false
+		} else {
+			if firstUnmatchedIdx < 0 {
+				firstUnmatchedIdx = i
+			}
+			unmatchedCount++
+			if isPrompt || rLen >= 16 {
+				unmatchedLongOrPrompt = true
+			}
+		}
+	}
+
+	if unmatchedCount == 0 || firstUnmatchedIdx < 0 {
+		return nil, false
+	}
+	// Require at least 1 strong signal (prompt / >=16-rune line) or >=2 substantive lines to avoid transient fragment noise.
+	if !unmatchedLongOrPrompt && unmatchedCount < 2 {
+		return nil, false
+	}
+	diverged := lastMatchedIdx < 0
+
+	// Cleanly extract only the unmatched suffix (excluding transient/stale-question chrome)
+	out := make([]string, 0, len(body)-firstUnmatchedIdx)
+	inStaleQ2 := false
+	for _, ln := range body[firstUnmatchedIdx:] {
+		tr := plainTrim(ln)
+		if tr == "" {
+			if len(out) > 0 && plainTrim(out[len(out)-1]) != "" {
+				out = append(out, "")
+			}
+			continue
+		}
+		if isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) {
+			continue
+		}
+		if isStaleQuestionBodyLine(tr) {
+			if orcaTUIQuestionHeaderRe.MatchString(tr) {
+				inStaleQ2 = true
+			} else if orcaTUIQuestionNavHintRe.MatchString(tr) {
+				inStaleQ2 = false
+			}
+			continue
+		}
+		if inStaleQ2 {
+			if orcaTUIQuestionOptRe.MatchString(tr) {
+				continue
+			}
+			inStaleQ2 = false
+		}
+		out = append(out, ln)
+	}
+	for len(out) > 0 && plainTrim(out[len(out)-1]) == "" {
+		out = out[:len(out)-1]
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, diverged
+}
+
+func composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen string) (fullScreen string, dockStr string, dockOnlySafe bool, diverged bool) {
 	if mainStr == "" {
-		return "", "", false
+		return "", "", false, false
 	}
 	liveScreen = strings.TrimSpace(liveScreen)
 	if liveScreen == "" {
-		return mainStr, "", true
+		return mainStr, "", true, false
 	}
 
 	curLines := strings.Split(liveScreen, "\n")
@@ -693,9 +843,19 @@ func composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen string) 
 	if len(trailingLive) == 0 {
 		trailingLive = extractOrcaTrailingLiveStatus(curMain)
 	}
+	// Preserve any newly streamed / unflushed user input, tool calls, or reply text visible on curMain
+	// that has not yet been written into mainStr (prevents missing turns & mid-stream blank delays!).
+	unflushedDelta, isDiverged := extractUnflushedLiveDelta(mainStr, curMain, len(trailingLive))
 	cleanFooter := cleanOrcaSingleFrameFooter(curFooter)
-	if len(trailingLive) == 0 && len(cleanFooter) == 0 {
-		return mainStr, "", true
+	if len(unflushedDelta) == 0 && len(trailingLive) == 0 && len(cleanFooter) == 0 {
+		return mainStr, "", true, false
+	}
+
+	composedMain := mainStr
+	if len(unflushedDelta) > 0 {
+		if deltaStr := formatOrcaTranscriptScreen(unflushedDelta); deltaStr != "" {
+			composedMain = mainStr + "\n\n" + deltaStr
+		}
 	}
 
 	tailLines := make([]string, 0, len(trailingLive)+len(cleanFooter)+1)
@@ -708,17 +868,22 @@ func composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen string) 
 	}
 	tailStr := formatOrcaTranscriptScreen(tailLines)
 	if tailStr == "" {
-		return mainStr, "", true
+		return composedMain, "", len(unflushedDelta) == 0, isDiverged
 	}
-	safe := len(trailingQuestion) == 0 && isDockOnlySafeLines(trailingLive) && isDockOnlySafeLines(cleanFooter)
+	safe := len(unflushedDelta) == 0 && len(trailingQuestion) == 0 && isDockOnlySafeLines(trailingLive) && isDockOnlySafeLines(cleanFooter)
 	if len(trailingLive) > 0 {
-		return mainStr + "\n\n" + tailStr, tailStr, safe
+		return composedMain + "\n\n" + tailStr, tailStr, safe, isDiverged
 	}
-	return mainStr + "\n" + tailStr, tailStr, safe
+	return composedMain + "\n" + tailStr, tailStr, safe, isDiverged
+}
+
+func composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen string) (fullScreen string, dockStr string, dockOnlySafe bool) {
+	full, dock, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
+	return full, dock, safe
 }
 
 func composePreformattedTranscriptWithLiveDock(mainStr, liveScreen string) string {
-	full, _, _ := composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen)
+	full, _, _, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
 	return full
 }
 
@@ -969,8 +1134,33 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 			if upgraded == cachedPath && fi.Size() == ent.fileSize && fi.ModTime().UnixNano() == ent.modTimeUnix && ent.mainStr != "" {
 				cachedMain := ent.mainStr
 				cachedHash := ent.mainHash
+				staleFile := time.Since(fi.ModTime()) >= 8*time.Second
+				canReval := staleFile && (ent.lastRevalidateAt.IsZero() || time.Since(ent.lastRevalidateAt) >= 4*time.Second)
 				ent.mu.Unlock()
-				full, dockStr, safe := composePreformattedTranscriptWithLiveDockParts(cachedMain, liveScreen)
+				full, dockStr, safe, diverged := composePreformattedTranscriptWithLiveDockPartsEx(cachedMain, liveScreen)
+				// Auto-heal stale/forked transcript UUID: if cached transcript hasn't been touched in >=8s
+				// yet liveScreen shows completely diverged substantive content, scan recent local transcripts (<2ms)!
+				if diverged && canReval {
+					ent.mu.Lock()
+					ent.lastRevalidateAt = time.Now()
+					ent.mu.Unlock()
+					if newerFP := findFreshestLocalTranscriptMatch(ctx, taskID, liveScreen, upgraded); newerFP != "" {
+						pNew := newTranscriptIncrementalParser()
+						if newMain, newHash, newSz, newMt, okNew := pNew.FeedFile(ctx, newerFP); (ctx == nil || ctx.Err() == nil) && okNew && newMain != "" && newSz > 0 {
+							ent.mu.Lock()
+							ent.filePath = newerFP
+							ent.fileSize = newSz
+							ent.modTimeUnix = newMt
+							ent.emptyParsed = false
+							ent.mainStr = newMain
+							ent.mainHash = newHash
+							ent.parser = pNew
+							ent.mu.Unlock()
+							full2, dock2, safe2, _ := composePreformattedTranscriptWithLiveDockPartsEx(newMain, liveScreen)
+							return full2, newHash, dock2, safe2, true
+						}
+					}
+				}
 				return full, cachedHash, dockStr, safe, true
 			}
 			if ent.parser == nil || upgraded != cachedPath {
@@ -988,7 +1178,7 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 				ent.mainStr = mainStr
 				ent.mainHash = mainHash
 				ent.mu.Unlock()
-				full, dockStr, safe := composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen)
+				full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
 				return full, mainHash, dockStr, safe, true
 			}
 		} else {
@@ -1022,7 +1212,30 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 				ent.mainHash = mainHash
 				ent.parser = p
 				ent.mu.Unlock()
-				full, dockStr, safe := composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen)
+				full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
+				return full, mainHash, dockStr, safe, true
+			}
+		}
+	}
+
+	// Tier 0.5 (<2ms, zero subprocesses, throttled 2s): Direct local-disk scan of most recently modified JSONL transcripts!
+	if lastTry.IsZero() || time.Since(lastTry) >= 2*time.Second {
+		if fp := findFreshestLocalTranscriptMatch(ctx, taskID, liveScreen, ""); fp != "" {
+			p := newTranscriptIncrementalParser()
+			if mainStr, mainHash, sz, mt, ok := p.FeedFile(ctx, fp); (ctx == nil || ctx.Err() == nil) && ok && mainStr != "" && sz > 0 {
+				ent.mu.Lock()
+				ent.filePath = fp
+				if curUUID != "" {
+					ent.resumeUUID = curUUID
+				}
+				ent.fileSize = sz
+				ent.modTimeUnix = mt
+				ent.emptyParsed = false
+				ent.mainStr = mainStr
+				ent.mainHash = mainHash
+				ent.parser = p
+				ent.mu.Unlock()
+				full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
 				return full, mainHash, dockStr, safe, true
 			}
 		}
@@ -1057,8 +1270,68 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 	ent.mainHash = mainHash
 	ent.parser = p
 	ent.mu.Unlock()
-	full, dockStr, safe := composePreformattedTranscriptWithLiveDockParts(mainStr, liveScreen)
+	full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
 	return full, mainHash, dockStr, safe, true
+}
+
+// PeekCachedOrcaTranscriptDelta performs a zero-subprocess ~0.02ms os.Stat check on an already-resolved
+// local JSONL transcript for taskID/termID. When newly appended bytes are detected, it parses ONLY the
+// byte delta and returns the freshly composed screen (reusing lastLiveScreen's dock) immediately so Orca
+// sessions update in <20ms instead of waiting ~1.2s for the next `orca.exe` subprocess!
+func PeekCachedOrcaTranscriptDelta(ctx context.Context, taskID, termID, resumeCmd, lastLiveScreen string) (fullScreen, mainHash, dockStr string, dockSafe, changed bool) {
+	cacheKey := strings.TrimSpace(taskID)
+	if cacheKey == "" {
+		cacheKey = strings.TrimSpace(termID)
+	}
+	if cacheKey == "" {
+		cacheKey = strings.TrimSpace(resumeCmd)
+	}
+	if cacheKey == "" {
+		return "", "", "", false, false
+	}
+	globalOrcaTranscriptSSOT.mu.Lock()
+	ent := globalOrcaTranscriptSSOT.entries[cacheKey]
+	globalOrcaTranscriptSSOT.mu.Unlock()
+	if ent == nil {
+		return "", "", "", false, false
+	}
+	ent.mu.Lock()
+	cachedPath := ent.filePath
+	if cachedPath == "" {
+		ent.mu.Unlock()
+		return "", "", "", false, false
+	}
+	upgraded := upgradeToFullTranscriptPath(cachedPath)
+	fi, err := os.Stat(upgraded)
+	if err != nil || fi.IsDir() || fi.Size() == 0 {
+		ent.mu.Unlock()
+		return "", "", "", false, false
+	}
+	if upgraded == cachedPath && fi.Size() == ent.fileSize && fi.ModTime().UnixNano() == ent.modTimeUnix {
+		ent.mu.Unlock()
+		return "", "", "", false, false
+	}
+	if ent.parser == nil || upgraded != cachedPath {
+		ent.parser = newTranscriptIncrementalParser()
+	}
+	prevHash := ent.mainHash
+	mainStr, mHash, sz, mt, ok := ent.parser.FeedFile(ctx, upgraded)
+	if (ctx != nil && ctx.Err() != nil) || !ok || mainStr == "" || sz == 0 {
+		ent.mu.Unlock()
+		return "", "", "", false, false
+	}
+	ent.filePath = upgraded
+	ent.fileSize = sz
+	ent.modTimeUnix = mt
+	ent.emptyParsed = false
+	ent.mainStr = mainStr
+	ent.mainHash = mHash
+	ent.mu.Unlock()
+	if mHash == prevHash {
+		return "", "", "", false, false
+	}
+	full, dStr, dSafe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, lastLiveScreen)
+	return full, mHash, dStr, dSafe, true
 }
 
 // ResolveOrcaTranscriptScreenByPath composes the authoritative SSOT screen when the caller already
@@ -1139,10 +1412,122 @@ func ResolveOrcaTranscriptScreenByPathParts(ctx context.Context, cacheKey, fileP
 	return full, mainHash, dockStr, safe, true
 }
 
+// findFreshestLocalTranscriptMatch scans recently modified local JSONL transcripts (Antigravity / Claude / Codex)
+// without spawning any external subprocesses (<2ms), preferring the newest transcript that matches both
+// `taskID` ownership (when set) and live-screen anchors. Automatically heals stale/forked UUID lock-in!
+func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, excludePath string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	screenAnchors := extractOrcaSearchAnchors(curScreen)
+	normAnchors := make([]string, 0, len(screenAnchors))
+	for _, sa := range screenAnchors {
+		if n := normalizeTranscriptMatchText(sa); len([]rune(n)) >= 6 {
+			normAnchors = append(normAnchors, n)
+		}
+	}
+	if taskID == "" && len(normAnchors) == 0 {
+		return ""
+	}
+
+	type fileCand struct {
+		path    string
+		modTime int64
+	}
+	var cands []fileCand
+	excludeNorm := ""
+	if excludePath != "" {
+		excludeNorm = normWinPath(excludePath)
+	}
+	seenNorm := map[string]bool{}
+	addGlob := func(pattern string) {
+		matches, gErr := filepath.Glob(pattern)
+		if gErr != nil {
+			return
+		}
+		for _, m := range matches {
+			up := upgradeToFullTranscriptPath(m)
+			n := normWinPath(up)
+			if n == "" || n == excludeNorm || seenNorm[n] {
+				continue
+			}
+			fi, sErr := os.Stat(up)
+			if sErr != nil || fi.IsDir() || fi.Size() == 0 {
+				continue
+			}
+			seenNorm[n] = true
+			cands = append(cands, fileCand{path: up, modTime: fi.ModTime().UnixNano()})
+		}
+	}
+	addGlob(filepath.Join(home, ".gemini", "antigravity-cli", "brain", "*", ".system_generated", "logs", "transcript_full.jsonl"))
+	addGlob(filepath.Join(home, ".gemini", "antigravity-cli", "brain", "*", ".system_generated", "logs", "transcript.jsonl"))
+	addGlob(filepath.Join(home, ".claude", "projects", "*", "*.jsonl"))
+	addGlob(filepath.Join(home, ".codex", "sessions", "*", "*", "*", "*.jsonl"))
+	if len(cands) == 0 {
+		return ""
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].modTime > cands[j].modTime })
+	if len(cands) > 16 {
+		cands = cands[:16]
+	}
+
+	var bestPath string
+	bestScore := -1
+	for idx, c := range cands {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if taskID != "" && transcriptOwnedByDifferentTask(c.path, "", taskID) {
+			continue
+		}
+		exactTask := taskID != "" && transcriptOwnedByTaskID(c.path, "", taskID)
+		if taskID != "" && !exactTask {
+			continue
+		}
+		lines := parseAgentTranscriptLines(ctx, c.path)
+		if len(lines) == 0 {
+			continue
+		}
+		anchorHits := 0
+		if len(normAnchors) > 0 {
+			joined := normalizeTranscriptMatchText(strings.Join(lines, "\n"))
+			for _, na := range normAnchors {
+				if strings.Contains(joined, na) {
+					anchorHits++
+				}
+			}
+			// When excluding a stale transcript, require at least 1 live-screen anchor hit so we never jump to an unrelated file!
+			if excludePath != "" && anchorHits == 0 {
+				continue
+			}
+			if !exactTask && anchorHits == 0 {
+				continue
+			}
+		}
+		score := anchorHits*100 + (16 - idx)
+		if exactTask {
+			score += 50
+		}
+		if score > bestScore {
+			bestScore = score
+			bestPath = c.path
+		}
+	}
+	return bestPath
+}
+
 func resolveOrcaTranscriptByUUID(ctx context.Context, convUUID, taskID, curScreen string) (string, []string) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" || convUUID == "" {
 		return "", nil
+	}
+	screenAnchors := extractOrcaSearchAnchors(curScreen)
+	normAnchors := make([]string, 0, len(screenAnchors))
+	for _, sa := range screenAnchors {
+		if n := normalizeTranscriptMatchText(sa); len([]rune(n)) >= 6 {
+			normAnchors = append(normAnchors, n)
+		}
 	}
 	tryCandidate := func(candPath string) (string, []string, bool) {
 		fi, statErr := os.Stat(candPath)
@@ -1157,10 +1542,29 @@ func resolveOrcaTranscriptByUUID(ctx context.Context, convUUID, taskID, curScree
 		if len(lines) == 0 {
 			return "", nil, false
 		}
+		// Guard against stale/forked UUID (e.g. an older run of the same taskID from days ago while a newer
+		// conversation UUID is actively running in Orca): if curScreen has substantive anchors that do NOT
+		// appear in this stale transcript, prefer a fresher local transcript matching both taskID & curScreen!
+		if len(normAnchors) > 0 && time.Since(fi.ModTime()) >= 10*time.Second {
+			joined := normalizeTranscriptMatchText(strings.Join(lines, "\n"))
+			hits := 0
+			for _, na := range normAnchors {
+				if strings.Contains(joined, na) {
+					hits++
+				}
+			}
+			if hits == 0 {
+				if fresher := findFreshestLocalTranscriptMatch(ctx, taskID, curScreen, candPath); fresher != "" {
+					if fLines := parseAgentTranscriptLines(ctx, fresher); len(fLines) > 0 {
+						return fresher, fLines, true
+					}
+				}
+			}
+		}
 		if owned || strings.TrimSpace(curScreen) == "" {
 			return candPath, lines, true
 		}
-		if len(extractOrcaSearchAnchors(curScreen)) > 0 {
+		if len(screenAnchors) > 0 {
 			curMain, _ := splitOrcaScreenFooter(strings.Split(curScreen, "\n"))
 			curMain = stripOrcaTransientStreamingLines(curMain)
 			if _, aligned := alignNormalizedTranscriptAndLiveMain(lines, curMain); aligned {

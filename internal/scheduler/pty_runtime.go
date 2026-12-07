@@ -107,7 +107,7 @@ func (s *Scheduler) evictExcessParkedPTYs(ctx context.Context) {
 			if s.sessions[victim] == nil && !s.termBurstActive[victim] {
 				delete(s.livePickerScreens, victim)
 				delete(s.liveScreens, victim)
-				delete(s.lastSentMainHash, victim)
+				s.resetSentScreenLocked(victim)
 				delete(s.lastStepTouch, victim)
 				delete(s.lastScreenEmit, victim)
 			}
@@ -147,7 +147,7 @@ func (s *Scheduler) closeManagedPTY(ctx context.Context, taskID string) {
 	if s.sessions[taskID] == nil && !s.termBurstActive[taskID] {
 		delete(s.livePickerScreens, taskID)
 		delete(s.liveScreens, taskID)
-		delete(s.lastSentMainHash, taskID)
+		s.resetSentScreenLocked(taskID)
 		delete(s.lastStepTouch, taskID)
 		delete(s.lastScreenEmit, taskID)
 	}
