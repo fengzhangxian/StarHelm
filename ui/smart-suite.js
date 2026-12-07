@@ -1470,11 +1470,16 @@
   };
 
   function renderSplitChildrenSection(t, opts = {}) {
-    if (!t || !Array.isArray(t.splitChildren) || !t.splitChildren.length) return '';
+    const directList = Array.isArray(t?.splitChildren) ? t.splitChildren : [];
+    const inferredList = (t && typeof C()?.getInferredSplitChildren === 'function')
+      ? C().getInferredSplitChildren(t)
+      : [];
+    const totalCount = directList.length + inferredList.length;
+    if (!t || totalCount === 0) return '';
     const compact = Boolean(opts.compact);
     const refreshing = Boolean(S.splitRefreshing[t.id]);
-    const yxCount = t.splitChildren.filter(c => c.yunxiaoId).length;
-    const rowsHtml = t.splitChildren.map(ch => {
+    const yxCount = directList.filter(c => c.yunxiaoId).length;
+    const directRowsHtml = directList.map(ch => {
       const rm = splitRoleMeta(ch.role);
       const linkedLocal = ch.localTaskId ? getTaskById(ch.localTaskId) : null;
       const localStLabel = ch.localTaskId
@@ -1500,7 +1505,7 @@
           <div class="sm-spc-meta">
             <span>负责人：<strong>${esc(ch.assigneeName || (ch.ownerScope === 'self' ? '我自己' : '未指定'))}</strong></span>
             ${ch.yunxiaoId ? (() => {
-              const serMatch = !ch.yunxiaoSerial && linkedLocal?.srcLbl ? String(linkedLocal.srcLbl).match(/\b([A-Z][A-Z0-9_-]{1,15}-\d+)\b/) : null;
+              const serMatch = !ch.yunxiaoSerial && linkedLocal?.srcLbl ? String(linkedLocal.srcLbl).match(/\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b/) : null;
               const linkLbl = ch.yunxiaoSerial || (serMatch ? serMatch[1] : '') || '云效单';
               return `<button type="button" class="sm-spc-link" data-open-url="${esc(ch.yunxiaoUrl || '')}" title="在云效打开该${catTag}">${esc(linkLbl)} ↗</button>`;
             })() : ''}
@@ -1511,12 +1516,37 @@
           ${ch.syncError ? `<div class="sm-spc-err"><span>云效建单失败：${esc(ch.syncError)}</span><button type="button" class="btn sm-mini-btn" data-sm-split-retry="${esc(ch.id)}" data-sm-split-parent="${esc(t.id)}">重试</button></div>` : ''}
         </div>`;
     }).join('');
+    const inferredRowsHtml = inferredList.map(tk => {
+      const localStLabel = SPLIT_LOCAL_ST_LBL[tk.st] || tk.st || '本地待办';
+      const stTxt = tk.sourceStatus || localStLabel;
+      const stLow = String(stTxt).toLowerCase();
+      const stCls = /完成|已关闭|已修复|done|closed/.test(stLow)
+        ? 'ok'
+        : (/^(开发中|进行中|处理中|测试中|执行中|待验收|in.?progress)/.test(stLow) ? 'accent' : '');
+      const serMatch = tk.srcLbl ? String(tk.srcLbl).match(/\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b/) : null;
+      const ser = serMatch ? serMatch[1] : '';
+      return `
+        <div class="sm-spc-row is-inferred${compact ? ' is-compact' : ''}">
+          <div class="sm-spc-top">
+            <span class="sm-role-pill is-accent">关联子单</span>
+            <strong class="sm-spc-title" title="${esc(tk.title)}">${esc(tk.title)}</strong>
+            <span class="sm-badge-pill ${stCls}">${esc(stTxt)}</span>
+          </div>
+          <div class="sm-spc-meta">
+            ${(tk.sourceAssignee || tk.assignee) ? `<span>负责人：<strong>${esc(tk.sourceAssignee || tk.assignee)}</strong></span>` : ''}
+            ${tk.sourceUrl ? `<button type="button" class="sm-spc-link" data-open-url="${esc(tk.sourceUrl)}" title="在云效打开该关联子单">${esc(ser || '云效单')} ↗</button>` : (ser ? `<span class="sm-spc-tag">${esc(ser)}</span>` : '')}
+            <span class="sm-spc-tag">跨端识别</span>
+            <button type="button" class="sm-spc-jump" data-jump-task="${esc(tk.id)}" title="跳转到星舵本地任务（${esc(localStLabel)}）">我的待办 →</button>
+          </div>
+        </div>`;
+    }).join('');
+    const rowsHtml = directRowsHtml + inferredRowsHtml;
 
     if (compact) {
       return `
         <div class="insp-sec sm-spc-sec">
           <div class="insp-hd">
-            <span>已拆子单（${t.splitChildren.length}）</span>
+            <span>已拆子单（${totalCount}）</span>
             <div style="display:flex;gap:4px">
               ${yxCount > 0 ? `<button type="button" class="sb-mini-act" data-sm-split-refresh="${esc(t.id)}" title="刷新云效子单最新状态"${refreshing ? ' disabled' : ''}>${refreshing ? '刷新中…' : '刷新'}</button>` : ''}
               <button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="补充拆解更多子单">+ 拆单</button>
@@ -1528,7 +1558,7 @@
     return `
       <div class="sheet-sec sm-spc-sec">
         <div class="sm-spc-hd">
-          <h4>已拆分子单 · 协作追踪（${t.splitChildren.length}）</h4>
+          <h4>已拆分子单 · 协作追踪（${totalCount}）</h4>
           <div style="display:flex;gap:6px;align-items:center">
             ${yxCount > 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-refresh="${esc(t.id)}" title="拉取云效子单最新状态与负责人"${refreshing ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${refreshing ? '刷新中…' : '刷新'}</span></button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}" title="继续拆解补充子单">${SM_ICONS.spark}<span>继续拆</span></button>
@@ -3509,6 +3539,7 @@
         else splitRefreshBtn.textContent = '刷新中…';
         try {
           const res = await callBackend('refreshSplitChildren', { taskId: tid });
+          delete S.splitRefreshing[tid];
           if (res?.snapshot) core.setSnapshot(res.snapshot);
           core?.refreshTaskReqModal?.(true);
           const cnt = Number(res?.updatedCount || 0);
@@ -3521,6 +3552,13 @@
             splitRefreshBtn.disabled = false;
             splitRefreshBtn.innerHTML = origHtml;
           }
+          document.querySelectorAll(`[data-sm-split-refresh="${CSS.escape(tid)}"]`).forEach(btn => {
+            if (!btn.disabled) return;
+            btn.disabled = false;
+            const sp = btn.querySelector('span');
+            if (sp) sp.textContent = '刷新';
+            else btn.textContent = '刷新';
+          });
           core?.refreshTaskReqModal?.(true);
         }
       }
@@ -3555,6 +3593,7 @@
           try {
             const res = await callBackend('setTaskSplitReviewed', { taskId: tid, reviewed, note });
             if (res?.snapshot) core.setSnapshot(res.snapshot);
+            core?.refreshTaskReqModal?.(true);
             if (closeAfter) closeTaskSplitModal();
             toast(reviewed ? '已标记「不拆」（直接使用原需求单，可随时撤销）' : '已撤销「不拆」标记，恢复为未拆分');
           } catch (err) {
@@ -6783,6 +6822,7 @@
     loadPreflightReport,
     collectPreflightExtras,
     openTaskSplitModal,
+    closeTaskSplitModal,
     renderSplitChildrenSection,
     renderCheckpointAdvisorSlot,
     loadCheckpointAdvice,

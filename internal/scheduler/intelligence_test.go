@@ -1174,4 +1174,21 @@ func TestParseSplitJSONPreservesForwardDepsAndBreaksCycles(t *testing.T) {
 	if prop.Items[0].DependsOnIndex != 1 || prop.Items[1].DependsOnIndex != -1 {
 		t.Fatalf("expected forward dependency (0 -> 1) preserved, got [%d, %d]", prop.Items[0].DependsOnIndex, prop.Items[1].DependsOnIndex)
 	}
+	// Omitted dependsOnIndex MUST default to -1 (not Go zero-value 0!), and rho-graph 0 -> 1 <-> 2 must keep 0 -> 1!
+	rawOmit := `{"items":[
+		{"role":"backend_self","ownerScope":"self","title":"第一项"},
+		{"role":"app","ownerScope":"other","title":"第二项无依赖字段"}
+	]}`
+	propOmit, okOmit := intelParseSplitJSON("tsk_omit", rawOmit, "requirement")
+	if !okOmit || propOmit.Items[1].DependsOnIndex != -1 {
+		t.Fatalf("expected omitted dependsOnIndex to default to -1, got ok=%v dep=%d", okOmit, propOmit.Items[1].DependsOnIndex)
+	}
+	rhoDeps := intelSanitizeSplitDeps([]domain.SubtaskSplitItem{
+		{Title: "A", DependsOnIndex: 1},
+		{Title: "B", DependsOnIndex: 2},
+		{Title: "C", DependsOnIndex: 1},
+	})
+	if rhoDeps[0] != 1 {
+		t.Fatalf("expected non-cycle edge 0 -> 1 preserved on rho-graph, got %v", rhoDeps)
+	}
 }

@@ -490,19 +490,21 @@ func intelSanitizeSplitDeps(items []domain.SubtaskSplitItem) []int {
 			deps[i] = d
 		}
 	}
-	// Break any cycle cleanly so downstream wiring is guaranteed DAG-safe.
+	// Break ONLY the back-edge inside any cycle (preserving valid non-cycle tail edges on rho-graphs like 0 -> 1 <-> 2).
 	for i := 0; i < n; i++ {
 		if deps[i] < 0 {
 			continue
 		}
 		visited := map[int]bool{i: true}
+		prev := i
 		cur := deps[i]
 		for cur >= 0 {
 			if visited[cur] {
-				deps[i] = -1
+				deps[prev] = -1
 				break
 			}
 			visited[cur] = true
+			prev = cur
 			cur = deps[cur]
 		}
 	}
@@ -859,12 +861,14 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 	// Persist local tasks after Pass 2; even if a later SaveTask fails, ALWAYS persist parent.SplitChildren
 	// so already-created Yunxiao work items never lose traceability or anti-pollution tracking!
 	var saveErr error
+	failedFrom := -1
 	for i := range localTasks {
 		if localTasks[i] == nil {
 			continue
 		}
 		if err := s.store.SaveTask(ctx, *localTasks[i]); err != nil {
 			saveErr = fmt.Errorf("保存拆分任务 %q 失败: %w", localTasks[i].Title, err)
+			failedFrom = i
 			for j := i; j < len(newChildren); j++ {
 				newChildren[j].LocalTaskID = ""
 			}
@@ -873,14 +877,28 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 		result.CreatedLocal = append(result.CreatedLocal, *localTasks[i])
 	}
 
-	// Persist full traceability records onto the parent requirement unconditionally
-	_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
-		cur.SplitChildren = append(cur.SplitChildren, newChildren...)
-		cur.SplitReviewed = false
-		cur.SplitReviewNote = ""
-		return true, nil
-	})
-	result.SplitChildren = newChildren
+	// Filter out phantom pure-local records that never persisted after a SaveTask failure,
+	// while ALWAYS keeping already-created Yunxiao/failed records so traceability & anti-pollution never break!
+	persistedChildren := newChildren
+	if failedFrom >= 0 {
+		persistedChildren = make([]domain.SplitChildRecord, 0, len(newChildren))
+		for i, ch := range newChildren {
+			if i >= failedFrom && ch.LocalTaskID == "" && ch.YunxiaoID == "" && ch.SyncError == "" {
+				continue
+			}
+			persistedChildren = append(persistedChildren, ch)
+		}
+	}
+
+	if len(persistedChildren) > 0 {
+		_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+			cur.SplitChildren = append(cur.SplitChildren, persistedChildren...)
+			cur.SplitReviewed = false
+			cur.SplitReviewNote = ""
+			return true, nil
+		})
+	}
+	result.SplitChildren = persistedChildren
 
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
@@ -2173,9 +2191,21 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 	if jsonText == "" {
 		return domain.SubtaskSplitProposal{}, false
 	}
+	type rawSplitItem struct {
+		Title            string `json:"title"`
+		Description      string `json:"description"`
+		Acceptance       string `json:"acceptance"`
+		DependsOnIndex   *int   `json:"dependsOnIndex"`
+		Role             string `json:"role"`
+		RoleLabel        string `json:"roleLabel"`
+		ServiceName      string `json:"serviceName"`
+		Rationale        string `json:"rationale"`
+		OwnerScope       string `json:"ownerScope"`
+		WorkitemCategory string `json:"workitemCategory"`
+	}
 	var payload struct {
-		Rationale string                    `json:"rationale"`
-		Items     []domain.SubtaskSplitItem `json:"items"`
+		Rationale string         `json:"rationale"`
+		Items     []rawSplitItem `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(jsonText), &payload); err != nil {
 		return domain.SubtaskSplitProposal{}, false
@@ -2187,14 +2217,16 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 		minItems = 1
 	}
 	clean := make([]domain.SubtaskSplitItem, 0, len(payload.Items))
-	for _, it := range payload.Items {
+	origToClean := make(map[int]int, len(payload.Items))
+	rawDeps := make([]int, 0, len(payload.Items))
+	for origIdx, it := range payload.Items {
 		title := strings.TrimSpace(it.Title)
 		if title == "" {
 			continue
 		}
-		dep := it.DependsOnIndex
-		if dep < -1 {
-			dep = -1
+		dep := -1
+		if it.DependsOnIndex != nil && *it.DependsOnIndex >= 0 {
+			dep = *it.DependsOnIndex
 		}
 		role := intelNormalizeSplitRole(it.Role)
 		if strings.TrimSpace(it.Role) == "" && mode != "requirement" {
@@ -2212,11 +2244,13 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 		if cat != "Req" && cat != "Task" {
 			cat = "Task"
 		}
+		origToClean[origIdx] = len(clean)
+		rawDeps = append(rawDeps, dep)
 		clean = append(clean, domain.SubtaskSplitItem{
 			Title:            intelTruncateRunes(title, 64),
 			Description:      strings.TrimSpace(it.Description),
 			Acceptance:       strings.TrimSpace(it.Acceptance),
-			DependsOnIndex:   dep,
+			DependsOnIndex:   -1,
 			Role:             role,
 			RoleLabel:        intelFallbackStr(strings.TrimSpace(it.RoleLabel), intelSplitRoleLabel(role)),
 			ServiceName:      strings.TrimSpace(it.ServiceName),
@@ -2231,7 +2265,14 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 	if len(clean) < minItems {
 		return domain.SubtaskSplitProposal{}, false
 	}
-	// Preserve valid forward & backward DAG dependencies while eliminating out-of-range, self-loops, and cycles!
+	// Remap raw indices across any skipped empty-title entries, then sanitize cycles/bounds while preserving forward deps!
+	for i, rd := range rawDeps {
+		if rd >= 0 {
+			if mapped, ok := origToClean[rd]; ok {
+				clean[i].DependsOnIndex = mapped
+			}
+		}
+	}
 	sanitizedDeps := intelSanitizeSplitDeps(clean)
 	for i := range clean {
 		clean[i].DependsOnIndex = sanitizedDeps[i]
@@ -2377,7 +2418,21 @@ func intelHeuristicSplitTaskWithMode(task domain.Task, mode string, cfg domain.A
 		}
 	}
 
-	// No cross-role signals: for requirement mode without explicit multi-bullet list, return a single self-only summary item
+	// If the requirement already lists explicit numbered/bullet items, preserve them as self-owned subtasks
+	// instead of collapsing them into a single summary item.
+	bulletCount := 0
+	for _, line := range strings.Split(strings.TrimSpace(task.Description+"\n"+task.ExtraNotes), "\n") {
+		if m := intelListItemRe.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 && len([]rune(strings.TrimSpace(m[1]))) >= 4 {
+			bulletCount++
+		}
+	}
+	if bulletCount >= 2 {
+		prop := intelHeuristicSplitTask(task)
+		prop.Mode = "requirement"
+		return prop
+	}
+
+	// No cross-role signals and no explicit multi-bullet list: return a single self-only summary item
 	// so the UI immediately offers the "仅本人开发，推荐直接用原需求单" 1-click no-split flow!
 	return domain.SubtaskSplitProposal{
 		TaskID: task.ID,

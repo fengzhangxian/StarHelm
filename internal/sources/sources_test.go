@@ -2034,4 +2034,15 @@ func TestYunxiaoWrappedPayloadsAndReassignedColleagueSubtaskImport(t *testing.T)
 	if reloadedSelfPar == nil || len(reloadedSelfPar.SplitChildren) != 1 || reloadedSelfPar.SplitChildren[0].YunxiaoSerial != "WTFP-1559" || reloadedSelfPar.SplitChildren[0].YunxiaoStatus != "测试中" {
 		t.Fatalf("expected self split child YunxiaoSerial=WTFP-1559 & YunxiaoStatus=测试中 backfilled onto parent, got %+v", reloadedSelfPar.SplitChildren)
 	}
+
+	// 4. extractYunxiaoSerialFromLabel rejects dates/Chinese tokens and handles hyphenated project keys
+	if got := extractYunxiaoSerialFromLabel("云效 · 2026-12"); got != "" {
+		t.Fatalf("expected date 2026-12 rejected, got %q", got)
+	}
+	if got := extractYunxiaoSerialFromLabel("云效 · 需求-123"); got != "" {
+		t.Fatalf("expected Chinese prefix rejected, got %q", got)
+	}
+	if got := extractYunxiaoSerialFromLabel("云效 · MY-PROJ-456"); got != "MY-PROJ-456" {
+		t.Fatalf("expected hyphenated project key MY-PROJ-456 extracted, got %q", got)
+	}
 }

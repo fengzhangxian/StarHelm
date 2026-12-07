@@ -612,7 +612,8 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 					defer wg.Done()
 					defer func() { <-sem }()
 					info := insp.InspectMissingTask(ctx, cfg, task)
-					s.applyRemoteInspection(ctx, task.ID, a.Name(), info)
+					parentID := allParentByYXID[strings.TrimSpace(task.ExternalID)]
+					s.applyRemoteInspection(ctx, task.ID, a.Name(), info, parentID)
 				}(ex)
 			}
 			wg.Wait()
@@ -1227,7 +1228,7 @@ func AppendSourceNoticeEvent(t *domain.Task, kind, statusName, assignee, msg str
 }
 
 // applyRemoteInspection applies a verified single-item remote inspection result cleanly without vague guesses.
-func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName string, info RemoteTaskInspection) {
+func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName string, info RemoteTaskInspection, splitParentID string) {
 	if info.Kind == RemoteStateUnknown || info.Kind == RemoteStateOpen {
 		// Transient network failure or pagination miss: do NOT falsely archive or spam a vague banner!
 		if info.Kind == RemoteStateOpen {
@@ -1255,7 +1256,7 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 	if src == "" {
 		src = "远端来源"
 	}
-	_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+	updatedTask, _ := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 		prevStatus := t.SourceStatus
 		prevMsg := t.SourceUpdateMsg
 		prevChanged := t.SourceChanged
@@ -1341,29 +1342,20 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 		}
 		return false, nil
 	})
-	// Propagate inspected remote status/assignee (e.g. 已完成 / 已关闭 / 已转派) back to any parent task's SplitChildren!
-	if info.StatusName != "" || info.Kind == RemoteStateCompleted || info.Kind == RemoteStateDeleted || info.Assignee != "" {
-		if inspectedTask, _ := s.store.GetTask(ctx, taskID); inspectedTask != nil && inspectedTask.Source == domain.SourceYunxiao && strings.TrimSpace(inspectedTask.ExternalID) != "" {
-			extID := strings.TrimSpace(inspectedTask.ExternalID)
-			stName := strings.TrimSpace(info.StatusName)
-			if stName == "" && info.Kind == RemoteStateCompleted {
-				stName = "已完成"
-			} else if stName == "" && info.Kind == RemoteStateDeleted {
-				stName = "已删除"
-			}
-			ser := extractYunxiaoSerialFromLabel(inspectedTask.SourceLabel)
-			if allTasks, err := s.store.ListTasksLight(ctx); err == nil {
-				nowSync := time.Now().UTC()
-				for _, par := range allTasks {
-					for _, ch := range par.SplitChildren {
-						if strings.TrimSpace(ch.YunxiaoID) == extID {
-							s.syncSplitChildBackToParent(ctx, par.ID, extID, stName, ser, info.Assignee, info.AssigneeID, "", nowSync)
-							break
-						}
-					}
-				}
-			}
+	// Propagate inspected remote status/assignee (e.g. 已完成 / 已关闭 / 已转派) back to parent's SplitChildren
+	// ONLY when this task is actually a tracked split child (zero extra DB scans for ordinary tasks!).
+	if strings.TrimSpace(splitParentID) != "" && updatedTask != nil && updatedTask.Source == domain.SourceYunxiao && strings.TrimSpace(updatedTask.ExternalID) != "" {
+		extID := strings.TrimSpace(updatedTask.ExternalID)
+		stName := strings.TrimSpace(info.StatusName)
+		if stName == "" && info.Kind == RemoteStateCompleted {
+			stName = "已完成"
+		} else if stName == "" && info.Kind == RemoteStateDeleted {
+			stName = "已删除"
 		}
+		ser := extractYunxiaoSerialFromLabel(updatedTask.SourceLabel)
+		reassignedToOther := info.Kind == RemoteStateReassigned
+		detachLocal := reassignedToOther && updatedTask.Status == domain.StatusArchived
+		s.syncSplitChildBackToParentEx(ctx, splitParentID, extID, stName, ser, info.Assignee, info.AssigneeID, "", reassignedToOther, detachLocal, time.Now().UTC())
 	}
 }
 
@@ -1375,23 +1367,46 @@ func extractYunxiaoSerialFromLabel(srcLabel string) string {
 	for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
 		return r == ' ' || r == '·' || r == '•' || r == '\t'
 	}) {
-		if idx := strings.IndexByte(tok, '-'); idx > 0 && idx < len(tok)-1 {
-			allDigits := true
-			for _, ch := range tok[idx+1:] {
-				if ch < '0' || ch > '9' {
-					allDigits = false
-					break
-				}
+		idx := strings.LastIndexByte(tok, '-')
+		if idx < 2 || idx > 16 || idx >= len(tok)-1 {
+			continue
+		}
+		prefix := tok[:idx]
+		suffix := tok[idx+1:]
+		first := prefix[0]
+		if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) {
+			continue
+		}
+		validPrefix := true
+		for i := 1; i < len(prefix); i++ {
+			c := prefix[i]
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				validPrefix = false
+				break
 			}
-			if allDigits {
-				return strings.ToUpper(tok)
+		}
+		if !validPrefix {
+			continue
+		}
+		allDigits := true
+		for i := 0; i < len(suffix); i++ {
+			if suffix[i] < '0' || suffix[i] > '9' {
+				allDigits = false
+				break
 			}
+		}
+		if allDigits {
+			return strings.ToUpper(tok)
 		}
 	}
 	return ""
 }
 
 func (s *Syncer) syncSplitChildBackToParent(ctx context.Context, parentID, yxID, status, serial, assigneeName, assigneeID, bindLocalTaskID string, nowSync time.Time) {
+	s.syncSplitChildBackToParentEx(ctx, parentID, yxID, status, serial, assigneeName, assigneeID, bindLocalTaskID, false, false, nowSync)
+}
+
+func (s *Syncer) syncSplitChildBackToParentEx(ctx context.Context, parentID, yxID, status, serial, assigneeName, assigneeID, bindLocalTaskID string, reassignedToOther, detachLocal bool, nowSync time.Time) {
 	if strings.TrimSpace(parentID) == "" || strings.TrimSpace(yxID) == "" {
 		return
 	}
@@ -1406,6 +1421,14 @@ func (s *Syncer) syncSplitChildBackToParent(ctx context.Context, parentID, yxID,
 			if bindLocalTaskID != "" && ch.LocalTaskID != bindLocalTaskID {
 				ch.LocalTaskID = bindLocalTaskID
 				ch.OwnerScope = "self"
+				rowChanged = true
+			}
+			if reassignedToOther && ch.OwnerScope != "other" {
+				ch.OwnerScope = "other"
+				rowChanged = true
+			}
+			if detachLocal && ch.LocalTaskID != "" {
+				ch.LocalTaskID = ""
 				rowChanged = true
 			}
 			if status != "" && ch.YunxiaoStatus != status {

@@ -2587,11 +2587,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
     const allTasksById = new Map((ui.snap?.tasks || []).map(x => [x.id, x]));
     const originRec = getTaskSplitOrigin(t);
+    const inferredChildren = getInferredSplitChildren(t);
     const splitSig = `${t.splitReviewed ? 1 : 0}:${t.splitReviewNote || ''}:${getTaskSplitChildCount(t)}:${originRec ? `${originRec.parentTaskId || ''}:${originRec.parentSerial || ''}` : ''}:` +
       (t.splitChildren || []).map(c => {
         const lt = c.localTaskId ? allTasksById.get(c.localTaskId) : null;
         return `${c.id}:${c.yunxiaoId || ''}:${c.yunxiaoSerial || ''}:${c.yunxiaoStatus || ''}:${c.assigneeName || ''}:${c.localTaskId || ''}:${lt?.st || ''}:${c.syncError || ''}`;
-      }).join('|');
+      }).join('|') + '||' +
+      inferredChildren.map(tk => `${tk.id}:${tk.st || ''}:${tk.sourceStatus || ''}:${tk.sourceAssignee || ''}:${tk.title || ''}`).join('|');
     const qmSig = computeQueueSig(t);
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
@@ -3923,13 +3925,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return cache;
   }
 
-  function getTaskSplitChildCount(t) {
-    if (!t || !t.id) return 0;
+  function getInferredSplitChildren(t) {
+    if (!t || !t.id) return [];
     const directList = Array.isArray(t.splitChildren) ? t.splitChildren : [];
-    const direct = directList.length;
     const cache = ensureSplitOriginCache();
     const inferred = cache.inferredChildrenByParent.get(t.id);
-    if (!inferred || inferred.length === 0) return direct;
+    if (!inferred || inferred.length === 0) return [];
     const knownKeys = new Set();
     const addKey = (prefix, v) => {
       const s = String(v || '').trim();
@@ -3943,7 +3944,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       addKey('ser', extractTaskSerial(c.yunxiaoSerial));
       addKey('ttl', String(c.title || '').trim().toLowerCase());
     }
-    let extra = 0;
+    const extra = [];
     for (let i = 0; i < inferred.length; i++) {
       const tk = inferred[i];
       const tkSer = extractTaskSerial(tk.srcLbl);
@@ -3954,13 +3955,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         (tkSer && knownKeys.has(`ser:${tkSer}`)) ||
         (tkTtl && knownKeys.has(`ttl:${tkTtl}`));
       if (alreadyTracked) continue;
-      extra++;
+      extra.push(tk);
       addKey('id', tk.id);
       addKey('yx', tk.externalId);
       addKey('ser', tkSer);
       addKey('ttl', tkTtl);
     }
-    return direct + extra;
+    return extra;
+  }
+
+  function getTaskSplitChildCount(t) {
+    if (!t || !t.id) return 0;
+    const direct = Array.isArray(t.splitChildren) ? t.splitChildren.length : 0;
+    return direct + getInferredSplitChildren(t).length;
   }
 
   function getTaskSplitOrigin(t) {
@@ -4121,7 +4128,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.srcFilter, ui.catFilter, ui.timeFilter,
       ui.prioFilter, ui.reqFilter, ui.splitFilter || 'all', ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0, ui.activeSavedFilterId || '',
       ui.sortBy, ui.sortDir, ui.searchQuery,
-      ui.showHistory ? 1 : 0, ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
+      ui.showHistory ? 1 : 0, ui.histAutoCollapsedSig || '', ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
       ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
       ui.showArchived ? 1 : 0, ui.batchChecked.join(','),
       smartStateSig
@@ -4250,12 +4257,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             : (rightTxt
                 ? `<span class="ri-time ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(rightTxt) : isToday ? '今日截止' : esc(rightTxt)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--ok)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${isOverdue ? '逾期 ' : ''}${esc(rightTxt)}${qControls}</span>`
                 : '');
+      const topRightHtml = (hasDraft || splitBadgeHtml)
+        ? `<span class="ri-top-r">${hasDraft ? '<span class="ri-draft-tag" title="有未发送的草稿">草稿</span>' : ''}${splitBadgeHtml}</span>`
+        : '';
       return `
         <div class="row-item ${sel} ${checked ? 'is-checked' : ''} ${t.pinned ? 'is-pinned' : ''} ${isUrgentCp ? 'is-urgent-cp' : ''} ${t.st === 'shelved' ? 'is-shelved' : ''} ${t.st === 'archived' ? 'is-archived' : ''} ${isFresh ? 'is-fresh' : ''}"${delayStyle} ${canDragRow ? `data-drag="${esc(t.id)}"` : ''} ${canAppendTo ? `data-append-target="${esc(t.id)}"` : ''} data-select="${esc(t.id)}">
           <div class="ri-top">
-            <div class="ri-left">${canDragRow ? '<span class="ri-grip" aria-hidden="true" title="按住拖拽可派发、合并或搁置">⋮⋮</span>' : ''}${lead}<span class="ri-title" title="${esc(t.title)}">${t.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(t.title)}</span>${splitBadgeHtml}${isSampleTask(t) ? '<span class="sample-badge">示例</span>' : ''}${subCnt > 0 ? `<span class="ri-sub-cnt" title="当前执行清单含 ${subCnt} 项">×${subCnt}</span>` : ''}</div>
-            <span class="ri-top-r">${hasDraft ? '<span class="ri-draft-tag" title="有未发送的草稿">草稿</span>' : ''}${hoverActs}</span>
+            <div class="ri-left">${canDragRow ? '<span class="ri-grip" aria-hidden="true" title="按住拖拽可派发、合并或搁置">⋮⋮</span>' : ''}${lead}<span class="ri-title" title="${esc(t.title)}">${t.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(t.title)}</span>${isSampleTask(t) ? '<span class="sample-badge">示例</span>' : ''}${subCnt > 0 ? `<span class="ri-sub-cnt" title="当前执行清单含 ${subCnt} 项">×${subCnt}</span>` : ''}</div>
+            ${topRightHtml}
           </div>
+          ${hoverActs}
           <div class="ri-meta">
             <span class="ri-meta-l">${prioDot}<span class="ri-src-pill ${b.cls}">${b.tag}</span><span class="ri-sub" data-sub="${esc(t.id)}">${esc(subTxt)}</span></span>
             ${rightTimeHtml}
@@ -4465,8 +4476,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ${ui.showInbox ? (inbox.length ? inbox.map(t => rowHTML(t, ui.freshIds.has(t.id) ? (freshStagger++) * 70 : 0)).join('') : `<div data-inbox-empty="1" style="padding:5px 10px;font-size:11.5px;color:var(--text-3)">收件箱已清空</div>`) : ''}
       </div>
       ${history.length ? (() => {
-        const autoExpandHist = ui.showHistory || (hasAnyFilter && attn.length + active.length + inbox.length + shelved.length === 0);
-        const histRows = (ui.showOlderHistory || (hasAnyFilter && attn.length + active.length + inbox.length + shelved.length === 0)) ? history : shownHistory;
+        const histAutoSig = (hasAnyFilter && attn.length + active.length + inbox.length + shelved.length === 0)
+          ? filterObjSig(currentSidebarFilterObj())
+          : '';
+        ui._histAutoFilterSig = histAutoSig;
+        const autoExpandHist = ui.showHistory || (Boolean(histAutoSig) && ui.histAutoCollapsedSig !== histAutoSig);
+        const histRows = (ui.showOlderHistory || Boolean(histAutoSig)) ? history : shownHistory;
         return `
         <div class="sb-group">
           ${sbGroupHd({
@@ -4480,7 +4495,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               : '')
           ) : ''}
         </div>`;
-      })() : ''}
+      })() : (() => { ui._histAutoFilterSig = ''; return ''; })()}
       ${archived.length ? `
         <div class="sb-group">
           ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp })}
@@ -15371,8 +15386,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       };
       const entry = map[gk];
       if (entry) {
-        ui[entry[0]] = !ui[entry[0]];
-        saveUiPref(entry[1], ui[entry[0]]);
+        if (gk === 'history' && ui._histAutoFilterSig && !ui.showHistory) {
+          ui.histAutoCollapsedSig = (ui.histAutoCollapsedSig === ui._histAutoFilterSig) ? '' : ui._histAutoFilterSig;
+        } else {
+          ui[entry[0]] = !ui[entry[0]];
+          saveUiPref(entry[1], ui[entry[0]]);
+        }
         renderSidebar();
       }
       return;
@@ -28324,9 +28343,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     saveDrafts();
-    if ($('#taskReqModal')?.classList.contains('open')) closeModalLayer($('#taskReqModal'));
-    if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; }
-    else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; saveUiPref('starhelm_pref_show_archived', true); }
+    if ($('#taskSplitModal')?.classList.contains('open')) window.StarHelmSmart?.closeTaskSplitModal?.();
+    ['taskReqModal', 'reviewWorkbenchModal', 'batchCloseModal', 'inlineDiffModal'].forEach(mid => {
+      const m = $('#' + mid);
+      if (m?.classList.contains('open')) closeModalLayer(m);
+    });
+    if (ui.srcFilter === 'smart') {
+      ui.srcFilter = 'all';
+      ui.lastSidebarSig = '';
+      ui.lastSidebarStructSig = '';
+    }
+    if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; ui.histAutoCollapsedSig = ''; }
+    else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; }
     else if (item.st === 'shelved') { ui.showShelved = true; }
     else if (item.st === 'inbox') { ui.showInbox = true; }
     else if (item.st === 'running' || item.st === 'queued') { ui.showActive = true; }
@@ -28372,7 +28400,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
-    saveDrafts, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, getTaskSplitChildCount,
+    saveDrafts, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, getTaskSplitChildCount, getInferredSplitChildren,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,
   };
