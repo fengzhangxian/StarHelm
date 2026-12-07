@@ -1061,6 +1061,52 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.Snapshot(ctx)
 
+	case "updateQueuedMessage":
+		var p struct {
+			TaskID string `json:"taskId"`
+			MsgID  string `json:"msgId"`
+			Text   string `json:"text"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.UpdateQueuedMessage(ctx, p.TaskID, p.MsgID, p.Text); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "reorderQueuedMessages":
+		var p struct {
+			TaskID     string   `json:"taskId"`
+			OrderedIDs []string `json:"orderedIds"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if _, err := s.sched.ReorderQueuedMessages(ctx, p.TaskID, p.OrderedIDs); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "cancelCurrentTurn":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		tCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		mode, err := s.sched.CancelCurrentTurn(tCtx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		snap, sErr := s.sched.Snapshot(ctx)
+		if sErr != nil {
+			return nil, sErr
+		}
+		return map[string]any{"mode": mode, "snapshot": snap}, nil
+
 	case "attachBytes":
 		var p struct {
 			TaskID     string `json:"taskId"`

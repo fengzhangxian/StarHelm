@@ -60,8 +60,9 @@ type Scheduler struct {
 	sessions            map[string]agents.SessionHandle // taskID -> active session
 	activeRunID         map[string]string               // taskID -> currently active runID (O(1) stale-event guard)
 	abortedRuns         map[string]time.Time            // runID -> timestamp marked aborted/closed (pruned in watchdogTick)
-	pendingResumePrompt  map[string]string // taskID -> incremental message for resumed/reworked sessions
-	pendingSubtaskPrompt map[string]string // taskID -> deferred dynamic subtask notice flushed after checkpoint reply
+	pendingResumePrompt    map[string]string    // taskID -> incremental message for resumed/reworked sessions
+	pendingSubtaskPrompt   map[string]string    // taskID -> deferred dynamic subtask notice flushed after checkpoint reply
+	suppressAutoDrainUntil map[string]time.Time // taskID -> temporary guard after manual CancelCurrentTurn so queue doesn't fire unexpectedly
 	quitting            atomic.Bool
 	quitKeepDetachable  atomic.Bool
 	startupRecovered    atomic.Bool
@@ -141,8 +142,9 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		sessions:            map[string]agents.SessionHandle{},
 		activeRunID:         map[string]string{},
 		abortedRuns:         map[string]time.Time{},
-		pendingResumePrompt:  map[string]string{},
-		pendingSubtaskPrompt: map[string]string{},
+		pendingResumePrompt:    map[string]string{},
+		pendingSubtaskPrompt:   map[string]string{},
+		suppressAutoDrainUntil: map[string]time.Time{},
 		lastFocusFullSync:    map[string]time.Time{},
 		desktopSyncMu:        map[string]*sync.Mutex{},
 		lastAutoReopen:       map[string]time.Time{},
@@ -6785,8 +6787,14 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			zeroOutputBounce := rm.fromReview && !rm.hadNewOutput &&
 				(strings.TrimSpace(ev.Summary) == strings.TrimSpace(rm.prevSummary) || isGenericCompletionSummary(ev.Summary))
 			// Auto-drain the next user-queued follow-up message FIFO before declaring the task ready for review!
+			s.mu.Lock()
+			drainSuppressed := time.Now().Before(s.suppressAutoDrainUntil[taskID])
+			if drainSuppressed {
+				delete(s.suppressAutoDrainUntil, taskID)
+			}
+			s.mu.Unlock()
 			var nextQueued *domain.QueuedMessage
-			if !zeroOutputBounce {
+			if !zeroOutputBounce && !drainSuppressed {
 				_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 					if cur.Status != domain.StatusReview || len(cur.QueuedMessages) == 0 {
 						return false, nil
@@ -7386,6 +7394,203 @@ func (s *Scheduler) RemoveQueuedMessage(ctx context.Context, taskID, msgID strin
 	}
 	s.emit("state:changed", nil)
 	return out, nil
+}
+
+// UpdateQueuedMessage edits the text of one pending queued message in-place without changing its queue position.
+func (s *Scheduler) UpdateQueuedMessage(ctx context.Context, taskID, msgID, newText string) ([]domain.QueuedMessage, error) {
+	taskID = strings.TrimSpace(taskID)
+	msgID = strings.TrimSpace(msgID)
+	newText = strings.TrimSpace(newText)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	if msgID == "" {
+		return nil, errors.New("排队消息 ID 不能为空")
+	}
+	if newText == "" {
+		return nil, errors.New("排队内容不能为空")
+	}
+	var out []domain.QueuedMessage
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		idx := -1
+		for i, m := range cur.QueuedMessages {
+			if m.ID == msgID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return false, errors.New("该排队消息已发送或已移除")
+		}
+		if cur.QueuedMessages[idx].Text == newText {
+			out = append([]domain.QueuedMessage(nil), cur.QueuedMessages...)
+			return false, nil
+		}
+		cur.QueuedMessages[idx].Text = newText
+		out = append([]domain.QueuedMessage(nil), cur.QueuedMessages...)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	s.emit("state:changed", nil)
+	return out, nil
+}
+
+// ReorderQueuedMessages updates the FIFO order of a task's pending queued messages while safely preserving
+// any concurrently appended items at the tail so no queued message is ever dropped.
+func (s *Scheduler) ReorderQueuedMessages(ctx context.Context, taskID string, orderedIDs []string) ([]domain.QueuedMessage, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	var out []domain.QueuedMessage
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if len(cur.QueuedMessages) <= 1 {
+			out = append([]domain.QueuedMessage(nil), cur.QueuedMessages...)
+			return false, nil
+		}
+		byID := make(map[string]domain.QueuedMessage, len(cur.QueuedMessages))
+		for _, m := range cur.QueuedMessages {
+			byID[m.ID] = m
+		}
+		reordered := make([]domain.QueuedMessage, 0, len(cur.QueuedMessages))
+		seen := make(map[string]bool, len(cur.QueuedMessages))
+		for _, rawID := range orderedIDs {
+			id := strings.TrimSpace(rawID)
+			if id == "" || seen[id] {
+				continue
+			}
+			if m, ok := byID[id]; ok {
+				reordered = append(reordered, m)
+				seen[id] = true
+			}
+		}
+		for _, m := range cur.QueuedMessages {
+			if !seen[m.ID] {
+				reordered = append(reordered, m)
+			}
+		}
+		changed := false
+		for i := range cur.QueuedMessages {
+			if cur.QueuedMessages[i].ID != reordered[i].ID {
+				changed = true
+				break
+			}
+		}
+		out = append([]domain.QueuedMessage(nil), reordered...)
+		if !changed {
+			return false, nil
+		}
+		cur.QueuedMessages = reordered
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, errors.New("任务不存在")
+	}
+	s.emit("state:changed", nil)
+	return out, nil
+}
+
+// CancelCurrentTurn cancels the active generation turn after a prompt has already been sent to the agent,
+// while preserving the live session/conversation context so the user can immediately send a corrected prompt.
+// For interactive terminals (PTY / Orca Terminal), it sends Esc (\x1b). For headless/Cloud AI runners, it
+// aborts only the active request handle and transitions the task to ready-for-follow-up with SessionID intact.
+func (s *Scheduler) CancelCurrentTurn(ctx context.Context, taskID string) (string, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return "", errors.New("任务 ID 不能为空")
+	}
+	s.mu.Lock()
+	h := s.sessions[taskID]
+	if h == nil {
+		if parked := s.livePTYs[taskID]; parked != nil && parked.IsAlive() {
+			h = parked.(agents.SessionHandle)
+		}
+	}
+	rid := s.activeRunID[taskID]
+	s.mu.Unlock()
+
+	// 1. Interactive terminal (native PTY or live Orca terminal): send Esc (\x1b) cleanly without killing the session!
+	if _, ok := h.(agents.TerminalInteractiveHandle); ok {
+		s.mu.Lock()
+		s.suppressAutoDrainUntil[taskID] = time.Now().Add(6 * time.Second)
+		s.mu.Unlock()
+		if _, err := s.SendTerminalInput(ctx, taskID, "\x1b", false, false, true); err != nil {
+			return "", err
+		}
+		return "esc", nil
+	}
+
+	t, err := s.store.GetTask(ctx, taskID)
+	if err != nil || t == nil {
+		return "", errors.New("任务不存在")
+	}
+	if t.StationID == domain.StationOrca && !strings.HasPrefix(strings.TrimSpace(t.SessionID), "orca_session_id:") && strings.TrimSpace(t.SessionID) != "" {
+		s.mu.Lock()
+		s.suppressAutoDrainUntil[taskID] = time.Now().Add(6 * time.Second)
+		s.mu.Unlock()
+		if _, err := s.SendTerminalInput(ctx, taskID, "\x1b", false, false, true); err != nil {
+			return "", err
+		}
+		return "esc", nil
+	}
+
+	// 2. Non-terminal / headless / Cloud AI runner: abort active turn handle only, keeping SessionID & workspace intact for follow-up.
+	if h == nil {
+		if t.Status == domain.StatusQueued {
+			return "", errors.New("任务尚未开始执行，可直接撤回排队")
+		}
+		return "", errors.New("当前暂无正在执行的轮次")
+	}
+	now := time.Now().UTC()
+	s.mu.Lock()
+	if rid == "" {
+		rid = t.ActiveRunID
+	}
+	if rid != "" {
+		s.abortedRuns[rid] = now
+		delete(s.reattachRuns, rid)
+	}
+	if s.sessions[taskID] == h {
+		delete(s.sessions, taskID)
+		delete(s.activeRunID, taskID)
+		delete(s.lastStepTouch, taskID)
+	}
+	s.suppressAutoDrainUntil[taskID] = time.Now().Add(6 * time.Second)
+	s.mu.Unlock()
+
+	_ = h.Abort()
+	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status != domain.StatusRunning && cur.Status != domain.StatusNeedsMe {
+			return false, nil
+		}
+		freezeElapsed(cur, now)
+		cur.Status = domain.StatusReview
+		cur.ActiveRunID = ""
+		cur.Phase = "已取消本轮"
+		cur.NeedsMeSince = nil
+		cur.Stalled = false
+		return true, nil
+	})
+	ev := domain.StepEvent{
+		TaskID: taskID, RunID: rid, Timestamp: time.Now().Local().Format("15:04:05"),
+		Kind: "INFO", Title: "已取消本轮生成（保留会话上下文，可继续发送新指令）", CreatedAt: now,
+	}
+	_, _ = s.store.AppendStep(ctx, ev)
+	s.emit("task:step", map[string]any{
+		"taskId": taskID, "ts": ev.Timestamp, "kind": ev.Kind, "title": ev.Title,
+	})
+	s.PromoteQueue(ctx)
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	return "soft_stop", nil
 }
 
 // SendQueuedMessageNow atomically pops one queued message and delivers it immediately (preempting the queue).
@@ -9073,6 +9278,7 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 	s.lastStepTouch = map[string]time.Time{}
 	s.pendingResumePrompt = map[string]string{}
 	s.pendingSubtaskPrompt = map[string]string{}
+	s.suppressAutoDrainUntil = map[string]time.Time{}
 	s.mu.Unlock()
 
 	for tid, ptyH := range allManagedPTYs {

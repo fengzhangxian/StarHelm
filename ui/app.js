@@ -176,6 +176,7 @@
     taskMetaCache: {},
     taskMetaLoading: new Set(),
     editingComment: null, // { taskId, commentId, content }
+    editingQM: null, // { taskId, msgId, text }
     replyingComment: null, // { taskId, commentId, author, snippet }
     cmtSourceMain: (() => { try { return localStorage.getItem('starhelm_pref_cmt_source_main') === '1'; } catch (_) { return false; } })(), // false = WYSIWYG preview mode (default), true = raw Markdown source mode
     cmtSourceEdit: false,
@@ -2507,9 +2508,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function computeQueueSig(t) {
+    const list = t?.queuedMessages;
+    if (!Array.isArray(list) || !list.length) return '';
+    return list.map(m => `${m.id}:${fastHashStr(m.text || '')}`).join(',');
+  }
+
   function computeMatrixSig(list) {
     const activeMax = (ui.matrixMaxTaskId && list.some(t => t.id === ui.matrixMaxTaskId)) ? ui.matrixMaxTaskId : '';
-    return `${ui.matrixDensity || 'comfortable'}::${activeMax}::` + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}:${(t.queuedMessages || []).map(m => m.id).join(',')}`).join('|');
+    return `${ui.matrixDensity || 'comfortable'}::${activeMax}::` + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}:${computeQueueSig(t)}`).join('|');
   }
 
   function computeSelectedTaskSig(t) {
@@ -2522,7 +2529,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
-    const qmSig = (t.queuedMessages || []).map(m => m.id).join(',');
+    const qmSig = computeQueueSig(t);
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
     const isLiveTermView = view === 'term';
@@ -5259,25 +5266,102 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function renderTaskQueueTrayHTML(t, compact) {
     const list = Array.isArray(t?.queuedMessages) ? t.queuedMessages : [];
-    if (!list.length) return '';
+    if (!list.length) {
+      if (ui.editingQM?.taskId === t?.id) ui.editingQM = null;
+      return '';
+    }
+    if (ui.editingQM?.taskId === t.id && !list.some(m => m.id === ui.editingQM.msgId)) {
+      ui.editingQM = null;
+    }
+    const canDrag = list.length > 1;
     const rows = list.map((m, idx) => {
+      const isEditing = Boolean(ui.editingQM && ui.editingQM.taskId === t.id && ui.editingQM.msgId === m.id);
+      if (isEditing) {
+        const editVal = ui.editingQM.text ?? (m.text || '');
+        return `<div class="task-qm-item is-editing" data-qm-row="${esc(m.id)}" data-qm-task="${esc(t.id)}" draggable="false">
+          <span class="task-qm-idx">#${idx + 1}</span>
+          <textarea class="task-qm-edit-inp" data-qm-edit-inp="${esc(t.id)}" data-qm-id="${esc(m.id)}" rows="1" placeholder="修改排队内容（Enter 保存，Shift+Enter 换行，Esc 取消）">${esc(editVal)}</textarea>
+          <div class="task-qm-acts">
+            <button type="button" class="task-qm-btn is-save" data-qm-save="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="保存修改（Enter）">保存</button>
+            <button type="button" class="task-qm-btn is-cancel" data-qm-cancel="${esc(t.id)}" title="取消编辑（Esc）">取消</button>
+          </div>
+        </div>`;
+      }
       const oneLine = String(m.text || '').replace(/\s+/g, ' ').trim();
-      return `<div class="task-qm-item" data-qm-row="${esc(m.id)}">
+      return `<div class="task-qm-item${canDrag ? ' is-draggable' : ''}" data-qm-row="${esc(m.id)}" data-qm-task="${esc(t.id)}"${canDrag ? ' draggable="true"' : ''}>
+        ${canDrag ? `<span class="task-qm-drag" title="拖动调整顺序" aria-hidden="true">⋮⋮</span>` : ''}
         <span class="task-qm-idx">#${idx + 1}</span>
-        <span class="task-qm-txt" title="${esc(m.text || '')}">${esc(oneLine)}</span>
+        <span class="task-qm-txt" data-qm-dbl-edit="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="${esc(m.text || '')}（双击编辑）">${esc(oneLine)}</span>
         <div class="task-qm-acts">
+          <button type="button" class="task-qm-btn is-edit" data-qm-edit="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="编辑此条排队内容">编辑</button>
           <button type="button" class="task-qm-btn is-send" data-qm-send-now="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="立即插队发送此消息">立即发送</button>
           <button type="button" class="task-qm-btn is-del" data-qm-remove="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="移出待发队列" aria-label="移出待发队列">×</button>
         </div>
       </div>`;
     }).join('');
+    const hdSub = compact ? '' : (canDrag ? '<span>可拖动排序或编辑 · 当前轮次完成后自动依次发送</span>' : '<span>当前轮次完成后自动发送</span>');
     return `<div class="task-queue-tray${compact ? ' is-compact' : ''}" data-queue-tray="${esc(t.id)}">
       <div class="task-qm-hd">
-        <span class="task-qm-hd-l"><strong>待发队列 (${list.length})</strong>${compact ? '' : '<span>当前轮次完成后自动依次发送</span>'}</span>
+        <span class="task-qm-hd-l"><strong>待发队列 (${list.length})</strong>${hdSub}</span>
         <button type="button" class="task-qm-clear" data-qm-clear="${esc(t.id)}" title="清空全部待发消息">清空</button>
       </div>
       <div class="task-qm-list">${rows}</div>
     </div>`;
+  }
+
+  function refreshQueueTraysForTask(tid, focusEdit) {
+    const t = (ui.snap?.tasks || []).find(x => x.id === tid);
+    if (!t) return;
+    document.querySelectorAll(`.task-queue-tray[data-queue-tray="${CSS.escape(tid)}"]`).forEach(oldTray => {
+      const compact = oldTray.classList.contains('is-compact');
+      const html = renderTaskQueueTrayHTML(t, compact);
+      if (!html) {
+        oldTray.remove();
+        return;
+      }
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html.trim();
+      const nextTray = tpl.content.firstElementChild;
+      if (nextTray) oldTray.replaceWith(nextTray);
+    });
+    if (focusEdit && ui.editingQM?.taskId === tid) {
+      const inp = document.querySelector(`.task-qm-edit-inp[data-qm-edit-inp="${CSS.escape(tid)}"][data-qm-id="${CSS.escape(ui.editingQM.msgId)}"]`);
+      if (inp) {
+        autoGrowTextarea(inp);
+        inp.focus();
+        try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch {}
+      }
+    }
+  }
+
+  function startEditingQueuedMessage(tid, mid) {
+    const t = (ui.snap?.tasks || []).find(x => x.id === tid);
+    const m = (t?.queuedMessages || []).find(x => x.id === mid);
+    if (!t || !m) return;
+    ui.editingQM = { taskId: tid, msgId: mid, text: m.text || '' };
+    refreshQueueTraysForTask(tid, true);
+  }
+
+  async function saveEditingQueuedMessage(tid, mid) {
+    const inp = document.querySelector(`.task-qm-edit-inp[data-qm-edit-inp="${CSS.escape(tid)}"][data-qm-id="${CSS.escape(mid)}"]`);
+    const nextText = (inp ? inp.value : (ui.editingQM?.text || '')).trim();
+    if (!nextText) {
+      toast('排队内容不能为空');
+      inp?.focus();
+      return;
+    }
+    const saveBtn = document.querySelector(`[data-qm-save="${CSS.escape(tid)}"][data-qm-id="${CSS.escape(mid)}"]`);
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const snap = await callBackend('updateQueuedMessage', { taskId: tid, msgId: mid, text: nextText });
+      ui.editingQM = null;
+      if (snap) setSnapshot(snap);
+      else refreshQueueTraysForTask(tid, false);
+      toast('已更新排队内容');
+    } catch (err) {
+      toast('更新排队内容失败：' + (err?.message || err));
+      if (saveBtn && saveBtn.isConnected) saveBtn.disabled = false;
+    }
   }
 
   function renderTermPillsHTML(pillRows) {
@@ -7222,6 +7306,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="输入消息或 / 查看命令（Enter 立即发送，Ctrl+Enter 排队，Shift+Enter 换行）" autocomplete="off">${esc(termDraft)}</textarea>
             <span class="term-sending-tag">发送中…</span>
             <button type="button" class="term-att-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
+            ${isRunning ? `<button type="button" class="term-stop-btn" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">停止</button>` : ''}
             <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" id="btnTermCmdSend" title="立即发送给智能体（Enter）">立即发送</button>
           </div>
@@ -9582,6 +9667,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <button class="icon-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
                   <button class="icon-btn" data-att-txt="${esc(t.id)}" title="粘贴文本片段或链接作为只读附件">${ICONS.edit}</button>
                   <textarea id="steerInput" rows="1" placeholder="${composerPh}" autocomplete="off">${esc(steerDraft)}</textarea>
+                  ${t.st === 'running' ? `<button type="button" class="term-stop-btn" id="btnSteerCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（保留会话上下文）">停止</button>` : ''}
                   <button type="button" class="btn" id="btnSteerQueue" style="height:26px;padding:0 9px;flex-shrink:0" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
                   <button class="btn primary" id="btnSteer" style="height:26px;padding:0 10px;flex-shrink:0" title="立即发送（Enter）">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
                 </div>`;
@@ -9883,6 +9969,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <span class="term-prompt-glyph">&gt;</span>
             <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）" autocomplete="off">${esc(draft)}</textarea>
             <span class="term-sending-tag">发送中…</span>
+            ${isRunning ? `<button type="button" class="term-stop-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）">停止</button>` : ''}
             <button type="button" class="term-queue-btn" data-m-term-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}" title="立即发送（Enter）">发送</button>
           </div>
@@ -9925,6 +10012,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${renderStagedChips(mStaged, `mchat:${t.id}`)}
             <div class="m-chat-box">
               <textarea class="m-chat-input" data-m-chat-input="${esc(t.id)}" rows="1" placeholder="补充指令或 / 技能（Enter 立即发 · Ctrl+Enter 排队）..." autocomplete="off">${esc(draft)}</textarea>
+              ${t.st === 'running' ? `<button type="button" class="term-stop-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（保留会话上下文）">停止</button>` : ''}
               <button type="button" class="term-queue-btn" data-m-chat-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
               <button type="button" class="m-chat-send" data-m-chat-send="${esc(t.id)}" title="立即发送（Enter）">发送${mStaged.length ? `(${mStaged.length})` : ''}</button>
             </div>
@@ -16106,6 +16194,43 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.focus();
       return;
     }
+    const qmEditBtn = e.target.closest('[data-qm-edit]');
+    if (qmEditBtn) {
+      e.stopPropagation();
+      startEditingQueuedMessage(qmEditBtn.dataset.qmEdit, qmEditBtn.dataset.qmId || '');
+      return;
+    }
+    const qmSaveBtn = e.target.closest('[data-qm-save]');
+    if (qmSaveBtn) {
+      e.stopPropagation();
+      await saveEditingQueuedMessage(qmSaveBtn.dataset.qmSave, qmSaveBtn.dataset.qmId || '');
+      return;
+    }
+    const qmCancelBtn = e.target.closest('[data-qm-cancel]');
+    if (qmCancelBtn) {
+      e.stopPropagation();
+      const tid = qmCancelBtn.dataset.qmCancel || ui.editingQM?.taskId || '';
+      ui.editingQM = null;
+      if (tid) refreshQueueTraysForTask(tid, false);
+      return;
+    }
+    const cancelTurnBtn = e.target.closest('[data-cancel-turn]');
+    if (cancelTurnBtn) {
+      e.stopPropagation();
+      const tid = cancelTurnBtn.dataset.cancelTurn;
+      if (!tid || cancelTurnBtn.disabled) return;
+      cancelTurnBtn.disabled = true;
+      try {
+        const res = await callBackend('cancelCurrentTurn', { taskId: tid });
+        if (res?.snapshot) setSnapshot(res.snapshot);
+        toast(res?.mode === 'esc' ? '已发送 Esc 停止本轮（保留会话上下文）' : '已停止本轮生成（保留会话上下文，可继续发送指令）');
+      } catch (err) {
+        toast('取消本轮失败：' + (err?.message || err));
+      } finally {
+        if (cancelTurnBtn.isConnected) cancelTurnBtn.disabled = false;
+      }
+      return;
+    }
     const qmSendNowBtn = e.target.closest('[data-qm-send-now]');
     if (qmSendNowBtn) {
       e.stopPropagation();
@@ -16130,6 +16255,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = qmRemoveBtn.dataset.qmRemove;
       const mid = qmRemoveBtn.dataset.qmId || '';
       if (!tid) return;
+      if (ui.editingQM?.taskId === tid && ui.editingQM?.msgId === mid) ui.editingQM = null;
       try {
         const snap = await callBackend('removeQueuedMessage', { taskId: tid, msgId: mid });
         if (snap) setSnapshot(snap);
@@ -16143,6 +16269,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const tid = qmClearBtn.dataset.qmClear;
       if (!tid) return;
+      if (ui.editingQM?.taskId === tid) ui.editingQM = null;
       try {
         const snap = await callBackend('removeQueuedMessage', { taskId: tid, msgId: '' });
         if (snap) setSnapshot(snap);
@@ -24874,8 +25001,124 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     stagedDragState = null;
     clearStagedDragVisuals();
   });
+
+  // Queued Messages Inline Edit (dblclick / Enter / Esc) + Drag-and-Drop Reordering
+  let qmDragState = null; // { taskId, msgId, targetId, position: 'before'|'after' }
+  function clearQmDragVisuals() {
+    document.querySelectorAll('.task-qm-item.is-dragging, .task-qm-item.is-drop-before, .task-qm-item.is-drop-after').forEach(el => {
+      el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after');
+    });
+  }
+  document.addEventListener('dblclick', e => {
+    const txtEl = e.target?.closest?.('[data-qm-dbl-edit]');
+    if (!txtEl) return;
+    e.stopPropagation();
+    startEditingQueuedMessage(txtEl.dataset.qmDblEdit, txtEl.dataset.qmId || '');
+  });
+  document.addEventListener('keydown', e => {
+    const inp = e.target?.classList?.contains?.('task-qm-edit-inp') ? e.target : null;
+    if (!inp) return;
+    if (e.isComposing || ui.imeComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      const tid = inp.dataset.qmEditInp || ui.editingQM?.taskId || '';
+      ui.editingQM = null;
+      if (tid) refreshQueueTraysForTask(tid, false);
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      saveEditingQueuedMessage(inp.dataset.qmEditInp || '', inp.dataset.qmId || '');
+    }
+  }, true);
+  document.addEventListener('dragstart', e => {
+    const item = e.target?.closest?.('.task-qm-item.is-draggable[data-qm-task]');
+    if (!item || item.classList.contains('is-editing')) return;
+    if (e.target?.closest?.('button, textarea, input')) {
+      e.preventDefault();
+      return;
+    }
+    const taskId = item.dataset.qmTask || '';
+    const msgId = item.dataset.qmRow || '';
+    if (!taskId || !msgId) return;
+    qmDragState = { taskId, msgId, targetId: '', position: 'before' };
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/x-starhelm-qm', taskId + ':' + msgId); } catch {}
+    }
+    item.classList.add('is-dragging');
+  });
+  document.addEventListener('dragover', e => {
+    if (!qmDragState) return;
+    const tray = e.target?.closest?.(`.task-queue-tray[data-queue-tray="${CSS.escape(qmDragState.taskId)}"]`);
+    if (!tray) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    const item = e.target?.closest?.('.task-qm-item[data-qm-task]');
+    if (!item || item.dataset.qmTask !== qmDragState.taskId || item.dataset.qmRow === qmDragState.msgId) return;
+    const rect = item.getBoundingClientRect();
+    const pos = (e.clientY - rect.top) < rect.height / 2 ? 'before' : 'after';
+    qmDragState.targetId = item.dataset.qmRow || '';
+    qmDragState.position = pos;
+    tray.querySelectorAll('.task-qm-item.is-drop-before, .task-qm-item.is-drop-after').forEach(el => {
+      if (el !== item) el.classList.remove('is-drop-before', 'is-drop-after');
+    });
+    item.classList.toggle('is-drop-before', pos === 'before');
+    item.classList.toggle('is-drop-after', pos === 'after');
+  }, true);
+  document.addEventListener('drop', async e => {
+    if (!qmDragState) return;
+    const st = qmDragState;
+    qmDragState = null;
+    clearQmDragVisuals();
+    const tray = e.target?.closest?.(`.task-queue-tray[data-queue-tray="${CSS.escape(st.taskId)}"]`);
+    if (!tray) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const item = e.target?.closest?.('.task-qm-item[data-qm-task]');
+    const targetId = (item && item.dataset.qmTask === st.taskId && item.dataset.qmRow !== st.msgId)
+      ? item.dataset.qmRow
+      : st.targetId;
+    if (!targetId || targetId === st.msgId) return;
+    const t = (ui.snap?.tasks || []).find(x => x.id === st.taskId);
+    const list = Array.isArray(t?.queuedMessages) ? t.queuedMessages : [];
+    if (list.length < 2) return;
+    const origIds = list.map(m => m.id);
+    const ids = [...origIds];
+    const fromIdx = ids.indexOf(st.msgId);
+    if (fromIdx < 0) return;
+    ids.splice(fromIdx, 1);
+    let insIdx = ids.indexOf(targetId);
+    if (insIdx < 0) return;
+    if (st.position === 'after') insIdx += 1;
+    ids.splice(insIdx, 0, st.msgId);
+    if (ids.join(',') === origIds.join(',')) return;
+    // Optimistic reorder in-place for zero-lag visual feedback
+    const byId = new Map(list.map(m => [m.id, m]));
+    t.queuedMessages = ids.map(id => byId.get(id)).filter(Boolean);
+    refreshQueueTraysForTask(st.taskId, false);
+    try {
+      const snap = await callBackend('reorderQueuedMessages', { taskId: st.taskId, orderedIds: ids });
+      if (snap) setSnapshot(snap);
+    } catch (err) {
+      toast('调整队列顺序失败：' + (err?.message || err));
+      refresh();
+    }
+  }, true);
+  document.addEventListener('dragend', () => {
+    if (!qmDragState) return;
+    qmDragState = null;
+    clearQmDragVisuals();
+  });
   document.addEventListener('input', e => {
     if (e.target?.classList?.contains('dtp-input')) syncDateTimeInputWrap(e.target);
+    if (e.target?.classList?.contains('task-qm-edit-inp')) {
+      if (ui.editingQM) ui.editingQM.text = e.target.value;
+      autoGrowTextarea(e.target);
+    }
   });
   let _scrollMenuRaf = 0;
   document.addEventListener('scroll', e => {

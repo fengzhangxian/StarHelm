@@ -340,7 +340,19 @@ func TestQueuedMessages_FIFOAutoDrainAndPreempt(t *testing.T) {
 		t.Fatalf("EnqueueMessage must NOT send immediately to PTY, got %q", string(livePTY.written))
 	}
 
-	// 2. Preempt #2 via SendQueuedMessageNow -> immediately delivers #2, leaves [#1, #3]
+	// 2b. Edit #1 in-place via UpdateQueuedMessage
+	edited, err := sched.UpdateQueuedMessage(ctx, "task_qm_1", q1[0].ID, "第一条排队指令（已修改）")
+	if err != nil || len(edited) != 3 || edited[0].Text != "第一条排队指令（已修改）" {
+		t.Fatalf("UpdateQueuedMessage failed: edited=%+v err=%v", edited, err)
+	}
+
+	// 2c. Reorder [#3, #1] omitting #2 -> puts #3, #1 first and preserves #2 at the tail (no message lost!)
+	reordered, err := sched.ReorderQueuedMessages(ctx, "task_qm_1", []string{q3[2].ID, q1[0].ID})
+	if err != nil || len(reordered) != 3 || reordered[0].ID != q3[2].ID || reordered[1].ID != q1[0].ID || reordered[2].ID != q2[1].ID {
+		t.Fatalf("ReorderQueuedMessages failed: reordered=%+v err=%v", reordered, err)
+	}
+
+	// 2d. Preempt #2 (now at index 2) via SendQueuedMessageNow -> immediately delivers #2, leaves [#3, #1]
 	if err := sched.SendQueuedMessageNow(ctx, "task_qm_1", q2[1].ID); err != nil {
 		t.Fatalf("SendQueuedMessageNow failed: %v", err)
 	}
@@ -348,13 +360,13 @@ func TestQueuedMessages_FIFOAutoDrainAndPreempt(t *testing.T) {
 		t.Fatalf("expected #2 immediately sent to PTY, got %q", string(livePTY.written))
 	}
 	gotAfterPreempt, _ := st.GetTask(ctx, "task_qm_1")
-	if len(gotAfterPreempt.QueuedMessages) != 2 || gotAfterPreempt.QueuedMessages[0].Text != "第一条排队指令" || gotAfterPreempt.QueuedMessages[1].Text != "第三条排队指令" {
+	if len(gotAfterPreempt.QueuedMessages) != 2 || gotAfterPreempt.QueuedMessages[0].Text != "第三条排队指令" || gotAfterPreempt.QueuedMessages[1].Text != "第一条排队指令（已修改）" {
 		t.Fatalf("unexpected remaining queue after preempt: %+v", gotAfterPreempt.QueuedMessages)
 	}
 
-	// 3. Remove #3 -> leaves [#1]
+	// 3. Remove #3 -> leaves [#1（已修改）]
 	rem, err := sched.RemoveQueuedMessage(ctx, "task_qm_1", q3[2].ID)
-	if err != nil || len(rem) != 1 || rem[0].Text != "第一条排队指令" {
+	if err != nil || len(rem) != 1 || rem[0].Text != "第一条排队指令（已修改）" {
 		t.Fatalf("RemoveQueuedMessage failed: rem=%+v err=%v", rem, err)
 	}
 
@@ -372,16 +384,117 @@ func TestQueuedMessages_FIFOAutoDrainAndPreempt(t *testing.T) {
 		livePTY.mu.Lock()
 		drainedOut = string(livePTY.written)
 		livePTY.mu.Unlock()
-		if strings.Contains(drainedOut, "第一条排队指令") {
+		if strings.Contains(drainedOut, "第一条排队指令（已修改）") {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	if !strings.Contains(drainedOut, "第一条排队指令") {
-		t.Fatalf("expected EventCompleted to auto-drain queued message #1 into PTY, got %q", drainedOut)
+	if !strings.Contains(drainedOut, "第一条排队指令（已修改）") {
+		t.Fatalf("expected EventCompleted to auto-drain edited queued message #1 into PTY, got %q", drainedOut)
 	}
 	gotFinal, _ := st.GetTask(ctx, "task_qm_1")
 	if len(gotFinal.QueuedMessages) != 0 {
 		t.Fatalf("expected queue empty after auto-drain, got %+v", gotFinal.QueuedMessages)
+	}
+}
+
+type mockHeadlessHandle struct {
+	mu      sync.Mutex
+	aborted bool
+}
+
+func (m *mockHeadlessHandle) SessionID() string                             { return "headless-sid-1" }
+func (m *mockHeadlessHandle) Detachable() bool                              { return true }
+func (m *mockHeadlessHandle) SendInput(context.Context, string) error       { return nil }
+func (m *mockHeadlessHandle) ResolveCheckpoint(context.Context, string) error { return nil }
+func (m *mockHeadlessHandle) Detach() error                                 { return nil }
+func (m *mockHeadlessHandle) Abort() error {
+	m.mu.Lock()
+	m.aborted = true
+	m.mu.Unlock()
+	return nil
+}
+
+func TestCancelCurrentTurn_InteractiveEscAndHeadlessSoftStop(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
+
+	// Case A: Interactive PTY task -> CancelCurrentTurn sends Esc (\x1b) and suppresses immediate auto-drain
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_cancel_pty",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-cancel-pty",
+		Title:       "测试实时终端取消本轮",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_c_pty",
+		StationID:   domain.StationClaude,
+		StationName: "Claude Code",
+		SessionID:   "claude-c-1",
+		Detachable:  true,
+	})
+	livePTY := &mockNativePTYHandle{sid: "claude-c-1", alive: true, cols: 120, rows: 36}
+	sched.mu.Lock()
+	sched.sessions["task_cancel_pty"] = livePTY
+	sched.activeRunID["task_cancel_pty"] = "run_c_pty"
+	sched.registerManagedPTYLocked("task_cancel_pty", domain.StationClaude, "fp_c", livePTY)
+	sched.mu.Unlock()
+	if _, err := sched.EnqueueMessage(ctx, "task_cancel_pty", "待发队列不应在手动取消时误发", nil); err != nil {
+		t.Fatalf("EnqueueMessage: %v", err)
+	}
+	mode, err := sched.CancelCurrentTurn(ctx, "task_cancel_pty")
+	if err != nil || mode != "esc" {
+		t.Fatalf("CancelCurrentTurn PTY failed: mode=%q err=%v", mode, err)
+	}
+	livePTY.mu.Lock()
+	sentEsc := string(livePTY.written)
+	livePTY.mu.Unlock()
+	if !strings.Contains(sentEsc, "\x1b") {
+		t.Fatalf("expected Esc (0x1b) written to PTY, got %q", sentEsc)
+	}
+	// If agent emits EventCompleted right after manual cancel, queue must NOT auto-drain!
+	sched.handleAgentEvent("task_cancel_pty", "run_c_pty", agents.AgentEvent{Kind: agents.EventCompleted, Summary: "已中断"})
+	time.Sleep(120 * time.Millisecond)
+	afterPTY, _ := st.GetTask(ctx, "task_cancel_pty")
+	if len(afterPTY.QueuedMessages) != 1 {
+		t.Fatalf("expected queued message preserved after manual cancel, got %+v", afterPTY.QueuedMessages)
+	}
+
+	// Case B: Non-terminal / headless runner -> CancelCurrentTurn aborts active run only, preserves SessionID in StatusReview
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_cancel_hl",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-cancel-hl",
+		Title:       "测试非终端任务取消本轮",
+		Status:      domain.StatusRunning,
+		ActiveRunID: "run_c_hl",
+		StationID:   domain.StationID("ai_cloud"),
+		StationName: "AI 助手（云端）",
+		SessionID:   "cloud-session-keep-me",
+		Detachable:  true,
+	})
+	hl := &mockHeadlessHandle{}
+	sched.mu.Lock()
+	sched.sessions["task_cancel_hl"] = hl
+	sched.activeRunID["task_cancel_hl"] = "run_c_hl"
+	sched.mu.Unlock()
+	mode2, err := sched.CancelCurrentTurn(ctx, "task_cancel_hl")
+	if err != nil || mode2 != "soft_stop" {
+		t.Fatalf("CancelCurrentTurn headless failed: mode=%q err=%v", mode2, err)
+	}
+	hl.mu.Lock()
+	wasAborted := hl.aborted
+	hl.mu.Unlock()
+	if !wasAborted {
+		t.Fatalf("expected headless handle Abort() called")
+	}
+	afterHL, _ := st.GetTask(ctx, "task_cancel_hl")
+	if afterHL.Status != domain.StatusReview || afterHL.Phase != "已取消本轮" || afterHL.SessionID != "cloud-session-keep-me" {
+		t.Fatalf("expected StatusReview + preserved SessionID after soft_stop, got status=%s phase=%q sid=%q", afterHL.Status, afterHL.Phase, afterHL.SessionID)
 	}
 }
