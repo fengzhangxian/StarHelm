@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -258,5 +259,184 @@ func TestSplitParentAutoPromoteAndReturnToTrack(t *testing.T) {
 	promRe, doneRe, totalRe := sched.EvaluateSplitParentCompletion(ctx, parent.ID)
 	if !promRe || doneRe != 2 || totalRe != 2 {
 		t.Fatalf("expected re-promotion when all children finish again, got prom=%v %d/%d", promRe, doneRe, totalRe)
+	}
+}
+
+func TestSplitParentAutoDemoteOnChildRevertAndSelfHeal(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "split_demote.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+
+	// 1. Pure split parent promoted to StatusReview, then Yunxiao child reverts from "已完成" -> "处理中"
+	parent := domain.Task{
+		ID:         "tsk_sp_revert_parent",
+		ExternalID: "yx_revert_parent",
+		Source:     domain.SourceYunxiao,
+		Title:      "新建Banner选择跳转活动时可以选择定时发布未上线内容",
+		Status:     domain.StatusInbox,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "ch_r1", Title: "管理端 Banner 跳转选择放开定时未上线活动", YunxiaoID: "yx_r_child", YunxiaoSerial: "WTFP-1572", YunxiaoStatus: "已完成", AssigneeName: "曹胜东", OwnerScope: "other"},
+		},
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatalf("save parent: %v", err)
+	}
+	prom, doneCnt, totalCnt := sched.EvaluateSplitParentCompletion(ctx, parent.ID)
+	if !prom || doneCnt != 1 || totalCnt != 1 {
+		t.Fatalf("expected auto-promote on 1/1 done, got prom=%v %d/%d", prom, doneCnt, totalCnt)
+	}
+
+	// Child reverts to "处理中" in Yunxiao -> pure split parent MUST automatically return to StatusInbox ("拆分追踪中")
+	_, _ = st.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+		cur.SplitChildren[0].YunxiaoStatus = "处理中"
+		return true, nil
+	})
+	prom2, done2, total2 := sched.EvaluateSplitParentCompletion(ctx, parent.ID)
+	if prom2 || done2 != 0 || total2 != 1 {
+		t.Fatalf("expected 0/1 not promoted, got prom=%v %d/%d", prom2, done2, total2)
+	}
+	afterRevert, _ := st.GetTask(ctx, parent.ID)
+	if afterRevert.Status != domain.StatusInbox || afterRevert.Phase != "拆分追踪中" || afterRevert.SplitReadyPrompted {
+		t.Fatalf("expected pure split parent demoted to inbox/拆分追踪中 with SplitReadyPrompted=false, got st=%s phase=%q prompted=%v", afterRevert.Status, afterRevert.Phase, afterRevert.SplitReadyPrompted)
+	}
+	steps, _ := st.ListSteps(ctx, parent.ID, 20)
+	foundRevertStep := false
+	for _, s := range steps {
+		if s.RunID == "split_reverted" && strings.Contains(s.Title, "WTFP-1572 处理中") {
+			foundRevertStep = true
+			break
+		}
+	}
+	if !foundRevertStep {
+		t.Fatalf("expected split_reverted step mentioning WTFP-1572 处理中, got %+v", steps)
+	}
+
+	// 2. Self-heal: existing stuck parent already in StatusReview with SplitReadyPrompted=false and 0/1 child
+	stuck := domain.Task{
+		ID:                 "tsk_sp_stuck",
+		ExternalID:         "yx_stuck_parent",
+		Source:             domain.SourceYunxiao,
+		Title:              "历史卡住的待验收父单",
+		Status:             domain.StatusReview,
+		Phase:              "待验收",
+		SplitReadyPrompted: false,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "ch_s1", Title: "未完成子单", YunxiaoID: "yx_s_child", YunxiaoSerial: "WTFP-1572", YunxiaoStatus: "处理中", OwnerScope: "other"},
+		},
+	}
+	if err := st.SaveTask(ctx, stuck); err != nil {
+		t.Fatalf("save stuck: %v", err)
+	}
+	sched.EvaluateSplitParentCompletion(ctx, stuck.ID)
+	healed, _ := st.GetTask(ctx, stuck.ID)
+	if healed.Status != domain.StatusInbox || healed.Phase != "拆分追踪中" {
+		t.Fatalf("expected stuck pure split parent self-healed to inbox/拆分追踪中, got st=%s phase=%q", healed.Status, healed.Phase)
+	}
+
+	// 3. Guard: split parent with real agent output in StatusReview MUST NOT be auto-demoted when a child reverts
+	withAgent := domain.Task{
+		ID:                 "tsk_sp_with_agent",
+		ExternalID:         "yx_agent_parent",
+		Source:             domain.SourceYunxiao,
+		Title:              "已有智能体产出的父单",
+		Status:             domain.StatusReview,
+		Phase:              "待验收",
+		StationID:          domain.StationOrca,
+		Summary:            "已完成联调验证",
+		SplitReadyPrompted: true,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "ch_a1", Title: "回退子单", YunxiaoID: "yx_a_child", YunxiaoStatus: "处理中", OwnerScope: "other"},
+		},
+	}
+	if err := st.SaveTask(ctx, withAgent); err != nil {
+		t.Fatalf("save withAgent: %v", err)
+	}
+	sched.EvaluateSplitParentCompletion(ctx, withAgent.ID)
+	kept, _ := st.GetTask(ctx, withAgent.ID)
+	if kept.Status != domain.StatusReview || kept.SplitReadyPrompted {
+		t.Fatalf("expected agent-worked parent to stay in StatusReview with SplitReadyPrompted=false, got st=%s prompted=%v", kept.Status, kept.SplitReadyPrompted)
+	}
+
+	// 4. Local child reopened after completion -> notifies parent and demotes pure split parent back to inbox
+	localChild := domain.Task{
+		ID:         "tsk_reopen_child",
+		ExternalID: "local_reopen_child",
+		Source:     domain.SourceLocal,
+		Title:      "本地子单",
+		Status:     domain.StatusInbox,
+	}
+	localParent := domain.Task{
+		ID:         "tsk_reopen_parent",
+		ExternalID: "local_reopen_parent",
+		Source:     domain.SourceLocal,
+		Title:      "本地父单",
+		Status:     domain.StatusInbox,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "ch_l1", Title: "本地子单", LocalTaskID: "tsk_reopen_child", OwnerScope: "self"},
+		},
+	}
+	if err := st.SaveTask(ctx, localChild); err != nil {
+		t.Fatalf("save localChild: %v", err)
+	}
+	if err := st.SaveTask(ctx, localParent); err != nil {
+		t.Fatalf("save localParent: %v", err)
+	}
+	if err := sched.CloseTask(ctx, localChild.ID, "完成", false); err != nil {
+		t.Fatalf("CloseTask: %v", err)
+	}
+	sched.notifySplitParentsOnChildDone(ctx, localChild.ID, "", "已完成")
+	lpProm, _ := st.GetTask(ctx, localParent.ID)
+	if lpProm.Status != domain.StatusReview {
+		t.Fatalf("expected localParent promoted to review, got %s", lpProm.Status)
+	}
+	if _, err := sched.ReopenTask(ctx, localChild.ID, "inbox"); err != nil {
+		t.Fatalf("ReopenTask(localChild): %v", err)
+	}
+	sched.notifySplitParentsOnChildReopened(ctx, localChild.ID, "", "待处理")
+	lpDem, _ := st.GetTask(ctx, localParent.ID)
+	if lpDem.Status != domain.StatusInbox || lpDem.Phase != "拆分追踪中" {
+		t.Fatalf("expected localParent demoted to inbox after child reopen, got st=%s phase=%q", lpDem.Status, lpDem.Phase)
+	}
+
+	// 5. Yunxiao live non-done status refreshed strictly after local completion overrides stale local done
+	tDone := time.Now().UTC().Add(-5 * time.Minute)
+	tFreshYX := time.Now().UTC()
+	staleLocal := domain.Task{
+		ID:          "tsk_stale_local",
+		ExternalID:  "yx_reopened_child",
+		Source:      domain.SourceYunxiao,
+		Title:       "本地曾完结但云效重新打开的子单",
+		Status:      domain.StatusDone,
+		CompletedAt: &tDone,
+	}
+	staleParent := domain.Task{
+		ID:                 "tsk_stale_parent",
+		ExternalID:         "yx_stale_parent",
+		Source:             domain.SourceYunxiao,
+		Title:              "父需求",
+		Status:             domain.StatusReview,
+		Phase:              "待验收",
+		SplitReadyPrompted: true,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "ch_st1", Title: "子单", LocalTaskID: "tsk_stale_local", YunxiaoID: "yx_reopened_child", YunxiaoSerial: "WTFP-1599", YunxiaoStatus: "处理中", StatusUpdatedAt: &tFreshYX},
+		},
+	}
+	if err := st.SaveTask(ctx, staleLocal); err != nil {
+		t.Fatalf("save staleLocal: %v", err)
+	}
+	if err := st.SaveTask(ctx, staleParent); err != nil {
+		t.Fatalf("save staleParent: %v", err)
+	}
+	_, doneStale, totalStale := sched.EvaluateSplitParentCompletion(ctx, staleParent.ID)
+	if doneStale != 0 || totalStale != 1 {
+		t.Fatalf("expected newer Yunxiao 处理中 to override stale local done (0/1), got %d/%d", doneStale, totalStale)
+	}
+	spAfter, _ := st.GetTask(ctx, staleParent.ID)
+	if spAfter.Status != domain.StatusInbox || spAfter.Phase != "拆分追踪中" {
+		t.Fatalf("expected staleParent demoted to inbox, got st=%s phase=%q", spAfter.Status, spAfter.Phase)
 	}
 }

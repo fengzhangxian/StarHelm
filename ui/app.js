@@ -4256,6 +4256,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const snap = ui.snap;
     if (ui._splitOriginSnap === snap && ui._splitOriginSeq === ui.snapSeq && ui._splitOriginCache) return ui._splitOriginCache;
     const byTaskId = new Map();
+    const taskByExtId = new Map();
     const byLocalId = new Map();
     const byYxId = new Map();
     const byChildSerial = new Map();
@@ -4264,6 +4265,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     for (let i = 0; i < tasks.length; i++) {
       const tk = tasks[i];
       if (tk?.id) byTaskId.set(tk.id, tk);
+      if (tk?.externalId && !taskByExtId.has(tk.externalId)) taskByExtId.set(tk.externalId, tk);
       const ser = extractTaskSerial(tk?.srcLbl);
       if (ser && !taskBySerial.has(ser)) taskBySerial.set(ser, tk);
     }
@@ -4288,7 +4290,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (cSer && !byChildSerial.has(cSer)) byChildSerial.set(cSer, rec);
       }
     }
-    const cache = { byTaskId, byLocalId, byYxId, byChildSerial, taskBySerial, inferredChildrenByParent: new Map(), memo: new Map(), inferredMemo: new Map() };
+    const cache = { byTaskId, taskByExtId, byLocalId, byYxId, byChildSerial, taskBySerial, inferredChildrenByParent: new Map(), memo: new Map(), inferredMemo: new Map() };
     ui._splitOriginSnap = snap;
     ui._splitOriginSeq = ui.snapSeq;
     ui._splitOriginCache = cache;
@@ -4377,10 +4379,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     for (let i = 0; i < directList.length; i++) {
       const ch = directList[i];
       if (!ch) continue;
-      const linkedLocal = ch.localTaskId ? cache.byTaskId.get(ch.localTaskId) : null;
+      const linkedLocal = ch.localTaskId
+        ? cache.byTaskId.get(ch.localTaskId)
+        : (ch.yunxiaoId ? cache.taskByExtId.get(ch.yunxiaoId) : null);
       const stTxt = ch.yunxiaoStatus || (linkedLocal ? (linkedLocal.sourceStatus || ST_LBL[linkedLocal.st] || linkedLocal.st) : '') || (ch.syncError ? '建单失败' : '待处理');
-      const localDone = Boolean(linkedLocal && (linkedLocal.st === 'done' || linkedLocal.st === 'cancelled' || (linkedLocal.st === 'archived' && linkedLocal.completedAt) || isSplitChildCompletedStatus(linkedLocal.sourceStatus)));
-      const isDone = !(ch.syncError && !ch.yunxiaoId && !ch.localTaskId) && (isSplitChildCompletedStatus(ch.yunxiaoStatus) || localDone);
+      const yxDone = isSplitChildCompletedStatus(ch.yunxiaoStatus);
+      const yxNewerNotDone = Boolean(
+        ch.yunxiaoId && ch.yunxiaoStatus && !yxDone && ch.statusUpdatedAt && linkedLocal?.completedAt &&
+        Date.parse(ch.statusUpdatedAt) > Date.parse(linkedLocal.completedAt)
+      );
+      const localDone = !yxNewerNotDone && Boolean(linkedLocal && (linkedLocal.st === 'done' || linkedLocal.st === 'cancelled' || (linkedLocal.st === 'archived' && linkedLocal.completedAt) || isSplitChildCompletedStatus(linkedLocal.sourceStatus)));
+      const isDone = !(ch.syncError && !ch.yunxiaoId && !ch.localTaskId) && (yxDone || localDone);
       if (isDone) done++;
       items.push({
         title: ch.title || ch.yunxiaoSerial || '子单',
@@ -10983,9 +10992,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="review-dock" data-review-dock="${esc(t.id)}" data-split-parent-review="1">
           <div class="review-dock-bar">
             <div class="review-dock-l">
-              <i class="s-dot ok" style="flex-shrink:0"></i>
+              <i class="s-dot ${reviewSplitProg.allDone ? 'ok' : 'warn'}" style="flex-shrink:0"></i>
               <strong>${reviewSplitProg.allDone ? `全部 ${reviewSplitProg.total} 条子单已完成` : `子单进度 ${reviewSplitProg.done}/${reviewSplitProg.total}`}</strong>
-              <span class="review-dock-snip">核对联调后可直接完结</span>
+              <span class="review-dock-snip">${reviewSplitProg.allDone ? '核对联调后可直接完结' : '仍有未完成子单，可刷新进度或退回「拆分追踪」'}</span>
             </div>
             <div class="review-dock-acts">
               <button type="button" class="btn primary is-cta-ok" data-open-close-task="${esc(t.id)}">${ICONS.check}${t.source === 'yunxiao' ? '验收并流转完结' : '验收完成'}</button>

@@ -9435,6 +9435,9 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 		Kind:   "SYSTEM",
 		Title:  fmt.Sprintf("已从「%s」恢复至「%s」，保留上下文可继续处理。", prevLbl, nextLbl),
 	})
+	if prevStatus == domain.StatusDone || prevStatus == domain.StatusCancelled {
+		go s.notifySplitParentsOnChildReopened(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
+	}
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return updated, nil
