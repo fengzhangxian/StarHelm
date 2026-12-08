@@ -690,6 +690,11 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 	}
 	now := time.Now().UTC()
 	if existing == nil {
+		if inc.Source != domain.SourceLocal && strings.TrimSpace(inc.ExternalID) != "" {
+			if deleted, dErr := s.store.IsExternalTaskDeleted(ctx, inc.Source, inc.ExternalID); dErr == nil && deleted {
+				return false, domain.Task{}, nil
+			}
+		}
 		if inc.ID == "" {
 			inc.ID = "tsk_" + uuid.NewString()[:8]
 		}

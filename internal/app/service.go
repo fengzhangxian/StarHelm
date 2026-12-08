@@ -2019,6 +2019,32 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"count": count, "snapshot": snap}, nil
 
+	case "deleteTask":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.DeleteTask(ctx, p.TaskID); err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
+	case "deleteTasks":
+		var p struct {
+			TaskIDs []string `json:"taskIds"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		deleted, errs, err := s.sched.DeleteTasks(ctx, p.TaskIDs)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"deleted": deleted, "errors": errs, "snapshot": snap}, nil
+
 	case "shelveTask":
 		var p struct {
 			TaskID string `json:"taskId"`

@@ -853,8 +853,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 
 .sb-group { display: flex; flex-direction: column; gap: 6px; }
 .sb-group-hd {
-  display: flex; align-items: center; justify-content: space-between; gap: 4px;
-  padding: 2px 4px; border-radius: 7px;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  min-height: 28px; padding: 2px 4px; border-radius: 7px;
   transition: background 0.14s ease;
 }
 .sb-group-hd:hover { background: var(--hover-rgba); }
@@ -876,8 +876,12 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .sb-grp-dot { width: 6px; height: 6px; border-radius: 99px; flex-shrink: 0; }
 .sb-grp-dot.is-attn { background: var(--ok); }
 .sb-grp-dot.is-active { background: var(--accent); }
+.sb-grp-dot.is-inbox { background: var(--warn); opacity: 0.88; }
 .sb-grp-dot.is-shelved { background: #8b5cf6; opacity: 0.78; }
 .sb-grp-dot.is-split { background: #10b981; opacity: 0.85; }
+.sb-grp-dot.is-history,
+.sb-grp-dot.is-muted { background: var(--text-3); opacity: 0.55; }
+.sb-grp-dot.is-archived { background: var(--text-3); opacity: 0.35; }
 .sb-group-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-cnt {
   font-size: calc(10.5px * var(--font-scale, 1)); font-weight: 600;
@@ -891,14 +895,15 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   color: var(--text-1);
 }
 .sb-group-acts {
-  display: flex; align-items: center; gap: 3px; flex-shrink: 0;
-  opacity: 0.76; transition: opacity 0.14s ease;
+  display: flex; align-items: center; justify-content: flex-end; gap: 3px; flex-shrink: 0;
+  opacity: 0.78; transition: opacity 0.14s ease;
 }
 .sb-group-hd:hover .sb-group-acts { opacity: 1; }
 .sb-mini-act {
-  border: none; background: transparent; color: var(--text-2);
-  font-size: calc(11px * var(--font-scale, 1)); font-weight: 500;
-  cursor: pointer; padding: 2px 7px; border-radius: 5px; white-space: nowrap; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 22px; border: none; background: transparent; color: var(--text-2);
+  font-size: calc(11px * var(--font-scale, 1)); font-weight: 500; line-height: 1;
+  cursor: pointer; padding: 0 7px; border-radius: 5px; white-space: nowrap; flex-shrink: 0;
   transition: background 0.12s ease, color 0.12s ease;
 }
 .sb-mini-act:hover { background: var(--surf-elev-solid, var(--hover-rgba)); color: var(--text-1); }

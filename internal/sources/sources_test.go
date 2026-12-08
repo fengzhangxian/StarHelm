@@ -2046,3 +2046,67 @@ func TestYunxiaoWrappedPayloadsAndReassignedColleagueSubtaskImport(t *testing.T)
 		t.Fatalf("expected hyphenated project key MY-PROJ-456 extracted, got %q", got)
 	}
 }
+
+func TestUpsertIncomingSkipsDeletedExternalTombstone(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "tombstone_sync.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	syncer := NewSyncer(st)
+	inc := domain.Task{
+		Source:     domain.SourceYunxiao,
+		ExternalID: "yx_del_test_1",
+		Title:      "误拉取的工作项",
+		Status:     domain.StatusInbox,
+	}
+	isNew, created, err := syncer.upsertIncoming(ctx, inc)
+	if err != nil || !isNew || created.ID == "" {
+		t.Fatalf("initial upsertIncoming failed: isNew=%v created=%+v err=%v", isNew, created, err)
+	}
+	if _, _, err := st.DeleteTask(ctx, created.ID, true, nil); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	isNewAgain, _, err := syncer.upsertIncoming(ctx, inc)
+	if err != nil {
+		t.Fatalf("second upsertIncoming err: %v", err)
+	}
+	if isNewAgain {
+		t.Fatalf("expected deleted external task NOT to be resurrected by sync")
+	}
+	if found, _ := st.FindByExternalID(ctx, domain.SourceYunxiao, "yx_del_test_1"); found != nil {
+		t.Fatalf("expected tombstoned task absent from store, got %+v", found)
+	}
+
+	// Cross-source tombstone: deleting a dingtalk_dida task synced to Dida365 must also block dida365 re-import
+	dtInc := domain.Task{
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "dida_shared_ext_1",
+		SourceProjectID: "proj_1",
+		Title:           "钉钉转滴答任务",
+		Status:          domain.StatusInbox,
+	}
+	isNewDt, createdDt, err := syncer.upsertIncoming(ctx, dtInc)
+	if err != nil || !isNewDt {
+		t.Fatalf("upsert dingtalk_dida failed: isNew=%v err=%v", isNewDt, err)
+	}
+	if _, _, err := st.DeleteTask(ctx, createdDt.ID, true, nil); err != nil {
+		t.Fatalf("DeleteTask(dingtalk_dida): %v", err)
+	}
+	didaMirror := domain.Task{
+		Source:          domain.SourceDida,
+		ExternalID:      "dida_shared_ext_1",
+		SourceProjectID: "proj_1",
+		Title:           "钉钉转滴答任务",
+		Status:          domain.StatusInbox,
+	}
+	isNewMirror, _, err := syncer.upsertIncoming(ctx, didaMirror)
+	if err != nil {
+		t.Fatalf("upsert dida365 mirror err: %v", err)
+	}
+	if isNewMirror {
+		t.Fatalf("expected deleted dingtalk_dida task NOT to be resurrected as dida365")
+	}
+}

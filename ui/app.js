@@ -4921,12 +4921,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const prevScrollTop = sbScrollEl ? sbScrollEl.scrollTop : 0;
     let freshStagger = 0;
     const sbChevSvg = '<svg class="sb-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 2.75 7.5 6 4.25 9.25"/></svg>';
-    const sbArchiveIco = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>';
-    const sbGroupHd = ({ id = '', key, title, count, expanded, tone = '', cntId = '', rightHtml = '' }) => `
+    const sbGroupHd = ({ id = '', key, title, count, expanded, tone = 'muted', cntId = '', rightHtml = '' }) => `
       <div class="sb-group-hd${expanded ? ' is-open' : ' is-collapsed'}">
         <button type="button" class="sb-group-toggle"${id ? ` id="${id}"` : ''} data-toggle-sb-group="${key}" aria-expanded="${expanded ? 'true' : 'false'}">
           ${sbChevSvg}
-          ${tone ? `<i class="sb-grp-dot is-${tone}"></i>` : ''}
+          <i class="sb-grp-dot is-${tone || 'muted'}" aria-hidden="true"></i>
           <span class="sb-group-title">${title}</span>
           <span class="sb-cnt"${cntId ? ` id="${cntId}"` : ''}>${count}</span>
         </button>
@@ -4964,7 +4963,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${active.length ? `<div class="sb-group">${sbGroupHd({ key: 'active', title: '执行与排队', count: active.length, expanded: ui.showActive, tone: 'active' })}${ui.showActive ? active.map(t => rowHTML(t, 0)).join('') : ''}</div>` : ''}
       <div class="sb-group" id="sbInboxGroup">
         ${sbGroupHd({
-          key: 'inbox', title: '待派发', count: inbox.length, expanded: ui.showInbox, cntId: 'sbInboxCnt',
+          key: 'inbox', title: '待派发', count: inbox.length, expanded: ui.showInbox, tone: 'inbox', cntId: 'sbInboxCnt',
           rightHtml: inbox.length > 1 ? `<button type="button" class="sb-mini-act" id="btnSelectAllInbox" title="${allChecked ? '取消多选' : '全选待派发任务打包'}">${allChecked ? '取消' : '全选'}</button>` : '',
         })}
         ${ui.showInbox ? (inbox.length ? inbox.map(t => rowHTML(t, ui.freshIds.has(t.id) ? (freshStagger++) * 70 : 0)).join('') : `<div data-inbox-empty="1" style="padding:5px 10px;font-size:11.5px;color:var(--text-3)">${splitTrack.length ? '待派发已清空（已拆父单在下方拆分追踪）' : '收件箱已清空'}</div>`) : ''}
@@ -4973,7 +4972,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const autoExpandSplit = ui.showSplitTrack || ui.splitFilter === 'split_done' || Boolean(ui.searchQuery.trim());
         const hasYxSplit = splitTrack.some(x => (x.splitChildren || []).some(c => c.yunxiaoId));
         const refreshSplitBtn = hasYxSplit
-          ? `<button type="button" class="sb-mini-act" id="btnRefreshAllSplitTrack" title="批量拉取所有已拆父单的云效子单最新进度"${ui.splitRefreshingAll ? ' disabled' : ''}>${ui.splitRefreshingAll ? '刷新中…' : '↻ 刷新'}</button>`
+          ? `<button type="button" class="sb-mini-act" id="btnRefreshAllSplitTrack" title="批量拉取所有已拆父单的云效子单最新进度"${ui.splitRefreshingAll ? ' disabled' : ''}>${ui.splitRefreshingAll ? '刷新中…' : '刷新'}</button>`
           : '';
         return `<div class="sb-group" id="sbSplitTrackGroup">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
@@ -4987,8 +4986,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `
         <div class="sb-group">
           ${sbGroupHd({
-            id: 'btnToggleHistory', key: 'history', title: '已完成与异常', count: history.length, expanded: autoExpandHist,
-            rightHtml: archivableHistCnt > 0 ? `<button type="button" class="sb-icon-act" id="btnArchiveAllHistory" title="归档全部已完成/异常记录">${sbArchiveIco}</button>` : '',
+            id: 'btnToggleHistory', key: 'history', title: '已完成与异常', count: history.length, expanded: autoExpandHist, tone: 'history',
+            rightHtml: archivableHistCnt > 0 ? `<button type="button" class="sb-mini-act" id="btnArchiveAllHistory" title="归档全部已完成/异常记录">归档</button>` : '',
           })}
           ${autoExpandHist ? (
             histRows.map(t => rowHTML(t, 0)).join('') +
@@ -5000,7 +4999,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       })() : (() => { ui._histAutoFilterSig = ''; return ''; })()}
       ${archived.length ? `
         <div class="sb-group">
-          ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp })}
+          ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp, tone: 'archived' })}
           ${ui.showArchivedGrp ? archived.map(t => rowHTML(t, 0)).join('') : ''}
         </div>` : ''}`;
     if (sbScrollEl && prevScrollTop > 0) sbScrollEl.scrollTop = prevScrollTop;
@@ -10819,6 +10818,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <button class="sb-more-item" type="button" data-open-close-task="${esc(t.id)}"><span>${t.source === 'yunxiao' ? '流转 / 完结' : '直接完成 / 关闭'}</span></button>
                 ${(t.sourceEvents || []).length ? `<button class="sb-more-item" type="button" data-toggle-notice-hist="${esc(t.id)}"><span>来源变更历史 (${(t.sourceEvents || []).length})</span></button>` : ''}
                 ${isSampleTask(t) ? `<div class="sb-more-sep"></div><button class="sb-more-item is-danger" type="button" data-remove-sample="${esc(t.id)}"><span>移除此示例任务</span></button>` : ''}
+                ${canDeleteTask(t) ? `${isSampleTask(t) ? '' : '<div class="sb-more-sep"></div>'}<button class="sb-more-item is-danger" type="button" data-delete-task="${esc(t.id)}"><span>删除此任务…</span></button>` : ''}
               </div>
             </div>
           </div>
@@ -11212,6 +11212,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${t.st === 'queued' ? `<button class="sb-more-item" type="button" data-withdraw="${esc(t.id)}"><span>撤回排队</span></button>` : ''}
               ${t.st === 'done' && (t.writebackStatus === 'none' || t.writebackStatus === 'succeeded') ? `<button class="sb-more-item" type="button" data-archive="${esc(t.id)}"><span>归档此任务</span></button>` : ''}
               ${isSampleTask(t) ? `<div class="sb-more-sep"></div><button class="sb-more-item is-danger" type="button" data-remove-sample="${esc(t.id)}"><span>移除此示例任务</span></button>` : ''}
+              ${canDeleteTask(t) ? `${isSampleTask(t) ? '' : '<div class="sb-more-sep"></div>'}<button class="sb-more-item is-danger" type="button" data-delete-task="${esc(t.id)}"><span>删除此任务…</span></button>` : ''}
             </div>
           </div>
         </div>
@@ -16270,7 +16271,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'btnShowOlderHistory') { ui.showOlderHistory = !ui.showOlderHistory; saveUiPref('starhelm_pref_show_older_history', ui.showOlderHistory); renderSidebar(); return; }
     if (id === 'btnArchiveAllHistory') {
-      await runGuardedAction('archiveAllHistory', e.target, async () => {
+      await runGuardedAction('archiveAllHistory', e.target.closest('#btnArchiveAllHistory') || e.target, async () => {
         try {
           const res = await callBackend('archiveAllHistory');
           if (res?.snapshot) setSnapshot(res.snapshot);
@@ -16512,6 +16513,60 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'closeEditTask' || id === 'cancelEditTask') { closeModalLayer($('#editTaskModal')); return; }
+    if (id === 'btnEditDeleteTask' && ui.editTaskId) {
+      const tid = ui.editTaskId;
+      closeModalLayer($('#editTaskModal'));
+      openDeleteTaskModal([tid]);
+      return;
+    }
+    if (id === 'closeDeleteTask' || id === 'cancelDeleteTask') {
+      ui.deleteTaskIds = [];
+      closeModalLayer($('#deleteTaskModal'));
+      return;
+    }
+    if (id === 'confirmDeleteTask') {
+      const ids = Array.isArray(ui.deleteTaskIds) ? ui.deleteTaskIds.filter(Boolean) : [];
+      if (!ids.length) { closeModalLayer($('#deleteTaskModal')); return; }
+      await runGuardedAction('deleteTasks:' + ids.join(','), $('#confirmDeleteTask'), async () => {
+        try {
+          let snap = null;
+          let deletedCount = 0;
+          let errMsgs = [];
+          if (ids.length === 1) {
+            snap = await callBackend('deleteTask', { taskId: ids[0] });
+            deletedCount = 1;
+          } else {
+            const res = await callBackend('deleteTasks', { taskIds: ids });
+            snap = res?.snapshot || null;
+            deletedCount = Number(res?.deleted || 0);
+            errMsgs = Array.isArray(res?.errors) ? res.errors : [];
+          }
+          ui.deleteTaskIds = [];
+          closeModalLayer($('#deleteTaskModal'));
+          if (snap) {
+            setSnapshot(snap);
+          } else {
+            const delSet = new Set(ids);
+            ui.batchChecked = (ui.batchChecked || []).filter(x => !delSet.has(x));
+            if (delSet.has(ui.selectedId)) ui.selectedId = '';
+            renderAll();
+          }
+          if (errMsgs.length > 0 && deletedCount > 0) {
+            toast(`已删除 ${deletedCount} / ${ids.length} 项任务（部分跳过：${errMsgs[0]}）`, 'warn');
+          } else {
+            toast(deletedCount > 1 ? `已永久删除 ${deletedCount} 项任务` : '已永久删除任务');
+          }
+        } catch (err) {
+          toast('删除失败：' + (err?.message || err), 'warn');
+        }
+      });
+      return;
+    }
+    const delTaskBtn = e.target.closest('[data-delete-task]');
+    if (delTaskBtn) {
+      openDeleteTaskModal([delTaskBtn.dataset.deleteTask]);
+      return;
+    }
     if (id === 'confirmEditTask' && ui.editTaskId) {
       await runGuardedAction('editTask:' + ui.editTaskId, $('#confirmEditTask'), async () => {
         try {
@@ -20474,6 +20529,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       supportsProgress: t.source === 'dida365' || t.source === 'dingtalk_dida',
     });
     $('#etStatus').dataset.dirty = '0';
+    const editDelBtn = $('#btnEditDeleteTask');
+    if (editDelBtn) editDelBtn.style.display = canDeleteTask(t) ? '' : 'none';
     openModalLayer($('#editTaskModal'));
     setTimeout(() => $('#etTitle').focus(), 40);
     if (!ui.taskMetaCache[t.id]) {
@@ -22552,6 +22609,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   bindSafeBackdropDismiss($('#outcomeReaderModal'), () => closeModalLayer($('#outcomeReaderModal')));
   bindSafeBackdropDismiss($('#cmdModal'), () => closeModalLayer($('#cmdModal')));
   bindSafeBackdropDismiss($('#imageLightboxModal'), () => closeModalLayer($('#imageLightboxModal')));
+  bindSafeBackdropDismiss($('#deleteTaskModal'), () => { ui.deleteTaskIds = []; closeModalLayer($('#deleteTaskModal')); });
   $('#newLocalModal').onclick = e => { if (e.target === $('#newLocalModal')) closeTermSlashMenu(); };
   $('#dingTalkReplyModal').onclick = e => {
     if (e.target === $('#dingTalkReplyModal')) {
@@ -23089,7 +23147,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if ($('#dtMentionPicker')?.style.display !== 'none') renderDtMentionPicker(false);
           return;
         }
-        if (topModal.id === 'cmdModal' || topModal.id === 'imageLightboxModal' || topModal.id === 'shortcutsModal' || topModal.id === 'outcomeReaderModal' || topModal.id === 'taskReqModal') {
+        if (topModal.id === 'cmdModal' || topModal.id === 'imageLightboxModal' || topModal.id === 'shortcutsModal' || topModal.id === 'outcomeReaderModal' || topModal.id === 'taskReqModal' || topModal.id === 'deleteTaskModal') {
+          if (topModal.id === 'deleteTaskModal') ui.deleteTaskIds = [];
           closeModalLayer(topModal);
         }
         return;
@@ -24925,6 +24984,75 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }).join('')}</div>`;
   }
 
+  function canDeleteTask(t) {
+    if (!t || !t.id) return false;
+    return t.st !== 'running' && t.st !== 'needs_me' && t.st !== 'paused' && t.st !== 'queued';
+  }
+
+  function openDeleteTaskModal(taskIds) {
+    const rawIds = Array.isArray(taskIds) ? taskIds : [taskIds];
+    const tasks = [];
+    const seen = new Set();
+    for (const rawId of rawIds) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const t = (ui.snap?.tasks || []).find(k => k.id === id);
+      if (t) tasks.push(t);
+    }
+    if (!tasks.length) return;
+    const blocked = tasks.find(t => !canDeleteTask(t));
+    if (blocked && tasks.length === 1) {
+      toast(blocked.st === 'queued' ? '任务正在排队中，请先撤回队列后再删除' : '任务正在执行中，请先中止后再删除', 'warn');
+      return;
+    }
+    const deletable = tasks.filter(canDeleteTask);
+    if (!deletable.length) {
+      toast('所选任务均在执行或排队中，请先中止或撤回后再删除', 'warn');
+      return;
+    }
+    ui.deleteTaskIds = deletable.map(t => t.id);
+    const isMulti = deletable.length > 1;
+    $('#delTaskTitle').textContent = isMulti ? `确认删除 ${deletable.length} 项任务` : '确认删除任务';
+    $('#delTaskSub').textContent = isMulti
+      ? '删除后将从星舵本地永久移除，无法撤销'
+      : '删除后将从星舵本地永久移除（含对话记录与本地附件），无法撤销';
+
+    const preview = deletable.slice(0, 6).map(t => `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(t.title)}">• ${esc(t.title || t.id)}</span>
+        <span style="flex-shrink:0;font-size:11px;color:var(--text-3)">${esc(t.srcLbl || (t.source === 'local' ? '本地' : t.source))}</span>
+      </div>`).join('');
+    const moreHtml = deletable.length > 6
+      ? `<div style="font-size:11.5px;color:var(--text-3)">… 另有 ${deletable.length - 6} 项任务</div>`
+      : '';
+    $('#delTaskList').innerHTML = preview + moreHtml;
+
+    const notes = [];
+    const hasSyncedExternal = deletable.some(t => t.source === 'yunxiao' || t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId)));
+    const hasPureDingTalk = deletable.some(t => t.source === 'dingtalk_dida' && !t.sourceProjectId);
+    const unfinishedBatchCount = deletable.filter(t => Array.isArray(t.subtasks) && t.subtasks.length > 0 && t.st !== 'done' && t.st !== 'cancelled').length;
+    if (hasSyncedExternal) {
+      notes.push('• 来源于云效 / 滴答清单的任务仅会从星舵本地删除并屏蔽后续同步，<strong>不会删除原平台上的单据</strong>。');
+    }
+    if (hasPureDingTalk) {
+      notes.push('• 钉钉直收任务仅从星舵本地移除，不会影响原钉钉聊天消息。');
+    }
+    if (!hasSyncedExternal && !hasPureDingTalk) {
+      notes.push('• 该操作会永久删除本地任务数据、执行记录与附件，无法恢复。');
+    }
+    if (unfinishedBatchCount > 0) {
+      notes.push('• 未完结的批处理任务删除后，其包含的原待办子任务会自动退回「待派发」，不会被一并删除。');
+    }
+    if (deletable.length < tasks.length) {
+      notes.push(`• 已自动跳过 ${tasks.length - deletable.length} 项执行中或排队中的任务。`);
+    }
+    $('#delTaskNote').innerHTML = notes.join('<br/>');
+    const confirmBtn = $('#confirmDeleteTask');
+    if (confirmBtn) confirmBtn.textContent = isMulti ? `确认删除 (${deletable.length})` : '确认删除';
+    openModalLayer($('#deleteTaskModal'));
+  }
+
   function openTaskCtxMenu(taskId, x, y, forceSingle) {
     const m = $('#taskCtxMenu');
     const t = (ui.snap?.tasks || []).find(k => k.id === taskId);
@@ -24969,6 +25097,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${remoteBatchBtns}
           <button type="button" class="ctx-item" data-ctx-batch="done"><span>批量标记已完成（仅本地）</span></button>
           <button type="button" class="ctx-item" data-ctx-batch="archive"><span>批量归档收起</span></button>
+          <button type="button" class="ctx-item danger" data-ctx-batch="delete"><span>批量删除 ${batchIds.length} 项…</span></button>
           <div class="ctx-sep"></div>
           <button type="button" class="ctx-item" data-ctx-batch="single"><span>单独操作当前任务…</span></button>
           <button type="button" class="ctx-item" data-ctx-batch="clear"><span>取消全选</span></button>`;
@@ -25003,6 +25132,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <button type="button" class="ctx-item" data-ctx-act="unarchive-inbox"><span>恢复到待派发</span></button>
         <button type="button" class="ctx-item" data-ctx-act="unarchive-done"><span>移回已完成列表</span></button>
         ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage !== 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>补录到待发生产清单</span></button>` : ''}
+        <button type="button" class="ctx-item danger" data-ctx-act="delete"><span>删除任务…</span></button>
         <div class="ctx-sep"></div>
       ` : `
         <div class="ctx-sec-lbl"><span>更改任务状态</span><small>${syncHint}</small></div>
@@ -25035,6 +25165,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ${isQueued ? `<button type="button" class="ctx-item" data-ctx-act="withdraw"><span>撤回排队</span></button>` : ''}
         ${isRunning ? `<button type="button" class="ctx-item danger" data-ctx-act="abort"><span>中止执行并释放槽位</span></button>` : ''}
         ${canArchive ? `<button type="button" class="ctx-item" data-ctx-act="archive"><span>归档收起</span></button>` : ''}
+        ${canDeleteTask(t) ? `<button type="button" class="ctx-item danger" data-ctx-act="delete"><span>删除任务…</span></button>` : ''}
         <div class="ctx-sep"></div>
       `}
       ${t.sourceUrl ? `<button type="button" class="ctx-item" data-ctx-act="open-url"><span>在原平台打开</span><small>↗</small></button>` : ''}
@@ -25183,6 +25314,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         });
         return;
       }
+      if (act === 'delete' && ids.length) {
+        openDeleteTaskModal(ids);
+        return;
+      }
       return;
     }
 
@@ -25301,6 +25436,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           });
         } catch (err) { toast(err?.message || String(err)); }
       });
+    } else if (act === 'delete') {
+      openDeleteTaskModal([tid]);
     } else if (act === 'unarchive-inbox') {
       await runGuardedAction('unarchive:' + tid, null, async () => {
         try { setSnapshot(await callBackend('unarchiveTask', { taskId: tid, targetStatus: 'inbox' })); toast('已恢复到待派发'); }

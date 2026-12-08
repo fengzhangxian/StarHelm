@@ -440,3 +440,79 @@ func TestSplitParentAutoDemoteOnChildRevertAndSelfHeal(t *testing.T) {
 		t.Fatalf("expected staleParent demoted to inbox, got st=%s phase=%q", spAfter.Status, spAfter.Phase)
 	}
 }
+
+func TestDeleteTaskGuardsTombstonesAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "delete_task.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+
+	// 1. Running / queued tasks MUST be rejected
+	running := domain.Task{ID: "tsk_del_run", ExternalID: "loc_run", Source: domain.SourceLocal, Title: "运行中任务", Status: domain.StatusRunning}
+	queued := domain.Task{ID: "tsk_del_q", ExternalID: "loc_q", Source: domain.SourceLocal, Title: "排队中任务", Status: domain.StatusQueued}
+	if err := st.SaveTask(ctx, running); err != nil {
+		t.Fatalf("save running: %v", err)
+	}
+	if err := st.SaveTask(ctx, queued); err != nil {
+		t.Fatalf("save queued: %v", err)
+	}
+	if err := sched.DeleteTask(ctx, running.ID); err == nil {
+		t.Fatalf("expected DeleteTask to reject running task")
+	}
+	if err := sched.DeleteTask(ctx, queued.ID); err == nil {
+		t.Fatalf("expected DeleteTask to reject queued task")
+	}
+
+	// 2. External synced task deletion records anti-resync tombstone
+	extTask := domain.Task{ID: "tsk_del_yx", ExternalID: "yx_9999", Source: domain.SourceYunxiao, Title: "误拉取的云效单", Status: domain.StatusInbox}
+	if err := st.SaveTask(ctx, extTask); err != nil {
+		t.Fatalf("save extTask: %v", err)
+	}
+	if err := sched.DeleteTask(ctx, extTask.ID); err != nil {
+		t.Fatalf("DeleteTask(extTask): %v", err)
+	}
+	if got, _ := st.GetTask(ctx, extTask.ID); got != nil {
+		t.Fatalf("expected deleted external task removed from store")
+	}
+	if tomb, err := st.IsExternalTaskDeleted(ctx, domain.SourceYunxiao, "yx_9999"); err != nil || !tomb {
+		t.Fatalf("expected tombstone recorded for deleted external task, got tomb=%v err=%v", tomb, err)
+	}
+
+	// 3. Deleting an unfinished batch rescues hidden child back to inbox; deleting a task clears dependencies & pure-local split child links
+	sub := domain.Task{ID: "tsk_batch_sub", ExternalID: "loc_sub", Source: domain.SourceLocal, Title: "批处理子待办", Status: domain.StatusArchived, ParentBatchID: "tsk_batch_p", ManuallyArchived: true}
+	batch := domain.Task{
+		ID: "tsk_batch_p", ExternalID: "loc_batch_p", Source: domain.SourceLocal, Title: "误建的批处理", Status: domain.StatusReview,
+		Subtasks: []domain.BatchSubtask{{TaskID: "tsk_batch_sub", Title: "批处理子待办"}},
+	}
+	depChild := domain.Task{ID: "tsk_dep_child", ExternalID: "loc_dep_child", Source: domain.SourceLocal, Title: "被依赖且是拆分子单", Status: domain.StatusInbox}
+	dependent := domain.Task{ID: "tsk_dependent", ExternalID: "loc_dependent", Source: domain.SourceLocal, Title: "下游任务", Status: domain.StatusInbox, DependsOnTaskID: "tsk_dep_child", AutoDispatchOnDep: true}
+	splitParent := domain.Task{
+		ID: "tsk_split_p", ExternalID: "loc_split_p", Source: domain.SourceLocal, Title: "父需求", Status: domain.StatusInbox,
+		SplitChildren: []domain.SplitChildRecord{{ID: "ch_loc", Title: "本地子单", LocalTaskID: "tsk_dep_child"}},
+	}
+	for _, tk := range []domain.Task{sub, batch, depChild, dependent, splitParent} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("save %s: %v", tk.ID, err)
+		}
+	}
+
+	n, errs, err := sched.DeleteTasks(ctx, []string{batch.ID, depChild.ID, running.ID})
+	if err != nil || n != 2 || len(errs) != 1 {
+		t.Fatalf("expected DeleteTasks to delete 2 and skip 1 running, got n=%d errs=%v err=%v", n, errs, err)
+	}
+	rescued, _ := st.GetTask(ctx, sub.ID)
+	if rescued == nil || rescued.Status != domain.StatusInbox || rescued.ParentBatchID != "" {
+		t.Fatalf("expected unfinished batch subtask rescued to inbox, got %+v", rescued)
+	}
+	depAfter, _ := st.GetTask(ctx, dependent.ID)
+	if depAfter == nil || depAfter.DependsOnTaskID != "" || depAfter.AutoDispatchOnDep {
+		t.Fatalf("expected dependency cleared after deleting upstream task, got %+v", depAfter)
+	}
+	spAfter2, _ := st.GetTask(ctx, splitParent.ID)
+	if spAfter2 == nil || len(spAfter2.SplitChildren) != 0 {
+		t.Fatalf("expected pure-local split child record removed from parent, got %+v", spAfter2)
+	}
+}

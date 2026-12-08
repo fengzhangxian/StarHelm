@@ -209,6 +209,13 @@ CREATE TABLE IF NOT EXISTS automation_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_automation_runs_auto ON automation_runs(automation_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_automation_runs_task ON automation_runs(task_id);
+
+CREATE TABLE IF NOT EXISTS deleted_task_tombstones (
+	source TEXT NOT NULL,
+	external_id TEXT NOT NULL,
+	deleted_at TEXT NOT NULL,
+	PRIMARY KEY(source, external_id)
+);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
 	if err != nil {
@@ -1493,6 +1500,96 @@ func (s *Store) DeleteWritebackKeysForTask(ctx context.Context, taskID string) e
 	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM writeback_ledger WHERE task_id = ?`, taskID)
 	return err
+}
+
+// DeleteTask permanently deletes a task and its cascaded child rows (steps, checkpoints, attachments, screens)
+// plus writeback ledger entries inside a single SQLite transaction. If guard is non-nil, it is evaluated
+// inside the write transaction against the latest task state before deleting (preventing TOCTOU races).
+// When recordTombstone is true and the task originated from an external source, it also records a tombstone
+// so future sync cycles will not re-import it.
+// Returns the deleted task snapshot and any stored attachment file paths for best-effort disk cleanup.
+func (s *Store) DeleteTask(ctx context.Context, taskID string, recordTombstone bool, guard func(*domain.Task) error) (*domain.Task, []string, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("store: begin delete task %s: %w", taskID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, taskID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("store: load task for delete %s: %w", taskID, err)
+	}
+	var task domain.Task
+	if uErr := json.Unmarshal([]byte(raw), &task); uErr != nil {
+		return nil, nil, fmt.Errorf("store: decode task for delete %s: %w", taskID, uErr)
+	}
+	if guard != nil {
+		if gErr := guard(&task); gErr != nil {
+			return nil, nil, gErr
+		}
+	}
+
+	var attPaths []string
+	attRows, aErr := tx.QueryContext(ctx, `SELECT stored_path FROM task_attachments WHERE task_id = ?`, taskID)
+	if aErr == nil {
+		for attRows.Next() {
+			var p string
+			if err := attRows.Scan(&p); err == nil && strings.TrimSpace(p) != "" {
+				attPaths = append(attPaths, p)
+			}
+		}
+		_ = attRows.Close()
+	}
+
+	if recordTombstone && task.Source != domain.SourceLocal && strings.TrimSpace(task.ExternalID) != "" {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO deleted_task_tombstones(source, external_id, deleted_at) VALUES(?, ?, ?)
+ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
+`, string(task.Source), strings.TrimSpace(task.ExternalID), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return nil, nil, fmt.Errorf("store: record deleted tombstone %s: %w", taskID, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM writeback_ledger WHERE task_id = ?`, taskID); err != nil {
+		return nil, nil, fmt.Errorf("store: delete writeback ledger %s: %w", taskID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, taskID); err != nil {
+		return nil, nil, fmt.Errorf("store: delete task %s: %w", taskID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("store: commit delete task %s: %w", taskID, err)
+	}
+	return &task, attPaths, nil
+}
+
+// IsExternalTaskDeleted reports whether an external (source, external_id) pair was explicitly deleted locally
+// so periodic source synchronization will not silently resurrect it. Mirrors FindByExternalID by matching
+// across dida365 and dingtalk_dida pairs that share the same Dida task external_id.
+func (s *Store) IsExternalTaskDeleted(ctx context.Context, source domain.SourceKind, externalID string) (bool, error) {
+	ext := strings.TrimSpace(externalID)
+	if source == domain.SourceLocal || ext == "" {
+		return false, nil
+	}
+	var cnt int
+	var err error
+	if source == domain.SourceDida || source == domain.SourceDingTalkDida {
+		err = s.rdb().QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deleted_task_tombstones WHERE source IN (?, ?) AND external_id = ?
+`, string(domain.SourceDida), string(domain.SourceDingTalkDida), ext).Scan(&cnt)
+	} else {
+		err = s.rdb().QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deleted_task_tombstones WHERE source = ? AND external_id = ?
+`, string(source), ext).Scan(&cnt)
+	}
+	return cnt > 0, err
 }
 
 // HasPendingOrFailedWritebacks reports whether any completed task has pending/failed writeback (§4.8).

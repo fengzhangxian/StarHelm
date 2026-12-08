@@ -600,7 +600,10 @@
         </div>
       </div>
       <div class="modal-ft">
-        <span id="etCapHint" style="font-size:11px;color:var(--text-3)">字段随来源平台能力自动适配</span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn danger" id="btnEditDeleteTask" type="button" style="display:none">删除任务</button>
+          <span id="etCapHint" style="font-size:11px;color:var(--text-3)">字段随来源平台能力自动适配</span>
+        </div>
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelEditTask">取消</button>
           <button class="btn primary" id="confirmEditTask">保存并同步</button>
@@ -695,6 +698,27 @@
       <div class="modal-ft" style="justify-content:flex-end">
         <button class="btn" id="cancelCloseTask">取消</button>
         <button class="btn primary" id="confirmCloseTask">确认完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Permanent Local Task Delete Confirmation Modal -->
+  <div class="modal-layer" id="deleteTaskModal">
+    <div class="modal-box" style="width:min(470px, calc(100vw - 32px))">
+      <div class="modal-hd">
+        <div>
+          <h3 id="delTaskTitle">确认删除任务</h3>
+          <p id="delTaskSub">删除后将从星舵本地永久移除，无法撤销</p>
+        </div>
+        <button class="icon-btn" id="closeDeleteTask" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="modal-body" style="gap:10px">
+        <div id="delTaskList" style="display:flex;flex-direction:column;gap:5px;max-height:180px;overflow:auto;padding:8px 10px;border-radius:8px;background:var(--bg-2);border:1px solid var(--border);font-size:12.5px;color:var(--text-1)"></div>
+        <div id="delTaskNote" style="font-size:12px;line-height:1.6;color:var(--text-2)"></div>
+      </div>
+      <div class="modal-ft" style="justify-content:flex-end">
+        <button class="btn" id="cancelDeleteTask">取消</button>
+        <button class="btn danger" id="confirmDeleteTask">确认删除</button>
       </div>
     </div>
   </div>

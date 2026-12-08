@@ -9482,6 +9482,270 @@ func (s *Scheduler) ArchiveAllHistory(ctx context.Context) (int, error) {
 	return count, nil
 }
 
+// deleteTaskCore atomically validates and deletes a single non-running, non-queued task from local storage,
+// cleans up runtime caches/sessions/stored attachments, and rescues unfinished batch subtasks.
+// Cross-task dependency & split-parent cleanup is performed once per call/batch by cleanupReferencesAfterDelete.
+func (s *Scheduler) deleteTaskCore(ctx context.Context, taskID string) (*domain.Task, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("缺少任务 ID")
+	}
+	// Pre-check active parent batch membership before entering single-writer SQLite tx (reads use readDB).
+	if pre, err := s.store.GetTask(ctx, taskID); err != nil {
+		return nil, err
+	} else if pre == nil {
+		return nil, errors.New("任务不存在")
+	} else if pb := strings.TrimSpace(pre.ParentBatchID); pb != "" {
+		if parent, pErr := s.store.GetTask(ctx, pb); pErr == nil && parent != nil &&
+			parent.Status != domain.StatusDone && parent.Status != domain.StatusCancelled && parent.Status != domain.StatusArchived {
+			return nil, errors.New("该子任务归属于进行中的批处理任务，请先从批处理中移出后再删除")
+		}
+	}
+
+	deleted, attPaths, err := s.store.DeleteTask(ctx, taskID, true, func(cur *domain.Task) error {
+		if cur.Status.OccupiesSlot() {
+			return errors.New("任务正在执行中，请先中止后再删除")
+		}
+		if cur.Status == domain.StatusQueued {
+			return errors.New("任务正在排队中，请先撤回队列后再删除")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if deleted == nil {
+		return nil, errors.New("任务不存在")
+	}
+
+	s.mu.Lock()
+	delete(s.lastStepTouch, taskID)
+	delete(s.pendingResumePrompt, taskID)
+	delete(s.pendingSubtaskPrompt, taskID)
+	s.pruneDesktopTaskMapsLocked(taskID)
+	delete(s.liveScreens, taskID)
+	if s.termBurstActive[taskID] {
+		s.termBurstHotUntil[taskID] = time.Time{}
+		s.termBurstUntil[taskID] = time.Time{}
+		s.termBurstGen[taskID]++
+		if wakeCh := s.termBurstWake[taskID]; wakeCh != nil {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		}
+	} else {
+		delete(s.termBurstHotUntil, taskID)
+		delete(s.termBurstUntil, taskID)
+		delete(s.termBurstWake, taskID)
+		delete(s.termBurstGen, taskID)
+		delete(s.termBurstSID, taskID)
+		delete(s.termSendMu, taskID)
+	}
+	mediaPrefix := taskID + ":"
+	s.mediaLocks.Range(func(k, _ any) bool {
+		if ks, ok := k.(string); ok && (ks == taskID || strings.HasPrefix(ks, mediaPrefix)) {
+			s.mediaLocks.Delete(k)
+		}
+		return true
+	})
+	s.mu.Unlock()
+
+	s.closeDesktopSessionForTask(ctx, *deleted)
+
+	// Best-effort removal of locally staged attachment files belonging exclusively to this task.
+	if rootDir := strings.TrimSpace(s.store.RootDir()); rootDir != "" && len(attPaths) > 0 {
+		attRoot := filepath.Clean(filepath.Join(rootDir, "attachments")) + string(filepath.Separator)
+		for _, ap := range attPaths {
+			cleaned := filepath.Clean(strings.TrimSpace(ap))
+			if strings.HasPrefix(strings.ToLower(cleaned), strings.ToLower(attRoot)) {
+				_ = os.Remove(cleaned)
+			}
+		}
+		taskAttDir := filepath.Clean(filepath.Join(rootDir, "attachments", taskID))
+		if strings.HasPrefix(strings.ToLower(taskAttDir), strings.ToLower(attRoot)) {
+			_ = os.RemoveAll(taskAttDir)
+		}
+	}
+
+	// Rescue hidden subtasks of an unfinished batch parent so real user tasks are never orphaned,
+	// and clear dangling ParentBatchID on any surviving children of a finished batch.
+	isFinishedBatch := deleted.Status == domain.StatusDone || deleted.Status == domain.StatusCancelled
+	for _, st := range deleted.Subtasks {
+		if st.IsHost || strings.TrimSpace(st.TaskID) == "" || strings.TrimSpace(st.TaskID) == deleted.ID {
+			continue
+		}
+		_, _ = s.store.UpdateTask(ctx, st.TaskID, func(sub *domain.Task) (bool, error) {
+			if sub.ParentBatchID != deleted.ID {
+				return false, nil
+			}
+			sub.ParentBatchID = ""
+			if !isFinishedBatch && sub.Status == domain.StatusArchived {
+				sub.Status = domain.StatusInbox
+				sub.ManuallyArchived = false
+			}
+			return true, nil
+		})
+	}
+
+	// If deleted task belonged to a finished/archived parent batch, prune its Subtasks entry.
+	if pb := strings.TrimSpace(deleted.ParentBatchID); pb != "" {
+		_, _ = s.store.UpdateTask(ctx, pb, func(parent *domain.Task) (bool, error) {
+			if len(parent.Subtasks) == 0 {
+				return false, nil
+			}
+			kept := make([]domain.BatchSubtask, 0, len(parent.Subtasks))
+			changed := false
+			for _, st := range parent.Subtasks {
+				if strings.TrimSpace(st.TaskID) == deleted.ID {
+					changed = true
+					continue
+				}
+				kept = append(kept, st)
+			}
+			if !changed {
+				return false, nil
+			}
+			parent.Subtasks = kept
+			return true, nil
+		})
+	}
+
+	return deleted, nil
+}
+
+// cleanupReferencesAfterDelete performs a single O(M) scan across remaining tasks to clear dependencies
+// and detach split-parent child records pointing to any deleted task in the batch.
+func (s *Scheduler) cleanupReferencesAfterDelete(ctx context.Context, deletedTasks []*domain.Task) {
+	if len(deletedTasks) == 0 {
+		return
+	}
+	deletedSet := make(map[string]struct{}, len(deletedTasks))
+	hasDingTalk := false
+	for _, dt := range deletedTasks {
+		if dt == nil || dt.ID == "" {
+			continue
+		}
+		deletedSet[dt.ID] = struct{}{}
+		if dt.Source == domain.SourceDingTalkDida || dt.DingTalkAnchor != "" {
+			hasDingTalk = true
+		}
+	}
+	if hasDingTalk && s.dtWorker != nil {
+		s.dtWorker.invalidateCaches()
+	}
+	allTasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return
+	}
+	reEvalParents := make([]string, 0)
+	for _, other := range allTasks {
+		if _, isDel := deletedSet[other.ID]; isDel {
+			continue
+		}
+		_, needDepClear := deletedSet[strings.TrimSpace(other.DependsOnTaskID)]
+		needSplitFix := false
+		for _, ch := range other.SplitChildren {
+			if _, hit := deletedSet[strings.TrimSpace(ch.LocalTaskID)]; hit {
+				needSplitFix = true
+				break
+			}
+		}
+		if !needDepClear && !needSplitFix {
+			continue
+		}
+		reEval := false
+		_, _ = s.store.UpdateTask(ctx, other.ID, func(cur *domain.Task) (bool, error) {
+			changed := false
+			if _, hit := deletedSet[strings.TrimSpace(cur.DependsOnTaskID)]; hit {
+				cur.DependsOnTaskID = ""
+				cur.AutoDispatchOnDep = false
+				changed = true
+			}
+			if len(cur.SplitChildren) > 0 {
+				next := make([]domain.SplitChildRecord, 0, len(cur.SplitChildren))
+				splitChanged := false
+				for _, ch := range cur.SplitChildren {
+					if _, hit := deletedSet[strings.TrimSpace(ch.LocalTaskID)]; hit {
+						splitChanged = true
+						changed = true
+						reEval = true
+						if strings.TrimSpace(ch.YunxiaoID) == "" {
+							// Pure local split child: remove obsolete record entirely.
+							continue
+						}
+						ch.LocalTaskID = ""
+					}
+					next = append(next, ch)
+				}
+				if splitChanged {
+					cur.SplitChildren = next
+					if len(next) == 0 && cur.SplitReadyPrompted {
+						cur.SplitReadyPrompted = false
+						if cur.Status == domain.StatusReview && !hasParentAgentWork(cur) {
+							cur.Status = domain.StatusInbox
+							cur.Phase = "待派发"
+						}
+					}
+				}
+			}
+			return changed, nil
+		})
+		if reEval {
+			reEvalParents = append(reEvalParents, other.ID)
+		}
+	}
+	for _, pid := range reEvalParents {
+		s.EvaluateSplitParentCompletion(ctx, pid)
+	}
+}
+
+// DeleteTask permanently deletes a task from StarHelm local storage and records a sync tombstone for external tasks.
+func (s *Scheduler) DeleteTask(ctx context.Context, taskID string) error {
+	deleted, err := s.deleteTaskCore(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	s.cleanupReferencesAfterDelete(ctx, []*domain.Task{deleted})
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	return nil
+}
+
+// DeleteTasks deletes multiple tasks in one batch, returning how many succeeded and per-item failure reasons.
+func (s *Scheduler) DeleteTasks(ctx context.Context, taskIDs []string) (int, []string, error) {
+	if len(taskIDs) == 0 {
+		return 0, nil, errors.New("未选择要删除的任务")
+	}
+	seen := make(map[string]struct{}, len(taskIDs))
+	deletedTasks := make([]*domain.Task, 0, len(taskIDs))
+	var errs []string
+	for _, raw := range taskIDs {
+		tid := strings.TrimSpace(raw)
+		if tid == "" {
+			continue
+		}
+		if _, dup := seen[tid]; dup {
+			continue
+		}
+		seen[tid] = struct{}{}
+		if dt, err := s.deleteTaskCore(ctx, tid); err != nil {
+			errs = append(errs, err.Error())
+		} else if dt != nil {
+			deletedTasks = append(deletedTasks, dt)
+		}
+	}
+	if len(deletedTasks) > 0 {
+		s.cleanupReferencesAfterDelete(ctx, deletedTasks)
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	if len(deletedTasks) == 0 && len(errs) > 0 {
+		return 0, errs, errors.New(errs[0])
+	}
+	return len(deletedTasks), errs, nil
+}
+
 // UnarchiveTask restores an archived task back to inbox (default) or done.
 func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus string) error {
 	pre, pErr := s.store.GetTask(ctx, taskID)
