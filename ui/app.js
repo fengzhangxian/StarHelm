@@ -1545,29 +1545,88 @@
     timer = setTimeout(dismiss, dur);
   }
 
+  // Universal GPU-composited button loading state controller.
+  // - Immediate (delayMs=0) when an explicit label is given or delayMs===0.
+  // - Anti-flicker delayed (default 120ms) for generic guarded clicks so instant clicks never flash,
+  //   while ANY response taking >=120ms automatically displays a silky-smooth rotating spinner.
+  function beginButtonLoading(btn, opts = {}) {
+    if (!btn || !(btn instanceof Element)) return () => {};
+    const cfg = typeof opts === 'string' ? { label: opts, delayMs: 0 } : (opts || {});
+    const label = String(cfg.label || '').trim();
+    const delayMs = typeof cfg.delayMs === 'number' ? cfg.delayMs : (label ? 0 : 120);
+    if (typeof btn.__starhelmRestoreLoading === 'function') {
+      try { btn.__starhelmRestoreLoading(); } catch {}
+    }
+    const prevDisabled = Boolean(btn.disabled);
+    const prevMinWidth = btn.style.minWidth || '';
+    const hadLoadingCls = btn.classList.contains('is-loading');
+    const isCompactBtn = btn.classList.contains('sb-mini-act') || btn.classList.contains('exec-sub-rm') || btn.classList.contains('term-btn') || btn.classList.contains('sm-mini-btn');
+    const spinCls = isCompactBtn ? 'btn-spin is-sm' : 'btn-spin';
+    let prevHTML = null;
+    let injectedSpin = null;
+    let appliedVisual = false;
+    let restored = false;
+    let timer = 0;
+
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+
+    const applyVisual = () => {
+      if (restored || appliedVisual || !btn.isConnected) return;
+      appliedVisual = true;
+      if (!prevMinWidth && btn.offsetWidth > 0 && !btn.classList.contains('icon-btn')) {
+        btn.style.minWidth = `${btn.offsetWidth}px`;
+      }
+      btn.classList.add('is-loading');
+      if (label) {
+        prevHTML = btn.innerHTML;
+        btn.innerHTML = `<span class="${spinCls}" aria-hidden="true"></span><span>${esc(label)}</span>`;
+      } else if (!btn.querySelector('.btn-spin')) {
+        injectedSpin = document.createElement('span');
+        injectedSpin.className = spinCls;
+        injectedSpin.setAttribute('aria-hidden', 'true');
+        injectedSpin.dataset.autoSpin = '1';
+        btn.insertBefore(injectedSpin, btn.firstChild);
+      }
+    };
+
+    if (delayMs <= 0) {
+      applyVisual();
+    } else {
+      timer = setTimeout(applyVisual, delayMs);
+    }
+
+    const restore = () => {
+      if (restored) return;
+      restored = true;
+      if (timer) { clearTimeout(timer); timer = 0; }
+      if (btn.__starhelmRestoreLoading === restore) delete btn.__starhelmRestoreLoading;
+      if (!btn.isConnected) return;
+      btn.disabled = prevDisabled;
+      btn.removeAttribute('aria-busy');
+      if (!hadLoadingCls) btn.classList.remove('is-loading');
+      if (prevHTML !== null) {
+        btn.innerHTML = prevHTML;
+      } else if (injectedSpin && injectedSpin.parentNode === btn) {
+        injectedSpin.remove();
+      } else {
+        btn.querySelectorAll('[data-auto-spin="1"]').forEach(el => el.remove());
+      }
+      btn.style.minWidth = prevMinWidth;
+    };
+    btn.__starhelmRestoreLoading = restore;
+    return restore;
+  }
+
   async function runGuardedAction(key, btn, fn, loadingLabel) {
     if (ui.inFlightActions.has(key)) return;
     ui.inFlightActions.add(key);
-    const prevDisabled = btn ? btn.disabled : false;
-    const prevHTML = (btn && loadingLabel) ? btn.innerHTML : null;
-    if (btn) {
-      btn.disabled = true;
-      if (loadingLabel) {
-        btn.classList.add('is-loading');
-        btn.innerHTML = `<span class="btn-spin" aria-hidden="true"></span><span>${esc(loadingLabel)}</span>`;
-      }
-    }
+    const stopLoading = btn ? beginButtonLoading(btn, { label: loadingLabel || '', delayMs: loadingLabel ? 0 : 120 }) : null;
     try {
       return await fn();
     } finally {
       ui.inFlightActions.delete(key);
-      if (btn && btn.isConnected) {
-        btn.disabled = prevDisabled;
-        if (prevHTML !== null) {
-          btn.classList.remove('is-loading');
-          btn.innerHTML = prevHTML;
-        }
-      }
+      if (stopLoading) stopLoading();
     }
   }
 
@@ -13123,7 +13182,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const t = ui.snap.tasks.find(x => x.id === id);
         return `<div class="ord-item"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${i + 1}. ${esc(t?.title || id)}</span><div style="display:flex;gap:3px"><button data-ou="${i}" ${i === 0 ? 'disabled' : ''}>↑</button><button data-od="${i}" ${i === ui.pfOrder.length - 1 ? 'disabled' : ''}>↓</button><button data-or="${i}">×</button></div></div>`;
       }).join('');
-      confirmBtn.textContent = !st.ready ? `${st.name} 未就绪` : (ui.pfStrategy === 'merge' ? `合并启动 ${st.name}（占 1 槽）→` : `拆成 ${ui.pfOrder.length} 项启动 →`);
+      if (!ui.dispatchSubmitting) {
+        confirmBtn.textContent = !st.ready ? `${st.name} 未就绪` : (ui.pfStrategy === 'merge' ? `合并启动 ${st.name}（占 1 槽）→` : `拆成 ${ui.pfOrder.length} 项启动 →`);
+      }
     } else {
       $('#pfMultiHost').style.display = 'none';
       $('#pfSingleHost').style.display = 'block';
@@ -13142,7 +13203,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
            </div>`
         : '';
       hydrateInlineImages($('#pfSingleHost') || document);
-      confirmBtn.textContent = !st.ready ? `${st.name} 未就绪` : `确认并启动 ${st.name} →`;
+      if (!ui.dispatchSubmitting) {
+        confirmBtn.textContent = !st.ready ? `${st.name} 未就绪` : `确认并启动 ${st.name} →`;
+      }
     }
     const allAtts = [];
     for (const tid of ui.pfOrder) {
@@ -13234,7 +13297,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const stationName = st.name || ui.pfBay;
     const btn = $('#confirmDispatch');
     ui.dispatchSubmitting = true;
-    if (btn) { btn.disabled = true; btn.textContent = '派发启动中...'; }
+    const stopLoading = beginButtonLoading(btn, '派发启动中…');
     try {
       const res = await callBackend('dispatch', req);
       localStorage.setItem('starhelm_last_bay', ui.pfBay);
@@ -13254,6 +13317,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       toast('派发失败：' + (err?.message || err));
     } finally {
       ui.dispatchSubmitting = false;
+      stopLoading();
       if ($('#dispatchModal')?.classList.contains('open')) renderDispatchModal();
     }
   }
@@ -14245,7 +14309,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <p>支持 Claude Code、Codex、Cursor、DeepSeek Harness、Orca、Antigravity、T3 Code；可自由控制是否在左侧工位坞显示。</p>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
-            <button class="btn" id="btnCheckStationUpdates" type="button" ${ui.stationUpdatesChecking ? 'disabled' : ''}>${ui.stationUpdatesChecking ? '检查更新中…' : '检查更新'}</button>
+            <button class="btn${ui.stationUpdatesChecking ? ' is-loading' : ''}" id="btnCheckStationUpdates" type="button" ${ui.stationUpdatesChecking ? 'disabled' : ''}>${ui.stationUpdatesChecking ? '<span class="btn-spin" aria-hidden="true"></span><span>检查更新中…</span>' : '检查更新'}</button>
             <button class="btn" id="btnReprobe" type="button">重新检测</button>
           </div>
         </div>` : ''}
@@ -14265,11 +14329,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 : '';
           let actionBtn = '';
           if (!s.ready) {
-            actionBtn = `<button class="btn primary station-act-btn" type="button" data-station-act="install" data-station-id="${esc(s.id)}" ${busyMode ? 'disabled' : ''} title="${esc(s.canAutoInstall ? '自动安装或下载官方安装包' : '打开官方下载安装页面')}">${busyMode === 'install' ? '安装中…' : '安装'}</button>`;
+            actionBtn = `<button class="btn primary station-act-btn${busyMode === 'install' ? ' is-loading' : ''}" type="button" data-station-act="install" data-station-id="${esc(s.id)}" ${busyMode ? 'disabled' : ''} title="${esc(s.canAutoInstall ? '自动安装或下载官方安装包' : '打开官方下载安装页面')}">${busyMode === 'install' ? '<span class="btn-spin" aria-hidden="true"></span><span>安装中…</span>' : '安装'}</button>`;
           } else if (s.hasUpdate) {
-            actionBtn = `<button class="btn primary station-act-btn" type="button" data-station-act="update" data-station-id="${esc(s.id)}" ${busyMode ? 'disabled' : ''} title="${esc(s.latestVer ? `更新至最新版本 ${s.latestVer}` : '更新至最新版本')}">${busyMode === 'update' ? '更新中…' : (s.latestVer ? `更新到 ${esc(s.latestVer)}` : '更新')}</button>`;
+            actionBtn = `<button class="btn primary station-act-btn${busyMode === 'update' ? ' is-loading' : ''}" type="button" data-station-act="update" data-station-id="${esc(s.id)}" ${busyMode ? 'disabled' : ''} title="${esc(s.latestVer ? `更新至最新版本 ${s.latestVer}` : '更新至最新版本')}">${busyMode === 'update' ? '<span class="btn-spin" aria-hidden="true"></span><span>更新中…</span>' : (s.latestVer ? `更新到 ${esc(s.latestVer)}` : '更新')}</button>`;
           } else if (s.canAutoUpdate) {
-            actionBtn = `<button class="btn station-act-btn" type="button" data-station-act="update" data-station-id="${esc(s.id)}" ${busyMode ? 'disabled' : ''} title="检查并更新 ${esc(s.name)}">${busyMode === 'update' ? '更新中…' : '更新'}</button>`;
+            actionBtn = `<button class="btn station-act-btn${busyMode === 'update' ? ' is-loading' : ''}" type="button" data-station-act="update" data-station-id="${esc(s.id)}" ${busyMode ? 'disabled' : ''} title="检查并更新 ${esc(s.name)}">${busyMode === 'update' ? '<span class="btn-spin" aria-hidden="true"></span><span>更新中…</span>' : '更新'}</button>`;
           }
           let extraModeHtml = '';
           if (s.id === 'claude' || s.id === 'agy') {
@@ -14774,10 +14838,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${updBadge}
             </div>
             <div style="display:flex;gap:6px">
-              <button type="button" class="btn" id="btnCheckUpdate" ${ui.updateChecking || ui.updateInstalling ? 'disabled' : ''}>${ui.updateChecking ? '检查中...' : '检查更新'}</button>
+              <button type="button" class="btn${ui.updateChecking ? ' is-loading' : ''}" id="btnCheckUpdate" ${ui.updateChecking || ui.updateInstalling ? 'disabled' : ''}>${ui.updateChecking ? '<span class="btn-spin" aria-hidden="true"></span><span>检查中…</span>' : '检查更新'}</button>
               ${upd?.hasUpdate ? (
                 upd.assetUrl && upd.installKind !== 'browser_only'
-                  ? `<button type="button" class="btn primary" id="btnInstallUpdate" ${ui.updateInstalling ? 'disabled' : ''}>${ui.updateInstalling ? '更新中...' : `下载并更新 v${esc(upd.latestVersion)}`}</button>`
+                  ? `<button type="button" class="btn primary${ui.updateInstalling ? ' is-loading' : ''}" id="btnInstallUpdate" ${ui.updateInstalling ? 'disabled' : ''}>${ui.updateInstalling ? '<span class="btn-spin" aria-hidden="true"></span><span>更新中…</span>' : `下载并更新 v${esc(upd.latestVersion)}`}</button>`
                   : `<button type="button" class="btn primary" data-open-url="${esc(upd.releaseUrl || info.releasesUrl)}">前往 GitHub 下载</button>`
               ) : ''}
             </div>
@@ -14855,13 +14919,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.stationUpdatesChecking = true;
     ui.stationUpdatesAutoChecked = true;
     const isStationsOpen = () => $('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'stations';
+    let stopInlineUpdLoad = null;
     if (isStationsOpen()) {
       if (!isEditingInSettingsPane()) {
         captureActiveSettingsTab();
         renderSettingsModal();
       } else {
-        const btn = $('#btnCheckStationUpdates');
-        if (btn) { btn.disabled = true; btn.textContent = '检查更新中…'; }
+        stopInlineUpdLoad = beginButtonLoading($('#btnCheckStationUpdates'), '检查更新中…');
       }
     }
     try {
@@ -14878,13 +14942,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (force) toast('检查工位更新失败：' + (err?.message || err));
     } finally {
       ui.stationUpdatesChecking = false;
+      if (stopInlineUpdLoad) stopInlineUpdLoad();
       if (isStationsOpen()) {
         if (!isEditingInSettingsPane()) {
           captureActiveSettingsTab();
           renderSettingsModal();
-        } else {
-          const btn = $('#btnCheckStationUpdates');
-          if (btn) { btn.disabled = false; btn.textContent = '检查更新'; }
         }
       }
     }
@@ -16314,11 +16376,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         toast('当前尚未接入外部来源（纯本地待办模式可直接正常使用），如需同步可在「设置」中按需开启');
         return;
       }
-      await runGuardedAction('syncSources', e.target, async () => {
+      await runGuardedAction('syncSources', e.target.closest('button') || e.target, async () => {
         toast('正在同步外部来源...');
         try { setSnapshot(await callBackend('syncSources')); toast('来源同步完成'); }
         catch (err) { toast('来源同步失败：' + (err?.message || err)); }
-      });
+      }, '同步中…');
       return;
     }
     if (id === 'btnCheckStationUpdates') {
@@ -16359,7 +16421,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnReprobe') {
-      await runGuardedAction('refreshProbes', e.target, async () => {
+      await runGuardedAction('refreshProbes', e.target.closest('button') || e.target, async () => {
         toast('正在重新探测本机智能体与来源...');
         try {
           setSnapshot(await callBackend('refreshProbes'));
@@ -16370,7 +16432,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           toast('环境探测已刷新');
         }
         catch (err) { toast('环境探测失败：' + (err?.message || err)); }
-      });
+      }, '探测中…');
       return;
     }
     if (id === 'btnNewLocal' || id === 'btnEmptyNew') {
@@ -17086,7 +17148,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const btn = $('#btnDtSend');
       const reqTaskId = ui.dtReplyTaskId;
       ui.dtSending = true;
-      btn.disabled = true; btn.textContent = '发送中...';
+      const stopLoading = beginButtonLoading(btn, '发送中…');
       try {
         const res = await callBackend('sendDingTalkReply', {
           taskId: reqTaskId,
@@ -17111,8 +17173,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         toast('发送失败：' + (err?.message || err));
       } finally {
         ui.dtSending = false;
-        btn.disabled = false;
-        btn.textContent = ui.dwsStatus?.ready ? '确认发送到钉钉' : '复制并打开钉钉';
+        stopLoading();
+        if (btn && btn.isConnected) btn.textContent = ui.dwsStatus?.ready ? '确认发送到钉钉' : '复制并打开钉钉';
       }
       return;
     }
@@ -17715,7 +17777,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ui.inFlightActions.has('attachText')) return;
       ui.inFlightActions.add('attachText');
       const btn = $('#confirmAttachText');
-      if (btn) btn.disabled = true;
+      const stopLoading = beginButtonLoading(btn, '保存中…');
       try {
         const targetIds = (ui.attachTextRefreshPf && ui.pfStrategy === 'split' && ui.pfOrder.length > 1) ? [...ui.pfOrder] : [ui.attachTextTaskId];
         const name = $('#atName').value.trim();
@@ -17727,7 +17789,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         closeModalLayer($('#attachTextModal'));
         if (lastRes?.snapshot) { setSnapshot(lastRes.snapshot); if (ui.attachTextRefreshPf) renderDispatchModal(); toast(`已保存只读附件：${lastRes.attachment?.name || ''}`); }
       } catch (err) { toast('附加失败：' + (err?.message || err)); }
-      finally { ui.inFlightActions.delete('attachText'); if (btn) btn.disabled = false; }
+      finally { ui.inFlightActions.delete('attachText'); stopLoading(); }
       return;
     }
 
@@ -17980,7 +18042,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const tid = cancelTurnBtn.dataset.cancelTurn;
       if (!tid || cancelTurnBtn.disabled) return;
-      cancelTurnBtn.disabled = true;
+      const stopLoading = beginButtonLoading(cancelTurnBtn, { delayMs: 120 });
       try {
         const res = await callBackend('cancelCurrentTurn', { taskId: tid });
         if (res?.snapshot) setSnapshot(res.snapshot);
@@ -17988,7 +18050,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         toast('取消本轮失败：' + (err?.message || err));
       } finally {
-        if (cancelTurnBtn.isConnected) cancelTurnBtn.disabled = false;
+        stopLoading();
       }
       return;
     }
@@ -17998,7 +18060,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = qmSendNowBtn.dataset.qmSendNow;
       const mid = qmSendNowBtn.dataset.qmId || '';
       if (!tid) return;
-      qmSendNowBtn.disabled = true;
+      const stopLoading = beginButtonLoading(qmSendNowBtn, { delayMs: 0 });
       try {
         const snap = await callBackend('sendQueuedMessageNow', { taskId: tid, msgId: mid });
         if (snap) setSnapshot(snap);
@@ -18006,7 +18068,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         toast('立即发送失败：' + (err?.message || err));
       } finally {
-        if (qmSendNowBtn.isConnected) qmSendNowBtn.disabled = false;
+        stopLoading();
       }
       return;
     }
@@ -18080,7 +18142,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const steerKey = 'steer:' + tid;
       if (ui.inFlightActions.has(steerKey)) return;
       ui.inFlightActions.add(steerKey);
-      mChatSendBtn.disabled = true;
+      const stopLoading = beginButtonLoading(mChatSendBtn, { delayMs: 0 });
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['mchat:' + tid];
@@ -18114,7 +18176,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         toast('发送失败：' + (err?.message || err));
       } finally {
         ui.inFlightActions.delete(steerKey);
-        if (mChatSendBtn.isConnected) mChatSendBtn.disabled = false;
+        stopLoading();
         if (inp.isConnected) inp.focus();
       }
       return;
@@ -18125,9 +18187,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const tid = loadHistBtn.dataset.loadTermHist;
       if (!tid || loadHistBtn.disabled) return;
-      loadHistBtn.disabled = true;
-      const oldTxt = loadHistBtn.textContent;
-      loadHistBtn.textContent = '拉取中…';
+      const stopLoading = beginButtonLoading(loadHistBtn, '拉取中…');
       try {
         const res = await callBackend('loadTerminalHistory', { taskId: tid });
         if (res?.screen) {
@@ -18139,10 +18199,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         toast('拉取早期记录失败：' + (err?.message || err));
       } finally {
-        if (loadHistBtn.isConnected) {
-          loadHistBtn.disabled = false;
-          loadHistBtn.textContent = oldTxt;
-        }
+        stopLoading();
       }
       return;
     }
@@ -18685,7 +18742,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const staged = [...(ui.composerStaged[tid] || [])];
       if (!txt && !staged.length) { toast('请输入要放入队列的内容'); inp.focus(); return; }
       const btn = $('#btnSteerQueue');
-      if (btn) btn.disabled = true;
+      const stopLoading = beginButtonLoading(btn, { delayMs: 120 });
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['steer:' + tid];
@@ -18710,7 +18767,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.drafts['steer:' + tid] = txt;
         toast('加入队列失败：' + (err?.message || err));
       } finally {
-        if (btn && btn.isConnected) btn.disabled = false;
+        stopLoading();
       }
       inp.focus();
       return;
@@ -18731,7 +18788,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       };
       const btn = $('#btnSteer');
       ui.inFlightActions.add(steerKey);
-      if (btn) btn.disabled = true;
+      const stopLoading = beginButtonLoading(btn, { delayMs: 0 });
       if (inp) { inp.value = ''; inp.style.height = ''; }
       delete ui.drafts['steer:' + tid];
       delete ui.composerStaged[tid];
@@ -18762,7 +18819,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         toast('发送补充内容失败：' + (err?.message || err));
       } finally {
         ui.inFlightActions.delete(steerKey);
-        if (btn && btn.isConnected) btn.disabled = false;
+        stopLoading();
       }
       return;
     }
@@ -18933,7 +18990,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           setSnapshot(await callBackend('replyCheckpoint', { taskId: tid, options: [cpo.dataset.opt], answer: '' }));
           toast('已回送决定，任务恢复执行');
         } catch (err) { toast('回送决定失败：' + (err?.message || err)); }
-      });
+      }, '提交中…');
       return;
     }
     const cps = e.target.closest('[data-cp-send]');
@@ -18953,7 +19010,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         } catch (err) {
           toast('回送回复失败：' + (err?.message || err));
         }
-      });
+      }, '发送中…');
       return;
     }
 
@@ -19001,7 +19058,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           await refreshSnapshot();
           toast('验收/回写失败：' + (err?.message || err));
         }
-      });
+      }, wb ? '验收回写中…' : '确认中…');
       return;
     }
     const rwb = e.target.closest('[data-retry-wb]');
@@ -19013,7 +19070,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (res?.snapshot) setSnapshot(res.snapshot);
           toast(res?.hint || '回写重试成功');
         } catch (err) { toast('回写仍失败：' + (err?.message || err)); }
-      });
+      }, '重试中…');
       return;
     }
     const runAppendedBtn = e.target.closest('[data-run-appended]');
@@ -19043,7 +19100,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         } catch (err) {
           toast('启动执行失败：' + (err?.message || err));
         }
-      });
+      }, '唤醒执行中…');
       return;
     }
     const rw = e.target.closest('[data-rework]');
@@ -19064,7 +19121,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           setSnapshot(snap);
           toast('已带意见退回智能体重做');
         } catch (err) { toast('退回重做失败：' + (err?.message || err)); }
-      });
+      }, '提交中…');
       return;
     }
     const ab = e.target.closest('[data-abort]');
@@ -19073,7 +19130,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await runGuardedAction('lifecycle:' + tid, ab, async () => {
         try { setSnapshot(await callBackend('abortTask', { taskId: tid })); toast('已中止任务并释放槽位'); }
         catch (err) { toast('中止任务失败：' + (err?.message || err)); }
-      });
+      }, '中止中…');
       return;
     }
     const wd = e.target.closest('[data-withdraw]');
@@ -19091,7 +19148,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           });
         }
         catch (err) { toast('撤回失败：' + (err?.message || err)); }
-      });
+      }, '撤回中…');
       return;
     }
     const rd = e.target.closest('[data-redispatch]');
@@ -19392,19 +19449,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'btnSyncDtNow') {
       await runGuardedAction('syncDingTalkNow', $('#btnSyncDtNow'), async () => {
-        const btn = $('#btnSyncDtNow');
-        if (btn) btn.textContent = '巡检中...';
+        let stop2 = null;
         try {
           if (!(await saveCurrentSettings())) return;
-          const b2 = $('#btnSyncDtNow');
-          if (b2) { b2.disabled = true; b2.textContent = '巡检中...'; }
+          stop2 = beginButtonLoading($('#btnSyncDtNow'), '巡检中…');
           const r = await callBackend('syncDingTalkNow');
           if (r?.snapshot) setSnapshot(r.snapshot);
           if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
           toast(r?.created > 0 ? `钉钉巡检完成：新增 ${r.created} 条待办` : '钉钉巡检完成：暂无新的待办');
         } catch (err) { toast('钉钉巡检失败：' + (err?.message || err)); }
-        finally { const b = $('#btnSyncDtNow'); if (b) { b.disabled = false; b.textContent = '立即拉取巡检'; } }
-      });
+        finally { if (stop2) stop2(); }
+      }, '巡检中…');
       return;
     }
     if (id === 'setDida2Way') { captureActiveSettingsTab(); ui.settingsDraft.didaTwoWaySync = ui.settingsDraft.didaTwoWaySync === false; renderSettingsModal(); return; }
@@ -19546,7 +19601,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         } catch (err) {
           toast('测试失败：' + (err?.message || err));
         }
-      });
+      }, '测试中…');
       return;
     }
 
@@ -20074,7 +20129,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     const btn = $('#btnTestCa');
-    if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+    const stopLoading = beginButtonLoading(btn, '测试中…');
     if (resEl) { resEl.style.display = 'block'; resEl.className = 'ca-test-res'; resEl.textContent = '正在请求模型验证连通性…'; }
     try {
       const r = await callBackend('testCustomAgent', ca);
@@ -20088,7 +20143,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         resEl.textContent = '连接失败：' + (err?.message || err);
       }
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '测试连接'; }
+      stopLoading();
     }
   }
 
@@ -20918,7 +20973,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const btn = $('#btnDtPolish');
     const engEl = $('#dtPolishEngine');
-    if (btn) { btn.disabled = true; btn.textContent = '润色中...'; }
+    const stopLoading = beginButtonLoading(btn, '润色中…');
     if (engEl) engEl.textContent = 'AI 正在润色...';
 
     try {
@@ -20979,9 +21034,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (isSameModalOpen && engEl) engEl.textContent = '';
       toast('润色失败：' + (err?.message || err), 'warn');
     } finally {
-      if (!ui.dtPolishInFlight[key] && ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open') && btn) {
-        btn.disabled = false;
-        btn.textContent = 'AI 一键润色';
+      if (!ui.dtPolishInFlight[key] && ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open')) {
+        stopLoading();
+        if (btn && btn.isConnected) btn.textContent = 'AI 一键润色';
       }
     }
   }
@@ -21406,7 +21461,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const btn = $('#btnCpSubmit');
     ui.cpSubmitting = true;
     ui.inFlightActions.add(cpKey);
-    btn.disabled = true; btn.textContent = '提交中...';
+    const stopLoading = beginButtonLoading(btn, '提交中…');
     try {
       const snap = await callBackend('replyCheckpoint', {
         taskId: t.id,
@@ -21429,8 +21484,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } finally {
       ui.cpSubmitting = false;
       ui.inFlightActions.delete(cpKey);
-      btn.disabled = false;
-      btn.textContent = '提交并恢复执行';
+      stopLoading();
     }
   }
 
@@ -24292,8 +24346,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const subChecks = [...($('#ctBatchSubsList')?.querySelectorAll('input[data-ct-sub-id]:checked') || [])];
     const subtaskIds = subChecks.map(cb => cb.dataset.ctSubId);
     const seq = ++st.seq;
-    btn.disabled = true;
-    btn.textContent = '生成中…';
+    const stopLoading = beginButtonLoading(btn, 'AI 生成中…');
     if (engEl) engEl.textContent = 'AI 正在起草评论…';
     try {
       const res = await callBackend('generateCloseComment', {
@@ -24323,10 +24376,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (st.seq === seq && engEl) engEl.textContent = '';
       toast('生成失败：' + (err?.message || err), 'warn');
     } finally {
-      if (btn.isConnected) {
-        btn.disabled = false;
-        btn.textContent = 'AI 生成评论';
-      }
+      stopLoading();
     }
   }
 
@@ -27543,7 +27593,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       else if (target.st === 'needs_me') hintEl.textContent = '当前在等待卡点确认，追加项会写入清单与说明';
       else hintEl.textContent = '任务当前已暂停，恢复执行时将自动告知智能体';
     }
-    if (confirmBtn) {
+    const isAppendSubmitting = ui.inFlightActions.has('appendSub:' + st.targetId);
+    if (confirmBtn && !isAppendSubmitting && !confirmBtn.classList.contains('is-loading')) {
       confirmBtn.disabled = st.selectedIds.length === 0;
       confirmBtn.textContent = st.selectedIds.length > 0
         ? (target.st === 'queued' ? `确认追加 ${st.selectedIds.length} 项` : `确认追加 ${st.selectedIds.length} 项并通知智能体`)
@@ -27599,7 +27650,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         toast('追加失败：' + (err?.message || err));
       }
-    });
+    }, `正在追加 ${addIds.length} 项并通知…`);
   }
 
   function syncRemoveSubtaskModalState(target) {
@@ -27665,7 +27716,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         toast('移出失败：' + (err?.message || err));
       }
-    });
+    }, '正在移出…');
   }
 
   $('#appendSubtaskModal')?.addEventListener('click', e => {
@@ -28328,15 +28379,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const idx = Number(testCb.dataset.autoTestCb);
       const cb = ui.autoDraft.callbacks?.[idx];
       if (!cb) return;
-      testCb.disabled = true;
-      testCb.textContent = '测试中…';
+      const stopLoading = beginButtonLoading(testCb, '测试中…');
       try {
         const res = await callBackend('testAutomationCallback', cb);
         toast(res?.success ? `回调测试成功：${res.detail || 'OK'}` : `回调测试失败：${res?.detail || '未知错误'}`, res?.success ? 'ok' : 'warn');
       } catch (err) {
         toast('回调测试异常：' + (err?.message || err), 'warn');
       } finally {
-        if (testCb.isConnected) { testCb.disabled = false; testCb.textContent = '测试回调'; }
+        stopLoading();
       }
       return;
     }
@@ -28360,10 +28410,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         ui.autoDraft.trigger.weekdays = wds;
       }
-      const saveBtn = e.target;
+      const saveBtn = e.target.closest('button') || e.target;
       if (saveBtn.disabled) return;
-      saveBtn.disabled = true;
-      saveBtn.textContent = '保存中…';
+      const stopLoading = beginButtonLoading(saveBtn, '保存中…');
       try {
         const saved = await callBackend('saveAutomation', ui.autoDraft);
         ui.autoSelectedId = saved.id;
@@ -28373,15 +28422,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         toast('保存失败：' + (err?.message || err), 'warn');
       } finally {
-        if (saveBtn.isConnected) { saveBtn.disabled = false; saveBtn.textContent = '保存自动化规则'; }
+        stopLoading();
       }
       return;
     }
     if (id === 'btnAutoRunSelected' && ui.autoDraft?.id) {
-      const btn = e.target;
+      const btn = e.target.closest('button') || e.target;
       if (btn.disabled) return;
-      btn.disabled = true;
-      btn.textContent = '启动中…';
+      const stopLoading = beginButtonLoading(btn, '启动中…');
       try {
         await callBackend('runAutomationNow', { id: ui.autoDraft.id });
         toast('已立即触发自动化执行');
@@ -28390,19 +28438,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         toast('触发失败：' + (err?.message || err), 'warn');
       } finally {
-        if (btn.isConnected) { btn.disabled = false; btn.textContent = '▶ 立即运行一次'; }
+        stopLoading();
       }
       return;
     }
     if (id === 'btnAutoDelete' && ui.autoDraft?.id) {
-      const btn = e.target;
+      const btn = e.target.closest('button') || e.target;
       if (btn.dataset.armed !== '1') {
         btn.dataset.armed = '1';
         btn.textContent = '再次点击确认删除';
-        setTimeout(() => { if (btn.isConnected) { btn.dataset.armed = '0'; btn.textContent = '删除规则'; } }, 3500);
+        setTimeout(() => { if (btn.isConnected && !btn.disabled) { btn.dataset.armed = '0'; btn.textContent = '删除规则'; } }, 3500);
         return;
       }
-      btn.disabled = true;
+      const stopLoading = beginButtonLoading(btn, '删除中…');
       try {
         await callBackend('deleteAutomation', { id: ui.autoDraft.id });
         ui.autoSelectedId = '';
@@ -28411,7 +28459,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         toast('自动化规则已删除');
       } catch (err) {
         toast('删除失败：' + (err?.message || err), 'warn');
-        if (btn.isConnected) { btn.disabled = false; btn.dataset.armed = '0'; btn.textContent = '删除规则'; }
+        stopLoading();
+        if (btn.isConnected) { btn.dataset.armed = '0'; btn.textContent = '删除规则'; }
       }
       return;
     }
@@ -29254,7 +29303,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
-    saveDrafts, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
+    saveDrafts, beginButtonLoading, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,
   };

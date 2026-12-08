@@ -1514,13 +1514,15 @@ func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 			probeCancel()
 			if probeErr == nil {
 				if sResp, sOK := parseOrcaTerminalReadResp(rawScr); sOK && len(sResp.Result.Terminal.Tail) > 0 {
-					if dirty := orcaInputBoxDirtyContent(sResp.Result.Terminal.Tail); dirty != "" && orcaDirtyMatchesSent(dirty, trimText) {
+					tail := sResp.Result.Terminal.Tail
+					if dirty := orcaInputBoxDirtyContent(tail); dirty != "" && orcaDirtyMatchesSent(dirty, trimText) {
 						eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
 						_, _, _ = runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
 						eCancel()
 						return nil
 					}
-					if strings.Contains(strings.ToLower(detail), "timeout") || strings.Contains(strings.ToLower(detail), "timed out") || strings.Contains(strings.ToLower(detail), "queued") {
+					if (strings.Contains(strings.ToLower(detail), "timeout") || strings.Contains(strings.ToLower(detail), "timed out") || strings.Contains(strings.ToLower(detail), "queued")) &&
+						orcaScreenShowsSubmittedOrWorking(tail, trimText) {
 						return nil
 					}
 				}
@@ -1528,20 +1530,68 @@ func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 		}
 		return fmt.Errorf("发送到 Orca 终端失败: %s (%v)", truncateLine(detail, 160), err)
 	}
-	// If Orca accepted the input bytes without observing turn submission (common on Windows ConPTY when sending
-	// a 2nd consecutive prompt while the TUI is busy), probe the composer box once and nudge a bare \r if text is stranded!
+	// If Orca accepted the input bytes without observing turn_started, inspect the live screen so we can
+	// (a) nudge a bare \r when Enter was swallowed, (b) fallback once via raw text+\r when agentPrompt dropped it,
+	// or (c) fail loudly instead of silently losing the user's prompt!
 	if isNormalPrompt && !receipt.submitted {
 		time.Sleep(240 * time.Millisecond)
-		probeCtx, probeCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		rawScr, _, probeErr := runCmdSplitOutput(probeCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
-		probeCancel()
-		if probeErr == nil {
-			if sResp, sOK := parseOrcaTerminalReadResp(rawScr); sOK && len(sResp.Result.Terminal.Tail) > 0 {
-				if dirty := orcaInputBoxDirtyContent(sResp.Result.Terminal.Tail); dirty != "" && orcaDirtyMatchesSent(dirty, trimText) {
-					eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
-					_, _, _ = runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
-					eCancel()
+		readScreen := func() ([]string, bool) {
+			pCtx, pCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			rawScr, _, pErr := runCmdSplitOutput(pCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+			pCancel()
+			if pErr != nil {
+				return nil, false
+			}
+			sResp, sOK := parseOrcaTerminalReadResp(rawScr)
+			if !sOK || len(sResp.Result.Terminal.Tail) == 0 {
+				return nil, false
+			}
+			return sResp.Result.Terminal.Tail, true
+		}
+		if tail, ok := readScreen(); ok {
+			if dirty := orcaInputBoxDirtyContent(tail); dirty != "" && orcaDirtyMatchesSent(dirty, trimText) {
+				eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
+				_, _, _ = runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+				eCancel()
+				return nil
+			}
+			if orcaScreenShowsSubmittedOrWorking(tail, trimText) {
+				return nil
+			}
+			// Orca explicitly supports turn-start observation for this provider, yet neither turn_started nor
+			// screen echo/work appeared and the composer is completely empty -> retry once via raw text + \r!
+			canVerifyDelivery := receipt.hasPromptReceipt &&
+				receipt.provider != "" && receipt.provider != "unsupported" && receipt.provider != "old-host" &&
+				receipt.observation != "unsupported"
+			if canVerifyDelivery {
+				rawPayload := strings.ReplaceAll(text, "\r\n", "\n")
+				if strings.Contains(rawPayload, "\n") {
+					rawPayload = "\x1b[200~" + rawPayload + "\x1b[201~"
 				}
+				fCtx, fCancel := context.WithTimeout(ctx, 6*time.Second)
+				_, _, e1 := runCmdSplitOutput(fCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", rawPayload, "--json")
+				fCancel()
+				if e1 == nil {
+					time.Sleep(180 * time.Millisecond)
+					eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
+					_, _, e2 := runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+					eCancel()
+					if e2 == nil {
+						time.Sleep(900 * time.Millisecond)
+						if tail2, ok2 := readScreen(); ok2 {
+							if dirty2 := orcaInputBoxDirtyContent(tail2); dirty2 != "" && orcaDirtyMatchesSent(dirty2, trimText) {
+								eCtx2, eCancel2 := context.WithTimeout(ctx, 4*time.Second)
+								_, _, _ = runCmdSplitOutput(eCtx2, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
+								eCancel2()
+								return nil
+							}
+							if orcaScreenShowsSubmittedOrWorking(tail2, trimText) {
+								return nil
+							}
+						}
+					}
+				}
+				return errors.New("Orca 终端未确认收到该输入（可能与旧版终端进程失联，原内容已保留在输入框，请重试或在 Orca 中检查该标签页）")
 			}
 		}
 	}
@@ -1559,14 +1609,17 @@ func isOrcaUnknownFlagErr(detail, flag string) bool {
 }
 
 type orcaSendReceipt struct {
-	hasJSON      bool
-	explicitFail bool
-	submitted    bool
-	errMsg       string
+	hasJSON          bool
+	explicitFail     bool
+	submitted        bool
+	hasPromptReceipt bool
+	observation      string
+	provider         string
+	errMsg           string
 }
 
 // parseOrcaTerminalSendResp parses `orca terminal send --json` output so exit-0 failures or unsubmitted
-// receipts are never silently ignored.
+// receipts are never silently ignored (supporting both Orca's `result.send.prompt` receipt and legacy shapes).
 func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
 	s := strings.TrimSpace(string(raw))
 	idx := strings.IndexByte(s, '{')
@@ -1597,7 +1650,7 @@ func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
 			}
 		}
 	}
-	// Check top-level or nested `result` submission fields across Orca CLI versions.
+	// Check top-level or nested `result` / `result.send` / `result.send.prompt` fields across Orca CLI versions.
 	checkMap := func(obj map[string]any) {
 		if obj == nil {
 			return
@@ -1620,6 +1673,16 @@ func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
 				r.submitted = true
 			}
 		}
+		if stages, ok := obj["stages"].([]any); ok {
+			for _, item := range stages {
+				if st, ok := item.(string); ok {
+					low := strings.ToLower(strings.TrimSpace(st))
+					if low == "turn_started" || low == "submitted" {
+						r.submitted = true
+					}
+				}
+			}
+		}
 	}
 	checkMap(m)
 	if res, ok := m["result"].(map[string]any); ok {
@@ -1627,8 +1690,99 @@ func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
 		if sub, ok := res["submission"].(map[string]any); ok {
 			checkMap(sub)
 		}
+		if sendObj, ok := res["send"].(map[string]any); ok {
+			checkMap(sendObj)
+			if acc, hasAcc := sendObj["accepted"].(bool); hasAcc && !acc {
+				r.explicitFail = true
+				reason, _ := sendObj["refusedReason"].(string)
+				if strings.TrimSpace(reason) != "" {
+					r.errMsg = strings.TrimSpace(reason)
+				} else if r.errMsg == "" {
+					r.errMsg = "input_refused"
+				}
+			}
+			if promptObj, ok := sendObj["prompt"].(map[string]any); ok {
+				r.hasPromptReceipt = true
+				if prov, _ := promptObj["provider"].(string); prov != "" {
+					r.provider = strings.ToLower(strings.TrimSpace(prov))
+				}
+				if obs, _ := promptObj["observation"].(string); obs != "" {
+					r.observation = strings.ToLower(strings.TrimSpace(obs))
+				}
+				checkMap(promptObj)
+				if r.observation == "permission" && !r.submitted {
+					r.explicitFail = true
+					if r.errMsg == "" {
+						r.errMsg = "permission: 终端正在等待权限确认，请先处理卡点后再发送"
+					}
+				} else if r.observation == "incarnation_replaced" && !r.submitted {
+					r.explicitFail = true
+					if r.errMsg == "" {
+						r.errMsg = "terminal_not_found: 终端进程已重建，需要重新绑定"
+					}
+				}
+			}
+		}
 	}
 	return r
+}
+
+// orcaScreenShowsSubmittedOrWorking inspects the live terminal screen tail after a send to check whether
+// the agent is visibly working on a new turn or has already echoed the submitted user prompt into scrollback.
+func orcaScreenShowsSubmittedOrWorking(tail []string, trimText string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	// Identify the bottom active composer prompt row so we only treat echoed prompts ABOVE it as submitted turns.
+	bottomPromptIdx := -1
+	scanStart := max(0, len(tail)-18)
+	for i := len(tail) - 1; i >= scanStart; i-- {
+		plain := strings.TrimSpace(orcaANSIRe.ReplaceAllString(tail[i], ""))
+		if plain == "" || isOrcaFullWidthRuleLine(plain) || isOrcaFooterOrChrome(plain) {
+			continue
+		}
+		if strings.HasPrefix(plain, ">") || strings.HasPrefix(plain, "❯") || strings.HasPrefix(plain, "›") {
+			bottomPromptIdx = i
+			break
+		}
+	}
+	// 1. Check bottom activity / hint lines for unmistakable active-turn indicators (e.g. `esc to cancel`, Braille spinner).
+	hintStart := max(0, len(tail)-16)
+	for i := hintStart; i < len(tail); i++ {
+		plain := strings.TrimSpace(orcaANSIRe.ReplaceAllString(tail[i], ""))
+		if plain == "" {
+			continue
+		}
+		low := strings.ToLower(plain)
+		if strings.Contains(low, "esc to cancel") || strings.Contains(low, "esc to interrupt") || strings.Contains(low, "subagent(s)") {
+			return true
+		}
+		runes := []rune(plain)
+		if len(runes) > 0 && strings.ContainsRune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", runes[0]) {
+			return true
+		}
+	}
+	// 2. Check the last few transcript lines above the bottom composer for an echoed submitted user prompt (`> <sent>`).
+	if trimText != "" {
+		upperEnd := len(tail)
+		if bottomPromptIdx >= 0 {
+			upperEnd = bottomPromptIdx
+		}
+		upperStart := max(0, upperEnd-24)
+		for i := upperEnd - 1; i >= upperStart; i-- {
+			plain := strings.TrimSpace(orcaANSIRe.ReplaceAllString(tail[i], ""))
+			if plain == "" || isOrcaFullWidthRuleLine(plain) || isOrcaFooterOrChrome(plain) {
+				continue
+			}
+			if strings.HasPrefix(plain, ">") || strings.HasPrefix(plain, "❯") || strings.HasPrefix(plain, "›") {
+				rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(plain, ">"), "❯"), "›"))
+				if rest != "" && orcaDirtyMatchesSent(rest, trimText) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // orcaDirtyMatchesSent reports whether text currently sitting unsubmitted inside a CLI composer box

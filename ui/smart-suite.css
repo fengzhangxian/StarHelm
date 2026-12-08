@@ -1019,16 +1019,21 @@ body.has-open-modal .activity-pop {
 }
 
 @keyframes smWbSpin {
-  to { transform: rotate(360deg); }
+  from { transform: translate3d(0, 0, 0) rotate(0deg); }
+  to   { transform: translate3d(0, 0, 0) rotate(360deg); }
 }
 
 @keyframes smWbShimmer {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(300%); }
+  0%   { transform: translate3d(-100%, 0, 0); }
+  100% { transform: translate3d(300%, 0, 0); }
 }
 
 .sm-ico.is-spin {
-  animation: smWbSpin 0.85s linear infinite;
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  contain: layout style paint;
+  animation: smWbSpin 0.78s linear infinite;
 }
 
 .sm-wb-ts {
@@ -2087,12 +2092,16 @@ body.has-open-modal .activity-pop {
 }
 
 .sm-rel-spin {
-  animation: smRelSpin 0.85s linear infinite;
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  contain: layout style paint;
+  animation: smRelSpin 0.78s linear infinite;
 }
 
 @keyframes smRelSpin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from { transform: translate3d(0, 0, 0) rotate(0deg); }
+  to   { transform: translate3d(0, 0, 0) rotate(360deg); }
 }
 
 .sm-rel-repos {

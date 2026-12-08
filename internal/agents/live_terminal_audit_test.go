@@ -28,6 +28,59 @@ func TestParseOrcaTerminalSendResp(t *testing.T) {
 	if !r3.hasJSON || r3.explicitFail || !r3.submitted {
 		t.Fatalf("expected submitted receipt, got %+v", r3)
 	}
+
+	// 4. Real Orca CLI `result.send.prompt` receipt: input_accepted + turn_started -> submitted=true!
+	r4 := parseOrcaTerminalSendResp([]byte(`{"ok":true,"result":{"send":{"accepted":true,"handle":"term_1","prompt":{"requestId":"req_1","stages":["input_accepted","turn_started"],"provider":"antigravity","observation":"observed"}}}}`))
+	if !r4.hasJSON || r4.explicitFail || !r4.submitted || !r4.hasPromptReceipt || r4.provider != "antigravity" {
+		t.Fatalf("expected real Orca turn_started receipt to mark submitted=true, got %+v", r4)
+	}
+
+	// 5. Real Orca CLI `result.send.prompt` receipt without turn_started -> submitted=false + hasPromptReceipt=true!
+	r5 := parseOrcaTerminalSendResp([]byte(`{"ok":true,"result":{"send":{"accepted":true,"handle":"term_1","prompt":{"requestId":"req_2","stages":["input_accepted"],"provider":"antigravity","observation":"timeout"}}}}`))
+	if !r5.hasJSON || r5.explicitFail || r5.submitted || !r5.hasPromptReceipt || r5.observation != "timeout" {
+		t.Fatalf("expected real Orca unsubmitted receipt, got %+v", r5)
+	}
+
+	// 6. Real Orca CLI `result.send.accepted=false` -> explicitFail=true!
+	r6 := parseOrcaTerminalSendResp([]byte(`{"ok":true,"result":{"send":{"accepted":false,"refusedReason":"permission"}}}`))
+	if !r6.hasJSON || !r6.explicitFail || !strings.Contains(r6.errMsg, "permission") {
+		t.Fatalf("expected accepted=false to fail explicitly, got %+v", r6)
+	}
+}
+
+func TestOrcaScreenShowsSubmittedOrWorking(t *testing.T) {
+	idleTail := []string{
+		"  下一步请确认",
+		"  1. 是否现在就开始实现？",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"? for shortcuts        auto · Gemini 4 Neon · high",
+	}
+	if orcaScreenShowsSubmittedOrWorking(idleTail, "不用再确认了，算法那边已经部署了") {
+		t.Fatal("idle screen with empty composer must NOT be treated as submitted/working")
+	}
+	workingTail := []string{
+		"  > 不用再确认了，算法那边已经部署了",
+		"⠋ Thinking...",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"esc to cancel          auto · Gemini 4 Neon · high",
+	}
+	if !orcaScreenShowsSubmittedOrWorking(workingTail, "不用再确认了，算法那边已经部署了") {
+		t.Fatal("working screen with esc to cancel / spinner must be detected as submitted/working")
+	}
+	echoedTail := []string{
+		"  > 不用再确认了，算法那边已经部署了，你可以实调用接口验证。",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"? for shortcuts        auto · Gemini 4 Neon · high",
+	}
+	if !orcaScreenShowsSubmittedOrWorking(echoedTail, "不用再确认了，算法那边已经部署了，你可以实调用接口验证。") {
+		t.Fatal("echoed user turn above empty composer must be detected as submitted")
+	}
 }
 
 func TestOrcaDirtyMatchesSent(t *testing.T) {

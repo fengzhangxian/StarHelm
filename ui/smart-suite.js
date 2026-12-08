@@ -64,16 +64,30 @@
     check:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
     close:     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
   };
+  function beginBtnLoad(btn, opts) {
+    if (C()?.beginButtonLoading) return C().beginButtonLoading(btn, opts);
+    if (!btn) return () => {};
+    const label = typeof opts === 'string' ? opts : (opts?.label || '');
+    const prevHTML = btn.innerHTML;
+    btn.disabled = true;
+    btn.classList.add('is-loading');
+    if (label) btn.innerHTML = `<span class="btn-spin" aria-hidden="true"></span><span>${esc(label)}</span>`;
+    return () => {
+      if (!btn.isConnected) return;
+      btn.disabled = false;
+      btn.classList.remove('is-loading');
+      btn.innerHTML = prevHTML;
+    };
+  }
   async function runGuarded(key, btn, fn, loadingLabel) {
     if (C()?.runGuardedAction) return C().runGuardedAction(key, btn, fn, loadingLabel);
     if (localLocks.has(key)) return;
     localLocks.add(key);
-    const prevTxt = btn ? btn.textContent : '';
-    if (btn) { btn.disabled = true; if (loadingLabel) btn.textContent = loadingLabel; }
+    const stopLoading = beginBtnLoad(btn, loadingLabel ? { label: loadingLabel, delayMs: 0 } : { delayMs: 120 });
     try { return await fn(); }
     finally {
       localLocks.delete(key);
-      if (btn?.isConnected) { btn.disabled = false; if (loadingLabel) btn.textContent = prevTxt; }
+      stopLoading();
     }
   }
 
@@ -874,7 +888,7 @@
     }
     const seq = ++S.qcSeq;
     S.qcParsing = true;
-    if (btn) { btn.disabled = true; btn.textContent = 'AI 提炼中…'; }
+    const stopLoading = beginBtnLoad(btn, 'AI 提炼中…');
     try {
       const draft = await callBackend('parseQuickCapture', { rawText, hasImage: Boolean(S.qcImage) });
       if (S.qcSeq !== seq) return;
@@ -890,7 +904,7 @@
       if (S.qcSeq === seq) toast('AI 提炼失败：' + errMsg(err), 'warn');
     } finally {
       if (S.qcSeq === seq) S.qcParsing = false;
-      if (btn?.isConnected) { btn.disabled = false; btn.textContent = '✦ AI 智能提炼'; }
+      stopLoading();
     }
   }
 
@@ -2331,7 +2345,7 @@
             <span class="sm-sec-title">${SM_ICONS.shield}<span>独立双视角复审</span></span>
             ${crBadge}
           </div>
-          <button type="button" class="btn sm-mini-btn" data-sm-cross-review="${esc(t.id)}"${crLoading ? ' disabled' : ''}>${crLoading ? '复审中…' : '独立复审'}</button>
+          <button type="button" class="btn sm-mini-btn${crLoading ? ' is-loading' : ''}" data-sm-cross-review="${esc(t.id)}"${crLoading ? ' disabled' : ''}>${crLoading ? '<span class="btn-spin is-sm" aria-hidden="true"></span><span>复审中…</span>' : '独立复审'}</button>
         </div>
         ${findings.length ? `
           <div style="display:flex;flex-direction:column;gap:6px">
@@ -2387,7 +2401,7 @@
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${hasWorkspace ? `<button type="button" class="btn sm-mini-btn" data-sm-files-refresh="${esc(t.id)}"${filesLoading ? ' disabled' : ''}>${filesLoading ? `${gitSpinIco}<span>扫描中…</span>` : `${SM_ICONS.refresh}<span>刷新改动</span>`}</button>` : ''}
-            <button type="button" class="btn sm-mini-btn" data-sm-gen-checklist="${esc(t.id)}"${clLoading ? ' disabled' : ''}>${clLoading ? '生成中…' : '生成验收对照清单'}</button>
+            <button type="button" class="btn sm-mini-btn${clLoading ? ' is-loading' : ''}" data-sm-gen-checklist="${esc(t.id)}"${clLoading ? ' disabled' : ''}>${clLoading ? '<span class="btn-spin is-sm" aria-hidden="true"></span><span>生成中…</span>' : '生成验收对照清单'}</button>
             ${(!isTerminal && (files.length > 0 || t.baseline)) ? `<button type="button" class="btn sm-mini-btn" style="color:var(--warn);border-color:rgba(var(--warn-rgb,229,170,66),.4)" data-sm-open-rollback="${esc(t.id)}">${SM_ICONS.undo}<span>安全回滚智能体改动</span></button>` : ''}
           </div>
         </div>
@@ -3551,11 +3565,7 @@
       const tid = splitRefreshBtn.dataset.smSplitRefresh;
       if (tid) {
         S.splitRefreshing[tid] = true;
-        splitRefreshBtn.disabled = true;
-        const origHtml = splitRefreshBtn.innerHTML;
-        const spanEl = splitRefreshBtn.querySelector('span');
-        if (spanEl) spanEl.textContent = '刷新中…';
-        else splitRefreshBtn.textContent = '刷新中…';
+        const stopLoading = beginBtnLoad(splitRefreshBtn, '刷新中…');
         try {
           const res = await callBackend('refreshSplitChildren', { taskId: tid });
           delete S.splitRefreshing[tid];
@@ -3567,13 +3577,12 @@
           toast('刷新子单状态失败：' + errMsg(err), 'warn');
         } finally {
           delete S.splitRefreshing[tid];
-          if (splitRefreshBtn.isConnected) {
-            splitRefreshBtn.disabled = false;
-            splitRefreshBtn.innerHTML = origHtml;
-          }
+          stopLoading();
           document.querySelectorAll(`[data-sm-split-refresh="${CSS.escape(tid)}"]`).forEach(btn => {
-            if (!btn.disabled) return;
+            if (!btn.disabled && !btn.classList.contains('is-loading')) return;
             btn.disabled = false;
+            btn.classList.remove('is-loading');
+            btn.querySelectorAll('.btn-spin').forEach(el => el.remove());
             const sp = btn.querySelector('span');
             if (sp) sp.textContent = '刷新';
             else btn.textContent = '刷新';
