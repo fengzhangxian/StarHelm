@@ -13366,6 +13366,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const bar = $('#settingsUnsavedBar');
     if (bar) bar.style.display = 'none';
     ui.settingsDraft = JSON.parse(JSON.stringify(ui.snap.settings));
+    ui.yxConnMode = '';
     openModalLayer($('#settingsModal'));
     renderSettingsModal();
     if (focusId) {
@@ -13392,12 +13393,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return val;
   }
 
+  const OFFICIAL_YUNXIAO_MCP_URL = 'https://openapi-rdc.aliyuncs.com/ai/mcp';
+  const OFFICIAL_YUNXIAO_PAT_URL = 'https://account-devops.aliyun.com/settings/personalAccessToken';
+
+  function isYunxiaoCustomEndpoint(ep) {
+    const u = String(ep || '').trim();
+    return Boolean(u && !/^https:\/\/openapi-rdc\.aliyuncs\.com\/ai\/mcp(\?|$)/i.test(u));
+  }
+
+  function isDingTalkAllDayCfg(cfg) {
+    const st = String(cfg?.dingTalkStartTime || '').trim();
+    const et = String(cfg?.dingTalkEndTime || '').trim();
+    if (!st && !et) return true;
+    if (st === '00:00' && (et === '24:00' || et === '00:00' || et === '23:59')) return true;
+    return Boolean(st && et && st === et);
+  }
+
   function normalizeSettingsForDiff(raw) {
     if (!raw || typeof raw !== 'object') return '{}';
     const d = JSON.parse(JSON.stringify(raw));
     if (!d.cloudAiProtocol) d.cloudAiProtocol = 'openai';
-    if (!d.dingTalkStartTime) d.dingTalkStartTime = '09:00';
-    if (!d.dingTalkEndTime) d.dingTalkEndTime = '22:00';
+    if (isDingTalkAllDayCfg(d)) {
+      d.dingTalkStartTime = '00:00';
+      d.dingTalkEndTime = '24:00';
+    } else {
+      if (!d.dingTalkStartTime) d.dingTalkStartTime = '00:00';
+      if (!d.dingTalkEndTime) d.dingTalkEndTime = '24:00';
+    }
     if (!d.dndStart) d.dndStart = '22:00';
     if (!d.dndEnd) d.dndEnd = '08:00';
     if (!d.didaTimeRange) d.didaTimeRange = 'all';
@@ -13483,7 +13505,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#setDidaFreq')) d.didaSyncIntervalSec = Number($('#setDidaFreq').value);
     // Yunxiao tab fields
     if ($('#setYxEp')) d.yunxiaoEndpoint = $('#setYxEp').value.trim();
-    if ($('#setYxTok')) { const v = $('#setYxTok').value.trim(); if (v) d.yunxiaoToken = v; }
+    if ($('#setYxTok')) {
+      const v = $('#setYxTok').value.trim();
+      if (v) d.yunxiaoToken = v;
+      if (!$('#setYxEp') && ui.yxConnMode !== 'custom') {
+        d.yunxiaoEndpoint = (v || d.yunxiaoToken || d.hasYunxiaoToken) ? OFFICIAL_YUNXIAO_MCP_URL : '';
+      }
+    }
     if ($('#setYxOrg')) d.yunxiaoOrgId = $('#setYxOrg').value.trim();
     if ($('#setInclYx')) d.includedYunxiaoProjects = $('#setInclYx').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
     if ($('#setYxScope')) d.yunxiaoScope = $('#setYxScope').value;
@@ -13724,7 +13752,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <h4 style="font-size:13px">云端 AI 助手（免环境 · 非开发主力工位）</h4>
               <p>配置一个大模型接口（OpenAI 或 Anthropic 兼容），产品/测试/运营同事无需安装 Git、Node 或命令行工具即可直接让 AI 处理任务。</p>
             </div>
-            <span class="s-nav-badge ${cloudSt?.ready ? 'is-ok' : 'is-err'}"><i class="s-dot ${cloudSt?.ready ? 'ok' : 'err'}"></i>${cloudSt?.ready ? '已就绪' : '待配置'}</span>
+            <span class="s-nav-badge ${cloudSt?.ready ? 'is-ok' : (readyStCnt === 0 ? 'is-warn' : '')}"><i class="s-dot ${cloudSt?.ready ? 'ok' : (readyStCnt === 0 ? 'warn' : 'muted')}"></i>${cloudSt?.ready ? '已就绪' : '未配置'}</span>
           </div>
           <div class="s-grid-2">
             <div class="s-field">
@@ -13881,33 +13909,45 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>
 
-        <div class="s-sec">
-          <h4>MCP 端点与认证凭据</h4>
-          <div class="s-grid-2">
-            <div class="s-field">
-              <label><span>滴答 MCP 端点 URL</span></label>
-              <input class="native-input" id="setDidaEp" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.didaEndpoint || 'https://mcp.dida365.com')}" />
+        ${(() => {
+          const customDidaEp = Boolean(cfg.didaEndpoint && !/^https:\/\/mcp\.dida365\.com\/?$/i.test(String(cfg.didaEndpoint).trim()));
+          const expandDidaAdv = customDidaEp || Boolean(cfg.hasDidaMcpHeaders || cfg.didaMcpHeaders);
+          return `<details class="s-sec" ${expandDidaAdv ? 'open' : ''}>
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-2);list-style:none;display:flex;align-items:center;justify-content:space-between">
+            <span>高级选项：自定义 MCP 端点与手动令牌</span>
+            <span style="font-size:11px;font-weight:400;color:var(--text-3)">${expandDidaAdv ? '已自定义' : '常规用户用上方一键登录即可'}</span>
+          </summary>
+          <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
+            <div class="s-grid-2">
+              <div class="s-field">
+                <label><span>滴答 MCP 端点 URL</span></label>
+                <input class="native-input" id="setDidaEp" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.didaEndpoint || 'https://mcp.dida365.com')}" />
+              </div>
+              <div class="s-field">
+                <label><span>Bearer Access Token</span></label>
+                <input class="native-input" id="setDidaTok" type="password" style="height:28px" value="${esc(cfg.didaToken || '')}" placeholder="${cfg.hasDidaToken ? '已保存令牌（留空保持不变）' : '留空则用上方浏览器一键授权'}" />
+              </div>
             </div>
             <div class="s-field">
-              <label><span>Bearer Access Token</span></label>
-              <input class="native-input" id="setDidaTok" type="password" style="height:28px" value="${esc(cfg.didaToken || '')}" placeholder="${cfg.hasDidaToken ? '已保存令牌（留空保持不变）' : '留空则用上方 OAuth 授权'}" />
+              <label><span>自定义 MCP 请求头（可选，JSON 或每行 Key: Value）</span></label>
+              <textarea class="native-ta" id="setDidaHdr" style="min-height:44px;font-family:var(--font-mono);font-size:11.5px" placeholder="${cfg.hasDidaMcpHeaders ? '已保存自定义请求头（留空保持不变）' : '例如：X-Api-Key: your-key'}">${esc(cfg.didaMcpHeaders || '')}</textarea>
             </div>
           </div>
-          <div class="s-field">
-            <label><span>自定义 MCP 请求头（可选，JSON 或每行 Key: Value）</span></label>
-            <textarea class="native-ta" id="setDidaHdr" style="min-height:44px;font-family:var(--font-mono);font-size:11.5px" placeholder="${cfg.hasDidaMcpHeaders ? '已保存自定义请求头（留空保持不变）' : '例如：X-Api-Key: your-key'}">${esc(cfg.didaMcpHeaders || '')}</textarea>
-          </div>
-        </div>`;
+        </details>`;
+        })()}`;
     } else if (ui.settingsTab === 'yunxiao') {
       const ts = yxSrc.lastSuccessAt ? ` · 最近同步 ${new Date(yxSrc.lastSuccessAt).toTimeString().slice(0, 8)}` : '';
       const yCats = cfg.yunxiaoCategories || ['Req', 'Task', 'Bug'];
       const yTime = cfg.yunxiaoTimeRange || 'all';
       const ySt = cfg.yunxiaoStatusScope || 'open';
+      const yxConnMode = ui.yxConnMode || (isYunxiaoCustomEndpoint(cfg.yunxiaoEndpoint) ? 'custom' : 'official');
+      const isYxOfficial = yxConnMode === 'official';
+      const yxHasToken = Boolean(cfg.hasYunxiaoToken || cfg.yunxiaoToken);
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>云效工作项接入与双向同步（Yunxiao MCP）</h4>
-            <p>支持自定义项目、工作项类型、人员归属、时间范围、状态、排序、分页上限、实时同步频率与双向写回。</p>
+            <h4>云效工作项接入与双向同步</h4>
+            <p>直接粘贴阿里云效个人访问令牌即可接入，也兼容自建、专有云或本地 MCP 网关。</p>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn" data-test-src="yunxiao">测试连接</button>
@@ -13921,15 +13961,75 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <strong><i class="s-dot err" style="margin-right:5px"></i>云效连接异常</strong>
                 <span>${esc(yxSrc.reason || yxSrc.lastError)}</span>
               </div>
-              <button class="btn primary" type="button" data-focus-setting="${/401|403|token|令牌|unauth/i.test((yxSrc.reason || '') + ' ' + (yxSrc.lastError || '')) ? 'setYxTok' : 'setYxEp'}" style="height:24px;font-size:11px;flex-shrink:0">定位修复</button>
+              <button class="btn primary" type="button" data-focus-setting="${/401|403|token|令牌|unauth/i.test((yxSrc.reason || '') + ' ' + (yxSrc.lastError || '')) ? 'setYxTok' : (isYxOfficial ? 'setYxTok' : 'setYxEp')}" style="height:24px;font-size:11px;flex-shrink:0">定位修复</button>
             </div>
           </div>` : ''}
         <div class="probe-card">
-          <div style="display:flex;justify-content:space-between">
-            <strong><i class="s-dot ${yxSrc.ready ? 'ok' : 'err'}" style="margin-right:6px"></i>${yxSrc.ready ? '云效连接正常' : '云效未就绪'}${esc(ts)}</strong>
-            <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-3)">${yxSrc.itemCount ? yxSrc.itemCount + ' 项工作项' : ''}</span>
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong><i class="s-dot ${yxSrc.ready ? 'ok' : (yxSrc.unconfigured ? 'muted' : 'err')}" style="margin-right:6px"></i>${yxSrc.ready ? '云效连接正常' : (yxSrc.unconfigured ? '云效尚未接入' : '云效未就绪')}${esc(ts)}</strong>
+            <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-3)">${yxSrc.itemCount ? yxSrc.itemCount + ' 项工作项' : (isYxOfficial ? '官方直连' : '自定义 MCP')}</span>
           </div>
-          <div style="color:var(--text-2);font-size:11.5px">${esc(yxSrc.detail || yxSrc.reason || '')}</div>
+          <div style="color:var(--text-2);font-size:11.5px;line-height:1.5">${esc(yxSrc.detail || yxSrc.reason || '')}</div>
+        </div>
+
+        <div class="s-sec">
+          <h4>接入方式与凭据</h4>
+          <div class="s-row">
+            <span>连接方式</span>
+            <div class="seg-native">
+              <button type="button" class="${isYxOfficial ? 'active' : ''}" data-set-yxmode="official">官方直连（推荐 · 令牌）</button>
+              <button type="button" class="${!isYxOfficial ? 'active' : ''}" data-set-yxmode="custom">自定义 MCP 网关</button>
+            </div>
+          </div>
+          ${isYxOfficial ? `
+            <div style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;background:var(--bg-2);border:1px solid var(--border)">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <strong style="font-size:12px;color:var(--text-1)">3 步快速接入云效（官方托管接口，无需本地插件）</strong>
+                <button type="button" class="btn primary" id="btnOpenYxPatPage" style="height:26px;font-size:11.5px">打开浏览器获取云效令牌 ↗</button>
+              </div>
+              <div style="font-size:11.5px;color:var(--text-2);line-height:1.6">
+                1. 点击上方按钮在浏览器打开阿里云效「个人访问令牌」页面并登录<br/>
+                2. 点击「新建令牌」，权限勾选 <strong>组织管理（只读）</strong>、<strong>项目协作（读写）</strong>（如需查看 MR / 流水线状态可加选代码管理、流水线只读）<br/>
+                3. 复制生成的 <code style="font-family:var(--font-mono)">pt-...</code> 令牌粘贴到下方，点「保存并测试连接」即可
+              </div>
+            </div>
+            <div class="s-grid-2">
+              <div class="s-field">
+                <label><span>云效个人访问令牌（PAT）</span></label>
+                <input class="native-input" id="setYxTok" type="password" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoToken || '')}" placeholder="${cfg.hasYunxiaoToken ? '已保存令牌（留空保持不变）' : '粘贴 pt-... 开头的个人访问令牌'}" />
+              </div>
+              <div class="s-field">
+                <label><span>组织 ID（留空自动识别）</span></label>
+                <input class="native-input" id="setYxOrg" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoOrgId || '')}" placeholder="自动识别" />
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn primary" data-test-src="yunxiao" style="height:26px;font-size:11.5px">保存并测试连接</button>
+              ${yxHasToken ? `<button type="button" class="btn danger" id="btnClearYxTok" style="height:26px;font-size:11.5px">清除已存令牌</button>` : ''}
+              <span style="font-size:11px;color:var(--text-3)">端点：${esc(OFFICIAL_YUNXIAO_MCP_URL)}</span>
+            </div>
+          ` : `
+            <div class="s-field">
+              <label><span>云效 MCP 端点 URL</span></label>
+              <input class="native-input" id="setYxEp" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoEndpoint || '')}" placeholder="如专有云 https://<org>.devops.aliyuncs.com/ai/mcp 或本地代理网关地址" />
+              <div style="font-size:11px;color:var(--text-3);margin-top:3px">兼容专有云 Region 端点、标准独立云效 MCP 服务及本地代理网关（如 Magpie，自动适配工具名前缀）。</div>
+            </div>
+            <div class="s-grid-2">
+              <div class="s-field">
+                <label><span>云效访问令牌 / Token（本地代理网关可留空）</span></label>
+                <input class="native-input" id="setYxTok" type="password" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoToken || '')}" placeholder="${cfg.hasYunxiaoToken ? '已保存令牌（留空保持不变）' : '使用免鉴权本地网关时可留空'}" />
+              </div>
+              <div class="s-field">
+                <label><span>组织 ID（留空自动识别）</span></label>
+                <input class="native-input" id="setYxOrg" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoOrgId || '')}" placeholder="自动识别" />
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn primary" data-test-src="yunxiao" style="height:26px;font-size:11.5px">保存并测试连接</button>
+              <button type="button" class="btn" id="btnOpenYxPatPage" style="height:26px;font-size:11.5px">打开云效令牌页 ↗</button>
+              ${yxHasToken ? `<button type="button" class="btn danger" id="btnClearYxTok" style="height:26px;font-size:11.5px">清除已存令牌</button>` : ''}
+            </div>
+          `}
         </div>
 
         <div class="s-sec">
@@ -14044,25 +14144,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <input class="native-input" id="setYxPrio" style="height:28px" value="${esc((cfg.yunxiaoPriorities || []).join(', '))}" placeholder="逗号分隔，留空=全部" />
             </div>
           </div>
-        </div>
-
-        <div class="s-sec">
-          <h4>MCP 端点与凭据</h4>
-          <div class="s-field">
-            <label><span>云效 MCP 端点 URL</span></label>
-            <input class="native-input" id="setYxEp" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoEndpoint || '')}" placeholder="如：https://your-yunxiao-mcp-endpoint 或本地 MCP 网关地址" />
-          </div>
-          <div class="s-grid-2">
-            <div class="s-field">
-              <label><span>云效访问令牌 / Token（直连可选）</span></label>
-              <input class="native-input" id="setYxTok" type="password" style="height:28px" value="${esc(cfg.yunxiaoToken || '')}" placeholder="${cfg.hasYunxiaoToken ? '已保存令牌（留空保持不变）' : '使用本地 MCP 网关时可留空'}" />
-            </div>
-            <div class="s-field">
-              <label><span>组织 ID（留空自动识别）</span></label>
-              <input class="native-input" id="setYxOrg" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoOrgId || '')}" placeholder="自动识别" />
-            </div>
-          </div>
-          ${(cfg.hasYunxiaoToken || cfg.yunxiaoToken) ? `<div><button class="btn danger" id="btnClearYxTok" style="height:24px;font-size:11px">清除已存云效令牌</button></div>` : ''}
         </div>`;
     } else if (ui.settingsTab === 'dingtalk') {
       const mode = cfg.dingTalkMode === 'mcp' ? 'mcp' : 'native_dws';
@@ -14090,7 +14171,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? (!dwsInstalled ? `当前电脑未检测到 ${dwsBinLbl}，可点下方「一键下载安装 dws」自动从官方镜像安装并引导扫码。`
           : dwsChecking ? '正在后台校验本机 dws 登录态，马上就绪…'
           : !dwsReady ? (dwsSt?.reason || '已检测到 dws 组件，点击「扫码登录钉钉」在浏览器完成扫码授权后即自动启用实时收消息。')
-          : (rt?.lastError || `${dwsSt?.corpName ? dwsSt.corpName + ' · ' : ''}生效规则：${rt?.scheduleText || '周一至周五 09:00–22:00'} · 已智能判定 ${rt?.handledCount || 0} 条，建单 ${rt?.createdCount || 0} 条${rt?.agentEngine ? ' · 引擎：' + rt.agentEngine : ''}${rt?.lastSyncAt ? ' · 上次巡检 ' + rt.lastSyncAt : ''}`))
+          : (rt?.lastError || `${dwsSt?.corpName ? dwsSt.corpName + ' · ' : ''}生效规则：${rt?.scheduleText || '周一至周五 全天'} · 已智能判定 ${rt?.handledCount || 0} 条，建单 ${rt?.createdCount || 0} 条${rt?.agentEngine ? ' · 引擎：' + rt.agentEngine : ''}${rt?.lastSyncAt ? ' · 上次巡检 ' + rt.lastSyncAt : ''}`))
         : (dtSrc.detail || dtSrc.reason || '');
       const actTagMap = { create: '已建待办', progress: '更新进展', complete: '自动闭环', skip: '智能跳过' };
       const dtIssues = (rt?.issues || []).filter(x => !(x.code === 'dws_missing' && x.severity === 'warn'));
@@ -14163,14 +14244,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${dayDefs.map(([num, lbl]) => `<button class="chip-toggle ${activeDays.includes(num) ? 'on' : ''}" type="button" data-dt-day="${num}">${lbl}</button>`).join('')}
             </div>
           </div>
-          <div class="s-row">
-            <span>每日生效时段</span>
-            <div style="display:flex;align-items:center;gap:6px">
-              <input class="native-input" id="setDtStart" style="width:76px;height:26px;font-size:11.5px;font-family:var(--font-mono)" value="${esc(cfg.dingTalkStartTime || '09:00')}" placeholder="09:00" />
-              <span>–</span>
-              <input class="native-input" id="setDtEnd" style="width:76px;height:26px;font-size:11.5px;font-family:var(--font-mono)" value="${esc(cfg.dingTalkEndTime || '22:00')}" placeholder="22:00" />
-            </div>
-          </div>
+          ${(() => {
+            const isDtAllDay = isDingTalkAllDayCfg(cfg);
+            return `<div class="s-row">
+              <span>每日生效时段</span>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+                <div class="seg-native">
+                  <button type="button" class="${isDtAllDay ? 'active' : ''}" data-dt-time-mode="allday">全天</button>
+                  <button type="button" class="${!isDtAllDay ? 'active' : ''}" data-dt-time-mode="custom">自定义时段</button>
+                </div>
+                ${!isDtAllDay ? `
+                <div style="display:flex;align-items:center;gap:6px">
+                  <input class="native-input" id="setDtStart" style="width:72px;height:26px;font-size:11.5px;font-family:var(--font-mono);text-align:center" value="${esc(cfg.dingTalkStartTime || '09:00')}" placeholder="09:00" />
+                  <span>–</span>
+                  <input class="native-input" id="setDtEnd" style="width:72px;height:26px;font-size:11.5px;font-family:var(--font-mono);text-align:center" value="${esc(cfg.dingTalkEndTime || '22:00')}" placeholder="22:00" />
+                </div>` : ''}
+              </div>
+            </div>`;
+          })()}
           <div class="s-row"><span>@我 消息全天候生效（周末及非生效时段仍立即判定）</span><button class="sw ${cfg.dingTalkAtMeAlways !== false ? 'on' : ''}" id="setDtAtMeAlways" type="button"></button></div>
         </div>
         <div class="s-sec">
@@ -14249,7 +14340,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="s-grid-2">
             <div class="s-field">
               <label><span>自定义 API Base URL（可选）</span></label>
-              <input class="native-input" id="setPolishBase" style="font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.polishBaseUrl || '')}" placeholder="留空自动复用本机 Claude / Codex" />
+              <input class="native-input" id="setPolishBase" style="font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.polishBaseUrl || '')}" placeholder="留空自动复用云端 AI 助手 / 自定义智能体 / 本机 CLI" />
             </div>
             <div class="s-field">
               <label><span>自定义模型名（可选）</span></label>
@@ -14258,7 +14349,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
           <div class="s-field">
             <label><span>自定义 API Key（可选，留空保持不变）</span></label>
-            <input class="native-input" id="setPolishKey" type="password" value="${esc(cfg.polishApiKey || '')}" placeholder="${cfg.hasPolishApiKey ? '已保存 API Key（留空保持不变）' : '使用本机 Claude / Codex 时免填'}" />
+            <input class="native-input" id="setPolishKey" type="password" value="${esc(cfg.polishApiKey || '')}" placeholder="${cfg.hasPolishApiKey ? '已保存 API Key（留空保持不变）' : '复用云端 AI 助手或本机 CLI 时免填'}" />
           </div>
         </div>
         ${mode === 'mcp' ? `
@@ -19423,6 +19514,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.settingsDraft.dingTalkActiveDays = dtPreset.dataset.dtDaysPreset === 'everyday' ? [1, 2, 3, 4, 5, 6, 7] : [1, 2, 3, 4, 5];
       renderSettingsModal(); return;
     }
+    const dtTimeMode = e.target.closest('[data-dt-time-mode]');
+    if (dtTimeMode) {
+      captureActiveSettingsTab();
+      if (dtTimeMode.dataset.dtTimeMode === 'allday') {
+        if (!isDingTalkAllDayCfg(ui.settingsDraft)) {
+          ui._dtLastCustomStart = ui.settingsDraft.dingTalkStartTime || '09:00';
+          ui._dtLastCustomEnd = ui.settingsDraft.dingTalkEndTime || '22:00';
+        }
+        ui.settingsDraft.dingTalkStartTime = '00:00';
+        ui.settingsDraft.dingTalkEndTime = '24:00';
+      } else {
+        if (isDingTalkAllDayCfg(ui.settingsDraft)) {
+          ui.settingsDraft.dingTalkStartTime = ui._dtLastCustomStart || '09:00';
+          ui.settingsDraft.dingTalkEndTime = ui._dtLastCustomEnd || '22:00';
+        }
+      }
+      renderSettingsModal(); return;
+    }
     if (id === 'setDtAtMeAlways') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkAtMeAlways = ui.settingsDraft.dingTalkAtMeAlways === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchDirect') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchDirect = ui.settingsDraft.dingTalkWatchDirect === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchGroup') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchGroup = ui.settingsDraft.dingTalkWatchGroup === false; renderSettingsModal(); return; }
@@ -19650,7 +19759,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnClearDidaTok') { if (await saveCurrentSettings(c => { c.didaToken = ''; c.hasDidaToken = false; c.didaTokenExpiresAt = ''; })) toast('已清除滴答令牌'); return; }
-    if (id === 'btnClearYxTok') { if (await saveCurrentSettings(c => { c.yunxiaoToken = ''; c.hasYunxiaoToken = false; })) toast('已清除云效令牌'); return; }
+    const setYxMode = e.target.closest('[data-set-yxmode]');
+    if (setYxMode) {
+      captureActiveSettingsTab();
+      const targetMode = setYxMode.dataset.setYxmode;
+      ui.yxConnMode = targetMode;
+      if (targetMode === 'official') {
+        if (isYunxiaoCustomEndpoint(ui.settingsDraft.yunxiaoEndpoint)) {
+          ui._yxLastCustomEp = ui.settingsDraft.yunxiaoEndpoint;
+        }
+        ui.settingsDraft.yunxiaoEndpoint = (ui.settingsDraft.yunxiaoToken || ui.settingsDraft.hasYunxiaoToken) ? OFFICIAL_YUNXIAO_MCP_URL : '';
+      } else {
+        if (!isYunxiaoCustomEndpoint(ui.settingsDraft.yunxiaoEndpoint)) {
+          ui.settingsDraft.yunxiaoEndpoint = ui._yxLastCustomEp || '';
+        }
+      }
+      renderSettingsModal();
+      return;
+    }
+    if (id === 'btnOpenYxPatPage') {
+      callBackend('openUrl', { url: OFFICIAL_YUNXIAO_PAT_URL })
+        .then(() => {
+          toast('已打开云效个人访问令牌页面，复制 pt-... 令牌后粘贴到输入框即可');
+          setTimeout(() => $('#setYxTok')?.focus(), 120);
+        })
+        .catch(() => {
+          copyTextSafe(OFFICIAL_YUNXIAO_PAT_URL).catch(() => {});
+          toast('未能自动唤起浏览器，已复制令牌页链接，请粘贴到浏览器打开');
+        });
+      return;
+    }
+    if (id === 'btnClearYxTok') {
+      if (await saveCurrentSettings(c => {
+        c.yunxiaoToken = '';
+        c.hasYunxiaoToken = false;
+        if (!isYunxiaoCustomEndpoint(c.yunxiaoEndpoint)) c.yunxiaoEndpoint = '';
+      })) toast('已清除云效令牌');
+      return;
+    }
     const testSrc = e.target.closest('[data-test-src]');
     if (testSrc) {
       const srcId = testSrc.dataset.testSrc;
@@ -19660,6 +19806,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         try {
           const res = await callBackend('testSourceConnection', { sourceId: srcId });
           toast(res?.ready ? `连接成功：${res.detail || '就绪'}` : `连接未就绪：${res?.reason || '请检查端点与令牌'}`);
+          if (srcId === 'yunxiao' && res?.ready) ui.yxStatusesCatalog = null;
           await refreshSnapshot();
           if ($('#settingsModal').classList.contains('open')) renderSettingsModal();
         } catch (err) {

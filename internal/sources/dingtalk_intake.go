@@ -409,10 +409,38 @@ func parseHHMMMinutes(s string) (int, bool) {
 	}
 	h, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
 	m, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+	if err1 != nil || err2 != nil || m < 0 || m > 59 {
+		return 0, false
+	}
+	if h == 24 && m == 0 {
+		return 24 * 60, true
+	}
+	if h < 0 || h > 23 {
 		return 0, false
 	}
 	return h*60 + m, true
+}
+
+// IsDingTalkAllDayWindow reports whether the configured start/end time represents a full 24-hour window.
+// Supports default ("00:00"-"24:00"), empty values, equal start/end ("00:00"-"00:00"), and legacy "00:00"-"23:59".
+func IsDingTalkAllDayWindow(start, end string) bool {
+	st := strings.TrimSpace(start)
+	et := strings.TrimSpace(end)
+	if st == "" && et == "" {
+		return true
+	}
+	startMin, ok1 := parseHHMMMinutes(fallbackStr(st, "00:00"))
+	endMin, ok2 := parseHHMMMinutes(fallbackStr(et, "24:00"))
+	if !ok1 || !ok2 {
+		return true
+	}
+	if startMin == endMin {
+		return true
+	}
+	if startMin == 0 && (endMin == 24*60 || endMin == 23*60+59) {
+		return true
+	}
+	return false
 }
 
 // IsDingTalkActiveTime evaluates whether `now` falls inside the user-configured DingTalk active weekdays and hours.
@@ -437,13 +465,13 @@ func IsDingTalkActiveTime(cfg domain.AppSettings, now time.Time) bool {
 	if !dayMatch {
 		return false
 	}
-	startMin, ok1 := parseHHMMMinutes(fallbackStr(cfg.DingTalkStartTime, "09:00"))
-	endMin, ok2 := parseHHMMMinutes(fallbackStr(cfg.DingTalkEndTime, "22:00"))
-	if !ok1 || !ok2 {
+	if IsDingTalkAllDayWindow(cfg.DingTalkStartTime, cfg.DingTalkEndTime) {
 		return true
 	}
-	if startMin == endMin {
-		return true // 00:00-00:00 means full 24 hours
+	startMin, ok1 := parseHHMMMinutes(fallbackStr(cfg.DingTalkStartTime, "00:00"))
+	endMin, ok2 := parseHHMMMinutes(fallbackStr(cfg.DingTalkEndTime, "24:00"))
+	if !ok1 || !ok2 {
+		return true
 	}
 	cur := local.Hour()*60 + local.Minute()
 	if startMin < endMin {
@@ -478,12 +506,18 @@ func FormatDingTalkScheduleSummary(cfg domain.AppSettings) string {
 		}
 		dayLabel = strings.Join(parts, "、")
 	}
-	st := fallbackStr(cfg.DingTalkStartTime, "09:00")
-	et := fallbackStr(cfg.DingTalkEndTime, "22:00")
 	suffix := ""
 	if cfg.DingTalkAtMeAlways {
 		suffix = "（@我全天候）"
 	}
+	if IsDingTalkAllDayWindow(cfg.DingTalkStartTime, cfg.DingTalkEndTime) {
+		if len(daySet) == 7 {
+			return "每天 全天"
+		}
+		return fmt.Sprintf("%s 全天%s", dayLabel, suffix)
+	}
+	st := fallbackStr(cfg.DingTalkStartTime, "00:00")
+	et := fallbackStr(cfg.DingTalkEndTime, "24:00")
 	return fmt.Sprintf("%s %s–%s%s", dayLabel, st, et, suffix)
 }
 

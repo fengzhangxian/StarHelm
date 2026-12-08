@@ -101,7 +101,7 @@ func FetchYunxiaoDevOpsStatus(ctx context.Context, cfg domain.AppSettings, task 
 		return out
 	}
 
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
 
 	orgID := strings.TrimSpace(task.SourceOrgID)
 	if orgID == "" {
@@ -1171,7 +1171,7 @@ func FetchYunxiaoCollabCandidates(ctx context.Context, cfg domain.AppSettings, s
 	scanCtx, cancel := context.WithTimeout(ctx, 16*time.Second)
 	defer cancel()
 
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
 	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
 	if orgID == "" {
 		orgRaw, err := client.CallTool(scanCtx, "yunxiao__get_current_organization_info", map[string]any{})

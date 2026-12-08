@@ -96,12 +96,15 @@ func clearCachedMCPSession(endpoint, bearer string, headers map[string]string, s
 	mcpSessionCacheMu.Unlock()
 }
 
+var mcpToolPrefixPref sync.Map // endpoint -> bool (true = keep prefix, false = strip prefix)
+
 // MCPClient is a minimal, thread-safe Streamable HTTP MCP JSON-RPC 2.0 client.
 type MCPClient struct {
-	endpoint   string
-	bearer     string
-	headers    map[string]string
-	httpClient *http.Client
+	endpoint        string
+	bearer          string
+	headers         map[string]string
+	stripToolPrefix string
+	httpClient      *http.Client
 
 	mu        sync.Mutex
 	initMu    sync.Mutex
@@ -128,6 +131,26 @@ func (c *MCPClient) WithHeaders(hdrs map[string]string) *MCPClient {
 		c.headers = hdrs
 	}
 	return c
+}
+
+// WithStripToolPrefix instructs CallTool to prefer unprefixed tool names (e.g. "search_workitems" instead of
+// "yunxiao__search_workitems") for direct/standalone MCP servers, with automatic fallback to the prefixed name.
+func (c *MCPClient) WithStripToolPrefix(prefix string) *MCPClient {
+	c.stripToolPrefix = strings.TrimSpace(prefix)
+	return c
+}
+
+func isMCPToolNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "tool not found") ||
+		strings.Contains(low, "unknown tool") ||
+		(strings.Contains(low, "not found") && strings.Contains(low, "tool")) ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "-32601") ||
+		strings.Contains(low, "method not found")
 }
 
 // Ping verifies MCP initialize handshake succeeds against the configured endpoint.
@@ -170,7 +193,39 @@ func isMutatingMCPTool(toolName string) bool {
 }
 
 // CallTool initializes an MCP session if needed and invokes tools/call, returning the concatenated text content.
+// When WithStripToolPrefix is configured (for non-Magpie / direct official MCP endpoints), it automatically adapts
+// between unprefixed tool names ("search_workitems") and prefixed names ("yunxiao__search_workitems").
 func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map[string]any) (string, error) {
+	if c.stripToolPrefix == "" || !strings.HasPrefix(toolName, c.stripToolPrefix) {
+		return c.callToolDirect(ctx, toolName, arguments)
+	}
+	stripped := strings.TrimPrefix(toolName, c.stripToolPrefix)
+	keepPrefix := false
+	if v, ok := mcpToolPrefixPref.Load(c.endpoint); ok {
+		if b, okB := v.(bool); okB {
+			keepPrefix = b
+		}
+	}
+	primary, secondary := stripped, toolName
+	if keepPrefix {
+		primary, secondary = toolName, stripped
+	}
+	out, err := c.callToolDirect(ctx, primary, arguments)
+	if err == nil {
+		return out, nil
+	}
+	if !isMCPToolNotFoundErr(err) || ctx.Err() != nil {
+		return out, err
+	}
+	out2, err2 := c.callToolDirect(ctx, secondary, arguments)
+	if err2 == nil {
+		mcpToolPrefixPref.Store(c.endpoint, !keepPrefix)
+		return out2, nil
+	}
+	return out, err
+}
+
+func (c *MCPClient) callToolDirect(ctx context.Context, toolName string, arguments map[string]any) (string, error) {
 	if c.endpoint == "" {
 		return "", errors.New("mcp: endpoint is empty")
 	}

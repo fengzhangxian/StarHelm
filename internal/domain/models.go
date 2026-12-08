@@ -99,6 +99,12 @@ const (
 	SourceDingTalkDida  SourceKind = "dingtalk_dida"
 	SourceYunxiao       SourceKind = "yunxiao"
 	SourceLocal         SourceKind = "local"
+
+	// OfficialYunxiaoMCPEndpoint is Alibaba Cloud Yunxiao's hosted Streamable HTTP MCP service
+	// (no local Magpie or Node.js gateway required; authenticates directly with a Yunxiao PAT).
+	OfficialYunxiaoMCPEndpoint = "https://openapi-rdc.aliyuncs.com/ai/mcp"
+	// OfficialYunxiaoPATURL is the official Yunxiao Personal Access Token management page.
+	OfficialYunxiaoPATURL = "https://account-devops.aliyun.com/settings/personalAccessToken"
 )
 
 // TaskField holds structured key/value context parsed from source descriptions.
@@ -644,8 +650,8 @@ type AppSettings struct {
 	YunxiaoOrgID         string                        `json:"yunxiaoOrgId,omitempty"`
 	DingTalkMode           string                        `json:"dingTalkMode,omitempty"` // native_dws | t3_dida | mcp
 	DingTalkActiveDays     []int                         `json:"dingTalkActiveDays,omitempty"`     // 1=Mon..7=Sun
-	DingTalkStartTime      string                        `json:"dingTalkStartTime,omitempty"`      // "09:00"
-	DingTalkEndTime        string                        `json:"dingTalkEndTime,omitempty"`        // "22:00"
+	DingTalkStartTime      string                        `json:"dingTalkStartTime,omitempty"`      // "00:00" (00:00-24:00 = all day)
+	DingTalkEndTime        string                        `json:"dingTalkEndTime,omitempty"`        // "24:00" (00:00-24:00 = all day)
 	DingTalkAtMeAlways     bool                          `json:"dingTalkAtMeAlways"`               // allow @me 24/7 outside active schedule
 	DingTalkAgentStation   string                        `json:"dingTalkAgentStation,omitempty"`   // "" (auto) | claude | codex | agy | api
 	DingTalkWatchDirect      bool                          `json:"dingTalkWatchDirect"`              // monitor direct messages
@@ -757,8 +763,8 @@ func DefaultSettings() AppSettings {
 		YunxiaoEndpoint:        "",
 		DingTalkMode:           "native_dws",
 		DingTalkActiveDays:     []int{1, 2, 3, 4, 5},
-		DingTalkStartTime:      "09:00",
-		DingTalkEndTime:        "22:00",
+		DingTalkStartTime:      "00:00",
+		DingTalkEndTime:        "24:00",
 		DingTalkAtMeAlways:     true,
 		DingTalkAgentStation:   "",
 		DingTalkWatchDirect:      true,

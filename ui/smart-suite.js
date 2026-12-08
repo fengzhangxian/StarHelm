@@ -4316,6 +4316,44 @@
       }
       return;
     }
+    if (target.id === 'obOpenYxPatBtn') {
+      const patUrl = 'https://account-devops.aliyun.com/settings/personalAccessToken';
+      callBackend('openUrl', { url: patUrl })
+        .then(() => {
+          toast('已打开云效令牌页面，新建并复制 pt-... 令牌后粘贴到下方输入框即可');
+          setTimeout(() => $('#obYxTokenInput')?.focus(), 120);
+        })
+        .catch(() => {
+          toast('未能自动打开浏览器，请手动访问：' + patUrl, 'warn');
+        });
+      return;
+    }
+    if (target.id === 'obSaveYxTokenBtn') {
+      captureOnboardingInputs();
+      const tok = String($('#obYxTokenInput')?.value || '').trim();
+      if (!tok) {
+        toast('请先粘贴云效个人访问令牌（通常以 pt- 开头）', 'warn');
+        $('#obYxTokenInput')?.focus();
+        return;
+      }
+      await runGuarded('ob:saveYxTok', target, async () => {
+        try {
+          const curCfg = JSON.parse(JSON.stringify(core?.ui?.snap?.settings || {}));
+          curCfg.yunxiaoEndpoint = 'https://openapi-rdc.aliyuncs.com/ai/mcp';
+          curCfg.yunxiaoToken = tok;
+          const snap = await callBackend('saveSettings', curCfg);
+          if (snap) core?.setSnapshot(snap);
+          const res = await callBackend('testSourceConnection', { sourceId: 'yunxiao' });
+          const freshSnap = await callBackend('snapshot');
+          if (freshSnap) core?.setSnapshot(freshSnap);
+          toast(res?.ready ? '云效直连验证成功！' : ('云效未就绪：' + (res?.reason || '请检查令牌权限或有效性')), res?.ready ? undefined : 'warn');
+          renderOnboardingModal();
+        } catch (err) {
+          toast('保存云效令牌失败：' + errMsg(err), 'warn');
+        }
+      }, '验证中…');
+      return;
+    }
     if (target.id === 'obAddRepoBtn') {
       captureOnboardingInputs();
       await runGuarded('ob:addRepo', target, async () => {
@@ -4977,12 +5015,22 @@
             </div>` : ''}
         </div>
         ${featMap.yunxiaoSource ? `
-        <div class="ob-src-card">
-          <div class="ob-src-info">
-            <strong>云效需求 / 缺陷同步 · ${yxReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
-            <span>自动同步指派给你的云效工作项，验收完成后可一键流转状态并发表评论。</span>
+        <div class="ob-sub-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div class="ob-src-info">
+              <strong>云效需求 / 缺陷同步 · ${yxReady ? '<span style="color:var(--ok)">已就绪</span>' : '未连接'}</strong>
+              <span>打开浏览器复制云效个人访问令牌即可直连（无需本地插件），验收后可一键流转状态并评论。</span>
+            </div>
+            <div class="ob-src-acts">
+              ${!yxReady ? `<button type="button" class="btn primary" id="obOpenYxPatBtn">打开浏览器获取令牌 ↗</button>` : ''}
+              <button type="button" class="btn" data-ob-open-settings="yunxiao">${yxReady ? '查看配置' : '高级设置'}</button>
+            </div>
           </div>
-          <button type="button" class="btn" data-ob-open-settings="yunxiao">${yxReady ? '查看配置' : '去配置'}</button>
+          ${!yxReady ? `
+            <div style="display:flex;align-items:center;gap:6px;padding-top:4px;border-top:1px solid var(--line)">
+              <input class="native-input" id="obYxTokenInput" type="password" style="flex:1;height:28px;font-family:var(--font-mono);font-size:11.5px" placeholder="粘贴云效个人访问令牌（pt-...，勾选组织管理只读 + 项目协作读写）" />
+              <button type="button" class="btn primary" id="obSaveYxTokenBtn" style="height:28px;font-size:11.5px;flex-shrink:0">验证并保存</button>
+            </div>` : ''}
         </div>` : ''}`;
     } else {
       const testRes = S.obCloudTestRes;

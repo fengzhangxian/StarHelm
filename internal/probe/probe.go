@@ -1652,30 +1652,50 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 	}
 	yxURL := strings.TrimSpace(cfg.YunxiaoEndpoint)
 	if yxURL == "" {
-		yxURL = detectedYunxiaoURL
+		if strings.TrimSpace(cfg.YunxiaoToken) != "" {
+			yxURL = domain.OfficialYunxiaoMCPEndpoint
+		} else {
+			yxURL = detectedYunxiaoURL
+		}
 	}
+	yxLow := strings.ToLower(yxURL)
+	yxIsOfficial := strings.HasPrefix(yxLow, "https://openapi-rdc.aliyuncs.com/ai/mcp") ||
+		(strings.Contains(yxLow, ".devops.aliyuncs.com/ai/mcp") && strings.HasPrefix(yxLow, "https://"))
 
 	var sources []domain.SourceStatus
 
-	// 1. Yunxiao via custom MCP or local auto-discovered gateway (skipped cleanly when disabled or unconfigured)
+	// 1. Yunxiao via official hosted MCP (PAT) or custom/local MCP gateway (skipped cleanly when disabled or unconfigured)
 	yx := domain.SourceStatus{ID: "yunxiao", Name: "云效工作项", Endpoint: yxURL}
 	if !cfg.EffectiveFeatures().YunxiaoSource {
 		yx.Unconfigured = true
 		yx.Detail = "当前模式已关闭云效同步"
 	} else if yxURL == "" {
 		yx.Unconfigured = true
-		yx.Detail = "未接入（可选，如需同步云效可在「设置 → 云效」填写端点）"
-	} else if err := p.pingMCP(ctx, yxURL, cfg.YunxiaoToken, ""); err != nil {
-		errLow := strings.ToLower(err.Error())
-		if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "forbidden") {
-			yx.Reason = "云效访问令牌无效或已过期，请在「设置 → 云效」更新访问令牌"
-		} else {
-			yx.Reason = fmt.Sprintf("云效连接未就绪：%v", err)
-		}
-		yx.LastError = err.Error()
+		yx.Detail = "未接入（可选，可在「设置 → 云效」打开浏览器获取个人访问令牌粘贴直连）"
+	} else if yxIsOfficial && strings.TrimSpace(cfg.YunxiaoToken) == "" {
+		yx.Unconfigured = true
+		yx.Detail = "尚未填写个人访问令牌，可在「设置 → 云效」一键打开浏览器获取后粘贴"
 	} else {
-		yx.Ready = true
-		yx.Detail = "云效 MCP 连通正常"
+		yxExtraHdr := ""
+		if tok := strings.TrimSpace(cfg.YunxiaoToken); tok != "" {
+			yxExtraHdr = "X-Yunxiao-Token: " + tok
+		}
+		if err := p.pingMCP(ctx, yxURL, cfg.YunxiaoToken, yxExtraHdr); err != nil {
+			errLow := strings.ToLower(err.Error())
+			if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "forbidden") {
+				yx.Reason = "云效个人访问令牌无效或已过期，请在「设置 → 云效」重新获取并粘贴令牌"
+			} else {
+				yx.Reason = fmt.Sprintf("云效连接未就绪：%v", err)
+			}
+			yx.LastError = err.Error()
+		} else {
+			yx.Ready = true
+			if yxIsOfficial {
+				yx.Detail = "云效官方 MCP 连通正常（个人访问令牌直连）"
+			} else {
+				yx.Detail = "云效 MCP 网关连通正常"
+			}
+		}
 	}
 	sources = append(sources, yx)
 
@@ -1807,11 +1827,27 @@ func (p *Prober) pingMCP(ctx context.Context, endpoint, bearer, extraHeaders str
 		return err
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}()
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	trimmed := strings.TrimSpace(string(bodyBytes))
 	if resp.StatusCode >= 400 {
+		if trimmed != "" && len(trimmed) <= 180 {
+			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, trimmed)
+		}
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	// Some MCP servers return HTTP 200 with a JSON-RPC error payload (e.g. -32001 Unauthorized).
+	if strings.HasPrefix(trimmed, "{") {
+		var rpcErrCheck struct {
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(trimmed), &rpcErrCheck) == nil && rpcErrCheck.Error != nil {
+			return fmt.Errorf("RPC %d: %s", rpcErrCheck.Error.Code, rpcErrCheck.Error.Message)
+		}
 	}
 	return nil
 }
@@ -1847,9 +1883,16 @@ func DiscoverLocalMCPEndpoints() (didaURL, yunxiaoURL string) {
 			}
 		}
 		if yunxiaoURL == "" {
+			if sv, ok := servers["yunxiao"].(map[string]any); ok {
+				if u, ok := sv["url"].(string); ok && strings.TrimSpace(u) != "" {
+					yunxiaoURL = strings.TrimSpace(u)
+				}
+			}
+		}
+		if yunxiaoURL == "" {
 			if sv, ok := servers["magpie"].(map[string]any); ok {
-				if u, ok := sv["url"].(string); ok && u != "" {
-					yunxiaoURL = u
+				if u, ok := sv["url"].(string); ok && strings.TrimSpace(u) != "" {
+					yunxiaoURL = strings.TrimSpace(u)
 				}
 			}
 		}

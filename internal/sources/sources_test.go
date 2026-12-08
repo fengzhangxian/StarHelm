@@ -446,6 +446,29 @@ func TestDingTalkNativeScheduleFilterAndTriage(t *testing.T) {
 		t.Fatalf("expected Saturday 19:38 to be active when Saturday is selected")
 	}
 
+	// Default schedule window is all-day (00:00-24:00), and legacy 00:00-23:59 also covers 23:59:30 cleanly
+	defCfg := domain.DefaultSettings()
+	if !IsDingTalkAllDayWindow(defCfg.DingTalkStartTime, defCfg.DingTalkEndTime) {
+		t.Fatalf("expected DefaultSettings DingTalk window to be all-day, got %s-%s", defCfg.DingTalkStartTime, defCfg.DingTalkEndTime)
+	}
+	mon2359 := time.Date(2026, 11, 30, 23, 59, 30, 0, loc)
+	if !IsDingTalkActiveTime(defCfg, mon2359) {
+		t.Fatalf("expected default all-day window to include 23:59:30 on weekday")
+	}
+	legacyAllDay := defCfg
+	legacyAllDay.DingTalkActiveDays = []int{1, 2, 3, 4, 5, 6, 7}
+	legacyAllDay.DingTalkStartTime = "00:00"
+	legacyAllDay.DingTalkEndTime = "23:59"
+	if !IsDingTalkActiveTime(legacyAllDay, mon2359) {
+		t.Fatalf("expected legacy 00:00-23:59 window to cover 23:59:30 as all-day")
+	}
+	if got := FormatDingTalkScheduleSummary(legacyAllDay); got != "每天 全天" {
+		t.Fatalf("expected FormatDingTalkScheduleSummary = '每天 全天', got %q", got)
+	}
+	if got := FormatDingTalkScheduleSummary(defCfg); got != "周一至周五 全天（@我全天候）" {
+		t.Fatalf("expected weekday all-day summary, got %q", got)
+	}
+
 	// 2. Event filtering: @me passes on Saturday when DingTalkAtMeAlways=true, blocked when false
 	atMeta := DingTalkEventMeta{MsgID: "m1", CID: "cid1", ConvName: "研发沟通群", Sender: "Protea", Text: "@张工 看下推荐流"}
 	if eff, ok := ShouldAcceptDingTalkEvent("at-me", atMeta, cfg, nil, false, sat1938); !ok || eff != "at-me" {
@@ -2108,5 +2131,101 @@ func TestUpsertIncomingSkipsDeletedExternalTombstone(t *testing.T) {
 	}
 	if isNewMirror {
 		t.Fatalf("expected deleted dingtalk_dida task NOT to be resurrected as dida365")
+	}
+}
+
+func TestYunxiaoOfficialMCPDirectAndPrefixAdaptation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Official hosted endpoint resolution & unconfigured guard
+	cfgEmpty := domain.DefaultSettings()
+	cfgEmpty.YunxiaoEndpoint = domain.OfficialYunxiaoMCPEndpoint
+	if IsSourceConfigured(cfgEmpty, "yunxiao") {
+		t.Fatalf("expected official Yunxiao endpoint with empty token to report unconfigured")
+	}
+	cfgTokenOnly := domain.DefaultSettings()
+	cfgTokenOnly.YunxiaoToken = "pt-test-token-123"
+	if got := resolveYunxiaoEndpoint(cfgTokenOnly); got != domain.OfficialYunxiaoMCPEndpoint {
+		t.Fatalf("expected token-only config to resolve to OfficialYunxiaoMCPEndpoint, got %q", got)
+	}
+	if !IsSourceConfigured(cfgTokenOnly, "yunxiao") {
+		t.Fatalf("expected token-only Yunxiao config to report configured")
+	}
+
+	// 2. Direct / official hosted MCP server: expects unprefixed tool name + Authorization/X-Yunxiao-Token headers
+	var gotAuth, gotYxHdr, gotTool string
+	srvDirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess-direct-1")
+		if req.Method == "initialize" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		gotYxHdr = r.Header.Get("X-Yunxiao-Token")
+		gotTool = strAny(req.Params["name"])
+		if gotTool != "get_current_organization_info" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Tool not found"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"lastOrganization\":\"org_direct_1\"}"}]}}`))
+	}))
+	defer srvDirect.Close()
+
+	cliDirect := newYunxiaoMCPClient(srvDirect.URL, "pt-test-token-123", 5*time.Second)
+	raw, err := cliDirect.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
+	if err != nil {
+		t.Fatalf("direct unprefixed CallTool failed: %v", err)
+	}
+	if gotAuth != "Bearer pt-test-token-123" || gotYxHdr != "pt-test-token-123" || gotTool != "get_current_organization_info" {
+		t.Fatalf("unexpected direct request: auth=%q yxHdr=%q tool=%q", gotAuth, gotYxHdr, gotTool)
+	}
+	if !strings.Contains(raw, "org_direct_1") {
+		t.Fatalf("unexpected response payload: %q", raw)
+	}
+
+	// 3. Custom gateway (non-/magpie/ URL) that still requires yunxiao__ prefix -> automatic fallback & caching!
+	var calls []string
+	srvPrefixed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess-pref-1")
+		if req.Method == "initialize" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+			return
+		}
+		name := strAny(req.Params["name"])
+		calls = append(calls, name)
+		if name != "yunxiao__get_current_organization_info" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Unknown tool"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"lastOrganization\":\"org_pref_1\"}"}]}}`))
+	}))
+	defer srvPrefixed.Close()
+
+	cliPref := newYunxiaoMCPClient(srvPrefixed.URL, "", 5*time.Second)
+	raw2, err := cliPref.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
+	if err != nil || !strings.Contains(raw2, "org_pref_1") {
+		t.Fatalf("prefixed fallback CallTool failed: raw=%q err=%v", raw2, err)
+	}
+	// Second call must hit prefixed name immediately (cached per endpoint)
+	raw3, err := cliPref.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
+	if err != nil || !strings.Contains(raw3, "org_pref_1") {
+		t.Fatalf("second prefixed CallTool failed: raw=%q err=%v", raw3, err)
+	}
+	if len(calls) != 3 || calls[0] != "get_current_organization_info" || calls[1] != "yunxiao__get_current_organization_info" || calls[2] != "yunxiao__get_current_organization_info" {
+		t.Fatalf("expected [unprefixed, prefixed, cached-prefixed] calls, got %+v", calls)
 	}
 }

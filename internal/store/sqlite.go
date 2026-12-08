@@ -340,10 +340,10 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 		def.DingTalkActiveDays = []int{1, 2, 3, 4, 5}
 	}
 	if def.DingTalkStartTime == "" {
-		def.DingTalkStartTime = "09:00"
+		def.DingTalkStartTime = "00:00"
 	}
 	if def.DingTalkEndTime == "" {
-		def.DingTalkEndTime = "22:00"
+		def.DingTalkEndTime = "24:00"
 	}
 	if def.DingTalkFallbackMin < 0 {
 		def.DingTalkFallbackMin = 0

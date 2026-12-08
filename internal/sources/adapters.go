@@ -161,16 +161,43 @@ func resolveDidaEndpoint(cfg domain.AppSettings) string {
 	if ep := strings.TrimSpace(cfg.DidaEndpoint); ep != "" {
 		return ep
 	}
+	if strings.TrimSpace(cfg.DidaToken) != "" || strings.TrimSpace(cfg.DidaMCPHeaders) != "" {
+		return "https://mcp.dida365.com"
+	}
 	didaURL, _ := probe.DiscoverLocalMCPEndpoints()
 	return strings.TrimSpace(didaURL)
+}
+
+func isOfficialYunxiaoEndpoint(ep string) bool {
+	low := strings.ToLower(strings.TrimSpace(ep))
+	return strings.HasPrefix(low, "https://openapi-rdc.aliyuncs.com/ai/mcp") ||
+		(strings.Contains(low, ".devops.aliyuncs.com/ai/mcp") && strings.HasPrefix(low, "https://"))
 }
 
 func resolveYunxiaoEndpoint(cfg domain.AppSettings) string {
 	if ep := strings.TrimSpace(cfg.YunxiaoEndpoint); ep != "" {
 		return ep
 	}
+	if strings.TrimSpace(cfg.YunxiaoToken) != "" {
+		return domain.OfficialYunxiaoMCPEndpoint
+	}
 	_, yxURL := probe.DiscoverLocalMCPEndpoints()
 	return strings.TrimSpace(yxURL)
+}
+
+// newYunxiaoMCPClient creates an MCPClient compatible with BOTH Magpie local hub (yunxiao__ prefixed tools)
+// and Alibaba Cloud Yunxiao's official hosted MCP / standalone alibabacloud-devops-mcp-server (unprefixed tools + PAT).
+func newYunxiaoMCPClient(endpoint, token string, timeout time.Duration) *MCPClient {
+	ep := strings.TrimSpace(endpoint)
+	tok := strings.TrimSpace(token)
+	c := NewMCPClient(ep, tok, timeout)
+	if tok != "" {
+		c.WithHeaders(map[string]string{"X-Yunxiao-Token": tok})
+	}
+	if !strings.Contains(strings.ToLower(ep), "/magpie/") {
+		c.WithStripToolPrefix("yunxiao__")
+	}
+	return c
 }
 
 // IsSourceConfigured reports whether the user actually configured (or has local auto-discovered) credentials/endpoints
@@ -190,7 +217,14 @@ func IsSourceConfigured(cfg domain.AppSettings, adapterID string) bool {
 		if !cfg.EffectiveFeatures().YunxiaoSource {
 			return false
 		}
-		return resolveYunxiaoEndpoint(cfg) != ""
+		ep := resolveYunxiaoEndpoint(cfg)
+		if ep == "" {
+			return false
+		}
+		if isOfficialYunxiaoEndpoint(ep) {
+			return strings.TrimSpace(cfg.YunxiaoToken) != ""
+		}
+		return true
 	default:
 		return true
 	}
@@ -1295,7 +1329,7 @@ func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings
 	y.memberMu.Unlock()
 
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
 	raw, err := client.CallTool(ctx, "yunxiao__get_current_user", map[string]any{})
 	if err != nil {
 		return "", ""
@@ -1329,7 +1363,7 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 	if ep == "" {
 		return FetchResult{}, errors.New("云效 MCP 尚未配置（可选，可在「设置 → 云效」填写端点）")
 	}
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
 
 	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
 	if orgID == "" {
@@ -1556,7 +1590,7 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 // CreateRemoteTask creates a work item in Yunxiao for two-way sync.
 func (y *YunxiaoAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.Task, error) {
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
 
 	orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
 	if err != nil {
@@ -1715,7 +1749,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	if ep == "" {
 		return out
 	}
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 
 	orgID := strings.TrimSpace(parent.SourceOrgID)
 	if orgID == "" {
@@ -1954,7 +1988,7 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	if ep == "" {
 		return CreateLinkedWorkItemResult{}, errors.New("未配置云效 MCP")
 	}
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 20*time.Second)
 
 	orgID := strings.TrimSpace(parent.SourceOrgID)
 	if orgID == "" {
@@ -2155,7 +2189,7 @@ func (y *YunxiaoAdapter) LinkWorkItemDependency(ctx context.Context, cfg domain.
 	if ep == "" || orgID == "" || dependentID == "" || prerequisiteID == "" || dependentID == prerequisiteID {
 		return nil
 	}
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
 	_, err := client.CallTool(ctx, "yunxiao__create_workitem_relation_record", map[string]any{
 		"organizationId":    orgID,
 		"workItemId":        dependentID,
@@ -2172,7 +2206,7 @@ func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg d
 	if ep == "" || len(children) == 0 {
 		return res
 	}
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
 	if orgID == "" {
 		for _, ch := range children {
 			if strings.TrimSpace(ch.YunxiaoOrgID) != "" {
@@ -2239,7 +2273,7 @@ func (y *YunxiaoAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSet
 		return nil
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
 	fields := map[string]any{
 		"subject":     task.Title,
 		"description": task.Description,
@@ -2268,7 +2302,7 @@ func (y *YunxiaoAdapter) FetchComments(ctx context.Context, cfg domain.AppSettin
 		return nil, nil
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 	curID, curName := y.currentUser(ctx, cfg)
 	raw, err := client.CallTool(ctx, "yunxiao__list_work_item_comments", map[string]any{
 		"organizationId": task.SourceOrgID,
@@ -2336,7 +2370,7 @@ func (y *YunxiaoAdapter) AddComment(ctx context.Context, cfg domain.AppSettings,
 		return domain.TaskComment{}, errors.New("缺少云效 organizationId 或 workItemId")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 	curID, curName := y.currentUser(ctx, cfg)
 	clean := strings.TrimSpace(content)
 	raw, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
@@ -2416,7 +2450,7 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+		client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 		if rawAtt, err := client.CallTool(ctx, "yunxiao__list_workitem_attachments", map[string]any{
 			"organizationId": task.SourceOrgID,
 			"workItemId":     task.ExternalID,
@@ -2462,7 +2496,7 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+		client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 		if rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
 			"organizationId": task.SourceOrgID,
 			"workItemId":     task.ExternalID,
@@ -2533,7 +2567,7 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 		if workItemTypeID == "" || task.SourceProjectID == "" {
 			return
 		}
-		client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+		client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 		if rawWF, err := client.CallTool(ctx, "yunxiao__get_work_item_workflow", map[string]any{
 			"organizationId": task.SourceOrgID,
 			"projectId":      task.SourceProjectID,
@@ -2652,7 +2686,7 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 	y.memberMu.Unlock()
 
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 	raw, err := client.CallTool(ctx, "yunxiao__search_workitems", map[string]any{
 		"organizationId": orgID,
 		"spaceId":        projectID,
@@ -2927,7 +2961,7 @@ func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSett
 		return "", "", errors.New("缺少云效组织或工作项信息，请重新同步任务后再试")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
 	if cleanNote := StripInternalStationTag(note); cleanNote != "" {
 		if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
 			"organizationId": task.SourceOrgID,
@@ -2963,7 +2997,7 @@ func (y *YunxiaoAdapter) WritebackWithStatus(ctx context.Context, cfg domain.App
 	if task.SourceOrgID == "" || task.ExternalID == "" {
 		return "", "", "", errors.New("缺少云效组织或工作项信息，请重新同步任务后再试")
 	}
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
 
 	cleanNote := StripInternalStationTag(note)
 	commented := cleanNote != ""
@@ -3017,7 +3051,7 @@ func (y *YunxiaoAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppS
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
 	rawWI, err := client.CallTool(qCtx, "yunxiao__get_work_item", map[string]any{
 		"organizationId": orgID,
 		"workItemId":     task.ExternalID,
@@ -3632,8 +3666,11 @@ func (y *YunxiaoAdapter) FetchWorkflowStatuses(ctx context.Context, cfg domain.A
 	}
 	y.memberMu.Unlock()
 
+	if !IsSourceConfigured(cfg, "yunxiao") {
+		return defaultYunxiaoStatuses()
+	}
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
 	if orgID == "" {
 		if orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{}); err == nil {
@@ -3676,7 +3713,7 @@ func (y *YunxiaoAdapter) FetchWorkflowStatuses(ctx context.Context, cfg domain.A
 		wg.Add(1)
 		go func(idx int, catKey, catLbl string) {
 			defer wg.Done()
-			cli := NewMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
+			cli := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 12*time.Second)
 			wtRaw, wErr := cli.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
 				"organizationId": orgID,
 				"projectId":      projID,

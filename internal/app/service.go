@@ -348,9 +348,6 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		ep := strings.TrimSpace(cfg.DidaEndpoint)
 		if ep == "" {
-			ep, _ = probe.DiscoverLocalMCPEndpoints()
-		}
-		if ep == "" {
 			ep = "https://mcp.dida365.com"
 		}
 		res, err := sources.AuthorizeDidaOAuthWithHooks(ctx, ep, desktop.OpenExternalURL, func(authURL string, openErr error) {

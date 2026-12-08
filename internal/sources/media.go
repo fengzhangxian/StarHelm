@@ -393,7 +393,7 @@ func ResolveYunxiaoFileURL(ctx context.Context, cfg domain.AppSettings, task dom
 		return "", "", errors.New("缺少云效组织 ID、工作项 ID 或文件 ID")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
-	client := NewMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 	raw, err := client.CallTool(ctx, "yunxiao__get_workitem_file", map[string]any{
 		"organizationId": task.SourceOrgID,
 		"workitemId":     task.ExternalID,
