@@ -2600,7 +2600,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function computeMatrixSig(list) {
     const activeMax = (ui.matrixMaxTaskId && list.some(t => t.id === ui.matrixMaxTaskId)) ? ui.matrixMaxTaskId : '';
-    return `${ui.matrixDensity || 'comfortable'}::${activeMax}::` + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}:${computeQueueSig(t)}`).join('|');
+    return `${ui.matrixDensity || 'comfortable'}::${activeMax}::` + list.map(t => `${t.id}:${t.st}:${t.stalled ? 1 : 0}:${t.bay}:${t.bayName || ''}:${t.title || ''}:${t.repo || ''}:${t.sessionId || ''}:${t.orcaPaneKey || ''}:${t.orcaSessionId || ''}:${t.orcaResumeCmd || ''}:${t.liveScreen ? 1 : 0}:${getMatrixPaneView(t)}:${t.activeCheckpoint?.id || ''}:${computeQueueSig(t)}`).join('|');
   }
 
   function computeSelectedTaskSig(t) {
@@ -2612,7 +2612,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const attSig = (t.attachments || []).map(a => `${a.id}:${a.delivered ? 1 : 0}`).join(',');
     const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
     const mediaSig = mediaList.map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
-    const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}`).join('|');
+    const subSig = (t.subtasks || []).map(s => `${s.id}:${s.title || ''}:${s.done ? 1 : 0}:${s.isHost ? 1 : 0}:${s.addedAt || ''}`).join('|');
     const splitCache = ensureSplitOriginCache();
     const originRec = getTaskSplitOrigin(t);
     const inferredChildren = getInferredSplitChildren(t);
@@ -2644,7 +2644,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.crossReviewStatus || '', (t.reviewFindings || []).length, t.reworkCount || 0,
       t.devOps ? `${t.devOps.mrStatus || ''}:${t.devOps.pipelineStatus || ''}:${t.devOps.checkedAt || ''}` : '',
       t.extraNotes, t.phase, t.stalled, t.endedFrom || '', t.writebackStatus, t.writebackError || '', t.lastError || '',
-      t.bay || '', t.bayName || '', t.sessionId || '', t.detachable ? 1 : 0,
+      t.bay || '', t.bayName || '', t.sessionId || '', t.orcaPaneKey || '', t.orcaSessionId || '', t.orcaResumeCmd || '', t.detachable ? 1 : 0,
+      t.st === 'review' ? (t.lastOutputAt || '') : '',
       t.workspacePath || '', t.repo || '', t.branchName || '',
       t.mode || '', t.model || '', t.effort || '', t.sandbox || '',
       (isLiveTermView && t.st === 'running') ? '' : t.summary, t.verifyResult, fileSig,
@@ -5008,10 +5009,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return hasTaskLiveScreen(t);
   }
 
+  function hasOrcaResumableSession(t) {
+    if (!t || t.bay !== 'orca') return false;
+    const sid = String(t.sessionId || '').trim();
+    if (sid.startsWith('orca_session_id:')) return false;
+    return Boolean(sid || String(t.orcaPaneKey || '').trim() || String(t.orcaResumeCmd || '').trim() || String(t.orcaSessionId || '').trim());
+  }
+
+  function getPendingAppendedSubtasks(t) {
+    if (!t || t.st !== 'review' || !Array.isArray(t.subtasks) || !t.subtasks.length) return [];
+    const lastOutMs = t.lastOutputAt ? Date.parse(t.lastOutputAt) : 0;
+    return t.subtasks.filter(s => {
+      if (!s || s.isHost || s.done || !s.addedAt) return false;
+      const addMs = Date.parse(s.addedAt);
+      if (!Number.isFinite(addMs)) return false;
+      return !Number.isFinite(lastOutMs) || lastOutMs <= 0 || addMs > lastOutMs;
+    });
+  }
+
   function canInteractUnifiedTerm(t) {
-    if (!t || t.st === 'inbox' || t.st === 'queued' || t.st === 'failed' || t.st === 'done' || t.st === 'cancelled' || t.st === 'archived') return false;
-    const isOrcaChat = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
-    if (t.bay === 'orca') return Boolean(t.sessionId) && !isOrcaChat;
+    if (!t || t.st === 'inbox' || t.st === 'queued' || t.st === 'shelved' || t.st === 'failed' || t.st === 'done' || t.st === 'cancelled' || t.st === 'archived') return false;
+    if (t.bay === 'orca') return hasOrcaResumableSession(t);
     if (isStationNativePTY(t.bay)) {
       if (t.st === 'running' || t.st === 'needs_me') return true;
       return Boolean(t.sessionId);
@@ -10918,15 +10936,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>`;
       } else {
+      const pendingAppendedSubs = getPendingAppendedSubtasks(t);
+      const hasPendingAppended = pendingAppendedSubs.length > 0;
+      const canInteractReviewTerm = canInteractUnifiedTerm(t);
       callout = `
         <div class="review-dock${drawerOpen ? ' is-open' : ''}" data-review-dock="${esc(t.id)}">
           <div class="review-dock-bar">
             <div class="review-dock-l">
-              <i class="s-dot ok" style="flex-shrink:0"></i>
-              <strong>执行完毕 · ${esc(tLbl('review'))}</strong>
-              <span class="review-dock-snip${hasSummary ? ' is-clickable' : ''}"${hasSummary ? ` data-open-outcome="${esc(t.id)}"` : ''} data-md-tip-task="${esc(t.id)}">${esc(cleanSnip)}</span>
+              <i class="s-dot ${hasPendingAppended ? 'warn pulse' : 'ok'}" style="flex-shrink:0"></i>
+              <strong>${hasPendingAppended ? `有 ${pendingAppendedSubs.length} 项追加待办未执行` : `执行完毕 · ${esc(tLbl('review'))}`}</strong>
+              <span class="review-dock-snip${hasSummary ? ' is-clickable' : ''}"${hasSummary ? ` data-open-outcome="${esc(t.id)}"` : ''} data-md-tip-task="${esc(t.id)}">${esc(hasPendingAppended ? pendingAppendedSubs.map(s => `「${s.title || s.id}」`).join('、') : cleanSnip)}</span>
             </div>
             <div class="review-dock-acts">
+              ${hasPendingAppended ? `<button type="button" class="btn primary" data-run-appended="${esc(t.id)}" title="唤醒原会话继续执行新追加的待办子任务">继续执行追加项 (${pendingAppendedSubs.length})</button>` : ''}
+              ${!hasPendingAppended && !canInteractReviewTerm ? `<button type="button" class="btn" data-toggle-review-drawer="${esc(t.id)}" title="展开补充意见并退回智能体继续执行">继续执行 / 重做</button>` : ''}
               ${window.StarHelmSmart?.renderReviewWorkbenchTrigger?.(t) || ''}
               ${(() => {
                 if (!isReleaseEligibleTask(t) || t.release?.deployMode || (Array.isArray(t.release?.sourceTaskIds) && t.release.sourceTaskIds.length > 0)) return '';
@@ -11142,7 +11165,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${(() => {
             const canInteractTerm = canInteractUnifiedTerm(t);
             if (isTermFocus && canInteractTerm) return '';
-            const canFollowUpReview = t.st === 'review' && !isTermFocus && t.detachable && !!t.sessionId && !isOrcaChatSession;
+            const canFollowUpReview = t.st === 'review' && !isTermFocus && t.detachable && (Boolean(t.sessionId) || hasOrcaResumableSession(t)) && !isOrcaChatSession;
             if (!(t.st === 'running' || t.st === 'needs_me' || t.st === 'queued' || t.st === 'paused' || canFollowUpReview)) return '';
             const stInfo = (ui.snap.stations || []).find(x => x.id === t.bay) || {};
             const liveModels = isHostSubAgentStation(t.bay) ? getStationModelsForSubAgent(stInfo, t.subAgent) : (stInfo.availableModels || []);
@@ -18567,10 +18590,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (focusFollowBtn) {
       const tid = focusFollowBtn.dataset.focusFollowup;
       if ($('#outcomeReaderModal')?.classList.contains('open')) closeModalLayer($('#outcomeReaderModal'));
-      const steer = $('#steerInput');
-      if (steer) {
-        steer.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        steer.focus();
+      const followInp = $('#termCmdInput') || $('#steerInput');
+      if (followInp) {
+        followInp.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        followInp.focus();
       } else {
         ui.reviewDrawerPref[tid] = true;
         renderFocus();
@@ -18990,6 +19013,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (res?.snapshot) setSnapshot(res.snapshot);
           toast(res?.hint || '回写重试成功');
         } catch (err) { toast('回写仍失败：' + (err?.message || err)); }
+      });
+      return;
+    }
+    const runAppendedBtn = e.target.closest('[data-run-appended]');
+    if (runAppendedBtn) {
+      const tid = runAppendedBtn.dataset.runAppended;
+      await runGuardedAction('lifecycle:' + tid, runAppendedBtn, async () => {
+        const curTask = (ui.snap?.tasks || []).find(x => x.id === tid);
+        const pendingSubs = getPendingAppendedSubtasks(curTask);
+        const taskMap = new Map((ui.snap?.tasks || []).map(x => [x.id, x]));
+        const subBlocks = pendingSubs.map((sub, i) => {
+          const sid = String(sub.id || sub.taskId || '').trim();
+          const real = taskMap.get(sid);
+          const title = String(sub.title || real?.title || sid).trim();
+          const desc = String(real?.description || '').trim();
+          return desc ? `${i + 1}. ${title}\n${desc}` : `${i + 1}. ${title}`;
+        });
+        const msg = subBlocks.length
+          ? `请继续执行以下新追加到本次会话的待办子任务：\n\n${subBlocks.join('\n\n')}\n\n完成后请汇总更新结果。`
+          : '请继续执行最新追加到执行清单中的待办子任务，并在完成后汇总结果。';
+        const canResumeViaSteer = Boolean(curTask?.detachable && (curTask?.sessionId || hasOrcaResumableSession(curTask)));
+        try {
+          const snap = canResumeViaSteer
+            ? await callBackend('sendSteer', { taskId: tid, text: msg, attachments: [] })
+            : await callBackend('reviewRework', { taskId: tid, feedback: msg, stationId: '' });
+          setSnapshot(snap);
+          toast('已唤醒原会话，正在执行追加的子任务');
+        } catch (err) {
+          toast('启动执行失败：' + (err?.message || err));
+        }
       });
       return;
     }

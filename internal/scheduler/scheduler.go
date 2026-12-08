@@ -7488,7 +7488,7 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 		} else {
 			return errors.New("当前任务暂无活跃会话句柄，无法实时发送指令")
 		}
-	} else if (t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved) && ((t.Detachable && (sid != "" || strings.TrimSpace(t.OrcaResumeCmd) != "" || strings.TrimSpace(t.OrcaSessionID) != "")) || s.hasLiveManagedPTY(taskID)) && !(t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:")) {
+	} else if (t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved) && ((t.Detachable && hasResumableHandle(t, sid)) || s.hasLiveManagedPTY(taskID)) && !(t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:")) {
 		// Seamlessly resume restart-recovered, paused, shelved, or completed review detachable sessions through PromoteQueue (§4.8 / G1)
 		nextOrd := s.nextQueueOrder(ctx)
 		var queuedOK bool
@@ -7500,6 +7500,7 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 			cur.Status = domain.StatusQueued
 			cur.ShelvedFrom = ""
 			cur.ShelvedAt = nil
+			cur.ShelvedUntil = nil
 			cur.ActiveRunID = ""
 			cur.NeedsMeSince = nil
 			cur.Phase = "排队续接中"
@@ -7523,7 +7524,7 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 			cur.ExtraNotes = mergeNotes(cur.ExtraNotes, text)
 			return true, nil
 		})
-		if t.Status == domain.StatusQueued && sid != "" {
+		if t.Status == domain.StatusQueued && hasResumableHandle(t, sid) {
 			s.mu.Lock()
 			s.pendingResumePrompt[taskID] = mergeNotes(s.pendingResumePrompt[taskID], text)
 			s.mu.Unlock()
@@ -8598,6 +8599,7 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 		cur.Status = domain.StatusQueued
 		cur.ShelvedFrom = ""
 		cur.ShelvedAt = nil
+		cur.ShelvedUntil = nil
 		cur.ActiveRunID = ""
 		cur.Phase = "退回排队"
 		cur.QueueOrder = nextOrd
@@ -8626,7 +8628,7 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 	}
 	s.resetAutoReopenBackoff(updated.ID)
 	s.clearReattachBackoff(updated.ID)
-	if updated.SessionID != "" {
+	if hasResumableHandle(updated, updated.SessionID) {
 		rp := fb
 		if rp == "" {
 			rp = "验收未通过，请结合当前工作区状态继续检查并完善本次任务。"
@@ -9255,6 +9257,30 @@ func (s *Scheduler) UnshelveTask(ctx context.Context, taskID, targetStatus strin
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return updated, nil
+}
+
+// hasResumableHandle reports whether task t carries a live session handle or preserved Orca recovery identity
+// (OrcaResumeCmd / OrcaSessionID / OrcaPaneKey) that can seamlessly resume or reopen its original session.
+func hasResumableHandle(t *domain.Task, sid string) bool {
+	if t == nil {
+		return false
+	}
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		sid = strings.TrimSpace(t.SessionID)
+	}
+	if t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:") {
+		return false
+	}
+	if sid != "" {
+		return true
+	}
+	if t.StationID == domain.StationOrca {
+		return strings.TrimSpace(t.OrcaResumeCmd) != "" ||
+			strings.TrimSpace(t.OrcaSessionID) != "" ||
+			strings.TrimSpace(t.OrcaPaneKey) != ""
+	}
+	return false
 }
 
 // recordTerminalTransition records the prior non-terminal status and exact completion/error timestamp

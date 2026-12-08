@@ -2656,8 +2656,13 @@ func (o *orcaSession) run() {
 		}})
 	}
 
-	// Re-attach directly to an existing Orca session when recovering after restart/reboot or sending rework/follow-up.
-	if existingSID := strings.TrimSpace(o.spec.ResumeSessionID); existingSID != "" {
+	// Re-attach directly to an existing Orca session when recovering after restart/reboot, unshelve, or sending rework/follow-up.
+	existingSID := strings.TrimSpace(o.spec.ResumeSessionID)
+	hasOrcaResumeTarget := existingSID != "" ||
+		strings.TrimSpace(o.spec.OrcaResumeCmd) != "" ||
+		strings.TrimSpace(o.spec.OrcaSessionID) != "" ||
+		strings.TrimSpace(o.spec.OrcaPaneKey) != ""
+	if hasOrcaResumeTarget {
 		rp := strings.TrimSpace(o.spec.ResumePrompt)
 		reattachNoPrompt := rp == ""
 		if strings.HasPrefix(existingSID, "orca_session_id:") {
@@ -3963,7 +3968,7 @@ func ResolveOrRecoverOrcaSession(ctx context.Context, exePath string, req OrcaRe
 	// Guard against Orca mid-restart / mid-update transient empty terminal list (`ok: true, terminals: []`):
 	// before assuming every terminal was closed and triggering Stage-2 reopen, re-check once after a brief settle
 	// and verify Orca runtime is actually ready/reachable.
-	if req.AllowReopen && len(terms) == 0 && (sid != "" || strings.TrimSpace(req.OrcaPaneKey) != "" || strings.TrimSpace(req.OrcaSessionID) != "") {
+	if req.AllowReopen && len(terms) == 0 && (sid != "" || strings.TrimSpace(req.OrcaPaneKey) != "" || strings.TrimSpace(req.OrcaSessionID) != "" || strings.TrimSpace(req.OrcaResumeCmd) != "") {
 		select {
 		case <-time.After(1500 * time.Millisecond):
 		case <-ctx.Done():

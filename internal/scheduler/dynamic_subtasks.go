@@ -426,9 +426,10 @@ func (s *Scheduler) deliverDynamicSubtaskNotice(ctx context.Context, t *domain.T
 		sid = strings.TrimSpace(h.SessionID())
 	}
 	isOrcaChat := t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:")
+	resumableHandle := hasResumableHandle(t, sid)
 
 	bufferResume := func() {
-		if sid == "" {
+		if !resumableHandle {
 			return
 		}
 		s.mu.Lock()
@@ -438,7 +439,7 @@ func (s *Scheduler) deliverDynamicSubtaskNotice(ctx context.Context, t *domain.T
 
 	switch t.Status {
 	case domain.StatusQueued:
-		if sid != "" {
+		if resumableHandle {
 			bufferResume()
 			if isAppend {
 				return "queued_updated", "已追加到排队续接任务，启动后将自动告知智能体"
@@ -470,7 +471,7 @@ func (s *Scheduler) deliverDynamicSubtaskNotice(ctx context.Context, t *domain.T
 			}
 		}
 		bufferResume()
-		if sid != "" {
+		if resumableHandle {
 			if isAppend {
 				return "recorded_only", "清单已更新，当前会话暂不可实时注入，已缓存待下次续接发送"
 			}
@@ -504,7 +505,8 @@ func (s *Scheduler) deliverDynamicSubtaskNotice(ctx context.Context, t *domain.T
 		if !shouldResume {
 			return "not_needed", "已从待验收清单移出并退回待派发"
 		}
-		if t.Detachable && sid != "" && !isOrcaChat {
+		canResume := !isOrcaChat && ((t.Detachable && resumableHandle) || s.hasLiveManagedPTY(t.ID))
+		if canResume {
 			// Hold promoteMu around setting pendingResumePrompt + committing StatusQueued so PromoteQueue never
 			// launches the resumed session before pendingResumePrompt is populated!
 			if !holdingPromoteLock {

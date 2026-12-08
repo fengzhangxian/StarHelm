@@ -632,7 +632,7 @@ func (s *Scheduler) SendLineReviewFeedback(ctx context.Context, taskID, filePath
 	if t.Status == domain.StatusReview || t.Status == domain.StatusShelved || t.Status == domain.StatusFailed {
 		sid := strings.TrimSpace(t.SessionID)
 		isOrcaChat := t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:")
-		canResume := !isOrcaChat && ((t.Detachable && (sid != "" || strings.TrimSpace(t.OrcaResumeCmd) != "" || strings.TrimSpace(t.OrcaSessionID) != "")) || s.hasLiveManagedPTY(taskID))
+		canResume := !isOrcaChat && ((t.Detachable && hasResumableHandle(t, sid)) || s.hasLiveManagedPTY(taskID))
 		if !canResume {
 			return s.ReviewRework(ctx, taskID, msg, "")
 		}

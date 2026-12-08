@@ -446,3 +446,86 @@ func TestHostPromotedArchiveUnarchiveEditAndCheckpointIsolation(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated attachment named spec.txt delivered=true, got %+v", attsAfter)
 	}
 }
+
+func TestAppendSubtaskToUnshelvedOrcaReviewTaskAutoResumes(t *testing.T) {
+	ctx := context.Background()
+	var capturedSpec agents.RunSpec
+	h := &captureHandle{sid: "term_reopened_1", detach: true}
+	runner := &destructiveRunner{
+		id: domain.StationOrca,
+		startHook: func(spec agents.RunSpec, emit func(agents.AgentEvent)) (agents.SessionHandle, error) {
+			capturedSpec = spec
+			emit(agents.AgentEvent{Kind: agents.EventSessionID, SessionID: h.sid})
+			return h, nil
+		},
+	}
+	st, sched := newDestructiveHarness(t, 2, runner)
+	sched.mu.Lock()
+	sched.stations = append(sched.stations, domain.StationProbe{
+		ID: domain.StationOrca, Name: "Orca", Ready: true, SupportsDetach: true, EffectivePath: "orca.exe",
+	})
+	sched.mu.Unlock()
+	sched.closeDesktopFn = func(_ context.Context, _ domain.StationID, _ string, _ agents.OrcaRecoveryRequest) error {
+		return nil
+	}
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:             "orca-batch-1",
+		Source:         domain.SourceLocal,
+		ExternalID:     "orca-batch-1",
+		Title:          "批处理：承接周报所列重点工作 等 2 项",
+		Status:         domain.StatusReview,
+		StationID:      domain.StationOrca,
+		StationName:    "Orca",
+		SessionID:      "term_old_closed",
+		OrcaPaneKey:    "pane_old:1",
+		OrcaSessionID:  "orca_sid_batch_1",
+		OrcaWorktreeID: "folder:wt-1",
+		OrcaResumeCmd:  `agy --conversation "d0dd4fae-7544-4f04-9585-85e7e9fb0f20"`,
+		Detachable:     true,
+		Summary:        "前两项已完成",
+		Subtasks: []domain.BatchSubtask{
+			{TaskID: "sub-1", Title: "承接周报所列重点工作", SourceLbl: "钉钉→滴答"},
+			{TaskID: "sub-2", Title: "评估A/B测试方案", SourceLbl: "钉钉→滴答"},
+		},
+	})
+	_ = st.SaveTask(ctx, domain.Task{ID: "sub-1", Source: domain.SourceLocal, ExternalID: "sub-1", Title: "承接周报所列重点工作", Status: domain.StatusArchived, ParentBatchID: "orca-batch-1"})
+	_ = st.SaveTask(ctx, domain.Task{ID: "sub-2", Source: domain.SourceLocal, ExternalID: "sub-2", Title: "评估A/B测试方案", Status: domain.StatusArchived, ParentBatchID: "orca-batch-1"})
+	_ = st.SaveTask(ctx, domain.Task{ID: "sub-3", Source: domain.SourceLocal, ExternalID: "sub-3", Title: "完善OONA云侧工作规划", Description: "单列搜索引擎优化", Status: domain.StatusInbox})
+
+	// 1. Shelve closes Orca tab and clears SessionID/OrcaPaneKey while preserving OrcaResumeCmd/OrcaSessionID.
+	shelved, err := sched.ShelveTask(ctx, "orca-batch-1")
+	if err != nil {
+		t.Fatalf("ShelveTask: %v", err)
+	}
+	if shelved.SessionID != "" || shelved.OrcaPaneKey != "" || shelved.OrcaResumeCmd == "" {
+		t.Fatalf("unexpected shelved task state: sid=%q pane=%q resume=%q", shelved.SessionID, shelved.OrcaPaneKey, shelved.OrcaResumeCmd)
+	}
+
+	// 2. Unshelve back to review (dragging from shelved -> pending review).
+	restored, err := sched.UnshelveTask(ctx, "orca-batch-1", "review")
+	if err != nil {
+		t.Fatalf("UnshelveTask: %v", err)
+	}
+	if restored.Status != domain.StatusReview || restored.SessionID != "" {
+		t.Fatalf("expected StatusReview with empty SessionID after unshelve, got st=%s sid=%q", restored.Status, restored.SessionID)
+	}
+
+	// 3. Appending a new subtask must auto-resume via preserved OrcaResumeCmd rather than leaving it stuck in review!
+	apRes, err := sched.AppendSubtasksToTask(ctx, "orca-batch-1", []string{"sub-3"}, "补充搜索引擎优化")
+	if err != nil {
+		t.Fatalf("AppendSubtasksToTask: %v", err)
+	}
+	if apRes.NotifyStatus != "resumed" {
+		t.Fatalf("expected auto-resume on unshelved Orca review task, got notifyStatus=%q hint=%q", apRes.NotifyStatus, apRes.NotifyHint)
+	}
+	if runner.startCount.Load() != 1 {
+		t.Fatalf("expected runner to start once to reopen Orca session, got %d", runner.startCount.Load())
+	}
+	if capturedSpec.OrcaResumeCmd != `agy --conversation "d0dd4fae-7544-4f04-9585-85e7e9fb0f20"` || capturedSpec.OrcaSessionID != "orca_sid_batch_1" {
+		t.Fatalf("expected preserved Orca recovery fields in RunSpec, got resumeCmd=%q orcaSid=%q", capturedSpec.OrcaResumeCmd, capturedSpec.OrcaSessionID)
+	}
+	if !strings.Contains(capturedSpec.ResumePrompt, "完善OONA云侧工作规划") {
+		t.Fatalf("expected ResumePrompt to contain newly appended subtask title, got %q", capturedSpec.ResumePrompt)
+	}
+}

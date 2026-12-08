@@ -1879,7 +1879,20 @@ func TestShelveAndUnshelveClosesOrcaAndPreservesResumeContext(t *testing.T) {
 	}
 	defer st.Close()
 
-	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	reg := agents.NewRegistry()
+	var reworkSpecs []agents.RunSpec
+	var reworkSpecMu sync.Mutex
+	reg.Register(&destructiveRunner{
+		id: domain.StationOrca,
+		startHook: func(spec agents.RunSpec, emit func(agents.AgentEvent)) (agents.SessionHandle, error) {
+			reworkSpecMu.Lock()
+			reworkSpecs = append(reworkSpecs, spec)
+			reworkSpecMu.Unlock()
+			emit(agents.AgentEvent{Kind: agents.EventSessionID, SessionID: "term_reopened_shelve"})
+			return &captureHandle{sid: "term_reopened_shelve", detach: true}, nil
+		},
+	})
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
 	// Inject a ready Orca station + capture closeDesktopFn calls
 	sched.mu.Lock()
 	sched.stations = []domain.StationProbe{
@@ -1973,6 +1986,36 @@ func TestShelveAndUnshelveClosesOrcaAndPreservesResumeContext(t *testing.T) {
 	afterRework, _ := st.GetTask(ctx, "tsk_rev_shelve")
 	if afterRework == nil || (afterRework.Status != domain.StatusQueued && afterRework.Status != domain.StatusRunning) || afterRework.OrcaResumeCmd == "" || afterRework.ShelvedFrom != "" {
 		t.Fatalf("expected ReviewRework from shelved to queue/run with preserved OrcaResumeCmd, got %+v", afterRework)
+	}
+	// ReviewRework on a shelved Orca task with preserved OrcaResumeCmd must retain live screen and pass ResumePrompt into runner!
+	if savedScrAfterRework, _ := st.GetTaskScreen(ctx, "tsk_rev_shelve"); savedScrAfterRework != "保留的终端输出快照" {
+		t.Fatalf("expected ReviewRework to preserve terminal screen when OrcaResumeCmd is resumable, got %q", savedScrAfterRework)
+	}
+	reworkSpecMu.Lock()
+	gotSpecs := append([]agents.RunSpec(nil), reworkSpecs...)
+	reworkSpecMu.Unlock()
+	if len(gotSpecs) != 1 || !strings.Contains(gotSpecs[0].ResumePrompt, "请继续核验线上日志") || gotSpecs[0].OrcaResumeCmd == "" {
+		t.Fatalf("expected runner to receive preserved OrcaResumeCmd + ResumePrompt on shelved ReviewRework, got %+v", gotSpecs)
+	}
+	// Subsequent SendSteer while queued with empty SessionID + non-empty OrcaResumeCmd must also append to pendingResumePrompt.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:            "tsk_queued_orca_resume",
+		Source:        domain.SourceLocal,
+		ExternalID:    "tsk_queued_orca_resume",
+		Title:         "排队续接的Orca任务",
+		Status:        domain.StatusQueued,
+		StationID:     domain.StationOrca,
+		OrcaResumeCmd: `agy --conversation "22222222-3333-4444-5555-666666666666"`,
+		Detachable:    true,
+	})
+	if err := sched.SendSteer(ctx, "tsk_queued_orca_resume", "顺便查下错误率"); err != nil {
+		t.Fatalf("SendSteer while queued: %v", err)
+	}
+	sched.mu.Lock()
+	queuedRP := sched.pendingResumePrompt["tsk_queued_orca_resume"]
+	sched.mu.Unlock()
+	if !strings.Contains(queuedRP, "顺便查下错误率") {
+		t.Fatalf("expected queued Orca task SendSteer to append pendingResumePrompt, got %q", queuedRP)
 	}
 
 	// 2. Shelving a plain StatusInbox task and unshelving with empty target restores to StatusInbox.
