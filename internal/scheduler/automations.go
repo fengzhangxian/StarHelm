@@ -325,20 +325,22 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	if triggerReason == "" {
 		triggerReason = "manual"
 	}
-	now := time.Now().UTC()
+	nowLocal := time.Now()
+	now := nowLocal.UTC()
 	runID := "arun_" + uuid.NewString()[:8]
 
-	promptText := rule.Prompt
+	promptText := expandAutomationPromptVars(rule.Prompt, *rule, nowLocal)
 	if strings.TrimSpace(eventContext) != "" {
 		promptText = promptText + "\n\n【触发事件上下文】\n" + strings.TrimSpace(eventContext)
 	}
+	taskTitle := fmt.Sprintf("[自动] %s", expandAutomationPromptVars(rule.Name, *rule, nowLocal))
 
 	taskID := "auto_tsk_" + uuid.NewString()[:8]
 	t := domain.Task{
 		ID:          taskID,
 		Source:      domain.SourceLocal,
 		SourceLabel: "自动化",
-		Title:       fmt.Sprintf("[自动] %s", rule.Name),
+		Title:       taskTitle,
 		Description: promptText,
 		Tags:        []string{"自动化", rule.ID},
 		RepoPath:    strings.TrimSpace(rule.RepoPath),
@@ -436,6 +438,9 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		}
 		rule.NextRunAt = nextRun
 		_ = s.store.SaveAutomation(ctx, rule)
+		if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(ctx, rule) {
+			continue
+		}
 		rCopy := rule
 		go func() {
 			rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -443,6 +448,67 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			_, _ = s.RunAutomationNow(rCtx, rCopy.ID, rCopy.Trigger.Kind, "")
 		}()
 	}
+}
+
+// expandAutomationPromptVars renders dynamic placeholders ({{date}}, {{time}}, {{weekday}}, {{week_range}}, {{repo}}, {{repo_path}}, {{rule_name}})
+// using the caller's wall-clock timezone so scheduled prompts always carry fresh dates and context.
+func expandAutomationPromptVars(raw string, rule domain.AutomationRule, now time.Time) string {
+	if !strings.Contains(raw, "{{") {
+		return raw
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	offsetToMon := (int(now.Weekday()) + 6) % 7
+	mon := now.AddDate(0, 0, -offsetToMon)
+	sun := mon.AddDate(0, 0, 6)
+	weekRange := mon.Format("2006-01-02") + " ~ " + sun.Format("2006-01-02")
+
+	repoPath := strings.TrimSpace(rule.RepoPath)
+	repoName := "未指定仓库"
+	if repoPath != "" {
+		clean := strings.TrimRight(strings.ReplaceAll(repoPath, "\\", "/"), "/")
+		if idx := strings.LastIndex(clean, "/"); idx >= 0 && idx+1 < len(clean) {
+			repoName = clean[idx+1:]
+		} else if clean != "" {
+			repoName = clean
+		}
+	}
+
+	repl := strings.NewReplacer(
+		"{{date}}", now.Format("2006-01-02"),
+		"{{time}}", now.Format("15:04"),
+		"{{weekday}}", weekdays[int(now.Weekday())],
+		"{{week_range}}", weekRange,
+		"{{repo}}", repoName,
+		"{{repo_path}}", repoPath,
+		"{{rule_name}}", strings.TrimSpace(rule.Name),
+	)
+	return repl.Replace(raw)
+}
+
+func (s *Scheduler) isAutomationCurrentlyRunning(ctx context.Context, rule domain.AutomationRule) bool {
+	if !strings.EqualFold(strings.TrimSpace(rule.LastStatus), "running") {
+		return false
+	}
+	runs, err := s.store.ListAutomationRuns(ctx, rule.ID, 1)
+	if err != nil || len(runs) == 0 {
+		return false
+	}
+	latest := runs[0]
+	if !strings.EqualFold(strings.TrimSpace(latest.Status), "running") {
+		return false
+	}
+	if strings.TrimSpace(latest.TaskID) != "" {
+		if tk, tErr := s.store.GetTask(ctx, latest.TaskID); tErr == nil && tk != nil {
+			switch tk.Status {
+			case domain.StatusDone, domain.StatusFailed, domain.StatusCancelled:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // onTaskTerminalForAutomation closes the automation execution loop when a task finishes (completed/failed):
@@ -506,6 +572,9 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 				continue
 			}
 			if !strings.EqualFold(strings.TrimSpace(rule.Trigger.EventKind), eventName) {
+				continue
+			}
+			if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(bgCtx, rule) {
 				continue
 			}
 			evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)

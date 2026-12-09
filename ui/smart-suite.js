@@ -3233,18 +3233,64 @@
      #10 Automation Preset Template Library
      ======================================================================== */
 
+  function getAllAutomationTemplates() {
+    const list = Array.isArray(S.autoTemplates) ? [...S.autoTemplates] : [];
+    if (list.length && !list.some(t => t.id === 'tpl_fail_diagnose')) {
+      const firstBay = list[0]?.rule?.stationId || 'cloud_ai';
+      const failPrompt = '有任务在 {{date}} {{time}} 执行失败。请根据下方触发事件上下文：\n' +
+        '1. 定位失败原因（依赖/环境/代码/权限/接口报错）；\n' +
+        '2. 给出最小可执行的修复步骤或排查命令；\n' +
+        '3. 仅做诊断与建议，不直接修改生产或远端数据。';
+      list.push({
+        id: 'tpl_fail_diagnose',
+        name: '任务失败自动排查',
+        category: '事件守护',
+        description: '任意任务失败时自动分析报错原因并生成排查建议。',
+        triggerType: '事件 · 任务失败时',
+        prompt: failPrompt,
+        rule: {
+          name: '任务失败自动排查',
+          description: '任意任务失败时自动诊断报错原因并输出修复建议',
+          enabled: true,
+          skipIfRunning: true,
+          trigger: { kind: 'event', eventKind: 'task_failed' },
+          prompt: failPrompt,
+          stationId: firstBay,
+          isCodeTask: false,
+          permissionMode: 'readonly',
+          autoAccept: true,
+          callbacks: [{ kind: 'notify', enabled: true, onStatus: 'all' }],
+        },
+      });
+    }
+    return list;
+  }
+
   function renderAutomationTemplatesInner() {
     if (S.autoTemplatesLoading && !S.autoTemplates) {
-      return `<div class="sm-muted">正在加载官方自动化预设模板…</div>`;
+      return `<div class="sm-auto-tpl-bar"><span class="sm-sec-title">${SM_ICONS.spark}<span>快捷预设模板</span></span><span class="sm-muted">加载中…</span></div>`;
     }
-    const list = S.autoTemplates || [];
+    const list = getAllAutomationTemplates();
     if (!list.length) {
-      return `<div class="sm-muted">暂无预设模板</div>`;
+      return `<div class="sm-auto-tpl-bar"><span class="sm-muted">暂无预设模板</span></div>`;
+    }
+    const core = C();
+    const isEmptyStarter = !(core?.ui?.automations?.length) && !core?.ui?.autoDraft?.id && !String(core?.ui?.autoDraft?.name || '').trim() && !String(core?.ui?.autoDraft?.prompt || '').trim();
+    const expanded = S.autoTplExpanded === undefined ? isEmptyStarter : Boolean(S.autoTplExpanded);
+    if (!expanded) {
+      return `
+        <div class="sm-auto-tpl-bar">
+          <span class="sm-sec-title" style="flex-shrink:0">${SM_ICONS.spark}<span>快捷预设</span></span>
+          <div class="sm-auto-tpl-chips">
+            ${list.map(tpl => `<button type="button" class="qchip" data-sm-tpl-load="${esc(tpl.id)}" title="${esc(tpl.description || tpl.name)}">${esc(tpl.name)}</button>`).join('')}
+          </div>
+          <button type="button" class="sb-mini-act" data-sm-tpl-toggle="1" style="margin-left:auto;flex-shrink:0">展开详情 ▾</button>
+        </div>`;
     }
     return `
-      <div class="sm-sec-hd">
-        <span class="sm-sec-title">${SM_ICONS.spark}<span>快捷预设模板（开箱即用）</span></span>
-        <span class="sm-muted">支持一键直接启用，或载入编辑器按需微调</span>
+      <div class="sm-sec-hd" style="margin-bottom:8px">
+        <span class="sm-sec-title">${SM_ICONS.spark}<span>快捷预设模板（${list.length} 个）</span></span>
+        <button type="button" class="sb-mini-act" data-sm-tpl-toggle="1">收起 ▴</button>
       </div>
       <div class="sm-auto-tpl-grid">
         ${list.map(tpl => {
@@ -3267,7 +3313,7 @@
   }
 
   function renderAutomationTemplatesSlot() {
-    return `<div class="sm-card" id="smAutoTemplates" style="margin-bottom:10px">${renderAutomationTemplatesInner()}</div>`;
+    return `<div class="sm-card sm-auto-tpl-slot" id="smAutoTemplates">${renderAutomationTemplatesInner()}</div>`;
   }
 
   async function loadAutomationTemplates(force = false) {
@@ -4173,9 +4219,17 @@
     }
 
     // Automation Templates actions
+    if (target.closest('[data-sm-tpl-toggle]')) {
+      const isEmptyStarter = !(core?.ui?.automations?.length) && !core?.ui?.autoDraft?.id && !String(core?.ui?.autoDraft?.name || '').trim() && !String(core?.ui?.autoDraft?.prompt || '').trim();
+      const curExp = S.autoTplExpanded === undefined ? isEmptyStarter : Boolean(S.autoTplExpanded);
+      S.autoTplExpanded = !curExp;
+      const slot = $('#smAutoTemplates');
+      if (slot) slot.innerHTML = renderAutomationTemplatesInner();
+      return;
+    }
     const tplEnableBtn = target.closest('[data-sm-tpl-enable]');
     if (tplEnableBtn) {
-      const tpl = (S.autoTemplates || []).find(x => x.id === tplEnableBtn.dataset.smTplEnable);
+      const tpl = getAllAutomationTemplates().find(x => x.id === tplEnableBtn.dataset.smTplEnable);
       if (!tpl?.rule) return;
       const rule = JSON.parse(JSON.stringify(tpl.rule));
       rule.id = '';
@@ -4187,6 +4241,7 @@
             core.ui.autoSelectedId = saved.id;
             core.ui.autoDraft = JSON.parse(JSON.stringify(saved));
           }
+          S.autoTplExpanded = false;
           await core?.loadAutomationsData(true);
           toast(`已一键启用自动化「${tpl.name}」`);
         } catch (err) { toast('启用失败：' + errMsg(err), 'warn'); }
@@ -4196,13 +4251,14 @@
 
     const tplLoadBtn = target.closest('[data-sm-tpl-load]');
     if (tplLoadBtn) {
-      const tpl = (S.autoTemplates || []).find(x => x.id === tplLoadBtn.dataset.smTplLoad);
+      const tpl = getAllAutomationTemplates().find(x => x.id === tplLoadBtn.dataset.smTplLoad);
       if (!tpl?.rule || !core) return;
       const draft = JSON.parse(JSON.stringify(tpl.rule));
       draft.id = '';
       core.ui.autoSelectedId = '';
       core.ui.autoDraft = draft;
       core.ui.autoTab = 'editor';
+      S.autoTplExpanded = false;
       core.renderAutomationsPanel($('#mainStage'));
       toast(`已载入模板「${tpl.name}」，可按需调整后保存`);
       return;
@@ -4424,6 +4480,7 @@
   function handleDocumentInput(e) {
     const t = e.target;
     if (t.id === 'smWbFileFilter') {
+      if (e.isComposing || S.imeComposing) return;
       const q = String(t.value || '').trim().toLowerCase();
       const wrap = t.parentElement?.querySelector('.sm-wb-files-wrap');
       if (wrap) {
@@ -4435,12 +4492,14 @@
       return;
     }
     if (t.matches('[data-sm-swim-search]')) {
+      if (e.isComposing || S.imeComposing) return;
       S.swimSearch = t.value;
       const board = $('#smSwimBoard');
       if (board) board.innerHTML = renderSwimlaneBoardInner();
       return;
     }
     if (t.matches('[data-sm-rel-search]')) {
+      if (e.isComposing || S.imeComposing) return;
       S.relSearch = t.value;
       rerenderReleaseCenterIfOpen();
       return;
@@ -5188,6 +5247,12 @@
     $('#btnQuickCapture')?.addEventListener('click', () => openQuickCapture());
 
     document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('compositionstart', () => { S.imeComposing = true; }, true);
+    document.addEventListener('compositionend', e => {
+      S.imeComposing = false;
+      if (e.target) handleDocumentInput({ target: e.target, isComposing: false });
+    }, true);
+    window.addEventListener('blur', () => { S.imeComposing = false; });
     document.addEventListener('input', handleDocumentInput);
     document.addEventListener('change', handleDocumentChange);
     document.addEventListener('paste', handleDocumentPaste);
@@ -5979,73 +6044,98 @@
     const collabVisibleCands = relVisibleCollabCandidates();
     const collabPanelHTML = (isPendingTab && (S.relCollabOpen || S.relCollabLoading)) ? relRenderCollabPanelHTML(collabVisibleCands) : '';
 
-    stage.innerHTML = `
-      <div class="sm-rel-panel">
-        <header class="sm-rel-header">
-          <div class="sm-rel-header-l">
-            <h1 class="sm-rel-title">生产发布中心</h1>
-            <div class="sm-rel-tabs" role="tablist">
-              <button type="button" class="sm-rel-tab${isPendingTab ? ' active' : ''}" data-sm-rel-tab="pending">待发生产 <span class="sm-rel-tab-cnt">${pendingAll.length}</span></button>
-              <button type="button" class="sm-rel-tab${!isPendingTab ? ' active' : ''}" data-sm-rel-tab="released">已发布 <span class="sm-rel-tab-cnt">${releasedAll.length}</span></button>
-            </div>
-          </div>
-          <div class="sm-rel-header-r">
-            <input type="search" class="native-input sm-rel-search" data-sm-rel-search="1" value="${esc(S.relSearch)}" placeholder="搜任务、工单、工程、变更…" />
-            ${batches.length ? `
-              <select class="native-sel sm-rel-batch-sel" data-sm-rel-batch="1">
-                <option value="all" ${S.relBatch === 'all' ? 'selected' : ''}>全部版本</option>
-                ${batches.map(b => `<option value="${esc(b)}" ${S.relBatch === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
-              </select>` : ''}
-            <button type="button" class="btn sm-rel-btn-ico sm-rel-collab-btn${collabVisibleCands.length ? ' has-hits' : ''}${S.relCollabOpen ? ' is-open' : ''}" data-sm-rel-collab-scan="1" title="自动识别同事在 Git 分支或云效中已完成但不在清单里的协同变更" ${S.relCollabLoading ? 'disabled' : ''}>${icoCollab}<span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span>${collabVisibleCands.length ? `<span class="sm-rel-collab-cnt">${collabVisibleCands.length}</span>` : ''}</button>
-            <button type="button" class="sm-rel-icon-btn is-lg" data-sm-rel-refresh="1" title="${S.relRefreshingGit ? '正在刷新 Git 实况…' : '刷新 Git 实况'}" aria-label="刷新 Git 实况" ${S.relRefreshingGit ? 'disabled' : ''}>${icoRefresh}</button>
-            <button type="button" class="btn sm-rel-btn-ico sm-rel-add-btn" data-sm-rel-manual="1">${icoPlus}<span>手动登记</span></button>
-          </div>
-        </header>
+    const tabsHTML = `
+      <button type="button" class="sm-rel-tab${isPendingTab ? ' active' : ''}" data-sm-rel-tab="pending">待发生产 <span class="sm-rel-tab-cnt">${pendingAll.length}</span></button>
+      <button type="button" class="sm-rel-tab${!isPendingTab ? ' active' : ''}" data-sm-rel-tab="released">已发布 <span class="sm-rel-tab-cnt">${releasedAll.length}</span></button>`;
 
-        <div class="sm-rel-action-bar${isSelective ? ' is-selective' : ''}">
-          <div class="sm-rel-bar-l">
-            <div class="sm-rel-view-seg" role="group" aria-label="视图维度">
-              <button type="button" class="sm-rel-seg-btn${S.relView === 'repo' ? ' active' : ''}" data-sm-rel-view="repo">按工程</button>
-              <button type="button" class="sm-rel-seg-btn${S.relView === 'version' ? ' active' : ''}" data-sm-rel-view="version">按版本</button>
-              <button type="button" class="sm-rel-seg-btn${S.relView === 'list' ? ' active' : ''}" data-sm-rel-view="list">按任务</button>
-              <button type="button" class="sm-rel-seg-btn${S.relView === 'branch' ? ' active' : ''}" data-sm-rel-view="branch">按分支</button>
-              <button type="button" class="sm-rel-seg-btn${S.relView === 'category' ? ' active' : ''}" data-sm-rel-view="category">按变更</button>
-            </div>
-            ${activeGroups.length > 1 ? `<button type="button" class="sm-rel-text-btn sm-rel-collapse-all-btn" data-sm-rel-toggle-all-groups="${allGroupsCollapsed ? 'expand' : 'collapse'}">${allGroupsCollapsed ? '展开分组' : '收起分组'}</button>` : ''}
-            ${filterPills.length ? `<div class="sm-rel-filter-pills">${filterPills.join('')}</div>` : ''}
-            ${isSelective ? `
-              <div class="sm-rel-scope">
-                <span class="sm-rel-scope-badge">已选 ${selectedActive.length}/${selectablePool.length} 项</span>
-                <button type="button" class="sm-rel-text-btn" data-sm-rel-clear-sel="1">取消勾选</button>
-              </div>` : ''}
-          </div>
-          ${isPendingTab && readyPending.length > 0 ? `
-            <div class="sm-rel-action-btns">
-              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
-              <button type="button" class="btn sm-rel-btn-ico is-ai-soft" data-sm-rel-analyze="ai" title="调用 AI 归并分析风险、覆盖与执行顺序">${icoSpark}<span>AI 分析</span></button>
-              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-analyze="fast" title="本地快速生成技术发版单与群通告">${icoDoc}<span>发版单</span></button>
-              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-exec-menu="1" title="派发发版核对或执行生产发布任务">${icoSend}<span>执行 ▾</span></button>
-              <button type="button" class="btn primary is-cta-ok" data-sm-rel-mark-scope="1">标记已发${isSelective ? ` (${targetCount})` : ''}</button>
-            </div>` : (!isPendingTab && activeList.length > 0 ? `
-            <div class="sm-rel-action-btns">
-              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改已发项的版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
-              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-edit-archive="${esc(S.relBatch !== 'all' ? S.relBatch : (batches[0] || ''))}" title="记录或编辑版本发布结论归档">${icoDoc}<span>归档结论</span></button>
-            </div>` : '')}
+    const headerTailHTML = `
+      ${batches.length ? `
+        <select class="native-sel sm-rel-batch-sel" data-sm-rel-batch="1">
+          <option value="all" ${S.relBatch === 'all' ? 'selected' : ''}>全部版本</option>
+          ${batches.map(b => `<option value="${esc(b)}" ${S.relBatch === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
+        </select>` : ''}
+      <button type="button" class="btn sm-rel-btn-ico sm-rel-collab-btn${collabVisibleCands.length ? ' has-hits' : ''}${S.relCollabOpen ? ' is-open' : ''}" data-sm-rel-collab-scan="1" title="自动识别同事在 Git 分支或云效中已完成但不在清单里的协同变更" ${S.relCollabLoading ? 'disabled' : ''}>${icoCollab}<span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span>${collabVisibleCands.length ? `<span class="sm-rel-collab-cnt">${collabVisibleCands.length}</span>` : ''}</button>
+      <button type="button" class="sm-rel-icon-btn is-lg" data-sm-rel-refresh="1" title="${S.relRefreshingGit ? '正在刷新 Git 实况…' : '刷新 Git 实况'}" aria-label="刷新 Git 实况" ${S.relRefreshingGit ? 'disabled' : ''}>${icoRefresh}</button>
+      <button type="button" class="btn sm-rel-btn-ico sm-rel-add-btn" data-sm-rel-manual="1">${icoPlus}<span>手动登记</span></button>`;
+
+    const actionBarHTML = `
+      <div class="sm-rel-bar-l">
+        <div class="sm-rel-view-seg" role="group" aria-label="视图维度">
+          <button type="button" class="sm-rel-seg-btn${S.relView === 'repo' ? ' active' : ''}" data-sm-rel-view="repo">按工程</button>
+          <button type="button" class="sm-rel-seg-btn${S.relView === 'version' ? ' active' : ''}" data-sm-rel-view="version">按版本</button>
+          <button type="button" class="sm-rel-seg-btn${S.relView === 'list' ? ' active' : ''}" data-sm-rel-view="list">按任务</button>
+          <button type="button" class="sm-rel-seg-btn${S.relView === 'branch' ? ' active' : ''}" data-sm-rel-view="branch">按分支</button>
+          <button type="button" class="sm-rel-seg-btn${S.relView === 'category' ? ' active' : ''}" data-sm-rel-view="category">按变更</button>
         </div>
+        ${activeGroups.length > 1 ? `<button type="button" class="sm-rel-text-btn sm-rel-collapse-all-btn" data-sm-rel-toggle-all-groups="${allGroupsCollapsed ? 'expand' : 'collapse'}">${allGroupsCollapsed ? '展开分组' : '收起分组'}</button>` : ''}
+        ${filterPills.length ? `<div class="sm-rel-filter-pills">${filterPills.join('')}</div>` : ''}
+        ${isSelective ? `
+          <div class="sm-rel-scope">
+            <span class="sm-rel-scope-badge">已选 ${selectedActive.length}/${selectablePool.length} 项</span>
+            <button type="button" class="sm-rel-text-btn" data-sm-rel-clear-sel="1">取消勾选</button>
+          </div>` : ''}
+      </div>
+      ${isPendingTab && readyPending.length > 0 ? `
+        <div class="sm-rel-action-btns">
+          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
+          <button type="button" class="btn sm-rel-btn-ico is-ai-soft" data-sm-rel-analyze="ai" title="调用 AI 归并分析风险、覆盖与执行顺序">${icoSpark}<span>AI 分析</span></button>
+          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-analyze="fast" title="本地快速生成技术发版单与群通告">${icoDoc}<span>发版单</span></button>
+          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-exec-menu="1" title="派发发版核对或执行生产发布任务">${icoSend}<span>执行 ▾</span></button>
+          <button type="button" class="btn primary is-cta-ok" data-sm-rel-mark-scope="1">标记已发${isSelective ? ` (${targetCount})` : ''}</button>
+        </div>` : (!isPendingTab && activeList.length > 0 ? `
+        <div class="sm-rel-action-btns">
+          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改已发项的版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
+          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-edit-archive="${esc(S.relBatch !== 'all' ? S.relBatch : (batches[0] || ''))}" title="记录或编辑版本发布结论归档">${icoDoc}<span>归档结论</span></button>
+        </div>` : '')}`;
 
-        <div class="sm-rel-body">${collabPanelHTML}${archiveStripHTML}${bodyHTML}</div>
-      </div>`;
-    if (prevScrollTop > 0) {
-      const nextBody = stage.querySelector('.sm-rel-body');
-      if (nextBody) nextBody.scrollTop = prevScrollTop;
-    }
-    if (prevSearchEl) {
-      const nextSearch = stage.querySelector('[data-sm-rel-search]');
-      if (nextSearch) {
-        nextSearch.focus();
-        try {
-          if (prevSelStart !== null && prevSelEnd !== null) nextSearch.setSelectionRange(prevSelStart, prevSelEnd);
-        } catch {}
+    // Preserve the live search <input> DOM node across re-renders so Chinese IME composition is never aborted!
+    const existingPanel = stage.querySelector('.sm-rel-panel');
+    const existingSearch = existingPanel?.querySelector('[data-sm-rel-search]');
+    const existingTabs = existingPanel?.querySelector('.sm-rel-tabs');
+    const existingTail = existingPanel?.querySelector('.sm-rel-header-r-tail');
+    const existingActionBar = existingPanel?.querySelector('.sm-rel-action-bar');
+    const existingBody = existingPanel?.querySelector('.sm-rel-body');
+
+    if (existingPanel && existingSearch && existingTabs && existingTail && existingActionBar && existingBody) {
+      existingTabs.innerHTML = tabsHTML;
+      existingTail.innerHTML = headerTailHTML;
+      existingActionBar.className = `sm-rel-action-bar${isSelective ? ' is-selective' : ''}`;
+      existingActionBar.innerHTML = actionBarHTML;
+      existingBody.innerHTML = `${collabPanelHTML}${archiveStripHTML}${bodyHTML}`;
+      if (document.activeElement !== existingSearch && !S.imeComposing && existingSearch.value !== S.relSearch) {
+        existingSearch.value = S.relSearch;
+      }
+      if (prevScrollTop > 0) existingBody.scrollTop = prevScrollTop;
+    } else {
+      stage.innerHTML = `
+        <div class="sm-rel-panel">
+          <header class="sm-rel-header">
+            <div class="sm-rel-header-l">
+              <h1 class="sm-rel-title">生产发布中心</h1>
+              <div class="sm-rel-tabs" role="tablist">${tabsHTML}</div>
+            </div>
+            <div class="sm-rel-header-r">
+              <input type="search" class="native-input sm-rel-search" data-sm-rel-search="1" value="${esc(S.relSearch)}" placeholder="搜任务、工单、工程、变更…" />
+              <div class="sm-rel-header-r-tail" style="display:contents">${headerTailHTML}</div>
+            </div>
+          </header>
+
+          <div class="sm-rel-action-bar${isSelective ? ' is-selective' : ''}">${actionBarHTML}</div>
+
+          <div class="sm-rel-body">${collabPanelHTML}${archiveStripHTML}${bodyHTML}</div>
+        </div>`;
+      if (prevScrollTop > 0) {
+        const nextBody = stage.querySelector('.sm-rel-body');
+        if (nextBody) nextBody.scrollTop = prevScrollTop;
+      }
+      if (prevSearchEl) {
+        const nextSearch = stage.querySelector('[data-sm-rel-search]');
+        if (nextSearch) {
+          nextSearch.focus();
+          try {
+            if (prevSelStart !== null && prevSelEnd !== null) nextSearch.setSelectionRange(prevSelStart, prevSelEnd);
+          } catch {}
+        }
       }
     }
     if ($('#smRelExtractPopover') && !S.relExtractAnchorBtn?.closest?.('.modal-layer')) {

@@ -1105,6 +1105,7 @@ type AutomationRule struct {
 	PermissionMode PermissionMode       `json:"permissionMode,omitempty"`
 	Sandbox        string               `json:"sandbox,omitempty"`
 	AutoAccept     bool                 `json:"autoAccept,omitempty"`
+	SkipIfRunning  bool                 `json:"skipIfRunning,omitempty"`
 	Callbacks      []AutomationCallback `json:"callbacks,omitempty"`
 	LastRunAt      *time.Time           `json:"lastRunAt,omitempty"`
 	NextRunAt      *time.Time           `json:"nextRunAt,omitempty"`

@@ -9190,7 +9190,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function getSlashCatalogForInput(inp) {
-    const isTaskComposer = inp && (inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput');
+    const isTaskComposer = inp && (inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput' || inp.id === 'autoPrompt');
     const seen = new Set();
     const out = [];
     const pushItem = (it, kind) => {
@@ -9275,7 +9275,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const newPos = inp.value.length;
       try { inp.setSelectionRange(newPos, newPos); } catch {}
     }
-    autoGrowTextarea(inp);
+    if (inp.id !== 'autoPrompt' && inp.id !== 'nlDesc' && inp.id !== 'pfNote') {
+      autoGrowTextarea(inp);
+    }
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     closeTermSlashMenu(inp);
     inp.focus();
@@ -9758,7 +9760,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       : { top: 8, bottom: window.innerHeight - 8, left: 12, right: window.innerWidth - 12 };
     const maxCap = modalBox ? 196 : 248;
     const menuH = Math.min(maxCap, menu.scrollHeight || 200);
-    const preferBelow = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote';
+    const preferBelow = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'autoPrompt';
     const padB = modalBox ? 10 : 12;
     const spaceBelow = bounds.bottom - r.bottom - padB;
     const spaceAbove = r.top - bounds.top - padB;
@@ -9844,7 +9846,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.slashActiveInput = inp;
     ui.slashMenuItems = matches;
     if (ui.slashMenuIdx >= matches.length) ui.slashMenuIdx = 0;
-    const isTaskComposer = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput';
+    const isTaskComposer = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput' || inp.id === 'autoPrompt';
     const tplCnt = typeof getPromptTemplates === 'function' ? getPromptTemplates().length : 0;
     const hdTitle = isTaskComposer ? `指令模板 / 技能 / 命令（${tplCnt} 模板 · ${ui.localSkills.length} 技能）` : `指令模板、技能与命令（${tplCnt} 模板）`;
     const hdKeys = '↑↓ · Tab/Enter · Esc';
@@ -13879,6 +13881,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ui.settingsDraft) ui.settingsDraft.promptTemplates = JSON.parse(JSON.stringify(snap.settings?.promptTemplates || nextList));
     }
     renderPromptTemplateChips();
+    if (typeof renderAutoPromptQuickChips === 'function') renderAutoPromptQuickChips();
     if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'templates') {
       renderSettingsModal();
     }
@@ -19704,7 +19707,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const pickedItem = (Number.isInteger(idx) && ui.slashMenuItems[idx]) ? ui.slashMenuItems[idx] : (pickSlash.dataset.pickSlash || '');
       const dock = pickSlash.closest('.term-dock, .m-chat-dock, .composer-bar, .slash-field-wrap, .inbox-quick-composer');
       const activeInp = ui.slashActiveInput?.isConnected ? ui.slashActiveInput : null;
-      const inp = activeInp || dock?.querySelector('.term-cmd-input, .m-chat-input, #steerInput, #inboxQuickInput, #rwFeedbackInput, #nlDesc, #nlTitle, #pfNote') || $('#termCmdInput');
+      const inp = activeInp || dock?.querySelector('.term-cmd-input, .m-chat-input, #steerInput, #inboxQuickInput, #rwFeedbackInput, #nlDesc, #nlTitle, #pfNote, #autoPrompt') || $('#termCmdInput');
       if (inp && inp.isConnected && pickedItem) {
         applySlashPickToInput(inp, pickedItem);
       } else {
@@ -24632,7 +24635,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     // Zero-Lag Native Terminal, Chat, Quick Dispatch, New Task & Dispatch Prompts: `/` template, skill & command autocomplete
-    const isTaskSlashInp = (!topModal || topModal.contains(e.target)) && (e.target.id === 'nlDesc' || e.target.id === 'nlTitle' || e.target.id === 'pfNote' || e.target.id === 'inboxQuickInput' || e.target.id === 'rwFeedbackInput');
+    const isTaskSlashInp = (!topModal || topModal.contains(e.target)) && (e.target.id === 'nlDesc' || e.target.id === 'nlTitle' || e.target.id === 'pfNote' || e.target.id === 'inboxQuickInput' || e.target.id === 'rwFeedbackInput' || e.target.id === 'autoPrompt');
     const isTermPromptInp = !topModal && (e.target.id === 'termCmdInput' || Boolean(e.target.dataset?.mTermInput));
     const isChatSlashInp = !topModal && (e.target.id === 'steerInput' || Boolean(e.target.dataset?.mChatInput));
     const imeJustEnded = (performance.now() - (ui.lastCompositionEndAt || 0)) < 60;
@@ -28237,7 +28240,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.drafts['mchat:' + tgt.dataset.mChatInput] = tgt.value;
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
-    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput') {
+    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
       if (tgt.id === 'inboxQuickInput') autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
     }
@@ -28331,13 +28334,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (tgt.id === 'steerInput' || tgt.dataset?.mTermInput || tgt.dataset?.mChatInput) {
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
-    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput') {
+    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
       updateTermSlashMenu(tgt);
     }
   });
   document.addEventListener('focusout', e => {
     const tgt = e.target;
-    if (tgt?.id === 'termScreenBody' || tgt?.id === 'termCmdInput' || tgt?.closest?.('#xtermMount') || tgt?.id === 'steerInput' || tgt?.dataset?.mTermInput || tgt?.dataset?.mChatInput || tgt?.id === 'nlDesc' || tgt?.id === 'nlTitle' || tgt?.id === 'pfNote' || tgt?.id === 'inboxQuickInput' || tgt?.id === 'rwFeedbackInput') {
+    if (tgt?.id === 'termScreenBody' || tgt?.id === 'termCmdInput' || tgt?.closest?.('#xtermMount') || tgt?.id === 'steerInput' || tgt?.dataset?.mTermInput || tgt?.dataset?.mChatInput || tgt?.id === 'nlDesc' || tgt?.id === 'nlTitle' || tgt?.id === 'pfNote' || tgt?.id === 'inboxQuickInput' || tgt?.id === 'rwFeedbackInput' || tgt?.id === 'autoPrompt') {
       setTimeout(() => {
         const ae = document.activeElement;
         if (!ae || !ae.closest?.('#termShell')) {
@@ -29398,7 +29401,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Only re-sync caret position inside an ALREADY-OPEN slash menu on caret-navigation keys (never reopen Escape-dismissed menu!)
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
     if (!document.getElementById('termSlashPortal')?.classList.contains('open')) return;
-    if (tgt.id === 'termCmdInput' || tgt.id === 'steerInput' || tgt.dataset?.mTermInput || tgt.dataset?.mChatInput || tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote') {
+    if (tgt.id === 'termCmdInput' || tgt.id === 'steerInput' || tgt.dataset?.mTermInput || tgt.dataset?.mChatInput || tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'autoPrompt') {
       updateTermSlashMenu(tgt);
     }
   });
@@ -29915,8 +29918,401 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       permissionMode: 'editable',
       sandbox: '',
       autoAccept: false,
+      skipIfRunning: true,
       callbacks: [{ id: 'cb_notify_1', kind: 'notify', enabled: true, onStatus: 'all' }],
     };
+  }
+
+  const AUTO_PROMPT_VARS = [
+    { token: '{{date}}', label: '今天日期', tip: '自动替换为当天日期（YYYY-MM-DD）' },
+    { token: '{{weekday}}', label: '星期', tip: '自动替换为当天星期（如 周三）' },
+    { token: '{{week_range}}', label: '本周范围', tip: '自动替换为本周起止日期（周一 ~ 周日）' },
+    { token: '{{repo}}', label: '仓库名', tip: '自动替换为所选工作区仓库目录名' },
+    { token: '{{rule_name}}', label: '规则名', tip: '自动替换为当前自动化规则名称' },
+  ];
+
+  function parseCronFieldJS(expr, minVal, maxVal, allowSevenAsZero) {
+    const s = String(expr || '').trim();
+    if (!s) return { error: '字段为空' };
+    const set = new Set();
+    for (const rawPart of s.split(',')) {
+      const part = rawPart.trim();
+      if (!part) return { error: `无效片段 "${s}"` };
+      let step = 1;
+      let rangeStr = part;
+      const slashIdx = part.indexOf('/');
+      if (slashIdx >= 0) {
+        rangeStr = part.slice(0, slashIdx);
+        const st = Number(part.slice(slashIdx + 1).trim());
+        if (!Number.isInteger(st) || st <= 0) return { error: `步长无效 "${part}"` };
+        step = st;
+      }
+      let lo, hi;
+      if (rangeStr === '*' || rangeStr === '') {
+        lo = minVal; hi = maxVal;
+      } else if (rangeStr.includes('-')) {
+        const [aStr, bStr] = rangeStr.split('-');
+        const a = Number(aStr.trim()), b = Number(bStr.trim());
+        if (!Number.isInteger(a) || !Number.isInteger(b)) return { error: `区间无效 "${part}"` };
+        lo = a; hi = b;
+      } else {
+        const v = Number(rangeStr.trim());
+        if (!Number.isInteger(v)) return { error: `数值无效 "${part}"` };
+        lo = v; hi = slashIdx >= 0 ? maxVal : v;
+      }
+      const maxAllowed = (allowSevenAsZero && maxVal < 7) ? 7 : maxVal;
+      if (lo < minVal || hi > maxAllowed || lo > hi) {
+        return { error: `数值越界 "${part}"（允许 ${minVal}..${maxAllowed}）` };
+      }
+      for (let v = lo; v <= hi; v += step) {
+        set.add((allowSevenAsZero && v === 7) ? 0 : v);
+      }
+    }
+    if (!set.size) return { error: `无匹配值 "${s}"` };
+    return { set };
+  }
+
+  function formatAutoPreviewStamp(d) {
+    const pad = n => String(n).padStart(2, '0');
+    const wNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${wNames[d.getDay()]} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function describeCronHumanJS(fields, mins, hours, doms, mons, dows) {
+    const [fMin, fHr, fDom, fMon, fDow] = fields;
+    const pad = n => String(n).padStart(2, '0');
+    const wNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    let timePart = '';
+    if (fMin.startsWith('*/') && fHr === '*') {
+      timePart = `每隔 ${fMin.slice(2)} 分钟`;
+    } else if (fMin === '0' && fHr === '*') {
+      timePart = '每小时整点';
+    } else if (fMin === '0' && fHr.startsWith('*/')) {
+      timePart = `每隔 ${fHr.slice(2)} 小时整点`;
+    } else if (mins.size === 1 && hours.size === 1) {
+      timePart = `${pad([...hours][0])}:${pad([...mins][0])}`;
+    } else if (mins.size === 1 && hours.size <= 4) {
+      const m = pad([...mins][0]);
+      timePart = [...hours].sort((a, b) => a - b).map(h => `${pad(h)}:${m}`).join('、');
+    } else {
+      timePart = `${fHr === '*' ? '每小时' : fHr + ' 时'} ${fMin === '*' ? '每分钟' : fMin + ' 分'}`;
+    }
+
+    let dayPart = '';
+    if (fMon !== '*') {
+      dayPart += `${fMon} 月 `;
+    }
+    if (fDom === '*' && fDow === '*') {
+      dayPart += (fHr === '*' ? '' : '每天 ');
+    } else if (fDom === '*') {
+      const sorted = [...dows].sort((a, b) => a - b);
+      if (sorted.length === 5 && sorted.join(',') === '1,2,3,4,5') dayPart += '工作日 ';
+      else if (sorted.length === 2 && sorted.join(',') === '0,6') dayPart += '周末 ';
+      else if (sorted.length === 7) dayPart += '每天 ';
+      else dayPart += '每' + sorted.map(w => wNames[w]).join('、') + ' ';
+    } else if (fDow === '*') {
+      dayPart += `每月 ${fDom} 日 `;
+    } else {
+      dayPart += `每月 ${fDom} 日或每周 ${fDow} `;
+    }
+    return `${(dayPart + timePart).trim()} 执行`;
+  }
+
+  function computeAutoSchedulePreview(tr) {
+    if (!tr) return { ok: true, human: '仅手动触发', nextRuns: [] };
+    const kind = tr.kind || 'cron';
+    const now = new Date();
+    if (kind === 'manual') {
+      return { ok: true, human: '仅手动点击或 MCP 调用触发', nextRuns: [] };
+    }
+    if (kind === 'event') {
+      const evLabel = tr.eventKind === 'task_failed' ? '任意任务执行失败时自动触发' : '任意任务执行完成时自动触发';
+      return { ok: true, human: evLabel, nextRuns: [] };
+    }
+    if (kind === 'interval') {
+      const mins = Number(tr.intervalMinutes);
+      if (!Number.isFinite(mins) || mins < 1) {
+        return { ok: false, error: '固定间隔分钟数须 >= 1' };
+      }
+      const human = mins >= 60 && mins % 60 === 0
+        ? `每隔 ${mins / 60} 小时循环执行`
+        : `每隔 ${Math.round(mins)} 分钟循环执行`;
+      const nextRuns = [1, 2, 3].map(k => formatAutoPreviewStamp(new Date(now.getTime() + k * Math.round(mins) * 60000)));
+      return { ok: true, human, nextRuns };
+    }
+    if (kind === 'daily' || kind === 'weekly') {
+      const parts = String(tr.timeOfDay || '09:00').trim().split(':');
+      const hh = Number(parts[0]), mm = Number(parts[1]);
+      if (parts.length !== 2 || !Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+        return { ok: false, error: '时间格式须为合法 24 小时制 HH:MM' };
+      }
+      const pad = n => String(n).padStart(2, '0');
+      const hhmm = `${pad(hh)}:${pad(mm)}`;
+      if (kind === 'daily') {
+        const nextRuns = [];
+        let cur = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+        if (cur <= now) cur.setDate(cur.getDate() + 1);
+        for (let i = 0; i < 3; i++) {
+          nextRuns.push(formatAutoPreviewStamp(cur));
+          cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1, hh, mm, 0, 0);
+        }
+        return { ok: true, human: `每天 ${hhmm} 执行`, nextRuns };
+      }
+      const wDays = new Set(Array.isArray(tr.weekdays) ? tr.weekdays.map(Number).filter(n => n >= 0 && n <= 6) : []);
+      if (!wDays.size) {
+        return { ok: false, error: '每周定时至少需要选择 1 个星期' };
+      }
+      const wNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+      const sorted = [...wDays].sort((a, b) => (a === 0 ? 7 : a) - (b === 0 ? 7 : b));
+      const human = (sorted.length === 5 && sorted.join(',') === '1,2,3,4,5')
+        ? `每个工作日 ${hhmm} 执行`
+        : `每${sorted.map(w => wNames[w]).join('、')} ${hhmm} 执行`;
+      const nextRuns = [];
+      let cursor = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+      for (let off = 0; off < 28 && nextRuns.length < 3; off++) {
+        const cand = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + off, hh, mm, 0, 0);
+        if (cand > now && wDays.has(cand.getDay())) {
+          nextRuns.push(formatAutoPreviewStamp(cand));
+        }
+      }
+      return { ok: true, human, nextRuns };
+    }
+    // 5-field Cron parser matching backend scheduler.NextCronTime
+    const rawExpr = String(tr.cronExpr || '').trim();
+    const fields = rawExpr.split(/\s+/).filter(Boolean);
+    if (fields.length !== 5) {
+      return { ok: false, error: 'Cron 表达式须为 5 段（分 时 日 月 周），例如 0 9 * * 1-5' };
+    }
+    const mins = parseCronFieldJS(fields[0], 0, 59, false);
+    if (mins.error) return { ok: false, error: '分钟字段错误：' + mins.error };
+    const hours = parseCronFieldJS(fields[1], 0, 23, false);
+    if (hours.error) return { ok: false, error: '小时字段错误：' + hours.error };
+    const doms = parseCronFieldJS(fields[2], 1, 31, false);
+    if (doms.error) return { ok: false, error: '日期字段错误：' + doms.error };
+    const mons = parseCronFieldJS(fields[3], 1, 12, false);
+    if (mons.error) return { ok: false, error: '月份字段错误：' + mons.error };
+    const dows = parseCronFieldJS(fields[4], 0, 6, true);
+    if (dows.error) return { ok: false, error: '星期字段错误：' + dows.error };
+
+    const domWild = fields[2] === '*';
+    const dowWild = fields[4] === '*';
+    const nextRuns = [];
+    let cur = new Date(now.getTime());
+    cur.setSeconds(0, 0);
+    cur = new Date(cur.getTime() + 60000);
+    const limitMs = cur.getTime() + 4 * 366 * 86400000;
+    let guard = 0;
+    while (cur.getTime() < limitMs && nextRuns.length < 3 && guard < 100000) {
+      guard++;
+      if (!mons.set.has(cur.getMonth() + 1)) {
+        cur = new Date(cur.getFullYear(), cur.getMonth() + 1, 1, 0, 0, 0, 0);
+        continue;
+      }
+      const dayOK = (domWild && dowWild)
+        ? true
+        : domWild
+          ? dows.set.has(cur.getDay())
+          : dowWild
+            ? doms.set.has(cur.getDate())
+            : (doms.set.has(cur.getDate()) || dows.set.has(cur.getDay()));
+      if (!dayOK) {
+        cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1, 0, 0, 0, 0);
+        continue;
+      }
+      if (!hours.set.has(cur.getHours())) {
+        const nextH = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate(), cur.getHours() + 1, 0, 0, 0);
+        cur = nextH > cur ? nextH : new Date(cur.getTime() + 3600000);
+        continue;
+      }
+      if (!mins.set.has(cur.getMinutes())) {
+        cur = new Date(cur.getTime() + 60000);
+        continue;
+      }
+      nextRuns.push(formatAutoPreviewStamp(cur));
+      cur = new Date(cur.getTime() + 60000);
+    }
+    if (!nextRuns.length) {
+      return { ok: false, error: '未来几年内没有匹配该 Cron 表达式的时间' };
+    }
+    const human = describeCronHumanJS(fields, mins.set, hours.set, doms.set, mons.set, dows.set);
+    return { ok: true, human, nextRuns };
+  }
+
+  function renderAutoTriggerPreviewHTML(tr) {
+    const pv = computeAutoSchedulePreview(tr);
+    if (!pv.ok) {
+      return `<div class="auto-trigger-preview is-err" id="autoTriggerPreview"><span class="auto-pv-badge">语法有误</span><span>${esc(pv.error)}</span></div>`;
+    }
+    const runsHtml = (pv.nextRuns || []).length
+      ? `<span class="auto-pv-runs"><span class="auto-pv-lbl">接下来 3 次：</span>${pv.nextRuns.map(t => `<span class="auto-pv-chip">${esc(t)}</span>`).join('')}</span>`
+      : '';
+    return `<div class="auto-trigger-preview" id="autoTriggerPreview"><span class="auto-pv-human">${esc(pv.human)}</span>${runsHtml}</div>`;
+  }
+
+  function updateAutoTriggerPreviewInDOM() {
+    const box = $('#autoTriggerPreview');
+    if (!box || !ui.autoDraft) return;
+    box.outerHTML = renderAutoTriggerPreviewHTML(ui.autoDraft.trigger);
+  }
+
+  function normalizeAutoRuleForCompare(r) {
+    if (!r) return '';
+    const tr = r.trigger || {};
+    return JSON.stringify({
+      name: String(r.name || '').trim(),
+      description: String(r.description || '').trim(),
+      enabled: Boolean(r.enabled),
+      prompt: String(r.prompt || '').trim(),
+      stationId: String(r.stationId || ''),
+      subAgent: String(r.subAgent || ''),
+      model: String(r.model || '').trim(),
+      effort: String(r.effort || ''),
+      repoPath: String(r.repoPath || ''),
+      isCodeTask: Boolean(r.isCodeTask),
+      permissionMode: String(r.permissionMode || 'editable'),
+      autoAccept: Boolean(r.autoAccept),
+      skipIfRunning: Boolean(r.skipIfRunning),
+      trigger: {
+        kind: tr.kind || 'cron',
+        cronExpr: String(tr.cronExpr || '').trim(),
+        intervalMinutes: Number(tr.intervalMinutes) || 60,
+        timeOfDay: String(tr.timeOfDay || '09:00').trim(),
+        weekdays: Array.isArray(tr.weekdays) ? [...tr.weekdays].sort((a, b) => a - b) : [],
+        eventKind: tr.eventKind || 'task_completed',
+      },
+      callbacks: (r.callbacks || []).map(c => ({
+        kind: c.kind || 'webhook',
+        enabled: c.enabled !== false,
+        onStatus: c.onStatus || 'all',
+        url: String(c.url || '').trim(),
+        secret: String(c.secret || '').trim(),
+        dingTalkMode: c.dingTalkMode || 'group',
+        dingTalkTarget: String(c.dingTalkTarget || '').trim(),
+        followUpTitle: String(c.followUpTitle || '').trim(),
+        followUpPrompt: String(c.followUpPrompt || '').trim(),
+      })),
+    });
+  }
+
+  function isAutomationDraftDirty() {
+    const d = ui.autoDraft;
+    if (!d) return false;
+    if (!d.id) {
+      return Boolean(String(d.name || '').trim() || String(d.prompt || '').trim() || String(d.description || '').trim());
+    }
+    const orig = (ui.automations || []).find(r => r.id === d.id);
+    if (!orig) return true;
+    return normalizeAutoRuleForCompare(d) !== normalizeAutoRuleForCompare(orig);
+  }
+
+  function updateAutoDirtyIndicatorInDOM() {
+    const pill = $('#autoUnsavedPill');
+    const saveBtn = $('#btnAutoSave');
+    const dirty = isAutomationDraftDirty();
+    if (pill) pill.style.display = dirty ? 'inline-flex' : 'none';
+    if (saveBtn && !saveBtn.disabled) {
+      saveBtn.classList.toggle('is-dirty', dirty);
+    }
+  }
+
+  function getAutoModelSuggestions(d) {
+    const stations = ui.snap?.stations || [];
+    const curSt = stations.find(s => s.id === d?.stationId);
+    const out = [];
+    const seen = new Set();
+    const push = m => {
+      const v = String(m || '').trim();
+      if (!v || seen.has(v.toLowerCase())) return;
+      seen.add(v.toLowerCase());
+      out.push(v);
+    };
+    if (curSt) {
+      const liveModels = isHostSubAgentStation(curSt.id)
+        ? getStationModelsForSubAgent(curSt, d?.subAgent || '')
+        : (curSt.availableModels || []);
+      liveModels.forEach(push);
+    }
+    const customAgents = ui.snap?.settings?.customAgents || [];
+    const ca = customAgents.find(a => ('custom:' + a.id) === d?.stationId);
+    if (ca?.defaultModel) push(ca.defaultModel);
+    if (ui.snap?.settings?.cloudAI?.model) push(ui.snap.settings.cloudAI.model);
+    stations.forEach(s => (s.availableModels || []).slice(0, 6).forEach(push));
+    ['claude-sonnet-4-6', 'claude-opus-4-6', 'gpt-5.3-codex', 'gemini-2.5-pro'].forEach(push);
+    return out;
+  }
+
+  function getAutoDingTalkTargetSuggestions() {
+    const seen = new Set();
+    const out = [];
+    const push = v => {
+      const s = String(v || '').trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      out.push(s);
+    };
+    (ui.snap?.settings?.dingTalkWatchGroups || []).forEach(push);
+    (ui.automations || []).forEach(r => (r.callbacks || []).forEach(c => {
+      if (c.kind === 'dingtalk' && c.dingTalkTarget) push(c.dingTalkTarget);
+    }));
+    return out;
+  }
+
+  function buildAutoAdvSummary(d) {
+    const permMap = { readonly: '只读调研', editable: '可读写代码', autonomous_local: '全自动执行' };
+    const effMap = { '': '默认深度', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max' };
+    const parts = [
+      d?.subAgent ? `子智能体 ${d.subAgent}` : '默认子智能体',
+      d?.model ? d.model : '默认模型',
+      d?.effort ? (effMap[d.effort] || d.effort) : null,
+      permMap[d?.permissionMode || 'editable'] || '可读写代码',
+      d?.isCodeTask ? '记录 Git 变更' : '非代码任务',
+    ].filter(Boolean);
+    return parts.join(' · ');
+  }
+
+  function updateAutoAdvSummaryInDOM() {
+    const el = $('#autoAdvSummary');
+    if (el && ui.autoDraft) el.textContent = buildAutoAdvSummary(ui.autoDraft);
+  }
+
+  function updateAutoPromptStatsInDOM() {
+    const el = $('#autoPromptStats');
+    const ta = $('#autoPrompt');
+    if (!el || !ta) return;
+    const val = ta.value || '';
+    const lines = val ? val.split('\n').length : 0;
+    el.textContent = val ? `${val.length} 字 · ${lines} 行` : '输入 / 调出指令模板与技能';
+  }
+
+  function renderAutoPromptQuickChips() {
+    const host = $('#autoPromptTplRow');
+    if (!host) return;
+    const quickTpls = getQuickBarPromptTemplates(6);
+    host.innerHTML = [
+      ...quickTpls.map(tpl => {
+        const aliasTip = tpl.slash ? `/${tpl.slash} · ` : '';
+        return `<button type="button" class="qchip" data-auto-insert-tpl="${esc(tpl.text)}" title="${esc(aliasTip + tpl.text)}">+ ${esc(tpl.label)}</button>`;
+      }),
+      `<button type="button" class="qchip is-add" id="btnAutoSaveAsTpl" title="将当前提示词保存为可复用指令模板">+ 存为模板</button>`,
+      `<button type="button" class="qchip is-manage" data-open-stab="templates" title="管理全部指令模板">管理</button>`,
+    ].join('');
+  }
+
+  function insertTextAtTextareaCursor(ta, text, { newlineJoin = false } = {}) {
+    if (!ta || !text) return;
+    const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
+    const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : ta.value.length;
+    const before = ta.value.slice(0, start);
+    const after = ta.value.slice(end);
+    let insert = text;
+    if (newlineJoin && before.trim() && !before.endsWith('\n')) {
+      insert = '\n' + insert;
+    }
+    ta.value = before + insert + after;
+    const nextPos = before.length + insert.length;
+    ta.focus();
+    try { ta.setSelectionRange(nextPos, nextPos); } catch {}
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
   function formatAutoTriggerSummary(tr) {
@@ -29994,6 +30390,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#autoRepo')) d.repoPath = g('#autoRepo') || '';
     if ($('#autoIsCode')) d.isCodeTask = Boolean($('#autoIsCode').checked);
     if ($('#autoAccept')) d.autoAccept = Boolean($('#autoAccept').checked);
+    if ($('#autoSkipRunning')) d.skipIfRunning = Boolean($('#autoSkipRunning').checked);
     d.trigger = d.trigger || { kind: 'cron' };
     if ($('#autoCronExpr')) d.trigger.cronExpr = g('#autoCronExpr') || '';
     if ($('#autoIntervalMin')) d.trigger.intervalMinutes = Math.max(1, Number(g('#autoIntervalMin')) || 60);
@@ -30024,6 +30421,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         };
       });
     }
+    updateAutoDirtyIndicatorInDOM();
+    updateAutoAdvSummaryInDOM();
+    updateAutoPromptStatsInDOM();
   }
 
   function renderAutomationsPanel(stage) {
@@ -30119,14 +30519,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return `<div style="font-size:12px;color:var(--text-3)">仅通过「立即运行」按钮或星舵 MCP 工具 <code class="t-code">run_automation</code> 手动触发。</div>`;
     })();
 
+    const modelSuggests = getAutoModelSuggestions(d);
+    const dtTargetSuggests = getAutoDingTalkTargetSuggestions();
+    const advOpen = Boolean(ui.autoAdvOpen);
+    const dirtyNow = isAutomationDraftDirty();
+    const quickTpls = getQuickBarPromptTemplates(6);
+    const promptVal = d.prompt || '';
+    const promptStatText = promptVal ? `${promptVal.length} 字 · ${promptVal.split('\n').length} 行` : '输入 / 调出指令模板与技能';
+
     const editorHtml = `
       <div class="auto-sec-card">
         <div class="auto-sec-title">
           <span>基本信息</span>
-          <div style="display:flex;align-items:center;gap:12px;font-weight:400;font-size:12px">
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="autoAccept"${d.autoAccept ? ' checked' : ''} /> <span>完成后自动归档验收</span></label>
-            <button type="button" class="sw ${d.enabled ? 'on' : ''}" id="btnAutoDraftEnabled" title="启用或停用该自动化"></button>
-          </div>
+          <label class="auto-inline-chk"><input type="checkbox" id="autoAccept"${d.autoAccept ? ' checked' : ''} /> <span>完成后自动归档验收</span></label>
         </div>
         <div class="auto-grid-2">
           <div class="s-field">
@@ -30141,52 +30546,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </div>
 
       <div class="auto-sec-card">
-        <div class="auto-sec-title"><span>触发方式</span>${d.nextRunAt ? `<span style="font-weight:400;font-size:11.5px;color:var(--text-3)">下次计划执行：${esc(formatAutoTime(d.nextRunAt))}</span>` : ''}</div>
+        <div class="auto-sec-title">
+          <span>触发方式</span>
+          <div style="display:flex;align-items:center;gap:12px;font-weight:400;font-size:12px">
+            ${trKind !== 'manual' ? `<label class="auto-inline-chk" title="当该规则上一次触发的任务仍在执行中时，跳过本次定时/事件触发，防止重复堆积"><input type="checkbox" id="autoSkipRunning"${d.skipIfRunning ? ' checked' : ''} /> <span>上次未完成时跳过</span></label>` : ''}
+            ${d.nextRunAt ? `<span style="font-size:11.5px;color:var(--text-3)">下次计划：${esc(formatAutoTime(d.nextRunAt))}</span>` : ''}
+          </div>
+        </div>
         <div class="seg-native" id="autoTriggerSeg">
           ${[['cron', 'Cron 表达式'], ['interval', '固定间隔'], ['daily', '每天定时'], ['weekly', '每周定时'], ['event', '事件触发'], ['manual', '仅手动']].map(([k, l]) =>
             `<button type="button" class="${trKind === k ? 'active' : ''}" data-auto-tr-kind="${k}">${l}</button>`).join('')}
         </div>
         ${triggerBodyHtml}
+        ${renderAutoTriggerPreviewHTML(tr)}
       </div>
 
       <div class="auto-sec-card">
-        <div class="auto-sec-title"><span>智能体、模型与提示词</span></div>
-        <div class="auto-grid-3">
+        <div class="auto-sec-title"><span>执行与提示词</span></div>
+        <div class="auto-grid-2">
           <div class="s-field">
             <label><span>执行工位 / 智能体</span></label>
             <select id="autoStation" class="native-sel">
               ${stations.filter(s => !s.isCustom).map(s => `<option value="${esc(s.id)}"${d.stationId === s.id ? ' selected' : ''}>${esc(s.name)}${s.ready ? '' : '（未就绪）'}</option>`).join('')}
               ${customAgents.map(a => `<option value="${esc('custom:' + a.id)}"${d.stationId === 'custom:' + a.id ? ' selected' : ''}>自定义 · ${esc(a.name)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="s-field">
-            <label><span>内部子智能体（Orca / T3）</span></label>
-            ${subAgents.length ? `
-              <select id="autoSubAgent" class="native-sel">
-                <option value="">默认子智能体</option>
-                ${subAgents.map(sa => `<option value="${esc(sa.id)}"${d.subAgent === sa.id ? ' selected' : ''}>${esc(sa.name || sa.id)}</option>`).join('')}
-              </select>` : `
-              <input id="autoSubAgent" class="native-input" value="${esc(d.subAgent || '')}" placeholder="可选（如 antigravity / claude / codex）" />`}
-          </div>
-          <div class="s-field">
-            <label><span>模型（留空使用工位默认）</span></label>
-            <input id="autoModel" class="native-input" value="${esc(d.model || '')}" placeholder="如 gemini-4-neon-high / claude-sonnet-4-6" />
-          </div>
-        </div>
-        <div class="auto-grid-3">
-          <div class="s-field">
-            <label><span>推理深度（Effort）</span></label>
-            <select id="autoEffort" class="native-sel">
-              ${[['', '默认'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra High'], ['max', 'Max']].map(([v, l]) =>
-                `<option value="${v}"${(d.effort || '') === v ? ' selected' : ''}>${l}</option>`).join('')}
-            </select>
-          </div>
-          <div class="s-field">
-            <label><span>执行权限模式</span></label>
-            <select id="autoPerm" class="native-sel">
-              <option value="readonly"${d.permissionMode === 'readonly' ? ' selected' : ''}>只读调研（ReadOnly）</option>
-              <option value="editable"${(!d.permissionMode || d.permissionMode === 'editable') ? ' selected' : ''}>可读写代码（Editable）</option>
-              <option value="autonomous_local"${d.permissionMode === 'autonomous_local' ? ' selected' : ''}>全自动本地执行（Autonomous）</option>
             </select>
           </div>
           <div class="s-field">
@@ -30198,20 +30580,87 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </select>
           </div>
         </div>
-        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
-          <input type="checkbox" id="autoIsCode"${d.isCodeTask ? ' checked' : ''} /> <span>作为代码任务执行（记录工作区 Git 变更）</span>
-        </label>
+
+        <div class="auto-adv-wrap${advOpen ? ' open' : ''}">
+          <button type="button" class="auto-adv-toggle" id="btnAutoToggleAdv" aria-expanded="${advOpen ? 'true' : 'false'}">
+            <span class="auto-adv-arrow">${advOpen ? '▾' : '▸'}</span>
+            <span class="auto-adv-title">高级执行参数</span>
+            <span class="auto-adv-summary" id="autoAdvSummary">${esc(buildAutoAdvSummary(d))}</span>
+          </button>
+          <div class="auto-adv-body"${advOpen ? '' : ' style="display:none"'}>
+            <div class="auto-grid-2">
+              <div class="s-field">
+                <label><span>内部子智能体（Orca / T3）</span></label>
+                ${subAgents.length ? `
+                  <select id="autoSubAgent" class="native-sel">
+                    <option value="">默认子智能体</option>
+                    ${subAgents.map(sa => `<option value="${esc(sa.id)}"${d.subAgent === sa.id ? ' selected' : ''}>${esc(sa.name || sa.id)}</option>`).join('')}
+                  </select>` : `
+                  <input id="autoSubAgent" class="native-input" value="${esc(d.subAgent || '')}" placeholder="可选（如 antigravity / claude / codex）" />`}
+              </div>
+              <div class="s-field">
+                <label><span>模型（留空使用工位默认）</span></label>
+                <input id="autoModel" class="native-input" list="autoModelSuggestList" value="${esc(d.model || '')}" placeholder="下拉选择或手填模型 ID" />
+                <datalist id="autoModelSuggestList">${modelSuggests.map(m => `<option value="${esc(m)}"></option>`).join('')}</datalist>
+              </div>
+            </div>
+            <div class="auto-grid-2">
+              <div class="s-field">
+                <label><span>推理深度（Effort）</span></label>
+                <select id="autoEffort" class="native-sel">
+                  ${[['', '默认'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra High'], ['max', 'Max']].map(([v, l]) =>
+                    `<option value="${v}"${(d.effort || '') === v ? ' selected' : ''}>${l}</option>`).join('')}
+                </select>
+              </div>
+              <div class="s-field">
+                <label><span>执行权限模式</span></label>
+                <select id="autoPerm" class="native-sel">
+                  <option value="readonly"${d.permissionMode === 'readonly' ? ' selected' : ''}>只读调研（ReadOnly）</option>
+                  <option value="editable"${(!d.permissionMode || d.permissionMode === 'editable') ? ' selected' : ''}>可读写代码（Editable）</option>
+                  <option value="autonomous_local"${d.permissionMode === 'autonomous_local' ? ' selected' : ''}>全自动本地执行（Autonomous）</option>
+                </select>
+              </div>
+            </div>
+            <label class="auto-inline-chk">
+              <input type="checkbox" id="autoIsCode"${d.isCodeTask ? ' checked' : ''} /> <span>作为代码任务执行（记录工作区 Git 变更）</span>
+            </label>
+          </div>
+        </div>
+
         <div class="s-field">
-          <label><span>执行提示词（Prompt）*</span></label>
-          <textarea id="autoPrompt" class="native-ta" style="min-height:130px" placeholder="编写要交由智能体定时或事件触发自动执行的完整提示词...">${esc(d.prompt || '')}</textarea>
+          <label>
+            <span>执行提示词（Prompt）*</span>
+            <small id="autoPromptStats" style="color:var(--text-3);font-weight:400">${esc(promptStatText)}</small>
+          </label>
+          <div class="auto-prompt-bar">
+            <div class="auto-prompt-row" id="autoPromptTplRow">
+              ${quickTpls.map(tpl => `<button type="button" class="qchip" data-auto-insert-tpl="${esc(tpl.text)}" title="${esc((tpl.slash ? '/' + tpl.slash + ' · ' : '') + tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}
+              <button type="button" class="qchip is-add" id="btnAutoSaveAsTpl" title="将当前提示词保存为可复用指令模板">+ 存为模板</button>
+              <button type="button" class="qchip is-manage" data-open-stab="templates" title="管理全部指令模板">管理</button>
+            </div>
+            <div class="auto-save-tpl-pop" id="autoSaveTplBox" style="display:none">
+              <input id="autoSaveTplLabel" class="native-input" style="height:26px;font-size:12px;flex:1;min-width:130px" placeholder="模板名称（如：周五周报汇总）" />
+              <input id="autoSaveTplSlash" class="native-input" style="height:26px;font-size:12px;width:110px;font-family:var(--font-mono)" placeholder="/别名（可选）" />
+              <button type="button" class="btn primary" id="btnAutoSaveTplConfirm" style="height:26px;font-size:11.5px;padding:0 10px">保存</button>
+              <button type="button" class="btn" id="btnAutoSaveTplCancel" style="height:26px;font-size:11.5px;padding:0 8px">取消</button>
+            </div>
+            <div class="auto-prompt-row is-vars">
+              <span class="auto-vars-lbl">动态变量：</span>
+              ${AUTO_PROMPT_VARS.map(v => `<button type="button" class="auto-var-chip" data-auto-insert-var="${esc(v.token)}" title="${esc(v.tip)}"><code>${esc(v.token)}</code><span>${esc(v.label)}</span></button>`).join('')}
+            </div>
+          </div>
+          <div class="slash-field-wrap">
+            <textarea id="autoPrompt" class="native-ta" style="min-height:156px" placeholder="输入提示词，按 / 随时调用指令模板或本地技能（如 /weekly-report）...">${esc(promptVal)}</textarea>
+          </div>
         </div>
       </div>
 
       <div class="auto-sec-card">
         <div class="auto-sec-title">
-          <span>执行完成回调（闭环通知与下游联动）</span>
+          <span>执行完成回调</span>
           <button type="button" class="btn" id="btnAutoAddCallback" style="height:26px;font-size:11.5px">+ 添加回调</button>
         </div>
+        <datalist id="autoDtTargetSuggestList">${dtTargetSuggests.map(t => `<option value="${esc(t)}"></option>`).join('')}</datalist>
         <div id="autoCallbacksList" style="display:flex;flex-direction:column;gap:8px">
           ${cbs.length ? cbs.map((cb, idx) => `
             <div class="auto-cb-item" data-cb-idx="${idx}" data-cb-id="${esc(cb.id || ('cb_' + (idx + 1)))}">
@@ -30243,24 +30692,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                     <option value="group"${cb.dingTalkMode !== 'dm' ? ' selected' : ''}>发送到钉钉群聊</option>
                     <option value="dm"${cb.dingTalkMode === 'dm' ? ' selected' : ''}>单聊发送给个人</option>
                   </select>
-                  <input class="native-input" data-cb-field="dingTalkTarget" value="${esc(cb.dingTalkTarget || '')}" placeholder="目标群名或同事姓名" />
+                  <input class="native-input" data-cb-field="dingTalkTarget" list="autoDtTargetSuggestList" value="${esc(cb.dingTalkTarget || '')}" placeholder="下拉选择已配置群名或输入目标" />
                 </div>` : cb.kind === 'create_task' ? `
                 <div class="auto-grid-2">
                   <input class="native-input" data-cb-field="followUpTitle" value="${esc(cb.followUpTitle || '')}" placeholder="后续待办标题" />
                   <input class="native-input" data-cb-field="followUpPrompt" value="${esc(cb.followUpPrompt || '')}" placeholder="附加给后续待办的处理说明" />
                 </div>` : `
                 <div style="font-size:11.5px;color:var(--text-3)">自动化执行结束时弹出 Windows 桌面通知并播放提示音。</div>`}
-            </div>`).join('') : `<div style="font-size:12px;color:var(--text-3)">尚未添加回调。可配置 Webhook、钉钉群通知、桌面提醒或创建后续待办形成闭环。</div>`}
-        </div>
-      </div>
-
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:4px">
-        <div>
-          ${d.id ? `<button type="button" class="btn danger" id="btnAutoDelete">删除规则</button>` : ''}
-        </div>
-        <div style="display:flex;gap:8px">
-          ${d.id ? `<button type="button" class="btn" id="btnAutoRunSelected">▶ 立即运行一次</button>` : ''}
-          <button type="button" class="btn primary" id="btnAutoSave">保存自动化规则</button>
+            </div>`).join('') : `<div style="font-size:12px;color:var(--text-3)">尚未添加回调。可配置 Webhook、钉钉群通知、桌面提醒或创建后续待办。</div>`}
         </div>
       </div>`;
 
@@ -30294,7 +30733,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${run.error ? `<div style="font-size:11.5px;color:var(--danger)">错误：${esc(run.error)}</div>` : ''}
             ${cbPills ? `<div class="auto-cb-pills">${cbPills}</div>` : ''}
           </div>`;
-      }).join('') : `<div class="smart-rec-empty" style="padding:36px 16px">暂无执行记录。点击「▶ 立即运行一次」或等待定时触发后，此处会完整记录每次运行结果与回调送达状态。</div>`}`;
+      }).join('') : `<div class="smart-rec-empty" style="padding:36px 16px">暂无执行记录。点击下方「▶ 立即运行」或等待定时触发后，此处会记录每次运行结果与回调送达状态。</div>`}`;
 
     stage.innerHTML = `
       <div class="auto-studio" id="autoStudio" data-auto-draft-id="${esc(d.id || '__new__')}">
@@ -30325,7 +30764,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                     <button type="button" class="sb-mini-act" data-auto-run="${esc(r.id)}">▶ 运行</button>
                   </div>
                 </div>`;
-            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">还没有自动化规则。<br/>点击右上角「+ 新建」创建定时巡检、每日周报或事件回调闭环。</div>`}
+            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">还没有自动化规则。<br/>可从右侧快捷预设一键启用，或点击「+ 新建」自定义规则。</div>`}
           </div>
         </aside>
         <div class="auto-resizer" data-auto-resizer="1" title="拖动调节规则列表宽度（双击恢复默认）"></div>
@@ -30333,6 +30772,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="auto-detail-tabs">
             <div style="display:flex;align-items:center;gap:10px;min-width:0">
               <strong style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.id ? (d.name || '编辑规则') : '新建自动化规则')}</strong>
+              <span class="auto-unsaved-pill" id="autoUnsavedPill" style="display:${dirtyNow ? 'inline-flex' : 'none'}">未保存</span>
+              ${tab === 'editor' ? `
+                <label class="auto-hd-switch" title="${d.enabled ? '规则已启用' : '规则已停用'}">
+                  <button type="button" class="sw ${d.enabled ? 'on' : ''}" id="btnAutoDraftEnabled"></button>
+                  <span>${d.enabled ? '已启用' : '已停用'}</span>
+                </label>` : ''}
             </div>
             <div class="seg-native">
               <button type="button" class="${tab === 'editor' ? 'active' : ''}" data-auto-tab="editor">规则配置</button>
@@ -30342,6 +30787,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="auto-detail-scroll">
             ${tab === 'runs' ? runsHtml : `${window.StarHelmSmart?.renderAutomationTemplatesSlot?.() || ''}${editorHtml}`}
           </div>
+          ${tab === 'editor' ? `
+            <div class="auto-detail-foot">
+              <div class="auto-foot-l">
+                ${d.id ? `<button type="button" class="btn danger" id="btnAutoDelete">删除规则</button>` : ''}
+                ${d.id ? `<button type="button" class="btn" id="btnAutoDuplicate">复制规则</button>` : ''}
+              </div>
+              <div class="auto-foot-r">
+                ${d.id ? `<button type="button" class="btn" id="btnAutoRunSelected">▶ 立即运行</button>` : ''}
+                <button type="button" class="btn primary${dirtyNow ? ' is-dirty' : ''}" id="btnAutoSave">保存自动化规则</button>
+              </div>
+            </div>` : ''}
         </section>
       </div>`;
     window.StarHelmSmart?.loadAutomationTemplates?.();
@@ -30458,6 +30914,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       $('#autoCronExpr').value = cronPre.dataset.autoCronPreset;
       syncAutomationDraftFromDOM();
       studio.querySelectorAll('[data-auto-cron-preset]').forEach(b => b.classList.toggle('active', b === cronPre));
+      updateAutoTriggerPreviewInDOM();
       return;
     }
     const intPre = e.target.closest('[data-auto-int-preset]');
@@ -30476,6 +30933,104 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (cur.has(wd)) cur.delete(wd); else cur.add(wd);
       ui.autoDraft.trigger.weekdays = [...cur].sort((a, b) => a - b);
       renderAutomationsPanel($('#mainStage'));
+      return;
+    }
+    if (e.target.closest('#btnAutoToggleAdv')) {
+      ui.autoAdvOpen = !ui.autoAdvOpen;
+      const wrap = studio.querySelector('.auto-adv-wrap');
+      const body = wrap?.querySelector('.auto-adv-body');
+      const arrow = wrap?.querySelector('.auto-adv-arrow');
+      const btn = $('#btnAutoToggleAdv');
+      if (wrap && body) {
+        wrap.classList.toggle('open', ui.autoAdvOpen);
+        body.style.display = ui.autoAdvOpen ? '' : 'none';
+        if (arrow) arrow.textContent = ui.autoAdvOpen ? '▾' : '▸';
+        if (btn) btn.setAttribute('aria-expanded', ui.autoAdvOpen ? 'true' : 'false');
+      }
+      return;
+    }
+    const tplChip = e.target.closest('[data-auto-insert-tpl]');
+    if (tplChip) {
+      const ta = $('#autoPrompt');
+      const text = tplChip.dataset.autoInsertTpl || '';
+      if (ta && text) insertTextAtTextareaCursor(ta, text, { newlineJoin: true });
+      return;
+    }
+    const varChip = e.target.closest('[data-auto-insert-var]');
+    if (varChip) {
+      const ta = $('#autoPrompt');
+      const token = varChip.dataset.autoInsertVar || '';
+      if (ta && token) insertTextAtTextareaCursor(ta, token, { newlineJoin: false });
+      return;
+    }
+    if (id === 'btnAutoSaveAsTpl') {
+      const promptText = String($('#autoPrompt')?.value || '').trim();
+      if (!promptText) {
+        toast('请先填写执行提示词，再存为指令模板', 'warn');
+        $('#autoPrompt')?.focus();
+        return;
+      }
+      const box = $('#autoSaveTplBox');
+      if (box) {
+        box.style.display = box.style.display === 'none' ? 'flex' : 'none';
+        if (box.style.display === 'flex') {
+          const lbl = $('#autoSaveTplLabel');
+          if (lbl && !lbl.value.trim()) lbl.value = String($('#autoName')?.value || '').trim().slice(0, 24);
+          lbl?.focus();
+        }
+      }
+      return;
+    }
+    if (id === 'btnAutoSaveTplCancel') {
+      const box = $('#autoSaveTplBox');
+      if (box) box.style.display = 'none';
+      return;
+    }
+    if (id === 'btnAutoSaveTplConfirm') {
+      const promptText = String($('#autoPrompt')?.value || '').trim();
+      const label = String($('#autoSaveTplLabel')?.value || '').trim();
+      const slash = normalizeTemplateSlash($('#autoSaveTplSlash')?.value || '');
+      if (!label) {
+        toast('请输入模板名称', 'warn');
+        $('#autoSaveTplLabel')?.focus();
+        return;
+      }
+      if (!promptText) {
+        toast('提示词内容不能为空', 'warn');
+        return;
+      }
+      const btn = e.target.closest('button') || e.target;
+      const stopLoading = beginButtonLoading(btn, '保存中…');
+      try {
+        const curList = getPromptTemplates().map(t => ({ ...t }));
+        curList.push({ label, slash, category: '自动化', pinned: true, text: promptText });
+        await persistPromptTemplates(curList, `已保存指令模板「${label}」`);
+        const box = $('#autoSaveTplBox');
+        if (box) box.style.display = 'none';
+        if ($('#autoSaveTplLabel')) $('#autoSaveTplLabel').value = '';
+        if ($('#autoSaveTplSlash')) $('#autoSaveTplSlash').value = '';
+      } catch (err) {
+        toast('保存模板失败：' + (err?.message || err), 'warn');
+      } finally {
+        stopLoading();
+      }
+      return;
+    }
+    if (id === 'btnAutoDuplicate' && ui.autoDraft) {
+      syncAutomationDraftFromDOM();
+      const clone = JSON.parse(JSON.stringify(ui.autoDraft));
+      clone.id = '';
+      clone.name = (clone.name ? clone.name + ' (副本)' : '新自动化规则 (副本)');
+      clone.lastRunAt = null;
+      clone.nextRunAt = null;
+      clone.lastStatus = '';
+      clone.runCount = 0;
+      ui.autoSelectedId = '';
+      ui.autoDraft = clone;
+      ui.autoTab = 'editor';
+      renderAutomationsPanel($('#mainStage'));
+      toast('已复制为新规则草稿，确认后点击保存即可生效');
+      setTimeout(() => $('#autoName')?.focus(), 20);
       return;
     }
     if (id === 'btnAutoAddCallback' && ui.autoDraft) {
@@ -30522,12 +31077,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         $('#autoPrompt')?.focus();
         return;
       }
+      const pv = computeAutoSchedulePreview(ui.autoDraft.trigger);
+      if (!pv.ok) {
+        toast(pv.error || '触发规则配置无效', 'warn');
+        return;
+      }
       if (ui.autoDraft.trigger?.kind === 'weekly') {
         const wds = Array.isArray(ui.autoDraft.trigger.weekdays) ? ui.autoDraft.trigger.weekdays : [1, 2, 3, 4, 5];
-        if (!wds.length) {
-          toast('每周定时至少需要选择 1 个星期', 'warn');
-          return;
-        }
         ui.autoDraft.trigger.weekdays = wds;
       }
       const saveBtn = e.target.closest('button') || e.target;
@@ -30592,6 +31148,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (e.target.id === 'autoCronExpr') {
       const curExpr = String(e.target.value || '').trim();
       studio.querySelectorAll('[data-auto-cron-preset]').forEach(b => b.classList.toggle('active', b.dataset.autoCronPreset === curExpr));
+      updateAutoTriggerPreviewInDOM();
+    } else if (e.target.id === 'autoIntervalMin' || e.target.id === 'autoTimeOfDay') {
+      updateAutoTriggerPreviewInDOM();
     }
   });
   document.addEventListener('change', e => {
@@ -30607,6 +31166,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.autoDraft.subAgent = '';
       }
       renderAutomationsPanel($('#mainStage'));
+      return;
+    }
+    if (e.target.id === 'autoSubAgent') {
+      syncAutomationDraftFromDOM();
+      const dl = $('#autoModelSuggestList');
+      if (dl) {
+        dl.innerHTML = getAutoModelSuggestions(ui.autoDraft).map(m => `<option value="${esc(m)}"></option>`).join('');
+      }
+      return;
+    }
+    if (e.target.id === 'autoEventKind' || e.target.id === 'autoTimeOfDay' || e.target.id === 'autoIntervalMin') {
+      syncAutomationDraftFromDOM();
+      updateAutoTriggerPreviewInDOM();
       return;
     }
     if (e.target.matches('[data-cb-field="kind"]')) {

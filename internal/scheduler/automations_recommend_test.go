@@ -233,3 +233,105 @@ func TestCloseTaskWithSubtaskStatusesHostOverrideAndCancelledDefault(t *testing.
 		t.Fatalf("expected sub_2 StatusDone/已修复, got %s/%s", gotSub.Status, gotSub.SourceStatus)
 	}
 }
+
+func TestExpandAutomationPromptVars(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	rule := domain.AutomationRule{
+		Name:     "周五周报汇总",
+		RepoPath: `D:\mywork\starhelm`,
+	}
+	// Wednesday 2026-12-09 -> week range Monday 2026-12-07 ~ Sunday 2026-12-13
+	wed := time.Date(2026, 12, 9, 17, 5, 0, 0, loc)
+	got := expandAutomationPromptVars("规则={{rule_name}} 日期={{date}} 时间={{time}} {{weekday}} 本周={{week_range}} 仓库={{repo}}", rule, wed)
+	want := "规则=周五周报汇总 日期=2026-12-09 时间=17:05 周三 本周=2026-12-07 ~ 2026-12-13 仓库=starhelm"
+	if got != want {
+		t.Fatalf("unexpected expanded prompt:\n got: %s\nwant: %s", got, want)
+	}
+
+	// Sunday 2026-12-13 must still belong to 2026-12-07 ~ 2026-12-13
+	sun := time.Date(2026, 12, 13, 9, 0, 0, 0, loc)
+	gotSun := expandAutomationPromptVars("{{weekday}}|{{week_range}}|{{repo}}", domain.AutomationRule{Name: "测试"}, sun)
+	wantSun := "周日|2026-12-07 ~ 2026-12-13|未指定仓库"
+	if gotSun != wantSun {
+		t.Fatalf("unexpected sunday expansion:\n got: %s\nwant: %s", gotSun, wantSun)
+	}
+}
+
+func TestAutomationSkipIfRunning(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	ctx := context.Background()
+
+	saved, err := sched.SaveAutomation(ctx, domain.AutomationRule{
+		Name:          "停滞巡检",
+		Enabled:       true,
+		SkipIfRunning: true,
+		Trigger:       domain.AutomationTrigger{Kind: "interval", IntervalMinutes: 15},
+		Prompt:        "检查任务状态",
+		StationID:     domain.StationCloudAI,
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation error: %v", err)
+	}
+	if !saved.SkipIfRunning {
+		t.Fatalf("expected SkipIfRunning persisted as true")
+	}
+
+	// Simulate an active running task + running AutomationRun
+	now := time.Now().UTC()
+	activeTask := domain.Task{
+		ID:        "auto_tsk_active",
+		Source:    domain.SourceLocal,
+		Title:     "[自动] 停滞巡检",
+		Status:    domain.StatusRunning,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.SaveTask(ctx, activeTask); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAutomationRun(ctx, domain.AutomationRun{
+		ID:             "arun_active",
+		AutomationID:   saved.ID,
+		AutomationName: saved.Name,
+		TriggerReason:  "interval",
+		TaskID:         activeTask.ID,
+		Status:         "running",
+		StartedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	past := now.Add(-1 * time.Minute)
+	saved.LastStatus = "running"
+	saved.NextRunAt = &past
+	if err := st.SaveAutomation(ctx, saved); err != nil {
+		t.Fatal(err)
+	}
+
+	sched.tickAutomations(ctx, now)
+	// Give any erroneously launched goroutine a moment, though none should launch
+	time.Sleep(40 * time.Millisecond)
+
+	runs, err := st.ListAutomationRuns(ctx, saved.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("expected SkipIfRunning to suppress duplicate run, got %d runs", len(runs))
+	}
+	refreshed, _ := st.GetAutomation(ctx, saved.ID)
+	if refreshed.NextRunAt == nil || !refreshed.NextRunAt.After(now) {
+		t.Fatalf("expected NextRunAt advanced past now even when skipped, got %v", refreshed.NextRunAt)
+	}
+
+	// Once task is completed (stale running status), isAutomationCurrentlyRunning must NOT deadlock
+	activeTask.Status = domain.StatusDone
+	_ = st.SaveTask(ctx, activeTask)
+	if sched.isAutomationCurrentlyRunning(ctx, *refreshed) {
+		t.Fatalf("expected stale running status with completed task to not block future runs")
+	}
+}

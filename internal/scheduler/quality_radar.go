@@ -1238,13 +1238,13 @@ func qrCollectSearchSegments(t domain.Task, memScreen string) []qrSearchSegment 
 
 // ListAutomationTemplates returns built-in ready-to-enable automation templates with valid AutomationRule configs.
 func (s *Scheduler) ListAutomationTemplates() []domain.AutomationTemplate {
-	morningPrompt := "请巡检 StarHelm 当前待办与进行中任务，重点梳理：\n" +
+	morningPrompt := "今天是 {{date}}（{{weekday}}），请巡检 StarHelm 当前待办与进行中任务，重点梳理：\n" +
 		"1. 已逾期或今日到期、以及高优先级任务清单；\n" +
 		"2. 处于 needs_me（待我确认）或 review（待验收）的阻塞项；\n" +
 		"3. 给出今天建议的执行顺序、可合并批处理的同仓库任务及风险提醒。\n" +
 		"输出简洁明了的早间开工简报。"
 
-	eodPrompt := "请扫描 StarHelm 中处于 review（待验收）与 done（已完成）状态的任务，执行下班前未闭环体检：\n" +
+	eodPrompt := "请扫描 StarHelm 中处于 review（待验收）与 done（已完成）状态的任务，执行 {{date}} 下班前未闭环体检：\n" +
 		"1. 列出回写状态为 pending 或 failed、尚未同步远端（云效/滴答）的任务；\n" +
 		"2. 检查来源为钉钉且仍有未回复沟通线程或未确认结论的任务；\n" +
 		"3. 汇总仍停留在 review 未签收的交付项，并给出逐条一键收尾建议。"
@@ -1254,7 +1254,7 @@ func (s *Scheduler) ListAutomationTemplates() []domain.AutomationTemplate {
 		"2. 判断卡点类型（权限审批、外部依赖超时、命令卡死或等待人工决策）；\n" +
 		"3. 给出最直接的解除阻塞建议动作。如当前无停滞任务，简短报告运行健康即可。"
 
-	weeklyPrompt := "请汇总本周 StarHelm 已完成的任务与交付记录，生成可直接用于周报和周会汇报的素材：\n" +
+	weeklyPrompt := "请汇总本周（{{week_range}}）StarHelm 已完成的任务与交付记录，生成可直接用于周报和周会汇报的素材：\n" +
 		"1. 按项目/仓库归类本周已完成的核心事项与业务价值结果；\n" +
 		"2. 提炼主要改动模块、重点缺陷修复及返工复盘要点；\n" +
 		"3. 列出当前仍在推进中的重点任务及下周计划建议，避免冗余编号与技术流水账。"
@@ -1358,6 +1358,7 @@ func (s *Scheduler) ListAutomationTemplates() []domain.AutomationTemplate {
 				IsCodeTask:     false,
 				PermissionMode: domain.PermReadOnly,
 				AutoAccept:     true,
+				SkipIfRunning:  true,
 				Callbacks: []domain.AutomationCallback{
 					{
 						Kind:     "notify",
