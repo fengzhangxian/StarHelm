@@ -608,4 +608,48 @@ func TestOrcaTranscriptDedupWrappedBoxDrawingTableWithInlineCode(t *testing.T) {
 	}
 }
 
+func TestOrcaTranscriptSSOTPreservesShortQueuedFollowUpsAndStripsExitNotice(t *testing.T) {
+	mainStr := preformatOrcaTranscriptMain([]string{
+		"> 请运行 dir 命令并简要汇报",
+		"● Ran (dir)",
+	})
+	rule := strings.Repeat("─", 60)
+	liveQueued := strings.Join([]string{
+		"> 请运行 dir 命令并简要汇报",
+		"● Ran (dir)",
+		"⣟  Running command... 1s",
+		"▸ 短消息2",
+		"▸ 短消息3：第二行...",
+		"▸ 短消息4",
+		"▸ 最后一条5 (alt+m to send immediately)",
+		rule,
+		">",
+		rule,
+		"  Press up to edit queued messages      auto · Gemini 4 Neon · high",
+	}, "\n")
+
+	full, _, safe := composePreformattedTranscriptWithLiveDockParts(mainStr, liveQueued)
+	if safe {
+		t.Fatalf("expected dockOnlySafe=false when liveQueued has unflushed queued prompts")
+	}
+	for _, want := range []string{"▸ 短消息2", "▸ 短消息3", "▸ 短消息4", "▸ 最后一条5"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("expected queued follow-up %q preserved in SSOT composed screen:\n%s", want, full)
+		}
+	}
+
+	// Exit notice must be stripped cleanly from composed SSOT screen too
+	liveExited := strings.Join([]string{
+		"> 请运行 dir 命令并简要汇报",
+		"● Ran (dir)",
+		"Resume with -c (or command below):",
+		"agy --conversation=40a15319-e1eb-44ad-8748-a84aa42ac5a2",
+		`D:\mywork>`,
+	}, "\n")
+	fullExited, _, _ := composePreformattedTranscriptWithLiveDockParts(mainStr, liveExited)
+	if strings.Contains(fullExited, "Resume with") || strings.Contains(fullExited, "40a15319-e1eb-44ad-8748-a84aa42ac5a2") {
+		t.Fatalf("expected exit notice stripped from composed SSOT screen:\n%s", fullExited)
+	}
+}
+
 

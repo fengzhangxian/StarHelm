@@ -28,6 +28,7 @@ type mockNativePTYHandle struct {
 	snap         []byte
 	seq          uint64
 	plain        string
+	turnActive   bool
 }
 
 func (m *mockNativePTYHandle) SendInput(_ context.Context, text string) error {
@@ -52,8 +53,16 @@ func (m *mockNativePTYHandle) SendTerminalInput(_ context.Context, text string, 
 func (m *mockNativePTYHandle) WriteRaw(data []byte) error {
 	m.mu.Lock()
 	m.written = append(m.written, data...)
+	if strings.Contains(string(data), "\r") && !strings.HasPrefix(strings.TrimSpace(string(data)), "/") && strings.TrimSpace(string(data)) != "" {
+		m.turnActive = true
+	}
 	m.mu.Unlock()
 	return nil
+}
+func (m *mockNativePTYHandle) IsTurnActive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.turnActive
 }
 func (m *mockNativePTYHandle) Resize(cols, rows int) error {
 	m.mu.Lock()
@@ -496,5 +505,118 @@ func TestCancelCurrentTurn_InteractiveEscAndHeadlessSoftStop(t *testing.T) {
 	afterHL, _ := st.GetTask(ctx, "task_cancel_hl")
 	if afterHL.Status != domain.StatusReview || afterHL.Phase != "已取消本轮" || afterHL.SessionID != "cloud-session-keep-me" {
 		t.Fatalf("expected StatusReview + preserved SessionID after soft_stop, got status=%s phase=%q sid=%q", afterHL.Status, afterHL.Phase, afterHL.SessionID)
+	}
+}
+
+func TestParkedPTYInputImmediatelyPromotesReviewToRunning(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var evMu sync.Mutex
+	var stateChangedCount int
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, func(ev string, _ any) {
+		if ev == "state:changed" {
+			evMu.Lock()
+			stateChangedCount++
+			evMu.Unlock()
+		}
+	})
+
+	// Case 1: SendTerminalInput on parked PTY in StatusReview
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_review_term",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-rev-term",
+		Title:       "待验收快捷终端输入立即切运行",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationClaude,
+		StationName: "Claude Code",
+		SessionID:   "claude-rev-1",
+	})
+	pty1 := &mockNativePTYHandle{sid: "claude-rev-1", alive: true, cols: 120, rows: 36}
+	sched.mu.Lock()
+	sched.registerManagedPTYLocked("task_review_term", domain.StationClaude, "fp1", pty1)
+	sched.mu.Unlock()
+
+	// Slash command must NOT promote StatusReview -> StatusRunning
+	if _, err := sched.SendTerminalInput(ctx, "task_review_term", "/model", true, false, false); err != nil {
+		t.Fatalf("SendTerminalInput /model: %v", err)
+	}
+	gotSlash, _ := st.GetTask(ctx, "task_review_term")
+	if gotSlash.Status != domain.StatusReview {
+		t.Fatalf("expected /model to keep StatusReview, got %s", gotSlash.Status)
+	}
+
+	verBefore := sched.CurrentStateVersion()
+	if _, err := sched.SendTerminalInput(ctx, "task_review_term", "请继续补充边界校验", true, false, false); err != nil {
+		t.Fatalf("SendTerminalInput follow-up: %v", err)
+	}
+	gotAfterSend, _ := st.GetTask(ctx, "task_review_term")
+	if gotAfterSend.Status != domain.StatusRunning || gotAfterSend.ActiveRunID == "" {
+		t.Fatalf("expected synchronous StatusReview -> StatusRunning on SendTerminalInput, got st=%s run=%q", gotAfterSend.Status, gotAfterSend.ActiveRunID)
+	}
+	if sched.CurrentStateVersion() <= verBefore {
+		t.Fatalf("expected stateVersion bump on immediate transition")
+	}
+
+	// Case 2: Direct xterm.js WritePTYInput on parked PTY in StatusReview
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_review_raw",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-rev-raw",
+		Title:       "待验收 xterm 直接输入立即切运行",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationClaude,
+		StationName: "Claude Code",
+		SessionID:   "claude-rev-2",
+	})
+	pty2 := &mockNativePTYHandle{sid: "claude-rev-2", alive: true, cols: 120, rows: 36}
+	sched.mu.Lock()
+	sched.registerManagedPTYLocked("task_review_raw", domain.StationClaude, "fp2", pty2)
+	sched.mu.Unlock()
+
+	verBefore2 := sched.CurrentStateVersion()
+	if err := sched.WritePTYInput(ctx, "task_review_raw", "把测试也补全\r", false); err != nil {
+		t.Fatalf("WritePTYInput: %v", err)
+	}
+	gotAfterRaw, _ := st.GetTask(ctx, "task_review_raw")
+	if gotAfterRaw.Status != domain.StatusRunning || gotAfterRaw.ActiveRunID == "" {
+		t.Fatalf("expected synchronous StatusReview -> StatusRunning on WritePTYInput, got st=%s run=%q", gotAfterRaw.Status, gotAfterRaw.ActiveRunID)
+	}
+	if sched.CurrentStateVersion() <= verBefore2 {
+		t.Fatalf("expected stateVersion bump on WritePTYInput transition")
+	}
+	evMu.Lock()
+	sc := stateChangedCount
+	evMu.Unlock()
+	if sc < 2 {
+		t.Fatalf("expected state:changed emitted for both immediate transitions, got %d", sc)
+	}
+}
+
+func TestPromoteQueueEmitsStateChangedImmediately(t *testing.T) {
+	ctx := context.Background()
+	st, sched := newDestructiveHarness(t, 2, &destructiveRunner{id: domain.StationClaude})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:         "task_q_emit",
+		Source:     domain.SourceLocal,
+		ExternalID: "ext-q-emit",
+		Title:      "排队任务推进立即通知",
+		Status:     domain.StatusQueued,
+		StationID:  domain.StationClaude,
+		QueueOrder: 1,
+	})
+	verBefore := sched.CurrentStateVersion()
+	sched.PromoteQueue(ctx)
+	got, _ := st.GetTask(ctx, "task_q_emit")
+	if got.Status != domain.StatusRunning {
+		t.Fatalf("expected queued task promoted to StatusRunning, got %s", got.Status)
+	}
+	if sched.CurrentStateVersion() <= verBefore {
+		t.Fatalf("expected PromoteQueue/startTaskRun to emit state:changed immediately (verBefore=%d verAfter=%d)", verBefore, sched.CurrentStateVersion())
 	}
 }

@@ -256,10 +256,10 @@ type ptySession struct {
 	quitting           bool
 	turnActive         bool
 	lastReply          string
-	lastSentUserText   string
-	lastSentUserAt     time.Time
+	recentSentUsers    []ptyRecentUserStep
 	lastOutputAt       time.Time
 	lastTurnStartedAt  time.Time
+	optimisticTurnAt   time.Time // non-zero when Tier-1 turnActive was optimistically armed by WriteRaw prior to transcript TurnStarted
 	turnOutputBytes    int64
 	lastCheckpointSig  string
 	activeCPID         string
@@ -271,8 +271,10 @@ type ptySession struct {
 	lastSlashCmdAt     time.Time
 	lastSlashMainHash  string
 	screenNotify       chan struct{}
+	syncNotify         chan struct{}
 	pendingFollowUps   []string
-	tier2LineBuf       strings.Builder
+	rawLineBuf         strings.Builder
+	rawEscState        uint8 // 0=normal, 1=ESC, 2=CSI(\x1b[), 3=OSC(\x1b]), 4=SS3(\x1bO)
 	doneCh             chan struct{}
 	ctx                context.Context
 	cancel             context.CancelFunc
@@ -329,6 +331,7 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 		seenMilestones:    map[string]bool{},
 		doneCh:            make(chan struct{}),
 		screenNotify:      make(chan struct{}, 1),
+		syncNotify:        make(chan struct{}, 1),
 		ctrlEvCh:          make(chan AgentEvent, 256),
 		ctrlEvDone:        make(chan struct{}),
 	}
@@ -399,6 +402,22 @@ func (s *ptySession) IsAlive() bool {
 	return s.alive && !s.aborted && !s.quitting
 }
 
+func (s *ptySession) IsTurnActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turnActive
+}
+
+func (s *ptySession) triggerSyncPoll() {
+	if s.syncNotify == nil {
+		return
+	}
+	select {
+	case s.syncNotify <- struct{}{}:
+	default:
+	}
+}
+
 func (s *ptySession) SetRunID(runID string) {
 	s.mu.Lock()
 	s.runID = runID
@@ -451,40 +470,96 @@ func (s *ptySession) WriteRaw(data []byte) error {
 		s.mu.Unlock()
 		return pty.ErrClosed
 	}
+	now := time.Now()
 	shouldEmitActive := false
-	// For Tier-1 stations (Claude/Codex/Agy), rely on real transcript TurnStarted so empty Enter or local
-	// slash commands (/model, /help, /clear) NEVER lock the task in StatusRunning!
-	// For Tier-2 stations (Cursor/dsh), track typed characters and only arm EventTurnActive on non-empty, non-slash submits.
-	if !SupportsTier1Transcript(s.spec.StationID) {
-		for _, b := range data {
+	shouldWakeSync := false
+	isTier1 := SupportsTier1Transcript(s.spec.StationID)
+	// Track typed/pasted non-escape characters across ALL native PTY stations (including Tier-1 Claude/Codex/Agy)
+	// so submitting a real prompt directly inside xterm.js immediately transitions StatusReview/Paused -> StatusRunning
+	// without waiting for CLI disk flush + transcript polling, while ignoring empty Enter, arrow/menu keys, and /commands!
+	for _, b := range data {
+		switch s.rawEscState {
+		case 1: // After ESC
 			switch b {
-			case '\r', '\n':
-				line := strings.TrimSpace(s.tier2LineBuf.String())
-				s.tier2LineBuf.Reset()
-				if line != "" && !strings.HasPrefix(line, "/") && !s.turnActive {
-					s.turnActive = true
-					s.lastTurnStartedAt = time.Now()
-					s.turnOutputBytes = 0
-					shouldEmitActive = true
-				}
-			case 0x03, 0x15: // Ctrl+C / Ctrl+U clears typed line
-				s.tier2LineBuf.Reset()
-			case 0x7f, 0x08: // Backspace
-				cur := s.tier2LineBuf.String()
-				if runes := []rune(cur); len(runes) > 0 {
-					s.tier2LineBuf.Reset()
-					s.tier2LineBuf.WriteString(string(runes[:len(runes)-1]))
-				}
+			case '[':
+				s.rawEscState = 2 // CSI sequence (e.g. arrows \x1b[A, bracketed paste \x1b[200~ / \x1b[201~)
+			case ']':
+				s.rawEscState = 3 // OSC sequence
+			case 'O':
+				s.rawEscState = 4 // SS3 sequence (e.g. F1-F4 / keypad)
 			default:
-				if b >= 0x20 && s.tier2LineBuf.Len() < 1024 {
-					s.tier2LineBuf.WriteByte(b)
+				s.rawEscState = 0
+			}
+			continue
+		case 2: // Inside CSI
+			if b >= 0x40 && b <= 0x7e {
+				s.rawEscState = 0
+			}
+			continue
+		case 3: // Inside OSC (terminated by BEL 0x07 or ST)
+			if b == 0x07 || b == '\\' {
+				s.rawEscState = 0
+			}
+			continue
+		case 4: // Inside SS3 (1 final byte)
+			s.rawEscState = 0
+			continue
+		}
+
+		switch b {
+		case 0x1b: // ESC starts escape sequence or clears standalone Esc
+			if len(data) == 1 {
+				s.rawLineBuf.Reset()
+			} else {
+				s.rawEscState = 1
+			}
+		case '\r', '\n':
+			line := strings.TrimSpace(s.rawLineBuf.String())
+			s.rawLineBuf.Reset()
+			if line != "" && strings.HasPrefix(line, "/") && !strings.EqualFold(line, "/clear") {
+				s.lastSlashCmdAt = now
+				s.lastSlashMainHash = s.lastScreenMainHash
+			} else if line != "" && !strings.HasPrefix(line, "/") {
+				s.lastSlashCmdAt = time.Time{}
+				s.recordSentUserLocked(line, now)
+				shouldWakeSync = true
+				if !s.turnActive {
+					s.turnActive = true
+					s.lastTurnStartedAt = now
+					s.turnOutputBytes = 0
+					s.steerGraceUntil = time.Time{}
+					s.steerSubmittedAt = time.Time{}
+					s.steerRetriedEnter = false
+					if isTier1 {
+						s.optimisticTurnAt = now
+					}
+					shouldEmitActive = true
+				} else {
+					s.steerSubmittedAt = now
+					s.steerGraceUntil = now.Add(15 * time.Second)
+					s.steerRetriedEnter = false
 				}
+			}
+		case 0x03, 0x15: // Ctrl+C / Ctrl+U clears typed line
+			s.rawLineBuf.Reset()
+		case 0x7f, 0x08: // Backspace
+			cur := s.rawLineBuf.String()
+			if runes := []rune(cur); len(runes) > 0 {
+				s.rawLineBuf.Reset()
+				s.rawLineBuf.WriteString(string(runes[:len(runes)-1]))
+			}
+		default:
+			if b >= 0x20 && s.rawLineBuf.Len() < 1024 {
+				s.rawLineBuf.WriteByte(b)
 			}
 		}
 	}
 	s.mu.Unlock()
 	if shouldEmitActive {
 		s.emitEvent(AgentEvent{Kind: EventTurnActive})
+	}
+	if shouldWakeSync {
+		s.triggerSyncPoll()
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -562,8 +637,8 @@ func (s *ptySession) sendFormattedPrompt(text string, enter bool) error {
 	}
 	if enter && trimmed != "" && !isSlash {
 		s.lastSlashCmdAt = time.Time{}
-		s.lastSentUserText = trimmed
-		s.lastSentUserAt = now
+		s.recordSentUserLocked(trimmed, now)
+		s.optimisticTurnAt = time.Time{}
 		if !s.turnActive {
 			s.turnActive = true
 			s.lastTurnStartedAt = now
@@ -583,6 +658,7 @@ func (s *ptySession) sendFormattedPrompt(text string, enter bool) error {
 
 	if shouldEmitActive {
 		s.emitEvent(AgentEvent{Kind: EventTurnActive})
+		s.triggerSyncPoll()
 	}
 
 	// Use Bracketed Paste (\x1b[200~...\x1b[201~) for multi-line prompts AND non-slash natural-language prompts
@@ -796,6 +872,18 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 			flushPending()
 			maybeFlushLiveScreen()
 
+		case <-s.syncNotify:
+			flushPending()
+			maybeFlushLiveScreen()
+			if s.isStopped() {
+				continue
+			}
+			s.mu.Lock()
+			lastPollOutputAt = s.lastOutputAt
+			s.mu.Unlock()
+			lastIdlePollAt = time.Now()
+			s.pollDualViewChannels(isResume)
+
 		case <-syncTicker.C:
 			flushPending()
 			maybeFlushLiveScreen()
@@ -964,6 +1052,11 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		if len(delta.Steps) > 0 || delta.SessionID != "" {
 			s.triggerScreenRefresh()
 		}
+		if len(delta.Steps) > 0 || delta.TurnStarted {
+			s.mu.Lock()
+			s.optimisticTurnAt = time.Time{}
+			s.mu.Unlock()
+		}
 		if delta.LastReply != "" {
 			s.mu.Lock()
 			s.lastReply = delta.LastReply
@@ -974,6 +1067,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			wasIdle := !s.turnActive
 			s.turnActive = true
 			s.lastTurnStartedAt = time.Now()
+			s.optimisticTurnAt = time.Time{}
 			s.mu.Unlock()
 			if wasIdle {
 				s.emitEvent(AgentEvent{Kind: EventTurnActive})
@@ -983,6 +1077,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			s.mu.Lock()
 			wasActive := s.turnActive
 			s.turnActive = false
+			s.optimisticTurnAt = time.Time{}
 			s.mu.Unlock()
 			if wasActive {
 				s.emitEvent(AgentEvent{Kind: EventPaused, Phase: "终端已中断，可继续"})
@@ -991,6 +1086,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			s.mu.Lock()
 			wasActive := s.turnActive
 			s.turnActive = false
+			s.optimisticTurnAt = time.Time{}
 			s.mu.Unlock()
 			if wasActive {
 				msg := delta.FailMsg
@@ -1006,7 +1102,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			dirtyInput := orcaInputBoxDirtyContent(tailLines)
 			s.mu.Lock()
 			inSteerGrace := !s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil)
-			sentText := s.lastSentUserText
+			sentText := s.latestSentUserLocked()
 			sentRecently := !s.steerSubmittedAt.IsZero() && time.Since(s.steerSubmittedAt) < 2*time.Second
 			needRetryEnter := inSteerGrace && !s.steerRetriedEnter && dirtyInput != "" && sentText != "" && orcaDirtyMatchesSent(dirtyInput, sentText)
 			if needRetryEnter {
@@ -1018,8 +1114,8 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				}()
 				return
 			}
-			if inSteerGrace && sentRecently {
-				// Turn 1 finished milliseconds after Turn 2 was submitted; keep turnActive for Turn 2.
+			if inSteerGrace && (sentRecently || orcaScreenHasQueuedMessages(tailLines)) {
+				// Turn 1 finished while Turn 2 is queued or milliseconds after submit; keep turnActive for Turn 2.
 				s.mu.Unlock()
 				return
 			}
@@ -1029,6 +1125,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				reply = delta.LastReply
 			}
 			s.turnActive = false
+			s.optimisticTurnAt = time.Time{}
 			s.steerGraceUntil = time.Time{}
 			s.steerSubmittedAt = time.Time{}
 			s.steerRetriedEnter = false
@@ -1192,6 +1289,29 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		}
 	}
 
+	// Safety net for Tier-1 optimistic WriteRaw activation: if a local TUI dialog or aborted prompt never wrote
+	// any transcript turn after 8s and the terminal returned quietly to its idle prompt, settle cleanly back to idle!
+	if SupportsTier1Transcript(s.spec.StationID) {
+		s.mu.Lock()
+		optAt := s.optimisticTurnAt
+		stillActive := s.turnActive
+		waitCP := s.waitingCheckpoint
+		s.mu.Unlock()
+		if stillActive && !optAt.IsZero() && !waitCP && time.Since(optAt) >= 8*time.Second && quietFor >= 3*time.Second &&
+			looksLikeTier2IdlePrompt(tail) && !orcaScreenShowsActiveWork(tail) {
+			s.mu.Lock()
+			if s.turnActive && !s.optimisticTurnAt.IsZero() {
+				s.turnActive = false
+				s.optimisticTurnAt = time.Time{}
+				s.mu.Unlock()
+				s.persistScreenSnapshot(true)
+				s.emitEvent(AgentEvent{Kind: EventCompleted})
+			} else {
+				s.mu.Unlock()
+			}
+		}
+	}
+
 	// For stations without a Tier-1 JSONL transcript (Cursor, DeepSeek Harness), extract live TOOL steps and completion from VT screen
 	if !SupportsTier1Transcript(s.spec.StationID) {
 		for _, m := range extractOrcaMilestones(tail) {
@@ -1243,17 +1363,59 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 	}
 }
 
+type ptyRecentUserStep struct {
+	text string
+	at   time.Time
+}
+
+func (s *ptySession) recordSentUserLocked(text string, now time.Time) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	// Prune stale entries older than 20s and cap FIFO ring at 12 consecutive sends.
+	cutoff := now.Add(-20 * time.Second)
+	kept := s.recentSentUsers[:0]
+	for _, it := range s.recentSentUsers {
+		if it.at.After(cutoff) {
+			kept = append(kept, it)
+		}
+	}
+	kept = append(kept, ptyRecentUserStep{text: trimmed, at: now})
+	if len(kept) > 12 {
+		kept = kept[len(kept)-12:]
+	}
+	s.recentSentUsers = kept
+}
+
+func (s *ptySession) latestSentUserLocked() string {
+	if len(s.recentSentUsers) == 0 {
+		return ""
+	}
+	last := s.recentSentUsers[len(s.recentSentUsers)-1]
+	if time.Since(last.at) > 20*time.Second {
+		return ""
+	}
+	return last.text
+}
+
 func (s *ptySession) isDuplicateRecentUserStep(title string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lastSentUserText == "" || time.Since(s.lastSentUserAt) > 15*time.Second {
+	a := strings.TrimSpace(title)
+	if a == "" || len(s.recentSentUsers) == 0 {
 		return false
 	}
-	a := strings.TrimSpace(title)
-	b := strings.TrimSpace(s.lastSentUserText)
-	if a == b || strings.HasPrefix(b, a) || strings.HasPrefix(a, b) {
-		s.lastSentUserText = ""
-		return true
+	cutoff := time.Now().Add(-20 * time.Second)
+	for i, it := range s.recentSentUsers {
+		if it.at.Before(cutoff) {
+			continue
+		}
+		b := strings.TrimSpace(it.text)
+		if b != "" && (a == b || strings.HasPrefix(b, a) || strings.HasPrefix(a, b)) {
+			s.recentSentUsers = append(s.recentSentUsers[:i], s.recentSentUsers[i+1:]...)
+			return true
+		}
 	}
 	return false
 }

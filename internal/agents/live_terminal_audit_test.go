@@ -288,3 +288,135 @@ func TestIsOrcaUnknownFlagErr(t *testing.T) {
 		t.Fatal("unrelated error must not trigger --wait-submit fallback")
 	}
 }
+
+func TestExtractAndStripOrcaExitedResumeNotice(t *testing.T) {
+	// 1. Real captured Antigravity CLI `/exit` output (with trailing Windows shell prompt)
+	agyLines := []string{
+		"> 你好",
+		"已完成处理。",
+		"Resume with -c (or command below):",
+		"agy --conversation=40a15319-e1eb-44ad-8748-a84aa42ac5a2",
+		"",
+		`D:\mywork>`,
+	}
+	cmd, exited := extractOrcaExitedResumeCommand(agyLines)
+	if !exited || cmd != "agy --conversation=40a15319-e1eb-44ad-8748-a84aa42ac5a2" {
+		t.Fatalf("expected agy exit cmd extracted, got exited=%v cmd=%q", exited, cmd)
+	}
+	stripped := strings.Join(stripOrcaExitedResumeNoticeLines(agyLines), "\n")
+	if strings.Contains(stripped, "Resume with") || strings.Contains(stripped, "--conversation=") || strings.Contains(stripped, `D:\mywork>`) {
+		t.Fatalf("expected exit notice and shell prompt stripped, got:\n%s", stripped)
+	}
+	if !strings.Contains(stripped, "已完成处理。") {
+		t.Fatalf("expected real assistant output preserved, got:\n%s", stripped)
+	}
+	// CleanOrcaStartupPreamble must also strip persisted exit notices cleanly
+	cleaned := CleanOrcaStartupPreamble(strings.Join(agyLines, "\n"))
+	if strings.Contains(cleaned, "Resume with") || strings.Contains(cleaned, "40a15319-e1eb-44ad-8748-a84aa42ac5a2") {
+		t.Fatalf("CleanOrcaStartupPreamble leaked exit notice:\n%s", cleaned)
+	}
+
+	// 1b. Real oh-my-posh Powerline shell prompt after agy `/exit` (`user@HOST  D:\mywork  [07:12]` + `❯`)
+	ompLines := []string{
+		"> 请只回复 OK",
+		"OK",
+		"Resume with -c (or command below):",
+		"agy --conversation=ffba4486-4562-4cfa-93a7-083425574922",
+		"27083@FENGZX \ue0b0 D:\\mywork \ue0b0                 [07:12]",
+		"❯",
+	}
+	if ompCmd, ompExited := extractOrcaExitedResumeCommand(ompLines); !ompExited || ompCmd != "agy --conversation=ffba4486-4562-4cfa-93a7-083425574922" {
+		t.Fatalf("expected oh-my-posh exit detected, got exited=%v cmd=%q", ompExited, ompCmd)
+	}
+	if ompStripped := strings.Join(stripOrcaExitedResumeNoticeLines(ompLines), "\n"); strings.Contains(ompStripped, "Resume with") || strings.Contains(ompStripped, "FENGZX") || !strings.Contains(ompStripped, "OK") {
+		t.Fatalf("expected oh-my-posh exit prompt stripped cleanly, got:\n%s", ompStripped)
+	}
+
+	// 2. Claude Code & Codex CLI exit notices
+	claudeLines := []string{"任务已完成。", "Resume this session with:", "claude --resume 11111111-2222-3333-4444-555555555555", `PS D:\mywork>`}
+	if cCmd, cExited := extractOrcaExitedResumeCommand(claudeLines); !cExited || !strings.Contains(cCmd, "claude --resume 11111111-2222-3333-4444-555555555555") {
+		t.Fatalf("expected claude exit detected, got exited=%v cmd=%q", cExited, cCmd)
+	}
+	codexLines := []string{"Done.", "To continue this session, run", "codex resume 99999999-8888-7777-6666-555555555555"}
+	if xCmd, xExited := extractOrcaExitedResumeCommand(codexLines); !xExited || !strings.Contains(xCmd, "codex resume 99999999-8888-7777-6666-555555555555") {
+		t.Fatalf("expected codex exit detected, got exited=%v cmd=%q", xExited, xCmd)
+	}
+
+	// 3. Negative guard: when an active TUI dock is present (e.g., assistant quoting resume commands in prose),
+	// MUST NOT false-trigger exit detection!
+	activeLines := []string{
+		"你可以使用以下命令恢复会话：",
+		"Resume with -c (or command below):",
+		"agy --conversation=40a15319-e1eb-44ad-8748-a84aa42ac5a2",
+		strings.Repeat("─", 40),
+		">",
+		strings.Repeat("─", 40),
+		"? for shortcuts   auto · Gemini 4 Neon · high",
+	}
+	if _, falseExit := extractOrcaExitedResumeCommand(activeLines); falseExit {
+		t.Fatalf("active TUI dock quoting resume command must NOT trigger exit detection")
+	}
+}
+
+func TestParseOrcaTerminalSendRespAndMidTurnQueuedScreen(t *testing.T) {
+	// Real Orca JSON receipt when sending a consecutive message while `agy` is already working
+	rawJSON := []byte(`{
+	  "ok": true,
+	  "result": {
+	    "send": {
+	      "accepted": true,
+	      "prompt": {
+	        "provider": "antigravity",
+	        "observation": "input_accepted",
+	        "stages": ["input_accepted"],
+	        "baselineExplicitWorkingStartedAt": 1796856988195,
+	        "submit": {
+	          "pastedAt": 1796856990400,
+	          "enteredAt": 1796856990517
+	        }
+	      }
+	    }
+	  }
+	}`)
+	r := parseOrcaTerminalSendResp(rawJSON)
+	if r.explicitFail || !r.accepted || !r.hasPromptReceipt || !r.baselineWorking || r.enteredAt != 1796856990517 {
+		t.Fatalf("unexpected mid-turn receipt parse: %+v", r)
+	}
+
+	// Real `agy` mid-turn queued screen captured during 5-message burst test
+	rule := strings.Repeat("─", 60)
+	queuedTail := []string{
+		"> 请运行 dir D:\\mywork\\starhelm\\internal 命令并简要汇报",
+		"● Ran (dir D:\\mywork\\starhelm\\internal) (ctrl+o to expand)",
+		"⣟  Running command... 1s",
+		"▸ 短消息2",
+		"▸ 短消息3：第二行...",
+		"▸ 短消息4",
+		"▸ 最后一条5：请把前面所有数字2/3/4/5一起回复确认 (alt+m to send immediately)",
+		rule,
+		">",
+		rule,
+		"  Press up to edit queued messages      auto · Gemini 4 Neon · high",
+	}
+	if !orcaScreenHasQueuedMessages(queuedTail) {
+		t.Fatal("expected orcaScreenHasQueuedMessages=true for real queued screen")
+	}
+	if !orcaScreenShowsActiveWork(queuedTail) {
+		t.Fatal("expected orcaScreenShowsActiveWork=true for real queued screen")
+	}
+	if !orcaScreenShowsSubmittedOrWorking(queuedTail, "短消息2") {
+		t.Fatal("expected orcaScreenShowsSubmittedOrWorking=true for queued short message")
+	}
+	// Even if spinner momentarily disappears between ticks, queued line alone must still confirm submission!
+	noSpinnerTail := []string{
+		"▸ 短消息2",
+		"▸ 最后一条5：请把前面所有数字2/3/4/5一起回复确认 (alt+m to send immediately)",
+		rule,
+		">",
+		rule,
+		"  Press up to edit queued messages      auto · Gemini 4 Neon · high",
+	}
+	if !orcaScreenShowsSubmittedOrWorking(noSpinnerTail, "短消息2") {
+		t.Fatal("expected orcaScreenShowsSubmittedOrWorking=true for queued prompt even without spinner")
+	}
+}

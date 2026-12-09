@@ -2350,6 +2350,40 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return patched;
   }
 
+  function syncFocusStatusChromeInPlace(t) {
+    if (!t || ui.canvasMode !== 'focus' || ui.selectedId !== t.id) return;
+    const bar = document.querySelector('#mainStage .session-bar');
+    if (bar) {
+      const dot = bar.querySelector('.sb-title-wrap > .s-dot');
+      if (dot) {
+        dot.className = `s-dot ${t.st === 'needs_me' || t.stalled ? 'warn pulse' : t.st === 'review' ? 'ok' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? 'run pulse' : 'muted'}`;
+      }
+      const tag = bar.querySelector('.sb-tag');
+      if (tag) {
+        const tagCls = t.st === 'needs_me' || t.st === 'paused' || t.stalled ? 'warn' : t.st === 'review' ? 'ok' : t.st === 'failed' ? 'err' : '';
+        tag.className = `sb-tag ${tagCls}`.trim();
+        tag.textContent = `${t.st === 'archived' ? (t.srcLbl || t.bayName) : (t.bayName || t.srcLbl)} · ${t.st === 'archived' ? (isHandedOffTask(t) ? `已转交给 ${handedOffTargetName(t)}` : '已归档') : (t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st))}`;
+      }
+    }
+    // Remove stale review dock immediately when task transitioned out of `review` (e.g., review -> running)
+    if (t.st !== 'review') {
+      document.querySelector(`#mainStage .review-dock[data-review-dock="${CSS.escape(t.id)}"]`)?.remove();
+    }
+  }
+
+  function isEditingControlStaleForTask(t) {
+    if (!t) return false;
+    const aid = document.activeElement?.id || '';
+    if (!aid) return false;
+    if (t.st !== 'review' && (aid === 'rwFeedbackInput' || aid === 'rwStationSel' || aid === 'rvTargetStatus' || aid === 'wbEditInput')) {
+      return true;
+    }
+    if (t.st !== 'needs_me' && t.st !== 'paused' && aid === 'cpAnswerInput') {
+      return true;
+    }
+    return false;
+  }
+
   // Ultra-fast single-task delta merge: avoids 2MB full Snapshot serialization + 5 SQLite queries + full DOM rebuild!
   function applyTaskDelta(taskObj, stateVersion, opts = {}) {
     if (!taskObj || !taskObj.id || !ui.snap?.tasks) return false;
@@ -2359,29 +2393,71 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const idx = ui.snap.tasks.findIndex(x => x.id === taskObj.id);
     if (idx === -1) return false;
     const prev = ui.snap.tasks[idx];
+    const nextSt = taskObj.st !== undefined ? taskObj.st : prev.st;
+    const clearedCP = nextSt !== 'needs_me' && nextSt !== 'paused';
     const merged = {
       ...prev,
       ...taskObj,
       steps: taskObj.steps !== undefined ? taskObj.steps : prev.steps,
       attachments: taskObj.attachments !== undefined ? taskObj.attachments : prev.attachments,
-      activeCheckpoint: taskObj.activeCheckpoint !== undefined ? taskObj.activeCheckpoint : prev.activeCheckpoint,
+      activeCheckpoint: clearedCP
+        ? (taskObj.activeCheckpoint || null)
+        : (taskObj.activeCheckpoint !== undefined ? taskObj.activeCheckpoint : prev.activeCheckpoint),
       liveScreen: taskObj.liveScreen !== undefined ? taskObj.liveScreen : prev.liveScreen,
     };
     const statusChanged = prev.st !== merged.st;
     ui.snap.tasks[idx] = merged;
+    if (statusChanged) {
+      let used = 0;
+      let attn = 0;
+      for (const tk of ui.snap.tasks) {
+        if (tk.st === 'running' || tk.st === 'needs_me') used++;
+        if (tk.st === 'needs_me' || tk.st === 'paused' || tk.st === 'review') attn++;
+      }
+      ui.snap.usedSlots = used;
+      ui.snap.attentionCnt = attn;
+      renderTopBarStatus();
+      renderNavRail();
+      window.StarHelmSmart?.updateActivityBellBadge?.();
+      window.StarHelmSmart?.onSnapshotUpdated?.(ui.snap);
+    }
     invalidateSplitOriginCache();
     renderSidebar();
-    if (ui.canvasMode === 'focus' && ui.selectedId === merged.id) {
+    const curPanel = getActivePanel();
+    if (curPanel.id === 'tasks' && ui.canvasMode === 'focus' && ui.selectedId === merged.id) {
       if (opts.metaOnly && !statusChanged && patchInspectorMetaInPlace(merged)) {
         // Zero-reflow surgical inspector patch (<0.2ms, skips full #mainStage Markdown rebuild!)
+      } else if (statusChanged && isInlineTextEditing() && !isEditingControlStaleForTask(merged)) {
+        syncFocusStatusChromeInPlace(merged);
+        ui.lastFocusSig = '';
+        ui.deferredRenderAll = true;
       } else {
+        const fs = captureFocusState();
+        saveDrafts();
+        ui.lastFocusSig = '';
         renderFocus();
+        ui.lastFocusTaskId = merged.id;
+        ui.lastFocusTaskSt = merged.st;
+        restoreFocusState(fs);
       }
-    } else if (ui.canvasMode === 'matrix' && statusChanged) {
+    } else if (curPanel.id === 'matrix' && statusChanged) {
+      ui.lastMatrixSig = '';
       renderMatrix();
+    } else if (statusChanged && curPanel.id !== 'tasks' && curPanel.id !== 'matrix' && typeof curPanel.render === 'function') {
+      const stage = $('#mainStage');
+      if (stage) {
+        try { curPanel.render(stage, ui.snap); } catch (_) {}
+      }
+    }
+    if (statusChanged && $('#checkpointModal')?.classList.contains('open') && ui.cpModalTaskId === merged.id && clearedCP) {
+      refreshCheckpointSwitcher();
+      const nextWaiting = (ui.snap.tasks || []).find(x => (x.st === 'needs_me' || x.st === 'paused') && x.activeCheckpoint);
+      if (nextWaiting) openCheckpointModal(nextWaiting.id);
+      else { ui.cpModalTaskId = ''; closeModalLayer($('#checkpointModal')); }
     }
     return true;
   }
+  window.__starhelmApplyTaskDelta = applyTaskDelta;
 
   function setSnapshot(snap) {
     if (!snap) return;
@@ -2820,7 +2896,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (_snapDirty || ((ui.sseSeq || 0) > (ui.appliedSseSeq || 0))) {
         _snapDirty = false;
         if (!refreshTimer && document.documentElement.dataset.winHidden !== 'true') {
-          refreshTimer = setTimeout(refreshSnapshot, 180);
+          refreshTimer = setTimeout(refreshSnapshot, 60);
         }
       }
     }
@@ -3190,10 +3266,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     },
   };
 
-  function renderAll(isIncrementalRefresh) {
+  function renderTopBarStatus() {
     if (!ui.snap) return;
-    const { usedSlots, maxSlots, stations, sources, settings, inDnd, retentionDue } = ui.snap;
-    $('#topSlotTxt').textContent = `${usedSlots}/${maxSlots}`;
+    const { usedSlots, maxSlots, stations, sources, settings } = ui.snap;
+    const slotEl = $('#topSlotTxt');
+    if (slotEl) slotEl.textContent = `${usedSlots}/${maxSlots}`;
     const pillHost = $('#topStatusPills');
     if (pillHost) {
       const allT = ui.snap.tasks || [];
@@ -3233,6 +3310,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ].join('');
       }
     }
+  }
+
+  function renderAll(isIncrementalRefresh) {
+    if (!ui.snap) return;
+    const { stations, sources, settings, inDnd, retentionDue } = ui.snap;
+    renderTopBarStatus();
     const curPanel = getActivePanel();
     if (curPanel.id !== ui.activePanel) {
       ui.activePanel = curPanel.id;
@@ -3344,12 +3427,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const cur = (ui.snap.tasks || []).find(x => x.id === ui.selectedId);
       const view = cur ? getTaskStreamView(cur) : '';
       const nextFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
+      const focusStatusChanged = Boolean(cur && ui.lastFocusTaskId === cur.id && ui.lastFocusTaskSt && ui.lastFocusTaskSt !== cur.st);
       if (!isIncrementalRefresh || nextFocusSig !== ui.lastFocusSig) {
-        if (isIncrementalRefresh && isInlineTextEditing()) {
+        if (isIncrementalRefresh && isInlineTextEditing() && !(focusStatusChanged && isEditingControlStaleForTask(cur))) {
+          if (focusStatusChanged) syncFocusStatusChromeInPlace(cur);
           ui.deferredRenderAll = true;
         } else {
           ui.lastFocusSig = nextFocusSig;
           renderFocus();
+          ui.lastFocusTaskId = cur?.id || '';
+          ui.lastFocusTaskSt = cur?.st || '';
         }
       } else if (cur && view === 'term' && $('#termScreenBody')) {
         syncFocusTerminalInPlace(cur, false);
@@ -5375,7 +5462,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Never peel interactive TUI modal keyboard footers (/mcp, /model, /resume) out of mainLines!
     if (isTuiKeyboardFooter(compact)) return false;
     const low = compact.toLowerCase();
-    if (low.includes('esc to cancel') || low.includes('esc to interrupt') || low.includes('? for shortcuts') || low.includes('ctrl+c to') || low.includes('bypass permissions') || low.includes('shift+tab')) return true;
+    if (low.includes('esc to cancel') || low.includes('esc to interrupt') || low.includes('? for shortcuts') || low.includes('ctrl+c to') || low.includes('bypass permissions') || low.includes('shift+tab') || low.includes('press up to edit')) return true;
     if (/^(?:auto|plan|default|request-review|ask|accept edits)\s*·/i.test(compact)) return true;
     if (/subagent\(s\)/i.test(compact) && !/^[\s│|]*[●○]\s*Agent\(/i.test(compact)) return true;
     return false;
@@ -5768,10 +5855,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
 
-    // Phase 3: peel live activity / spinner / tip / subagent lines immediately above the prompt box
+    // Phase 3: peel live activity / spinner / tip / subagent lines immediately above the prompt box.
+    // Antigravity renders mid-turn queued follow-up lines (`▸ <msg> (alt+m to send immediately)`) BETWEEN
+    // the live spinner/tip and the bottom composer box; hold them aside while peeling live activity rows
+    // above them, then restore the queued lines cleanly to mainLines so spinners never leak into body!
+    const isQueuedPromptLine = (tr) => /^▸\s+\S/.test(tr) && !/^▸\s+thought\b/i.test(tr);
+    const queuedPromptLines = [];
     while (rawLines.length) {
       const tr = stripAnsiPlain(rawLines[rawLines.length - 1]).trim();
       if (!tr) { rawLines.pop(); continue; }
+      if (isQueuedPromptLine(tr)) {
+        queuedPromptLines.unshift(rawLines.pop());
+        continue;
+      }
       if (isTermActivityLine(tr)) {
         activityLines.unshift(tr);
         rawLines.pop();
@@ -5796,6 +5892,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       break;
     }
     while (rawLines.length && !stripAnsiPlain(rawLines[rawLines.length - 1]).trim()) rawLines.pop();
+    if (queuedPromptLines.length) {
+      rawLines.push(...queuedPromptLines);
+    }
 
     // Parse hintLeft & hintRight cleanly (handles both wide single-line and wrapped 2-line layouts)
     let hintLeft = '';
@@ -5807,7 +5906,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         hintRight = hintRight || parts[parts.length - 1];
       } else if (parts.length === 1) {
         const p = parts[0];
-        if (/^(?:esc\b|\?\s*for|ctrl\+|shift\+)/i.test(p)) hintLeft = hintLeft || p;
+        if (/^(?:esc\b|\?\s*for|ctrl\+|shift\+|press\s+up\s+to\s+edit)/i.test(p)) hintLeft = hintLeft || p;
         else hintRight = hintRight ? `${hintRight} · ${p}` : p;
       }
     }
@@ -6357,6 +6456,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const mThoughtToggle = line.match(/^(\s*)([▸▾▶▼])\s+(Thought\b.*)$/i);
     if (mThoughtToggle) {
       return `<div class="term-line t-thought-toggle">${esc(mThoughtToggle[1])}<span class="t-thought-arrow">${esc(mThoughtToggle[2])}</span> ${esc(mThoughtToggle[3])}</div>`;
+    }
+
+    // Mid-turn queued user follow-up line (Antigravity / Claude): `▸ <msg> (alt+m to send immediately)`
+    const mQueuedPrompt = line.match(/^(\s*)▸\s+(.+)$/);
+    if (mQueuedPrompt && !/^thought\b/i.test(mQueuedPrompt[2])) {
+      const qBody = mQueuedPrompt[2].replace(/\s*\(alt\+m\s+to\s+send\s+immediately\)\s*$/i, '').trim();
+      if (qBody) {
+        return renderTermPromptHTML(qBody, { isQueued: true });
+      }
     }
 
     // Directory tree lines: ├── src/, │   └── app.js, └── README.md
@@ -9534,14 +9642,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       't-prompt',
       isMulti ? 't-prompt-multi' : '',
       parsed.attachments.length ? 'has-atts' : '',
+      opts.isQueued ? 'is-queued' : '',
       opts.isEcho ? 'is-echo' : '',
       opts.isEcho && opts.isEnter ? 'is-enter' : '',
       opts.isEcho && opts.delivered ? 'is-delivered' : '',
     ].filter(Boolean).join(' ');
     const echoAttr = opts.echoId ? ` data-echo-id="${esc(opts.echoId)}"` : '';
     const rawAttr = opts.isEcho ? ` data-raw-prompt="${esc(cleanLines.join('\n').trim())}"` : '';
-    const stateHtml = opts.isEcho ? '<span class="t-prompt-state" aria-hidden="true"><i></i></span>' : '';
-    return `<div class="${cls}"${echoAttr}${rawAttr}><span class="t-prompt-mark" aria-hidden="true">›</span><span class="t-prompt-body">${bodyHtml}</span>${stateHtml}</div>`;
+    const markChar = opts.isQueued ? '▸' : '›';
+    const stateHtml = opts.isEcho
+      ? '<span class="t-prompt-state" aria-hidden="true"><i></i></span>'
+      : (opts.isQueued ? '<span class="t-muted" style="margin-left:auto;font-size:11px;flex-shrink:0">排队中</span>' : '');
+    return `<div class="${cls}"${echoAttr}${rawAttr}><span class="t-prompt-mark" aria-hidden="true">${markChar}</span><span class="t-prompt-body">${bodyHtml}</span>${stateHtml}</div>`;
   }
 
   function countStrOccurrences(hay, needle) {
@@ -9679,7 +9791,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ) + priorSame;
     const echoId = 'e' + (++ui._echoSeq);
     list.push({ id: echoId, text: clean, ts: Date.now(), baseCount, delivered: false });
-    if (list.length > 6) list.shift();
+    if (list.length > 12) list.shift();
     ui.pendingTermEchoes[taskId] = list;
     const targetBody = bodyEl || findLiveTermBody(taskId);
     if (targetBody) {
@@ -9905,23 +10017,50 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (opts.echoId) {
           markOptimisticTermEchoDelivered(taskId, opts.echoId);
         }
+        if (res?.task) {
+          applyTaskDelta(res.task, res.stateVersion);
+        } else if (opts.enter && !opts.raw && !opts.interrupt && String(opts.text || '').trim() && !String(opts.text || '').trim().startsWith('/')) {
+          const curTk = (ui.snap?.tasks || []).find(x => x.id === taskId);
+          if (curTk && (curTk.st === 'review' || curTk.st === 'paused' || curTk.st === 'failed')) {
+            refreshSnapshot();
+          }
+        }
         if (res?.screen && ui.tuiKeySeq[taskId] === seq) {
           window.__starhelmEvent('task:screen', { taskId, screen: res.screen });
         }
       } catch (err) {
         removeOptimisticTermEcho(taskId, opts.echoId || '', opts.text || '');
-        // Restore unsent user text into the composer when it is still empty so consecutive sends never lose typed text!
-        const liveInp = getLiveBox()?.querySelector('.term-cmd-input');
-        if (opts.enter && !opts.raw && !opts.interrupt && opts.text && liveInp && !liveInp.value) {
+        // Restore unsent user text into the composer when it is still empty, or offer a one-click retry toast
+        // when the user is already typing the next message so consecutive bursts never lose failed messages!
+        const liveBox = getLiveBox();
+        const liveInp = liveBox?.querySelector('.term-cmd-input');
+        const errMsg = err?.message || err;
+        const canRestorePrompt = Boolean(opts.enter && !opts.raw && !opts.interrupt && opts.text);
+        if (canRestorePrompt && liveInp && !liveInp.value) {
+          const draftKey = (liveInp.dataset?.mTermInput ? 'mterm:' : 'term:') + taskId;
           liveInp.value = opts.text;
-          ui.drafts['term:' + taskId] = opts.text;
+          ui.drafts[draftKey] = opts.text;
           autoGrowTextarea(liveInp);
+          toast('终端发送失败：' + errMsg, 'warn');
+        } else if (canRestorePrompt) {
+          toast('终端发送失败：' + errMsg, {
+            kind: 'warn',
+            actionLabel: '重发',
+            durationMs: 8000,
+            onAction: () => {
+              const retryEchoId = appendOptimisticTermEcho(taskId, findLiveTermBody(taskId), opts.text);
+              return sendTermPayload(taskId, { ...opts, echoId: retryEchoId }, getLiveBox());
+            },
+          });
+        } else {
+          toast('终端发送失败：' + errMsg, 'warn');
         }
-        toast('终端发送失败：' + (err?.message || err));
       } finally {
-        getLiveBox()?.classList.remove('is-sending');
-        promptBoxEl?.classList?.remove('is-sending');
-        if (ui.termSendQueue[taskId] === run) delete ui.termSendQueue[taskId];
+        if (ui.termSendQueue[taskId] === run) {
+          getLiveBox()?.classList.remove('is-sending');
+          promptBoxEl?.classList?.remove('is-sending');
+          delete ui.termSendQueue[taskId];
+        }
       }
     });
     ui.termSendQueue[taskId] = run;
@@ -28027,16 +28166,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.pendingRefreshNeedsForce = true;
     }
     ui.sseSeq = (ui.sseSeq || 0) + 1;
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => {
-      const needForce = Boolean(ui.pendingRefreshNeedsForce);
-      const pendingVer = ui.pendingRefreshVer || 0;
-      ui.pendingRefreshNeedsForce = false;
-      ui.pendingRefreshVer = 0;
-      // Skip redundant full Snapshot() if a lean RPC delta already applied this stateVersion during the 180ms window!
-      if (!needForce && pendingVer > 0 && pendingVer <= (ui.appliedStateVersion || 0)) return;
-      refreshSnapshot();
-    }, 180);
+    // Bounded low-latency coalescing (never starve continuous bursts via clearTimeout):
+    // single state transitions refresh within 30ms; rapid bursts coalesce within <=120ms.
+    if (!refreshTimer) {
+      const sinceLast = Date.now() - (ui._lastSnapScheduleAt || 0);
+      const delayMs = sinceLast >= 120 ? 30 : Math.max(30, 120 - sinceLast);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        ui._lastSnapScheduleAt = Date.now();
+        const needForce = Boolean(ui.pendingRefreshNeedsForce);
+        const pendingVer = ui.pendingRefreshVer || 0;
+        ui.pendingRefreshNeedsForce = false;
+        ui.pendingRefreshVer = 0;
+        // Skip redundant full Snapshot() if a lean RPC delta already applied this stateVersion!
+        if (!needForce && pendingVer > 0 && pendingVer <= (ui.appliedStateVersion || 0)) return;
+        refreshSnapshot();
+      }, delayMs);
+    }
   };
 
   function scheduleRawStepsRender(taskId) {

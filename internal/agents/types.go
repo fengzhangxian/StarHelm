@@ -39,6 +39,7 @@ type RunSpec struct {
 	MCPServers        []domain.MCPServerConfig // resolved enabled MCP servers mounted on a custom agent
 	UsedHandles       map[string]bool          // Orca handles already owned by other active tasks
 	IsFocused         func() bool              // optional live focus/visibility probe so background pollers yield CPU to focused terminals
+	RecentInputAt     time.Time                // non-zero when reattaching immediately after SendTerminalInput on a review/paused terminal
 }
 
 // EventKind categorizes live events emitted by a running agent session.
@@ -181,6 +182,12 @@ type StructuredCheckpointHandle interface {
 // or interactive user actions can immediately wake the watcher and async state reader.
 type FastRefreshHandle interface {
 	TriggerFastRefresh()
+}
+
+// TurnActiveChecker is optionally implemented by warm PTY sessions so the scheduler can
+// synchronously observe whether a raw terminal input just armed a new active turn.
+type TurnActiveChecker interface {
+	IsTurnActive() bool
 }
 
 // Runner launches or resumes a session on a specific agent engine.

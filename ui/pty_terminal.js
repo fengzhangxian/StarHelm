@@ -344,7 +344,9 @@
           entry._lastDormantProbe = now;
           hydrateFromBackend(entry, false).then(() => {
             if (entry.live) {
-              callBackendSafe('ptyInput', { taskId, data }).catch(() => {});
+              callBackendSafe('ptyInput', { taskId, data })
+                .then((res) => { if (res?.task) window.__starhelmApplyTaskDelta?.(res.task, res.stateVersion); })
+                .catch(() => {});
             } else if (typeof entry.onToast === 'function' && (data === '\r' || data.trim().length > 0)) {
               entry.onToast('原生终端已休眠，请使用下方快捷输入框发送消息以自动续接会话');
             }
@@ -352,18 +354,22 @@
         }
         return;
       }
-      callBackendSafe('ptyInput', { taskId, data }).catch(() => {
-        // Guard against rapid-typing IPC/toast storm: only flip & re-hydrate once when transitioning live -> dormant!
-        if (!entry.live) return;
-        entry.live = false;
-        notifyStatusIfActive(entry, false, { live: false });
-        hydrateFromBackend(entry, false);
-        const now = Date.now();
-        if (typeof entry.onToast === 'function' && (!entry._lastDeadToast || now - entry._lastDeadToast > 1500)) {
-          entry._lastDeadToast = now;
-          entry.onToast('终端会话已休眠，请通过下方快捷输入框发送指令自动续接');
-        }
-      });
+      callBackendSafe('ptyInput', { taskId, data })
+        .then((res) => {
+          if (res?.task) window.__starhelmApplyTaskDelta?.(res.task, res.stateVersion);
+        })
+        .catch(() => {
+          // Guard against rapid-typing IPC/toast storm: only flip & re-hydrate once when transitioning live -> dormant!
+          if (!entry.live) return;
+          entry.live = false;
+          notifyStatusIfActive(entry, false, { live: false });
+          hydrateFromBackend(entry, false);
+          const now = Date.now();
+          if (typeof entry.onToast === 'function' && (!entry._lastDeadToast || now - entry._lastDeadToast > 1500)) {
+            entry._lastDeadToast = now;
+            entry.onToast('终端会话已休眠，请通过下方快捷输入框发送指令自动续接');
+          }
+        });
     });
 
     return entry;
@@ -596,14 +602,19 @@
   function sendRaw(taskId, data) {
     if (!taskId || !data) return Promise.resolve();
     const entry = pool.get(taskId);
-    return callBackendSafe('ptyInput', { taskId, data }).catch((err) => {
-      if (entry) {
-        entry.live = false;
-        notifyStatusIfActive(entry, false, { live: false });
-        hydrateFromBackend(entry, false);
-      }
-      return Promise.reject(err);
-    });
+    return callBackendSafe('ptyInput', { taskId, data })
+      .then((res) => {
+        if (res?.task) window.__starhelmApplyTaskDelta?.(res.task, res.stateVersion);
+        return res;
+      })
+      .catch((err) => {
+        if (entry) {
+          entry.live = false;
+          notifyStatusIfActive(entry, false, { live: false });
+          hydrateFromBackend(entry, false);
+        }
+        return Promise.reject(err);
+      });
   }
 
   function focus(taskId) {

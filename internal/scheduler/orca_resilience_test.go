@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -448,5 +449,66 @@ func TestOrcaFailedSendSelfHealsWhenDesktopAgentStillWorking(t *testing.T) {
 		if cur.LastError != "" {
 			t.Fatalf("expected %s LastError cleared after self-heal, got %q", tid, cur.LastError)
 		}
+	}
+}
+
+func TestReconcileDesktopPassAutoReopensFocusedReviewClosedSession(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+	ctx := context.Background()
+	orcaRunner := &destructiveRunner{id: domain.StationOrca}
+	st, sched := newDestructiveHarness(t, 4, orcaRunner)
+	sched.mu.Lock()
+	sched.stations = append(sched.stations, domain.StationProbe{
+		ID:            domain.StationOrca,
+		Name:          "Orca",
+		Ready:         true,
+		EffectivePath: `C:\fake\orca.exe`,
+	})
+	sched.mu.Unlock()
+
+	task := domain.Task{
+		ID:            "tsk_review_closed_reopen",
+		Source:        domain.SourceLocal,
+		ExternalID:    "tsk_review_closed_reopen",
+		Title:         "待验收会话关闭后自动恢复",
+		Status:        domain.StatusReview,
+		Phase:         "待验收",
+		StationID:     domain.StationOrca,
+		SessionID:     "term_old_closed",
+		OrcaResumeCmd: "agy --conversation=40a15319-e1eb-44ad-8748-a84aa42ac5a2",
+	}
+	if err := st.SaveTask(ctx, task); err != nil {
+		t.Fatalf("save task: %v", err)
+	}
+	var inspected atomic.Bool
+	sched.inspectDesktopFn = func(_ context.Context, _ domain.StationID, _ string, _ string) (agents.DesktopSessionInfo, error) {
+		inspected.Store(true)
+		return agents.DesktopSessionInfo{
+			Found:         true,
+			Reopened:      true,
+			SessionID:     "term_new_reopened",
+			OrcaResumeCmd: task.OrcaResumeCmd,
+			State:         "done",
+			LiveScreen:    "> 你好\n已恢复会话。\nResume with -c (or command below):\nagy --conversation=40a15319-e1eb-44ad-8748-a84aa42ac5a2",
+		}, nil
+	}
+	sched.SetFocusedTask(ctx, task.ID)
+
+	sched.reconcileDesktopPass(ctx, false)
+
+	if !inspected.Load() {
+		t.Fatalf("expected focused StatusReview task to be inspected during reconcileDesktopPass")
+	}
+	after, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("get task: %v", err)
+	}
+	if after.SessionID != "term_new_reopened" {
+		t.Fatalf("expected closed review session automatically rebound to term_new_reopened, got %q", after.SessionID)
+	}
+	if strings.Contains(after.LiveScreen, "Resume with") || strings.Contains(after.LiveScreen, "--conversation=") {
+		t.Fatalf("expected exit notice stripped from persisted LiveScreen, got:\n%s", after.LiveScreen)
 	}
 }

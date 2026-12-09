@@ -345,3 +345,103 @@ func TestPTYSessionUnifiedSSOTAndCheckpointParity(t *testing.T) {
 		t.Fatalf("expected Claude Code display name, got %q", name)
 	}
 }
+
+func TestPTYWriteRawTier1ImmediateTurnActiveAndSafetyFallback(t *testing.T) {
+	fp := &fakePTYProcess{}
+	vt := pty.NewVTScreen(120, 36, 100)
+	var mu sync.Mutex
+	var events []AgentEvent
+	sess := &ptySession{
+		spec:         RunSpec{TaskID: "tsk_tier1_raw", StationID: domain.StationClaude},
+		emit:         func(ev AgentEvent) { mu.Lock(); events = append(events, ev); mu.Unlock() },
+		proc:         fp,
+		vt:           vt,
+		tailer:       newLocalTranscriptTailer(domain.StationClaude, "tsk_tier1_raw", t.TempDir(), "nonexistent-sid", time.Now()),
+		alive:        true,
+		turnActive:   false,
+		lastOutputAt: time.Now().Add(-5 * time.Second),
+		screenNotify: make(chan struct{}, 1),
+		syncNotify:   make(chan struct{}, 1),
+		ctrlEvCh:     make(chan AgentEvent, 16),
+		ctrlEvDone:   make(chan struct{}),
+	}
+	go func() {
+		defer close(sess.ctrlEvDone)
+		for ev := range sess.ctrlEvCh {
+			sess.emit(ev)
+		}
+	}()
+	defer sess.closeCtrlEvents()
+
+	// 1. Empty Enter, arrow navigation + Enter, and /model slash command MUST NOT arm turnActive
+	if err := sess.WriteRaw([]byte("\r")); err != nil {
+		t.Fatalf("WriteRaw empty enter: %v", err)
+	}
+	if err := sess.WriteRaw([]byte("\x1b[A\x1b[B\r")); err != nil {
+		t.Fatalf("WriteRaw arrows+enter: %v", err)
+	}
+	if err := sess.WriteRaw([]byte("/model\r")); err != nil {
+		t.Fatalf("WriteRaw slash cmd: %v", err)
+	}
+	if sess.IsTurnActive() {
+		t.Fatalf("expected empty/arrow/slash inputs NOT to arm turnActive")
+	}
+
+	// 2. Bracketed paste with CJK text + Enter MUST immediately arm turnActive, emit EventTurnActive, and wake syncNotify
+	if err := sess.WriteRaw([]byte("\x1b[200~继续排查列表刷新慢的问题\x1b[201~\r")); err != nil {
+		t.Fatalf("WriteRaw bracketed prompt: %v", err)
+	}
+	if !sess.IsTurnActive() {
+		t.Fatalf("expected Tier-1 WriteRaw prompt submit to immediately arm turnActive")
+	}
+	select {
+	case <-sess.syncNotify:
+	default:
+		t.Fatalf("expected syncNotify to be woken immediately on prompt submit")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		mu.Lock()
+		gotActive := len(events) > 0 && events[0].Kind == EventTurnActive
+		mu.Unlock()
+		if gotActive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected EventTurnActive emitted promptly, got %+v", events)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. Safety fallback: if optimistic Tier-1 activation sees no transcript activity after 8s and screen sits at idle prompt, settle cleanly
+	vt.Write([]byte("All done.\r\n❯ \r\n"))
+	sess.mu.Lock()
+	sess.optimisticTurnAt = time.Now().Add(-9 * time.Second)
+	sess.lastOutputAt = time.Now().Add(-4 * time.Second)
+	sess.mu.Unlock()
+	sess.pollDualViewChannels(false)
+	if sess.IsTurnActive() {
+		t.Fatalf("expected optimistic Tier-1 turnActive to safely fall back to idle after 8s quiet at prompt")
+	}
+}
+
+func TestPTYConsecutiveUserStepsDeduplicateAndQueuedHold(t *testing.T) {
+	sess := &ptySession{}
+	now := time.Now()
+	sess.mu.Lock()
+	sess.recordSentUserLocked("第一条连续消息", now)
+	sess.recordSentUserLocked("第二条连续消息", now.Add(50*time.Millisecond))
+	sess.recordSentUserLocked("第三条连续消息", now.Add(100*time.Millisecond))
+	sess.mu.Unlock()
+
+	// All 3 consecutive sends must deduplicate once each in FIFO order (not overwrite #1/#2)
+	for _, msg := range []string{"第一条连续消息", "第二条连续消息", "第三条连续消息"} {
+		if !sess.isDuplicateRecentUserStep(msg) {
+			t.Fatalf("expected %q recognized as duplicate recent user step", msg)
+		}
+	}
+	// Second check for an already-consumed message must return false
+	if sess.isDuplicateRecentUserStep("第一条连续消息") {
+		t.Fatalf("expected consumed user step not to deduplicate twice")
+	}
+}

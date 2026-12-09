@@ -957,13 +957,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		verBefore := s.sched.CurrentStateVersion()
 		tCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		screen, err := s.sched.SendTerminalInput(tCtx, p.TaskID, p.Text, p.Enter, p.Interrupt, p.Raw)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "screen": screen}, nil
+		resp := map[string]any{"ok": true, "screen": screen}
+		if verAfter := s.sched.CurrentStateVersion(); verAfter > verBefore {
+			if tk, tErr := s.store.GetTaskMeta(ctx, p.TaskID); tErr == nil && tk != nil {
+				resp["task"] = tk
+				resp["stateVersion"] = verAfter
+			}
+		}
+		return resp, nil
 
 	case "loadTerminalHistory":
 		var p struct {
@@ -998,10 +1006,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, errors.New("参数无效")
 		}
+		verBefore := s.sched.CurrentStateVersion()
 		if err := s.sched.WritePTYInput(ctx, p.TaskID, p.Data, p.IsBase64); err != nil {
 			return nil, err
 		}
-		return map[string]bool{"ok": true}, nil
+		resp := map[string]any{"ok": true}
+		if verAfter := s.sched.CurrentStateVersion(); verAfter > verBefore {
+			if tk, tErr := s.store.GetTaskMeta(ctx, p.TaskID); tErr == nil && tk != nil {
+				resp["task"] = tk
+				resp["stateVersion"] = verAfter
+			}
+		}
+		return resp, nil
 
 	case "ptyResize":
 		var p struct {

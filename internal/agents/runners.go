@@ -1048,10 +1048,23 @@ type orcaSession struct {
 	steerSentAtMs    int64
 	steerSentText    string
 	sendInFlight     int
+	lastStateWorking bool
 	hotPollUntil     time.Time
 	fastPollUntil    time.Time
 	lastObsUpdatedAt int64
 	lastObsMsg       string
+}
+
+func (o *orcaSession) setWorkingState(working bool) {
+	o.mu.Lock()
+	o.lastStateWorking = working
+	o.mu.Unlock()
+}
+
+func (o *orcaSession) isLikelyWorking() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.lastStateWorking || o.sendInFlight > 1 || (!o.steerGraceUntil.IsZero() && time.Now().Before(o.steerGraceUntil))
 }
 
 func (o *orcaSession) triggerPoll() {
@@ -1224,7 +1237,7 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 		}
 	})
 	sendStartMs := time.Now().UnixMilli()
-	err := SendOrcaTerminalInput(ctx, exePath, sid, payload, true, false, false)
+	err := sendOrcaTerminalInput(ctx, exePath, sid, payload, true, false, false, o.isLikelyWorking())
 	if err != nil {
 		specTimer.Stop()
 		o.mu.Lock()
@@ -1241,6 +1254,7 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 		o.steerSentAtMs = sendStartMs
 		o.steerSentText = payload
 		o.steerGraceUntil = time.Now().Add(18 * time.Second)
+		o.lastStateWorking = true
 		o.mu.Unlock()
 	}
 	o.triggerFastRefresh()
@@ -1423,6 +1437,19 @@ func (o *orcaSession) ReplyCheckpointOptions(ctx context.Context, selectedOption
 
 // SendOrcaTerminalInput forwards raw PTY keystrokes, interrupt signals, or submitted lines directly to an Orca terminal.
 func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, enter, interrupt, raw bool) error {
+	tid := strings.TrimSpace(termID)
+	alreadyWorking := false
+	if enter && !raw && !interrupt && strings.TrimSpace(text) != "" && !strings.HasPrefix(strings.TrimSpace(text), "/") && tid != "" {
+		if v, ok := orcaRecentPromptSendAt.Load(tid); ok {
+			if ts, ok := v.(time.Time); ok && time.Since(ts) < 15*time.Second {
+				alreadyWorking = true
+			}
+		}
+	}
+	return sendOrcaTerminalInput(ctx, exePath, termID, text, enter, interrupt, raw, alreadyWorking)
+}
+
+func sendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, enter, interrupt, raw, alreadyWorking bool) error {
 	exePath = resolveOrcaCLIPath(exePath)
 	termID = strings.TrimSpace(termID)
 	if exePath == "" {
@@ -1468,13 +1495,13 @@ func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 		if enter {
 			a = append(a, "--enter")
 			if withWaitSubmit {
-				// Observe submission briefly (never resends on timeout) so we know immediately whether ConPTY dropped Enter.
-				a = append(a, "--wait-submit", "3")
+				// Observe submission briefly when idle (never resends on timeout) so we know immediately whether ConPTY dropped Enter.
+				a = append(a, "--wait-submit", "2")
 			}
 		}
 		return append(a, "--json")
 	}
-	usedWaitSubmit := isNormalPrompt && !noWaitSubmit
+	usedWaitSubmit := isNormalPrompt && !noWaitSubmit && !alreadyWorking
 	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, buildArgs(usedWaitSubmit)...)
 	if err != nil && usedWaitSubmit && isOrcaUnknownFlagErr(formatCmdErrDetail(out, errOut), "wait-submit") {
 		// Older Orca CLI binary does not support --wait-submit: remember & retry once cleanly without it!
@@ -1529,6 +1556,14 @@ func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 			}
 		}
 		return fmt.Errorf("发送到 Orca 终端失败: %s (%v)", truncateLine(detail, 160), err)
+	}
+	// Fast path for mid-turn queued follow-ups: when Orca confirms the agent was already working
+	// (`baselineExplicitWorkingStartedAt != null`) AND both paste + Enter were accepted (`enteredAt > 0`),
+	// CLIs like Antigravity/Claude queue the message in-place without emitting a second `turn_started`.
+	// Return immediately instead of sleeping + probing + risking a duplicate raw re-send!
+	if isNormalPrompt && !receipt.submitted && receipt.hasPromptReceipt && !receipt.explicitFail && receipt.accepted && receipt.enteredAt > 0 && receipt.baselineWorking {
+		orcaRecentPromptSendAt.Store(termID, time.Now())
+		return nil
 	}
 	// If Orca accepted the input bytes without observing turn_started, inspect the live screen so we can
 	// (a) nudge a bare \r when Enter was swallowed, (b) fallback once via raw text+\r when agentPrompt dropped it,
@@ -1595,10 +1630,16 @@ func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 			}
 		}
 	}
+	if isNormalPrompt {
+		orcaRecentPromptSendAt.Store(termID, time.Now())
+	}
 	return nil
 }
 
-var orcaNoWaitSubmitExes sync.Map
+var (
+	orcaNoWaitSubmitExes   sync.Map
+	orcaRecentPromptSendAt sync.Map
+)
 
 func isOrcaUnknownFlagErr(detail, flag string) bool {
 	low := strings.ToLower(detail)
@@ -1611,8 +1652,11 @@ func isOrcaUnknownFlagErr(detail, flag string) bool {
 type orcaSendReceipt struct {
 	hasJSON          bool
 	explicitFail     bool
+	accepted         bool
 	submitted        bool
 	hasPromptReceipt bool
+	baselineWorking  bool
+	enteredAt        int64
 	observation      string
 	provider         string
 	errMsg           string
@@ -1692,13 +1736,16 @@ func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
 		}
 		if sendObj, ok := res["send"].(map[string]any); ok {
 			checkMap(sendObj)
-			if acc, hasAcc := sendObj["accepted"].(bool); hasAcc && !acc {
-				r.explicitFail = true
-				reason, _ := sendObj["refusedReason"].(string)
-				if strings.TrimSpace(reason) != "" {
-					r.errMsg = strings.TrimSpace(reason)
-				} else if r.errMsg == "" {
-					r.errMsg = "input_refused"
+			if acc, hasAcc := sendObj["accepted"].(bool); hasAcc {
+				r.accepted = acc
+				if !acc {
+					r.explicitFail = true
+					reason, _ := sendObj["refusedReason"].(string)
+					if strings.TrimSpace(reason) != "" {
+						r.errMsg = strings.TrimSpace(reason)
+					} else if r.errMsg == "" {
+						r.errMsg = "input_refused"
+					}
 				}
 			}
 			if promptObj, ok := sendObj["prompt"].(map[string]any); ok {
@@ -1708,6 +1755,14 @@ func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
 				}
 				if obs, _ := promptObj["observation"].(string); obs != "" {
 					r.observation = strings.ToLower(strings.TrimSpace(obs))
+				}
+				if bw, ok := promptObj["baselineExplicitWorkingStartedAt"].(float64); ok && bw > 0 {
+					r.baselineWorking = true
+				}
+				if subObj, ok := promptObj["submit"].(map[string]any); ok {
+					if ent, ok := subObj["enteredAt"].(float64); ok && ent > 0 {
+						r.enteredAt = int64(ent)
+					}
 				}
 				checkMap(promptObj)
 				if r.observation == "permission" && !r.submitted {
@@ -1727,8 +1782,39 @@ func parseOrcaTerminalSendResp(raw []byte) orcaSendReceipt {
 	return r
 }
 
+func isOrcaQueuedPromptLine(plain string) bool {
+	if !strings.HasPrefix(plain, "▸ ") {
+		return false
+	}
+	low := strings.ToLower(plain)
+	return !strings.HasPrefix(low, "▸ thought")
+}
+
+// orcaScreenHasQueuedMessages reports whether the live terminal screen currently displays
+// mid-turn queued follow-up messages (e.g. Antigravity `▸ <msg> (alt+m to send immediately)` / `Press up to edit queued messages`).
+func orcaScreenHasQueuedMessages(tail []string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	start := max(0, len(tail)-20)
+	for i := start; i < len(tail); i++ {
+		plain := strings.TrimSpace(orcaANSIRe.ReplaceAllString(tail[i], ""))
+		if plain == "" {
+			continue
+		}
+		low := strings.ToLower(plain)
+		if strings.Contains(low, "press up to edit queued messages") || strings.Contains(low, "alt+m to send immediately") {
+			return true
+		}
+		if isOrcaQueuedPromptLine(plain) {
+			return true
+		}
+	}
+	return false
+}
+
 // orcaScreenShowsSubmittedOrWorking inspects the live terminal screen tail after a send to check whether
-// the agent is visibly working on a new turn or has already echoed the submitted user prompt into scrollback.
+// the agent is visibly working on a new turn or has already echoed/queued the submitted user prompt.
 func orcaScreenShowsSubmittedOrWorking(tail []string, trimText string) bool {
 	if len(tail) == 0 {
 		return false
@@ -1746,23 +1832,28 @@ func orcaScreenShowsSubmittedOrWorking(tail []string, trimText string) bool {
 			break
 		}
 	}
-	// 1. Check bottom activity / hint lines for unmistakable active-turn indicators (e.g. `esc to cancel`, Braille spinner).
-	hintStart := max(0, len(tail)-16)
+	// 1. Check bottom activity / hint lines for unmistakable active-turn or queued-message indicators
+	//    (e.g. `esc to cancel`, any Braille spinner U+2800-U+28FF like `⣟ Running command...`, or queued prompt hint).
+	hintStart := max(0, len(tail)-18)
 	for i := hintStart; i < len(tail); i++ {
 		plain := strings.TrimSpace(orcaANSIRe.ReplaceAllString(tail[i], ""))
 		if plain == "" {
 			continue
 		}
 		low := strings.ToLower(plain)
-		if strings.Contains(low, "esc to cancel") || strings.Contains(low, "esc to interrupt") || strings.Contains(low, "subagent(s)") {
+		if strings.Contains(low, "esc to cancel") ||
+			strings.Contains(low, "esc to interrupt") ||
+			strings.Contains(low, "subagent(s)") ||
+			strings.Contains(low, "press up to edit queued messages") ||
+			strings.Contains(low, "alt+m to send immediately") {
 			return true
 		}
 		runes := []rune(plain)
-		if len(runes) > 0 && strings.ContainsRune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", runes[0]) {
+		if len(runes) > 0 && runes[0] >= 0x2800 && runes[0] <= 0x28FF {
 			return true
 		}
 	}
-	// 2. Check the last few transcript lines above the bottom composer for an echoed submitted user prompt (`> <sent>`).
+	// 2. Check the last few transcript lines above the bottom composer for an echoed or queued user prompt (`> <sent>` / `▸ <sent>`).
 	if trimText != "" {
 		upperEnd := len(tail)
 		if bottomPromptIdx >= 0 {
@@ -1774,11 +1865,18 @@ func orcaScreenShowsSubmittedOrWorking(tail []string, trimText string) bool {
 			if plain == "" || isOrcaFullWidthRuleLine(plain) || isOrcaFooterOrChrome(plain) {
 				continue
 			}
+			var rest string
 			if strings.HasPrefix(plain, ">") || strings.HasPrefix(plain, "❯") || strings.HasPrefix(plain, "›") {
-				rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(plain, ">"), "❯"), "›"))
-				if rest != "" && orcaDirtyMatchesSent(rest, trimText) {
-					return true
+				rest = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(plain, ">"), "❯"), "›"))
+			} else if isOrcaQueuedPromptLine(plain) {
+				rest = strings.TrimSpace(strings.TrimPrefix(plain, "▸"))
+				if idx := strings.Index(strings.ToLower(rest), "(alt+m to send immediately)"); idx >= 0 {
+					rest = strings.TrimSpace(rest[:idx])
 				}
+				rest = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(rest, "..."), "…"))
+			}
+			if rest != "" && orcaDirtyMatchesSent(rest, trimText) {
+				return true
 			}
 		}
 	}
@@ -1816,20 +1914,32 @@ func orcaDirtyMatchesSent(dirty, sent string) bool {
 
 // ReadOrcaTerminalScreen fetches a single rendered terminal screen snapshot and activity summary on demand.
 func ReadOrcaTerminalScreen(ctx context.Context, exePath, termID string) (screen string, summary string, status string, err error) {
+	scr, sum, st, _, rErr := ReadOrcaTerminalScreenWithExit(ctx, exePath, termID)
+	return scr, sum, st, rErr
+}
+
+// ReadOrcaTerminalScreenWithExit fetches a single rendered terminal screen snapshot and also detects
+// whether the underlying CLI (agy/claude/codex) has exited to a resume prompt inside a `--keep-open` tab.
+func ReadOrcaTerminalScreenWithExit(ctx context.Context, exePath, termID string) (screen string, summary string, status string, exitResumeCmd string, err error) {
 	exePath = resolveOrcaCLIPath(exePath)
 	termID = strings.TrimSpace(termID)
 	if exePath == "" || termID == "" || strings.HasPrefix(termID, "orca_session_id:") {
-		return "", "", "", errors.New("Orca 终端句柄无效")
+		return "", "", "", "", errors.New("Orca 终端句柄无效")
 	}
 	raw, errOut, runErr := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
 	resp, ok := parseOrcaTerminalReadResp(raw)
 	if !ok {
 		if runErr != nil {
-			return "", "", "", fmt.Errorf("读取终端画面失败: %s (%v)", truncateLine(formatCmdErrDetail(raw, errOut), 160), runErr)
+			return "", "", "", "", fmt.Errorf("读取终端画面失败: %s (%v)", truncateLine(formatCmdErrDetail(raw, errOut), 160), runErr)
 		}
-		return "", "", "", errors.New("终端画面返回为空")
+		return "", "", "", "", errors.New("终端画面返回为空")
 	}
-	return formatOrcaScreen(resp.Result.Terminal.Tail), extractOrcaCurrentActivity(resp.Result.Terminal.Tail), strings.ToLower(strings.TrimSpace(resp.Result.Terminal.Status)), nil
+	st := strings.ToLower(strings.TrimSpace(resp.Result.Terminal.Status))
+	exitCmd, cliExited := extractOrcaExitedResumeCommand(resp.Result.Terminal.Tail)
+	if cliExited && st != "exited" {
+		st = "exited"
+	}
+	return formatOrcaScreen(resp.Result.Terminal.Tail), extractOrcaCurrentActivity(resp.Result.Terminal.Tail), st, exitCmd, nil
 }
 
 var orcaInputPlaceholderRe = regexp.MustCompile(`(?i)^(?:type a message|ask anything|message\b|send a message|try\s+"|输入消息|问我任何)`)
@@ -1961,6 +2071,7 @@ func orcaScreenShowsActiveWork(tail []string) bool {
 			strings.Contains(low, "esc to interrupt") ||
 			strings.Contains(low, "subagent(s)") ||
 			strings.Contains(low, "alt+m to send immediately") ||
+			strings.Contains(low, "press up to edit queued messages") ||
 			strings.Contains(low, "thought for ") ||
 			strings.HasPrefix(plain, "● Explored ") ||
 			strings.HasPrefix(plain, "● Exploring ") ||
@@ -2054,6 +2165,9 @@ func ReadOrcaTerminalFullScreenForTask(ctx context.Context, exePath, termID, tas
 	curScreen := formatOrcaScreen(sResp.Result.Terminal.Tail)
 	summary = extractOrcaCurrentActivity(sResp.Result.Terminal.Tail)
 	status = strings.ToLower(strings.TrimSpace(sResp.Result.Terminal.Status))
+	if _, cliExited := extractOrcaExitedResumeCommand(sResp.Result.Terminal.Tail); cliExited && status != "exited" {
+		status = "exited"
+	}
 	if IsOrcaTUIPickerScreen(curScreen) {
 		return curScreen, summary, status, false, nil
 	}
@@ -2137,7 +2251,7 @@ func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter,
 		}
 	})
 	sendStartMs := time.Now().UnixMilli()
-	if err := SendOrcaTerminalInput(ctx, exePath, sid, text, enter, interrupt, raw); err != nil {
+	if err := sendOrcaTerminalInput(ctx, exePath, sid, text, enter, interrupt, raw, o.isLikelyWorking()); err != nil {
 		specTimer.Stop()
 		o.mu.Lock()
 		o.hotPollUntil = time.Time{}
@@ -2153,6 +2267,7 @@ func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter,
 		o.steerSentAtMs = sendStartMs
 		o.steerSentText = trimText
 		o.steerGraceUntil = time.Now().Add(18 * time.Second)
+		o.lastStateWorking = true
 		o.mu.Unlock()
 	}
 	o.triggerFastRefresh()
@@ -2969,6 +3084,18 @@ func (o *orcaSession) run() {
 			o.mu.Lock()
 			o.steerPending = false
 			o.mu.Unlock()
+		} else if !o.spec.RecentInputAt.IsZero() && time.Since(o.spec.RecentInputAt) < 15*time.Second {
+			// Immediately reattaching after SendTerminalInput on a review/paused Orca terminal:
+			// arm a bounded grace window so stale pre-input "done" state never prematurely bounces the task back to StatusReview,
+			// and anchor baseUpdatedAt <= RecentInputAt so even a sub-second reply is still detected as fastAdvanced.
+			sentMs := o.spec.RecentInputAt.UnixMilli()
+			if baseUpdatedAt == 0 || baseUpdatedAt > sentMs {
+				baseUpdatedAt = sentMs
+			}
+			o.mu.Lock()
+			o.steerGraceUntil = time.Now().Add(12 * time.Second)
+			o.mu.Unlock()
+			o.triggerFastRefresh()
 		}
 		o.watchTerminal(existingSID, info, baseUpdatedAt, baseSt.LastAssistantMessage, reattachNoPrompt, rp != "", emitStep)
 		return
@@ -5183,6 +5310,17 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				fullScr, act, stStr, _, bErr := ReadOrcaTerminalFullScreenForTask(bCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, o.spec.OrcaResumeCmd)
 				bCancel()
 				if bErr == nil && fullScr != "" {
+					if strings.EqualFold(stStr, "exited") {
+						if recovered, shouldReturn := tryRecoverClosedTerminal(true); recovered {
+							if shouldReturn {
+								return
+							}
+							lastPollStart = time.Now()
+							continue
+						}
+						o.emit(AgentEvent{Kind: EventFailed, Error: "Orca 终端会话已关闭且暂未自动恢复，后台将继续尝试恢复连接"})
+						return
+					}
 					inPicker = isOrcaTUIPickerScreen(fullScr)
 					if !inPicker {
 						// Leave accScreen empty so the first viewport --screen frame seeds the main-content baseline
@@ -5197,17 +5335,6 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					screenEmitMu.Unlock()
 					lastScreenChangeAt = time.Now()
 					o.emit(AgentEvent{Kind: EventTermScreen, Screen: fullScr, ReplaceScreen: !inPicker, PrependScroll: !inPicker, Summary: act})
-					if strings.EqualFold(stStr, "exited") {
-						if recovered, shouldReturn := tryRecoverClosedTerminal(true); recovered {
-							if shouldReturn {
-								return
-							}
-							lastPollStart = time.Now()
-							continue
-						}
-						o.emit(AgentEvent{Kind: EventFailed, Error: "Orca 终端会话已关闭且暂未自动恢复，后台将继续尝试恢复连接"})
-						return
-					}
 					lastPollStart = time.Now()
 					continue
 				}
@@ -5259,7 +5386,15 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			emitStep("SYSTEM", "Orca 终端画面连接已恢复")
 		}
 		consecErrs = 0
-		if strings.EqualFold(resp.Result.Terminal.Status, "exited") {
+		exitCmdFromTail, cliExited := extractOrcaExitedResumeCommand(resp.Result.Terminal.Tail)
+		if exitCmdFromTail != "" {
+			metaMu.Lock()
+			if curResumeCmd == "" {
+				curResumeCmd = exitCmdFromTail
+			}
+			metaMu.Unlock()
+		}
+		if strings.EqualFold(resp.Result.Terminal.Status, "exited") || cliExited {
 			if recovered, shouldReturn := tryRecoverClosedTerminal(true); recovered {
 				if shouldReturn {
 					return
@@ -5419,6 +5554,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				}
 				switch st.State {
 				case "working", "running":
+					o.setWorkingState(true)
 					sawWorking = true
 					doneTicks = 0
 					nonWaitingTicks = 0
@@ -5437,12 +5573,14 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					o.emit(AgentEvent{Kind: EventHeartbeat})
 					maybeDiscoverResumeCmd(false)
 				case "waiting", "needs_input", "approval":
+					o.setWorkingState(false)
 					sawWorking = true
 					doneTicks = 0
 					nonWaitingTicks = 0
 					emitWaitingCheckpoint(st.State)
 					maybeDiscoverResumeCmd(false)
 				case "failed", "error":
+					o.setWorkingState(false)
 					if waitingNotified {
 						waitingNotified = false
 						waitingStateKind = ""
@@ -5457,6 +5595,17 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					o.emit(AgentEvent{Kind: EventFailed, Error: errSummary})
 					return
 				case "done", "idle", "completed":
+					o.setWorkingState(false)
+					screenEmitMu.Lock()
+					curLiveFrame := latestLiveFrame
+					screenEmitMu.Unlock()
+					if curLiveFrame != "" && orcaScreenHasQueuedMessages(strings.Split(curLiveFrame, "\n")) {
+						// Mid-turn follow-up messages are still visibly queued on screen (`▸ ...` / `Press up to edit queued messages`):
+						// keep watching so Turn 1 finishing does not bounce the task back to StatusReview before queued Turn 2 starts!
+						doneTicks = 0
+						nonWaitingTicks = 0
+						continue
+					}
 					msgNotStale := st.UpdatedAt == 0 || baseUpdatedAt == 0 || st.UpdatedAt >= baseUpdatedAt
 					fastAdvanced := (st.UpdatedAt > baseUpdatedAt) || (msgNotStale && lastAgentMsg != "" && lastAgentMsg != baseLastMsg)
 					if inPicker || o.isSendInFlight() || (o.inSteerGrace() && !sawWorking && !fastAdvanced) {
@@ -7168,6 +7317,59 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 				Reopened:       true,
 			}, nil
 		}
+		// Helper: when an existing Orca tab's CLI has exited (either terminal status == "exited" or tail shows
+		// `Resume with -c ... agy --conversation=...`), close the dead tab and automatically reopen the session!
+		tryReopenExitedTab := func(oldHandle, detectedExitCmd string) (DesktopSessionInfo, bool) {
+			resumeCmd := normalizeOrcaResumeCommand(detectedExitCmd)
+			if resumeCmd == "" {
+				resumeCmd = normalizeOrcaResumeCommand(rec.OrcaResumeCmd)
+			}
+			if resumeCmd == "" {
+				resumeCmd = normalizeOrcaResumeCommand(req.OrcaResumeCmd)
+			}
+			if !req.AllowReopen || oldHandle == "" {
+				return DesktopSessionInfo{OrcaResumeCmd: resumeCmd}, false
+			}
+			cCtx, cCancel := context.WithTimeout(context.Background(), 4*time.Second)
+			_, _, _ = runCmdSplitOutput(cCtx, "", "", exePath, "terminal", "close", "--terminal", oldHandle, "--tab", "--json")
+			cCancel()
+			invalidateOrcaListCaches()
+			reReq := req
+			reReq.SessionID = ""
+			reReq.OrcaResumeCmd = resumeCmd
+			reReq.AllowReopen = true
+			reReq.BypassCache = true
+			excl := map[string]bool{oldHandle: true}
+			for k, v := range req.ExcludeHandles {
+				if v {
+					excl[k] = true
+				}
+			}
+			reReq.ExcludeHandles = excl
+			reRec := ResolveOrRecoverOrcaSession(ctx, exePath, reReq)
+			if !reRec.Found || reRec.SessionID == "" || reRec.SessionID == oldHandle {
+				return DesktopSessionInfo{OrcaResumeCmd: reRec.OrcaResumeCmd}, false
+			}
+			var quickScreen string
+			qCtx, qCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			qScr, _, qSt, _, qErr := ReadOrcaTerminalScreenWithExit(qCtx, exePath, reRec.SessionID)
+			qCancel()
+			if qErr == nil && qScr != "" && !strings.EqualFold(qSt, "exited") {
+				quickScreen = qScr
+			}
+			return DesktopSessionInfo{
+				Found:          true,
+				State:          "done",
+				LiveScreen:     quickScreen,
+				SessionID:      reRec.SessionID,
+				OrcaPaneKey:    reRec.OrcaPaneKey,
+				OrcaSessionID:  reRec.OrcaSessionID,
+				OrcaWorktreeID: reRec.OrcaWorktreeID,
+				OrcaResumeCmd:  reRec.OrcaResumeCmd,
+				Rebound:        true,
+				Reopened:       true,
+			}, true
+		}
 		// Fast startup path: reuse the warm 2s agent-list cache (0ms!) and skip slow 4-page ReadOrcaTerminalFullScreen
 		// so active/finished Orca tasks align to their exact status (running/needs_me/review) inside the boot splash (<1s)!
 		if req.SkipFullScreenIfActive {
@@ -7201,12 +7403,26 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 				}
 				latest := cachedSt.LastAssistantMessage
 				var quickScreen string
+				var quickTermSt string
+				var quickExitCmd string
 				if !req.SkipScreenIfIdle && info.TerminalHandle != "" {
 					qCtx, qCancel := context.WithTimeout(ctx, 3*time.Second)
-					scr, _, _, qErr := ReadOrcaTerminalScreen(qCtx, exePath, info.TerminalHandle)
+					scr, _, qSt, qExitCmd, qErr := ReadOrcaTerminalScreenWithExit(qCtx, exePath, info.TerminalHandle)
 					qCancel()
-					if qErr == nil && scr != "" {
-						quickScreen = scr
+					if qErr == nil {
+						quickTermSt = qSt
+						quickExitCmd = qExitCmd
+						if scr != "" && !strings.EqualFold(qSt, "exited") {
+							quickScreen = scr
+						}
+					}
+				}
+				if strings.EqualFold(quickTermSt, "exited") {
+					if reopenedInfo, ok := tryReopenExitedTab(info.TerminalHandle, quickExitCmd); ok {
+						return reopenedInfo, nil
+					}
+					if quickExitCmd != "" && rec.OrcaResumeCmd == "" {
+						rec.OrcaResumeCmd = quickExitCmd
 					}
 				}
 				finalOSID := rec.OrcaSessionID
@@ -7232,6 +7448,7 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 			st         orcaAgentStatus
 			liveScreen string
 			termStatus string
+			exitCmd    string
 			resolvedPK string
 			resolvedWT string
 			wg         sync.WaitGroup
@@ -7264,6 +7481,14 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 					termStatus = stStr
 					liveScreen = fullScr
 				}
+				if strings.EqualFold(termStatus, "exited") && req.OrcaResumeCmd == "" && rec.OrcaResumeCmd == "" {
+					eCtx, eCancel := context.WithTimeout(ctx, 3*time.Second)
+					_, _, _, detCmd, _ := ReadOrcaTerminalScreenWithExit(eCtx, exePath, info.TerminalHandle)
+					eCancel()
+					if detCmd != "" {
+						exitCmd = detCmd
+					}
+				}
 			}()
 		}
 		wg.Wait()
@@ -7272,6 +7497,16 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 		}
 		if rec.OrcaWorktreeID == "" && resolvedWT != "" {
 			rec.OrcaWorktreeID = resolvedWT
+		}
+		if exitCmd != "" && rec.OrcaResumeCmd == "" {
+			rec.OrcaResumeCmd = exitCmd
+		}
+		if strings.EqualFold(termStatus, "exited") {
+			if reopenedInfo, ok := tryReopenExitedTab(info.TerminalHandle, exitCmd); ok {
+				return reopenedInfo, nil
+			}
+			// Never push an exited shell screen back to UI if reopen was skipped/cooling down.
+			liveScreen = ""
 		}
 		// Use ONLY structured agent LastAssistantMessage when ExactMatch (never overwrite real markdown
 		// summaries with raw terminal tail lines or another tab's message!).
@@ -7514,6 +7749,7 @@ func formatOrcaScreenOpts(lines []string, cleanPreamble bool) string {
 	}
 	if cleanPreamble {
 		out = cleanOrcaStartupPreambleLines(out)
+		out = stripOrcaExitedResumeNoticeLines(out)
 	}
 	res := strings.Join(out, "\n")
 	if len(res) > 512*1024 {
@@ -8671,7 +8907,7 @@ func isOrcaHintOrModeLine(tr string) bool {
 	if len([]rune(compactLow)) > 140 {
 		return false
 	}
-	for _, kw := range []string{"? for shortcuts", "esc to cancel", "esc to interrupt", "shift+tab", "bypass permissions", "ctrl+c to"} {
+	for _, kw := range []string{"? for shortcuts", "esc to cancel", "esc to interrupt", "shift+tab", "bypass permissions", "ctrl+c to", "press up to edit"} {
 		if strings.Contains(compactLow, kw) && !strings.ContainsAny(tr, "。，！？") {
 			return true
 		}
@@ -9849,8 +10085,167 @@ func collapseOrcaStartupBannerDuplicates(lines []string) []string {
 	return lines
 }
 
+var (
+	orcaExitResumeHeaderRe = regexp.MustCompile(`(?i)^(?:resume with\b.*:?|resume this session with:?|to (?:continue|resume) this session,?\s*run:?)$`)
+	orcaExitResumeCmdRe    = regexp.MustCompile(`(?i)^(?:agy|claude|codex|cursor-agent)\s+(?:resume\s+|(?:--conversation|--resume|-r)(?:\s+|=))["']?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}["']?(?:\s+.*)?$`)
+	orcaExitShellPromptRe = regexp.MustCompile(`(?i)^(?:PS\s+[A-Z]:\\.*>|\[?Process exited.*\]?|[A-Z]:\\[^>]*>|.*@.*[:~].*[$#%]\s*|[\$%#❯➜]\s*|╰─[❯➜\$%]\s*)$`)
+)
+
+func isOrcaPostExitShellPromptLine(tr string) bool {
+	tr = strings.TrimSpace(tr)
+	if tr == "" {
+		return true
+	}
+	if orcaExitShellPromptRe.MatchString(tr) {
+		return true
+	}
+	// Oh-my-posh / Starship / Powerline shell prompt lines (e.g. `27083@FENGZX  D:\mywork  [07:12]`):
+	// never confuse them with CLI status pills (`剩余 │`, `重置:`, `💾`, `🤖`).
+	if strings.ContainsAny(tr, "\ue0b0\ue0b2") && !isOrcaActiveDockFooterLine(tr) &&
+		!strings.Contains(tr, "🤖") && !strings.Contains(tr, "💾") && !strings.Contains(tr, "⏳") && !strings.Contains(tr, "📅") {
+		return true
+	}
+	return false
+}
+
+func isOrcaActiveDockFooterLine(tr string) bool {
+	low := strings.ToLower(strings.TrimSpace(tr))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "? for shortcuts") ||
+		strings.Contains(low, "esc to cancel") ||
+		strings.Contains(low, "esc to interrupt") ||
+		strings.Contains(low, "shift+tab") ||
+		strings.Contains(low, "context left") ||
+		strings.Contains(low, "剩余 │") ||
+		strings.Contains(low, "remaining")
+}
+
+// extractOrcaExitedResumeCommand inspects the trailing lines of an Orca terminal screen to detect whether
+// the underlying AI CLI (agy / claude / codex / cursor-agent) has exited and printed a resume command
+// (e.g. `Resume with -c (or command below):\nagy --conversation=40a15319-...`), returning the normalized
+// resume command and true when exited. Never triggers while an active TUI dock or streaming output is visible.
+func extractOrcaExitedResumeCommand(lines []string) (string, bool) {
+	if len(lines) == 0 {
+		return "", false
+	}
+	start := 0
+	if len(lines) > 20 {
+		start = len(lines) - 20
+	}
+	tail := lines[start:]
+	// Note: historical completed milestones (`● Ran ...`, `● Edited ...`, `▸ Thought for ...`) remain visible
+	// above the exit notice after `/exit`, so do NOT call orcaScreenShowsActiveWork(tail) here; instead rely
+	// on the strict bottom-of-screen check (no active TUI dock footer, last non-shell line is the exact resume
+	// command, and explicit CLI exit header or trailing shell prompt is present).
+	// Strip trailing blank lines and trailing post-exit shell prompt / process-exit lines.
+	end := len(tail)
+	for end > 0 {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tail[end-1], ""))
+		if isOrcaPostExitShellPromptLine(tr) {
+			end--
+			continue
+		}
+		break
+	}
+	if end == 0 {
+		return "", false
+	}
+	// If an active CLI TUI footer dock is still sitting at the bottom, the CLI is alive (NOT exited!).
+	for i := end - 1; i >= max(0, end-4); i-- {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tail[i], ""))
+		if isOrcaActiveDockFooterLine(tr) {
+			return "", false
+		}
+	}
+	lastTr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tail[end-1], ""))
+	if !orcaExitResumeCmdRe.MatchString(lastTr) {
+		return "", false
+	}
+	// Guard against markdown code fences in normal assistant replies.
+	if strings.HasPrefix(lastTr, "`") {
+		return "", false
+	}
+	// Check whether an official CLI exit-resume header sits immediately above (within 1 blank line).
+	headerFound := false
+	for i := end - 2; i >= max(0, end-4); i-- {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tail[i], ""))
+		if tr == "" {
+			continue
+		}
+		if orcaExitResumeHeaderRe.MatchString(tr) {
+			headerFound = true
+		}
+		break
+	}
+	// Require either an explicit exit header (`Resume with -c ...:` / `Resume this session with:` / `To continue this session, run`)
+	// OR a trailing shell prompt / process-exit line after the bare resume command so normal prose never false-triggers.
+	hasTrailingShell := end < len(tail) && func() bool {
+		for i := end; i < len(tail); i++ {
+			tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tail[i], ""))
+			if tr != "" && isOrcaPostExitShellPromptLine(tr) {
+				return true
+			}
+		}
+		return false
+	}()
+	if !headerFound && !hasTrailingShell {
+		return "", false
+	}
+	return normalizeOrcaResumeCommand(lastTr), true
+}
+
+// ExtractOrcaExitedResumeCommand is the exported string wrapper around extractOrcaExitedResumeCommand.
+func ExtractOrcaExitedResumeCommand(screen string) (string, bool) {
+	if strings.TrimSpace(screen) == "" {
+		return "", false
+	}
+	return extractOrcaExitedResumeCommand(strings.Split(screen, "\n"))
+}
+
+// stripOrcaExitedResumeNoticeLines removes a trailing CLI exit-resume notice block
+// (`Resume with -c (or command below):\nagy --conversation=...` + any trailing post-exit shell prompt)
+// from the very end of a terminal screen while preserving normal conversation content above it.
+func stripOrcaExitedResumeNoticeLines(lines []string) []string {
+	if len(lines) == 0 {
+		return lines
+	}
+	if _, exited := extractOrcaExitedResumeCommand(lines); !exited {
+		return lines
+	}
+	end := len(lines)
+	for end > 0 {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[end-1], ""))
+		if isOrcaPostExitShellPromptLine(tr) {
+			end--
+			continue
+		}
+		break
+	}
+	if end > 0 && orcaExitResumeCmdRe.MatchString(strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[end-1], ""))) {
+		end--
+	}
+	for end > 0 {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[end-1], ""))
+		if tr == "" {
+			end--
+			continue
+		}
+		if orcaExitResumeHeaderRe.MatchString(tr) {
+			end--
+			continue
+		}
+		break
+	}
+	for end > 0 && strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[end-1], "")) == "" {
+		end--
+	}
+	return lines[:end]
+}
+
 // CleanOrcaStartupPreamble performs an O(1) startup-window check and removes PowerShell/oh-my-posh/PSReadLine
-// redraw noise and duplicated startup boot banners from stored or streamed Orca terminal screens.
+// redraw noise, duplicated startup boot banners, and trailing CLI exit-resume prompts from stored or streamed screens.
 func CleanOrcaStartupPreamble(screen string) string {
 	if screen == "" {
 		return ""
@@ -9859,6 +10254,19 @@ func CleanOrcaStartupPreamble(screen string) string {
 	if len(head) > 4096 {
 		head = head[:4096]
 	}
+	tailCheck := screen
+	if len(tailCheck) > 1024 {
+		tailCheck = tailCheck[len(tailCheck)-1024:]
+	}
+	lowTail := strings.ToLower(tailCheck)
+	hasExitNotice := strings.Contains(lowTail, "resume with") ||
+		strings.Contains(lowTail, "resume this session") ||
+		strings.Contains(lowTail, "to continue this session") ||
+		strings.Contains(lowTail, "to resume this session") ||
+		strings.Contains(lowTail, "--conversation=") ||
+		strings.Contains(lowTail, "--conversation ") ||
+		strings.Contains(lowTail, "--resume") ||
+		strings.Contains(lowTail, "codex resume")
 	hasStartupNoise := strings.Contains(head, "oh-my-posh") ||
 		strings.Contains(head, "You are currently not signed in.") ||
 		strings.Contains(head, "Select login method:") ||
@@ -9883,7 +10291,7 @@ func CleanOrcaStartupPreamble(screen string) string {
 		strings.Contains(screen, "↑/↓ Navigate") ||
 		containsOrcaBrailleSpinner(screen)
 	hasDupSubagent := strings.Count(screen, "Agent(") >= 2
-	if !hasStartupNoise && !hasDupBanner && !hasDupChecklist && !hasDupBlinking && !hasDupSubagent {
+	if !hasExitNotice && !hasStartupNoise && !hasDupBanner && !hasDupChecklist && !hasDupBlinking && !hasDupSubagent {
 		return screen
 	}
 	lines := strings.Split(screen, "\n")
@@ -9904,6 +10312,9 @@ func CleanOrcaStartupPreamble(screen string) string {
 		mainPart = collapseOrcaSubagentFooterDuplicates(mainPart)
 		footerPart = keepLatestOrcaFooterSubagentBlock(footerPart)
 		lines = append(append([]string(nil), mainPart...), footerPart...)
+	}
+	if hasExitNotice {
+		lines = stripOrcaExitedResumeNoticeLines(lines)
 	}
 	return strings.Join(lines, "\n")
 }

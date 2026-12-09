@@ -333,7 +333,21 @@ func (s *Scheduler) WritePTYInput(ctx context.Context, taskID, data string, isBa
 	if h == nil || !h.IsAlive() {
 		return errors.New("当前终端会话未在运行（可发送追问或点击继续自动恢复）")
 	}
-	return h.WriteRaw(raw)
+	if err := h.WriteRaw(raw); err != nil {
+		return err
+	}
+	// If typing directly in a parked live PTY just submitted a prompt (arming turnActive),
+	// synchronously promote StatusReview/Paused -> StatusRunning BEFORE returning RPC so the UI
+	// moves the task into the active list immediately without waiting for async ctrlEvCh!
+	if tc, ok := h.(agents.TurnActiveChecker); ok && tc.IsTurnActive() {
+		s.mu.Lock()
+		_, isActive := s.sessions[taskID]
+		s.mu.Unlock()
+		if !isActive {
+			s.handlePTYTurnActive(ctx, taskID)
+		}
+	}
+	return nil
 }
 
 // ResizePTY updates the ConPTY / Unix PTY window dimensions to match xterm.js FitAddon dimensions.

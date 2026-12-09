@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var orcaSSOTResumeUUIDRe = regexp.MustCompile(`(?i)(?:--conversation|--resume|\bresume)\s+["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?`)
+var orcaSSOTResumeUUIDRe = regexp.MustCompile(`(?i)(?:--conversation|--resume|-r\b|\bresume)(?:\s+|=)["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?`)
 
 var globalTranscriptMainRev atomic.Uint64
 
@@ -823,10 +823,20 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 			}
 			inStaleQuestion = false
 		}
-		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ")
-		normLn := normalizeTranscriptMatchText(ln)
+		isQueuedPrompt := isOrcaQueuedPromptLine(tr)
+		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") || isQueuedPrompt
+		matchSrc := ln
+		if isQueuedPrompt {
+			stripped := strings.TrimSpace(strings.TrimPrefix(tr, "▸"))
+			if idx := strings.Index(strings.ToLower(stripped), "(alt+m to send immediately)"); idx >= 0 {
+				stripped = strings.TrimSpace(stripped[:idx])
+			}
+			stripped = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(stripped, "..."), "…"))
+			matchSrc = stripped
+		}
+		normLn := normalizeTranscriptMatchText(matchSrc)
 		rLen := len([]rune(normLn))
-		if (!isPrompt && rLen < 10) || (isPrompt && rLen < 3) {
+		if (!isPrompt && rLen < 10) || (isPrompt && rLen < 1) {
 			continue
 		}
 		covered := false
@@ -912,7 +922,7 @@ func composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen
 		return mainStr, "", true, false
 	}
 
-	curLines := strings.Split(liveScreen, "\n")
+	curLines := stripOrcaExitedResumeNoticeLines(strings.Split(liveScreen, "\n"))
 	curMain, curFooter := splitOrcaScreenFooter(curLines)
 
 	// Extract optional single-frame live transient widget from the very tail of curMain:

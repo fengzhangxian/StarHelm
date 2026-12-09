@@ -128,9 +128,10 @@ type Scheduler struct {
 }
 
 type reattachRunMeta struct {
-	fromReview   bool
-	prevSummary  string
-	hadNewOutput bool
+	fromReview    bool
+	prevSummary   string
+	hadNewOutput  bool
+	recentInputAt time.Time
 }
 
 type checkpointNotifyRecord struct {
@@ -3302,9 +3303,24 @@ func (s *Scheduler) syncFocusedTaskSilent(ctx context.Context, taskID string) {
 			return
 		}
 		rCtx, rCancel := context.WithTimeout(ctx, 4*time.Second)
-		scr, sum, _, rErr := agents.ReadOrcaTerminalScreen(rCtx, stationExe, sid)
+		scr, sum, termStatus, exitCmd, rErr := agents.ReadOrcaTerminalScreenWithExit(rCtx, stationExe, sid)
 		rCancel()
-		if rErr == nil && scr != "" {
+		if rErr == nil && (strings.EqualFold(termStatus, "exited") || exitCmd != "") {
+			// CLI exited inside Orca tab (e.g. printed `Resume with -c ... agy --conversation=...`):
+			// NEVER push or persist the exited screen; capture any discovered resume command and fall through to auto-reopen!
+			tmu.Unlock()
+			if exitCmd != "" && strings.TrimSpace(t.OrcaResumeCmd) == "" {
+				pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.UpdateTask(pCtx, taskID, func(cur *domain.Task) (bool, error) {
+					if strings.TrimSpace(cur.OrcaResumeCmd) != "" {
+						return false, nil
+					}
+					cur.OrcaResumeCmd = exitCmd
+					return true, nil
+				})
+				pCancel()
+			}
+		} else if rErr == nil && scr != "" {
 			isPicker := agents.IsOrcaTUIPickerScreen(scr)
 			activeNow := !isPicker && agents.OrcaScreenShowsActiveWork(scr)
 			if isPicker {
@@ -3369,12 +3385,11 @@ func (s *Scheduler) syncFocusedTaskSilent(ctx context.Context, taskID string) {
 	s.lastFocusFullSync[taskID] = time.Now()
 	s.mu.Unlock()
 
-	// Never auto-reopen already-completed StatusReview tabs on focus/background sync:
-	// Stage 0 / Stage 1 still bind silently if the tab is alive, while user-closed review tabs stay quiet
-	// until the user explicitly sends a follow-up or triggers manual sync/rework.
+	// Automatically recover closed or CLI-exited Orca sessions for any active, paused, or currently viewed review task
+	// so users never see stale "Resume with -c ..." prompts and can continue seamlessly.
 	allowReopen := t.StationID == domain.StationOrca &&
 		(t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe ||
-			t.Status == domain.StatusPaused ||
+			t.Status == domain.StatusPaused || t.Status == domain.StatusReview ||
 			(t.Status == domain.StatusFailed && isTransientDesktopErr(t.LastError)))
 	timeout := 15 * time.Second
 	if allowReopen {
@@ -3617,20 +3632,6 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	hasWatcher := s.sessions[taskID] != nil || s.activeRunID[taskID] != ""
 	s.mu.Unlock()
 
-	// Always use a fresh bounded context for persisting recovered handles/state to SQLite so an expiring
-	// outer inspect deadline can NEVER drop a freshly reopened Orca handle (which would trigger a duplicate tab!).
-	persistCtx, persistCancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer persistCancel()
-
-	now := time.Now().UTC()
-	nextOrd := s.nextQueueOrder(persistCtx)
-	var dbChanged bool
-	var replyChanged bool
-	var reattached bool
-	var handleRebound bool
-	var updatedSummary string
-	prevLiveScreen := t.LiveScreen
-
 	var mergedSyncScreen string
 	s.mu.Lock()
 	syncPrevRev := s.liveScreenRev[taskID]
@@ -3645,19 +3646,38 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			sidForSSOT = t.SessionID
 		}
 		if t.StationID == domain.StationOrca {
-			if ssotScr, ok := agents.ResolveOrcaTranscriptScreen(persistCtx, exePath, sidForSSOT, taskID, resumeForSSOT, info.LiveScreen); ok && ssotScr != "" {
+			ssotCtx, ssotCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if ssotScr, ok := agents.ResolveOrcaTranscriptScreen(ssotCtx, exePath, sidForSSOT, taskID, resumeForSSOT, info.LiveScreen); ok && ssotScr != "" {
 				mergedSyncScreen = ssotScr
 			}
+			ssotCancel()
 		}
 		if mergedSyncScreen == "" {
-			prevScr := s.loadLiveScreenBase(persistCtx, taskID)
+			cleanedLive := agents.CleanOrcaStartupPreamble(info.LiveScreen)
+			loadCtx, loadCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			prevScr := s.loadLiveScreenBase(loadCtx, taskID)
+			loadCancel()
 			if prevScr != "" {
-				mergedSyncScreen = agents.MergeOrcaScreenHistory(prevScr, info.LiveScreen)
+				mergedSyncScreen = agents.MergeOrcaScreenHistory(prevScr, cleanedLive)
 			} else {
-				mergedSyncScreen = info.LiveScreen
+				mergedSyncScreen = cleanedLive
 			}
 		}
 	}
+
+	// Always use a fresh bounded context created AFTER SSOT screen resolution for persisting recovered handles/state
+	// to SQLite so a slow transcript scan can NEVER expire persistCtx and drop a freshly reopened Orca handle!
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer persistCancel()
+
+	now := time.Now().UTC()
+	nextOrd := s.nextQueueOrder(persistCtx)
+	var dbChanged bool
+	var replyChanged bool
+	var reattached bool
+	var handleRebound bool
+	var updatedSummary string
+	prevLiveScreen := t.LiveScreen
 
 	// Re-check quit state after bounded CollectGitChanges so PrepareQuit racing with git status never mutates status or activeCount.
 	if s.quitting.Load() {
@@ -4192,6 +4212,7 @@ func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) 
 			allowReopen := isInterrupted || (t.StationID == domain.StationOrca &&
 				(t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe ||
 					t.Status == domain.StatusPaused ||
+					(t.Status == domain.StatusReview && t.ID == focusedID) ||
 					(t.Status == domain.StatusFailed && isTransientDesktopErr(t.LastError))))
 			timeout := 20 * time.Second
 			if allowReopen {
@@ -4260,6 +4281,22 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 	if ih, ok := h.(agents.TerminalInteractiveHandle); ok {
 		err := ih.SendTerminalInput(ctx, text, enter, interrupt, raw)
 		if err == nil {
+			// If a parked live PTY just received a follow-up prompt, synchronously promote StatusReview/Paused -> StatusRunning
+			// BEFORE returning RPC so the UI task list transitions immediately on the same frame!
+			if activeRunID == "" {
+				shouldPromote := enter && !raw && !interrupt && trimText != "" && !isSlashCmd
+				if !shouldPromote {
+					if tc, ok := ih.(agents.TurnActiveChecker); ok && tc.IsTurnActive() {
+						shouldPromote = true
+					}
+				}
+				if shouldPromote {
+					s.handlePTYTurnActive(ctx, taskID)
+					s.mu.Lock()
+					activeRunID = s.activeRunID[taskID]
+					s.mu.Unlock()
+				}
+			}
 			// Keep CLI slash control commands (/model, /help, /skills...) in the terminal only; never pollute business chat bubbles!
 			if enter && !raw && !interrupt && trimText != "" && !isSlashCmd {
 				emitUserStep(activeRunID)
@@ -4329,6 +4366,7 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 		return "", errors.New("Orca 工位未就绪")
 	}
 	// Speculatively start the burst reader 150ms into send so `orca.exe terminal read` boots in parallel with send teardown!
+	sendStartedAt := time.Now()
 	var specGen atomic.Uint64
 	var specCancelled atomic.Bool
 	specTimer := time.AfterFunc(150*time.Millisecond, func() {
@@ -4366,21 +4404,64 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 		}
 		sid = strings.TrimSpace(upd.SessionID)
 		t = upd
+		sendStartedAt = time.Now()
 		if retryErr := agents.SendOrcaTerminalInput(ctx, station.EffectivePath, sid, text, enter, interrupt, raw); retryErr != nil {
 			return "", retryErr
 		}
 	}
 	specTimer.Stop()
-	if enter && !raw && !interrupt && trimText != "" && !isSlashCmd {
+	isFollowUpSubmit := enter && !raw && !interrupt && trimText != "" && !isSlashCmd
+	if isFollowUpSubmit {
 		emitUserStep("term_input")
 	}
 	// Immediately extend & wake the hot burst loop so every repaint frame streams back-to-back with zero idle sleep!
 	s.startIdleTermBurst(taskID, station.EffectivePath, sid)
 
-	// Only reattach full SyncDesktopSession for genuine follow-up prompts.
-	// If a 2nd prompt arrives while a previous sync goroutine is still sleeping/running, mark termSyncDirty so
-	// the worker always runs a fresh post-Send-#2 sync check before exiting!
-	if enter && !raw && !interrupt && trimText != "" && !isSlashCmd &&
+	// Fast-path immediate state transition for Orca review/paused/failed terminals:
+	// the follow-up prompt was ALREADY delivered into Orca, so transition to active queue/running + mount live watcher
+	// immediately (with RecentInputAt grace protection) instead of waiting 1.2s–8s for SyncDesktopSession!
+	promotedImmediately := false
+	if isFollowUpSubmit && (t.Status == domain.StatusReview || t.Status == domain.StatusPaused || t.Status == domain.StatusFailed) {
+		nextOrd := s.nextQueueOrder(ctx)
+		var prevWasReview bool
+		var prevSummary string
+		var queuedOK bool
+		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			if cur.Status != domain.StatusReview && cur.Status != domain.StatusPaused && cur.Status != domain.StatusFailed {
+				return false, nil
+			}
+			prevWasReview = cur.Status == domain.StatusReview
+			prevSummary = cur.Summary
+			cur.Status = domain.StatusQueued
+			cur.ActiveRunID = ""
+			cur.Phase = "终端交互执行中"
+			cur.LastError = ""
+			cur.NeedsMeSince = nil
+			cur.Stalled = false
+			cur.QueueOrder = nextOrd
+			queuedOK = true
+			return true, nil
+		})
+		if queuedOK {
+			promotedImmediately = true
+			s.mu.Lock()
+			delete(s.lastCheckpointNotify, taskID)
+			delete(s.pendingResumePrompt, taskID)
+			s.pendingReattachMeta[taskID] = reattachRunMeta{
+				fromReview:    prevWasReview,
+				prevSummary:   prevSummary,
+				recentInputAt: sendStartedAt,
+			}
+			s.mu.Unlock()
+			_ = s.store.ResolveAllCheckpoints(ctx, taskID, "终端已发送新指令，继续执行")
+			s.PromoteQueue(ctx)
+			s.refreshTrayBadge(ctx)
+			s.emit("state:changed", nil)
+		}
+	}
+
+	// Fallback SyncDesktopSession reattach when task was already running/needs_me without a watcher (or watcherGone).
+	if !promotedImmediately && isFollowUpSubmit &&
 		(watcherGone || t.Status == domain.StatusReview || t.Status == domain.StatusPaused || t.Status == domain.StatusFailed || t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe) {
 		s.mu.Lock()
 		alreadySyncing := s.termSyncPending[taskID]
@@ -4400,7 +4481,7 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 					s.mu.Unlock()
 				}()
 				for round := 0; round < 4; round++ {
-					time.Sleep(1200 * time.Millisecond)
+					time.Sleep(450 * time.Millisecond)
 					if s.quitting.Load() {
 						return
 					}
@@ -4410,14 +4491,13 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 					sCtx, sCancel := context.WithTimeout(context.Background(), 15*time.Second)
 					upd, _, _ := s.SyncDesktopSession(sCtx, taskID)
 					sCancel()
-					// If Orca took >1.2s to mark the agent working, do one follow-up check at ~3.5s so live watcher reattaches cleanly!
 					if !s.quitting.Load() && (upd == nil || upd.Status == domain.StatusReview || upd.Status == domain.StatusPaused || upd.Status == domain.StatusFailed) {
 						s.mu.Lock()
 						_, hasW := s.sessions[taskID]
 						dirtyNow := s.termSyncDirty[taskID]
 						s.mu.Unlock()
 						if !hasW && !dirtyNow {
-							time.Sleep(2300 * time.Millisecond)
+							time.Sleep(1500 * time.Millisecond)
 							if !s.quitting.Load() {
 								sCtx2, sCancel2 := context.WithTimeout(context.Background(), 15*time.Second)
 								_, _, _ = s.SyncDesktopSession(sCtx2, taskID)
@@ -4555,8 +4635,31 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 			}
 			lastReadStart = time.Now()
 			rCtx, rCancel := context.WithTimeout(context.Background(), 6*time.Second)
-			screen, summary, _, rErr := agents.ReadOrcaTerminalScreen(rCtx, exePath, curSID)
+			screen, summary, termStatus, exitCmd, rErr := agents.ReadOrcaTerminalScreenWithExit(rCtx, exePath, curSID)
 			rCancel()
+			if rErr == nil && (strings.EqualFold(termStatus, "exited") || exitCmd != "") {
+				if exitCmd != "" && burstResumeCmd == "" {
+					burstResumeCmd = exitCmd
+					pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_, _ = s.store.UpdateTask(pCtx, taskID, func(cur *domain.Task) (bool, error) {
+						if strings.TrimSpace(cur.OrcaResumeCmd) != "" {
+							return false, nil
+						}
+						cur.OrcaResumeCmd = exitCmd
+						return true, nil
+					})
+					pCancel()
+				}
+				if !triggeredActiveSync {
+					triggeredActiveSync = true
+					go func(tid string) {
+						sCtx, sCancel := context.WithTimeout(context.Background(), 30*time.Second)
+						defer sCancel()
+						_, _, _ = s.syncDesktopSessionWithOpts(sCtx, tid, true, true)
+					}(taskID)
+				}
+				continue
+			}
 			if rErr == nil && screen != "" {
 				if agents.IsOrcaTUIPickerScreen(screen) {
 					if screen == lastRawScreen {
@@ -6268,6 +6371,8 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 					TaskID: full.ID, RunID: full.ActiveRunID, Kind: "SYSTEM", Title: errTitle,
 				})
 			}
+			s.refreshTrayBadge(ctx)
+			s.emit("state:changed", nil)
 			continue
 		}
 		if started {
@@ -6359,8 +6464,14 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		t.LiveScreen = ""
 	}
 
+	// Immediately notify UI & tray once StatusQueued -> StatusRunning is committed so slow media/worktree/runner
+	// startup or coalesced PromoteQueue passes never leave the task visually stuck in StatusQueued!
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+
 	// Register activeRunID BEFORE runner.Start so AbortTask/ResetTaskToInbox/CloseTask/PrepareQuit racing with startup
 	// is detected immediately — never delete(s.abortedRuns, runID) because runID is a fresh UUID!
+	var recentInputAt time.Time
 	s.mu.Lock()
 	if _, alreadyAborted := s.abortedRuns[runID]; alreadyAborted || s.quitting.Load() {
 		s.mu.Unlock()
@@ -6369,6 +6480,7 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 	s.activeRunID[t.ID] = runID
 	if rm, ok := s.pendingReattachMeta[t.ID]; ok {
 		s.reattachRuns[runID] = rm
+		recentInputAt = rm.recentInputAt
 		delete(s.pendingReattachMeta, t.ID)
 	}
 	delete(s.lastStepTouch, t.ID)
@@ -6560,6 +6672,7 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			}
 			return false
 		},
+		RecentInputAt: recentInputAt,
 	}
 
 	// Warm PTY reuse: only reuse if alive, same station, EXACT same launch/permission/workdir fingerprint, AND a non-empty prompt to send!
@@ -6637,6 +6750,8 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			cur.Phase = "启动失败"
 			return true, nil
 		})
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
 		return false, err
 	}
 
@@ -7648,6 +7763,8 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 		cur.LastOutputAt = &now
 		return true, nil
 	})
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
 
 	var sendErr error
 	if sh, ok := h.(agents.StructuredCheckpointHandle); ok {
@@ -7775,6 +7892,8 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 					cur.LastOutputAt = &now
 					return true, nil
 				})
+				s.refreshTrayBadge(ctx)
+				s.emit("state:changed", nil)
 			}
 			if sendErr := h.SendInput(ctx, text); sendErr != nil {
 				if t.Detachable && sid != "" {
