@@ -840,11 +840,15 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		metaChanged := metaDiffMsg != ""
 		changed := metaChanged || progressChanged
 
-		// Guard against an in-flight sync race immediately after a task was closed/synced remotely:
-		// never let a stale pre-close snapshot within 30s overwrite the freshly closed SourceStatus or bounce the task back!
+		// Guard against an in-flight sync race immediately after a task was closed/synced remotely
+		// OR immediately after handing a task off to a colleague (async UpdateRemoteTask + search index lag):
+		// never let a stale pre-mutation snapshot within the grace window overwrite SourceStatus/SourceAssignee or bounce the task back!
 		justClosedGrace := (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) &&
 			cur.CompletedAt != nil && now.Sub(*cur.CompletedAt) >= 0 && now.Sub(*cur.CompletedAt) < 30*time.Second &&
 			!isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID)
+		justHandedOffGrace := cur.Status == domain.StatusArchived &&
+			strings.TrimSpace(cur.HandedOffTo) != "" &&
+			cur.HandedOffAt != nil && now.Sub(*cur.HandedOffAt) >= 0 && now.Sub(*cur.HandedOffAt) < 45*time.Second
 		cur.Source = inc.Source
 		cur.SourceLabel = inc.SourceLabel
 		cur.SourceProject = inc.SourceProject
@@ -866,11 +870,13 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		if inc.SourceChannel != "" {
 			cur.SourceChannel = inc.SourceChannel
 		}
-		if inc.SourceAssignee != "" {
-			cur.SourceAssignee = inc.SourceAssignee
-		}
-		if inc.SourceAssigneeID != "" {
-			cur.SourceAssigneeID = inc.SourceAssigneeID
+		if !justHandedOffGrace {
+			if inc.SourceAssignee != "" {
+				cur.SourceAssignee = inc.SourceAssignee
+			}
+			if inc.SourceAssigneeID != "" {
+				cur.SourceAssigneeID = inc.SourceAssigneeID
+			}
 		}
 		if inc.SourceCreatedAt != "" {
 			cur.SourceCreatedAt = inc.SourceCreatedAt
@@ -937,7 +943,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 			lastEvtWasReassigned ||
 			(cur.Status == domain.StatusArchived && assigneeSwitchedBack)
 
-		if cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && (!cur.ManuallyArchived || wasHandedOff) && incStatus == domain.StatusInbox {
+		if !justHandedOffGrace && cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && (!cur.ManuallyArchived || wasHandedOff) && incStatus == domain.StatusInbox {
 			fromColleague := fallbackStr(strings.TrimSpace(cur.HandedOffTo), ExtractHandedOffName(cur.SourceUpdateMsg))
 			if fromColleague == "" && prevAssignee != "" && !strings.EqualFold(prevAssignee, incAssignee) {
 				fromColleague = prevAssignee

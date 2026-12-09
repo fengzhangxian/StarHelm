@@ -516,3 +516,89 @@ func TestDeleteTaskGuardsTombstonesAndCleanup(t *testing.T) {
 		t.Fatalf("expected pure-local split child record removed from parent, got %+v", spAfter2)
 	}
 }
+
+func TestReopenSingleChildFromCompletedBatchDetachesCleanly(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "reopen_batch_child.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+	now := time.Now().UTC()
+
+	doneBatch := domain.Task{
+		ID:          "batch_done_1",
+		ExternalID:  "batch_done_1",
+		Source:      domain.SourceLocal,
+		Title:       "已完成批处理",
+		Status:      domain.StatusDone,
+		CompletedAt: &now,
+		Subtasks: []domain.BatchSubtask{
+			{TaskID: "sub_wtfp_1511", Title: "WTFP-1511", Done: true},
+			{TaskID: "sub_wtfp_1512", Title: "WTFP-1512", Done: true},
+		},
+	}
+	child1 := domain.Task{
+		ID:              "sub_wtfp_1511",
+		ExternalID:      "ext_1511",
+		Source:          domain.SourceYunxiao,
+		Title:           "正式环境活动链接及按钮跳转响应过慢",
+		Status:          domain.StatusDone,
+		ParentBatchID:   doneBatch.ID,
+		Phase:           "已随批处理流转：处理中",
+		SourceStatus:    "处理中",
+		WritebackStatus: domain.WritebackSucceeded,
+		WritebackKey:    "yunxiao:ext_1511:sub_wtfp_1511",
+		CompletedAt:     &now,
+	}
+	child2 := domain.Task{
+		ID:            "sub_wtfp_1512",
+		ExternalID:    "ext_1512",
+		Source:        domain.SourceYunxiao,
+		Title:         "已修复的同批次其他缺陷",
+		Status:        domain.StatusDone,
+		ParentBatchID: doneBatch.ID,
+		CompletedAt:   &now,
+	}
+	activeBatch := domain.Task{
+		ID:         "batch_active_1",
+		ExternalID: "batch_active_1",
+		Source:     domain.SourceLocal,
+		Title:      "进行中批处理",
+		Status:     domain.StatusReview,
+		Subtasks:   []domain.BatchSubtask{{TaskID: "sub_active_1", Title: "活跃子任务"}},
+	}
+	activeChild := domain.Task{
+		ID:            "sub_active_1",
+		ExternalID:    "ext_active_1",
+		Source:        domain.SourceYunxiao,
+		Title:         "活跃子任务",
+		Status:        domain.StatusDone,
+		ParentBatchID: activeBatch.ID,
+	}
+	for _, tk := range []domain.Task{doneBatch, child1, child2, activeBatch, activeChild} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("save %s: %v", tk.ID, err)
+		}
+	}
+
+	// 1. Reopening a single child from an already-completed batch succeeds, detaches ParentBatchID, and leaves siblings untouched.
+	reopened, err := sched.ReopenTask(ctx, child1.ID, "")
+	if err != nil {
+		t.Fatalf("ReopenTask(child1) failed: %v", err)
+	}
+	if reopened.Status != domain.StatusInbox || reopened.ParentBatchID != "" || reopened.WritebackKey != "" || reopened.CompletedAt != nil {
+		t.Fatalf("expected detached inbox task with cleared writeback, got st=%s parent=%q wbKey=%q compAt=%v",
+			reopened.Status, reopened.ParentBatchID, reopened.WritebackKey, reopened.CompletedAt)
+	}
+	sib, _ := st.GetTask(ctx, child2.ID)
+	if sib == nil || sib.Status != domain.StatusDone || sib.ParentBatchID != doneBatch.ID {
+		t.Fatalf("expected sibling child2 untouched in doneBatch, got %+v", sib)
+	}
+
+	// 2. Reopening a child belonging to an ACTIVE batch must still be rejected.
+	if _, err := sched.ReopenTask(ctx, activeChild.ID, "inbox"); err == nil {
+		t.Fatal("expected ReopenTask on active batch child to return error")
+	}
+}

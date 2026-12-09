@@ -327,8 +327,14 @@
       for (const [id, g] of Object.entries(parsed)) {
         if (!id || !g || typeof g !== 'object') continue;
         const left = Number(g.left), top = Number(g.top), width = Number(g.width), height = Number(g.height);
+        const vw = Number(g.vw), vh = Number(g.vh);
         if (Number.isFinite(left) && Number.isFinite(top) && Number.isFinite(width) && Number.isFinite(height) && width >= 200 && height >= 140) {
-          modalGeomCache.set(id, { left: Math.round(left), top: Math.round(top), width: Math.round(width), height: Math.round(height) });
+          const entry = { left: Math.round(left), top: Math.round(top), width: Math.round(width), height: Math.round(height) };
+          if (Number.isFinite(vw) && vw >= 320 && Number.isFinite(vh) && vh >= 240) {
+            entry.vw = Math.round(vw);
+            entry.vh = Math.round(vh);
+          }
+          modalGeomCache.set(id, entry);
         }
       }
     } catch (_) {}
@@ -337,14 +343,31 @@
     try {
       const obj = Object.create(null);
       for (const [id, g] of modalGeomCache.entries()) {
-        if (id && g) obj[id] = { left: g.left, top: g.top, width: g.width, height: g.height };
+        if (!id || !g) continue;
+        const item = { left: g.left, top: g.top, width: g.width, height: g.height };
+        if (g.vw >= 320 && g.vh >= 240) {
+          item.vw = g.vw;
+          item.vh = g.vh;
+        }
+        obj[id] = item;
       }
       localStorage.setItem(MODAL_GEOM_STORAGE_KEY, JSON.stringify(obj));
     } catch (_) {}
   }
   function saveModalGeom(id, geom) {
     if (!id || !geom) return;
-    modalGeomCache.set(id, { left: geom.left, top: geom.top, width: geom.width, height: geom.height });
+    const vw = Math.round(window.innerWidth || 0);
+    const vh = Math.round(window.innerHeight || 0);
+    // Never persist geometry captured during a minimized / RDP-disconnect zero-size viewport transition
+    if (vw < 320 || vh < 240) return;
+    modalGeomCache.set(id, {
+      left: Math.round(geom.left),
+      top: Math.round(geom.top),
+      width: Math.round(geom.width),
+      height: Math.round(geom.height),
+      vw,
+      vh,
+    });
     persistModalGeomCache();
   }
   function removeModalGeom(id) {
@@ -372,34 +395,90 @@
   function modalMinSize() {
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
+    const minTop = getHostOS() === 'darwin'
+      ? Math.max(40, parseInt(getComputedStyle(document.documentElement).getPropertyValue('--mygo-titlebar-controls-bottom'), 10) || 40)
+      : 12;
+    const padX = 12;
+    const padB = 12;
     return {
-      minW: Math.min(340, Math.max(240, vw - 24)),
-      minH: Math.min(220, Math.max(160, vh - 24)),
-      maxW: Math.max(240, vw - 16),
-      maxH: Math.max(160, vh - 16),
+      minW: Math.min(340, Math.max(240, vw - padX * 2)),
+      minH: Math.min(220, Math.max(160, vh - minTop - padB)),
+      maxW: Math.max(240, vw - padX * 2),
+      maxH: Math.max(160, vh - minTop - padB),
+      minTop,
+      padX,
+      padB,
       vw,
       vh,
     };
   }
-  function clampModalGeom(g) {
-    const { minW, minH, maxW, maxH, vw, vh } = modalMinSize();
+  function clampModalGeom(g, opts) {
+    const strict = !opts || opts.strict !== false;
+    const { minW, minH, maxW, maxH, minTop, padX, padB, vw, vh } = modalMinSize();
     const rawW = Number(g.width);
     const rawH = Number(g.height);
     const rawL = Number(g.left);
     const rawT = Number(g.top);
     const width = Math.round(Math.min(maxW, Math.max(minW, Number.isFinite(rawW) ? rawW : minW)));
     const height = Math.round(Math.min(maxH, Math.max(minH, Number.isFinite(rawH) ? rawH : minH)));
-    const minVisibleX = Math.min(120, Math.floor(width / 2));
-    const left = Math.round(Math.min(vw - minVisibleX, Math.max(-(width - minVisibleX), Number.isFinite(rawL) ? rawL : 8)));
-    const minTop = getHostOS() === 'darwin'
-      ? Math.max(40, parseInt(getComputedStyle(document.documentElement).getPropertyValue('--mygo-titlebar-controls-bottom'), 10) || 40)
-      : 8;
-    const top = Math.round(Math.min(Math.max(minTop, vh - 48), Math.max(minTop, Number.isFinite(rawT) ? rawT : minTop)));
+    let left;
+    let top;
+    if (strict) {
+      // Strictly keep the entire modal (header, close button, resize handle, footer) inside the visible viewport
+      const maxLeft = Math.max(padX, vw - width - padX);
+      const maxTop = Math.max(minTop, vh - height - padB);
+      left = Math.round(Math.min(maxLeft, Math.max(padX, Number.isFinite(rawL) ? rawL : Math.round((vw - width) / 2))));
+      top = Math.round(Math.min(maxTop, Math.max(minTop, Number.isFinite(rawT) ? rawT : Math.round((vh - height) / 2))));
+    } else {
+      const minVisibleX = Math.min(220, Math.max(140, Math.floor(width * 0.55)));
+      left = Math.round(Math.min(vw - minVisibleX, Math.max(-(width - minVisibleX), Number.isFinite(rawL) ? rawL : padX)));
+      const maxDragTop = Math.max(minTop, vh - Math.min(height, 120));
+      top = Math.round(Math.min(maxDragTop, Math.max(minTop, Number.isFinite(rawT) ? rawT : minTop)));
+    }
     return { left, top, width, height };
   }
-  function applyModalGeom(box, geom) {
+  // Adapt persisted modal geometry across high-DPI / 4K / RDP resolution switches so modals never explode
+  // to fill the screen or escape outside the viewport. Returns null when stale legacy bounds should reset.
+  function resolveModalGeomForViewport(saved) {
+    if (!saved) return null;
+    const { maxW, maxH, minTop, padX, padB, vw, vh } = modalMinSize();
+    if (vw < 320 || vh < 240) return null;
+    // Legacy entries (saved before vw/vh tracking) that exceed current viewport or sit out-of-bounds:
+    // reset cleanly to responsive centered CSS defaults instead of inflating to 99% full-screen!
+    if (!(saved.vw >= 320 && saved.vh >= 240)) {
+      const tooWide = saved.width > Math.min(maxW, Math.round(vw * 0.94));
+      const tooTall = saved.height > Math.min(maxH, Math.round(vh * 0.92));
+      const outOfBounds = saved.left < 0 || saved.top < 0 || (saved.left + saved.width) > vw + 16 || (saved.top + saved.height) > vh + 16;
+      if (tooWide || tooTall || outOfBounds) return null;
+      return clampModalGeom(saved, { strict: true });
+    }
+    let nextW = saved.width;
+    let nextH = saved.height;
+    let nextL = saved.left;
+    let nextT = saved.top;
+    // Viewport shrank (e.g. disconnected from 4K / high-res RDP back to laptop / 1080p):
+    // preserve the proportional ratio to the screen rather than clamping a 4K pixel size to 99% of 1080p!
+    const shrunkX = vw < saved.vw * 0.92;
+    const shrunkY = vh < saved.vh * 0.92;
+    if (shrunkX || shrunkY) {
+      const sx = shrunkX ? (vw / saved.vw) : 1;
+      const sy = shrunkY ? (vh / saved.vh) : 1;
+      nextW = Math.round(saved.width * sx);
+      nextH = Math.round(saved.height * sy);
+      nextL = Math.round(saved.left * sx);
+      nextT = Math.round(saved.top * sy);
+    } else if (vw > saved.vw * 1.15 || vh > saved.vh * 1.15) {
+      // Viewport grew: keep comfortable modal size, preserve relative position cleanly inside new viewport
+      const relX = saved.vw > saved.width ? Math.max(0, Math.min(1, saved.left / (saved.vw - saved.width))) : 0.5;
+      const relY = saved.vh > saved.height ? Math.max(0, Math.min(1, saved.top / (saved.vh - saved.height))) : 0.5;
+      nextL = Math.round(padX + relX * Math.max(0, vw - nextW - padX * 2));
+      nextT = Math.round(minTop + relY * Math.max(0, vh - nextH - minTop - padB));
+    }
+    return clampModalGeom({ left: nextL, top: nextT, width: nextW, height: nextH }, { strict: true });
+  }
+  function applyModalGeom(box, geom, opts) {
     if (!box || !geom) return null;
-    const g = clampModalGeom(geom);
+    const g = clampModalGeom(geom, opts);
     box.classList.add('is-modal-positioned');
     box.style.left = `${g.left}px`;
     box.style.top = `${g.top}px`;
@@ -412,7 +491,12 @@
     if (activeModalOp && activeModalOp.layer === layer) return;
     const box = layer.querySelector(':scope > .modal-box');
     if (!box) return;
-    applyModalGeom(box, modalGeomCache.get(layer.id));
+    const adapted = resolveModalGeomForViewport(modalGeomCache.get(layer.id));
+    if (!adapted) {
+      resetModalGeometry(layer);
+      return;
+    }
+    applyModalGeom(box, adapted, { strict: true });
   }
   function resetModalGeometry(layer) {
     if (!layer) return;
@@ -668,7 +752,7 @@
             top: baseGeom.top + (pe.clientY - startY),
             width: baseGeom.width,
             height: baseGeom.height,
-          });
+          }, { strict: false });
           op.lastGeom = next;
           // GPU-composited drag: zero main-thread layout/paint thrash on every frame
           box.style.transform = `translate3d(${next.left - baseGeom.left}px, ${next.top - baseGeom.top}px, 0)`;
@@ -700,15 +784,28 @@
     if (!layer || layer !== getTopOpenModal()) return;
     resetModalGeometry(layer);
   });
-  window.addEventListener('resize', () => {
-    if ((window.innerWidth || 0) < 200 || (window.innerHeight || 0) < 200) return;
+  function syncAllOpenModalsToViewport() {
+    if ((window.innerWidth || 0) < 320 || (window.innerHeight || 0) < 240) return;
     document.querySelectorAll('.modal-layer.open > .modal-box.is-modal-positioned').forEach(box => {
       if (activeModalOp && activeModalOp.box === box) return;
       const layer = box.closest('.modal-layer');
-      const base = (layer?.id && modalGeomCache.get(layer.id)) || box.getBoundingClientRect();
-      applyModalGeom(box, { left: base.left, top: base.top, width: base.width, height: base.height });
+      if (layer?.id && modalGeomCache.has(layer.id)) {
+        const adapted = resolveModalGeomForViewport(modalGeomCache.get(layer.id));
+        if (!adapted) {
+          resetModalGeometry(layer);
+        } else {
+          applyModalGeom(box, adapted, { strict: true });
+        }
+        return;
+      }
+      const r = box.getBoundingClientRect();
+      applyModalGeom(box, { left: r.left, top: r.top, width: r.width, height: r.height }, { strict: true });
     });
-  }, { passive: true });
+  }
+  window.addEventListener('resize', syncAllOpenModalsToViewport, { passive: true });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) requestAnimationFrame(syncAllOpenModalsToViewport);
+  });
   document.addEventListener('compositionstart', () => { ui.imeComposing = true; }, true);
   const flushDeferredRenderIfIdle = () => {
     if (!ui.deferredRenderAll || !ui.snap || ui.imeComposing || isInlineTextEditing()) return;
@@ -26998,7 +27095,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const effectiveVisible = visible || Boolean(document.hasFocus?.()) || (!document.hidden && recentlyActive);
       document.documentElement.dataset.winHidden = String(!effectiveVisible);
       if (!effectiveVisible) clearMatrixConnectors();
-      else { triggerVisibilityCatchUp(); if (ui.canvasMode === 'matrix') scheduleMatrixLinks(); }
+      else { triggerVisibilityCatchUp(); requestAnimationFrame(syncAllOpenModalsToViewport); if (ui.canvasMode === 'matrix') scheduleMatrixLinks(); }
       return;
     }
     if (event === 'window:filedrop' && payload?.paths?.length) {

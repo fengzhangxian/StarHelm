@@ -2535,3 +2535,78 @@ func TestLocalOnlyDoneAndPostCloseGraceNeverBounceToIncoming(t *testing.T) {
 		}
 	}
 }
+
+func TestJustHandedOffTaskNeverBouncesBackOnInFlightSync(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	oldHandoff := now.Add(-2 * time.Minute)
+
+	// 1. Task handed off 2 seconds ago -> stale in-flight sync still reporting self must NOT bounce it back!
+	recentHandoff := domain.Task{
+		ID:               "tsk_ho_recent",
+		Source:           domain.SourceYunxiao,
+		ExternalID:       "ext_1694_recent",
+		Title:            "刚转派给曹胜东的缺陷",
+		Status:           domain.StatusArchived,
+		Phase:            "已转交给 曹胜东",
+		SourceStatus:     "待确认",
+		SourceAssignee:   "曹胜东",
+		SourceAssigneeID: "u_csd",
+		HandedOffTo:      "曹胜东",
+		HandedOffToID:    "u_csd",
+		HandedOffAt:      &now,
+		LastSyncedAt:     &now,
+		CreatedAt:        now.Add(-time.Hour),
+		UpdatedAt:        now,
+	}
+	// 2. Task handed off 2 minutes ago -> colleague really transferred it back -> MUST auto-restore to inbox!
+	realReturn := domain.Task{
+		ID:               "tsk_ho_return",
+		Source:           domain.SourceYunxiao,
+		ExternalID:       "ext_1694_return",
+		Title:            "同事两分钟后真转回的缺陷",
+		Status:           domain.StatusArchived,
+		Phase:            "已转交给 曹胜东",
+		SourceStatus:     "待确认",
+		SourceAssignee:   "曹胜东",
+		SourceAssigneeID: "u_csd",
+		HandedOffTo:      "曹胜东",
+		HandedOffToID:    "u_csd",
+		HandedOffAt:      &oldHandoff,
+		LastSyncedAt:     &oldHandoff,
+		CreatedAt:        now.Add(-time.Hour),
+		UpdatedAt:        oldHandoff,
+	}
+	for _, tk := range []domain.Task{recentHandoff, realReturn} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	ad := &fakeAdapter{
+		id:   "yunxiao",
+		name: "云效工作项",
+		items: []domain.Task{
+			{Source: domain.SourceYunxiao, ExternalID: "ext_1694_recent", Title: recentHandoff.Title, Status: domain.StatusInbox, SourceStatus: "待确认", SourceAssignee: "冯彰显", SourceAssigneeID: "u_me"},
+			{Source: domain.SourceYunxiao, ExternalID: "ext_1694_return", Title: realReturn.Title, Status: domain.StatusInbox, SourceStatus: "待确认", SourceAssignee: "冯彰显", SourceAssigneeID: "u_me"},
+		},
+	}
+	syncer := NewSyncer(st, ad)
+	syncer.SyncAll(ctx, domain.DefaultSettings())
+
+	gotRecent, _ := st.GetTask(ctx, recentHandoff.ID)
+	if gotRecent == nil || gotRecent.Status != domain.StatusArchived || gotRecent.HandedOffTo != "曹胜东" || gotRecent.SourceAssignee != "曹胜东" {
+		t.Fatalf("expected recently handed-off task to stay in 已转交 without bouncing back, got st=%s handoff=%q asg=%q msg=%q",
+			gotRecent.Status, gotRecent.HandedOffTo, gotRecent.SourceAssignee, gotRecent.SourceUpdateMsg)
+	}
+	gotReturn, _ := st.GetTask(ctx, realReturn.ID)
+	if gotReturn == nil || gotReturn.Status != domain.StatusInbox || gotReturn.HandedOffTo != "" || !strings.Contains(gotReturn.SourceUpdateMsg, "已由「曹胜东」重新转派给你") {
+		t.Fatalf("expected genuinely returned task after grace window to restore to inbox, got st=%s handoff=%q msg=%q",
+			gotReturn.Status, gotReturn.HandedOffTo, gotReturn.SourceUpdateMsg)
+	}
+}

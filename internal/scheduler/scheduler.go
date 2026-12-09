@@ -9212,8 +9212,11 @@ func (s *Scheduler) ResetTaskToInbox(ctx context.Context, taskID string) error {
 	if t.Status == domain.StatusArchived {
 		return errors.New("已归档任务请通过「恢复到待派发」取消归档")
 	}
-	if strings.TrimSpace(t.ParentBatchID) != "" {
-		return errors.New("该子任务当前归属于批处理任务，请操作对应的批处理主卡片")
+	detachedParentBatchID := strings.TrimSpace(t.ParentBatchID)
+	if detachedParentBatchID != "" {
+		if par, _ := s.store.GetTask(ctx, detachedParentBatchID); par != nil && isActiveBatchStatus(par.Status) {
+			return errors.New("该子任务当前归属于进行中的批处理任务，请操作对应的批处理主卡片")
+		}
 	}
 	taskSnap := *t
 
@@ -9302,6 +9305,7 @@ func (s *Scheduler) ResetTaskToInbox(ctx context.Context, taskID string) error {
 		cur.Caveats = ""
 		cur.ArtifactRef = ""
 		cur.LastError = ""
+		cur.ParentBatchID = ""
 		cur.WritebackStatus = domain.WritebackNone
 		cur.WritebackError = ""
 		cur.WritebackKey = ""
@@ -9778,6 +9782,15 @@ func resolveReopenTarget(cur *domain.Task, targetStatus string) (domain.TaskStat
 	}
 }
 
+func isActiveBatchStatus(st domain.TaskStatus) bool {
+	switch st {
+	case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
+		return true
+	default:
+		return false
+	}
+}
+
 // ReopenTask restores a done, failed, or cancelled task back to its previous actionable status
 // (defaulting to StatusReview when prior work/session exists, or StatusInbox otherwise) while preserving
 // session metadata, diffs, terminal history, and summary so the user can continue reviewing or reworking it.
@@ -9787,8 +9800,11 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 	if err != nil || pre == nil {
 		return nil, errors.New("任务不存在")
 	}
-	if strings.TrimSpace(pre.ParentBatchID) != "" {
-		return nil, errors.New("该子任务当前归属于批处理任务，请操作对应的批处理主卡片")
+	detachedParentBatchID := strings.TrimSpace(pre.ParentBatchID)
+	if detachedParentBatchID != "" {
+		if par, _ := s.store.GetTask(ctx, detachedParentBatchID); par != nil && isActiveBatchStatus(par.Status) {
+			return nil, errors.New("该子任务当前归属于进行中的批处理任务，请操作对应的批处理主卡片")
+		}
 	}
 	var (
 		prevStatus   domain.TaskStatus
@@ -9803,7 +9819,12 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 			return false, errors.New("该批处理已拆解并恢复子任务，不支持恢复旧批次卡片（请直接派发原待办）")
 		}
 		prevStatus = cur.Status
-		nextStatus, nextPhase := resolveReopenTarget(cur, targetStatus)
+		effTarget := targetStatus
+		if detachedParentBatchID != "" && strings.TrimSpace(effTarget) == "" {
+			// Single child detached from an already-finished batch lands cleanly in inbox so the user can re-dispatch it independently.
+			effTarget = string(domain.StatusInbox)
+		}
+		nextStatus, nextPhase := resolveReopenTarget(cur, effTarget)
 		if isSplitReviewBack {
 			nextStatus = domain.StatusInbox
 			nextPhase = "拆分追踪中"
@@ -9812,6 +9833,9 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 		chosenStatus = nextStatus
 		cur.Status = nextStatus
 		cur.Phase = nextPhase
+		if detachedParentBatchID != "" {
+			cur.ParentBatchID = ""
+		}
 		cur.CompletedAt = nil
 		cur.EndedAt = nil
 		cur.EndedFrom = ""
@@ -9820,6 +9844,7 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 		cur.NeedsMeSince = nil
 		cur.WritebackStatus = domain.WritebackNone
 		cur.WritebackError = ""
+		cur.WritebackKey = ""
 		cur.ManuallyReopened = true
 		if nextStatus == domain.StatusShelved {
 			nowS := time.Now().UTC()
@@ -9851,6 +9876,25 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 	}
 	if updated == nil {
 		return nil, errors.New("任务不存在")
+	}
+	if detachedParentBatchID != "" {
+		// Clear stale writeback ledger so completing this independently reopened task again writes back cleanly.
+		_ = s.store.DeleteWritebackKeysForTask(ctx, updated.ID)
+		// If the old completed batch is still staged in pending_prod, flag it blocked so release stays honest.
+		_, _ = s.store.UpdateTask(ctx, detachedParentBatchID, func(par *domain.Task) (bool, error) {
+			changed := false
+			for i := range par.Subtasks {
+				if strings.TrimSpace(par.Subtasks[i].TaskID) == updated.ID && par.Subtasks[i].Done {
+					par.Subtasks[i].Done = false
+					changed = true
+				}
+			}
+			if par.Release != nil && par.Release.Stage == domain.ReleaseStagePendingProd && !par.Release.Blocked {
+				markReleaseBlockedLocked(par, fmt.Sprintf("子任务「%s」已单独恢复重做", updated.Title))
+				changed = true
+			}
+			return changed, nil
+		})
 	}
 	// Revert bound batch child subtasks back to archived (with cleared writeback ledger) so re-accepting writes back
 	// and aborting/archiving this reopened batch restores child tasks cleanly to inbox instead of stranding them in done.
