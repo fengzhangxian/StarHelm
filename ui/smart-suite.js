@@ -119,7 +119,7 @@
     relView: (() => {
       try {
         const v = localStorage.getItem('starhelm_pref_rel_view');
-        return ['repo', 'list', 'branch', 'category'].includes(v) ? v : 'repo';
+        return ['repo', 'version', 'list', 'branch', 'category'].includes(v) ? v : 'repo';
       } catch { return 'repo'; }
     })(),
     relSearch: '',
@@ -4790,7 +4790,7 @@
         toggleActivityPopover(false);
         return;
       }
-      const smartModals = ['inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal', 'quickCaptureModal', 'reviewWorkbenchModal', 'smRelManifestModal', 'smRelContextModal', 'smRelAnalysisModal', 'smRelMarkModal'];
+      const smartModals = ['inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal', 'quickCaptureModal', 'reviewWorkbenchModal', 'smRelManifestModal', 'smRelContextModal', 'smRelAnalysisModal', 'smRelMarkModal', 'smRelBatchVerModal', 'smRelArchiveModal'];
       if (core?.getTopOpenModal) {
         const top = core.getTopOpenModal();
         if (top && smartModals.includes(top.id)) {
@@ -5468,7 +5468,7 @@
     const origins = Array.isArray(it.origins) ? it.origins : [];
     const overlaps = it.overlaps || [];
     const blocked = Boolean(rel.blocked);
-    const checked = !isReleased && !blocked && S.relSelected.has(it.taskId);
+    const checked = !blocked && S.relSelected.has(it.taskId);
     const newerOverlaps = overlaps.filter(o => o.newerThanSelf);
     const isExpanded = S.relExpanded.has(it.taskId);
 
@@ -5656,7 +5656,7 @@
       <div class="sm-rel-card${blocked ? ' is-blocked' : ''}${checked ? ' is-selected' : ''}${isExpanded ? ' is-expanded' : ''}" data-sm-rel-card="${esc(it.taskId)}">
         <div class="sm-rel-card-grid">
           <div class="sm-rel-card-gutter">
-            ${!isReleased ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${blocked ? 'disabled title="该任务正在返工/重开中"' : ''} />` : ''}
+            <input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${!isReleased && blocked ? 'disabled title="该任务正在返工/重开中"' : ''} />
             ${hasDetails
               ? `<button type="button" class="sm-rel-exp-btn${isExpanded ? ' is-open' : ''}" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${isExpanded ? '收起详情' : '展开详情'}" aria-label="${isExpanded ? '收起详情' : '展开详情'}">${icoChev}</button>`
               : `<span class="sm-rel-exp-dot" aria-hidden="true"></span>`}
@@ -5724,6 +5724,13 @@
         } else {
           pushTo('r:__infra', '独立配置 / 基础设施', '', it);
         }
+      } else if (mode === 'version') {
+        const ver = String(rel.batch || '').trim();
+        if (ver) {
+          pushTo('v:' + ver.toLowerCase(), ver, '', it, it.staleCommits || 0);
+        } else {
+          pushTo('v:__none', '未分配版本', '', it, it.staleCommits || 0);
+        }
       } else if (mode === 'branch') {
         if (rs.length) {
           for (const r of rs) {
@@ -5747,32 +5754,85 @@
         if (!matched) pushTo('c:other', '通用发布项', '', it);
       }
     }
-    return [...groups.values()];
+    const list = [...groups.values()];
+    if (mode === 'version') {
+      list.sort((a, b) => {
+        if (a.key === 'v:__none') return 1;
+        if (b.key === 'v:__none') return -1;
+        return b.title.localeCompare(a.title, undefined, { numeric: true, sensitivity: 'base' });
+      });
+    }
+    return list;
+  }
+
+  function relFindVersionArchive(ver) {
+    const low = String(ver || '').trim().toLowerCase();
+    if (!low) return null;
+    const archives = relCurrentData().versionArchives || [];
+    return archives.find(a => String(a.version || '').trim().toLowerCase() === low) || null;
+  }
+
+  function relRenderVersionArchiveCardHTML(arch) {
+    if (!arch) return '';
+    const renderMd = C()?.renderMarkdown;
+    const bodyHtml = renderMd ? renderMd(arch.conclusion || '', '') : `<pre>${esc(arch.conclusion || '')}</pre>`;
+    const reposTxt = (arch.repos || []).length ? `${arch.repos.length} 工程（${arch.repos.slice(0, 4).join('、')}${arch.repos.length > 4 ? '…' : ''}）` : '';
+    const metaParts = [
+      arch.releasedAt ? `归档于 ${relFormatTime(arch.releasedAt)}` : '',
+      arch.taskCount ? `${arch.taskCount} 项发布` : '',
+      reposTxt,
+    ].filter(Boolean);
+    return `
+      <div class="sm-rel-archive-card">
+        <div class="sm-rel-archive-hd">
+          <div class="sm-rel-archive-hd-l">
+            <span class="sm-rel-pill is-ok">发布结论归档</span>
+            ${metaParts.length ? `<span class="sm-rel-archive-meta">${esc(metaParts.join(' · '))}</span>` : ''}
+          </div>
+          <div class="sm-rel-archive-acts">
+            <button type="button" class="sm-rel-text-btn" data-sm-rel-copy-archive="${esc(arch.version)}">复制结论</button>
+            <button type="button" class="sm-rel-text-btn" data-sm-rel-edit-archive="${esc(arch.version)}">编辑</button>
+          </div>
+        </div>
+        <div class="sm-rel-archive-body md-prose">${bodyHtml}</div>
+      </div>`;
   }
 
   function relRenderGroupedSections(items, isReleased, mode) {
     const icoRepo = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>';
+    const icoVer = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>';
     const icoBranch = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
     const icoLayer = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
     const icoChev = '<svg class="sm-rel-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
 
     const groups = relCollectGroups(items, mode);
-    const ico = mode === 'branch' ? icoBranch : mode === 'category' ? icoLayer : icoRepo;
+    const ico = mode === 'version' ? icoVer : mode === 'branch' ? icoBranch : mode === 'category' ? icoLayer : icoRepo;
     return groups.map(g => {
-      const selectableIds = isReleased ? [] : g.items.filter(x => !x.release?.blocked).map(x => x.taskId);
+      const selectableIds = isReleased
+        ? g.items.map(x => x.taskId)
+        : g.items.filter(x => !x.release?.blocked).map(x => x.taskId);
       const allChecked = selectableIds.length > 0 && selectableIds.every(id => S.relSelected.has(id));
       const collapsed = S.relCollapsedGroups.has(g.key);
+      const isRealVersion = mode === 'version' && g.key !== 'v:__none';
+      const arch = isRealVersion ? relFindVersionArchive(g.title) : null;
       const rollups = [];
       if (!isReleased && g.blockedCnt > 0) rollups.push(`<span class="sm-rel-pill is-danger">${g.blockedCnt} 阻塞</span>`);
       if (g.sqlItems > 0) rollups.push(`<span class="sm-rel-factor is-sql">SQL ${g.sqlItems}</span>`);
       if (g.cfgItems > 0) rollups.push(`<span class="sm-rel-factor is-cfg">配置 ${g.cfgItems}</span>`);
       if (!isReleased && g.overlapCnt > 0) rollups.push(`<span class="sm-rel-pill is-warn">${g.overlapCnt} 重叠</span>`);
       if (!isReleased && g.stale > 0) rollups.push(`<span class="sm-rel-pill is-warn">+${g.stale} 新提交</span>`);
+      if (mode === 'version') {
+        const groupTaskIds = g.items.map(x => x.taskId).join(',');
+        rollups.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-ver-ids="${esc(groupTaskIds)}" data-sm-rel-ver-cur="${esc(isRealVersion ? g.title : '')}">${isRealVersion ? '批量改版' : '归入版本'}</button>`);
+        if (isRealVersion) {
+          rollups.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-edit-archive="${esc(g.title)}">${arch ? '编辑结论' : '+ 归档结论'}</button>`);
+        }
+      }
       return `
         <section class="sm-rel-section${collapsed ? ' is-collapsed' : ''}" data-sm-rel-group="${esc(g.key)}">
           <div class="sm-rel-section-hd">
             <div class="sm-rel-section-l">
-              ${selectableIds.length ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-repo-check="${esc(selectableIds.join(','))}" ${allChecked ? 'checked' : ''} title="全选本组待发项" />` : ''}
+              ${selectableIds.length ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-repo-check="${esc(selectableIds.join(','))}" ${allChecked ? 'checked' : ''} title="全选本组" />` : ''}
               <button type="button" class="sm-rel-group-toggle${collapsed ? '' : ' is-open'}" data-sm-rel-toggle-group="${esc(g.key)}" title="${collapsed ? '展开分组' : '收起分组'}">
                 ${icoChev}
                 <span class="sm-rel-section-name">${ico}<span>${esc(g.title)}</span></span>
@@ -5783,6 +5843,7 @@
             </div>
             ${rollups.length ? `<div class="sm-rel-section-rollups">${rollups.join('')}</div>` : ''}
           </div>
+          ${!collapsed && arch ? relRenderVersionArchiveCardHTML(arch) : ''}
           ${collapsed ? '' : `<div class="sm-rel-card-list">${g.items.map(it => relRenderItemCard(it, isReleased)).join('')}</div>`}
         </section>`;
     }).join('');
@@ -5793,6 +5854,7 @@
     const data = relCurrentData();
     const pendingAll = data.pending || [];
     const releasedAll = data.released || [];
+    const archivesAll = data.versionArchives || [];
     const isPendingTab = S.relTab !== 'released';
 
     // Distinct batches for filter select + auto-reset stale batch filter
@@ -5801,19 +5863,24 @@
       const b = String(it.release?.batch || '').trim();
       if (b) batchSet.add(b);
     });
+    archivesAll.forEach(a => {
+      const v = String(a.version || '').trim();
+      if (v) batchSet.add(v);
+    });
     if (S.relBatch !== 'all' && !batchSet.has(S.relBatch)) {
       S.relBatch = 'all';
     }
-    const batches = [...batchSet].sort();
+    const batches = [...batchSet].sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }));
 
     // Anti-thrash render signature
     const selKey = [...S.relSelected].sort().join(',');
     const expKey = [...S.relExpanded].sort().join(',');
     const colKey = [...S.relCollapsedGroups].sort().join(',');
+    const archKey = archivesAll.map(a => `${a.version}:${a.updatedAt || ''}:${(a.conclusion || '').length}:${a.taskCount}`).join(',');
     const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.release?.contributor || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
     const collabSig = `${S.relCollabOpen ? 1 : 0}:${S.relCollabLoading ? 1 : 0}:${S.relCollabColleagueOnly ? 1 : 0}:${S.relCollabIncludeAllRepos ? 1 : 0}:${S.relCollabDismissed.size}:${S.relCollabData?.scannedAt || ''}:${(S.relCollabData?.candidates || []).map(c => c.id).join(',')}`;
     const renderSig = [
-      S.relTab, S.relView, S.relSearch, S.relBatch, S.relFilter, S.relRefreshingGit ? 1 : 0, selKey, expKey, colKey, collabSig,
+      S.relTab, S.relView, S.relSearch, S.relBatch, S.relFilter, S.relRefreshingGit ? 1 : 0, selKey, expKey, colKey, archKey, collabSig,
       itemSig(pendingAll), itemSig(releasedAll),
     ].join('||');
     if (stage.querySelector('.sm-rel-panel') && renderSig === S.relRenderSig) {
@@ -5842,22 +5909,42 @@
     const visiblePending = relFilterItems(pendingAll, isPendingTab);
     const visibleReleased = relFilterItems(releasedAll, false);
     const readyPending = visiblePending.filter(it => !it.release?.blocked);
-    const selectedReady = readyPending.filter(it => S.relSelected.has(it.taskId));
-    const isSelective = selectedReady.length > 0;
-    const targetCount = isSelective ? selectedReady.length : readyPending.length;
+    const activeList = isPendingTab ? visiblePending : visibleReleased;
+    const selectablePool = isPendingTab ? readyPending : visibleReleased;
+    const selectedActive = selectablePool.filter(it => S.relSelected.has(it.taskId));
+    const isSelective = selectedActive.length > 0;
+    const targetCount = isSelective ? selectedActive.length : selectablePool.length;
 
     const icoRefresh = `<svg class="${S.relRefreshingGit ? 'sm-rel-spin' : ''}" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
     const icoPlus = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+    const icoTag = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>';
     const icoSpark = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>';
     const icoDoc = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>';
     const icoSend = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
     const icoEmptySend = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
     const icoEmptyBox = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>';
 
-    const activeList = isPendingTab ? visiblePending : visibleReleased;
     const totalInTab = isPendingTab ? pendingAll.length : releasedAll.length;
     const activeGroups = S.relView !== 'list' ? relCollectGroups(activeList, S.relView) : [];
     const allGroupsCollapsed = activeGroups.length > 0 && activeGroups.every(g => S.relCollapsedGroups.has(g.key));
+
+    let archiveStripHTML = '';
+    if (!isPendingTab && archivesAll.length > 0 && S.relView !== 'version') {
+      const visibleArchives = S.relBatch !== 'all'
+        ? archivesAll.filter(a => String(a.version || '') === S.relBatch)
+        : archivesAll;
+      if (visibleArchives.length === 1 && S.relBatch !== 'all') {
+        archiveStripHTML = relRenderVersionArchiveCardHTML(visibleArchives[0]);
+      } else if (visibleArchives.length > 0) {
+        archiveStripHTML = `
+          <div class="sm-rel-archive-strip">
+            <span class="sm-rel-archive-strip-lbl">版本发布归档</span>
+            <div class="sm-rel-archive-chips">
+              ${visibleArchives.slice(0, 8).map(a => `<button type="button" class="sm-rel-archive-chip" data-sm-rel-edit-archive="${esc(a.version)}" title="${esc(a.conclusion || '')}"><strong>${esc(a.version)}</strong><span>${a.taskCount || 0} 项 · ${esc(relFormatTime(a.releasedAt))}</span></button>`).join('')}
+            </div>
+          </div>`;
+      }
+    }
 
     let bodyHTML = '';
     if (activeList.length === 0) {
@@ -5879,7 +5966,6 @@
       bodyHTML = relRenderGroupedSections(activeList, !isPendingTab, S.relView);
     }
 
-    // Suggestion 4: Interactive risk & change-factor filter pills
     const filterPills = [];
     if (isPendingTab && basePending.length > 0) {
       filterPills.push(`<button type="button" class="sm-rel-fpill${S.relFilter === 'all' ? ' active' : ''}" data-sm-rel-filter="all">全部 <span>${basePending.length}</span></button>`);
@@ -5907,7 +5993,7 @@
             <input type="search" class="native-input sm-rel-search" data-sm-rel-search="1" value="${esc(S.relSearch)}" placeholder="搜任务、工单、工程、变更…" />
             ${batches.length ? `
               <select class="native-sel sm-rel-batch-sel" data-sm-rel-batch="1">
-                <option value="all" ${S.relBatch === 'all' ? 'selected' : ''}>全部批次</option>
+                <option value="all" ${S.relBatch === 'all' ? 'selected' : ''}>全部版本</option>
                 ${batches.map(b => `<option value="${esc(b)}" ${S.relBatch === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
               </select>` : ''}
             <button type="button" class="btn sm-rel-btn-ico sm-rel-collab-btn${collabVisibleCands.length ? ' has-hits' : ''}${S.relCollabOpen ? ' is-open' : ''}" data-sm-rel-collab-scan="1" title="自动识别同事在 Git 分支或云效中已完成但不在清单里的协同变更" ${S.relCollabLoading ? 'disabled' : ''}>${icoCollab}<span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span>${collabVisibleCands.length ? `<span class="sm-rel-collab-cnt">${collabVisibleCands.length}</span>` : ''}</button>
@@ -5920,28 +6006,34 @@
           <div class="sm-rel-bar-l">
             <div class="sm-rel-view-seg" role="group" aria-label="视图维度">
               <button type="button" class="sm-rel-seg-btn${S.relView === 'repo' ? ' active' : ''}" data-sm-rel-view="repo">按工程</button>
+              <button type="button" class="sm-rel-seg-btn${S.relView === 'version' ? ' active' : ''}" data-sm-rel-view="version">按版本</button>
               <button type="button" class="sm-rel-seg-btn${S.relView === 'list' ? ' active' : ''}" data-sm-rel-view="list">按任务</button>
               <button type="button" class="sm-rel-seg-btn${S.relView === 'branch' ? ' active' : ''}" data-sm-rel-view="branch">按分支</button>
               <button type="button" class="sm-rel-seg-btn${S.relView === 'category' ? ' active' : ''}" data-sm-rel-view="category">按变更</button>
             </div>
             ${activeGroups.length > 1 ? `<button type="button" class="sm-rel-text-btn sm-rel-collapse-all-btn" data-sm-rel-toggle-all-groups="${allGroupsCollapsed ? 'expand' : 'collapse'}">${allGroupsCollapsed ? '展开分组' : '收起分组'}</button>` : ''}
             ${filterPills.length ? `<div class="sm-rel-filter-pills">${filterPills.join('')}</div>` : ''}
-            ${isPendingTab && isSelective ? `
+            ${isSelective ? `
               <div class="sm-rel-scope">
-                <span class="sm-rel-scope-badge">已选 ${selectedReady.length}/${readyPending.length} 项</span>
+                <span class="sm-rel-scope-badge">已选 ${selectedActive.length}/${selectablePool.length} 项</span>
                 <button type="button" class="sm-rel-text-btn" data-sm-rel-clear-sel="1">取消勾选</button>
               </div>` : ''}
           </div>
           ${isPendingTab && readyPending.length > 0 ? `
             <div class="sm-rel-action-btns">
+              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
               <button type="button" class="btn sm-rel-btn-ico is-ai-soft" data-sm-rel-analyze="ai" title="调用 AI 归并分析风险、覆盖与执行顺序">${icoSpark}<span>AI 分析</span></button>
               <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-analyze="fast" title="本地快速生成技术发版单与群通告">${icoDoc}<span>发版单</span></button>
               <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-exec-menu="1" title="派发发版核对或执行生产发布任务">${icoSend}<span>执行 ▾</span></button>
               <button type="button" class="btn primary is-cta-ok" data-sm-rel-mark-scope="1">标记已发${isSelective ? ` (${targetCount})` : ''}</button>
-            </div>` : ''}
+            </div>` : (!isPendingTab && activeList.length > 0 ? `
+            <div class="sm-rel-action-btns">
+              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改已发项的版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
+              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-edit-archive="${esc(S.relBatch !== 'all' ? S.relBatch : (batches[0] || ''))}" title="记录或编辑版本发布结论归档">${icoDoc}<span>归档结论</span></button>
+            </div>` : '')}
         </div>
 
-        <div class="sm-rel-body">${collabPanelHTML}${bodyHTML}</div>
+        <div class="sm-rel-body">${collabPanelHTML}${archiveStripHTML}${bodyHTML}</div>
       </div>`;
     if (prevScrollTop > 0) {
       const nextBody = stage.querySelector('.sm-rel-body');
@@ -6143,17 +6235,99 @@
           <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
             <div id="smRelMarkPreview" class="sm-rel-mark-preview"></div>
             <div class="s-field">
-              <label for="smRelMarkBatch">发布批次 / 版本标签（可选）</label>
-              <input id="smRelMarkBatch" type="text" class="native-input" placeholder="例如：2026-12-05 或 v1.8.0" />
+              <label for="smRelMarkBatch">归档目标版本 / 批次</label>
+              <div id="smRelMarkVerChips" class="sm-rel-ver-chips"></div>
+              <input id="smRelMarkBatch" type="text" class="native-input" placeholder="例如：v1.3.0 或 2026-12-09" />
             </div>
             <div class="s-field">
-              <label for="smRelMarkNotes">发布备注（可选）</label>
-              <textarea id="smRelMarkNotes" class="native-ta" style="min-height:66px" placeholder="例如：灰度 10% 无异常后全量发布完成"></textarea>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <label for="smRelMarkNotes">发布结论（支持 Markdown）</label>
+                <button type="button" class="sm-rel-text-btn" data-sm-rel-auto-conclusion="mark">自动汇总本次发布项</button>
+              </div>
+              <textarea id="smRelMarkNotes" class="native-ta" style="min-height:92px" placeholder="例如：v1.3.0 生产全量发布完成，Apollo 配置已热更新生效，核心接口与页面回归通过。"></textarea>
             </div>
+            <label class="sm-rel-arch-chk">
+              <input type="checkbox" id="smRelMarkArchiveCb" checked />
+              <span>同步将发布结论统一归档到上述版本记录中</span>
+            </label>
           </div>
           <div class="modal-ft" style="justify-content:flex-end">
             <button type="button" class="btn" data-sm-close-modal="smRelMarkModal">取消</button>
-            <button type="button" class="btn primary is-cta-ok" id="smRelMarkConfirmBtn" data-sm-rel-confirm-mark="1">确认标记已发生产</button>
+            <button type="button" class="btn primary is-cta-ok" id="smRelMarkConfirmBtn" data-sm-rel-confirm-mark="1">确认标记已发并归档</button>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+    }
+
+    if (!$('#smRelBatchVerModal')) {
+      const m = document.createElement('div');
+      m.className = 'modal-layer';
+      m.id = 'smRelBatchVerModal';
+      m.innerHTML = `
+        <div class="modal-box sm-rel-mark-box">
+          <div class="modal-hd">
+            <div>
+              <h3 id="smRelBatchVerTitle">批量修改版本</h3>
+            </div>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelBatchVerModal" aria-label="关闭">${SM_ICONS.close}</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <div id="smRelBatchVerPreview" class="sm-rel-mark-preview"></div>
+            <div class="s-field">
+              <label for="smRelBatchVerInput">目标版本号</label>
+              <div id="smRelBatchVerChips" class="sm-rel-ver-chips"></div>
+              <input id="smRelBatchVerInput" type="text" class="native-input" placeholder="输入版本号，如 v1.3.0 / v1.4.0（或点下方清空）" />
+            </div>
+          </div>
+          <div class="modal-ft" style="justify-content:space-between">
+            <button type="button" class="btn" id="smRelBatchVerClearBtn" data-sm-rel-clear-ver="1">清空版本</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn" data-sm-close-modal="smRelBatchVerModal">取消</button>
+              <button type="button" class="btn primary" id="smRelBatchVerConfirmBtn" data-sm-rel-confirm-batch-ver="1">确认修改</button>
+            </div>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+    }
+
+    if (!$('#smRelArchiveModal')) {
+      const m = document.createElement('div');
+      m.className = 'modal-layer';
+      m.id = 'smRelArchiveModal';
+      m.innerHTML = `
+        <div class="modal-box sm-rel-analysis-box sm-rel-context-box">
+          <div class="modal-hd">
+            <div>
+              <h3 id="smRelArchTitle">版本发布结论归档</h3>
+            </div>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelArchiveModal" aria-label="关闭">${SM_ICONS.close}</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <div class="s-field">
+              <label for="smRelArchVersion">版本号</label>
+              <div id="smRelArchVerChips" class="sm-rel-ver-chips"></div>
+              <input id="smRelArchVersion" type="text" class="native-input" placeholder="例如：v1.3.0" />
+            </div>
+            <div class="s-field">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <label for="smRelArchConclusion">统一发布结论（Markdown）</label>
+                <button type="button" class="sm-rel-text-btn" data-sm-rel-auto-conclusion="archive">自动汇总该版本发布项</button>
+              </div>
+              <textarea id="smRelArchConclusion" class="native-ta" style="min-height:160px;font-family:var(--font-mono);font-size:12px;line-height:1.55" placeholder="记录本次版本上线结果、配置/SQL 变更执行情况、线上回归结论与遗留注意事项…"></textarea>
+            </div>
+            <div id="smRelArchTasksWrap" class="sm-rel-mark-preview" style="display:none"></div>
+          </div>
+          <div class="modal-ft" style="justify-content:space-between">
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn danger" id="smRelArchDeleteBtn" data-sm-rel-delete-archive="1" style="display:none">删除归档</button>
+              <button type="button" class="btn" id="smRelArchCopyBtn" data-sm-rel-copy-arch-modal="1">复制结论</button>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn" data-sm-close-modal="smRelArchiveModal">取消</button>
+              <button type="button" class="btn primary" id="smRelArchSaveBtn" data-sm-rel-save-archive="1">保存归档</button>
+            </div>
           </div>
         </div>`;
       document.body.appendChild(m);
@@ -6267,6 +6441,58 @@
     openModal($('#smRelManifestModal'));
   }
 
+  function relAllKnownVersions() {
+    const data = relCurrentData();
+    const set = new Set();
+    [...(data.pending || []), ...(data.released || [])].forEach(it => {
+      const b = String(it.release?.batch || '').trim();
+      if (b) set.add(b);
+    });
+    (data.versionArchives || []).forEach(a => {
+      const v = String(a.version || '').trim();
+      if (v) set.add(v);
+    });
+    const list = [...set].sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }));
+    const today = new Date().toISOString().slice(0, 10);
+    if (!set.has(today)) list.push(today);
+    return list.slice(0, 10);
+  }
+
+  function relRenderVersionQuickChips(targetInputId) {
+    const vers = relAllKnownVersions();
+    return vers.map(v => `<button type="button" class="sm-rel-ver-chip" data-sm-rel-fill-ver="${esc(targetInputId)}|${esc(v)}">${esc(v)}</button>`).join('');
+  }
+
+  function relBuildAutoConclusion(items, versionLabel) {
+    const list = Array.isArray(items) ? items : [];
+    const repos = new Set();
+    let cfgCnt = 0;
+    let sqlCnt = 0;
+    list.forEach(it => {
+      const rel = it?.release || {};
+      (rel.repos || []).forEach(r => { if (r.name) repos.add(r.name); });
+      cfgCnt += (rel.configs || []).length;
+      sqlCnt += (rel.migrations || []).length;
+    });
+    const lines = [];
+    const verHead = versionLabel ? `**${versionLabel}** ` : '';
+    const repoPart = repos.size ? `涉及工程：${[...repos].join('、')}` : '独立变更';
+    const extraParts = [];
+    if (cfgCnt > 0) extraParts.push(`配置变更 ${cfgCnt} 项`);
+    if (sqlCnt > 0) extraParts.push(`SQL 迁移 ${sqlCnt} 项`);
+    lines.push(`${verHead}生产发布完成（共 ${list.length} 项，${repoPart}${extraParts.length ? '，' + extraParts.join('、') : ''}），线上核心功能回归通过。`);
+    if (list.length) {
+      lines.push('');
+      lines.push('发布清单：');
+      list.slice(0, 30).forEach((it, idx) => {
+        const ext = (it.origins || []).map(o => !relIsOpaqueId(o.externalId) ? o.externalId : '').find(Boolean);
+        lines.push(`${idx + 1}. ${ext ? `[${ext}] ` : ''}${it.title || it.taskId}`);
+      });
+      if (list.length > 30) lines.push(`- …另有 ${list.length - 30} 项`);
+    }
+    return lines.join('\n');
+  }
+
   function openReleaseMarkModal(ids) {
     ensureReleaseModals();
     const data = relCurrentData();
@@ -6282,11 +6508,84 @@
     const titles = targetIds.map(id => pendingMap.get(id)?.title || id);
     const today = new Date().toISOString().slice(0, 10);
     $('#smRelMarkTitle').textContent = `标记 ${targetIds.length} 项已发布到生产`;
-    $('#smRelMarkPreview').innerHTML = titles.map((t, i) => `<div>${i + 1}. ${esc(t)}</div>`).join('');
+    $('#smRelMarkPreview').innerHTML = titles.slice(0, 12).map((t, i) => `<div>${i + 1}. ${esc(t)}</div>`).join('')
+      + (titles.length > 12 ? `<div class="sm-muted">…另有 ${titles.length - 12} 项</div>` : '');
+    const chipHost = $('#smRelMarkVerChips');
+    if (chipHost) chipHost.innerHTML = relRenderVersionQuickChips('smRelMarkBatch');
     const existingBatch = targetIds.map(id => pendingMap.get(id)?.release?.batch).find(Boolean) || today;
     $('#smRelMarkBatch').value = existingBatch;
     $('#smRelMarkNotes').value = '';
+    const archCb = $('#smRelMarkArchiveCb');
+    if (archCb) archCb.checked = true;
     openModal($('#smRelMarkModal'));
+  }
+
+  function openReleaseBatchVersionModal(ids, defaultVer = '') {
+    ensureReleaseModals();
+    const data = relCurrentData();
+    const isPendingTab = S.relTab !== 'released';
+    const allItems = [...(data.pending || []), ...(data.released || [])];
+    const itemMap = new Map(allItems.map(it => [it.taskId, it]));
+    let targetIds = Array.isArray(ids) ? ids.filter(Boolean) : [];
+    if (!targetIds.length) {
+      const pool = isPendingTab
+        ? relFilterItems(data.pending || [], true).filter(it => !it.release?.blocked)
+        : relFilterItems(data.released || [], false);
+      const selected = pool.filter(it => S.relSelected.has(it.taskId)).map(it => it.taskId);
+      targetIds = selected.length ? selected : pool.map(it => it.taskId);
+    }
+    if (!targetIds.length) {
+      toast('当前没有可修改版本的发布项');
+      return;
+    }
+    S.relBatchVerIds = targetIds;
+    $('#smRelBatchVerTitle').textContent = `批量修改版本（${targetIds.length} 项）`;
+    const titles = targetIds.map(id => itemMap.get(id)?.title || id);
+    $('#smRelBatchVerPreview').innerHTML = titles.slice(0, 10).map((t, i) => `<div>${i + 1}. ${esc(t)}</div>`).join('')
+      + (titles.length > 10 ? `<div class="sm-muted">…另有 ${titles.length - 10} 项</div>` : '');
+    const chipHost = $('#smRelBatchVerChips');
+    if (chipHost) chipHost.innerHTML = relRenderVersionQuickChips('smRelBatchVerInput');
+    const curVer = defaultVer || targetIds.map(id => itemMap.get(id)?.release?.batch).find(Boolean) || '';
+    const inp = $('#smRelBatchVerInput');
+    if (inp) {
+      inp.value = curVer;
+      setTimeout(() => { inp.focus(); inp.select(); }, 30);
+    }
+    openModal($('#smRelBatchVerModal'));
+  }
+
+  function openReleaseArchiveModal(version = '') {
+    ensureReleaseModals();
+    const ver = String(version || '').trim();
+    const arch = ver ? relFindVersionArchive(ver) : null;
+    S.relArchiveEditingVer = arch ? arch.version : '';
+    $('#smRelArchTitle').textContent = arch ? `版本发布结论归档 · ${arch.version}` : '新建版本发布结论归档';
+    const chipHost = $('#smRelArchVerChips');
+    if (chipHost) chipHost.innerHTML = relRenderVersionQuickChips('smRelArchVersion');
+    const verInp = $('#smRelArchVersion');
+    if (verInp) {
+      verInp.value = arch ? arch.version : ver;
+      verInp.readOnly = Boolean(arch);
+    }
+    const ta = $('#smRelArchConclusion');
+    if (ta) ta.value = arch ? (arch.conclusion || '') : '';
+    const delBtn = $('#smRelArchDeleteBtn');
+    if (delBtn) delBtn.style.display = arch ? '' : 'none';
+    const wrap = $('#smRelArchTasksWrap');
+    if (wrap) {
+      const titles = arch?.taskTitles || [];
+      if (titles.length) {
+        wrap.style.display = '';
+        wrap.innerHTML = `<div style="font-weight:600;margin-bottom:4px;color:var(--text-2)">已归档发布项（${titles.length} 项）</div>`
+          + titles.slice(0, 15).map((t, i) => `<div>${i + 1}. ${esc(t)}</div>`).join('')
+          + (titles.length > 15 ? `<div class="sm-muted">…另有 ${titles.length - 15} 项</div>` : '');
+      } else {
+        wrap.style.display = 'none';
+        wrap.innerHTML = '';
+      }
+    }
+    openModal($('#smRelArchiveModal'));
+    setTimeout(() => { (ver ? ta : verInp)?.focus(); }, 30);
   }
 
   function renderReleaseAnalysisModalContent() {
@@ -6907,7 +7206,11 @@
     const tabBtn = target.closest('[data-sm-rel-tab]');
     if (tabBtn) {
       closeReleaseFloatingMenus();
-      S.relTab = tabBtn.dataset.smRelTab || 'pending';
+      const nextTab = tabBtn.dataset.smRelTab || 'pending';
+      if (S.relTab !== nextTab) {
+        S.relSelected.clear();
+      }
+      S.relTab = nextTab;
       try { localStorage.setItem('starhelm_pref_rel_tab', S.relTab); } catch {}
       rerenderReleaseCenterIfOpen();
       return true;
@@ -7182,21 +7485,163 @@
       openReleaseMarkModal([markOneBtn.dataset.smRelMarkOne]);
       return true;
     }
+    const fillVerBtn = target.closest('[data-sm-rel-fill-ver]');
+    if (fillVerBtn) {
+      const [inpId, verVal] = String(fillVerBtn.dataset.smRelFillVer || '').split('|');
+      const inp = inpId ? document.getElementById(inpId) : null;
+      if (inp && !inp.readOnly) {
+        inp.value = verVal || '';
+        inp.focus();
+      }
+      return true;
+    }
+    if (target.closest('[data-sm-rel-batch-ver]')) {
+      closeReleaseFloatingMenus();
+      openReleaseBatchVersionModal(null, '');
+      return true;
+    }
+    const verGroupBtn = target.closest('[data-sm-rel-ver-ids]');
+    if (verGroupBtn) {
+      const ids = String(verGroupBtn.dataset.smRelVerIds || '').split(',').map(s => s.trim()).filter(Boolean);
+      openReleaseBatchVersionModal(ids, verGroupBtn.dataset.smRelVerCur || '');
+      return true;
+    }
+    if (target.closest('[data-sm-rel-clear-ver]')) {
+      const ids = S.relBatchVerIds || [];
+      if (!ids.length) return true;
+      await runGuarded('relBatchVerClear', $('#smRelBatchVerClearBtn'), async () => {
+        try {
+          const res = await callBackend('batchUpdateReleaseBatch', { taskIds: ids, batch: '' });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          S.relSelected.clear();
+          closeModal($('#smRelBatchVerModal'));
+          await loadReleaseCenter(false);
+          toast(`已清空 ${res?.count || 0} 项的版本标签`);
+        } catch (err) {
+          toast('清空版本失败：' + errMsg(err));
+        }
+      });
+      return true;
+    }
+    if (target.closest('[data-sm-rel-confirm-batch-ver]')) {
+      const ids = S.relBatchVerIds || [];
+      const batch = String($('#smRelBatchVerInput')?.value || '').trim();
+      if (!ids.length) return true;
+      await runGuarded('relBatchVerSave', $('#smRelBatchVerConfirmBtn'), async () => {
+        try {
+          const res = await callBackend('batchUpdateReleaseBatch', { taskIds: ids, batch });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          S.relSelected.clear();
+          closeModal($('#smRelBatchVerModal'));
+          await loadReleaseCenter(false);
+          toast(batch ? `已将 ${res?.count || 0} 项更新为版本 ${batch}` : `已清空 ${res?.count || 0} 项的版本标签`);
+        } catch (err) {
+          toast('修改版本失败：' + errMsg(err));
+        }
+      });
+      return true;
+    }
+    const autoConcBtn = target.closest('[data-sm-rel-auto-conclusion]');
+    if (autoConcBtn) {
+      const kind = autoConcBtn.dataset.smRelAutoConclusion;
+      const data = relCurrentData();
+      const allMap = new Map([...(data.pending || []), ...(data.released || [])].map(it => [it.taskId, it]));
+      if (kind === 'mark') {
+        const items = (S.relMarkIds || []).map(id => allMap.get(id)).filter(Boolean);
+        const ver = String($('#smRelMarkBatch')?.value || '').trim();
+        const ta = $('#smRelMarkNotes');
+        if (ta) { ta.value = relBuildAutoConclusion(items, ver); ta.focus(); }
+      } else if (kind === 'archive') {
+        const ver = String($('#smRelArchVersion')?.value || '').trim();
+        const items = [...(data.released || []), ...(data.pending || [])].filter(it => !ver || String(it.release?.batch || '').trim().toLowerCase() === ver.toLowerCase());
+        const ta = $('#smRelArchConclusion');
+        if (ta) { ta.value = relBuildAutoConclusion(items, ver); ta.focus(); }
+      }
+      return true;
+    }
+    const editArchBtn = target.closest('[data-sm-rel-edit-archive]');
+    if (editArchBtn) {
+      closeReleaseFloatingMenus();
+      openReleaseArchiveModal(editArchBtn.dataset.smRelEditArchive || '');
+      return true;
+    }
+    const copyArchBtn = target.closest('[data-sm-rel-copy-archive]');
+    if (copyArchBtn) {
+      const ver = copyArchBtn.dataset.smRelCopyArchive || '';
+      const arch = relFindVersionArchive(ver);
+      if (arch?.conclusion) {
+        const txt = `## ${arch.version} 发布结论\n\n${arch.conclusion}`;
+        callBackend('copyText', { text: txt }).catch(() => navigator.clipboard?.writeText(txt));
+        toast(`已复制 ${arch.version} 发布结论`);
+      }
+      return true;
+    }
+    if (target.closest('[data-sm-rel-copy-arch-modal]')) {
+      const ver = String($('#smRelArchVersion')?.value || '').trim();
+      const conc = String($('#smRelArchConclusion')?.value || '').trim();
+      if (conc) {
+        const txt = ver ? `## ${ver} 发布结论\n\n${conc}` : conc;
+        callBackend('copyText', { text: txt }).catch(() => navigator.clipboard?.writeText(txt));
+        toast('已复制发布结论');
+      }
+      return true;
+    }
+    if (target.closest('[data-sm-rel-save-archive]')) {
+      const ver = String($('#smRelArchVersion')?.value || '').trim();
+      const conc = String($('#smRelArchConclusion')?.value || '').trim();
+      if (!ver) { toast('请填写版本号'); $('#smRelArchVersion')?.focus(); return true; }
+      if (!conc) { toast('请填写发布结论'); $('#smRelArchConclusion')?.focus(); return true; }
+      await runGuarded('relArchSave', $('#smRelArchSaveBtn'), async () => {
+        try {
+          const res = await callBackend('saveReleaseVersionArchive', { version: ver, conclusion: conc });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          closeModal($('#smRelArchiveModal'));
+          await loadReleaseCenter(false);
+          toast(`已归档 ${ver} 发布结论`);
+        } catch (err) {
+          toast('保存归档失败：' + errMsg(err));
+        }
+      });
+      return true;
+    }
+    if (target.closest('[data-sm-rel-delete-archive]')) {
+      const ver = S.relArchiveEditingVer || String($('#smRelArchVersion')?.value || '').trim();
+      if (!ver) return true;
+      await runGuarded('relArchDel', $('#smRelArchDeleteBtn'), async () => {
+        try {
+          const res = await callBackend('deleteReleaseVersionArchive', { version: ver });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          closeModal($('#smRelArchiveModal'));
+          await loadReleaseCenter(false);
+          toast(`已删除 ${ver} 的归档结论`);
+        } catch (err) {
+          toast('删除归档失败：' + errMsg(err));
+        }
+      });
+      return true;
+    }
     const confirmMarkBtn = target.closest('[data-sm-rel-confirm-mark]');
     if (confirmMarkBtn) {
       await runGuarded('relMarkConfirm', confirmMarkBtn, async () => {
         try {
+          const batchVal = String($('#smRelMarkBatch')?.value || '').trim();
+          const notesVal = String($('#smRelMarkNotes')?.value || '').trim();
+          const archiveToVersion = Boolean($('#smRelMarkArchiveCb')?.checked);
           const res = await callBackend('markTasksReleased', {
             taskIds: S.relMarkIds || [],
-            batch: String($('#smRelMarkBatch')?.value || '').trim(),
-            notes: String($('#smRelMarkNotes')?.value || '').trim(),
+            batch: batchVal,
+            notes: notesVal,
+            archiveToVersion,
+            archiveConclusion: archiveToVersion ? notesVal : '',
             revert: false,
           });
           if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
           S.relSelected.clear();
           closeModal($('#smRelMarkModal'));
           await loadReleaseCenter(false);
-          toast(`已标记 ${res?.count || 0} 项发布到生产`);
+          toast(archiveToVersion && batchVal
+            ? `已标记 ${res?.count || 0} 项发布到生产，并归档结论到 ${batchVal}`
+            : `已标记 ${res?.count || 0} 项发布到生产`);
         } catch (err) {
           toast('标记发布失败：' + errMsg(err));
         }

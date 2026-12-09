@@ -1810,6 +1810,10 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 	now := time.Now().UTC()
 	changedCount := 0
 	var deletedManuals []*domain.Task
+	var releasedTaskIDs []string
+	var releasedTaskTitles []string
+	var releasedRepos []string
+	inferredBatch := strings.TrimSpace(req.Batch)
 	for _, id := range ids {
 		if req.Remove {
 			if pre, pErr := s.store.GetTask(ctx, id); pErr == nil && pre != nil {
@@ -1887,6 +1891,9 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 			continue
 		}
 		mutated := false
+		var markedTitle string
+		var markedBatch string
+		var markedRepos []string
 		_, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
 			if relIsDeployOrVerifyTask(cur.Release) {
 				return false, nil
@@ -1924,11 +1931,43 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 			copyRec := base
 			cur.Release = &copyRec
 			cur.UpdatedAt = now
+			markedTitle = cur.Title
+			markedBatch = strings.TrimSpace(base.Batch)
+			for _, r := range base.Repos {
+				if rn := strings.TrimSpace(r.Name); rn != "" {
+					markedRepos = append(markedRepos, rn)
+				}
+			}
 			mutated = true
 			return true, nil
 		})
 		if uErr == nil && mutated {
 			changedCount++
+			releasedTaskIDs = append(releasedTaskIDs, id)
+			if strings.TrimSpace(markedTitle) != "" {
+				releasedTaskTitles = append(releasedTaskTitles, strings.TrimSpace(markedTitle))
+			}
+			releasedRepos = append(releasedRepos, markedRepos...)
+			if inferredBatch == "" && markedBatch != "" {
+				inferredBatch = markedBatch
+			}
+		}
+	}
+	if changedCount > 0 && !req.Revert && !req.Remove {
+		conc := strings.TrimSpace(req.ArchiveConclusion)
+		if conc == "" && req.ArchiveToVersion {
+			conc = strings.TrimSpace(req.Notes)
+		}
+		if inferredBatch != "" && (req.ArchiveToVersion || conc != "") {
+			if conc == "" {
+				dedupRepos := relDedupeStrings(releasedRepos, 20)
+				if len(dedupRepos) > 0 {
+					conc = fmt.Sprintf("本次共发布 %d 项任务（涉及工程：%s），已上线验证完成。", len(releasedTaskIDs), strings.Join(dedupRepos, "、"))
+				} else {
+					conc = fmt.Sprintf("本次共发布 %d 项任务，已上线验证完成。", len(releasedTaskIDs))
+				}
+			}
+			_ = s.upsertReleaseVersionArchive(ctx, inferredBatch, conc, releasedRepos, releasedTaskIDs, releasedTaskTitles, false, now)
 		}
 	}
 	if len(deletedManuals) > 0 {
@@ -1939,6 +1978,197 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 		s.emit("state:changed", nil)
 	}
 	return changedCount, nil
+}
+
+const releaseVersionArchivesKVKey = "release_version_archives"
+
+func (s *Scheduler) loadReleaseVersionArchives(ctx context.Context) []domain.ReleaseVersionArchive {
+	if s.store == nil {
+		return nil
+	}
+	raw, err := s.store.GetKV(ctx, releaseVersionArchivesKVKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var list []domain.ReleaseVersionArchive
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		return list[i].ReleasedAt.After(list[j].ReleasedAt)
+	})
+	return list
+}
+
+func (s *Scheduler) saveReleaseVersionArchives(ctx context.Context, list []domain.ReleaseVersionArchive) error {
+	if s.store == nil {
+		return errors.New("存储尚未初始化")
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		return list[i].ReleasedAt.After(list[j].ReleasedAt)
+	})
+	if len(list) > 200 {
+		list = list[:200]
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return s.store.SetKV(ctx, releaseVersionArchivesKVKey, string(b))
+}
+
+func (s *Scheduler) upsertReleaseVersionArchive(ctx context.Context, version, conclusion string, repos, taskIDs, taskTitles []string, replaceConclusion bool, now time.Time) error {
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		return errors.New("版本号不能为空")
+	}
+	conc := strings.TrimSpace(conclusion)
+	list := s.loadReleaseVersionArchives(ctx)
+	idx := -1
+	for i := range list {
+		if strings.EqualFold(strings.TrimSpace(list[i].Version), ver) {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		cur := list[idx]
+		cur.Version = ver
+		if replaceConclusion {
+			cur.Conclusion = conc
+		} else if conc != "" {
+			if strings.TrimSpace(cur.Conclusion) == "" {
+				cur.Conclusion = conc
+			} else if !strings.Contains(cur.Conclusion, conc) {
+				stamp := now.Local().Format("01-02 15:04")
+				cur.Conclusion = strings.TrimSpace(cur.Conclusion) + fmt.Sprintf("\n\n---\n**[%s 追加发布]**\n%s", stamp, conc)
+			}
+		}
+		cur.Repos = relDedupeStrings(append(cur.Repos, repos...), 40)
+		cur.TaskIDs = relDedupeStrings(append(cur.TaskIDs, taskIDs...), 200)
+		cur.TaskTitles = relDedupeStrings(append(cur.TaskTitles, taskTitles...), 200)
+		cur.TaskCount = max(len(cur.TaskIDs), len(cur.TaskTitles))
+		cur.ReleasedAt = now
+		cur.UpdatedAt = now
+		list[idx] = cur
+	} else {
+		rDedup := relDedupeStrings(repos, 40)
+		idDedup := relDedupeStrings(taskIDs, 200)
+		tDedup := relDedupeStrings(taskTitles, 200)
+		list = append([]domain.ReleaseVersionArchive{{
+			Version:    ver,
+			Conclusion: conc,
+			Repos:      rDedup,
+			TaskIDs:    idDedup,
+			TaskTitles: tDedup,
+			TaskCount:  max(len(idDedup), len(tDedup)),
+			ReleasedAt: now,
+			UpdatedAt:  now,
+		}}, list...)
+	}
+	return s.saveReleaseVersionArchives(ctx, list)
+}
+
+// BatchUpdateReleaseBatch updates the version/batch label on multiple release-tracked tasks in one operation.
+func (s *Scheduler) BatchUpdateReleaseBatch(ctx context.Context, req domain.UpdateReleaseBatchRequest) (int, error) {
+	ids := relDedupeStrings(req.TaskIDs, 200)
+	if len(ids) == 0 {
+		return 0, errors.New("请至少选择一条发布项")
+	}
+	batch := strings.TrimSpace(req.Batch)
+	now := time.Now().UTC()
+	changed := 0
+	for _, id := range ids {
+		mutated := false
+		_, err := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+			if cur.Release == nil || relIsDeployOrVerifyTask(cur.Release) {
+				return false, nil
+			}
+			if strings.TrimSpace(cur.Release.Batch) == batch {
+				return false, nil
+			}
+			cur.Release.Batch = batch
+			cur.Release.UpdatedAt = now
+			cur.UpdatedAt = now
+			mutated = true
+			return true, nil
+		})
+		if err == nil && mutated {
+			changed++
+		}
+	}
+	if changed > 0 {
+		s.emit("state:changed", nil)
+	}
+	return changed, nil
+}
+
+// SaveReleaseVersionArchive creates or replaces the archived release conclusion for a specific version.
+func (s *Scheduler) SaveReleaseVersionArchive(ctx context.Context, req domain.SaveReleaseVersionArchiveRequest) (domain.ReleaseVersionArchive, error) {
+	ver := strings.TrimSpace(req.Version)
+	if ver == "" {
+		return domain.ReleaseVersionArchive{}, errors.New("版本号不能为空")
+	}
+	conc := strings.TrimSpace(req.Conclusion)
+	if conc == "" {
+		return domain.ReleaseVersionArchive{}, errors.New("请填写版本发布结论")
+	}
+	repos := append([]string(nil), req.Repos...)
+	taskIDs := append([]string(nil), req.TaskIDs...)
+	taskTitles := append([]string(nil), req.TaskTitles...)
+	if len(taskIDs) == 0 && s.store != nil {
+		if tasks, err := s.store.ListTasksLight(ctx); err == nil {
+			for _, t := range tasks {
+				if t.Release != nil && strings.EqualFold(strings.TrimSpace(t.Release.Batch), ver) &&
+					(t.Release.Stage == domain.ReleaseStageReleasedProd || t.Release.Stage == domain.ReleaseStagePendingProd) {
+					taskIDs = append(taskIDs, t.ID)
+					taskTitles = append(taskTitles, t.Title)
+					for _, r := range t.Release.Repos {
+						if rn := strings.TrimSpace(r.Name); rn != "" {
+							repos = append(repos, rn)
+						}
+					}
+				}
+			}
+		}
+	}
+	now := time.Now().UTC()
+	if err := s.upsertReleaseVersionArchive(ctx, ver, conc, repos, taskIDs, taskTitles, true, now); err != nil {
+		return domain.ReleaseVersionArchive{}, err
+	}
+	s.emit("state:changed", nil)
+	for _, a := range s.loadReleaseVersionArchives(ctx) {
+		if strings.EqualFold(strings.TrimSpace(a.Version), ver) {
+			return a, nil
+		}
+	}
+	return domain.ReleaseVersionArchive{Version: ver, Conclusion: conc, UpdatedAt: now, ReleasedAt: now}, nil
+}
+
+// DeleteReleaseVersionArchive deletes an archived version conclusion record by version name.
+func (s *Scheduler) DeleteReleaseVersionArchive(ctx context.Context, version string) error {
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		return errors.New("版本号不能为空")
+	}
+	list := s.loadReleaseVersionArchives(ctx)
+	next := make([]domain.ReleaseVersionArchive, 0, len(list))
+	removed := false
+	for _, a := range list {
+		if strings.EqualFold(strings.TrimSpace(a.Version), ver) {
+			removed = true
+			continue
+		}
+		next = append(next, a)
+	}
+	if !removed {
+		return nil
+	}
+	if err := s.saveReleaseVersionArchives(ctx, next); err != nil {
+		return err
+	}
+	s.emit("state:changed", nil)
+	return nil
 }
 
 // BuildReleaseCenterViewFromTasks constructs a pure in-memory ReleaseCenterView (zero Git spawns)
@@ -1953,7 +2183,23 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 	if err != nil {
 		return domain.ReleaseCenterView{}, err
 	}
-	return buildReleaseCenterView(ctx, tasks, refreshGit), nil
+	view := buildReleaseCenterView(ctx, tasks, refreshGit)
+	archives := s.loadReleaseVersionArchives(ctx)
+	if len(archives) > 0 {
+		view.VersionArchives = archives
+		bSet := make(map[string]bool, len(view.Batches)+len(archives))
+		for _, b := range view.Batches {
+			bSet[b] = true
+		}
+		for _, a := range archives {
+			if v := strings.TrimSpace(a.Version); v != "" && !bSet[v] {
+				bSet[v] = true
+				view.Batches = append(view.Batches, v)
+			}
+		}
+		sort.Strings(view.Batches)
+	}
+	return view, nil
 }
 
 func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit bool) domain.ReleaseCenterView {

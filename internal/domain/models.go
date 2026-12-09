@@ -1776,15 +1776,28 @@ type ReleaseItemView struct {
 	Summary         string               `json:"summary,omitempty"`
 }
 
+// ReleaseVersionArchive stores the consolidated release conclusion and audit record archived under a version/batch.
+type ReleaseVersionArchive struct {
+	Version    string    `json:"version"`
+	Conclusion string    `json:"conclusion"`
+	Repos      []string  `json:"repos,omitempty"`
+	TaskIDs    []string  `json:"taskIds,omitempty"`
+	TaskTitles []string  `json:"taskTitles,omitempty"`
+	TaskCount  int       `json:"taskCount"`
+	ReleasedAt time.Time `json:"releasedAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
 // ReleaseCenterView is the complete payload rendered by the Release Center panel and MCP tools.
 type ReleaseCenterView struct {
-	Pending       []ReleaseItemView `json:"pending"`
-	Released      []ReleaseItemView `json:"released"`
-	PendingCount  int               `json:"pendingCount"`
-	BlockedCount  int               `json:"blockedCount"`
-	ReleasedCount int               `json:"releasedCount"`
-	Batches       []string          `json:"batches,omitempty"`
-	CheckedAt     time.Time         `json:"checkedAt"`
+	Pending         []ReleaseItemView       `json:"pending"`
+	Released        []ReleaseItemView       `json:"released"`
+	PendingCount    int                     `json:"pendingCount"`
+	BlockedCount    int                     `json:"blockedCount"`
+	ReleasedCount   int                     `json:"releasedCount"`
+	Batches         []string                `json:"batches,omitempty"`
+	VersionArchives []ReleaseVersionArchive `json:"versionArchives,omitempty"`
+	CheckedAt       time.Time               `json:"checkedAt"`
 }
 
 // ReleaseRepoPlan aggregates the reconciled final deployment plan for one repository/service.
@@ -1907,12 +1920,29 @@ type ParseReleaseCollabTextResult struct {
 
 // MarkReleasedRequest marks one or more pending_prod tasks as released_prod (or reverts them back to pending_prod).
 type MarkReleasedRequest struct {
-	TaskIDs    []string `json:"taskIds"`
-	ReleaseTag string   `json:"releaseTag,omitempty"`
-	Batch      string   `json:"batch,omitempty"`
-	Notes      string   `json:"notes,omitempty"`
-	Revert     bool     `json:"revert,omitempty"` // true = revert released_prod -> pending_prod
-	Remove     bool     `json:"remove,omitempty"` // true = clear release tracking (stage = "")
+	TaskIDs           []string `json:"taskIds"`
+	ReleaseTag        string   `json:"releaseTag,omitempty"`
+	Batch             string   `json:"batch,omitempty"`
+	Notes             string   `json:"notes,omitempty"`
+	ArchiveToVersion  bool     `json:"archiveToVersion,omitempty"`  // true = archive consolidated release conclusion under Batch version
+	ArchiveConclusion string   `json:"archiveConclusion,omitempty"` // consolidated release conclusion text for the version archive
+	Revert            bool     `json:"revert,omitempty"`            // true = revert released_prod -> pending_prod
+	Remove            bool     `json:"remove,omitempty"`            // true = clear release tracking (stage = "")
+}
+
+// UpdateReleaseBatchRequest batch-updates the release version/batch label on one or more tracked release items.
+type UpdateReleaseBatchRequest struct {
+	TaskIDs []string `json:"taskIds"`
+	Batch   string   `json:"batch"` // empty string clears the version/batch
+}
+
+// SaveReleaseVersionArchiveRequest creates or updates the consolidated release conclusion archived under a version.
+type SaveReleaseVersionArchiveRequest struct {
+	Version    string   `json:"version"`
+	Conclusion string   `json:"conclusion"`
+	TaskIDs    []string `json:"taskIds,omitempty"`
+	TaskTitles []string `json:"taskTitles,omitempty"`
+	Repos      []string `json:"repos,omitempty"`
 }
 
 // CreateReleaseDeployTaskRequest creates a new StarHelm task pre-loaded with the reconciled release plan

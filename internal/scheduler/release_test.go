@@ -835,3 +835,79 @@ func TestReleaseForceAIAndCollabAutoDiscovery(t *testing.T) {
 		t.Fatalf("AdoptReleaseCollab #2 without ExternalID must succeed without SQLite UNIQUE collision: a1=%v a2=%v err=%v", a1, a2, err)
 	}
 }
+
+func TestBatchUpdateReleaseBatchAndVersionArchives(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "rel_ver_arch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "rel_v1", ExternalID: "ext_v1", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "需求 A",
+		Release: &domain.ReleaseRecord{
+			Stage: domain.ReleaseStagePendingProd,
+			Repos: []domain.ReleaseRepoEntry{{Name: "bffoona", Branch: "main"}},
+			StagedAt: &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "rel_v2", ExternalID: "ext_v2", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "需求 B",
+		Release: &domain.ReleaseRecord{
+			Stage: domain.ReleaseStagePendingProd,
+			Repos: []domain.ReleaseRepoEntry{{Name: "oona-web", Branch: "main"}},
+			StagedAt: &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	if n, err := sched.BatchUpdateReleaseBatch(ctx, domain.UpdateReleaseBatchRequest{
+		TaskIDs: []string{"rel_v1", "rel_v2"},
+		Batch:   "v1.3.0",
+	}); err != nil || n != 2 {
+		t.Fatalf("BatchUpdateReleaseBatch failed: n=%d err=%v", n, err)
+	}
+	if n, err := sched.MarkTasksReleased(ctx, domain.MarkReleasedRequest{
+		TaskIDs:           []string{"rel_v1"},
+		Batch:             "v1.3.0",
+		ArchiveToVersion:  true,
+		ArchiveConclusion: "第一批 bffoona 发布完成，线上回归通过。",
+	}); err != nil || n != 1 {
+		t.Fatalf("MarkTasksReleased #1 failed: n=%d err=%v", n, err)
+	}
+	if n, err := sched.MarkTasksReleased(ctx, domain.MarkReleasedRequest{
+		TaskIDs:           []string{"rel_v2"},
+		Batch:             "v1.3.0",
+		ArchiveToVersion:  true,
+		ArchiveConclusion: "第二批 oona-web 发布完成。",
+	}); err != nil || n != 1 {
+		t.Fatalf("MarkTasksReleased #2 failed: n=%d err=%v", n, err)
+	}
+	viewAfter, err := sched.ListReleaseCenter(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(viewAfter.VersionArchives) != 1 || viewAfter.VersionArchives[0].Version != "v1.3.0" || viewAfter.VersionArchives[0].TaskCount != 2 {
+		t.Fatalf("unexpected VersionArchives: %+v", viewAfter.VersionArchives)
+	}
+	if !strings.Contains(viewAfter.VersionArchives[0].Conclusion, "第一批") || !strings.Contains(viewAfter.VersionArchives[0].Conclusion, "第二批") {
+		t.Fatalf("expected merged conclusion across waves, got: %q", viewAfter.VersionArchives[0].Conclusion)
+	}
+	if _, err := sched.SaveReleaseVersionArchive(ctx, domain.SaveReleaseVersionArchiveRequest{
+		Version:    "v1.3.0",
+		Conclusion: "v1.3.0 全量发布验收通过。",
+	}); err != nil {
+		t.Fatalf("SaveReleaseVersionArchive failed: %v", err)
+	}
+	if err := sched.DeleteReleaseVersionArchive(ctx, "v1.3.0"); err != nil {
+		t.Fatalf("DeleteReleaseVersionArchive failed: %v", err)
+	}
+	viewFinal, _ := sched.ListReleaseCenter(ctx, false)
+	if len(viewFinal.VersionArchives) != 0 {
+		t.Fatalf("expected archive deleted, got %+v", viewFinal.VersionArchives)
+	}
+}

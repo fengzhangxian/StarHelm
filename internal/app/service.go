@@ -2800,6 +2800,43 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"count": count, "snapshot": snap}, nil
 
+	case "batchUpdateReleaseBatch":
+		var req domain.UpdateReleaseBatchRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		count, err := s.sched.BatchUpdateReleaseBatch(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"count": count, "snapshot": snap}, nil
+
+	case "saveReleaseVersionArchive":
+		var req domain.SaveReleaseVersionArchiveRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		arch, err := s.sched.SaveReleaseVersionArchive(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"archive": arch, "snapshot": snap}, nil
+
+	case "deleteReleaseVersionArchive":
+		var p struct {
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.sched.DeleteReleaseVersionArchive(ctx, p.Version); err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"snapshot": snap}, nil
+
 	case "analyzeReleasePlan":
 		var p struct {
 			TaskIDs []string `json:"taskIds"`
