@@ -26885,18 +26885,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
       refreshSnapshot().then(() => {
-        const inboxTasks = payload.tasks.filter(t => t && t.id && (!t.st || t.st === 'inbox'));
-        if (inboxTasks.length) {
-          // Immediately hide landing rows before flight starts so they never 1-frame flash before flying in
-          if ((document.documentElement.dataset.motion || 'full') === 'full' && !document.querySelector('.modal-layer.open, .dock-overlay.open')) {
-            inboxTasks.slice(0, 3).forEach(t => {
-              const el = document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(t.id)}"]`);
-              if (el) { el.classList.remove('is-fresh'); el.classList.add('is-flight-placeholder'); }
-            });
-          }
-          animateIncomingTaskArrival(inboxTasks, { enqueuedAt: arrivedAt, silentSound: soundPlayed });
+        const liveById = new Map((ui.snap?.tasks || []).map(x => [x.id, x]));
+        const inboxTasks = payload.tasks.filter(t => {
+          if (!t || !t.id) return false;
+          const live = liveById.get(t.id);
+          return live ? live.st === 'inbox' : (!t.st || t.st === 'inbox');
+        });
+        if (!inboxTasks.length) return;
+        // Immediately hide landing rows before flight starts so they never 1-frame flash before flying in
+        if ((document.documentElement.dataset.motion || 'full') === 'full' && !document.querySelector('.modal-layer.open, .dock-overlay.open')) {
+          inboxTasks.slice(0, 3).forEach(t => {
+            const el = document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(t.id)}"]`);
+            if (el) { el.classList.remove('is-fresh'); el.classList.add('is-flight-placeholder'); }
+          });
         }
-        showIncomingToast(payload.tasks, payload.timeoutSec);
+        animateIncomingTaskArrival(inboxTasks, { enqueuedAt: arrivedAt, silentSound: soundPlayed });
+        showIncomingToast(inboxTasks, payload.timeoutSec);
       });
       return;
     }

@@ -2451,21 +2451,23 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		} else {
 			cur.Phase = "已手动完成"
 		}
-		if resID != "" {
-			cur.SourceStatusID = resID
-		}
-		if resName != "" {
-			cur.SourceStatus = resName
-		} else if cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida {
-			cur.SourceStatusID = "completed"
-			cur.SourceStatus = "已完成"
-		} else if cur.Source == domain.SourceYunxiao {
-			if cur.SourceStatus == "" {
-				cur.SourceStatus = "已修复"
+		if canSyncRemote || cur.Source == domain.SourceLocal {
+			if resID != "" {
+				cur.SourceStatusID = resID
 			}
-		} else {
-			cur.SourceStatusID = "done"
-			cur.SourceStatus = "已完成"
+			if resName != "" {
+				cur.SourceStatus = resName
+			} else if cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida {
+				cur.SourceStatusID = "completed"
+				cur.SourceStatus = "已完成"
+			} else if cur.Source == domain.SourceYunxiao {
+				if cur.SourceStatus == "" {
+					cur.SourceStatus = "已修复"
+				}
+			} else {
+				cur.SourceStatusID = "done"
+				cur.SourceStatus = "已完成"
+			}
 		}
 		if note != "" {
 			nowC := time.Now()
@@ -2719,24 +2721,26 @@ func (s *Scheduler) finalizeBatchSubtasks(
 			} else {
 				cur.Phase = "已随批处理完成"
 			}
-			if rID != "" {
-				cur.SourceStatusID = rID
-			}
-			if rName != "" {
-				cur.SourceStatus = rName
-			} else if subTargetStatus == domain.StatusCancelled {
-				cur.SourceStatusID = "cancelled"
-				cur.SourceStatus = "已取消"
-			} else if cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida {
-				cur.SourceStatusID = "completed"
-				cur.SourceStatus = "已完成"
-			} else if cur.Source == domain.SourceYunxiao {
-				if cur.SourceStatus == "" {
-					cur.SourceStatus = "已修复"
+			if (canRemote && wbErr == nil) || cur.Source == domain.SourceLocal {
+				if rID != "" {
+					cur.SourceStatusID = rID
 				}
-			} else {
-				cur.SourceStatusID = "done"
-				cur.SourceStatus = "已完成"
+				if rName != "" {
+					cur.SourceStatus = rName
+				} else if subTargetStatus == domain.StatusCancelled {
+					cur.SourceStatusID = "cancelled"
+					cur.SourceStatus = "已取消"
+				} else if cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida {
+					cur.SourceStatusID = "completed"
+					cur.SourceStatus = "已完成"
+				} else if cur.Source == domain.SourceYunxiao {
+					if cur.SourceStatus == "" {
+						cur.SourceStatus = "已修复"
+					}
+				} else {
+					cur.SourceStatusID = "done"
+					cur.SourceStatus = "已完成"
+				}
 			}
 			if note != "" {
 				cur.WritebackDraft = note

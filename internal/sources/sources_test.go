@@ -2465,3 +2465,73 @@ func TestSyncerReviewReassignedAutoMovesToHandedOff(t *testing.T) {
 			got.Status, got.ManuallyArchived, got.HandedOffTo, got.Phase, got.SourceChanged, got.SourceUpdateMsg)
 	}
 }
+
+func TestLocalOnlyDoneAndPostCloseGraceNeverBounceToIncoming(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+
+	// 1. Local-only completed DingTalk-Dida task (even if legacy code set SourceStatus="已完成", WritebackStatus=none)
+	localDone := domain.Task{
+		ID:              "dt_local_done_1",
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "ext_dt_local_1",
+		SourceProjectID: "proj_1",
+		Title:           "仅本地完成钉钉滴答任务",
+		Status:          domain.StatusDone,
+		Phase:           "已手动完成",
+		SourceStatus:    "已完成",
+		SourceStatusID:  "completed",
+		WritebackStatus: domain.WritebackNone,
+		CompletedAt:     &now,
+		LastSyncedAt:    &now,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	// 2. Just-synced completed Dida task hit 2s later by a stale in-flight sync still reporting "未完成"
+	justClosed := domain.Task{
+		ID:              "dt_just_closed_1",
+		Source:          domain.SourceDida,
+		ExternalID:      "ext_dida_race_1",
+		SourceProjectID: "proj_1",
+		Title:           "刚同步完成遇到竞态的滴答任务",
+		Status:          domain.StatusDone,
+		Phase:           "已流转：已完成",
+		SourceStatus:    "已完成",
+		SourceStatusID:  "completed",
+		WritebackStatus: domain.WritebackSucceeded,
+		CompletedAt:     &now,
+		LastSyncedAt:    &now,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	for _, tk := range []domain.Task{localDone, justClosed} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	ad := &fakeAdapter{
+		id:   "dida365",
+		name: "滴答清单",
+		items: []domain.Task{
+			{Source: domain.SourceDingTalkDida, ExternalID: "ext_dt_local_1", SourceProjectID: "proj_1", Title: localDone.Title, Status: domain.StatusInbox, SourceStatus: "未完成", SourceStatusID: "undone"},
+			{Source: domain.SourceDida, ExternalID: "ext_dida_race_1", SourceProjectID: "proj_1", Title: justClosed.Title, Status: domain.StatusInbox, SourceStatus: "未完成", SourceStatusID: "undone"},
+		},
+	}
+	syncer := NewSyncer(st, ad)
+	_, newlyAdded := syncer.SyncAllWithNew(ctx, domain.DefaultSettings())
+	if len(newlyAdded) != 0 {
+		t.Fatalf("expected 0 incoming/reopened tasks, got %d: %+v", len(newlyAdded), newlyAdded)
+	}
+	for _, id := range []string{localDone.ID, justClosed.ID} {
+		got, _ := st.GetTask(ctx, id)
+		if got == nil || got.Status != domain.StatusDone {
+			t.Fatalf("expected %s to stay StatusDone without bouncing back, got %+v", id, got)
+		}
+	}
+}

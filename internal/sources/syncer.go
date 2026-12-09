@@ -840,15 +840,22 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		metaChanged := metaDiffMsg != ""
 		changed := metaChanged || progressChanged
 
+		// Guard against an in-flight sync race immediately after a task was closed/synced remotely:
+		// never let a stale pre-close snapshot within 30s overwrite the freshly closed SourceStatus or bounce the task back!
+		justClosedGrace := (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) &&
+			cur.CompletedAt != nil && now.Sub(*cur.CompletedAt) >= 0 && now.Sub(*cur.CompletedAt) < 30*time.Second &&
+			!isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID)
 		cur.Source = inc.Source
 		cur.SourceLabel = inc.SourceLabel
 		cur.SourceProject = inc.SourceProject
 		cur.SourceProjectID = inc.SourceProjectID
 		cur.SourceOrgID = inc.SourceOrgID
 		cur.SourceURL = inc.SourceURL
-		cur.SourceStatus = inc.SourceStatus
-		if inc.SourceStatusID != "" {
-			cur.SourceStatusID = inc.SourceStatusID
+		if !justClosedGrace {
+			cur.SourceStatus = inc.SourceStatus
+			if inc.SourceStatusID != "" {
+				cur.SourceStatusID = inc.SourceStatusID
+			}
 		}
 		if inc.SourceWorkItemTypeID != "" {
 			cur.SourceWorkItemTypeID = inc.SourceWorkItemTypeID
@@ -1004,12 +1011,16 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		} else if (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || (cur.Status == domain.StatusArchived && cur.ParentBatchID != "" && !parentBatchActive)) && incStatus == domain.StatusInbox {
 			// Remote source reopened a previously completed/closed task (including batch subtasks & status-only reopens):
 			// automatically return it to StatusInbox and detach ParentBatchID so it re-enters the user's todo list!
+			// Never bounce back a locally-only completed task (WritebackStatus != WritebackSucceeded and no ParentBatchID)
+			// or a task still inside the 20s post-close in-flight sync grace window unless remote shows an explicit reopen status.
 			prevWasClosed := prevSrcStatus == "closed_at_source" ||
 				strings.Contains(prevSrcStatus, "完成") || strings.Contains(prevSrcStatus, "修复") ||
 				strings.Contains(prevSrcStatus, "关闭") || strings.Contains(prevSrcStatus, "取消") ||
 				strings.Contains(prevSrcStatus, "放弃") || strings.Contains(prevSrcStatus, "删除") ||
 				prevSrcStatusID == "completed" || prevSrcStatusID == "done" || prevSrcStatusID == "29" || prevSrcStatusID == "deleted"
-			statusReopened := prevWasClosed && (strings.TrimSpace(inc.SourceStatus) != prevSrcStatus || (inc.SourceStatusID != "" && inc.SourceStatusID != prevSrcStatusID))
+			remoteWasClosedByUs := cur.WritebackStatus == domain.WritebackSucceeded || cur.ParentBatchID != ""
+			statusReopened := prevWasClosed && remoteWasClosedByUs && !justClosedGrace &&
+				(strings.TrimSpace(inc.SourceStatus) != prevSrcStatus || (inc.SourceStatusID != "" && inc.SourceStatusID != prevSrcStatusID))
 			alreadyFlaggedReopen := cur.SourceChanged && strings.Contains(cur.SourceUpdateMsg, "远端已重新打开")
 			explicitReopen := isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID) &&
 				(!isExplicitReopenSourceStatus(prevSrcStatus, prevSrcStatusID) || cur.ParentBatchID != "" || alreadyFlaggedReopen)
