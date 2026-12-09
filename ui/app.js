@@ -5894,6 +5894,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     //    so `` `[foo](https://a.com)` `` stays literal code instead of getting linkified inside backticks!
     let s = String(escapedStr || '').replace(/`([^`\n]{1,320})`(?!\]\()/g, (_, code) => {
       const unescCode = unescHtml(code);
+      if (/^https?:\/\/\S+$/i.test(unescCode)) {
+        return stash(`<span class="t-link is-code-url" data-open-url="${code}">${code}</span>`);
+      }
       if (isLikelyLocalFilePath(unescCode)) {
         const { filePart, isImg } = parseLocalFileRef(unescCode);
         return stash(isImg
@@ -5973,6 +5976,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       s = s.replace(/\u0000TTOK(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
     }
     return s;
+  }
+
+  function calcTermListDepth(indentStr) {
+    const raw = String(indentStr || '');
+    if (!raw) return 0;
+    let cols = 0;
+    for (let i = 0; i < raw.length; i++) {
+      cols += raw[i] === '\t' ? 2 : 1;
+    }
+    return Math.min(4, Math.floor(cols / 2));
+  }
+
+  function renderTermListLineHTML(indentStr, kind, markerHtml, bodyHtml, lineCls) {
+    const depth = calcTermListDepth(indentStr);
+    let mark = markerHtml;
+    if (kind === 'bullet') {
+      const sym = depth === 0 ? '•' : depth === 1 ? '◦' : '▪';
+      mark = `<span class="t-bullet is-d${depth}">${sym}</span>`;
+    }
+    const baseCls = lineCls || 'term-line';
+    return `<div class="${baseCls} t-li is-${kind} is-d${depth}" style="--li-depth:${depth}"><span class="t-li-mark is-${kind}">${mark}</span><span class="t-li-body">${bodyHtml}</span></div>`;
   }
 
   function formatTermLineHTML(rawLine) {
@@ -6102,7 +6126,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const mHead = line.match(/^(\s*)(#{1,6})\s+(.+)$/);
     if (mHead) {
       const lvl = Math.min(4, mHead[2].length);
-      return `<div class="term-line t-md-h t-md-h${lvl}">${esc(mHead[1])}${highlightTermInline(esc(mHead[3]))}</div>`;
+      return `<div class="term-line t-md-h t-md-h${lvl}">${highlightTermInline(esc(mHead[3]))}</div>`;
+    }
+    // Standalone bold section label (e.g. "**交付结果**", "**自主技术决策**")
+    const mBoldHead = line.match(/^\s*\*\*([^*\n。！？!?]{2,40})\*\*\s*[：:]?\s*$/);
+    if (mBoldHead) {
+      return `<div class="term-line t-md-h t-md-h3">${highlightTermInline(esc(mBoldHead[1].trim()))}</div>`;
     }
 
     // Markdown blockquotes inside assistant replies:
@@ -6125,23 +6154,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const mChk = line.match(/^(\s*)[-*]\s+\[([ xX])\]\s+(.*)$/);
     if (mChk) {
       const done = mChk[2].toLowerCase() === 'x';
-      return `<div class="term-line">${esc(mChk[1])}<span class="md-chk${done ? ' is-done' : ''}">${done ? '☑' : '☐'}</span> ${highlightTermInline(esc(mChk[3]))}</div>`;
+      return renderTermListLineHTML(mChk[1], 'chk', `<span class="md-chk${done ? ' is-done' : ''}">${done ? '☑' : '☐'}</span>`, highlightTermInline(esc(mChk[3])));
     }
 
     // Numbered list line inside terminal output (e.g. "  1. 登录后同步...")
     const mNum = line.match(/^(\s*)(\d+\.)(\s+)(.*)$/);
     if (mNum) {
-      return `<div class="term-line">${esc(mNum[1])}<span class="t-num">${esc(mNum[2])}</span>${esc(mNum[3])}${highlightTermInline(esc(mNum[4]))}</div>`;
+      return renderTermListLineHTML(mNum[1], 'num', `<span class="t-num">${esc(mNum[2])}</span>`, highlightTermInline(esc(mNum[4])));
     }
 
-    // Bullet point inside terminal output ("• ...", "- ...", "* ...") — handled BEFORE diff lines so Markdown lists never turn red!
-    const mBul = line.match(/^(\s*)([•])(\s+)(.*)$/);
+    // Bullet point inside terminal output ("• ...", "◦ ...", "▪ ...", "- ...", "* ...") — handled BEFORE diff lines so Markdown lists never turn red!
+    const mBul = line.match(/^(\s*)([•◦▪])(\s+)(.*)$/);
     if (mBul) {
-      return `<div class="term-line">${esc(mBul[1])}<span class="t-bullet">${esc(mBul[2])}</span>${esc(mBul[3])}${highlightTermInline(esc(mBul[4]))}</div>`;
+      return renderTermListLineHTML(mBul[1], 'bullet', '', highlightTermInline(esc(mBul[4])));
     }
     const mMdBul = line.match(/^(\s*)([-*])\s+(\S.*)$/);
     if (mMdBul) {
-      return `<div class="term-line">${esc(mMdBul[1])}<span class="t-bullet">•</span> ${highlightTermInline(esc(mMdBul[3]))}</div>`;
+      return renderTermListLineHTML(mMdBul[1], 'bullet', '', highlightTermInline(esc(mMdBul[3])));
     }
 
     // Unified diff lines (skip prose bullets, numeric deltas like +1 / -10%, and CLI flags like -v / -rf / -Xmx2g)
@@ -7272,13 +7301,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const body = quoteInnerLines.map(ln => {
       const tr = ln.trim();
       if (!tr) return '<div class="term-quote-gap"></div>';
-      const mBul = ln.match(/^(\s*)([-*•])\s+(.*)$/);
+      const mBul = ln.match(/^(\s*)([-*•◦▪])\s+(.*)$/);
       if (mBul) {
-        return `<div class="term-quote-line">${esc(mBul[1])}<span class="t-bullet">•</span> ${highlightTermInline(esc(mBul[3]))}</div>`;
+        return renderTermListLineHTML(mBul[1], 'bullet', '', highlightTermInline(esc(mBul[3])), 'term-quote-line');
       }
       const mNum = ln.match(/^(\s*)(\d+\.)\s+(.*)$/);
       if (mNum) {
-        return `<div class="term-quote-line">${esc(mNum[1])}<span class="t-num">${esc(mNum[2])}</span> ${highlightTermInline(esc(mNum[3]))}</div>`;
+        return renderTermListLineHTML(mNum[1], 'num', `<span class="t-num">${esc(mNum[2])}</span>`, highlightTermInline(esc(mNum[3])), 'term-quote-line');
       }
       return `<div class="term-quote-line">${highlightTermInline(esc(ln))}</div>`;
     }).join('');
