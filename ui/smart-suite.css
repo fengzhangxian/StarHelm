@@ -1835,7 +1835,7 @@ body.has-open-modal .activity-pop {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 4px 4px 6px;
+  padding: 4px 12px 6px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -1976,20 +1976,56 @@ body.has-open-modal .activity-pop {
   background: rgba(239, 68, 68, 0.05);
 }
 
+.sm-rel-card-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: start;
+}
+
+.sm-rel-card-gutter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.sm-rel-card-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .sm-rel-card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+  min-height: 24px;
 }
 
 .sm-rel-card-title-row {
   display: flex;
   align-items: center;
   gap: 7px;
-  flex-wrap: wrap;
   min-width: 0;
   flex: 1;
+}
+
+.sm-rel-card-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sm-rel-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 .sm-rel-exp-btn {
@@ -2009,7 +2045,22 @@ body.has-open-modal .activity-pop {
 .sm-rel-exp-btn:hover { background: var(--hover-rgba, rgba(255, 255, 255, 0.07)); color: var(--text-1); }
 .sm-rel-exp-btn .sm-rel-chev { transition: transform 0.15s ease; }
 .sm-rel-exp-btn.is-open .sm-rel-chev { transform: rotate(90deg); color: var(--accent-text, var(--accent)); }
-.sm-rel-exp-spacer { width: 20px; height: 20px; flex-shrink: 0; }
+.sm-rel-exp-dot {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.sm-rel-exp-dot::before {
+  content: '';
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--text-3);
+  opacity: 0.42;
+}
 
 .sm-rel-cb {
   width: 14px;
@@ -2029,6 +2080,14 @@ body.has-open-modal .activity-pop {
   text-align: left;
   cursor: pointer;
   line-height: 1.35;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sm-rel-card.is-expanded .sm-rel-title-btn {
+  white-space: normal;
+  overflow: visible;
 }
 
 .sm-rel-title-btn:hover {
@@ -2048,6 +2107,7 @@ body.has-open-modal .activity-pop {
   font-size: 10.8px;
   line-height: 1.4;
   cursor: pointer;
+  flex-shrink: 0;
   transition: border-color 0.12s ease, color 0.12s ease;
 }
 .sm-rel-ticket-pill:hover { border-color: var(--accent-border); color: var(--accent-text, var(--accent)); }
@@ -2056,15 +2116,16 @@ body.has-open-modal .activity-pop {
   font-size: 11px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+  min-width: 68px;
+  text-align: right;
+  flex-shrink: 0;
 }
 
 .sm-rel-card-meta {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
+  gap: 6px 8px;
   flex-wrap: wrap;
-  padding-left: 27px;
 }
 
 .sm-rel-factors {
@@ -2140,7 +2201,6 @@ body.has-open-modal .activity-pop {
 
 .sm-rel-card-details {
   margin-top: 2px;
-  padding-left: 27px;
   display: flex;
   flex-direction: column;
   gap: 8px;

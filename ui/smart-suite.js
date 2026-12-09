@@ -5654,30 +5654,38 @@
 
     return `
       <div class="sm-rel-card${blocked ? ' is-blocked' : ''}${checked ? ' is-selected' : ''}${isExpanded ? ' is-expanded' : ''}" data-sm-rel-card="${esc(it.taskId)}">
-        <div class="sm-rel-card-top">
-          <div class="sm-rel-card-title-row">
+        <div class="sm-rel-card-grid">
+          <div class="sm-rel-card-gutter">
             ${!isReleased ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${blocked ? 'disabled title="该任务正在返工/重开中"' : ''} />` : ''}
             ${hasDetails
               ? `<button type="button" class="sm-rel-exp-btn${isExpanded ? ' is-open' : ''}" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${isExpanded ? '收起详情' : '展开详情'}" aria-label="${isExpanded ? '收起详情' : '展开详情'}">${icoChev}</button>`
-              : `<span class="sm-rel-exp-spacer" aria-hidden="true"></span>`}
-            <button type="button" class="sm-rel-title-btn" ${hasDetails ? `data-sm-rel-toggle-expand="${esc(it.taskId)}"` : `data-sm-rel-context="${esc(it.taskId)}"`} title="${hasDetails ? '点击展开/收起变更明细' : '查看上下文'}">${esc(it.title)}</button>
-            ${inlineTicketHTML}
-            ${statusPills.join('')}
-            ${timeStr ? `<span class="sm-rel-time">${esc(timeStr)}</span>` : ''}
+              : `<span class="sm-rel-exp-dot" aria-hidden="true"></span>`}
           </div>
-          <div class="sm-rel-card-acts">
-            ${!isReleased
-              ? `<button type="button" class="sm-rel-row-btn is-ok" data-sm-rel-mark-one="${esc(it.taskId)}" title="标记已发生产" ${blocked ? 'disabled' : ''}>${icoCheck}<span>已发</span></button>`
-              : `<button type="button" class="sm-rel-row-btn" data-sm-rel-revert="${esc(it.taskId)}" title="撤回至待发布">${icoRevert}<span>撤回</span></button>`}
-            <button type="button" class="sm-rel-icon-btn sm-rel-more-btn" data-sm-rel-more="${esc(it.taskId)}" data-sm-rel-more-released="${isReleased ? '1' : '0'}" title="更多操作" aria-label="更多操作">${icoMore}</button>
+          <div class="sm-rel-card-main">
+            <div class="sm-rel-card-top">
+              <div class="sm-rel-card-title-row">
+                <button type="button" class="sm-rel-title-btn" ${hasDetails ? `data-sm-rel-toggle-expand="${esc(it.taskId)}"` : `data-sm-rel-context="${esc(it.taskId)}"`} title="${esc(it.title)}">${esc(it.title)}</button>
+                ${inlineTicketHTML}
+              </div>
+              <div class="sm-rel-card-right">
+                ${statusPills.length ? `<div class="sm-rel-card-badges">${statusPills.join('')}</div>` : ''}
+                ${timeStr ? `<span class="sm-rel-time">${esc(timeStr)}</span>` : ''}
+                <div class="sm-rel-card-acts">
+                  ${!isReleased
+                    ? `<button type="button" class="sm-rel-row-btn is-ok" data-sm-rel-mark-one="${esc(it.taskId)}" title="标记已发生产" ${blocked ? 'disabled' : ''}>${icoCheck}<span>已发</span></button>`
+                    : `<button type="button" class="sm-rel-row-btn" data-sm-rel-revert="${esc(it.taskId)}" title="撤回至待发布">${icoRevert}<span>撤回</span></button>`}
+                  <button type="button" class="sm-rel-icon-btn sm-rel-more-btn" data-sm-rel-more="${esc(it.taskId)}" data-sm-rel-more-released="${isReleased ? '1' : '0'}" title="更多操作" aria-label="更多操作">${icoMore}</button>
+                </div>
+              </div>
+            </div>
+            ${(repoRows || factorPills.length) ? `
+              <div class="sm-rel-card-meta">
+                ${repoRows ? `<div class="sm-rel-repos">${repoRows}</div>` : ''}
+                ${factorPills.length ? `<div class="sm-rel-factors">${factorPills.join('')}</div>` : ''}
+              </div>` : ''}
+            ${detailsHTML}
           </div>
         </div>
-        ${(repoRows || factorPills.length) ? `
-          <div class="sm-rel-card-meta">
-            ${repoRows ? `<div class="sm-rel-repos">${repoRows}</div>` : ''}
-            ${factorPills.length ? `<div class="sm-rel-factors">${factorPills.join('')}</div>` : ''}
-          </div>` : ''}
-        ${detailsHTML}
       </div>`;
   }
 
