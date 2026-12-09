@@ -1263,9 +1263,19 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 		return nil, errors.New("任务不存在")
 	}
 	if stage == domain.ReleaseStageNone {
+		// Synthetic manual/adopted collab release entries (`rel_*`) have no standalone task identity outside Release Center:
+		// delete them cleanly instead of leaving ghost "待发生产" tasks in History.
+		if t.Release != nil && t.Release.ManualEntry && strings.HasPrefix(t.ID, "rel_") {
+			if del, dErr := s.deleteTaskCore(ctx, id); dErr == nil && del != nil {
+				s.cleanupReferencesAfterDelete(ctx, []*domain.Task{del})
+				s.refreshTrayBadge(ctx)
+				s.emit("state:changed", nil)
+			}
+			return nil, nil
+		}
 		mutated := false
 		_, err = s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
-			if cur.Release == nil {
+			if cur.Release == nil || relIsDeployOrVerifyTask(cur.Release) {
 				return false, nil
 			}
 			cur.Release = nil
@@ -1591,6 +1601,9 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 	fullFormSave := req.Repos != nil && req.Configs != nil && req.Migrations != nil
 
 	updated, err := s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
+		if relIsDeployOrVerifyTask(cur.Release) {
+			return false, errors.New("发版/核对任务本身不能加入待发生产清单")
+		}
 		var base domain.ReleaseRecord
 		if autoExtracted != nil && (req.AutoExtract || cur.Release == nil) {
 			base = *autoExtracted
@@ -1796,11 +1809,24 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 	}
 	now := time.Now().UTC()
 	changedCount := 0
+	var deletedManuals []*domain.Task
 	for _, id := range ids {
 		if req.Remove {
+			if pre, pErr := s.store.GetTask(ctx, id); pErr == nil && pre != nil {
+				if relIsDeployOrVerifyTask(pre.Release) {
+					continue
+				}
+				if pre.Release != nil && pre.Release.ManualEntry && strings.HasPrefix(pre.ID, "rel_") {
+					if del, dErr := s.deleteTaskCore(ctx, id); dErr == nil && del != nil {
+						deletedManuals = append(deletedManuals, del)
+						changedCount++
+					}
+					continue
+				}
+			}
 			mutated := false
 			_, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
-				if cur.Release == nil {
+				if cur.Release == nil || relIsDeployOrVerifyTask(cur.Release) {
 					return false, nil
 				}
 				cur.Release = nil
@@ -1816,12 +1842,18 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 		if req.Revert {
 			mutated := false
 			_, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
-				if cur.Release == nil {
+				if cur.Release == nil || relIsDeployOrVerifyTask(cur.Release) {
 					return false, nil
 				}
 				cur.Release.Stage = domain.ReleaseStagePendingProd
 				cur.Release.ReleasedAt = nil
 				cur.Release.DirectProd = false
+				if cur.Status != domain.StatusDone && cur.Status != domain.StatusArchived && cur.Status != domain.StatusReview {
+					cur.Release.Blocked = true
+					if strings.TrimSpace(cur.Release.BlockedReason) == "" {
+						cur.Release.BlockedReason = "任务尚未完成"
+					}
+				}
 				if cur.Release.StagedAt == nil {
 					cur.Release.StagedAt = &now
 				}
@@ -1844,6 +1876,9 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 		// Mark released_prod — pre-extract only if task has no Release record yet.
 		var autoRec *domain.ReleaseRecord
 		if pre, pErr := s.store.GetTask(ctx, id); pErr == nil && pre != nil {
+			if relIsDeployOrVerifyTask(pre.Release) {
+				continue
+			}
 			if pre.Release == nil {
 				b := s.buildAutoReleaseManifest(ctx, *pre, nil)
 				autoRec = &b
@@ -1853,6 +1888,9 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 		}
 		mutated := false
 		_, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+			if relIsDeployOrVerifyTask(cur.Release) {
+				return false, nil
+			}
 			var base domain.ReleaseRecord
 			if cur.Release != nil {
 				base = *cur.Release
@@ -1892,6 +1930,10 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 		if uErr == nil && mutated {
 			changedCount++
 		}
+	}
+	if len(deletedManuals) > 0 {
+		s.cleanupReferencesAfterDelete(ctx, deletedManuals)
+		s.refreshTrayBadge(ctx)
 	}
 	if changedCount > 0 {
 		s.emit("state:changed", nil)

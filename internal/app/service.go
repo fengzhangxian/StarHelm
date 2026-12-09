@@ -1478,8 +1478,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if closedTask, gErr := s.store.GetTask(ctx, p.TaskID); gErr == nil && closedTask != nil &&
 				closedTask.Status != domain.StatusCancelled &&
 				(closedTask.Release == nil || (len(closedTask.Release.SourceTaskIDs) == 0 && closedTask.Release.DeployMode == "")) {
-				if _, stErr := s.sched.StageTaskReleaseFast(ctx, p.TaskID, p.ReleaseStage, p.ReleaseBatch, p.ReleaseNotes, p.DirectProd); stErr != nil {
-					return nil, stErr
+				effStage := p.ReleaseStage
+				if strings.EqualFold(string(effStage), "none") {
+					effStage = domain.ReleaseStageNone
+				}
+				if effStage != domain.ReleaseStageNone || (closedTask.Release != nil && closedTask.Release.Stage != "") {
+					if _, stErr := s.sched.StageTaskReleaseFast(ctx, p.TaskID, effStage, p.ReleaseBatch, p.ReleaseNotes, p.DirectProd); stErr != nil {
+						return nil, stErr
+					}
 				}
 			}
 		}
@@ -1882,12 +1888,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if accTask, gErr := s.store.GetTask(ctx, p.TaskID); gErr == nil && accTask != nil &&
 				accTask.Status != domain.StatusCancelled &&
 				(accTask.Release == nil || (len(accTask.Release.SourceTaskIDs) == 0 && accTask.Release.DeployMode == "")) {
-				if rec, stErr := s.sched.StageTaskReleaseFast(ctx, p.TaskID, p.ReleaseStage, p.ReleaseBatch, p.ReleaseNotes, p.DirectProd); stErr == nil {
-					releaseRec = rec
-				} else if hint == "" {
-					hint = "已验收，但更新待发清单失败：" + stErr.Error()
-				} else {
-					hint += "；更新待发清单失败：" + stErr.Error()
+				effStage := p.ReleaseStage
+				if strings.EqualFold(string(effStage), "none") {
+					effStage = domain.ReleaseStageNone
+				}
+				if effStage != domain.ReleaseStageNone || (accTask.Release != nil && accTask.Release.Stage != "") {
+					if rec, stErr := s.sched.StageTaskReleaseFast(ctx, p.TaskID, effStage, p.ReleaseBatch, p.ReleaseNotes, p.DirectProd); stErr == nil {
+						releaseRec = rec
+					} else if hint == "" {
+						hint = "已验收，但更新待发清单失败：" + stErr.Error()
+					} else {
+						hint += "；更新待发清单失败：" + stErr.Error()
+					}
 				}
 			}
 		}

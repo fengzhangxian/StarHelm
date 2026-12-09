@@ -30,8 +30,10 @@ var (
 		}
 		return &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}
 	}()
-	mcpSessionCacheMu sync.Mutex
-	mcpSessionCache   = map[string]cachedMCPSession{}
+	mcpSessionCacheMu  sync.Mutex
+	mcpSessionCache    = map[string]cachedMCPSession{}
+	mcpSessionInitMu   sync.Mutex
+	mcpSessionInitLock = map[string]*sync.Mutex{}
 )
 
 type cachedMCPSession struct {
@@ -39,7 +41,18 @@ type cachedMCPSession struct {
 	updatedAt time.Time
 }
 
-const mcpSessionCacheTTL = 3 * time.Minute
+const mcpSessionCacheTTL = 12 * time.Minute
+
+func getMCPSessionInitMutex(key string) *sync.Mutex {
+	mcpSessionInitMu.Lock()
+	defer mcpSessionInitMu.Unlock()
+	m := mcpSessionInitLock[key]
+	if m == nil {
+		m = &sync.Mutex{}
+		mcpSessionInitLock[key] = m
+	}
+	return m
+}
 
 func mcpSessionCacheKey(endpoint, bearer string, headers map[string]string) string {
 	if len(headers) == 0 {
@@ -313,6 +326,23 @@ func (c *MCPClient) ensureSession(ctx context.Context) error {
 	if sid != "" {
 		return nil
 	}
+	// Serialize initialize handshakes per endpoint/credential tuple across ephemeral clients (eliminates 4x thundering herd).
+	epMu := getMCPSessionInitMutex(mcpSessionCacheKey(c.endpoint, c.bearer, c.headers))
+	epMu.Lock()
+	defer epMu.Unlock()
+	c.mu.Lock()
+	if c.sessionID == "" {
+		if cached := loadCachedMCPSession(c.endpoint, c.bearer, c.headers); cached != "" {
+			c.sessionID = cached
+			c.seededSID = cached
+			c.mu.Unlock()
+			return nil
+		}
+	} else {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
 	c.initMu.Lock()
 	defer c.initMu.Unlock()
 	return c.ensureSessionLocked(ctx)
@@ -365,6 +395,8 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		// Drain remaining error body (up to 16KB) so HTTP/1.1 keep-alive connection stays reusable.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16384))
 		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 404 {
 			c.mu.Lock()
 			badSID := c.sessionID

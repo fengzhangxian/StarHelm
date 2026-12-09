@@ -1240,12 +1240,14 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 			}
 		}
 
+		convSucceeded := 0
 		processConvMessages := func(baseKind, cid, convName string) {
 			convMsgs, mErr := sources.FetchDingTalkContextMessagesErr(ctx, cfg, cid, convName, 15, sinceConv)
 			if mErr != nil {
 				convFetchErr = true
 				return
 			}
+			convSucceeded++
 			// Collect oldest -> newest, then coalesce consecutive same-sender burst messages into one triage turn!
 			var queued []dingTalkQueuedEvent
 			for i := len(convMsgs) - 1; i >= 0; i-- {
@@ -1311,7 +1313,16 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 					continue
 				}
 				checkedGroupNames[gName] = true
-				processConvMessages("group", "", gName)
+				// Reuse known CID from recentConvs when available to avoid slow --group name lookups.
+				matchedCID := ""
+				for _, rc := range recentConvs {
+					if rc.Type == "group" && strings.EqualFold(strings.TrimSpace(rc.Name), gName) && rc.CID != "" {
+						matchedCID = rc.CID
+						checkedGroupCIDs[rc.CID] = true
+						break
+					}
+				}
+				processConvMessages("group", matchedCID, gName)
 			}
 			checkedActiveGroups := 0
 			for _, conv := range recentConvs {
@@ -1354,7 +1365,9 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 			}
 		}
 
-		if !convFetchErr {
+		// Advance cursor unless EVERY attempted conversation failed (prevents one renamed/stale watch group
+		// from freezing the cursor into a permanent 72-hour, 47-subprocess storm).
+		if !convFetchErr || convSucceeded > 0 {
 			_ = w.sched.store.SetKV(ctx, dtFallbackCursorConvKVKey, now.Format(time.RFC3339))
 			_ = w.sched.store.SetKV(ctx, dtFallbackCursorKVKey, now.Format(time.RFC3339))
 		}
@@ -1693,18 +1706,6 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			Status:          domain.StatusInbox,
 			Phase:           "钉钉待办",
 		}
-		if cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" {
-			if created, err := w.sched.syncer.CreateRemoteTask(ctx, cfg, "dida365", task); err == nil && created.ExternalID != "" {
-				task.ExternalID = created.ExternalID
-				task.SourceProjectID = created.SourceProjectID
-				task.SourceURL = created.SourceURL
-			} else if err != nil {
-				w.appendLog(domain.DingTalkIntakeLog{
-					Time: nowStr, Channel: ch, Sender: sender, Action: "sync_warn",
-					Summary: fmt.Sprintf("滴答同步失败（已保留本地待办）：%v", err), Engine: engine,
-				})
-			}
-		}
 		if err := w.sched.store.SaveTask(ctx, task); err != nil {
 			w.mu.Lock()
 			w.lastError = "保存钉钉待办失败: " + err.Error()
@@ -1728,6 +1729,30 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 			TimeoutSec:  cfg.IncomingToastSec,
 			SoundPlayed: played,
 		})
+		// Mirror to Dida365 asynchronously so incoming DingTalk tasks appear in StarHelm within milliseconds
+		// instead of blocking 10-20s on remote Dida365 MCP creation.
+		if cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" {
+			taskCopy := task
+			cfgCopy := cfg
+			go func() {
+				rCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				if created, err := w.sched.syncer.CreateRemoteTask(rCtx, cfgCopy, "dida365", taskCopy); err == nil && created.ExternalID != "" {
+					_, _ = w.sched.store.UpdateTask(rCtx, taskCopy.ID, func(cur *domain.Task) (bool, error) {
+						cur.ExternalID = created.ExternalID
+						cur.SourceProjectID = created.SourceProjectID
+						cur.SourceURL = created.SourceURL
+						return true, nil
+					})
+					w.sched.emit("state:changed", nil)
+				} else if err != nil {
+					w.appendLog(domain.DingTalkIntakeLog{
+						Time: time.Now().Format("15:04:05"), Channel: ch, Sender: sender, Action: "sync_warn",
+						Summary: fmt.Sprintf("滴答同步失败（已保留本地待办）：%v", err), Engine: engine,
+					})
+				}
+			}()
+		}
 		return true
 
 	case "progress":

@@ -19,8 +19,9 @@ type Syncer struct {
 	store    *store.Store
 	adapters []SourceAdapter
 
-	mu       sync.RWMutex
-	statuses map[string]domain.SourceStatus
+	mu                   sync.RWMutex
+	statuses             map[string]domain.SourceStatus
+	missingInspectCursor map[string]int
 }
 
 func NewSyncer(st *store.Store, adapters ...SourceAdapter) *Syncer {
@@ -28,9 +29,10 @@ func NewSyncer(st *store.Store, adapters ...SourceAdapter) *Syncer {
 		adapters = []SourceAdapter{&DidaAdapter{}, &YunxiaoAdapter{}}
 	}
 	return &Syncer{
-		store:    st,
-		adapters: adapters,
-		statuses: map[string]domain.SourceStatus{},
+		store:                st,
+		adapters:             adapters,
+		statuses:             map[string]domain.SourceStatus{},
+		missingInspectCursor: map[string]int{},
 	}
 }
 
@@ -140,6 +142,13 @@ func (s *Syncer) SyncByID(ctx context.Context, cfg domain.AppSettings, adapterID
 
 // SyncByIDWithNew synchronizes one specific source adapter and returns newly inserted tasks.
 func (s *Syncer) SyncByIDWithNew(ctx context.Context, cfg domain.AppSettings, adapterID string) (domain.SourceStatus, []domain.Task, bool) {
+	st, added, _, ok := s.SyncByIDWithChanges(ctx, cfg, adapterID)
+	return st, added, ok
+}
+
+// SyncByIDWithChanges synchronizes one specific source adapter and returns newly inserted tasks plus total mutated task count
+// so callers emit UI state updates even when external edits/status transitions happen in-place without changing ItemCount.
+func (s *Syncer) SyncByIDWithChanges(ctx context.Context, cfg domain.AppSettings, adapterID string) (domain.SourceStatus, []domain.Task, int, bool) {
 	for _, a := range s.adapters {
 		if a.ID() == adapterID {
 			if a.ID() == "yunxiao" && !cfg.EffectiveFeatures().YunxiaoSource {
@@ -147,23 +156,23 @@ func (s *Syncer) SyncByIDWithNew(ctx context.Context, cfg domain.AppSettings, ad
 				s.mu.Lock()
 				s.statuses[a.ID()] = st
 				s.mu.Unlock()
-				return st, nil, true
+				return st, nil, 0, true
 			}
 			if isBuiltInSourceAdapter(a) && !IsSourceConfigured(cfg, a.ID()) {
 				st := domain.SourceStatus{ID: a.ID(), Name: a.Name(), Unconfigured: true, Detail: "未接入（可选，纯本地待办模式可直接正常使用）"}
 				s.mu.Lock()
 				s.statuses[a.ID()] = st
 				s.mu.Unlock()
-				return st, nil, true
+				return st, nil, 0, true
 			}
-			st, added := s.syncOne(ctx, cfg, a)
+			st, added, mutated := s.syncOneWithChanges(ctx, cfg, a)
 			s.mu.Lock()
 			s.statuses[a.ID()] = st
 			s.mu.Unlock()
-			return st, added, true
+			return st, added, mutated, true
 		}
 	}
-	return domain.SourceStatus{}, nil, false
+	return domain.SourceStatus{}, nil, 0, false
 }
 
 // CreateRemoteTask pushes a newly created StarHelm task to Dida365 or Yunxiao when two-way sync is requested.
@@ -479,14 +488,20 @@ func (s *Syncer) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings
 }
 
 func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAdapter) (domain.SourceStatus, []domain.Task) {
+	st, added, _ := s.syncOneWithChanges(ctx, cfg, a)
+	return st, added
+}
+
+func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings, a SourceAdapter) (domain.SourceStatus, []domain.Task, int) {
 	st := domain.SourceStatus{ID: a.ID(), Name: a.Name()}
 	res, err := a.FetchOpen(ctx, cfg)
 	if err != nil {
 		st.Ready = false
 		st.LastError = err.Error()
 		st.Reason = err.Error()
-		return st, nil
+		return st, nil, 0
 	}
+	mutatedCount := 0
 
 	// Pre-load existing tasks (Yunxiao only) to:
 	// 1) Protect collaboration-only split subtasks (assigned to colleagues) from polluting the user's inbox.
@@ -563,33 +578,42 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 				// Still assigned to a colleague: do NOT import into user's inbox; update parent traceability only when changed.
 				if splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, "") {
 					s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, "", nowSync)
+					mutatedCount++
 				}
 				continue
 			}
 			// Reassigned to ME on Yunxiao -> let upsertIncoming import it into inbox and link parent.SplitChildren[].LocalTaskID!
-			created, saved, err := s.upsertIncoming(ctx, incoming)
+			created, mutated, saved, err := s.upsertIncomingDetailed(ctx, incoming)
 			if err != nil {
 				st.LastError = err.Error()
 			} else {
+				if mutated {
+					mutatedCount++
+				}
 				if created && saved.Status == domain.StatusInbox {
 					newlyAdded = append(newlyAdded, saved)
 				}
 				if splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID) {
 					s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
+					mutatedCount++
 				}
 			}
 			continue
 		}
-		created, saved, err := s.upsertIncoming(ctx, incoming)
+		created, mutated, saved, err := s.upsertIncomingDetailed(ctx, incoming)
 		if err != nil {
 			st.LastError = err.Error()
 		} else {
+			if mutated {
+				mutatedCount++
+			}
 			if created && saved.Status == domain.StatusInbox {
 				newlyAdded = append(newlyAdded, saved)
 			}
 			// Also sync fresh Yunxiao status/serial/assignee back to parent.SplitChildren when changed!
 			if parentID, ok := allParentByYXID[extID]; ok && splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID) {
 				s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
+				mutatedCount++
 			}
 		}
 	}
@@ -653,10 +677,17 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 			}
 			switch ex.Status {
 			case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
-				// Skip already-verified tasks unless they still carry a legacy vague "closed_at_source" placeholder
+				// Keep verifying missing active tasks unless already confirmed terminally closed/deleted
+				// (or already noted as reassigned while actively running/queued; idle review/paused/shelved tasks
+				// with legacy reassignment notices must still be re-verified so they auto-move into 已转交!).
+				isActiveExecuting := ex.Status == domain.StatusRunning || ex.Status == domain.StatusNeedsMe || ex.Status == domain.StatusQueued
+				alreadyTerminalNotice := ex.SourceChanged && ((isActiveExecuting && strings.Contains(ex.SourceUpdateMsg, "已转派给")) ||
+					strings.Contains(ex.SourceUpdateMsg, "已删除") ||
+					strings.Contains(ex.SourceUpdateMsg, "来源侧已完成") ||
+					strings.Contains(ex.SourceUpdateMsg, "已标记为「"))
 				needsVerify := ex.SourceStatus == "closed_at_source" ||
 					strings.Contains(ex.SourceUpdateMsg, "已完成或已删除") ||
-					!ex.SourceChanged
+					!alreadyTerminalNotice
 				if needsVerify {
 					missingActive = append(missingActive, ex)
 				}
@@ -675,13 +706,26 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 		}
 
 		if insp, ok := a.(MissingTaskInspector); ok {
-			// Actively verify exact remote state (up to 12 items per cycle, active tasks prioritized first)
+			// Actively verify exact remote state (up to 12 items per cycle, active tasks prioritized first,
+			// with round-robin rotation across overflow so >12 missing tasks never starve permanently).
 			ordered := append(missingActive, missingOther...)
 			if len(ordered) > 12 {
-				ordered = ordered[:12]
+				s.mu.Lock()
+				cur := s.missingInspectCursor[a.ID()]
+				if cur < 0 || cur >= len(ordered) {
+					cur = 0
+				}
+				picked := make([]domain.Task, 0, 12)
+				for k := 0; k < 12; k++ {
+					picked = append(picked, ordered[(cur+k)%len(ordered)])
+				}
+				s.missingInspectCursor[a.ID()] = (cur + 12) % len(ordered)
+				s.mu.Unlock()
+				ordered = picked
 			}
 			sem := make(chan struct{}, 4)
 			var wg sync.WaitGroup
+			var inspMu sync.Mutex
 			for _, ex := range ordered {
 				wg.Add(1)
 				sem <- struct{}{}
@@ -691,12 +735,18 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 					info := insp.InspectMissingTask(ctx, cfg, task)
 					parentID := allParentByYXID[strings.TrimSpace(task.ExternalID)]
 					s.applyRemoteInspection(ctx, task.ID, a.Name(), info, parentID)
+					if info.Kind != RemoteStateUnknown && info.Kind != RemoteStateOpen {
+						inspMu.Lock()
+						mutatedCount++
+						inspMu.Unlock()
+					}
 				}(ex)
 			}
 			wg.Wait()
 		} else {
 			for _, ex := range append(missingActive, missingOther...) {
 				s.handleSourceClosed(ctx, ex.ID, a.Name())
+				mutatedCount++
 			}
 		}
 	}
@@ -710,7 +760,7 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 	} else {
 		st.Detail = fmt.Sprintf("部分项目同步异常 · 已获取 %d 项（未触发误归档）", len(res.Tasks))
 	}
-	return st, newlyAdded
+	return st, newlyAdded, mutatedCount
 }
 
 func isExplicitReopenSourceStatus(name, id string) bool {
@@ -724,15 +774,20 @@ func isExplicitReopenSourceStatus(name, id string) bool {
 }
 
 func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, domain.Task, error) {
+	created, _, saved, err := s.upsertIncomingDetailed(ctx, inc)
+	return created, saved, err
+}
+
+func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (bool, bool, domain.Task, error) {
 	existing, err := s.store.FindByExternalID(ctx, inc.Source, inc.ExternalID)
 	if err != nil {
-		return false, domain.Task{}, err
+		return false, false, domain.Task{}, err
 	}
 	now := time.Now().UTC()
 	if existing == nil {
 		if inc.Source != domain.SourceLocal && strings.TrimSpace(inc.ExternalID) != "" {
 			if deleted, dErr := s.store.IsExternalTaskDeleted(ctx, inc.Source, inc.ExternalID); dErr == nil && deleted {
-				return false, domain.Task{}, nil
+				return false, false, domain.Task{}, nil
 			}
 		}
 		if inc.ID == "" {
@@ -745,9 +800,9 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 		inc.UpdatedAt = now
 		inc.LastSyncedAt = &now
 		if err := s.store.SaveTask(ctx, inc); err != nil {
-			return false, domain.Task{}, err
+			return false, false, domain.Task{}, err
 		}
-		return true, inc, nil
+		return true, true, inc, nil
 	}
 
 	parentBatchActive := false
@@ -763,6 +818,7 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 	reopenedToInbox := false
 	reopenedParentBatchID := ""
 	reopenedParentReason := ""
+	didMutate := false
 	// Use atomic SQLite transaction so sync never clobbers Status/SessionID/Summary/Files written by a running agent!
 	updated, err := s.store.UpdateTask(ctx, existing.ID, func(cur *domain.Task) (bool, error) {
 		hadSyncedBefore := cur.LastSyncedAt != nil
@@ -1043,10 +1099,11 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 		if hadSyncedBefore && bytes.Equal(beforeBytes, afterBytes) {
 			return false, nil
 		}
+		didMutate = true
 		return true, nil
 	})
 	if err != nil || updated == nil {
-		return false, domain.Task{}, err
+		return false, false, domain.Task{}, err
 	}
 	if reopenedToInbox {
 		// Clear stale idempotency keys so completing this reopened task again actually writes back to Dida365/Yunxiao!
@@ -1063,7 +1120,7 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			return true, nil
 		})
 	}
-	return reopenedToInbox, *updated, nil
+	return reopenedToInbox, didMutate, *updated, nil
 }
 
 // SourceUpdateSignature returns a deterministic fingerprint of a task's remote source fields so dismissing
@@ -1372,12 +1429,43 @@ func AppendSourceNoticeEvent(t *domain.Task, kind, statusName, assignee, msg str
 	}
 }
 
+// InspectSingleTask queries the source adapter for one task's authoritative remote state
+// (used immediately after an agent turn mentions reassigning/transferring a Yunxiao work item)
+// and applies the verified transition without waiting for the next poll cycle.
+func (s *Syncer) InspectSingleTask(ctx context.Context, cfg domain.AppSettings, taskID string) (bool, RemoteTaskInspection) {
+	if s == nil || s.store == nil || strings.TrimSpace(taskID) == "" {
+		return false, RemoteTaskInspection{}
+	}
+	task, err := s.store.GetTask(ctx, taskID)
+	if err != nil || task == nil || strings.TrimSpace(task.ExternalID) == "" {
+		return false, RemoteTaskInspection{}
+	}
+	var target SourceAdapter
+	for _, a := range s.adapters {
+		if string(task.Source) == a.ID() {
+			target = a
+			break
+		}
+	}
+	if target == nil {
+		return false, RemoteTaskInspection{}
+	}
+	inspector, ok := target.(MissingTaskInspector)
+	if !ok {
+		return false, RemoteTaskInspection{}
+	}
+	info := inspector.InspectMissingTask(ctx, cfg, *task)
+	changed := s.applyRemoteInspection(ctx, task.ID, target.Name(), info, "")
+	return changed, info
+}
+
 // applyRemoteInspection applies a verified single-item remote inspection result cleanly without vague guesses.
-func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName string, info RemoteTaskInspection, splitParentID string) {
+func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName string, info RemoteTaskInspection, splitParentID string) bool {
 	if info.Kind == RemoteStateUnknown || info.Kind == RemoteStateOpen {
 		// Transient network failure or pagination miss: do NOT falsely archive or spam a vague banner!
 		if info.Kind == RemoteStateOpen {
 			// Self-heal if a previous legacy sync had mistakenly marked this open task as closed_at_source
+			var healed bool
 			_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 				if t.SourceStatus == "closed_at_source" || strings.Contains(t.SourceUpdateMsg, "已完成或已删除") {
 					if info.StatusName != "" {
@@ -1390,17 +1478,20 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 					}
 					t.SourceChanged = false
 					t.SourceUpdateMsg = ""
+					healed = true
 					return true, nil
 				}
 				return false, nil
 			})
+			return healed
 		}
-		return
+		return false
 	}
 	src := strings.TrimSpace(sourceName)
 	if src == "" {
 		src = "远端来源"
 	}
+	var mutated bool
 	updatedTask, _ := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 		prevStatus := t.SourceStatus
 		prevMsg := t.SourceUpdateMsg
@@ -1434,21 +1525,49 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 			case RemoteStateReassigned:
 				handoffAt := time.Now().UTC()
 				t.ManuallyArchived = false
+				t.Pinned = false
 				t.HandedOffTo = fallbackStr(strings.TrimSpace(info.Assignee), strings.TrimSpace(info.AssigneeID))
 				t.HandedOffToID = strings.TrimSpace(info.AssigneeID)
 				t.HandedOffAt = &handoffAt
 				if t.HandedOffTo != "" {
 					t.Phase = "已转交给 " + t.HandedOffTo
 				}
-				t.SourceUpdateMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），已自动移出待办", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
+				t.SourceChanged = false
+				t.SourceUpdateMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），已自动移入已转交", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
 			case RemoteStateFiltered:
 				reason := fallbackStr(info.Reason, fmt.Sprintf("当前状态「%s」不在同步筛选范围内", fallbackStr(info.StatusName, "未匹配")))
 				t.SourceUpdateMsg = fmt.Sprintf("%s：%s，已自动移出待办", src, reason)
 			}
 			AppendSourceNoticeEvent(t, string(info.Kind), info.StatusName, info.Assignee, t.SourceUpdateMsg, false)
+			mutated = true
 			return true, nil
 
 		case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
+			// When a non-executing task (review/paused/shelved) has been reassigned to a colleague
+			// (e.g. transferred by the agent in chat or on Yunxiao Web), smoothly move it directly into
+			// 「已转交」(StatusArchived + HandedOffTo) with zero nagging confirmation banner!
+			if info.Kind == RemoteStateReassigned && (t.Status == domain.StatusReview || t.Status == domain.StatusPaused || t.Status == domain.StatusShelved) {
+				handoffAt := time.Now().UTC()
+				t.Status = domain.StatusArchived
+				t.ManuallyArchived = false
+				t.Pinned = false
+				t.ActiveCheckpoint = nil
+				t.NeedsMeSince = nil
+				t.Stalled = false
+				t.ShelvedUntil = nil
+				t.ShelvedFrom = ""
+				t.HandedOffTo = fallbackStr(strings.TrimSpace(info.Assignee), strings.TrimSpace(info.AssigneeID))
+				t.HandedOffToID = strings.TrimSpace(info.AssigneeID)
+				t.HandedOffAt = &handoffAt
+				if t.HandedOffTo != "" {
+					t.Phase = "已转交给 " + t.HandedOffTo
+				}
+				t.SourceChanged = false
+				t.SourceUpdateMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），已自动移入已转交", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
+				AppendSourceNoticeEvent(t, string(info.Kind), info.StatusName, info.Assignee, t.SourceUpdateMsg, false)
+				mutated = true
+				return true, nil
+			}
 			var nextMsg string
 			switch info.Kind {
 			case RemoteStateCompleted:
@@ -1471,34 +1590,52 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 				t.HandedOffTo = fallbackStr(strings.TrimSpace(info.Assignee), strings.TrimSpace(info.AssigneeID))
 				t.HandedOffToID = strings.TrimSpace(info.AssigneeID)
 				t.HandedOffAt = &handoffAt
-				nextMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），建议确认是否中止或归档", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
+				nextMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），本轮结束后将自动移入已转交", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
 			case RemoteStateFiltered:
 				// Still open & assigned to me, only excluded by Settings filter: update status silently unless status changed meaningfully
 				if prevStatus == "closed_at_source" || strings.Contains(prevMsg, "已完成或已删除") {
 					t.SourceChanged = false
 					t.SourceUpdateMsg = ""
+					mutated = true
 					return true, nil
 				}
 				if info.StatusName != "" && info.StatusName != prevStatus {
 					nextMsg = fmt.Sprintf("%s状态已变更为「%s」（%s）", src, info.StatusName, fallbackStr(info.Reason, "超出当前同步筛选范围"))
 				} else {
-					return t.SourceStatus != prevStatus, nil
+					if t.SourceStatus != prevStatus {
+						mutated = true
+						return true, nil
+					}
+					return false, nil
 				}
 			}
 			sig := SourceUpdateSignature(*t)
 			if t.DismissedSourceSig != "" && t.DismissedSourceSig == sig && !strings.Contains(prevMsg, "已完成或已删除") {
-				return t.SourceStatus != prevStatus, nil
+				if t.SourceStatus != prevStatus {
+					mutated = true
+					return true, nil
+				}
+				return false, nil
 			}
 			t.SourceChanged = true
 			t.SourceUpdateMsg = nextMsg
 			AppendSourceNoticeEvent(t, string(info.Kind), info.StatusName, info.Assignee, nextMsg, false)
-			return t.SourceStatus != prevStatus || t.SourceUpdateMsg != prevMsg || !prevChanged, nil
+			if t.SourceStatus != prevStatus || t.SourceUpdateMsg != prevMsg || !prevChanged {
+				mutated = true
+				return true, nil
+			}
+			return false, nil
 
 		case domain.StatusDone, domain.StatusFailed, domain.StatusCancelled:
-			return t.SourceStatus != prevStatus, nil
+			if t.SourceStatus != prevStatus {
+				mutated = true
+				return true, nil
+			}
+			return false, nil
 		case domain.StatusArchived:
-			if t.ParentBatchID != "" {
-				return t.SourceStatus != prevStatus, nil
+			if t.ParentBatchID != "" && t.SourceStatus != prevStatus {
+				mutated = true
+				return true, nil
 			}
 		}
 		return false, nil
@@ -1518,6 +1655,7 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 		detachLocal := reassignedToOther && updatedTask.Status == domain.StatusArchived
 		s.syncSplitChildBackToParentEx(ctx, splitParentID, extID, stName, ser, info.Assignee, info.AssigneeID, "", reassignedToOther, detachLocal, time.Now().UTC())
 	}
+	return mutated
 }
 
 func extractYunxiaoSerialFromLabel(srcLabel string) string {

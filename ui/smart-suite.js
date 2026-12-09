@@ -1069,7 +1069,12 @@
     const reviewCnt = getTasks().filter(t => t.st === 'review').length;
     const existingBoard = $('#smSwimBoard', target);
     if (existingBoard && target.querySelector('#smSwimWrap')) {
-      existingBoard.innerHTML = renderSwimlaneBoardInner();
+      const nextInner = renderSwimlaneBoardInner();
+      const boardSig = `${S.swimSource}|${S.swimSearch}|${nextInner.length}|${reviewCnt}|${getTasks().map(t => `${t.id}:${t.st}:${t.sec || 0}:${t.reworkCount || 0}:${t.sourceChanged ? 1 : 0}:${t.crossReviewStatus || ''}:${(t.files || []).length}`).join(',')}`;
+      if (existingBoard.dataset.smSwimSig !== boardSig) {
+        existingBoard.dataset.smSwimSig = boardSig;
+        existingBoard.innerHTML = nextInner;
+      }
       const batchBtn = $('#smSwimBatchBtn', target);
       if (batchBtn) batchBtn.textContent = `✓ 批量验收${reviewCnt ? ` (${reviewCnt})` : ''}`;
       return;
@@ -2474,8 +2479,16 @@
     const wasFilterFocused = Boolean(prevFilterEl && document.activeElement === prevFilterEl);
 
     const box = ensureModalBox(modal, '');
+    const wbSig = [
+      t.id, t.title, t.branchName || '', m.canGit ? '1' : '0', m.crBadge || '',
+      m.files.length, m.devOps?.pipelineStatus || '', m.pipeShortLbl || '', m.bodyHtml.length, m.bodyHtml,
+    ].join('|');
+    if (box.dataset.smWbTask === String(t.id || '') && box.dataset.smWbSig === wbSig && modal.querySelector('.sm-wb-modal-body')) {
+      return true;
+    }
     box.setAttribute('role', 'document');
     box.dataset.smWbTask = String(t.id || '');
+    box.dataset.smWbSig = wbSig;
     box.innerHTML = `
         <div class="modal-hd">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap">
@@ -2844,16 +2857,25 @@
     const ids = S.batchCloseOrder.filter(id => Boolean(getTaskById(id)));
     const selectedIds = ids.filter(id => S.batchCloseRows[id]?.checked);
 
+    const allTasks = getTasks();
+    const pendingRelSet = new Set(allTasks.filter(x => x.release?.stage === 'pending_prod').map(x => x.id));
+    const linkedPendingCountOf = (t) => {
+      if (t?.release?.taskRole !== 'deploy' || !Array.isArray(t.release?.sourceTaskIds)) return 0;
+      return t.release.sourceTaskIds.filter(sid => pendingRelSet.has(sid)).length;
+    };
+
     const rowsHtml = ids.length ? ids.map(id => {
       const t = getTaskById(id);
       const r = S.batchCloseRows[id];
       const remoteOk = hasRemoteCloseSupport(t);
+      const linkedPendingCnt = linkedPendingCountOf(t);
       return `
         <div class="sm-bc-row" data-sm-bc-row="${esc(id)}">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <input type="checkbox" data-sm-bc-check="${esc(id)}"${r.checked ? ' checked' : ''} />
             <strong style="font-size:12.5px;color:var(--text-1);flex:1;min-width:140px">${esc(t.title)}</strong>
             <span class="sm-badge-pill">${esc(t.srcLbl || '本地')}</span>
+            ${linkedPendingCnt > 0 ? `<span class="sm-badge-pill warn" title="此发版任务关联 ${linkedPendingCnt} 项待发生产清单，建议单独验收以一并勾选标记已发生产">关联 ${linkedPendingCnt} 项待发生产 · 建议单独验收</span>` : ''}
             ${(t.files || []).length ? `<span class="sm-badge-pill">${SM_ICONS.edit}${t.files.length} 文件</span>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-bc-ai="${esc(id)}"${r.loadingAi ? ' disabled' : ''}>${r.loadingAi ? '生成中…' : '✦ AI 生成评论'}</button>
             <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:${remoteOk ? 'var(--text-2)' : 'var(--text-3)'};cursor:${remoteOk ? 'pointer' : 'not-allowed'}">
@@ -2889,12 +2911,15 @@
 
   function openBatchCloseModal(presetTaskIds) {
     const presetSet = new Set(Array.isArray(presetTaskIds) ? presetTaskIds : []);
-    const reviewTasks = getTasks().filter(t => t.st === 'review' || (presetSet.has(t.id) && t.st !== 'archived'));
+    const allTasks = getTasks();
+    const pendingRelSet = new Set(allTasks.filter(x => x.release?.stage === 'pending_prod').map(x => x.id));
+    const reviewTasks = allTasks.filter(t => t.st === 'review' || (presetSet.has(t.id) && t.st !== 'archived'));
     S.batchCloseRows = Object.create(null);
     S.batchCloseOrder = reviewTasks.map(t => t.id);
     for (const t of reviewTasks) {
+      const hasLinkedPending = t?.release?.taskRole === 'deploy' && Array.isArray(t.release?.sourceTaskIds) && t.release.sourceTaskIds.some(sid => pendingRelSet.has(sid));
       S.batchCloseRows[t.id] = {
-        checked: presetSet.size ? presetSet.has(t.id) : true,
+        checked: presetSet.size ? presetSet.has(t.id) : !hasLinkedPending,
         note: (t.wb || t.summary || '').trim(),
         syncRemote: hasRemoteCloseSupport(t),
         loadingAi: false,
@@ -5666,7 +5691,7 @@
 
     const visiblePending = relFilterItems(pendingAll);
     const visibleReleased = relFilterItems(releasedAll);
-    const readyPending = pendingAll.filter(it => !it.release?.blocked);
+    const readyPending = visiblePending.filter(it => !it.release?.blocked);
     const selectedReady = readyPending.filter(it => S.relSelected.has(it.taskId));
     const isSelective = selectedReady.length > 0;
     const targetCount = isSelective ? selectedReady.length : readyPending.length;
@@ -6099,7 +6124,9 @@
     ensureReleaseModals();
     const data = relCurrentData();
     const pendingMap = new Map((data.pending || []).map(it => [it.taskId, it]));
-    const targetIds = (ids && ids.length) ? ids : (data.pending || []).filter(it => !it.release?.blocked).map(it => it.taskId);
+    const targetIds = (ids && ids.length)
+      ? ids
+      : relFilterItems(data.pending || []).filter(it => !it.release?.blocked).map(it => it.taskId);
     if (!targetIds.length) {
       toast('当前没有可标记已发生产的待发布项');
       return;
@@ -6199,9 +6226,11 @@
 
   function relCurrentScopeTaskIds() {
     const data = relCurrentData();
-    const readyIds = (data.pending || []).filter(it => !it.release?.blocked).map(it => it.taskId);
-    const chosen = readyIds.filter(id => S.relSelected.has(id));
-    return chosen.length ? chosen : []; // empty slice tells backend: whole release (all non-blocked pending)
+    const visibleReadyIds = relFilterItems(data.pending || []).filter(it => !it.release?.blocked).map(it => it.taskId);
+    const chosen = visibleReadyIds.filter(id => S.relSelected.has(id));
+    if (chosen.length) return chosen;
+    const hasFilter = (S.relBatch && S.relBatch !== 'all') || Boolean(String(S.relSearch || '').trim());
+    return hasFilter ? visibleReadyIds : []; // explicit visible IDs when filtered by batch/search; empty slice = all non-blocked pending
   }
 
   async function runReleaseAnalysis(useAI, btn) {
@@ -6228,9 +6257,11 @@
   async function dispatchReleaseTask(mode, taskIds, btn) {
     await runGuarded('relDispatch:' + mode, btn, async () => {
       try {
+        const scopeIds = Array.isArray(taskIds) ? taskIds : relCurrentScopeTaskIds();
         const res = await callBackend('createReleaseDeployTask', {
-          taskIds: Array.isArray(taskIds) ? taskIds : relCurrentScopeTaskIds(),
+          taskIds: scopeIds,
           mode: mode === 'deploy' ? 'deploy' : 'verify',
+          batch: (S.relBatch && S.relBatch !== 'all') ? S.relBatch : '',
           useAi: false,
         });
         if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
@@ -6402,7 +6433,7 @@
             ${currentDismissedCount > 0 ? `<button type="button" class="sm-rel-text-btn" data-sm-rel-collab-reset-dismiss="1">恢复已忽略 (${currentDismissedCount})</button>` : ''}
             <span class="sm-rel-collab-sep" aria-hidden="true"></span>
             <button type="button" class="btn sm-btn-xs" data-sm-rel-collab-rescan="1" ${S.relCollabLoading ? 'disabled' : ''}>${S.relCollabLoading ? '扫描中…' : '重新扫描'}</button>
-            <button type="button" class="sm-rel-icon-btn" data-sm-rel-collab-close="1" title="收起">✕</button>
+            <button type="button" class="sm-rel-icon-btn" data-sm-rel-collab-close="1" title="收起" aria-label="收起">${SM_ICONS.close}</button>
           </div>
         </div>
         ${(d?.warnings || []).length ? `<div class="sm-rel-collab-warns">${d.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}

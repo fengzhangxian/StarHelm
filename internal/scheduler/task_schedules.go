@@ -102,6 +102,7 @@ func (s *Scheduler) ShelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 			cur.SessionID = ""
 			cur.OrcaPaneKey = ""
 		}
+		markReleaseBlockedLocked(cur, "任务已搁置")
 		changed = true
 		return true, nil
 	})

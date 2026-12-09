@@ -2425,7 +2425,7 @@ body.has-open-modal .activity-pop {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-2, rgba(255, 255, 255, 0.04));
+  background: var(--surf-sub);
   border: 1px solid var(--line);
   color: var(--text-3);
 }
@@ -2435,14 +2435,14 @@ body.has-open-modal .activity-pop {
   width: 720px;
   max-width: 94vw;
   max-height: 88vh;
-  background: var(--surf-elev-solid, #1a1d24);
+  background: var(--surf-modal);
 }
 
 .modal-box.sm-rel-analysis-box {
   width: min(900px, calc(100vw - 36px));
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - 24px);
-  background: var(--surf-elev-solid, #1a1d24);
+  background: var(--surf-modal);
 }
 
 .modal-box.sm-rel-context-box {
@@ -2456,13 +2456,13 @@ body.has-open-modal .activity-pop {
 .modal-box.sm-rel-mark-box {
   width: 480px;
   max-width: 92vw;
-  background: var(--surf-elev-solid, #1a1d24);
+  background: var(--surf-modal);
 }
 
 [data-mode="light"] .modal-box.sm-rel-modal-box,
 [data-mode="light"] .modal-box.sm-rel-analysis-box,
 [data-mode="light"] #smRelMarkModal .modal-box {
-  background: var(--surf-elev-solid, #ffffff);
+  background: var(--surf-modal);
 }
 
 .sm-rel-modal-body {

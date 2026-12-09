@@ -2506,7 +2506,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           nt._rawScreenLines = pt._rawScreenLines;
           nt._incParseCache = pt._incParseCache;
           nt._screenSeq = pt._screenSeq || 0;
-          nt._liveScreenDirty = false;
+          nt._liveScreenDirty = Boolean(pt._liveScreenDirty);
+          if (Number.isFinite(pt._deltaKeepFrom)) nt._deltaKeepFrom = pt._deltaKeepFrom;
+        }
+      }
+    }
+    const newlyAutoHandedOff = [];
+    if (prevTasks.length > 0) {
+      const manualHandoff = ui._manualHandoffIds;
+      for (const nt of snap.tasks) {
+        if (!isHandedOffTask(nt)) continue;
+        if (manualHandoff && manualHandoff.has(nt.id)) continue;
+        const pt = prevById.get(nt.id);
+        if (pt && pt.st !== 'archived' && !isHandedOffTask(pt)) {
+          newlyAutoHandedOff.push({ prev: pt, next: nt });
         }
       }
     }
@@ -2532,6 +2545,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     window.StarHelmSmart?.onSnapshotUpdated?.(snap);
     renderAll(prevTasks.length > 0);
+    if (newlyAutoHandedOff.length > 0) {
+      const hoBtn = $('#btnToggleHandedOff');
+      if (hoBtn) {
+        hoBtn.classList.remove('is-done-ripple');
+        void hoBtn.offsetWidth;
+        hoBtn.classList.add('is-done-ripple');
+        setTimeout(() => hoBtn.classList.remove('is-done-ripple'), 820);
+      }
+      if (newlyAutoHandedOff.length === 1) {
+        const nt = newlyAutoHandedOff[0].next;
+        const who = handedOffTargetName(nt) || nt.sourceAssignee || '同事';
+        const isCurrent = ui.selectedId === nt.id && ui.canvasMode === 'focus';
+        const nextCandidate = isCurrent ? pickNextTaskAfterCompletion(snap, new Set([nt.id])) : null;
+        if (nextCandidate) {
+          toast(`已自动移入「已转交」（${who}）`, {
+            onUndo: () => jumpToTask(nextCandidate.id),
+            undoLabel: '处理下一项',
+            durationMs: 6500,
+          });
+        } else {
+          toast(`「${nt.title || nt.id}」已自动移入「已转交」（${who}）`, { durationMs: 5000 });
+        }
+      } else {
+        toast(`已自动将 ${newlyAutoHandedOff.length} 项转派任务移入「已转交」`, { durationMs: 5000 });
+      }
+    }
     window.StarHelmSmart?.refreshReviewWorkbenchModal?.();
     refreshTaskReqModal();
     restoreFocusState(focusState);
@@ -2968,6 +3007,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (ui.dockPreviewOpen) closeDockOverlay();
     saveDrafts();
     closeSidebarPopovers();
+    const prevPanel = ui.activePanel;
     ui._userSwitchedPanel = true;
     ui.activePanel = panel.id;
     ui.canvasMode = panel.canvasMode || panel.id;
@@ -2975,12 +3015,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (panel.id !== 'tasks') notifyBackendFocusTask('', false);
     if (panel.id !== 'matrix') {
       clearMatrixConnectors();
-      ui._lastVisibleMatrixSig = '';
-      callBackend('setVisibleTasks', { taskIds: [] }).catch(() => {});
+      if (prevPanel === 'matrix' || ui._lastVisibleMatrixSig) {
+        ui._lastVisibleMatrixSig = '';
+        callBackend('setVisibleTasks', { taskIds: [] }).catch(() => {});
+      }
     } else {
       const mIds = getMatrixTasks().slice(0, 16).map(x => x.id);
-      ui._lastVisibleMatrixSig = mIds.join(',');
-      callBackend('setVisibleTasks', { taskIds: mIds }).catch(() => {});
+      const nextSig = mIds.join(',');
+      if (prevPanel !== 'matrix' || ui._lastVisibleMatrixSig !== nextSig) {
+        ui._lastVisibleMatrixSig = nextSig;
+        callBackend('setVisibleTasks', { taskIds: mIds }).catch(() => {});
+      }
     }
     if (panel.id === 'dashboard') {
       ui.lastDashSig = '';
@@ -7728,13 +7773,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const fenceChar = fenceOpen[2][0];
           const fenceLen = fenceOpen[2].length;
           const lang = fenceOpen[3] || '';
-          const closeRe = new RegExp(`^\\s*${fenceChar === '~' ? '~' : '`'}{${fenceLen},}\\s*$`);
           const codeLines = [];
           i++;
           let closed = false;
           let hitBoundary = false;
           while (i < seg.length) {
-            if (closeRe.test(stripAnsiPlain(seg[i] || ''))) {
+            if (isMatchingFenceClose(stripAnsiPlain(seg[i] || ''), fenceChar, fenceLen)) {
               closed = true;
               i++;
               break;
@@ -8103,8 +8147,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           inBox = false;
         }
       } else {
-        const closeRe = fenceCh === '~' ? new RegExp(`^\\s*~{${fenceN},}\\s*$`) : new RegExp(`^\\s*\`{${fenceN},}\\s*$`);
-        if (closeRe.test(ps) || isTermFenceAutoCloseBoundary(raw, fenceIndent, fenceCodeLines)) {
+        if (isMatchingFenceClose(ps, fenceCh, fenceN) || isTermFenceAutoCloseBoundary(raw, fenceIndent, fenceCodeLines)) {
           inFence = false;
         } else {
           fenceCodeLines++;
@@ -8282,7 +8325,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           fenceN = mo[2].length;
           fenceCodeLines = 0;
         }
-      } else if (new RegExp(`^\\s*${fenceCh === '~' ? '~' : '`'}{${fenceN},}\\s*$`).test(ps)) {
+      } else if (isMatchingFenceClose(ps, fenceCh, fenceN)) {
         inOpenFence = false;
       } else if (isTermFenceAutoCloseBoundary(prevBlkLines[i], fenceIndent, fenceCodeLines)) {
         inOpenFence = false;
@@ -8482,9 +8525,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return true;
   }
 
+  // Zero-allocation Markdown fence closer check (replaces per-line new RegExp in streaming hot paths)
+  function isMatchingFenceClose(plainLine, ch, minLen) {
+    if (!plainLine || !ch) return false;
+    let i = 0;
+    const n = plainLine.length;
+    while (i < n && (plainLine.charCodeAt(i) === 32 || plainLine.charCodeAt(i) === 9)) i++;
+    let cnt = 0;
+    const targetCode = ch.charCodeAt(0);
+    while (i < n && plainLine.charCodeAt(i) === targetCode) {
+      cnt++;
+      i++;
+    }
+    if (cnt < minLen) return false;
+    while (i < n && (plainLine.charCodeAt(i) === 32 || plainLine.charCodeAt(i) === 9 || plainLine.charCodeAt(i) === 13)) i++;
+    return i === n;
+  }
+
   // O(tail) incremental parser for Focus Terminal streaming updates:
   // Reuses pre-normalized historical lines [0 .. reparseRawFrom-1] and parses ONLY the changed trailing lines + dock!
-  function buildIncTermParseCacheFromRaw(rawLines, isRunning, hideQ) {
+  function buildIncTermParseCacheFromRaw(rawLines, isRunning, hideQ, rawSeq) {
     const cleanLines = collapseTerminalCRLines(rawLines);
     const dock = parseNativeTermDockFromLines(cleanLines);
     const dockStartRaw = dock.mainLines.length;
@@ -8506,6 +8566,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     while (mainLines.length && !stripAnsiPlain(mainLines[mainLines.length - 1] || '').trim()) mainLines.pop();
     const mainBaseHash = fastHashStr(mainLines.join('\n'));
     return {
+      rawRef: rawLines,
+      rawLen: rawLines.length,
+      rawSeq: Number(rawSeq || 0),
       cleanLines,
       dockStartRaw,
       rawToMainLen,
@@ -8525,8 +8588,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (t && !maxLines && Array.isArray(t._rawScreenLines)) {
       const rawLines = t._rawScreenLines;
+      const curSeq = Number(t._screenSeq || 0);
       let cache = t._incParseCache;
       const keepFrom = t._deltaKeepFrom;
+      // O(1) warm-cache fast path: rawLines unchanged since last parse (e.g. clicking back to a task or snapshot refresh)
+      if (cache && keepFrom === undefined && cache.rawRef === rawLines && cache.rawLen === rawLines.length && cache.rawSeq === curSeq) {
+        const mainSig = `${cache.mainBaseHash}:${cache.mainRev}|${isRunning ? '1' : '0'}|${hideQ ? 'hq1' : 'hq0'}`;
+        const unchanged = Boolean(prevMainSig && mainSig === prevMainSig);
+        let warmBodyHtml = null;
+        if (!unchanged && !skipBodyHtml) {
+          if (cache.mainLines.length) {
+            const blks = buildTermTurnBlocksWithRanges(cache.mainLines, isRunning, hideQ, 0);
+            warmBodyHtml = blks.map(b => b.html).join('');
+            ui._lastMountBlkRanges = {
+              taskId: t.id,
+              ranges: blks.map(b => ({ sig: b.sig, start: b.start, end: b.end, lines: b.lines, isTui: b.isTui })),
+            };
+          } else {
+            warmBodyHtml = `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`;
+          }
+        }
+        return {
+          lines: cache.mainLines,
+          dirtyMainFrom: -1,
+          bodyHtml: warmBodyHtml,
+          mainSig,
+          footerText: cache.dock.footerText,
+          activityLines: cache.dock.activityLines,
+          hintLeft: cache.dock.hintLeft,
+          hintRight: cache.dock.hintRight,
+          pillRows: cache.dock.pillRows,
+        };
+      }
       if (cache && Number.isFinite(keepFrom) && keepFrom >= 16 && keepFrom <= cache.cleanLines.length && cache.dockStartRaw >= 16) {
         let r0 = Math.max(0, Math.min(keepFrom, cache.dockStartRaw) - 4);
         while (r0 > 0 && !stripAnsiPlain(cache.cleanLines[r0 - 1] || '').trim()) r0--;
@@ -8564,7 +8657,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           firstDiffOffset = minTailLen;
         }
         const mainDiffered = firstDiffOffset >= 0;
-        // Update incremental cache in place
+        // Update incremental cache in place (zero O(N) array copies)
+        cache.rawRef = rawLines;
+        cache.rawLen = rawLines.length;
+        cache.rawSeq = curSeq;
         cache.cleanLines.length = r0;
         for (let i = 0; i < tailClean.length; i++) cache.cleanLines.push(tailClean[i]);
         cache.dockStartRaw = r0 + tailMainRaw.length;
@@ -8572,7 +8668,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         for (let i = 0; i < tailMap.length; i++) cache.rawToMainLen.push(tailMap[i]);
         cache.rawToMainLen.push(prefixMainLen + tailNorm.length);
         if (mainDiffered) {
-          cache.mainLines = cache.mainLines.slice(0, prefixMainLen).concat(tailNorm);
+          cache.mainLines.length = prefixMainLen;
+          for (let i = 0; i < tailNorm.length; i++) cache.mainLines.push(tailNorm[i]);
           cache.mainRev++;
         }
         cache.dock = tailDock;
@@ -8605,7 +8702,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         };
       }
       // Cold / full screen cache build
-      cache = buildIncTermParseCacheFromRaw(rawLines, isRunning, hideQ);
+      cache = buildIncTermParseCacheFromRaw(rawLines, isRunning, hideQ, curSeq);
       t._incParseCache = cache;
       delete t._deltaKeepFrom;
       const mainSig = `${cache.mainBaseHash}:0|${isRunning ? '1' : '0'}|${hideQ ? 'hq1' : 'hq0'}`;
@@ -8655,13 +8752,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           openFenceLine = lines[k];
           openChar = m[1][0];
           openLen = m[1].length;
-        } else {
-          const closeRe = new RegExp(`^\\s*${openChar === '~' ? '~' : '`'}{${openLen},}\\s*$`);
-          if (closeRe.test(plainK)) {
-            openFenceLine = '';
-            openChar = '';
-            openLen = 0;
-          }
+        } else if (isMatchingFenceClose(plainK, openChar, openLen)) {
+          openFenceLine = '';
+          openChar = '';
+          openLen = 0;
         }
       }
       lines = lines.slice(cutAt);
@@ -8703,7 +8797,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function tryIncrementalAppendTermLines(termBody, nextLines, isRunning) {
     const prevLines = termBody._renderedLines;
     if (ui.termCompactMode) return false;
-    if (!Array.isArray(prevLines) || prevLines.length < 2 || !Array.isArray(nextLines) || !nextLines.length) return false;
+    if (!Array.isArray(prevLines) || prevLines === nextLines || prevLines.length < 2 || !Array.isArray(nextLines) || !nextLines.length) return false;
     if (termBody.querySelector('.term-tui-panel, .term-empty, .is-echo')) return false;
     const minLen = Math.min(prevLines.length, nextLines.length);
     let firstDiff = 0;
@@ -14532,7 +14626,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
           </div>
           ${isYxOfficial ? `
-            <div style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;background:var(--bg-2);border:1px solid var(--border)">
+            <div style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;background:var(--surf-sub);border:1px solid var(--line)">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
                 <strong style="font-size:12px;color:var(--text-1)">3 步快速接入云效（官方托管接口，无需本地插件）</strong>
                 <button type="button" class="btn primary" id="btnOpenYxPatPage" style="height:26px;font-size:11.5px">打开浏览器获取云效令牌 ↗</button>
@@ -17358,9 +17452,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       const uncheckedCnt = isBatch ? (subChecks.length - selectedSubtaskIds.length) : 0;
 
-      const relStageVal = ($('#ctReleaseWrap')?.style.display !== 'none' && $('#ctReleaseStage')) ? ($('#ctReleaseStage').value || 'none') : 'none';
-      const relStage = (relStageVal === 'pending_prod' || relStageVal === 'released_prod') ? relStageVal : '';
-      const relBatch = ($('#ctReleaseWrap')?.style.display !== 'none' && $('#ctReleaseBatch')) ? ($('#ctReleaseBatch').value || '').trim() : '';
+      const relWrapVisible = $('#ctReleaseWrap')?.style.display !== 'none';
+      const relStageVal = (relWrapVisible && $('#ctReleaseStage')) ? ($('#ctReleaseStage').value || 'none') : 'none';
+      const relStage = (relStageVal === 'pending_prod' || relStageVal === 'released_prod')
+        ? relStageVal
+        : (relWrapVisible && relStageVal === 'none' && t?.release?.stage ? 'none' : '');
+      const relBatch = (relWrapVisible && $('#ctReleaseBatch')) ? ($('#ctReleaseBatch').value || '').trim() : '';
       const relSourceChecks = ($('#ctReleaseSourceWrap')?.style.display !== 'none')
         ? [...($('#ctReleaseSourceList')?.querySelectorAll('input[data-ct-rel-src-id]:checked') || [])].map(cb => cb.dataset.ctRelSrcId)
         : [];
@@ -17382,7 +17479,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (relStage) {
               payload.releaseStage = relStage;
               payload.directProd = relStage === 'released_prod';
-              if (relBatch) payload.releaseBatch = relBatch;
+              if (relBatch && relStage !== 'none') payload.releaseBatch = relBatch;
             }
             if (relSourceChecks.length) payload.markSourceReleasedIds = relSourceChecks;
             const res = await callBackend('reviewAccept', payload);
@@ -17410,7 +17507,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (relStage) {
               payload.releaseStage = relStage;
               payload.directProd = relStage === 'released_prod';
-              if (relBatch) payload.releaseBatch = relBatch;
+              if (relBatch && relStage !== 'none') payload.releaseBatch = relBatch;
             }
             if (relSourceChecks.length) payload.markSourceReleasedIds = relSourceChecks;
             const snap = await callBackend('closeTask', payload);
@@ -18583,6 +18680,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.lastCheckedInboxId = tid;
         renderSidebar(); return;
       }
+      const sameActiveTask = ui.activePanel === 'tasks' && ui.selectedId === tid && !ui.showHomeSanctuary && !ui.dockPreviewOpen;
+      if (sameActiveTask) return;
       saveDrafts();
       ui.showHomeSanctuary = false;
       ui.pushArmedId = ''; ui.selectedId = tid;
@@ -19822,6 +19921,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (selRelVal === 'pending_prod' || selRelVal === 'released_prod') {
           payload.releaseStage = selRelVal;
           payload.directProd = selRelVal === 'released_prod';
+        } else if (selRelVal === 'none' && tObj?.release?.stage) {
+          payload.releaseStage = 'none';
         }
         try {
           const res = await callBackend('reviewAccept', payload);
@@ -24554,22 +24655,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.appliedStateVersion = Number(res.stateVersion);
         }
         const nextTask = res?.task || null;
-        const justHandedOffFromInbox = Boolean(
-          isLatest && isAssigneeEdit && prevSnap.st === 'inbox' && nextTask && nextTask.st === 'archived' && isHandedOffTask(nextTask)
+        const justHandedOffActive = Boolean(
+          isLatest && isAssigneeEdit && prevSnap.st !== 'archived' && nextTask && nextTask.st === 'archived' && isHandedOffTask(nextTask)
         );
         const justReclaimedToInbox = Boolean(
           isLatest && isAssigneeEdit && prevSnap.st === 'archived' && nextTask && nextTask.st === 'inbox'
         );
         if (isLatest) {
-          if (justHandedOffFromInbox) {
+          if (justHandedOffActive) {
+            if (!ui._manualHandoffIds) ui._manualHandoffIds = new Set();
+            ui._manualHandoffIds.add(taskId);
+            setTimeout(() => ui._manualHandoffIds?.delete(taskId), 3500);
             const targetName = handedOffTargetName(nextTask) || req.assignee;
-            // Pick adjacent inbox task BEFORE sliding this card out so focus transitions naturally.
-            let nextInboxId = '';
+            // Pick adjacent task BEFORE sliding this card out so focus transitions naturally.
+            let nextFocusId = '';
             const inboxRows = [...document.querySelectorAll('#sbInboxGroup .row-item[data-select]')];
             const curRowIdx = inboxRows.findIndex(el => el.dataset.select === taskId);
             if (curRowIdx !== -1) {
               const adj = inboxRows[curRowIdx + 1] || inboxRows[curRowIdx - 1];
-              if (adj) nextInboxId = adj.dataset.select || '';
+              if (adj) nextFocusId = adj.dataset.select || '';
+            }
+            if (!nextFocusId) {
+              const cand = pickNextTaskAfterCompletion(ui.snap, new Set([taskId]));
+              if (cand?.id) nextFocusId = cand.id;
             }
             const rowEl = document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(taskId)}"]`);
             if (rowEl) {
@@ -24582,8 +24690,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             }
             if (ui.inlinePatchQueue[taskId] === run) {
               applyTaskDelta(nextTask, res.stateVersion, { metaOnly: false });
-              if (ui.canvasMode === 'focus' && ui.selectedId === taskId && nextInboxId) {
-                ui.selectedId = nextInboxId;
+              if (ui.canvasMode === 'focus' && ui.selectedId === taskId && nextFocusId) {
+                ui.selectedId = nextFocusId;
                 ui.lastFocusSig = '';
                 renderSidebar();
                 renderFocus();
@@ -24602,7 +24710,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           let baseMsg = opts.customMsg || (snapTask.source === 'local' ? '已保存修改' : '已保存并同步');
           let onUndo = null;
           let toastOpts = null;
-          if (justHandedOffFromInbox) {
+          if (justHandedOffActive) {
             baseMsg = `已转派给「${targetName}」并移入「已转交」`;
             if (!opts.skipUndo) {
               onUndo = async () => {
@@ -24621,7 +24729,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (isHandedOffTask(nextTask)) {
               baseMsg = `已改派给「${targetName}」并同步云效`;
             } else if (nextTask.handedOffTo) {
-              baseMsg = `已转派给「${targetName}」（任务保留在当前列表，可从顶部移入已转交）`;
+              baseMsg = `已转派给「${targetName}」（本轮结束后将自动移入「已转交」）`;
             }
             if (!opts.skipUndo && prevAssignee) {
               const undoReclaim = prevSnap.st !== 'archived' && !prevSnap.handedOffTo;
@@ -25697,7 +25805,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       (Array.isArray(t.files) && t.files.length > 0) ||
       t.branchName ||
       t.devOps?.mrUrl || t.devOps?.mrId ||
-      (Array.isArray(t.subtasks) && t.subtasks.some(st => st.source === 'yunxiao'))
+      (Array.isArray(t.subtasks) && t.subtasks.some(st =>
+        st.source === 'yunxiao' ||
+        String(st.srcLbl || '').includes('云效') ||
+        (ui.snap?.tasks || []).some(x => x.id === st.id && x.source === 'yunxiao')
+      ))
     );
     return hasCodeSignal ? 'pending_prod' : 'none';
   }

@@ -85,12 +85,15 @@ type Scheduler struct {
 	lastCheckpointNotify map[string]checkpointNotifyRecord
 	stations             []domain.StationProbe
 	sourceStatus         []domain.SourceStatus
+	syncInFlightByID     map[string]bool
 	dingTalkJobs         []domain.DingTalkJobHealth
 	yxCommentSeeded      map[string]bool
 	yxCommentCursor      int
 	stateVersion         atomic.Uint64
 	lastStepTouch        map[string]time.Time
 	lastScreenEmit       map[string]time.Time
+	screenFlushTimers    map[string]*time.Timer
+	pendingScreenEmit    map[string]pendingTermScreenEmit
 	lastSentMainHash     map[string]string // taskID -> last emitted SSOT MainHash (enables <500B dockOnly IPC ticks)
 	lastSentScreen       map[string]string // taskID -> last full emitted screen (enables ~200B line-delta IPC patches)
 	lastSentLineCount    map[string]int    // taskID -> newline count in lastSentScreen (O(tail) keepLines calculation)
@@ -135,6 +138,15 @@ type checkpointNotifyRecord struct {
 	at  time.Time
 }
 
+type pendingTermScreenEmit struct {
+	screen        string
+	mainHash      string
+	dockScreen    string
+	summary       string
+	dockOnlySafe  bool
+	replaceScreen bool
+}
+
 func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Registry, notifier Notifier, onChange func(string, any)) *Scheduler {
 	s := &Scheduler{
 		store:               st,
@@ -160,9 +172,12 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		reattachBackoffUntil: map[string]time.Time{},
 		reattachZeroStreak:   map[string]int{},
 		lastCheckpointNotify: map[string]checkpointNotifyRecord{},
+		syncInFlightByID:     map[string]bool{},
 		yxCommentSeeded:      map[string]bool{},
 		lastStepTouch:        map[string]time.Time{},
 		lastScreenEmit:       map[string]time.Time{},
+		screenFlushTimers:    map[string]*time.Timer{},
+		pendingScreenEmit:    map[string]pendingTermScreenEmit{},
 		lastSentMainHash:     map[string]string{},
 		lastSentScreen:       map[string]string{},
 		lastSentLineCount:    map[string]int{},
@@ -683,16 +698,24 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 
 // SyncSourceByID synchronizes one source ("dida365" or "yunxiao") on its own real-time/custom cadence without waiting for other sources.
 func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
-	if !s.syncInFlight.CompareAndSwap(false, true) {
+	s.mu.Lock()
+	if s.syncInFlightByID[adapterID] {
+		s.mu.Unlock()
 		return
 	}
-	defer s.syncInFlight.Store(false)
+	s.syncInFlightByID[adapterID] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.syncInFlightByID, adapterID)
+		s.mu.Unlock()
+	}()
 
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil {
 		return
 	}
-	st, newlyAdded, ok := s.syncer.SyncByIDWithNew(ctx, cfg, adapterID)
+	st, newlyAdded, mutatedCount, ok := s.syncer.SyncByIDWithChanges(ctx, cfg, adapterID)
 	if !ok {
 		return
 	}
@@ -717,7 +740,7 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 	s.mu.Unlock()
 
 	wasInit := s.initialSyncDone.Load()
-	if !wasInit || len(newlyAdded) > 0 || statusChanged {
+	if !wasInit || len(newlyAdded) > 0 || mutatedCount > 0 || statusChanged {
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
 	}
@@ -1035,6 +1058,11 @@ func (s *Scheduler) resetSentScreenLocked(taskID string) {
 	delete(s.lastSentScreen, taskID)
 	delete(s.lastSentLineCount, taskID)
 	delete(s.lastSentSeq, taskID)
+	if tm := s.screenFlushTimers[taskID]; tm != nil {
+		tm.Stop()
+		delete(s.screenFlushTimers, taskID)
+	}
+	delete(s.pendingScreenEmit, taskID)
 }
 
 func (s *Scheduler) clearAllSentScreensLocked() {
@@ -1042,6 +1070,13 @@ func (s *Scheduler) clearAllSentScreensLocked() {
 	clear(s.lastSentScreen)
 	clear(s.lastSentLineCount)
 	clear(s.lastSentSeq)
+	for id, tm := range s.screenFlushTimers {
+		if tm != nil {
+			tm.Stop()
+		}
+		delete(s.screenFlushTimers, id)
+	}
+	clear(s.pendingScreenEmit)
 }
 
 // ClearSentScreenHashes resets the dockOnly & line-delta screen trackers so the next frame after
@@ -1053,6 +1088,101 @@ func (s *Scheduler) ClearSentScreenHashes() {
 	s.mu.Lock()
 	s.clearAllSentScreensLocked()
 	s.mu.Unlock()
+}
+
+// flushPendingTermScreen delivers the latest throttled terminal screen frame once its cooldown expires,
+// preventing burst-ending tokens/prompts from being dropped until an unrelated future poll tick.
+func (s *Scheduler) flushPendingTermScreen(taskID string) {
+	if s == nil || taskID == "" {
+		return
+	}
+	emitMu := s.taskScreenEmitMu(taskID)
+	emitMu.Lock()
+	defer emitMu.Unlock()
+
+	s.mu.Lock()
+	delete(s.screenFlushTimers, taskID)
+	pending, ok := s.pendingScreenEmit[taskID]
+	delete(s.pendingScreenEmit, taskID)
+	if !ok || pending.screen == "" {
+		s.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	s.lastScreenEmit[taskID] = now
+	canDockOnly := pending.replaceScreen && pending.dockOnlySafe && pending.mainHash != "" && s.lastSentMainHash[taskID] == pending.mainHash
+	if !canDockOnly && s.lastSentScreen[taskID] == pending.screen {
+		s.mu.Unlock()
+		return
+	}
+	var prevSentStr string
+	var prevSentNL int
+	var baseSeq uint64
+	var nextSeq uint64
+	if !canDockOnly {
+		prevSentStr = s.lastSentScreen[taskID]
+		prevSentNL = s.lastSentLineCount[taskID]
+		baseSeq = s.lastSentSeq[taskID]
+		nextSeq = baseSeq + 1
+	}
+	s.mu.Unlock()
+
+	if canDockOnly {
+		s.emit("task:screen", map[string]any{
+			"taskId":     taskID,
+			"dockOnly":   true,
+			"mainHash":   pending.mainHash,
+			"dockScreen": pending.dockScreen,
+			"summary":    pending.summary,
+		})
+		return
+	}
+	var keepLines int
+	var tailStr string
+	var nextNL int
+	var useDelta bool
+	if baseSeq > 0 && prevSentStr != "" {
+		keepLines, tailStr, nextNL, useDelta = computeScreenLineDelta(prevSentStr, prevSentNL, pending.screen)
+	} else {
+		nextNL = strings.Count(pending.screen, "\n")
+	}
+	s.mu.Lock()
+	s.lastSentSeq[taskID] = nextSeq
+	s.lastSentScreen[taskID] = pending.screen
+	s.lastSentLineCount[taskID] = nextNL
+	if pending.replaceScreen && pending.dockOnlySafe && pending.mainHash != "" {
+		s.lastSentMainHash[taskID] = pending.mainHash
+	} else {
+		delete(s.lastSentMainHash, taskID)
+	}
+	s.mu.Unlock()
+
+	if useDelta {
+		payload := map[string]any{
+			"taskId":    taskID,
+			"delta":     true,
+			"baseSeq":   baseSeq,
+			"seq":       nextSeq,
+			"keepLines": keepLines,
+			"tail":      tailStr,
+			"summary":   pending.summary,
+		}
+		if pending.mainHash != "" && pending.dockOnlySafe {
+			payload["mainHash"] = pending.mainHash
+		}
+		s.emit("task:screen", payload)
+		return
+	}
+	payload := map[string]any{
+		"taskId":  taskID,
+		"seq":     nextSeq,
+		"screen":  pending.screen,
+		"summary": pending.summary,
+	}
+	if pending.mainHash != "" && pending.dockOnlySafe {
+		payload["mainHash"] = pending.mainHash
+	}
+	s.emit("task:screen", payload)
 }
 
 // computeScreenLineDelta compares two consecutive terminal screens using fast 4KB chunked equality
@@ -1232,10 +1362,15 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 					cur.HandedOffToID = cur.SourceAssigneeID
 					cur.HandedOffAt = &nowHandoff
 					stLbl := fallbackStr(strings.TrimSpace(cur.SourceStatus), "处理中")
-					if cur.Status == domain.StatusInbox {
+					if cur.Status == domain.StatusInbox || cur.Status == domain.StatusReview || cur.Status == domain.StatusPaused || cur.Status == domain.StatusShelved {
 						cur.Status = domain.StatusArchived
 						cur.ManuallyArchived = false
 						cur.Pinned = false
+						cur.ActiveCheckpoint = nil
+						cur.NeedsMeSince = nil
+						cur.Stalled = false
+						cur.ShelvedUntil = nil
+						cur.ShelvedFrom = ""
 						cur.Phase = "已转交给 " + cur.SourceAssignee
 						cur.SourceChanged = false
 						cur.SourceUpdateMsg = fmt.Sprintf("云效工作项已转派给「%s」（当前状态：%s），已移入已转交", cur.SourceAssignee, stLbl)
@@ -1243,10 +1378,11 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 					} else if cur.Status == domain.StatusArchived {
 						cur.ManuallyArchived = false
 						cur.Phase = "已转交给 " + cur.SourceAssignee
+						cur.SourceChanged = false
 						cur.SourceUpdateMsg = fmt.Sprintf("云效工作项已转派给「%s」（当前状态：%s），已移入已转交", cur.SourceAssignee, stLbl)
 					} else {
 						cur.SourceChanged = true
-						cur.SourceUpdateMsg = fmt.Sprintf("云效工作项已转派给「%s」（当前状态：%s），可移入已转交或撤回", cur.SourceAssignee, stLbl)
+						cur.SourceUpdateMsg = fmt.Sprintf("云效工作项已转派给「%s」（当前状态：%s），本轮结束后将自动移入已转交", cur.SourceAssignee, stLbl)
 						sources.AppendSourceNoticeEvent(cur, string(sources.RemoteStateReassigned), cur.SourceStatus, cur.SourceAssignee, cur.SourceUpdateMsg, false)
 					}
 				}
@@ -2350,6 +2486,11 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		cur.SourceChanged = false
 		cur.SourceUpdateMsg = ""
 		cur.Pinned = false
+		if targetSt == domain.StatusDone && cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd && cur.Release.Blocked {
+			cur.Release.Blocked = false
+			cur.Release.BlockedReason = ""
+			cur.Release.UpdatedAt = nowDone
+		}
 		return true, nil
 	})
 	if err != nil {
@@ -3698,19 +3839,25 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 				resolveCheckpointsNote = "桌面端已完成本轮处理"
 			}
 			freezeElapsed(cur, now)
-			cur.Status = domain.StatusReview
-			cur.Phase = "待验收"
 			cur.NeedsMeSince = nil
 			cur.ActiveCheckpoint = nil
 			cur.Stalled = false
+			if applyAutoHandoffOnTurnDoneLocked(cur) {
+				// Already reassigned remotely during the run -> transition seamlessly into 已转交!
+			} else {
+				cur.Status = domain.StatusReview
+				cur.Phase = "待验收"
+			}
 			changed = true
 		} else if !isTerminal && !hasWatcher && info.Found && !info.Reopened && cur.Status == domain.StatusFailed && info.State == "done" && localFileFresh && (info.Rebound || replyChanged || isTransientDesktopErr(cur.LastError)) {
-			cur.Status = domain.StatusReview
-			cur.Phase = "待验收"
 			cur.LastError = ""
 			cur.NeedsMeSince = nil
 			cur.ActiveCheckpoint = nil
 			cur.Stalled = false
+			if !applyAutoHandoffOnTurnDoneLocked(cur) {
+				cur.Status = domain.StatusReview
+				cur.Phase = "待验收"
+			}
 			changed = true
 		} else if !isTerminal && !hasWatcher && info.Found && (cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || (cur.Status == domain.StatusPaused && localFileFresh)) && info.State == "failed" {
 			if cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused {
@@ -3752,6 +3899,11 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	}
 	if resolveCheckpointsNote != "" {
 		_ = s.store.ResolveAllCheckpoints(persistCtx, taskID, resolveCheckpointsNote)
+	}
+	if dbChanged && updated != nil && updated.Status == domain.StatusReview && updated.Source == domain.SourceYunxiao && strings.TrimSpace(updated.ExternalID) != "" {
+		if looksLikeAgentReassignedTask(updated.Summary, info.LiveScreen) {
+			go s.verifyYunxiaoHandoffAfterTurn(taskID)
+		}
 	}
 	if info.LiveScreen != "" && agents.IsOrcaTUIPickerScreen(info.LiveScreen) {
 		s.mu.Lock()
@@ -4553,8 +4705,24 @@ func (s *Scheduler) LoadTerminalHistory(ctx context.Context, taskID string) (str
 	if !fromTranscript && existing != "" && len(existing) > len(fullScr)+200 {
 		merged = agents.MergeOrcaScreenHistory(existing, fullScr)
 	}
+	emitMu := s.taskScreenEmitMu(taskID)
+	emitMu.Lock()
+	defer emitMu.Unlock()
 	s.mu.Lock()
-	s.resetSentScreenLocked(taskID)
+	sameAsSent := s.lastSentScreen[taskID] == merged && merged != ""
+	var nextSeq uint64
+	if !sameAsSent {
+		nextSeq = s.lastSentSeq[taskID] + 1
+		s.lastSentSeq[taskID] = nextSeq
+		s.lastSentScreen[taskID] = merged
+		s.lastSentLineCount[taskID] = strings.Count(merged, "\n")
+		delete(s.lastSentMainHash, taskID)
+		if tm := s.screenFlushTimers[taskID]; tm != nil {
+			tm.Stop()
+			delete(s.screenFlushTimers, taskID)
+		}
+		delete(s.pendingScreenEmit, taskID)
+	}
 	if s.sessions[taskID] != nil || s.termBurstActive[taskID] {
 		s.liveScreens[taskID] = merged
 		s.liveScreenRev[taskID]++
@@ -4563,12 +4731,15 @@ func (s *Scheduler) LoadTerminalHistory(ctx context.Context, taskID string) (str
 	}
 	s.mu.Unlock()
 
-	s.emit("task:screen", map[string]any{
-		"taskId":  taskID,
-		"screen":  merged,
-		"summary": summary,
-		"prepend": true,
-	})
+	if !sameAsSent {
+		s.emit("task:screen", map[string]any{
+			"taskId":  taskID,
+			"seq":     nextSeq,
+			"screen":  merged,
+			"summary": summary,
+			"prepend": true,
+		})
+	}
 	_ = s.store.SaveTaskScreen(ctx, taskID, merged)
 	return merged, nil
 }
@@ -4906,6 +5077,15 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			nowWall := now.Round(0)
 			if nowWall.Sub(prevWall) > 90*time.Second {
 				go s.ReconcileDesktopSessions(ctx)
+				// Immediately catch up Dida365 & Yunxiao after OS sleep/hibernate instead of waiting up to 5m on paused monotonic timers.
+				if didaConfigured && didaSec > 0 {
+					lastDidaSync = now
+					go s.SyncSourceByID(ctx, "dida365")
+				}
+				if yxConfigured && yxSec > 0 {
+					lastYxSync = now
+					go s.SyncSourceByID(ctx, "yunxiao")
+				}
 				if dtConfigured && !s.dwsInstalling.Load() {
 					lastDtFallback = now
 					go func() {
@@ -5240,8 +5420,8 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	now := time.Now().UTC()
 	used, attn := 0, 0
 	s.mu.Lock()
-	// Client just hydrated/reloaded via Snapshot(): clear dockOnly & line-delta trackers so next live frame sends a clean full screen!
-	s.clearAllSentScreensLocked()
+	// Preserve dockOnly & line-delta trackers across routine Snapshot() calls (frontend preserves _liveMainHash/_screenSeq
+	// on matching screens and auto-recovers via getTaskScreen on mismatch; window restore clears explicitly via ClearSentScreenHashes).
 	screenCopy := make(map[string]string, len(s.liveScreens))
 	for k, v := range s.liveScreens {
 		screenCopy[k] = v
@@ -6815,11 +6995,36 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			var nextSeq uint64
 			if shouldEmitScreen {
 				s.lastScreenEmit[taskID] = now
+				if tm := s.screenFlushTimers[taskID]; tm != nil {
+					tm.Stop()
+					delete(s.screenFlushTimers, taskID)
+				}
+				delete(s.pendingScreenEmit, taskID)
 				if !canDockOnly {
 					prevSentStr = s.lastSentScreen[taskID]
 					prevSentNL = s.lastSentLineCount[taskID]
 					baseSeq = s.lastSentSeq[taskID]
 					nextSeq = baseSeq + 1
+				}
+			} else {
+				// Schedule a trailing flush timer so burst-ending tokens/prompts are NEVER silently dropped!
+				s.pendingScreenEmit[taskID] = pendingTermScreenEmit{
+					screen:        emitScreen,
+					mainHash:      ev.MainHash,
+					dockScreen:    ev.DockScreen,
+					summary:       ev.Summary,
+					dockOnlySafe:  ev.DockOnlySafe,
+					replaceScreen: ev.ReplaceScreen,
+				}
+				if s.screenFlushTimers[taskID] == nil {
+					wait := minInterval - now.Sub(s.lastScreenEmit[taskID])
+					if wait < 4*time.Millisecond {
+						wait = 4 * time.Millisecond
+					}
+					tidCopy := taskID
+					s.screenFlushTimers[taskID] = time.AfterFunc(wait, func() {
+						s.flushPendingTermScreen(tidCopy)
+					})
 				}
 			}
 			s.mu.Unlock()
@@ -7114,7 +7319,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		rm := s.reattachRuns[runID]
 		s.mu.Unlock()
 		var title, stationName string
-		var transitioned, needGitFiles bool
+		var transitioned, needGitFiles, autoHandedOff, verifyHandoffAfterTurn bool
 		var taskForGit domain.Task
 		_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 			// NEVER overwrite done/cancelled/archived/paused/queued or active needs_me checkpoint! (§4.5 / D3)
@@ -7122,8 +7327,6 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				return false, nil
 			}
 			freezeElapsed(t, now)
-			t.Status = domain.StatusReview
-			t.Phase = "待验收"
 			// Never clobber a real persisted Summary with generic boilerplate fallback text!
 			if strings.TrimSpace(ev.Summary) != "" && (!isGenericCompletionSummary(ev.Summary) || strings.TrimSpace(t.Summary) == "") {
 				t.Summary = ev.Summary
@@ -7149,6 +7352,15 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				sumForNote = ev.Summary
 			}
 			t.WritebackDraft = buildAutoWritebackDraft(t.Source, len(t.Subtasks) > 0, now, sumForNote)
+			if applyAutoHandoffOnTurnDoneLocked(t) {
+				autoHandedOff = true
+			} else {
+				t.Status = domain.StatusReview
+				t.Phase = "待验收"
+				if t.Source == domain.SourceYunxiao && strings.TrimSpace(t.ExternalID) != "" && looksLikeAgentReassignedTask(sumForNote, finalScreen) {
+					verifyHandoffAfterTurn = true
+				}
+			}
 			title = t.Title
 			stationName = t.StationName
 			transitioned = true
@@ -7210,6 +7422,9 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					cur.QueuedMessages = append([]domain.QueuedMessage(nil), cur.QueuedMessages[1:]...)
 					return true, nil
 				})
+			}
+			if verifyHandoffAfterTurn && !autoHandedOff && nextQueued == nil {
+				go s.verifyYunxiaoHandoffAfterTurn(taskID)
 			}
 			if nextQueued != nil {
 				s.clearReattachBackoff(taskID)
@@ -8553,6 +8768,11 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 		recordTerminalTransition(cur, hostSt, nowDone)
 		cur.Phase = hostPhase
 		cur.Pinned = false
+		if hostSt == domain.StatusDone && cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd && cur.Release.Blocked {
+			cur.Release.Blocked = false
+			cur.Release.BlockedReason = ""
+			cur.Release.UpdatedAt = nowDone
+		}
 		if strings.TrimSpace(editedNote) != "" {
 			cur.WritebackDraft = strings.TrimSpace(editedNote)
 		}
@@ -8570,15 +8790,18 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 		go s.refreshDoneTaskGitFilesAsync(taskID)
 	}
 	go s.notifySplitParentsOnChildDone(context.Background(), t.ID, t.ExternalID, t.SourceStatus)
+	if t.Status == domain.StatusDone {
+		go s.TriggerDependentTasks(context.Background(), t.ID)
+	}
 
 	// Task has entered StatusDone: close the Orca / T3 Code agent session opened for this task.
 	s.closeDesktopSessionForTask(ctx, *t)
 
-	// Merged batch mission: propagate StatusDone to selected subtasks locally & (when writeback=true) remotely,
+	// Merged batch mission: propagate resolved host status to selected subtasks locally & (when writeback=true) remotely,
 	// returning any unchecked subtasks back to StatusInbox (§4.7).
 	if len(t.Subtasks) > 0 {
 		cfg, _ := s.store.LoadSettings(ctx)
-		hints, errs := s.finalizeBatchSubtasks(ctx, cfg, *t, domain.StatusDone, writeback, false, t.WritebackDraft, targetStatusID, targetStatusName, selectedSubtaskIDs, hasSelection, subtaskStatusMap(subtaskStatuses))
+		hints, errs := s.finalizeBatchSubtasks(ctx, cfg, *t, t.Status, writeback, false, t.WritebackDraft, targetStatusID, targetStatusName, selectedSubtaskIDs, hasSelection, subtaskStatusMap(subtaskStatuses))
 		if len(errs) > 0 {
 			s.refreshTrayBadge(ctx)
 			s.emit("state:changed", nil)
@@ -8777,6 +9000,27 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 		cur.QueueOrder = nextOrd
 		cur.LastError = ""
 		cur.Stalled = false
+		if preReworkSnap.Status == domain.StatusReview {
+			cur.ReworkCount++
+			reason := fb
+			if reason == "" {
+				reason = "验收退回重做"
+			}
+			prevSum := strings.TrimSpace(preReworkSnap.Summary)
+			if r := []rune(prevSum); len(r) > 160 {
+				prevSum = string(r[:160]) + "…"
+			}
+			cur.ReworkHistory = append(cur.ReworkHistory, domain.ReworkRecord{
+				ID:           "rw_" + uuid.NewString()[:8],
+				Reason:       reason,
+				SourceStatus: "验收退回",
+				PrevSummary:  prevSum,
+				HappenedAt:   time.Now().UTC(),
+			})
+			if len(cur.ReworkHistory) > 20 {
+				cur.ReworkHistory = cur.ReworkHistory[len(cur.ReworkHistory)-20:]
+			}
+		}
 		if fb != "" {
 			cur.ExtraNotes = mergeNotes(cur.ExtraNotes, "验收退回意见："+fb)
 		}
@@ -9416,10 +9660,10 @@ func (s *Scheduler) UnshelveTask(ctx context.Context, taskID, targetStatus strin
 			nextPhase = "待验收"
 		default:
 			hasPriorRun := cur.StationID != "" || cur.Summary != "" || cur.OrcaResumeCmd != "" || cur.OrcaSessionID != "" || cur.SessionID != ""
-			if (cur.ShelvedFrom == domain.StatusInbox || cur.ShelvedFrom == domain.StatusQueued) && !hasPriorRun {
+			if cur.ShelvedFrom == domain.StatusFailed {
 				nextStatus = domain.StatusInbox
 				nextPhase = "待派发"
-			} else if cur.ShelvedFrom == domain.StatusInbox && !hasPriorRun {
+			} else if (cur.ShelvedFrom == domain.StatusInbox || cur.ShelvedFrom == domain.StatusQueued) && !hasPriorRun {
 				nextStatus = domain.StatusInbox
 				nextPhase = "待派发"
 			} else if hasPriorRun {
@@ -9603,6 +9847,30 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 	}
 	if updated == nil {
 		return nil, errors.New("任务不存在")
+	}
+	// Revert bound batch child subtasks back to archived (with cleared writeback ledger) so re-accepting writes back
+	// and aborting/archiving this reopened batch restores child tasks cleanly to inbox instead of stranding them in done.
+	if (prevStatus == domain.StatusDone || prevStatus == domain.StatusCancelled) && len(updated.Subtasks) > 0 {
+		_ = s.store.DeleteWritebackKeysForTask(ctx, updated.ID)
+		for _, st := range updated.Subtasks {
+			if st.IsHost || strings.TrimSpace(st.TaskID) == updated.ID {
+				continue
+			}
+			_ = s.store.DeleteWritebackKeysForTask(ctx, st.TaskID)
+			_, _ = s.store.UpdateTask(ctx, st.TaskID, func(sub *domain.Task) (bool, error) {
+				if sub.ParentBatchID != updated.ID {
+					return false, nil
+				}
+				sub.Status = domain.StatusArchived
+				sub.CompletedAt = nil
+				sub.EndedAt = nil
+				sub.EndedFrom = ""
+				sub.WritebackStatus = domain.WritebackNone
+				sub.WritebackError = ""
+				sub.WritebackKey = ""
+				return true, nil
+			})
+		}
 	}
 	s.resetAutoReopenBackoff(updated.ID)
 	s.clearReattachBackoff(updated.ID)
@@ -9840,7 +10108,16 @@ func (s *Scheduler) cleanupReferencesAfterDelete(ctx context.Context, deletedTas
 				break
 			}
 		}
-		if !needDepClear && !needSplitFix {
+		needRelSrcFix := false
+		if other.Release != nil && len(other.Release.SourceTaskIDs) > 0 {
+			for _, sid := range other.Release.SourceTaskIDs {
+				if _, hit := deletedSet[strings.TrimSpace(sid)]; hit {
+					needRelSrcFix = true
+					break
+				}
+			}
+		}
+		if !needDepClear && !needSplitFix && !needRelSrcFix {
 			continue
 		}
 		reEval := false
@@ -9850,6 +10127,21 @@ func (s *Scheduler) cleanupReferencesAfterDelete(ctx context.Context, deletedTas
 				cur.DependsOnTaskID = ""
 				cur.AutoDispatchOnDep = false
 				changed = true
+			}
+			if cur.Release != nil && len(cur.Release.SourceTaskIDs) > 0 {
+				keptSrc := make([]string, 0, len(cur.Release.SourceTaskIDs))
+				srcChanged := false
+				for _, sid := range cur.Release.SourceTaskIDs {
+					if _, hit := deletedSet[strings.TrimSpace(sid)]; hit {
+						srcChanged = true
+						continue
+					}
+					keptSrc = append(keptSrc, sid)
+				}
+				if srcChanged {
+					cur.Release.SourceTaskIDs = keptSrc
+					changed = true
+				}
 			}
 			if len(cur.SplitChildren) > 0 {
 				next := make([]domain.SplitChildRecord, 0, len(cur.SplitChildren))
@@ -10041,9 +10333,23 @@ func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus stri
 			}
 		} else {
 			for _, st := range updated.Subtasks {
-				if sub, sErr := s.store.GetTask(ctx, st.TaskID); sErr == nil && sub != nil && sub.ParentBatchID == updated.ID {
-					_ = s.store.DeleteWritebackKeysForTask(ctx, sub.ID)
+				if st.IsHost || strings.TrimSpace(st.TaskID) == updated.ID {
+					continue
 				}
+				_ = s.store.DeleteWritebackKeysForTask(ctx, st.TaskID)
+				_, _ = s.store.UpdateTask(ctx, st.TaskID, func(sub *domain.Task) (bool, error) {
+					if sub.ParentBatchID != updated.ID {
+						return false, nil
+					}
+					sub.Status = domain.StatusArchived
+					sub.CompletedAt = nil
+					sub.EndedAt = nil
+					sub.EndedFrom = ""
+					sub.WritebackStatus = domain.WritebackNone
+					sub.WritebackError = ""
+					sub.WritebackKey = ""
+					return true, nil
+				})
 			}
 		}
 	}
@@ -10662,4 +10968,85 @@ func firstSentence(s string) string {
 		return string(r[:96]) + "..."
 	}
 	return s
+}
+
+// applyAutoHandoffOnTurnDoneLocked transitions a task directly into 「已转交」 (StatusArchived + HandedOffTo)
+// when an agent turn completes and the task was already confirmed reassigned to a colleague.
+func applyAutoHandoffOnTurnDoneLocked(t *domain.Task) bool {
+	if t == nil {
+		return false
+	}
+	who := strings.TrimSpace(t.HandedOffTo)
+	if who == "" {
+		return false
+	}
+	t.Status = domain.StatusArchived
+	t.ManuallyArchived = false
+	t.Pinned = false
+	t.ActiveCheckpoint = nil
+	t.NeedsMeSince = nil
+	t.Stalled = false
+	t.ShelvedUntil = nil
+	t.ShelvedFrom = ""
+	t.Phase = "已转交给 " + who
+	t.SourceChanged = false
+	if t.HandedOffAt == nil {
+		now := time.Now().UTC()
+		t.HandedOffAt = &now
+	}
+	if strings.Contains(t.SourceUpdateMsg, "本轮结束后将自动移入已转交") {
+		t.SourceUpdateMsg = strings.Replace(t.SourceUpdateMsg, "本轮结束后将自动移入已转交", "已自动移入已转交", 1)
+	}
+	return true
+}
+
+// looksLikeAgentReassignedTask checks whether the agent's latest reply or terminal tail
+// indicates it updated/reassigned a Yunxiao work item so we can immediately verify via API.
+func looksLikeAgentReassignedTask(summary, screen string) bool {
+	tail := screen
+	if len(tail) > 6000 {
+		tail = tail[len(tail)-6000:]
+	}
+	combined := strings.ToLower(summary + "\n" + tail)
+	if strings.TrimSpace(combined) == "" {
+		return false
+	}
+	signals := []string{
+		"yunxiao__update_work_item",
+		"update_work_item",
+		"已转派",
+		"转派给",
+		"转交给",
+		"移交给",
+		"专派给",
+		"重新指派",
+		"处理人已",
+		"指派给",
+	}
+	for _, sig := range signals {
+		if strings.Contains(combined, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyYunxiaoHandoffAfterTurn runs a fast single-item Yunxiao inspection right after an agent
+// finishes a turn mentioning reassignment, moving the task straight into 「已转交」 within ~0.5s
+// without waiting for the next background sync tick.
+func (s *Scheduler) verifyYunxiaoHandoffAfterTurn(taskID string) {
+	if s == nil || s.syncer == nil || strings.TrimSpace(taskID) == "" || s.quitting.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cfg, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return
+	}
+	changed, _ := s.syncer.InspectSingleTask(ctx, cfg, taskID)
+	if changed {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
 }

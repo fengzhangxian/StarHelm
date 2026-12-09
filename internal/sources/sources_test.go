@@ -2416,3 +2416,52 @@ func TestYunxiaoCloseSkipsUpdateWhenStatusAlreadyMatches(t *testing.T) {
 		t.Fatalf("expected 1 status update when status differs, got %d", updateCalls)
 	}
 }
+
+func TestSyncerReviewReassignedAutoMovesToHandedOff(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+
+	// Seed a StatusReview task (simulating agent just finished transferring WTFP-1660 to 陈念鹏 in chat)
+	reviewTask := domain.Task{
+		ID:              "t_rev_handoff",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "ext_rev_1660",
+		Title:           "oona-首页样式",
+		Status:          domain.StatusReview,
+		Phase:           "待验收",
+		SourceStatus:    "待确认",
+		SourceAssignee:  "冯彰显",
+		SourceChanged:   true,
+		SourceUpdateMsg: "云效工作项已转派给「陈念鹏」（当前状态：待确认），建议确认是否中止或归档",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := st.SaveTask(ctx, reviewTask); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	ad := &inspectingFakeAdapter{
+		fakeAdapter: fakeAdapter{id: "yunxiao", name: "云效工作项", items: nil},
+		inspections: map[string]RemoteTaskInspection{
+			"ext_rev_1660": {Kind: RemoteStateReassigned, StatusID: "28", StatusName: "待确认", Assignee: "陈念鹏", AssigneeID: "u_cnp"},
+		},
+	}
+	syncer := NewSyncer(st, ad)
+	changed, info := syncer.InspectSingleTask(ctx, domain.DefaultSettings(), reviewTask.ID)
+	if !changed || info.Kind != RemoteStateReassigned {
+		t.Fatalf("expected InspectSingleTask changed=true kind=reassigned, got changed=%v kind=%s", changed, info.Kind)
+	}
+	got, err := st.GetTask(ctx, reviewTask.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.Status != domain.StatusArchived || got.ManuallyArchived || got.HandedOffTo != "陈念鹏" || got.Phase != "已转交给 陈念鹏" || got.SourceChanged {
+		t.Fatalf("expected seamless auto-handoff into 已转交 with no warning banner, got st=%s manual=%v handoff=%q phase=%q srcChanged=%v msg=%q",
+			got.Status, got.ManuallyArchived, got.HandedOffTo, got.Phase, got.SourceChanged, got.SourceUpdateMsg)
+	}
+}
