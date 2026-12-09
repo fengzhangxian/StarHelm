@@ -137,6 +137,10 @@
     attachTextRefreshPf: false,
     settingsTab: (() => { try { return localStorage.getItem('starhelm_pref_settings_tab') || 'dida'; } catch (_) { return 'dida'; } })(),
     settingsDraft: null,
+    editingTplIdx: -1,
+    tplAdding: false,
+    tplSearch: '',
+    tplCatFilter: 'all',
     editTaskId: '',
     editTaskMeta: null,
     closeTaskId: '',
@@ -5404,8 +5408,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return false;
   }
 
+  function isTermBgTaskHeaderLine(line) {
+    const s = stripAnsiPlain(line).trim();
+    return /^[●○]\s*\[\d{2}:\d{2}:\d{2}\]\s+\S/.test(s);
+  }
+
   function isTermFooterLine(line) {
-    return isPowerlineStatusLine(line) || isTermHintOrModeLine(line) || isTermActivityLine(line);
+    return isPowerlineStatusLine(line) || isTermHintOrModeLine(line) || isTermActivityLine(line) || isTermBgTaskHeaderLine(line);
   }
 
   function isTermRuleLine(line) {
@@ -5607,21 +5616,61 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const pillLines = [];
     const hintLines = [];
     const activityLines = [];
+    const bgTaskLines = [];
 
-    // Phase 1: peel bottom Powerline statusline pills, hint/mode lines, and any subagent status panel below the prompt box
-    // (Antigravity renders `─── / > / ─── / ● Agent(...) / ─── / ? for shortcuts ... subagent(s) / Powerline`).
+    const findTrailingBgTaskStart = (arr, endIdx) => {
+      if (endIdx < 0 || endIdx >= arr.length) return -1;
+      const tailTr = stripAnsiPlain(arr[endIdx]).trim();
+      if (!tailTr || !/\b(?:timer\s+)?running$/i.test(tailTr)) return -1;
+      const minIdx = Math.max(0, endIdx - 5);
+      for (let idx = endIdx; idx >= minIdx; idx--) {
+        const cand = stripAnsiPlain(arr[idx]).trim();
+        if (!cand || isTermRuleLine(cand)) break;
+        if (isTermBgTaskHeaderLine(cand)) return idx;
+        if (idx === endIdx && /^[●○]\s*(?:\d+m\s*)?\d+s\s+timer\s+running\b/i.test(cand)) return idx;
+        if (idx < endIdx && (/^[>❯›]/.test(cand) || isPowerlineStatusLine(cand) || isTermHintOrModeLine(cand))) break;
+      }
+      return -1;
+    };
+
+    const joinWrappedBgTaskLines = (parts) => {
+      let out = '';
+      for (const part of parts) {
+        const seg = stripAnsiPlain(part).trim();
+        if (!seg) continue;
+        if (!out) {
+          out = seg;
+        } else if (/[-/\\=:.'"([_]$/.test(out)) {
+          out += seg;
+        } else {
+          out += ' ' + seg;
+        }
+      }
+      return out;
+    };
+
+    // Phase 1: peel bottom Powerline statusline pills, hint/mode lines, live background shell/timer tasks,
+    // and any subagent status panel below the prompt box
+    // (Antigravity renders `─── / > / ─── / ● [HH:MM:SS] ... running / ─── / esc to cancel ... 1 task(s) / Powerline`).
     while (rawLines.length) {
       const tr = stripAnsiPlain(rawLines[rawLines.length - 1]).trim();
       if (!tr) { rawLines.pop(); continue; }
       if (isPowerlineStatusLine(tr)) { pillLines.unshift(rawLines.pop()); continue; }
+      const bgStart = findTrailingBgTaskStart(rawLines, rawLines.length - 1);
+      if (bgStart >= 0) {
+        const joinedBg = joinWrappedBgTaskLines(rawLines.slice(bgStart));
+        rawLines.length = bgStart;
+        if (joinedBg) bgTaskLines.unshift(joinedBg);
+        continue;
+      }
       if (isTermActivityLine(tr)) { activityLines.unshift(tr); rawLines.pop(); continue; }
       if (isTermHintOrModeLine(tr)) { hintLines.unshift(stripAnsiPlain(rawLines.pop()).trim()); continue; }
-      // If a horizontal divider sits directly below live `● Agent(...)` subagent rows, peel the divider + subagent rows
-      // so Phase 2 can cleanly peel the `─── / > / ───` input box directly above them!
-      if (isTermRuleLine(tr) && (pillLines.length || hintLines.length)) {
+      // If a horizontal divider sits directly below live `● Agent(...)` subagent rows or `● [HH:MM:SS] ... running`
+      // background tasks, peel the divider so Phase 2 can cleanly peel the `─── / > / ───` input box above them!
+      if (isTermRuleLine(tr) && (pillLines.length || hintLines.length || bgTaskLines.length)) {
         let k = rawLines.length - 2;
         while (k >= 0 && !stripAnsiPlain(rawLines[k]).trim()) k--;
-        if (k >= 0 && isTermActivityLine(rawLines[k])) {
+        if (k >= 0 && (isTermActivityLine(rawLines[k]) || findTrailingBgTaskStart(rawLines, k) >= 0)) {
           rawLines.pop();
           continue;
         }
@@ -5764,12 +5813,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const pillRows = extractPowerlinePills(pillLines);
     const footerSummary = activityLines.filter(l => !/^[└╰│|]?\s*tip:/i.test(l)).slice(-1)[0]
+      || bgTaskLines.slice(-1)[0]
       || [hintLeft, hintRight].filter(Boolean).join(' · ')
       || (pillRows[0]?.map(p => p.text).join(' · ') || '');
 
     return {
       mainLines: rawLines,
       activityLines,
+      bgTaskLines,
       hintLeft,
       hintRight,
       pillRows,
@@ -5785,7 +5836,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const d = parseNativeTermDock(screen);
     return {
       mainLines: d.mainLines,
-      footerLines: [...d.activityLines, d.hintLeft, d.hintRight].filter(Boolean),
+      footerLines: [...d.activityLines, ...d.bgTaskLines, d.hintLeft, d.hintRight].filter(Boolean),
     };
   }
 
@@ -6460,6 +6511,48 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function renderTermActivityHTML(activityLines, isRunning, hasPendingEcho) {
     return renderTermActivitySpecHTML(buildTermActivitySpec(activityLines, isRunning, hasPendingEcho));
+  }
+
+  function parseTermBgTaskItem(rawLine) {
+    const clean = stripAnsiPlain(rawLine || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+    let rest = clean.replace(/^[●○]\s*/, '');
+    let ts = '';
+    const tsMatch = rest.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*/);
+    if (tsMatch) {
+      ts = tsMatch[1];
+      rest = rest.slice(tsMatch[0].length).trim();
+    }
+    let tag = '后台任务';
+    if (/\btimer\s+running$/i.test(rest)) {
+      tag = '定时等待';
+      rest = rest.replace(/\s*\btimer\s+running$/i, '').trim() || 'timer';
+    } else if (/\brunning$/i.test(rest)) {
+      rest = rest.replace(/\s*\brunning$/i, '').trim();
+    }
+    return { tag, ts, cmd: rest || clean, status: '运行中', title: clean };
+  }
+
+  function renderTermBgTasksHTML(bgTaskLines) {
+    if (!Array.isArray(bgTaskLines) || !bgTaskLines.length) return '';
+    return bgTaskLines.map(raw => {
+      const item = parseTermBgTaskItem(raw);
+      if (!item) return '';
+      return `<div class="term-bgtask-item" title="${esc(item.title)}"><span class="term-bgtask-dot" aria-hidden="true">●</span><span class="term-bgtask-tag">${esc(item.tag)}</span>${item.ts ? `<span class="term-bgtask-ts">${esc(item.ts)}</span>` : ''}<span class="term-bgtask-cmd">${esc(item.cmd)}</span><span class="term-bgtask-st">${esc(item.status)}</span></div>`;
+    }).filter(Boolean).join('');
+  }
+
+  function patchTermBgTasksBar(bgEl, bgTaskLines) {
+    if (!bgEl) return false;
+    const html = renderTermBgTasksHTML(bgTaskLines);
+    const nextDisp = html ? '' : 'none';
+    const visChanged = bgEl.style.display !== nextDisp;
+    if (bgEl.dataset.sig !== html) {
+      bgEl.dataset.sig = html;
+      bgEl.innerHTML = html;
+    }
+    if (visChanged) bgEl.style.display = nextDisp;
+    return visChanged;
   }
 
   // Generic zero-rebuild in-place activity bar updater: patches ONLY .term-act-body at 60fps
@@ -8721,6 +8814,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           mainSig,
           footerText: cache.dock.footerText,
           activityLines: cache.dock.activityLines,
+          bgTaskLines: cache.dock.bgTaskLines || [],
           hintLeft: cache.dock.hintLeft,
           hintRight: cache.dock.hintRight,
           pillRows: cache.dock.pillRows,
@@ -8802,6 +8896,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           mainSig,
           footerText: tailDock.footerText,
           activityLines: tailDock.activityLines,
+          bgTaskLines: tailDock.bgTaskLines || [],
           hintLeft: tailDock.hintLeft,
           hintRight: tailDock.hintRight,
           pillRows: tailDock.pillRows,
@@ -8833,6 +8928,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         mainSig,
         footerText: cache.dock.footerText,
         activityLines: cache.dock.activityLines,
+        bgTaskLines: cache.dock.bgTaskLines || [],
         hintLeft: cache.dock.hintLeft,
         hintRight: cache.dock.hintRight,
         pillRows: cache.dock.pillRows,
@@ -8881,6 +8977,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       mainSig,
       footerText: dock.footerText,
       activityLines: dock.activityLines,
+      bgTaskLines: dock.bgTaskLines || [],
       hintLeft: dock.hintLeft,
       hintRight: dock.hintRight,
       pillRows: dock.pillRows,
@@ -8982,6 +9079,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return {
       ...parts,
       activityLines: dock.activityLines,
+      bgTaskLines: dock.bgTaskLines || [],
       pillRows: dock.pillRows,
       hintLeft: dock.hintLeft,
       hintRight: dock.hintRight,
@@ -9007,6 +9105,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
     const effectiveActHtml = renderTermActivityHTML(parts.activityLines, isRunning, echoState.items.length > 0);
+    const bgTasksHtml = renderTermBgTasksHTML(parts.bgTaskLines);
     const pillsHtml = renderTermPillsHTML(parts.pillRows);
     const safeBodyHtml = parts.bodyHtml != null
       ? parts.bodyHtml
@@ -9048,6 +9147,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button type="button" class="term-send-btn" id="btnTermCmdSend" title="立即发送给智能体（Enter）">立即发送</button>
             ${isRunning ? `<button type="button" class="term-stop-ico-btn" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
           </div>
+          <div class="term-bgtasks-bar" id="termBgTasksBar" data-sig="${esc(bgTasksHtml)}" style="${bgTasksHtml ? '' : 'display:none'}">${bgTasksHtml}</div>
           <div class="term-hint-row" id="termHintRow">
             <div class="term-hint-l">
               <button type="button" class="term-hint-act" id="btnTermHintLeft" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" title="点击执行或展开快捷键">${esc(leftHint)}</button>
@@ -9094,11 +9194,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const seen = new Set();
     const out = [];
     const pushItem = (it, kind) => {
-      const k = String(it.cmd || '').toLowerCase();
-      if (!k || seen.has(k)) return;
+      const k = String(it.cmd || '').toLowerCase() + '|' + kind + '|' + String(it.label || '').toLowerCase();
+      if (!it.cmd || seen.has(k)) return;
       seen.add(k);
       out.push({
         cmd: it.cmd,
+        label: it.label || '',
+        slash: it.slash || '',
+        category: it.category || '',
+        pinned: Boolean(it.pinned),
         desc: it.desc || '',
         kind: it.kind || kind,
         source: it.source || '',
@@ -9107,13 +9211,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
     const pushTemplates = () => {
       const tpls = typeof getPromptTemplates === 'function' ? getPromptTemplates() : [];
-      for (const tpl of tpls) {
+      const ordered = [...tpls].sort((a, b) => (b?.pinned ? 1 : 0) - (a?.pinned ? 1 : 0));
+      for (const tpl of ordered) {
         const lbl = String(tpl?.label || '').trim();
         const body = String(tpl?.text || '').trim();
         if (!lbl || !body) continue;
+        const alias = normalizeTemplateSlash(tpl?.slash || '');
         const preview = body.replace(/\s*\n+\s*/g, ' · ');
         pushItem({
-          cmd: '/' + lbl,
+          cmd: '/' + (alias || lbl),
+          label: lbl,
+          slash: alias,
+          category: String(tpl?.category || '').trim(),
+          pinned: Boolean(tpl?.pinned),
           desc: preview,
           kind: 'template',
           insertText: body,
@@ -9702,14 +9812,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const scored = [];
     for (const it of catalog) {
       const cmdLow = it.cmd.slice(1).toLowerCase();
+      const lblLow = String(it.label || '').toLowerCase();
+      const slashLow = String(it.slash || '').toLowerCase();
+      const catLow = String(it.category || '').toLowerCase();
       const descLow = it.desc.toLowerCase();
       if (!q) {
-        scored.push({ it, score: it.kind === 'template' ? 1 : 0 });
+        scored.push({ it, score: it.kind === 'template' ? (it.pinned ? 2 : 1) : 0 });
       } else if (isTplKeyword && it.kind === 'template') {
+        scored.push({ it, score: it.pinned ? 5 : 4 });
+      } else if (cmdLow.startsWith(q) || (slashLow && slashLow.startsWith(q))) {
         scored.push({ it, score: 4 });
-      } else if (cmdLow.startsWith(q)) {
-        scored.push({ it, score: 3 });
-      } else if (cmdLow.includes(q)) {
+      } else if (lblLow && lblLow.startsWith(q)) {
+        scored.push({ it, score: 3.5 });
+      } else if (cmdLow.includes(q) || (lblLow && lblLow.includes(q))) {
+        scored.push({ it, score: 2.5 });
+      } else if (catLow && catLow.includes(q)) {
         scored.push({ it, score: 2 });
       } else if (descLow.includes(q)) {
         scored.push({ it, score: 1 });
@@ -9730,15 +9847,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isTaskComposer = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput';
     const tplCnt = typeof getPromptTemplates === 'function' ? getPromptTemplates().length : 0;
     const hdTitle = isTaskComposer ? `指令模板 / 技能 / 命令（${tplCnt} 模板 · ${ui.localSkills.length} 技能）` : `指令模板、技能与命令（${tplCnt} 模板）`;
-    const hdKeys = isTaskComposer ? '↑↓ 选择 · Tab/Enter 插入 · Esc 关闭' : '↑↓ 选择 · Tab/Enter 插入 · Esc 关闭';
-    menu.innerHTML = `<div class="term-slash-hd"><span>${esc(hdTitle)}</span><span>${esc(hdKeys)}</span></div>` +
+    const hdKeys = '↑↓ · Tab/Enter · Esc';
+    menu.innerHTML = `<div class="term-slash-hd"><span>${esc(hdTitle)}</span><span class="term-slash-hd-r"><span>${esc(hdKeys)}</span><button type="button" class="term-slash-manage" data-open-stab="templates" title="管理指令模板">管理</button></span></div>` +
       matches.map((it, idx) => {
         const tagCls = it.kind === 'template' ? ' is-tpl' : (it.kind === 'skill' ? ' is-skill' : '');
-        const tagLbl = it.kind === 'template' ? '模板' : (it.kind === 'skill' ? '技能' : '命令');
+        const tagLbl = it.kind === 'template' ? (it.category || '模板') : (it.kind === 'skill' ? '技能' : '命令');
+        const showLblPrefix = it.kind === 'template' && it.label && it.slash && it.slash.toLowerCase() !== it.label.toLowerCase();
+        const descHtml = showLblPrefix
+          ? `<strong class="term-slash-lbl">${esc(it.label)}</strong>${esc(it.desc)}`
+          : esc(it.desc);
         return `<button type="button" class="term-slash-item${idx === ui.slashMenuIdx ? ' active' : ''}" data-pick-slash="${esc(it.cmd)}" data-slash-idx="${idx}" title="${esc(it.insertText || it.desc || it.cmd)}">
         <span class="term-slash-cmd">${esc(it.cmd)}</span>
-        <span class="term-slash-tag${tagCls}">${tagLbl}</span>
-        <span class="term-slash-desc">${esc(it.desc)}</span>
+        <span class="term-slash-tag${tagCls}">${esc(tagLbl)}</span>
+        <span class="term-slash-desc">${descHtml}</span>
       </button>`;
       }).join('');
     menu.classList.add('open');
@@ -11525,11 +11646,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         || readyStations.find(s => s.showInDock !== false)
         || readyStations[0]
         || null;
-      const quickTpls = getPromptTemplates().slice(0, 4);
+      const quickTpls = getQuickBarPromptTemplates(6);
       const inboxDraftNote = ui.drafts['inq:' + t.id] || '';
       const quickComposerHtml = defBay ? `
         <div class="inbox-quick-composer">
-          ${quickTpls.length ? `<div class="inbox-quick-chips">${quickTpls.map(tpl => `<button type="button" class="qchip" data-inbox-quick-tpl="${esc(tpl.text)}" title="${esc(tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}</div>` : ''}
+          ${quickTpls.length ? `<div class="inbox-quick-chips">${quickTpls.map(tpl => `<button type="button" class="qchip" data-inbox-quick-tpl="${esc(tpl.text)}" title="${esc((tpl.slash ? '/' + tpl.slash + ' · ' : '') + tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}<button type="button" class="qchip is-manage" data-open-stab="templates" title="管理指令模板">管理</button></div>` : ''}
           <div class="inbox-quick-row">
             <textarea id="inboxQuickInput" data-inbox-quick-task="${esc(t.id)}" rows="1" placeholder="直接补充要求并按 Enter，立即交给 ${esc(defBay.name)} 开始处理…">${esc(inboxDraftNote)}</textarea>
             <div class="btn-split">
@@ -12383,6 +12504,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const parts = applyLiveDockOverride(t, renderNativeTerminalParts(getTaskLiveScreenText(t), isRunning, 180, '', false, hideInterceptedQuestion));
       const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
       const actHtml = renderTermActivityHTML(parts.activityLines, isRunning, echoState.items.length > 0);
+      const bgTasksHtml = renderTermBgTasksHTML(parts.bgTaskLines);
       const pillsHtml = renderTermPillsHTML(parts.pillRows);
       const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
       const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
@@ -12405,6 +12527,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}" title="立即发送（Enter）">发送</button>
             ${isRunning ? `<button type="button" class="term-stop-ico-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
           </div>
+          <div class="term-bgtasks-bar" data-m-bgtasks="${esc(t.id)}" data-sig="${esc(bgTasksHtml)}" style="${bgTasksHtml ? '' : 'display:none'}">${bgTasksHtml}</div>
           <div class="term-hint-row">
             <div class="term-hint-l">
               <button type="button" class="term-hint-act" data-m-hint-l="${esc(t.id)}" data-term-hint-act="${leftHint.toLowerCase().includes('esc') ? 'esc' : 'shortcuts'}" data-target-task="${esc(t.id)}">${esc(leftHint)}</button>
@@ -12503,6 +12626,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (actBar && patchTermActivityBar(actBar, dock.activityLines, isRunning, pendingEchoes.length > 0)) {
       dockChanged = true;
     }
+    const bgBar = $('#termBgTasksBar');
+    if (bgBar && patchTermBgTasksBar(bgBar, dock.bgTaskLines)) {
+      dockChanged = true;
+    }
     const pillsBar = $('#termPillsBar');
     if (pillsBar) {
       const pillsHtml = renderTermPillsHTML(dock.pillRows);
@@ -12548,6 +12675,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let dockChanged = false;
     const actEl = pane.querySelector(`[data-m-act="${CSS.escape(t.id)}"]`);
     if (actEl && patchTermActivityBar(actEl, dock.activityLines, isRunning, pendingEchoes.length > 0)) {
+      dockChanged = true;
+    }
+    const bgEl = pane.querySelector(`[data-m-bgtasks="${CSS.escape(t.id)}"]`);
+    if (bgEl && patchTermBgTasksBar(bgEl, dock.bgTaskLines)) {
       dockChanged = true;
     }
     const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
@@ -12611,6 +12742,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let dockChanged = false;
     const actBar = $('#termActivityBar');
     if (actBar && patchTermActivityBar(actBar, parts.activityLines, isRunning, echoState.items.length > 0)) {
+      dockChanged = true;
+    }
+    const bgBar = $('#termBgTasksBar');
+    if (bgBar && patchTermBgTasksBar(bgBar, parts.bgTaskLines)) {
       dockChanged = true;
     }
     const pillsBar = $('#termPillsBar');
@@ -12732,6 +12867,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       let dockChanged = false;
       const actEl = pane.querySelector(`[data-m-act="${CSS.escape(t.id)}"]`);
       if (actEl && patchTermActivityBar(actEl, parts.activityLines, isRunning, echoState.items.length > 0)) {
+        dockChanged = true;
+      }
+      const bgEl = pane.querySelector(`[data-m-bgtasks="${CSS.escape(t.id)}"]`);
+      if (bgEl && patchTermBgTasksBar(bgEl, parts.bgTaskLines)) {
         dockChanged = true;
       }
       const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
@@ -13712,23 +13851,53 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   const DEFAULT_PROMPT_TEMPLATES = [
-    { label: '先给方案再改', text: '先输出根因分析与改动方案，确认后再改代码。' },
-    { label: '改完跑单测', text: '改完跑通相关单元测试并附结果。' },
-    { label: '仅排查不改码', text: '仅做排查定位，不要修改任何代码。' },
+    { label: '先查根因再改', slash: 'rootcause', category: '排障', pinned: true, text: '先输出根因分析与改动方案，确认后再改代码。' },
+    { label: '改完跑单测', slash: 'test', category: '研发', pinned: true, text: '改完跑通相关单元测试并附结果。' },
+    { label: '仅排查不改码', slash: 'readonly', category: '排障', pinned: true, text: '仅做排查定位，不要修改任何代码。' },
   ];
+
+  function normalizeTemplateSlash(raw) {
+    return String(raw || '').trim().replace(/^[/\\]+/, '').replace(/\s+/g, '').slice(0, 24);
+  }
 
   function getPromptTemplates() {
     const list = ui.snap?.settings?.promptTemplates;
     return (Array.isArray(list) && list.length) ? list : DEFAULT_PROMPT_TEMPLATES;
   }
 
+  function getQuickBarPromptTemplates(limit = 6) {
+    const list = getPromptTemplates();
+    const pinned = list.filter(t => Boolean(t?.pinned));
+    if (pinned.length) return pinned.slice(0, limit);
+    return list.slice(0, Math.min(4, limit));
+  }
+
+  async function persistPromptTemplates(nextList, successMsg = '已保存指令模板') {
+    const snap = await callBackend('savePromptTemplates', { templates: nextList });
+    if (snap) {
+      setSnapshot(snap);
+      if (ui.settingsDraft) ui.settingsDraft.promptTemplates = JSON.parse(JSON.stringify(snap.settings?.promptTemplates || nextList));
+    }
+    renderPromptTemplateChips();
+    if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'templates') {
+      renderSettingsModal();
+    }
+    if (successMsg) toast(successMsg);
+    return snap;
+  }
+
   function renderPromptTemplateChips() {
     const host = $('#pfTemplateChips');
     if (!host) return;
-    const tpls = getPromptTemplates();
+    const tpls = getPromptTemplates().map((tpl, idx) => ({ tpl, idx }));
+    tpls.sort((a, b) => (b.tpl?.pinned ? 1 : 0) - (a.tpl?.pinned ? 1 : 0) || a.idx - b.idx);
     host.innerHTML = [
-      ...tpls.map((tpl, idx) => `<span class="qchip-wrap"><button type="button" class="qchip" data-qnote="${esc(tpl.text)}" title="${esc(tpl.text)}">+ ${esc(tpl.label)}</button><button type="button" class="qchip-del" data-del-tpl="${idx}" title="移除此快捷模板">×</button></span>`),
-      `<button type="button" class="qchip is-add" id="btnOpenSaveTpl" title="将常用指令保存为快捷模板">+ 存为模板</button>`
+      ...tpls.map(({ tpl, idx }) => {
+        const aliasTip = tpl.slash ? `/${tpl.slash} · ` : '';
+        return `<span class="qchip-wrap"><button type="button" class="qchip" data-qnote="${esc(tpl.text)}" title="${esc(aliasTip + tpl.text)}">+ ${esc(tpl.label)}</button><button type="button" class="qchip-del" data-del-tpl="${idx}" title="移除此模板">×</button></span>`;
+      }),
+      `<button type="button" class="qchip is-add" id="btnOpenSaveTpl" title="将常用指令保存为模板">+ 存为模板</button>`,
+      `<button type="button" class="qchip is-manage" data-open-stab="templates" title="打开指令模板管理页">管理</button>`
     ].join('');
   }
 
@@ -14143,11 +14312,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open')) closeDockOverlay();
+    closeTermSlashMenu();
     if (tab) {
       ui.settingsTab = tab;
       saveUiPref('starhelm_pref_settings_tab', ui.settingsTab);
     }
-    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'appearance', 'projects', 'system', 'about'].includes(ui.settingsTab)) {
+    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about'].includes(ui.settingsTab)) {
       ui.settingsTab = 'profile';
     }
     const bar = $('#settingsUnsavedBar');
@@ -14438,6 +14608,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       stations: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m9 10 2.5 2L9 14"/><path d="M13 14h2.5"/></svg>',
       mcp_server: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
       projects: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>',
+      templates: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m14.2 8.5-4.4 7"/></svg>',
       appearance: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a4.5 4.5 0 0 0 0 9 2.5 2.5 0 0 1 0 5"/><circle cx="8.5" cy="9.5" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="9.5" r="1" fill="currentColor" stroke="none"/></svg>',
       system: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2" fill="var(--surf-elev-solid)"/><circle cx="15" cy="12" r="2" fill="var(--surf-elev-solid)"/><circle cx="10" cy="17" r="2" fill="var(--surf-elev-solid)"/></svg>',
       about: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8.5" r="0.8" fill="currentColor" stroke="none"/></svg>',
@@ -14462,6 +14633,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return `<span class="s-nav-badge is-err"><i class="s-dot err"></i>${errTxt}</span>`;
     };
     const repoCnt = (cfg.repos || []).length;
+    const tplCntNav = getPromptTemplates().length;
 
     const dtIssuesNav = ui.snap.dingTalkRuntime?.issues || [];
     const dtHasErrNav = dtIssuesNav.some(x => x.severity === 'error');
@@ -14482,6 +14654,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${navItem('stations', draftFeats.cliStations ? '智能体工位' : 'AI 助手', `<span class="s-nav-badge ${readyStCnt === 0 && stations.length > 0 ? 'is-err' : 'is-mono'}">${readyStCnt}/${stations.length}</span>`)}
       ${draftFeats.cliStations ? navItem('mcp_server', '星舵 MCP', `<span class="s-nav-badge is-ok">就绪</span>`) : ''}
       ${draftFeats.codeWorkspace ? navItem('projects', '项目', repoCnt ? `<span class="s-nav-badge is-mono">${repoCnt}</span>` : '') : ''}
+      ${navItem('templates', '指令模板', tplCntNav ? `<span class="s-nav-badge is-mono">${tplCntNav}</span>` : '')}
       ${navItem('appearance', '外观与主题', '')}
       ${navItem('system', '调度与系统', '')}
       <div class="s-nav-group">版本与开源</div>
@@ -15516,12 +15689,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const defWs = String(cfg.defaultWorkspace || '').trim();
       const sameWs = (a, b) => a && b && String(a).replace(/\\/g, '/').toLowerCase() === String(b).replace(/\\/g, '/').toLowerCase();
       const repoList = cfg.repos || [];
-      const tplList = (Array.isArray(cfg.promptTemplates) && cfg.promptTemplates.length) ? cfg.promptTemplates : DEFAULT_PROMPT_TEMPLATES;
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>项目工作目录与常用指令模板</h4>
-            <p>配置新派发任务的默认工作目录、管理本地代码仓库/工作区清单，以及常用派发快捷指令。</p>
+            <h4>项目与工作目录</h4>
+            <p>配置默认工作目录并管理本地代码仓库与工作区清单。</p>
           </div>
           <button class="btn primary" id="btnAddRepoInSettings" type="button" style="flex-shrink:0">+ 添加项目目录</button>
         </div>
@@ -15558,30 +15730,116 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 </div>`;
               }).join('')}
             </div>` : `<div style="font-size:11.5px;color:var(--text-3);padding:4px 0">尚未登记项目目录，点击右上角「+ 添加项目目录」或直接点上方「选择文件夹」即可。</div>`}
-        </div>
-        <div class="s-sec">
-          <h4>常用派发指令模板（派发窗一键插入 · 支持多行）</h4>
-          <div class="tpl-add-box">
-            <div class="tpl-add-top">
-              <input type="text" id="setNewTplLabel" class="native-input" style="flex:1;height:28px;font-size:11.5px" placeholder="短标签（如 查根因 / 按设计稿实现）" value="${ui.editingTplIdx >= 0 && tplList[ui.editingTplIdx] ? esc(tplList[ui.editingTplIdx].label || '') : ''}" />
-              ${ui.editingTplIdx >= 0 ? `<button class="btn" id="btnCancelEditSetTpl" type="button" style="height:28px;font-size:11.5px;flex-shrink:0">取消编辑</button>` : ''}
-              <button class="btn primary" id="btnAddSetTpl" type="button" style="height:28px;font-size:11.5px;flex-shrink:0">${ui.editingTplIdx >= 0 ? '保存修改' : '添加模板'}</button>
+        </div>`;
+    } else if (ui.settingsTab === 'templates') {
+      const tplList = getPromptTemplates();
+      const pinnedCnt = tplList.filter(x => Boolean(x.pinned)).length;
+      const cats = [...new Set(tplList.map(x => String(x.category || '').trim()).filter(Boolean))];
+      if (ui.tplCatFilter !== 'all' && ui.tplCatFilter !== 'pinned' && !cats.includes(ui.tplCatFilter)) {
+        ui.tplCatFilter = 'all';
+      }
+      const qLow = String(ui.tplSearch || '').trim().toLowerCase();
+      const renderEditorCard = (tpl, isEdit) => {
+        const initLbl = tpl ? String(tpl.label || '') : '';
+        const initSlash = tpl ? normalizeTemplateSlash(tpl.slash || '') : '';
+        const initCat = tpl ? String(tpl.category || '') : '';
+        const initText = tpl ? String(tpl.text || '') : '';
+        const initPin = tpl ? Boolean(tpl.pinned) : true;
+        const triggerPreview = '/' + (initSlash || initLbl || '模板名');
+        const lineCnt = initText ? initText.split('\n').length : 0;
+        return `
+          <div class="tpl-editor-card${isEdit ? ' is-editing' : ' is-new'}" id="tplEditorCard">
+            <div class="tpl-editor-meta">
+              <input type="text" id="setTplLabel" class="native-input" style="flex:1.4;min-width:150px;height:28px;font-size:12px" placeholder="模板名称（如 按照详细设计实现）" value="${esc(initLbl)}" />
+              <div class="tpl-slash-input-wrap" title="可选简短英文/拼音别名，在任意输入框输入 /快捷词 即可快速引用">
+                <span class="tpl-slash-prefix">/</span>
+                <input type="text" id="setTplSlash" class="native-input tpl-slash-input" placeholder="快捷词（可选）" value="${esc(initSlash)}" />
+              </div>
+              <input type="text" id="setTplCat" list="tplCatPresets" class="native-input" style="width:104px;height:28px;font-size:11.5px" placeholder="分类（可选）" value="${esc(initCat)}" />
             </div>
-            <textarea id="setNewTplText" class="native-ta tpl-edit-ta" rows="3" placeholder="输入常用指令正文（支持多行分点，例如：&#10;/goal 按照详细设计文档实现&#10;1. 完整实现功能，不要偏离&#10;2. 代码审查通过，单测全过）">${ui.editingTplIdx >= 0 && tplList[ui.editingTplIdx] ? esc(tplList[ui.editingTplIdx].text || '') : ''}</textarea>
+            <textarea id="setTplText" class="native-ta tpl-edit-ta" rows="4" placeholder="输入指令正文（支持多行，Ctrl+Enter 保存）">${esc(initText)}</textarea>
+            <div class="tpl-editor-ft">
+              <div class="tpl-editor-ft-l">
+                <label class="tpl-pin-chk"><input type="checkbox" id="setTplPinned" ${initPin ? 'checked' : ''} /><span>置顶到派发快捷栏</span></label>
+                <span class="tpl-preview-chip" id="setTplPreview">${esc(triggerPreview)}</span>
+                <span class="tpl-stats" id="setTplStats">${lineCnt} 行 · ${initText.length} 字</span>
+              </div>
+              <div class="tpl-editor-ft-r">
+                <button class="btn" id="btnCancelEditSetTpl" type="button" style="height:28px;font-size:11.5px">取消</button>
+                <button class="btn primary" id="btnSaveSetTpl" type="button" style="height:28px;font-size:11.5px">${isEdit ? '保存修改' : '保存模板'}</button>
+              </div>
+            </div>
+          </div>`;
+      };
+      const matchesFilter = (tpl) => {
+        if (ui.tplCatFilter === 'pinned' && !tpl.pinned) return false;
+        if (ui.tplCatFilter !== 'all' && ui.tplCatFilter !== 'pinned' && String(tpl.category || '').trim() !== ui.tplCatFilter) return false;
+        if (!qLow) return true;
+        return [tpl.label, tpl.slash, tpl.category, tpl.text].some(v => String(v || '').toLowerCase().includes(qLow));
+      };
+      let visibleCount = 0;
+      const cardsHtml = tplList.map((tpl, idx) => {
+        const editingHere = ui.editingTplIdx === idx;
+        const vis = editingHere || matchesFilter(tpl);
+        if (vis) visibleCount++;
+        if (editingHere) return renderEditorCard(tpl, true);
+        const alias = normalizeTemplateSlash(tpl.slash || '');
+        const triggerTxt = '/' + (alias || tpl.label);
+        const searchBlob = [tpl.label, alias, tpl.category, tpl.text].filter(Boolean).join(' ').toLowerCase();
+        return `
+          <div class="tpl-card${tpl.pinned ? ' is-pinned' : ''}" data-tpl-card="${idx}" data-tpl-cat="${esc(tpl.category || '')}" data-tpl-pinned="${tpl.pinned ? '1' : '0'}" data-tpl-search="${esc(searchBlob)}" style="${vis ? '' : 'display:none'}">
+            <div class="tpl-card-hd">
+              <div class="tpl-card-hd-l">
+                <button type="button" class="tpl-pin-btn${tpl.pinned ? ' is-pinned' : ''}" data-pin-set-tpl="${idx}" title="${tpl.pinned ? '取消置顶' : '置顶到派发快捷栏'}" aria-label="${tpl.pinned ? '取消置顶' : '置顶到派发快捷栏'}">${tpl.pinned ? '★' : '☆'}</button>
+                <span class="tpl-card-title">${esc(tpl.label)}</span>
+                <button type="button" class="tpl-slash-pill${alias ? '' : ' is-default-alias'}" data-copy-tpl-slash="${esc(triggerTxt)}" title="在任意输入框输入 ${esc(triggerTxt)} 即可引用（点击复制）">${esc(triggerTxt)}</button>
+                ${tpl.category ? `<span class="tpl-cat-pill">${esc(tpl.category)}</span>` : ''}
+              </div>
+              <div class="tpl-card-acts">
+                <button class="sb-mini-act" type="button" data-move-set-tpl="${idx}:-1" title="上移" ${idx === 0 ? 'disabled' : ''}>↑</button>
+                <button class="sb-mini-act" type="button" data-move-set-tpl="${idx}:1" title="下移" ${idx === tplList.length - 1 ? 'disabled' : ''}>↓</button>
+                <button class="sb-mini-act" type="button" data-copy-set-tpl="${idx}" title="复制指令正文">复制</button>
+                <button class="sb-mini-act" type="button" data-edit-set-tpl="${idx}">编辑</button>
+                <button class="sb-mini-act" type="button" data-del-set-tpl="${idx}">删除</button>
+              </div>
+            </div>
+            <div class="tpl-item-text">${esc(tpl.text)}</div>
+          </div>`;
+      }).join('');
+      pane = `
+        <div class="s-pane-hd">
+          <div>
+            <h4>指令模板（${tplList.length}）</h4>
           </div>
-          <div class="ws-repo-list">
-            ${tplList.map((tpl, idx) => `
-              <div class="ws-repo-row${ui.editingTplIdx === idx ? ' is-default' : ''}" style="align-items:flex-start">
-                <div class="ws-repo-info">
-                  <span class="ws-repo-name">${esc(tpl.label)}${ui.editingTplIdx === idx ? ' <span class="ws-repo-tag is-def">编辑中</span>' : ''}</span>
-                  <div class="tpl-item-text">${esc(tpl.text)}</div>
-                </div>
-                <div class="ws-repo-acts">
-                  <button class="sb-mini-act" type="button" data-edit-set-tpl="${idx}">编辑</button>
-                  <button class="sb-mini-act" type="button" data-del-set-tpl="${idx}">删除</button>
-                </div>
-              </div>`).join('')}
+          <div class="tpl-page-acts">
+            <button class="btn" id="btnRestoreDefaultTpls" type="button" title="补齐当前岗位的内置默认模板（不会覆盖已有自定义模板）">补齐默认</button>
+            <button class="btn" id="btnImportTpls" type="button" title="从 JSON 文件导入指令模板">导入</button>
+            <button class="btn" id="btnExportTpls" type="button" title="导出为 JSON 备份或分享">导出</button>
+            <button class="btn primary" id="btnStartAddTpl" type="button">+ 新建模板</button>
           </div>
+        </div>
+        <input type="file" id="setTplImportFile" accept=".json,application/json" style="display:none" />
+        <datalist id="tplCatPresets">
+          <option value="研发"></option><option value="排障"></option><option value="评审"></option>
+          <option value="测试"></option><option value="文档"></option><option value="沟通"></option><option value="通用"></option>
+        </datalist>
+        <div class="tpl-toolbar">
+          <div class="tpl-search-wrap">
+            <input type="text" id="setTplSearch" class="native-input tpl-search-input" placeholder="搜索名称、/快捷词或正文..." value="${esc(ui.tplSearch || '')}" />
+          </div>
+          <div class="tpl-filter-pills">
+            <button type="button" class="tpl-fpill${ui.tplCatFilter === 'all' ? ' active' : ''}" data-tpl-filter="all">全部 ${tplList.length}</button>
+            <button type="button" class="tpl-fpill${ui.tplCatFilter === 'pinned' ? ' active' : ''}" data-tpl-filter="pinned">已置顶 ${pinnedCnt}</button>
+            ${cats.map(c => `<button type="button" class="tpl-fpill${ui.tplCatFilter === c ? ' active' : ''}" data-tpl-filter="${esc(c)}">${esc(c)}</button>`).join('')}
+          </div>
+        </div>
+        ${ui.tplAdding ? renderEditorCard(null, false) : ''}
+        <div class="tpl-list" id="setTplList">
+          ${cardsHtml}
+        </div>
+        <div class="tpl-empty" id="setTplEmpty" style="${visibleCount === 0 && !ui.tplAdding ? '' : 'display:none'}">
+          <span>没有匹配的指令模板</span>
+          <button type="button" class="btn" id="btnClearTplFilter">显示全部</button>
         </div>`;
     } else if (ui.settingsTab === 'system') {
       pane = `
@@ -17040,6 +17298,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         row.style.display = 'flex';
         const curNote = ($('#pfNote')?.value || '').trim();
         if ($('#pfTplText')) $('#pfTplText').value = curNote;
+        if ($('#pfTplSlash')) $('#pfTplSlash').value = '';
         if ($('#pfTplLabel')) { $('#pfTplLabel').value = ''; $('#pfTplLabel').focus(); }
       }
       return;
@@ -17051,18 +17310,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnConfirmSaveTpl') {
       const txt = ($('#pfTplText')?.value || '').trim();
       const lbl = ($('#pfTplLabel')?.value || '').trim();
+      const slash = normalizeTemplateSlash($('#pfTplSlash')?.value || '');
       if (!txt) { toast('请先输入指令正文'); $('#pfTplText')?.focus(); return; }
       await runGuardedAction('tplSave', $('#btnConfirmSaveTpl'), async () => {
-        const next = [...getPromptTemplates(), { label: lbl || txt.slice(0, 10), text: txt }];
+        const finalLbl = lbl || txt.split('\n')[0].trim().slice(0, 14) || txt.slice(0, 10);
+        const next = [...getPromptTemplates(), { label: finalLbl, slash, pinned: true, text: txt }];
         try {
-          const snap = await callBackend('savePromptTemplates', { templates: next });
-          if (snap) {
-            setSnapshot(snap);
-            if (ui.settingsDraft) ui.settingsDraft.promptTemplates = snap.settings?.promptTemplates || next;
-          }
+          await persistPromptTemplates(next, '已保存指令模板');
           if ($('#pfAddTplRow')) $('#pfAddTplRow').style.display = 'none';
-          renderPromptTemplateChips();
-          toast('已保存常用派发模板');
         } catch (err) { toast('保存模板失败：' + (err?.message || err)); }
       });
       return;
@@ -17071,19 +17326,170 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (delTplBtn) {
       e.stopPropagation();
       const cur = getPromptTemplates();
-      if (cur.length <= 1) { toast('至少保留 1 条常用派发模板'); return; }
+      if (cur.length <= 1) { toast('至少保留 1 条指令模板'); return; }
       const idx = Number(delTplBtn.dataset.delTpl);
       await runGuardedAction('tplDel:' + idx, delTplBtn, async () => {
         const next = cur.filter((_, i) => i !== idx);
         try {
-          const snap = await callBackend('savePromptTemplates', { templates: next });
-          if (snap) {
-            setSnapshot(snap);
-            if (ui.settingsDraft) ui.settingsDraft.promptTemplates = snap.settings?.promptTemplates || next;
-          }
-          renderPromptTemplateChips();
-          toast('已移除模板');
+          await persistPromptTemplates(next, '已移除模板');
         } catch (err) { toast('移除失败：' + (err?.message || err)); }
+      });
+      return;
+    }
+    if (id === 'btnStartAddTpl') {
+      captureActiveSettingsTab();
+      ui.editingTplIdx = -1;
+      ui.tplAdding = true;
+      renderSettingsModal();
+      setTimeout(() => { $('#setTplLabel')?.focus(); }, 20);
+      return;
+    }
+    if (id === 'btnClearTplFilter') {
+      ui.tplSearch = '';
+      ui.tplCatFilter = 'all';
+      renderSettingsModal();
+      return;
+    }
+    const tplFilterBtn = e.target.closest('[data-tpl-filter]');
+    if (tplFilterBtn) {
+      ui.tplCatFilter = tplFilterBtn.dataset.tplFilter || 'all';
+      renderSettingsModal();
+      return;
+    }
+    const copyTplSlashBtn = e.target.closest('[data-copy-tpl-slash]');
+    if (copyTplSlashBtn) {
+      const trig = copyTplSlashBtn.dataset.copyTplSlash || '';
+      if (trig) {
+        copyTextSafe(trig).then(() => toast(`已复制引用词 ${trig}`)).catch(() => toast('复制失败'));
+      }
+      return;
+    }
+    const copySetTplBtn = e.target.closest('[data-copy-set-tpl]');
+    if (copySetTplBtn) {
+      const idx = Number(copySetTplBtn.dataset.copySetTpl);
+      const item = getPromptTemplates()[idx];
+      if (item?.text) {
+        copyTextSafe(item.text).then(() => toast(`已复制「${item.label}」正文`)).catch(() => toast('复制失败'));
+      }
+      return;
+    }
+    const pinSetTplBtn = e.target.closest('[data-pin-set-tpl]');
+    if (pinSetTplBtn) {
+      const idx = Number(pinSetTplBtn.dataset.pinSetTpl);
+      const cur = getPromptTemplates();
+      if (cur[idx]) {
+        await runGuardedAction('tplPin:' + idx, pinSetTplBtn, async () => {
+          captureActiveSettingsTab();
+          const nextPinned = !cur[idx].pinned;
+          const next = cur.map((x, i) => i === idx ? { ...x, pinned: nextPinned } : x);
+          try {
+            await persistPromptTemplates(next, nextPinned ? `已置顶「${cur[idx].label}」` : `已取消置顶「${cur[idx].label}」`);
+          } catch (err) { toast('更新失败：' + (err?.message || err)); }
+        });
+      }
+      return;
+    }
+    const moveSetTplBtn = e.target.closest('[data-move-set-tpl]');
+    if (moveSetTplBtn) {
+      const [rawIdx, rawDelta] = String(moveSetTplBtn.dataset.moveSetTpl || '').split(':');
+      const idx = Number(rawIdx);
+      const delta = Number(rawDelta);
+      const cur = getPromptTemplates();
+      const target = idx + delta;
+      if (Number.isInteger(idx) && Number.isInteger(target) && target >= 0 && target < cur.length) {
+        await runGuardedAction('tplMove:' + idx, moveSetTplBtn, async () => {
+          captureActiveSettingsTab();
+          const next = cur.slice();
+          [next[idx], next[target]] = [next[target], next[idx]];
+          try {
+            await persistPromptTemplates(next, '');
+          } catch (err) { toast('调整顺序失败：' + (err?.message || err)); }
+        });
+      }
+      return;
+    }
+    if (id === 'btnExportTpls') {
+      const list = getPromptTemplates();
+      const blob = new Blob([JSON.stringify(list, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'starhelm-prompt-templates.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`已导出 ${list.length} 条指令模板`);
+      return;
+    }
+    if (id === 'btnImportTpls') {
+      const inp = $('#setTplImportFile');
+      if (inp) {
+        inp.value = '';
+        inp.onchange = async () => {
+          const f = inp.files?.[0];
+          if (!f) return;
+          try {
+            const raw = await f.text();
+            const parsed = JSON.parse(raw);
+            const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.templates) ? parsed.templates : null);
+            if (!arr) { toast('JSON 格式无效：应为模板数组'); return; }
+            const cur = getPromptTemplates();
+            const exists = new Set(cur.map(x => `${String(x.label || '').trim()}|${String(x.text || '').trim()}`));
+            const merged = cur.slice();
+            let added = 0;
+            for (const item of arr) {
+              const txt = String(item?.text || '').trim();
+              if (!txt) continue;
+              const lbl = String(item?.label || '').trim() || txt.split('\n')[0].trim().slice(0, 14);
+              const key = `${lbl}|${txt}`;
+              if (exists.has(key)) continue;
+              exists.add(key);
+              merged.push({
+                label: lbl,
+                slash: normalizeTemplateSlash(item?.slash || ''),
+                category: String(item?.category || '').trim().slice(0, 12),
+                pinned: Boolean(item?.pinned),
+                text: txt,
+              });
+              added++;
+            }
+            if (!added) { toast('没有需要新增的模板（均已存在）'); return; }
+            await persistPromptTemplates(merged, `已导入 ${added} 条指令模板`);
+          } catch (err) { toast('导入失败：' + (err?.message || err)); }
+        };
+        inp.click();
+      }
+      return;
+    }
+    if (id === 'btnRestoreDefaultTpls') {
+      await runGuardedAction('tplRestoreDef', $('#btnRestoreDefaultTpls'), async () => {
+        captureActiveSettingsTab();
+        const role = getRoleProfile(ui.settingsDraft || ui.snap?.settings || {});
+        const roleDefaults = {
+          pm: [
+            { label: '提炼需求与验收', slash: 'req', category: '需求', pinned: true, text: '请从以上背景中提炼：1）核心业务目标与用户痛点；2）具体功能需求清单；3）清晰可验证的验收标准；4）待确认的边界问题。' },
+            { label: '输出 PRD 大纲', slash: 'prd', category: '文档', pinned: true, text: '请基于当前任务内容整理一份结构化 PRD 方案大纲，包含背景目标、用户流程、核心交互与异常场景、数据埋点及里程碑建议。' },
+            { label: '整理同步回复', slash: 'sync', category: '沟通', pinned: true, text: '请将当前讨论与结论提炼成一段简洁、重点突出的钉钉同步消息，方便直接发给相关同事对齐。' },
+          ],
+          qa: [
+            { label: '生成测试用例', slash: 'case', category: '测试', pinned: true, text: '请根据当前需求与描述生成结构化测试用例清单，覆盖核心主流程、边界值、异常回退与权限/兼容性检查点。' },
+            { label: '整理复现与回归', slash: 'bug', category: '排障', pinned: true, text: '请帮我把当前问题描述整理成规范的缺陷报告：复现步骤、实际结果、预期结果、影响范围及回归验证清单。' },
+            { label: '起草验收结论', slash: 'accept', category: '验收', pinned: true, text: '请根据当前验证情况起草一段简洁清晰的提测/验收结论回复，标明通过项、遗留风险与后续建议。' },
+          ],
+          ops: [
+            { label: '提取待办清单', slash: 'todo', category: '协作', pinned: true, text: '请把以上消息和内容拆解成可执行的待办事项清单，标明优先级、关键时间节点和需要跟进的对接人。' },
+            { label: '起草通知 / 回复', slash: 'notice', category: '沟通', pinned: true, text: '请帮我起草一版语气专业、清晰友好的对外通知或群回复文案，重点突出行动指引与时间点。' },
+            { label: '汇总工作日报', slash: 'report', category: '汇报', pinned: true, text: '请将当前任务要点提炼为简洁的工作进展汇报（已完成、进行中、待协调风险），便于直接发群或填日志。' },
+          ],
+        }[role] || DEFAULT_PROMPT_TEMPLATES;
+        const cur = getPromptTemplates();
+        const curLabels = new Set(cur.map(x => String(x.label || '').trim()));
+        const toAdd = roleDefaults.filter(x => !curLabels.has(x.label));
+        if (!toAdd.length) { toast('当前岗位的默认模板均已存在'); return; }
+        try {
+          await persistPromptTemplates([...cur, ...toAdd], `已补齐 ${toAdd.length} 条默认模板`);
+        } catch (err) { toast('补齐失败：' + (err?.message || err)); }
       });
       return;
     }
@@ -17093,41 +17499,54 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const item = getPromptTemplates()[idx];
       if (item) {
         captureActiveSettingsTab();
+        ui.tplAdding = false;
         ui.editingTplIdx = idx;
         renderSettingsModal();
-        setTimeout(() => { $('#setNewTplText')?.focus(); }, 20);
+        setTimeout(() => {
+          const card = $('#tplEditorCard');
+          card?.scrollIntoView({ block: 'nearest' });
+          $('#setTplText')?.focus();
+        }, 20);
       }
       return;
     }
     if (id === 'btnCancelEditSetTpl') {
       captureActiveSettingsTab();
+      ui.tplAdding = false;
       ui.editingTplIdx = -1;
       renderSettingsModal();
       return;
     }
-    if (id === 'btnAddSetTpl') {
-      const lbl = ($('#setNewTplLabel')?.value || '').trim();
-      const txt = ($('#setNewTplText')?.value || '').trim();
-      if (!txt) { toast('请输入常用指令正文'); $('#setNewTplText')?.focus(); return; }
-      const finalLbl = lbl || txt.split('\n')[0].trim().slice(0, 12) || txt.slice(0, 10);
-      await runGuardedAction('tplAddSet', $('#btnAddSetTpl'), async () => {
+    if (id === 'btnSaveSetTpl') {
+      const lbl = ($('#setTplLabel')?.value || '').trim();
+      const slash = normalizeTemplateSlash($('#setTplSlash')?.value || '');
+      const category = ($('#setTplCat')?.value || '').trim().slice(0, 12);
+      const pinned = Boolean($('#setTplPinned')?.checked);
+      const txt = ($('#setTplText')?.value || '').trim();
+      if (!txt) { toast('请输入指令正文'); $('#setTplText')?.focus(); return; }
+      const finalLbl = lbl || txt.split('\n')[0].trim().slice(0, 14) || txt.slice(0, 10);
+      await runGuardedAction('tplAddSet', $('#btnSaveSetTpl'), async () => {
         captureActiveSettingsTab();
         const cur = getPromptTemplates();
         const editIdx = (typeof ui.editingTplIdx === 'number' && ui.editingTplIdx >= 0 && ui.editingTplIdx < cur.length)
           ? ui.editingTplIdx
-          : cur.findIndex(x => String(x.label || '').trim() === finalLbl);
-        const next = editIdx >= 0
-          ? cur.map((x, i) => i === editIdx ? { label: finalLbl, text: txt } : x)
-          : [...cur, { label: finalLbl, text: txt }];
-        try {
-          const snap = await callBackend('savePromptTemplates', { templates: next });
-          if (snap) {
-            setSnapshot(snap);
-            if (ui.settingsDraft) ui.settingsDraft.promptTemplates = snap.settings?.promptTemplates || next;
+          : -1;
+        if (slash) {
+          const dupSlashIdx = cur.findIndex((x, i) => i !== editIdx && normalizeTemplateSlash(x.slash || '').toLowerCase() === slash.toLowerCase());
+          if (dupSlashIdx >= 0) {
+            toast(`快捷词 /${slash} 已被「${cur[dupSlashIdx].label}」占用`);
+            $('#setTplSlash')?.focus();
+            return;
           }
+        }
+        const entry = { label: finalLbl, slash, category, pinned, text: txt };
+        const next = editIdx >= 0
+          ? cur.map((x, i) => i === editIdx ? entry : x)
+          : [entry, ...cur];
+        try {
+          ui.tplAdding = false;
           ui.editingTplIdx = -1;
-          renderSettingsModal();
-          toast(editIdx >= 0 ? '已更新派发指令模板' : '已添加派发指令模板');
+          await persistPromptTemplates(next, editIdx >= 0 ? '已更新指令模板' : '已添加指令模板');
         } catch (err) { toast('保存失败：' + (err?.message || err)); }
       });
       return;
@@ -17135,21 +17554,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const delSetTplBtn = e.target.closest('[data-del-set-tpl]');
     if (delSetTplBtn) {
       const cur = getPromptTemplates();
-      if (cur.length <= 1) { toast('至少保留 1 条常用派发模板'); return; }
+      if (cur.length <= 1) { toast('至少保留 1 条指令模板'); return; }
       const idx = Number(delSetTplBtn.dataset.delSetTpl);
       await runGuardedAction('tplDelSet:' + idx, delSetTplBtn, async () => {
         captureActiveSettingsTab();
         const next = cur.filter((_, i) => i !== idx);
         try {
-          const snap = await callBackend('savePromptTemplates', { templates: next });
-          if (snap) {
-            setSnapshot(snap);
-            if (ui.settingsDraft) ui.settingsDraft.promptTemplates = snap.settings?.promptTemplates || next;
-          }
           if (ui.editingTplIdx === idx) ui.editingTplIdx = -1;
           else if (ui.editingTplIdx > idx) ui.editingTplIdx--;
-          renderSettingsModal();
-          toast('已删除模板');
+          await persistPromptTemplates(next, '已删除模板');
         } catch (err) { toast('删除失败：' + (err?.message || err)); }
       });
       return;
@@ -18798,7 +19211,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const ou = e.target.closest('[data-ou]'); if (ou) { const i = +ou.dataset.ou; if (i > 0) { [ui.pfOrder[i-1], ui.pfOrder[i]] = [ui.pfOrder[i], ui.pfOrder[i-1]]; renderDispatchModal(); } return; }
     const od = e.target.closest('[data-od]'); if (od) { const i = +od.dataset.od; if (i < ui.pfOrder.length - 1) { [ui.pfOrder[i+1], ui.pfOrder[i]] = [ui.pfOrder[i], ui.pfOrder[i+1]]; renderDispatchModal(); } return; }
     const or = e.target.closest('[data-or]'); if (or) { ui.pfOrder.splice(+or.dataset.or, 1); if (ui.pfOrder.length) { renderDispatchModal(); } else { closeTermSlashMenu(); closeModalLayer($('#dispatchModal')); } return; }
-    const qn = e.target.closest('[data-qnote]'); if (qn) { const ta = $('#pfNote'); ta.value = ta.value.trim() ? `${ta.value.trim()}\n${qn.dataset.qnote}` : qn.dataset.qnote; ta.focus(); return; }
+    const qn = e.target.closest('[data-qnote]'); if (qn) { const ta = $('#pfNote'); ta.value = ta.value.trim() ? `${ta.value.trim()}\n${qn.dataset.qnote}` : qn.dataset.qnote; autoGrowTextarea(ta); ta.focus(); return; }
 
     const sel = e.target.closest('[data-select]');
     if (sel) {
@@ -20233,11 +20646,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     const openStab = e.target.closest('[data-open-stab]');
-    if (openStab) { closeDockOverlay(); openSettingsModal(openStab.dataset.openStab, openStab.dataset.openFocus || ''); return; }
+    if (openStab) { closeDockOverlay(); closeTermSlashMenu(); openSettingsModal(openStab.dataset.openStab, openStab.dataset.openFocus || ''); return; }
     const focusSetBtn = e.target.closest('[data-focus-setting]');
     if (focusSetBtn) { focusSettingsTarget(focusSetBtn.dataset.focusSetting || ''); return; }
     const stab = e.target.closest('[data-stab]');
-    if (stab) { captureActiveSettingsTab(); ui.settingsTab = stab.dataset.stab; saveUiPref('starhelm_pref_settings_tab', ui.settingsTab); renderSettingsModal(); return; }
+    if (stab) { captureActiveSettingsTab(); ui.editingTplIdx = -1; ui.tplAdding = false; ui.settingsTab = stab.dataset.stab; saveUiPref('starhelm_pref_settings_tab', ui.settingsTab); renderSettingsModal(); return; }
     const roleBtn = e.target.closest('[data-set-role-profile]');
     if (roleBtn) {
       captureActiveSettingsTab();
@@ -20958,6 +21371,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
   document.addEventListener('input', e => {
+    if (e.target.id === 'setTplSearch') {
+      ui.tplSearch = e.target.value || '';
+      const qLow = ui.tplSearch.trim().toLowerCase();
+      let vis = 0;
+      document.querySelectorAll('#setTplList .tpl-card').forEach(card => {
+        const cat = card.dataset.tplCat || '';
+        const pinned = card.dataset.tplPinned === '1';
+        const blob = card.dataset.tplSearch || '';
+        let ok = true;
+        if (ui.tplCatFilter === 'pinned' && !pinned) ok = false;
+        else if (ui.tplCatFilter !== 'all' && ui.tplCatFilter !== 'pinned' && cat !== ui.tplCatFilter) ok = false;
+        if (ok && qLow && !blob.includes(qLow)) ok = false;
+        card.style.display = ok ? '' : 'none';
+        if (ok) vis++;
+      });
+      const emptyEl = $('#setTplEmpty');
+      if (emptyEl) emptyEl.style.display = (vis === 0 && !ui.tplAdding && ui.editingTplIdx < 0) ? '' : 'none';
+      return;
+    }
+    if (e.target.id === 'setTplLabel' || e.target.id === 'setTplSlash' || e.target.id === 'setTplText') {
+      const lbl = ($('#setTplLabel')?.value || '').trim();
+      const slash = normalizeTemplateSlash($('#setTplSlash')?.value || '');
+      const txt = $('#setTplText')?.value || '';
+      const prevEl = $('#setTplPreview');
+      if (prevEl) prevEl.textContent = '/' + (slash || lbl || '模板名');
+      const stEl = $('#setTplStats');
+      if (stEl) stEl.textContent = `${txt ? txt.split('\n').length : 0} 行 · ${txt.length} 字`;
+      return;
+    }
     if (e.target.id === 'taskCommentInput') {
       const cmtTid = getActiveCommentTaskId();
       if (cmtTid) ui.drafts['cmt:' + cmtTid] = e.target.value;
@@ -24419,6 +24861,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           mcpImportModal: () => confirmImportLocalMCPs(),
           appendSubtaskModal: () => submitAppendSubtasksModal(),
           removeSubtaskModal: () => submitRemoveSubtaskModal(),
+          settingsModal: () => {
+            if (ui.settingsTab === 'templates' && (ui.tplAdding || ui.editingTplIdx >= 0)) {
+              $('#btnSaveSetTpl')?.click();
+            }
+          },
         };
         const fn = ctrlEnterMap[topModal.id];
         if (fn) { e.preventDefault(); fn(); return; }
@@ -24493,6 +24940,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (topModal) {
         closeTermSlashMenu();
         if (topModal.id === 'settingsModal') {
+          if (ui.settingsTab === 'templates' && (ui.tplAdding || ui.editingTplIdx >= 0)) {
+            ui.tplAdding = false;
+            ui.editingTplIdx = -1;
+            renderSettingsModal();
+            return;
+          }
           requestCloseSettingsModal();
           return;
         }

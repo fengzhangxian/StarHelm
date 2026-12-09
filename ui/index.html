@@ -379,14 +379,18 @@
             </div>
             <div class="pf-tpl-add-row" id="pfAddTplRow" style="display:none">
               <div class="pf-tpl-add-top">
-                <input class="native-input" id="pfTplLabel" style="flex:1;height:26px;font-size:11.5px" placeholder="短标签（如 查根因 / 按设计稿实现）" />
+                <input class="native-input" id="pfTplLabel" style="flex:1;height:26px;font-size:11.5px" placeholder="模板名称（如 查根因 / 按设计稿实现）" />
+                <div class="tpl-slash-input-wrap is-sm">
+                  <span class="tpl-slash-prefix">/</span>
+                  <input class="native-input tpl-slash-input" id="pfTplSlash" placeholder="快捷词（可选）" />
+                </div>
                 <button class="btn primary" id="btnConfirmSaveTpl" type="button" style="height:26px;padding:0 10px;font-size:11px">保存模板</button>
                 <button class="btn" id="btnCancelSaveTpl" type="button" style="height:26px;padding:0 8px;font-size:11px">取消</button>
               </div>
               <textarea class="native-ta tpl-edit-ta" id="pfTplText" rows="3" placeholder="指令正文（支持多行，自动带入当前输入框内容）..."></textarea>
             </div>
             <div class="slash-field-wrap pf-note-wrap">
-              <textarea class="native-ta" id="pfNote" placeholder="可输入 / 选择本地技能（如 /weekly-report），或补充排查入口、边界约束与验收口径..."></textarea>
+              <textarea class="native-ta" id="pfNote" placeholder="输入 / 引用指令模板或本地技能，或补充排查入口、边界约束与验收口径..."></textarea>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <button class="btn" id="btnPfAttach" style="height:28px;font-size:12px">选择本地文件附加（≤50MB）</button>

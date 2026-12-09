@@ -8712,6 +8712,62 @@ func isOrcaWrappedHintContinuation(tr string) bool {
 	return true
 }
 
+func isOrcaLiveBgTaskHeaderLine(tr string) bool {
+	tr = strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tr, ""))
+	tr = strings.TrimLeft(tr, "│| ")
+	if strings.HasPrefix(tr, "●") {
+		tr = strings.TrimSpace(strings.TrimPrefix(tr, "●"))
+	} else if strings.HasPrefix(tr, "○") {
+		tr = strings.TrimSpace(strings.TrimPrefix(tr, "○"))
+	} else {
+		return false
+	}
+	// Matches Antigravity CLI background task / timer row: "[HH:MM:SS] ..."
+	if len(tr) < 12 || tr[0] != '[' || tr[9] != ']' || tr[3] != ':' || tr[6] != ':' {
+		return false
+	}
+	for _, idx := range []int{1, 2, 4, 5, 7, 8} {
+		if tr[idx] < '0' || tr[idx] > '9' {
+			return false
+		}
+	}
+	return strings.TrimSpace(tr[10:]) != ""
+}
+
+// stripOrcaLiveBgTaskFooter peels a single- or multi-line wrapped live background task row
+// (e.g. "● [19:00:12] $wt = '...'; mvn -f ...\n  Dsurefire... running") directly below the live input box.
+func stripOrcaLiveBgTaskFooter(lines []string, cut int) int {
+	if cut <= 0 {
+		return cut
+	}
+	plainOf := func(s string) string {
+		return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	}
+	last := plainOf(lines[cut-1])
+	if last == "" {
+		return cut
+	}
+	if isOrcaLiveBgTaskHeaderLine(last) {
+		return cut - 1
+	}
+	// Multi-line wrapped background task: scan upward up to 6 lines for the `● [HH:MM:SS]` header.
+	lowLast := strings.ToLower(last)
+	if !strings.HasSuffix(lowLast, "running") && !strings.HasSuffix(lowLast, "running...") && !strings.Contains(lowLast, "timer running") {
+		return cut
+	}
+	minIdx := max(0, cut-7)
+	for j := cut - 2; j >= minIdx; j-- {
+		tj := plainOf(lines[j])
+		if tj == "" || isOrcaFullWidthRuleLine(tj) || strings.HasPrefix(tj, ">") || strings.HasPrefix(tj, "❯") {
+			break
+		}
+		if isOrcaLiveBgTaskHeaderLine(tj) {
+			return j
+		}
+	}
+	return cut
+}
+
 func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []string) {
 	plainOf := func(s string) string {
 		return strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
@@ -8757,6 +8813,11 @@ func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []st
 				cut = hIdx
 				continue
 			}
+		}
+		if nextCut := stripOrcaLiveBgTaskFooter(lines, cut); nextCut < cut {
+			cut = nextCut
+			sawBottomRule = false
+			continue
 		}
 		if sawBottomRule {
 			boxCut := stripOrcaInputBoxFooter(lines, cut, true)
@@ -10926,8 +10987,8 @@ func isOrcaFooterOrChrome(s string) bool {
 			return true
 		}
 	}
-	// Subagent live spinner footer line: bordered ("| ● Agent(...)") or borderless ("  ● Agent(research: ...) · Gemini 4 Neon ... · 2m40s")
-	if isOrcaLiveSubagentLine(s) {
+	// Subagent or background shell task live footer line:
+	if isOrcaLiveSubagentLine(s) || isOrcaLiveBgTaskHeaderLine(s) {
 		return true
 	}
 	// Do not misclassify short Markdown horizontal rules (`---`, `===`) as TUI chrome; require >= 8 chars or box-drawing glyphs.

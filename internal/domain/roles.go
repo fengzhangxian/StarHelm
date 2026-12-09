@@ -113,27 +113,27 @@ func DefaultPromptTemplatesForRole(role RoleProfile) []PromptTemplate {
 	switch NormalizeRoleProfile(string(role)) {
 	case RolePM:
 		return []PromptTemplate{
-			{Label: "提炼需求与验收", Text: "请从以上背景中提炼：1）核心业务目标与用户痛点；2）具体功能需求清单；3）清晰可验证的验收标准；4）待确认的边界问题。"},
-			{Label: "输出 PRD 大纲", Text: "请基于当前任务内容整理一份结构化 PRD 方案大纲，包含背景目标、用户流程、核心交互与异常场景、数据埋点及里程碑建议。"},
-			{Label: "整理同步回复", Text: "请将当前讨论与结论提炼成一段简洁、重点突出的钉钉同步消息，方便直接发给相关同事对齐。"},
+			{Label: "提炼需求与验收", Slash: "req", Category: "需求", Pinned: true, Text: "请从以上背景中提炼：1）核心业务目标与用户痛点；2）具体功能需求清单；3）清晰可验证的验收标准；4）待确认的边界问题。"},
+			{Label: "输出 PRD 大纲", Slash: "prd", Category: "文档", Pinned: true, Text: "请基于当前任务内容整理一份结构化 PRD 方案大纲，包含背景目标、用户流程、核心交互与异常场景、数据埋点及里程碑建议。"},
+			{Label: "整理同步回复", Slash: "sync", Category: "沟通", Pinned: true, Text: "请将当前讨论与结论提炼成一段简洁、重点突出的钉钉同步消息，方便直接发给相关同事对齐。"},
 		}
 	case RoleQA:
 		return []PromptTemplate{
-			{Label: "生成测试用例", Text: "请根据当前需求与描述生成结构化测试用例清单，覆盖核心主流程、边界值、异常回退与权限/兼容性检查点。"},
-			{Label: "整理复现与回归", Text: "请帮我把当前问题描述整理成规范的缺陷报告：复现步骤、实际结果、预期结果、影响范围及回归验证清单。"},
-			{Label: "起草验收结论", Text: "请根据当前验证情况起草一段简洁清晰的提测/验收结论回复，标明通过项、遗留风险与后续建议。"},
+			{Label: "生成测试用例", Slash: "case", Category: "测试", Pinned: true, Text: "请根据当前需求与描述生成结构化测试用例清单，覆盖核心主流程、边界值、异常回退与权限/兼容性检查点。"},
+			{Label: "整理复现与回归", Slash: "bug", Category: "排障", Pinned: true, Text: "请帮我把当前问题描述整理成规范的缺陷报告：复现步骤、实际结果、预期结果、影响范围及回归验证清单。"},
+			{Label: "起草验收结论", Slash: "accept", Category: "验收", Pinned: true, Text: "请根据当前验证情况起草一段简洁清晰的提测/验收结论回复，标明通过项、遗留风险与后续建议。"},
 		}
 	case RoleOps:
 		return []PromptTemplate{
-			{Label: "提取待办清单", Text: "请把以上消息和内容拆解成可执行的待办事项清单，标明优先级、关键时间节点和需要跟进的对接人。"},
-			{Label: "起草通知 / 回复", Text: "请帮我起草一版语气专业、清晰友好的对外通知或群回复文案，重点突出行动指引与时间点。"},
-			{Label: "汇总工作日报", Text: "请将当前任务要点提炼为简洁的工作进展汇报（已完成、进行中、待协调风险），便于直接发群或填日志。"},
+			{Label: "提取待办清单", Slash: "todo", Category: "协作", Pinned: true, Text: "请把以上消息和内容拆解成可执行的待办事项清单，标明优先级、关键时间节点和需要跟进的对接人。"},
+			{Label: "起草通知 / 回复", Slash: "notice", Category: "沟通", Pinned: true, Text: "请帮我起草一版语气专业、清晰友好的对外通知或群回复文案，重点突出行动指引与时间点。"},
+			{Label: "汇总工作日报", Slash: "report", Category: "汇报", Pinned: true, Text: "请将当前任务要点提炼为简洁的工作进展汇报（已完成、进行中、待协调风险），便于直接发群或填日志。"},
 		}
 	default:
 		return []PromptTemplate{
-			{Label: "先查根因再改", Text: "请先定位根本原因并说明影响范围，给出最小修改方案后再实施改动并补充回归验证。"},
-			{Label: "补单测并验证", Text: "完成实现后请补充对应单元测试或端到端验证，并输出真实命令结果与关键结论。"},
-			{Label: "仅排查不改代码", Text: "请只读排查并给出根因证据、代码位置与修复建议，暂不修改文件。"},
+			{Label: "先查根因再改", Slash: "rootcause", Category: "排障", Pinned: true, Text: "请先定位根本原因并说明影响范围，给出最小修改方案后再实施改动并补充回归验证。"},
+			{Label: "补单测并验证", Slash: "test", Category: "研发", Pinned: true, Text: "完成实现后请补充对应单元测试或端到端验证，并输出真实命令结果与关键结论。"},
+			{Label: "仅排查不改代码", Slash: "readonly", Category: "排障", Pinned: true, Text: "请只读排查并给出根因证据、代码位置与修复建议，暂不修改文件。"},
 		}
 	}
 }

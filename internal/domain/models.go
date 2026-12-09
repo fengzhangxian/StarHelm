@@ -707,10 +707,13 @@ type AppSettings struct {
 	CloudAISystemPrompt string        `json:"cloudAiSystemPrompt,omitempty"`
 }
 
-// PromptTemplate is a reusable user-defined dispatch note snippet.
+// PromptTemplate is a reusable user-defined dispatch/command prompt snippet.
 type PromptTemplate struct {
-	Label string `json:"label"`
-	Text  string `json:"text"`
+	Label    string `json:"label"`
+	Slash    string `json:"slash,omitempty"`
+	Category string `json:"category,omitempty"`
+	Pinned   bool   `json:"pinned,omitempty"`
+	Text     string `json:"text"`
 }
 
 // DefaultSettings returns the requirements-compliant initial configuration.

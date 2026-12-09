@@ -1207,6 +1207,27 @@ func TestMergeAndCleanOrcaScreenDeduplicatesBlinkingTimerLines(t *testing.T) {
 	if cnt := strings.Count(merged, "Scheduling 1 timer"); cnt != 1 {
 		t.Fatalf("expected MergeOrcaScreenHistory to keep 1 blinking timer line, got %d:\n%s", cnt, merged)
 	}
+
+	// Verify multi-line wrapped background shell task below the empty `>` input box is stripped cleanly into footer
+	wrappedBg := []string{
+		"● Called 52 tool(s) (update_steps×5, run_command×7)",
+		rule,
+		">",
+		rule,
+		`  ● [19:00:12] $wt = 'C:\Users\27083\AppData\Local\StarHelm\Data\tasks\loc_5dbdd1cb\worktree'; mvn -f "$wt\pom.xml" test "-`,
+		`  Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=ApolloTe... running`,
+		rule,
+		"esc to cancel  ? for shortcuts                  auto · Gemini 4 Neon · high · 1 task(s) · /tasks",
+	}
+	m2, ft2 := splitOrcaScreenFooter(wrappedBg)
+	jMain2 := strings.Join(m2, "\n")
+	jFt2 := strings.Join(ft2, "\n")
+	if strings.Contains(jMain2, ">") || strings.Contains(jMain2, "19:00:12") || strings.Contains(jMain2, "ApolloTe") {
+		t.Fatalf("expected empty input box and wrapped background task stripped from mainLines, got:\n%s", jMain2)
+	}
+	if !strings.Contains(jFt2, "19:00:12") || !strings.Contains(jFt2, "ApolloTe") {
+		t.Fatalf("expected wrapped background task preserved in footerLines, got:\n%s", jFt2)
+	}
 }
 
 func TestMergeOrcaScreenPreservesHistoryOnScrolledUpViewportAndTranscriptMatch(t *testing.T) {

@@ -665,6 +665,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		cleaned := make([]domain.PromptTemplate, 0, len(p.Templates))
+		seenSlash := make(map[string]struct{}, len(p.Templates))
 		for _, tpl := range p.Templates {
 			lbl := strings.TrimSpace(tpl.Label)
 			txt := strings.TrimSpace(tpl.Text)
@@ -672,15 +673,43 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				continue
 			}
 			if lbl == "" {
-				r := []rune(txt)
-				if len(r) > 10 {
-					lbl = string(r[:10]) + "…"
+				firstLine := strings.TrimSpace(strings.Split(txt, "\n")[0])
+				if firstLine == "" {
+					firstLine = txt
+				}
+				r := []rune(firstLine)
+				if len(r) > 14 {
+					lbl = string(r[:14]) + "…"
 				} else {
-					lbl = txt
+					lbl = firstLine
 				}
 			}
-			cleaned = append(cleaned, domain.PromptTemplate{Label: lbl, Text: txt})
-			if len(cleaned) >= 20 {
+			slash := strings.TrimSpace(tpl.Slash)
+			slash = strings.TrimLeft(slash, "/\\")
+			slash = strings.Join(strings.Fields(slash), "")
+			if sr := []rune(slash); len(sr) > 24 {
+				slash = string(sr[:24])
+			}
+			if slash != "" {
+				lowSlash := strings.ToLower(slash)
+				if _, dup := seenSlash[lowSlash]; dup {
+					slash = ""
+				} else {
+					seenSlash[lowSlash] = struct{}{}
+				}
+			}
+			cat := strings.TrimSpace(tpl.Category)
+			if cr := []rune(cat); len(cr) > 12 {
+				cat = string(cr[:12])
+			}
+			cleaned = append(cleaned, domain.PromptTemplate{
+				Label:    lbl,
+				Slash:    slash,
+				Category: cat,
+				Pinned:   tpl.Pinned,
+				Text:     txt,
+			})
+			if len(cleaned) >= 50 {
 				break
 			}
 		}

@@ -370,17 +370,18 @@ func TestServiceDefaultWorkspaceAndRemoveRepo(t *testing.T) {
 		t.Fatalf("expected Repos empty & DefaultWorkspace cleared after removeRepo, got repos=%+v def=%q", cfg2.Repos, cfg2.DefaultWorkspace)
 	}
 
-	// 4) savePromptTemplates persists custom dispatch prompt snippets
+	// 4) savePromptTemplates persists custom dispatch prompt snippets with slash/category/pinned
 	if _, err := svc.Call(ctx, "savePromptTemplates", mustMarshal(map[string]any{
-		"templates": []map[string]string{
-			{"label": "查根因", "text": "先定位根因不要直接改代码"},
+		"templates": []map[string]any{
+			{"label": "查根因", "slash": "/root cause", "category": "排障", "pinned": true, "text": "先定位根因不要直接改代码"},
+			{"label": "重复别名测试", "slash": "ROOTCAUSE", "category": "研发", "pinned": false, "text": "二次测试正文"},
 			{"label": "", "text": "   "},
 		},
 	})); err != nil {
 		t.Fatalf("savePromptTemplates failed: %v", err)
 	}
 	cfg3, _ := st.LoadSettings(ctx)
-	if len(cfg3.PromptTemplates) != 1 || cfg3.PromptTemplates[0].Label != "查根因" {
+	if len(cfg3.PromptTemplates) != 2 || cfg3.PromptTemplates[0].Label != "查根因" || cfg3.PromptTemplates[0].Slash != "rootcause" || cfg3.PromptTemplates[0].Category != "排障" || !cfg3.PromptTemplates[0].Pinned || cfg3.PromptTemplates[1].Slash != "" {
 		t.Fatalf("unexpected PromptTemplates: %+v", cfg3.PromptTemplates)
 	}
 
