@@ -2287,6 +2287,38 @@ func relQualifyFileKey(repoName, filePath string) string {
 	return rn + "/" + nf
 }
 
+// relIsNonProdTestFile returns true for unit/integration test files whose overlap does not affect production deployment.
+func relIsNonProdTestFile(rawPath string) bool {
+	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
+	if p == "" {
+		return false
+	}
+	if idx := strings.Index(p, "/"); idx > 0 {
+		// Check directory segments (handles repo-qualified keys like "bffoona/bffoona-infra/src/test/...")
+		padded := "/" + p + "/"
+		for _, seg := range []string{"/src/test/", "/src/it/", "/src/androidtest/", "/__tests__/", "/__mocks__/", "/tests/", "/test/"} {
+			if strings.Contains(padded, seg) {
+				return true
+			}
+		}
+	}
+	base := p
+	if slash := strings.LastIndex(base, "/"); slash >= 0 {
+		base = base[slash+1:]
+	}
+	for _, suf := range []string{
+		"_test.go", "test.java", "tests.java", "it.java",
+		".test.ts", ".test.tsx", ".test.js", ".test.jsx",
+		".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx",
+		"_test.py", "_tests.py",
+	} {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
+	return strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")
+}
+
 func relAnnotateOverlaps(items []domain.ReleaseItemView) {
 	type fpInfo struct {
 		files   map[string]bool
@@ -2308,12 +2340,18 @@ func relAnnotateOverlaps(items []domain.ReleaseItemView) {
 				rm[rn] = true
 			}
 			for _, f := range r.Files {
+				if relIsNonProdTestFile(f) {
+					continue
+				}
 				if qf := relQualifyFileKey(r.Name, f); qf != "" {
 					fm[qf] = true
 				}
 			}
 		}
 		for _, f := range it.Release.Files {
+			if relIsNonProdTestFile(f) {
+				continue
+			}
 			if qf := relQualifyFileKey(singleRepoName, f); qf != "" {
 				fm[qf] = true
 			}

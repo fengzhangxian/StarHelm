@@ -124,6 +124,9 @@
     })(),
     relSearch: '',
     relBatch: 'all',
+    relFilter: 'all',
+    relExpanded: new Set(),
+    relCollapsedGroups: new Set(),
     relSelected: new Set(),
     relData: null,
     relLoading: false,
@@ -3321,6 +3324,12 @@
     if ($('#smRelExtractPopover') && !target.closest('#smRelExtractPopover') && !target.closest('[data-sm-rel-reextract], [data-sm-rel-modal-reextract], #smRelCtxReextractBtn')) {
       closeReleaseExtractPopover();
     }
+    if ($('#smRelMoreMenu') && !target.closest('#smRelMoreMenu') && !target.closest('[data-sm-rel-more]')) {
+      closeReleaseFloatingMenus();
+    }
+    if ($('#smRelExecMenu') && !target.closest('#smRelExecMenu') && !target.closest('[data-sm-rel-exec-menu]')) {
+      closeReleaseFloatingMenus();
+    }
 
     // Generic modal close
     const closeBtn = target.closest('[data-sm-close-modal]');
@@ -3343,6 +3352,7 @@
 
     const jumpEl = target.closest('[data-sm-jump-task]');
     if (jumpEl) {
+      closeReleaseFloatingMenus();
       toggleActivityPopover(false);
       jumpToTask(jumpEl.dataset.smJumpTask);
       return;
@@ -5338,7 +5348,24 @@
     } catch { return ''; }
   }
 
-  function relFilterItems(items) {
+  function relHasInfraChanges(it) {
+    const rel = it?.release || {};
+    return (rel.configs || []).length > 0 || (rel.migrations || []).length > 0 || (rel.customChanges || []).length > 0;
+  }
+
+  function relIsUnverified(it) {
+    const rel = it?.release || {};
+    return !rel.verifiedByUser && Array.isArray(rel.extractWarnings) && rel.extractWarnings.length > 0;
+  }
+
+  function relShortFileName(fp) {
+    const s = String(fp || '').replace(/\\/g, '/').trim();
+    if (!s) return '';
+    const idx = s.lastIndexOf('/');
+    return idx >= 0 ? s.slice(idx + 1) : s;
+  }
+
+  function relFilterBase(items) {
     const q = String(S.relSearch || '').trim().toLowerCase();
     const batch = S.relBatch || 'all';
     return (items || []).filter(it => {
@@ -5356,6 +5383,19 @@
         ...(rel.verifyPoints || []),
       ].join(' ').toLowerCase();
       return hay.includes(q);
+    });
+  }
+
+  function relFilterItems(items, applyRiskFilter = true) {
+    const base = relFilterBase(items);
+    const f = applyRiskFilter ? (S.relFilter || 'all') : 'all';
+    if (f === 'all') return base;
+    return base.filter(it => {
+      if (f === 'blocked') return Boolean(it.release?.blocked);
+      if (f === 'unverified') return relIsUnverified(it);
+      if (f === 'infra') return relHasInfraChanges(it);
+      if (f === 'overlap') return (it.overlaps || []).length > 0;
+      return true;
     });
   }
 
@@ -5430,11 +5470,35 @@
     const blocked = Boolean(rel.blocked);
     const checked = !isReleased && !blocked && S.relSelected.has(it.taskId);
     const newerOverlaps = overlaps.filter(o => o.newerThanSelf);
+    const isExpanded = S.relExpanded.has(it.taskId);
 
-    // Compact status / risk badges (only shown when meaningful)
+    // Inline ticket / sub-task badge right beside title (Suggestion 3: eliminate redundant duplicate title row)
+    const icoExt = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
+    const icoTicket = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>';
+    const icoChev = '<svg class="sm-rel-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
+    const isInternalOrigin = o => ['拆分任务', '手动登记发布项', '本地任务'].includes(String(o.sourceLabel || '').trim());
+    const primaryOrigins = origins.filter(o => !isInternalOrigin(o) && (safeHttpUrl(o.sourceUrl) || !relIsOpaqueId(o.externalId) || o.sourceLabel));
+
+    let inlineTicketHTML = '';
+    if (origins.length > 1) {
+      inlineTicketHTML = `<button type="button" class="sm-rel-ticket-pill" data-sm-rel-context="${esc(it.taskId)}" title="查看合并的 ${origins.length} 项原始待办">${origins.length} 子单</button>`;
+    } else if (primaryOrigins.length === 1) {
+      const o = primaryOrigins[0];
+      const cleanExt = relIsOpaqueId(o.externalId) ? '' : String(o.externalId || '').trim();
+      const shortLbl = cleanExt || (o.sourceLabel && !isInternalOrigin(o) ? o.sourceLabel : '');
+      if (shortLbl) {
+        if (safeHttpUrl(o.sourceUrl)) {
+          inlineTicketHTML = `<button type="button" class="sm-rel-ticket-pill is-link" data-sm-rel-url="${esc(o.sourceUrl)}" title="打开原工单：${esc(o.title || shortLbl)}"><span>${esc(shortLbl)}</span>${icoExt}</button>`;
+        } else {
+          inlineTicketHTML = `<button type="button" class="sm-rel-ticket-pill" data-sm-rel-context="${esc(it.taskId)}" title="${esc(o.title || shortLbl)}"><span>${esc(shortLbl)}</span></button>`;
+        }
+      }
+    }
+
+    // Compact status badges (keep overlap in Row 2 factor strip to avoid duplication)
     const statusPills = [];
     if (!isReleased && blocked) {
-      statusPills.push(`<span class="sm-rel-pill is-danger" title="${esc(rel.blockedReason || '任务已重新进入处理')}">返工阻塞</span>`);
+      statusPills.push(`<span class="sm-rel-pill is-danger" title="${esc(rel.blockedReason || '任务已重新进入处理')}">阻塞</span>`);
     }
     if (!isReleased && rel.refining) {
       statusPills.push(`<span class="sm-rel-pill is-accent" title="AI 正在后台精炼核对发布清单…">AI 提炼中</span>`);
@@ -5446,150 +5510,195 @@
     if (!isReleased && it.staleCommits > 0) {
       statusPills.push(`<span class="sm-rel-pill is-warn" title="记入待发布后，该分支又产生了新提交">+${it.staleCommits} 新提交</span>`);
     }
-    if (!isReleased && overlaps.length > 0) {
-      const tip = overlaps.map(o => `${o.otherTaskTitle || o.otherTaskId}${o.newerThanSelf ? '（较新，可能覆盖当前项）' : ''}：${[...(o.sharedFiles || []), ...(o.sharedConfigs || []).map(mdPlain)].slice(0, 3).join(', ')}`).join('\n');
-      statusPills.push(`<span class="sm-rel-pill ${newerOverlaps.length ? 'is-danger' : 'is-warn'}" title="${esc(tip)}">与 ${overlaps.length} 项重叠</span>`);
-    }
     if (rel.batch) {
       statusPills.push(`<span class="sm-rel-pill is-accent">${esc(rel.batch)}</span>`);
     }
     if (rel.collaborative || rel.contributor) {
-      statusPills.push(`<span class="sm-rel-pill is-collab" title="多人协同纳入的发布项">${esc(rel.contributor ? `协同 · ${rel.contributor}` : '协同变更')}</span>`);
+      statusPills.push(`<span class="sm-rel-pill is-collab" title="多人协同纳入的发布项">${esc(rel.contributor ? `协同 · ${rel.contributor}` : '协同')}</span>`);
     }
     if (isReleased && rel.directProd) {
       statusPills.push(`<span class="sm-rel-pill is-ok">直发生产</span>`);
     }
     if (rel.manualEntry && !rel.collaborative && !rel.contributor) {
-      statusPills.push(`<span class="sm-rel-pill is-muted">手工登记</span>`);
-    }
-
-    // Linked original TODOs / tickets strip (clean business origins only; hide internal tsk_* / 24-hex IDs!)
-    const icoExt = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
-    const icoTicket = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>';
-    const isInternalOrigin = o => ['拆分任务', '手动登记发布项', '本地任务'].includes(String(o.sourceLabel || '').trim());
-    const primaryOrigins = origins.filter(o => !isInternalOrigin(o) && (safeHttpUrl(o.sourceUrl) || !relIsOpaqueId(o.externalId) || o.sourceLabel));
-    const isRedundantSelfOrigin = origins.length === 1 && primaryOrigins.length === 1
-      && !safeHttpUrl(primaryOrigins[0].sourceUrl)
-      && String(primaryOrigins[0].title || '').trim() === String(it.title || '').trim()
-      && (relIsOpaqueId(primaryOrigins[0].externalId) || String(it.title || '').includes(String(primaryOrigins[0].externalId || '').trim()));
-    const extraOriginCount = Math.max(0, origins.length - Math.min(primaryOrigins.length, 2));
-    let originRowHTML = '';
-    if (!isRedundantSelfOrigin && (primaryOrigins.length > 0 || origins.length > 1)) {
-      const chips = primaryOrigins.slice(0, 2).map(o => {
-        const cleanExt = relIsOpaqueId(o.externalId) ? '' : String(o.externalId || '').trim();
-        const badge = cleanExt || (o.sourceLabel && !isInternalOrigin(o) ? o.sourceLabel : '');
-        const label = badge && o.title && !o.title.includes(badge) ? `${badge} · ${o.title}` : (o.title || badge || '原待办');
-        if (safeHttpUrl(o.sourceUrl)) {
-          return `<button type="button" class="sm-rel-origin-chip is-link" data-sm-rel-url="${esc(o.sourceUrl)}" title="打开原始外部工单">${icoTicket}<span>${esc(label)}</span>${icoExt}</button>`;
-        }
-        return `<button type="button" class="sm-rel-origin-chip" data-sm-rel-context="${esc(it.taskId)}" title="查看原始需求与完整上下文">${icoTicket}<span>${esc(label)}</span></button>`;
-      });
-      if (extraOriginCount > 0) {
-        chips.push(`<button type="button" class="sm-rel-origin-more" data-sm-rel-context="${esc(it.taskId)}" title="查看全部关联原始待办与完整交付上下文">+${extraOriginCount} 项子任务</button>`);
-      }
-      originRowHTML = `<div class="sm-rel-origins">${chips.join('')}</div>`;
-    } else if (it.summary) {
-      originRowHTML = `<div class="sm-rel-summary-line" data-sm-rel-context="${esc(it.taskId)}" title="点击查看完整上下文">${relRenderInlineMd(it.summary)}</div>`;
+      statusPills.push(`<span class="sm-rel-pill is-muted">手工</span>`);
     }
 
     // Repo chips (concise engineering coordinates)
     const repoRows = repos.map(r => {
-      const staleTag = r.aheadCommits > 0 ? `<span class="sm-rel-inline-warn">+${r.aheadCommits} 提交</span>` : '';
-      const behindTag = r.behindOrigin > 0 ? `<span class="sm-rel-inline-warn">落后远端 ${r.behindOrigin}</span>` : '';
+      const staleTag = r.aheadCommits > 0 ? `<span class="sm-rel-inline-warn">+${r.aheadCommits}</span>` : '';
+      const behindTag = r.behindOrigin > 0 ? `<span class="sm-rel-inline-warn">落后 ${r.behindOrigin}</span>` : '';
       const driftTag = r.driftWarning ? `<span class="sm-rel-inline-warn" title="${esc(r.driftWarning)}">漂移</span>` : '';
       const mrLabel = r.mrId ? `MR #${r.mrId}` : 'MR';
       const mrLink = safeHttpUrl(r.mrUrl) ? `<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(r.mrUrl)}">${esc(mrLabel)} ↗</a>` : '';
       return `<span class="sm-rel-repo-chip"><strong>${esc(r.name || '仓库')}</strong>${r.branch ? `<code>${esc(r.branch)}</code>` : ''}${r.commit ? `<span class="sm-rel-sha">${esc(r.commit)}</span>` : ''}${staleTag}${behindTag}${driftTag}${mrLink}</span>`;
     }).join('');
 
-    // Structured change specifications (clean aligned grid, zero raw Markdown!)
-    const specRows = [];
-    if (configs.length) {
-      specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">配置</span><span class="sm-rel-spec-v">${configs.slice(0, 3).map(c => `<span class="sm-rel-spec-chip">${relRenderInlineMd(c)}</span>`).join('')}${configs.length > 3 ? `<span class="sm-rel-spec-more">+${configs.length - 3}</span>` : ''}</span></div>`);
-    }
+    // Compact change-factor pills for Row 2 (Suggestion 1 & 2: glanceable indicators instead of walls of text)
+    const factorPills = [];
     if (migrations.length) {
-      specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">SQL</span><span class="sm-rel-spec-v">${migrations.slice(0, 2).map(m => `<span class="sm-rel-spec-item">${relRenderInlineMd(m)}</span>`).join('')}${migrations.length > 2 ? `<span class="sm-rel-spec-more">+${migrations.length - 2}</span>` : ''}</span></div>`);
+      factorPills.push(`<button type="button" class="sm-rel-factor is-sql" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="SQL / 数据迁移（点击展开）">SQL ×${migrations.length}</button>`);
     }
-    // Group flexible custom changes (Kafka, Elasticsearch, Redis, K8s, any user-defined category)
+    if (configs.length) {
+      factorPills.push(`<button type="button" class="sm-rel-factor is-cfg" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="配置中心 / 环境变量变更（点击展开）">配置 ×${configs.length}</button>`);
+    }
     if (customChanges.length) {
-      const byCat = new Map();
+      const catCounts = new Map();
       for (const cc of customChanges) {
-        const cat = String(cc.category || '扩展变更').trim() || '扩展变更';
-        if (!byCat.has(cat)) byCat.set(cat, []);
-        byCat.get(cat).push(String(cc.detail || '').trim());
+        const cat = String(cc.category || '扩展').trim() || '扩展';
+        catCounts.set(cat, (catCounts.get(cat) || 0) + 1);
       }
-      for (const [cat, dets] of byCat.entries()) {
-        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k is-custom">${esc(cat)}</span><span class="sm-rel-spec-v">${dets.slice(0, 2).map(d => `<span class="sm-rel-spec-item">${relRenderInlineMd(d)}</span>`).join('')}${dets.length > 2 ? `<span class="sm-rel-spec-more">+${dets.length - 2}</span>` : ''}</span></div>`);
+      for (const [cat, cnt] of catCounts.entries()) {
+        factorPills.push(`<button type="button" class="sm-rel-factor is-custom" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${esc(cat)} 变更（点击展开）">${esc(cat)} ×${cnt}</button>`);
       }
     }
     if (deps.length) {
-      specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">顺序</span><span class="sm-rel-spec-v">${deps.slice(0, 2).map(d => `<span class="sm-rel-spec-item">${relRenderInlineMd(d)}</span>`).join('')}</span></div>`);
+      factorPills.push(`<button type="button" class="sm-rel-factor" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="发布顺序与依赖（点击展开）">顺序 ×${deps.length}</button>`);
     }
     if (verifies.length) {
-      specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">验证</span><span class="sm-rel-spec-v">${verifies.slice(0, 2).map(v => `<span class="sm-rel-spec-item">${relRenderInlineMd(v)}</span>`).join('')}${verifies.length > 2 ? `<button type="button" class="sm-rel-spec-more is-btn" data-sm-rel-context="${esc(it.taskId)}">+${verifies.length - 2}</button>` : ''}</span></div>`);
+      factorPills.push(`<button type="button" class="sm-rel-factor" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="线上验证要点（点击展开）">验证 ×${verifies.length}</button>`);
+    }
+    if (!isReleased && overlaps.length) {
+      const tip = overlaps.map(o => {
+        const names = [
+          ...(o.sharedConfigs || []).map(c => '配置:' + mdPlain(c)),
+          ...(o.sharedFiles || []).map(relShortFileName),
+        ].slice(0, 3).join(', ');
+        return `${o.otherTaskTitle || o.otherTaskId}${o.newerThanSelf ? '（较新）' : ''}：${names}`;
+      }).join('\n');
+      factorPills.push(`<button type="button" class="sm-rel-factor ${newerOverlaps.length ? 'is-danger' : 'is-warn'}" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${esc(tip)}">重叠 ×${overlaps.length}</button>`);
     }
     if (rel.notes) {
-      specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">备注</span><span class="sm-rel-spec-v"><span class="sm-rel-spec-item">${relRenderInlineMd(rel.notes)}</span></span></div>`);
+      factorPills.push(`<button type="button" class="sm-rel-factor" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="包含发布备注（点击展开）">备注</button>`);
     }
 
-    let overlapHTML = '';
-    if (overlaps.length && !isReleased) {
-      const sortedOv = [...overlaps].sort((a, b) => Number(Boolean(b.newerThanSelf)) - Number(Boolean(a.newerThanSelf)));
-      const renderOvLine = o => `<div>与「<strong>${esc(o.otherTaskTitle || o.otherTaskId)}</strong>」${o.newerThanSelf ? '（较新提交，建议 AI 分析核对最终值）' : '存在共享改动'}：${esc([...(o.sharedConfigs || []).map(c => '配置:' + mdPlain(c)), ...(o.sharedFiles || [])].slice(0, 4).join('、'))}</div>`;
-      const topLines = sortedOv.slice(0, 2).map(renderOvLine).join('');
-      const moreLines = sortedOv.length > 2
-        ? `<details class="sm-rel-overlap-more"><summary>其余 ${sortedOv.length - 2} 项重叠明细</summary>${sortedOv.slice(2, 20).map(renderOvLine).join('')}${sortedOv.length > 20 ? `<div>…其余 ${sortedOv.length - 20} 项请点击「AI 分析」汇总查看</div>` : ''}</details>`
-        : '';
-      overlapHTML = `<div class="sm-rel-overlap-box">${topLines}${moreLines}</div>`;
+    const hasDetails = Boolean(
+      configs.length || migrations.length || customChanges.length || deps.length || verifies.length
+      || rel.notes || (!isReleased && overlaps.length) || it.summary || origins.length > 1
+    );
+
+    // Build expanded detail drawer ONLY when expanded (fast DOM & ultra-clean default view!)
+    let detailsHTML = '';
+    if (isExpanded && hasDetails) {
+      const specRows = [];
+      if (it.summary && String(it.summary).trim() !== String(it.title || '').trim()) {
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">摘要</span><span class="sm-rel-spec-v"><span class="sm-rel-spec-item">${relRenderInlineMd(it.summary)}</span></span></div>`);
+      }
+      if (origins.length > 1) {
+        const chips = origins.slice(0, 6).map(o => {
+          const cleanExt = relIsOpaqueId(o.externalId) ? '' : String(o.externalId || '').trim();
+          const lbl = cleanExt && o.title && !o.title.includes(cleanExt) ? `${cleanExt} · ${o.title}` : (o.title || cleanExt || '原待办');
+          if (safeHttpUrl(o.sourceUrl)) {
+            return `<button type="button" class="sm-rel-origin-chip is-link" data-sm-rel-url="${esc(o.sourceUrl)}">${icoTicket}<span>${esc(lbl)}</span>${icoExt}</button>`;
+          }
+          return `<span class="sm-rel-origin-chip">${icoTicket}<span>${esc(lbl)}</span></span>`;
+        }).join('');
+        const extra = origins.length > 6 ? `<button type="button" class="sm-rel-origin-more" data-sm-rel-context="${esc(it.taskId)}">+${origins.length - 6} 项</button>` : '';
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">关联子单</span><span class="sm-rel-spec-v">${chips}${extra}</span></div>`);
+      }
+      if (migrations.length) {
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k is-sql">SQL</span><span class="sm-rel-spec-v">${migrations.map(m => `<span class="sm-rel-spec-chip">${relRenderInlineMd(m)}</span>`).join('')}</span></div>`);
+      }
+      if (configs.length) {
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">配置</span><span class="sm-rel-spec-v">${configs.map(c => `<span class="sm-rel-spec-chip">${relRenderInlineMd(c)}</span>`).join('')}</span></div>`);
+      }
+      if (customChanges.length) {
+        const byCat = new Map();
+        for (const cc of customChanges) {
+          const cat = String(cc.category || '扩展变更').trim() || '扩展变更';
+          if (!byCat.has(cat)) byCat.set(cat, []);
+          byCat.get(cat).push(String(cc.detail || '').trim());
+        }
+        for (const [cat, dets] of byCat.entries()) {
+          specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k is-custom">${esc(cat)}</span><span class="sm-rel-spec-v">${dets.map(d => `<span class="sm-rel-spec-chip">${relRenderInlineMd(d)}</span>`).join('')}</span></div>`);
+        }
+      }
+      if (deps.length) {
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">顺序</span><span class="sm-rel-spec-v">${deps.map(d => `<span class="sm-rel-spec-item">${relRenderInlineMd(d)}</span>`).join('')}</span></div>`);
+      }
+      if (verifies.length) {
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">验证</span><span class="sm-rel-spec-v">${verifies.map(v => `<span class="sm-rel-spec-item">${relRenderInlineMd(v)}</span>`).join('')}</span></div>`);
+      }
+      if (rel.notes) {
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">备注</span><span class="sm-rel-spec-v"><span class="sm-rel-spec-item">${relRenderInlineMd(rel.notes)}</span></span></div>`);
+      }
+      let overlapHTML = '';
+      if (overlaps.length && !isReleased) {
+        const sortedOv = [...overlaps].sort((a, b) => Number(Boolean(b.newerThanSelf)) - Number(Boolean(a.newerThanSelf)));
+        const renderOvLine = o => {
+          const cfgs = (o.sharedConfigs || []).map(c => `<code title="${esc(mdPlain(c))}">配置:${esc(mdPlain(c))}</code>`);
+          const files = (o.sharedFiles || []).map(f => `<code title="${esc(f)}">${esc(relShortFileName(f))}</code>`);
+          const joined = [...cfgs, ...files].slice(0, 5).join(' ');
+          const rest = (cfgs.length + files.length) > 5 ? ` <span class="sm-muted">+${cfgs.length + files.length - 5}</span>` : '';
+          return `<div class="sm-rel-ov-row"><span class="sm-rel-ov-who">与「<strong>${esc(o.otherTaskTitle || o.otherTaskId)}</strong>」${o.newerThanSelf ? '<em>较新提交</em>' : '共享改动'}</span><span class="sm-rel-ov-files">${joined}${rest}</span></div>`;
+        };
+        overlapHTML = `<div class="sm-rel-overlap-box">${sortedOv.slice(0, 6).map(renderOvLine).join('')}${sortedOv.length > 6 ? `<div class="sm-muted">…其余 ${sortedOv.length - 6} 项请点击「AI 分析」汇总查看</div>` : ''}</div>`;
+      }
+      detailsHTML = `
+        <div class="sm-rel-card-details">
+          ${specRows.length ? `<div class="sm-rel-specs">${specRows.join('')}</div>` : ''}
+          ${overlapHTML}
+          <div class="sm-rel-detail-ft">
+            <button type="button" class="sm-rel-text-btn" data-sm-rel-context="${esc(it.taskId)}">完整上下文</button>
+            <button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(it.taskId)}">跳转原任务</button>
+            <button type="button" class="sm-rel-text-btn" data-sm-rel-edit="${esc(it.taskId)}">编辑清单</button>
+            ${!rel.manualEntry ? `<button type="button" class="sm-rel-text-btn" data-sm-rel-reextract="${esc(it.taskId)}">AI 重新提炼</button>` : ''}
+            <button type="button" class="sm-rel-text-btn is-right" data-sm-rel-toggle-expand="${esc(it.taskId)}">收起</button>
+          </div>
+        </div>`;
     }
 
     const timeStr = isReleased ? relFormatTime(rel.releasedAt || rel.updatedAt) : relFormatTime(rel.stagedAt || rel.updatedAt);
-
-    const icoCtx = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>';
-    const icoReextract = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
-    const icoEdit = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
-    const icoCheck = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
-    const icoClose = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
-    const icoRevert = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>';
+    const icoCheck = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+    const icoRevert = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>';
+    const icoMore = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>';
 
     return `
-      <div class="sm-rel-card${blocked ? ' is-blocked' : ''}${checked ? ' is-selected' : ''}" data-sm-rel-card="${esc(it.taskId)}">
+      <div class="sm-rel-card${blocked ? ' is-blocked' : ''}${checked ? ' is-selected' : ''}${isExpanded ? ' is-expanded' : ''}" data-sm-rel-card="${esc(it.taskId)}">
         <div class="sm-rel-card-top">
           <div class="sm-rel-card-title-row">
             ${!isReleased ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${blocked ? 'disabled title="该任务正在返工/重开中"' : ''} />` : ''}
-            <button type="button" class="sm-rel-title-btn" data-sm-jump-task="${esc(it.taskId)}" title="跳转到原始任务">${esc(it.title)}</button>
+            ${hasDetails
+              ? `<button type="button" class="sm-rel-exp-btn${isExpanded ? ' is-open' : ''}" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${isExpanded ? '收起详情' : '展开详情'}" aria-label="${isExpanded ? '收起详情' : '展开详情'}">${icoChev}</button>`
+              : `<span class="sm-rel-exp-spacer" aria-hidden="true"></span>`}
+            <button type="button" class="sm-rel-title-btn" ${hasDetails ? `data-sm-rel-toggle-expand="${esc(it.taskId)}"` : `data-sm-rel-context="${esc(it.taskId)}"`} title="${hasDetails ? '点击展开/收起变更明细' : '查看上下文'}">${esc(it.title)}</button>
+            ${inlineTicketHTML}
             ${statusPills.join('')}
             ${timeStr ? `<span class="sm-rel-time">${esc(timeStr)}</span>` : ''}
           </div>
           <div class="sm-rel-card-acts">
-            <button type="button" class="sm-rel-icon-btn" data-sm-rel-context="${esc(it.taskId)}" title="查看原始待办与完整上下文" aria-label="查看上下文">${icoCtx}</button>
-            ${!rel.manualEntry ? `<button type="button" class="sm-rel-icon-btn" data-sm-rel-reextract="${esc(it.taskId)}" title="重新智能提炼清单" aria-label="重新智能提炼">${icoReextract}</button>` : ''}
-            <button type="button" class="sm-rel-icon-btn" data-sm-rel-edit="${esc(it.taskId)}" title="编辑清单" aria-label="编辑清单">${icoEdit}</button>
             ${!isReleased
-              ? `<button type="button" class="sm-rel-icon-btn is-ok" data-sm-rel-mark-one="${esc(it.taskId)}" title="标记已发生产" aria-label="标记已发生产" ${blocked ? 'disabled' : ''}>${icoCheck}</button>
-                 <button type="button" class="sm-rel-icon-btn is-danger" data-sm-rel-unstage="${esc(it.taskId)}" title="移出待发布" aria-label="移出待发布">${icoClose}</button>`
-              : `<button type="button" class="sm-rel-icon-btn" data-sm-rel-revert="${esc(it.taskId)}" title="撤回至待发布" aria-label="撤回至待发布">${icoRevert}</button>`}
+              ? `<button type="button" class="sm-rel-row-btn is-ok" data-sm-rel-mark-one="${esc(it.taskId)}" title="标记已发生产" ${blocked ? 'disabled' : ''}>${icoCheck}<span>已发</span></button>`
+              : `<button type="button" class="sm-rel-row-btn" data-sm-rel-revert="${esc(it.taskId)}" title="撤回至待发布">${icoRevert}<span>撤回</span></button>`}
+            <button type="button" class="sm-rel-icon-btn sm-rel-more-btn" data-sm-rel-more="${esc(it.taskId)}" data-sm-rel-more-released="${isReleased ? '1' : '0'}" title="更多操作" aria-label="更多操作">${icoMore}</button>
           </div>
         </div>
-        ${originRowHTML}
-        ${repoRows ? `<div class="sm-rel-repos">${repoRows}</div>` : ''}
-        ${specRows.length ? `<div class="sm-rel-specs">${specRows.join('')}</div>` : ''}
-        ${overlapHTML}
+        ${(repoRows || factorPills.length) ? `
+          <div class="sm-rel-card-meta">
+            ${repoRows ? `<div class="sm-rel-repos">${repoRows}</div>` : ''}
+            ${factorPills.length ? `<div class="sm-rel-factors">${factorPills.join('')}</div>` : ''}
+          </div>` : ''}
+        ${detailsHTML}
       </div>`;
   }
 
-  function relRenderGroupedSections(items, isReleased, mode) {
-    const icoRepo = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>';
-    const icoBranch = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
-    const icoLayer = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
-
+  function relCollectGroups(items, mode) {
     const groups = new Map();
     const pushTo = (key, title, subTag, item, staleAdd = 0, branchAdd = '') => {
-      if (!groups.has(key)) groups.set(key, { title, subTag, items: [], seen: new Set(), branches: new Set(), stale: 0 });
+      if (!groups.has(key)) {
+        groups.set(key, {
+          key, title, subTag, items: [], seen: new Set(), branches: new Set(),
+          stale: 0, cfgItems: 0, sqlItems: 0, blockedCnt: 0, overlapCnt: 0,
+        });
+      }
       const g = groups.get(key);
       if (!g.seen.has(item.taskId)) {
         g.seen.add(item.taskId);
         g.items.push(item);
+        const rel = item.release || {};
+        if ((rel.configs || []).length) g.cfgItems++;
+        if ((rel.migrations || []).length) g.sqlItems++;
+        if (rel.blocked) g.blockedCnt++;
+        if ((item.overlaps || []).length) g.overlapCnt++;
       }
       if (branchAdd) g.branches.add(branchAdd);
       if (staleAdd > 0) g.stale += staleAdd;
@@ -5630,24 +5739,43 @@
         if (!matched) pushTo('c:other', '通用发布项', '', it);
       }
     }
+    return [...groups.values()];
+  }
 
+  function relRenderGroupedSections(items, isReleased, mode) {
+    const icoRepo = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>';
+    const icoBranch = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
+    const icoLayer = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
+    const icoChev = '<svg class="sm-rel-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
+
+    const groups = relCollectGroups(items, mode);
     const ico = mode === 'branch' ? icoBranch : mode === 'category' ? icoLayer : icoRepo;
-    return [...groups.values()].map(g => {
+    return groups.map(g => {
       const selectableIds = isReleased ? [] : g.items.filter(x => !x.release?.blocked).map(x => x.taskId);
       const allChecked = selectableIds.length > 0 && selectableIds.every(id => S.relSelected.has(id));
+      const collapsed = S.relCollapsedGroups.has(g.key);
+      const rollups = [];
+      if (!isReleased && g.blockedCnt > 0) rollups.push(`<span class="sm-rel-pill is-danger">${g.blockedCnt} 阻塞</span>`);
+      if (g.sqlItems > 0) rollups.push(`<span class="sm-rel-factor is-sql">SQL ${g.sqlItems}</span>`);
+      if (g.cfgItems > 0) rollups.push(`<span class="sm-rel-factor is-cfg">配置 ${g.cfgItems}</span>`);
+      if (!isReleased && g.overlapCnt > 0) rollups.push(`<span class="sm-rel-pill is-warn">${g.overlapCnt} 重叠</span>`);
+      if (!isReleased && g.stale > 0) rollups.push(`<span class="sm-rel-pill is-warn">+${g.stale} 新提交</span>`);
       return `
-        <section class="sm-rel-section">
+        <section class="sm-rel-section${collapsed ? ' is-collapsed' : ''}" data-sm-rel-group="${esc(g.key)}">
           <div class="sm-rel-section-hd">
-            <label class="sm-rel-section-l">
-              ${selectableIds.length ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-repo-check="${esc(selectableIds.join(','))}" ${allChecked ? 'checked' : ''} />` : ''}
-              <span class="sm-rel-section-name">${ico}<span>${esc(g.title)}</span></span>
-              ${g.subTag ? `<span class="sm-rel-section-sub">${esc(g.subTag)}</span>` : ''}
-              <span class="sm-rel-section-cnt">${g.items.length}</span>
+            <div class="sm-rel-section-l">
+              ${selectableIds.length ? `<input type="checkbox" class="sm-rel-cb" data-sm-rel-repo-check="${esc(selectableIds.join(','))}" ${allChecked ? 'checked' : ''} title="全选本组待发项" />` : ''}
+              <button type="button" class="sm-rel-group-toggle${collapsed ? '' : ' is-open'}" data-sm-rel-toggle-group="${esc(g.key)}" title="${collapsed ? '展开分组' : '收起分组'}">
+                ${icoChev}
+                <span class="sm-rel-section-name">${ico}<span>${esc(g.title)}</span></span>
+                ${g.subTag ? `<span class="sm-rel-section-sub">${esc(g.subTag)}</span>` : ''}
+                <span class="sm-rel-section-cnt">${g.items.length}</span>
+              </button>
               ${mode === 'repo' ? [...g.branches].slice(0, 3).map(b => `<code class="sm-rel-branch-code">${esc(b)}</code>`).join('') : ''}
-              ${g.stale > 0 ? `<span class="sm-rel-pill is-warn">+${g.stale} 新提交</span>` : ''}
-            </label>
+            </div>
+            ${rollups.length ? `<div class="sm-rel-section-rollups">${rollups.join('')}</div>` : ''}
           </div>
-          <div class="sm-rel-card-list">${g.items.map(it => relRenderItemCard(it, isReleased)).join('')}</div>
+          ${collapsed ? '' : `<div class="sm-rel-card-list">${g.items.map(it => relRenderItemCard(it, isReleased)).join('')}</div>`}
         </section>`;
     }).join('');
   }
@@ -5672,10 +5800,12 @@
 
     // Anti-thrash render signature
     const selKey = [...S.relSelected].sort().join(',');
+    const expKey = [...S.relExpanded].sort().join(',');
+    const colKey = [...S.relCollapsedGroups].sort().join(',');
     const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.release?.contributor || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
     const collabSig = `${S.relCollabOpen ? 1 : 0}:${S.relCollabLoading ? 1 : 0}:${S.relCollabColleagueOnly ? 1 : 0}:${S.relCollabIncludeAllRepos ? 1 : 0}:${S.relCollabDismissed.size}:${S.relCollabData?.scannedAt || ''}:${(S.relCollabData?.candidates || []).map(c => c.id).join(',')}`;
     const renderSig = [
-      S.relTab, S.relView, S.relSearch, S.relBatch, S.relRefreshingGit ? 1 : 0, selKey, collabSig,
+      S.relTab, S.relView, S.relSearch, S.relBatch, S.relFilter, S.relRefreshingGit ? 1 : 0, selKey, expKey, colKey, collabSig,
       itemSig(pendingAll), itemSig(releasedAll),
     ].join('||');
     if (stage.querySelector('.sm-rel-panel') && renderSig === S.relRenderSig) {
@@ -5689,40 +5819,47 @@
     const prevSelStart = prevSearchEl ? prevSearchEl.selectionStart : null;
     const prevSelEnd = prevSearchEl ? prevSearchEl.selectionEnd : null;
 
-    const visiblePending = relFilterItems(pendingAll);
-    const visibleReleased = relFilterItems(releasedAll);
+    const basePending = relFilterBase(pendingAll);
+    const blockedCnt = basePending.filter(it => Boolean(it.release?.blocked)).length;
+    const unverifiedCnt = basePending.filter(relIsUnverified).length;
+    const infraCnt = basePending.filter(relHasInfraChanges).length;
+    const overlapCnt = basePending.filter(it => (it.overlaps || []).length > 0).length;
+
+    // Auto-reset active risk filter if its bucket becomes empty
+    if (isPendingTab && S.relFilter !== 'all') {
+      const fCnt = { blocked: blockedCnt, unverified: unverifiedCnt, infra: infraCnt, overlap: overlapCnt }[S.relFilter] || 0;
+      if (fCnt === 0) S.relFilter = 'all';
+    }
+
+    const visiblePending = relFilterItems(pendingAll, isPendingTab);
+    const visibleReleased = relFilterItems(releasedAll, false);
     const readyPending = visiblePending.filter(it => !it.release?.blocked);
     const selectedReady = readyPending.filter(it => S.relSelected.has(it.taskId));
     const isSelective = selectedReady.length > 0;
     const targetCount = isSelective ? selectedReady.length : readyPending.length;
 
-    const repoNameSet = new Set();
-    let overlapCount = 0;
-    let staleCount = 0;
-    pendingAll.forEach(it => {
-      (it.release?.repos || []).forEach(r => { if (r.name) repoNameSet.add(r.name); });
-      if ((it.overlaps || []).length > 0) overlapCount++;
-      if ((it.staleCommits || 0) > 0) staleCount++;
-    });
-
     const icoRefresh = `<svg class="${S.relRefreshingGit ? 'sm-rel-spin' : ''}" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
     const icoPlus = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
     const icoSpark = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>';
     const icoDoc = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>';
-    const icoShield = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>';
     const icoSend = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
     const icoEmptySend = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
     const icoEmptyBox = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>';
 
     const activeList = isPendingTab ? visiblePending : visibleReleased;
     const totalInTab = isPendingTab ? pendingAll.length : releasedAll.length;
+    const activeGroups = S.relView !== 'list' ? relCollectGroups(activeList, S.relView) : [];
+    const allGroupsCollapsed = activeGroups.length > 0 && activeGroups.every(g => S.relCollapsedGroups.has(g.key));
+
     let bodyHTML = '';
     if (activeList.length === 0) {
       bodyHTML = isPendingTab
         ? `<div class="sm-rel-empty">
             <div class="sm-rel-empty-ico">${icoEmptySend}</div>
-            <div class="sm-rel-empty-title">${totalInTab ? '无匹配的待发项' : '暂无待发生产项'}</div>
-            ${!totalInTab ? `<button type="button" class="btn primary sm-rel-btn-ico" data-sm-rel-manual="1" style="margin-top:6px">${icoPlus}<span>手动登记待发项</span></button>` : ''}
+            <div class="sm-rel-empty-title">${totalInTab ? '当前筛选下没有匹配的待发项' : '暂无待发生产项'}</div>
+            ${totalInTab && (S.relFilter !== 'all' || S.relSearch || S.relBatch !== 'all')
+              ? `<button type="button" class="btn" data-sm-rel-reset-filters="1" style="margin-top:6px">显示全部待发</button>`
+              : (!totalInTab ? `<button type="button" class="btn primary sm-rel-btn-ico" data-sm-rel-manual="1" style="margin-top:6px">${icoPlus}<span>手动登记待发项</span></button>` : '')}
           </div>`
         : `<div class="sm-rel-empty">
             <div class="sm-rel-empty-ico">${icoEmptyBox}</div>
@@ -5734,10 +5871,15 @@
       bodyHTML = relRenderGroupedSections(activeList, !isPendingTab, S.relView);
     }
 
-    const riskHints = [];
-    if ((data.blockedCount || 0) > 0) riskHints.push(`<span class="sm-rel-stat-dot is-danger">${data.blockedCount} 阻塞</span>`);
-    if (overlapCount > 0) riskHints.push(`<span class="sm-rel-stat-dot is-warn">${overlapCount} 重叠</span>`);
-    if (staleCount > 0) riskHints.push(`<span class="sm-rel-stat-dot is-warn">${staleCount} 新提交</span>`);
+    // Suggestion 4: Interactive risk & change-factor filter pills
+    const filterPills = [];
+    if (isPendingTab && basePending.length > 0) {
+      filterPills.push(`<button type="button" class="sm-rel-fpill${S.relFilter === 'all' ? ' active' : ''}" data-sm-rel-filter="all">全部 <span>${basePending.length}</span></button>`);
+      if (blockedCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-danger${S.relFilter === 'blocked' ? ' active' : ''}" data-sm-rel-filter="blocked">阻塞 <span>${blockedCnt}</span></button>`);
+      if (unverifiedCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-warn${S.relFilter === 'unverified' ? ' active' : ''}" data-sm-rel-filter="unverified">待核对 <span>${unverifiedCnt}</span></button>`);
+      if (infraCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-accent${S.relFilter === 'infra' ? ' active' : ''}" data-sm-rel-filter="infra">含配置/SQL <span>${infraCnt}</span></button>`);
+      if (overlapCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-warn${S.relFilter === 'overlap' ? ' active' : ''}" data-sm-rel-filter="overlap">有重叠 <span>${overlapCnt}</span></button>`);
+    }
 
     const icoCollab = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
     const collabVisibleCands = relVisibleCollabCandidates();
@@ -5774,22 +5916,19 @@
               <button type="button" class="sm-rel-seg-btn${S.relView === 'branch' ? ' active' : ''}" data-sm-rel-view="branch">按分支</button>
               <button type="button" class="sm-rel-seg-btn${S.relView === 'category' ? ' active' : ''}" data-sm-rel-view="category">按变更</button>
             </div>
-            ${isPendingTab && readyPending.length > 0 ? `
+            ${activeGroups.length > 1 ? `<button type="button" class="sm-rel-text-btn sm-rel-collapse-all-btn" data-sm-rel-toggle-all-groups="${allGroupsCollapsed ? 'expand' : 'collapse'}">${allGroupsCollapsed ? '展开分组' : '收起分组'}</button>` : ''}
+            ${filterPills.length ? `<div class="sm-rel-filter-pills">${filterPills.join('')}</div>` : ''}
+            ${isPendingTab && isSelective ? `
               <div class="sm-rel-scope">
-                <span class="sm-rel-scope-badge">${isSelective ? '自选发布' : '整体发布'}</span>
-                <span class="sm-rel-scope-txt">${isSelective
-                  ? `${selectedReady.length}/${readyPending.length} 项`
-                  : `${readyPending.length} 项 · ${repoNameSet.size} 工程`}</span>
-                ${riskHints.join('')}
-                ${isSelective ? `<button type="button" class="sm-rel-text-btn" data-sm-rel-clear-sel="1">取消勾选</button>` : ''}
+                <span class="sm-rel-scope-badge">已选 ${selectedReady.length}/${readyPending.length} 项</span>
+                <button type="button" class="sm-rel-text-btn" data-sm-rel-clear-sel="1">取消勾选</button>
               </div>` : ''}
           </div>
           ${isPendingTab && readyPending.length > 0 ? `
             <div class="sm-rel-action-btns">
               <button type="button" class="btn sm-rel-btn-ico is-ai-soft" data-sm-rel-analyze="ai" title="调用 AI 归并分析风险、覆盖与执行顺序">${icoSpark}<span>AI 分析</span></button>
               <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-analyze="fast" title="本地快速生成技术发版单与群通告">${icoDoc}<span>发版单</span></button>
-              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-dispatch="verify" title="派发只读发版前核对任务">${icoShield}<span>核对</span></button>
-              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-dispatch="deploy" title="派发执行生产发布任务">${icoSend}<span>发布</span></button>
+              <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-exec-menu="1" title="派发发版核对或执行生产发布任务">${icoSend}<span>执行 ▾</span></button>
               <button type="button" class="btn primary is-cta-ok" data-sm-rel-mark-scope="1">标记已发${isSelective ? ` (${targetCount})` : ''}</button>
             </div>` : ''}
         </div>
@@ -6395,6 +6534,89 @@
     relPopDismissListeners = { onResize, onScroll };
   }
 
+  let relFloatDismissListeners = null;
+  function closeReleaseFloatingMenus() {
+    $('#smRelMoreMenu')?.remove();
+    $('#smRelExecMenu')?.remove();
+    if (relFloatDismissListeners) {
+      window.removeEventListener('resize', relFloatDismissListeners.onResize);
+      document.removeEventListener('scroll', relFloatDismissListeners.onScroll, true);
+      relFloatDismissListeners = null;
+    }
+  }
+
+  function positionRelFloatingMenu(pop, anchorBtn) {
+    const rect = anchorBtn.getBoundingClientRect();
+    const pw = pop.offsetWidth || 184;
+    const ph = pop.offsetHeight || 200;
+    const left = Math.min(window.innerWidth - pw - 10, Math.max(10, rect.right - pw));
+    let top = rect.bottom + 5;
+    if (top + ph > window.innerHeight - 10) top = Math.max(10, rect.top - ph - 5);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+    const onResize = () => closeReleaseFloatingMenus();
+    const onScroll = ev => {
+      if (ev.target && (ev.target === pop || pop.contains(ev.target))) return;
+      closeReleaseFloatingMenus();
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    document.addEventListener('scroll', onScroll, true);
+    relFloatDismissListeners = { onResize, onScroll };
+  }
+
+  function openReleaseCardMoreMenu(taskId, isReleased, anchorBtn) {
+    const prevSame = $('#smRelMoreMenu')?.dataset.taskId === taskId;
+    closeReleaseFloatingMenus();
+    if (prevSame || !anchorBtn) return;
+    const data = relCurrentData();
+    const it = [...(data.pending || []), ...(data.released || [])].find(x => x.taskId === taskId);
+    if (!it) return;
+    const rel = it.release || {};
+    const blocked = Boolean(rel.blocked);
+    const expanded = S.relExpanded.has(taskId);
+    const pop = document.createElement('div');
+    pop.id = 'smRelMoreMenu';
+    pop.className = 'sm-rel-float-menu';
+    pop.dataset.taskId = taskId;
+    pop.innerHTML = `
+      <button type="button" class="sm-rel-menu-item" data-sm-rel-toggle-expand="${esc(taskId)}">${expanded ? '收起变更详情' : '展开变更详情'}</button>
+      <button type="button" class="sm-rel-menu-item" data-sm-rel-context="${esc(taskId)}">查看原始上下文</button>
+      <button type="button" class="sm-rel-menu-item" data-sm-jump-task="${esc(taskId)}">跳转到原任务</button>
+      <div class="sm-rel-menu-sep"></div>
+      <button type="button" class="sm-rel-menu-item" data-sm-rel-edit="${esc(taskId)}">编辑发布清单</button>
+      ${!rel.manualEntry ? `<button type="button" class="sm-rel-menu-item" data-sm-rel-reextract="${esc(taskId)}">AI 重新提炼…</button>` : ''}
+      ${!isReleased && !rel.verifiedByUser && !blocked ? `<button type="button" class="sm-rel-menu-item is-ok" data-sm-rel-confirm-one="${esc(taskId)}">确认清单无误</button>` : ''}
+      <div class="sm-rel-menu-sep"></div>
+      ${!isReleased
+        ? `<button type="button" class="sm-rel-menu-item is-ok" data-sm-rel-mark-one="${esc(taskId)}" ${blocked ? 'disabled' : ''}>标记已发生产</button>
+           <button type="button" class="sm-rel-menu-item is-danger" data-sm-rel-unstage="${esc(taskId)}">移出待发布</button>`
+        : `<button type="button" class="sm-rel-menu-item" data-sm-rel-revert="${esc(taskId)}">撤回至待发布</button>`}
+    `;
+    document.body.appendChild(pop);
+    positionRelFloatingMenu(pop, anchorBtn);
+  }
+
+  function openReleaseExecMenu(anchorBtn) {
+    const wasOpen = Boolean($('#smRelExecMenu'));
+    closeReleaseFloatingMenus();
+    if (wasOpen || !anchorBtn) return;
+    const pop = document.createElement('div');
+    pop.id = 'smRelExecMenu';
+    pop.className = 'sm-rel-float-menu is-wide';
+    pop.innerHTML = `
+      <button type="button" class="sm-rel-menu-item is-rich" data-sm-rel-dispatch="verify">
+        <strong>派发只读核对</strong>
+        <span>检查分支、配置与冲突，不改动生产环境</span>
+      </button>
+      <button type="button" class="sm-rel-menu-item is-rich" data-sm-rel-dispatch="deploy">
+        <strong>派发生产发布</strong>
+        <span>按归并顺序执行发布并输出回归检查</span>
+      </button>
+    `;
+    document.body.appendChild(pop);
+    positionRelFloatingMenu(pop, anchorBtn);
+  }
+
   function relVisibleCollabCandidates() {
     const all = Array.isArray(S.relCollabData?.candidates) ? S.relCollabData.candidates : [];
     return all.filter(c => {
@@ -6676,6 +6898,7 @@
 
     const tabBtn = target.closest('[data-sm-rel-tab]');
     if (tabBtn) {
+      closeReleaseFloatingMenus();
       S.relTab = tabBtn.dataset.smRelTab || 'pending';
       try { localStorage.setItem('starhelm_pref_rel_tab', S.relTab); } catch {}
       rerenderReleaseCenterIfOpen();
@@ -6683,9 +6906,86 @@
     }
     const viewBtn = target.closest('[data-sm-rel-view]');
     if (viewBtn) {
+      closeReleaseFloatingMenus();
       S.relView = viewBtn.dataset.smRelView || 'repo';
       try { localStorage.setItem('starhelm_pref_rel_view', S.relView); } catch {}
       rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    const filterBtn = target.closest('[data-sm-rel-filter]');
+    if (filterBtn) {
+      const f = filterBtn.dataset.smRelFilter || 'all';
+      S.relFilter = (S.relFilter === f && f !== 'all') ? 'all' : f;
+      rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    if (target.closest('[data-sm-rel-reset-filters]')) {
+      S.relFilter = 'all';
+      S.relSearch = '';
+      S.relBatch = 'all';
+      rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    const toggleGrpBtn = target.closest('[data-sm-rel-toggle-group]');
+    if (toggleGrpBtn) {
+      const gk = toggleGrpBtn.dataset.smRelToggleGroup || '';
+      if (gk) {
+        if (S.relCollapsedGroups.has(gk)) S.relCollapsedGroups.delete(gk);
+        else S.relCollapsedGroups.add(gk);
+        rerenderReleaseCenterIfOpen();
+      }
+      return true;
+    }
+    const toggleAllGrpBtn = target.closest('[data-sm-rel-toggle-all-groups]');
+    if (toggleAllGrpBtn) {
+      const modeAct = toggleAllGrpBtn.dataset.smRelToggleAllGroups;
+      if (modeAct === 'expand') {
+        S.relCollapsedGroups.clear();
+      } else {
+        const data = relCurrentData();
+        const list = relFilterItems(S.relTab === 'released' ? (data.released || []) : (data.pending || []), S.relTab !== 'released');
+        relCollectGroups(list, S.relView).forEach(g => S.relCollapsedGroups.add(g.key));
+      }
+      rerenderReleaseCenterIfOpen();
+      return true;
+    }
+    const toggleExpBtn = target.closest('[data-sm-rel-toggle-expand]');
+    if (toggleExpBtn) {
+      closeReleaseFloatingMenus();
+      const tid = toggleExpBtn.dataset.smRelToggleExpand || '';
+      if (tid) {
+        if (S.relExpanded.has(tid)) S.relExpanded.delete(tid);
+        else S.relExpanded.add(tid);
+        rerenderReleaseCenterIfOpen();
+      }
+      return true;
+    }
+    const moreBtn = target.closest('[data-sm-rel-more]');
+    if (moreBtn) {
+      openReleaseCardMoreMenu(moreBtn.dataset.smRelMore || '', moreBtn.dataset.smRelMoreReleased === '1', moreBtn);
+      return true;
+    }
+    const execMenuBtn = target.closest('[data-sm-rel-exec-menu]');
+    if (execMenuBtn) {
+      openReleaseExecMenu(execMenuBtn);
+      return true;
+    }
+    const confirmOneBtn = target.closest('[data-sm-rel-confirm-one]');
+    if (confirmOneBtn) {
+      const tid = confirmOneBtn.dataset.smRelConfirmOne || '';
+      closeReleaseFloatingMenus();
+      if (tid) {
+        await runGuarded('relConfirm:' + tid, confirmOneBtn, async () => {
+          try {
+            const res = await callBackend('saveReleaseManifest', { taskId: tid, confirmOnly: true });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            await loadReleaseCenter(false);
+            toast('已标记该发布清单核对无误');
+          } catch (err) {
+            toast('确认失败：' + errMsg(err));
+          }
+        });
+      }
       return true;
     }
     if (target.closest('[data-sm-rel-clear-sel]')) {
@@ -6700,6 +7000,7 @@
       return true;
     }
     if (target.closest('[data-sm-rel-manual]')) {
+      closeReleaseFloatingMenus();
       openReleaseManifestModal('');
       return true;
     }
@@ -6712,6 +7013,7 @@
     }
     const ctxBtn = target.closest('[data-sm-rel-context]');
     if (ctxBtn) {
+      closeReleaseFloatingMenus();
       openReleaseContextModal(ctxBtn.dataset.smRelContext);
       return true;
     }
@@ -6744,8 +7046,13 @@
     const reextractBtn = target.closest('[data-sm-rel-reextract], [data-sm-rel-modal-reextract], #smRelCtxReextractBtn');
     if (reextractBtn) {
       const tid = reextractBtn.dataset.smRelReextract || (reextractBtn.id === 'smRelCtxReextractBtn' ? S.relCtxTaskId : S.relEditTaskId);
+      const fromMenu = Boolean(reextractBtn.closest('#smRelMoreMenu'));
+      const anchor = fromMenu
+        ? (document.querySelector(`[data-sm-rel-more="${CSS.escape(tid)}"]`) || reextractBtn)
+        : reextractBtn;
+      closeReleaseFloatingMenus();
       if (tid) {
-        openReleaseExtractPopover(tid, reextractBtn);
+        openReleaseExtractPopover(tid, anchor);
       }
       return true;
     }
@@ -6768,6 +7075,7 @@
     }
     const editBtn = target.closest('[data-sm-rel-edit]');
     if (editBtn) {
+      closeReleaseFloatingMenus();
       openReleaseManifestModal(editBtn.dataset.smRelEdit);
       return true;
     }
@@ -6841,6 +7149,7 @@
     }
     const dispBtn = target.closest('[data-sm-rel-dispatch]');
     if (dispBtn) {
+      closeReleaseFloatingMenus();
       await dispatchReleaseTask(dispBtn.dataset.smRelDispatch, null, dispBtn);
       return true;
     }
@@ -6855,11 +7164,13 @@
       return true;
     }
     if (target.closest('[data-sm-rel-mark-scope]')) {
+      closeReleaseFloatingMenus();
       openReleaseMarkModal(relCurrentScopeTaskIds());
       return true;
     }
     const markOneBtn = target.closest('[data-sm-rel-mark-one]');
     if (markOneBtn) {
+      closeReleaseFloatingMenus();
       openReleaseMarkModal([markOneBtn.dataset.smRelMarkOne]);
       return true;
     }
@@ -6886,6 +7197,7 @@
     }
     const revertBtn = target.closest('[data-sm-rel-revert]');
     if (revertBtn) {
+      closeReleaseFloatingMenus();
       const tid = revertBtn.dataset.smRelRevert;
       await runGuarded('relRevert:' + tid, revertBtn, async () => {
         try {
@@ -6901,6 +7213,7 @@
     }
     const unstageBtn = target.closest('[data-sm-rel-unstage]');
     if (unstageBtn) {
+      closeReleaseFloatingMenus();
       const tid = unstageBtn.dataset.smRelUnstage;
       await runGuarded('relUnstage:' + tid, unstageBtn, async () => {
         try {

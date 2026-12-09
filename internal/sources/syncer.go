@@ -420,6 +420,32 @@ func (s *Syncer) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, ta
 	return "", "", fmt.Errorf("来源 %s 暂不支持远端关闭", task.Source)
 }
 
+// RemoteTaskDeleter is optionally implemented by adapters that support deleting a task on the remote platform.
+type RemoteTaskDeleter interface {
+	DeleteRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error
+}
+
+// DeleteRemoteTask deletes a task on supported remote platforms (Dida365 / DingTalk->Dida365).
+func (s *Syncer) DeleteRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) (bool, error) {
+	if task.Source == domain.SourceLocal || strings.TrimSpace(task.ExternalID) == "" || IsPureNativeDingTalk(task) {
+		return false, nil
+	}
+	if task.Source != domain.SourceDida && task.Source != domain.SourceDingTalkDida {
+		return false, nil
+	}
+	for _, a := range s.adapters {
+		if matchesAdapter(task.Source, a.ID()) {
+			if del, ok := a.(RemoteTaskDeleter); ok {
+				if err := del.DeleteRemoteTask(ctx, cfg, task); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func (s *Syncer) Statuses() []domain.SourceStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

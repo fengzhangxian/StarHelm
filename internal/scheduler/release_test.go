@@ -399,6 +399,36 @@ func TestReleaseCenterHardenedEdgeCases(t *testing.T) {
 		t.Fatalf("expected released_prod hotfix overlap warning, got warnings=%v", ana.Warnings)
 	}
 
+	// Test-only files (src/test/**, *_test.go, *.spec.ts) must NOT trigger noisy production overlap alerts
+	testItems := []domain.ReleaseItemView{
+		{
+			TaskID: "t_test_only_1", Title: "单测改动1",
+			Release: domain.ReleaseRecord{
+				Stage: domain.ReleaseStagePendingProd,
+				Repos: []domain.ReleaseRepoEntry{{Name: "bffoona", Files: []string{
+					"bffoona-infra/src/test/java/com/yingta/bffoona/CohortMapperTest.java",
+					"internal/foo_test.go",
+				}}},
+				UpdatedAt: now,
+			},
+		},
+		{
+			TaskID: "t_test_only_2", Title: "单测改动2",
+			Release: domain.ReleaseRecord{
+				Stage: domain.ReleaseStagePendingProd,
+				Repos: []domain.ReleaseRepoEntry{{Name: "bffoona", Files: []string{
+					"bffoona-infra/src/test/java/com/yingta/bffoona/CohortMapperTest.java",
+					"internal/foo_test.go",
+				}}},
+				UpdatedAt: later,
+			},
+		},
+	}
+	relAnnotateOverlaps(testItems)
+	if len(testItems[0].Overlaps) != 0 || len(testItems[1].Overlaps) != 0 {
+		t.Fatalf("expected test-only files to be excluded from production overlaps, got %+v / %+v", testItems[0].Overlaps, testItems[1].Overlaps)
+	}
+
 	// 3. Verify task DeployMode isolation & cannot self-stage
 	useAIFalse := false
 	verifyTask, _, err := sched.CreateReleaseDeployTask(ctx, domain.CreateReleaseDeployTaskRequest{Mode: "verify", UseAI: &useAIFalse})

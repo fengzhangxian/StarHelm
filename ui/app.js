@@ -17841,18 +17841,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'confirmDeleteTask') {
       const ids = Array.isArray(ui.deleteTaskIds) ? ui.deleteTaskIds.filter(Boolean) : [];
       if (!ids.length) { closeModalLayer($('#deleteTaskModal')); return; }
+      const syncWrap = $('#delSyncRemoteWrap');
+      const syncCb = $('#delSyncRemoteCb');
+      const syncRemote = Boolean(syncWrap && syncWrap.style.display !== 'none' && syncCb?.checked);
+      if (syncWrap && syncWrap.style.display !== 'none' && syncCb) {
+        try { localStorage.setItem('starhelm_pref_del_sync_dida', syncCb.checked ? '1' : '0'); } catch (_) {}
+      }
       await runGuardedAction('deleteTasks:' + ids.join(','), $('#confirmDeleteTask'), async () => {
         try {
           let snap = null;
           let deletedCount = 0;
+          let remoteSynced = 0;
           let errMsgs = [];
           if (ids.length === 1) {
-            snap = await callBackend('deleteTask', { taskId: ids[0] });
+            const res = await callBackend('deleteTask', { taskId: ids[0], syncRemote });
+            snap = res?.snapshot || res || null;
             deletedCount = 1;
+            if (res?.remoteSynced) remoteSynced = 1;
+            if (res?.remoteWarning) errMsgs.push(res.remoteWarning);
           } else {
-            const res = await callBackend('deleteTasks', { taskIds: ids });
+            const res = await callBackend('deleteTasks', { taskIds: ids, syncRemote });
             snap = res?.snapshot || null;
             deletedCount = Number(res?.deleted || 0);
+            remoteSynced = Number(res?.remoteSynced || 0);
             errMsgs = Array.isArray(res?.errors) ? res.errors : [];
           }
           ui.deleteTaskIds = [];
@@ -17866,7 +17877,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             renderAll();
           }
           if (errMsgs.length > 0 && deletedCount > 0) {
-            toast(`已删除 ${deletedCount} / ${ids.length} 项任务（部分跳过：${errMsgs[0]}）`, 'warn');
+            toast(`已删除 ${deletedCount} 项本地任务（远端提示：${errMsgs[0]}）`, 'warn');
+          } else if (remoteSynced > 0) {
+            toast(deletedCount > 1
+              ? `已永久删除 ${deletedCount} 项任务，并同步删除 ${remoteSynced} 项滴答原任务`
+              : '已永久删除任务，并同步删除滴答清单原任务');
           } else {
             toast(deletedCount > 1 ? `已永久删除 ${deletedCount} 项任务` : '已永久删除任务');
           }
@@ -26955,16 +26970,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#delTaskList').innerHTML = preview + moreHtml;
 
     const notes = [];
-    const hasSyncedExternal = deletable.some(t => t.source === 'yunxiao' || t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId)));
+    const didaBacked = deletable.filter(t => t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId)));
+    const hasYunxiao = deletable.some(t => t.source === 'yunxiao');
     const hasPureDingTalk = deletable.some(t => t.source === 'dingtalk_dida' && !t.sourceProjectId);
     const unfinishedBatchCount = deletable.filter(t => Array.isArray(t.subtasks) && t.subtasks.length > 0 && t.st !== 'done' && t.st !== 'cancelled').length;
-    if (hasSyncedExternal) {
-      notes.push('• 来源于云效 / 滴答清单的任务仅会从星舵本地删除并屏蔽后续同步，<strong>不会删除原平台上的单据</strong>。');
+
+    const syncWrap = $('#delSyncRemoteWrap');
+    const syncCb = $('#delSyncRemoteCb');
+    const syncLbl = $('#delSyncRemoteLabel');
+    if (syncWrap && syncCb) {
+      if (didaBacked.length > 0) {
+        let pref = true;
+        try {
+          const saved = localStorage.getItem('starhelm_pref_del_sync_dida');
+          if (saved === '0') pref = false;
+        } catch (_) {}
+        syncCb.checked = pref;
+        if (syncLbl) {
+          syncLbl.textContent = didaBacked.length > 1
+            ? `同时删除滴答清单中的 ${didaBacked.length} 项对应任务`
+            : '同时删除滴答清单中的对应任务';
+        }
+        syncWrap.style.display = 'flex';
+      } else {
+        syncCb.checked = false;
+        syncWrap.style.display = 'none';
+      }
+    }
+
+    if (didaBacked.length > 0) {
+      notes.push('• 未勾选上方同步项时，滴答任务仅从星舵本地删除并屏蔽后续同步，原滴答清单仍保留。');
+    }
+    if (hasYunxiao) {
+      notes.push('• 云效单据仅从星舵本地删除并屏蔽后续同步，<strong>不会删除云效平台上的原单据</strong>。');
     }
     if (hasPureDingTalk) {
       notes.push('• 钉钉直收任务仅从星舵本地移除，不会影响原钉钉聊天消息。');
     }
-    if (!hasSyncedExternal && !hasPureDingTalk) {
+    if (!didaBacked.length && !hasYunxiao && !hasPureDingTalk) {
       notes.push('• 该操作会永久删除本地任务数据、执行记录与附件，无法恢复。');
     }
     if (unfinishedBatchCount > 0) {

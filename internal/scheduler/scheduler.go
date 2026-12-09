@@ -10231,20 +10231,43 @@ func (s *Scheduler) cleanupReferencesAfterDelete(ctx context.Context, deletedTas
 
 // DeleteTask permanently deletes a task from StarHelm local storage and records a sync tombstone for external tasks.
 func (s *Scheduler) DeleteTask(ctx context.Context, taskID string) error {
+	_, _, err := s.DeleteTaskWithOptions(ctx, taskID, false)
+	return err
+}
+
+// DeleteTaskWithOptions deletes a task locally and, when syncRemote is true, best-effort deletes supported remote tasks (Dida365).
+func (s *Scheduler) DeleteTaskWithOptions(ctx context.Context, taskID string, syncRemote bool) (bool, string, error) {
 	deleted, err := s.deleteTaskCore(ctx, taskID)
 	if err != nil {
-		return err
+		return false, "", err
 	}
 	s.cleanupReferencesAfterDelete(ctx, []*domain.Task{deleted})
+	remoteSynced := false
+	remoteWarn := ""
+	if syncRemote && s.syncer != nil && deleted != nil {
+		if cfg, cfgErr := s.store.LoadSettings(ctx); cfgErr == nil {
+			if ok, rErr := s.syncer.DeleteRemoteTask(ctx, cfg, *deleted); rErr != nil {
+				remoteWarn = rErr.Error()
+			} else if ok {
+				remoteSynced = true
+			}
+		}
+	}
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
-	return nil
+	return remoteSynced, remoteWarn, nil
 }
 
 // DeleteTasks deletes multiple tasks in one batch, returning how many succeeded and per-item failure reasons.
 func (s *Scheduler) DeleteTasks(ctx context.Context, taskIDs []string) (int, []string, error) {
+	deleted, _, errs, err := s.DeleteTasksWithOptions(ctx, taskIDs, false)
+	return deleted, errs, err
+}
+
+// DeleteTasksWithOptions deletes multiple tasks in one batch, optionally syncing Dida365 remote deletions.
+func (s *Scheduler) DeleteTasksWithOptions(ctx context.Context, taskIDs []string, syncRemote bool) (int, int, []string, error) {
 	if len(taskIDs) == 0 {
-		return 0, nil, errors.New("未选择要删除的任务")
+		return 0, 0, nil, errors.New("未选择要删除的任务")
 	}
 	seen := make(map[string]struct{}, len(taskIDs))
 	deletedTasks := make([]*domain.Task, 0, len(taskIDs))
@@ -10264,15 +10287,27 @@ func (s *Scheduler) DeleteTasks(ctx context.Context, taskIDs []string) (int, []s
 			deletedTasks = append(deletedTasks, dt)
 		}
 	}
+	remoteSyncedCnt := 0
 	if len(deletedTasks) > 0 {
 		s.cleanupReferencesAfterDelete(ctx, deletedTasks)
+		if syncRemote && s.syncer != nil {
+			if cfg, cfgErr := s.store.LoadSettings(ctx); cfgErr == nil {
+				for _, dt := range deletedTasks {
+					if ok, rErr := s.syncer.DeleteRemoteTask(ctx, cfg, *dt); rErr != nil {
+						errs = append(errs, fmt.Sprintf("%s: %v", dt.Title, rErr))
+					} else if ok {
+						remoteSyncedCnt++
+					}
+				}
+			}
+		}
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
 	}
 	if len(deletedTasks) == 0 && len(errs) > 0 {
-		return 0, errs, errors.New(errs[0])
+		return 0, 0, errs, errors.New(errs[0])
 	}
-	return len(deletedTasks), errs, nil
+	return len(deletedTasks), remoteSyncedCnt, errs, nil
 }
 
 // UnarchiveTask restores an archived task back to inbox (default) or done.

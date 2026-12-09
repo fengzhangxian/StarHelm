@@ -1232,6 +1232,33 @@ func (d *DidaAdapter) Writeback(ctx context.Context, cfg domain.AppSettings, tas
 	return "", nil
 }
 
+// DeleteRemoteTask permanently deletes the matching Dida365 task via MCP delete_task.
+// Missing/already-deleted tasks are treated as idempotent success.
+func (d *DidaAdapter) DeleteRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return errors.New("未配置滴答清单 MCP 端点")
+	}
+	if strings.TrimSpace(task.SourceProjectID) == "" || strings.TrimSpace(task.ExternalID) == "" {
+		return errors.New("缺少滴答清单 project_id 或 task_id")
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	client := NewMCPClient(ep, cfg.DidaToken, 10*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	if _, err := client.CallTool(dCtx, "delete_task", map[string]any{
+		"project_id": task.SourceProjectID,
+		"task_id":    task.ExternalID,
+	}); err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "404") || strings.Contains(low, "not found") || strings.Contains(low, "not_found") ||
+			strings.Contains(low, "不存在") || strings.Contains(low, "已删除") || strings.Contains(low, "deleted") {
+			return nil
+		}
+		return fmt.Errorf("删除滴答清单原任务失败: %w", err)
+	}
+	return nil
+}
+
 // InspectMissingTask queries Dida365 directly by task_id to verify whether a task absent from FetchOpen
 // was actually completed, abandoned, deleted, or merely filtered out by local Settings.
 func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) RemoteTaskInspection {

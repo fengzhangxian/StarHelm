@@ -2072,29 +2072,39 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "deleteTask":
 		var p struct {
-			TaskID string `json:"taskId"`
+			TaskID     string `json:"taskId"`
+			SyncRemote bool   `json:"syncRemote"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if err := s.sched.DeleteTask(ctx, p.TaskID); err != nil {
+		remoteSynced, remoteWarn, err := s.sched.DeleteTaskWithOptions(ctx, p.TaskID, p.SyncRemote)
+		if err != nil {
 			return nil, err
 		}
-		return s.sched.Snapshot(ctx)
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if p.SyncRemote {
+			return map[string]any{"snapshot": snap, "remoteSynced": remoteSynced, "remoteWarning": remoteWarn}, nil
+		}
+		return snap, nil
 
 	case "deleteTasks":
 		var p struct {
-			TaskIDs []string `json:"taskIds"`
+			TaskIDs    []string `json:"taskIds"`
+			SyncRemote bool     `json:"syncRemote"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		deleted, errs, err := s.sched.DeleteTasks(ctx, p.TaskIDs)
+		deleted, remoteSynced, errs, err := s.sched.DeleteTasksWithOptions(ctx, p.TaskIDs, p.SyncRemote)
 		if err != nil {
 			return nil, err
 		}
 		snap, _ := s.sched.Snapshot(ctx)
-		return map[string]any{"deleted": deleted, "errors": errs, "snapshot": snap}, nil
+		return map[string]any{"deleted": deleted, "remoteSynced": remoteSynced, "errors": errs, "snapshot": snap}, nil
 
 	case "shelveTask":
 		var p struct {
