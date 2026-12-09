@@ -2315,9 +2315,12 @@ func TestSyncReassignedBackRestoresManuallyArchivedTask(t *testing.T) {
 	if gotBack.Status != domain.StatusInbox {
 		t.Fatalf("expected reassigned-back task to auto-restore to inbox, got %s", gotBack.Status)
 	}
-	if gotBack.ManuallyArchived || gotBack.Phase != "" || gotBack.SessionID != "" || gotBack.HandedOffTo != "" {
-		t.Fatalf("expected stale archive/session/phase cleared, got manual=%v phase=%q sid=%q handedOff=%q",
-			gotBack.ManuallyArchived, gotBack.Phase, gotBack.SessionID, gotBack.HandedOffTo)
+	if gotBack.ManuallyArchived || gotBack.Phase != "" || gotBack.HandedOffTo != "" {
+		t.Fatalf("expected stale archive/phase cleared, got manual=%v phase=%q handedOff=%q",
+			gotBack.ManuallyArchived, gotBack.Phase, gotBack.HandedOffTo)
+	}
+	if gotBack.SessionID != "orca_old_session" {
+		t.Fatalf("expected prior resumable SessionID preserved so re-dispatch continues historical session, got %q", gotBack.SessionID)
 	}
 	if !strings.Contains(gotBack.SourceUpdateMsg, "陈念鹏") || !strings.Contains(gotBack.SourceUpdateMsg, "重新转派给你") {
 		t.Fatalf("expected fresh reassigned-back notice, got %q", gotBack.SourceUpdateMsg)

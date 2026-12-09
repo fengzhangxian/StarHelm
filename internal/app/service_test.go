@@ -695,6 +695,55 @@ func TestYunxiaoHandoffEditReclaimAndArchive(t *testing.T) {
 	}
 }
 
+func TestDispatchClearsStaleScreenAndElapsedOnFreshRun(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	reg := agents.NewRegistry()
+	reg.Register(&stubRunner{id: domain.StationClaude})
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), reg, nil, nil)
+	sched.RefreshProbes(ctx)
+
+	// Simulate an inbox task that previously ran (has stale LiveScreen & 41min ElapsedSec) but no resumable session handle.
+	tk := domain.Task{
+		ID:         "tsk_stale_scr",
+		Source:     domain.SourceLocal,
+		Title:      "历史单据重新派发防拼接测试",
+		Status:     domain.StatusInbox,
+		StationID:  domain.StationClaude,
+		ElapsedSec: 2460,
+	}
+	if err := st.SaveTask(ctx, tk); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	if err := st.SaveTaskScreen(ctx, tk.ID, "OLD DEAD SESSION OUTPUT THAT MUST NOT STITCH"); err != nil {
+		t.Fatalf("SaveTaskScreen: %v", err)
+	}
+
+	dispatched, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs:   []string{tk.ID},
+		StationID: domain.StationClaude,
+		Strategy:  "single",
+	})
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if dispatched.ElapsedSec >= 2400 {
+		t.Fatalf("expected ElapsedSec reset on fresh run without resumable session, got %d", dispatched.ElapsedSec)
+	}
+	scr, err := st.GetTaskScreen(ctx, tk.ID)
+	if err != nil {
+		t.Fatalf("GetTaskScreen: %v", err)
+	}
+	if strings.Contains(scr, "OLD DEAD SESSION OUTPUT") {
+		t.Fatalf("expected stale terminal screen cleared on fresh dispatch, got %q", scr)
+	}
+}
+
 func mustCall(t *testing.T, svc *Service, ctx context.Context, action string, payload any) any {
 	t.Helper()
 	res, err := svc.Call(ctx, action, mustMarshal(payload))

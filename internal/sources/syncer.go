@@ -889,12 +889,8 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			cur.Stalled = false
 			cur.LastError = ""
 			cur.ActiveRunID = ""
-			cur.SessionID = ""
-			cur.OrcaPaneKey = ""
-			cur.OrcaSessionID = ""
-			cur.OrcaWorktreeID = ""
-			cur.OrcaResumeCmd = ""
-			cur.Detachable = false
+			// Preserve prior resumable session handles (StationID / SessionID / OrcaResumeCmd / OrcaSessionID / OrcaPaneKey)
+			// so re-dispatching the task to the same station seamlessly continues the historical conversation instead of losing context!
 			cur.WritebackStatus = domain.WritebackNone
 			cur.WritebackError = ""
 			cur.WritebackKey = ""

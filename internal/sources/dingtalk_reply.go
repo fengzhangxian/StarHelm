@@ -1186,12 +1186,30 @@ func CloseCommentStyleLabelFor(style string) (string, string) {
 	}
 }
 
+func stripLegacyAutoCompletionPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "【完成】") {
+		if idx := strings.Index(s, "依据："); idx > 0 && idx < 40 {
+			s = strings.TrimSpace(s[idx+len("依据："):])
+		}
+	}
+	// Discard truncated colon-only stubs like "已全部处理完毕并核验确认："
+	if strings.HasSuffix(s, "：") || strings.HasSuffix(s, ":") {
+		return ""
+	}
+	return s
+}
+
 // GenerateCloseComment drafts or polishes a completion/transition comment for closeTaskModal using the unified Helper AI chain.
 func GenerateCloseComment(ctx context.Context, cfg domain.AppSettings, task *domain.Task, req domain.GenerateCloseCommentRequest, stations []domain.StationProbe) (domain.GenerateCloseCommentResult, error) {
 	styleLabel, styleGuide := CloseCommentStyleLabelFor(req.Style)
+	cleanDraft := stripLegacyAutoCompletionPrefix(req.Draft)
 	var b strings.Builder
-	b.WriteString("你是研发任务交付评论助手。请根据任务上下文、执行结果和已有草稿，生成一条可直接填写到云效/滴答/本地任务完结备注里的中文评论正文。\n")
-	b.WriteString("要求：只输出最终评论正文，不要加引号、不要写“好的/以下是评论”等前后缀，避免花哨 Markdown 语法（可用简明分点 1. 2.）。\n\n")
+	b.WriteString("请以当前处理人（「我」）直接跟产品、测试或同事同步进展的口吻，根据任务上下文与处理结果，起草一条可直接发到云效/任务评论里的中文正文。\n")
+	b.WriteString("写作要求：\n")
+	b.WriteString("1. 自然、简明、清晰，说人话；只写对方关心的结论、已做的处理/环境状态，以及需要配合确认的事。\n")
+	b.WriteString("2. 严禁输出「【完成】MM-DD HH:mm 依据：」这类机器模板，严禁堆砌文件路径、内部记录 ID、原始时间戳或排查流水账。\n")
+	b.WriteString("3. 只输出最终评论正文，不要加引号、不要写“好的/以下是评论”等前后缀，避免花哨 Markdown（可用简明 1. 2. 分点）。\n\n")
 	b.WriteString("【评论风格】" + styleLabel + "：" + styleGuide + "\n")
 	if strings.TrimSpace(req.CustomPrompt) != "" {
 		b.WriteString("【用户补充要求】" + strings.TrimSpace(req.CustomPrompt) + "\n")
@@ -1247,10 +1265,10 @@ func GenerateCloseComment(ctx context.Context, cfg domain.AppSettings, task *dom
 			b.WriteString("- 涉及文件：" + strings.Join(names, ", ") + "\n")
 		}
 	}
-	if strings.TrimSpace(req.Draft) != "" {
-		b.WriteString("\n【用户已有备注草稿（请在此基础上润色完善）】\n" + strings.TrimSpace(req.Draft) + "\n")
+	if cleanDraft != "" {
+		b.WriteString("\n【用户已有备注草稿（请在此基础上润色完善）】\n" + cleanDraft + "\n")
 	} else {
-		b.WriteString("\n【用户草稿】未提供草稿，请结合上述任务上下文与交付摘要直接起草一条高质量完结/流转评论。\n")
+		b.WriteString("\n【用户草稿】未提供草稿，请结合上述任务上下文与交付摘要直接以我的口吻起草一条自然简明的完结/流转评论。\n")
 	}
 
 	pref := strings.TrimSpace(req.Engine)
@@ -1263,7 +1281,7 @@ func GenerateCloseComment(ctx context.Context, cfg domain.AppSettings, task *dom
 
 	reply, engine, err := RunUnifiedHelperAI(ctx, cfg, stations, HelperAIOptions{
 		PreferredEngine:  pref,
-		SystemPrompt:     "你是简洁专业的研发任务完结评论助手，只输出可直接提交到云效或任务平台的纯文本中文评论正文。",
+		SystemPrompt:     "请以研发处理人本人的自然口吻，直接输出可直接提交到云效或任务平台的简明纯文本中文评论正文，不要套用【完成】/依据模板。",
 		UserPrompt:       b.String(),
 		Temperature:      0.35,
 		Timeout:          50 * time.Second,
@@ -1281,12 +1299,12 @@ func GenerateCloseComment(ctx context.Context, cfg domain.AppSettings, task *dom
 	if err != nil {
 		errDetail = err.Error()
 	}
-	fallback := strings.TrimSpace(req.Draft)
+	fallback := cleanDraft
 	if fallback == "" && task != nil {
 		if s := strings.TrimSpace(task.Summary); s != "" {
 			fallback = truncate(cleanPolishedOutput(s), 260)
 		} else {
-			fallback = fmt.Sprintf("「%s」已处理完成，请验证确认。", task.Title)
+			fallback = fmt.Sprintf("「%s」已处理完成，麻烦复测确认下。", task.Title)
 		}
 	}
 	return domain.GenerateCloseCommentResult{

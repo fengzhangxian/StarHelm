@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180" fill="none">
+  <defs>
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#5B8CFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#5B8CFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="20" y1="20" x2="160" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EA8FE"/>
+      <stop offset="55%" stop-color="#4F7CFF"/>
+      <stop offset="100%" stop-color="#7C5CFF"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="18" y1="18" x2="162" y2="162" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8AB4FF" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#7C5CFF" stop-opacity="0.35"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="168" height="168" rx="38" fill="#0F1420"/>
+  <rect x="7" y="7" width="166" height="166" rx="37" stroke="url(#ring)" stroke-width="1.5"/>
+  <circle cx="90" cy="90" r="68" fill="url(#halo)"/>
+  <circle cx="90" cy="90" r="66" stroke="#5B8CFF" stroke-opacity="0.28" stroke-width="1.2" stroke-dasharray="4 6"/>
+  <circle cx="90" cy="90" r="54" stroke="#5B8CFF" stroke-opacity="0.48" stroke-width="1.4" stroke-dasharray="28 14 6 14"/>
+  <circle cx="144" cy="90" r="4" fill="#6EA8FE"/>
+  <circle cx="144" cy="90" r="8" fill="#6EA8FE" fill-opacity="0.25"/>
+  <circle cx="36" cy="90" r="2.5" fill="#94A3B8" fill-opacity="0.8"/>
+  <path d="M90 18V26M90 154V162M18 90H26M154 90H162" stroke="#6EA8FE" stroke-opacity="0.7" stroke-width="2" stroke-linecap="round"/>
+  <path d="M90 36V62M90 118V144M36 90H62M118 90H144" stroke="url(#accent)" stroke-width="7.5" stroke-linecap="round"/>
+  <circle cx="90" cy="90" r="36" stroke="#CBD5E1" stroke-opacity="0.42" stroke-width="3.2"/>
+  <path d="M90 66L114 90L90 114L66 90L90 66Z" fill="url(#accent)"/>
+  <circle cx="90" cy="90" r="5" fill="#FFFFFF"/>
+</svg>

@@ -4136,8 +4136,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return matchTaskWithFilterObj(t, fr.f, fr.ctxDates);
   }
 
-  function cleanLegacyWritebackText(raw) {
-    return String(raw || '').replace(/#{1,6}\s*/g, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/\s{2,}/g, ' ');
+  function isLegacyAutoCompletionStub(raw) {
+    return /^【完成】\d{2}-\d{2}\s+\d{2}:\d{2}\s+依据：/.test(String(raw || '').trim());
+  }
+
+  function cleanLegacyWritebackText(raw, taskObj) {
+    const cleaned = String(raw || '').replace(/#{1,6}\s*/g, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/\s{2,}/g, ' ').trim();
+    if (taskObj) {
+      const isBatch = Array.isArray(taskObj.subtasks) && taskObj.subtasks.length > 0;
+      const isDidaStyle = !isBatch && (taskObj.source === 'dida365' || taskObj.source === 'dingtalk_dida');
+      if (!isDidaStyle && isLegacyAutoCompletionStub(cleaned)) return '';
+    }
+    return cleaned;
   }
 
   function hasUnsentDraft(t) {
@@ -10996,14 +11006,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button type="button" class="btn" id="btnInboxAdvDispatch" data-inbox-adv-task="${esc(t.id)}" data-inbox-adv-bay="${esc(defBay.id)}" style="height:32px;padding:0 9px" title="打开高级派发弹窗（切换工位 / 仓库 / 模型 / 批量）">${ICONS.sliders}</button>
           </div>
         </div>` : '';
+      const hasSavedSession = Boolean(t.sessionId || t.orcaResumeCmd || t.orcaSessionId || t.orcaPaneKey);
       const quickBaysHtml = readyStations.length
-        ? `<div class="quick-bays cols-${Math.min(4, readyStations.length)}">${readyStations.map((s, idx) => `
-        <button class="qbay-card" data-quick-bay="${esc(s.id)}" title="${esc(`选择 ${s.name} 进入补充信息并派发`)}">
-          <div class="qbay-top"><span>${idx + 1 < 10 ? '0' + (idx + 1) : (idx + 1)} · ${esc(s.ver || '就绪')}</span><i class="s-dot ok"></i></div>
+        ? `<div class="quick-bays cols-${Math.min(4, readyStations.length)}">${readyStations.map((s, idx) => {
+          const canResumeBay = hasSavedSession && t.bay === s.id;
+          return `
+        <button class="qbay-card" data-quick-bay="${esc(s.id)}" title="${esc(canResumeBay ? `续接上次 ${s.name} 会话并保留历史上下文` : `选择 ${s.name} 进入补充信息并派发`)}">
+          <div class="qbay-top"><span>${idx + 1 < 10 ? '0' + (idx + 1) : (idx + 1)} · ${esc(canResumeBay ? '可续接原会话' : (s.ver || '就绪'))}</span><i class="s-dot ok"></i></div>
           <div class="qbay-name">${esc(s.name)}</div>
-          <div class="qbay-desc">${esc(s.capabilityNote || s.role || '引擎就绪')}</div>
-          <div class="qbay-cta">${isDevProfile() ? '补充信息并派发 →' : '交给它处理 →'}</div>
-        </button>`).join('')}</div>`
+          <div class="qbay-desc">${esc(canResumeBay ? '保留上次调查上下文，直接续接推进' : (s.capabilityNote || s.role || '引擎就绪'))}</div>
+          <div class="qbay-cta">${canResumeBay ? '续接上次会话 →' : (isDevProfile() ? '补充信息并派发 →' : '交给它处理 →')}</div>
+        </button>`;
+        }).join('')}</div>`
         : `<div class="quick-bays-empty"><span>${isDevProfile() ? '当前未检测到已安装的智能体工位' : '还没有配置云端 AI 助手接口（配好即可免环境直接干活）'}</span><button class="btn primary" type="button" data-open-stab="${isDevProfile() ? 'stations' : 'profile'}">${isDevProfile() ? '前往设置安装' : '前往配置云端 AI →'}</button></div>`;
       const provSkip = new Set(['来源群聊', '提出人', '提出时间', '来源项目', '来源清单', '处理人', '创建人', '创建时间', '会话锚点', '锚点']);
       const bodyFields = (t.fields || []).filter(f => !provSkip.has(f.k));
@@ -11186,7 +11200,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>`;
     } else if (t.st === 'review') {
-      const wbDraft = ui.drafts['wb:' + t.id] ?? cleanLegacyWritebackText(t.wb || '');
+      const wbDraft = ui.drafts['wb:' + t.id] ?? cleanLegacyWritebackText(t.wb || '', t);
       const rwDraft = ui.drafts['rw:' + t.id] || '';
       const isPureNativeDt = t.source === 'dingtalk_dida' && !t.sourceProjectId;
       const batchHasRemoteSub = Array.isArray(t.subtasks) && t.subtasks.length > 0 && t.subtasks.some(sub => {
@@ -25004,7 +25018,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.closeTaskId = t.id;
     ui.closeTaskMode = opts.mode === 'accept' ? 'accept' : 'close';
     const splitProg = getTaskSplitProgress(t);
-    const rawInitNote = typeof opts.note === 'string' ? opts.note : '';
+    const isBatchTask = Array.isArray(t.subtasks) && t.subtasks.length > 0;
+    const isDidaStyleTask = !isBatchTask && (t.source === 'dida365' || t.source === 'dingtalk_dida');
+    const rawInitNote0 = typeof opts.note === 'string' ? opts.note : '';
+    const rawInitNote = (!isDidaStyleTask && isLegacyAutoCompletionStub(rawInitNote0)) ? '' : rawInitNote0;
     const initNote = rawInitNote || (splitProg.allDone ? buildSplitCompletionSummary(t, splitProg) : '');
     $('#ctNote').value = initNote;
     const splitNoticeEl = $('#ctSplitNotice');

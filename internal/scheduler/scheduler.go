@@ -1225,12 +1225,7 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 						cur.Stalled = false
 						cur.LastError = ""
 						cur.ActiveRunID = ""
-						cur.SessionID = ""
-						cur.OrcaPaneKey = ""
-						cur.OrcaSessionID = ""
-						cur.OrcaWorktreeID = ""
-						cur.OrcaResumeCmd = ""
-						cur.Detachable = false
+						// Preserve prior resumable session handles so re-dispatching to the same station continues history seamlessly.
 					}
 				} else if isOther {
 					cur.HandedOffTo = cur.SourceAssignee
@@ -3608,7 +3603,9 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 		staleLocalPausedOrFailed := isLocalFileSync && (cur.Status == domain.StatusFailed || cur.Status == domain.StatusPaused) && !localFileFresh
 		if !isTerminal && !info.Reopened && !isTimeoutWaitingSnap && !staleLocalPausedOrFailed && info.LatestMessage != "" && info.LatestMessage != cur.Summary {
 			cur.Summary = info.LatestMessage
-			cur.WritebackDraft = sources.FormatDidaCompletionNote(now, firstSentence(info.LatestMessage))
+			if autoWB := buildAutoWritebackDraft(cur.Source, len(cur.Subtasks) > 0, now, info.LatestMessage); autoWB != "" {
+				cur.WritebackDraft = autoWB
+			}
 			cur.LastOutputAt = &now
 			replyChanged = true
 			updatedSummary = info.LatestMessage
@@ -5700,12 +5697,14 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 					return false, fmt.Errorf("任务「%s」当前状态为「%s」，请通过验收退回或新建任务再派发", cur.Title, cur.Status)
 				}
 				preDispSnap = *cur
-				// Clear stale SessionID, Orca recovery handles, and LiveScreen when switching stations, changing internal sub-agent, or re-dispatching from failed/cancelled
+				// Clear stale SessionID, Orca recovery handles, ElapsedSec, and LiveScreen when starting a fresh session
+				// (no resumable handle, switching stations, changing internal sub-agent, or re-dispatching from failed/cancelled).
+				hadResumable := hasResumableHandle(cur, "")
 				subAgentChanged := (station.ID == domain.StationOrca || station.ID == domain.StationT3Code) &&
 					cur.StationID == station.ID &&
 					strings.TrimSpace(cur.SubAgent) != "" && subAgent != "" &&
 					!strings.EqualFold(strings.TrimSpace(cur.SubAgent), subAgent)
-				if cur.StationID != station.ID || subAgentChanged || cur.Status == domain.StatusFailed || cur.Status == domain.StatusCancelled {
+				if !hadResumable || cur.StationID != station.ID || subAgentChanged || cur.Status == domain.StatusFailed || cur.Status == domain.StatusCancelled {
 					cur.SessionID = ""
 					cur.OrcaPaneKey = ""
 					cur.OrcaSessionID = ""
@@ -5713,6 +5712,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 					cur.OrcaResumeCmd = ""
 					cur.Detachable = false
 					cur.LiveScreen = ""
+					cur.ElapsedSec = 0
 					clearedSess = true
 				}
 				cur.StationID = station.ID
@@ -5795,9 +5795,31 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				s.closeDesktopSessionForTask(ctx, preDispSnap)
 			}
 			s.mu.Lock()
-			if !clearedSess && preDispSnap.Status == domain.StatusPaused {
-				if extra := strings.TrimSpace(req.ExtraNotes); extra != "" {
-					s.pendingResumePrompt[t.ID] = mergeNotes(s.pendingResumePrompt[t.ID], extra)
+			if !clearedSess && hasResumableHandle(&preDispSnap, "") {
+				extra := strings.TrimSpace(req.ExtraNotes)
+				if preDispSnap.Status == domain.StatusPaused {
+					if extra != "" {
+						s.pendingResumePrompt[t.ID] = mergeNotes(s.pendingResumePrompt[t.ID], extra)
+					}
+				} else if preDispSnap.Status == domain.StatusInbox {
+					// Task returned to inbox (e.g. reassigned back or reopened) and user re-dispatched to the same station:
+					// pass a concise continuation prompt so the resumed session picks up new comments/status without re-reading everything from scratch.
+					var parts []string
+					if msg := strings.TrimSpace(preDispSnap.SourceUpdateMsg); msg != "" {
+						parts = append(parts, "【任务最新动态】"+msg)
+					}
+					if lp := strings.TrimSpace(preDispSnap.LatestProgress); lp != "" {
+						parts = append(parts, "【最新进展】"+lp)
+					}
+					if extra != "" {
+						parts = append(parts, extra)
+					}
+					if len(parts) == 0 {
+						parts = append(parts, "该任务已重新回到待办并续接当前会话，请结合原会话上下文与来源侧最新评论/状态继续处理。")
+					} else if extra == "" {
+						parts = append(parts, "请基于之前会话的上下文，结合上述最新动态及来源侧最新评论继续推进处理。")
+					}
+					s.pendingResumePrompt[t.ID] = mergeNotes(s.pendingResumePrompt[t.ID], strings.Join(parts, "\n\n"))
 				}
 			} else {
 				delete(s.pendingResumePrompt, t.ID)
@@ -6142,10 +6164,15 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 	} else {
 		t.Attachments = prevAtts
 	}
-	if freshScr, sErr := s.store.GetTaskScreen(ctx, t.ID); sErr == nil && freshScr != "" {
-		t.LiveScreen = freshScr
+	if hasResumableHandle(&t, "") {
+		if freshScr, sErr := s.store.GetTaskScreen(ctx, t.ID); sErr == nil && freshScr != "" {
+			t.LiveScreen = freshScr
+		} else {
+			t.LiveScreen = prevScr
+		}
 	} else {
-		t.LiveScreen = prevScr
+		// Fresh session with no resumable handle: never stitch a stale screen from a dead historical session!
+		t.LiveScreen = ""
 	}
 
 	// Register activeRunID BEFORE runner.Start so AbortTask/ResetTaskToInbox/CloseTask/PrepareQuit racing with startup
@@ -6163,6 +6190,8 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 	delete(s.lastStepTouch, t.ID)
 	if t.LiveScreen != "" && s.liveScreens[t.ID] == "" {
 		s.liveScreens[t.ID] = t.LiveScreen
+	} else if !hasResumableHandle(&t, "") {
+		delete(s.liveScreens, t.ID)
 	}
 	s.mu.Unlock()
 
@@ -7119,7 +7148,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			if sumForNote == "" {
 				sumForNote = ev.Summary
 			}
-			t.WritebackDraft = sources.FormatDidaCompletionNote(now, firstSentence(sumForNote))
+			t.WritebackDraft = buildAutoWritebackDraft(t.Source, len(t.Subtasks) > 0, now, sumForNote)
 			title = t.Title
 			stationName = t.StationName
 			transitioned = true
@@ -9960,6 +9989,7 @@ func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus stri
 			cur.LastError = ""
 			cur.Files = nil
 			cur.LiveScreen = ""
+			cur.ElapsedSec = 0
 			cur.WritebackStatus = domain.WritebackNone
 			cur.WritebackError = ""
 			cur.WritebackKey = ""
@@ -10535,6 +10565,16 @@ func inferPhase(kind, title string) string {
 	}
 }
 
+func buildAutoWritebackDraft(src domain.SourceKind, isBatch bool, now time.Time, summary string) string {
+	// Only Dida365 / DingTalk-Dida tasks use the structured 【完成】MM-DD HH:MM completion note convention.
+	// Yunxiao, local, and batch tasks keep the comment box clean by default (user types or clicks "AI 生成评论" on demand)
+	// so users never have to delete a robotic stub or accidentally post duplicate Yunxiao comments.
+	if isBatch || (src != domain.SourceDida && src != domain.SourceDingTalkDida) {
+		return ""
+	}
+	return sources.FormatDidaCompletionNote(now, firstSentence(summary))
+}
+
 func stripMarkdownForNote(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	var chosen string
@@ -10558,11 +10598,12 @@ func stripMarkdownForNote(s string) string {
 		if ln == "" {
 			continue
 		}
-		// Prefer the first substantive prose line over a tiny 2-4 char section label like "核心结论"
+		// Skip intro/lead-in lines ending with a colon (e.g. "已全部处理完毕并核验确认：") so we capture the real conclusion below.
+		isLeadIn := strings.HasSuffix(ln, "：") || strings.HasSuffix(ln, ":")
 		if chosen == "" {
 			chosen = ln
 		}
-		if len([]rune(ln)) >= 12 {
+		if !isLeadIn && len([]rune(ln)) >= 10 {
 			chosen = ln
 			break
 		}
