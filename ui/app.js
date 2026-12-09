@@ -4144,13 +4144,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return /^【完成】\d{2}-\d{2}\s+\d{2}:\d{2}\s+依据：/.test(String(raw || '').trim());
   }
 
-  function cleanLegacyWritebackText(raw, taskObj) {
+  function cleanLegacyWritebackText(raw) {
     const cleaned = String(raw || '').replace(/#{1,6}\s*/g, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/\s{2,}/g, ' ').trim();
-    if (taskObj) {
-      const isBatch = Array.isArray(taskObj.subtasks) && taskObj.subtasks.length > 0;
-      const isDidaStyle = !isBatch && (taskObj.source === 'dida365' || taskObj.source === 'dingtalk_dida');
-      if (!isDidaStyle && isLegacyAutoCompletionStub(cleaned)) return '';
-    }
+    if (isLegacyAutoCompletionStub(cleaned)) return '';
     return cleaned;
   }
 
@@ -6002,25 +5998,94 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return s;
   }
 
-  function calcTermListDepth(indentStr) {
+  function calcTermIndentCols(indentStr) {
     const raw = String(indentStr || '');
     if (!raw) return 0;
     let cols = 0;
     for (let i = 0; i < raw.length; i++) {
       cols += raw[i] === '\t' ? 2 : 1;
     }
-    return Math.min(4, Math.floor(cols / 2));
+    return cols;
   }
 
-  function renderTermListLineHTML(indentStr, kind, markerHtml, bodyHtml, lineCls) {
-    const depth = calcTermListDepth(indentStr);
+  function calcTermListDepth(indentStr, baseCols = 0) {
+    const rel = Math.max(0, calcTermIndentCols(indentStr) - (Number(baseCols) || 0));
+    return Math.min(4, Math.floor(rel / 2));
+  }
+
+  function renderTermListLineWithDepth(depth, kind, markerHtml, bodyHtml, lineCls) {
+    const d = Math.max(0, Math.min(4, Number(depth) || 0));
     let mark = markerHtml;
     if (kind === 'bullet') {
-      const sym = depth === 0 ? '•' : depth === 1 ? '–' : '·';
-      mark = `<span class="t-bullet is-d${depth}">${sym}</span>`;
+      const sym = d === 0 ? '•' : d === 1 ? '–' : '·';
+      mark = `<span class="t-bullet is-d${d}">${sym}</span>`;
     }
     const baseCls = lineCls || 'term-line';
-    return `<div class="${baseCls} t-li is-${kind} is-d${depth}" style="--li-depth:${depth}"><span class="t-li-mark is-${kind}">${mark}</span><span class="t-li-body">${bodyHtml}</span></div>`;
+    return `<div class="${baseCls} t-li is-${kind} is-d${d}" style="--li-depth:${d}"><span class="t-li-mark is-${kind}">${mark}</span><span class="t-li-body">${bodyHtml}</span></div>`;
+  }
+
+  function renderTermListLineHTML(indentStr, kind, markerHtml, bodyHtml, lineCls, baseCols = 0) {
+    return renderTermListLineWithDepth(calcTermListDepth(indentStr, baseCols), kind, markerHtml, bodyHtml, lineCls);
+  }
+
+  function stripTrivialResetAnsi(rawLine) {
+    let line = String(rawLine ?? '');
+    if (line.includes('\x1b') && !/\x1b(?:\[(?!(?:0|39|49)?m)|[^\[])/.test(line)) {
+      line = line.replace(/\x1b\[(?:0|39|49)?m/g, '');
+    }
+    return line;
+  }
+
+  function parseTermListLine(rawLine) {
+    const line = stripTrivialResetAnsi(rawLine);
+    if (line.includes('\x1b')) return null;
+    const mChk = line.match(/^(\s*)[-*]\s+\[([ xX])\]\s+(.*)$/);
+    if (mChk) {
+      return { kind: 'chk', indentCols: calcTermIndentCols(mChk[1]), done: mChk[2].toLowerCase() === 'x', body: mChk[3] };
+    }
+    const mNum = line.match(/^(\s*)(\d+\.)(\s+)(.*)$/);
+    if (mNum) {
+      return { kind: 'num', indentCols: calcTermIndentCols(mNum[1]), num: mNum[2], body: mNum[4] };
+    }
+    const mBul = line.match(/^(\s*)([•◦▪·])(\s+)(.*)$/);
+    if (mBul) {
+      return { kind: 'bullet', indentCols: calcTermIndentCols(mBul[1]), body: mBul[4] };
+    }
+    const mMdBul = line.match(/^(\s*)([-*])\s+(\S.*)$/);
+    if (mMdBul) {
+      return { kind: 'bullet', indentCols: calcTermIndentCols(mMdBul[1]), body: mMdBul[3] };
+    }
+    return null;
+  }
+
+  function isTermListContinuationLine(prevBody, rawNext, liIndentCols) {
+    const line = stripTrivialResetAnsi(rawNext);
+    if (line.includes('\x1b')) return false;
+    const tr = line.trim();
+    if (!tr) return false;
+    if (parseTermListLine(line)) return false;
+    if (isTermRuleLine(tr) || /^(?:[-*_]\s*){3,}$/.test(tr)) return false;
+    if (/^\s*(?:`{3,}|~{3,}|#{1,6}\s+|>\s+|[>❯]\s+|diff --git\s|@@\s+-\d+)/.test(line)) return false;
+    if (/^\s*\*\*[^*\n。！？!?]{2,40}\*\*\s*[：:]?\s*$/.test(line)) return false;
+    if (/^[●○◯◌◐◑◒◓✓✔✗✘✖×⚠▸▾▶▼└╰⎿├┌╭╔╚│║\u2800-\u28FF\uE0B0-\uE0B7]/.test(tr)) return false;
+    if (isTermAsciiTableLine(line, false)) return false;
+    const nextCols = calcTermIndentCols((line.match(/^(\s*)/) || ['', ''])[1]);
+    // 1. Explicitly indented continuation line under the list item
+    if (nextCols >= liIndentCols + 2) return true;
+    // 2. Hard-wrapped PTY line mid-sentence (previous line was long & did not terminate a sentence)
+    const prevTrim = String(prevBody || '').trim();
+    if (prevTrim.length >= 44 && !/(?:[。！？!?；;：:]|(?<![.\d])\.)\s*$/.test(prevTrim)) return true;
+    return false;
+  }
+
+  function joinWrappedPtyLine(prev, next) {
+    const a = String(prev || '').trimEnd();
+    const b = String(next || '').trimStart();
+    if (!a) return b;
+    if (!b) return a;
+    if (/[-/_(（【「]$/.test(a)) return a + b;
+    if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/.test(a) && /^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(b)) return a + b;
+    return `${a} ${b}`;
   }
 
   function formatTermLineHTML(rawLine) {
@@ -6187,8 +6252,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return renderTermListLineHTML(mNum[1], 'num', `<span class="t-num">${esc(mNum[2])}</span>`, highlightTermInline(esc(mNum[4])));
     }
 
-    // Bullet point inside terminal output ("• ...", "◦ ...", "▪ ...", "- ...", "* ...") — handled BEFORE diff lines so Markdown lists never turn red!
-    const mBul = line.match(/^(\s*)([•◦▪])(\s+)(.*)$/);
+    // Bullet point inside terminal output ("• ...", "◦ ...", "▪ ...", "· ...", "- ...", "* ...") — handled BEFORE diff lines so Markdown lists never turn red!
+    const mBul = line.match(/^(\s*)([•◦▪·])(\s+)(.*)$/);
     if (mBul) {
       return renderTermListLineHTML(mBul[1], 'bullet', '', highlightTermInline(esc(mBul[4])));
     }
@@ -7635,6 +7700,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const out = [];
       let i = 0;
       let blankRun = 0;
+      let listBaseCols = -1;
       while (i < seg.length) {
         const plainCur = stripAnsiPlain(seg[i] || '');
         const trCur = plainCur.trim();
@@ -7657,6 +7723,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         //    from a mid-stream frame or spliced transcript can NEVER swallow the rest of the conversation!
         const fenceOpen = plainCur.match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\s+[^\r\n`~]*)?\s*$/);
         if (fenceOpen) {
+          listBaseCols = -1;
           const fenceIndent = fenceOpen[1].length;
           const fenceChar = fenceOpen[2][0];
           const fenceLen = fenceOpen[2].length;
@@ -7831,15 +7898,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             }
           }
           if (acceptMulti) {
+            listBaseCols = -1;
             out.push(renderTermPromptHTML(cand, { multi: true }));
             i = j;
           } else {
+            listBaseCols = -1;
             out.push(formatTermLineCached(startLine));
             i++;
           }
           continue;
         }
 
+        // 5. Structured list items (normalize uniform CLI PTY 2-space base indent + stitch hard-wrapped PTY continuation lines
+        //    so live PTY streaming matches the final flushed Markdown transcript without false rails or column-0 wrap snaps!)
+        const li = parseTermListLine(seg[i]);
+        if (li) {
+          if (listBaseCols < 0 || li.indentCols < listBaseCols) {
+            listBaseCols = li.indentCols;
+          }
+          const relDepth = Math.min(4, Math.max(0, Math.floor((li.indentCols - listBaseCols) / 2)));
+          let mergedBody = li.body;
+          let j = i + 1;
+          while (j < seg.length && j - i < 8 && isTermListContinuationLine(mergedBody, seg[j], li.indentCols)) {
+            mergedBody = joinWrappedPtyLine(mergedBody, stripTrivialResetAnsi(seg[j]));
+            j++;
+          }
+          const markerHtml = li.kind === 'num'
+            ? `<span class="t-num">${esc(li.num)}</span>`
+            : li.kind === 'chk'
+              ? `<span class="md-chk${li.done ? ' is-done' : ''}">${li.done ? '☑' : '☐'}</span>`
+              : '';
+          out.push(renderTermListLineWithDepth(relDepth, li.kind, markerHtml, highlightTermInline(esc(mergedBody))));
+          i = j;
+          continue;
+        }
+
+        listBaseCols = -1;
         out.push(formatTermLineCached(seg[i]));
         i++;
       }
@@ -11542,7 +11636,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 </div>`;
               })() : ''}
               <div style="display:flex;flex-direction:column;gap:4px">
-                <label style="font-size:11px;color:var(--text-3)">回写内容预览（提交前可编辑，兼容滴答【完成】规范）</label>
+                <label style="font-size:11px;color:var(--text-3)">回写备注 / 评论（提交前可自由编辑）</label>
                 <textarea id="wbEditInput" class="native-ta" style="min-height:48px">${esc(wbDraft)}</textarea>
               </div>` : ''}
             <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -25614,10 +25708,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.closeTaskId = t.id;
     ui.closeTaskMode = opts.mode === 'accept' ? 'accept' : 'close';
     const splitProg = getTaskSplitProgress(t);
-    const isBatchTask = Array.isArray(t.subtasks) && t.subtasks.length > 0;
-    const isDidaStyleTask = !isBatchTask && (t.source === 'dida365' || t.source === 'dingtalk_dida');
     const rawInitNote0 = typeof opts.note === 'string' ? opts.note : '';
-    const rawInitNote = (!isDidaStyleTask && isLegacyAutoCompletionStub(rawInitNote0)) ? '' : rawInitNote0;
+    const rawInitNote = isLegacyAutoCompletionStub(rawInitNote0) ? '' : rawInitNote0;
     const initNote = rawInitNote || (splitProg.allDone ? buildSplitCompletionSummary(t, splitProg) : '');
     $('#ctNote').value = initNote;
     const splitNoticeEl = $('#ctSplitNotice');

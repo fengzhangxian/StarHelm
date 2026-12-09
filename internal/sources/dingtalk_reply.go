@@ -1188,13 +1188,15 @@ func CloseCommentStyleLabelFor(style string) (string, string) {
 
 func stripLegacyAutoCompletionPrefix(raw string) string {
 	s := strings.TrimSpace(raw)
+	wasLegacyStub := false
 	if strings.HasPrefix(s, "【完成】") {
 		if idx := strings.Index(s, "依据："); idx > 0 && idx < 40 {
 			s = strings.TrimSpace(s[idx+len("依据："):])
+			wasLegacyStub = true
 		}
 	}
-	// Discard truncated colon-only stubs like "已全部处理完毕并核验确认："
-	if strings.HasSuffix(s, "：") || strings.HasSuffix(s, ":") {
+	// Discard truncated stubs like "已全部处理完毕并核验确认：" or broken list index "1"
+	if strings.HasSuffix(s, "：") || strings.HasSuffix(s, ":") || (wasLegacyStub && len([]rune(s)) <= 2) {
 		return ""
 	}
 	return s

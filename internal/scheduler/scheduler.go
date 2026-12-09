@@ -10565,14 +10565,32 @@ func inferPhase(kind, title string) string {
 	}
 }
 
-func buildAutoWritebackDraft(src domain.SourceKind, isBatch bool, now time.Time, summary string) string {
-	// Only Dida365 / DingTalk-Dida tasks use the structured 【完成】MM-DD HH:MM completion note convention.
-	// Yunxiao, local, and batch tasks keep the comment box clean by default (user types or clicks "AI 生成评论" on demand)
-	// so users never have to delete a robotic stub or accidentally post duplicate Yunxiao comments.
-	if isBatch || (src != domain.SourceDida && src != domain.SourceDingTalkDida) {
-		return ""
+func buildAutoWritebackDraft(_ domain.SourceKind, _ bool, _ time.Time, _ string) string {
+	// Keep the comment/note box clean by default across all task sources (Yunxiao, Dida365, DingTalk-Dida,
+	// local, and batch). Users can type freely or click "AI 生成评论" on demand without deleting robotic
+	// "【完成】MM-DD HH:MM 依据：..." stubs; DidaAdapter.Writeback still formats compliant Dida comments on submit.
+	return ""
+}
+
+func stripLeadingListMarker(ln string) string {
+	ln = strings.TrimLeft(ln, "#> ")
+	for _, pfx := range []string{"- ", "* ", "• ", "· "} {
+		ln = strings.TrimPrefix(ln, pfx)
 	}
-	return sources.FormatDidaCompletionNote(now, firstSentence(summary))
+	// Strip numbered list prefix like "1. ", "12. ", "1、" so firstSentence never truncates to "1".
+	i := 0
+	for i < len(ln) && ln[i] >= '0' && ln[i] <= '9' && i < 3 {
+		i++
+	}
+	if i > 0 && i < len(ln) {
+		rest := ln[i:]
+		if strings.HasPrefix(rest, ". ") || strings.HasPrefix(rest, ") ") {
+			ln = strings.TrimSpace(rest[2:])
+		} else if strings.HasPrefix(rest, "、") {
+			ln = strings.TrimSpace(strings.TrimPrefix(rest, "、"))
+		}
+	}
+	return ln
 }
 
 func stripMarkdownForNote(s string) string {
@@ -10586,11 +10604,7 @@ func stripMarkdownForNote(s string) string {
 		if strings.Trim(ln, "-*_ ") == "" {
 			continue
 		}
-		// Strip heading / quote / bullet prefixes
-		ln = strings.TrimLeft(ln, "#> ")
-		ln = strings.TrimPrefix(ln, "- ")
-		ln = strings.TrimPrefix(ln, "* ")
-		ln = strings.TrimPrefix(ln, "• ")
+		ln = stripLeadingListMarker(ln)
 		ln = strings.ReplaceAll(ln, "**", "")
 		ln = strings.ReplaceAll(ln, "__", "")
 		ln = strings.ReplaceAll(ln, "`", "")
@@ -10616,10 +10630,32 @@ func firstSentence(s string) string {
 	if s == "" {
 		return ""
 	}
-	for _, sep := range []string{"。", ". "} {
-		if idx := strings.Index(s, sep); idx > 0 && idx < 180 {
+	if idx := strings.Index(s, "。"); idx > 0 && idx < 180 {
+		return s[:idx]
+	}
+	// Only split on ASCII ". " when not immediately after a short list index (e.g. "1. ")
+	searchFrom := 0
+	for searchFrom < len(s) {
+		rel := strings.Index(s[searchFrom:], ". ")
+		if rel < 0 {
+			break
+		}
+		idx := searchFrom + rel
+		if idx >= 180 {
+			break
+		}
+		prefix := strings.TrimSpace(s[:idx])
+		isPureDigits := len(prefix) > 0 && len(prefix) <= 3
+		for _, ch := range prefix {
+			if ch < '0' || ch > '9' {
+				isPureDigits = false
+				break
+			}
+		}
+		if idx > 0 && !isPureDigits {
 			return s[:idx]
 		}
+		searchFrom = idx + 2
 	}
 	r := []rune(s)
 	if len(r) > 96 {
