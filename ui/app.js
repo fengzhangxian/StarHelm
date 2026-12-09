@@ -7507,8 +7507,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const tr = plain.trim();
     if (!tr) return true;
     if (isTermRuleLine(tr) || /^[>❯](?:\s|$)/.test(tr)) return true;
-    if (/^[●✓✔✗✘✖×⚠○◯◌◐◑◒◓\u2800-\u28FF▸▾▶▼└╰⎿├]/.test(tr)) return true;
+    if (/^[●•▪◦✓✔✗✘✖×⚠○◯◌◐◑◒◓\u2800-\u28FF▸▾▶▼└╰⎿├]/.test(tr)) return true;
+    if (/^#{1,6}\s+\S/.test(tr) || /^(?:`{3,}|~{3,})/.test(tr)) return true;
     if (/^[\uE0B0-\uE0B7]/.test(tr)) return true;
+    // Prompt continuations are indented (2-4 spaces), so a column-0 non-empty line marks the start of the assistant reply
+    if (!/^\s/.test(plain)) return true;
     return false;
   }
 
@@ -8008,16 +8011,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (isTermPromptContinuationLine(seg[j])) {
               cand.push(String(seg[j] || ''));
               j++;
-            } else if (
-              !stripAnsiPlain(seg[j] || '').trim() &&
-              j + 1 < seg.length &&
-              isTermPromptContinuationLine(seg[j + 1])
-            ) {
-              // Bridge single blank line between paragraphs of a multi-paragraph user prompt
+            } else if (!stripAnsiPlain(seg[j] || '').trim()) {
+              // Bridge one or more blank lines between paragraphs of a multi-paragraph user prompt
               // (transcript SSOT indents continuation paragraphs with 2 spaces, whereas assistant replies start at column 0).
-              cand.push('');
-              cand.push(String(seg[j + 1] || ''));
-              j += 2;
+              let kNext = j;
+              while (kNext < seg.length && !stripAnsiPlain(seg[kNext] || '').trim()) kNext++;
+              if (kNext < seg.length && isTermPromptContinuationLine(seg[kNext])) {
+                cand.push('');
+                cand.push(String(seg[kNext] || ''));
+                j = kNext + 1;
+              } else {
+                break;
+              }
             } else {
               break;
             }
@@ -8027,15 +8032,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (j < seg.length) {
               acceptMulti = isTermPromptBoundaryLine(seg[j]) || cand.length >= 60;
             } else {
-              const l1 = startLine.trim();
-              const l2 = cand[1].trim();
+              const l1 = stripAnsiPlain(startLine).trim();
+              const nonEmptyCont = cand.slice(1).map(x => stripAnsiPlain(x).trim()).filter(Boolean);
+              const l2 = nonEmptyCont[0] || '';
               const openBr = (l1.match(/[（(【「『]/g) || []).length > (l1.match(/[）)】」』]/g) || []).length;
               const numCont = /^(?:[>❯]\s+)?1[.、)]\s*/.test(l1) && /^2[.、)]\s*/.test(l2);
               const startsList = /^(?:1[.、)]|[-*])\s*/.test(l2);
               const colonCont = /[：:]\s*$/.test(l1);
+              const slashCmd = /^[>❯]\s+\/[A-Za-z0-9._:-]+/.test(l1);
+              const hasStructuredCont = nonEmptyCont.some(x => /^(?:\d+[.、)]|[-*]\s)/.test(x) || /[：:]\s*$/.test(x));
+              const allCleanIndented = nonEmptyCont.length > 0 && cand.slice(1).every(x => !stripAnsiPlain(x).trim() || /^ {2,4}\S/.test(String(x)));
               const attCont = tokenizeLeadingOrStandalonePromptPaths(l1.replace(/^[>❯]\s+/, '')).isStandalone;
               const looksLikeAiReply = /^(?:已确认|收到|可以验收|已完成|没有绝对|好的|明白|下面|以下是|核心结论|总结|结论)/.test(l2);
-              acceptMulti = (openBr || numCont || startsList || colonCont || attCont) && !looksLikeAiReply;
+              acceptMulti = (openBr || numCont || startsList || colonCont || slashCmd || hasStructuredCont || allCleanIndented || attCont) && !looksLikeAiReply;
             }
           }
           if (acceptMulti) {
@@ -9081,19 +9090,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function getSlashCatalogForInput(inp) {
-    const isTaskComposer = inp && (inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote');
+    const isTaskComposer = inp && (inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput');
     const seen = new Set();
     const out = [];
     const pushItem = (it, kind) => {
       const k = String(it.cmd || '').toLowerCase();
       if (!k || seen.has(k)) return;
       seen.add(k);
-      out.push({ cmd: it.cmd, desc: it.desc || '', kind: it.kind || kind, source: it.source || '' });
+      out.push({
+        cmd: it.cmd,
+        desc: it.desc || '',
+        kind: it.kind || kind,
+        source: it.source || '',
+        insertText: it.insertText !== undefined ? it.insertText : '',
+      });
+    };
+    const pushTemplates = () => {
+      const tpls = typeof getPromptTemplates === 'function' ? getPromptTemplates() : [];
+      for (const tpl of tpls) {
+        const lbl = String(tpl?.label || '').trim();
+        const body = String(tpl?.text || '').trim();
+        if (!lbl || !body) continue;
+        const preview = body.replace(/\s*\n+\s*/g, ' · ');
+        pushItem({
+          cmd: '/' + lbl,
+          desc: preview,
+          kind: 'template',
+          insertText: body,
+        }, 'template');
+      }
     };
     if (isTaskComposer) {
+      pushTemplates();
       ui.localSkills.forEach(s => pushItem(s, 'skill'));
       TERM_SLASH_COMMANDS.forEach(c => pushItem(c, 'cmd'));
     } else {
+      pushTemplates();
       TERM_SLASH_COMMANDS.forEach(c => pushItem(c, 'cmd'));
       ui.localSkills.forEach(s => pushItem(s, 'skill'));
     }
@@ -9112,20 +9144,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return { query: token.slice(1).toLowerCase(), start, end: caret };
   }
 
-  function applySlashPickToInput(inp, cmd) {
-    if (!inp || !cmd) return;
+  function applySlashPickToInput(inp, itemOrCmd) {
+    if (!inp || !itemOrCmd) return;
+    const isObj = typeof itemOrCmd === 'object';
+    const isTpl = isObj && itemOrCmd.kind === 'template' && Boolean(itemOrCmd.insertText);
+    const textToInsert = isTpl ? String(itemOrCmd.insertText) : String(isObj ? itemOrCmd.cmd : itemOrCmd);
+    if (!textToInsert) return;
     const tok = extractSlashTokenAtCursor(inp);
     const val = String(inp.value || '');
     if (tok) {
       const before = val.slice(0, tok.start);
       const after = val.slice(tok.end);
-      const hasSpaceAfter = after.startsWith(' ');
-      const insert = cmd + (hasSpaceAfter ? '' : ' ');
+      const needTrailingSpace = !isTpl && !after.startsWith(' ');
+      const insert = textToInsert + (needTrailingSpace ? ' ' : '');
       inp.value = before + insert + after;
-      const newPos = before.length + cmd.length + 1;
+      const newPos = before.length + insert.length;
       try { inp.setSelectionRange(newPos, newPos); } catch {}
     } else {
-      inp.value = cmd + ' ';
+      inp.value = textToInsert + (isTpl ? '' : ' ');
+      const newPos = inp.value.length;
+      try { inp.setSelectionRange(newPos, newPos); } catch {}
     }
     autoGrowTextarea(inp);
     inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -9660,12 +9698,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const q = tok.query;
     const catalog = getSlashCatalogForInput(inp);
+    const isTplKeyword = q === '模板' || q === 'tpl' || q === 'template' || q === 'mb';
     const scored = [];
     for (const it of catalog) {
       const cmdLow = it.cmd.slice(1).toLowerCase();
       const descLow = it.desc.toLowerCase();
       if (!q) {
-        scored.push({ it, score: 0 });
+        scored.push({ it, score: it.kind === 'template' ? 1 : 0 });
+      } else if (isTplKeyword && it.kind === 'template') {
+        scored.push({ it, score: 4 });
       } else if (cmdLow.startsWith(q)) {
         scored.push({ it, score: 3 });
       } else if (cmdLow.includes(q)) {
@@ -9675,7 +9716,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     if (q) scored.sort((a, b) => b.score - a.score);
-    const matches = scored.slice(0, 12).map(x => x.it);
+    const matches = scored.slice(0, 16).map(x => x.it);
     if (!matches.length) {
       menu.classList.remove('open');
       ui.slashMenuItems = [];
@@ -9686,15 +9727,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.slashActiveInput = inp;
     ui.slashMenuItems = matches;
     if (ui.slashMenuIdx >= matches.length) ui.slashMenuIdx = 0;
-    const isTaskComposer = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote';
-    const hdTitle = isTaskComposer ? `本地技能与命令（${ui.localSkills.length} 个技能）` : '技能与命令提示';
-    const hdKeys = isTaskComposer ? '↑↓ 选择 · Tab/Enter 插入 · Esc 关闭' : '↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭';
+    const isTaskComposer = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput';
+    const tplCnt = typeof getPromptTemplates === 'function' ? getPromptTemplates().length : 0;
+    const hdTitle = isTaskComposer ? `指令模板 / 技能 / 命令（${tplCnt} 模板 · ${ui.localSkills.length} 技能）` : `指令模板、技能与命令（${tplCnt} 模板）`;
+    const hdKeys = isTaskComposer ? '↑↓ 选择 · Tab/Enter 插入 · Esc 关闭' : '↑↓ 选择 · Tab/Enter 插入 · Esc 关闭';
     menu.innerHTML = `<div class="term-slash-hd"><span>${esc(hdTitle)}</span><span>${esc(hdKeys)}</span></div>` +
-      matches.map((it, idx) => `<button type="button" class="term-slash-item${idx === ui.slashMenuIdx ? ' active' : ''}" data-pick-slash="${esc(it.cmd)}" data-slash-idx="${idx}">
+      matches.map((it, idx) => {
+        const tagCls = it.kind === 'template' ? ' is-tpl' : (it.kind === 'skill' ? ' is-skill' : '');
+        const tagLbl = it.kind === 'template' ? '模板' : (it.kind === 'skill' ? '技能' : '命令');
+        return `<button type="button" class="term-slash-item${idx === ui.slashMenuIdx ? ' active' : ''}" data-pick-slash="${esc(it.cmd)}" data-slash-idx="${idx}" title="${esc(it.insertText || it.desc || it.cmd)}">
         <span class="term-slash-cmd">${esc(it.cmd)}</span>
-        <span class="term-slash-tag${it.kind === 'skill' ? ' is-skill' : ''}">${it.kind === 'skill' ? '技能' : '命令'}</span>
+        <span class="term-slash-tag${tagCls}">${tagLbl}</span>
         <span class="term-slash-desc">${esc(it.desc)}</span>
-      </button>`).join('');
+      </button>`;
+      }).join('');
     menu.classList.add('open');
     positionTermSlashMenu(menu, inp);
   }
@@ -19226,12 +19272,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const pickSlash = e.target.closest('[data-pick-slash]');
     if (pickSlash) {
       e.stopPropagation();
-      const cmd = pickSlash.dataset.pickSlash || '';
-      const dock = pickSlash.closest('.term-dock, .m-chat-dock, .composer-bar, .slash-field-wrap');
+      const idx = Number(pickSlash.dataset.slashIdx);
+      const pickedItem = (Number.isInteger(idx) && ui.slashMenuItems[idx]) ? ui.slashMenuItems[idx] : (pickSlash.dataset.pickSlash || '');
+      const dock = pickSlash.closest('.term-dock, .m-chat-dock, .composer-bar, .slash-field-wrap, .inbox-quick-composer');
       const activeInp = ui.slashActiveInput?.isConnected ? ui.slashActiveInput : null;
-      const inp = dock?.querySelector('.term-cmd-input, .m-chat-input, #steerInput, #nlDesc, #nlTitle, #pfNote') || activeInp || $('#termCmdInput');
-      if (inp && inp.isConnected && cmd) {
-        applySlashPickToInput(inp, cmd);
+      const inp = activeInp || dock?.querySelector('.term-cmd-input, .m-chat-input, #steerInput, #inboxQuickInput, #rwFeedbackInput, #nlDesc, #nlTitle, #pfNote') || $('#termCmdInput');
+      if (inp && inp.isConnected && pickedItem) {
+        applySlashPickToInput(inp, pickedItem);
       } else {
         closeTermSlashMenu();
       }
@@ -24127,8 +24174,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       refreshTaskReqModal(true);
       return;
     }
-    // Zero-Lag Native Terminal, Chat, New Task & Dispatch Prompts: `/` skill & command autocomplete + direct TUI shortcuts
-    const isTaskSlashInp = (!topModal || topModal.contains(e.target)) && (e.target.id === 'nlDesc' || e.target.id === 'nlTitle' || e.target.id === 'pfNote');
+    // Zero-Lag Native Terminal, Chat, Quick Dispatch, New Task & Dispatch Prompts: `/` template, skill & command autocomplete
+    const isTaskSlashInp = (!topModal || topModal.contains(e.target)) && (e.target.id === 'nlDesc' || e.target.id === 'nlTitle' || e.target.id === 'pfNote' || e.target.id === 'inboxQuickInput' || e.target.id === 'rwFeedbackInput');
     const isTermPromptInp = !topModal && (e.target.id === 'termCmdInput' || Boolean(e.target.dataset?.mTermInput));
     const isChatSlashInp = !topModal && (e.target.id === 'steerInput' || Boolean(e.target.dataset?.mChatInput));
     const imeJustEnded = (performance.now() - (ui.lastCompositionEndAt || 0)) < 60;
@@ -24157,20 +24204,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (e.key === 'Tab') {
           e.preventDefault();
           const chosen = ui.slashMenuItems[ui.slashMenuIdx];
-          if (chosen) applySlashPickToInput(e.target, chosen.cmd);
+          if (chosen) applySlashPickToInput(e.target, chosen);
           return;
         }
         if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
           e.preventDefault();
+          e.stopImmediatePropagation();
           const chosen = ui.slashMenuItems[ui.slashMenuIdx];
-          if (isTaskSlashInp) {
-            if (chosen) applySlashPickToInput(e.target, chosen.cmd);
+          if (isTaskSlashInp || chosen?.kind === 'template') {
+            if (chosen) applySlashPickToInput(e.target, chosen);
             return;
           }
           const curTrim = e.target.value.trim();
           const wasExact = Boolean(chosen && curTrim === chosen.cmd);
           if (chosen && !wasExact) {
-            applySlashPickToInput(e.target, chosen.cmd);
+            applySlashPickToInput(e.target, chosen);
           } else {
             closeTermSlashMenu(e.target);
           }
@@ -27693,7 +27741,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.drafts['mchat:' + tgt.dataset.mChatInput] = tgt.value;
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
-    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote') {
+    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput') {
+      if (tgt.id === 'inboxQuickInput') autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
     }
   }
@@ -27786,19 +27835,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (tgt.id === 'steerInput' || tgt.dataset?.mTermInput || tgt.dataset?.mChatInput) {
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
-    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote') {
+    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput') {
       updateTermSlashMenu(tgt);
     }
   });
   document.addEventListener('focusout', e => {
     const tgt = e.target;
-    if (tgt?.id === 'termScreenBody' || tgt?.id === 'termCmdInput' || tgt?.closest?.('#xtermMount') || tgt?.id === 'steerInput' || tgt?.dataset?.mTermInput || tgt?.dataset?.mChatInput || tgt?.id === 'nlDesc' || tgt?.id === 'nlTitle' || tgt?.id === 'pfNote') {
+    if (tgt?.id === 'termScreenBody' || tgt?.id === 'termCmdInput' || tgt?.closest?.('#xtermMount') || tgt?.id === 'steerInput' || tgt?.dataset?.mTermInput || tgt?.dataset?.mChatInput || tgt?.id === 'nlDesc' || tgt?.id === 'nlTitle' || tgt?.id === 'pfNote' || tgt?.id === 'inboxQuickInput' || tgt?.id === 'rwFeedbackInput') {
       setTimeout(() => {
         const ae = document.activeElement;
         if (!ae || !ae.closest?.('#termShell')) {
           $('#termShell')?.classList.remove('is-focused');
         }
-        if (!ae || !ae.closest?.('.term-dock, .m-chat-dock, .composer-bar, .slash-field-wrap, .term-slash-menu')) {
+        if (!ae || !ae.closest?.('.term-dock, .m-chat-dock, .composer-bar, .slash-field-wrap, .inbox-quick-composer, .term-slash-menu')) {
           closeTermSlashMenu();
         }
       }, 120);
@@ -30779,7 +30828,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
     }
-    if (e.target?.id === 'inboxQuickInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    if (e.target?.id === 'inboxQuickInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !e.defaultPrevented) {
       e.preventDefault();
       $('#btnInboxQuickRun')?.click();
     }

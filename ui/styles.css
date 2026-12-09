@@ -2360,6 +2360,9 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .term-slash-tag.is-skill {
   background: rgba(var(--ok-rgb), 0.14); color: var(--ok); border-color: rgba(var(--ok-rgb), 0.34);
 }
+.term-slash-tag.is-tpl {
+  background: rgba(var(--warn-rgb), 0.14); color: var(--warn); border-color: rgba(var(--warn-rgb), 0.36);
+}
 .term-slash-desc {
   font-family: var(--font-sans); font-size: 11.5px; color: var(--text-2);
   flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
