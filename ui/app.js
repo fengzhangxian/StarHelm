@@ -5890,12 +5890,31 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       return l.replace(/\*\*((?:(?!\*\*)[^\n])+?)\*\*/g, '<strong class="t-strong">$1</strong>');
     };
+    const formatCompactTermUrlLabel = rawUrl => {
+      const uStr = String(rawUrl || '').trim();
+      if (uStr.length <= 54) return uStr;
+      try {
+        const u = new URL(uStr);
+        const parts = u.pathname.split('/').filter(Boolean);
+        let tail = '';
+        if (parts.length >= 2) {
+          tail = `/…/${parts.slice(-2).join('/')}`;
+        } else if (parts.length === 1) {
+          const p0 = parts[0];
+          tail = `/${p0.length > 24 ? `${p0.slice(0, 12)}…${p0.slice(-8)}` : p0}`;
+        }
+        const compact = `${u.host}${tail}`;
+        if (compact.length < uStr.length - 8) return compact;
+      } catch (_) {}
+      return `${uStr.slice(0, 32)}…${uStr.slice(-16)}`;
+    };
     // 1. Stash inline backtick code spans that are NOT part of a Markdown link label (`[`foo`](url)`),
     //    so `` `[foo](https://a.com)` `` stays literal code instead of getting linkified inside backticks!
     let s = String(escapedStr || '').replace(/`([^`\n]{1,320})`(?!\]\()/g, (_, code) => {
       const unescCode = unescHtml(code);
       if (/^https?:\/\/\S+$/i.test(unescCode)) {
-        return stash(`<span class="t-link is-code-url" data-open-url="${code}">${code}</span>`);
+        const lbl = esc(formatCompactTermUrlLabel(unescCode));
+        return stash(`<span class="t-link is-code-url" data-open-url="${code}" title="${code}">${lbl}</span>`);
       }
       if (isLikelyLocalFilePath(unescCode)) {
         const { filePart, isImg } = parseLocalFileRef(unescCode);
@@ -5940,7 +5959,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     s = s.replace(TERM_ESCAPED_URL_RE, url => {
       const cleanUrl = stripUrlTrail(url);
       const trail = url.slice(cleanUrl.length);
-      return stash(`<span class="t-link" data-open-url="${cleanUrl}">${cleanUrl}</span>`) + trail;
+      const lbl = esc(formatCompactTermUrlLabel(unescHtml(cleanUrl)));
+      return stash(`<span class="t-link" data-open-url="${cleanUrl}" title="${cleanUrl}">${lbl}</span>`) + trail;
     });
     // 3.5. Safe HTML line break tags (<br> / <br/>) inside terminal tables & markdown prose (outside backtick code!)
     s = s.replace(/&lt;br\s*\/?&gt;/gi, () => stash('<br>'));
@@ -5992,7 +6012,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const depth = calcTermListDepth(indentStr);
     let mark = markerHtml;
     if (kind === 'bullet') {
-      const sym = depth === 0 ? '•' : depth === 1 ? '◦' : '▪';
+      const sym = depth === 0 ? '•' : depth === 1 ? '–' : '·';
       mark = `<span class="t-bullet is-d${depth}">${sym}</span>`;
     }
     const baseCls = lineCls || 'term-line';
