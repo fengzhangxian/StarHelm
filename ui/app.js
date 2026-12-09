@@ -9755,18 +9755,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     const modalBox = inp.closest('.modal-box');
+    const autoFoot = inp.closest('.auto-detail-col')?.querySelector('.auto-detail-foot');
+    const footTop = autoFoot ? autoFoot.getBoundingClientRect().top : (window.innerHeight - 36);
     const bounds = modalBox
       ? modalBox.getBoundingClientRect()
-      : { top: 8, bottom: window.innerHeight - 8, left: 12, right: window.innerWidth - 12 };
+      : { top: 44, bottom: Math.min(window.innerHeight - 36, footTop), left: 12, right: window.innerWidth - 12 };
     const maxCap = modalBox ? 196 : 248;
     const menuH = Math.min(maxCap, menu.scrollHeight || 200);
-    const preferBelow = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'autoPrompt';
+    const preferBelow = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote';
     const padB = modalBox ? 10 : 12;
-    const spaceBelow = bounds.bottom - r.bottom - padB;
-    const spaceAbove = r.top - bounds.top - padB;
+    const spaceBelow = Math.max(0, bounds.bottom - r.bottom - padB);
+    const spaceAbove = Math.max(0, r.top - bounds.top - padB);
     const placeBelow = preferBelow
-      ? (spaceBelow >= Math.min(menuH, 136) || spaceBelow >= spaceAbove)
-      : (spaceAbove < Math.min(menuH, 136) && spaceBelow > spaceAbove);
+      ? (spaceBelow >= Math.min(menuH, 160) || spaceBelow >= spaceAbove)
+      : (spaceAbove < Math.min(menuH, 160) && spaceBelow > spaceAbove);
     const maxW = Math.max(220, bounds.right - bounds.left - 16);
     const width = Math.max(220, Math.min(r.width, maxW));
     const left = Math.max(bounds.left + 8, Math.min(r.left, bounds.right - width - 8));
@@ -9774,6 +9776,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     menu.style.left = `${Math.round(left)}px`;
     menu.style.right = 'auto';
     menu.style.width = `${Math.round(width)}px`;
+    menu.classList.toggle('is-below', placeBelow);
     if (placeBelow) {
       menu.style.top = `${Math.round(r.bottom + 4)}px`;
       menu.style.bottom = 'auto';
@@ -11664,17 +11667,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>` : '';
       const hasSavedSession = Boolean(t.sessionId || t.orcaResumeCmd || t.orcaSessionId || t.orcaPaneKey);
       const quickBaysHtml = readyStations.length
-        ? `<div class="quick-bays cols-${Math.min(4, readyStations.length)}">${readyStations.map((s, idx) => {
-          const canResumeBay = hasSavedSession && t.bay === s.id;
-          return `
-        <button class="qbay-card" data-quick-bay="${esc(s.id)}" title="${esc(canResumeBay ? `续接上次 ${s.name} 会话并保留历史上下文` : `选择 ${s.name} 进入补充信息并派发`)}">
-          <div class="qbay-top"><span>${idx + 1 < 10 ? '0' + (idx + 1) : (idx + 1)} · ${esc(canResumeBay ? '可续接原会话' : (s.ver || '就绪'))}</span><i class="s-dot ok"></i></div>
-          <div class="qbay-name">${esc(s.name)}</div>
-          <div class="qbay-desc">${esc(canResumeBay ? '保留上次调查上下文，直接续接推进' : (s.capabilityNote || s.role || '引擎就绪'))}</div>
-          <div class="qbay-cta">${canResumeBay ? '续接上次会话 →' : (isDevProfile() ? '补充信息并派发 →' : '交给它处理 →')}</div>
-        </button>`;
-        }).join('')}</div>`
-        : `<div class="quick-bays-empty"><span>${isDevProfile() ? '当前未检测到已安装的智能体工位' : '还没有配置云端 AI 助手接口（配好即可免环境直接干活）'}</span><button class="btn primary" type="button" data-open-stab="${isDevProfile() ? 'stations' : 'profile'}">${isDevProfile() ? '前往设置安装' : '前往配置云端 AI →'}</button></div>`;
+        ? `<div class="quick-bays-row">
+            <span class="qb-row-lbl">${isDevProfile() ? '派发工位' : 'AI 助手'}</span>
+            <div class="quick-bays">${readyStations.map(s => {
+              const canResumeBay = hasSavedSession && t.bay === s.id;
+              const isDefBay = Boolean(defBay && defBay.id === s.id);
+              const tipParts = [s.name, s.ver || '', canResumeBay ? '可续接上次会话并保留历史上下文' : (s.capabilityNote || s.role || '')].filter(Boolean);
+              return `<button type="button" class="qbay-card${isDefBay ? ' is-default' : ''}${canResumeBay ? ' is-resume' : ''}" data-quick-bay="${esc(s.id)}" title="${esc(tipParts.join(' · ') + '（点击自定义参数并派发）')}"><i class="s-dot ok"></i><span class="qbay-name">${esc(s.name)}</span>${canResumeBay ? '<span class="qbay-tag is-resume">可续接</span>' : (isDefBay ? '<span class="qbay-tag">默认</span>' : '')}</button>`;
+            }).join('')}</div>
+          </div>`
+        : `<div class="quick-bays-empty"><span>${isDevProfile() ? '当前未检测到已安装的智能体工位' : '还没有配置云端 AI 助手接口'}</span><button class="btn primary" type="button" data-open-stab="${isDevProfile() ? 'stations' : 'profile'}">${isDevProfile() ? '前往设置安装' : '前往配置云端 AI →'}</button></div>`;
       const provSkip = new Set(['来源群聊', '提出人', '提出时间', '来源项目', '来源清单', '处理人', '创建人', '创建时间', '会话锚点', '锚点']);
       const bodyFields = (t.fields || []).filter(f => !provSkip.has(f.k));
       const displayFields = bodyFields.length ? bodyFields : [{ k: '描述', v: t.description || '无额外描述' }];
@@ -11757,10 +11759,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
             <div class="inbox-dispatch-dock">
               ${quickComposerHtml}
-              <div class="sheet-sec-hd">
-                <h4>${isDevProfile() ? '快速派发至智能体工位' : '快速交给 AI 助手'}</h4>
-                <span class="sheet-sec-sub">${isDevProfile() ? '在上方直接敲字回车直跑，或点击下方工位自定义参数' : '在上方点快捷模板或敲字回车直接开始'}</span>
-              </div>
               ${quickBaysHtml}
             </div>
           </div>
@@ -29415,6 +29413,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (mentionPortal?.classList.contains('open')) positionMentionMenu(mentionPortal);
     if (mdTipState.el?.classList.contains('open') || mdTipState.showTimer) hideMdHoverTip();
   });
+  document.addEventListener('scroll', e => {
+    const slashPortal = document.getElementById('termSlashPortal');
+    if (!slashPortal?.classList.contains('open')) return;
+    if (e.target === slashPortal || slashPortal.contains(e.target)) return;
+    if (ui.slashActiveInput?.isConnected) positionTermSlashMenu(slashPortal, ui.slashActiveInput);
+    else closeTermSlashMenu();
+  }, true);
   document.addEventListener('paste', e => {
     if (e.defaultPrevented || getTopOpenModal()) return;
     const tgt = e.target;
