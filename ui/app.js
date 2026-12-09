@@ -140,6 +140,7 @@
     editTaskId: '',
     editTaskMeta: null,
     closeTaskId: '',
+    showHomeSanctuary: false,
     lastDarkTheme: 'carbon-slate',
     lastLightTheme: 'porcelain',
     freshIds: new Set(),
@@ -2512,7 +2513,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui._lastLiveEventAt = Date.now();
     ui.snap = snap;
     applyAppearance(snap.settings);
-    if (!ui.selectedId || !snap.tasks.some(t => t.id === ui.selectedId)) {
+    if (ui.selectedId) {
+      ui.showHomeSanctuary = false;
+    }
+    if (!ui.showHomeSanctuary && (!ui.selectedId || !snap.tasks.some(t => t.id === ui.selectedId))) {
       const pref = snap.tasks.find(t => t.st === 'needs_me' || t.st === 'review' || t.st === 'running') || snap.tasks.find(t => t.st !== 'archived');
       ui.selectedId = pref ? pref.id : '';
     }
@@ -11012,16 +11016,151 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </div>`;
   }
 
+  function renderStarHelmSanctuaryHTML() {
+    const tasks = ui.snap?.tasks || [];
+    const stations = ui.snap?.stations || [];
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const hour = now.getHours();
+    const greet = hour < 6 ? '夜深了' : hour < 12 ? '早安' : hour < 14 ? '午安' : hour < 19 ? '下午好' : '晚上好';
+
+    const doneTasks = tasks.filter(x => x.st === 'done');
+    const todayDoneTasks = doneTasks.filter(x => {
+      const ts = Date.parse(x.completedAt || x.endedAt || x.updatedAt || '') || 0;
+      return ts >= startOfToday;
+    });
+    const activeTasks = tasks.filter(x => x.st === 'running' || x.st === 'queued');
+    const reviewTasks = tasks.filter(x => (x.st === 'review' || x.st === 'needs_me' || x.st === 'paused') && !isHandedOffTask(x));
+    const inboxTasks = tasks.filter(x => x.st === 'inbox' && !isHandedOffTask(x) && getTaskSplitChildCount(x) === 0);
+    const readyStations = stations.filter(s => s.ready);
+    const visibleStations = stations.filter(s => s.showInDock !== false);
+
+    const allClear = reviewTasks.length === 0 && inboxTasks.length === 0;
+    const headline = allClear
+      ? (activeTasks.length > 0
+        ? `待办已清零 · ${activeTasks.length} 项巡航中`
+        : (todayDoneTasks.length > 0 ? '全部清零，航线畅通' : `${greet}，星舵已就绪`))
+      : `${greet} · 星舵工作台`;
+    const subline = allClear
+      ? (todayDoneTasks.length > 0
+        ? `今日已完成 ${todayDoneTasks.length} 项任务，当前没有待验收或待派发事项。`
+        : '所有航道保持静默与畅通，可随时新建任务或同步外部来源。')
+      : `当前有 ${reviewTasks.length} 项待确认、${inboxTasks.length} 项待派发，可从左侧选择或快速新建任务。`;
+
+    const recentDone = [...doneTasks]
+      .sort((a, b) => (Date.parse(b.completedAt || b.endedAt || b.updatedAt || '') || 0) - (Date.parse(a.completedAt || a.endedAt || a.updatedAt || '') || 0))
+      .slice(0, 3);
+
+    const fmtShortTime = iso => {
+      const ms = Date.parse(iso || '');
+      if (!ms) return '';
+      const d = new Date(ms);
+      const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      return ms >= startOfToday ? `今天 ${hm}` : `${d.getMonth() + 1}-${d.getDate()} ${hm}`;
+    };
+
+    const helmSvg = `
+      <svg class="sh-sanc-svg" viewBox="0 0 88 88" fill="none" aria-hidden="true">
+        <circle class="sh-sanc-orbit" cx="44" cy="44" r="38" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2" stroke-dasharray="4 5"/>
+        <circle cx="44" cy="44" r="27" stroke="currentColor" stroke-opacity="0.34" stroke-width="1.6"/>
+        <circle cx="44" cy="44" r="8" stroke="currentColor" stroke-width="1.8" fill="currentColor" fill-opacity="0.14"/>
+        <path d="M44 6v14M44 68v14M6 44h14M68 44h14M17.1 17.1l9.9 9.9M61 61l9.9 9.9M70.9 17.1L61 27M27 61l-9.9 9.9" stroke="currentColor" stroke-opacity="0.62" stroke-width="1.6" stroke-linecap="round"/>
+        <path d="M44 19l4.4 20.6L69 44l-20.6 4.4L44 69l-4.4-20.6L19 44l20.6-4.4L44 19z" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        <circle cx="44" cy="44" r="3" fill="currentColor"/>
+      </svg>`;
+
+    const recentHtml = recentDone.length ? `
+      <div class="sh-sanc-recent">
+        <div class="sh-sanc-recent-hd">
+          <span>近期已完结</span>
+          <button type="button" class="sb-mini-act" data-sanctuary-act="history">查看全部 (${doneTasks.length})</button>
+        </div>
+        <div class="sh-sanc-recent-list">
+          ${recentDone.map(item => {
+            const b = srcBadge(item);
+            const tStr = fmtShortTime(item.completedAt || item.endedAt || item.updatedAt);
+            return `
+            <button type="button" class="sh-sanc-item" data-sanctuary-jump="${esc(item.id)}">
+              <span class="sh-sanc-chk">✓</span>
+              <span class="ri-src-pill ${b.cls}">${b.tag}</span>
+              <span class="sh-sanc-item-title">${esc(item.title || '已完成任务')}</span>
+              ${tStr ? `<span class="sh-sanc-item-time">${esc(tStr)}</span>` : ''}
+            </button>`;
+          }).join('')}
+        </div>
+      </div>` : '';
+
+    return `
+      <div class="sh-sanctuary-scroll">
+        <div class="sh-sanctuary">
+          <div class="sh-sanc-hero">
+            <div class="sh-sanc-emblem${allClear && todayDoneTasks.length > 0 ? ' is-clear' : ''}">
+              <div class="sh-sanc-glow"></div>
+              ${helmSvg}
+            </div>
+            <div class="sh-sanc-badge">${allClear ? 'ALL CLEAR · STARHELM' : 'STARHELM CONSOLE'}</div>
+            <h2 class="sh-sanc-title">${esc(headline)}</h2>
+            <p class="sh-sanc-sub">${esc(subline)}</p>
+          </div>
+          <div class="sh-sanc-metrics">
+            <button type="button" class="sh-sanc-card is-ok" data-sanctuary-act="history">
+              <span class="sh-sanc-num">${todayDoneTasks.length}</span>
+              <span class="sh-sanc-lbl">今日已完结</span>
+            </button>
+            <button type="button" class="sh-sanc-card is-run" data-sanctuary-act="active">
+              <span class="sh-sanc-num">${activeTasks.length}</span>
+              <span class="sh-sanc-lbl">执行 / 排队中</span>
+            </button>
+            <button type="button" class="sh-sanc-card is-attn" data-sanctuary-act="attn">
+              <span class="sh-sanc-num">${reviewTasks.length}</span>
+              <span class="sh-sanc-lbl">待验收 / 确认</span>
+            </button>
+            <button type="button" class="sh-sanc-card is-bay" data-sanctuary-act="dock">
+              <span class="sh-sanc-num">${readyStations.length}<small>/${Math.max(readyStations.length, visibleStations.length)}</small></span>
+              <span class="sh-sanc-lbl">在线工位</span>
+            </button>
+          </div>
+          <div class="sh-sanc-acts">
+            <button type="button" class="btn primary" id="btnEmptyNew">新建本地任务</button>
+            <button type="button" class="btn" id="btnEmptySync">同步来源</button>
+            ${activeTasks.length > 0
+              ? `<button type="button" class="btn" data-sanctuary-act="matrix">进入多屏巡航</button>`
+              : `<button type="button" class="btn" data-sanctuary-act="dashboard">查看数据看板</button>`}
+          </div>
+          ${recentHtml}
+          <div class="sh-sanc-hints">
+            <span><kbd>Ctrl</kbd>+<kbd>K</kbd> 命令面板</span>
+            <span>·</span>
+            <span>拖拽左侧待办至工位快速派发</span>
+            <span>·</span>
+            <span><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> 全局捕获</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
   function renderFocus() {
     const tasks = ui.snap.tasks || [];
     const t = tasks.find(x => x.id === ui.selectedId);
     if (!t) {
       notifyBackendFocusTask('', false);
       window.StarHelmPTY?.unmountAll();
-      $('#mainStage').innerHTML = `<div style="margin:auto;text-align:center;color:var(--text-3);display:flex;flex-direction:column;gap:10px;align-items:center">
-        <div>当前没有选中的任务</div>
-        <div style="display:flex;gap:8px"><button class="btn" id="btnEmptySync">同步来源</button><button class="btn primary" id="btnEmptyNew">新建本地临时任务</button></div>
-      </div>`;
+      const stage = $('#mainStage');
+      const nowS = new Date();
+      const greetBucket = nowS.getHours() < 6 ? 0 : nowS.getHours() < 12 ? 1 : nowS.getHours() < 14 ? 2 : nowS.getHours() < 19 ? 3 : 4;
+      const doneCnt = tasks.filter(x => x.st === 'done').length;
+      const runCnt = tasks.filter(x => x.st === 'running' || x.st === 'queued').length;
+      const revCnt = tasks.filter(x => (x.st === 'review' || x.st === 'needs_me' || x.st === 'paused') && !isHandedOffTask(x)).length;
+      const inbCnt = tasks.filter(x => x.st === 'inbox' && !isHandedOffTask(x) && getTaskSplitChildCount(x) === 0).length;
+      const stationsArr = ui.snap?.stations || [];
+      const readyCnt = stationsArr.filter(s => s.ready).length;
+      const visStCnt = stationsArr.filter(s => s.showInDock !== false).length;
+      const topDoneId = tasks.filter(x => x.st === 'done').map(x => `${x.id}:${x.completedAt || x.updatedAt || ''}`).sort().slice(-3).join(',');
+      const sancSig = `sanctuary:${nowS.toDateString()}:${greetBucket}:${doneCnt}:${runCnt}:${revCnt}:${inbCnt}:${readyCnt}:${visStCnt}:${topDoneId}`;
+      if (ui.lastSanctuarySig !== sancSig || !stage.querySelector('.sh-sanctuary')) {
+        ui.lastSanctuarySig = sancSig;
+        stage.innerHTML = renderStarHelmSanctuaryHTML();
+      }
       return;
     }
 
@@ -17158,7 +17297,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             delete ui.drafts['wb:' + tid];
             delete ui.drafts['rvst:' + tid];
             delete ui.drafts['rvrel:' + tid];
-            if (res?.snapshot) setSnapshot(res.snapshot);
+            if (res?.snapshot) {
+              handleTasksCompleted([t || tid], res.snapshot, { label: '验收通过', quietAnim: openDtAfter });
+            }
             const relMsg = relSourceChecks.length
               ? `已验收，并标记 ${relSourceChecks.length} 项关联待发任务为「已发生产」`
               : (relStage === 'pending_prod' ? '已验收并记入「发版中心 · 待发生产」' : relStage === 'released_prod' ? '已验收并归档为「已发生产」' : '');
@@ -17180,7 +17321,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (relSourceChecks.length) payload.markSourceReleasedIds = relSourceChecks;
             const snap = await callBackend('closeTask', payload);
             closeModalLayer($('#closeTaskModal'));
-            setSnapshot(snap);
+            handleTasksCompleted([t || tid], snap, { label: '任务已完结', quietAnim: openDtAfter });
             const relMsg = relSourceChecks.length
               ? `已完结，并标记 ${relSourceChecks.length} 项关联待发任务为「已发生产」`
               : (relStage === 'pending_prod' ? '已完结并记入「发版中心 · 待发生产」' : relStage === 'released_prod' ? '已完结并归档为「已发生产」' : '');
@@ -18349,9 +18490,58 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         renderSidebar(); return;
       }
       saveDrafts();
+      ui.showHomeSanctuary = false;
       ui.pushArmedId = ''; ui.selectedId = tid;
       if (item?.st === 'inbox') ui.lastCheckedInboxId = tid;
       activatePanel('tasks'); return;
+    }
+    const sancJumpBtn = e.target.closest('[data-sanctuary-jump]');
+    if (sancJumpBtn) {
+      jumpToTask(sancJumpBtn.dataset.sanctuaryJump);
+      return;
+    }
+    const sancBtn = e.target.closest('[data-sanctuary-act]');
+    if (sancBtn) {
+      const act = sancBtn.dataset.sanctuaryAct;
+      const tasks = ui.snap?.tasks || [];
+      if (act === 'history') {
+        ui.showHistory = true;
+        ui.histAutoCollapsedSig = '';
+        ui.lastSidebarSig = '';
+        ui.lastSidebarStructSig = '';
+        renderSidebar();
+        requestAnimationFrame(() => {
+          const histEl = $('#btnToggleHistory');
+          if (histEl) {
+            try { histEl.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch {}
+            histEl.classList.remove('is-done-land');
+            void histEl.offsetWidth;
+            histEl.classList.add('is-done-land');
+            setTimeout(() => histEl.classList.remove('is-done-land'), 950);
+          }
+        });
+      } else if (act === 'active') {
+        const running = tasks.filter(x => x.st === 'running' || x.st === 'queued');
+        if (running.length > 1) {
+          activatePanel('matrix');
+        } else if (running.length === 1) {
+          jumpToTask(running[0].id);
+        } else {
+          toast('当前没有执行中或排队中的任务');
+        }
+      } else if (act === 'attn') {
+        const attnFirst = sortSidebarTasks(tasks.filter(x => (x.st === 'review' || x.st === 'needs_me' || x.st === 'paused') && !isHandedOffTask(x)))[0];
+        if (attnFirst) jumpToTask(attnFirst.id);
+        else toast('当前没有待验收或待确认的任务');
+      } else if (act === 'dock') {
+        ui.dockPreviewOpen = true;
+        openDockOverlay([], true);
+      } else if (act === 'matrix') {
+        activatePanel('matrix');
+      } else if (act === 'dashboard') {
+        activatePanel('dashboard');
+      }
+      return;
     }
     const openReqBtn = e.target.closest('[data-open-req]');
     if (openReqBtn) {
@@ -19397,10 +19587,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const blc = e.target.closest('[data-banner-local-close]');
     if (blc) {
       const tid = blc.dataset.bannerLocalClose;
+      const tObj = (ui.snap?.tasks || []).find(x => x.id === tid);
       await runGuardedAction('lifecycle:' + tid, blc, async () => {
         try {
           const snap = await callBackend('closeTask', { taskId: tid, note: '来源侧已完成，本地同步完结', syncRemote: false });
-          setSnapshot(snap);
+          handleTasksCompleted([tObj || tid], snap, { label: '任务已完结' });
           toast('已本地完结（未重复回写远端）');
         } catch (err) { toast('本地完结失败：' + (err?.message || err)); }
       });
@@ -19544,7 +19735,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           delete ui.drafts['wb:' + tid];
           delete ui.drafts['rvst:' + tid];
           delete ui.drafts['rvrel:' + tid];
-          if (res?.snapshot) setSnapshot(res.snapshot);
+          if (res?.snapshot) {
+            handleTasksCompleted([tObj || tid], res.snapshot, { label: wb ? '验收通过' : '已完成' });
+          }
           const relSuffix = selRelVal === 'pending_prod'
             ? ' · 已记入待发生产'
             : (selRelVal === 'released_prod' ? ' · 已归档生产记录' : '');
@@ -22825,6 +23018,340 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           finishImpact();
         }
       }, delayMs);
+    });
+  }
+
+  function pickNextTaskAfterCompletion(snap, excludedIds) {
+    const tasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
+    const skip = excludedIds instanceof Set ? excludedIds : new Set(excludedIds || []);
+    // 1. Next pending review task (待验收)
+    const reviews = sortSidebarTasks(tasks.filter(t => t && t.st === 'review' && !skip.has(t.id) && !isHandedOffTask(t)));
+    if (reviews.length > 0) return reviews[0];
+    // 2. Next pending inbox task (待派发), preferring direct actionable items before split-parent trackers
+    const inboxAll = sortSidebarTasks(tasks.filter(t => t && t.st === 'inbox' && !skip.has(t.id) && !isHandedOffTask(t)));
+    const directInbox = inboxAll.filter(t => getTaskSplitChildCount(t) === 0);
+    if (directInbox.length > 0) return directInbox[0];
+    if (inboxAll.length > 0) return inboxAll[0];
+    // 3. None remaining -> caller shows StarHelm Sanctuary
+    return null;
+  }
+
+  let _activeConfettiCleanup = null;
+  function spawnCompletionConfetti(cx, cy) {
+    if (typeof _activeConfettiCleanup === 'function') {
+      try { _activeConfettiCleanup(); } catch {}
+      _activeConfettiCleanup = null;
+    }
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const canvas = document.createElement('canvas');
+    canvas.className = 'sh-confetti-canvas';
+    canvas.setAttribute('aria-hidden', 'true');
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+    canvas.style.width = `${vw}px`;
+    canvas.style.height = `${vh}px`;
+    document.body.appendChild(canvas);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) { canvas.remove(); return; }
+    ctx.scale(dpr, dpr);
+
+    const palette = ['#34d399', '#60a5fa', '#fbbf24', '#f472b6', '#a78bfa', '#f8fafc', '#2dd4bf'];
+    const parts = [];
+    const count = 58;
+    for (let i = 0; i < count; i++) {
+      const spread = (Math.PI * 1.45) * (Math.random() - 0.5) - Math.PI / 2;
+      const speed = 260 + Math.random() * 440;
+      const kind = i % 5 === 0 ? 'star' : (i % 3 === 0 ? 'dot' : 'ribbon');
+      parts.push({
+        x: cx + (Math.random() - 0.5) * 44,
+        y: cy + (Math.random() - 0.5) * 20,
+        vx: Math.cos(spread) * speed,
+        vy: Math.sin(spread) * speed - (60 + Math.random() * 140),
+        size: kind === 'dot' ? (3 + Math.random() * 2.5) : (5.5 + Math.random() * 4.5),
+        ratio: 0.45 + Math.random() * 0.4,
+        color: palette[i % palette.length],
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 11,
+        tilt: Math.random() * Math.PI * 2,
+        vtilt: 5 + Math.random() * 7,
+        drag: 0.982 + Math.random() * 0.01,
+        grav: 620 + Math.random() * 260,
+        life: 0,
+        maxLife: 1.05 + Math.random() * 0.45,
+        kind,
+      });
+    }
+
+    let lastTs = performance.now();
+    let rafId = 0;
+    let guardTimer = 0;
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (guardTimer) clearTimeout(guardTimer);
+      rafId = 0;
+      guardTimer = 0;
+      if (canvas.isConnected) canvas.remove();
+      if (_activeConfettiCleanup === cleanup) _activeConfettiCleanup = null;
+    };
+    _activeConfettiCleanup = cleanup;
+    const step = now => {
+      if (document.hidden || document.documentElement.dataset.winHidden === 'true') {
+        cleanup();
+        return;
+      }
+      const dt = Math.min(0.04, Math.max(0.008, (now - lastTs) / 1000));
+      lastTs = now;
+      ctx.clearRect(0, 0, vw, vh);
+      let alive = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        p.life += dt;
+        if (p.life >= p.maxLife) continue;
+        alive++;
+        p.vx *= Math.pow(p.drag, dt * 60);
+        p.vy = p.vy * Math.pow(p.drag, dt * 60) + p.grav * dt;
+        p.x += p.vx * dt + Math.sin(p.tilt) * 28 * dt;
+        p.y += p.vy * dt;
+        p.rot += p.vrot * dt;
+        p.tilt += p.vtilt * dt;
+
+        const prog = p.life / p.maxLife;
+        const alpha = prog < 0.12 ? (prog / 0.12) : Math.max(0, 1 - Math.pow((prog - 0.55) / 0.45, 2));
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, alpha);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        if (p.kind === 'dot') {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 0.55, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.kind === 'star') {
+          const r = p.size * 0.65;
+          ctx.beginPath();
+          ctx.moveTo(0, -r);
+          ctx.quadraticCurveTo(0, 0, r, 0);
+          ctx.quadraticCurveTo(0, 0, 0, r);
+          ctx.quadraticCurveTo(0, 0, -r, 0);
+          ctx.quadraticCurveTo(0, 0, 0, -r);
+          ctx.fill();
+        } else {
+          const w = p.size;
+          const h = Math.max(2, p.size * p.ratio * Math.abs(Math.cos(p.tilt)));
+          ctx.fillRect(-w / 2, -h / 2, w, h);
+        }
+        ctx.restore();
+      }
+      if (alive > 0 && canvas.isConnected) {
+        rafId = requestAnimationFrame(step);
+      } else {
+        cleanup();
+      }
+    };
+    rafId = requestAnimationFrame(step);
+    guardTimer = setTimeout(cleanup, 1800);
+  }
+
+  function triggerCompletionRipple(cx, cy, isReduced) {
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const x = Number.isFinite(cx) ? cx : 140;
+    const y = Number.isFinite(cy) ? cy : vh - 70;
+    const maxR = Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y));
+    const endScale = Math.max(2.6, Math.min(10, (maxR * 1.45) / 260)).toFixed(2);
+    const layer = document.createElement('div');
+    layer.className = 'done-ripple-layer';
+    layer.setAttribute('aria-hidden', 'true');
+    layer.innerHTML = isReduced
+      ? `<span class="done-ripple-ring r1" style="left:${x}px;top:${y}px;--ripple-scale:${endScale}"></span>`
+      : `<span class="done-ripple-flash" style="left:${x}px;top:${y}px"></span>
+         <span class="done-ripple-ring r1" style="left:${x}px;top:${y}px;--ripple-scale:${endScale}"></span>
+         <span class="done-ripple-ring r2" style="left:${x}px;top:${y}px;--ripple-scale:${endScale}"></span>`;
+    document.body.appendChild(layer);
+    setTimeout(() => layer.remove(), isReduced ? 820 : 1080);
+  }
+
+  function playTaskCompletionCelebration(leadTask, opts = {}) {
+    if (opts.quietAnim || document.hidden || document.documentElement.dataset.winHidden === 'true') return;
+    const motion = document.documentElement.dataset.motion || 'full';
+    if (motion === 'off') return;
+
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const stageRect = opts.fromRect || $('#mainStage')?.getBoundingClientRect?.();
+    const cx = stageRect && stageRect.width > 40 ? (stageRect.left + stageRect.width * 0.5) : vw * 0.56;
+    const cy = stageRect && stageRect.height > 40 ? (stageRect.top + Math.min(stageRect.height * 0.42, 320)) : vh * 0.44;
+
+    // Resolve bottom-left "已完成与异常" landing target
+    const sbScrollEl = $('#sbScroll');
+    const sbRect = sbScrollEl?.getBoundingClientRect?.();
+    const histEl = $('#btnToggleHistory');
+    const histRect = histEl?.getBoundingClientRect?.();
+    const histVisible = Boolean(
+      histEl && histEl.offsetParent !== null && histRect && histRect.width > 10 && sbRect &&
+      histRect.top >= sbRect.top - 12 && histRect.bottom <= sbRect.bottom + 14
+    );
+    const tx = histVisible
+      ? (histRect.left + Math.min(histRect.width * 0.45, 110))
+      : (sbRect && sbRect.width > 40 ? (sbRect.left + Math.min(sbRect.width * 0.45, 115)) : 140);
+    const ty = histVisible
+      ? (histRect.top + histRect.height * 0.5)
+      : (sbRect && sbRect.height > 40 ? (sbRect.bottom - 22) : (vh - 68));
+
+    if (motion === 'reduced') {
+      triggerCompletionRipple(tx, ty, true);
+      if (histEl && histEl.isConnected) {
+        histEl.classList.remove('is-done-land');
+        void histEl.offsetWidth;
+        histEl.classList.add('is-done-land');
+        setTimeout(() => histEl.classList.remove('is-done-land'), 900);
+      }
+      return;
+    }
+
+    // 1. Center-stage confetti celebration burst
+    spawnCompletionConfetti(cx, cy);
+
+    // 2. Task completion card sweeping along a smooth parabolic arc to bottom-left "已完成"
+    const startW = Math.min(316, Math.max(240, (stageRect?.width || 600) * 0.38));
+    const sx = cx - startW * 0.5;
+    const sy = cy - 32;
+    const destX = tx - startW * 0.24;
+    const destY = ty - 16;
+
+    const b = leadTask ? srcBadge(leadTask) : { cls: 'local', tag: '本', sub: '任务' };
+    const count = Number(opts.count || 1);
+    const badgeLbl = opts.label || '验收通过';
+    const titleTxt = count > 1
+      ? `${leadTask?.title || '批量任务'} 等 ${count} 项`
+      : (leadTask?.title || '任务已完成');
+
+    const flyer = document.createElement('div');
+    flyer.className = 'done-flyer';
+    flyer.style.width = `${startW.toFixed(0)}px`;
+    flyer.innerHTML = `
+      <div class="df-hd">
+        <span class="df-check">✓</span>
+        <span class="df-badge">${esc(badgeLbl)}</span>
+        <span class="ri-src-pill ${b.cls}">${b.tag}</span>
+      </div>
+      <div class="df-title">${esc(titleTxt)}</div>`;
+    document.body.appendChild(flyer);
+
+    const ctrlX = sx * 0.58 + destX * 0.42;
+    const ctrlY = Math.max(46, Math.min(sy, destY) - Math.min(120, vh * 0.14));
+    const frames = [
+      { transform: `translate3d(${sx.toFixed(1)}px, ${(sy + 10).toFixed(1)}px, 0) scale(0.84) rotate(0deg)`, opacity: 0, offset: 0 },
+      { transform: `translate3d(${sx.toFixed(1)}px, ${(sy - 4).toFixed(1)}px, 0) scale(1.04) rotate(-0.8deg)`, opacity: 1, offset: 0.14 },
+    ];
+    const steps = 24;
+    for (let i = 1; i <= steps; i++) {
+      const p = i / steps;
+      const u = 1 - Math.pow(1 - p, 2.35);
+      const inv = 1 - u;
+      const px = inv * inv * sx + 2 * inv * u * ctrlX + u * u * destX;
+      const py = inv * inv * sy + 2 * inv * u * ctrlY + u * u * destY;
+      const sc = 1.04 + (0.44 - 1.04) * u;
+      const rot = -6.5 * Math.sin(Math.PI * u);
+      frames.push({
+        transform: `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) scale(${sc.toFixed(3)}) rotate(${rot.toFixed(2)}deg)`,
+        opacity: p > 0.86 ? Math.max(0.12, 1 - ((p - 0.86) / 0.14) * 0.88) : 1,
+        offset: +(0.14 + 0.86 * p).toFixed(4),
+      });
+    }
+
+    const landImpact = () => {
+      flyer.remove();
+      triggerCompletionRipple(tx, ty, false);
+      const liveHistEl = $('#btnToggleHistory');
+      if (liveHistEl && liveHistEl.isConnected) {
+        liveHistEl.classList.remove('is-done-land');
+        void liveHistEl.offsetWidth;
+        liveHistEl.classList.add('is-done-land');
+        setTimeout(() => liveHistEl.classList.remove('is-done-land'), 950);
+      }
+    };
+
+    if (typeof flyer.animate === 'function') {
+      const anim = flyer.animate(frames, { duration: 660, easing: 'linear', fill: 'forwards' });
+      let done = false;
+      const once = () => { if (!done) { done = true; landImpact(); } };
+      anim.onfinish = once;
+      anim.oncancel = once;
+      setTimeout(once, 820);
+    } else {
+      landImpact();
+    }
+  }
+
+  function handleTasksCompleted(completedList, nextSnap, opts = {}) {
+    const rawList = Array.isArray(completedList) ? completedList : [completedList];
+    const prevTasks = ui.snap?.tasks || [];
+    const nextTasks = Array.isArray(nextSnap?.tasks) ? nextSnap.tasks : [];
+    const candidateIds = new Set();
+    const prevById = new Map();
+    for (const item of rawList) {
+      if (!item) continue;
+      if (typeof item === 'string') {
+        candidateIds.add(item);
+        const found = prevTasks.find(x => x.id === item);
+        if (found) prevById.set(item, found);
+      } else if (item.id) {
+        candidateIds.add(item.id);
+        prevById.set(item.id, item);
+      }
+    }
+    // Only celebrate & advance for tasks that actually transitioned to done/archived in nextSnap
+    // (guards against failed writebacks or partial batch errors keeping a task in review).
+    const completedIds = new Set();
+    let leadTask = null;
+    for (const id of candidateIds) {
+      const after = nextTasks.find(x => x.id === id);
+      if (!nextSnap || !after || after.st === 'done' || after.st === 'archived') {
+        completedIds.add(id);
+        if (!leadTask) leadTask = prevById.get(id) || after || null;
+      }
+    }
+    if (completedIds.size === 0) {
+      if (nextSnap) setSnapshot(nextSnap);
+      return;
+    }
+
+    const stageRect = $('#mainStage')?.getBoundingClientRect?.();
+    const shouldAdvance = !ui.selectedId || completedIds.has(ui.selectedId);
+
+    if (shouldAdvance && nextSnap) {
+      const nextTask = pickNextTaskAfterCompletion(nextSnap, completedIds);
+      if (nextTask) {
+        ui.selectedId = nextTask.id;
+        ui.showHomeSanctuary = false;
+        if (nextTask.st === 'review') ui.showAttn = true;
+        else if (nextTask.st === 'inbox') ui.showInbox = true;
+      } else {
+        ui.selectedId = '';
+        ui.showHomeSanctuary = true;
+      }
+    }
+    if (nextSnap) setSnapshot(nextSnap);
+
+    if (shouldAdvance && ui.canvasMode === 'focus') {
+      const stage = $('#mainStage');
+      if (stage && (document.documentElement.dataset.motion || 'full') !== 'off') {
+        stage.classList.remove('is-stage-enter');
+        void stage.offsetWidth;
+        stage.classList.add('is-stage-enter');
+        setTimeout(() => stage.classList.remove('is-stage-enter'), 340);
+      }
+    }
+    requestAnimationFrame(() => {
+      playTaskCompletionCelebration(leadTask, {
+        count: completedIds.size,
+        label: opts.label || '验收通过',
+        fromRect: stageRect,
+        quietAnim: Boolean(opts.quietAnim),
+      });
     });
   }
 
@@ -30033,6 +30560,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
 
+    ui.showHomeSanctuary = false;
     ui.selectedId = tid;
     activatePanel('tasks');
     requestAnimationFrame(() => {
@@ -30043,7 +30571,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
-    callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast,
+    callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast, handleTasksCompleted,
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,

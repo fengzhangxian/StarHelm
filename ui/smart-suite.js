@@ -4035,10 +4035,17 @@
       await runGuarded('sm:batchClose', bcSubmitBtn, async () => {
         try {
           const res = await callBackend('batchCloseTasks', { items });
-          if (res?.snapshot) core.setSnapshot(res.snapshot);
           closeModal($('#batchCloseModal'));
           const ok = Number(res?.result?.succeeded || 0);
           const fail = Number(res?.result?.failed || 0);
+          if (res?.snapshot) {
+            const doneIds = items.map(x => x.taskId).filter(id => res.snapshot.tasks?.some(t => t.id === id && (t.st === 'done' || t.st === 'archived')));
+            if (ok > 0 && doneIds.length > 0 && typeof core.handleTasksCompleted === 'function') {
+              core.handleTasksCompleted(doneIds, res.snapshot, { label: '批量完结' });
+            } else {
+              core.setSnapshot(res.snapshot);
+            }
+          }
           toast(fail ? `批量完结完成：成功 ${ok} 项，失败 ${fail} 项` : `已成功批量完结 ${ok} 项任务`, fail ? 'warn' : undefined);
         } catch (err) { toast('批量完结失败：' + errMsg(err), 'warn'); }
       }, '完结中…');
