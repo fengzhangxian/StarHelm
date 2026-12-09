@@ -824,14 +824,14 @@ func buildClaudeArgs(spec RunSpec, resumeID string) []string {
 		args = append(args, "--dangerously-skip-permissions")
 	}
 	switch spec.IsolationPolicy {
-	case domain.IsolationHardDeny:
-		if mode != domain.PermAutonomousLocal {
-			disallowed = append(disallowed, DisallowedSourceWriteTools...)
-		}
+	case domain.IsolationHardDeny, "":
+		disallowed = append(disallowed, DisallowedSourceWriteTools...)
 	case domain.IsolationFull:
 		if spec.EmptyMCPConfig != "" {
 			args = append(args, "--mcp-config", spec.EmptyMCPConfig, "--strict-mcp-config")
 		}
+	case domain.IsolationPromptGate, domain.IsolationAllowWrite:
+		// Prompt-gated or autonomous writeback: keep source MCP tools available.
 	}
 	if len(disallowed) > 0 {
 		args = append(args, "--disallowedTools")
@@ -9008,6 +9008,33 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 
 	var mergedMain []string
 	matched := false
+	// Pass 0.5: When prevMain holds a richer Markdown table (from transcript SSOT) and newMain is a
+	// wrapped PTY Unicode box-drawing viewport of that same turn, align via normalized cell-aware
+	// matching FIRST so Pass 1's single-line tail anchor never overwrites the Markdown table with a
+	// broken wrapped PTY table or duplicates it!
+	hasPrevMdTable := false
+	for i := max(0, len(prevMain)-120); i < len(prevMain); i++ {
+		tr := strings.TrimSpace(prevMain[i])
+		if strings.HasPrefix(tr, "|") && strings.HasSuffix(tr, "|") && strings.Contains(tr, "---") {
+			hasPrevMdTable = true
+			break
+		}
+	}
+	if hasPrevMdTable {
+		hasNewBoxTable := false
+		for _, ln := range newMain {
+			if strings.ContainsAny(ln, "│┌├└┬┼┴") {
+				hasNewBoxTable = true
+				break
+			}
+		}
+		if hasNewBoxTable {
+			if stitched, ok := alignNormalizedTranscriptAndLiveMain(prevMain, newMain); ok {
+				mergedMain = stitched
+				matched = true
+			}
+		}
+	}
 	// Bound backward search to the plausible incremental tail window so common lines from earlier turns
 	// never false-match and silently wipe thousands of preserved scrollback lines!
 	minP := max(0, len(prevMain)-len(newMain)-220)
@@ -10169,18 +10196,61 @@ type orcaSearchResp struct {
 }
 
 var (
-	orcaResumeConvUUIDRe = regexp.MustCompile(`(?i)(?:--conversation|--resume)\s+["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?`)
-	transcriptMdLinkRe   = regexp.MustCompile(`\[([^\]]+)\]\([^)\r\n]+\)`)
-	transcriptStripMdRe  = regexp.MustCompile("(?m)[`*_#>|│┌┐└┘├┤┬┴┼─━═•●○✓✔▸▾⎿└]+")
+	orcaResumeConvUUIDRe      = regexp.MustCompile(`(?i)(?:--conversation|--resume)\s+["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?`)
+	transcriptMdLinkRe        = regexp.MustCompile(`\[([^\]]+)\]\([^)\r\n]+\)`)
+	transcriptStripInlineMdRe = regexp.MustCompile("(?m)[`*]+|__+")
+	transcriptStripStructMdRe = regexp.MustCompile("(?m)[#>|│┃║┌┐└┘╭╮╰╯├┤┬┴┼─━═•●○✓✔▸▾⎿└]+")
 )
 
 func normalizeTranscriptMatchText(s string) string {
 	s = orcaAnsiRe.ReplaceAllString(s, "")
 	s = transcriptMdLinkRe.ReplaceAllString(s, "$1")
-	s = transcriptStripMdRe.ReplaceAllString(s, " ")
+	// Strip inline Markdown delimiters (`code`, **bold**, __bold__) WITHOUT inserting phantom spaces
+	// so `合 \`main\`、部署` normalizes identically to PTY's `合 main、部署`!
+	s = transcriptStripInlineMdRe.ReplaceAllString(s, "")
+	s = transcriptStripStructMdRe.ReplaceAllString(s, " ")
 	// Also normalize leading list hyphens (`- foo`) without erasing hyphenated tokens
 	s = strings.TrimLeft(strings.TrimSpace(s), "- ")
 	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// lineCoveredInNormalizedTranscript reports whether a live PTY/TUI line is already covered by
+// normalized Markdown transcript text. In addition to direct whole-line substring match, it handles
+// Unicode box-drawing / pipe-delimited table rows (where PTY column wrapping splits a Markdown cell
+// across multiple visual lines) by verifying each substantive cell independently.
+func lineCoveredInNormalizedTranscript(rawLine, normLine string, contains func(string) bool) bool {
+	if normLine == "" || contains(normLine) {
+		return true
+	}
+	plain := rawLine
+	if strings.IndexByte(plain, 0x1b) >= 0 {
+		plain = orcaAnsiRe.ReplaceAllString(plain, "")
+	}
+	if !strings.ContainsAny(plain, "│┃║|") {
+		return false
+	}
+	parts := strings.FieldsFunc(plain, func(r rune) bool {
+		return r == '│' || r == '┃' || r == '║' || r == '|'
+	})
+	substantive := 0
+	matched := 0
+	for _, p := range parts {
+		cn := normalizeTranscriptMatchText(p)
+		if len([]rune(cn)) < 4 {
+			continue
+		}
+		substantive++
+		if contains(cn) {
+			matched++
+		}
+	}
+	if substantive == 0 {
+		return false
+	}
+	if substantive <= 3 {
+		return matched == substantive
+	}
+	return matched*4 >= substantive*3
 }
 
 // alignNormalizedTranscriptAndLiveMain aligns a Markdown-backed prevMain with a live rendered TUI curMain
@@ -10202,8 +10272,14 @@ func alignNormalizedTranscriptAndLiveMain(prevMain, curMain []string) ([]string,
 	matchedTail := 0
 	lastTailMatchIdx := -1
 	lastFullMatchIdx := -1
+	containsTail := func(s string) bool { return strings.Contains(normTail, s) }
+	containsFull := func(s string) bool { return strings.Contains(normFull, s) }
 	for idx, ln := range curMain {
 		if isOrcaTransientStreamingLine(ln) {
+			continue
+		}
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+		if tr == "" || isOrcaBoxBorderLine(tr) {
 			continue
 		}
 		normLn := normalizeTranscriptMatchText(ln)
@@ -10211,12 +10287,12 @@ func alignNormalizedTranscriptAndLiveMain(prevMain, curMain []string) ([]string,
 			continue
 		}
 		checked++
-		if strings.Contains(normTail, normLn) {
+		if lineCoveredInNormalizedTranscript(ln, normLn, containsTail) {
 			matchedTail++
 			matchedFull++
 			lastTailMatchIdx = idx
 			lastFullMatchIdx = idx
-		} else if strings.Contains(normFull, normLn) {
+		} else if lineCoveredInNormalizedTranscript(ln, normLn, containsFull) {
 			matchedFull++
 			lastFullMatchIdx = idx
 		}
@@ -10227,8 +10303,12 @@ func alignNormalizedTranscriptAndLiveMain(prevMain, curMain []string) ([]string,
 			if isOrcaTransientStreamingLine(ln) {
 				continue
 			}
+			tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+			if tr == "" || isOrcaBoxBorderLine(tr) {
+				continue
+			}
 			normLn := normalizeTranscriptMatchText(ln)
-			if len([]rune(normLn)) >= 2 && !strings.Contains(normTail, normLn) {
+			if len([]rune(normLn)) >= 2 && !lineCoveredInNormalizedTranscript(ln, normLn, containsTail) {
 				return nil, false
 			}
 		}
@@ -10266,8 +10346,12 @@ func alignNormalizedTranscriptAndLiveMain(prevMain, curMain []string) ([]string,
 			if isOrcaTransientStreamingLine(ln) {
 				continue
 			}
+			tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+			if tr == "" || isOrcaBoxBorderLine(tr) {
+				continue
+			}
 			norm := normalizeTranscriptMatchText(ln)
-			if len([]rune(norm)) >= 4 && !strings.Contains(normFull, norm) {
+			if len([]rune(norm)) >= 4 && !lineCoveredInNormalizedTranscript(ln, norm, containsFull) {
 				unmatchedBefore++
 			}
 		}

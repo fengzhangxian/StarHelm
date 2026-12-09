@@ -548,4 +548,64 @@ func TestResolveOrcaTranscriptScreen_AutoHealsStaleUUIDAndFastLanePeek(t *testin
 	}
 }
 
+func TestOrcaTranscriptDedupWrappedBoxDrawingTableWithInlineCode(t *testing.T) {
+	mainStr := strings.Join([]string{
+		"> 有这么多要确认的吗？你确认下",
+		"",
+		"真正需要你点头的其实只有 2 件事：",
+		"",
+		"| 序号 | 需要你确认的事 | 为什么需要你点头 | 你同意后我直接做 |",
+		"| :---: | :--- | :--- | :--- |",
+		"| 1 | **是否授权我进入开发并发布测试环境** | 前面只要求“分析”，未授权改代码、合 `main`、部署测试和在云效发评论 | 按现有平台协议风格新增贴纸批量读取接口（兼容历史 DB 贴纸自动转存 S3），验证合入 `main`、发测试环境，并在云效 `WTFP-1537` 回复 `@陈念鹏` 对齐契约 |",
+		"| 2 | **本地 `WTFP-1509` 未提交改动是否由我一并收口**（`D:/work/_worktrees/repo-wtfp1509`） | 属于另一工作区的未提交改动，不能未经确认替你提交合并 | 跑通编译与单测后提交推送、建 MR 合入 `main` 并部署测试环境验收；暂不处理就保持原样不动 |",
+		"",
+		"两项都同意回个“都同意”就行，我立刻开工；只想做其中一项告诉我编号即可。",
+	}, "\n")
+
+	rule := strings.Repeat("─", 72)
+	liveScreen := strings.Join([]string{
+		"┌────┬──────────────────────────────────────┬───────────────────────────────────┬────────────────────────────────────────────────────────┐",
+		"│ 1  │ 是否授权我进入开发并发布测试环境     │ 前面只要求“分析”，未授权改代码、合│ 按现有平台协议风格新增贴纸批量读取接口（兼容历史 DB 贴纸 │",
+		"│    │                                      │ main、部署测试和在云效发评论      │ 自动转存 S3），验证合入 main、发测试环境，并在云效       │",
+		"│    │                                      │                                   │ WTFP-1537 回复 @陈念鹏 对齐契约                          │",
+		"├────┼──────────────────────────────────────┼───────────────────────────────────┼────────────────────────────────────────────────────────┤",
+		"│ 2  │ 本地 WTFP-1509 未提交改动是否由我一并│ 属于另一工作区的未提交改动，不能未│ 跑通编译与单测后提交推送、建 MR 合入 main 并部署测试环境 │",
+		"│    │ 收口（D:/work/_worktrees/repo-wtfp1509）│ 经确认替你提交合并                │ 验收；暂不处理就保持原样不动                             │",
+		"└────┴──────────────────────────────────────┴───────────────────────────────────┴────────────────────────────────────────────────────────┘",
+		"  两项都同意回个“都同意”就行，我立刻开工；只想做其中一项告诉我编号即可。",
+		rule,
+		">",
+		rule,
+		"? for shortcuts   auto · gemini-4-neon-high · high",
+	}, "\n")
+
+	// 1. Transcript SSOT composition must NOT append a duplicate box-drawing table or duplicate footer sentence!
+	full, _, dockOnlySafe, diverged := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
+	if diverged || !dockOnlySafe {
+		t.Fatalf("expected dockOnlySafe=true diverged=false when PTY only mirrors committed table, got safe=%v diverged=%v", dockOnlySafe, diverged)
+	}
+	if got := strings.Count(full, "两项都同意回个"); got != 1 {
+		t.Fatalf("expected trailing sentence once (no duplicate table/footer), got %d occurrences:\n%s", got, full)
+	}
+	if strings.Contains(full, "│ 1") {
+		t.Fatalf("expected zero duplicated PTY box-drawing table rows, got:\n%s", full)
+	}
+
+	// 2. MergeOrcaScreenHistory (alignNormalizedTranscriptAndLiveMain) must ALSO deduplicate cleanly!
+	merged := MergeOrcaScreenHistory(mainStr+"\n"+rule+"\n>\n"+rule, liveScreen)
+	if got := strings.Count(merged, "两项都同意回个"); got != 1 {
+		t.Fatalf("MergeOrcaScreenHistory duplicated table/footer (%d occurrences):\n%s", got, merged)
+	}
+	if strings.Contains(merged, "│ 1") {
+		t.Fatalf("MergeOrcaScreenHistory leaked duplicated PTY box-drawing table rows:\n%s", merged)
+	}
+
+	// 3. A genuinely NEW user reply / streamed line after the table MUST still be preserved!
+	liveWithNew := strings.Replace(liveScreen, "\n"+rule+"\n>", "\n> 都同意\n● Starting implementation on new batch sticker endpoint...\n"+rule+"\n>", 1)
+	full2, _, _, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveWithNew)
+	if !strings.Contains(full2, "> 都同意") || strings.Contains(full2, "│ 1") {
+		t.Fatalf("expected new turn preserved without duplicating prior table, got:\n%s", full2)
+	}
+}
+
 

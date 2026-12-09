@@ -53,6 +53,7 @@ const (
 	IsolationHardDeny   IsolationPolicy = "hard_deny"
 	IsolationPromptGate IsolationPolicy = "prompt_gate"
 	IsolationFull       IsolationPolicy = "full_isolation"
+	IsolationAllowWrite IsolationPolicy = "allow_write"
 )
 
 // StationID identifies one of the built-in agent engines or a user-defined custom station ("custom:<id>").

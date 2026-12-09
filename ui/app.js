@@ -3152,7 +3152,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       srcEl.dataset.sig = srcHtml;
       srcEl.innerHTML = srcHtml;
     }
-    const isoMap = { hard_deny: '硬禁写入', prompt_gate: '卡点拦截', full_isolation: '完全隔离' };
+    const isoMap = { hard_deny: '硬禁写入', prompt_gate: '卡点拦截', full_isolation: '完全隔离', allow_write: '自主执行' };
     const roleShortMap = { dev: '研发全能', qa: '测试质量', pm: '产品经理', ops: '运营办公', custom: '自定义' };
     const isoEl = $('#sbIsoStatus');
     if (isoEl) {
@@ -15076,8 +15076,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-sec">
           <h4>安全与并发</h4>
           <div class="s-row"><span>来源写权限隔离</span>
-            <div class="seg-native">${[['hard_deny','硬禁写入（默认）'],['prompt_gate','卡点拦截'],['full_isolation','完全隔离']].map(([k,l]) => `<button class="${cfg.isolationPolicy===k?'active':''}" data-set-iso="${k}">${l}</button>`).join('')}</div>
+            <div class="seg-native">${[['hard_deny','硬禁写入（默认）'],['prompt_gate','卡点拦截'],['full_isolation','完全隔离'],['allow_write','自主执行']].map(([k,l]) => `<button class="${(cfg.isolationPolicy||'hard_deny')===k?'active':''}" data-set-iso="${k}">${l}</button>`).join('')}</div>
           </div>
+          <div style="font-size:11.5px;color:var(--text-3);margin:-4px 0 10px 0;line-height:1.5">${({
+            hard_deny: '硬禁写入：禁止智能体自动修改云效/滴答任务状态、发评论或改写来源单据（读单、提 MR、部署测试不受限），统一由你在星舵验收后回写。',
+            prompt_gate: '卡点拦截：智能体不得静默回写来源单据；需要发评论或流转状态时必须先列出内容并暂停，等你明确同意后再执行。',
+            full_isolation: '完全隔离：彻底禁止智能体直接访问云效/滴答/钉钉工具（读写均禁），只基于星舵已注入的任务上下文干活。',
+            allow_write: '自主执行：不做来源写拦截，允许智能体按自身技能/指令自主决定是否回写云效评论、状态或滴答任务。'
+          })[cfg.isolationPolicy || 'hard_deny'] || ''}</div>
           <div class="s-row"><span>全局最大并发槽位</span><input type="number" id="setMaxConc" min="1" max="12" value="${cfg.maxConcurrency}" class="native-input" style="width:84px;height:28px" /></div>
           <div class="s-row"><span>来源自动同步周期（分钟）</span><input type="number" id="setSyncMin" min="1" max="60" value="${cfg.syncIntervalMin || 5}" class="native-input" style="width:84px;height:28px" /></div>
           <div class="s-row"><span>已完成任务工作目录保留天数</span><input type="number" id="setRetDays" min="1" max="365" value="${cfg.retentionDays || 30}" class="native-input" style="width:84px;height:28px" /></div>

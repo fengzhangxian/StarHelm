@@ -733,6 +733,33 @@ func extractUnflushedLiveDelta(mainStr string, curMain []string, trimTailCount i
 	unmatchedLongOrPrompt := false
 	inStaleQuestion := false
 
+	// Index user prompt lines already present in mainStr so a short new reply like `> 都同意`
+	// never false-matches an assistant suggestion (`回个“都同意”就行`) in prose!
+	var mainPrompts []string
+	mainPromptsReady := false
+	hasPromptInMain := func(needle string) bool {
+		if needle == "" {
+			return true
+		}
+		if !mainPromptsReady {
+			for _, mln := range strings.Split(mainStr, "\n") {
+				mtr := strings.TrimSpace(mln)
+				if strings.HasPrefix(mtr, "> ") || strings.HasPrefix(mtr, "❯ ") {
+					if mn := normalizeTranscriptMatchText(mtr); mn != "" {
+						mainPrompts = append(mainPrompts, mn)
+					}
+				}
+			}
+			mainPromptsReady = true
+		}
+		for _, mp := range mainPrompts {
+			if mp == needle || strings.Contains(mp, needle) {
+				return true
+			}
+		}
+		return false
+	}
+
 	for i, ln := range body {
 		tr := plainTrim(ln)
 		if tr == "" || isOrcaBoxBorderLine(tr) || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) {
@@ -758,7 +785,13 @@ func extractUnflushedLiveDelta(mainStr string, curMain []string, trimTailCount i
 		if (!isPrompt && rLen < 10) || (isPrompt && rLen < 3) {
 			continue
 		}
-		if containsInMain(normLn) {
+		covered := false
+		if isPrompt {
+			covered = hasPromptInMain(normLn)
+		} else {
+			covered = lineCoveredInNormalizedTranscript(ln, normLn, containsInMain)
+		}
+		if covered {
 			lastMatchedIdx = i
 			firstUnmatchedIdx = -1
 			unmatchedCount = 0

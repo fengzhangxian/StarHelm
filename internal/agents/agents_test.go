@@ -53,16 +53,26 @@ func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
 			t.Fatalf("expected %q in claude autonomous_local args, got %v", want, argsFull)
 		}
 	}
-	// Freedom-first: autonomous_local with default hard_deny passes ZERO --disallowedTools or --settings!
+	// Hard-deny applies source writeback blocks EVEN in autonomous_local, while allow_write keeps zero tool bans!
 	argsAutoDefault := buildClaudeArgs(RunSpec{
 		PermissionMode:  domain.PermAutonomousLocal,
 		IsolationPolicy: domain.IsolationHardDeny,
 	}, "")
-	if slices.Contains(argsAutoDefault, "--disallowedTools") || slices.Contains(argsAutoDefault, "--add-dir") {
-		t.Fatalf("claude autonomous_local default must keep minimal args without --disallowedTools/--add-dir: %v", argsAutoDefault)
+	if !slices.Contains(argsAutoDefault, "--disallowedTools") || !slices.Contains(argsAutoDefault, "mcp__magpie__yunxiao__update_work_item") {
+		t.Fatalf("claude autonomous_local hard_deny must block source writeback tools: %v", argsAutoDefault)
+	}
+	if slices.Contains(argsAutoDefault, "mcp__magpie__yunxiao__create_change_request") {
+		t.Fatalf("claude hard_deny must NOT block MR/pipeline dev tools: %v", argsAutoDefault)
+	}
+	argsAllowWrite := buildClaudeArgs(RunSpec{
+		PermissionMode:  domain.PermAutonomousLocal,
+		IsolationPolicy: domain.IsolationAllowWrite,
+	}, "")
+	if slices.Contains(argsAllowWrite, "--disallowedTools") || slices.Contains(argsAllowWrite, "--add-dir") {
+		t.Fatalf("claude autonomous_local allow_write must keep minimal args without --disallowedTools/--add-dir: %v", argsAllowWrite)
 	}
 
-	// 3. Agy official stream-json headless protocol + minimal autonomous defaults
+	// 3. Agy official stream-json headless protocol + source isolation across modes
 	agySettingsGuard, err := EnsureAgySettingsConfig(t.TempDir(), domain.IsolationFull, domain.PermEditable)
 	if err != nil {
 		t.Fatalf("EnsureAgySettingsConfig(editable): %v", err)
@@ -71,12 +81,20 @@ func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
 	if !strings.Contains(string(agySettingsRaw), `"mcp(*)"`) || !strings.Contains(string(agySettingsRaw), `"command(git push)"`) {
 		t.Fatalf("unexpected agy guarded settings content: %s", string(agySettingsRaw))
 	}
-	agySettingsAuto, err := EnsureAgySettingsConfig(t.TempDir(), domain.IsolationHardDeny, domain.PermAutonomousLocal)
+	agySettingsAutoDeny, err := EnsureAgySettingsConfig(t.TempDir(), domain.IsolationHardDeny, domain.PermAutonomousLocal)
 	if err != nil {
-		t.Fatalf("EnsureAgySettingsConfig(auto): %v", err)
+		t.Fatalf("EnsureAgySettingsConfig(auto hard_deny): %v", err)
 	}
-	if agySettingsAuto != "" {
-		t.Fatalf("expected empty agy settings path for autonomous_local default, got %q", agySettingsAuto)
+	agyDenyRaw, _ := os.ReadFile(agySettingsAutoDeny)
+	if !strings.Contains(string(agyDenyRaw), `"mcp(magpie/yunxiao__update_work_item)"`) || strings.Contains(string(agyDenyRaw), `"command(git push)"`) {
+		t.Fatalf("expected agy autonomous_local hard_deny to block source writeback only, got: %s", string(agyDenyRaw))
+	}
+	agySettingsAllowWrite, err := EnsureAgySettingsConfig(t.TempDir(), domain.IsolationAllowWrite, domain.PermAutonomousLocal)
+	if err != nil {
+		t.Fatalf("EnsureAgySettingsConfig(auto allow_write): %v", err)
+	}
+	if agySettingsAllowWrite != "" {
+		t.Fatalf("expected empty agy settings path for autonomous_local allow_write, got %q", agySettingsAllowWrite)
 	}
 	agyArgs := buildAgyArgs(RunSpec{
 		AttachDir:         `D:\attach`,
@@ -239,10 +257,25 @@ func TestHighRiskDetectorAndUnifiedPrompt(t *testing.T) {
 			t.Fatalf("expected prompt to contain %q, got:\n%s", needle, prompt)
 		}
 	}
-	// Freedom-first minimal prompt MUST NOT inject heavy restrictive walls that conflict with agent rules!
-	for _, forbidden := range []string{"执行权限与安全边界", "来源写权限硬隔离", "禁止把附件复制到代码仓库", "external_task_data"} {
+	// Verify all 4 isolation policies inject the exact right prompt boundary (or none for allow_write).
+	if !strings.Contains(prompt, "【任务回写约束：硬禁写入】") {
+		t.Fatalf("expected hard_deny prompt directive, got:\n%s", prompt)
+	}
+	promptGate := BuildUnifiedPrompt(domain.Task{Title: "T"}, nil, "", domain.IsolationPromptGate)
+	if !strings.Contains(promptGate, "【任务回写约束：卡点拦截】") {
+		t.Fatalf("expected prompt_gate directive, got:\n%s", promptGate)
+	}
+	promptFull := BuildUnifiedPrompt(domain.Task{Title: "T"}, nil, "", domain.IsolationFull)
+	if !strings.Contains(promptFull, "【任务回写约束：完全隔离】") {
+		t.Fatalf("expected full_isolation directive, got:\n%s", promptFull)
+	}
+	promptAllow := BuildUnifiedPrompt(domain.Task{Title: "T"}, nil, "", domain.IsolationAllowWrite)
+	if strings.Contains(promptAllow, "【任务回写约束") {
+		t.Fatalf("expected allow_write prompt NOT to inject isolation directive, got:\n%s", promptAllow)
+	}
+	for _, forbidden := range []string{"执行权限与安全边界", "禁止把附件复制到代码仓库", "external_task_data"} {
 		if strings.Contains(prompt, forbidden) {
-			t.Fatalf("expected minimal freedom-first prompt NOT to contain %q, got:\n%s", forbidden, prompt)
+			t.Fatalf("expected clean prompt NOT to contain %q, got:\n%s", forbidden, prompt)
 		}
 	}
 }

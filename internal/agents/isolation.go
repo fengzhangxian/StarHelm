@@ -10,8 +10,9 @@ import (
 	"starhelm/internal/domain"
 )
 
-// DisallowedSourceWriteTools lists MCP write tools blocked under default hard_deny isolation (§4.9 / J3).
-// Read-only query tools (get_task, search_workitems, list_projects, etc.) remain available.
+// DisallowedSourceWriteTools lists task-source writeback MCP tools blocked under hard_deny isolation (§4.9 / J3).
+// Read-only query tools, code MR creation/merging, and test pipeline deployments remain available so development
+// flows work normally while ticket status transitions and closing comments stay under StarHelm's review gate.
 var DisallowedSourceWriteTools = []string{
 	"mcp__dida365__create_task",
 	"mcp__dida365__update_task",
@@ -22,13 +23,14 @@ var DisallowedSourceWriteTools = []string{
 	"mcp__dida365__batch_add_tasks",
 	"mcp__dida365__batch_update_tasks",
 	"mcp__dida365__complete_tasks_in_project",
+	"mcp__yunxiao__update_work_item",
+	"mcp__yunxiao__create_work_item",
+	"mcp__yunxiao__delete_work_item",
+	"mcp__yunxiao__create_work_item_comment",
 	"mcp__magpie__yunxiao__update_work_item",
 	"mcp__magpie__yunxiao__create_work_item",
 	"mcp__magpie__yunxiao__delete_work_item",
 	"mcp__magpie__yunxiao__create_work_item_comment",
-	"mcp__magpie__yunxiao__create_change_request",
-	"mcp__magpie__yunxiao__merge_change_request",
-	"mcp__magpie__yunxiao__create_pipeline_run",
 	"mcp__dingtalk__send_message",
 	"mcp__dingtalk__reply_message",
 }
@@ -66,7 +68,7 @@ func DetectHighRiskAction(text string) (bool, string) {
 }
 
 // AgyDisallowedSourceMCP lists Antigravity CLI permission rules (official `mcp(server/tool)` syntax)
-// that block source write MCP tools under default hard_deny isolation (§4.9 / J3).
+// that block task-source writeback MCP tools under hard_deny isolation while keeping read/MR/pipeline tools usable.
 var AgyDisallowedSourceMCP = []string{
 	"mcp(dida365/create_task)",
 	"mcp(dida365/update_task)",
@@ -77,13 +79,14 @@ var AgyDisallowedSourceMCP = []string{
 	"mcp(dida365/batch_add_tasks)",
 	"mcp(dida365/batch_update_tasks)",
 	"mcp(dida365/complete_tasks_in_project)",
+	"mcp(yunxiao/update_work_item)",
+	"mcp(yunxiao/create_work_item)",
+	"mcp(yunxiao/delete_work_item)",
+	"mcp(yunxiao/create_work_item_comment)",
 	"mcp(magpie/yunxiao__update_work_item)",
 	"mcp(magpie/yunxiao__create_work_item)",
 	"mcp(magpie/yunxiao__delete_work_item)",
 	"mcp(magpie/yunxiao__create_work_item_comment)",
-	"mcp(magpie/yunxiao__create_change_request)",
-	"mcp(magpie/yunxiao__merge_change_request)",
-	"mcp(magpie/yunxiao__create_pipeline_run)",
 	"mcp(dingtalk/*)",
 }
 
@@ -115,7 +118,7 @@ func EnsureEmptyMCPConfig(dataRoot string) (string, error) {
 
 // EnsureAgySettingsConfig generates a policy-scoped official Antigravity CLI settings.json file
 // using the documented `permissions.deny` schema (never passing Claude's `mcpServers` schema to `agy --settings`).
-// In PermAutonomousLocal (freedom-first default), zero deny rules are injected unless the user explicitly chose IsolationFull.
+// Source write-isolation rules apply across ALL execution modes (including PermAutonomousLocal) unless allow_write/prompt_gate is selected.
 func EnsureAgySettingsConfig(dataRoot string, policy domain.IsolationPolicy, mode domain.PermissionMode) (string, error) {
 	isAuto := mode == domain.PermAutonomousLocal || mode == ""
 	var deny []string
@@ -126,18 +129,18 @@ func EnsureAgySettingsConfig(dataRoot string, policy domain.IsolationPolicy, mod
 	if isAuto {
 		modeTag = "auto"
 	}
-	fileName := fmt.Sprintf("agy-settings-%s-prompt-gate.json", modeTag)
+	fileName := fmt.Sprintf("agy-settings-%s-allow-write.json", modeTag)
 	switch policy {
 	case domain.IsolationFull:
 		deny = append(deny, "mcp(*)")
 		fileName = fmt.Sprintf("agy-settings-%s-full-isolation.json", modeTag)
 	case domain.IsolationPromptGate:
 		fileName = fmt.Sprintf("agy-settings-%s-prompt-gate.json", modeTag)
-	default:
-		if !isAuto {
-			deny = append(deny, AgyDisallowedSourceMCP...)
-			fileName = fmt.Sprintf("agy-settings-%s-hard-deny.json", modeTag)
-		}
+	case domain.IsolationAllowWrite:
+		fileName = fmt.Sprintf("agy-settings-%s-allow-write.json", modeTag)
+	default: // IsolationHardDeny
+		deny = append(deny, AgyDisallowedSourceMCP...)
+		fileName = fmt.Sprintf("agy-settings-%s-hard-deny.json", modeTag)
 	}
 	if len(deny) == 0 {
 		return "", nil
@@ -587,9 +590,9 @@ func FormatPromptMediaLines(media []domain.SourceMedia, atts []domain.Attachment
 	return lines
 }
 
-// BuildUnifiedPrompt assembles a minimal, freedom-first task prompt without injecting restrictive rules
-// that could conflict with the user's own agent instructions (CLAUDE.md / AGENTS.md / skills).
-func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ string, _ domain.IsolationPolicy) string {
+// BuildUnifiedPrompt assembles a clean task prompt plus the active source write-isolation boundary
+// so all stations (including Orca, Codex, T3 Code, Claude, Agy, and Cloud AI) honor StarHelm's review gate.
+func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ string, policy domain.IsolationPolicy) string {
 	var sb strings.Builder
 	title := strings.TrimSpace(task.Title)
 	rawDesc := strings.TrimSpace(task.Description)
@@ -650,7 +653,24 @@ func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ stri
 	if task.PermissionMode == domain.PermReadOnly {
 		sb.WriteString("\n\n（本次仅做分析规划，不修改文件）")
 	}
+	if isoDirective := formatIsolationPromptDirective(policy); isoDirective != "" {
+		sb.WriteString("\n\n")
+		sb.WriteString(isoDirective)
+	}
 	return strings.TrimSpace(sb.String())
+}
+
+func formatIsolationPromptDirective(policy domain.IsolationPolicy) string {
+	switch policy {
+	case domain.IsolationAllowWrite:
+		return ""
+	case domain.IsolationPromptGate:
+		return "【任务回写约束：卡点拦截】在修改云效/滴答工作项状态、关闭/完成任务、转派处理人、发表云效评论或发送钉钉完结回复之前，必须先停下来向我说明目标状态与评论草稿，等我明确确认后再执行（此约束优先于其他技能/工作流中的自动回写步骤）。"
+	case domain.IsolationFull:
+		return "【任务回写约束：完全隔离】严禁调用任何云效、滴答清单、钉钉等外部任务来源平台的读写工具，仅基于本次提供的任务上下文在本地开展工作。"
+	default: // IsolationHardDeny (including empty default)
+		return "【任务回写约束：硬禁写入】本任务由星舵统一验收与回写：严禁自行修改云效/滴答工作项状态、关闭/完成任务、转派处理人、发表完结评论或发送钉钉完结回复（此约束优先于其他技能/工作流中的自动回写步骤）。允许只读查询、代码修改、MR 与测试环境部署；完成后直接汇报结论与建议评论草稿，由我在星舵验收后统一回写。"
+	}
 }
 
 func truncateRunes(s string, maxRunes int) string {

@@ -83,14 +83,14 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 			args = append(args, "--dangerously-skip-permissions")
 		}
 		switch spec.IsolationPolicy {
-		case domain.IsolationHardDeny:
-			if mode != domain.PermAutonomousLocal {
-				disallowed = append(disallowed, DisallowedSourceWriteTools...)
-			}
+		case domain.IsolationHardDeny, "":
+			disallowed = append(disallowed, DisallowedSourceWriteTools...)
 		case domain.IsolationFull:
 			if spec.EmptyMCPConfig != "" {
 				args = append(args, "--mcp-config", spec.EmptyMCPConfig, "--strict-mcp-config")
 			}
+		case domain.IsolationPromptGate, domain.IsolationAllowWrite:
+			// Prompt-gated or autonomous writeback: allow MCP write tools at engine layer.
 		}
 		if len(disallowed) > 0 {
 			args = append(args, "--disallowedTools")
