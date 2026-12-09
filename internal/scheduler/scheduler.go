@@ -5042,6 +5042,40 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 }
 
 // Snapshot returns the full state payload for the UI, masking plaintext secrets and using cached retentionDue.
+// TaskDetail returns a single fully-hydrated task (including persisted steps,
+// attachments, active checkpoint, and terminal screen even for archived tasks
+// whose bulk Snapshot omits heavy history for startup performance).
+func (s *Scheduler) TaskDetail(ctx context.Context, taskID string) (*domain.Task, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	t, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, errors.New("任务不存在")
+	}
+	if cfg, cErr := s.store.LoadSettings(ctx); cErr == nil {
+		tmp := []domain.Task{*t}
+		sources.HealDingTalkTasksContext(tmp, cfg.DingTalkSelfAliases)
+		*t = tmp[0]
+	}
+	s.mu.Lock()
+	pScr := s.livePickerScreens[t.ID]
+	lScr := s.liveScreens[t.ID]
+	s.mu.Unlock()
+	if pScr != "" {
+		t.LiveScreen = pScr
+	} else if lScr != "" {
+		t.LiveScreen = agents.CleanOrcaStartupPreamble(lScr)
+	} else if t.LiveScreen != "" {
+		t.LiveScreen = agents.CleanOrcaStartupPreamble(t.LiveScreen)
+	}
+	return t, nil
+}
+
 func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	// Capture StateVersion BEFORE reading DB so any concurrent mutation that happens during
 	// Snapshot bumps StateVersion higher and will never be skipped by UI deduplication.

@@ -521,6 +521,96 @@ func TestServiceLeanDeltaRPCs(t *testing.T) {
 	}
 }
 
+func TestGetTaskDetailHydratesArchivedTask(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	svc := NewService(st, sched, nil, nil, true)
+
+	initSnap := mustCall(t, svc, ctx, "createLocalTask", map[string]any{
+		"title": "归档详情懒加载测试", "description": "验证归档后按需加载步骤与终端画面", "isCodeTask": false,
+	}).(domain.Snapshot)
+	if len(initSnap.Tasks) != 1 {
+		t.Fatalf("expected 1 created task, got %d", len(initSnap.Tasks))
+	}
+	created := initSnap.Tasks[0]
+
+	if _, err := st.AppendStep(ctx, domain.StepEvent{
+		TaskID: created.ID,
+		Kind:   "OUT",
+		Title:  "已完成验收并输出结论",
+	}); err != nil {
+		t.Fatalf("AppendStep: %v", err)
+	}
+	if _, err := svc.Call(ctx, "attachText", mustMarshal(map[string]any{
+		"taskId": created.ID, "name": "summary.txt", "content": "archived detail payload",
+	})); err != nil {
+		t.Fatalf("attachText: %v", err)
+	}
+	if err := st.SaveTaskScreen(ctx, created.ID, "FINAL TERMINAL SNAPSHOT"); err != nil {
+		t.Fatalf("SaveTaskScreen: %v", err)
+	}
+
+	// Mark task archived directly via store so Snapshot omits its heavy history.
+	loaded, err := st.GetTaskMeta(ctx, created.ID)
+	if err != nil || loaded == nil {
+		t.Fatalf("GetTaskMeta: %v", err)
+	}
+	loaded.Status = domain.StatusArchived
+	if err := st.SaveTask(ctx, *loaded); err != nil {
+		t.Fatalf("SaveTask archived: %v", err)
+	}
+
+	snap := mustCall(t, svc, ctx, "snapshot", nil).(domain.Snapshot)
+	var archivedInSnap *domain.Task
+	for i := range snap.Tasks {
+		if snap.Tasks[i].ID == created.ID {
+			archivedInSnap = &snap.Tasks[i]
+			break
+		}
+	}
+	if archivedInSnap == nil {
+		t.Fatalf("archived task missing from snapshot")
+	}
+	if len(archivedInSnap.Steps) != 0 || len(archivedInSnap.Attachments) != 0 || archivedInSnap.LiveScreen != "" {
+		t.Fatalf("expected snapshot to omit heavy archived history, got steps=%d atts=%d screen=%q",
+			len(archivedInSnap.Steps), len(archivedInSnap.Attachments), archivedInSnap.LiveScreen)
+	}
+
+	detailMap := mustCall(t, svc, ctx, "getTaskDetail", map[string]any{
+		"taskId": created.ID,
+	}).(map[string]any)
+	detail, ok := detailMap["task"].(*domain.Task)
+	if !ok || detail == nil {
+		t.Fatalf("expected *domain.Task in getTaskDetail response, got %#v", detailMap["task"])
+	}
+	foundStep := false
+	for _, stp := range detail.Steps {
+		if stp.Title == "已完成验收并输出结论" {
+			foundStep = true
+			break
+		}
+	}
+	if !foundStep {
+		t.Fatalf("expected hydrated step, got %#v", detail.Steps)
+	}
+	if len(detail.Attachments) != 1 || detail.Attachments[0].Name != "summary.txt" {
+		t.Fatalf("expected hydrated attachment, got %#v", detail.Attachments)
+	}
+	if detail.LiveScreen != "FINAL TERMINAL SNAPSHOT" {
+		t.Fatalf("expected hydrated liveScreen, got %q", detail.LiveScreen)
+	}
+
+	if _, err := svc.Call(ctx, "getTaskDetail", mustMarshal(map[string]any{"taskId": "   "})); err == nil {
+		t.Fatalf("expected error for blank taskId")
+	}
+}
+
 func mustCall(t *testing.T, svc *Service, ctx context.Context, action string, payload any) any {
 	t.Helper()
 	res, err := svc.Call(ctx, action, mustMarshal(payload))

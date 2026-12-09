@@ -7383,6 +7383,112 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   background: var(--surf-sub);
 }
 
+.terminal-detail-sheet { gap: 16px; }
+.terminal-summary-card {
+  padding: 13px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surf-card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.terminal-summary-card.is-done {
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--line));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--ok) 7%, var(--surf-card)), var(--surf-card));
+}
+.terminal-summary-card.is-err {
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--danger) 7%, var(--surf-card)), var(--surf-card));
+}
+.terminal-summary-card.is-shelved {
+  border-color: color-mix(in srgb, var(--shelved, var(--accent)) 36%, var(--line));
+}
+.terminal-summary-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.terminal-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(13px * var(--font-scale, 1));
+  font-weight: 600;
+  color: var(--text-1);
+}
+.terminal-summary-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.terminal-meta-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surf-sub);
+  color: var(--text-2);
+}
+.terminal-meta-chip.is-ok {
+  border-color: color-mix(in srgb, var(--ok) 42%, var(--line));
+  color: var(--ok);
+}
+.terminal-summary-hint {
+  font-size: calc(12px * var(--font-scale, 1));
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.terminal-batch-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surf-sub));
+}
+.terminal-batch-link-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.terminal-batch-k {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.terminal-batch-title {
+  font-size: calc(12.5px * var(--font-scale, 1));
+  font-weight: 500;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-summary-sub {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.terminal-summary-body {
+  font-size: calc(12.5px * var(--font-scale, 1));
+  line-height: 1.6;
+  color: var(--text-1);
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surf-sub);
+}
+
 .banner-strip.is-info {
   background: color-mix(in srgb, var(--accent) 11%, var(--surf-card));
   border-bottom-color: color-mix(in srgb, var(--accent) 32%, var(--line));

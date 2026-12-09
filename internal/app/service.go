@@ -64,6 +64,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "snapshot":
 		return s.sched.Snapshot(ctx)
 
+	case "getTaskDetail":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("任务 ID 不能为空")
+		}
+		tk, err := s.sched.TaskDetail(ctx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"task": tk}, nil
+
 	case "syncSources":
 		sts := s.sched.SyncSources(ctx)
 		snap, err := s.sched.Snapshot(ctx)

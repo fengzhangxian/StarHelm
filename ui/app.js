@@ -179,6 +179,10 @@
     dwsStatus: null,
     taskMetaCache: {},
     taskMetaLoading: new Set(),
+    hydratedTaskDetails: Object.create(null), // archived taskId -> { steps, attachments, liveScreen, activeCheckpoint }
+    hydratedTaskDetailOrder: [],
+    taskDetailLoading: new Set(),
+    taskDetailAttempted: new Set(),
     editingComment: null, // { taskId, commentId, content }
     editingQM: null, // { taskId, msgId, text }
     replyingComment: null, // { taskId, commentId, author, snippet }
@@ -2297,6 +2301,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const taskById = new Map((snap.tasks || []).map(t => [t.id, t]));
     ui.knownTaskIds = new Set(taskById.keys());
+    // Re-apply lazy-loaded detail cache onto archived tasks so periodic Snapshot refreshes
+    // never wipe freshly hydrated steps/attachments/liveScreen; drop cache once unarchived or deleted.
+    for (const t of (snap.tasks || [])) {
+      const cached = ui.hydratedTaskDetails[t.id];
+      if (!cached) continue;
+      if (t.st === 'archived') {
+        t.steps = cached.steps;
+        t.attachments = cached.attachments;
+        t.liveScreen = cached.liveScreen;
+        if (cached.activeCheckpoint && !t.activeCheckpoint) t.activeCheckpoint = cached.activeCheckpoint;
+        t._detailHydrated = true;
+      } else {
+        delete ui.hydratedTaskDetails[t.id];
+        ui.taskDetailAttempted.delete(t.id);
+      }
+    }
+    for (const tid of Object.keys(ui.hydratedTaskDetails)) {
+      if (!ui.knownTaskIds.has(tid)) delete ui.hydratedTaskDetails[tid];
+    }
+    ui.hydratedTaskDetailOrder = ui.hydratedTaskDetailOrder.filter(tid => tid in ui.hydratedTaskDetails);
+    for (const tid of [...ui.taskDetailAttempted]) {
+      if (!ui.knownTaskIds.has(tid)) ui.taskDetailAttempted.delete(tid);
+    }
+    for (const tid of [...ui.taskDetailLoading]) {
+      if (!ui.knownTaskIds.has(tid)) ui.taskDetailLoading.delete(tid);
+    }
     // Prune stale per-task caches, cap taskMetaCache LRU to 40, and clean archived drafts
     for (const tid of Object.keys(ui.taskMetaCache)) {
       if (!ui.knownTaskIds.has(tid)) delete ui.taskMetaCache[tid];
@@ -2712,6 +2742,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       isLiveTermView ? 0 : (t.steps?.length || 0),
       isLiveTermView ? '' : (lastStep ? `${lastStep.id || ''}:${lastStep.ts || ''}:${lastStep.title || ''}` : ''),
       t.liveScreen ? 1 : 0,
+      t._detailHydrated ? 1 : 0,
+      ui.taskDetailLoading?.has(t.id) ? 1 : 0,
       isStationNativePTY(t.bay) ? 1 : 0,
       hasNativeTermScreen(t) ? 1 : 0,
       view,
@@ -5070,9 +5102,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function hasNativeTermScreen(t) {
     if (!t || !canFeature('terminalView')) return false;
-    if (isStationNativePTY(t.bay) && t.st !== 'inbox') return true;
-    const isOrcaChat = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
-    if (t.bay === 'orca' && !isOrcaChat && t.st !== 'inbox') return true;
+    const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
+    if (!isTerminalSt) {
+      if (isStationNativePTY(t.bay) && t.st !== 'inbox') return true;
+      const isOrcaChat = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
+      if (t.bay === 'orca' && !isOrcaChat && t.st !== 'inbox') return true;
+    }
     return hasTaskLiveScreen(t);
   }
 
@@ -8574,7 +8609,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? parts.bodyHtml
       : (parts.lines.length
         ? renderTermTurnBlocksHTML(parts.lines, isRunning, { hideInterceptedQuestion })
-        : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : '暂无终端屏幕输出'}</div>`);
+        : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : (t.st === 'archived' && ui.taskDetailLoading?.has(t.id) ? '正在加载归档终端记录…' : '暂无终端屏幕输出')}</div>`);
     return `
       <div class="term-shell${ui.termExpanded ? ' is-expanded' : ''}${ui.termCompactMode ? ' is-compact-term' : ''}" id="termShell" data-term-task="${esc(t.id)}"${canInteract ? ` data-drop-scope="term:${esc(t.id)}"` : ''}>
         <div class="term-hd">
@@ -9414,11 +9449,149 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return renderWorkItemHTML(s, isLiveCur);
   }
 
+  function findParentBatchTask(t) {
+    if (!t) return null;
+    const tasks = ui.snap?.tasks || [];
+    const pid = String(t.parentBatchId || '').trim();
+    if (pid) {
+      const direct = tasks.find(x => x && x.id === pid);
+      if (direct) return direct;
+    }
+    return tasks.find(x => x && x.id !== t.id && Array.isArray(x.subtasks) && x.subtasks.some(s => s && (s.taskId === t.id || s.id === t.id))) || null;
+  }
+
+  function ensureArchivedTaskDetail(t) {
+    if (!t || t.st !== 'archived' || t._detailHydrated) return;
+    const tid = t.id;
+    if (!tid || ui.taskDetailLoading.has(tid) || ui.taskDetailAttempted.has(tid)) return;
+    ui.taskDetailLoading.add(tid);
+    ui.taskDetailAttempted.add(tid);
+    callBackend('getTaskDetail', { taskId: tid }).then(res => {
+      const full = res?.task;
+      if (full) {
+        const entry = {
+          steps: Array.isArray(full.steps) ? full.steps : [],
+          attachments: Array.isArray(full.attachments) ? full.attachments : [],
+          liveScreen: String(full.liveScreen || ''),
+          activeCheckpoint: full.activeCheckpoint || null,
+        };
+        ui.hydratedTaskDetails[tid] = entry;
+        ui.hydratedTaskDetailOrder = ui.hydratedTaskDetailOrder.filter(x => x !== tid);
+        ui.hydratedTaskDetailOrder.push(tid);
+        while (ui.hydratedTaskDetailOrder.length > 20) {
+          const oldest = ui.hydratedTaskDetailOrder.shift();
+          if (oldest && oldest !== ui.selectedId) delete ui.hydratedTaskDetails[oldest];
+        }
+        const cur = (ui.snap?.tasks || []).find(x => x.id === tid);
+        if (cur && cur.st === 'archived') {
+          cur.steps = entry.steps;
+          cur.attachments = entry.attachments;
+          cur.liveScreen = entry.liveScreen;
+          if (entry.activeCheckpoint && !cur.activeCheckpoint) cur.activeCheckpoint = entry.activeCheckpoint;
+          cur._detailHydrated = true;
+        }
+      }
+    }).catch(() => {
+      // Fall back quietly to the task's summary & requirement detail view
+    }).finally(() => {
+      ui.taskDetailLoading.delete(tid);
+      if (ui.selectedId === tid) {
+        ui.lastFocusSig = '';
+        renderFocus();
+        if (typeof renderInspector === 'function') renderInspector();
+      }
+    });
+  }
+
+  function renderEmptyNonInboxTaskHTML(t) {
+    const parentBatch = findParentBatchTask(t);
+    const doneTimeRaw = t.completedAt || t.endedAt || '';
+    const doneDate = doneTimeRaw ? new Date(doneTimeRaw) : null;
+    const doneTimeStr = doneDate && !Number.isNaN(doneDate.getTime()) ? fmtLocalDateTimeStr(doneDate) : '';
+    const phaseTitle = String(t.phase || ST_LBL[t.st] || t.st || '已完结').trim();
+    const dotCls = t.st === 'done' || t.st === 'review' ? 'ok' : t.st === 'shelved' ? 'shelved' : t.st === 'failed' ? 'err' : 'muted';
+    const cardTone = t.st === 'done' ? 'is-done' : t.st === 'failed' ? 'is-err' : t.st === 'shelved' ? 'is-shelved' : '';
+
+    const cleanSummary = String(t.summary || '').trim();
+    const cleanWb = cleanLegacyWritebackText(t.wb || '').trim();
+    const parentSummary = !cleanSummary && !cleanWb && parentBatch ? String(parentBatch.summary || '').trim() : '';
+
+    let hintText = '';
+    if (parentBatch) {
+      hintText = '此任务已随所属批处理会话一并执行并流转，点击下方按钮可查看批处理完整执行记录。';
+    } else if (t.st === 'done') {
+      hintText = '此任务未单独启动智能体，已直接完结或随来源平台状态同步完成。';
+    } else if (t.st === 'archived') {
+      hintText = '此任务已归档，当前无独立智能体执行步骤记录。';
+    } else if (t.st === 'shelved') {
+      hintText = '此任务在搁置前尚未启动智能体执行，下方保留原始需求与评论记录。';
+    } else if (t.st === 'failed' || t.st === 'cancelled') {
+      hintText = '本次任务尚未产生智能体对话步骤记录。';
+    } else if (t.st === 'review') {
+      hintText = '当前任务无智能体对话步骤记录，可直接核对下方需求内容并确认完成。';
+    }
+
+    const parentBatchHtml = parentBatch ? `
+      <div class="terminal-batch-link">
+        <div class="terminal-batch-link-info">
+          <span class="terminal-batch-k">所属批处理会话</span>
+          <span class="terminal-batch-title" title="${esc(parentBatch.title || '')}">${esc(parentBatch.title || '批处理任务')}</span>
+        </div>
+        <button type="button" class="btn primary" data-jump-task="${esc(parentBatch.id)}" style="height:27px;font-size:12px;padding:0 11px;flex-shrink:0">查看批处理执行记录 →</button>
+      </div>` : '';
+
+    let bodyBlockHtml = '';
+    if (cleanSummary) {
+      bodyBlockHtml = `
+        <div class="terminal-summary-sub">执行结论</div>
+        <div class="terminal-summary-body md-prose">${renderMarkdown(cleanSummary, t.id)}</div>`;
+    } else if (cleanWb) {
+      bodyBlockHtml = `
+        <div class="terminal-summary-sub">完结备注 / 回写内容</div>
+        <div class="terminal-summary-body md-prose">${renderMarkdown(cleanWb, t.id)}</div>`;
+    } else if (parentSummary) {
+      bodyBlockHtml = `
+        <div class="terminal-summary-sub">所属批处理执行摘要</div>
+        <div class="terminal-summary-body md-prose">${renderMarkdown(parentSummary, parentBatch.id)}</div>`;
+    }
+
+    return `
+      <div class="inbox-sheet terminal-detail-sheet">
+        <div class="terminal-summary-card ${cardTone}">
+          <div class="terminal-summary-hd">
+            <div class="terminal-summary-title">
+              <i class="s-dot ${dotCls}" style="flex-shrink:0"></i>
+              <span>${esc(phaseTitle)}</span>
+            </div>
+            <div class="terminal-summary-meta">
+              ${doneTimeStr ? `<span class="terminal-meta-chip">${t.st === 'done' ? '完成于' : '更新于'} ${esc(doneTimeStr)}</span>` : ''}
+              ${t.writebackStatus === 'succeeded' ? `<span class="terminal-meta-chip is-ok">已同步回写</span>` : ''}
+            </div>
+          </div>
+          ${hintText ? `<div class="terminal-summary-hint">${esc(hintText)}</div>` : ''}
+          ${parentBatchHtml}
+          ${bodyBlockHtml}
+        </div>
+        ${renderTaskRequirementHTML(t, { compact: false })}
+        ${renderSourceMediaSection(t)}
+        ${renderCommentsSection(t)}
+      </div>`;
+  }
+
   function renderT3StreamHTML(t) {
     const steps = t.steps || [];
     if (!steps.length) {
-      if (getTaskSplitProgress(t).total > 0 && !t.bay && !t.sessionId) return '';
-      return `<div style="font-size:12px;color:var(--text-3)">等待智能体输出首条进展...</div>`;
+      if (t.st === 'archived' && ui.taskDetailLoading?.has(t.id)) {
+        return `<div style="font-size:12px;color:var(--text-3)">正在加载归档任务记录...</div>`;
+      }
+      if (t.st === 'queued') {
+        return `<div style="font-size:12px;color:var(--text-3)">任务排队中，等待空闲工位自动启动...</div>`;
+      }
+      if (t.st === 'running' || t.st === 'needs_me' || t.st === 'paused') {
+        return `<div style="font-size:12px;color:var(--text-3)">等待智能体输出首条进展...</div>`;
+      }
+      if (t.st === 'review' && getTaskSplitProgress(t).total > 0 && !t.bay && !t.sessionId) return '';
+      return renderEmptyNonInboxTaskHTML(t);
     }
     const blocks = [];
     let i = 0;
@@ -10731,6 +10904,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     ensureTaskMeta(t.id, false);
+    ensureArchivedTaskDetail(t);
     const isDt = t.source === 'dingtalk_dida';
     const canClose = t.st !== 'done' && t.st !== 'archived' && t.st !== 'cancelled';
 
