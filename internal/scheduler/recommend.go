@@ -17,7 +17,7 @@ import (
 
 var (
 	smartTaskSerialRe    = regexp.MustCompile(`\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b`)
-	smartParentRefDescRe = regexp.MustCompile(`关联原需求\*{0,2}[：:]\*{0,2}[^\n]*?\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b`)
+	smartParentRefDescRe = regexp.MustCompile(`(?:关联)?原需求\*{0,2}[：:]\*{0,2}[^\n]*?\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b`)
 )
 
 // smartSplitParentTaskIDs returns all task IDs that have already been split into child tasks

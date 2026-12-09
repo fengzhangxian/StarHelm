@@ -1841,14 +1841,13 @@
               </div>` : ''}
               ${warnCycle ? `<div class="sm-split-warn-pill">检测到循环依赖：提交时会自动断开环路，建议先调整前置依赖</div>` : ''}
               ${warnUnassigned ? `<div class="sm-split-warn-pill">尚未选择该协作角色的负责人，若直接提交将暂指派给当前账号</div>` : ''}
-              ${it.rationale ? `<div class="sm-split-rationale">拆分依据：${esc(it.rationale)}</div>` : ''}
               <div class="sm-split-field-grp">
-                <label class="sm-split-field-lbl">实施范围与接口契约</label>
-                <textarea class="native-ta sm-split-ta is-desc" rows="3" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="具体实施范围、上下游接口/字段契约">${esc(it.description || '')}</textarea>
+                <label class="sm-split-field-lbl">具体内容</label>
+                <textarea class="native-ta sm-split-ta is-desc" rows="3" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="简明写清楚要做什么、需要对齐的接口或数据点">${esc(it.description || '')}</textarea>
               </div>
               <div class="sm-split-field-grp">
-                <label class="sm-split-field-lbl">验收标准</label>
-                <textarea class="native-ta sm-split-ta is-acc" rows="2" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" placeholder="验收标准（可选）">${esc(it.acceptance || '')}</textarea>
+                <label class="sm-split-field-lbl">验收要点（可选）</label>
+                <textarea class="native-ta sm-split-ta is-acc" rows="2" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" placeholder="完成后怎么核对（可选）">${esc(it.acceptance || '')}</textarea>
               </div>
             </div>`;
           }).join('')}

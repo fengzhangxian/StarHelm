@@ -96,6 +96,7 @@
     showActive: (() => { try { return localStorage.getItem('starhelm_pref_show_active') !== '0'; } catch (_) { return true; } })(),
     showInbox: (() => { try { return localStorage.getItem('starhelm_pref_show_inbox') !== '0'; } catch (_) { return true; } })(),
     showSplitTrack: (() => { try { return localStorage.getItem('starhelm_pref_show_split_track') !== '0'; } catch (_) { return true; } })(),
+    showHandedOff: (() => { try { return localStorage.getItem('starhelm_pref_show_handed_off') === '1'; } catch (_) { return false; } })(),
     showArchivedGrp: (() => { try { return localStorage.getItem('starhelm_pref_show_archived_grp') !== '0'; } catch (_) { return true; } })(),
     splitRefreshingAll: false,
     _splitAutoRefreshedAt: Object.create(null),
@@ -2732,7 +2733,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.dependsOnTaskId || '', t.autoDispatchOnDep ? 1 : 0,
       t.crossReviewStatus || '', (t.reviewFindings || []).length, t.reworkCount || 0,
       t.devOps ? `${t.devOps.mrStatus || ''}:${t.devOps.pipelineStatus || ''}:${t.devOps.checkedAt || ''}` : '',
-      t.extraNotes, t.phase, t.stalled, t.endedFrom || '', t.writebackStatus, t.writebackError || '', t.lastError || '',
+      t.extraNotes, t.phase, t.stalled, t.endedFrom || '', t.handedOffTo || '', t.handedOffAt || '', t.writebackStatus, t.writebackError || '', t.lastError || '',
       t.bay || '', t.bayName || '', t.sessionId || '', t.orcaPaneKey || '', t.orcaSessionId || '', t.orcaResumeCmd || '', t.detachable ? 1 : 0,
       t.st === 'review' ? (t.lastOutputAt || '') : '',
       t.workspacePath || '', t.repo || '', t.branchName || '',
@@ -4452,7 +4453,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function buildSplitCompletionSummary(t, prog) {
     if (!prog || !prog.total) return '';
-    const lines = [`全部 ${prog.total} 条拆分子单已完成，父需求验收通过：`];
+    const lines = [`拆出来的 ${prog.total} 项都已经完成，汇总同步下：`];
     for (let i = 0; i < prog.items.length; i++) {
       const it = prog.items[i];
       const meta = [it.serial, it.assignee, it.statusText].filter(Boolean).join(' · ');
@@ -4489,10 +4490,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     if (!hit) {
-      const descField = Array.isArray(t.fields) ? t.fields.find(f => f && (f.k === '描述' || f.k === '说明') && String(f.v || '').includes('关联原需求')) : null;
+      const descField = Array.isArray(t.fields) ? t.fields.find(f => f && (f.k === '描述' || f.k === '说明') && String(f.v || '').includes('原需求')) : null;
       const txt = String(t.description || descField?.v || '');
-      if (txt.includes('关联原需求')) {
-        const m = txt.match(/关联原需求\*{0,2}[：:]\*{0,2}\s*(?:\[([^\]]+)\]\(([^)\s]+)\)|([^\n]+))/);
+      if (txt.includes('原需求')) {
+        const m = txt.match(/(?:关联)?原需求\*{0,2}[：:]\*{0,2}\s*(?:\[([^\]]+)\]\(([^)\s]+)\)|([^\n]+))/);
         if (m) {
           const refRaw = String(m[1] || m[3] || '').replace(/^\*\*|\*\*$/g, '').trim();
           const refUrl = String(m[2] || '').trim();
@@ -4549,6 +4550,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return parts.join('');
   }
 
+  function handedOffTargetName(t) {
+    if (!t) return '';
+    const explicit = String(t.handedOffTo || '').trim();
+    if (explicit) return explicit;
+    const msg = String(t.sourceUpdateMsg || '');
+    const m = msg.match(/已转派给「([^」]+)」/);
+    if (m && m[1]) return m[1].trim();
+    return '';
+  }
+
+  function isHandedOffTask(t) {
+    if (!t || t.st !== 'archived' || t.parentBatchId) return false;
+    return Boolean(handedOffTargetName(t));
+  }
+
   function sidebarTaskDigest(t) {
     // Omit rapidly churning step/phase text from structural digest so agent progress patches
     // [data-sub] in place instead of wiping and rebuilding #sbScroll.innerHTML on every update!
@@ -4558,7 +4574,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const splitSig = `${origin ? (origin.parentSerial || origin.parentTaskId || '1') : ''}:${sp.done}/${sp.total}:${t.splitReviewed ? 1 : 0}`;
     return [
       t.id, t.st, t.pinned ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
-      t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, t.sourceCreatedAt,
+      t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, t.sourceCreatedAt, t.sourceAssignee || '',
+      t.handedOffTo || '', t.handedOffAt || '',
       t.bayName, t.stalled ? 1 : 0, t.writebackStatus, t.queueOrder, t.shelvedUntil || '', t.scheduledDispatchAt || '', t.endedAt || t.completedAt || '', t.endedFrom || '', subSig, splitSig
     ].join('\u001f');
   }
@@ -4651,8 +4668,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const splitTrack = inboxAll.filter(t => getTaskSplitChildCount(t) > 0);
     const shelved = sortSidebarTasks(tasks.filter(t => t.st === 'shelved' && matchSidebarFilter(t)));
     const history = sortHistoryTasks(tasks.filter(t => (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') && matchSidebarFilter(t)));
+    const handedOff = tasks
+      .filter(t => isHandedOffTask(t) && matchSidebarFilter(t))
+      .sort((a, b) => (Date.parse(b.handedOffAt || b.updatedAt || '') || 0) - (Date.parse(a.handedOffAt || a.updatedAt || '') || 0));
     const showArchSection = ui.showArchived || ui.searchQuery.trim() !== '';
-    const archived = showArchSection ? sortSidebarTasks(tasks.filter(t => t.st === 'archived' && matchSidebarFilter(t))) : [];
+    const archived = showArchSection ? sortSidebarTasks(tasks.filter(t => t.st === 'archived' && !isHandedOffTask(t) && matchSidebarFilter(t))) : [];
     _sbFilterFrameCache = null;
 
     const smartStateSig = '';
@@ -4665,7 +4685,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.prioFilter, ui.reqFilter, ui.splitFilter || 'all', ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0, ui.activeSavedFilterId || '',
       ui.sortBy, ui.sortDir, ui.searchQuery,
       ui.showHistory ? 1 : 0, ui.histAutoCollapsedSig || '', ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
-      ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.splitRefreshingAll ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
+      ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.splitRefreshingAll ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
       ui.showArchived ? 1 : 0, ui.batchChecked.join(','),
       smartStateSig
     ].join('|');
@@ -4676,6 +4696,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       splitTrack.map(sidebarTaskDigest).join('\n'),
       shelved.map(sidebarTaskDigest).join('\n'),
       history.map(sidebarTaskDigest).join('\n'),
+      handedOff.map(sidebarTaskDigest).join('\n'),
       archived.map(sidebarTaskDigest).join('\n'),
       `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.snap.dwsStatus?.ready ? 1 : 0}:${ui.snap.dwsStatus?.needsAuth ? 1 : 0}:${ui.snap.dwsStatus?.transientError ? 1 : 0}:${ui.snap.dwsStatus?.path ? 1 : 0}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => x.code).join(',')}:${ui.snap.privilegeNotice?.code || ''}:${ui.snap.privilegeNotice?.canRelaunch ? 1 : 0}`
     ].join('##');
@@ -4736,15 +4757,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isHistRow = t.st === 'done' || t.st === 'failed' || t.st === 'cancelled';
       const finFmt = isHistRow ? fmtCompactFinishedTime(t, startOfToday, endOfToday) : { short: '', full: '' };
       const histStLbl = t.st === 'failed' ? '失败' : t.st === 'cancelled' ? '已取消' : (t.writebackStatus === 'failed' ? '回写失败' : '完成');
+      const isHandedOff = isHandedOffTask(t);
+      const handoffTo = isHandedOff ? handedOffTargetName(t) : '';
       const rightTxt = t.st === 'needs_me' ? (isDevProfile() ? '卡点' : '待补充') : t.st === 'paused' ? '已暂停' : t.st === 'review' ? tLbl('review') : t.st === 'shelved' ? '已搁置' : t.st === 'queued' ? '排队'
         : t.st === 'running' ? (t.stalled ? '停滞' : fmt(t.sec))
         : isHistRow ? (finFmt.short ? `${finFmt.short} ${histStLbl}` : histStLbl)
+        : isHandedOff ? `转给 ${handoffTo}`
         : t.st === 'archived' ? '已归档'
         : (t.due || t.sourceCreatedAt || '');
-      const rightTip = isHistRow && finFmt.full ? `${histStLbl}时间：${finFmt.full}` : rightTxt;
+      const rightTip = isHistRow && finFmt.full ? `${histStLbl}时间：${finFmt.full}` : (isHandedOff ? `已转交给 ${handoffTo}${t.handedOffAt ? ' · ' + fmtLocalDateTimeStr(new Date(t.handedOffAt)) : ''}（点击可改派或收回）` : rightTxt);
       const b = srcBadge(t);
-      const fallbackPhase = t.phase || ST_LBL[t.st] || t.st;
-      const subTxt = t.st === 'inbox' ? b.sub : `${t.bayName || b.sub} · ${cleanSidebarStepTitle(t.steps, fallbackPhase)}`;
+      const fallbackPhase = isHandedOff ? (t.sourceStatus || `已转交给 ${handoffTo}`) : (t.st === 'archived' ? '已归档' : (t.phase || ST_LBL[t.st] || t.st));
+      const subTxt = t.st === 'inbox' ? b.sub : (isHandedOff ? `${b.sub}${t.sourceStatus ? ' · ' + t.sourceStatus : ''}` : `${t.bayName || b.sub} · ${cleanSidebarStepTitle(t.steps, fallbackPhase)}`);
       const dMs = t.st === 'inbox' ? taskDueMs(t) : 0;
       const isOverdue = t.st === 'inbox' && dMs > 0 && dMs < startOfToday;
       const isToday = t.st === 'inbox' && !isOverdue && (String(rightTxt).includes('今日') || (dMs >= startOfToday && dMs < endOfToday));
@@ -5029,6 +5053,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ) : ''}
         </div>`;
       })() : (() => { ui._histAutoFilterSig = ''; return ''; })()}
+      ${handedOff.length ? (() => {
+        const autoExpandHO = ui.showHandedOff || Boolean(ui.searchQuery.trim());
+        return `
+        <div class="sb-group" id="sbHandedOffGroup">
+          ${sbGroupHd({ id: 'btnToggleHandedOff', key: 'handedOff', title: '已转交', count: handedOff.length, expanded: autoExpandHO, tone: 'handoff' })}
+          ${autoExpandHO ? handedOff.map(t => rowHTML(t, 0)).join('') : ''}
+        </div>`;
+      })() : ''}
       ${archived.length ? `
         <div class="sb-group">
           ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp, tone: 'archived' })}
@@ -9505,19 +9537,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function renderEmptyNonInboxTaskHTML(t) {
     const parentBatch = findParentBatchTask(t);
-    const doneTimeRaw = t.completedAt || t.endedAt || '';
+    const isHandedOff = isHandedOffTask(t);
+    const handoffTo = isHandedOff ? handedOffTargetName(t) : '';
+    const doneTimeRaw = isHandedOff ? (t.handedOffAt || t.updatedAt || '') : (t.completedAt || t.endedAt || '');
     const doneDate = doneTimeRaw ? new Date(doneTimeRaw) : null;
     const doneTimeStr = doneDate && !Number.isNaN(doneDate.getTime()) ? fmtLocalDateTimeStr(doneDate) : '';
-    const phaseTitle = String(t.phase || ST_LBL[t.st] || t.st || '已完结').trim();
-    const dotCls = t.st === 'done' || t.st === 'review' ? 'ok' : t.st === 'shelved' ? 'shelved' : t.st === 'failed' ? 'err' : 'muted';
-    const cardTone = t.st === 'done' ? 'is-done' : t.st === 'failed' ? 'is-err' : t.st === 'shelved' ? 'is-shelved' : '';
+    const phaseTitle = isHandedOff
+      ? `已转交给「${handoffTo}」`
+      : (t.st === 'archived' ? '已归档' : String(t.phase || ST_LBL[t.st] || t.st || '已完结').trim());
+    const dotCls = isHandedOff ? 'handoff' : (t.st === 'done' || t.st === 'review' ? 'ok' : t.st === 'shelved' ? 'shelved' : t.st === 'failed' ? 'err' : 'muted');
+    const cardTone = isHandedOff ? 'is-handoff' : (t.st === 'done' ? 'is-done' : t.st === 'failed' ? 'is-err' : t.st === 'shelved' ? 'is-shelved' : '');
 
     const cleanSummary = String(t.summary || '').trim();
     const cleanWb = cleanLegacyWritebackText(t.wb || '').trim();
     const parentSummary = !cleanSummary && !cleanWb && parentBatch ? String(parentBatch.summary || '').trim() : '';
 
     let hintText = '';
-    if (parentBatch) {
+    if (isHandedOff) {
+      hintText = `此任务已转派给「${handoffTo}」。如果转错了可以直接改派他人，或一键收回待派发；对方后续再转回给你时，星舵也会自动重新收入待办。`;
+    } else if (parentBatch) {
       hintText = '此任务已随所属批处理会话一并执行并流转，点击下方按钮可查看批处理完整执行记录。';
     } else if (t.st === 'done') {
       hintText = '此任务未单独启动智能体，已直接完结或随来源平台状态同步完成。';
@@ -9530,6 +9568,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (t.st === 'review') {
       hintText = '当前任务无智能体对话步骤记录，可直接核对下方需求内容并确认完成。';
     }
+
+    const handoffActsHtml = isHandedOff ? `
+      <div class="terminal-handoff-acts">
+        <button type="button" class="btn primary" data-reclaim-handoff="${esc(t.id)}" style="height:28px;font-size:12px;padding:0 12px">↩ 收回给我（回到待派发）</button>
+        <button type="button" class="btn" data-inline-pop="assignee" data-inline-task="${esc(t.id)}" style="height:28px;font-size:12px;padding:0 12px">改派给其他处理人…</button>
+      </div>` : '';
 
     const parentBatchHtml = parentBatch ? `
       <div class="terminal-batch-link">
@@ -9564,11 +9608,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <span>${esc(phaseTitle)}</span>
             </div>
             <div class="terminal-summary-meta">
-              ${doneTimeStr ? `<span class="terminal-meta-chip">${t.st === 'done' ? '完成于' : '更新于'} ${esc(doneTimeStr)}</span>` : ''}
+              ${doneTimeStr ? `<span class="terminal-meta-chip">${isHandedOff ? '转交于' : (t.st === 'done' ? '完成于' : '更新于')} ${esc(doneTimeStr)}</span>` : ''}
               ${t.writebackStatus === 'succeeded' ? `<span class="terminal-meta-chip is-ok">已同步回写</span>` : ''}
             </div>
           </div>
           ${hintText ? `<div class="terminal-summary-hint">${esc(hintText)}</div>` : ''}
+          ${handoffActsHtml}
           ${parentBatchHtml}
           ${bodyBlockHtml}
         </div>
@@ -10789,6 +10834,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const text = String(msg || '');
     const k = String(kind || '');
     if (t.st === 'archived') {
+      if (isHandedOffTask(t)) {
+        return `<button type="button" class="btn primary" data-reclaim-handoff="${esc(t.id)}" style="height:23px;font-size:11px">收回给我</button>
+          <button type="button" class="btn" data-inline-pop="assignee" data-inline-task="${esc(t.id)}" style="height:23px;font-size:11px">改派他人</button>`;
+      }
       return `<button type="button" class="btn" data-unarchive="${esc(t.id)}" style="height:23px;font-size:11px">恢复到待办</button>`;
     }
     if (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') {
@@ -10798,12 +10847,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (k === 'reopened' || /已重新打开/.test(text)) {
       return `<button type="button" class="btn" data-reset-inbox="${esc(t.id)}" style="height:23px;font-size:11px">退回待派发</button>`;
     }
-    const isRemoteClosed = k === 'completed' || k === 'deleted' || k === 'reassigned' || k === 'closed_at_source'
+    const isReassignedBanner = k === 'reassigned' || /已转派给/.test(text);
+    const isRemoteClosed = k === 'completed' || k === 'deleted' || isReassignedBanner || k === 'closed_at_source'
       || t.sourceStatus === 'closed_at_source' || t.sourceStatus === '已删除'
       || /已完成|已修复|已关闭|已取消|已放弃|无需修复|暂不修复|无法重现|已删除|已转派|无需重复回写|未完成清单已不包含/.test(text);
     const isRemoteDoneOnly = (k === 'completed' || /已变更为|已完成|已修复|无需重复回写/.test(text))
-      && k !== 'deleted' && k !== 'reassigned' && !/已删除|已转派/.test(text) && t.sourceStatus !== '已删除';
+      && k !== 'deleted' && !isReassignedBanner && !/已删除|已转派/.test(text) && t.sourceStatus !== '已删除';
     if (isRemoteClosed) {
+      if (isReassignedBanner) {
+        const reclaimBtn = t.source === 'yunxiao'
+          ? `<button type="button" class="btn" data-reclaim-handoff="${esc(t.id)}" style="height:23px;font-size:11px">撤回转派</button>`
+          : '';
+        if (t.st === 'review' || t.st === 'shelved') {
+          return `<button type="button" class="btn" data-banner-archive="${esc(t.id)}" style="height:23px;font-size:11px">移入已转交</button>${reclaimBtn}`;
+        }
+        if (t.st === 'queued') {
+          return `<button type="button" class="btn" data-banner-withdraw-archive="${esc(t.id)}" style="height:23px;font-size:11px">撤回并移入已转交</button>${reclaimBtn}`;
+        }
+        if (t.st === 'running' || t.st === 'needs_me' || t.st === 'paused') {
+          return `<button type="button" class="btn danger" data-banner-stop-archive="${esc(t.id)}" style="height:23px;font-size:11px">中止并移入已转交</button>${reclaimBtn}`;
+        }
+      }
       if (t.st === 'review') {
         return isRemoteDoneOnly
           ? `<button type="button" class="btn primary" data-banner-local-close="${esc(t.id)}" style="height:23px;font-size:11px">本地完结</button>`
@@ -11355,14 +11419,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${renderSplitHeaderPillHTML(t)}
           <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
           ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
-          <span class="sb-tag ${tagCls}">${esc(t.bayName || t.srcLbl)} · ${esc(t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st))}</span>
+          <span class="sb-tag ${tagCls}">${esc(t.st === 'archived' ? (t.srcLbl || t.bayName) : (t.bayName || t.srcLbl))} · ${esc(t.st === 'archived' ? (isHandedOffTask(t) ? `已转交给 ${handedOffTargetName(t)}` : '已归档') : (t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st)))}</span>
           ${activeHeaderTimeChip}
         </div>
         <div class="sb-actions">
           ${t.st === 'review' && canClose ? `<button class="btn primary is-cta-ok" data-open-close-task="${esc(t.id)}">${ICONS.check}${t.source === 'yunxiao' ? '流转 / 完结' : (isDevProfile() ? '验收完成' : '确认完成')}</button>` : ''}
           ${focusReopenInfo ? `<button class="btn primary" data-reopen-task="${esc(t.id)}" data-reopen-target="" title="${esc(focusReopenInfo.tip)}">↩ 恢复到${esc(focusReopenInfo.label)}</button>` : ''}
           ${t.st === 'shelved' ? `<button class="btn primary" data-unshelve="${esc(t.id)}" data-unshelve-target="" title="从搁置恢复任务">恢复任务</button>` : ''}
-          ${t.st === 'archived' ? `<button class="btn primary" data-unarchive="${esc(t.id)}" title="将已归档任务恢复至待派发">恢复到待办</button>` : ''}
+          ${t.st === 'archived' && isHandedOffTask(t)
+            ? `<button class="btn primary" data-reclaim-handoff="${esc(t.id)}" title="将云效处理人改回自己并立即回到待派发">↩ 收回给我</button><button class="btn" data-inline-pop="assignee" data-inline-task="${esc(t.id)}" title="改派给其他处理人">改派他人</button>`
+            : (t.st === 'archived' ? `<button class="btn primary" data-unarchive="${esc(t.id)}" title="将已归档任务恢复至待派发">恢复到待办</button>` : '')}
           ${t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' ? `<button class="btn danger" data-abort="${esc(t.id)}">中止</button>` : ''}
           ${t.st !== 'review' ? (window.StarHelmSmart?.renderReviewWorkbenchTrigger?.(t) || '') : ''}
           <button class="btn" data-open-req="${esc(t.id)}" title="弹窗查看完整需求内容、来源属性、附件与评论">${ICONS.doc}需求${cmtCount > 0 ? ` · ${cmtCount} 评论` : '详情'}</button>
@@ -16335,6 +16401,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         inbox: ['showInbox', 'starhelm_pref_show_inbox'],
         splitTrack: ['showSplitTrack', 'starhelm_pref_show_split_track'],
         history: ['showHistory', 'starhelm_pref_show_history'],
+        handedOff: ['showHandedOff', 'starhelm_pref_show_handed_off'],
         archived: ['showArchivedGrp', 'starhelm_pref_show_archived_grp'],
       };
       const entry = map[gk];
@@ -16561,6 +16628,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (reopenBtn) {
       e.stopPropagation();
       await reopenTaskWithToast(reopenBtn.dataset.reopenTask, reopenBtn.dataset.reopenTarget || '');
+      return;
+    }
+    const reclaimBtn = e.target.closest('[data-reclaim-handoff]');
+    if (reclaimBtn) {
+      e.stopPropagation();
+      const tid = reclaimBtn.dataset.reclaimHandoff;
+      await runGuardedAction('reclaim:' + tid, reclaimBtn, async () => {
+        const myName = String(ui.snap?.yunxiaoUserName || '').trim();
+        const myId = String(ui.snap?.yunxiaoUserId || '').trim();
+        const ok = await saveInlineTaskPatch(tid, {
+          assignee: myName,
+          assigneeId: myId,
+          reclaimToSelf: true,
+        }, { skipUndo: true, customMsg: '已收回给我，并同步云效处理人' });
+        if (ok) jumpToTask(tid);
+      });
       return;
     }
     const unarch = e.target.closest('[data-unarchive]');
@@ -23710,6 +23793,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const prevPrio = Number(snapTask.priority) || 0;
     const prevSt = snapTask.st || 'inbox';
     const prevStatusName = snapTask.sourceStatus || '';
+    const prevAssignee = snapTask.sourceAssignee || '';
+    const prevAssigneeId = snapTask.sourceAssigneeId || '';
+    const isAssigneeEdit = patch.assignee !== undefined || patch.assigneeId !== undefined || Boolean(patch.reclaimToSelf);
     const req = {
       taskId: snapTask.id,
       title: patch.title !== undefined ? patch.title : (snapTask.title || ''),
@@ -23721,6 +23807,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       tags: patch.tags !== undefined ? patch.tags : (snapTask.tags || []),
       assignee: patch.assignee !== undefined ? patch.assignee : (snapTask.sourceAssignee || ''),
       assigneeId: patch.assigneeId !== undefined ? patch.assigneeId : (snapTask.sourceAssigneeId || ''),
+      reclaimToSelf: Boolean(patch.reclaimToSelf),
       statusId: patch.statusId !== undefined ? patch.statusId : '',
       statusName: patch.statusName !== undefined ? patch.statusName : '',
       progress: patch.progress !== undefined ? patch.progress : (snapTask.progress || 0),
@@ -23762,9 +23849,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (res?.stateVersion && Number(res.stateVersion) > (ui.appliedStateVersion || 0)) {
           ui.appliedStateVersion = Number(res.stateVersion);
         }
+        const nextTask = res?.task || null;
+        const justHandedOffFromInbox = Boolean(
+          isLatest && isAssigneeEdit && prevSnap.st === 'inbox' && nextTask && nextTask.st === 'archived' && isHandedOffTask(nextTask)
+        );
+        const justReclaimedToInbox = Boolean(
+          isLatest && isAssigneeEdit && prevSnap.st === 'archived' && nextTask && nextTask.st === 'inbox'
+        );
         if (isLatest) {
-          if (res?.task && !res?.snapshot) {
-            applyTaskDelta(res.task, res.stateVersion, { metaOnly: isMetaOnly });
+          if (justHandedOffFromInbox) {
+            const targetName = handedOffTargetName(nextTask) || req.assignee;
+            // Pick adjacent inbox task BEFORE sliding this card out so focus transitions naturally.
+            let nextInboxId = '';
+            const inboxRows = [...document.querySelectorAll('#sbInboxGroup .row-item[data-select]')];
+            const curRowIdx = inboxRows.findIndex(el => el.dataset.select === taskId);
+            if (curRowIdx !== -1) {
+              const adj = inboxRows[curRowIdx + 1] || inboxRows[curRowIdx - 1];
+              if (adj) nextInboxId = adj.dataset.select || '';
+            }
+            const rowEl = document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(taskId)}"]`);
+            if (rowEl) {
+              const badge = document.createElement('span');
+              badge.className = 'ri-handoff-exit-tag';
+              badge.textContent = `→ 已转给 ${targetName}`;
+              rowEl.querySelector('.ri-top')?.appendChild(badge);
+              rowEl.classList.add('is-handoff-out');
+              await new Promise(r => setTimeout(r, 320));
+            }
+            if (ui.inlinePatchQueue[taskId] === run) {
+              applyTaskDelta(nextTask, res.stateVersion, { metaOnly: false });
+              if (ui.canvasMode === 'focus' && ui.selectedId === taskId && nextInboxId) {
+                ui.selectedId = nextInboxId;
+                ui.lastFocusSig = '';
+                renderSidebar();
+                renderFocus();
+              }
+            }
+          } else if (nextTask && !res?.snapshot) {
+            applyTaskDelta(nextTask, res.stateVersion, { metaOnly: isMetaOnly && !isAssigneeEdit });
           } else if (res?.snapshot) {
             setSnapshot(res.snapshot);
           }
@@ -23772,9 +23894,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (res?.syncError) {
           toast('已本地保存，远端同步失败：' + res.syncError, 'warn');
         } else {
-          const baseMsg = opts.customMsg || (snapTask.source === 'local' ? '已保存修改' : '已保存并同步');
+          const targetName = nextTask ? (handedOffTargetName(nextTask) || nextTask.sourceAssignee || req.assignee) : req.assignee;
+          let baseMsg = opts.customMsg || (snapTask.source === 'local' ? '已保存修改' : '已保存并同步');
           let onUndo = null;
-          if (!opts.skipUndo) {
+          let toastOpts = null;
+          if (justHandedOffFromInbox) {
+            baseMsg = `已转派给「${targetName}」并移入「已转交」`;
+            if (!opts.skipUndo) {
+              onUndo = async () => {
+                const ok = await saveInlineTaskPatch(taskId, {
+                  assignee: prevAssignee || ui.snap?.yunxiaoUserName || '',
+                  assigneeId: prevAssigneeId || ui.snap?.yunxiaoUserId || '',
+                  reclaimToSelf: true,
+                }, { skipUndo: true, customMsg: '已撤销转派，任务已收回待派发' });
+                if (ok) jumpToTask(taskId);
+              };
+              toastOpts = { onUndo, undoLabel: '撤销转派', durationMs: 8000 };
+            }
+          } else if (justReclaimedToInbox) {
+            baseMsg = opts.customMsg || '已收回给我，任务已回到「待派发」';
+          } else if (isAssigneeEdit && nextTask && nextTask.source === 'yunxiao' && req.assignee !== prevAssignee) {
+            if (isHandedOffTask(nextTask)) {
+              baseMsg = `已改派给「${targetName}」并同步云效`;
+            } else if (nextTask.handedOffTo) {
+              baseMsg = `已转派给「${targetName}」（任务保留在当前列表，可从顶部移入已转交）`;
+            }
+            if (!opts.skipUndo && prevAssignee) {
+              const undoReclaim = prevSnap.st !== 'archived' && !prevSnap.handedOffTo;
+              onUndo = () => saveInlineTaskPatch(taskId, {
+                assignee: prevAssignee,
+                assigneeId: prevAssigneeId,
+                reclaimToSelf: undoReclaim,
+              }, { skipUndo: true, customMsg: `已撤回处理人修改（恢复为「${prevAssignee}」）` });
+              toastOpts = { onUndo, undoLabel: '撤销转派', durationMs: 8000 };
+            }
+          } else if (!opts.skipUndo) {
             if (patch.due !== undefined && patch.due !== prevDue) {
               onUndo = () => saveInlineTaskPatch(taskId, { due: prevDue }, { skipUndo: true, customMsg: '已撤销截止时间修改' });
             } else if (patch.priority !== undefined && Number(patch.priority) !== prevPrio) {
@@ -23783,7 +23937,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               onUndo = () => saveInlineTaskPatch(taskId, { statusId: prevSt, statusName: prevStatusName }, { skipUndo: true, customMsg: '已撤销状态修改' });
             }
           }
-          toast(baseMsg, onUndo ? { onUndo } : undefined);
+          toast(baseMsg, toastOpts || (onUndo ? { onUndo } : undefined));
         }
         return true;
       } catch (err) {
@@ -24047,7 +24201,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     if (field === 'assignee') {
-      const members = meta?.members || [];
+      const myUID = String(ui.snap?.yunxiaoUserId || '').trim();
+      const myName = String(ui.snap?.yunxiaoUserName || '').trim();
+      const isSelfMember = m => (myUID && m.id && m.id.toLowerCase() === myUID.toLowerCase()) ||
+        (myName && m.name && m.name.toLowerCase() === myName.toLowerCase());
+      const rawMembers = [...(meta?.members || [])];
+      if (myName && !rawMembers.some(isSelfMember)) {
+        rawMembers.unshift({ id: myUID, name: myName, role: '本人' });
+      }
+      const members = rawMembers.sort((a, b) => (isSelfMember(b) ? 1 : 0) - (isSelfMember(a) ? 1 : 0));
       pop.innerHTML = `<div class="inline-pop-hd"><span>切换处理人</span><small>回车确认</small></div>
         <input class="native-input" id="inlineAsgSearch" style="height:26px;font-size:11.5px" value="${esc(t.sourceAssignee || '')}" placeholder="输入姓名搜索或直接回车..." />
         <div class="inline-pop-list" id="inlineAsgList"></div>`;
@@ -24059,13 +24221,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         listEl.innerHTML = filtered.length
           ? filtered.slice(0, 30).map(m => {
               const active = m.name === t.sourceAssignee;
-              return `<button type="button" class="inline-pop-opt ${active ? 'active' : ''}" data-pick-asg-name="${esc(m.name)}" data-pick-asg-id="${esc(m.id || '')}"><span>${esc(m.name)}</span><small>${esc(m.role || m.username || '')}</small></button>`;
+              const selfTag = isSelfMember(m) ? '本人' : (m.role || m.username || '');
+              return `<button type="button" class="inline-pop-opt ${active ? 'active' : ''}" data-pick-asg-name="${esc(m.name)}" data-pick-asg-id="${esc(m.id || '')}" data-pick-asg-self="${isSelfMember(m) ? '1' : '0'}"><span>${esc(m.name)}</span><small>${esc(selfTag)}</small></button>`;
             }).join('')
           : `<div style="font-size:11px;color:var(--text-3);padding:6px 4px">无匹配成员，按 Enter 直接填入</div>`;
         listEl.querySelectorAll('[data-pick-asg-name]').forEach(btn => {
           btn.onclick = () => {
             closeInlinePop();
-            saveInlineTaskPatch(taskId, { assignee: btn.dataset.pickAsgName, assigneeId: btn.dataset.pickAsgId });
+            const pickSelf = btn.dataset.pickAsgSelf === '1';
+            saveInlineTaskPatch(taskId, {
+              assignee: btn.dataset.pickAsgName,
+              assigneeId: btn.dataset.pickAsgId,
+              reclaimToSelf: pickSelf,
+            });
           };
         });
       };
@@ -24082,8 +24250,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ev.preventDefault();
             const val = inp.value.trim();
             const found = members.find(m => m.name === val || m.username === val);
+            const pickSelf = Boolean(found ? isSelfMember(found) : (myName && val.toLowerCase() === myName.toLowerCase()));
             closeInlinePop();
-            saveInlineTaskPatch(taskId, { assignee: val, assigneeId: found?.id || '' });
+            saveInlineTaskPatch(taskId, { assignee: val, assigneeId: found?.id || (pickSelf ? myUID : ''), reclaimToSelf: pickSelf });
           } else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeInlinePop(); }
         };
       }
@@ -24629,26 +24798,39 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return fin ? fin.id : statuses[0].id;
   }
 
+  function isYunxiaoDefectTask(t) {
+    if (!t) return false;
+    const cat = String(t.sourceCategory || '').toLowerCase();
+    const hay = `${t.srcLbl || ''} ${t.title || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
+    return cat === 'bug' || cat.includes('缺陷') || hay.includes('缺陷') || /\bbug\b/.test(hay);
+  }
+
   function populateCloseStatusOptions(t, statuses) {
     const sel = $('#ctTargetStatus');
     if (!sel) return;
     const isYunxiao = t.source === 'yunxiao';
-    const list = (statuses || []).length ? statuses : (isYunxiao ? [
+    const isBug = isYunxiao && isYunxiaoDefectTask(t);
+    const list = (statuses || []).length ? statuses : (isYunxiao ? (isBug ? [
       { id: '29', name: '已修复', final: true },
-      { id: '100011', name: '开发完成', final: true },
-      { id: '100014', name: '已完成', final: true },
       { id: '31', name: '暂不修复', final: true },
       { id: 'c54528171a62883a109da85d19', name: '无需修复', final: true },
       { id: 'a3b8a981c6846aaba83c05fb', name: '无法重现', final: true },
       { id: '141230', name: '已取消', final: true },
     ] : [
+      { id: '100011', name: '开发完成', final: true },
+      { id: '100014', name: '已完成', final: true },
+      { id: '141230', name: '已取消', final: true },
+    ]) : [
       { id: 'completed', name: '已完成' },
       { id: 'abandoned', name: '已放弃' },
     ]);
+    const curId = String(t.sourceStatusId || '').trim();
+    const curName = String(t.sourceStatus || '').trim();
     const defaultId = isYunxiao ? pickSmartYunxiaoStatusId(t, list) : 'completed';
     sel.innerHTML = list.map(s => {
+      const isCur = isYunxiao && ((curId && s.id === curId) || (curName && s.name === curName));
       const label = isYunxiao
-        ? `${s.name}${s.name === '已修复' ? '（缺陷推荐）' : ''}`
+        ? `${s.name}${isCur ? '（当前状态，不重复变更）' : (isBug && s.name === '已修复' ? '（缺陷推荐）' : '')}`
         : (s.id === 'completed' ? '已完成（打勾完成）' : s.name);
       return `<option value="${esc(s.id)}" data-st-name="${esc(s.name)}" ${s.id === defaultId ? 'selected' : ''}>${esc(label)}</option>`;
     }).join('');
@@ -24698,17 +24880,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function buildSubtaskStatusOptionsHTML(sub, statuses) {
     if (sub.src === 'yunxiao') {
-      const list = (statuses || []).length ? statuses : [
+      const isBug = isYunxiaoDefectTask(sub.taskObj || { srcLbl: sub.srcLbl, title: sub.title });
+      const list = (statuses || []).length ? statuses : (isBug ? [
         { id: '29', name: '已修复', final: true },
-        { id: '100011', name: '开发完成', final: true },
-        { id: '100014', name: '已完成', final: true },
         { id: '31', name: '暂不修复', final: true },
         { id: 'c54528171a62883a109da85d19', name: '无需修复', final: true },
         { id: 'a3b8a981c6846aaba83c05fb', name: '无法重现', final: true },
         { id: '141230', name: '已取消', final: true },
-      ];
+      ] : [
+        { id: '100011', name: '开发完成', final: true },
+        { id: '100014', name: '已完成', final: true },
+        { id: '141230', name: '已取消', final: true },
+      ]);
       const defId = pickSmartYunxiaoStatusId(sub.taskObj || { srcLbl: sub.srcLbl, title: sub.title }, list);
-      return list.map(s => `<option value="${esc(s.id)}" data-st-name="${esc(s.name)}" ${s.id === defId ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+      const curId = String(sub.taskObj?.sourceStatusId || '').trim();
+      const curName = String(sub.taskObj?.sourceStatus || sub.curSt || '').trim();
+      return list.map(s => {
+        const isCur = (curId && s.id === curId) || (curName && s.name === curName);
+        return `<option value="${esc(s.id)}" data-st-name="${esc(s.name)}" ${s.id === defId ? 'selected' : ''}>${esc(s.name)}${isCur ? '（当前）' : ''}</option>`;
+      }).join('');
     }
     if (sub.hasRemote) {
       return `<option value="completed" data-st-name="已完成" selected>已完成</option><option value="abandoned" data-st-name="已放弃">已放弃</option>`;
@@ -25109,14 +25299,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const repByKey = new Map();
       for (const s of batchYunxiaoSubs) {
         const real = (ui.snap?.tasks || []).find(x => x.id === s.id);
-        const key = `${real?.sourceProject || ''}|${real?.sourceCategory || real?.srcLbl || ''}`;
+        const key = `${real?.sourceProject || ''}|${real?.sourceWorkItemTypeId || real?.sourceCategory || real?.srcLbl || ''}`;
         if (!repByKey.has(key)) repByKey.set(key, s.id);
       }
       const allYxSubIds = batchYunxiaoSubs.map(s => s.id).slice(0, 10);
       const hydrateSubRowStatuses = () => {
         for (const sub of batchYunxiaoSubs) {
           const real = sub.taskObj;
-          const key = `${real?.sourceProject || ''}|${real?.sourceCategory || real?.srcLbl || ''}`;
+          const key = `${real?.sourceProject || ''}|${real?.sourceWorkItemTypeId || real?.sourceCategory || real?.srcLbl || ''}`;
           const repId = repByKey.get(key) || sub.id;
           const stList = ui.taskMetaCache[sub.id]?.statuses || ui.taskMetaCache[repId]?.statuses || [];
           if (!stList.length) continue;
@@ -29721,6 +29911,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.lastSidebarStructSig = '';
     }
     if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; ui.histAutoCollapsedSig = ''; }
+    else if (isHandedOffTask(item)) { ui.showHandedOff = true; }
     else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; }
     else if (item.st === 'shelved') { ui.showShelved = true; }
     else if (item.st === 'inbox') {

@@ -1319,6 +1319,12 @@ type YunxiaoAdapter struct {
 	curUserAt      time.Time
 }
 
+func (y *YunxiaoAdapter) cachedCurrentUser() (string, string) {
+	y.memberMu.Lock()
+	defer y.memberMu.Unlock()
+	return y.curUserID, y.curUserName
+}
+
 func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings) (string, string) {
 	y.memberMu.Lock()
 	if y.curUserID != "" && time.Since(y.curUserAt) < 30*time.Minute {
@@ -2431,6 +2437,17 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 		wfLoaded  bool
 	)
 
+	// 0. Warm cached current Yunxiao user in parallel when cold so assignee handoff & reclaim work at 0ms.
+	if cid, cname := y.cachedCurrentUser(); cid == "" && cname == "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			uCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_, _ = y.currentUser(uCtx, cfg)
+		}()
+	}
+
 	// 1. Comments (parallel)
 	wg.Add(1)
 	go func() {
@@ -2812,63 +2829,71 @@ func MergeMemberOptions(lists ...[]domain.TaskMemberOption) []domain.TaskMemberO
 
 // resolveTargetStatus resolves a Yunxiao workflow status ID/name, defaulting to 已修复 for defects
 // and 已完成/开发完成 for tasks/reqs instead of blindly forcing 已关闭 or a hardcoded status ID.
-func (y *YunxiaoAdapter) resolveTargetStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, targetStatusID, targetStatusName string) (string, string) {
+// It also reports alreadyAtTarget=true when the work item's live (or cached) status already matches
+// the resolved target so callers skip redundant yunxiao__update_work_item requests.
+func (y *YunxiaoAdapter) resolveTargetStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, targetStatusID, targetStatusName string) (string, string, bool) {
 	statusID := strings.TrimSpace(targetStatusID)
 	statusName := strings.TrimSpace(targetStatusName)
-	if meta, err := y.FetchTaskMeta(ctx, cfg, task); err == nil && len(meta.Statuses) > 0 {
-		matchedByID := false
-		if statusID != "" {
-			for _, st := range meta.Statuses {
-				if st.ID == statusID {
-					statusName = st.Name
-					matchedByID = true
-					break
-				}
-			}
-		}
-		if !matchedByID && statusName != "" {
-			// Match by requested status name in this work item's actual workflow (handles cross-type batch transitions)
-			for _, st := range meta.Statuses {
-				if strings.TrimSpace(st.Name) == statusName {
-					statusID = st.ID
-					statusName = st.Name
-					matchedByID = true
-					break
-				}
-			}
-		}
-		if !matchedByID {
-			statusID = ""
-			isBug := strings.Contains(strings.ToLower(task.SourceLabel+" "+task.Title+" "+strings.Join(task.Tags, " ")), "bug") ||
-				strings.Contains(task.SourceLabel+" "+task.Title+" "+strings.Join(task.Tags, " "), "缺陷")
-			for _, st := range meta.Statuses {
-				if st.Name == "已修复" {
-					isBug = true
-					break
-				}
-			}
-			prefs := []string{"已完成", "开发完成", "已修复", "待验收", "已解决", "已关闭"}
-			if isBug {
-				prefs = []string{"已修复", "待验证", "已解决", "已完成", "开发完成", "已关闭"}
-			}
-			for _, want := range prefs {
+	liveStatusID := ""
+	liveStatusName := ""
+	if meta, err := y.FetchTaskMeta(ctx, cfg, task); err == nil {
+		liveStatusID = strings.TrimSpace(meta.CurrentStatusID)
+		liveStatusName = strings.TrimSpace(meta.CurrentStatus)
+		if len(meta.Statuses) > 0 {
+			matchedByID := false
+			if statusID != "" {
 				for _, st := range meta.Statuses {
-					if strings.TrimSpace(st.Name) == want {
-						statusID = st.ID
+					if st.ID == statusID {
 						statusName = st.Name
+						matchedByID = true
 						break
 					}
 				}
-				if statusID != "" {
-					break
-				}
 			}
-			if statusID == "" {
+			if !matchedByID && statusName != "" {
+				// Match by requested status name in this work item's actual workflow (handles cross-type batch transitions)
 				for _, st := range meta.Statuses {
-					if st.Final {
+					if strings.TrimSpace(st.Name) == statusName {
 						statusID = st.ID
 						statusName = st.Name
+						matchedByID = true
 						break
+					}
+				}
+			}
+			if !matchedByID {
+				statusID = ""
+				isBug := strings.Contains(strings.ToLower(task.SourceLabel+" "+task.Title+" "+strings.Join(task.Tags, " ")), "bug") ||
+					strings.Contains(task.SourceLabel+" "+task.Title+" "+strings.Join(task.Tags, " "), "缺陷")
+				for _, st := range meta.Statuses {
+					if st.Name == "已修复" {
+						isBug = true
+						break
+					}
+				}
+				prefs := []string{"已完成", "开发完成", "已修复", "待验收", "已解决", "已关闭"}
+				if isBug {
+					prefs = []string{"已修复", "待验证", "已解决", "已完成", "开发完成", "已关闭"}
+				}
+				for _, want := range prefs {
+					for _, st := range meta.Statuses {
+						if strings.TrimSpace(st.Name) == want {
+							statusID = st.ID
+							statusName = st.Name
+							break
+						}
+					}
+					if statusID != "" {
+						break
+					}
+				}
+				if statusID == "" {
+					for _, st := range meta.Statuses {
+						if st.Final {
+							statusID = st.ID
+							statusName = st.Name
+							break
+						}
 					}
 				}
 			}
@@ -2890,7 +2915,11 @@ func (y *YunxiaoAdapter) resolveTargetStatus(ctx context.Context, cfg domain.App
 	if statusName == "" {
 		statusName = statusID
 	}
-	return statusID, statusName
+	curID := strings.TrimSpace(fallbackStr(liveStatusID, task.SourceStatusID))
+	curName := strings.TrimSpace(fallbackStr(liveStatusName, task.SourceStatus))
+	alreadyAtTarget := (curID != "" && statusID != "" && strings.EqualFold(curID, statusID)) ||
+		(curName != "" && statusName != "" && strings.EqualFold(curName, statusName))
+	return statusID, statusName, alreadyAtTarget
 }
 
 // isYunxiaoRecycledOrDeletedErr detects when a Yunxiao work item was already moved to the Recycle Bin or
@@ -2975,18 +3004,20 @@ func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSett
 			return "", "", fmt.Errorf("发表云效评论失败（%s）", humanizeYunxiaoErr(err))
 		}
 	}
-	closeStatusID, closeStatusName := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
-	if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
-		"organizationId": task.SourceOrgID,
-		"workItemId":     task.ExternalID,
-		"updateWorkItemFields": map[string]any{
-			"status": closeStatusID,
-		},
-	}); err != nil {
-		if isYunxiaoRecycledOrDeletedErr(err) {
-			return "recycled", "原平台已进回收站", nil
+	closeStatusID, closeStatusName, alreadyAtTarget := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
+	if !alreadyAtTarget {
+		if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+			"updateWorkItemFields": map[string]any{
+				"status": closeStatusID,
+			},
+		}); err != nil {
+			if isYunxiaoRecycledOrDeletedErr(err) {
+				return "recycled", "原平台已进回收站", nil
+			}
+			return "", "", fmt.Errorf("流转「%s」失败（%s）", closeStatusName, humanizeYunxiaoErr(err))
 		}
-		return "", "", fmt.Errorf("流转「%s」失败（%s）", closeStatusName, humanizeYunxiaoErr(err))
 	}
 	return closeStatusID, closeStatusName, nil
 }
@@ -3015,21 +3046,23 @@ func (y *YunxiaoAdapter) WritebackWithStatus(ctx context.Context, cfg domain.App
 		}
 	}
 
-	nextStatusID, nextStatusName := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
-	if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
-		"organizationId": task.SourceOrgID,
-		"workItemId":     task.ExternalID,
-		"updateWorkItemFields": map[string]any{
-			"status": nextStatusID,
-		},
-	}); err != nil {
-		if isYunxiaoRecycledOrDeletedErr(err) {
-			return "recycled", "原平台已进回收站", "原平台工作项已进回收站，已跳过远端回写并完成本地归档。", nil
+	nextStatusID, nextStatusName, alreadyAtTarget := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
+	if !alreadyAtTarget {
+		if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+			"updateWorkItemFields": map[string]any{
+				"status": nextStatusID,
+			},
+		}); err != nil {
+			if isYunxiaoRecycledOrDeletedErr(err) {
+				return "recycled", "原平台已进回收站", "原平台工作项已进回收站，已跳过远端回写并完成本地归档。", nil
+			}
+			if !commented {
+				return "", "", "", fmt.Errorf("流转「%s」失败（%s）", nextStatusName, humanizeYunxiaoErr(err))
+			}
+			return "", "", fmt.Sprintf("已发表云效评论，但自动流转「%s」失败，请按需在云效手工流转。", nextStatusName), nil
 		}
-		if !commented {
-			return "", "", "", fmt.Errorf("流转「%s」失败（%s）", nextStatusName, humanizeYunxiaoErr(err))
-		}
-		return "", "", fmt.Sprintf("已发表云效评论，但自动流转「%s」失败，请按需在云效手工流转。", nextStatusName), nil
 	}
 	return nextStatusID, nextStatusName, "", nil
 }

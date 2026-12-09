@@ -1115,6 +1115,24 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 	if title == "" {
 		return nil, errors.New("任务标题不能为空")
 	}
+	cfgPre, _ := s.store.LoadSettings(ctx)
+	yxMyUID, yxMyName := "", ""
+	if s.syncer != nil {
+		yxMyUID, yxMyName = s.syncer.CachedYunxiaoUser()
+		if yxMyUID == "" && yxMyName == "" && req.ReclaimToSelf {
+			uCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			yxMyUID, yxMyName = s.syncer.WarmYunxiaoUser(uCtx, cfgPre)
+			cancel()
+		}
+		if req.ReclaimToSelf {
+			if strings.TrimSpace(req.Assignee) == "" && yxMyName != "" {
+				req.Assignee = yxMyName
+			}
+			if strings.TrimSpace(req.AssigneeID) == "" && yxMyUID != "" {
+				req.AssigneeID = yxMyUID
+			}
+		}
+	}
 	var (
 		preEditSnap   domain.Task
 		statusChanged bool
@@ -1155,17 +1173,88 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 			}
 			cur.Progress = req.Progress
 		}
-		if strings.TrimSpace(req.Assignee) != "" || strings.TrimSpace(req.AssigneeID) != "" {
+		if strings.TrimSpace(req.Assignee) != "" || strings.TrimSpace(req.AssigneeID) != "" || req.ReclaimToSelf {
+			prevAsgName := strings.TrimSpace(cur.SourceAssignee)
+			prevAsgID := strings.TrimSpace(cur.SourceAssigneeID)
 			nextName := strings.TrimSpace(req.Assignee)
 			nextID := strings.TrimSpace(req.AssigneeID)
 			// Preserve existing AssigneeID if caller kept the same assignee name without resending ID.
 			if nextID == "" && nextName == cur.SourceAssignee && cur.SourceAssigneeID != "" {
 				nextID = cur.SourceAssigneeID
 			}
-			cur.SourceAssignee = nextName
-			cur.SourceAssigneeID = nextID
-			if cur.SourceAssignee == "" {
-				cur.SourceAssignee = cur.SourceAssigneeID
+			if nextName != "" || nextID != "" {
+				cur.SourceAssignee = nextName
+				cur.SourceAssigneeID = nextID
+				if cur.SourceAssignee == "" {
+					cur.SourceAssignee = cur.SourceAssigneeID
+				}
+			}
+			asgChanged := req.ReclaimToSelf ||
+				!strings.EqualFold(prevAsgName, cur.SourceAssignee) ||
+				(prevAsgID != "" && cur.SourceAssigneeID != "" && !strings.EqualFold(prevAsgID, cur.SourceAssigneeID))
+			if cur.Source == domain.SourceYunxiao && asgChanged {
+				scope := strings.ToLower(strings.TrimSpace(cfgPre.YunxiaoScope))
+				trackSelfHandoff := scope == "" || scope == "assigned_self" || scope == "both"
+				isMe := req.ReclaimToSelf ||
+					(yxMyUID != "" && cur.SourceAssigneeID != "" && strings.EqualFold(yxMyUID, cur.SourceAssigneeID)) ||
+					(yxMyName != "" && cur.SourceAssignee != "" && strings.EqualFold(yxMyName, cur.SourceAssignee) && (yxMyUID == "" || cur.SourceAssigneeID == ""))
+				isOther := false
+				if trackSelfHandoff && !isMe {
+					if yxMyUID != "" || yxMyName != "" {
+						isOther = true
+					} else if cur.Status == domain.StatusArchived && strings.TrimSpace(cur.HandedOffTo) != "" {
+						isOther = true
+					} else if cur.Status == domain.StatusInbox && strings.TrimSpace(cur.HandedOffTo) == "" && prevAsgName != "" && !strings.EqualFold(prevAsgName, cur.SourceAssignee) {
+						isOther = true
+					}
+				}
+				nowHandoff := time.Now().UTC()
+				if isMe {
+					cur.HandedOffTo = ""
+					cur.HandedOffToID = ""
+					cur.HandedOffAt = nil
+					if strings.Contains(cur.SourceUpdateMsg, "已转派") {
+						cur.SourceChanged = false
+						cur.SourceUpdateMsg = ""
+					}
+					if cur.Status == domain.StatusArchived && strings.TrimSpace(cur.ParentBatchID) == "" {
+						cur.Status = domain.StatusInbox
+						cur.ManuallyArchived = false
+						cur.CompletedAt = nil
+						cur.Phase = ""
+						cur.Stalled = false
+						cur.LastError = ""
+						cur.ActiveRunID = ""
+						cur.SessionID = ""
+						cur.OrcaPaneKey = ""
+						cur.OrcaSessionID = ""
+						cur.OrcaWorktreeID = ""
+						cur.OrcaResumeCmd = ""
+						cur.Detachable = false
+					}
+				} else if isOther {
+					cur.HandedOffTo = cur.SourceAssignee
+					cur.HandedOffToID = cur.SourceAssigneeID
+					cur.HandedOffAt = &nowHandoff
+					stLbl := fallbackStr(strings.TrimSpace(cur.SourceStatus), "处理中")
+					if cur.Status == domain.StatusInbox {
+						cur.Status = domain.StatusArchived
+						cur.ManuallyArchived = false
+						cur.Pinned = false
+						cur.Phase = "已转交给 " + cur.SourceAssignee
+						cur.SourceChanged = false
+						cur.SourceUpdateMsg = fmt.Sprintf("云效工作项已转派给「%s」（当前状态：%s），已移入已转交", cur.SourceAssignee, stLbl)
+						sources.AppendSourceNoticeEvent(cur, string(sources.RemoteStateReassigned), cur.SourceStatus, cur.SourceAssignee, cur.SourceUpdateMsg, false)
+					} else if cur.Status == domain.StatusArchived {
+						cur.ManuallyArchived = false
+						cur.Phase = "已转交给 " + cur.SourceAssignee
+						cur.SourceUpdateMsg = fmt.Sprintf("云效工作项已转派给「%s」（当前状态：%s），已移入已转交", cur.SourceAssignee, stLbl)
+					} else {
+						cur.SourceChanged = true
+						cur.SourceUpdateMsg = fmt.Sprintf("云效工作项已转派给「%s」（当前状态：%s），可移入已转交或撤回", cur.SourceAssignee, stLbl)
+						sources.AppendSourceNoticeEvent(cur, string(sources.RemoteStateReassigned), cur.SourceStatus, cur.SourceAssignee, cur.SourceUpdateMsg, false)
+					}
+				}
 			}
 		}
 		reqSID := strings.TrimSpace(req.StatusID)
@@ -1347,6 +1436,10 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		// Fast local-first path: SQLite is already durably committed; push remote Dida/Yunxiao updates
 		// asynchronously so due-date / priority / title / note edits feel instant (<2ms).
 		taskCopy := *updated
+		if taskCopy.Source == domain.SourceYunxiao {
+			// Status did not change on this async metadata edit; omit redundant status field on Yunxiao update.
+			taskCopy.SourceStatusID = ""
+		}
 		go func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -1408,7 +1501,10 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 	} else if statusChanged && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) && updated.Source != domain.SourceLocal && updated.ExternalID != "" && !sources.IsPureNativeDingTalk(*updated) {
 		// Explicit terminal status change via EditTask/Inspector: always sync completion/close via CloseRemoteTask
 		// (using official Dida365 complete_task / Yunxiao workflow transition) and record WritebackStatus for retryability!
-		rID, rName, wbErr := s.syncer.CloseRemoteTask(ctx, cfg, *updated, "", updated.SourceStatusID, updated.SourceStatus)
+		taskForClose := *updated
+		taskForClose.SourceStatusID = preEditSnap.SourceStatusID
+		taskForClose.SourceStatus = preEditSnap.SourceStatus
+		rID, rName, wbErr := s.syncer.CloseRemoteTask(ctx, cfg, taskForClose, "", updated.SourceStatusID, updated.SourceStatus)
 		if wbErr != nil {
 			_, _ = s.store.UpdateTask(ctx, updated.ID, func(cur *domain.Task) (bool, error) {
 				cur.WritebackStatus = domain.WritebackFailed
@@ -1436,9 +1532,15 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		if ref, rErr := s.store.GetTask(ctx, updated.ID); rErr == nil && ref != nil {
 			updated = ref
 		}
-	} else if wbErr := s.syncer.UpdateRemoteTask(ctx, cfg, *updated); wbErr != nil {
-		s.emit("state:changed", nil)
-		return updated, wbErr
+	} else {
+		syncTask := *updated
+		if !statusChanged && syncTask.Source == domain.SourceYunxiao {
+			syncTask.SourceStatusID = ""
+		}
+		if wbErr := s.syncer.UpdateRemoteTask(ctx, cfg, syncTask); wbErr != nil {
+			s.emit("state:changed", nil)
+			return updated, wbErr
+		}
 	}
 	// If user edited the due time on a local batch task, propagate the due-date change to its non-done Dida subtasks too.
 	if updated.Source == domain.SourceLocal && len(updated.Subtasks) > 0 && dueChanged {
@@ -5260,6 +5362,11 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		privNotice = privFn()
 	}
 
+	yxUID, yxUName := "", ""
+	if s.syncer != nil {
+		yxUID, yxUName = s.syncer.CachedYunxiaoUser()
+	}
+
 	return domain.Snapshot{
 		Tasks:             tasks,
 		Stations:          stations,
@@ -5275,6 +5382,8 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		InDND:             IsInDND(cfg, time.Now()),
 		RetentionDue:      int(s.retentionDue.Load()),
 		StartupRecovering: !s.desktopStartupReady.Load() && s.hasPendingDesktopRecovery(tasks),
+		YunxiaoUserID:     yxUID,
+		YunxiaoUserName:   yxUName,
 		StateVersion:      snapVer,
 	}, nil
 }
@@ -9140,7 +9249,24 @@ func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
 		prevStatus = cur.Status
 		archivedSubtasks = append([]domain.BatchSubtask(nil), cur.Subtasks...)
 		cur.Status = domain.StatusArchived
-		cur.ManuallyArchived = true
+		handedOffName := fallbackStr(strings.TrimSpace(cur.HandedOffTo), sources.ExtractHandedOffName(cur.SourceUpdateMsg))
+		if handedOffName != "" {
+			// Archiving a reassigned task moves it into「已转交」without setting ManuallyArchived,
+			// so if the colleague later reassigns it back to us, sync automatically restores it to inbox.
+			cur.HandedOffTo = handedOffName
+			if cur.HandedOffAt == nil {
+				hAt := time.Now().UTC()
+				cur.HandedOffAt = &hAt
+			}
+			cur.ManuallyArchived = false
+			cur.Phase = "已转交给 " + handedOffName
+		} else {
+			cur.ManuallyArchived = true
+			switch strings.TrimSpace(cur.Phase) {
+			case "待验收", "执行中", "排队中", "待确认", "等待拍板", "已暂停", "需要确认":
+				cur.Phase = ""
+			}
+		}
 		cur.Pinned = false
 		cur.ShelvedUntil = nil
 		cur.ScheduledDispatchAt = nil
@@ -9810,6 +9936,13 @@ func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus stri
 		cur.ManuallyArchived = false
 		cur.Phase = phase
 		if target == domain.StatusInbox {
+			cur.HandedOffTo = ""
+			cur.HandedOffToID = ""
+			cur.HandedOffAt = nil
+			if strings.Contains(cur.SourceUpdateMsg, "已转派") {
+				cur.SourceChanged = false
+				cur.SourceUpdateMsg = ""
+			}
 			cur.CompletedAt = nil
 			cur.ParentBatchID = ""
 			cur.ActiveRunID = ""

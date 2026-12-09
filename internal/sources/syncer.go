@@ -34,6 +34,46 @@ func NewSyncer(st *store.Store, adapters ...SourceAdapter) *Syncer {
 	}
 }
 
+// CachedYunxiaoUser returns the in-memory cached current Yunxiao user (ID, Name) with zero network latency.
+func (s *Syncer) CachedYunxiaoUser() (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	for _, a := range s.adapters {
+		if ya, ok := a.(*YunxiaoAdapter); ok {
+			return ya.cachedCurrentUser()
+		}
+	}
+	return "", ""
+}
+
+// WarmYunxiaoUser refreshes the cached current Yunxiao user when empty.
+func (s *Syncer) WarmYunxiaoUser(ctx context.Context, cfg domain.AppSettings) (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	for _, a := range s.adapters {
+		if ya, ok := a.(*YunxiaoAdapter); ok {
+			return ya.currentUser(ctx, cfg)
+		}
+	}
+	return "", ""
+}
+
+// ExtractHandedOffName extracts the colleague name from a legacy reassignment notice such as "已转派给「陈念鹏」".
+func ExtractHandedOffName(msg string) string {
+	idx := strings.Index(msg, "已转派给「")
+	if idx == -1 {
+		return ""
+	}
+	rest := msg[idx+len("已转派给「"):]
+	end := strings.Index(rest, "」")
+	if end <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
+}
+
 // SyncAll fetches all configured sources concurrently; a failure in one source never blocks others (§4.2).
 func (s *Syncer) SyncAll(ctx context.Context, cfg domain.AppSettings) []domain.SourceStatus {
 	sts, _ := s.SyncAllWithNew(ctx, cfg)
@@ -733,6 +773,8 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 
 		prevSrcStatus := strings.TrimSpace(cur.SourceStatus)
 		prevSrcStatusID := strings.TrimSpace(cur.SourceStatusID)
+		prevAssignee := strings.TrimSpace(cur.SourceAssignee)
+		prevAssigneeID := strings.TrimSpace(cur.SourceAssigneeID)
 		prevTitle := cur.Title
 		prevDue := cur.DueAt
 		prevDesc := cur.Description
@@ -816,20 +858,82 @@ func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, dom
 			cur.CompletedAt = &prev
 		}
 
-		// Restore auto-archived tasks (never user-manually-archived tasks!) if they match the user's widened source filter again
+		// Restore auto-archived OR previously handed-off tasks when they return to the user's open sync list
+		// (even if the user had manually archived them while they were assigned to a colleague!).
 		incStatus := inc.Status
 		if incStatus == "" {
 			incStatus = domain.StatusInbox
 		}
-		if cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && !cur.ManuallyArchived && incStatus == domain.StatusInbox {
+		lastEvtWasReassigned := len(cur.SourceEvents) > 0 && cur.SourceEvents[len(cur.SourceEvents)-1].Kind == string(RemoteStateReassigned)
+		incAssignee := strings.TrimSpace(inc.SourceAssignee)
+		incAssigneeID := strings.TrimSpace(inc.SourceAssigneeID)
+		assigneeSwitchedBack := (prevAssignee != "" && incAssignee != "" && !strings.EqualFold(prevAssignee, incAssignee)) ||
+			(prevAssigneeID != "" && incAssigneeID != "" && !strings.EqualFold(prevAssigneeID, incAssigneeID))
+		wasHandedOff := strings.TrimSpace(cur.HandedOffTo) != "" ||
+			strings.Contains(cur.SourceUpdateMsg, "已转派") ||
+			lastEvtWasReassigned ||
+			(cur.Status == domain.StatusArchived && assigneeSwitchedBack)
+
+		if cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && (!cur.ManuallyArchived || wasHandedOff) && incStatus == domain.StatusInbox {
+			fromColleague := fallbackStr(strings.TrimSpace(cur.HandedOffTo), ExtractHandedOffName(cur.SourceUpdateMsg))
+			if fromColleague == "" && prevAssignee != "" && !strings.EqualFold(prevAssignee, incAssignee) {
+				fromColleague = prevAssignee
+			}
 			cur.Status = domain.StatusInbox
+			cur.ManuallyArchived = false
 			cur.CompletedAt = nil
-			cur.SourceChanged = false
-			cur.SourceUpdateMsg = ""
+			cur.HandedOffTo = ""
+			cur.HandedOffToID = ""
+			cur.HandedOffAt = nil
+			cur.Phase = ""
+			cur.Stalled = false
+			cur.LastError = ""
+			cur.ActiveRunID = ""
+			cur.SessionID = ""
+			cur.OrcaPaneKey = ""
+			cur.OrcaSessionID = ""
+			cur.OrcaWorktreeID = ""
+			cur.OrcaResumeCmd = ""
+			cur.Detachable = false
+			cur.WritebackStatus = domain.WritebackNone
+			cur.WritebackError = ""
+			cur.WritebackKey = ""
+			if wasHandedOff {
+				stLbl := fallbackStr(strings.TrimSpace(inc.SourceStatus), "待处理")
+				if fromColleague != "" {
+					cur.SourceUpdateMsg = fmt.Sprintf("已由「%s」重新转派给你（当前状态：%s），已自动重新收入待派发", fromColleague, stLbl)
+				} else {
+					cur.SourceUpdateMsg = fmt.Sprintf("任务已重新转派给你（当前状态：%s），已自动重新收入待派发", stLbl)
+				}
+				cur.SourceChanged = true
+				AppendSourceNoticeEvent(cur, "reassigned_back", inc.SourceStatus, cur.SourceAssignee, cur.SourceUpdateMsg, false)
+			} else {
+				cur.SourceChanged = false
+				cur.SourceUpdateMsg = ""
+			}
 			if cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd {
 				cur.Release.Blocked = true
 				cur.Release.BlockedReason = "任务已重新进入待派发"
 				cur.Release.UpdatedAt = now
+			}
+		} else if cur.Status != domain.StatusArchived && incStatus == domain.StatusInbox && (strings.TrimSpace(cur.HandedOffTo) != "" || strings.Contains(cur.SourceUpdateMsg, "已转派")) {
+			// Task was previously flagged as reassigned while active, and is now back in the user's open list.
+			fromColleague := fallbackStr(strings.TrimSpace(cur.HandedOffTo), ExtractHandedOffName(cur.SourceUpdateMsg))
+			cur.HandedOffTo = ""
+			cur.HandedOffToID = ""
+			cur.HandedOffAt = nil
+			if cur.Status == domain.StatusInbox {
+				cur.SourceChanged = false
+				cur.SourceUpdateMsg = ""
+			} else {
+				stLbl := fallbackStr(strings.TrimSpace(inc.SourceStatus), "待处理")
+				if fromColleague != "" {
+					cur.SourceUpdateMsg = fmt.Sprintf("已由「%s」重新转派给你（当前状态：%s）", fromColleague, stLbl)
+				} else {
+					cur.SourceUpdateMsg = fmt.Sprintf("任务已重新转派给你（当前状态：%s）", stLbl)
+				}
+				cur.SourceChanged = true
+				AppendSourceNoticeEvent(cur, "reassigned_back", inc.SourceStatus, cur.SourceAssignee, cur.SourceUpdateMsg, false)
 			}
 		} else if cur.Status == domain.StatusInbox && !cur.ManuallyReopened && (incStatus == domain.StatusDone || incStatus == domain.StatusCancelled) {
 			cur.EndedFrom = cur.Status
@@ -1332,6 +1436,14 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 			case RemoteStateDeleted:
 				t.SourceUpdateMsg = fmt.Sprintf("%s已删除该任务（或已移入回收站），已自动归档", src)
 			case RemoteStateReassigned:
+				handoffAt := time.Now().UTC()
+				t.ManuallyArchived = false
+				t.HandedOffTo = fallbackStr(strings.TrimSpace(info.Assignee), strings.TrimSpace(info.AssigneeID))
+				t.HandedOffToID = strings.TrimSpace(info.AssigneeID)
+				t.HandedOffAt = &handoffAt
+				if t.HandedOffTo != "" {
+					t.Phase = "已转交给 " + t.HandedOffTo
+				}
 				t.SourceUpdateMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），已自动移出待办", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
 			case RemoteStateFiltered:
 				reason := fallbackStr(info.Reason, fmt.Sprintf("当前状态「%s」不在同步筛选范围内", fallbackStr(info.StatusName, "未匹配")))
@@ -1359,6 +1471,10 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 					nextMsg = fmt.Sprintf("%s已删除该任务（或已移入回收站），建议中止并归档", src)
 				}
 			case RemoteStateReassigned:
+				handoffAt := time.Now().UTC()
+				t.HandedOffTo = fallbackStr(strings.TrimSpace(info.Assignee), strings.TrimSpace(info.AssigneeID))
+				t.HandedOffToID = strings.TrimSpace(info.AssigneeID)
+				t.HandedOffAt = &handoffAt
 				nextMsg = fmt.Sprintf("%s已转派给「%s」（当前状态：%s），建议确认是否中止或归档", src, info.Assignee, fallbackStr(info.StatusName, "处理中"))
 			case RemoteStateFiltered:
 				// Still open & assigned to me, only excluded by Settings filter: update status silently unless status changed meaningfully

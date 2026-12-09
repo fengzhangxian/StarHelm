@@ -611,6 +611,90 @@ func TestGetTaskDetailHydratesArchivedTask(t *testing.T) {
 	}
 }
 
+func TestYunxiaoHandoffEditReclaimAndArchive(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	svc := NewService(st, sched, nil, nil, true)
+
+	yxTask := domain.Task{
+		ID:               "yx_handoff_1",
+		Source:           domain.SourceYunxiao,
+		SourceLabel:      "云效 · WTFP-9901",
+		ExternalID:       "ext_9901",
+		Title:            "云效转派与收回测试",
+		Status:           domain.StatusInbox,
+		SourceStatus:     "待确认",
+		SourceAssignee:   "冯彰显",
+		SourceAssigneeID: "u_me",
+	}
+	if err := st.SaveTask(ctx, yxTask); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	// 1. Reassigning an inbox Yunxiao task to a colleague moves it immediately to「已转交」(StatusArchived, ManuallyArchived=false).
+	res1 := mustCall(t, svc, ctx, "editTask", map[string]any{
+		"taskId": yxTask.ID, "title": yxTask.Title, "description": "",
+		"assignee": "陈念鹏", "assigneeId": "u_chen", "lean": true, "asyncSync": true,
+	}).(map[string]any)
+	t1 := res1["task"].(*domain.Task)
+	if t1.Status != domain.StatusArchived || t1.ManuallyArchived || t1.HandedOffTo != "陈念鹏" || t1.Phase != "已转交给 陈念鹏" {
+		t.Fatalf("expected immediate handoff to archived+HandedOffTo, got st=%s manual=%v handoff=%q phase=%q",
+			t1.Status, t1.ManuallyArchived, t1.HandedOffTo, t1.Phase)
+	}
+
+	// 2. Fixing a wrong colleague while in「已转交」updates HandedOffTo cleanly.
+	res2 := mustCall(t, svc, ctx, "editTask", map[string]any{
+		"taskId": yxTask.ID, "title": yxTask.Title, "description": "",
+		"assignee": "李四", "assigneeId": "u_lisi", "lean": true, "asyncSync": true,
+	}).(map[string]any)
+	t2 := res2["task"].(*domain.Task)
+	if t2.Status != domain.StatusArchived || t2.HandedOffTo != "李四" || t2.Phase != "已转交给 李四" {
+		t.Fatalf("expected updated handoff target 李四, got st=%s handoff=%q phase=%q", t2.Status, t2.HandedOffTo, t2.Phase)
+	}
+
+	// 3. Reclaiming back to self restores StatusInbox in one step and clears handoff metadata.
+	res3 := mustCall(t, svc, ctx, "editTask", map[string]any{
+		"taskId": yxTask.ID, "title": yxTask.Title, "description": "",
+		"assignee": "冯彰显", "assigneeId": "u_me", "reclaimToSelf": true, "lean": true, "asyncSync": true,
+	}).(map[string]any)
+	t3 := res3["task"].(*domain.Task)
+	if t3.Status != domain.StatusInbox || t3.HandedOffTo != "" || t3.Phase != "" || strings.Contains(t3.SourceUpdateMsg, "已转派") {
+		t.Fatalf("expected reclaim back to inbox cleanly, got st=%s handoff=%q phase=%q msg=%q",
+			t3.Status, t3.HandedOffTo, t3.Phase, t3.SourceUpdateMsg)
+	}
+
+	// 4. Archiving a review task that was reassigned moves it into「已转交」with ManuallyArchived=false and no stale "待验收" phase.
+	revTask := domain.Task{
+		ID:              "yx_review_handoff",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "ext_9902",
+		Title:           "待验收已转派任务",
+		Status:          domain.StatusReview,
+		Phase:           "待验收",
+		SourceAssignee:  "陈念鹏",
+		SourceUpdateMsg: "云效工作项已转派给「陈念鹏」（当前状态：待确认），建议确认是否中止或归档",
+		SourceChanged:   true,
+	}
+	if err := st.SaveTask(ctx, revTask); err != nil {
+		t.Fatalf("SaveTask review: %v", err)
+	}
+	mustCall(t, svc, ctx, "archiveTask", map[string]any{"taskId": revTask.ID})
+	archGot, err := st.GetTask(ctx, revTask.ID)
+	if err != nil || archGot == nil {
+		t.Fatalf("GetTask archived review: %v", err)
+	}
+	if archGot.Status != domain.StatusArchived || archGot.ManuallyArchived || archGot.HandedOffTo != "陈念鹏" || archGot.Phase != "已转交给 陈念鹏" {
+		t.Fatalf("expected archived review handoff to clear stale phase & keep ManuallyArchived=false, got st=%s manual=%v handoff=%q phase=%q",
+			archGot.Status, archGot.ManuallyArchived, archGot.HandedOffTo, archGot.Phase)
+	}
+}
+
 func mustCall(t *testing.T, svc *Service, ctx context.Context, action string, payload any) any {
 	t.Helper()
 	res, err := svc.Call(ctx, action, mustMarshal(payload))

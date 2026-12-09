@@ -260,10 +260,11 @@ type TaskEditRequest struct {
 	Due          string   `json:"due,omitempty"`
 	Priority     int      `json:"priority"`
 	Tags         []string `json:"tags,omitempty"`
-	Assignee     string   `json:"assignee,omitempty"`
-	AssigneeID   string   `json:"assigneeId,omitempty"`
-	StatusID     string   `json:"statusId,omitempty"`
-	StatusName   string   `json:"statusName,omitempty"`
+	Assignee        string   `json:"assignee,omitempty"`
+	AssigneeID      string   `json:"assigneeId,omitempty"`
+	ReclaimToSelf   bool     `json:"reclaimToSelf,omitempty"`
+	StatusID        string   `json:"statusId,omitempty"`
+	StatusName      string   `json:"statusName,omitempty"`
 	Progress        int      `json:"progress,omitempty"`
 	HasProgress     bool     `json:"hasProgress,omitempty"`
 	AsyncRemoteSync bool     `json:"asyncSync,omitempty"`
@@ -339,7 +340,10 @@ type Task struct {
 	ScheduledDispatchAt *time.Time       `json:"scheduledDispatchAt,omitempty"`
 	ScheduledDispatch   *DispatchRequest `json:"scheduledDispatch,omitempty"`
 	Pinned              bool             `json:"pinned,omitempty"`
-	ManuallyArchived bool            `json:"manuallyArchived,omitempty"`
+	ManuallyArchived    bool             `json:"manuallyArchived,omitempty"`
+	HandedOffTo         string           `json:"handedOffTo,omitempty"`
+	HandedOffToID       string           `json:"handedOffToId,omitempty"`
+	HandedOffAt         *time.Time       `json:"handedOffAt,omitempty"`
 	QueueOrder       int             `json:"queueOrder"`
 	StationID       StationID       `json:"bay,omitempty"`
 	StationName     string          `json:"bayName,omitempty"`
@@ -853,6 +857,8 @@ type Snapshot struct {
 	InDND             bool                    `json:"inDnd"`
 	RetentionDue      int                     `json:"retentionDue"`
 	StartupRecovering bool                    `json:"startupRecovering,omitempty"`
+	YunxiaoUserID     string                  `json:"yunxiaoUserId,omitempty"`
+	YunxiaoUserName   string                  `json:"yunxiaoUserName,omitempty"`
 	StateVersion      uint64                  `json:"stateVersion"`
 }
 

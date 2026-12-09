@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2227,5 +2228,188 @@ func TestYunxiaoOfficialMCPDirectAndPrefixAdaptation(t *testing.T) {
 	}
 	if len(calls) != 3 || calls[0] != "get_current_organization_info" || calls[1] != "yunxiao__get_current_organization_info" || calls[2] != "yunxiao__get_current_organization_info" {
 		t.Fatalf("expected [unprefixed, prefixed, cached-prefixed] calls, got %+v", calls)
+	}
+}
+
+func TestSyncReassignedBackRestoresManuallyArchivedTask(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	// Reproduce WTFP-1537: user ran it on Orca (phase="待验收"), AI reassigned to 陈念鹏,
+	// user manually archived it (ManuallyArchived=true), and later 陈念鹏 reassigned it BACK to 冯彰显.
+	// Even if a prior sync had already overwritten SourceAssignee="冯彰显" while leaving the old
+	// "已转派给「陈念鹏」" notice & archived status, the next sync must auto-restore it cleanly!
+	seed := []domain.Task{
+		{
+			ID:               "t_reassigned_back",
+			Source:           domain.SourceYunxiao,
+			ExternalID:       "ext_1537",
+			Title:            "V1.2正式版-一直无法保存及发布作品",
+			Status:           domain.StatusArchived,
+			ManuallyArchived: true,
+			Phase:            "待验收",
+			StationID:        domain.StationOrca,
+			SessionID:        "orca_old_session",
+			SourceStatus:     "待确认",
+			SourceAssignee:   "冯彰显",
+			SourceUpdateMsg:  "云效工作项已转派给「陈念鹏」（当前状态：待确认），建议确认是否中止或归档",
+			SourceChanged:    true,
+			CreatedAt:        now.Add(-24 * time.Hour),
+			UpdatedAt:        now.Add(-2 * time.Hour),
+		},
+		{
+			ID:               "t_normal_manual_archive",
+			Source:           domain.SourceYunxiao,
+			ExternalID:       "ext_manual_only",
+			Title:            "普通手动归档任务",
+			Status:           domain.StatusArchived,
+			ManuallyArchived: true,
+			SourceStatus:     "待确认",
+			SourceAssignee:   "冯彰显",
+			CreatedAt:        now.Add(-24 * time.Hour),
+			UpdatedAt:        now.Add(-2 * time.Hour),
+		},
+	}
+	for _, tk := range seed {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask(%s): %v", tk.ID, err)
+		}
+	}
+
+	adapter := &fakeAdapter{
+		id:   "yunxiao",
+		name: "云效工作项",
+		items: []domain.Task{
+			{
+				Source:         domain.SourceYunxiao,
+				ExternalID:     "ext_1537",
+				Title:          "V1.2正式版-一直无法保存及发布作品",
+				Status:         domain.StatusInbox,
+				SourceStatus:   "待确认",
+				SourceAssignee: "冯彰显",
+			},
+			{
+				Source:         domain.SourceYunxiao,
+				ExternalID:     "ext_manual_only",
+				Title:          "普通手动归档任务",
+				Status:         domain.StatusInbox,
+				SourceStatus:   "待确认",
+				SourceAssignee: "冯彰显",
+			},
+		},
+	}
+	syncer := NewSyncer(st, adapter)
+	if _, _, ok := syncer.SyncByIDWithNew(ctx, domain.AppSettings{}, "yunxiao"); !ok {
+		t.Fatalf("SyncByIDWithNew returned ok=false")
+	}
+
+	gotBack, err := st.GetTask(ctx, "t_reassigned_back")
+	if err != nil || gotBack == nil {
+		t.Fatalf("GetTask(t_reassigned_back): %v", err)
+	}
+	if gotBack.Status != domain.StatusInbox {
+		t.Fatalf("expected reassigned-back task to auto-restore to inbox, got %s", gotBack.Status)
+	}
+	if gotBack.ManuallyArchived || gotBack.Phase != "" || gotBack.SessionID != "" || gotBack.HandedOffTo != "" {
+		t.Fatalf("expected stale archive/session/phase cleared, got manual=%v phase=%q sid=%q handedOff=%q",
+			gotBack.ManuallyArchived, gotBack.Phase, gotBack.SessionID, gotBack.HandedOffTo)
+	}
+	if !strings.Contains(gotBack.SourceUpdateMsg, "陈念鹏") || !strings.Contains(gotBack.SourceUpdateMsg, "重新转派给你") {
+		t.Fatalf("expected fresh reassigned-back notice, got %q", gotBack.SourceUpdateMsg)
+	}
+
+	gotManual, err := st.GetTask(ctx, "t_normal_manual_archive")
+	if err != nil || gotManual == nil {
+		t.Fatalf("GetTask(t_normal_manual_archive): %v", err)
+	}
+	if gotManual.Status != domain.StatusArchived {
+		t.Fatalf("expected ordinary manually-archived task to stay archived, got %s", gotManual.Status)
+	}
+}
+
+func TestYunxiaoCloseSkipsUpdateWhenStatusAlreadyMatches(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu          sync.Mutex
+		updateCalls int
+		cmtCalls    int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess-same-st")
+		if req.Method == "initialize" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+			return
+		}
+		name := strAny(req.Params["name"])
+		switch {
+		case strings.HasSuffix(name, "get_work_item"):
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"id\":\"wi_1\",\"status\":{\"id\":\"100011\",\"name\":\"开发完成\"},\"workitemType\":{\"id\":\"wt_req\"}}"}]}}`))
+		case strings.HasSuffix(name, "get_work_item_workflow"):
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"statuses\":[{\"id\":\"100010\",\"name\":\"开发中\"},{\"id\":\"100011\",\"name\":\"开发完成\"},{\"id\":\"100014\",\"name\":\"已完成\"}]}"}]}}`))
+		case strings.HasSuffix(name, "create_work_item_comment"):
+			mu.Lock()
+			cmtCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"id\":\"cmt_1\"}"}]}}`))
+		case strings.HasSuffix(name, "update_work_item"):
+			mu.Lock()
+			updateCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{}"}]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	ya := &YunxiaoAdapter{}
+	cfg := domain.AppSettings{YunxiaoEndpoint: srv.URL, YunxiaoToken: "tok"}
+	task := domain.Task{
+		ID:                   "t_same_st",
+		Source:               domain.SourceYunxiao,
+		ExternalID:           "wi_1",
+		SourceOrgID:          "org_1",
+		SourceProjectID:      "proj_1",
+		SourceWorkItemTypeID: "wt_req",
+		SourceStatusID:       "100011",
+		SourceStatus:         "开发完成",
+	}
+
+	// 1. Target status equals live status ("开发完成"): comment posts, update_work_item is SKIPPED!
+	rid, rname, err := ya.CloseRemoteTask(ctx, cfg, task, "已完成验收", "100011", "开发完成")
+	if err != nil || rid != "100011" || rname != "开发完成" {
+		t.Fatalf("CloseRemoteTask same-status failed: rid=%q rname=%q err=%v", rid, rname, err)
+	}
+	if cmtCalls != 1 || updateCalls != 0 {
+		t.Fatalf("expected 1 comment and 0 status updates when already at target status, got cmt=%d update=%d", cmtCalls, updateCalls)
+	}
+
+	// 2. WritebackWithStatus same status: also skips update_work_item!
+	_, _, _, err = ya.WritebackWithStatus(ctx, cfg, task, "", "100011", "开发完成")
+	if err != nil {
+		t.Fatalf("WritebackWithStatus same-status failed: %v", err)
+	}
+	if updateCalls != 0 {
+		t.Fatalf("expected 0 status updates on WritebackWithStatus same-status, got %d", updateCalls)
+	}
+
+	// 3. Target status differs ("已完成"): DOES call update_work_item!
+	rid2, rname2, err := ya.CloseRemoteTask(ctx, cfg, task, "", "100014", "已完成")
+	if err != nil || rid2 != "100014" || rname2 != "已完成" {
+		t.Fatalf("CloseRemoteTask different-status failed: rid=%q rname=%q err=%v", rid2, rname2, err)
+	}
+	if updateCalls != 1 {
+		t.Fatalf("expected 1 status update when status differs, got %d", updateCalls)
 	}
 }

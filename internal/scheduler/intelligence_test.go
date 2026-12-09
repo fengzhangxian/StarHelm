@@ -1288,3 +1288,31 @@ func TestRecommendTaskBatchesExcludesSplitParents(t *testing.T) {
 		t.Fatalf("unexpected selected batch tasks: %v", seenSel)
 	}
 }
+
+func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
+	parent := domain.Task{
+		Title:       "作品质量分层筛选",
+		SourceLabel: "云效 · WTFP-1528",
+		SourceURL:   "https://devops.aliyun.com/org/workitem/1528",
+	}
+	item := domain.SubtaskSplitItem{
+		Role:        "app",
+		RoleLabel:   "APP 客户端",
+		ServiceName: "OONA iOS",
+		Rationale:   "因为需要客户端支持",
+	}
+	md := intelBuildYunxiaoSubtaskMarkdown(parent, item, "列表页加一下质量分层筛选，对接后端新字段。\n\n验收要点：\n- 切换筛选条件列表数据正常刷新")
+	if strings.Contains(md, "拆分依据") || strings.Contains(md, "协作角色") {
+		t.Fatalf("split subtask markdown should not include stiff 拆分依据/协作角色 headers, got:\n%s", md)
+	}
+	if !strings.Contains(md, "原需求：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)") {
+		t.Fatalf("expected concise 原需求 link, got:\n%s", md)
+	}
+	// Verify cross-device parent serial extraction still matches BOTH new and legacy formats.
+	if m := smartParentRefDescRe.FindStringSubmatch(md); len(m) < 2 || m[1] != "WTFP-1528" {
+		t.Fatalf("smartParentRefDescRe failed to match new markdown format: %v", m)
+	}
+	if m := smartParentRefDescRe.FindStringSubmatch("> **关联原需求**：[云效 · WTFP-3002 标题](https://example.com)"); len(m) < 2 || m[1] != "WTFP-3002" {
+		t.Fatalf("smartParentRefDescRe failed to match legacy markdown format: %v", m)
+	}
+}

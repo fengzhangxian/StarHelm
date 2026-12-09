@@ -611,9 +611,9 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 			fullDesc := desc
 			if acc != "" {
 				if fullDesc != "" {
-					fullDesc += "\n\n验收标准：\n" + acc
+					fullDesc += "\n\n验收要点：\n" + acc
 				} else {
-					fullDesc = "验收标准：\n" + acc
+					fullDesc = "验收要点：\n" + acc
 				}
 			}
 			yxDesc := intelBuildYunxiaoSubtaskMarkdown(*parent, it, fullDesc)
@@ -1430,9 +1430,9 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 	fullDesc := ch.Description
 	if ch.Acceptance != "" {
 		if fullDesc != "" {
-			fullDesc += "\n\n验收标准：\n" + ch.Acceptance
+			fullDesc += "\n\n验收要点：\n" + ch.Acceptance
 		} else {
-			fullDesc = "验收标准：\n" + ch.Acceptance
+			fullDesc = "验收要点：\n" + ch.Acceptance
 		}
 	}
 	yxDesc := intelBuildYunxiaoSubtaskMarkdown(*parent, domain.SubtaskSplitItem{
@@ -2514,16 +2514,16 @@ func intelBuildSplitPromptWithContext(task domain.Task, mode string, cfg domain.
 		return intelBuildSplitPrompt(task)
 	}
 	var b strings.Builder
-	b.WriteString("请作为研发技术负责人，分析下面的产品需求，识别真实涉及的职能角色（APP 开发、算法支持、后端自己负责的服务、后端其他服务、前端/Web 等），拆解为边界清晰、可独立落地验收的 1~6 个子任务，并标注合理的先后依赖关系。\n\n")
-	b.WriteString("【合理拆分铁律】\n")
-	b.WriteString("1. 绝不为了凑数硬拆：只有需求文本明确或强暗示需要某端/某职能改动时，才生成该角色子任务（例如纯后端需求不要生造 APP 或算法任务；常规提测回归不要单独拆 `qa`，仅当需求明确要求专项测试开发/自动化框架建设时才拆 `qa`）。\n")
-	b.WriteString("2. 仅本人开发的单人需求直接给 1 条：如果只需当前用户自己独立完成后端开发、不涉及任何其他同事协作，请只输出 1 条 `backend_self`（`ownerScope: \"self\"`），并在 rationale 中说明「仅本人开发，可直接用原需求单」。\n")
+	b.WriteString("请站在当前开发者本人的视角，帮我把下面的产品需求拆解为边界清晰、可独立推进的 1~6 个子任务，并标注合理的先后依赖关系。\n\n")
+	b.WriteString("【拆分原则与文案口吻】\n")
+	b.WriteString("1. 绝不为了凑数硬拆：只有需求明确或强暗示需要某端/某职能改动时，才拆出该角色子任务（例如纯后端需求不要生造 APP 或算法任务；常规提测回归不要单独拆 `qa`，仅当明确要求专项测试开发/自动化框架建设时才拆 `qa`）。\n")
+	b.WriteString("2. 仅本人开发的单人需求直接给 1 条：如果只需我自己完成后端开发、不涉及其他同事协作，请只输出 1 条 `backend_self`（`ownerScope: \"self\"`），并在顶层 rationale 里简单说明「我自己这边单人开发就行，直接用原需求单即可」。\n")
 	b.WriteString("3. 清晰区分归属：role 仅限 `app`、`algorithm`、`backend_self`、`backend_other`、`frontend`、`qa`；其中 ownerScope：`backend_self` 为 `self`，其余协作角色为 `other`。\n")
 	b.WriteString("4. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
-	b.WriteString("5. 每条子任务必须写明输入/输出契约（如接口入参出参、数据口径、UI 入口位置）、验收标准，以及一句简洁的拆分理由（rationale）。\n")
-	b.WriteString("6. 依赖关系要准确：例如 APP 通常依赖后端接口（dependsOnIndex 指向后端下标），后端若依赖算法模型/接口则指向算法下标；可并行开发则 dependsOnIndex 为 -1。\n\n")
+	b.WriteString("5. 文案一定要自然、简明、清晰，用「我」直接给同事或自己拉子单的日常口吻来写：直接讲清楚要改什么、接口/字段怎么对接、完成后怎么核对即可；不要写「拆分依据」「根据需求分析」「为了支撑…」这类生硬套话或官话，不要堆砌多余铺垫。\n")
+	b.WriteString("6. 依赖关系要准确：例如 APP 通常依赖后端接口（dependsOnIndex 指向后端下标），后端若依赖算法接口则指向算法下标；可并行开发则 dependsOnIndex 为 -1。\n\n")
 	b.WriteString("请只输出严格合法的 JSON 对象：\n")
-	b.WriteString(`{"rationale":"一句话整体拆解思路","items":[{"role":"app|algorithm|backend_self|backend_other|frontend|qa","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","title":"简洁明确的子任务标题（含端/模块前缀）","description":"具体实施范围、上下游接口/数据契约","acceptance":"明确验收标准","rationale":"为什么需要拆出该角色子任务","dependsOnIndex":-1,"workitemCategory":"Task"}]}` + "\n\n")
+	b.WriteString(`{"rationale":"一句话简短说明整体拆分思路","items":[{"role":"app|algorithm|backend_self|backend_other|frontend|qa","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","title":"简洁明确的子任务标题（含端/模块前缀）","description":"用我本人的口吻简明写清楚要做什么、涉及的接口或数据对齐点（2~4句或简短要点，不要写依据/套话）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"","dependsOnIndex":-1,"workitemCategory":"Task"}]}` + "\n\n")
 
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
@@ -2586,9 +2586,9 @@ func intelBuildSplitPromptWithContext(task domain.Task, mode string, cfg domain.
 
 func intelBuildSplitPrompt(task domain.Task) string {
 	var b strings.Builder
-	b.WriteString("请将以下研发任务拆分为 2~5 个边界清晰、可独立验收的子任务，并合理标注依赖顺序。\n")
+	b.WriteString("请以我本人的日常研发口吻，把下面的任务拆成 2~5 个清晰、好落地的子任务，并标好先后顺序。文案要自然、简明、直接说清楚做什么和怎么验，不要写「拆分依据」「根据分析」这类生硬套话。\n")
 	b.WriteString("要求只输出严格合法的 JSON 对象：\n")
-	b.WriteString(`{"rationale":"一句话拆分思路","items":[{"title":"子任务标题（简洁）","description":"具体实施范围","acceptance":"明确验收标准","dependsOnIndex":-1}]}` + "\n")
+	b.WriteString(`{"rationale":"一句话简短说明拆分思路","items":[{"title":"子任务标题（简洁）","description":"简明写清楚要做什么（自然口吻）","acceptance":"具体的核对要点（简明，可留空）","dependsOnIndex":-1}]}` + "\n")
 	b.WriteString("其中 dependsOnIndex 为 -1 表示可并行无前置依赖，为 0..i-1 表示依赖前面对应下标的子任务。\n\n")
 	b.WriteString("任务标题：" + strings.TrimSpace(task.Title) + "\n")
 	if task.SourceProject != "" {
@@ -2943,29 +2943,21 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 	}
 }
 
-func intelBuildYunxiaoSubtaskMarkdown(parent domain.Task, item domain.SubtaskSplitItem, body string) string {
+func intelBuildYunxiaoSubtaskMarkdown(parent domain.Task, _ domain.SubtaskSplitItem, body string) string {
 	var b strings.Builder
 	parentRef := strings.TrimSpace(parent.Title)
-	if strings.TrimSpace(parent.SourceLabel) != "" {
-		parentRef = strings.TrimSpace(parent.SourceLabel) + " · " + parentRef
-	}
-	if strings.TrimSpace(parent.SourceURL) != "" {
-		b.WriteString(fmt.Sprintf("> **关联原需求**：[%s](%s)\n", parentRef, strings.TrimSpace(parent.SourceURL)))
-	} else if parentRef != "" {
-		b.WriteString(fmt.Sprintf("> **关联原需求**：%s\n", parentRef))
-	}
-	roleLbl := intelFallbackStr(strings.TrimSpace(item.RoleLabel), intelSplitRoleLabel(item.Role))
-	if roleLbl != "" {
-		if strings.TrimSpace(item.ServiceName) != "" {
-			b.WriteString(fmt.Sprintf("> **协作角色**：%s（%s）\n", roleLbl, strings.TrimSpace(item.ServiceName)))
-		} else {
-			b.WriteString(fmt.Sprintf("> **协作角色**：%s\n", roleLbl))
+	if lbl := strings.TrimSpace(parent.SourceLabel); lbl != "" {
+		lbl = strings.TrimPrefix(lbl, "云效 · ")
+		lbl = strings.TrimSpace(lbl)
+		if lbl != "" {
+			parentRef = lbl + " · " + parentRef
 		}
 	}
-	if strings.TrimSpace(item.Rationale) != "" {
-		b.WriteString(fmt.Sprintf("> **拆分依据**：%s\n", strings.TrimSpace(item.Rationale)))
+	if strings.TrimSpace(parent.SourceURL) != "" && parentRef != "" {
+		b.WriteString(fmt.Sprintf("原需求：[%s](%s)\n\n", parentRef, strings.TrimSpace(parent.SourceURL)))
+	} else if parentRef != "" {
+		b.WriteString(fmt.Sprintf("原需求：%s\n\n", parentRef))
 	}
-	b.WriteString("\n")
 	if strings.TrimSpace(body) != "" {
 		b.WriteString(strings.TrimSpace(body))
 	}
