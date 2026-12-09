@@ -2517,7 +2517,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       for (const nt of snap.tasks) {
         if (!isHandedOffTask(nt)) continue;
         if (manualHandoff && manualHandoff.has(nt.id)) continue;
-        const pt = prevById.get(nt.id);
+        const pt = prevTaskById.get(nt.id);
         if (pt && pt.st !== 'archived' && !isHandedOffTask(pt)) {
           newlyAutoHandedOff.push({ prev: pt, next: nt });
         }
