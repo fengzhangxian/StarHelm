@@ -5459,12 +5459,56 @@ select.live-param-ctl {
   100% { transform: translate3d(0, 0, 0) rotate(0deg); }
 }
 @keyframes rowJostleDown {
-  0%   { transform: translate3d(0, 0, 0) rotate(0deg); }
+  0%   { transform: translate3d(0, 8px, 0) rotate(1.4deg); }
   20%  { transform: translate3d(0, 8px, 0) rotate(1.4deg); }
   44%  { transform: translate3d(0, -3px, 0) rotate(-0.85deg); }
   68%  { transform: translate3d(0, 2.5px, 0) rotate(0.45deg); }
   86%  { transform: translate3d(0, -1px, 0) rotate(-0.2deg); }
   100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+}
+
+/* Silky FLIP sidebar group-transition choreography */
+@keyframes sbGroupAppear {
+  0%   { opacity: 0; transform: translate3d(0, -6px, 0); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes sbGlideGlow {
+  0%   { opacity: 0.72; }
+  100% { opacity: 0; }
+}
+.sb-group-hd.is-group-appear {
+  animation: sbGroupAppear 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes sbRowAppear {
+  0%   { opacity: 0; transform: translate3d(0, -8px, 0) scale(0.985); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+.row-item.is-row-appear {
+  position: relative;
+  animation: sbRowAppear 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.row-item.is-group-gliding {
+  position: relative;
+  z-index: 6;
+  will-change: transform;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.18), 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.row-item.is-group-shift,
+.sb-group-hd.is-group-shift {
+  will-change: transform;
+}
+.row-item.is-group-glided {
+  position: relative;
+}
+.row-item.is-group-glided::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-left: 2.5px solid var(--accent);
+  animation: sbGlideGlow 0.68s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 @keyframes navImpactBounce {
   0%   { transform: scale(1); }

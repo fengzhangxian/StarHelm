@@ -60,6 +60,8 @@
     _navigatingTermHist: false,
     pendingTermEchoes: Object.create(null),
     _echoSeq: 0,
+    _optStatusSeq: 0,
+    optimisticTaskStatus: Object.create(null),
     slashMenuIdx: 0,
     slashMenuItems: [],
     slashActiveInput: null,
@@ -2459,6 +2461,62 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
   window.__starhelmApplyTaskDelta = applyTaskDelta;
 
+  // 0ms optimistic group promotion: when the user submits input on a review/paused/needs_me/failed task,
+  // move the task in the left sidebar & chrome to 「执行中」 on the exact same frame instead of waiting
+  // 1.5–4.5s for external CLI round-trips, with automatic stale-snapshot protection and error rollback.
+  function beginOptimisticTaskPromotion(taskId, opts = {}) {
+    if (!taskId || !ui.snap?.tasks) return null;
+    const cur = ui.snap.tasks.find(x => x.id === taskId);
+    if (!cur) return null;
+    const fromStatuses = opts.fromStatuses || ['review', 'paused', 'failed', 'needs_me'];
+    if (!fromStatuses.includes(cur.st)) return null;
+    if (!ui.optimisticTaskStatus) ui.optimisticTaskStatus = Object.create(null);
+    const prev = {
+      st: cur.st,
+      phase: cur.phase || '',
+      activeCheckpoint: cur.activeCheckpoint || null,
+    };
+    const nextSt = opts.nextSt || 'running';
+    const nextPhase = opts.nextPhase || '终端交互执行中';
+    const token = ++ui._optStatusSeq;
+    ui.optimisticTaskStatus[taskId] = {
+      token,
+      prevSt: prev.st,
+      prevPhase: prev.phase,
+      prevCP: prev.activeCheckpoint,
+      nextSt,
+      nextPhase,
+      until: Date.now() + (opts.ttlMs || 12000),
+    };
+    applyTaskDelta({
+      id: taskId,
+      st: nextSt,
+      phase: nextPhase,
+      activeCheckpoint: null,
+    }, ui.appliedStateVersion || 0);
+    return {
+      commit: () => {
+        const ent = ui.optimisticTaskStatus?.[taskId];
+        if (ent && ent.token === token) delete ui.optimisticTaskStatus[taskId];
+      },
+      extend: (ms) => {
+        const ent = ui.optimisticTaskStatus?.[taskId];
+        if (ent && ent.token === token) ent.until = Date.now() + (ms || 4000);
+      },
+      rollback: () => {
+        const ent = ui.optimisticTaskStatus?.[taskId];
+        if (!ent || ent.token !== token) return;
+        delete ui.optimisticTaskStatus[taskId];
+        applyTaskDelta({
+          id: taskId,
+          st: prev.st,
+          phase: prev.phase,
+          activeCheckpoint: prev.activeCheckpoint,
+        }, ui.appliedStateVersion || 0);
+      },
+    };
+  }
+
   function setSnapshot(snap) {
     if (!snap) return;
     snap.tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
@@ -2480,6 +2538,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const taskById = new Map((snap.tasks || []).map(t => [t.id, t]));
     ui.knownTaskIds = new Set(taskById.keys());
+    // Preserve active 0ms optimistic promotions while external RPCs are still in flight so background
+    // polling snapshots carrying the stale pre-send status never bounce the sidebar back to 「待验收」.
+    if (ui.optimisticTaskStatus) {
+      const nowOpt = Date.now();
+      let patchedOpt = false;
+      for (const tid of Object.keys(ui.optimisticTaskStatus)) {
+        const ent = ui.optimisticTaskStatus[tid];
+        if (!ent || nowOpt > ent.until) {
+          delete ui.optimisticTaskStatus[tid];
+          continue;
+        }
+        const tk = taskById.get(tid);
+        if (!tk) {
+          delete ui.optimisticTaskStatus[tid];
+          continue;
+        }
+        if (tk.st === ent.prevSt) {
+          tk.st = ent.nextSt;
+          tk.phase = ent.nextPhase;
+          tk.activeCheckpoint = null;
+          patchedOpt = true;
+        } else {
+          delete ui.optimisticTaskStatus[tid];
+        }
+      }
+      if (patchedOpt) {
+        let used = 0;
+        let attn = 0;
+        for (const tk of snap.tasks) {
+          if (tk.st === 'running' || tk.st === 'needs_me') used++;
+          if (tk.st === 'needs_me' || tk.st === 'paused' || tk.st === 'review') attn++;
+        }
+        snap.usedSlots = used;
+        snap.attentionCnt = attn;
+      }
+    }
     // Re-apply lazy-loaded detail cache onto archived tasks so periodic Snapshot refreshes
     // never wipe freshly hydrated steps/attachments/liveScreen; drop cache once unarchived or deleted.
     for (const t of (snap.tasks || [])) {
@@ -5218,10 +5312,58 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const sbScrollEl = $('#sbScroll');
     const prevScrollTop = sbScrollEl ? sbScrollEl.scrollTop : 0;
+    const sbFilterAnimKey = [
+      ui.srcFilter, ui.catFilter, ui.timeFilter,
+      ui.prioFilter, ui.reqFilter, ui.splitFilter || 'all',
+      ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0,
+      ui.activeSavedFilterId || '', ui.sortBy, ui.sortDir, ui.searchQuery,
+      ui.showArchived ? 1 : 0,
+    ].join('|');
+    const sbExpandKey = [
+      ui.showShelved ? 1 : 0, ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0,
+      ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showHistory ? 1 : 0,
+      ui.showOlderHistory ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
+    ].join('');
+    const sameExpandState = ui._lastSbExpandKey === sbExpandKey;
+    ui._lastSbExpandKey = sbExpandKey;
+    const motionAttr = document.documentElement?.dataset?.motion || 'full';
+    const reduceMotion = motionAttr === 'off' || motionAttr === 'reduced'
+      || document.documentElement?.dataset?.winHidden === 'true';
+    const shouldFlipSidebar = Boolean(
+      sbScrollEl
+      && !reduceMotion
+      && !drag.active
+      && ui._lastSbFilterAnimKey === sbFilterAnimKey
+      && sbScrollEl.querySelector('.row-item[data-select]')
+    );
+    ui._lastSbFilterAnimKey = sbFilterAnimKey;
+
+    // FLIP Phase 1 (FIRST): snapshot visible row & group-header positions before rebuilding #sbScroll
+    const flipPrevRows = new Map();
+    const flipPrevHeaders = new Map();
+    if (shouldFlipSidebar) {
+      const sbRect = sbScrollEl.getBoundingClientRect();
+      const minY = sbRect.top - 180;
+      const maxY = sbRect.bottom + 180;
+      sbScrollEl.querySelectorAll('.row-item[data-select]').forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.bottom >= minY && r.top <= maxY) {
+          const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
+          flipPrevRows.set(el.dataset.select, { top: r.top, group: gKey });
+        }
+      });
+      sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]').forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.bottom >= minY && r.top <= maxY) {
+          flipPrevHeaders.set(el.dataset.sbHd, { top: r.top });
+        }
+      });
+    }
+
     let freshStagger = 0;
     const sbChevSvg = '<svg class="sb-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 2.75 7.5 6 4.25 9.25"/></svg>';
     const sbGroupHd = ({ id = '', key, title, count, expanded, tone = 'muted', cntId = '', rightHtml = '' }) => `
-      <div class="sb-group-hd${expanded ? ' is-open' : ' is-collapsed'}">
+      <div class="sb-group-hd${expanded ? ' is-open' : ' is-collapsed'}" data-sb-hd="${key}">
         <button type="button" class="sb-group-toggle"${id ? ` id="${id}"` : ''} data-toggle-sb-group="${key}" aria-expanded="${expanded ? 'true' : 'false'}">
           ${sbChevSvg}
           <i class="sb-grp-dot is-${tone || 'muted'}" aria-hidden="true"></i>
@@ -5245,7 +5387,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${privBannerHTML}
       ${dwsBannerHTML}
       ${activeFilterStrip}
-      <div class="sb-group${shelved.length ? '' : ' is-empty-shelved'}" id="sbShelvedGroup">
+      <div class="sb-group${shelved.length ? '' : ' is-empty-shelved'}" id="sbShelvedGroup" data-sb-group="shelved">
         ${shelved.length ? `
           ${sbGroupHd({ id: 'btnToggleShelved', key: 'shelved', title: '搁置', count: shelved.length, expanded: ui.showShelved, tone: 'shelved' })}
           ${ui.showShelved ? shelved.map(t => rowHTML(t, 0)).join('') : ''}
@@ -5257,10 +5399,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const rightBtn = revCnt >= 1
           ? `<button type="button" class="sb-mini-act" data-sm-open-batch-close="1" title="勾选多条待验收任务批量流转">批量验收${revCnt > 1 ? ` (${revCnt})` : ''}</button>`
           : '';
-        return `<div class="sb-group" id="sbAttnGroup">${sbGroupHd({ key: 'attn', title: '需要你确认', count: attn.length, expanded: ui.showAttn, tone: 'attn', rightHtml: rightBtn })}${ui.showAttn ? attn.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
-      })() : '<div class="sb-group is-empty-restore" id="sbAttnGroup"><div class="sb-drop-zone is-restore-zone" id="sbRestoreReviewDrop">松手恢复到「待验收」</div></div>'}
-      ${active.length ? `<div class="sb-group">${sbGroupHd({ key: 'active', title: '执行与排队', count: active.length, expanded: ui.showActive, tone: 'active' })}${ui.showActive ? active.map(t => rowHTML(t, 0)).join('') : ''}</div>` : ''}
-      <div class="sb-group" id="sbInboxGroup">
+        return `<div class="sb-group" id="sbAttnGroup" data-sb-group="attn">${sbGroupHd({ key: 'attn', title: '需要你确认', count: attn.length, expanded: ui.showAttn, tone: 'attn', rightHtml: rightBtn })}${ui.showAttn ? attn.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
+      })() : '<div class="sb-group is-empty-restore" id="sbAttnGroup" data-sb-group="attn"><div class="sb-drop-zone is-restore-zone" id="sbRestoreReviewDrop">松手恢复到「待验收」</div></div>'}
+      ${active.length ? `<div class="sb-group" data-sb-group="active">${sbGroupHd({ key: 'active', title: '执行与排队', count: active.length, expanded: ui.showActive, tone: 'active' })}${ui.showActive ? active.map(t => rowHTML(t, 0)).join('') : ''}</div>` : ''}
+      <div class="sb-group" id="sbInboxGroup" data-sb-group="inbox">
         ${sbGroupHd({
           key: 'inbox', title: '待派发', count: inbox.length, expanded: ui.showInbox, tone: 'inbox', cntId: 'sbInboxCnt',
           rightHtml: inbox.length > 1 ? `<button type="button" class="sb-mini-act" id="btnSelectAllInbox" title="${allChecked ? '取消多选' : '全选待派发任务打包'}">${allChecked ? '取消' : '全选'}</button>` : '',
@@ -5273,7 +5415,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const refreshSplitBtn = hasYxSplit
           ? `<button type="button" class="sb-mini-act" id="btnRefreshAllSplitTrack" title="批量拉取所有已拆父单的云效子单最新进度"${ui.splitRefreshingAll ? ' disabled' : ''}>${ui.splitRefreshingAll ? '刷新中…' : '刷新'}</button>`
           : '';
-        return `<div class="sb-group" id="sbSplitTrackGroup">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
+        return `<div class="sb-group" id="sbSplitTrackGroup" data-sb-group="splitTrack">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${history.length ? (() => {
         const histAutoSig = (hasAnyFilter && attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
@@ -5283,7 +5425,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const autoExpandHist = ui.showHistory || (Boolean(histAutoSig) && ui.histAutoCollapsedSig !== histAutoSig);
         const histRows = (ui.showOlderHistory || Boolean(histAutoSig)) ? history : shownHistory;
         return `
-        <div class="sb-group">
+        <div class="sb-group" data-sb-group="history">
           ${sbGroupHd({
             id: 'btnToggleHistory', key: 'history', title: '已完成与异常', count: history.length, expanded: autoExpandHist, tone: 'history',
             rightHtml: archivableHistCnt > 0 ? `<button type="button" class="sb-mini-act" id="btnArchiveAllHistory" title="归档全部已完成/异常记录">归档</button>` : '',
@@ -5299,17 +5441,116 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${handedOff.length ? (() => {
         const autoExpandHO = ui.showHandedOff || Boolean(ui.searchQuery.trim());
         return `
-        <div class="sb-group" id="sbHandedOffGroup">
+        <div class="sb-group" id="sbHandedOffGroup" data-sb-group="handedOff">
           ${sbGroupHd({ id: 'btnToggleHandedOff', key: 'handedOff', title: '已转交', count: handedOff.length, expanded: autoExpandHO, tone: 'handoff' })}
           ${autoExpandHO ? handedOff.map(t => rowHTML(t, 0)).join('') : ''}
         </div>`;
       })() : ''}
       ${archived.length ? `
-        <div class="sb-group">
+        <div class="sb-group" data-sb-group="archived">
           ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp, tone: 'archived' })}
           ${ui.showArchivedGrp ? archived.map(t => rowHTML(t, 0)).join('') : ''}
         </div>` : ''}`;
     if (sbScrollEl && prevScrollTop > 0) sbScrollEl.scrollTop = prevScrollTop;
+
+    // FLIP Phase 2-4 (LAST -> INVERT -> PLAY): smooth GPU-composited glide for cross-group moves & sibling shifts
+    if (shouldFlipSidebar && flipPrevRows.size > 0) {
+      const sbRectNow = sbScrollEl.getBoundingClientRect();
+      const minY = sbRectNow.top - 180;
+      const maxY = sbRectNow.bottom + 180;
+      const animItems = [];
+      let sawCrossGroupMove = false;
+      let appearCount = 0;
+      sbScrollEl.querySelectorAll('.row-item[data-select]').forEach(el => {
+        if (el.classList.contains('is-fresh') || el.classList.contains('is-flight-placeholder') || el.classList.contains('is-impact-land')) return;
+        const r = el.getBoundingClientRect();
+        if (r.height <= 0 || r.bottom < minY || r.top > maxY) return;
+        const prev = flipPrevRows.get(el.dataset.select);
+        if (!prev) {
+          if (sameExpandState && appearCount < 8) {
+            appearCount++;
+            animItems.push({ el, dy: 0, crossGroup: false, isHeader: false, rowAppear: true });
+          }
+          return;
+        }
+        const nextGroup = el.closest('.sb-group')?.dataset?.sbGroup || '';
+        const crossGroup = Boolean(prev.group && nextGroup && prev.group !== nextGroup);
+        const rawDy = prev.top - r.top;
+        if (!crossGroup && Math.abs(rawDy) < 2) return;
+        const dy = Math.max(-420, Math.min(420, rawDy));
+        if (crossGroup) sawCrossGroupMove = true;
+        animItems.push({ el, dy, crossGroup, isHeader: false });
+      });
+      sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]').forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.height <= 0 || r.bottom < minY || r.top > maxY) return;
+        const prev = flipPrevHeaders.get(el.dataset.sbHd);
+        if (!prev) {
+          animItems.push({ el, dy: 0, crossGroup: false, isHeader: true, appear: true });
+          return;
+        }
+        const rawDy = prev.top - r.top;
+        if (Math.abs(rawDy) >= 2) {
+          animItems.push({ el, dy: Math.max(-360, Math.min(360, rawDy)), crossGroup: false, isHeader: true });
+        }
+      });
+      if (animItems.length > 0) {
+        const toPlay = [];
+        for (const item of animItems) {
+          if (item.appear) {
+            if (sawCrossGroupMove || appearCount > 0) {
+              item.el.classList.add('is-group-appear');
+              setTimeout(() => { if (item.el.isConnected) item.el.classList.remove('is-group-appear'); }, 320);
+            }
+            continue;
+          }
+          if (item.rowAppear) {
+            item.el.classList.add('is-row-appear', 'is-group-glided');
+            setTimeout(() => {
+              if (item.el.isConnected) item.el.classList.remove('is-row-appear', 'is-group-glided');
+            }, 720);
+            continue;
+          }
+          if (Math.abs(item.dy) < 1 && !item.crossGroup) continue;
+          toPlay.push(item);
+        }
+        for (const item of toPlay) {
+          if (!item.el.isConnected) continue;
+          const dur = item.crossGroup ? 380 : 300;
+          const startDy = item.crossGroup && Math.abs(item.dy) < 4 ? -10 : Math.round(item.dy);
+          if (item.crossGroup) {
+            item.el.classList.add('is-group-gliding', 'is-group-glided');
+            setTimeout(() => { if (item.el.isConnected) item.el.classList.remove('is-group-glided'); }, 740);
+          } else {
+            item.el.classList.add('is-group-shift');
+          }
+          if (typeof item.el.animate === 'function') {
+            const keyframes = item.crossGroup
+              ? [
+                  { transform: `translate3d(0, ${startDy}px, 0) scale(1.016)`, opacity: 0.88 },
+                  { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+                ]
+              : [
+                  { transform: `translate3d(0, ${startDy}px, 0)` },
+                  { transform: 'translate3d(0, 0, 0)' },
+                ];
+            const anim = item.el.animate(keyframes, {
+              duration: dur,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            });
+            const clearCls = () => {
+              if (item.el.isConnected) item.el.classList.remove('is-group-gliding', 'is-group-shift');
+            };
+            anim.onfinish = clearCls;
+            anim.oncancel = clearCls;
+          } else {
+            setTimeout(() => {
+              if (item.el.isConnected) item.el.classList.remove('is-group-gliding', 'is-group-shift');
+            }, dur);
+          }
+        }
+      }
+    }
 
     const host = $('#batchPillHost');
     if (ui.batchChecked.length >= 2) {
@@ -9999,6 +10240,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!taskId) return Promise.resolve();
     const seq = (ui.tuiKeySeq[taskId] || 0) + 1;
     ui.tuiKeySeq[taskId] = seq;
+    const trimPrompt = String(opts.text || '').trim();
+    const isFollowUpPrompt = Boolean(opts.enter && !opts.raw && !opts.interrupt && trimPrompt && !trimPrompt.startsWith('/'));
+    // Immediately move review/paused/failed/needs_me tasks into 「执行中」 on the same frame the user hits Enter!
+    const optPromo = isFollowUpPrompt
+      ? beginOptimisticTaskPromotion(taskId, { fromStatuses: ['review', 'paused', 'failed', 'needs_me'], nextSt: 'running', nextPhase: '终端交互执行中', ttlMs: 12000 })
+      : null;
     const prev = ui.termSendQueue[taskId] || Promise.resolve();
     const getLiveBox = () => ($('#termShell')?.dataset?.termTask === taskId ? $('#termPromptBox') : null)
       || document.querySelector(`.m-pane[data-zoom="${CSS.escape(taskId)}"] .term-prompt-box`)
@@ -10018,10 +10265,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           markOptimisticTermEchoDelivered(taskId, opts.echoId);
         }
         if (res?.task) {
+          optPromo?.commit();
           applyTaskDelta(res.task, res.stateVersion);
-        } else if (opts.enter && !opts.raw && !opts.interrupt && String(opts.text || '').trim() && !String(opts.text || '').trim().startsWith('/')) {
+        } else if (isFollowUpPrompt) {
+          if (optPromo) optPromo.extend(4000);
           const curTk = (ui.snap?.tasks || []).find(x => x.id === taskId);
-          if (curTk && (curTk.st === 'review' || curTk.st === 'paused' || curTk.st === 'failed')) {
+          if (optPromo || (curTk && (curTk.st === 'review' || curTk.st === 'paused' || curTk.st === 'failed'))) {
             refreshSnapshot();
           }
         }
@@ -10029,6 +10278,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           window.__starhelmEvent('task:screen', { taskId, screen: res.screen });
         }
       } catch (err) {
+        optPromo?.rollback();
         removeOptimisticTermEcho(taskId, opts.echoId || '', opts.text || '');
         // Restore unsent user text into the composer when it is still empty, or offer a one-click retry toast
         // when the user is already typing the next message so consecutive bursts never lose failed messages!
@@ -14112,8 +14362,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (built.error || !built.req) { toast(built.error || '无法派发'); return; }
     const st = built.station;
     ui.dispatchSubmitting = true;
+    const optPromo = beginOptimisticTaskPromotion(t.id, { fromStatuses: ['inbox'], nextSt: 'running', nextPhase: `正在启动 ${st.name}…`, ttlMs: 15000 });
     try {
       const res = await callBackend('dispatch', built.req);
+      optPromo?.commit();
       localStorage.setItem('starhelm_last_bay', st.id);
       delete ui.drafts['inq:' + t.id];
       if (res?.task?.id) ui.selectedId = res.task.id;
@@ -14121,6 +14373,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       activatePanel('tasks');
       toast(`已交给 ${st.name} 开始处理`);
     } catch (err) {
+      optPromo?.rollback();
       toast('启动失败：' + (err?.message || err));
     } finally {
       ui.dispatchSubmitting = false;
@@ -14404,8 +14657,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const btn = $('#confirmDispatch');
     ui.dispatchSubmitting = true;
     const stopLoading = beginButtonLoading(btn, '派发启动中…');
+    const optPromos = req.strategy !== 'merge'
+      ? dispatchedIds.map(did => beginOptimisticTaskPromotion(did, {
+          fromStatuses: ['inbox', 'failed', 'cancelled', 'paused'],
+          nextSt: 'running',
+          nextPhase: `正在启动 ${stationName}…`,
+          ttlMs: 15000,
+        })).filter(Boolean)
+      : [];
     try {
       const res = await callBackend('dispatch', req);
+      optPromos.forEach(p => p.commit());
       localStorage.setItem('starhelm_last_bay', ui.pfBay);
       if (isHostSubAgentStation(ui.pfBay)) {
         const storageKey = `starhelm_last_sub_agent_${ui.pfBay}`;
@@ -14420,6 +14682,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (res?.snapshot) setSnapshot(res.snapshot);
       toast(`已派发至 ${stationName}，开始实时追踪`);
     } catch (err) {
+      optPromos.forEach(p => p.rollback());
       toast('派发失败：' + (err?.message || err));
     } finally {
       ui.dispatchSubmitting = false;
@@ -16807,10 +17070,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const wasAlreadyShelved = cleanIds.length === 1 && prevMap[0]?.prevSt === 'shelved';
     await runGuardedAction('shelve:' + cleanIds.join(','), null, async () => {
       // Optimistic instant update (<1ms!)
-      if (cleanIds.length === 1 && prevMap[0]?.snap) {
-        const idx = (ui.snap?.tasks || []).findIndex(x => x.id === cleanIds[0]);
-        if (idx !== -1) {
+      if (prevMap.length > 0) {
+        if (!ui.optimisticTaskStatus) ui.optimisticTaskStatus = Object.create(null);
+        for (const item of prevMap) {
+          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === item.id);
+          if (idx === -1) continue;
           const cur = ui.snap.tasks[idx];
+          const tok = ++ui._optStatusSeq;
+          item._optToken = tok;
+          if (cur.st !== 'shelved') {
+            ui.optimisticTaskStatus[item.id] = { token: tok, prevSt: cur.st, prevPhase: cur.phase || '', prevCP: cur.activeCheckpoint || null, nextSt: 'shelved', nextPhase: '已搁置', until: Date.now() + 10000 };
+          }
           ui.snap.tasks[idx] = {
             ...cur,
             st: 'shelved',
@@ -16821,18 +17091,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             pinned: false,
             phase: '已搁置',
           };
-          invalidateSplitOriginCache();
-          renderSidebar();
-          if (ui.canvasMode === 'focus' && ui.selectedId === cleanIds[0]) renderFocus();
         }
+        invalidateSplitOriginCache();
+        renderSidebar();
+        if (ui.canvasMode === 'focus' && cleanIds.includes(ui.selectedId)) renderFocus();
       }
       try {
         if (cleanIds.length === 1) {
           const res = await callBackend('shelveTask', { taskId: cleanIds[0], wakeAt: wakeAtISO || '', lean: true });
+          for (const item of prevMap) { if (ui.optimisticTaskStatus?.[item.id]?.token === item._optToken) delete ui.optimisticTaskStatus[item.id]; }
           if (res?.task) applyTaskDelta(res.task, res.stateVersion);
           else if (res?.tasks) setSnapshot(res);
         } else {
           const res = await callBackend('shelveTasks', { taskIds: cleanIds, wakeAt: wakeAtISO || '' });
+          for (const item of prevMap) { if (ui.optimisticTaskStatus?.[item.id]?.token === item._optToken) delete ui.optimisticTaskStatus[item.id]; }
           if (res?.snapshot) setSnapshot(res.snapshot);
         }
         const wakeText = wakeLabel || (wakeAtISO ? fmtCompactScheduleTime(wakeAtISO) : '');
@@ -16862,10 +17134,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         });
       } catch (err) {
         // Rollback optimistic update on failure
-        if (cleanIds.length === 1 && prevMap[0]?.snap) {
-          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === cleanIds[0]);
-          if (idx !== -1) { ui.snap.tasks[idx] = prevMap[0].snap; invalidateSplitOriginCache(); renderSidebar(); if (ui.selectedId === cleanIds[0]) renderFocus(); }
+        let rolled = false;
+        for (const item of prevMap) {
+          if (ui.optimisticTaskStatus?.[item.id]?.token === item._optToken) delete ui.optimisticTaskStatus[item.id];
+          if (!item.snap) continue;
+          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === item.id);
+          if (idx !== -1) { ui.snap.tasks[idx] = item.snap; rolled = true; }
         }
+        if (rolled) { invalidateSplitOriginCache(); renderSidebar(); if (cleanIds.includes(ui.selectedId)) renderFocus(); }
         toast('搁置失败：' + (err?.message || err), 'warn');
       }
     });
@@ -16876,16 +17152,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const prevIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
     const prevSnap = prevIdx !== -1 ? { ...ui.snap.tasks[prevIdx] } : null;
     await runGuardedAction('unshelve:' + taskId, null, async () => {
+      let unshelveTok = 0;
       if (prevSnap) {
         const hasPrior = Boolean(prevSnap.bay || prevSnap.summary || prevSnap.orcaResumeCmd || prevSnap.orcaSessionId || prevSnap.sessionId);
         const nextSt = targetStatus || (hasPrior && prevSnap.shelvedFrom !== 'inbox' ? 'review' : 'inbox');
-        ui.snap.tasks[prevIdx] = { ...prevSnap, st: nextSt, shelvedUntil: undefined, phase: nextSt === 'inbox' ? '待派发' : '待验收' };
+        const nextPhase = nextSt === 'inbox' ? '待派发' : '待验收';
+        if (!ui.optimisticTaskStatus) ui.optimisticTaskStatus = Object.create(null);
+        unshelveTok = ++ui._optStatusSeq;
+        ui.optimisticTaskStatus[taskId] = { token: unshelveTok, prevSt: prevSnap.st, prevPhase: prevSnap.phase || '', prevCP: prevSnap.activeCheckpoint || null, nextSt, nextPhase, until: Date.now() + 10000 };
+        ui.snap.tasks[prevIdx] = { ...prevSnap, st: nextSt, shelvedUntil: undefined, phase: nextPhase };
         invalidateSplitOriginCache();
         renderSidebar();
         if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
       }
       try {
         const res = await callBackend('unshelveTask', { taskId, targetStatus: targetStatus || '', lean: true });
+        if (ui.optimisticTaskStatus?.[taskId]?.token === unshelveTok) delete ui.optimisticTaskStatus[taskId];
         if (res?.task) applyTaskDelta(res.task, res.stateVersion);
         else if (res?.tasks) setSnapshot(res);
         const restored = (ui.snap?.tasks || []).find(x => x.id === taskId);
@@ -16898,6 +17180,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
         });
       } catch (err) {
+        if (ui.optimisticTaskStatus?.[taskId]?.token === unshelveTok) delete ui.optimisticTaskStatus[taskId];
         if (prevSnap) {
           const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
           if (idx !== -1) { ui.snap.tasks[idx] = prevSnap; invalidateSplitOriginCache(); renderSidebar(); if (ui.selectedId === taskId) renderFocus(); }
@@ -16912,11 +17195,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const prevIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
     const prevSnap = prevIdx !== -1 ? { ...ui.snap.tasks[prevIdx] } : null;
     await runGuardedAction('reopen:' + taskId, null, async () => {
+      let reopenTok = 0;
       if (prevSnap) {
         const info = getReopenTargetInfo(prevSnap);
         const nextSt = targetStatus || info.target;
         const isSplitBack = nextSt === 'inbox' && getTaskSplitChildCount(prevSnap) > 0;
         const nextPhase = nextSt === 'review' ? '已恢复 · 待验收' : nextSt === 'shelved' ? '已搁置' : (isSplitBack ? '拆分追踪中' : '待派发');
+        if (!ui.optimisticTaskStatus) ui.optimisticTaskStatus = Object.create(null);
+        reopenTok = ++ui._optStatusSeq;
+        ui.optimisticTaskStatus[taskId] = { token: reopenTok, prevSt: prevSnap.st, prevPhase: prevSnap.phase || '', prevCP: prevSnap.activeCheckpoint || null, nextSt, nextPhase, until: Date.now() + 10000 };
         ui.snap.tasks[prevIdx] = {
           ...prevSnap,
           st: nextSt,
@@ -16942,6 +17229,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       try {
         const res = await callBackend('reopenTask', { taskId, targetStatus: targetStatus || '', lean: true });
+        if (ui.optimisticTaskStatus?.[taskId]?.token === reopenTok) delete ui.optimisticTaskStatus[taskId];
         if (res?.task) {
           const cleanTask = {
             ...res.task,
@@ -16966,6 +17254,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const lbl = isRestoredSplitTrack ? '拆分追踪' : (restored?.st === 'inbox' ? '待派发' : restored?.st === 'shelved' ? '搁置' : tLbl('review'));
         toast(isRestoredSplitTrack ? '已退回「拆分追踪」，继续跟踪子单进度' : `已恢复到「${lbl}」，可继续处理`);
       } catch (err) {
+        if (ui.optimisticTaskStatus?.[taskId]?.token === reopenTok) delete ui.optimisticTaskStatus[taskId];
         if (prevSnap) {
           const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
           if (idx !== -1) { ui.snap.tasks[idx] = prevSnap; invalidateSplitOriginCache(); renderSidebar(); if (ui.selectedId === taskId) renderFocus(); }
@@ -19650,11 +19939,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const mid = qmSendNowBtn.dataset.qmId || '';
       if (!tid) return;
       const stopLoading = beginButtonLoading(qmSendNowBtn, { delayMs: 0 });
+      const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed', 'needs_me'], nextSt: 'running', nextPhase: '执行中' });
       try {
         const snap = await callBackend('sendQueuedMessageNow', { taskId: tid, msgId: mid });
+        optPromo?.commit();
         if (snap) setSnapshot(snap);
         toast('已立即插队发送');
       } catch (err) {
+        optPromo?.rollback();
         toast('立即发送失败：' + (err?.message || err));
       } finally {
         stopLoading();
@@ -19706,6 +19998,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['mterm:' + tid];
+      inp.focus();
       if (txt.trim()) {
         pushTermHistory(tid, txt);
         const echoId = appendOptimisticTermEcho(tid, pane?.querySelector('.m-pane-body.is-term'), txt);
@@ -19713,7 +20006,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } else {
         sendTermPayload(tid, { text: '\r', raw: true }, box);
       }
-      inp.focus();
       return;
     }
     const mChatSendBtn = e.target.closest('[data-m-chat-send]');
@@ -19745,15 +20037,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         hydrateInlineImages(chatBody);
         pinScrollToBottom(chatBody);
       }
+      const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed', 'needs_me'], nextSt: 'running', nextPhase: '执行中' });
       try {
         const snap = await callBackend('sendSteer', {
           taskId: tid,
           text: txt,
           attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
         });
+        optPromo?.commit();
         chatBody?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
         setSnapshot(snap);
       } catch (err) {
+        optPromo?.rollback();
         chatBody?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
         if (staged.length) {
           ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])];
@@ -19979,6 +20274,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['term:' + tid];
+      inp.focus();
       if (txt.trim()) {
         pushTermHistory(tid, txt);
         const echoId = appendOptimisticTermEcho(tid, $('#termScreenBody'), txt);
@@ -19986,7 +20282,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } else {
         sendTermPayload(tid, { text: '\r', raw: true }, $('#termPromptBox'));
       }
-      inp.focus();
       if (!getPendingTermEchoes(tid).length) {
         flushDeferredRenderIfIdle();
       }
@@ -20393,12 +20688,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         hydrateInlineImages(spine);
         if (sc) pinScrollToBottom(sc);
       }
+      const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed', 'needs_me'], nextSt: 'running', nextPhase: '执行中' });
       try {
         const snap = await callBackend('sendSteer', payload);
+        optPromo?.commit();
         spine?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
         setSnapshot(snap);
         if (staged.length) toast(`已发送补充内容（含 ${staged.length} 个只读附件）`);
       } catch (err) {
+        optPromo?.rollback();
         spine?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
         if (staged.length) {
           ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])];
@@ -20506,10 +20804,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (bArch) {
       const tid = bArch.dataset.bannerArchive;
       await runGuardedAction('lifecycle:' + tid, bArch, async () => {
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['inbox', 'review', 'paused', 'done', 'failed', 'cancelled', 'shelved'], nextSt: 'archived', nextPhase: '已归档' });
         try {
-          setSnapshot(await callBackend('archiveTask', { taskId: tid }));
+          const snap = await callBackend('archiveTask', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
           toast('已归档该任务');
-        } catch (err) { toast('归档失败：' + (err?.message || err)); }
+        } catch (err) {
+          opt?.rollback();
+          toast('归档失败：' + (err?.message || err));
+        }
       });
       return;
     }
@@ -20517,11 +20821,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (bWArch) {
       const tid = bWArch.dataset.bannerWithdrawArchive;
       await runGuardedAction('lifecycle:' + tid, bWArch, async () => {
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['queued', 'inbox'], nextSt: 'archived', nextPhase: '已归档' });
         try {
           await callBackend('withdrawQueued', { taskId: tid });
-          setSnapshot(await callBackend('archiveTask', { taskId: tid }));
+          const snap = await callBackend('archiveTask', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
           toast('已撤回排队并归档');
-        } catch (err) { toast('操作失败：' + (err?.message || err)); }
+        } catch (err) {
+          opt?.rollback();
+          toast('操作失败：' + (err?.message || err));
+        }
       });
       return;
     }
@@ -20529,11 +20839,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (bStopArch) {
       const tid = bStopArch.dataset.bannerStopArchive;
       await runGuardedAction('lifecycle:' + tid, bStopArch, async () => {
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['running', 'needs_me', 'paused', 'queued'], nextSt: 'archived', nextPhase: '已归档' });
         try {
           await callBackend('abortTask', { taskId: tid });
-          setSnapshot(await callBackend('archiveTask', { taskId: tid }));
+          const snap = await callBackend('archiveTask', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
           toast('已中止执行并归档');
-        } catch (err) { toast('操作失败：' + (err?.message || err)); }
+        } catch (err) {
+          opt?.rollback();
+          toast('操作失败：' + (err?.message || err));
+        }
       });
       return;
     }
@@ -20541,14 +20857,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (rInbox) {
       const tid = rInbox.dataset.resetInbox;
       await runGuardedAction('lifecycle:' + tid, rInbox, async () => {
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'running', 'needs_me', 'paused', 'queued', 'failed', 'cancelled'], nextSt: 'inbox', nextPhase: '待派发' });
         try {
           const snap = await callBackend('resetTaskToInbox', { taskId: tid });
+          opt?.commit();
           delete ui.streamViewByTask[tid];
           delete ui.matrixViewByTask[tid];
           delete ui.reviewDrawerPref[tid];
           setSnapshot(snap);
           toast('已退回待派发并关闭关联会话，可重新派发');
-        } catch (err) { toast('退回待派发失败：' + (err?.message || err)); }
+        } catch (err) {
+          opt?.rollback();
+          toast('退回待派发失败：' + (err?.message || err));
+        }
       });
       return;
     }
@@ -20577,10 +20898,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       await runGuardedAction('cpReply:' + tid, cpo, async () => {
         ui.pushArmedId = '';
+        const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['needs_me', 'paused'], nextSt: 'running', nextPhase: '继续执行中' });
         try {
-          setSnapshot(await callBackend('replyCheckpoint', { taskId: tid, options: [cpo.dataset.opt], answer: '' }));
+          const snap = await callBackend('replyCheckpoint', { taskId: tid, options: [cpo.dataset.opt], answer: '' });
+          optPromo?.commit();
+          setSnapshot(snap);
           toast('已回送决定，任务恢复执行');
-        } catch (err) { toast('回送决定失败：' + (err?.message || err)); }
+        } catch (err) {
+          optPromo?.rollback();
+          toast('回送决定失败：' + (err?.message || err));
+        }
       }, '提交中…');
       return;
     }
@@ -20591,14 +20918,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const ans = (inp?.value || '').trim();
       if (!ans) return;
       await runGuardedAction('cpReply:' + tid, cps, async () => {
+        const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['needs_me', 'paused'], nextSt: 'running', nextPhase: '继续执行中' });
         try {
           const snap = await callBackend('replyCheckpoint', { taskId: tid, answer: ans });
+          optPromo?.commit();
           if (inp) inp.value = '';
           delete ui.drafts['cp:' + tid];
           ui.pushArmedId = '';
           setSnapshot(snap);
           toast('已回送回复');
         } catch (err) {
+          optPromo?.rollback();
           toast('回送回复失败：' + (err?.message || err));
         }
       }, '发送中…');
@@ -20686,13 +21016,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ? `请继续执行以下新追加到本次会话的待办子任务：\n\n${subBlocks.join('\n\n')}\n\n完成后请汇总更新结果。`
           : '请继续执行最新追加到执行清单中的待办子任务，并在完成后汇总结果。';
         const canResumeViaSteer = Boolean(curTask?.detachable && (curTask?.sessionId || hasOrcaResumableSession(curTask)));
+        const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed'], nextSt: 'running', nextPhase: '执行中' });
         try {
           const snap = canResumeViaSteer
             ? await callBackend('sendSteer', { taskId: tid, text: msg, attachments: [] })
             : await callBackend('reviewRework', { taskId: tid, feedback: msg, stationId: '' });
+          optPromo?.commit();
           setSnapshot(snap);
           toast('已唤醒原会话，正在执行追加的子任务');
         } catch (err) {
+          optPromo?.rollback();
           toast('启动执行失败：' + (err?.message || err));
         }
       }, '唤醒执行中…');
@@ -20705,8 +21038,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const rwInp = $('#rwFeedbackInput');
         const fb = (rwInp?.value || '').trim() || '请按验收标准继续完善';
         const stId = $('#rwStationSel')?.value || '';
+        const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed'], nextSt: 'running', nextPhase: '返工执行中' });
         try {
           const snap = await callBackend('reviewRework', { taskId: tid, feedback: fb, stationId: stId });
+          optPromo?.commit();
           if (rwInp) rwInp.value = '';
           delete ui.drafts['rw:' + tid];
           delete ui.drafts['rwst:' + tid];
@@ -20715,7 +21050,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           delete ui.drafts['livecfg:' + tid];
           setSnapshot(snap);
           toast('已带意见退回智能体重做');
-        } catch (err) { toast('退回重做失败：' + (err?.message || err)); }
+        } catch (err) {
+          optPromo?.rollback();
+          toast('退回重做失败：' + (err?.message || err));
+        }
       }, '提交中…');
       return;
     }
@@ -20723,8 +21061,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (ab) {
       const tid = ab.dataset.abort;
       await runGuardedAction('lifecycle:' + tid, ab, async () => {
-        try { setSnapshot(await callBackend('abortTask', { taskId: tid })); toast('已中止任务并释放槽位'); }
-        catch (err) { toast('中止任务失败：' + (err?.message || err)); }
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['running', 'needs_me', 'paused', 'queued'], nextSt: 'cancelled', nextPhase: '已中止' });
+        try {
+          const snap = await callBackend('abortTask', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
+          toast('已中止任务并释放槽位');
+        } catch (err) {
+          opt?.rollback();
+          toast('中止任务失败：' + (err?.message || err));
+        }
       }, '中止中…');
       return;
     }
@@ -20734,15 +21080,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const prevTask = (ui.snap?.tasks || []).find(x => x.id === tid);
       const prevBay = prevTask?.bay || 'claude';
       await runGuardedAction('lifecycle:' + tid, wd, async () => {
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['queued'], nextSt: 'inbox', nextPhase: '待派发' });
         try {
           delete ui.drafts['livecfg:' + tid];
-          setSnapshot(await callBackend('withdrawQueued', { taskId: tid }));
+          const snap = await callBackend('withdrawQueued', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
           toast('已撤回至待派发', {
             undoLabel: '重新派发',
             onUndo: () => openDispatchModal([tid], prevBay),
           });
+        } catch (err) {
+          opt?.rollback();
+          toast('撤回失败：' + (err?.message || err));
         }
-        catch (err) { toast('撤回失败：' + (err?.message || err)); }
       }, '撤回中…');
       return;
     }
@@ -20758,17 +21109,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const prevTask = (ui.snap?.tasks || []).find(x => x.id === tid);
       const prevSt = prevTask?.st === 'done' ? 'done' : 'inbox';
       await runGuardedAction('lifecycle:' + tid, ar, async () => {
-        if (prevTask) { prevTask.st = 'archived'; renderAll(); }
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['inbox', 'review', 'paused', 'done', 'failed', 'cancelled', 'shelved'], nextSt: 'archived', nextPhase: '已归档' });
         try {
-          setSnapshot(await callBackend('archiveTask', { taskId: tid }));
+          const snap = await callBackend('archiveTask', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
           toast('已归档', {
             onUndo: async () => {
-              setSnapshot(await callBackend('unarchiveTask', { taskId: tid, targetStatus: prevSt }));
-              toast('已撤销归档');
+              const undoOpt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['archived'], nextSt: prevSt, nextPhase: prevSt === 'done' ? '已完成' : '待派发' });
+              try {
+                const s2 = await callBackend('unarchiveTask', { taskId: tid, targetStatus: prevSt });
+                undoOpt?.commit();
+                setSnapshot(s2);
+                toast('已撤销归档');
+              } catch (uErr) {
+                undoOpt?.rollback();
+                toast('撤销归档失败：' + (uErr?.message || uErr));
+              }
             }
           });
         } catch (err) {
-          if (prevTask) { prevTask.st = prevSt; renderAll(); }
+          opt?.rollback();
           toast(err?.message || String(err));
         }
       });
@@ -23144,6 +23505,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.cpSubmitting = true;
     ui.inFlightActions.add(cpKey);
     const stopLoading = beginButtonLoading(btn, '提交中…');
+    const optPromo = beginOptimisticTaskPromotion(t.id, { fromStatuses: ['needs_me', 'paused'], nextSt: 'running', nextPhase: '继续执行中' });
     try {
       const snap = await callBackend('replyCheckpoint', {
         taskId: t.id,
@@ -23151,6 +23513,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         answer,
         attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
       });
+      optPromo?.commit();
       if (answerEl) answerEl.value = '';
       delete ui.drafts['cpmodal:' + t.id];
       delete ui.cpStagedByTask[t.id];
@@ -23162,6 +23525,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       setSnapshot(snap);
       toast('已提交决定与补充材料，任务恢复执行');
     } catch (err) {
+      optPromo?.rollback();
       toast('提交失败：' + (err?.message || err));
     } finally {
       ui.cpSubmitting = false;
@@ -27505,14 +27869,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await reopenTaskWithToast(tid, 'inbox');
     } else if (act === 'reset-inbox') {
       await runGuardedAction('lifecycle:' + tid, null, async () => {
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'running', 'needs_me', 'paused', 'queued', 'failed', 'cancelled'], nextSt: 'inbox', nextPhase: '待派发' });
         try {
           const snap = await callBackend('resetTaskToInbox', { taskId: tid });
+          opt?.commit();
           delete ui.streamViewByTask[tid];
           delete ui.matrixViewByTask[tid];
           delete ui.reviewDrawerPref[tid];
           setSnapshot(snap);
           toast('已退回待派发并关闭关联会话，可重新派发');
         } catch (err) {
+          opt?.rollback();
           toast('退回待派发失败：' + (err?.message || err));
         }
       });
@@ -27524,38 +27891,85 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       openEditTaskModal(tid);
     } else if (act === 'withdraw') {
       await runGuardedAction('lifecycle:' + tid, null, async () => {
-        try { delete ui.drafts['livecfg:' + tid]; setSnapshot(await callBackend('withdrawQueued', { taskId: tid })); toast('已撤回至待派发'); }
-        catch (err) { toast('撤回失败：' + (err?.message || err)); }
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['queued'], nextSt: 'inbox', nextPhase: '待派发' });
+        try {
+          delete ui.drafts['livecfg:' + tid];
+          const snap = await callBackend('withdrawQueued', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
+          toast('已撤回至待派发');
+        } catch (err) {
+          opt?.rollback();
+          toast('撤回失败：' + (err?.message || err));
+        }
       });
     } else if (act === 'abort') {
       await runGuardedAction('lifecycle:' + tid, null, async () => {
-        try { setSnapshot(await callBackend('abortTask', { taskId: tid })); toast('已中止任务并释放槽位'); }
-        catch (err) { toast('中止失败：' + (err?.message || err)); }
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['running', 'needs_me', 'paused', 'queued'], nextSt: 'cancelled', nextPhase: '已中止' });
+        try {
+          const snap = await callBackend('abortTask', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
+          toast('已中止任务并释放槽位');
+        } catch (err) {
+          opt?.rollback();
+          toast('中止失败：' + (err?.message || err));
+        }
       });
     } else if (act === 'archive') {
       const prevSt = t.st === 'done' ? 'done' : 'inbox';
       await runGuardedAction('lifecycle:' + tid, null, async () => {
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['inbox', 'review', 'paused', 'done', 'failed', 'cancelled', 'shelved'], nextSt: 'archived', nextPhase: '已归档' });
         try {
-          setSnapshot(await callBackend('archiveTask', { taskId: tid }));
+          const snap = await callBackend('archiveTask', { taskId: tid });
+          opt?.commit();
+          setSnapshot(snap);
           toast('已归档收起', {
             onUndo: async () => {
-              setSnapshot(await callBackend('unarchiveTask', { taskId: tid, targetStatus: prevSt }));
-              toast('已撤销归档');
+              const undoOpt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['archived'], nextSt: prevSt, nextPhase: prevSt === 'done' ? '已完成' : '待派发' });
+              try {
+                const s2 = await callBackend('unarchiveTask', { taskId: tid, targetStatus: prevSt });
+                undoOpt?.commit();
+                setSnapshot(s2);
+                toast('已撤销归档');
+              } catch (uErr) {
+                undoOpt?.rollback();
+                toast('撤销归档失败：' + (uErr?.message || uErr));
+              }
             }
           });
-        } catch (err) { toast(err?.message || String(err)); }
+        } catch (err) {
+          opt?.rollback();
+          toast(err?.message || String(err));
+        }
       });
     } else if (act === 'delete') {
       openDeleteTaskModal([tid]);
     } else if (act === 'unarchive-inbox') {
       await runGuardedAction('unarchive:' + tid, null, async () => {
-        try { setSnapshot(await callBackend('unarchiveTask', { taskId: tid, targetStatus: 'inbox' })); toast('已恢复到待派发'); }
-        catch (err) { toast('恢复失败：' + (err?.message || err)); }
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['archived'], nextSt: 'inbox', nextPhase: '待派发' });
+        try {
+          const snap = await callBackend('unarchiveTask', { taskId: tid, targetStatus: 'inbox' });
+          opt?.commit();
+          setSnapshot(snap);
+          toast('已恢复到待派发');
+        } catch (err) {
+          opt?.rollback();
+          toast('恢复失败：' + (err?.message || err));
+        }
       });
     } else if (act === 'unarchive-done') {
       await runGuardedAction('unarchive:' + tid, null, async () => {
-        try { setSnapshot(await callBackend('unarchiveTask', { taskId: tid, targetStatus: 'done' })); toast('已移回已完成列表'); }
-        catch (err) { toast('恢复失败：' + (err?.message || err)); }
+        const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['archived'], nextSt: 'done', nextPhase: '已完成' });
+        try {
+          const snap = await callBackend('unarchiveTask', { taskId: tid, targetStatus: 'done' });
+          opt?.commit();
+          setSnapshot(snap);
+          toast('已移回已完成列表');
+        } catch (err) {
+          opt?.rollback();
+          toast('移回失败：' + (err?.message || err));
+        }
       });
     } else if (act === 'stage-pending-prod') {
       await runGuardedAction('relStage:' + tid, null, async () => {
