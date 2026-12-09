@@ -5803,23 +5803,23 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 					}
 				} else if preDispSnap.Status == domain.StatusInbox {
 					// Task returned to inbox (e.g. reassigned back or reopened) and user re-dispatched to the same station:
-					// pass a concise continuation prompt so the resumed session picks up new comments/status without re-reading everything from scratch.
+					// put the user's own follow-up instruction first and join with single newlines so it renders as one clean prompt.
 					var parts []string
+					if extra != "" {
+						parts = append(parts, extra)
+					}
 					if msg := strings.TrimSpace(preDispSnap.SourceUpdateMsg); msg != "" {
 						parts = append(parts, "【任务最新动态】"+msg)
 					}
 					if lp := strings.TrimSpace(preDispSnap.LatestProgress); lp != "" {
 						parts = append(parts, "【最新进展】"+lp)
 					}
-					if extra != "" {
-						parts = append(parts, extra)
-					}
 					if len(parts) == 0 {
 						parts = append(parts, "该任务已重新回到待办并续接当前会话，请结合原会话上下文与来源侧最新评论/状态继续处理。")
 					} else if extra == "" {
 						parts = append(parts, "请基于之前会话的上下文，结合上述最新动态及来源侧最新评论继续推进处理。")
 					}
-					s.pendingResumePrompt[t.ID] = mergeNotes(s.pendingResumePrompt[t.ID], strings.Join(parts, "\n\n"))
+					s.pendingResumePrompt[t.ID] = mergeNotes(s.pendingResumePrompt[t.ID], strings.Join(parts, "\n"))
 				}
 			} else {
 				delete(s.pendingResumePrompt, t.ID)

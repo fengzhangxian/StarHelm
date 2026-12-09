@@ -7743,9 +7743,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const startLine = String(seg[i] || '');
           const cand = [startLine];
           let j = i + 1;
-          while (j < seg.length && cand.length < 60 && isTermPromptContinuationLine(seg[j])) {
-            cand.push(String(seg[j] || ''));
-            j++;
+          while (j < seg.length && cand.length < 60) {
+            if (isTermPromptContinuationLine(seg[j])) {
+              cand.push(String(seg[j] || ''));
+              j++;
+            } else if (
+              !stripAnsiPlain(seg[j] || '').trim() &&
+              j + 1 < seg.length &&
+              isTermPromptContinuationLine(seg[j + 1])
+            ) {
+              // Bridge single blank line between paragraphs of a multi-paragraph user prompt
+              // (transcript SSOT indents continuation paragraphs with 2 spaces, whereas assistant replies start at column 0).
+              cand.push('');
+              cand.push(String(seg[j + 1] || ''));
+              j += 2;
+            } else {
+              break;
+            }
           }
           let acceptMulti = false;
           if (cand.length > 1) {
