@@ -2371,6 +2371,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (t.st !== 'review') {
       document.querySelector(`#mainStage .review-dock[data-review-dock="${CSS.escape(t.id)}"]`)?.remove();
     }
+    const termShell = $('#termShell');
+    if (termShell && termShell.dataset.termTask === t.id) {
+      const isRun = t.st === 'running';
+      const liveBadge = termShell.querySelector('.term-live-badge');
+      if (liveBadge) {
+        liveBadge.classList.toggle('is-idle', !isRun);
+        liveBadge.textContent = isRun ? '● 实时同步' : '待续接';
+      }
+      const kbdTxt = termShell.querySelector('.term-kbd-badge span');
+      if (kbdTxt) kbdTxt.textContent = isRun ? '已就绪' : '可续接';
+    }
   }
 
   function isEditingControlStaleForTask(t) {
@@ -2427,10 +2438,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     renderSidebar();
     const curPanel = getActivePanel();
     if (curPanel.id === 'tasks' && ui.canvasMode === 'focus' && ui.selectedId === merged.id) {
+      const keepLiveTermInput = Boolean(
+        $('#termShell')?.dataset?.termTask === merged.id
+        && document.activeElement?.id === 'termCmdInput'
+        && merged.st !== 'inbox' && merged.st !== 'archived' && merged.st !== 'done' && merged.st !== 'cancelled'
+      );
       if (opts.metaOnly && !statusChanged && patchInspectorMetaInPlace(merged)) {
         // Zero-reflow surgical inspector patch (<0.2ms, skips full #mainStage Markdown rebuild!)
-      } else if (statusChanged && isInlineTextEditing() && !isEditingControlStaleForTask(merged)) {
+      } else if (statusChanged && (keepLiveTermInput || (isInlineTextEditing() && !isEditingControlStaleForTask(merged)))) {
         syncFocusStatusChromeInPlace(merged);
+        refreshQueueTraysForTask(merged.id, false);
         ui.lastFocusSig = '';
         ui.deferredRenderAll = true;
       } else {
@@ -2572,6 +2589,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         snap.usedSlots = used;
         snap.attentionCnt = attn;
+      }
+    }
+    if (ui.pendingOptimisticQueue) {
+      for (const tid of Object.keys(ui.pendingOptimisticQueue)) {
+        const pend = ui.pendingOptimisticQueue[tid];
+        const tk = taskById.get(tid);
+        if (!tk || !Array.isArray(pend) || !pend.length) {
+          delete ui.pendingOptimisticQueue[tid];
+          continue;
+        }
+        const existing = Array.isArray(tk.queuedMessages) ? tk.queuedMessages : [];
+        tk.queuedMessages = [...existing, ...pend];
       }
     }
     // Re-apply lazy-loaded detail cache onto archived tasks so periodic Snapshot refreshes
@@ -3525,6 +3554,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (!isIncrementalRefresh || nextFocusSig !== ui.lastFocusSig) {
         if (isIncrementalRefresh && isInlineTextEditing() && !(focusStatusChanged && isEditingControlStaleForTask(cur))) {
           if (focusStatusChanged) syncFocusStatusChromeInPlace(cur);
+          if (cur) refreshQueueTraysForTask(cur.id, false);
           ui.deferredRenderAll = true;
         } else {
           ui.lastFocusSig = nextFocusSig;
@@ -7009,24 +7039,82 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     </div>`;
   }
 
+  function isTaskQueuePreferred(t) {
+    if (!t) return false;
+    return t.st === 'running' || t.st === 'queued' || (Array.isArray(t.queuedMessages) && t.queuedMessages.length > 0);
+  }
+
+  function renderTaskQueueHostHTML(t, compact) {
+    return `<div class="task-queue-host" data-queue-host="${esc(t.id)}" data-compact="${compact ? '1' : '0'}">${renderTaskQueueTrayHTML(t, compact)}</div>`;
+  }
+
+  function syncComposerQueueModeUI(tid) {
+    const t = (ui.snap?.tasks || []).find(x => x.id === tid);
+    if (!t) return;
+    const queueDefault = isTaskQueuePreferred(t);
+    const termInp = $('#termShell')?.dataset?.termTask === tid ? $('#termCmdInput') : null;
+    if (termInp) {
+      const wantPh = queueDefault
+        ? '输入消息或 / 命令（Enter 自动排队 · Ctrl+Enter 立即发送 · Shift+Enter 换行）'
+        : '输入消息或 / 命令（Enter 立即发送 · Ctrl+Enter 排队 · Shift+Enter 换行）';
+      if (termInp.placeholder !== wantPh) termInp.placeholder = wantPh;
+    }
+    const steerInp = ui.selectedId === tid ? $('#steerInput') : null;
+    if (steerInp) {
+      const wantPh = queueDefault
+        ? '继续补充指令（Enter 自动排队 · Ctrl+Enter 立即发送 · Shift+Enter 换行）...'
+        : `继续追问、补充修改或输入 / 查看命令（Enter 发送，自动续接 ${t.bayName || '智能体'} 会话）...`;
+      if (steerInp.placeholder !== wantPh) steerInp.placeholder = wantPh;
+    }
+    const mTermInp = document.querySelector(`[data-m-term-input="${CSS.escape(tid)}"]`);
+    if (mTermInp) {
+      const wantPh = queueDefault
+        ? '输入消息或 / 命令（Enter 自动排队 · Ctrl+Enter 立即发）'
+        : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）';
+      if (mTermInp.placeholder !== wantPh) mTermInp.placeholder = wantPh;
+    }
+    const mChatInp = document.querySelector(`[data-m-chat-input="${CSS.escape(tid)}"]`);
+    if (mChatInp) {
+      const wantPh = queueDefault
+        ? '补充指令（Enter 自动排队 · Ctrl+Enter 立即发）...'
+        : '补充指令或 / 技能（Enter 立即发 · Ctrl+Enter 排队）...';
+      if (mChatInp.placeholder !== wantPh) mChatInp.placeholder = wantPh;
+    }
+  }
+
   function refreshQueueTraysForTask(tid, focusEdit) {
     const t = (ui.snap?.tasks || []).find(x => x.id === tid);
     if (!t) return;
-    document.querySelectorAll(`.task-queue-tray[data-queue-tray="${CSS.escape(tid)}"]`).forEach(oldTray => {
-      const compact = oldTray.classList.contains('is-compact');
-      const html = renderTaskQueueTrayHTML(t, compact);
-      if (!html) {
-        oldTray.remove();
-        return;
-      }
-      const tpl = document.createElement('template');
-      tpl.innerHTML = html.trim();
-      const nextTray = tpl.content.firstElementChild;
-      if (nextTray) {
-        oldTray.replaceWith(nextTray);
-        if (html.includes('data-inline-local-path')) hydrateInlineImages(nextTray);
-      }
-    });
+    const editSig = ui.editingQM?.taskId === tid ? `${ui.editingQM.msgId}:${fastHashStr(ui.editingQM.text || '')}` : '';
+    const qSig = `${computeQueueSig(t)}|${editSig}`;
+    const hosts = document.querySelectorAll(`.task-queue-host[data-queue-host="${CSS.escape(tid)}"]`);
+    if (hosts.length) {
+      hosts.forEach(host => {
+        if (!focusEdit && host.dataset.qsig === qSig) return;
+        const compact = host.dataset.compact === '1';
+        const html = renderTaskQueueTrayHTML(t, compact);
+        host.dataset.qsig = qSig;
+        host.innerHTML = html;
+        if (html && html.includes('data-inline-local-path')) hydrateInlineImages(host);
+      });
+    } else {
+      document.querySelectorAll(`.task-queue-tray[data-queue-tray="${CSS.escape(tid)}"]`).forEach(oldTray => {
+        const compact = oldTray.classList.contains('is-compact');
+        const html = renderTaskQueueTrayHTML(t, compact);
+        if (!html) {
+          oldTray.remove();
+          return;
+        }
+        const tpl = document.createElement('template');
+        tpl.innerHTML = html.trim();
+        const nextTray = tpl.content.firstElementChild;
+        if (nextTray) {
+          oldTray.replaceWith(nextTray);
+          if (html.includes('data-inline-local-path')) hydrateInlineImages(nextTray);
+        }
+      });
+    }
+    syncComposerQueueModeUI(tid);
     if (focusEdit && ui.editingQM?.taskId === tid) {
       const inp = document.querySelector(`.task-qm-edit-inp[data-qm-edit-inp="${CSS.escape(tid)}"][data-qm-id="${CSS.escape(ui.editingQM.msgId)}"]`);
       if (inp) {
@@ -7035,6 +7123,66 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch {}
       }
     }
+  }
+
+  function enqueueTaskMessageFast(tid, { text = '', attachments = [], onFailRestore = null } = {}) {
+    if (!tid) return Promise.resolve();
+    const cleanText = String(text || '').trim();
+    const attList = Array.isArray(attachments) ? attachments : [];
+    if (!cleanText && !attList.length) return Promise.resolve();
+    if (!ui.termEnqueueQueue) ui.termEnqueueQueue = Object.create(null);
+    if (!ui.pendingOptimisticQueue) ui.pendingOptimisticQueue = Object.create(null);
+    const optId = 'qm_opt_' + (++ui._echoSeq);
+    const optItem = { id: optId, text: cleanText || `（已附 ${attList.length} 个文件）`, _optimistic: true };
+    const removeOpt = () => {
+      const pList = ui.pendingOptimisticQueue?.[tid];
+      if (Array.isArray(pList)) {
+        const nextP = pList.filter(m => m.id !== optId);
+        if (nextP.length) ui.pendingOptimisticQueue[tid] = nextP;
+        else delete ui.pendingOptimisticQueue[tid];
+      }
+      const curT = (ui.snap?.tasks || []).find(x => x.id === tid);
+      if (curT && Array.isArray(curT.queuedMessages)) {
+        curT.queuedMessages = curT.queuedMessages.filter(m => m.id !== optId);
+      }
+    };
+    const pendArr = Array.isArray(ui.pendingOptimisticQueue[tid]) ? ui.pendingOptimisticQueue[tid] : [];
+    ui.pendingOptimisticQueue[tid] = [...pendArr, optItem];
+    const tk = (ui.snap?.tasks || []).find(x => x.id === tid);
+    if (tk) {
+      if (!Array.isArray(tk.queuedMessages)) tk.queuedMessages = [];
+      tk.queuedMessages = [...tk.queuedMessages, optItem];
+      refreshQueueTraysForTask(tid, false);
+    }
+    const prev = ui.termEnqueueQueue[tid] || Promise.resolve();
+    const run = prev.catch(() => {}).then(async () => {
+      try {
+        const payload = { taskId: tid, text: cleanText };
+        if (attList.length) payload.attachments = attList;
+        const snap = await callBackend('enqueueTaskMessage', payload);
+        removeOpt();
+        if (snap) {
+          setSnapshot(snap);
+        }
+        refreshQueueTraysForTask(tid, false);
+        const curT = (ui.snap?.tasks || []).find(x => x.id === tid);
+        const qLen = curT?.queuedMessages?.length || 0;
+        if (qLen > 0) {
+          toast(`已放入待发队列（第 ${qLen} 条），当前轮次完成后自动发送`);
+        } else {
+          toast('当前轮次已空闲，已自动开始发送');
+        }
+      } catch (err) {
+        removeOpt();
+        refreshQueueTraysForTask(tid, false);
+        if (typeof onFailRestore === 'function') onFailRestore();
+        toast('加入队列失败：' + (err?.message || err), 'warn');
+      } finally {
+        if (ui.termEnqueueQueue[tid] === run) delete ui.termEnqueueQueue[tid];
+      }
+    });
+    ui.termEnqueueQueue[tid] = run;
+    return run;
   }
 
   function startEditingQueuedMessage(tid, mid) {
@@ -9486,11 +9634,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="term-activity-bar" id="termActivityBar" style="${effectiveActHtml ? '' : 'display:none'}">${effectiveActHtml}</div>
           <div class="term-status-bar" id="termStatusBar" style="display:none"><i class="s-dot ${isRunning ? 'run pulse' : 'muted'}"></i><span class="term-st-txt">${esc(parts.footerText)}</span></div>
           ${canInteract ? `
-          ${renderTaskQueueTrayHTML(t, false)}
+          ${renderTaskQueueHostHTML(t, false)}
           ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box" id="termPromptBox">
             <span class="term-prompt-glyph">&gt;</span>
-            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="输入消息或 / 命令（Enter 立即发送 · Ctrl+Enter 排队 · Shift+Enter 换行）" autocomplete="off">${esc(termDraft)}</textarea>
+            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="${isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 自动排队 · Ctrl+Enter 立即发送 · Shift+Enter 换行）' : '输入消息或 / 命令（Enter 立即发送 · Ctrl+Enter 排队 · Shift+Enter 换行）'}" autocomplete="off">${esc(termDraft)}</textarea>
             <button type="button" class="term-att-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
             <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" id="btnTermCmdSend" title="立即发送给智能体（Enter）">立即发送</button>
@@ -12580,14 +12728,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <button class="btn live-param-ctl" id="btnApplyRunCfg" data-apply-now="0" title="保存参数，下一轮对话或续跑生效">下轮生效</button>
                   ${canHot ? `<button class="btn primary live-param-ctl" id="btnHotApplyRunCfg" data-apply-now="1" title="保留会话上下文并立即按新参数重启当前轮次">立即热切</button>` : ''}
                 </div>`;
-            const composerPh = canFollowUpReview
-              ? `继续追问、补充修改或输入 / 查看命令（Enter 发送，自动续接 ${esc(t.bayName || '智能体')} 会话）...`
-              : `补充指令、输入 / 查看命令、Ctrl+V 粘贴截图或拖入文件（Enter 发送给 ${esc(t.bayName || '智能体')}）...`;
+            const composerPh = isTaskQueuePreferred(t)
+              ? '继续补充指令（Enter 自动排队 · Ctrl+Enter 立即发送 · Shift+Enter 换行）...'
+              : (canFollowUpReview
+                ? `继续追问、补充修改或输入 / 查看命令（Enter 发送，自动续接 ${esc(t.bayName || '智能体')} 会话）...`
+                : `补充指令、输入 / 查看命令、Ctrl+V 粘贴截图或拖入文件（Enter 发送给 ${esc(t.bayName || '智能体')}）...`);
             const composerHtml = t.st === 'paused' ? '' : isOrcaChatSession
               ? `<div class="banner-strip" style="margin-top:6px;border-radius:6px">
                   <span>该 Orca Chat 会话在桌面端继续对话后，星舵会自动实时同步最新进展。</span>
                 </div>`
-              : `${renderTaskQueueTrayHTML(t, false)}${renderStagedChips(stagedList, 'composer')}
+              : `${renderTaskQueueHostHTML(t, false)}${renderStagedChips(stagedList, 'composer')}
                 <div class="composer-box">
                   <button class="icon-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
                   <button class="icon-btn" data-att-txt="${esc(t.id)}" title="粘贴文本片段或链接作为只读附件">${ICONS.edit}</button>
@@ -12907,11 +13057,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="term-dock is-matrix" data-m-dock="${esc(t.id)}">
           <div class="term-activity-bar" data-m-act="${esc(t.id)}" style="${actHtml ? '' : 'display:none'}">${actHtml}</div>
           ${canInteractTerm ? `
-          ${renderTaskQueueTrayHTML(t, true)}
+          ${renderTaskQueueHostHTML(t, true)}
           ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box" data-m-prompt-box="${esc(t.id)}">
             <span class="term-prompt-glyph">&gt;</span>
-            <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）" autocomplete="off">${esc(draft)}</textarea>
+            <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="${isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 自动排队 · Ctrl+Enter 立即发）' : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）'}" autocomplete="off">${esc(draft)}</textarea>
             <button type="button" class="term-queue-btn" data-m-term-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
             <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}" title="立即发送（Enter）">发送</button>
             ${isRunning ? `<button type="button" class="term-stop-ico-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
@@ -12952,10 +13102,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const chatDock = isOrcaChat
         ? `<div class="m-chat-dock"><div style="font-size:11px;color:var(--text-3);text-align:center;padding:4px 6px">Orca Chat 会话 · 桌面端对话自动实时同步</div></div>`
         : `<div class="m-chat-dock">
-            ${renderTaskQueueTrayHTML(t, true)}
+            ${renderTaskQueueHostHTML(t, true)}
             ${renderStagedChips(mStaged, `mchat:${t.id}`)}
             <div class="m-chat-box">
-              <textarea class="m-chat-input" data-m-chat-input="${esc(t.id)}" rows="1" placeholder="补充指令或 / 技能（Enter 立即发 · Ctrl+Enter 排队）..." autocomplete="off">${esc(draft)}</textarea>
+              <textarea class="m-chat-input" data-m-chat-input="${esc(t.id)}" rows="1" placeholder="${isTaskQueuePreferred(t) ? '补充指令（Enter 自动排队 · Ctrl+Enter 立即发）...' : '补充指令或 / 技能（Enter 立即发 · Ctrl+Enter 排队）...'}" autocomplete="off">${esc(draft)}</textarea>
               ${t.st === 'running' ? `<button type="button" class="term-stop-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（保留会话上下文）">停止</button>` : ''}
               <button type="button" class="term-queue-btn" data-m-chat-queue="${esc(t.id)}" title="放入待发队列（Ctrl+Enter）">排队</button>
               <button type="button" class="m-chat-send" data-m-chat-send="${esc(t.id)}" title="立即发送（Enter）">发送${mStaged.length ? `(${mStaged.length})` : ''}</button>
@@ -13102,6 +13252,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const termBody = $('#termScreenBody');
     const shell = $('#termShell');
     if (!termBody || !t || (shell && shell.dataset.termTask && shell.dataset.termTask !== t.id)) return;
+    refreshQueueTraysForTask(t.id, false);
     ensureScrollStickyObserver(termBody);
     // Zero-FSL selection check: Blink's DOMSelection::type/isCollapsed/anchorNode forces a full synchronous
     // UpdateStyleAndLayout (~2.5ms!) whenever DOM was dirtied by the previous streaming frame.
@@ -19851,16 +20002,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.style.height = '';
       delete ui.drafts['mterm:' + tid];
       pushTermHistory(tid, txt);
-      try {
-        const snap = await callBackend('enqueueTaskMessage', { taskId: tid, text: txt });
-        if (snap) setSnapshot(snap);
-        toast('已放入待发队列，当前轮次完成后自动发送');
-      } catch (err) {
-        inp.value = rawTxt;
-        ui.drafts['mterm:' + tid] = rawTxt;
-        toast('加入队列失败：' + (err?.message || err));
-      }
       inp.focus();
+      enqueueTaskMessageFast(tid, {
+        text: txt,
+        onFailRestore: () => {
+          if (stagedItems.length) stageItemsIntoTermTray(tid, stagedItems, inp);
+          if (inp.isConnected && !inp.value) {
+            inp.value = rawTxt;
+            ui.drafts['mterm:' + tid] = rawTxt;
+            autoGrowTextarea(inp);
+          }
+        },
+      });
       return;
     }
     const mChatQueueBtn = e.target.closest('[data-m-chat-queue]');
@@ -19879,20 +20032,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       delete ui.drafts['mchat:' + tid];
       delete ui.composerStaged[tid];
       updateStagedStripInPlace(tid, `mchat:${tid}`);
-      try {
-        const snap = await callBackend('enqueueTaskMessage', {
-          taskId: tid, text: txt,
-          attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
-        });
-        if (snap) setSnapshot(snap);
-        toast('已放入待发队列，当前轮次完成后自动发送');
-      } catch (err) {
-        inp.value = txt;
-        ui.drafts['mchat:' + tid] = txt;
-        if (staged.length) { ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])]; updateStagedStripInPlace(tid, `mchat:${tid}`); }
-        toast('加入队列失败：' + (err?.message || err));
-      }
       inp.focus();
+      enqueueTaskMessageFast(tid, {
+        text: txt,
+        attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
+        onFailRestore: () => {
+          if (staged.length) { ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])]; updateStagedStripInPlace(tid, `mchat:${tid}`); }
+          if (inp.isConnected && !inp.value) {
+            inp.value = txt;
+            ui.drafts['mchat:' + tid] = txt;
+            autoGrowTextarea(inp);
+          }
+        },
+      });
       return;
     }
     const qmEditBtn = e.target.closest('[data-qm-edit]');
@@ -20248,18 +20400,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       inp.style.height = '';
       delete ui.drafts['term:' + tid];
       pushTermHistory(tid, txt);
-      try {
-        const snap = await callBackend('enqueueTaskMessage', { taskId: tid, text: txt });
-        if (snap) setSnapshot(snap);
-        const curT = (ui.snap?.tasks || []).find(x => x.id === tid);
-        const qLen = curT?.queuedMessages?.length || 1;
-        toast(`已放入待发队列（第 ${qLen} 条），当前轮次完成后自动发送`);
-      } catch (err) {
-        inp.value = rawTxt;
-        ui.drafts['term:' + tid] = rawTxt;
-        toast('加入队列失败：' + (err?.message || err));
-      }
       inp.focus();
+      enqueueTaskMessageFast(tid, {
+        text: txt,
+        onFailRestore: () => {
+          if (stagedItems.length) stageItemsIntoTermTray(tid, stagedItems, inp);
+          if (inp.isConnected && !inp.value) {
+            inp.value = rawTxt;
+            ui.drafts['term:' + tid] = rawTxt;
+            autoGrowTextarea(inp);
+          }
+        },
+      });
       return;
     }
     if (id === 'btnTermCmdSend') {
@@ -20626,35 +20778,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const txt = (inp.value || '').trim();
       const staged = [...(ui.composerStaged[tid] || [])];
       if (!txt && !staged.length) { toast('请输入要放入队列的内容'); inp.focus(); return; }
-      const btn = $('#btnSteerQueue');
-      const stopLoading = beginButtonLoading(btn, { delayMs: 120 });
       inp.value = '';
       inp.style.height = '';
       delete ui.drafts['steer:' + tid];
       delete ui.composerStaged[tid];
       updateStagedStripInPlace(tid, 'composer');
-      try {
-        const snap = await callBackend('enqueueTaskMessage', {
-          taskId: tid, text: txt,
-          attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
-        });
-        if (snap) setSnapshot(snap);
-        const curT = (ui.snap?.tasks || []).find(x => x.id === tid);
-        const qLen = curT?.queuedMessages?.length || 1;
-        toast(`已放入待发队列（第 ${qLen} 条），当前轮次完成后自动发送`);
-      } catch (err) {
-        if (staged.length) {
-          ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])];
-          updateStagedStripInPlace(tid, 'composer');
-        }
-        inp.value = txt;
-        autoGrowTextarea(inp);
-        ui.drafts['steer:' + tid] = txt;
-        toast('加入队列失败：' + (err?.message || err));
-      } finally {
-        stopLoading();
-      }
       inp.focus();
+      enqueueTaskMessageFast(tid, {
+        text: txt,
+        attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
+        onFailRestore: () => {
+          if (staged.length) {
+            ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])];
+            updateStagedStripInPlace(tid, 'composer');
+          }
+          if (inp.isConnected && !inp.value) {
+            inp.value = txt;
+            autoGrowTextarea(inp);
+            ui.drafts['steer:' + tid] = txt;
+          }
+        },
+      });
       return;
     }
     if (id === 'btnSteer') {
@@ -25201,21 +25345,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
       if (!isTaskSlashInp) {
+        const queueBtn = e.target.id === 'termCmdInput'
+          ? $('#btnTermCmdQueue')
+          : e.target.id === 'steerInput'
+            ? $('#btnSteerQueue')
+            : isTermPromptInp
+              ? e.target.closest('.m-pane')?.querySelector(`[data-m-term-queue="${CSS.escape(tid)}"]`)
+              : e.target.closest('.m-pane')?.querySelector(`[data-m-chat-queue="${CSS.escape(tid)}"]`);
+        const termBodyForKey = isTermPromptInp
+          ? (e.target.id === 'termCmdInput' ? $('#termScreenBody') : e.target.closest('.m-pane')?.querySelector('.m-pane-body.is-term'))
+          : null;
+        const curTaskForKey = (ui.snap?.tasks || []).find(x => x.id === tid);
+        const valTrimForKey = String(e.target.value || '').trim();
+        const hasStagedForKey = isTermPromptInp
+          ? Boolean(ui.termStagedByTask?.[tid]?.length)
+          : Boolean(ui.composerStaged?.[tid]?.length);
+        const autoQueueNow = Boolean(
+          queueBtn
+          && isTaskQueuePreferred(curTaskForKey)
+          && (valTrimForKey || hasStagedForKey)
+          && !valTrimForKey.startsWith('/')
+          && !(isTermPromptInp && termBodyForKey?.querySelector('.term-tui-panel'))
+        );
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
           e.preventDefault();
-          const queueBtn = e.target.id === 'termCmdInput'
-            ? $('#btnTermCmdQueue')
-            : e.target.id === 'steerInput'
-              ? $('#btnSteerQueue')
-              : isTermPromptInp
-                ? e.target.closest('.m-pane')?.querySelector(`[data-m-term-queue="${CSS.escape(tid)}"]`)
-                : e.target.closest('.m-pane')?.querySelector(`[data-m-chat-queue="${CSS.escape(tid)}"]`);
-          queueBtn?.click();
+          if (autoQueueNow) sendBtn?.click();
+          else queueBtn?.click();
           return;
         }
         if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
           e.preventDefault();
-          sendBtn?.click();
+          if (autoQueueNow) queueBtn?.click();
+          else sendBtn?.click();
           return;
         }
         if (e.key === 'Enter' && (e.shiftKey || e.altKey)) {

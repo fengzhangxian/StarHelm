@@ -2090,6 +2090,87 @@ func orcaScreenShowsActiveWork(tail []string) bool {
 	return false
 }
 
+// orcaScreenShowsLiveExecution strictly detects unmistakable RIGHT-NOW active agent execution on the
+// live terminal screen (e.g. `esc to cancel`, live Braille spinner `⣿ Running command...`, queued `▸`
+// follow-ups, active subagents/bg tasks, or hollow in-progress `○ Running (...)` without an idle prompt).
+// Unlike orcaScreenShowsActiveWork, historical completed milestones (`● Ran`, `● Edited`, `▸ Thought for`)
+// NEVER trigger this function, so it is safe to override stale `orca agent list` `"done"` reports without
+// ever preventing genuinely finished turns from settling to StatusReview!
+func orcaScreenShowsLiveExecution(tail []string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	start := 0
+	if len(tail) > 24 {
+		start = len(tail) - 24
+	}
+	sub := tail[start:]
+	hasIdleShortcutsHint := false
+	hasHollowInProgress := false
+	for _, raw := range sub {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		if plain == "" {
+			continue
+		}
+		compactLow := strings.Join(strings.Fields(strings.ToLower(plain)), " ")
+		if strings.Contains(compactLow, "? for shortcuts") && !strings.ContainsAny(plain, "。，！？") {
+			hasIdleShortcutsHint = true
+		}
+		// 1. Live interrupt/cancel or queued-message TUI footer hints (unmistakably active turn)
+		if len([]rune(compactLow)) <= 160 && !strings.ContainsAny(plain, "。，！？") {
+			if strings.Contains(compactLow, "esc to cancel") ||
+				strings.Contains(compactLow, "esc to interrupt") ||
+				strings.Contains(compactLow, "press up to edit queued messages") ||
+				strings.Contains(compactLow, "alt+m to send immediately") ||
+				strings.Contains(compactLow, "subagent(s)") ||
+				strings.Contains(compactLow, "timer running") {
+				return true
+			}
+		}
+		// 2. Mid-turn queued user follow-up line (`▸ <msg>`)
+		if isOrcaQueuedPromptLine(plain) {
+			return true
+		}
+		// 3. Live Braille spinner line (e.g. `⣿ Running command...`, `⣟ Generating...`, `⠇ Thinking... 4s`)
+		runes := []rune(plain)
+		if len(runes) >= 3 && runes[0] >= 0x2800 && runes[0] <= 0x28FF && (runes[1] == ' ' || runes[1] == '\t') &&
+			!strings.Contains(plain, "。") && !strings.Contains(compactLow, " steps ·") {
+			return true
+		}
+		// 4. Live transient streaming text (`Generating...`, `Running command...`, `Working · ...`)
+		if isOrcaTransientStreamingLine(plain) {
+			return true
+		}
+		// 5. Live background task / subagent footer rows
+		if isOrcaLiveSubagentLine(plain) {
+			return true
+		}
+		if isOrcaLiveBgTaskHeaderLine(plain) && (strings.HasSuffix(compactLow, "running") || strings.Contains(compactLow, " running")) {
+			return true
+		}
+		// 6. Hollow in-progress tool line (`○ Running (...)`, `○ Calling ...`, etc.)
+		for _, pfx := range []string{"○ Running", "○ Calling ", "○ Reading ", "○ Exploring ", "○ Writing ", "○ Searching ", "○ Editing ", "○ Fetching ", "○ Executing "} {
+			if strings.HasPrefix(plain, pfx) {
+				hasHollowInProgress = true
+				break
+			}
+		}
+	}
+	return hasHollowInProgress && !hasIdleShortcutsHint
+}
+
+// OrcaScreenShowsLiveExecution reports whether a rendered Orca terminal screen currently shows live execution.
+func OrcaScreenShowsLiveExecution(screen string) bool {
+	if strings.TrimSpace(screen) == "" {
+		return false
+	}
+	lines := strings.Split(screen, "\n")
+	if len(lines) > 28 {
+		lines = lines[len(lines)-28:]
+	}
+	return orcaScreenShowsLiveExecution(lines)
+}
+
 // OrcaScreenShowsActiveWork reports whether a rendered Orca terminal screen shows active agent execution.
 func OrcaScreenShowsActiveWork(screen string) bool {
 	if strings.TrimSpace(screen) == "" {
@@ -5595,17 +5676,21 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					o.emit(AgentEvent{Kind: EventFailed, Error: errSummary})
 					return
 				case "done", "idle", "completed":
-					o.setWorkingState(false)
 					screenEmitMu.Lock()
 					curLiveFrame := latestLiveFrame
 					screenEmitMu.Unlock()
-					if curLiveFrame != "" && orcaScreenHasQueuedMessages(strings.Split(curLiveFrame, "\n")) {
-						// Mid-turn follow-up messages are still visibly queued on screen (`▸ ...` / `Press up to edit queued messages`):
-						// keep watching so Turn 1 finishing does not bounce the task back to StatusReview before queued Turn 2 starts!
+					if curLiveFrame != "" && orcaScreenShowsLiveExecution(strings.Split(curLiveFrame, "\n")) {
+						// Live terminal screen unmistakably shows active execution (`esc to cancel`, Braille spinner,
+						// `Running command...`, `○ Running (...)`, or queued `▸` messages) even though `orca agent list`
+						// reported a stale `"done"`: keep watching and never prematurely flip the task to StatusReview!
+						o.setWorkingState(true)
+						sawWorking = true
 						doneTicks = 0
 						nonWaitingTicks = 0
+						o.emit(AgentEvent{Kind: EventHeartbeat})
 						continue
 					}
+					o.setWorkingState(false)
 					msgNotStale := st.UpdatedAt == 0 || baseUpdatedAt == 0 || st.UpdatedAt >= baseUpdatedAt
 					fastAdvanced := (st.UpdatedAt > baseUpdatedAt) || (msgNotStale && lastAgentMsg != "" && lastAgentMsg != baseLastMsg)
 					if inPicker || o.isSendInFlight() || (o.inSteerGrace() && !sawWorking && !fastAdvanced) {
@@ -5667,6 +5752,16 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 							fRaw, _, _ := runCmdSplitOutput(fScrCtx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
 							fScrCancel()
 							if fResp, fOK := parseOrcaTerminalReadResp(fRaw); fOK && len(fResp.Result.Terminal.Tail) > 0 {
+								if orcaScreenShowsLiveExecution(fResp.Result.Terminal.Tail) {
+									// Final fresh `--screen` read right before completing caught active execution
+									// (`esc to cancel` / `Running command...` / spinner / queued follow-up): abort completion!
+									o.setWorkingState(true)
+									sawWorking = true
+									doneTicks = 0
+									nonWaitingTicks = 0
+									o.emit(AgentEvent{Kind: EventHeartbeat})
+									continue
+								}
 								if finalFrame := formatOrcaScreen(fResp.Result.Terminal.Tail); finalFrame != "" && !isOrcaTUIPickerScreen(finalFrame) {
 									curCursor := fResp.Result.Terminal.LatestCursor
 									if curCursor.Valid && lastLatestCursor > 0 && curCursor.Value > lastLatestCursor+40 && !orcaScreensShareOverlap(lastScreen, finalFrame) {
@@ -7424,6 +7519,9 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 					if quickExitCmd != "" && rec.OrcaResumeCmd == "" {
 						rec.OrcaResumeCmd = quickExitCmd
 					}
+				} else if quickScreen != "" && !isOrcaTUIPickerScreen(quickScreen) && (normSt == "done" || normSt == "unknown") && orcaScreenShowsLiveExecution(strings.Split(quickScreen, "\n")) {
+					// Override stale `orca agent list` `"done"` when the live screen unmistakably shows active execution!
+					normSt = "working"
 				}
 				finalOSID := rec.OrcaSessionID
 				if finalOSID == "" {
@@ -7538,6 +7636,12 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 			if pq := parseOrcaTerminalQuestion(strings.Split(liveScreen, "\n"), latest); pq.HasInteractiveMenu {
 				normSt = "waiting"
 			}
+		}
+		if !strings.EqualFold(termStatus, "exited") && liveScreen != "" && !isOrcaTUIPickerScreen(liveScreen) &&
+			(normSt == "done" || normSt == "unknown") && orcaScreenShowsLiveExecution(strings.Split(liveScreen, "\n")) {
+			// Live terminal screen unmistakably shows active execution (`esc to cancel`, Braille spinner,
+			// `Running command...`, `○ Running (...)`, or queued follow-ups): override stale `orca agent list` `"done"`.
+			normSt = "working"
 		}
 		finalOSID := rec.OrcaSessionID
 		if finalOSID == "" && st.ExactMatch && st.OrcaSessionID != "" {
@@ -9115,7 +9219,8 @@ func isOrcaTransientStreamingLine(tr string) bool {
 	}
 	switch low {
 	case "generating...", "generating…", "thinking...", "thinking…", "working...", "working…",
-		"loading...", "loading…", "running...", "running…", "streaming...", "streaming…",
+		"loading...", "loading…", "running...", "running…", "running command...", "running command…",
+		"running commands...", "running commands…", "streaming...", "streaming…",
 		"ating...", "ating..", "erating...", "erating..", "nerating...", "nerating..":
 		return true
 	}

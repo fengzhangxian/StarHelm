@@ -420,3 +420,53 @@ func TestParseOrcaTerminalSendRespAndMidTurnQueuedScreen(t *testing.T) {
 		t.Fatal("expected orcaScreenShowsSubmittedOrWorking=true for queued prompt even without spinner")
 	}
 }
+
+func TestOrcaScreenShowsLiveExecution(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+
+	// 1. Exact reproduction of user screenshot: `○ Running (...)` + `⣿ Running command...` + `esc to cancel`
+	// while `orca agent list` reported a stale `"done"`.
+	runningScreen := strings.Join([]string{
+		"● Called 3 tool(s) (edit_file×2, read_file, run_command)",
+		"○ Thought for 19.0s",
+		"● Edited 2 files (oona-云服务CDN接入与分步覆盖-评估方案.md)",
+		"○ Running (@' import hashlib, pathlib ... (ctrl+o to expand)",
+		"⣿ Running command...",
+		rule,
+		">",
+		rule,
+		"esc to cancel                               auto · Gemini 4 Neon · high",
+	}, "\n")
+	if !OrcaScreenShowsLiveExecution(runningScreen) {
+		t.Fatal("expected OrcaScreenShowsLiveExecution=true when screen shows Running command... and esc to cancel")
+	}
+
+	// 2. Hollow `○ Running (...)` alone (even between spinner redraw ticks) without idle `? for shortcuts`
+	hollowOnly := strings.Join([]string{
+		"● Edited 2 files (a.md)",
+		"○ Running ([Console]::OutputEncoding = ...)",
+		rule,
+		">",
+		rule,
+		"auto · Gemini 4 Neon · high",
+	}, "\n")
+	if !OrcaScreenShowsLiveExecution(hollowOnly) {
+		t.Fatal("expected OrcaScreenShowsLiveExecution=true for active hollow Running line without idle shortcuts hint")
+	}
+
+	// 3. Genuinely finished/idle turn with historical completed milestones MUST return false!
+	idleScreen := strings.Join([]string{
+		"● Called 4 tool(s) (edit_file×2, read_file, run_command)",
+		"● Edited 2 files (oona-云服务CDN接入与分步覆盖-评估方案.md)",
+		"● Ran (python -c ...)",
+		"○ Thought for 19.0s",
+		"已按要求完成更新并同步至笔记库（两侧 SHA-256 校验一致）。",
+		rule,
+		">",
+		rule,
+		"? for shortcuts                             auto · Gemini 4 Neon · high",
+	}, "\n")
+	if OrcaScreenShowsLiveExecution(idleScreen) {
+		t.Fatal("expected OrcaScreenShowsLiveExecution=false for genuinely finished idle screen")
+	}
+}

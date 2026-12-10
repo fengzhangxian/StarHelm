@@ -620,3 +620,54 @@ func TestPromoteQueueEmitsStateChangedImmediately(t *testing.T) {
 		t.Fatalf("expected PromoteQueue/startTaskRun to emit state:changed immediately (verBefore=%d verAfter=%d)", verBefore, sched.CurrentStateVersion())
 	}
 }
+
+func TestEnqueueMessageOnIdleReviewAutoDrainsAndNoBounceBetweenTurns(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:          "task_qm_idle_drain",
+		Source:      domain.SourceLocal,
+		ExternalID:  "ext-qm-idle",
+		Title:       "空闲入队自动消费与轮次切换防闪烁",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationClaude,
+		StationName: "Claude Code",
+		SessionID:   "claude-qm-idle",
+		Detachable:  true,
+	})
+	livePTY := &mockNativePTYHandle{sid: "claude-qm-idle", alive: true, cols: 120, rows: 36}
+	sched.mu.Lock()
+	sched.registerManagedPTYLocked("task_qm_idle_drain", domain.StationClaude, "fp_qm_idle", livePTY)
+	sched.mu.Unlock()
+
+	// 1. Enqueue while already idle in StatusReview -> must auto-drain instead of stranding forever!
+	if _, err := sched.EnqueueMessage(ctx, "task_qm_idle_drain", "空闲时入队的自动消费消息", nil); err != nil {
+		t.Fatalf("EnqueueMessage on idle review: %v", err)
+	}
+	gotImmediate, _ := st.GetTask(ctx, "task_qm_idle_drain")
+	if gotImmediate.Status != domain.StatusRunning {
+		t.Fatalf("expected idle enqueue auto-drain to immediately promote task to StatusRunning, got %s", gotImmediate.Status)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		livePTY.mu.Lock()
+		w := string(livePTY.written)
+		livePTY.mu.Unlock()
+		if strings.Contains(w, "空闲时入队的自动消费消息") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	livePTY.mu.Lock()
+	delivered := string(livePTY.written)
+	livePTY.mu.Unlock()
+	if !strings.Contains(delivered, "空闲时入队的自动消费消息") {
+		t.Fatalf("expected idle-enqueued message auto-delivered to parked PTY, got %q", delivered)
+	}
+}

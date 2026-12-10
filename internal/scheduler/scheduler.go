@@ -3322,7 +3322,7 @@ func (s *Scheduler) syncFocusedTaskSilent(ctx context.Context, taskID string) {
 			}
 		} else if rErr == nil && scr != "" {
 			isPicker := agents.IsOrcaTUIPickerScreen(scr)
-			activeNow := !isPicker && agents.OrcaScreenShowsActiveWork(scr)
+			activeNow := !isPicker && agents.OrcaScreenShowsLiveExecution(scr)
 			if isPicker {
 				s.mu.Lock()
 				prevP := s.livePickerScreens[taskID]
@@ -3998,6 +3998,18 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 		}
 	} else if prevStatus.OccupiesSlot() && updated != nil && !updated.Status.OccupiesSlot() {
 		s.PromoteQueue(persistCtx)
+		// External/desktop-synced turn completion must also auto-drain pending QueuedMessages FIFO!
+		if updated.Status == domain.StatusReview && len(updated.QueuedMessages) > 0 {
+			s.mu.Lock()
+			drainSuppressed := time.Now().Before(s.suppressAutoDrainUntil[taskID])
+			s.mu.Unlock()
+			if !drainSuppressed {
+				if nextMsg := s.popNextQueuedForAutoDrain(persistCtx, taskID); nextMsg != nil {
+					dbChanged = true
+					go s.deliverQueuedMessageAsync(taskID, *nextMsg)
+				}
+			}
+		}
 	}
 	if dbChanged || replyChanged || reattached || handleRebound {
 		if !s.quitting.Load() {
@@ -4417,17 +4429,21 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 	// Immediately extend & wake the hot burst loop so every repaint frame streams back-to-back with zero idle sleep!
 	s.startIdleTermBurst(taskID, station.EffectivePath, sid)
 
-	// Fast-path immediate state transition for Orca review/paused/failed terminals:
-	// the follow-up prompt was ALREADY delivered into Orca, so transition to active queue/running + mount live watcher
-	// immediately (with RecentInputAt grace protection) instead of waiting 1.2s–8s for SyncDesktopSession!
+	// Fast-path immediate state transition for Orca review/paused/failed terminals (or running without watcher
+	// during queued-message handoff): follow-up prompt was ALREADY delivered into Orca, so mount live watcher immediately!
 	promotedImmediately := false
-	if isFollowUpSubmit && (t.Status == domain.StatusReview || t.Status == domain.StatusPaused || t.Status == domain.StatusFailed) {
+	s.mu.Lock()
+	_, hasWatcherNow := s.sessions[taskID]
+	s.mu.Unlock()
+	needWatcherMount := t.Status == domain.StatusReview || t.Status == domain.StatusPaused || t.Status == domain.StatusFailed ||
+		(t.Status == domain.StatusRunning && !hasWatcherNow)
+	if isFollowUpSubmit && needWatcherMount {
 		nextOrd := s.nextQueueOrder(ctx)
 		var prevWasReview bool
 		var prevSummary string
 		var queuedOK bool
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
-			if cur.Status != domain.StatusReview && cur.Status != domain.StatusPaused && cur.Status != domain.StatusFailed {
+			if cur.Status != domain.StatusReview && cur.Status != domain.StatusPaused && cur.Status != domain.StatusFailed && cur.Status != domain.StatusRunning {
 				return false, nil
 			}
 			prevWasReview = cur.Status == domain.StatusReview
@@ -4741,8 +4757,8 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 							"summary": summary,
 						})
 					}
-					// If the terminal visibly started working, reattach full watcher immediately instead of waiting for 1.2s/3.5s sleep!
-					if !triggeredActiveSync && agents.OrcaScreenShowsActiveWork(screen) {
+					// If the terminal visibly started live execution, reattach full watcher immediately instead of waiting!
+					if !triggeredActiveSync && agents.OrcaScreenShowsLiveExecution(screen) {
 						triggeredActiveSync = true
 						go func(tid string) {
 							sCtx, sCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -7523,7 +7539,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			s.PromoteQueue(ctx)
 			zeroOutputBounce := rm.fromReview && !rm.hadNewOutput &&
 				(strings.TrimSpace(ev.Summary) == strings.TrimSpace(rm.prevSummary) || isGenericCompletionSummary(ev.Summary))
-			// Auto-drain the next user-queued follow-up message FIFO before declaring the task ready for review!
+			// Auto-drain the next user-queued follow-up message FIFO without flashing the task into StatusReview!
 			s.mu.Lock()
 			drainSuppressed := time.Now().Before(s.suppressAutoDrainUntil[taskID])
 			if drainSuppressed {
@@ -7531,16 +7547,8 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			}
 			s.mu.Unlock()
 			var nextQueued *domain.QueuedMessage
-			if !zeroOutputBounce && !drainSuppressed {
-				_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
-					if cur.Status != domain.StatusReview || len(cur.QueuedMessages) == 0 {
-						return false, nil
-					}
-					msg := cur.QueuedMessages[0]
-					nextQueued = &msg
-					cur.QueuedMessages = append([]domain.QueuedMessage(nil), cur.QueuedMessages[1:]...)
-					return true, nil
-				})
+			if !drainSuppressed {
+				nextQueued = s.popNextQueuedForAutoDrain(ctx, taskID)
 			}
 			if verifyHandoffAfterTurn && !autoHandedOff && nextQueued == nil {
 				go s.verifyYunxiaoHandoffAfterTurn(taskID)
@@ -8094,6 +8102,23 @@ func (s *Scheduler) EnqueueMessage(ctx context.Context, taskID, text string, att
 	if updated == nil {
 		return nil, errors.New("任务不存在")
 	}
+	// If the task is already idle in StatusReview with no active watcher (e.g. turn just finished right as user clicked 排队),
+	// immediately auto-drain the queued head instead of stranding it in the queue forever!
+	s.mu.Lock()
+	hasActiveSess := s.sessions[taskID] != nil || s.activeRunID[taskID] != ""
+	drainSuppressed := time.Now().Before(s.suppressAutoDrainUntil[taskID])
+	s.mu.Unlock()
+	if !hasActiveSess && !drainSuppressed && updated.Status == domain.StatusReview {
+		if nextMsg := s.popNextQueuedForAutoDrain(ctx, taskID); nextMsg != nil {
+			s.refreshTrayBadge(ctx)
+			s.emit("state:changed", nil)
+			go s.deliverQueuedMessageAsync(taskID, *nextMsg)
+			if latestT, gErr := s.store.GetTaskMeta(ctx, taskID); gErr == nil && latestT != nil {
+				return append([]domain.QueuedMessage(nil), latestT.QueuedMessages...), nil
+			}
+			return nil, nil
+		}
+	}
 	s.emit("state:changed", nil)
 	return out, nil
 }
@@ -8421,6 +8446,26 @@ func (s *Scheduler) deliverQueuedMessageSync(ctx context.Context, taskID, text s
 	return s.SendSteer(ctx, taskID, text)
 }
 
+// popNextQueuedForAutoDrain atomically pops the FIFO head of QueuedMessages when a task just settled to StatusReview
+// and keeps the task visibly in StatusRunning ("正在自动发送排队消息…") so the sidebar never flickers into 待验收 between turns.
+func (s *Scheduler) popNextQueuedForAutoDrain(ctx context.Context, taskID string) *domain.QueuedMessage {
+	var nextQueued *domain.QueuedMessage
+	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Status != domain.StatusReview || len(cur.QueuedMessages) == 0 {
+			return false, nil
+		}
+		msg := cur.QueuedMessages[0]
+		nextQueued = &msg
+		cur.QueuedMessages = append([]domain.QueuedMessage(nil), cur.QueuedMessages[1:]...)
+		cur.Status = domain.StatusRunning
+		cur.Phase = "正在自动发送排队消息…"
+		cur.NeedsMeSince = nil
+		cur.Stalled = false
+		return true, nil
+	})
+	return nextQueued
+}
+
 func (s *Scheduler) deliverQueuedMessageAsync(taskID string, msg domain.QueuedMessage) {
 	if s.quitting.Load() {
 		return
@@ -8433,12 +8478,20 @@ func (s *Scheduler) deliverQueuedMessageAsync(taskID string, msg domain.QueuedMe
 	dCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	if err := s.deliverQueuedMessageSync(dCtx, taskID, msg.Text); err != nil {
-		// Re-prepend failed message so user input is preserved cleanly
+		// Re-prepend failed message so user input is preserved cleanly, and restore StatusReview if no watcher is running.
+		s.mu.Lock()
+		hasActiveW := s.sessions[taskID] != nil || s.activeRunID[taskID] != ""
+		s.mu.Unlock()
 		_, _ = s.store.UpdateTask(dCtx, taskID, func(cur *domain.Task) (bool, error) {
 			cur.QueuedMessages = append([]domain.QueuedMessage{msg}, cur.QueuedMessages...)
+			if !hasActiveW && cur.Status == domain.StatusRunning {
+				cur.Status = domain.StatusReview
+				cur.Phase = "排队消息发送失败，待重试"
+			}
 			return true, nil
 		})
 	}
+	s.refreshTrayBadge(dCtx)
 	s.emit("state:changed", nil)
 }
 
