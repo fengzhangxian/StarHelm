@@ -1173,3 +1173,219 @@ func TestReleaseVerifyToDeployPipelineLoop(t *testing.T) {
 		t.Fatalf("expected newest pipeline run to be linked deploy task, got %+v", view.Pipelines[0])
 	}
 }
+
+func TestReleaseVisualPipelineDriftGateResumeRollbackAndLiveScreenBackfill(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "rel_visual_pipe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Create real git repo with baseline prod commit (shaPrev) + pending commit (shaStage)
+	repoDir := filepath.Join(t.TempDir(), "bffoona")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, gErr := cmd.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Tester")
+	runGit("config", "user.email", "tester@example.com")
+	_ = os.WriteFile(filepath.Join(repoDir, "srv.go"), []byte("package main\n// prod v1\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "chore: prod baseline")
+	shaPrev := runGit("rev-parse", "--short=8", "HEAD")
+
+	_ = os.WriteFile(filepath.Join(repoDir, "srv.go"), []byte("package main\n// release v2\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "feat: new api")
+	shaStage := runGit("rev-parse", "--short=8", "HEAD")
+
+	past := now.Add(-24 * time.Hour)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "prev_prod_1", ExternalID: "prev_prod_1", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "上次生产版本",
+		Release: &domain.ReleaseRecord{
+			Stage: domain.ReleaseStageReleasedProd, Batch: "v1.2.0",
+			Repos: []domain.ReleaseRepoEntry{{Name: "bffoona", Dir: repoDir, Branch: "main", Commit: shaPrev}},
+			ReleasedAt: &past, UpdatedAt: past,
+		},
+		CreatedAt: past, UpdatedAt: past,
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "pend_vis_1", ExternalID: "WTFP-7001", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "订单核心接口重构", RepoPath: repoDir,
+		Release: &domain.ReleaseRecord{
+			Stage: domain.ReleaseStagePendingProd, Batch: "v1.3.0",
+			Repos:        []domain.ReleaseRepoEntry{{Name: "bffoona", Dir: repoDir, Branch: "main", Commit: shaStage}},
+			Configs:      []string{"Apollo: order.v2.enabled=true"},
+			Migrations:   []string{"db/20261210_order_v2.sql"},
+			VerifyPoints: []string{"验证下单接口返回 200", "核查订单列表耗时 < 200ms"},
+			StagedAt:     &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	// A) Seamless retroactive backfill for an ALREADY-RUNNING deploy task started on v0.1.93!
+	started := now.Add(-9 * time.Minute)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "loc_live_legacy", ExternalID: "loc_live_legacy", Source: domain.SourceLocal, Status: domain.StatusRunning,
+		Title: "生产发布：自选发布（运行中老任务）", StartedAt: &started,
+		Release: &domain.ReleaseRecord{
+			DeployMode: "deploy", SourceTaskIDs: []string{"pend_vis_1"}, Batch: "v1.3.0", UpdatedAt: started,
+		},
+		CreatedAt: started, UpdatedAt: started,
+	})
+	liveScreenSample := `
+● Called 3 MCP tools (magpie/dbx__dbx_execute_batch ×3)
+● Explored 2 files (starhelm-prompt.md, dev-workflow.md)
+⣿ 1/7 steps · Running SQL migration batch... 1s
+  └ ✓ 核对远端主干、MR、库与配置基线
+    ● 执行前置 22 个生产 SQL 迁移
+    ○ 发布生产 Apollo 配置并核对
+    ○ 按序合并 MR 并跟踪 6 条流水线部署
+    ○ 执行上线后 4 个 appmng 权限 SQL
+    ○ 执行索引迁移与历史数据补数
+    ○ 生产健康检查与核心业务验收
+`
+	if err := st.SaveTaskScreen(ctx, "loc_live_legacy", liveScreenSample); err != nil {
+		t.Fatalf("SaveTaskScreen: %v", err)
+	}
+	viewLive, err := sched.ListReleaseCenter(ctx, false)
+	if err != nil {
+		t.Fatalf("ListReleaseCenter: %v", err)
+	}
+	var legacyPipe *domain.ReleasePipelineRunView
+	for i := range viewLive.Pipelines {
+		if viewLive.Pipelines[i].TaskID == "loc_live_legacy" {
+			legacyPipe = &viewLive.Pipelines[i]
+			break
+		}
+	}
+	if legacyPipe == nil {
+		t.Fatalf("expected loc_live_legacy in Pipelines, got %+v", viewLive.Pipelines)
+	}
+	if legacyPipe.TaskStatus != domain.StatusRunning {
+		t.Fatalf("must never disrupt running legacy task status, got %s", legacyPipe.TaskStatus)
+	}
+	if len(legacyPipe.PipelineSteps) != 7 || legacyPipe.PipelineSteps[0].Status != "done" || legacyPipe.PipelineSteps[1].Status != "running" || legacyPipe.PipelineSteps[2].Status != "pending" {
+		t.Fatalf("expected 7 parsed live steps without tool bullets, got %+v", legacyPipe.PipelineSteps)
+	}
+	if legacyPipe.EstRemainingSec <= 0 || len(legacyPipe.VerifyChecklist) != 2 || len(legacyPipe.RollbackPlan) == 0 {
+		t.Fatalf("expected backfilled ETA/VerifyChecklist/RollbackPlan, got rem=%d checks=%d rb=%d", legacyPipe.EstRemainingSec, len(legacyPipe.VerifyChecklist), len(legacyPipe.RollbackPlan))
+	}
+
+	// B) Pre-flight drift detection catches late unverified commit!
+	_ = os.WriteFile(filepath.Join(repoDir, "late.go"), []byte("package main\n// late commit\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "fix: late unverified hotfix")
+	drift, err := sched.CheckReleaseDrift(ctx, domain.CheckReleaseDriftRequest{TaskIDs: []string{"pend_vis_1"}, FetchRemote: false})
+	if err != nil || !drift.HasDrift || len(drift.Items) != 1 || drift.Items[0].AheadCount != 1 || !strings.Contains(strings.Join(drift.Items[0].NewCommits, "\n"), "late unverified hotfix") {
+		t.Fatalf("expected pre-flight drift detection to catch late commit, got %+v err=%v", drift, err)
+	}
+
+	// C) New deploy task with High-Risk Gate + live markers + Gate Approval + Resume-from-Failure + Rollback
+	useAIFalse := false
+	gateTrue := true
+	dep, _, err := sched.CreateReleaseDeployTask(ctx, domain.CreateReleaseDeployTaskRequest{
+		TaskIDs: []string{"pend_vis_1"}, Mode: "deploy", Batch: "v1.3.0", UseAI: &useAIFalse, GateHighRisk: &gateTrue,
+	})
+	if err != nil || dep == nil || dep.Release == nil || len(dep.Release.PipelineSteps) < 4 {
+		t.Fatalf("CreateReleaseDeployTask with gates failed: dep=%+v err=%v", dep, err)
+	}
+	if !dep.Release.GateHighRisk || len(dep.Release.VerifyChecklist) != 2 || len(dep.Release.RollbackPlan) == 0 {
+		t.Fatalf("expected GateHighRisk + VerifyChecklist + RollbackPlan populated, got %+v", dep.Release)
+	}
+	if dep.Release.RollbackPlan[0].Name != "bffoona" || dep.Release.RollbackPlan[0].PrevCommit != shaPrev {
+		t.Fatalf("expected RollbackPlan baseline commit=%s, got %+v", shaPrev, dep.Release.RollbackPlan[0])
+	}
+
+	// Ingest markers: preflight done -> migration waiting_gate -> checklist chk_1 done
+	sched.tryIngestReleasePipelineMarkers(ctx, dep.ID, "[REL_STEP:start:preflight]\n[REL_STEP:done:preflight|分支基线一致]\n[REL_STEP:gate:migration|待执行 1 条 SQL]\n[REL_CHECK:done:chk_1|接口返回200]\n")
+	afterMark, _ := st.GetTask(ctx, dep.ID)
+	if afterMark.Release.PipelineSteps[0].Status != "done" || afterMark.Release.PipelineSteps[1].Status != "waiting_gate" || !afterMark.Release.VerifyChecklist[0].Checked {
+		t.Fatalf("unexpected marker ingestion result: steps=%+v checks=%+v", afterMark.Release.PipelineSteps, afterMark.Release.VerifyChecklist)
+	}
+
+	// Approve high-risk gate (notifyAgent=false in unit test)
+	notifyFalse := false
+	afterGate, err := sched.UpdateReleaseStep(ctx, domain.UpdateReleaseStepRequest{
+		TaskID: dep.ID, StepID: "migration", ApproveGate: true, NotifyAgent: &notifyFalse,
+	})
+	if err != nil || !afterGate.Release.PipelineSteps[1].GateApproved || afterGate.Release.PipelineSteps[1].Status != "running" {
+		t.Fatalf("gate approval failed: got %+v err=%v", afterGate, err)
+	}
+
+	// Simulate migration failure -> ResumeReleaseDeploy skips completed preflight and starts from migration
+	_, err = sched.UpdateReleaseStep(ctx, domain.UpdateReleaseStepRequest{
+		TaskID: dep.ID, StepID: "migration", Status: "failed", Message: "SQL 锁超时",
+	})
+	if err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+	resumed, err := sched.ResumeReleaseDeploy(ctx, domain.ResumeReleaseDeployRequest{
+		DeployTaskID: dep.ID, Notes: "已解决锁竞争，继续执行",
+	})
+	if err != nil || resumed == nil || resumed.Release == nil || resumed.Release.ResumeFromStepID != "migration" {
+		t.Fatalf("ResumeReleaseDeploy failed: got %+v err=%v", resumed, err)
+	}
+	if resumed.Release.PipelineSteps[0].Status != "done" || resumed.Release.PipelineSteps[1].Status != "pending" {
+		t.Fatalf("expected resumed task to keep preflight=done and reset migration=pending, got %+v", resumed.Release.PipelineSteps)
+	}
+
+	// Create reverse-order rollback task
+	rbTask, err := sched.CreateReleaseRollback(ctx, domain.CreateReleaseRollbackRequest{
+		DeployTaskID: dep.ID, Reason: "线上回归异常",
+	})
+	if err != nil || rbTask == nil || rbTask.Release == nil || rbTask.Release.DeployMode != "rollback" || rbTask.Release.RollbackOfTaskID != dep.ID {
+		t.Fatalf("CreateReleaseRollback failed: got %+v err=%v", rbTask, err)
+	}
+	if !strings.Contains(rbTask.Description, shaPrev) || len(rbTask.Release.PipelineSteps) < 2 {
+		t.Fatalf("expected rollback task to target prev prod commit %s with rollback steps, got desc=%s steps=%+v", shaPrev, rbTask.Description, rbTask.Release.PipelineSteps)
+	}
+
+	// D) Regression: recording actualSec >= 5 on step completion MUST NOT deadlock SQLite UpdateTask+SetKV, and must persist median duration!
+	startedEarlier := time.Now().UTC().Add(-15 * time.Second)
+	_, _ = st.UpdateTask(ctx, rbTask.ID, func(cur *domain.Task) (bool, error) {
+		cur.Release.PipelineSteps[0].Status = "running"
+		cur.Release.PipelineSteps[0].StartedAt = &startedEarlier
+		return true, nil
+	})
+	doneCtx, doneCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer doneCancel()
+	if _, err := sched.UpdateReleaseStep(doneCtx, domain.UpdateReleaseStepRequest{
+		TaskID: rbTask.ID, StepID: rbTask.Release.PipelineSteps[0].ID, Status: "done",
+	}); err != nil {
+		t.Fatalf("UpdateReleaseStep(done with actualSec>=15s) failed/deadlocked: %v", err)
+	}
+	durStats := sched.loadReleaseStepDurations(ctx)
+	if stStat, ok := durStats["kind:rollback"]; !ok || stStat.MedianSec < 10 {
+		t.Fatalf("expected persisted median duration for kind:rollback >= 10s, got %+v", durStats)
+	}
+
+	// E) Regression: multi-task same-repo CheckReleaseDrift must NOT false-alarm when another task in scope is already at live HEAD!
+	shaLate := runGit("rev-parse", "--short=8", "HEAD")
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "pend_vis_2", ExternalID: "WTFP-7002", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "最新主干提交项", RepoPath: repoDir,
+		Release: &domain.ReleaseRecord{
+			Stage: domain.ReleaseStagePendingProd, Batch: "v1.3.0",
+			Repos:    []domain.ReleaseRepoEntry{{Name: "bffoona", Dir: repoDir, Branch: "main", Commit: shaLate}},
+			StagedAt: &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	noDrift, err := sched.CheckReleaseDrift(ctx, domain.CheckReleaseDriftRequest{
+		TaskIDs: []string{"pend_vis_1", "pend_vis_2"}, FetchRemote: false,
+	})
+	if err != nil || noDrift.HasDrift {
+		t.Fatalf("expected zero false drift when newest task in scope matches live HEAD %s, got %+v err=%v", shaLate, noDrift, err)
+	}
+}

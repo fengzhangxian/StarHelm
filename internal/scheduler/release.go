@@ -2186,6 +2186,7 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 	if err != nil {
 		return domain.ReleaseCenterView{}, err
 	}
+	s.backfillActiveDeployTasks(ctx, tasks)
 	view, staleUnblockIDs := buildReleaseCenterView(ctx, tasks, refreshGit)
 	if len(staleUnblockIDs) > 0 {
 		nowHeal := time.Now().UTC()
@@ -2545,7 +2546,7 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 			continue
 		}
 		dm := strings.ToLower(strings.TrimSpace(t.Release.DeployMode))
-		if dm != "verify" && dm != "deploy" {
+		if dm != "verify" && dm != "deploy" && dm != "rollback" {
 			continue
 		}
 		if t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived {
@@ -2580,7 +2581,9 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 				}
 			}
 		} else {
-			if t.Status == domain.StatusDone {
+			if t.Status == domain.StatusFailed {
+				vStatus = "failed"
+			} else if t.Status == domain.StatusDone {
 				vStatus = "done"
 			} else if t.Status == domain.StatusReview {
 				vStatus = "review"
@@ -2604,6 +2607,7 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 		if !t.Release.UpdatedAt.IsZero() && t.Release.UpdatedAt.After(ts) {
 			ts = t.Release.UpdatedAt
 		}
+		compSteps, totSteps, estTot, estRem, ovStepID, gateStepID := computeReleasePipelineETA(t.Release.PipelineSteps, time.Now().UTC())
 		pipes = append(pipes, domain.ReleasePipelineRunView{
 			TaskID:              t.ID,
 			Title:               t.Title,
@@ -2615,23 +2619,35 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 			VerifyStatus:        vStatus,
 			VerifyTaskID:        strings.TrimSpace(t.Release.VerifyTaskID),
 			DeployTaskID:        strings.TrimSpace(t.Release.DeployTaskID),
+			RollbackTaskID:      strings.TrimSpace(t.Release.RollbackTaskID),
+			RollbackOfTaskID:    strings.TrimSpace(t.Release.RollbackOfTaskID),
 			SourceTaskIDs:       append([]string(nil), t.Release.SourceTaskIDs...),
 			TotalSourceCount:    totalSrc,
 			PendingSourceCount:  pendingSrc,
 			VerifiedSourceCount: verifiedSrc,
+			PipelineSteps:       append([]domain.ReleasePipelineStep(nil), t.Release.PipelineSteps...),
+			VerifyChecklist:     append([]domain.ReleaseVerifyCheckItem(nil), t.Release.VerifyChecklist...),
+			RollbackPlan:        append([]domain.ReleaseRollbackEntry(nil), t.Release.RollbackPlan...),
+			CompletedSteps:      compSteps,
+			TotalSteps:          totSteps,
+			EstTotalSec:         estTot,
+			EstRemainingSec:     estRem,
+			OverdueStepID:       ovStepID,
+			WaitingGateStepID:   gateStepID,
+			GateHighRisk:        t.Release.GateHighRisk,
 			Summary:             shortSum,
 			FullSummary:         fullSum,
 			UpdatedAt:           ts,
 		})
 	}
 	pipePriority := func(p domain.ReleasePipelineRunView) int {
-		if p.DeployMode == "deploy" && p.TaskStatus != domain.StatusDone {
+		if (p.DeployMode == "deploy" || p.DeployMode == "rollback") && p.TaskStatus != domain.StatusDone {
 			return 3
 		}
 		if p.DeployMode == "verify" && p.VerifyStatus != "promoted" && p.VerifyStatus != "issues" {
 			return 2
 		}
-		if p.DeployMode == "deploy" {
+		if p.DeployMode == "deploy" || p.DeployMode == "rollback" {
 			return 1
 		}
 		return 0
@@ -3677,6 +3693,7 @@ func (s *Scheduler) SyncReleaseVerifyResult(ctx context.Context, req domain.Sync
 				FromVerifyTaskID: vt.ID,
 				VerifyConclusion: conclusion,
 				SyncVerified:     &noResync,
+				GateHighRisk:     req.GateHighRisk,
 			})
 			if dErr != nil {
 				return res, dErr
@@ -3859,6 +3876,24 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 	descBuilder.WriteString("\n\n---\n\n")
 	descBuilder.WriteString(plan.TechMarkdown)
 
+	var pipeSteps []domain.ReleasePipelineStep
+	var verifyChecklist []domain.ReleaseVerifyCheckItem
+	var rollbackPlan []domain.ReleaseRollbackEntry
+	var gateHighRisk bool
+	var estTotalSec, estRemSec int
+	if mode == "deploy" {
+		if req.GateHighRisk != nil {
+			gateHighRisk = *req.GateHighRisk
+		}
+		stats := s.loadReleaseStepDurations(ctx)
+		allLight, _ := s.store.ListTasksLight(ctx)
+		pipeSteps = buildDeployPipelineSteps(stats, plan, gateHighRisk)
+		verifyChecklist = buildVerifyChecklistItems(plan)
+		rollbackPlan = buildRollbackPlanEntries(allLight, plan)
+		_, _, estTotalSec, estRemSec, _, _ = computeReleasePipelineETA(pipeSteps, now)
+		descBuilder.WriteString(buildDeployMarkerInstructions(pipeSteps, verifyChecklist, gateHighRisk))
+	}
+
 	deployID := "loc_" + uuid.NewString()[:8]
 	verifyRefID := ""
 	if fromVerify != nil {
@@ -3888,6 +3923,12 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 			VerifyTaskID:    verifyRefID,
 			VerifyRound:     round,
 			VerifiedSummary: deployCarriedSummary,
+			PipelineSteps:   pipeSteps,
+			VerifyChecklist: verifyChecklist,
+			RollbackPlan:    rollbackPlan,
+			GateHighRisk:    gateHighRisk,
+			EstTotalSec:     estTotalSec,
+			EstRemainingSec: estRemSec,
 			UpdatedAt:       now,
 		},
 		CreatedAt: now,

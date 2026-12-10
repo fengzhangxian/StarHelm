@@ -116,6 +116,10 @@ type Scheduler struct {
 	termSyncDirty        map[string]bool
 	termTouchInFlight    map[string]bool
 	gitFilesScanAt       map[string]time.Time
+	relTaskModeCache     sync.Map // taskID -> "none" | "deploy" | "rollback" (zero-DB fast path for EventTermScreen/EventStep)
+	relLastMarkerSig     sync.Map // taskID -> last ingested checklist/marker signature
+	relBackfilledTasks   sync.Map // taskID -> true once legacy deploy backfill has been attempted
+	relDurMu             sync.Mutex
 	dtWorker             *dingTalkWorker
 	bgCtx                context.Context
 	lastSmartRec         *domain.SmartRecommendResult
@@ -5553,6 +5557,9 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	}
 
 	tasks, err := s.store.ListTasks(ctx)
+	if err == nil && len(tasks) > 0 {
+		s.backfillActiveDeployTasks(ctx, tasks)
+	}
 	if err != nil {
 		return domain.Snapshot{}, err
 	}
@@ -7050,6 +7057,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			if allowStep {
 				s.emit("task:step", ev.Step)
 				_, _ = s.store.AppendStep(ctx, *ev.Step)
+				s.tryIngestReleasePipelineMarkers(ctx, taskID, ev.Step.Title+"\n"+ev.Step.Raw)
 				if clearedStalled {
 					s.emit("state:changed", nil)
 				}
@@ -7276,6 +7284,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						})
 						if screenToPersist != "" {
 							_ = s.store.SaveTaskScreen(tCtx, taskID, screenToPersist)
+							s.tryIngestReleasePipelineMarkers(tCtx, taskID, screenToPersist)
 						}
 						tCancel()
 						if stateUpdated {
@@ -7581,6 +7590,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					s.clearReattachBackoff(taskID)
 					s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 已提交待验收", stationName), title, "completed")
 				}
+				s.tryIngestReleasePipelineMarkers(ctx, taskID, ev.Summary+"\n"+finalScreen)
 				s.refreshTrayBadge(ctx)
 				s.emit("state:changed", nil)
 				if !zeroOutputBounce {

@@ -4703,6 +4703,19 @@
       if (files.length) await handleReleaseManifestFiles(files);
       return;
     }
+    if (t.matches('[data-sm-rel-vcheck-id]')) {
+      const tid = t.dataset.smRelVcheckTask || '';
+      const cid = t.dataset.smRelVcheckId || '';
+      if (tid && cid) {
+        try {
+          const res = await callBackend('updateReleaseStep', { taskId: tid, checkId: cid, checked: Boolean(t.checked) });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+        } catch (err) {
+          toast('更新验收项失败：' + errMsg(err));
+        }
+      }
+      return;
+    }
     if (t.id === 'smRelEpForceCb') {
       S.relForceAi = Boolean(t.checked);
       try { localStorage.setItem('starhelm_pref_rel_force_ai', S.relForceAi ? '1' : '0'); } catch {}
@@ -5468,7 +5481,7 @@
     const pipelines = [];
     for (const t of tasks) {
       const dm = String(t.release?.deployMode || '').trim().toLowerCase();
-      if (dm !== 'verify' && dm !== 'deploy') continue;
+      if (dm !== 'verify' && dm !== 'deploy' && dm !== 'rollback') continue;
       if (t.st === 'cancelled' || t.st === 'archived') continue;
       const srcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
       let pendingSrc = 0;
@@ -5487,9 +5500,11 @@
         if (t.release?.deployTaskId || vStatus === 'promoted') vStatus = 'promoted';
         else if (vStatus !== 'passed' && vStatus !== 'issues') vStatus = (t.st === 'review' || t.st === 'done') ? 'review' : 'running';
       } else {
-        vStatus = t.st === 'done' ? 'done' : (t.st === 'review' ? 'review' : 'running');
+        vStatus = t.st === 'failed' ? 'failed' : (t.st === 'done' ? 'done' : (t.st === 'review' ? 'review' : 'running'));
       }
       const fullSum = String(t.release?.verifiedSummary || t.summary || '').trim();
+      const steps = Array.isArray(t.release?.pipelineSteps) ? t.release.pipelineSteps : [];
+      const eta = relComputeClientETA(steps);
       pipelines.push({
         taskId: t.id,
         title: t.title,
@@ -5501,16 +5516,34 @@
         verifyStatus: vStatus,
         verifyTaskId: t.release?.verifyTaskId || '',
         deployTaskId: t.release?.deployTaskId || '',
+        rollbackTaskId: t.release?.rollbackTaskId || '',
+        rollbackOfTaskId: t.release?.rollbackOfTaskId || '',
         sourceTaskIds: srcIds,
         totalSourceCount: srcIds.length,
         pendingSourceCount: pendingSrc,
         verifiedSourceCount: verifiedSrc,
+        pipelineSteps: steps,
+        verifyChecklist: Array.isArray(t.release?.verifyChecklist) ? t.release.verifyChecklist : [],
+        rollbackPlan: Array.isArray(t.release?.rollbackPlan) ? t.release.rollbackPlan : [],
+        completedSteps: eta.completed,
+        totalSteps: eta.total,
+        estTotalSec: eta.estTotalSec,
+        estRemainingSec: eta.estRemainingSec,
+        overdueStepId: eta.overdueStep?.id || '',
+        waitingGateStepId: eta.waitingGateStep?.id || '',
+        gateHighRisk: Boolean(t.release?.gateHighRisk),
         summary: mdPlain(fullSum.split(/\r?\n/).find(l => l.trim()) || '').slice(0, 140),
         fullSummary: fullSum,
         updatedAt: t.release?.updatedAt || t.updatedAt || '',
       });
     }
-    pipelines.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    const pipePrio = p => {
+      if ((p.deployMode === 'deploy' || p.deployMode === 'rollback') && p.taskStatus !== 'done') return 3;
+      if (p.deployMode === 'verify' && p.verifyStatus !== 'promoted' && p.verifyStatus !== 'issues') return 2;
+      if (p.deployMode === 'deploy' || p.deployMode === 'rollback') return 1;
+      return 0;
+    };
+    pipelines.sort((a, b) => (pipePrio(b) - pipePrio(a)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     return { pending, released, pipelines: pipelines.slice(0, 8), pendingCount: pending.length, blockedCount, overlapCount: 0, staleCount: 0 };
   }
 
@@ -5524,7 +5557,9 @@
     for (const t of tasks) {
       if (!t.release || (!t.release.stage && !t.release.deployMode)) continue;
       const r = t.release;
-      parts.push(`${t.id}:${t.st}:${t.title}:${r.stage || ''}:${r.deployMode || ''}:${r.verifyStatus || ''}:${r.verifyRound || 0}:${r.deployTaskId || ''}:${r.blocked ? 1 : 0}:${r.verifiedByUser ? 1 : 0}:${r.batch || ''}:${r.updatedAt || ''}:${(r.repos || []).length}:${(r.configs || []).length}`);
+      const stepSig = (r.pipelineSteps || []).map(st => `${st.id}:${st.status}:${st.actualSec || 0}`).join(',');
+      const chkDone = (r.verifyChecklist || []).filter(c => c.checked).length;
+      parts.push(`${t.id}:${t.st}:${t.title}:${r.stage || ''}:${r.deployMode || ''}:${r.verifyStatus || ''}:${r.verifyRound || 0}:${r.deployTaskId || ''}:${r.rollbackTaskId || ''}:${r.blocked ? 1 : 0}:${r.verifiedByUser ? 1 : 0}:${r.batch || ''}:${r.updatedAt || ''}:${(r.repos || []).length}:${(r.configs || []).length}:${stepSig}:${chkDone}`);
     }
     return parts.join('|');
   }
@@ -6133,7 +6168,7 @@
     const colKey = [...S.relCollapsedGroups].sort().join(',');
     const archKey = archivesAll.map(a => `${a.version}:${a.updatedAt || ''}:${(a.conclusion || '').length}:${a.taskCount}`).join(',');
     const pipelinesAll = Array.isArray(data.pipelines) ? data.pipelines : [];
-    const pipeKey = pipelinesAll.map(p => `${p.taskId}:${p.deployMode}:${p.taskStatus}:${p.verifyStatus}:${p.verifyRound}:${p.deployTaskId}:${p.pendingSourceCount}:${p.verifiedSourceCount}:${p.updatedAt || ''}`).join(',');
+    const pipeKey = pipelinesAll.map(p => `${p.taskId}:${p.deployMode}:${p.taskStatus}:${p.verifyStatus}:${p.verifyRound}:${p.deployTaskId}:${p.rollbackTaskId || ''}:${p.pendingSourceCount}:${p.verifiedSourceCount}:${p.completedSteps || 0}/${p.totalSteps || 0}:${p.waitingGateStepId || ''}:${(p.pipelineSteps || []).map(st => st.status).join('.')}:${p.updatedAt || ''}`).join(',');
     const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.blockedReason || ''}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.release?.contributor || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
     const collabSig = `${S.relCollabOpen ? 1 : 0}:${S.relCollabLoading ? 1 : 0}:${S.relCollabColleagueOnly ? 1 : 0}:${S.relCollabIncludeAllRepos ? 1 : 0}:${S.relCollabDismissed.size}:${S.relCollabData?.scannedAt || ''}:${(S.relCollabData?.candidates || []).map(c => c.id).join(',')}`;
     const renderSig = [
@@ -6609,14 +6644,16 @@
             </div>
             <button type="button" class="icon-btn" data-sm-close-modal="smRelPromoteModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
-          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+            <div id="smRelPromoteDrift" class="sm-rel-drift-box" style="display:none"></div>
             <div class="s-field">
               <label for="smRelPromoteConclusion">核对结论与最新修正（将同步带入生产发布任务）</label>
-              <textarea id="smRelPromoteConclusion" class="native-ta" style="min-height:110px" placeholder="确认最终仓库/分支/Commit、配置与 SQL 变更结论…"></textarea>
+              <textarea id="smRelPromoteConclusion" class="native-ta" style="min-height:96px" placeholder="确认最终仓库/分支/Commit、配置与 SQL 变更结论…"></textarea>
             </div>
             <div class="sm-rel-promote-opts">
               <label class="sm-rel-opt-chk"><input type="checkbox" id="smRelPromoteRefreshGit" checked /><span>同步关联仓库最新 Git 分支与 Commit 快照</span></label>
               <label class="sm-rel-opt-chk"><input type="checkbox" id="smRelPromoteMarkVer" checked /><span>将勾选待发项标为「已核对」</span></label>
+              <label class="sm-rel-opt-chk"><input type="checkbox" id="smRelPromoteGateHighRisk" /><span>SQL / 核心配置执行前暂停人工放行</span></label>
             </div>
             <div class="s-field">
               <label id="smRelPromoteItemsLbl">关联待发清单</label>
@@ -6630,6 +6667,38 @@
               <button type="button" class="btn" id="smRelPromoteSyncBtn" data-sm-rel-promote-sync="1">仅同步核对无误</button>
               <button type="button" class="btn primary is-cta-ok" id="smRelPromoteDeployBtn" data-sm-rel-promote-deploy="1">同步并派发生产发布</button>
             </div>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+    }
+
+    if (!$('#smRelRollbackModal')) {
+      const m = document.createElement('div');
+      m.className = 'modal-layer';
+      m.id = 'smRelRollbackModal';
+      m.innerHTML = `
+        <div class="modal-box sm-rel-promote-box">
+          <div class="modal-hd">
+            <div class="sm-rel-promote-hd">
+              <h3>生成生产回滚任务（逆序）</h3>
+              <span class="sm-rel-pill is-danger" id="smRelRollbackMeta"></span>
+            </div>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelRollbackModal" aria-label="关闭">${SM_ICONS.close}</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+            <div class="s-field">
+              <label for="smRelRollbackReason">回滚原因</label>
+              <input id="smRelRollbackReason" type="text" class="native-input" placeholder="例如：核心接口 500 飙升 / 回归验证不通过" />
+            </div>
+            <div class="s-field">
+              <label>逆序回滚快照（勾选需要回滚的服务）</label>
+              <div id="smRelRollbackList" class="sm-rel-promote-items"></div>
+            </div>
+          </div>
+          <div class="modal-ft" style="justify-content:flex-end;gap:8px">
+            <button type="button" class="btn" data-sm-close-modal="smRelRollbackModal">取消</button>
+            <button type="button" class="btn danger" id="smRelRollbackConfirmBtn" data-sm-rel-confirm-rollback="1">生成并派发回滚任务</button>
           </div>
         </div>`;
       document.body.appendChild(m);
@@ -7201,17 +7270,210 @@
     }).join('')}</div>`;
   }
 
+  function relFormatDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (s < 60) return `${s}秒`;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m < 60) return r > 0 ? `${m}分${r}秒` : `${m}分`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm > 0 ? `${h}小时${rm}分` : `${h}小时`;
+  }
+
+  function relComputeClientETA(steps) {
+    const list = Array.isArray(steps) ? steps : [];
+    const nowMs = Date.now();
+    let completed = 0;
+    let estTotalSec = 0;
+    let estRemainingSec = 0;
+    let overdueStep = null;
+    let waitingGateStep = null;
+    let failedStep = null;
+    let anyHistory = false;
+
+    for (const st of list) {
+      const est = Number(st.estDurationSec || 90);
+      estTotalSec += est;
+      if (st.estFromHistory) anyHistory = true;
+      if (st.status === 'done' || st.status === 'skipped') {
+        completed++;
+      } else if (st.status === 'waiting_gate') {
+        if (!waitingGateStep) waitingGateStep = st;
+        estRemainingSec += est;
+      } else if (st.status === 'failed') {
+        if (!failedStep) failedStep = st;
+        estRemainingSec += est;
+      } else if (st.status === 'running') {
+        let rem = est;
+        if (st.startedAt) {
+          const startedMs = Date.parse(st.startedAt);
+          if (Number.isFinite(startedMs)) {
+            const elapsed = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+            rem = Math.max(15, est - elapsed);
+            const thresh = Math.max(90, Math.round(est * 1.5));
+            if (elapsed > thresh && !overdueStep) overdueStep = { ...st, elapsedSec: elapsed };
+          }
+        }
+        estRemainingSec += rem;
+      } else {
+        estRemainingSec += est;
+      }
+    }
+    return {
+      completed,
+      total: list.length,
+      estTotalSec,
+      estRemainingSec,
+      overdueStep,
+      waitingGateStep,
+      failedStep,
+      anyHistory,
+    };
+  }
+
+  function ensureRelEtaTicker() {
+    if (S.relEtaTimer) return;
+    S.relEtaTimer = setInterval(() => {
+      if (document.hidden) return;
+      const etaEls = document.querySelectorAll('[data-sm-rel-eta-task]');
+      const stepEls = document.querySelectorAll('[data-sm-rel-step-timer]');
+      if (!etaEls.length && !stepEls.length) return;
+      const tasks = getTasks();
+      const nowMs = Date.now();
+      etaEls.forEach(el => {
+        const tid = el.dataset.smRelEtaTask;
+        const t = tasks.find(x => x.id === tid);
+        const steps = t?.release?.pipelineSteps;
+        if (!Array.isArray(steps) || !steps.length) return;
+        const eta = relComputeClientETA(steps);
+        if (eta.completed >= eta.total) {
+          el.textContent = '全部步骤已完成';
+          el.classList.remove('is-warn');
+        } else if (eta.waitingGateStep) {
+          el.textContent = `⏸ 等待人工放行：${eta.waitingGateStep.title}`;
+          el.classList.add('is-warn');
+        } else if (eta.overdueStep) {
+          el.textContent = `⚠ ${eta.overdueStep.title} 耗时偏长（已 ${relFormatDuration(eta.overdueStep.elapsedSec)}）`;
+          el.classList.add('is-warn');
+        } else {
+          el.textContent = `预计剩余约 ${relFormatDuration(eta.estRemainingSec)}`;
+          el.classList.remove('is-warn');
+        }
+      });
+      stepEls.forEach(el => {
+        const startedMs = Date.parse(el.dataset.smRelStepTimer || '');
+        const est = Number(el.dataset.smRelStepEst || 90);
+        if (!Number.isFinite(startedMs)) return;
+        const elapsed = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+        const over = elapsed > Math.max(90, Math.round(est * 1.5));
+        el.textContent = over ? `耗时偏长 ${relFormatDuration(elapsed)}` : `${relFormatDuration(elapsed)} / ~${relFormatDuration(est)}`;
+        el.classList.toggle('is-warn', over);
+      });
+    }, 1000);
+  }
+
+  function relRenderStepsVisualHTML(taskId, steps, compact = false) {
+    const list = Array.isArray(steps) ? steps : [];
+    if (!list.length) return '';
+    ensureRelEtaTicker();
+    const nowMs = Date.now();
+    const statusIcon = st => {
+      if (st.status === 'done') return '✓';
+      if (st.status === 'running') return '●';
+      if (st.status === 'waiting_gate') return '⏸';
+      if (st.status === 'failed') return '✕';
+      if (st.status === 'skipped') return '↷';
+      return '○';
+    };
+    return `<div class="sm-rel-step-grid${compact ? ' is-compact' : ''}">
+      ${list.map(st => {
+        const est = Number(st.estDurationSec || 90);
+        let timeHtml = '';
+        if (st.status === 'done' && st.actualSec > 0) {
+          timeHtml = `<span class="sm-rel-step-time">${esc(relFormatDuration(st.actualSec))}</span>`;
+        } else if (st.status === 'running' && st.startedAt) {
+          const startedMs = Date.parse(st.startedAt);
+          const elapsed = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : 0;
+          const over = elapsed > Math.max(90, Math.round(est * 1.5));
+          timeHtml = `<span class="sm-rel-step-time${over ? ' is-warn' : ''}" data-sm-rel-step-timer="${esc(st.startedAt)}" data-sm-rel-step-est="${est}">${over ? `耗时偏长 ${esc(relFormatDuration(elapsed))}` : `${esc(relFormatDuration(elapsed))} / ~${esc(relFormatDuration(est))}`}</span>`;
+        } else if (st.status === 'pending' || st.status === 'waiting_gate') {
+          timeHtml = `<span class="sm-rel-step-time">~${esc(relFormatDuration(est))}</span>`;
+        }
+        let inlineAct = '';
+        if (st.status === 'waiting_gate') {
+          inlineAct = `<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-approve-gate="${esc(taskId)}|${esc(st.id)}">放行</button>`;
+        } else if (st.status === 'failed') {
+          inlineAct = `<button type="button" class="btn sm-btn-xs primary" data-sm-rel-resume-deploy="${esc(taskId)}|${esc(st.id)}">从此步续发</button>`;
+        } else if (!compact && st.status !== 'done' && st.status !== 'skipped') {
+          inlineAct = `<button type="button" class="sm-rel-step-done-btn" data-sm-rel-step-done="${esc(taskId)}|${esc(st.id)}" title="手动标记该步骤已完成">✓</button>`;
+        }
+        return `
+          <div class="sm-rel-step-card is-${esc(st.status || 'pending')}" data-sm-rel-step-id="${esc(st.id)}" title="${esc(st.message || st.detail || st.title)}">
+            <span class="sm-rel-step-ico">${statusIcon(st)}</span>
+            <div class="sm-rel-step-main">
+              <div class="sm-rel-step-title">${esc(st.title)}${st.commit ? `<code>${esc(st.commit)}</code>` : ''}</div>
+              ${timeHtml || st.message ? `<div class="sm-rel-step-sub">${timeHtml}${st.message ? `<span class="sm-rel-step-msg">${esc(st.message)}</span>` : ''}</div>` : ''}
+            </div>
+            ${inlineAct}
+          </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function relRenderVerifyChecklistHTML(taskId, checks) {
+    const list = Array.isArray(checks) ? checks : [];
+    if (!list.length) return '';
+    const doneCnt = list.filter(c => c.checked).length;
+    return `
+      <details class="sm-rel-vcheck-box"${S.relVcheckOpen ? ' open' : ''}>
+        <summary class="sm-rel-vcheck-sum" data-sm-rel-toggle-vcheck="1">线上回归验收清单 <span>${doneCnt}/${list.length}</span></summary>
+        <div class="sm-rel-vcheck-list">
+          ${list.map(c => `
+            <label class="sm-rel-vcheck-item${c.checked ? ' is-done' : ''}">
+              <input type="checkbox" data-sm-rel-vcheck-task="${esc(taskId)}" data-sm-rel-vcheck-id="${esc(c.id)}" ${c.checked ? 'checked' : ''} />
+              <span class="sm-rel-vcheck-txt">${esc(c.text)}</span>
+              ${c.evidence ? `<span class="sm-rel-vcheck-ev">${esc(c.evidence)}</span>` : ''}
+            </label>`).join('')}
+        </div>
+      </details>`;
+  }
+
+  function relRenderETABadgeHTML(taskId, steps, taskStatus) {
+    const list = Array.isArray(steps) ? steps : [];
+    if (!list.length) return '';
+    ensureRelEtaTicker();
+    const eta = relComputeClientETA(list);
+    if (taskStatus === 'done' || eta.completed >= eta.total) {
+      return `<span class="sm-rel-eta-badge is-ok" title="步骤进度">${eta.completed}/${eta.total} 步完成</span>`;
+    }
+    const tip = eta.anyHistory ? '基于历史发布耗时中位数估算' : '基于步骤默认基线估算（随发布记录自动校准）';
+    let cls = '';
+    let txt = `预计剩余约 ${relFormatDuration(eta.estRemainingSec)}`;
+    if (eta.waitingGateStep) {
+      cls = ' is-warn';
+      txt = `⏸ 等待放行：${eta.waitingGateStep.title}`;
+    } else if (eta.overdueStep) {
+      cls = ' is-warn';
+      txt = `⚠ ${eta.overdueStep.title} 耗时偏长`;
+    }
+    return `<span class="sm-rel-pipe-prog">${eta.completed}/${eta.total} 步</span><span class="sm-rel-eta-badge${cls}" data-sm-rel-eta-task="${esc(taskId)}" title="${esc(tip)}">${esc(txt)}</span>`;
+  }
+
   function relRenderPipelineStripHTML(pipelines) {
     const list = Array.isArray(pipelines) ? pipelines : [];
     if (!list.length) return '';
-    // Prefer an active deploy run if present, otherwise the newest verify run
-    const primary = list.find(p => p.deployMode === 'deploy' && p.taskStatus !== 'done')
+    const primary = list.find(p => (p.deployMode === 'deploy' || p.deployMode === 'rollback') && p.taskStatus !== 'done')
       || list.find(p => p.deployMode === 'verify' && p.verifyStatus !== 'promoted')
       || list[0];
     if (!primary) return '';
 
     const isVerify = primary.deployMode === 'verify';
+    const isRollback = primary.deployMode === 'rollback';
     const round = Math.max(1, Number(primary.verifyRound || 1));
+    const steps = Array.isArray(primary.pipelineSteps) ? primary.pipelineSteps : [];
+    const eta = relComputeClientETA(steps);
+
     let activeStep = 1;
     let badgeTone = 'is-accent';
     let badgeText = '核对中';
@@ -7221,10 +7483,14 @@
       else if (primary.verifyStatus === 'issues') { activeStep = 1; badgeTone = 'is-warn'; badgeText = '待修复再核'; }
       else if (primary.verifyStatus === 'review') { activeStep = 2; badgeTone = 'is-warn'; badgeText = '核对待确认'; }
       else { activeStep = 1; badgeTone = 'is-accent'; badgeText = primary.taskStatus === 'inbox' ? '待派发核对' : '核对中'; }
+    } else if (isRollback) {
+      activeStep = 3;
+      badgeTone = primary.taskStatus === 'done' ? 'is-ok' : 'is-danger';
+      badgeText = primary.taskStatus === 'done' ? '回滚完成' : '生产回滚中';
     } else {
       activeStep = primary.taskStatus === 'done' ? 4 : 3;
-      badgeTone = primary.taskStatus === 'review' ? 'is-warn' : (primary.taskStatus === 'done' ? 'is-ok' : 'is-accent');
-      badgeText = primary.taskStatus === 'review' ? '发布待验收' : (primary.taskStatus === 'done' ? '发布已完成' : (primary.taskStatus === 'inbox' ? '待派发发布' : '发布执行中'));
+      badgeTone = primary.taskStatus === 'failed' || eta.failedStep ? 'is-danger' : (primary.taskStatus === 'review' ? 'is-warn' : (primary.taskStatus === 'done' ? 'is-ok' : 'is-accent'));
+      badgeText = primary.taskStatus === 'failed' || eta.failedStep ? '发布异常' : (primary.taskStatus === 'review' ? '发布待验收' : (primary.taskStatus === 'done' ? '发布已完成' : (primary.taskStatus === 'inbox' ? '待派发发布' : '发布执行中')));
     }
 
     const acts = [];
@@ -7239,13 +7505,24 @@
         acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(primary.taskId)}">查看核对任务</button>`);
       }
     } else {
-      if (primary.verifyTaskId) {
-        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(primary.verifyTaskId)}">核对记录 #${Math.max(1, Number(primary.verifyRound || 1))}</button>`);
+      if (eta.waitingGateStep) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-approve-gate="${esc(primary.taskId)}|${esc(eta.waitingGateStep.id)}">放行卡点</button>`);
       }
-      acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(primary.taskId)}">查看发布任务</button>`);
+      if (!isRollback && (primary.taskStatus === 'failed' || eta.failedStep)) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-rel-resume-deploy="${esc(primary.taskId)}|${esc(eta.failedStep?.id || '')}">断点续发</button>`);
+      }
+      if (!isRollback && (primary.rollbackPlan?.length || primary.totalSourceCount > 0)) {
+        acts.push(`<button type="button" class="sm-rel-text-btn is-danger" data-sm-rel-open-rollback="${esc(primary.taskId)}">回滚预案</button>`);
+      }
+      if (primary.verifyTaskId) {
+        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(primary.verifyTaskId)}">核对 #${Math.max(1, Number(primary.verifyRound || 1))}</button>`);
+      }
+      acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(primary.taskId)}">${isRollback ? '查看回滚' : '查看发布任务'}</button>`);
     }
 
     const scopeTxt = `${primary.pendingSourceCount || primary.totalSourceCount || 0} 项${primary.batch ? ` · ${primary.batch}` : ''}`;
+    const etaHTML = !isVerify ? relRenderETABadgeHTML(primary.taskId, steps, primary.taskStatus) : '';
+    const stepsHTML = (!isVerify && steps.length) ? relRenderStepsVisualHTML(primary.taskId, steps, true) : '';
     return `
       <div class="sm-rel-pipe-strip" data-sm-rel-pipe-task="${esc(primary.taskId)}">
         <div class="sm-rel-pipe-row">
@@ -7253,23 +7530,30 @@
             ${relRenderPipeStepper(activeStep, round, isVerify || Boolean(primary.verifyTaskId))}
             <span class="sm-rel-pill ${badgeTone}">${esc(badgeText)}</span>
             <span class="sm-rel-pipe-meta">${esc(scopeTxt)}</span>
+            ${etaHTML}
           </div>
           <div class="sm-rel-pipe-r">${acts.join('')}</div>
         </div>
-        ${primary.summary ? `<div class="sm-rel-pipe-snip" title="${esc(primary.summary)}">${esc(primary.summary)}</div>` : ''}
+        ${stepsHTML}
+        ${!stepsHTML && primary.summary ? `<div class="sm-rel-pipe-snip" title="${esc(primary.summary)}">${esc(primary.summary)}</div>` : ''}
       </div>`;
   }
 
   function renderReleasePipelineTaskBar(t) {
     const dm = String(t?.release?.deployMode || '').trim().toLowerCase();
-    if (dm !== 'verify' && dm !== 'deploy') return '';
+    if (dm !== 'verify' && dm !== 'deploy' && dm !== 'rollback') return '';
     const allTasks = getTasks();
     const srcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
     const pendingCnt = srcIds.filter(id => allTasks.some(x => x.id === id && x.release?.stage === 'pending_prod')).length;
     const round = Math.max(1, Number(t.release?.verifyRound || 1));
     const isVerify = dm === 'verify';
+    const isRollback = dm === 'rollback';
     const deployId = String(t.release?.deployTaskId || '').trim();
     const verifyId = String(t.release?.verifyTaskId || '').trim();
+    const rollbackId = String(t.release?.rollbackTaskId || '').trim();
+    const steps = Array.isArray(t.release?.pipelineSteps) ? t.release.pipelineSteps : [];
+    const checks = Array.isArray(t.release?.verifyChecklist) ? t.release.verifyChecklist : [];
+    const eta = relComputeClientETA(steps);
 
     let activeStep = 1;
     if (isVerify) {
@@ -7289,23 +7573,76 @@
         acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-open-promote="${esc(t.id)}">核对无误 · 推进发布</button>`);
       }
     } else {
-      if (verifyId) {
-        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(verifyId)}">查看第 ${round} 轮核对</button>`);
+      if (eta.waitingGateStep) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-approve-gate="${esc(t.id)}|${esc(eta.waitingGateStep.id)}">放行卡点：${esc(eta.waitingGateStep.title)}</button>`);
       }
-      if (t.st === 'review' && pendingCnt > 0) {
+      if (!isRollback && (t.st === 'failed' || eta.failedStep || (t.st === 'review' && eta.total > 0 && eta.completed < eta.total))) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-rel-resume-deploy="${esc(t.id)}|${esc(eta.failedStep?.id || '')}">断点续发</button>`);
+      }
+      if (!isRollback && rollbackId) {
+        acts.push(`<button type="button" class="sm-rel-text-btn is-danger" data-sm-jump-task="${esc(rollbackId)}">查看回滚任务</button>`);
+      } else if (!isRollback) {
+        acts.push(`<button type="button" class="sm-rel-text-btn is-danger" data-sm-rel-open-rollback="${esc(t.id)}">回滚预案</button>`);
+      }
+      if (verifyId) {
+        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(verifyId)}">第 ${round} 轮核对</button>`);
+      }
+      if (!isRollback && t.st === 'review' && pendingCnt > 0) {
         acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-open-close-task="${esc(t.id)}">验收并标记已发 (${pendingCnt})</button>`);
+      }
+      if (steps.length > 0) {
+        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-toggle-steps="1">${S.relStepsCollapsed ? '展开进度' : '收起进度'}</button>`);
       }
     }
     acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-open-panel="1">发版中心</button>`);
 
+    const etaHTML = !isVerify ? relRenderETABadgeHTML(t.id, steps, t.st) : '';
+    const stepsDrawer = (!isVerify && steps.length > 0 && !S.relStepsCollapsed) ? relRenderStepsVisualHTML(t.id, steps, false) : '';
+    const vcheckDrawer = (!isVerify && !isRollback && checks.length > 0 && !S.relStepsCollapsed) ? relRenderVerifyChecklistHTML(t.id, checks) : '';
+
+    const pipeSig = relTaskPipeStructuralSig(t, pendingCnt);
     return `
-      <div class="sm-rel-pipe-task-bar" data-sm-rel-task-pipe="${esc(t.id)}">
-        <div class="sm-rel-pipe-l">
-          ${relRenderPipeStepper(activeStep, round, isVerify || Boolean(verifyId))}
-          <span class="sm-rel-pipe-meta">关联 ${pendingCnt}/${srcIds.length} 项待发${t.release?.batch ? ` · ${esc(t.release.batch)}` : ''}</span>
+      <div class="sm-rel-pipe-task-bar" data-sm-rel-task-pipe="${esc(t.id)}" data-pipe-sig="${esc(pipeSig)}">
+        <div class="sm-rel-pipe-row" style="width:100%">
+          <div class="sm-rel-pipe-l">
+            ${isRollback ? '<span class="sm-rel-pill is-danger">生产回滚</span>' : relRenderPipeStepper(activeStep, round, isVerify || Boolean(verifyId))}
+            <span class="sm-rel-pipe-meta">关联 ${pendingCnt}/${srcIds.length} 项待发${t.release?.batch ? ` · ${esc(t.release.batch)}` : ''}</span>
+            ${etaHTML}
+          </div>
+          <div class="sm-rel-pipe-r">${acts.join('')}</div>
         </div>
-        <div class="sm-rel-pipe-r">${acts.join('')}</div>
+        ${stepsDrawer}
+        ${vcheckDrawer}
       </div>`;
+  }
+
+  function relTaskPipeStructuralSig(t, pendingCnt) {
+    const r = t?.release || {};
+    const stepSig = (r.pipelineSteps || []).map(st => `${st.id}:${st.status}:${st.actualSec || 0}:${st.gateApproved ? 1 : 0}:${st.message || ''}`).join(',');
+    const chkSig = (r.verifyChecklist || []).map(c => `${c.id}:${c.checked ? 1 : 0}:${c.evidence || ''}`).join(',');
+    return `${t.st || ''}|${r.deployMode || ''}|${r.verifyRound || 0}|${r.verifyStatus || ''}|${r.deployTaskId || ''}|${r.rollbackTaskId || ''}|${pendingCnt}|${S.relStepsCollapsed ? 1 : 0}|${S.relVcheckOpen ? 1 : 0}|${stepSig}|${chkSig}`;
+  }
+
+  function patchReleasePipelineTaskBarInPlace(t) {
+    if (!t?.id || !t?.release?.deployMode) return;
+    const existing = document.querySelector(`[data-sm-rel-task-pipe="${CSS.escape(t.id)}"]`);
+    if (!existing) return;
+    const curVcheckEl = existing.querySelector('.sm-rel-vcheck-box');
+    if (curVcheckEl) S.relVcheckOpen = Boolean(curVcheckEl.open);
+    const allTasks = getTasks();
+    const srcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
+    const pendingCnt = srcIds.filter(id => allTasks.some(x => x.id === id && x.release?.stage === 'pending_prod')).length;
+    const nextSig = relTaskPipeStructuralSig(t, pendingCnt);
+    if (existing.dataset.pipeSig === nextSig) return;
+    const html = renderReleasePipelineTaskBar(t);
+    if (!html) return;
+    const wrap = document.createElement('div');
+    wrap.innerHTML = html.trim();
+    const next = wrap.firstElementChild;
+    if (next) {
+      existing.dataset.pipeSig = nextSig;
+      existing.innerHTML = next.innerHTML;
+    }
   }
 
   function openReleasePromoteModal(verifyTaskId) {
@@ -7324,6 +7661,7 @@
       .map(id => allTasks.find(x => x.id === id))
       .filter(x => x && x.release?.stage === 'pending_prod' && !x.release?.blocked);
 
+    const hasHighRisk = linkedPending.some(it => (it.release?.migrations?.length || 0) > 0 || (it.release?.configs?.length || 0) > 0);
     const metaEl = $('#smRelPromoteMeta');
     if (metaEl) metaEl.textContent = `第 ${round} 轮 · ${linkedPending.length} 项待发${vt.release?.batch ? ` · ${vt.release.batch}` : ''}`;
     const ta = $('#smRelPromoteConclusion');
@@ -7332,6 +7670,8 @@
     if (rg) rg.checked = true;
     const mv = $('#smRelPromoteMarkVer');
     if (mv) mv.checked = true;
+    const gh = $('#smRelPromoteGateHighRisk');
+    if (gh) gh.checked = hasHighRisk;
     const lbl = $('#smRelPromoteItemsLbl');
     if (lbl) lbl.textContent = `本次同步与发布的关联待发项（${linkedPending.length} 项）`;
     const listEl = $('#smRelPromoteItems');
@@ -7346,7 +7686,62 @@
             </label>`).join('')
         : '<div class="sm-muted">关联的待发项均已发布或暂无可推进项</div>';
     }
+    const driftEl = $('#smRelPromoteDrift');
+    if (driftEl) {
+      driftEl.style.display = 'block';
+      driftEl.className = 'sm-rel-drift-box is-loading';
+      driftEl.textContent = '正在检查远端分支漂移…';
+      callBackend('checkReleaseDrift', { verifyTaskId: vid, taskIds: linkedPending.map(x => x.id), fetchRemote: true })
+        .then(dr => {
+          if (S.relPromoteVerifyTaskId !== vid || !$('#smRelPromoteModal')?.classList.contains('open')) return;
+          if (!dr?.hasDrift || !Array.isArray(dr.items) || !dr.items.length) {
+            driftEl.className = 'sm-rel-drift-box is-ok';
+            driftEl.textContent = '✓ 发前防漂移检查通过：目标分支相对核对快照无新增提交';
+          } else {
+            driftEl.className = 'sm-rel-drift-box is-warn';
+            driftEl.innerHTML = `
+              <div class="sm-rel-drift-hd">⚠ 检测到核对后分支有新增提交（建议确认或再核一轮）</div>
+              ${dr.items.map(it => `
+                <div class="sm-rel-drift-row">
+                  <strong>${esc(it.repo)}</strong> <code>${esc(it.branch || '')}</code>
+                  <span>${esc(it.warning || '')}</span>
+                  ${(it.newCommits || []).slice(0, 3).map(c => `<div class="sm-rel-drift-c">${esc(c)}</div>`).join('')}
+                </div>`).join('')}`;
+          }
+        })
+        .catch(() => {
+          if (driftEl) driftEl.style.display = 'none';
+        });
+    }
     openModal($('#smRelPromoteModal'));
+  }
+
+  function openReleaseRollbackModal(deployTaskId) {
+    ensureReleaseModals();
+    const did = String(deployTaskId || '').trim();
+    const dt = getTasks().find(x => x.id === did);
+    if (!dt || !dt.release) {
+      toast('未找到对应的生产发布任务');
+      return;
+    }
+    S.relRollbackDeployTaskId = did;
+    const plan = Array.isArray(dt.release.rollbackPlan) ? dt.release.rollbackPlan : [];
+    const metaEl = $('#smRelRollbackMeta');
+    if (metaEl) metaEl.textContent = `${plan.length} 项回滚条目${dt.release.batch ? ` · ${dt.release.batch}` : ''}`;
+    const reasonEl = $('#smRelRollbackReason');
+    if (reasonEl) reasonEl.value = '';
+    const listEl = $('#smRelRollbackList');
+    if (listEl) {
+      listEl.innerHTML = plan.length
+        ? plan.map((e, idx) => `
+            <label class="sm-rel-promote-item">
+              ${e.kind === 'service' ? `<input type="checkbox" data-sm-rel-rb-repo="${esc(e.name)}" checked />` : '<span class="sm-rel-promote-idx">•</span>'}
+              <span class="sm-rel-promote-idx">${idx + 1}.</span>
+              <span class="sm-rel-promote-name"><strong>${esc(e.name)}</strong>${e.prevCommit ? ` <code>${esc(e.prevCommit)}</code> ← <code>${esc(e.newCommit || '')}</code>` : (e.newCommit ? ` (原提交 <code>${esc(e.newCommit)}</code> 上一版)` : '')} — ${esc(e.detail || '')}</span>
+            </label>`).join('')
+        : '<div class="sm-muted">将根据本次发布关联的工程和配置生成逆序回滚任务</div>';
+    }
+    openModal($('#smRelRollbackModal'));
   }
 
   async function submitReleaseVerifySync(actionMode, btn, explicitVerifyId = '') {
@@ -7356,6 +7751,7 @@
     const conclusion = isModal ? String($('#smRelPromoteConclusion')?.value || '').trim() : '';
     const refreshGitSnapshots = isModal ? Boolean($('#smRelPromoteRefreshGit')?.checked) : true;
     const markSourcesVerified = isModal ? Boolean($('#smRelPromoteMarkVer')?.checked) : true;
+    const gateHighRisk = isModal ? Boolean($('#smRelPromoteGateHighRisk')?.checked) : false;
     const sourceTaskIds = isModal
       ? [...document.querySelectorAll('#smRelPromoteItems [data-sm-rel-promote-id]:checked')].map(el => el.dataset.smRelPromoteId).filter(Boolean)
       : [];
@@ -7370,6 +7766,7 @@
       sourceTaskIds,
       refreshGitSnapshots,
       markSourcesVerified,
+      gateHighRisk,
       createDeployTask: actionMode === 'deploy',
       createReverifyTask: actionMode === 'reverify',
       useAi: false,
@@ -8184,6 +8581,98 @@
       C()?.activatePanel?.('releases');
       return true;
     }
+    if (target.closest('[data-sm-rel-toggle-steps]')) {
+      S.relStepsCollapsed = !S.relStepsCollapsed;
+      const curId = C()?.ui?.selectedId;
+      if (curId) C()?.renderFocus?.();
+      return true;
+    }
+    if (target.closest('[data-sm-rel-toggle-vcheck]')) {
+      S.relVcheckOpen = !S.relVcheckOpen;
+      return false;
+    }
+    const approveGateBtn = target.closest('[data-sm-rel-approve-gate]');
+    if (approveGateBtn) {
+      const [tid, sid] = String(approveGateBtn.dataset.smRelApproveGate || '').split('|');
+      if (tid && sid) {
+        await runGuarded('relGate:' + sid, approveGateBtn, async () => {
+          try {
+            const res = await callBackend('updateReleaseStep', { taskId: tid, stepId: sid, approveGate: true, notifyAgent: true });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            await loadReleaseCenter(false);
+            toast('已放行高危卡点并通知智能体继续执行');
+          } catch (err) {
+            toast('放行失败：' + errMsg(err));
+          }
+        }, '放行中…');
+      }
+      return true;
+    }
+    const stepDoneBtn = target.closest('[data-sm-rel-step-done]');
+    if (stepDoneBtn) {
+      const [tid, sid] = String(stepDoneBtn.dataset.smRelStepDone || '').split('|');
+      if (tid && sid) {
+        await runGuarded('relStepDone:' + sid, stepDoneBtn, async () => {
+          try {
+            const res = await callBackend('updateReleaseStep', { taskId: tid, stepId: sid, status: 'done' });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            await loadReleaseCenter(false);
+          } catch (err) {
+            toast('更新步骤失败：' + errMsg(err));
+          }
+        });
+      }
+      return true;
+    }
+    const resumeBtn = target.closest('[data-sm-rel-resume-deploy]');
+    if (resumeBtn) {
+      const [did, fromStepId] = String(resumeBtn.dataset.smRelResumeDeploy || '').split('|');
+      if (did) {
+        await runGuarded('relResume:' + did, resumeBtn, async () => {
+          try {
+            const res = await callBackend('resumeReleaseDeploy', { deployTaskId: did, fromStepId: fromStepId || '' });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            const created = res?.task;
+            toast('已生成断点续发任务（自动跳过已完成步骤），请选择工位派发');
+            if (created?.id) {
+              C()?.activatePanel?.('tasks');
+              C()?.openDispatchModal?.([created.id], '');
+            }
+          } catch (err) {
+            toast('断点续发失败：' + errMsg(err));
+          }
+        }, '生成续发任务…');
+      }
+      return true;
+    }
+    const openRbBtn = target.closest('[data-sm-rel-open-rollback]');
+    if (openRbBtn) {
+      closeReleaseFloatingMenus();
+      openReleaseRollbackModal(openRbBtn.dataset.smRelOpenRollback);
+      return true;
+    }
+    const confirmRbBtn = target.closest('[data-sm-rel-confirm-rollback]');
+    if (confirmRbBtn && S.relRollbackDeployTaskId) {
+      const did = S.relRollbackDeployTaskId;
+      const reason = String($('#smRelRollbackReason')?.value || '').trim();
+      const includeRepos = [...document.querySelectorAll('#smRelRollbackList [data-sm-rel-rb-repo]:checked')].map(el => el.dataset.smRelRbRepo).filter(Boolean);
+      await runGuarded('relRollback:' + did, confirmRbBtn, async () => {
+        try {
+          const res = await callBackend('createReleaseRollback', { deployTaskId: did, reason, includeRepos });
+          if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          closeModal($('#smRelRollbackModal'));
+          const created = res?.task;
+          toast('已生成逆序回滚任务，请选择工位派发');
+          if (created?.id) {
+            C()?.activatePanel?.('tasks');
+            C()?.openDispatchModal?.([created.id], '');
+          }
+        } catch (err) {
+          toast('生成回滚任务失败：' + errMsg(err));
+        }
+      }, '生成回滚任务…');
+      return true;
+    }
     const dispBtn = target.closest('[data-sm-rel-dispatch]');
     if (dispBtn) {
       closeReleaseFloatingMenus();
@@ -8424,6 +8913,7 @@
     renderSwimlanePanel,
     renderReleaseCenterPanel,
     renderReleasePipelineTaskBar,
+    patchReleasePipelineTaskBarInPlace,
     loadReleaseCenter,
     closeReleaseExtractPopover,
     handleReleaseManifestFiles,

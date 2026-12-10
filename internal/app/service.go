@@ -3030,6 +3030,49 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"result": res, "snapshot": snap}, nil
 
+	case "checkReleaseDrift":
+		var req domain.CheckReleaseDriftRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.sched.CheckReleaseDrift(ctx, req)
+
+	case "updateReleaseStep":
+		var req domain.UpdateReleaseStepRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.UpdateReleaseStep(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
+	case "resumeReleaseDeploy":
+		var req domain.ResumeReleaseDeployRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.ResumeReleaseDeploy(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
+	case "createReleaseRollback":
+		var req domain.CreateReleaseRollbackRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.CreateReleaseRollback(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
 	case "applyRoleProfile":
 		var p struct {
 			RoleProfile          string               `json:"roleProfile"`

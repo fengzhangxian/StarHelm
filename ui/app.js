@@ -3563,8 +3563,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.lastFocusTaskId = cur?.id || '';
           ui.lastFocusTaskSt = cur?.st || '';
         }
-      } else if (cur && view === 'term' && $('#termScreenBody')) {
-        syncFocusTerminalInPlace(cur, false);
+      } else {
+        if (cur && view === 'term' && $('#termScreenBody')) {
+          syncFocusTerminalInPlace(cur, false);
+        }
+        if (cur) window.StarHelmSmart?.patchReleasePipelineTaskBarInPlace?.(cur);
       }
     } else if (curPanel.id === 'dashboard') {
       clearMatrixConnectors();
@@ -12352,6 +12355,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         ${inboxBanner}
         ${renderSourceNoticeHistoryDrawer(t)}
+        ${window.StarHelmSmart?.renderReleasePipelineTaskBar?.(t) || ''}
         <div class="focus-grid${ui.inspectorCollapsed ? ' is-insp-hidden' : ''}" id="focusGrid">
           <div class="stream-col inbox-stream-col" data-drop-scope="inbox:${esc(t.id)}">
             <div class="stream-scroll">

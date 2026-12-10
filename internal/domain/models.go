@@ -1712,31 +1712,99 @@ type ReleaseRecord struct {
 	Collaborative     bool                  `json:"collaborative,omitempty"`
 	Contributor       string                `json:"contributor,omitempty"`
 	CollabCandidateID string                `json:"collabCandidateId,omitempty"`
-	DeployMode        string                `json:"deployMode,omitempty"` // "" | verify | deploy (set on dispatched release/verify tasks)
-	Repos             []ReleaseRepoEntry    `json:"repos,omitempty"`
-	Files             []string              `json:"files,omitempty"`
-	Configs           []string              `json:"configs,omitempty"`
-	Migrations        []string              `json:"migrations,omitempty"`
-	CustomChanges     []ReleaseCustomChange `json:"customChanges,omitempty"`
-	Dependencies      []string              `json:"dependencies,omitempty"`
-	VerifyPoints      []string              `json:"verifyPoints,omitempty"`
-	Notes             string                `json:"notes,omitempty"`
-	UserEdited        bool                  `json:"userEdited,omitempty"`
-	VerifiedByUser    bool                  `json:"verifiedByUser,omitempty"`
-	Refining          bool                  `json:"refining,omitempty"`
-	ExtractSource     string                `json:"extractSource,omitempty"` // ai:<engine> | rules | manual | collab
-	ExtractWarnings   []string              `json:"extractWarnings,omitempty"`
-	SourceTaskIDs     []string              `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy/verify task: linked pending_prod task IDs
-	VerifyTaskID      string                `json:"verifyTaskId,omitempty"`  // Linked verify task ID (on deploy task, re-verify round, or verified source item)
-	VerifyRound       int                   `json:"verifyRound,omitempty"`   // Verification round counter (1, 2, 3...)
-	VerifyStatus      string                `json:"verifyStatus,omitempty"`  // "" | passed | issues | promoted
-	VerifiedSummary   string                `json:"verifiedSummary,omitempty"`
-	VerifiedAt        *time.Time            `json:"verifiedAt,omitempty"`
-	DeployTaskID      string                `json:"deployTaskId,omitempty"` // Linked prod-deploy task spawned from this verify task
-	StagedAt          *time.Time            `json:"stagedAt,omitempty"`
-	ReleasedAt        *time.Time            `json:"releasedAt,omitempty"`
-	ReleaseTag        string                `json:"releaseTag,omitempty"`
-	UpdatedAt         time.Time             `json:"updatedAt,omitempty"`
+	DeployMode        string                   `json:"deployMode,omitempty"` // "" | verify | deploy | rollback
+	Repos             []ReleaseRepoEntry       `json:"repos,omitempty"`
+	Files             []string                 `json:"files,omitempty"`
+	Configs           []string                 `json:"configs,omitempty"`
+	Migrations        []string                 `json:"migrations,omitempty"`
+	CustomChanges     []ReleaseCustomChange    `json:"customChanges,omitempty"`
+	Dependencies      []string                 `json:"dependencies,omitempty"`
+	VerifyPoints      []string                 `json:"verifyPoints,omitempty"`
+	Notes             string                   `json:"notes,omitempty"`
+	UserEdited        bool                     `json:"userEdited,omitempty"`
+	VerifiedByUser    bool                     `json:"verifiedByUser,omitempty"`
+	Refining          bool                     `json:"refining,omitempty"`
+	ExtractSource     string                   `json:"extractSource,omitempty"` // ai:<engine> | rules | manual | collab
+	ExtractWarnings   []string                 `json:"extractWarnings,omitempty"`
+	SourceTaskIDs     []string                 `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy/verify/rollback task: linked pending_prod task IDs
+	VerifyTaskID      string                   `json:"verifyTaskId,omitempty"`  // Linked verify task ID (on deploy task, re-verify round, or verified source item)
+	VerifyRound       int                      `json:"verifyRound,omitempty"`   // Verification round counter (1, 2, 3...)
+	VerifyStatus      string                   `json:"verifyStatus,omitempty"`  // "" | passed | issues | promoted
+	VerifiedSummary   string                   `json:"verifiedSummary,omitempty"`
+	VerifiedAt        *time.Time               `json:"verifiedAt,omitempty"`
+	DeployTaskID      string                   `json:"deployTaskId,omitempty"` // Linked prod-deploy task spawned from this verify task
+	PipelineSteps     []ReleasePipelineStep    `json:"pipelineSteps,omitempty"`
+	VerifyChecklist   []ReleaseVerifyCheckItem `json:"verifyChecklist,omitempty"`
+	RollbackPlan      []ReleaseRollbackEntry   `json:"rollbackPlan,omitempty"`
+	RollbackTaskID    string                   `json:"rollbackTaskId,omitempty"`
+	RollbackOfTaskID  string                   `json:"rollbackOfTaskId,omitempty"`
+	ResumeFromStepID  string                   `json:"resumeFromStepId,omitempty"`
+	GateHighRisk      bool                     `json:"gateHighRisk,omitempty"`
+	EstTotalSec       int                      `json:"estTotalSec,omitempty"`
+	EstRemainingSec   int                      `json:"estRemainingSec,omitempty"`
+	OverdueStepID     string                   `json:"overdueStepId,omitempty"`
+	StagedAt          *time.Time               `json:"stagedAt,omitempty"`
+	ReleasedAt        *time.Time               `json:"releasedAt,omitempty"`
+	ReleaseTag        string                   `json:"releaseTag,omitempty"`
+	UpdatedAt         time.Time                `json:"updatedAt,omitempty"`
+}
+
+// ReleasePipelineStep represents one concrete visual execution step inside a production deploy/rollback run.
+type ReleasePipelineStep struct {
+	ID             string     `json:"id"`
+	Kind           string     `json:"kind"` // preflight | migration | config | custom | service | verify | rollback
+	Title          string     `json:"title"`
+	Repo           string     `json:"repo,omitempty"`
+	Branch         string     `json:"branch,omitempty"`
+	Commit         string     `json:"commit,omitempty"`
+	Detail         string     `json:"detail,omitempty"`
+	Status         string     `json:"status"` // pending | waiting_gate | running | done | failed | skipped
+	RequiresGate   bool       `json:"requiresGate,omitempty"`
+	GateApproved   bool       `json:"gateApproved,omitempty"`
+	EstDurationSec int        `json:"estDurationSec,omitempty"`
+	EstFromHistory bool       `json:"estFromHistory,omitempty"`
+	StartedAt      *time.Time `json:"startedAt,omitempty"`
+	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
+	ActualSec      int        `json:"actualSec,omitempty"`
+	Message        string     `json:"message,omitempty"`
+	Source         string     `json:"source,omitempty"` // plan | screen | manual
+}
+
+// ReleaseVerifyCheckItem is a checkable post-deploy regression/verification item.
+type ReleaseVerifyCheckItem struct {
+	ID        string     `json:"id"`
+	Text      string     `json:"text"`
+	Checked   bool       `json:"checked,omitempty"`
+	Evidence  string     `json:"evidence,omitempty"`
+	CheckedAt *time.Time `json:"checkedAt,omitempty"`
+}
+
+// ReleaseRollbackEntry captures the pre-deploy production baseline for one service or config so rollback can run in reverse order.
+type ReleaseRollbackEntry struct {
+	Kind       string `json:"kind"` // service | config | migration | custom
+	Name       string `json:"name"`
+	Branch     string `json:"branch,omitempty"`
+	PrevCommit string `json:"prevCommit,omitempty"`
+	NewCommit  string `json:"newCommit,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+// ReleaseDriftItem reports commits landed on a repository branch after verification/staging.
+type ReleaseDriftItem struct {
+	Repo           string   `json:"repo"`
+	Branch         string   `json:"branch,omitempty"`
+	VerifiedCommit string   `json:"verifiedCommit,omitempty"`
+	LiveCommit     string   `json:"liveCommit,omitempty"`
+	AheadCount     int      `json:"aheadCount,omitempty"`
+	NewCommits     []string `json:"newCommits,omitempty"`
+	Warning        string   `json:"warning,omitempty"`
+}
+
+// ReleaseStepDurationStat persists historical median step execution times for dynamic ETA estimation.
+type ReleaseStepDurationStat struct {
+	Key        string `json:"key"`
+	SamplesSec []int  `json:"samplesSec"`
+	MedianSec  int    `json:"medianSec"`
 }
 
 // ReleaseOverlapHint warns when another pending/newer task modified overlapping files or configs.
@@ -1796,25 +1864,37 @@ type ReleaseVersionArchive struct {
 	UpdatedAt  time.Time `json:"updatedAt"`
 }
 
-// ReleasePipelineRunView summarizes an active or recent verify/deploy pipeline run linked to pending releases.
+// ReleasePipelineRunView summarizes an active or recent verify/deploy/rollback pipeline run linked to pending releases.
 type ReleasePipelineRunView struct {
-	TaskID              string     `json:"taskId"`
-	Title               string     `json:"title"`
-	DeployMode          string     `json:"deployMode"` // verify | deploy
-	TaskStatus          TaskStatus `json:"taskStatus"`
-	Phase               string     `json:"phase,omitempty"`
-	Batch               string     `json:"batch,omitempty"`
-	VerifyRound         int        `json:"verifyRound,omitempty"`
-	VerifyStatus        string     `json:"verifyStatus,omitempty"` // running | review | passed | issues | promoted
-	VerifyTaskID        string     `json:"verifyTaskId,omitempty"`
-	DeployTaskID        string     `json:"deployTaskId,omitempty"`
-	SourceTaskIDs       []string   `json:"sourceTaskIds,omitempty"`
-	TotalSourceCount    int        `json:"totalSourceCount"`
-	PendingSourceCount  int        `json:"pendingSourceCount"`
-	VerifiedSourceCount int        `json:"verifiedSourceCount"`
-	Summary             string     `json:"summary,omitempty"`
-	FullSummary         string     `json:"fullSummary,omitempty"`
-	UpdatedAt           time.Time  `json:"updatedAt"`
+	TaskID              string                   `json:"taskId"`
+	Title               string                   `json:"title"`
+	DeployMode          string                   `json:"deployMode"` // verify | deploy | rollback
+	TaskStatus          TaskStatus               `json:"taskStatus"`
+	Phase               string                   `json:"phase,omitempty"`
+	Batch               string                   `json:"batch,omitempty"`
+	VerifyRound         int                      `json:"verifyRound,omitempty"`
+	VerifyStatus        string                   `json:"verifyStatus,omitempty"` // running | review | passed | issues | promoted | done | failed
+	VerifyTaskID        string                   `json:"verifyTaskId,omitempty"`
+	DeployTaskID        string                   `json:"deployTaskId,omitempty"`
+	RollbackTaskID      string                   `json:"rollbackTaskId,omitempty"`
+	RollbackOfTaskID    string                   `json:"rollbackOfTaskId,omitempty"`
+	SourceTaskIDs       []string                 `json:"sourceTaskIds,omitempty"`
+	TotalSourceCount    int                      `json:"totalSourceCount"`
+	PendingSourceCount  int                      `json:"pendingSourceCount"`
+	VerifiedSourceCount int                      `json:"verifiedSourceCount"`
+	PipelineSteps       []ReleasePipelineStep    `json:"pipelineSteps,omitempty"`
+	VerifyChecklist     []ReleaseVerifyCheckItem `json:"verifyChecklist,omitempty"`
+	RollbackPlan        []ReleaseRollbackEntry   `json:"rollbackPlan,omitempty"`
+	CompletedSteps      int                      `json:"completedSteps,omitempty"`
+	TotalSteps          int                      `json:"totalSteps,omitempty"`
+	EstTotalSec         int                      `json:"estTotalSec,omitempty"`
+	EstRemainingSec     int                      `json:"estRemainingSec,omitempty"`
+	OverdueStepID       string                   `json:"overdueStepId,omitempty"`
+	WaitingGateStepID   string                   `json:"waitingGateStepId,omitempty"`
+	GateHighRisk        bool                     `json:"gateHighRisk,omitempty"`
+	Summary             string                   `json:"summary,omitempty"`
+	FullSummary         string                   `json:"fullSummary,omitempty"`
+	UpdatedAt           time.Time                `json:"updatedAt"`
 }
 
 // ReleaseCenterView is the complete payload rendered by the Release Center panel and MCP tools.
@@ -1990,6 +2070,7 @@ type CreateReleaseDeployTaskRequest struct {
 	FromVerifyTaskID string   `json:"fromVerifyTaskId,omitempty"` // Inherit verified conclusion & latest manifests from this verify task
 	VerifyConclusion string   `json:"verifyConclusion,omitempty"` // Optional user-edited summary/notes from verification
 	SyncVerified     *bool    `json:"syncVerified,omitempty"`     // Sync git snapshots & mark linked sources verified before generating deploy plan (default true when FromVerifyTaskID != "" & Mode == "deploy")
+	GateHighRisk     *bool    `json:"gateHighRisk,omitempty"`     // Pause for user confirmation before SQL/config steps
 }
 
 // SyncReleaseVerifyRequest synchronizes a verify task's conclusion & latest git state back to source release items,
@@ -2004,6 +2085,7 @@ type SyncReleaseVerifyRequest struct {
 	CloseVerifyTask     *bool    `json:"closeVerifyTask,omitempty"`     // Default true when review -> done
 	CreateDeployTask    bool     `json:"createDeployTask,omitempty"`    // Promote directly to linked production deploy task
 	CreateReverifyTask  bool     `json:"createReverifyTask,omitempty"`  // Start round N+1 re-verify task carrying previous findings
+	GateHighRisk        *bool    `json:"gateHighRisk,omitempty"`        // Arm SQL/config high-risk confirmation gates on spawned deploy task
 	Batch               string   `json:"batch,omitempty"`
 	RepoPath            string   `json:"repoPath,omitempty"`
 	UseAI               *bool    `json:"useAi,omitempty"`
@@ -2017,4 +2099,45 @@ type SyncReleaseVerifyResult struct {
 	NextTask           *Task                  `json:"nextTask,omitempty"`
 	Plan               *ReleaseAnalysisResult `json:"plan,omitempty"`
 	Conclusion         string                 `json:"conclusion,omitempty"`
+}
+
+// CheckReleaseDriftRequest checks whether target branches received new commits after staging/verification.
+type CheckReleaseDriftRequest struct {
+	TaskIDs      []string `json:"taskIds,omitempty"`
+	VerifyTaskID string   `json:"verifyTaskId,omitempty"`
+	FetchRemote  bool     `json:"fetchRemote,omitempty"`
+}
+
+// CheckReleaseDriftResult reports live pre-flight drift findings across target repositories.
+type CheckReleaseDriftResult struct {
+	HasDrift  bool               `json:"hasDrift"`
+	Items     []ReleaseDriftItem `json:"items,omitempty"`
+	CheckedAt time.Time          `json:"checkedAt"`
+}
+
+// UpdateReleaseStepRequest updates a pipeline step status, approves a high-risk gate, or toggles a verification checklist item.
+type UpdateReleaseStepRequest struct {
+	TaskID       string `json:"taskId"`
+	StepID       string `json:"stepId,omitempty"`
+	Status       string `json:"status,omitempty"` // pending | waiting_gate | running | done | failed | skipped
+	ApproveGate  bool   `json:"approveGate,omitempty"`
+	Message      string `json:"message,omitempty"`
+	CheckID      string `json:"checkId,omitempty"`
+	Checked      *bool  `json:"checked,omitempty"`
+	Evidence     string `json:"evidence,omitempty"`
+	NotifyAgent  *bool  `json:"notifyAgent,omitempty"` // Default true for ApproveGate: steer running agent to proceed
+}
+
+// ResumeReleaseDeployRequest creates or resumes a production deploy task from a failed/incomplete step, skipping already-completed steps.
+type ResumeReleaseDeployRequest struct {
+	DeployTaskID string `json:"deployTaskId"`
+	FromStepID   string `json:"fromStepId,omitempty"` // empty = first failed/pending/running step
+	Notes        string `json:"notes,omitempty"`
+}
+
+// CreateReleaseRollbackRequest creates a rollback task in reverse deployment order using the saved rollback snapshot.
+type CreateReleaseRollbackRequest struct {
+	DeployTaskID string   `json:"deployTaskId"`
+	Reason       string   `json:"reason,omitempty"`
+	IncludeRepos []string `json:"includeRepos,omitempty"` // empty = all recorded rollback entries
 }
