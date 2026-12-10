@@ -3410,9 +3410,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const dtWarnIssue = dtIssues.find(x => x.severity === 'warn' && x.code !== 'dws_missing');
       const dtTopIssue = dtErrIssue || dtWarnIssue || null;
       const srcErrOf = id => (sources || []).find(s => s.id === id && !s.ready && !s.unconfigured && (s.lastError || s.reason));
+      const isSrcRateLimited = src => Boolean(src?.rateLimited) || /rate_limit|rate limit|too many requests|http 429|接口限流/i.test(`${src?.reason || ''} ${src?.lastError || ''}`);
+      const isDidaAuthErr = src => !isSrcRateLimited(src) && /401|403|unauthorized|token|授权|令牌/i.test(`${src?.reason || ''} ${src?.lastError || ''}`);
       const didaErrSrc = srcErrOf('dida365');
+      const didaRL = isSrcRateLimited(didaErrSrc);
       const yxErrSrc = canFeature('yunxiaoSource') ? srcErrOf('yunxiao') : null;
-      const didaFocus = didaErrSrc ? ((/401|403|token|授权|令牌/i.test(didaErrSrc.reason + ' ' + didaErrSrc.lastError) || !settings.didaEndpoint || settings.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp') : '';
+      const didaFocus = didaErrSrc ? (didaRL ? 'setDidaFreq' : ((isDidaAuthErr(didaErrSrc) || !settings.didaEndpoint || settings.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp')) : '';
       const yxFocus = yxErrSrc ? (/401|403|token|令牌|unauth/i.test(yxErrSrc.reason + ' ' + yxErrSrc.lastError) ? 'setYxTok' : 'setYxEp') : '';
       const noAiReady = (stations || []).length > 0 && !(stations || []).some(s => s.ready);
       const aiFixTab = canFeature('cliStations') ? 'stations' : 'profile';
@@ -3420,13 +3423,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const privNotice = ui.snap.privilegeNotice || null;
       const privActAttr = privNotice?.canRelaunch ? 'data-relaunch-elevated="1"' : 'data-quit-for-reopen="1"';
       const privActLbl = privNotice?.canRelaunch ? '一键重启修复' : '退出并从桌面重开';
-      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}|dt:${dtTopIssue ? dtTopIssue.code + ':' + dtTopIssue.severity : ''}|dida:${didaErrSrc ? 1 : 0}|yx:${yxErrSrc ? 1 : 0}|ai:${noAiReady ? 1 : 0}|priv:${privNotice?.code || ''}:${privNotice?.canRelaunch ? 1 : 0}`;
+      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}|dt:${dtTopIssue ? dtTopIssue.code + ':' + dtTopIssue.severity : ''}|dida:${didaErrSrc ? (didaRL ? 'rl' : 1) : 0}|yx:${yxErrSrc ? 1 : 0}|ai:${noAiReady ? 1 : 0}|priv:${privNotice?.code || ''}:${privNotice?.canRelaunch ? 1 : 0}`;
       if (pillHost.dataset.sig !== sig) {
         pillHost.dataset.sig = sig;
         pillHost.innerHTML = [
           privNotice ? `<button type="button" class="tb-stat-pill is-danger" ${privActAttr} title="${esc(privNotice.detail)}"><i class="s-dot err pulse"></i>${esc(privNotice.title)} · ${privActLbl}</button>` : '',
           dtTopIssue ? `<button type="button" class="tb-stat-pill ${dtTopIssue.severity === 'error' ? 'is-danger' : 'is-warn'}" data-open-stab="${esc(dtTopIssue.actionTab || 'dingtalk')}" data-open-focus="${esc(dtTopIssue.actionFocus || '')}" title="${esc(dtTopIssue.detail || dtTopIssue.title)}（点击直达修复）"><i class="s-dot ${dtTopIssue.severity === 'error' ? 'err pulse' : 'warn'}"></i>钉钉${dtTopIssue.severity === 'error' ? '异常' : '提示'} · ${esc(dtTopIssue.title)}</button>` : '',
-          didaErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="dida" data-open-focus="${didaFocus}" title="${esc(didaErrSrc.reason || didaErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>滴答异常</button>` : '',
+          didaErrSrc ? `<button type="button" class="tb-stat-pill ${didaRL ? 'is-warn' : 'is-danger'}" data-open-stab="dida" data-open-focus="${didaFocus}" title="${esc(didaErrSrc.reason || didaErrSrc.lastError)}"><i class="s-dot ${didaRL ? 'warn' : 'err pulse'}"></i>${didaRL ? '滴答限流中' : '滴答异常'}</button>` : '',
           yxErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="yunxiao" data-open-focus="${yxFocus}" title="${esc(yxErrSrc.reason || yxErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>云效异常</button>` : '',
           noAiReady && !dtTopIssue?.code?.includes('no_ai') ? `<button type="button" class="tb-stat-pill is-warn" data-open-stab="${aiFixTab}" data-open-focus="${aiFixFocus}" title="当前没有可用的本机 CLI 工位或云端 AI 助手，点击前往安装或配置"><i class="s-dot warn"></i>未配置 AI</button>` : '',
           cpCnt ? `<button type="button" class="tb-stat-pill is-warn" data-jump-task="${esc(firstCp.id)}" title="有 ${cpCnt} 条任务${devMode ? '需要你拍板' : '需要你补充确认'}（点击直达）"><i class="s-dot warn pulse"></i>${cpCnt} ${esc(cpLbl)}</button>` : '',
@@ -3484,11 +3487,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tab = src.id === 'dida365' ? 'dida' : src.id === 'yunxiao' ? 'yunxiao' : 'dingtalk';
       if (!src.ready && !isUnconf) {
         const rawErr = `${src.reason || ''} ${src.lastError || ''}`;
+        const isRL = Boolean(src.rateLimited) || /rate_limit|rate limit|too many requests|http 429|接口限流/i.test(rawErr);
         const focusId = src.id === 'dida365'
-          ? ((/401|403|token|授权|令牌/i.test(rawErr) || !settings.didaEndpoint || settings.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp')
+          ? (isRL ? 'setDidaFreq' : ((/401|403|unauthorized|token|授权|令牌/i.test(rawErr) || !settings.didaEndpoint || settings.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp'))
           : (src.id === 'yunxiao' ? (/401|403|token|令牌|unauth/i.test(rawErr) ? 'setYxTok' : 'setYxEp') : 'btnLoginDWS');
-        const tip = `${src.reason || src.lastError || '连接异常'}（点击直接定位到需要修复的设置）`;
-        return `<button class="st-btn is-issue-err" data-open-stab="${tab}" data-open-focus="${focusId}" title="${esc(tip)}" style="display:inline-flex;align-items:center;gap:5px"><i class="s-dot err pulse"></i>${esc(src.name)}异常</button>`;
+        const tip = isRL ? (src.reason || src.lastError || '接口限流冷却中') : `${src.reason || src.lastError || '连接异常'}（点击直接定位到需要修复的设置）`;
+        return `<button class="st-btn ${isRL ? 'is-issue-warn' : 'is-issue-err'}" data-open-stab="${tab}" data-open-focus="${focusId}" title="${esc(tip)}" style="display:inline-flex;align-items:center;gap:5px"><i class="s-dot ${isRL ? 'warn' : 'err pulse'}"></i>${esc(src.name)}${isRL ? '限流中' : '异常'}</button>`;
       }
       const dot = src.ready ? 'ok' : (isUnconf ? 'muted' : 'err');
       const ts = src.lastSuccessAt ? ` · 最近成功 ${new Date(src.lastSuccessAt).toTimeString().slice(0, 8)}` : '';
@@ -15267,9 +15271,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ${badgeHtml || ''}
       </button>`;
 
+    const isSrcRL = src => Boolean(src?.rateLimited) || /rate_limit|rate limit|too many requests|http 429|接口限流/i.test(`${src?.reason || ''} ${src?.lastError || ''}`);
+    const isSrcAuthErr = src => !isSrcRL(src) && /401|403|unauthorized|token|授权|令牌/i.test(`${src?.reason || ''} ${src?.lastError || ''}`);
     const statusBadge = (src, okTxt, errTxt) => {
       if (src?.ready) return `<span class="s-nav-badge is-ok"><i class="s-dot ok"></i>${okTxt}</span>`;
       if (src?.unconfigured || (!src?.lastError && !src?.reason)) return `<span class="s-nav-badge"><i class="s-dot muted"></i>未接入</span>`;
+      if (isSrcRL(src)) return `<span class="s-nav-badge is-warn"><i class="s-dot warn"></i>限流中</span>`;
       return `<span class="s-nav-badge is-err"><i class="s-dot err"></i>${errTxt}</span>`;
     };
     const repoCnt = (cfg.repos || []).length;
@@ -15287,7 +15294,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="s-nav-group">工作模式</div>
       ${navItem('profile', '模式与协作', `<span class="s-nav-badge is-ok">${esc(roleShortLbl)}</span>`)}
       <div class="s-nav-group">来源与凭据（可选）</div>
-      ${navItem('dida', '滴答清单', statusBadge(didaSrc, '在线', '待授权'))}
+      ${navItem('dida', '滴答清单', statusBadge(didaSrc, '在线', isSrcAuthErr(didaSrc) ? '待授权' : '异常'))}
       ${draftFeats.yunxiaoSource ? navItem('yunxiao', '云效', statusBadge(yxSrc, '在线', '异常')) : ''}
       ${navItem('dingtalk', '钉钉', dtNavBadge)}
       <div class="s-nav-group">${draftFeats.cliStations ? '工位与桌面' : '助手与外观'}</div>
@@ -15427,19 +15434,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button class="btn" id="btnSettingsSync">立即同步</button>
           </div>
         </div>
-        ${!didaSrc.ready && !didaSrc.unconfigured && (didaSrc.reason || didaSrc.lastError) ? `
+        ${!didaSrc.ready && !didaSrc.unconfigured && (didaSrc.reason || didaSrc.lastError) ? (() => {
+          const didaRLPane = isSrcRL(didaSrc);
+          const didaPaneFocus = didaRLPane ? 'setDidaFreq' : ((isSrcAuthErr(didaSrc) || !cfg.didaEndpoint || cfg.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp');
+          return `
           <div class="dt-issue-strip">
             <div class="dt-issue-row">
               <div class="dt-issue-txt">
-                <strong><i class="s-dot err" style="margin-right:5px"></i>滴答清单连接异常</strong>
+                <strong><i class="s-dot ${didaRLPane ? 'warn' : 'err'}" style="margin-right:5px"></i>${didaRLPane ? '滴答清单接口限流冷却中' : '滴答清单连接异常'}</strong>
                 <span>${esc(didaSrc.reason || didaSrc.lastError)}</span>
               </div>
-              <button class="btn primary" type="button" data-focus-setting="${(/401|403|token|授权|令牌/i.test((didaSrc.reason || '') + ' ' + (didaSrc.lastError || '')) || !cfg.didaEndpoint || cfg.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp'}" style="height:24px;font-size:11px;flex-shrink:0">定位修复</button>
+              <button class="btn ${didaRLPane ? '' : 'primary'}" type="button" data-focus-setting="${didaPaneFocus}" style="height:24px;font-size:11px;flex-shrink:0">${didaRLPane ? '调整频率' : '定位修复'}</button>
             </div>
-          </div>` : ''}
+          </div>`;
+        })() : ''}
         <div class="probe-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong><i class="s-dot ${didaSrc.ready ? 'ok' : 'err'}" style="margin-right:6px"></i>${didaSrc.ready ? '已连接' : '未就绪'}${didaSrc.itemCount ? ` · 已采集 ${didaSrc.itemCount} 项` : ''}${esc(ts)}</strong>
+            <strong><i class="s-dot ${didaSrc.ready ? 'ok' : (isSrcRL(didaSrc) ? 'warn' : 'err')}" style="margin-right:6px"></i>${didaSrc.ready ? '已连接' : (isSrcRL(didaSrc) ? '限流冷却中' : '未就绪')}${didaSrc.itemCount ? ` · 已采集 ${didaSrc.itemCount} 项` : ''}${esc(ts)}</strong>
             <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-3)">${cfg.hasDidaToken || cfg.didaToken ? '已存令牌' : '无令牌'}</span>
           </div>
           <div style="color:var(--text-2);font-size:11.5px">${esc(didaSrc.detail || didaSrc.reason || '')}</div>

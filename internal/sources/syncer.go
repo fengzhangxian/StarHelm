@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -520,9 +521,55 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 
 func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings, a SourceAdapter) (domain.SourceStatus, []domain.Task, int) {
 	st := domain.SourceStatus{ID: a.ID(), Name: a.Name()}
-	res, err := a.FetchOpen(ctx, cfg)
+	fetchCtx := ctx
+	if a.ID() == "dida365" {
+		hints := getDidaSyncHints(ctx)
+		if existingBefore, lErr := s.store.ListTasksLight(ctx); lErr == nil {
+			activeIDs := make(map[string]bool, len(existingBefore))
+			knownIDs := make(map[string]bool, len(existingBefore))
+			for _, ex := range existingBefore {
+				if !matchesAdapter(ex.Source, "dida365") || strings.TrimSpace(ex.ExternalID) == "" {
+					continue
+				}
+				knownIDs[ex.ExternalID] = true
+				switch ex.Status {
+				case domain.StatusInbox, domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
+					activeIDs[ex.ExternalID] = true
+				}
+			}
+			hints.HasLocalSnapshot = true
+			hints.ActiveExternalIDs = activeIDs
+			hints.KnownExternalIDs = knownIDs
+			fetchCtx = WithDidaSyncHints(ctx, hints)
+		}
+	}
+	res, err := a.FetchOpen(fetchCtx, cfg)
 	if err != nil {
 		st.Ready = false
+		s.mu.RLock()
+		prevSt := s.statuses[a.ID()]
+		s.mu.RUnlock()
+		if prevSt.LastSuccessAt != nil {
+			ts := *prevSt.LastSuccessAt
+			st.LastSuccessAt = &ts
+		}
+		if prevSt.ItemCount > 0 {
+			st.ItemCount = prevSt.ItemCount
+		}
+		var rl *RateLimitError
+		if errors.As(err, &rl) {
+			secs := int(rl.RetryAfter.Round(time.Second).Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			until := rl.Until
+			st.RateLimited = true
+			st.RetryAfterAt = &until
+			st.LastError = rl.Raw
+			st.Reason = fmt.Sprintf("滴答清单触发接口限流，将在约 %d 秒后自动恢复同步（令牌正常，无需重新授权）", secs)
+			st.Detail = st.Reason
+			return st, nil, 0
+		}
 		st.LastError = err.Error()
 		st.Reason = err.Error()
 		return st, nil, 0
@@ -758,7 +805,7 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 				go func(task domain.Task) {
 					defer wg.Done()
 					defer func() { <-sem }()
-					info := insp.InspectMissingTask(ctx, cfg, task)
+					info := insp.InspectMissingTask(fetchCtx, cfg, task)
 					parentID := allParentByYXID[strings.TrimSpace(task.ExternalID)]
 					s.applyRemoteInspection(ctx, task.ID, a.Name(), info, parentID)
 					if info.Kind != RemoteStateUnknown && info.Kind != RemoteStateOpen {

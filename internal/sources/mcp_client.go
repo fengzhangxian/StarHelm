@@ -405,6 +405,11 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 			c.mu.Unlock()
 			clearCachedMCPSession(c.endpoint, c.bearer, c.headers, badSID)
 		}
+		if resp.StatusCode == 429 {
+			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+				return nil, fmt.Errorf("mcp HTTP 429 (Retry-After: %s): %s", ra, strings.TrimSpace(string(b)))
+			}
+		}
 		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {

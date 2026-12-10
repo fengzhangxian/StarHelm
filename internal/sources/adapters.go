@@ -279,28 +279,236 @@ func computeDateWindow(preset, customStart, customEnd string) (startISO, endISO,
 // =========================================================================
 // 1. Dida365 Adapter (Full filter_tasks + completed + DingTalk comments + Two-Way Sync)
 // =========================================================================
-type DidaAdapter struct{}
 
-func (d *DidaAdapter) ID() string   { return "dida365" }
-func (d *DidaAdapter) Name() string { return "滴答清单" }
+const (
+	didaProjectCacheTTL     = 10 * time.Minute
+	didaCommentCacheTTL     = 150 * time.Second
+	didaInspectCacheTTL     = 2 * time.Minute
+	didaMaxCommentsPerCycle = 4
+	didaDefaultRetryAfter   = 120 * time.Second
+	didaMinRetryAfter       = 30 * time.Second
+	didaMaxRetryAfter       = 15 * time.Minute
+)
 
-func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (FetchResult, error) {
-	ep := resolveDidaEndpoint(cfg)
-	if ep == "" {
-		return FetchResult{}, errors.New("未配置滴答清单 MCP 端点")
+var didaRetryAfterRe = regexp.MustCompile(`(?i)retry[-_\s]?after\s*[:=]\s*(\d+)`)
+
+// RateLimitError signals that a remote source returned a rate-limit error and entered automatic cooldown.
+type RateLimitError struct {
+	Until      time.Time
+	RetryAfter time.Duration
+	Raw        string
+}
+
+func (e *RateLimitError) Error() string {
+	if e == nil {
+		return "接口限流冷却中"
 	}
-	hdrs := ParseCustomHeaders(cfg.DidaMCPHeaders)
-	if strings.TrimSpace(cfg.DidaToken) == "" && hdrs["Authorization"] == "" && strings.HasPrefix(ep, "https://mcp.dida365.com") {
-		return FetchResult{}, errors.New("滴答清单未授权：请打开「设置 → 滴答清单」点击浏览器授权登录或填入访问令牌")
+	secs := int(e.RetryAfter.Round(time.Second).Seconds())
+	if secs < 1 {
+		secs = 1
 	}
-	client := NewMCPClient(ep, cfg.DidaToken, 20*time.Second).WithHeaders(hdrs)
+	return fmt.Sprintf("接口限流冷却中（约 %d 秒后自动恢复）：%s", secs, e.Raw)
+}
 
-	// 1. Fetch ALL projects using multi-object NDJSON/array decoder
+func parseDidaRateLimit(err error) (bool, time.Duration) {
+	if err == nil {
+		return false, 0
+	}
+	var rl *RateLimitError
+	if errors.As(err, &rl) {
+		return true, rl.RetryAfter
+	}
+	raw := err.Error()
+	low := strings.ToLower(raw)
+	isRL := strings.Contains(low, "rate_limit_exceeded") ||
+		strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "too many requests") ||
+		strings.Contains(low, "http 429") ||
+		strings.Contains(low, "status 429")
+	if !isRL {
+		return false, 0
+	}
+	wait := didaDefaultRetryAfter
+	if m := didaRetryAfterRe.FindStringSubmatch(raw); len(m) > 1 {
+		if secs, convErr := strconv.Atoi(m[1]); convErr == nil && secs > 0 {
+			wait = time.Duration(secs) * time.Second
+		}
+	}
+	if wait < didaMinRetryAfter {
+		wait = didaMinRetryAfter
+	}
+	if wait > didaMaxRetryAfter {
+		wait = didaMaxRetryAfter
+	}
+	return true, wait
+}
+
+// DidaSyncHints carries optional caller hints (manual force-refresh & local active-task set) into DidaAdapter
+// so 15s real-time polling avoids redundant list_projects and inactive-task get_comment fan-out.
+type DidaSyncHints struct {
+	ForceRefresh      bool
+	HasLocalSnapshot  bool
+	ActiveExternalIDs map[string]bool
+	KnownExternalIDs  map[string]bool
+}
+
+type didaSyncHintsKey struct{}
+
+// WithDidaSyncHints attaches Dida365 sync hints to ctx.
+func WithDidaSyncHints(ctx context.Context, hints DidaSyncHints) context.Context {
+	return context.WithValue(ctx, didaSyncHintsKey{}, hints)
+}
+
+// WithForceDidaRefresh marks ctx as a user-triggered / settings-triggered sync that bypasses caches & cooldown.
+func WithForceDidaRefresh(ctx context.Context) context.Context {
+	h := getDidaSyncHints(ctx)
+	h.ForceRefresh = true
+	return context.WithValue(ctx, didaSyncHintsKey{}, h)
+}
+
+func getDidaSyncHints(ctx context.Context) DidaSyncHints {
+	if ctx == nil {
+		return DidaSyncHints{}
+	}
+	if h, ok := ctx.Value(didaSyncHintsKey{}).(DidaSyncHints); ok {
+		return h
+	}
+	return DidaSyncHints{}
+}
+
+type didaProjectCacheEntry struct {
+	key       string
+	projMaps  []map[string]any
+	fetchedAt time.Time
+}
+
+type didaCommentCacheEntry struct {
+	comments     []string
+	modifiedTime string
+	fetchedAt    time.Time
+}
+
+type didaInspectCacheEntry struct {
+	key       string
+	info      RemoteTaskInspection
+	fetchedAt time.Time
+}
+
+type DidaAdapter struct {
+	mu               sync.Mutex
+	projCache        didaProjectCacheEntry
+	commentCache     map[string]didaCommentCacheEntry
+	inspectCache     map[string]didaInspectCacheEntry
+	rateLimitKey     string
+	rateLimitedUntil time.Time
+	rateLimitReason  string
+	nowFn            func() time.Time
+}
+
+func (d *DidaAdapter) now() time.Time {
+	if d != nil && d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+// InvalidateCache clears cached project lists, inspection snapshots, and rate-limit cooldown.
+func (d *DidaAdapter) InvalidateCache() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.projCache = didaProjectCacheEntry{}
+	d.inspectCache = nil
+	d.rateLimitKey = ""
+	d.rateLimitedUntil = time.Time{}
+	d.rateLimitReason = ""
+	d.mu.Unlock()
+}
+
+func (d *DidaAdapter) activeCooldown(credKey string, now time.Time) *RateLimitError {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rateLimitKey != credKey || d.rateLimitedUntil.IsZero() {
+		return nil
+	}
+	if !now.Before(d.rateLimitedUntil) {
+		d.rateLimitKey = ""
+		d.rateLimitedUntil = time.Time{}
+		d.rateLimitReason = ""
+		return nil
+	}
+	return &RateLimitError{
+		Until:      d.rateLimitedUntil,
+		RetryAfter: d.rateLimitedUntil.Sub(now),
+		Raw:        d.rateLimitReason,
+	}
+}
+
+func (d *DidaAdapter) recordRateLimit(credKey string, err error) *RateLimitError {
+	isRL, wait := parseDidaRateLimit(err)
+	if !isRL {
+		return nil
+	}
+	now := d.now()
+	until := now.Add(wait)
+	raw := err.Error()
+	d.mu.Lock()
+	if d.rateLimitKey == credKey && d.rateLimitedUntil.After(until) {
+		until = d.rateLimitedUntil
+	} else {
+		d.rateLimitKey = credKey
+		d.rateLimitedUntil = until
+		d.rateLimitReason = raw
+	}
+	d.mu.Unlock()
+	return &RateLimitError{
+		Until:      until,
+		RetryAfter: until.Sub(now),
+		Raw:        raw,
+	}
+}
+
+func (d *DidaAdapter) clearCooldown(credKey string) {
+	d.mu.Lock()
+	if d.rateLimitKey == credKey {
+		d.rateLimitKey = ""
+		d.rateLimitedUntil = time.Time{}
+		d.rateLimitReason = ""
+	}
+	d.mu.Unlock()
+}
+
+func (d *DidaAdapter) getProjectsCached(ctx context.Context, client *MCPClient, credKey string, forceRefresh bool) ([]map[string]any, bool, error) {
+	now := d.now()
+	if !forceRefresh {
+		d.mu.Lock()
+		if d.projCache.key == credKey && len(d.projCache.projMaps) > 0 && now.Sub(d.projCache.fetchedAt) < didaProjectCacheTTL {
+			cached := d.projCache.projMaps
+			d.mu.Unlock()
+			return cached, true, nil
+		}
+		d.mu.Unlock()
+	}
 	rawProj, err := client.CallTool(ctx, "list_projects", map[string]any{})
 	if err != nil {
-		return FetchResult{}, err
+		if rl := d.recordRateLimit(credKey, err); rl != nil {
+			return nil, false, rl
+		}
+		return nil, false, err
 	}
 	projMaps := decodeJSONObjects(rawProj, "projects", "data", "items")
+	d.mu.Lock()
+	d.projCache = didaProjectCacheEntry{
+		key:       credKey,
+		projMaps:  projMaps,
+		fetchedAt: d.now(),
+	}
+	d.mu.Unlock()
+	return projMaps, false, nil
+}
+
+func buildDidaProjectFilter(projMaps []map[string]any, cfg domain.AppSettings) (map[string]string, []string, map[string]bool) {
 	projNames := map[string]string{}
 	includeSet := toTrimmedSet(cfg.DidaIncludeLists)
 	excludeSet := toTrimmedSet(cfg.ExcludedDidaLists)
@@ -330,6 +538,38 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 		allowedProjectIDs = append(allowedProjectIDs, id)
 		fetchedProjs[id] = true
 	}
+	return projNames, allowedProjectIDs, fetchedProjs
+}
+
+func (d *DidaAdapter) ID() string   { return "dida365" }
+func (d *DidaAdapter) Name() string { return "滴答清单" }
+
+func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (FetchResult, error) {
+	ep := resolveDidaEndpoint(cfg)
+	if ep == "" {
+		return FetchResult{}, errors.New("未配置滴答清单 MCP 端点")
+	}
+	hdrs := ParseCustomHeaders(cfg.DidaMCPHeaders)
+	if strings.TrimSpace(cfg.DidaToken) == "" && hdrs["Authorization"] == "" && strings.HasPrefix(ep, "https://mcp.dida365.com") {
+		return FetchResult{}, errors.New("滴答清单未授权：请打开「设置 → 滴答清单」点击浏览器授权登录或填入访问令牌")
+	}
+	hints := getDidaSyncHints(ctx)
+	credKey := mcpSessionCacheKey(ep, cfg.DidaToken, hdrs)
+	if !hints.ForceRefresh {
+		if rl := d.activeCooldown(credKey, d.now()); rl != nil {
+			return FetchResult{}, rl
+		}
+	}
+	client := NewMCPClient(ep, cfg.DidaToken, 20*time.Second).WithHeaders(hdrs)
+
+	// 1. Fetch ALL projects using 10-minute in-memory cache (eliminates 19 redundant list_projects calls / 5min).
+	projMaps, usedProjCache, err := d.getProjectsCached(ctx, client, credKey, hints.ForceRefresh)
+	if err != nil {
+		return FetchResult{}, err
+	}
+	includeSet := toTrimmedSet(cfg.DidaIncludeLists)
+	excludeSet := toTrimmedSet(cfg.ExcludedDidaLists)
+	projNames, allowedProjectIDs, fetchedProjs := buildDidaProjectFilter(projMaps, cfg)
 
 	// Build status filter list: 0=undone, 2=completed, -1=abandoned
 	wantUndone := len(cfg.DidaStatuses) == 0 || slices.Contains(cfg.DidaStatuses, "undone")
@@ -380,12 +620,20 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 	})
 	var rawTaskMaps []map[string]any
 	if fErr == nil {
+		d.clearCooldown(credKey)
 		rawTaskMaps = decodeJSONObjects(rawFiltered, "tasks", "items", "data")
 	} else {
+		if rl := d.recordRateLimit(credKey, fErr); rl != nil {
+			// Never fan out per-project fallback calls when already rate-limited!
+			return FetchResult{}, rl
+		}
 		// Fallback to per-project get_project_with_undone_tasks when server lacks filter_tasks
 		for _, pid := range allowedProjectIDs {
 			rt, pErr := client.CallTool(ctx, "get_project_with_undone_tasks", map[string]any{"project_id": pid})
 			if pErr != nil {
+				if rl := d.recordRateLimit(credKey, pErr); rl != nil {
+					return FetchResult{}, rl
+				}
 				delete(fetchedProjs, pid)
 				continue
 			}
@@ -398,6 +646,24 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 		}
 		if len(fetchedProjs) == 0 && len(rawTaskMaps) == 0 {
 			return FetchResult{}, fmt.Errorf("滴答任务拉取失败: %w", fErr)
+		}
+	}
+
+	// If list_projects came from cache and filter_tasks returned a task in a newly created list,
+	// refresh list_projects once immediately so new lists show their real name with zero delay.
+	if usedProjCache {
+		hasUnknownProj := false
+		for _, m := range rawTaskMaps {
+			pid := strAny(m["projectId"])
+			if pid != "" && !strings.HasPrefix(strings.ToLower(pid), "inbox") && projNames[pid] == "" {
+				hasUnknownProj = true
+				break
+			}
+		}
+		if hasUnknownProj {
+			if freshProjs, _, rErr := d.getProjectsCached(ctx, client, credKey, true); rErr == nil {
+				projNames, allowedProjectIDs, fetchedProjs = buildDidaProjectFilter(freshProjs, cfg)
+			}
 		}
 	}
 
@@ -426,24 +692,25 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 
 	// Deduplicate raw tasks & apply local list/inbox/kind/priority filters cleanly
 	type didaItem struct {
-		ID          string
-		ProjectID   string
-		ProjName    string
-		Title       string
-		Content     string
-		Desc        string
-		StartDate   string
-		DueDate     string
-		CreatedTime string
-		Creator     string
-		Assignee    string
-		AssigneeID  string
-		Progress    int
-		Priority    int
-		Status      int
-		Kind        string
-		Tags        []string
-		Media       []domain.SourceMedia
+		ID           string
+		ProjectID    string
+		ProjName     string
+		Title        string
+		Content      string
+		Desc         string
+		StartDate    string
+		DueDate      string
+		CreatedTime  string
+		ModifiedTime string
+		Creator      string
+		Assignee     string
+		AssigneeID   string
+		Progress     int
+		Priority     int
+		Status       int
+		Kind         string
+		Tags         []string
+		Media        []domain.SourceMedia
 	}
 	seenID := map[string]bool{}
 	var items []didaItem
@@ -514,32 +781,46 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 		rawDesc := strAny(m["desc"])
 		media := MergeSourceMedia(extractDidaAttachments(m["attachments"], pid, id), ExtractEmbeddedMedia(rawContent+"\n"+rawDesc, "dida365"))
 		items = append(items, didaItem{
-			ID:          id,
-			ProjectID:   pid,
-			ProjName:    pName,
-			Title:       title,
-			Content:     rawContent,
-			Desc:        rawDesc,
-			StartDate:   strAny(m["startDate"]),
-			DueDate:     strAny(m["dueDate"]),
-			CreatedTime: strAny(m["createdTime"], m["modifiedTime"]),
-			Creator:     creator,
-			Assignee:    assignee,
-			AssigneeID:  assigneeID,
-			Progress:    intAny(m["progress"]),
-			Priority:    prio,
-			Status:      stInt,
-			Kind:        kind,
-			Tags:        tags,
-			Media:       media,
+			ID:           id,
+			ProjectID:    pid,
+			ProjName:     pName,
+			Title:        title,
+			Content:      rawContent,
+			Desc:         rawDesc,
+			StartDate:    strAny(m["startDate"]),
+			DueDate:      strAny(m["dueDate"]),
+			CreatedTime:  strAny(m["createdTime"], m["modifiedTime"]),
+			ModifiedTime: strAny(m["modifiedTime"]),
+			Creator:      creator,
+			Assignee:     assignee,
+			AssigneeID:   assigneeID,
+			Progress:     intAny(m["progress"]),
+			Priority:     prio,
+			Status:       stInt,
+			Kind:         kind,
+			Tags:         tags,
+			Media:        media,
 		})
 	}
 
-	// Fetch comments concurrently (bounded pool of 4) for DingTalk-origin tasks so 【进展】 notes sync cleanly (§4.2 / A3)
+	// Fetch comments for DingTalk-origin open tasks with smart caching + active-only throttling:
+	// - Skip tasks already completed/cancelled/archived locally (they never display progress banners).
+	// - Reuse cached comments for 150s unless the task's modifiedTime changed or manual ForceRefresh was requested.
+	// - Cap non-forced cycles to at most didaMaxCommentsPerCycle (4) stalest tasks so 15s polling stays well under Dida365's 300 req/5min limit.
 	commentsByTask := map[string][]string{}
-	var cmu sync.Mutex
-	sem := make(chan struct{}, 4)
-	var cwg sync.WaitGroup
+	type commentFetchCandidate struct {
+		projID       string
+		taskID       string
+		modifiedTime string
+		lastFetched  time.Time
+		neverFetched bool
+	}
+	var toFetch []commentFetchCandidate
+	nowFetch := d.now()
+	d.mu.Lock()
+	if d.commentCache == nil {
+		d.commentCache = map[string]didaCommentCacheEntry{}
+	}
 	for _, it := range items {
 		if it.Status != 0 {
 			continue
@@ -549,24 +830,103 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 		if !prelim.IsDingTalk || it.ProjectID == "" {
 			continue
 		}
+		ce, hasCached := d.commentCache[it.ID]
+		if hasCached && len(ce.comments) > 0 {
+			commentsByTask[it.ID] = ce.comments
+		}
+		// Skip live comment polling for tasks already in terminal/archived local state unless ForceRefresh.
+		if !hints.ForceRefresh && hints.HasLocalSnapshot && hints.KnownExternalIDs[it.ID] && !hints.ActiveExternalIDs[it.ID] {
+			continue
+		}
+		modChanged := it.ModifiedTime != "" && hasCached && ce.modifiedTime != "" && it.ModifiedTime != ce.modifiedTime
+		expired := !hasCached || nowFetch.Sub(ce.fetchedAt) >= didaCommentCacheTTL
+		if hints.ForceRefresh || expired || modChanged {
+			toFetch = append(toFetch, commentFetchCandidate{
+				projID:       it.ProjectID,
+				taskID:       it.ID,
+				modifiedTime: it.ModifiedTime,
+				lastFetched:  ce.fetchedAt,
+				neverFetched: !hasCached,
+			})
+		}
+	}
+	d.mu.Unlock()
+
+	if len(toFetch) > 1 {
+		sort.SliceStable(toFetch, func(i, j int) bool {
+			if toFetch[i].neverFetched != toFetch[j].neverFetched {
+				return toFetch[i].neverFetched
+			}
+			return toFetch[i].lastFetched.Before(toFetch[j].lastFetched)
+		})
+	}
+	if !hints.ForceRefresh && len(toFetch) > didaMaxCommentsPerCycle {
+		toFetch = toFetch[:didaMaxCommentsPerCycle]
+	}
+
+	var cmu sync.Mutex
+	sem := make(chan struct{}, 4)
+	var cwg sync.WaitGroup
+	var hitRateLimit bool
+	for _, cand := range toFetch {
+		cmu.Lock()
+		rlStopped := hitRateLimit
+		cmu.Unlock()
+		if rlStopped || d.activeCooldown(credKey, d.now()) != nil {
+			break
+		}
 		cwg.Add(1)
-		go func(projID, taskID string) {
+		go func(c commentFetchCandidate) {
 			defer cwg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if d.activeCooldown(credKey, d.now()) != nil {
+				return
+			}
 			cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			if rawC, cErr := client.CallTool(cCtx, "get_comment", map[string]any{"project_id": projID, "task_id": taskID}); cErr == nil {
-				texts := extractDidaComments(rawC)
-				if len(texts) > 0 {
+			rawC, cErr := client.CallTool(cCtx, "get_comment", map[string]any{"project_id": c.projID, "task_id": c.taskID})
+			if cErr != nil {
+				if d.recordRateLimit(credKey, cErr) != nil {
 					cmu.Lock()
-					commentsByTask[taskID] = texts
+					hitRateLimit = true
 					cmu.Unlock()
 				}
+				return
 			}
-		}(it.ProjectID, it.ID)
+			texts := extractDidaComments(rawC)
+			fetchedAt := d.now()
+			d.mu.Lock()
+			if d.commentCache == nil {
+				d.commentCache = map[string]didaCommentCacheEntry{}
+			}
+			d.commentCache[c.taskID] = didaCommentCacheEntry{
+				comments:     texts,
+				modifiedTime: c.modifiedTime,
+				fetchedAt:    fetchedAt,
+			}
+			d.mu.Unlock()
+			cmu.Lock()
+			if len(texts) > 0 {
+				commentsByTask[c.taskID] = texts
+			} else {
+				delete(commentsByTask, c.taskID)
+			}
+			cmu.Unlock()
+		}(cand)
 	}
 	cwg.Wait()
+
+	// Prune commentCache entries for tasks no longer returned in a complete open sync so memory stays bounded.
+	if fErr == nil {
+		d.mu.Lock()
+		for tid := range d.commentCache {
+			if !seenID[tid] {
+				delete(d.commentCache, tid)
+			}
+		}
+		d.mu.Unlock()
+	}
 
 	res := FetchResult{FetchedProjects: fetchedProjs, Complete: fErr == nil}
 	now := time.Now().UTC()
@@ -717,13 +1077,15 @@ func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettin
 	if ep == "" {
 		return task, errors.New("未配置滴答清单 MCP 端点")
 	}
-	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	hdrs := ParseCustomHeaders(cfg.DidaMCPHeaders)
+	client := NewMCPClient(ep, cfg.DidaToken, 15*time.Second).WithHeaders(hdrs)
 	// Resolve matching Dida365 projectId by list name (e.g. "问题排查", "任务", "需求分析") when SourceProjectID wasn't provided.
 	if strings.TrimSpace(task.SourceProjectID) == "" && strings.TrimSpace(task.SourceProject) != "" {
 		wantProj := strings.TrimSpace(task.SourceProject)
 		if !strings.EqualFold(wantProj, "inbox") && wantProj != "收集箱" {
-			if rawProj, pErr := client.CallTool(ctx, "list_projects", map[string]any{}); pErr == nil {
-				for _, m := range decodeJSONObjects(rawProj, "projects", "data", "items") {
+			credKey := mcpSessionCacheKey(ep, cfg.DidaToken, hdrs)
+			if projMaps, _, pErr := d.getProjectsCached(ctx, client, credKey, false); pErr == nil {
+				for _, m := range projMaps {
 					pid := strAny(m["id"])
 					pname := strings.TrimSpace(strAny(m["name"]))
 					if pid != "" && strings.EqualFold(pname, wantProj) {
@@ -1266,11 +1628,30 @@ func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSett
 	if ep == "" || strings.TrimSpace(task.ExternalID) == "" {
 		return RemoteTaskInspection{Kind: RemoteStateUnknown}
 	}
+	hdrs := ParseCustomHeaders(cfg.DidaMCPHeaders)
+	credKey := mcpSessionCacheKey(ep, cfg.DidaToken, hdrs)
+	hints := getDidaSyncHints(ctx)
+	now := d.now()
+	if !hints.ForceRefresh {
+		if d.activeCooldown(credKey, now) != nil {
+			return RemoteTaskInspection{Kind: RemoteStateUnknown}
+		}
+		d.mu.Lock()
+		if ce, ok := d.inspectCache[task.ExternalID]; ok && ce.key == credKey && now.Sub(ce.fetchedAt) < didaInspectCacheTTL {
+			cached := ce.info
+			d.mu.Unlock()
+			return cached
+		}
+		d.mu.Unlock()
+	}
 	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	client := NewMCPClient(ep, cfg.DidaToken, 8*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
+	client := NewMCPClient(ep, cfg.DidaToken, 8*time.Second).WithHeaders(hdrs)
 	rawT, err := client.CallTool(qCtx, "get_task_by_id", map[string]any{"task_id": task.ExternalID})
 	if err != nil {
+		if d.recordRateLimit(credKey, err) != nil {
+			return RemoteTaskInspection{Kind: RemoteStateUnknown}
+		}
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "404") || strings.Contains(low, "not found") || strings.Contains(low, "not_found") ||
 			strings.Contains(low, "不存在") || strings.Contains(low, "已删除") || strings.Contains(low, "deleted") {
@@ -1302,22 +1683,33 @@ func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSett
 	pid := fallbackStr(strAny(m["projectId"]), task.SourceProjectID)
 	pName := fallbackStr(strAny(m["projectName"]), task.SourceProject)
 	isInbox := strings.HasPrefix(strings.ToLower(pid), "inbox") || pid == ""
+	var result RemoteTaskInspection
 	if isInbox && !cfg.DidaIncludeInbox {
-		return RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "已关闭同步「收集箱」"}
-	}
-	startISO, endISO, _, _ := computeDateWindow(cfg.DidaTimeRange, cfg.DidaStartDate, cfg.DidaEndDate)
-	if startISO != "" || endISO != "" {
-		if !didaTaskMatchesWindow(strAny(m["startDate"]), strAny(m["dueDate"]), startISO, endISO) {
-			return RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "截止时间超出当前同步时间范围"}
+		result = RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "已关闭同步「收集箱」"}
+	} else {
+		startISO, endISO, _, _ := computeDateWindow(cfg.DidaTimeRange, cfg.DidaStartDate, cfg.DidaEndDate)
+		excludeSet := toTrimmedSet(cfg.ExcludedDidaLists)
+		includeSet := toTrimmedSet(cfg.DidaIncludeLists)
+		if (startISO != "" || endISO != "") && !didaTaskMatchesWindow(strAny(m["startDate"]), strAny(m["dueDate"]), startISO, endISO) {
+			result = RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "截止时间超出当前同步时间范围"}
+		} else if excludeSet[pid] || (pName != "" && excludeSet[pName]) ||
+			(len(includeSet) > 0 && !includeSet[pid] && (pName == "" || !includeSet[pName])) {
+			result = RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "所属清单不在当前同步范围内"}
+		} else {
+			result = RemoteTaskInspection{Kind: RemoteStateOpen, StatusID: "undone", StatusName: "未完成"}
 		}
 	}
-	excludeSet := toTrimmedSet(cfg.ExcludedDidaLists)
-	includeSet := toTrimmedSet(cfg.DidaIncludeLists)
-	if excludeSet[pid] || (pName != "" && excludeSet[pName]) ||
-		(len(includeSet) > 0 && !includeSet[pid] && (pName == "" || !includeSet[pName])) {
-		return RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "所属清单不在当前同步范围内"}
+	d.mu.Lock()
+	if d.inspectCache == nil {
+		d.inspectCache = map[string]didaInspectCacheEntry{}
 	}
-	return RemoteTaskInspection{Kind: RemoteStateOpen, StatusID: "undone", StatusName: "未完成"}
+	d.inspectCache[task.ExternalID] = didaInspectCacheEntry{
+		key:       credKey,
+		info:      result,
+		fetchedAt: d.now(),
+	}
+	d.mu.Unlock()
+	return result
 }
 
 // =========================================================================

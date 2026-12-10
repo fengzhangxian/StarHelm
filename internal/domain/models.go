@@ -548,6 +548,8 @@ type SourceStatus struct {
 	Name          string     `json:"name"`
 	Ready         bool       `json:"ready"`
 	Unconfigured  bool       `json:"unconfigured,omitempty"`
+	RateLimited   bool       `json:"rateLimited,omitempty"`
+	RetryAfterAt  *time.Time `json:"retryAfterAt,omitempty"`
 	Endpoint      string     `json:"endpoint,omitempty"`
 	Reason        string     `json:"reason,omitempty"`
 	LastSuccessAt *time.Time `json:"lastSuccessAt,omitempty"`

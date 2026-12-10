@@ -621,7 +621,7 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 	defer s.syncInFlight.Store(false)
 
 	cfg, _ := s.store.LoadSettings(ctx)
-	syncSt, newlyAdded := s.syncer.SyncAllWithNew(ctx, cfg)
+	syncSt, newlyAdded := s.syncer.SyncAllWithNew(sources.WithForceDidaRefresh(ctx), cfg)
 	merged := append([]domain.SourceStatus{}, syncSt...)
 	var jobs []domain.DingTalkJobHealth
 	var dt domain.SourceStatus
