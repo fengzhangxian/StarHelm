@@ -4022,6 +4022,9 @@ body.has-open-modal .activity-pop {
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
+.sm-rel-prog-pill.is-ok .sm-rel-prog-eta {
+  color: var(--ok, #34d399);
+}
 .sm-rel-prog-eta.is-warn {
   color: var(--warn, #fbbf24);
   font-weight: 600;
@@ -4036,13 +4039,19 @@ body.has-open-modal .activity-pop {
   position: fixed;
   z-index: 960;
   border-radius: 12px;
-  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
-  background: var(--surf-card, #181a24);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  border: 1px solid var(--line-hi, rgba(255, 255, 255, 0.16));
+  background: var(--surf-elev-solid, #1e222c);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
   display: flex;
   flex-direction: column;
   max-height: 62vh;
   overflow: hidden;
+  animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: top left;
+}
+[data-mode="light"] .sm-rel-pipe-pop {
+  background: var(--surf-elev-solid, #ffffff);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.06) inset;
 }
 .sm-rel-pop-hd {
   display: flex;
@@ -4094,6 +4103,24 @@ body.has-open-modal .activity-pop {
   max-height: none;
   margin-top: 0;
   gap: 6px;
+}
+.sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item {
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  line-height: 1.5;
+  transition: background 0.12s ease;
+}
+.sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item:hover {
+  background: rgba(255, 255, 255, 0.065);
+}
+[data-mode="light"] .sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item {
+  background: rgba(15, 23, 42, 0.03);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+[data-mode="light"] .sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item:hover {
+  background: rgba(15, 23, 42, 0.055);
 }
 
 @media (max-width: 1200px) {
