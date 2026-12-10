@@ -3921,6 +3921,181 @@ body.has-open-modal .activity-pop {
   padding-left: 10px;
 }
 
+.sm-rel-pipe-task-bar.is-compact-row {
+  padding: 6px 14px;
+  gap: 10px;
+  flex-wrap: nowrap;
+  min-height: 36px;
+}
+.sm-rel-pipe-task-bar.is-compact-row .sm-rel-pipe-l {
+  flex-wrap: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  gap: 7px;
+}
+.sm-rel-pipe-task-bar.is-compact-row .sm-rel-pipe-r {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+.sm-rel-prog-pill,
+.sm-rel-vcheck-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--accent-rgb, 99, 102, 241), 0.32);
+  background: rgba(var(--accent-rgb, 99, 102, 241), 0.12);
+  color: var(--text-1);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 340px;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.sm-rel-prog-pill {
+  min-width: 0;
+  flex-shrink: 1;
+}
+.sm-rel-prog-pill:hover,
+.sm-rel-vcheck-pill:hover {
+  background: rgba(var(--accent-rgb, 99, 102, 241), 0.2);
+  border-color: rgba(var(--accent-rgb, 99, 102, 241), 0.55);
+}
+.sm-rel-prog-pill.is-ok,
+.sm-rel-vcheck-pill.is-ok {
+  border-color: rgba(var(--ok-rgb, 52, 211, 153), 0.35);
+  background: rgba(var(--ok-rgb, 52, 211, 153), 0.12);
+  color: var(--ok, #34d399);
+}
+.sm-rel-prog-pill.is-warn {
+  border-color: rgba(var(--warn-rgb, 251, 191, 36), 0.45);
+  background: rgba(var(--warn-rgb, 251, 191, 36), 0.14);
+}
+.sm-rel-prog-pill.is-danger {
+  border-color: rgba(var(--danger-rgb, 248, 113, 113), 0.45);
+  background: rgba(var(--danger-rgb, 248, 113, 113), 0.14);
+}
+.sm-rel-vcheck-pill {
+  border-color: var(--border-subtle, rgba(255, 255, 255, 0.12));
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+.sm-rel-prog-track {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+[data-mode="light"] .sm-rel-prog-track {
+  background: rgba(15, 23, 42, 0.14);
+}
+.sm-rel-prog-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #818cf8);
+  transition: width 0.25s ease;
+}
+.sm-rel-prog-pill.is-ok .sm-rel-prog-fill { background: var(--ok, #34d399); }
+.sm-rel-prog-pill.is-warn .sm-rel-prog-fill { background: var(--warn, #fbbf24); }
+.sm-rel-prog-pill.is-danger .sm-rel-prog-fill { background: var(--danger, #f87171); }
+.sm-rel-prog-cnt {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.sm-rel-prog-cur {
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 120px;
+}
+.sm-rel-prog-eta {
+  color: var(--accent, #818cf8);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.sm-rel-prog-eta.is-warn {
+  color: var(--warn, #fbbf24);
+  font-weight: 600;
+}
+.sm-rel-prog-caret {
+  opacity: 0.65;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.sm-rel-pipe-pop {
+  position: fixed;
+  z-index: 960;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+  background: var(--surf-card, #181a24);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  max-height: 62vh;
+  overflow: hidden;
+}
+.sm-rel-pop-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+.sm-rel-pop-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sm-rel-pop-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.sm-rel-pop-tab span {
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+.sm-rel-pop-tab.active {
+  background: rgba(var(--accent-rgb, 99, 102, 241), 0.16);
+  color: var(--text-1);
+  font-weight: 600;
+}
+.sm-rel-pop-body {
+  padding: 10px 12px;
+  overflow-y: auto;
+}
+.sm-rel-pipe-pop .sm-rel-step-grid {
+  margin-top: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 7px;
+}
+.sm-rel-pipe-pop .sm-rel-step-card {
+  max-width: none;
+}
+.sm-rel-vcheck-list.is-pop {
+  max-height: none;
+  margin-top: 0;
+  gap: 6px;
+}
+
 @media (max-width: 1200px) {
   .sm-rel-panel { padding: 14px 18px; }
   .sm-rel-header { gap: 10px; }

@@ -2498,6 +2498,9 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 			cur.Release.BlockedReason = ""
 			cur.Release.UpdatedAt = nowDone
 		}
+		if targetSt == domain.StatusDone || targetSt == domain.StatusCancelled {
+			reconcileReleasePipelineOnTaskIdleLocked(cur, nowDone)
+		}
 		return true, nil
 	})
 	if err != nil {
@@ -3877,6 +3880,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 				cur.Status = domain.StatusReview
 				cur.Phase = "待验收"
 			}
+			reconcileReleasePipelineOnTaskIdleLocked(cur, now)
 			changed = true
 		} else if !isTerminal && !hasWatcher && info.Found && !info.Reopened && cur.Status == domain.StatusFailed && info.State == "done" && localFileFresh && (info.Rebound || replyChanged || isTransientDesktopErr(cur.LastError)) {
 			cur.LastError = ""
@@ -3887,6 +3891,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 				cur.Status = domain.StatusReview
 				cur.Phase = "待验收"
 			}
+			reconcileReleasePipelineOnTaskIdleLocked(cur, now)
 			changed = true
 		} else if !isTerminal && !hasWatcher && info.Found && (cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || (cur.Status == domain.StatusPaused && localFileFresh)) && info.State == "failed" {
 			if cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused {
@@ -3901,6 +3906,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			cur.NeedsMeSince = nil
 			cur.ActiveCheckpoint = nil
 			cur.Stalled = false
+			reconcileReleasePipelineOnTaskIdleLocked(cur, now)
 			changed = true
 		}
 		if changed {
@@ -7591,6 +7597,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 已提交待验收", stationName), title, "completed")
 				}
 				s.tryIngestReleasePipelineMarkers(ctx, taskID, ev.Summary+"\n"+finalScreen)
+				s.reconcileReleasePipelineOnTaskIdle(ctx, taskID)
 				s.refreshTrayBadge(ctx)
 				s.emit("state:changed", nil)
 				if !zeroOutputBounce {
@@ -7624,6 +7631,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			if finalScreen != "" {
 				t.LiveScreen = finalScreen
 			}
+			reconcileReleasePipelineOnTaskIdleLocked(t, now)
 			title = t.Title
 			transitioned = true
 			return true, nil

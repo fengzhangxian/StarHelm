@@ -1388,4 +1388,64 @@ func TestReleaseVisualPipelineDriftGateResumeRollbackAndLiveScreenBackfill(t *te
 	if err != nil || noDrift.HasDrift {
 		t.Fatalf("expected zero false drift when newest task in scope matches live HEAD %s, got %+v err=%v", shaLate, noDrift, err)
 	}
+
+	// F) Regression: placeholder/non-service repo names ("文档", "worktree") must be filtered out from deploy steps & rollback plan.
+	noisePlan := domain.ReleaseAnalysisResult{
+		RepoPlans: []domain.ReleaseRepoPlan{
+			{Repo: "文档", LatestCommit: "11111111"},
+			{Repo: "worktree", LatestCommit: "22222222"},
+			{Repo: "bffoona", LatestCommit: shaLate},
+		},
+	}
+	noiseSteps := buildDeployPipelineSteps(nil, noisePlan, false)
+	for _, stp := range noiseSteps {
+		if stp.Repo == "文档" || strings.EqualFold(stp.Repo, "worktree") {
+			t.Fatalf("expected non-service repo filtered out from deploy steps, got %+v", noiseSteps)
+		}
+	}
+	noiseRb := buildRollbackPlanEntries(nil, noisePlan)
+	if len(noiseRb) != 1 || noiseRb[0].Name != "bffoona" {
+		t.Fatalf("expected only real service repo in rollback plan, got %+v", noiseRb)
+	}
+
+	// G) Regression: already-finished legacy StatusReview deploy task with stale "running" step 0 and noise repos
+	// must auto-reconcile on ListReleaseCenter (strip noise repos, finalize plan steps, clear OverdueStepID & ETA=0).
+	staleStart := now.Add(-5 * time.Minute)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "loc_stale_review", ExternalID: "loc_stale_review", Source: domain.SourceLocal, Status: domain.StatusReview,
+		Title: "生产发布：自选发布（旧任务已发完待验收）", StartedAt: &staleStart,
+		Release: &domain.ReleaseRecord{
+			DeployMode: "deploy", SourceTaskIDs: []string{"pend_vis_1"}, Batch: "v1.3.0",
+			PipelineSteps: []domain.ReleasePipelineStep{
+				{ID: "preflight", Kind: "preflight", Title: "发前复检与主干核验", Status: "running", StartedAt: &staleStart, EstDurationSec: 60, Source: "plan"},
+				{ID: "svc_bffoona", Kind: "service", Title: "bffoona", Repo: "bffoona", Status: "pending", EstDurationSec: 180, Source: "plan"},
+				{ID: "svc_doc", Kind: "service", Title: "文档", Repo: "文档", Status: "pending", EstDurationSec: 180, Source: "plan"},
+				{ID: "svc_wt", Kind: "service", Title: "worktree", Repo: "worktree", Status: "pending", EstDurationSec: 180, Source: "plan"},
+			},
+			RollbackPlan: []domain.ReleaseRollbackEntry{
+				{Kind: "service", Name: "文档"},
+				{Kind: "service", Name: "bffoona", PrevCommit: shaPrev},
+			},
+			OverdueStepID: "preflight", EstRemainingSec: 600, UpdatedAt: staleStart,
+		},
+		CreatedAt: staleStart, UpdatedAt: staleStart,
+	})
+	if _, err := sched.ListReleaseCenter(ctx, false); err != nil {
+		t.Fatalf("ListReleaseCenter reconcile: %v", err)
+	}
+	reconciled, _ := st.GetTask(ctx, "loc_stale_review")
+	if reconciled == nil || reconciled.Release == nil {
+		t.Fatalf("expected loc_stale_review persisted")
+	}
+	if len(reconciled.Release.PipelineSteps) != 2 || len(reconciled.Release.RollbackPlan) != 1 {
+		t.Fatalf("expected noise repos stripped (2 steps, 1 rollback), got steps=%+v rb=%+v", reconciled.Release.PipelineSteps, reconciled.Release.RollbackPlan)
+	}
+	for _, stp := range reconciled.Release.PipelineSteps {
+		if stp.Status != "done" {
+			t.Fatalf("expected finished uninstrumented review task steps reconciled to done, got %+v", reconciled.Release.PipelineSteps)
+		}
+	}
+	if reconciled.Release.OverdueStepID != "" || reconciled.Release.EstRemainingSec != 0 {
+		t.Fatalf("expected OverdueStepID='' and EstRemainingSec=0 after reconcile, got ov=%q rem=%d", reconciled.Release.OverdueStepID, reconciled.Release.EstRemainingSec)
+	}
 }

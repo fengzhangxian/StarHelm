@@ -207,7 +207,7 @@ func buildDeployPipelineSteps(stats map[string]domain.ReleaseStepDurationStat, p
 	seenSvc := map[string]bool{}
 	for _, rp := range plan.RepoPlans {
 		rn := strings.TrimSpace(rp.Repo)
-		if rn == "" {
+		if rn == "" || relIsNoiseRepoName(rn) {
 			continue
 		}
 		key := strings.ToLower(rn)
@@ -221,6 +221,15 @@ func buildDeployPipelineSteps(stats map[string]domain.ReleaseStepDurationStat, p
 
 	addStep("verify_post", "verify", "生产健康检查与线上回归", "", "", "", fmt.Sprintf("共 %d 项验证要点", len(plan.VerifyChecklist)), false)
 	return steps
+}
+
+func relIsNoiseRepoName(name string) bool {
+	s := strings.ToLower(strings.TrimSpace(name))
+	switch s {
+	case "", "文档", "doc", "docs", "notes", "worktree", "本地", "local", "未命名工程":
+		return true
+	}
+	return strings.HasPrefix(s, "worktree ") || strings.Contains(s, "分支名未提供")
 }
 
 func relSafeStepSlug(s string) string {
@@ -291,7 +300,7 @@ func buildRollbackPlanEntries(allTasks []domain.Task, plan domain.ReleaseAnalysi
 	for i := len(plan.RepoPlans) - 1; i >= 0; i-- {
 		rp := plan.RepoPlans[i]
 		rn := strings.TrimSpace(rp.Repo)
-		if rn == "" {
+		if rn == "" || relIsNoiseRepoName(rn) {
 			continue
 		}
 		entries = append(entries, domain.ReleaseRollbackEntry{
@@ -802,8 +811,263 @@ func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID,
 	}
 }
 
+func relNeedsReleaseStepReconcile(t *domain.Task) bool {
+	if t == nil || t.Release == nil {
+		return false
+	}
+	dm := strings.ToLower(strings.TrimSpace(t.Release.DeployMode))
+	if dm != "deploy" && dm != "rollback" {
+		return false
+	}
+	for _, rb := range t.Release.RollbackPlan {
+		if rb.Kind == "service" && relIsNoiseRepoName(rb.Name) {
+			return true
+		}
+	}
+	steps := t.Release.PipelineSteps
+	if len(steps) == 0 {
+		return false
+	}
+	hasRunning := false
+	hasPending := false
+	hasFailedOrGate := false
+	hasExplicitTracking := false
+	for _, st := range steps {
+		if st.Kind == "service" && st.Source == "plan" && strings.TrimSpace(st.Repo) != "" && relIsNoiseRepoName(st.Repo) {
+			return true
+		}
+		if st.Status == "running" {
+			hasRunning = true
+		}
+		if st.Status == "pending" {
+			hasPending = true
+		}
+		if st.Status == "failed" || st.Status == "waiting_gate" {
+			hasFailedOrGate = true
+		}
+		if st.Status == "done" || st.Status == "skipped" || st.Source == "marker" || st.Source == "screen" || st.Source == "manual" {
+			hasExplicitTracking = true
+		}
+	}
+	switch t.Status {
+	case domain.StatusDone:
+		return hasRunning || hasPending || t.Release.OverdueStepID != "" || t.Release.EstRemainingSec > 0
+	case domain.StatusReview:
+		if hasRunning || t.Release.OverdueStepID != "" {
+			return true
+		}
+		if !hasFailedOrGate && !hasExplicitTracking && hasPending {
+			return true
+		}
+	case domain.StatusFailed, domain.StatusCancelled:
+		return hasRunning || t.Release.OverdueStepID != ""
+	}
+	return false
+}
+
+// reconcileReleasePipelineOnTaskIdleLocked cleans noise service entries and reconciles stale running/plan steps
+// once a deploy/rollback task finishes (StatusReview / StatusDone / StatusFailed) so timers never keep ticking
+// "耗时偏长" after the agent has already completed execution.
+func reconcileReleasePipelineOnTaskIdleLocked(cur *domain.Task, now time.Time) (bool, []relCompletedDuration) {
+	if cur == nil || cur.Release == nil {
+		return false, nil
+	}
+	dm := strings.ToLower(strings.TrimSpace(cur.Release.DeployMode))
+	if dm != "deploy" && dm != "rollback" {
+		return false, nil
+	}
+	changed := false
+	var completedDurs []relCompletedDuration
+
+	// 1. Strip non-service placeholder repos (e.g. "文档", "worktree") from existing persisted steps & rollback plan.
+	if len(cur.Release.PipelineSteps) > 0 {
+		filtered := cur.Release.PipelineSteps[:0]
+		for _, st := range cur.Release.PipelineSteps {
+			if st.Kind == "service" && st.Source == "plan" && strings.TrimSpace(st.Repo) != "" && relIsNoiseRepoName(st.Repo) {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, st)
+		}
+		cur.Release.PipelineSteps = filtered
+	}
+	if len(cur.Release.RollbackPlan) > 0 {
+		filteredRb := cur.Release.RollbackPlan[:0]
+		for _, rb := range cur.Release.RollbackPlan {
+			if rb.Kind == "service" && relIsNoiseRepoName(rb.Name) {
+				changed = true
+				continue
+			}
+			filteredRb = append(filteredRb, rb)
+		}
+		cur.Release.RollbackPlan = filteredRb
+	}
+
+	steps := cur.Release.PipelineSteps
+	if len(steps) == 0 {
+		return changed, nil
+	}
+
+	hasFailedOrGate := false
+	hasExplicitTracking := false
+	for _, st := range steps {
+		if st.Status == "failed" || st.Status == "waiting_gate" {
+			hasFailedOrGate = true
+		}
+		if st.Status == "done" || st.Status == "skipped" || st.Source == "marker" || st.Source == "screen" || st.Source == "manual" {
+			hasExplicitTracking = true
+		}
+	}
+
+	switch cur.Status {
+	case domain.StatusDone:
+		for i := range steps {
+			st := &steps[i]
+			if st.Status == "done" || st.Status == "skipped" || st.Status == "failed" {
+				continue
+			}
+			wasRunning := st.Status == "running"
+			st.Status = "done"
+			tCopy := now
+			st.FinishedAt = &tCopy
+			if wasRunning && st.StartedAt != nil && !st.StartedAt.IsZero() && hasExplicitTracking {
+				sec := int(now.Sub(*st.StartedAt).Seconds())
+				if sec >= 5 {
+					st.ActualSec = sec
+					completedDurs = append(completedDurs, relCompletedDuration{step: *st, sec: sec})
+				}
+			} else if !hasExplicitTracking {
+				st.StartedAt = nil
+			}
+			changed = true
+		}
+	case domain.StatusReview:
+		if hasFailedOrGate {
+			for i := range steps {
+				if steps[i].Status == "running" {
+					steps[i].Status = "pending"
+					steps[i].StartedAt = nil
+					changed = true
+				}
+			}
+		} else if !hasExplicitTracking {
+			// Legacy / uninstrumented run that never emitted [REL_STEP] markers and has now completed cleanly into 待验收.
+			for i := range steps {
+				st := &steps[i]
+				if st.Status == "done" || st.Status == "skipped" {
+					continue
+				}
+				st.Status = "done"
+				st.StartedAt = nil
+				tCopy := now
+				st.FinishedAt = &tCopy
+				changed = true
+			}
+		} else {
+			// Instrumented run finished a turn cleanly into 待验收: close any still-running step so its timer stops.
+			for i := range steps {
+				st := &steps[i]
+				if st.Status != "running" {
+					continue
+				}
+				st.Status = "done"
+				tCopy := now
+				st.FinishedAt = &tCopy
+				if st.StartedAt != nil && !st.StartedAt.IsZero() {
+					sec := int(now.Sub(*st.StartedAt).Seconds())
+					if sec >= 5 {
+						st.ActualSec = sec
+						completedDurs = append(completedDurs, relCompletedDuration{step: *st, sec: sec})
+					}
+				}
+				changed = true
+			}
+		}
+	case domain.StatusFailed:
+		hasExplicitFail := false
+		for _, st := range steps {
+			if st.Status == "failed" {
+				hasExplicitFail = true
+				break
+			}
+		}
+		for i := range steps {
+			if steps[i].Status != "running" {
+				continue
+			}
+			if !hasExplicitFail {
+				steps[i].Status = "failed"
+				if steps[i].Message == "" && strings.TrimSpace(cur.LastError) != "" {
+					steps[i].Message = strings.TrimSpace(cur.LastError)
+				}
+				hasExplicitFail = true
+			} else {
+				steps[i].Status = "pending"
+			}
+			steps[i].StartedAt = nil
+			changed = true
+		}
+	case domain.StatusCancelled:
+		for i := range steps {
+			if steps[i].Status == "running" {
+				steps[i].Status = "pending"
+				steps[i].StartedAt = nil
+				changed = true
+			}
+		}
+	}
+
+	_, _, estTot, estRem, ovID, _ := computeReleasePipelineETA(steps, now)
+	if cur.Status != domain.StatusRunning {
+		ovID = ""
+	}
+	if cur.Status == domain.StatusDone {
+		estRem = 0
+	}
+	if cur.Release.EstTotalSec != estTot || cur.Release.EstRemainingSec != estRem || cur.Release.OverdueStepID != ovID {
+		cur.Release.EstTotalSec = estTot
+		cur.Release.EstRemainingSec = estRem
+		cur.Release.OverdueStepID = ovID
+		changed = true
+	}
+	if changed {
+		cur.Release.UpdatedAt = now
+	}
+	return changed, completedDurs
+}
+
+func (s *Scheduler) reconcileReleasePipelineOnTaskIdle(ctx context.Context, taskID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	if cached, ok := s.relTaskModeCache.Load(taskID); ok && cached == "none" {
+		return
+	}
+	now := time.Now().UTC()
+	var completedDurs []relCompletedDuration
+	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Release == nil {
+			s.relTaskModeCache.Store(taskID, "none")
+			return false, nil
+		}
+		dm := strings.ToLower(strings.TrimSpace(cur.Release.DeployMode))
+		if dm != "deploy" && dm != "rollback" {
+			s.relTaskModeCache.Store(taskID, "none")
+			return false, nil
+		}
+		s.relTaskModeCache.Store(taskID, dm)
+		changed, durs := reconcileReleasePipelineOnTaskIdleLocked(cur, now)
+		completedDurs = append(completedDurs, durs...)
+		return changed, nil
+	})
+	if len(completedDurs) > 0 {
+		s.recordCompletedStepDurations(ctx, completedDurs)
+	}
+}
+
 // backfillActiveDeployTasks non-destructively hydrates missing PipelineSteps, VerifyChecklist, and RollbackPlan
-// ONCE for already-running deploy tasks started before v0.1.94, with zero-alloc O(N) fast exit when nothing needs backfill.
+// ONCE for already-running deploy tasks started before v0.1.94, and reconciles stale steps once finished,
+// with zero-alloc O(N) fast exit when nothing needs backfill/reconcile.
 func (s *Scheduler) backfillActiveDeployTasks(ctx context.Context, tasks []domain.Task) {
 	if s == nil || s.store == nil || len(tasks) == 0 {
 		return
@@ -818,20 +1082,21 @@ func (s *Scheduler) backfillActiveDeployTasks(ctx context.Context, tasks []domai
 		if dm != "deploy" && dm != "rollback" {
 			continue
 		}
-		if t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived {
+		if t.Status == domain.StatusArchived {
 			continue
 		}
-		if _, done := s.relBackfilledTasks.Load(t.ID); done {
+		needSteps := len(t.Release.PipelineSteps) == 0 && t.Status != domain.StatusCancelled
+		needChecks := dm == "deploy" && len(t.Release.VerifyChecklist) == 0 && len(t.Release.SourceTaskIDs) > 0 && t.Status != domain.StatusCancelled
+		needRollback := dm == "deploy" && len(t.Release.RollbackPlan) == 0 && len(t.Release.SourceTaskIDs) > 0 && t.Status != domain.StatusCancelled
+		needReconcile := relNeedsReleaseStepReconcile(t)
+		if !needSteps && !needChecks && !needRollback && !needReconcile {
+			s.relBackfilledTasks.Store(t.ID, string(t.Status))
 			continue
 		}
-		needSteps := len(t.Release.PipelineSteps) == 0
-		needChecks := dm == "deploy" && len(t.Release.VerifyChecklist) == 0 && len(t.Release.SourceTaskIDs) > 0
-		needRollback := dm == "deploy" && len(t.Release.RollbackPlan) == 0 && len(t.Release.SourceTaskIDs) > 0
-		if needSteps || needChecks || needRollback {
-			candidateIdxs = append(candidateIdxs, i)
-		} else {
-			s.relBackfilledTasks.Store(t.ID, true)
+		if cachedSt, ok := s.relBackfilledTasks.Load(t.ID); ok && cachedSt == string(t.Status) && !needReconcile {
+			continue
 		}
+		candidateIdxs = append(candidateIdxs, i)
 	}
 	if len(candidateIdxs) == 0 {
 		return
@@ -846,9 +1111,9 @@ func (s *Scheduler) backfillActiveDeployTasks(ctx context.Context, tasks []domai
 	for _, idx := range candidateIdxs {
 		t := &tasks[idx]
 		dm := strings.ToLower(strings.TrimSpace(t.Release.DeployMode))
-		needSteps := len(t.Release.PipelineSteps) == 0
-		needChecks := dm == "deploy" && len(t.Release.VerifyChecklist) == 0 && len(t.Release.SourceTaskIDs) > 0
-		needRollback := dm == "deploy" && len(t.Release.RollbackPlan) == 0 && len(t.Release.SourceTaskIDs) > 0
+		needSteps := len(t.Release.PipelineSteps) == 0 && t.Status != domain.StatusCancelled
+		needChecks := dm == "deploy" && len(t.Release.VerifyChecklist) == 0 && len(t.Release.SourceTaskIDs) > 0 && t.Status != domain.StatusCancelled
+		needRollback := dm == "deploy" && len(t.Release.RollbackPlan) == 0 && len(t.Release.SourceTaskIDs) > 0 && t.Status != domain.StatusCancelled
 
 		var parsedScreen []parsedScreenStep
 		if needSteps {
@@ -902,8 +1167,18 @@ func (s *Scheduler) backfillActiveDeployTasks(ctx context.Context, tasks []domai
 				cur.Release.RollbackPlan = buildRollbackPlanEntries(tasks, synthPlan)
 				changed = true
 			}
+			if recChanged, recDurs := reconcileReleasePipelineOnTaskIdleLocked(cur, now); recChanged {
+				changed = true
+				completedDurs = append(completedDurs, recDurs...)
+			}
 			if changed {
 				_, _, estTot, estRem, ovID, _ := computeReleasePipelineETA(cur.Release.PipelineSteps, now)
+				if cur.Status != domain.StatusRunning {
+					ovID = ""
+				}
+				if cur.Status == domain.StatusDone {
+					estRem = 0
+				}
 				cur.Release.EstTotalSec = estTot
 				cur.Release.EstRemainingSec = estRem
 				cur.Release.OverdueStepID = ovID
@@ -915,7 +1190,7 @@ func (s *Scheduler) backfillActiveDeployTasks(ctx context.Context, tasks []domai
 		if len(completedDurs) > 0 {
 			s.recordCompletedStepDurations(ctx, completedDurs)
 		}
-		s.relBackfilledTasks.Store(t.ID, true)
+		s.relBackfilledTasks.Store(t.ID, string(t.Status))
 	}
 }
 

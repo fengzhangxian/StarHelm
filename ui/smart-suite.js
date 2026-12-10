@@ -3525,6 +3525,7 @@
     const jumpEl = target.closest('[data-sm-jump-task]');
     if (jumpEl) {
       closeReleaseFloatingMenus();
+      closeReleasePipePopover();
       toggleActivityPopover(false);
       jumpToTask(jumpEl.dataset.smJumpTask);
       return;
@@ -4710,6 +4711,7 @@
         try {
           const res = await callBackend('updateReleaseStep', { taskId: tid, checkId: cid, checked: Boolean(t.checked) });
           if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+          refreshReleasePipePopoverIfOpen();
         } catch (err) {
           toast('更新验收项失败：' + errMsg(err));
         }
@@ -7281,9 +7283,10 @@
     return rm > 0 ? `${h}小时${rm}分` : `${h}小时`;
   }
 
-  function relComputeClientETA(steps) {
+  function relComputeClientETA(steps, taskStatus = '') {
     const list = Array.isArray(steps) ? steps : [];
     const nowMs = Date.now();
+    const isLiveRunning = !taskStatus || taskStatus === 'running';
     let completed = 0;
     let estTotalSec = 0;
     let estRemainingSec = 0;
@@ -7306,7 +7309,7 @@
         estRemainingSec += est;
       } else if (st.status === 'running') {
         let rem = est;
-        if (st.startedAt) {
+        if (isLiveRunning && st.startedAt) {
           const startedMs = Date.parse(st.startedAt);
           if (Number.isFinite(startedMs)) {
             const elapsed = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
@@ -7346,22 +7349,32 @@
         const t = tasks.find(x => x.id === tid);
         const steps = t?.release?.pipelineSteps;
         if (!Array.isArray(steps) || !steps.length) return;
-        const eta = relComputeClientETA(steps);
-        if (eta.completed >= eta.total) {
-          el.textContent = '全部步骤已完成';
+        const st = t?.st || '';
+        const eta = relComputeClientETA(steps, st);
+        if (st === 'done' || eta.completed >= eta.total) {
+          el.textContent = st === 'review' ? '已执行完 · 待验收' : '已完成';
           el.classList.remove('is-warn');
         } else if (eta.waitingGateStep) {
-          el.textContent = `⏸ 等待人工放行：${eta.waitingGateStep.title}`;
+          el.textContent = `⏸ 待放行`;
           el.classList.add('is-warn');
-        } else if (eta.overdueStep) {
-          el.textContent = `⚠ ${eta.overdueStep.title} 耗时偏长（已 ${relFormatDuration(eta.overdueStep.elapsedSec)}）`;
+        } else if (st === 'failed' || eta.failedStep) {
+          el.textContent = '执行异常';
+          el.classList.add('is-warn');
+        } else if (st === 'review') {
+          el.textContent = '待验收';
+          el.classList.remove('is-warn');
+        } else if (st === 'running' && eta.overdueStep) {
+          el.textContent = `⚠ 耗时偏长 ${relFormatDuration(eta.overdueStep.elapsedSec)}`;
           el.classList.add('is-warn');
         } else {
-          el.textContent = `预计剩余约 ${relFormatDuration(eta.estRemainingSec)}`;
+          el.textContent = `约 ${relFormatDuration(eta.estRemainingSec)}`;
           el.classList.remove('is-warn');
         }
       });
       stepEls.forEach(el => {
+        const tid = el.dataset.smRelStepTask || '';
+        const t = tid ? tasks.find(x => x.id === tid) : null;
+        if (t && t.st !== 'running') return;
         const startedMs = Date.parse(el.dataset.smRelStepTimer || '');
         const est = Number(el.dataset.smRelStepEst || 90);
         if (!Number.isFinite(startedMs)) return;
@@ -7373,11 +7386,12 @@
     }, 1000);
   }
 
-  function relRenderStepsVisualHTML(taskId, steps, compact = false) {
+  function relRenderStepsVisualHTML(taskId, steps, compact = false, taskStatus = '') {
     const list = Array.isArray(steps) ? steps : [];
     if (!list.length) return '';
     ensureRelEtaTicker();
     const nowMs = Date.now();
+    const isLiveRunning = !taskStatus || taskStatus === 'running';
     const statusIcon = st => {
       if (st.status === 'done') return '✓';
       if (st.status === 'running') return '●';
@@ -7392,12 +7406,12 @@
         let timeHtml = '';
         if (st.status === 'done' && st.actualSec > 0) {
           timeHtml = `<span class="sm-rel-step-time">${esc(relFormatDuration(st.actualSec))}</span>`;
-        } else if (st.status === 'running' && st.startedAt) {
+        } else if (st.status === 'running' && isLiveRunning && st.startedAt) {
           const startedMs = Date.parse(st.startedAt);
           const elapsed = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : 0;
           const over = elapsed > Math.max(90, Math.round(est * 1.5));
-          timeHtml = `<span class="sm-rel-step-time${over ? ' is-warn' : ''}" data-sm-rel-step-timer="${esc(st.startedAt)}" data-sm-rel-step-est="${est}">${over ? `耗时偏长 ${esc(relFormatDuration(elapsed))}` : `${esc(relFormatDuration(elapsed))} / ~${esc(relFormatDuration(est))}`}</span>`;
-        } else if (st.status === 'pending' || st.status === 'waiting_gate') {
+          timeHtml = `<span class="sm-rel-step-time${over ? ' is-warn' : ''}" data-sm-rel-step-task="${esc(taskId)}" data-sm-rel-step-timer="${esc(st.startedAt)}" data-sm-rel-step-est="${est}">${over ? `耗时偏长 ${esc(relFormatDuration(elapsed))}` : `${esc(relFormatDuration(elapsed))} / ~${esc(relFormatDuration(est))}`}</span>`;
+        } else if (st.status === 'pending' || st.status === 'waiting_gate' || st.status === 'running') {
           timeHtml = `<span class="sm-rel-step-time">~${esc(relFormatDuration(est))}</span>`;
         }
         let inlineAct = '';
@@ -7421,43 +7435,148 @@
     </div>`;
   }
 
-  function relRenderVerifyChecklistHTML(taskId, checks) {
-    const list = Array.isArray(checks) ? checks : [];
-    if (!list.length) return '';
-    const doneCnt = list.filter(c => c.checked).length;
-    return `
-      <details class="sm-rel-vcheck-box"${S.relVcheckOpen ? ' open' : ''}>
-        <summary class="sm-rel-vcheck-sum" data-sm-rel-toggle-vcheck="1">线上回归验收清单 <span>${doneCnt}/${list.length}</span></summary>
-        <div class="sm-rel-vcheck-list">
-          ${list.map(c => `
-            <label class="sm-rel-vcheck-item${c.checked ? ' is-done' : ''}">
-              <input type="checkbox" data-sm-rel-vcheck-task="${esc(taskId)}" data-sm-rel-vcheck-id="${esc(c.id)}" ${c.checked ? 'checked' : ''} />
-              <span class="sm-rel-vcheck-txt">${esc(c.text)}</span>
-              ${c.evidence ? `<span class="sm-rel-vcheck-ev">${esc(c.evidence)}</span>` : ''}
-            </label>`).join('')}
-        </div>
-      </details>`;
-  }
-
-  function relRenderETABadgeHTML(taskId, steps, taskStatus) {
+  function relRenderCompactProgressTriggerHTML(taskId, steps, taskStatus) {
     const list = Array.isArray(steps) ? steps : [];
     if (!list.length) return '';
     ensureRelEtaTicker();
-    const eta = relComputeClientETA(list);
-    if (taskStatus === 'done' || eta.completed >= eta.total) {
-      return `<span class="sm-rel-eta-badge is-ok" title="步骤进度">${eta.completed}/${eta.total} 步完成</span>`;
+    const eta = relComputeClientETA(list, taskStatus);
+    const pct = eta.total > 0 ? Math.min(100, Math.round((eta.completed / eta.total) * 100)) : 0;
+    const activeStep = eta.waitingGateStep || eta.failedStep || list.find(s => s.status === 'running') || list.find(s => s.status === 'pending') || null;
+    const isAllDone = taskStatus === 'done' || eta.completed >= eta.total;
+    const isReview = taskStatus === 'review';
+    const isFailed = taskStatus === 'failed' || Boolean(eta.failedStep);
+    const toneCls = isFailed ? ' is-danger' : ((eta.waitingGateStep || (taskStatus === 'running' && eta.overdueStep)) ? ' is-warn' : (isAllDone ? ' is-ok' : ''));
+    let etaText = `约 ${relFormatDuration(eta.estRemainingSec)}`;
+    if (taskStatus === 'done') etaText = '已完成';
+    else if (eta.waitingGateStep) etaText = '⏸ 待放行';
+    else if (isFailed) etaText = '执行异常';
+    else if (isAllDone) etaText = isReview ? '已执行完 · 待验收' : '已完成';
+    else if (isReview) etaText = '待验收';
+    else if (taskStatus === 'running' && eta.overdueStep) etaText = `⚠ 耗时偏长 ${relFormatDuration(eta.overdueStep.elapsedSec)}`;
+    const tip = eta.anyHistory ? '点击展开步骤进度（基于历史中位数估算）' : '点击展开步骤进度（基于默认基线估算，随发布自动校准）';
+    return `
+      <button type="button" class="sm-rel-prog-pill${toneCls}" data-sm-rel-pipe-pop="steps|${esc(taskId)}" title="${esc(tip)}">
+        <span class="sm-rel-prog-track"><i class="sm-rel-prog-fill" style="width:${pct}%"></i></span>
+        <span class="sm-rel-prog-cnt">${eta.completed}/${eta.total} 步</span>
+        ${activeStep && !isAllDone && !isReview ? `<span class="sm-rel-prog-cur">${esc(activeStep.title)}</span>` : ''}
+        <span class="sm-rel-prog-eta" data-sm-rel-eta-task="${esc(taskId)}">${esc(etaText)}</span>
+        <span class="sm-rel-prog-caret">▾</span>
+      </button>`;
+  }
+
+  function relRenderCompactVcheckTriggerHTML(taskId, checks) {
+    const list = Array.isArray(checks) ? checks : [];
+    if (!list.length) return '';
+    const doneCnt = list.filter(c => c.checked).length;
+    const allDone = doneCnt >= list.length;
+    return `
+      <button type="button" class="sm-rel-vcheck-pill${allDone ? ' is-ok' : ''}" data-sm-rel-pipe-pop="checks|${esc(taskId)}" title="点击展开线上回归验收清单">
+        <span>回归 ${doneCnt}/${list.length}</span><span class="sm-rel-prog-caret">▾</span>
+      </button>`;
+  }
+
+  function closeReleasePipePopover() {
+    const pop = $('#smRelPipePopover');
+    if (pop) pop.remove();
+    S.relPipePopTaskId = '';
+    if (S.relPipePopCleanup) {
+      try { S.relPipePopCleanup(); } catch {}
+      S.relPipePopCleanup = null;
     }
-    const tip = eta.anyHistory ? '基于历史发布耗时中位数估算' : '基于步骤默认基线估算（随发布记录自动校准）';
-    let cls = '';
-    let txt = `预计剩余约 ${relFormatDuration(eta.estRemainingSec)}`;
-    if (eta.waitingGateStep) {
-      cls = ' is-warn';
-      txt = `⏸ 等待放行：${eta.waitingGateStep.title}`;
-    } else if (eta.overdueStep) {
-      cls = ' is-warn';
-      txt = `⚠ ${eta.overdueStep.title} 耗时偏长`;
+  }
+
+  function buildReleasePipePopoverInnerHTML(t, tab) {
+    const steps = Array.isArray(t?.release?.pipelineSteps) ? t.release.pipelineSteps : [];
+    const checks = Array.isArray(t?.release?.verifyChecklist) ? t.release.verifyChecklist : [];
+    const eta = relComputeClientETA(steps, t?.st || '');
+    const doneChecks = checks.filter(c => c.checked).length;
+    const activeTab = (tab === 'checks' && checks.length > 0) ? 'checks' : (steps.length > 0 ? 'steps' : 'checks');
+    S.relPipePopTab = activeTab;
+
+    const tabsHTML = `
+      <div class="sm-rel-pop-tabs">
+        ${steps.length ? `<button type="button" class="sm-rel-pop-tab${activeTab === 'steps' ? ' active' : ''}" data-sm-rel-pop-tab="steps">发布步骤 <span>${eta.completed}/${eta.total}</span></button>` : ''}
+        ${checks.length ? `<button type="button" class="sm-rel-pop-tab${activeTab === 'checks' ? ' active' : ''}" data-sm-rel-pop-tab="checks">回归清单 <span>${doneChecks}/${checks.length}</span></button>` : ''}
+      </div>`;
+
+    const bodyHTML = activeTab === 'checks'
+      ? `<div class="sm-rel-vcheck-list is-pop">
+          ${checks.map(c => `
+            <label class="sm-rel-vcheck-item${c.checked ? ' is-done' : ''}">
+              <input type="checkbox" data-sm-rel-vcheck-task="${esc(t.id)}" data-sm-rel-vcheck-id="${esc(c.id)}" ${c.checked ? 'checked' : ''} />
+              <span class="sm-rel-vcheck-txt">${esc(c.text)}</span>
+              ${c.evidence ? `<span class="sm-rel-vcheck-ev">${esc(c.evidence)}</span>` : ''}
+            </label>`).join('')}
+        </div>`
+      : relRenderStepsVisualHTML(t.id, steps, false, t?.st || '');
+
+    return `
+      <div class="sm-rel-pop-hd">
+        ${tabsHTML}
+        <button type="button" class="sm-rel-icon-btn" data-sm-rel-close-pipe-pop="1" title="关闭" aria-label="关闭">${SM_ICONS.close}</button>
+      </div>
+      <div class="sm-rel-pop-body">${bodyHTML}</div>`;
+  }
+
+  function refreshReleasePipePopoverIfOpen() {
+    const pop = $('#smRelPipePopover');
+    if (!pop || !S.relPipePopTaskId) return;
+    const t = getTasks().find(x => x.id === S.relPipePopTaskId);
+    if (!t) { closeReleasePipePopover(); return; }
+    const bodyEl = pop.querySelector('.sm-rel-pop-body');
+    const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+    pop.innerHTML = buildReleasePipePopoverInnerHTML(t, S.relPipePopTab || 'steps');
+    const nextBody = pop.querySelector('.sm-rel-pop-body');
+    if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+  }
+
+  function openReleasePipePopover(taskId, tab, anchorBtn) {
+    const prevSame = $('#smRelPipePopover') && S.relPipePopTaskId === taskId && S.relPipePopTab === tab;
+    closeReleasePipePopover();
+    closeReleaseFloatingMenus();
+    if (prevSame || !anchorBtn) return;
+    const t = getTasks().find(x => x.id === taskId);
+    if (!t) return;
+
+    S.relPipePopTaskId = taskId;
+    S.relPipePopTab = tab || 'steps';
+    const pop = document.createElement('div');
+    pop.id = 'smRelPipePopover';
+    pop.className = 'sm-rel-pipe-pop';
+    pop.innerHTML = buildReleasePipePopoverInnerHTML(t, S.relPipePopTab);
+    document.body.appendChild(pop);
+
+    const rect = anchorBtn.getBoundingClientRect();
+    const pw = Math.min(540, window.innerWidth - 24);
+    pop.style.width = `${pw}px`;
+    const left = Math.min(window.innerWidth - pw - 12, Math.max(12, rect.left));
+    let top = rect.bottom + 6;
+    const estH = Math.min(420, window.innerHeight * 0.62);
+    if (top + estH > window.innerHeight - 12 && rect.top - estH - 6 >= 12) {
+      top = rect.top - estH - 6;
     }
-    return `<span class="sm-rel-pipe-prog">${eta.completed}/${eta.total} 步</span><span class="sm-rel-eta-badge${cls}" data-sm-rel-eta-task="${esc(taskId)}" title="${esc(tip)}">${esc(txt)}</span>`;
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+
+    const onDown = ev => {
+      if (pop.contains(ev.target) || anchorBtn.contains(ev.target)) return;
+      if (ev.target?.closest?.('[data-sm-rel-pipe-pop]')) return;
+      closeReleasePipePopover();
+    };
+    const onKey = ev => {
+      if (ev.key === 'Escape') closeReleasePipePopover();
+    };
+    const onResize = () => closeReleasePipePopover();
+    setTimeout(() => {
+      document.addEventListener('mousedown', onDown, true);
+      document.addEventListener('keydown', onKey, true);
+      window.addEventListener('resize', onResize, { passive: true });
+    }, 0);
+    S.relPipePopCleanup = () => {
+      document.removeEventListener('mousedown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', onResize);
+    };
   }
 
   function relRenderPipelineStripHTML(pipelines) {
@@ -7472,7 +7591,8 @@
     const isRollback = primary.deployMode === 'rollback';
     const round = Math.max(1, Number(primary.verifyRound || 1));
     const steps = Array.isArray(primary.pipelineSteps) ? primary.pipelineSteps : [];
-    const eta = relComputeClientETA(steps);
+    const checks = Array.isArray(primary.verifyChecklist) ? primary.verifyChecklist : [];
+    const eta = relComputeClientETA(steps, primary.taskStatus);
 
     let activeStep = 1;
     let badgeTone = 'is-accent';
@@ -7521,8 +7641,8 @@
     }
 
     const scopeTxt = `${primary.pendingSourceCount || primary.totalSourceCount || 0} 项${primary.batch ? ` · ${primary.batch}` : ''}`;
-    const etaHTML = !isVerify ? relRenderETABadgeHTML(primary.taskId, steps, primary.taskStatus) : '';
-    const stepsHTML = (!isVerify && steps.length) ? relRenderStepsVisualHTML(primary.taskId, steps, true) : '';
+    const progPill = !isVerify ? relRenderCompactProgressTriggerHTML(primary.taskId, steps, primary.taskStatus) : '';
+    const vchkPill = (!isVerify && !isRollback) ? relRenderCompactVcheckTriggerHTML(primary.taskId, checks) : '';
     return `
       <div class="sm-rel-pipe-strip" data-sm-rel-pipe-task="${esc(primary.taskId)}">
         <div class="sm-rel-pipe-row">
@@ -7530,12 +7650,12 @@
             ${relRenderPipeStepper(activeStep, round, isVerify || Boolean(primary.verifyTaskId))}
             <span class="sm-rel-pill ${badgeTone}">${esc(badgeText)}</span>
             <span class="sm-rel-pipe-meta">${esc(scopeTxt)}</span>
-            ${etaHTML}
+            ${progPill}
+            ${vchkPill}
           </div>
           <div class="sm-rel-pipe-r">${acts.join('')}</div>
         </div>
-        ${stepsHTML}
-        ${!stepsHTML && primary.summary ? `<div class="sm-rel-pipe-snip" title="${esc(primary.summary)}">${esc(primary.summary)}</div>` : ''}
+        ${isVerify && primary.summary ? `<div class="sm-rel-pipe-snip" title="${esc(primary.summary)}">${esc(primary.summary)}</div>` : ''}
       </div>`;
   }
 
@@ -7553,7 +7673,7 @@
     const rollbackId = String(t.release?.rollbackTaskId || '').trim();
     const steps = Array.isArray(t.release?.pipelineSteps) ? t.release.pipelineSteps : [];
     const checks = Array.isArray(t.release?.verifyChecklist) ? t.release.verifyChecklist : [];
-    const eta = relComputeClientETA(steps);
+    const eta = relComputeClientETA(steps, t.st);
 
     let activeStep = 1;
     if (isVerify) {
@@ -7574,45 +7694,37 @@
       }
     } else {
       if (eta.waitingGateStep) {
-        acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-approve-gate="${esc(t.id)}|${esc(eta.waitingGateStep.id)}">放行卡点：${esc(eta.waitingGateStep.title)}</button>`);
+        acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-approve-gate="${esc(t.id)}|${esc(eta.waitingGateStep.id)}">放行卡点</button>`);
       }
-      if (!isRollback && (t.st === 'failed' || eta.failedStep || (t.st === 'review' && eta.total > 0 && eta.completed < eta.total))) {
+      if (!isRollback && (t.st === 'failed' || eta.failedStep || (t.st === 'review' && eta.completed > 0 && eta.completed < eta.total))) {
         acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-rel-resume-deploy="${esc(t.id)}|${esc(eta.failedStep?.id || '')}">断点续发</button>`);
       }
       if (!isRollback && rollbackId) {
-        acts.push(`<button type="button" class="sm-rel-text-btn is-danger" data-sm-jump-task="${esc(rollbackId)}">查看回滚任务</button>`);
+        acts.push(`<button type="button" class="sm-rel-text-btn is-danger" data-sm-jump-task="${esc(rollbackId)}">查看回滚</button>`);
       } else if (!isRollback) {
         acts.push(`<button type="button" class="sm-rel-text-btn is-danger" data-sm-rel-open-rollback="${esc(t.id)}">回滚预案</button>`);
       }
       if (verifyId) {
-        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(verifyId)}">第 ${round} 轮核对</button>`);
+        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(verifyId)}">核对 #${round}</button>`);
       }
       if (!isRollback && t.st === 'review' && pendingCnt > 0) {
         acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-open-close-task="${esc(t.id)}">验收并标记已发 (${pendingCnt})</button>`);
       }
-      if (steps.length > 0) {
-        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-toggle-steps="1">${S.relStepsCollapsed ? '展开进度' : '收起进度'}</button>`);
-      }
     }
     acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-open-panel="1">发版中心</button>`);
 
-    const etaHTML = !isVerify ? relRenderETABadgeHTML(t.id, steps, t.st) : '';
-    const stepsDrawer = (!isVerify && steps.length > 0 && !S.relStepsCollapsed) ? relRenderStepsVisualHTML(t.id, steps, false) : '';
-    const vcheckDrawer = (!isVerify && !isRollback && checks.length > 0 && !S.relStepsCollapsed) ? relRenderVerifyChecklistHTML(t.id, checks) : '';
-
+    const progPill = !isVerify ? relRenderCompactProgressTriggerHTML(t.id, steps, t.st) : '';
+    const vchkPill = (!isVerify && !isRollback) ? relRenderCompactVcheckTriggerHTML(t.id, checks) : '';
     const pipeSig = relTaskPipeStructuralSig(t, pendingCnt);
     return `
-      <div class="sm-rel-pipe-task-bar" data-sm-rel-task-pipe="${esc(t.id)}" data-pipe-sig="${esc(pipeSig)}">
-        <div class="sm-rel-pipe-row" style="width:100%">
-          <div class="sm-rel-pipe-l">
-            ${isRollback ? '<span class="sm-rel-pill is-danger">生产回滚</span>' : relRenderPipeStepper(activeStep, round, isVerify || Boolean(verifyId))}
-            <span class="sm-rel-pipe-meta">关联 ${pendingCnt}/${srcIds.length} 项待发${t.release?.batch ? ` · ${esc(t.release.batch)}` : ''}</span>
-            ${etaHTML}
-          </div>
-          <div class="sm-rel-pipe-r">${acts.join('')}</div>
+      <div class="sm-rel-pipe-task-bar is-compact-row" data-sm-rel-task-pipe="${esc(t.id)}" data-pipe-sig="${esc(pipeSig)}">
+        <div class="sm-rel-pipe-l">
+          ${isRollback ? '<span class="sm-rel-pill is-danger">生产回滚</span>' : relRenderPipeStepper(activeStep, round, isVerify || Boolean(verifyId))}
+          <span class="sm-rel-pipe-meta">${pendingCnt}/${srcIds.length} 项${t.release?.batch ? ` · ${esc(t.release.batch)}` : ''}</span>
+          ${progPill}
+          ${vchkPill}
         </div>
-        ${stepsDrawer}
-        ${vcheckDrawer}
+        <div class="sm-rel-pipe-r">${acts.join('')}</div>
       </div>`;
   }
 
@@ -7620,15 +7732,14 @@
     const r = t?.release || {};
     const stepSig = (r.pipelineSteps || []).map(st => `${st.id}:${st.status}:${st.actualSec || 0}:${st.gateApproved ? 1 : 0}:${st.message || ''}`).join(',');
     const chkSig = (r.verifyChecklist || []).map(c => `${c.id}:${c.checked ? 1 : 0}:${c.evidence || ''}`).join(',');
-    return `${t.st || ''}|${r.deployMode || ''}|${r.verifyRound || 0}|${r.verifyStatus || ''}|${r.deployTaskId || ''}|${r.rollbackTaskId || ''}|${pendingCnt}|${S.relStepsCollapsed ? 1 : 0}|${S.relVcheckOpen ? 1 : 0}|${stepSig}|${chkSig}`;
+    return `${t.st || ''}|${r.deployMode || ''}|${r.verifyRound || 0}|${r.verifyStatus || ''}|${r.deployTaskId || ''}|${r.rollbackTaskId || ''}|${pendingCnt}|${stepSig}|${chkSig}`;
   }
 
   function patchReleasePipelineTaskBarInPlace(t) {
     if (!t?.id || !t?.release?.deployMode) return;
+    if (S.relPipePopTaskId === t.id) refreshReleasePipePopoverIfOpen();
     const existing = document.querySelector(`[data-sm-rel-task-pipe="${CSS.escape(t.id)}"]`);
     if (!existing) return;
-    const curVcheckEl = existing.querySelector('.sm-rel-vcheck-box');
-    if (curVcheckEl) S.relVcheckOpen = Boolean(curVcheckEl.open);
     const allTasks = getTasks();
     const srcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
     const pendingCnt = srcIds.filter(id => allTasks.some(x => x.id === id && x.release?.stage === 'pending_prod')).length;
@@ -8553,12 +8664,14 @@
     const openPromoteBtn = target.closest('[data-sm-rel-open-promote]');
     if (openPromoteBtn) {
       closeReleaseFloatingMenus();
+      closeReleasePipePopover();
       openReleasePromoteModal(openPromoteBtn.dataset.smRelOpenPromote);
       return true;
     }
     const reverifyBtn = target.closest('[data-sm-rel-reverify]');
     if (reverifyBtn) {
       closeReleaseFloatingMenus();
+      closeReleasePipePopover();
       await submitReleaseVerifySync('reverify', reverifyBtn, reverifyBtn.dataset.smRelReverify);
       return true;
     }
@@ -8578,18 +8691,25 @@
       return true;
     }
     if (target.closest('[data-sm-rel-open-panel]')) {
+      closeReleasePipePopover();
       C()?.activatePanel?.('releases');
       return true;
     }
-    if (target.closest('[data-sm-rel-toggle-steps]')) {
-      S.relStepsCollapsed = !S.relStepsCollapsed;
-      const curId = C()?.ui?.selectedId;
-      if (curId) C()?.renderFocus?.();
+    const pipePopBtn = target.closest('[data-sm-rel-pipe-pop]');
+    if (pipePopBtn) {
+      const [tab, tid] = String(pipePopBtn.dataset.smRelPipePop || '').split('|');
+      if (tid) openReleasePipePopover(tid, tab || 'steps', pipePopBtn);
       return true;
     }
-    if (target.closest('[data-sm-rel-toggle-vcheck]')) {
-      S.relVcheckOpen = !S.relVcheckOpen;
-      return false;
+    const popTabBtn = target.closest('[data-sm-rel-pop-tab]');
+    if (popTabBtn) {
+      S.relPipePopTab = popTabBtn.dataset.smRelPopTab || 'steps';
+      refreshReleasePipePopoverIfOpen();
+      return true;
+    }
+    if (target.closest('[data-sm-rel-close-pipe-pop]')) {
+      closeReleasePipePopover();
+      return true;
     }
     const approveGateBtn = target.closest('[data-sm-rel-approve-gate]');
     if (approveGateBtn) {
@@ -8599,6 +8719,7 @@
           try {
             const res = await callBackend('updateReleaseStep', { taskId: tid, stepId: sid, approveGate: true, notifyAgent: true });
             if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            refreshReleasePipePopoverIfOpen();
             await loadReleaseCenter(false);
             toast('已放行高危卡点并通知智能体继续执行');
           } catch (err) {
@@ -8616,6 +8737,7 @@
           try {
             const res = await callBackend('updateReleaseStep', { taskId: tid, stepId: sid, status: 'done' });
             if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            refreshReleasePipePopoverIfOpen();
             await loadReleaseCenter(false);
           } catch (err) {
             toast('更新步骤失败：' + errMsg(err));
@@ -8626,6 +8748,7 @@
     }
     const resumeBtn = target.closest('[data-sm-rel-resume-deploy]');
     if (resumeBtn) {
+      closeReleasePipePopover();
       const [did, fromStepId] = String(resumeBtn.dataset.smRelResumeDeploy || '').split('|');
       if (did) {
         await runGuarded('relResume:' + did, resumeBtn, async () => {
@@ -8648,6 +8771,7 @@
     const openRbBtn = target.closest('[data-sm-rel-open-rollback]');
     if (openRbBtn) {
       closeReleaseFloatingMenus();
+      closeReleasePipePopover();
       openReleaseRollbackModal(openRbBtn.dataset.smRelOpenRollback);
       return true;
     }
