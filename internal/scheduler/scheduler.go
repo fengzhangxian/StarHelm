@@ -4252,6 +4252,12 @@ func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) 
 // SendTerminalInput forwards interactive keystrokes, control codes, or prompts directly to a live Orca terminal
 // and immediately refreshes the rendered terminal screen so StarHelm feels like a native interactive terminal.
 func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, enter, interrupt, raw bool) (string, error) {
+	return s.SendTerminalInputWithOpts(ctx, taskID, text, enter, interrupt, raw, false)
+}
+
+// SendTerminalInputWithOpts forwards interactive keystrokes or prompts and, when immediate is true,
+// triggers CLI-specific mid-turn immediate delivery (such as Antigravity CLI Alt+M flush).
+func (s *Scheduler) SendTerminalInputWithOpts(ctx context.Context, taskID, text string, enter, interrupt, raw, immediate bool) (string, error) {
 	s.mu.Lock()
 	sendMu := s.termSendMu[taskID]
 	if sendMu == nil {
@@ -4291,7 +4297,16 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 	s.mu.Unlock()
 	watcherGone := false
 	if ih, ok := h.(agents.TerminalInteractiveHandle); ok {
-		err := ih.SendTerminalInput(ctx, text, enter, interrupt, raw)
+		var err error
+		if immediate {
+			if imh, okImm := h.(agents.ImmediateTerminalHandle); okImm {
+				err = imh.SendTerminalInputImmediate(ctx, text, enter, interrupt, raw)
+			} else {
+				err = ih.SendTerminalInput(ctx, text, enter, interrupt, raw)
+			}
+		} else {
+			err = ih.SendTerminalInput(ctx, text, enter, interrupt, raw)
+		}
 		if err == nil {
 			// If a parked live PTY just received a follow-up prompt, synchronously promote StatusReview/Paused -> StatusRunning
 			// BEFORE returning RPC so the UI task list transitions immediately on the same frame!
@@ -4395,7 +4410,7 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 			}
 		}
 	})
-	if err := agents.SendOrcaTerminalInput(ctx, station.EffectivePath, sid, text, enter, interrupt, raw); err != nil {
+	if err := agents.SendOrcaTerminalInputWithOpts(ctx, station.EffectivePath, sid, text, enter, interrupt, raw, immediate, t.SubAgent); err != nil {
 		specCancelled.Store(true)
 		specTimer.Stop()
 		// Expire speculative burst ONLY if it already fired and wasn't superseded by a newer burst generation.
@@ -4417,7 +4432,7 @@ func (s *Scheduler) SendTerminalInput(ctx context.Context, taskID, text string, 
 		sid = strings.TrimSpace(upd.SessionID)
 		t = upd
 		sendStartedAt = time.Now()
-		if retryErr := agents.SendOrcaTerminalInput(ctx, station.EffectivePath, sid, text, enter, interrupt, raw); retryErr != nil {
+		if retryErr := agents.SendOrcaTerminalInputWithOpts(ctx, station.EffectivePath, sid, text, enter, interrupt, raw, immediate, t.SubAgent); retryErr != nil {
 			return "", retryErr
 		}
 	}
@@ -7851,6 +7866,11 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 
 // SendSteer sends live user guidance into a running, needs_me, or paused session (re-queuing recovered detachable sessions via PromoteQueue), or saves it as extra notes otherwise (§4.6).
 func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
+	return s.SendSteerWithOpts(ctx, taskID, text, false)
+}
+
+// SendSteerWithOpts extends SendSteer with immediate preemption/steering when the runner supports ImmediateInputHandle.
+func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, immediate bool) error {
 	t, err := s.store.GetTaskMeta(ctx, taskID)
 	if err != nil || t == nil {
 		return errors.New("任务不存在")
@@ -7903,7 +7923,17 @@ func (s *Scheduler) SendSteer(ctx context.Context, taskID, text string) error {
 				s.refreshTrayBadge(ctx)
 				s.emit("state:changed", nil)
 			}
-			if sendErr := h.SendInput(ctx, text); sendErr != nil {
+			var sendErr error
+			if immediate {
+				if imh, okImm := h.(agents.ImmediateInputHandle); okImm {
+					sendErr = imh.SendInputImmediate(ctx, text)
+				} else {
+					sendErr = h.SendInput(ctx, text)
+				}
+			} else {
+				sendErr = h.SendInput(ctx, text)
+			}
+			if sendErr != nil {
 				if t.Detachable && sid != "" {
 					// Cleanly retire old session watcher before re-queuing to prevent duplicate watchers!
 					s.mu.Lock()
@@ -8404,7 +8434,7 @@ func (s *Scheduler) SendQueuedMessageNow(ctx context.Context, taskID, msgID stri
 	if updated == nil || popped == nil {
 		return errors.New("任务不存在")
 	}
-	if delErr := s.deliverQueuedMessageSync(ctx, taskID, popped.Text); delErr != nil {
+	if delErr := s.deliverQueuedMessageSync(ctx, taskID, popped.Text, true); delErr != nil {
 		// Restore message at its original position so user input is never lost on transient send failure!
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 			ins := popIdx
@@ -8425,7 +8455,7 @@ func (s *Scheduler) SendQueuedMessageNow(ctx context.Context, taskID, msgID stri
 	return nil
 }
 
-func (s *Scheduler) deliverQueuedMessageSync(ctx context.Context, taskID, text string) error {
+func (s *Scheduler) deliverQueuedMessageSync(ctx context.Context, taskID, text string, immediate bool) error {
 	s.mu.Lock()
 	h := s.sessions[taskID]
 	if h == nil {
@@ -8435,15 +8465,15 @@ func (s *Scheduler) deliverQueuedMessageSync(ctx context.Context, taskID, text s
 	}
 	s.mu.Unlock()
 	if _, ok := h.(agents.TerminalInteractiveHandle); ok {
-		_, err := s.SendTerminalInput(ctx, taskID, text, true, false, false)
+		_, err := s.SendTerminalInputWithOpts(ctx, taskID, text, true, false, false, immediate)
 		return err
 	}
 	t, _ := s.store.GetTaskMeta(ctx, taskID)
 	if t != nil && t.StationID == domain.StationOrca && !strings.HasPrefix(strings.TrimSpace(t.SessionID), "orca_session_id:") && strings.TrimSpace(t.SessionID) != "" {
-		_, err := s.SendTerminalInput(ctx, taskID, text, true, false, false)
+		_, err := s.SendTerminalInputWithOpts(ctx, taskID, text, true, false, false, immediate)
 		return err
 	}
-	return s.SendSteer(ctx, taskID, text)
+	return s.SendSteerWithOpts(ctx, taskID, text, immediate)
 }
 
 // popNextQueuedForAutoDrain atomically pops the FIFO head of QueuedMessages when a task just settled to StatusReview
@@ -8477,7 +8507,7 @@ func (s *Scheduler) deliverQueuedMessageAsync(taskID string, msg domain.QueuedMe
 	}
 	dCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	if err := s.deliverQueuedMessageSync(dCtx, taskID, msg.Text); err != nil {
+	if err := s.deliverQueuedMessageSync(dCtx, taskID, msg.Text, false); err != nil {
 		// Re-prepend failed message so user input is preserved cleanly, and restore StatusReview if no watcher is running.
 		s.mu.Lock()
 		hasActiveW := s.sessions[taskID] != nil || s.activeRunID[taskID] != ""
@@ -8730,6 +8760,10 @@ func (s *Scheduler) RemoveAttachment(ctx context.Context, taskID, attachmentID s
 
 // SendSteerWithAttachments bundles live user text + pasted screenshots/files into a single atomic supplement turn for the running agent.
 func (s *Scheduler) SendSteerWithAttachments(ctx context.Context, taskID, text string, inputs []domain.AttachmentInput) ([]domain.Attachment, error) {
+	return s.SendSteerWithAttachmentsOpts(ctx, taskID, text, inputs, false)
+}
+
+func (s *Scheduler) SendSteerWithAttachmentsOpts(ctx context.Context, taskID, text string, inputs []domain.AttachmentInput, immediate bool) ([]domain.Attachment, error) {
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
 		return nil, errors.New("任务不存在")
@@ -8773,7 +8807,7 @@ func (s *Scheduler) SendSteerWithAttachments(ctx context.Context, taskID, text s
 	if combined == "" {
 		return saved, nil
 	}
-	if err := s.SendSteer(ctx, taskID, combined); err != nil {
+	if err := s.SendSteerWithOpts(ctx, taskID, combined, immediate); err != nil {
 		return saved, err
 	}
 	// Mark attachments Delivered ONLY after SendSteer actually succeeded so failed sends never strand them.

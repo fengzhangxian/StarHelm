@@ -27,13 +27,16 @@ type mockNativePTYHandle struct {
 	cols, rows   int
 	snap         []byte
 	seq          uint64
-	plain        string
-	turnActive   bool
+	plain          string
+	turnActive     bool
+	immediateTexts []string
+	normalTexts    []string
 }
 
 func (m *mockNativePTYHandle) SendInput(_ context.Context, text string) error {
 	m.mu.Lock()
 	m.written = append(m.written, []byte(text+"\r")...)
+	m.normalTexts = append(m.normalTexts, text)
 	m.mu.Unlock()
 	return nil
 }
@@ -45,6 +48,21 @@ func (m *mockNativePTYHandle) SendTerminalInput(_ context.Context, text string, 
 		m.written = append(m.written, []byte(text)...)
 		if enter && !raw {
 			m.written = append(m.written, '\r')
+			m.normalTexts = append(m.normalTexts, text)
+		}
+	}
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNativePTYHandle) SendTerminalInputImmediate(_ context.Context, text string, enter, interrupt, raw bool) error {
+	m.mu.Lock()
+	if interrupt {
+		m.written = append(m.written, 0x03)
+	} else {
+		m.written = append(m.written, []byte(text)...)
+		if enter && !raw {
+			m.written = append(m.written, '\r')
+			m.immediateTexts = append(m.immediateTexts, text)
 		}
 	}
 	m.mu.Unlock()
@@ -669,5 +687,33 @@ func TestEnqueueMessageOnIdleReviewAutoDrainsAndNoBounceBetweenTurns(t *testing.
 	livePTY.mu.Unlock()
 	if !strings.Contains(delivered, "空闲时入队的自动消费消息") {
 		t.Fatalf("expected idle-enqueued message auto-delivered to parked PTY, got %q", delivered)
+	}
+
+	// 2. While running: EnqueueMessage stays queued, and SendQueuedMessageNow routes through ImmediateTerminalHandle!
+	livePTY.mu.Lock()
+	livePTY.turnActive = true
+	livePTY.immediateTexts = nil
+	livePTY.normalTexts = nil
+	livePTY.mu.Unlock()
+	sched.mu.Lock()
+	sched.sessions["task_qm_idle_drain"] = livePTY
+	sched.activeRunID["task_qm_idle_drain"] = "run_imm_test"
+	sched.mu.Unlock()
+
+	enqQueue, err := sched.EnqueueMessage(ctx, "task_qm_idle_drain", "数据展示形式excel", nil)
+	if err != nil {
+		t.Fatalf("EnqueueMessage while running: %v", err)
+	}
+	if len(enqQueue) != 1 {
+		t.Fatalf("expected 1 queued message while running, got %d", len(enqQueue))
+	}
+	if err := sched.SendQueuedMessageNow(ctx, "task_qm_idle_drain", enqQueue[0].ID); err != nil {
+		t.Fatalf("SendQueuedMessageNow: %v", err)
+	}
+	livePTY.mu.Lock()
+	immGot := append([]string(nil), livePTY.immediateTexts...)
+	livePTY.mu.Unlock()
+	if len(immGot) != 1 || immGot[0] != "数据展示形式excel" {
+		t.Fatalf("expected SendQueuedMessageNow to dispatch via SendTerminalInputImmediate, got %v", immGot)
 	}
 }

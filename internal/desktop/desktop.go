@@ -1070,6 +1070,9 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			c.winFocused.Store(false)
 		})
 		win.OnFileDrop(func(e *mygo.FileDropEvent) {
+			if IsNativeFileDragActive() {
+				return
+			}
 			if len(e.Paths) > 0 {
 				c.RegisterDroppedPaths(e.Paths)
 				c.PushEvent("window:filedrop", map[string]any{"paths": e.Paths})

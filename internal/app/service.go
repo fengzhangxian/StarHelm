@@ -993,6 +993,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Enter     bool   `json:"enter"`
 			Interrupt bool   `json:"interrupt"`
 			Raw       bool   `json:"raw"`
+			Immediate bool   `json:"immediate"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1000,7 +1001,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		verBefore := s.sched.CurrentStateVersion()
 		tCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
-		screen, err := s.sched.SendTerminalInput(tCtx, p.TaskID, p.Text, p.Enter, p.Interrupt, p.Raw)
+		screen, err := s.sched.SendTerminalInputWithOpts(tCtx, p.TaskID, p.Text, p.Enter, p.Interrupt, p.Raw, p.Immediate)
 		if err != nil {
 			return nil, err
 		}
@@ -1103,16 +1104,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID      string                   `json:"taskId"`
 			Text        string                   `json:"text"`
 			Attachments []domain.AttachmentInput `json:"attachments"`
+			Immediate   bool                     `json:"immediate"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		if len(p.Attachments) > 0 {
-			if _, err := s.sched.SendSteerWithAttachments(ctx, p.TaskID, p.Text, p.Attachments); err != nil {
+			if _, err := s.sched.SendSteerWithAttachmentsOpts(ctx, p.TaskID, p.Text, p.Attachments, p.Immediate); err != nil {
 				return nil, err
 			}
 		} else {
-			if err := s.sched.SendSteer(ctx, p.TaskID, p.Text); err != nil {
+			if err := s.sched.SendSteerWithOpts(ctx, p.TaskID, p.Text, p.Immediate); err != nil {
 				return nil, err
 			}
 		}

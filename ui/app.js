@@ -10409,6 +10409,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           enter: Boolean(opts.enter),
           interrupt: Boolean(opts.interrupt),
           raw: Boolean(opts.raw),
+          immediate: Boolean(opts.immediate),
         });
         if (opts.echoId) {
           markOptimisticTermEchoDelivered(taskId, opts.echoId);
@@ -20263,7 +20264,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (txt.trim()) {
         pushTermHistory(tid, txt);
         const echoId = appendOptimisticTermEcho(tid, pane?.querySelector('.m-pane-body.is-term'), txt);
-        sendTermPayload(tid, { text: txt, enter: true, echoId }, box);
+        sendTermPayload(tid, { text: txt, enter: true, immediate: true, echoId }, box);
       } else {
         sendTermPayload(tid, { text: '\r', raw: true }, box);
       }
@@ -20304,6 +20305,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           taskId: tid,
           text: txt,
           attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
+          immediate: true,
         });
         optPromo?.commit();
         chatBody?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
@@ -20539,7 +20541,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (txt.trim()) {
         pushTermHistory(tid, txt);
         const echoId = appendOptimisticTermEcho(tid, $('#termScreenBody'), txt);
-        sendTermPayload(tid, { text: txt, enter: true, echoId }, $('#termPromptBox'));
+        sendTermPayload(tid, { text: txt, enter: true, immediate: true, echoId }, $('#termPromptBox'));
       } else {
         sendTermPayload(tid, { text: '\r', raw: true }, $('#termPromptBox'));
       }
@@ -20923,6 +20925,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         taskId: tid,
         text: txt,
         attachments: staged.map(s => ({ name: s.name, mimeType: s.mimeType, dataBase64: s.dataBase64 })),
+        immediate: true,
       };
       const btn = $('#btnSteer');
       ui.inFlightActions.add(steerKey);
@@ -24353,6 +24356,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   // HTML5 Drag & Drop onto Terminal, Live Composer Bar, Matrix Panes, or Checkpoint Drop Zone (files only — never hijack text drags!)
   document.addEventListener('dragover', e => {
+    if (isOutboundNativeDragActive()) return;
     const types = Array.from(e.dataTransfer?.types || []);
     if (!types.includes('Files')) return;
     const dz = e.target.closest?.('[data-drop-scope]');
@@ -24388,6 +24392,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   document.addEventListener('drop', async e => {
     document.querySelectorAll('.is-drop-over').forEach(el => el.classList.remove('is-drop-over'));
+    if (isOutboundNativeDragActive()) return;
     const types = Array.from(e.dataTransfer?.types || []);
     const dropWysiwyg = e.target?.closest?.('.md-wysiwyg');
     if (dropWysiwyg && !types.includes('Files')) {
@@ -28616,6 +28621,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (event === 'window:filedrop' && payload?.paths?.length) {
+      if (isOutboundNativeDragActive()) return;
       if (!claimFileDropOnce(payload.paths)) return;
       const openModal = getTopOpenModal();
       if (openModal?.id === 'newLocalModal') {
@@ -29921,14 +29927,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
   }
   // Native OS File Drag-Out (CF_HDROP via Windows OLE SHDoDragDrop):
-  // Drag any local file/image pill >=6px to drag the real OS file handle directly into DingTalk / Explorer / WeChat.
+  // Drag any local file/image pill >=4px to drag the real OS file handle directly into DingTalk / Explorer / WeChat.
+  // While outbound native drag is active, pointer-events & user-select on the document are shielded so hovering
+  // neighboring pills, tooltips, popovers, or StarHelm's own drop zones NEVER interrupts dragging to another window.
   let nativeDragCand = null;
   let suppressPathClickUntil = 0;
+  let nativeDragSuppressedUntil = 0;
+  function isOutboundNativeDragActive() {
+    return Boolean(nativeDragCand?.triggered) || performance.now() < nativeDragSuppressedUntil;
+  }
+  function endOutboundNativeDragVisuals(cand) {
+    document.body.classList.remove('is-native-file-dragging');
+    if (cand?.el) cand.el.classList.remove('is-native-dragging');
+    document.querySelectorAll('.is-drop-over').forEach(el => el.classList.remove('is-drop-over'));
+    suppressPathClickUntil = performance.now() + 320;
+    nativeDragSuppressedUntil = performance.now() + 450;
+    if (!cand || nativeDragCand === cand) nativeDragCand = null;
+  }
   document.addEventListener('pointerdown', e => {
     if (getHostOS() !== 'windows') { nativeDragCand = null; return; }
     if (e.button !== 0) { nativeDragCand = null; return; }
     const hit = findNativeDraggableFileEl(e.target);
     if (!hit) { nativeDragCand = null; return; }
+    clearTimeout(pathActState.showTimer);
+    pathActState.showTimer = 0;
     nativeDragCand = { ...hit, startX: e.clientX, startY: e.clientY, triggered: false };
   }, true);
   document.addEventListener('pointermove', e => {
@@ -29936,12 +29958,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ((e.buttons & 1) === 0) { nativeDragCand = null; return; }
     const dx = e.clientX - nativeDragCand.startX;
     const dy = e.clientY - nativeDragCand.startY;
-    if (dx * dx + dy * dy < 36) return;
+    if (dx * dx + dy * dy < 16) return;
     const cur = nativeDragCand;
     cur.triggered = true;
-    suppressPathClickUntil = performance.now() + 800;
+    suppressPathClickUntil = performance.now() + 1200;
     hidePathActPop();
+    try { hideSelActPop(); } catch {}
+    try { hideTermImgHoverPop(); } catch {}
     try { window.getSelection()?.removeAllRanges(); } catch {}
+    document.body.classList.add('is-native-file-dragging');
     cur.el.classList.add('is-native-dragging');
     callBackend('startNativeFileDrag', { path: cur.rawPath, taskId: cur.taskId })
       .catch(err => {
@@ -29951,9 +29976,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       })
       .finally(() => {
-        cur.el.classList.remove('is-native-dragging');
-        suppressPathClickUntil = performance.now() + 300;
-        if (nativeDragCand === cur) nativeDragCand = null;
+        endOutboundNativeDragVisuals(cur);
       });
   }, true);
   document.addEventListener('pointerup', () => {
@@ -29964,7 +29987,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }, true);
   document.addEventListener('dragstart', e => {
     // Prevent Chromium/WebView2's built-in HTML5 image/link drag from hijacking our native OS CF_HDROP file drag!
-    if (getHostOS() === 'windows' && findNativeDraggableFileEl(e.target)) {
+    if (getHostOS() === 'windows' && (nativeDragCand || findNativeDraggableFileEl(e.target))) {
       e.preventDefault();
     }
   }, true);
@@ -29975,6 +29998,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }, true);
   document.addEventListener('pointerover', e => {
+    if (nativeDragCand) return;
     const pop = document.getElementById('pathActPop');
     if (pop && pop.contains(e.target)) {
       clearTimeout(pathActState.hideTimer);
@@ -29986,10 +30010,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (pathActState.targetEl === el && pop?.classList.contains('open')) return;
     clearTimeout(pathActState.showTimer);
     pathActState.showTimer = setTimeout(() => {
-      if (el.isConnected && el.matches(':hover')) showPathActPop(el);
+      if (!nativeDragCand && el.isConnected && el.matches(':hover')) showPathActPop(el);
     }, 180);
   }, true);
   document.addEventListener('pointerout', e => {
+    if (nativeDragCand) return;
     const el = findHoverablePathEl(e.target);
     const pop = document.getElementById('pathActPop');
     const fromPop = pop && pop.contains(e.target);

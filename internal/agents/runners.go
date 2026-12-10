@@ -82,6 +82,7 @@ type streamSession struct {
 	detached            bool
 	pausedForCheckpoint bool
 	turnPausedForCP     bool
+	turnPreempted       bool
 	pendingPrompts      []string
 	lastBlockedMatch    string
 	approvedOnce        map[string]bool
@@ -169,6 +170,40 @@ func (s *streamSession) SendInput(ctx context.Context, text string) error {
 	s.running = true
 	s.mu.Unlock()
 	go s.runTurn(context.Background(), text, sid)
+	return nil
+}
+
+// SendInputImmediate preempts an active headless stream turn cleanly (keeping sessionID intact)
+// so the urgent follow-up starts immediately instead of waiting for the in-flight turn to finish.
+func (s *streamSession) SendInputImmediate(ctx context.Context, text string) error {
+	s.mu.Lock()
+	if s.aborted || s.detached || s.completed {
+		s.mu.Unlock()
+		return errors.New("当前会话已结束或已分离，无法继续发送指令")
+	}
+	sid := s.sessionID
+	if sid == "" {
+		s.mu.Unlock()
+		return errors.New("当前会话尚未分配可续接的 sessionId，请稍候重试")
+	}
+	s.pausedForCheckpoint = false
+	if !s.running {
+		s.running = true
+		s.mu.Unlock()
+		go s.runTurn(context.Background(), text, sid)
+		return nil
+	}
+	s.pendingPrompts = append([]string{text}, s.pendingPrompts...)
+	s.turnPreempted = true
+	curCmd := s.cmd
+	cancel := s.cancelTurn
+	s.mu.Unlock()
+	if curCmd != nil && curCmd.Process != nil {
+		_ = killProcessTree(curCmd.Process.Pid)
+	}
+	if cancel != nil {
+		cancel()
+	}
 	return nil
 }
 
@@ -340,14 +375,16 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		detached := s.detached
 		pausedCP := s.pausedForCheckpoint
 		turnPaused := s.turnPausedForCP
+		turnPreempted := s.turnPreempted
 		s.turnPausedForCP = false
+		s.turnPreempted = false
 		resErr := strings.TrimSpace(s.resultErr)
 		summary := strings.TrimSpace(s.summary.String())
 		s.cmd = nil
 		s.cancelTurn = nil
-		// If this turn was interrupted by a high-risk checkpoint and user ALREADY replied/approved while cmd.Wait was unwinding,
-		// drain pendingPrompts cleanly into the resumed turn instead of failing!
-		if !aborted && !detached && turnPaused {
+		// If this turn was interrupted by a high-risk checkpoint or immediate steer preempt and user
+		// has follow-up prompts ready, resume the same session immediately instead of failing!
+		if !aborted && !detached && (turnPaused || turnPreempted) {
 			if !pausedCP && len(s.pendingPrompts) > 0 && s.sessionID != "" {
 				curPrompt = strings.Join(s.pendingPrompts, "\n\n")
 				s.pendingPrompts = nil
@@ -1237,7 +1274,7 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 		}
 	})
 	sendStartMs := time.Now().UnixMilli()
-	err := sendOrcaTerminalInput(ctx, exePath, sid, payload, true, false, false, o.isLikelyWorking())
+	err := sendOrcaTerminalInputWithOpts(ctx, exePath, sid, payload, true, false, false, o.isLikelyWorking(), false, o.spec.SubAgent)
 	if err != nil {
 		specTimer.Stop()
 		o.mu.Lock()
@@ -1259,6 +1296,10 @@ func (o *orcaSession) SendInput(ctx context.Context, text string) error {
 	}
 	o.triggerFastRefresh()
 	return nil
+}
+
+func (o *orcaSession) SendInputImmediate(ctx context.Context, text string) error {
+	return o.SendTerminalInputImmediate(ctx, strings.TrimSpace(text), true, false, false)
 }
 
 // ReplyCheckpointOptions submits structured checkpoint selections to an Orca interactive TUI prompt
@@ -1437,6 +1478,11 @@ func (o *orcaSession) ReplyCheckpointOptions(ctx context.Context, selectedOption
 
 // SendOrcaTerminalInput forwards raw PTY keystrokes, interrupt signals, or submitted lines directly to an Orca terminal.
 func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, enter, interrupt, raw bool) error {
+	return SendOrcaTerminalInputWithOpts(ctx, exePath, termID, text, enter, interrupt, raw, false, "")
+}
+
+// SendOrcaTerminalInputWithOpts extends SendOrcaTerminalInput with immediate-send support (e.g. Antigravity Alt+M flush).
+func SendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text string, enter, interrupt, raw, immediate bool, subAgent string) error {
 	tid := strings.TrimSpace(termID)
 	alreadyWorking := false
 	if enter && !raw && !interrupt && strings.TrimSpace(text) != "" && !strings.HasPrefix(strings.TrimSpace(text), "/") && tid != "" {
@@ -1446,10 +1492,109 @@ func SendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 			}
 		}
 	}
-	return sendOrcaTerminalInput(ctx, exePath, termID, text, enter, interrupt, raw, alreadyWorking)
+	return sendOrcaTerminalInputWithOpts(ctx, exePath, termID, text, enter, interrupt, raw, alreadyWorking, immediate, subAgent)
+}
+
+func isAntigravitySubAgent(subAgent string) bool {
+	low := strings.ToLower(strings.TrimSpace(subAgent))
+	return low == "antigravity" || low == "agy"
+}
+
+func orcaScreenShowsAltMImmediateHint(tail []string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	start := 0
+	if len(tail) > 22 {
+		start = len(tail) - 22
+	}
+	for _, raw := range tail[start:] {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		if plain == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(plain), "alt+m to send immediately") {
+			return true
+		}
+	}
+	return false
+}
+
+func orcaScreenHasAltMQueuedItem(tail []string, subAgent string) bool {
+	if orcaScreenShowsAltMImmediateHint(tail) {
+		return true
+	}
+	if !isAntigravitySubAgent(subAgent) || len(tail) == 0 {
+		return false
+	}
+	start := 0
+	if len(tail) > 20 {
+		start = len(tail) - 20
+	}
+	for _, raw := range tail[start:] {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		if isOrcaQueuedPromptLine(plain) {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeFlushOrcaImmediateSend checks whether a mid-turn follow-up prompt was placed into the CLI's
+// internal queue with `(alt+m to send immediately)` (Antigravity CLI `agy`), and if so sends raw
+// Alt+M (`\x1bm`) to flush it immediately into the active turn. It NEVER sends `\x1bm` unless the
+// live screen confirms an Alt+M-capable queued prompt, keeping Claude/Codex/Cursor/OpenCode 100% safe.
+func maybeFlushOrcaImmediateSend(ctx context.Context, exePath, termID, subAgent string) {
+	readTail := func() ([]string, bool) {
+		pCtx, pCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		rawScr, _, pErr := runCmdSplitOutput(pCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+		pCancel()
+		if pErr != nil {
+			return nil, false
+		}
+		sResp, sOK := parseOrcaTerminalReadResp(rawScr)
+		if !sOK || len(sResp.Result.Terminal.Tail) == 0 {
+			return nil, false
+		}
+		return sResp.Result.Terminal.Tail, true
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt == 0 {
+			time.Sleep(180 * time.Millisecond)
+		} else {
+			time.Sleep(240 * time.Millisecond)
+		}
+		tail, ok := readTail()
+		if !ok {
+			continue
+		}
+		if !orcaScreenHasAltMQueuedItem(tail, subAgent) {
+			if attempt == 0 && isAntigravitySubAgent(subAgent) {
+				continue
+			}
+			return
+		}
+		mCtx, mCancel := context.WithTimeout(ctx, 4*time.Second)
+		_, _, mErr := runCmdSplitOutput(mCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\x1bm", "--json")
+		mCancel()
+		if mErr != nil {
+			return
+		}
+		time.Sleep(240 * time.Millisecond)
+		if tail2, ok2 := readTail(); ok2 && orcaScreenShowsAltMImmediateHint(tail2) {
+			mCtx2, mCancel2 := context.WithTimeout(ctx, 4*time.Second)
+			_, _, _ = runCmdSplitOutput(mCtx2, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\x1bm", "--json")
+			mCancel2()
+		}
+		return
+	}
 }
 
 func sendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, enter, interrupt, raw, alreadyWorking bool) error {
+	return sendOrcaTerminalInputWithOpts(ctx, exePath, termID, text, enter, interrupt, raw, alreadyWorking, false, "")
+}
+
+func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text string, enter, interrupt, raw, alreadyWorking, immediate bool, subAgent string) error {
 	exePath = resolveOrcaCLIPath(exePath)
 	termID = strings.TrimSpace(termID)
 	if exePath == "" {
@@ -1563,6 +1708,9 @@ func sendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 	// Return immediately instead of sleeping + probing + risking a duplicate raw re-send!
 	if isNormalPrompt && !receipt.submitted && receipt.hasPromptReceipt && !receipt.explicitFail && receipt.accepted && receipt.enteredAt > 0 && receipt.baselineWorking {
 		orcaRecentPromptSendAt.Store(termID, time.Now())
+		if immediate {
+			maybeFlushOrcaImmediateSend(ctx, exePath, termID, subAgent)
+		}
 		return nil
 	}
 	// If Orca accepted the input bytes without observing turn_started, inspect the live screen so we can
@@ -1632,6 +1780,9 @@ func sendOrcaTerminalInput(ctx context.Context, exePath, termID, text string, en
 	}
 	if isNormalPrompt {
 		orcaRecentPromptSendAt.Store(termID, time.Now())
+		if immediate && (alreadyWorking || isAntigravitySubAgent(subAgent)) {
+			maybeFlushOrcaImmediateSend(ctx, exePath, termID, subAgent)
+		}
 	}
 	return nil
 }
@@ -2327,6 +2478,14 @@ func ReadOrcaTerminalFullScreenForTask(ctx context.Context, exePath, termID, tas
 }
 
 func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter, interrupt, raw bool) error {
+	return o.sendTerminalInputInternal(ctx, text, enter, interrupt, raw, false)
+}
+
+func (o *orcaSession) SendTerminalInputImmediate(ctx context.Context, text string, enter, interrupt, raw bool) error {
+	return o.sendTerminalInputInternal(ctx, text, enter, interrupt, raw, true)
+}
+
+func (o *orcaSession) sendTerminalInputInternal(ctx context.Context, text string, enter, interrupt, raw, immediate bool) error {
 	o.sendMu.Lock()
 	defer o.sendMu.Unlock()
 
@@ -2337,6 +2496,7 @@ func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter,
 	}
 	sid := o.sessionID
 	exePath := o.spec.ExecutablePath
+	subAgent := o.spec.SubAgent
 	o.sendInFlight++
 	o.mu.Unlock()
 	defer func() {
@@ -2353,7 +2513,7 @@ func (o *orcaSession) SendTerminalInput(ctx context.Context, text string, enter,
 		}
 	})
 	sendStartMs := time.Now().UnixMilli()
-	if err := sendOrcaTerminalInput(ctx, exePath, sid, text, enter, interrupt, raw, o.isLikelyWorking()); err != nil {
+	if err := sendOrcaTerminalInputWithOpts(ctx, exePath, sid, text, enter, interrupt, raw, o.isLikelyWorking(), immediate, subAgent); err != nil {
 		specTimer.Stop()
 		o.mu.Lock()
 		o.hotPollUntil = time.Time{}

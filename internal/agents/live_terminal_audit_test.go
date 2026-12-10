@@ -517,3 +517,50 @@ func TestOrcaScreenShowsLiveExecution(t *testing.T) {
 		t.Fatalf("expected orcaScreenShowsLiveExecution=false even without `? for shortcuts` when earlier hollow tool was canceled and followed by a newer `> 继续` turn")
 	}
 }
+
+func TestOrcaAltMImmediateSendDetection(t *testing.T) {
+	// 1. Exact reproduction of user screenshot: `▸ 数据展示形式excel (alt+m to send immediately)`
+	agyQueued := []string{
+		"⣿ Calling MCP tool...",
+		"▸ 数据展示形式excel (alt+m to send immediately)",
+		strings.Repeat("─", 60),
+		">",
+		strings.Repeat("─", 60),
+		"Press up to edit queued messages",
+	}
+	if !orcaScreenShowsAltMImmediateHint(agyQueued) {
+		t.Fatal("expected orcaScreenShowsAltMImmediateHint=true for agy queued prompt")
+	}
+	if !orcaScreenHasAltMQueuedItem(agyQueued, "") {
+		t.Fatal("expected orcaScreenHasAltMQueuedItem=true even when subAgent is empty if screen explicitly prints alt+m hint")
+	}
+
+	// 2. Non-Antigravity CLI (Claude Code / Codex) without `alt+m to send immediately` MUST return false
+	// so StarHelm never sends `\x1bm` (where `\x1b` is Esc!) to Claude/Codex!
+	claudeWorking := []string{
+		"● Read(main.go)",
+		"✶ Thinking…",
+		strings.Repeat("─", 60),
+		">",
+		strings.Repeat("─", 60),
+		"esc to interrupt",
+	}
+	if orcaScreenHasAltMQueuedItem(claudeWorking, "claude") {
+		t.Fatal("must NOT trigger Alt+M flush on Claude Code screen")
+	}
+	if orcaScreenHasAltMQueuedItem(claudeWorking, "codex") {
+		t.Fatal("must NOT trigger Alt+M flush on Codex screen")
+	}
+
+	// 3. Idle Antigravity screen with `? for shortcuts` MUST return false
+	agyIdle := []string{
+		"已完成分析。",
+		strings.Repeat("─", 60),
+		">",
+		strings.Repeat("─", 60),
+		"? for shortcuts                             auto · Gemini 4 Neon · high",
+	}
+	if orcaScreenHasAltMQueuedItem(agyIdle, "antigravity") {
+		t.Fatal("must NOT trigger Alt+M flush on idle Antigravity screen")
+	}
+}

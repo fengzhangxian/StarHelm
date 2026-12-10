@@ -4640,6 +4640,20 @@ body.is-modal-resizing * {
 .path-act-name.is-draggable:hover { color: var(--text-1); }
 .path-act-name.is-draggable:active,
 .is-native-dragging { cursor: grabbing !important; opacity: 0.72; outline: 1px dashed var(--accent); outline-offset: 1px; }
+.t-path.is-clickable[data-open-local-file],
+.t-path.is-clickable[data-open-local-image],
+.md-file-pill[data-open-local-file],
+.md-file-pill[data-open-local-image] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+body.is-native-file-dragging,
+body.is-native-file-dragging * {
+  pointer-events: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  cursor: grabbing !important;
+}
 .path-act-btn {
   height: 22px; padding: 0 7px; border-radius: 5px; border: 1px solid transparent;
   background: transparent; color: var(--text-2); font-size: 11px; font-weight: 500;

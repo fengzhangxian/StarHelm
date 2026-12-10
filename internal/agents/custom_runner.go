@@ -181,17 +181,19 @@ type customAgentSession struct {
 	httpClient *http.Client
 	mcpMgr     *MCPManager
 
-	turnMu     sync.Mutex
-	mu         sync.Mutex
-	history    []llmMessage
-	running    bool
-	aborted    bool
-	detached   bool
-	completed  bool
-	lastBeat   time.Time
-	pendingQ   []string
-	permMu     sync.Mutex
-	permWaitCh chan string
+	turnMu        sync.Mutex
+	mu            sync.Mutex
+	history       []llmMessage
+	running       bool
+	aborted       bool
+	detached      bool
+	completed     bool
+	turnPreempted bool
+	turnCancel    context.CancelFunc
+	lastBeat      time.Time
+	pendingQ      []string
+	permMu        sync.Mutex
+	permWaitCh    chan string
 }
 
 func (s *customAgentSession) SessionID() string { return s.sessionID }
@@ -291,6 +293,48 @@ func (s *customAgentSession) SendInput(ctx context.Context, text string) error {
 	return nil
 }
 
+// SendInputImmediate interrupts the in-flight LLM call cleanly (preserving full conversation history)
+// and immediately runs the urgent user message as the next turn.
+func (s *customAgentSession) SendInputImmediate(ctx context.Context, text string) error {
+	s.mu.Lock()
+	if s.aborted || s.detached || s.completed {
+		s.mu.Unlock()
+		return errors.New("当前自定义智能体会话已结束")
+	}
+	s.mu.Unlock()
+
+	s.permMu.Lock()
+	ch := s.permWaitCh
+	s.permMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- text:
+			return nil
+		default:
+		}
+	}
+
+	s.mu.Lock()
+	if s.aborted || s.detached || s.completed {
+		s.mu.Unlock()
+		return errors.New("当前自定义智能体会话已结束")
+	}
+	if !s.running {
+		s.running = true
+		s.mu.Unlock()
+		go s.runTurnLoop(text)
+		return nil
+	}
+	s.pendingQ = append([]string{text}, s.pendingQ...)
+	s.turnPreempted = true
+	tc := s.turnCancel
+	s.mu.Unlock()
+	if tc != nil {
+		tc()
+	}
+	return nil
+}
+
 func (s *customAgentSession) startAndRun(initialPrompt string) {
 	s.emit(AgentEvent{Kind: EventSessionID, SessionID: s.sessionID})
 
@@ -330,9 +374,11 @@ func (s *customAgentSession) runTurnLoop(prompt string) {
 		s.mu.Lock()
 		aborted := s.aborted
 		detached := s.detached
+		preempted := s.turnPreempted
+		s.turnPreempted = false
 		histSnap := append([]llmMessage(nil), s.history...)
 		var nextPrompt string
-		if err == nil && !aborted && !detached && len(s.pendingQ) > 0 {
+		if (err == nil || preempted) && !aborted && !detached && len(s.pendingQ) > 0 {
 			nextPrompt = s.pendingQ[0]
 			s.pendingQ = s.pendingQ[1:]
 		} else {
@@ -351,6 +397,10 @@ func (s *customAgentSession) runTurnLoop(prompt string) {
 			}
 			return
 		}
+		if nextPrompt != "" {
+			curPrompt = nextPrompt
+			continue
+		}
 		if err != nil {
 			s.mcpMgr.Close()
 			s.cancel()
@@ -359,10 +409,6 @@ func (s *customAgentSession) runTurnLoop(prompt string) {
 			}
 			s.emit(AgentEvent{Kind: EventFailed, Error: err.Error()})
 			return
-		}
-		if nextPrompt != "" {
-			curPrompt = nextPrompt
-			continue
 		}
 
 		summary := strings.TrimSpace(finalText)
@@ -473,9 +519,20 @@ func (s *customAgentSession) executeAgentTurns() (string, error) {
 	sysPrompt := s.buildSystemPrompt()
 	var lastAssistantText string
 
+	turnCtx, turnCancel := context.WithCancel(s.ctx)
+	s.mu.Lock()
+	s.turnCancel = turnCancel
+	s.mu.Unlock()
+	defer func() {
+		turnCancel()
+		s.mu.Lock()
+		s.turnCancel = nil
+		s.mu.Unlock()
+	}()
+
 	for step := 0; step < maxTurns; step++ {
-		if s.ctx.Err() != nil {
-			return "", s.ctx.Err()
+		if turnCtx.Err() != nil {
+			return "", turnCtx.Err()
 		}
 		tools := s.activeTools()
 		s.mu.Lock()
@@ -492,9 +549,9 @@ func (s *customAgentSession) executeAgentTurns() (string, error) {
 
 		proto := strings.ToLower(strings.TrimSpace(s.cfg.Protocol))
 		if proto == "anthropic" {
-			textOut, reasoningOut, calls, err = callAnthropicTurn(s.ctx, s.httpClient, s.cfg, model, sysPrompt, histCopy, tools, s.emitHeartbeatThrottled)
+			textOut, reasoningOut, calls, err = callAnthropicTurn(turnCtx, s.httpClient, s.cfg, model, sysPrompt, histCopy, tools, s.emitHeartbeatThrottled)
 		} else {
-			textOut, reasoningOut, calls, err = callOpenAITurn(s.ctx, s.httpClient, s.cfg, model, sysPrompt, histCopy, tools, s.emitHeartbeatThrottled)
+			textOut, reasoningOut, calls, err = callOpenAITurn(turnCtx, s.httpClient, s.cfg, model, sysPrompt, histCopy, tools, s.emitHeartbeatThrottled)
 		}
 		if err != nil {
 			return "", fmt.Errorf("模型调用失败 (%s): %w", model, err)
@@ -521,8 +578,8 @@ func (s *customAgentSession) executeAgentTurns() (string, error) {
 		}
 
 		for _, tc := range calls {
-			if s.ctx.Err() != nil {
-				return "", s.ctx.Err()
+			if turnCtx.Err() != nil {
+				return "", turnCtx.Err()
 			}
 			resText := s.executeSingleToolCall(tc)
 			s.mu.Lock()

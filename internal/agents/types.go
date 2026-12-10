@@ -151,11 +151,23 @@ type PendingPromptDrainer interface {
 	DrainPendingPrompts() []string
 }
 
+// ImmediateInputHandle is optionally implemented by SessionHandles that support steering/preempting
+// an active turn immediately rather than queuing behind the current turn.
+type ImmediateInputHandle interface {
+	SendInputImmediate(ctx context.Context, text string) error
+}
+
 // TerminalInteractiveHandle is optionally implemented by PTY/terminal-backed sessions
 // (such as Orca Desktop managed terminals) to support real-time raw keystrokes, control
 // sequences (Esc/Ctrl+C/Ctrl+O/Tab/Arrows), and interactive line submission.
 type TerminalInteractiveHandle interface {
 	SendTerminalInput(ctx context.Context, text string, enter, interrupt, raw bool) error
+}
+
+// ImmediateTerminalHandle is optionally implemented by PTY/terminal-backed sessions that support
+// triggering CLI-specific mid-turn immediate delivery (such as Antigravity CLI Alt+M flush).
+type ImmediateTerminalHandle interface {
+	SendTerminalInputImmediate(ctx context.Context, text string, enter, interrupt, raw bool) error
 }
 
 // NativePTYHandle is implemented by StarHelm-managed ConPTY/PTY interactive CLI sessions.

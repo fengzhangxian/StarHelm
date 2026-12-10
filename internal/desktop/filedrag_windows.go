@@ -42,12 +42,22 @@ var (
 	procGetWindowThreadProcessId   = user32Clip.NewProc("GetWindowThreadProcessId")
 	procAttachThreadInput          = user32Clip.NewProc("AttachThreadInput")
 	procReleaseCapture             = user32Clip.NewProc("ReleaseCapture")
+	procGetCursorPos               = user32Clip.NewProc("GetCursorPos")
+	procWindowFromPoint            = user32Clip.NewProc("WindowFromPoint")
+	procSendMessageTimeoutW        = user32Clip.NewProc("SendMessageTimeoutW")
 	procGetCurrentThreadId         = kernel32Clip.NewProc("GetCurrentThreadId")
 )
+
+type winPoint struct {
+	X int32
+	Y int32
+}
 
 const (
 	coinitApartmentThreaded = 0x2
 	vkLButton               = 0x01
+	wmCancelMode            = 0x001F
+	smtoAbortIfHung         = 0x0002
 	dropEffectNone          = 0
 	dropEffectCopy          = 1
 	dropEffectMove          = 2
@@ -57,6 +67,11 @@ const (
 )
 
 var nativeFileDragActive atomic.Bool
+
+// IsNativeFileDragActive reports whether StarHelm is currently driving an outbound Windows OLE file drag.
+func IsNativeFileDragActive() bool {
+	return nativeFileDragActive.Load()
+}
 
 func comRelease(obj uintptr) {
 	if obj == 0 {
@@ -178,21 +193,51 @@ func StartNativeFileDrag(filePath string) (string, error) {
 		}
 		defer comRelease(pDataObj)
 
-		// Attach to the foreground window's input queue so ReleaseCapture + SHDoDragDrop seamlessly
-		// take over mouse capture from WebView2 and track drops into external windows (e.g. DingTalk).
+		// Attach to BOTH the foreground window's input queue AND the actual child HWND under the cursor
+		// (WebView2's Chrome_WidgetWin_1 inside msedgewebview2.exe runs on its own thread/process).
+		// Sending WM_CANCELMODE + ReleaseCapture cleanly drops WebView2's mouse/selection capture so
+		// SHDoDragDrop tracks smoothly across StarHelm's own elements into DingTalk/Explorer/other apps.
 		fgWnd, _, _ := procGetForegroundWindow.Call()
 		curTid, _, _ := procGetCurrentThreadId.Call()
 		var fgTid uintptr
 		if fgWnd != 0 {
 			fgTid, _, _ = procGetWindowThreadProcessId.Call(fgWnd, 0)
 		}
-		attached := false
+		var cursorWnd uintptr
+		var cursorTid uintptr
+		if unsafe.Sizeof(uintptr(0)) == 8 {
+			var pt winPoint
+			if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
+				packedPt := uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
+				cursorWnd, _, _ = procWindowFromPoint.Call(packedPt)
+				if cursorWnd != 0 {
+					cursorTid, _, _ = procGetWindowThreadProcessId.Call(cursorWnd, 0)
+				}
+			}
+		}
+		if cursorWnd != 0 {
+			var msgRes uintptr
+			_, _, _ = procSendMessageTimeoutW.Call(cursorWnd, wmCancelMode, 0, 0, smtoAbortIfHung, 80, uintptr(unsafe.Pointer(&msgRes)))
+		}
+		if fgWnd != 0 && fgWnd != cursorWnd {
+			var msgRes uintptr
+			_, _, _ = procSendMessageTimeoutW.Call(fgWnd, wmCancelMode, 0, 0, smtoAbortIfHung, 80, uintptr(unsafe.Pointer(&msgRes)))
+		}
+		attachedFg := false
 		if fgTid != 0 && curTid != 0 && fgTid != curTid {
 			r, _, _ := procAttachThreadInput.Call(curTid, fgTid, 1)
-			attached = r != 0
+			attachedFg = r != 0
 		}
-		if attached {
+		if attachedFg {
 			defer procAttachThreadInput.Call(curTid, fgTid, 0)
+		}
+		attachedCur := false
+		if cursorTid != 0 && curTid != 0 && cursorTid != curTid && cursorTid != fgTid {
+			r, _, _ := procAttachThreadInput.Call(curTid, cursorTid, 1)
+			attachedCur = r != 0
+		}
+		if attachedCur {
+			defer procAttachThreadInput.Call(curTid, cursorTid, 0)
 		}
 		procReleaseCapture.Call()
 

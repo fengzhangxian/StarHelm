@@ -578,6 +578,19 @@ func (s *ptySession) triggerScreenRefresh() {
 }
 
 func (s *ptySession) SendTerminalInput(_ context.Context, text string, enter, interrupt, raw bool) error {
+	return s.sendTerminalInputInternal(text, enter, interrupt, raw, false)
+}
+
+func (s *ptySession) SendTerminalInputImmediate(_ context.Context, text string, enter, interrupt, raw bool) error {
+	return s.sendTerminalInputInternal(text, enter, interrupt, raw, true)
+}
+
+func (s *ptySession) sendTerminalInputInternal(text string, enter, interrupt, raw, immediate bool) error {
+	s.mu.Lock()
+	wasTurnActive := s.turnActive
+	isAgy := s.spec.StationID == domain.StationAgy
+	s.mu.Unlock()
+
 	var err error
 	if interrupt {
 		err = s.WriteRaw([]byte{0x03})
@@ -587,9 +600,43 @@ func (s *ptySession) SendTerminalInput(_ context.Context, text string, enter, in
 		err = s.sendFormattedPrompt(text, enter)
 	}
 	if err == nil {
+		trimText := strings.TrimSpace(text)
+		if immediate && enter && !raw && !interrupt && trimText != "" && !strings.HasPrefix(trimText, "/") && (wasTurnActive || isAgy) {
+			s.maybeFlushPTYImmediateSend(isAgy)
+		}
 		s.triggerScreenRefresh()
 	}
 	return err
+}
+
+func (s *ptySession) maybeFlushPTYImmediateSend(isAgy bool) {
+	subAgent := ""
+	if isAgy {
+		subAgent = "antigravity"
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt == 0 {
+			time.Sleep(180 * time.Millisecond)
+		} else {
+			time.Sleep(220 * time.Millisecond)
+		}
+		scr := s.PlainScreen()
+		lines := strings.Split(scr, "\n")
+		if !orcaScreenHasAltMQueuedItem(lines, subAgent) {
+			if attempt == 0 && isAgy {
+				continue
+			}
+			return
+		}
+		if err := s.WriteRaw([]byte("\x1bm")); err != nil {
+			return
+		}
+		time.Sleep(220 * time.Millisecond)
+		if orcaScreenShowsAltMImmediateHint(strings.Split(s.PlainScreen(), "\n")) {
+			_ = s.WriteRaw([]byte("\x1bm"))
+		}
+		return
+	}
 }
 
 func (s *ptySession) SendInput(_ context.Context, text string) error {
@@ -597,10 +644,15 @@ func (s *ptySession) SendInput(_ context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
-	if err := s.sendFormattedPrompt(text, true); err != nil {
-		return err
+	return s.sendFormattedPrompt(text, true)
+}
+
+func (s *ptySession) SendInputImmediate(_ context.Context, text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
 	}
-	return nil
+	return s.sendTerminalInputInternal(text, true, false, false, true)
 }
 
 func (s *ptySession) sendFormattedPrompt(text string, enter bool) error {

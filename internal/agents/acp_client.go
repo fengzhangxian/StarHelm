@@ -69,6 +69,7 @@ type acpSession struct {
 	aborted       bool
 	detached      bool
 	completed     bool
+	turnPreempted bool
 	msgBuf        strings.Builder
 	lastBeat      time.Time
 	pendingQueued []string
@@ -284,6 +285,53 @@ func (s *acpSession) SendInput(ctx context.Context, text string) error {
 	return nil
 }
 
+// SendInputImmediate preempts an active ACP turn via JSON-RPC `session/cancel` (keeping the session intact)
+// and immediately runs the urgent follow-up prompt.
+func (s *acpSession) SendInputImmediate(ctx context.Context, text string) error {
+	s.mu.Lock()
+	if s.aborted || s.detached || s.completed {
+		s.mu.Unlock()
+		return errors.New("当前 ACP 会话已结束或已分离")
+	}
+	s.mu.Unlock()
+
+	s.permMu.Lock()
+	ch := s.permWaitCh
+	s.permMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- text:
+			return nil
+		default:
+		}
+	}
+
+	s.mu.Lock()
+	if s.aborted || s.detached || s.completed {
+		s.mu.Unlock()
+		return errors.New("当前 ACP 会话已结束或已分离")
+	}
+	if !s.running {
+		s.running = true
+		s.mu.Unlock()
+		go s.runPromptLoop(text)
+		return nil
+	}
+	sid := s.sessionID
+	s.pendingQueued = append([]string{text}, s.pendingQueued...)
+	s.turnPreempted = true
+	s.mu.Unlock()
+
+	if sid != "" {
+		_ = s.sendJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/cancel",
+			"params":  map[string]any{"sessionId": sid},
+		})
+	}
+	return nil
+}
+
 func (s *acpSession) bootstrapAndRun(getStderr func() string) {
 	initCtx, initCancel := context.WithTimeout(s.ctx, 25*time.Second)
 	_, err := s.call(initCtx, "initialize", map[string]any{
@@ -402,9 +450,11 @@ func (s *acpSession) runPromptLoop(prompt string) {
 		s.mu.Lock()
 		aborted := s.aborted
 		detached := s.detached
+		preempted := s.turnPreempted
+		s.turnPreempted = false
 		finalMsg := strings.TrimSpace(s.msgBuf.String())
 		var nextPrompt string
-		if len(s.pendingQueued) > 0 && err == nil && !aborted && !detached {
+		if len(s.pendingQueued) > 0 && (err == nil || preempted) && !aborted && !detached {
 			nextPrompt = s.pendingQueued[0]
 			s.pendingQueued = s.pendingQueued[1:]
 		} else {
@@ -416,17 +466,17 @@ func (s *acpSession) runPromptLoop(prompt string) {
 		if aborted || detached {
 			return
 		}
-		if err != nil {
-			s.cleanupProcess()
-			s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("ACP 执行失败: %v", err)})
-			return
-		}
 		if finalMsg != "" {
 			s.emitStep("OUT", truncateMarkdown(finalMsg, 16000), "")
 		}
 		if nextPrompt != "" {
 			curPrompt = nextPrompt
 			continue
+		}
+		if err != nil {
+			s.cleanupProcess()
+			s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("ACP 执行失败: %v", err)})
+			return
 		}
 
 		summary := finalMsg
