@@ -911,3 +911,121 @@ func TestBatchUpdateReleaseBatchAndVersionArchives(t *testing.T) {
 		t.Fatalf("expected archive deleted, got %+v", viewFinal.VersionArchives)
 	}
 }
+
+func TestReleaseStaleBlockedAutoHealAndManualUnblock(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "rel_unblock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Subtasks: sub_done settled (archived), sub_active still open (inbox)
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_done", ExternalID: "WTFP-5001", Source: domain.SourceYunxiao, Status: domain.StatusArchived,
+		Title: "已完成子单", SourceStatus: "已完成", CreatedAt: now, UpdatedAt: now,
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "sub_active", ExternalID: "WTFP-5002", Source: domain.SourceYunxiao, Status: domain.StatusInbox,
+		Title: "返工中子单", SourceStatus: "再次打开", CreatedAt: now, UpdatedAt: now,
+	})
+
+	// 1. Stale blocked parent batch (all subtasks settled) -> must auto-heal & persist!
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "batch_stale", ExternalID: "batch_stale", Source: domain.SourceLocal, Status: domain.StatusDone,
+		Title:    "批处理：旧阻塞应自愈",
+		Subtasks: []domain.BatchSubtask{{TaskID: "sub_done", Title: "已完成子单", Done: true}},
+		Release: &domain.ReleaseRecord{
+			Stage:         domain.ReleaseStagePendingProd,
+			Blocked:       true,
+			BlockedReason: "批处理子项「已完成子单」远端已重新打开（再次打开）",
+			StagedAt:      &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	// 2. Actively blocked parent batch (sub_active is inbox) -> must stay blocked!
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "batch_active_block", ExternalID: "batch_active_block", Source: domain.SourceLocal, Status: domain.StatusDone,
+		Title:    "批处理：仍在返工子单",
+		Subtasks: []domain.BatchSubtask{{TaskID: "sub_active", Title: "返工中子单", Done: true}},
+		Release: &domain.ReleaseRecord{
+			Stage:         domain.ReleaseStagePendingProd,
+			Blocked:       true,
+			BlockedReason: "批处理子项「返工中子单」远端已重新打开（再次打开）",
+			StagedAt:      &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	// 3. Stale blocked archived single task -> must auto-heal & persist!
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "single_stale", ExternalID: "WTFP-5003", Source: domain.SourceYunxiao, Status: domain.StatusArchived,
+		Title: "远端已修复归档单", SourceStatus: "已修复",
+		Release: &domain.ReleaseRecord{
+			Stage:         domain.ReleaseStagePendingProd,
+			Blocked:       true,
+			BlockedReason: "远端已重新打开（待确认）",
+			StagedAt:      &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	view, err := sched.ListReleaseCenter(ctx, false)
+	if err != nil {
+		t.Fatalf("ListReleaseCenter: %v", err)
+	}
+	byID := map[string]domain.ReleaseItemView{}
+	for _, it := range view.Pending {
+		byID[it.TaskID] = it
+	}
+	if byID["batch_stale"].Release.Blocked {
+		t.Fatalf("expected batch_stale to auto-heal blocked=false, got %+v", byID["batch_stale"].Release)
+	}
+	if byID["single_stale"].Release.Blocked {
+		t.Fatalf("expected single_stale to auto-heal blocked=false, got %+v", byID["single_stale"].Release)
+	}
+	if !byID["batch_active_block"].Release.Blocked {
+		t.Fatalf("expected batch_active_block to remain blocked=true while sub_active is inbox")
+	}
+
+	// Confirm auto-heal persisted to SQLite
+	persistedBatch, _ := st.GetTask(ctx, "batch_stale")
+	if persistedBatch == nil || persistedBatch.Release == nil || persistedBatch.Release.Blocked {
+		t.Fatalf("expected batch_stale unblocked in SQLite store, got %+v", persistedBatch)
+	}
+
+	// Manual UnblockTaskRelease clears blocked flag explicitly and keeps it unblocked across ListReleaseCenter reloads even while sub_active is inbox
+	unblocked, err := sched.UnblockTaskRelease(ctx, "batch_active_block")
+	if err != nil || unblocked == nil || unblocked.Release == nil || unblocked.Release.Blocked || !unblocked.Release.BlockOverridden {
+		t.Fatalf("UnblockTaskRelease failed: got=%+v err=%v", unblocked, err)
+	}
+	viewAfterManual, err := sched.ListReleaseCenter(ctx, false)
+	if err != nil {
+		t.Fatalf("ListReleaseCenter after manual unblock: %v", err)
+	}
+	for _, it := range viewAfterManual.Pending {
+		if it.TaskID == "batch_active_block" && it.Release.Blocked {
+			t.Fatalf("expected manual UnblockTaskRelease to remain unblocked across ListReleaseCenter reload, got %+v", it.Release)
+		}
+	}
+
+	// Markdown collab text with YAML frontmatter + heading + version token
+	mdDoc := "---\ntitle: ignored-fm\n---\n# 订单支付回调幂等优化\n版本：v1.4.0\n仓库：bffoona\n分支：main\nApollo配置：pay.callback.idempotent=true\nSQL：db/20261210_pay_idempotent.sql\n"
+	parsed, err := sched.ParseReleaseCollabText(ctx, domain.ParseReleaseCollabTextRequest{
+		Text:     mdDoc,
+		FileName: "pay-idempotent-release.md",
+		ForceAI:  false,
+	})
+	if err != nil {
+		t.Fatalf("ParseReleaseCollabText md: %v", err)
+	}
+	if parsed.Title != "订单支付回调幂等优化" || parsed.Batch != "v1.4.0" || parsed.FileName != "pay-idempotent-release.md" {
+		t.Fatalf("unexpected parsed md draft: %+v", parsed)
+	}
+	if len(parsed.Configs) == 0 || len(parsed.Migrations) == 0 {
+		t.Fatalf("expected configs & migrations parsed from md, got %+v", parsed)
+	}
+}

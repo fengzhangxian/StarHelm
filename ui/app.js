@@ -24204,6 +24204,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await window.StarHelmSmart?.addQuickCaptureFiles?.(fileList);
       return;
     }
+    if (sc === 'relmanifest') {
+      await window.StarHelmSmart?.handleReleaseManifestFiles?.(fileList);
+      return;
+    }
     if (sc === 'edittask') {
       if (ui.editTaskId) await attachFilesToTaskSilent(fileList, ui.editTaskId);
       return;
@@ -28630,6 +28634,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       if (openModal?.id === 'quickCaptureModal') {
         window.StarHelmSmart?.addQuickCaptureFilePaths?.(payload.paths);
+        return;
+      }
+      if (openModal?.id === 'smRelManifestModal') {
+        window.StarHelmSmart?.handleReleaseManifestFilePaths?.(payload.paths);
         return;
       }
       if (openModal?.id === 'editTaskModal' && ui.editTaskId) {

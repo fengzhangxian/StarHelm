@@ -77,6 +77,7 @@ func markReleaseBlockedLocked(cur *domain.Task, reason string) bool {
 	}
 	cur.Release.Blocked = true
 	cur.Release.BlockedReason = reason
+	cur.Release.BlockOverridden = false
 	cur.Release.UpdatedAt = time.Now().UTC()
 	return true
 }
@@ -1854,6 +1855,7 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 				cur.Release.DirectProd = false
 				if cur.Status != domain.StatusDone && cur.Status != domain.StatusArchived && cur.Status != domain.StatusReview {
 					cur.Release.Blocked = true
+					cur.Release.BlockOverridden = false
 					if strings.TrimSpace(cur.Release.BlockedReason) == "" {
 						cur.Release.BlockedReason = "任务尚未完成"
 					}
@@ -2174,7 +2176,8 @@ func (s *Scheduler) DeleteReleaseVersionArchive(ctx context.Context, version str
 // BuildReleaseCenterViewFromTasks constructs a pure in-memory ReleaseCenterView (zero Git spawns)
 // shared by both live Scheduler and offline MCP fallback so their JSON contracts stay 100% identical.
 func BuildReleaseCenterViewFromTasks(tasks []domain.Task) domain.ReleaseCenterView {
-	return buildReleaseCenterView(context.Background(), tasks, false)
+	view, _ := buildReleaseCenterView(context.Background(), tasks, false)
+	return view
 }
 
 // ListReleaseCenter builds the live Release Center view with bounded parallel Git staleness and cross-task overlap diagnostics.
@@ -2183,7 +2186,22 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 	if err != nil {
 		return domain.ReleaseCenterView{}, err
 	}
-	view := buildReleaseCenterView(ctx, tasks, refreshGit)
+	view, staleUnblockIDs := buildReleaseCenterView(ctx, tasks, refreshGit)
+	if len(staleUnblockIDs) > 0 {
+		nowHeal := time.Now().UTC()
+		for _, healID := range staleUnblockIDs {
+			_, _ = s.store.UpdateTask(ctx, healID, func(cur *domain.Task) (bool, error) {
+				if cur.Release == nil || cur.Release.Stage != domain.ReleaseStagePendingProd || (!cur.Release.Blocked && !cur.Release.BlockOverridden) {
+					return false, nil
+				}
+				cur.Release.Blocked = false
+				cur.Release.BlockedReason = ""
+				cur.Release.BlockOverridden = false
+				cur.Release.UpdatedAt = nowHeal
+				return true, nil
+			})
+		}
+	}
 	archives := s.loadReleaseVersionArchives(ctx)
 	if len(archives) > 0 {
 		view.VersionArchives = archives
@@ -2202,7 +2220,7 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 	return view, nil
 }
 
-func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit bool) domain.ReleaseCenterView {
+func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit bool) (domain.ReleaseCenterView, []string) {
 	view := domain.ReleaseCenterView{
 		Pending:   make([]domain.ReleaseItemView, 0, 16),
 		Released:  make([]domain.ReleaseItemView, 0, 24),
@@ -2363,17 +2381,27 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 
 	batchSet := map[string]bool{}
 	var allTracked []domain.ReleaseItemView
+	var staleUnblockIDs []string
 
 	for _, t := range tasks {
 		if t.Release == nil || t.Release.Stage == domain.ReleaseStageNone {
 			continue
 		}
 		rec := *t.Release
-		if rec.Stage == domain.ReleaseStagePendingProd &&
-			t.Status != domain.StatusDone && t.Status != domain.StatusArchived && t.Status != domain.StatusReview {
-			rec.Blocked = true
-			if rec.BlockedReason == "" {
-				rec.BlockedReason = "任务当前处于「" + string(t.Status) + "」状态，返工完成后将自动恢复可发布"
+		if rec.Stage == domain.ReleaseStagePendingProd {
+			if liveReason := releaseItemActiveBlockReason(t, taskByID); liveReason != "" {
+				if !rec.BlockOverridden {
+					rec.Blocked = true
+					if strings.TrimSpace(rec.BlockedReason) == "" {
+						rec.BlockedReason = liveReason
+					}
+				}
+			} else if rec.Blocked || rec.BlockOverridden {
+				// Auto-heal stale release.blocked once both the task and all of its subtasks have settled!
+				rec.Blocked = false
+				rec.BlockedReason = ""
+				rec.BlockOverridden = false
+				staleUnblockIDs = append(staleUnblockIDs, t.ID)
 			}
 		}
 		if b := strings.TrimSpace(rec.Batch); b != "" {
@@ -2505,7 +2533,89 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 	sort.Strings(view.Batches)
 	view.PendingCount = len(view.Pending)
 	view.ReleasedCount = len(view.Released)
-	return view
+	return view, staleUnblockIDs
+}
+
+func isReleaseSettledTaskStatus(st domain.TaskStatus) bool {
+	return st == domain.StatusDone || st == domain.StatusArchived || st == domain.StatusReview || st == domain.StatusCancelled
+}
+
+func releaseItemActiveBlockReason(t domain.Task, taskByID map[string]domain.Task) string {
+	if t.Status != domain.StatusDone && t.Status != domain.StatusArchived && t.Status != domain.StatusReview {
+		return "任务当前处于「" + string(t.Status) + "」状态，返工完成后将自动恢复可发布"
+	}
+	for _, sub := range t.Subtasks {
+		if subTask, ok := taskByID[sub.TaskID]; ok && !isReleaseSettledTaskStatus(subTask.Status) {
+			return fmt.Sprintf("批处理子项「%s」当前处于「%s」状态", subTask.Title, string(subTask.Status))
+		}
+	}
+	return ""
+}
+
+// UnblockTaskRelease manually clears release.blocked on a pending_prod release item so the user can proceed after verification.
+func (s *Scheduler) UnblockTaskRelease(ctx context.Context, taskID string) (*domain.Task, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return nil, errors.New("taskId 不能为空")
+	}
+	now := time.Now().UTC()
+	updated, err := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+		if cur.Release == nil || cur.Release.Stage != domain.ReleaseStagePendingProd {
+			return false, errors.New("该任务不在待发生产清单中")
+		}
+		if !cur.Release.Blocked && strings.TrimSpace(cur.Release.BlockedReason) == "" && cur.Release.BlockOverridden {
+			return false, nil
+		}
+		cur.Release.Blocked = false
+		cur.Release.BlockedReason = ""
+		cur.Release.BlockOverridden = true
+		cur.Release.UpdatedAt = now
+		cur.UpdatedAt = now
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.emit("state:changed", nil)
+	return updated, nil
+}
+
+func (s *Scheduler) tryUnblockParentBatchReleases(ctx context.Context, childTaskID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(childTaskID) == "" {
+		return
+	}
+	all, err := s.store.ListTasks(ctx)
+	if err != nil {
+		return
+	}
+	byID := make(map[string]domain.Task, len(all))
+	for _, t := range all {
+		byID[t.ID] = t
+	}
+	now := time.Now().UTC()
+	for _, par := range all {
+		if par.Release == nil || par.Release.Stage != domain.ReleaseStagePendingProd || !par.Release.Blocked {
+			continue
+		}
+		containsChild := false
+		for _, sub := range par.Subtasks {
+			if sub.TaskID == childTaskID {
+				containsChild = true
+				break
+			}
+		}
+		if containsChild && releaseItemActiveBlockReason(par, byID) == "" {
+			_, _ = s.store.UpdateTask(ctx, par.ID, func(cur *domain.Task) (bool, error) {
+				if cur.Release == nil || cur.Release.Stage != domain.ReleaseStagePendingProd || !cur.Release.Blocked {
+					return false, nil
+				}
+				cur.Release.Blocked = false
+				cur.Release.BlockedReason = ""
+				cur.Release.UpdatedAt = now
+				return true, nil
+			})
+		}
+	}
 }
 
 func relItemTime(it domain.ReleaseItemView) time.Time {

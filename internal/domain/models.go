@@ -1703,8 +1703,9 @@ type ReleaseCustomChange struct {
 // while retaining full production release tracking (two-stage, direct-to-prod, or manual).
 type ReleaseRecord struct {
 	Stage         ReleaseStage          `json:"stage,omitempty"` // "" | pending_prod | released_prod
-	Blocked       bool                  `json:"blocked,omitempty"`
-	BlockedReason string                `json:"blockedReason,omitempty"`
+	Blocked         bool                  `json:"blocked,omitempty"`
+	BlockedReason   string                `json:"blockedReason,omitempty"`
+	BlockOverridden bool                  `json:"blockOverridden,omitempty"`
 	Batch         string                `json:"batch,omitempty"`
 	DirectProd    bool                  `json:"directProd,omitempty"`
 	ManualEntry       bool                  `json:"manualEntry,omitempty"`
@@ -1895,9 +1896,11 @@ type ReleaseCollabScanResult struct {
 	ScannedAt      time.Time                `json:"scannedAt"`
 }
 
-// ParseReleaseCollabTextRequest parses a pasted colleague release message/ticket/MR description into a structured manifest draft.
+// ParseReleaseCollabTextRequest parses a pasted colleague release message/ticket/MR description or dropped Markdown file into a structured manifest draft.
 type ParseReleaseCollabTextRequest struct {
 	Text         string `json:"text"`
+	FilePath     string `json:"filePath,omitempty"`
+	FileName     string `json:"fileName,omitempty"`
 	ForceAI      bool   `json:"forceAi,omitempty"`
 	AIEngine     string `json:"aiEngine,omitempty"`
 	StrictEngine bool   `json:"strictEngine,omitempty"`
@@ -1917,6 +1920,8 @@ type ParseReleaseCollabTextResult struct {
 	Notes         string                `json:"notes,omitempty"`
 	Engine        string                `json:"engine"`
 	Fallback      bool                  `json:"fallback,omitempty"`
+	FileName      string                `json:"fileName,omitempty"`
+	SourceText    string                `json:"sourceText,omitempty"`
 }
 
 // MarkReleasedRequest marks one or more pending_prod tasks as released_prod (or reverts them back to pending_prod).

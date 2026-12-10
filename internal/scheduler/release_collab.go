@@ -1096,15 +1096,16 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 }
 
 // ParseReleaseCollabText uses AI (honoring ForceAI + AIEngine selection) to extract a structured release
-// manifest draft from a colleague's DingTalk message, MR description, or ticket snippet.
+// manifest draft from a colleague's DingTalk message, MR description, ticket snippet, or dropped Markdown file.
 func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.ParseReleaseCollabTextRequest) (*domain.ParseReleaseCollabTextResult, error) {
 	text := strings.TrimSpace(req.Text)
 	if text == "" {
-		return nil, errors.New("请先粘贴同事发来的发版说明、工单或 MR 信息")
+		return nil, errors.New("请先粘贴发版说明或拖入 .md 发版文档")
 	}
 	if s == nil || s.store == nil {
 		return nil, errors.New("调度器未初始化")
 	}
+	fileName := strings.TrimSpace(req.FileName)
 	cfg, cfgErr := s.store.LoadSettings(ctx)
 	if cfgErr != nil && req.ForceAI {
 		return nil, fmt.Errorf("读取配置失败：%w", cfgErr)
@@ -1115,7 +1116,10 @@ func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.Parse
 		if req.ForceAI {
 			return nil, errors.New("当前没有可用的 AI 引擎，无法执行强制 AI 解析")
 		}
-		return parseCollabTextByRules(text), nil
+		res := parseCollabTextByRulesWithFile(text, fileName)
+		res.FileName = fileName
+		res.SourceText = text
+		return res, nil
 	}
 
 	pref := strings.TrimSpace(req.AIEngine)
@@ -1132,7 +1136,11 @@ func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.Parse
 	aiCtx, cancel := context.WithTimeout(ctx, totalBudget)
 	defer cancel()
 
-	prompt := `请将以下同事发来的协同发版说明/聊天消息/工单内容，提炼成结构化生产发布清单。
+	fileCtx := ""
+	if fileName != "" {
+		fileCtx = "\n【来源文件名】" + fileName
+	}
+	prompt := `请将以下发版文档/协同发版说明/聊天消息/工单内容，提炼成结构化生产发布清单。
 要求：
 1. 绝不编造原文不存在的仓库、分支、Commit、MR、配置或 SQL。
 2. 准确识别提交人/负责人（contributor）；如原文未提及则留空。
@@ -1149,7 +1157,7 @@ func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.Parse
   "dependencies": ["发布顺序或服务依赖"],
   "verifyPoints": ["线上回归验证要点"],
   "notes": "其他备注或灰度说明"
-}
+}` + fileCtx + `
 
 【原文内容】
 ` + text
@@ -1171,7 +1179,7 @@ func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.Parse
 			}
 			return nil, fmt.Errorf("强制 AI 解析失败：%s", msg)
 		}
-		r := parseCollabTextByRules(text)
+		r := parseCollabTextByRulesWithFile(text, fileName)
 		r.Fallback = true
 		return r, nil
 	}
@@ -1188,7 +1196,7 @@ func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.Parse
 		if req.ForceAI {
 			return nil, fmt.Errorf("AI（%s）返回内容不是有效 JSON，请重试或切换模型", strings.TrimSpace(engine))
 		}
-		r := parseCollabTextByRules(text)
+		r := parseCollabTextByRulesWithFile(text, fileName)
 		r.Fallback = true
 		return r, nil
 	}
@@ -1231,6 +1239,8 @@ func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.Parse
 	parsed.VerifyPoints = relDedupeStrings(parsed.VerifyPoints, 16)
 	parsed.Notes = strings.TrimSpace(parsed.Notes)
 	parsed.Engine = strings.TrimSpace(engine)
+	parsed.FileName = fileName
+	parsed.SourceText = text
 	return &parsed, nil
 }
 
@@ -1246,17 +1256,77 @@ func firstCleanTextLine(text string, maxRunes int) string {
 	return ""
 }
 
+var relVersionTokenRe = regexp.MustCompile(`\bv?\d+\.\d+\.\d+(?:[-+._][A-Za-z0-9]+)?\b`)
+
+func stripMarkdownFrontmatter(text string) string {
+	s := strings.TrimLeft(strings.ReplaceAll(text, "\r\n", "\n"), "\ufeff \t\n")
+	if !strings.HasPrefix(s, "---\n") {
+		return s
+	}
+	rest := s[4:]
+	if idx := strings.Index(rest, "\n---\n"); idx >= 0 {
+		return strings.TrimSpace(rest[idx+5:])
+	}
+	if idx := strings.Index(rest, "\n---"); idx >= 0 && idx+4 == len(rest) {
+		return ""
+	}
+	return s
+}
+
+func extractMarkdownReleaseTitle(text, fileName string) string {
+	body := stripMarkdownFrontmatter(text)
+	for _, rawLn := range strings.Split(body, "\n") {
+		ln := strings.TrimSpace(rawLn)
+		if ln == "" || strings.HasPrefix(ln, "```") {
+			continue
+		}
+		if strings.HasPrefix(ln, "#") {
+			hd := strings.TrimSpace(strings.TrimLeft(ln, "#"))
+			if hd != "" {
+				return firstCleanTextLine(hd, 64)
+			}
+		}
+		break
+	}
+	if t := firstCleanTextLine(body, 64); t != "" {
+		return t
+	}
+	if fileName != "" {
+		base := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(fileName, ".md"), ".markdown"), ".txt"))
+		if base != "" {
+			return firstCleanTextLine(base, 64)
+		}
+	}
+	return ""
+}
+
 func parseCollabTextByRules(text string) *domain.ParseReleaseCollabTextResult {
+	return parseCollabTextByRulesWithFile(text, "")
+}
+
+func parseCollabTextByRulesWithFile(text, fileName string) *domain.ParseReleaseCollabTextResult {
+	body := stripMarkdownFrontmatter(text)
+	batch := ""
+	if m := relVersionTokenRe.FindString(body); m != "" {
+		batch = m
+	} else if fileName != "" {
+		if m := relVersionTokenRe.FindString(fileName); m != "" {
+			batch = m
+		}
+	}
 	return &domain.ParseReleaseCollabTextResult{
-		Title:         firstCleanTextLine(text, 60),
-		Configs:       relExtractLinesByPatternSafe(text, relConfigLineRe, 12, true),
-		Migrations:    relExtractLinesByPatternSafe(text, relMigLineRe, 12, true),
-		CustomChanges: relExtractCustomChanges(text),
-		Dependencies:  relExtractLinesByPatternSafe(text, relDepLineRe, 8, true),
-		VerifyPoints:  relExtractLinesByPattern(text, relVerifyLineRe, 8),
+		Title:         extractMarkdownReleaseTitle(text, fileName),
+		Batch:         batch,
+		Configs:       relExtractLinesByPatternSafe(body, relConfigLineRe, 12, true),
+		Migrations:    relExtractLinesByPatternSafe(body, relMigLineRe, 12, true),
+		CustomChanges: relExtractCustomChanges(body),
+		Dependencies:  relExtractLinesByPatternSafe(body, relDepLineRe, 8, true),
+		VerifyPoints:  relExtractLinesByPattern(body, relVerifyLineRe, 8),
 		Notes:         "",
 		Engine:        "本地规则解析",
 		Fallback:      true,
+		FileName:      fileName,
+		SourceText:    text,
 	}
 }
 

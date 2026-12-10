@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"starhelm/internal/agents"
 	"starhelm/internal/domain"
@@ -819,6 +820,63 @@ func TestCreateLocalTaskWithScreenshotsAndFiles(t *testing.T) {
 		"targetSource": "local",
 	})); err == nil {
 		t.Fatalf("expected error when both title and attachments are empty")
+	}
+}
+
+func TestParseReleaseCollabTextFromMarkdownFileAndUnblockRPC(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	svc := NewService(st, sched, nil, nil, true)
+
+	// 1) Parse .md file via filePath
+	tmpDir := t.TempDir()
+	mdPath := filepath.Join(tmpDir, "oona-v1.4.0-release.md")
+	mdContent := "# 作品保存接口性能优化\n\n版本：v1.4.0\n- Apollo 配置：`oona.design.save.async=true`\n- SQL 迁移：`db/20261210_design_idx.sql`\n"
+	if err := os.WriteFile(mdPath, []byte(mdContent), 0o644); err != nil {
+		t.Fatalf("write md: %v", err)
+	}
+	resAny := mustCall(t, svc, ctx, "parseReleaseCollabText", map[string]any{
+		"filePath": mdPath,
+		"forceAi":  false,
+	})
+	res, ok := resAny.(*domain.ParseReleaseCollabTextResult)
+	if !ok || res == nil {
+		t.Fatalf("unexpected result type %T", resAny)
+	}
+	if res.Title != "作品保存接口性能优化" || res.Batch != "v1.4.0" || res.FileName != "oona-v1.4.0-release.md" || !strings.Contains(res.SourceText, "oona.design.save.async=true") {
+		t.Fatalf("unexpected parsed md file result: %+v", res)
+	}
+	if len(res.Configs) == 0 || len(res.Migrations) == 0 {
+		t.Fatalf("expected configs & migrations from .md file, got %+v", res)
+	}
+
+	// Reject unsupported binary extension
+	exePath := filepath.Join(tmpDir, "bad.exe")
+	_ = os.WriteFile(exePath, []byte("MZ"), 0o644)
+	if _, err := svc.Call(ctx, "parseReleaseCollabText", mustMarshal(map[string]any{"filePath": exePath})); err == nil {
+		t.Fatalf("expected error for unsupported binary extension")
+	}
+
+	// 2) unblockTaskRelease RPC clears blocked flag
+	now := time.Now().UTC()
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "tsk_blk_rpc", ExternalID: "tsk_blk_rpc", Source: domain.SourceLocal, Status: domain.StatusDone, Title: "手工解除阻塞测试",
+		Release: &domain.ReleaseRecord{
+			Stage: domain.ReleaseStagePendingProd, Blocked: true, BlockedReason: "手动测试阻塞",
+			StagedAt: &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	mustCall(t, svc, ctx, "unblockTaskRelease", map[string]any{"taskId": "tsk_blk_rpc"})
+	got, _ := st.GetTask(ctx, "tsk_blk_rpc")
+	if got == nil || got.Release == nil || got.Release.Blocked {
+		t.Fatalf("expected unblockTaskRelease RPC to clear blocked, got %+v", got)
 	}
 }
 

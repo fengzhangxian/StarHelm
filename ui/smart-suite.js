@@ -4688,6 +4688,21 @@
       rerenderReleaseCenterIfOpen();
       return;
     }
+    if (t.matches('[data-sm-rel-select-all]')) {
+      const ids = String(t.dataset.smRelSelectAll || '').split(',').map(x => x.trim()).filter(Boolean);
+      for (const id of ids) {
+        if (t.checked) S.relSelected.add(id);
+        else S.relSelected.delete(id);
+      }
+      rerenderReleaseCenterIfOpen();
+      return;
+    }
+    if (t.id === 'smRelMdFilePicker') {
+      const files = [...(t.files || [])];
+      t.value = '';
+      if (files.length) await handleReleaseManifestFiles(files);
+      return;
+    }
     if (t.id === 'smRelEpForceCb') {
       S.relForceAi = Boolean(t.checked);
       try { localStorage.setItem('starhelm_pref_rel_force_ai', S.relForceAi ? '1' : '0'); } catch {}
@@ -5679,9 +5694,10 @@
     }
 
     // Compact status badges (keep overlap in Row 2 factor strip to avoid duplication)
+    const blockedReasonText = String(rel.blockedReason || '').trim() || '该任务正在返工/重开中';
     const statusPills = [];
     if (!isReleased && blocked) {
-      statusPills.push(`<span class="sm-rel-pill is-danger" title="${esc(rel.blockedReason || '任务已重新进入处理')}">阻塞</span>`);
+      statusPills.push(`<button type="button" class="sm-rel-pill is-danger is-clickable" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${esc(blockedReasonText)}">阻塞</button>`);
     }
     if (!isReleased && rel.refining) {
       statusPills.push(`<span class="sm-rel-pill is-accent" title="AI 正在后台精炼核对发布清单…">AI 提炼中</span>`);
@@ -5755,7 +5771,8 @@
     }
 
     const hasDetails = Boolean(
-      configs.length || migrations.length || customChanges.length || deps.length || verifies.length
+      (!isReleased && blocked)
+      || configs.length || migrations.length || customChanges.length || deps.length || verifies.length
       || rel.notes || (!isReleased && overlaps.length) || it.summary || origins.length > 1
     );
 
@@ -5816,8 +5833,15 @@
         };
         overlapHTML = `<div class="sm-rel-overlap-box">${sortedOv.slice(0, 6).map(renderOvLine).join('')}${sortedOv.length > 6 ? `<div class="sm-muted">…其余 ${sortedOv.length - 6} 项请点击「AI 分析」汇总查看</div>` : ''}</div>`;
       }
+      const blockedHTML = (!isReleased && blocked)
+        ? `<div class="sm-rel-blocked-row">
+             <span class="sm-rel-blocked-msg">阻塞原因：${esc(blockedReasonText)}</span>
+             <button type="button" class="sm-rel-text-btn is-danger" data-sm-rel-unblock="${esc(it.taskId)}">解除阻塞</button>
+           </div>`
+        : '';
       detailsHTML = `
         <div class="sm-rel-card-details">
+          ${blockedHTML}
           ${specRows.length ? `<div class="sm-rel-specs">${specRows.join('')}</div>` : ''}
           ${overlapHTML}
           <div class="sm-rel-detail-ft">
@@ -5839,7 +5863,7 @@
       <div class="sm-rel-card${blocked ? ' is-blocked' : ''}${checked ? ' is-selected' : ''}${isExpanded ? ' is-expanded' : ''}" data-sm-rel-card="${esc(it.taskId)}">
         <div class="sm-rel-card-grid">
           <div class="sm-rel-card-gutter">
-            <input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${!isReleased && blocked ? 'disabled title="该任务正在返工/重开中"' : ''} />
+            <input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${!isReleased && blocked ? `disabled title="${esc(blockedReasonText)}"` : ''} />
             ${hasDetails
               ? `<button type="button" class="sm-rel-exp-btn${isExpanded ? ' is-open' : ''}" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${isExpanded ? '收起详情' : '展开详情'}" aria-label="${isExpanded ? '收起详情' : '展开详情'}">${icoChev}</button>`
               : `<span class="sm-rel-exp-dot" aria-hidden="true"></span>`}
@@ -5855,7 +5879,7 @@
                 ${timeStr ? `<span class="sm-rel-time">${esc(timeStr)}</span>` : ''}
                 <div class="sm-rel-card-acts">
                   ${!isReleased
-                    ? `<button type="button" class="sm-rel-row-btn is-ok" data-sm-rel-mark-one="${esc(it.taskId)}" title="标记已发生产" ${blocked ? 'disabled' : ''}>${icoCheck}<span>已发</span></button>`
+                    ? `<button type="button" class="sm-rel-row-btn is-ok" data-sm-rel-mark-one="${esc(it.taskId)}" title="${blocked ? esc(blockedReasonText) : '标记已发生产'}" ${blocked ? 'disabled' : ''}>${icoCheck}<span>已发</span></button>`
                     : `<button type="button" class="sm-rel-row-btn" data-sm-rel-revert="${esc(it.taskId)}" title="撤回至待发布">${icoRevert}<span>撤回</span></button>`}
                   <button type="button" class="sm-rel-icon-btn sm-rel-more-btn" data-sm-rel-more="${esc(it.taskId)}" data-sm-rel-more-released="${isReleased ? '1' : '0'}" title="更多操作" aria-label="更多操作">${icoMore}</button>
                 </div>
@@ -6060,7 +6084,7 @@
     const expKey = [...S.relExpanded].sort().join(',');
     const colKey = [...S.relCollapsedGroups].sort().join(',');
     const archKey = archivesAll.map(a => `${a.version}:${a.updatedAt || ''}:${(a.conclusion || '').length}:${a.taskCount}`).join(',');
-    const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.release?.contributor || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
+    const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.blockedReason || ''}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.release?.contributor || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
     const collabSig = `${S.relCollabOpen ? 1 : 0}:${S.relCollabLoading ? 1 : 0}:${S.relCollabColleagueOnly ? 1 : 0}:${S.relCollabIncludeAllRepos ? 1 : 0}:${S.relCollabDismissed.size}:${S.relCollabData?.scannedAt || ''}:${(S.relCollabData?.candidates || []).map(c => c.id).join(',')}`;
     const renderSig = [
       S.relTab, S.relView, S.relSearch, S.relBatch, S.relFilter, S.relRefreshingGit ? 1 : 0, selKey, expKey, colKey, archKey, collabSig,
@@ -6096,6 +6120,9 @@
     const selectablePool = isPendingTab ? readyPending : visibleReleased;
     const selectedActive = selectablePool.filter(it => S.relSelected.has(it.taskId));
     const isSelective = selectedActive.length > 0;
+    const allVisibleSelected = selectablePool.length > 0 && selectedActive.length === selectablePool.length;
+    const someVisibleSelected = selectedActive.length > 0 && selectedActive.length < selectablePool.length;
+    const selectableIdsAttr = selectablePool.map(it => it.taskId).join(',');
     const targetCount = isSelective ? selectedActive.length : selectablePool.length;
 
     const icoRefresh = `<svg class="${S.relRefreshingGit ? 'sm-rel-spin' : ''}" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
@@ -6178,6 +6205,11 @@
 
     const actionBarHTML = `
       <div class="sm-rel-bar-l">
+        ${selectablePool.length > 0 ? `
+          <label class="sm-rel-sel-all" title="${allVisibleSelected ? '取消全选当前列表' : '全选当前列表可勾选项'}">
+            <input type="checkbox" class="sm-rel-cb" data-sm-rel-select-all="${esc(selectableIdsAttr)}" ${allVisibleSelected ? 'checked' : ''} />
+            <span>全选</span>
+          </label>` : ''}
         <div class="sm-rel-view-seg" role="group" aria-label="视图维度">
           <button type="button" class="sm-rel-seg-btn${S.relView === 'repo' ? ' active' : ''}" data-sm-rel-view="repo">按工程</button>
           <button type="button" class="sm-rel-seg-btn${S.relView === 'version' ? ' active' : ''}" data-sm-rel-view="version">按版本</button>
@@ -6256,6 +6288,13 @@
         }
       }
     }
+    const selAllCb = stage.querySelector('[data-sm-rel-select-all]');
+    if (selAllCb) selAllCb.indeterminate = someVisibleSelected;
+    stage.querySelectorAll('[data-sm-rel-repo-check]').forEach(cb => {
+      const ids = String(cb.dataset.smRelRepoCheck || '').split(',').map(x => x.trim()).filter(Boolean);
+      const hit = ids.filter(id => S.relSelected.has(id)).length;
+      cb.indeterminate = hit > 0 && hit < ids.length;
+    });
     if ($('#smRelExtractPopover') && !S.relExtractAnchorBtn?.closest?.('.modal-layer')) {
       const nextAnchor = S.relExtractTargetId
         ? stage.querySelector(`[data-sm-rel-reextract="${CSS.escape(S.relExtractTargetId)}"]`)
@@ -6282,7 +6321,7 @@
       m.className = 'modal-layer';
       m.id = 'smRelManifestModal';
       m.innerHTML = `
-        <div class="modal-box sm-rel-modal-box">
+        <div class="modal-box sm-rel-modal-box" data-drop-scope="relmanifest">
           <div class="modal-hd">
             <div>
               <h3 id="smRelManTitle">编辑生产发布清单</h3>
@@ -6290,12 +6329,17 @@
             <button type="button" class="icon-btn" data-sm-close-modal="smRelManifestModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
           <div class="modal-body sm-rel-modal-body">
-            <details class="sm-rel-paste-box" id="smRelPasteBox">
-              <summary class="sm-rel-paste-sum">✦ 从同事发版消息 / 工单文本 AI 自动识别填充</summary>
+            <details class="sm-rel-paste-box" id="smRelPasteBox" open>
+              <summary class="sm-rel-paste-sum">✦ 拖入 .md 文件或粘贴说明自动填充</summary>
               <div class="sm-rel-paste-body">
-                <textarea id="smRelPasteInput" class="native-ta" style="min-height:66px" placeholder="粘贴同事在钉钉/飞书发来的发版说明、MR 链接、配置或 SQL 变更，AI 将自动识别并填入下方表单…"></textarea>
+                <textarea id="smRelPasteInput" class="native-ta" style="min-height:66px" placeholder="拖入 .md 文件，或粘贴发版说明、MR 链接、配置 / SQL 变更…"></textarea>
                 <div class="sm-rel-paste-acts">
-                  <span class="sm-muted" id="smRelPasteEngineHint">使用当前 AI 提炼引擎</span>
+                  <div class="sm-rel-paste-acts-l">
+                    <button type="button" class="btn sm-btn-xs" id="smRelPastePickBtn" data-sm-rel-pick-md="1">选择 .md 文件</button>
+                    <input type="file" id="smRelMdFilePicker" accept=".md,.markdown,.txt,.log,.yml,.yaml,.json,text/markdown,text/plain" style="display:none" />
+                    <span class="sm-rel-paste-file" id="smRelPasteFileName"></span>
+                    <span class="sm-muted" id="smRelPasteEngineHint"></span>
+                  </div>
                   <button type="button" class="btn primary sm-btn-xs" id="smRelPasteParseBtn" data-sm-rel-parse-collab="1">AI 解析填充</button>
                 </div>
               </div>
@@ -6618,9 +6662,11 @@
     const pasteBox = $('#smRelPasteBox');
     if (pasteBox) {
       pasteBox.style.display = item ? 'none' : '';
-      pasteBox.open = false;
+      pasteBox.open = !item;
       const pIn = $('#smRelPasteInput');
       if (pIn) pIn.value = '';
+      const fNameEl = $('#smRelPasteFileName');
+      if (fNameEl) fNameEl.textContent = '';
       const hintEl = $('#smRelPasteEngineHint');
       if (hintEl) {
         const avail = relAvailableAIEngines();
@@ -6647,6 +6693,119 @@
     const reBtn = $('#smRelManReextractBtn');
     if (reBtn) reBtn.style.display = (item && !rel.manualEntry) ? '' : 'none';
     openModal($('#smRelManifestModal'));
+  }
+
+  function isSupportedReleaseDocName(name, mime = '') {
+    const lower = String(name || '').trim().toLowerCase();
+    if (/\.(md|markdown|txt|log|yml|yaml|json)$/.test(lower)) return true;
+    const m = String(mime || '').trim().toLowerCase();
+    return m.startsWith('text/') || m === 'application/json';
+  }
+
+  function pickReleaseDocFile(items, getName, getMime) {
+    const arr = Array.from(items || []);
+    const mdFirst = arr.find(it => /\.(md|markdown)$/i.test(String(getName(it) || '').trim()));
+    if (mdFirst) return mdFirst;
+    return arr.find(it => isSupportedReleaseDocName(getName(it), getMime ? getMime(it) : '')) || null;
+  }
+
+  function applyParsedReleaseDraft(res, fallbackFileName = '') {
+    if (!$('#smRelManifestModal')?.classList.contains('open') || S.relEditTaskId) return false;
+    const pasteBox = $('#smRelPasteBox');
+    if (pasteBox) pasteBox.open = true;
+    if (res?.sourceText && $('#smRelPasteInput')) $('#smRelPasteInput').value = res.sourceText;
+    const shownName = String(res?.fileName || fallbackFileName || '').trim();
+    const fNameEl = $('#smRelPasteFileName');
+    if (fNameEl && shownName) fNameEl.textContent = shownName;
+    if (res?.title && !$('#smRelManName')?.readOnly) $('#smRelManName').value = res.title;
+    if (res?.contributor && $('#smRelManContributor')) $('#smRelManContributor').value = res.contributor;
+    if (res?.batch) $('#smRelManBatch').value = res.batch;
+    if (Array.isArray(res?.repos) && res.repos.length) {
+      $('#smRelManRepos').value = res.repos.map(r => {
+        const cols = [r.name || '', r.branch || '', r.commit || '', r.mrUrl || ''];
+        while (cols.length > 2 && !cols[cols.length - 1]) cols.pop();
+        return cols.join(' | ');
+      }).join('\n');
+    }
+    if (Array.isArray(res?.configs) && res.configs.length) $('#smRelManConfigs').value = res.configs.join('\n');
+    if (Array.isArray(res?.migrations) && res.migrations.length) $('#smRelManMigs').value = res.migrations.join('\n');
+    if (Array.isArray(res?.dependencies) && res.dependencies.length) $('#smRelManDeps').value = res.dependencies.join('\n');
+    if (Array.isArray(res?.verifyPoints) && res.verifyPoints.length) $('#smRelManVerify').value = res.verifyPoints.join('\n');
+    if (res?.notes) $('#smRelManNotes').value = res.notes;
+    if (Array.isArray(res?.customChanges) && res.customChanges.length) {
+      const cList = $('#smRelCustomList');
+      if (cList) cList.innerHTML = res.customChanges.map(c => relCustomRowHTML(c.category, c.detail)).join('');
+    }
+    return true;
+  }
+
+  async function runReleaseCollabParse(payload, triggerBtn = null, opts = {}) {
+    const avail = relAvailableAIEngines();
+    if (!avail.some(e => e.key === S.relAiEngine)) S.relAiEngine = 'auto';
+    const engineKey = S.relAiEngine || 'auto';
+    const forceAi = typeof opts.forceAi === 'boolean' ? opts.forceAi : Boolean(S.relForceAi);
+    const btn = triggerBtn || $('#smRelPasteParseBtn');
+    await runGuarded('relParseCollab', btn, async () => {
+      try {
+        const res = await callBackend('parseReleaseCollabText', {
+          ...payload,
+          aiEngine: engineKey,
+          forceAi,
+          strictEngine: engineKey !== 'auto',
+        });
+        if (!applyParsedReleaseDraft(res, payload?.fileName || '')) return;
+        const srcTag = res?.fileName ? `「${res.fileName}」` : '';
+        toast(`已识别${srcTag}内容并填充表单（${res?.engine || 'AI'}）`);
+      } catch (err) {
+        toast('解析失败：' + errMsg(err));
+      }
+    }, '解析中…');
+  }
+
+  async function handleReleaseManifestFiles(fileList) {
+    if (!$('#smRelManifestModal')?.classList.contains('open') || S.relEditTaskId) return;
+    const picked = pickReleaseDocFile(fileList, f => f?.name, f => f?.type);
+    if (!picked) {
+      toast('仅支持拖入 .md / .txt 等文本文件识别内容');
+      return;
+    }
+    if (picked.size > 512 * 1024) {
+      toast('文件超过 512KB，请精简后重试');
+      return;
+    }
+    let text = '';
+    try {
+      text = await picked.text();
+    } catch (err) {
+      toast('读取文件失败：' + errMsg(err));
+      return;
+    }
+    if (!String(text || '').trim()) {
+      toast(`文件「${picked.name}」内容为空`);
+      return;
+    }
+    const pasteBox = $('#smRelPasteBox');
+    if (pasteBox) pasteBox.open = true;
+    const pIn = $('#smRelPasteInput');
+    if (pIn) pIn.value = text;
+    const fNameEl = $('#smRelPasteFileName');
+    if (fNameEl) fNameEl.textContent = picked.name || '';
+    await runReleaseCollabParse({ text, fileName: picked.name || '' }, null, { forceAi: false });
+  }
+
+  async function handleReleaseManifestFilePaths(paths) {
+    if (!$('#smRelManifestModal')?.classList.contains('open') || S.relEditTaskId) return;
+    const pickedPath = pickReleaseDocFile(paths, p => String(p || '').split(/[\\/]/).pop());
+    if (!pickedPath) {
+      toast('仅支持拖入 .md / .txt 等文本文件识别内容');
+      return;
+    }
+    const fileName = String(pickedPath).split(/[\\/]/).pop() || '';
+    const pasteBox = $('#smRelPasteBox');
+    if (pasteBox) pasteBox.open = true;
+    const fNameEl = $('#smRelPasteFileName');
+    if (fNameEl && fileName) fNameEl.textContent = fileName;
+    await runReleaseCollabParse({ filePath: pickedPath, fileName }, null, { forceAi: false });
   }
 
   function relAllKnownVersions() {
@@ -7101,6 +7260,7 @@
       <button type="button" class="sm-rel-menu-item" data-sm-rel-edit="${esc(taskId)}">编辑发布清单</button>
       ${!rel.manualEntry ? `<button type="button" class="sm-rel-menu-item" data-sm-rel-reextract="${esc(taskId)}">AI 重新提炼…</button>` : ''}
       ${!isReleased && !rel.verifiedByUser && !blocked ? `<button type="button" class="sm-rel-menu-item is-ok" data-sm-rel-confirm-one="${esc(taskId)}">确认清单无误</button>` : ''}
+      ${!isReleased && blocked ? `<button type="button" class="sm-rel-menu-item is-warn" data-sm-rel-unblock="${esc(taskId)}">解除阻塞</button>` : ''}
       <div class="sm-rel-menu-sep"></div>
       ${!isReleased
         ? `<button type="button" class="sm-rel-menu-item is-ok" data-sm-rel-mark-one="${esc(taskId)}" ${blocked ? 'disabled' : ''}>标记已发生产</button>
@@ -7364,50 +7524,19 @@
       }
       return true;
     }
+    if (target.closest('[data-sm-rel-pick-md]')) {
+      $('#smRelMdFilePicker')?.click();
+      return true;
+    }
     const parseCollabBtn = target.closest('[data-sm-rel-parse-collab]');
     if (parseCollabBtn) {
       const text = String($('#smRelPasteInput')?.value || '').trim();
       if (!text) {
-        toast('请先粘贴同事发来的发版说明或工单内容');
+        toast('请先拖入 .md 文件或粘贴发版说明内容');
         return true;
       }
-      const avail = relAvailableAIEngines();
-      if (!avail.some(e => e.key === S.relAiEngine)) S.relAiEngine = 'auto';
-      const engineKey = S.relAiEngine || 'auto';
-      await runGuarded('relParseCollab', parseCollabBtn, async () => {
-        try {
-          const res = await callBackend('parseReleaseCollabText', {
-            text,
-            aiEngine: engineKey,
-            forceAi: Boolean(S.relForceAi),
-            strictEngine: engineKey !== 'auto',
-          });
-          // Guard against async race: ensure modal is still open in manual-create mode!
-          if (!$('#smRelManifestModal')?.classList.contains('open') || S.relEditTaskId) return;
-          if (res?.title && !$('#smRelManName')?.readOnly) $('#smRelManName').value = res.title;
-          if (res?.contributor && $('#smRelManContributor')) $('#smRelManContributor').value = res.contributor;
-          if (res?.batch) $('#smRelManBatch').value = res.batch;
-          if (Array.isArray(res?.repos) && res.repos.length) {
-            $('#smRelManRepos').value = res.repos.map(r => {
-              const cols = [r.name || '', r.branch || '', r.commit || '', r.mrUrl || ''];
-              while (cols.length > 2 && !cols[cols.length - 1]) cols.pop();
-              return cols.join(' | ');
-            }).join('\n');
-          }
-          if (Array.isArray(res?.configs) && res.configs.length) $('#smRelManConfigs').value = res.configs.join('\n');
-          if (Array.isArray(res?.migrations) && res.migrations.length) $('#smRelManMigs').value = res.migrations.join('\n');
-          if (Array.isArray(res?.dependencies) && res.dependencies.length) $('#smRelManDeps').value = res.dependencies.join('\n');
-          if (Array.isArray(res?.verifyPoints) && res.verifyPoints.length) $('#smRelManVerify').value = res.verifyPoints.join('\n');
-          if (res?.notes) $('#smRelManNotes').value = res.notes;
-          if (Array.isArray(res?.customChanges) && res.customChanges.length) {
-            const cList = $('#smRelCustomList');
-            if (cList) cList.innerHTML = res.customChanges.map(c => relCustomRowHTML(c.category, c.detail)).join('');
-          }
-          toast(`已由 ${res?.engine || 'AI'} 自动识别并填充表单，核对后点保存即可`);
-        } catch (err) {
-          toast('解析失败：' + errMsg(err));
-        }
-      }, '解析中…');
+      const fileName = String($('#smRelPasteFileName')?.textContent || '').trim();
+      await runReleaseCollabParse({ text, fileName }, parseCollabBtn);
       return true;
     }
 
@@ -7487,6 +7616,24 @@
     const execMenuBtn = target.closest('[data-sm-rel-exec-menu]');
     if (execMenuBtn) {
       openReleaseExecMenu(execMenuBtn);
+      return true;
+    }
+    const unblockBtn = target.closest('[data-sm-rel-unblock]');
+    if (unblockBtn) {
+      const tid = unblockBtn.dataset.smRelUnblock || '';
+      closeReleaseFloatingMenus();
+      if (tid) {
+        await runGuarded('relUnblock:' + tid, unblockBtn, async () => {
+          try {
+            const res = await callBackend('unblockTaskRelease', { taskId: tid });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            await loadReleaseCenter(false);
+            toast('已解除该任务的发布阻塞状态');
+          } catch (err) {
+            toast('解除阻塞失败：' + errMsg(err));
+          }
+        });
+      }
       return true;
     }
     const confirmOneBtn = target.closest('[data-sm-rel-confirm-one]');
@@ -7905,6 +8052,8 @@
     renderReleaseCenterPanel,
     loadReleaseCenter,
     closeReleaseExtractPopover,
+    handleReleaseManifestFiles,
+    handleReleaseManifestFilePaths,
     onSnapshotUpdated,
     renderInboxSmartStrip,
     renderPreflightSmartSlot,

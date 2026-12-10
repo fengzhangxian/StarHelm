@@ -2946,12 +2946,65 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": task, "snapshot": snap}, nil
 
+	case "unblockTaskRelease":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		task, err := s.sched.UnblockTaskRelease(ctx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": task, "snapshot": snap}, nil
+
 	case "parseReleaseCollabText":
 		var req domain.ParseReleaseCollabTextRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
-		return s.sched.ParseReleaseCollabText(ctx, req)
+		if strings.TrimSpace(req.Text) == "" && strings.TrimSpace(req.FilePath) != "" {
+			absPath, pErr := s.resolveAllowedLocalFile(ctx, req.FilePath, "")
+			if pErr != nil {
+				return nil, pErr
+			}
+			ext := strings.ToLower(filepath.Ext(absPath))
+			switch ext {
+			case ".md", ".markdown", ".txt", ".log", ".json", ".yml", ".yaml":
+			default:
+				return nil, fmt.Errorf("请拖入 Markdown（.md）或纯文本发版说明文件，当前文件类型：%s", ext)
+			}
+			fi, sErr := os.Stat(absPath)
+			if sErr != nil {
+				return nil, sErr
+			}
+			if fi.Size() > 512*1024 {
+				return nil, errors.New("发版文档超过 512KB 上限，请精简后再解析")
+			}
+			data, rErr := os.ReadFile(absPath)
+			if rErr != nil {
+				return nil, rErr
+			}
+			req.Text = string(data)
+			if strings.TrimSpace(req.FileName) == "" {
+				req.FileName = filepath.Base(absPath)
+			}
+		}
+		res, err := s.sched.ParseReleaseCollabText(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if res != nil {
+			if res.FileName == "" {
+				res.FileName = strings.TrimSpace(req.FileName)
+			}
+			if res.SourceText == "" {
+				res.SourceText = strings.TrimSpace(req.Text)
+			}
+		}
+		return res, nil
 
 	case "createReleaseDeployTask":
 		var req domain.CreateReleaseDeployTaskRequest

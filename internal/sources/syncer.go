@@ -1005,6 +1005,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 			if cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd {
 				cur.Release.Blocked = true
 				cur.Release.BlockedReason = "任务已重新进入待派发"
+				cur.Release.BlockOverridden = false
 				cur.Release.UpdatedAt = now
 			}
 		} else if cur.Status != domain.StatusArchived && incStatus == domain.StatusInbox && (strings.TrimSpace(cur.HandedOffTo) != "" || strings.Contains(cur.SourceUpdateMsg, "已转派")) {
@@ -1089,6 +1090,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 				if cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd {
 					cur.Release.Blocked = true
 					cur.Release.BlockedReason = fmt.Sprintf("远端已重新打开（%s）", reopenLbl)
+					cur.Release.BlockOverridden = false
 					cur.Release.UpdatedAt = now
 				}
 				if prevParentID != "" {
@@ -1159,6 +1161,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 			}
 			par.Release.Blocked = true
 			par.Release.BlockedReason = reopenedParentReason
+			par.Release.BlockOverridden = false
 			par.Release.UpdatedAt = now
 			return true, nil
 		})
@@ -1560,6 +1563,11 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 				return t.SourceStatus != prevStatus, nil
 			}
 			t.Status = domain.StatusArchived
+			if t.Release != nil && t.Release.Stage == domain.ReleaseStagePendingProd && t.Release.Blocked {
+				t.Release.Blocked = false
+				t.Release.BlockedReason = ""
+				t.Release.UpdatedAt = time.Now().UTC()
+			}
 			switch info.Kind {
 			case RemoteStateCompleted:
 				t.SourceUpdateMsg = fmt.Sprintf("%s状态已变更为「%s」，已自动归档", src, fallbackStr(info.StatusName, "已完成"))
@@ -1683,6 +1691,9 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 		}
 		return false, nil
 	})
+	if mutated && updatedTask != nil && updatedTask.Status == domain.StatusArchived {
+		s.tryUnblockParentBatchReleases(ctx, updatedTask.ID)
+	}
 	// Propagate inspected remote status/assignee (e.g. 已完成 / 已关闭 / 已转派) back to parent's SplitChildren
 	// ONLY when this task is actually a tracked split child (zero extra DB scans for ordinary tasks!).
 	if strings.TrimSpace(splitParentID) != "" && updatedTask != nil && updatedTask.Source == domain.SourceYunxiao && strings.TrimSpace(updatedTask.ExternalID) != "" {
@@ -1801,6 +1812,7 @@ func (s *Syncer) syncSplitChildBackToParentEx(ctx context.Context, parentID, yxI
 
 func (s *Syncer) handleSourceClosed(ctx context.Context, taskID, sourceName string) {
 	src := fallbackStr(strings.TrimSpace(sourceName), "远端来源")
+	archived := false
 	_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 		switch t.Status {
 		case domain.StatusInbox:
@@ -1811,7 +1823,13 @@ func (s *Syncer) handleSourceClosed(ctx context.Context, taskID, sourceName stri
 			t.Status = domain.StatusArchived
 			t.SourceStatus = "closed_at_source"
 			t.SourceUpdateMsg = fmt.Sprintf("%s未完成清单已不包含此任务，已自动归档", src)
+			if t.Release != nil && t.Release.Stage == domain.ReleaseStagePendingProd && t.Release.Blocked {
+				t.Release.Blocked = false
+				t.Release.BlockedReason = ""
+				t.Release.UpdatedAt = time.Now().UTC()
+			}
 			AppendSourceNoticeEvent(t, "closed_at_source", t.SourceStatus, t.SourceAssignee, t.SourceUpdateMsg, false)
+			archived = true
 			return true, nil
 		case domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusShelved:
 			if !t.SourceChanged || t.SourceStatus != "closed_at_source" {
@@ -1829,6 +1847,59 @@ func (s *Syncer) handleSourceClosed(ctx context.Context, taskID, sourceName stri
 		}
 		return false, nil
 	})
+	if archived {
+		s.tryUnblockParentBatchReleases(ctx, taskID)
+	}
+}
+
+func isReleaseSettledStatus(st domain.TaskStatus) bool {
+	return st == domain.StatusDone || st == domain.StatusArchived || st == domain.StatusReview || st == domain.StatusCancelled
+}
+
+// tryUnblockParentBatchReleases clears stale release.blocked on any pending_prod parent batch
+// containing childTaskID once both the parent and all of its subtasks have settled back to done/archived/review.
+func (s *Syncer) tryUnblockParentBatchReleases(ctx context.Context, childTaskID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(childTaskID) == "" {
+		return
+	}
+	all, err := s.store.ListTasks(ctx)
+	if err != nil {
+		return
+	}
+	byID := make(map[string]domain.Task, len(all))
+	for _, t := range all {
+		byID[t.ID] = t
+	}
+	now := time.Now().UTC()
+	for _, par := range all {
+		if par.Release == nil || par.Release.Stage != domain.ReleaseStagePendingProd || !par.Release.Blocked {
+			continue
+		}
+		if !isReleaseSettledStatus(par.Status) {
+			continue
+		}
+		containsChild := false
+		allSubsSettled := true
+		for _, sub := range par.Subtasks {
+			if sub.TaskID == childTaskID {
+				containsChild = true
+			}
+			if subTask, ok := byID[sub.TaskID]; ok && !isReleaseSettledStatus(subTask.Status) {
+				allSubsSettled = false
+			}
+		}
+		if containsChild && allSubsSettled {
+			_, _ = s.store.UpdateTask(ctx, par.ID, func(cur *domain.Task) (bool, error) {
+				if cur.Release == nil || cur.Release.Stage != domain.ReleaseStagePendingProd || !cur.Release.Blocked {
+					return false, nil
+				}
+				cur.Release.Blocked = false
+				cur.Release.BlockedReason = ""
+				cur.Release.UpdatedAt = now
+				return true, nil
+			})
+		}
+	}
 }
 
 func matchesAdapter(src domain.SourceKind, adapterID string) bool {

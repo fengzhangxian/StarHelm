@@ -1744,6 +1744,56 @@ body.has-open-modal .activity-pop {
   font-weight: 600;
 }
 
+.sm-rel-sel-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+  background: var(--surf-subtle, rgba(255, 255, 255, 0.03));
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.sm-rel-sel-all:hover {
+  border-color: var(--border-strong, rgba(255, 255, 255, 0.18));
+  color: var(--text-1);
+}
+.sm-rel-sel-all input.sm-rel-cb {
+  margin: 0;
+}
+
+.sm-rel-blocked-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(248, 113, 113, 0.28);
+  background: rgba(248, 113, 113, 0.08);
+  font-size: 12px;
+}
+.sm-rel-blocked-msg {
+  color: #fca5a5;
+  line-height: 1.45;
+  min-width: 0;
+  word-break: break-word;
+}
+.sm-rel-text-btn.is-danger {
+  color: #f87171;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.sm-rel-text-btn.is-danger:hover {
+  color: #fca5a5;
+}
+
 .sm-rel-scope {
   display: inline-flex;
   align-items: center;
@@ -3476,6 +3526,34 @@ body.has-open-modal .activity-pop {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.sm-rel-paste-acts-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.sm-rel-paste-file {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent, #818cf8);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sm-rel-paste-file:empty {
+  display: none;
+}
+.sm-rel-modal-box.is-drop-over {
+  outline: 2px dashed rgba(var(--accent-rgb, 99, 102, 241), 0.75);
+  outline-offset: -4px;
+}
+.sm-rel-modal-box.is-drop-over .sm-rel-paste-box {
+  border-color: rgba(var(--accent-rgb, 99, 102, 241), 0.72);
+  background: rgba(var(--accent-rgb, 99, 102, 241), 0.14);
 }
 #smRelPasteEngineHint { color: var(--text-2); }
 

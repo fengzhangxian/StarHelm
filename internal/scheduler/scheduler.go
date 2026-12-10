@@ -2521,6 +2521,7 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		}
 	}
 	if updated != nil && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
+		s.tryUnblockParentBatchReleases(ctx, updated.ID)
 		go s.notifySplitParentsOnChildDone(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
 	}
 	if !quiet {
