@@ -1774,6 +1774,8 @@ type ReleasePipelineStep struct {
 type ReleaseVerifyCheckItem struct {
 	ID        string     `json:"id"`
 	Text      string     `json:"text"`
+	Category  string     `json:"category,omitempty"` // auto_readonly | manual_write
+	Status    string     `json:"status,omitempty"`   // pending | passed | failed | skipped_manual
 	Checked   bool       `json:"checked,omitempty"`
 	Evidence  string     `json:"evidence,omitempty"`
 	CheckedAt *time.Time `json:"checkedAt,omitempty"`
@@ -1781,12 +1783,16 @@ type ReleaseVerifyCheckItem struct {
 
 // ReleaseRollbackEntry captures the pre-deploy production baseline for one service or config so rollback can run in reverse order.
 type ReleaseRollbackEntry struct {
-	Kind       string `json:"kind"` // service | config | migration | custom
-	Name       string `json:"name"`
-	Branch     string `json:"branch,omitempty"`
-	PrevCommit string `json:"prevCommit,omitempty"`
-	NewCommit  string `json:"newCommit,omitempty"`
-	Detail     string `json:"detail,omitempty"`
+	Kind            string `json:"kind"` // service | config | migration | custom
+	Name            string `json:"name"`
+	Branch          string `json:"branch,omitempty"`
+	PrevCommit      string `json:"prevCommit,omitempty"`
+	NewCommit       string `json:"newCommit,omitempty"`
+	PrevImage       string `json:"prevImage,omitempty"`
+	PrevPipelineRun string `json:"prevPipelineRun,omitempty"`
+	PrevConfigVer   string `json:"prevConfigVer,omitempty"`
+	BaselineSource  string `json:"baselineSource,omitempty"` // live_snapshot | release_history | manual | unknown
+	Detail          string `json:"detail,omitempty"`
 }
 
 // ReleaseDriftItem reports commits landed on a repository branch after verification/staging.
@@ -2137,7 +2143,26 @@ type ResumeReleaseDeployRequest struct {
 
 // CreateReleaseRollbackRequest creates a rollback task in reverse deployment order using the saved rollback snapshot.
 type CreateReleaseRollbackRequest struct {
+	DeployTaskID       string   `json:"deployTaskId"`
+	Reason             string   `json:"reason,omitempty"`
+	IncludeRepos       []string `json:"includeRepos,omitempty"`       // empty = all recorded rollback entries
+	IncludeConfig      *bool    `json:"includeConfig,omitempty"`      // default true
+	GateBeforeRollback *bool    `json:"gateBeforeRollback,omitempty"` // default true: require manual confirmation of live baseline before rollback
+}
+
+// RunReleaseAutoRegressionRequest triggers read-only automated production regression for unchecked checklist items.
+type RunReleaseAutoRegressionRequest struct {
 	DeployTaskID string   `json:"deployTaskId"`
-	Reason       string   `json:"reason,omitempty"`
-	IncludeRepos []string `json:"includeRepos,omitempty"` // empty = all recorded rollback entries
+	CheckIDs     []string `json:"checkIds,omitempty"`   // empty = all unchecked auto_readonly items
+	SendToLive   *bool    `json:"sendToLive,omitempty"` // default true: inject into live/resumable deploy session if available
+}
+
+// RunReleaseAutoRegressionResult reports how auto-regression was dispatched.
+type RunReleaseAutoRegressionResult struct {
+	Mode          string `json:"mode"` // sent | created
+	TaskID        string `json:"taskId"`
+	Task          *Task  `json:"task,omitempty"`
+	TargetCount   int    `json:"targetCount"`
+	ManualSkipped int    `json:"manualSkipped"`
+	Message       string `json:"message,omitempty"`
 }

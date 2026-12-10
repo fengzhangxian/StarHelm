@@ -1353,16 +1353,19 @@ func TestReleaseVisualPipelineDriftGateResumeRollbackAndLiveScreenBackfill(t *te
 	}
 
 	// D) Regression: recording actualSec >= 5 on step completion MUST NOT deadlock SQLite UpdateTask+SetKV, and must persist median duration!
+	if rbTask.Release.PipelineSteps[0].ID != "rb_preflight" || !rbTask.Release.PipelineSteps[0].RequiresGate {
+		t.Fatalf("expected rollback task to start with gated rb_preflight step, got %+v", rbTask.Release.PipelineSteps[0])
+	}
 	startedEarlier := time.Now().UTC().Add(-15 * time.Second)
 	_, _ = st.UpdateTask(ctx, rbTask.ID, func(cur *domain.Task) (bool, error) {
-		cur.Release.PipelineSteps[0].Status = "running"
-		cur.Release.PipelineSteps[0].StartedAt = &startedEarlier
+		cur.Release.PipelineSteps[1].Status = "running"
+		cur.Release.PipelineSteps[1].StartedAt = &startedEarlier
 		return true, nil
 	})
 	doneCtx, doneCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer doneCancel()
 	if _, err := sched.UpdateReleaseStep(doneCtx, domain.UpdateReleaseStepRequest{
-		TaskID: rbTask.ID, StepID: rbTask.Release.PipelineSteps[0].ID, Status: "done",
+		TaskID: rbTask.ID, StepID: rbTask.Release.PipelineSteps[1].ID, Status: "done",
 	}); err != nil {
 		t.Fatalf("UpdateReleaseStep(done with actualSec>=15s) failed/deadlocked: %v", err)
 	}
@@ -1447,5 +1450,46 @@ func TestReleaseVisualPipelineDriftGateResumeRollbackAndLiveScreenBackfill(t *te
 	}
 	if reconciled.Release.OverdueStepID != "" || reconciled.Release.EstRemainingSec != 0 {
 		t.Fatalf("expected OverdueStepID='' and EstRemainingSec=0 after reconcile, got ov=%q rem=%d", reconciled.Release.OverdueStepID, reconciled.Release.EstRemainingSec)
+	}
+
+	// H) Checklist denoising + auto_readonly vs manual_write classification + live [REL_BASELINE] snapshot + RunReleaseAutoRegression mirroring!
+	noisyChk := buildVerifyChecklistItems(domain.ReleaseAnalysisResult{
+		VerifyChecklist: []string{
+			"测试流水线 iot-web-oona-aliyun-ack-test #124",
+			"单元测试与构建（独立 worktree 基线 origin/main）：",
+			"node --test tests/legacy/*.test.mjs: 269/269 全部通过",
+			"本地真实浏览器交互验收：驱动本地 mock 宿主实测",
+			"管理后台社区-标签核验模块：点击翻页后列表内容确实刷新切换",
+			"素材后台可正常新增和删除分类，删除后列表与前台一致",
+		},
+	})
+	if len(noisyChk) != 2 || noisyChk[0].Category != "auto_readonly" || noisyChk[1].Category != "manual_write" {
+		t.Fatalf("expected 2 clean classified checks (1 auto_readonly, 1 manual_write), got %+v", noisyChk)
+	}
+
+	// Live [REL_BASELINE] capture onto deploy task -> rollback prompt carries live image & pipeline & Apollo version!
+	sched.tryIngestReleasePipelineMarkers(ctx, dep.ID, "[REL_BASELINE:service:bffoona|image=registry.cn/bffoona:prod-20261209 pipeline=#22 commit="+shaPrev+"]\n[REL_BASELINE:config:bffoona|apollo_release=#371]\n")
+	depWithBase, _ := st.GetTask(ctx, dep.ID)
+	if depWithBase.Release.RollbackPlan[0].BaselineSource != "live_snapshot" || depWithBase.Release.RollbackPlan[0].PrevImage != "registry.cn/bffoona:prod-20261209" || depWithBase.Release.RollbackPlan[0].PrevPipelineRun != "#22" {
+		t.Fatalf("expected live rollback baseline captured, got %+v", depWithBase.Release.RollbackPlan)
+	}
+	rbLive, err := sched.CreateReleaseRollback(ctx, domain.CreateReleaseRollbackRequest{DeployTaskID: dep.ID, Reason: "验证实机基线回滚"})
+	if err != nil || !strings.Contains(rbLive.Description, "registry.cn/bffoona:prod-20261209") || !strings.Contains(rbLive.Description, "#22") || !strings.Contains(rbLive.Description, "bffoona:#371") {
+		t.Fatalf("expected rollback prompt to embed captured live baseline, err=%v desc=%s", err, rbLive.Description)
+	}
+
+	// RunReleaseAutoRegression targets only unchecked auto_readonly item & skips manual_write, and mirrors [REL_CHECK] back to parent deploy task!
+	_, _ = st.UpdateTask(ctx, dep.ID, func(cur *domain.Task) (bool, error) {
+		cur.Release.VerifyChecklist = noisyChk
+		return true, nil
+	})
+	autoRes, err := sched.RunReleaseAutoRegression(ctx, domain.RunReleaseAutoRegressionRequest{DeployTaskID: dep.ID})
+	if err != nil || autoRes == nil || autoRes.Mode != "created" || autoRes.TargetCount != 1 || autoRes.ManualSkipped != 1 || autoRes.Task == nil {
+		t.Fatalf("RunReleaseAutoRegression failed: res=%+v err=%v", autoRes, err)
+	}
+	sched.tryIngestReleasePipelineMarkers(ctx, autoRes.TaskID, "[REL_CHECK:done:chk_1|生产分页实测 200 无报错]\n")
+	depAfterMirror, _ := st.GetTask(ctx, dep.ID)
+	if !depAfterMirror.Release.VerifyChecklist[0].Checked || depAfterMirror.Release.VerifyChecklist[0].Status != "passed" || !strings.Contains(depAfterMirror.Release.VerifyChecklist[0].Evidence, "200") {
+		t.Fatalf("expected standalone regression [REL_CHECK:done] mirrored to parent deploy task, got %+v", depAfterMirror.Release.VerifyChecklist)
 	}
 }

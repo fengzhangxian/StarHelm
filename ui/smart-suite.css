@@ -4099,21 +4099,129 @@ body.has-open-modal .activity-pop {
 .sm-rel-pipe-pop .sm-rel-step-card {
   max-width: none;
 }
+.sm-rel-vcheck-pill.is-danger {
+  border-color: rgba(var(--danger-rgb, 248, 113, 113), 0.45);
+  background: rgba(var(--danger-rgb, 248, 113, 113), 0.14);
+  color: var(--danger, #f87171);
+}
+.sm-rel-vcheck-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+.sm-rel-vcheck-bar-l {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.sm-rel-vchk-fbtn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sm-rel-vchk-fbtn:hover {
+  color: var(--text-1);
+  background: rgba(255, 255, 255, 0.05);
+}
+.sm-rel-vchk-fbtn.active {
+  background: rgba(var(--accent-rgb, 99, 102, 241), 0.16);
+  color: var(--text-1);
+  font-weight: 600;
+}
+.sm-rel-vchk-fbtn.is-danger {
+  color: var(--danger, #f87171);
+}
+.sm-rel-vchk-stat {
+  font-size: 11px;
+  color: var(--text-3);
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
 .sm-rel-vcheck-list.is-pop {
   max-height: none;
   margin-top: 0;
   gap: 6px;
 }
 .sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item {
-  padding: 6px 9px;
-  border-radius: 7px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
   background: rgba(255, 255, 255, 0.035);
   border: 1px solid rgba(255, 255, 255, 0.06);
   line-height: 1.5;
-  transition: background 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
 .sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item:hover {
   background: rgba(255, 255, 255, 0.065);
+}
+.sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item.is-failed {
+  border-color: rgba(var(--danger-rgb, 248, 113, 113), 0.42);
+  background: rgba(var(--danger-rgb, 248, 113, 113), 0.08);
+}
+.sm-rel-vcheck-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sm-rel-vcheck-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sm-rel-vcheck-ev {
+  font-size: 11px;
+  color: var(--ok, #34d399);
+  opacity: 0.92;
+  word-break: break-word;
+}
+.sm-rel-vcheck-ev.is-danger {
+  color: var(--danger, #f87171);
+}
+.sm-rel-vchk-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sm-rel-vchk-tag.is-auto {
+  background: rgba(var(--accent-rgb, 99, 102, 241), 0.15);
+  color: var(--accent, #818cf8);
+}
+.sm-rel-vchk-tag.is-ok {
+  background: rgba(var(--ok-rgb, 52, 211, 153), 0.15);
+  color: var(--ok, #34d399);
+}
+.sm-rel-vchk-tag.is-warn {
+  background: rgba(var(--warn-rgb, 251, 191, 36), 0.16);
+  color: var(--warn, #fbbf24);
+}
+.sm-rel-vchk-tag.is-danger {
+  background: rgba(var(--danger-rgb, 248, 113, 113), 0.18);
+  color: var(--danger, #f87171);
+}
+.sm-rel-rb-ref {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-3);
+  word-break: break-all;
 }
 [data-mode="light"] .sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item {
   background: rgba(15, 23, 42, 0.03);
@@ -4121,6 +4229,9 @@ body.has-open-modal .activity-pop {
 }
 [data-mode="light"] .sm-rel-vcheck-list.is-pop .sm-rel-vcheck-item:hover {
   background: rgba(15, 23, 42, 0.055);
+}
+[data-mode="light"] .sm-rel-vchk-fbtn:hover {
+  background: rgba(15, 23, 42, 0.06);
 }
 
 @media (max-width: 1200px) {

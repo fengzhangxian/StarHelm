@@ -24,7 +24,8 @@ const releaseStepDurationsKVKey = "release_step_durations"
 var (
 	relANSICodeRe       = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	relStepMarkerRe     = regexp.MustCompile(`\[REL_STEP:(start|done|fail|gate|skip):([^\]|\r\n]+)(?:\|([^\]\r\n]*))?\]`)
-	relCheckMarkerRe    = regexp.MustCompile(`\[REL_CHECK:(done|undo):([^\]|\r\n]+)(?:\|([^\]\r\n]*))?\]`)
+	relCheckMarkerRe    = regexp.MustCompile(`\[REL_CHECK:(done|fail|manual|undo):([^\]|\r\n]+)(?:\|([^\]\r\n]*))?\]`)
+	relBaselineMarkerRe = regexp.MustCompile(`\[REL_BASELINE:(service|config|migration):([^\]|\r\n]+)\|([^\]\r\n]+)\]`)
 	relStepsHeaderRe    = regexp.MustCompile(`\b(\d+)\s*/\s*(\d+)\s+steps\b`)
 	relCountTokenRe     = regexp.MustCompile(`(\d+)\s*(?:个|条|项)`)
 	relToolBulletSkipRe = regexp.MustCompile(`^(?:Called|Explored|Ran|Used|Thought|Read|Wrote|Edited|Searched|Listed|Updated|Created|Deleted|Checked|Waiting|Running|Thinking)\b`)
@@ -255,16 +256,97 @@ func minInt(a, b int) int {
 	return b
 }
 
+// relIsNoiseVerifyPoint filters out dev/test-stage logs, section headers, and local test commands
+// that accidentally get copied from historical task summaries into a production regression checklist.
+func relIsNoiseVerifyPoint(txt string) bool {
+	s := strings.TrimSpace(txt)
+	if len([]rune(s)) < 4 {
+		return true
+	}
+	// Pure section headers ending in ":" or "："
+	if strings.HasSuffix(s, ":") || strings.HasSuffix(s, "：") {
+		return true
+	}
+	low := strings.ToLower(s)
+	noiseMarkers := []string{
+		"单元测试与构建",
+		"测试环境部署与实测",
+		"测试环境部署",
+		"在测试环境",
+		"测试流水线",
+		"aliyun-ack-test",
+		"node --test",
+		"go test ",
+		"mvn test",
+		"npm test",
+		"pytest",
+		"独立 worktree",
+		"本地真实浏览器",
+		"驱动本地 mock",
+		"本地 mock 宿主",
+		"mock 宿主",
+	}
+	for _, nm := range noiseMarkers {
+		if strings.Contains(low, nm) {
+			return true
+		}
+	}
+	return false
+}
+
+// relClassifyVerifyPoint tags a production regression item as safe read-only automated verification
+// ("auto_readonly") vs write/mutating business operation requiring human or test-account confirmation ("manual_write").
+func relClassifyVerifyPoint(txt string) string {
+	low := strings.ToLower(strings.TrimSpace(txt))
+	writeHints := []string{
+		"删除", "新增", "创建", "保存", "上传", "修改", "编辑", "排序操作",
+		"提交", "下单", "支付", "写入", "导入", "清空", "重置", "擦除",
+		"发布作品", "发布模板", "扣款", "退款", "发券", "推送消息",
+	}
+	for _, wh := range writeHints {
+		if strings.Contains(low, wh) {
+			// Exception: explicit read-only / log / non-mutation phrasing
+			if strings.Contains(low, "只读") || strings.Contains(low, "日志无报错") || strings.Contains(low, "查询接口") {
+				return "auto_readonly"
+			}
+			return "manual_write"
+		}
+	}
+	return "auto_readonly"
+}
+
 func buildVerifyChecklistItems(plan domain.ReleaseAnalysisResult) []domain.ReleaseVerifyCheckItem {
-	var out []domain.ReleaseVerifyCheckItem
-	for i, pt := range plan.VerifyChecklist {
+	var clean []string
+	var nonHeaderFallback []string
+	seen := map[string]bool{}
+	for _, pt := range plan.VerifyChecklist {
 		txt := strings.TrimSpace(pt)
 		if txt == "" {
 			continue
 		}
+		k := strings.ToLower(txt)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		if !strings.HasSuffix(txt, ":") && !strings.HasSuffix(txt, "：") && len([]rune(txt)) >= 4 {
+			nonHeaderFallback = append(nonHeaderFallback, txt)
+		}
+		if relIsNoiseVerifyPoint(txt) {
+			continue
+		}
+		clean = append(clean, txt)
+	}
+	if len(clean) == 0 && len(nonHeaderFallback) > 0 {
+		clean = nonHeaderFallback[:minInt(len(nonHeaderFallback), 6)]
+	}
+	out := make([]domain.ReleaseVerifyCheckItem, 0, len(clean))
+	for i, txt := range clean {
 		out = append(out, domain.ReleaseVerifyCheckItem{
-			ID:   fmt.Sprintf("chk_%d", i+1),
-			Text: txt,
+			ID:       fmt.Sprintf("chk_%d", i+1),
+			Text:     txt,
+			Category: relClassifyVerifyPoint(txt),
+			Status:   "pending",
 		})
 	}
 	return out
@@ -303,13 +385,19 @@ func buildRollbackPlanEntries(allTasks []domain.Task, plan domain.ReleaseAnalysi
 		if rn == "" || relIsNoiseRepoName(rn) {
 			continue
 		}
+		prevC := lastProdCommit[strings.ToLower(rn)]
+		src := "unknown"
+		if prevC != "" {
+			src = "release_history"
+		}
 		entries = append(entries, domain.ReleaseRollbackEntry{
-			Kind:       "service",
-			Name:       rn,
-			Branch:     rp.Branch,
-			PrevCommit: lastProdCommit[strings.ToLower(rn)],
-			NewCommit:  rp.LatestCommit,
-			Detail:     fmt.Sprintf("按逆序回退服务 %s 至上线前版本", rn),
+			Kind:           "service",
+			Name:           rn,
+			Branch:         rp.Branch,
+			PrevCommit:     prevC,
+			NewCommit:      rp.LatestCommit,
+			BaselineSource: src,
+			Detail:         fmt.Sprintf("按逆序回退服务 %s 至上线前版本", rn),
 		})
 	}
 	var allCfgs []string
@@ -320,9 +408,10 @@ func buildRollbackPlanEntries(allTasks []domain.Task, plan domain.ReleaseAnalysi
 	allCfgs = relDedupeStrings(allCfgs, 20)
 	if len(allCfgs) > 0 {
 		entries = append(entries, domain.ReleaseRollbackEntry{
-			Kind:   "config",
-			Name:   "配置中心 / Apollo",
-			Detail: strings.Join(allCfgs[:minInt(len(allCfgs), 6)], "；"),
+			Kind:           "config",
+			Name:           "配置中心 / Apollo",
+			BaselineSource: "unknown",
+			Detail:         strings.Join(allCfgs[:minInt(len(allCfgs), 6)], "；"),
 		})
 	}
 	var allMigs []string
@@ -333,9 +422,10 @@ func buildRollbackPlanEntries(allTasks []domain.Task, plan domain.ReleaseAnalysi
 	allMigs = relDedupeStrings(allMigs, 20)
 	if len(allMigs) > 0 {
 		entries = append(entries, domain.ReleaseRollbackEntry{
-			Kind:   "migration",
-			Name:   "SQL / 数据变更核查",
-			Detail: "确认是否需要保留兼容表结构或执行逆向回滚脚本：" + strings.Join(allMigs[:minInt(len(allMigs), 4)], "；"),
+			Kind:           "migration",
+			Name:           "SQL / 数据变更核查",
+			BaselineSource: "unknown",
+			Detail:         "确认是否需要保留兼容表结构或执行逆向回滚脚本（严禁盲目 DROP/DELETE）：" + strings.Join(allMigs[:minInt(len(allMigs), 4)], "；"),
 		})
 	}
 	return entries
@@ -343,14 +433,17 @@ func buildRollbackPlanEntries(allTasks []domain.Task, plan domain.ReleaseAnalysi
 
 func buildDeployMarkerInstructions(steps []domain.ReleasePipelineStep, checks []domain.ReleaseVerifyCheckItem, gateHighRisk bool) string {
 	var sb strings.Builder
-	sb.WriteString("\n\n## 发布流水线进度同步规范（请按步骤输出标记，星舵将实时可视化进度与预估剩余时间）\n")
+	sb.WriteString("\n\n## 发布流水线进度、基线快照与回归同步规范\n")
 	sb.WriteString("每开始、完成、卡点等待或失败某个步骤时，请单独输出一行标记：\n")
 	sb.WriteString("- 开始步骤：`[REL_STEP:start:<stepId>]`\n")
 	sb.WriteString("- 完成步骤：`[REL_STEP:done:<stepId>|简短结果]`\n")
 	sb.WriteString("- 失败报错：`[REL_STEP:fail:<stepId>|失败原因]`\n")
 	if gateHighRisk {
-		sb.WriteString("- **高危卡点**：遇到标记「需人工放行」的 SQL / 配置步骤时，请先输出变更预览与 `[REL_STEP:gate:<stepId>|待放行说明]` 并暂停，待用户确认放行后再执行。\n")
+		sb.WriteString("- **高危卡点**：遇到标记「需人工放行」的步骤时，请先输出变更预览与 `[REL_STEP:gate:<stepId>|待放行说明]` 并暂停，待用户确认放行后再执行。\n")
 	}
+	sb.WriteString("- **发前真实线上基线快照（供可靠回滚使用）**：在 `preflight` 阶段合入/发布前，请采集每个涉及服务当前生产运行镜像与上一成功流水线号、以及涉及 Apollo 应用的当前发布版本，逐条输出：\n")
+	sb.WriteString("  - `[REL_BASELINE:service:<服务名>|image=<当前生产镜像> pipeline=<上次成功流水线号> commit=<旧commit>]`\n")
+	sb.WriteString("  - `[REL_BASELINE:config:<应用名>|apollo_release=<当前发布ID>]`\n")
 	if len(steps) > 0 {
 		sb.WriteString("\n步骤 ID 清单：\n")
 		for _, st := range steps {
@@ -362,9 +455,16 @@ func buildDeployMarkerInstructions(steps []domain.ReleasePipelineStep, checks []
 		}
 	}
 	if len(checks) > 0 {
-		sb.WriteString("\n每完成一条线上回归验证时，请输出 `[REL_CHECK:done:<checkId>|验证证据]`：\n")
+		sb.WriteString("\n上线后请对以下回归项执行**只读自动验证**（严禁在生产环境执行新增/修改/删除/上传等写操作，不制造脏数据）：\n")
+		sb.WriteString("- 验证通过输出：`[REL_CHECK:done:<checkId>|简短实测证据]`\n")
+		sb.WriteString("- 发现异常输出：`[REL_CHECK:fail:<checkId>|异常现象]`\n")
+		sb.WriteString("- 涉及生产写操作需人工确认输出：`[REL_CHECK:manual:<checkId>|涉及写操作，建议人工确认]`\n")
 		for _, ch := range checks {
-			sb.WriteString(fmt.Sprintf("- `%s`：%s\n", ch.ID, ch.Text))
+			catTag := "（只读自动测）"
+			if ch.Category == "manual_write" {
+				catTag = "（写操作·勿改生产数据，标记 manual 交人工）"
+			}
+			sb.WriteString(fmt.Sprintf("- `%s`：%s %s\n", ch.ID, ch.Text, catTag))
 		}
 	}
 	return sb.String()
@@ -617,13 +717,94 @@ func (s *Scheduler) recordCompletedStepDurations(ctx context.Context, list []rel
 	}
 }
 
-// tryIngestReleasePipelineMarkers parses live [REL_STEP:...], [REL_CHECK:...], or native agent step checklists
-// from streaming output/terminal screens of deploy/rollback tasks without ever interrupting the running agent.
+func parseBaselineKV(spec string) (image, pipelineRun, commit, configVer string) {
+	for _, tok := range strings.Fields(spec) {
+		kv := strings.SplitN(tok, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(kv[0]))
+		v := strings.Trim(strings.TrimSpace(kv[1]), "`'\",;；")
+		if v == "" {
+			continue
+		}
+		switch k {
+		case "image", "img", "tag":
+			image = v
+		case "pipeline", "run", "flow":
+			pipelineRun = v
+		case "commit", "sha":
+			commit = v
+		case "apollo_release", "apollo", "config", "release", "ver", "version":
+			configVer = v
+		}
+	}
+	if image == "" && pipelineRun == "" && commit == "" && configVer == "" {
+		clean := strings.TrimSpace(spec)
+		if clean != "" {
+			image = clean
+		}
+	}
+	return
+}
+
+func applyCheckMatchesLocked(cur *domain.Task, checkMatches [][]string, now time.Time) bool {
+	if cur == nil || cur.Release == nil || len(checkMatches) == 0 {
+		return false
+	}
+	changed := false
+	for _, m := range checkMatches {
+		verb := strings.ToLower(strings.TrimSpace(m[1]))
+		cid := strings.TrimSpace(m[2])
+		ev := strings.TrimSpace(m[3])
+		for i := range cur.Release.VerifyChecklist {
+			ch := &cur.Release.VerifyChecklist[i]
+			if !strings.EqualFold(ch.ID, cid) && strconv.Itoa(i+1) != cid {
+				continue
+			}
+			nextChecked := ch.Checked
+			nextStatus := ch.Status
+			switch verb {
+			case "done":
+				nextChecked = true
+				nextStatus = "passed"
+			case "fail":
+				nextChecked = false
+				nextStatus = "failed"
+			case "manual":
+				nextChecked = false
+				nextStatus = "skipped_manual"
+			case "undo":
+				nextChecked = false
+				nextStatus = "pending"
+			}
+			if ch.Checked != nextChecked || ch.Status != nextStatus || (ev != "" && ch.Evidence != ev) {
+				ch.Checked = nextChecked
+				ch.Status = nextStatus
+				if ev != "" {
+					ch.Evidence = ev
+				}
+				if nextChecked {
+					tCopy := now
+					ch.CheckedAt = &tCopy
+				} else {
+					ch.CheckedAt = nil
+				}
+				changed = true
+			}
+			break
+		}
+	}
+	return changed
+}
+
+// tryIngestReleasePipelineMarkers parses live [REL_STEP:...], [REL_CHECK:...], [REL_BASELINE:...], or native agent step checklists
+// from streaming output/terminal screens of deploy/rollback/regression tasks without ever interrupting the running agent.
 func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID, text string) {
 	if s == nil || s.store == nil || strings.TrimSpace(taskID) == "" || strings.TrimSpace(text) == "" {
 		return
 	}
-	hasExplicit := strings.Contains(text, "[REL_STEP:") || strings.Contains(text, "[REL_CHECK:")
+	hasExplicit := strings.Contains(text, "[REL_STEP:") || strings.Contains(text, "[REL_CHECK:") || strings.Contains(text, "[REL_BASELINE:")
 	hasChecklistHint := strings.Contains(text, " steps") || strings.Contains(text, "✓ ") || strings.Contains(text, "● ") || strings.Contains(text, "○ ")
 	if !hasExplicit && !hasChecklistHint {
 		return
@@ -642,7 +823,7 @@ func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID,
 		if t.Release != nil {
 			dm = strings.ToLower(strings.TrimSpace(t.Release.DeployMode))
 		}
-		if dm != "deploy" && dm != "rollback" {
+		if dm != "deploy" && dm != "rollback" && dm != "regression" {
 			s.relTaskModeCache.Store(taskID, "none")
 			return
 		}
@@ -653,12 +834,13 @@ func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID,
 	if hasChecklistHint {
 		parsedScreen = parseLiveChecklistFromScreen(text)
 	}
-	var stepMatches, checkMatches [][]string
+	var stepMatches, checkMatches, baselineMatches [][]string
 	if hasExplicit {
 		stepMatches = relStepMarkerRe.FindAllStringSubmatch(text, -1)
 		checkMatches = relCheckMarkerRe.FindAllStringSubmatch(text, -1)
+		baselineMatches = relBaselineMarkerRe.FindAllStringSubmatch(text, -1)
 	}
-	if len(stepMatches) == 0 && len(checkMatches) == 0 && len(parsedScreen) < 2 {
+	if len(stepMatches) == 0 && len(checkMatches) == 0 && len(baselineMatches) == 0 && len(parsedScreen) < 2 {
 		return
 	}
 
@@ -682,6 +864,15 @@ func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID,
 		sigBuilder.WriteString(m[3])
 		sigBuilder.WriteByte(';')
 	}
+	for _, m := range baselineMatches {
+		sigBuilder.WriteString("B:")
+		sigBuilder.WriteString(m[1])
+		sigBuilder.WriteByte(':')
+		sigBuilder.WriteString(m[2])
+		sigBuilder.WriteByte(':')
+		sigBuilder.WriteString(m[3])
+		sigBuilder.WriteByte(';')
+	}
 	for _, ps := range parsedScreen {
 		sigBuilder.WriteString("P:")
 		sigBuilder.WriteString(ps.Status)
@@ -698,10 +889,14 @@ func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID,
 	stats := s.loadReleaseStepDurations(ctx)
 
 	var mutated bool
+	var mirrorDeployTaskID string
 	var completedDurs []relCompletedDuration
 	_, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Release == nil {
 			return false, nil
+		}
+		if cur.Release.DeployMode == "regression" && strings.TrimSpace(cur.Release.DeployTaskID) != "" {
+			mirrorDeployTaskID = strings.TrimSpace(cur.Release.DeployTaskID)
 		}
 		changed := false
 		for _, m := range stepMatches {
@@ -751,40 +946,77 @@ func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID,
 			case "skip":
 				nextStatus = "skipped"
 			}
-			if st.Status != nextStatus || (msg != "" && st.Message != msg) {
+			if st.Status != nextStatus || (msg != "" && st.Message != msg) || st.Source != "marker" {
 				st.Status = nextStatus
 				if msg != "" {
 					st.Message = msg
 				}
-				st.Source = "plan"
+				st.Source = "marker"
 				changed = true
 			}
 		}
-		for _, m := range checkMatches {
-			verb := strings.ToLower(strings.TrimSpace(m[1]))
-			cid := strings.TrimSpace(m[2])
-			ev := strings.TrimSpace(m[3])
-			want := verb == "done"
-			for i := range cur.Release.VerifyChecklist {
-				if strings.EqualFold(cur.Release.VerifyChecklist[i].ID, cid) || strconv.Itoa(i+1) == cid {
-					if cur.Release.VerifyChecklist[i].Checked != want || (ev != "" && cur.Release.VerifyChecklist[i].Evidence != ev) {
-						cur.Release.VerifyChecklist[i].Checked = want
-						if ev != "" {
-							cur.Release.VerifyChecklist[i].Evidence = ev
+		if applyCheckMatchesLocked(cur, checkMatches, now) {
+			changed = true
+		}
+		for _, m := range baselineMatches {
+			bKind := strings.ToLower(strings.TrimSpace(m[1]))
+			bName := strings.TrimSpace(m[2])
+			bSpec := strings.TrimSpace(m[3])
+			img, pipeRun, cmt, cfgVer := parseBaselineKV(bSpec)
+			matched := false
+			for i := range cur.Release.RollbackPlan {
+				rb := &cur.Release.RollbackPlan[i]
+				if bKind == "config" && rb.Kind == "config" {
+					matched = true
+				} else if strings.EqualFold(rb.Name, bName) {
+					matched = true
+				}
+				if matched {
+					if img != "" && rb.PrevImage != img {
+						rb.PrevImage = img
+						changed = true
+					}
+					if pipeRun != "" && rb.PrevPipelineRun != pipeRun {
+						rb.PrevPipelineRun = pipeRun
+						changed = true
+					}
+					if cmt != "" && rb.PrevCommit != cmt {
+						rb.PrevCommit = cmt
+						changed = true
+					}
+					if cfgVer != "" {
+						entryTxt := bName + ":" + cfgVer
+						if !strings.Contains(rb.PrevConfigVer, entryTxt) {
+							if rb.PrevConfigVer != "" {
+								rb.PrevConfigVer += "；" + entryTxt
+							} else {
+								rb.PrevConfigVer = entryTxt
+							}
+							changed = true
 						}
-						if want {
-							tCopy := now
-							cur.Release.VerifyChecklist[i].CheckedAt = &tCopy
-						} else {
-							cur.Release.VerifyChecklist[i].CheckedAt = nil
-						}
+					}
+					if rb.BaselineSource != "live_snapshot" {
+						rb.BaselineSource = "live_snapshot"
 						changed = true
 					}
 					break
 				}
 			}
+			if !matched && bName != "" && !relIsNoiseRepoName(bName) {
+				cur.Release.RollbackPlan = append(cur.Release.RollbackPlan, domain.ReleaseRollbackEntry{
+					Kind:            bKind,
+					Name:            bName,
+					PrevCommit:      cmt,
+					PrevImage:       img,
+					PrevPipelineRun: pipeRun,
+					PrevConfigVer:   cfgVer,
+					BaselineSource:  "live_snapshot",
+					Detail:          fmt.Sprintf("已采集发前实机基线：%s", bSpec),
+				})
+				changed = true
+			}
 		}
-		if len(parsedScreen) >= 2 {
+		if len(parsedScreen) >= 2 && cur.Release.DeployMode != "regression" {
 			if scChanged, durs := syncParsedScreenStepsLocked(cur, parsedScreen, stats, now); scChanged {
 				changed = true
 				completedDurs = append(completedDurs, durs...)
@@ -800,6 +1032,17 @@ func (s *Scheduler) tryIngestReleasePipelineMarkers(ctx context.Context, taskID,
 		}
 		return changed, nil
 	})
+	// Mirror regression checklist results from a standalone regression task back onto its parent deploy task!
+	if mirrorDeployTaskID != "" && len(checkMatches) > 0 {
+		_, _ = s.store.UpdateTask(ctx, mirrorDeployTaskID, func(parent *domain.Task) (bool, error) {
+			if applyCheckMatchesLocked(parent, checkMatches, now) {
+				parent.Release.UpdatedAt = now
+				mutated = true
+				return true, nil
+			}
+			return false, nil
+		})
+	}
 	if err == nil {
 		s.relLastMarkerSig.Store(taskID, sig)
 	}
@@ -821,6 +1064,14 @@ func relNeedsReleaseStepReconcile(t *domain.Task) bool {
 	}
 	for _, rb := range t.Release.RollbackPlan {
 		if rb.Kind == "service" && relIsNoiseRepoName(rb.Name) {
+			return true
+		}
+		if rb.BaselineSource == "" {
+			return true
+		}
+	}
+	for _, ch := range t.Release.VerifyChecklist {
+		if ch.Category == "" || (!ch.Checked && relIsNoiseVerifyPoint(ch.Text)) {
 			return true
 		}
 	}
@@ -898,9 +1149,44 @@ func reconcileReleasePipelineOnTaskIdleLocked(cur *domain.Task, now time.Time) (
 				changed = true
 				continue
 			}
+			if rb.BaselineSource == "" {
+				if rb.PrevImage != "" || rb.PrevPipelineRun != "" || rb.PrevConfigVer != "" {
+					rb.BaselineSource = "live_snapshot"
+				} else if rb.PrevCommit != "" {
+					rb.BaselineSource = "release_history"
+				} else {
+					rb.BaselineSource = "unknown"
+				}
+				changed = true
+			}
 			filteredRb = append(filteredRb, rb)
 		}
 		cur.Release.RollbackPlan = filteredRb
+	}
+	if len(cur.Release.VerifyChecklist) > 0 {
+		filteredChk := make([]domain.ReleaseVerifyCheckItem, 0, len(cur.Release.VerifyChecklist))
+		for _, ch := range cur.Release.VerifyChecklist {
+			if !ch.Checked && relIsNoiseVerifyPoint(ch.Text) {
+				changed = true
+				continue
+			}
+			if ch.Category == "" {
+				ch.Category = relClassifyVerifyPoint(ch.Text)
+				changed = true
+			}
+			if ch.Status == "" {
+				if ch.Checked {
+					ch.Status = "passed"
+				} else {
+					ch.Status = "pending"
+				}
+				changed = true
+			}
+			filteredChk = append(filteredChk, ch)
+		}
+		if len(filteredChk) > 0 {
+			cur.Release.VerifyChecklist = filteredChk
+		}
 	}
 
 	steps := cur.Release.PipelineSteps
@@ -1499,9 +1785,11 @@ func (s *Scheduler) UpdateReleaseStep(ctx context.Context, req domain.UpdateRele
 					ch.Evidence = ev
 				}
 				if *req.Checked {
+					ch.Status = "passed"
 					tCopy := now
 					ch.CheckedAt = &tCopy
 				} else {
+					ch.Status = "pending"
 					ch.CheckedAt = nil
 				}
 				changed = true
@@ -1666,7 +1954,153 @@ func (s *Scheduler) ResumeReleaseDeploy(ctx context.Context, req domain.ResumeRe
 	return &resumed, nil
 }
 
-// CreateReleaseRollback creates a reverse-order rollback task using the deploy task's saved rollback snapshot.
+// RunReleaseAutoRegression triggers strict read-only automated production verification for unchecked checklist items.
+// When the deploy task has a live or resumable session, it steers that session directly (preserving full deploy context);
+// otherwise it creates a linked read-only regression task whose [REL_CHECK] markers mirror back to the deploy task.
+func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.RunReleaseAutoRegressionRequest) (*domain.RunReleaseAutoRegressionResult, error) {
+	did := strings.TrimSpace(req.DeployTaskID)
+	if did == "" {
+		return nil, errors.New("deployTaskId 不能为空")
+	}
+	orig, err := s.store.GetTask(ctx, did)
+	if err != nil {
+		return nil, err
+	}
+	if orig == nil || orig.Release == nil {
+		return nil, errors.New("未找到对应的生产发布任务")
+	}
+	if len(orig.Release.VerifyChecklist) == 0 {
+		return nil, errors.New("当前发布单暂无可回归条目")
+	}
+
+	wantSet := map[string]bool{}
+	for _, cid := range req.CheckIDs {
+		if id := strings.TrimSpace(cid); id != "" {
+			wantSet[id] = true
+		}
+	}
+	var autoTargets []domain.ReleaseVerifyCheckItem
+	var manualSkipped []domain.ReleaseVerifyCheckItem
+	for _, ch := range orig.Release.VerifyChecklist {
+		if ch.Checked {
+			continue
+		}
+		if len(wantSet) > 0 && !wantSet[ch.ID] {
+			continue
+		}
+		cat := ch.Category
+		if cat == "" {
+			cat = relClassifyVerifyPoint(ch.Text)
+		}
+		if len(wantSet) == 0 && cat == "manual_write" {
+			manualSkipped = append(manualSkipped, ch)
+			continue
+		}
+		autoTargets = append(autoTargets, ch)
+	}
+	if len(autoTargets) == 0 {
+		if len(manualSkipped) > 0 {
+			return nil, fmt.Errorf("剩余 %d 项均涉及生产写操作（新增/修改/删除/上传），为防污染生产数据需人工使用测试账号确认", len(manualSkipped))
+		}
+		return nil, errors.New("所有可自动验证的回归项均已通过")
+	}
+
+	var sb strings.Builder
+	sb.WriteString("请对以下生产发布回归项执行**只读自动回归验收**（通过浏览器、生产只读接口、K8s Pod 日志或只读查询逐条验证）：\n\n")
+	sb.WriteString("### 安全红线\n")
+	sb.WriteString("1. **严禁在生产环境执行新增、修改、删除、上传、写入等变更操作**，不得制造脏数据。\n")
+	sb.WriteString("2. 每验证完一项，请单独输出一行标准标记供星舵自动打勾与留证：\n")
+	sb.WriteString("   - 通过：`[REL_CHECK:done:<checkId>|简短实测证据]`\n")
+	sb.WriteString("   - 异常：`[REL_CHECK:fail:<checkId>|具体报错或异常现象]`\n")
+	sb.WriteString("   - 若实测发现必须写数据才能验证：`[REL_CHECK:manual:<checkId>|涉及生产写操作，建议人工确认]`\n\n")
+	sb.WriteString(fmt.Sprintf("### 待自动验证清单（共 %d 项）\n", len(autoTargets)))
+	for _, ch := range autoTargets {
+		sb.WriteString(fmt.Sprintf("- `%s`：%s\n", ch.ID, ch.Text))
+	}
+	if len(manualSkipped) > 0 {
+		sb.WriteString(fmt.Sprintf("\n> 以下 %d 项涉及写操作已自动跳过（请勿在生产执行写入）：", len(manualSkipped)))
+		for i, ch := range manualSkipped {
+			if i > 0 {
+				sb.WriteString("；")
+			}
+			sb.WriteString(ch.ID)
+		}
+		sb.WriteString("\n")
+	}
+	prompt := sb.String()
+
+	sendToLive := true
+	if req.SendToLive != nil {
+		sendToLive = *req.SendToLive
+	}
+	canSteerLive := sendToLive && orig.SessionID != "" &&
+		(orig.Status == domain.StatusRunning || orig.Status == domain.StatusReview || orig.Status == domain.StatusNeedsMe || orig.Status == domain.StatusPaused)
+	if canSteerLive {
+		if _, tErr := s.SendTerminalInput(ctx, orig.ID, prompt, true, false, false); tErr == nil {
+			updated, _ := s.store.GetTask(ctx, orig.ID)
+			return &domain.RunReleaseAutoRegressionResult{
+				Mode:          "sent",
+				TaskID:        orig.ID,
+				Task:          updated,
+				TargetCount:   len(autoTargets),
+				ManualSkipped: len(manualSkipped),
+				Message:       fmt.Sprintf("已向当前发布会话发送 %d 项只读自动回归指令（跳过 %d 项写操作）", len(autoTargets), len(manualSkipped)),
+			}, nil
+		} else if sErr := s.SendSteer(ctx, orig.ID, prompt); sErr == nil {
+			updated, _ := s.store.GetTask(ctx, orig.ID)
+			return &domain.RunReleaseAutoRegressionResult{
+				Mode:          "sent",
+				TaskID:        orig.ID,
+				Task:          updated,
+				TargetCount:   len(autoTargets),
+				ManualSkipped: len(manualSkipped),
+				Message:       fmt.Sprintf("已向当前发布会话发送 %d 项只读自动回归指令（跳过 %d 项写操作）", len(autoTargets), len(manualSkipped)),
+			}, nil
+		}
+	}
+
+	now := time.Now().UTC()
+	regID := "loc_" + uuid.NewString()[:8]
+	regTask := domain.Task{
+		ID:          regID,
+		ExternalID:  regID,
+		Source:      domain.SourceLocal,
+		SourceLabel: "线上回归",
+		Title:       "线上只读回归：" + strings.TrimPrefix(orig.Title, "生产发布："),
+		Description: prompt,
+		Priority:    3,
+		RepoPath:    orig.RepoPath,
+		IsCodeTask:  false,
+		Tags:        []string{"线上回归", now.Format("01-02")},
+		Status:      domain.StatusInbox,
+		Phase:       "待派发",
+		Release: &domain.ReleaseRecord{
+			DeployMode:      "regression",
+			DeployTaskID:    orig.ID,
+			SourceTaskIDs:   append([]string(nil), orig.Release.SourceTaskIDs...),
+			Batch:           orig.Release.Batch,
+			VerifyChecklist: append([]domain.ReleaseVerifyCheckItem(nil), orig.Release.VerifyChecklist...),
+			UpdatedAt:       now,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.store.SaveTask(ctx, regTask); err != nil {
+		return nil, err
+	}
+	s.emit("state:changed", nil)
+	return &domain.RunReleaseAutoRegressionResult{
+		Mode:          "created",
+		TaskID:        regID,
+		Task:          &regTask,
+		TargetCount:   len(autoTargets),
+		ManualSkipped: len(manualSkipped),
+		Message:       fmt.Sprintf("已生成只读自动回归任务（%d 项自动测，%d 项写操作留人工）", len(autoTargets), len(manualSkipped)),
+	}, nil
+}
+
+// CreateReleaseRollback creates a reverse-order rollback task using the deploy task's saved rollback snapshot,
+// with a default high-risk preflight gate to confirm real live K8s/Apollo baseline before mutating production.
 func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.CreateReleaseRollbackRequest) (*domain.Task, error) {
 	did := strings.TrimSpace(req.DeployTaskID)
 	if did == "" {
@@ -1699,6 +2133,15 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 		rbPlan = buildRollbackPlanEntries(all, relSynthesizePlanFromTasks(linked))
 	}
 
+	includeCfg := true
+	if req.IncludeConfig != nil {
+		includeCfg = *req.IncludeConfig
+	}
+	gateBefore := true
+	if req.GateBeforeRollback != nil {
+		gateBefore = *req.GateBeforeRollback
+	}
+
 	includeSet := map[string]bool{}
 	for _, r := range req.IncludeRepos {
 		if k := strings.ToLower(strings.TrimSpace(r)); k != "" {
@@ -1707,7 +2150,13 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 	}
 	var filtered []domain.ReleaseRollbackEntry
 	for _, e := range rbPlan {
+		if e.Kind == "service" && relIsNoiseRepoName(e.Name) {
+			continue
+		}
 		if len(includeSet) > 0 && e.Kind == "service" && !includeSet[strings.ToLower(strings.TrimSpace(e.Name))] {
+			continue
+		}
+		if !includeCfg && (e.Kind == "config" || e.Kind == "migration") {
 			continue
 		}
 		filtered = append(filtered, e)
@@ -1716,8 +2165,21 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 	stats := s.loadReleaseStepDurations(ctx)
 	now := time.Now().UTC()
 	var rbSteps []domain.ReleasePipelineStep
+	preEst, preHist := estimateReleaseStepSec(stats, "preflight", "", "核对真实回滚基线与影响范围")
+	rbSteps = append(rbSteps, domain.ReleasePipelineStep{
+		ID:             "rb_preflight",
+		Kind:           "preflight",
+		Title:          "核对真实回滚基线与影响范围",
+		Detail:         "核验 K8s 当前运行镜像/云效上一成功流水线/Apollo 历史版本与表结构兼容性",
+		Status:         "pending",
+		RequiresGate:   gateBefore,
+		EstDurationSec: preEst,
+		EstFromHistory: preHist,
+		Source:         "plan",
+	})
 	for i, e := range filtered {
 		est, fromHist := estimateReleaseStepSec(stats, "rollback", e.Name, e.Name)
+		reqGate := gateBefore && (e.Kind == "config" || e.Kind == "migration")
 		rbSteps = append(rbSteps, domain.ReleasePipelineStep{
 			ID:             fmt.Sprintf("rb_%d_%s", i+1, relSafeStepSlug(e.Name)),
 			Kind:           "rollback",
@@ -1727,6 +2189,7 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 			Commit:         e.PrevCommit,
 			Detail:         e.Detail,
 			Status:         "pending",
+			RequiresGate:   reqGate,
 			EstDurationSec: est,
 			EstFromHistory: fromHist,
 			Source:         "plan",
@@ -1749,21 +2212,37 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		sb.WriteString("\n### 回滚原因\n" + reason + "\n")
 	}
+	sb.WriteString("\n### 回滚安全红线\n")
+	sb.WriteString("1. **先核实基线再执行**：先在 `rb_preflight` 核验每个服务当前 K8s 镜像、上一稳定版本镜像/云效流水线号以及 Apollo 发布版本；若启用了人工放行卡点，请先输出最终回滚目标清单并暂停等待人工确认。\n")
+	sb.WriteString("2. **数据库变更谨慎处理**：对已执行的生产 SQL 迁移，**严禁盲目执行 DROP TABLE / DROP COLUMN / DELETE** 等破坏性逆向操作；优先评估旧代码是否向前兼容新表结构，仅在确认必要且可逆时经人工放行执行。\n")
 	sb.WriteString("\n### 逆序回滚明细\n")
 	if len(filtered) == 0 {
-		sb.WriteString("- 暂无自动记录的历史版本快照，请根据原发布任务记录与 K8s/云效发布历史逐项回滚。\n")
+		sb.WriteString("- 暂无自动记录的历史版本快照，请根据原发布任务记录与 K8s/云效发布历史逐项核对基线并回滚。\n")
 	} else {
 		for i, e := range filtered {
-			verTxt := ""
+			var refs []string
+			if e.PrevImage != "" {
+				refs = append(refs, fmt.Sprintf("发前实机镜像：`%s`", e.PrevImage))
+			}
+			if e.PrevPipelineRun != "" {
+				refs = append(refs, fmt.Sprintf("上一成功流水线：`%s`", e.PrevPipelineRun))
+			}
+			if e.PrevConfigVer != "" {
+				refs = append(refs, fmt.Sprintf("发前配置版本：`%s`", e.PrevConfigVer))
+			}
 			if e.PrevCommit != "" {
-				verTxt = fmt.Sprintf("（回退目标：`%s` ← 本次：`%s`）", e.PrevCommit, e.NewCommit)
-			} else if e.NewCommit != "" {
-				verTxt = fmt.Sprintf("（需从云效/K8s 回退至 `%s` 的上一稳定版本）", e.NewCommit)
+				refs = append(refs, fmt.Sprintf("目标 commit：`%s` ← 本次：`%s`", e.PrevCommit, e.NewCommit))
+			} else if len(refs) == 0 && e.NewCommit != "" {
+				refs = append(refs, fmt.Sprintf("无历史快照，需从 K8s/云效查 `%s` 的上一稳定版本", e.NewCommit))
+			}
+			verTxt := ""
+			if len(refs) > 0 {
+				verTxt = "（" + strings.Join(refs, " · ") + "）"
 			}
 			sb.WriteString(fmt.Sprintf("%d. **%s**%s — %s\n", i+1, e.Name, verTxt, e.Detail))
 		}
 	}
-	sb.WriteString(buildDeployMarkerInstructions(rbSteps, nil, false))
+	sb.WriteString(buildDeployMarkerInstructions(rbSteps, nil, gateBefore))
 
 	rbID := "loc_" + uuid.NewString()[:8]
 	rbTask := domain.Task{
@@ -1786,6 +2265,7 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 			RollbackOfTaskID: orig.ID,
 			RollbackPlan:     filtered,
 			PipelineSteps:    rbSteps,
+			GateHighRisk:     gateBefore,
 			EstTotalSec:      estTot,
 			EstRemainingSec:  estRem,
 			UpdatedAt:        now,

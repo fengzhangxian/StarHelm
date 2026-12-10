@@ -3073,6 +3073,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": task, "snapshot": snap}, nil
 
+	case "runReleaseAutoRegression":
+		var req domain.RunReleaseAutoRegressionRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		res, err := s.sched.RunReleaseAutoRegression(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"result": res, "task": res.Task, "snapshot": snap}, nil
+
 	case "applyRoleProfile":
 		var p struct {
 			RoleProfile          string               `json:"roleProfile"`

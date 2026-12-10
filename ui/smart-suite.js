@@ -6689,6 +6689,7 @@
             <button type="button" class="icon-btn" data-sm-close-modal="smRelRollbackModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
           <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+            <div id="smRelRollbackNotice" class="sm-rel-drift-box is-warn" style="display:none"></div>
             <div class="s-field">
               <label for="smRelRollbackReason">回滚原因</label>
               <input id="smRelRollbackReason" type="text" class="native-input" placeholder="例如：核心接口 500 飙升 / 回归验证不通过" />
@@ -6696,6 +6697,10 @@
             <div class="s-field">
               <label>逆序回滚快照（勾选需要回滚的服务）</label>
               <div id="smRelRollbackList" class="sm-rel-promote-items"></div>
+            </div>
+            <div class="sm-rel-promote-opts">
+              <label class="sm-rel-chk"><input type="checkbox" id="smRelRollbackIncludeCfg" checked /> 包含配置中心 / SQL 变更核查</label>
+              <label class="sm-rel-chk"><input type="checkbox" id="smRelRollbackGate" checked /> 回滚前先人工确认基线与影响范围（推荐）</label>
             </div>
           </div>
           <div class="modal-ft" style="justify-content:flex-end;gap:8px">
@@ -7468,10 +7473,13 @@
     const list = Array.isArray(checks) ? checks : [];
     if (!list.length) return '';
     const doneCnt = list.filter(c => c.checked).length;
+    const failCnt = list.filter(c => c.status === 'failed').length;
     const allDone = doneCnt >= list.length;
+    const cls = failCnt > 0 ? ' is-danger' : (allDone ? ' is-ok' : '');
+    const lbl = failCnt > 0 ? `回归 ${doneCnt}/${list.length} · ${failCnt} 异常` : `回归 ${doneCnt}/${list.length}${allDone ? ' ✓' : ''}`;
     return `
-      <button type="button" class="sm-rel-vcheck-pill${allDone ? ' is-ok' : ''}" data-sm-rel-pipe-pop="checks|${esc(taskId)}" title="点击展开线上回归验收清单">
-        <span>回归 ${doneCnt}/${list.length}</span><span class="sm-rel-prog-caret">▾</span>
+      <button type="button" class="sm-rel-vcheck-pill${cls}" data-sm-rel-pipe-pop="checks|${esc(taskId)}" title="点击展开线上回归验收清单">
+        <span>${esc(lbl)}</span><span class="sm-rel-prog-caret">▾</span>
       </button>`;
   }
 
@@ -7490,25 +7498,68 @@
     const checks = Array.isArray(t?.release?.verifyChecklist) ? t.release.verifyChecklist : [];
     const eta = relComputeClientETA(steps, t?.st || '');
     const doneChecks = checks.filter(c => c.checked).length;
+    const failChecks = checks.filter(c => c.status === 'failed').length;
+    const autoChecks = checks.filter(c => c.category !== 'manual_write');
+    const autoDone = autoChecks.filter(c => c.checked).length;
+    const autoLeft = autoChecks.length - autoDone;
+    const manualCnt = checks.length - autoChecks.length;
     const activeTab = (tab === 'checks' && checks.length > 0) ? 'checks' : (steps.length > 0 ? 'steps' : 'checks');
     S.relPipePopTab = activeTab;
 
     const tabsHTML = `
       <div class="sm-rel-pop-tabs">
         ${steps.length ? `<button type="button" class="sm-rel-pop-tab${activeTab === 'steps' ? ' active' : ''}" data-sm-rel-pop-tab="steps">发布步骤 <span>${eta.completed}/${eta.total}</span></button>` : ''}
-        ${checks.length ? `<button type="button" class="sm-rel-pop-tab${activeTab === 'checks' ? ' active' : ''}" data-sm-rel-pop-tab="checks">回归清单 <span>${doneChecks}/${checks.length}</span></button>` : ''}
+        ${checks.length ? `<button type="button" class="sm-rel-pop-tab${activeTab === 'checks' ? ' active' : ''}" data-sm-rel-pop-tab="checks">回归清单 <span>${doneChecks}/${checks.length}${failChecks ? ` · ${failChecks} 异常` : ''}</span></button>` : ''}
       </div>`;
 
-    const bodyHTML = activeTab === 'checks'
-      ? `<div class="sm-rel-vcheck-list is-pop">
-          ${checks.map(c => `
-            <label class="sm-rel-vcheck-item${c.checked ? ' is-done' : ''}">
-              <input type="checkbox" data-sm-rel-vcheck-task="${esc(t.id)}" data-sm-rel-vcheck-id="${esc(c.id)}" ${c.checked ? 'checked' : ''} />
-              <span class="sm-rel-vcheck-txt">${esc(c.text)}</span>
-              ${c.evidence ? `<span class="sm-rel-vcheck-ev">${esc(c.evidence)}</span>` : ''}
-            </label>`).join('')}
-        </div>`
-      : relRenderStepsVisualHTML(t.id, steps, false, t?.st || '');
+    let bodyHTML = '';
+    if (activeTab === 'checks') {
+      const fMode = (S.relVcheckFilter === 'failed' && failChecks === 0) ? 'all' : (S.relVcheckFilter || 'all');
+      S.relVcheckFilter = fMode;
+      const filtered = checks.filter(c => {
+        if (fMode === 'pending') return !c.checked;
+        if (fMode === 'failed') return c.status === 'failed';
+        return true;
+      });
+      const canAutoRun = autoLeft > 0;
+      const barHTML = `
+        <div class="sm-rel-vcheck-bar">
+          <div class="sm-rel-vcheck-bar-l">
+            <button type="button" class="sm-rel-vchk-fbtn${fMode === 'all' ? ' active' : ''}" data-sm-rel-vcheck-filter="all">全部 ${checks.length}</button>
+            <button type="button" class="sm-rel-vchk-fbtn${fMode === 'pending' ? ' active' : ''}" data-sm-rel-vcheck-filter="pending">未测 ${checks.length - doneChecks}</button>
+            ${failChecks > 0 ? `<button type="button" class="sm-rel-vchk-fbtn is-danger${fMode === 'failed' ? ' active' : ''}" data-sm-rel-vcheck-filter="failed">异常 ${failChecks}</button>` : ''}
+            ${manualCnt > 0 ? `<span class="sm-rel-vchk-stat">只读 ${autoDone}/${autoChecks.length} · 人工 ${manualCnt}</span>` : ''}
+          </div>
+          <button type="button" class="btn sm-btn-xs primary" data-sm-rel-auto-regress="${esc(t.id)}" ${canAutoRun ? '' : 'disabled'} title="${canAutoRun ? '仅在生产执行只读验证并自动打勾，跳过写操作项' : '可自动验证的只读项已全部通过'}">${canAutoRun ? `⚡ 自动回归 (${autoLeft})` : '只读项已全过'}</button>
+        </div>`;
+      const itemsHTML = filtered.length
+        ? filtered.map(c => {
+            const isFailed = c.status === 'failed';
+            const isManual = c.category === 'manual_write' || c.status === 'skipped_manual';
+            const badge = isFailed
+              ? '<span class="sm-rel-vchk-tag is-danger">异常</span>'
+              : (c.checked
+                  ? '<span class="sm-rel-vchk-tag is-ok">已过</span>'
+                  : (isManual
+                      ? '<span class="sm-rel-vchk-tag is-warn" title="涉及生产写入/删除/上传，需人工使用测试账号确认">需人工</span>'
+                      : '<span class="sm-rel-vchk-tag is-auto">只读</span>'));
+            return `
+              <label class="sm-rel-vcheck-item${c.checked ? ' is-done' : ''}${isFailed ? ' is-failed' : ''}">
+                <input type="checkbox" data-sm-rel-vcheck-task="${esc(t.id)}" data-sm-rel-vcheck-id="${esc(c.id)}" ${c.checked ? 'checked' : ''} />
+                <div class="sm-rel-vcheck-main">
+                  <div class="sm-rel-vcheck-row">
+                    <span class="sm-rel-vcheck-txt">${esc(c.text)}</span>
+                    ${badge}
+                  </div>
+                  ${c.evidence ? `<div class="sm-rel-vcheck-ev${isFailed ? ' is-danger' : ''}">${esc(c.evidence)}</div>` : ''}
+                </div>
+              </label>`;
+          }).join('')
+        : '<div class="sm-muted" style="padding:14px 4px;text-align:center">当前筛选下无回归条目</div>';
+      bodyHTML = `${barHTML}<div class="sm-rel-vcheck-list is-pop">${itemsHTML}</div>`;
+    } else {
+      bodyHTML = relRenderStepsVisualHTML(t.id, steps, false, t?.st || '');
+    }
 
     return `
       <div class="sm-rel-pop-hd">
@@ -7540,6 +7591,7 @@
 
     S.relPipePopTaskId = taskId;
     S.relPipePopTab = tab || 'steps';
+    S.relVcheckFilter = 'all';
     const pop = document.createElement('div');
     pop.id = 'smRelPipePopover';
     pop.className = 'sm-rel-pipe-pop';
@@ -7547,11 +7599,11 @@
     document.body.appendChild(pop);
 
     const rect = anchorBtn.getBoundingClientRect();
-    const pw = Math.min(540, window.innerWidth - 24);
+    const pw = Math.min(580, window.innerWidth - 24);
     pop.style.width = `${pw}px`;
     const left = Math.min(window.innerWidth - pw - 12, Math.max(12, rect.left));
     let top = rect.bottom + 6;
-    const estH = Math.min(420, window.innerHeight * 0.62);
+    const estH = Math.min(460, window.innerHeight * 0.65);
     if (top + estH > window.innerHeight - 12 && rect.top - estH - 6 >= 12) {
       top = rect.top - estH - 6;
     }
@@ -7661,13 +7713,14 @@
 
   function renderReleasePipelineTaskBar(t) {
     const dm = String(t?.release?.deployMode || '').trim().toLowerCase();
-    if (dm !== 'verify' && dm !== 'deploy' && dm !== 'rollback') return '';
+    if (dm !== 'verify' && dm !== 'deploy' && dm !== 'rollback' && dm !== 'regression') return '';
     const allTasks = getTasks();
     const srcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
     const pendingCnt = srcIds.filter(id => allTasks.some(x => x.id === id && x.release?.stage === 'pending_prod')).length;
     const round = Math.max(1, Number(t.release?.verifyRound || 1));
     const isVerify = dm === 'verify';
     const isRollback = dm === 'rollback';
+    const isRegression = dm === 'regression';
     const deployId = String(t.release?.deployTaskId || '').trim();
     const verifyId = String(t.release?.verifyTaskId || '').trim();
     const rollbackId = String(t.release?.rollbackTaskId || '').trim();
@@ -7685,7 +7738,11 @@
     }
 
     const acts = [];
-    if (isVerify) {
+    if (isRegression) {
+      if (deployId) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(deployId)}">返回原发布单</button>`);
+      }
+    } else if (isVerify) {
       if (deployId) {
         acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(deployId)}">前往生产发布任务 →</button>`);
       } else if (t.st === 'review' || t.st === 'done') {
@@ -7713,13 +7770,13 @@
     }
     acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-open-panel="1">发版中心</button>`);
 
-    const progPill = !isVerify ? relRenderCompactProgressTriggerHTML(t.id, steps, t.st) : '';
+    const progPill = (!isVerify && !isRegression) ? relRenderCompactProgressTriggerHTML(t.id, steps, t.st) : '';
     const vchkPill = (!isVerify && !isRollback) ? relRenderCompactVcheckTriggerHTML(t.id, checks) : '';
     const pipeSig = relTaskPipeStructuralSig(t, pendingCnt);
     return `
       <div class="sm-rel-pipe-task-bar is-compact-row" data-sm-rel-task-pipe="${esc(t.id)}" data-pipe-sig="${esc(pipeSig)}">
         <div class="sm-rel-pipe-l">
-          ${isRollback ? '<span class="sm-rel-pill is-danger">生产回滚</span>' : relRenderPipeStepper(activeStep, round, isVerify || Boolean(verifyId))}
+          ${isRollback ? '<span class="sm-rel-pill is-danger">生产回滚</span>' : (isRegression ? '<span class="sm-rel-pill is-accent">线上只读回归</span>' : relRenderPipeStepper(activeStep, round, isVerify || Boolean(verifyId)))}
           <span class="sm-rel-pipe-meta">${pendingCnt}/${srcIds.length} 项${t.release?.batch ? ` · ${esc(t.release.batch)}` : ''}</span>
           ${progPill}
           ${vchkPill}
@@ -7731,7 +7788,7 @@
   function relTaskPipeStructuralSig(t, pendingCnt) {
     const r = t?.release || {};
     const stepSig = (r.pipelineSteps || []).map(st => `${st.id}:${st.status}:${st.actualSec || 0}:${st.gateApproved ? 1 : 0}:${st.message || ''}`).join(',');
-    const chkSig = (r.verifyChecklist || []).map(c => `${c.id}:${c.checked ? 1 : 0}:${c.evidence || ''}`).join(',');
+    const chkSig = (r.verifyChecklist || []).map(c => `${c.id}:${c.checked ? 1 : 0}:${c.status || ''}:${c.category || ''}:${c.evidence || ''}`).join(',');
     return `${t.st || ''}|${r.deployMode || ''}|${r.verifyRound || 0}|${r.verifyStatus || ''}|${r.deployTaskId || ''}|${r.rollbackTaskId || ''}|${pendingCnt}|${stepSig}|${chkSig}`;
   }
 
@@ -7841,15 +7898,50 @@
     if (metaEl) metaEl.textContent = `${plan.length} 项回滚条目${dt.release.batch ? ` · ${dt.release.batch}` : ''}`;
     const reasonEl = $('#smRelRollbackReason');
     if (reasonEl) reasonEl.value = '';
+    const incCfgEl = $('#smRelRollbackIncludeCfg');
+    if (incCfgEl) incCfgEl.checked = true;
+    const gateEl = $('#smRelRollbackGate');
+    if (gateEl) gateEl.checked = true;
+
+    const svcEntries = plan.filter(e => e.kind === 'service');
+    const unknownSvcs = svcEntries.filter(e => !e.prevImage && !e.prevPipelineRun && !e.prevCommit);
+    const noticeEl = $('#smRelRollbackNotice');
+    if (noticeEl) {
+      if (unknownSvcs.length > 0) {
+        noticeEl.style.display = '';
+        noticeEl.innerHTML = `<div class="sm-rel-drift-hd">⚠ ${unknownSvcs.length}/${svcEntries.length} 个服务暂无发前基线快照</div><div>回滚任务将在首个卡点由智能体现场核对 K8s 镜像与云效历史版本，经你人工确认后再执行回退。</div>`;
+      } else {
+        noticeEl.style.display = 'none';
+      }
+    }
+
     const listEl = $('#smRelRollbackList');
     if (listEl) {
       listEl.innerHTML = plan.length
-        ? plan.map((e, idx) => `
-            <label class="sm-rel-promote-item">
-              ${e.kind === 'service' ? `<input type="checkbox" data-sm-rel-rb-repo="${esc(e.name)}" checked />` : '<span class="sm-rel-promote-idx">•</span>'}
-              <span class="sm-rel-promote-idx">${idx + 1}.</span>
-              <span class="sm-rel-promote-name"><strong>${esc(e.name)}</strong>${e.prevCommit ? ` <code>${esc(e.prevCommit)}</code> ← <code>${esc(e.newCommit || '')}</code>` : (e.newCommit ? ` (原提交 <code>${esc(e.newCommit)}</code> 上一版)` : '')} — ${esc(e.detail || '')}</span>
-            </label>`).join('')
+        ? plan.map((e, idx) => {
+            const hasLive = Boolean(e.prevImage || e.prevPipelineRun || e.prevConfigVer || e.baselineSource === 'live_snapshot');
+            const hasHist = !hasLive && Boolean(e.prevCommit);
+            const srcBadge = hasLive
+              ? '<span class="sm-rel-vchk-tag is-ok">实机基线</span>'
+              : (hasHist
+                  ? '<span class="sm-rel-vchk-tag is-auto">历史提交</span>'
+                  : '<span class="sm-rel-vchk-tag is-warn">现场核验</span>');
+            const refParts = [];
+            if (e.prevImage) refParts.push(`镜像 <code>${esc(e.prevImage)}</code>`);
+            if (e.prevPipelineRun) refParts.push(`流水线 <code>${esc(e.prevPipelineRun)}</code>`);
+            if (e.prevConfigVer) refParts.push(`配置 <code>${esc(e.prevConfigVer)}</code>`);
+            if (e.prevCommit) refParts.push(`<code>${esc(e.prevCommit)}</code> ← <code>${esc(e.newCommit || '')}</code>`);
+            else if (!refParts.length && e.newCommit) refParts.push(`需查 <code>${esc(e.newCommit)}</code> 上一版`);
+            return `
+              <label class="sm-rel-promote-item">
+                ${e.kind === 'service' ? `<input type="checkbox" data-sm-rel-rb-repo="${esc(e.name)}" checked />` : '<span class="sm-rel-promote-idx">•</span>'}
+                <span class="sm-rel-promote-idx">${idx + 1}.</span>
+                <span class="sm-rel-promote-name">
+                  <strong>${esc(e.name)}</strong> ${srcBadge}
+                  ${refParts.length ? `<div class="sm-rel-rb-ref">${refParts.join(' · ')}</div>` : ''}
+                </span>
+              </label>`;
+          }).join('')
         : '<div class="sm-muted">将根据本次发布关联的工程和配置生成逆序回滚任务</div>';
     }
     openModal($('#smRelRollbackModal'));
@@ -8768,6 +8860,34 @@
       }
       return true;
     }
+    const vchkFilterBtn = target.closest('[data-sm-rel-vcheck-filter]');
+    if (vchkFilterBtn) {
+      S.relVcheckFilter = vchkFilterBtn.dataset.smRelVcheckFilter || 'all';
+      refreshReleasePipePopoverIfOpen();
+      return true;
+    }
+    const autoRegBtn = target.closest('[data-sm-rel-auto-regress]');
+    if (autoRegBtn) {
+      const did = autoRegBtn.dataset.smRelAutoRegress;
+      if (did) {
+        await runGuarded('relAutoReg:' + did, autoRegBtn, async () => {
+          try {
+            const res = await callBackend('runReleaseAutoRegression', { deployTaskId: did, sendToLive: true });
+            if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+            const info = res?.result || {};
+            closeReleasePipePopover();
+            toast(info.message || '已启动只读自动回归验证');
+            if (info.mode === 'created' && res?.task?.id) {
+              C()?.activatePanel?.('tasks');
+              C()?.openDispatchModal?.([res.task.id], '');
+            }
+          } catch (err) {
+            toast('启动自动回归失败：' + errMsg(err));
+          }
+        }, '启动中…');
+      }
+      return true;
+    }
     const openRbBtn = target.closest('[data-sm-rel-open-rollback]');
     if (openRbBtn) {
       closeReleaseFloatingMenus();
@@ -8780,13 +8900,15 @@
       const did = S.relRollbackDeployTaskId;
       const reason = String($('#smRelRollbackReason')?.value || '').trim();
       const includeRepos = [...document.querySelectorAll('#smRelRollbackList [data-sm-rel-rb-repo]:checked')].map(el => el.dataset.smRelRbRepo).filter(Boolean);
+      const includeConfig = Boolean($('#smRelRollbackIncludeCfg')?.checked ?? true);
+      const gateBeforeRollback = Boolean($('#smRelRollbackGate')?.checked ?? true);
       await runGuarded('relRollback:' + did, confirmRbBtn, async () => {
         try {
-          const res = await callBackend('createReleaseRollback', { deployTaskId: did, reason, includeRepos });
+          const res = await callBackend('createReleaseRollback', { deployTaskId: did, reason, includeRepos, includeConfig, gateBeforeRollback });
           if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
           closeModal($('#smRelRollbackModal'));
           const created = res?.task;
-          toast('已生成逆序回滚任务，请选择工位派发');
+          toast(gateBeforeRollback ? '已生成带基线确认卡点的逆序回滚任务，请选择工位派发' : '已生成逆序回滚任务，请选择工位派发');
           if (created?.id) {
             C()?.activatePanel?.('tasks');
             C()?.openDispatchModal?.([created.id], '');
