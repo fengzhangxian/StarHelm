@@ -5440,6 +5440,7 @@
     const pending = [];
     const released = [];
     let blockedCount = 0;
+    const pendingById = new Map();
     for (const t of tasks) {
       if (!t.release || !t.release.stage) continue;
       const item = {
@@ -5458,12 +5459,59 @@
       };
       if (t.release.stage === 'pending_prod') {
         pending.push(item);
+        pendingById.set(t.id, item);
         if (t.release.blocked) blockedCount++;
       } else if (t.release.stage === 'released_prod') {
         released.push(item);
       }
     }
-    return { pending, released, pendingCount: pending.length, blockedCount, overlapCount: 0, staleCount: 0 };
+    const pipelines = [];
+    for (const t of tasks) {
+      const dm = String(t.release?.deployMode || '').trim().toLowerCase();
+      if (dm !== 'verify' && dm !== 'deploy') continue;
+      if (t.st === 'cancelled' || t.st === 'archived') continue;
+      const srcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
+      let pendingSrc = 0;
+      let verifiedSrc = 0;
+      for (const sid of srcIds) {
+        const p = pendingById.get(sid);
+        if (p) {
+          pendingSrc++;
+          if (p.release?.verifiedByUser) verifiedSrc++;
+        }
+      }
+      const isActive = ['inbox', 'queued', 'running', 'needs_me', 'paused', 'review'].includes(t.st);
+      if (pendingSrc === 0 && !isActive) continue;
+      let vStatus = String(t.release?.verifyStatus || '').trim();
+      if (dm === 'verify') {
+        if (t.release?.deployTaskId || vStatus === 'promoted') vStatus = 'promoted';
+        else if (vStatus !== 'passed' && vStatus !== 'issues') vStatus = (t.st === 'review' || t.st === 'done') ? 'review' : 'running';
+      } else {
+        vStatus = t.st === 'done' ? 'done' : (t.st === 'review' ? 'review' : 'running');
+      }
+      const fullSum = String(t.release?.verifiedSummary || t.summary || '').trim();
+      pipelines.push({
+        taskId: t.id,
+        title: t.title,
+        deployMode: dm,
+        taskStatus: t.st,
+        phase: t.phase || '',
+        batch: t.release?.batch || '',
+        verifyRound: dm === 'verify' ? Math.max(1, Number(t.release?.verifyRound || 1)) : Number(t.release?.verifyRound || 0),
+        verifyStatus: vStatus,
+        verifyTaskId: t.release?.verifyTaskId || '',
+        deployTaskId: t.release?.deployTaskId || '',
+        sourceTaskIds: srcIds,
+        totalSourceCount: srcIds.length,
+        pendingSourceCount: pendingSrc,
+        verifiedSourceCount: verifiedSrc,
+        summary: mdPlain(fullSum.split(/\r?\n/).find(l => l.trim()) || '').slice(0, 140),
+        fullSummary: fullSum,
+        updatedAt: t.release?.updatedAt || t.updatedAt || '',
+      });
+    }
+    pipelines.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return { pending, released, pipelines: pipelines.slice(0, 8), pendingCount: pending.length, blockedCount, overlapCount: 0, staleCount: 0 };
   }
 
   function relCurrentData() {
@@ -5474,9 +5522,9 @@
     const tasks = snap?.tasks || [];
     const parts = [];
     for (const t of tasks) {
-      if (!t.release || !t.release.stage) continue;
+      if (!t.release || (!t.release.stage && !t.release.deployMode)) continue;
       const r = t.release;
-      parts.push(`${t.id}:${t.st}:${t.title}:${r.stage}:${r.blocked ? 1 : 0}:${r.batch || ''}:${r.updatedAt || ''}:${(r.repos || []).length}:${(r.configs || []).length}`);
+      parts.push(`${t.id}:${t.st}:${t.title}:${r.stage || ''}:${r.deployMode || ''}:${r.verifyStatus || ''}:${r.verifyRound || 0}:${r.deployTaskId || ''}:${r.blocked ? 1 : 0}:${r.verifiedByUser ? 1 : 0}:${r.batch || ''}:${r.updatedAt || ''}:${(r.repos || []).length}:${(r.configs || []).length}`);
     }
     return parts.join('|');
   }
@@ -6084,10 +6132,12 @@
     const expKey = [...S.relExpanded].sort().join(',');
     const colKey = [...S.relCollapsedGroups].sort().join(',');
     const archKey = archivesAll.map(a => `${a.version}:${a.updatedAt || ''}:${(a.conclusion || '').length}:${a.taskCount}`).join(',');
+    const pipelinesAll = Array.isArray(data.pipelines) ? data.pipelines : [];
+    const pipeKey = pipelinesAll.map(p => `${p.taskId}:${p.deployMode}:${p.taskStatus}:${p.verifyStatus}:${p.verifyRound}:${p.deployTaskId}:${p.pendingSourceCount}:${p.verifiedSourceCount}:${p.updatedAt || ''}`).join(',');
     const itemSig = arr => arr.map(it => `${it.taskId}:${it.title}:${it.release?.updatedAt || ''}:${it.release?.blocked ? 1 : 0}:${it.release?.blockedReason || ''}:${it.release?.refining ? 1 : 0}:${it.release?.verifiedByUser ? 1 : 0}:${(it.release?.extractWarnings || []).length}:${it.release?.batch || ''}:${it.release?.contributor || ''}:${it.staleCommits || 0}:${(it.overlaps || []).length}:${(it.origins || []).length}:${(it.release?.customChanges || []).length}:${(it.release?.repos || []).map(r => `${r.name}@${r.branch}@${r.commit || ''}@${r.aheadCommits || 0}@${r.driftWarning || ''}`).join(';')}`).join(',');
     const collabSig = `${S.relCollabOpen ? 1 : 0}:${S.relCollabLoading ? 1 : 0}:${S.relCollabColleagueOnly ? 1 : 0}:${S.relCollabIncludeAllRepos ? 1 : 0}:${S.relCollabDismissed.size}:${S.relCollabData?.scannedAt || ''}:${(S.relCollabData?.candidates || []).map(c => c.id).join(',')}`;
     const renderSig = [
-      S.relTab, S.relView, S.relSearch, S.relBatch, S.relFilter, S.relRefreshingGit ? 1 : 0, selKey, expKey, colKey, archKey, collabSig,
+      S.relTab, S.relView, S.relSearch, S.relBatch, S.relFilter, S.relRefreshingGit ? 1 : 0, selKey, expKey, colKey, archKey, pipeKey, collabSig,
       itemSig(pendingAll), itemSig(releasedAll),
     ].join('||');
     if (stage.querySelector('.sm-rel-panel') && renderSig === S.relRenderSig) {
@@ -6246,12 +6296,14 @@
     const existingActionBar = existingPanel?.querySelector('.sm-rel-action-bar');
     const existingBody = existingPanel?.querySelector('.sm-rel-body');
 
+    const pipelineStripHTML = isPendingTab ? relRenderPipelineStripHTML(pipelinesAll) : '';
+
     if (existingPanel && existingSearch && existingTabs && existingTail && existingActionBar && existingBody) {
       existingTabs.innerHTML = tabsHTML;
       existingTail.innerHTML = headerTailHTML;
       existingActionBar.className = `sm-rel-action-bar${isSelective ? ' is-selective' : ''}`;
       existingActionBar.innerHTML = actionBarHTML;
-      existingBody.innerHTML = `${collabPanelHTML}${archiveStripHTML}${bodyHTML}`;
+      existingBody.innerHTML = `${pipelineStripHTML}${collabPanelHTML}${archiveStripHTML}${bodyHTML}`;
       if (document.activeElement !== existingSearch && !S.imeComposing && existingSearch.value !== S.relSearch) {
         existingSearch.value = S.relSearch;
       }
@@ -6272,7 +6324,7 @@
 
           <div class="sm-rel-action-bar${isSelective ? ' is-selective' : ''}">${actionBarHTML}</div>
 
-          <div class="sm-rel-body">${collabPanelHTML}${archiveStripHTML}${bodyHTML}</div>
+          <div class="sm-rel-body">${pipelineStripHTML}${collabPanelHTML}${archiveStripHTML}${bodyHTML}</div>
         </div>`;
       if (prevScrollTop > 0) {
         const nextBody = stage.querySelector('.sm-rel-body');
@@ -6537,6 +6589,46 @@
             <div style="display:flex;gap:8px">
               <button type="button" class="btn" data-sm-close-modal="smRelBatchVerModal">取消</button>
               <button type="button" class="btn primary" id="smRelBatchVerConfirmBtn" data-sm-rel-confirm-batch-ver="1">确认修改</button>
+            </div>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+    }
+
+    if (!$('#smRelPromoteModal')) {
+      const m = document.createElement('div');
+      m.className = 'modal-layer';
+      m.id = 'smRelPromoteModal';
+      m.innerHTML = `
+        <div class="modal-box sm-rel-promote-box">
+          <div class="modal-hd">
+            <div class="sm-rel-promote-hd">
+              <h3 id="smRelPromoteTitle">同步核对结果并推进发布</h3>
+              <span class="sm-rel-pill is-accent" id="smRelPromoteMeta"></span>
+            </div>
+            <button type="button" class="icon-btn" data-sm-close-modal="smRelPromoteModal" aria-label="关闭">${SM_ICONS.close}</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <div class="s-field">
+              <label for="smRelPromoteConclusion">核对结论与最新修正（将同步带入生产发布任务）</label>
+              <textarea id="smRelPromoteConclusion" class="native-ta" style="min-height:110px" placeholder="确认最终仓库/分支/Commit、配置与 SQL 变更结论…"></textarea>
+            </div>
+            <div class="sm-rel-promote-opts">
+              <label class="sm-rel-opt-chk"><input type="checkbox" id="smRelPromoteRefreshGit" checked /><span>同步关联仓库最新 Git 分支与 Commit 快照</span></label>
+              <label class="sm-rel-opt-chk"><input type="checkbox" id="smRelPromoteMarkVer" checked /><span>将勾选待发项标为「已核对」</span></label>
+            </div>
+            <div class="s-field">
+              <label id="smRelPromoteItemsLbl">关联待发清单</label>
+              <div id="smRelPromoteItems" class="sm-rel-promote-items"></div>
+            </div>
+          </div>
+          <div class="modal-ft" style="justify-content:space-between">
+            <button type="button" class="btn" id="smRelPromoteReverifyBtn" data-sm-rel-promote-reverify="1">再核一轮</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn" data-sm-close-modal="smRelPromoteModal">取消</button>
+              <button type="button" class="btn" id="smRelPromoteSyncBtn" data-sm-rel-promote-sync="1">仅同步核对无误</button>
+              <button type="button" class="btn primary is-cta-ok" id="smRelPromoteDeployBtn" data-sm-rel-promote-deploy="1">同步并派发生产发布</button>
             </div>
           </div>
         </div>`;
@@ -7067,20 +7159,265 @@
     }, useAI ? 'AI 分析中…' : '生成中…');
   }
 
-  async function dispatchReleaseTask(mode, taskIds, btn) {
+  function relFindLatestVerifyForScope(scopeIds) {
+    const data = relCurrentData();
+    const pipes = Array.isArray(data.pipelines) ? data.pipelines : [];
+    const scopeSet = new Set(Array.isArray(scopeIds) ? scopeIds : []);
+    const candidates = pipes.filter(p => p.deployMode === 'verify' && p.verifyStatus !== 'promoted');
+    const score = p => {
+      let s = 0;
+      if (p.verifyStatus === 'passed') s += 300;
+      else if (p.verifyStatus === 'review') s += 200;
+      else if (p.verifyStatus === 'issues') s += 100;
+      if (scopeSet.size > 0 && Array.isArray(p.sourceTaskIds)) {
+        const hit = p.sourceTaskIds.filter(id => scopeSet.has(id)).length;
+        if (hit === 0) return -1;
+        s += Math.min(80, hit);
+      }
+      return s;
+    };
+    let best = null;
+    let bestScore = -1;
+    for (const p of candidates) {
+      const sc = score(p);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  function relRenderPipeStepper(activeStep, roundNum, hasVerify = true) {
+    const steps = [
+      { idx: 1, label: roundNum > 1 ? `核对 #${roundNum}` : (hasVerify ? '核对' : '未前置核对') },
+      { idx: 2, label: '同步清单' },
+      { idx: 3, label: '发布生产' },
+      { idx: 4, label: '标记已发' },
+    ];
+    return `<div class="sm-rel-pipe-steps">${steps.map((st, i) => {
+      const cls = st.idx < activeStep ? 'is-done' : (st.idx === activeStep ? 'is-active' : '');
+      return `${i > 0 ? '<span class="sm-rel-pipe-arrow">›</span>' : ''}<span class="sm-rel-pipe-step ${cls}"><i class="sm-rel-pipe-dot"></i>${esc(st.label)}</span>`;
+    }).join('')}</div>`;
+  }
+
+  function relRenderPipelineStripHTML(pipelines) {
+    const list = Array.isArray(pipelines) ? pipelines : [];
+    if (!list.length) return '';
+    // Prefer an active deploy run if present, otherwise the newest verify run
+    const primary = list.find(p => p.deployMode === 'deploy' && p.taskStatus !== 'done')
+      || list.find(p => p.deployMode === 'verify' && p.verifyStatus !== 'promoted')
+      || list[0];
+    if (!primary) return '';
+
+    const isVerify = primary.deployMode === 'verify';
+    const round = Math.max(1, Number(primary.verifyRound || 1));
+    let activeStep = 1;
+    let badgeTone = 'is-accent';
+    let badgeText = '核对中';
+    if (isVerify) {
+      if (primary.verifyStatus === 'promoted') { activeStep = 3; badgeTone = 'is-ok'; badgeText = '已推进发布'; }
+      else if (primary.verifyStatus === 'passed') { activeStep = 2; badgeTone = 'is-ok'; badgeText = '核对通过'; }
+      else if (primary.verifyStatus === 'issues') { activeStep = 1; badgeTone = 'is-warn'; badgeText = '待修复再核'; }
+      else if (primary.verifyStatus === 'review') { activeStep = 2; badgeTone = 'is-warn'; badgeText = '核对待确认'; }
+      else { activeStep = 1; badgeTone = 'is-accent'; badgeText = primary.taskStatus === 'inbox' ? '待派发核对' : '核对中'; }
+    } else {
+      activeStep = primary.taskStatus === 'done' ? 4 : 3;
+      badgeTone = primary.taskStatus === 'review' ? 'is-warn' : (primary.taskStatus === 'done' ? 'is-ok' : 'is-accent');
+      badgeText = primary.taskStatus === 'review' ? '发布待验收' : (primary.taskStatus === 'done' ? '发布已完成' : (primary.taskStatus === 'inbox' ? '待派发发布' : '发布执行中'));
+    }
+
+    const acts = [];
+    if (isVerify) {
+      if (primary.deployTaskId) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(primary.deployTaskId)}">查看发布任务</button>`);
+      } else if (primary.verifyStatus === 'review' || primary.verifyStatus === 'passed' || primary.verifyStatus === 'issues') {
+        acts.push(`<button type="button" class="btn sm-btn-xs" data-sm-jump-task="${esc(primary.taskId)}">查看核对</button>`);
+        acts.push(`<button type="button" class="btn sm-btn-xs" data-sm-rel-reverify="${esc(primary.taskId)}">再核一轮</button>`);
+        acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-open-promote="${esc(primary.taskId)}">${primary.verifyStatus === 'passed' ? '按核对结果发布' : '核对无误 · 推进发布'}</button>`);
+      } else {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(primary.taskId)}">查看核对任务</button>`);
+      }
+    } else {
+      if (primary.verifyTaskId) {
+        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(primary.verifyTaskId)}">核对记录 #${Math.max(1, Number(primary.verifyRound || 1))}</button>`);
+      }
+      acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(primary.taskId)}">查看发布任务</button>`);
+    }
+
+    const scopeTxt = `${primary.pendingSourceCount || primary.totalSourceCount || 0} 项${primary.batch ? ` · ${primary.batch}` : ''}`;
+    return `
+      <div class="sm-rel-pipe-strip" data-sm-rel-pipe-task="${esc(primary.taskId)}">
+        <div class="sm-rel-pipe-row">
+          <div class="sm-rel-pipe-l">
+            ${relRenderPipeStepper(activeStep, round, isVerify || Boolean(primary.verifyTaskId))}
+            <span class="sm-rel-pill ${badgeTone}">${esc(badgeText)}</span>
+            <span class="sm-rel-pipe-meta">${esc(scopeTxt)}</span>
+          </div>
+          <div class="sm-rel-pipe-r">${acts.join('')}</div>
+        </div>
+        ${primary.summary ? `<div class="sm-rel-pipe-snip" title="${esc(primary.summary)}">${esc(primary.summary)}</div>` : ''}
+      </div>`;
+  }
+
+  function renderReleasePipelineTaskBar(t) {
+    const dm = String(t?.release?.deployMode || '').trim().toLowerCase();
+    if (dm !== 'verify' && dm !== 'deploy') return '';
+    const allTasks = getTasks();
+    const srcIds = Array.isArray(t.release?.sourceTaskIds) ? t.release.sourceTaskIds : [];
+    const pendingCnt = srcIds.filter(id => allTasks.some(x => x.id === id && x.release?.stage === 'pending_prod')).length;
+    const round = Math.max(1, Number(t.release?.verifyRound || 1));
+    const isVerify = dm === 'verify';
+    const deployId = String(t.release?.deployTaskId || '').trim();
+    const verifyId = String(t.release?.verifyTaskId || '').trim();
+
+    let activeStep = 1;
+    if (isVerify) {
+      if (deployId || t.release?.verifyStatus === 'promoted') activeStep = 3;
+      else if (t.release?.verifyStatus === 'passed' || t.st === 'review' || t.st === 'done') activeStep = 2;
+      else activeStep = 1;
+    } else {
+      activeStep = (t.st === 'done' && pendingCnt === 0) ? 4 : 3;
+    }
+
+    const acts = [];
+    if (isVerify) {
+      if (deployId) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary" data-sm-jump-task="${esc(deployId)}">前往生产发布任务 →</button>`);
+      } else if (t.st === 'review' || t.st === 'done') {
+        acts.push(`<button type="button" class="btn sm-btn-xs" data-sm-rel-reverify="${esc(t.id)}">再核一轮</button>`);
+        acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-sm-rel-open-promote="${esc(t.id)}">核对无误 · 推进发布</button>`);
+      }
+    } else {
+      if (verifyId) {
+        acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-jump-task="${esc(verifyId)}">查看第 ${round} 轮核对</button>`);
+      }
+      if (t.st === 'review' && pendingCnt > 0) {
+        acts.push(`<button type="button" class="btn sm-btn-xs primary is-cta-ok" data-open-close-task="${esc(t.id)}">验收并标记已发 (${pendingCnt})</button>`);
+      }
+    }
+    acts.push(`<button type="button" class="sm-rel-text-btn" data-sm-rel-open-panel="1">发版中心</button>`);
+
+    return `
+      <div class="sm-rel-pipe-task-bar" data-sm-rel-task-pipe="${esc(t.id)}">
+        <div class="sm-rel-pipe-l">
+          ${relRenderPipeStepper(activeStep, round, isVerify || Boolean(verifyId))}
+          <span class="sm-rel-pipe-meta">关联 ${pendingCnt}/${srcIds.length} 项待发${t.release?.batch ? ` · ${esc(t.release.batch)}` : ''}</span>
+        </div>
+        <div class="sm-rel-pipe-r">${acts.join('')}</div>
+      </div>`;
+  }
+
+  function openReleasePromoteModal(verifyTaskId) {
+    ensureReleaseModals();
+    const vid = String(verifyTaskId || '').trim();
+    const vt = getTasks().find(x => x.id === vid);
+    if (!vt || vt.release?.deployMode !== 'verify') {
+      toast('未找到对应的发版核对任务');
+      return;
+    }
+    S.relPromoteVerifyTaskId = vid;
+    const round = Math.max(1, Number(vt.release?.verifyRound || 1));
+    const srcIds = Array.isArray(vt.release?.sourceTaskIds) ? vt.release.sourceTaskIds : [];
+    const allTasks = getTasks();
+    const linkedPending = srcIds
+      .map(id => allTasks.find(x => x.id === id))
+      .filter(x => x && x.release?.stage === 'pending_prod' && !x.release?.blocked);
+
+    const metaEl = $('#smRelPromoteMeta');
+    if (metaEl) metaEl.textContent = `第 ${round} 轮 · ${linkedPending.length} 项待发${vt.release?.batch ? ` · ${vt.release.batch}` : ''}`;
+    const ta = $('#smRelPromoteConclusion');
+    if (ta) ta.value = String(vt.release?.verifiedSummary || vt.summary || '').trim();
+    const rg = $('#smRelPromoteRefreshGit');
+    if (rg) rg.checked = true;
+    const mv = $('#smRelPromoteMarkVer');
+    if (mv) mv.checked = true;
+    const lbl = $('#smRelPromoteItemsLbl');
+    if (lbl) lbl.textContent = `本次同步与发布的关联待发项（${linkedPending.length} 项）`;
+    const listEl = $('#smRelPromoteItems');
+    if (listEl) {
+      listEl.innerHTML = linkedPending.length
+        ? linkedPending.map((it, idx) => `
+            <label class="sm-rel-promote-item">
+              <input type="checkbox" data-sm-rel-promote-id="${esc(it.id)}" checked />
+              <span class="sm-rel-promote-idx">${idx + 1}.</span>
+              <span class="sm-rel-promote-name" title="${esc(it.title)}">${esc(it.title)}</span>
+              ${it.release?.verifiedByUser ? '<span class="sm-rel-pill is-ok">已核对</span>' : '<span class="sm-rel-pill is-warn">待核对</span>'}
+            </label>`).join('')
+        : '<div class="sm-muted">关联的待发项均已发布或暂无可推进项</div>';
+    }
+    openModal($('#smRelPromoteModal'));
+  }
+
+  async function submitReleaseVerifySync(actionMode, btn, explicitVerifyId = '') {
+    const vid = String(explicitVerifyId || S.relPromoteVerifyTaskId || '').trim();
+    if (!vid) return;
+    const isModal = !explicitVerifyId && $('#smRelPromoteModal')?.classList.contains('open');
+    const conclusion = isModal ? String($('#smRelPromoteConclusion')?.value || '').trim() : '';
+    const refreshGitSnapshots = isModal ? Boolean($('#smRelPromoteRefreshGit')?.checked) : true;
+    const markSourcesVerified = isModal ? Boolean($('#smRelPromoteMarkVer')?.checked) : true;
+    const sourceTaskIds = isModal
+      ? [...document.querySelectorAll('#smRelPromoteItems [data-sm-rel-promote-id]:checked')].map(el => el.dataset.smRelPromoteId).filter(Boolean)
+      : [];
+    if (isModal && actionMode !== 'reverify' && sourceTaskIds.length === 0) {
+      toast('请至少勾选 1 个关联待发项');
+      return;
+    }
+    const payload = {
+      verifyTaskId: vid,
+      outcome: actionMode === 'reverify' ? 'issues' : 'passed',
+      conclusion,
+      sourceTaskIds,
+      refreshGitSnapshots,
+      markSourcesVerified,
+      createDeployTask: actionMode === 'deploy',
+      createReverifyTask: actionMode === 'reverify',
+      useAi: false,
+    };
+    const loadingText = actionMode === 'deploy' ? '同步并生成发布任务…' : (actionMode === 'reverify' ? '生成复核任务…' : '同步中…');
+    await runGuarded('relSyncVerify:' + actionMode, btn, async () => {
+      try {
+        const res = await callBackend('syncReleaseVerifyResult', payload);
+        if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
+        if (isModal) closeModal($('#smRelPromoteModal'));
+        await loadReleaseCenter(false);
+        const r = res?.result || {};
+        if (actionMode === 'deploy' && r.nextTask?.id) {
+          toast(`已同步 ${r.syncedCount || 0} 项核对结果并生成「生产发布任务」`);
+          C()?.activatePanel?.('tasks');
+          C()?.openDispatchModal?.([r.nextTask.id], '');
+        } else if (actionMode === 'reverify' && r.nextTask?.id) {
+          toast(`已生成第 ${r.nextTask.release?.verifyRound || 2} 轮「发版前核对任务」`);
+          C()?.activatePanel?.('tasks');
+          C()?.openDispatchModal?.([r.nextTask.id], '');
+        } else {
+          toast(`已同步 ${r.syncedCount || 0} 项清单为「已核对」${r.refreshedRepoCount ? `（刷新 ${r.refreshedRepoCount} 处最新提交）` : ''}`);
+        }
+      } catch (err) {
+        toast('同步失败：' + errMsg(err));
+      }
+    }, loadingText);
+  }
+
+  async function dispatchReleaseTask(mode, taskIds, btn, fromVerifyTaskId = '') {
     await runGuarded('relDispatch:' + mode, btn, async () => {
       try {
         const scopeIds = Array.isArray(taskIds) ? taskIds : relCurrentScopeTaskIds();
-        const res = await callBackend('createReleaseDeployTask', {
+        const payload = {
           taskIds: scopeIds,
           mode: mode === 'deploy' ? 'deploy' : 'verify',
           batch: (S.relBatch && S.relBatch !== 'all') ? S.relBatch : '',
           useAi: false,
-        });
+        };
+        if (fromVerifyTaskId) payload.fromVerifyTaskId = fromVerifyTaskId;
+        const res = await callBackend('createReleaseDeployTask', payload);
         if (res?.snapshot) C()?.setSnapshot?.(res.snapshot);
         closeModal($('#smRelAnalysisModal'));
         const created = res?.task;
-        toast(mode === 'deploy' ? '已生成「生产发布执行任务」，请选择工位派发' : '已生成「发版前核对任务」，请选择工位派发');
+        const roundTag = (mode === 'verify' && created?.release?.verifyRound > 1) ? `（第 ${created.release.verifyRound} 轮）` : '';
+        toast(mode === 'deploy'
+          ? (fromVerifyTaskId ? '已同步核对结果并生成「生产发布任务」，请选择工位派发' : '已生成「生产发布执行任务」，请选择工位派发')
+          : `已生成「发版前核对任务${roundTag}」，请选择工位派发`);
         if (created?.id) {
           C()?.activatePanel?.('tasks');
           C()?.openDispatchModal?.([created.id], '');
@@ -7275,17 +7612,20 @@
     const wasOpen = Boolean($('#smRelExecMenu'));
     closeReleaseFloatingMenus();
     if (wasOpen || !anchorBtn) return;
+    const scopeIds = relCurrentScopeTaskIds();
+    const matchedVerify = relFindLatestVerifyForScope(scopeIds);
+    const prevRound = matchedVerify ? Math.max(1, Number(matchedVerify.verifyRound || 1)) : 0;
     const pop = document.createElement('div');
     pop.id = 'smRelExecMenu';
     pop.className = 'sm-rel-float-menu is-wide';
     pop.innerHTML = `
-      <button type="button" class="sm-rel-menu-item is-rich" data-sm-rel-dispatch="verify">
-        <strong>派发只读核对</strong>
-        <span>检查分支、配置与冲突，不改动生产环境</span>
+      <button type="button" class="sm-rel-menu-item is-rich" data-sm-rel-dispatch="verify" ${matchedVerify ? `data-sm-rel-from-verify="${esc(matchedVerify.taskId)}"` : ''}>
+        <strong>${matchedVerify ? `① 再核一轮（第 ${prevRound + 1} 轮）` : '① 派发发版核对'}</strong>
+        <span>${matchedVerify ? `带入第 ${prevRound} 轮结论复核修复项与最新分支` : '核验分支、配置、SQL 与冲突，不改生产'}</span>
       </button>
-      <button type="button" class="sm-rel-menu-item is-rich" data-sm-rel-dispatch="deploy">
-        <strong>派发生产发布</strong>
-        <span>按归并顺序执行发布并输出回归检查</span>
+      <button type="button" class="sm-rel-menu-item is-rich" data-sm-rel-dispatch="deploy" ${matchedVerify ? `data-sm-rel-from-verify="${esc(matchedVerify.taskId)}"` : ''}>
+        <strong>② 派发生产发布</strong>
+        <span>${matchedVerify ? `自动继承第 ${prevRound} 轮核对结论并同步最新提交` : '按归并顺序执行发布并输出回归检查'}</span>
       </button>
     `;
     document.body.appendChild(pop);
@@ -7813,15 +8153,48 @@
       toast(kind === 'ann' ? '已复制群发通告文案' : '已复制技术发版单 Markdown');
       return true;
     }
+    const openPromoteBtn = target.closest('[data-sm-rel-open-promote]');
+    if (openPromoteBtn) {
+      closeReleaseFloatingMenus();
+      openReleasePromoteModal(openPromoteBtn.dataset.smRelOpenPromote);
+      return true;
+    }
+    const reverifyBtn = target.closest('[data-sm-rel-reverify]');
+    if (reverifyBtn) {
+      closeReleaseFloatingMenus();
+      await submitReleaseVerifySync('reverify', reverifyBtn, reverifyBtn.dataset.smRelReverify);
+      return true;
+    }
+    const promSyncBtn = target.closest('[data-sm-rel-promote-sync]');
+    if (promSyncBtn) {
+      await submitReleaseVerifySync('sync', promSyncBtn);
+      return true;
+    }
+    const promDeployBtn = target.closest('[data-sm-rel-promote-deploy]');
+    if (promDeployBtn) {
+      await submitReleaseVerifySync('deploy', promDeployBtn);
+      return true;
+    }
+    const promReverBtn = target.closest('[data-sm-rel-promote-reverify]');
+    if (promReverBtn) {
+      await submitReleaseVerifySync('reverify', promReverBtn);
+      return true;
+    }
+    if (target.closest('[data-sm-rel-open-panel]')) {
+      C()?.activatePanel?.('releases');
+      return true;
+    }
     const dispBtn = target.closest('[data-sm-rel-dispatch]');
     if (dispBtn) {
       closeReleaseFloatingMenus();
-      await dispatchReleaseTask(dispBtn.dataset.smRelDispatch, null, dispBtn);
+      await dispatchReleaseTask(dispBtn.dataset.smRelDispatch, null, dispBtn, dispBtn.dataset.smRelFromVerify || '');
       return true;
     }
     const anaDispBtn = target.closest('[data-sm-rel-ana-dispatch]');
     if (anaDispBtn) {
-      await dispatchReleaseTask(anaDispBtn.dataset.smRelAnaDispatch, S.relAnalysis?.selectedTaskIds || null, anaDispBtn);
+      const ids = S.relAnalysis?.selectedTaskIds || null;
+      const mv = relFindLatestVerifyForScope(ids || relCurrentScopeTaskIds());
+      await dispatchReleaseTask(anaDispBtn.dataset.smRelAnaDispatch, ids, anaDispBtn, mv?.taskId || '');
       return true;
     }
     if (target.closest('[data-sm-rel-ana-mark]')) {
@@ -8050,6 +8423,7 @@
     addQuickCaptureFilePaths,
     renderSwimlanePanel,
     renderReleaseCenterPanel,
+    renderReleasePipelineTaskBar,
     loadReleaseCenter,
     closeReleaseExtractPopover,
     handleReleaseManifestFiles,

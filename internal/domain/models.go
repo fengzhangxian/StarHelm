@@ -1726,7 +1726,13 @@ type ReleaseRecord struct {
 	Refining          bool                  `json:"refining,omitempty"`
 	ExtractSource     string                `json:"extractSource,omitempty"` // ai:<engine> | rules | manual | collab
 	ExtractWarnings   []string              `json:"extractWarnings,omitempty"`
-	SourceTaskIDs     []string              `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy task: linked pending_prod task IDs
+	SourceTaskIDs     []string              `json:"sourceTaskIds,omitempty"` // For a dispatched prod-deploy/verify task: linked pending_prod task IDs
+	VerifyTaskID      string                `json:"verifyTaskId,omitempty"`  // Linked verify task ID (on deploy task, re-verify round, or verified source item)
+	VerifyRound       int                   `json:"verifyRound,omitempty"`   // Verification round counter (1, 2, 3...)
+	VerifyStatus      string                `json:"verifyStatus,omitempty"`  // "" | passed | issues | promoted
+	VerifiedSummary   string                `json:"verifiedSummary,omitempty"`
+	VerifiedAt        *time.Time            `json:"verifiedAt,omitempty"`
+	DeployTaskID      string                `json:"deployTaskId,omitempty"` // Linked prod-deploy task spawned from this verify task
 	StagedAt          *time.Time            `json:"stagedAt,omitempty"`
 	ReleasedAt        *time.Time            `json:"releasedAt,omitempty"`
 	ReleaseTag        string                `json:"releaseTag,omitempty"`
@@ -1790,16 +1796,38 @@ type ReleaseVersionArchive struct {
 	UpdatedAt  time.Time `json:"updatedAt"`
 }
 
+// ReleasePipelineRunView summarizes an active or recent verify/deploy pipeline run linked to pending releases.
+type ReleasePipelineRunView struct {
+	TaskID              string     `json:"taskId"`
+	Title               string     `json:"title"`
+	DeployMode          string     `json:"deployMode"` // verify | deploy
+	TaskStatus          TaskStatus `json:"taskStatus"`
+	Phase               string     `json:"phase,omitempty"`
+	Batch               string     `json:"batch,omitempty"`
+	VerifyRound         int        `json:"verifyRound,omitempty"`
+	VerifyStatus        string     `json:"verifyStatus,omitempty"` // running | review | passed | issues | promoted
+	VerifyTaskID        string     `json:"verifyTaskId,omitempty"`
+	DeployTaskID        string     `json:"deployTaskId,omitempty"`
+	SourceTaskIDs       []string   `json:"sourceTaskIds,omitempty"`
+	TotalSourceCount    int        `json:"totalSourceCount"`
+	PendingSourceCount  int        `json:"pendingSourceCount"`
+	VerifiedSourceCount int        `json:"verifiedSourceCount"`
+	Summary             string     `json:"summary,omitempty"`
+	FullSummary         string     `json:"fullSummary,omitempty"`
+	UpdatedAt           time.Time  `json:"updatedAt"`
+}
+
 // ReleaseCenterView is the complete payload rendered by the Release Center panel and MCP tools.
 type ReleaseCenterView struct {
-	Pending         []ReleaseItemView       `json:"pending"`
-	Released        []ReleaseItemView       `json:"released"`
-	PendingCount    int                     `json:"pendingCount"`
-	BlockedCount    int                     `json:"blockedCount"`
-	ReleasedCount   int                     `json:"releasedCount"`
-	Batches         []string                `json:"batches,omitempty"`
-	VersionArchives []ReleaseVersionArchive `json:"versionArchives,omitempty"`
-	CheckedAt       time.Time               `json:"checkedAt"`
+	Pending         []ReleaseItemView        `json:"pending"`
+	Released        []ReleaseItemView        `json:"released"`
+	PendingCount    int                      `json:"pendingCount"`
+	BlockedCount    int                      `json:"blockedCount"`
+	ReleasedCount   int                      `json:"releasedCount"`
+	Batches         []string                 `json:"batches,omitempty"`
+	VersionArchives []ReleaseVersionArchive  `json:"versionArchives,omitempty"`
+	Pipelines       []ReleasePipelineRunView `json:"pipelines,omitempty"`
+	CheckedAt       time.Time                `json:"checkedAt"`
 }
 
 // ReleaseRepoPlan aggregates the reconciled final deployment plan for one repository/service.
@@ -1954,9 +1982,39 @@ type SaveReleaseVersionArchiveRequest struct {
 // CreateReleaseDeployTaskRequest creates a new StarHelm task pre-loaded with the reconciled release plan
 // so the user can dispatch an agent to verify or execute production deployment.
 type CreateReleaseDeployTaskRequest struct {
-	TaskIDs  []string `json:"taskIds,omitempty"` // empty = all non-blocked pending_prod tasks ("整体发布")
-	Mode     string   `json:"mode,omitempty"`    // "verify" | "deploy"
-	Batch    string   `json:"batch,omitempty"`
-	RepoPath string   `json:"repoPath,omitempty"`
-	UseAI    *bool    `json:"useAi,omitempty"`
+	TaskIDs          []string `json:"taskIds,omitempty"` // empty = all non-blocked pending_prod tasks ("整体发布")
+	Mode             string   `json:"mode,omitempty"`    // "verify" | "deploy"
+	Batch            string   `json:"batch,omitempty"`
+	RepoPath         string   `json:"repoPath,omitempty"`
+	UseAI            *bool    `json:"useAi,omitempty"`
+	FromVerifyTaskID string   `json:"fromVerifyTaskId,omitempty"` // Inherit verified conclusion & latest manifests from this verify task
+	VerifyConclusion string   `json:"verifyConclusion,omitempty"` // Optional user-edited summary/notes from verification
+	SyncVerified     *bool    `json:"syncVerified,omitempty"`     // Sync git snapshots & mark linked sources verified before generating deploy plan (default true when FromVerifyTaskID != "" & Mode == "deploy")
+}
+
+// SyncReleaseVerifyRequest synchronizes a verify task's conclusion & latest git state back to source release items,
+// and optionally chains directly into a linked production deploy task or next re-verify round.
+type SyncReleaseVerifyRequest struct {
+	VerifyTaskID        string   `json:"verifyTaskId"`
+	Outcome             string   `json:"outcome,omitempty"`             // "passed" (default) | "issues"
+	Conclusion          string   `json:"conclusion,omitempty"`          // Optional edited conclusion; defaults to verify task summary
+	SourceTaskIDs       []string `json:"sourceTaskIds,omitempty"`       // Optional subset of linked pending_prod IDs; empty = all linked pending_prod
+	RefreshGitSnapshots *bool    `json:"refreshGitSnapshots,omitempty"` // Default true for outcome=passed
+	MarkSourcesVerified *bool    `json:"markSourcesVerified,omitempty"` // Default true for outcome=passed
+	CloseVerifyTask     *bool    `json:"closeVerifyTask,omitempty"`     // Default true when review -> done
+	CreateDeployTask    bool     `json:"createDeployTask,omitempty"`    // Promote directly to linked production deploy task
+	CreateReverifyTask  bool     `json:"createReverifyTask,omitempty"`  // Start round N+1 re-verify task carrying previous findings
+	Batch               string   `json:"batch,omitempty"`
+	RepoPath            string   `json:"repoPath,omitempty"`
+	UseAI               *bool    `json:"useAi,omitempty"`
+}
+
+// SyncReleaseVerifyResult reports what was synchronized and any next-stage task spawned by the pipeline.
+type SyncReleaseVerifyResult struct {
+	VerifyTask         *Task                  `json:"verifyTask,omitempty"`
+	SyncedCount        int                    `json:"syncedCount"`
+	RefreshedRepoCount int                    `json:"refreshedRepoCount"`
+	NextTask           *Task                  `json:"nextTask,omitempty"`
+	Plan               *ReleaseAnalysisResult `json:"plan,omitempty"`
+	Conclusion         string                 `json:"conclusion,omitempty"`
 }

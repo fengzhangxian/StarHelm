@@ -2533,6 +2533,120 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 	sort.Strings(view.Batches)
 	view.PendingCount = len(view.Pending)
 	view.ReleasedCount = len(view.Released)
+
+	// Build active/recent release pipeline runs (verify <-> re-verify -> deploy) linked to pending_prod items.
+	pendingByID := make(map[string]domain.ReleaseItemView, len(view.Pending))
+	for _, it := range view.Pending {
+		pendingByID[it.TaskID] = it
+	}
+	var pipes []domain.ReleasePipelineRunView
+	for _, t := range tasks {
+		if t.Release == nil {
+			continue
+		}
+		dm := strings.ToLower(strings.TrimSpace(t.Release.DeployMode))
+		if dm != "verify" && dm != "deploy" {
+			continue
+		}
+		if t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived {
+			continue
+		}
+		totalSrc := len(t.Release.SourceTaskIDs)
+		pendingSrc := 0
+		verifiedSrc := 0
+		for _, sid := range t.Release.SourceTaskIDs {
+			if p, ok := pendingByID[sid]; ok {
+				pendingSrc++
+				if p.Release.VerifiedByUser {
+					verifiedSrc++
+				}
+			}
+		}
+		isActiveTask := t.Status == domain.StatusInbox || t.Status == domain.StatusQueued ||
+			t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe ||
+			t.Status == domain.StatusPaused || t.Status == domain.StatusReview
+		if pendingSrc == 0 && !isActiveTask {
+			continue
+		}
+		vStatus := strings.TrimSpace(t.Release.VerifyStatus)
+		if dm == "verify" {
+			if strings.TrimSpace(t.Release.DeployTaskID) != "" || vStatus == "promoted" {
+				vStatus = "promoted"
+			} else if vStatus != "passed" && vStatus != "issues" {
+				if t.Status == domain.StatusReview || t.Status == domain.StatusDone {
+					vStatus = "review"
+				} else {
+					vStatus = "running"
+				}
+			}
+		} else {
+			if t.Status == domain.StatusDone {
+				vStatus = "done"
+			} else if t.Status == domain.StatusReview {
+				vStatus = "review"
+			} else {
+				vStatus = "running"
+			}
+		}
+		fullSum := strings.TrimSpace(t.Release.VerifiedSummary)
+		if fullSum == "" {
+			fullSum = strings.TrimSpace(t.Summary)
+		}
+		if len([]rune(fullSum)) > 3600 {
+			fullSum = string([]rune(fullSum)[:3600]) + "\n…"
+		}
+		shortSum := firstCleanTextLine(fullSum, 160)
+		round := t.Release.VerifyRound
+		if dm == "verify" && round < 1 {
+			round = 1
+		}
+		ts := t.UpdatedAt
+		if !t.Release.UpdatedAt.IsZero() && t.Release.UpdatedAt.After(ts) {
+			ts = t.Release.UpdatedAt
+		}
+		pipes = append(pipes, domain.ReleasePipelineRunView{
+			TaskID:              t.ID,
+			Title:               t.Title,
+			DeployMode:          dm,
+			TaskStatus:          t.Status,
+			Phase:               t.Phase,
+			Batch:               strings.TrimSpace(t.Release.Batch),
+			VerifyRound:         round,
+			VerifyStatus:        vStatus,
+			VerifyTaskID:        strings.TrimSpace(t.Release.VerifyTaskID),
+			DeployTaskID:        strings.TrimSpace(t.Release.DeployTaskID),
+			SourceTaskIDs:       append([]string(nil), t.Release.SourceTaskIDs...),
+			TotalSourceCount:    totalSrc,
+			PendingSourceCount:  pendingSrc,
+			VerifiedSourceCount: verifiedSrc,
+			Summary:             shortSum,
+			FullSummary:         fullSum,
+			UpdatedAt:           ts,
+		})
+	}
+	pipePriority := func(p domain.ReleasePipelineRunView) int {
+		if p.DeployMode == "deploy" && p.TaskStatus != domain.StatusDone {
+			return 3
+		}
+		if p.DeployMode == "verify" && p.VerifyStatus != "promoted" && p.VerifyStatus != "issues" {
+			return 2
+		}
+		if p.DeployMode == "deploy" {
+			return 1
+		}
+		return 0
+	}
+	sort.SliceStable(pipes, func(i, j int) bool {
+		pi, pj := pipePriority(pipes[i]), pipePriority(pipes[j])
+		if pi != pj {
+			return pi > pj
+		}
+		return pipes[i].UpdatedAt.After(pipes[j].UpdatedAt)
+	})
+	if len(pipes) > 8 {
+		pipes = pipes[:8]
+	}
+	view.Pipelines = pipes
 	return view, staleUnblockIDs
 }
 
@@ -3289,6 +3403,335 @@ func renderReleaseAnnouncementMarkdown(res domain.ReleaseAnalysisResult, chosen 
 	return strings.TrimSpace(sb.String())
 }
 
+func relIsPlaceholderBranch(br string) bool {
+	s := strings.TrimSpace(br)
+	return s == "" || strings.Contains(s, "需人工确认") || strings.Contains(s, "分支名未提供") || strings.Contains(s, "worktree 分支")
+}
+
+func (s *Scheduler) extractVerifyConclusion(ctx context.Context, vt domain.Task, explicit string) string {
+	if c := strings.TrimSpace(explicit); c != "" {
+		if len([]rune(c)) > 6000 {
+			return string([]rune(c)[:6000]) + "\n…"
+		}
+		return c
+	}
+	if vt.Release != nil {
+		if c := strings.TrimSpace(vt.Release.VerifiedSummary); c != "" {
+			if len([]rune(c)) > 6000 {
+				return string([]rune(c)[:6000]) + "\n…"
+			}
+			return c
+		}
+	}
+	if c := strings.TrimSpace(vt.Summary); c != "" {
+		if len([]rune(c)) > 6000 {
+			return string([]rune(c)[:6000]) + "\n…"
+		}
+		return c
+	}
+	if s != nil && s.store != nil {
+		if scr, err := s.store.GetTaskScreen(ctx, vt.ID); err == nil && strings.TrimSpace(scr) != "" {
+			clean := strings.TrimSpace(scr)
+			rs := []rune(clean)
+			if len(rs) > 1800 {
+				clean = string(rs[len(rs)-1800:])
+			}
+			return clean
+		}
+	}
+	return ""
+}
+
+func (s *Scheduler) syncSourceItemsFromVerify(ctx context.Context, verifyTaskID string, targetIDs []string, refreshGit, markVerified bool) (int, int) {
+	if s == nil || s.store == nil || len(targetIDs) == 0 {
+		return 0, 0
+	}
+	now := time.Now().UTC()
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	type liveGitInfo struct {
+		branch string
+		head   string
+		ok     bool
+	}
+	liveCache := map[string]liveGitInfo{}
+	resolveDir := func(repo domain.ReleaseRepoEntry, taskRepoPath string) string {
+		if d := strings.TrimSpace(repo.Dir); d != "" {
+			if st, err := os.Stat(d); err == nil && st.IsDir() {
+				return filepath.Clean(d)
+			}
+		}
+		if rp := strings.TrimSpace(taskRepoPath); rp != "" {
+			if rn := strings.TrimSpace(repo.Name); rn != "" {
+				cand := filepath.Join(rp, rn)
+				if st, err := os.Stat(cand); err == nil && st.IsDir() {
+					return filepath.Clean(cand)
+				}
+			}
+			if st, err := os.Stat(rp); err == nil && st.IsDir() {
+				return filepath.Clean(rp)
+			}
+		}
+		return ""
+	}
+	probeRepo := func(dir string) liveGitInfo {
+		dk := strings.ToLower(dir)
+		if v, ok := liveCache[dk]; ok {
+			return v
+		}
+		br, hd, ok := relGitBranchAndHead(probeCtx, dir)
+		info := liveGitInfo{branch: br, head: hd, ok: ok}
+		liveCache[dk] = info
+		return info
+	}
+
+	synced := 0
+	refreshedRepos := 0
+	seen := map[string]bool{}
+	for _, rawID := range targetIDs {
+		sid := strings.TrimSpace(rawID)
+		if sid == "" || seen[sid] {
+			continue
+		}
+		seen[sid] = true
+		var itemSynced bool
+		var itemRepoBump int
+		_, err := s.store.UpdateTask(ctx, sid, func(cur *domain.Task) (bool, error) {
+			if cur.Release == nil || cur.Release.Stage != domain.ReleaseStagePendingProd || relIsDeployOrVerifyTask(cur.Release) {
+				return false, nil
+			}
+			mutated := false
+			if refreshGit && len(cur.Release.Repos) > 0 {
+				reposCopy := make([]domain.ReleaseRepoEntry, len(cur.Release.Repos))
+				copy(reposCopy, cur.Release.Repos)
+				for i := range reposCopy {
+					dir := resolveDir(reposCopy[i], cur.RepoPath)
+					if dir == "" {
+						continue
+					}
+					live := probeRepo(dir)
+					if !live.ok || live.head == "" {
+						continue
+					}
+					sameOrPlaceholderBranch := relIsPlaceholderBranch(reposCopy[i].Branch) ||
+						(live.branch != "" && live.branch != "HEAD" && strings.EqualFold(strings.TrimSpace(reposCopy[i].Branch), live.branch))
+					if sameOrPlaceholderBranch {
+						changedRepo := false
+						if live.branch != "" && live.branch != "HEAD" && !strings.EqualFold(strings.TrimSpace(reposCopy[i].Branch), live.branch) {
+							reposCopy[i].Branch = live.branch
+							changedRepo = true
+						}
+						if !strings.EqualFold(strings.TrimSpace(reposCopy[i].Commit), live.head) {
+							reposCopy[i].Commit = live.head
+							changedRepo = true
+						}
+						reposCopy[i].CurrentBranch = live.branch
+						reposCopy[i].CurrentHead = live.head
+						reposCopy[i].AheadCommits = 0
+						reposCopy[i].DriftWarning = ""
+						if changedRepo {
+							itemRepoBump++
+							mutated = true
+						}
+					}
+				}
+				cur.Release.Repos = reposCopy
+			}
+			if markVerified {
+				if !cur.Release.VerifiedByUser || len(cur.Release.ExtractWarnings) > 0 || cur.Release.VerifyTaskID != verifyTaskID {
+					mutated = true
+				}
+				cur.Release.VerifiedByUser = true
+				cur.Release.ExtractWarnings = nil
+				cur.Release.VerifyTaskID = verifyTaskID
+				tCopy := now
+				cur.Release.VerifiedAt = &tCopy
+				itemSynced = true
+			} else if itemRepoBump > 0 {
+				itemSynced = true
+			}
+			if mutated {
+				cur.Release.UpdatedAt = now
+				cur.UpdatedAt = now
+			}
+			return mutated, nil
+		})
+		if err == nil && (itemSynced || itemRepoBump > 0) {
+			synced++
+			refreshedRepos += itemRepoBump
+		}
+	}
+	return synced, refreshedRepos
+}
+
+func (s *Scheduler) filterPendingScopeIDs(ctx context.Context, ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	all, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return ids
+	}
+	byID := make(map[string]domain.Task, len(all))
+	for _, t := range all {
+		byID[t.ID] = t
+	}
+	out := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if t, ok := byID[id]; ok && t.Release != nil && t.Release.Stage == domain.ReleaseStagePendingProd && !t.Release.Blocked {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// SyncReleaseVerifyResult syncs a completed/reviewed verify task's conclusion & live git snapshots back to its
+// linked pending release items, and optionally promotes directly to a linked production deploy task or round N+1 re-verify.
+func (s *Scheduler) SyncReleaseVerifyResult(ctx context.Context, req domain.SyncReleaseVerifyRequest) (*domain.SyncReleaseVerifyResult, error) {
+	vid := strings.TrimSpace(req.VerifyTaskID)
+	if vid == "" {
+		return nil, errors.New("verifyTaskId 不能为空")
+	}
+	vt, err := s.store.GetTask(ctx, vid)
+	if err != nil {
+		return nil, err
+	}
+	if vt == nil || vt.Release == nil || vt.Release.DeployMode != "verify" {
+		return nil, errors.New("目标任务不是发版前核对任务")
+	}
+	outcome := strings.ToLower(strings.TrimSpace(req.Outcome))
+	if req.CreateReverifyTask {
+		outcome = "issues"
+	} else if outcome != "issues" {
+		outcome = "passed"
+	}
+	conclusion := s.extractVerifyConclusion(ctx, *vt, req.Conclusion)
+	targetIDs := req.SourceTaskIDs
+	if len(targetIDs) == 0 {
+		targetIDs = s.filterPendingScopeIDs(ctx, vt.Release.SourceTaskIDs)
+	}
+	batch := strings.TrimSpace(req.Batch)
+	if batch == "" {
+		batch = strings.TrimSpace(vt.Release.Batch)
+	}
+	repoPath := strings.TrimSpace(req.RepoPath)
+	if repoPath == "" {
+		repoPath = strings.TrimSpace(vt.RepoPath)
+	}
+
+	now := time.Now().UTC()
+	res := &domain.SyncReleaseVerifyResult{Conclusion: conclusion}
+
+	if outcome == "passed" {
+		refreshGit := true
+		if req.RefreshGitSnapshots != nil {
+			refreshGit = *req.RefreshGitSnapshots
+		}
+		markVerified := true
+		if req.MarkSourcesVerified != nil {
+			markVerified = *req.MarkSourcesVerified
+		}
+		res.SyncedCount, res.RefreshedRepoCount = s.syncSourceItemsFromVerify(ctx, vt.ID, targetIDs, refreshGit, markVerified)
+
+		closeVerify := true
+		if req.CloseVerifyTask != nil {
+			closeVerify = *req.CloseVerifyTask
+		}
+		updatedVT, uErr := s.store.UpdateTask(ctx, vt.ID, func(cur *domain.Task) (bool, error) {
+			if cur.Release == nil {
+				return false, nil
+			}
+			cur.Release.VerifyStatus = "passed"
+			cur.Release.VerifiedSummary = conclusion
+			tCopy := now
+			cur.Release.VerifiedAt = &tCopy
+			cur.Release.UpdatedAt = now
+			if closeVerify && cur.Status == domain.StatusReview {
+				cur.Status = domain.StatusDone
+				cur.Phase = "核对通过"
+				cur.CompletedAt = &tCopy
+				cur.EndedAt = &tCopy
+			}
+			cur.UpdatedAt = now
+			return true, nil
+		})
+		if uErr == nil && updatedVT != nil {
+			res.VerifyTask = updatedVT
+		}
+
+		if req.CreateDeployTask {
+			noResync := false
+			deployTask, plan, dErr := s.CreateReleaseDeployTask(ctx, domain.CreateReleaseDeployTaskRequest{
+				TaskIDs:          targetIDs,
+				Mode:             "deploy",
+				Batch:            batch,
+				RepoPath:         repoPath,
+				UseAI:            req.UseAI,
+				FromVerifyTaskID: vt.ID,
+				VerifyConclusion: conclusion,
+				SyncVerified:     &noResync,
+			})
+			if dErr != nil {
+				return res, dErr
+			}
+			res.NextTask = deployTask
+			res.Plan = &plan
+			if refreshedVT, gErr := s.store.GetTask(ctx, vt.ID); gErr == nil && refreshedVT != nil {
+				res.VerifyTask = refreshedVT
+			}
+			return res, nil
+		}
+		s.emit("state:changed", nil)
+		return res, nil
+	}
+
+	// outcome == "issues": record findings and optionally spawn next re-verify round
+	updatedVT, uErr := s.store.UpdateTask(ctx, vt.ID, func(cur *domain.Task) (bool, error) {
+		if cur.Release == nil {
+			return false, nil
+		}
+		cur.Release.VerifyStatus = "issues"
+		cur.Release.VerifiedSummary = conclusion
+		tCopy := now
+		cur.Release.VerifiedAt = &tCopy
+		cur.Release.UpdatedAt = now
+		cur.UpdatedAt = now
+		return true, nil
+	})
+	if uErr == nil && updatedVT != nil {
+		res.VerifyTask = updatedVT
+	}
+	if req.CreateReverifyTask {
+		reverifyTask, plan, rErr := s.CreateReleaseDeployTask(ctx, domain.CreateReleaseDeployTaskRequest{
+			TaskIDs:          targetIDs,
+			Mode:             "verify",
+			Batch:            batch,
+			RepoPath:         repoPath,
+			UseAI:            req.UseAI,
+			FromVerifyTaskID: vt.ID,
+			VerifyConclusion: conclusion,
+		})
+		if rErr != nil {
+			return res, rErr
+		}
+		res.NextTask = reverifyTask
+		res.Plan = &plan
+		if refreshedVT, gErr := s.store.GetTask(ctx, vt.ID); gErr == nil && refreshedVT != nil {
+			res.VerifyTask = refreshedVT
+		}
+		return res, nil
+	}
+	s.emit("state:changed", nil)
+	return res, nil
+}
+
 // CreateReleaseDeployTask creates a local StarHelm task pre-loaded with the reconciled release plan
 // so the user can dispatch an agent to verify pre-release conflicts or execute production deployment.
 func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.CreateReleaseDeployTaskRequest) (*domain.Task, domain.ReleaseAnalysisResult, error) {
@@ -3296,27 +3739,80 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 	if req.UseAI != nil {
 		useAI = *req.UseAI
 	}
-	plan, err := s.AnalyzeReleasePlan(ctx, req.TaskIDs, useAI)
-	if err != nil {
-		return nil, domain.ReleaseAnalysisResult{}, err
-	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode != "verify" {
 		mode = "deploy"
 	}
+
+	var fromVerify *domain.Task
+	if fvID := strings.TrimSpace(req.FromVerifyTaskID); fvID != "" {
+		if t, gErr := s.store.GetTask(ctx, fvID); gErr == nil && t != nil && t.Release != nil && t.Release.DeployMode == "verify" {
+			fromVerify = t
+		}
+	}
+
+	scopeIDs := req.TaskIDs
+	if len(scopeIDs) == 0 && fromVerify != nil && fromVerify.Release != nil {
+		scopeIDs = s.filterPendingScopeIDs(ctx, fromVerify.Release.SourceTaskIDs)
+	}
+
+	// When promoting a verify run into production deploy, sync fresh git SHAs & verified flags BEFORE generating TechMarkdown!
+	if mode == "deploy" && fromVerify != nil {
+		doSync := true
+		if req.SyncVerified != nil {
+			doSync = *req.SyncVerified
+		}
+		if doSync {
+			syncTargets := scopeIDs
+			if len(syncTargets) == 0 {
+				syncTargets = s.filterPendingScopeIDs(ctx, fromVerify.Release.SourceTaskIDs)
+			}
+			s.syncSourceItemsFromVerify(ctx, fromVerify.ID, syncTargets, true, true)
+		}
+	}
+
+	plan, err := s.AnalyzeReleasePlan(ctx, scopeIDs, useAI)
+	if err != nil {
+		return nil, domain.ReleaseAnalysisResult{}, err
+	}
+
+	batch := strings.TrimSpace(req.Batch)
+	if batch == "" && fromVerify != nil && fromVerify.Release != nil {
+		batch = strings.TrimSpace(fromVerify.Release.Batch)
+	}
+
+	round := 1
+	if fromVerify != nil && fromVerify.Release != nil {
+		prevR := fromVerify.Release.VerifyRound
+		if prevR < 1 {
+			prevR = 1
+		}
+		if mode == "verify" {
+			round = prevR + 1
+		} else {
+			round = prevR
+		}
+	}
+
 	dateTag := time.Now().Format("01-02")
 	prefix := "生产发布"
 	actionHint := "请按以下归并后的最终生产发布清单逐项核对远端主干（先 git fetch 核验最新提交）、配置项、SQL/脚本与服务依赖，确认无遗漏与冲突后推进生产发布并完成线上验证。"
 	if mode == "verify" {
 		prefix = "发版前核对"
-		actionHint = "请对以下归并后的生产发布清单执行只读发版前核查（先 git fetch）：核验各仓库分支是否均已合入目标发布分支、是否存在代码/配置覆盖冲突、是否有未合入提交或遗漏的 SQL/配置项，输出清晰核查结论，暂不直接触发生产发布。"
+		if round > 1 {
+			prefix = fmt.Sprintf("发版前核对（第 %d 轮）", round)
+		}
+		actionHint = "请对以下归并后的生产发布清单执行发版前核查（先 git fetch）：核验各仓库分支是否均已合入目标发布分支、是否存在代码/配置覆盖冲突、是否有未合入提交或遗漏的 SQL/配置项，暂不直接触发生产发布。\n\n请在结尾明确给出结构化结论：\n- 若无问题：写明「核对通过（可发布）」并列出最终确认的仓库/分支/Commit、配置与 SQL 清单；\n- 若有问题：列出待修复问题清单；如用户让你在本会话直接修复，修复后请重新核对并输出更新后的最终确认清单。"
 	}
 	title := fmt.Sprintf("%s：%s（%s）", prefix, plan.ScopeLabel, dateTag)
-	if b := strings.TrimSpace(req.Batch); b != "" {
-		title = fmt.Sprintf("%s：%s（%d 项）", prefix, b, len(plan.SelectedTaskIDs))
+	if batch != "" {
+		title = fmt.Sprintf("%s：%s（%d 项）", prefix, batch, len(plan.SelectedTaskIDs))
 	}
 
 	repoPath := strings.TrimSpace(req.RepoPath)
+	if repoPath == "" && fromVerify != nil {
+		repoPath = strings.TrimSpace(fromVerify.RepoPath)
+	}
 	if repoPath == "" {
 		cfg, _ := s.store.LoadSettings(ctx)
 		if ws := strings.TrimSpace(cfg.DefaultWorkspace); ws != "" && ws != "__noncode__" {
@@ -3325,15 +3821,60 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 	}
 
 	now := time.Now().UTC()
-	desc := actionHint + "\n\n" + plan.TechMarkdown
+	var descBuilder strings.Builder
+	descBuilder.WriteString(actionHint)
+	carriedConclusion := ""
+	if fromVerify != nil {
+		carriedConclusion = s.extractVerifyConclusion(ctx, *fromVerify, req.VerifyConclusion)
+		if mode == "deploy" {
+			descBuilder.WriteString(fmt.Sprintf("\n\n## 发版前核对结论与最新修正（第 %d 轮 · 来源：%s）\n\n", round, fromVerify.Title))
+			if carriedConclusion != "" {
+				descBuilder.WriteString(carriedConclusion)
+			} else {
+				descBuilder.WriteString("已完成前置发版核对并同步最新仓库快照，请以核对后的最新提交与下方清单为准执行生产发布。")
+			}
+			if len(fromVerify.Files) > 0 {
+				descBuilder.WriteString("\n\n### 核对期间修正的文件\n")
+				limit := len(fromVerify.Files)
+				if limit > 20 {
+					limit = 20
+				}
+				for i := 0; i < limit; i++ {
+					descBuilder.WriteString("- `" + fromVerify.Files[i].Path + "`\n")
+				}
+			}
+		} else {
+			prevR := round - 1
+			if prevR < 1 {
+				prevR = 1
+			}
+			descBuilder.WriteString(fmt.Sprintf("\n\n## 上一轮核对（第 %d 轮）结论与待复核项\n\n", prevR))
+			if carriedConclusion != "" {
+				descBuilder.WriteString(carriedConclusion)
+			} else {
+				descBuilder.WriteString("请重点复核上一轮核对中指出的问题是否均已修复并合入目标分支，同时确认无新增冲突。")
+			}
+		}
+	}
+	descBuilder.WriteString("\n\n---\n\n")
+	descBuilder.WriteString(plan.TechMarkdown)
+
 	deployID := "loc_" + uuid.NewString()[:8]
+	verifyRefID := ""
+	if fromVerify != nil {
+		verifyRefID = fromVerify.ID
+	}
+	deployCarriedSummary := ""
+	if mode == "deploy" {
+		deployCarriedSummary = carriedConclusion
+	}
 	t := domain.Task{
 		ID:          deployID,
 		ExternalID:  deployID,
 		Source:      domain.SourceLocal,
 		SourceLabel: "发版任务",
 		Title:       title,
-		Description: desc,
+		Description: descBuilder.String(),
 		Priority:    4,
 		RepoPath:    repoPath,
 		IsCodeTask:  true,
@@ -3341,10 +3882,13 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 		Status:      domain.StatusInbox,
 		Phase:       "待派发",
 		Release: &domain.ReleaseRecord{
-			DeployMode:    mode,
-			SourceTaskIDs: plan.SelectedTaskIDs,
-			Batch:         strings.TrimSpace(req.Batch),
-			UpdatedAt:     now,
+			DeployMode:      mode,
+			SourceTaskIDs:   plan.SelectedTaskIDs,
+			Batch:           batch,
+			VerifyTaskID:    verifyRefID,
+			VerifyRound:     round,
+			VerifiedSummary: deployCarriedSummary,
+			UpdatedAt:       now,
 		},
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -3352,6 +3896,41 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 	if err := s.store.SaveTask(ctx, t); err != nil {
 		return nil, plan, err
 	}
+
+	if fromVerify != nil {
+		_, _ = s.store.UpdateTask(ctx, fromVerify.ID, func(cur *domain.Task) (bool, error) {
+			if cur.Release == nil {
+				return false, nil
+			}
+			tCopy := now
+			if carriedConclusion != "" {
+				cur.Release.VerifiedSummary = carriedConclusion
+			}
+			cur.Release.VerifiedAt = &tCopy
+			cur.Release.UpdatedAt = now
+			if mode == "deploy" {
+				cur.Release.DeployTaskID = t.ID
+				cur.Release.VerifyStatus = "promoted"
+				if cur.Status == domain.StatusReview {
+					cur.Status = domain.StatusDone
+					cur.Phase = "已衔接生产发布"
+					cur.CompletedAt = &tCopy
+					cur.EndedAt = &tCopy
+				}
+			} else {
+				cur.Release.VerifyStatus = "issues"
+				if cur.Status == domain.StatusReview {
+					cur.Status = domain.StatusDone
+					cur.Phase = fmt.Sprintf("已发起第 %d 轮复核", round)
+					cur.CompletedAt = &tCopy
+					cur.EndedAt = &tCopy
+				}
+			}
+			cur.UpdatedAt = now
+			return true, nil
+		})
+	}
+
 	s.emit("state:changed", nil)
 	return &t, plan, nil
 }

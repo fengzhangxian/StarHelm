@@ -1029,3 +1029,147 @@ func TestReleaseStaleBlockedAutoHealAndManualUnblock(t *testing.T) {
 		t.Fatalf("expected configs & migrations parsed from md, got %+v", parsed)
 	}
 }
+
+func TestReleaseVerifyToDeployPipelineLoop(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "rel_pipe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Create a real temp git repo so RefreshGitSnapshots updates stale commit & placeholder branch!
+	repoDir := filepath.Join(t.TempDir(), "bffoona")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, gErr := cmd.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Tester")
+	runGit("config", "user.email", "tester@example.com")
+	_ = os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\n// v1\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "feat: initial")
+	sha1 := runGit("rev-parse", "--short=8", "HEAD")
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "p_item_1", ExternalID: "WTFP-6001", Source: domain.SourceLocal, Status: domain.StatusDone,
+		Title: "优化 bffoona 开关与白名单", RepoPath: repoDir,
+		Release: &domain.ReleaseRecord{
+			Stage: domain.ReleaseStagePendingProd,
+			Batch: "v1.3.0",
+			Repos: []domain.ReleaseRepoEntry{{
+				Name:   "bffoona",
+				Dir:    repoDir,
+				Branch: "worktree 分支（分支名未提供，需人工确认）",
+				Commit: sha1,
+			}},
+			Configs:         []string{"bffoona.whitelist=true"},
+			ExtractWarnings: []string{"分支名未提供，需人工确认"},
+			StagedAt:        &now, UpdatedAt: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	useAIFalse := false
+	// 1. Round 1 Verify task
+	v1, _, err := sched.CreateReleaseDeployTask(ctx, domain.CreateReleaseDeployTaskRequest{
+		TaskIDs: []string{"p_item_1"}, Mode: "verify", Batch: "v1.3.0", UseAI: &useAIFalse,
+	})
+	if err != nil || v1 == nil || v1.Release == nil || v1.Release.DeployMode != "verify" || v1.Release.VerifyRound != 1 {
+		t.Fatalf("Round 1 verify create failed: v1=%+v err=%v", v1, err)
+	}
+	// Simulate agent finding an issue in Round 1 and entering review
+	_, _ = st.UpdateTask(ctx, v1.ID, func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusReview
+		cur.Summary = "发现 1 个问题：bffoona 缺少边界校验提交，分支名占位符需确认"
+		return true, nil
+	})
+
+	// 2. User fixes the issue in repo (new commit sha2) and clicks「再核一轮」
+	_ = os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\n// v2 fixed\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "fix: boundary validation")
+	sha2 := runGit("rev-parse", "--short=8", "HEAD")
+
+	reverifyRes, err := sched.SyncReleaseVerifyResult(ctx, domain.SyncReleaseVerifyRequest{
+		VerifyTaskID:       v1.ID,
+		Outcome:            "issues",
+		CreateReverifyTask: true,
+		UseAI:              &useAIFalse,
+	})
+	if err != nil || reverifyRes.NextTask == nil {
+		t.Fatalf("SyncReleaseVerifyResult(reverify) failed: %+v err=%v", reverifyRes, err)
+	}
+	v2 := reverifyRes.NextTask
+	if v2.Release == nil || v2.Release.DeployMode != "verify" || v2.Release.VerifyRound != 2 || v2.Release.VerifyTaskID != v1.ID {
+		t.Fatalf("expected round 2 verify linked to v1, got %+v", v2.Release)
+	}
+	if !strings.Contains(v2.Description, "上一轮核对（第 1 轮）") || !strings.Contains(v2.Description, "边界校验提交") {
+		t.Fatalf("expected round 2 prompt to inherit round 1 findings, got:\n%s", v2.Description)
+	}
+	v1AfterReverify, _ := st.GetTask(ctx, v1.ID)
+	if v1AfterReverify.Status != domain.StatusDone || v1AfterReverify.Release.VerifyStatus != "issues" {
+		t.Fatalf("expected v1 closed with issues status, got st=%s vs=%s", v1AfterReverify.Status, v1AfterReverify.Release.VerifyStatus)
+	}
+
+	// 3. Round 2 Verify passes -> user clicks「同步并派发生产发布」
+	_, _ = st.UpdateTask(ctx, v2.ID, func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusReview
+		cur.Summary = "核对通过（可发布）：bffoona main 最新提交已核验无误，Apollo 配置已确认。"
+		return true, nil
+	})
+	promoteRes, err := sched.SyncReleaseVerifyResult(ctx, domain.SyncReleaseVerifyRequest{
+		VerifyTaskID:     v2.ID,
+		Outcome:          "passed",
+		CreateDeployTask: true,
+		UseAI:            &useAIFalse,
+	})
+	if err != nil || promoteRes.NextTask == nil {
+		t.Fatalf("SyncReleaseVerifyResult(deploy) failed: %+v err=%v", promoteRes, err)
+	}
+	if promoteRes.SyncedCount != 1 || promoteRes.RefreshedRepoCount != 1 {
+		t.Fatalf("expected 1 synced item and 1 refreshed repo, got synced=%d repos=%d", promoteRes.SyncedCount, promoteRes.RefreshedRepoCount)
+	}
+
+	// Verify source item now has VerifiedByUser=true, ExtractWarnings cleared, branch fixed to main, commit updated to sha2!
+	srcAfter, _ := st.GetTask(ctx, "p_item_1")
+	if srcAfter == nil || srcAfter.Release == nil || !srcAfter.Release.VerifiedByUser || len(srcAfter.Release.ExtractWarnings) != 0 {
+		t.Fatalf("expected source item verified & warnings cleared, got %+v", srcAfter.Release)
+	}
+	if srcAfter.Release.Repos[0].Branch != "main" || srcAfter.Release.Repos[0].Commit != sha2 {
+		t.Fatalf("expected repo synced to main@%s, got %+v", sha2, srcAfter.Release.Repos[0])
+	}
+
+	// Verify spawned deploy task inherits Round 2 conclusion AND updated sha2 in TechMarkdown!
+	dep := promoteRes.NextTask
+	if dep.Release == nil || dep.Release.DeployMode != "deploy" || dep.Release.VerifyTaskID != v2.ID || dep.Release.VerifyRound != 2 {
+		t.Fatalf("unexpected deploy task release metadata: %+v", dep.Release)
+	}
+	if !strings.Contains(dep.Description, "核对通过（可发布）") || !strings.Contains(dep.Description, sha2) {
+		t.Fatalf("expected deploy task description to carry verified conclusion AND updated sha2=%s, got:\n%s", sha2, dep.Description)
+	}
+
+	// Verify v2 is linked forward to dep & marked promoted, and ReleaseCenterView.Pipelines exposes it!
+	v2After, _ := st.GetTask(ctx, v2.ID)
+	if v2After.Status != domain.StatusDone || v2After.Release.DeployTaskID != dep.ID || v2After.Release.VerifyStatus != "promoted" {
+		t.Fatalf("expected v2 promoted & linked to dep, got st=%s rel=%+v", v2After.Status, v2After.Release)
+	}
+	view, err := sched.ListReleaseCenter(ctx, false)
+	if err != nil || len(view.Pipelines) == 0 {
+		t.Fatalf("expected active pipelines in ReleaseCenterView, got %+v err=%v", view.Pipelines, err)
+	}
+	if view.Pipelines[0].TaskID != dep.ID || view.Pipelines[0].DeployMode != "deploy" || view.Pipelines[0].VerifyTaskID != v2.ID {
+		t.Fatalf("expected newest pipeline run to be linked deploy task, got %+v", view.Pipelines[0])
+	}
+}

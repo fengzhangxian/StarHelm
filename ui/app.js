@@ -12745,6 +12745,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </div>
       ${sourceBanner}
       ${renderSourceNoticeHistoryDrawer(t)}
+      ${window.StarHelmSmart?.renderReleasePipelineTaskBar?.(t) || ''}
       <div class="focus-grid${ui.inspectorCollapsed ? ' is-insp-hidden' : ''}" id="focusGrid">
         <div class="stream-col${isTermFocus ? ' is-term-view' : ''}${isChatFocus ? ' is-chat-view' : ''}">
           <div class="vp-scroll-wrap">
