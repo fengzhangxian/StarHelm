@@ -164,6 +164,7 @@
     removeModal: { targetId: '', subtaskId: '' },
     recentAppendedSubIds: new Set(),
     composerStaged: {}, // taskId -> [{ name, mimeType, dataBase64, previewUrl }]
+    newLocalStaged: [], // [{ name, mimeType, dataBase64?, previewUrl?, localPath?, isImage? }]
     cpModalTaskId: '',
     cpSelectedOpts: [],
     cpStaged: [],
@@ -11690,11 +11691,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<div class="staged-strip" data-staged-strip="${safeScope}">${list.map((it, idx) => {
       const safePreview = esc(safeImgSrc(it.previewUrl || ''));
       const safeName = esc(it.name || '未命名文件');
+      const localPath = String(it.localPath || '').trim();
+      const isLocImg = Boolean(!safePreview && localPath && (it.isImage || isTermImageFile(localPath, it.mimeType)));
       if (safePreview) {
         return `
       <div class="staged-chip is-img" draggable="true" data-staged-scope="${safeScope}" data-staged-idx="${idx}" title="${safeName}（点击缩略图放大预览${canSort ? ' · 拖拽可调整顺序' : ''}）">
         <div class="staged-thumb-wrap" data-lb-src="${safePreview}" data-lb-title="${safeName}">
           <img class="staged-thumb" src="${safePreview}" alt="${safeName}" draggable="false" />
+          <span class="staged-thumb-zoom">放大</span>
+        </div>
+        <div class="staged-meta">
+          <span class="staged-name">${safeName}</span>
+          <span class="staged-hint">${canSort ? '拖拽调序 · 点击放大' : '点击放大预览'}</span>
+        </div>
+        <button type="button" class="staged-rm" data-rm-staged="${safeScope}" data-rm-idx="${idx}" title="移除">✕</button>
+      </div>`;
+      }
+      if (isLocImg) {
+        const safePath = esc(localPath);
+        return `
+      <div class="staged-chip is-img" draggable="true" data-staged-scope="${safeScope}" data-staged-idx="${idx}" title="${safeName}（点击缩略图放大预览${canSort ? ' · 拖拽可调整顺序' : ''}）">
+        <div class="staged-thumb-wrap" data-open-local-image="${safePath}" data-inline-local-path="${safePath}" data-inline-alt="${safeName}">
+          <img class="staged-thumb" data-inline-local-img="${safePath}" alt="${safeName}" style="display:none" draggable="false" />
           <span class="staged-thumb-zoom">放大</span>
         </div>
         <div class="staged-meta">
@@ -11711,6 +11729,66 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <button type="button" class="staged-rm" data-rm-staged="${safeScope}" data-rm-idx="${idx}" title="移除">✕</button>
       </div>`;
     }).join('')}</div>`;
+  }
+
+  function renderTaskAttachmentsSection(t) {
+    if (!t) return '';
+    const atts = Array.isArray(t.attachments) ? t.attachments : [];
+    const showEmpty = t.source === 'local';
+    if (!atts.length && !showEmpty) return '';
+    const imgs = atts.filter(a => isImageAttachment(a));
+    const files = atts.filter(a => !isImageAttachment(a));
+    const extOf = name => {
+      const i = String(name || '').lastIndexOf('.');
+      return i > 0 ? name.slice(i + 1, i + 6).toUpperCase() : 'FILE';
+    };
+    return `
+      <div class="sheet-sec" style="margin-top:4px">
+        <div class="sheet-sec-hd">
+          <h4>任务附件（${atts.length}）</h4>
+          <div style="display:flex;gap:5px">
+            <button type="button" class="sb-mini-act" data-pick-att="${esc(t.id)}">+ 图片 / 文件</button>
+            <button type="button" class="sb-mini-act" data-att-txt="${esc(t.id)}">+ 文本</button>
+          </div>
+        </div>
+        ${!atts.length ? `
+          <div class="task-att-empty-drop">
+            <span>支持 Ctrl+V 粘贴截图、拖拽文件到此，或点击右侧添加</span>
+            <button type="button" class="btn nl-pick-btn" data-pick-att="${esc(t.id)}">+ 添加附件</button>
+          </div>` : ''}
+        ${imgs.length ? `
+          <div class="media-img-grid">
+            ${imgs.map(a => {
+              const safePath = esc(a.storedPath || '');
+              const cachedThumb = safeImgSrc(ui.attThumbCache[a.id] || '');
+              return `<div class="media-img-card" data-preview-att="${esc(a.id)}" data-preview-task="${esc(t.id)}" data-preview-path="${safePath}" data-preview-name="${esc(a.name)}" data-inline-local-path="${safePath}" data-file-task="${esc(t.id)}" title="${esc(a.name)}（点击放大预览）">
+                <button type="button" class="media-img-rm" data-rm-att="${esc(a.id)}" data-rm-att-task="${esc(t.id)}" title="移除附件" aria-label="移除附件">✕</button>
+                <div class="media-img-box">
+                  <img data-inline-local-img="${safePath}" src="${esc(cachedThumb)}" alt="${esc(a.name)}" style="${cachedThumb ? 'display:block' : 'display:none'}" />
+                  <div class="media-img-ph md-img-loading" style="${cachedThumb ? 'display:none' : ''}">${ICONS.image}<span>加载缩略图…</span></div>
+                </div>
+                <div class="media-img-cap"><span>${esc(a.name)}</span><em style="font-style:normal;color:var(--text-3);flex-shrink:0">${esc(fmtBytes(a.sizeBytes || 0))}</em></div>
+              </div>`;
+            }).join('')}
+          </div>` : ''}
+        ${files.length ? `
+          <div class="media-file-list">
+            ${files.map(a => `
+              <div class="media-file-card" title="${esc(a.storedPath || '')}">
+                <div class="media-file-l">
+                  <span class="media-ext-badge">${esc(extOf(a.name))}</span>
+                  <div class="media-file-meta">
+                    <span class="media-file-name" title="${esc(a.name)}">${esc(a.name)}</span>
+                    <span class="media-file-sub">${esc([fmtBytes(a.sizeBytes || 0), a.delivered ? '已交付' : '待派发附带'].filter(Boolean).join(' · '))}</span>
+                  </div>
+                </div>
+                <div style="display:flex;gap:5px;align-items:center;flex-shrink:0">
+                  <button type="button" class="btn" data-open-local-file="${esc(a.storedPath || '')}" style="height:26px;font-size:11.5px">打开</button>
+                  <button type="button" class="staged-rm" data-rm-att="${esc(a.id)}" data-rm-att-task="${esc(t.id)}" title="删除附件" style="padding:2px 5px">✕</button>
+                </div>
+              </div>`).join('')}
+          </div>` : ''}
+      </div>`;
   }
 
   function renderAttachmentsList(t) {
@@ -12194,7 +12272,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="inbox-quick-composer">
           ${quickTpls.length ? `<div class="inbox-quick-chips">${quickTpls.map(tpl => `<button type="button" class="qchip" data-inbox-quick-tpl="${esc(tpl.text)}" title="${esc((tpl.slash ? '/' + tpl.slash + ' · ' : '') + tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}<button type="button" class="qchip is-manage" data-open-stab="templates" title="管理指令模板">管理</button></div>` : ''}
           <div class="inbox-quick-row">
-            <textarea id="inboxQuickInput" data-inbox-quick-task="${esc(t.id)}" rows="1" placeholder="直接补充要求并按 Enter，立即交给 ${esc(defBay.name)} 开始处理…">${esc(inboxDraftNote)}</textarea>
+            <button type="button" class="btn inbox-quick-att-btn" data-pick-att="${esc(t.id)}" title="添加截图或文件（也支持 Ctrl+V 粘贴截图或拖拽文件）" aria-label="添加附件">${ICONS.clip}</button>
+            <textarea id="inboxQuickInput" data-inbox-quick-task="${esc(t.id)}" rows="1" placeholder="补充要求或 Ctrl+V 贴截图，按 Enter 立即交给 ${esc(defBay.name)} 处理…">${esc(inboxDraftNote)}</textarea>
             <div class="btn-split">
               <button type="button" class="btn primary" id="btnInboxQuickRun" data-inbox-quick-run="${esc(t.id)}" data-inbox-quick-bay="${esc(defBay.id)}" style="height:32px">立即开始 →</button>
               <button type="button" class="btn primary btn-split-caret" id="btnInboxQuickSched" data-inbox-quick-sched="${esc(t.id)}" data-inbox-quick-bay="${esc(defBay.id)}" style="height:32px" title="预约开工时间" aria-label="预约开工时间">${ICONS.chevDn}</button>
@@ -12273,7 +12352,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ${inboxBanner}
         ${renderSourceNoticeHistoryDrawer(t)}
         <div class="focus-grid${ui.inspectorCollapsed ? ' is-insp-hidden' : ''}" id="focusGrid">
-          <div class="stream-col">
+          <div class="stream-col inbox-stream-col" data-drop-scope="inbox:${esc(t.id)}">
             <div class="stream-scroll">
               <div class="inbox-sheet">
                 ${window.StarHelmSmart?.renderInboxSmartStrip?.(t) || ''}
@@ -12291,6 +12370,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   </dl>
                 </div>
                 ${renderSourceMediaSection(t)}
+                ${renderTaskAttachmentsSection(t)}
                 ${renderCommentsSection(t)}
               </div>
             </div>
@@ -18342,6 +18422,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnNewLocal' || id === 'btnEmptyNew') {
       $('#nlTitle').value = '';
       $('#nlDesc').value = '';
+      ui.newLocalStaged = [];
+      updateNewLocalStagedInPlace();
       if ($('#nlDue')) { $('#nlDue').value = ''; syncDateTimeInputWrap($('#nlDue')); }
       if ($('#nlPrio')) $('#nlPrio').value = '0';
       if ($('#nlTarget')) {
@@ -18359,11 +18441,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       setTimeout(() => $('#nlTitle').focus(), 40);
       return;
     }
-    if (id === 'closeNewLocal' || id === 'cancelNewLocal') { closeTermSlashMenu(); closeModalLayer($('#newLocalModal')); return; }
+    if (id === 'btnNlPickFiles') { $('#nlFilePicker')?.click(); return; }
+    if (id === 'btnEtPickFiles') { $('#etFilePicker')?.click(); return; }
+    if (id === 'closeNewLocal' || id === 'cancelNewLocal') {
+      ui.newLocalStaged = [];
+      updateNewLocalStagedInPlace();
+      closeTermSlashMenu();
+      closeModalLayer($('#newLocalModal'));
+      return;
+    }
     if (id === 'confirmNewLocal') {
       await runGuardedAction('createLocalTask', $('#confirmNewLocal'), async () => {
         try {
           const target = $('#nlTarget')?.value || 'local';
+          const staged = Array.isArray(ui.newLocalStaged) ? [...ui.newLocalStaged] : [];
+          const attachments = staged
+            .filter(it => it && it.dataBase64)
+            .map(it => ({ name: it.name, mimeType: it.mimeType, dataBase64: it.dataBase64 }));
+          const filePaths = staged
+            .filter(it => it && it.localPath && !it.dataBase64)
+            .map(it => it.localPath);
+          const prevIds = new Set((ui.snap?.tasks || []).map(x => x.id));
           const snap = await callBackend('createLocalTask', {
             title: $('#nlTitle').value,
             description: $('#nlDesc').value,
@@ -18371,11 +18469,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             priority: Number($('#nlPrio')?.value || 0),
             isCodeTask: $('#nlIsCode').checked,
             targetSource: target,
+            attachments,
+            filePaths,
           });
+          ui.newLocalStaged = [];
+          updateNewLocalStagedInPlace();
           closeTermSlashMenu();
           closeModalLayer($('#newLocalModal'));
+          const created = (snap?.tasks || []).find(x => !prevIds.has(x.id));
+          if (created && ui.activePanel === 'tasks') ui.selectedId = created.id;
           setSnapshot(snap);
-          toast(target === 'local' ? '已加入待派发收件箱' : `已双向同步创建到${target === 'dida365' ? '滴答清单' : '云效'}`);
+          const attSuffix = staged.length ? `（已附带 ${staged.length} 个附件）` : '';
+          toast((target === 'local' ? '已加入待派发收件箱' : `已双向同步创建到${target === 'dida365' ? '滴答清单' : '云效'}`) + attSuffix);
         } catch (err) { toast(err?.message || String(err)); }
       });
       return;
@@ -19174,7 +19279,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (rmSt) {
       const idx = Number(rmSt.dataset.rmIdx);
       const scope = rmSt.dataset.rmStaged || '';
-      if (scope === 'cp' && ui.cpModalTaskId) {
+      if (scope === 'newlocal') {
+        ui.newLocalStaged.splice(idx, 1);
+        updateNewLocalStagedInPlace();
+      } else if (scope === 'cp' && ui.cpModalTaskId) {
         const list = ui.cpStagedByTask[ui.cpModalTaskId] || [];
         list.splice(idx, 1);
         ui.cpStagedByTask[ui.cpModalTaskId] = list;
@@ -19202,6 +19310,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const res = await callBackend('removeAttachment', { taskId: tid, attachmentId: attId });
           if (res?.snapshot) setSnapshot(res.snapshot);
           if ($('#dispatchModal')?.classList.contains('open')) renderDispatchModal();
+          if ($('#editTaskModal')?.classList.contains('open') && ui.editTaskId === tid) renderEditTaskAttachmentsInPlace();
           toast(`已移除附件：${res?.removed?.name || '文件'}`);
         } catch (err) {
           toast('移除附件失败：' + (err?.message || err));
@@ -19387,7 +19496,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       try {
         const res = await callBackend('readAttachmentPreview', { taskId: prevAtt.dataset.previewTask, attachmentId: prevAtt.dataset.previewAtt });
         if (res?.dataUrl) {
-          openLightbox(prevAtt.textContent.trim() || '截图预览', res.dataUrl, prevAtt.dataset.previewPath || '', '', '');
+          openLightbox(prevAtt.dataset.previewName || prevAtt.textContent.trim() || '截图预览', res.dataUrl, prevAtt.dataset.previewPath || '', '', '');
         }
       } catch (err) { toast('无法预览图片：' + (err?.message || err)); }
       return;
@@ -20859,11 +20968,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (pa) {
       const tid = pa.dataset.pickAtt;
       const inTermPrompt = Boolean(pa.closest('#termPromptBox'));
+      const targetTask = (ui.snap?.tasks || []).find(x => x.id === tid);
+      const deliverNow = !inTermPrompt && targetTask?.st !== 'inbox';
       await runGuardedAction('pickAtt:' + tid, pa, async () => {
         try {
-          const res = await callBackend('pickAndAttachFile', { taskId: tid, deliverNow: !inTermPrompt });
+          const res = await callBackend('pickAndAttachFile', { taskId: tid, deliverNow });
           if (res?.snapshot) {
             setSnapshot(res.snapshot);
+            if ($('#editTaskModal')?.classList.contains('open') && ui.editTaskId === tid) renderEditTaskAttachmentsInPlace();
             if (inTermPrompt && res.attachment?.storedPath) {
               stageItemsIntoTermTray(tid, [{
                 path: res.attachment.storedPath,
@@ -20872,7 +20984,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               }], $('#termCmdInput'));
               toast(`已附加到终端输入区：${shortTermAttName(res.attachment.storedPath, res.attachment.name)}（Enter 发送）`);
             } else if (res.attachment) {
-              toast(`已附加只读文件：${res.attachment.name}`);
+              toast(`已附加文件：${res.attachment.name}`);
             }
           }
         } catch (err) { toast('附加失败：' + (err?.message || err)); }
@@ -22652,6 +22764,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#etStatus').dataset.dirty = '0';
     const editDelBtn = $('#btnEditDeleteTask');
     if (editDelBtn) editDelBtn.style.display = canDeleteTask(t) ? '' : 'none';
+    renderEditTaskAttachmentsInPlace();
     openModalLayer($('#editTaskModal'));
     setTimeout(() => $('#etTitle').focus(), 40);
     if (!ui.taskMetaCache[t.id]) {
@@ -23967,8 +24080,136 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (html) dz.insertAdjacentHTML('beforeend', html);
   }
 
+  function updateNewLocalStagedInPlace() {
+    const host = $('#nlStagedHost');
+    if (host) {
+      host.innerHTML = renderStagedChips(ui.newLocalStaged || [], 'newlocal');
+      hydrateInlineImages(host);
+    }
+    const btn = $('#confirmNewLocal');
+    if (btn && !btn.disabled) {
+      const n = (ui.newLocalStaged || []).length;
+      btn.textContent = n ? `创建并附带 ${n} 个附件` : '创建并加入待派发';
+    }
+  }
+
+  function addPathsToNewLocalStaged(paths) {
+    const clean = (paths || []).map(p => String(p || '').trim()).filter(Boolean);
+    if (!clean.length) return;
+    if (!Array.isArray(ui.newLocalStaged)) ui.newLocalStaged = [];
+    const existing = new Set(ui.newLocalStaged.map(it => (it.localPath || '').toLowerCase()).filter(Boolean));
+    let added = 0;
+    for (const fp of clean) {
+      if (ui.newLocalStaged.length >= 20) {
+        toast('单次最多附加 20 个文件或截图', 'warn');
+        break;
+      }
+      if (existing.has(fp.toLowerCase())) continue;
+      existing.add(fp.toLowerCase());
+      const name = fp.replace(/\\/g, '/').split('/').pop() || 'file';
+      const isImg = isTermImageFile(fp, '');
+      ui.newLocalStaged.push({ name, mimeType: isImg ? 'image/*' : 'application/octet-stream', localPath: fp, isImage: isImg });
+      added++;
+    }
+    if (added > 0) {
+      updateNewLocalStagedInPlace();
+      toast(`已添加 ${added} 个截图/文件到新任务`);
+    }
+  }
+
+  function renderEditTaskAttachmentsInPlace() {
+    const host = $('#etAttHost');
+    if (!host || !ui.editTaskId) return;
+    const t = (ui.snap?.tasks || []).find(x => x.id === ui.editTaskId);
+    const atts = t?.attachments || [];
+    if (!atts.length) { host.innerHTML = ''; return; }
+    host.innerHTML = atts.map(a => {
+      const isImg = isImageAttachment(a);
+      const cachedThumb = isImg ? safeImgSrc(ui.attThumbCache[a.id] || '') : '';
+      const safePath = esc(a.storedPath || '');
+      const thumbHtml = isImg
+        ? `<span data-inline-local-path="${safePath}" data-file-task="${esc(t.id)}" style="display:inline-flex"><img class="att-pill-thumb" data-inline-local-img="${safePath}" src="${esc(cachedThumb)}" data-preview-att="${esc(a.id)}" data-preview-task="${esc(t.id)}" data-preview-path="${safePath}" alt="${esc(a.name)}" style="${cachedThumb ? '' : 'display:none'}" /></span>`
+        : '';
+      const nameHtml = isImg
+        ? `<button type="button" class="att-pill-name" data-preview-att="${esc(a.id)}" data-preview-task="${esc(t.id)}" data-preview-path="${safePath}" title="${esc(a.name)}（点击预览）">${esc(a.name)}</button>`
+        : `<button type="button" class="att-pill-name" data-open-local-file="${safePath}" title="${esc(a.name)}（点击打开）">${ICONS.clip} ${esc(a.name)}</button>`;
+      return `<span class="att-pill${isImg ? ' is-img-pill' : ''}">${thumbHtml}${nameHtml}<button type="button" class="att-pill-rm" data-rm-att="${esc(a.id)}" data-rm-att-task="${esc(t.id)}" title="移除该附件">✕</button></span>`;
+    }).join('');
+    hydrateInlineImages(host);
+  }
+
+  async function attachFilesToTaskSilent(fileList, taskId) {
+    if (!taskId || !fileList?.length) return;
+    let added = 0;
+    let latestSnap = null;
+    for (const f of fileList) {
+      try {
+        const st = await readFileAsStaged(f);
+        const r = await callBackend('attachBytes', {
+          taskId,
+          name: st.name,
+          mimeType: st.mimeType,
+          dataBase64: st.dataBase64,
+          deliverNow: false,
+        });
+        if (r?.attachment?.id && st.previewUrl) ui.attThumbCache[r.attachment.id] = st.previewUrl;
+        if (r?.snapshot) latestSnap = r.snapshot;
+        added++;
+      } catch (err) {
+        toast('附加失败：' + (err?.message || err));
+      }
+    }
+    if (latestSnap) setSnapshot(latestSnap);
+    if (added > 0) {
+      if ($('#editTaskModal')?.classList.contains('open') && ui.editTaskId === taskId) renderEditTaskAttachmentsInPlace();
+      if ($('#dispatchModal')?.classList.contains('open')) renderDispatchModal();
+      toast(`已添加 ${added} 个截图/文件附件`);
+    }
+  }
+
+  $('#nlFilePicker')?.addEventListener('change', async e => {
+    const files = [...(e.target.files || [])];
+    e.target.value = '';
+    if (files.length) await addFilesToStaged(files, 'newlocal');
+  });
+  $('#etFilePicker')?.addEventListener('change', async e => {
+    const files = [...(e.target.files || [])];
+    e.target.value = '';
+    if (files.length && ui.editTaskId) await attachFilesToTaskSilent(files, ui.editTaskId);
+  });
+
   async function addFilesToStaged(fileList, scope, targetEl) {
     const sc = String(scope || 'composer');
+    if (sc === 'newlocal') {
+      if (!Array.isArray(ui.newLocalStaged)) ui.newLocalStaged = [];
+      const items = [];
+      for (const f of fileList) {
+        if (ui.newLocalStaged.length + items.length >= 20) {
+          toast('单次最多附加 20 个文件或截图', 'warn');
+          break;
+        }
+        try { items.push(await readFileAsStaged(f)); }
+        catch (err) { toast(err?.message || String(err)); }
+      }
+      if (!items.length) return;
+      ui.newLocalStaged = [...ui.newLocalStaged, ...items];
+      updateNewLocalStagedInPlace();
+      toast(`已添加 ${items.length} 个截图/文件到新任务`);
+      return;
+    }
+    if (sc === 'quickcapture') {
+      await window.StarHelmSmart?.addQuickCaptureFiles?.(fileList);
+      return;
+    }
+    if (sc === 'edittask') {
+      if (ui.editTaskId) await attachFilesToTaskSilent(fileList, ui.editTaskId);
+      return;
+    }
+    if (sc.startsWith('inbox:')) {
+      const tid = sc.slice(6) || ui.selectedId;
+      if (tid) await attachFilesToTaskSilent(fileList, tid);
+      return;
+    }
     if (sc === 'dispatch') {
       await attachFilesToDispatchModal(fileList);
       return;
@@ -24051,6 +24292,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const items = [...(e.clipboardData?.items || [])];
     const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
     if (!files.length) return;
+    if (topModal?.id === 'newLocalModal') {
+      e.preventDefault();
+      await addFilesToStaged(files, 'newlocal');
+      return;
+    }
+    if (topModal?.id === 'editTaskModal' && ui.editTaskId) {
+      e.preventDefault();
+      await attachFilesToTaskSilent(files, ui.editTaskId);
+      return;
+    }
     if (topModal?.id === 'checkpointModal') {
       e.preventDefault();
       await addFilesToStaged(files, 'cp');
@@ -24083,7 +24334,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
-    const inOtherField = activeEl && !activeEl.closest?.('#liveComposerBar') && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
+    const inInboxQuick = activeEl?.id === 'inboxQuickInput' || Boolean(e.target?.closest?.('.inbox-stream-col'));
+    const inOtherField = activeEl && !activeEl.closest?.('#liveComposerBar') && activeEl.id !== 'inboxQuickInput' && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
+    const selTask = ui.selectedId ? (ui.snap?.tasks || []).find(x => x.id === ui.selectedId) : null;
+    if (!inOtherField && selTask?.st === 'inbox' && (inInboxQuick || !activeEl?.closest?.('#liveComposerBar'))) {
+      e.preventDefault();
+      await attachFilesToTaskSilent(files, selTask.id);
+      return;
+    }
     if (!inOtherField && ui.selectedId && $('#steerInput')) {
       e.preventDefault();
       await addFilesToStaged(files, 'composer');
@@ -28360,9 +28618,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (event === 'window:filedrop' && payload?.paths?.length) {
       if (!claimFileDropOnce(payload.paths)) return;
       const openModal = getTopOpenModal();
+      if (openModal?.id === 'newLocalModal') {
+        addPathsToNewLocalStaged(payload.paths);
+        return;
+      }
+      if (openModal?.id === 'quickCaptureModal') {
+        window.StarHelmSmart?.addQuickCaptureFilePaths?.(payload.paths);
+        return;
+      }
+      if (openModal?.id === 'editTaskModal' && ui.editTaskId) {
+        const editTid = ui.editTaskId;
+        callBackend('attachFilePaths', { taskId: editTid, paths: payload.paths, deliverNow: false })
+          .then(r => {
+            if (r?.snapshot) setSnapshot(r.snapshot);
+            renderEditTaskAttachmentsInPlace();
+            toast(`已拖入 ${payload.paths.length} 个附件`);
+          })
+          .catch(err => toast('拖入附件失败：' + (err?.message || err)));
+        return;
+      }
       const isDispatchOpen = openModal?.id === 'dispatchModal';
       const isCpOpen = openModal?.id === 'checkpointModal';
-      // Ignore file drops when unrelated modals (Settings, New Task, About, etc.) are open,
+      // Ignore file drops when unrelated modals (Settings, About, etc.) are open,
       // or when viewing Dashboard / Plugin panels where no task stage is visible!
       if (openModal && !isDispatchOpen && !isCpOpen) return;
       if (!openModal && ui.activePanel !== 'tasks' && ui.activePanel !== 'matrix') return;
@@ -28382,7 +28659,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         focusChatEl ||
         document.querySelector(`.m-pane[data-zoom="${CSS.escape(targetId)}"] [data-m-chat-input]`)
       );
-      const deliverNow = !willInsertToInput && !isCpOpen && !isDispatchOpen;
+      const isInboxTarget = targetIds.every(tid => (ui.snap?.tasks || []).find(x => x.id === tid)?.st === 'inbox');
+      const deliverNow = !willInsertToInput && !isCpOpen && !isDispatchOpen && !isInboxTarget;
       (async () => {
         let lastRes = null;
         for (const tid of targetIds) {
@@ -29860,6 +30138,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   let stagedDragState = null;
   function getStagedListByScope(scope) {
     if (!scope) return null;
+    if (scope === 'newlocal') {
+      if (!Array.isArray(ui.newLocalStaged)) return null;
+      return { list: ui.newLocalStaged, rerender: () => updateNewLocalStagedInPlace() };
+    }
     if (scope === 'cp' && ui.cpModalTaskId) {
       if (!Array.isArray(ui.cpStagedByTask[ui.cpModalTaskId])) return null;
       return { list: ui.cpStagedByTask[ui.cpModalTaskId], rerender: () => updateCpStagedStripInPlace(ui.cpModalTaskId) };

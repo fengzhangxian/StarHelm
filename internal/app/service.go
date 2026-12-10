@@ -757,25 +757,65 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "createLocalTask":
 		var p struct {
-			Title        string   `json:"title"`
-			Description  string   `json:"description"`
-			Due          string   `json:"due"`
-			Priority     int      `json:"priority"`
-			IsCodeTask   bool     `json:"isCodeTask"`
-			TargetSource string   `json:"targetSource"` // local | dida365 | yunxiao
-			ProjectID    string   `json:"projectId"`
-			Tags         []string `json:"tags"`
-			RepoPath     string   `json:"repoPath"`
+			Title        string                   `json:"title"`
+			Description  string                   `json:"description"`
+			Due          string                   `json:"due"`
+			Priority     int                      `json:"priority"`
+			IsCodeTask   bool                     `json:"isCodeTask"`
+			TargetSource string                   `json:"targetSource"` // local | dida365 | yunxiao
+			ProjectID    string                   `json:"projectId"`
+			Tags         []string                 `json:"tags"`
+			RepoPath     string                   `json:"repoPath"`
+			Attachments  []domain.AttachmentInput `json:"attachments"`
+			FilePaths    []string                 `json:"filePaths"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		created, err := s.sched.CreateTask(ctx, p.TargetSource, p.Title, p.Description, p.Due, p.ProjectID, p.Priority, p.IsCodeTask)
+		if len(p.Attachments)+len(p.FilePaths) > 20 {
+			return nil, errors.New("单次最多附加 20 个文件或截图")
+		}
+		title := strings.TrimSpace(p.Title)
+		if title == "" {
+			if len(p.Attachments) > 0 && strings.TrimSpace(p.Attachments[0].Name) != "" {
+				title = "附件任务 · " + strings.TrimSpace(p.Attachments[0].Name)
+			} else if len(p.FilePaths) > 0 && strings.TrimSpace(p.FilePaths[0]) != "" {
+				title = "附件任务 · " + filepath.Base(strings.TrimSpace(p.FilePaths[0]))
+			}
+		}
+		resolvedPaths := make([]string, 0, len(p.FilePaths))
+		for _, fp := range p.FilePaths {
+			fp = strings.TrimSpace(fp)
+			if fp == "" {
+				continue
+			}
+			absPath, aErr := s.resolveAllowedLocalFile(ctx, fp, "")
+			if aErr != nil {
+				return nil, aErr
+			}
+			resolvedPaths = append(resolvedPaths, absPath)
+		}
+		created, err := s.sched.CreateTask(ctx, p.TargetSource, title, p.Description, p.Due, p.ProjectID, p.Priority, p.IsCodeTask)
 		if err != nil {
 			return nil, err
 		}
 		if created != nil && (len(p.Tags) > 0 || strings.TrimSpace(p.RepoPath) != "") {
 			_, _ = s.sched.UpdateTaskMetaExtras(ctx, created.ID, p.Tags, strings.TrimSpace(p.RepoPath))
+		}
+		if created != nil {
+			for _, att := range p.Attachments {
+				if strings.TrimSpace(att.DataBase64) == "" {
+					continue
+				}
+				if _, aErr := s.sched.AttachBytes(ctx, created.ID, att, false); aErr != nil {
+					return nil, aErr
+				}
+			}
+			for _, absPath := range resolvedPaths {
+				if _, aErr := s.sched.AttachFileWithMode(ctx, created.ID, absPath, false); aErr != nil {
+					return nil, aErr
+				}
+			}
 		}
 		return s.sched.Snapshot(ctx)
 

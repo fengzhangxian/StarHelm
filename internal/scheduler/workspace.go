@@ -634,8 +634,8 @@ func (w *WorkspaceManager) ReadAttachmentPreview(ctx context.Context, taskID, at
 		if !strings.HasPrefix(mt, "image/") {
 			return "", errors.New("该附件不是图片格式")
 		}
-		if a.SizeBytes > 4*1024*1024 {
-			return "", errors.New("图片超过 4MB，请在文件夹中查看")
+		if a.SizeBytes > 12*1024*1024 {
+			return "", errors.New("图片超过 12MB，请在文件夹中查看")
 		}
 		b, rErr := os.ReadFile(a.StoredPath)
 		if rErr != nil {

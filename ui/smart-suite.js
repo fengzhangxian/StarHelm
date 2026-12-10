@@ -106,7 +106,7 @@
     cmdActiveIdx: 0,
     cmdItems: [],
 
-    qcImage: null,
+    qcAttachments: [],
     wbModalTaskId: '',
     qcParsing: false,
     qcSeq: 0,
@@ -797,6 +797,7 @@
     const modal = $('#quickCaptureModal');
     const box = ensureModalBox(modal, 'sm-qc-modal-box');
     if (!box) return;
+    box.dataset.dropScope = 'quickcapture';
     if (!box.classList.contains('is-modal-positioned')) {
       box.style.width = 'min(580px, 92vw)';
     }
@@ -804,13 +805,20 @@
       <div class="modal-hd">
         <div style="display:flex;align-items:center;gap:8px">
           <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.zap}<span>极速捕获</span></strong>
-          <span class="sm-muted">直接输入、粘贴报错日志或 Ctrl+V 贴截图</span>
+          <span class="sm-muted">支持文字、截图和文件</span>
         </div>
         <button type="button" class="icon-btn" data-sm-close-modal="quickCaptureModal" title="关闭 (Esc)" aria-label="关闭">${SM_ICONS.close}</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
-        <textarea id="smQcRaw" class="native-ta" style="min-height:110px" placeholder="粘贴一句临时需求、微信/钉钉聊天记录、报错堆栈，或直接 Ctrl+V 粘贴截图…"></textarea>
-        <div id="smQcImgSlot"></div>
+        <textarea id="smQcRaw" class="native-ta" style="min-height:110px" placeholder="输入临时需求、粘贴聊天记录或报错日志，支持 Ctrl+V 贴截图或拖拽文件…"></textarea>
+        <div class="cp-drop-zone nl-att-zone" id="smQcDropZone" data-drop-scope="quickcapture">
+          <div class="cp-drop-hint">
+            <span>截图 / 文件 · 支持 Ctrl+V 粘贴或拖入</span>
+            <button type="button" class="btn nl-pick-btn" id="btnSmQcPickFiles" data-sm-qc-pick="1">+ 选择文件</button>
+          </div>
+          <input type="file" id="smQcFilePicker" multiple style="display:none" />
+          <div id="smQcImgSlot"></div>
+        </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn sm-mini-btn" id="smQcAiBtn" data-sm-qc-parse="1">✦ AI 智能提炼</button>
           <span id="smQcEngineLbl" class="sm-muted">支持 Ctrl+Enter 直接入待派发</span>
@@ -853,29 +861,151 @@
           <button type="button" class="btn primary" id="smQcSubmitBtn" data-sm-qc-submit="1">立即入待派发</button>
         </div>
       </div>`;
+    $('#smQcFilePicker')?.addEventListener('change', async e => {
+      const files = [...(e.target.files || [])];
+      e.target.value = '';
+      if (files.length) await addQuickCaptureFiles(files);
+    });
     renderQuickCaptureImageSlot();
+  }
+
+  function isQcImageName(pathOrName, mimeType) {
+    if (String(mimeType || '').toLowerCase().startsWith('image/')) return true;
+    return /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i.test(String(pathOrName || '').trim());
+  }
+
+  function readQcFileAsStaged(file) {
+    return new Promise((resolve, reject) => {
+      if (file.size > 50 * 1024 * 1024) { reject(new Error(`${file.name || '文件'} 超过 50MB 上限`)); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const commaIdx = dataUrl.indexOf(',');
+        if (commaIdx < 0) { reject(new Error('读取文件失败')); return; }
+        const mime = file.type || (dataUrl.match(/^data:([^;]+);/)?.[1] || 'application/octet-stream');
+        const isImg = isQcImageName(file.name, mime);
+        const ext = (mime.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+        const name = (file.name && file.name !== 'image.png') ? file.name : `screenshot-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.${ext}`;
+        resolve({
+          name,
+          mimeType: mime,
+          dataBase64: dataUrl.slice(commaIdx + 1),
+          dataUrl: isImg ? dataUrl : '',
+          isImage: isImg,
+        });
+      };
+      reader.onerror = () => reject(new Error('读取文件失败'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function addQuickCaptureFiles(fileList) {
+    const files = [...(fileList || [])].filter(Boolean);
+    if (!files.length) return;
+    if (!Array.isArray(S.qcAttachments)) S.qcAttachments = [];
+    let added = 0;
+    for (const f of files) {
+      if (S.qcAttachments.length >= 20) {
+        toast('单次最多附加 20 个文件或截图', 'warn');
+        break;
+      }
+      try {
+        S.qcAttachments.push(await readQcFileAsStaged(f));
+        added++;
+      } catch (err) {
+        toast(errMsg(err), 'warn');
+      }
+    }
+    if (added > 0) {
+      renderQuickCaptureImageSlot();
+      toast(`已添加 ${added} 个截图/文件`);
+    }
+  }
+
+  function addQuickCaptureFilePaths(paths) {
+    const clean = (paths || []).map(p => String(p || '').trim()).filter(Boolean);
+    if (!clean.length) return;
+    if (!Array.isArray(S.qcAttachments)) S.qcAttachments = [];
+    const existing = new Set(S.qcAttachments.map(it => (it.localPath || '').toLowerCase()).filter(Boolean));
+    let added = 0;
+    for (const fp of clean) {
+      if (S.qcAttachments.length >= 20) {
+        toast('单次最多附加 20 个文件或截图', 'warn');
+        break;
+      }
+      if (existing.has(fp.toLowerCase())) continue;
+      existing.add(fp.toLowerCase());
+      const name = fp.replace(/\\/g, '/').split('/').pop() || 'file';
+      const isImg = isQcImageName(fp, '');
+      S.qcAttachments.push({
+        name,
+        mimeType: isImg ? 'image/*' : 'application/octet-stream',
+        localPath: fp,
+        isImage: isImg,
+      });
+      added++;
+    }
+    if (added > 0) {
+      renderQuickCaptureImageSlot();
+      toast(`已添加 ${added} 个截图/文件`);
+    }
   }
 
   function renderQuickCaptureImageSlot() {
     const slot = $('#smQcImgSlot');
     if (!slot) return;
-    if (!S.qcImage) {
+    const list = Array.isArray(S.qcAttachments) ? S.qcAttachments : [];
+    const btn = $('#smQcSubmitBtn');
+    if (btn && !btn.disabled) {
+      btn.textContent = list.length ? `立即入待派发（含 ${list.length} 附件）` : '立即入待派发';
+    }
+    if (!list.length) {
       slot.innerHTML = '';
       return;
     }
-    slot.innerHTML = `
-      <div class="sm-qc-img-preview">
-        <img src="${esc(S.qcImage.dataUrl)}" alt="已粘贴截图" />
-        <div style="flex:1;min-width:0">
-          <div style="font-size:12px;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(S.qcImage.name)}</div>
-          <div class="sm-muted">${esc(S.qcImage.mimeType)} · 入单后自动挂为只读附件</div>
-        </div>
-        <button type="button" class="btn sm-mini-btn" data-sm-qc-clear-img="1">移除截图</button>
-      </div>`;
+    slot.innerHTML = `<div class="staged-strip">${list.map((it, idx) => {
+      const safeName = esc(it.name || '未命名文件');
+      if (it.dataUrl) {
+        const safeUrl = esc(it.dataUrl);
+        return `
+          <div class="staged-chip is-img" title="${safeName}（点击缩略图放大预览）">
+            <div class="staged-thumb-wrap" data-lb-src="${safeUrl}" data-lb-title="${safeName}">
+              <img class="staged-thumb" src="${safeUrl}" alt="${safeName}" draggable="false" />
+              <span class="staged-thumb-zoom">放大</span>
+            </div>
+            <div class="staged-meta">
+              <span class="staged-name">${safeName}</span>
+              <span class="staged-hint">点击放大预览</span>
+            </div>
+            <button type="button" class="staged-rm" data-sm-qc-rm-att="${idx}" title="移除">✕</button>
+          </div>`;
+      }
+      if (it.localPath && it.isImage) {
+        const safePath = esc(it.localPath);
+        return `
+          <div class="staged-chip is-img" title="${safeName}（点击缩略图放大预览）">
+            <div class="staged-thumb-wrap" data-open-local-image="${safePath}" data-inline-local-path="${safePath}" data-inline-alt="${safeName}">
+              <img class="staged-thumb" data-inline-local-img="${safePath}" alt="${safeName}" style="display:none" draggable="false" />
+              <span class="staged-thumb-zoom">放大</span>
+            </div>
+            <div class="staged-meta">
+              <span class="staged-name">${safeName}</span>
+              <span class="staged-hint">点击放大预览</span>
+            </div>
+            <button type="button" class="staged-rm" data-sm-qc-rm-att="${idx}" title="移除">✕</button>
+          </div>`;
+      }
+      return `
+        <div class="staged-chip" title="${safeName}">
+          <span class="staged-name">${safeName}</span>
+          <button type="button" class="staged-rm" data-sm-qc-rm-att="${idx}" title="移除">✕</button>
+        </div>`;
+    }).join('')}</div>`;
+    C()?.hydrateInlineImages?.(slot);
   }
 
   function openQuickCapture() {
-    S.qcImage = null;
+    S.qcAttachments = [];
     S.qcParsing = false;
     S.qcSeq++;
     renderQuickCaptureModal();
@@ -885,15 +1015,16 @@
 
   async function runQuickCaptureParse(btn) {
     const rawText = ($('#smQcRaw')?.value || '').trim();
-    if (!rawText && !S.qcImage) {
-      toast('请先输入内容或粘贴截图', 'warn');
+    const hasImg = (S.qcAttachments || []).some(it => it?.isImage);
+    if (!rawText && !(S.qcAttachments || []).length) {
+      toast('请先输入内容、粘贴截图或拖入文件', 'warn');
       return;
     }
     const seq = ++S.qcSeq;
     S.qcParsing = true;
     const stopLoading = beginBtnLoad(btn, 'AI 提炼中…');
     try {
-      const draft = await callBackend('parseQuickCapture', { rawText, hasImage: Boolean(S.qcImage) });
+      const draft = await callBackend('parseQuickCapture', { rawText, hasImage: hasImg });
       if (S.qcSeq !== seq) return;
       if (draft?.title && $('#smQcTitle')) $('#smQcTitle').value = draft.title;
       if (draft?.description && $('#smQcRaw') && !rawText) $('#smQcRaw').value = draft.description;
@@ -916,9 +1047,11 @@
     const aiDesc = ($('#smQcRaw')?.dataset?.aiDesc || '').trim();
     const titleInput = ($('#smQcTitle')?.value || '').trim();
     const firstLine = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
-    const title = titleInput || firstLine.slice(0, 64) || (S.qcImage ? `截图待办 (${S.qcImage.name})` : '');
+    const stagedList = Array.isArray(S.qcAttachments) ? [...S.qcAttachments] : [];
+    const firstAtt = stagedList[0] || null;
+    const title = titleInput || firstLine.slice(0, 64) || (firstAtt ? `附件待办 (${firstAtt.name})` : '');
     if (!title) {
-      toast('请先输入待办内容或标题', 'warn');
+      toast('请先输入待办内容、标题或添加附件', 'warn');
       $('#smQcRaw')?.focus();
       return;
     }
@@ -929,7 +1062,12 @@
     const isCodeTask = Boolean($('#smQcIsCode')?.checked);
     const description = raw || aiDesc || title;
     const prevIds = new Set(getTasks().map(t => t.id));
-    const imgToAttach = S.qcImage;
+    const attachments = stagedList
+      .filter(it => it && it.dataBase64)
+      .map(it => ({ name: it.name, mimeType: it.mimeType, dataBase64: it.dataBase64 }));
+    const filePaths = stagedList
+      .filter(it => it && it.localPath && !it.dataBase64)
+      .map(it => it.localPath);
 
     const core = C();
     const run = async () => {
@@ -943,33 +1081,21 @@
           targetSource: 'local',
           projectId: '',
           tags,
+          attachments,
+          filePaths,
         });
         if (snap) core?.setSnapshot(snap);
         const allTasks = snap?.tasks || getTasks();
         const created = allTasks.find(t => !prevIds.has(t.id))
           || allTasks.filter(t => t.source === 'local' && t.title === title).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))[0];
 
-        if (created && imgToAttach) {
-          try {
-            const attRes = await callBackend('attachBytes', {
-              taskId: created.id,
-              name: imgToAttach.name,
-              mimeType: imgToAttach.mimeType,
-              dataBase64: imgToAttach.dataBase64,
-              deliverNow: false,
-            });
-            if (attRes?.snapshot) core?.setSnapshot(attRes.snapshot);
-          } catch (attErr) {
-            toast('任务已创建，但截图挂载失败：' + errMsg(attErr), 'warn');
-          }
-        }
-        S.qcImage = null;
+        S.qcAttachments = [];
         closeModal($('#quickCaptureModal'));
         if (created && core) {
           core.ui.selectedId = created.id;
           core.renderAll();
         }
-        toast(`已极速入待派发：${title}`);
+        toast(`已极速入待派发：${title}${stagedList.length ? `（含 ${stagedList.length} 个附件）` : ''}`);
       } catch (err) {
         toast('创建失败：' + errMsg(err), 'warn');
       }
@@ -3496,7 +3622,16 @@
 
     // Quick Capture buttons
     if (target.closest('[data-sm-open-qc]')) { openQuickCapture(); return; }
-    if (target.closest('[data-sm-qc-clear-img]')) { S.qcImage = null; renderQuickCaptureImageSlot(); return; }
+    if (target.closest('[data-sm-qc-pick]')) { $('#smQcFilePicker')?.click(); return; }
+    const rmQcAtt = target.closest('[data-sm-qc-rm-att]');
+    if (rmQcAtt) {
+      const idx = Number(rmQcAtt.dataset.smQcRmAtt);
+      if (Array.isArray(S.qcAttachments) && idx >= 0 && idx < S.qcAttachments.length) {
+        S.qcAttachments.splice(idx, 1);
+        renderQuickCaptureImageSlot();
+      }
+      return;
+    }
     const qcParseBtn = target.closest('[data-sm-qc-parse]');
     if (qcParseBtn) { await runQuickCaptureParse(qcParseBtn); return; }
     const qcSubmitBtn = target.closest('[data-sm-qc-submit]');
@@ -4876,30 +5011,13 @@
     }
   }
 
-  function handleDocumentPaste(e) {
+  async function handleDocumentPaste(e) {
     if (!$('#quickCaptureModal')?.classList.contains('open')) return;
     const items = [...(e.clipboardData?.items || [])];
-    const imgItem = items.find(it => it.type && it.type.startsWith('image/'));
-    if (!imgItem) return;
-    const file = imgItem.getAsFile();
-    if (!file) return;
+    const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
+    if (!files.length) return;
     e.preventDefault();
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      const commaIdx = dataUrl.indexOf(',');
-      if (commaIdx < 0) return;
-      const ext = (file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
-      S.qcImage = {
-        name: file.name || `capture-${Date.now()}.${ext}`,
-        mimeType: file.type || 'image/png',
-        dataBase64: dataUrl.slice(commaIdx + 1),
-        dataUrl,
-      };
-      renderQuickCaptureImageSlot();
-      toast('已捕获剪贴板截图，入单时自动挂载');
-    };
-    reader.readAsDataURL(file);
+    await addQuickCaptureFiles(files);
   }
 
   /* ========================================================================
@@ -7781,6 +7899,8 @@
     renderActivityPopover,
     openEnhancedCommandPalette,
     openQuickCapture,
+    addQuickCaptureFiles,
+    addQuickCaptureFilePaths,
     renderSwimlanePanel,
     renderReleaseCenterPanel,
     loadReleaseCenter,

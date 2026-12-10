@@ -745,6 +745,83 @@ func TestDispatchClearsStaleScreenAndElapsedOnFreshRun(t *testing.T) {
 	}
 }
 
+func TestCreateLocalTaskWithScreenshotsAndFiles(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	svc := NewService(st, sched, nil, nil)
+	svc.skipAutostartSync = true
+
+	// Create a local file on disk to simulate native filedrop
+	dropDir := t.TempDir()
+	logPath := filepath.Join(dropDir, "crash.log")
+	if err := os.WriteFile(logPath, []byte("ERROR: timeout on upstream"), 0o644); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+	// Minimal valid 1x1 PNG base64
+	pngB64 := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+	// 1) Create local task with BOTH base64 screenshot AND dropped local filePath (and empty title -> auto-derived!)
+	snapAny := mustCall(t, svc, ctx, "createLocalTask", map[string]any{
+		"title":        "",
+		"description":  "帮我分析这个报错截图和日志",
+		"priority":     3,
+		"isCodeTask":   false,
+		"targetSource": "local",
+		"attachments": []map[string]any{
+			{"name": "error-shot.png", "mimeType": "image/png", "dataBase64": pngB64},
+		},
+		"filePaths": []string{logPath},
+	})
+	snap := snapAny.(domain.Snapshot)
+	if len(snap.Tasks) != 1 {
+		t.Fatalf("expected 1 created task, got %d", len(snap.Tasks))
+	}
+	tk := snap.Tasks[0]
+	if tk.Title != "附件任务 · error-shot.png" {
+		t.Fatalf("expected auto-derived title from first attachment, got %q", tk.Title)
+	}
+	if len(tk.Attachments) != 2 {
+		t.Fatalf("expected 2 persisted attachments on local task, got %d (%+v)", len(tk.Attachments), tk.Attachments)
+	}
+	var shotAttID string
+	for _, a := range tk.Attachments {
+		if a.Name == "error-shot.png" {
+			shotAttID = a.ID
+		}
+		if _, statErr := os.Stat(a.StoredPath); statErr != nil {
+			t.Fatalf("expected isolated attachment file to exist on disk: %s (%v)", a.StoredPath, statErr)
+		}
+	}
+	if shotAttID == "" {
+		t.Fatalf("expected screenshot attachment error-shot.png in %+v", tk.Attachments)
+	}
+
+	// 2) Verify readAttachmentPreview works for the newly created task's screenshot
+	prevAny := mustCall(t, svc, ctx, "readAttachmentPreview", map[string]any{
+		"taskId":       tk.ID,
+		"attachmentId": shotAttID,
+	})
+	prevMap := prevAny.(map[string]string)
+	if !strings.HasPrefix(prevMap["dataUrl"], "data:image/png;base64,") {
+		t.Fatalf("unexpected attachment preview dataUrl: %q", prevMap["dataUrl"])
+	}
+
+	// 3) Verify empty title + empty attachments still rejects cleanly
+	if _, err := svc.Call(ctx, "createLocalTask", mustMarshal(map[string]any{
+		"title":        "   ",
+		"description":  "no attachments",
+		"targetSource": "local",
+	})); err == nil {
+		t.Fatalf("expected error when both title and attachments are empty")
+	}
+}
+
 func mustCall(t *testing.T, svc *Service, ctx context.Context, action string, payload any) any {
 	t.Helper()
 	res, err := svc.Call(ctx, action, mustMarshal(payload))

@@ -473,11 +473,11 @@
 
   <!-- Create Task Modal (supports Local + Two-Way Create to Dida365 / Yunxiao) -->
   <div class="modal-layer" id="newLocalModal">
-    <div class="modal-box medium-modal-box">
+    <div class="modal-box medium-modal-box" data-drop-scope="newlocal">
       <div class="modal-hd">
         <div>
           <h3>新建任务</h3>
-          <p>可建为本地临时任务，或开启双向同步直接创建到滴答清单 / 云效</p>
+          <p>支持本地任务，或同步创建到滴答清单 / 云效</p>
         </div>
         <button class="icon-btn" id="closeNewLocal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -494,7 +494,15 @@
           <input id="nlTitle" type="text" class="native-input" placeholder="任务标题，例如：/weekly-report 生成本周周报" autocomplete="off" />
         </div>
         <div class="slash-field-wrap nl-desc-wrap">
-          <textarea id="nlDesc" class="native-ta" placeholder="任务背景、说明或输入 / 选择已安装技能（如 /weekly-report）..."></textarea>
+          <textarea id="nlDesc" class="native-ta" placeholder="任务背景、说明，支持 Ctrl+V 粘贴截图、拖拽文件，或输入 / 选择技能..."></textarea>
+        </div>
+        <div class="cp-drop-zone nl-att-zone" id="nlDropZone" data-drop-scope="newlocal">
+          <div class="cp-drop-hint">
+            <span>截图 / 文件 · 支持 Ctrl+V 粘贴或拖入</span>
+            <button type="button" class="btn nl-pick-btn" id="btnNlPickFiles">+ 选择文件</button>
+          </div>
+          <input type="file" id="nlFilePicker" multiple style="display:none" />
+          <div id="nlStagedHost"></div>
         </div>
         <div class="s-grid-2">
           <div class="s-field">
@@ -528,7 +536,7 @@
 
   <!-- Comprehensive Edit Task Modal (Tool-Aware Two-Way Sync for Dida365 / Yunxiao / Local) -->
   <div class="modal-layer" id="editTaskModal">
-    <div class="modal-box large-modal-box">
+    <div class="modal-box large-modal-box" data-drop-scope="edittask">
       <div class="modal-hd">
         <div>
           <h3 id="etModalTitle">编辑任务详情</h3>
@@ -549,6 +557,16 @@
           <div class="s-field et-notes-field" id="etNotesField">
             <label for="etExtraNotes"><span>本地补充备注（仅星舵可见，派发时自动附带给智能体）</span></label>
             <textarea id="etExtraNotes" class="native-ta" placeholder="记录个人排查思路或给 AI 的额外约束..."></textarea>
+          </div>
+          <div class="s-field et-att-field" id="etAttField">
+            <div class="cp-drop-zone nl-att-zone" id="etDropZone" data-drop-scope="edittask">
+              <div class="cp-drop-hint">
+                <span>截图 / 文件附件 · 支持 Ctrl+V 粘贴或拖入</span>
+                <button type="button" class="btn nl-pick-btn" id="btnEtPickFiles">+ 添加文件</button>
+              </div>
+              <input type="file" id="etFilePicker" multiple style="display:none" />
+              <div id="etAttHost" class="att-pills-wrap"></div>
+            </div>
           </div>
         </div>
         <div class="modal-col-side">
