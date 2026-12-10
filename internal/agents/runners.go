@@ -2106,7 +2106,6 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 	}
 	sub := tail[start:]
 	hasIdleShortcutsHint := false
-	hasHollowInProgress := false
 	for _, raw := range sub {
 		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
 		if plain == "" {
@@ -2148,7 +2147,29 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 		if isOrcaLiveBgTaskHeaderLine(plain) && (strings.HasSuffix(compactLow, "running") || strings.Contains(compactLow, " running")) {
 			return true
 		}
-		// 6. Hollow in-progress tool line (`○ Running (...)`, `○ Calling ...`, etc.)
+	}
+	if hasIdleShortcutsHint {
+		return false
+	}
+	// 6. Hollow in-progress tool line (`○ Running (...)`, `○ Editing (...)`) captured between spinner ticks,
+	// scoped strictly to the CURRENT turn (excluding canceled/errored hollow lines from earlier turns before
+	// a later `> <prompt>` turn or agent error).
+	mainSub, _ := splitOrcaScreenFooter(sub)
+	hasHollowInProgress := false
+	for _, raw := range mainSub {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		if plain == "" {
+			continue
+		}
+		// A subsequent user turn or agent error/cancellation invalidates any earlier hollow tool line.
+		if (strings.HasPrefix(plain, "> ") && strings.TrimSpace(plain[2:]) != "") ||
+			(strings.HasPrefix(plain, "❯ ") && strings.TrimSpace(strings.TrimPrefix(plain, "❯ ")) != "") ||
+			strings.HasPrefix(plain, "⚠ ") ||
+			strings.HasPrefix(plain, "Error ID:") ||
+			strings.Contains(plain, "CORTEX_STEP_STATUS_CANCELED") {
+			hasHollowInProgress = false
+			continue
+		}
 		for _, pfx := range []string{"○ Running", "○ Calling ", "○ Reading ", "○ Exploring ", "○ Writing ", "○ Searching ", "○ Editing ", "○ Fetching ", "○ Executing "} {
 			if strings.HasPrefix(plain, pfx) {
 				hasHollowInProgress = true
@@ -2156,7 +2177,7 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 			}
 		}
 	}
-	return hasHollowInProgress && !hasIdleShortcutsHint
+	return hasHollowInProgress
 }
 
 // OrcaScreenShowsLiveExecution reports whether a rendered Orca terminal screen currently shows live execution.
@@ -5253,6 +5274,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	var screenEmitMu sync.Mutex
 	var lastEmittedScreen string
 	var latestLiveFrame string
+	var latestRawTail []string
 	var latestInPicker bool
 
 	isTaskFocused := func() bool {
@@ -5547,6 +5569,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			}
 			screenEmitMu.Lock()
 			latestLiveFrame = frame
+			latestRawTail = append([]string(nil), resp.Result.Terminal.Tail...)
 			latestInPicker = inPicker
 			curLastEmitted := lastEmittedScreen
 			screenEmitMu.Unlock()
@@ -5677,9 +5700,16 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					return
 				case "done", "idle", "completed":
 					screenEmitMu.Lock()
+					curRawTail := latestRawTail
 					curLiveFrame := latestLiveFrame
 					screenEmitMu.Unlock()
-					if curLiveFrame != "" && orcaScreenShowsLiveExecution(strings.Split(curLiveFrame, "\n")) {
+					liveExecNow := false
+					if len(curRawTail) > 0 {
+						liveExecNow = orcaScreenShowsLiveExecution(curRawTail)
+					} else if curLiveFrame != "" {
+						liveExecNow = orcaScreenShowsLiveExecution(strings.Split(curLiveFrame, "\n"))
+					}
+					if liveExecNow {
 						// Live terminal screen unmistakably shows active execution (`esc to cancel`, Braille spinner,
 						// `Running command...`, `○ Running (...)`, or queued `▸` messages) even though `orca agent list`
 						// reported a stale `"done"`: keep watching and never prematurely flip the task to StatusReview!
@@ -9869,10 +9899,17 @@ func cleanOrcaStartupPreambleLines(lines []string) []string {
 	if len(lines) == 0 {
 		return lines
 	}
-	scanLimit := min(len(lines), 80)
+	// Never strip the active bottom live footer dock (e.g. `─── / > / ─── / ? for shortcuts / Powerline`):
+	// on 30-50 line viewport `--screen` frames, `len(lines) < 80`, so scanning the whole slice would falsely
+	// delete the live `? for shortcuts` hint line!
+	mainPart, footerPart := splitOrcaScreenFooter(lines)
+	if len(mainPart) == 0 {
+		return lines
+	}
+	scanLimit := min(len(mainPart), 80)
 	hasStartupNoise := false
 	for i := 0; i < scanLimit; i++ {
-		tr := strings.TrimSpace(lines[i])
+		tr := strings.TrimSpace(mainPart[i])
 		if tr == "" {
 			continue
 		}
@@ -9891,8 +9928,8 @@ func cleanOrcaStartupPreambleLines(lines []string) []string {
 		return lines
 	}
 
-	out := make([]string, len(lines))
-	copy(out, lines)
+	out := make([]string, len(mainPart))
+	copy(out, mainPart)
 
 	// Step 1: Drop pre-agent shell banner (e.g. oh-my-posh) + echoed shell launch command when agent output follows.
 	launchIdx := -1
@@ -9979,7 +10016,7 @@ func cleanOrcaStartupPreambleLines(lines []string) []string {
 	}
 
 	// Step 3: Clean remaining startup-window noise (standalone braille spinners, glued [Pasted text], stray ? for shortcuts)
-	cleaned := make([]string, 0, len(out))
+	cleaned := make([]string, 0, len(out)+len(footerPart))
 	headLimit := min(len(out), 80)
 	for i, ln := range out {
 		if i < headLimit {
@@ -10011,7 +10048,11 @@ func cleanOrcaStartupPreambleLines(lines []string) []string {
 		}
 		cleaned = append(cleaned, ln)
 	}
-	return collapseOrcaStartupBannerDuplicates(cleaned)
+	cleaned = collapseOrcaStartupBannerDuplicates(cleaned)
+	if len(footerPart) > 0 {
+		cleaned = append(cleaned, footerPart...)
+	}
+	return cleaned
 }
 
 func isOrcaCLIBannerHeaderLine(ln string) bool {

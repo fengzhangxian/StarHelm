@@ -469,4 +469,51 @@ func TestOrcaScreenShowsLiveExecution(t *testing.T) {
 	if OrcaScreenShowsLiveExecution(idleScreen) {
 		t.Fatal("expected OrcaScreenShowsLiveExecution=false for genuinely finished idle screen")
 	}
+
+	// 4. Exact regression from live `term_4af56f09`: a 34-line idle viewport that contains an earlier
+	// canceled hollow tool call (`○ Editing 1 file ...` -> `⚠ agent executor error ... CORTEX_STEP_STATUS_CANCELED`),
+	// followed by a later completed `> 继续` turn and live `? for shortcuts` footer.
+	// formatOrcaScreen MUST preserve the live `? for shortcuts` footer, and OrcaScreenShowsLiveExecution
+	// MUST return false both with and without `? for shortcuts`.
+	liveIdleWithEarlierCanceledHollow := []string{
+		"  本次精简内容",
+		"  1. 移除本期不申请的资源。",
+		rule,
+		"> 资源申请单，要求内容简明清晰自然",
+		"○ Thought for 23.0s",
+		"● Explored 1 file (oona-生产环境CDN资源申请单.md)",
+		"● Edited 1 file (oona-生产环境CDN资源申请单.md)",
+		"○ Editing 1 file (oona-生产环境CDN资源申请单.md) (ctrl+o to expand)",
+		"⚠ Statusline Error",
+		"⚠ agent executor error: expected pending tool step at index 288, got status CORTEX_STEP_STATUS_CANCELED",
+		"Error ID: fcc3813e-4245-4d24-911c-91036f94353f-289",
+		rule,
+		"> 继续",
+		"○ Thought for 9.9s",
+		"● Ran (python sync)",
+		"  已润色精简完毕并同步至笔记库（两侧 SHA-256 校验一致，共 63 行，无乱码）：",
+		"  1. 去冗余与去重复列。",
+		"  2. 表达更自然顺畅。",
+		rule,
+		">",
+		rule,
+		"? for shortcuts                             auto · Gemini 4 Neon · high",
+		"\ue0b6 🤖 Gemini 4 Neon (High) \ue0b4",
+	}
+	formattedIdle := formatOrcaScreen(liveIdleWithEarlierCanceledHollow)
+	if !strings.Contains(formattedIdle, "? for shortcuts") {
+		t.Fatalf("formatOrcaScreen must preserve live bottom `? for shortcuts` footer on short viewports, got:\n%s", formattedIdle)
+	}
+	if OrcaScreenShowsLiveExecution(formattedIdle) {
+		t.Fatalf("expected OrcaScreenShowsLiveExecution=false for idle screen with earlier canceled hollow tool call:\n%s", formattedIdle)
+	}
+	withoutShortcuts := make([]string, 0, len(liveIdleWithEarlierCanceledHollow))
+	for _, ln := range liveIdleWithEarlierCanceledHollow {
+		if !strings.Contains(ln, "? for shortcuts") {
+			withoutShortcuts = append(withoutShortcuts, ln)
+		}
+	}
+	if orcaScreenShowsLiveExecution(withoutShortcuts) {
+		t.Fatalf("expected orcaScreenShowsLiveExecution=false even without `? for shortcuts` when earlier hollow tool was canceled and followed by a newer `> 继续` turn")
+	}
 }
