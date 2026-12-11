@@ -1289,17 +1289,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 		go func(idx int, it domain.SubtaskSplitItem) {
 			defer yxWG.Done()
 			defer func() { <-sem }()
-			desc := strings.TrimSpace(it.Description)
-			acc := strings.TrimSpace(it.Acceptance)
-			fullDesc := desc
-			if acc != "" {
-				if fullDesc != "" {
-					fullDesc += "\n\n验收要点：\n" + acc
-				} else {
-					fullDesc = "验收要点：\n" + acc
-				}
-			}
-			yxDesc := intelBuildYunxiaoSubtaskMarkdown(*parent, it, fullDesc)
+			yxDesc := intelResolveYunxiaoSubtaskDescription(*parent, it)
 			createdYX, yxErr := s.syncer.CreateLinkedSubWorkItem(ctx, cfg, *parent, sources.CreateLinkedWorkItemRequest{
 				Title:            strings.TrimSpace(it.Title),
 				Description:      yxDesc,
@@ -1361,9 +1351,10 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 			Role:             role,
 			RoleLabel:        roleLbl,
 			ServiceName:      strings.TrimSpace(item.ServiceName),
-			Description:      desc,
-			Acceptance:       acc,
-			Rationale:        strings.TrimSpace(item.Rationale),
+			Description:        desc,
+			Acceptance:         acc,
+			YunxiaoDescription: strings.TrimSpace(item.YunxiaoDescription),
+			Rationale:          strings.TrimSpace(item.Rationale),
 			OwnerScope:       ownerScope,
 			AssigneeID:       strings.TrimSpace(item.AssigneeID),
 			AssigneeName:     strings.TrimSpace(item.AssigneeName),
@@ -2110,21 +2101,16 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		return ch, nil
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
-	fullDesc := ch.Description
-	if ch.Acceptance != "" {
-		if fullDesc != "" {
-			fullDesc += "\n\n验收要点：\n" + ch.Acceptance
-		} else {
-			fullDesc = "验收要点：\n" + ch.Acceptance
-		}
-	}
-	yxDesc := intelBuildYunxiaoSubtaskMarkdown(*parent, domain.SubtaskSplitItem{
-		Title:       ch.Title,
-		Role:        ch.Role,
-		RoleLabel:   ch.RoleLabel,
-		ServiceName: ch.ServiceName,
-		Rationale:   ch.Rationale,
-	}, fullDesc)
+	yxDesc := intelResolveYunxiaoSubtaskDescription(*parent, domain.SubtaskSplitItem{
+		Title:              ch.Title,
+		Description:        ch.Description,
+		Acceptance:         ch.Acceptance,
+		YunxiaoDescription: ch.YunxiaoDescription,
+		Role:               ch.Role,
+		RoleLabel:          ch.RoleLabel,
+		ServiceName:        ch.ServiceName,
+		Rationale:          ch.Rationale,
+	})
 	createdYX, yxErr := s.syncer.CreateLinkedSubWorkItem(ctx, cfg, *parent, sources.CreateLinkedWorkItemRequest{
 		Title:            ch.Title,
 		Description:      yxDesc,
@@ -3550,7 +3536,7 @@ func intelBuildSplitPromptWithOptions(
 	inspectCode := len(codeRepos) > 0
 	if mode != "requirement" {
 		var b strings.Builder
-		b.WriteString("请以我本人的日常研发口吻，把下面的任务拆成 2~5 个清晰、好落地的子任务，并标好先后顺序。文案要自然、简明、直接说清楚做什么和怎么验，不要写「拆分依据」「根据分析」这类生硬套话。\n")
+		b.WriteString("请以客观、干脆、清晰的工作项表述，把下面的任务拆成 2~5 个可执行子任务，并标好先后顺序。直接写清楚做什么和怎么验，不要写聊天喊话、客套话或「拆分依据」「根据分析」这类套话。\n")
 		if inspectCode {
 			b.WriteString("【硬性时间与只读查证预算（必须严格遵守）】\n")
 			b.WriteString("- 你当前处于只读代码查证模式，最多只能执行 **2 轮只读工具调用（总计不超过 4 次 rg/Grep/Read）**！\n")
@@ -3566,7 +3552,7 @@ func intelBuildSplitPromptWithOptions(
 	}
 
 	var b strings.Builder
-	b.WriteString("请站在当前开发者本人的视角，帮我把下面的产品需求拆解为边界清晰、可独立推进的 1~6 个子任务，并标注合理的先后依赖关系。\n\n")
+	b.WriteString("请作为研发技术负责人，把下面的产品需求拆解为边界清晰、可独立推进的 1~6 个云效子任务，并标注合理的先后依赖关系。\n\n")
 	b.WriteString("【拆分原则与稳定性要求】\n")
 	b.WriteString("1. 绝不靠猜硬拆端：必须基于需求原文、评论结论、附件文档、项目分工规则或已查证的代码事实来判断涉及哪些端。只有确有改动需求时才拆出对应角色；纯后端改动不要生造 APP/前端/算法任务；常规测试回归不要拆 `qa`。\n")
 	b.WriteString("2. 严禁自相矛盾：如果某条后端子任务写明「接口兼容、前端/APP 无需改动」，就绝不要同时再拆一条 APP/前端子任务。\n")
@@ -3574,7 +3560,7 @@ func intelBuildSplitPromptWithOptions(
 	b.WriteString("4. 仅本人开发的单人需求直接给 1 条：如果只需我自己完成后端开发、不涉及其他同事协作，请只输出 1 条 `backend_self`（`ownerScope: \"self\"`），并在顶层 rationale 里说明直接用原需求单即可。\n")
 	b.WriteString("5. 清晰区分归属：role 仅限 `app`、`algorithm`、`backend_self`、`backend_other`、`frontend`、`qa`；其中 ownerScope：`backend_self` 为 `self`，其余协作角色为 `other`。\n")
 	b.WriteString("6. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
-	b.WriteString("7. 文案自然简明，用「我」直接给同事或自己拉子单的日常口吻来写，不要写「拆分依据」「为了支撑…」这类官话。\n")
+	b.WriteString("7. 云效工单写法（必须遵守）：`title`、`description`、`acceptance` 会直接同步创建为云效子任务单，必须使用客观、干脆、专业的工作项描述。严禁写成聊天或喊话语气——不要出现同事人名（如「请某某这边」「麻烦某某」），不要出现第一/第二人称指派或承诺（如「我会…」「我这边…」「由你负责」「和你们联调」「辛苦配合」），也不要写「拆分依据」「为了支撑…」「赋能」「闭环」等套话。直接写清本端需要做什么、涉及的接口/参数/数据口径及上下游联调要求。\n")
 	b.WriteString("8. 依赖关系准确：例如 APP 依赖后端接口时 dependsOnIndex 指向后端下标，后端依赖算法接口时指向算法下标；可并行则为 -1。\n")
 	if inspectCode {
 		if codeMode == "auto" {
@@ -3600,7 +3586,7 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString("请严格只输出这些角色对应的子任务：禁止擅自新增未勾选的角色，也不要遗漏已勾选的角色。\n")
 	}
 	b.WriteString("\n请只输出严格合法的 JSON 对象：\n")
-	b.WriteString(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"app|algorithm|backend_self|backend_other|frontend|qa","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","title":"简洁明确的子任务标题（含端/模块前缀）","description":"用我本人的口吻简明写清楚要做什么、涉及的接口或数据对齐点（2~4句或简短要点）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动）","dependsOnIndex":-1,"workitemCategory":"Task"}]}` + "\n\n")
+	b.WriteString(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"app|algorithm|backend_self|backend_other|frontend|qa","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动）","dependsOnIndex":-1,"workitemCategory":"Task"}]}` + "\n\n")
 
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
@@ -3614,19 +3600,7 @@ func intelBuildSplitPromptWithOptions(
 		}
 	}
 	if yxCtx.CurrentUserName != "" {
-		b.WriteString("当前用户（自己）：" + yxCtx.CurrentUserName + "\n")
-	}
-	if len(cfg.SplitRoleAssignees) > 0 {
-		var rolePairs []string
-		for r, a := range cfg.SplitRoleAssignees {
-			if strings.TrimSpace(a.Name) != "" {
-				rolePairs = append(rolePairs, intelSplitRoleLabel(r)+"="+a.Name)
-			}
-		}
-		if len(rolePairs) > 0 {
-			sort.Strings(rolePairs)
-			b.WriteString("团队常用协作负责人参考：" + strings.Join(rolePairs, "；") + "\n")
-		}
+		b.WriteString("当前开发人（仅用于区分 backend_self / backend_other，严禁写入子任务正文）：" + yxCtx.CurrentUserName + "\n")
 	}
 	intelAppendSplitSharedContext(&b, task, opts, files, projectRules, historyExamples, hasVisualFiles)
 	if len(task.SplitChildren) > 0 {
@@ -4427,6 +4401,23 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 			it.CreateLocalTask = &createLocal
 		}
 	}
+}
+
+func intelResolveYunxiaoSubtaskDescription(parent domain.Task, it domain.SubtaskSplitItem) string {
+	if custom := strings.TrimSpace(it.YunxiaoDescription); custom != "" {
+		return custom
+	}
+	desc := strings.TrimSpace(it.Description)
+	acc := strings.TrimSpace(it.Acceptance)
+	fullDesc := desc
+	if acc != "" {
+		if fullDesc != "" {
+			fullDesc += "\n\n验收要点：\n" + acc
+		} else {
+			fullDesc = "验收要点：\n" + acc
+		}
+	}
+	return intelBuildYunxiaoSubtaskMarkdown(parent, it, fullDesc)
 }
 
 func intelBuildYunxiaoSubtaskMarkdown(parent domain.Task, _ domain.SubtaskSplitItem, body string) string {

@@ -2046,11 +2046,60 @@
     }
   }
 
+  function buildDefaultYunxiaoSubtaskDesc(task, item) {
+    const lines = [];
+    let parentRef = String(task?.title || '').trim();
+    let lbl = String(task?.srcLbl || task?.sourceLabel || '').trim();
+    if (lbl.startsWith('云效 · ')) lbl = lbl.slice('云效 · '.length).trim();
+    if (lbl) parentRef = parentRef ? `${lbl} · ${parentRef}` : lbl;
+    const url = String(task?.sourceUrl || '').trim();
+    if (url && parentRef) lines.push(`原需求：[${parentRef}](${url})`);
+    else if (parentRef) lines.push(`原需求：${parentRef}`);
+
+    const desc = String(item?.description || '').trim();
+    const acc = String(item?.acceptance || '').trim();
+    let body = desc;
+    if (acc) {
+      body = body ? `${body}\n\n验收要点：\n${acc}` : `验收要点：\n${acc}`;
+    }
+    if (body) lines.push(body);
+    return lines.join('\n\n').trim();
+  }
+
+  function getEffectiveYunxiaoSubtaskDesc(task, item) {
+    const custom = String(item?.yunxiaoDescription || '').trim();
+    return custom || buildDefaultYunxiaoSubtaskDesc(task, item);
+  }
+
+  function syncSplitYunxiaoPreviewDom(idx) {
+    const it = S.splitItems[idx];
+    if (!it || !it._yxPreviewOpen) return;
+    const modal = $('#taskSplitModal');
+    if (!modal) return;
+    const task = getTaskById(S.splitTaskId);
+    const md = getEffectiveYunxiaoSubtaskDesc(task, it);
+    const titleEl = modal.querySelector(`[data-sm-split-yx-title="${idx}"]`);
+    if (titleEl) titleEl.textContent = String(it.title || '').trim() || '未命名子任务';
+    const renderedEl = modal.querySelector(`[data-sm-split-yx-rendered="${idx}"]`);
+    if (renderedEl) renderedEl.innerHTML = md ? mdBlock(md, S.splitTaskId) : '<span class="sm-muted">（暂无描述内容）</span>';
+    const isCustom = Boolean(String(it.yunxiaoDescription || '').trim());
+    const yxTa = modal.querySelector(`textarea[data-sm-split-field="yunxiaoDescription"][data-sm-split-idx="${idx}"]`);
+    if (yxTa && !isCustom && document.activeElement !== yxTa) {
+      yxTa.value = md;
+      autoSizeSplitTextarea(yxTa);
+    }
+    const customBadge = modal.querySelector(`[data-sm-split-yx-badge="${idx}"]`);
+    const resetBtn = modal.querySelector(`[data-sm-split-yx-reset="${idx}"]`);
+    if (customBadge) customBadge.style.display = isCustom ? '' : 'none';
+    if (resetBtn) resetBtn.style.display = isCustom ? '' : 'none';
+  }
+
   function autoSizeSplitTextarea(el) {
     if (!el || el.tagName !== 'TEXTAREA') return;
     const isAcc = el.dataset.smSplitField === 'acceptance';
-    const minH = isAcc ? 46 : 76;
-    const maxH = isAcc ? 160 : 240;
+    const isYxDesc = el.dataset.smSplitField === 'yunxiaoDescription';
+    const minH = isAcc ? 46 : (isYxDesc ? 120 : 76);
+    const maxH = isAcc ? 160 : (isYxDesc ? 360 : 240);
     el.style.height = 'auto';
     const sh = el.scrollHeight || minH;
     const nextH = Math.max(minH, Math.min(sh + 2, maxH));
@@ -2363,6 +2412,40 @@
                 <label class="sm-split-field-lbl">验收要点（可选）</label>
                 <textarea class="native-ta sm-split-ta is-acc" rows="2" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" placeholder="完成后怎么核对（可选）">${esc(it.acceptance || '')}</textarea>
               </div>
+              ${canYX && it.createYunxiao ? (() => {
+                const isCustomYx = Boolean(String(it.yunxiaoDescription || '').trim());
+                const yxOpen = Boolean(it._yxPreviewOpen);
+                const yxTab = it._yxPreviewTab === 'edit' ? 'edit' : 'preview';
+                const effectiveYxMd = getEffectiveYunxiaoSubtaskDesc(t, it);
+                const assigneeObj = members.find(m => m.id === curAssigneeId);
+                const yxAssigneeLbl = assigneeObj?.name || curAssigneeName || (it.ownerScope === 'self' ? (prop?.currentUserName || '当前账号') : '暂指派当前账号');
+                const yxCatLbl = (it.workitemCategory || 'Task') === 'Req' ? '子需求' : '任务';
+                return `
+                <div class="sm-split-yx-preview-bar">
+                  <button type="button" class="sm-split-yx-toggle${yxOpen ? ' active' : ''}" data-sm-split-yx-toggle="${idx}">
+                    <span>${yxOpen ? '▾ 收起云效描述预览' : '▸ 预览 / 修改云效最终描述'}</span>
+                  </button>
+                  <span class="sm-badge-pill accent" data-sm-split-yx-badge="${idx}" style="${isCustomYx ? '' : 'display:none'}">已自定义</span>
+                  <button type="button" class="sm-split-role-clear" data-sm-split-yx-reset="${idx}" style="${isCustomYx ? '' : 'display:none'}" title="清除手动修改，恢复随具体内容与验收要点自动生成">恢复同步</button>
+                </div>
+                ${yxOpen ? `
+                <div class="sm-split-yx-preview-panel">
+                  <div class="sm-split-yx-preview-hd">
+                    <div class="sm-split-yx-preview-meta">
+                      <span class="sm-badge-pill">${esc(yxCatLbl)}</span>
+                      <strong class="sm-split-yx-preview-title" data-sm-split-yx-title="${idx}">${esc((it.title || '').trim() || '未命名子任务')}</strong>
+                      <span class="sm-muted">· 负责人：${esc(yxAssigneeLbl)}</span>
+                    </div>
+                    <div class="sm-split-yx-tabs" role="tablist">
+                      <button type="button" class="${yxTab === 'preview' ? 'active' : ''}" data-sm-split-yx-tab="preview" data-sm-split-idx="${idx}">渲染预览</button>
+                      <button type="button" class="${yxTab === 'edit' ? 'active' : ''}" data-sm-split-yx-tab="edit" data-sm-split-idx="${idx}">编辑原文</button>
+                    </div>
+                  </div>
+                  ${yxTab === 'edit'
+                    ? `<textarea class="native-ta sm-split-ta is-yx-desc" rows="6" data-sm-split-field="yunxiaoDescription" data-sm-split-idx="${idx}" placeholder="直接编辑将同步到云效任务单的 Markdown 正文">${esc(effectiveYxMd)}</textarea>`
+                    : `<div class="sm-split-yx-preview-body md-prose" data-sm-split-yx-rendered="${idx}">${effectiveYxMd ? mdBlock(effectiveYxMd, S.splitTaskId) : '<span class="sm-muted">（暂无描述内容）</span>'}</div>`}
+                </div>` : ''}`;
+              })() : ''}
             </div>`;
           }).join('')}
         </div>`;
@@ -2620,6 +2703,7 @@
           title: it.title || '',
           description: it.description || '',
           acceptance: it.acceptance || '',
+          yunxiaoDescription: it.yunxiaoDescription || '',
           rationale: it.rationale || '',
           warning: it.warning || '',
           locked: Boolean(it.locked),
@@ -4732,6 +4816,42 @@
       }
       return;
     }
+    const yxToggleBtn = target.closest('[data-sm-split-yx-toggle]');
+    if (yxToggleBtn) {
+      const idx = Number(yxToggleBtn.dataset.smSplitYxToggle);
+      if (S.splitItems[idx]) {
+        S.splitItems[idx]._yxPreviewOpen = !S.splitItems[idx]._yxPreviewOpen;
+        if (!S.splitItems[idx]._yxPreviewTab) S.splitItems[idx]._yxPreviewTab = 'preview';
+        renderTaskSplitModal();
+      }
+      return;
+    }
+    const yxTabBtn = target.closest('[data-sm-split-yx-tab]');
+    if (yxTabBtn) {
+      const idx = Number(yxTabBtn.dataset.smSplitIdx);
+      const tab = yxTabBtn.dataset.smSplitYxTab === 'edit' ? 'edit' : 'preview';
+      if (S.splitItems[idx]) {
+        S.splitItems[idx]._yxPreviewOpen = true;
+        S.splitItems[idx]._yxPreviewTab = tab;
+        renderTaskSplitModal();
+        if (tab === 'edit') {
+          const ta = $('#taskSplitModal')?.querySelector(`textarea[data-sm-split-field="yunxiaoDescription"][data-sm-split-idx="${idx}"]`);
+          if (ta) { autoSizeSplitTextarea(ta); ta.focus(); }
+        }
+      }
+      return;
+    }
+    const yxResetBtn = target.closest('[data-sm-split-yx-reset]');
+    if (yxResetBtn) {
+      const idx = Number(yxResetBtn.dataset.smSplitYxReset);
+      if (S.splitItems[idx]) {
+        S.splitItems[idx].yunxiaoDescription = '';
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+        toast('已恢复随具体内容与验收要点自动生成');
+      }
+      return;
+    }
     const delSplitBtn = target.closest('[data-sm-split-del]');
     if (delSplitBtn) {
       const idx = Number(delSplitBtn.dataset.smSplitDel);
@@ -4752,9 +4872,11 @@
         if (title) {
           idxMap.set(origIdx, validItems.length);
           const wt = resolveSplitTypeForCat(S.splitProposal, it.workitemCategory || 'Task');
+          const { _yxPreviewOpen, _yxPreviewTab, ...cleanItem } = it;
           validItems.push({
-            ...it,
+            ...cleanItem,
             title,
+            yunxiaoDescription: String(it.yunxiaoDescription || '').trim(),
             workitemTypeId: it.workitemTypeId || wt.id,
             workitemTypeName: it.workitemTypeName || wt.name,
           });
@@ -5461,12 +5583,23 @@
       const idx = Number(t.dataset.smSplitIdx);
       const field = t.dataset.smSplitField;
       if (S.splitItems[idx]) {
+        if (field === 'yunxiaoDescription') {
+          const task = getTaskById(S.splitTaskId);
+          const defMd = buildDefaultYunxiaoSubtaskDesc(task, S.splitItems[idx]);
+          S.splitItems[idx].yunxiaoDescription = t.value.trim() === defMd.trim() ? '' : t.value;
+          autoSizeSplitTextarea(t);
+          syncSplitYunxiaoPreviewDom(idx);
+          saveSplitDraftForCurrentTask();
+          return;
+        }
         S.splitItems[idx][field] = field === 'dependsOnIndex' ? Number(t.value) : t.value;
         if (field === 'title') {
           syncSplitModalFooter();
           syncSplitDepOptionLabels();
+          syncSplitYunxiaoPreviewDom(idx);
         } else if (field === 'description' || field === 'acceptance') {
           autoSizeSplitTextarea(t);
+          syncSplitYunxiaoPreviewDom(idx);
         }
       }
       return;
@@ -5680,6 +5813,7 @@
         it.workitemCategory = cat;
         it.workitemTypeId = wt.id;
         it.workitemTypeName = wt.name;
+        if (it._yxPreviewOpen) renderTaskSplitModal();
       }
       return;
     }

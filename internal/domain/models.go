@@ -1477,9 +1477,10 @@ type SplitChildRecord struct {
 	Role              string     `json:"role"`                         // app | algorithm | backend_self | backend_other | frontend | qa | other
 	RoleLabel         string     `json:"roleLabel,omitempty"`          // human display label
 	ServiceName       string     `json:"serviceName,omitempty"`        // optional repo / service / platform name
-	Description       string     `json:"description,omitempty"`
-	Acceptance        string     `json:"acceptance,omitempty"`
-	Rationale         string     `json:"rationale,omitempty"`
+	Description        string     `json:"description,omitempty"`
+	Acceptance         string     `json:"acceptance,omitempty"`
+	YunxiaoDescription string     `json:"yunxiaoDescription,omitempty"`
+	Rationale          string     `json:"rationale,omitempty"`
 	OwnerScope        string     `json:"ownerScope"`                   // "self" | "other"
 	AssigneeID        string     `json:"assigneeId,omitempty"`
 	AssigneeName      string     `json:"assigneeName,omitempty"`
@@ -1502,10 +1503,11 @@ type SplitChildRecord struct {
 
 // SubtaskSplitItem describes one proposed child task from AI task splitting (#22 + Requirement Decomposition).
 type SubtaskSplitItem struct {
-	Title            string `json:"title"`
-	Description      string `json:"description"`
-	Acceptance       string `json:"acceptance,omitempty"`
-	DependsOnIndex   int    `json:"dependsOnIndex"` // -1 = independent; >=0 = index of predecessor in Items
+	Title              string `json:"title"`
+	Description        string `json:"description"`
+	Acceptance         string `json:"acceptance,omitempty"`
+	YunxiaoDescription string `json:"yunxiaoDescription,omitempty"` // optional user-edited final Yunxiao markdown description (overrides auto-generated markdown when non-empty)
+	DependsOnIndex     int    `json:"dependsOnIndex"` // -1 = independent; >=0 = index of predecessor in Items
 	Role             string `json:"role,omitempty"`             // app | algorithm | backend_self | backend_other | frontend | qa | other
 	RoleLabel        string `json:"roleLabel,omitempty"`
 	ServiceName      string `json:"serviceName,omitempty"`

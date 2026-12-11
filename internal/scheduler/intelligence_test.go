@@ -1717,4 +1717,33 @@ func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
 	if m := smartParentRefDescRe.FindStringSubmatch("> **关联原需求**：[云效 · WTFP-3002 标题](https://example.com)"); len(m) < 2 || m[1] != "WTFP-3002" {
 		t.Fatalf("smartParentRefDescRe failed to match legacy markdown format: %v", m)
 	}
+
+	// Default resolution matches auto-built markdown; custom YunxiaoDescription overrides verbatim.
+	itemWithDesc := domain.SubtaskSplitItem{
+		Description: "在推荐流接口扩展活动标签筛选参数。",
+		Acceptance:  "1. 传入活动标签后仅返回该标签帖子",
+	}
+	autoResolved := intelResolveYunxiaoSubtaskDescription(parent, itemWithDesc)
+	if !strings.Contains(autoResolved, "原需求：[WTFP-1528 · 作品质量分层筛选]") || !strings.Contains(autoResolved, "验收要点：\n1. 传入活动标签后仅返回该标签帖子") {
+		t.Fatalf("unexpected auto resolved Yunxiao description:\n%s", autoResolved)
+	}
+	itemWithDesc.YunxiaoDescription = "原需求：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)\n\n自定义云效正文内容。"
+	customResolved := intelResolveYunxiaoSubtaskDescription(parent, itemWithDesc)
+	if customResolved != itemWithDesc.YunxiaoDescription {
+		t.Fatalf("expected custom YunxiaoDescription verbatim, got:\n%s", customResolved)
+	}
+
+	// Requirement split prompt must enforce objective work-item tone and not leak colleague names.
+	cfg := domain.AppSettings{
+		SplitRoleAssignees: map[string]domain.SplitRoleAssignee{
+			"algorithm": {ID: "uid_algo", Name: "欧阳文"},
+		},
+	}
+	pTxt := intelBuildSplitPromptWithOptions(parent, "requirement", cfg, sources.YunxiaoSplitContext{CurrentUserName: "冯彰显"}, domain.SplitProposalOptions{Mode: "requirement"}, nil, nil, "", nil, "", nil, false)
+	if strings.Contains(pTxt, "欧阳文") {
+		t.Fatalf("expected split prompt not to leak SplitRoleAssignees colleague names into description generation")
+	}
+	if !strings.Contains(pTxt, "严禁写成聊天或喊话语气") {
+		t.Fatalf("expected split prompt to enforce objective Yunxiao work-item wording")
+	}
 }
