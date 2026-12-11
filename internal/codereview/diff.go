@@ -1,0 +1,471 @@
+package codereview
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"starhelm/internal/domain"
+	"starhelm/internal/sysutil"
+)
+
+var (
+	hunkHeaderRe = regexp.MustCompile(`^@@\s*-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s*@@`)
+	codeupMRURLRe = regexp.MustCompile(`https?://codeup\.aliyun\.com/([^/\s]+)/([^/\s]+(?:/[^/\s]+){0,3})/(?:change|merge_requests)/(\d+)`)
+	shortMRRefRe  = regexp.MustCompile(`^([A-Za-z0-9_./-]+)\s*(?:#|MR\s*#|!)\s*(\d+)$`)
+	workitemSerRe = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,9}-\d{1,7})\b`)
+	wipPrefixRe   = regexp.MustCompile(`(?i)^(?:\[?\s*(?:wip|draft|do not merge|dnm|草稿|暂勿合并)\s*\]?[\s:：\-]*)`)
+)
+
+// AnnotatedDiffResult carries the line-numbered diff text for AI consumption and exact valid new-file line maps.
+type AnnotatedDiffResult struct {
+	AnnotatedText string
+	PreviewText   string
+	ValidNewLines map[string]map[int]bool // normalized filePath -> set of valid new-file line numbers in hunks
+	FileStats     []domain.CodeReviewDiffFileStat
+	TotalAdded    int
+	TotalDeleted  int
+	Truncated     bool
+	ProdTruncated bool
+}
+
+// CountUnifiedDiffStats counts added and deleted code lines in a unified diff string.
+func CountUnifiedDiffStats(diff string) (added, deleted int) {
+	for _, ln := range strings.Split(strings.ReplaceAll(diff, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(ln, "+++") || strings.HasPrefix(ln, "---") || strings.HasPrefix(ln, "@@") {
+			continue
+		}
+		if strings.HasPrefix(ln, "+") {
+			added++
+		} else if strings.HasPrefix(ln, "-") {
+			deleted++
+		}
+	}
+	return added, deleted
+}
+
+// NormalizeDiffPath canonicalizes a relative repository file path for consistent matching.
+func NormalizeDiffPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimLeft(p, "/")
+	return p
+}
+
+// AnnotateUnifiedDiff adds explicit new-file line numbers (e.g. `L142: + ...`) to every hunk line
+// so LLMs can cite exact line numbers without manually counting @@ hunk offsets, and builds the
+// authoritative set of valid new-file line numbers for inline comment verification.
+func AnnotateUnifiedDiff(files []CodeupDiffFile, maxPromptChars, maxPreviewChars int) AnnotatedDiffResult {
+	if maxPromptChars <= 0 {
+		maxPromptChars = 36000
+	}
+	if maxPreviewChars <= 0 {
+		maxPreviewChars = 24000
+	}
+	res := AnnotatedDiffResult{
+		ValidNewLines: make(map[string]map[int]bool, len(files)),
+		FileStats:     make([]domain.CodeReviewDiffFileStat, 0, len(files)),
+	}
+	var promptBuf strings.Builder
+	var previewBuf strings.Builder
+
+	// Prioritize production code / SQL / config files ahead of test files so huge MRs never truncate core logic.
+	isTestFile := func(p string) bool {
+		low := strings.ToLower(p)
+		return strings.Contains(low, "/test/") || strings.HasSuffix(low, "test.java") ||
+			strings.HasSuffix(low, "_test.go") || strings.HasSuffix(low, ".test.ts") ||
+			strings.HasSuffix(low, ".spec.ts") || strings.HasSuffix(low, ".test.js")
+	}
+	var prodFiles, testFiles []CodeupDiffFile
+	for _, f := range files {
+		if isTestFile(fallbackStr(f.NewPath, f.OldPath)) {
+			testFiles = append(testFiles, f)
+		} else {
+			prodFiles = append(prodFiles, f)
+		}
+	}
+	ordered := append(prodFiles, testFiles...)
+	testDiffBudget := 6000
+	testDiffUsed := 0
+
+	for _, f := range ordered {
+		path := NormalizeDiffPath(f.NewPath)
+		if path == "" {
+			path = NormalizeDiffPath(f.OldPath)
+		}
+		if path == "" {
+			continue
+		}
+		fIsTest := isTestFile(path)
+		add, del := f.AddedLines, f.DeletedLines
+		if add == 0 && del == 0 && f.Diff != "" {
+			add, del = CountUnifiedDiffStats(f.Diff)
+		}
+		res.TotalAdded += add
+		res.TotalDeleted += del
+		res.FileStats = append(res.FileStats, domain.CodeReviewDiffFileStat{
+			Path:      path,
+			OldPath:   NormalizeDiffPath(f.OldPath),
+			NewFile:   f.NewFile,
+			Deleted:   f.DeletedFile,
+			Renamed:   f.RenamedFile,
+			Added:     add,
+			DeletedLn: del,
+		})
+
+		lineSet := res.ValidNewLines[path]
+		if lineSet == nil {
+			lineSet = make(map[int]bool)
+			res.ValidNewLines[path] = lineSet
+		}
+
+		var fileAnnotated strings.Builder
+		tag := ""
+		if f.NewFile {
+			tag = " [新增]"
+		} else if f.DeletedFile {
+			tag = " [删除]"
+		} else if f.RenamedFile {
+			tag = fmt.Sprintf(" [重命名自 %s]", NormalizeDiffPath(f.OldPath))
+		}
+		fileAnnotated.WriteString(fmt.Sprintf("=== FILE: %s%s (+%d / -%d) ===\n", path, tag, add, del))
+
+		if strings.TrimSpace(f.Diff) == "" {
+			fileAnnotated.WriteString("（无文本 diff，可能为二进制或纯重命名）\n\n")
+		} else {
+			lines := strings.Split(strings.ReplaceAll(f.Diff, "\r\n", "\n"), "\n")
+			newLine := 0
+			inHunk := false
+			for _, ln := range lines {
+				if strings.HasPrefix(ln, "diff --git") || strings.HasPrefix(ln, "index ") ||
+					strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "+++ ") {
+					continue
+				}
+				if m := hunkHeaderRe.FindStringSubmatch(ln); len(m) >= 4 {
+					nStart, _ := strconv.Atoi(m[3])
+					newLine = nStart
+					inHunk = true
+					fileAnnotated.WriteString(ln + "\n")
+					continue
+				}
+				if !inHunk {
+					continue
+				}
+				if strings.HasPrefix(ln, "+") {
+					lineSet[newLine] = true
+					fileAnnotated.WriteString(fmt.Sprintf("L%d: %s\n", newLine, ln))
+					newLine++
+				} else if strings.HasPrefix(ln, "-") {
+					fileAnnotated.WriteString(fmt.Sprintf("    %s\n", ln))
+				} else if strings.HasPrefix(ln, `\`) {
+					// "\ No newline at end of file"
+					continue
+				} else {
+					// Context line in hunk is also a valid anchor in Codeup inline diffs.
+					if newLine > 0 {
+						lineSet[newLine] = true
+						fileAnnotated.WriteString(fmt.Sprintf("L%d: %s\n", newLine, ln))
+						newLine++
+					}
+				}
+			}
+			fileAnnotated.WriteByte('\n')
+		}
+
+		block := fileAnnotated.String()
+		if fIsTest && len(prodFiles) > 0 && testDiffUsed+len(block) > testDiffBudget {
+			res.Truncated = true
+			if testDiffUsed < testDiffBudget {
+				summaryLine := fmt.Sprintf("=== FILE: %s [单测文件省略详情，+%d / -%d] ===\n\n", path, add, del)
+				if promptBuf.Len()+len(summaryLine) <= maxPromptChars {
+					promptBuf.WriteString(summaryLine)
+				}
+			}
+		} else if promptBuf.Len()+len(block) <= maxPromptChars {
+			promptBuf.WriteString(block)
+			if fIsTest {
+				testDiffUsed += len(block)
+			}
+		} else if !res.Truncated {
+			res.Truncated = true
+			if !fIsTest {
+				res.ProdTruncated = true
+			}
+			rem := maxPromptChars - promptBuf.Len()
+			if rem > 200 {
+				promptBuf.WriteString(block[:rem])
+				promptBuf.WriteString("\n...（Diff 过长已截断，其余文件请结合本地只读仓库或文件清单核对）\n")
+			}
+		} else if !fIsTest {
+			res.ProdTruncated = true
+		}
+		if previewBuf.Len()+len(block) <= maxPreviewChars {
+			previewBuf.WriteString(block)
+		}
+	}
+
+	res.AnnotatedText = strings.TrimSpace(promptBuf.String())
+	res.PreviewText = strings.TrimSpace(previewBuf.String())
+	return res
+}
+
+// ValidateInlineTarget checks whether (filePath, line) can safely be posted as a Yunxiao INLINE_COMMENT.
+// If exact line is not found, it snaps within ±2 lines inside the same changed hunk; otherwise returns false
+// so the caller cleanly merges it into the global review comment without losing feedback.
+func ValidateInlineTarget(filePath string, line int, valid map[string]map[int]bool) (canonicalPath string, alignedLine int, ok bool) {
+	if line <= 0 || len(valid) == 0 {
+		return NormalizeDiffPath(filePath), line, false
+	}
+	norm := NormalizeDiffPath(filePath)
+	lineSet, found := valid[norm]
+	canonicalPath = norm
+	if !found && norm != "" {
+		// Suffix match fallback when LLM omits leading sub-directory or adds repo prefix.
+		for k, ls := range valid {
+			if strings.HasSuffix(k, "/"+norm) || strings.HasSuffix(norm, "/"+k) || strings.EqualFold(k, norm) {
+				canonicalPath = k
+				lineSet = ls
+				found = true
+				break
+			}
+		}
+	}
+	if !found || len(lineSet) == 0 {
+		return canonicalPath, line, false
+	}
+	if lineSet[line] {
+		return canonicalPath, line, true
+	}
+	for delta := 1; delta <= 2; delta++ {
+		if lineSet[line+delta] {
+			return canonicalPath, line + delta, true
+		}
+		if line-delta > 0 && lineSet[line-delta] {
+			return canonicalPath, line - delta, true
+		}
+	}
+	return canonicalPath, line, false
+}
+
+// EvaluateRiskGuardrails checks high-risk conditions (protected target branch, diff size, sensitive paths)
+// that prevent unattended auto-PASS in semi_auto mode.
+func EvaluateRiskGuardrails(mr CodeupMR, files []domain.CodeReviewDiffFileStat, totalAdded, totalDeleted int, cfg domain.CodeReviewConfig) ([]string, bool) {
+	var flags []string
+	tbLow := strings.ToLower(strings.TrimSpace(mr.TargetBranch))
+	for _, pb := range cfg.ProtectedBranches {
+		pbLow := strings.ToLower(strings.TrimSpace(pb))
+		if pbLow == "" {
+			continue
+		}
+		if tbLow == pbLow || strings.HasPrefix(tbLow, pbLow+"/") || (pbLow == "prod" && strings.Contains(tbLow, "prod")) {
+			flags = append(flags, fmt.Sprintf("目标分支受保护 (%s)", mr.TargetBranch))
+			break
+		}
+	}
+	totalLines := totalAdded + totalDeleted
+	if cfg.MaxAutoPassLines > 0 && totalLines > cfg.MaxAutoPassLines {
+		flags = append(flags, fmt.Sprintf("改动行数较大 (%d 行 > 阈值 %d)", totalLines, cfg.MaxAutoPassLines))
+	}
+	if cfg.MaxAutoPassFiles > 0 && len(files) > cfg.MaxAutoPassFiles {
+		flags = append(flags, fmt.Sprintf("改动文件较多 (%d 个 > 阈值 %d)", len(files), cfg.MaxAutoPassFiles))
+	}
+	matchedKw := map[string]bool{}
+	for _, f := range files {
+		pLow := strings.ToLower(f.Path)
+		for _, kw := range cfg.SensitivePathKeywords {
+			kLow := strings.ToLower(strings.TrimSpace(kw))
+			if kLow == "" || matchedKw[kLow] {
+				continue
+			}
+			if strings.Contains(pLow, kLow) {
+				matchedKw[kLow] = true
+				flags = append(flags, fmt.Sprintf("涉及敏感路径 (%s: %s)", kw, filepath.Base(f.Path)))
+			}
+		}
+	}
+	return flags, len(flags) > 0
+}
+
+// IsDraftOrWIPTitle reports whether an MR title indicates unfinished WIP/Draft work.
+func IsDraftOrWIPTitle(title string) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return false
+	}
+	return wipPrefixRe.MatchString(t)
+}
+
+// ExtractLinkedWorkitemSerial finds the first Yunxiao workitem serial (e.g. WTFP-1528) in title/description/branch.
+func ExtractLinkedWorkitemSerial(title, desc, branch string) string {
+	for _, src := range []string{title, branch, desc} {
+		if m := workitemSerRe.FindStringSubmatch(src); len(m) >= 2 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+// ParseManualMRInput parses either a Codeup MR URL or shorthand like `bffoona #245`.
+func ParseManualMRInput(raw string) (orgHint, repoHint, localID string, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", "", false
+	}
+	if m := codeupMRURLRe.FindStringSubmatch(s); len(m) >= 4 {
+		return strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), strings.TrimSpace(m[3]), true
+	}
+	if m := shortMRRefRe.FindStringSubmatch(s); len(m) >= 3 {
+		return "", strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), true
+	}
+	return "", "", "", false
+}
+
+// FormatReviewDisplayTitle produces a crisp human-friendly title like `评审 bffoona #245 的 title 字段改动`.
+func FormatReviewDisplayTitle(repoName, localID, mrTitle string) string {
+	repo := strings.TrimSpace(repoName)
+	lid := strings.TrimSpace(localID)
+	t := strings.TrimSpace(mrTitle)
+	prefix := "评审"
+	if repo != "" && lid != "" {
+		prefix = fmt.Sprintf("评审 %s #%s", repo, lid)
+	} else if lid != "" {
+		prefix = fmt.Sprintf("评审 #%s", lid)
+	}
+	if t == "" {
+		return prefix
+	}
+	return prefix + "：" + t
+}
+
+// MatchLocalRepoPath finds a configured local Git repository matching a Codeup MR repo name/path.
+func MatchLocalRepoPath(repos []domain.RepoEntry, repoName, repoPath string) (string, string) {
+	wantName := strings.ToLower(strings.TrimSpace(repoName))
+	wantTail := ""
+	if p := strings.Trim(strings.TrimSpace(repoPath), "/"); p != "" {
+		parts := strings.Split(p, "/")
+		wantTail = strings.ToLower(strings.TrimSpace(parts[len(parts)-1]))
+	}
+	for _, r := range repos {
+		rp := strings.TrimSpace(r.Path)
+		if rp == "" {
+			continue
+		}
+		if fi, err := os.Stat(rp); err != nil || !fi.IsDir() {
+			continue
+		}
+		rn := strings.ToLower(strings.TrimSpace(r.Name))
+		base := strings.ToLower(filepath.Base(rp))
+		if (wantName != "" && (rn == wantName || base == wantName)) ||
+			(wantTail != "" && (rn == wantTail || base == wantTail)) {
+			name := strings.TrimSpace(r.Name)
+			if name == "" {
+				name = filepath.Base(rp)
+			}
+			return rp, name
+		}
+	}
+	return "", ""
+}
+
+// ReadLocalGitDiffFallback tries a strictly read-only `git diff` on an existing local repo if commits exist locally.
+// It NEVER checks out branches, mutates the index, or modifies the user's working tree.
+func ReadLocalGitDiffFallback(ctx context.Context, localRepoPath, baseRef, headRef string) ([]CodeupDiffFile, error) {
+	if strings.TrimSpace(localRepoPath) == "" || strings.TrimSpace(baseRef) == "" || strings.TrimSpace(headRef) == "" {
+		return nil, fmt.Errorf("missing git diff parameters")
+	}
+	gCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	// Best-effort read-only fetch of remote refs (does not touch working tree or HEAD).
+	fetchCmd := exec.CommandContext(gCtx, "git", "-C", localRepoPath, "fetch", "--no-tags", "--quiet", "origin")
+	fetchCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
+	sysutil.ConfigureCmdLifecycle(fetchCmd)
+	_ = fetchCmd.Run()
+
+	resolveRef := func(ref string) string {
+		for _, cand := range []string{ref, "origin/" + ref} {
+			chk := exec.CommandContext(gCtx, "git", "-C", localRepoPath, "rev-parse", "--verify", "--quiet", cand)
+			sysutil.ConfigureCmdLifecycle(chk)
+			if out, err := chk.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+				return strings.TrimSpace(string(out))
+			}
+		}
+		return ""
+	}
+	fromSHA := resolveRef(baseRef)
+	toSHA := resolveRef(headRef)
+	if fromSHA == "" || toSHA == "" {
+		return nil, fmt.Errorf("refs not found locally")
+	}
+	cmd := exec.CommandContext(gCtx, "git", "-C", localRepoPath, "diff", "--no-color", "--unified=3", fromSHA+"..."+toSHA)
+	sysutil.ConfigureCmdLifecycle(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	return SplitRawGitUnifiedDiff(string(out)), nil
+}
+
+// SplitRawGitUnifiedDiff splits a combined `git diff` output into per-file CodeupDiffFile slices.
+func SplitRawGitUnifiedDiff(raw string) []CodeupDiffFile {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	lines := strings.Split(raw, "\n")
+	var files []CodeupDiffFile
+	var cur *CodeupDiffFile
+	var curBuf bytes.Buffer
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		cur.Diff = strings.TrimSpace(curBuf.String())
+		cur.AddedLines, cur.DeletedLines = CountUnifiedDiffStats(cur.Diff)
+		if cur.NewPath == "" {
+			cur.NewPath = cur.OldPath
+		}
+		if cur.NewPath != "" {
+			files = append(files, *cur)
+		}
+		cur = nil
+		curBuf.Reset()
+	}
+	for _, ln := range lines {
+		if strings.HasPrefix(ln, "diff --git ") {
+			flush()
+			cur = &CodeupDiffFile{}
+			parts := strings.Fields(ln)
+			if len(parts) >= 4 {
+				cur.OldPath = strings.TrimPrefix(parts[2], "a/")
+				cur.NewPath = strings.TrimPrefix(parts[3], "b/")
+			}
+			curBuf.WriteString(ln + "\n")
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if strings.HasPrefix(ln, "new file mode") {
+			cur.NewFile = true
+		} else if strings.HasPrefix(ln, "deleted file mode") {
+			cur.DeletedFile = true
+		} else if strings.HasPrefix(ln, "rename from ") {
+			cur.RenamedFile = true
+			cur.OldPath = strings.TrimSpace(strings.TrimPrefix(ln, "rename from "))
+		} else if strings.HasPrefix(ln, "rename to ") {
+			cur.RenamedFile = true
+			cur.NewPath = strings.TrimSpace(strings.TrimPrefix(ln, "rename to "))
+		}
+		curBuf.WriteString(ln + "\n")
+	}
+	flush()
+	return files
+}

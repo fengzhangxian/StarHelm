@@ -57,6 +57,7 @@ type Scheduler struct {
 	activeCount             atomic.Int32
 	retentionDue            atomic.Int32
 	privilegeNoticeFn     func() *domain.DesktopPrivilegeNotice
+	codeReviewStatsFn     func(context.Context) *domain.CodeReviewSummaryStats
 
 	mu                  sync.Mutex
 	sessions            map[string]agents.SessionHandle // taskID -> active session
@@ -5035,6 +5036,18 @@ func (s *Scheduler) SetPrivilegeNoticeProvider(fn func() *domain.DesktopPrivileg
 	s.mu.Unlock()
 }
 
+// SetCodeReviewStatsProvider registers the optional Code Review plugin's lightweight badge stats callback.
+func (s *Scheduler) SetCodeReviewStatsProvider(fn func(context.Context) *domain.CodeReviewSummaryStats) {
+	s.mu.Lock()
+	s.codeReviewStatsFn = fn
+	s.mu.Unlock()
+}
+
+// StationProbesSnapshot returns a thread-safe copy of the latest probed stations for plugin modules.
+func (s *Scheduler) StationProbesSnapshot() []domain.StationProbe {
+	return s.intelSnapshotStations()
+}
+
 // SyncDingTalkNow manually triggers one immediate DingTalk @me & watch-group scan using StarHelm's AI agent.
 // If the live stream worker currently has a stale error, also force-restarts its streams cleanly.
 func (s *Scheduler) SyncDingTalkNow(ctx context.Context) (int, error) {
@@ -5685,10 +5698,15 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 
 	s.mu.Lock()
 	privFn := s.privilegeNoticeFn
+	crStatsFn := s.codeReviewStatsFn
 	s.mu.Unlock()
 	var privNotice *domain.DesktopPrivilegeNotice
 	if privFn != nil {
 		privNotice = privFn()
+	}
+	var crStats *domain.CodeReviewSummaryStats
+	if crStatsFn != nil {
+		crStats = crStatsFn(ctx)
 	}
 
 	yxUID, yxUName := "", ""
@@ -5713,6 +5731,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		StartupRecovering: !s.desktopStartupReady.Load() && s.hasPendingDesktopRecovery(tasks),
 		YunxiaoUserID:     yxUID,
 		YunxiaoUserName:   yxUName,
+		CodeReviewStats:   crStats,
 		StateVersion:      snapVer,
 	}, nil
 }

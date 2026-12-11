@@ -1,0 +1,172 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"starhelm/internal/domain"
+)
+
+func codeReviewRepoKey(repoID, repoName string) string {
+	if s := strings.TrimSpace(repoID); s != "" {
+		return strings.ToLower(s)
+	}
+	return strings.ToLower(strings.TrimSpace(repoName))
+}
+
+// ListCodeReviews returns persisted code review items ordered by most recently updated first.
+func (s *Store) ListCodeReviews(ctx context.Context, limit int) ([]domain.CodeReviewItem, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT payload_json FROM code_review_items
+		ORDER BY updated_at DESC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]domain.CodeReviewItem, 0, 32)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var item domain.CodeReviewItem
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// GetCodeReview loads one CodeReviewItem by ID (returns nil, nil if not found).
+func (s *Store) GetCodeReview(ctx context.Context, id string) (*domain.CodeReviewItem, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, nil
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM code_review_items WHERE id = ?`, id).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var item domain.CodeReviewItem
+	if err := json.Unmarshal([]byte(raw), &item); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+// GetCodeReviewByMR looks up an existing CodeReviewItem by repository key (repoID or repoName) and MR localId.
+func (s *Store) GetCodeReviewByMR(ctx context.Context, repoID, repoName, localID string) (*domain.CodeReviewItem, error) {
+	localID = strings.TrimSpace(localID)
+	if localID == "" {
+		return nil, nil
+	}
+	keys := []string{}
+	if k1 := strings.ToLower(strings.TrimSpace(repoID)); k1 != "" {
+		keys = append(keys, k1)
+	}
+	if k2 := strings.ToLower(strings.TrimSpace(repoName)); k2 != "" && (len(keys) == 0 || keys[0] != k2) {
+		keys = append(keys, k2)
+	}
+	for _, k := range keys {
+		var raw string
+		err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM code_review_items WHERE repo_key = ? AND local_id = ?`, k, localID).Scan(&raw)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		var item domain.CodeReviewItem
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			return nil, err
+		}
+		return &item, nil
+	}
+	return nil, nil
+}
+
+// UpsertCodeReview persists a CodeReviewItem atomically (deduped by id and repo_key+local_id).
+func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem) error {
+	item.ID = strings.TrimSpace(item.ID)
+	if item.ID == "" {
+		return fmt.Errorf("code review id is required")
+	}
+	now := time.Now().UTC()
+	if item.CreatedAt.IsZero() {
+		item.CreatedAt = now
+	}
+	if item.UpdatedAt.IsZero() {
+		item.UpdatedAt = now
+	}
+	rk := codeReviewRepoKey(item.RepoID, item.RepoName)
+	mrUpd := ""
+	if item.MRUpdatedAt != nil && !item.MRUpdatedAt.IsZero() {
+		mrUpd = item.MRUpdatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO code_review_items (id, repo_key, local_id, status, mr_updated_at, updated_at, payload_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			repo_key = excluded.repo_key,
+			local_id = excluded.local_id,
+			status = excluded.status,
+			mr_updated_at = excluded.mr_updated_at,
+			updated_at = excluded.updated_at,
+			payload_json = excluded.payload_json`,
+		item.ID, rk, strings.TrimSpace(item.LocalID), string(item.Status), mrUpd, item.UpdatedAt.UTC().Format(time.RFC3339Nano), string(raw))
+	return err
+}
+
+// DeleteCodeReview removes a persisted CodeReviewItem by ID.
+func (s *Store) DeleteCodeReview(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM code_review_items WHERE id = ?`, strings.TrimSpace(id))
+	return err
+}
+
+// CountCodeReviewStats computes fast summary counts directly from SQLite.
+func (s *Store) CountCodeReviewStats(ctx context.Context) (total, pending, passed, issues, running, queued int, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM code_review_items GROUP BY status`)
+	if err != nil {
+		return 0, 0, 0, 0, 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			continue
+		}
+		total += cnt
+		switch domain.CodeReviewStatus(st) {
+		case domain.CRStatusQueued:
+			queued += cnt
+		case domain.CRStatusReviewing:
+			running += cnt
+		case domain.CRStatusAwaitingConfirm, domain.CRStatusDraftSaved, domain.CRStatusFailed:
+			pending += cnt
+		case domain.CRStatusPassed:
+			passed += cnt
+		case domain.CRStatusCommented, domain.CRStatusRejected:
+			issues += cnt
+		}
+	}
+	return total, pending, passed, issues, running, queued, rows.Err()
+}

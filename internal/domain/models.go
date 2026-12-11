@@ -700,9 +700,10 @@ type AppSettings struct {
 	QuickCaptureHotkey     string                        `json:"quickCaptureHotkey,omitempty"` // default "Alt+Shift+N"
 
 	// Role Profile, Capability Flags, Onboarding & Zero-Dependency Cloud AI Assistant
-	RoleProfile         RoleProfile   `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
-	Features            *FeatureFlags `json:"features,omitempty"`
-	OnboardingCompleted bool          `json:"onboardingCompleted"`
+	RoleProfile         RoleProfile       `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
+	Features            *FeatureFlags     `json:"features,omitempty"`
+	CodeReview          *CodeReviewConfig `json:"codeReview,omitempty"`
+	OnboardingCompleted bool              `json:"onboardingCompleted"`
 	CloudAIProtocol     string        `json:"cloudAiProtocol,omitempty"` // openai | anthropic
 	CloudAIBaseURL      string        `json:"cloudAiBaseUrl,omitempty"`
 	CloudAIAPIKey       string        `json:"cloudAiApiKey,omitempty"`
@@ -867,6 +868,7 @@ type Snapshot struct {
 	StartupRecovering bool                    `json:"startupRecovering,omitempty"`
 	YunxiaoUserID     string                  `json:"yunxiaoUserId,omitempty"`
 	YunxiaoUserName   string                  `json:"yunxiaoUserName,omitempty"`
+	CodeReviewStats   *CodeReviewSummaryStats `json:"codeReviewStats,omitempty"`
 	StateVersion      uint64                  `json:"stateVersion"`
 }
 

@@ -13,6 +13,7 @@ import (
 	"starhelm/internal/agents"
 	"starhelm/internal/app"
 	"starhelm/internal/buildinfo"
+	"starhelm/internal/codereview"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
 	"starhelm/internal/mcpserver"
@@ -150,6 +151,17 @@ func run(args []string) error {
 		desktop.MarkRelaunchDidNotElevate()
 	}
 	sched.SetPrivilegeNoticeProvider(desktop.CheckDesktopPrivilegeNotice)
+	crMgr := codereview.NewManager(codereview.Options{
+		Store:      st,
+		StationsFn: sched.StationProbesSnapshot,
+		EmitFn: func(ev string, payload any) {
+			ctrl.PushEvent(ev, payload)
+		},
+		NotifyFn: func(title, body string) {
+			ctrl.Notify(title, body, false)
+		},
+	})
+	sched.SetCodeReviewStatsProvider(crMgr.SummaryStats)
 	// Recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
 	// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.
 	sched.RecoverOnStartup(ctx)
@@ -167,7 +179,7 @@ func run(args []string) error {
 			return
 		}
 		var subWG sync.WaitGroup
-		subWG.Add(2)
+		subWG.Add(3)
 		go func() {
 			defer subWG.Done()
 			// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
@@ -179,10 +191,15 @@ func run(args []string) error {
 			defer subWG.Done()
 			sched.RunBackgroundLoops(ctx)
 		}()
+		go func() {
+			defer subWG.Done()
+			crMgr.RunLoop(ctx)
+		}()
 		subWG.Wait()
 	}()
 
 	svc := app.NewService(st, sched, ctrl, extraAutostartArgs, noAutostartSync || buildinfo.IsPortable())
+	svc.SetCodeReviewManager(crMgr)
 	single.SetRPCHandler(svc.Call)
 	uiFS, err := fs.Sub(embeddedUI, "ui")
 	if err != nil {
@@ -229,6 +246,7 @@ func run(args []string) error {
 	// Release single-instance mutex & wake loopback immediately once the UI window exits so a relaunch
 	// never blocks behind background teardown; bound shutdown to 8s so StarHelm never lingers as a zombie.
 	single.Close()
+	crMgr.Close()
 	quitCtx, quitCancel := context.WithTimeout(context.Background(), 6*time.Second)
 	sched.PrepareQuit(quitCtx, true)
 	quitCancel()

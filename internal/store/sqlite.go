@@ -216,6 +216,18 @@ CREATE TABLE IF NOT EXISTS deleted_task_tombstones (
 	deleted_at TEXT NOT NULL,
 	PRIMARY KEY(source, external_id)
 );
+
+CREATE TABLE IF NOT EXISTS code_review_items (
+	id TEXT PRIMARY KEY,
+	repo_key TEXT NOT NULL,
+	local_id TEXT NOT NULL,
+	status TEXT NOT NULL,
+	mr_updated_at TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	payload_json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_code_reviews_mr ON code_review_items(repo_key, local_id);
+CREATE INDEX IF NOT EXISTS idx_code_reviews_status_upd ON code_review_items(status, updated_at DESC);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
 	if err != nil {

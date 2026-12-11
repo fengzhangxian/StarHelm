@@ -44,6 +44,7 @@ type FeatureFlags struct {
 	GitWorkbench   bool `json:"gitWorkbench"`   // Worktree cleanup, inline Diff, rollback, cross-review
 	YunxiaoSource  bool `json:"yunxiaoSource"`  // Yunxiao workitems sync & writeback
 	DevOpsPipeline bool `json:"devopsPipeline"` // Codeup MR & Flow pipeline panel
+	CodeReview     bool `json:"codeReview"`     // Optional plugin-style Yunxiao MR Code Review (default OFF even in RoleDev)
 }
 
 // FeaturesForRole returns the recommended capability bundle for a role profile.

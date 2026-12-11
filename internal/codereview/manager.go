@@ -1,0 +1,1583 @@
+package codereview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"starhelm/internal/agents"
+	"starhelm/internal/domain"
+	"starhelm/internal/sources"
+	"starhelm/internal/store"
+)
+
+// RunAIFunc abstracts AI review execution so unit tests can inject deterministic outputs cleanly.
+type RunAIFunc func(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, opts sources.HelperAIOptions) (string, string, error)
+
+// Manager is the self-contained, plugin-ready Code Review engine with its own concurrency pool,
+// background polling loop, PatchSet deduplication, guardrail checks, and Yunxiao writeback.
+type Manager struct {
+	store      *store.Store
+	codeup     CodeupClient
+	stationsFn func() []domain.StationProbe
+	emitFn     func(event string, payload any)
+	notifyFn   func(title, body string)
+	runAIFn    RunAIFunc
+
+	mu             sync.Mutex
+	baseCtx        context.Context
+	baseCancel     context.CancelFunc
+	queue          []string
+	inQueue        map[string]bool
+	active         map[string]context.CancelFunc
+	extraHints     map[string]string
+	syncing        bool
+	lastPollAt     *time.Time
+	lastPollError  string
+	rateLimited    bool
+	retryAfterAt   *time.Time
+	consecutiveErr int
+	wakeCh         chan struct{}
+	closed         bool
+}
+
+// Options wires external host dependencies into Manager cleanly (future plugin host boundary).
+type Options struct {
+	Store      *store.Store
+	Codeup     CodeupClient
+	StationsFn func() []domain.StationProbe
+	EmitFn     func(event string, payload any)
+	NotifyFn   func(title, body string)
+	RunAIFn    RunAIFunc
+}
+
+// NewManager creates an isolated Code Review manager.
+func NewManager(opts Options) *Manager {
+	cu := opts.Codeup
+	if cu == nil {
+		cu = NewYunxiaoCodeupClient()
+	}
+	aiFn := opts.RunAIFn
+	if aiFn == nil {
+		aiFn = sources.RunUnifiedHelperAI
+	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return &Manager{
+		store:      opts.Store,
+		codeup:     cu,
+		stationsFn: opts.StationsFn,
+		emitFn:     opts.EmitFn,
+		notifyFn:   opts.NotifyFn,
+		runAIFn:    aiFn,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		inQueue:    make(map[string]bool),
+		active:     make(map[string]context.CancelFunc),
+		extraHints: make(map[string]string),
+		wakeCh:     make(chan struct{}, 1),
+	}
+}
+
+// Close cancels all active review workers cleanly on shutdown.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	for _, cancel := range m.active {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	m.queue = nil
+	m.inQueue = make(map[string]bool)
+	m.mu.Unlock()
+	m.baseCancel()
+}
+
+// OnSettingsChanged wakes the poll loop and re-evaluates concurrency slots after settings updates.
+func (m *Manager) OnSettingsChanged() {
+	m.triggerWake()
+	m.pumpQueue()
+}
+
+func (m *Manager) triggerWake() {
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) emitChanged(payload any) {
+	if m.emitFn != nil {
+		m.emitFn("codereview:changed", payload)
+		m.emitFn("state:changed", nil)
+	}
+}
+
+// RunLoop executes the optional background MR poller. When Features.CodeReview is disabled,
+// it stays completely idle (zero network calls, zero CPU overhead).
+func (m *Manager) RunLoop(ctx context.Context) {
+	// Recover any items left in "reviewing" or "queued" across an unexpected app restart.
+	m.recoverOnStartup(ctx)
+
+	for {
+		cfg, _ := m.store.LoadSettings(ctx)
+		enabled := cfg.EffectiveFeatures().CodeReview
+		crCfg := cfg.EffectiveCodeReviewConfig()
+
+		var wait time.Duration
+		if !enabled || !crCfg.AutoPollEnabled || crCfg.PollIntervalSec <= 0 {
+			wait = 30 * time.Second
+		} else {
+			wait = time.Duration(crCfg.PollIntervalSec) * time.Second
+			m.mu.Lock()
+			if m.retryAfterAt != nil && time.Now().Before(*m.retryAfterAt) {
+				rem := time.Until(*m.retryAfterAt)
+				if rem > wait {
+					wait = rem
+				}
+			}
+			m.mu.Unlock()
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-m.baseCtx.Done():
+			timer.Stop()
+			return
+		case <-m.wakeCh:
+			timer.Stop()
+			// Re-check immediately after feature enabled or settings changed.
+			cfg2, _ := m.store.LoadSettings(ctx)
+			crCfg2 := cfg2.EffectiveCodeReviewConfig()
+			if cfg2.EffectiveFeatures().CodeReview && crCfg2.AutoPollEnabled && crCfg2.PollIntervalSec > 0 {
+				m.mu.Lock()
+				neverPolled := m.lastPollAt == nil
+				m.mu.Unlock()
+				if neverPolled {
+					_, _ = m.SyncNow(ctx, false)
+				}
+			}
+		case <-timer.C:
+			cfgNow, _ := m.store.LoadSettings(ctx)
+			crNow := cfgNow.EffectiveCodeReviewConfig()
+			if cfgNow.EffectiveFeatures().CodeReview && crNow.AutoPollEnabled && crNow.PollIntervalSec > 0 {
+				_, _ = m.SyncNow(ctx, false)
+			}
+		}
+	}
+}
+
+func (m *Manager) recoverOnStartup(ctx context.Context) {
+	items, err := m.store.ListCodeReviews(ctx, 200)
+	if err != nil {
+		return
+	}
+	cfg, _ := m.store.LoadSettings(ctx)
+	enabled := cfg.EffectiveFeatures().CodeReview
+	for _, it := range items {
+		if it.Status == domain.CRStatusReviewing || it.Status == domain.CRStatusQueued {
+			if enabled {
+				it.Status = domain.CRStatusQueued
+				it.UpdatedAt = time.Now().UTC()
+				_ = m.store.UpsertCodeReview(ctx, it)
+				m.enqueue(it.ID)
+			} else {
+				it.Status = domain.CRStatusFailed
+				it.ErrorMsg = "上次评审因应用关闭中断，可点击重评"
+				it.UpdatedAt = time.Now().UTC()
+				_ = m.store.UpsertCodeReview(ctx, it)
+			}
+		}
+	}
+	if enabled {
+		m.pumpQueue()
+	}
+}
+
+// SummaryStats builds lightweight live counts for the nav rail badge and panel header.
+func (m *Manager) SummaryStats(ctx context.Context) *domain.CodeReviewSummaryStats {
+	cfg, _ := m.store.LoadSettings(ctx)
+	crCfg := cfg.EffectiveCodeReviewConfig()
+	enabled := cfg.EffectiveFeatures().CodeReview
+	stats := &domain.CodeReviewSummaryStats{
+		Enabled:         enabled,
+		AutoPollEnabled: crCfg.AutoPollEnabled,
+		MaxConcurrency:  crCfg.MaxConcurrency,
+	}
+	if !enabled {
+		return stats
+	}
+	total, pending, passed, issues, running, queued, err := m.store.CountCodeReviewStats(ctx)
+	if err == nil {
+		stats.TotalCount = total
+		stats.PendingCount = pending
+		stats.PassedCount = passed
+		stats.IssuesCount = issues
+		stats.RunningCount = running
+		stats.QueuedCount = queued
+	}
+	m.mu.Lock()
+	if len(m.active) > stats.RunningCount {
+		stats.RunningCount = len(m.active)
+	}
+	if len(m.queue) > stats.QueuedCount {
+		stats.QueuedCount = len(m.queue)
+	}
+	if m.lastPollAt != nil {
+		t := *m.lastPollAt
+		stats.LastPollAt = &t
+	}
+	stats.LastPollError = m.lastPollError
+	stats.RateLimited = m.rateLimited
+	if m.retryAfterAt != nil {
+		t := *m.retryAfterAt
+		stats.RetryAfterAt = &t
+	}
+	m.mu.Unlock()
+	return stats
+}
+
+// ListReviews returns persisted reviews (with bulky DiffPreview stripped for fast list IPC) plus live stats.
+// Full DiffPreview is loaded lazily via GetReview when the user opens the Diff tab.
+func (m *Manager) ListReviews(ctx context.Context) ([]domain.CodeReviewItem, *domain.CodeReviewSummaryStats, error) {
+	items, err := m.store.ListCodeReviews(ctx, 200)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range items {
+		items[i].DiffPreview = ""
+	}
+	return items, m.SummaryStats(ctx), nil
+}
+
+// GetReview returns one review by ID.
+func (m *Manager) GetReview(ctx context.Context, id string) (*domain.CodeReviewItem, error) {
+	return m.store.GetCodeReview(ctx, id)
+}
+
+// ListCodeupRepos queries Yunxiao Codeup repositories for quick repo selection in UI/Settings.
+func (m *Manager) ListCodeupRepos(ctx context.Context, search string) ([]CodeupRepo, error) {
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ident, err := m.codeup.ResolveIdentity(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return m.codeup.ListRepositories(ctx, cfg, ident.OrgID, search)
+}
+
+// SyncNow polls Yunxiao Codeup for MRs assigned to the current user, handles PatchSet dedup,
+// incremental re-review triggers, manual-takeover detection, and closed/merged reconciliation.
+func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewSummaryStats, error) {
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.EffectiveFeatures().CodeReview && !manual {
+		return m.SummaryStats(ctx), nil
+	}
+	crCfg := cfg.EffectiveCodeReviewConfig()
+
+	m.mu.Lock()
+	if m.syncing {
+		m.mu.Unlock()
+		return m.SummaryStats(ctx), nil
+	}
+	if !manual && m.retryAfterAt != nil && time.Now().Before(*m.retryAfterAt) {
+		m.mu.Unlock()
+		return m.SummaryStats(ctx), nil
+	}
+	m.syncing = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.syncing = false
+		m.mu.Unlock()
+	}()
+
+	ident, err := m.codeup.ResolveIdentity(ctx, cfg)
+	if err != nil {
+		m.recordPollError(err)
+		return m.SummaryStats(ctx), err
+	}
+	if ident.UserID == "" {
+		e := errors.New("无法识别当前云效用户 ID，请检查云效授权状态")
+		m.recordPollError(e)
+		return m.SummaryStats(ctx), e
+	}
+
+	mrs, err := m.codeup.ListAssignedOpenMRs(ctx, cfg, ident.OrgID, ident.UserID, nil)
+	if err != nil {
+		m.recordPollError(err)
+		return m.SummaryStats(ctx), err
+	}
+
+	now := time.Now().UTC()
+	cutoff := computeSyncCutoff(crCfg, now)
+	seenOpenKeys := map[string]bool{}
+	changedAny := false
+
+	for _, mr := range mrs {
+		if mr.LocalID == "" || (mr.RepoID == "" && mr.RepoName == "") {
+			continue
+		}
+		seenKey := strings.ToLower(fallbackStr(mr.RepoID, mr.RepoName)) + "#" + mr.LocalID
+		seenOpenKeys[seenKey] = true
+
+		if !repoPassesFilters(mr.RepoName, mr.RepoID, mr.RepoPath, crCfg.IncludeRepos, crCfg.ExcludeRepos) {
+			continue
+		}
+		if crCfg.SkipSelfAuthored && ident.UserID != "" && strings.EqualFold(mr.AuthorID, ident.UserID) {
+			continue
+		}
+		if crCfg.SkipDraftOrWIP && IsDraftOrWIPTitle(mr.Title) {
+			continue
+		}
+
+		existing, _ := m.store.GetCodeReviewByMR(ctx, mr.RepoID, mr.RepoName, mr.LocalID)
+		if existing == nil && !cutoff.IsZero() {
+			refTime := mr.UpdatedAt
+			if refTime.IsZero() {
+				refTime = mr.CreatedAt
+			}
+			if !refTime.IsZero() && refTime.Before(cutoff) {
+				// Prevent ancient-MR avalanche when feature is first enabled!
+				continue
+			}
+		}
+
+		// Check if user already manually approved/rejected in Yunxiao UI.
+		manualOpinion := currentUserReviewerOpinion(mr.Reviewers, ident.UserID)
+
+		// Fast path: skip N+1 ListPatchSets call during background poll when existing MR has not updated
+		// and we already recorded its PatchSet ID (still check manualOpinion for instant manual-takeover yield).
+		if !manual && existing != nil && existing.Status != domain.CRStatusQueued &&
+			existing.ToPatchSetBizID != "" && !mr.UpdatedAt.IsZero() && existing.MRUpdatedAt != nil &&
+			!mr.UpdatedAt.After(*existing.MRUpdatedAt) {
+			if existing.Status == domain.CRStatusSkipped {
+				continue
+			}
+			if manualOpinion != "" && existing.SubmittedOpinion == "" &&
+				existing.Status != domain.CRStatusPassed && existing.Status != domain.CRStatusRejected &&
+				existing.Status != domain.CRStatusManualTaken {
+				updated := *existing
+				updated.Status = domain.CRStatusManualTaken
+				updated.WritebackNote = fmt.Sprintf("检测到你已在云效手动提交评审结论（%s），星舵已自动退让。", manualOpinion)
+				updated.UpdatedAt = now
+				_ = m.store.UpsertCodeReview(ctx, updated)
+				m.cancelItem(updated.ID)
+				changedAny = true
+			}
+			continue
+		}
+
+		// Fetch PatchSets so we can detect new commits accurately.
+		patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, ident.OrgID, fallbackStr(mr.RepoID, mr.RepoPath), mr.LocalID)
+		fromPS, toPS := resolveLatestPatchSetPair(patchSets)
+
+		if existing != nil {
+			// Skip user-dismissed items unless a newer patchset arrives? Keep skipped items quiet until user manually re-runs.
+			if existing.Status == domain.CRStatusSkipped {
+				continue
+			}
+			updated := *existing
+			applyMRMetaToItem(&updated, mr, ident.OrgID, fromPS, toPS, len(patchSets), now)
+
+			// If user manually passed/rejected in Yunxiao web UI without StarHelm submitting it, yield cleanly.
+			if manualOpinion != "" && updated.SubmittedOpinion == "" &&
+				updated.Status != domain.CRStatusPassed && updated.Status != domain.CRStatusRejected {
+				updated.Status = domain.CRStatusManualTaken
+				updated.WritebackNote = fmt.Sprintf("检测到你已在云效手动提交评审结论（%s），星舵已自动退让。", manualOpinion)
+				updated.UpdatedAt = now
+				_ = m.store.UpsertCodeReview(ctx, updated)
+				m.cancelItem(updated.ID)
+				changedAny = true
+				continue
+			}
+
+			// Detect new push (PatchSet changed after a completed review) -> incremental re-review!
+			newRevision := toPS.BizID != "" && updated.ReviewedPatchSetID != "" && toPS.BizID != updated.ReviewedPatchSetID
+			if !newRevision && toPS.CommitID != "" && updated.ReviewedCommitSHA != "" && toPS.CommitID != updated.ReviewedCommitSHA {
+				newRevision = true
+			}
+			if newRevision && updated.Status != domain.CRStatusQueued && updated.Status != domain.CRStatusReviewing {
+				// Archive current round into history before queuing incremental re-review.
+				if updated.ReviewRound > 0 && (updated.Summary != "" || len(updated.Findings) > 0) {
+					updated.History = appendRoundHistory(updated.History, updated)
+				}
+				updated.TriggerSource = "incremental"
+				updated.Status = domain.CRStatusQueued
+				updated.ErrorMsg = ""
+				updated.UpdatedAt = now
+				_ = m.store.UpsertCodeReview(ctx, updated)
+				m.enqueue(updated.ID)
+				changedAny = true
+				continue
+			}
+
+			// Metadata refresh only (no re-review).
+			_ = m.store.UpsertCodeReview(ctx, updated)
+			continue
+		}
+
+		// Brand new MR assigned to current user!
+		if manualOpinion != "" {
+			// Already manually reviewed by user before StarHelm saw it — record quietly as manual_taken.
+			item := newReviewItemFromMR(mr, ident.OrgID, fromPS, toPS, len(patchSets), "auto", now)
+			item.Status = domain.CRStatusManualTaken
+			item.WritebackNote = fmt.Sprintf("已在云效完成人工评审（%s）。", manualOpinion)
+			_ = m.store.UpsertCodeReview(ctx, item)
+			changedAny = true
+			continue
+		}
+
+		item := newReviewItemFromMR(mr, ident.OrgID, fromPS, toPS, len(patchSets), "auto", now)
+		item.Status = domain.CRStatusQueued
+		if err := m.store.UpsertCodeReview(ctx, item); err == nil {
+			m.enqueue(item.ID)
+			changedAny = true
+		}
+	}
+
+	// Reconcile existing open/queued/awaiting reviews that are no longer in the open assigned list (e.g. merged/closed).
+	// Cap per-poll reconciliation calls and skip already-merged/closed or manual-audit records to avoid N+1 API chatter.
+	allExisting, _ := m.store.ListCodeReviews(ctx, 100)
+	reconciled := 0
+	for _, ex := range allExisting {
+		if reconciled >= 8 {
+			break
+		}
+		if ex.Status == domain.CRStatusClosed || ex.Status == domain.CRStatusPassed || ex.Status == domain.CRStatusSkipped || ex.Status == domain.CRStatusManualTaken {
+			continue
+		}
+		if ex.MRState == "merged" || ex.MRState == "closed" {
+			continue
+		}
+		if !manual && ex.TriggerSource == "manual" && ex.ReviewRound > 0 {
+			continue
+		}
+		k := strings.ToLower(fallbackStr(ex.RepoID, ex.RepoName)) + "#" + ex.LocalID
+		if seenOpenKeys[k] {
+			continue
+		}
+		reconciled++
+		det, dErr := m.codeup.GetMRDetail(ctx, cfg, fallbackStr(ex.OrgID, ident.OrgID), fallbackStr(ex.RepoID, ex.RepoPath), ex.LocalID)
+		if dErr == nil && (det.State == "merged" || det.State == "closed") {
+			ex.MRState = det.State
+			ex.Status = domain.CRStatusClosed
+			ex.WritebackNote = "该 MR 已在云效" + map[string]string{"merged": "合并", "closed": "关闭"}[det.State] + "。"
+			ex.UpdatedAt = now
+			_ = m.store.UpsertCodeReview(ctx, ex)
+			m.cancelItem(ex.ID)
+			changedAny = true
+		}
+	}
+
+	m.mu.Lock()
+	tNow := now
+	m.lastPollAt = &tNow
+	m.lastPollError = ""
+	m.rateLimited = false
+	m.retryAfterAt = nil
+	m.consecutiveErr = 0
+	m.mu.Unlock()
+
+	m.pumpQueue()
+	if changedAny || manual {
+		m.emitChanged(nil)
+	}
+	return m.SummaryStats(ctx), nil
+}
+
+// TriggerManualReview parses a Codeup MR URL or shorthand (`bffoona #245`) or explicit repo+localID,
+// creates or refreshes the review item, and queues it immediately.
+func (m *Manager) TriggerManualReview(ctx context.Context, input, repoHint, localID string) (*domain.CodeReviewItem, error) {
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	orgHint := ""
+	if strings.TrimSpace(input) != "" {
+		if oh, rh, lid, ok := ParseManualMRInput(input); ok {
+			orgHint, repoHint, localID = oh, rh, lid
+		}
+	}
+	repoHint = strings.TrimSpace(repoHint)
+	localID = strings.TrimSpace(strings.TrimPrefix(localID, "#"))
+	if repoHint == "" || localID == "" {
+		return nil, errors.New("请输入有效的云效 MR 链接或「仓库名 #编号」（如 bffoona #245）")
+	}
+
+	ident, err := m.codeup.ResolveIdentity(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	orgID := fallbackStr(ident.OrgID, orgHint)
+
+	// Resolve short repo name (e.g. "bffoona") to Codeup repositoryId if needed.
+	repoID := repoHint
+	repoNameHint := ""
+	repoPath := ""
+	if !strings.Contains(repoHint, "/") && !isAllDigits(repoHint) {
+		repoNameHint = repoHint
+		if repos, rErr := m.codeup.ListRepositories(ctx, cfg, orgID, repoHint); rErr == nil {
+			for _, r := range repos {
+				if strings.EqualFold(r.Name, repoHint) || strings.HasSuffix(strings.ToLower(r.PathWithNS), "/"+strings.ToLower(repoHint)) {
+					repoID = fallbackStr(r.ID, r.PathWithNS)
+					repoNameHint = fallbackStr(r.Name, repoHint)
+					repoPath = r.PathWithNS
+					break
+				}
+			}
+			if repoID == repoHint && len(repos) > 0 {
+				repoID = fallbackStr(repos[0].ID, repos[0].PathWithNS)
+				repoNameHint = fallbackStr(repos[0].Name, repoHint)
+				repoPath = repos[0].PathWithNS
+			}
+		}
+	} else if strings.Contains(repoHint, "/") {
+		repoPath = repoHint
+	}
+
+	mr, err := m.codeup.GetMRDetail(ctx, cfg, orgID, repoID, localID)
+	if err != nil {
+		return nil, fmt.Errorf("获取云效 MR #%s 失败: %w", localID, err)
+	}
+	if mr.RepoID == "" {
+		mr.RepoID = repoID
+	}
+	if mr.RepoPath == "" {
+		mr.RepoPath = repoPath
+	}
+	if mr.RepoName == "" || isAllDigits(mr.RepoName) {
+		if repoNameHint != "" {
+			mr.RepoName = repoNameHint
+		} else {
+			mr.RepoName = deriveRepoShortName(mr.RepoPath, mr.WebURL, mr.RepoID)
+		}
+	}
+	patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, orgID, fallbackStr(mr.RepoID, mr.RepoPath), mr.LocalID)
+	fromPS, toPS := resolveLatestPatchSetPair(patchSets)
+
+	now := time.Now().UTC()
+	existing, _ := m.store.GetCodeReviewByMR(ctx, mr.RepoID, mr.RepoName, mr.LocalID)
+	var item domain.CodeReviewItem
+	if existing != nil {
+		item = *existing
+		if item.ReviewRound > 0 && (item.Summary != "" || len(item.Findings) > 0) {
+			item.History = appendRoundHistory(item.History, item)
+		}
+		applyMRMetaToItem(&item, mr, orgID, fromPS, toPS, len(patchSets), now)
+		item.TriggerSource = "manual"
+		item.Status = domain.CRStatusQueued
+		item.ErrorMsg = ""
+		item.UpdatedAt = now
+	} else {
+		item = newReviewItemFromMR(mr, orgID, fromPS, toPS, len(patchSets), "manual", now)
+		item.Status = domain.CRStatusQueued
+	}
+	if err := m.store.UpsertCodeReview(ctx, item); err != nil {
+		return nil, err
+	}
+	m.enqueue(item.ID)
+	m.pumpQueue()
+	m.emitChanged(item.ID)
+	return &item, nil
+}
+
+// RerunReview re-queues an existing review item with optional extra focus instruction.
+func (m *Manager) RerunReview(ctx context.Context, id, extraInstruction string) (*domain.CodeReviewItem, error) {
+	item, err := m.store.GetCodeReview(ctx, id)
+	if err != nil || item == nil {
+		return nil, errors.New("未找到该代码评审记录")
+	}
+	m.cancelItem(item.ID)
+	now := time.Now().UTC()
+	if item.ReviewRound > 0 && (item.Summary != "" || len(item.Findings) > 0) {
+		item.History = appendRoundHistory(item.History, *item)
+	}
+	item.TriggerSource = "manual"
+	item.Status = domain.CRStatusQueued
+	item.ErrorMsg = ""
+	if strings.TrimSpace(extraInstruction) != "" {
+		item.WritebackNote = "补充重点：" + strings.TrimSpace(extraInstruction)
+	}
+	item.UpdatedAt = now
+	if err := m.store.UpsertCodeReview(ctx, *item); err != nil {
+		return nil, err
+	}
+	m.enqueueWithHint(item.ID, strings.TrimSpace(extraInstruction))
+	m.pumpQueue()
+	m.emitChanged(item.ID)
+	return item, nil
+}
+
+// SaveDraft persists user edits to the review summary and findings without submitting to Yunxiao yet.
+func (m *Manager) SaveDraft(ctx context.Context, id, summary string, findings []domain.CodeReviewFinding) (*domain.CodeReviewItem, error) {
+	item, err := m.store.GetCodeReview(ctx, id)
+	if err != nil || item == nil {
+		return nil, errors.New("未找到该代码评审记录")
+	}
+	item.Summary = strings.TrimSpace(summary)
+	if findings != nil {
+		item.Findings = findings
+	}
+	item.UpdatedAt = time.Now().UTC()
+	if err := m.store.UpsertCodeReview(ctx, *item); err != nil {
+		return nil, err
+	}
+	m.emitChanged(item.ID)
+	return item, nil
+}
+
+// DismissReview marks a review item as skipped and cancels any pending run.
+func (m *Manager) DismissReview(ctx context.Context, id string) (*domain.CodeReviewItem, error) {
+	item, err := m.store.GetCodeReview(ctx, id)
+	if err != nil || item == nil {
+		return nil, errors.New("未找到该代码评审记录")
+	}
+	m.cancelItem(item.ID)
+	item.Status = domain.CRStatusSkipped
+	item.WritebackNote = "已手动忽略该评审"
+	item.UpdatedAt = time.Now().UTC()
+	if err := m.store.UpsertCodeReview(ctx, *item); err != nil {
+		return nil, err
+	}
+	m.emitChanged(item.ID)
+	return item, nil
+}
+
+// DeleteReview permanently removes a review record from local history.
+func (m *Manager) DeleteReview(ctx context.Context, id string) error {
+	m.cancelItem(id)
+	if err := m.store.DeleteCodeReview(ctx, id); err != nil {
+		return err
+	}
+	m.emitChanged(id)
+	return nil
+}
+
+// AddReviewRule appends a learned preference or ignore rule to global or repo-specific CodeReviewConfig.
+func (m *Manager) AddReviewRule(ctx context.Context, repoKey, ruleLine string) (domain.CodeReviewConfig, error) {
+	ruleLine = strings.TrimSpace(ruleLine)
+	if ruleLine == "" {
+		return domain.CodeReviewConfig{}, errors.New("规则内容不能为空")
+	}
+	repoKey = strings.TrimSpace(repoKey)
+	var out domain.CodeReviewConfig
+	_, err := m.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		cr := cur.EffectiveCodeReviewConfig()
+		if repoKey == "" {
+			if !strings.Contains(cr.GlobalRules, ruleLine) {
+				if strings.TrimSpace(cr.GlobalRules) != "" {
+					cr.GlobalRules = strings.TrimRight(cr.GlobalRules, "\n") + "\n- " + strings.TrimPrefix(ruleLine, "- ")
+				} else {
+					cr.GlobalRules = "- " + strings.TrimPrefix(ruleLine, "- ")
+				}
+			}
+		} else {
+			if cr.RepoRules == nil {
+				cr.RepoRules = map[string]string{}
+			}
+			prev := cr.RepoRules[repoKey]
+			if !strings.Contains(prev, ruleLine) {
+				if strings.TrimSpace(prev) != "" {
+					cr.RepoRules[repoKey] = strings.TrimRight(prev, "\n") + "\n- " + strings.TrimPrefix(ruleLine, "- ")
+				} else {
+					cr.RepoRules[repoKey] = "- " + strings.TrimPrefix(ruleLine, "- ")
+				}
+			}
+		}
+		cur.CodeReview = &cr
+		out = cr
+		return nil
+	})
+	if err == nil {
+		m.emitChanged(nil)
+	}
+	return out, err
+}
+
+// SubmitToYunxiao publishes user-confirmed (or auto-approved) review comments and verdict to Yunxiao Codeup.
+func (m *Manager) SubmitToYunxiao(ctx context.Context, req domain.SubmitCodeReviewRequest) (*domain.CodeReviewItem, error) {
+	item, err := m.store.GetCodeReview(ctx, req.ID)
+	if err != nil || item == nil {
+		return nil, errors.New("未找到该代码评审记录")
+	}
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	crCfg := cfg.EffectiveCodeReviewConfig()
+	if strings.TrimSpace(req.Summary) != "" {
+		item.Summary = strings.TrimSpace(req.Summary)
+	}
+	if req.Findings != nil {
+		item.Findings = req.Findings
+	}
+	commentFmt := strings.TrimSpace(req.CommentFormat)
+	if commentFmt == "" {
+		commentFmt = crCfg.CommentFormat
+	}
+	opinion := strings.ToUpper(strings.TrimSpace(req.Opinion))
+	if opinion == "" {
+		if item.Verdict == "pass" {
+			opinion = "PASS"
+		} else if crCfg.IssueAction == domain.CRIssueActionNotPass {
+			opinion = "NOT_PASS"
+		} else {
+			opinion = "COMMENT_ONLY"
+		}
+	}
+
+	if err := m.publishToYunxiao(ctx, cfg, item, opinion, commentFmt, req.AsDraft); err != nil {
+		item.WritebackNote = "回写云效失败：" + err.Error()
+		item.UpdatedAt = time.Now().UTC()
+		_ = m.store.UpsertCodeReview(ctx, *item)
+		m.emitChanged(item.ID)
+		return item, err
+	}
+	_ = m.store.UpsertCodeReview(ctx, *item)
+	m.emitChanged(item.ID)
+	return item, nil
+}
+
+// --- Independent Concurrency Pool ---
+
+func (m *Manager) enqueue(id string) {
+	m.enqueueWithHint(id, "")
+}
+
+func (m *Manager) enqueueWithHint(id, hint string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	if hint != "" {
+		m.extraHints[id] = hint
+	}
+	if _, running := m.active[id]; running {
+		return
+	}
+	if m.inQueue[id] {
+		return
+	}
+	m.queue = append(m.queue, id)
+	m.inQueue[id] = true
+}
+
+func (m *Manager) cancelItem(id string) {
+	m.mu.Lock()
+	if cancel, ok := m.active[id]; ok && cancel != nil {
+		cancel()
+	}
+	if m.inQueue[id] {
+		delete(m.inQueue, id)
+		nextQ := m.queue[:0]
+		for _, qid := range m.queue {
+			if qid != id {
+				nextQ = append(nextQ, qid)
+			}
+		}
+		m.queue = nextQ
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) pumpQueue() {
+	cfg, _ := m.store.LoadSettings(m.baseCtx)
+	maxConc := cfg.EffectiveCodeReviewConfig().MaxConcurrency
+	if maxConc < 1 {
+		maxConc = 1
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	var toStart []string
+	for len(m.active) < maxConc && len(m.queue) > 0 {
+		id := m.queue[0]
+		m.queue = m.queue[1:]
+		delete(m.inQueue, id)
+		if _, exists := m.active[id]; exists {
+			continue
+		}
+		wCtx, wCancel := context.WithCancel(m.baseCtx)
+		m.active[id] = wCancel
+		toStart = append(toStart, id)
+		go m.runWorker(wCtx, id)
+	}
+	m.mu.Unlock()
+
+	if len(toStart) > 0 {
+		m.emitChanged(nil)
+	}
+}
+
+func (m *Manager) runWorker(ctx context.Context, id string) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.active, id)
+		m.mu.Unlock()
+		m.pumpQueue()
+	}()
+
+	m.mu.Lock()
+	hint := m.extraHints[id]
+	delete(m.extraHints, id)
+	m.mu.Unlock()
+
+	m.executeReview(ctx, id, hint)
+}
+
+func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
+	item, err := m.store.GetCodeReview(ctx, id)
+	if err != nil || item == nil {
+		return
+	}
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return
+	}
+	crCfg := cfg.EffectiveCodeReviewConfig()
+	now := time.Now().UTC()
+	item.Status = domain.CRStatusReviewing
+	item.ErrorMsg = ""
+	item.UpdatedAt = now
+	_ = m.store.UpsertCodeReview(ctx, *item)
+	m.emitChanged(item.ID)
+
+	startAt := time.Now()
+	fail := func(msg string) {
+		if ctx.Err() != nil {
+			return
+		}
+		item.Status = domain.CRStatusFailed
+		item.Verdict = "error"
+		item.ErrorMsg = msg
+		item.DurationMs = time.Since(startAt).Milliseconds()
+		item.UpdatedAt = time.Now().UTC()
+		_ = m.store.UpsertCodeReview(ctx, *item)
+		m.emitChanged(item.ID)
+		if m.notifyFn != nil {
+			m.notifyFn("代码评审失败", item.DisplayTitle+"："+truncateRunes(msg, 80))
+		}
+	}
+
+	ident, err := m.codeup.ResolveIdentity(ctx, cfg)
+	if err != nil {
+		fail("无法连接云效：" + err.Error())
+		return
+	}
+	orgID := fallbackStr(item.OrgID, ident.OrgID)
+	repoRef := fallbackStr(item.RepoID, item.RepoPath)
+
+	mr, err := m.codeup.GetMRDetail(ctx, cfg, orgID, repoRef, item.LocalID)
+	if err != nil {
+		fail("拉取 MR 详情失败：" + err.Error())
+		return
+	}
+	if item.TriggerSource != "manual" && (mr.State == "merged" || mr.State == "closed") {
+		item.MRState = mr.State
+		item.Status = domain.CRStatusClosed
+		item.WritebackNote = "评审开始前该 MR 已" + map[string]string{"merged": "合并", "closed": "关闭"}[mr.State] + "。"
+		item.UpdatedAt = time.Now().UTC()
+		_ = m.store.UpsertCodeReview(ctx, *item)
+		m.emitChanged(item.ID)
+		return
+	}
+
+	// Re-check manual takeover before spending AI tokens.
+	if item.TriggerSource == "auto" {
+		if op := currentUserReviewerOpinion(mr.Reviewers, ident.UserID); op != "" {
+			item.Status = domain.CRStatusManualTaken
+			item.WritebackNote = fmt.Sprintf("检测到你已在云效手动评审（%s），自动跳过。", op)
+			item.UpdatedAt = time.Now().UTC()
+			_ = m.store.UpsertCodeReview(ctx, *item)
+			m.emitChanged(item.ID)
+			return
+		}
+	}
+
+	patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, item.LocalID)
+	fromPS, toPS := resolveLatestPatchSetPair(patchSets)
+	applyMRMetaToItem(item, mr, orgID, fromPS, toPS, len(patchSets), time.Now().UTC())
+
+	fromRef := fallbackStr(fromPS.CommitID, mr.TargetBranch)
+	toRef := fallbackStr(toPS.CommitID, mr.SourceBranch)
+	if fromRef == "" || toRef == "" {
+		fail("缺少源分支或目标分支引用，无法获取 Diff")
+		return
+	}
+
+	localRepoPath, localRepoName := MatchLocalRepoPath(cfg.Repos, item.RepoName, item.RepoPath)
+	diffFiles, diffErr := m.codeup.CompareDiff(ctx, cfg, orgID, repoRef, fromRef, toRef)
+	if (diffErr != nil || len(diffFiles) == 0) && localRepoPath != "" {
+		if localFiles, lErr := ReadLocalGitDiffFallback(ctx, localRepoPath, fromRef, toRef); lErr == nil && len(localFiles) > 0 {
+			diffFiles = localFiles
+			diffErr = nil
+		}
+	}
+	if diffErr != nil {
+		fail("获取 MR Diff 失败：" + diffErr.Error())
+		return
+	}
+
+	annotated := AnnotateUnifiedDiff(diffFiles, 60000, 32000)
+	item.Files = annotated.FileStats
+	item.ChangedFiles = len(annotated.FileStats)
+	item.AddedLines = annotated.TotalAdded
+	item.DeletedLines = annotated.TotalDeleted
+	item.DiffPreview = annotated.PreviewText
+
+	// Compute incremental diff when re-reviewing a newer commit after a previous round.
+	var prevRound *domain.CodeReviewRoundRecord
+	var incDiffText string
+	if len(item.History) > 0 {
+		last := item.History[len(item.History)-1]
+		prevRound = &last
+		if last.CommitSHA != "" && toPS.CommitID != "" && last.CommitSHA != toPS.CommitID {
+			if incFiles, iErr := m.codeup.CompareDiff(ctx, cfg, orgID, repoRef, last.CommitSHA, toPS.CommitID); iErr == nil && len(incFiles) > 0 {
+				incDiffText = AnnotateUnifiedDiff(incFiles, 12000, 0).AnnotatedText
+			}
+		}
+	}
+
+	riskFlags, highRisk := EvaluateRiskGuardrails(mr, annotated.FileStats, annotated.TotalAdded, annotated.TotalDeleted, crCfg)
+	item.RiskFlags = riskFlags
+	item.HighRisk = highRisk
+
+	repoRule := ""
+	if crCfg.RepoRules != nil {
+		repoRule = fallbackStr(crCfg.RepoRules[item.RepoName], crCfg.RepoRules[item.RepoID])
+	}
+
+	sysPrompt, userPrompt, allowTools := BuildReviewPrompt(ReviewPromptInput{
+		MR:               mr,
+		AnnotatedDiff:    annotated.AnnotatedText,
+		IncrementalDiff:  incDiffText,
+		FileStats:        annotated.FileStats,
+		TotalAdded:       annotated.TotalAdded,
+		TotalDeleted:     annotated.TotalDeleted,
+		DiffTruncated:    annotated.ProdTruncated,
+		LocalRepoPath:    localRepoPath,
+		LocalRepoName:    localRepoName,
+		GlobalRules:      crCfg.GlobalRules,
+		RepoRules:        repoRule,
+		PreviousRound:    prevRound,
+		PassCommentHint:  crCfg.PassCommentTemplate,
+		ExtraInstruction: extraHint,
+	})
+
+	var stations []domain.StationProbe
+	if m.stationsFn != nil {
+		stations = m.stationsFn()
+	}
+	prefStation := strings.TrimSpace(crCfg.Station)
+	strictEngine := prefStation != "" && !strings.EqualFold(prefStation, "auto")
+	if !strictEngine {
+		prefStation = ""
+	}
+	timeout := 120 * time.Second
+	if allowTools || (annotated.TotalAdded+annotated.TotalDeleted) >= 200 || len(annotated.FileStats) >= 5 {
+		timeout = 180 * time.Second
+	}
+	modelLow := strings.ToLower(strings.TrimSpace(crCfg.Model))
+	if crCfg.Effort == "high" || strings.HasSuffix(modelLow, "-high") || strings.HasSuffix(modelLow, "-xhigh") || strings.HasSuffix(modelLow, "-max") {
+		if timeout < 210*time.Second {
+			timeout = 210 * time.Second
+		}
+	}
+
+	workDir := ""
+	if allowTools {
+		workDir = localRepoPath
+	}
+	raw, engine, aiErr := m.runAIFn(ctx, cfg, stations, sources.HelperAIOptions{
+		PreferredEngine:    prefStation,
+		SubAgent:           strings.TrimSpace(crCfg.SubAgent),
+		StrictEngine:       strictEngine,
+		Model:              strings.TrimSpace(crCfg.Model),
+		SystemPrompt:       sysPrompt,
+		UserPrompt:         userPrompt,
+		Temperature:        0,
+		Timeout:            timeout,
+		WorkDir:            workDir,
+		AllowReadOnlyTools: allowTools,
+		Effort:             strings.TrimSpace(crCfg.Effort),
+		ExecMode:           agents.HeadlessModeEphemeral,
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	if aiErr != nil {
+		fail("AI 评审执行失败：" + aiErr.Error())
+		return
+	}
+	parsed, ok := ParseReviewAIJSON(raw)
+	if !ok {
+		preview := truncateRunes(strings.ReplaceAll(strings.TrimSpace(raw), "\n", " "), 80)
+		fail("AI 返回格式无法解析（" + preview + "）")
+		return
+	}
+
+	findings := make([]domain.CodeReviewFinding, 0, len(parsed.Findings))
+	for i, pf := range parsed.Findings {
+		canonPath, alignedLine, inlineOK := ValidateInlineTarget(pf.FilePath, pf.Line, annotated.ValidNewLines)
+		findings = append(findings, domain.CodeReviewFinding{
+			ID:          fmt.Sprintf("crf_%d_%s", i+1, uuid.NewString()[:6]),
+			Severity:    pf.Severity,
+			FilePath:    fallbackStr(canonPath, pf.FilePath),
+			Line:        alignedLine,
+			LineEnd:     pf.LineEnd,
+			Title:       pf.Title,
+			Detail:      pf.Detail,
+			Suggestion:  pf.Suggestion,
+			Included:    true,
+			InlineValid: inlineOK,
+		})
+	}
+
+	doneAt := time.Now().UTC()
+	item.Verdict = parsed.Verdict
+	item.Summary = parsed.Summary
+	item.Findings = findings
+	item.Engine = engine
+	if parsed.InspectedLocalRepo != "" {
+		item.InspectedLocalRepo = parsed.InspectedLocalRepo
+	} else if allowTools && localRepoName != "" {
+		item.InspectedLocalRepo = localRepoName
+	}
+	item.DurationMs = time.Since(startAt).Milliseconds()
+	item.ReviewRound++
+	item.ReviewedPatchSetID = toPS.BizID
+	item.ReviewedCommitSHA = toPS.CommitID
+	item.LastReviewedAt = &doneAt
+	item.UpdatedAt = doneAt
+
+	// Apply configured writeback scale cleanly.
+	switch crCfg.WritebackMode {
+	case domain.CRWritebackLocalOnly:
+		item.Status = domain.CRStatusAwaitingConfirm
+		item.WritebackNote = "仅本地生成评审报告，核对后可一键提交到云效。"
+		if m.notifyFn != nil && item.Verdict == "issues" {
+			m.notifyFn("代码评审发现问题", fmt.Sprintf("%s（%d 处问题，待确认）", item.DisplayTitle, len(findings)))
+		}
+
+	case domain.CRWritebackDraft:
+		if item.Verdict == "issues" && len(findings) > 0 {
+			if pErr := m.publishToYunxiao(ctx, cfg, item, "COMMENT_ONLY", crCfg.CommentFormat, true); pErr != nil {
+				item.Status = domain.CRStatusAwaitingConfirm
+				item.WritebackNote = "写入云效草稿失败，已保留本地结果：" + pErr.Error()
+			}
+			if m.notifyFn != nil {
+				m.notifyFn("代码评审草稿已生成", fmt.Sprintf("%s（%d 处问题，请确认发布）", item.DisplayTitle, len(findings)))
+			}
+		} else {
+			item.Status = domain.CRStatusAwaitingConfirm
+			item.WritebackNote = "评审未发现问题（草稿模式下待你确认后提交 PASS）。"
+		}
+
+	case domain.CRWritebackSemiAuto:
+		if item.Verdict == "pass" && !item.HighRisk {
+			if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
+				item.Status = domain.CRStatusAwaitingConfirm
+				item.WritebackNote = "自动通过回写失败，请手动提交：" + pErr.Error()
+			}
+			// Silent on clean auto-PASS so we never interrupt user flow!
+		} else {
+			item.Status = domain.CRStatusAwaitingConfirm
+			if item.Verdict == "pass" && item.HighRisk {
+				item.WritebackNote = "评审未发现问题，但命中高风险护栏，等待你确认后通过。"
+			} else {
+				item.WritebackNote = fmt.Sprintf("发现 %d 处问题，等待你确认后提交到云效。", len(findings))
+			}
+			if m.notifyFn != nil {
+				m.notifyFn("代码评审待你确认", item.DisplayTitle+"："+item.WritebackNote)
+			}
+		}
+
+	case domain.CRWritebackFullAuto:
+		if item.Verdict == "pass" {
+			if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
+				item.Status = domain.CRStatusAwaitingConfirm
+				item.WritebackNote = "自动通过回写失败：" + pErr.Error()
+			}
+		} else {
+			op := "COMMENT_ONLY"
+			if crCfg.IssueAction == domain.CRIssueActionNotPass {
+				op = "NOT_PASS"
+			}
+			if pErr := m.publishToYunxiao(ctx, cfg, item, op, crCfg.CommentFormat, false); pErr != nil {
+				item.Status = domain.CRStatusAwaitingConfirm
+				item.WritebackNote = "自动提交评审意见失败：" + pErr.Error()
+			} else if m.notifyFn != nil {
+				m.notifyFn("已自动提交代码评审意见", fmt.Sprintf("%s（%d 处问题）", item.DisplayTitle, len(findings)))
+			}
+		}
+	}
+
+	_ = m.store.UpsertCodeReview(ctx, *item)
+	m.emitChanged(item.ID)
+}
+
+func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, item *domain.CodeReviewItem, opinion, commentFormat string, asDraft bool) error {
+	orgID := strings.TrimSpace(item.OrgID)
+	if orgID == "" {
+		if ident, err := m.codeup.ResolveIdentity(ctx, cfg); err == nil {
+			orgID = ident.OrgID
+			item.OrgID = orgID
+		}
+	}
+	repoRef := fallbackStr(item.RepoID, item.RepoPath)
+	if orgID == "" || repoRef == "" || item.LocalID == "" {
+		return errors.New("缺少云效组织/仓库/MR 编号，无法回写")
+	}
+
+	// Ensure we have latest PatchSet BizIDs for comment anchoring.
+	if item.PatchSetBizID == "" || (commentFormat == domain.CRCommentFormatInlineAndSummary && (item.FromPatchSetBizID == "" || item.ToPatchSetBizID == "")) {
+		if pss, err := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, item.LocalID); err == nil && len(pss) > 0 {
+			fromPS, toPS := resolveLatestPatchSetPair(pss)
+			if toPS.BizID != "" {
+				item.PatchSetBizID = toPS.BizID
+				item.ToPatchSetBizID = toPS.BizID
+			}
+			if fromPS.BizID != "" {
+				item.FromPatchSetBizID = fromPS.BizID
+			}
+		}
+	}
+
+	useInline := commentFormat == domain.CRCommentFormatInlineAndSummary &&
+		item.FromPatchSetBizID != "" && item.ToPatchSetBizID != ""
+
+	var fallbackFindings []domain.CodeReviewFinding
+	var createdDraftIDs []string
+	inlinePosted := 0
+
+	for i := range item.Findings {
+		f := &item.Findings[i]
+		if !f.Included {
+			continue
+		}
+		if f.Published && !asDraft && !f.IsDraft {
+			continue
+		}
+		body := FormatFindingComment(f)
+		if useInline && f.InlineValid && f.FilePath != "" && f.Line > 0 {
+			cid, err := m.codeup.CreateComment(ctx, cfg, CodeupCommentCreateReq{
+				OrgID:             orgID,
+				RepoID:            repoRef,
+				LocalID:           item.LocalID,
+				CommentType:       "INLINE_COMMENT",
+				Content:           body,
+				Draft:             asDraft,
+				PatchSetBizID:     item.ToPatchSetBizID,
+				FromPatchSetBizID: item.FromPatchSetBizID,
+				ToPatchSetBizID:   item.ToPatchSetBizID,
+				FilePath:          f.FilePath,
+				LineNumber:        f.Line,
+			})
+			if err == nil {
+				f.YunxiaoCommentID = cid
+				f.Published = !asDraft
+				f.IsDraft = asDraft
+				f.FallbackToGlobal = false
+				inlinePosted++
+				if asDraft && cid != "" {
+					createdDraftIDs = append(createdDraftIDs, cid)
+				}
+				continue
+			}
+			// Graceful fallback to global summary so feedback is NEVER silently dropped!
+			f.FallbackToGlobal = true
+		} else {
+			f.FallbackToGlobal = true
+		}
+		fallbackFindings = append(fallbackFindings, *f)
+	}
+
+	globalComment := BuildFinalGlobalReviewComment(item.Summary, fallbackFindings, inlinePosted)
+
+	if asDraft {
+		if globalComment != "" && item.PatchSetBizID != "" {
+			if cid, err := m.codeup.CreateComment(ctx, cfg, CodeupCommentCreateReq{
+				OrgID:         orgID,
+				RepoID:        repoRef,
+				LocalID:       item.LocalID,
+				CommentType:   "GLOBAL_COMMENT",
+				Content:       globalComment,
+				Draft:         true,
+				PatchSetBizID: item.PatchSetBizID,
+			}); err == nil && cid != "" {
+				createdDraftIDs = append(createdDraftIDs, cid)
+			}
+		}
+		if len(createdDraftIDs) > 0 {
+			item.DraftCommentIDs = append(item.DraftCommentIDs, createdDraftIDs...)
+		}
+		item.Status = domain.CRStatusDraftSaved
+		item.SubmittedOpinion = "DRAFT"
+		item.WritebackNote = fmt.Sprintf("已在云效保存草稿评论（行内 %d 条），确认后可一键发布。", inlinePosted)
+		item.UpdatedAt = time.Now().UTC()
+		return nil
+	}
+
+	submitDrafts := append([]string(nil), item.DraftCommentIDs...)
+	switch opinion {
+	case "PASS", "NOT_PASS":
+		if err := m.codeup.SubmitReview(ctx, cfg, CodeupReviewSubmitReq{
+			OrgID:                 orgID,
+			RepoID:                repoRef,
+			LocalID:               item.LocalID,
+			ReviewOpinion:         opinion,
+			ReviewComment:         globalComment,
+			SubmitDraftCommentIDs: submitDrafts,
+		}); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		item.SubmittedAt = &now
+		item.SubmittedOpinion = opinion
+		item.DraftCommentIDs = nil
+		for i := range item.Findings {
+			if item.Findings[i].Included {
+				item.Findings[i].Published = true
+				item.Findings[i].IsDraft = false
+			}
+		}
+		if opinion == "PASS" {
+			item.Status = domain.CRStatusPassed
+			item.WritebackNote = "已提交云效评审通过（PASS）。"
+		} else {
+			item.Status = domain.CRStatusRejected
+			item.WritebackNote = fmt.Sprintf("已提交云效评审不通过（NOT_PASS，行内 %d 条）。", inlinePosted)
+		}
+		item.UpdatedAt = now
+		return nil
+
+	default: // COMMENT_ONLY
+		if globalComment != "" {
+			if item.PatchSetBizID != "" {
+				if _, err := m.codeup.CreateComment(ctx, cfg, CodeupCommentCreateReq{
+					OrgID:         orgID,
+					RepoID:        repoRef,
+					LocalID:       item.LocalID,
+					CommentType:   "GLOBAL_COMMENT",
+					Content:       globalComment,
+					Draft:         false,
+					PatchSetBizID: item.PatchSetBizID,
+				}); err != nil {
+					return err
+				}
+			} else if len(submitDrafts) > 0 {
+				if err := m.codeup.SubmitReview(ctx, cfg, CodeupReviewSubmitReq{
+					OrgID:                 orgID,
+					RepoID:                repoRef,
+					LocalID:               item.LocalID,
+					ReviewComment:         globalComment,
+					SubmitDraftCommentIDs: submitDrafts,
+				}); err != nil {
+					return err
+				}
+			}
+		} else if len(submitDrafts) > 0 {
+			if err := m.codeup.SubmitReview(ctx, cfg, CodeupReviewSubmitReq{
+				OrgID:                 orgID,
+				RepoID:                repoRef,
+				LocalID:               item.LocalID,
+				SubmitDraftCommentIDs: submitDrafts,
+			}); err != nil {
+				return err
+			}
+		}
+		now := time.Now().UTC()
+		item.SubmittedAt = &now
+		item.SubmittedOpinion = "COMMENT_ONLY"
+		item.DraftCommentIDs = nil
+		for i := range item.Findings {
+			if item.Findings[i].Included {
+				item.Findings[i].Published = true
+				item.Findings[i].IsDraft = false
+			}
+		}
+		item.Status = domain.CRStatusCommented
+		item.WritebackNote = fmt.Sprintf("已发布评审意见到云效（行内 %d 条）。", inlinePosted)
+		item.UpdatedAt = now
+		return nil
+	}
+}
+
+// FormatFindingComment formats one finding in natural, crisp human review wording.
+func FormatFindingComment(f *domain.CodeReviewFinding) string {
+	var parts []string
+	prefix := ""
+	if f.Severity == "blocker" {
+		prefix = "[需修改] "
+	}
+	if strings.TrimSpace(f.Title) != "" && strings.TrimSpace(f.Detail) != "" && !strings.Contains(f.Detail, f.Title) {
+		parts = append(parts, prefix+strings.TrimSpace(f.Title)+"："+strings.TrimSpace(f.Detail))
+	} else {
+		parts = append(parts, prefix+fallbackStr(f.Detail, f.Title))
+	}
+	if sug := strings.TrimSpace(f.Suggestion); sug != "" {
+		parts = append(parts, "建议："+sug)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// BuildFinalGlobalReviewComment composes the global review comment, appending any findings that
+// were not posted inline (either in global_only mode or after inline fallback).
+func BuildFinalGlobalReviewComment(summary string, fallbackFindings []domain.CodeReviewFinding, inlinePosted int) string {
+	var b strings.Builder
+	if s := strings.TrimSpace(summary); s != "" {
+		b.WriteString(s)
+	}
+	if len(fallbackFindings) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		for i, f := range fallbackFindings {
+			loc := strings.TrimSpace(f.FilePath)
+			if loc != "" && f.Line > 0 {
+				loc = fmt.Sprintf("`%s:%d`", loc, f.Line)
+			} else if loc != "" {
+				loc = fmt.Sprintf("`%s`", loc)
+			}
+			tag := "建议"
+			if f.Severity == "blocker" {
+				tag = "需修改"
+			}
+			b.WriteString(fmt.Sprintf("%d. [%s]", i+1, tag))
+			if loc != "" {
+				b.WriteString(" " + loc)
+			}
+			b.WriteString(" " + strings.TrimSpace(f.Title))
+			if d := strings.TrimSpace(f.Detail); d != "" && d != strings.TrimSpace(f.Title) {
+				b.WriteString("：" + d)
+			}
+			if sug := strings.TrimSpace(f.Suggestion); sug != "" {
+				b.WriteString("\n   改法：" + sug)
+			}
+			b.WriteByte('\n')
+		}
+	} else if inlinePosted > 0 && b.Len() == 0 {
+		b.WriteString(fmt.Sprintf("已标注 %d 条行内意见，请查看具体位置。", inlinePosted))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// --- Internal helpers ---
+
+func (m *Manager) recordPollError(err error) {
+	now := time.Now().UTC()
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	isRL := strings.Contains(low, "429") || strings.Contains(low, "rate limit") || strings.Contains(low, "rate_limit") || strings.Contains(low, "too many requests") || strings.Contains(low, "限流")
+
+	m.mu.Lock()
+	m.lastPollAt = &now
+	m.lastPollError = msg
+	m.consecutiveErr++
+	if isRL {
+		m.rateLimited = true
+		backoff := time.Duration(minInt(m.consecutiveErr, 5)) * 2 * time.Minute
+		ra := now.Add(backoff)
+		m.retryAfterAt = &ra
+	} else if m.consecutiveErr >= 3 {
+		ra := now.Add(3 * time.Minute)
+		m.retryAfterAt = &ra
+	}
+	m.mu.Unlock()
+}
+
+func computeSyncCutoff(cfg domain.CodeReviewConfig, now time.Time) time.Time {
+	if cfg.OnlyAfterEnabled && strings.TrimSpace(cfg.EnabledAt) != "" {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(cfg.EnabledAt)); err == nil {
+			return t.UTC()
+		}
+	}
+	if cfg.LookbackHours > 0 {
+		return now.Add(-time.Duration(cfg.LookbackHours) * time.Hour)
+	}
+	return time.Time{}
+}
+
+func repoPassesFilters(repoName, repoID, repoPath string, include, exclude []string) bool {
+	matchesAny := func(patterns []string) bool {
+		for _, p := range patterns {
+			pLow := strings.ToLower(strings.TrimSpace(p))
+			if pLow == "" {
+				continue
+			}
+			if strings.EqualFold(repoName, pLow) || strings.EqualFold(repoID, pLow) ||
+				strings.EqualFold(repoPath, pLow) || strings.HasSuffix(strings.ToLower(repoPath), "/"+pLow) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(exclude) > 0 && matchesAny(exclude) {
+		return false
+	}
+	if len(include) > 0 {
+		return matchesAny(include)
+	}
+	return true
+}
+
+func currentUserReviewerOpinion(reviewers []CodeupReviewer, userID string) string {
+	if strings.TrimSpace(userID) == "" {
+		return ""
+	}
+	for _, r := range reviewers {
+		if strings.EqualFold(r.ID, userID) {
+			op := strings.ToUpper(strings.TrimSpace(fallbackStr(r.ReviewOpinion, r.Status)))
+			if op == "PASS" || op == "NOT_PASS" || op == "APPROVED" {
+				return op
+			}
+		}
+	}
+	return ""
+}
+
+func resolveLatestPatchSetPair(patchSets []CodeupPatchSet) (fromPS, toPS CodeupPatchSet) {
+	if len(patchSets) == 0 {
+		return CodeupPatchSet{}, CodeupPatchSet{}
+	}
+	sorted := append([]CodeupPatchSet(nil), patchSets...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].VersionNo != sorted[j].VersionNo {
+			return sorted[i].VersionNo < sorted[j].VersionNo
+		}
+		return sorted[i].CreatedAt.Before(sorted[j].CreatedAt)
+	})
+	for _, ps := range sorted {
+		if strings.Contains(ps.RefType, "TARGET") {
+			fromPS = ps
+		} else if strings.Contains(ps.RefType, "SOURCE") || ps.RefType == "" {
+			toPS = ps
+		}
+	}
+	if toPS.BizID == "" && toPS.CommitID == "" {
+		toPS = sorted[len(sorted)-1]
+	}
+	if fromPS.BizID == "" && fromPS.CommitID == "" && len(sorted) >= 2 {
+		fromPS = sorted[0]
+	}
+	return fromPS, toPS
+}
+
+func newReviewItemFromMR(mr CodeupMR, orgID string, fromPS, toPS CodeupPatchSet, psCount int, triggerSource string, now time.Time) domain.CodeReviewItem {
+	it := domain.CodeReviewItem{
+		ID:            "cr_" + uuid.NewString()[:8],
+		TriggerSource: triggerSource,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	applyMRMetaToItem(&it, mr, orgID, fromPS, toPS, psCount, now)
+	return it
+}
+
+func applyMRMetaToItem(it *domain.CodeReviewItem, mr CodeupMR, orgID string, fromPS, toPS CodeupPatchSet, psCount int, now time.Time) {
+	it.OrgID = fallbackStr(orgID, fallbackStr(mr.OrgID, it.OrgID))
+	it.RepoID = fallbackStr(mr.RepoID, it.RepoID)
+	it.RepoPath = fallbackStr(mr.RepoPath, it.RepoPath)
+	it.RepoName = fallbackStr(mr.RepoName, fallbackStr(it.RepoName, deriveRepoShortName(it.RepoPath, mr.WebURL, it.RepoID)))
+	it.LocalID = fallbackStr(mr.LocalID, it.LocalID)
+	it.Title = fallbackStr(mr.Title, it.Title)
+	it.DisplayTitle = FormatReviewDisplayTitle(it.RepoName, it.LocalID, it.Title)
+	if mr.Description != "" {
+		it.Description = mr.Description
+	}
+	it.URL = fallbackStr(mr.WebURL, it.URL)
+	it.AuthorID = fallbackStr(mr.AuthorID, it.AuthorID)
+	it.AuthorName = fallbackStr(mr.AuthorName, it.AuthorName)
+	it.SourceBranch = fallbackStr(mr.SourceBranch, it.SourceBranch)
+	it.TargetBranch = fallbackStr(mr.TargetBranch, it.TargetBranch)
+	it.MRState = fallbackStr(mr.State, fallbackStr(it.MRState, "opened"))
+	if toPS.BizID != "" {
+		it.PatchSetBizID = toPS.BizID
+		it.ToPatchSetBizID = toPS.BizID
+	}
+	if fromPS.BizID != "" {
+		it.FromPatchSetBizID = fromPS.BizID
+	}
+	if toPS.CommitID != "" {
+		it.HeadCommitSHA = toPS.CommitID
+	}
+	if fromPS.CommitID != "" {
+		it.BaseCommitSHA = fromPS.CommitID
+	}
+	if psCount > 0 {
+		it.PatchSetCount = psCount
+	}
+	if ser := ExtractLinkedWorkitemSerial(it.Title, it.Description, it.SourceBranch); ser != "" {
+		it.LinkedWorkitemSerial = ser
+	}
+	if !mr.UpdatedAt.IsZero() {
+		t := mr.UpdatedAt
+		it.MRUpdatedAt = &t
+	}
+	tSync := now
+	it.LastSyncedAt = &tSync
+}
+
+func appendRoundHistory(hist []domain.CodeReviewRoundRecord, item domain.CodeReviewItem) []domain.CodeReviewRoundRecord {
+	rec := domain.CodeReviewRoundRecord{
+		Round:       item.ReviewRound,
+		PatchSetID:  item.ReviewedPatchSetID,
+		CommitSHA:   item.ReviewedCommitSHA,
+		Verdict:     item.Verdict,
+		Summary:     item.Summary,
+		Findings:    append([]domain.CodeReviewFinding(nil), item.Findings...),
+		Engine:      item.Engine,
+		SubmittedAs: item.SubmittedOpinion,
+		ReviewedAt:  time.Now().UTC(),
+	}
+	if item.LastReviewedAt != nil {
+		rec.ReviewedAt = *item.LastReviewedAt
+	}
+	hist = append(hist, rec)
+	if len(hist) > 10 {
+		hist = hist[len(hist)-10:]
+	}
+	return hist
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

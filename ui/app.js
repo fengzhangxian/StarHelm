@@ -1890,11 +1890,12 @@
     { id: 'qa',  title: '测试质量 (QA)',   badge: '缺陷验收', desc: '云效缺陷流转 + 批量验收 + 截图快建 + 云端 AI 生成测试用例与回归清单。' },
     { id: 'dev', title: '研发全能',       badge: '完整模式', desc: '完整开放本地 CLI / Orca 终端、Git 分支、Worktree、行级 Diff、独立复审与云效流水线。' },
   ];
+  const OPT_IN_FEATURES = new Set(['codeReview']);
   const DEFAULT_FEATURES_BY_ROLE = {
-    dev: { cloudAiStation: true, cliStations: true,  codeWorkspace: true,  terminalView: true,  gitWorkbench: true,  yunxiaoSource: true,  devopsPipeline: true  },
-    qa:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false },
-    pm:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false },
-    ops: { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: false, devopsPipeline: false },
+    dev: { cloudAiStation: true, cliStations: true,  codeWorkspace: true,  terminalView: true,  gitWorkbench: true,  yunxiaoSource: true,  devopsPipeline: true,  codeReview: false },
+    qa:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false },
+    pm:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false },
+    ops: { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: false, devopsPipeline: false, codeReview: false },
   };
   const FEATURE_META = [
     { key: 'cloudAiStation', label: '云端 AI 助手（免环境）', desc: '直连大模型 API 处理文档、待办与回复，无需装任何本地 CLI' },
@@ -1904,6 +1905,7 @@
     { key: 'gitWorkbench',   label: 'Git Diff / 回滚 / 复审', desc: '行级代码 Diff、安全回滚、Worktree 清理与独立代码复审' },
     { key: 'yunxiaoSource',  label: '云效任务与缺陷同步',     desc: '接入云效需求、任务、缺陷及状态流转回写' },
     { key: 'devopsPipeline', label: '云效 MR & 流水线面板',   desc: '在验收工作台追踪 Codeup 合并请求与 Flow 流水线状态' },
+    { key: 'codeReview',     label: '代码评审（可选插件）',   desc: '默认关闭；开启后自动接管指派给我的云效 MR 并发评审与回写', plugin: true },
   ];
   function getRoleProfile(cfg) {
     const s = cfg || ui.snap?.settings;
@@ -1917,6 +1919,7 @@
   }
   function canFeature(key, cfg) {
     const f = getEffectiveFeatures(cfg);
+    if (OPT_IN_FEATURES.has(key)) return f[key] === true;
     return f[key] !== false;
   }
   function isDevProfile(cfg) {
@@ -3203,6 +3206,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       },
       onActivate: () => loadAutomationsData(true),
       render: stage => renderAutomationsPanel(stage),
+    },
+    {
+      id: 'codereview',
+      canvasMode: 'codereview',
+      label: '评审',
+      title: '云效代码评审（可选插件）',
+      group: 'plugin',
+      hasTaskSidebar: false,
+      visible: snap => canFeature('codeReview', snap?.settings),
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
+      badge: snap => {
+        const st = snap?.codeReviewStats;
+        if (!st?.enabled) return null;
+        const cnt = Number(st.pendingCount || 0) + Number(st.runningCount || 0);
+        return cnt > 0 ? { count: cnt, tone: Number(st.pendingCount || 0) > 0 ? 'warn' : 'accent' } : null;
+      },
+      onActivate: () => window.StarHelmCodeReview?.onActivate?.(),
+      render: stage => window.StarHelmCodeReview?.renderPanel?.(stage),
     },
   ];
 
@@ -14988,7 +15009,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.settingsTab = tab;
       saveUiPref('starhelm_pref_settings_tab', ui.settingsTab);
     }
-    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about'].includes(ui.settingsTab)) {
+    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about', 'codereview'].includes(ui.settingsTab)) {
       ui.settingsTab = 'profile';
     }
     const bar = $('#settingsUnsavedBar');
@@ -15253,6 +15274,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         delete d.stationOverrides[sid];
       }
     });
+    window.StarHelmCodeReview?.captureSettingsTab?.(d);
     return d;
   }
 
@@ -15282,6 +15304,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       templates: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m14.2 8.5-4.4 7"/></svg>',
       appearance: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a4.5 4.5 0 0 0 0 9 2.5 2.5 0 0 1 0 5"/><circle cx="8.5" cy="9.5" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="9.5" r="1" fill="currentColor" stroke="none"/></svg>',
       system: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2" fill="var(--surf-elev-solid)"/><circle cx="15" cy="12" r="2" fill="var(--surf-elev-solid)"/><circle cx="10" cy="17" r="2" fill="var(--surf-elev-solid)"/></svg>',
+      codereview: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
       about: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8.5" r="0.8" fill="currentColor" stroke="none"/></svg>',
     };
     const draftFeats = getEffectiveFeatures(cfg);
@@ -15289,7 +15312,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const roleShortLbl = { dev: '研发', qa: '测试', pm: '产品', ops: '运营', custom: '自定义' }[curRole] || '研发';
     if ((ui.settingsTab === 'yunxiao' && !draftFeats.yunxiaoSource) ||
         (ui.settingsTab === 'mcp_server' && !draftFeats.cliStations) ||
-        (ui.settingsTab === 'projects' && !draftFeats.codeWorkspace)) {
+        (ui.settingsTab === 'projects' && !draftFeats.codeWorkspace) ||
+        (ui.settingsTab === 'codereview' && !canFeature('codeReview', cfg))) {
       ui.settingsTab = 'profile';
     }
     const navItem = (id, label, badgeHtml) => `
@@ -15331,6 +15355,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${navItem('templates', '指令模板', tplCntNav ? `<span class="s-nav-badge is-mono">${tplCntNav}</span>` : '')}
       ${navItem('appearance', '外观与主题', '')}
       ${navItem('system', '调度与系统', '')}
+      ${canFeature('codeReview', cfg) ? `<div class="s-nav-group">可选插件</div>${navItem('codereview', '代码评审', `<span class="s-nav-badge is-ok">并发 ${Number(cfg.codeReview?.maxConcurrency || 2)}</span>`)}` : ''}
       <div class="s-nav-group">版本与开源</div>
       ${navItem('about', '关于与更新', ui.updateInfo?.hasUpdate ? `<span class="s-nav-badge is-warn">新版本</span>` : (ui.appInfo?.version ? `<span class="s-nav-badge is-mono">v${esc(ui.appInfo.version)}</span>` : ''))}`;
 
@@ -15366,16 +15391,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <button type="button" class="btn" id="btnApplyRoleTemplates" style="height:26px;font-size:11.5px">套用当前岗位快捷模板</button>
         </div>
 
-        <details style="margin-top:12px" ${curRole === 'custom' ? 'open' : ''}>
-          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-1);margin-bottom:8px">自定义能力开关（7 项精细微调）</summary>
+        <div class="s-card" style="margin-top:12px">
+          <div class="s-pane-hd" style="margin-bottom:6px">
+            <div>
+              <h4 style="font-size:13px">可选插件（按需开启，默认关闭）</h4>
+            </div>
+            ${canFeature('codeReview', cfg) ? `<button type="button" class="btn" data-stab="codereview" style="height:26px;font-size:11.5px">配置评审策略</button>` : ''}
+          </div>
           <div class="feat-grid">
-            ${FEATURE_META.map(fm => `
+            ${FEATURE_META.filter(fm => fm.plugin).map(fm => `
               <label class="feat-item">
                 <div class="feat-item-txt">
                   <strong>${esc(fm.label)}</strong>
                   <span>${esc(fm.desc)}</span>
                 </div>
-                <input type="checkbox" data-toggle-feature="${esc(fm.key)}" ${draftFeats[fm.key] !== false ? 'checked' : ''} />
+                <input type="checkbox" data-toggle-feature="${esc(fm.key)}" ${canFeature(fm.key, cfg) ? 'checked' : ''} />
+              </label>`).join('')}
+          </div>
+        </div>
+
+        <details style="margin-top:12px" ${curRole === 'custom' ? 'open' : ''}>
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-1);margin-bottom:8px">自定义核心能力开关（${FEATURE_META.filter(fm => !fm.plugin).length} 项）</summary>
+          <div class="feat-grid">
+            ${FEATURE_META.filter(fm => !fm.plugin).map(fm => `
+              <label class="feat-item">
+                <div class="feat-item-txt">
+                  <strong>${esc(fm.label)}</strong>
+                  <span>${esc(fm.desc)}</span>
+                </div>
+                <input type="checkbox" data-toggle-feature="${esc(fm.key)}" ${canFeature(fm.key, cfg) ? 'checked' : ''} />
               </label>`).join('')}
           </div>
         </details>
@@ -16607,6 +16651,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="s-row"><span>点击窗口关闭按钮时隐藏到系统托盘</span><button class="sw ${cfg.closeToTray ? 'on' : ''}" id="setCloseTray"></button></div>
           <div class="s-row"><span>点击最小化按钮时隐藏到系统托盘</span><button class="sw ${cfg.minimizeToTray ? 'on' : ''}" id="setMinTray"></button></div>
         </div>`;
+    } else if (ui.settingsTab === 'codereview') {
+      pane = window.StarHelmCodeReview?.renderSettingsTab?.(cfg, stations) || '<div class="s-card">代码评审模块未加载</div>';
     } else if (ui.settingsTab === 'about') {
       if (!ui.appInfo) loadAppInfo();
       const info = ui.appInfo || { version: '0.1.0', goos: '-', goarch: '-', mode: 'installed', repo: 'fengzhangxian/StarHelm', repoUrl: 'https://github.com/fengzhangxian/StarHelm', releasesUrl: 'https://github.com/fengzhangxian/StarHelm/releases', license: 'Apache-2.0', commit: 'dev', buildDate: '', dataDir: '' };
@@ -28503,6 +28549,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       loadAutomationsData(false);
       return;
     }
+    if (event === 'codereview:changed') {
+      window.StarHelmCodeReview?.onBackendEvent?.(payload);
+      return;
+    }
     if (event === 'task:woken' && payload?.taskId) {
       refreshSnapshot();
       toast(`定时唤醒：「${payload.title || '搁置任务'}」已恢复`, {
@@ -33005,7 +33055,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       captureActiveSettingsTab();
       const k = featCb.dataset.toggleFeature;
       ui.settingsDraft.features = { ...getEffectiveFeatures(ui.settingsDraft), [k]: Boolean(featCb.checked) };
-      ui.settingsDraft.roleProfile = 'custom';
+      if (!OPT_IN_FEATURES.has(k)) {
+        ui.settingsDraft.roleProfile = 'custom';
+      }
       renderSettingsModal();
       updateSettingsDirtyIndicator();
       return;
@@ -33090,6 +33142,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,
   };
   if (window.StarHelmSmart?.init) window.StarHelmSmart.init();
+  if (window.StarHelmCodeReview?.init) window.StarHelmCodeReview.init();
+  window.addEventListener('starhelm:rerender-settings', () => {
+    if ($('#settingsModal')?.classList.contains('open')) {
+      renderSettingsModal();
+      updateSettingsDirtyIndicator();
+    }
+  });
 
   refreshSnapshot();
   loadAppInfo();

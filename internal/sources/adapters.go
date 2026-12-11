@@ -202,6 +202,15 @@ func newYunxiaoMCPClient(endpoint, token string, timeout time.Duration) *MCPClie
 	return c
 }
 
+// NewYunxiaoMCPClientForSettings creates a configured Yunxiao MCP client from AppSettings.
+func NewYunxiaoMCPClientForSettings(cfg domain.AppSettings, timeout time.Duration) (*MCPClient, error) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" {
+		return nil, errors.New("未配置云效 MCP 地址或令牌")
+	}
+	return newYunxiaoMCPClient(ep, cfg.YunxiaoToken, timeout), nil
+}
+
 // IsSourceConfigured reports whether the user actually configured (or has local auto-discovered) credentials/endpoints
 // for an optional external source so virgin machines without Dida365/Yunxiao never spam background network errors.
 func IsSourceConfigured(cfg domain.AppSettings, adapterID string) bool {

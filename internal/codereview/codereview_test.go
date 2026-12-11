@@ -1,0 +1,451 @@
+package codereview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"starhelm/internal/domain"
+	"starhelm/internal/sources"
+	"starhelm/internal/store"
+)
+
+type mockCodeupClient struct {
+	mu             sync.Mutex
+	identity       CodeupIdentity
+	repos          []CodeupRepo
+	openMRs        []CodeupMR
+	mrDetails      map[string]CodeupMR
+	patchSets      map[string][]CodeupPatchSet
+	diffs          map[string][]CodeupDiffFile
+	comments       []CodeupCommentCreateReq
+	reviews        []CodeupReviewSubmitReq
+	failInlineLine int
+}
+
+func (m *mockCodeupClient) ResolveIdentity(_ context.Context, _ domain.AppSettings) (CodeupIdentity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.identity, nil
+}
+
+func (m *mockCodeupClient) ListRepositories(_ context.Context, _ domain.AppSettings, _, _ string) ([]CodeupRepo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]CodeupRepo(nil), m.repos...), nil
+}
+
+func (m *mockCodeupClient) ListAssignedOpenMRs(_ context.Context, _ domain.AppSettings, _, _ string, _ []string) ([]CodeupMR, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]CodeupMR(nil), m.openMRs...), nil
+}
+
+func (m *mockCodeupClient) GetMRDetail(_ context.Context, _ domain.AppSettings, _, repoID, localID string) (CodeupMR, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mr, ok := m.mrDetails[repoID+"#"+localID]; ok {
+		return mr, nil
+	}
+	for _, mr := range m.openMRs {
+		if mr.LocalID == localID && (mr.RepoID == repoID || mr.RepoName == repoID || mr.RepoPath == repoID) {
+			return mr, nil
+		}
+	}
+	return CodeupMR{}, fmt.Errorf("MR %s#%s not found", repoID, localID)
+}
+
+func (m *mockCodeupClient) ListPatchSets(_ context.Context, _ domain.AppSettings, _, repoID, localID string) ([]CodeupPatchSet, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]CodeupPatchSet(nil), m.patchSets[repoID+"#"+localID]...), nil
+}
+
+func (m *mockCodeupClient) ListComments(_ context.Context, _ domain.AppSettings, _, _, _ string) ([]CodeupComment, error) {
+	return nil, nil
+}
+
+func (m *mockCodeupClient) CompareDiff(_ context.Context, _ domain.AppSettings, _, repoID, fromRef, toRef string) ([]CodeupDiffFile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d, ok := m.diffs[repoID+":"+fromRef+".."+toRef]; ok {
+		return d, nil
+	}
+	if d, ok := m.diffs[repoID]; ok {
+		return d, nil
+	}
+	return nil, nil
+}
+
+func (m *mockCodeupClient) CreateComment(_ context.Context, _ domain.AppSettings, req CodeupCommentCreateReq) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if req.CommentType == "INLINE_COMMENT" && m.failInlineLine > 0 && req.LineNumber == m.failInlineLine {
+		return "", errors.New("inline line rejected by server")
+	}
+	m.comments = append(m.comments, req)
+	return fmt.Sprintf("cmt_%d", len(m.comments)), nil
+}
+
+func (m *mockCodeupClient) SubmitReview(_ context.Context, _ domain.AppSettings, req CodeupReviewSubmitReq) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reviews = append(m.reviews, req)
+	return nil
+}
+
+func TestFeatureFlagsDefaultOffEvenInRoleDev(t *testing.T) {
+	for _, role := range []domain.RoleProfile{domain.RoleDev, domain.RoleQA, domain.RolePM, domain.RoleOps} {
+		if f := domain.FeaturesForRole(role); f.CodeReview {
+			t.Fatalf("expected CodeReview default OFF for role %s", role)
+		}
+	}
+}
+
+func TestDiffAnnotationAndInlineValidation(t *testing.T) {
+	files := []CodeupDiffFile{
+		{
+			OldPath: "src/PostService.java",
+			NewPath: "src/PostService.java",
+			Diff: `@@ -10,4 +10,6 @@ public class PostService {
+     String getTitle(Post p) {
+-        return p.title;
++        if (p == null) {
++            return "";
++        }
++        return p.title.trim();
+     }`,
+		},
+	}
+	ann := AnnotateUnifiedDiff(files, 16000, 16000)
+	if ann.TotalAdded != 4 || ann.TotalDeleted != 1 {
+		t.Fatalf("unexpected diff counts: +%d -%d", ann.TotalAdded, ann.TotalDeleted)
+	}
+	if !strings.Contains(ann.AnnotatedText, "L14: +        return p.title.trim();") {
+		t.Fatalf("expected annotated line L14, got:\n%s", ann.AnnotatedText)
+	}
+	// Exact line match
+	p, ln, ok := ValidateInlineTarget("src/PostService.java", 14, ann.ValidNewLines)
+	if !ok || p != "src/PostService.java" || ln != 14 {
+		t.Fatalf("expected exact line 14 valid, got (%q, %d, %v)", p, ln, ok)
+	}
+	// Suffix path + +-2 snap
+	p2, ln2, ok2 := ValidateInlineTarget("PostService.java", 16, ann.ValidNewLines)
+	if !ok2 || p2 != "src/PostService.java" || ln2 != 15 {
+		t.Fatalf("expected suffix snap to 15, got (%q, %d, %v)", p2, ln2, ok2)
+	}
+	// Far out of hunk -> invalid (falls back to global comment)
+	_, _, ok3 := ValidateInlineTarget("src/PostService.java", 99, ann.ValidNewLines)
+	if ok3 {
+		t.Fatalf("expected out-of-hunk line 99 to be invalid")
+	}
+}
+
+func TestEvaluateRiskGuardrailsAndParsers(t *testing.T) {
+	cfg := domain.DefaultCodeReviewConfig()
+	mr := CodeupMR{TargetBranch: "release/prod", Title: "WIP: test title"}
+	files := []domain.CodeReviewDiffFileStat{
+		{Path: "db/migration/V12__add_title.sql", Added: 250, DeletedLn: 200},
+	}
+	flags, high := EvaluateRiskGuardrails(mr, files, 250, 200, cfg)
+	if !high || len(flags) < 3 {
+		t.Fatalf("expected protected branch + line threshold + sensitive path flags, got high=%v flags=%v", high, flags)
+	}
+	if !IsDraftOrWIPTitle("WIP: test") || !IsDraftOrWIPTitle("[Draft] foo") || IsDraftOrWIPTitle("fix: title trim") {
+		t.Fatalf("unexpected WIP detection")
+	}
+	org, repo, lid, ok := ParseManualMRInput("https://codeup.aliyun.com/6123/yingta/bffoona/change/245")
+	if !ok || org != "6123" || repo != "yingta/bffoona" || lid != "245" {
+		t.Fatalf("URL parse failed: %q %q %q %v", org, repo, lid, ok)
+	}
+	_, repo2, lid2, ok2 := ParseManualMRInput("bffoona #245")
+	if !ok2 || repo2 != "bffoona" || lid2 != "245" {
+		t.Fatalf("short parse failed: %q %q %v", repo2, lid2, ok2)
+	}
+	if ser := ExtractLinkedWorkitemSerial("feat: WTFP-1528 title fix", "", ""); ser != "WTFP-1528" {
+		t.Fatalf("expected WTFP-1528, got %q", ser)
+	}
+}
+
+func TestParseReviewAIJSONResilience(t *testing.T) {
+	raw := "以下是评审结论：\n```json\n{\"verdict\":\"issues\",\"summary\":\"title 判空漏了 null。\",\"findings\":[{\"severity\":\"blocker\",\"filePath\":\"src/PostService.java\",\"line\":\"L14\",\"title\":\"p.title 可能空指针\",\"detail\":\"p 非空但 title 可能为 null\",\"suggestion\":\"改用 Objects.toString(p.title, \\\"\\\").trim()\",},]}\n```"
+	parsed, ok := ParseReviewAIJSON(raw)
+	if !ok {
+		t.Fatalf("expected resilient JSON parse success")
+	}
+	if parsed.Verdict != "issues" || len(parsed.Findings) != 1 || parsed.Findings[0].Line != 14 || parsed.Findings[0].Severity != "blocker" {
+		t.Fatalf("unexpected parsed output: %+v", parsed)
+	}
+}
+
+func TestIndependentConcurrencyLimit(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		cur.MaxConcurrency = 6 // Main task pool = 6
+		f := cur.EffectiveFeatures()
+		f.CodeReview = true
+		cur.Features = &f
+		cr := domain.DefaultCodeReviewConfig()
+		cr.MaxConcurrency = 2 // Independent code review pool MUST cap at 2!
+		cr.WritebackMode = domain.CRWritebackLocalOnly
+		cr.OnlyAfterEnabled = false
+		cur.CodeReview = &cr
+		return nil
+	})
+
+	mc := &mockCodeupClient{
+		identity:  CodeupIdentity{OrgID: "org1", UserID: "u_me", UserName: "冯彰显"},
+		mrDetails: map[string]CodeupMR{},
+		patchSets: map[string][]CodeupPatchSet{},
+		diffs:     map[string][]CodeupDiffFile{},
+	}
+	now := time.Now().UTC()
+	for i := 1; i <= 5; i++ {
+		lid := fmt.Sprintf("%d", 100+i)
+		mr := CodeupMR{
+			OrgID: "org1", RepoID: "repo1", RepoName: "bffoona", LocalID: lid,
+			Title: fmt.Sprintf("改动 #%d", i), AuthorID: "u_other", AuthorName: "张三",
+			SourceBranch: "feat/x", TargetBranch: "test", State: "opened", UpdatedAt: now,
+		}
+		mc.openMRs = append(mc.openMRs, mr)
+		mc.mrDetails["repo1#"+lid] = mr
+		mc.patchSets["repo1#"+lid] = []CodeupPatchSet{
+			{BizID: "ps_tgt_" + lid, VersionNo: 1, RefType: "MERGE_TARGET", CommitID: "base1"},
+			{BizID: "ps_src_" + lid, VersionNo: 2, RefType: "MERGE_SOURCE", CommitID: "head" + lid},
+		}
+		mc.diffs["repo1"] = []CodeupDiffFile{{
+			NewPath: "src/A.java",
+			Diff:    "@@ -1,1 +1,2 @@\n class A {\n+  int x = 1;\n }",
+		}}
+	}
+
+	var curRunning int32
+	var maxObserved int32
+	var completed int32
+	mgr := NewManager(Options{
+		Store:  st,
+		Codeup: mc,
+		RunAIFn: func(_ context.Context, _ domain.AppSettings, _ []domain.StationProbe, _ sources.HelperAIOptions) (string, string, error) {
+			n := atomic.AddInt32(&curRunning, 1)
+			for {
+				prev := atomic.LoadInt32(&maxObserved)
+				if n <= prev || atomic.CompareAndSwapInt32(&maxObserved, prev, n) {
+					break
+				}
+			}
+			time.Sleep(60 * time.Millisecond)
+			atomic.AddInt32(&curRunning, -1)
+			atomic.AddInt32(&completed, 1)
+			return `{"verdict":"pass","summary":"改动清晰，已通过。","findings":[]}`, "MockAI", nil
+		},
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.SyncNow(ctx, true); err != nil {
+		t.Fatalf("SyncNow failed: %v", err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && atomic.LoadInt32(&completed) < 5 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&completed) != 5 {
+		t.Fatalf("expected all 5 reviews completed, got %d", atomic.LoadInt32(&completed))
+	}
+	if got := atomic.LoadInt32(&maxObserved); got > 2 {
+		t.Fatalf("independent concurrency violated: expected <=2, observed %d", got)
+	}
+}
+
+func TestWritebackModesInlineFallbackAndIncrementalRereview(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	enabledAt := time.Now().UTC().Add(-10 * time.Minute)
+	_, _ = st.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		f := cur.EffectiveFeatures()
+		f.CodeReview = true
+		cur.Features = &f
+		cr := domain.DefaultCodeReviewConfig()
+		cr.MaxConcurrency = 2
+		cr.WritebackMode = domain.CRWritebackSemiAuto
+		cr.CommentFormat = domain.CRCommentFormatInlineAndSummary
+		cr.OnlyAfterEnabled = true
+		cr.EnabledAt = enabledAt.Format(time.RFC3339)
+		cur.CodeReview = &cr
+		return nil
+	})
+
+	now := time.Now().UTC()
+	mrLow := CodeupMR{
+		OrgID: "org1", RepoID: "r1", RepoName: "bffoona", LocalID: "245",
+		Title: "title 字段判空", AuthorID: "u_dev", AuthorName: "李四",
+		SourceBranch: "fix/title", TargetBranch: "test", State: "opened", UpdatedAt: now,
+	}
+	mrHigh := CodeupMR{
+		OrgID: "org1", RepoID: "r1", RepoName: "bffoona", LocalID: "246",
+		Title: "生产发版配置", AuthorID: "u_dev", AuthorName: "李四",
+		SourceBranch: "feat/prod", TargetBranch: "release/prod", State: "opened", UpdatedAt: now,
+	}
+	mrOld := CodeupMR{
+		OrgID: "org1", RepoID: "r1", RepoName: "bffoona", LocalID: "10",
+		Title: "半年前陈年 MR", AuthorID: "u_dev", AuthorName: "李四",
+		SourceBranch: "old", TargetBranch: "test", State: "opened", UpdatedAt: enabledAt.Add(-48 * time.Hour),
+	}
+	mrManual := CodeupMR{
+		OrgID: "org1", RepoID: "r1", RepoName: "bffoona", LocalID: "247",
+		Title: "我已手动通过", AuthorID: "u_dev", AuthorName: "李四",
+		SourceBranch: "feat/m", TargetBranch: "test", State: "opened", UpdatedAt: now,
+		Reviewers: []CodeupReviewer{{ID: "u_me", Name: "冯彰显", ReviewOpinion: "PASS"}},
+	}
+
+	mc := &mockCodeupClient{
+		identity: CodeupIdentity{OrgID: "org1", UserID: "u_me", UserName: "冯彰显"},
+		openMRs:  []CodeupMR{mrLow, mrHigh, mrOld, mrManual},
+		mrDetails: map[string]CodeupMR{
+			"r1#245": mrLow, "r1#246": mrHigh, "r1#10": mrOld, "r1#247": mrManual,
+		},
+		patchSets: map[string][]CodeupPatchSet{
+			"r1#245": {
+				{BizID: "ps_t_245", VersionNo: 1, RefType: "MERGE_TARGET", CommitID: "base245"},
+				{BizID: "ps_s_245_v1", VersionNo: 2, RefType: "MERGE_SOURCE", CommitID: "sha245v1"},
+			},
+			"r1#246": {
+				{BizID: "ps_t_246", VersionNo: 1, RefType: "MERGE_TARGET", CommitID: "base246"},
+				{BizID: "ps_s_246_v1", VersionNo: 2, RefType: "MERGE_SOURCE", CommitID: "sha246v1"},
+			},
+			"r1#247": {
+				{BizID: "ps_t_247", VersionNo: 1, RefType: "MERGE_TARGET", CommitID: "base247"},
+				{BizID: "ps_s_247_v1", VersionNo: 2, RefType: "MERGE_SOURCE", CommitID: "sha247v1"},
+			},
+		},
+		diffs: map[string][]CodeupDiffFile{
+			"r1": {{
+				NewPath: "src/TitleUtil.java",
+				Diff:    "@@ -5,2 +5,4 @@\n public class TitleUtil {\n+  public static String clean(String s) {\n+    return s == null ? \"\" : s.trim();\n+  }\n }",
+			}},
+		},
+	}
+
+	var aiCalls int32
+	var lastPrompt atomic.Value
+	mgr := NewManager(Options{
+		Store:  st,
+		Codeup: mc,
+		RunAIFn: func(_ context.Context, _ domain.AppSettings, _ []domain.StationProbe, opts sources.HelperAIOptions) (string, string, error) {
+			atomic.AddInt32(&aiCalls, 1)
+			lastPrompt.Store(opts.UserPrompt)
+			return `{"verdict":"pass","summary":"改动很干净，判空没问题，已通过。","findings":[]}`, "MockAI", nil
+		},
+	})
+	defer mgr.Close()
+
+	if _, err := mgr.SyncNow(ctx, true); err != nil {
+		t.Fatalf("SyncNow: %v", err)
+	}
+	waitUntil := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitUntil) {
+		it245, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "245")
+		it246, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "246")
+		if it245 != nil && it245.Status == domain.CRStatusPassed && it246 != nil && it246.Status == domain.CRStatusAwaitingConfirm {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 1. Old MR (#10) skipped cleanly!
+	if itOld, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "10"); itOld != nil {
+		t.Fatalf("ancient MR #10 should have been skipped, got %+v", itOld)
+	}
+	// 2. Manually passed MR (#247) marked manual_taken without invoking AI!
+	if itMan, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "247"); itMan == nil || itMan.Status != domain.CRStatusManualTaken {
+		t.Fatalf("expected #247 manual_taken, got %+v", itMan)
+	}
+	// 3. Low-risk #245 auto-PASSed in semi_auto!
+	it245, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "245")
+	if it245 == nil || it245.Status != domain.CRStatusPassed {
+		t.Fatalf("expected low-risk #245 auto-passed, got %+v", it245)
+	}
+	// 4. High-risk #246 (release/prod) held at awaiting_confirm!
+	it246, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "246")
+	if it246 == nil || it246.Status != domain.CRStatusAwaitingConfirm || !it246.HighRisk {
+		t.Fatalf("expected high-risk #246 awaiting_confirm, got %+v", it246)
+	}
+
+	// 5. Repeat SyncNow with same PatchSet -> ZERO duplicate AI calls!
+	callsBefore := atomic.LoadInt32(&aiCalls)
+	_, _ = mgr.SyncNow(ctx, true)
+	time.Sleep(80 * time.Millisecond)
+	if atomic.LoadInt32(&aiCalls) != callsBefore {
+		t.Fatalf("expected zero duplicate AI calls on unchanged PatchSet")
+	}
+
+	// 6. Push new PatchSet on #245 -> triggers incremental re-review with History!
+	mc.mu.Lock()
+	mc.patchSets["r1#245"] = append(mc.patchSets["r1#245"], CodeupPatchSet{
+		BizID: "ps_s_245_v2", VersionNo: 3, RefType: "MERGE_SOURCE", CommitID: "sha245v2",
+	})
+	mc.mu.Unlock()
+	_, _ = mgr.SyncNow(ctx, true)
+	waitUntil2 := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitUntil2) {
+		cur, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "245")
+		if cur != nil && cur.ReviewRound >= 2 && cur.ReviewedPatchSetID == "ps_s_245_v2" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	it245v2, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "245")
+	if it245v2.ReviewRound != 2 || len(it245v2.History) != 1 {
+		t.Fatalf("expected round=2 with 1 history entry, got round=%d hist=%d", it245v2.ReviewRound, len(it245v2.History))
+	}
+	if pStr, _ := lastPrompt.Load().(string); !strings.Contains(pStr, "上一轮评审记录") {
+		t.Fatalf("expected incremental re-review prompt to include previous round context")
+	}
+
+	// 7. Manual submit with 1 valid inline finding + 1 out-of-hunk finding -> inline + global fallback!
+	mc.mu.Lock()
+	mc.comments = nil
+	mc.mu.Unlock()
+	resItem, err := mgr.SubmitToYunxiao(ctx, domain.SubmitCodeReviewRequest{
+		ID:            it246.ID,
+		Opinion:       "COMMENT_ONLY",
+		Summary:       "有两处小问题看下。",
+		CommentFormat: domain.CRCommentFormatInlineAndSummary,
+		Findings: []domain.CodeReviewFinding{
+			{ID: "f1", Severity: "blocker", FilePath: "src/TitleUtil.java", Line: 7, Title: "空字符串处理", Detail: "需确认", Included: true, InlineValid: true},
+			{ID: "f2", Severity: "suggestion", FilePath: "src/TitleUtil.java", Line: 99, Title: "补充单测", Detail: "建议补单测", Included: true, InlineValid: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitToYunxiao failed: %v", err)
+	}
+	if resItem.Status != domain.CRStatusCommented {
+		t.Fatalf("expected commented status, got %s", resItem.Status)
+	}
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.comments) != 2 {
+		t.Fatalf("expected 1 inline + 1 global comment, got %d (%+v)", len(mc.comments), mc.comments)
+	}
+	if mc.comments[0].CommentType != "INLINE_COMMENT" || mc.comments[0].LineNumber != 7 {
+		t.Fatalf("expected first comment inline at L7, got %+v", mc.comments[0])
+	}
+	if mc.comments[1].CommentType != "GLOBAL_COMMENT" || !strings.Contains(mc.comments[1].Content, "补充单测") {
+		t.Fatalf("expected out-of-hunk finding merged into global comment, got %+v", mc.comments[1])
+	}
+}

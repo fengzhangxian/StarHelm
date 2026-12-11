@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"starhelm/internal/agents"
 	"starhelm/internal/buildinfo"
+	"starhelm/internal/codereview"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
 	"starhelm/internal/mcpserver"
@@ -36,11 +37,37 @@ type Service struct {
 	sched             *scheduler.Scheduler
 	ctrl              *desktop.Controller
 	upd               *updater.Updater
+	codeReview        *codereview.Manager
 	extraArgs         []string
 	skipAutostartSync bool
 	skillsMu          sync.Mutex
 	skillsCache       []localSkillEntry
 	skillsCacheAt     time.Time
+}
+
+func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
+	s.codeReview = m
+}
+
+func (s *Service) ensureCodeReviewManager() *codereview.Manager {
+	if s.codeReview != nil {
+		return s.codeReview
+	}
+	s.codeReview = codereview.NewManager(codereview.Options{
+		Store: s.store,
+		StationsFn: func() []domain.StationProbe {
+			if s.sched != nil {
+				return s.sched.StationProbesSnapshot()
+			}
+			return nil
+		},
+		EmitFn: func(ev string, payload any) {
+			if s.ctrl != nil {
+				s.ctrl.PushEvent(ev, payload)
+			}
+		},
+	})
+	return s.codeReview
 }
 
 func NewService(st *store.Store, sched *scheduler.Scheduler, ctrl *desktop.Controller, extraArgs []string, skipAutostartSync ...bool) *Service {
@@ -172,6 +199,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				f := next.EffectiveFeatures()
 				next.Features = &f
 			}
+			// Preserve & normalize optional CodeReviewConfig; stamp EnabledAt on first activation so old MRs never flood.
+			if next.CodeReview == nil && cur.CodeReview != nil {
+				copied := *cur.CodeReview
+				next.CodeReview = &copied
+			}
+			crNorm := domain.NormalizeCodeReviewConfig(next.CodeReview)
+			if next.Features.CodeReview && !cur.EffectiveFeatures().CodeReview && strings.TrimSpace(crNorm.EnabledAt) == "" {
+				crNorm.EnabledAt = time.Now().UTC().Format(time.RFC3339)
+			}
+			next.CodeReview = &crNorm
 			// Preserve remembered per-role split assignees & split boundary rules when saving unrelated settings tabs
 			if next.SplitRoleAssignees == nil && len(cur.SplitRoleAssignees) > 0 {
 				next.SplitRoleAssignees = cur.SplitRoleAssignees
@@ -266,6 +303,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		s.invalidateSkillsCache()
+		if s.codeReview != nil {
+			s.codeReview.OnSettingsChanged()
+		}
 		if s.ctrl != nil {
 			if cfg.MinimizeToTray != prevCfg.MinimizeToTray || cfg.CloseToTray != prevCfg.CloseToTray {
 				s.ctrl.SetTrayBehavior(cfg.MinimizeToTray, cfg.CloseToTray)
@@ -3332,6 +3372,164 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return map[string]any{"ok": false, "latencyMs": ms, "error": err.Error()}, nil
 		}
 		return map[string]any{"ok": true, "latencyMs": ms, "reply": strings.TrimSpace(reply), "model": ca.Model}, nil
+
+	case "listCodeReviews":
+		mgr := s.ensureCodeReviewManager()
+		items, stats, err := mgr.ListReviews(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"items": items, "stats": stats}, nil
+
+	case "getCodeReview":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		item, err := mgr.GetReview(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"item": item}, nil
+
+	case "syncCodeReviews":
+		mgr := s.ensureCodeReviewManager()
+		sCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		stats, err := mgr.SyncNow(sCtx, true)
+		items, _, _ := mgr.ListReviews(ctx)
+		if err != nil {
+			return map[string]any{"items": items, "stats": stats, "error": err.Error()}, err
+		}
+		return map[string]any{"items": items, "stats": stats}, nil
+
+	case "triggerCodeReview":
+		var p struct {
+			Input   string `json:"input"`
+			Repo    string `json:"repo"`
+			LocalID string `json:"localId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		mgr := s.ensureCodeReviewManager()
+		tCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		item, err := mgr.TriggerManualReview(tCtx, p.Input, p.Repo, p.LocalID)
+		if err != nil {
+			return nil, err
+		}
+		items, stats, _ := mgr.ListReviews(ctx)
+		return map[string]any{"item": item, "items": items, "stats": stats}, nil
+
+	case "rerunCodeReview":
+		var p struct {
+			ID               string `json:"id"`
+			ExtraInstruction string `json:"extraInstruction"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		item, err := mgr.RerunReview(ctx, p.ID, p.ExtraInstruction)
+		if err != nil {
+			return nil, err
+		}
+		items, stats, _ := mgr.ListReviews(ctx)
+		return map[string]any{"item": item, "items": items, "stats": stats}, nil
+
+	case "saveCodeReviewDraft":
+		var p struct {
+			ID       string                     `json:"id"`
+			Summary  string                     `json:"summary"`
+			Findings []domain.CodeReviewFinding `json:"findings"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		item, err := mgr.SaveDraft(ctx, p.ID, p.Summary, p.Findings)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"item": item}, nil
+
+	case "submitCodeReview":
+		var req domain.SubmitCodeReviewRequest
+		if err := json.Unmarshal(raw, &req); err != nil || strings.TrimSpace(req.ID) == "" {
+			return nil, errors.New("评审提交参数无效")
+		}
+		mgr := s.ensureCodeReviewManager()
+		sCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		item, err := mgr.SubmitToYunxiao(sCtx, req)
+		items, stats, _ := mgr.ListReviews(ctx)
+		if err != nil {
+			return map[string]any{"item": item, "items": items, "stats": stats}, err
+		}
+		return map[string]any{"item": item, "items": items, "stats": stats}, nil
+
+	case "dismissCodeReview":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		item, err := mgr.DismissReview(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		items, stats, _ := mgr.ListReviews(ctx)
+		return map[string]any{"item": item, "items": items, "stats": stats}, nil
+
+	case "deleteCodeReview":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		if err := mgr.DeleteReview(ctx, p.ID); err != nil {
+			return nil, err
+		}
+		items, stats, _ := mgr.ListReviews(ctx)
+		return map[string]any{"items": items, "stats": stats}, nil
+
+	case "addCodeReviewRule":
+		var p struct {
+			RepoKey  string `json:"repoKey"`
+			RuleLine string `json:"ruleLine"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		mgr := s.ensureCodeReviewManager()
+		crCfg, err := mgr.AddReviewRule(ctx, p.RepoKey, p.RuleLine)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"codeReview": crCfg, "snapshot": snap}, nil
+
+	case "listCodeupRepos":
+		var p struct {
+			Search string `json:"search"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		mgr := s.ensureCodeReviewManager()
+		rCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		repos, err := mgr.ListCodeupRepos(rCtx, p.Search)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"repos": repos}, nil
 
 	case "exportTeamPreset":
 		var p struct {

@@ -354,6 +354,9 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 			"--tools", "Read,Grep,Glob",
 			"--allowedTools", "Read,Grep,Glob",
 		)
+		if spec.Mode != HeadlessModePersistent {
+			args = append(args, "--max-turns", "4")
+		}
 		for _, d := range CollapseExtraDirs(validWorkDir, spec.ExtraDirs, 12) {
 			args = append(args, "--add-dir", d)
 		}
@@ -414,27 +417,31 @@ func BuildCodexHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, strin
 // Uses the same `--dangerously-skip-permissions` + `--settings` hard-deny pattern as AgyRunner so read-only
 // search commands (rg/dir/git) run cleanly while file writes, edits, MCP, async subagents, and mutating commands are hard-denied.
 func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
+	denyList := []string{
+		"write_file(*)",
+		"edit_file(*)",
+		"mcp(*)",
+		"invoke_subagent(*)",
+		"define_subagent(*)",
+		"swarm(*)",
+		"run_workflow(*)",
+		"schedule(*)",
+		"command(git commit*)",
+		"command(git push*)",
+		"command(git reset*)",
+		"command(git checkout*)",
+		"command(git clean*)",
+		"command(rm *)",
+		"command(del *)",
+		"command(Remove-Item*)",
+	}
+	if !spec.AllowReadOnlyTools {
+		denyList = append(denyList, "read_file(*)", "command(*)", "search_web(*)")
+	}
 	settingsObj := map[string]any{
-		"allowNonWorkspaceAccess": true,
+		"allowNonWorkspaceAccess": spec.AllowReadOnlyTools,
 		"permissions": map[string]any{
-			"deny": []string{
-				"write_file(*)",
-				"edit_file(*)",
-				"mcp(*)",
-				"invoke_subagent(*)",
-				"define_subagent(*)",
-				"swarm(*)",
-				"run_workflow(*)",
-				"schedule(*)",
-				"command(git commit*)",
-				"command(git push*)",
-				"command(git reset*)",
-				"command(git checkout*)",
-				"command(git clean*)",
-				"command(rm *)",
-				"command(del *)",
-				"command(Remove-Item*)",
-			},
+			"deny": denyList,
 		},
 	}
 	settingsBytes, _ := json.Marshal(settingsObj)
