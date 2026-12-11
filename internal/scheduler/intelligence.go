@@ -1070,7 +1070,7 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 			}
 			effort := strings.ToLower(strings.TrimSpace(opts.Effort))
 			if effort != "low" && effort != "medium" && effort != "high" {
-				effort = "medium"
+				effort = ""
 			}
 			timeout := 50 * time.Second
 			if allowReadOnlyTools {
@@ -1081,6 +1081,7 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 			}
 			raw, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, sources.HelperAIOptions{
 				PreferredEngine:    prefStation,
+				SubAgent:           strings.TrimSpace(opts.SubAgent),
 				StrictEngine:       strictEngine,
 				Model:              strings.TrimSpace(opts.Model),
 				SystemPrompt:       sysPrompt,
@@ -1098,6 +1099,7 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 				if parsed, ok := intelParseSplitJSON(task.ID, raw, mode); ok {
 					parsed.Engine = engine
 					parsed.Station = strings.TrimSpace(opts.Station)
+					parsed.SubAgent = strings.TrimSpace(opts.SubAgent)
 					parsed.Model = strings.TrimSpace(opts.Model)
 					parsed.Effort = effort
 					parsed.CodeInspected = len(codeRepos) > 0

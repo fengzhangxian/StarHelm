@@ -2454,6 +2454,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			FreshReset        bool                       `json:"freshReset"`
 			ProjectRules      string                     `json:"projectRules"`
 			Station           string                     `json:"station"`
+			SubAgent          string                     `json:"subAgent"`
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
 		}
@@ -2481,6 +2482,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			FreshReset:        p.FreshReset,
 			ProjectRules:      p.ProjectRules,
 			Station:           p.Station,
+			SubAgent:          p.SubAgent,
 			Model:             p.Model,
 			Effort:            p.Effort,
 		})

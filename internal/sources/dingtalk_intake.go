@@ -48,6 +48,66 @@ func allowBackgroundCLICall() bool {
 
 // runOfficialAgyPrompt invokes Google Antigravity CLI via its official documented headless stream-json protocol
 // (`agy --input-format stream-json --output-format stream-json --mode plan --disable-slash-commands`) and extracts result.response.
+// agyModelHasExplicitEffort reports whether an Antigravity model ID already encodes an effort tier
+// (e.g. "gemini-4-neon-high", "claude-opus-5-5-xhigh"); passing --effort alongside such models causes agy to exit 1.
+func agyModelHasExplicitEffort(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, suf := range []string{"-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
+		if strings.HasSuffix(m, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildOfficialAgyArgs(opts HelperAIOptions) ([]string, string) {
+	args := []string{
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--disable-slash-commands",
+		"--settings", `{"permissions":{"deny":["write_file(*)","edit_file(*)","command(*)","mcp(*)"]}}`,
+	}
+	model := strings.TrimSpace(opts.Model)
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	effort := strings.ToLower(strings.TrimSpace(opts.Effort))
+	if !agyModelHasExplicitEffort(model) {
+		if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max" {
+			args = append(args, "--effort", effort)
+		} else if model == "" && !opts.AllowReadOnlyTools {
+			args = append(args, "--effort", "low")
+		}
+	}
+	wd := strings.TrimSpace(opts.WorkDir)
+	if wd == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		wd = strings.TrimSpace(opts.AddDirs[0])
+	}
+	validWorkDir := ""
+	if wd != "" {
+		if fi, stErr := os.Stat(wd); stErr == nil && fi.IsDir() {
+			validWorkDir = wd
+		}
+	}
+	if opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		seenDir := map[string]bool{}
+		if validWorkDir != "" {
+			seenDir[strings.ToLower(validWorkDir)] = true
+		}
+		for _, d := range opts.AddDirs {
+			d = strings.TrimSpace(d)
+			if d == "" || seenDir[strings.ToLower(d)] {
+				continue
+			}
+			if fi, stErr := os.Stat(d); stErr == nil && fi.IsDir() {
+				seenDir[strings.ToLower(d)] = true
+				args = append(args, "--add-dir", d)
+			}
+		}
+	}
+	return args, validWorkDir
+}
+
 func runOfficialAgyPrompt(ctx context.Context, agyPath, prompt string) (string, error) {
 	return runOfficialAgyPromptWithOptions(ctx, agyPath, prompt, HelperAIOptions{})
 }
@@ -60,42 +120,18 @@ func runOfficialAgyPromptWithOptions(ctx context.Context, agyPath, prompt string
 	if err != nil {
 		return "", err
 	}
-	effort := strings.ToLower(strings.TrimSpace(opts.Effort))
-	if effort != "low" && effort != "medium" && effort != "high" {
-		if opts.AllowReadOnlyTools {
-			effort = "medium"
-		} else {
-			effort = "low"
-		}
-	}
-	args := []string{
-		"--input-format", "stream-json",
-		"--output-format", "stream-json",
-		"--mode", "plan",
-		"--effort", effort,
-		"--disable-slash-commands",
-		"--settings", `{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)"]}}`,
-	}
-	if m := strings.TrimSpace(opts.Model); m != "" {
-		args = append(args, "--model", m)
-	}
+	args, validWorkDir := buildOfficialAgyArgs(opts)
 	cmd := exec.CommandContext(ctx, agyPath, args...)
-	wd := strings.TrimSpace(opts.WorkDir)
-	if wd == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
-		wd = strings.TrimSpace(opts.AddDirs[0])
-	}
-	if wd != "" {
-		if fi, stErr := os.Stat(wd); stErr == nil && fi.IsDir() {
-			cmd.Dir = wd
-		}
+	if validWorkDir != "" {
+		cmd.Dir = validWorkDir
 	}
 	cmd.Stdin = bytes.NewReader(append(payload, '\n'))
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
 	var finalResp strings.Builder
+	var streamErr string
 	for _, rawLine := range bytes.Split(out, []byte{'\n'}) {
 		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 {
@@ -109,10 +145,12 @@ func runOfficialAgyPromptWithOptions(ctx context.Context, agyPath, prompt string
 		case "result":
 			if resObj, ok := env["result"].(map[string]any); ok {
 				if st, _ := resObj["status"].(string); st != "" && !strings.EqualFold(st, "SUCCESS") {
-					if em, _ := resObj["error"].(string); em != "" {
-						return "", errors.New(em)
+					if em, _ := resObj["error"].(string); strings.TrimSpace(em) != "" {
+						streamErr = strings.TrimSpace(em)
+					} else {
+						streamErr = fmt.Sprintf("Antigravity status=%s", st)
 					}
-					return "", fmt.Errorf("Antigravity status=%s", st)
+					continue
 				}
 				if resp, _ := resObj["response"].(string); strings.TrimSpace(resp) != "" {
 					return strings.TrimSpace(resp), nil
@@ -127,6 +165,15 @@ func runOfficialAgyPromptWithOptions(ctx context.Context, agyPath, prompt string
 				}
 			}
 		}
+	}
+	if streamErr != "" {
+		return "", errors.New(streamErr)
+	}
+	if err != nil {
+		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
+			return "", errors.New(msg)
+		}
+		return "", err
 	}
 	if s := strings.TrimSpace(finalResp.String()); s != "" {
 		return s, nil
@@ -1640,6 +1687,9 @@ func runClaudeHeadlessPromptWithOptions(ctx context.Context, claudePath, prompt 
 		}
 	}
 	if err != nil {
+		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
+			return "", errors.New(msg)
+		}
 		return "", err
 	}
 	return string(out), nil

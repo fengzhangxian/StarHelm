@@ -1556,7 +1556,8 @@ type SplitProposalOptions struct {
 	RevisionHistory   []SplitRevisionTurn `json:"revisionHistory,omitempty"` // previous rounds of split/follow-up turns
 	FreshReset        bool                `json:"freshReset,omitempty"`      // when true, discard previous draft & history and split from scratch
 	ProjectRules      string              `json:"projectRules,omitempty"`    // optional inline override of project split boundary rules
-	Station           string              `json:"station,omitempty"`         // optional agent station override (""/"auto", "claude", "codex", "agy", "cursor", "cloud_ai", "custom:...")
+	Station           string              `json:"station,omitempty"`         // optional agent station override (""/"auto", "claude", "codex", "agy", "cursor", "orca", "t3code", "cloud_ai", "custom:...")
+	SubAgent          string              `json:"subAgent,omitempty"`        // optional sub-agent override for host stations ("orca" | "t3code")
 	Model             string              `json:"model,omitempty"`           // optional model override for the selected station
 	Effort            string              `json:"effort,omitempty"`          // optional reasoning effort ("low" | "medium" | "high")
 }
@@ -1570,6 +1571,7 @@ type SubtaskSplitProposal struct {
 	Warnings           []string                       `json:"warnings,omitempty"`
 	Engine             string                         `json:"engine"`
 	Station            string                         `json:"station,omitempty"`
+	SubAgent           string                         `json:"subAgent,omitempty"`
 	Model              string                         `json:"model,omitempty"`
 	Effort             string                         `json:"effort,omitempty"`
 	RepoPath           string                         `json:"repoPath,omitempty"`

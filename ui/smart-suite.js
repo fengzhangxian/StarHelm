@@ -194,6 +194,7 @@
     splitRepoPickerOpen: false,
     splitRepoSearch: '',
     splitStation: '',
+    splitSubAgent: '',
     splitModel: '',
     splitEffort: '',
     splitHistory: [],
@@ -1805,15 +1806,16 @@
   function loadSplitAiPrefs() {
     try {
       const raw = localStorage.getItem(SPLIT_AI_PREFS_KEY);
-      if (!raw) return { station: '', model: '', effort: '' };
+      if (!raw) return { station: '', subAgent: '', model: '', effort: '' };
       const p = JSON.parse(raw);
       return {
         station: typeof p?.station === 'string' ? p.station : '',
+        subAgent: typeof p?.subAgent === 'string' ? p.subAgent : '',
         model: typeof p?.model === 'string' ? p.model : '',
         effort: typeof p?.effort === 'string' ? p.effort : '',
       };
     } catch {
-      return { station: '', model: '', effort: '' };
+      return { station: '', subAgent: '', model: '', effort: '' };
     }
   }
 
@@ -1821,22 +1823,25 @@
     try {
       localStorage.setItem(SPLIT_AI_PREFS_KEY, JSON.stringify({
         station: S.splitStation || '',
+        subAgent: S.splitSubAgent || '',
         model: S.splitModel || '',
         effort: S.splitEffort || '',
       }));
     } catch {}
   }
 
+  function isSplitHostStation(stationId) {
+    return stationId === 'orca' || stationId === 't3code';
+  }
+
   function getSplitHelperStations() {
     const snap = C()?.ui?.snap;
     const all = Array.isArray(snap?.stations) ? snap.stations : [];
-    const allowedBuiltin = new Set(['claude', 'codex', 'agy', 'cursor', 'deepseek_harness', 'cloud_ai']);
     const list = [];
     const seen = new Set();
     for (const st of all) {
       if (!st || !st.id || !st.ready) continue;
       const id = String(st.id);
-      if (!allowedBuiltin.has(id) && !id.startsWith('custom:')) continue;
       if (seen.has(id)) continue;
       seen.add(id);
       list.push(st);
@@ -1844,7 +1849,37 @@
     return list;
   }
 
-  function getSplitModelsForStation(stationId) {
+  function getSplitSubAgentsForStation(stationId) {
+    if (!isSplitHostStation(stationId)) return [];
+    const snap = C()?.ui?.snap;
+    const stations = Array.isArray(snap?.stations) ? snap.stations : [];
+    const hostSt = stations.find(s => s && String(s.id) === String(stationId));
+    if (Array.isArray(hostSt?.subAgents) && hostSt.subAgents.length) {
+      return hostSt.subAgents.map(a => ({
+        id: String(a.id || '').trim(),
+        name: String(a.name || a.id || '').trim(),
+        default: Boolean(a.default),
+        defaultModel: String(a.defaultModel || '').trim(),
+        availableModels: Array.isArray(a.availableModels) ? a.availableModels : [],
+      })).filter(a => a.id);
+    }
+    const byId = Object.fromEntries(stations.map(s => [s.id, s]));
+    if (stationId === 't3code') {
+      return [
+        { id: 'claudeAgent', name: 'Claude Code', availableModels: byId.claude?.availableModels || ['opus', 'sonnet', 'haiku'] },
+        { id: 'antigravity', name: 'Antigravity', availableModels: byId.agy?.availableModels || ['gemini-4-neon', 'gemini-4-neon-high'] },
+        { id: 'codex', name: 'Codex', availableModels: byId.codex?.availableModels || ['gpt-5.4', 'o3'] },
+      ];
+    }
+    return [
+      { id: 'claude', name: 'Claude Code', availableModels: byId.claude?.availableModels || ['sonnet', 'opus', 'haiku'] },
+      { id: 'antigravity', name: 'Antigravity', availableModels: byId.agy?.availableModels || ['gemini-4-neon-high', 'gemini-4-neon'] },
+      { id: 'codex', name: 'Codex', availableModels: byId.codex?.availableModels || ['gpt-5.4', 'o3'] },
+      { id: 'cursor', name: 'Cursor', availableModels: byId.cursor?.availableModels || ['auto', 'claude-4-sonnet'] },
+    ];
+  }
+
+  function getSplitModelsForStation(stationId, subAgentId) {
     const snap = C()?.ui?.snap;
     const stations = Array.isArray(snap?.stations) ? snap.stations : [];
     const ov = snap?.settings?.stationOverrides?.[stationId];
@@ -1857,6 +1892,16 @@
       seen.add(s.toLowerCase());
       models.push(s);
     };
+    if (isSplitHostStation(stationId)) {
+      const subs = getSplitSubAgentsForStation(stationId);
+      const target = String(subAgentId || ov?.defaultSubAgent || '').trim().toLowerCase();
+      const hit = (target && subs.find(a => a.id.toLowerCase() === target)) || subs.find(a => a.default) || subs[0];
+      if (hit) {
+        if (hit.defaultModel) pushM(hit.defaultModel);
+        (hit.availableModels || []).forEach(pushM);
+      }
+      return models;
+    }
     if (ov?.defaultModel) pushM(ov.defaultModel);
     if (Array.isArray(st?.availableModels)) st.availableModels.forEach(pushM);
     if (String(stationId || '').startsWith('custom:')) {
@@ -1870,9 +1915,14 @@
     return models;
   }
 
-  function splitStationSupportsEffort(stationId) {
+  function splitStationSupportsEffort(stationId, subAgentId) {
     const id = String(stationId || '');
-    return id === '' || id === 'claude' || id === 'codex' || id === 'agy';
+    if (id === '' || id === 'claude' || id === 'codex' || id === 'agy') return true;
+    if (isSplitHostStation(id)) {
+      const sub = String(subAgentId || '').toLowerCase();
+      return sub !== 'cursor';
+    }
+    return false;
   }
 
   function collectSplitRepoCandidates(task) {
@@ -1934,6 +1984,7 @@
       repoPath: S.splitRepoPath || '',
       repoPaths: [...(S.splitRepoPaths || [])],
       station: S.splitStation || '',
+      subAgent: S.splitSubAgent || '',
       model: S.splitModel || '',
       effort: S.splitEffort || '',
       history: (S.splitHistory || []).map(h => ({ ...h })),
@@ -2028,8 +2079,9 @@
     const hasResults = S.splitItems.length > 0;
     const helperStations = getSplitHelperStations();
     const curStationObj = helperStations.find(st => String(st.id) === String(S.splitStation || ''));
-    const curModels = getSplitModelsForStation(S.splitStation || '');
-    const showEffort = splitStationSupportsEffort(S.splitStation || '');
+    const curSubAgents = getSplitSubAgentsForStation(S.splitStation || '');
+    const curModels = getSplitModelsForStation(S.splitStation || '', S.splitSubAgent || '');
+    const showEffort = splitStationSupportsEffort(S.splitStation || '', S.splitSubAgent || '');
 
     const syncMetaParts = [`成员 ${members.length} 人`];
     if (prop?.syncedCommentCount > 0) syncMetaParts.push(`已同步 ${prop.syncedCommentCount} 条评论`);
@@ -2142,6 +2194,14 @@
               ${S.splitStation && !curStationObj ? `<option value="${esc(S.splitStation)}" selected>${esc(S.splitStation)}</option>` : ''}
             </select>
           </label>
+          ${curSubAgents.length ? `
+          <label class="sm-split-ctrl">
+            <span>子体</span>
+            <select class="native-sel sm-split-subagent-sel" data-sm-split-sub-agent="1"${S.splitLoading ? ' disabled' : ''}>
+              <option value=""${!S.splitSubAgent ? ' selected' : ''}>跟随默认</option>
+              ${curSubAgents.map(a => `<option value="${esc(a.id)}"${String(S.splitSubAgent || '').toLowerCase() === a.id.toLowerCase() ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}
+            </select>
+          </label>` : ''}
           <label class="sm-split-ctrl">
             <span>模型</span>
             <input type="text" class="native-input sm-split-model-inp" list="smSplitModelList" data-sm-split-model="1" value="${esc(S.splitModel || '')}" placeholder="${curModels.length ? esc(curModels[0]) : '工位默认'}"${S.splitLoading ? ' disabled' : ''} />
@@ -2532,6 +2592,7 @@
         freshReset,
         projectRules: S.splitProjectRulesDraft || '',
         station: S.splitStation || '',
+        subAgent: isSplitHostStation(S.splitStation || '') ? (S.splitSubAgent || '') : '',
         model: S.splitModel || '',
         effort: S.splitEffort || '',
       });
@@ -2613,6 +2674,7 @@
       S.splitRepoPickerOpen = false;
       S.splitRepoSearch = '';
       S.splitStation = typeof draft.station === 'string' ? draft.station : aiPrefs.station;
+      S.splitSubAgent = typeof draft.subAgent === 'string' ? draft.subAgent : aiPrefs.subAgent;
       S.splitModel = typeof draft.model === 'string' ? draft.model : aiPrefs.model;
       S.splitEffort = typeof draft.effort === 'string' ? draft.effort : aiPrefs.effort;
       S.splitHistory = Array.isArray(draft.history) ? draft.history.map(h => ({ ...h })) : [];
@@ -2635,6 +2697,7 @@
       S.splitRepoPickerOpen = false;
       S.splitRepoSearch = '';
       S.splitStation = aiPrefs.station;
+      S.splitSubAgent = aiPrefs.subAgent;
       S.splitModel = aiPrefs.model;
       S.splitEffort = aiPrefs.effort;
       S.splitHistory = [];
@@ -5489,7 +5552,26 @@
     if (t.matches('[data-sm-split-station]')) {
       const nextSt = t.value || '';
       S.splitStation = nextSt;
-      const nextModels = getSplitModelsForStation(nextSt);
+      if (!isSplitHostStation(nextSt)) {
+        S.splitSubAgent = '';
+      } else {
+        const subs = getSplitSubAgentsForStation(nextSt);
+        if (S.splitSubAgent && !subs.some(a => a.id.toLowerCase() === S.splitSubAgent.toLowerCase())) {
+          S.splitSubAgent = '';
+        }
+      }
+      const nextModels = getSplitModelsForStation(nextSt, S.splitSubAgent);
+      if (S.splitModel && nextModels.length && !nextModels.some(m => m.toLowerCase() === S.splitModel.toLowerCase())) {
+        S.splitModel = '';
+      }
+      saveSplitAiPrefs();
+      saveSplitDraftForCurrentTask();
+      renderTaskSplitModal();
+      return;
+    }
+    if (t.matches('[data-sm-split-sub-agent]')) {
+      S.splitSubAgent = t.value || '';
+      const nextModels = getSplitModelsForStation(S.splitStation, S.splitSubAgent);
       if (S.splitModel && nextModels.length && !nextModels.some(m => m.toLowerCase() === S.splitModel.toLowerCase())) {
         S.splitModel = '';
       }

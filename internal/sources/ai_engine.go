@@ -34,6 +34,7 @@ func isLocalEndpointURL(rawURL string) bool {
 // HelperAIOptions configures a lightweight single-turn AI helper call (DingTalk triage, reply polish, release extract, etc.).
 type HelperAIOptions struct {
 	PreferredEngine    string
+	SubAgent           string   // optional sub-agent for host stations ("orca" | "t3code"), e.g. "claude", "codex", "antigravity", "cursor"
 	StrictEngine       bool     // when true with a specific PreferredEngine (not "" / "auto"), only try that engine and fail directly if unavailable/errored
 	Model              string   // optional model override for the chosen station
 	SystemPrompt       string
@@ -245,12 +246,122 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		})
 	}
 
-	// When AllowReadOnlyTools is requested (code/image grounding), prefer local CLI engines (Claude/Codex/Agy/Cursor)
+	// Host multi-agent stations (Orca / T3 Code): resolve the selected (or default) underlying sub-agent CLI
+	// and execute ephemerally in read-only mode so desktop Orca tabs / T3 threads stay clean.
+	resolveHostSubAgent := func(hostID domain.StationID, st domain.StationProbe) (subKind string, subDisplay string, runner func(context.Context) (string, error)) {
+		normKind := func(raw string) string {
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case "claude", "claudeagent", "claude-code", "claude_code":
+				return "claude"
+			case "codex":
+				return "codex"
+			case "antigravity", "agy":
+				return "agy"
+			case "cursor":
+				return "cursor"
+			default:
+				return ""
+			}
+		}
+		tryKind := func(kind string) (string, string, func(context.Context) (string, error)) {
+			switch kind {
+			case "claude":
+				if cs, ok := probeByID[domain.StationClaude]; ok && cs.Ready && strings.TrimSpace(cs.EffectivePath) != "" {
+					p := cs.EffectivePath
+					return "claude", "Claude Code", func(cCtx context.Context) (string, error) {
+						return runClaudeHeadlessPromptWithOptions(cCtx, p, combinedPrompt, opts)
+					}
+				}
+			case "codex":
+				if codexPath != "" {
+					p := codexPath
+					return "codex", "Codex", func(cCtx context.Context) (string, error) {
+						return runCodexHeadlessPromptWithOptions(cCtx, p, combinedPrompt, opts)
+					}
+				}
+			case "agy":
+				if as, ok := probeByID[domain.StationAgy]; ok && as.Ready && strings.TrimSpace(as.EffectivePath) != "" {
+					p := as.EffectivePath
+					return "agy", "Antigravity", func(cCtx context.Context) (string, error) {
+						return runOfficialAgyPromptWithOptions(cCtx, p, combinedPrompt, opts)
+					}
+				}
+			case "cursor":
+				if rs, ok := probeByID[domain.StationCursor]; ok && rs.Ready && strings.TrimSpace(rs.EffectivePath) != "" {
+					p := rs.EffectivePath
+					return "cursor", "Cursor", func(cCtx context.Context) (string, error) {
+						return runCursorHeadlessPromptWithOptions(cCtx, p, combinedPrompt, opts)
+					}
+				}
+			}
+			return "", "", nil
+		}
+
+		// 1. Explicit SubAgent choice from caller
+		if want := normKind(opts.SubAgent); want != "" {
+			if k, d, fn := tryKind(want); fn != nil {
+				return k, d, fn
+			}
+		}
+		// 2. Configured station override DefaultSubAgent
+		if ov, ok := cfg.StationOverrides[hostID]; ok {
+			if want := normKind(ov.DefaultSubAgent); want != "" {
+				if k, d, fn := tryKind(want); fn != nil {
+					return k, d, fn
+				}
+			}
+		}
+		// 3. Probed host default SubAgent
+		for _, sa := range st.SubAgents {
+			if sa.Default {
+				if want := normKind(firstNonEmptyStr(sa.Driver, sa.ID)); want != "" {
+					if k, d, fn := tryKind(want); fn != nil {
+						return k, d, fn
+					}
+				}
+			}
+		}
+		// 4. First ready underlying agent
+		for _, k := range []string{"claude", "codex", "agy", "cursor"} {
+			if rk, d, fn := tryKind(k); fn != nil {
+				return rk, d, fn
+			}
+		}
+		return "", "", nil
+	}
+
+	for _, hostSpec := range []struct {
+		id    domain.StationID
+		label string
+	}{
+		{domain.StationOrca, "Orca"},
+		{domain.StationT3Code, "T3 Code"},
+	} {
+		if st, ok := probeByID[hostSpec.id]; ok && st.Ready {
+			_, subDisplay, subRun := resolveHostSubAgent(hostSpec.id, st)
+			if subRun != nil {
+				baseName := hostSpec.label + " (" + subDisplay + ")"
+				fn := subRun
+				candidates = append(candidates, aiCandidate{
+					key:  string(hostSpec.id),
+					name: modelLabel(baseName, opts.Model),
+					run: func(cCtx context.Context) (string, error) {
+						if !checkCLIBudget() {
+							return "", errors.New("后台自动调用频控已触发")
+						}
+						return fn(cCtx)
+					},
+				})
+			}
+		}
+	}
+
+	// When AllowReadOnlyTools is requested (code/image grounding), prefer local CLI engines (Claude/Codex/Agy/Cursor/Orca/T3Code)
 	// before pure-text HTTP APIs that cannot inspect local files or screenshots.
 	if opts.AllowReadOnlyTools && len(candidates) > 1 {
 		var toolCapable, textOnly []aiCandidate
 		for _, c := range candidates {
-			if c.key == string(domain.StationClaude) || c.key == string(domain.StationCodex) || c.key == string(domain.StationCursor) || c.key == string(domain.StationAgy) {
+			if c.key == string(domain.StationClaude) || c.key == string(domain.StationCodex) || c.key == string(domain.StationCursor) || c.key == string(domain.StationAgy) || c.key == string(domain.StationOrca) || c.key == string(domain.StationT3Code) {
 				toolCapable = append(toolCapable, c)
 			} else {
 				textOnly = append(textOnly, c)

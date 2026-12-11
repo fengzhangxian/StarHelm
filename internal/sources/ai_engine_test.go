@@ -124,3 +124,35 @@ func TestCodexHeadlessArgsApprovalNeverMultiRepoAndModelOverride(t *testing.T) {
 		}
 	}
 }
+
+func TestOfficialAgyArgsAvoidsModelEffortConflictAndMountsAddDirs(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	// 1. Model with built-in effort suffix (-high) MUST NOT receive --effort (prevents agy exit status 1 conflict).
+	argsHigh, wd := buildOfficialAgyArgs(HelperAIOptions{
+		Model:              "gemini-4-neon-high",
+		Effort:             "medium",
+		WorkDir:            dirA,
+		AllowReadOnlyTools: true,
+		AddDirs:            []string{dirA, dirB},
+	})
+	if wd != dirA {
+		t.Fatalf("expected validWorkDir=%q, got %q", dirA, wd)
+	}
+	if slices.Contains(argsHigh, "--effort") {
+		t.Fatalf("expected no --effort when model already has -high suffix, got %v", argsHigh)
+	}
+	if !slices.Contains(argsHigh, "--model") || !slices.Contains(argsHigh, "gemini-4-neon-high") || !slices.Contains(argsHigh, "--add-dir") || !slices.Contains(argsHigh, dirB) {
+		t.Fatalf("expected --model and --add-dir in agy args, got %v", argsHigh)
+	}
+
+	// 2. Base model without effort suffix DOES honor explicit --effort.
+	argsBase, _ := buildOfficialAgyArgs(HelperAIOptions{
+		Model:  "gemini-4-neon",
+		Effort: "high",
+	})
+	if !slices.Contains(argsBase, "--effort") || !slices.Contains(argsBase, "high") {
+		t.Fatalf("expected explicit --effort high for base model, got %v", argsBase)
+	}
+}
