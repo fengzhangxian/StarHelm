@@ -805,6 +805,140 @@ func intelResolveSplitRepoPath(task domain.Task, cfg domain.AppSettings, request
 	return ""
 }
 
+type intelSplitRepoTarget struct {
+	Name string
+	Path string
+}
+
+// intelResolveSplitCodeRepos resolves and validates repositories for read-only code inspection.
+// When InspectCode is enabled with UseAI, caller MUST explicitly select either CodeInspectMode="auto"
+// or at least one valid repository in RepoPaths (or legacy RepoPath).
+func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts domain.SplitProposalOptions) (effectiveMode string, targets []intelSplitRepoTarget, err error) {
+	if !opts.InspectCode {
+		return "", nil, nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(opts.CodeInspectMode))
+	repoNameByPath := map[string]string{}
+	for _, r := range cfg.Repos {
+		if p := strings.TrimSpace(r.Path); p != "" {
+			repoNameByPath[strings.ToLower(filepath.Clean(p))] = strings.TrimSpace(r.Name)
+		}
+	}
+	makeTarget := func(p string) (intelSplitRepoTarget, bool) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return intelSplitRepoTarget{}, false
+		}
+		fi, stErr := os.Stat(p)
+		if stErr != nil || !fi.IsDir() {
+			return intelSplitRepoTarget{}, false
+		}
+		name := repoNameByPath[strings.ToLower(filepath.Clean(p))]
+		if name == "" {
+			name = filepath.Base(p)
+		}
+		return intelSplitRepoTarget{Name: name, Path: p}, true
+	}
+
+	if mode == "auto" {
+		// Gather all configured repos (+ task's own repo), rank by relevance to the requirement text,
+		// and mount up to 10 most relevant directories so the AI can identify & inspect the right repo(s).
+		seen := map[string]bool{}
+		var pool []intelSplitRepoTarget
+		addPool := func(p string) {
+			t, ok := makeTarget(p)
+			if !ok {
+				return
+			}
+			k := strings.ToLower(filepath.Clean(t.Path))
+			if seen[k] {
+				return
+			}
+			seen[k] = true
+			pool = append(pool, t)
+		}
+		addPool(task.WorkspacePath)
+		addPool(task.RepoPath)
+		for _, r := range cfg.Repos {
+			addPool(r.Path)
+		}
+		if len(pool) == 0 {
+			if opts.UseAI {
+				return "", nil, errors.New("开启「读代码查证」但尚未配置任何有效的本地代码仓库，请先在设置中添加项目仓库或关闭读代码查证")
+			}
+			return "", nil, nil
+		}
+		queryLow := strings.ToLower(task.Title + "\n" + task.Description + "\n" + opts.ExtraPrompt + "\n" + task.SourceProject)
+		taskRepoKey := strings.ToLower(filepath.Clean(intelFallbackStr(strings.TrimSpace(task.WorkspacePath), strings.TrimSpace(task.RepoPath))))
+		type scoredRepo struct {
+			target intelSplitRepoTarget
+			score  int
+		}
+		scored := make([]scoredRepo, 0, len(pool))
+		for _, r := range pool {
+			sc := 0
+			rk := strings.ToLower(filepath.Clean(r.Path))
+			if taskRepoKey != "" && rk == taskRepoKey {
+				sc += 50
+			}
+			nameLow := strings.ToLower(strings.TrimSpace(r.Name))
+			baseLow := strings.ToLower(filepath.Base(r.Path))
+			if len(nameLow) >= 2 && strings.Contains(queryLow, nameLow) {
+				sc += 30
+			}
+			if len(baseLow) >= 2 && strings.Contains(queryLow, baseLow) {
+				sc += 25
+			}
+			for _, tok := range strings.FieldsFunc(nameLow+" "+baseLow, func(c rune) bool {
+				return c == '-' || c == '_' || c == '/' || c == '\\' || c == ' ' || c == '.'
+			}) {
+				if len(tok) >= 3 && strings.Contains(queryLow, tok) {
+					sc += 10
+				}
+			}
+			scored = append(scored, scoredRepo{target: r, score: sc})
+		}
+		sort.SliceStable(scored, func(i, j int) bool {
+			return scored[i].score > scored[j].score
+		})
+		maxAuto := 30
+		if len(scored) < maxAuto {
+			maxAuto = len(scored)
+		}
+		for i := 0; i < maxAuto; i++ {
+			targets = append(targets, scored[i].target)
+		}
+		return "auto", targets, nil
+	}
+
+	// Explicit multi-repo mode (or backwards-compatible single RepoPath)
+	rawPaths := make([]string, 0, len(opts.RepoPaths)+1)
+	rawPaths = append(rawPaths, opts.RepoPaths...)
+	if len(rawPaths) == 0 && strings.TrimSpace(opts.RepoPath) != "" {
+		rawPaths = append(rawPaths, opts.RepoPath)
+	}
+	seen := map[string]bool{}
+	for _, p := range rawPaths {
+		t, ok := makeTarget(p)
+		if !ok {
+			continue
+		}
+		k := strings.ToLower(filepath.Clean(t.Path))
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		targets = append(targets, t)
+	}
+	if len(targets) == 0 {
+		if opts.UseAI {
+			return "", nil, errors.New("开启「读代码查证」时，请选择「AI 自动识别」或至少勾选 1 个本地代码仓库")
+		}
+		return "", nil, nil
+	}
+	return "repos", targets, nil
+}
+
 // SplitTaskProposalWithOptions runs grounded, deterministic AI (or rule-based) task splitting with optional
 // user prompt guidance, locked target roles, attached reference files/screenshots, and read-only codebase inspection.
 func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID string, opts domain.SplitProposalOptions) (domain.SubtaskSplitProposal, error) {
@@ -824,6 +958,19 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 		} else {
 			mode = "steps"
 		}
+	}
+
+	// Fresh reset explicitly discards previous draft items and multi-turn adjustment history.
+	if opts.FreshReset {
+		opts.DraftItems = nil
+		opts.DraftRationale = ""
+		opts.RevisionHistory = nil
+	}
+
+	// Enforce explicit code-inspection repo choice before launching any AI or network calls.
+	codeMode, codeRepos, repoErr := intelResolveSplitCodeRepos(*task, cfg, opts)
+	if repoErr != nil {
+		return domain.SubtaskSplitProposal{}, repoErr
 	}
 
 	// Normalize locked roles (deduplicated, preserving user selection order).
@@ -852,26 +999,49 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, *task, yxCtx.Members)
 	}
 
-	repoPath := intelResolveSplitRepoPath(*task, cfg, opts.RepoPath)
-	ruleKey, projRules, combinedRules := intelResolveProjectSplitRules(*task, cfg, yxCtx, repoPath, opts.ProjectRules)
+	primaryRepoPath := ""
+	if len(codeRepos) > 0 {
+		primaryRepoPath = codeRepos[0].Path
+	} else {
+		primaryRepoPath = intelResolveSplitRepoPath(*task, cfg, opts.RepoPath)
+	}
+	ruleKey, projRules, combinedRules := intelResolveProjectSplitRules(*task, cfg, yxCtx, primaryRepoPath, opts.ProjectRules)
 	histExamples := intelFindHistoricalSplitExamplesFrom(allTasks, *task, 3)
 	splitFiles := intelCollectSplitReferenceFiles(*task, opts.FilePaths, opts.FilePathsExplicit)
 	hasVisualOrBinary := false
 	var extraReadDirs []string
 	seenDirs := map[string]bool{}
+	addReadDir := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		k := strings.ToLower(filepath.Clean(dir))
+		if seenDirs[k] {
+			return
+		}
+		seenDirs[k] = true
+		extraReadDirs = append(extraReadDirs, dir)
+	}
+	workDir := ""
+	if len(codeRepos) > 0 {
+		workDir = codeRepos[0].Path
+		seenDirs[strings.ToLower(filepath.Clean(workDir))] = true
+		for _, r := range codeRepos[1:] {
+			addReadDir(r.Path)
+		}
+	}
 	for _, sf := range splitFiles {
 		if sf.IsImage || sf.IsBinaryDoc {
 			hasVisualOrBinary = true
 		}
-		if dir := filepath.Dir(sf.Path); dir != "" && !seenDirs[strings.ToLower(dir)] {
-			seenDirs[strings.ToLower(dir)] = true
-			extraReadDirs = append(extraReadDirs, dir)
-		}
+		addReadDir(filepath.Dir(sf.Path))
 	}
-	allowReadOnlyTools := (opts.InspectCode && repoPath != "") || hasVisualOrBinary
-	workDir := ""
-	if opts.InspectCode && repoPath != "" {
-		workDir = repoPath
+	allowReadOnlyTools := len(codeRepos) > 0 || hasVisualOrBinary
+
+	var inspectedRepoNames []string
+	for _, r := range codeRepos {
+		inspectedRepoNames = append(inspectedRepoNames, r.Name)
 	}
 
 	var prop domain.SubtaskSplitProposal
@@ -880,17 +1050,39 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 	if opts.UseAI {
 		stations := s.intelSnapshotStations()
 		if intelHasReadyAI(cfg, stations) {
-			prompt := intelBuildSplitPromptWithOptions(*task, mode, cfg, yxCtx, opts, lockedRoles, splitFiles, combinedRules, histExamples, workDir != "", hasVisualOrBinary)
+			prompt := intelBuildSplitPromptWithOptions(*task, mode, cfg, yxCtx, opts, lockedRoles, splitFiles, combinedRules, histExamples, codeMode, codeRepos, hasVisualOrBinary)
 			sysPrompt := "你是资深研发架构师。你只输出合法 JSON 对象，不输出 Markdown 代码块说明或多余文字。"
 			if mode == "requirement" {
 				sysPrompt = "你是资深技术负责人与研发架构师，擅长结合实际代码和需求文档，将产品需求准确拆解为边界清晰、可独立推进的子任务。只输出严格合法的 JSON 对象，不输出 Markdown 代码块或多余说明。"
+			}
+			var imagePaths []string
+			for _, f := range splitFiles {
+				if f.IsImage && strings.TrimSpace(f.Path) != "" {
+					imagePaths = append(imagePaths, f.Path)
+				}
+			}
+			prefStation := strings.TrimSpace(opts.Station)
+			strictEngine := false
+			if prefStation != "" && !strings.EqualFold(prefStation, "auto") {
+				strictEngine = true
+			} else {
+				prefStation = intelPreferredEngine(cfg)
+			}
+			effort := strings.ToLower(strings.TrimSpace(opts.Effort))
+			if effort != "low" && effort != "medium" && effort != "high" {
+				effort = "medium"
 			}
 			timeout := 50 * time.Second
 			if allowReadOnlyTools {
 				timeout = 95 * time.Second
 			}
+			if effort == "high" && timeout < 120*time.Second {
+				timeout = 120 * time.Second
+			}
 			raw, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, sources.HelperAIOptions{
-				PreferredEngine:    intelPreferredEngine(cfg),
+				PreferredEngine:    prefStation,
+				StrictEngine:       strictEngine,
+				Model:              strings.TrimSpace(opts.Model),
 				SystemPrompt:       sysPrompt,
 				UserPrompt:         prompt,
 				Temperature:        0,
@@ -899,12 +1091,25 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 				WorkDir:            workDir,
 				AllowReadOnlyTools: allowReadOnlyTools,
 				AddDirs:            extraReadDirs,
-				Effort:             "medium",
+				ImagePaths:         imagePaths,
+				Effort:             effort,
 			})
 			if aiErr == nil && strings.TrimSpace(raw) != "" {
 				if parsed, ok := intelParseSplitJSON(task.ID, raw, mode); ok {
 					parsed.Engine = engine
-					parsed.CodeInspected = workDir != ""
+					parsed.Station = strings.TrimSpace(opts.Station)
+					parsed.Model = strings.TrimSpace(opts.Model)
+					parsed.Effort = effort
+					parsed.CodeInspected = len(codeRepos) > 0
+					if len(codeRepos) > 0 {
+						if codeMode == "auto" {
+							if len(parsed.InspectedRepos) == 0 {
+								parsed.InspectedRepos = []string{"AI 自动识别"}
+							}
+						} else {
+							parsed.InspectedRepos = inspectedRepoNames
+						}
+					}
 					prop = parsed
 					gotAI = true
 				} else {
@@ -920,7 +1125,7 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 		prop = intelHeuristicSplitTaskWithMode(*task, mode, cfg)
 	}
 	prop.Mode = mode
-	prop.RepoPath = repoPath
+	prop.RepoPath = primaryRepoPath
 	prop.SyncedCommentCount = len(task.Comments)
 	prop.ProjectRuleKey = ruleKey
 	prop.ProjectSplitRules = projRules
@@ -930,7 +1135,7 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 		intelEnforceLockedSplitRoles(&prop, lockedRoles, *task, cfg)
 	}
 	intelEnrichSplitProposal(&prop, *task, cfg, yxCtx)
-	intelValidateSplitProposal(&prop, workDir != "")
+	intelValidateSplitProposal(&prop, len(codeRepos) > 0)
 	if aiFallbackNotice != "" {
 		prop.Warnings = append([]string{aiFallbackNotice}, prop.Warnings...)
 	}
@@ -3300,7 +3505,22 @@ func intelValidateSplitProposal(prop *domain.SubtaskSplitProposal, codeInspected
 }
 
 func intelBuildSplitPromptWithContext(task domain.Task, mode string, cfg domain.AppSettings, yxCtx sources.YunxiaoSplitContext) string {
-	return intelBuildSplitPromptWithOptions(task, mode, cfg, yxCtx, domain.SplitProposalOptions{Mode: mode}, nil, nil, "", nil, false, false)
+	return intelBuildSplitPromptWithOptions(task, mode, cfg, yxCtx, domain.SplitProposalOptions{Mode: mode}, nil, nil, "", nil, "", nil, false)
+}
+
+func intelAppendSplitCodeReposSection(b *strings.Builder, codeMode string, codeRepos []intelSplitRepoTarget) {
+	if len(codeRepos) == 0 {
+		return
+	}
+	if codeMode == "auto" {
+		b.WriteString("\n【AI 自动识别仓库 · 可查证本地代码库清单】\n")
+		b.WriteString("请先根据需求判断最相关的 1~3 个仓库，再用 Read/Grep/Glob 在对应路径下做精准只读核查（切勿修改文件）：\n")
+	} else {
+		b.WriteString("\n【用户指定查证代码库（可跨仓库核实上下游接口与调用链，切勿修改文件）】\n")
+	}
+	for _, r := range codeRepos {
+		b.WriteString(fmt.Sprintf("- %s：%s\n", r.Name, r.Path))
+	}
 }
 
 func intelBuildSplitPromptWithOptions(
@@ -3313,14 +3533,17 @@ func intelBuildSplitPromptWithOptions(
 	files []intelSplitRefFile,
 	projectRules string,
 	historyExamples []string,
-	inspectCode bool,
+	codeMode string,
+	codeRepos []intelSplitRepoTarget,
 	hasVisualFiles bool,
 ) string {
+	inspectCode := len(codeRepos) > 0
 	if mode != "requirement" {
 		var b strings.Builder
 		b.WriteString("请以我本人的日常研发口吻，把下面的任务拆成 2~5 个清晰、好落地的子任务，并标好先后顺序。文案要自然、简明、直接说清楚做什么和怎么验，不要写「拆分依据」「根据分析」这类生硬套话。\n")
 		if inspectCode {
 			b.WriteString("你当前处于只读代码查证模式，可先用 Grep/Glob/Read 做 2~4 次精准只读检索核实真实代码路径与模块边界（不要修改任何文件），再输出 JSON。\n")
+			intelAppendSplitCodeReposSection(&b, codeMode, codeRepos)
 		}
 		b.WriteString("要求只输出严格合法的 JSON 对象：\n")
 		b.WriteString(`{"rationale":"一句话简短说明拆分思路","items":[{"title":"子任务标题（简洁）","description":"简明写清楚要做什么（自然口吻）","acceptance":"具体的核对要点（简明，可留空）","rationale":"一句话改动依据（如定位到的模块/文件）","dependsOnIndex":-1}]}` + "\n")
@@ -3341,7 +3564,12 @@ func intelBuildSplitPromptWithOptions(
 	b.WriteString("7. 文案自然简明，用「我」直接给同事或自己拉子单的日常口吻来写，不要写「拆分依据」「为了支撑…」这类官话。\n")
 	b.WriteString("8. 依赖关系准确：例如 APP 依赖后端接口时 dependsOnIndex 指向后端下标，后端依赖算法接口时指向算法下标；可并行则为 -1。\n")
 	if inspectCode {
-		b.WriteString("9. 【只读代码查证模式】你当前工作目录是真实代码库，且拥有 Read/Grep/Glob 只读工具。请先做 2~5 次精准只读检索，核实该需求涉及的现有接口、入参、字段和调用链（确认 APP/前端是否已有入参、算法接口是否已支持、具体改哪几个服务），切勿修改任何文件，核实完毕后再输出严格合法的 JSON。\n")
+		if codeMode == "auto" {
+			b.WriteString("9. 【AI 自动识别仓库 + 只读代码查证】你拥有本地只读查证权限。请先从下方本地仓库清单中自主判断与本需求最相关的 1~3 个仓库，直接用本地只读文件/检索命令核实接口、入参、字段和调用链（切勿修改任何文件；不要等待人工审批，如外部 MCP 不可用则直接读文件/检索），核实完毕后输出严格合法的 JSON（可在顶层 `inspectedRepos` 中列出实际查证的仓库名）。\n")
+		} else {
+			b.WriteString("9. 【多仓库只读代码查证】你拥有本地只读查证权限。请在下方用户指定的仓库路径中做 2~5 次精准只读检索，跨仓库核实上下游接口、入参、字段和调用链（切勿修改任何文件；不要等待人工审批，如外部 MCP 不可用则直接读文件/检索），核实完毕后输出严格合法的 JSON。\n")
+		}
+		intelAppendSplitCodeReposSection(&b, codeMode, codeRepos)
 	}
 	if len(lockedRoles) > 0 {
 		roleLabels := make([]string, 0, len(lockedRoles))
@@ -3410,19 +3638,53 @@ func intelAppendSplitSharedContext(b *strings.Builder, task domain.Task, opts do
 			b.WriteString(ex + "\n")
 		}
 	}
+	if len(opts.RevisionHistory) > 0 {
+		b.WriteString("\n【历史拆单与追问记录】\n")
+		start := 0
+		if len(opts.RevisionHistory) > 6 {
+			start = len(opts.RevisionHistory) - 6
+		}
+		for _, turn := range opts.RevisionHistory[start:] {
+			pTxt := strings.TrimSpace(turn.Prompt)
+			if pTxt == "" {
+				pTxt = "初始拆单"
+			}
+			b.WriteString(fmt.Sprintf("- 第 %d 轮指令：%s\n", turn.Round, intelTruncateRunes(strings.ReplaceAll(pTxt, "\n", " "), 220)))
+			if rTxt := strings.TrimSpace(turn.Rationale); rTxt != "" {
+				b.WriteString("  结论：" + intelTruncateRunes(strings.ReplaceAll(rTxt, "\n", " "), 180) + "\n")
+			}
+			if len(turn.ItemSummaries) > 0 {
+				b.WriteString("  产物：" + strings.Join(turn.ItemSummaries, "；") + "\n")
+			}
+		}
+	}
 	if len(opts.DraftItems) > 0 {
-		b.WriteString("\n【当前已有拆单草稿（请在此基础上定向修订，保留已锁定条目，不要无故推倒重来）】\n")
+		b.WriteString("\n【上一轮拆单结果（请基于此结果按本轮追问定向调整，保留合理部分与已锁定条目，不要无故推倒重来）】\n")
+		if dr := strings.TrimSpace(opts.DraftRationale); dr != "" {
+			b.WriteString("上一轮拆解思路：" + intelTruncateRunes(strings.ReplaceAll(dr, "\n", " "), 260) + "\n")
+		}
 		for i, it := range opts.DraftItems {
 			tag := "可调整"
 			if it.Locked {
 				tag = "已锁定-必须原样保留"
 			}
 			lbl := intelFallbackStr(strings.TrimSpace(it.RoleLabel), intelSplitRoleLabel(it.Role))
-			b.WriteString(fmt.Sprintf("- #%d [%s] [%s] %s：%s\n", i+1, tag, lbl, strings.TrimSpace(it.Title), intelTruncateRunes(strings.ReplaceAll(strings.TrimSpace(it.Description), "\n", " "), 180)))
+			depTxt := ""
+			if it.DependsOnIndex >= 0 && it.DependsOnIndex < len(opts.DraftItems) {
+				depTxt = fmt.Sprintf("（依赖 #%d）", it.DependsOnIndex+1)
+			}
+			b.WriteString(fmt.Sprintf("- #%d [%s] [%s] %s%s：%s\n", i+1, tag, lbl, strings.TrimSpace(it.Title), depTxt, intelTruncateRunes(strings.ReplaceAll(strings.TrimSpace(it.Description), "\n", " "), 220)))
+			if acc := strings.TrimSpace(it.Acceptance); acc != "" {
+				b.WriteString("  验收要点：" + intelTruncateRunes(strings.ReplaceAll(acc, "\n", " "), 140) + "\n")
+			}
 		}
 	}
 	if extra := strings.TrimSpace(opts.ExtraPrompt); extra != "" {
-		b.WriteString("\n【用户补充提示与边界要求（最高优先级）】\n")
+		if len(opts.DraftItems) > 0 {
+			b.WriteString("\n【本轮追问调整指令（最高优先级，必须基于上一轮结果严格落实调整）】\n")
+		} else {
+			b.WriteString("\n【用户补充提示与边界要求（最高优先级）】\n")
+		}
 		b.WriteString(intelTruncateRunes(extra, 2000) + "\n")
 	}
 	b.WriteString("\n原需求标题：" + strings.TrimSpace(task.Title) + "\n")
@@ -3517,8 +3779,9 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 		WorkitemCategory string `json:"workitemCategory"`
 	}
 	var payload struct {
-		Rationale string         `json:"rationale"`
-		Items     []rawSplitItem `json:"items"`
+		Rationale      string         `json:"rationale"`
+		InspectedRepos []string       `json:"inspectedRepos"`
+		Items          []rawSplitItem `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(jsonText), &payload); err != nil {
 		return domain.SubtaskSplitProposal{}, false
@@ -3598,11 +3861,25 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 			rationale = fmt.Sprintf("已按功能模块与执行依赖拆分为 %d 个子任务。", len(clean))
 		}
 	}
+	var inspected []string
+	seenInsp := map[string]bool{}
+	for _, r := range payload.InspectedRepos {
+		r = strings.TrimSpace(r)
+		if r == "" || seenInsp[strings.ToLower(r)] {
+			continue
+		}
+		seenInsp[strings.ToLower(r)] = true
+		inspected = append(inspected, intelTruncateRunes(r, 48))
+		if len(inspected) >= 6 {
+			break
+		}
+	}
 	return domain.SubtaskSplitProposal{
-		TaskID:    taskID,
-		Mode:      mode,
-		Items:     clean,
-		Rationale: rationale,
+		TaskID:         taskID,
+		Mode:           mode,
+		Items:          clean,
+		Rationale:      rationale,
+		InspectedRepos: inspected,
 	}, true
 }
 

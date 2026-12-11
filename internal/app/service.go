@@ -2443,11 +2443,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			ExtraPrompt       string                    `json:"extraPrompt"`
 			LockedRoles       []string                  `json:"lockedRoles"`
 			InspectCode       bool                      `json:"inspectCode"`
+			CodeInspectMode   string                    `json:"codeInspectMode"`
 			RepoPath          string                    `json:"repoPath"`
+			RepoPaths         []string                  `json:"repoPaths"`
 			FilePaths         []string                  `json:"filePaths"`
-			FilePathsExplicit bool                      `json:"filePathsExplicit"`
-			DraftItems        []domain.SubtaskSplitItem `json:"draftItems"`
-			ProjectRules      string                    `json:"projectRules"`
+			FilePathsExplicit bool                       `json:"filePathsExplicit"`
+			DraftItems        []domain.SubtaskSplitItem  `json:"draftItems"`
+			DraftRationale    string                     `json:"draftRationale"`
+			RevisionHistory   []domain.SplitRevisionTurn `json:"revisionHistory"`
+			FreshReset        bool                       `json:"freshReset"`
+			ProjectRules      string                     `json:"projectRules"`
+			Station           string                     `json:"station"`
+			Model             string                     `json:"model"`
+			Effort            string                     `json:"effort"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2462,11 +2470,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			ExtraPrompt:       p.ExtraPrompt,
 			LockedRoles:       p.LockedRoles,
 			InspectCode:       p.InspectCode,
+			CodeInspectMode:   p.CodeInspectMode,
 			RepoPath:          p.RepoPath,
+			RepoPaths:         p.RepoPaths,
 			FilePaths:         p.FilePaths,
 			FilePathsExplicit: p.FilePathsExplicit,
 			DraftItems:        p.DraftItems,
+			DraftRationale:    p.DraftRationale,
+			RevisionHistory:   p.RevisionHistory,
+			FreshReset:        p.FreshReset,
 			ProjectRules:      p.ProjectRules,
+			Station:           p.Station,
+			Model:             p.Model,
+			Effort:            p.Effort,
 		})
 
 	case "applyTaskSplit":

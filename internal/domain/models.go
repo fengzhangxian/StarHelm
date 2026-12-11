@@ -1531,18 +1531,34 @@ type SplitRefFile struct {
 	Source     string `json:"source,omitempty"` // attachment | yunxiao | dida365 | dingtalk
 }
 
+// SplitRevisionTurn records one prior round in a multi-turn AI split refinement session.
+type SplitRevisionTurn struct {
+	Round         int      `json:"round"`
+	Prompt        string   `json:"prompt,omitempty"`
+	Rationale     string   `json:"rationale,omitempty"`
+	ItemSummaries []string `json:"itemSummaries,omitempty"`
+}
+
 // SplitProposalOptions configures AI/rule task splitting with optional user guidance, role locks, files, and read-only code inspection.
 type SplitProposalOptions struct {
-	UseAI        bool               `json:"useAi"`
-	Mode         string             `json:"mode,omitempty"`        // "requirement" | "steps"
-	ExtraPrompt  string             `json:"extraPrompt,omitempty"` // user-provided context, boundaries, or correction guidance
-	LockedRoles  []string           `json:"lockedRoles,omitempty"` // when non-empty, strictly constrain output to these roles
-	InspectCode  bool               `json:"inspectCode,omitempty"` // allow read-only codebase inspection (Read/Grep/Glob) before splitting
-	RepoPath          string             `json:"repoPath,omitempty"`          // optional target code repository for read-only inspection
-	FilePaths         []string           `json:"filePaths,omitempty"`         // optional local files/screenshots attached for split analysis
-	FilePathsExplicit bool               `json:"filePathsExplicit,omitempty"` // when true, strictly use only FilePaths (respecting user removals)
-	DraftItems        []SubtaskSplitItem `json:"draftItems,omitempty"`        // existing draft items for incremental refinement & locked-item preservation
-	ProjectRules string             `json:"projectRules,omitempty"` // optional inline override of project split boundary rules
+	UseAI             bool                `json:"useAi"`
+	Mode              string              `json:"mode,omitempty"`            // "requirement" | "steps"
+	ExtraPrompt       string              `json:"extraPrompt,omitempty"`     // user-provided context, boundaries, or follow-up adjustment guidance
+	LockedRoles       []string            `json:"lockedRoles,omitempty"`     // when non-empty, strictly constrain output to these roles
+	InspectCode       bool                `json:"inspectCode,omitempty"`     // allow read-only codebase inspection (Read/Grep/Glob) before splitting
+	CodeInspectMode   string              `json:"codeInspectMode,omitempty"` // "" | "auto" | "repos"
+	RepoPath          string              `json:"repoPath,omitempty"`        // legacy single target code repository for read-only inspection
+	RepoPaths         []string            `json:"repoPaths,omitempty"`       // multi-selected local code repositories for read-only inspection
+	FilePaths         []string            `json:"filePaths,omitempty"`       // optional local files/screenshots attached for split analysis
+	FilePathsExplicit bool                `json:"filePathsExplicit,omitempty"` // when true, strictly use only FilePaths (respecting user removals)
+	DraftItems        []SubtaskSplitItem  `json:"draftItems,omitempty"`      // existing draft items for incremental refinement & locked-item preservation
+	DraftRationale    string              `json:"draftRationale,omitempty"`  // previous round rationale for multi-turn refinement
+	RevisionHistory   []SplitRevisionTurn `json:"revisionHistory,omitempty"` // previous rounds of split/follow-up turns
+	FreshReset        bool                `json:"freshReset,omitempty"`      // when true, discard previous draft & history and split from scratch
+	ProjectRules      string              `json:"projectRules,omitempty"`    // optional inline override of project split boundary rules
+	Station           string              `json:"station,omitempty"`         // optional agent station override (""/"auto", "claude", "codex", "agy", "cursor", "cloud_ai", "custom:...")
+	Model             string              `json:"model,omitempty"`           // optional model override for the selected station
+	Effort            string              `json:"effort,omitempty"`          // optional reasoning effort ("low" | "medium" | "high")
 }
 
 // SubtaskSplitProposal holds an AI-generated split plan for a coarse task or product requirement.
@@ -1553,8 +1569,12 @@ type SubtaskSplitProposal struct {
 	Rationale          string                         `json:"rationale,omitempty"`
 	Warnings           []string                       `json:"warnings,omitempty"`
 	Engine             string                         `json:"engine"`
+	Station            string                         `json:"station,omitempty"`
+	Model              string                         `json:"model,omitempty"`
+	Effort             string                         `json:"effort,omitempty"`
 	RepoPath           string                         `json:"repoPath,omitempty"`
 	CodeInspected      bool                           `json:"codeInspected,omitempty"`
+	InspectedRepos     []string                       `json:"inspectedRepos,omitempty"`
 	SyncedCommentCount int                            `json:"syncedCommentCount,omitempty"`
 	AutoRefFiles       []SplitRefFile                 `json:"autoRefFiles,omitempty"`
 	ProjectRuleKey     string                         `json:"projectRuleKey,omitempty"`

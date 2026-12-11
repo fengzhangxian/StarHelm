@@ -188,7 +188,15 @@
     splitExtraPrompt: '',
     splitLockedRoles: [],
     splitInspectCode: true,
+    splitCodeInspectMode: '',
     splitRepoPath: '',
+    splitRepoPaths: [],
+    splitRepoPickerOpen: false,
+    splitRepoSearch: '',
+    splitStation: '',
+    splitModel: '',
+    splitEffort: '',
+    splitHistory: [],
     splitFiles: [],
     splitRemovedFilePaths: [],
     splitRulesOpen: false,
@@ -1792,6 +1800,127 @@
     });
   }
 
+  const SPLIT_AI_PREFS_KEY = 'starhelm.splitAiPrefs.v1';
+
+  function loadSplitAiPrefs() {
+    try {
+      const raw = localStorage.getItem(SPLIT_AI_PREFS_KEY);
+      if (!raw) return { station: '', model: '', effort: '' };
+      const p = JSON.parse(raw);
+      return {
+        station: typeof p?.station === 'string' ? p.station : '',
+        model: typeof p?.model === 'string' ? p.model : '',
+        effort: typeof p?.effort === 'string' ? p.effort : '',
+      };
+    } catch {
+      return { station: '', model: '', effort: '' };
+    }
+  }
+
+  function saveSplitAiPrefs() {
+    try {
+      localStorage.setItem(SPLIT_AI_PREFS_KEY, JSON.stringify({
+        station: S.splitStation || '',
+        model: S.splitModel || '',
+        effort: S.splitEffort || '',
+      }));
+    } catch {}
+  }
+
+  function getSplitHelperStations() {
+    const snap = C()?.ui?.snap;
+    const all = Array.isArray(snap?.stations) ? snap.stations : [];
+    const allowedBuiltin = new Set(['claude', 'codex', 'agy', 'cursor', 'deepseek_harness', 'cloud_ai']);
+    const list = [];
+    const seen = new Set();
+    for (const st of all) {
+      if (!st || !st.id || !st.ready) continue;
+      const id = String(st.id);
+      if (!allowedBuiltin.has(id) && !id.startsWith('custom:')) continue;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      list.push(st);
+    }
+    return list;
+  }
+
+  function getSplitModelsForStation(stationId) {
+    const snap = C()?.ui?.snap;
+    const stations = Array.isArray(snap?.stations) ? snap.stations : [];
+    const ov = snap?.settings?.stationOverrides?.[stationId];
+    const st = stations.find(s => s && String(s.id) === String(stationId));
+    const models = [];
+    const seen = new Set();
+    const pushM = m => {
+      const s = String(m || '').trim();
+      if (!s || seen.has(s.toLowerCase())) return;
+      seen.add(s.toLowerCase());
+      models.push(s);
+    };
+    if (ov?.defaultModel) pushM(ov.defaultModel);
+    if (Array.isArray(st?.availableModels)) st.availableModels.forEach(pushM);
+    if (String(stationId || '').startsWith('custom:')) {
+      const cid = String(stationId).slice('custom:'.length);
+      const ca = (snap?.settings?.customAgents || []).find(a => a && a.id === cid);
+      if (ca?.model) pushM(ca.model);
+    }
+    if (stationId === 'cloud_ai' && snap?.settings?.cloudAiModel) {
+      pushM(snap.settings.cloudAiModel);
+    }
+    return models;
+  }
+
+  function splitStationSupportsEffort(stationId) {
+    const id = String(stationId || '');
+    return id === '' || id === 'claude' || id === 'codex' || id === 'agy';
+  }
+
+  function collectSplitRepoCandidates(task) {
+    const cfgRepos = Array.isArray(C()?.ui?.snap?.settings?.repos) ? C().ui.snap.settings.repos.filter(r => r && r.path) : [];
+    const seen = new Set();
+    const list = [];
+    const add = (p, label, isCurrent) => {
+      const clean = String(p || '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      const shortLbl = String(label || '').trim() || clean.replace(/\\/g, '/').split('/').pop() || clean;
+      list.push({ path: clean, label: shortLbl, isCurrent: Boolean(isCurrent) });
+    };
+    if (task?.workspacePath) add(task.workspacePath, task.repoLabel || '', true);
+    if (task?.repoPath) add(task.repoPath, task.repoLabel || '', true);
+    cfgRepos.forEach(r => add(r.path, r.name || '', false));
+    (S.splitRepoPaths || []).forEach(p => add(p, '', false));
+    return list;
+  }
+
+  function renderSplitRepoChipsInner(task) {
+    const candidates = collectSplitRepoCandidates(task);
+    const q = String(S.splitRepoSearch || '').trim().toLowerCase();
+    const filtered = q
+      ? candidates.filter(c => c.label.toLowerCase().includes(q) || c.path.toLowerCase().includes(q))
+      : candidates;
+    const selectedSet = new Set((S.splitRepoPaths || []).map(p => String(p || '').toLowerCase()));
+    if (!filtered.length) {
+      return '<div class="sm-muted" style="font-size:11px;padding:6px 4px">没有匹配的本地仓库</div>';
+    }
+    return filtered.map(c => {
+      const active = S.splitCodeInspectMode === 'repos' && selectedSet.has(c.path.toLowerCase());
+      return `<button type="button" class="sm-split-repo-chip${active ? ' active' : ''}" data-sm-split-toggle-repo="${esc(c.path)}" title="${esc(c.path)}"${S.splitLoading ? ' disabled' : ''}>${active ? '<span class="sm-split-repo-chk">✓</span>' : ''}<span>${esc(c.label)}</span>${c.isCurrent ? '<span class="sm-split-repo-cur">当前</span>' : ''}</button>`;
+    }).join('');
+  }
+
+  function rerenderSplitRepoGrid() {
+    const grid = $('#taskSplitModal .sm-split-repos-grid');
+    if (!grid) return;
+    grid.innerHTML = renderSplitRepoChipsInner(getTaskById(S.splitTaskId));
+  }
+
+  function cloneSplitItemsSnapshot(items) {
+    return (Array.isArray(items) ? items : []).map(it => ({ ...it }));
+  }
+
   function saveSplitDraftForCurrentTask() {
     if (!S.splitTaskId) return;
     S.splitDrafts[S.splitTaskId] = {
@@ -1801,7 +1930,13 @@
       extraPrompt: S.splitExtraPrompt,
       lockedRoles: [...(S.splitLockedRoles || [])],
       inspectCode: Boolean(S.splitInspectCode),
+      codeInspectMode: S.splitCodeInspectMode || '',
       repoPath: S.splitRepoPath || '',
+      repoPaths: [...(S.splitRepoPaths || [])],
+      station: S.splitStation || '',
+      model: S.splitModel || '',
+      effort: S.splitEffort || '',
+      history: (S.splitHistory || []).map(h => ({ ...h })),
       files: [...(S.splitFiles || [])],
       removedFilePaths: [...(S.splitRemovedFilePaths || [])],
       projectRuleKey: S.splitProjectRuleKey || '',
@@ -1887,10 +2022,14 @@
     const isSplitChild = Boolean(C()?.getTaskSplitOrigin?.(t));
     const savedDefaults = prop?.savedRoleAssignees && typeof prop.savedRoleAssignees === 'object' ? Object.entries(prop.savedRoleAssignees).filter(([, v]) => v && (v.name || v.id)) : [];
     const stats = computeSplitFooterStats();
-    const cfgRepos = Array.isArray(C()?.ui?.snap?.settings?.repos) ? C().ui.snap.settings.repos.filter(r => r && r.path) : [];
-    const hasRepos = Boolean(S.splitRepoPath || t?.repoPath || t?.workspacePath || cfgRepos.length > 0);
+    const repoCandidates = collectSplitRepoCandidates(t);
+    const hasRepos = repoCandidates.length > 0;
     const lockedSet = new Set(S.splitLockedRoles || []);
     const hasResults = S.splitItems.length > 0;
+    const helperStations = getSplitHelperStations();
+    const curStationObj = helperStations.find(st => String(st.id) === String(S.splitStation || ''));
+    const curModels = getSplitModelsForStation(S.splitStation || '');
+    const showEffort = splitStationSupportsEffort(S.splitStation || '');
 
     const syncMetaParts = [`成员 ${members.length} 人`];
     if (prop?.syncedCommentCount > 0) syncMetaParts.push(`已同步 ${prop.syncedCommentCount} 条评论`);
@@ -1923,22 +2062,42 @@
       ? `<div class="sm-split-existing">当前原需求已拆过 <strong>${existingChildren.length}</strong> 条子单（${existingChildren.slice(0, 3).map(c => esc((c.roleLabel ? `[${c.roleLabel}] ` : '') + (c.yunxiaoSerial || c.title))).join('、')}${existingChildren.length > 3 ? ' 等' : ''}），本次新增将自动避重。</div>`
       : '';
 
-    const repoOptsHtml = (() => {
-      const seen = new Set();
-      const opts = [];
-      const addRepo = (p, label) => {
-        const clean = String(p || '').trim();
-        if (!clean || seen.has(clean.toLowerCase())) return;
-        seen.add(clean.toLowerCase());
-        const shortLbl = label || clean.replace(/\\/g, '/').split('/').pop() || clean;
-        opts.push({ path: clean, label: shortLbl });
-      };
-      if (S.splitRepoPath) addRepo(S.splitRepoPath, '');
-      if (t?.workspacePath) addRepo(t.workspacePath, t.repoLabel || '');
-      if (t?.repoPath) addRepo(t.repoPath, t.repoLabel || '');
-      cfgRepos.forEach(r => addRepo(r.path, r.name || ''));
-      return opts.map(o => `<option value="${esc(o.path)}"${String(S.splitRepoPath || '') === o.path ? ' selected' : ''}>${esc(o.label)}</option>`).join('');
-    })();
+    const repoNameByPath = new Map(repoCandidates.map(c => [c.path.toLowerCase(), c.label]));
+    const selectedRepoNames = (S.splitRepoPaths || []).map(p => repoNameByPath.get(String(p || '').toLowerCase()) || String(p || '').replace(/\\/g, '/').split('/').pop() || p);
+    const codeInspectReady = S.splitCodeInspectMode === 'auto' || (S.splitCodeInspectMode === 'repos' && selectedRepoNames.length > 0);
+    const repoTriggerLabel = S.splitCodeInspectMode === 'auto'
+      ? '✦ AI 自动识别'
+      : (selectedRepoNames.length > 0
+        ? (selectedRepoNames.length <= 2
+          ? `已选 ${selectedRepoNames.length} 仓：${selectedRepoNames.join('、')}`
+          : `已选 ${selectedRepoNames.length} 仓：${selectedRepoNames.slice(0, 2).join('、')} 等`)
+        : '选择查证仓库 / 自动识别（必选）');
+
+    const repoPickerHtml = hasRepos && S.splitInspectCode && S.splitRepoPickerOpen
+      ? `<div class="sm-split-repos-box">
+          <div class="sm-split-repos-hd">
+            <button type="button" class="sm-split-auto-chip${S.splitCodeInspectMode === 'auto' ? ' active' : ''}" data-sm-split-code-mode="auto"${S.splitLoading ? ' disabled' : ''}>✦ AI 自动识别</button>
+            <input type="text" class="native-input sm-split-repo-search" data-sm-split-repo-search="1" value="${esc(S.splitRepoSearch || '')}" placeholder="搜索仓库（可多选）…" />
+            ${selectedRepoNames.length > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-clear-repos="1"${S.splitLoading ? ' disabled' : ''}>清空 (${selectedRepoNames.length})</button>` : ''}
+            <button type="button" class="btn sm-mini-btn" data-sm-split-toggle-repos="1">完成</button>
+          </div>
+          <div class="sm-split-repos-grid">${renderSplitRepoChipsInner(t)}</div>
+        </div>`
+      : '';
+
+    const turnsBarHtml = hasResults && (S.splitHistory || []).length > 0
+      ? `<div class="sm-split-turns-bar">
+          <div class="sm-split-turns-list">
+            <span class="sm-split-ctrl-lbl">调整轮次</span>
+            ${S.splitHistory.map((h, hIdx) => {
+              const isLatest = hIdx === S.splitHistory.length - 1;
+              const tip = h.prompt ? `第 ${h.round} 轮：${h.prompt}` : `第 ${h.round} 轮：初始拆单`;
+              return `<button type="button" class="sm-split-turn-pill${isLatest ? ' active' : ''}" data-sm-split-restore-round="${hIdx}" title="${esc(tip)}"${S.splitLoading ? ' disabled' : ''}>第 ${h.round} 轮${h.prompt ? ` · ${esc(h.prompt.length > 12 ? h.prompt.slice(0, 12) + '…' : h.prompt)}` : ''}</button>`;
+            }).join('')}
+          </div>
+          <button type="button" class="sm-split-role-clear" data-sm-split-clear-results="1" title="清空当前拆解结果，回到初始状态重新填写"${S.splitLoading ? ' disabled' : ''}>清空结果</button>
+        </div>`
+      : '';
 
     const filesHtml = (S.splitFiles || []).length
       ? `<div class="sm-split-files-strip">
@@ -1974,7 +2133,41 @@
             ${lockedSet.size > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-lock-clear="1"${S.splitLoading ? ' disabled' : ''}>自动判断</button>` : '<span class="sm-muted" style="font-size:11px">未选则由 AI 判断</span>'}
           </div>
         </div>` : ''}
-        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="2" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入微调/纠偏要求（已锁定子单会原样保留，支持粘贴截图或拖入文件）' : '补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件）'}"${S.splitLoading ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
+        <div class="sm-split-engine-row">
+          <label class="sm-split-ctrl">
+            <span>工位</span>
+            <select class="native-sel sm-split-station-sel" data-sm-split-station="1"${S.splitLoading ? ' disabled' : ''}>
+              <option value=""${!S.splitStation ? ' selected' : ''}>自动（跟随默认）</option>
+              ${helperStations.map(st => `<option value="${esc(st.id)}"${String(S.splitStation || '') === String(st.id) ? ' selected' : ''}>${esc(st.name || st.id)}</option>`).join('')}
+              ${S.splitStation && !curStationObj ? `<option value="${esc(S.splitStation)}" selected>${esc(S.splitStation)}</option>` : ''}
+            </select>
+          </label>
+          <label class="sm-split-ctrl">
+            <span>模型</span>
+            <input type="text" class="native-input sm-split-model-inp" list="smSplitModelList" data-sm-split-model="1" value="${esc(S.splitModel || '')}" placeholder="${curModels.length ? esc(curModels[0]) : '工位默认'}"${S.splitLoading ? ' disabled' : ''} />
+            <datalist id="smSplitModelList">${curModels.map(m => `<option value="${esc(m)}"></option>`).join('')}</datalist>
+          </label>
+          ${showEffort ? `
+          <label class="sm-split-ctrl">
+            <span>思考</span>
+            <select class="native-sel sm-split-effort-sel" data-sm-split-effort="1"${S.splitLoading ? ' disabled' : ''}>
+              <option value=""${!S.splitEffort ? ' selected' : ''}>默认</option>
+              <option value="low"${S.splitEffort === 'low' ? ' selected' : ''}>低</option>
+              <option value="medium"${S.splitEffort === 'medium' ? ' selected' : ''}>中</option>
+              <option value="high"${S.splitEffort === 'high' ? ' selected' : ''}>高</option>
+            </select>
+          </label>` : ''}
+          ${hasRepos ? `
+          <span class="sm-split-sep"></span>
+          <label class="sm-split-chk" title="拆单前只读核查本地代码与调用链，不修改代码">
+            <input type="checkbox" data-sm-split-inspect-code="1"${S.splitInspectCode ? ' checked' : ''}${S.splitLoading ? ' disabled' : ''} />
+            <span>读代码查证</span>
+          </label>
+          ${S.splitInspectCode ? `<button type="button" class="sm-split-repo-trigger${codeInspectReady ? ' is-ready' : ' is-required'}${S.splitRepoPickerOpen ? ' is-open' : ''}" data-sm-split-toggle-repos="1"${S.splitLoading ? ' disabled' : ''}><span>${esc(repoTriggerLabel)}</span><span class="sm-split-caret">▾</span></button>` : ''}` : ''}
+        </div>
+        ${repoPickerHtml}
+        ${turnsBarHtml}
+        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="2" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入追问或调整意见，基于当前结果继续修改（如：去掉 APP、合并第 1 和 2 条、补充缓存改造；Ctrl+Enter 发送）' : '补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件，Ctrl+Enter 执行）'}"${S.splitLoading ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
         ${filesHtml}
         ${rulesDrawerHtml}
         <div class="sm-split-composer-bar">
@@ -1982,16 +2175,11 @@
             <input type="file" id="smSplitFilePicker" multiple style="display:none" />
             <button type="button" class="btn sm-mini-btn" data-sm-split-pick-file="1"${S.splitLoading ? ' disabled' : ''}>📎 文件 / 截图</button>
             <button type="button" class="btn sm-mini-btn${S.splitRulesOpen ? ' active' : ''}" data-sm-split-toggle-rules="1" title="配置当前项目的团队分工与拆单红线"${S.splitLoading ? ' disabled' : ''}>${hasRulesSaved ? '<i class="s-dot ok" style="margin-right:4px"></i>' : ''}分工规则</button>
-            ${hasRepos ? `
-            <label class="sm-split-chk" title="拆单前只读检索本地代码核实接口与调用链，不修改代码">
-              <input type="checkbox" data-sm-split-inspect-code="1"${S.splitInspectCode ? ' checked' : ''}${S.splitLoading ? ' disabled' : ''} />
-              <span>读代码查证</span>
-            </label>
-            ${S.splitInspectCode && repoOptsHtml ? `<select class="native-sel sm-split-repo-sel" data-sm-split-repo="1"${S.splitLoading ? ' disabled' : ''}>${repoOptsHtml}</select>` : ''}` : ''}
           </div>
           <div class="sm-split-composer-right">
             <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule" title="按规则快速拆解"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.zap}<span>规则拆</span></button>
-            <button type="button" class="btn primary sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>${S.splitLoading ? '拆解中…' : (hasResults ? (lockedItemCount > 0 ? `增量重拆 (保 ${lockedItemCount} 条)` : 'AI 重拆') : '开始 AI 拆单')}</span></button>
+            ${hasResults ? `<button type="button" class="btn sm-mini-btn" data-sm-split-reset-ai="1" title="放弃当前拆单结果和追问记录，从头重新 AI 拆单"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.undo}<span>放弃重拆</span></button>` : ''}
+            <button type="button" class="btn primary sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>${S.splitLoading ? '拆解中…' : (hasResults ? (lockedItemCount > 0 ? `追问调整 (保 ${lockedItemCount} 条)` : '追问调整') : '开始 AI 拆单')}</span></button>
           </div>
         </div>
       </div>`;
@@ -2017,8 +2205,13 @@
         ? `<div class="sm-split-audit-strip">${prop.warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>`
         : '';
 
+      const inspectedTag = prop?.codeInspected
+        ? (Array.isArray(prop.inspectedRepos) && prop.inspectedRepos.length
+          ? ` · 已查代码: ${prop.inspectedRepos.join('、')}`
+          : ' · 已查代码')
+        : '';
       resultsHtml = `
-        ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(prop.engine || 'AI')}${prop.codeInspected ? ' · 已查代码' : ''})</span></div>` : ''}
+        ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc((prop.engine || 'AI') + inspectedTag)})</span></div>` : ''}
         ${auditWarningsHtml}
         ${selfOnlyBanner}
         <div class="sm-split-list">
@@ -2290,34 +2483,63 @@
     }
   }
 
-  async function fetchSplitProposal(taskId, useAi, mode) {
+  async function fetchSplitProposal(taskId, useAi, mode, opts = {}) {
+    const freshReset = Boolean(opts.freshReset);
+    const task = getTaskById(taskId);
+    const hasRepos = collectSplitRepoCandidates(task).length > 0;
+    if (useAi && S.splitInspectCode && hasRepos) {
+      const hasValidChoice = S.splitCodeInspectMode === 'auto' || (S.splitCodeInspectMode === 'repos' && (S.splitRepoPaths || []).length > 0);
+      if (!hasValidChoice) {
+        S.splitRepoPickerOpen = true;
+        renderTaskSplitModal();
+        toast('开启读代码查证时，请选择「AI 自动识别」或至少勾选 1 个本地代码仓库', 'warn');
+        return;
+      }
+    }
     const seq = ++S.splitSeq;
     const prevMode = S.splitMode;
     S.splitLoading = true;
+    S.splitRepoPickerOpen = false;
     if (mode) S.splitMode = mode;
     const effectiveMode = S.splitMode || mode || '';
     const filePaths = (S.splitFiles || []).map(f => f.storedPath).filter(Boolean);
+    const usedPrompt = String(S.splitExtraPrompt || '').trim();
+    const revisionHistory = (!freshReset && Array.isArray(S.splitHistory))
+      ? S.splitHistory.slice(-6).map(h => ({
+          round: h.round,
+          prompt: h.prompt || '',
+          rationale: h.proposal?.rationale || '',
+          itemSummaries: (h.items || []).slice(0, 6).map(it => `[${it.roleLabel || splitRoleMeta(it.role).label}] ${it.title || ''}`),
+        }))
+      : [];
     renderTaskSplitModal();
     try {
       const prop = await callBackend('splitTaskProposal', {
         taskId,
         useAi,
         mode: effectiveMode,
-        extraPrompt: S.splitExtraPrompt || '',
+        extraPrompt: usedPrompt,
         lockedRoles: effectiveMode === 'steps' ? [] : (S.splitLockedRoles || []),
         inspectCode: Boolean(S.splitInspectCode),
-        repoPath: S.splitRepoPath || '',
+        codeInspectMode: S.splitInspectCode ? (S.splitCodeInspectMode || '') : '',
+        repoPath: (S.splitInspectCode && S.splitCodeInspectMode === 'repos' && S.splitRepoPaths?.length) ? S.splitRepoPaths[0] : '',
+        repoPaths: (S.splitInspectCode && S.splitCodeInspectMode === 'repos') ? (S.splitRepoPaths || []) : [],
         filePaths,
         filePathsExplicit: true,
-        draftItems: S.splitItems.length ? S.splitItems : [],
+        draftItems: (!freshReset && S.splitItems.length) ? S.splitItems : [],
+        draftRationale: (!freshReset && S.splitItems.length) ? (S.splitProposal?.rationale || '') : '',
+        revisionHistory,
+        freshReset,
         projectRules: S.splitProjectRulesDraft || '',
+        station: S.splitStation || '',
+        model: S.splitModel || '',
+        effort: S.splitEffort || '',
       });
       if (S.splitSeq !== seq) return;
       S.splitProposal = prop;
       S.splitMode = prop?.mode || mode || 'requirement';
-      if (prop?.repoPath && !S.splitRepoPath) S.splitRepoPath = prop.repoPath;
       if (prop?.projectRuleKey) S.splitProjectRuleKey = prop.projectRuleKey;
-      S.splitItems = (prop?.items || []).map(it => {
+      const nextItems = (prop?.items || []).map(it => {
         const rm = splitRoleMeta(it.role);
         const ownerScope = it.ownerScope || rm.owner;
         const createYunxiao = Boolean(it.createYunxiao && prop?.canCreateYunxiao);
@@ -2345,6 +2567,19 @@
           workitemTypeName: it.workitemTypeName || '',
         };
       });
+      S.splitItems = nextItems;
+      if (freshReset || !Array.isArray(S.splitHistory)) {
+        S.splitHistory = [];
+      }
+      S.splitHistory.push({
+        round: S.splitHistory.length + 1,
+        prompt: usedPrompt,
+        proposal: { ...prop },
+        items: cloneSplitItemsSnapshot(nextItems),
+      });
+      if (S.splitHistory.length > 10) S.splitHistory = S.splitHistory.slice(-10);
+      // Clear prompt box after applying so user can immediately enter the next follow-up adjustment.
+      S.splitExtraPrompt = '';
       saveSplitDraftForCurrentTask();
     } catch (err) {
       if (S.splitSeq === seq) {
@@ -2364,6 +2599,7 @@
     S.splitTaskId = taskId;
     const t = getTaskById(taskId);
     const draft = S.splitDrafts[taskId];
+    const aiPrefs = loadSplitAiPrefs();
     if (draft) {
       S.splitMode = draft.mode || 'requirement';
       S.splitProposal = draft.proposal || null;
@@ -2371,7 +2607,15 @@
       S.splitExtraPrompt = draft.extraPrompt || '';
       S.splitLockedRoles = Array.isArray(draft.lockedRoles) ? [...draft.lockedRoles] : [];
       S.splitInspectCode = draft.inspectCode !== false;
-      S.splitRepoPath = draft.repoPath || t?.workspacePath || t?.repoPath || '';
+      S.splitCodeInspectMode = draft.codeInspectMode || '';
+      S.splitRepoPath = draft.repoPath || '';
+      S.splitRepoPaths = Array.isArray(draft.repoPaths) ? [...draft.repoPaths] : [];
+      S.splitRepoPickerOpen = false;
+      S.splitRepoSearch = '';
+      S.splitStation = typeof draft.station === 'string' ? draft.station : aiPrefs.station;
+      S.splitModel = typeof draft.model === 'string' ? draft.model : aiPrefs.model;
+      S.splitEffort = typeof draft.effort === 'string' ? draft.effort : aiPrefs.effort;
+      S.splitHistory = Array.isArray(draft.history) ? draft.history.map(h => ({ ...h })) : [];
       S.splitFiles = Array.isArray(draft.files) ? [...draft.files] : [];
       S.splitRemovedFilePaths = Array.isArray(draft.removedFilePaths) ? [...draft.removedFilePaths] : [];
       S.splitProjectRuleKey = draft.projectRuleKey || '';
@@ -2384,7 +2628,16 @@
       S.splitExtraPrompt = '';
       S.splitLockedRoles = [];
       S.splitInspectCode = true;
-      S.splitRepoPath = t?.workspacePath || t?.repoPath || '';
+      // Require explicit user choice ("AI 自动识别" or 1+ repos) when opening fresh task split.
+      S.splitCodeInspectMode = '';
+      S.splitRepoPath = '';
+      S.splitRepoPaths = [];
+      S.splitRepoPickerOpen = false;
+      S.splitRepoSearch = '';
+      S.splitStation = aiPrefs.station;
+      S.splitModel = aiPrefs.model;
+      S.splitEffort = aiPrefs.effort;
+      S.splitHistory = [];
       S.splitRemovedFilePaths = [];
       S.splitProjectRuleKey = '';
       S.splitProjectRulesDraft = '';
@@ -4266,6 +4519,87 @@
       }
       return;
     }
+    if (target.closest('[data-sm-split-toggle-repos]')) {
+      S.splitRepoPickerOpen = !S.splitRepoPickerOpen;
+      renderTaskSplitModal();
+      return;
+    }
+    const codeModeBtn = target.closest('[data-sm-split-code-mode]');
+    if (codeModeBtn) {
+      const m = codeModeBtn.dataset.smSplitCodeMode;
+      if (m === 'auto') {
+        S.splitCodeInspectMode = 'auto';
+        S.splitRepoPaths = [];
+        S.splitRepoPickerOpen = false;
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+      }
+      return;
+    }
+    const toggleRepoBtn = target.closest('[data-sm-split-toggle-repo]');
+    if (toggleRepoBtn) {
+      const p = toggleRepoBtn.dataset.smSplitToggleRepo || '';
+      if (p) {
+        if (S.splitCodeInspectMode !== 'repos') {
+          S.splitCodeInspectMode = 'repos';
+          S.splitRepoPaths = [];
+        }
+        const low = p.toLowerCase();
+        const idx = (S.splitRepoPaths || []).findIndex(x => String(x || '').toLowerCase() === low);
+        if (idx >= 0) {
+          S.splitRepoPaths.splice(idx, 1);
+          if (!S.splitRepoPaths.length) S.splitCodeInspectMode = '';
+        } else {
+          S.splitRepoPaths.push(p);
+        }
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+      }
+      return;
+    }
+    if (target.closest('[data-sm-split-clear-repos]')) {
+      S.splitRepoPaths = [];
+      if (S.splitCodeInspectMode === 'repos') S.splitCodeInspectMode = '';
+      saveSplitDraftForCurrentTask();
+      renderTaskSplitModal();
+      return;
+    }
+    const restoreRoundBtn = target.closest('[data-sm-split-restore-round]');
+    if (restoreRoundBtn) {
+      const idx = Number(restoreRoundBtn.dataset.smSplitRestoreRound);
+      const snap = (S.splitHistory || [])[idx];
+      if (snap) {
+        S.splitProposal = snap.proposal ? { ...snap.proposal } : S.splitProposal;
+        S.splitItems = cloneSplitItemsSnapshot(snap.items);
+        S.splitHistory = S.splitHistory.slice(0, idx + 1);
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+        toast(`已切回第 ${snap.round} 轮拆单结果`);
+      }
+      return;
+    }
+    if (target.closest('[data-sm-split-clear-results]')) {
+      S.splitItems = [];
+      S.splitHistory = [];
+      if (S.splitProposal) {
+        S.splitProposal = {
+          ...S.splitProposal,
+          items: [],
+          rationale: '',
+          warnings: [],
+          codeInspected: false,
+          inspectedRepos: [],
+        };
+      }
+      saveSplitDraftForCurrentTask();
+      renderTaskSplitModal();
+      toast('已清空当前拆解结果');
+      return;
+    }
+    if (target.closest('[data-sm-split-reset-ai]') && S.splitTaskId) {
+      await fetchSplitProposal(S.splitTaskId, true, S.splitMode || '', { freshReset: true });
+      return;
+    }
     const regenBtn = target.closest('[data-sm-split-regen]');
     if (regenBtn && S.splitTaskId) {
       await fetchSplitProposal(S.splitTaskId, regenBtn.dataset.smSplitRegen === 'ai', S.splitMode || '');
@@ -5017,6 +5351,17 @@
       rerenderReleaseCenterIfOpen();
       return;
     }
+    if (t.matches('[data-sm-split-repo-search]')) {
+      S.splitRepoSearch = t.value;
+      rerenderSplitRepoGrid();
+      return;
+    }
+    if (t.matches('[data-sm-split-model]')) {
+      S.splitModel = t.value.trim();
+      saveSplitAiPrefs();
+      saveSplitDraftForCurrentTask();
+      return;
+    }
     if (t.matches('[data-sm-split-rules-input]')) {
       S.splitProjectRulesDraft = t.value;
       saveSplitDraftForCurrentTask();
@@ -5141,15 +5486,29 @@
       return;
     }
 
-    if (t.matches('[data-sm-split-inspect-code]')) {
-      S.splitInspectCode = Boolean(t.checked);
+    if (t.matches('[data-sm-split-station]')) {
+      const nextSt = t.value || '';
+      S.splitStation = nextSt;
+      const nextModels = getSplitModelsForStation(nextSt);
+      if (S.splitModel && nextModels.length && !nextModels.some(m => m.toLowerCase() === S.splitModel.toLowerCase())) {
+        S.splitModel = '';
+      }
+      saveSplitAiPrefs();
       saveSplitDraftForCurrentTask();
       renderTaskSplitModal();
       return;
     }
-    if (t.matches('[data-sm-split-repo]')) {
-      S.splitRepoPath = t.value || '';
+    if (t.matches('[data-sm-split-effort]')) {
+      S.splitEffort = t.value || '';
+      saveSplitAiPrefs();
       saveSplitDraftForCurrentTask();
+      return;
+    }
+    if (t.matches('[data-sm-split-inspect-code]')) {
+      S.splitInspectCode = Boolean(t.checked);
+      if (!S.splitInspectCode) S.splitRepoPickerOpen = false;
+      saveSplitDraftForCurrentTask();
+      renderTaskSplitModal();
       return;
     }
     if (t.matches('[data-sm-split-field="dependsOnIndex"]')) {
@@ -5315,6 +5674,13 @@
     if (e.isComposing || e.keyCode === 229) return;
     const core = C();
     const topModal = core?.getTopOpenModal ? core.getTopOpenModal() : null;
+
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && e.target?.id === 'smSplitExtraPrompt' && S.splitTaskId && !S.splitLoading) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      fetchSplitProposal(S.splitTaskId, true, S.splitMode || '');
+      return;
+    }
 
     // Enhanced Command Palette navigation
     const cmdModal = $('#cmdModal');

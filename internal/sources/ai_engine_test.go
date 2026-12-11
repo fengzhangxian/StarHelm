@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,5 +78,49 @@ func TestUnifiedHelperAIPolishAndTriageWithCustomAgents(t *testing.T) {
 	}
 	if dec.Action != "create" || dec.Title != "排查登录超时" || !strings.Contains(engine, "研判 Claude") {
 		t.Fatalf("unexpected triage decision: dec=%+v engine=%q", dec, engine)
+	}
+}
+
+func TestCodexHeadlessArgsApprovalNeverMultiRepoAndModelOverride(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	imgFile := filepath.Join(dirA, "shot.png")
+	if err := os.WriteFile(imgFile, []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	args, wd := buildCodexHeadlessArgs(HelperAIOptions{
+		Model:              "gpt-6.2-sol",
+		Effort:             "high",
+		WorkDir:            dirA,
+		AllowReadOnlyTools: true,
+		AddDirs:            []string{dirA, dirB},
+		ImagePaths:         []string{imgFile},
+	}, false)
+	if wd != dirA {
+		t.Fatalf("expected validWorkDir=%q, got %q", dirA, wd)
+	}
+	for _, want := range []string{
+		"exec", "--skip-git-repo-check", "--ephemeral",
+		"-s", "read-only",
+		"-c", `approval_policy="never"`,
+		"-c", "features.hooks=false",
+		"-m", "gpt-6.2-sol",
+		"-c", `model_reasoning_effort="high"`,
+		"-C", dirA,
+		"--add-dir", dirB,
+		"-i", imgFile,
+	} {
+		if !slices.Contains(args, want) {
+			t.Fatalf("expected codex args to contain %q, got %v", want, args)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		env := codexSandboxSafeEnv()
+		for _, kv := range env {
+			if strings.HasPrefix(strings.ToUpper(kv), "PATH=") && strings.Contains(strings.ToLower(kv), `microsoft\windowsapps`) {
+				t.Fatalf("expected WindowsApps stripped from codex sandbox PATH, got %s", kv)
+			}
+		}
 	}
 }

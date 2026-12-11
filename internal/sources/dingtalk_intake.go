@@ -49,6 +49,10 @@ func allowBackgroundCLICall() bool {
 // runOfficialAgyPrompt invokes Google Antigravity CLI via its official documented headless stream-json protocol
 // (`agy --input-format stream-json --output-format stream-json --mode plan --disable-slash-commands`) and extracts result.response.
 func runOfficialAgyPrompt(ctx context.Context, agyPath, prompt string) (string, error) {
+	return runOfficialAgyPromptWithOptions(ctx, agyPath, prompt, HelperAIOptions{})
+}
+
+func runOfficialAgyPromptWithOptions(ctx context.Context, agyPath, prompt string, opts HelperAIOptions) (string, error) {
 	payload, err := json.Marshal(map[string]any{
 		"event":   "user",
 		"message": map[string]any{"content": prompt},
@@ -56,14 +60,35 @@ func runOfficialAgyPrompt(ctx context.Context, agyPath, prompt string) (string, 
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.CommandContext(ctx, agyPath,
+	effort := strings.ToLower(strings.TrimSpace(opts.Effort))
+	if effort != "low" && effort != "medium" && effort != "high" {
+		if opts.AllowReadOnlyTools {
+			effort = "medium"
+		} else {
+			effort = "low"
+		}
+	}
+	args := []string{
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--mode", "plan",
-		"--effort", "low",
+		"--effort", effort,
 		"--disable-slash-commands",
 		"--settings", `{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)"]}}`,
-	)
+	}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		args = append(args, "--model", m)
+	}
+	cmd := exec.CommandContext(ctx, agyPath, args...)
+	wd := strings.TrimSpace(opts.WorkDir)
+	if wd == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		wd = strings.TrimSpace(opts.AddDirs[0])
+	}
+	if wd != "" {
+		if fi, stErr := os.Stat(wd); stErr == nil && fi.IsDir() {
+			cmd.Dir = wd
+		}
+	}
 	cmd.Stdin = bytes.NewReader(append(payload, '\n'))
 	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.Output()
@@ -1547,6 +1572,9 @@ func runClaudeHeadlessPromptWithOptions(ctx context.Context, claudePath, prompt 
 		"--no-session-persistence",
 		"--disable-slash-commands",
 	}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		args = append(args, "--model", m)
+	}
 	if opts.AllowReadOnlyTools {
 		args = append(args,
 			"--permission-mode", "plan",
@@ -1589,6 +1617,9 @@ func runClaudeHeadlessPromptWithOptions(ctx context.Context, claudePath, prompt 
 	errLow := strings.ToLower(stderrBuf.String())
 	if err != nil && (strings.Contains(errLow, "unknown option") || strings.Contains(errLow, "unrecognized")) && !strings.Contains(errLow, "unrecognized_model") {
 		legacyArgs := []string{"-p", "--output-format", "text"}
+		if m := strings.TrimSpace(opts.Model); m != "" {
+			legacyArgs = append(legacyArgs, "--model", m)
+		}
 		if opts.AllowReadOnlyTools {
 			legacyArgs = append(legacyArgs, "--tools", "Read,Grep,Glob")
 		} else {

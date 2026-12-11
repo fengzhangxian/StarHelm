@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -33,7 +34,8 @@ func isLocalEndpointURL(rawURL string) bool {
 // HelperAIOptions configures a lightweight single-turn AI helper call (DingTalk triage, reply polish, release extract, etc.).
 type HelperAIOptions struct {
 	PreferredEngine    string
-	StrictEngine       bool // when true with a specific PreferredEngine (not "" / "auto"), only try that engine and fail directly if unavailable/errored
+	StrictEngine       bool     // when true with a specific PreferredEngine (not "" / "auto"), only try that engine and fail directly if unavailable/errored
+	Model              string   // optional model override for the chosen station
 	SystemPrompt       string
 	UserPrompt         string
 	Temperature        float64
@@ -41,7 +43,8 @@ type HelperAIOptions struct {
 	BackgroundBudget   bool     // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
 	WorkDir            string   // optional working directory for read-only codebase inspection
 	AllowReadOnlyTools bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
-	AddDirs            []string // optional extra read-only directories (e.g. task attachments) for Claude --add-dir
+	AddDirs            []string // optional extra read-only directories (e.g. task attachments or extra repos)
+	ImagePaths         []string // optional local image files attached directly to engines that support native image flags (e.g. Codex -i)
 	Effort             string   // optional CLI reasoning effort ("low" | "medium" | "high")
 }
 
@@ -89,6 +92,9 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	if hasExplicitCloud || (hasLegacyPolish && !preferLegacyAPI) {
 		if ca, ready := cfg.EffectiveCloudAgentConfig(); ready {
 			caCopy := ca
+			if m := strings.TrimSpace(opts.Model); m != "" {
+				caCopy.Model = m
+			}
 			if !hasExplicitCloud {
 				cloudAddedViaPolish = true
 			}
@@ -104,11 +110,15 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 
 	// 1. Legacy custom polish API (only when distinct from CloudAI or explicitly preferred as "api")
 	if hasLegacyPolish && !cloudAddedViaPolish {
+		cfgCopy := cfg
+		if m := strings.TrimSpace(opts.Model); m != "" {
+			cfgCopy.PolishModel = m
+		}
 		candidates = append(candidates, aiCandidate{
 			key:  "api",
-			name: "自定义 API (" + firstNonEmptyStr(strings.TrimSpace(cfg.PolishModel), "gpt-4o-mini") + ")",
+			name: "自定义 API (" + firstNonEmptyStr(strings.TrimSpace(cfgCopy.PolishModel), "gpt-4o-mini") + ")",
 			run: func(cCtx context.Context) (string, error) {
-				out, _, err := callOpenAICompatChat(cCtx, cfg, opts.SystemPrompt, opts.UserPrompt, opts.Temperature)
+				out, _, err := callOpenAICompatChat(cCtx, cfgCopy, opts.SystemPrompt, opts.UserPrompt, opts.Temperature)
 				return out, err
 			},
 		})
@@ -123,6 +133,9 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			continue
 		}
 		caCopy := ca
+		if m := strings.TrimSpace(opts.Model); m != "" {
+			caCopy.Model = m
+		}
 		stID := string(domain.StationIDForCustomAgent(caCopy.ID))
 		label := strings.TrimSpace(caCopy.Name)
 		if label == "" {
@@ -142,13 +155,19 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	if sp := strings.TrimSpace(opts.SystemPrompt); sp != "" && !strings.Contains(opts.UserPrompt, sp) {
 		combinedPrompt = sp + "\n\n" + opts.UserPrompt
 	}
+	modelLabel := func(base, override string) string {
+		if m := strings.TrimSpace(override); m != "" {
+			return base + " · " + m
+		}
+		return base
+	}
 
 	// 3. Built-in CLI stations (Claude Code, Codex, Cursor, DeepSeek Harness, Antigravity)
 	if st, ok := probeByID[domain.StationClaude]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
 		path := st.EffectivePath
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationClaude),
-			name: "Claude Code",
+			name: modelLabel("Claude Code", opts.Model),
 			run: func(cCtx context.Context) (string, error) {
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
@@ -170,16 +189,12 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		path := codexPath
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationCodex),
-			name: "Codex",
+			name: modelLabel("Codex", opts.Model),
 			run: func(cCtx context.Context) (string, error) {
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
 				}
-				workDir := opts.WorkDir
-				if strings.TrimSpace(workDir) == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
-					workDir = opts.AddDirs[0]
-				}
-				return runCodexHeadlessPromptWithDir(cCtx, path, combinedPrompt, workDir)
+				return runCodexHeadlessPromptWithOptions(cCtx, path, combinedPrompt, opts)
 			},
 		})
 	}
@@ -188,12 +203,12 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		path := st.EffectivePath
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationCursor),
-			name: "Cursor",
+			name: modelLabel("Cursor", opts.Model),
 			run: func(cCtx context.Context) (string, error) {
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
 				}
-				return runCursorHeadlessPrompt(cCtx, path, combinedPrompt)
+				return runCursorHeadlessPromptWithOptions(cCtx, path, combinedPrompt, opts)
 			},
 		})
 	}
@@ -201,9 +216,12 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	if st, ok := probeByID[domain.StationDeepSeekHarness]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
 		path := st.EffectivePath
 		ov := cfg.StationOverrides[domain.StationDeepSeekHarness]
+		if m := strings.TrimSpace(opts.Model); m != "" {
+			ov.DefaultModel = m
+		}
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationDeepSeekHarness),
-			name: "DeepSeek Harness",
+			name: modelLabel("DeepSeek Harness", ov.DefaultModel),
 			run: func(cCtx context.Context) (string, error) {
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
@@ -217,22 +235,22 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		path := st.EffectivePath
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationAgy),
-			name: "Antigravity",
+			name: modelLabel("Antigravity", opts.Model),
 			run: func(cCtx context.Context) (string, error) {
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
 				}
-				return runOfficialAgyPrompt(cCtx, path, combinedPrompt)
+				return runOfficialAgyPromptWithOptions(cCtx, path, combinedPrompt, opts)
 			},
 		})
 	}
 
-	// When AllowReadOnlyTools is requested (code/image grounding), prefer local CLI engines (Claude/Codex)
+	// When AllowReadOnlyTools is requested (code/image grounding), prefer local CLI engines (Claude/Codex/Agy/Cursor)
 	// before pure-text HTTP APIs that cannot inspect local files or screenshots.
 	if opts.AllowReadOnlyTools && len(candidates) > 1 {
 		var toolCapable, textOnly []aiCandidate
 		for _, c := range candidates {
-			if c.key == string(domain.StationClaude) || c.key == string(domain.StationCodex) || c.key == string(domain.StationCursor) {
+			if c.key == string(domain.StationClaude) || c.key == string(domain.StationCodex) || c.key == string(domain.StationCursor) || c.key == string(domain.StationAgy) {
 				toolCapable = append(toolCapable, c)
 			} else {
 				textOnly = append(textOnly, c)
@@ -300,17 +318,115 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 }
 
 func runCodexHeadlessPrompt(ctx context.Context, codexPath, prompt string) (string, error) {
-	return runCodexHeadlessPromptWithDir(ctx, codexPath, prompt, "")
+	return runCodexHeadlessPromptWithOptions(ctx, codexPath, prompt, HelperAIOptions{})
 }
 
 func runCodexHeadlessPromptWithDir(ctx context.Context, codexPath, prompt, workDir string) (string, error) {
-	// --ephemeral ensures helper calls never pollute the user's ~/.codex/sessions/ desktop history
-	cmd := exec.CommandContext(ctx, codexPath, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-")
-	if wd := strings.TrimSpace(workDir); wd != "" {
-		if fi, err := os.Stat(wd); err == nil && fi.IsDir() {
-			cmd.Dir = wd
+	return runCodexHeadlessPromptWithOptions(ctx, codexPath, prompt, HelperAIOptions{WorkDir: workDir})
+}
+
+// codexSandboxSafeEnv strips Microsoft\WindowsApps from PATH on Windows so Codex's restricted-token
+// read-only sandbox (CreateProcessAsUserW) uses System32 powershell.exe/cmd.exe instead of failing with
+// Error 5 (Access Denied) on Microsoft Store AppExecutionAlias pwsh.exe.
+func codexSandboxSafeEnv() []string {
+	env := os.Environ()
+	if runtime.GOOS != "windows" {
+		return env
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 || !strings.EqualFold(kv[:eq], "PATH") {
+			out = append(out, kv)
+			continue
+		}
+		parts := strings.Split(kv[eq+1:], ";")
+		kept := make([]string, 0, len(parts))
+		for _, p := range parts {
+			low := strings.ToLower(strings.TrimSpace(p))
+			if low == "" || strings.Contains(low, `microsoft\windowsapps`) {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		out = append(out, kv[:eq+1]+strings.Join(kept, ";"))
+	}
+	return out
+}
+
+func buildCodexHeadlessArgs(opts HelperAIOptions, legacy bool) ([]string, string) {
+	args := []string{"exec", "--skip-git-repo-check"}
+	if !legacy {
+		args = append(args, "--ephemeral")
+	}
+	// Non-interactive `codex exec` has no human client to approve requests: force approval_policy="never"
+	// so read-only shell commands never hit "Rejected(approval request failed)".
+	args = append(args, "-s", "read-only", "-c", `approval_policy="never"`)
+	if !legacy {
+		args = append(args, "-c", "features.hooks=false")
+	}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		args = append(args, "-m", m)
+	}
+	if ef := strings.ToLower(strings.TrimSpace(opts.Effort)); ef == "low" || ef == "medium" || ef == "high" {
+		args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort=%q`, ef))
+	}
+	workDir := strings.TrimSpace(opts.WorkDir)
+	if workDir == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		workDir = strings.TrimSpace(opts.AddDirs[0])
+	}
+	validWorkDir := ""
+	if workDir != "" {
+		if fi, err := os.Stat(workDir); err == nil && fi.IsDir() {
+			validWorkDir = workDir
+			args = append(args, "-C", validWorkDir)
 		}
 	}
+	if opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		seenDir := map[string]bool{}
+		if validWorkDir != "" {
+			seenDir[strings.ToLower(validWorkDir)] = true
+		}
+		for _, d := range opts.AddDirs {
+			d = strings.TrimSpace(d)
+			if d == "" || seenDir[strings.ToLower(d)] {
+				continue
+			}
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+				seenDir[strings.ToLower(d)] = true
+				args = append(args, "--add-dir", d)
+			}
+		}
+	}
+	if len(opts.ImagePaths) > 0 {
+		seenImg := map[string]bool{}
+		imgCount := 0
+		for _, p := range opts.ImagePaths {
+			p = strings.TrimSpace(p)
+			if p == "" || seenImg[strings.ToLower(p)] {
+				continue
+			}
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				seenImg[strings.ToLower(p)] = true
+				args = append(args, "-i", p)
+				imgCount++
+				if imgCount >= 6 {
+					break
+				}
+			}
+		}
+	}
+	args = append(args, "-")
+	return args, validWorkDir
+}
+
+func runCodexHeadlessPromptWithOptions(ctx context.Context, codexPath, prompt string, opts HelperAIOptions) (string, error) {
+	args, validWorkDir := buildCodexHeadlessArgs(opts, false)
+	cmd := exec.CommandContext(ctx, codexPath, args...)
+	if validWorkDir != "" {
+		cmd.Dir = validWorkDir
+	}
+	cmd.Env = codexSandboxSafeEnv()
 	cmd.Stdin = strings.NewReader(prompt)
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
@@ -319,13 +435,15 @@ func runCodexHeadlessPromptWithDir(ctx context.Context, codexPath, prompt, workD
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		return strings.TrimSpace(string(out)), nil
 	}
-	// Fallback ONLY when an older Codex CLI rejects --ephemeral, keeping -s read-only intact
+	// Fallback ONLY when an older Codex CLI rejects --ephemeral or newer -c keys, keeping -s read-only & approval_policy="never" intact.
 	errLow := strings.ToLower(stderrBuf.String())
-	if err != nil && ctx.Err() == nil && (strings.Contains(errLow, "ephemeral") || strings.Contains(errLow, "unexpected argument") || strings.Contains(errLow, "unknown option")) {
-		cmd2 := exec.CommandContext(ctx, codexPath, "exec", "--skip-git-repo-check", "-s", "read-only", "-")
-		if cmd.Dir != "" {
-			cmd2.Dir = cmd.Dir
+	if err != nil && ctx.Err() == nil && (strings.Contains(errLow, "ephemeral") || strings.Contains(errLow, "unexpected argument") || strings.Contains(errLow, "unknown option") || strings.Contains(errLow, "unknown field")) {
+		legacyArgs, _ := buildCodexHeadlessArgs(opts, true)
+		cmd2 := exec.CommandContext(ctx, codexPath, legacyArgs...)
+		if validWorkDir != "" {
+			cmd2.Dir = validWorkDir
 		}
+		cmd2.Env = cmd.Env
 		cmd2.Stdin = strings.NewReader(prompt)
 		sysutil.ConfigureCmdLifecycle(cmd2)
 		out2, err2 := cmd2.Output()
@@ -340,7 +458,27 @@ func runCodexHeadlessPromptWithDir(ctx context.Context, codexPath, prompt, workD
 }
 
 func runCursorHeadlessPrompt(ctx context.Context, cursorPath, prompt string) (string, error) {
-	cmd := agents.BuildCursorCommand(ctx, cursorPath, "-p", "--output-format", "text", "--mode", "ask")
+	return runCursorHeadlessPromptWithOptions(ctx, cursorPath, prompt, HelperAIOptions{})
+}
+
+func runCursorHeadlessPromptWithOptions(ctx context.Context, cursorPath, prompt string, opts HelperAIOptions) (string, error) {
+	args := []string{"-p", "--output-format", "text", "--mode", "ask"}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		args = append(args, "--model", m)
+	}
+	wd := strings.TrimSpace(opts.WorkDir)
+	if wd == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		wd = strings.TrimSpace(opts.AddDirs[0])
+	}
+	if wd != "" {
+		if fi, err := os.Stat(wd); err == nil && fi.IsDir() {
+			args = append(args, "--workspace", wd)
+		}
+	}
+	cmd := agents.BuildCursorCommand(ctx, cursorPath, args...)
+	if wd != "" {
+		cmd.Dir = wd
+	}
 	cmd.Stdin = strings.NewReader(prompt)
 	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.Output()

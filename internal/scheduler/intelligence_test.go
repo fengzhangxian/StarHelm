@@ -883,14 +883,14 @@ func TestPrepareTaskSplitAndLockedRolesWithAttachments(t *testing.T) {
 	prompt := intelBuildSplitPromptWithOptions(parent, "requirement", domain.DefaultSettings(), sources.YunxiaoSplitContext{CurrentUserName: "冯彰显"}, domain.SplitProposalOptions{
 		ExtraPrompt: "仅后端与算法配合，APP 不改",
 		InspectCode: true,
-	}, []string{"backend_self", "algorithm"}, files, "纯服务端透传不拆 APP", []string{"- 需求「首页推荐接入」→ 最终拆为：[后端（自己）/冯彰显] 推荐透传"}, true, true)
+	}, []string{"backend_self", "algorithm"}, files, "纯服务端透传不拆 APP", []string{"- 需求「首页推荐接入」→ 最终拆为：[后端（自己）/冯彰显] 推荐透传"}, "repos", []intelSplitRepoTarget{{Name: "bffoona", Path: repoDir}}, true)
 	for _, want := range []string{
 		"仅后端与算法配合，APP 不改",
 		"已锁定涉及端",
 		"APP 已有 refresh 参数",
 		"仅后端 bffoona 透传 refresh 参数",
 		"wireframe.png",
-		"只读代码查证模式",
+		"多仓库只读代码查证",
 		"冯彰显",
 		"纯服务端透传不拆 APP",
 		"同项目历史真实拆单参考",
@@ -1038,6 +1038,130 @@ func TestSplitProjectRulesHistoryExamplesLockedMergeAndContradictionAudit(t *tes
 	}
 	if !strings.Contains(badProp.Items[1].Warning, "矛盾") {
 		t.Fatalf("expected contradiction warning attached to conflicting APP item #2, got %q", badProp.Items[1].Warning)
+	}
+}
+
+func TestSplitCodeInspectMultiRepoAutoAndMultiTurnRefinement(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	repoC := t.TempDir()
+	cfg := domain.DefaultSettings()
+	cfg.Repos = []domain.RepoEntry{
+		{Name: "admin-web", Path: repoA},
+		{Name: "bffoona-service", Path: repoB},
+		{Name: "darwin-algo", Path: repoC},
+	}
+	if err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := domain.Task{
+		ID:            "tsk_split_v103",
+		Source:        domain.SourceYunxiao,
+		ExternalID:    "WTFP-1999",
+		SourceProject: "APP & Darwin",
+		Title:         "bffoona 活动标签接入 darwin 推荐刷新",
+		Description:   "活动标签刷新走推荐接口",
+		Status:        domain.StatusInbox,
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	sched := New(st, nil, nil, nil, nil, nil)
+
+	// 1. Mandatory choice guard: UseAI + InspectCode without CodeInspectMode="auto" or RepoPaths MUST fail cleanly.
+	_, err = sched.SplitTaskProposalWithOptions(ctx, parent.ID, domain.SplitProposalOptions{
+		UseAI:       true,
+		Mode:        "requirement",
+		InspectCode: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "AI 自动识别") {
+		t.Fatalf("expected mandatory repo selection error, got err=%v", err)
+	}
+
+	// 2. Explicit multi-repo selection resolves both repos in user order and embeds both in prompt.
+	codeMode, targets, err := intelResolveSplitCodeRepos(parent, cfg, domain.SplitProposalOptions{
+		UseAI:           true,
+		InspectCode:     true,
+		CodeInspectMode: "repos",
+		RepoPaths:       []string{repoB, repoC},
+	})
+	if err != nil || codeMode != "repos" || len(targets) != 2 || targets[0].Path != repoB || targets[1].Path != repoC {
+		t.Fatalf("unexpected multi-repo resolve: mode=%q targets=%+v err=%v", codeMode, targets, err)
+	}
+
+	// 3. Auto-detect mode ranks matching repos (bffoona / darwin) ahead of unrelated repos (admin-web).
+	autoMode, autoTargets, err := intelResolveSplitCodeRepos(parent, cfg, domain.SplitProposalOptions{
+		UseAI:           true,
+		InspectCode:     true,
+		CodeInspectMode: "auto",
+	})
+	if err != nil || autoMode != "auto" || len(autoTargets) != 3 {
+		t.Fatalf("unexpected auto resolve: mode=%q targets=%+v err=%v", autoMode, autoTargets, err)
+	}
+	if autoTargets[2].Name != "admin-web" {
+		t.Fatalf("expected matching repos ranked before admin-web, got %+v", autoTargets)
+	}
+
+	// 4. Multi-turn follow-up refinement prompt includes RevisionHistory, DraftRationale, DraftItems, and follow-up heading.
+	opts := domain.SplitProposalOptions{
+		ExtraPrompt:    "把 APP 那条去掉，只保留后端和算法",
+		InspectCode:    true,
+		DraftRationale: "上一轮拆了后端、算法、APP 三条",
+		DraftItems: []domain.SubtaskSplitItem{
+			{Role: "backend_self", RoleLabel: "后端（自己）", Title: "后端-透传 refresh", Description: "补齐活动标签入参", Acceptance: "接口兼容旧版", Locked: true, DependsOnIndex: -1},
+			{Role: "app", RoleLabel: "APP 开发", Title: "APP-下拉刷新", Description: "传 refresh", DependsOnIndex: 0},
+		},
+		RevisionHistory: []domain.SplitRevisionTurn{
+			{Round: 1, Prompt: "先按常规拆一版", Rationale: "拆了 3 条", ItemSummaries: []string{"[后端（自己）] 后端-透传 refresh"}},
+		},
+	}
+	followUpPrompt := intelBuildSplitPromptWithOptions(parent, "requirement", cfg, sources.YunxiaoSplitContext{CurrentUserName: "冯彰显"}, opts, nil, nil, "", nil, autoMode, autoTargets, false)
+	for _, want := range []string{
+		"AI 自动识别仓库",
+		"bffoona-service",
+		"darwin-algo",
+		"历史拆单与追问记录",
+		"上一轮拆单结果",
+		"已锁定-必须原样保留",
+		"接口兼容旧版",
+		"本轮追问调整指令",
+		"把 APP 那条去掉",
+	} {
+		if !strings.Contains(followUpPrompt, want) {
+			t.Fatalf("expected follow-up prompt to contain %q", want)
+		}
+	}
+
+	// 5. FreshReset discards previous locked DraftItems cleanly.
+	freshProp, err := sched.SplitTaskProposalWithOptions(ctx, parent.ID, domain.SplitProposalOptions{
+		UseAI:      false,
+		Mode:       "requirement",
+		FreshReset: true,
+		DraftItems: []domain.SubtaskSplitItem{
+			{Role: "qa", Title: "旧锁定测试项-应被放弃", Locked: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("FreshReset split failed: %v", err)
+	}
+	for _, it := range freshProp.Items {
+		if it.Title == "旧锁定测试项-应被放弃" {
+			t.Fatalf("expected FreshReset to discard previous locked draft items, got %+v", freshProp.Items)
+		}
+	}
+
+	// 6. intelParseSplitJSON parses optional inspectedRepos array cleanly.
+	parsed, ok := intelParseSplitJSON(parent.ID, `{"rationale":"核查了 bffoona 和 darwin","inspectedRepos":["bffoona-service","darwin-algo"],"items":[{"role":"backend_self","ownerScope":"self","title":"后端-补齐活动标签刷新","description":"透传 refresh","acceptance":"接口兼容","rationale":"bffoona 未传 refresh","dependsOnIndex":-1}]}`, "requirement")
+	if !ok || len(parsed.InspectedRepos) != 2 || parsed.InspectedRepos[0] != "bffoona-service" {
+		t.Fatalf("expected parsed inspectedRepos, got ok=%v repos=%+v", ok, parsed.InspectedRepos)
 	}
 }
 
