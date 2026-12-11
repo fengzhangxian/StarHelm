@@ -873,7 +873,13 @@ func TestPrepareTaskSplitAndLockedRolesWithAttachments(t *testing.T) {
 	}
 
 	// 3. Prompt builder embeds ExtraPrompt, LockedRoles, Comments, text file excerpt, image path, and code inspection rule.
-	files := intelCollectSplitReferenceFiles(parent, []string{docPath, imgPath})
+	files := intelCollectSplitReferenceFiles(parent, []string{docPath, imgPath}, false)
+	// Also verify FilePathsExplicit=true strictly honors user file removals (empty list must NOT re-add task attachments/media).
+	taskWithAtt := parent
+	taskWithAtt.Attachments = []domain.Attachment{{ID: "a1", Name: "spec.md", StoredPath: docPath}}
+	if got := intelCollectSplitReferenceFiles(taskWithAtt, []string{}, true); len(got) != 0 {
+		t.Fatalf("expected FilePathsExplicit=true with empty list to exclude removed attachments, got %+v", got)
+	}
 	prompt := intelBuildSplitPromptWithOptions(parent, "requirement", domain.DefaultSettings(), sources.YunxiaoSplitContext{CurrentUserName: "冯彰显"}, domain.SplitProposalOptions{
 		ExtraPrompt: "仅后端与算法配合，APP 不改",
 		InspectCode: true,
@@ -1000,6 +1006,11 @@ func TestSplitProjectRulesHistoryExamplesLockedMergeAndContradictionAudit(t *tes
 	intelMergeLockedDraftItems(&prop, lockedDraft)
 	if len(prop.Items) != 2 || !prop.Items[0].Locked || prop.Items[0].Title != "后端-我已改好的锁定标题" || prop.Items[0].Description != "我手写的精确描述" {
 		t.Fatalf("expected locked draft item preserved verbatim + new algorithm item kept, got %+v", prop.Items)
+	}
+	// Locked item must survive even when LockedRoles only specifies a different role.
+	intelEnforceLockedSplitRoles(&prop, []string{"algorithm"}, parent, cfgNow)
+	if len(prop.Items) != 2 || !prop.Items[0].Locked || prop.Items[0].Title != "后端-我已改好的锁定标题" {
+		t.Fatalf("expected locked item to survive intelEnforceLockedSplitRoles, got %+v", prop.Items)
 	}
 
 	// 3. Self-contradiction & low-confidence audit catches exact screenshot contradiction (#1 says 前端无需额外适配 while #2 splits APP).

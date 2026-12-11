@@ -175,7 +175,11 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
 				}
-				return runCodexHeadlessPromptWithDir(cCtx, path, combinedPrompt, opts.WorkDir)
+				workDir := opts.WorkDir
+				if strings.TrimSpace(workDir) == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+					workDir = opts.AddDirs[0]
+				}
+				return runCodexHeadlessPromptWithDir(cCtx, path, combinedPrompt, workDir)
 			},
 		})
 	}

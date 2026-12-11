@@ -1568,7 +1568,11 @@ func runClaudeHeadlessPromptWithOptions(ctx context.Context, claudePath, prompt 
 		args = append(args, "--tools", "")
 	}
 	cmd := exec.CommandContext(ctx, claudePath, args...)
-	if wd := strings.TrimSpace(opts.WorkDir); wd != "" {
+	wd := strings.TrimSpace(opts.WorkDir)
+	if wd == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		wd = strings.TrimSpace(opts.AddDirs[0])
+	}
+	if wd != "" {
 		if fi, err := os.Stat(wd); err == nil && fi.IsDir() {
 			cmd.Dir = wd
 		}

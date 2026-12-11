@@ -2437,16 +2437,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "splitTaskProposal":
 		var p struct {
-			TaskID       string                    `json:"taskId"`
-			UseAI        *bool                     `json:"useAi"`
-			Mode         string                    `json:"mode"`
-			ExtraPrompt  string                    `json:"extraPrompt"`
-			LockedRoles  []string                  `json:"lockedRoles"`
-			InspectCode  bool                      `json:"inspectCode"`
-			RepoPath     string                    `json:"repoPath"`
-			FilePaths    []string                  `json:"filePaths"`
-			DraftItems   []domain.SubtaskSplitItem `json:"draftItems"`
-			ProjectRules string                    `json:"projectRules"`
+			TaskID            string                    `json:"taskId"`
+			UseAI             *bool                     `json:"useAi"`
+			Mode              string                    `json:"mode"`
+			ExtraPrompt       string                    `json:"extraPrompt"`
+			LockedRoles       []string                  `json:"lockedRoles"`
+			InspectCode       bool                      `json:"inspectCode"`
+			RepoPath          string                    `json:"repoPath"`
+			FilePaths         []string                  `json:"filePaths"`
+			FilePathsExplicit bool                      `json:"filePathsExplicit"`
+			DraftItems        []domain.SubtaskSplitItem `json:"draftItems"`
+			ProjectRules      string                    `json:"projectRules"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2456,15 +2457,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			useAI = *p.UseAI
 		}
 		return s.sched.SplitTaskProposalWithOptions(ctx, p.TaskID, domain.SplitProposalOptions{
-			UseAI:        useAI,
-			Mode:         p.Mode,
-			ExtraPrompt:  p.ExtraPrompt,
-			LockedRoles:  p.LockedRoles,
-			InspectCode:  p.InspectCode,
-			RepoPath:     p.RepoPath,
-			FilePaths:    p.FilePaths,
-			DraftItems:   p.DraftItems,
-			ProjectRules: p.ProjectRules,
+			UseAI:             useAI,
+			Mode:              p.Mode,
+			ExtraPrompt:       p.ExtraPrompt,
+			LockedRoles:       p.LockedRoles,
+			InspectCode:       p.InspectCode,
+			RepoPath:          p.RepoPath,
+			FilePaths:         p.FilePaths,
+			FilePathsExplicit: p.FilePathsExplicit,
+			DraftItems:        p.DraftItems,
+			ProjectRules:      p.ProjectRules,
 		})
 
 	case "applyTaskSplit":

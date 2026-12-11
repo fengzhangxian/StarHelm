@@ -1538,9 +1538,10 @@ type SplitProposalOptions struct {
 	ExtraPrompt  string             `json:"extraPrompt,omitempty"` // user-provided context, boundaries, or correction guidance
 	LockedRoles  []string           `json:"lockedRoles,omitempty"` // when non-empty, strictly constrain output to these roles
 	InspectCode  bool               `json:"inspectCode,omitempty"` // allow read-only codebase inspection (Read/Grep/Glob) before splitting
-	RepoPath     string             `json:"repoPath,omitempty"`    // optional target code repository for read-only inspection
-	FilePaths    []string           `json:"filePaths,omitempty"`   // optional local files/screenshots attached for split analysis
-	DraftItems   []SubtaskSplitItem `json:"draftItems,omitempty"`  // existing draft items for incremental refinement & locked-item preservation
+	RepoPath          string             `json:"repoPath,omitempty"`          // optional target code repository for read-only inspection
+	FilePaths         []string           `json:"filePaths,omitempty"`         // optional local files/screenshots attached for split analysis
+	FilePathsExplicit bool               `json:"filePathsExplicit,omitempty"` // when true, strictly use only FilePaths (respecting user removals)
+	DraftItems        []SubtaskSplitItem `json:"draftItems,omitempty"`        // existing draft items for incremental refinement & locked-item preservation
 	ProjectRules string             `json:"projectRules,omitempty"` // optional inline override of project split boundary rules
 }
 

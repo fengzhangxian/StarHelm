@@ -1705,10 +1705,18 @@ func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSett
 	if d.inspectCache == nil {
 		d.inspectCache = map[string]didaInspectCacheEntry{}
 	}
+	nowSave := d.now()
+	if len(d.inspectCache) >= 64 {
+		for k, v := range d.inspectCache {
+			if nowSave.Sub(v.fetchedAt) >= didaInspectCacheTTL {
+				delete(d.inspectCache, k)
+			}
+		}
+	}
 	d.inspectCache[task.ExternalID] = didaInspectCacheEntry{
 		key:       credKey,
 		info:      result,
-		fetchedAt: d.now(),
+		fetchedAt: nowSave,
 	}
 	d.mu.Unlock()
 	return result
@@ -1732,6 +1740,7 @@ type yxSplitTypeCacheEntry struct {
 type YunxiaoAdapter struct {
 	memberMu       sync.Mutex
 	memberCache    map[string]yxMemberCacheEntry
+	memberFetchMu  map[string]*sync.Mutex
 	splitTypeCache map[string]yxSplitTypeCacheEntry
 	statusCache    []domain.TaskStatusOption
 	statusCacheAt  time.Time
@@ -3158,7 +3167,7 @@ func (y *YunxiaoAdapter) fetchYunxiaoOrgMembersOpenAPI(ctx context.Context, cfg 
 }
 
 // fetchProjectMembers harvests full project/org members via OpenAPI + 200-item workitem scans (gmtCreate & gmtModified)
-// and merges additively into a 10-minute cache so teammates like less-frequently assigned devs never disappear.
+// with per-key singleflight deduplication so concurrent PrepareTaskSplit + FetchTaskMeta calls never double-fetch.
 func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.AppSettings, orgID, projectID string) []domain.TaskMemberOption {
 	if orgID == "" || projectID == "" {
 		return nil
@@ -3168,7 +3177,27 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 	if y.memberCache == nil {
 		y.memberCache = map[string]yxMemberCacheEntry{}
 	}
+	if entry, ok := y.memberCache[cacheKey]; ok && time.Since(entry.fetchedAt) < 10*time.Minute && len(entry.members) > 0 {
+		out := append([]domain.TaskMemberOption(nil), entry.members...)
+		y.memberMu.Unlock()
+		return out
+	}
+	if y.memberFetchMu == nil {
+		y.memberFetchMu = map[string]*sync.Mutex{}
+	}
+	keyMu := y.memberFetchMu[cacheKey]
+	if keyMu == nil {
+		keyMu = &sync.Mutex{}
+		y.memberFetchMu[cacheKey] = keyMu
+	}
+	y.memberMu.Unlock()
+
+	// Serialize concurrent cold-cache member fetches for the same org:project (eliminates 2x thundering herd).
+	keyMu.Lock()
+	defer keyMu.Unlock()
+
 	var prevCached []domain.TaskMemberOption
+	y.memberMu.Lock()
 	if entry, ok := y.memberCache[cacheKey]; ok {
 		prevCached = append([]domain.TaskMemberOption(nil), entry.members...)
 		if time.Since(entry.fetchedAt) < 10*time.Minute && len(entry.members) > 0 {

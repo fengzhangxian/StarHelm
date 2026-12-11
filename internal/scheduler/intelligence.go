@@ -497,7 +497,6 @@ func (s *Scheduler) PrepareTaskSplit(ctx context.Context, taskID, mode string) (
 		go func() {
 			defer wg.Done()
 			yxCtx = s.syncer.FetchSplitContext(ctx, cfg, *task)
-			yxCtx.Members = s.mergeLocalSplitMembers(ctx, cfg, *task, yxCtx.Members)
 		}()
 	}
 	// Concurrently pull latest remote comments & attachments (e.g. Yunxiao PRD/screenshots) so AI never splits blind.
@@ -551,10 +550,19 @@ func (s *Scheduler) PrepareTaskSplit(ctx context.Context, taskID, mode string) (
 		}
 	}
 
+	// Single ListTasksLight scan reused for both local member merging and historical few-shot examples.
+	var allTasks []domain.Task
+	if s.store != nil {
+		allTasks, _ = s.store.ListTasksLight(ctx)
+	}
+	if s.syncer != nil && cfg.EffectiveFeatures().YunxiaoSource {
+		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, *task, yxCtx.Members)
+	}
+
 	repoPath := intelResolveSplitRepoPath(*task, cfg, "")
 	ruleKey, projRules, _ := intelResolveProjectSplitRules(*task, cfg, yxCtx, repoPath, "")
 	autoFiles := intelBuildSplitAutoRefFiles(*task)
-	histExamples := s.intelFindHistoricalSplitExamples(ctx, *task, 3)
+	histExamples := intelFindHistoricalSplitExamplesFrom(allTasks, *task, 3)
 
 	prop := domain.SubtaskSplitProposal{
 		TaskID:             task.ID,
@@ -614,14 +622,10 @@ func intelBuildSplitAutoRefFiles(task domain.Task) []domain.SplitRefFile {
 	return out
 }
 
-// intelFindHistoricalSplitExamples retrieves up to limit most-similar past user-confirmed splits (or "不拆" decisions)
-// from the same project to serve as few-shot calibration examples for the AI.
-func (s *Scheduler) intelFindHistoricalSplitExamples(ctx context.Context, current domain.Task, limit int) []string {
-	if s.store == nil || limit <= 0 {
-		return nil
-	}
-	allTasks, err := s.store.ListTasksLight(ctx)
-	if err != nil || len(allTasks) == 0 {
+// intelFindHistoricalSplitExamplesFrom retrieves up to limit most-similar past user-confirmed splits (or "不拆" decisions)
+// from a pre-loaded task list to serve as few-shot calibration examples without redundant SQLite scans.
+func intelFindHistoricalSplitExamplesFrom(allTasks []domain.Task, current domain.Task, limit int) []string {
+	if len(allTasks) == 0 || limit <= 0 {
 		return nil
 	}
 	curProjID := strings.TrimSpace(current.SourceProjectID)
@@ -731,9 +735,9 @@ func intelSplitKeywordSet(text string) map[string]bool {
 	return out
 }
 
-// mergeLocalSplitMembers enriches Yunxiao project members with saved role defaults and any colleagues
+// intelMergeLocalSplitMembers enriches Yunxiao project members with saved role defaults and any colleagues
 // observed on local Yunxiao tasks in the same project so no active teammate is ever missing from the dropdown.
-func (s *Scheduler) mergeLocalSplitMembers(ctx context.Context, cfg domain.AppSettings, parent domain.Task, remote []domain.TaskMemberOption) []domain.TaskMemberOption {
+func intelMergeLocalSplitMembers(allTasks []domain.Task, cfg domain.AppSettings, parent domain.Task, remote []domain.TaskMemberOption) []domain.TaskMemberOption {
 	var extra []domain.TaskMemberOption
 	for rKey, a := range cfg.SplitRoleAssignees {
 		if strings.TrimSpace(a.Name) == "" {
@@ -745,39 +749,35 @@ func (s *Scheduler) mergeLocalSplitMembers(ctx context.Context, cfg domain.AppSe
 			Role: intelSplitRoleLabel(rKey),
 		})
 	}
-	if s.store != nil {
-		if allTasks, err := s.store.ListTasksLight(ctx); err == nil {
-			targetProj := strings.TrimSpace(parent.SourceProjectID)
-			for _, tk := range allTasks {
-				if tk.Source != domain.SourceYunxiao {
-					continue
-				}
-				if targetProj != "" && strings.TrimSpace(tk.SourceProjectID) != "" && strings.TrimSpace(tk.SourceProjectID) != targetProj {
-					continue
-				}
-				if name := strings.TrimSpace(tk.SourceAssignee); name != "" {
-					extra = append(extra, domain.TaskMemberOption{
-						ID:   intelFallbackStr(strings.TrimSpace(tk.SourceAssigneeID), name),
-						Name: name,
-						Role: "本项目成员",
-					})
-				}
-				if name := strings.TrimSpace(tk.SourceRequester); name != "" {
-					extra = append(extra, domain.TaskMemberOption{
-						ID:   name,
-						Name: name,
-						Role: "本项目成员",
-					})
-				}
-				for _, ch := range tk.SplitChildren {
-					if name := strings.TrimSpace(ch.AssigneeName); name != "" {
-						extra = append(extra, domain.TaskMemberOption{
-							ID:   intelFallbackStr(strings.TrimSpace(ch.AssigneeID), name),
-							Name: name,
-							Role: "本项目成员",
-						})
-					}
-				}
+	targetProj := strings.TrimSpace(parent.SourceProjectID)
+	for _, tk := range allTasks {
+		if tk.Source != domain.SourceYunxiao {
+			continue
+		}
+		if targetProj != "" && strings.TrimSpace(tk.SourceProjectID) != "" && strings.TrimSpace(tk.SourceProjectID) != targetProj {
+			continue
+		}
+		if name := strings.TrimSpace(tk.SourceAssignee); name != "" {
+			extra = append(extra, domain.TaskMemberOption{
+				ID:   intelFallbackStr(strings.TrimSpace(tk.SourceAssigneeID), name),
+				Name: name,
+				Role: "本项目成员",
+			})
+		}
+		if name := strings.TrimSpace(tk.SourceRequester); name != "" {
+			extra = append(extra, domain.TaskMemberOption{
+				ID:   name,
+				Name: name,
+				Role: "本项目成员",
+			})
+		}
+		for _, ch := range tk.SplitChildren {
+			if name := strings.TrimSpace(ch.AssigneeName); name != "" {
+				extra = append(extra, domain.TaskMemberOption{
+					ID:   intelFallbackStr(strings.TrimSpace(ch.AssigneeID), name),
+					Name: name,
+					Role: "本项目成员",
+				})
 			}
 		}
 	}
@@ -838,18 +838,24 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 		lockedRoles = append(lockedRoles, norm)
 	}
 
+	// Single ListTasksLight scan reused for both local member merging and historical few-shot examples.
+	var allTasks []domain.Task
+	if s.store != nil {
+		allTasks, _ = s.store.ListTasksLight(ctx)
+	}
+
 	// Fetch Yunxiao split context BEFORE building the prompt (10m cached; usually 0ms after PrepareTaskSplit)
 	// so the AI receives the real current user, project name, and full member list.
 	var yxCtx sources.YunxiaoSplitContext
 	if mode == "requirement" && s.syncer != nil && cfg.EffectiveFeatures().YunxiaoSource {
 		yxCtx = s.syncer.FetchSplitContext(ctx, cfg, *task)
-		yxCtx.Members = s.mergeLocalSplitMembers(ctx, cfg, *task, yxCtx.Members)
+		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, *task, yxCtx.Members)
 	}
 
 	repoPath := intelResolveSplitRepoPath(*task, cfg, opts.RepoPath)
 	ruleKey, projRules, combinedRules := intelResolveProjectSplitRules(*task, cfg, yxCtx, repoPath, opts.ProjectRules)
-	histExamples := s.intelFindHistoricalSplitExamples(ctx, *task, 3)
-	splitFiles := intelCollectSplitReferenceFiles(*task, opts.FilePaths)
+	histExamples := intelFindHistoricalSplitExamplesFrom(allTasks, *task, 3)
+	splitFiles := intelCollectSplitReferenceFiles(*task, opts.FilePaths, opts.FilePathsExplicit)
 	hasVisualOrBinary := false
 	var extraReadDirs []string
 	seenDirs := map[string]bool{}
@@ -870,6 +876,7 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 
 	var prop domain.SubtaskSplitProposal
 	var gotAI bool
+	var aiFallbackNotice string
 	if opts.UseAI {
 		stations := s.intelSnapshotStations()
 		if intelHasReadyAI(cfg, stations) {
@@ -900,7 +907,11 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 					parsed.CodeInspected = workDir != ""
 					prop = parsed
 					gotAI = true
+				} else {
+					aiFallbackNotice = fmt.Sprintf("AI（%s）返回格式无法解析，已自动回退为内置规则拆解，建议重试", engine)
 				}
+			} else if aiErr != nil {
+				aiFallbackNotice = fmt.Sprintf("AI 拆单调用未成功（%s），已自动回退为内置规则拆解", intelTruncateRunes(strings.TrimSpace(aiErr.Error()), 90))
 			}
 		}
 	}
@@ -920,6 +931,9 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 	}
 	intelEnrichSplitProposal(&prop, *task, cfg, yxCtx)
 	intelValidateSplitProposal(&prop, workDir != "")
+	if aiFallbackNotice != "" {
+		prop.Warnings = append([]string{aiFallbackNotice}, prop.Warnings...)
+	}
 	return prop, nil
 }
 
@@ -2971,7 +2985,7 @@ type intelSplitRefFile struct {
 	TextExcerpt string
 }
 
-func intelCollectSplitReferenceFiles(task domain.Task, explicitPaths []string) []intelSplitRefFile {
+func intelCollectSplitReferenceFiles(task domain.Task, explicitPaths []string, explicitOnly bool) []intelSplitRefFile {
 	var rawPaths []string
 	seen := map[string]bool{}
 	add := func(p string) {
@@ -2993,11 +3007,13 @@ func intelCollectSplitReferenceFiles(task domain.Task, explicitPaths []string) [
 	for _, p := range explicitPaths {
 		add(p)
 	}
-	for _, att := range task.Attachments {
-		add(att.StoredPath)
-	}
-	for _, m := range task.SourceMedia {
-		add(m.LocalPath)
+	if !explicitOnly {
+		for _, att := range task.Attachments {
+			add(att.StoredPath)
+		}
+		for _, m := range task.SourceMedia {
+			add(m.LocalPath)
+		}
 	}
 	if len(rawPaths) > 12 {
 		rawPaths = rawPaths[:12]
@@ -3045,7 +3061,8 @@ func intelEnforceLockedSplitRoles(prop *domain.SubtaskSplitProposal, lockedRoles
 	present := make(map[string]bool, len(lockedRoles))
 	for origIdx, it := range prop.Items {
 		role := intelNormalizeSplitRole(it.Role)
-		if !allowed[role] {
+		// Never discard a user-locked draft item even if its role wasn't checked in lockedRoles.
+		if !it.Locked && !allowed[role] {
 			continue
 		}
 		it.Role = role

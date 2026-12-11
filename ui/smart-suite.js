@@ -2308,6 +2308,7 @@
         inspectCode: Boolean(S.splitInspectCode),
         repoPath: S.splitRepoPath || '',
         filePaths,
+        filePathsExplicit: true,
         draftItems: S.splitItems.length ? S.splitItems : [],
         projectRules: S.splitProjectRulesDraft || '',
       });
