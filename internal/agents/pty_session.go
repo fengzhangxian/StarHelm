@@ -260,6 +260,7 @@ type ptySession struct {
 	lastOutputAt       time.Time
 	lastTurnStartedAt  time.Time
 	optimisticTurnAt   time.Time // non-zero when Tier-1 turnActive was optimistically armed by WriteRaw prior to transcript TurnStarted
+	cancelRequestedAt  time.Time // non-zero when standalone Esc or Ctrl+C was sent while turnActive
 	turnOutputBytes    int64
 	lastCheckpointSig  string
 	activeCPID         string
@@ -507,9 +508,23 @@ func (s *ptySession) WriteRaw(data []byte) error {
 		}
 
 		switch b {
-		case 0x1b: // ESC starts escape sequence or clears standalone Esc
+		case 0x03: // Ctrl+C interrupt
+			s.rawLineBuf.Reset()
+			if len(data) == 1 && s.turnActive {
+				s.cancelRequestedAt = now
+				s.steerGraceUntil = time.Time{}
+				s.steerSubmittedAt = time.Time{}
+				shouldWakeSync = true
+			}
+		case 0x1b: // ESC starts escape sequence or cancels active turn on standalone Esc
 			if len(data) == 1 {
 				s.rawLineBuf.Reset()
+				if s.turnActive {
+					s.cancelRequestedAt = now
+					s.steerGraceUntil = time.Time{}
+					s.steerSubmittedAt = time.Time{}
+					shouldWakeSync = true
+				}
 			} else {
 				s.rawEscState = 1
 			}
@@ -521,6 +536,7 @@ func (s *ptySession) WriteRaw(data []byte) error {
 				s.lastSlashMainHash = s.lastScreenMainHash
 			} else if line != "" && !strings.HasPrefix(line, "/") {
 				s.lastSlashCmdAt = time.Time{}
+				s.cancelRequestedAt = time.Time{}
 				s.recordSentUserLocked(line, now)
 				shouldWakeSync = true
 				if !s.turnActive {
@@ -540,7 +556,7 @@ func (s *ptySession) WriteRaw(data []byte) error {
 					s.steerRetriedEnter = false
 				}
 			}
-		case 0x03, 0x15: // Ctrl+C / Ctrl+U clears typed line
+		case 0x15: // Ctrl+U clears typed line
 			s.rawLineBuf.Reset()
 		case 0x7f, 0x08: // Backspace
 			cur := s.rawLineBuf.String()
@@ -1120,6 +1136,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			s.turnActive = true
 			s.lastTurnStartedAt = time.Now()
 			s.optimisticTurnAt = time.Time{}
+			s.cancelRequestedAt = time.Time{}
 			s.mu.Unlock()
 			if wasIdle {
 				s.emitEvent(AgentEvent{Kind: EventTurnActive})
@@ -1359,6 +1376,38 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				s.persistScreenSnapshot(true)
 				s.emitEvent(AgentEvent{Kind: EventCompleted})
 			} else {
+				s.mu.Unlock()
+			}
+		}
+	}
+
+	// Universal screen-level interrupt settlement (crucial for Antigravity CLI whose transcript.jsonl
+	// writes no event on Esc, as well as any CLI whose interrupt marker isn't emitted to JSONL):
+	// when the terminal settles on an explicit interrupted idle screen or quiet idle after Esc/Ctrl+C,
+	// transition cleanly out of StatusRunning into StatusPaused so the stop button clears immediately!
+	{
+		s.mu.Lock()
+		stillActive := s.turnActive
+		waitCP := s.waitingCheckpoint
+		cancelAt := s.cancelRequestedAt
+		inSteer := !s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil)
+		s.mu.Unlock()
+		if stillActive && !waitCP && !inSteer {
+			cancelRecent := !cancelAt.IsZero() && time.Since(cancelAt) <= 20*time.Second
+			interruptedIdle := orcaScreenShowsInterruptedIdle(tail) &&
+				((cancelRecent && quietFor >= 350*time.Millisecond) || (!cancelRecent && turnAge >= 2500*time.Millisecond && quietFor >= 1500*time.Millisecond))
+			quietCancelIdle := cancelRecent && quietFor >= 2500*time.Millisecond && looksLikeTier2IdlePrompt(tail) && !orcaScreenShowsLiveExecution(tail)
+			if interruptedIdle || quietCancelIdle {
+				s.mu.Lock()
+				if s.turnActive {
+					s.turnActive = false
+					s.optimisticTurnAt = time.Time{}
+					s.cancelRequestedAt = time.Time{}
+					s.mu.Unlock()
+					s.persistScreenSnapshot(true)
+					s.emitEvent(AgentEvent{Kind: EventPaused, Phase: "已停止本轮，可继续"})
+					return
+				}
 				s.mu.Unlock()
 			}
 		}

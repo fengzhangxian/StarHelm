@@ -1743,6 +1743,71 @@ func TestOrcaScreenShowsActiveWorkDetectsAcceptedPrompt(t *testing.T) {
 	}
 }
 
+func TestOrcaScreenShowsInterruptedIdle(t *testing.T) {
+	// Exact Antigravity CLI screen after Esc cancels an active turn
+	agyInterrupted := []string{
+		"○ Thought for 14.2s (Explicit user authorization received for production deployment verification of community...)",
+		"● Ran ([Console]::OutputEncoding = [Text.Encoding]::UTF8; git fetch origin)",
+		"● Called 2 MCP tools (magpie/yunxiao__list_change_requests, magpie/yunxiao__get_latest_pipeline_run) (ctrl+o to expand)",
+		"  └ Interrupted · What should Antigravity CLI do instead?",
+		"────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────",
+		"? for shortcuts                                         Gemini 4 Neon · high",
+	}
+	if !orcaScreenShowsInterruptedIdle(agyInterrupted) {
+		t.Fatalf("expected Antigravity interrupted idle screen to return true")
+	}
+
+	// Claude Code interrupt screen
+	claudeInterrupted := []string{
+		"● Bash(git status)",
+		"  ⎿ Interrupted · What should Claude do instead?",
+		"────────────────────────────────────────────────────────",
+		"❯",
+		"────────────────────────────────────────────────────────",
+		"? for shortcuts",
+	}
+	if !orcaScreenShowsInterruptedIdle(claudeInterrupted) {
+		t.Fatalf("expected Claude interrupted idle screen to return true")
+	}
+
+	// Codex interrupt screen with trailing /feedback hint
+	codexInterrupted := []string{
+		"■ Conversation interrupted - tell the model what to do differently.",
+		"Something went wrong? Hit /feedback to report the issue.",
+		"›",
+	}
+	if !orcaScreenShowsInterruptedIdle(codexInterrupted) {
+		t.Fatalf("expected Codex interrupted idle screen to return true")
+	}
+
+	// Active execution AFTER an earlier interrupt MUST return false
+	stillRunning := []string{
+		"  └ Interrupted · What should Antigravity CLI do instead?",
+		"> 继续排查",
+		"⣿ Running command...",
+		"esc to cancel · Gemini 4 Neon · high",
+	}
+	if orcaScreenShowsInterruptedIdle(stillRunning) {
+		t.Fatalf("expected screen with active execution to return false")
+	}
+
+	// Completed normal turn AFTER a historical interrupt MUST return false
+	historicalInterruptThenReply := []string{
+		"  └ Interrupted · What should Antigravity CLI do instead?",
+		"> 换个方案检查一下",
+		"已完成检查，接口返回正常。",
+		"────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────",
+		"? for shortcuts                                         Gemini 4 Neon · high",
+	}
+	if orcaScreenShowsInterruptedIdle(historicalInterruptThenReply) {
+		t.Fatalf("expected historical interrupt followed by a newer reply to return false")
+	}
+}
+
 func TestExtractOrcaLaunchInfoWithBOMAndAliveCache(t *testing.T) {
 	// Reproduces Run 1 JSON payload with UTF-8 BOM prefix
 	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{

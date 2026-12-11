@@ -1088,8 +1088,29 @@ type orcaSession struct {
 	lastStateWorking bool
 	hotPollUntil     time.Time
 	fastPollUntil    time.Time
-	lastObsUpdatedAt int64
-	lastObsMsg       string
+	lastObsUpdatedAt  int64
+	lastObsMsg        string
+	cancelRequestedAt time.Time
+}
+
+func (o *orcaSession) markCancelRequested() {
+	o.mu.Lock()
+	o.cancelRequestedAt = time.Now()
+	o.steerPending = false
+	o.steerGraceUntil = time.Time{}
+	o.mu.Unlock()
+}
+
+func (o *orcaSession) clearCancelRequested() {
+	o.mu.Lock()
+	o.cancelRequestedAt = time.Time{}
+	o.mu.Unlock()
+}
+
+func (o *orcaSession) cancelRequestedWithin(d time.Duration) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return !o.cancelRequestedAt.IsZero() && time.Since(o.cancelRequestedAt) <= d
 }
 
 func (o *orcaSession) setWorkingState(working bool) {
@@ -2332,6 +2353,62 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 }
 
 // OrcaScreenShowsLiveExecution reports whether a rendered Orca terminal screen currently shows live execution.
+// orcaScreenShowsInterruptedIdle reports whether the live terminal screen unmistakably shows that
+// the current turn was interrupted by the user (e.g. Antigravity CLI's
+// `└ Interrupted · What should Antigravity CLI do instead?`, Claude Code's
+// `Interrupted · What should Claude do instead?`, or Codex's `■ Conversation interrupted`)
+// AND has already returned to an idle state with no live execution indicators.
+func orcaScreenShowsInterruptedIdle(tail []string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	if orcaScreenShowsLiveExecution(tail) {
+		return false
+	}
+	if pq := parseOrcaTerminalQuestion(tail, ""); pq.HasInteractiveMenu {
+		return false
+	}
+	mainLines, _ := splitOrcaScreenFooter(tail)
+	// Walk backwards from the bottom of main content. Check only the trailing content right above the
+	// footer/composer, stopping immediately at any newer user prompt or completed tool/reply block so
+	// historical interrupts from earlier turns NEVER false-trigger on later turns!
+	checked := 0
+	for i := len(mainLines) - 1; i >= 0 && checked < 2; i-- {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(mainLines[i], ""))
+		if plain == "" || isOrcaFullWidthRuleLine(plain) || orcaIdlePromptLineRe.MatchString(plain) {
+			continue
+		}
+		low := strings.ToLower(strings.Join(strings.Fields(plain), " "))
+		// Skip trailing tip / feedback hint lines that some CLIs print right beneath an interrupt notice.
+		if strings.HasPrefix(low, "tip:") || strings.HasPrefix(low, "└ tip:") || strings.HasPrefix(low, "╰ tip:") ||
+			strings.Contains(low, "hit /feedback") {
+			continue
+		}
+		// Never walk past a user prompt line or a new agent milestone/thought header from a newer turn.
+		if strings.HasPrefix(plain, "> ") || strings.HasPrefix(plain, "❯ ") || strings.HasPrefix(plain, "› ") ||
+			strings.HasPrefix(plain, "● ") || strings.HasPrefix(plain, "○ ") || strings.HasPrefix(plain, "▸ ") {
+			return false
+		}
+		checked++
+		trimmed := strings.TrimSpace(strings.TrimLeft(low, "└╰⎿■●○•·✗✕×- "))
+		if strings.HasPrefix(trimmed, "interrupted · what should") ||
+			strings.HasPrefix(trimmed, "interrupted: what should") ||
+			strings.HasPrefix(trimmed, "interrupted by user") ||
+			strings.HasPrefix(trimmed, "[request interrupted by user") ||
+			strings.HasPrefix(trimmed, "request interrupted by user") ||
+			strings.HasPrefix(trimmed, "conversation interrupted") ||
+			strings.HasPrefix(trimmed, "turn aborted") ||
+			strings.Contains(trimmed, "what should antigravity cli do instead") ||
+			strings.Contains(trimmed, "what should claude do instead") {
+			return true
+		}
+		// Bottom-most real content line is normal output (not an interrupt notice): stop immediately.
+		return false
+	}
+	return false
+}
+
+// OrcaScreenShowsLiveExecution reports whether a rendered Orca terminal screen shows unmistakable live execution.
 func OrcaScreenShowsLiveExecution(screen string) bool {
 	if strings.TrimSpace(screen) == "" {
 		return false
@@ -2523,13 +2600,16 @@ func (o *orcaSession) sendTerminalInputInternal(ctx context.Context, text string
 	}
 	specTimer.Stop()
 	trimText := strings.TrimSpace(text)
-	if enter && !raw && !interrupt && trimText != "" && !strings.HasPrefix(trimText, "/") {
+	if interrupt || (raw && text == "\x1b") {
+		o.markCancelRequested()
+	} else if enter && !raw && !interrupt && trimText != "" && !strings.HasPrefix(trimText, "/") {
 		o.mu.Lock()
 		o.steerPending = true
 		o.steerSentAtMs = sendStartMs
 		o.steerSentText = trimText
 		o.steerGraceUntil = time.Now().Add(18 * time.Second)
 		o.lastStateWorking = true
+		o.cancelRequestedAt = time.Time{}
 		o.mu.Unlock()
 	}
 	o.triggerFastRefresh()
@@ -5429,6 +5509,9 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	var steerGuardMs int64
 	var steerSentText string
 	var steerRetriedEnter bool
+	var interruptIdleSince time.Time
+	var cancelIdleSince time.Time
+	turnWatchStartedAt := time.Now()
 
 	// Shared state between the Orca viewport poller and the 20ms zero-subprocess local JSONL fast-lane!
 	var screenEmitMu sync.Mutex
@@ -5564,6 +5647,9 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			observedTailChange = false
 			doneTicks = 0
 			reattachNoPrompt = false
+			interruptIdleSince = time.Time{}
+			cancelIdleSince = time.Time{}
+			turnWatchStartedAt = time.Now()
 			lastScreenChangeAt = time.Now()
 		}
 		if !didInitialBackfill {
@@ -5781,6 +5867,62 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						}
 					}
 				}
+			}
+
+			// Fast interrupt/cancel settlement: Orca's `agent list` often stays stuck in "working" for ~2 minutes
+			// after Esc interrupts Antigravity/Claude/Codex CLI (`└ Interrupted · What should Antigravity CLI do instead?`).
+			// Detect the settled interrupted-idle screen directly so the stop button and "实时输出中…" clear within <1s!
+			if !inPicker && !o.isSendInFlight() && !o.inSteerGrace() {
+				cancelRecent := o.cancelRequestedWithin(20 * time.Second)
+				tailNow := resp.Result.Terminal.Tail
+				if orcaScreenShowsInterruptedIdle(tailNow) && (cancelRecent || sawWorking || observedTailChange || time.Since(turnWatchStartedAt) >= 2500*time.Millisecond) {
+					if interruptIdleSince.IsZero() {
+						interruptIdleSince = time.Now()
+					}
+					settleNeed := 1200 * time.Millisecond
+					if cancelRecent {
+						settleNeed = 350 * time.Millisecond
+					}
+					if time.Since(interruptIdleSince) >= settleNeed {
+						if waitingNotified {
+							waitingNotified = false
+							waitingStateKind = ""
+							activeCPID = ""
+							lastWaitingSig = ""
+							o.emit(AgentEvent{Kind: EventCheckpointCleared})
+						}
+						o.setWorkingState(false)
+						o.clearCancelRequested()
+						o.emit(AgentEvent{Kind: EventPaused, Phase: "已停止本轮，可继续"})
+						return
+					}
+				} else {
+					interruptIdleSince = time.Time{}
+				}
+				// Secondary fallback when user explicitly clicked Stop on a CLI that returned quietly to idle prompt without printing "Interrupted...".
+				if cancelRecent && looksLikeTier2IdlePrompt(tailNow) && !orcaScreenShowsLiveExecution(tailNow) && !parseOrcaTerminalQuestion(tailNow, "").HasInteractiveMenu {
+					if cancelIdleSince.IsZero() {
+						cancelIdleSince = time.Now()
+					}
+					if time.Since(cancelIdleSince) >= 2200*time.Millisecond {
+						if waitingNotified {
+							waitingNotified = false
+							waitingStateKind = ""
+							activeCPID = ""
+							lastWaitingSig = ""
+							o.emit(AgentEvent{Kind: EventCheckpointCleared})
+						}
+						o.setWorkingState(false)
+						o.clearCancelRequested()
+						o.emit(AgentEvent{Kind: EventPaused, Phase: "已停止本轮，可继续"})
+						return
+					}
+				} else {
+					cancelIdleSince = time.Time{}
+				}
+			} else {
+				interruptIdleSince = time.Time{}
+				cancelIdleSince = time.Time{}
 			}
 		}
 
@@ -7712,6 +7854,9 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 				} else if quickScreen != "" && !isOrcaTUIPickerScreen(quickScreen) && (normSt == "done" || normSt == "unknown") && orcaScreenShowsLiveExecution(strings.Split(quickScreen, "\n")) {
 					// Override stale `orca agent list` `"done"` when the live screen unmistakably shows active execution!
 					normSt = "working"
+				} else if quickScreen != "" && !isOrcaTUIPickerScreen(quickScreen) && normSt == "working" && orcaScreenShowsInterruptedIdle(strings.Split(quickScreen, "\n")) {
+					// Override stale `orca agent list` `"working"` when the CLI already settled on an interrupted idle screen!
+					normSt = "interrupted"
 				}
 				finalOSID := rec.OrcaSessionID
 				if finalOSID == "" {
@@ -7827,11 +7972,17 @@ func InspectDesktopSessionWithRecovery(ctx context.Context, stationID domain.Sta
 				normSt = "waiting"
 			}
 		}
-		if !strings.EqualFold(termStatus, "exited") && liveScreen != "" && !isOrcaTUIPickerScreen(liveScreen) &&
-			(normSt == "done" || normSt == "unknown") && orcaScreenShowsLiveExecution(strings.Split(liveScreen, "\n")) {
-			// Live terminal screen unmistakably shows active execution (`esc to cancel`, Braille spinner,
-			// `Running command...`, `○ Running (...)`, or queued follow-ups): override stale `orca agent list` `"done"`.
-			normSt = "working"
+		if !strings.EqualFold(termStatus, "exited") && liveScreen != "" && !isOrcaTUIPickerScreen(liveScreen) {
+			screenLines := strings.Split(liveScreen, "\n")
+			if (normSt == "done" || normSt == "unknown") && orcaScreenShowsLiveExecution(screenLines) {
+				// Live terminal screen unmistakably shows active execution (`esc to cancel`, Braille spinner,
+				// `Running command...`, `○ Running (...)`, or queued follow-ups): override stale `orca agent list` `"done"`.
+				normSt = "working"
+			} else if normSt == "working" && orcaScreenShowsInterruptedIdle(screenLines) {
+				// Live terminal screen unmistakably settled on user-interrupted idle (`Interrupted · What should ...`):
+				// override stale `orca agent list` `"working"` so desktop sync never ping-pongs the task back to running!
+				normSt = "interrupted"
+			}
 		}
 		finalOSID := rec.OrcaSessionID
 		if finalOSID == "" && st.ExactMatch && st.OrcaSessionID != "" {

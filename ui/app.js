@@ -2382,7 +2382,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       const kbdTxt = termShell.querySelector('.term-kbd-badge span');
       if (kbdTxt) kbdTxt.textContent = isRun ? '已就绪' : '可续接';
+      const stopBtn = termShell.querySelector('#btnTermCancelTurn');
+      if (!isRun) {
+        stopBtn?.remove();
+      } else if (!stopBtn) {
+        const promptBox = termShell.querySelector('#termPromptBox');
+        if (promptBox) {
+          promptBox.insertAdjacentHTML(
+            'beforeend',
+            `<button type="button" class="term-stop-ico-btn" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>`
+          );
+        }
+      }
+      const actBar = termShell.querySelector('#termActivityBar');
+      if (actBar && !isRun) {
+        const hasPendingEcho = getPendingTermEchoes(t.id).length > 0;
+        patchTermActivityBar(actBar, [], false, hasPendingEcho);
+      }
+      const hlEl = termShell.querySelector('#btnTermHintLeft');
+      if (hlEl && !isRun && String(hlEl.textContent || '').toLowerCase().includes('esc')) {
+        hlEl.textContent = '? for shortcuts';
+        if (hlEl.dataset) hlEl.dataset.termHintAct = 'shortcuts';
+      }
     }
+    if (t.st !== 'running') {
+      const steerStop = $('#btnSteerCancelTurn');
+      if (steerStop && steerStop.dataset?.cancelTurn === t.id) steerStop.remove();
+    }
+    syncComposerQueueModeUI(t.id);
   }
 
   function isEditingControlStaleForTask(t) {
