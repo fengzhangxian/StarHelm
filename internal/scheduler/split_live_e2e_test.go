@@ -98,6 +98,76 @@ func TestLiveSplitAllSixStationsEndToEnd(t *testing.T) {
 		assertRealAI(t, "Orca(Antigravity)", prop, "Orca (Antigravity)")
 	})
 
+	// 1b. Exact user screenshot real task (首页社区设置的活动标签下也需接入刷新推荐) with full 20+ real repos + Orca default sub-agent!
+	t.Run("Real28RepoTask_OrcaDefault_AutoDetect", func(t *testing.T) {
+		if !readyMap[domain.StationOrca] || !readyMap[domain.StationAgy] {
+			t.Skip("orca or agy not ready")
+		}
+		if _, stErr := os.Stat(`D:\赢他科技\bffoona`); stErr != nil {
+			t.Skip("real workspace D:\\赢他科技\\bffoona not present on host")
+		}
+		realRepos := []domain.RepoEntry{
+			{Name: "apigw", Path: `D:\赢他科技\apigw`},
+			{Name: "app-website-admin", Path: `D:\赢他科技\app-website-admin`},
+			{Name: "appmng", Path: `D:\赢他科技\appmng`},
+			{Name: "bffasl", Path: `D:\赢他科技\bffasl`},
+			{Name: "bffchbed", Path: `D:\赢他科技\bffchbed`},
+			{Name: "bffcrsmas", Path: `D:\赢他科技\bffcrsmas`},
+			{Name: "bffnuqq", Path: `D:\赢他科技\bffnuqq`},
+			{Name: "bffoona", Path: `D:\赢他科技\bffoona`},
+			{Name: "bffwand", Path: `D:\赢他科技\bffwand`},
+			{Name: "cif", Path: `D:\赢他科技\cif`},
+			{Name: "commons", Path: `D:\赢他科技\commons`},
+			{Name: "community", Path: `D:\赢他科技\community`},
+			{Name: "decorbeauty", Path: `D:\赢他科技\decorbeauty`},
+			{Name: "oona", Path: `D:\赢他科技\oona`},
+			{Name: "oona-web", Path: `D:\赢他科技\oona-web`},
+			{Name: "push_center", Path: `D:\赢他科技\push_center`},
+			{Name: "赢他科技", Path: `D:\赢他科技`},
+			{Name: "starhelm", Path: `D:\mywork\starhelm`},
+			{Name: "net-router", Path: `D:\mywork\net-router`},
+		}
+		realCfg := cfg
+		realCfg.Repos = realRepos
+		if err := st.SaveSettings(ctx, realCfg); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.SaveSettings(ctx, cfg) }()
+
+		realTask := domain.Task{
+			ID:            "tsk_real_activity_tab",
+			Source:        domain.SourceYunxiao,
+			ExternalID:    "WTFP-ACT",
+			SourceProject: "APP & Darwin",
+			Title:         "首页社区设置的活动标签下也需接入刷新推荐",
+			Description:   "当前：活动标签下的内容刷新后没有更新推荐，帖子仍保持固定位置\n期待：活动标签下的内容可做刷新推荐",
+			Status:        domain.StatusInbox,
+		}
+		if err := st.SaveTask(ctx, realTask); err != nil {
+			t.Fatal(err)
+		}
+
+		t0 := time.Now()
+		prop, err := sched.SplitTaskProposalWithOptions(ctx, realTask.ID, domain.SplitProposalOptions{
+			UseAI:           true,
+			Mode:            "requirement",
+			InspectCode:     true,
+			CodeInspectMode: "auto",
+			Station:         "orca",
+			SubAgent:        "", // 跟随默认 (Antigravity) — exact screenshot setup!
+			Model:           "gemini-4-neon-high",
+		})
+		if err != nil {
+			t.Fatalf("Real28RepoTask error after %v: %v", time.Since(t0), err)
+		}
+		t.Logf("Real28RepoTask elapsed=%v engine=%q inspected=%v items=%d warnings=%v rationale=%q",
+			time.Since(t0).Round(time.Millisecond), prop.Engine, prop.InspectedRepos, len(prop.Items), prop.Warnings, prop.Rationale)
+		for idx, it := range prop.Items {
+			t.Logf("  item #%d [%s/%s] %s | rationale=%s", idx+1, it.RoleLabel, it.OwnerScope, it.Title, it.Rationale)
+		}
+		assertRealAI(t, "Real28RepoTask_OrcaDefault", prop, "Orca (Antigravity)")
+	})
+
 	// 2. Direct Antigravity (gemini-4-neon-high + explicit repo)
 	t.Run("Antigravity_Direct", func(t *testing.T) {
 		if !readyMap[domain.StationAgy] {

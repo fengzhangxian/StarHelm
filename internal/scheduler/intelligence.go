@@ -1118,7 +1118,12 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 					prop = parsed
 					gotAI = true
 				} else {
-					aiFallbackNotice = fmt.Sprintf("AI（%s）返回格式无法解析，已自动回退为内置规则拆解，建议重试", engine)
+					preview := strings.Join(strings.Fields(raw), " ")
+					if preview != "" {
+						aiFallbackNotice = fmt.Sprintf("AI（%s）返回格式无法解析（%s），已自动回退为内置规则拆解，建议重试", engine, intelTruncateRunes(preview, 64))
+					} else {
+						aiFallbackNotice = fmt.Sprintf("AI（%s）返回格式无法解析，已自动回退为内置规则拆解，建议重试", engine)
+					}
 				}
 			} else if aiErr != nil {
 				aiFallbackNotice = fmt.Sprintf("AI 拆单调用未成功（%s），已自动回退为内置规则拆解", intelTruncateRunes(strings.TrimSpace(aiErr.Error()), 90))
@@ -3547,7 +3552,10 @@ func intelBuildSplitPromptWithOptions(
 		var b strings.Builder
 		b.WriteString("请以我本人的日常研发口吻，把下面的任务拆成 2~5 个清晰、好落地的子任务，并标好先后顺序。文案要自然、简明、直接说清楚做什么和怎么验，不要写「拆分依据」「根据分析」这类生硬套话。\n")
 		if inspectCode {
-			b.WriteString("你当前处于只读代码查证模式，可先用 Grep/Glob/Read 做 2~4 次精准只读检索核实真实代码路径与模块边界（不要修改任何文件），再输出 JSON。\n")
+			b.WriteString("【硬性时间与只读查证预算（必须严格遵守）】\n")
+			b.WriteString("- 你当前处于只读代码查证模式，最多只能执行 **2 轮只读工具调用（总计不超过 4 次 rg/Grep/Read）**！\n")
+			b.WriteString("- 第 1 轮：定位最相关的 1~2 个仓库入口文件；第 2 轮：只读 1~3 个核心源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 测试文件）。\n")
+			b.WriteString("- 读完后**立即停止继续探索**，直接输出严格合法的 JSON（绝不展开第 3 轮检索；严禁调用 subagent/swarm/workflow/schedule，也不要修改任何文件）。\n")
 			intelAppendSplitCodeReposSection(&b, codeMode, codeRepos)
 		}
 		b.WriteString("要求只输出严格合法的 JSON 对象：\n")
@@ -3570,9 +3578,15 @@ func intelBuildSplitPromptWithOptions(
 	b.WriteString("8. 依赖关系准确：例如 APP 依赖后端接口时 dependsOnIndex 指向后端下标，后端依赖算法接口时指向算法下标；可并行则为 -1。\n")
 	if inspectCode {
 		if codeMode == "auto" {
-			b.WriteString("9. 【AI 自动识别仓库 + 只读代码查证】你拥有本地只读查证权限。请先从下方本地仓库清单中自主判断与本需求最相关的 1~3 个仓库，直接用本地只读文件/检索命令核实接口、入参、字段和调用链（切勿修改任何文件；不要等待人工审批，如外部 MCP 不可用则直接读文件/检索），核实完毕后输出严格合法的 JSON（可在顶层 `inspectedRepos` 中列出实际查证的仓库名）。\n")
+			b.WriteString("9. 【AI 自动识别仓库 + 只读代码查证 · 硬性时间与工具预算（必须严格遵守）】你拥有本地只读查证权限，但最多只能执行 **2 轮只读工具调用（总计不超过 4 次 rg/Grep/Read）**：\n")
+			b.WriteString("   - 第 1 轮：从下方清单选出最相关的 1~2 个仓库，用 1 条 rg/Grep 定位核心入口文件；\n")
+			b.WriteString("   - 第 2 轮：只读 1~3 个最关键的核心源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 测试文件与规范文档）；\n")
+			b.WriteString("   - 读完后**立即停止继续探索**，直接一次性输出严格合法的 JSON（绝不展开第 3 轮检索；严禁调用 subagent/swarm/workflow/schedule 等异步派发工具，切勿修改任何文件，也不要等待人工审批；可在顶层 `inspectedRepos` 中列出实际查证的仓库名）。\n")
 		} else {
-			b.WriteString("9. 【多仓库只读代码查证】你拥有本地只读查证权限。请在下方用户指定的仓库路径中做 2~5 次精准只读检索，跨仓库核实上下游接口、入参、字段和调用链（切勿修改任何文件；不要等待人工审批，如外部 MCP 不可用则直接读文件/检索），核实完毕后输出严格合法的 JSON。\n")
+			b.WriteString("9. 【多仓库只读代码查证 · 硬性时间与工具预算（必须严格遵守）】你拥有本地只读查证权限，但最多只能执行 **2 轮只读工具调用（总计不超过 4 次 rg/Grep/Read）**：\n")
+			b.WriteString("   - 第 1 轮：在下方用户指定的仓库路径中，用 1 条 rg/Grep 定位核心接口、入参、字段或调用链文件；\n")
+			b.WriteString("   - 第 2 轮：只读 1~3 个最关键的核心源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 测试文件与规范文档）；\n")
+			b.WriteString("   - 读完后**立即停止继续探索**，直接一次性输出严格合法的 JSON（绝不展开第 3 轮检索；严禁调用 subagent/swarm/workflow/schedule 等异步派发工具，切勿修改任何文件，也不要等待人工审批）。\n")
 		}
 		intelAppendSplitCodeReposSection(&b, codeMode, codeRepos)
 	}
@@ -3766,29 +3780,320 @@ func intelBuildSplitPrompt(task domain.Task) string {
 	return b.String()
 }
 
+type intelFlexString string
+
+func (f *intelFlexString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		*f = intelFlexString(s)
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(trimmed, &arr); err == nil {
+		parts := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if t := strings.TrimSpace(item); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		*f = intelFlexString(strings.Join(parts, "\n"))
+		return nil
+	}
+	var anyArr []any
+	if err := json.Unmarshal(trimmed, &anyArr); err == nil {
+		parts := make([]string, 0, len(anyArr))
+		for _, item := range anyArr {
+			if t := strings.TrimSpace(fmt.Sprint(item)); t != "" && t != "<nil>" {
+				parts = append(parts, t)
+			}
+		}
+		*f = intelFlexString(strings.Join(parts, "\n"))
+		return nil
+	}
+	return nil
+}
+
+type intelFlexStringSlice []string
+
+func (f *intelFlexStringSlice) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = nil
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(trimmed, &arr); err == nil {
+		*f = intelFlexStringSlice(arr)
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(trimmed, &single); err == nil {
+		if t := strings.TrimSpace(single); t != "" {
+			*f = intelFlexStringSlice([]string{t})
+		}
+		return nil
+	}
+	return nil
+}
+
+type intelFlexDepIndex struct {
+	Set   bool
+	Value int
+}
+
+func (f *intelFlexDepIndex) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var iv int
+	if err := json.Unmarshal(trimmed, &iv); err == nil {
+		f.Set, f.Value = true, iv
+		return nil
+	}
+	var fv float64
+	if err := json.Unmarshal(trimmed, &fv); err == nil {
+		f.Set, f.Value = true, int(fv)
+		return nil
+	}
+	var sv string
+	if err := json.Unmarshal(trimmed, &sv); err == nil {
+		sv = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sv), "#"))
+		if n, err2 := strconv.Atoi(sv); err2 == nil {
+			f.Set, f.Value = true, n
+		}
+		return nil
+	}
+	var ivs []int
+	if err := json.Unmarshal(trimmed, &ivs); err == nil {
+		for _, n := range ivs {
+			if n >= 0 {
+				f.Set, f.Value = true, n
+				return nil
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+// intelStripTrailingJSONCommas removes illegal trailing commas before '}' or ']' outside JSON strings.
+func intelStripTrailingJSONCommas(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	inStr := false
+	escaped := false
+	for i := 0; i < len(src); i++ {
+		ch := src[i]
+		if inStr {
+			b.WriteByte(ch)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == ',' {
+			j := i + 1
+			for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+				j++
+			}
+			if j < len(src) && (src[j] == '}' || src[j] == ']') {
+				continue
+			}
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+// intelScanBalancedJSONSpans finds balanced top-level openCh..closeCh spans while respecting JSON string literals.
+func intelScanBalancedJSONSpans(raw string, openCh, closeCh byte) []string {
+	var spans []string
+	inStr := false
+	escaped := false
+	depth := 0
+	start := -1
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if ch == '"' {
+			if depth > 0 {
+				inStr = true
+			}
+			continue
+		}
+		if ch == openCh {
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		} else if ch == closeCh && depth > 0 {
+			depth--
+			if depth == 0 && start >= 0 {
+				spans = append(spans, raw[start:i+1])
+				start = -1
+			}
+		}
+	}
+	return spans
+}
+
+// intelExtractSplitJSONCandidates extracts ordered JSON object candidates from free-form AI output,
+// handling prose with braces like `/api/{id}`, multiple code blocks, trailing commas, and bare arrays.
+func intelExtractSplitJSONCandidates(raw string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+
+	// 1. Fenced code blocks (last to first — final answer is typically at the end).
+	var fences []string
+	rem := raw
+	for {
+		idx := strings.Index(rem, "```")
+		if idx < 0 {
+			break
+		}
+		rest := rem[idx+3:]
+		nl := strings.IndexByte(rest, '\n')
+		if nl < 0 {
+			break
+		}
+		body := rest[nl+1:]
+		end := strings.Index(body, "```")
+		if end < 0 {
+			fences = append(fences, strings.TrimSpace(body))
+			break
+		}
+		fences = append(fences, strings.TrimSpace(body[:end]))
+		rem = body[end+3:]
+	}
+	for i := len(fences) - 1; i >= 0; i-- {
+		f := fences[i]
+		if strings.HasPrefix(f, "{") {
+			add(f)
+		} else if strings.HasPrefix(f, "[") {
+			add(`{"items":` + f + `}`)
+		}
+		for _, sp := range intelScanBalancedJSONSpans(f, '{', '}') {
+			add(sp)
+		}
+	}
+
+	// 2. Balanced top-level {...} objects in full raw output (prefer ones mentioning "items"/"subtasks"/"tasks", last to first).
+	objs := intelScanBalancedJSONSpans(raw, '{', '}')
+	for i := len(objs) - 1; i >= 0; i-- {
+		low := strings.ToLower(objs[i])
+		if strings.Contains(low, `"items"`) || strings.Contains(low, `"subtasks"`) || strings.Contains(low, `"tasks"`) {
+			add(objs[i])
+		}
+	}
+	for i := len(objs) - 1; i >= 0; i-- {
+		add(objs[i])
+	}
+
+	// 3. Bare top-level [...] array fallback.
+	arrs := intelScanBalancedJSONSpans(raw, '[', ']')
+	for i := len(arrs) - 1; i >= 0; i-- {
+		if strings.Contains(arrs[i], "{") {
+			add(`{"items":` + arrs[i] + `}`)
+		}
+	}
+
+	// 4. Legacy outer-brace fallback.
+	if leg := intelExtractJSONObject(raw); leg != "" {
+		add(leg)
+	}
+	return out
+}
+
 func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal, bool) {
-	jsonText := intelExtractJSONObject(raw)
-	if jsonText == "" {
+	candidates := intelExtractSplitJSONCandidates(raw)
+	if len(candidates) == 0 {
 		return domain.SubtaskSplitProposal{}, false
 	}
 	type rawSplitItem struct {
-		Title            string `json:"title"`
-		Description      string `json:"description"`
-		Acceptance       string `json:"acceptance"`
-		DependsOnIndex   *int   `json:"dependsOnIndex"`
-		Role             string `json:"role"`
-		RoleLabel        string `json:"roleLabel"`
-		ServiceName      string `json:"serviceName"`
-		Rationale        string `json:"rationale"`
-		OwnerScope       string `json:"ownerScope"`
-		WorkitemCategory string `json:"workitemCategory"`
+		Title            intelFlexString   `json:"title"`
+		Name             intelFlexString   `json:"name"`
+		Summary          intelFlexString   `json:"summary"`
+		Description      intelFlexString   `json:"description"`
+		Acceptance       intelFlexString   `json:"acceptance"`
+		DependsOnIndex   intelFlexDepIndex `json:"dependsOnIndex"`
+		Role             string            `json:"role"`
+		RoleLabel        string            `json:"roleLabel"`
+		ServiceName      string            `json:"serviceName"`
+		Rationale        intelFlexString   `json:"rationale"`
+		OwnerScope       string            `json:"ownerScope"`
+		WorkitemCategory string            `json:"workitemCategory"`
 	}
-	var payload struct {
-		Rationale      string         `json:"rationale"`
-		InspectedRepos []string       `json:"inspectedRepos"`
-		Items          []rawSplitItem `json:"items"`
+	type splitPayload struct {
+		Rationale      intelFlexString      `json:"rationale"`
+		InspectedRepos intelFlexStringSlice `json:"inspectedRepos"`
+		Items          []rawSplitItem       `json:"items"`
+		Subtasks       []rawSplitItem       `json:"subtasks"`
+		Tasks          []rawSplitItem       `json:"tasks"`
 	}
-	if err := json.Unmarshal([]byte(jsonText), &payload); err != nil {
+
+	var payload splitPayload
+	var rawItems []rawSplitItem
+	parsedOK := false
+	for _, cand := range candidates {
+		var p splitPayload
+		err := json.Unmarshal([]byte(cand), &p)
+		if err != nil {
+			cleaned := intelStripTrailingJSONCommas(cand)
+			if cleaned != cand {
+				err = json.Unmarshal([]byte(cleaned), &p)
+			}
+		}
+		if err != nil {
+			continue
+		}
+		items := p.Items
+		if len(items) == 0 {
+			items = p.Subtasks
+		}
+		if len(items) == 0 {
+			items = p.Tasks
+		}
+		if len(items) == 0 {
+			continue
+		}
+		payload = p
+		rawItems = items
+		parsedOK = true
+		break
+	}
+	if !parsedOK {
 		return domain.SubtaskSplitProposal{}, false
 	}
 	maxItems := 5
@@ -3797,17 +4102,23 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 		maxItems = 6
 		minItems = 1
 	}
-	clean := make([]domain.SubtaskSplitItem, 0, len(payload.Items))
-	origToClean := make(map[int]int, len(payload.Items))
-	rawDeps := make([]int, 0, len(payload.Items))
-	for origIdx, it := range payload.Items {
-		title := strings.TrimSpace(it.Title)
+	clean := make([]domain.SubtaskSplitItem, 0, len(rawItems))
+	origToClean := make(map[int]int, len(rawItems))
+	rawDeps := make([]int, 0, len(rawItems))
+	for origIdx, it := range rawItems {
+		title := strings.TrimSpace(string(it.Title))
+		if title == "" {
+			title = strings.TrimSpace(string(it.Name))
+		}
+		if title == "" {
+			title = strings.TrimSpace(string(it.Summary))
+		}
 		if title == "" {
 			continue
 		}
 		dep := -1
-		if it.DependsOnIndex != nil && *it.DependsOnIndex >= 0 {
-			dep = *it.DependsOnIndex
+		if it.DependsOnIndex.Set && it.DependsOnIndex.Value >= 0 {
+			dep = it.DependsOnIndex.Value
 		}
 		role := intelNormalizeSplitRole(it.Role)
 		if strings.TrimSpace(it.Role) == "" && mode != "requirement" {
@@ -3821,21 +4132,21 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 				ownerScope = "self"
 			}
 		}
-		cat := strings.TrimSpace(it.WorkitemCategory)
-		if cat != "Req" && cat != "Task" {
-			cat = "Task"
+		cat := "Task"
+		if strings.EqualFold(strings.TrimSpace(it.WorkitemCategory), "req") {
+			cat = "Req"
 		}
 		origToClean[origIdx] = len(clean)
 		rawDeps = append(rawDeps, dep)
 		clean = append(clean, domain.SubtaskSplitItem{
 			Title:            intelTruncateRunes(title, 64),
-			Description:      strings.TrimSpace(it.Description),
-			Acceptance:       strings.TrimSpace(it.Acceptance),
+			Description:      strings.TrimSpace(string(it.Description)),
+			Acceptance:       strings.TrimSpace(string(it.Acceptance)),
 			DependsOnIndex:   -1,
 			Role:             role,
 			RoleLabel:        intelFallbackStr(strings.TrimSpace(it.RoleLabel), intelSplitRoleLabel(role)),
 			ServiceName:      strings.TrimSpace(it.ServiceName),
-			Rationale:        strings.TrimSpace(it.Rationale),
+			Rationale:        strings.TrimSpace(string(it.Rationale)),
 			OwnerScope:       ownerScope,
 			WorkitemCategory: cat,
 		})
@@ -3858,7 +4169,7 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 	for i := range clean {
 		clean[i].DependsOnIndex = sanitizedDeps[i]
 	}
-	rationale := strings.TrimSpace(payload.Rationale)
+	rationale := strings.TrimSpace(string(payload.Rationale))
 	if rationale == "" {
 		if mode == "requirement" {
 			rationale = fmt.Sprintf("已按职能分工与上下游依赖拆解为 %d 个协作子任务。", len(clean))

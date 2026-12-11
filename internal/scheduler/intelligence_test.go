@@ -1158,10 +1158,16 @@ func TestSplitCodeInspectMultiRepoAutoAndMultiTurnRefinement(t *testing.T) {
 		}
 	}
 
-	// 6. intelParseSplitJSON parses optional inspectedRepos array cleanly.
+	// 6. intelParseSplitJSON parses optional inspectedRepos array cleanly AND tolerates LLM formatting quirks
+	// (braces in prose before/after JSON, array-valued acceptance/description, string/array dependsOnIndex, trailing commas).
 	parsed, ok := intelParseSplitJSON(parent.ID, `{"rationale":"核查了 bffoona 和 darwin","inspectedRepos":["bffoona-service","darwin-algo"],"items":[{"role":"backend_self","ownerScope":"self","title":"后端-补齐活动标签刷新","description":"透传 refresh","acceptance":"接口兼容","rationale":"bffoona 未传 refresh","dependsOnIndex":-1}]}`, "requirement")
 	if !ok || len(parsed.InspectedRepos) != 2 || parsed.InspectedRepos[0] != "bffoona-service" {
 		t.Fatalf("expected parsed inspectedRepos, got ok=%v repos=%+v", ok, parsed.InspectedRepos)
+	}
+	messyRaw := "已查证 /api/v1/posts/{id} 接口与 {refresh} 字段，最终方案如下：\n```json\n{\n  \"rationale\": [\"活动标签未接刷新\", \"APP 侧无需修改\"],\n  \"inspectedRepos\": \"bffoona\",\n  \"items\": [\n    {\n      \"role\": \"backend_self\",\n      \"title\": \"后端-活动标签接入刷新推荐\",\n      \"description\": [\"透传 refresh\", \"兜底默认排序\"],\n      \"acceptance\": [\"1. 活动标签下拉刷新生效\", \"2. 普通标签不受影响\"],\n      \"rationale\": \"bffoona 活动接口写死了静态查询\",\n      \"dependsOnIndex\": \"-1\",\n    },\n  ],\n}\n```\n说明：字段 {refresh} 已兼容。"
+	messyParsed, ok := intelParseSplitJSON(parent.ID, messyRaw, "requirement")
+	if !ok || len(messyParsed.Items) != 1 || messyParsed.Items[0].Title != "后端-活动标签接入刷新推荐" || !strings.Contains(messyParsed.Items[0].Acceptance, "活动标签下拉刷新生效") || len(messyParsed.InspectedRepos) != 1 || messyParsed.InspectedRepos[0] != "bffoona" {
+		t.Fatalf("expected messy LLM JSON parsed cleanly, got ok=%v prop=%+v", ok, messyParsed)
 	}
 }
 

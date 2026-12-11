@@ -97,7 +97,7 @@ func buildCodexArgs(spec RunSpec, resumeID string) []string {
 	sb := strings.ToLower(strings.TrimSpace(spec.Sandbox))
 	switch mode {
 	case domain.PermReadOnly:
-		args = append(args, "-s", "read-only")
+		args = append(args, "-s", "read-only", "-c", `approval_policy="never"`)
 	case domain.PermEditable:
 		args = append(args, "-s", "workspace-write")
 	default: // PermAutonomousLocal
