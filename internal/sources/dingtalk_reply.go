@@ -105,7 +105,17 @@ func parseDWSAuthStatusJSON(bin string, raw []byte) (domain.DWSStatus, bool) {
 		return st, false
 	}
 	if vc, ok := obj["version_check"].(map[string]any); ok {
-		st.Version = strAny(vc["current"])
+		cur := strAny(vc["current"])
+		if cur != "" && !strings.HasPrefix(strings.ToLower(cur), "v") {
+			cur = "v" + cur
+		}
+		st.Version = cur
+		latest := strAny(vc["latest"])
+		if latest != "" && !strings.HasPrefix(strings.ToLower(latest), "v") {
+			latest = "v" + latest
+		}
+		st.LatestVersion = latest
+		st.UpdateAvailable = strings.EqualFold(strAny(vc["status"]), "update_available") && latest != "" && !strings.EqualFold(latest, cur)
 	}
 	auth, hasAuth := obj["authenticated"].(bool)
 	tokValid, _ := obj["token_valid"].(bool)

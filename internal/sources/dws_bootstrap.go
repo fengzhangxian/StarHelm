@@ -113,6 +113,68 @@ type DWSInstallResult struct {
 	Source  string `json:"source"`
 }
 
+// StopDWSEventBus asks dws to cleanly shut down its background event bus daemon before binary upgrade.
+func StopDWSEventBus(ctx context.Context, bin string) {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(sCtx, bin, "event", "stop", "--all", "-y")
+	sysutil.ConfigureCmdLifecycle(cmd)
+	_ = cmd.Run()
+}
+
+// UpgradeExistingDWS runs `dws upgrade -y --skip-skills` on an existing standalone binary so both StarHelm
+// and any user terminal invocations stay on the exact same latest version.
+func UpgradeExistingDWS(ctx context.Context, bin string) (DWSInstallResult, error) {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return DWSInstallResult{}, errors.New("empty dws binary path")
+	}
+	if !dwsInstallInFlight.CompareAndSwap(false, true) {
+		return DWSInstallResult{}, errors.New("正在下载安装 dws 组件，请稍候")
+	}
+	defer dwsInstallInFlight.Store(false)
+
+	uCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(uCtx, bin, "upgrade", "-y", "--skip-skills")
+	sysutil.ConfigureCmdLifecycle(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(dwsANSIRe.ReplaceAllString(string(out), ""))
+		if len(msg) > 220 {
+			msg = msg[len(msg)-220:]
+		}
+		return DWSInstallResult{}, fmt.Errorf("dws 自更新失败: %v %s", err, msg)
+	}
+	InvalidateDWSProbeCache()
+	ver := ""
+	vCtx, vCancel := context.WithTimeout(ctx, 8*time.Second)
+	defer vCancel()
+	vCmd := exec.CommandContext(vCtx, bin, "--version")
+	sysutil.ConfigureCmdLifecycle(vCmd)
+	if vOut, vErr := vCmd.CombinedOutput(); vErr == nil {
+		for _, line := range strings.Split(string(vOut), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(strings.ToLower(line), "dws version ") {
+				fields := strings.Fields(line)
+				if len(fields) >= 3 {
+					ver = fields[2]
+					break
+				}
+			}
+		}
+	}
+	return DWSInstallResult{
+		Path:    bin,
+		Version: ver,
+		Source:  "dws 官方自更新",
+	}, nil
+}
+
 // InstallDWS downloads the official DingTalk Workspace CLI (dws.exe) for the current Windows arch
 // from Gitee mirror (with GitHub fallback) and atomically extracts it into StarHelm's managed bin directory.
 func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) {

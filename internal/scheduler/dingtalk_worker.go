@@ -336,16 +336,18 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 				w.runStream(runCtx, kind, args)
 			}(l.kind, l.args)
 			if idx == 0 {
+				// Give the first listener enough time to initialize the shared dws `_bus` named pipe
+				// before starting direct/group consumers so they never race on Windows pipe creation (exit status 5).
 				select {
 				case <-runCtx.Done():
 					return
-				case <-time.After(2 * time.Second):
+				case <-time.After(3500 * time.Millisecond):
 				}
 			} else {
 				select {
 				case <-runCtx.Done():
 					return
-				case <-time.After(700 * time.Millisecond):
+				case <-time.After(1200 * time.Millisecond):
 				}
 			}
 		}
@@ -461,8 +463,33 @@ func (w *dingTalkWorker) RestartStreams(parentCtx context.Context) {
 	w.Reconcile(parentCtx, cfg)
 }
 
+func isTransientDWSBusRace(errHint string) bool {
+	low := strings.ToLower(strings.TrimSpace(errHint))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "discover bus") ||
+		strings.Contains(low, "busctl") ||
+		strings.Contains(low, "dialpipe") ||
+		strings.Contains(low, "exit status 5")
+}
+
+func (w *dingTalkWorker) clearStreamErrorIfHealthy(kind string) {
+	w.mu.Lock()
+	changed := false
+	if w.lastError != "" && (strings.Contains(w.lastError, "dws "+kind) || isTransientDWSBusRace(w.lastError)) {
+		w.lastError = ""
+		changed = true
+	}
+	w.mu.Unlock()
+	if changed && w.sched != nil {
+		w.sched.emit("state:changed", nil)
+	}
+}
+
 func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []string) {
 	backoff := 5 * time.Second
+	busRaceStreak := 0
 	for ctx.Err() == nil {
 		cfg, _ := w.sched.store.LoadSettings(ctx)
 		bin := sources.FindDWSBinary(cfg.DWSPath)
@@ -516,6 +543,17 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 		// Bind dws.exe (and its descendant `dws.exe event _bus`) to a Windows Job Object with KILL_ON_JOB_CLOSE
 		// so no zombie listeners ever leak if StarHelm crashes or is force-stopped.
 		_ = sysutil.AttachKillOnExit(cmd)
+
+		// `dws event +listen-im -f ndjson` is silent on stderr once connected; if the listener stays alive
+		// cleanly for 12s, automatically clear any stale startup/reconnect error for this stream.
+		go func(aliveCtx context.Context, k string) {
+			select {
+			case <-aliveCtx.Done():
+				return
+			case <-time.After(12 * time.Second):
+				w.clearStreamErrorIfHealthy(k)
+			}
+		}(cmdCtx, kind)
 
 		var stderrMu sync.Mutex
 		var lastStderrLine string
@@ -608,19 +646,31 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 		errHint := lastStderrLine
 		stderrMu.Unlock()
 		if time.Since(started) > time.Minute {
+			busRaceStreak = 0
 			w.mu.Lock()
 			w.pollFailStreak = 0
 			w.mu.Unlock()
 		}
-		if errHint != "" && time.Since(started) < time.Minute {
+		isBusRace := isTransientDWSBusRace(errHint)
+		if isBusRace {
+			busRaceStreak++
+		} else {
+			busRaceStreak = 0
+		}
+		if isBusRace && busRaceStreak <= 2 {
+			// Quietly retry transient Windows named-pipe startup race without flashing a sticky red error banner.
+			backoff = 3 * time.Second
+		} else if errHint != "" && time.Since(started) < time.Minute {
 			w.recordRuntimeError(fmt.Sprintf("dws %s 监听中断: %s", kind, errHint), false)
 		} else if waitErr != nil && time.Since(started) < 20*time.Second {
 			w.recordRuntimeError(fmt.Sprintf("dws %s 监听异常退出: %v", kind, waitErr), false)
 		}
-		if time.Since(started) > time.Minute {
-			backoff = 5 * time.Second
-		} else if backoff < 60*time.Second {
-			backoff *= 2
+		if !isBusRace {
+			if time.Since(started) > time.Minute {
+				backoff = 5 * time.Second
+			} else if backoff < 60*time.Second {
+				backoff *= 2
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -747,6 +797,7 @@ func extractDingTalkCIDFromTask(t domain.Task) string {
 }
 
 func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map[string]any) {
+	w.clearStreamErrorIfHealthy(kind)
 	cfg := w.getCachedSettings(ctx)
 	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
 	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)

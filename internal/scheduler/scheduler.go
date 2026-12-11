@@ -5083,16 +5083,30 @@ func (s *Scheduler) InstallDWS(ctx context.Context) (sources.DWSInstallResult, d
 		s.ReconcileDingTalk(context.Background())
 	}()
 
-	// Stop running dws listener child processes first so Windows never rejects replacing dws.exe.
+	// Stop running dws listener child processes AND its shared background `_bus` daemon first so Windows
+	// never rejects replacing dws.exe or leaves a stale named pipe behind.
 	s.dtWorker.Stop()
-
-	installRoot := s.store.RootDir()
-	if strings.EqualFold(filepath.Base(installRoot), "Data") {
-		installRoot = filepath.Dir(installRoot)
+	curCfg, _ := s.store.LoadSettings(ctx)
+	existingBin := sources.FindDWSBinary(curCfg.DWSPath)
+	if existingBin != "" {
+		sources.StopDWSEventBus(ctx, existingBin)
+		time.Sleep(400 * time.Millisecond)
 	}
-	res, err := sources.InstallDWS(ctx, installRoot)
-	if err != nil {
-		return res, domain.DWSStatus{}, err
+
+	var res sources.DWSInstallResult
+	var err error
+	if existingBin != "" {
+		res, err = sources.UpgradeExistingDWS(ctx, existingBin)
+	}
+	if existingBin == "" || err != nil {
+		installRoot := s.store.RootDir()
+		if strings.EqualFold(filepath.Base(installRoot), "Data") {
+			installRoot = filepath.Dir(installRoot)
+		}
+		res, err = sources.InstallDWS(ctx, installRoot)
+		if err != nil {
+			return res, domain.DWSStatus{}, err
+		}
 	}
 	cfg, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
 		c.DWSPath = res.Path
@@ -5102,6 +5116,7 @@ func (s *Scheduler) InstallDWS(ctx context.Context) (sources.DWSInstallResult, d
 		cfg, _ = s.store.LoadSettings(ctx)
 		cfg.DWSPath = res.Path
 	}
+	sources.InvalidateDWSProbeCache()
 	st := sources.ProbeDWS(ctx, cfg)
 	s.RefreshProbes(ctx)
 	return res, st, nil

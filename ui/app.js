@@ -15929,7 +15929,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="probe-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong><i class="s-dot ${rtOk ? 'ok' : (dwsChecking ? 'muted' : 'err')}" style="margin-right:6px"></i>${esc(rtTitle)}</strong>
-            <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-3)">${esc(dwsSt?.version ? `${modeLbl} · ${dwsSt.version}` : modeLbl)}</span>
+            <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-3)">${esc(dwsSt?.version ? `${modeLbl} · ${dwsSt.version}${dwsSt.updateAvailable && dwsSt.latestVersion ? ` → ${dwsSt.latestVersion}` : ''}` : modeLbl)}</span>
           </div>
           <div style="color:var(--text-2);font-size:11.5px;line-height:1.5">${esc(rtDetail)}</div>
           ${isNative ? `
@@ -15939,7 +15939,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${dwsReady ? `<button class="btn" type="button" id="btnLoginDWS" ${ui.dwsLoggingIn ? 'disabled' : ''} style="height:24px;font-size:11px">${ui.dwsLoggingIn ? '等待浏览器扫码...' : '重新扫码 / 切换企业'}</button>` : ''}
               ${ui.dwsLoggingIn && ui.dwsLoginURL ? `<button class="btn" type="button" id="btnDwsReopenAuth" style="height:26px;font-size:11.5px">重新打开浏览器</button><button class="btn" type="button" id="btnDwsCopyAuth" style="height:26px;font-size:11.5px">复制授权链接</button>` : ''}
               ${ui.dwsLoggingIn ? `<button class="btn" type="button" id="btnDwsCancelAuth" style="height:26px;font-size:11.5px">取消</button>` : ''}
-              ${dwsInstalled ? `<button class="btn" type="button" id="btnInstallDWS" ${ui.dwsInstalling ? 'disabled' : ''} style="height:24px;font-size:11px">${ui.dwsInstalling ? '正在更新 dws...' : '更新 / 重装 dws'}</button>` : ''}
+              ${dwsInstalled ? `<button class="btn${dwsSt?.updateAvailable ? ' primary' : ''}" type="button" id="btnInstallDWS" ${ui.dwsInstalling ? 'disabled' : ''} style="height:24px;font-size:11px">${ui.dwsInstalling ? '正在更新 dws...' : (dwsSt?.updateAvailable && dwsSt?.latestVersion ? `一键更新 dws (${esc(dwsSt.latestVersion)})` : '更新 / 重装 dws')}</button>` : ''}
             </div>
             ${ui.dwsLoggingIn ? `<div style="color:${ui.dwsLoginOpenErr ? 'var(--warn)' : 'var(--text-3)'};font-size:11px;line-height:1.45">${ui.dwsLoginOpenErr ? esc(ui.dwsLoginOpenErr) : (ui.dwsLoginURL ? '如果浏览器没有自动弹出，可点上方「重新打开浏览器」或「复制授权链接」粘贴到浏览器完成扫码。' : '正在向 dws 获取钉钉扫码授权链接...')}</div>` : ''}` : ''}
           ${isNative && rt?.logs?.length ? `
@@ -21740,7 +21740,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.dwsInstalling = true;
       renderSidebar();
       if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
-      toast('正在从官方镜像下载钉钉 dws 组件，请稍候...');
+      const wasInstalled = !!state?.dws?.path;
+      toast(wasInstalled ? '正在停止旧监听并更新钉钉 dws 组件，请稍候...' : '正在从官方镜像下载钉钉 dws 组件，请稍候...');
       try {
         const r = await callBackend('installDWS');
         ui.dwsInstalling = false;
@@ -21751,7 +21752,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           setSnapshot(r.snapshot);
           if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
         }
-        toast(`dws ${r?.install?.version || ''} 安装成功（${r?.install?.source || '官方源'}）`);
+        toast(`dws ${r?.install?.version || ''} 更新成功（${r?.install?.source || '官方源'}）`);
         if (autoLogin || !r?.status?.ready) {
           ui.dwsLoggingIn = true;
           ui.dwsLoginURL = '';

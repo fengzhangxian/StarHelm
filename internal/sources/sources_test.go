@@ -1108,6 +1108,19 @@ func TestDWSAuthStatusRefreshTokenAndTransientTimeout(t *testing.T) {
 	if cold.Ready || cold.NeedsAuth || !cold.TransientError {
 		t.Fatalf("expected cold-boot transient timeout to set TransientError=true and NeedsAuth=false, got %+v", cold)
 	}
+	// 6. version_check parsing: normalizes leading 'v' and surfaces UpdateAvailable accurately
+	stUpd, ok := parseDWSAuthStatusJSON(`C:\bin\dws.exe`, []byte(`{"authenticated":true,"token_valid":true,"version_check":{"current":"v1.0.69","latest":"1.0.72","status":"update_available"}}`))
+	if !ok || stUpd.Version != "v1.0.69" || stUpd.LatestVersion != "v1.0.72" || !stUpd.UpdateAvailable {
+		t.Fatalf("expected update_available v1.0.69 -> v1.0.72, got %+v (ok=%v)", stUpd, ok)
+	}
+	stSame, ok := parseDWSAuthStatusJSON(`C:\bin\dws.exe`, []byte(`{"authenticated":true,"token_valid":true,"version_check":{"current":"1.0.72","latest":"v1.0.72","status":"update_available"}}`))
+	if !ok || stSame.UpdateAvailable || stSame.Version != "v1.0.72" {
+		t.Fatalf("expected equal versions with/without v prefix not to report UpdateAvailable, got %+v", stSame)
+	}
+	stCur, ok := parseDWSAuthStatusJSON(`C:\bin\dws.exe`, []byte(`{"authenticated":true,"token_valid":true,"version_check":{"current":"v1.0.72","latest":"1.0.72","status":"up_to_date"}}`))
+	if !ok || stCur.UpdateAvailable || stCur.LatestVersion != "v1.0.72" {
+		t.Fatalf("expected up_to_date to set UpdateAvailable=false, got %+v", stCur)
+	}
 }
 
 func TestDingTalkDeduplicatesCardURLsAndBurstContext(t *testing.T) {

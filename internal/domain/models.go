@@ -919,9 +919,11 @@ type DWSStatus struct {
 	Checking       bool   `json:"checking,omitempty"`
 	NeedsAuth      bool   `json:"needsAuth,omitempty"`
 	TransientError bool   `json:"transientError,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Version        string `json:"version,omitempty"`
-	Authenticated  bool   `json:"authenticated"`
+	Path            string `json:"path,omitempty"`
+	Version         string `json:"version,omitempty"`
+	LatestVersion   string `json:"latestVersion,omitempty"`
+	UpdateAvailable bool   `json:"updateAvailable,omitempty"`
+	Authenticated   bool   `json:"authenticated"`
 	CorpName       string `json:"corpName,omitempty"`
 	UserName       string `json:"userName,omitempty"`
 	UserID         string `json:"userId,omitempty"`

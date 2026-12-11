@@ -328,3 +328,29 @@ func TestDingTalkWorkerDebouncesTransientPollErrors(t *testing.T) {
 		t.Fatalf("expected manual sync error to surface immediately")
 	}
 }
+
+func TestDingTalkWorkerBusRaceAndAutoClearError(t *testing.T) {
+	raceErr := `dws group 监听中断: Error: consume: discover bus: busctl: discover deadline exceeded; last dial error: transport: DialPipe \\.\pipe\dws-event-open-personal-stream-3f5fa926137ded2b: open ... (spawn error: busctl: bus child reported startup failure: exit status 5)`
+	if !isTransientDWSBusRace(raceErr) {
+		t.Fatalf("expected Windows busctl/DialPipe exit status 5 to be recognized as transient bus race")
+	}
+	if isTransientDWSBusRace("401 unauthorized token expired") {
+		t.Fatalf("expected auth error NOT to be classified as transient bus race")
+	}
+
+	w := &dingTalkWorker{lastError: raceErr}
+	w.clearStreamErrorIfHealthy("at-me")
+	if w.lastError != "" {
+		t.Fatalf("expected healthy listener to clear transient bus race error, got %q", w.lastError)
+	}
+
+	w.lastError = "dws group 监听异常退出: exit status 2"
+	w.clearStreamErrorIfHealthy("direct")
+	if w.lastError == "" {
+		t.Fatalf("expected unrelated direct stream NOT to clear non-bus-race group error")
+	}
+	w.clearStreamErrorIfHealthy("group")
+	if w.lastError != "" {
+		t.Fatalf("expected matching group stream staying healthy to clear its own stale error, got %q", w.lastError)
+	}
+}
