@@ -1,0 +1,1727 @@
+package connect
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+	"github.com/hashicorp/yamux"
+	qrcode "github.com/skip2/go-qrcode"
+
+	"starhelm/internal/connectproto"
+	"starhelm/internal/domain"
+	"starhelm/internal/relay"
+	"starhelm/internal/store"
+)
+
+const (
+	MaxConcurrentMobileDevices = 5
+	SessionTTL                 = time.Hour
+	PairSlotTTL                = 3 * time.Minute
+	IdempotencyTTL             = 5 * time.Minute
+	EventRingCapacity          = 500
+	TerminalCoalesceInterval   = 100 * time.Millisecond
+)
+
+// Options wires desktop dependencies into the StarHelm Connect Manager.
+type Options struct {
+	Store   *store.Store
+	RPCFn   RPCDispatcher
+	SnapFn  SnapshotProvider
+	EmitFn  func(event string, payload any)
+	NowFunc func() time.Time
+}
+
+type activePairSlot struct {
+	pairCode     string
+	pairCodeHash string
+	xPriv        *ecdh.PrivateKey
+	expiresAt    time.Time
+	requireCode6 bool
+}
+
+type pendingPairState struct {
+	approval  domain.PendingPairApproval
+	devicePub string
+	accountID string
+	decision  chan bool
+}
+
+type mobileSession struct {
+	sessionID    string
+	token        string
+	deviceID     string
+	devicePubKey string
+	c2sKey       []byte
+	s2cKey       []byte
+	expiresAt    time.Time
+
+	mu        sync.Mutex
+	lastC2S   uint64
+	nextS2C   uint64
+	wsCancel  context.CancelFunc
+	wsSendCh  chan connectproto.MobileWSEvent
+	connected bool
+}
+
+type idempotencyEntry struct {
+	resp      connectproto.MobileRPCResponse
+	expiresAt time.Time
+}
+
+type bufferedEvent struct {
+	seq   uint64
+	event connectproto.MobileWSEvent
+}
+
+// Manager runs the desktop-side StarHelm Connect Remote Bridge, E2EE session manager,
+// pure-Go outbound yamux tunnel client, event coalescer, and offline push dispatcher.
+type Manager struct {
+	store   *store.Store
+	rpcFn   RPCDispatcher
+	snapFn  SnapshotProvider
+	emitFn  func(event string, payload any)
+	nowFn   func() time.Time
+	replay  *connectproto.ReplayGuard
+	webhook *relay.PushDispatcher
+
+	mu               sync.RWMutex
+	running          bool
+	runCtx           context.Context
+	runCancel        context.CancelFunc
+	hostID           string
+	hostName         string
+	hostPub          ed25519.PublicKey
+	hostPriv         ed25519.PrivateKey
+	lanListener      net.Listener
+	lanHTTPServer    *http.Server
+	boundPort        int
+	lanURL           string
+	tsURL            string
+	relayURL         string
+	relayEndpointURL string
+	relayConnected   bool
+	relayError       string
+	relayCtrlMu      sync.Mutex
+	relayCtrlEnc     *json.Encoder
+	relaySession     *yamux.Session
+
+	pairSlot    *activePairSlot
+	pendingPair *pendingPairState
+
+	sessions    map[string]*mobileSession // sessionID -> session
+	idemp       map[string]idempotencyEntry
+
+	evMu        sync.Mutex
+	evSeq       uint64
+	evRing      []bufferedEvent
+	termPending map[string]any // taskId -> latest screen payload coalesced every 100ms
+
+	wakeTunnelCh chan struct{}
+	closed       atomic.Bool
+}
+
+func NewManager(opts Options) *Manager {
+	nowFn := opts.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	wh, _ := relay.NewPushDispatcher(relay.PushConfig{})
+	return &Manager{
+		store:        opts.Store,
+		rpcFn:        opts.RPCFn,
+		snapFn:       opts.SnapFn,
+		emitFn:       opts.EmitFn,
+		nowFn:        nowFn,
+		replay:       connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
+		webhook:      wh,
+		sessions:     make(map[string]*mobileSession),
+		idemp:        make(map[string]idempotencyEntry),
+		evRing:       make([]bufferedEvent, 0, EventRingCapacity),
+		termPending:  make(map[string]any),
+		wakeTunnelCh: make(chan struct{}, 1),
+	}
+}
+
+func (m *Manager) nowMs() int64 {
+	return m.nowFn().UnixMilli()
+}
+
+// RunLoop initializes Connect if enabled in settings and keeps it synced with settings changes.
+// When disabled (the default), it opens ZERO ports and makes ZERO outbound connections.
+func (m *Manager) RunLoop(ctx context.Context) {
+	m.applyFromSettings(ctx)
+	ticker := time.NewTicker(TerminalCoalesceInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			m.Close()
+			return
+		case <-ticker.C:
+			m.flushCoalescedTerminalEvents()
+		}
+	}
+}
+
+// OnSettingsChanged starts, stops, or reconfigures Connect immediately when desktop settings change.
+func (m *Manager) OnSettingsChanged(ctx context.Context) {
+	m.applyFromSettings(ctx)
+}
+
+// Close shuts down local listener, outbound relay tunnel, and all active mobile WebSockets cleanly.
+func (m *Manager) Close() {
+	if m.closed.Swap(true) {
+		return
+	}
+	m.stopServices()
+}
+
+func (m *Manager) applyFromSettings(ctx context.Context) {
+	if m.closed.Load() || m.store == nil {
+		return
+	}
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return
+	}
+	cc := cfg.EffectiveConnectConfig()
+	if !cc.Enabled {
+		m.stopServices()
+		m.emitChanged()
+		return
+	}
+	if err := m.ensureIdentity(ctx, cc); err != nil {
+		return
+	}
+
+	m.mu.Lock()
+	alreadyRunning := m.running
+	prevRelay := m.relayURL
+	prevPort := m.boundPort
+	m.relayURL = cc.RelayURL
+	if cc.HostName != "" {
+		m.hostName = cc.HostName
+	}
+	m.mu.Unlock()
+
+	if !alreadyRunning || (cc.PreferredPort != 0 && prevPort != 0 && prevPort != cc.PreferredPort) {
+		m.stopServices()
+		m.startServices(cc)
+	} else if prevRelay != cc.RelayURL {
+		m.triggerTunnelReconnect()
+	} else {
+		m.refreshLocalRoutesAndSync(cc)
+	}
+	m.emitChanged()
+}
+
+func (m *Manager) ensureIdentity(ctx context.Context, cc domain.ConnectConfig) error {
+	m.mu.RLock()
+	hasID := m.hostID != "" && len(m.hostPriv) == ed25519.PrivateKeySize
+	m.mu.RUnlock()
+	if hasID {
+		return nil
+	}
+	ident, err := m.store.GetConnectHostIdentity(ctx)
+	if err != nil {
+		return err
+	}
+	var pub ed25519.PublicKey
+	var priv ed25519.PrivateKey
+	var hostID string
+	if ident != nil {
+		pB, err1 := connectproto.DecodeB64(ident.PubKeyB64)
+		kB, err2 := connectproto.DecodeB64(ident.PrivKeyB64)
+		if err1 == nil && err2 == nil && len(pB) == ed25519.PublicKeySize && len(kB) == ed25519.PrivateKeySize {
+			pub = ed25519.PublicKey(pB)
+			priv = ed25519.PrivateKey(kB)
+			hostID = connectproto.DeriveHostID(pub)
+		}
+	}
+	if len(priv) != ed25519.PrivateKeySize {
+		pub, priv, err = connectproto.GenerateEd25519Keypair()
+		if err != nil {
+			return err
+		}
+		hostID = connectproto.DeriveHostID(pub)
+		_ = m.store.SaveConnectHostIdentity(ctx, domain.ConnectHostIdentity{
+			HostID:     hostID,
+			PubKeyB64:  connectproto.EncodeB64(pub),
+			PrivKeyB64: connectproto.EncodeB64(priv),
+			CreatedAt:  m.nowFn().UTC(),
+		})
+	}
+	hostName := strings.TrimSpace(cc.HostName)
+	if hostName == "" {
+		if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
+			hostName = strings.TrimSpace(hn)
+		} else {
+			hostName = "StarHelm 电脑"
+		}
+	}
+	m.mu.Lock()
+	m.hostID = hostID
+	m.hostPub = pub
+	m.hostPriv = priv
+	m.hostName = hostName
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) startServices(cc domain.ConnectConfig) {
+	runCtx, runCancel := context.WithCancel(context.Background())
+
+	var ln net.Listener
+	var err error
+	if cc.AllowLAN || cc.AllowTailscale {
+		port := cc.PreferredPort
+		if port < 1024 || port > 65535 {
+			port = domain.DefaultConnectPort
+		}
+		ln, err = net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
+		if err != nil {
+			ln, err = net.Listen("tcp4", "0.0.0.0:0")
+		}
+	}
+
+	var boundPort int
+	var httpSrv *http.Server
+	if ln != nil {
+		if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+			boundPort = ta.Port
+		}
+		httpSrv = &http.Server{
+			Handler:           m.bridgeHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		go func() {
+			_ = httpSrv.Serve(ln)
+		}()
+	}
+
+	_, lanURL, tsURL := DiscoverLocalRoutes(boundPort, cc.AllowLAN, cc.AllowTailscale)
+
+	m.mu.Lock()
+	m.running = true
+	m.runCtx = runCtx
+	m.runCancel = runCancel
+	m.lanListener = ln
+	m.lanHTTPServer = httpSrv
+	m.boundPort = boundPort
+	m.lanURL = lanURL
+	m.tsURL = tsURL
+	m.relayURL = cc.RelayURL
+	m.relayConnected = false
+	m.relayError = ""
+	m.mu.Unlock()
+
+	go m.watchNetworkAndRunTunnel(runCtx)
+}
+
+func (m *Manager) stopServices() {
+	m.mu.Lock()
+	cancel := m.runCancel
+	httpSrv := m.lanHTTPServer
+	ln := m.lanListener
+	ySess := m.relaySession
+	sessions := make([]*mobileSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.running = false
+	m.runCancel = nil
+	m.lanHTTPServer = nil
+	m.lanListener = nil
+	m.boundPort = 0
+	m.lanURL = ""
+	m.tsURL = ""
+	m.relaySession = nil
+	m.relayConnected = false
+	m.relayError = ""
+	m.relayEndpointURL = ""
+	m.sessions = make(map[string]*mobileSession)
+	m.pairSlot = nil
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if httpSrv != nil {
+		shCtx, shCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = httpSrv.Shutdown(shCtx)
+		shCancel()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if ySess != nil {
+		_ = ySess.Close()
+	}
+	for _, s := range sessions {
+		s.mu.Lock()
+		wsCancel := s.wsCancel
+		s.mu.Unlock()
+		if wsCancel != nil {
+			wsCancel()
+		}
+	}
+}
+
+func (m *Manager) triggerTunnelReconnect() {
+	m.mu.RLock()
+	ySess := m.relaySession
+	m.mu.RUnlock()
+	if ySess != nil {
+		_ = ySess.Close()
+	}
+	select {
+	case m.wakeTunnelCh <- struct{}{}:
+	default:
+	}
+}
+
+// Status returns the live desktop Connect status for Settings UI & Snapshot.
+func (m *Manager) Status(ctx context.Context) *domain.ConnectStatus {
+	cfg, _ := m.store.LoadSettings(ctx)
+	cc := cfg.EffectiveConnectConfig()
+	devices, _ := m.store.ListPairedMobileDevices(ctx)
+
+	m.mu.RLock()
+	onlineByPub := map[string]bool{}
+	onlineCount := 0
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		c := s.connected
+		s.mu.Unlock()
+		if c {
+			onlineByPub[s.devicePubKey] = true
+			onlineCount++
+		}
+	}
+	st := &domain.ConnectStatus{
+		Enabled:            cc.Enabled,
+		HostID:             m.hostID,
+		HostName:           m.hostName,
+		LANURL:             m.lanURL,
+		LANReachable:       m.lanURL != "" && m.running,
+		TailscaleURL:       m.tsURL,
+		TailscaleReachable: m.tsURL != "" && m.running,
+		RelayURL:           cc.RelayURL,
+		RelayEndpointURL:   m.relayEndpointURL,
+		RelayConnected:     m.relayConnected,
+		RelayError:         m.relayError,
+		OnlineDevices:      onlineCount,
+		PairedDevices:      make([]domain.PairedMobileDevice, 0, len(devices)),
+	}
+	if m.pendingPair != nil && m.nowFn().Before(m.pendingPair.approval.ExpiresAt) {
+		ap := m.pendingPair.approval
+		st.PendingApproval = &ap
+	}
+	m.mu.RUnlock()
+
+	for _, d := range devices {
+		d.Online = onlineByPub[d.DevicePubKey]
+		st.PairedDevices = append(st.PairedDevices, d)
+	}
+	return st
+}
+
+// StartPairingSession mints a fresh 3-minute single-use QR pairing payload and syncs its SHA-256 hash to Relay.
+func (m *Manager) StartPairingSession(ctx context.Context) (*domain.ConnectPairingSession, error) {
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cc := cfg.EffectiveConnectConfig()
+	if !cc.Enabled {
+		return nil, errors.New("请先开启「移动连接」开关")
+	}
+	if err := m.ensureIdentity(ctx, cc); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	running := m.running
+	m.mu.RUnlock()
+	if !running {
+		m.startServices(cc)
+	}
+
+	pairCode, err := connectproto.RandomToken(18)
+	if err != nil {
+		return nil, err
+	}
+	xPriv, err := connectproto.GenerateX25519Keypair()
+	if err != nil {
+		return nil, err
+	}
+	exp := m.nowFn().UTC().Add(PairSlotTTL)
+	slot := &activePairSlot{
+		pairCode:     pairCode,
+		pairCodeHash: connectproto.PairCodeHash(pairCode),
+		xPriv:        xPriv,
+		expiresAt:    exp,
+		requireCode6: cc.RequireConfirmCode,
+	}
+
+	m.mu.Lock()
+	m.pairSlot = slot
+	m.pendingPair = nil
+	hostID := m.hostID
+	hostName := m.hostName
+	hostPub := m.hostPub
+	port := m.boundPort
+	relayEndpoint := m.relayEndpointURL
+	relayURL := cc.RelayURL
+	m.mu.Unlock()
+
+	routes, _, _ := DiscoverLocalRoutes(port, cc.AllowLAN, cc.AllowTailscale)
+	if cc.AllowRelay && relayURL != "" {
+		ep := relayEndpoint
+		if ep == "" {
+			ep = strings.TrimRight(relayURL, "/") + "/h/" + hostID
+		}
+		routes = append(routes, connectproto.RouteCandidate{
+			Kind:     connectproto.RouteRelay,
+			BaseURL:  ep,
+			Priority: 3,
+		})
+	}
+
+	qrPayload := connectproto.QRPairingPayload{
+		V:             connectproto.ProtocolVersion,
+		HostID:        hostID,
+		HostName:      hostName,
+		HostPubKey:    connectproto.EncodeB64(hostPub),
+		PairX25519Pub: connectproto.EncodeB64(xPriv.PublicKey().Bytes()),
+		PairCode:      pairCode,
+		RelayURL:      relayURL,
+		Routes:        routes,
+		ExpiresAtMs:   exp.UnixMilli(),
+		RequireCode6:  cc.RequireConfirmCode,
+	}
+	rawJSON, _ := json.Marshal(qrPayload)
+	pairURI := "starhelm://pair?v=1&d=" + connectproto.EncodeB64(rawJSON)
+
+	pngBytes, err := qrcode.Encode(pairURI, qrcode.Low, 512)
+	if err != nil {
+		return nil, fmt.Errorf("生成配对二维码失败: %w", err)
+	}
+	qrDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+
+	// Push pairCodeHash (NEVER plaintext pairCode!) to Relay so 5G/isolated-Wi-Fi first pairing works!
+	m.syncStateToRelay(ctx)
+	m.emitChanged()
+
+	return &domain.ConnectPairingSession{
+		PairURI:      pairURI,
+		QRDataURL:    qrDataURL,
+		HostID:       hostID,
+		ExpiresAt:    exp,
+		RequireCode6: cc.RequireConfirmCode,
+	}, nil
+}
+
+// ApprovePendingPair approves or rejects an in-flight 6-digit visual confirmation pairing request.
+func (m *Manager) ApprovePendingPair(ctx context.Context, approvalID string, approve bool) error {
+	m.mu.Lock()
+	pp := m.pendingPair
+	if pp == nil || (approvalID != "" && pp.approval.ID != approvalID) {
+		m.mu.Unlock()
+		return errors.New("没有待确认的配对请求或已过期")
+	}
+	m.pendingPair = nil
+	m.mu.Unlock()
+
+	select {
+	case pp.decision <- approve:
+	default:
+	}
+	m.emitChanged()
+	return nil
+}
+
+// RevokeDevice removes a paired phone, immediately drops its active session/WS, and updates the Relay edge allowlist.
+func (m *Manager) RevokeDevice(ctx context.Context, idOrPubKey string) error {
+	devices, _ := m.store.ListPairedMobileDevices(ctx)
+	var targetPub string
+	for _, d := range devices {
+		if d.ID == idOrPubKey || d.DevicePubKey == idOrPubKey {
+			targetPub = d.DevicePubKey
+			break
+		}
+	}
+	deleted, err := m.store.DeletePairedMobileDevice(ctx, idOrPubKey)
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return errors.New("未找到该已授权设备")
+	}
+
+	// Disconnect active sessions for that device immediately (<1s revocation guarantee!)
+	m.mu.Lock()
+	var toDrop []*mobileSession
+	for sid, sess := range m.sessions {
+		if sess.deviceID == idOrPubKey || sess.devicePubKey == idOrPubKey || (targetPub != "" && sess.devicePubKey == targetPub) {
+			toDrop = append(toDrop, sess)
+			delete(m.sessions, sid)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, sess := range toDrop {
+		sess.mu.Lock()
+		ch := sess.wsSendCh
+		cancel := sess.wsCancel
+		sess.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- connectproto.MobileWSEvent{Type: "revoked", TsMs: m.nowMs()}:
+				if cancel != nil {
+					time.AfterFunc(250*time.Millisecond, cancel)
+				}
+			default:
+				if cancel != nil {
+					cancel()
+				}
+			}
+		} else if cancel != nil {
+			cancel()
+		}
+	}
+
+	m.syncStateToRelay(ctx)
+	m.emitChanged()
+	return nil
+}
+
+// --- Outbound Pure-Go Tunnel Client (WSS + yamux + 15s Heartbeat + Sleep/Wake + Interface Watcher) ---
+
+func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
+	// Monitor OS network interface changes (VPN connect/disconnect, Wi-Fi switches) & laptop sleep/wake
+	go func() {
+		lastFP := InterfaceFingerprint()
+		lastTick := time.Now()
+		tk := time.NewTicker(5 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-tk.C:
+				wallGap := now.Sub(lastTick)
+				lastTick = now
+				fp := InterfaceFingerprint()
+				if wallGap > 25*time.Second || (fp != "" && fp != lastFP) {
+					lastFP = fp
+					if cfg, err := m.store.LoadSettings(ctx); err == nil {
+						m.refreshLocalRoutesAndSync(cfg.EffectiveConnectConfig())
+					}
+					m.triggerTunnelReconnect()
+				}
+			}
+		}
+	}()
+
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cfg, err := m.store.LoadSettings(ctx)
+		if err != nil {
+			return
+		}
+		cc := cfg.EffectiveConnectConfig()
+		if !cc.Enabled || !cc.AllowRelay || strings.TrimSpace(cc.RelayURL) == "" {
+			m.setRelayStatus(false, "", "")
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.wakeTunnelCh:
+			case <-time.After(10 * time.Second):
+			}
+			continue
+		}
+
+		start := time.Now()
+		err = m.runSingleTunnelSession(ctx, cc.RelayURL)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > 20*time.Second {
+			backoff = time.Second
+		}
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		m.setRelayStatus(false, "", errMsg)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.wakeTunnelCh:
+			backoff = time.Second
+		case <-time.After(backoff):
+			backoff *= 2
+			if backoff > 15*time.Second {
+				backoff = 15 * time.Second
+			}
+		}
+	}
+}
+
+func (m *Manager) runSingleTunnelSession(ctx context.Context, relayBaseURL string) error {
+	wsURL := strings.TrimRight(strings.TrimSpace(relayBaseURL), "/") + "/v1/host/connect"
+	wsURL = strings.Replace(wsURL, "https://", "wss://", 1)
+	wsURL = strings.Replace(wsURL, "http://", "ws://", 1)
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
+	wsConn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	dialCancel()
+	if err != nil {
+		return fmt.Errorf("连接中继失败: %w", err)
+	}
+	wsConn.SetReadLimit(connectproto.MaxHTTPBodyBytes)
+
+	// 1) Self-certifying Ed25519 challenge-response
+	hsCtx, hsCancel := context.WithTimeout(ctx, 12*time.Second)
+	_, chRaw, err := wsConn.Read(hsCtx)
+	if err != nil {
+		hsCancel()
+		_ = wsConn.CloseNow()
+		return err
+	}
+	var ch connectproto.HostChallengePayload
+	if err := json.Unmarshal(chRaw, &ch); err != nil {
+		hsCancel()
+		_ = wsConn.CloseNow()
+		return err
+	}
+	m.mu.RLock()
+	hostPub := m.hostPub
+	hostPriv := m.hostPriv
+	hostName := m.hostName
+	m.mu.RUnlock()
+
+	tsMs := m.nowMs()
+	if ch.ServerTimeMs > 0 && abs64(tsMs-ch.ServerTimeMs) > 30_000 {
+		tsMs = ch.ServerTimeMs
+	}
+	sig := ed25519.Sign(hostPriv, connectproto.HostChallengeMessage(ch.Challenge, tsMs))
+	authBytes, _ := json.Marshal(connectproto.HostAuthPayload{
+		HostPubKeyB64: connectproto.EncodeB64(hostPub),
+		HostName:      hostName,
+		TsMs:          tsMs,
+		SignatureB64:  connectproto.EncodeB64(sig),
+	})
+	if err := wsConn.Write(hsCtx, websocket.MessageText, authBytes); err != nil {
+		hsCancel()
+		_ = wsConn.CloseNow()
+		return err
+	}
+	_, resRaw, err := wsConn.Read(hsCtx)
+	hsCancel()
+	if err != nil {
+		_ = wsConn.CloseNow()
+		return err
+	}
+	var authRes connectproto.HostAuthResult
+	if err := json.Unmarshal(resRaw, &authRes); err != nil || !authRes.OK {
+		_ = wsConn.CloseNow()
+		return fmt.Errorf("中继鉴权失败: %s", authRes.Error)
+	}
+
+	// 2) Upgrade to yamux.Client
+	netConn := websocket.NetConn(ctx, wsConn, websocket.MessageBinary)
+	yCfg := yamux.DefaultConfig()
+	yCfg.EnableKeepAlive = true
+	yCfg.KeepAliveInterval = 15 * time.Second
+	yCfg.ConnectionWriteTimeout = 10 * time.Second
+	yCfg.LogOutput = io.Discard
+	ySess, err := yamux.Client(netConn, yCfg)
+	if err != nil {
+		_ = netConn.Close()
+		return err
+	}
+	defer ySess.Close()
+
+	// 3) Open control stream #1 to push routes, authorized pubkeys, pairCodeHash, and 15s app heartbeats
+	ctrlStream, err := ySess.OpenStream()
+	if err != nil {
+		return err
+	}
+	defer ctrlStream.Close()
+
+	m.mu.Lock()
+	m.relaySession = ySess
+	m.mu.Unlock()
+	m.relayCtrlMu.Lock()
+	m.relayCtrlEnc = json.NewEncoder(ctrlStream)
+	m.relayCtrlMu.Unlock()
+	defer func() {
+		m.relayCtrlMu.Lock()
+		m.relayCtrlEnc = nil
+		m.relayCtrlMu.Unlock()
+		m.mu.Lock()
+		if m.relaySession == ySess {
+			m.relaySession = nil
+		}
+		m.mu.Unlock()
+	}()
+
+	m.setRelayStatus(true, authRes.RelayBaseURL, "")
+	m.syncStateToRelay(ctx)
+
+	// 4) Run 15s application-level ping/pong heartbeat on control stream (5s timeout, 2 consecutive misses -> tear down)
+	pongCh := make(chan struct{}, 4)
+	go func() {
+		sc := bufio.NewScanner(ctrlStream)
+		for sc.Scan() {
+			var cm connectproto.ControlMessage
+			if json.Unmarshal(sc.Bytes(), &cm) == nil && cm.Type == "pong" {
+				select {
+				case pongCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+		_ = ySess.Close()
+	}()
+
+	go func() {
+		tk := time.NewTicker(15 * time.Second)
+		defer tk.Stop()
+		misses := 0
+		lastBeat := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = ySess.Close()
+				return
+			case now := <-tk.C:
+				if now.Sub(lastBeat) > 25*time.Second {
+					// Laptop woke from sleep — immediately reset stale socket!
+					_ = ySess.Close()
+					return
+				}
+				lastBeat = now
+				if err := m.sendRelayControl(connectproto.ControlMessage{Type: "ping"}); err != nil {
+					_ = ySess.Close()
+					return
+				}
+				select {
+				case <-pongCh:
+					misses = 0
+				case <-time.After(5 * time.Second):
+					misses++
+					if misses >= 2 {
+						_ = ySess.Close()
+						return
+					}
+				case <-ctx.Done():
+					_ = ySess.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	// 5) Serve incoming Relay yamux streams directly on the exact same Remote Bridge HTTP/WS handler!
+	srv := &http.Server{
+		Handler:           m.bridgeHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	err = srv.Serve(&yamuxListener{session: ySess})
+	return err
+}
+
+type yamuxListener struct {
+	session *yamux.Session
+}
+
+func (l *yamuxListener) Accept() (net.Conn, error) { return l.session.AcceptStream() }
+func (l *yamuxListener) Close() error              { return l.session.Close() }
+func (l *yamuxListener) Addr() net.Addr            { return l.session.LocalAddr() }
+
+func (m *Manager) sendRelayControl(msg connectproto.ControlMessage) error {
+	m.relayCtrlMu.Lock()
+	enc := m.relayCtrlEnc
+	if enc == nil {
+		m.relayCtrlMu.Unlock()
+		return errors.New("relay control stream not ready")
+	}
+	err := enc.Encode(msg)
+	m.relayCtrlMu.Unlock()
+	return err
+}
+
+func (m *Manager) syncStateToRelay(ctx context.Context) {
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return
+	}
+	cc := cfg.EffectiveConnectConfig()
+	devices, _ := m.store.ListPairedMobileDevices(ctx)
+	authPubs := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if strings.TrimSpace(d.DevicePubKey) != "" {
+			authPubs = append(authPubs, strings.TrimSpace(d.DevicePubKey))
+		}
+	}
+
+	m.mu.RLock()
+	port := m.boundPort
+	hostName := m.hostName
+	var pairHash string
+	var pairExp int64
+	if m.pairSlot != nil && m.nowFn().Before(m.pairSlot.expiresAt) {
+		pairHash = m.pairSlot.pairCodeHash
+		pairExp = m.pairSlot.expiresAt.UnixMilli()
+	}
+	m.mu.RUnlock()
+
+	routes, lanURL, tsURL := DiscoverLocalRoutes(port, cc.AllowLAN, cc.AllowTailscale)
+	m.mu.Lock()
+	m.lanURL = lanURL
+	m.tsURL = tsURL
+	m.mu.Unlock()
+
+	data, _ := json.Marshal(connectproto.HostSyncState{
+		HostName:             hostName,
+		Routes:               routes,
+		AuthorizedDevicePubs: authPubs,
+		PairCodeHash:         pairHash,
+		PairExpiresAtMs:      pairExp,
+	})
+	_ = m.sendRelayControl(connectproto.ControlMessage{
+		Type: "sync_state",
+		Data: data,
+	})
+}
+
+func (m *Manager) refreshLocalRoutesAndSync(cc domain.ConnectConfig) {
+	m.syncStateToRelay(context.Background())
+}
+
+func (m *Manager) setRelayStatus(connected bool, endpointURL, errMsg string) {
+	m.mu.Lock()
+	changed := m.relayConnected != connected || m.relayError != errMsg || (endpointURL != "" && m.relayEndpointURL != endpointURL)
+	m.relayConnected = connected
+	if endpointURL != "" {
+		m.relayEndpointURL = endpointURL
+	}
+	m.relayError = errMsg
+	m.mu.Unlock()
+	if changed {
+		m.emitChanged()
+	}
+}
+
+func (m *Manager) emitChanged() {
+	if m.emitFn != nil {
+		m.emitFn("connect:changed", nil)
+		m.emitFn("state:changed", nil)
+	}
+}
+
+// --- Desktop Remote Bridge HTTP / WebSocket Handler ---
+
+func (m *Manager) bridgeHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", m.handleBridgeHealth)
+	mux.HandleFunc("/pair", m.handleBridgePair)
+	mux.HandleFunc("/api/handshake", m.handleBridgeHandshake)
+	mux.HandleFunc("/api/rpc", m.handleBridgeRPC)
+	mux.HandleFunc("/ws", m.handleBridgeWS)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" && r.Header.Get("Upgrade") == "" {
+			w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-StarHelm-Device-Pub, X-StarHelm-Ts, X-StarHelm-Nonce, X-StarHelm-Sig, X-StarHelm-Pair-Proof")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (m *Manager) handleBridgeHealth(w http.ResponseWriter, r *http.Request) {
+	m.mu.RLock()
+	hostID := m.hostID
+	hostName := m.hostName
+	m.mu.RUnlock()
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"hostId":       hostID,
+		"hostName":     hostName,
+		"serverTimeMs": m.nowMs(),
+	})
+}
+
+func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+	var env connectproto.PairRequestEnvelope
+	if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid pair envelope"})
+		return
+	}
+
+	m.mu.RLock()
+	slot := m.pairSlot
+	hostID := m.hostID
+	hostName := m.hostName
+	hostPub := m.hostPub
+	hostPriv := m.hostPriv
+	m.mu.RUnlock()
+
+	if slot == nil || m.nowFn().After(slot.expiresAt) {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "配对二维码已过期，请在电脑端刷新二维码", "code": "pair_expired"})
+		return
+	}
+	if env.HostID != "" && !strings.EqualFold(env.HostID, hostID) {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "hostId 不匹配"})
+		return
+	}
+
+	plain, err := connectproto.DecryptPairPayload(slot.xPriv, hostID, env.ClientXPubB64, env.NonceB64, env.CiphertextB64)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "配对报文解密失败", "code": "decrypt_failed"})
+		return
+	}
+	var body connectproto.PairRequestBody
+	if err := json.Unmarshal(plain, &body); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid pair body"})
+		return
+	}
+	if body.PairCode != slot.pairCode {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "配对码无效"})
+		return
+	}
+	if err := m.replay.CheckAt(m.nowMs(), body.TsMs, "pairbody:"+body.Nonce); err != nil {
+		if errors.Is(err, connectproto.ErrClockSkew) {
+			writeBridgeJSON(w, http.StatusUnauthorized, connectproto.ClockSkewErrorBody{
+				Error: "clock skew", Code: "clock_skew", ServerTimeMs: m.nowMs(),
+			})
+			return
+		}
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+	devPubBytes, err := connectproto.DecodeB64(body.DevicePubKey)
+	if err != nil || len(devPubBytes) != ed25519.PublicKeySize {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid device public key"})
+		return
+	}
+	devSigBytes, err := connectproto.DecodeB64(body.SignatureB64)
+	if err != nil || len(devSigBytes) != ed25519.SignatureSize {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid device signature"})
+		return
+	}
+	sigMsg := []byte(fmt.Sprintf("starhelm-pair-v1|%s|%s|%s|%s|%d|%s", hostID, body.PairCode, body.DevicePubKey, body.ClientXPubB64, body.TsMs, body.Nonce))
+	if !ed25519.Verify(ed25519.PublicKey(devPubBytes), sigMsg, devSigBytes) {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "设备签名校验失败"})
+		return
+	}
+
+	devPub := ed25519.PublicKey(devPubBytes)
+	fp := connectproto.PubKeyFingerprint(devPub)
+	code6 := connectproto.ConfirmCode6(hostPub, devPub, body.PairCode)
+
+	// Optional 6-digit visual confirmation gate on Desktop
+	if slot.requireCode6 {
+		decCh := make(chan bool, 1)
+		apID := "pair_" + uuid.NewString()[:8]
+		m.mu.Lock()
+		m.pendingPair = &pendingPairState{
+			approval: domain.PendingPairApproval{
+				ID:           apID,
+				DeviceName:   fallbackName(body.DeviceName, "StarHelm 手机"),
+				Platform:     fallbackName(body.Platform, "mobile"),
+				Fingerprint:  fp[:12],
+				ConfirmCode6: code6,
+				ExpiresAt:    slot.expiresAt,
+			},
+			devicePub: body.DevicePubKey,
+			accountID: body.AccountID,
+			decision:  decCh,
+		}
+		m.mu.Unlock()
+		m.emitChanged()
+
+		approved := false
+		waitTimer := time.NewTimer(time.Until(slot.expiresAt))
+		select {
+		case approved = <-decCh:
+			waitTimer.Stop()
+		case <-waitTimer.C:
+			approved = false
+		case <-r.Context().Done():
+			waitTimer.Stop()
+			approved = false
+		}
+		m.mu.Lock()
+		if m.pendingPair != nil && m.pendingPair.approval.ID == apID {
+			m.pendingPair = nil
+		}
+		m.mu.Unlock()
+		m.emitChanged()
+		if !approved {
+			writeBridgeJSON(w, http.StatusForbidden, connectproto.PairResponseBody{
+				Status:       "rejected",
+				HostID:       hostID,
+				HostName:     hostName,
+				HostPubKey:   connectproto.EncodeB64(hostPub),
+				ServerTimeMs: m.nowMs(),
+				Error:        "电脑端拒绝或未确认配对",
+			})
+			return
+		}
+	}
+
+	// Single-use pairing code consumed immediately!
+	m.mu.Lock()
+	if m.pairSlot == slot {
+		m.pairSlot = nil
+	}
+	m.mu.Unlock()
+
+	now := m.nowFn().UTC()
+	devID := "mob_" + uuid.NewString()[:8]
+	if existing, _ := m.store.GetPairedMobileDeviceByPubKey(r.Context(), body.DevicePubKey); existing != nil {
+		devID = existing.ID
+	}
+	dev := domain.PairedMobileDevice{
+		ID:               devID,
+		DevicePubKey:     body.DevicePubKey,
+		Fingerprint:      fp,
+		Name:             fallbackName(body.DeviceName, "StarHelm 手机"),
+		Platform:         fallbackName(body.Platform, "mobile"),
+		AccountID:        body.AccountID,
+		NotifyCheckpoint: true,
+		NotifyDone:       true,
+		NotifyCodeReview: true,
+		PairedAt:         now,
+		LastSeenAt:       &now,
+	}
+	if err := m.store.UpsertPairedMobileDevice(r.Context(), dev); err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	// Sync updated authorized device pubkey list to Relay immediately & invalidate pairCodeHash!
+	m.syncStateToRelay(r.Context())
+	m.emitChanged()
+
+	hostSig := ed25519.Sign(hostPriv, []byte(fmt.Sprintf("starhelm-pair-ok-v1|%s|%s|%s|%s", hostID, body.DevicePubKey, devID, code6)))
+	writeBridgeJSON(w, http.StatusOK, connectproto.PairResponseBody{
+		Status:       "paired",
+		DeviceID:     devID,
+		HostID:       hostID,
+		HostName:     hostName,
+		HostPubKey:   connectproto.EncodeB64(hostPub),
+		ConfirmCode6: code6,
+		HostSigB64:   connectproto.EncodeB64(hostSig),
+		ServerTimeMs: m.nowMs(),
+	})
+}
+
+func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var req connectproto.HandshakeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid handshake request"})
+		return
+	}
+	if err := m.replay.CheckAt(m.nowMs(), req.TsMs, "hs:"+req.Nonce); err != nil {
+		if errors.Is(err, connectproto.ErrClockSkew) {
+			writeBridgeJSON(w, http.StatusUnauthorized, connectproto.ClockSkewErrorBody{
+				Error: "clock skew", Code: "clock_skew", ServerTimeMs: m.nowMs(),
+			})
+			return
+		}
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+
+	dev, err := m.store.GetPairedMobileDeviceByPubKey(r.Context(), req.DevicePubKey)
+	if err != nil || dev == nil {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "设备未授权，请重新扫码配对", "code": "device_revoked"})
+		return
+	}
+
+	m.mu.RLock()
+	hostID := m.hostID
+	hostPub := m.hostPub
+	hostPriv := m.hostPriv
+	m.mu.RUnlock()
+
+	devPubBytes, err := connectproto.DecodeB64(req.DevicePubKey)
+	if err != nil || len(devPubBytes) != ed25519.PublicKeySize {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid device pubkey"})
+		return
+	}
+	sigBytes, err := connectproto.DecodeB64(req.SignatureB64)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid signature"})
+		return
+	}
+	clientMsg := []byte(fmt.Sprintf("starhelm-hs-req-v1|%s|%s|%s|%d|%s", hostID, req.DevicePubKey, req.ClientXPubB64, req.TsMs, req.Nonce))
+	if !ed25519.Verify(ed25519.PublicKey(devPubBytes), clientMsg, sigBytes) {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "握手签名验证失败"})
+		return
+	}
+
+	clientXBytes, err := connectproto.DecodeB64(req.ClientXPubB64)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid client x25519 key"})
+		return
+	}
+	clientXPub, err := ecdh.X25519().NewPublicKey(clientXBytes)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid client x25519 key"})
+		return
+	}
+	hostXPriv, err := connectproto.GenerateX25519Keypair()
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	shared, err := hostXPriv.ECDH(clientXPub)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "ecdh failed"})
+		return
+	}
+	transcriptHash := connectproto.HandshakeTranscriptHash(hostID, hostPub, ed25519.PublicKey(devPubBytes), clientXBytes, hostXPriv.PublicKey().Bytes(), req.TsMs, req.Nonce)
+	c2sKey, s2cKey, err := connectproto.DeriveSessionKeys(shared, transcriptHash)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	sid, _ := connectproto.RandomToken(16)
+	tok, _ := connectproto.RandomToken(24)
+	exp := m.nowFn().UTC().Add(SessionTTL)
+	sess := &mobileSession{
+		sessionID:    sid,
+		token:        tok,
+		deviceID:     dev.ID,
+		devicePubKey: req.DevicePubKey,
+		c2sKey:       c2sKey,
+		s2cKey:       s2cKey,
+		expiresAt:    exp,
+	}
+
+	// Enforce max 5 concurrent mobile devices (replace previous session of same device, or evict oldest expired/idle).
+	m.mu.Lock()
+	for oldID, old := range m.sessions {
+		if old.devicePubKey == req.DevicePubKey || m.nowFn().After(old.expiresAt) {
+			delete(m.sessions, oldID)
+		}
+	}
+	if len(m.sessions) >= MaxConcurrentMobileDevices {
+		m.mu.Unlock()
+		writeBridgeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "同时在线的移动设备已达上限（5 台）",
+			"code":  "max_devices_reached",
+		})
+		return
+	}
+	m.sessions[sid] = sess
+	m.mu.Unlock()
+
+	now := m.nowFn().UTC()
+	dev.LastSeenAt = &now
+	_ = m.store.UpsertPairedMobileDevice(r.Context(), *dev)
+
+	hostSig := ed25519.Sign(hostPriv, transcriptHash)
+	writeBridgeJSON(w, http.StatusOK, connectproto.HandshakeResponse{
+		SessionID:    sid,
+		Token:        tok,
+		HostXPubB64:  connectproto.EncodeB64(hostXPriv.PublicKey().Bytes()),
+		HostSigB64:   connectproto.EncodeB64(hostSig),
+		ExpiresAtMs:  exp.UnixMilli(),
+		ServerTimeMs: m.nowMs(),
+	})
+}
+
+func (m *Manager) authenticateSession(r *http.Request, sessionID string) (*mobileSession, error) {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	tok := strings.TrimPrefix(auth, "Bearer ")
+	if tok == auth {
+		tok = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	m.mu.RLock()
+	sess := m.sessions[strings.TrimSpace(sessionID)]
+	m.mu.RUnlock()
+	if sess == nil || tok == "" || sess.token != tok {
+		return nil, errors.New("session_expired")
+	}
+	if m.nowFn().After(sess.expiresAt) {
+		m.mu.Lock()
+		delete(m.sessions, sess.sessionID)
+		m.mu.Unlock()
+		return nil, errors.New("session_expired")
+	}
+	return sess, nil
+}
+
+func (m *Manager) handleBridgeRPC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, connectproto.MaxHTTPBodyBytes)
+	var env connectproto.EncryptedHTTPEnvelope
+	if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid envelope"})
+		return
+	}
+	if err := m.replay.CheckAt(m.nowMs(), env.TsMs, "rpc:"+env.SessionID+":"+env.NonceB64); err != nil {
+		if errors.Is(err, connectproto.ErrClockSkew) {
+			writeBridgeJSON(w, http.StatusUnauthorized, connectproto.ClockSkewErrorBody{
+				Error: "clock skew", Code: "clock_skew", ServerTimeMs: m.nowMs(),
+			})
+			return
+		}
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+
+	sess, err := m.authenticateSession(r, env.SessionID)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusUnauthorized, map[string]any{"error": "session expired", "code": "session_expired"})
+		return
+	}
+
+	nonce, err := connectproto.DecodeB64(env.NonceB64)
+	if err != nil || len(nonce) != 12 {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid nonce"})
+		return
+	}
+	ct, err := connectproto.DecodeB64(env.CiphertextB64)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid ciphertext"})
+		return
+	}
+	aad := []byte(fmt.Sprintf("%s|%d", env.SessionID, env.TsMs))
+	plain, err := connectproto.DecryptAESGCM(sess.c2sKey, nonce, ct, aad)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"error": "decryption failed", "code": "decrypt_failed"})
+		return
+	}
+
+	var rpcReq connectproto.MobileRPCRequest
+	if err := json.Unmarshal(plain, &rpcReq); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid rpc json"})
+		return
+	}
+
+	rpcResp := m.executeMobileRPC(r.Context(), sess.devicePubKey, rpcReq)
+	respBytes, _ := json.Marshal(rpcResp)
+	respNonce, _ := connectproto.RandomNonce96()
+	respTs := m.nowMs()
+	respAAD := []byte(fmt.Sprintf("%s|%d", env.SessionID, respTs))
+	respCT, err := connectproto.EncryptAESGCM(sess.s2cKey, respNonce, respBytes, respAAD)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	statusCode := http.StatusOK
+	if rpcResp.Code == "forbidden_rpc" {
+		statusCode = http.StatusForbidden
+	}
+	writeBridgeJSON(w, statusCode, connectproto.EncryptedHTTPEnvelope{
+		SessionID:     env.SessionID,
+		TsMs:          respTs,
+		NonceB64:      connectproto.EncodeB64(respNonce),
+		CiphertextB64: connectproto.EncodeB64(respCT),
+	})
+}
+
+func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.URL.Query().Get("sid"))
+	sess, err := m.authenticateSession(r, sid)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusUnauthorized, map[string]any{"error": "session expired", "code": "session_expired"})
+		return
+	}
+	lastSeq, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("lastSeq")), 10, 64)
+
+	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	wsConn.SetReadLimit(connectproto.MaxFramePayloadBytes * 2)
+
+	wsCtx, wsCancel := context.WithCancel(r.Context())
+	sendCh := make(chan connectproto.MobileWSEvent, 128)
+
+	sess.mu.Lock()
+	if sess.wsCancel != nil {
+		sess.wsCancel()
+	}
+	sess.wsCancel = wsCancel
+	sess.wsSendCh = sendCh
+	sess.connected = true
+	sess.lastC2S = 0
+	sess.nextS2C = 0
+	sess.mu.Unlock()
+	m.emitChanged()
+
+	defer func() {
+		wsCancel()
+		sess.mu.Lock()
+		if sess.wsSendCh == sendCh {
+			sess.connected = false
+			sess.wsSendCh = nil
+			sess.wsCancel = nil
+		}
+		sess.mu.Unlock()
+		_ = wsConn.CloseNow()
+		m.emitChanged()
+	}()
+
+	// Replay missed events from 500-event ring buffer when client reconnects with lastSeq > 0
+	if lastSeq > 0 {
+		missed, gap := m.missedEventsSince(lastSeq)
+		if gap {
+			sendCh <- connectproto.MobileWSEvent{Type: "resync_required", TsMs: m.nowMs()}
+		} else {
+			for _, ev := range missed {
+				select {
+				case sendCh <- ev:
+				default:
+				}
+			}
+		}
+	}
+
+	// Writer goroutine (encrypts every outbound event with strict monotonic S2C counter nonce + 20s ping)
+	go func() {
+		pingTk := time.NewTicker(20 * time.Second)
+		defer pingTk.Stop()
+		for {
+			select {
+			case <-wsCtx.Done():
+				return
+			case <-pingTk.C:
+				select {
+				case sendCh <- connectproto.MobileWSEvent{Type: "ping", TsMs: m.nowMs()}:
+				default:
+				}
+			case ev := <-sendCh:
+				raw, _ := json.Marshal(ev)
+				sess.mu.Lock()
+				sess.nextS2C++
+				frameSeq := sess.nextS2C
+				sess.mu.Unlock()
+				ct, encErr := connectproto.EncryptAESGCM(sess.s2cKey, connectproto.CounterNonce(connectproto.DirServerToClient, frameSeq), raw, []byte(sess.sessionID))
+				if encErr != nil {
+					wsCancel()
+					return
+				}
+				frameBytes, _ := json.Marshal(connectproto.EncryptedWSFrame{
+					Seq:           frameSeq,
+					CiphertextB64: connectproto.EncodeB64(ct),
+				})
+				wCtx, wCancel := context.WithTimeout(wsCtx, 10*time.Second)
+				wErr := wsConn.Write(wCtx, websocket.MessageText, frameBytes)
+				wCancel()
+				if wErr != nil || ev.Type == "revoked" {
+					wsCancel()
+					return
+				}
+			}
+		}
+	}()
+
+	// Reader loop (validates strictly monotonic C2S counter nonce to prevent replay/reordering)
+	for {
+		rCtx, rCancel := context.WithTimeout(wsCtx, 35*time.Second)
+		_, rawFrame, rErr := wsConn.Read(rCtx)
+		rCancel()
+		if rErr != nil {
+			return
+		}
+		var frame connectproto.EncryptedWSFrame
+		if err := json.Unmarshal(rawFrame, &frame); err != nil {
+			return
+		}
+		sess.mu.Lock()
+		if frame.Seq <= sess.lastC2S {
+			sess.mu.Unlock()
+			return // replay or out-of-order frame rejected!
+		}
+		sess.lastC2S = frame.Seq
+		sess.mu.Unlock()
+
+		ct, err := connectproto.DecodeB64(frame.CiphertextB64)
+		if err != nil {
+			return
+		}
+		pt, err := connectproto.DecryptAESGCM(sess.c2sKey, connectproto.CounterNonce(connectproto.DirClientToServer, frame.Seq), ct, []byte(sess.sessionID))
+		if err != nil {
+			return
+		}
+		var ev connectproto.MobileWSEvent
+		if json.Unmarshal(pt, &ev) == nil && ev.Type == "ping" {
+			select {
+			case sendCh <- connectproto.MobileWSEvent{Type: "pong", TsMs: m.nowMs()}:
+			default:
+			}
+		}
+	}
+}
+
+// --- Event Broadcast, 100ms Terminal Frame Coalescing & Offline Push Dispatch ---
+
+// BroadcastDesktopEvent forwards desktop scheduler/codereview events to all connected mobile sessions.
+// High-frequency terminal screen events are coalesced in 100ms windows to preserve mobile battery & 60fps UI.
+func (m *Manager) BroadcastDesktopEvent(event string, payload any) {
+	m.mu.RLock()
+	running := m.running
+	m.mu.RUnlock()
+	if !running {
+		return
+	}
+	if event == "task:screen" || event == "pty:data" {
+		if mp, ok := payload.(map[string]any); ok {
+			if tid, ok := mp["taskId"].(string); ok && tid != "" {
+				m.evMu.Lock()
+				m.termPending[tid] = payload
+				m.evMu.Unlock()
+				return
+			}
+		}
+	}
+	m.publishEvent(event, payload)
+}
+
+func (m *Manager) flushCoalescedTerminalEvents() {
+	m.evMu.Lock()
+	if len(m.termPending) == 0 {
+		m.evMu.Unlock()
+		return
+	}
+	batch := m.termPending
+	m.termPending = make(map[string]any)
+	m.evMu.Unlock()
+
+	for _, payload := range batch {
+		m.publishEvent("task:screen", payload)
+	}
+}
+
+func (m *Manager) publishEvent(event string, payload any) {
+	m.evMu.Lock()
+	m.evSeq++
+	seq := m.evSeq
+	ev := connectproto.MobileWSEvent{
+		Seq:     seq,
+		Type:    "event",
+		Event:   event,
+		Payload: payload,
+		TsMs:    m.nowMs(),
+	}
+	if len(m.evRing) >= EventRingCapacity {
+		m.evRing = m.evRing[1:]
+	}
+	m.evRing = append(m.evRing, bufferedEvent{seq: seq, event: ev})
+	m.evMu.Unlock()
+
+	m.mu.RLock()
+	sessions := make([]*mobileSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.RUnlock()
+
+	for _, s := range sessions {
+		s.mu.Lock()
+		ch := s.wsSendCh
+		s.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- ev:
+			default:
+			}
+		}
+	}
+}
+
+func (m *Manager) missedEventsSince(lastSeq uint64) ([]connectproto.MobileWSEvent, bool) {
+	m.evMu.Lock()
+	defer m.evMu.Unlock()
+	if len(m.evRing) == 0 {
+		return nil, false
+	}
+	if lastSeq < m.evRing[0].seq-1 {
+		return nil, true
+	}
+	var out []connectproto.MobileWSEvent
+	for _, item := range m.evRing {
+		if item.seq > lastSeq {
+			out = append(out, item.event)
+		}
+	}
+	return out, false
+}
+
+// DispatchPushEvent sends a privacy-masked offline push notification to paired devices when
+// a Checkpoint, Task completion/failure, or Code Review awaiting confirmation occurs.
+func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, targetID, rawTitle, rawBody string) {
+	if m.store == nil {
+		return
+	}
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return
+	}
+	cc := cfg.EffectiveConnectConfig()
+	if !cc.Enabled {
+		return
+	}
+	devices, err := m.store.ListPairedMobileDevices(ctx)
+	if err != nil || len(devices) == 0 {
+		return
+	}
+
+	m.mu.RLock()
+	hostID := m.hostID
+	hostName := m.hostName
+	m.mu.RUnlock()
+
+	title, body := rawTitle, rawBody
+	if cc.PrivacyPushMode {
+		switch eventType {
+		case "checkpoint":
+			title = "星舵 · 待审批提醒"
+			body = "有 1 条任务需要你确认，点击查看详情"
+		case "code_review":
+			title = "星舵 · 代码评审待确认"
+			body = "有 1 条云效 MR 评审已完成，点击查看意见"
+		case "task_failed":
+			title = "星舵 · 任务执行异常"
+			body = "有 1 条任务执行中断，点击查看原因"
+		default:
+			title = "星舵 · 任务已完成"
+			body = "有 1 条任务等待验收，点击查看结果"
+		}
+	}
+
+	for _, dev := range devices {
+		if eventType == "checkpoint" && !dev.NotifyCheckpoint {
+			continue
+		}
+		if (eventType == "task_done" || eventType == "task_failed") && !dev.NotifyDone {
+			continue
+		}
+		if eventType == "code_review" && !dev.NotifyCodeReview {
+			continue
+		}
+		req := connectproto.RelayPushDispatchRequest{
+			HostID:      hostID,
+			HostName:    hostName,
+			DeviceID:    dev.ID,
+			Platform:    dev.Platform,
+			PushChannel: dev.PushChannel,
+			PushToken:   dev.PushToken,
+			WebhookURL:  cc.WebhookPushURL,
+			EventType:   eventType,
+			TargetType:  targetType,
+			TargetID:    targetID,
+			Title:       title,
+			Body:        body,
+		}
+		if dev.PushToken != "" {
+			data, _ := json.Marshal(req)
+			_ = m.sendRelayControl(connectproto.ControlMessage{Type: "push_dispatch", Data: data})
+		} else if cc.WebhookPushURL != "" && m.webhook != nil {
+			req.PushChannel = "webhook"
+			go func(r connectproto.RelayPushDispatchRequest) {
+				pCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				_ = m.webhook.Dispatch(pCtx, r)
+			}(req)
+		}
+	}
+}
+
+func (m *Manager) getIdempotentResp(devicePubKey, reqID string) (connectproto.MobileRPCResponse, bool) {
+	key := devicePubKey + "|" + reqID
+	now := m.nowFn()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ent, ok := m.idemp[key]
+	if !ok || now.After(ent.expiresAt) {
+		delete(m.idemp, key)
+		return connectproto.MobileRPCResponse{}, false
+	}
+	return ent.resp, true
+}
+
+func (m *Manager) putIdempotentResp(devicePubKey, reqID string, resp connectproto.MobileRPCResponse) {
+	key := devicePubKey + "|" + reqID
+	now := m.nowFn()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.idemp) > 1024 {
+		for k, v := range m.idemp {
+			if now.After(v.expiresAt) {
+				delete(m.idemp, k)
+			}
+		}
+	}
+	m.idemp[key] = idempotencyEntry{resp: resp, expiresAt: now.Add(IdempotencyTTL)}
+}
+
+func fallbackName(v, def string) string {
+	if s := strings.TrimSpace(v); s != "" {
+		return s
+	}
+	return def
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func writeBridgeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

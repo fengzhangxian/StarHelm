@@ -1,0 +1,82 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"starhelm/internal/relay"
+)
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	addr := flag.String("addr", envOr("RELAY_ADDR", ":8443"), "listen address")
+	publicURL := flag.String("public-url", envOr("RELAY_PUBLIC_URL", ""), "public base URL (e.g. https://connect.starhelm.dev)")
+	tlsCert := flag.String("tls-cert", envOr("RELAY_TLS_CERT", ""), "optional TLS certificate PEM path")
+	tlsKey := flag.String("tls-key", envOr("RELAY_TLS_KEY", ""), "optional TLS private key PEM path")
+	apnsKey := flag.String("apns-key", envOr("APNS_KEY_PATH", ""), "optional Apple APNs .p8 key path")
+	apnsKeyID := flag.String("apns-key-id", envOr("APNS_KEY_ID", ""), "optional Apple APNs key ID")
+	apnsTeamID := flag.String("apns-team-id", envOr("APNS_TEAM_ID", ""), "optional Apple APNs team ID")
+	apnsBundle := flag.String("apns-bundle-id", envOr("APNS_BUNDLE_ID", ""), "optional iOS bundle ID")
+	apnsSandbox := flag.Bool("apns-sandbox", strings.EqualFold(envOr("APNS_SANDBOX", ""), "true"), "use Apple APNs sandbox endpoint")
+	fcmURL := flag.String("fcm-url", envOr("FCM_SERVER_URL", ""), "optional FCM v1 endpoint")
+	fcmBearer := flag.String("fcm-bearer", envOr("FCM_BEARER", ""), "optional FCM bearer token")
+	flag.Parse()
+
+	srv, err := relay.NewServer(relay.ServerConfig{
+		PublicBaseURL: *publicURL,
+		Push: relay.PushConfig{
+			APNsKeyPath:  *apnsKey,
+			APNsKeyID:    *apnsKeyID,
+			APNsTeamID:   *apnsTeamID,
+			APNsBundleID: *apnsBundle,
+			APNsSandbox:  *apnsSandbox,
+			FCMServerURL: *fcmURL,
+			FCMBearer:    *fcmBearer,
+		},
+	})
+	if err != nil {
+		log.Fatalf("starhelm-relay init failed: %v", err)
+	}
+
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shCtx)
+	}()
+
+	log.Printf("starhelm-relay listening on %s (public=%s)", *addr, *publicURL)
+	if *tlsCert != "" && *tlsKey != "" {
+		err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+	} else {
+		err = httpSrv.ListenAndServe()
+	}
+	if err != nil && err != http.ErrServerClosed {
+		fmt.Fprintln(os.Stderr, "starhelm-relay error:", err)
+		os.Exit(1)
+	}
+}

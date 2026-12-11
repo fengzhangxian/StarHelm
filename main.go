@@ -14,6 +14,7 @@ import (
 	"starhelm/internal/app"
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/codereview"
+	"starhelm/internal/connect"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
 	"starhelm/internal/mcpserver"
@@ -143,9 +144,26 @@ func run(args []string) error {
 	pr := probe.New()
 	sy := sources.NewSyncer(st)
 	reg := agents.NewRegistry()
-	sched := scheduler.New(st, pr, sy, reg, ctrl, func(ev string, payload any) {
+	var connMgr *connect.Manager
+	emitAll := func(ev string, payload any) {
 		ctrl.PushEvent(ev, payload)
-	})
+		if connMgr != nil {
+			connMgr.BroadcastDesktopEvent(ev, payload)
+			if mp, ok := payload.(map[string]any); ok {
+				tid, _ := mp["taskId"].(string)
+				title, _ := mp["title"].(string)
+				switch ev {
+				case "checkpoint:new":
+					go connMgr.DispatchPushEvent(context.Background(), "checkpoint", "task", tid, title, "任务等待审批")
+				case "task:done":
+					go connMgr.DispatchPushEvent(context.Background(), "task_done", "task", tid, title, "任务已完成")
+				case "task:failed":
+					go connMgr.DispatchPushEvent(context.Background(), "task_failed", "task", tid, title, "任务执行异常")
+				}
+			}
+		}
+	}
+	sched := scheduler.New(st, pr, sy, reg, ctrl, emitAll)
 	ctrl.SetOnVisibilityRestored(sched.ClearSentScreenHashes)
 	if waitRelaunch && desktop.CheckDesktopPrivilegeNotice() != nil {
 		desktop.MarkRelaunchDidNotElevate()
@@ -154,14 +172,27 @@ func run(args []string) error {
 	crMgr := codereview.NewManager(codereview.Options{
 		Store:      st,
 		StationsFn: sched.StationProbesSnapshot,
-		EmitFn: func(ev string, payload any) {
-			ctrl.PushEvent(ev, payload)
-		},
+		EmitFn:     emitAll,
 		NotifyFn: func(title, body string) {
 			ctrl.Notify(title, body, false)
+			if connMgr != nil {
+				go connMgr.DispatchPushEvent(context.Background(), "code_review", "codereview", "", title, body)
+			}
 		},
 	})
 	sched.SetCodeReviewStatsProvider(crMgr.SummaryStats)
+	svc := app.NewService(st, sched, ctrl, extraAutostartArgs, noAutostartSync || buildinfo.IsPortable())
+	svc.SetCodeReviewManager(crMgr)
+	connMgr = connect.NewManager(connect.Options{
+		Store:  st,
+		RPCFn:  svc.Call,
+		SnapFn: sched.Snapshot,
+		EmitFn: func(ev string, payload any) {
+			ctrl.PushEvent(ev, payload)
+		},
+	})
+	sched.SetConnectStatusProvider(connMgr.Status)
+	svc.SetConnectManager(connMgr)
 	// Recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
 	// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.
 	sched.RecoverOnStartup(ctx)
@@ -179,7 +210,7 @@ func run(args []string) error {
 			return
 		}
 		var subWG sync.WaitGroup
-		subWG.Add(3)
+		subWG.Add(4)
 		go func() {
 			defer subWG.Done()
 			// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
@@ -195,11 +226,13 @@ func run(args []string) error {
 			defer subWG.Done()
 			crMgr.RunLoop(ctx)
 		}()
+		go func() {
+			defer subWG.Done()
+			connMgr.RunLoop(ctx)
+		}()
 		subWG.Wait()
 	}()
 
-	svc := app.NewService(st, sched, ctrl, extraAutostartArgs, noAutostartSync || buildinfo.IsPortable())
-	svc.SetCodeReviewManager(crMgr)
 	single.SetRPCHandler(svc.Call)
 	uiFS, err := fs.Sub(embeddedUI, "ui")
 	if err != nil {
@@ -246,6 +279,7 @@ func run(args []string) error {
 	// Release single-instance mutex & wake loopback immediately once the UI window exits so a relaunch
 	// never blocks behind background teardown; bound shutdown to 8s so StarHelm never lingers as a zombie.
 	single.Close()
+	connMgr.Close()
 	crMgr.Close()
 	quitCtx, quitCancel := context.WithTimeout(context.Background(), 6*time.Second)
 	sched.PrepareQuit(quitCtx, true)

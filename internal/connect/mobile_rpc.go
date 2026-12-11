@@ -1,0 +1,501 @@
+package connect
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"starhelm/internal/connectproto"
+	"starhelm/internal/domain"
+)
+
+const maxMobileImageBytes = 2_500_000 // ~2MB image + base64 tolerance
+
+// RPCDispatcher invokes StarHelm's desktop app.Service.Call for allowlisted mobile actions.
+type RPCDispatcher func(ctx context.Context, action string, raw json.RawMessage) (any, error)
+
+// SnapshotProvider returns the latest lightweight desktop snapshot for mobile adaptation.
+type SnapshotProvider func(ctx context.Context) (domain.Snapshot, error)
+
+// mobileAllowedActions defines the strict positive allowlist of RPC actions mobile clients may invoke.
+// High-risk desktop-only actions (saveSettings, confirmQuit, relaunchElevated, installOrUpdateStation,
+// deleteTasks, openFolder, etc.) are intentionally excluded and rejected with 403 forbidden_rpc.
+var mobileAllowedActions = map[string]bool{
+	"mobile.bootstrap":           true,
+	"mobile.listTasks":           true,
+	"mobile.getTaskDetail":       true,
+	"mobile.getTaskScreen":       true,
+	"mobile.createTask":          true,
+	"mobile.attachImage":         true,
+	"mobile.dispatchTask":        true,
+	"mobile.replyCheckpoint":     true,
+	"mobile.reviewAccept":        true,
+	"mobile.reviewRework":        true,
+	"mobile.sendSteer":           true,
+	"mobile.enqueueMessage":      true,
+	"mobile.cancelCurrentTurn":   true,
+	"mobile.abortTask":           true,
+	"mobile.withdrawQueued":      true,
+	"mobile.closeTask":           true,
+	"mobile.syncSources":         true,
+	"mobile.listCodeReviews":     true,
+	"mobile.getCodeReview":       true,
+	"mobile.syncCodeReviews":     true,
+	"mobile.triggerCodeReview":   true,
+	"mobile.rerunCodeReview":     true,
+	"mobile.saveCodeReviewDraft": true,
+	"mobile.submitCodeReview":    true,
+	"mobile.registerPush":        true,
+}
+
+// IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
+func IsMobileActionAllowed(action string) bool {
+	return mobileAllowedActions[strings.TrimSpace(action)]
+}
+
+// MobileTaskSummary is a compact, low-bandwidth task projection for mobile list views.
+type MobileTaskSummary struct {
+	ID              string            `json:"id"`
+	Title           string            `json:"title"`
+	Status          domain.TaskStatus `json:"status"`
+	Source          domain.SourceKind `json:"source"`
+	SourceLabel     string            `json:"sourceLabel,omitempty"`
+	Priority        int               `json:"priority"`
+	Pinned          bool              `json:"pinned,omitempty"`
+	RepoName        string            `json:"repoName,omitempty"`
+	RepoPath        string            `json:"repoPath,omitempty"`
+	StationID       domain.StationID  `json:"stationId,omitempty"`
+	Model           string            `json:"model,omitempty"`
+	LatestSummary   string            `json:"latestSummary,omitempty"`
+	HasCheckpoint   bool              `json:"hasCheckpoint,omitempty"`
+	CheckpointID    string            `json:"checkpointId,omitempty"`
+	CheckpointTitle string            `json:"checkpointTitle,omitempty"`
+	UpdatedAt       time.Time         `json:"updatedAt"`
+	CreatedAt       time.Time         `json:"createdAt"`
+}
+
+// MobileStationOption is a compact station descriptor for the mobile 1-tap Dispatch Bottom Sheet.
+type MobileStationOption struct {
+	ID              string                  `json:"id"`
+	Name            string                  `json:"name"`
+	Ready           bool                    `json:"ready"`
+	DefaultModel    string                  `json:"defaultModel,omitempty"`
+	AvailableModels []string                `json:"availableModels,omitempty"`
+	SubAgents       []domain.SubAgentOption `json:"subAgents,omitempty"`
+}
+
+// MobileBootstrapData gives the mobile app everything needed for fast cold-start rendering & dispatch defaults.
+type MobileBootstrapData struct {
+	HostID            string                         `json:"hostId"`
+	HostName          string                         `json:"hostName"`
+	CodeReviewEnabled bool                           `json:"codeReviewEnabled"`
+	CodeReviewStats   *domain.CodeReviewSummaryStats `json:"codeReviewStats,omitempty"`
+	DefaultWorkspace  string                         `json:"defaultWorkspace,omitempty"`
+	Repos             []domain.RepoEntry             `json:"repos"`
+	Stations          []MobileStationOption          `json:"stations"`
+	ServerTimeMs      int64                          `json:"serverTimeMs"`
+}
+
+func (m *Manager) executeMobileRPC(ctx context.Context, devicePubKey string, req connectproto.MobileRPCRequest) connectproto.MobileRPCResponse {
+	action := strings.TrimSpace(req.Action)
+	if !IsMobileActionAllowed(action) {
+		return connectproto.MobileRPCResponse{
+			OK:    false,
+			Code:  "forbidden_rpc",
+			Error: "该接口未向移动端开放：" + action,
+		}
+	}
+
+	// 5-minute write idempotency deduplication keyed by (devicePubKey, clientRequestId)
+	if reqID := strings.TrimSpace(req.ClientRequestID); reqID != "" {
+		if cached, hit := m.getIdempotentResp(devicePubKey, reqID); hit {
+			return cached
+		}
+		resp := m.dispatchMobileAction(ctx, devicePubKey, action, req.Payload)
+		if resp.OK {
+			m.putIdempotentResp(devicePubKey, reqID, resp)
+		}
+		return resp
+	}
+	return m.dispatchMobileAction(ctx, devicePubKey, action, req.Payload)
+}
+
+func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action string, raw json.RawMessage) connectproto.MobileRPCResponse {
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+
+	switch action {
+	case "mobile.bootstrap":
+		return m.handleMobileBootstrap(ctx)
+	case "mobile.listTasks":
+		return m.handleMobileListTasks(ctx)
+	case "mobile.registerPush":
+		return m.handleMobileRegisterPush(ctx, devicePubKey, raw)
+	case "mobile.createTask":
+		return m.handleMobileCreateTask(ctx, raw)
+	case "mobile.dispatchTask":
+		return m.handleMobileDispatchTask(ctx, raw)
+	case "mobile.attachImage":
+		return m.handleMobileAttachImage(ctx, raw)
+	case "mobile.getTaskDetail", "mobile.getTaskScreen":
+		desktopAct := "getTaskDetail"
+		if action == "mobile.getTaskScreen" {
+			desktopAct = "getTaskScreen"
+		}
+		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.listCodeReviews", "mobile.getCodeReview", "mobile.syncCodeReviews",
+		"mobile.triggerCodeReview", "mobile.rerunCodeReview", "mobile.saveCodeReviewDraft", "mobile.submitCodeReview":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	}
+
+	// Slim mutation forwarding: executes desktop RPC and strips bulky desktop Snapshot/Settings before replying!
+	desktopMutationMap := map[string]string{
+		"mobile.replyCheckpoint":   "replyCheckpoint",
+		"mobile.reviewAccept":      "reviewAccept",
+		"mobile.reviewRework":      "reviewRework",
+		"mobile.sendSteer":         "sendSteer",
+		"mobile.enqueueMessage":    "enqueueTaskMessage",
+		"mobile.cancelCurrentTurn": "cancelCurrentTurn",
+		"mobile.abortTask":         "abortTask",
+		"mobile.withdrawQueued":    "withdrawQueued",
+		"mobile.closeTask":         "closeTask",
+		"mobile.syncSources":       "syncSources",
+	}
+	target, ok := desktopMutationMap[action]
+	if !ok {
+		return connectproto.MobileRPCResponse{OK: false, Code: "forbidden_rpc", Error: "未授权操作"}
+	}
+	return m.forwardDesktopRPC(ctx, target, raw, true)
+}
+
+func (m *Manager) handleMobileCreateTask(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	if m.rpcFn == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面端 RPC 服务未就绪"}
+	}
+	var p struct {
+		Title       string                   `json:"title"`
+		Description string                   `json:"description"`
+		Priority    int                      `json:"priority"`
+		RepoPath    string                   `json:"repoPath"`
+		Attachments []domain.AttachmentInput `json:"attachments"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	for _, att := range p.Attachments {
+		if len(att.DataBase64) > maxMobileImageBytes*4/3+1024 {
+			return connectproto.MobileRPCResponse{OK: false, Code: "payload_too_large", Error: "图片超过 2MB 限制"}
+		}
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(att.MimeType)), "image/") {
+			return connectproto.MobileRPCResponse{OK: false, Code: "invalid_mime", Error: "移动端仅支持上传图片附件"}
+		}
+	}
+	var beforeIDs map[string]bool
+	if m.snapFn != nil {
+		if snap0, err := m.snapFn(ctx); err == nil {
+			beforeIDs = make(map[string]bool, len(snap0.Tasks))
+			for _, tk := range snap0.Tasks {
+				beforeIDs[tk.ID] = true
+			}
+		}
+	}
+	res, err := m.rpcFn(ctx, "createLocalTask", raw)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	// Extract the newly created task ID cleanly without shipping desktop Settings/full Snapshot to mobile!
+	createdID := ""
+	var createdTask *MobileTaskSummary
+	if snap, ok := res.(domain.Snapshot); ok {
+		var latestTime time.Time
+		for _, tk := range snap.Tasks {
+			if beforeIDs != nil && !beforeIDs[tk.ID] {
+				if createdID == "" || tk.CreatedAt.After(latestTime) {
+					createdID = tk.ID
+					latestTime = tk.CreatedAt
+					s := projectMobileTaskSummary(tk)
+					createdTask = &s
+				}
+			}
+		}
+	} else if mp, ok := res.(map[string]any); ok {
+		if id, ok := mp["id"].(string); ok {
+			createdID = id
+		}
+	}
+	return connectproto.MobileRPCResponse{
+		OK: true,
+		Data: map[string]any{
+			"ok":   true,
+			"id":   createdID,
+			"task": createdTask,
+		},
+	}
+}
+
+func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	if m.rpcFn == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面端 RPC 服务未就绪"}
+	}
+	// Accept both canonical DispatchRequest (`taskIds`, `stationId`) and compact mobile shorthand (`taskId`, `station`).
+	var p struct {
+		TaskID      string           `json:"taskId"`
+		TaskIDs     []string         `json:"taskIds"`
+		Station     string           `json:"station"`
+		StationID   domain.StationID `json:"stationId"`
+		Strategy    string           `json:"strategy"`
+		SubAgent    string           `json:"subAgent"`
+		Model       string           `json:"model"`
+		Effort      string           `json:"effort"`
+		RepoPath    string           `json:"repoPath"`
+		UseWorktree bool             `json:"useWorktree"`
+		ExtraNotes  string           `json:"extraNotes"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	ids := p.TaskIDs
+	if len(ids) == 0 && strings.TrimSpace(p.TaskID) != "" {
+		ids = []string{strings.TrimSpace(p.TaskID)}
+	}
+	stID := p.StationID
+	if stID == "" && strings.TrimSpace(p.Station) != "" {
+		stID = domain.StationID(strings.TrimSpace(p.Station))
+	}
+	if len(ids) == 0 || stID == "" {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: "缺少 taskIds 或 stationId"}
+	}
+	strategy := strings.TrimSpace(p.Strategy)
+	if strategy == "" {
+		strategy = "single"
+	}
+	dispatchReq := domain.DispatchRequest{
+		TaskIDs:     ids,
+		StationID:   stID,
+		Strategy:    strategy,
+		RepoPath:    strings.TrimSpace(p.RepoPath),
+		IsCodeTask:  strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__",
+		SubAgent:    strings.TrimSpace(p.SubAgent),
+		Model:       strings.TrimSpace(p.Model),
+		Effort:      strings.TrimSpace(p.Effort),
+		UseWorktree: p.UseWorktree,
+		ExtraNotes:  strings.TrimSpace(p.ExtraNotes),
+	}
+	reqBytes, _ := json.Marshal(dispatchReq)
+	res, err := m.rpcFn(ctx, "dispatch", reqBytes)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	out := map[string]any{"ok": true}
+	if mp, ok := res.(map[string]any); ok {
+		if tk, ok := mp["task"]; ok {
+			out["task"] = tk
+		}
+	}
+	return connectproto.MobileRPCResponse{OK: true, Data: out}
+}
+
+func (m *Manager) handleMobileAttachImage(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	var p struct {
+		TaskID   string `json:"taskId"`
+		Name     string `json:"name"`
+		MimeType string `json:"mimeType"`
+		DataB64  string `json:"dataBase64"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	if len(p.DataB64) > maxMobileImageBytes*4/3+1024 {
+		return connectproto.MobileRPCResponse{OK: false, Code: "payload_too_large", Error: "图片超过 2MB 限制"}
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.MimeType)), "image/") {
+		return connectproto.MobileRPCResponse{OK: false, Code: "invalid_mime", Error: "移动端仅支持上传图片附件"}
+	}
+	return m.forwardDesktopRPC(ctx, "attachBytes", raw, true)
+}
+
+func (m *Manager) forwardDesktopRPC(ctx context.Context, desktopAction string, raw json.RawMessage, stripSnapshot bool) connectproto.MobileRPCResponse {
+	if m.rpcFn == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面端 RPC 服务未就绪"}
+	}
+	data, err := m.rpcFn(ctx, desktopAction, raw)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	if stripSnapshot {
+		data = stripDesktopSnapshotFromResult(data)
+	}
+	return connectproto.MobileRPCResponse{OK: true, Data: data}
+}
+
+// stripDesktopSnapshotFromResult guarantees mobile responses NEVER leak full desktop AppSettings/Snapshot blobs.
+func stripDesktopSnapshotFromResult(data any) any {
+	if data == nil {
+		return map[string]any{"ok": true}
+	}
+	if _, isSnap := data.(domain.Snapshot); isSnap {
+		return map[string]any{"ok": true}
+	}
+	if _, isSnapPtr := data.(*domain.Snapshot); isSnapPtr {
+		return map[string]any{"ok": true}
+	}
+	if mp, ok := data.(map[string]any); ok {
+		clean := make(map[string]any, len(mp)+1)
+		clean["ok"] = true
+		for k, v := range mp {
+			if k == "snapshot" || k == "settings" {
+				continue
+			}
+			clean[k] = v
+		}
+		return clean
+	}
+	return map[string]any{"ok": true}
+}
+
+func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
+	repoName := strings.TrimSpace(t.RepoLabel)
+	if repoName == "" && strings.TrimSpace(t.RepoPath) != "" {
+		repoName = filepath.Base(filepath.Clean(t.RepoPath))
+	}
+	var cpID, cpTitle string
+	if t.ActiveCheckpoint != nil && t.ActiveCheckpoint.ResolvedAt == nil {
+		cpID = t.ActiveCheckpoint.ID
+		cpTitle = t.ActiveCheckpoint.Title
+	}
+	latest := strings.TrimSpace(t.Summary)
+	if latest == "" {
+		latest = strings.TrimSpace(t.LatestProgress)
+	}
+	if latest == "" {
+		latest = strings.TrimSpace(t.LastError)
+	}
+	if latest == "" && cpTitle != "" {
+		latest = cpTitle
+	}
+	if len([]rune(latest)) > 140 {
+		latest = string([]rune(latest)[:140]) + "…"
+	}
+	return MobileTaskSummary{
+		ID:              t.ID,
+		Title:           t.Title,
+		Status:          t.Status,
+		Source:          t.Source,
+		SourceLabel:     t.SourceLabel,
+		Priority:        t.Priority,
+		Pinned:          t.Pinned,
+		RepoName:        repoName,
+		RepoPath:        t.RepoPath,
+		StationID:       t.StationID,
+		Model:           t.Model,
+		LatestSummary:   latest,
+		HasCheckpoint:   cpID != "",
+		CheckpointID:    cpID,
+		CheckpointTitle: cpTitle,
+		UpdatedAt:       t.UpdatedAt,
+		CreatedAt:       t.CreatedAt,
+	}
+}
+
+func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.MobileRPCResponse {
+	if m.snapFn == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面快照服务未就绪"}
+	}
+	snap, err := m.snapFn(ctx)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	stations := make([]MobileStationOption, 0, len(snap.Stations))
+	for _, st := range snap.Stations {
+		if !st.Ready {
+			continue
+		}
+		defModel := ""
+		if ov, ok := snap.Settings.StationOverrides[st.ID]; ok {
+			defModel = ov.DefaultModel
+		}
+		stations = append(stations, MobileStationOption{
+			ID:              string(st.ID),
+			Name:            st.Name,
+			Ready:           st.Ready,
+			DefaultModel:    defModel,
+			AvailableModels: st.AvailableModels,
+			SubAgents:       st.SubAgents,
+		})
+	}
+	m.mu.RLock()
+	hostID := m.hostID
+	hostName := m.hostName
+	m.mu.RUnlock()
+
+	return connectproto.MobileRPCResponse{
+		OK: true,
+		Data: MobileBootstrapData{
+			HostID:            hostID,
+			HostName:          hostName,
+			CodeReviewEnabled: snap.Settings.EffectiveFeatures().CodeReview,
+			CodeReviewStats:   snap.CodeReviewStats,
+			DefaultWorkspace:  snap.Settings.DefaultWorkspace,
+			Repos:             snap.Settings.Repos,
+			Stations:          stations,
+			ServerTimeMs:      m.nowMs(),
+		},
+	}
+}
+
+func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.MobileRPCResponse {
+	if m.snapFn == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面快照服务未就绪"}
+	}
+	snap, err := m.snapFn(ctx)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	items := make([]MobileTaskSummary, 0, len(snap.Tasks))
+	for _, t := range snap.Tasks {
+		if t.ManuallyArchived {
+			continue
+		}
+		items = append(items, projectMobileTaskSummary(t))
+	}
+	return connectproto.MobileRPCResponse{
+		OK: true,
+		Data: map[string]any{
+			"tasks":           items,
+			"codeReviewStats": snap.CodeReviewStats,
+			"serverTimeMs":    m.nowMs(),
+		},
+	}
+}
+
+func (m *Manager) handleMobileRegisterPush(ctx context.Context, devicePubKey string, raw json.RawMessage) connectproto.MobileRPCResponse {
+	var p connectproto.PushRegisterRequest
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	dev, err := m.store.GetPairedMobileDeviceByPubKey(ctx, devicePubKey)
+	if err != nil || dev == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unauthorized", Error: "设备未授权"}
+	}
+	dev.PushToken = strings.TrimSpace(p.PushToken)
+	if strings.TrimSpace(p.Platform) != "" {
+		dev.Platform = strings.TrimSpace(p.Platform)
+	}
+	dev.PushChannel = strings.TrimSpace(p.PushChannel)
+	dev.NotifyCheckpoint = p.NotifyCheckpoint
+	dev.NotifyDone = p.NotifyDone
+	dev.NotifyCodeReview = p.NotifyCodeReview
+	dev.DNDStart = strings.TrimSpace(p.DNDStart)
+	dev.DNDEnd = strings.TrimSpace(p.DNDEnd)
+	if err := m.store.UpsertPairedMobileDevice(ctx, *dev); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "store_error", Error: err.Error()}
+	}
+	return connectproto.MobileRPCResponse{OK: true, Data: map[string]any{"ok": true}}
+}
+
+var ErrForbiddenMobileAction = errors.New("forbidden mobile rpc action")

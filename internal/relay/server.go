@@ -1,0 +1,677 @@
+package relay
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
+
+	"starhelm/internal/connectproto"
+)
+
+const (
+	MaxConcurrentStreamsPerHost = 32
+	PairRateLimitPerMin         = 5
+	RoutesRateLimitPerMin       = 30
+)
+
+// ServerConfig configures the stateless StarHelm Connect relay server.
+type ServerConfig struct {
+	PublicBaseURL string // e.g. https://connect.starhelm.dev
+	Push          PushConfig
+	NowFunc       func() time.Time // optional clock injection for tests
+}
+
+type hostSession struct {
+	hostID     string
+	hostPubKey ed25519.PublicKey
+	session    *yamux.Session
+	proxy      *httputil.ReverseProxy
+	sem        chan struct{}
+
+	mu              sync.RWMutex
+	hostName        string
+	routes          []connectproto.RouteCandidate
+	authorizedPubs  map[string]struct{}
+	pairCodeHash    string
+	pairExpiresAtMs int64
+	connectedAt     time.Time
+}
+
+func (h *hostSession) snapshotState() (hostName string, routes []connectproto.RouteCandidate) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	hostName = h.hostName
+	routes = append([]connectproto.RouteCandidate(nil), h.routes...)
+	return
+}
+
+func (h *hostSession) isDeviceAuthorized(pubB64 string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := h.authorizedPubs[strings.TrimSpace(pubB64)]
+	return ok
+}
+
+func (h *hostSession) verifyPairWindow(nowMs int64, devicePubB64 string, tsMs int64, nonce, proof string) bool {
+	h.mu.RLock()
+	hash := h.pairCodeHash
+	exp := h.pairExpiresAtMs
+	h.mu.RUnlock()
+	if hash == "" || exp <= 0 || nowMs > exp {
+		return false
+	}
+	return connectproto.VerifyPairProof(hash, h.hostID, devicePubB64, tsMs, nonce, proof)
+}
+
+type rateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	buckets map[string][]int64
+}
+
+func newRateLimiter(limit int, window time.Duration) *rateLimiter {
+	return &rateLimiter{
+		limit:   limit,
+		window:  window,
+		buckets: make(map[string][]int64),
+	}
+}
+
+func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	cutoff := nowMs - rl.window.Milliseconds()
+	arr := rl.buckets[key]
+	kept := arr[:0]
+	for _, ts := range arr {
+		if ts >= cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= rl.limit {
+		rl.buckets[key] = kept
+		return false
+	}
+	kept = append(kept, nowMs)
+	rl.buckets[key] = kept
+	if len(rl.buckets) > 4096 {
+		for k, v := range rl.buckets {
+			if len(v) == 0 || v[len(v)-1] < cutoff {
+				delete(rl.buckets, k)
+			}
+		}
+	}
+	return true
+}
+
+// Server is the zero-knowledge, stateless StarHelm Connect relay.
+// It stores ZERO business data and recovers automatically on restart as desktops reconnect.
+type Server struct {
+	cfg        ServerConfig
+	startedAt  time.Time
+	push       *PushDispatcher
+	replay     *connectproto.ReplayGuard
+	pairRL     *rateLimiter
+	routesRL   *rateLimiter
+	nowFn      func() time.Time
+
+	mu    sync.RWMutex
+	hosts map[string]*hostSession
+
+	// Optional test hook for observing dispatched push requests
+	onPushFn atomic.Pointer[func(connectproto.RelayPushDispatchRequest)]
+}
+
+func NewServer(cfg ServerConfig) (*Server, error) {
+	pd, err := NewPushDispatcher(cfg.Push)
+	if err != nil {
+		return nil, err
+	}
+	nowFn := cfg.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
+	return &Server{
+		cfg:       cfg,
+		startedAt: nowFn(),
+		push:      pd,
+		replay:    connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
+		pairRL:    newRateLimiter(PairRateLimitPerMin, time.Minute),
+		routesRL:  newRateLimiter(RoutesRateLimitPerMin, time.Minute),
+		nowFn:     nowFn,
+		hosts:     make(map[string]*hostSession),
+	}, nil
+}
+
+// SetPushObserver registers an optional callback (used in integration tests).
+func (s *Server) SetPushObserver(fn func(connectproto.RelayPushDispatchRequest)) {
+	if fn == nil {
+		s.onPushFn.Store(nil)
+		return
+	}
+	s.onPushFn.Store(&fn)
+}
+
+// HostsOnline returns the count of currently connected desktop hosts.
+func (s *Server) HostsOnline() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.hosts)
+}
+
+// Handler returns the HTTP handler serving healthz, host tunnel connect, routes lookup, and /h/{hostId} proxy.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/v1/host/connect", s.handleHostConnect)
+	mux.HandleFunc("/v1/hosts/", s.handleHostRoutes)
+	mux.HandleFunc("/h/", s.handleHostTunnelProxy)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" && r.Header.Get("Upgrade") == "" {
+			w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-StarHelm-Device-Pub, X-StarHelm-Ts, X-StarHelm-Nonce, X-StarHelm-Sig, X-StarHelm-Pair-Proof")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) nowMs() int64 {
+	return s.nowFn().UnixMilli()
+}
+
+func (s *Server) publicBaseForRequest(r *http.Request) string {
+	if s.cfg.PublicBaseURL != "" {
+		return s.cfg.PublicBaseURL
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"hostsOnline": s.HostsOnline(),
+		"uptimeSec":   int64(s.nowFn().Sub(s.startedAt).Seconds()),
+		"serverTimeMs": s.nowMs(),
+	})
+}
+
+func (s *Server) handleHostConnect(w http.ResponseWriter, r *http.Request) {
+	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	wsConn.SetReadLimit(connectproto.MaxHTTPBodyBytes)
+
+	// 1) Self-certifying Ed25519 challenge-response handshake (prevents hostId hijacking without accounts).
+	challenge, err := connectproto.RandomToken(24)
+	if err != nil {
+		_ = wsConn.Close(websocket.StatusInternalError, "rng error")
+		return
+	}
+	hsCtx, hsCancel := context.WithTimeout(r.Context(), 15*time.Second)
+	chBytes, _ := json.Marshal(connectproto.HostChallengePayload{
+		Challenge:    challenge,
+		ServerTimeMs: s.nowMs(),
+	})
+	if err := wsConn.Write(hsCtx, websocket.MessageText, chBytes); err != nil {
+		hsCancel()
+		_ = wsConn.CloseNow()
+		return
+	}
+
+	_, authRaw, err := wsConn.Read(hsCtx)
+	if err != nil {
+		hsCancel()
+		_ = wsConn.CloseNow()
+		return
+	}
+	var authReq connectproto.HostAuthPayload
+	if err := json.Unmarshal(authRaw, &authReq); err != nil {
+		hsCancel()
+		s.writeHostAuthErr(r.Context(), wsConn, "invalid auth payload")
+		return
+	}
+	nowMs := s.nowMs()
+	if abs64(nowMs-authReq.TsMs) > connectproto.MaxClockSkewMs {
+		hsCancel()
+		s.writeHostAuthErr(r.Context(), wsConn, "clock_skew")
+		return
+	}
+	hostPubBytes, err := connectproto.DecodeB64(authReq.HostPubKeyB64)
+	if err != nil || len(hostPubBytes) != ed25519.PublicKeySize {
+		hsCancel()
+		s.writeHostAuthErr(r.Context(), wsConn, "invalid host public key")
+		return
+	}
+	sigBytes, err := connectproto.DecodeB64(authReq.SignatureB64)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		hsCancel()
+		s.writeHostAuthErr(r.Context(), wsConn, "invalid signature")
+		return
+	}
+	hostPub := ed25519.PublicKey(hostPubBytes)
+	if !ed25519.Verify(hostPub, connectproto.HostChallengeMessage(challenge, authReq.TsMs), sigBytes) {
+		hsCancel()
+		s.writeHostAuthErr(r.Context(), wsConn, "signature verification failed")
+		return
+	}
+
+	hostID := connectproto.DeriveHostID(hostPub)
+	relayEndpoint := s.publicBaseForRequest(r) + "/h/" + hostID
+	resBytes, _ := json.Marshal(connectproto.HostAuthResult{
+		OK:           true,
+		HostID:       hostID,
+		RelayBaseURL: relayEndpoint,
+		ServerTimeMs: s.nowMs(),
+	})
+	if err := wsConn.Write(hsCtx, websocket.MessageText, resBytes); err != nil {
+		hsCancel()
+		_ = wsConn.CloseNow()
+		return
+	}
+	hsCancel()
+
+	// 2) Upgrade the authenticated WebSocket into a yamux stream multiplexer.
+	// Note: use Background ctx so websocket.NetConn lifetime is controlled by yamux + close.
+	netConn := websocket.NetConn(context.Background(), wsConn, websocket.MessageBinary)
+	yCfg := yamux.DefaultConfig()
+	yCfg.EnableKeepAlive = true
+	yCfg.KeepAliveInterval = 15 * time.Second
+	yCfg.ConnectionWriteTimeout = 10 * time.Second
+	yCfg.LogOutput = io.Discard
+	ySess, err := yamux.Server(netConn, yCfg)
+	if err != nil {
+		_ = netConn.Close()
+		return
+	}
+
+	hs := s.newHostSession(hostID, hostPub, authReq.HostName, ySess)
+	s.registerHost(hs)
+	defer s.unregisterHost(hs)
+
+	// 3) Accept control stream(s) opened by Desktop (sync_state, push_dispatch, ping).
+	for {
+		stream, err := ySess.AcceptStream()
+		if err != nil {
+			return
+		}
+		go s.serveHostControlStream(hs, stream)
+	}
+}
+
+func (s *Server) writeHostAuthErr(ctx context.Context, wsConn *websocket.Conn, msg string) {
+	b, _ := json.Marshal(connectproto.HostAuthResult{
+		OK:           false,
+		Error:        msg,
+		ServerTimeMs: s.nowMs(),
+	})
+	wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = wsConn.Write(wCtx, websocket.MessageText, b)
+	_ = wsConn.Close(websocket.StatusPolicyViolation, msg)
+}
+
+func (s *Server) newHostSession(hostID string, pub ed25519.PublicKey, hostName string, ySess *yamux.Session) *hostSession {
+	targetURL, _ := url.Parse("http://starhelm-host.local")
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return ySess.OpenStream()
+		},
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	rp.Transport = tr
+	rp.FlushInterval = -1
+	rp.ModifyResponse = func(resp *http.Response) error {
+		// Relay's outer CORS middleware owns Access-Control-* headers; strip upstream duplicates
+		// so browsers never receive duplicate Access-Control-Allow-Origin values.
+		resp.Header.Del("Access-Control-Allow-Origin")
+		resp.Header.Del("Access-Control-Allow-Methods")
+		resp.Header.Del("Access-Control-Allow-Headers")
+		return nil
+	}
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error": "host tunnel unreachable: " + err.Error(),
+			"code":  "host_unreachable",
+		})
+	}
+	return &hostSession{
+		hostID:         hostID,
+		hostPubKey:     pub,
+		hostName:       strings.TrimSpace(hostName),
+		session:        ySess,
+		proxy:          rp,
+		sem:            make(chan struct{}, MaxConcurrentStreamsPerHost),
+		authorizedPubs: make(map[string]struct{}),
+		connectedAt:    s.nowFn(),
+	}
+}
+
+func (s *Server) registerHost(hs *hostSession) {
+	s.mu.Lock()
+	old := s.hosts[hs.hostID]
+	s.hosts[hs.hostID] = hs
+	s.mu.Unlock()
+	if old != nil && old != hs {
+		_ = old.session.Close()
+	}
+}
+
+func (s *Server) unregisterHost(hs *hostSession) {
+	s.mu.Lock()
+	if s.hosts[hs.hostID] == hs {
+		delete(s.hosts, hs.hostID)
+	}
+	s.mu.Unlock()
+	_ = hs.session.Close()
+}
+
+func (s *Server) getHost(hostID string) *hostSession {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hosts[strings.ToLower(strings.TrimSpace(hostID))]
+}
+
+func (s *Server) serveHostControlStream(hs *hostSession, stream net.Conn) {
+	defer stream.Close()
+	sc := bufio.NewScanner(stream)
+	sc.Buffer(make([]byte, 0, 16*1024), 512*1024)
+	enc := json.NewEncoder(stream)
+
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var msg connectproto.ControlMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		switch msg.Type {
+		case "ping":
+			_ = enc.Encode(connectproto.ControlMessage{Type: "pong"})
+		case "sync_state":
+			var st connectproto.HostSyncState
+			if err := json.Unmarshal(msg.Data, &st); err != nil {
+				continue
+			}
+			hs.mu.Lock()
+			if strings.TrimSpace(st.HostName) != "" {
+				hs.hostName = strings.TrimSpace(st.HostName)
+			}
+			hs.routes = append([]connectproto.RouteCandidate(nil), st.Routes...)
+			nextAuth := make(map[string]struct{}, len(st.AuthorizedDevicePubs))
+			for _, pk := range st.AuthorizedDevicePubs {
+				pk = strings.TrimSpace(pk)
+				if pk != "" {
+					nextAuth[pk] = struct{}{}
+				}
+			}
+			hs.authorizedPubs = nextAuth
+			hs.pairCodeHash = strings.TrimSpace(st.PairCodeHash)
+			hs.pairExpiresAtMs = st.PairExpiresAtMs
+			hs.mu.Unlock()
+		case "push_dispatch":
+			var pReq connectproto.RelayPushDispatchRequest
+			if err := json.Unmarshal(msg.Data, &pReq); err != nil {
+				continue
+			}
+			pReq.HostID = hs.hostID
+			if fnPtr := s.onPushFn.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)(pReq)
+			}
+			go func(req connectproto.RelayPushDispatchRequest) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = s.push.Dispatch(ctx, req)
+			}(pReq)
+		}
+	}
+}
+
+// handleHostRoutes handles GET /v1/hosts/{hostId}/routes with edge Ed25519 authentication.
+func (s *Server) handleHostRoutes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.routesRL.Allow(clientIP(r), s.nowMs()) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded", "code": "rate_limited"})
+		return
+	}
+	// Path: /v1/hosts/{hostId}/routes
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/hosts/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || parts[1] != "routes" || parts[0] == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	hostID := strings.ToLower(parts[0])
+	hs := s.getHost(hostID)
+	if hs == nil {
+		// Return 403 unless caller is valid or host is offline? To avoid leaking online status to unauthorized callers,
+		// still require valid Ed25519 signature format; if host is offline we return online:false only after basic sig verify.
+		if _, err := s.verifyEdgeAuthHeaders(r, hostID, nil); err != nil {
+			s.writeAuthError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, connectproto.RelayRoutesResponse{
+			HostID:       hostID,
+			Online:       false,
+			Routes:       []connectproto.RouteCandidate{},
+			ServerTimeMs: s.nowMs(),
+		})
+		return
+	}
+
+	if _, err := s.verifyEdgeAuthHeaders(r, hostID, hs); err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	hostName, routes := hs.snapshotState()
+	relayURL := s.publicBaseForRequest(r) + "/h/" + hostID
+	hasRelay := false
+	for _, rt := range routes {
+		if rt.Kind == connectproto.RouteRelay {
+			hasRelay = true
+			break
+		}
+	}
+	if !hasRelay {
+		routes = append(routes, connectproto.RouteCandidate{
+			Kind:     connectproto.RouteRelay,
+			BaseURL:  relayURL,
+			Priority: 3,
+		})
+	}
+	writeJSON(w, http.StatusOK, connectproto.RelayRoutesResponse{
+		HostID:       hostID,
+		HostName:     hostName,
+		Online:       true,
+		Routes:       routes,
+		ServerTimeMs: s.nowMs(),
+	})
+}
+
+// handleHostTunnelProxy handles /h/{hostId}/pair, /h/{hostId}/api/..., and /h/{hostId}/ws.
+func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/h/")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	hostID := strings.ToLower(rest[:slash])
+	subPath := rest[slash:]
+	hs := s.getHost(hostID)
+	if hs == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "desktop host offline",
+			"code":  "host_offline",
+		})
+		return
+	}
+
+	if subPath == "/pair" || subPath == "/pair/status" {
+		if !s.pairRL.Allow(clientIP(r), s.nowMs()) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "pair rate limit exceeded", "code": "rate_limited"})
+			return
+		}
+		if err := s.verifyPairEdgeHeaders(r, hostID, hs); err != nil {
+			s.writeAuthError(w, err)
+			return
+		}
+	} else {
+		if _, err := s.verifyEdgeAuthHeaders(r, hostID, hs); err != nil {
+			s.writeAuthError(w, err)
+			return
+		}
+	}
+
+	// Enforce 4MB request body ceiling on HTTP requests
+	if r.Body != nil && r.Header.Get("Upgrade") == "" {
+		r.Body = http.MaxBytesReader(w, r.Body, connectproto.MaxHTTPBodyBytes)
+	}
+
+	// Enforce max 32 concurrent streams per hostId
+	select {
+	case hs.sem <- struct{}{}:
+		defer func() { <-hs.sem }()
+	default:
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "host concurrency limit reached",
+			"code":  "too_many_streams",
+		})
+		return
+	}
+
+	// Rewrite URL path to strip /h/{hostId} before forwarding over yamux to Desktop Remote Bridge.
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = subPath
+	r2.URL.RawPath = ""
+	hs.proxy.ServeHTTP(w, r2)
+}
+
+func (s *Server) verifyPairEdgeHeaders(r *http.Request, hostID string, hs *hostSession) error {
+	devPub := strings.TrimSpace(r.Header.Get("X-StarHelm-Device-Pub"))
+	tsStr := strings.TrimSpace(r.Header.Get("X-StarHelm-Ts"))
+	nonce := strings.TrimSpace(r.Header.Get("X-StarHelm-Nonce"))
+	proof := strings.TrimSpace(r.Header.Get("X-StarHelm-Pair-Proof"))
+	tsMs, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || devPub == "" || proof == "" {
+		return errors.New("missing pair edge headers")
+	}
+	if err := s.replay.CheckAt(s.nowMs(), tsMs, "pair:"+hostID+":"+nonce); err != nil {
+		return err
+	}
+	if !hs.verifyPairWindow(s.nowMs(), devPub, tsMs, nonce, proof) {
+		return errors.New("invalid or expired pair proof")
+	}
+	return nil
+}
+
+func (s *Server) verifyEdgeAuthHeaders(r *http.Request, hostID string, hs *hostSession) (string, error) {
+	devPub := strings.TrimSpace(r.Header.Get("X-StarHelm-Device-Pub"))
+	tsStr := strings.TrimSpace(r.Header.Get("X-StarHelm-Ts"))
+	nonce := strings.TrimSpace(r.Header.Get("X-StarHelm-Nonce"))
+	sig := strings.TrimSpace(r.Header.Get("X-StarHelm-Sig"))
+	// Support query-param edge auth for WebSocket Upgrade from clients unable to set custom WS headers.
+	if devPub == "" {
+		q := r.URL.Query()
+		devPub = strings.TrimSpace(q.Get("dp"))
+		tsStr = strings.TrimSpace(q.Get("ts"))
+		nonce = strings.TrimSpace(q.Get("nonce"))
+		sig = strings.TrimSpace(q.Get("sig"))
+	}
+	tsMs, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || devPub == "" || sig == "" {
+		return "", errors.New("missing edge auth headers")
+	}
+	if err := s.replay.CheckAt(s.nowMs(), tsMs, "edge:"+hostID+":"+nonce); err != nil {
+		return "", err
+	}
+	pubBytes, err := connectproto.DecodeB64(devPub)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return "", connectproto.ErrInvalidSignature
+	}
+	if err := connectproto.VerifyEdgeAuth(ed25519.PublicKey(pubBytes), hostID, tsMs, nonce, sig); err != nil {
+		return "", err
+	}
+	if hs != nil && !hs.isDeviceAuthorized(devPub) {
+		return "", errors.New("device not authorized for host")
+	}
+	return devPub, nil
+}
+
+func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
+	if errors.Is(err, connectproto.ErrClockSkew) {
+		writeJSON(w, http.StatusUnauthorized, connectproto.ClockSkewErrorBody{
+			Error:        "clock skew exceeds allowed window",
+			Code:         "clock_skew",
+			ServerTimeMs: s.nowMs(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"error": err.Error(),
+		"code":  "forbidden",
+	})
+}
+
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if idx := strings.IndexByte(xff, ','); idx > 0 {
+			return strings.TrimSpace(xff[:idx])
+		}
+		return xff
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

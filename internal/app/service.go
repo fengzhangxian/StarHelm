@@ -21,6 +21,7 @@ import (
 	"starhelm/internal/agents"
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/codereview"
+	"starhelm/internal/connect"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
 	"starhelm/internal/mcpserver"
@@ -38,6 +39,7 @@ type Service struct {
 	ctrl              *desktop.Controller
 	upd               *updater.Updater
 	codeReview        *codereview.Manager
+	connect           *connect.Manager
 	extraArgs         []string
 	skipAutostartSync bool
 	skillsMu          sync.Mutex
@@ -47,6 +49,32 @@ type Service struct {
 
 func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
 	s.codeReview = m
+}
+
+func (s *Service) SetConnectManager(m *connect.Manager) {
+	s.connect = m
+}
+
+func (s *Service) ensureConnectManager() *connect.Manager {
+	if s.connect != nil {
+		return s.connect
+	}
+	s.connect = connect.NewManager(connect.Options{
+		Store: s.store,
+		RPCFn: s.Call,
+		SnapFn: func(ctx context.Context) (domain.Snapshot, error) {
+			if s.sched != nil {
+				return s.sched.Snapshot(ctx)
+			}
+			return domain.Snapshot{}, nil
+		},
+		EmitFn: func(ev string, payload any) {
+			if s.ctrl != nil {
+				s.ctrl.PushEvent(ev, payload)
+			}
+		},
+	})
+	return s.connect
 }
 
 func (s *Service) ensureCodeReviewManager() *codereview.Manager {
@@ -296,6 +324,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			} else {
 				next.DefaultWorkspace = dw
 			}
+			if next.Connect != nil {
+				normConn := domain.NormalizeConnectConfig(next.Connect)
+				next.Connect = &normConn
+			}
 			*cur = next
 			return nil
 		})
@@ -305,6 +337,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		s.invalidateSkillsCache()
 		if s.codeReview != nil {
 			s.codeReview.OnSettingsChanged()
+		}
+		if s.connect != nil {
+			s.connect.OnSettingsChanged(ctx)
 		}
 		if s.ctrl != nil {
 			if cfg.MinimizeToTray != prevCfg.MinimizeToTray || cfg.CloseToTray != prevCfg.CloseToTray {
@@ -3530,6 +3565,48 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		return map[string]any{"repos": repos}, nil
+
+	case "getConnectStatus":
+		mgr := s.ensureConnectManager()
+		return map[string]any{"status": mgr.Status(ctx)}, nil
+
+	case "startConnectPairing":
+		mgr := s.ensureConnectManager()
+		sess, err := mgr.StartPairingSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"pairing": sess, "status": mgr.Status(ctx)}, nil
+
+	case "approveConnectPair":
+		var p struct {
+			ApprovalID string `json:"approvalId"`
+			Approve    bool   `json:"approve"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		mgr := s.ensureConnectManager()
+		if err := mgr.ApprovePendingPair(ctx, p.ApprovalID, p.Approve); err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": mgr.Status(ctx)}, nil
+
+	case "revokeConnectDevice":
+		var p struct {
+			DeviceID string `json:"deviceId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.DeviceID) == "" {
+			return nil, errors.New("设备 ID 不能为空")
+		}
+		mgr := s.ensureConnectManager()
+		if err := mgr.RevokeDevice(ctx, p.DeviceID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": mgr.Status(ctx)}, nil
 
 	case "exportTeamPreset":
 		var p struct {

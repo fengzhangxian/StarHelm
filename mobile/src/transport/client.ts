@@ -1,0 +1,845 @@
+// StarHelm Mobile Transport Client:
+// - Multi-path parallel racing (LAN 400ms head-start > Tailscale > Relay) + offline-LAN cached fallback
+// - Full E2EE (Ed25519 + X25519 + HKDF-SHA256 + AES-256-GCM) with monotonic WS counters
+// - Automatic clock-skew recovery, silent 1-RTT re-handshake, clientRequestId write idempotency
+// - 20s WS ping / 10s timeout + AppState foreground 1.5s instant probe + lastSeq replay
+import {
+  bytesToUtf8,
+  computePairProof,
+  counterNonce,
+  decodeB64Url,
+  decryptAesGcm,
+  deriveSessionKeys,
+  DIR_CLIENT_TO_SERVER,
+  DIR_SERVER_TO_CLIENT,
+  encodeB64Url,
+  encryptAesGcm,
+  encryptPairPayload,
+  generateX25519Keypair,
+  handshakeTranscriptHash,
+  pairCodeHash,
+  randomBytes,
+  randomToken,
+  signEdgeAuth,
+  signHandshakeRequest,
+  signPairRequest,
+  utf8ToBytes,
+  verifyEd25519,
+  x25519SharedSecret,
+} from '../crypto/e2ee.ts';
+import type {
+  ConnectionSnapshot,
+  PairedHostRecord,
+  QRPairingPayload,
+  RouteCandidate,
+  RouteKind,
+} from '../types.ts';
+
+export interface ActiveSession {
+  sessionId: string;
+  token: string;
+  c2sKey: Uint8Array;
+  s2cKey: Uint8Array;
+  expiresAtMs: number;
+  baseUrl: string;
+  routeKind: RouteKind;
+}
+
+export interface WSEventMessage {
+  seq: number;
+  type: 'event' | 'ping' | 'pong' | 'revoked' | 'resync_required';
+  event?: string;
+  payload?: unknown;
+  tsMs: number;
+}
+
+export const DEFAULT_CONNECT_RELAY_URL = 'https://www.fengzx.net/starhelm-relay';
+
+export interface ConnectClientOptions {
+  host: PairedHostRecord;
+  devicePub: Uint8Array;
+  devicePriv: Uint8Array;
+  devicePubB64: string;
+  onStatusChange?: (s: ConnectionSnapshot) => void;
+  onEvent?: (ev: WSEventMessage) => void;
+  onRevoked?: () => void;
+  onRoutesUpdated?: (routes: RouteCandidate[]) => void;
+  fetchImpl?: typeof fetch;
+  wsCtor?: typeof WebSocket;
+}
+
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+export interface PairResult {
+  host: PairedHostRecord;
+  confirmCode6: string;
+}
+
+export async function pairWithDesktopQR(params: {
+  qr: QRPairingPayload;
+  devicePub: Uint8Array;
+  devicePriv: Uint8Array;
+  devicePubB64: string;
+  deviceName: string;
+  platform: 'ios' | 'android' | 'web';
+  fetchImpl?: typeof fetch;
+}): Promise<PairResult> {
+  const fetchFn = params.fetchImpl || fetch;
+  const { qr, devicePriv, devicePubB64 } = params;
+  const hostPubBytes = decodeB64Url(qr.hostPubKey);
+  const hostPairXPub = decodeB64Url(qr.pairX25519Pub);
+  const pHash = pairCodeHash(qr.pairCode);
+
+  const candidates = [...(qr.routes || [])].sort(
+    (a, b) => (a.priority ?? 9) - (b.priority ?? 9),
+  );
+  if (candidates.length === 0 && qr.relayUrl) {
+    candidates.push({
+      kind: 'relay',
+      baseUrl: `${qr.relayUrl.replace(/\/+$/, '')}/h/${qr.hostId}`,
+      priority: 3,
+    });
+  }
+
+  const attemptRoute = async (route: RouteCandidate, delayMs: number): Promise<PairResult> => {
+    if (delayMs > 0) {
+      await new Promise(r => setTimeout(r, delayMs));
+    }
+    let clockOffsetMs = 0;
+    const reqTimeout = qr.requireCode6
+      ? 120_000
+      : route.kind === 'lan' || route.kind === 'tailscale'
+        ? 2800
+        : 12_000;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tsMs = Date.now() + clockOffsetMs;
+      const nonce = randomToken(12);
+      const pairBody = {
+        pairCode: qr.pairCode,
+        deviceName: params.deviceName,
+        platform: params.platform,
+        devicePubKey: devicePubB64,
+        clientXPub: '',
+        tsMs,
+        nonce,
+        signature: '',
+      };
+
+      const ephem = generateX25519Keypair();
+      pairBody.clientXPub = encodeB64Url(ephem.pub);
+      pairBody.signature = signPairRequest(
+        devicePriv,
+        qr.hostId,
+        qr.pairCode,
+        devicePubB64,
+        pairBody.clientXPub,
+        tsMs,
+        nonce,
+      );
+      const encrypted = encryptPairPayload(
+        hostPairXPub,
+        qr.hostId,
+        utf8ToBytes(JSON.stringify(pairBody)),
+        ephem,
+      );
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (route.kind === 'relay') {
+        const edgeNonce = randomToken(12);
+        headers['X-StarHelm-Device-Pub'] = devicePubB64;
+        headers['X-StarHelm-Ts'] = String(tsMs);
+        headers['X-StarHelm-Nonce'] = edgeNonce;
+        headers['X-StarHelm-Pair-Proof'] = computePairProof(
+          pHash,
+          qr.hostId,
+          devicePubB64,
+          tsMs,
+          edgeNonce,
+        );
+      }
+
+      const res = await fetchWithTimeout(
+        fetchFn,
+        `${route.baseUrl.replace(/\/+$/, '')}/pair`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            hostId: qr.hostId,
+            devicePubKey: devicePubB64,
+            clientXPub: encrypted.clientXPub,
+            nonce: encrypted.nonce,
+            ciphertext: encrypted.ciphertext,
+          }),
+        },
+        reqTimeout,
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        status?: string;
+        deviceId?: string;
+        hostId?: string;
+        hostName?: string;
+        hostPubKey?: string;
+        confirmCode6?: string;
+        hostSignature?: string;
+        code?: string;
+        serverTimeMs?: number;
+        error?: string;
+      };
+
+      if (res.status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
+        clockOffsetMs = data.serverTimeMs - Date.now();
+        continue;
+      }
+      if (!res.ok || data.status !== 'paired' || !data.deviceId) {
+        throw new Error(data.error || `配对失败 (HTTP ${res.status})`);
+      }
+      const okMsg = utf8ToBytes(
+        `starhelm-pair-ok-v1|${qr.hostId}|${devicePubB64}|${data.deviceId}|${data.confirmCode6 || ''}`,
+      );
+      if (!data.hostSignature || !verifyEd25519(hostPubBytes, okMsg, data.hostSignature)) {
+        throw new Error('桌面端身份签名校验失败，已中止配对');
+      }
+      return {
+        host: {
+          hostId: qr.hostId,
+          hostName: data.hostName || qr.hostName || 'StarHelm 电脑',
+          hostPubKey: qr.hostPubKey,
+          deviceId: data.deviceId,
+          relayUrl: qr.relayUrl || '',
+          lastRoutes: candidates,
+          lastConnectedAt: Date.now(),
+        },
+        confirmCode6: data.confirmCode6 || '',
+      };
+    }
+    throw new Error('配对超时，请刷新电脑端二维码后重试');
+  };
+
+  // Race routes in parallel (give LAN a brief 350ms head-start over Relay) so dead virtual NICs never stall pairing.
+  const hasLocal = candidates.some(c => c.kind === 'lan' || c.kind === 'tailscale');
+  return new Promise<PairResult>((resolve, reject) => {
+    let settled = false;
+    let remaining = candidates.length;
+    let lastErr = '无法连接桌面端，请确认电脑已开启移动连接';
+    if (remaining === 0) {
+      reject(new Error(lastErr));
+      return;
+    }
+    for (const route of candidates) {
+      const delay = hasLocal && route.kind === 'relay' ? 350 : 0;
+      attemptRoute(route, delay)
+        .then(result => {
+          if (!settled) {
+            settled = true;
+            resolve(result);
+          }
+        })
+        .catch(e => {
+          if (!settled) {
+            const msg = e instanceof Error ? e.message : String(e);
+            if (msg) lastErr = msg;
+            remaining--;
+            if (remaining <= 0) {
+              settled = true;
+              reject(new Error(lastErr));
+            }
+          }
+        });
+    }
+  });
+}
+
+export class ConnectClient {
+  private host: PairedHostRecord;
+  private readonly devicePub: Uint8Array;
+  private readonly devicePriv: Uint8Array;
+  private readonly devicePubB64: string;
+  private readonly hostPubBytes: Uint8Array;
+  private readonly fetchFn: typeof fetch;
+  private readonly wsCtor: typeof WebSocket;
+  private readonly onStatusChange?: (s: ConnectionSnapshot) => void;
+  private readonly onEvent?: (ev: WSEventMessage) => void;
+  private readonly onRevoked?: () => void;
+  private readonly onRoutesUpdated?: (routes: RouteCandidate[]) => void;
+
+  private session: ActiveSession | null = null;
+  private clockOffsetMs = 0;
+  private ws: WebSocket | null = null;
+  private c2sSeq = 0;
+  private lastS2CSeq = 0;
+  private lastEventSeq = 0;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimeout: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = false;
+  private connectingPromise: Promise<ActiveSession> | null = null;
+  private status: ConnectionSnapshot = { state: 'disconnected' };
+
+  constructor(opts: ConnectClientOptions) {
+    this.host = opts.host;
+    this.devicePub = opts.devicePub;
+    this.devicePriv = opts.devicePriv;
+    this.devicePubB64 = opts.devicePubB64;
+    this.hostPubBytes = decodeB64Url(opts.host.hostPubKey);
+    this.fetchFn = opts.fetchImpl || fetch;
+    this.wsCtor = opts.wsCtor || WebSocket;
+    this.onStatusChange = opts.onStatusChange;
+    this.onEvent = opts.onEvent;
+    this.onRevoked = opts.onRevoked;
+    this.onRoutesUpdated = opts.onRoutesUpdated;
+  }
+
+  public getStatus(): ConnectionSnapshot {
+    return this.status;
+  }
+
+  public getClockOffsetMs(): number {
+    return this.clockOffsetMs;
+  }
+
+  public updateHost(next: PairedHostRecord): void {
+    this.host = next;
+  }
+
+  private setStatus(next: ConnectionSnapshot): void {
+    this.status = next;
+    this.onStatusChange?.(next);
+  }
+
+  private nowMs(): number {
+    return Date.now() + this.clockOffsetMs;
+  }
+
+  private buildEdgeHeaders(routeKind: RouteKind): Record<string, string> {
+    if (routeKind !== 'relay') return {};
+    const tsMs = this.nowMs();
+    const nonce = randomToken(12);
+    return {
+      'X-StarHelm-Device-Pub': this.devicePubB64,
+      'X-StarHelm-Ts': String(tsMs),
+      'X-StarHelm-Nonce': nonce,
+      'X-StarHelm-Sig': signEdgeAuth(this.devicePriv, this.host.hostId, tsMs, nonce),
+    };
+  }
+
+  private effectiveRelayUrl(): string {
+    return (this.host.relayUrl || DEFAULT_CONNECT_RELAY_URL).trim().replace(/\/+$/, '');
+  }
+
+  private async fetchRelayRoutes(): Promise<RouteCandidate[]> {
+    const relayUrl = this.effectiveRelayUrl();
+    if (!relayUrl) return [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetchWithTimeout(
+          this.fetchFn,
+          `${relayUrl}/v1/hosts/${this.host.hostId}/routes`,
+          { method: 'GET', headers: this.buildEdgeHeaders('relay') },
+          4000,
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          online?: boolean;
+          routes?: RouteCandidate[];
+          code?: string;
+          serverTimeMs?: number;
+        };
+        if (res.status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
+          this.clockOffsetMs = data.serverTimeMs - Date.now();
+          continue;
+        }
+        if (res.status === 403) {
+          this.onRevoked?.();
+          return [];
+        }
+        if (res.ok && data.online && Array.isArray(data.routes)) {
+          this.onRoutesUpdated?.(data.routes);
+          return data.routes;
+        }
+        return [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+
+  private async probeRoute(route: RouteCandidate): Promise<{ route: RouteCandidate; latencyMs: number }> {
+    const t0 = Date.now();
+    const headers = this.buildEdgeHeaders(route.kind);
+    const res = await fetchWithTimeout(
+      this.fetchFn,
+      `${route.baseUrl.replace(/\/+$/, '')}/health`,
+      { method: 'GET', headers },
+      route.kind === 'lan' ? 1800 : 3500,
+    );
+    if (res.status === 401) {
+      const data = (await res.json().catch(() => ({}))) as { code?: string; serverTimeMs?: number };
+      if (data.code === 'clock_skew' && typeof data.serverTimeMs === 'number') {
+        this.clockOffsetMs = data.serverTimeMs - Date.now();
+        const res2 = await fetchWithTimeout(
+          this.fetchFn,
+          `${route.baseUrl.replace(/\/+$/, '')}/health`,
+          { method: 'GET', headers: this.buildEdgeHeaders(route.kind) },
+          3000,
+        );
+        if (!res2.ok) throw new Error(`HTTP ${res2.status}`);
+        return { route, latencyMs: Date.now() - t0 };
+      }
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return { route, latencyMs: Date.now() - t0 };
+  }
+
+  /**
+   * Races candidate routes with a 400ms LAN priority head-start so local/Tailscale direct paths win
+   * whenever reachable, while seamlessly falling back to Relay on 4G/5G or isolated Wi-Fi.
+   */
+  public async selectBestRoute(): Promise<{ route: RouteCandidate; latencyMs: number }> {
+    const [relayRoutes] = await Promise.all([this.fetchRelayRoutes()]);
+    const merged: RouteCandidate[] = [];
+    const seen = new Set<string>();
+    const add = (r: RouteCandidate) => {
+      const key = `${r.kind}|${r.baseUrl.replace(/\/+$/, '')}`;
+      if (!r.baseUrl || seen.has(key)) return;
+      seen.add(key);
+      merged.push(r);
+    };
+    for (const r of relayRoutes) add(r);
+    for (const r of this.host.lastRoutes || []) add(r);
+    const effRelay = this.effectiveRelayUrl();
+    if (effRelay) {
+      add({
+        kind: 'relay',
+        baseUrl: `${effRelay}/h/${this.host.hostId}`,
+        priority: 3,
+      });
+    }
+
+    const lanRoutes = merged.filter(r => r.kind === 'lan');
+    const otherRoutes = merged.filter(r => r.kind !== 'lan');
+
+    const raceList = (list: RouteCandidate[]) =>
+      new Promise<{ route: RouteCandidate; latencyMs: number }>((resolve, reject) => {
+        if (list.length === 0) {
+          reject(new Error('no routes'));
+          return;
+        }
+        let fails = 0;
+        for (const r of list) {
+          this.probeRoute(r)
+            .then(resolve)
+            .catch(() => {
+              fails++;
+              if (fails >= list.length) reject(new Error('all probes failed'));
+            });
+        }
+      });
+
+    if (lanRoutes.length > 0 && otherRoutes.length > 0) {
+      // Give LAN a 400ms head-start; if LAN fails or exceeds 400ms, race all candidates together
+      const lanPromise = raceList(lanRoutes);
+      const delayedOthers = new Promise<{ route: RouteCandidate; latencyMs: number }>((resolve, reject) => {
+        const t = setTimeout(() => {
+          raceList(otherRoutes).then(resolve).catch(reject);
+        }, 400);
+        lanPromise.then(
+          () => clearTimeout(t),
+          () => {
+            clearTimeout(t);
+            raceList(otherRoutes).then(resolve).catch(reject);
+          },
+        );
+      });
+      return await Promise.any([lanPromise, delayedOthers]);
+    }
+    return await raceList(merged);
+  }
+
+  public async connect(): Promise<ActiveSession> {
+    this.stopped = false;
+    if (this.connectingPromise) return this.connectingPromise;
+
+    this.connectingPromise = (async () => {
+      this.setStatus({ ...this.status, state: 'connecting', error: undefined });
+      try {
+        const { route, latencyMs } = await this.selectBestRoute();
+        const sess = await this.performHandshake(route);
+        this.session = sess;
+        this.setStatus({
+          state: 'connected',
+          routeKind: route.kind,
+          baseUrl: route.baseUrl,
+          latencyMs,
+          lastSyncedAt: Date.now(),
+        });
+        this.openWebSocket(sess);
+        return sess;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setStatus({
+          ...this.status,
+          state: 'offline',
+          error: msg,
+        });
+        this.scheduleReconnect();
+        throw err;
+      } finally {
+        this.connectingPromise = null;
+      }
+    })();
+
+    return this.connectingPromise;
+  }
+
+  private async performHandshake(route: RouteCandidate): Promise<ActiveSession> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const clientX = generateX25519Keypair();
+      const clientXPubB64 = encodeB64Url(clientX.pub);
+      const tsMs = this.nowMs();
+      const nonce = randomToken(12);
+      const sig = signHandshakeRequest(
+        this.devicePriv,
+        this.host.hostId,
+        this.devicePubB64,
+        clientXPubB64,
+        tsMs,
+        nonce,
+      );
+      const res = await fetchWithTimeout(
+        this.fetchFn,
+        `${route.baseUrl.replace(/\/+$/, '')}/api/handshake`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...this.buildEdgeHeaders(route.kind),
+          },
+          body: JSON.stringify({
+            hostId: this.host.hostId,
+            devicePubKey: this.devicePubB64,
+            clientXPub: clientXPubB64,
+            tsMs,
+            nonce,
+            signature: sig,
+          }),
+        },
+        8000,
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        sessionId?: string;
+        token?: string;
+        hostXPub?: string;
+        hostSignature?: string;
+        expiresAtMs?: number;
+        serverTimeMs?: number;
+        code?: string;
+        error?: string;
+      };
+      if (res.status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
+        this.clockOffsetMs = data.serverTimeMs - Date.now();
+        continue;
+      }
+      if (res.status === 403 && data.code === 'device_revoked') {
+        this.onRevoked?.();
+        throw new Error('当前手机授权已被电脑端吊销');
+      }
+      if (!res.ok || !data.sessionId || !data.token || !data.hostXPub || !data.hostSignature) {
+        throw new Error(data.error || `握手失败 (HTTP ${res.status})`);
+      }
+
+      const hostXPub = decodeB64Url(data.hostXPub);
+      const th = handshakeTranscriptHash(
+        this.host.hostId,
+        this.hostPubBytes,
+        this.devicePub,
+        clientX.pub,
+        hostXPub,
+        tsMs,
+        nonce,
+      );
+      if (!verifyEd25519(this.hostPubBytes, th, data.hostSignature)) {
+        throw new Error('桌面端握手签名校验失败');
+      }
+      const shared = x25519SharedSecret(clientX.priv, hostXPub);
+      const { c2sKey, s2cKey } = deriveSessionKeys(shared, th);
+      return {
+        sessionId: data.sessionId,
+        token: data.token,
+        c2sKey,
+        s2cKey,
+        expiresAtMs: data.expiresAtMs || Date.now() + 3600_000,
+        baseUrl: route.baseUrl.replace(/\/+$/, ''),
+        routeKind: route.kind,
+      };
+    }
+    throw new Error('握手超时');
+  }
+
+  /**
+   * Executes an E2EE-encrypted mobile RPC call. Automatically performs silent 1-RTT re-handshake
+   * on 401 session_expired and auto-attaches clientRequestId for write idempotency.
+   */
+  public async call<T = unknown>(
+    action: string,
+    payload: Record<string, unknown> = {},
+    opts?: { idempotent?: boolean; timeoutMs?: number },
+  ): Promise<T> {
+    const clientRequestId = opts?.idempotent ? `req_${randomToken(10)}` : undefined;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let sess = this.session;
+      if (!sess || Date.now() >= sess.expiresAtMs - 15_000) {
+        sess = await this.connect();
+      }
+      const tsMs = this.nowMs();
+      const nonce = randomBytes(12);
+      const aad = utf8ToBytes(`${sess.sessionId}|${tsMs}`);
+      const plain = utf8ToBytes(
+        JSON.stringify({
+          action,
+          payload,
+          ...(clientRequestId ? { clientRequestId } : {}),
+        }),
+      );
+      const ct = encryptAesGcm(sess.c2sKey, nonce, plain, aad);
+
+      const res = await fetchWithTimeout(
+        this.fetchFn,
+        `${sess.baseUrl}/api/rpc`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sess.token}`,
+            ...this.buildEdgeHeaders(sess.routeKind),
+          },
+          body: JSON.stringify({
+            sessionId: sess.sessionId,
+            tsMs,
+            nonce: encodeB64Url(nonce),
+            ciphertext: encodeB64Url(ct),
+          }),
+        },
+        opts?.timeoutMs || 25_000,
+      );
+
+      if (res.status === 401 && attempt === 0) {
+        const errBody = (await res.json().catch(() => ({}))) as { code?: string; serverTimeMs?: number };
+        if (errBody.code === 'clock_skew' && typeof errBody.serverTimeMs === 'number') {
+          this.clockOffsetMs = errBody.serverTimeMs - Date.now();
+        } else {
+          this.session = null;
+        }
+        continue;
+      }
+
+      const env = (await res.json().catch(() => ({}))) as {
+        sessionId?: string;
+        tsMs?: number;
+        nonce?: string;
+        ciphertext?: string;
+        error?: string;
+      };
+      if (!env.ciphertext || !env.nonce || typeof env.tsMs !== 'number') {
+        throw new Error(env.error || `请求失败 (HTTP ${res.status})`);
+      }
+      const respAAD = utf8ToBytes(`${sess.sessionId}|${env.tsMs}`);
+      const respPlain = decryptAesGcm(
+        sess.s2cKey,
+        decodeB64Url(env.nonce),
+        decodeB64Url(env.ciphertext),
+        respAAD,
+      );
+      const rpcResp = JSON.parse(bytesToUtf8(respPlain)) as {
+        ok: boolean;
+        data?: T;
+        error?: string;
+        code?: string;
+      };
+      if (!rpcResp.ok) {
+        throw new Error(rpcResp.error || rpcResp.code || '请求失败');
+      }
+      return rpcResp.data as T;
+    }
+    throw new Error('会话续期失败，请重试');
+  }
+
+  private openWebSocket(sess: ActiveSession): void {
+    this.closeWebSocketOnly();
+    this.c2sSeq = 0;
+    this.lastS2CSeq = 0;
+
+    let wsUrl = `${sess.baseUrl.replace(/^http/, 'ws')}/ws?sid=${encodeURIComponent(sess.sessionId)}&token=${encodeURIComponent(sess.token)}&lastSeq=${this.lastEventSeq}`;
+    if (sess.routeKind === 'relay') {
+      const tsMs = this.nowMs();
+      const nonce = randomToken(12);
+      const sig = signEdgeAuth(this.devicePriv, this.host.hostId, tsMs, nonce);
+      wsUrl += `&dp=${encodeURIComponent(this.devicePubB64)}&ts=${tsMs}&nonce=${encodeURIComponent(nonce)}&sig=${encodeURIComponent(sig)}`;
+    }
+
+    const ws = new this.wsCtor(wsUrl);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.startHeartbeat();
+    };
+    ws.onmessage = msgEv => {
+      try {
+        const frame = JSON.parse(String(msgEv.data)) as { seq: number; ciphertext: string };
+        if (typeof frame.seq !== 'number' || frame.seq <= this.lastS2CSeq) {
+          ws.close();
+          return;
+        }
+        this.lastS2CSeq = frame.seq;
+        const pt = decryptAesGcm(
+          sess.s2cKey,
+          counterNonce(DIR_SERVER_TO_CLIENT, frame.seq),
+          decodeB64Url(frame.ciphertext),
+          utf8ToBytes(sess.sessionId),
+        );
+        const ev = JSON.parse(bytesToUtf8(pt)) as WSEventMessage;
+        if (ev.type === 'pong') {
+          if (this.pongTimeout) {
+            clearTimeout(this.pongTimeout);
+            this.pongTimeout = null;
+          }
+          return;
+        }
+        if (ev.type === 'ping') {
+          this.sendWS({ seq: 0, type: 'pong', tsMs: this.nowMs() });
+          return;
+        }
+        if (ev.type === 'revoked') {
+          this.stop();
+          this.onRevoked?.();
+          return;
+        }
+        if (ev.seq && ev.seq > this.lastEventSeq) {
+          this.lastEventSeq = ev.seq;
+        }
+        this.onEvent?.(ev);
+      } catch {
+        ws.close();
+      }
+    };
+    ws.onclose = () => {
+      this.clearHeartbeat();
+      if (!this.stopped) {
+        this.setStatus({ ...this.status, state: 'offline' });
+        this.scheduleReconnect();
+      }
+    };
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch {}
+    };
+  }
+
+  private sendWS(ev: WSEventMessage): void {
+    const ws = this.ws;
+    const sess = this.session;
+    if (!ws || !sess || ws.readyState !== 1) return;
+    this.c2sSeq++;
+    const ct = encryptAesGcm(
+      sess.c2sKey,
+      counterNonce(DIR_CLIENT_TO_SERVER, this.c2sSeq),
+      utf8ToBytes(JSON.stringify(ev)),
+      utf8ToBytes(sess.sessionId),
+    );
+    ws.send(JSON.stringify({ seq: this.c2sSeq, ciphertext: encodeB64Url(ct) }));
+  }
+
+  private startHeartbeat(): void {
+    this.clearHeartbeat();
+    this.pingTimer = setInterval(() => {
+      this.sendProbePing(10_000);
+    }, 20_000);
+  }
+
+  private sendProbePing(timeoutMs: number): void {
+    if (!this.ws || this.ws.readyState !== 1) {
+      this.connect().catch(() => {});
+      return;
+    }
+    this.sendWS({ seq: 0, type: 'ping', tsMs: this.nowMs() });
+    if (this.pongTimeout) clearTimeout(this.pongTimeout);
+    this.pongTimeout = setTimeout(() => {
+      this.pongTimeout = null;
+      this.closeWebSocketOnly();
+      this.connect().catch(() => {});
+    }, timeoutMs);
+  }
+
+  /**
+   * Called immediately when mobile returns to foreground (AppState -> active):
+   * fires an immediate 1.5s health ping instead of waiting 20s for idle heartbeat.
+   */
+  public onForegroundResume(): void {
+    if (this.stopped) return;
+    if (!this.ws || this.ws.readyState !== 1) {
+      this.connect().catch(() => {});
+      return;
+    }
+    this.sendProbePing(1500);
+  }
+
+  private clearHeartbeat(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.pongTimeout) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = null;
+    }
+  }
+
+  private closeWebSocketOnly(): void {
+    this.clearHeartbeat();
+    if (this.ws) {
+      try {
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped) {
+        this.connect().catch(() => {});
+      }
+    }, 3000);
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.closeWebSocketOnly();
+    this.session = null;
+  }
+}

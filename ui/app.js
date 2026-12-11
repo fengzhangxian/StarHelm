@@ -15009,7 +15009,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.settingsTab = tab;
       saveUiPref('starhelm_pref_settings_tab', ui.settingsTab);
     }
-    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about', 'codereview'].includes(ui.settingsTab)) {
+    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about', 'codereview', 'connect'].includes(ui.settingsTab)) {
       ui.settingsTab = 'profile';
     }
     const bar = $('#settingsUnsavedBar');
@@ -15275,6 +15275,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     });
     window.StarHelmCodeReview?.captureSettingsTab?.(d);
+    window.StarHelmConnect?.captureSettingsTab?.(d);
     return d;
   }
 
@@ -15305,6 +15306,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       appearance: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a4.5 4.5 0 0 0 0 9 2.5 2.5 0 0 1 0 5"/><circle cx="8.5" cy="9.5" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="9.5" r="1" fill="currentColor" stroke="none"/></svg>',
       system: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2" fill="var(--surf-elev-solid)"/><circle cx="15" cy="12" r="2" fill="var(--surf-elev-solid)"/><circle cx="10" cy="17" r="2" fill="var(--surf-elev-solid)"/></svg>',
       codereview: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
+      connect: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>',
       about: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8.5" r="0.8" fill="currentColor" stroke="none"/></svg>',
     };
     const draftFeats = getEffectiveFeatures(cfg);
@@ -15354,6 +15356,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${draftFeats.codeWorkspace ? navItem('projects', '项目', repoCnt ? `<span class="s-nav-badge is-mono">${repoCnt}</span>` : '') : ''}
       ${navItem('templates', '指令模板', tplCntNav ? `<span class="s-nav-badge is-mono">${tplCntNav}</span>` : '')}
       ${navItem('appearance', '外观与主题', '')}
+      ${navItem('connect', '移动连接', ui.snap.connectStatus?.enabled ? `<span class="s-nav-badge is-ok"><i class="s-dot ok"></i>${ui.snap.connectStatus.onlineDevices > 0 ? ui.snap.connectStatus.onlineDevices + ' 在线' : '已开启'}</span>` : '')}
       ${navItem('system', '调度与系统', '')}
       ${canFeature('codeReview', cfg) ? `<div class="s-nav-group">可选插件</div>${navItem('codereview', '代码评审', `<span class="s-nav-badge is-ok">并发 ${Number(cfg.codeReview?.maxConcurrency || 2)}</span>`)}` : ''}
       <div class="s-nav-group">版本与开源</div>
@@ -16653,6 +16656,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>`;
     } else if (ui.settingsTab === 'codereview') {
       pane = window.StarHelmCodeReview?.renderSettingsTab?.(cfg, stations) || '<div class="s-card">代码评审模块未加载</div>';
+    } else if (ui.settingsTab === 'connect') {
+      pane = window.StarHelmConnect?.renderSettingsTab?.(cfg, ui.snap) || '<div class="s-card">移动连接模块未加载</div>';
     } else if (ui.settingsTab === 'about') {
       if (!ui.appInfo) loadAppInfo();
       const info = ui.appInfo || { version: '0.1.0', goos: '-', goarch: '-', mode: 'installed', repo: 'fengzhangxian/StarHelm', repoUrl: 'https://github.com/fengzhangxian/StarHelm', releasesUrl: 'https://github.com/fengzhangxian/StarHelm/releases', license: 'Apache-2.0', commit: 'dev', buildDate: '', dataDir: '' };
@@ -28553,6 +28558,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       window.StarHelmCodeReview?.onBackendEvent?.(payload);
       return;
     }
+    if (event === 'connect:changed') {
+      window.StarHelmConnect?.onBackendEvent?.(payload);
+      return;
+    }
     if (event === 'task:woken' && payload?.taskId) {
       refreshSnapshot();
       toast(`定时唤醒：「${payload.title || '搁置任务'}」已恢复`, {
@@ -33143,6 +33152,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   };
   if (window.StarHelmSmart?.init) window.StarHelmSmart.init();
   if (window.StarHelmCodeReview?.init) window.StarHelmCodeReview.init();
+  if (window.StarHelmConnect?.init) window.StarHelmConnect.init();
   window.addEventListener('starhelm:rerender-settings', () => {
     if ($('#settingsModal')?.classList.contains('open')) {
       renderSettingsModal();

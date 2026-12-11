@@ -703,6 +703,7 @@ type AppSettings struct {
 	RoleProfile         RoleProfile       `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
 	Features            *FeatureFlags     `json:"features,omitempty"`
 	CodeReview          *CodeReviewConfig `json:"codeReview,omitempty"`
+	Connect             *ConnectConfig    `json:"connect,omitempty"`
 	OnboardingCompleted bool              `json:"onboardingCompleted"`
 	CloudAIProtocol     string        `json:"cloudAiProtocol,omitempty"` // openai | anthropic
 	CloudAIBaseURL      string        `json:"cloudAiBaseUrl,omitempty"`
@@ -869,6 +870,7 @@ type Snapshot struct {
 	YunxiaoUserID     string                  `json:"yunxiaoUserId,omitempty"`
 	YunxiaoUserName   string                  `json:"yunxiaoUserName,omitempty"`
 	CodeReviewStats   *CodeReviewSummaryStats `json:"codeReviewStats,omitempty"`
+	ConnectStatus     *ConnectStatus          `json:"connectStatus,omitempty"`
 	StateVersion      uint64                  `json:"stateVersion"`
 }
 

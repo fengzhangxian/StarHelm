@@ -1,0 +1,17 @@
+[Unit]
+Description=StarHelm Connect Stateless Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=starhelm
+Environment=RELAY_ADDR=127.0.0.1:8080
+Environment=RELAY_PUBLIC_URL=https://connect.starhelm.dev
+ExecStart=/usr/local/bin/starhelm-relay
+Restart=always
+RestartSec=2s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

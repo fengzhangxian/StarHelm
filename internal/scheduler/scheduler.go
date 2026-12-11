@@ -58,6 +58,7 @@ type Scheduler struct {
 	retentionDue            atomic.Int32
 	privilegeNoticeFn     func() *domain.DesktopPrivilegeNotice
 	codeReviewStatsFn     func(context.Context) *domain.CodeReviewSummaryStats
+	connectStatusFn       func(context.Context) *domain.ConnectStatus
 
 	mu                  sync.Mutex
 	sessions            map[string]agents.SessionHandle // taskID -> active session
@@ -5043,6 +5044,13 @@ func (s *Scheduler) SetCodeReviewStatsProvider(fn func(context.Context) *domain.
 	s.mu.Unlock()
 }
 
+// SetConnectStatusProvider registers the StarHelm Connect manager's live status callback.
+func (s *Scheduler) SetConnectStatusProvider(fn func(context.Context) *domain.ConnectStatus) {
+	s.mu.Lock()
+	s.connectStatusFn = fn
+	s.mu.Unlock()
+}
+
 // StationProbesSnapshot returns a thread-safe copy of the latest probed stations for plugin modules.
 func (s *Scheduler) StationProbesSnapshot() []domain.StationProbe {
 	return s.intelSnapshotStations()
@@ -5699,6 +5707,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	s.mu.Lock()
 	privFn := s.privilegeNoticeFn
 	crStatsFn := s.codeReviewStatsFn
+	connStatusFn := s.connectStatusFn
 	s.mu.Unlock()
 	var privNotice *domain.DesktopPrivilegeNotice
 	if privFn != nil {
@@ -5707,6 +5716,10 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	var crStats *domain.CodeReviewSummaryStats
 	if crStatsFn != nil {
 		crStats = crStatsFn(ctx)
+	}
+	var connStatus *domain.ConnectStatus
+	if connStatusFn != nil {
+		connStatus = connStatusFn(ctx)
 	}
 
 	yxUID, yxUName := "", ""
@@ -5732,6 +5745,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		YunxiaoUserID:     yxUID,
 		YunxiaoUserName:   yxUName,
 		CodeReviewStats:   crStats,
+		ConnectStatus:     connStatus,
 		StateVersion:      snapVer,
 	}, nil
 }

@@ -1,0 +1,29 @@
+# StarHelm Connect 托管中继部署说明
+
+`starhelm-relay` 是无状态纯 Go 单二进制服务，不依赖外部数据库，支持通过 Caddy / Nginx 反向代理自动 HTTPS 单域名部署。
+
+## 快速运行
+
+```bash
+# 编译 Linux 单二进制（零 CGO）
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o starhelm-relay ./cmd/starhelm-relay
+
+# 启动（配合反向代理提供 HTTPS / WSS）
+RELAY_ADDR=127.0.0.1:8080 \
+RELAY_PUBLIC_URL=https://connect.starhelm.dev \
+./starhelm-relay
+```
+
+## 常用环境变量
+
+- `RELAY_ADDR`：监听地址（默认 `:8443`）
+- `RELAY_PUBLIC_URL`：对外访问基址（如 `https://connect.starhelm.dev`）
+- `RELAY_TLS_CERT` / `RELAY_TLS_KEY`：直出 TLS 时配置证书路径（走 Caddy/Nginx 反代时留空）
+- `APNS_KEY_PATH` / `APNS_KEY_ID` / `APNS_TEAM_ID` / `APNS_BUNDLE_ID`：可选 iOS APNs 推送配置
+- `FCM_SERVER_URL` / `FCM_BEARER`：可选 Android FCM v1 推送配置
+
+## 健康探针
+
+```bash
+curl https://connect.starhelm.dev/healthz
+```

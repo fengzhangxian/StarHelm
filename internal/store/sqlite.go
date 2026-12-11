@@ -228,6 +228,22 @@ CREATE TABLE IF NOT EXISTS code_review_items (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_code_reviews_mr ON code_review_items(repo_key, local_id);
 CREATE INDEX IF NOT EXISTS idx_code_reviews_status_upd ON code_review_items(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS connect_host_identity (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS connect_paired_devices (
+	id TEXT PRIMARY KEY,
+	device_pub_key TEXT NOT NULL UNIQUE,
+	fingerprint TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_connect_devices_upd ON connect_paired_devices(updated_at DESC);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
 	if err != nil {

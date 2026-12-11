@@ -1,0 +1,46 @@
+import type { ExpoConfig, ConfigContext } from 'expo/config';
+
+export default ({ config }: ConfigContext): ExpoConfig => ({
+  ...config,
+  name: 'StarHelm',
+  slug: 'starhelm-mobile',
+  version: '1.0.0',
+  orientation: 'portrait',
+  scheme: 'starhelm',
+  userInterfaceStyle: 'automatic',
+  newArchEnabled: true,
+  icon: './assets/icon.png',
+  splash: {
+    image: './assets/splash-icon.png',
+    resizeMode: 'contain',
+    backgroundColor: '#0A0E1A',
+  },
+  ios: {
+    supportsTablet: true,
+    bundleIdentifier: 'dev.starhelm.mobile',
+    icon: './assets/icon.png',
+    infoPlist: {
+      NSAppTransportSecurity: {
+        NSAllowsLocalNetworking: true,
+      },
+      NSLocalNetworkUsageDescription: '星舵需要访问本地局域网以低延迟直连你的电脑（全程端到端加密）。',
+      NSCameraUsageDescription: '用于扫描星舵桌面端的一次性配对二维码。',
+      NSPhotoLibraryUsageDescription: '用于在新建任务或追问 AI 时附带手机截图。',
+    },
+  },
+  android: {
+    package: 'dev.starhelm.mobile',
+    edgeToEdgeEnabled: true,
+    permissions: ['CAMERA', 'INTERNET', 'ACCESS_NETWORK_STATE', 'POST_NOTIFICATIONS'],
+    icon: './assets/icon.png',
+    adaptiveIcon: {
+      foregroundImage: './assets/adaptive-icon.png',
+      backgroundColor: '#0D111C',
+    },
+  },
+  plugins: [
+    'expo-secure-store',
+    'expo-notifications',
+    './plugins/withLocalNetworkSecurity',
+  ],
+});

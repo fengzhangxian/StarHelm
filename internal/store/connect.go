@@ -1,0 +1,126 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"starhelm/internal/domain"
+)
+
+// GetConnectHostIdentity loads the persisted desktop Ed25519 identity (nil, nil if not initialized yet).
+func (s *Store) GetConnectHostIdentity(ctx context.Context) (*domain.ConnectHostIdentity, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM connect_host_identity WHERE id = 'self'`).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out domain.ConnectHostIdentity
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SaveConnectHostIdentity persists the desktop Ed25519 identity atomically.
+func (s *Store) SaveConnectHostIdentity(ctx context.Context, ident domain.ConnectHostIdentity) error {
+	if ident.CreatedAt.IsZero() {
+		ident.CreatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(ident)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO connect_host_identity (id, host_id, payload_json, updated_at)
+		VALUES ('self', ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			host_id = excluded.host_id,
+			payload_json = excluded.payload_json,
+			updated_at = excluded.updated_at`,
+		ident.HostID, string(raw), time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// ListPairedMobileDevices lists all authorized mobile devices ordered by most recent activity.
+func (s *Store) ListPairedMobileDevices(ctx context.Context) ([]domain.PairedMobileDevice, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT payload_json FROM connect_paired_devices
+		ORDER BY updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.PairedMobileDevice, 0, 8)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var dev domain.PairedMobileDevice
+		if err := json.Unmarshal([]byte(raw), &dev); err != nil {
+			continue
+		}
+		out = append(out, dev)
+	}
+	return out, rows.Err()
+}
+
+// GetPairedMobileDeviceByPubKey looks up an authorized mobile device by its base64url Ed25519 public key.
+func (s *Store) GetPairedMobileDeviceByPubKey(ctx context.Context, pubKeyB64 string) (*domain.PairedMobileDevice, error) {
+	pubKeyB64 = strings.TrimSpace(pubKeyB64)
+	if pubKeyB64 == "" {
+		return nil, nil
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM connect_paired_devices WHERE device_pub_key = ?`, pubKeyB64).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var dev domain.PairedMobileDevice
+	if err := json.Unmarshal([]byte(raw), &dev); err != nil {
+		return nil, err
+	}
+	return &dev, nil
+}
+
+// UpsertPairedMobileDevice inserts or updates an authorized mobile device.
+func (s *Store) UpsertPairedMobileDevice(ctx context.Context, dev domain.PairedMobileDevice) error {
+	now := time.Now().UTC()
+	if dev.PairedAt.IsZero() {
+		dev.PairedAt = now
+	}
+	raw, err := json.Marshal(dev)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO connect_paired_devices (id, device_pub_key, fingerprint, payload_json, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(device_pub_key) DO UPDATE SET
+			id = excluded.id,
+			fingerprint = excluded.fingerprint,
+			payload_json = excluded.payload_json,
+			updated_at = excluded.updated_at`,
+		dev.ID, strings.TrimSpace(dev.DevicePubKey), dev.Fingerprint, string(raw), now.Format(time.RFC3339Nano))
+	return err
+}
+
+// DeletePairedMobileDevice revokes a paired mobile device by ID or public key.
+func (s *Store) DeletePairedMobileDevice(ctx context.Context, idOrPubKey string) (bool, error) {
+	idOrPubKey = strings.TrimSpace(idOrPubKey)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM connect_paired_devices WHERE id = ? OR device_pub_key = ?`, idOrPubKey, idOrPubKey)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
