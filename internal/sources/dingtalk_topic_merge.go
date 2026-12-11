@@ -35,7 +35,14 @@ var (
 		"问下": true, "关于": true, "目前": true, "如果": true, "或者": true,
 		"以及": true, "因为": true, "所以": true, "但是": true, "然后": true,
 		"我们": true, "你们": true, "他们": true, "这边": true, "那边": true,
+		"生产": true, "线上": true, "环境": true, "回复": true, "反馈": true,
+		"群里": true, "核实": true, "核对": true, "是否": true, "相关": true,
+		"今早": true, "刚才": true, "还是": true, "情况": true, "进展": true,
+		"待办": true, "任务": true, "需求": true, "沟通": true, "开发": true,
 	}
+
+	dtMergeBoilerplateLineRe = regexp.MustCompile(`(?m)^(?:\s*钉钉\s*[·•:\-].*|\s*[^\s·•]{1,24}\s*[·•]\s*\d{2,4}[-/]\d{1,2}.*|\s*(?:出处|要做|验收|原话|上下文|截图要点|文档链接)[:：]?\s*)$`)
+	dtMergeAnchorOrMediaRe   = regexp.MustCompile(`(?i)dingtalk:[^\s\r\n]+|\[(?:图片消息|视频消息|文件|语音消息)[^\]]*\]\([^)]*\)|(?:mediaId|fileId)\s*=\s*[^\s\)\]]+`)
 
 	dtMergeDMFollowUpCues = []string{
 		"补充", "进度", "日志", "截图", "复现", "再看", "看一下", "看下",
@@ -89,19 +96,25 @@ func FindMatchingActiveTaskForDingTalk(tasks []domain.Task, meta DingTalkEventMe
 
 		score := quoteScore
 		if sameConv {
+			// Match strictly against the task's own identity (Title + stripped Description + RepoLabel),
+			// excluding accumulated LatestProgress (prevents snowball black-holes) and generic list names.
 			taskText := strings.Join([]string{
 				task.Title,
-				task.Description,
-				task.LatestProgress,
-				task.SourceProject,
+				dtMergeStripTaskBoilerplate(task.Description),
 				task.RepoLabel,
-				task.ExternalID,
 			}, "\n")
-			topicScore := dtMergeTopicScore(combinedMsg, taskText)
+			isDM := strings.EqualFold(strings.TrimSpace(task.DingTalkConvType), "dm")
+			// In group chats, exclude tokens coming from the group name itself (e.g. "OONA" in "OONA 开发沟通群")
+			// so unrelated tasks in the same product group never falsely collide on the group's own name.
+			var chanIgnoreIdents, chanIgnoreBigrams map[string]bool
+			if !isDM {
+				chanRaw := strings.TrimSpace(meta.ConvName + " " + task.SourceChannel)
+				_, chanIgnoreIdents, chanIgnoreBigrams = dtMergeExtractTokens(chanRaw)
+			}
+			topicScore := dtMergeTopicScoreWithIgnore(dtMergeStripMentions(combinedMsg), dtMergeStripMentions(taskText), chanIgnoreIdents, chanIgnoreBigrams)
 
 			// For 1-on-1 DM conversations, a short contextual follow-up referencing an active task
 			// (e.g. "刚补充了截图，你再看下进度") gets a modest continuation signal before the active DM boost.
-			isDM := strings.EqualFold(strings.TrimSpace(task.DingTalkConvType), "dm")
 			recentActive := dtMergeIsRecentActive(task, now)
 			if topicScore == 0 && isDM && recentActive && dtMergeHasDMFollowUpCue(msgBody) {
 				topicScore = 0.22
@@ -193,8 +206,21 @@ func dtMergeQuoteMatchScore(task domain.Task, quoted string) float64 {
 }
 
 func dtMergeTopicScore(msgText, taskText string) float64 {
+	return dtMergeTopicScoreWithIgnore(dtMergeStripMentions(msgText), dtMergeStripMentions(taskText), nil, nil)
+}
+
+func dtMergeTopicScoreWithIgnore(msgText, taskText string, ignoreIdents, ignoreBigrams map[string]bool) float64 {
 	mIssues, mIdents, mBigrams := dtMergeExtractTokens(msgText)
 	tIssues, tIdents, tBigrams := dtMergeExtractTokens(taskText)
+
+	for k := range ignoreIdents {
+		delete(mIdents, k)
+		delete(tIdents, k)
+	}
+	for k := range ignoreBigrams {
+		delete(mBigrams, k)
+		delete(tBigrams, k)
+	}
 
 	// Exact shared issue number (e.g. WTFP-123) is an overwhelming topic signal
 	issueOverlap, _ := dtMergeOverlapRatio(mIssues, tIssues)
@@ -211,24 +237,40 @@ func dtMergeTopicScore(msgText, taskText string) float64 {
 
 	score := 0.0
 	if identOverlap > 0 {
-		// English identifiers / error class names / URLs carry strong specificity
+		// English identifiers / error class names / URLs carry strong specificity,
+		// while a single short generic token (e.g. "api", "app", "p1") should not dominate.
 		identScore := identRatio * 0.72
 		if identOverlap >= 2 {
 			identScore = math.Max(identScore, 0.58)
-		} else if identScore < 0.30 {
-			identScore = 0.30
+		} else {
+			hasSpecificIdent := false
+			for k := range mIdents {
+				if tIdents[k] && (len(k) >= 8 || strings.ContainsAny(k, "/_.")) {
+					hasSpecificIdent = true
+					break
+				}
+			}
+			if hasSpecificIdent && identScore < 0.30 {
+				identScore = 0.30
+			} else if !hasSpecificIdent && identScore > 0.22 {
+				identScore = 0.22
+			}
 		}
 		score += identScore
 	}
 	if bigramOverlap > 0 {
 		bgScore := bigramRatio * 0.82
-		// Guard against a single accidental 2-char CJK bigram falsely triggering a merge in group chat
+		// Guard against a single accidental 2-char CJK bigram falsely triggering a merge in group chat.
 		if bigramOverlap == 1 && identOverlap == 0 {
 			if bgScore > 0.24 {
 				bgScore = 0.24
 			}
-		} else if bigramOverlap >= 3 {
-			bgScore = math.Max(bgScore, 0.48)
+		} else if bigramOverlap >= 4 && bigramRatio >= 0.35 {
+			bgScore = math.Max(bgScore, 0.52)
+		} else if bigramOverlap >= 3 && bgScore < 0.30 {
+			// Modest signal for a shared 4-char phrase (e.g. "登录接口"): combines with DM active boost (+0.20 -> 0.50)
+			// without ever exceeding group-chat threshold on its own.
+			bgScore = 0.30
 		}
 		score += bgScore
 	}
@@ -237,6 +279,68 @@ func dtMergeTopicScore(msgText, taskText string) float64 {
 		return 0.95
 	}
 	return score
+}
+
+// dtMergeStripMentions removes DingTalk @mentions including nested parentheses (e.g. "@冯彰显(冯彰显(黄芥子))")
+// as well as dingtalk anchor/media tokens so mentions never create false lexical similarity across unrelated tasks.
+func dtMergeStripMentions(text string) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	text = dtMergeAnchorOrMediaRe.ReplaceAllString(text, " ")
+	runes := []rune(text)
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(runes); {
+		if runes[i] == '@' {
+			prevOK := i == 0 || unicode.IsSpace(runes[i-1]) || unicode.IsPunct(runes[i-1])
+			if prevOK && i+1 < len(runes) && !unicode.IsSpace(runes[i+1]) {
+				j := i + 1
+				depth := 0
+				for j < len(runes) {
+					r := runes[j]
+					if r == '(' || r == '（' {
+						depth++
+						j++
+						continue
+					}
+					if (r == ')' || r == '）') && depth > 0 {
+						depth--
+						j++
+						if depth == 0 {
+							// Keep consuming if immediately followed by another parenthesized alias
+							if j < len(runes) && (runes[j] == '(' || runes[j] == '（') {
+								continue
+							}
+							break
+						}
+						continue
+					}
+					if depth == 0 && (unicode.IsSpace(r) || r == ',' || r == '，' || r == '。' || r == '、' || r == ';' || r == '；' || r == ':' || r == '：' || r == '!' || r == '！' || r == '?' || r == '？') {
+						break
+					}
+					j++
+				}
+				b.WriteByte(' ')
+				i = j
+				continue
+			}
+		}
+		b.WriteRune(runes[i])
+		i++
+	}
+	return b.String()
+}
+
+// dtMergeStripTaskBoilerplate strips DingTalk task header metadata ("钉钉 · 群名", "提出人 · MM-DD HH:MM", section labels)
+// so boilerplate formatting never inflates cross-task similarity.
+func dtMergeStripTaskBoilerplate(desc string) string {
+	if strings.TrimSpace(desc) == "" {
+		return ""
+	}
+	s := dtMergeAnchorOrMediaRe.ReplaceAllString(desc, " ")
+	s = dtMergeBoilerplateLineRe.ReplaceAllString(s, " ")
+	return s
 }
 
 func dtMergeExtractTokens(text string) (issues, idents, bigrams map[string]bool) {

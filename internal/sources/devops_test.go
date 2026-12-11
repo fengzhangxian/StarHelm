@@ -236,6 +236,46 @@ func TestFindMatchingActiveTaskForDingTalk(t *testing.T) {
 			t.Fatalf("expected exact anchor match task-grp-1 with score=1.0, got matched=%v score=%.3f", matched, score)
 		}
 	})
+
+	// 5. Regression: shared @mention with nested parentheses, group product name ("OONA"), and stale LatestProgress
+	// MUST NEVER turn an existing group task into a black hole that swallows unrelated new @me requests.
+	t.Run("shared @mention, group name and LatestProgress do not hijack unrelated group tasks", func(t *testing.T) {
+		oonaTask := domain.Task{
+			ID:               "dt_d089e976",
+			Status:           domain.StatusInbox,
+			Title:            "拟定OONA作品图打分新方案",
+			Description:      "钉钉 · OONA 开发沟通群\nProtea · 12-10 14:15\n\n要做\n与张新锋联合拟定打分方案、评分标准和验收方式。\n\n原话\n已有管理后台可以先上线，好看看已有生产数据的情况。@张新锋(张新锋) @冯彰显(冯彰显(黄芥子))\n\ndingtalk:cid-oona-grp:msg-score-1",
+			LatestProgress:   "核查今早生产接口监控，重点确认 merge 和产品预览的低成功率是否涉及生产，并在群里反馈。",
+			DingTalkAnchor:   "dingtalk:cid-oona-grp:msg-score-1",
+			DingTalkConvType: "group",
+			DingTalkSenderID: "uid-protea",
+			SourceChannel:    "OONA 开发沟通群",
+			SourceRequester:  "Protea",
+			SourceProject:    "需求分析",
+			UpdatedAt:        now.Add(-1 * time.Hour),
+		}
+		unrelatedMsgs := []struct {
+			name   string
+			sender string
+			text   string
+		}{
+			{"prod monitor alert", "Protea", "@冯彰显(冯彰显(黄芥子)) @郭奕晗(郭奕晗) 今早生产接口监控有啥问题不"},
+			{"tracking check", "Protea", "@冯彰显(冯彰显(黄芥子)) 确认下 OONA 埋点核对是否完成，群里回复下结果"},
+			{"apigw scale", "杨伦凯", "@冯彰显(冯彰显(黄芥子)) 参与 P1 APIGW 扩容和滚动更新，修复 bffoona 流水线"},
+			{"merge low rate", "Protea", "这个 merge 成功率有点离谱，产品预览的成功率也很低 @冯彰显(冯彰显(黄芥子))"},
+		}
+		for _, tc := range unrelatedMsgs {
+			matched, score := FindMatchingActiveTaskForDingTalk([]domain.Task{oonaTask}, DingTalkEventMeta{
+				CID:      "cid-oona-grp",
+				ConvName: "OONA 开发沟通群",
+				Sender:   tc.sender,
+				Text:     tc.text,
+			})
+			if matched != nil || score >= 0.38 {
+				t.Fatalf("case %q falsely matched %v (score=%.3f)", tc.name, matched, score)
+			}
+		}
+	})
 }
 
 func TestParseHotkeySpec(t *testing.T) {

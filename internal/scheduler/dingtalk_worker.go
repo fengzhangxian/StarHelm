@@ -1618,17 +1618,28 @@ func (w *dingTalkWorker) processEventWithAgent(ctx context.Context, kind string,
 		}
 	}
 
-	// Same-topic auto-merge guard (#17): if triage proposed creating a new task but an active task
-	// in the same conversation strongly matches this follow-up topic/quote, merge as progress instead!
+	// Same-topic auto-merge guard (#17): only override an explicit AI "create" decision when an active task
+	// in the same conversation has an overwhelming match (exact quote/anchor, shared issue key, or very high topic similarity),
+	// preventing group-chat black-hole hijacking of unrelated @me tasks.
 	if dec.Action == "create" && len(existing) > 0 {
-		if matched, score := sources.FindMatchingActiveTaskForDingTalk(existing, meta); matched != nil && score >= 0.45 {
-			dec.Action = "progress"
-			dec.TargetTaskID = matched.ID
-			if strings.TrimSpace(dec.ProgressNote) == "" {
-				dec.ProgressNote = strings.TrimSpace(dec.TodoSummary)
+		if matched, score := sources.FindMatchingActiveTaskForDingTalk(existing, meta); matched != nil {
+			minOverrideScore := 0.72
+			if kind == "dm" || kind == "direct" || kind == "p2p" || strings.EqualFold(strings.TrimSpace(matched.DingTalkConvType), "dm") {
+				minOverrideScore = 0.55
 			}
-			if strings.TrimSpace(dec.ProgressNote) == "" {
-				dec.ProgressNote = strings.TrimSpace(meta.Text)
+			if score >= minOverrideScore {
+				dec.Action = "progress"
+				dec.TargetTaskID = matched.ID
+				if strings.TrimSpace(dec.ProgressNote) == "" {
+					note := strings.TrimSpace(dec.TodoSummary)
+					if note == "" {
+						note = strings.TrimSpace(meta.Text)
+					}
+					if note != "" && !strings.HasPrefix(note, "【进展】") {
+						note = "【进展】" + note
+					}
+					dec.ProgressNote = note
+				}
 			}
 		}
 	}
