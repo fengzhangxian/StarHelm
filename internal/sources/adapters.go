@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -3104,7 +3106,59 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 	return meta, nil
 }
 
-// fetchProjectMembers harvests active members from recent project workitems and caches them for 10 minutes.
+// fetchYunxiaoOrgMembersOpenAPI queries Yunxiao's official OpenAPI organization member list when a PAT is configured,
+// capturing every organization member even if they haven't touched a recent work item in the current project.
+func (y *YunxiaoAdapter) fetchYunxiaoOrgMembersOpenAPI(ctx context.Context, cfg domain.AppSettings, orgID string) []domain.TaskMemberOption {
+	tok := strings.TrimSpace(cfg.YunxiaoToken)
+	if tok == "" || strings.TrimSpace(orgID) == "" {
+		return nil
+	}
+	ep := strings.TrimSpace(resolveYunxiaoEndpoint(cfg))
+	if ep != "" && !isOfficialYunxiaoEndpoint(ep) && !strings.Contains(strings.ToLower(ep), "aliyuncs.com") {
+		return nil
+	}
+	apiURL := fmt.Sprintf("https://openapi-rdc.aliyuncs.com/oapi/v1/platform/organizations/%s/members?perPage=200&page=1", url.PathEscape(strings.TrimSpace(orgID)))
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("x-yunxiao-token", tok)
+	req.Header.Set("Accept", "application/json")
+	httpCli := &http.Client{Timeout: 8 * time.Second, Transport: sharedMCPTransport}
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil || len(body) == 0 {
+		return nil
+	}
+	var out []domain.TaskMemberOption
+	for _, m := range decodeJSONObjects(string(body), "members", "items", "data", "result") {
+		name := strings.TrimSpace(strAny(m["name"], m["displayName"], m["nickName"], m["username"]))
+		id := strings.TrimSpace(strAny(m["userId"], m["id"], m["identifier"], name))
+		if name == "" {
+			continue
+		}
+		out = append(out, domain.TaskMemberOption{
+			ID:       id,
+			Name:     name,
+			Username: strings.TrimSpace(strAny(m["username"], m["nickName"])),
+			Role:     "组织成员",
+		})
+	}
+	return out
+}
+
+// fetchProjectMembers harvests full project/org members via OpenAPI + 200-item workitem scans (gmtCreate & gmtModified)
+// and merges additively into a 10-minute cache so teammates like less-frequently assigned devs never disappear.
 func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.AppSettings, orgID, projectID string) []domain.TaskMemberOption {
 	if orgID == "" || projectID == "" {
 		return nil
@@ -3114,35 +3168,64 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 	if y.memberCache == nil {
 		y.memberCache = map[string]yxMemberCacheEntry{}
 	}
-	if entry, ok := y.memberCache[cacheKey]; ok && time.Since(entry.fetchedAt) < 10*time.Minute && len(entry.members) > 0 {
-		out := append([]domain.TaskMemberOption(nil), entry.members...)
-		y.memberMu.Unlock()
-		return out
+	var prevCached []domain.TaskMemberOption
+	if entry, ok := y.memberCache[cacheKey]; ok {
+		prevCached = append([]domain.TaskMemberOption(nil), entry.members...)
+		if time.Since(entry.fetchedAt) < 10*time.Minute && len(entry.members) > 0 {
+			y.memberMu.Unlock()
+			return prevCached
+		}
 	}
 	y.memberMu.Unlock()
 
 	ep := resolveYunxiaoEndpoint(cfg)
 	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
-	raw, err := client.CallTool(ctx, "yunxiao__search_workitems", map[string]any{
-		"organizationId": orgID,
-		"spaceId":        projectID,
-		"spaceType":      "Project",
-		"category":       "Bug,Req,Task",
-		"perPage":        50,
-		"orderBy":        "gmtModified",
-		"sort":           "desc",
-	})
-	if err != nil {
-		return nil
-	}
-	var harvested []domain.TaskMemberOption
-	for _, obj := range decodeJSONObjects(raw, "workitems", "items", "data", "result") {
-		for _, m := range extractYunxiaoWorkitemMembers(obj) {
-			m.Role = "本项目成员"
-			harvested = append(harvested, m)
+
+	var (
+		wg          sync.WaitGroup
+		orgMembers  []domain.TaskMemberOption
+		byCreate    []domain.TaskMemberOption
+		byModified  []domain.TaskMemberOption
+	)
+	harvestWorkitems := func(orderBy string) []domain.TaskMemberOption {
+		raw, err := client.CallTool(ctx, "yunxiao__search_workitems", map[string]any{
+			"organizationId": orgID,
+			"spaceId":        projectID,
+			"spaceType":      "Project",
+			"category":       "Bug,Req,Task",
+			"perPage":        200,
+			"orderBy":        orderBy,
+			"sort":           "desc",
+		})
+		if err != nil {
+			return nil
 		}
+		var out []domain.TaskMemberOption
+		for _, obj := range decodeJSONObjects(raw, "workitems", "items", "data", "result") {
+			for _, m := range extractYunxiaoWorkitemMembers(obj) {
+				m.Role = "本项目成员"
+				out = append(out, m)
+			}
+		}
+		return out
 	}
-	merged := MergeMemberOptions(harvested)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		orgMembers = y.fetchYunxiaoOrgMembersOpenAPI(ctx, cfg, orgID)
+	}()
+	go func() {
+		defer wg.Done()
+		byCreate = harvestWorkitems("gmtCreate")
+	}()
+	go func() {
+		defer wg.Done()
+		byModified = harvestWorkitems("gmtModified")
+	}()
+	wg.Wait()
+
+	merged := MergeMemberOptions(byCreate, byModified, orgMembers, prevCached)
 	sort.Slice(merged, func(i, j int) bool { return merged[i].Name < merged[j].Name })
 	if len(merged) > 0 {
 		y.memberMu.Lock()

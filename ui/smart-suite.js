@@ -183,7 +183,14 @@
     splitProposal: null,
     splitItems: [],
     splitLoading: false,
+    splitPreparing: false,
     splitSeq: 0,
+    splitExtraPrompt: '',
+    splitLockedRoles: [],
+    splitInspectCode: true,
+    splitRepoPath: '',
+    splitFiles: [],
+    splitDrafts: Object.create(null),
     splitRefreshing: Object.create(null),
 
     cpAdviceCache: Object.create(null),
@@ -1781,9 +1788,25 @@
     });
   }
 
+  function saveSplitDraftForCurrentTask() {
+    if (!S.splitTaskId) return;
+    S.splitDrafts[S.splitTaskId] = {
+      mode: S.splitMode,
+      proposal: S.splitProposal,
+      items: S.splitItems,
+      extraPrompt: S.splitExtraPrompt,
+      lockedRoles: [...(S.splitLockedRoles || [])],
+      inspectCode: Boolean(S.splitInspectCode),
+      repoPath: S.splitRepoPath || '',
+      files: [...(S.splitFiles || [])],
+    };
+  }
+
   function closeTaskSplitModal() {
+    saveSplitDraftForCurrentTask();
     S.splitSeq++;
     S.splitLoading = false;
+    S.splitPreparing = false;
     closeModal($('#taskSplitModal'));
   }
 
@@ -1857,55 +1880,117 @@
     const isSplitChild = Boolean(C()?.getTaskSplitOrigin?.(t));
     const savedDefaults = prop?.savedRoleAssignees && typeof prop.savedRoleAssignees === 'object' ? Object.entries(prop.savedRoleAssignees).filter(([, v]) => v && (v.name || v.id)) : [];
     const stats = computeSplitFooterStats();
+    const cfgRepos = Array.isArray(C()?.ui?.snap?.settings?.repos) ? C().ui.snap.settings.repos.filter(r => r && r.path) : [];
+    const hasRepos = Boolean(S.splitRepoPath || t?.repoPath || t?.workspacePath || cfgRepos.length > 0);
+    const lockedSet = new Set(S.splitLockedRoles || []);
+    const hasResults = S.splitItems.length > 0;
 
-    let bodyHtml = '';
-    if (S.splitLoading) {
-      bodyHtml = `<div class="sm-empty">✦ ${isReqMode ? '正在识别产品需求涉及的 APP / 算法 / 后端职能并拉取云效成员…' : '正在分析任务边界并拆解可执行步骤，请稍候…'}</div>`;
-    } else if (!S.splitItems.length) {
-      bodyHtml = `<div class="sm-empty">暂无拆解项，可点击下方「+ 新增子任务」手动添加或重新生成。</div>`;
-    } else {
-      const yxBanner = isReqMode
-        ? (canYX
-          ? `<div class="sm-split-yx-bar">
-              <span class="sm-badge-pill ok">云效同项目直连</span>
-              <span>目标项目：<strong>${esc(prop.yunxiaoProjectName || t?.sourceProject || '默认项目')}</strong> · 默认建「任务」挂原需求子工作项（可按条切「子需求」）· 指派他人仅作协作追踪</span>
-            </div>`
+    const yxBanner = isReqMode
+      ? (canYX
+        ? `<div class="sm-split-yx-bar">
+            <span class="sm-badge-pill ok">云效同项目直连</span>
+            <span>目标项目：<strong>${esc(prop.yunxiaoProjectName || t?.sourceProject || '默认项目')}</strong> · 成员 ${members.length} 人</span>
+          </div>`
+        : (S.splitPreparing
+          ? `<div class="sm-split-yx-bar is-muted"><span class="sm-badge-pill">同步中</span><span>正在拉取云效项目成员与工作项类型…</span></div>`
           : `<div class="sm-split-yx-bar is-muted">
               <span class="sm-badge-pill">本地拆解</span>
-              <span>当前未连接云效，子任务将创建在星舵本地；配置云效后可一键建单并指派给协作同事。</span>
-            </div>`)
-        : '';
+              <span>当前未连接云效，子任务将创建在星舵本地。</span>
+            </div>`))
+      : '';
 
-      const defaultsBar = isReqMode && savedDefaults.length
-        ? `<div class="sm-split-defaults-bar">
-            <span class="sm-muted">已记住角色默认负责人：</span>
-            ${savedDefaults.map(([rKey, a]) => {
-              const rm = splitRoleMeta(rKey);
-              return `<span class="sm-split-def-chip">${esc(rm.label)} → <strong>${esc(a.name || a.id)}</strong><button type="button" data-sm-split-clear-def="${esc(rKey)}" title="清除该角色的默认负责人记忆">×</button></span>`;
-            }).join('')}
-          </div>`
-        : '';
+    const defaultsBar = isReqMode && savedDefaults.length
+      ? `<div class="sm-split-defaults-bar">
+          <span class="sm-muted">默认负责人：</span>
+          ${savedDefaults.map(([rKey, a]) => {
+            const rm = splitRoleMeta(rKey);
+            return `<span class="sm-split-def-chip">${esc(rm.label)} → <strong>${esc(a.name || a.id)}</strong><button type="button" data-sm-split-clear-def="${esc(rKey)}" title="清除该角色的默认负责人记忆">×</button></span>`;
+          }).join('')}
+        </div>`
+      : '';
 
-      const existingHint = existingChildren.length
-        ? `<div class="sm-split-existing">当前原需求已拆过 <strong>${existingChildren.length}</strong> 条子单（${existingChildren.slice(0, 3).map(c => esc((c.roleLabel ? `[${c.roleLabel}] ` : '') + (c.yunxiaoSerial || c.title))).join('、')}${existingChildren.length > 3 ? ' 等' : ''}），本次新增将自动避重并追加记录。</div>`
-        : '';
+    const existingHint = existingChildren.length
+      ? `<div class="sm-split-existing">当前原需求已拆过 <strong>${existingChildren.length}</strong> 条子单（${existingChildren.slice(0, 3).map(c => esc((c.roleLabel ? `[${c.roleLabel}] ` : '') + (c.yunxiaoSerial || c.title))).join('、')}${existingChildren.length > 3 ? ' 等' : ''}），本次新增将自动避重。</div>`
+      : '';
 
+    const repoOptsHtml = (() => {
+      const seen = new Set();
+      const opts = [];
+      const addRepo = (p, label) => {
+        const clean = String(p || '').trim();
+        if (!clean || seen.has(clean.toLowerCase())) return;
+        seen.add(clean.toLowerCase());
+        const shortLbl = label || clean.replace(/\\/g, '/').split('/').pop() || clean;
+        opts.push({ path: clean, label: shortLbl });
+      };
+      if (S.splitRepoPath) addRepo(S.splitRepoPath, '');
+      if (t?.workspacePath) addRepo(t.workspacePath, t.repoLabel || '');
+      if (t?.repoPath) addRepo(t.repoPath, t.repoLabel || '');
+      cfgRepos.forEach(r => addRepo(r.path, r.name || ''));
+      return opts.map(o => `<option value="${esc(o.path)}"${String(S.splitRepoPath || '') === o.path ? ' selected' : ''}>${esc(o.label)}</option>`).join('');
+    })();
+
+    const filesHtml = (S.splitFiles || []).length
+      ? `<div class="sm-split-files-strip">
+          ${S.splitFiles.map((f, fIdx) => `
+            <span class="sm-split-file-chip${f.isImage ? ' is-img' : ''}" title="${esc(f.storedPath || f.name)}">
+              ${f.isImage && f.previewUrl ? `<img class="sm-split-file-thumb" src="${esc(f.previewUrl)}" alt="" />` : '<span class="sm-split-file-ico">📎</span>'}
+              <span class="sm-split-file-name">${esc(f.name)}</span>
+              <button type="button" class="sm-split-file-rm" data-sm-split-rm-file="${fIdx}" title="移除">×</button>
+            </span>`).join('')}
+        </div>`
+      : '';
+
+    const composerHtml = `
+      <div class="sm-split-composer" data-sm-split-dropzone="1">
+        ${isReqMode ? `
+        <div class="sm-split-roles-row">
+          <span class="sm-split-ctrl-lbl">锁定端</span>
+          <div class="sm-split-role-chips">
+            ${SPLIT_ROLE_OPTIONS.map(r => `
+              <button type="button" class="sm-split-role-chip${lockedSet.has(r.value) ? ' active' : ''}" data-sm-split-lock-role="${esc(r.value)}"${S.splitLoading ? ' disabled' : ''}>${esc(r.label)}</button>`).join('')}
+            ${lockedSet.size > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-lock-clear="1"${S.splitLoading ? ' disabled' : ''}>自动判断</button>` : '<span class="sm-muted" style="font-size:11px">未选则由 AI 判断</span>'}
+          </div>
+        </div>` : ''}
+        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="2" data-sm-split-extra-prompt="1" placeholder="补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件）"${S.splitLoading ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
+        ${filesHtml}
+        <div class="sm-split-composer-bar">
+          <div class="sm-split-composer-left">
+            <input type="file" id="smSplitFilePicker" multiple style="display:none" />
+            <button type="button" class="btn sm-mini-btn" data-sm-split-pick-file="1"${S.splitLoading ? ' disabled' : ''}>📎 文件 / 截图</button>
+            ${hasRepos ? `
+            <label class="sm-split-chk" title="拆单前只读检索本地代码核实接口与调用链，不修改代码">
+              <input type="checkbox" data-sm-split-inspect-code="1"${S.splitInspectCode ? ' checked' : ''}${S.splitLoading ? ' disabled' : ''} />
+              <span>读代码查证</span>
+            </label>
+            ${S.splitInspectCode && repoOptsHtml ? `<select class="native-sel sm-split-repo-sel" data-sm-split-repo="1"${S.splitLoading ? ' disabled' : ''}>${repoOptsHtml}</select>` : ''}` : ''}
+          </div>
+          <div class="sm-split-composer-right">
+            <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule" title="按规则快速拆解"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.zap}<span>规则拆</span></button>
+            <button type="button" class="btn primary sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>${S.splitLoading ? '拆解中…' : (hasResults ? 'AI 重拆' : '开始 AI 拆单')}</span></button>
+          </div>
+        </div>
+      </div>`;
+
+    let resultsHtml = '';
+    if (S.splitLoading) {
+      resultsHtml = `<div class="sm-empty">✦ ${S.splitInspectCode && hasRepos ? '正在只读核查代码与附件并生成拆解方案…' : (isReqMode ? '正在分析需求涉及的端与协作边界…' : '正在拆解可执行步骤…')}</div>`;
+    } else if (!S.splitItems.length) {
+      resultsHtml = `<div class="sm-empty sm-split-ready-empty">补充说明、文件/截图或锁定涉及端后，点击「开始 AI 拆单」生成方案，也可点左下角「+ 子任务」手动填写。</div>`;
+    } else {
       const isSelfOnlyProposal = isReqMode && S.splitItems.length > 0 && S.splitItems.every(it => it.ownerScope === 'self');
       const selfOnlyBanner = !isSplitChild && isSelfOnlyProposal && totalSplitCnt === 0
         ? `<div class="sm-split-selfonly-bar">
             <div class="sm-split-selfonly-txt">
               <strong>✦ 仅本人开发，推荐直接用原需求单</strong>
-              <span>AI 分析该需求不涉及 APP / 算法 / 其他同事协作，可直接标记「不拆」并用原需求单推进，不必重复建云效子单。</span>
+              <span>当前拆解不涉及其他协作角色，可直接标为「不拆」并用原需求单推进。</span>
             </div>
-            <button type="button" class="btn primary sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="AI分析仅本人开发，直接用原需求单" data-sm-close-after="1" title="不建云效子单，直接标记「不拆」并用原需求单推进">${SM_ICONS.check}<span>标为不拆</span></button>
+            <button type="button" class="btn primary sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="AI分析仅本人开发，直接用原需求单" data-sm-close-after="1">${SM_ICONS.check}<span>标为不拆</span></button>
           </div>`
         : '';
 
-      bodyHtml = `
-        ${yxBanner}
-        ${defaultsBar}
-        ${existingHint}
-        ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(prop.engine || 'AI')})</span></div>` : ''}
+      resultsHtml = `
+        ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(prop.engine || 'AI')}${prop.codeInspected ? ' · 已查代码' : ''})</span></div>` : ''}
         ${selfOnlyBanner}
         <div class="sm-split-list">
           ${S.splitItems.map((it, idx) => {
@@ -1973,6 +2058,7 @@
                   </label>
                 </div>
               </div>` : ''}
+              ${it.rationale ? `<div class="sm-split-item-evidence">依据：${esc(it.rationale)}</div>` : ''}
               ${warnCycle ? `<div class="sm-split-warn-pill">检测到循环依赖：提交时会自动断开环路，建议先调整前置依赖</div>` : ''}
               ${warnUnassigned ? `<div class="sm-split-warn-pill">尚未选择该协作角色的负责人，若直接提交将暂指派给当前账号</div>` : ''}
               <div class="sm-split-field-grp">
@@ -1988,6 +2074,8 @@
         </div>`;
     }
 
+    const bodyHtml = `${yxBanner}${defaultsBar}${existingHint}${composerHtml}${resultsHtml}`;
+
     box.innerHTML = `
       <div class="modal-hd">
         <div style="min-width:0;flex:1">
@@ -2001,8 +2089,6 @@
           <div class="sm-muted" style="margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">原需求：${esc(t?.title || S.splitTaskId)}</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center">
-          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="ai" title="使用 AI 重新分析并生成拆解方案"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>AI 重拆</span></button>
-          <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule" title="按规则快速拆解"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.zap}<span>规则拆</span></button>
           <button type="button" class="icon-btn" data-sm-close-modal="taskSplitModal" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
       </div>
@@ -2027,6 +2113,11 @@
 
     const bodyEl = box.querySelector('.modal-body');
     autoSizeAllSplitTextareas(bodyEl);
+    box.querySelector('#smSplitFilePicker')?.addEventListener('change', async e => {
+      const files = [...(e.target.files || [])];
+      e.target.value = '';
+      if (files.length) await addSplitFiles(files);
+    });
     if (bodyEl) {
       if (opts.scrollToBottom) {
         bodyEl.scrollTop = bodyEl.scrollHeight;
@@ -2040,17 +2131,130 @@
     }
   }
 
+  async function addSplitFiles(fileList) {
+    const files = [...(fileList || [])].filter(Boolean);
+    if (!files.length || !S.splitTaskId) return;
+    if (!Array.isArray(S.splitFiles)) S.splitFiles = [];
+    let added = 0;
+    const core = C();
+    for (const f of files) {
+      if (S.splitFiles.length >= 12) {
+        toast('拆单最多附加 12 个参考文件或截图', 'warn');
+        break;
+      }
+      try {
+        const st = await readQcFileAsStaged(f);
+        const res = await callBackend('attachBytes', {
+          taskId: S.splitTaskId,
+          name: st.name,
+          mimeType: st.mimeType,
+          dataBase64: st.dataBase64,
+          deliverNow: false,
+        });
+        if (res?.snapshot && core?.setSnapshot) core.setSnapshot(res.snapshot);
+        const att = res?.attachment;
+        if (att?.storedPath) {
+          S.splitFiles.push({
+            id: att.id || '',
+            name: att.name || st.name,
+            storedPath: att.storedPath,
+            isImage: st.isImage,
+            previewUrl: st.dataUrl || '',
+          });
+          added++;
+        }
+      } catch (err) {
+        toast('添加文件失败：' + errMsg(err), 'warn');
+      }
+    }
+    if (added > 0) {
+      saveSplitDraftForCurrentTask();
+      renderTaskSplitModal();
+      toast(`已附加 ${added} 个参考文件/截图`);
+    }
+  }
+
+  async function addSplitFilePaths(paths) {
+    const clean = (paths || []).map(p => String(p || '').trim()).filter(Boolean);
+    if (!clean.length || !S.splitTaskId) return;
+    if (!Array.isArray(S.splitFiles)) S.splitFiles = [];
+    const core = C();
+    try {
+      const res = await callBackend('attachFilePaths', { taskId: S.splitTaskId, paths: clean.slice(0, 12), deliverNow: false });
+      if (res?.snapshot && core?.setSnapshot) core.setSnapshot(res.snapshot);
+      const addedList = Array.isArray(res?.attachments) ? res.attachments : [];
+      const seen = new Set(S.splitFiles.map(x => String(x.storedPath || '').toLowerCase()));
+      let added = 0;
+      for (const att of addedList) {
+        if (!att?.storedPath || seen.has(att.storedPath.toLowerCase())) continue;
+        seen.add(att.storedPath.toLowerCase());
+        S.splitFiles.push({
+          id: att.id || '',
+          name: att.name || '附件',
+          storedPath: att.storedPath,
+          isImage: isQcImageName(att.name || att.storedPath, att.mimeType),
+          previewUrl: '',
+        });
+        added++;
+      }
+      if (added > 0) {
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+        toast(`已拖入 ${added} 个参考文件/截图`);
+      }
+    } catch (err) {
+      toast('拖入文件失败：' + errMsg(err), 'warn');
+    }
+  }
+
+  async function prepareSplitContext(taskId, mode) {
+    const seq = ++S.splitSeq;
+    S.splitPreparing = true;
+    renderTaskSplitModal();
+    try {
+      const prep = await callBackend('prepareTaskSplit', { taskId, mode: mode || '' });
+      if (S.splitSeq !== seq) return;
+      S.splitProposal = S.splitProposal
+        ? { ...S.splitProposal, ...prep, items: S.splitProposal.items, rationale: S.splitProposal.rationale, engine: S.splitProposal.engine, codeInspected: S.splitProposal.codeInspected }
+        : prep;
+      if (!S.splitMode && prep?.mode) S.splitMode = prep.mode;
+      if (!S.splitRepoPath && prep?.repoPath) S.splitRepoPath = prep.repoPath;
+      saveSplitDraftForCurrentTask();
+    } catch (err) {
+      if (S.splitSeq === seq) {
+        toast('拉取拆单上下文失败：' + errMsg(err), 'warn');
+      }
+    } finally {
+      if (S.splitSeq === seq) {
+        S.splitPreparing = false;
+        renderTaskSplitModal();
+      }
+    }
+  }
+
   async function fetchSplitProposal(taskId, useAi, mode) {
     const seq = ++S.splitSeq;
     const prevMode = S.splitMode;
     S.splitLoading = true;
     if (mode) S.splitMode = mode;
+    const effectiveMode = S.splitMode || mode || '';
+    const filePaths = (S.splitFiles || []).map(f => f.storedPath).filter(Boolean);
     renderTaskSplitModal();
     try {
-      const prop = await callBackend('splitTaskProposal', { taskId, useAi, mode: mode || '' });
+      const prop = await callBackend('splitTaskProposal', {
+        taskId,
+        useAi,
+        mode: effectiveMode,
+        extraPrompt: S.splitExtraPrompt || '',
+        lockedRoles: effectiveMode === 'steps' ? [] : (S.splitLockedRoles || []),
+        inspectCode: Boolean(S.splitInspectCode),
+        repoPath: S.splitRepoPath || '',
+        filePaths,
+      });
       if (S.splitSeq !== seq) return;
       S.splitProposal = prop;
       S.splitMode = prop?.mode || mode || 'requirement';
+      if (prop?.repoPath && !S.splitRepoPath) S.splitRepoPath = prop.repoPath;
       S.splitItems = (prop?.items || []).map(it => {
         const rm = splitRoleMeta(it.role);
         const ownerScope = it.ownerScope || rm.owner;
@@ -2077,6 +2281,7 @@
           workitemTypeName: it.workitemTypeName || '',
         };
       });
+      saveSplitDraftForCurrentTask();
     } catch (err) {
       if (S.splitSeq === seq) {
         S.splitMode = prevMode || S.splitProposal?.mode || 'requirement';
@@ -2093,11 +2298,39 @@
   function openTaskSplitModal(taskId) {
     if (!taskId) return;
     S.splitTaskId = taskId;
-    S.splitMode = '';
-    S.splitProposal = null;
-    S.splitItems = [];
+    const t = getTaskById(taskId);
+    const draft = S.splitDrafts[taskId];
+    if (draft) {
+      S.splitMode = draft.mode || 'requirement';
+      S.splitProposal = draft.proposal || null;
+      S.splitItems = Array.isArray(draft.items) ? draft.items : [];
+      S.splitExtraPrompt = draft.extraPrompt || '';
+      S.splitLockedRoles = Array.isArray(draft.lockedRoles) ? [...draft.lockedRoles] : [];
+      S.splitInspectCode = draft.inspectCode !== false;
+      S.splitRepoPath = draft.repoPath || t?.workspacePath || t?.repoPath || '';
+      S.splitFiles = Array.isArray(draft.files) ? [...draft.files] : [];
+    } else {
+      S.splitMode = '';
+      S.splitProposal = null;
+      S.splitItems = [];
+      S.splitExtraPrompt = '';
+      S.splitLockedRoles = [];
+      S.splitInspectCode = true;
+      S.splitRepoPath = t?.workspacePath || t?.repoPath || '';
+      S.splitFiles = (Array.isArray(t?.attachments) ? t.attachments : [])
+        .filter(a => a && a.storedPath)
+        .slice(0, 12)
+        .map(a => ({
+          id: a.id || '',
+          name: a.name || '附件',
+          storedPath: a.storedPath,
+          isImage: isQcImageName(a.name || a.storedPath, a.mimeType),
+          previewUrl: '',
+        }));
+    }
+    S.splitLoading = false;
     openModal($('#taskSplitModal'));
-    fetchSplitProposal(taskId, true, '');
+    prepareSplitContext(taskId, S.splitMode);
   }
 
   /* ========================================================================
@@ -3883,11 +4116,45 @@
       }
       return;
     }
+    const lockRoleBtn = target.closest('[data-sm-split-lock-role]');
+    if (lockRoleBtn) {
+      const rKey = lockRoleBtn.dataset.smSplitLockRole;
+      if (rKey) {
+        const idx = (S.splitLockedRoles || []).indexOf(rKey);
+        if (idx >= 0) S.splitLockedRoles.splice(idx, 1);
+        else S.splitLockedRoles.push(rKey);
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+      }
+      return;
+    }
+    if (target.closest('[data-sm-split-lock-clear]')) {
+      S.splitLockedRoles = [];
+      saveSplitDraftForCurrentTask();
+      renderTaskSplitModal();
+      return;
+    }
+    if (target.closest('[data-sm-split-pick-file]')) {
+      $('#smSplitFilePicker')?.click();
+      return;
+    }
+    const rmFileBtn = target.closest('[data-sm-split-rm-file]');
+    if (rmFileBtn) {
+      const fIdx = Number(rmFileBtn.dataset.smSplitRmFile);
+      if (fIdx >= 0 && fIdx < (S.splitFiles || []).length) {
+        S.splitFiles.splice(fIdx, 1);
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+      }
+      return;
+    }
     const modeBtn = target.closest('[data-sm-split-mode]');
     if (modeBtn && S.splitTaskId) {
       const nextMode = modeBtn.dataset.smSplitMode || 'requirement';
       if (nextMode !== S.splitMode) {
-        await fetchSplitProposal(S.splitTaskId, true, nextMode);
+        S.splitMode = nextMode;
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
       }
       return;
     }
@@ -3979,6 +4246,8 @@
         try {
           const res = await callBackend('applyTaskSplit', { taskId: S.splitTaskId, items: validItems });
           if (res?.snapshot) core.setSnapshot(res.snapshot);
+          delete S.splitDrafts[S.splitTaskId];
+          S.splitItems = [];
           closeTaskSplitModal();
           closeModal($('#dispatchModal'));
           const yxOk = Number(res?.yunxiaoCreated || 0);
@@ -4640,6 +4909,11 @@
       rerenderReleaseCenterIfOpen();
       return;
     }
+    if (t.matches('[data-sm-split-extra-prompt]')) {
+      S.splitExtraPrompt = t.value;
+      saveSplitDraftForCurrentTask();
+      return;
+    }
     if (t.matches('[data-sm-split-field]')) {
       const idx = Number(t.dataset.smSplitIdx);
       const field = t.dataset.smSplitField;
@@ -4754,6 +5028,17 @@
       return;
     }
 
+    if (t.matches('[data-sm-split-inspect-code]')) {
+      S.splitInspectCode = Boolean(t.checked);
+      saveSplitDraftForCurrentTask();
+      renderTaskSplitModal();
+      return;
+    }
+    if (t.matches('[data-sm-split-repo]')) {
+      S.splitRepoPath = t.value || '';
+      saveSplitDraftForCurrentTask();
+      return;
+    }
     if (t.matches('[data-sm-split-field="dependsOnIndex"]')) {
       const idx = Number(t.dataset.smSplitIdx);
       if (S.splitItems[idx]) {
@@ -5042,12 +5327,18 @@
   }
 
   async function handleDocumentPaste(e) {
-    if (!$('#quickCaptureModal')?.classList.contains('open')) return;
+    const qcOpen = $('#quickCaptureModal')?.classList.contains('open');
+    const splitOpen = $('#taskSplitModal')?.classList.contains('open');
+    if (!qcOpen && !splitOpen) return;
     const items = [...(e.clipboardData?.items || [])];
     const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
     if (!files.length) return;
     e.preventDefault();
-    await addQuickCaptureFiles(files);
+    if (splitOpen) {
+      await addSplitFiles(files);
+    } else if (qcOpen) {
+      await addQuickCaptureFiles(files);
+    }
   }
 
   /* ========================================================================
@@ -5423,6 +5714,13 @@
       $$('.sm-swim-col.is-drop-over').forEach(el => el.classList.remove('is-drop-over'));
     });
     document.addEventListener('dragover', e => {
+      const splitDz = e.target?.closest?.('[data-sm-split-dropzone]');
+      if (splitDz && e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        splitDz.classList.add('is-drop-over');
+        return;
+      }
       const col = e.target?.closest?.('[data-sm-swim-drop]');
       if (!col || !S.swimDragId) return;
       e.preventDefault();
@@ -5431,10 +5729,19 @@
       col.classList.add('is-drop-over');
     });
     document.addEventListener('dragleave', e => {
+      const splitDz = e.target?.closest?.('[data-sm-split-dropzone]');
+      if (splitDz && !splitDz.contains(e.relatedTarget)) splitDz.classList.remove('is-drop-over');
       const col = e.target?.closest?.('[data-sm-swim-drop]');
       if (col && !col.contains(e.relatedTarget)) col.classList.remove('is-drop-over');
     });
     document.addEventListener('drop', e => {
+      const splitDz = e.target?.closest?.('[data-sm-split-dropzone]');
+      if (splitDz && e.dataTransfer?.files?.length) {
+        e.preventDefault();
+        splitDz.classList.remove('is-drop-over');
+        addSplitFiles([...e.dataTransfer.files]);
+        return;
+      }
       const col = e.target?.closest?.('[data-sm-swim-drop]');
       if (!col) return;
       e.preventDefault();
@@ -9171,6 +9478,7 @@
     collectPreflightExtras,
     openTaskSplitModal,
     closeTaskSplitModal,
+    addSplitFilePaths,
     renderSplitChildrenSection,
     renderCheckpointAdvisorSlot,
     loadCheckpointAdvice,

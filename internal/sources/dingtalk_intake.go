@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -1524,18 +1525,54 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 // disabled and low reasoning effort so background DingTalk triage / reply polish responds fast (~4-8s)
 // without booting bash/PowerShell/MCP subprocess trees or flashing windows.
 func runClaudeHeadlessPrompt(ctx context.Context, claudePath, prompt string) (string, error) {
+	return runClaudeHeadlessPromptWithOptions(ctx, claudePath, prompt, HelperAIOptions{})
+}
+
+func runClaudeHeadlessPromptWithOptions(ctx context.Context, claudePath, prompt string, opts HelperAIOptions) (string, error) {
+	effort := strings.ToLower(strings.TrimSpace(opts.Effort))
+	if effort != "low" && effort != "medium" && effort != "high" {
+		if opts.AllowReadOnlyTools {
+			effort = "medium"
+		} else {
+			effort = "low"
+		}
+	}
 	args := []string{
 		"-p",
 		"--output-format", "text",
-		"--effort", "low",
+		"--effort", effort,
 		"--strict-mcp-config",
 		"--mcp-config", `{"mcpServers":{}}`,
 		"--settings", `{"disableAllHooks":true}`,
 		"--no-session-persistence",
 		"--disable-slash-commands",
-		"--tools", "",
+	}
+	if opts.AllowReadOnlyTools {
+		args = append(args,
+			"--permission-mode", "plan",
+			"--tools", "Read,Grep,Glob",
+			"--allowedTools", "Read,Grep,Glob",
+		)
+		seenDir := map[string]bool{}
+		for _, d := range opts.AddDirs {
+			d = strings.TrimSpace(d)
+			if d == "" || seenDir[strings.ToLower(d)] {
+				continue
+			}
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+				seenDir[strings.ToLower(d)] = true
+				args = append(args, "--add-dir", d)
+			}
+		}
+	} else {
+		args = append(args, "--tools", "")
 	}
 	cmd := exec.CommandContext(ctx, claudePath, args...)
+	if wd := strings.TrimSpace(opts.WorkDir); wd != "" {
+		if fi, err := os.Stat(wd); err == nil && fi.IsDir() {
+			cmd.Dir = wd
+		}
+	}
 	cmd.Stdin = strings.NewReader(prompt)
 	sysutil.ConfigureCmdLifecycle(cmd)
 	var stderrBuf bytes.Buffer
@@ -1547,7 +1584,16 @@ func runClaudeHeadlessPrompt(ctx context.Context, claudePath, prompt string) (st
 	// Backward compatibility: older Claude Code CLIs may reject newer isolation / effort flags.
 	errLow := strings.ToLower(stderrBuf.String())
 	if err != nil && (strings.Contains(errLow, "unknown option") || strings.Contains(errLow, "unrecognized")) && !strings.Contains(errLow, "unrecognized_model") {
-		legacy := exec.CommandContext(ctx, claudePath, "-p", "--output-format", "text", "--tools", "")
+		legacyArgs := []string{"-p", "--output-format", "text"}
+		if opts.AllowReadOnlyTools {
+			legacyArgs = append(legacyArgs, "--tools", "Read,Grep,Glob")
+		} else {
+			legacyArgs = append(legacyArgs, "--tools", "")
+		}
+		legacy := exec.CommandContext(ctx, claudePath, legacyArgs...)
+		if cmd.Dir != "" {
+			legacy.Dir = cmd.Dir
+		}
 		legacy.Stdin = strings.NewReader(prompt)
 		sysutil.ConfigureCmdLifecycle(legacy)
 		out2, err2 := legacy.Output()

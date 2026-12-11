@@ -28652,6 +28652,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         window.StarHelmSmart?.addQuickCaptureFilePaths?.(payload.paths);
         return;
       }
+      if (openModal?.id === 'taskSplitModal') {
+        window.StarHelmSmart?.addSplitFilePaths?.(payload.paths);
+        return;
+      }
       if (openModal?.id === 'smRelManifestModal') {
         window.StarHelmSmart?.handleReleaseManifestFilePaths?.(payload.paths);
         return;

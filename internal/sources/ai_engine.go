@@ -32,13 +32,17 @@ func isLocalEndpointURL(rawURL string) bool {
 
 // HelperAIOptions configures a lightweight single-turn AI helper call (DingTalk triage, reply polish, release extract, etc.).
 type HelperAIOptions struct {
-	PreferredEngine  string
-	StrictEngine     bool // when true with a specific PreferredEngine (not "" / "auto"), only try that engine and fail directly if unavailable/errored
-	SystemPrompt     string
-	UserPrompt       string
-	Temperature      float64
-	Timeout          time.Duration
-	BackgroundBudget bool // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
+	PreferredEngine    string
+	StrictEngine       bool // when true with a specific PreferredEngine (not "" / "auto"), only try that engine and fail directly if unavailable/errored
+	SystemPrompt       string
+	UserPrompt         string
+	Temperature        float64
+	Timeout            time.Duration
+	BackgroundBudget   bool     // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
+	WorkDir            string   // optional working directory for read-only codebase inspection
+	AllowReadOnlyTools bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
+	AddDirs            []string // optional extra read-only directories (e.g. task attachments) for Claude --add-dir
+	Effort             string   // optional CLI reasoning effort ("low" | "medium" | "high")
 }
 
 // RunUnifiedHelperAI dispatches a lightweight AI helper prompt to ANY configured StarHelm station:
@@ -149,7 +153,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
 				}
-				return runClaudeHeadlessPrompt(cCtx, path, combinedPrompt)
+				return runClaudeHeadlessPromptWithOptions(cCtx, path, combinedPrompt, opts)
 			},
 		})
 	}
@@ -171,7 +175,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 				if !checkCLIBudget() {
 					return "", errors.New("后台自动调用频控已触发")
 				}
-				return runCodexHeadlessPrompt(cCtx, path, combinedPrompt)
+				return runCodexHeadlessPromptWithDir(cCtx, path, combinedPrompt, opts.WorkDir)
 			},
 		})
 	}
@@ -217,6 +221,22 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 				return runOfficialAgyPrompt(cCtx, path, combinedPrompt)
 			},
 		})
+	}
+
+	// When AllowReadOnlyTools is requested (code/image grounding), prefer local CLI engines (Claude/Codex)
+	// before pure-text HTTP APIs that cannot inspect local files or screenshots.
+	if opts.AllowReadOnlyTools && len(candidates) > 1 {
+		var toolCapable, textOnly []aiCandidate
+		for _, c := range candidates {
+			if c.key == string(domain.StationClaude) || c.key == string(domain.StationCodex) || c.key == string(domain.StationCursor) {
+				toolCapable = append(toolCapable, c)
+			} else {
+				textOnly = append(textOnly, c)
+			}
+		}
+		if len(toolCapable) > 0 {
+			candidates = append(toolCapable, textOnly...)
+		}
 	}
 
 	// Reorder so preferred engine is tried first; in StrictEngine mode, only run the chosen engine
@@ -276,8 +296,17 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 }
 
 func runCodexHeadlessPrompt(ctx context.Context, codexPath, prompt string) (string, error) {
+	return runCodexHeadlessPromptWithDir(ctx, codexPath, prompt, "")
+}
+
+func runCodexHeadlessPromptWithDir(ctx context.Context, codexPath, prompt, workDir string) (string, error) {
 	// --ephemeral ensures helper calls never pollute the user's ~/.codex/sessions/ desktop history
 	cmd := exec.CommandContext(ctx, codexPath, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-")
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		if fi, err := os.Stat(wd); err == nil && fi.IsDir() {
+			cmd.Dir = wd
+		}
+	}
 	cmd.Stdin = strings.NewReader(prompt)
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
@@ -290,6 +319,9 @@ func runCodexHeadlessPrompt(ctx context.Context, codexPath, prompt string) (stri
 	errLow := strings.ToLower(stderrBuf.String())
 	if err != nil && ctx.Err() == nil && (strings.Contains(errLow, "ephemeral") || strings.Contains(errLow, "unexpected argument") || strings.Contains(errLow, "unknown option")) {
 		cmd2 := exec.CommandContext(ctx, codexPath, "exec", "--skip-git-repo-check", "-s", "read-only", "-")
+		if cmd.Dir != "" {
+			cmd2.Dir = cmd.Dir
+		}
 		cmd2.Stdin = strings.NewReader(prompt)
 		sysutil.ConfigureCmdLifecycle(cmd2)
 		out2, err2 := cmd2.Output()

@@ -769,6 +769,130 @@ func TestRequirementSplitCollaborationWithMockYunxiao(t *testing.T) {
 	}
 }
 
+func TestPrepareTaskSplitAndLockedRolesWithAttachments(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	repoDir := t.TempDir()
+	docPath := filepath.Join(t.TempDir(), "spec.md")
+	if err := os.WriteFile(docPath, []byte("# 活动标签推荐刷新\n- 仅后端 bffoona 透传 refresh 参数\n- APP 侧无需改动\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imgPath := filepath.Join(t.TempDir(), "wireframe.png")
+	if err := os.WriteFile(imgPath, []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mockYX := &mockReqSplitAdapter{}
+	sched := New(st, probe.New(), sources.NewSyncer(st, mockYX), agents.NewRegistry(), nil, nil)
+	_, _ = st.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		cur.Repos = []domain.RepoEntry{{Name: "bffoona", Path: repoDir, Default: true}}
+		return nil
+	})
+
+	parent := domain.Task{
+		ID:              "tsk_req_lock_1",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "yx_req_lock_1",
+		SourceOrgID:     "org_1",
+		SourceProjectID: "proj_1",
+		SourceProject:   "APP & Darwin",
+		SourceCategory:  "需求",
+		Title:           "首页社区设置的活动标签下也需接入刷新推荐",
+		Description:     "活动标签刷新接入推荐",
+		Status:          domain.StatusInbox,
+		Comments: []domain.TaskComment{
+			{Author: "Protea", CreatedAt: "12-11 11:20", Content: "APP 已有 refresh 参数，确认后端透传即可"},
+		},
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	// Another local Yunxiao task assigned to 郭奕晗 -> PrepareTaskSplit must merge 郭奕晗 into Members!
+	other := domain.Task{
+		ID:               "tsk_yx_gyh",
+		Source:           domain.SourceYunxiao,
+		ExternalID:       "yx_other_1",
+		SourceProjectID:  "proj_1",
+		SourceAssignee:   "郭奕晗",
+		SourceAssigneeID: "uid_gyh",
+		Title:            "历史任务",
+		Status:           domain.StatusDone,
+	}
+	if err := st.SaveTask(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. PrepareTaskSplit returns members (including locally observed 郭奕晗) + repoPath without running AI (Items empty).
+	prep, err := sched.PrepareTaskSplit(ctx, parent.ID, "")
+	if err != nil {
+		t.Fatalf("PrepareTaskSplit: %v", err)
+	}
+	if len(prep.Items) != 0 {
+		t.Fatalf("PrepareTaskSplit must not auto-generate items, got %d", len(prep.Items))
+	}
+	if prep.RepoPath != repoDir {
+		t.Fatalf("expected default RepoPath %q, got %q", repoDir, prep.RepoPath)
+	}
+	foundGYH := false
+	for _, m := range prep.Members {
+		if m.Name == "郭奕晗" && m.ID == "uid_gyh" {
+			foundGYH = true
+		}
+	}
+	if !foundGYH {
+		t.Fatalf("expected 郭奕晗 merged into PrepareTaskSplit members, got %+v", prep.Members)
+	}
+
+	// 2. SplitTaskProposalWithOptions with LockedRoles strictly constrains roles to backend_self + algorithm (never adds APP!).
+	prop, err := sched.SplitTaskProposalWithOptions(ctx, parent.ID, domain.SplitProposalOptions{
+		UseAI:       false,
+		Mode:        "requirement",
+		ExtraPrompt: "仅后端与算法配合，APP 不改",
+		LockedRoles: []string{"backend_self", "algorithm"},
+		InspectCode: true,
+		RepoPath:    repoDir,
+		FilePaths:   []string{docPath, imgPath},
+	})
+	if err != nil {
+		t.Fatalf("SplitTaskProposalWithOptions: %v", err)
+	}
+	roleSet := map[string]bool{}
+	for _, it := range prop.Items {
+		roleSet[it.Role] = true
+		if it.Role != "backend_self" && it.Role != "algorithm" {
+			t.Fatalf("unexpected unlocked role %q in locked split result: %+v", it.Role, prop.Items)
+		}
+	}
+	if !roleSet["backend_self"] || !roleSet["algorithm"] {
+		t.Fatalf("expected both locked roles (backend_self, algorithm) present, got %+v", roleSet)
+	}
+
+	// 3. Prompt builder embeds ExtraPrompt, LockedRoles, Comments, text file excerpt, image path, and code inspection rule.
+	files := intelCollectSplitReferenceFiles(parent, []string{docPath, imgPath})
+	prompt := intelBuildSplitPromptWithOptions(parent, "requirement", domain.DefaultSettings(), sources.YunxiaoSplitContext{CurrentUserName: "冯彰显"}, domain.SplitProposalOptions{
+		ExtraPrompt: "仅后端与算法配合，APP 不改",
+		InspectCode: true,
+	}, []string{"backend_self", "algorithm"}, files, true, true)
+	for _, want := range []string{
+		"仅后端与算法配合，APP 不改",
+		"已锁定涉及端",
+		"APP 已有 refresh 参数",
+		"仅后端 bffoona 透传 refresh 参数",
+		"wireframe.png",
+		"只读代码查证模式",
+		"冯彰显",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected split prompt to contain %q", want)
+		}
+	}
+}
+
 func TestCheckpointAdvice(t *testing.T) {
 	sched, st, _ := intelTestNewScheduler(t)
 	ctx := context.Background()

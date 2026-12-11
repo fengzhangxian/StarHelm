@@ -1518,6 +1518,17 @@ type SubtaskSplitItem struct {
 	WorkitemTypeName string `json:"workitemTypeName,omitempty"`
 }
 
+// SplitProposalOptions configures AI/rule task splitting with optional user guidance, role locks, files, and read-only code inspection.
+type SplitProposalOptions struct {
+	UseAI       bool     `json:"useAi"`
+	Mode        string   `json:"mode,omitempty"`        // "requirement" | "steps"
+	ExtraPrompt string   `json:"extraPrompt,omitempty"` // user-provided context, boundaries, or correction guidance
+	LockedRoles []string `json:"lockedRoles,omitempty"` // when non-empty, strictly constrain output to these roles
+	InspectCode bool     `json:"inspectCode,omitempty"` // allow read-only codebase inspection (Read/Grep/Glob) before splitting
+	RepoPath    string   `json:"repoPath,omitempty"`    // optional target code repository for read-only inspection
+	FilePaths   []string `json:"filePaths,omitempty"`   // optional local files/screenshots attached for split analysis
+}
+
 // SubtaskSplitProposal holds an AI-generated split plan for a coarse task or product requirement.
 type SubtaskSplitProposal struct {
 	TaskID             string                         `json:"taskId"`
@@ -1525,6 +1536,8 @@ type SubtaskSplitProposal struct {
 	Items              []SubtaskSplitItem             `json:"items"`
 	Rationale          string                         `json:"rationale,omitempty"`
 	Engine             string                         `json:"engine"`
+	RepoPath           string                         `json:"repoPath,omitempty"`
+	CodeInspected      bool                           `json:"codeInspected,omitempty"`
 	CanCreateYunxiao   bool                           `json:"canCreateYunxiao,omitempty"`
 	YunxiaoOrgID       string                         `json:"yunxiaoOrgId,omitempty"`
 	YunxiaoProjectID   string                         `json:"yunxiaoProjectId,omitempty"`
