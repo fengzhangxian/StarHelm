@@ -15087,6 +15087,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!d.soundIncoming) d.soundIncoming = 'duang';
     if (!d.soundCompleted) d.soundCompleted = 'success';
     if (!d.soundAttention) d.soundAttention = 'alert';
+    // Normalize connect sub-config defaults so viewing Settings -> 移动连接 never causes false dirty state
+    const cc = (d.connect && typeof d.connect === 'object') ? d.connect : {};
+    d.connect = {
+      enabled: Boolean(cc.enabled),
+      hostName: String(cc.hostName || '').trim(),
+      relayUrl: String(cc.relayUrl || 'https://www.fengzx.net/starhelm-relay').trim().replace(/\/+$/, '') || 'https://www.fengzx.net/starhelm-relay',
+      preferredPort: (Number(cc.preferredPort) >= 1024 && Number(cc.preferredPort) <= 65535) ? Number(cc.preferredPort) : 19876,
+      allowLan: cc.allowLan !== false,
+      allowTailscale: cc.allowTailscale !== false,
+      allowRelay: cc.allowRelay !== false,
+      requireConfirmCode: Boolean(cc.requireConfirmCode),
+      privacyPushMode: cc.privacyPushMode !== false,
+      webhookPushUrl: String(cc.webhookPushUrl || '').trim(),
+    };
+    // Normalize codeReview sub-config defaults so viewing Settings -> 代码评审 never causes false dirty state
+    const cr = (d.codeReview && typeof d.codeReview === 'object') ? d.codeReview : {};
+    d.codeReview = {
+      autoPollEnabled: cr.autoPollEnabled !== false,
+      pollIntervalSec: Number(cr.pollIntervalSec) || 120,
+      maxConcurrency: Number(cr.maxConcurrency) || 2,
+      station: String(cr.station || '').trim(),
+      subAgent: String(cr.subAgent || '').trim(),
+      model: String(cr.model || '').trim(),
+      effort: String(cr.effort || '').trim(),
+      writebackMode: cr.writebackMode || 'local_only',
+      issueAction: cr.issueAction || 'comment_only',
+      commentFormat: cr.commentFormat || 'inline_and_summary',
+      passCommentTemplate: String(cr.passCommentTemplate || '').trim(),
+      skipSelfAuthored: cr.skipSelfAuthored !== false,
+      skipDraftOrWip: cr.skipDraftOrWip !== false,
+      onlyAfterEnabled: cr.onlyAfterEnabled !== false,
+      lookbackHours: Number(cr.lookbackHours) || 24,
+      protectedBranches: Array.isArray(cr.protectedBranches) && cr.protectedBranches.length ? cr.protectedBranches : ['main', 'master', 'release/prod', 'prod', 'production'],
+      maxAutoPassLines: Number(cr.maxAutoPassLines) || 400,
+      maxAutoPassFiles: Number(cr.maxAutoPassFiles) || 15,
+      sensitivePathKeywords: Array.isArray(cr.sensitivePathKeywords) && cr.sensitivePathKeywords.length ? cr.sensitivePathKeywords : ['migration', '.sql', 'auth', 'security', 'payment', 'billing', 'apollo', 'prod', 'secret', 'permission'],
+      includeRepos: Array.isArray(cr.includeRepos) ? cr.includeRepos : [],
+      excludeRepos: Array.isArray(cr.excludeRepos) ? cr.excludeRepos : [],
+      globalRules: String(cr.globalRules || '').trim(),
+      repoRules: (cr.repoRules && typeof cr.repoRules === 'object') ? cr.repoRules : {},
+    };
     return JSON.stringify(stripZeroValues(d) || {});
   }
 

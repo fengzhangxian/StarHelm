@@ -14,20 +14,32 @@
     countdownTimer: null,
   };
 
+  const DEFAULT_CONNECT = {
+    enabled: false,
+    hostName: '',
+    relayUrl: 'https://www.fengzx.net/starhelm-relay',
+    preferredPort: 19876,
+    allowLan: true,
+    allowTailscale: true,
+    allowRelay: true,
+    requireConfirmCode: false,
+    privacyPushMode: true,
+    webhookPushUrl: '',
+  };
+
+  function getConnectView(cfg) {
+    const raw = (cfg && cfg.connect && typeof cfg.connect === 'object') ? cfg.connect : {};
+    return {
+      ...DEFAULT_CONNECT,
+      ...raw,
+      relayUrl: String(raw.relayUrl || DEFAULT_CONNECT.relayUrl).trim().replace(/\/+$/, ''),
+      preferredPort: Number(raw.preferredPort) || DEFAULT_CONNECT.preferredPort,
+    };
+  }
+
   function ensureDraftConnect(cfg) {
     if (!cfg.connect || typeof cfg.connect !== 'object') {
-      cfg.connect = {
-        enabled: false,
-        hostName: '',
-        relayUrl: 'https://www.fengzx.net/starhelm-relay',
-        preferredPort: 19876,
-        allowLan: true,
-        allowTailscale: true,
-        allowRelay: true,
-        requireConfirmCode: false,
-        privacyPushMode: true,
-        webhookPushUrl: '',
-      };
+      cfg.connect = { ...DEFAULT_CONNECT };
     }
     return cfg.connect;
   }
@@ -92,7 +104,7 @@
   }
 
   function renderSettingsTab(cfg, snap) {
-    const cc = ensureDraftConnect(cfg);
+    const cc = getConnectView(cfg);
     const st = S.status || snap?.connectStatus || { enabled: false, pairedDevices: [] };
     const isEnabled = Boolean(cc.enabled);
     const isLiveEnabled = Boolean(st.enabled);
@@ -204,7 +216,7 @@
         <div class="s-grid-2">
           <div class="s-field">
             <label><span>本机显示名称</span></label>
-            <input type="text" class="native-input" id="setConnHostName" value="${esc(cc.hostName || st.hostName || '')}" placeholder="例：公司台式机 / MacBook Pro" />
+            <input type="text" class="native-input" id="setConnHostName" value="${esc(cc.hostName || '')}" placeholder="${esc(st.hostName ? `默认：${st.hostName}` : '例：公司台式机 / MacBook Pro')}" />
           </div>
           <div class="s-field">
             <label><span>首选局域网端口</span></label>
@@ -240,7 +252,7 @@
     cc.enabled = Boolean(chk('setConnEnabled'));
     if (document.getElementById('setConnHostName')) cc.hostName = String(val('setConnHostName') || '').trim();
     if (document.getElementById('setConnPort')) cc.preferredPort = Math.max(1024, Math.min(65535, Number(val('setConnPort')) || 19876));
-    if (document.getElementById('setConnRelayUrl')) cc.relayUrl = String(val('setConnRelayUrl') || '').trim();
+    if (document.getElementById('setConnRelayUrl')) cc.relayUrl = String(val('setConnRelayUrl') || '').trim().replace(/\/+$/, '');
     if (document.getElementById('setConnWebhook')) cc.webhookPushUrl = String(val('setConnWebhook') || '').trim();
     if (document.getElementById('setConnAllowLan')) cc.allowLan = Boolean(chk('setConnAllowLan'));
     if (document.getElementById('setConnAllowTs')) cc.allowTailscale = Boolean(chk('setConnAllowTs'));
