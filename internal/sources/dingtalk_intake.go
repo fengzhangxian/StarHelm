@@ -65,7 +65,7 @@ func buildOfficialAgyArgs(opts HelperAIOptions) ([]string, string) {
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--disable-slash-commands",
-		"--settings", `{"permissions":{"deny":["write_file(*)","edit_file(*)","command(*)","mcp(*)"]}}`,
+		"--settings", `{"allowNonWorkspaceAccess":true,"permissions":{"deny":["write_file(*)","edit_file(*)","command(*)","mcp(*)"]}}`,
 	}
 	model := strings.TrimSpace(opts.Model)
 	if model != "" {
@@ -112,6 +112,44 @@ func runOfficialAgyPrompt(ctx context.Context, agyPath, prompt string) (string, 
 	return runOfficialAgyPromptWithOptions(ctx, agyPath, prompt, HelperAIOptions{})
 }
 
+// agyIsolatedMCPEnv returns a child environment with USERPROFILE/HOME pointed to a temporary directory
+// so headless `agy` helper calls authenticate via the OS keyring without loading slow/hanging user MCP
+// servers (e.g. dbx/obsidian taking 60s+) or polluting the user's Antigravity conversation history.
+func agyIsolatedMCPEnv() ([]string, func()) {
+	tmpHome, err := os.MkdirTemp("", "starhelm-agy-iso-*")
+	if err != nil {
+		return nil, func() {}
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env)+2)
+	hasUserProfile := false
+	hasHome := false
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			out = append(out, kv)
+			continue
+		}
+		k := kv[:eq]
+		if strings.EqualFold(k, "USERPROFILE") {
+			out = append(out, k+"="+tmpHome)
+			hasUserProfile = true
+		} else if strings.EqualFold(k, "HOME") {
+			out = append(out, k+"="+tmpHome)
+			hasHome = true
+		} else {
+			out = append(out, kv)
+		}
+	}
+	if !hasUserProfile {
+		out = append(out, "USERPROFILE="+tmpHome)
+	}
+	if !hasHome {
+		out = append(out, "HOME="+tmpHome)
+	}
+	return out, func() { _ = os.RemoveAll(tmpHome) }
+}
+
 func runOfficialAgyPromptWithOptions(ctx context.Context, agyPath, prompt string, opts HelperAIOptions) (string, error) {
 	payload, err := json.Marshal(map[string]any{
 		"event":   "user",
@@ -124,6 +162,10 @@ func runOfficialAgyPromptWithOptions(ctx context.Context, agyPath, prompt string
 	cmd := exec.CommandContext(ctx, agyPath, args...)
 	if validWorkDir != "" {
 		cmd.Dir = validWorkDir
+	}
+	if isoEnv, cleanup := agyIsolatedMCPEnv(); len(isoEnv) > 0 {
+		cmd.Env = isoEnv
+		defer cleanup()
 	}
 	cmd.Stdin = bytes.NewReader(append(payload, '\n'))
 	var stderrBuf bytes.Buffer

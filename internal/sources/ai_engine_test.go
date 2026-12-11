@@ -155,4 +155,26 @@ func TestOfficialAgyArgsAvoidsModelEffortConflictAndMountsAddDirs(t *testing.T) 
 	if !slices.Contains(argsBase, "--effort") || !slices.Contains(argsBase, "high") {
 		t.Fatalf("expected explicit --effort high for base model, got %v", argsBase)
 	}
+
+	// 3. agyIsolatedMCPEnv isolates USERPROFILE/HOME into a clean temp dir and cleans it up.
+	isoEnv, cleanup := agyIsolatedMCPEnv()
+	defer cleanup()
+	if len(isoEnv) == 0 {
+		t.Fatalf("expected non-empty agyIsolatedMCPEnv")
+	}
+	foundIso := false
+	for _, kv := range isoEnv {
+		if strings.HasPrefix(strings.ToUpper(kv), "USERPROFILE=") && strings.Contains(kv, "starhelm-agy-iso-") {
+			foundIso = true
+		}
+	}
+	if !foundIso {
+		t.Fatalf("expected USERPROFILE isolated to temp dir in agyIsolatedMCPEnv")
+	}
+
+	// 4. extractConciseCLIError surfaces real actionable CLI error line instead of bare exit status 1.
+	gotErr := extractConciseCLIError("some info\nError: Authentication required. Please run 'agent login' first.\n")
+	if !strings.Contains(gotErr, "Authentication required") {
+		t.Fatalf("expected concise auth error, got %q", gotErr)
+	}
 }

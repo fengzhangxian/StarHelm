@@ -1858,6 +1858,7 @@
       return hostSt.subAgents.map(a => ({
         id: String(a.id || '').trim(),
         name: String(a.name || a.id || '').trim(),
+        driver: String(a.driver || '').trim(),
         default: Boolean(a.default),
         defaultModel: String(a.defaultModel || '').trim(),
         availableModels: Array.isArray(a.availableModels) ? a.availableModels : [],
@@ -1897,6 +1898,15 @@
       const target = String(subAgentId || ov?.defaultSubAgent || '').trim().toLowerCase();
       const hit = (target && subs.find(a => a.id.toLowerCase() === target)) || subs.find(a => a.default) || subs[0];
       if (hit) {
+        // Prefer the direct probed station's live availableModels first (avoids stale model slugs like gemini-3.8-flash-high).
+        const driverLow = String(hit.driver || hit.id || '').toLowerCase();
+        const directId = (driverLow === 'antigravity' || driverLow === 'agy')
+          ? 'agy'
+          : ((driverLow === 'claude' || driverLow === 'claudeagent') ? 'claude' : driverLow);
+        const directSt = stations.find(s => s && String(s.id) === directId);
+        if (Array.isArray(directSt?.availableModels) && directSt.availableModels.length) {
+          directSt.availableModels.forEach(pushM);
+        }
         if (hit.defaultModel) pushM(hit.defaultModel);
         (hit.availableModels || []).forEach(pushM);
       }
@@ -2597,7 +2607,6 @@
         effort: S.splitEffort || '',
       });
       if (S.splitSeq !== seq) return;
-      S.splitProposal = prop;
       S.splitMode = prop?.mode || mode || 'requirement';
       if (prop?.projectRuleKey) S.splitProjectRuleKey = prop.projectRuleKey;
       const nextItems = (prop?.items || []).map(it => {
@@ -2628,19 +2637,32 @@
           workitemTypeName: it.workitemTypeName || '',
         };
       });
-      S.splitItems = nextItems;
-      if (freshReset || !Array.isArray(S.splitHistory)) {
-        S.splitHistory = [];
+      const isAiFallback = Boolean(useAi && Array.isArray(prop?.warnings) && prop.warnings.some(w => /已自动回退为内置规则/.test(String(w || ''))));
+      if (isAiFallback && !freshReset && S.splitItems.length > 0) {
+        // Keep existing good draft items intact on follow-up AI failure; surface the warning and preserve prompt for instant retry.
+        S.splitProposal = {
+          ...(S.splitProposal || {}),
+          warnings: prop.warnings,
+        };
+        toast(prop.warnings[0] || 'AI 调整未成功，已保留上一轮拆单结果', 'warn');
+      } else {
+        S.splitProposal = prop;
+        S.splitItems = nextItems;
+        if (!isAiFallback) {
+          if (freshReset || !Array.isArray(S.splitHistory)) {
+            S.splitHistory = [];
+          }
+          S.splitHistory.push({
+            round: S.splitHistory.length + 1,
+            prompt: usedPrompt,
+            proposal: { ...prop },
+            items: cloneSplitItemsSnapshot(nextItems),
+          });
+          if (S.splitHistory.length > 10) S.splitHistory = S.splitHistory.slice(-10);
+          // Clear prompt box after a real AI/rule round so user can immediately enter the next follow-up.
+          S.splitExtraPrompt = '';
+        }
       }
-      S.splitHistory.push({
-        round: S.splitHistory.length + 1,
-        prompt: usedPrompt,
-        proposal: { ...prop },
-        items: cloneSplitItemsSnapshot(nextItems),
-      });
-      if (S.splitHistory.length > 10) S.splitHistory = S.splitHistory.slice(-10);
-      // Clear prompt box after applying so user can immediately enter the next follow-up adjustment.
-      S.splitExtraPrompt = '';
       saveSplitDraftForCurrentTask();
     } catch (err) {
       if (S.splitSeq === seq) {

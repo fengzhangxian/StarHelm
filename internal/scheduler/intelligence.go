@@ -1072,12 +1072,15 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 			if effort != "low" && effort != "medium" && effort != "high" {
 				effort = ""
 			}
-			timeout := 50 * time.Second
+			timeout := 60 * time.Second
 			if allowReadOnlyTools {
-				timeout = 95 * time.Second
+				timeout = 150 * time.Second
 			}
-			if effort == "high" && timeout < 120*time.Second {
-				timeout = 120 * time.Second
+			modelLow := strings.ToLower(strings.TrimSpace(opts.Model))
+			if effort == "high" || strings.HasSuffix(modelLow, "-high") || strings.HasSuffix(modelLow, "-xhigh") || strings.HasSuffix(modelLow, "-max") {
+				if timeout < 180*time.Second {
+					timeout = 180 * time.Second
+				}
 			}
 			raw, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, sources.HelperAIOptions{
 				PreferredEngine:    prefStation,

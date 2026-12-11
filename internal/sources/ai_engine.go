@@ -297,15 +297,31 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			return "", "", nil
 		}
 
+		// Resolve a raw sub-agent ID/driver (including custom aliases like T3 Code's "magpie" whose Driver is "claudeAgent").
+		resolveSubID := func(raw string) string {
+			clean := strings.TrimSpace(raw)
+			if clean == "" {
+				return ""
+			}
+			for _, sa := range st.SubAgents {
+				if strings.EqualFold(strings.TrimSpace(sa.ID), clean) || strings.EqualFold(strings.TrimSpace(sa.Name), clean) {
+					if k := normKind(firstNonEmptyStr(sa.Driver, sa.ID)); k != "" {
+						return k
+					}
+				}
+			}
+			return normKind(clean)
+		}
+
 		// 1. Explicit SubAgent choice from caller
-		if want := normKind(opts.SubAgent); want != "" {
+		if want := resolveSubID(opts.SubAgent); want != "" {
 			if k, d, fn := tryKind(want); fn != nil {
 				return k, d, fn
 			}
 		}
 		// 2. Configured station override DefaultSubAgent
 		if ov, ok := cfg.StationOverrides[hostID]; ok {
-			if want := normKind(ov.DefaultSubAgent); want != "" {
+			if want := resolveSubID(ov.DefaultSubAgent); want != "" {
 				if k, d, fn := tryKind(want); fn != nil {
 					return k, d, fn
 				}
@@ -565,7 +581,33 @@ func runCodexHeadlessPromptWithOptions(ctx context.Context, codexPath, prompt st
 			return "", err2
 		}
 	}
-	return strings.TrimSpace(string(out)), err
+	if err != nil {
+		if msg := extractConciseCLIError(stderrBuf.String()); msg != "" {
+			return "", errors.New(msg)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func extractConciseCLIError(stderr string) string {
+	lines := strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if ln == "" {
+			continue
+		}
+		low := strings.ToLower(ln)
+		if strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "denied") || strings.Contains(low, "auth") || strings.Contains(low, "invalid") || strings.Contains(low, "rejected") {
+			return ln
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if ln := strings.TrimSpace(lines[i]); ln != "" {
+			return ln
+		}
+	}
+	return ""
 }
 
 func runCursorHeadlessPrompt(ctx context.Context, cursorPath, prompt string) (string, error) {
@@ -581,19 +623,45 @@ func runCursorHeadlessPromptWithOptions(ctx context.Context, cursorPath, prompt 
 	if wd == "" && opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
 		wd = strings.TrimSpace(opts.AddDirs[0])
 	}
+	validWorkDir := ""
 	if wd != "" {
 		if fi, err := os.Stat(wd); err == nil && fi.IsDir() {
-			args = append(args, "--workspace", wd)
+			validWorkDir = wd
+			args = append(args, "--workspace", validWorkDir)
+		}
+	}
+	if opts.AllowReadOnlyTools && len(opts.AddDirs) > 0 {
+		seenDir := map[string]bool{}
+		if validWorkDir != "" {
+			seenDir[strings.ToLower(validWorkDir)] = true
+		}
+		for _, d := range opts.AddDirs {
+			d = strings.TrimSpace(d)
+			if d == "" || seenDir[strings.ToLower(d)] {
+				continue
+			}
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+				seenDir[strings.ToLower(d)] = true
+				args = append(args, "--add-dir", d)
+			}
 		}
 	}
 	cmd := agents.BuildCursorCommand(ctx, cursorPath, args...)
-	if wd != "" {
-		cmd.Dir = wd
+	if validWorkDir != "" {
+		cmd.Dir = validWorkDir
 	}
 	cmd.Stdin = strings.NewReader(prompt)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	sysutil.ConfigureCmdLifecycle(cmd)
 	out, err := cmd.Output()
-	return strings.TrimSpace(string(out)), err
+	if err != nil {
+		if msg := extractConciseCLIError(stderrBuf.String()); msg != "" {
+			return "", errors.New(msg)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func runDeepSeekHarnessPrompt(ctx context.Context, dshPath string, ov domain.StationOverride, prompt string) (string, error) {
