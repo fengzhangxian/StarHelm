@@ -877,7 +877,7 @@ func TestPrepareTaskSplitAndLockedRolesWithAttachments(t *testing.T) {
 	prompt := intelBuildSplitPromptWithOptions(parent, "requirement", domain.DefaultSettings(), sources.YunxiaoSplitContext{CurrentUserName: "冯彰显"}, domain.SplitProposalOptions{
 		ExtraPrompt: "仅后端与算法配合，APP 不改",
 		InspectCode: true,
-	}, []string{"backend_self", "algorithm"}, files, true, true)
+	}, []string{"backend_self", "algorithm"}, files, "纯服务端透传不拆 APP", []string{"- 需求「首页推荐接入」→ 最终拆为：[后端（自己）/冯彰显] 推荐透传"}, true, true)
 	for _, want := range []string{
 		"仅后端与算法配合，APP 不改",
 		"已锁定涉及端",
@@ -886,10 +886,147 @@ func TestPrepareTaskSplitAndLockedRolesWithAttachments(t *testing.T) {
 		"wireframe.png",
 		"只读代码查证模式",
 		"冯彰显",
+		"纯服务端透传不拆 APP",
+		"同项目历史真实拆单参考",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("expected split prompt to contain %q", want)
 		}
+	}
+}
+
+func TestSplitProjectRulesHistoryExamplesLockedMergeAndContradictionAudit(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "SPLIT_RULES.md"), []byte("仓库约定：bffoona 兼容改动不拆 APP。"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	attPath := filepath.Join(t.TempDir(), "prd.md")
+	if err := os.WriteFile(attPath, []byte("PRD 摘要"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mockYX := &mockReqSplitAdapter{}
+	sched := New(st, probe.New(), sources.NewSyncer(st, mockYX), agents.NewRegistry(), nil, nil)
+	_, _ = st.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		cur.Repos = []domain.RepoEntry{{Name: "bffoona", Path: repoDir, Default: true}}
+		return nil
+	})
+
+	// 1. Save project split rules & seed historical splits + "不拆" case in same project.
+	if saved, err := sched.SaveSplitProjectRules(ctx, "proj_1", "纯后端透传策略一律不拆 APP；算法改动指派欧阳文。"); err != nil || saved == "" {
+		t.Fatalf("SaveSplitProjectRules failed: saved=%q err=%v", saved, err)
+	}
+	now := time.Now().UTC()
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:              "tsk_hist_1",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "yx_hist_1",
+		SourceProjectID: "proj_1",
+		SourceProject:   "APP & Darwin",
+		Title:           "首页社区推荐流接入刷新参数",
+		Status:          domain.StatusDone,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "c1", Role: "backend_self", RoleLabel: "后端（自己）", AssigneeName: "冯彰显", Title: "后端透传 refresh 参数"},
+			{ID: "c2", Role: "algorithm", RoleLabel: "算法支持", AssigneeName: "欧阳文", Title: "算法支持活动刷新策略"},
+		},
+		UpdatedAt: now.Add(-2 * time.Hour),
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:              "tsk_hist_2",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "yx_hist_2",
+		SourceProjectID: "proj_1",
+		SourceProject:   "APP & Darwin",
+		Title:           "社区标签顺序微调",
+		Status:          domain.StatusDone,
+		SplitReviewed:   true,
+		SplitReviewNote: "纯后端配置，不拆",
+		UpdatedAt:       now.Add(-1 * time.Hour),
+	})
+	parent := domain.Task{
+		ID:              "tsk_cur_1",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "yx_cur_1",
+		SourceProjectID: "proj_1",
+		SourceProject:   "APP & Darwin",
+		SourceCategory:  "需求",
+		Title:           "首页社区设置的活动标签下也需接入刷新推荐",
+		Status:          domain.StatusInbox,
+		SourceMedia: []domain.SourceMedia{
+			{ID: "m1", Name: "prd.md", LocalPath: attPath, Source: "yunxiao"},
+		},
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+
+	prep, err := sched.PrepareTaskSplit(ctx, parent.ID, "requirement")
+	if err != nil {
+		t.Fatalf("PrepareTaskSplit: %v", err)
+	}
+	if !strings.Contains(prep.ProjectSplitRules, "纯后端透传策略一律不拆 APP") {
+		t.Fatalf("expected persisted ProjectSplitRules, got %q", prep.ProjectSplitRules)
+	}
+	if prep.HistoryMatchCount != 2 {
+		t.Fatalf("expected 2 historical split examples, got %d", prep.HistoryMatchCount)
+	}
+	if len(prep.AutoRefFiles) != 1 || prep.AutoRefFiles[0].Name != "prd.md" {
+		t.Fatalf("expected auto-discovered remote media file prd.md, got %+v", prep.AutoRefFiles)
+	}
+	cfgNow, _ := st.LoadSettings(ctx)
+	_, _, combinedRules := intelResolveProjectSplitRules(parent, cfgNow, sources.YunxiaoSplitContext{ProjectID: "proj_1"}, repoDir, "")
+	if !strings.Contains(combinedRules, "纯后端透传策略一律不拆 APP") || !strings.Contains(combinedRules, "bffoona 兼容改动不拆 APP") {
+		t.Fatalf("expected combined rules to include both project rules and SPLIT_RULES.md, got %q", combinedRules)
+	}
+
+	// 2. Locked draft item preservation during incremental re-split.
+	prop := domain.SubtaskSplitProposal{
+		Engine: "Claude Code",
+		Items: []domain.SubtaskSplitItem{
+			{Role: "algorithm", Title: "算法-支持活动标签刷新", Description: "新增活动场景入参", Rationale: "算法侧需区分活动流", DependsOnIndex: -1},
+		},
+	}
+	lockedDraft := []domain.SubtaskSplitItem{
+		{Role: "backend_self", Title: "后端-我已改好的锁定标题", Description: "我手写的精确描述", AssigneeID: "u_me", AssigneeName: "冯彰显", Locked: true, DependsOnIndex: -1},
+		{Role: "app", Title: "旧草稿未锁定项", Description: "应该被替换", Locked: false, DependsOnIndex: 0},
+	}
+	intelMergeLockedDraftItems(&prop, lockedDraft)
+	if len(prop.Items) != 2 || !prop.Items[0].Locked || prop.Items[0].Title != "后端-我已改好的锁定标题" || prop.Items[0].Description != "我手写的精确描述" {
+		t.Fatalf("expected locked draft item preserved verbatim + new algorithm item kept, got %+v", prop.Items)
+	}
+
+	// 3. Self-contradiction & low-confidence audit catches exact screenshot contradiction (#1 says 前端无需额外适配 while #2 splits APP).
+	badProp := domain.SubtaskSplitProposal{
+		Engine: "Claude Code",
+		Items: []domain.SubtaskSplitItem{
+			{
+				Role:        "backend_self",
+				Title:       "社区-活动标签接入刷新推荐",
+				Description: "活动标签推荐流接上刷新逻辑。",
+				Acceptance:  "接口返回结构不变，前端无需额外适配字段。",
+				Rationale:   "bffoona 活动接口未透传 refresh",
+			},
+			{
+				Role:        "app",
+				Title:       "APP-首页活动标签下拉刷新走推荐刷新",
+				Description: "下拉刷新带上 refresh 参数",
+				Rationale:   "", // missing evidence in code-inspected mode
+			},
+		},
+	}
+	intelValidateSplitProposal(&badProp, true)
+	if len(badProp.Warnings) == 0 || !strings.Contains(badProp.Warnings[0], "自检发现矛盾") {
+		t.Fatalf("expected self-contradiction warning on proposal, got %+v", badProp.Warnings)
+	}
+	if !strings.Contains(badProp.Items[1].Warning, "矛盾") {
+		t.Fatalf("expected contradiction warning attached to conflicting APP item #2, got %q", badProp.Items[1].Warning)
 	}
 }
 

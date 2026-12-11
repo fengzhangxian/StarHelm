@@ -172,9 +172,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				f := next.EffectiveFeatures()
 				next.Features = &f
 			}
-			// Preserve remembered per-role split assignees when saving unrelated settings tabs
+			// Preserve remembered per-role split assignees & split boundary rules when saving unrelated settings tabs
 			if next.SplitRoleAssignees == nil && len(cur.SplitRoleAssignees) > 0 {
 				next.SplitRoleAssignees = cur.SplitRoleAssignees
+			}
+			if next.SplitProjectRules == nil && len(cur.SplitProjectRules) > 0 {
+				next.SplitProjectRules = cur.SplitProjectRules
+			}
+			if strings.TrimSpace(next.SplitGlobalRules) == "" && strings.TrimSpace(cur.SplitGlobalRules) != "" {
+				next.SplitGlobalRules = cur.SplitGlobalRules
 			}
 			// Never allow disabling all station capabilities when no custom agents are configured (prevents 0-station lockout).
 			if !next.Features.CloudAIStation && !next.Features.CLIStations && len(next.CustomAgents) == 0 {
@@ -2431,14 +2437,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "splitTaskProposal":
 		var p struct {
-			TaskID      string   `json:"taskId"`
-			UseAI       *bool    `json:"useAi"`
-			Mode        string   `json:"mode"`
-			ExtraPrompt string   `json:"extraPrompt"`
-			LockedRoles []string `json:"lockedRoles"`
-			InspectCode bool     `json:"inspectCode"`
-			RepoPath    string   `json:"repoPath"`
-			FilePaths   []string `json:"filePaths"`
+			TaskID       string                    `json:"taskId"`
+			UseAI        *bool                     `json:"useAi"`
+			Mode         string                    `json:"mode"`
+			ExtraPrompt  string                    `json:"extraPrompt"`
+			LockedRoles  []string                  `json:"lockedRoles"`
+			InspectCode  bool                      `json:"inspectCode"`
+			RepoPath     string                    `json:"repoPath"`
+			FilePaths    []string                  `json:"filePaths"`
+			DraftItems   []domain.SubtaskSplitItem `json:"draftItems"`
+			ProjectRules string                    `json:"projectRules"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2448,13 +2456,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			useAI = *p.UseAI
 		}
 		return s.sched.SplitTaskProposalWithOptions(ctx, p.TaskID, domain.SplitProposalOptions{
-			UseAI:       useAI,
-			Mode:        p.Mode,
-			ExtraPrompt: p.ExtraPrompt,
-			LockedRoles: p.LockedRoles,
-			InspectCode: p.InspectCode,
-			RepoPath:    p.RepoPath,
-			FilePaths:   p.FilePaths,
+			UseAI:        useAI,
+			Mode:         p.Mode,
+			ExtraPrompt:  p.ExtraPrompt,
+			LockedRoles:  p.LockedRoles,
+			InspectCode:  p.InspectCode,
+			RepoPath:     p.RepoPath,
+			FilePaths:    p.FilePaths,
+			DraftItems:   p.DraftItems,
+			ProjectRules: p.ProjectRules,
 		})
 
 	case "applyTaskSplit":
@@ -2550,6 +2560,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"savedRoleAssignees": saved, "snapshot": snap}, nil
+
+	case "saveSplitProjectRules":
+		var p struct {
+			ProjectKey string `json:"projectKey"`
+			Rules      string `json:"rules"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		savedRules, err := s.sched.SaveSplitProjectRules(ctx, p.ProjectKey, p.Rules)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"projectKey": strings.TrimSpace(p.ProjectKey), "rules": savedRules, "snapshot": snap}, nil
 
 	case "setTaskSplitReviewed":
 		var p struct {

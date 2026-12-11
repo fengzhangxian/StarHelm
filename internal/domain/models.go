@@ -642,6 +642,8 @@ type AppSettings struct {
 	YunxiaoSyncIntervalSec int                         `json:"yunxiaoSyncIntervalSec"` // 15=real-time, 30, 60, 300, 900, 0=manual
 	YunxiaoTwoWaySync      bool                        `json:"yunxiaoTwoWaySync"`
 	SplitRoleAssignees     map[string]SplitRoleAssignee `json:"splitRoleAssignees,omitempty"` // role -> default Yunxiao assignee
+	SplitGlobalRules       string                       `json:"splitGlobalRules,omitempty"`   // global team architecture & split boundary rules
+	SplitProjectRules      map[string]string            `json:"splitProjectRules,omitempty"`  // projectKey (ID or Name) -> per-project split boundary rules
 
 	DidaEndpoint         string                        `json:"didaEndpoint,omitempty"`
 	DidaAuthMode         string                        `json:"didaAuthMode,omitempty"` // oauth | token | local_mcp
@@ -1508,6 +1510,8 @@ type SubtaskSplitItem struct {
 	RoleLabel        string `json:"roleLabel,omitempty"`
 	ServiceName      string `json:"serviceName,omitempty"`
 	Rationale        string `json:"rationale,omitempty"`
+	Warning          string `json:"warning,omitempty"`          // self-contradiction or low-confidence check warning
+	Locked           bool   `json:"locked,omitempty"`           // user-locked draft item preserved verbatim during incremental re-split
 	OwnerScope       string `json:"ownerScope,omitempty"`       // "self" | "other"
 	AssigneeID       string `json:"assigneeId,omitempty"`
 	AssigneeName     string `json:"assigneeName,omitempty"`
@@ -1518,15 +1522,26 @@ type SubtaskSplitItem struct {
 	WorkitemTypeName string `json:"workitemTypeName,omitempty"`
 }
 
+// SplitRefFile describes an auto-discovered or user-attached local reference file/screenshot for task splitting.
+type SplitRefFile struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	StoredPath string `json:"storedPath"`
+	IsImage    bool   `json:"isImage,omitempty"`
+	Source     string `json:"source,omitempty"` // attachment | yunxiao | dida365 | dingtalk
+}
+
 // SplitProposalOptions configures AI/rule task splitting with optional user guidance, role locks, files, and read-only code inspection.
 type SplitProposalOptions struct {
-	UseAI       bool     `json:"useAi"`
-	Mode        string   `json:"mode,omitempty"`        // "requirement" | "steps"
-	ExtraPrompt string   `json:"extraPrompt,omitempty"` // user-provided context, boundaries, or correction guidance
-	LockedRoles []string `json:"lockedRoles,omitempty"` // when non-empty, strictly constrain output to these roles
-	InspectCode bool     `json:"inspectCode,omitempty"` // allow read-only codebase inspection (Read/Grep/Glob) before splitting
-	RepoPath    string   `json:"repoPath,omitempty"`    // optional target code repository for read-only inspection
-	FilePaths   []string `json:"filePaths,omitempty"`   // optional local files/screenshots attached for split analysis
+	UseAI        bool               `json:"useAi"`
+	Mode         string             `json:"mode,omitempty"`        // "requirement" | "steps"
+	ExtraPrompt  string             `json:"extraPrompt,omitempty"` // user-provided context, boundaries, or correction guidance
+	LockedRoles  []string           `json:"lockedRoles,omitempty"` // when non-empty, strictly constrain output to these roles
+	InspectCode  bool               `json:"inspectCode,omitempty"` // allow read-only codebase inspection (Read/Grep/Glob) before splitting
+	RepoPath     string             `json:"repoPath,omitempty"`    // optional target code repository for read-only inspection
+	FilePaths    []string           `json:"filePaths,omitempty"`   // optional local files/screenshots attached for split analysis
+	DraftItems   []SubtaskSplitItem `json:"draftItems,omitempty"`  // existing draft items for incremental refinement & locked-item preservation
+	ProjectRules string             `json:"projectRules,omitempty"` // optional inline override of project split boundary rules
 }
 
 // SubtaskSplitProposal holds an AI-generated split plan for a coarse task or product requirement.
@@ -1535,9 +1550,15 @@ type SubtaskSplitProposal struct {
 	Mode               string                         `json:"mode,omitempty"` // "requirement" | "steps"
 	Items              []SubtaskSplitItem             `json:"items"`
 	Rationale          string                         `json:"rationale,omitempty"`
+	Warnings           []string                       `json:"warnings,omitempty"`
 	Engine             string                         `json:"engine"`
 	RepoPath           string                         `json:"repoPath,omitempty"`
 	CodeInspected      bool                           `json:"codeInspected,omitempty"`
+	SyncedCommentCount int                            `json:"syncedCommentCount,omitempty"`
+	AutoRefFiles       []SplitRefFile                 `json:"autoRefFiles,omitempty"`
+	ProjectRuleKey     string                         `json:"projectRuleKey,omitempty"`
+	ProjectSplitRules  string                         `json:"projectSplitRules,omitempty"`
+	HistoryMatchCount  int                            `json:"historyMatchCount,omitempty"`
 	CanCreateYunxiao   bool                           `json:"canCreateYunxiao,omitempty"`
 	YunxiaoOrgID       string                         `json:"yunxiaoOrgId,omitempty"`
 	YunxiaoProjectID   string                         `json:"yunxiaoProjectId,omitempty"`

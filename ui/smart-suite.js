@@ -190,6 +190,10 @@
     splitInspectCode: true,
     splitRepoPath: '',
     splitFiles: [],
+    splitRemovedFilePaths: [],
+    splitRulesOpen: false,
+    splitProjectRuleKey: '',
+    splitProjectRulesDraft: '',
     splitDrafts: Object.create(null),
     splitRefreshing: Object.create(null),
 
@@ -1799,6 +1803,9 @@
       inspectCode: Boolean(S.splitInspectCode),
       repoPath: S.splitRepoPath || '',
       files: [...(S.splitFiles || [])],
+      removedFilePaths: [...(S.splitRemovedFilePaths || [])],
+      projectRuleKey: S.splitProjectRuleKey || '',
+      projectRulesDraft: S.splitProjectRulesDraft || '',
     };
   }
 
@@ -1885,14 +1892,17 @@
     const lockedSet = new Set(S.splitLockedRoles || []);
     const hasResults = S.splitItems.length > 0;
 
+    const syncMetaParts = [`成员 ${members.length} 人`];
+    if (prop?.syncedCommentCount > 0) syncMetaParts.push(`已同步 ${prop.syncedCommentCount} 条评论`);
+    if (prop?.historyMatchCount > 0) syncMetaParts.push(`参考 ${prop.historyMatchCount} 条历史拆单`);
     const yxBanner = isReqMode
       ? (canYX
         ? `<div class="sm-split-yx-bar">
             <span class="sm-badge-pill ok">云效同项目直连</span>
-            <span>目标项目：<strong>${esc(prop.yunxiaoProjectName || t?.sourceProject || '默认项目')}</strong> · 成员 ${members.length} 人</span>
+            <span>目标项目：<strong>${esc(prop.yunxiaoProjectName || t?.sourceProject || '默认项目')}</strong> · ${esc(syncMetaParts.join(' · '))}</span>
           </div>`
         : (S.splitPreparing
-          ? `<div class="sm-split-yx-bar is-muted"><span class="sm-badge-pill">同步中</span><span>正在拉取云效项目成员与工作项类型…</span></div>`
+          ? `<div class="sm-split-yx-bar is-muted"><span class="sm-badge-pill">同步中</span><span>正在拉取云效成员、最新评论与附件…</span></div>`
           : `<div class="sm-split-yx-bar is-muted">
               <span class="sm-badge-pill">本地拆解</span>
               <span>当前未连接云效，子任务将创建在星舵本地。</span>
@@ -1941,6 +1951,18 @@
         </div>`
       : '';
 
+    const hasRulesSaved = Boolean(String(S.splitProjectRulesDraft || '').trim());
+    const rulesDrawerHtml = S.splitRulesOpen
+      ? `<div class="sm-split-rules-box">
+          <div class="sm-split-rules-hd">
+            <span>项目端与服务分工规则（${esc(prop?.yunxiaoProjectName || t?.sourceProject || '全局')}）</span>
+            <button type="button" class="btn sm-mini-btn" data-sm-split-save-rules="1">保存规则</button>
+          </div>
+          <textarea class="native-ta sm-split-rules-ta" rows="3" data-sm-split-rules-input="1" placeholder="例：\n- 仅新增页面/UI交互或不兼容入参时拆 APP；纯服务端透传不拆 APP\n- bffoona / appmng 归自己；算法推荐策略归欧阳文">${esc(S.splitProjectRulesDraft || '')}</textarea>
+        </div>`
+      : '';
+
+    const lockedItemCount = S.splitItems.filter(it => it.locked).length;
     const composerHtml = `
       <div class="sm-split-composer" data-sm-split-dropzone="1">
         ${isReqMode ? `
@@ -1952,12 +1974,14 @@
             ${lockedSet.size > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-lock-clear="1"${S.splitLoading ? ' disabled' : ''}>自动判断</button>` : '<span class="sm-muted" style="font-size:11px">未选则由 AI 判断</span>'}
           </div>
         </div>` : ''}
-        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="2" data-sm-split-extra-prompt="1" placeholder="补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件）"${S.splitLoading ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
+        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="2" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入微调/纠偏要求（已锁定子单会原样保留，支持粘贴截图或拖入文件）' : '补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件）'}"${S.splitLoading ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
         ${filesHtml}
+        ${rulesDrawerHtml}
         <div class="sm-split-composer-bar">
           <div class="sm-split-composer-left">
             <input type="file" id="smSplitFilePicker" multiple style="display:none" />
             <button type="button" class="btn sm-mini-btn" data-sm-split-pick-file="1"${S.splitLoading ? ' disabled' : ''}>📎 文件 / 截图</button>
+            <button type="button" class="btn sm-mini-btn${S.splitRulesOpen ? ' active' : ''}" data-sm-split-toggle-rules="1" title="配置当前项目的团队分工与拆单红线"${S.splitLoading ? ' disabled' : ''}>${hasRulesSaved ? '<i class="s-dot ok" style="margin-right:4px"></i>' : ''}分工规则</button>
             ${hasRepos ? `
             <label class="sm-split-chk" title="拆单前只读检索本地代码核实接口与调用链，不修改代码">
               <input type="checkbox" data-sm-split-inspect-code="1"${S.splitInspectCode ? ' checked' : ''}${S.splitLoading ? ' disabled' : ''} />
@@ -1967,7 +1991,7 @@
           </div>
           <div class="sm-split-composer-right">
             <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule" title="按规则快速拆解"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.zap}<span>规则拆</span></button>
-            <button type="button" class="btn primary sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>${S.splitLoading ? '拆解中…' : (hasResults ? 'AI 重拆' : '开始 AI 拆单')}</span></button>
+            <button type="button" class="btn primary sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>${S.splitLoading ? '拆解中…' : (hasResults ? (lockedItemCount > 0 ? `增量重拆 (保 ${lockedItemCount} 条)` : 'AI 重拆') : '开始 AI 拆单')}</span></button>
           </div>
         </div>
       </div>`;
@@ -1989,8 +2013,13 @@
           </div>`
         : '';
 
+      const auditWarningsHtml = Array.isArray(prop?.warnings) && prop.warnings.length
+        ? `<div class="sm-split-audit-strip">${prop.warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>`
+        : '';
+
       resultsHtml = `
         ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc(prop.engine || 'AI')}${prop.codeInspected ? ' · 已查代码' : ''})</span></div>` : ''}
+        ${auditWarningsHtml}
         ${selfOnlyBanner}
         <div class="sm-split-list">
           ${S.splitItems.map((it, idx) => {
@@ -2003,7 +2032,7 @@
             const warnCycle = stats.cycleSet.has(idx);
             const totalRows = S.splitItems.length;
             return `
-            <div class="sm-split-item is-role-${rm.tone}" data-sm-split-row="${idx}">
+            <div class="sm-split-item is-role-${rm.tone}${it.locked ? ' is-locked' : ''}" data-sm-split-row="${idx}">
               <div class="sm-split-row-top">
                 <span class="sm-badge-pill accent">#${idx + 1}</span>
                 ${isReqMode ? `
@@ -2016,6 +2045,7 @@
                   <option value="-1"${Number(it.dependsOnIndex) < 0 ? ' selected' : ''}>无前置依赖</option>
                   ${S.splitItems.map((otherIt, j) => j === idx ? '' : `<option value="${j}"${Number(it.dependsOnIndex) === j ? ' selected' : ''}>${esc(formatSplitDepOptionLabel(otherIt, j, false))}</option>`).join('')}
                 </select>` : ''}
+                <button type="button" class="sm-split-lock-btn${it.locked ? ' is-locked' : ''}" data-sm-split-lock-item="${idx}" title="${it.locked ? '已锁定：重拆时原样保留（点击解锁）' : '锁定此条：重拆时原样保留不改写'}">${SM_ICONS.lock}</button>
                 ${totalRows > 1 ? `
                 <div class="sm-split-move-grp">
                   <button type="button" class="sm-split-move-btn" data-sm-split-move="up" data-sm-split-idx="${idx}" title="上移"${idx === 0 ? ' disabled' : ''}>↑</button>
@@ -2059,6 +2089,7 @@
                 </div>
               </div>` : ''}
               ${it.rationale ? `<div class="sm-split-item-evidence">依据：${esc(it.rationale)}</div>` : ''}
+              ${it.warning ? `<div class="sm-split-warn-pill">⚠ ${esc(it.warning)}</div>` : ''}
               ${warnCycle ? `<div class="sm-split-warn-pill">检测到循环依赖：提交时会自动断开环路，建议先调整前置依赖</div>` : ''}
               ${warnUnassigned ? `<div class="sm-split-warn-pill">尚未选择该协作角色的负责人，若直接提交将暂指派给当前账号</div>` : ''}
               <div class="sm-split-field-grp">
@@ -2215,10 +2246,37 @@
       const prep = await callBackend('prepareTaskSplit', { taskId, mode: mode || '' });
       if (S.splitSeq !== seq) return;
       S.splitProposal = S.splitProposal
-        ? { ...S.splitProposal, ...prep, items: S.splitProposal.items, rationale: S.splitProposal.rationale, engine: S.splitProposal.engine, codeInspected: S.splitProposal.codeInspected }
+        ? {
+            ...S.splitProposal,
+            ...prep,
+            items: S.splitProposal.items,
+            rationale: S.splitProposal.rationale,
+            warnings: S.splitProposal.warnings,
+            engine: S.splitProposal.engine,
+            codeInspected: S.splitProposal.codeInspected,
+          }
         : prep;
       if (!S.splitMode && prep?.mode) S.splitMode = prep.mode;
       if (!S.splitRepoPath && prep?.repoPath) S.splitRepoPath = prep.repoPath;
+      if (prep?.projectRuleKey) S.splitProjectRuleKey = prep.projectRuleKey;
+      if (!S.splitProjectRulesDraft && prep?.projectSplitRules) S.splitProjectRulesDraft = prep.projectSplitRules;
+      // Merge newly auto-hydrated Yunxiao/remote attachments unless user explicitly removed them.
+      if (Array.isArray(prep?.autoRefFiles) && prep.autoRefFiles.length) {
+        const existingPaths = new Set((S.splitFiles || []).map(f => String(f.storedPath || '').toLowerCase()));
+        const removedPaths = new Set((S.splitRemovedFilePaths || []).map(p => String(p || '').toLowerCase()));
+        for (const af of prep.autoRefFiles) {
+          const k = String(af.storedPath || '').toLowerCase();
+          if (!k || existingPaths.has(k) || removedPaths.has(k) || S.splitFiles.length >= 12) continue;
+          existingPaths.add(k);
+          S.splitFiles.push({
+            id: af.id || '',
+            name: af.name || '附件',
+            storedPath: af.storedPath,
+            isImage: Boolean(af.isImage),
+            previewUrl: '',
+          });
+        }
+      }
       saveSplitDraftForCurrentTask();
     } catch (err) {
       if (S.splitSeq === seq) {
@@ -2250,11 +2308,14 @@
         inspectCode: Boolean(S.splitInspectCode),
         repoPath: S.splitRepoPath || '',
         filePaths,
+        draftItems: S.splitItems.length ? S.splitItems : [],
+        projectRules: S.splitProjectRulesDraft || '',
       });
       if (S.splitSeq !== seq) return;
       S.splitProposal = prop;
       S.splitMode = prop?.mode || mode || 'requirement';
       if (prop?.repoPath && !S.splitRepoPath) S.splitRepoPath = prop.repoPath;
+      if (prop?.projectRuleKey) S.splitProjectRuleKey = prop.projectRuleKey;
       S.splitItems = (prop?.items || []).map(it => {
         const rm = splitRoleMeta(it.role);
         const ownerScope = it.ownerScope || rm.owner;
@@ -2267,6 +2328,8 @@
           description: it.description || '',
           acceptance: it.acceptance || '',
           rationale: it.rationale || '',
+          warning: it.warning || '',
+          locked: Boolean(it.locked),
           dependsOnIndex: typeof it.dependsOnIndex === 'number' ? it.dependsOnIndex : -1,
           role: rm.value,
           roleLabel: it.roleLabel || rm.label,
@@ -2309,6 +2372,10 @@
       S.splitInspectCode = draft.inspectCode !== false;
       S.splitRepoPath = draft.repoPath || t?.workspacePath || t?.repoPath || '';
       S.splitFiles = Array.isArray(draft.files) ? [...draft.files] : [];
+      S.splitRemovedFilePaths = Array.isArray(draft.removedFilePaths) ? [...draft.removedFilePaths] : [];
+      S.splitProjectRuleKey = draft.projectRuleKey || '';
+      S.splitProjectRulesDraft = draft.projectRulesDraft || '';
+      S.splitRulesOpen = false;
     } else {
       S.splitMode = '';
       S.splitProposal = null;
@@ -2317,6 +2384,10 @@
       S.splitLockedRoles = [];
       S.splitInspectCode = true;
       S.splitRepoPath = t?.workspacePath || t?.repoPath || '';
+      S.splitRemovedFilePaths = [];
+      S.splitProjectRuleKey = '';
+      S.splitProjectRulesDraft = '';
+      S.splitRulesOpen = false;
       S.splitFiles = (Array.isArray(t?.attachments) ? t.attachments : [])
         .filter(a => a && a.storedPath)
         .slice(0, 12)
@@ -4142,7 +4213,43 @@
     if (rmFileBtn) {
       const fIdx = Number(rmFileBtn.dataset.smSplitRmFile);
       if (fIdx >= 0 && fIdx < (S.splitFiles || []).length) {
-        S.splitFiles.splice(fIdx, 1);
+        const [removed] = S.splitFiles.splice(fIdx, 1);
+        if (removed?.storedPath) {
+          S.splitRemovedFilePaths = S.splitRemovedFilePaths || [];
+          S.splitRemovedFilePaths.push(removed.storedPath);
+        }
+        saveSplitDraftForCurrentTask();
+        renderTaskSplitModal();
+      }
+      return;
+    }
+    if (target.closest('[data-sm-split-toggle-rules]')) {
+      S.splitRulesOpen = !S.splitRulesOpen;
+      renderTaskSplitModal();
+      return;
+    }
+    const saveRulesBtn = target.closest('[data-sm-split-save-rules]');
+    if (saveRulesBtn) {
+      const pKey = S.splitProjectRuleKey || S.splitProposal?.projectRuleKey || '__global__';
+      await runGuarded('sm:saveSplitRules:' + pKey, saveRulesBtn, async () => {
+        try {
+          const res = await callBackend('saveSplitProjectRules', { projectKey: pKey, rules: S.splitProjectRulesDraft || '' });
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          if (S.splitProposal) S.splitProposal.projectSplitRules = res?.rules ?? S.splitProjectRulesDraft;
+          saveSplitDraftForCurrentTask();
+          toast('已保存项目拆单分工规则');
+          renderTaskSplitModal();
+        } catch (err) {
+          toast('保存规则失败：' + errMsg(err), 'warn');
+        }
+      }, '保存中…');
+      return;
+    }
+    const lockItemBtn = target.closest('[data-sm-split-lock-item]');
+    if (lockItemBtn) {
+      const idx = Number(lockItemBtn.dataset.smSplitLockItem);
+      if (S.splitItems[idx]) {
+        S.splitItems[idx].locked = !S.splitItems[idx].locked;
         saveSplitDraftForCurrentTask();
         renderTaskSplitModal();
       }
@@ -4907,6 +5014,11 @@
       if (e.isComposing || S.imeComposing) return;
       S.relSearch = t.value;
       rerenderReleaseCenterIfOpen();
+      return;
+    }
+    if (t.matches('[data-sm-split-rules-input]')) {
+      S.splitProjectRulesDraft = t.value;
+      saveSplitDraftForCurrentTask();
       return;
     }
     if (t.matches('[data-sm-split-extra-prompt]')) {

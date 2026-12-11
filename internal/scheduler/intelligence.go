@@ -405,8 +405,71 @@ func (s *Scheduler) SplitTaskProposalWithMode(ctx context.Context, taskID string
 	return s.SplitTaskProposalWithOptions(ctx, taskID, domain.SplitProposalOptions{UseAI: useAI, Mode: mode})
 }
 
-// PrepareTaskSplit loads Yunxiao project/member/type context and default repo path WITHOUT running AI,
-// so the split modal opens immediately and lets the user add guidance, lock roles, or attach files/screenshots first.
+// SaveSplitProjectRules persists per-project (or global) team architecture & split boundary rules.
+func (s *Scheduler) SaveSplitProjectRules(ctx context.Context, projectKey, rules string) (string, error) {
+	key := strings.TrimSpace(projectKey)
+	clean := strings.TrimSpace(rules)
+	_, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		if key == "" || key == "__global__" {
+			cur.SplitGlobalRules = clean
+			return nil
+		}
+		if cur.SplitProjectRules == nil {
+			cur.SplitProjectRules = map[string]string{}
+		}
+		if clean == "" {
+			delete(cur.SplitProjectRules, key)
+		} else {
+			cur.SplitProjectRules[key] = clean
+		}
+		return nil
+	})
+	return clean, err
+}
+
+func intelResolveProjectSplitRules(task domain.Task, cfg domain.AppSettings, yxCtx sources.YunxiaoSplitContext, repoPath, inlineOverride string) (ruleKey, projectRules, combinedForPrompt string) {
+	ruleKey = "__global__"
+	for _, cand := range []string{yxCtx.ProjectID, task.SourceProjectID, yxCtx.ProjectName, task.SourceProject} {
+		if tr := strings.TrimSpace(cand); tr != "" {
+			ruleKey = tr
+			break
+		}
+	}
+	if strings.TrimSpace(inlineOverride) != "" {
+		projectRules = strings.TrimSpace(inlineOverride)
+	} else if ruleKey == "__global__" {
+		projectRules = strings.TrimSpace(cfg.SplitGlobalRules)
+	} else if cfg.SplitProjectRules != nil {
+		if v := strings.TrimSpace(cfg.SplitProjectRules[ruleKey]); v != "" {
+			projectRules = v
+		} else if pName := intelFallbackStr(strings.TrimSpace(yxCtx.ProjectName), strings.TrimSpace(task.SourceProject)); pName != "" {
+			projectRules = strings.TrimSpace(cfg.SplitProjectRules[pName])
+		}
+	}
+
+	var sections []string
+	if projectRules != "" {
+		sections = append(sections, projectRules)
+	}
+	if g := strings.TrimSpace(cfg.SplitGlobalRules); g != "" && ruleKey != "__global__" && g != projectRules {
+		sections = append(sections, g)
+	}
+	if rp := strings.TrimSpace(repoPath); rp != "" {
+		for _, rel := range []string{"SPLIT_RULES.md", filepath.Join(".starhelm", "split-rules.md")} {
+			fp := filepath.Join(rp, rel)
+			if data, err := os.ReadFile(fp); err == nil && len(data) > 0 && utf8.Valid(data) {
+				if txt := strings.TrimSpace(intelTruncateRunes(string(data), 1600)); txt != "" {
+					sections = append(sections, fmt.Sprintf("（来自仓库 %s）\n%s", rel, txt))
+					break
+				}
+			}
+		}
+	}
+	return ruleKey, projectRules, strings.Join(sections, "\n\n")
+}
+
+// PrepareTaskSplit loads Yunxiao project/member/type context, syncs latest comments & remote attachments,
+// resolves project split rules & default repo path WITHOUT running AI, so the split modal opens immediately.
 func (s *Scheduler) PrepareTaskSplit(ctx context.Context, taskID, mode string) (domain.SubtaskSplitProposal, error) {
 	task, err := s.store.GetTask(ctx, strings.TrimSpace(taskID))
 	if err != nil {
@@ -424,18 +487,248 @@ func (s *Scheduler) PrepareTaskSplit(ctx context.Context, taskID, mode string) (
 			mode = "steps"
 		}
 	}
-	var yxCtx sources.YunxiaoSplitContext
+
+	var (
+		yxCtx sources.YunxiaoSplitContext
+		wg    sync.WaitGroup
+	)
 	if s.syncer != nil && cfg.EffectiveFeatures().YunxiaoSource {
-		yxCtx = s.syncer.FetchSplitContext(ctx, cfg, *task)
-		yxCtx.Members = s.mergeLocalSplitMembers(ctx, cfg, *task, yxCtx.Members)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			yxCtx = s.syncer.FetchSplitContext(ctx, cfg, *task)
+			yxCtx.Members = s.mergeLocalSplitMembers(ctx, cfg, *task, yxCtx.Members)
+		}()
 	}
+	// Concurrently pull latest remote comments & attachments (e.g. Yunxiao PRD/screenshots) so AI never splits blind.
+	if s.syncer != nil && task.ExternalID != "" && task.Source != domain.SourceLocal {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			_, _ = s.FetchTaskMeta(mCtx, task.ID, false)
+		}()
+	}
+	wg.Wait()
+
+	// Reload task after FetchTaskMeta so fresh comments and SourceMedia are included.
+	if fresh, fErr := s.store.GetTask(ctx, task.ID); fErr == nil && fresh != nil {
+		task = fresh
+	}
+
+	// Hydrate up to 4 uncached remote media attachments (images/docs) concurrently with a tight 6s budget.
+	if s.syncer != nil && len(task.SourceMedia) > 0 && s.workspace != nil {
+		var toHydrate []domain.SourceMedia
+		for _, m := range task.SourceMedia {
+			if strings.TrimSpace(m.LocalPath) != "" {
+				if fi, stErr := os.Stat(m.LocalPath); stErr == nil && !fi.IsDir() && fi.Size() > 0 {
+					continue
+				}
+			}
+			if m.ID != "" && (m.SizeBytes <= 0 || m.SizeBytes <= 12*1024*1024) {
+				toHydrate = append(toHydrate, m)
+				if len(toHydrate) >= 4 {
+					break
+				}
+			}
+		}
+		if len(toHydrate) > 0 {
+			dlCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			var dlWG sync.WaitGroup
+			for _, m := range toHydrate {
+				dlWG.Add(1)
+				go func(mid string) {
+					defer dlWG.Done()
+					_, _ = s.EnsureSourceMediaLocal(dlCtx, task.ID, mid)
+				}(m.ID)
+			}
+			dlWG.Wait()
+			cancel()
+			if fresh2, fErr := s.store.GetTask(ctx, task.ID); fErr == nil && fresh2 != nil {
+				task = fresh2
+			}
+		}
+	}
+
+	repoPath := intelResolveSplitRepoPath(*task, cfg, "")
+	ruleKey, projRules, _ := intelResolveProjectSplitRules(*task, cfg, yxCtx, repoPath, "")
+	autoFiles := intelBuildSplitAutoRefFiles(*task)
+	histExamples := s.intelFindHistoricalSplitExamples(ctx, *task, 3)
+
 	prop := domain.SubtaskSplitProposal{
-		TaskID:   task.ID,
-		Mode:     mode,
-		RepoPath: intelResolveSplitRepoPath(*task, cfg, ""),
+		TaskID:             task.ID,
+		Mode:               mode,
+		RepoPath:           repoPath,
+		SyncedCommentCount: len(task.Comments),
+		AutoRefFiles:       autoFiles,
+		ProjectRuleKey:     ruleKey,
+		ProjectSplitRules:  projRules,
+		HistoryMatchCount:  len(histExamples),
 	}
 	intelEnrichSplitProposal(&prop, *task, cfg, yxCtx)
 	return prop, nil
+}
+
+func intelBuildSplitAutoRefFiles(task domain.Task) []domain.SplitRefFile {
+	var out []domain.SplitRefFile
+	seen := map[string]bool{}
+	add := func(id, name, path, src string, isImg bool) {
+		p := strings.TrimSpace(path)
+		if p == "" {
+			return
+		}
+		key := strings.ToLower(filepath.Clean(p))
+		if seen[key] {
+			return
+		}
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() || fi.Size() <= 0 {
+			return
+		}
+		seen[key] = true
+		if strings.TrimSpace(name) == "" {
+			name = filepath.Base(p)
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if !isImg {
+			isImg = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".bmp"
+		}
+		out = append(out, domain.SplitRefFile{
+			ID:         id,
+			Name:       name,
+			StoredPath: p,
+			IsImage:    isImg,
+			Source:     src,
+		})
+	}
+	for _, att := range task.Attachments {
+		add(att.ID, att.Name, att.StoredPath, "attachment", strings.HasPrefix(strings.ToLower(att.MimeType), "image/"))
+	}
+	for _, m := range task.SourceMedia {
+		add(m.ID, m.Name, m.LocalPath, intelFallbackStr(m.Source, "remote"), m.Kind == "image" || strings.HasPrefix(strings.ToLower(m.MimeType), "image/"))
+	}
+	if len(out) > 12 {
+		out = out[:12]
+	}
+	return out
+}
+
+// intelFindHistoricalSplitExamples retrieves up to limit most-similar past user-confirmed splits (or "不拆" decisions)
+// from the same project to serve as few-shot calibration examples for the AI.
+func (s *Scheduler) intelFindHistoricalSplitExamples(ctx context.Context, current domain.Task, limit int) []string {
+	if s.store == nil || limit <= 0 {
+		return nil
+	}
+	allTasks, err := s.store.ListTasksLight(ctx)
+	if err != nil || len(allTasks) == 0 {
+		return nil
+	}
+	curProjID := strings.TrimSpace(current.SourceProjectID)
+	curProjName := strings.TrimSpace(current.SourceProject)
+	curTokens := intelSplitKeywordSet(current.Title + "\n" + current.Description)
+
+	type scoredHist struct {
+		task  domain.Task
+		score float64
+	}
+	var cands []scoredHist
+	for _, tk := range allTasks {
+		if tk.ID == current.ID {
+			continue
+		}
+		if len(tk.SplitChildren) == 0 && !tk.SplitReviewed {
+			continue
+		}
+		if curProjID != "" && strings.TrimSpace(tk.SourceProjectID) != "" && strings.TrimSpace(tk.SourceProjectID) != curProjID {
+			continue
+		} else if curProjID == "" && curProjName != "" && strings.TrimSpace(tk.SourceProject) != "" && !strings.EqualFold(strings.TrimSpace(tk.SourceProject), curProjName) {
+			continue
+		}
+		tkTokens := intelSplitKeywordSet(tk.Title + "\n" + tk.Description)
+		overlap := 0
+		for k := range curTokens {
+			if tkTokens[k] {
+				overlap++
+			}
+		}
+		score := 0.0
+		if len(curTokens) > 0 && overlap > 0 {
+			score = float64(overlap) / float64(min(len(curTokens), len(tkTokens)))
+		}
+		cands = append(cands, scoredHist{task: tk, score: score})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].score != cands[j].score {
+			return cands[i].score > cands[j].score
+		}
+		return cands[i].task.UpdatedAt.After(cands[j].task.UpdatedAt)
+	})
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		tk := c.task
+		title := intelTruncateRunes(strings.TrimSpace(tk.Title), 44)
+		if len(tk.SplitChildren) == 0 && tk.SplitReviewed {
+			note := strings.TrimSpace(tk.SplitReviewNote)
+			if note == "" {
+				note = "仅本人单人开发，直接用原需求单"
+			}
+			out = append(out, fmt.Sprintf("- 需求「%s」→ 最终决策：不拆（%s）", title, intelTruncateRunes(note, 50)))
+			continue
+		}
+		var parts []string
+		for _, ch := range tk.SplitChildren {
+			lbl := intelFallbackStr(ch.RoleLabel, intelSplitRoleLabel(ch.Role))
+			owner := ""
+			if strings.TrimSpace(ch.AssigneeName) != "" {
+				owner = "/" + strings.TrimSpace(ch.AssigneeName)
+			}
+			parts = append(parts, fmt.Sprintf("[%s%s] %s", lbl, owner, intelTruncateRunes(strings.TrimSpace(ch.Title), 28)))
+		}
+		out = append(out, fmt.Sprintf("- 需求「%s」→ 最终拆为：%s", title, strings.Join(parts, " + ")))
+	}
+	return out
+}
+
+func intelSplitKeywordSet(text string) map[string]bool {
+	out := map[string]bool{}
+	var hanRun []rune
+	flushHan := func() {
+		if len(hanRun) >= 2 {
+			for i := 0; i < len(hanRun)-1; i++ {
+				out[string(hanRun[i:i+2])] = true
+			}
+		}
+		hanRun = hanRun[:0]
+	}
+	var asciiRun []rune
+	flushASCII := func() {
+		if len(asciiRun) >= 2 {
+			out[strings.ToLower(string(asciiRun))] = true
+		}
+		asciiRun = asciiRun[:0]
+	}
+	for _, r := range text {
+		if unicode.Is(unicode.Han, r) {
+			flushASCII()
+			hanRun = append(hanRun, r)
+		} else if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			flushHan()
+			asciiRun = append(asciiRun, r)
+		} else {
+			flushHan()
+			flushASCII()
+		}
+	}
+	flushHan()
+	flushASCII()
+	return out
 }
 
 // mergeLocalSplitMembers enriches Yunxiao project members with saved role defaults and any colleagues
@@ -554,6 +847,8 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 	}
 
 	repoPath := intelResolveSplitRepoPath(*task, cfg, opts.RepoPath)
+	ruleKey, projRules, combinedRules := intelResolveProjectSplitRules(*task, cfg, yxCtx, repoPath, opts.ProjectRules)
+	histExamples := s.intelFindHistoricalSplitExamples(ctx, *task, 3)
 	splitFiles := intelCollectSplitReferenceFiles(*task, opts.FilePaths)
 	hasVisualOrBinary := false
 	var extraReadDirs []string
@@ -578,7 +873,7 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 	if opts.UseAI {
 		stations := s.intelSnapshotStations()
 		if intelHasReadyAI(cfg, stations) {
-			prompt := intelBuildSplitPromptWithOptions(*task, mode, cfg, yxCtx, opts, lockedRoles, splitFiles, workDir != "", hasVisualOrBinary)
+			prompt := intelBuildSplitPromptWithOptions(*task, mode, cfg, yxCtx, opts, lockedRoles, splitFiles, combinedRules, histExamples, workDir != "", hasVisualOrBinary)
 			sysPrompt := "你是资深研发架构师。你只输出合法 JSON 对象，不输出 Markdown 代码块说明或多余文字。"
 			if mode == "requirement" {
 				sysPrompt = "你是资深技术负责人与研发架构师，擅长结合实际代码和需求文档，将产品需求准确拆解为边界清晰、可独立推进的子任务。只输出严格合法的 JSON 对象，不输出 Markdown 代码块或多余说明。"
@@ -615,10 +910,16 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 	}
 	prop.Mode = mode
 	prop.RepoPath = repoPath
+	prop.SyncedCommentCount = len(task.Comments)
+	prop.ProjectRuleKey = ruleKey
+	prop.ProjectSplitRules = projRules
+	prop.HistoryMatchCount = len(histExamples)
+	intelMergeLockedDraftItems(&prop, opts.DraftItems)
 	if mode == "requirement" && len(lockedRoles) > 0 {
 		intelEnforceLockedSplitRoles(&prop, lockedRoles, *task, cfg)
 	}
 	intelEnrichSplitProposal(&prop, *task, cfg, yxCtx)
+	intelValidateSplitProposal(&prop, workDir != "")
 	return prop, nil
 }
 
@@ -2695,6 +2996,9 @@ func intelCollectSplitReferenceFiles(task domain.Task, explicitPaths []string) [
 	for _, att := range task.Attachments {
 		add(att.StoredPath)
 	}
+	for _, m := range task.SourceMedia {
+		add(m.LocalPath)
+	}
 	if len(rawPaths) > 12 {
 		rawPaths = rawPaths[:12]
 	}
@@ -2781,8 +3085,205 @@ func intelEnforceLockedSplitRoles(prop *domain.SubtaskSplitProposal, lockedRoles
 	prop.Items = kept
 }
 
+// intelMergeLockedDraftItems guarantees that any user-locked draft items (Locked == true) are preserved verbatim
+// during incremental re-split without duplication, while keeping newly generated/refined items intact.
+func intelMergeLockedDraftItems(prop *domain.SubtaskSplitProposal, draftItems []domain.SubtaskSplitItem) {
+	if prop == nil || len(draftItems) == 0 {
+		return
+	}
+	var locked []domain.SubtaskSplitItem
+	for _, it := range draftItems {
+		if it.Locked && strings.TrimSpace(it.Title) != "" {
+			it.Locked = true
+			locked = append(locked, it)
+		}
+	}
+	if len(locked) == 0 {
+		return
+	}
+
+	normKey := func(role, title string) string {
+		r := intelNormalizeSplitRole(role)
+		t := strings.ToLower(strings.TrimSpace(title))
+		return r + "\x00" + t
+	}
+
+	// Build final list: keep locked items verbatim in their relative slots, replace matching AI echoes, append new unlocked items.
+	lockedByKey := make(map[string]int, len(locked))
+	lockedByRole := make(map[string]int, len(locked))
+	for i, l := range locked {
+		lockedByKey[normKey(l.Role, l.Title)] = i
+		r := intelNormalizeSplitRole(l.Role)
+		if _, exists := lockedByRole[r]; !exists {
+			lockedByRole[r] = i
+		}
+	}
+	usedLocked := make(map[int]bool, len(locked))
+	var merged []domain.SubtaskSplitItem
+	origToMerged := make(map[int]int, len(prop.Items))
+	for origIdx, it := range prop.Items {
+		k := normKey(it.Role, it.Title)
+		if lIdx, ok := lockedByKey[k]; ok && !usedLocked[lIdx] {
+			usedLocked[lIdx] = true
+			origToMerged[origIdx] = len(merged)
+			merged = append(merged, locked[lIdx])
+			continue
+		}
+		// Also match if same role and very high title overlap (AI slightly reworded a locked item)
+		r := intelNormalizeSplitRole(it.Role)
+		if lIdx, ok := lockedByRole[r]; ok && !usedLocked[lIdx] {
+			lt := strings.ToLower(strings.TrimSpace(locked[lIdx].Title))
+			itT := strings.ToLower(strings.TrimSpace(it.Title))
+			if lt == itT || strings.Contains(itT, lt) || strings.Contains(lt, itT) {
+				usedLocked[lIdx] = true
+				origToMerged[origIdx] = len(merged)
+				merged = append(merged, locked[lIdx])
+				continue
+			}
+		}
+		origToMerged[origIdx] = len(merged)
+		merged = append(merged, it)
+	}
+	// Prepend any locked items the AI omitted completely.
+	var prepended []domain.SubtaskSplitItem
+	for i, l := range locked {
+		if !usedLocked[i] {
+			prepended = append(prepended, l)
+		}
+	}
+	shift := len(prepended)
+	if shift > 0 {
+		for i := range merged {
+			if mapped, ok := origToMerged[merged[i].DependsOnIndex]; ok {
+				merged[i].DependsOnIndex = mapped + shift
+			} else if merged[i].DependsOnIndex >= 0 {
+				merged[i].DependsOnIndex = -1
+			}
+		}
+		merged = append(prepended, merged...)
+	} else {
+		for i := range merged {
+			if merged[i].Locked {
+				continue
+			}
+			if mapped, ok := origToMerged[merged[i].DependsOnIndex]; ok && mapped != i {
+				merged[i].DependsOnIndex = mapped
+			} else {
+				merged[i].DependsOnIndex = -1
+			}
+		}
+	}
+	// Sanitize out-of-range dependencies cleanly.
+	for i := range merged {
+		if merged[i].DependsOnIndex < 0 || merged[i].DependsOnIndex >= len(merged) || merged[i].DependsOnIndex == i {
+			merged[i].DependsOnIndex = -1
+		}
+	}
+	prop.Items = merged
+}
+
+// intelValidateSplitProposal runs deterministic self-contradiction and grounding checks across proposed items.
+func intelValidateSplitProposal(prop *domain.SubtaskSplitProposal, codeInspected bool) {
+	if prop == nil || len(prop.Items) == 0 {
+		return
+	}
+	prop.Warnings = nil
+	for i := range prop.Items {
+		prop.Items[i].Warning = ""
+	}
+
+	type roleDenyRule struct {
+		targetRoles []string
+		roleName    string
+		cues        []string
+	}
+	denyRules := []roleDenyRule{
+		{
+			targetRoles: []string{"app", "frontend"},
+			roleName:    "前端/APP",
+			cues:        []string{"前端无需", "无需前端", "app无需", "app 无需", "无需app", "无需 app", "客户端无需", "无需客户端", "前端不需要", "app不需要", "app 不需要", "不涉及app", "不涉及 app", "不涉及前端", "前端无改动", "app无改动", "app 无改动", "前端无需额外适配"},
+		},
+		{
+			targetRoles: []string{"algorithm"},
+			roleName:    "算法",
+			cues:        []string{"算法无需", "无需算法", "算法不需要", "不涉及算法", "算法无改动", "算法侧无需"},
+		},
+		{
+			targetRoles: []string{"backend_other"},
+			roleName:    "其他后端服务",
+			cues:        []string{"其他服务无需", "不涉及其他后端", "其他后端无需", "仅需单人后端"},
+		},
+	}
+
+	addWarning := func(msg string) {
+		for _, w := range prop.Warnings {
+			if w == msg {
+				return
+			}
+		}
+		prop.Warnings = append(prop.Warnings, msg)
+	}
+
+	// 1. Cross-item contradiction check (e.g. #1 claims "前端无需额外适配" while #2 creates an APP task).
+	for i, it := range prop.Items {
+		textLow := strings.ToLower(it.Description + "\n" + it.Acceptance + "\n" + it.Rationale)
+		for _, rule := range denyRules {
+			matchedCue := ""
+			for _, cue := range rule.cues {
+				if strings.Contains(textLow, cue) {
+					matchedCue = cue
+					break
+				}
+			}
+			if matchedCue == "" {
+				continue
+			}
+			for j, other := range prop.Items {
+				if i == j {
+					continue
+				}
+				otherRole := intelNormalizeSplitRole(other.Role)
+				hitRole := false
+				for _, tr := range rule.targetRoles {
+					if otherRole == tr {
+						hitRole = true
+						break
+					}
+				}
+				if hitRole {
+					wMsg := fmt.Sprintf("自检发现矛盾：#%d 提到「%s」，但 #%d 又拆出了 %s 子任务，建议确认是否需要删除 #%d", i+1, matchedCue, j+1, intelSplitRoleLabel(otherRole), j+1)
+					addWarning(wMsg)
+					if prop.Items[j].Warning == "" {
+						prop.Items[j].Warning = fmt.Sprintf("与 #%d 描述存在矛盾（#%d 提到「%s」），请核实是否多余", i+1, i+1, matchedCue)
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Duplicate role + near-identical title check & missing grounding evidence check.
+	seenTitle := map[string]int{}
+	for i, it := range prop.Items {
+		k := intelNormalizeSplitRole(it.Role) + "|" + strings.ToLower(strings.TrimSpace(it.Title))
+		if prevIdx, dup := seenTitle[k]; dup {
+			wMsg := fmt.Sprintf("#%d 与 #%d 角色和标题重复，请核对是否合并", prevIdx+1, i+1)
+			addWarning(wMsg)
+			if prop.Items[i].Warning == "" {
+				prop.Items[i].Warning = fmt.Sprintf("与 #%d 疑似重复", prevIdx+1)
+			}
+		} else {
+			seenTitle[k] = i
+		}
+		if codeInspected && prop.Engine != "内置规则" && strings.TrimSpace(it.Rationale) == "" && !it.Locked {
+			if prop.Items[i].Warning == "" {
+				prop.Items[i].Warning = "未给出具体代码/接口改动依据，建议人工核对"
+			}
+		}
+	}
+}
+
 func intelBuildSplitPromptWithContext(task domain.Task, mode string, cfg domain.AppSettings, yxCtx sources.YunxiaoSplitContext) string {
-	return intelBuildSplitPromptWithOptions(task, mode, cfg, yxCtx, domain.SplitProposalOptions{Mode: mode}, nil, nil, false, false)
+	return intelBuildSplitPromptWithOptions(task, mode, cfg, yxCtx, domain.SplitProposalOptions{Mode: mode}, nil, nil, "", nil, false, false)
 }
 
 func intelBuildSplitPromptWithOptions(
@@ -2793,6 +3294,8 @@ func intelBuildSplitPromptWithOptions(
 	opts domain.SplitProposalOptions,
 	lockedRoles []string,
 	files []intelSplitRefFile,
+	projectRules string,
+	historyExamples []string,
 	inspectCode bool,
 	hasVisualFiles bool,
 ) string {
@@ -2805,22 +3308,23 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString("要求只输出严格合法的 JSON 对象：\n")
 		b.WriteString(`{"rationale":"一句话简短说明拆分思路","items":[{"title":"子任务标题（简洁）","description":"简明写清楚要做什么（自然口吻）","acceptance":"具体的核对要点（简明，可留空）","rationale":"一句话改动依据（如定位到的模块/文件）","dependsOnIndex":-1}]}` + "\n")
 		b.WriteString("其中 dependsOnIndex 为 -1 表示可并行无前置依赖，为 0..i-1 表示依赖前面对应下标的子任务。\n\n")
-		intelAppendSplitSharedContext(&b, task, opts, files, hasVisualFiles)
+		intelAppendSplitSharedContext(&b, task, opts, files, projectRules, historyExamples, hasVisualFiles)
 		return b.String()
 	}
 
 	var b strings.Builder
 	b.WriteString("请站在当前开发者本人的视角，帮我把下面的产品需求拆解为边界清晰、可独立推进的 1~6 个子任务，并标注合理的先后依赖关系。\n\n")
 	b.WriteString("【拆分原则与稳定性要求】\n")
-	b.WriteString("1. 绝不靠猜硬拆端：必须基于需求原文、评论结论、附件文档或已查证的代码事实来判断涉及哪些端。只有确有改动需求时才拆出对应角色；纯后端改动不要生造 APP/前端/算法任务；常规测试回归不要拆 `qa`。\n")
-	b.WriteString("2. 每个子任务都必须在 `rationale` 字段用 1 句简短事实说明「为什么需要该端改动」（例如「bffoona 活动标签接口未透传 refresh 参数，APP 已通用传参」）。\n")
-	b.WriteString("3. 仅本人开发的单人需求直接给 1 条：如果只需我自己完成后端开发、不涉及其他同事协作，请只输出 1 条 `backend_self`（`ownerScope: \"self\"`），并在顶层 rationale 里说明直接用原需求单即可。\n")
-	b.WriteString("4. 清晰区分归属：role 仅限 `app`、`algorithm`、`backend_self`、`backend_other`、`frontend`、`qa`；其中 ownerScope：`backend_self` 为 `self`，其余协作角色为 `other`。\n")
-	b.WriteString("5. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
-	b.WriteString("6. 文案自然简明，用「我」直接给同事或自己拉子单的日常口吻来写，不要写「拆分依据」「为了支撑…」这类官话。\n")
-	b.WriteString("7. 依赖关系准确：例如 APP 依赖后端接口时 dependsOnIndex 指向后端下标，后端依赖算法接口时指向算法下标；可并行则为 -1。\n")
+	b.WriteString("1. 绝不靠猜硬拆端：必须基于需求原文、评论结论、附件文档、项目分工规则或已查证的代码事实来判断涉及哪些端。只有确有改动需求时才拆出对应角色；纯后端改动不要生造 APP/前端/算法任务；常规测试回归不要拆 `qa`。\n")
+	b.WriteString("2. 严禁自相矛盾：如果某条后端子任务写明「接口兼容、前端/APP 无需改动」，就绝不要同时再拆一条 APP/前端子任务。\n")
+	b.WriteString("3. 每个子任务都必须在 `rationale` 字段用 1 句简短事实说明「为什么需要该端改动」（例如「bffoona 活动标签接口未透传 refresh 参数，APP 已通用传参」）。\n")
+	b.WriteString("4. 仅本人开发的单人需求直接给 1 条：如果只需我自己完成后端开发、不涉及其他同事协作，请只输出 1 条 `backend_self`（`ownerScope: \"self\"`），并在顶层 rationale 里说明直接用原需求单即可。\n")
+	b.WriteString("5. 清晰区分归属：role 仅限 `app`、`algorithm`、`backend_self`、`backend_other`、`frontend`、`qa`；其中 ownerScope：`backend_self` 为 `self`，其余协作角色为 `other`。\n")
+	b.WriteString("6. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
+	b.WriteString("7. 文案自然简明，用「我」直接给同事或自己拉子单的日常口吻来写，不要写「拆分依据」「为了支撑…」这类官话。\n")
+	b.WriteString("8. 依赖关系准确：例如 APP 依赖后端接口时 dependsOnIndex 指向后端下标，后端依赖算法接口时指向算法下标；可并行则为 -1。\n")
 	if inspectCode {
-		b.WriteString("8. 【只读代码查证模式】你当前工作目录是真实代码库，且拥有 Read/Grep/Glob 只读工具。请先做 2~5 次精准只读检索，核实该需求涉及的现有接口、入参、字段和调用链（确认 APP/前端是否已有入参、算法接口是否已支持、具体改哪几个服务），切勿修改任何文件，核实完毕后再输出严格合法的 JSON。\n")
+		b.WriteString("9. 【只读代码查证模式】你当前工作目录是真实代码库，且拥有 Read/Grep/Glob 只读工具。请先做 2~5 次精准只读检索，核实该需求涉及的现有接口、入参、字段和调用链（确认 APP/前端是否已有入参、算法接口是否已支持、具体改哪几个服务），切勿修改任何文件，核实完毕后再输出严格合法的 JSON。\n")
 	}
 	if len(lockedRoles) > 0 {
 		roleLabels := make([]string, 0, len(lockedRoles))
@@ -2860,7 +3364,7 @@ func intelBuildSplitPromptWithOptions(
 			b.WriteString("团队常用协作负责人参考：" + strings.Join(rolePairs, "；") + "\n")
 		}
 	}
-	intelAppendSplitSharedContext(&b, task, opts, files, hasVisualFiles)
+	intelAppendSplitSharedContext(&b, task, opts, files, projectRules, historyExamples, hasVisualFiles)
 	if len(task.SplitChildren) > 0 {
 		b.WriteString("\n【已拆出子单（请勿重复拆分以下已覆盖角色/内容，只补充尚未拆解的缺口）】\n")
 		for _, ch := range task.SplitChildren {
@@ -2878,7 +3382,28 @@ func intelBuildSplitPromptWithOptions(
 	return b.String()
 }
 
-func intelAppendSplitSharedContext(b *strings.Builder, task domain.Task, opts domain.SplitProposalOptions, files []intelSplitRefFile, hasVisualFiles bool) {
+func intelAppendSplitSharedContext(b *strings.Builder, task domain.Task, opts domain.SplitProposalOptions, files []intelSplitRefFile, projectRules string, historyExamples []string, hasVisualFiles bool) {
+	if rules := strings.TrimSpace(projectRules); rules != "" {
+		b.WriteString("\n【团队架构边界与拆单规则（必须遵守）】\n")
+		b.WriteString(intelTruncateRunes(rules, 2400) + "\n")
+	}
+	if len(historyExamples) > 0 {
+		b.WriteString("\n【同项目历史真实拆单参考（以最终确认结果为准）】\n")
+		for _, ex := range historyExamples {
+			b.WriteString(ex + "\n")
+		}
+	}
+	if len(opts.DraftItems) > 0 {
+		b.WriteString("\n【当前已有拆单草稿（请在此基础上定向修订，保留已锁定条目，不要无故推倒重来）】\n")
+		for i, it := range opts.DraftItems {
+			tag := "可调整"
+			if it.Locked {
+				tag = "已锁定-必须原样保留"
+			}
+			lbl := intelFallbackStr(strings.TrimSpace(it.RoleLabel), intelSplitRoleLabel(it.Role))
+			b.WriteString(fmt.Sprintf("- #%d [%s] [%s] %s：%s\n", i+1, tag, lbl, strings.TrimSpace(it.Title), intelTruncateRunes(strings.ReplaceAll(strings.TrimSpace(it.Description), "\n", " "), 180)))
+		}
+	}
 	if extra := strings.TrimSpace(opts.ExtraPrompt); extra != "" {
 		b.WriteString("\n【用户补充提示与边界要求（最高优先级）】\n")
 		b.WriteString(intelTruncateRunes(extra, 2000) + "\n")
