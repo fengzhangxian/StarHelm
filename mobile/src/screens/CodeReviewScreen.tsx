@@ -105,7 +105,13 @@ export function CodeReviewScreen({
         contentContainerStyle={styles.list}
         showsVerticalScrollIndicator={false}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onSync} tintColor={theme.accent} />
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onSync}
+            tintColor={theme.accent}
+            colors={[theme.accent]}
+            progressBackgroundColor={theme.glassBgStrong}
+          />
         }
         ListEmptyComponent={
           <GlassSurface theme={theme} radius={RADIUS.lg} style={styles.emptyCard}>
@@ -161,7 +167,10 @@ export function CodeReviewScreen({
                   <View style={styles.cardMetaRow}>
                     <Text style={{ color: theme.text3, fontSize: 12 }}>
                       {item.authorName ? `${item.authorName} · ` : ''}
-                      {item.changedFiles || 0} 文件 · +{item.addedLines || 0} / -{item.deletedLines || 0}
+                      {item.changedFiles || 0} 文件 ·{' '}
+                      <Text style={{ color: theme.ok, fontWeight: '600' }}>+{item.addedLines || 0}</Text>
+                      {' / '}
+                      <Text style={{ color: theme.err, fontWeight: '600' }}>-{item.deletedLines || 0}</Text>
                     </Text>
                     {findingsCnt > 0 && (
                       <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '600' }}>

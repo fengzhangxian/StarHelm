@@ -17,8 +17,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { RADIUS, type ThemePalette } from '../theme';
 
 const LOGO_ASSET = require('../../assets/splash-icon.png');
-const AMBIENT_DARK = require('../../assets/ambient-dark.png');
-const AMBIENT_LIGHT = require('../../assets/ambient-light.png');
 
 /**
  * Ambient luminous canvas using smooth radial-diffused light mesh so Liquid Glass surfaces
@@ -33,10 +31,26 @@ export function LiquidBackdrop({
 }) {
   return (
     <View style={[styles.backdropRoot, { backgroundColor: theme.bg }]}>
-      <Image
-        source={theme.mode === 'dark' ? AMBIENT_DARK : AMBIENT_LIGHT}
+      <LinearGradient
+        colors={theme.bgGradient}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
         style={StyleSheet.absoluteFill}
-        resizeMode="cover"
+      />
+      {/* Theme-native directional atmospheric refraction (adapts to emerald, amber, violet, warm paper, celadon...) */}
+      <LinearGradient
+        colors={[theme.orb1, 'transparent']}
+        start={{ x: 0.1, y: 0 }}
+        end={{ x: 0.85, y: 0.55 }}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      />
+      <LinearGradient
+        colors={['transparent', theme.orb2]}
+        start={{ x: 0.15, y: 0.45 }}
+        end={{ x: 1, y: 1 }}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
       />
       {children}
     </View>
@@ -78,8 +92,8 @@ export function GlassSurface({
           borderRadius: radius,
           borderColor: theme.glassBorder,
           backgroundColor: strong ? theme.glassBgStrong : theme.glassBg,
-          shadowColor: theme.mode === 'dark' ? '#000000' : '#476499',
-          shadowOpacity: theme.mode === 'dark' ? 0.34 : 0.12,
+          shadowColor: theme.shadowColor,
+          shadowOpacity: theme.mode === 'dark' ? 0.32 : 0.11,
         },
         webGlass,
         style,
@@ -140,10 +154,11 @@ export function GlassButton({
     }).start();
   };
 
-  const height = size === 'lg' ? 54 : size === 'sm' ? 36 : 44;
-  const fontSize = size === 'lg' ? 16 : size === 'sm' ? 13 : 14.5;
-  const iconSize = size === 'lg' ? 19 : size === 'sm' ? 15 : 17;
+  const height = size === 'lg' ? 52 : size === 'sm' ? 35 : 42;
+  const fontSize = size === 'lg' ? 15.5 : size === 'sm' ? 12.5 : 14;
+  const iconSize = size === 'lg' ? 18 : size === 'sm' ? 14 : 16;
   const borderRadius = size === 'sm' ? RADIUS.pill : RADIUS.md;
+  const padH = size === 'sm' ? 11 : 16;
 
   const handlePress = () => {
     if (disabled) return;
@@ -173,11 +188,11 @@ export function GlassButton({
 
   const borderColor =
     variant === 'danger'
-      ? 'rgba(251, 113, 133, 0.28)'
+      ? theme.errBorder
       : variant === 'success'
-        ? 'rgba(52, 211, 153, 0.28)'
+        ? theme.okBorder
         : variant === 'warn'
-          ? 'rgba(251, 191, 36, 0.28)'
+          ? theme.warnBorder
           : theme.glassBorder;
 
   return (
@@ -189,7 +204,7 @@ export function GlassButton({
         onPress={handlePress}
         style={[
           styles.btnBase,
-          { height, borderRadius },
+          { height, borderRadius, paddingHorizontal: padH },
           variant === 'primary'
             ? {
                 shadowColor: theme.accent,
@@ -313,7 +328,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
+    gap: 5,
   },
   btnLabel: {
     fontWeight: '600',

@@ -1,0 +1,323 @@
+import React, { useMemo, useState } from 'react';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { usePreview } from '../context/PreviewContext';
+import { RADIUS, type ThemePalette } from '../theme';
+
+const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
+
+// Lazy-require react-native-webview on native platforms so web builds & Node tests stay clean
+let NativeWebView: React.ComponentType<{
+  source: { html: string; baseUrl?: string };
+  style?: object;
+  originWhitelist?: string[];
+  javaScriptEnabled?: boolean;
+  domStorageEnabled?: boolean;
+  allowFileAccess?: boolean;
+  allowUniversalAccessFromFileURLs?: boolean;
+  scrollEnabled?: boolean;
+  scalesPageToFit?: boolean;
+  setBuiltInZoomControls?: boolean;
+  setDisplayZoomControls?: boolean;
+  onMessage?: (ev: { nativeEvent: { data: string } }) => void;
+}> | null = null;
+
+if (Platform.OS !== 'web') {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('react-native-webview');
+    NativeWebView = mod?.WebView || mod?.default || null;
+  } catch {
+    NativeWebView = null;
+  }
+}
+
+/**
+ * Generates a self-contained HTML page that renders a Mermaid diagram using the offline bundled
+ * `mermaid.min.js` asset on Android/Web (with CDN fallback for iOS/dev), matching StarHelm's theme.
+ */
+export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen = false): string {
+  const dark = theme.mode === 'dark';
+  const { bg, fg, nodeBg, nodeBorder, lineColor, secondaryBg } = theme.mermaid;
+  const errFg = theme.err;
+  const payload = JSON.stringify(String(code || ''));
+
+  const scriptSrcs =
+    Platform.OS === 'android'
+      ? [
+          'file:///android_asset/mermaid.min.js',
+          'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
+        ]
+      : Platform.OS === 'web'
+        ? [
+            '/mermaid.min.js',
+            'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
+          ]
+        : [
+            'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
+            'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js',
+          ];
+
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=${fullScreen ? '5.0' : '2.0'}, user-scalable=${fullScreen ? 'yes' : 'no'}" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: ${fullScreen ? '14px' : '10px'};
+    background: ${bg};
+    color: ${fg};
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow-x: auto;
+    overflow-y: ${fullScreen ? 'auto' : 'hidden'};
+  }
+  #stage {
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    min-height: ${fullScreen ? '60vh' : '64px'};
+    width: 100%;
+  }
+  #stage svg {
+    max-width: ${fullScreen ? 'none' : '100%'};
+    height: auto !important;
+  }
+  #err {
+    display: none;
+    color: ${errFg};
+    font-size: 12px;
+    line-height: 1.5;
+    padding: 8px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+</style>
+</head>
+<body>
+  <div id="stage"></div>
+  <div id="err"></div>
+  <script>
+    (function() {
+      var srcs = ${JSON.stringify(scriptSrcs)};
+      var code = ${payload};
+      function post(obj) {
+        try {
+          if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+            window.ReactNativeWebView.postMessage(JSON.stringify(obj));
+          }
+        } catch (e) {}
+      }
+      function showErr(msg) {
+        var el = document.getElementById('err');
+        el.style.display = 'block';
+        el.textContent = msg;
+        post({ type: 'error', message: msg });
+      }
+      function renderDiagram() {
+        try {
+          window.mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'loose',
+            theme: '${dark ? 'dark' : 'default'}',
+            themeVariables: {
+              darkMode: ${dark ? 'true' : 'false'},
+              background: '${bg}',
+              primaryColor: '${nodeBg}',
+              primaryTextColor: '${fg}',
+              primaryBorderColor: '${nodeBorder}',
+              lineColor: '${lineColor}',
+              secondaryColor: '${secondaryBg}',
+              tertiaryColor: '${secondaryBg}',
+              fontSize: '13px'
+            }
+          });
+          var id = 'mmd_' + Math.random().toString(36).slice(2, 9);
+          window.mermaid.render(id, code).then(function(res) {
+            var stage = document.getElementById('stage');
+            stage.innerHTML = res.svg;
+            setTimeout(function() {
+              var h = Math.ceil(document.body.scrollHeight || stage.scrollHeight || 180);
+              post({ type: 'height', height: Math.max(96, Math.min(h + 8, 560)) });
+            }, 40);
+          }).catch(function(err) {
+            showErr('Mermaid 语法暂无法渲染：' + (err && err.message ? err.message : String(err)));
+          });
+        } catch (err) {
+          showErr('Mermaid 初始化失败：' + (err && err.message ? err.message : String(err)));
+        }
+      }
+      function loadAt(idx) {
+        if (window.mermaid) { renderDiagram(); return; }
+        if (idx >= srcs.length) { showErr('未加载到 Mermaid 渲染脚本'); return; }
+        var s = document.createElement('script');
+        s.src = srcs[idx];
+        s.onload = function() {
+          if (window.mermaid) renderDiagram();
+          else loadAt(idx + 1);
+        };
+        s.onerror = function() { loadAt(idx + 1); };
+        document.head.appendChild(s);
+      }
+      loadAt(0);
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+export function MermaidBlock({
+  theme,
+  code,
+  compact = false,
+}: {
+  theme: ThemePalette;
+  code: string;
+  compact?: boolean;
+}) {
+  const { openHtmlPreview } = usePreview();
+  const [showCode, setShowCode] = useState(false);
+  const [height, setHeight] = useState(compact ? 190 : 220);
+  const [renderErr, setRenderErr] = useState('');
+
+  const inlineHtml = useMemo(() => buildMermaidHtml(code, theme, false), [code, theme]);
+  const fullHtml = useMemo(() => buildMermaidHtml(code, theme, true), [code, theme]);
+
+  return (
+    <View
+      style={[
+        styles.card,
+        {
+          backgroundColor: theme.mermaid.bg,
+          borderColor: theme.border,
+        },
+      ]}
+    >
+      <View style={[styles.head, { borderBottomColor: theme.border }]}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+          <Ionicons name="git-network-outline" size={13} color={theme.accent} />
+          <Text style={[styles.lang, { color: theme.text2 }]}>Mermaid 图表</Text>
+        </View>
+        <View style={styles.headActs}>
+          <Pressable
+            onPress={() => setShowCode(v => !v)}
+            style={[styles.pillBtn, { backgroundColor: theme.sub }]}
+            hitSlop={6}
+          >
+            <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>
+              {showCode ? '看图表' : '源码'}
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => openHtmlPreview(fullHtml, 'Mermaid 图表')}
+            style={[styles.pillBtn, { backgroundColor: theme.accentSoft }]}
+            hitSlop={6}
+          >
+            <Ionicons name="expand-outline" size={11.5} color={theme.accent} />
+            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>全屏</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {showCode || renderErr ? (
+        <View style={styles.codeBox}>
+          {renderErr ? (
+            <Text style={{ color: theme.warn, fontSize: 11.5, marginBottom: 6 }}>{renderErr}</Text>
+          ) : null}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <Text style={[styles.codeTxt, { color: theme.codeText }]} selectable>
+              {code}
+            </Text>
+          </ScrollView>
+        </View>
+      ) : Platform.OS === 'web' ? (
+        <View style={{ height }}>
+          {React.createElement('iframe', {
+            srcDoc: inlineHtml,
+            sandbox: 'allow-scripts',
+            style: { width: '100%', height: '100%', border: 'none', backgroundColor: theme.mermaid.bg },
+          })}
+        </View>
+      ) : NativeWebView ? (
+        <View style={{ height }}>
+          <NativeWebView
+            source={{
+              html: inlineHtml,
+              baseUrl: Platform.OS === 'android' ? 'file:///android_asset/' : '',
+            }}
+            originWhitelist={['*']}
+            javaScriptEnabled
+            domStorageEnabled
+            allowFileAccess
+            allowUniversalAccessFromFileURLs
+            scrollEnabled={false}
+            style={{ flex: 1, backgroundColor: theme.mermaid.bg }}
+            onMessage={ev => {
+              try {
+                const msg = JSON.parse(ev.nativeEvent.data) as {
+                  type?: string;
+                  height?: number;
+                  message?: string;
+                };
+                if (msg.type === 'height' && typeof msg.height === 'number' && msg.height > 40) {
+                  setHeight(msg.height);
+                } else if (msg.type === 'error' && msg.message) {
+                  setRenderErr(msg.message);
+                }
+              } catch {}
+            }}
+          />
+        </View>
+      ) : (
+        <View style={styles.codeBox}>
+          <Text style={[styles.codeTxt, { color: theme.codeText }]} selectable>
+            {code}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  head: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  lang: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  headActs: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+  },
+  codeBox: {
+    padding: 11,
+  },
+  codeTxt: {
+    fontFamily: MONO,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+});

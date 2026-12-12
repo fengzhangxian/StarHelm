@@ -89,6 +89,7 @@ export interface MobileTaskSummary {
   status: TaskStatus;
   source: string;
   sourceLabel?: string;
+  dueAt?: string;
   priority: number;
   pinned?: boolean;
   repoName?: string;
@@ -99,6 +100,8 @@ export interface MobileTaskSummary {
   hasCheckpoint?: boolean;
   checkpointId?: string;
   checkpointTitle?: string;
+  splitCount?: number;
+  splitReviewed?: boolean;
   updatedAt: string;
   createdAt: string;
 }
@@ -127,6 +130,145 @@ export interface TaskCheckpoint {
   resolution?: string;
 }
 
+export interface CheckpointAdvice {
+  taskId: string;
+  checkpointId: string;
+  questionTitle?: string;
+  questionPrompt?: string;
+  summary: string;
+  recommendedOption?: string;
+  riskLevel: 'low' | 'medium' | 'high' | string;
+  consequence: string;
+  autoApproveSafe?: boolean;
+  engine?: string;
+  generatedAt?: string;
+}
+
+export interface SplitRoleAssignee {
+  id: string;
+  name: string;
+}
+
+export interface TaskMemberOption {
+  id: string;
+  name: string;
+  role?: string;
+}
+
+export interface YunxiaoWorkitemTypeOption {
+  id: string;
+  name: string;
+  category: string; // 'Task' | 'Req' | 'Bug'
+}
+
+export interface SplitRefFile {
+  id?: string;
+  name: string;
+  storedPath: string;
+  isImage?: boolean;
+  source?: string;
+  previewUrl?: string;
+}
+
+export interface SplitRevisionTurn {
+  round: number;
+  prompt?: string;
+  rationale?: string;
+  itemSummaries?: string[];
+}
+
+export interface SplitChildRecord {
+  id: string;
+  title: string;
+  role: string;
+  roleLabel?: string;
+  serviceName?: string;
+  description?: string;
+  acceptance?: string;
+  yunxiaoDescription?: string;
+  rationale?: string;
+  ownerScope: string; // 'self' | 'other'
+  assigneeId?: string;
+  assigneeName?: string;
+  workitemCategory?: string; // 'Task' | 'Req'
+  workitemTypeId?: string;
+  workitemTypeName?: string;
+  yunxiaoOrgId?: string;
+  yunxiaoId?: string;
+  yunxiaoSerial?: string;
+  yunxiaoUrl?: string;
+  yunxiaoStatus?: string;
+  relationType?: string; // 'PARENT_CHILD' | 'ASSOCIATED'
+  localTaskId?: string;
+  dependsOnChildIds?: string[];
+  dependsOnLabels?: string[];
+  syncError?: string;
+  createdAt?: string;
+  statusUpdatedAt?: string;
+}
+
+export interface SubtaskSplitItem {
+  title: string;
+  description: string;
+  acceptance?: string;
+  yunxiaoDescription?: string;
+  dependsOnIndex: number;
+  role?: string;
+  roleLabel?: string;
+  serviceName?: string;
+  rationale?: string;
+  warning?: string;
+  locked?: boolean;
+  ownerScope?: string; // 'self' | 'other'
+  assigneeId?: string;
+  assigneeName?: string;
+  createYunxiao?: boolean;
+  createLocalTask?: boolean;
+  workitemCategory?: string; // 'Task' | 'Req'
+  workitemTypeId?: string;
+  workitemTypeName?: string;
+}
+
+export interface SubtaskSplitProposal {
+  taskId: string;
+  mode?: 'requirement' | 'steps' | string;
+  items: SubtaskSplitItem[];
+  rationale?: string;
+  warnings?: string[];
+  engine?: string;
+  station?: string;
+  subAgent?: string;
+  model?: string;
+  effort?: string;
+  repoPath?: string;
+  codeInspected?: boolean;
+  inspectedRepos?: string[];
+  syncedCommentCount?: number;
+  autoRefFiles?: SplitRefFile[];
+  projectRuleKey?: string;
+  projectSplitRules?: string;
+  historyMatchCount?: number;
+  canCreateYunxiao?: boolean;
+  yunxiaoOrgId?: string;
+  yunxiaoProjectId?: string;
+  yunxiaoProjectName?: string;
+  currentUserId?: string;
+  currentUserName?: string;
+  members?: TaskMemberOption[];
+  workitemTypes?: YunxiaoWorkitemTypeOption[];
+  defaultTaskTypeId?: string;
+  defaultReqTypeId?: string;
+  savedRoleAssignees?: Record<string, SplitRoleAssignee>;
+}
+
+export interface ApplyTaskSplitResult {
+  created?: Array<{ id: string; title: string }>;
+  splitChildren?: SplitChildRecord[];
+  yunxiaoCreated?: number;
+  yunxiaoFailed?: number;
+  warnings?: string[];
+}
+
 export interface MobileTaskDetail {
   id: string;
   title: string;
@@ -134,12 +276,16 @@ export interface MobileTaskDetail {
   st: TaskStatus;
   source?: string;
   srcLbl?: string;
+  sourceUrl?: string;
+  sourceProject?: string;
+  due?: string;
   bay?: string;
   bayName?: string;
   model?: string;
   effort?: string;
   repo?: string;
   repoPath?: string;
+  workspacePath?: string;
   summary?: string;
   verifyResult?: string;
   caveats?: string;
@@ -151,8 +297,29 @@ export interface MobileTaskDetail {
   queuedMessages?: Array<{ id: string; text: string; createdAt?: string }>;
   files?: Array<{ path: string; added?: number; deleted?: number }>;
   comments?: Array<{ id?: string; author?: string; content: string; createdAt?: string }>;
-  attachments?: Array<{ id?: string; name: string; path: string; size?: number; mimeType?: string }>;
-  sourceMedia?: Array<{ id: string; name?: string; kind?: string; mimeType?: string; localPath?: string }>;
+  splitChildren?: SplitChildRecord[];
+  splitReviewed?: boolean;
+  splitReviewNote?: string;
+  attachments?: Array<{
+    id?: string;
+    name: string;
+    storedPath?: string;
+    path?: string;
+    sizeBytes?: number;
+    size?: number;
+    mimeType?: string;
+  }>;
+  sourceMedia?: Array<{
+    id: string;
+    name?: string;
+    kind?: string;
+    mimeType?: string;
+    sizeBytes?: number;
+    localPath?: string;
+    remoteUrl?: string;
+    previewUrl?: string;
+    inline?: boolean;
+  }>;
 }
 
 export interface CodeReviewFinding {
@@ -193,12 +360,24 @@ export interface CodeReviewItem {
   updatedAt?: string;
 }
 
-export type ThemePreference = 'system' | 'dark' | 'light';
+export type ThemeId =
+  | 'obsidian'
+  | 'midnight_emerald'
+  | 'amber_noir'
+  | 'tokyo_dusk'
+  | 'graphite_mono'
+  | 'frost_glass'
+  | 'warm_paper'
+  | 'sage_mist';
+
+export type ThemePreference = 'system' | ThemeId | 'dark' | 'light';
 
 export interface NotificationPrefs {
   notifyCheckpoint: boolean;
   notifyDone: boolean;
   notifyCodeReview: boolean;
+  soundEnabled?: boolean;
+  vibrateEnabled?: boolean;
   dndStart: string;
   dndEnd: string;
 }

@@ -1,4 +1,5 @@
 import {
+  isBareImageUrl,
   isDirectImageUrl,
   isLikelyLocalFilePath,
   isProxyImageUrl,
@@ -49,6 +50,14 @@ export function normalizeFlattenedMarkdown(raw: string): string {
 
 function normalizeInlineHtml(src: string): string {
   return src
+    .replace(/<img\b([^>]*?)\/?>/gi, (full, attrs) => {
+      const srcM = String(attrs || '').match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+      const url = (srcM?.[1] || srcM?.[2] || srcM?.[3] || '').trim();
+      if (!url) return full;
+      const altM = String(attrs || '').match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      const alt = (altM?.[1] || altM?.[2] || '图片').trim();
+      return `![${alt}](${url})`;
+    })
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<(?:strong|b)>([\s\S]*?)<\/(?:strong|b)>/gi, '**$1**')
     .replace(/<(?:em|i)>([\s\S]*?)<\/(?:em|i)>/gi, '*$1*')
@@ -92,9 +101,11 @@ function indentWidth(line: string): number {
   return m ? m[1].replace(/\t/g, '  ').length : 0;
 }
 
-const STANDALONE_IMG_RE = /^!\[([^\]]{0,240})\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)$/;
+const STANDALONE_IMG_RE = /^!\[([^\]]{0,240})\]\((?:<([^>\n]+)>|([^()\s]*(?:\([^()\s]*\)[^()\s]*)*))\)$/;
+const STANDALONE_HTML_IMG_RE = /^<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*\/?>$/i;
 const STANDALONE_DT_IMG_RE = /^\[([^\]]*?(?:图片|image|\.png|\.jpe?g|\.webp|\.gif)[^\]]*)\]\(\s*mediaId\s*=\s*([^)\s]+)\s*\)$/i;
 const STANDALONE_BARE_IMG_RE = /^`?((?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var|opt|Volumes)\/)[^\s<>`"]+\.(?:png|jpe?g|webp|gif|bmp|svg|avif))`?$/i;
+const INTERNAL_DT_ANCHOR_LINE_RE = /^dingtalk:[A-Za-z0-9+/=_-]+:[A-Za-z0-9+/=_-]+$/;
 
 function parseListItemText(raw: string): MarkdownListItem {
   const chk = raw.match(/^\[([ xX])\]\s+([\s\S]*)$/);
@@ -118,6 +129,12 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
     const trimmed = line.trim();
 
     if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Hide internal DingTalk sync anchor IDs (e.g. dingtalk:cid...:msg...) just like Desktop UI
+    if (INTERNAL_DT_ANCHOR_LINE_RE.test(trimmed)) {
       i++;
       continue;
     }
@@ -155,12 +172,24 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Standalone image block: ![alt](target), [图片消息](mediaId=...), or standalone local image path
+    // Standalone image block: ![alt](target), <img src="...">, [图片消息](mediaId=...), or standalone local image path
     const imgMatch = trimmed.match(STANDALONE_IMG_RE);
-    if (imgMatch && imgMatch[2]) {
-      blocks.push({ type: 'image', alt: imgMatch[1].trim() || '图片', target: imgMatch[2].trim() });
+    const imgTarget = (imgMatch?.[2] || imgMatch?.[3] || '').trim();
+    if (imgMatch && imgTarget) {
+      blocks.push({ type: 'image', alt: imgMatch[1].trim() || '图片', target: imgTarget });
       i++;
       continue;
+    }
+    const htmlImgMatch = trimmed.match(STANDALONE_HTML_IMG_RE);
+    if (htmlImgMatch) {
+      const url = (htmlImgMatch[1] || htmlImgMatch[2] || '').trim();
+      const altM = trimmed.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      const alt = (altM?.[1] || altM?.[2] || '图片').trim();
+      if (url) {
+        blocks.push({ type: 'image', alt, target: url });
+        i++;
+        continue;
+      }
     }
     const dtImgMatch = trimmed.match(STANDALONE_DT_IMG_RE);
     if (dtImgMatch && dtImgMatch[2]) {
@@ -262,8 +291,10 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
         isOL(nextRaw) ||
         /^([-*_])\1{2,}$/.test(next) ||
         STANDALONE_IMG_RE.test(next) ||
+        STANDALONE_HTML_IMG_RE.test(next) ||
         STANDALONE_DT_IMG_RE.test(next) ||
         STANDALONE_BARE_IMG_RE.test(next) ||
+        INTERNAL_DT_ANCHOR_LINE_RE.test(next) ||
         (next.includes('|') && i + 1 < lines.length && isMdTableSepLine(lines[i + 1]))
       ) {
         break;
@@ -323,10 +354,10 @@ function matchBracketLabel(src: string, startIdx: number): number {
   return -1;
 }
 
-const BARE_URL_RE = /^https?:\/\/[^\s<>)"'\]]+/;
+const BARE_URL_RE = /^https?:\/\/[^\s<>)"'\]，。；！？、（）【】《》\u4e00-\u9fa5]+/;
 const BARE_WIN_PATH_RE = /^[A-Za-z]:[\\/][^\s<>`"'()[\]{},;，；。！？]+/;
 const BARE_UNIX_PATH_RE = /^\/(?:Users|home|tmp|var|opt|Volumes|workspace|app)\/[^\s<>`"'()[\]{},;，；。！？]+/;
-const BARE_REL_PATH_RE = /^(?:\.\.?\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?/;
+const BARE_REL_PATH_RE = /^(?:\.\.?[\\/])?(?:[A-Za-z0-9_\u4e00-\u9fa5.-]+[\\/])+[A-Za-z0-9_\u4e00-\u9fa5.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?/;
 const DINGTALK_PLAIN_FILE_RE = /^\[(?:文件|附件)\][ \t]+([^\r\n\s](?:[^\r\n]{0,160}?[^\r\n\s])?)[ \t]+fileId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
 const DINGTALK_PLAIN_MEDIA_RE = /^\[(图片|视频|语音)(?:消息)?\][ \t]*(?:([^\r\n\s](?:[^\r\n]{0,100}?[^\r\n\s])?)[ \t]+)?mediaId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
 
@@ -477,8 +508,14 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
                 });
               }
             } else if (/^https?:\/\//i.test(rawTarget)) {
-              if (isDirectImageUrl(rawTarget) && rawLabel.trim().toLowerCase() === 'image') {
-                tokens.push({ type: 'image', alt: rawLabel.trim(), target: rawTarget });
+              const lowLbl = rawLabel.trim().toLowerCase();
+              const looksImgLabel =
+                lowLbl === 'image' ||
+                rawLabel.includes('图片') ||
+                rawLabel.includes('截图') ||
+                /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i.test(lowLbl);
+              if (isDirectImageUrl(rawTarget) || (isProxyImageUrl(rawTarget) && looksImgLabel)) {
+                tokens.push({ type: 'image', alt: rawLabel.trim() || '图片', target: rawTarget });
               } else {
                 tokens.push({
                   type: 'link',
@@ -579,14 +616,14 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
       }
     }
 
-    // Bare https:// URL
+    // Bare https:// URL (ONLY convert to image when URL is genuinely an image resource!)
     if ((ch === 'h' || ch === 'H') && (i === 0 || /[\s(>：:，,（]/.test(text[i - 1]))) {
       const um = text.slice(i).match(BARE_URL_RE);
       if (um) {
         let url = um[0].replace(/[.,;。，；）)]+$/, '');
         if (url.length > 8) {
           flushText();
-          if (isDirectImageUrl(url) || isProxyImageUrl(url)) {
+          if (isBareImageUrl(url)) {
             tokens.push({ type: 'image', alt: '图片', target: url });
           } else {
             tokens.push({ type: 'link', label: [{ type: 'text', text: url }], href: url });
@@ -732,20 +769,55 @@ export function stripMarkdownPreview(raw?: string | null): string {
     .trim();
 }
 
+export interface TerminalChecklistItem {
+  state: 'done' | 'active' | 'pending';
+  text: string;
+}
+
 export type TerminalSegment =
   | { type: 'prompt'; text: string }
   | { type: 'activity'; kind: 'thought' | 'tool' | 'error' | 'ok'; text: string }
+  | { type: 'checklist'; title: string; items: TerminalChecklistItem[] }
   | { type: 'diff'; text: string }
   | { type: 'markdown'; text: string };
 
-const TERM_SPINNER_RE = /^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+(?:Thought|Ran|Called|Used|Edited|Read|Wrote|Searched|Explored|Created|Updated|Deleted|Running|Thinking|Waiting|Tool|MCP)\b/i;
-const TERM_SUB_TREE_RE = /^[└├│╰]\s+/;
-const TERM_STATUS_CHROME_RE = /^(?:[─━═]{4,}|[╭╮╰╯┌┐└┘├┤┬┴┼─│]+$|(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel|ctrl\+\w+\s+to\s+))/i;
+const TERM_SPINNER_RE = /^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+(?:Thought|Ran|Called|Used|Edited|Read|Wrote|Searched|Explored|Created|Updated|Deleted|Running|Thinking|Waiting|Tool|MCP|Fetching|Checking|Building|Testing|Installing)\b/i;
+const TERM_BARE_ACTIVITY_RE = /^(?:Called\s+\d+\s+(?:MCP\s+)?tools?|Thought\s+for\s+\d|Ran\s+\(|Explored\s+\d+\s+file|Edited\s+\S|Read\s+\d+\s+file|Wrote\s+\S|Searched\s+\S|…\s*\d+\s+more\s+actions?)/i;
+const TERM_SUB_TREE_RE = /^[└├│╰∟]\s+/;
+const TERM_STATUS_CHROME_RE = /^(?:[─━═▀▄█▌▐░▒▓]{3,}|[╭╮╰╯┌┐└┘├┤┬┴┼─│┃\s]+$|[❯›>$#\s│┃]+$|(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel|ctrl\+\w+\s+to\s+|shift\+tab\s+to\s+))/i;
+const TERM_CLI_HINT_SUFFIX_RE = /\s*\((?:ctrl\+\w+\s+to\s+expand|esc\s+to\s+cancel|shift\+tab[^)]*)\)\s*/gi;
+const TERM_SECRET_ASSIGN_RE = /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*\s*=\s*['"]?)([^'"\s;,)]{6,})(['"]?)/gi;
+const TERM_CHECKLIST_HDR_RE = /^(?:[⋮⡇⣿⠿░▒▓:•●○\s]*?)(\d+\s*\/\s*\d+\s+(?:steps?|tasks?|items?)\b.*)$/i;
+const TERM_CHECKLIST_ITEM_RE = /^(?:[└├│╰∟]\s*)?([✓✔☑●◉○◯□☐])\s+(.+)$/;
+
+/**
+ * Detects CLI bottom status-bar / powerline quota-meter / garbled glyph footer rows
+ * (e.g. Antigravity `🤖 Gemini 4 Neon (High)`, `💾 ··· 440.5K/1.0M (42.0%) >200k`,
+ * `⏳ ··· 93.4% 剩余 | 🔄 重置: 3h 38m`) so they never pollute mobile terminal output.
+ */
+function isTerminalStatusFooterLine(tr: string): boolean {
+  if (!tr) return false;
+  if (TERM_STATUS_CHROME_RE.test(tr)) return true;
+  // Powerline PUA glyphs or garbled box glyphs (`⬟`/`⬠`/`召`/`囱`) flanking emoji status lines
+  const strippedGlyphs = tr.replace(/[\uE000-\uF8FF⬟⬠⮀⮂]/g, '').trim();
+  if (!strippedGlyphs) return true;
+  if (/(?:🤖|💾|⏳|📅|🔋)/.test(tr) && (/[⬟⬠召囱\uE000-\uF8FF]/.test(tr) || /剩余|重置:|\/\d+(?:\.\d+)?[KM]\b|>\d+k\b/i.test(tr))) {
+    return true;
+  }
+  // Context/quota progress bar lines with dotted meters or reset countdowns
+  if (/\d+(?:\.\d+)?[KM]\s*\/\s*\d+(?:\.\d+)?[KM]\s*\(\d+(?:\.\d+)?%\)/i.test(tr)) return true;
+  if (/\d+(?:\.\d+)?%\s*剩余\s*(?:\||｜)/.test(tr)) return true;
+  if (/重置[:：]\s*\d+[hmd]/i.test(tr) && /(?:·\s*·|•\s*•|剩余|🔄)/.test(tr)) return true;
+  if (/^[⬟⬠召囱\uE000-\uF8FF\s]*🤖?\s*(?:Gemini|Claude|GPT|Codex|o3|o4)\s+[\w.()-]+(?:\s+\((?:High|Medium|Low|Max)\))?[⬟⬠召囱\uE000-\uF8FF\s]*$/i.test(tr)) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Segments ANSI-stripped live terminal text into clean semantic blocks so agent Markdown output
- * (headings, lists, tables, code blocks, links, file paths, images) renders properly on mobile
- * instead of showing raw unformatted Markdown tokens.
+ * (headings, lists, tables, code blocks, checklists, links, file paths, images) renders cleanly
+ * on mobile with CLI box chrome and status-bar clutter stripped out.
  */
 export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
   const rawLines = String(cleanText || '').replace(/\r\n/g, '\n').split('\n');
@@ -792,8 +864,8 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
       continue;
     }
 
-    // Drop pure box-drawing chrome dividers or footer shortcut hints
-    if (tr && TERM_STATUS_CHROME_RE.test(tr)) {
+    // Drop pure box-drawing chrome dividers, empty input frames, and CLI quota/model status footers
+    if (tr && isTerminalStatusFooterLine(tr)) {
       continue;
     }
 
@@ -815,20 +887,73 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
       flushDiff();
     }
 
-    // User prompt line (`> ...` when preceded by blank or start and NOT a markdown blockquote inside prose)
-    if (/^[❯›]\s+\S/.test(tr)) {
+    // Native execution step checklist block (`::: 0/5 steps · ...` + `└ ● ...` / `○ ...` / `✓ ...`)
+    const chkHdr = tr.match(TERM_CHECKLIST_HDR_RE);
+    if (chkHdr) {
       flushMd();
-      segs.push({ type: 'prompt', text: tr.replace(/^[❯›]\s+/, '') });
+      const titleParts = [chkHdr[1].trim()];
+      const chkItems: TerminalChecklistItem[] = [];
+      let j = i + 1;
+      // Optional wrapped continuation line(s) of checklist header before first bullet
+      while (j < lines.length) {
+        const nextTr = lines[j].trim();
+        if (!nextTr) {
+          j++;
+          continue;
+        }
+        if (isTerminalStatusFooterLine(nextTr)) {
+          j++;
+          continue;
+        }
+        const im = nextTr.match(TERM_CHECKLIST_ITEM_RE);
+        if (im) {
+          const glyph = im[1];
+          const state: 'done' | 'active' | 'pending' =
+            glyph === '✓' || glyph === '✔' || glyph === '☑'
+              ? 'done'
+              : glyph === '●' || glyph === '◉'
+                ? 'active'
+                : 'pending';
+          chkItems.push({ state, text: im[2].trim() });
+          j++;
+          continue;
+        }
+        // Wrapped subtitle right after header before items begin
+        if (chkItems.length === 0 && !TERM_SPINNER_RE.test(nextTr) && !TERM_BARE_ACTIVITY_RE.test(nextTr) && titleParts.length < 3) {
+          titleParts.push(nextTr);
+          j++;
+          continue;
+        }
+        break;
+      }
+      if (chkItems.length > 0) {
+        segs.push({ type: 'checklist', title: titleParts.join(' '), items: chkItems });
+        i = j - 1;
+        continue;
+      }
+    }
+
+    // User prompt line (`❯ ...` with real non-box text)
+    if (/^[❯›]\s+\S/.test(tr)) {
+      const promptBody = tr.replace(/^[❯›]\s+/, '').replace(TERM_CLI_HINT_SUFFIX_RE, '').trim();
+      if (promptBody && !isTerminalStatusFooterLine(promptBody)) {
+        flushMd();
+        segs.push({ type: 'prompt', text: promptBody });
+      }
       continue;
     }
 
-    // Agent tool/thought activity line
-    if (TERM_SPINNER_RE.test(tr)) {
+    // Agent tool/thought activity line (with or without leading spinner glyph)
+    if (TERM_SPINNER_RE.test(tr) || TERM_BARE_ACTIVITY_RE.test(tr)) {
       flushMd();
-      const body = tr.replace(/^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+/, '');
-      const kind = /^Thought|^Thinking/i.test(body)
+      const body = tr
+        .replace(/^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+/, '')
+        .replace(TERM_CLI_HINT_SUFFIX_RE, ' ')
+        .replace(TERM_SECRET_ASSIGN_RE, '$1***$3')
+        .trim();
+      const kind: 'thought' | 'tool' | 'error' | 'ok' = /^Thought|^Thinking/i.test(body)
         ? 'thought'
-        : /\b(error|failed|fatal)\b/i.test(body)
+        : /\b(error|failed|fatal|panic)\b/i.test(body)
           ? 'error'
           : 'tool';
       segs.push({ type: 'activity', kind, text: body });
@@ -839,12 +964,13 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
     if (TERM_SUB_TREE_RE.test(tr) && segs.length > 0 && segs[segs.length - 1].type === 'activity' && mdBuf.length === 0) {
       const prev = segs[segs.length - 1];
       if (prev.type === 'activity') {
-        prev.text = `${prev.text}\n${tr}`;
+        const subClean = tr.replace(TERM_CLI_HINT_SUFFIX_RE, ' ').trim();
+        prev.text = `${prev.text}\n${subClean}`;
         continue;
       }
     }
 
-    // Strip leading CLI bullet glyph (`● ` or `• ` at col 0 used by Claude/Codex before prose paragraphs/headings)
+    // Strip leading CLI bullet glyph (`● ` at col 0 used by Claude/Codex before prose paragraphs/headings)
     if (/^●\s+/.test(tr)) {
       mdBuf.push(ln.replace(/^(\s*)●\s+/, '$1'));
       continue;

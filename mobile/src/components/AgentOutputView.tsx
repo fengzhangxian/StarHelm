@@ -1,55 +1,28 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { InlineMarkdownText, MarkdownView } from './MarkdownView';
-import { segmentTerminalOutput } from '../utils/markdownParser';
+import {
+  segmentTerminalOutput,
+  type TerminalChecklistItem,
+  type TerminalSegment,
+} from '../utils/markdownParser';
+import {
+  buildAgentConversationGroups,
+  classifyStep,
+  hasBlockMarkdown,
+  stripAnsiLite,
+  type CleanedStep,
+  type ConversationItem,
+} from '../utils/agentSteps';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { TaskStep } from '../types';
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
-/**
- * Strips ANSI escape sequences (colors, cursor movement, OSC titles) from raw agent terminal output
- * so mobile screens render clean, comfortable typography instead of escape noise.
- */
 export function stripAnsi(raw: string): string {
-  return String(raw || '')
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
-    .replace(/\u001b[@-Z\\-_]/g, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n');
-}
-
-function stepMeta(kindRaw: string): {
-  label: string;
-  icon: keyof typeof Ionicons.glyphMap;
-  tone: 'accent' | 'ok' | 'warn' | 'err' | 'muted';
-  isProse?: boolean;
-} {
-  const k = (kindRaw || '').toLowerCase();
-  if (k.includes('err') || k.includes('fail')) {
-    return { label: '异常', icon: 'alert-circle-outline', tone: 'err' };
-  }
-  if (k.includes('diff') || k.includes('edit') || k.includes('file') || k.includes('write')) {
-    return { label: '改动', icon: 'code-slash-outline', tone: 'ok' };
-  }
-  if (k.includes('cmd') || k.includes('shell') || k.includes('exec') || k.includes('bash') || k.includes('run')) {
-    return { label: '命令', icon: 'terminal-outline', tone: 'warn' };
-  }
-  if (k.includes('think') || k.includes('plan')) {
-    return { label: '思考', icon: 'sparkles-outline', tone: 'muted' };
-  }
-  if (k.includes('tool') || k.includes('search') || k.includes('read')) {
-    return { label: '工具', icon: 'construct-outline', tone: 'accent' };
-  }
-  if (k.includes('user')) {
-    return { label: '指令', icon: 'person-outline', tone: 'accent', isProse: true };
-  }
-  if (k.includes('assistant') || k.includes('reply') || k.includes('msg') || k.includes('summary') || k.includes('done')) {
-    return { label: '输出', icon: 'chatbubble-ellipses-outline', tone: 'accent', isProse: true };
-  }
-  return { label: kindRaw || '进度', icon: 'ellipse-outline', tone: 'muted' };
+  return stripAnsiLite(raw);
 }
 
 /**
@@ -74,7 +47,7 @@ export function DiffCodeView({
       style={[
         styles.diffWrap,
         {
-          backgroundColor: theme.mode === 'dark' ? 'rgba(6, 9, 18, 0.78)' : 'rgba(15, 23, 42, 0.045)',
+          backgroundColor: theme.diffBg,
           borderColor: theme.border,
         },
       ]}
@@ -138,120 +111,585 @@ export function DiffCodeView({
   );
 }
 
-/**
- * Rich Agent Step Timeline: renders AI messages in Markdown (with inline images & clickable file pills),
- * diffs with syntax coloring, and collapsible raw details for a comfortable mobile reading experience.
- */
-export function AgentStepTimeline({
+function compactStepIcon(step: CleanedStep): keyof typeof Ionicons.glyphMap {
+  const k = (step.rawKind || '').toLowerCase();
+  if (step.role === 'error') return 'alert-circle-outline';
+  if (step.role === 'diff') return 'code-slash-outline';
+  if (step.role === 'user') return 'person-outline';
+  if (step.role === 'assistant') return 'sparkles-outline';
+  if (k.includes('cmd') || k.includes('shell') || k.includes('exec')) return 'terminal-outline';
+  if (k.includes('think') || k.includes('plan')) return 'bulb-outline';
+  if (k.includes('sys') || k.includes('init')) return 'ellipse-outline';
+  return 'construct-outline';
+}
+
+function CompactProcessRow({
   theme,
-  steps,
+  step,
   taskId,
 }: {
   theme: ThemePalette;
-  steps: TaskStep[];
+  step: CleanedStep;
   taskId?: string;
 }) {
-  const [openRaw, setOpenRaw] = useState<Record<number, boolean>>({});
-
-  if (!steps || steps.length === 0) {
-    return <Text style={{ color: theme.text3, fontSize: 13 }}>暂无进度记录</Text>;
-  }
-
-  const toneColor = (tone: 'accent' | 'ok' | 'warn' | 'err' | 'muted') => {
-    switch (tone) {
-      case 'ok':
-        return { fg: theme.ok, bg: theme.okSoft };
-      case 'warn':
-        return { fg: theme.warn, bg: theme.warnSoft };
-      case 'err':
-        return { fg: theme.err, bg: theme.errSoft };
-      case 'accent':
-        return { fg: theme.accent, bg: theme.accentSoft };
-      default:
-        return { fg: theme.text2, bg: theme.sub };
-    }
-  };
+  const [open, setOpen] = useState(false);
+  const hasDetail = Boolean(step.raw && step.raw !== step.title);
+  const bodyText = step.title || step.label;
+  const useBlockMd = step.role === 'assistant' || hasBlockMarkdown(bodyText);
+  const iconColor =
+    step.role === 'error'
+      ? theme.err
+      : step.role === 'diff'
+        ? theme.ok
+        : step.role === 'assistant'
+          ? theme.accent
+          : theme.text3;
 
   return (
-    <View style={styles.timeline}>
-      {steps.slice(-40).map((st, idx) => {
-        const meta = stepMeta(st.kind);
-        const c = toneColor(meta.tone);
-        const cleanRaw = st.raw ? stripAnsi(st.raw).trim() : '';
-        const hasLongRaw = cleanRaw.length > 0 && cleanRaw !== (st.title || '').trim();
-        const defaultOpen = Boolean(meta.isProse && hasLongRaw && cleanRaw.length <= 2400);
-        const isRawOpen = openRaw[idx] !== undefined ? Boolean(openRaw[idx]) : defaultOpen;
-
-        return (
-          <View
-            key={st.id || idx}
+    <View style={styles.procRowWrap}>
+      {/* Compact top meta header so body underneath spans 100% full width (no left/right column squeeze!) */}
+      <Pressable
+        disabled={!hasDetail && !step.diff}
+        onPress={() => setOpen(v => !v)}
+        style={styles.procMetaRow}
+      >
+        <View style={styles.procMetaLeft}>
+          <Ionicons name={compactStepIcon(step)} size={12.5} color={iconColor} />
+          <Text
             style={[
-              styles.stepItem,
-              idx > 0 && { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth },
+              styles.procLbl,
+              { color: step.role === 'assistant' ? theme.accent : step.role === 'error' ? theme.err : theme.text3 },
             ]}
           >
-            <View style={styles.stepHead}>
-              <View style={[styles.stepPill, { backgroundColor: c.bg }]}>
-                <Ionicons name={meta.icon} size={12} color={c.fg} />
-                <Text style={{ color: c.fg, fontSize: 11, fontWeight: '700' }}>{meta.label}</Text>
-              </View>
-              {st.ts ? <Text style={[styles.stepTs, { color: theme.text3 }]}>{st.ts}</Text> : null}
-              {hasLongRaw && (
-                <Pressable
-                  style={{ marginLeft: 'auto' }}
-                  onPress={() => setOpenRaw(prev => ({ ...prev, [idx]: !isRawOpen }))}
-                  hitSlop={8}
-                >
-                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
-                    {isRawOpen ? '收起详情' : '查看输出'}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
+            {step.label}
+          </Text>
+        </View>
+        <View style={styles.procMetaRight}>
+          {step.ts ? <Text style={[styles.procTs, { color: theme.text3 }]}>{step.ts}</Text> : null}
+          {hasDetail && (
+            <Ionicons
+              name={open ? 'chevron-up' : 'chevron-down'}
+              size={13}
+              color={theme.text3}
+            />
+          )}
+        </View>
+      </Pressable>
 
-            {st.title ? <MarkdownView theme={theme} content={st.title} compact taskId={taskId} /> : null}
+      <View style={styles.procBody}>
+        {useBlockMd ? (
+          <MarkdownView theme={theme} content={bodyText} compact taskId={taskId} />
+        ) : (
+          <InlineMarkdownText
+            theme={theme}
+            content={bodyText}
+            taskId={taskId}
+            style={{ color: step.role === 'error' ? theme.err : theme.text2, fontSize: 12.5, lineHeight: 18.5 }}
+            selectable
+          />
+        )}
+      </View>
 
-            {st.diff ? <DiffCodeView theme={theme} diff={st.diff} maxLines={80} /> : null}
+      {open && hasDetail && (
+        <View style={[styles.rawWell, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+          <MarkdownView theme={theme} content={step.raw} compact taskId={taskId} />
+        </View>
+      )}
+    </View>
+  );
+}
 
-            {hasLongRaw && isRawOpen && (
-              <View style={[styles.rawWell, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                <MarkdownView theme={theme} content={cleanRaw} compact taskId={taskId} />
-              </View>
-            )}
-          </View>
-        );
-      })}
+function ProcessAccordion({
+  theme,
+  steps,
+  summary,
+  ts,
+  taskId,
+}: {
+  theme: ThemePalette;
+  steps: CleanedStep[];
+  summary: string;
+  ts: string;
+  taskId?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <View style={[styles.accBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+      <Pressable
+        onPress={() => {
+          Haptics.selectionAsync().catch(() => {});
+          setExpanded(v => !v);
+        }}
+        style={styles.accHead}
+      >
+        <Ionicons
+          name={expanded ? 'chevron-down' : 'chevron-forward'}
+          size={13.5}
+          color={theme.text3}
+        />
+        <Ionicons name="layers-outline" size={13} color={theme.text3} />
+        <Text style={[styles.accTitle, { color: theme.text2 }]} numberOfLines={1}>
+          {summary}
+        </Text>
+        {ts ? <Text style={[styles.procTs, { color: theme.text3 }]}>{ts}</Text> : null}
+      </Pressable>
+
+      {expanded && (
+        <View style={[styles.accBody, { borderTopColor: theme.border }]}>
+          {steps.map((s, idx) => (
+            <CompactProcessRow key={`${s.id}_${idx}`} theme={theme} step={s} taskId={taskId} />
+          ))}
+        </View>
+      )}
     </View>
   );
 }
 
 /**
+ * T3 Code / Orca-style Unified Agent Workbench Card:
+ * Combines「精简对话」(default — collapses noisy init/tool runs, highlights prompts & conclusions),
+ * 「全部步骤」(compact vertical timeline), and「实时终端」(Markdown-rendered terminal) in one card.
+ */
+export function AgentWorkbenchCard({
+  theme,
+  steps,
+  screenText,
+  loadingScreen,
+  isRunning = false,
+  lastScreenUpdatedAt,
+  taskId,
+  onRequestTerminal,
+}: {
+  theme: ThemePalette;
+  steps: TaskStep[];
+  screenText: string;
+  loadingScreen: boolean;
+  isRunning?: boolean;
+  lastScreenUpdatedAt?: number;
+  taskId?: string;
+  onRequestTerminal: () => void;
+}) {
+  const [tab, setTab] = useState<'clean' | 'all' | 'term'>('clean');
+  const [showEarlier, setShowEarlier] = useState(false);
+
+  const convItems = useMemo(() => buildAgentConversationGroups(steps || []), [steps]);
+  const allSteps = useMemo(() => (steps || []).map((st, idx) => classifyStep(st, idx)).filter(s => s.title || s.diff || s.raw), [steps]);
+
+  const RECENT_LIMIT = 8;
+  const hiddenCount = !showEarlier && convItems.length > RECENT_LIMIT ? convItems.length - RECENT_LIMIT : 0;
+  const visibleConv: ConversationItem[] = hiddenCount > 0 ? convItems.slice(-RECENT_LIMIT) : convItems;
+
+  const switchTab = (next: 'clean' | 'all' | 'term') => {
+    Haptics.selectionAsync().catch(() => {});
+    setTab(next);
+    if (next === 'term') onRequestTerminal();
+  };
+
+  return (
+    <View style={styles.wbWrap}>
+      {/* Single-row segmented switcher (T3 Code / Orca style) */}
+      <View style={[styles.wbSegTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+        {(
+          [
+            ['clean', '精简对话'],
+            ['all', `全部步骤${allSteps.length ? ` (${allSteps.length})` : ''}`],
+            ['term', '实时终端'],
+          ] as Array<['clean' | 'all' | 'term', string]>
+        ).map(([k, lbl]) => {
+          const active = tab === k;
+          return (
+            <Pressable
+              key={k}
+              onPress={() => switchTab(k)}
+              style={[
+                styles.wbSegBtn,
+                active && { backgroundColor: theme.accentSoft },
+              ]}
+            >
+              <Text
+                style={{
+                  color: active ? theme.accent : theme.text3,
+                  fontSize: 12,
+                  fontWeight: active ? '700' : '600',
+                }}
+                numberOfLines={1}
+              >
+                {lbl}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {tab === 'term' ? (
+        <AgentTerminalView
+          theme={theme}
+          text={screenText}
+          loading={loadingScreen}
+          isRunning={isRunning}
+          lastUpdatedAt={lastScreenUpdatedAt}
+          onRefresh={onRequestTerminal}
+          taskId={taskId}
+        />
+      ) : tab === 'clean' ? (
+        convItems.length === 0 ? (
+          <Text style={{ color: theme.text3, fontSize: 13, paddingVertical: 6 }}>暂无智能体执行记录</Text>
+        ) : (
+          <View style={styles.convList}>
+            {hiddenCount > 0 && (
+              <Pressable
+                onPress={() => setShowEarlier(true)}
+                style={[styles.earlierBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
+              >
+                <Ionicons name="time-outline" size={13} color={theme.accent} />
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                  展开更早 {hiddenCount} 条对话与过程
+                </Text>
+              </Pressable>
+            )}
+
+            {visibleConv.map((item, idx) => {
+              if (item.type === 'process_group') {
+                return (
+                  <ProcessAccordion
+                    key={`pg_${idx}`}
+                    theme={theme}
+                    steps={item.steps}
+                    summary={item.summary}
+                    ts={item.ts}
+                    taskId={taskId}
+                  />
+                );
+              }
+              if (item.type === 'user') {
+                return (
+                  <View
+                    key={`u_${item.step.id}_${idx}`}
+                    style={[
+                      styles.userBubble,
+                      {
+                        backgroundColor: theme.accentSoft,
+                        borderLeftColor: theme.accent,
+                      },
+                    ]}
+                  >
+                    <View style={styles.bubbleMeta}>
+                      <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>我的指令</Text>
+                      {item.step.ts ? <Text style={[styles.procTs, { color: theme.text3 }]}>{item.step.ts}</Text> : null}
+                    </View>
+                    <MarkdownView theme={theme} content={item.step.title} compact taskId={taskId} />
+                  </View>
+                );
+              }
+              if (item.type === 'error') {
+                return (
+                  <View
+                    key={`e_${item.step.id}_${idx}`}
+                    style={[styles.errBubble, { backgroundColor: theme.errSoft, borderColor: theme.errBorder }]}
+                  >
+                    <View style={styles.bubbleMeta}>
+                      <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }}>执行异常</Text>
+                      {item.step.ts ? <Text style={[styles.procTs, { color: theme.text3 }]}>{item.step.ts}</Text> : null}
+                    </View>
+                    <MarkdownView theme={theme} content={item.step.raw || item.step.title} compact taskId={taskId} />
+                  </View>
+                );
+              }
+              if (item.type === 'diff') {
+                return (
+                  <View key={`d_${item.step.id}_${idx}`} style={{ gap: 6 }}>
+                    <View style={styles.bubbleMeta}>
+                      <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>
+                        代码改动{item.step.title ? ` · ${item.step.title}` : ''}
+                      </Text>
+                      {item.step.ts ? <Text style={[styles.procTs, { color: theme.text3 }]}>{item.step.ts}</Text> : null}
+                    </View>
+                    <DiffCodeView theme={theme} diff={item.step.diff} maxLines={90} />
+                  </View>
+                );
+              }
+              const body =
+                item.step.raw && item.step.raw.length > item.step.title.length
+                  ? item.step.raw
+                  : item.step.title;
+              return (
+                <View key={`a_${item.step.id}_${idx}`} style={styles.assistantBlock}>
+                  <View style={styles.bubbleMeta}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      <Ionicons name="sparkles-outline" size={12.5} color={theme.accent} />
+                      <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '700' }}>智能体回复</Text>
+                    </View>
+                    {item.step.ts ? <Text style={[styles.procTs, { color: theme.text3 }]}>{item.step.ts}</Text> : null}
+                  </View>
+                  <MarkdownView theme={theme} content={body} compact taskId={taskId} />
+                </View>
+              );
+            })}
+          </View>
+        )
+      ) : allSteps.length === 0 ? (
+        <Text style={{ color: theme.text3, fontSize: 13, paddingVertical: 6 }}>暂无步骤记录</Text>
+      ) : (
+        <View style={styles.allList}>
+          {allSteps.slice(-60).map((s, idx) => (
+            <View
+              key={`${s.id}_${idx}`}
+              style={[
+                styles.allRow,
+                idx > 0 && { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth },
+              ]}
+            >
+              <CompactProcessRow theme={theme} step={s} taskId={taskId} />
+              {s.diff ? <DiffCodeView theme={theme} diff={s.diff} maxLines={60} /> : null}
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+type ActivitySeg = Extract<TerminalSegment, { type: 'activity' }>;
+
+type GroupedTerminalItem =
+  | { type: 'activity_group'; items: ActivitySeg[] }
+  | Exclude<TerminalSegment, { type: 'activity' }>;
+
+function groupTerminalSegments(segs: TerminalSegment[]): GroupedTerminalItem[] {
+  const out: GroupedTerminalItem[] = [];
+  let actBuf: ActivitySeg[] = [];
+  const flushAct = () => {
+    if (actBuf.length > 0) {
+      out.push({ type: 'activity_group', items: actBuf });
+      actBuf = [];
+    }
+  };
+  for (const s of segs) {
+    if (s.type === 'activity') {
+      actBuf.push(s);
+    } else {
+      flushAct();
+      out.push(s);
+    }
+  }
+  flushAct();
+  return out;
+}
+
+function TerminalActivityLine({
+  theme,
+  seg,
+  taskId,
+}: {
+  theme: ThemePalette;
+  seg: ActivitySeg;
+  taskId?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = seg.text.length > 100 || seg.text.includes('\n');
+  const fg =
+    seg.kind === 'error'
+      ? theme.err
+      : seg.kind === 'thought'
+        ? theme.text3
+        : theme.accent;
+  const icon: keyof typeof Ionicons.glyphMap =
+    seg.kind === 'error'
+      ? 'alert-circle-outline'
+      : seg.kind === 'thought'
+        ? 'sparkles-outline'
+        : 'terminal-outline';
+
+  return (
+    <Pressable
+      disabled={!isLong}
+      onPress={() => setExpanded(v => !v)}
+      style={styles.termActCompactRow}
+    >
+      <Ionicons name={icon} size={13} color={fg} style={{ marginTop: 2.5 }} />
+      <View style={{ flex: 1 }}>
+        <InlineMarkdownText
+          theme={theme}
+          content={seg.text}
+          taskId={taskId}
+          numberOfLines={!expanded && isLong ? 2 : undefined}
+          style={{
+            color: seg.kind === 'error' ? theme.err : seg.kind === 'thought' ? theme.text3 : theme.text2,
+            fontSize: 12,
+            lineHeight: 17.5,
+          }}
+          selectable={expanded || !isLong}
+        />
+      </View>
+      {isLong && (
+        <Ionicons
+          name={expanded ? 'chevron-up' : 'chevron-down'}
+          size={12.5}
+          color={theme.text3}
+          style={{ marginTop: 2.5 }}
+        />
+      )}
+    </Pressable>
+  );
+}
+
+function TerminalActivityGroup({
+  theme,
+  items,
+  taskId,
+}: {
+  theme: ThemePalette;
+  items: ActivitySeg[];
+  taskId?: string;
+}) {
+  const [expanded, setExpanded] = useState(items.length <= 3);
+  const errCount = items.filter(x => x.kind === 'error').length;
+  const shown = expanded
+    ? items
+    : items.filter((it, idx) => it.kind === 'error' || idx === items.length - 1);
+  const hiddenCnt = items.length - shown.length;
+
+  return (
+    <View style={[styles.termActGroup, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+      {items.length > 3 && (
+        <Pressable
+          onPress={() => {
+            Haptics.selectionAsync().catch(() => {});
+            setExpanded(v => !v);
+          }}
+          style={[
+            styles.termActGroupHead,
+            shown.length > 0 && { borderBottomColor: theme.border, borderBottomWidth: StyleSheet.hairlineWidth },
+          ]}
+        >
+          <Ionicons name={expanded ? 'chevron-down' : 'chevron-forward'} size={13} color={theme.text3} />
+          <Ionicons name="layers-outline" size={12.5} color={theme.text3} />
+          <Text style={{ flex: 1, color: theme.text2, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
+            {expanded
+              ? `执行过程（共 ${items.length} 项）`
+              : `已折叠 ${hiddenCnt} 项工具与思考${errCount > 0 ? ` · 含 ${errCount} 项异常` : ''}`}
+          </Text>
+          <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
+            {expanded ? '收起' : '展开'}
+          </Text>
+        </Pressable>
+      )}
+
+      <View style={styles.termActGroupBody}>
+        {shown.map((seg, i) => (
+          <View
+            key={i}
+            style={
+              i > 0
+                ? { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 6 }
+                : undefined
+            }
+          >
+            <TerminalActivityLine theme={theme} seg={seg} taskId={taskId} />
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function TerminalChecklistCard({
+  theme,
+  title,
+  items,
+}: {
+  theme: ThemePalette;
+  title: string;
+  items: TerminalChecklistItem[];
+}) {
+  const doneCnt = items.filter(x => x.state === 'done').length;
+  const cleanTitle = title.replace(/^\d+\s*\/\s*\d+\s+(?:steps?|tasks?|items?)\s*[·•:\-—]?\s*/i, '').trim() || '执行步骤';
+  return (
+    <View style={[styles.chkCard, { backgroundColor: theme.sub, borderColor: theme.accentBorder }]}>
+      <View style={[styles.chkHead, { borderBottomColor: theme.border }]}>
+        <Ionicons name="list-outline" size={13.5} color={theme.accent} />
+        <Text style={{ flex: 1, color: theme.text1, fontSize: 12, fontWeight: '600' }} numberOfLines={2}>
+          {cleanTitle}
+        </Text>
+        <View style={[styles.chkBadge, { backgroundColor: theme.accentSoft }]}>
+          <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+            {doneCnt}/{items.length}
+          </Text>
+        </View>
+      </View>
+      <View style={styles.chkBody}>
+        {items.map((it, idx) => {
+          const isDone = it.state === 'done';
+          const isActive = it.state === 'active';
+          return (
+            <View key={idx} style={styles.chkRow}>
+              <Ionicons
+                name={isDone ? 'checkmark-circle' : isActive ? 'ellipse' : 'ellipse-outline'}
+                size={isActive ? 11 : 14}
+                color={isDone ? theme.ok : isActive ? theme.accent : theme.text3}
+                style={{ marginTop: isActive ? 4 : 2 }}
+              />
+              <Text
+                style={{
+                  flex: 1,
+                  color: isActive ? theme.text1 : isDone ? theme.text3 : theme.text2,
+                  fontSize: 12.5,
+                  lineHeight: 18,
+                  fontWeight: isActive ? '600' : '400',
+                  textDecorationLine: isDone ? 'line-through' : 'none',
+                }}
+              >
+                {it.text}
+              </Text>
+            </View>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+function fmtTimeClock(ms?: number): string {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/**
  * Markdown-aware Agent Live Terminal renderer:
- * - Default「阅读视图」: renders Markdown headings, lists, tables, code blocks, diffs, inline images,
- *   and clickable file/HTML pills comfortably wrapped for mobile screens.
- * - Optional「原始终端」: shows classic horizontal-scroll monospace terminal output.
+ * - Default「阅读视图」: renders Markdown headings, lists, checklists, tables, code blocks, diffs,
+ *   compact grouped tool activity, inline images, and clickable file/HTML pills with CLI chrome stripped.
+ * - Optional「纯文本」: shows classic horizontal-scroll monospace terminal output.
  */
 export function AgentTerminalView({
   theme,
   text,
   loading,
+  isRunning = false,
+  lastUpdatedAt,
+  onRefresh,
   taskId,
 }: {
   theme: ThemePalette;
   text: string;
   loading: boolean;
+  isRunning?: boolean;
+  lastUpdatedAt?: number;
+  onRefresh?: () => void;
   taskId?: string;
 }) {
   const [mode, setMode] = useState<'rich' | 'raw'>('rich');
   const clean = stripAnsi(text).trim();
 
-  if (loading) {
+  if (loading && !clean) {
     return (
       <View
         style={[
           styles.termWrap,
           {
-            backgroundColor: theme.mode === 'dark' ? 'rgba(6, 9, 18, 0.78)' : 'rgba(15, 23, 42, 0.04)',
+            backgroundColor: theme.termBg,
             borderColor: theme.border,
           },
         ]}
@@ -266,65 +704,89 @@ export function AgentTerminalView({
         style={[
           styles.termWrap,
           {
-            backgroundColor: theme.mode === 'dark' ? 'rgba(6, 9, 18, 0.78)' : 'rgba(15, 23, 42, 0.04)',
+            backgroundColor: theme.termBg,
             borderColor: theme.border,
           },
         ]}
       >
-        <Text style={[styles.termHint, { color: theme.text3 }]}>暂无终端输出</Text>
+        <View style={[styles.termBar, { borderBottomColor: theme.border }]}>
+          <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>
+            {isRunning ? '等待智能体输出…' : '暂无终端输出'}
+          </Text>
+          {onRefresh && (
+            <Pressable onPress={onRefresh} hitSlop={8}>
+              <Ionicons name="refresh-outline" size={15} color={theme.accent} />
+            </Pressable>
+          )}
+        </View>
+        <Text style={[styles.termHint, { color: theme.text3 }]}>
+          {isRunning ? '连接正常，有新输出时会自动推送显示' : '当前任务暂无实时终端快照'}
+        </Text>
       </View>
     );
   }
 
-  const segments = mode === 'rich' ? segmentTerminalOutput(clean) : [];
+  const groupedSegments = mode === 'rich' ? groupTerminalSegments(segmentTerminalOutput(clean)) : [];
   const rawLines = mode === 'raw' ? clean.split('\n').slice(-180) : [];
+  const clockStr = fmtTimeClock(lastUpdatedAt);
 
   return (
     <View
       style={[
         styles.termWrap,
         {
-          backgroundColor:
-            mode === 'raw'
-              ? 'rgba(6, 9, 18, 0.86)'
-              : theme.mode === 'dark'
-                ? 'rgba(10, 15, 28, 0.72)'
-                : 'rgba(248, 250, 252, 0.9)',
+          backgroundColor: mode === 'raw' ? theme.termRawBg : theme.termBg,
           borderColor: theme.border,
         },
       ]}
     >
-      {/* Mode Switch Header */}
       <View style={[styles.termBar, { borderBottomColor: theme.border }]}>
-        <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>
-          {mode === 'rich' ? 'Markdown 阅读渲染' : '原始等宽终端'}
-        </Text>
-        <View style={[styles.termSeg, { backgroundColor: theme.sub }]}>
-          <Pressable
-            onPress={() => setMode('rich')}
-            style={[styles.termSegBtn, mode === 'rich' && { backgroundColor: theme.accentSoft }]}
-          >
-            <Text style={{ color: mode === 'rich' ? theme.accent : theme.text3, fontSize: 11, fontWeight: '700' }}>
-              阅读视图
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setMode('raw')}
-            style={[styles.termSegBtn, mode === 'raw' && { backgroundColor: theme.accentSoft }]}
-          >
-            <Text style={{ color: mode === 'raw' ? theme.accent : theme.text3, fontSize: 11, fontWeight: '700' }}>
-              纯文本
-            </Text>
-          </Pressable>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+          {isRunning && <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />}
+          <Text style={{ color: isRunning ? theme.ok : theme.text3, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
+            {isRunning ? `实时同步${clockStr ? ` · ${clockStr}` : ''}` : clockStr ? `更新于 ${clockStr}` : '终端记录'}
+          </Text>
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          {onRefresh && (
+            <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                onRefresh();
+              }}
+              style={[styles.termRefreshBtn, { backgroundColor: theme.sub }]}
+              hitSlop={6}
+            >
+              <Ionicons name="refresh-outline" size={13} color={theme.text2} />
+            </Pressable>
+          )}
+          <View style={[styles.termSeg, { backgroundColor: theme.sub }]}>
+            <Pressable
+              onPress={() => setMode('rich')}
+              style={[styles.termSegBtn, mode === 'rich' && { backgroundColor: theme.accentSoft }]}
+            >
+              <Text style={{ color: mode === 'rich' ? theme.accent : theme.text3, fontSize: 11, fontWeight: '700' }}>
+                阅读视图
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setMode('raw')}
+              style={[styles.termSegBtn, mode === 'raw' && { backgroundColor: theme.accentSoft }]}
+            >
+              <Text style={{ color: mode === 'raw' ? theme.accent : theme.text3, fontSize: 11, fontWeight: '700' }}>
+                纯文本
+              </Text>
+            </Pressable>
+          </View>
         </View>
       </View>
 
       {mode === 'rich' ? (
         <View style={styles.richTermBody}>
-          {segments.map((seg, idx) => {
+          {groupedSegments.map((seg, idx) => {
             if (seg.type === 'prompt') {
               return (
-                <View key={idx} style={[styles.termPromptBox, { backgroundColor: theme.accentSoft, borderColor: theme.border }]}>
+                <View key={idx} style={[styles.termPromptBox, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
                   <Ionicons name="chevron-forward" size={13} color={theme.accent} style={{ marginTop: 3 }} />
                   <View style={{ flex: 1 }}>
                     <InlineMarkdownText
@@ -338,37 +800,11 @@ export function AgentTerminalView({
                 </View>
               );
             }
-            if (seg.type === 'activity') {
-              const fg =
-                seg.kind === 'error'
-                  ? theme.err
-                  : seg.kind === 'thought'
-                    ? theme.text3
-                    : theme.accent;
-              const icon: keyof typeof Ionicons.glyphMap =
-                seg.kind === 'error'
-                  ? 'alert-circle-outline'
-                  : seg.kind === 'thought'
-                    ? 'sparkles-outline'
-                    : 'terminal-outline';
-              return (
-                <View key={idx} style={[styles.termActRow, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                  <Ionicons name={icon} size={13} color={fg} style={{ marginTop: 2.5 }} />
-                  <View style={{ flex: 1 }}>
-                    <InlineMarkdownText
-                      theme={theme}
-                      content={seg.text}
-                      taskId={taskId}
-                      style={{
-                        color: seg.kind === 'error' ? theme.err : theme.text2,
-                        fontSize: 12,
-                        lineHeight: 18,
-                      }}
-                      selectable
-                    />
-                  </View>
-                </View>
-              );
+            if (seg.type === 'activity_group') {
+              return <TerminalActivityGroup key={idx} theme={theme} items={seg.items} taskId={taskId} />;
+            }
+            if (seg.type === 'checklist') {
+              return <TerminalChecklistCard key={idx} theme={theme} title={seg.title} items={seg.items} />;
             }
             if (seg.type === 'diff') {
               return <DiffCodeView key={idx} theme={theme} diff={seg.text} maxLines={90} />;
@@ -390,12 +826,12 @@ export function AgentTerminalView({
                     styles.termLine,
                     {
                       color: isErr
-                        ? '#FDA4AF'
+                        ? theme.err
                         : isOk
-                          ? '#6EE7B7'
+                          ? theme.ok
                           : isPrompt
-                            ? '#93C5FD'
-                            : '#D8E2F3',
+                            ? theme.accent
+                            : theme.termText,
                       fontWeight: isPrompt ? '600' : '400',
                     },
                   ]}
@@ -413,23 +849,104 @@ export function AgentTerminalView({
 }
 
 const styles = StyleSheet.create({
-  timeline: { gap: 2 },
-  stepItem: { paddingVertical: 10, gap: 7 },
-  stepHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  stepPill: {
+  wbWrap: { gap: 11 },
+  wbSegTrack: {
+    flexDirection: 'row',
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 3,
+    gap: 3,
+  },
+  wbSegBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 7,
+    paddingHorizontal: 6,
+    borderRadius: RADIUS.pill,
+  },
+  convList: { gap: 9 },
+  earlierBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  accBox: {
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  accHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8.5,
+  },
+  accTitle: { flex: 1, fontSize: 12.5, fontWeight: '500' },
+  accBody: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 6,
+    paddingVertical: 7,
+    gap: 8,
+  },
+  procRowWrap: { gap: 4 },
+  procMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  procMetaLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  procMetaRight: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: RADIUS.pill,
   },
-  stepTs: { fontSize: 11, fontVariant: ['tabular-nums'] },
-  rawWell: {
+  procBody: {
+    width: '100%',
+  },
+  procLbl: { fontSize: 11.5, fontWeight: '600' },
+  procTs: { fontSize: 10.5, fontVariant: ['tabular-nums'] },
+  userBubble: {
+    borderLeftWidth: 2.5,
     borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    gap: 5,
+  },
+  errBubble: {
     borderWidth: StyleSheet.hairlineWidth,
-    padding: 11,
-    marginTop: 2,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    gap: 5,
+  },
+  assistantBlock: {
+    gap: 5,
+    paddingVertical: 2,
+  },
+  bubbleMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  allList: { gap: 2 },
+  allRow: { paddingVertical: 6, gap: 6 },
+  rawWell: {
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 7,
+    paddingVertical: 7,
   },
   diffWrap: {
     borderRadius: RADIUS.md,
@@ -473,8 +990,9 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.pill,
   },
   richTermBody: {
-    padding: 12,
-    gap: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 10,
+    gap: 9,
   },
   termPromptBox: {
     flexDirection: 'row',
@@ -485,14 +1003,67 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.sm,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  termActRow: {
+  termActGroup: {
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  termActGroupHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  termActGroupBody: {
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    gap: 6,
+  },
+  termActCompactRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+  },
+  chkCard: {
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  chkHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  chkBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADIUS.pill,
+  },
+  chkBody: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 6,
+  },
+  chkRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: RADIUS.sm,
-    borderWidth: StyleSheet.hairlineWidth,
+  },
+  liveDot: {
+    width: 6.5,
+    height: 6.5,
+    borderRadius: 3.5,
+  },
+  termRefreshBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   termInner: { padding: 12 },
   termHint: { padding: 14, fontSize: 12.5 },

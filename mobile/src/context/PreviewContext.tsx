@@ -12,6 +12,7 @@ export interface PreviewFilePayload {
   lang?: string;
   content?: string;
   dataUrl?: string;
+  dataBase64?: string;
   truncated?: boolean;
 }
 
@@ -32,7 +33,7 @@ interface PreviewContextValue {
   online: boolean;
   defaultTaskId: string;
   activePreview: ActivePreviewState | null;
-  resolveImageUri: (target: string, taskId?: string, thumb?: boolean) => Promise<string | null>;
+  resolveImageUri: (target: string, taskId?: string, thumb?: boolean, forceProxy?: boolean) => Promise<string | null>;
   openFilePreview: (path: string, opts?: { title?: string; taskId?: string }) => void;
   openImagePreview: (target: string, opts?: { title?: string; taskId?: string }) => void;
   openHtmlPreview: (html: string, title?: string) => void;
@@ -51,6 +52,7 @@ const PreviewContext = createContext<PreviewContextValue>({
 });
 
 const MAX_CACHE = 80;
+const MAX_CONCURRENT_IMG_RPCS = 2;
 
 export function PreviewProvider({
   callRpc,
@@ -66,6 +68,24 @@ export function PreviewProvider({
   const [activePreview, setActivePreview] = useState<ActivePreviewState | null>(null);
   const imgCacheRef = useRef<Map<string, string>>(new Map());
   const inFlightRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const activeImgJobsRef = useRef(0);
+  const imgQueueRef = useRef<Array<() => void>>([]);
+
+  const runBoundedImgJob = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
+    if (activeImgJobsRef.current >= MAX_CONCURRENT_IMG_RPCS) {
+      await new Promise<void>(resolve => {
+        imgQueueRef.current.push(resolve);
+      });
+    }
+    activeImgJobsRef.current++;
+    try {
+      return await fn();
+    } finally {
+      activeImgJobsRef.current--;
+      const next = imgQueueRef.current.shift();
+      if (next) next();
+    }
+  }, []);
 
   const putCache = (key: string, val: string) => {
     const cache = imgCacheRef.current;
@@ -77,18 +97,18 @@ export function PreviewProvider({
   };
 
   const resolveImageUri = useCallback(
-    async (rawTarget: string, taskId?: string, thumb = true): Promise<string | null> => {
-      const target = String(rawTarget || '').trim();
+    async (rawTarget: string, taskId?: string, thumb = true, forceProxy = false): Promise<string | null> => {
+      const target = String(rawTarget || '').trim().replace(/^<|>$/g, '');
       if (!target) return null;
       if (/^data:image\//i.test(target)) return target;
 
-      // Direct public HTTPS image URL (not needing desktop proxy)
-      if (/^https?:\/\//i.test(target) && !isProxyImageUrl(target)) {
+      // Direct public HTTPS image URL (unless caller asks to proxy via desktop after direct load failed)
+      if (!forceProxy && /^https?:\/\//i.test(target) && !isProxyImageUrl(target)) {
         return target;
       }
 
       const tid = taskId || defaultTaskId || '';
-      const cacheKey = `${tid}|${thumb ? 't' : 'f'}|${target}`;
+      const cacheKey = `${tid}|${thumb ? 't' : 'f'}|${forceProxy ? 'p' : 'd'}|${target}`;
       const hit = imgCacheRef.current.get(cacheKey);
       if (hit) return hit;
 
@@ -97,49 +117,54 @@ export function PreviewProvider({
 
       if (!callRpc || !online) return null;
 
-      const prom = (async (): Promise<string | null> => {
-        try {
-          let dataUrl = '';
-          if (target.startsWith('source-media:')) {
-            const mediaId = target.slice('source-media:'.length);
-            const res = await callRpc<{ dataUrl?: string }>('mobile.previewSourceMedia', {
-              taskId: tid,
-              mediaId,
-              thumb,
-            });
-            dataUrl = res?.dataUrl || '';
-          } else if (isProxyImageUrl(target)) {
-            const res = await callRpc<{ dataUrl?: string }>('mobile.previewInlineImage', {
-              taskId: tid,
-              url: target,
-              thumb,
-            });
-            dataUrl = res?.dataUrl || '';
-          } else {
-            const ref = parseLocalFileRef(target);
-            const res = await callRpc<{ dataUrl?: string }>('mobile.previewLocalImage', {
-              taskId: tid,
-              path: ref.filePart,
-              thumb,
-            });
-            dataUrl = res?.dataUrl || '';
+      const prom = runBoundedImgJob(async (): Promise<string | null> => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            let dataUrl = '';
+            if (target.startsWith('source-media:')) {
+              const mediaId = target.slice('source-media:'.length);
+              const res = await callRpc<{ dataUrl?: string }>('mobile.previewSourceMedia', {
+                taskId: tid,
+                mediaId,
+                thumb,
+              });
+              dataUrl = res?.dataUrl || '';
+            } else if (forceProxy || isProxyImageUrl(target)) {
+              const res = await callRpc<{ dataUrl?: string }>('mobile.previewInlineImage', {
+                taskId: tid,
+                url: target,
+                thumb,
+              });
+              dataUrl = res?.dataUrl || '';
+            } else {
+              const ref = parseLocalFileRef(target);
+              const res = await callRpc<{ dataUrl?: string }>('mobile.previewLocalImage', {
+                taskId: tid,
+                path: ref.filePart,
+                thumb,
+              });
+              dataUrl = res?.dataUrl || '';
+            }
+            if (dataUrl) {
+              putCache(cacheKey, dataUrl);
+              return dataUrl;
+            }
+          } catch {
+            if (attempt === 0) {
+              await new Promise(r => setTimeout(r, 450));
+              continue;
+            }
           }
-          if (dataUrl) {
-            putCache(cacheKey, dataUrl);
-            return dataUrl;
-          }
-          return null;
-        } catch {
-          return null;
-        } finally {
-          inFlightRef.current.delete(cacheKey);
         }
-      })();
+        return null;
+      }).finally(() => {
+        inFlightRef.current.delete(cacheKey);
+      });
 
       inFlightRef.current.set(cacheKey, prom);
       return prom;
     },
-    [callRpc, online, defaultTaskId],
+    [callRpc, online, defaultTaskId, runBoundedImgJob],
   );
 
   const openImagePreview = useCallback(

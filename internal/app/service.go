@@ -1744,13 +1744,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if mt == "" {
 			mt = "application/octet-stream"
 		}
-		return map[string]any{
+		resBin := map[string]any{
 			"kind":      "binary",
 			"name":      base,
 			"localPath": absPath,
 			"mimeType":  mt,
 			"size":      fi.Size(),
-		}, nil
+		}
+		// Include base64 bytes for compact binary files (<= 2.2MB, e.g. PDF/DOCX/ZIP) so mobile can save/share them.
+		if fi.Size() > 0 && fi.Size() <= 2200*1024 {
+			if rawBin, rErr := os.ReadFile(absPath); rErr == nil {
+				resBin["dataBase64"] = base64.StdEncoding.EncodeToString(rawBin)
+			}
+		}
+		return resBin, nil
 
 	case "addTaskComment":
 		var p struct {

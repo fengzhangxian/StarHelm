@@ -144,7 +144,7 @@ export function CodeReviewDetailScreen({
       >
         <Text style={[styles.title, { color: theme.text1 }]}>{item.title || item.displayTitle}</Text>
         {item.highRisk && (item.riskFlags || []).length > 0 && (
-          <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: 'rgba(251, 191, 36, 0.4)' }}>
+          <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: theme.warnBorder }}>
             <View style={styles.riskInner}>
               {(item.riskFlags || []).map(rf => (
                 <View key={rf} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -284,8 +284,8 @@ export function CodeReviewDetailScreen({
               <GlassButton
                 theme={theme}
                 variant="glass"
-                size="md"
-                label="仅发表评论"
+                size="sm"
+                label="仅评论"
                 disabled={submitting}
                 onPress={() => handleSubmit('COMMENT_ONLY')}
                 style={{ flex: 1 }}
@@ -293,16 +293,16 @@ export function CodeReviewDetailScreen({
               <GlassButton
                 theme={theme}
                 variant="danger"
-                size="md"
+                size="sm"
                 label="不通过"
                 disabled={submitting}
                 onPress={() => handleSubmit('NOT_PASS')}
-                style={{ flex: 0.85 }}
+                style={{ flex: 1 }}
               />
               <GlassButton
                 theme={theme}
                 variant="success"
-                size="md"
+                size="sm"
                 icon="checkmark"
                 label="通过"
                 disabled={submitting}

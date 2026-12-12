@@ -381,7 +381,7 @@ export function PairScannerScreen({
             theme={theme}
             strong
             radius={RADIUS.md}
-            style={[styles.errBox, { borderColor: 'rgba(251, 113, 133, 0.45)' }]}
+            style={[styles.errBox, { borderColor: theme.errBorder }]}
           >
             <View style={styles.errInner}>
               <Ionicons name="alert-circle" size={18} color={theme.err} />

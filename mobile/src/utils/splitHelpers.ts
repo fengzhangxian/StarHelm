@@ -1,0 +1,338 @@
+import type {
+  MobileStationOption,
+  MobileStationSubAgent,
+  MobileTaskDetail,
+  RepoEntry,
+  SubtaskSplitItem,
+  SubtaskSplitProposal,
+} from '../types';
+
+export interface SplitRoleOption {
+  value: string;
+  label: string;
+  owner: 'self' | 'other';
+}
+
+export const SPLIT_ROLE_OPTIONS: SplitRoleOption[] = [
+  { value: 'app', label: 'APP 开发', owner: 'other' },
+  { value: 'algorithm', label: '算法支持', owner: 'other' },
+  { value: 'backend_self', label: '后端（自己）', owner: 'self' },
+  { value: 'backend_other', label: '后端（其他服务）', owner: 'other' },
+  { value: 'frontend', label: '前端 / Web', owner: 'other' },
+  { value: 'qa', label: '测试验收', owner: 'other' },
+];
+
+export function splitRoleMeta(role?: string): SplitRoleOption {
+  const k = String(role || '').toLowerCase();
+  return (
+    SPLIT_ROLE_OPTIONS.find(r => r.value === k) || {
+      value: k || 'backend_self',
+      label: '后端（自己）',
+      owner: 'self',
+    }
+  );
+}
+
+export function isSplitHostStation(stationId: string): boolean {
+  return stationId === 'orca' || stationId === 't3code';
+}
+
+export function getSplitSubAgentsForStation(
+  stations: MobileStationOption[],
+  stationId: string,
+): MobileStationSubAgent[] {
+  if (!isSplitHostStation(stationId)) return [];
+  const host = stations.find(s => s.id === stationId);
+  if (Array.isArray(host?.subAgents) && host.subAgents.length > 0) {
+    return host.subAgents.filter(a => a && a.id);
+  }
+  const byId = Object.fromEntries(stations.map(s => [s.id, s]));
+  if (stationId === 't3code') {
+    return [
+      { id: 'claudeAgent', name: 'Claude Code', availableModels: byId.claude?.availableModels || ['opus', 'sonnet', 'haiku'] },
+      { id: 'antigravity', name: 'Antigravity', availableModels: byId.agy?.availableModels || ['gemini-4-neon-high', 'gemini-4-neon'] },
+      { id: 'codex', name: 'Codex', availableModels: byId.codex?.availableModels || ['gpt-5.4', 'o3'] },
+    ];
+  }
+  return [
+    { id: 'claude', name: 'Claude Code', availableModels: byId.claude?.availableModels || ['sonnet', 'opus', 'haiku'] },
+    { id: 'antigravity', name: 'Antigravity', availableModels: byId.agy?.availableModels || ['gemini-4-neon-high', 'gemini-4-neon'] },
+    { id: 'codex', name: 'Codex', availableModels: byId.codex?.availableModels || ['gpt-5.4', 'o3'] },
+    { id: 'cursor', name: 'Cursor', availableModels: byId.cursor?.availableModels || ['auto', 'claude-4-sonnet'] },
+  ];
+}
+
+export function getSplitModelsForStation(
+  stations: MobileStationOption[],
+  stationId: string,
+  subAgentId: string,
+): string[] {
+  const models: string[] = [];
+  const seen = new Set<string>();
+  const pushM = (m?: string) => {
+    const s = String(m || '').trim();
+    if (!s || seen.has(s.toLowerCase())) return;
+    seen.add(s.toLowerCase());
+    models.push(s);
+  };
+  if (isSplitHostStation(stationId)) {
+    const subs = getSplitSubAgentsForStation(stations, stationId);
+    const target = String(subAgentId || '').trim().toLowerCase();
+    const hit =
+      (target && subs.find(a => a.id.toLowerCase() === target)) ||
+      subs.find(a => a.default) ||
+      subs[0];
+    if (hit) {
+      const driverLow = String(hit.driver || hit.id || '').toLowerCase();
+      const directId =
+        driverLow === 'antigravity' || driverLow === 'agy'
+          ? 'agy'
+          : driverLow === 'claude' || driverLow === 'claudeagent'
+            ? 'claude'
+            : driverLow;
+      const directSt = stations.find(s => s.id === directId);
+      if (Array.isArray(directSt?.availableModels)) {
+        directSt.availableModels.forEach(pushM);
+      }
+      if (hit.defaultModel) pushM(hit.defaultModel);
+      (hit.availableModels || []).forEach(pushM);
+    }
+    return models;
+  }
+  const st = stations.find(s => s.id === stationId);
+  if (st?.defaultModel) pushM(st.defaultModel);
+  if (Array.isArray(st?.availableModels)) st.availableModels.forEach(pushM);
+  return models;
+}
+
+export function splitStationSupportsEffort(stationId: string, subAgentId: string): boolean {
+  const id = String(stationId || '');
+  if (id === '' || id === 'claude' || id === 'codex' || id === 'agy') return true;
+  if (isSplitHostStation(id)) {
+    return String(subAgentId || '').toLowerCase() !== 'cursor';
+  }
+  return false;
+}
+
+export function collectSplitRepoCandidates(
+  task: Pick<MobileTaskDetail, 'workspacePath' | 'repoPath' | 'repo'>,
+  repos: RepoEntry[],
+  selectedPaths: string[] = [],
+): Array<{ path: string; label: string; isCurrent: boolean }> {
+  const seen = new Set<string>();
+  const list: Array<{ path: string; label: string; isCurrent: boolean }> = [];
+  const add = (p?: string, label?: string, isCurrent = false) => {
+    const clean = String(p || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    const shortLbl =
+      String(label || '').trim() || clean.replace(/\\/g, '/').split('/').pop() || clean;
+    list.push({ path: clean, label: shortLbl, isCurrent });
+  };
+  if (task.workspacePath) add(task.workspacePath, task.repo, true);
+  if (task.repoPath) add(task.repoPath, task.repo, true);
+  for (const r of repos || []) add(r.path, r.name, false);
+  for (const p of selectedPaths) add(p, '', false);
+  return list;
+}
+
+export function buildDefaultYunxiaoSubtaskDesc(
+  task: Pick<MobileTaskDetail, 'title' | 'srcLbl' | 'sourceUrl'>,
+  item: Pick<SubtaskSplitItem, 'description' | 'acceptance'>,
+): string {
+  const lines: string[] = [];
+  let parentRef = String(task?.title || '').trim();
+  let lbl = String(task?.srcLbl || '').trim();
+  if (lbl.startsWith('云效 · ')) lbl = lbl.slice('云效 · '.length).trim();
+  if (lbl) parentRef = parentRef ? `${lbl} · ${parentRef}` : lbl;
+  const url = String(task?.sourceUrl || '').trim();
+  if (url && parentRef) lines.push(`原需求：[${parentRef}](${url})`);
+  else if (parentRef) lines.push(`原需求：${parentRef}`);
+
+  const desc = String(item?.description || '').trim();
+  const acc = String(item?.acceptance || '').trim();
+  let body = desc;
+  if (acc) {
+    body = body ? `${body}\n\n验收要点：\n${acc}` : `验收要点：\n${acc}`;
+  }
+  if (body) lines.push(body);
+  return lines.join('\n\n').trim();
+}
+
+export function getEffectiveYunxiaoSubtaskDesc(
+  task: Pick<MobileTaskDetail, 'title' | 'srcLbl' | 'sourceUrl'>,
+  item: Pick<SubtaskSplitItem, 'description' | 'acceptance' | 'yunxiaoDescription'>,
+): string {
+  const custom = String(item?.yunxiaoDescription || '').trim();
+  return custom || buildDefaultYunxiaoSubtaskDesc(task, item);
+}
+
+export function detectSplitDepCycles(items: Array<{ dependsOnIndex?: number }>): Set<number> {
+  const inCycle = new Set<number>();
+  const list = Array.isArray(items) ? items : [];
+  for (let i = 0; i < list.length; i++) {
+    const seen = new Map<number, number>();
+    let cur = i;
+    let step = 0;
+    while (cur >= 0 && cur < list.length) {
+      const prev = seen.get(cur);
+      if (prev !== undefined) {
+        for (const [k, sIdx] of seen.entries()) {
+          if (sIdx >= prev) inCycle.add(k);
+        }
+        break;
+      }
+      seen.set(cur, step++);
+      const nxt = Number(list[cur]?.dependsOnIndex);
+      if (!Number.isInteger(nxt) || nxt < 0 || nxt >= list.length || nxt === cur) break;
+      cur = nxt;
+    }
+  }
+  return inCycle;
+}
+
+export function formatSplitDepOptionLabel(
+  it: Pick<SubtaskSplitItem, 'title' | 'role'>,
+  j: number,
+  isReqMode: boolean,
+): string {
+  const rawTitle = String(it?.title || '').trim();
+  const shortTitle = rawTitle.length > 14 ? `${rawTitle.slice(0, 14)}…` : rawTitle;
+  if (isReqMode) {
+    const rm = splitRoleMeta(it?.role);
+    const roleShort = rm.label.replace(/（.*?）/g, '');
+    return shortTitle ? `#${j + 1} [${roleShort}] ${shortTitle}` : `#${j + 1} [${roleShort}]`;
+  }
+  return shortTitle ? `#${j + 1} ${shortTitle}` : `依赖子任务 #${j + 1}`;
+}
+
+export function computeSplitFooterStats(
+  items: SubtaskSplitItem[],
+  canCreateYunxiao: boolean,
+): {
+  validCount: number;
+  yxPlanCount: number;
+  localPlanCount: number;
+  collabOnlyCount: number;
+  unassignedOtherCount: number;
+  hasCycle: boolean;
+  cycleSet: Set<number>;
+  summaryHint: string;
+} {
+  const valid = items.filter(it => String(it.title || '').trim().length > 0);
+  const yxPlanCount = valid.filter(it => it.createYunxiao && canCreateYunxiao).length;
+  const localPlanCount = valid.filter(it => it.createLocalTask).length;
+  const collabOnlyCount = valid.filter(
+    it => it.createYunxiao && canCreateYunxiao && !it.createLocalTask,
+  ).length;
+  const unassignedOtherCount = valid.filter(
+    it =>
+      it.createYunxiao &&
+      canCreateYunxiao &&
+      it.ownerScope === 'other' &&
+      !String(it.assigneeId || '').trim(),
+  ).length;
+  const cycleSet = detectSplitDepCycles(items);
+  const hasCycle = cycleSet.size > 0;
+  const parts: string[] = [];
+  if (yxPlanCount > 0) parts.push(`建 ${yxPlanCount} 条云效子单`);
+  if (localPlanCount > 0) parts.push(`${localPlanCount} 条进我的待办`);
+  if (collabOnlyCount > 0) parts.push(`${collabOnlyCount} 条仅协作追踪`);
+  if (unassignedOtherCount > 0) parts.push(`${unassignedOtherCount} 条待选负责人`);
+  if (hasCycle) parts.push('存在循环依赖');
+  return {
+    validCount: valid.length,
+    yxPlanCount,
+    localPlanCount,
+    collabOnlyCount,
+    unassignedOtherCount,
+    hasCycle,
+    cycleSet,
+    summaryHint: parts.join(' · '),
+  };
+}
+
+export function resolveSplitTypeForCat(
+  proposal: SubtaskSplitProposal | null,
+  cat: string,
+): { id: string; name: string } {
+  const types = Array.isArray(proposal?.workitemTypes) ? proposal.workitemTypes : [];
+  const want = cat === 'Req' ? 'Req' : 'Task';
+  if (want === 'Req' && proposal?.defaultReqTypeId) {
+    const m = types.find(x => x.id === proposal.defaultReqTypeId);
+    return { id: proposal.defaultReqTypeId, name: m?.name || '需求' };
+  }
+  if (want === 'Task' && proposal?.defaultTaskTypeId) {
+    const m = types.find(x => x.id === proposal.defaultTaskTypeId);
+    return { id: proposal.defaultTaskTypeId, name: m?.name || '任务' };
+  }
+  const found = types.find(x => x.category === want);
+  return found ? { id: found.id, name: found.name } : { id: '', name: want === 'Req' ? '需求' : '任务' };
+}
+
+export function normalizeApplySplitItems(
+  items: SubtaskSplitItem[],
+  proposal: SubtaskSplitProposal | null,
+): SubtaskSplitItem[] {
+  const idxMap = new Map<number, number>();
+  const validItems: SubtaskSplitItem[] = [];
+  items.forEach((it, origIdx) => {
+    const title = String(it.title || '').trim();
+    if (!title) return;
+    idxMap.set(origIdx, validItems.length);
+    const wt = resolveSplitTypeForCat(proposal, it.workitemCategory || 'Task');
+    validItems.push({
+      ...it,
+      title,
+      yunxiaoDescription: String(it.yunxiaoDescription || '').trim(),
+      workitemTypeId: it.workitemTypeId || wt.id,
+      workitemTypeName: it.workitemTypeName || wt.name,
+    });
+  });
+  return validItems.map((it, newIdx) => {
+    const origDep = Number(it.dependsOnIndex);
+    const mappedDep =
+      origDep >= 0 && idxMap.has(origDep) && idxMap.get(origDep) !== newIdx
+        ? (idxMap.get(origDep) as number)
+        : -1;
+    return { ...it, dependsOnIndex: mappedDep };
+  });
+}
+
+export function normalizeProposalItems(
+  proposal: SubtaskSplitProposal,
+): SubtaskSplitItem[] {
+  const canYX = Boolean(proposal?.canCreateYunxiao);
+  return (proposal?.items || []).map(it => {
+    const rm = splitRoleMeta(it.role);
+    const ownerScope = it.ownerScope || rm.owner;
+    const createYunxiao = Boolean(it.createYunxiao && canYX);
+    const createLocalTask =
+      typeof it.createLocalTask === 'boolean'
+        ? it.createLocalTask
+        : !(createYunxiao && ownerScope === 'other');
+    return {
+      title: it.title || '',
+      description: it.description || '',
+      acceptance: it.acceptance || '',
+      yunxiaoDescription: it.yunxiaoDescription || '',
+      rationale: it.rationale || '',
+      warning: it.warning || '',
+      locked: Boolean(it.locked),
+      dependsOnIndex: typeof it.dependsOnIndex === 'number' ? it.dependsOnIndex : -1,
+      role: rm.value,
+      roleLabel: it.roleLabel || rm.label,
+      serviceName: it.serviceName || '',
+      ownerScope,
+      assigneeId: it.assigneeId || '',
+      assigneeName: it.assigneeName || '',
+      createYunxiao,
+      createLocalTask,
+      workitemCategory: it.workitemCategory === 'Req' ? 'Req' : 'Task',
+      workitemTypeId: it.workitemTypeId || '',
+      workitemTypeName: it.workitemTypeName || '',
+    };
+  });
+}

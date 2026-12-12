@@ -1,5 +1,5 @@
-import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassButton, GlassSurface, StarHelmLogo } from '../components/LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
@@ -17,10 +17,42 @@ const HIGHLIGHTS: Array<{ icon: keyof typeof Ionicons.glyphMap; label: string }>
 ];
 
 export function WelcomeScreen({ theme, onStartScan, onStartPaste }: WelcomeScreenProps) {
+  const heroAnim = useRef(new Animated.Value(0)).current;
+  const dockAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.stagger(110, [
+      Animated.timing(heroAnim, {
+        toValue: 1,
+        duration: 420,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(dockAnim, {
+        toValue: 1,
+        duration: 420,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [heroAnim, dockAnim]);
+
   return (
     <View style={styles.root}>
       {/* Upper hero zone */}
-      <View style={styles.hero}>
+      <Animated.View
+        style={[
+          styles.hero,
+          {
+            opacity: heroAnim,
+            transform: [
+              {
+                translateY: heroAnim.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }),
+              },
+            ],
+          },
+        ]}
+      >
         <StarHelmLogo theme={theme} size={96} />
 
         <View style={styles.brandBlock}>
@@ -41,30 +73,41 @@ export function WelcomeScreen({ theme, onStartScan, onStartPaste }: WelcomeScree
             </GlassSurface>
           ))}
         </View>
-      </View>
+      </Animated.View>
 
       {/* Bottom Liquid Glass action card */}
-      <GlassSurface theme={theme} strong radius={RADIUS.xl} style={styles.dockCard}>
-        <View style={styles.dockInner}>
-          <GlassButton
-            theme={theme}
-            variant="primary"
-            size="lg"
-            icon="qr-code-outline"
-            label="扫码连接电脑"
-            onPress={onStartScan}
-          />
+      <Animated.View
+        style={{
+          opacity: dockAnim,
+          transform: [
+            {
+              translateY: dockAnim.interpolate({ inputRange: [0, 1], outputRange: [18, 0] }),
+            },
+          ],
+        }}
+      >
+        <GlassSurface theme={theme} strong radius={RADIUS.xl} style={styles.dockCard}>
+          <View style={styles.dockInner}>
+            <GlassButton
+              theme={theme}
+              variant="primary"
+              size="lg"
+              icon="qr-code-outline"
+              label="扫码连接电脑"
+              onPress={onStartScan}
+            />
 
-          <GlassButton
-            theme={theme}
-            variant="glass"
-            size="lg"
-            icon="link-outline"
-            label="粘贴配对链接"
-            onPress={onStartPaste}
-          />
-        </View>
-      </GlassSurface>
+            <GlassButton
+              theme={theme}
+              variant="glass"
+              size="lg"
+              icon="link-outline"
+              label="粘贴配对链接"
+              onPress={onStartPaste}
+            />
+          </View>
+        </GlassSurface>
+      </Animated.View>
     </View>
   );
 }

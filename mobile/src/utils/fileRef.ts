@@ -193,7 +193,25 @@ export function isProxyImageUrl(url: string): boolean {
   const u = String(url || '').trim();
   if (/^dingtalk-media:\/\//i.test(u)) return true;
   if (/^https?:\/\//i.test(u)) {
-    return /devops\.aliyun\.com|fileIdentifier=|dida365\.com|ticktick\.com|aliyuncs\.com/i.test(u);
+    return /devops\.aliyun\.com|fileIdentifier=|dida365\.com|ticktick\.com|aliyuncs\.com|dingtalk\.com|alicdn\.com/i.test(
+      u,
+    );
+  }
+  return false;
+}
+
+/**
+ * Returns true ONLY when a bare URL in prose is genuinely an image resource
+ * (never turns Yunxiao workitem webpages or DingTalk Alidocs links into broken image boxes!).
+ */
+export function isBareImageUrl(url: string): boolean {
+  const u = String(url || '').trim();
+  if (/^dingtalk-media:\/\//i.test(u) || /^data:image\//i.test(u)) return true;
+  if (!/^https?:\/\//i.test(u)) return false;
+  if (isDirectImageUrl(u)) return true;
+  // Yunxiao workitem inline image proxy endpoint explicitly carries fileIdentifier=
+  if (/devops\.aliyun\.com\/projex\/api\/workitem\/file\/url\?[^\s]*fileIdentifier=/i.test(u)) {
+    return true;
   }
   return false;
 }

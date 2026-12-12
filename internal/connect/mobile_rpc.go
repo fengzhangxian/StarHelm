@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.attachImage":         true,
 	"mobile.dispatchTask":        true,
 	"mobile.replyCheckpoint":     true,
+	"mobile.adviseCheckpoint":    true,
 	"mobile.reviewAccept":        true,
 	"mobile.reviewRework":        true,
 	"mobile.sendSteer":           true,
@@ -49,10 +51,19 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.saveCodeReviewDraft": true,
 	"mobile.submitCodeReview":    true,
 	"mobile.registerPush":        true,
-	"mobile.previewLocalFile":    true,
-	"mobile.previewLocalImage":   true,
-	"mobile.previewInlineImage":  true,
-	"mobile.previewSourceMedia":  true,
+	"mobile.previewLocalFile":      true,
+	"mobile.previewLocalImage":     true,
+	"mobile.previewInlineImage":    true,
+	"mobile.previewSourceMedia":    true,
+	"mobile.prepareTaskSplit":      true,
+	"mobile.splitTaskProposal":     true,
+	"mobile.applyTaskSplit":        true,
+	"mobile.refreshSplitChildren":  true,
+	"mobile.retrySplitChildYunxiao": true,
+	"mobile.removeSplitChild":      true,
+	"mobile.saveSplitProjectRules": true,
+	"mobile.setTaskSplitReviewed":  true,
+	"mobile.clearSplitRoleAssignee": true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
@@ -67,6 +78,7 @@ type MobileTaskSummary struct {
 	Status          domain.TaskStatus `json:"status"`
 	Source          domain.SourceKind `json:"source"`
 	SourceLabel     string            `json:"sourceLabel,omitempty"`
+	DueAt           string            `json:"dueAt,omitempty"`
 	Priority        int               `json:"priority"`
 	Pinned          bool              `json:"pinned,omitempty"`
 	RepoName        string            `json:"repoName,omitempty"`
@@ -77,6 +89,8 @@ type MobileTaskSummary struct {
 	HasCheckpoint   bool              `json:"hasCheckpoint,omitempty"`
 	CheckpointID    string            `json:"checkpointId,omitempty"`
 	CheckpointTitle string            `json:"checkpointTitle,omitempty"`
+	SplitCount      int               `json:"splitCount,omitempty"`
+	SplitReviewed   bool              `json:"splitReviewed,omitempty"`
 	UpdatedAt       time.Time         `json:"updatedAt"`
 	CreatedAt       time.Time         `json:"createdAt"`
 }
@@ -164,25 +178,48 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 				}
 			}
 		}
-		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+		resp := m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+		// Guard against oversized >2.8MB dataUrl responses on previewInlineImage/previewSourceMedia (auto-retry thumb=true)
+		if resp.OK && (desktopAct == "previewInlineImage" || desktopAct == "previewSourceMedia") {
+			if encoded, err := json.Marshal(resp.Data); err == nil && len(encoded) > 2_800_000 {
+				var mp map[string]any
+				if json.Unmarshal(raw, &mp) == nil && mp != nil && mp["thumb"] != true {
+					mp["thumb"] = true
+					if b, err := json.Marshal(mp); err == nil {
+						return m.forwardDesktopRPC(ctx, desktopAct, b, false)
+					}
+				}
+			}
+		}
+		return resp
 	case "mobile.listCodeReviews", "mobile.getCodeReview", "mobile.syncCodeReviews",
 		"mobile.triggerCodeReview", "mobile.rerunCodeReview", "mobile.saveCodeReviewDraft", "mobile.submitCodeReview":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.prepareTaskSplit", "mobile.splitTaskProposal", "mobile.adviseCheckpoint":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	}
 
 	// Slim mutation forwarding: executes desktop RPC and strips bulky desktop Snapshot/Settings before replying!
 	desktopMutationMap := map[string]string{
-		"mobile.replyCheckpoint":   "replyCheckpoint",
-		"mobile.reviewAccept":      "reviewAccept",
-		"mobile.reviewRework":      "reviewRework",
-		"mobile.sendSteer":         "sendSteer",
-		"mobile.enqueueMessage":    "enqueueTaskMessage",
-		"mobile.cancelCurrentTurn": "cancelCurrentTurn",
-		"mobile.abortTask":         "abortTask",
-		"mobile.withdrawQueued":    "withdrawQueued",
-		"mobile.closeTask":         "closeTask",
-		"mobile.syncSources":       "syncSources",
+		"mobile.replyCheckpoint":       "replyCheckpoint",
+		"mobile.reviewAccept":          "reviewAccept",
+		"mobile.reviewRework":          "reviewRework",
+		"mobile.sendSteer":             "sendSteer",
+		"mobile.enqueueMessage":        "enqueueTaskMessage",
+		"mobile.cancelCurrentTurn":     "cancelCurrentTurn",
+		"mobile.abortTask":             "abortTask",
+		"mobile.withdrawQueued":        "withdrawQueued",
+		"mobile.closeTask":             "closeTask",
+		"mobile.syncSources":           "syncSources",
+		"mobile.applyTaskSplit":        "applyTaskSplit",
+		"mobile.refreshSplitChildren":  "refreshSplitChildren",
+		"mobile.retrySplitChildYunxiao": "retrySplitChildYunxiao",
+		"mobile.removeSplitChild":      "removeSplitChild",
+		"mobile.saveSplitProjectRules": "saveSplitProjectRules",
+		"mobile.setTaskSplitReviewed":  "setTaskSplitReviewed",
+		"mobile.clearSplitRoleAssignee": "clearSplitRoleAssignee",
 	}
 	target, ok := desktopMutationMap[action]
 	if !ok {
@@ -405,6 +442,7 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		Status:          t.Status,
 		Source:          t.Source,
 		SourceLabel:     t.SourceLabel,
+		DueAt:           strings.TrimSpace(t.DueAt),
 		Priority:        t.Priority,
 		Pinned:          t.Pinned,
 		RepoName:        repoName,
@@ -415,6 +453,8 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		HasCheckpoint:   cpID != "",
 		CheckpointID:    cpID,
 		CheckpointTitle: cpTitle,
+		SplitCount:      len(t.SplitChildren),
+		SplitReviewed:   t.SplitReviewed,
 		UpdatedAt:       t.UpdatedAt,
 		CreatedAt:       t.CreatedAt,
 	}
@@ -481,6 +521,12 @@ func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.Mobile
 		}
 		items = append(items, projectMobileTaskSummary(t))
 	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if !items[i].UpdatedAt.Equal(items[j].UpdatedAt) {
+			return items[i].UpdatedAt.After(items[j].UpdatedAt)
+		}
+		return items[i].CreatedAt.After(items[j].CreatedAt)
+	})
 	return connectproto.MobileRPCResponse{
 		OK: true,
 		Data: map[string]any{

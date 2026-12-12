@@ -9,14 +9,16 @@ import {
   View,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
+import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
-import type { ThemePalette } from '../theme';
+import { GlassButton } from './LiquidGlass';
+import { RADIUS, type ThemePalette } from '../theme';
 import type { MobileBootstrapData, MobileTaskSummary } from '../types';
 
 export interface DispatchPayload {
   taskIds: string[];
   stationId: string;
-  strategy: 'single';
+  strategy: 'single' | 'split';
   subAgent?: string;
   model?: string;
   effort?: string;
@@ -28,7 +30,8 @@ export interface DispatchPayload {
 interface DispatchSheetProps {
   visible: boolean;
   theme: ThemePalette;
-  task: MobileTaskSummary | null;
+  tasks: MobileTaskSummary[];
+  initialStationId?: string;
   bootstrap: MobileBootstrapData | null;
   submitting: boolean;
   onClose: () => void;
@@ -45,7 +48,8 @@ const EFFORTS = [
 export function DispatchSheet({
   visible,
   theme,
-  task,
+  tasks,
+  initialStationId,
   bootstrap,
   submitting,
   onClose,
@@ -53,8 +57,12 @@ export function DispatchSheet({
 }: DispatchSheetProps) {
   const stations = bootstrap?.stations || [];
   const repos = bootstrap?.repos || [];
+  const primaryTask = tasks[0] || null;
+  const isBatch = tasks.length > 1;
+  const taskKey = tasks.map(t => t.id).join(',');
 
   const [stationId, setStationId] = useState('');
+  const [strategy, setStrategy] = useState<'single' | 'split'>('single');
   const [subAgent, setSubAgent] = useState('');
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
@@ -64,18 +72,20 @@ export function DispatchSheet({
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   useEffect(() => {
-    if (!visible || !task) return;
-    const defSt = task.stationId || stations[0]?.id || '';
+    if (!visible || tasks.length === 0) return;
+    const defSt = initialStationId || primaryTask?.stationId || stations[0]?.id || '';
     const stObj = stations.find(s => s.id === defSt) || stations[0];
     setStationId(stObj?.id || '');
-    setSubAgent(stObj?.subAgents?.find(a => a.default)?.id || '');
-    setModel(task.model || stObj?.defaultModel || '');
+    setStrategy('single');
+    const defSub = stObj?.subAgents?.find(a => a.default);
+    setSubAgent(defSub?.id || '');
+    setModel(defSub?.defaultModel || primaryTask?.model || stObj?.defaultModel || '');
     setEffort('');
-    setRepoPath(task.repoPath || bootstrap?.defaultWorkspace || repos[0]?.path || '');
+    setRepoPath(primaryTask?.repoPath || bootstrap?.defaultWorkspace || repos[0]?.path || '');
     setUseWorktree(true);
     setExtraNotes('');
     setShowAdvanced(false);
-  }, [visible, task?.id]);
+  }, [visible, taskKey, initialStationId]);
 
   const curStation = stations.find(s => s.id === stationId);
   const subAgents = curStation?.subAgents || [];
@@ -85,12 +95,12 @@ export function DispatchSheet({
     : curStation?.availableModels || [];
 
   const handleDispatch = () => {
-    if (!task || !stationId || submitting) return;
+    if (tasks.length === 0 || !stationId || submitting) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     onSubmit({
-      taskIds: [task.id],
+      taskIds: tasks.map(t => t.id),
       stationId,
-      strategy: 'single',
+      strategy: isBatch ? strategy : 'single',
       subAgent: subAgent || undefined,
       model: model || undefined,
       effort: effort || undefined,
@@ -101,12 +111,81 @@ export function DispatchSheet({
   };
 
   return (
-    <BottomSheet visible={visible} title="派发任务" theme={theme} onClose={onClose}>
+    <BottomSheet
+      visible={visible}
+      title={isBatch ? `批量派发 ${tasks.length} 个任务` : '派发任务'}
+      theme={theme}
+      onClose={onClose}
+    >
       <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-        {task && (
+        {isBatch ? (
+          <View style={[styles.batchBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+            {tasks.slice(0, 6).map((t, i) => (
+              <View key={t.id} style={styles.batchRow}>
+                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700', width: 18 }}>
+                  {i + 1}.
+                </Text>
+                <Text style={{ color: theme.text1, fontSize: 13, flex: 1 }} numberOfLines={1}>
+                  {t.title}
+                </Text>
+              </View>
+            ))}
+            {tasks.length > 6 && (
+              <Text style={{ color: theme.text3, fontSize: 11.5, paddingLeft: 18 }}>
+                另有 {tasks.length - 6} 个任务…
+              </Text>
+            )}
+          </View>
+        ) : primaryTask ? (
           <Text style={[styles.taskTitle, { color: theme.text1 }]} numberOfLines={2}>
-            {task.title}
+            {primaryTask.title}
           </Text>
+        ) : null}
+
+        {isBatch && (
+          <>
+            <Text style={[styles.lbl, { color: theme.text3 }]}>执行方式</Text>
+            <View style={[styles.segRow, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <Pressable
+                style={[styles.segBtn, strategy === 'single' && { backgroundColor: theme.accentSoft }]}
+                onPress={() => setStrategy('single')}
+              >
+                <Ionicons
+                  name="layers-outline"
+                  size={14}
+                  color={strategy === 'single' ? theme.accent : theme.text3}
+                />
+                <Text
+                  style={{
+                    color: strategy === 'single' ? theme.accent : theme.text2,
+                    fontSize: 12.5,
+                    fontWeight: '700',
+                  }}
+                >
+                  合并同会话
+                </Text>
+              </Pressable>
+              <Pressable
+                style={[styles.segBtn, strategy === 'split' && { backgroundColor: theme.accentSoft }]}
+                onPress={() => setStrategy('split')}
+              >
+                <Ionicons
+                  name="git-branch-outline"
+                  size={14}
+                  color={strategy === 'split' ? theme.accent : theme.text3}
+                />
+                <Text
+                  style={{
+                    color: strategy === 'split' ? theme.accent : theme.text2,
+                    fontSize: 12.5,
+                    fontWeight: '700',
+                  }}
+                >
+                  逐条独立执行
+                </Text>
+              </Pressable>
+            </View>
+          </>
         )}
 
         <Text style={[styles.lbl, { color: theme.text3 }]}>执行工位</Text>
@@ -119,17 +198,19 @@ export function DispatchSheet({
                 style={[
                   styles.chip,
                   {
-                    backgroundColor: active ? theme.accent : theme.sub,
+                    backgroundColor: active ? theme.accentSoft : theme.sub,
                     borderColor: active ? theme.accent : theme.border,
                   },
                 ]}
                 onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
                   setStationId(st.id);
-                  setSubAgent(st.subAgents?.find(a => a.default)?.id || '');
-                  setModel(st.defaultModel || '');
+                  const defSub = st.subAgents?.find(a => a.default);
+                  setSubAgent(defSub?.id || '');
+                  setModel(defSub?.defaultModel || st.defaultModel || '');
                 }}
               >
-                <Text style={{ color: active ? theme.accentFg : theme.text1, fontSize: 13, fontWeight: '600' }}>
+                <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 13, fontWeight: '600' }}>
                   {st.name}
                 </Text>
               </Pressable>
@@ -153,7 +234,7 @@ export function DispatchSheet({
         />
 
         <Pressable style={styles.advToggle} onPress={() => setShowAdvanced(v => !v)}>
-          <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '600' }}>
+          <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>
             {showAdvanced ? '收起更多选项 ▲' : '切换子体 / 模型 / 项目 / Worktree ▾'}
           </Text>
         </Pressable>
@@ -279,39 +360,74 @@ export function DispatchSheet({
 
             <View style={styles.swRow}>
               <Text style={{ color: theme.text1, fontSize: 13 }}>启用独立 Worktree 隔离</Text>
-              <Switch value={useWorktree} onValueChange={setUseWorktree} />
+              <Switch
+                value={useWorktree}
+                onValueChange={setUseWorktree}
+                trackColor={{ false: theme.sub, true: theme.accent }}
+                thumbColor={useWorktree ? theme.accentFg : theme.text3}
+              />
             </View>
           </View>
         )}
 
-        <Pressable
-          style={[
-            styles.submitBtn,
-            { backgroundColor: stationId && !submitting ? theme.accent : theme.sub },
-          ]}
-          disabled={!stationId || submitting}
-          onPress={handleDispatch}
-        >
-          <Text style={{ color: stationId && !submitting ? theme.accentFg : theme.text3, fontSize: 15, fontWeight: '600' }}>
-            {submitting ? '派发中…' : '开始派发'}
-          </Text>
-        </Pressable>
+        <View style={{ marginTop: 10, marginBottom: 8 }}>
+          <GlassButton
+            theme={theme}
+            variant="primary"
+            size="md"
+            icon="paper-plane-outline"
+            label={
+              submitting
+                ? '派发中…'
+                : isBatch
+                  ? `派发 ${tasks.length} 个任务到 ${curStation?.name || '工位'}`
+                  : `派发到 ${curStation?.name || '工位'}`
+            }
+            disabled={!stationId || submitting}
+            onPress={handleDispatch}
+          />
+        </View>
       </ScrollView>
     </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  taskTitle: { fontSize: 14, fontWeight: '600', marginBottom: 12, lineHeight: 20 },
+  taskTitle: { fontSize: 14, fontWeight: '600', marginBottom: 10, lineHeight: 20 },
+  batchBox: {
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 10,
+    gap: 5,
+    marginBottom: 10,
+  },
+  batchRow: { flexDirection: 'row', alignItems: 'center' },
+  segRow: {
+    flexDirection: 'row',
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 3,
+    gap: 4,
+    marginBottom: 8,
+  },
+  segBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 7,
+    borderRadius: RADIUS.pill,
+  },
   lbl: { fontSize: 12, fontWeight: '600', marginBottom: 6, marginTop: 6 },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 10 },
-  chip: { paddingHorizontal: 11, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
+  chip: { paddingHorizontal: 11, paddingVertical: 6.5, borderRadius: RADIUS.pill, borderWidth: 1 },
   input: {
     borderWidth: 1,
-    borderRadius: 10,
+    borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    minHeight: 56,
+    minHeight: 54,
     fontSize: 13.5,
     marginTop: 4,
   },
@@ -323,13 +439,5 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginTop: 8,
     marginBottom: 6,
-  },
-  submitBtn: {
-    height: 46,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 10,
-    marginBottom: 8,
   },
 });

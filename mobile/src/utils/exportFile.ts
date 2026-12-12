@@ -1,0 +1,206 @@
+import { Platform } from 'react-native';
+import * as FileSystem from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
+import * as MediaLibrary from 'expo-media-library';
+import type { PreviewFilePayload } from '../context/PreviewContext';
+
+function sanitizeFileName(raw: string, fallback = 'starhelm-file'): string {
+  const cleaned = String(raw || '')
+    .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+    .trim();
+  return cleaned || fallback;
+}
+
+function guessExtFromMime(mime?: string): string {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('png')) return '.png';
+  if (m.includes('jpeg') || m.includes('jpg')) return '.jpg';
+  if (m.includes('webp')) return '.webp';
+  if (m.includes('gif')) return '.gif';
+  if (m.includes('svg')) return '.svg';
+  if (m.includes('html')) return '.html';
+  if (m.includes('markdown')) return '.md';
+  if (m.includes('json')) return '.json';
+  if (m.includes('pdf')) return '.pdf';
+  if (m.includes('text/')) return '.txt';
+  return '';
+}
+
+function parseDataUrl(dataUrl: string): { mime: string; base64: string } | null {
+  const m = String(dataUrl || '').match(/^data:([^;]+);base64,([\s\S]+)$/i);
+  if (!m) return null;
+  return { mime: m[1].trim(), base64: m[2].trim() };
+}
+
+/**
+ * Materializes a preview payload (image dataUrl/https, HTML, Markdown, code, or base64 binary)
+ * into a local cache file URI suitable for sharing or saving.
+ */
+async function materializePayloadToCache(
+  payload: PreviewFilePayload,
+  titleFallback: string,
+): Promise<{ uri: string; fileName: string; mimeType: string; isBase64: boolean; rawBase64?: string; rawText?: string }> {
+  const cacheDir = FileSystem.cacheDirectory || FileSystem.documentDirectory;
+  if (!cacheDir) throw new Error('无法访问本机缓存目录');
+
+  let mimeType = payload.mimeType || 'application/octet-stream';
+  let fileName = sanitizeFileName(payload.name || titleFallback);
+
+  if (payload.kind === 'image' && payload.dataUrl) {
+    const parsed = parseDataUrl(payload.dataUrl);
+    if (parsed) {
+      mimeType = parsed.mime || mimeType;
+      if (!/\.[a-z0-9]{2,5}$/i.test(fileName)) {
+        fileName += guessExtFromMime(mimeType) || '.png';
+      }
+      const uri = `${cacheDir}${Date.now()}_${fileName}`;
+      await FileSystem.writeAsStringAsync(uri, parsed.base64, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      return { uri, fileName, mimeType, isBase64: true, rawBase64: parsed.base64 };
+    }
+    if (/^https?:\/\//i.test(payload.dataUrl)) {
+      if (!/\.[a-z0-9]{2,5}$/i.test(fileName)) {
+        fileName += '.png';
+      }
+      const uri = `${cacheDir}${Date.now()}_${fileName}`;
+      const dl = await FileSystem.downloadAsync(payload.dataUrl, uri);
+      return { uri: dl.uri, fileName, mimeType: mimeType || 'image/png', isBase64: true };
+    }
+  }
+
+  if (payload.dataBase64) {
+    if (!/\.[a-z0-9]{2,5}$/i.test(fileName)) {
+      fileName += guessExtFromMime(mimeType);
+    }
+    const uri = `${cacheDir}${Date.now()}_${fileName}`;
+    await FileSystem.writeAsStringAsync(uri, payload.dataBase64, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+    return { uri, fileName, mimeType, isBase64: true, rawBase64: payload.dataBase64 };
+  }
+
+  if (typeof payload.content === 'string') {
+    if (!/\.[a-z0-9]{2,5}$/i.test(fileName)) {
+      fileName +=
+        payload.kind === 'html'
+          ? '.html'
+          : payload.kind === 'markdown'
+            ? '.md'
+            : payload.kind === 'diff'
+              ? '.diff'
+              : '.txt';
+    }
+    if (mimeType === 'application/octet-stream') {
+      mimeType =
+        payload.kind === 'html'
+          ? 'text/html'
+          : payload.kind === 'markdown'
+            ? 'text/markdown'
+            : 'text/plain';
+    }
+    const uri = `${cacheDir}${Date.now()}_${fileName}`;
+    await FileSystem.writeAsStringAsync(uri, payload.content, {
+      encoding: FileSystem.EncodingType.UTF8,
+    });
+    return { uri, fileName, mimeType, isBase64: false, rawText: payload.content };
+  }
+
+  throw new Error('该文件体积较大或无可用本地字节，暂无法导出');
+}
+
+/**
+ * Shares an image or any previewed file to other installed apps via native OS Share Sheet.
+ */
+export async function sharePreviewPayload(payload: PreviewFilePayload, titleFallback: string): Promise<void> {
+  if (Platform.OS === 'web') {
+    await savePreviewPayloadLocally(payload, titleFallback);
+    return;
+  }
+  const available = await Sharing.isAvailableAsync();
+  if (!available) {
+    throw new Error('当前设备不支持系统分享面板');
+  }
+  const mat = await materializePayloadToCache(payload, titleFallback);
+  await Sharing.shareAsync(mat.uri, {
+    mimeType: mat.mimeType,
+    dialogTitle: `分享 ${mat.fileName}`,
+  });
+}
+
+/**
+ * Saves an image directly to the phone's Photo Gallery, or saves any file to a user-chosen
+ * local folder (Android SAF Downloads/Documents) / iOS Files Share Sheet / Web download.
+ */
+export async function savePreviewPayloadLocally(
+  payload: PreviewFilePayload,
+  titleFallback: string,
+): Promise<string> {
+  if (Platform.OS === 'web') {
+    const fileName = sanitizeFileName(payload.name || titleFallback);
+    let href = '';
+    if (payload.dataUrl) {
+      href = payload.dataUrl;
+    } else if (payload.dataBase64) {
+      href = `data:${payload.mimeType || 'application/octet-stream'};base64,${payload.dataBase64}`;
+    } else if (typeof payload.content === 'string') {
+      href = `data:${payload.mimeType || 'text/plain'};charset=utf-8,${encodeURIComponent(payload.content)}`;
+    }
+    if (!href) throw new Error('无可保存内容');
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = fileName;
+    a.click();
+    return `已触发下载：${fileName}`;
+  }
+
+  const mat = await materializePayloadToCache(payload, titleFallback);
+
+  // Images -> save directly to system Photo Album / Gallery
+  if (payload.kind === 'image') {
+    const perm = await MediaLibrary.requestPermissionsAsync(true);
+    if (!perm.granted) {
+      throw new Error('未授予相册写入权限，请在系统设置中允许保存图片');
+    }
+    await MediaLibrary.saveToLibraryAsync(mat.uri);
+    return `已保存到手机相册：${mat.fileName}`;
+  }
+
+  // Android non-image files -> StorageAccessFramework lets user pick Downloads / Documents directly
+  if (Platform.OS === 'android' && FileSystem.StorageAccessFramework) {
+    const perm = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+    if (!perm.granted) {
+      throw new Error('已取消选择保存目录');
+    }
+    const createdUri = await FileSystem.StorageAccessFramework.createFileAsync(
+      perm.directoryUri,
+      mat.fileName,
+      mat.mimeType || 'application/octet-stream',
+    );
+    if (mat.isBase64) {
+      const b64 =
+        mat.rawBase64 ||
+        (await FileSystem.readAsStringAsync(mat.uri, { encoding: FileSystem.EncodingType.Base64 }));
+      await FileSystem.writeAsStringAsync(createdUri, b64, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+    } else {
+      await FileSystem.writeAsStringAsync(createdUri, mat.rawText ?? '', {
+        encoding: FileSystem.EncodingType.UTF8,
+      });
+    }
+    return `已保存到本机：${mat.fileName}`;
+  }
+
+  // iOS -> native Share Sheet ("Save to Files")
+  const available = await Sharing.isAvailableAsync();
+  if (available) {
+    await Sharing.shareAsync(mat.uri, {
+      mimeType: mat.mimeType,
+      dialogTitle: `保存 ${mat.fileName}`,
+    });
+    return `请在系统面板选择「存储到文件」：${mat.fileName}`;
+  }
+
+  return `已缓存到应用目录：${mat.fileName}`;
+}

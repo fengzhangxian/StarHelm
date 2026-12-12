@@ -184,9 +184,10 @@ func run(args []string) error {
 	svc := app.NewService(st, sched, ctrl, extraAutostartArgs, noAutostartSync || buildinfo.IsPortable())
 	svc.SetCodeReviewManager(crMgr)
 	connMgr = connect.NewManager(connect.Options{
-		Store:  st,
-		RPCFn:  svc.Call,
-		SnapFn: sched.Snapshot,
+		Store:    st,
+		RPCFn:    svc.Call,
+		SnapFn:   sched.Snapshot,
+		ScreenFn: sched.GetLiveOrStoredScreenWithSeq,
 		EmitFn: func(ev string, payload any) {
 			ctrl.PushEvent(ev, payload)
 		},

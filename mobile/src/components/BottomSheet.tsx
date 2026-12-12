@@ -8,8 +8,8 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
-import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { RADIUS, type ThemePalette } from '../theme';
 
@@ -22,6 +22,7 @@ interface BottomSheetProps {
 }
 
 export function BottomSheet({ visible, title, theme, onClose, children }: BottomSheetProps) {
+  const insets = useSafeAreaInsets();
   const webGlass =
     Platform.OS === 'web'
       ? ({
@@ -36,13 +37,17 @@ export function BottomSheet({ visible, title, theme, onClose, children }: Bottom
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={styles.wrap}
       >
-        <Pressable style={styles.backdrop} onPress={onClose} />
+        <Pressable
+          style={[styles.backdrop, { backgroundColor: theme.backdropOverlay }]}
+          onPress={onClose}
+        />
         <View
           style={[
             styles.sheet,
             {
-              backgroundColor: theme.glassBgStrong,
+              backgroundColor: theme.bg,
               borderColor: theme.glassBorder,
+              paddingBottom: Math.max(insets.bottom, 14) + 8,
             },
             webGlass as never,
           ]}
@@ -78,7 +83,7 @@ export function BottomSheet({ visible, title, theme, onClose, children }: Bottom
 
 const styles = StyleSheet.create({
   wrap: { flex: 1, justifyContent: 'flex-end' },
-  backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(4, 7, 15, 0.58)' },
+  backdrop: { ...StyleSheet.absoluteFillObject },
   sheet: {
     borderTopLeftRadius: RADIUS.xl,
     borderTopRightRadius: RADIUS.xl,
@@ -86,7 +91,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: 0,
     maxHeight: '86%',
     overflow: 'hidden',
-    paddingBottom: Platform.OS === 'ios' ? 30 : 18,
   },
   topSheen: {
     position: 'absolute',

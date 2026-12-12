@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { usePreview } from '../context/PreviewContext';
+import { MermaidBlock } from './MermaidBlock';
 import {
   parseInlineTokens,
   parseMarkdownBlocks,
@@ -57,17 +58,19 @@ export function InlinePreviewImage({
   );
   const [loading, setLoading] = useState(!uri);
   const [failed, setFailed] = useState(false);
+  const [proxyTried, setProxyTried] = useState(false);
 
   useEffect(() => {
     let alive = true;
     setFailed(false);
+    setProxyTried(false);
     if (/^data:image\//i.test(target)) {
       setUri(target);
       setLoading(false);
       return;
     }
     setLoading(true);
-    void resolveImageUri(target, taskId, true).then(res => {
+    void resolveImageUri(target, taskId, true, false).then(res => {
       if (!alive) return;
       if (res) {
         setUri(res);
@@ -83,6 +86,24 @@ export function InlinePreviewImage({
     };
   }, [target, taskId, online, resolveImageUri]);
 
+  const handleImgError = () => {
+    if (!proxyTried && /^https?:\/\//i.test(target) && online) {
+      setProxyTried(true);
+      setLoading(true);
+      void resolveImageUri(target, taskId, true, true).then(res => {
+        if (res) {
+          setUri(res);
+          setFailed(false);
+        } else {
+          setFailed(true);
+        }
+        setLoading(false);
+      });
+      return;
+    }
+    setFailed(true);
+  };
+
   const caption = (alt || '').trim() || '图片';
 
   return (
@@ -92,7 +113,7 @@ export function InlinePreviewImage({
         styles.imgCard,
         {
           borderColor: theme.border,
-          backgroundColor: theme.mode === 'dark' ? 'rgba(10, 15, 28, 0.72)' : 'rgba(15, 23, 42, 0.04)',
+          backgroundColor: theme.codeBlockBg,
           opacity: pressed ? 0.9 : 1,
         },
       ]}
@@ -107,7 +128,7 @@ export function InlinePreviewImage({
           source={{ uri }}
           style={[styles.imgView, compact && { height: 156 }]}
           resizeMode="contain"
-          onError={() => setFailed(true)}
+          onError={handleImgError}
         />
       ) : (
         <View style={[styles.imgPlaceholder, compact && { height: 84 }]}>
@@ -166,7 +187,9 @@ function renderTokens(
       case 'text':
         return tk.text;
 
-      case 'code':
+      case 'code': {
+        // Prevent awkward mid-token breaks right after a leading `/` (e.g. `/actuator/prometheus`)
+        const safeCode = tk.code.replace(/^\//, '/\u2060');
         return (
           <Text
             key={key}
@@ -174,15 +197,16 @@ function renderTokens(
               baseStyle,
               {
                 fontFamily: MONO,
-                fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1),
-                color: theme.accent,
-                backgroundColor: theme.accentSoft,
+                fontSize: Math.max(10.5, (baseStyle.fontSize || 14) - 2),
+                color: theme.codeText,
+                backgroundColor: theme.codeBg,
               },
             ]}
           >
-            {` ${tk.code} `}
+            {`\u00A0${safeCode}\u00A0`}
           </Text>
         );
+      }
 
       case 'bold': {
         const boldStyle: TextStyle = { ...baseStyle, fontWeight: '700', color: theme.text1 };
@@ -222,9 +246,9 @@ function renderTokens(
             style={[
               baseStyle,
               {
-                color: theme.accent,
+                color: theme.mentionText,
                 fontWeight: '600',
-                backgroundColor: theme.accentSoft,
+                backgroundColor: theme.mentionBg,
               },
             ]}
           >
@@ -256,8 +280,8 @@ function renderTokens(
       }
 
       case 'file': {
-        const prefix = tk.isImage ? '🖼 ' : tk.isHtml ? '🌐 ' : '📄 ';
-        const bg = tk.isHtml ? theme.okSoft : theme.accentSoft;
+        const prefix = tk.isHtml ? 'HTML · ' : tk.isImage ? '图 · ' : '↗ ';
+        const bg = tk.isHtml ? theme.okSoft : theme.codeBg;
         const fg = tk.isHtml ? theme.ok : theme.accent;
         return (
           <Text
@@ -267,8 +291,7 @@ function renderTokens(
               {
                 color: fg,
                 backgroundColor: bg,
-                fontWeight: '600',
-                textDecorationLine: 'underline',
+                fontWeight: '500',
               },
             ]}
             onPress={() => {
@@ -292,13 +315,13 @@ function renderTokens(
               baseStyle,
               {
                 color: theme.accent,
-                backgroundColor: theme.accentSoft,
-                fontWeight: '600',
+                backgroundColor: theme.codeBg,
+                fontWeight: '500',
               },
             ]}
             onPress={() => openImagePreview(tk.target, { title: tk.alt, taskId })}
           >
-            {` 🖼 ${tk.alt || '图片'} `}
+            {` ↗ ${tk.alt || '图片'} `}
           </Text>
         );
     }
@@ -471,6 +494,9 @@ function renderBlockList(
 
     if (b.type === 'code') {
       const lowLang = b.lang.toLowerCase();
+      if (lowLang === 'mermaid') {
+        return <MermaidBlock key={idx} theme={theme} code={b.code} compact={compact} />;
+      }
       const isDiff = lowLang === 'diff';
       const isHtmlCode = lowLang === 'html' || lowLang === 'htm' || lowLang === 'svg';
       return (
@@ -479,7 +505,7 @@ function renderBlockList(
           style={[
             styles.codeCard,
             {
-              backgroundColor: theme.mode === 'dark' ? 'rgba(6, 9, 18, 0.78)' : 'rgba(15, 23, 42, 0.06)',
+              backgroundColor: theme.codeBlockBg,
               borderColor: theme.border,
             },
           ]}
@@ -536,7 +562,7 @@ function renderBlockList(
                 <Text
                   style={[
                     styles.codeTxt,
-                    { color: theme.mode === 'dark' ? '#DCE6FA' : '#1E293B' },
+                    { color: theme.codeBlockText },
                   ]}
                   selectable
                 >
@@ -640,7 +666,7 @@ export function MarkdownView({ theme, content, compact = false, taskId }: Markdo
 
   const blocks = parseMarkdownBlocks(src);
   const bodySize = compact ? 13 : 14;
-  const bodyLH = compact ? 19.5 : 22;
+  const bodyLH = compact ? 22 : 24.5;
   const baseText: TextStyle = { color: theme.text2, fontSize: bodySize, lineHeight: bodyLH };
   const ctx: InlineRenderContext = {
     theme,
@@ -699,13 +725,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
-  listBox: { gap: 6 },
-  listRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 9 },
-  subListWrap: { paddingLeft: 18, gap: 4 },
-  subListRow: { gap: 8 },
-  bulletDot: { width: 5.5, height: 5.5, borderRadius: 3, marginTop: 8.5 },
-  subBulletDot: { width: 4.5, height: 4.5, borderRadius: 2.5, marginTop: 9 },
-  listNum: { fontSize: 13, fontWeight: '700', minWidth: 18, marginTop: 1, fontVariant: ['tabular-nums'] },
+  listBox: { gap: 5 },
+  listRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
+  subListWrap: { paddingLeft: 10, gap: 4 },
+  subListRow: { gap: 5 },
+  bulletDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 8.5 },
+  subBulletDot: { width: 4, height: 4, borderRadius: 2, marginTop: 9 },
+  listNum: { fontSize: 12.5, fontWeight: '700', minWidth: 14, marginTop: 1, fontVariant: ['tabular-nums'] },
   tableScroll: { borderRadius: RADIUS.md, borderWidth: 1 },
   tableRow: { flexDirection: 'row' },
   tableCell: {

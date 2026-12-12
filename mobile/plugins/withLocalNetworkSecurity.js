@@ -32,6 +32,14 @@ function withLocalNetworkSecurity(config) {
       const xmlDir = path.join(cfg.modRequest.platformProjectRoot, 'app', 'src', 'main', 'res', 'xml');
       fs.mkdirSync(xmlDir, { recursive: true });
       fs.writeFileSync(path.join(xmlDir, 'network_security_config.xml'), NETWORK_SECURITY_XML, 'utf8');
+
+      // Bundle offline Mermaid runtime into Android assets so diagrams render with zero network dependency.
+      const mermaidSrc = path.join(cfg.modRequest.projectRoot, 'public', 'mermaid.min.js');
+      if (fs.existsSync(mermaidSrc)) {
+        const assetsDir = path.join(cfg.modRequest.platformProjectRoot, 'app', 'src', 'main', 'assets');
+        fs.mkdirSync(assetsDir, { recursive: true });
+        fs.copyFileSync(mermaidSrc, path.join(assetsDir, 'mermaid.min.js'));
+      }
       return cfg;
     },
   ]);

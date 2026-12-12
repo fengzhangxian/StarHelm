@@ -1,10 +1,16 @@
 import type { ExpoConfig, ConfigContext } from 'expo/config';
 
+const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '1.0.0';
+const androidVersionCode = (() => {
+  const parsed = Number.parseInt(process.env.STARHELM_ANDROID_VERSION_CODE || '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+})();
+
 export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'StarHelm',
   slug: 'starhelm-mobile',
-  version: '1.0.0',
+  version: mobileVersion,
   orientation: 'portrait',
   scheme: 'starhelm',
   userInterfaceStyle: 'automatic',
@@ -30,6 +36,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   android: {
     package: 'dev.starhelm.mobile',
+    versionCode: androidVersionCode,
     edgeToEdgeEnabled: true,
     permissions: ['CAMERA', 'INTERNET', 'ACCESS_NETWORK_STATE', 'POST_NOTIFICATIONS'],
     icon: './assets/icon.png',

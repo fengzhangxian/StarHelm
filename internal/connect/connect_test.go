@@ -690,3 +690,80 @@ func TestPublicRelayLiveProbe(t *testing.T) {
 	_ = wsConn.Close(websocket.StatusNormalClosure, "ok")
 	t.Log("5. PUBLIC_CLIENT_WSS_OK")
 }
+
+func TestBroadcastLiveScreenDeltaMaterializesFullScreenAndSplitAllowlist(t *testing.T) {
+	for _, act := range []string{
+		"mobile.prepareTaskSplit",
+		"mobile.splitTaskProposal",
+		"mobile.applyTaskSplit",
+		"mobile.refreshSplitChildren",
+		"mobile.retrySplitChildYunxiao",
+		"mobile.removeSplitChild",
+		"mobile.saveSplitProjectRules",
+		"mobile.setTaskSplitReviewed",
+		"mobile.clearSplitRoleAssignee",
+		"mobile.adviseCheckpoint",
+	} {
+		if !IsMobileActionAllowed(act) {
+			t.Fatalf("expected mobile action %q to be allowlisted", act)
+		}
+	}
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(Options{
+		Store: st,
+		ScreenFn: func(_ context.Context, taskID string) (string, uint64) {
+			if taskID == "t_live" {
+				return "line1\nline2\nlive-tail-output", 42
+			}
+			return "", 0
+		},
+	})
+	mgr.running = true
+
+	// Simulate desktop emitting a line-delta frame (no "screen" key) -> mobile MUST receive full materialized screen!
+	mgr.BroadcastDesktopEvent("task:screen", map[string]any{
+		"taskId":    "t_live",
+		"delta":     true,
+		"keepLines": 1,
+		"tail":      "live-tail-output",
+		"seq":       42,
+	})
+	mgr.flushCoalescedTerminalEvents()
+
+	mgr.evMu.Lock()
+	if len(mgr.evRing) != 1 {
+		mgr.evMu.Unlock()
+		t.Fatalf("expected 1 coalesced event in evRing, got %d", len(mgr.evRing))
+	}
+	ev := mgr.evRing[0].event
+	mgr.evMu.Unlock()
+
+	mp, ok := ev.Payload.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map payload, got %T", ev.Payload)
+	}
+	if mp["screen"] != "line1\nline2\nlive-tail-output" {
+		t.Fatalf("expected materialized full screen from ScreenFn, got %#v", mp)
+	}
+
+	// Simulate map[string]string burst payload (scheduler.go:4725/4782)
+	mgr.BroadcastDesktopEvent("task:screen", map[string]string{
+		"taskId": "t_burst",
+		"screen": "burst-screen-content",
+	})
+	mgr.flushCoalescedTerminalEvents()
+
+	mgr.evMu.Lock()
+	ev2 := mgr.evRing[len(mgr.evRing)-1].event
+	mgr.evMu.Unlock()
+	mp2, ok := ev2.Payload.(map[string]any)
+	if !ok || mp2["screen"] != "burst-screen-content" || mp2["taskId"] != "t_burst" {
+		t.Fatalf("expected normalized map[string]string screen event, got %#v", ev2.Payload)
+	}
+}

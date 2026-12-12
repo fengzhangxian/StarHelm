@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  Animated,
   AppState,
+  Easing,
   Linking,
   Platform,
   Pressable,
@@ -12,11 +14,13 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
+import * as SystemUI from 'expo-system-ui';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
-import { DARK_THEME, LIGHT_THEME, RADIUS } from './src/theme';
+import { RADIUS, resolveTheme } from './src/theme';
 import { parseQRPairingURI, pubKeyFingerprint } from './src/crypto/e2ee';
 import { GlassSurface, LiquidBackdrop } from './src/components/LiquidGlass';
+import { BootSplash } from './src/components/BootSplash';
 import { WelcomeScreen } from './src/screens/WelcomeScreen';
 import {
   getOrCreateDeviceIdentity,
@@ -34,7 +38,11 @@ import {
   type DeviceIdentity,
 } from './src/storage/store';
 import { ConnectClient, pairWithDesktopQR } from './src/transport/client';
-import { registerPushTokenWithHost, subscribePushDeepLinks } from './src/push/notifications';
+import {
+  registerPushTokenWithHost,
+  subscribePushDeepLinks,
+  triggerLocalAlertNotification,
+} from './src/push/notifications';
 import { TasksScreen } from './src/screens/TasksScreen';
 import { TaskDetailScreen } from './src/screens/TaskDetailScreen';
 import { CodeReviewScreen } from './src/screens/CodeReviewScreen';
@@ -43,12 +51,14 @@ import { SettingsScreen } from './src/screens/SettingsScreen';
 import { PairScannerScreen } from './src/screens/PairScannerScreen';
 import { HostSwitcherSheet } from './src/components/HostSwitcherSheet';
 import { DispatchSheet, type DispatchPayload } from './src/components/DispatchSheet';
-import { CheckpointSheet } from './src/components/CheckpointSheet';
+import { CheckpointSheet, type CheckpointReplyPayload } from './src/components/CheckpointSheet';
 import { QuickCreateSheet } from './src/components/QuickCreateSheet';
+import { TaskSplitModal } from './src/components/TaskSplitModal';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
 import { PreviewProvider } from './src/context/PreviewContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
+  CheckpointAdvice,
   CodeReviewFinding,
   CodeReviewItem,
   ConnectionSnapshot,
@@ -66,8 +76,12 @@ type RootTab = 'tasks' | 'codereview' | 'settings';
 export default function App() {
   const sysScheme = useColorScheme();
   const [themePref, setThemePref] = useState<ThemePreference>('system');
-  const resolvedDark = themePref === 'dark' || (themePref === 'system' && sysScheme !== 'light');
-  const theme = resolvedDark ? DARK_THEME : LIGHT_THEME;
+  const theme = resolveTheme(themePref, sysScheme);
+  const resolvedDark = theme.mode === 'dark';
+
+  useEffect(() => {
+    void SystemUI.setBackgroundColorAsync(theme.bg).catch(() => {});
+  }, [theme.bg]);
 
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
   const [hosts, setHosts] = useState<PairedHostRecord[]>([]);
@@ -76,9 +90,13 @@ export default function App() {
     notifyCheckpoint: true,
     notifyDone: true,
     notifyCodeReview: true,
+    soundEnabled: true,
+    vibrateEnabled: true,
     dndStart: '',
     dndEnd: '',
   });
+  const notifPrefsRef = useRef(notifPrefs);
+  notifPrefsRef.current = notifPrefs;
 
   const [tab, setTab] = useState<RootTab>('tasks');
   const [pairOpen, setPairOpen] = useState(false);
@@ -97,13 +115,56 @@ export default function App() {
 
   const [selectedTask, setSelectedTask] = useState<MobileTaskDetail | null>(null);
   const [taskScreenText, setTaskScreenText] = useState('');
+  const [lastScreenUpdatedAt, setLastScreenUpdatedAt] = useState<number | undefined>(undefined);
   const [loadingScreen, setLoadingScreen] = useState(false);
-  const [dispatchTarget, setDispatchTarget] = useState<MobileTaskSummary | null>(null);
+  const [dispatchTargets, setDispatchTargets] = useState<MobileTaskSummary[]>([]);
+  const [dispatchStationId, setDispatchStationId] = useState<string | undefined>(undefined);
   const [cpSheetOpen, setCpSheetOpen] = useState(false);
+  const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [refreshingSplit, setRefreshingSplit] = useState(false);
+
+  const selectedTaskIdRef = useRef('');
+  selectedTaskIdRef.current = selectedTask?.id || '';
+  const lastWsScreenAtRef = useRef(0);
+  const detailRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [selectedCR, setSelectedCR] = useState<CodeReviewItem | null>(null);
   const [crDiffText, setCrDiffText] = useState<string | null>(null);
   const [loadingCRDiff, setLoadingCRDiff] = useState(false);
+
+  // Astrolabe Cold-Start Boot Splash state: stays up until local hydration + initial host sync finish
+  const [bootVisible, setBootVisible] = useState(true);
+  const [bootReady, setBootReady] = useState(false);
+  const [bootStatus, setBootStatus] = useState('正在唤醒安全密钥与主题…');
+  const bootDoneRef = useRef(false);
+  const finishBoot = useCallback((msg: string) => {
+    if (bootDoneRef.current) return;
+    bootDoneRef.current = true;
+    setBootStatus(msg);
+    setBootReady(true);
+  }, []);
+
+  // Subtle screen transition animation for tab switches & detail navigation
+  const screenFade = useRef(new Animated.Value(1)).current;
+  const screenShift = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    screenFade.setValue(0.86);
+    screenShift.setValue(selectedTask || selectedCR ? 14 : 6);
+    Animated.parallel([
+      Animated.timing(screenFade, {
+        toValue: 1,
+        duration: 180,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.spring(screenShift, {
+        toValue: 0,
+        useNativeDriver: true,
+        speed: 36,
+        bounciness: 3,
+      }),
+    ]).start();
+  }, [tab, selectedTask?.id, selectedCR?.id]);
 
   const clientRef = useRef<ConnectClient | null>(null);
   const activeHost = hosts.find(h => h.hostId === activeHostId) || hosts[0] || null;
@@ -139,9 +200,12 @@ export default function App() {
           if (cache.codeReviews) setCodeReviews(cache.codeReviews);
           setCachedAt(cache.savedAt);
         }
+        setBootStatus('正在寻路连接电脑…');
+      } else {
+        finishBoot('星舵已就绪');
       }
     })();
-  }, []);
+  }, [finishBoot]);
 
   const refreshAllFromHost = useCallback(async (client: ConnectClient, hostId: string) => {
     try {
@@ -202,33 +266,141 @@ export default function App() {
       },
       onEvent: ev => {
         if (cancelled) return;
-        if (ev.type === 'resync_required' || ev.event === 'state:changed' || ev.event === 'codereview:changed') {
+        const scheduleDetailRefresh = (tid: string) => {
+          if (!tid || detailRefreshTimerRef.current) return;
+          detailRefreshTimerRef.current = setTimeout(() => {
+            detailRefreshTimerRef.current = null;
+            if (cancelled || selectedTaskIdRef.current !== tid) return;
+            void client
+              .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: tid })
+              .then(res => {
+                if (cancelled || selectedTaskIdRef.current !== tid) return;
+                const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+                if (det?.id) setSelectedTask(det);
+              })
+              .catch(() => {});
+          }, 550);
+        };
+
+        if (
+          ev.type === 'resync_required' ||
+          ev.event === 'state:changed' ||
+          ev.event === 'codereview:changed' ||
+          ev.event === 'checkpoint:new' ||
+          ev.event === 'task:done' ||
+          ev.event === 'task:failed'
+        ) {
           void refreshAllFromHost(client, activeHost.hostId);
+          if (selectedTaskIdRef.current) {
+            scheduleDetailRefresh(selectedTaskIdRef.current);
+          }
+          // Fire immediate native local notification + sound + vibration (respects user prefs & DND)
+          const np = notifPrefsRef.current;
+          const p = (ev.payload || {}) as { taskId?: string; id?: string; title?: string; message?: string };
+          const tid = p.taskId || p.id || '';
+          const titleStr = p.title || '任务状态更新';
+          if (ev.event === 'checkpoint:new' && np.notifyCheckpoint) {
+            void triggerLocalAlertNotification({
+              title: '智能体等待你的回复',
+              body: titleStr,
+              prefs: np,
+              urgent: true,
+              data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
+            });
+          } else if (ev.event === 'task:done' && np.notifyDone) {
+            void triggerLocalAlertNotification({
+              title: '任务已完成',
+              body: titleStr,
+              prefs: np,
+              data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
+            });
+          } else if (ev.event === 'task:failed' && np.notifyDone) {
+            void triggerLocalAlertNotification({
+              title: '任务执行异常',
+              body: titleStr,
+              prefs: np,
+              urgent: true,
+              data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
+            });
+          } else if (ev.event === 'codereview:changed' && np.notifyCodeReview && p.title) {
+            void triggerLocalAlertNotification({
+              title: '代码评审待确认',
+              body: p.title,
+              prefs: np,
+              data: tid ? { hostId: activeHost.hostId, targetType: 'codereview', targetId: tid } : undefined,
+            });
+          }
         }
+
+        if (ev.event === 'task:step') {
+          const p = ev.payload as { taskId?: string } | undefined;
+          const curTid = selectedTaskIdRef.current;
+          if (curTid && (!p?.taskId || p.taskId === curTid)) {
+            scheduleDetailRefresh(curTid);
+          }
+        }
+
         if (ev.event === 'task:screen') {
-          const p = ev.payload as { taskId?: string; screen?: string } | undefined;
-          setSelectedTask(cur => {
-            if (cur && p?.taskId === cur.id && typeof p.screen === 'string') {
-              setTaskScreenText(p.screen);
-            }
-            return cur;
-          });
+          const p = ev.payload as
+            | {
+                taskId?: string;
+                screen?: string;
+                delta?: boolean;
+                keepLines?: number;
+                tail?: string;
+                dockOnly?: boolean;
+                dockScreen?: string;
+              }
+            | undefined;
+          const curTid = selectedTaskIdRef.current;
+          if (!curTid || p?.taskId !== curTid) return;
+
+          if (typeof p.screen === 'string' && p.screen.length > 0) {
+            lastWsScreenAtRef.current = Date.now();
+            setTaskScreenText(p.screen);
+            setLastScreenUpdatedAt(Date.now());
+          } else if (p.delta && typeof p.tail === 'string' && typeof p.keepLines === 'number') {
+            lastWsScreenAtRef.current = Date.now();
+            setTaskScreenText(prev => {
+              const prevLines = prev ? prev.split('\n') : [];
+              const prefix = prevLines.slice(0, Math.max(0, p.keepLines!)).join('\n');
+              return prefix ? `${prefix}\n${p.tail}` : p.tail!;
+            });
+            setLastScreenUpdatedAt(Date.now());
+          } else if (p.dockOnly && typeof p.dockScreen === 'string' && p.dockScreen.length > 0) {
+            lastWsScreenAtRef.current = Date.now();
+            setLastScreenUpdatedAt(Date.now());
+          }
         }
       },
     });
     clientRef.current = client;
 
+    // Safety timeout so offline desktop never blocks cold-start splash indefinitely
+    const bootGuardTimer = !bootDoneRef.current
+      ? setTimeout(() => {
+          finishBoot('电脑暂未在线，已加载本地缓存');
+        }, 3800)
+      : null;
+
     client
       .connect()
       .then(async () => {
         if (cancelled) return;
+        if (!bootDoneRef.current) setBootStatus('正在同步工位与最新任务…');
         await refreshAllFromHost(client, activeHost.hostId);
+        finishBoot('星舵已就绪');
         await registerPushTokenWithHost(client, notifPrefs).catch(() => {});
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          finishBoot('电脑暂未在线，已加载本地缓存');
+        }
+      });
 
     return () => {
       cancelled = true;
+      if (bootGuardTimer) clearTimeout(bootGuardTimer);
       client.stop();
     };
   }, [identity, activeHost?.hostId, activeHost?.relayUrl]);
@@ -242,6 +414,52 @@ export default function App() {
     });
     return () => sub.remove();
   }, []);
+
+  // Resilient live-sync fallback for active tasks (running / needs_me / queued):
+  // When WS pushes task:screen cleanly, this timer stays completely silent; if desktop is on an
+  // older build or WS momentarily stalls, it pulls fresh terminal & task detail every 2.5s.
+  useEffect(() => {
+    const tid = selectedTask?.id || '';
+    const st = selectedTask?.st || '';
+    const isLive = st === 'running' || st === 'needs_me' || st === 'queued';
+    if (!tid || !isLive || conn.state !== 'connected') return;
+
+    let alive = true;
+    let tick = 0;
+    const timer = setInterval(() => {
+      const cli = clientRef.current;
+      if (!alive || !cli || selectedTaskIdRef.current !== tid) return;
+      tick++;
+      const sinceWs = Date.now() - lastWsScreenAtRef.current;
+      if (sinceWs > 2200) {
+        void cli
+          .call<{ screen?: string }>('mobile.getTaskScreen', { taskId: tid }, { timeoutMs: 8000 })
+          .then(res => {
+            if (!alive || selectedTaskIdRef.current !== tid) return;
+            if (typeof res?.screen === 'string') {
+              setTaskScreenText(res.screen);
+              setLastScreenUpdatedAt(Date.now());
+            }
+          })
+          .catch(() => {});
+      }
+      if (tick % 2 === 0) {
+        void cli
+          .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: tid }, { timeoutMs: 8000 })
+          .then(res => {
+            if (!alive || selectedTaskIdRef.current !== tid) return;
+            const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+            if (det?.id) setSelectedTask(det);
+          })
+          .catch(() => {});
+      }
+    }, 2500);
+
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [selectedTask?.id, selectedTask?.st, conn.state]);
 
   // Multi-host push notification deep-link routing
   useEffect(() => {
@@ -313,11 +531,30 @@ export default function App() {
       summary: task.latestSummary,
     });
     setTaskScreenText('');
+    setLastScreenUpdatedAt(undefined);
+    lastWsScreenAtRef.current = 0;
     if (!clientRef.current || conn.state !== 'connected') return;
     try {
       const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: task.id });
       const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-      if (det?.id) setSelectedTask(det);
+      if (det?.id) {
+        setSelectedTask(det);
+        if (det.liveScreen) {
+          setTaskScreenText(det.liveScreen);
+          setLastScreenUpdatedAt(Date.now());
+        }
+        if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
+          void clientRef.current
+            .call<{ screen?: string }>('mobile.getTaskScreen', { taskId: det.id }, { timeoutMs: 8000 })
+            .then(sr => {
+              if (selectedTaskIdRef.current === det.id && typeof sr?.screen === 'string' && sr.screen) {
+                setTaskScreenText(sr.screen);
+                setLastScreenUpdatedAt(Date.now());
+              }
+            })
+            .catch(() => {});
+        }
+      }
     } catch {}
   };
 
@@ -326,7 +563,8 @@ export default function App() {
     setBusy(true);
     try {
       await clientRef.current.call('mobile.dispatchTask', p as unknown as Record<string, unknown>, { idempotent: true });
-      setDispatchTarget(null);
+      setDispatchTargets([]);
+      setDispatchStationId(undefined);
       if (activeHost) await refreshAllFromHost(clientRef.current, activeHost.hostId);
       if (selectedTask && p.taskIds.includes(selectedTask.id)) {
         const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: selectedTask.id });
@@ -435,9 +673,28 @@ export default function App() {
   const showScanner = Boolean(identity) && pairOpen;
 
   const callPreviewRpc = useCallback(
-    async <T = unknown,>(action: string, payload: Record<string, unknown> = {}): Promise<T> => {
+    async <T = unknown,>(
+      action: string,
+      payload: Record<string, unknown> = {},
+      opts?: { idempotent?: boolean; timeoutMs?: number },
+    ): Promise<T> => {
       if (!clientRef.current) throw new Error('未连接到桌面端');
-      return clientRef.current.call<T>(action, payload);
+      return clientRef.current.call<T>(action, payload, opts);
+    },
+    [],
+  );
+
+  const reloadSelectedTaskDetail = useCallback(
+    async (taskId: string) => {
+      if (!clientRef.current || !taskId) return;
+      try {
+        const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId },
+        );
+        const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+        if (det?.id) setSelectedTask(det);
+      } catch {}
     },
     [],
   );
@@ -451,7 +708,7 @@ export default function App() {
       >
         <LiquidBackdrop theme={theme}>
           <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
-          <StatusBar style={resolvedDark ? 'light' : 'dark'} translucent backgroundColor="transparent" />
+          <StatusBar style={resolvedDark ? 'light' : 'dark'} />
 
           {showScanner && identity ? (
             <PairScannerScreen
@@ -474,12 +731,19 @@ export default function App() {
               }}
             />
           ) : selectedTask ? (
+          <Animated.View
+            style={[
+              styles.content,
+              { opacity: screenFade, transform: [{ translateX: screenShift }] },
+            ]}
+          >
           <TaskDetailScreen
             theme={theme}
             task={selectedTask}
             online={conn.state === 'connected'}
             screenText={taskScreenText}
             loadingScreen={loadingScreen}
+            lastScreenUpdatedAt={lastScreenUpdatedAt}
             busy={busy}
             onBack={() => setSelectedTask(null)}
             onLoadScreen={async () => {
@@ -490,25 +754,87 @@ export default function App() {
                   taskId: selectedTask.id,
                 });
                 setTaskScreenText(res?.screen || '');
+                setLastScreenUpdatedAt(Date.now());
               } finally {
                 setLoadingScreen(false);
               }
             }}
-            onOpenDispatch={() =>
-              setDispatchTarget({
-                id: selectedTask.id,
-                title: selectedTask.title,
-                status: selectedTask.st,
-                source: selectedTask.source || 'local',
-                priority: 0,
-                repoPath: selectedTask.repoPath,
-                stationId: selectedTask.bay,
-                model: selectedTask.model,
-                updatedAt: '',
-                createdAt: '',
-              })
-            }
+            onOpenDispatch={() => {
+              setDispatchStationId(undefined);
+              setDispatchTargets([
+                {
+                  id: selectedTask.id,
+                  title: selectedTask.title,
+                  status: selectedTask.st,
+                  source: selectedTask.source || 'local',
+                  priority: 0,
+                  repoPath: selectedTask.repoPath,
+                  stationId: selectedTask.bay,
+                  model: selectedTask.model,
+                  updatedAt: '',
+                  createdAt: '',
+                },
+              ]);
+            }}
+            onOpenSplit={() => setSplitModalOpen(true)}
+            refreshingSplit={refreshingSplit}
+            onRefreshSplitChildren={async () => {
+              if (!clientRef.current || !selectedTask) return;
+              setRefreshingSplit(true);
+              try {
+                await clientRef.current.call('mobile.refreshSplitChildren', { taskId: selectedTask.id });
+                await reloadSelectedTaskDetail(selectedTask.id);
+              } catch (e) {
+                Alert.alert('刷新进度失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setRefreshingSplit(false);
+              }
+            }}
+            onRetrySplitChild={async childId => {
+              if (!clientRef.current || !selectedTask) return;
+              setBusy(true);
+              try {
+                await clientRef.current.call(
+                  'mobile.retrySplitChildYunxiao',
+                  { taskId: selectedTask.id, childId },
+                  { idempotent: true, timeoutMs: 45_000 },
+                );
+                await reloadSelectedTaskDetail(selectedTask.id);
+              } catch (e) {
+                Alert.alert('重试建单失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onRemoveSplitChild={async childId => {
+              if (!clientRef.current || !selectedTask) return;
+              setBusy(true);
+              try {
+                await clientRef.current.call('mobile.removeSplitChild', { taskId: selectedTask.id, childId });
+                await reloadSelectedTaskDetail(selectedTask.id);
+              } catch (e) {
+                Alert.alert('移除记录失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onJumpToTask={targetTaskId => {
+              const hit = tasks.find(x => x.id === targetTaskId);
+              if (hit) {
+                void openTaskDetail(hit);
+              } else {
+                void reloadSelectedTaskDetail(targetTaskId);
+              }
+            }}
             onOpenCheckpoint={() => setCpSheetOpen(true)}
+            onQuickReplyCheckpointOption={opt => {
+              if (!selectedTask) return;
+              void handleTaskAction('mobile.replyCheckpoint', {
+                taskId: selectedTask.id,
+                options: [opt],
+                answer: '',
+              });
+            }}
             onReviewAccept={() => void handleTaskAction('mobile.reviewAccept', { taskId: selectedTask.id })}
             onReviewRework={reason =>
               void handleTaskAction('mobile.reviewRework', { taskId: selectedTask.id, feedback: reason })
@@ -519,7 +845,14 @@ export default function App() {
             onCloseTask={() => void handleTaskAction('mobile.closeTask', { taskId: selectedTask.id })}
             onSendMessage={handleSendTaskMessage}
           />
+          </Animated.View>
         ) : selectedCR ? (
+          <Animated.View
+            style={[
+              styles.content,
+              { opacity: screenFade, transform: [{ translateX: screenShift }] },
+            ]}
+          >
           <CodeReviewDetailScreen
             theme={theme}
             item={selectedCR}
@@ -555,15 +888,22 @@ export default function App() {
             }}
             onSubmit={handleSubmitCR}
           />
+          </Animated.View>
         ) : (
           <>
-            <View style={styles.content}>
+            <Animated.View
+              style={[
+                styles.content,
+                { opacity: screenFade, transform: [{ translateY: screenShift }] },
+              ]}
+            >
               {tab === 'tasks' && (
                 <TasksScreen
                   theme={theme}
                   host={activeHost}
                   conn={conn}
                   tasks={tasks}
+                  stations={bootstrap?.stations || []}
                   cachedAt={cachedAt}
                   refreshing={refreshing}
                   syncingSources={syncingSources}
@@ -586,7 +926,10 @@ export default function App() {
                     }
                   }}
                   onSelectTask={openTaskDetail}
-                  onQuickDispatch={t => setDispatchTarget(t)}
+                  onDispatchTasks={(list, stId) => {
+                    setDispatchStationId(stId);
+                    setDispatchTargets(list);
+                  }}
                   onReconnect={() => void clientRef.current?.connect().catch(() => {})}
                 />
               )}
@@ -670,11 +1013,16 @@ export default function App() {
                   onReconnect={() => void clientRef.current?.connect().catch(() => {})}
                 />
               )}
-            </View>
+            </Animated.View>
 
-            {/* Floating Liquid Glass Capsule Tab Bar: strictly 2 tabs (or 3 when Desktop Code Review plugin is enabled) */}
+            {/* Floating Liquid Glass Capsule Tab Bar: opaque backing + generous clearance above OS gesture pill */}
             <View style={styles.tabDockWrap} pointerEvents="box-none">
-              <GlassSurface theme={theme} strong radius={RADIUS.xl} style={styles.tabDock}>
+              <GlassSurface
+                theme={theme}
+                strong
+                radius={RADIUS.xl}
+                style={[styles.tabDock, { backgroundColor: theme.bg }]}
+              >
                 <View style={styles.tabbar}>
                   {(
                     [
@@ -742,12 +1090,16 @@ export default function App() {
         />
 
         <DispatchSheet
-          visible={Boolean(dispatchTarget)}
+          visible={dispatchTargets.length > 0}
           theme={theme}
-          task={dispatchTarget}
+          tasks={dispatchTargets}
+          initialStationId={dispatchStationId}
           bootstrap={bootstrap}
           submitting={busy}
-          onClose={() => setDispatchTarget(null)}
+          onClose={() => {
+            setDispatchTargets([]);
+            setDispatchStationId(undefined);
+          }}
           onSubmit={handleDispatchSubmit}
         />
 
@@ -757,14 +1109,27 @@ export default function App() {
           checkpoint={selectedTask?.activeCheckpoint || null}
           submitting={busy}
           onClose={() => setCpSheetOpen(false)}
-          onReply={(cpId, answer, approved) => {
+          onRequestAdvice={async () => {
+            if (!clientRef.current || !selectedTask) return null;
+            return clientRef.current.call<CheckpointAdvice>(
+              'mobile.adviseCheckpoint',
+              { taskId: selectedTask.id, useAi: true },
+              { timeoutMs: 45_000 },
+            );
+          }}
+          onReply={(payload: CheckpointReplyPayload) => {
             setCpSheetOpen(false);
             if (!selectedTask) return;
             void handleTaskAction('mobile.replyCheckpoint', {
               taskId: selectedTask.id,
-              checkpointId: cpId,
-              answer,
-              approved,
+              checkpointId: payload.checkpointId,
+              options: payload.options,
+              answer: payload.answer,
+              attachments: payload.attachments?.map(a => ({
+                name: a.name,
+                mimeType: a.mimeType,
+                dataBase64: a.dataBase64,
+              })),
             });
           }}
         />
@@ -776,8 +1141,37 @@ export default function App() {
             onClose={() => setQuickCreateOpen(false)}
             onCreate={handleQuickCreate}
           />
+          <TaskSplitModal
+            visible={splitModalOpen && selectedTask !== null}
+            theme={theme}
+            task={selectedTask}
+            stations={bootstrap?.stations || []}
+            repos={bootstrap?.repos || []}
+            callRpc={callPreviewRpc}
+            onClose={() => setSplitModalOpen(false)}
+            onApplied={() => {
+              if (clientRef.current && activeHost) {
+                void refreshAllFromHost(clientRef.current, activeHost.hostId);
+              }
+              if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
+            }}
+            onReviewedChanged={() => {
+              if (clientRef.current && activeHost) {
+                void refreshAllFromHost(clientRef.current, activeHost.hostId);
+              }
+              if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
+            }}
+          />
           <FilePreviewModal theme={theme} />
           </SafeAreaView>
+          {bootVisible && (
+            <BootSplash
+              theme={theme}
+              ready={bootReady}
+              statusText={bootStatus}
+              onFinish={() => setBootVisible(false)}
+            />
+          )}
         </LiquidBackdrop>
       </PreviewProvider>
     </SafeAreaProvider>
@@ -789,9 +1183,9 @@ const styles = StyleSheet.create({
   content: { flex: 1 },
   tabDockWrap: {
     position: 'absolute',
-    left: 20,
-    right: 20,
-    bottom: Platform.OS === 'ios' ? 18 : 14,
+    left: 18,
+    right: 18,
+    bottom: Platform.OS === 'ios' ? 24 : 34,
   },
   tabDock: {
     width: '100%',

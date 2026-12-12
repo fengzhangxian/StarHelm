@@ -39,13 +39,17 @@ const (
 	TerminalCoalesceInterval   = 100 * time.Millisecond
 )
 
+// ScreenProvider fetches the latest authoritative live terminal screen for a task.
+type ScreenProvider func(ctx context.Context, taskID string) (string, uint64)
+
 // Options wires desktop dependencies into the StarHelm Connect Manager.
 type Options struct {
-	Store   *store.Store
-	RPCFn   RPCDispatcher
-	SnapFn  SnapshotProvider
-	EmitFn  func(event string, payload any)
-	NowFunc func() time.Time
+	Store    *store.Store
+	RPCFn    RPCDispatcher
+	SnapFn   SnapshotProvider
+	ScreenFn ScreenProvider
+	EmitFn   func(event string, payload any)
+	NowFunc  func() time.Time
 }
 
 type activePairSlot struct {
@@ -93,10 +97,11 @@ type bufferedEvent struct {
 // Manager runs the desktop-side StarHelm Connect Remote Bridge, E2EE session manager,
 // pure-Go outbound yamux tunnel client, event coalescer, and offline push dispatcher.
 type Manager struct {
-	store   *store.Store
-	rpcFn   RPCDispatcher
-	snapFn  SnapshotProvider
-	emitFn  func(event string, payload any)
+	store    *store.Store
+	rpcFn    RPCDispatcher
+	snapFn   SnapshotProvider
+	screenFn ScreenProvider
+	emitFn   func(event string, payload any)
 	nowFn   func() time.Time
 	replay  *connectproto.ReplayGuard
 	webhook *relay.PushDispatcher
@@ -147,6 +152,7 @@ func NewManager(opts Options) *Manager {
 		store:        opts.Store,
 		rpcFn:        opts.RPCFn,
 		snapFn:       opts.SnapFn,
+		screenFn:     opts.ScreenFn,
 		emitFn:       opts.EmitFn,
 		nowFn:        nowFn,
 		replay:       connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
@@ -1516,16 +1522,36 @@ func (m *Manager) BroadcastDesktopEvent(event string, payload any) {
 		return
 	}
 	if event == "task:screen" || event == "pty:data" {
-		if mp, ok := payload.(map[string]any); ok {
-			if tid, ok := mp["taskId"].(string); ok && tid != "" {
-				m.evMu.Lock()
-				m.termPending[tid] = payload
-				m.evMu.Unlock()
-				return
-			}
+		var tid string
+		switch mp := payload.(type) {
+		case map[string]any:
+			tid, _ = mp["taskId"].(string)
+		case map[string]string:
+			tid = mp["taskId"]
+		}
+		if tid != "" {
+			m.evMu.Lock()
+			m.termPending[tid] = payload
+			m.evMu.Unlock()
+			return
 		}
 	}
 	m.publishEvent(event, payload)
+}
+
+func trimMobileScreenTail(scr string, maxBytes int) string {
+	if len(scr) <= maxBytes {
+		return scr
+	}
+	cut := len(scr) - maxBytes
+	if nl := strings.IndexByte(scr[cut:], '\n'); nl >= 0 && cut+nl+1 < len(scr) {
+		return scr[cut+nl+1:]
+	}
+	// Walk forward to next valid UTF-8 rune boundary
+	for cut < len(scr) && (scr[cut]&0xC0) == 0x80 {
+		cut++
+	}
+	return scr[cut:]
 }
 
 func (m *Manager) flushCoalescedTerminalEvents() {
@@ -1538,8 +1564,57 @@ func (m *Manager) flushCoalescedTerminalEvents() {
 	m.termPending = make(map[string]any)
 	m.evMu.Unlock()
 
-	for _, payload := range batch {
-		m.publishEvent("task:screen", payload)
+	const maxMobileLiveScreenBytes = 48 * 1024
+
+	for tid, payload := range batch {
+		out := payload
+		hasFullScreen := false
+		var summary string
+
+		switch mp := payload.(type) {
+		case map[string]any:
+			summary, _ = mp["summary"].(string)
+			isDelta, _ := mp["delta"].(bool)
+			isDockOnly, _ := mp["dockOnly"].(bool)
+			if scr, ok := mp["screen"].(string); ok && scr != "" && !isDelta && !isDockOnly {
+				hasFullScreen = true
+				if len(scr) > maxMobileLiveScreenBytes {
+					cp := make(map[string]any, len(mp))
+					for k, v := range mp {
+						cp[k] = v
+					}
+					cp["screen"] = trimMobileScreenTail(scr, maxMobileLiveScreenBytes)
+					out = cp
+				}
+			}
+		case map[string]string:
+			summary = mp["summary"]
+			if scr := mp["screen"]; scr != "" {
+				hasFullScreen = true
+				out = map[string]any{
+					"taskId":  tid,
+					"screen":  trimMobileScreenTail(scr, maxMobileLiveScreenBytes),
+					"summary": summary,
+				}
+			}
+		}
+
+		// Desktop live streaming sends delta / dockOnly / pty:data frames without full "screen";
+		// materialize the authoritative latest tail from scheduler so mobile ALWAYS renders live!
+		if !hasFullScreen && m.screenFn != nil {
+			sCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			scr, seq := m.screenFn(sCtx, tid)
+			cancel()
+			if scr != "" {
+				out = map[string]any{
+					"taskId":  tid,
+					"screen":  trimMobileScreenTail(scr, maxMobileLiveScreenBytes),
+					"seq":     seq,
+					"summary": summary,
+				}
+			}
+		}
+		m.publishEvent("task:screen", out)
 	}
 }
 

@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { decodeB64Url, encodeB64Url, generateEd25519Keypair } from '../crypto/e2ee';
+import { isValidThemePreference } from '../theme';
 import type {
   CodeReviewItem,
   MobileBootstrapData,
@@ -126,7 +127,7 @@ export async function saveActiveHostId(hostId: string): Promise<void> {
 
 export async function loadThemePref(): Promise<ThemePreference> {
   const v = await AsyncStorage.getItem(KEY_THEME);
-  if (v === 'dark' || v === 'light' || v === 'system') return v;
+  if (isValidThemePreference(v)) return v;
   return 'system';
 }
 
