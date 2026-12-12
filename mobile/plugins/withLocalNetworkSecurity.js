@@ -54,32 +54,102 @@ function withLocalNetworkSecurity(config) {
     return cfg;
   });
 
-  // Bundle offline Mermaid runtime into iOS Xcode app bundle resources so WKWebView renders diagrams offline.
+  // Bundle offline Mermaid runtime into iOS Xcode app bundle resources & apply Xcode 26+ (Clang 17+)
+  // compatibility for React Native 0.79's bundled fmt library (`FMT_USE_CONSTEVAL=0`).
   if (withXcodeProject && IOSConfig?.XcodeUtils?.addResourceFileToGroup) {
     config = withXcodeProject(config, cfg => {
       const { projectRoot, platformProjectRoot } = cfg.modRequest;
       const mermaidSrc = path.join(projectRoot, 'public', 'mermaid.min.js');
-      if (!fs.existsSync(mermaidSrc)) {
-        return cfg;
-      }
-      const projectName = IOSConfig.XcodeUtils.getProjectName(projectRoot);
-      const destDir = path.join(platformProjectRoot, projectName);
-      const destPath = path.join(destDir, 'mermaid.min.js');
-      fs.mkdirSync(destDir, { recursive: true });
-      fs.copyFileSync(mermaidSrc, destPath);
+      if (fs.existsSync(mermaidSrc)) {
+        const projectName = IOSConfig.XcodeUtils.getProjectName(projectRoot);
+        const destDir = path.join(platformProjectRoot, projectName);
+        const destPath = path.join(destDir, 'mermaid.min.js');
+        fs.mkdirSync(destDir, { recursive: true });
+        fs.copyFileSync(mermaidSrc, destPath);
 
-      const relPath = path.posix.join(projectName, 'mermaid.min.js');
-      if (!cfg.modResults.hasFile(relPath) && !cfg.modResults.hasFile(destPath)) {
-        cfg.modResults = IOSConfig.XcodeUtils.addResourceFileToGroup({
-          filepath: relPath,
-          groupName: projectName,
-          project: cfg.modResults,
-          isBuildFile: true,
-        });
+        const relPath = path.posix.join(projectName, 'mermaid.min.js');
+        if (!cfg.modResults.hasFile(relPath) && !cfg.modResults.hasFile(destPath)) {
+          cfg.modResults = IOSConfig.XcodeUtils.addResourceFileToGroup({
+            filepath: relPath,
+            groupName: projectName,
+            project: cfg.modResults,
+            isBuildFile: true,
+          });
+        }
       }
+
+      // Ensure main iOS target also defines FMT_USE_CONSTEVAL=0 for Xcode 26+ C++20 headers
+      const buildConfigs = cfg.modResults.pbxXCBuildConfigurationSection();
+      for (const key of Object.keys(buildConfigs)) {
+        const entry = buildConfigs[key];
+        if (!entry || typeof entry !== 'object' || !entry.buildSettings) continue;
+        const bs = entry.buildSettings;
+        if (!bs.PRODUCT_BUNDLE_IDENTIFIER) continue;
+        const cur = bs.GCC_PREPROCESSOR_DEFINITIONS;
+        if (Array.isArray(cur)) {
+          if (!cur.some(x => String(x).includes('FMT_USE_CONSTEVAL'))) {
+            cur.push('"FMT_USE_CONSTEVAL=0"');
+          }
+        } else if (typeof cur === 'string') {
+          if (!cur.includes('FMT_USE_CONSTEVAL')) {
+            bs.GCC_PREPROCESSOR_DEFINITIONS = [cur, '"FMT_USE_CONSTEVAL=0"'];
+          }
+        } else {
+          bs.GCC_PREPROCESSOR_DEFINITIONS = ['"$(inherited)"', '"FMT_USE_CONSTEVAL=0"'];
+        }
+      }
+
       return cfg;
     });
   }
+
+  config = withDangerousMod(config, [
+    'ios',
+    async cfg => {
+      const podfilePath = path.join(cfg.modRequest.platformProjectRoot, 'Podfile');
+      if (!fs.existsSync(podfilePath)) return cfg;
+      let podfile = fs.readFileSync(podfilePath, 'utf8');
+      const marker = '# [starhelm] Xcode 26+ fmt consteval compatibility';
+      if (!podfile.includes(marker)) {
+        const snippet = [
+          `    ${marker}`,
+          '    fmt_base = File.join(installer.sandbox.root, "fmt/include/fmt/base.h")',
+          '    if File.exist?(fmt_base)',
+          '      File.chmod(0644, fmt_base)',
+          '      txt = File.read(fmt_base)',
+          '      patched = txt.gsub(/#\\s*define\\s+FMT_USE_CONSTEVAL\\s+1\\b/, "#  define FMT_USE_CONSTEVAL 0")',
+          '      File.write(fmt_base, patched) if patched != txt',
+          '    end',
+          '    installer.pods_project.targets.each do |target|',
+          '      target.build_configurations.each do |build_cfg|',
+          "        defs = build_cfg.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] || ['$(inherited)']",
+          '        defs = [defs] if defs.is_a?(String)',
+          "        unless defs.any? { |d| d.to_s.include?('FMT_USE_CONSTEVAL') }",
+          "          defs << 'FMT_USE_CONSTEVAL=0'",
+          '        end',
+          "        build_cfg.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] = defs",
+          "        if build_cfg.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.1",
+          "          build_cfg.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'",
+          '        end',
+          '      end',
+          '    end',
+        ].join('\n');
+
+        const rnPostRe = /(react_native_post_install\([\s\S]*?\n\s*\))/;
+        if (rnPostRe.test(podfile)) {
+          podfile = podfile.replace(rnPostRe, `$1\n${snippet}`);
+          fs.writeFileSync(podfilePath, podfile, 'utf8');
+        } else if (podfile.includes('post_install do |installer|')) {
+          podfile = podfile.replace(
+            /post_install do \|installer\|/,
+            `post_install do |installer|\n${snippet}`,
+          );
+          fs.writeFileSync(podfilePath, podfile, 'utf8');
+        }
+      }
+      return cfg;
+    },
+  ]);
 
   return config;
 }

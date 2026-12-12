@@ -157,8 +157,8 @@ export function isUpdateAvailable(
 }
 
 export function getInstalledAppVersion(): { version: string; buildCode: string } {
-  let version = '0.1.124';
-  let buildCode = '1124';
+  let version = '0.1.125';
+  let buildCode = '1125';
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const Application = require('expo-application');
@@ -174,11 +174,11 @@ export function getInstalledAppVersion(): { version: string; buildCode: string }
     const Constants = require('expo-constants');
     const expoCfg = Constants?.default?.expoConfig || Constants?.expoConfig;
     const cfgVer = expoCfg?.version;
-    if ((!version || version === '0.1.124') && cfgVer) {
+    if ((!version || version === '0.1.125') && cfgVer) {
       version = normalizeVersion(cfgVer) || version;
     }
     const cfgBuild = expoCfg?.ios?.buildNumber || expoCfg?.android?.versionCode;
-    if ((!buildCode || buildCode === '1124') && cfgBuild) {
+    if ((!buildCode || buildCode === '1125') && cfgBuild) {
       buildCode = String(cfgBuild);
     }
   } catch {}
