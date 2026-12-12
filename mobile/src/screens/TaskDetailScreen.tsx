@@ -15,8 +15,10 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassButton, GlassSurface } from '../components/LiquidGlass';
-import { MarkdownView } from '../components/MarkdownView';
+import { InlineMarkdownText, InlinePreviewImage, MarkdownView } from '../components/MarkdownView';
 import { AgentStepTimeline, AgentTerminalView } from '../components/AgentOutputView';
+import { usePreview } from '../context/PreviewContext';
+import { isHtmlExt, isImageExt, extractExt, formatFileSize } from '../utils/fileRef';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { MobileTaskDetail } from '../types';
@@ -78,6 +80,7 @@ export function TaskDetailScreen({
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
   const [reworkOpen, setReworkOpen] = useState(false);
   const [reworkReason, setReworkReason] = useState('');
+  const { openFilePreview } = usePreview();
 
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -145,7 +148,12 @@ export function TaskDetailScreen({
       >
         <GlassSurface theme={theme} strong radius={RADIUS.lg}>
           <View style={styles.cardInner}>
-            <Text style={[styles.title, { color: theme.text1 }]}>{task.title}</Text>
+            <InlineMarkdownText
+              theme={theme}
+              content={task.title}
+              taskId={task.id}
+              style={{ ...styles.title, color: theme.text1 }}
+            />
             <View style={styles.metaRow}>
               <View style={[styles.chip, { backgroundColor: theme.accentSoft }]}>
                 <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
@@ -171,7 +179,7 @@ export function TaskDetailScreen({
 
             {task.description ? (
               <View style={{ marginTop: 2 }}>
-                <MarkdownView theme={theme} content={task.description} />
+                <MarkdownView theme={theme} content={task.description} taskId={task.id} />
               </View>
             ) : null}
 
@@ -291,14 +299,177 @@ export function TaskDetailScreen({
           </View>
         </GlassSurface>
 
-        {task.summary ? (
+        {(task.summary || task.verifyResult || task.caveats || task.latestProgress) ? (
           <GlassSurface theme={theme} radius={RADIUS.lg}>
             <View style={styles.cardInner}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
-                <Text style={[styles.secLbl, { color: theme.text3 }]}>交付摘要</Text>
+                <Text style={[styles.secLbl, { color: theme.text3 }]}>
+                  {task.summary ? '交付摘要' : '最新进展'}
+                </Text>
               </View>
-              <MarkdownView theme={theme} content={task.summary} />
+              {task.summary ? (
+                <MarkdownView theme={theme} content={task.summary} taskId={task.id} />
+              ) : task.latestProgress ? (
+                <MarkdownView theme={theme} content={task.latestProgress} taskId={task.id} />
+              ) : null}
+              {task.verifyResult ? (
+                <View style={[styles.subSec, { borderTopColor: theme.border }]}>
+                  <Text style={[styles.subSecLbl, { color: theme.ok }]}>验证结果</Text>
+                  <MarkdownView theme={theme} content={task.verifyResult} compact taskId={task.id} />
+                </View>
+              ) : null}
+              {task.caveats ? (
+                <View style={[styles.subSec, { borderTopColor: theme.border }]}>
+                  <Text style={[styles.subSecLbl, { color: theme.warn }]}>注意事项</Text>
+                  <MarkdownView theme={theme} content={task.caveats} compact taskId={task.id} />
+                </View>
+              ) : null}
+            </View>
+          </GlassSurface>
+        ) : null}
+
+        {((task.attachments && task.attachments.length > 0) || (task.sourceMedia && task.sourceMedia.length > 0)) ? (
+          <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <View style={styles.cardInner}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Ionicons name="attach-outline" size={15} color={theme.accent} />
+                <Text style={[styles.secLbl, { color: theme.text3 }]}>
+                  附件与图片（{(task.attachments?.length || 0) + (task.sourceMedia?.length || 0)}）
+                </Text>
+              </View>
+              <View style={{ gap: 8 }}>
+                {(task.attachments || []).map((att, idx) => {
+                  const ext = extractExt(att.path || att.name);
+                  const isImg = isImageExt(ext) || Boolean(att.mimeType?.startsWith('image/'));
+                  const isHtml = isHtmlExt(ext);
+                  if (isImg) {
+                    return (
+                      <InlinePreviewImage
+                        key={att.id || `att_${idx}`}
+                        theme={theme}
+                        target={att.path}
+                        alt={att.name}
+                        taskId={task.id}
+                        compact
+                      />
+                    );
+                  }
+                  return (
+                    <Pressable
+                      key={att.id || `att_${idx}`}
+                      onPress={() => openFilePreview(att.path, { title: att.name, taskId: task.id })}
+                      style={[
+                        styles.fileRow,
+                        {
+                          backgroundColor: isHtml ? theme.okSoft : theme.sub,
+                          borderColor: theme.border,
+                        },
+                      ]}
+                    >
+                      <Ionicons
+                        name={isHtml ? 'globe-outline' : 'document-text-outline'}
+                        size={16}
+                        color={isHtml ? theme.ok : theme.accent}
+                      />
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>
+                          {att.name}
+                        </Text>
+                        {att.size ? (
+                          <Text style={{ color: theme.text3, fontSize: 11 }}>{formatFileSize(att.size)}</Text>
+                        ) : null}
+                      </View>
+                      <Text style={{ color: isHtml ? theme.ok : theme.accent, fontSize: 12, fontWeight: '600' }}>
+                        {isHtml ? '网页预览' : '预览'}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                {(task.sourceMedia || []).map((sm, idx) => {
+                  const ext = extractExt(sm.localPath || sm.name || '');
+                  const isImg =
+                    sm.kind === 'image' ||
+                    isImageExt(ext) ||
+                    Boolean(sm.mimeType?.startsWith('image/'));
+                  if (isImg) {
+                    const target = sm.localPath || `source-media:${sm.id}`;
+                    return (
+                      <InlinePreviewImage
+                        key={sm.id || `sm_${idx}`}
+                        theme={theme}
+                        target={target}
+                        alt={sm.name || '来源图片'}
+                        taskId={task.id}
+                        compact
+                      />
+                    );
+                  }
+                  const target = sm.localPath || '';
+                  if (!target) return null;
+                  const isHtml = isHtmlExt(ext);
+                  return (
+                    <Pressable
+                      key={sm.id || `sm_${idx}`}
+                      onPress={() => openFilePreview(target, { title: sm.name || '来源文件', taskId: task.id })}
+                      style={[styles.fileRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                    >
+                      <Ionicons
+                        name={isHtml ? 'globe-outline' : 'document-text-outline'}
+                        size={16}
+                        color={isHtml ? theme.ok : theme.accent}
+                      />
+                      <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600', flex: 1 }} numberOfLines={1}>
+                        {sm.name || target}
+                      </Text>
+                      <Text style={{ color: isHtml ? theme.ok : theme.accent, fontSize: 12, fontWeight: '600' }}>
+                        {isHtml ? '网页预览' : '预览'}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          </GlassSurface>
+        ) : null}
+
+        {task.files && task.files.length > 0 ? (
+          <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <View style={styles.cardInner}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Ionicons name="code-slash-outline" size={15} color={theme.accent} />
+                <Text style={[styles.secLbl, { color: theme.text3 }]}>
+                  涉及文件（{task.files.length} · 点击预览）
+                </Text>
+              </View>
+              <View style={{ gap: 6 }}>
+                {task.files.slice(0, 20).map((f, idx) => {
+                  const isHtml = isHtmlExt(extractExt(f.path));
+                  return (
+                    <Pressable
+                      key={`${f.path}_${idx}`}
+                      onPress={() => openFilePreview(f.path, { taskId: task.id })}
+                      style={[styles.fileRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                    >
+                      <Ionicons
+                        name={isHtml ? 'globe-outline' : 'document-text-outline'}
+                        size={14}
+                        color={isHtml ? theme.ok : theme.accent}
+                      />
+                      <Text style={{ color: theme.text1, fontSize: 12.5, flex: 1 }} numberOfLines={1}>
+                        {f.path}
+                      </Text>
+                      {(f.added || f.deleted) ? (
+                        <Text style={{ fontSize: 11, fontWeight: '600', color: theme.text3 }}>
+                          {f.added ? `+${f.added}` : ''}
+                          {f.added && f.deleted ? ' / ' : ''}
+                          {f.deleted ? `-${f.deleted}` : ''}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
           </GlassSurface>
         ) : null}
@@ -306,7 +477,41 @@ export function TaskDetailScreen({
         {task.lastError ? (
           <GlassSurface theme={theme} radius={RADIUS.lg} style={{ borderColor: 'rgba(251,113,133,0.4)' }}>
             <View style={styles.cardInner}>
-              <MarkdownView theme={theme} content={task.lastError} compact />
+              <MarkdownView theme={theme} content={task.lastError} compact taskId={task.id} />
+            </View>
+          </GlassSurface>
+        ) : null}
+
+        {task.comments && task.comments.length > 0 ? (
+          <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <View style={styles.cardInner}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Ionicons name="chatbubbles-outline" size={14} color={theme.accent} />
+                <Text style={[styles.secLbl, { color: theme.text3 }]}>
+                  备注与进展记录（{task.comments.length}）
+                </Text>
+              </View>
+              <View style={{ gap: 10 }}>
+                {task.comments.slice(-15).map((cm, idx) => (
+                  <View
+                    key={cm.id || idx}
+                    style={[
+                      styles.commentItem,
+                      idx > 0 && { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10 },
+                    ]}
+                  >
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
+                      <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>
+                        {cm.author || '记录'}
+                      </Text>
+                      {cm.createdAt ? (
+                        <Text style={{ color: theme.text3, fontSize: 11 }}>{cm.createdAt}</Text>
+                      ) : null}
+                    </View>
+                    <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} />
+                  </View>
+                ))}
+              </View>
             </View>
           </GlassSurface>
         ) : null}
@@ -319,7 +524,7 @@ export function TaskDetailScreen({
                 智能体执行输出（{(task.steps || []).length}）
               </Text>
             </View>
-            <AgentStepTimeline theme={theme} steps={task.steps || []} />
+            <AgentStepTimeline theme={theme} steps={task.steps || []} taskId={task.id} />
           </View>
         </GlassSurface>
 
@@ -339,6 +544,7 @@ export function TaskDetailScreen({
                 theme={theme}
                 text={screenText || task.liveScreen || ''}
                 loading={loadingScreen}
+                taskId={task.id}
               />
             )}
           </View>
@@ -469,6 +675,23 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
   },
   secLbl: { fontSize: 12.5, fontWeight: '700', letterSpacing: 0.2 },
+  subSec: {
+    marginTop: 6,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+  },
+  subSecLbl: { fontSize: 12, fontWeight: '700' },
+  fileRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  commentItem: { gap: 2 },
   stepRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',

@@ -141,6 +141,8 @@ export interface MobileTaskDetail {
   repo?: string;
   repoPath?: string;
   summary?: string;
+  verifyResult?: string;
+  caveats?: string;
   latestProgress?: string;
   lastError?: string;
   steps?: TaskStep[];
@@ -148,6 +150,9 @@ export interface MobileTaskDetail {
   liveScreen?: string;
   queuedMessages?: Array<{ id: string; text: string; createdAt?: string }>;
   files?: Array<{ path: string; added?: number; deleted?: number }>;
+  comments?: Array<{ id?: string; author?: string; content: string; createdAt?: string }>;
+  attachments?: Array<{ id?: string; name: string; path: string; size?: number; mimeType?: string }>;
+  sourceMedia?: Array<{ id: string; name?: string; kind?: string; mimeType?: string; localPath?: string }>;
 }
 
 export interface CodeReviewFinding {

@@ -45,6 +45,8 @@ import { HostSwitcherSheet } from './src/components/HostSwitcherSheet';
 import { DispatchSheet, type DispatchPayload } from './src/components/DispatchSheet';
 import { CheckpointSheet } from './src/components/CheckpointSheet';
 import { QuickCreateSheet } from './src/components/QuickCreateSheet';
+import { FilePreviewModal } from './src/components/FilePreviewModal';
+import { PreviewProvider } from './src/context/PreviewContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
   CodeReviewFinding,
@@ -432,10 +434,23 @@ export default function App() {
   const showWelcome = Boolean(identity) && !pairOpen && hosts.length === 0;
   const showScanner = Boolean(identity) && pairOpen;
 
+  const callPreviewRpc = useCallback(
+    async <T = unknown,>(action: string, payload: Record<string, unknown> = {}): Promise<T> => {
+      if (!clientRef.current) throw new Error('未连接到桌面端');
+      return clientRef.current.call<T>(action, payload);
+    },
+    [],
+  );
+
   return (
     <SafeAreaProvider>
-      <LiquidBackdrop theme={theme}>
-        <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+      <PreviewProvider
+        callRpc={callPreviewRpc}
+        online={conn.state === 'connected'}
+        defaultTaskId={selectedTask?.id || ''}
+      >
+        <LiquidBackdrop theme={theme}>
+          <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
           <StatusBar style={resolvedDark ? 'light' : 'dark'} translucent backgroundColor="transparent" />
 
           {showScanner && identity ? (
@@ -754,15 +769,17 @@ export default function App() {
           }}
         />
 
-        <QuickCreateSheet
-          visible={quickCreateOpen}
-          theme={theme}
-          submitting={busy}
-          onClose={() => setQuickCreateOpen(false)}
-          onCreate={handleQuickCreate}
-        />
-        </SafeAreaView>
-      </LiquidBackdrop>
+          <QuickCreateSheet
+            visible={quickCreateOpen}
+            theme={theme}
+            submitting={busy}
+            onClose={() => setQuickCreateOpen(false)}
+            onCreate={handleQuickCreate}
+          />
+          <FilePreviewModal theme={theme} />
+          </SafeAreaView>
+        </LiquidBackdrop>
+      </PreviewProvider>
     </SafeAreaProvider>
   );
 }

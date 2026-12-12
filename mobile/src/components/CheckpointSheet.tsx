@@ -3,7 +3,7 @@ import { ScrollView, Pressable, StyleSheet, Text, TextInput, View } from 'react-
 import * as Haptics from 'expo-haptics';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
-import { MarkdownView } from './MarkdownView';
+import { InlineMarkdownText, MarkdownView } from './MarkdownView';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { TaskCheckpoint } from '../types';
 
@@ -41,11 +41,11 @@ export function CheckpointSheet({
     <BottomSheet visible={visible} title={checkpoint.title || '任务待审批'} theme={theme} onClose={onClose}>
       <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={false}>
         <View style={{ marginBottom: 12 }}>
-          <MarkdownView theme={theme} content={checkpoint.prompt} />
+          <MarkdownView theme={theme} content={checkpoint.prompt} taskId={checkpoint.taskId} />
         </View>
         {checkpoint.context ? (
           <View style={{ marginBottom: 12 }}>
-            <MarkdownView theme={theme} content={checkpoint.context} compact />
+            <MarkdownView theme={theme} content={checkpoint.context} compact taskId={checkpoint.taskId} />
           </View>
         ) : null}
         {checkpoint.command ? (
@@ -63,7 +63,12 @@ export function CheckpointSheet({
                 disabled={submitting}
                 onPress={() => send(opt, true)}
               >
-                <Text style={{ color: theme.accent, fontWeight: '600', fontSize: 13.5 }}>{opt}</Text>
+                <InlineMarkdownText
+                  theme={theme}
+                  content={opt}
+                  taskId={checkpoint.taskId}
+                  style={{ color: theme.accent, fontWeight: '600', fontSize: 13.5 }}
+                />
               </Pressable>
             ))}
           </View>

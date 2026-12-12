@@ -1,0 +1,859 @@
+import {
+  isDirectImageUrl,
+  isLikelyLocalFilePath,
+  isProxyImageUrl,
+  parseLocalFileRef,
+} from './fileRef.ts';
+
+export type InlineToken =
+  | { type: 'text'; text: string }
+  | { type: 'code'; code: string }
+  | { type: 'bold'; children: InlineToken[] }
+  | { type: 'italic'; children: InlineToken[] }
+  | { type: 'strike'; children: InlineToken[] }
+  | { type: 'link'; label: InlineToken[]; href: string }
+  | { type: 'file'; label: string; path: string; line?: string; isHtml: boolean; isImage: boolean }
+  | { type: 'image'; alt: string; target: string }
+  | { type: 'mention'; text: string };
+
+export interface MarkdownListItem {
+  text: string;
+  checked?: boolean;
+  num?: string;
+  sub?: MarkdownListItem[];
+}
+
+export type MarkdownBlock =
+  | { type: 'heading'; level: number; text: string }
+  | { type: 'code'; lang: string; code: string }
+  | { type: 'quote'; blocks: MarkdownBlock[] }
+  | { type: 'list'; ordered: boolean; items: MarkdownListItem[] }
+  | { type: 'table'; headers: string[]; rows: string[][] }
+  | { type: 'image'; alt: string; target: string }
+  | { type: 'hr' }
+  | { type: 'paragraph'; text: string };
+
+/**
+ * Restores newlines in flattened single-line Markdown summaries (mirrors desktop `normalizeFlattenedMarkdown`).
+ */
+export function normalizeFlattenedMarkdown(raw: string): string {
+  const s = String(raw || '').replace(/\r\n/g, '\n');
+  if (!s || s.includes('\n')) return s;
+  if (!/(?:^|\s)(?:#{1,6}\s|---\s|\*\*\s|•\s|\d+\.\s)/.test(s)) return s;
+  return s
+    .replace(/\s+---\s+/g, '\n\n---\n\n')
+    .replace(/\s+(#{1,6}\s+)/g, '\n\n$1')
+    .replace(/^(#{1,6}\s+[^\s]{1,28})\s{2,}(.+)$/, '$1\n\n$2')
+    .replace(/\s+[-•]\s+(?=[`*\[A-Za-z\u4e00-\u9fa5])/g, '\n- ');
+}
+
+function normalizeInlineHtml(src: string): string {
+  return src
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<(?:strong|b)>([\s\S]*?)<\/(?:strong|b)>/gi, '**$1**')
+    .replace(/<(?:em|i)>([\s\S]*?)<\/(?:em|i)>/gi, '*$1*')
+    .replace(/<(?:del|s)>([\s\S]*?)<\/(?:del|s)>/gi, '~~$1~~')
+    .replace(/<code>([^<\n]+)<\/code>/gi, '`$1`')
+    .replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, '[$2]($1)');
+}
+
+function isMdTableSepLine(line: string): boolean {
+  const t = line.trim();
+  if (!t || !t.includes('-')) return false;
+  return /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/.test(t) || /^\|?\s*:?-{2,}:?\s*\|$/.test(t);
+}
+
+function splitTableRow(rawRow: string): string[] {
+  const s = rawRow.trim().replace(/^\|/, '').replace(/(^|[^\\])\|$/, '$1');
+  const cells: string[] = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && s[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') inCode = !inCode;
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function indentWidth(line: string): number {
+  const m = line.match(/^(\s*)/);
+  return m ? m[1].replace(/\t/g, '  ').length : 0;
+}
+
+const STANDALONE_IMG_RE = /^!\[([^\]]{0,240})\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)$/;
+const STANDALONE_DT_IMG_RE = /^\[([^\]]*?(?:图片|image|\.png|\.jpe?g|\.webp|\.gif)[^\]]*)\]\(\s*mediaId\s*=\s*([^)\s]+)\s*\)$/i;
+const STANDALONE_BARE_IMG_RE = /^`?((?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var|opt|Volumes)\/)[^\s<>`"]+\.(?:png|jpe?g|webp|gif|bmp|svg|avif))`?$/i;
+
+function parseListItemText(raw: string): MarkdownListItem {
+  const chk = raw.match(/^\[([ xX])\]\s+([\s\S]*)$/);
+  if (chk) {
+    return { text: chk[2], checked: chk[1].toLowerCase() === 'x' };
+  }
+  return { text: raw };
+}
+
+export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
+  const normalized = normalizeFlattenedMarkdown(raw);
+  const lines = normalized.split('\n');
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  const isUL = (s: string) => /^\s*[-*+•]\s+/.test(s);
+  const isOL = (s: string) => /^\s*\d+[.)]\s+/.test(s);
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block (``` or ```` or ~~~)
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})([^`~]*)$/);
+    if (fenceMatch) {
+      const fenceChar = fenceMatch[1][0];
+      const fenceLen = fenceMatch[1].length;
+      const lang = fenceMatch[2].trim().split(/\s+/)[0].replace(/[^a-zA-Z0-9_+#.-]/g, '');
+      const closeRe = new RegExp(`^${fenceChar === '~' ? '~' : '`'}{${fenceLen},}\\s*$`);
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !closeRe.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      blocks.push({ type: 'hr' });
+      i++;
+      continue;
+    }
+
+    // Heading (# .. ######)
+    const headMatch = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    if (headMatch) {
+      blocks.push({ type: 'heading', level: headMatch[1].length, text: headMatch[2].trim() });
+      i++;
+      continue;
+    }
+
+    // Standalone image block: ![alt](target), [图片消息](mediaId=...), or standalone local image path
+    const imgMatch = trimmed.match(STANDALONE_IMG_RE);
+    if (imgMatch && imgMatch[2]) {
+      blocks.push({ type: 'image', alt: imgMatch[1].trim() || '图片', target: imgMatch[2].trim() });
+      i++;
+      continue;
+    }
+    const dtImgMatch = trimmed.match(STANDALONE_DT_IMG_RE);
+    if (dtImgMatch && dtImgMatch[2]) {
+      blocks.push({
+        type: 'image',
+        alt: dtImgMatch[1].trim() || '钉钉图片',
+        target: `dingtalk-media://${dtImgMatch[2].trim()}`,
+      });
+      i++;
+      continue;
+    }
+    const bareImgMatch = trimmed.match(STANDALONE_BARE_IMG_RE);
+    if (bareImgMatch && bareImgMatch[1]) {
+      const ref = parseLocalFileRef(bareImgMatch[1]);
+      blocks.push({ type: 'image', alt: ref.baseName, target: ref.filePart });
+      i++;
+      continue;
+    }
+
+    // Blockquote (recursive inner blocks!)
+    if (trimmed.startsWith('>')) {
+      const qLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      blocks.push({ type: 'quote', blocks: parseMarkdownBlocks(qLines.join('\n')) });
+      continue;
+    }
+
+    // Markdown GFM table
+    if (trimmed.includes('|') && i + 1 < lines.length && isMdTableSepLine(lines[i + 1])) {
+      const headers = splitTableRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      blocks.push({ type: 'table', headers, rows });
+      continue;
+    }
+
+    // Ordered or unordered list with nested sub-items
+    if (isUL(line) || isOL(line)) {
+      const ordered = isOL(line);
+      const baseIndent = indentWidth(line);
+      const items: MarkdownListItem[] = [];
+
+      while (i < lines.length) {
+        const cur = lines[i];
+        const ct = cur.trim();
+        if (!ct) break;
+        const ind = indentWidth(cur);
+
+        if (ordered && isOL(cur) && ind <= baseIndent + 1) {
+          const m = ct.match(/^(\d+)[.)]\s+([\s\S]*)$/);
+          if (m) {
+            const it = parseListItemText(m[2]);
+            it.num = m[1];
+            it.sub = [];
+            items.push(it);
+          }
+          i++;
+        } else if (!ordered && isUL(cur) && ind <= baseIndent + 1) {
+          const it = parseListItemText(ct.replace(/^[-*+•]\s+/, ''));
+          it.sub = [];
+          items.push(it);
+          i++;
+        } else if ((isUL(cur) || isOL(cur)) && ind > baseIndent + 1 && items.length > 0) {
+          const subRaw = ct.replace(/^(?:[-*+•]|\d+[.)])\s+/, '');
+          const subIt = parseListItemText(subRaw);
+          if (isOL(cur)) {
+            const nm = ct.match(/^(\d+)[.)]\s+/);
+            if (nm) subIt.num = nm[1];
+          }
+          items[items.length - 1].sub!.push(subIt);
+          i++;
+        } else {
+          break;
+        }
+      }
+      blocks.push({ type: 'list', ordered, items });
+      continue;
+    }
+
+    // Paragraph (stop cleanly at any block starter including table & standalone image!)
+    const pLines: string[] = [trimmed];
+    i++;
+    while (i < lines.length) {
+      const nextRaw = lines[i];
+      const next = nextRaw.trim();
+      if (
+        !next ||
+        /^(`{3,}|~{3,})/.test(next) ||
+        /^#{1,6}\s+/.test(next) ||
+        next.startsWith('>') ||
+        isUL(nextRaw) ||
+        isOL(nextRaw) ||
+        /^([-*_])\1{2,}$/.test(next) ||
+        STANDALONE_IMG_RE.test(next) ||
+        STANDALONE_DT_IMG_RE.test(next) ||
+        STANDALONE_BARE_IMG_RE.test(next) ||
+        (next.includes('|') && i + 1 < lines.length && isMdTableSepLine(lines[i + 1]))
+      ) {
+        break;
+      }
+      pLines.push(next);
+      i++;
+    }
+    blocks.push({ type: 'paragraph', text: pLines.join('\n') });
+  }
+
+  return blocks;
+}
+
+/**
+ * Matches a balanced parenthesis URL/path inside `(...)` starting at `startIdx` (index of `(`).
+ */
+function matchBalancedParens(src: string, startIdx: number): number {
+  if (src[startIdx] !== '(') return -1;
+  let depth = 0;
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\n') return -1;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Matches closing `]` for `[` starting at `startIdx`, skipping nested `[...]` and inline `` `...` ``.
+ */
+function matchBracketLabel(src: string, startIdx: number): number {
+  if (src[startIdx] !== '[') return -1;
+  let depth = 0;
+  let inCode = false;
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\n') return -1;
+    if (ch === '\\' && i + 1 < src.length) {
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    if (ch === '[') depth++;
+    else if (ch === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+const BARE_URL_RE = /^https?:\/\/[^\s<>)"'\]]+/;
+const BARE_WIN_PATH_RE = /^[A-Za-z]:[\\/][^\s<>`"'()[\]{},;，；。！？]+/;
+const BARE_UNIX_PATH_RE = /^\/(?:Users|home|tmp|var|opt|Volumes|workspace|app)\/[^\s<>`"'()[\]{},;，；。！？]+/;
+const BARE_REL_PATH_RE = /^(?:\.\.?\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?/;
+const DINGTALK_PLAIN_FILE_RE = /^\[(?:文件|附件)\][ \t]+([^\r\n\s](?:[^\r\n]{0,160}?[^\r\n\s])?)[ \t]+fileId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
+const DINGTALK_PLAIN_MEDIA_RE = /^\[(图片|视频|语音)(?:消息)?\][ \t]*(?:([^\r\n\s](?:[^\r\n]{0,100}?[^\r\n\s])?)[ \t]+)?mediaId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
+
+/**
+ * Full recursive inline Markdown tokenizer.
+ * Properly handles nested formatting like `**完成 `foo.go` 修复**`, `[**doc.md**](file:///...)`,
+ * `__bold__`, `*italic*`, `~~strike~~`, inline images, DingTalk media/file tokens, bare URLs,
+ * and clickable local file/HTML/image paths.
+ */
+export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
+  const text = depth === 0 ? normalizeInlineHtml(String(raw || '')) : String(raw || '');
+  const tokens: InlineToken[] = [];
+  let buf = '';
+  let i = 0;
+
+  const flushText = () => {
+    if (buf) {
+      tokens.push({ type: 'text', text: buf });
+      buf = '';
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // Escaped markdown punctuation (\*, \_, \[, \], \`, \\)
+    if (ch === '\\' && i + 1 < text.length && /[\\`*_{}[\]()#+\-.!~|]/.test(text[i + 1])) {
+      buf += text[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // Inline code span `...` (or ``...``)
+    if (ch === '`') {
+      let ticks = 1;
+      while (text[i + ticks] === '`') ticks++;
+      const delim = '`'.repeat(ticks);
+      const end = text.indexOf(delim, i + ticks);
+      if (end > i + ticks) {
+        const inner = text.slice(i + ticks, end);
+        if (!inner.includes('\n')) {
+          flushText();
+          const trimmedCode = inner.trim();
+          if (isLikelyLocalFilePath(trimmedCode)) {
+            const ref = parseLocalFileRef(trimmedCode);
+            tokens.push({
+              type: 'file',
+              label: ref.linePart ? `${ref.baseName}:${ref.linePart}` : ref.baseName,
+              path: ref.filePart,
+              line: ref.linePart || undefined,
+              isHtml: ref.isHtml,
+              isImage: ref.isImage,
+            });
+          } else {
+            tokens.push({ type: 'code', code: inner });
+          }
+          i = end + ticks;
+          continue;
+        }
+      }
+    }
+
+    // Inline image ![alt](target)
+    if (ch === '!' && text[i + 1] === '[') {
+      const rb = matchBracketLabel(text, i + 1);
+      if (rb > i + 1 && text[rb + 1] === '(') {
+        const rp = matchBalancedParens(text, rb + 1);
+        if (rp > rb + 1) {
+          const alt = text.slice(i + 2, rb).trim();
+          const target = text.slice(rb + 2, rp).trim();
+          if (target) {
+            flushText();
+            tokens.push({ type: 'image', alt: alt || '图片', target });
+            i = rp + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Plain DingTalk file/media token `[文件] name fileId: xxx` or `[图片] mediaId: xxx`
+    if (ch === '[') {
+      const rest = text.slice(i);
+      const fm = rest.match(DINGTALK_PLAIN_FILE_RE);
+      if (fm) {
+        flushText();
+        const fname = fm[1].trim();
+        const fid = fm[2].trim().replace(/[.,;。，；)\]]+$/, '');
+        const ref = parseLocalFileRef(fname);
+        tokens.push({
+          type: 'file',
+          label: fname || '钉钉文件',
+          path: `dingtalk-file://fileId:${fid}`,
+          isHtml: ref.isHtml,
+          isImage: ref.isImage,
+        });
+        i += fm[0].length;
+        continue;
+      }
+      const mm = rest.match(DINGTALK_PLAIN_MEDIA_RE);
+      if (mm) {
+        flushText();
+        const kindLbl = mm[1];
+        const mid = mm[3].trim().replace(/[.,;。，；)\]]+$/, '');
+        if (kindLbl === '图片') {
+          tokens.push({ type: 'image', alt: '钉钉图片', target: `dingtalk-media://${mid}` });
+        } else {
+          tokens.push({
+            type: 'file',
+            label: (mm[2] || '').trim() || `钉钉${kindLbl}`,
+            path: `dingtalk-file://mediaId:${mid}`,
+            isHtml: false,
+            isImage: false,
+          });
+        }
+        i += mm[0].length;
+        continue;
+      }
+
+      // Markdown link [label](target) (including DingTalk mediaId=/fileId= and file:/// and local paths)
+      const rb = matchBracketLabel(text, i);
+      if (rb > i && text[rb + 1] === '(') {
+        const rp = matchBalancedParens(text, rb + 1);
+        if (rp > rb + 1) {
+          const rawLabel = text.slice(i + 1, rb);
+          const rawTarget = text.slice(rb + 2, rp).trim();
+          if (rawTarget) {
+            flushText();
+            // DingTalk inline mediaId=/fileId=
+            const dtM = rawTarget.match(/^(mediaId|fileId)\s*=\s*(\S+)$/i);
+            if (dtM) {
+              const idType = dtM[1].toLowerCase();
+              const resId = dtM[2];
+              const lowLbl = rawLabel.toLowerCase();
+              if (
+                idType === 'mediaid' &&
+                (rawLabel.includes('图片') || lowLbl.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(lowLbl))
+              ) {
+                tokens.push({ type: 'image', alt: rawLabel.trim() || '钉钉图片', target: `dingtalk-media://${resId}` });
+              } else {
+                const ref = parseLocalFileRef(rawLabel.trim());
+                tokens.push({
+                  type: 'file',
+                  label: rawLabel.trim() || '钉钉附件',
+                  path: `dingtalk-file://${dtM[1]}:${resId}`,
+                  isHtml: ref.isHtml,
+                  isImage: ref.isImage,
+                });
+              }
+            } else if (/^https?:\/\//i.test(rawTarget)) {
+              if (isDirectImageUrl(rawTarget) && rawLabel.trim().toLowerCase() === 'image') {
+                tokens.push({ type: 'image', alt: rawLabel.trim(), target: rawTarget });
+              } else {
+                tokens.push({
+                  type: 'link',
+                  label: depth < 3 ? parseInlineTokens(rawLabel, depth + 1) : [{ type: 'text', text: rawLabel }],
+                  href: rawTarget,
+                });
+              }
+            } else if (isLikelyLocalFilePath(rawTarget)) {
+              const ref = parseLocalFileRef(rawTarget);
+              const cleanLabel = rawLabel.replace(/`/g, '').trim();
+              const shortLbl =
+                cleanLabel && cleanLabel.length <= 48 && !/[\\/]/.test(cleanLabel)
+                  ? cleanLabel
+                  : ref.linePart
+                    ? `${ref.baseName}:${ref.linePart}`
+                    : ref.baseName;
+              tokens.push({
+                type: 'file',
+                label: shortLbl,
+                path: ref.filePart,
+                line: ref.linePart || undefined,
+                isHtml: ref.isHtml,
+                isImage: ref.isImage,
+              });
+            } else {
+              tokens.push({
+                type: 'link',
+                label: depth < 3 ? parseInlineTokens(rawLabel, depth + 1) : [{ type: 'text', text: rawLabel }],
+                href: rawTarget,
+              });
+            }
+            i = rp + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Bold **...** (allows inner code/links/single asterisks!)
+    if (ch === '*' && text[i + 1] === '*' && text[i + 2] && !/\s/.test(text[i + 2]) && depth < 4) {
+      const end = findClosingDelimiter(text, i + 2, '**');
+      if (end > i + 2) {
+        flushText();
+        const inner = text.slice(i + 2, end);
+        tokens.push({ type: 'bold', children: parseInlineTokens(inner, depth + 1) });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Bold __...__ (word-boundary safe so V2026__idx.sql & __init__.py never trigger!)
+    if (
+      ch === '_' &&
+      text[i + 1] === '_' &&
+      text[i + 2] &&
+      !/\s/.test(text[i + 2]) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1])) &&
+      depth < 4
+    ) {
+      const end = findClosingDelimiter(text, i + 2, '__');
+      if (end > i + 2 && (end + 2 >= text.length || !/[A-Za-z0-9_]/.test(text[end + 2]))) {
+        flushText();
+        const inner = text.slice(i + 2, end);
+        tokens.push({ type: 'bold', children: parseInlineTokens(inner, depth + 1) });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Strikethrough ~~...~~
+    if (ch === '~' && text[i + 1] === '~' && text[i + 2] && !/\s/.test(text[i + 2]) && depth < 4) {
+      const end = findClosingDelimiter(text, i + 2, '~~');
+      if (end > i + 2) {
+        flushText();
+        const inner = text.slice(i + 2, end);
+        tokens.push({ type: 'strike', children: parseInlineTokens(inner, depth + 1) });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Italic *...* (single asterisk, word-boundary safe)
+    if (
+      ch === '*' &&
+      text[i + 1] !== '*' &&
+      text[i + 1] &&
+      !/\s/.test(text[i + 1]) &&
+      (i === 0 || !/[*\w]/.test(text[i - 1])) &&
+      depth < 4
+    ) {
+      const end = findClosingSingleStar(text, i + 1);
+      if (end > i + 1) {
+        flushText();
+        const inner = text.slice(i + 1, end);
+        tokens.push({ type: 'italic', children: parseInlineTokens(inner, depth + 1) });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Bare https:// URL
+    if ((ch === 'h' || ch === 'H') && (i === 0 || /[\s(>：:，,（]/.test(text[i - 1]))) {
+      const um = text.slice(i).match(BARE_URL_RE);
+      if (um) {
+        let url = um[0].replace(/[.,;。，；）)]+$/, '');
+        if (url.length > 8) {
+          flushText();
+          if (isDirectImageUrl(url) || isProxyImageUrl(url)) {
+            tokens.push({ type: 'image', alt: '图片', target: url });
+          } else {
+            tokens.push({ type: 'link', label: [{ type: 'text', text: url }], href: url });
+          }
+          i += url.length;
+          continue;
+        }
+      }
+    }
+
+    // Bare local file path (D:\...\report.html, /Users/.../shot.png, docs/plan.md, internal/app/service.go:42)
+    if (i === 0 || /[\s(>：:，,（"']/.test(text[i - 1])) {
+      const rest = text.slice(i);
+      const pm =
+        (/[A-Za-z]/.test(ch) && text[i + 1] === ':' ? rest.match(BARE_WIN_PATH_RE) : null) ||
+        (ch === '/' ? rest.match(BARE_UNIX_PATH_RE) : null) ||
+        (/[A-Za-z0-9_.]/.test(ch) ? rest.match(BARE_REL_PATH_RE) : null);
+      if (pm) {
+        const cand = pm[0].replace(/[.,;。，；）)]+$/, '');
+        if (isLikelyLocalFilePath(cand)) {
+          flushText();
+          const ref = parseLocalFileRef(cand);
+          if (ref.isImage) {
+            tokens.push({ type: 'image', alt: ref.baseName, target: ref.filePart });
+          } else {
+            tokens.push({
+              type: 'file',
+              label: ref.linePart ? `${ref.baseName}:${ref.linePart}` : ref.baseName,
+              path: ref.filePart,
+              line: ref.linePart || undefined,
+              isHtml: ref.isHtml,
+              isImage: false,
+            });
+          }
+          i += cand.length;
+          continue;
+        }
+      }
+    }
+
+    // @mention
+    if (ch === '@' && (i === 0 || /[\s(>：:，,。；;（]/.test(text[i - 1]))) {
+      const mm = text.slice(i).match(/^@[\u4e00-\u9fa5A-Za-z0-9_.-]{1,24}/);
+      if (mm) {
+        flushText();
+        tokens.push({ type: 'mention', text: mm[0] });
+        i += mm[0].length;
+        continue;
+      }
+    }
+
+    buf += ch;
+    i++;
+  }
+
+  flushText();
+  return tokens;
+}
+
+function findClosingDelimiter(src: string, start: number, delim: string): number {
+  let inCode = false;
+  for (let i = start; i <= src.length - delim.length; i++) {
+    const ch = src[i];
+    if (ch === '\n') return -1;
+    if (ch === '\\' && i + 1 < src.length) {
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    if (src.startsWith(delim, i) && i > start && !/\s/.test(src[i - 1])) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findClosingSingleStar(src: string, start: number): number {
+  let inCode = false;
+  for (let i = start; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\n') return -1;
+    if (ch === '\\' && i + 1 < src.length) {
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    if (ch === '*' && src[i + 1] !== '*' && src[i - 1] !== '*' && !/\s/.test(src[i - 1])) {
+      if (i + 1 >= src.length || !/[*\w]/.test(src[i + 1])) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Strips all Markdown syntax cleanly for compact 2-line preview snippets on list cards.
+ */
+export function stripMarkdownPreview(raw?: string | null): string {
+  return String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/```[\s\S]*?```/g, '[代码]')
+    .replace(/~~~[\s\S]*?~~~/g, '[代码]')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt) => (alt?.trim() ? `[图片:${alt.trim()}]` : '[图片]'))
+    .replace(/\[([^\]]*)\]\(\s*(?:mediaId|fileId)\s*=\s*[^)\s]+\s*\)/gi, (_, lbl) => {
+      const l = String(lbl || '').trim();
+      return l ? `[${l.replace(/消息$/, '')}]` : '[附件]';
+    })
+    .replace(/\[(?:文件|附件)\][ \t]+([^\r\n]+?)[ \t]+fileId[:：=]\s*\S+/gi, '[文件:$1]')
+    .replace(/\[(图片|视频|语音)(?:消息)?\][^\r\n]*mediaId[:：=]\s*\S+/gi, '[$1]')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<\/?(?:strong|b|em|i|code|del|s|a)(?:\s+[^>]*)?>/gi, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/^([-*_])\1{2,}$/gm, '')
+    .replace(/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/gm, '')
+    .replace(/^\s*\|(.+)\|\s*$/gm, (_, row) =>
+      String(row)
+        .split('|')
+        .map(c => c.trim())
+        .filter(Boolean)
+        .join(' · '),
+    )
+    .replace(/^\s*[-*+•]\s+\[[ xX]\]\s+/gm, '· ')
+    .replace(/^\s*[-*+•]\s+/gm, '· ')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/(^|[^A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_])/g, '$1$2')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, '$1$2')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, '$1')
+    .replace(/\s*\n+\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export type TerminalSegment =
+  | { type: 'prompt'; text: string }
+  | { type: 'activity'; kind: 'thought' | 'tool' | 'error' | 'ok'; text: string }
+  | { type: 'diff'; text: string }
+  | { type: 'markdown'; text: string };
+
+const TERM_SPINNER_RE = /^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+(?:Thought|Ran|Called|Used|Edited|Read|Wrote|Searched|Explored|Created|Updated|Deleted|Running|Thinking|Waiting|Tool|MCP)\b/i;
+const TERM_SUB_TREE_RE = /^[└├│╰]\s+/;
+const TERM_STATUS_CHROME_RE = /^(?:[─━═]{4,}|[╭╮╰╯┌┐└┘├┤┬┴┼─│]+$|(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel|ctrl\+\w+\s+to\s+))/i;
+
+/**
+ * Segments ANSI-stripped live terminal text into clean semantic blocks so agent Markdown output
+ * (headings, lists, tables, code blocks, links, file paths, images) renders properly on mobile
+ * instead of showing raw unformatted Markdown tokens.
+ */
+export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
+  const rawLines = String(cleanText || '').replace(/\r\n/g, '\n').split('\n');
+  const lines = rawLines.slice(-260);
+  const segs: TerminalSegment[] = [];
+  let mdBuf: string[] = [];
+  let diffBuf: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  const flushMd = () => {
+    const joined = mdBuf.join('\n').trim();
+    if (joined) segs.push({ type: 'markdown', text: joined });
+    mdBuf = [];
+  };
+  const flushDiff = () => {
+    const joined = diffBuf.join('\n').trimEnd();
+    if (joined) segs.push({ type: 'diff', text: joined });
+    diffBuf = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    const tr = ln.trim();
+
+    if (inFence) {
+      mdBuf.push(ln);
+      const closeRe = new RegExp(`^${fenceChar === '~' ? '~' : '`'}{${fenceLen},}\\s*$`);
+      if (closeRe.test(tr)) {
+        inFence = false;
+      }
+      continue;
+    }
+
+    // Fenced code block opening -> stays inside markdown segment
+    const fm = tr.match(/^(`{3,}|~{3,})/);
+    if (fm) {
+      flushDiff();
+      inFence = true;
+      fenceChar = fm[1][0];
+      fenceLen = fm[1].length;
+      mdBuf.push(ln);
+      continue;
+    }
+
+    // Drop pure box-drawing chrome dividers or footer shortcut hints
+    if (tr && TERM_STATUS_CHROME_RE.test(tr)) {
+      continue;
+    }
+
+    // Unified diff lines
+    if (
+      tr.startsWith('diff --git ') ||
+      tr.startsWith('=== FILE:') ||
+      (diffBuf.length > 0 &&
+        (ln.startsWith('+') ||
+          ln.startsWith('-') ||
+          ln.startsWith('@@') ||
+          ln.startsWith(' ') ||
+          tr.startsWith('index ')))
+    ) {
+      flushMd();
+      diffBuf.push(ln);
+      continue;
+    } else if (diffBuf.length > 0) {
+      flushDiff();
+    }
+
+    // User prompt line (`> ...` when preceded by blank or start and NOT a markdown blockquote inside prose)
+    if (/^[❯›]\s+\S/.test(tr)) {
+      flushMd();
+      segs.push({ type: 'prompt', text: tr.replace(/^[❯›]\s+/, '') });
+      continue;
+    }
+
+    // Agent tool/thought activity line
+    if (TERM_SPINNER_RE.test(tr)) {
+      flushMd();
+      const body = tr.replace(/^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+/, '');
+      const kind = /^Thought|^Thinking/i.test(body)
+        ? 'thought'
+        : /\b(error|failed|fatal)\b/i.test(body)
+          ? 'error'
+          : 'tool';
+      segs.push({ type: 'activity', kind, text: body });
+      continue;
+    }
+
+    // Sub-tree output line immediately following an activity line (e.g. `└ Interrupted...` or `└ 12 lines`)
+    if (TERM_SUB_TREE_RE.test(tr) && segs.length > 0 && segs[segs.length - 1].type === 'activity' && mdBuf.length === 0) {
+      const prev = segs[segs.length - 1];
+      if (prev.type === 'activity') {
+        prev.text = `${prev.text}\n${tr}`;
+        continue;
+      }
+    }
+
+    // Strip leading CLI bullet glyph (`● ` or `• ` at col 0 used by Claude/Codex before prose paragraphs/headings)
+    if (/^●\s+/.test(tr)) {
+      mdBuf.push(ln.replace(/^(\s*)●\s+/, '$1'));
+      continue;
+    }
+
+    mdBuf.push(ln);
+  }
+
+  flushDiff();
+  flushMd();
+  return segs;
+}

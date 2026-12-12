@@ -1,11 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/url"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"starhelm/internal/agents"
@@ -1502,9 +1505,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "previewLocalImage":
 		var p struct {
-			Path   string `json:"path"`
-			TaskID string `json:"taskId"`
-			Thumb  bool   `json:"thumb"`
+			Path     string `json:"path"`
+			TaskID   string `json:"taskId"`
+			Thumb    bool   `json:"thumb"`
+			MaxBytes int64  `json:"maxBytes"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("图片路径为空")
@@ -1539,14 +1543,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				mt = "image/png"
 			}
 		}
-		if p.Thumb && ext != ".svg" && ext != ".gif" && ext != ".ico" && fi.Size() > 96*1024 {
+		wantThumb := (p.Thumb && fi.Size() > 96*1024) || (p.MaxBytes > 0 && fi.Size() > p.MaxBytes)
+		if wantThumb && ext != ".svg" && ext != ".gif" && ext != ".ico" {
 			if dataUrl, tErr := s.sched.ReadImageThumbnail(absPath, mt); tErr == nil && dataUrl != "" {
 				return map[string]any{
 					"dataUrl":   dataUrl,
 					"name":      filepath.Base(absPath),
 					"localPath": absPath,
+					"mimeType":  mt,
+					"size":      fi.Size(),
 				}, nil
 			}
+		}
+		if p.MaxBytes > 0 && fi.Size() > p.MaxBytes {
+			return nil, fmt.Errorf("图片体积较大（%.1f MB），超出移动端单帧传输上限", float64(fi.Size())/1024.0/1024.0)
 		}
 		data, err := os.ReadFile(absPath)
 		if err != nil {
@@ -1556,6 +1566,190 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			"dataUrl":   "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(data),
 			"name":      filepath.Base(absPath),
 			"localPath": absPath,
+			"mimeType":  mt,
+			"size":      fi.Size(),
+		}, nil
+
+	case "previewLocalFile":
+		var p struct {
+			Path     string `json:"path"`
+			TaskID   string `json:"taskId"`
+			Thumb    bool   `json:"thumb"`
+			MaxBytes int64  `json:"maxBytes"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+			return nil, errors.New("文件路径为空")
+		}
+		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		ext := strings.ToLower(filepath.Ext(absPath))
+		if isBlockedExecutableExt(ext) {
+			return nil, errors.New("安全限制：不支持预览可执行程序或系统二进制（" + filepath.Base(absPath) + "）")
+		}
+		fi, err := os.Stat(absPath)
+		if err != nil || fi.IsDir() {
+			return nil, errors.New("未找到本地文件：" + filepath.Base(absPath))
+		}
+		mt := mime.TypeByExtension(ext)
+		base := filepath.Base(absPath)
+
+		// 1) Images: return dataUrl (auto-thumbnail if large for mobile E2EE transfer)
+		switch ext {
+		case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif":
+			if fi.Size() > 15*1024*1024 {
+				return nil, errors.New("图片超过 15MB 预览上限")
+			}
+			if mt == "" {
+				switch ext {
+				case ".svg":
+					mt = "image/svg+xml"
+				case ".webp":
+					mt = "image/webp"
+				case ".avif":
+					mt = "image/avif"
+				default:
+					mt = "image/png"
+				}
+			}
+			maxImg := p.MaxBytes
+			if maxImg <= 0 {
+				maxImg = 2 * 1024 * 1024
+			}
+			if (p.Thumb && fi.Size() > 96*1024) || fi.Size() > maxImg {
+				if ext != ".svg" && ext != ".gif" && ext != ".ico" {
+					if dataUrl, tErr := s.sched.ReadImageThumbnail(absPath, mt); tErr == nil && dataUrl != "" {
+						return map[string]any{
+							"kind":      "image",
+							"name":      base,
+							"localPath": absPath,
+							"mimeType":  mt,
+							"size":      fi.Size(),
+							"dataUrl":   dataUrl,
+						}, nil
+					}
+				}
+			}
+			if fi.Size() > maxImg {
+				return map[string]any{
+					"kind":      "binary",
+					"name":      base,
+					"localPath": absPath,
+					"mimeType":  mt,
+					"size":      fi.Size(),
+				}, nil
+			}
+			data, rErr := os.ReadFile(absPath)
+			if rErr != nil {
+				return nil, fmt.Errorf("读取图片失败: %w", rErr)
+			}
+			return map[string]any{
+				"kind":      "image",
+				"name":      base,
+				"localPath": absPath,
+				"mimeType":  mt,
+				"size":      fi.Size(),
+				"dataUrl":   "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(data),
+			}, nil
+		}
+
+		// 2) HTML pages: up to 1.5MB UTF-8 content for interactive WebView preview
+		if ext == ".html" || ext == ".htm" {
+			const maxHTML int64 = 1500 * 1024
+			content, truncated, rErr := readTextFileBounded(absPath, maxHTML)
+			if rErr != nil {
+				return nil, fmt.Errorf("读取 HTML 文件失败: %w", rErr)
+			}
+			return map[string]any{
+				"kind":      "html",
+				"lang":      "html",
+				"name":      base,
+				"localPath": absPath,
+				"mimeType":  "text/html",
+				"size":      fi.Size(),
+				"content":   content,
+				"truncated": truncated,
+			}, nil
+		}
+
+		// 3) Markdown, Diff, Code, and UTF-8 Text files (up to 512KB)
+		const maxText int64 = 512 * 1024
+		lang := detectPreviewCodeLang(ext, base)
+		if ext == ".md" || ext == ".mdx" || ext == ".markdown" {
+			content, truncated, rErr := readTextFileBounded(absPath, maxText)
+			if rErr != nil {
+				return nil, fmt.Errorf("读取 Markdown 文件失败: %w", rErr)
+			}
+			return map[string]any{
+				"kind":      "markdown",
+				"lang":      "markdown",
+				"name":      base,
+				"localPath": absPath,
+				"mimeType":  "text/markdown",
+				"size":      fi.Size(),
+				"content":   content,
+				"truncated": truncated,
+			}, nil
+		}
+		if ext == ".diff" || ext == ".patch" {
+			content, truncated, rErr := readTextFileBounded(absPath, maxText)
+			if rErr != nil {
+				return nil, fmt.Errorf("读取 Diff 文件失败: %w", rErr)
+			}
+			return map[string]any{
+				"kind":      "diff",
+				"lang":      "diff",
+				"name":      base,
+				"localPath": absPath,
+				"mimeType":  "text/x-diff",
+				"size":      fi.Size(),
+				"content":   content,
+				"truncated": truncated,
+			}, nil
+		}
+
+		// Sniff first 8KB for text vs binary
+		f, oErr := os.Open(absPath)
+		if oErr != nil {
+			return nil, fmt.Errorf("打开文件失败: %w", oErr)
+		}
+		head := make([]byte, 8192)
+		n, _ := f.Read(head)
+		_ = f.Close()
+		sample := head[:n]
+		isText := lang != "" || (!bytes.Contains(sample, []byte{0}) && utf8.Valid(sample))
+		if isText && !bytes.Contains(sample, []byte{0}) {
+			content, truncated, rErr := readTextFileBounded(absPath, maxText)
+			if rErr != nil {
+				return nil, fmt.Errorf("读取文本文件失败: %w", rErr)
+			}
+			if mt == "" {
+				mt = "text/plain"
+			}
+			if lang == "" {
+				lang = "text"
+			}
+			return map[string]any{
+				"kind":      "code",
+				"lang":      lang,
+				"name":      base,
+				"localPath": absPath,
+				"mimeType":  mt,
+				"size":      fi.Size(),
+				"content":   content,
+				"truncated": truncated,
+			}, nil
+		}
+		if mt == "" {
+			mt = "application/octet-stream"
+		}
+		return map[string]any{
+			"kind":      "binary",
+			"name":      base,
+			"localPath": absPath,
+			"mimeType":  mt,
+			"size":      fi.Size(),
 		}, nil
 
 	case "addTaskComment":
@@ -3958,6 +4152,96 @@ type localSkillEntry struct {
 	Name   string `json:"name"`
 	Desc   string `json:"desc"`
 	Source string `json:"source,omitempty"`
+}
+
+func readTextFileBounded(absPath string, maxBytes int64) (string, bool, error) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", false, err
+	}
+	truncated := int64(len(buf)) > maxBytes
+	if truncated {
+		buf = buf[:maxBytes]
+		// Avoid splitting a multi-byte UTF-8 rune at the cut boundary
+		for len(buf) > 0 && !utf8.Valid(buf) && len(buf) > int(maxBytes)-4 {
+			buf = buf[:len(buf)-1]
+		}
+	}
+	return string(bytes.TrimPrefix(buf, []byte{0xEF, 0xBB, 0xBF})), truncated, nil
+}
+
+func detectPreviewCodeLang(ext, base string) string {
+	switch ext {
+	case ".go":
+		return "go"
+	case ".ts":
+		return "ts"
+	case ".tsx":
+		return "tsx"
+	case ".js", ".mjs", ".cjs":
+		return "js"
+	case ".jsx":
+		return "jsx"
+	case ".java":
+		return "java"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".py":
+		return "python"
+	case ".rs":
+		return "rust"
+	case ".c", ".h":
+		return "c"
+	case ".cpp", ".cc", ".hpp":
+		return "cpp"
+	case ".cs":
+		return "csharp"
+	case ".swift":
+		return "swift"
+	case ".dart":
+		return "dart"
+	case ".rb":
+		return "ruby"
+	case ".php":
+		return "php"
+	case ".json", ".jsonl":
+		return "json"
+	case ".yaml", ".yml":
+		return "yaml"
+	case ".xml", ".plist", ".gradle":
+		return "xml"
+	case ".sql":
+		return "sql"
+	case ".css", ".scss", ".less":
+		return "css"
+	case ".vue":
+		return "vue"
+	case ".svelte":
+		return "svelte"
+	case ".sh", ".bash", ".zsh":
+		return "bash"
+	case ".ps1":
+		return "powershell"
+	case ".toml":
+		return "toml"
+	case ".ini", ".conf", ".properties", ".cfg":
+		return "ini"
+	case ".csv", ".tsv":
+		return "csv"
+	case ".txt", ".log", ".env":
+		return "text"
+	}
+	low := strings.ToLower(base)
+	switch low {
+	case "dockerfile", "makefile", "procfile", ".gitignore", ".dockerignore":
+		return "text"
+	}
+	return ""
 }
 
 func parseSkillFrontmatter(path string) (name, desc string) {

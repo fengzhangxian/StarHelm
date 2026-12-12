@@ -391,7 +391,7 @@ export function TasksScreen({
                     <View style={[styles.cpAlert, { backgroundColor: theme.warnSoft }]}>
                       <Ionicons name="hand-left-outline" size={14} color={theme.warn} />
                       <Text style={{ color: theme.warn, fontSize: 12.5, flex: 1, lineHeight: 18 }} numberOfLines={2}>
-                        {item.checkpointTitle}
+                        {stripMarkdownPreview(item.checkpointTitle)}
                       </Text>
                     </View>
                   ) : item.latestSummary ? (

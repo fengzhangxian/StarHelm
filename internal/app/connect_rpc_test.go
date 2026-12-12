@@ -425,3 +425,93 @@ func TestServeFullMobileAndDesktopUI(t *testing.T) {
 	t.Logf("MOBILE_UI_READY %s", string(info))
 	time.Sleep(75 * time.Second)
 }
+
+func TestPreviewLocalFileAndImageRPCs(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(string, any) {})
+	svc := NewService(st, sched, nil, nil, true)
+
+	workDir := t.TempDir()
+	htmlPath := filepath.Join(workDir, "report.html")
+	mdPath := filepath.Join(workDir, "notes.md")
+	goPath := filepath.Join(workDir, "main.go")
+	pngPath := filepath.Join(workDir, "shot.png")
+	exePath := filepath.Join(workDir, "evil.exe")
+
+	_ = os.WriteFile(htmlPath, []byte("<!doctype html><html><body><h1>Hello</h1></body></html>"), 0o644)
+	_ = os.WriteFile(mdPath, []byte("# 标题\n\n- **要点**"), 0o644)
+	_ = os.WriteFile(goPath, []byte("package main\nfunc main() {}\n"), 0o644)
+	// Minimal valid 1x1 PNG
+	pngBytes := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+		0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+		0x42, 0x60, 0x82,
+	}
+	_ = os.WriteFile(pngPath, pngBytes, 0o644)
+	_ = os.WriteFile(exePath, []byte("MZ"), 0o644)
+
+	// 1. HTML preview
+	rawHTML, _ := json.Marshal(map[string]any{"path": htmlPath})
+	resHTML, err := svc.Call(ctx, "previewLocalFile", rawHTML)
+	if err != nil {
+		t.Fatalf("previewLocalFile html: %v", err)
+	}
+	mHTML := resHTML.(map[string]any)
+	if mHTML["kind"] != "html" || !strings.Contains(mHTML["content"].(string), "<h1>Hello</h1>") {
+		t.Fatalf("unexpected html preview: %+v", mHTML)
+	}
+
+	// 2. Markdown preview
+	rawMD, _ := json.Marshal(map[string]any{"path": mdPath})
+	resMD, err := svc.Call(ctx, "previewLocalFile", rawMD)
+	if err != nil {
+		t.Fatalf("previewLocalFile md: %v", err)
+	}
+	mMD := resMD.(map[string]any)
+	if mMD["kind"] != "markdown" || !strings.Contains(mMD["content"].(string), "**要点**") {
+		t.Fatalf("unexpected md preview: %+v", mMD)
+	}
+
+	// 3. Code preview
+	rawGo, _ := json.Marshal(map[string]any{"path": goPath})
+	resGo, err := svc.Call(ctx, "previewLocalFile", rawGo)
+	if err != nil {
+		t.Fatalf("previewLocalFile go: %v", err)
+	}
+	mGo := resGo.(map[string]any)
+	if mGo["kind"] != "code" || mGo["lang"] != "go" {
+		t.Fatalf("unexpected code preview: %+v", mGo)
+	}
+
+	// 4. Image preview
+	rawPNG, _ := json.Marshal(map[string]any{"path": pngPath})
+	resPNG, err := svc.Call(ctx, "previewLocalFile", rawPNG)
+	if err != nil {
+		t.Fatalf("previewLocalFile png: %v", err)
+	}
+	mPNG := resPNG.(map[string]any)
+	if mPNG["kind"] != "image" || !strings.HasPrefix(mPNG["dataUrl"].(string), "data:image/png;base64,") {
+		t.Fatalf("unexpected image preview: %+v", mPNG)
+	}
+
+	// 5. Blocked executable rejected
+	rawExe, _ := json.Marshal(map[string]any{"path": exePath})
+	if _, err := svc.Call(ctx, "previewLocalFile", rawExe); err == nil {
+		t.Fatalf("expected .exe preview to be rejected")
+	}
+
+	// 6. Mobile RPC allowlist includes preview actions
+	for _, act := range []string{"mobile.previewLocalFile", "mobile.previewLocalImage", "mobile.previewInlineImage", "mobile.previewSourceMedia"} {
+		if !connect.IsMobileActionAllowed(act) {
+			t.Fatalf("expected %s to be allowlisted for mobile", act)
+		}
+	}
+}

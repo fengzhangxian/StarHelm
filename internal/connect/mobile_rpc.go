@@ -49,6 +49,10 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.saveCodeReviewDraft": true,
 	"mobile.submitCodeReview":    true,
 	"mobile.registerPush":        true,
+	"mobile.previewLocalFile":    true,
+	"mobile.previewLocalImage":   true,
+	"mobile.previewInlineImage":  true,
+	"mobile.previewSourceMedia":  true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
@@ -145,6 +149,20 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		desktopAct := "getTaskDetail"
 		if action == "mobile.getTaskScreen" {
 			desktopAct = "getTaskScreen"
+		}
+		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.previewLocalFile", "mobile.previewLocalImage", "mobile.previewInlineImage", "mobile.previewSourceMedia":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		if desktopAct == "previewLocalImage" || desktopAct == "previewLocalFile" {
+			var mp map[string]any
+			if json.Unmarshal(raw, &mp) == nil && mp != nil {
+				if _, hasMax := mp["maxBytes"]; !hasMax {
+					mp["maxBytes"] = 2 * 1024 * 1024
+				}
+				if b, err := json.Marshal(mp); err == nil {
+					raw = b
+				}
+			}
 		}
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.listCodeReviews", "mobile.getCodeReview", "mobile.syncCodeReviews",

@@ -12,8 +12,9 @@ import {
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassButton, GlassSurface } from '../components/LiquidGlass';
-import { MarkdownView } from '../components/MarkdownView';
+import { InlineMarkdownText, MarkdownView } from '../components/MarkdownView';
 import { DiffCodeView } from '../components/AgentOutputView';
+import { usePreview } from '../context/PreviewContext';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { CodeReviewFinding, CodeReviewItem } from '../types';
 
@@ -46,6 +47,7 @@ export function CodeReviewDetailScreen({
   const [summary, setSummary] = useState(item.summary || '');
   const [editingSummary, setEditingSummary] = useState(false);
   const [findings, setFindings] = useState<CodeReviewFinding[]>(item.findings || []);
+  const { openFilePreview } = usePreview();
 
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -197,7 +199,9 @@ export function CodeReviewDetailScreen({
                   <Text style={{ color: theme.text3, fontSize: 13 }}>暂无总结意见</Text>
                 )}
                 {item.writebackNote ? (
-                  <Text style={{ color: theme.text3, fontSize: 12 }}>{item.writebackNote}</Text>
+                  <View style={{ marginTop: 4 }}>
+                    <MarkdownView theme={theme} content={item.writebackNote} compact />
+                  </View>
                 ) : null}
               </View>
             </GlassSurface>
@@ -233,12 +237,29 @@ export function CodeReviewDetailScreen({
                             <Text style={{ color: sevColor, fontSize: 11.5, fontWeight: '700' }}>
                               {(f.severity || 'suggestion').toUpperCase()}
                             </Text>
-                            <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
-                              {f.filePath}
-                              {f.line ? `:${f.line}` : ''}
-                            </Text>
+                            <Pressable
+                              style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                              onPress={e => {
+                                e.stopPropagation();
+                                if (f.filePath) openFilePreview(f.filePath);
+                              }}
+                              hitSlop={6}
+                            >
+                              <Ionicons name="document-text-outline" size={12.5} color={theme.accent} />
+                              <Text
+                                style={{ color: theme.accent, fontSize: 11.5, flex: 1, textDecorationLine: 'underline' }}
+                                numberOfLines={1}
+                              >
+                                {f.filePath}
+                                {f.line ? `:${f.line}` : ''}
+                              </Text>
+                            </Pressable>
                           </View>
-                          <Text style={[styles.fTitle, { color: theme.text1 }]}>{f.title}</Text>
+                          <InlineMarkdownText
+                            theme={theme}
+                            content={f.title}
+                            style={{ ...styles.fTitle, color: theme.text1 }}
+                          />
                           {f.detail ? <MarkdownView theme={theme} content={f.detail} compact /> : null}
                           {f.suggestion ? (
                             <View style={{ paddingTop: 4 }}>

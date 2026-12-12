@@ -1,7 +1,10 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
+  Image,
   Linking,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -9,447 +12,646 @@ import {
   type TextStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { usePreview } from '../context/PreviewContext';
+import {
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  stripMarkdownPreview,
+  type InlineToken,
+  type MarkdownBlock,
+  type MarkdownListItem,
+} from '../utils/markdownParser';
 import { RADIUS, type ThemePalette } from '../theme';
+
+export { stripMarkdownPreview };
 
 interface MarkdownViewProps {
   theme: ThemePalette;
   content?: string | null;
   compact?: boolean;
+  taskId?: string;
 }
-
-type Block =
-  | { type: 'heading'; level: number; text: string }
-  | { type: 'code'; lang: string; code: string }
-  | { type: 'quote'; lines: string[] }
-  | { type: 'list'; ordered: boolean; items: Array<{ text: string; checked?: boolean; num?: string }> }
-  | { type: 'table'; headers: string[]; rows: string[][] }
-  | { type: 'hr' }
-  | { type: 'paragraph'; text: string };
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
-function parseBlocks(raw: string): Block[] {
-  const lines = raw.replace(/\r\n/g, '\n').split('\n');
-  const blocks: Block[] = [];
-  let i = 0;
+/**
+ * Loads and displays an inline image (local file via desktop E2EE RPC, DingTalk/Yunxiao proxied URL,
+ * or direct HTTPS URL), tappable to open full-screen zoom lightbox.
+ */
+export function InlinePreviewImage({
+  theme,
+  target,
+  alt,
+  taskId,
+  compact = false,
+}: {
+  theme: ThemePalette;
+  target: string;
+  alt?: string;
+  taskId?: string;
+  compact?: boolean;
+}) {
+  const { resolveImageUri, openImagePreview, online } = usePreview();
+  const [uri, setUri] = useState<string | null>(
+    /^data:image\//i.test(target) ? target : null,
+  );
+  const [loading, setLoading] = useState(!uri);
+  const [failed, setFailed] = useState(false);
 
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i++;
-      continue;
+  useEffect(() => {
+    let alive = true;
+    setFailed(false);
+    if (/^data:image\//i.test(target)) {
+      setUri(target);
+      setLoading(false);
+      return;
     }
-
-    // Fenced code block
-    const fenceMatch = trimmed.match(/^```([\w.+-]*)/);
-    if (fenceMatch) {
-      const lang = fenceMatch[1] || '';
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i]);
-        i++;
+    setLoading(true);
+    void resolveImageUri(target, taskId, true).then(res => {
+      if (!alive) return;
+      if (res) {
+        setUri(res);
+        setFailed(false);
+      } else {
+        setUri(null);
+        setFailed(true);
       }
-      if (i < lines.length) i++;
-      blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
-      continue;
-    }
+      setLoading(false);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [target, taskId, online, resolveImageUri]);
 
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push({ type: 'hr' });
-      i++;
-      continue;
-    }
+  const caption = (alt || '').trim() || '图片';
 
-    // Heading
-    const headMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (headMatch) {
-      blocks.push({ type: 'heading', level: headMatch[1].length, text: headMatch[2].trim() });
-      i++;
-      continue;
-    }
-
-    // Blockquote
-    if (trimmed.startsWith('>')) {
-      const qLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        qLines.push(lines[i].trim().replace(/^>\s?/, ''));
-        i++;
-      }
-      blocks.push({ type: 'quote', lines: qLines });
-      continue;
-    }
-
-    // Markdown table (header | separator | rows)
-    if (
-      trimmed.includes('|') &&
-      i + 1 < lines.length &&
-      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())
-    ) {
-      const splitRow = (r: string) =>
-        r
-          .trim()
-          .replace(/^\|/, '')
-          .replace(/\|$/, '')
-          .split('|')
-          .map(c => c.trim());
-      const headers = splitRow(trimmed);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
-        rows.push(splitRow(lines[i]));
-        i++;
-      }
-      blocks.push({ type: 'table', headers, rows });
-      continue;
-    }
-
-    // Unordered or checklist item
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items: Array<{ text: string; checked?: boolean }> = [];
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-        const body = lines[i].trim().replace(/^[-*+]\s+/, '');
-        const chk = body.match(/^\[(x|X| )\]\s+(.*)$/);
-        if (chk) {
-          items.push({ text: chk[2], checked: chk[1].toLowerCase() === 'x' });
-        } else {
-          items.push({ text: body });
-        }
-        i++;
-      }
-      blocks.push({ type: 'list', ordered: false, items });
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+[.)]\s+/.test(trimmed)) {
-      const items: Array<{ text: string; num?: string }> = [];
-      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
-        const m = lines[i].trim().match(/^(\d+)[.)]\s+(.*)$/);
-        if (m) items.push({ num: m[1], text: m[2] });
-        i++;
-      }
-      blocks.push({ type: 'list', ordered: true, items });
-      continue;
-    }
-
-    // Paragraph (join contiguous plain lines)
-    const pLines: string[] = [trimmed];
-    i++;
-    while (i < lines.length) {
-      const next = lines[i].trim();
-      if (
-        !next ||
-        next.startsWith('```') ||
-        /^#{1,4}\s+/.test(next) ||
-        next.startsWith('>') ||
-        /^[-*+]\s+/.test(next) ||
-        /^\d+[.)]\s+/.test(next) ||
-        /^(-{3,}|\*{3,}|_{3,})$/.test(next)
-      ) {
-        break;
-      }
-      pLines.push(next);
-      i++;
-    }
-    blocks.push({ type: 'paragraph', text: pLines.join('\n') });
-  }
-
-  return blocks;
+  return (
+    <Pressable
+      onPress={() => openImagePreview(target, { title: caption, taskId })}
+      style={({ pressed }) => [
+        styles.imgCard,
+        {
+          borderColor: theme.border,
+          backgroundColor: theme.mode === 'dark' ? 'rgba(10, 15, 28, 0.72)' : 'rgba(15, 23, 42, 0.04)',
+          opacity: pressed ? 0.9 : 1,
+        },
+      ]}
+    >
+      {loading ? (
+        <View style={[styles.imgPlaceholder, compact && { height: 110 }]}>
+          <ActivityIndicator size="small" color={theme.accent} />
+          <Text style={{ color: theme.text3, fontSize: 12, marginTop: 6 }}>正在加载图片…</Text>
+        </View>
+      ) : uri && !failed ? (
+        <Image
+          source={{ uri }}
+          style={[styles.imgView, compact && { height: 156 }]}
+          resizeMode="contain"
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <View style={[styles.imgPlaceholder, compact && { height: 84 }]}>
+          <Ionicons name="image-outline" size={22} color={theme.text3} />
+          <Text style={{ color: theme.text3, fontSize: 12, marginTop: 4 }} numberOfLines={1}>
+            {online ? '点击尝试打开原图' : '离线暂无法拉取图片'}
+          </Text>
+        </View>
+      )}
+      <View style={[styles.imgBar, { borderTopColor: theme.border }]}>
+        <Ionicons name="image-outline" size={12.5} color={theme.accent} />
+        <Text style={[styles.imgCap, { color: theme.text2 }]} numberOfLines={1}>
+          {caption}
+        </Text>
+        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>查看大图</Text>
+      </View>
+    </Pressable>
+  );
 }
 
 /**
- * Renders inline Markdown spans: **bold**, *italic*, ~~strike~~, `code`, [label](url).
+ * Extracts all inline image tokens embedded inside a token tree so they render as real visual
+ * thumbnails right beneath the paragraph/list line instead of plain path strings.
  */
-function renderInline(text: string, theme: ThemePalette, baseStyle: TextStyle): React.ReactNode[] {
-  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\s]+\)|\*[^*\n]+\*)/g;
-  const nodes: React.ReactNode[] = [];
-  let last = 0;
-  let key = 0;
-  let m: RegExpExecArray | null;
-
-  while ((m = tokenRe.exec(text)) !== null) {
-    if (m.index > last) {
-      nodes.push(text.slice(last, m.index));
+function collectImages(tokens: InlineToken[], out: Array<{ alt: string; target: string }>) {
+  for (const tk of tokens) {
+    if (tk.type === 'image') {
+      out.push({ alt: tk.alt, target: tk.target });
+    } else if (tk.type === 'file' && tk.isImage) {
+      out.push({ alt: tk.label, target: tk.path });
+    } else if (tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') {
+      collectImages(tk.children, out);
+    } else if (tk.type === 'link') {
+      collectImages(tk.label, out);
     }
-    const tok = m[0];
-    if (tok.startsWith('`') && tok.endsWith('`')) {
-      nodes.push(
+  }
+}
+
+interface InlineRenderContext {
+  theme: ThemePalette;
+  taskId?: string;
+  openFilePreview: (path: string, opts?: { title?: string; taskId?: string }) => void;
+  openImagePreview: (target: string, opts?: { title?: string; taskId?: string }) => void;
+}
+
+function renderTokens(
+  tokens: InlineToken[],
+  baseStyle: TextStyle,
+  ctx: InlineRenderContext,
+  keyPrefix = 't',
+): React.ReactNode[] {
+  const { theme, taskId, openFilePreview, openImagePreview } = ctx;
+  return tokens.map((tk, idx) => {
+    const key = `${keyPrefix}_${idx}`;
+    switch (tk.type) {
+      case 'text':
+        return tk.text;
+
+      case 'code':
+        return (
+          <Text
+            key={key}
+            style={[
+              baseStyle,
+              {
+                fontFamily: MONO,
+                fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1),
+                color: theme.accent,
+                backgroundColor: theme.accentSoft,
+              },
+            ]}
+          >
+            {` ${tk.code} `}
+          </Text>
+        );
+
+      case 'bold': {
+        const boldStyle: TextStyle = { ...baseStyle, fontWeight: '700', color: theme.text1 };
+        return (
+          <Text key={key} style={boldStyle}>
+            {renderTokens(tk.children, boldStyle, ctx, key)}
+          </Text>
+        );
+      }
+
+      case 'italic': {
+        const italicStyle: TextStyle = { ...baseStyle, fontStyle: 'italic' };
+        return (
+          <Text key={key} style={italicStyle}>
+            {renderTokens(tk.children, italicStyle, ctx, key)}
+          </Text>
+        );
+      }
+
+      case 'strike': {
+        const strikeStyle: TextStyle = {
+          ...baseStyle,
+          textDecorationLine: 'line-through',
+          color: theme.text3,
+        };
+        return (
+          <Text key={key} style={strikeStyle}>
+            {renderTokens(tk.children, strikeStyle, ctx, key)}
+          </Text>
+        );
+      }
+
+      case 'mention':
+        return (
+          <Text
+            key={key}
+            style={[
+              baseStyle,
+              {
+                color: theme.accent,
+                fontWeight: '600',
+                backgroundColor: theme.accentSoft,
+              },
+            ]}
+          >
+            {` ${tk.text} `}
+          </Text>
+        );
+
+      case 'link': {
+        const linkStyle: TextStyle = {
+          ...baseStyle,
+          color: theme.accent,
+          textDecorationLine: 'underline',
+        };
+        return (
+          <Text
+            key={key}
+            style={linkStyle}
+            onPress={() => {
+              if (/^https?:\/\//i.test(tk.href)) {
+                void Linking.openURL(tk.href).catch(() => {});
+              } else {
+                openFilePreview(tk.href, { taskId });
+              }
+            }}
+          >
+            {renderTokens(tk.label, linkStyle, ctx, key)}
+          </Text>
+        );
+      }
+
+      case 'file': {
+        const prefix = tk.isImage ? '🖼 ' : tk.isHtml ? '🌐 ' : '📄 ';
+        const bg = tk.isHtml ? theme.okSoft : theme.accentSoft;
+        const fg = tk.isHtml ? theme.ok : theme.accent;
+        return (
+          <Text
+            key={key}
+            style={[
+              baseStyle,
+              {
+                color: fg,
+                backgroundColor: bg,
+                fontWeight: '600',
+                textDecorationLine: 'underline',
+              },
+            ]}
+            onPress={() => {
+              if (tk.isImage) {
+                openImagePreview(tk.path, { title: tk.label, taskId });
+              } else {
+                openFilePreview(tk.path, { title: tk.label, taskId });
+              }
+            }}
+          >
+            {` ${prefix}${tk.label} `}
+          </Text>
+        );
+      }
+
+      case 'image':
+        return (
+          <Text
+            key={key}
+            style={[
+              baseStyle,
+              {
+                color: theme.accent,
+                backgroundColor: theme.accentSoft,
+                fontWeight: '600',
+              },
+            ]}
+            onPress={() => openImagePreview(tk.target, { title: tk.alt, taskId })}
+          >
+            {` 🖼 ${tk.alt || '图片'} `}
+          </Text>
+        );
+    }
+  });
+}
+
+/**
+ * Single-line / inline Markdown renderer (ideal for card titles, finding titles, checkpoint options).
+ */
+export function InlineMarkdownText({
+  theme,
+  content,
+  style,
+  taskId,
+  numberOfLines,
+  selectable = false,
+}: {
+  theme: ThemePalette;
+  content?: string | null;
+  style?: TextStyle;
+  taskId?: string;
+  numberOfLines?: number;
+  selectable?: boolean;
+}) {
+  const { openFilePreview, openImagePreview } = usePreview();
+  const src = String(content || '');
+  if (!src) return null;
+  const baseStyle: TextStyle = { color: theme.text1, fontSize: 14, lineHeight: 20, ...style };
+  const tokens = parseInlineTokens(src);
+  return (
+    <Text style={baseStyle} numberOfLines={numberOfLines} selectable={selectable}>
+      {renderTokens(tokens, baseStyle, { theme, taskId, openFilePreview, openImagePreview }, 'in')}
+    </Text>
+  );
+}
+
+function RichLineWithImages({
+  text,
+  baseStyle,
+  ctx,
+  compact,
+  textStyleExtra,
+}: {
+  text: string;
+  baseStyle: TextStyle;
+  ctx: InlineRenderContext;
+  compact: boolean;
+  textStyleExtra?: TextStyle;
+}) {
+  const tokens = parseInlineTokens(text);
+  const embeddedImgs: Array<{ alt: string; target: string }> = [];
+  collectImages(tokens, embeddedImgs);
+
+  return (
+    <View style={{ flex: 1, gap: 6 }}>
+      <Text style={[baseStyle, textStyleExtra]} selectable>
+        {renderTokens(tokens, baseStyle, ctx, 'p')}
+      </Text>
+      {embeddedImgs.length > 0 && (
+        <View style={{ gap: 8 }}>
+          {embeddedImgs.map((im, i) => (
+            <InlinePreviewImage
+              key={`${im.target}_${i}`}
+              theme={ctx.theme}
+              target={im.target}
+              alt={im.alt}
+              taskId={ctx.taskId}
+              compact={compact}
+            />
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function renderListItemRow(
+  it: MarkdownListItem,
+  ordered: boolean,
+  idx: number,
+  baseStyle: TextStyle,
+  ctx: InlineRenderContext,
+  compact: boolean,
+  isSub = false,
+): React.ReactNode {
+  const { theme } = ctx;
+  return (
+    <View key={idx} style={{ gap: 5 }}>
+      <View style={[styles.listRow, isSub && styles.subListRow]}>
+        {typeof it.checked === 'boolean' ? (
+          <Ionicons
+            name={it.checked ? 'checkbox' : 'square-outline'}
+            size={15}
+            color={it.checked ? theme.ok : theme.text3}
+            style={{ marginTop: 3 }}
+          />
+        ) : ordered && it.num ? (
+          <Text style={[styles.listNum, { color: theme.accent }]}>{it.num}.</Text>
+        ) : (
+          <View
+            style={[
+              isSub ? styles.subBulletDot : styles.bulletDot,
+              { backgroundColor: isSub ? theme.text3 : theme.accent },
+            ]}
+          />
+        )}
+        <RichLineWithImages
+          text={it.text}
+          baseStyle={baseStyle}
+          ctx={ctx}
+          compact={compact}
+          textStyleExtra={it.checked ? { color: theme.text1 } : undefined}
+        />
+      </View>
+      {it.sub && it.sub.length > 0 && (
+        <View style={styles.subListWrap}>
+          {it.sub.map((s, si) => renderListItemRow(s, Boolean(s.num), si, baseStyle, ctx, compact, true))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function renderBlockList(
+  blocks: MarkdownBlock[],
+  baseText: TextStyle,
+  ctx: InlineRenderContext,
+  openHtmlPreview: (html: string, title?: string) => void,
+  compact: boolean,
+): React.ReactNode[] {
+  const { theme, taskId } = ctx;
+  return blocks.map((b, idx) => {
+    if (b.type === 'hr') {
+      return <View key={idx} style={[styles.hr, { backgroundColor: theme.border }]} />;
+    }
+
+    if (b.type === 'heading') {
+      const sz =
+        b.level === 1
+          ? compact ? 16 : 18
+          : b.level === 2
+            ? compact ? 15 : 16
+            : b.level === 3
+              ? 14.5
+              : 13.5;
+      const headStyle: TextStyle = { color: theme.text1, fontSize: sz, fontWeight: '700', lineHeight: sz + 7 };
+      return (
         <Text
-          key={key++}
+          key={idx}
+          style={[styles.heading, headStyle, { marginTop: idx === 0 ? 0 : 4 }]}
+          selectable
+        >
+          {renderTokens(parseInlineTokens(b.text), headStyle, ctx, `h${idx}`)}
+        </Text>
+      );
+    }
+
+    if (b.type === 'image') {
+      return (
+        <InlinePreviewImage
+          key={idx}
+          theme={theme}
+          target={b.target}
+          alt={b.alt}
+          taskId={taskId}
+          compact={compact}
+        />
+      );
+    }
+
+    if (b.type === 'code') {
+      const lowLang = b.lang.toLowerCase();
+      const isDiff = lowLang === 'diff';
+      const isHtmlCode = lowLang === 'html' || lowLang === 'htm' || lowLang === 'svg';
+      return (
+        <View
+          key={idx}
           style={[
-            baseStyle,
+            styles.codeCard,
             {
-              fontFamily: MONO,
-              fontSize: (baseStyle.fontSize || 14) - 1,
-              color: theme.accent,
+              backgroundColor: theme.mode === 'dark' ? 'rgba(6, 9, 18, 0.78)' : 'rgba(15, 23, 42, 0.06)',
+              borderColor: theme.border,
+            },
+          ]}
+        >
+          {(b.lang || isHtmlCode) && (
+            <View style={[styles.codeHead, { borderBottomColor: theme.border }]}>
+              <Text style={[styles.codeLang, { color: theme.text3 }]}>{b.lang || 'code'}</Text>
+              {isHtmlCode && (
+                <Pressable
+                  onPress={() => openHtmlPreview(b.code, lowLang === 'svg' ? 'SVG 预览' : 'HTML 预览')}
+                  style={[styles.previewHtmlPill, { backgroundColor: theme.okSoft }]}
+                  hitSlop={6}
+                >
+                  <Ionicons name="globe-outline" size={12} color={theme.ok} />
+                  <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>预览网页</Text>
+                </Pressable>
+              )}
+            </View>
+          )}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <View style={styles.codeBody}>
+              {isDiff ? (
+                b.code.split('\n').map((ln, li) => {
+                  const isAdd = ln.startsWith('+') && !ln.startsWith('+++');
+                  const isDel = ln.startsWith('-') && !ln.startsWith('---');
+                  const isHunk = ln.startsWith('@@');
+                  return (
+                    <Text
+                      key={li}
+                      style={[
+                        styles.codeTxt,
+                        {
+                          color: isAdd
+                            ? theme.ok
+                            : isDel
+                              ? theme.err
+                              : isHunk
+                                ? theme.accent
+                                : theme.text2,
+                          backgroundColor: isAdd
+                            ? theme.okSoft
+                            : isDel
+                              ? theme.errSoft
+                              : 'transparent',
+                        },
+                      ]}
+                      selectable
+                    >
+                      {ln || ' '}
+                    </Text>
+                  );
+                })
+              ) : (
+                <Text
+                  style={[
+                    styles.codeTxt,
+                    { color: theme.mode === 'dark' ? '#DCE6FA' : '#1E293B' },
+                  ]}
+                  selectable
+                >
+                  {b.code}
+                </Text>
+              )}
+            </View>
+          </ScrollView>
+        </View>
+      );
+    }
+
+    if (b.type === 'quote') {
+      return (
+        <View
+          key={idx}
+          style={[
+            styles.quoteBox,
+            {
+              borderLeftColor: theme.accent,
               backgroundColor: theme.accentSoft,
             },
           ]}
         >
-          {` ${tok.slice(1, -1)} `}
-        </Text>,
+          <View style={{ gap: 6 }}>
+            {renderBlockList(
+              b.blocks,
+              { ...baseText, color: theme.text1 },
+              ctx,
+              openHtmlPreview,
+              true,
+            )}
+          </View>
+        </View>
       );
-    } else if (tok.startsWith('**') && tok.endsWith('**')) {
-      nodes.push(
-        <Text key={key++} style={[baseStyle, { fontWeight: '700', color: theme.text1 }]}>
-          {tok.slice(2, -2)}
-        </Text>,
-      );
-    } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
-      nodes.push(
-        <Text
-          key={key++}
-          style={[baseStyle, { textDecorationLine: 'line-through', color: theme.text3 }]}
-        >
-          {tok.slice(2, -2)}
-        </Text>,
-      );
-    } else if (tok.startsWith('*') && tok.endsWith('*')) {
-      nodes.push(
-        <Text key={key++} style={[baseStyle, { fontStyle: 'italic' }]}>
-          {tok.slice(1, -1)}
-        </Text>,
-      );
-    } else if (tok.startsWith('[')) {
-      const lm = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-      if (lm) {
-        const [, label, href] = lm;
-        nodes.push(
-          <Text
-            key={key++}
-            style={[baseStyle, { color: theme.accent, textDecorationLine: 'underline' }]}
-            onPress={() => {
-              if (/^https?:\/\//i.test(href)) {
-                void Linking.openURL(href).catch(() => {});
-              }
-            }}
-          >
-            {label}
-          </Text>,
-        );
-      } else {
-        nodes.push(tok);
-      }
     }
-    last = m.index + tok.length;
-  }
 
-  if (last < text.length) {
-    nodes.push(text.slice(last));
-  }
-  return nodes;
+    if (b.type === 'list') {
+      return (
+        <View key={idx} style={styles.listBox}>
+          {b.items.map((it, li) => renderListItemRow(it, b.ordered, li, baseText, ctx, compact, false))}
+        </View>
+      );
+    }
+
+    if (b.type === 'table') {
+      const headCellStyle: TextStyle = { color: theme.text1, fontSize: 12.5, lineHeight: 18, fontWeight: '700' };
+      const bodyCellStyle: TextStyle = { color: theme.text2, fontSize: 12.5, lineHeight: 18 };
+      return (
+        <ScrollView
+          key={idx}
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={[styles.tableScroll, { borderColor: theme.border }]}
+        >
+          <View>
+            <View style={[styles.tableRow, { backgroundColor: theme.sub }]}>
+              {b.headers.map((h, hi) => (
+                <Text
+                  key={hi}
+                  style={[styles.tableCell, headCellStyle, { borderColor: theme.border }]}
+                  selectable
+                >
+                  {renderTokens(parseInlineTokens(h), headCellStyle, ctx, `th_${idx}_${hi}`)}
+                </Text>
+              ))}
+            </View>
+            {b.rows.map((r, ri) => (
+              <View
+                key={ri}
+                style={[styles.tableRow, { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth }]}
+              >
+                {b.headers.map((_, ci) => (
+                  <Text
+                    key={ci}
+                    style={[styles.tableCell, bodyCellStyle, { borderColor: theme.border }]}
+                    selectable
+                  >
+                    {renderTokens(parseInlineTokens(r[ci] || ''), bodyCellStyle, ctx, `td_${idx}_${ri}_${ci}`)}
+                  </Text>
+                ))}
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+      );
+    }
+
+    return (
+      <View key={idx} style={{ flexDirection: 'row' }}>
+        <RichLineWithImages text={b.text} baseStyle={baseText} ctx={ctx} compact={compact} />
+      </View>
+    );
+  });
 }
 
-/**
- * Strips Markdown formatting tokens for clean 2-line preview snippets on list cards.
- */
-export function stripMarkdownPreview(raw?: string | null): string {
-  return String(raw || '')
-    .replace(/```[\s\S]*?```/g, '[代码]')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/^>\s?/gm, '')
-    .replace(/^[-*+]\s+\[[ xX]\]\s+/gm, '· ')
-    .replace(/^[-*+]\s+/gm, '· ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/\s*\n+\s*/g, ' ')
-    .trim();
-}
-
-export function MarkdownView({ theme, content, compact = false }: MarkdownViewProps) {
+export function MarkdownView({ theme, content, compact = false, taskId }: MarkdownViewProps) {
+  const { openFilePreview, openImagePreview, openHtmlPreview, defaultTaskId } = usePreview();
   const src = String(content || '').trim();
   if (!src) return null;
 
-  const blocks = parseBlocks(src);
+  const blocks = parseMarkdownBlocks(src);
   const bodySize = compact ? 13 : 14;
   const bodyLH = compact ? 19.5 : 22;
   const baseText: TextStyle = { color: theme.text2, fontSize: bodySize, lineHeight: bodyLH };
+  const ctx: InlineRenderContext = {
+    theme,
+    taskId: taskId || defaultTaskId,
+    openFilePreview,
+    openImagePreview,
+  };
 
   return (
     <View style={[styles.wrap, compact && { gap: 7 }]}>
-      {blocks.map((b, idx) => {
-        if (b.type === 'hr') {
-          return <View key={idx} style={[styles.hr, { backgroundColor: theme.border }]} />;
-        }
-
-        if (b.type === 'heading') {
-          const sz = b.level === 1 ? 18 : b.level === 2 ? 16 : b.level === 3 ? 14.5 : 13.5;
-          return (
-            <Text
-              key={idx}
-              style={[
-                styles.heading,
-                { color: theme.text1, fontSize: sz, lineHeight: sz + 7, marginTop: idx === 0 ? 0 : 4 },
-              ]}
-              selectable
-            >
-              {renderInline(b.text, theme, { color: theme.text1, fontSize: sz, fontWeight: '700' })}
-            </Text>
-          );
-        }
-
-        if (b.type === 'code') {
-          const isDiff = b.lang.toLowerCase() === 'diff';
-          return (
-            <View
-              key={idx}
-              style={[
-                styles.codeCard,
-                {
-                  backgroundColor: theme.mode === 'dark' ? 'rgba(6, 9, 18, 0.78)' : 'rgba(15, 23, 42, 0.06)',
-                  borderColor: theme.border,
-                },
-              ]}
-            >
-              {b.lang ? (
-                <View style={[styles.codeHead, { borderBottomColor: theme.border }]}>
-                  <Text style={[styles.codeLang, { color: theme.text3 }]}>{b.lang}</Text>
-                </View>
-              ) : null}
-              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                <View style={styles.codeBody}>
-                  {isDiff ? (
-                    b.code.split('\n').map((ln, li) => {
-                      const isAdd = ln.startsWith('+') && !ln.startsWith('+++');
-                      const isDel = ln.startsWith('-') && !ln.startsWith('---');
-                      const isHunk = ln.startsWith('@@');
-                      return (
-                        <Text
-                          key={li}
-                          style={[
-                            styles.codeTxt,
-                            {
-                              color: isAdd
-                                ? theme.ok
-                                : isDel
-                                  ? theme.err
-                                  : isHunk
-                                    ? theme.accent
-                                    : theme.text2,
-                              backgroundColor: isAdd
-                                ? theme.okSoft
-                                : isDel
-                                  ? theme.errSoft
-                                  : 'transparent',
-                            },
-                          ]}
-                          selectable
-                        >
-                          {ln || ' '}
-                        </Text>
-                      );
-                    })
-                  ) : (
-                    <Text
-                      style={[
-                        styles.codeTxt,
-                        { color: theme.mode === 'dark' ? '#DCE6FA' : '#1E293B' },
-                      ]}
-                      selectable
-                    >
-                      {b.code}
-                    </Text>
-                  )}
-                </View>
-              </ScrollView>
-            </View>
-          );
-        }
-
-        if (b.type === 'quote') {
-          return (
-            <View
-              key={idx}
-              style={[
-                styles.quoteBox,
-                {
-                  borderLeftColor: theme.accent,
-                  backgroundColor: theme.accentSoft,
-                },
-              ]}
-            >
-              <Text style={[baseText, { color: theme.text1 }]} selectable>
-                {renderInline(b.lines.join('\n'), theme, { ...baseText, color: theme.text1 })}
-              </Text>
-            </View>
-          );
-        }
-
-        if (b.type === 'list') {
-          return (
-            <View key={idx} style={styles.listBox}>
-              {b.items.map((it, li) => (
-                <View key={li} style={styles.listRow}>
-                  {typeof it.checked === 'boolean' ? (
-                    <Ionicons
-                      name={it.checked ? 'checkbox' : 'square-outline'}
-                      size={15}
-                      color={it.checked ? theme.ok : theme.text3}
-                      style={{ marginTop: 3 }}
-                    />
-                  ) : b.ordered ? (
-                    <Text style={[styles.listNum, { color: theme.accent }]}>{it.num}.</Text>
-                  ) : (
-                    <View style={[styles.bulletDot, { backgroundColor: theme.accent }]} />
-                  )}
-                  <Text
-                    style={[
-                      baseText,
-                      styles.listTxt,
-                      it.checked && { color: theme.text1 },
-                    ]}
-                    selectable
-                  >
-                    {renderInline(it.text, theme, baseText)}
-                  </Text>
-                </View>
-              ))}
-            </View>
-          );
-        }
-
-        if (b.type === 'table') {
-          return (
-            <ScrollView
-              key={idx}
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={[styles.tableScroll, { borderColor: theme.border }]}
-            >
-              <View>
-                <View style={[styles.tableRow, { backgroundColor: theme.sub }]}>
-                  {b.headers.map((h, hi) => (
-                    <Text key={hi} style={[styles.tableCell, styles.tableHeadTxt, { color: theme.text1, borderColor: theme.border }]}>
-                      {h}
-                    </Text>
-                  ))}
-                </View>
-                {b.rows.map((r, ri) => (
-                  <View key={ri} style={[styles.tableRow, { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth }]}>
-                    {b.headers.map((_, ci) => (
-                      <Text key={ci} style={[styles.tableCell, { color: theme.text2, borderColor: theme.border }]}>
-                        {r[ci] || ''}
-                      </Text>
-                    ))}
-                  </View>
-                ))}
-              </View>
-            </ScrollView>
-          );
-        }
-
-        return (
-          <Text key={idx} style={baseText} selectable>
-            {renderInline(b.text, theme, baseText)}
-          </Text>
-        );
-      })}
+      {renderBlockList(blocks, baseText, ctx, openHtmlPreview, compact)}
     </View>
   );
 }
@@ -464,6 +666,9 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   codeHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     paddingHorizontal: 12,
     paddingVertical: 5,
     borderBottomWidth: StyleSheet.hairlineWidth,
@@ -473,6 +678,14 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontFamily: MONO,
     textTransform: 'lowercase',
+  },
+  previewHtmlPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
   },
   codeBody: { padding: 12 },
   codeTxt: {
@@ -488,18 +701,48 @@ const styles = StyleSheet.create({
   },
   listBox: { gap: 6 },
   listRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 9 },
+  subListWrap: { paddingLeft: 18, gap: 4 },
+  subListRow: { gap: 8 },
   bulletDot: { width: 5.5, height: 5.5, borderRadius: 3, marginTop: 8.5 },
+  subBulletDot: { width: 4.5, height: 4.5, borderRadius: 2.5, marginTop: 9 },
   listNum: { fontSize: 13, fontWeight: '700', minWidth: 18, marginTop: 1, fontVariant: ['tabular-nums'] },
-  listTxt: { flex: 1 },
   tableScroll: { borderRadius: RADIUS.md, borderWidth: 1 },
   tableRow: { flexDirection: 'row' },
   tableCell: {
     minWidth: 96,
-    maxWidth: 220,
+    maxWidth: 240,
     paddingHorizontal: 10,
     paddingVertical: 7,
     fontSize: 12.5,
     lineHeight: 18,
   },
-  tableHeadTxt: { fontWeight: '700' },
+  imgCard: {
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  imgView: {
+    width: '100%',
+    height: 200,
+    backgroundColor: 'rgba(0,0,0,0.06)',
+  },
+  imgPlaceholder: {
+    height: 120,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 12,
+  },
+  imgBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  imgCap: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '500',
+  },
 });
