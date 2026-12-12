@@ -954,6 +954,12 @@
       const unescCode = unescHtml(code);
       codeRaw.push(unescCode);
       if (!isPlain && isLikelyLocalFilePath(unescCode)) {
+        const ref = parseLocalFileRef(unescCode);
+        const hasPathSep = /[\\/]/.test(ref.filePart) || /^file:\/\//i.test(unescCode) || /^[A-Za-z]:/.test(ref.filePart);
+        if (ref.isImg && !hasPathSep) {
+          const idx = codeTokens.push(`<code class="md-code">${code}</code>`) - 1;
+          return `\u0000CODE${idx}\u0000`;
+        }
         const idx = codeTokens.push(buildLocalFilePillHTML(unescCode, unescCode, scopedTid)) - 1;
         return `\u0000CODE${idx}\u0000`;
       }

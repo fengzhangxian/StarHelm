@@ -237,6 +237,9 @@ export function parseLocalFileRef(raw: string): ParsedLocalFileRef {
   };
 }
 
+const BRAND_JS_RE =
+  /^(?:node|next|nuxt|vue|react|angular|svelte|express|nest|three|chart|d3|p5|anime|gsap|highlight|prism|marked|mermaid|socket|electron|tauri|expo|vite|webpack|rollup|esbuild|babel|eslint|prettier|jest|vitest|cypress|playwright|dayjs|moment|lodash|axios|redux|zustand|tailwind|bootstrap|jquery|alpine|solid|qwik|astro|remix|gatsby|strapi|prisma|drizzle|sequelize|mongoose|typeorm)\.js$/i;
+
 export function isLikelyLocalFilePath(raw: string): boolean {
   const s = String(raw || '').trim();
   if (!s || s.length > 360 || /[\r\n]/.test(s)) return false;
@@ -250,13 +253,13 @@ export function isLikelyLocalFilePath(raw: string): boolean {
 
   // Windows absolute path: C:\... or D:/...
   if (/^[A-Za-z]:[\\/]/.test(filePart)) return true;
-  // Unix absolute path: /Users/... /home/... /tmp/... /var/...
-  if (/^\/(?:Users|home|tmp|var|opt|etc|srv|mnt|Volumes|app|workspace|data)\//i.test(filePart)) return true;
+  // Unix absolute path: real host paths only (exclude /app/ and /data/ which collide with REST API routes!)
+  if (/^\/(?:Users|home|tmp|var|opt|etc|srv|mnt|Volumes|workspace)\//i.test(filePart)) return true;
   // Relative path with directory separator (e.g. docs/plan.md, internal/app/service.go:120, ./report.html)
   if (/^(?:\.\.?[\\/])?[A-Za-z0-9_\u4e00-\u9fa5.-]+[\\/][^\s<>"]+/.test(filePart)) return true;
-  // Standalone filename with unambiguous previewable extension (e.g. report.html, shot.png, README.md, service.go:12)
+  // Standalone filename with unambiguous previewable extension (excluding JS framework/library names like Node.js)
   if (/^[A-Za-z0-9_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5.-]*\.[A-Za-z0-9]{2,8}$/.test(filePart)) {
-    // Reject obvious domain-like strings such as node.js? No, node.js is valid; reject bare TLD domains like example.com (not in KNOWN_FILE_EXTS anyway)
+    if (BRAND_JS_RE.test(filePart)) return false;
     return true;
   }
   return false;

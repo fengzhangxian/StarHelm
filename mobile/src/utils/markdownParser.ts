@@ -14,7 +14,7 @@ export type InlineToken =
   | { type: 'strike'; children: InlineToken[] }
   | { type: 'link'; label: InlineToken[]; href: string }
   | { type: 'file'; label: string; path: string; line?: string; isHtml: boolean; isImage: boolean }
-  | { type: 'image'; alt: string; target: string }
+  | { type: 'image'; alt: string; target: string; speculative?: boolean }
   | { type: 'mention'; text: string };
 
 export interface MarkdownListItem {
@@ -390,7 +390,7 @@ function matchBracketLabel(src: string, startIdx: number): number {
 
 const BARE_URL_RE = /^https?:\/\/[^\s<>)"'\]，。；！？、（）【】《》\u4e00-\u9fa5]+/;
 const BARE_WIN_PATH_RE = /^[A-Za-z]:[\\/][^\s<>`"'()[\]{},;，；。！？]+/;
-const BARE_UNIX_PATH_RE = /^\/(?:Users|home|tmp|var|opt|Volumes|workspace|app)\/[^\s<>`"'()[\]{},;，；。！？]+/;
+const BARE_UNIX_PATH_RE = /^\/(?:Users|home|tmp|var|opt|Volumes|workspace)\/[^\s<>`"'()[\]{},;，；。！？]+/;
 const BARE_REL_PATH_RE = /^(?:\.\.?[\\/])?(?:[A-Za-z0-9_\u4e00-\u9fa5.-]+[\\/])+[A-Za-z0-9_\u4e00-\u9fa5.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?/;
 const DINGTALK_PLAIN_FILE_RE = /^\[(?:文件|附件)\][ \t]+([^\r\n\s](?:[^\r\n]{0,160}?[^\r\n\s])?)[ \t]+fileId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
 const DINGTALK_PLAIN_MEDIA_RE = /^\[(图片|视频|语音)(?:消息)?\][ \t]*(?:([^\r\n\s](?:[^\r\n]{0,100}?[^\r\n\s])?)[ \t]+)?mediaId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
@@ -515,7 +515,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
           label: fname || '钉钉文件',
           path: `dingtalk-file://fileId:${fid}`,
           isHtml: ref.isHtml,
-          isImage: ref.isImage,
+          isImage: false,
         });
         i += fm[0].length;
         continue;
@@ -567,7 +567,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
                   label: rawLabel.trim() || '钉钉附件',
                   path: `dingtalk-file://${dtM[1]}:${resId}`,
                   isHtml: ref.isHtml,
-                  isImage: ref.isImage,
+                  isImage: false,
                 });
               }
             } else if (/^https?:\/\//i.test(rawTarget)) {
@@ -578,7 +578,12 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
                 rawLabel.includes('截图') ||
                 /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i.test(lowLbl);
               if (isDirectImageUrl(rawTarget) || (isProxyImageUrl(rawTarget) && looksImgLabel)) {
-                tokens.push({ type: 'image', alt: rawLabel.trim() || '图片', target: rawTarget });
+                tokens.push({
+                  type: 'image',
+                  alt: rawLabel.trim() || '图片',
+                  target: rawTarget,
+                  speculative: !isProxyImageUrl(rawTarget),
+                });
               } else {
                 tokens.push({
                   type: 'link',
@@ -687,7 +692,12 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
         if (url.length > 8) {
           flushText();
           if (isBareImageUrl(url)) {
-            tokens.push({ type: 'image', alt: '图片', target: url });
+            tokens.push({
+              type: 'image',
+              alt: '图片',
+              target: url,
+              speculative: !isProxyImageUrl(url),
+            });
           } else {
             tokens.push({ type: 'link', label: [{ type: 'text', text: url }], href: url });
           }
@@ -710,7 +720,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
           flushText();
           const ref = parseLocalFileRef(cand);
           if (ref.isImage) {
-            tokens.push({ type: 'image', alt: ref.baseName, target: ref.filePart });
+            tokens.push({ type: 'image', alt: ref.baseName, target: ref.filePart, speculative: true });
           } else {
             tokens.push({
               type: 'file',

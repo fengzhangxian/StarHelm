@@ -430,4 +430,19 @@ test('markdown images inside .md files resolve relative baseDir, titles, URL-enc
   assert.ok(specToks.some(t => t.type === 'code' && t.code === 'data.png'), 'bare `data.png` should stay code');
   assert.ok(!specToks.some(t => t.type === 'file' && t.path === 'data.png'), 'bare `data.png` must not become image file');
   assert.ok(specToks.some(t => t.type === 'file' && t.isImage && t.path === './images/shot.png'), 'path-bearing image should stay file');
+
+  // Audit edge cases: API routes (/app/..., /data/...), JS framework names (Node.js/Next.js),
+  // DingTalk file attachments (dingtalk-file://), bare relative S3 keys, and example bare HTTPS image URLs.
+  assert.equal(isLikelyLocalFilePath('/app/community/cover.png'), false);
+  assert.equal(isLikelyLocalFilePath('/data/works/thumb.webp'), false);
+  assert.equal(isLikelyLocalFilePath('Node.js'), false);
+  assert.equal(isLikelyLocalFilePath('Next.js'), false);
+  assert.equal(isLikelyLocalFilePath('Vue.js'), false);
+
+  const dtFileToks = parseInlineTokens('[文件] 设计稿.png fileId: fid_123');
+  assert.ok(dtFileToks.some(t => t.type === 'file' && t.path === 'dingtalk-file://fileId:fid_123' && !t.isImage));
+
+  const s3Toks = parseInlineTokens('存储键 s3/works/thumb.png 与示例链接 https://cdn.example.com/demo.png');
+  assert.ok(s3Toks.some(t => t.type === 'image' && t.speculative === true && t.target === 's3/works/thumb.png'));
+  assert.ok(s3Toks.some(t => t.type === 'image' && t.speculative === true && t.target === 'https://cdn.example.com/demo.png'));
 });

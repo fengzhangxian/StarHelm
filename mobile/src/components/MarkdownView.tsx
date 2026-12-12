@@ -209,7 +209,7 @@ function collectImages(
 ) {
   for (const tk of tokens) {
     if (tk.type === 'image') {
-      out.push({ alt: tk.alt, target: tk.target, speculative: false });
+      out.push({ alt: tk.alt, target: tk.target, speculative: Boolean(tk.speculative) });
     } else if (tk.type === 'file' && tk.isImage) {
       out.push({ alt: tk.label, target: tk.path, speculative: true });
     } else if (tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') {
