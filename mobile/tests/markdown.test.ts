@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cleanMarkdownImageTarget,
+  computeTableColumnWidths,
   normalizeFlattenedMarkdown,
   parseInlineTokens,
   parseMarkdownBlocks,
@@ -445,4 +446,22 @@ test('markdown images inside .md files resolve relative baseDir, titles, URL-enc
   const s3Toks = parseInlineTokens('存储键 s3/works/thumb.png 与示例链接 https://cdn.example.com/demo.png');
   assert.ok(s3Toks.some(t => t.type === 'image' && t.speculative === true && t.target === 's3/works/thumb.png'));
   assert.ok(s3Toks.some(t => t.type === 'image' && t.speculative === true && t.target === 'https://cdn.example.com/demo.png'));
+});
+
+test('computeTableColumnWidths produces aligned fixed column widths scaled by fontScale', () => {
+  const headers = ['优先级', '服务 / 事项', '现状与动作', '建议分工'];
+  const rows = [
+    ['P0 (12-11)', 'Grafana 面板', '新建《OONA 服务基础与发版监控》大盘（5 行完整指标）', '后端'],
+    ['P1 (下周)', '`bffoona` (:8080)', '接入 `/actuator/prometheus` 指标', '研发 + 运维'],
+  ];
+  const w100 = computeTableColumnWidths(headers, rows, 100);
+  const w116 = computeTableColumnWidths(headers, rows, 116);
+  assert.equal(w100.length, 4);
+  assert.ok(w100[2] > w100[0], 'long description column should be wider than short priority column');
+  assert.ok(w100[0] >= 100 && w100[0] <= 180, `unexpected col0 width ${w100[0]}`);
+  assert.ok(w116[2] > w100[2], '116% fontScale should widen table columns');
+
+  // Narrow 2-column table stretches to fill card neatly
+  const narrow = computeTableColumnWidths(['项', '值'], [['A', '1']], 100, 310);
+  assert.ok(narrow[0] + narrow[1] >= 308);
 });

@@ -800,6 +800,63 @@ function findClosingSingleStar(src: string, start: number): number {
   return -1;
 }
 
+function visualTextUnits(raw: string): number {
+  const plain = stripMarkdownPreview(raw).replace(/\s+/g, ' ').trim();
+  let units = 0;
+  for (let i = 0; i < plain.length; i++) {
+    const cp = plain.charCodeAt(i);
+    // CJK / full-width glyphs occupy roughly 1.75x Latin char width
+    units += cp > 0x2e7f ? 1.75 : 1;
+  }
+  return units;
+}
+
+/**
+ * Computes deterministic, synchronized column widths (in dp) so every header cell and body cell
+ * in column `ci` shares the exact same pixel width — preventing row-to-row column drift in React Native.
+ */
+export function computeTableColumnWidths(
+  headers: string[],
+  rows: string[][],
+  fontScale = 100,
+  minTableWidth = 310,
+): number[] {
+  const colCount = headers.length;
+  if (colCount === 0) return [];
+  const scale = Math.max(0.85, Math.min(1.3, (Number(fontScale) || 100) / 100));
+
+  const rawWidths = headers.map((h, ci) => {
+    const headerUnits = visualTextUnits(h);
+    let maxBodyUnits = 0;
+    for (const r of rows) {
+      const u = visualTextUnits(r[ci] || '');
+      if (u > maxBodyUnits) maxBodyUnits = u;
+    }
+    const peak = Math.max(headerUnits, maxBodyUnits);
+    let base: number;
+    if (peak <= 8) {
+      base = Math.max(76, Math.round(peak * 8.5 + 24));
+    } else if (peak <= 18) {
+      base = Math.min(168, Math.max(108, Math.round(peak * 7.8 + 26)));
+    } else if (peak <= 34) {
+      base = Math.min(220, Math.max(160, Math.round(peak * 6.4 + 28)));
+    } else {
+      base = 244;
+    }
+    // Never narrow a column below what its header reasonably needs to avoid awkward 1-char header wraps
+    const headerFloor = Math.min(164, Math.max(76, Math.round(headerUnits * 8.2 + 24)));
+    return Math.round(Math.max(base, headerFloor) * scale);
+  });
+
+  // If the entire table is narrower than a typical phone card, distribute extra width proportionally
+  const sum = rawWidths.reduce((a, b) => a + b, 0);
+  if (sum > 0 && sum < minTableWidth) {
+    const ratio = minTableWidth / sum;
+    return rawWidths.map(w => Math.round(w * ratio));
+  }
+  return rawWidths;
+}
+
 /**
  * Strips all Markdown syntax cleanly for compact 2-line preview snippets on list cards.
  */

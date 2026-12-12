@@ -15,6 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { usePreview } from '../context/PreviewContext';
 import { MermaidBlock } from './MermaidBlock';
 import {
+  computeTableColumnWidths,
   parseInlineTokens,
   parseMarkdownBlocks,
   stripMarkdownPreview,
@@ -23,6 +24,7 @@ import {
   type MarkdownListItem,
 } from '../utils/markdownParser';
 import { RADIUS, type ThemePalette } from '../theme';
+import { getGlobalTypography } from '../typography';
 
 export { stripMarkdownPreview };
 
@@ -667,30 +669,50 @@ function renderBlockList(
 
     if (b.type === 'table') {
       const headCellStyle: TextStyle = { color: theme.text1, fontSize: 12.5, lineHeight: 18, fontWeight: '700' };
-      const bodyCellStyle: TextStyle = { color: theme.text2, fontSize: 12.5, lineHeight: 18 };
+      const bodyCellStyle: TextStyle = { color: theme.text2, fontSize: 12.5, lineHeight: 19 };
+      const colWidths = computeTableColumnWidths(b.headers, b.rows, getGlobalTypography().fontScale);
+      const totalWidth = colWidths.reduce((a, w) => a + w, 0);
       return (
         <ScrollView
           key={idx}
           horizontal
-          showsHorizontalScrollIndicator={false}
-          style={[styles.tableScroll, { borderColor: theme.border }]}
+          nestedScrollEnabled
+          showsHorizontalScrollIndicator={totalWidth > 330}
+          style={[styles.tableScroll, { borderColor: theme.border, backgroundColor: theme.codeBlockBg }]}
         >
-          <View>
+          <View style={{ width: totalWidth }}>
+            {/* Header Row — exact synchronized column widths */}
             <View style={[styles.tableRow, { backgroundColor: theme.sub }]}>
               {b.headers.map((h, hi) => (
-                <Text
+                <View
                   key={hi}
-                  style={[styles.tableCell, headCellStyle, { borderColor: theme.border }]}
-                  selectable
+                  style={[
+                    styles.tableCell,
+                    {
+                      width: colWidths[hi],
+                      borderLeftWidth: hi > 0 ? StyleSheet.hairlineWidth : 0,
+                      borderLeftColor: theme.border,
+                    },
+                  ]}
                 >
-                  {renderTokens(parseInlineTokens(h), headCellStyle, ctx, `th_${idx}_${hi}`)}
-                </Text>
+                  <Text style={headCellStyle} selectable>
+                    {renderTokens(parseInlineTokens(h), headCellStyle, ctx, `th_${idx}_${hi}`)}
+                  </Text>
+                </View>
               ))}
             </View>
+            {/* Body Rows — exact synchronized column widths + crisp column dividers */}
             {b.rows.map((r, ri) => (
               <View
                 key={ri}
-                style={[styles.tableRow, { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth }]}
+                style={[
+                  styles.tableRow,
+                  {
+                    borderTopColor: theme.border,
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    backgroundColor: ri % 2 === 1 ? theme.sub : 'transparent',
+                  },
+                ]}
               >
                 {b.headers.map((_, ci) => {
                   const cellTokens = parseInlineTokens(r[ci] || '');
@@ -699,7 +721,15 @@ function renderBlockList(
                   return (
                     <View
                       key={ci}
-                      style={[styles.tableCell, { borderColor: theme.border, gap: 6 }]}
+                      style={[
+                        styles.tableCell,
+                        {
+                          width: colWidths[ci],
+                          borderLeftWidth: ci > 0 ? StyleSheet.hairlineWidth : 0,
+                          borderLeftColor: theme.border,
+                          gap: 6,
+                        },
+                      ]}
                     >
                       <Text style={bodyCellStyle} selectable>
                         {renderTokens(cellTokens, bodyCellStyle, ctx, `td_${idx}_${ri}_${ci}`)}
@@ -808,15 +838,14 @@ const styles = StyleSheet.create({
   bulletDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 8.5 },
   subBulletDot: { width: 4, height: 4, borderRadius: 2, marginTop: 9 },
   listNum: { fontSize: 12.5, fontWeight: '700', minWidth: 14, marginTop: 1, fontVariant: ['tabular-nums'] },
-  tableScroll: { borderRadius: RADIUS.md, borderWidth: 1 },
-  tableRow: { flexDirection: 'row' },
+  tableScroll: { borderRadius: RADIUS.md, borderWidth: 1, overflow: 'hidden' },
+  tableRow: { flexDirection: 'row', alignItems: 'stretch' },
   tableCell: {
-    minWidth: 96,
-    maxWidth: 240,
+    flexShrink: 0,
+    flexGrow: 0,
     paddingHorizontal: 10,
-    paddingVertical: 7,
-    fontSize: 12.5,
-    lineHeight: 18,
+    paddingVertical: 8,
+    justifyContent: 'flex-start',
   },
   imgCard: {
     borderRadius: RADIUS.md,
