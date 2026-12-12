@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
+import { LinearGradient } from 'expo-linear-gradient';
 import * as SystemUI from 'expo-system-ui';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
@@ -1104,6 +1105,14 @@ export default function App() {
               )}
             </Animated.View>
 
+            {/* Soft bottom fade scrim so scrolling cards dissolve smoothly behind the floating nav capsule */}
+            <LinearGradient
+              colors={['transparent', theme.bg, theme.bg]}
+              locations={[0, 0.58, 1]}
+              pointerEvents="none"
+              style={styles.tabDockFade}
+            />
+
             {/* Floating Liquid Glass Capsule Tab Bar: opaque backing + generous clearance above OS gesture pill */}
             <View style={styles.tabDockWrap} pointerEvents="box-none">
               <GlassSurface
@@ -1291,6 +1300,13 @@ export default function App() {
 const styles = StyleSheet.create({
   safe: { flex: 1 },
   content: { flex: 1 },
+  tabDockFade: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: Platform.OS === 'ios' ? 96 : 106,
+  },
   tabDockWrap: {
     position: 'absolute',
     left: 18,

@@ -893,6 +893,8 @@ export function stripMarkdownPreview(raw?: string | null): string {
     .replace(/~~([^~\n]+)~~/g, '$1')
     .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, '$1$2')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*$/g, '$1')
+    .replace(/\[([^\]\n]{2,120})(?:\.\.\.|…)?$/g, '$1')
     .replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, '$1')
     .replace(/\s*\n+\s*/g, ' ')
     .replace(/\s{2,}/g, ' ')

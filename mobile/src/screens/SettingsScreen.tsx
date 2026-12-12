@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  Animated,
+  BackHandler,
+  Easing,
   Linking,
   Platform,
   Pressable,
@@ -38,6 +41,8 @@ import type {
   UpdatePrefs,
 } from '../types';
 
+type SettingsSubpage = 'connection' | 'notifications' | 'theme' | 'typography' | 'about';
+
 interface SettingsScreenProps {
   theme: ThemePalette;
   themePref: ThemePreference;
@@ -64,10 +69,111 @@ interface SettingsScreenProps {
   onReconnect: () => void;
 }
 
+interface SearchableSettingItem {
+  id: string;
+  subpage: SettingsSubpage;
+  icon: keyof typeof Ionicons.glyphMap;
+  title: string;
+  groupLabel: string;
+  keywords: string;
+}
+
+const SUBPAGE_META: Record<
+  SettingsSubpage,
+  { title: string; icon: keyof typeof Ionicons.glyphMap }
+> = {
+  connection: { title: '连接与电脑管理', icon: 'laptop-outline' },
+  notifications: { title: '推送通知与免打扰', icon: 'notifications-outline' },
+  theme: { title: '主题与外观', icon: 'color-palette-outline' },
+  typography: { title: '字体与排版', icon: 'text-outline' },
+  about: { title: '软件更新与关于', icon: 'shield-checkmark-outline' },
+};
+
+const SEARCHABLE_SETTINGS: SearchableSettingItem[] = [
+  {
+    id: 'conn-host',
+    subpage: 'connection',
+    icon: 'laptop-outline',
+    title: '配对电脑与连接状态',
+    groupLabel: '连接与电脑管理',
+    keywords: '连接 电脑 配对 扫码 切换 重连 局域网 tailscale 解绑 host pair',
+  },
+  {
+    id: 'conn-relay',
+    subpage: 'connection',
+    icon: 'globe-outline',
+    title: '自定义中继地址',
+    groupLabel: '连接与电脑管理',
+    keywords: '中继 地址 relay 服务器 域名 托管',
+  },
+  {
+    id: 'notif-events',
+    subpage: 'notifications',
+    icon: 'notifications-outline',
+    title: '提醒类型（审批 / 完成 / 代码评审）',
+    groupLabel: '推送通知与免打扰',
+    keywords: '通知 推送 提醒 检查点 审批 完成 失败 代码评审',
+  },
+  {
+    id: 'notif-sound',
+    subpage: 'notifications',
+    icon: 'volume-medium-outline',
+    title: '提示音与震动提醒',
+    groupLabel: '推送通知与免打扰',
+    keywords: '声音 提示音 静音 震动 触觉 反馈 测试提醒',
+  },
+  {
+    id: 'notif-dnd',
+    subpage: 'notifications',
+    icon: 'moon-outline',
+    title: '夜间免打扰时段',
+    groupLabel: '推送通知与免打扰',
+    keywords: '免打扰 夜间 勿扰 时段 静音 dnd',
+  },
+  {
+    id: 'theme-all',
+    subpage: 'theme',
+    icon: 'color-palette-outline',
+    title: '主题配色与深浅外观',
+    groupLabel: '主题与外观',
+    keywords: '主题 外观 配色 深色 浅色 暗黑 日间 跟随系统 曜黑 琉璃 theme dark light',
+  },
+  {
+    id: 'typo-font',
+    subpage: 'typography',
+    icon: 'text-outline',
+    title: '全局字体与字号缩放',
+    groupLabel: '字体与排版',
+    keywords: '字体 字号 大小 排版 缩放 黑体 宋体 楷体 阅读 font scale',
+  },
+  {
+    id: 'about-update',
+    subpage: 'about',
+    icon: 'download-outline',
+    title: '检查更新与自动检测',
+    groupLabel: '软件更新与关于',
+    keywords: '更新 升级 版本 下载 安装 自动检测 apk release update',
+  },
+  {
+    id: 'about-fp',
+    subpage: 'about',
+    icon: 'key-outline',
+    title: '版本信息与设备公钥指纹',
+    groupLabel: '软件更新与关于',
+    keywords: '关于 版本 公钥 指纹 加密 设备 about',
+  },
+];
+
 const ROUTE_LABEL: Record<string, string> = {
   lan: '局域网直连',
   tailscale: 'Tailscale 直连',
   relay: '托管中继（端到端加密）',
+};
+
+const ROUTE_SHORT: Record<string, string> = {
+  lan: '局域网',
+  tailscale: 'Tailscale',
+  relay: '中继',
 };
 
 function ThemeSwatchCard({
@@ -97,7 +203,6 @@ function ThemeSwatchCard({
         },
       ]}
     >
-      {/* Miniature live UI preview using the target theme's real palette & glass tokens */}
       <View style={[styles.themePreview, { backgroundColor: item.bg, borderColor: item.glassBorder }]}>
         <LinearGradient
           colors={item.bgGradient}
@@ -111,7 +216,6 @@ function ThemeSwatchCard({
           end={{ x: 0.9, y: 0.7 }}
           style={StyleSheet.absoluteFill}
         />
-        {/* Tiny simulated glass card */}
         <View
           style={[
             styles.miniGlass,
@@ -125,7 +229,6 @@ function ThemeSwatchCard({
             <View style={[styles.miniTitleBar, { backgroundColor: item.text1 }]} />
             <View style={[styles.miniPill, { backgroundColor: item.accent }]} />
           </View>
-          {/* Tiny code / terminal well */}
           <View
             style={[
               styles.miniCodeWell,
@@ -135,7 +238,6 @@ function ThemeSwatchCard({
             <View style={[styles.miniCodeLine, { backgroundColor: item.accent, width: '34%' }]} />
             <View style={[styles.miniCodeLine, { backgroundColor: item.codeBlockText, width: '68%', opacity: 0.72 }]} />
           </View>
-          {/* Semantic status dots */}
           <View style={styles.miniDotsRow}>
             <View style={[styles.miniDot, { backgroundColor: item.accent }]} />
             <View style={[styles.miniDot, { backgroundColor: item.ok }]} />
@@ -170,6 +272,75 @@ function ThemeSwatchCard({
   );
 }
 
+function MenuRow({
+  theme,
+  icon,
+  iconBg,
+  iconColor,
+  title,
+  value,
+  swatchColor,
+  badgeText,
+  showDivider,
+  onPress,
+}: {
+  theme: ThemePalette;
+  icon: keyof typeof Ionicons.glyphMap;
+  iconBg: string;
+  iconColor: string;
+  title: string;
+  value?: string;
+  swatchColor?: string;
+  badgeText?: string;
+  showDivider?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      onPress={() => {
+        Haptics.selectionAsync().catch(() => {});
+        onPress();
+      }}
+      style={({ pressed }) => [
+        styles.menuRow,
+        showDivider && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border },
+        pressed && { backgroundColor: theme.sub },
+      ]}
+    >
+      <View style={[styles.menuIconBox, { backgroundColor: iconBg }]}>
+        <Ionicons name={icon} size={16} color={iconColor} />
+      </View>
+      <Text style={[styles.menuTitle, { color: theme.text1 }]} numberOfLines={1}>
+        {title}
+      </Text>
+      <View style={styles.menuRight}>
+        {badgeText ? (
+          <View
+            style={[
+              styles.menuBadge,
+              { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+            ]}
+          >
+            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
+              {badgeText}
+            </Text>
+          </View>
+        ) : (
+          <>
+            {swatchColor ? <View style={[styles.menuSwatchDot, { backgroundColor: swatchColor }]} /> : null}
+            {value ? (
+              <Text style={[styles.menuValue, { color: theme.text3 }]} numberOfLines={1}>
+                {value}
+              </Text>
+            ) : null}
+          </>
+        )}
+        <Ionicons name="chevron-forward" size={15} color={theme.text3} />
+      </View>
+    </Pressable>
+  );
+}
+
 export function SettingsScreen({
   theme,
   themePref,
@@ -195,9 +366,43 @@ export function SettingsScreen({
   onUnbindHost,
   onReconnect,
 }: SettingsScreenProps) {
+  const [activeSubpage, setActiveSubpage] = useState<SettingsSubpage | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [relayDraft, setRelayDraft] = useState(activeHost?.relayUrl || '');
+  const subAnim = useRef(new Animated.Value(0)).current;
+
   const installed = getInstalledAppVersion();
   const monoSampleFont = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
+
+  useEffect(() => {
+    setRelayDraft(activeHost?.relayUrl || '');
+  }, [activeHost?.hostId, activeHost?.relayUrl]);
+
+  // Smooth horizontal slide-in whenever entering a subpage
+  useEffect(() => {
+    if (!activeSubpage) return;
+    subAnim.setValue(0);
+    Animated.timing(subAnim, {
+      toValue: 1,
+      duration: 175,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [activeSubpage, subAnim]);
+
+  // Android hardware back returns to Settings home first instead of leaving the app
+  useEffect(() => {
+    if (!activeSubpage) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setActiveSubpage(null);
+      return true;
+    });
+    return () => sub.remove();
+  }, [activeSubpage]);
+
+  const openSubpage = (page: SettingsSubpage) => {
+    setActiveSubpage(page);
+  };
 
   const confirmUnbind = () => {
     if (!activeHost) return;
@@ -207,537 +412,790 @@ export function SettingsScreen({
     ]);
   };
 
+  const fontLabel =
+    FONT_PRESET_LIST.find(f => f.id === typography.fontPreset)?.label || '系统黑体';
+
+  const notifSummary = useMemo(() => {
+    const parts: string[] = [];
+    parts.push(notifPrefs.soundEnabled !== false ? '声音开' : '静音');
+    if (notifPrefs.dndStart?.trim() && notifPrefs.dndEnd?.trim()) {
+      parts.push(`免打扰 ${notifPrefs.dndStart.trim()}`);
+    } else {
+      parts.push(notifPrefs.vibrateEnabled !== false ? '震动开' : '震动关');
+    }
+    return parts.join(' · ');
+  }, [notifPrefs]);
+
+  const themeSummary = themePref === 'system' ? `跟随系统 · ${theme.name}` : theme.name;
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SEARCHABLE_SETTINGS.filter(
+      item =>
+        item.title.toLowerCase().includes(q) ||
+        item.groupLabel.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+  }, [searchQuery]);
+
+  const statusDotColor =
+    conn.state === 'connected' ? theme.ok : conn.state === 'connecting' ? theme.warn : theme.text3;
+
+  // ── Subpage View ──────────────────────────────────────────────────────────
+  if (activeSubpage) {
+    const meta = SUBPAGE_META[activeSubpage];
+    return (
+      <Animated.View
+        style={[
+          styles.root,
+          {
+            opacity: subAnim,
+            transform: [
+              {
+                translateX: subAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [20, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
+        {/* Subpage Top Navigation Bar */}
+        <View style={styles.subHeader}>
+          <Pressable
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setActiveSubpage(null);
+            }}
+          >
+            <GlassSurface theme={theme} radius={RADIUS.pill}>
+              <View style={styles.backPill}>
+                <Ionicons name="chevron-back" size={16} color={theme.text1} />
+                <Text style={[styles.backTxt, { color: theme.text1 }]}>设置</Text>
+              </View>
+            </GlassSurface>
+          </Pressable>
+          <Text style={[styles.subTitle, { color: theme.text1 }]} numberOfLines={1}>
+            {meta.title}
+          </Text>
+          <View style={styles.subHeaderRight}>
+            {activeSubpage === 'theme' ? (
+              <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
+                  {theme.name}
+                </Text>
+              </View>
+            ) : activeSubpage === 'typography' ? (
+              <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
+                  {typography.fontScale}%
+                </Text>
+              </View>
+            ) : activeSubpage === 'about' && updateInfo?.hasUpdate ? (
+              <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
+                  v{updateInfo.latestVersion}
+                </Text>
+              </View>
+            ) : activeSubpage === 'about' && updateInfo ? (
+              <View style={[styles.curThemeBadge, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+                <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>已是最新</Text>
+              </View>
+            ) : null}
+          </View>
+        </View>
+
+        <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+          {activeSubpage === 'connection' && (
+            <>
+              <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <View style={styles.cardInner}>
+                  {activeHost ? (
+                    <>
+                      <View style={styles.row}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.itemTitle, { color: theme.text1 }]}>{activeHost.hostName}</Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                            <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
+                            <Text style={{ color: theme.text3, fontSize: 12.5 }}>
+                              {conn.state === 'connected'
+                                ? `${ROUTE_LABEL[conn.routeKind || 'relay']}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`
+                                : conn.state === 'connecting'
+                                  ? '正在连接…'
+                                  : '当前离线'}
+                            </Text>
+                          </View>
+                        </View>
+                        <GlassButton theme={theme} variant="glass" size="sm" label="重连" onPress={onReconnect} />
+                      </View>
+
+                      <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
+
+                      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>自定义中继地址（留空用默认托管中继）</Text>
+                      <View style={styles.relayRow}>
+                        <TextInput
+                          style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                          value={relayDraft}
+                          onChangeText={setRelayDraft}
+                          placeholder="https://www.fengzx.net/starhelm-relay"
+                          placeholderTextColor={theme.text3}
+                          autoCapitalize="none"
+                        />
+                        <GlassButton
+                          theme={theme}
+                          variant="primary"
+                          size="sm"
+                          label="应用"
+                          onPress={() => onUpdateRelayUrl(activeHost.hostId, relayDraft.trim())}
+                        />
+                      </View>
+                    </>
+                  ) : (
+                    <Text style={{ color: theme.text3, fontSize: 13.5 }}>尚未配对任何电脑</Text>
+                  )}
+
+                  <View style={styles.btnRow}>
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="md"
+                      icon="qr-code-outline"
+                      label="扫码配对电脑"
+                      onPress={onOpenPairScanner}
+                      style={{ flex: 1 }}
+                    />
+                    {hosts.length > 1 && (
+                      <GlassButton
+                        theme={theme}
+                        variant="glass"
+                        size="md"
+                        label={`切换电脑 (${hosts.length})`}
+                        onPress={onOpenHostSwitcher}
+                        style={{ flex: 1 }}
+                      />
+                    )}
+                  </View>
+                </View>
+              </GlassSurface>
+
+              {activeHost && (
+                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                  <Pressable style={styles.dangerRow} onPress={confirmUnbind}>
+                    <Ionicons name="unlink-outline" size={16} color={theme.err} />
+                    <Text style={{ color: theme.err, fontSize: 14, fontWeight: '600' }}>解绑当前电脑</Text>
+                  </Pressable>
+                </GlassSurface>
+              )}
+            </>
+          )}
+
+          {activeSubpage === 'notifications' && (
+            <>
+              <Text style={[styles.groupLabel, { color: theme.text3 }]}>提醒范围</Text>
+              <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <View style={styles.cardInnerCompact}>
+                  <View style={[styles.swRowItem, { borderBottomColor: theme.border }]}>
+                    <Text style={[styles.swLbl, { color: theme.text1 }]}>检查点待审批提醒</Text>
+                    <Switch
+                      value={notifPrefs.notifyCheckpoint}
+                      onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyCheckpoint: v })}
+                      trackColor={{ false: theme.sub, true: theme.accent }}
+                      thumbColor={notifPrefs.notifyCheckpoint ? theme.accentFg : theme.text3}
+                    />
+                  </View>
+
+                  <View style={[styles.swRowItem, { borderBottomColor: theme.border }]}>
+                    <Text style={[styles.swLbl, { color: theme.text1 }]}>任务完成 / 失败提醒</Text>
+                    <Switch
+                      value={notifPrefs.notifyDone}
+                      onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyDone: v })}
+                      trackColor={{ false: theme.sub, true: theme.accent }}
+                      thumbColor={notifPrefs.notifyDone ? theme.accentFg : theme.text3}
+                    />
+                  </View>
+
+                  <View style={styles.swRowItemLast}>
+                    <Text style={[styles.swLbl, { color: theme.text1 }]}>代码评审待确认提醒</Text>
+                    <Switch
+                      value={notifPrefs.notifyCodeReview}
+                      onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyCodeReview: v })}
+                      trackColor={{ false: theme.sub, true: theme.accent }}
+                      thumbColor={notifPrefs.notifyCodeReview ? theme.accentFg : theme.text3}
+                    />
+                  </View>
+                </View>
+              </GlassSurface>
+
+              <Text style={[styles.groupLabel, { color: theme.text3 }]}>提示方式与免打扰</Text>
+              <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <View style={styles.cardInner}>
+                  <View style={styles.swRow}>
+                    <Text style={[styles.swLbl, { color: theme.text1 }]}>通知提示音</Text>
+                    <Switch
+                      value={notifPrefs.soundEnabled !== false}
+                      onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, soundEnabled: v })}
+                      trackColor={{ false: theme.sub, true: theme.accent }}
+                      thumbColor={notifPrefs.soundEnabled !== false ? theme.accentFg : theme.text3}
+                    />
+                  </View>
+
+                  <View style={styles.swRow}>
+                    <Text style={[styles.swLbl, { color: theme.text1 }]}>震动与触觉提醒</Text>
+                    <Switch
+                      value={notifPrefs.vibrateEnabled !== false}
+                      onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, vibrateEnabled: v })}
+                      trackColor={{ false: theme.sub, true: theme.accent }}
+                      thumbColor={notifPrefs.vibrateEnabled !== false ? theme.accentFg : theme.text3}
+                    />
+                  </View>
+
+                  <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
+
+                  <Text style={[styles.fieldLbl, { color: theme.text3 }]}>夜间免打扰时段（HH:MM，留空关闭）</Text>
+                  <View style={styles.dndRow}>
+                    <TextInput
+                      style={[styles.dndInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                      value={notifPrefs.dndStart}
+                      onChangeText={v => onUpdateNotifPrefs({ ...notifPrefs, dndStart: v })}
+                      placeholder="23:00"
+                      placeholderTextColor={theme.text3}
+                    />
+                    <Text style={{ color: theme.text3 }}>至</Text>
+                    <TextInput
+                      style={[styles.dndInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                      value={notifPrefs.dndEnd}
+                      onChangeText={v => onUpdateNotifPrefs({ ...notifPrefs, dndEnd: v })}
+                      placeholder="08:00"
+                      placeholderTextColor={theme.text3}
+                    />
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="sm"
+                      icon="notifications-outline"
+                      label="测试提醒"
+                      onPress={async () => {
+                        const ok = await triggerLocalAlertNotification({
+                          title: '星舵测试提醒',
+                          body: '通知横幅、提示音与震动已正常工作',
+                          prefs: notifPrefs,
+                          ignoreDnd: true,
+                        });
+                        if (!ok) {
+                          Alert.alert('未获得通知权限', '请在系统设置中允许星舵发送通知与提示音。');
+                        }
+                      }}
+                    />
+                  </View>
+                </View>
+              </GlassSurface>
+            </>
+          )}
+
+          {activeSubpage === 'theme' && (
+            <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <View style={styles.cardInner}>
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    onChangeTheme('system');
+                  }}
+                  style={[
+                    styles.sysRow,
+                    {
+                      backgroundColor: themePref === 'system' ? theme.accentSoft : theme.sub,
+                      borderColor: themePref === 'system' ? theme.accent : theme.border,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name="phone-portrait-outline"
+                    size={15}
+                    color={themePref === 'system' ? theme.accent : theme.text2}
+                  />
+                  <Text
+                    style={{
+                      flex: 1,
+                      color: themePref === 'system' ? theme.accent : theme.text1,
+                      fontSize: 13.5,
+                      fontWeight: '600',
+                    }}
+                  >
+                    跟随系统自动切换
+                  </Text>
+                  <Text style={{ color: theme.text3, fontSize: 11.5 }}>星曜曜黑 / 晨雾琉璃</Text>
+                  {themePref === 'system' && (
+                    <Ionicons name="checkmark-circle" size={16} color={theme.accent} />
+                  )}
+                </Pressable>
+
+                <View style={styles.themeGroup}>
+                  <View style={styles.themeGroupHead}>
+                    <Ionicons name="moon-outline" size={12.5} color={theme.text3} />
+                    <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
+                      深色主题（{DARK_THEME_LIST.length}）
+                    </Text>
+                  </View>
+                  <View style={styles.themeGrid}>
+                    {DARK_THEME_LIST.map(item => {
+                      const selected =
+                        themePref === item.id || (themePref === 'dark' && item.id === 'obsidian');
+                      return (
+                        <ThemeSwatchCard
+                          key={item.id}
+                          item={item}
+                          currentTheme={theme}
+                          selected={selected}
+                          onSelect={() => onChangeTheme(item.id)}
+                        />
+                      );
+                    })}
+                  </View>
+                </View>
+
+                <View style={styles.themeGroup}>
+                  <View style={styles.themeGroupHead}>
+                    <Ionicons name="sunny-outline" size={13} color={theme.text3} />
+                    <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
+                      浅色主题（{LIGHT_THEME_LIST.length}）
+                    </Text>
+                  </View>
+                  <View style={styles.themeGrid}>
+                    {LIGHT_THEME_LIST.map(item => {
+                      const selected =
+                        themePref === item.id || (themePref === 'light' && item.id === 'frost_glass');
+                      return (
+                        <ThemeSwatchCard
+                          key={item.id}
+                          item={item}
+                          currentTheme={theme}
+                          selected={selected}
+                          onSelect={() => onChangeTheme(item.id)}
+                        />
+                      );
+                    })}
+                  </View>
+                </View>
+              </View>
+            </GlassSurface>
+          )}
+
+          {activeSubpage === 'typography' && (
+            <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <View style={styles.cardInner}>
+                <Text style={[styles.fieldLbl, { color: theme.text3, marginTop: 0 }]}>全局字体</Text>
+                <View style={styles.fontGrid}>
+                  {FONT_PRESET_LIST.map(fp => {
+                    const active = typography.fontPreset === fp.id;
+                    const specimenFamily = resolvePlatformFontFamily(fp.id, Platform.OS);
+                    return (
+                      <Pressable
+                        key={fp.id}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          onChangeTypography({ ...typography, fontPreset: fp.id });
+                        }}
+                        style={({ pressed }) => [
+                          styles.fontCard,
+                          {
+                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                            borderColor: active ? theme.accent : theme.border,
+                            borderWidth: active ? 1.5 : 1,
+                            opacity: pressed ? 0.88 : 1,
+                          },
+                        ]}
+                      >
+                        <View style={styles.fontCardTop}>
+                          <Text
+                            {...({ __skipTypography: true } as object)}
+                            style={{
+                              color: active ? theme.accent : theme.text1,
+                              fontSize: 13.5,
+                              fontWeight: '700',
+                              fontFamily: specimenFamily,
+                            }}
+                            numberOfLines={1}
+                          >
+                            {fp.label}
+                          </Text>
+                          {active && <Ionicons name="checkmark-circle" size={14} color={theme.accent} />}
+                        </View>
+                        <Text
+                          {...({ __skipTypography: true } as object)}
+                          style={{
+                            color: theme.text2,
+                            fontSize: 12,
+                            fontFamily: specimenFamily,
+                            marginTop: 2,
+                          }}
+                          numberOfLines={1}
+                        >
+                          {fp.sample}
+                        </Text>
+                        <Text style={{ color: theme.text3, fontSize: 10.5 }} numberOfLines={1}>
+                          {fp.tagline}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <Text style={[styles.fieldLbl, { color: theme.text3 }]}>字号缩放</Text>
+                <View style={[styles.segTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                  {FONT_SCALE_LIST.map(sc => {
+                    const active = typography.fontScale === sc.value;
+                    return (
+                      <Pressable
+                        key={sc.value}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          onChangeTypography({ ...typography, fontScale: sc.value });
+                        }}
+                        style={[
+                          styles.segPill,
+                          active && {
+                            backgroundColor: theme.accentSoft,
+                            borderColor: theme.accentBorder,
+                            borderWidth: StyleSheet.hairlineWidth,
+                          },
+                        ]}
+                      >
+                        <Text
+                          {...({ __skipTypography: true } as object)}
+                          style={{
+                            color: active ? theme.accent : theme.text2,
+                            fontSize: 12,
+                            fontWeight: active ? '700' : '500',
+                          }}
+                          numberOfLines={1}
+                        >
+                          {sc.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <View style={[styles.typoPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                  <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '700', lineHeight: 20 }}>
+                    排查 OONA 生产包刷不出新帖子
+                  </Text>
+                  <Text style={{ color: theme.text2, fontSize: 12.5, lineHeight: 19, marginTop: 3 }}>
+                    中文、English 与{' '}
+                    <Text
+                      style={{
+                        fontFamily: monoSampleFont,
+                        backgroundColor: theme.codeBg,
+                        color: theme.codeText,
+                        fontSize: 12,
+                      }}
+                    >
+                      recommendFeed()
+                    </Text>{' '}
+                    实时联动缩放。
+                  </Text>
+                </View>
+              </View>
+            </GlassSurface>
+          )}
+
+          {activeSubpage === 'about' && (
+            <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <View style={styles.cardInner}>
+                <View style={styles.aboutHero}>
+                  <StarHelmLogo theme={theme} size={46} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>星舵 StarHelm Mobile</Text>
+                    <Text style={{ color: theme.text3, fontSize: 12.5, marginTop: 2 }}>
+                      {`v${installed.version} (build ${installed.buildCode}) · 端到端加密`}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.swRow}>
+                  <Text style={[styles.swLbl, { color: theme.text1 }]}>启动时自动检测更新</Text>
+                  <Switch
+                    value={updatePrefs.autoCheck}
+                    onValueChange={v => onChangeUpdatePrefs({ ...updatePrefs, autoCheck: v })}
+                    trackColor={{ false: theme.sub, true: theme.accent }}
+                    thumbColor={updatePrefs.autoCheck ? theme.accentFg : theme.text3}
+                  />
+                </View>
+
+                {updateInfo?.hasUpdate && (
+                  <View style={[styles.updateHintBar, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                    <Ionicons name="sparkles-outline" size={15} color={theme.accent} />
+                    <Text style={{ color: theme.text1, fontSize: 12.5, flex: 1, fontWeight: '600' }}>
+                      {`检测到 v${updateInfo.latestVersion}${updateInfo.assetSize ? `（${formatBytes(updateInfo.assetSize)}）` : ''}，可一键下载覆盖安装`}
+                    </Text>
+                  </View>
+                )}
+
+                {!!updateError && (
+                  <Text style={{ color: theme.err, fontSize: 12, lineHeight: 17 }}>{updateError}</Text>
+                )}
+
+                <View style={styles.btnRow}>
+                  {updateInfo?.hasUpdate ? (
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="md"
+                      icon="download-outline"
+                      label={`一键更新 v${updateInfo.latestVersion}`}
+                      onPress={onOpenUpdateModal}
+                      style={{ flex: 1 }}
+                    />
+                  ) : (
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="md"
+                      icon="refresh-outline"
+                      label={checkingUpdate ? '正在检查…' : '检查更新'}
+                      disabled={checkingUpdate}
+                      onPress={onCheckUpdate}
+                      style={{ flex: 1 }}
+                    />
+                  )}
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="md"
+                    icon="open-outline"
+                    label={updateInfo?.hasUpdate ? '重查' : '发布页'}
+                    disabled={checkingUpdate}
+                    onPress={() => {
+                      if (updateInfo?.hasUpdate) {
+                        onCheckUpdate();
+                      } else {
+                        void Linking.openURL(updateInfo?.releaseUrl || RELEASES_PAGE_URL);
+                      }
+                    }}
+                  />
+                </View>
+
+                <View style={[styles.kvRow, { borderTopColor: theme.border }]}>
+                  <Text style={{ color: theme.text3, fontSize: 12.5 }}>设备公钥指纹</Text>
+                  <Text style={{ color: theme.text2, fontSize: 12, fontFamily: 'monospace' }} selectable>
+                    {devicePubFingerprint.slice(0, 16)}…{devicePubFingerprint.slice(-8)}
+                  </Text>
+                </View>
+              </View>
+            </GlassSurface>
+          )}
+        </ScrollView>
+      </Animated.View>
+    );
+  }
+
+  // ── Home View (Compact 1-screen grouped menu + instant search) ────────────
   return (
     <View style={styles.root}>
       <View style={styles.header}>
         <Text style={[styles.title, { color: theme.text1 }]}>设置</Text>
       </View>
 
-      <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
-        {/* 1. 连接与电脑管理 */}
-        <GlassSurface theme={theme} radius={RADIUS.lg}>
-          <View style={styles.cardInner}>
-            <View style={styles.secHeader}>
-              <Ionicons name="laptop-outline" size={16} color={theme.accent} />
-              <Text style={[styles.secTitle, { color: theme.text2 }]}>连接与电脑管理</Text>
-            </View>
+      {/* Instant Settings Search */}
+      <View style={styles.searchWrap}>
+        <GlassSurface theme={theme} radius={RADIUS.md}>
+          <View style={styles.searchRow}>
+            <Ionicons name="search-outline" size={15} color={theme.text3} />
+            <TextInput
+              style={[styles.searchInput, { color: theme.text1 }]}
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              placeholder="搜索设置（连接、通知、主题、字体、更新…）"
+              placeholderTextColor={theme.text3}
+              returnKeyType="search"
+            />
+            {searchQuery ? (
+              <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+                <Ionicons name="close-circle" size={15} color={theme.text3} />
+              </Pressable>
+            ) : null}
+          </View>
+        </GlassSurface>
+      </View>
 
-            {activeHost ? (
-              <>
-                <View style={styles.row}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.itemTitle, { color: theme.text1 }]}>{activeHost.hostName}</Text>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 3 }}>
-                      <View
-                        style={[
-                          styles.statusDot,
-                          {
-                            backgroundColor:
-                              conn.state === 'connected'
-                                ? theme.ok
-                                : conn.state === 'connecting'
-                                  ? theme.warn
-                                  : theme.text3,
-                          },
-                        ]}
-                      />
-                      <Text style={{ color: theme.text3, fontSize: 12.5 }}>
-                        {conn.state === 'connected'
-                          ? `${ROUTE_LABEL[conn.routeKind || 'relay']}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`
-                          : conn.state === 'connecting'
-                            ? '正在连接…'
-                            : '当前离线'}
+      <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        {searchQuery.trim().length > 0 ? (
+          searchResults.length > 0 ? (
+            <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <View style={styles.menuGroupInner}>
+                {searchResults.map((item, idx) => (
+                  <Pressable
+                    key={item.id}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      openSubpage(item.subpage);
+                    }}
+                    style={({ pressed }) => [
+                      styles.searchHitRow,
+                      idx < searchResults.length - 1 && {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: theme.border,
+                      },
+                      pressed && { backgroundColor: theme.sub },
+                    ]}
+                  >
+                    <View style={[styles.menuIconBox, { backgroundColor: theme.accentSoft }]}>
+                      <Ionicons name={item.icon} size={15} color={theme.accent} />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[styles.menuTitle, { color: theme.text1 }]} numberOfLines={1}>
+                        {item.title}
+                      </Text>
+                      <Text style={{ color: theme.text3, fontSize: 11.5, marginTop: 1 }} numberOfLines={1}>
+                        {item.groupLabel}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={15} color={theme.text3} />
+                  </Pressable>
+                ))}
+              </View>
+            </GlassSurface>
+          ) : (
+            <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <View style={styles.emptySearch}>
+                <Ionicons name="search-outline" size={22} color={theme.text3} />
+                <Text style={{ color: theme.text3, fontSize: 13.5 }}>未找到匹配的设置项</Text>
+              </View>
+            </GlassSurface>
+          )
+        ) : (
+          <>
+            {/* Compact Live Host Status Card */}
+            <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+              <View style={styles.hostHeroRow}>
+                <Pressable
+                  style={styles.hostHeroMain}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    openSubpage('connection');
+                  }}
+                >
+                  <View style={[styles.hostHeroIcon, { backgroundColor: theme.accentSoft }]}>
+                    <Ionicons name="desktop-outline" size={18} color={theme.accent} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[styles.hostHeroName, { color: theme.text1 }]} numberOfLines={1}>
+                      {activeHost?.hostName || '尚未配对电脑'}
+                    </Text>
+                    <View style={styles.hostHeroSubRow}>
+                      <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
+                      <Text style={{ color: theme.text3, fontSize: 12 }} numberOfLines={1}>
+                        {activeHost
+                          ? conn.state === 'connected'
+                            ? `${ROUTE_SHORT[conn.routeKind || 'relay']}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`
+                            : conn.state === 'connecting'
+                              ? '正在连接…'
+                              : '当前离线'
+                          : '点击扫码连接桌面端'}
                       </Text>
                     </View>
                   </View>
-                  <GlassButton theme={theme} variant="glass" size="sm" label="重连" onPress={onReconnect} />
-                </View>
-
-                <Text style={[styles.fieldLbl, { color: theme.text3 }]}>自定义中继地址（留空用默认托管中继）</Text>
-                <View style={styles.relayRow}>
-                  <TextInput
-                    style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                    value={relayDraft}
-                    onChangeText={setRelayDraft}
-                    placeholder="https://www.fengzx.net/starhelm-relay"
-                    placeholderTextColor={theme.text3}
-                    autoCapitalize="none"
+                </Pressable>
+                {activeHost ? (
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    label="重连"
+                    onPress={onReconnect}
                   />
+                ) : (
                   <GlassButton
                     theme={theme}
                     variant="primary"
                     size="sm"
-                    label="应用"
-                    onPress={() => onUpdateRelayUrl(activeHost.hostId, relayDraft.trim())}
+                    icon="qr-code-outline"
+                    label="配对"
+                    onPress={onOpenPairScanner}
+                  />
+                )}
+              </View>
+            </GlassSurface>
+
+            {/* Group 1: 连接与提醒 */}
+            <View style={styles.groupBlock}>
+              <Text style={[styles.groupLabel, { color: theme.text3 }]}>连接与提醒</Text>
+              <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <View style={styles.menuGroupInner}>
+                  <MenuRow
+                    theme={theme}
+                    icon="laptop-outline"
+                    iconBg={theme.accentSoft}
+                    iconColor={theme.accent}
+                    title="连接与电脑管理"
+                    value={hosts.length > 0 ? `已配对 ${hosts.length} 台` : '未配对'}
+                    showDivider
+                    onPress={() => openSubpage('connection')}
+                  />
+                  <MenuRow
+                    theme={theme}
+                    icon="notifications-outline"
+                    iconBg={theme.warnSoft}
+                    iconColor={theme.warn}
+                    title="推送通知与免打扰"
+                    value={notifSummary}
+                    onPress={() => openSubpage('notifications')}
                   />
                 </View>
-              </>
-            ) : (
-              <Text style={{ color: theme.text3, fontSize: 13.5 }}>尚未配对任何电脑</Text>
-            )}
-
-            <View style={styles.btnRow}>
-              <GlassButton
-                theme={theme}
-                variant="primary"
-                size="md"
-                icon="qr-code-outline"
-                label="扫码配对电脑"
-                onPress={onOpenPairScanner}
-                style={{ flex: 1 }}
-              />
-              {hosts.length > 1 && (
-                <GlassButton
-                  theme={theme}
-                  variant="glass"
-                  size="md"
-                  label={`切换电脑 (${hosts.length})`}
-                  onPress={onOpenHostSwitcher}
-                  style={{ flex: 1 }}
-                />
-              )}
+              </GlassSurface>
             </View>
 
-            {activeHost && (
-              <Pressable style={styles.unbindBtn} onPress={confirmUnbind}>
-                <Text style={{ color: theme.err, fontSize: 13, fontWeight: '600' }}>解绑当前电脑</Text>
-              </Pressable>
-            )}
-          </View>
-        </GlassSurface>
-
-        {/* 2. 推送通知与免打扰 */}
-        <GlassSurface theme={theme} radius={RADIUS.lg}>
-          <View style={styles.cardInner}>
-            <View style={styles.secHeader}>
-              <Ionicons name="notifications-outline" size={16} color={theme.accent} />
-              <Text style={[styles.secTitle, { color: theme.text2 }]}>推送通知与免打扰</Text>
-            </View>
-
-            <View style={styles.swRow}>
-              <Text style={[styles.swLbl, { color: theme.text1 }]}>检查点待审批提醒</Text>
-              <Switch
-                value={notifPrefs.notifyCheckpoint}
-                onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyCheckpoint: v })}
-                trackColor={{ false: theme.sub, true: theme.accent }}
-                thumbColor={notifPrefs.notifyCheckpoint ? theme.accentFg : theme.text3}
-              />
-            </View>
-
-            <View style={styles.swRow}>
-              <Text style={[styles.swLbl, { color: theme.text1 }]}>任务完成 / 失败提醒</Text>
-              <Switch
-                value={notifPrefs.notifyDone}
-                onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyDone: v })}
-                trackColor={{ false: theme.sub, true: theme.accent }}
-                thumbColor={notifPrefs.notifyDone ? theme.accentFg : theme.text3}
-              />
-            </View>
-
-            <View style={styles.swRow}>
-              <Text style={[styles.swLbl, { color: theme.text1 }]}>代码评审待确认提醒</Text>
-              <Switch
-                value={notifPrefs.notifyCodeReview}
-                onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyCodeReview: v })}
-                trackColor={{ false: theme.sub, true: theme.accent }}
-                thumbColor={notifPrefs.notifyCodeReview ? theme.accentFg : theme.text3}
-              />
-            </View>
-
-            <View style={styles.swRow}>
-              <Text style={[styles.swLbl, { color: theme.text1 }]}>通知提示音</Text>
-              <Switch
-                value={notifPrefs.soundEnabled !== false}
-                onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, soundEnabled: v })}
-                trackColor={{ false: theme.sub, true: theme.accent }}
-                thumbColor={notifPrefs.soundEnabled !== false ? theme.accentFg : theme.text3}
-              />
-            </View>
-
-            <View style={styles.swRow}>
-              <Text style={[styles.swLbl, { color: theme.text1 }]}>震动与触觉提醒</Text>
-              <Switch
-                value={notifPrefs.vibrateEnabled !== false}
-                onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, vibrateEnabled: v })}
-                trackColor={{ false: theme.sub, true: theme.accent }}
-                thumbColor={notifPrefs.vibrateEnabled !== false ? theme.accentFg : theme.text3}
-              />
-            </View>
-
-            <Text style={[styles.fieldLbl, { color: theme.text3 }]}>夜间免打扰时段（HH:MM，留空关闭）</Text>
-            <View style={styles.dndRow}>
-              <TextInput
-                style={[styles.dndInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                value={notifPrefs.dndStart}
-                onChangeText={v => onUpdateNotifPrefs({ ...notifPrefs, dndStart: v })}
-                placeholder="23:00"
-                placeholderTextColor={theme.text3}
-              />
-              <Text style={{ color: theme.text3 }}>至</Text>
-              <TextInput
-                style={[styles.dndInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                value={notifPrefs.dndEnd}
-                onChangeText={v => onUpdateNotifPrefs({ ...notifPrefs, dndEnd: v })}
-                placeholder="08:00"
-                placeholderTextColor={theme.text3}
-              />
-              <GlassButton
-                theme={theme}
-                variant="glass"
-                size="sm"
-                icon="notifications-outline"
-                label="测试提醒"
-                onPress={async () => {
-                  const ok = await triggerLocalAlertNotification({
-                    title: '星舵测试提醒',
-                    body: '通知横幅、提示音与震动已正常工作',
-                    prefs: notifPrefs,
-                    ignoreDnd: true,
-                  });
-                  if (!ok) {
-                    Alert.alert('未获得通知权限', '请在系统设置中允许星舵发送通知与提示音。');
-                  }
-                }}
-              />
-            </View>
-          </View>
-        </GlassSurface>
-
-        {/* 3. 主题与外观 */}
-        <GlassSurface theme={theme} radius={RADIUS.lg}>
-          <View style={styles.cardInner}>
-            <View style={styles.secHeaderBetween}>
-              <View style={styles.secHeader}>
-                <Ionicons name="color-palette-outline" size={16} color={theme.accent} />
-                <Text style={[styles.secTitle, { color: theme.text2 }]}>主题与外观</Text>
-              </View>
-              <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
-                  {themePref === 'system' ? `系统 · ${theme.name}` : theme.name}
-                </Text>
-              </View>
-            </View>
-
-            {/* 跟随系统快捷项 */}
-            <Pressable
-              onPress={() => {
-                Haptics.selectionAsync().catch(() => {});
-                onChangeTheme('system');
-              }}
-              style={[
-                styles.sysRow,
-                {
-                  backgroundColor: themePref === 'system' ? theme.accentSoft : theme.sub,
-                  borderColor: themePref === 'system' ? theme.accent : theme.border,
-                },
-              ]}
-            >
-              <Ionicons
-                name="phone-portrait-outline"
-                size={15}
-                color={themePref === 'system' ? theme.accent : theme.text2}
-              />
-              <Text
-                style={{
-                  flex: 1,
-                  color: themePref === 'system' ? theme.accent : theme.text1,
-                  fontSize: 13.5,
-                  fontWeight: '600',
-                }}
-              >
-                跟随系统自动切换
-              </Text>
-              <Text style={{ color: theme.text3, fontSize: 11.5 }}>星曜曜黑 / 晨雾琉璃</Text>
-              {themePref === 'system' && (
-                <Ionicons name="checkmark-circle" size={16} color={theme.accent} />
-              )}
-            </Pressable>
-
-            {/* 深色主题画廊 */}
-            <View style={styles.themeGroup}>
-              <View style={styles.themeGroupHead}>
-                <Ionicons name="moon-outline" size={12.5} color={theme.text3} />
-                <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
-                  深色主题（{DARK_THEME_LIST.length}）
-                </Text>
-              </View>
-              <View style={styles.themeGrid}>
-                {DARK_THEME_LIST.map(item => {
-                  const selected =
-                    themePref === item.id || (themePref === 'dark' && item.id === 'obsidian');
-                  return (
-                    <ThemeSwatchCard
-                      key={item.id}
-                      item={item}
-                      currentTheme={theme}
-                      selected={selected}
-                      onSelect={() => onChangeTheme(item.id)}
-                    />
-                  );
-                })}
-              </View>
-            </View>
-
-            {/* 浅色主题画廊 */}
-            <View style={styles.themeGroup}>
-              <View style={styles.themeGroupHead}>
-                <Ionicons name="sunny-outline" size={13} color={theme.text3} />
-                <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
-                  浅色主题（{LIGHT_THEME_LIST.length}）
-                </Text>
-              </View>
-              <View style={styles.themeGrid}>
-                {LIGHT_THEME_LIST.map(item => {
-                  const selected =
-                    themePref === item.id || (themePref === 'light' && item.id === 'frost_glass');
-                  return (
-                    <ThemeSwatchCard
-                      key={item.id}
-                      item={item}
-                      currentTheme={theme}
-                      selected={selected}
-                      onSelect={() => onChangeTheme(item.id)}
-                    />
-                  );
-                })}
-              </View>
-            </View>
-          </View>
-        </GlassSurface>
-
-        {/* 4. 字体与排版（对齐桌面端） */}
-        <GlassSurface theme={theme} radius={RADIUS.lg}>
-          <View style={styles.cardInner}>
-            <View style={styles.secHeaderBetween}>
-              <View style={styles.secHeader}>
-                <Ionicons name="text-outline" size={16} color={theme.accent} />
-                <Text style={[styles.secTitle, { color: theme.text2 }]}>字体与排版</Text>
-              </View>
-              <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
-                  {FONT_PRESET_LIST.find(f => f.id === typography.fontPreset)?.label || '系统黑体'} · {typography.fontScale}%
-                </Text>
-              </View>
-            </View>
-
-            <Text style={[styles.fieldLbl, { color: theme.text3 }]}>全局字体</Text>
-            <View style={styles.fontGrid}>
-              {FONT_PRESET_LIST.map(fp => {
-                const active = typography.fontPreset === fp.id;
-                const specimenFamily = resolvePlatformFontFamily(fp.id, Platform.OS);
-                return (
-                  <Pressable
-                    key={fp.id}
-                    onPress={() => {
-                      Haptics.selectionAsync().catch(() => {});
-                      onChangeTypography({ ...typography, fontPreset: fp.id });
-                    }}
-                    style={({ pressed }) => [
-                      styles.fontCard,
-                      {
-                        backgroundColor: active ? theme.accentSoft : theme.sub,
-                        borderColor: active ? theme.accent : theme.border,
-                        borderWidth: active ? 1.5 : 1,
-                        opacity: pressed ? 0.88 : 1,
-                      },
-                    ]}
-                  >
-                    <View style={styles.fontCardTop}>
-                      <Text
-                        {...({ __skipTypography: true } as object)}
-                        style={{
-                          color: active ? theme.accent : theme.text1,
-                          fontSize: 13.5,
-                          fontWeight: '700',
-                          fontFamily: specimenFamily,
-                        }}
-                        numberOfLines={1}
-                      >
-                        {fp.label}
-                      </Text>
-                      {active && <Ionicons name="checkmark-circle" size={14} color={theme.accent} />}
-                    </View>
-                    <Text
-                      {...({ __skipTypography: true } as object)}
-                      style={{
-                        color: theme.text2,
-                        fontSize: 12,
-                        fontFamily: specimenFamily,
-                        marginTop: 2,
-                      }}
-                      numberOfLines={1}
-                    >
-                      {fp.sample}
-                    </Text>
-                    <Text style={{ color: theme.text3, fontSize: 10.5 }} numberOfLines={1}>
-                      {fp.tagline}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            <Text style={[styles.fieldLbl, { color: theme.text3 }]}>字号缩放</Text>
-            <View style={[styles.segTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-              {FONT_SCALE_LIST.map(sc => {
-                const active = typography.fontScale === sc.value;
-                return (
-                  <Pressable
-                    key={sc.value}
-                    onPress={() => {
-                      Haptics.selectionAsync().catch(() => {});
-                      onChangeTypography({ ...typography, fontScale: sc.value });
-                    }}
-                    style={[
-                      styles.segPill,
-                      active && {
-                        backgroundColor: theme.accentSoft,
-                        borderColor: theme.accentBorder,
-                        borderWidth: StyleSheet.hairlineWidth,
-                      },
-                    ]}
-                  >
-                    <Text
-                      {...({ __skipTypography: true } as object)}
-                      style={{
-                        color: active ? theme.accent : theme.text2,
-                        fontSize: 12,
-                        fontWeight: active ? '700' : '500',
-                      }}
-                      numberOfLines={1}
-                    >
-                      {sc.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* Live Typography Preview */}
-            <View style={[styles.typoPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-              <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '700', lineHeight: 20 }}>
-                排查 OONA 生产包刷不出新帖子
-              </Text>
-              <Text style={{ color: theme.text2, fontSize: 12.5, lineHeight: 19, marginTop: 3 }}>
-                中文、English 与{' '}
-                <Text
-                  style={{
-                    fontFamily: monoSampleFont,
-                    backgroundColor: theme.codeBg,
-                    color: theme.codeText,
-                    fontSize: 12,
-                  }}
-                >
-                  recommendFeed()
-                </Text>{' '}
-                实时联动缩放。
-              </Text>
-            </View>
-          </View>
-        </GlassSurface>
-
-        {/* 5. 软件更新与关于 */}
-        <GlassSurface theme={theme} radius={RADIUS.lg}>
-          <View style={styles.cardInner}>
-            <View style={styles.secHeaderBetween}>
-              <View style={styles.secHeader}>
-                <Ionicons name="shield-checkmark-outline" size={16} color={theme.accent} />
-                <Text style={[styles.secTitle, { color: theme.text2 }]}>软件更新与关于</Text>
-              </View>
-              {updateInfo?.hasUpdate ? (
-                <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                  <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
-                    新版本 v{updateInfo.latestVersion}
-                  </Text>
+            {/* Group 2: 外观与阅读 */}
+            <View style={styles.groupBlock}>
+              <Text style={[styles.groupLabel, { color: theme.text3 }]}>外观与阅读</Text>
+              <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <View style={styles.menuGroupInner}>
+                  <MenuRow
+                    theme={theme}
+                    icon="color-palette-outline"
+                    iconBg={theme.accentSoft}
+                    iconColor={theme.accent}
+                    title="主题与外观"
+                    value={themeSummary}
+                    swatchColor={theme.accent}
+                    showDivider
+                    onPress={() => openSubpage('theme')}
+                  />
+                  <MenuRow
+                    theme={theme}
+                    icon="text-outline"
+                    iconBg={theme.okSoft}
+                    iconColor={theme.ok}
+                    title="字体与排版"
+                    value={`${fontLabel} · ${typography.fontScale}%`}
+                    onPress={() => openSubpage('typography')}
+                  />
                 </View>
-              ) : updateInfo ? (
-                <View style={[styles.curThemeBadge, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
-                  <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>已是最新</Text>
+              </GlassSurface>
+            </View>
+
+            {/* Group 3: 系统与更新 */}
+            <View style={styles.groupBlock}>
+              <Text style={[styles.groupLabel, { color: theme.text3 }]}>系统与更新</Text>
+              <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <View style={styles.menuGroupInner}>
+                  <MenuRow
+                    theme={theme}
+                    icon="shield-checkmark-outline"
+                    iconBg={updateInfo?.hasUpdate ? theme.accentSoft : theme.sub}
+                    iconColor={updateInfo?.hasUpdate ? theme.accent : theme.text2}
+                    title="软件更新与关于"
+                    value={`v${installed.version}`}
+                    badgeText={updateInfo?.hasUpdate ? `新版本 v${updateInfo.latestVersion}` : undefined}
+                    onPress={() => openSubpage('about')}
+                  />
                 </View>
-              ) : null}
+              </GlassSurface>
             </View>
-
-            <View style={styles.aboutHero}>
-              <StarHelmLogo theme={theme} size={46} />
-              <View style={{ flex: 1 }}>
-                <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>星舵 StarHelm Mobile</Text>
-                <Text style={{ color: theme.text3, fontSize: 12.5, marginTop: 2 }}>
-                  {`v${installed.version} (build ${installed.buildCode}) · 端到端加密`}
-                </Text>
-              </View>
-            </View>
-
-            <View style={styles.swRow}>
-              <Text style={[styles.swLbl, { color: theme.text1 }]}>启动时自动检测更新</Text>
-              <Switch
-                value={updatePrefs.autoCheck}
-                onValueChange={v => onChangeUpdatePrefs({ ...updatePrefs, autoCheck: v })}
-                trackColor={{ false: theme.sub, true: theme.accent }}
-                thumbColor={updatePrefs.autoCheck ? theme.accentFg : theme.text3}
-              />
-            </View>
-
-            {updateInfo?.hasUpdate && (
-              <View style={[styles.updateHintBar, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                <Ionicons name="sparkles-outline" size={15} color={theme.accent} />
-                <Text style={{ color: theme.text1, fontSize: 12.5, flex: 1, fontWeight: '600' }}>
-                  {`检测到 v${updateInfo.latestVersion}${updateInfo.assetSize ? `（${formatBytes(updateInfo.assetSize)}）` : ''}，可一键下载覆盖安装`}
-                </Text>
-              </View>
-            )}
-
-            {!!updateError && (
-              <Text style={{ color: theme.err, fontSize: 12, lineHeight: 17 }}>{updateError}</Text>
-            )}
-
-            <View style={styles.btnRow}>
-              {updateInfo?.hasUpdate ? (
-                <GlassButton
-                  theme={theme}
-                  variant="primary"
-                  size="md"
-                  icon="download-outline"
-                  label={`一键更新 v${updateInfo.latestVersion}`}
-                  onPress={onOpenUpdateModal}
-                  style={{ flex: 1 }}
-                />
-              ) : (
-                <GlassButton
-                  theme={theme}
-                  variant="primary"
-                  size="md"
-                  icon="refresh-outline"
-                  label={checkingUpdate ? '正在检查…' : '检查更新'}
-                  disabled={checkingUpdate}
-                  onPress={onCheckUpdate}
-                  style={{ flex: 1 }}
-                />
-              )}
-              <GlassButton
-                theme={theme}
-                variant="glass"
-                size="md"
-                icon="open-outline"
-                label={updateInfo?.hasUpdate ? '重查' : '发布页'}
-                disabled={checkingUpdate}
-                onPress={() => {
-                  if (updateInfo?.hasUpdate) {
-                    onCheckUpdate();
-                  } else {
-                    void Linking.openURL(updateInfo?.releaseUrl || RELEASES_PAGE_URL);
-                  }
-                }}
-              />
-            </View>
-
-            <View style={[styles.kvRow, { borderTopColor: theme.border }]}>
-              <Text style={{ color: theme.text3, fontSize: 12.5 }}>设备公钥指纹</Text>
-              <Text style={{ color: theme.text2, fontSize: 12, fontFamily: 'monospace' }} selectable>
-                {devicePubFingerprint.slice(0, 16)}…{devicePubFingerprint.slice(-8)}
-              </Text>
-            </View>
-          </View>
-        </GlassSurface>
+          </>
+        )}
       </ScrollView>
     </View>
   );
@@ -751,10 +1209,153 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
   },
   title: { fontSize: 22, fontWeight: '700', letterSpacing: -0.4 },
-  body: { paddingHorizontal: 18, paddingTop: 2, paddingBottom: 104, gap: 14 },
+  searchWrap: {
+    paddingHorizontal: 16,
+    marginBottom: 12,
+  },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 13,
+    height: 40,
+  },
+  searchInput: { flex: 1, fontSize: 13.5, paddingVertical: 0 },
+  subHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 12,
+    gap: 10,
+  },
+  backPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingLeft: 8,
+    paddingRight: 11,
+    paddingVertical: 7,
+  },
+  backTxt: { fontSize: 13, fontWeight: '600' },
+  subTitle: {
+    flex: 1,
+    fontSize: 16.5,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  subHeaderRight: {
+    flexShrink: 0,
+  },
+  body: { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 108, gap: 14 },
+  hostHeroRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+  },
+  hostHeroMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    minWidth: 0,
+  },
+  hostHeroIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  hostHeroName: {
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  hostHeroSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 3,
+  },
+  groupBlock: { gap: 7 },
+  groupLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    paddingHorizontal: 6,
+    letterSpacing: 0.2,
+  },
+  menuGroupInner: {
+    overflow: 'hidden',
+    borderRadius: RADIUS.lg,
+  },
+  menuRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+  },
+  searchHitRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  menuIconBox: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  menuTitle: {
+    flex: 1,
+    fontSize: 14.5,
+    fontWeight: '600',
+  },
+  menuRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: '46%',
+  },
+  menuSwatchDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 5,
+  },
+  menuValue: {
+    fontSize: 12.5,
+    flexShrink: 1,
+  },
+  menuBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  emptySearch: {
+    paddingVertical: 32,
+    alignItems: 'center',
+    gap: 8,
+  },
   cardInner: { padding: 16, gap: 12 },
-  secHeader: { flexDirection: 'row', alignItems: 'center', gap: 7 },
-  secHeaderBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  cardInnerCompact: { paddingHorizontal: 16, paddingVertical: 4 },
+  dividerLine: {
+    height: StyleSheet.hairlineWidth,
+    marginVertical: 2,
+  },
+  dangerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 14,
+  },
   curThemeBadge: {
     paddingHorizontal: 9,
     paddingVertical: 3,
@@ -848,7 +1449,6 @@ const styles = StyleSheet.create({
   themeName: { fontSize: 13, fontWeight: '700', flex: 1 },
   themeAccentDot: { width: 8, height: 8, borderRadius: 4 },
   themeTagline: { fontSize: 10.5 },
-  secTitle: { fontSize: 13, fontWeight: '700' },
   row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   statusDot: { width: 7, height: 7, borderRadius: 4 },
   itemTitle: { fontSize: 15.5, fontWeight: '700' },
@@ -863,8 +1463,20 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   btnRow: { flexDirection: 'row', gap: 10, marginTop: 4 },
-  unbindBtn: { alignItems: 'center', paddingVertical: 6 },
   swRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  swRowItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 11,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  swRowItemLast: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 11,
+  },
   swLbl: { fontSize: 14, fontWeight: '500' },
   dndRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   dndInput: {

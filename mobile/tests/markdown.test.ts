@@ -465,3 +465,15 @@ test('computeTableColumnWidths produces aligned fixed column widths scaled by fo
   const narrow = computeTableColumnWidths(['项', '值'], [['A', '1']], 100, 310);
   assert.ok(narrow[0] + narrow[1] >= 308);
 });
+
+test('stripMarkdownPreview strips truncated unclosed markdown links cleanly', () => {
+  const truncatedBracket = stripMarkdownPreview(
+    '已对照 bffoona 源码完成对 [OONA 服务端图片传输去 Base...',
+  );
+  assert.equal(truncatedBracket, '已对照 bffoona 源码完成对 OONA 服务端图片传输去 Base...');
+
+  const truncatedParen = stripMarkdownPreview(
+    '请先查看 [发布方案文档](https://docs.example.com/very-long-url',
+  );
+  assert.equal(truncatedParen, '请先查看 发布方案文档');
+});
