@@ -2,9 +2,15 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -2089,14 +2095,19 @@ func (s *Scheduler) PreviewSourceMedia(ctx context.Context, taskID, mediaID stri
 	}, nil
 }
 
-// PreviewInlineURL resolves & caches an inline image URL embedded in description/comments (including Yunxiao fileIdentifier= URLs).
+// PreviewInlineURL resolves & caches an inline image URL embedded in description/comments/markdown
+// (including Yunxiao fileIdentifier=, DingTalk media, and standalone HTTP/HTTPS images via desktop proxy).
 func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string, thumb bool) (map[string]string, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return nil, errors.New("图片链接为空")
 	}
+	isHTTP := strings.HasPrefix(strings.ToLower(rawURL), "http://") || strings.HasPrefix(strings.ToLower(rawURL), "https://")
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
+		if isHTTP {
+			return s.fetchStandaloneInlineImageURL(ctx, rawURL, thumb)
+		}
 		return nil, errors.New("任务不存在")
 	}
 	rid := sources.ExtractYunxiaoFileID(rawURL)
@@ -2114,7 +2125,10 @@ func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string,
 		if (rid != "" && (m.RemoteID == rid || m.ID == rid)) ||
 			strings.EqualFold(strings.TrimSpace(m.RemoteURL), rawURL) ||
 			(cleanRid != "" && len(cleanRid) >= 12 && strings.Contains(m.Name, cleanRid)) {
-			return s.PreviewSourceMedia(ctx, taskID, m.ID, thumb)
+			if out, pErr := s.PreviewSourceMedia(ctx, taskID, m.ID, thumb); pErr == nil {
+				return out, nil
+			}
+			break
 		}
 	}
 	// Register an inline-only SourceMedia record on the fly so it caches cleanly without cluttering standalone attachments
@@ -2136,7 +2150,92 @@ func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string,
 		cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, []domain.SourceMedia{item})
 		return true, nil
 	})
-	return s.PreviewSourceMedia(ctx, taskID, newID, thumb)
+	res, pErr := s.PreviewSourceMedia(ctx, taskID, newID, thumb)
+	if pErr != nil && isHTTP {
+		return s.fetchStandaloneInlineImageURL(ctx, rawURL, thumb)
+	}
+	return res, pErr
+}
+
+func (s *Scheduler) fetchStandaloneInlineImageURL(ctx context.Context, rawURL string, thumb bool) (map[string]string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, errors.New("无效的图片地址")
+	}
+	sum := sha1.Sum([]byte(rawURL))
+	cacheDir := filepath.Join(s.store.RootDir(), "thumb-cache")
+	_ = os.MkdirAll(cacheDir, 0o755)
+	ext := strings.ToLower(filepath.Ext(u.Path))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif":
+	default:
+		ext = ".img"
+	}
+	localPath := filepath.Join(cacheDir, "url_"+hex.EncodeToString(sum[:8])+ext)
+	mt := mime.TypeByExtension(ext)
+	if _, statErr := os.Stat(localPath); statErr != nil {
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		req, rErr := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) StarHelm/1.0")
+		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			return nil, fmt.Errorf("桌面端拉取远端图片失败: %w", dErr)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("远端图片返回状态码 %d", resp.StatusCode)
+		}
+		data, rdErr := io.ReadAll(io.LimitReader(resp.Body, 15*1024*1024+1))
+		if rdErr != nil {
+			return nil, rdErr
+		}
+		if len(data) == 0 || len(data) > 15*1024*1024 {
+			return nil, errors.New("远端图片为空或超过 15MB 限制")
+		}
+		if ct := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]); strings.HasPrefix(strings.ToLower(ct), "image/") {
+			mt = ct
+		} else if len(data) > 0 {
+			sniff := http.DetectContentType(data)
+			if strings.HasPrefix(strings.ToLower(sniff), "image/") {
+				mt = sniff
+			}
+		}
+		if mt == "" {
+			if strings.Contains(strings.ToLower(string(data[:min(256, len(data))])), "<svg") {
+				mt = "image/svg+xml"
+			} else {
+				mt = "image/png"
+			}
+		}
+		_ = os.WriteFile(localPath, data, 0o644)
+	}
+	if mt == "" {
+		mt = "image/png"
+	}
+	var dataURL string
+	if thumb && mt != "image/svg+xml" && mt != "image/gif" {
+		dataURL, err = s.workspace.ReadImageThumbnailFromPath(localPath, mt, 480)
+	} else {
+		dataURL, err = s.workspace.ReadImagePreviewFromPath(localPath, mt)
+	}
+	if err != nil {
+		return nil, err
+	}
+	name := filepath.Base(u.Path)
+	if name == "" || name == "/" || name == "." {
+		name = "remote-image"
+	}
+	return map[string]string{
+		"dataUrl":   dataURL,
+		"localPath": localPath,
+		"name":      name,
+		"mimeType":  mt,
+	}, nil
 }
 
 // AddTaskComment appends a comment/remark locally and posts it directly to Dida365 or Yunxiao when applicable.

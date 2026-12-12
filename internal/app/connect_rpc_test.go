@@ -514,4 +514,39 @@ func TestPreviewLocalFileAndImageRPCs(t *testing.T) {
 			t.Fatalf("expected %s to be allowlisted for mobile", act)
 		}
 	}
+
+	// 7. Relative images inside a Markdown file resolve via baseDir (including ../, assets/ subfolder, and %20/Chinese URL escapes)
+	docDir := filepath.Join(workDir, "docs", "design")
+	imgSub := filepath.Join(docDir, "assets")
+	siblingDir := filepath.Join(workDir, "docs", "shots")
+	_ = os.MkdirAll(imgSub, 0o755)
+	_ = os.MkdirAll(siblingDir, 0o755)
+	_ = os.WriteFile(filepath.Join(imgSub, "截图 1.png"), pngBytes, 0o644)
+	_ = os.WriteFile(filepath.Join(siblingDir, "after.png"), pngBytes, 0o644)
+
+	for _, rel := range []string{"./assets/%E6%88%AA%E5%9B%BE%201.png", "截图 1.png", "../shots/after.png"} {
+		rawImg, _ := json.Marshal(map[string]any{"path": rel, "baseDir": docDir, "thumb": true})
+		resImg, err := svc.Call(ctx, "previewLocalImage", rawImg)
+		if err != nil {
+			t.Fatalf("previewLocalImage(%q) with baseDir failed: %v", rel, err)
+		}
+		if !strings.HasPrefix(resImg.(map[string]any)["dataUrl"].(string), "data:image/") {
+			t.Fatalf("unexpected dataUrl for %q: %+v", rel, resImg)
+		}
+	}
+
+	// 8. Standalone HTTP image proxy works even when taskId is empty (e.g. remote image inside a standalone .md doc)
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer imgSrv.Close()
+	rawRemote, _ := json.Marshal(map[string]any{"taskId": "", "url": imgSrv.URL + "/shot.png", "thumb": true})
+	resRemote, err := svc.Call(ctx, "previewInlineImage", rawRemote)
+	if err != nil {
+		t.Fatalf("previewInlineImage with empty taskId failed: %v", err)
+	}
+	if !strings.HasPrefix(resRemote.(map[string]string)["dataUrl"], "data:image/") {
+		t.Fatalf("unexpected standalone remote preview: %+v", resRemote)
+	}
 }

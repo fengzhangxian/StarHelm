@@ -1,13 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  cleanMarkdownImageTarget,
   normalizeFlattenedMarkdown,
   parseInlineTokens,
   parseMarkdownBlocks,
   segmentTerminalOutput,
   stripMarkdownPreview,
 } from '../src/utils/markdownParser.ts';
-import { isBareImageUrl, isLikelyLocalFilePath, parseLocalFileRef } from '../src/utils/fileRef.ts';
+import {
+  getParentDir,
+  isBareImageUrl,
+  isLikelyLocalFilePath,
+  parseLocalFileRef,
+  resolveRelativeToBaseDir,
+} from '../src/utils/fileRef.ts';
 import {
   buildAgentConversationGroups,
   formatDueBadge,
@@ -380,4 +387,40 @@ test('segmentTerminalOutput strips CLI quota/model footers and parses native ste
   assert.equal(chk.items[0].state, 'active');
   assert.equal(chk.items[1].state, 'pending');
   assert.equal(chk.items[2].state, 'done');
+});
+
+test('markdown images inside .md files resolve relative baseDir, titles, URL-encoded Chinese, and Obsidian wiki links', () => {
+  assert.equal(cleanMarkdownImageTarget('./images/arch.png "架构图"'), './images/arch.png');
+  assert.equal(cleanMarkdownImageTarget("<./images/my shot.png>"), './images/my shot.png');
+  assert.equal(getParentDir('D:\\赢他科技\\文档\\设计\\foo.md'), 'D:\\赢他科技\\文档\\设计');
+  assert.equal(
+    resolveRelativeToBaseDir('./images/%E6%88%AA%E5%9B%BE%201.png', 'D:\\赢他科技\\文档\\设计'),
+    'D:\\赢他科技\\文档\\设计\\images\\截图 1.png',
+  );
+  assert.equal(
+    resolveRelativeToBaseDir('../shots/after.png', 'D:\\赢他科技\\文档\\设计'),
+    'D:\\赢他科技\\文档\\shots\\after.png',
+  );
+
+  const md = [
+    '![首页](./images/home.png "首页截图")',
+    '![[assets/flow.svg|600]]',
+    '![[diagram.png|流程图]]',
+    '<img src=shots/unquoted.png alt="未加引号" />',
+    '表格对比：![[inline_shot.png]] 和 ![内联](./a.png "标题")',
+  ].join('\n\n');
+
+  const blocks = parseMarkdownBlocks(md);
+  const imgs = blocks.filter(b => b.type === 'image');
+  assert.equal(imgs.length, 4);
+  assert.equal(imgs[0].type === 'image' && imgs[0].target, './images/home.png');
+  assert.equal(imgs[1].type === 'image' && imgs[1].target, 'assets/flow.svg');
+  assert.equal(imgs[2].type === 'image' && imgs[2].alt, '流程图');
+  assert.equal(imgs[3].type === 'image' && imgs[3].target, 'shots/unquoted.png');
+
+  const paraToks = parseInlineTokens('见 ![[inline_shot.png]] 与 ![内联](./a.png "标题")');
+  const inlineImgs = paraToks.filter(t => t.type === 'image');
+  assert.equal(inlineImgs.length, 2);
+  assert.equal(inlineImgs[0].type === 'image' && inlineImgs[0].target, 'inline_shot.png');
+  assert.equal(inlineImgs[1].type === 'image' && inlineImgs[1].target, './a.png');
 });

@@ -1507,13 +1507,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			Path     string `json:"path"`
 			TaskID   string `json:"taskId"`
+			BaseDir  string `json:"baseDir"`
 			Thumb    bool   `json:"thumb"`
 			MaxBytes int64  `json:"maxBytes"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("图片路径为空")
 		}
-		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+		absPath, err := s.resolveAllowedLocalFileWithBaseDir(ctx, p.Path, p.TaskID, p.BaseDir)
 		if err != nil {
 			return nil, err
 		}
@@ -1574,13 +1575,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			Path     string `json:"path"`
 			TaskID   string `json:"taskId"`
+			BaseDir  string `json:"baseDir"`
 			Thumb    bool   `json:"thumb"`
 			MaxBytes int64  `json:"maxBytes"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("文件路径为空")
 		}
-		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+		absPath, err := s.resolveAllowedLocalFileWithBaseDir(ctx, p.Path, p.TaskID, p.BaseDir)
 		if err != nil {
 			return nil, err
 		}
@@ -4100,6 +4102,10 @@ func isUNCPath(p string) bool {
 }
 
 func (s *Service) resolveAllowedLocalFile(ctx context.Context, rawPath, taskID string) (string, error) {
+	return s.resolveAllowedLocalFileWithBaseDir(ctx, rawPath, taskID, "")
+}
+
+func (s *Service) resolveAllowedLocalFileWithBaseDir(ctx context.Context, rawPath, taskID, baseDir string) (string, error) {
 	cleaned := cleanLocalFileRef(rawPath)
 	if cleaned == "" {
 		return "", errors.New("文件路径为空")
@@ -4107,31 +4113,80 @@ func (s *Service) resolveAllowedLocalFile(ctx context.Context, rawPath, taskID s
 	if isUNCPath(cleaned) || isUNCPath(rawPath) {
 		return "", errors.New("安全限制：不支持直接访问网络 UNC 路径")
 	}
-	// Any existing absolute local file path on this machine can be opened or previewed directly
-	// (no workspace-directory allowlist restriction).
-	if filepath.IsAbs(cleaned) {
-		absPath, err := filepath.Abs(cleaned)
-		if err != nil || isUNCPath(absPath) {
-			return "", errors.New("无效的文件路径")
+
+	// Build candidate paths supporting both raw and %XX URL-decoded filenames (common in Markdown exports/Obsidian).
+	candidates := []string{cleaned}
+	if strings.Contains(cleaned, "%") {
+		if unesc, uErr := url.PathUnescape(filepath.ToSlash(cleaned)); uErr == nil {
+			alt := filepath.FromSlash(unesc)
+			if alt != "" && alt != cleaned && !isUNCPath(alt) {
+				candidates = append(candidates, alt)
+			}
 		}
-		fi, err := os.Stat(absPath)
-		if err != nil || fi.IsDir() {
-			return "", errors.New("本地文件不存在：" + filepath.Base(absPath))
-		}
-		return absPath, nil
 	}
+
+	// 1) Absolute paths: check directly on disk.
+	for _, cand := range candidates {
+		if filepath.IsAbs(cand) {
+			absPath, err := filepath.Abs(cand)
+			if err != nil || isUNCPath(absPath) {
+				continue
+			}
+			if fi, err := os.Stat(absPath); err == nil && !fi.IsDir() {
+				return absPath, nil
+			}
+		}
+	}
+	if filepath.IsAbs(cleaned) {
+		return "", errors.New("本地文件不存在：" + filepath.Base(cleaned))
+	}
+
+	// 2) Relative paths anchored to the opened Markdown/HTML file's parent directory (baseDir),
+	// including ./, ../, and common sibling attachment folders (assets/images/attachments).
+	cleanBase := cleanLocalFileRef(baseDir)
+	if cleanBase != "" && !isUNCPath(cleanBase) && filepath.IsAbs(cleanBase) {
+		if baseAbs, bErr := filepath.Abs(cleanBase); bErr == nil && !isUNCPath(baseAbs) {
+			if bfi, sErr := os.Stat(baseAbs); sErr == nil {
+				if !bfi.IsDir() {
+					baseAbs = filepath.Dir(baseAbs)
+				}
+				searchDirs := []string{
+					baseAbs,
+					filepath.Join(baseAbs, "assets"),
+					filepath.Join(baseAbs, "images"),
+					filepath.Join(baseAbs, "img"),
+					filepath.Join(baseAbs, "attachments"),
+					filepath.Join(baseAbs, "media"),
+					filepath.Join(baseAbs, "screenshots"),
+					filepath.Dir(baseAbs),
+				}
+				for _, cand := range candidates {
+					for _, dir := range searchDirs {
+						joined := filepath.Clean(filepath.Join(dir, cand))
+						if isUNCPath(joined) {
+							continue
+						}
+						if fi, err := os.Stat(joined); err == nil && !fi.IsDir() {
+							return joined, nil
+						}
+					}
+				}
+			}
+		}
+	}
+
 	noWalkRoot := s.store.RootDir()
-	// Fast path: resolve relative paths inside active task workspace + RootDir + registered repos.
-	// Start the walk deadline AFTER loading roots from SQLite so DB contention never starves WalkDir.
+	// 3) Fast path: resolve relative paths inside active task workspace + RootDir + registered repos.
 	primaryRoots := s.allowedLocalRoots(ctx, taskID, false)
 	deadline := time.Now().Add(600 * time.Millisecond)
-	if match, ok := resolveInRoots(cleaned, primaryRoots, noWalkRoot, deadline); ok {
-		if fi, err := os.Stat(match); err != nil || fi.IsDir() {
-			return "", errors.New("本地文件不存在：" + filepath.Base(match))
+	for _, cand := range candidates {
+		if match, ok := resolveInRoots(cand, primaryRoots, noWalkRoot, deadline); ok {
+			if fi, err := os.Stat(match); err == nil && !fi.IsDir() {
+				return match, nil
+			}
 		}
-		return match, nil
 	}
-	// Slow fallback: include extra task workspaces within the shared 250ms budget
+	// 4) Slow fallback: include extra task workspaces within the shared deadline.
 	allRoots := s.allowedLocalRoots(ctx, taskID, true)
 	seenPrim := make(map[string]bool, len(primaryRoots))
 	for _, r := range primaryRoots {
@@ -4144,11 +4199,12 @@ func (s *Service) resolveAllowedLocalFile(ctx context.Context, rawPath, taskID s
 		}
 	}
 	if len(extraRoots) > 0 {
-		if match, ok := resolveInRoots(cleaned, extraRoots, noWalkRoot, deadline); ok {
-			if fi, err := os.Stat(match); err != nil || fi.IsDir() {
-				return "", errors.New("本地文件不存在：" + filepath.Base(match))
+		for _, cand := range candidates {
+			if match, ok := resolveInRoots(cand, extraRoots, noWalkRoot, deadline); ok {
+				if fi, err := os.Stat(match); err == nil && !fi.IsDir() {
+					return match, nil
+				}
 			}
-			return match, nil
 		}
 	}
 	return "", errors.New("未在工作区内找到本地文件：" + filepath.Base(cleaned))

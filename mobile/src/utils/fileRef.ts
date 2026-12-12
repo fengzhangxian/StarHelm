@@ -91,7 +91,7 @@ const KNOWN_FILE_EXTS = new Set([
 ]);
 
 export function cleanFileUri(raw: string): string {
-  let s = String(raw || '').trim();
+  let s = String(raw || '').trim().replace(/^<|>$/g, '').trim();
   if (!s) return '';
   if (/^file:\/\//i.test(s)) {
     s = s.replace(/^file:\/\//i, '');
@@ -103,8 +103,81 @@ export function cleanFileUri(raw: string): string {
     if (/^\/[A-Za-z]:/.test(s)) {
       s = s.slice(1);
     }
+    return s;
+  }
+  // Decode percent-encoded local paths (e.g. `images/%E6%88%AA%E5%9B%BE%201.png` from Obsidian/Typora/VS Code)
+  if (!/^(?:https?|data|dingtalk-media|dingtalk-file|source-media):/i.test(s) && /%[0-9A-Fa-f]{2}/.test(s)) {
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      // keep raw if literal '%' sequence
+    }
   }
   return s;
+}
+
+export function getParentDir(filePath?: string | null): string {
+  const s = cleanFileUri(String(filePath || ''));
+  if (!s) return '';
+  const trimmed = s.replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (idx <= 0) return '';
+  // Keep Windows drive root e.g. `D:\`
+  if (idx === 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 3);
+  return trimmed.slice(0, idx);
+}
+
+export function isAbsoluteLocalPath(p: string): boolean {
+  const s = String(p || '').trim();
+  return /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/');
+}
+
+/**
+ * Resolves a relative local path (e.g. `./images/a.png`, `../shots/b.png`, `arch.png`)
+ * against the parent directory of the currently opened Markdown/HTML file.
+ */
+export function resolveRelativeToBaseDir(rawPath: string, baseDir?: string | null): string {
+  const cleaned = cleanFileUri(rawPath);
+  if (!cleaned || !baseDir) return cleaned;
+  if (/^(?:https?|data|dingtalk-media|dingtalk-file|source-media):/i.test(cleaned)) {
+    return cleaned;
+  }
+  if (isAbsoluteLocalPath(cleaned)) return cleaned;
+
+  const base = cleanFileUri(baseDir).replace(/[\\/]+$/, '');
+  if (!base) return cleaned;
+  const isWin = /^[A-Za-z]:/.test(base) || base.includes('\\');
+  const normBase = base.replace(/\\/g, '/');
+  const normRel = cleaned.replace(/\\/g, '/');
+
+  let prefix = '';
+  let baseParts: string[] = [];
+  if (/^[A-Za-z]:/.test(normBase)) {
+    prefix = normBase.slice(0, 2);
+    baseParts = normBase.slice(2).split('/').filter(Boolean);
+  } else if (normBase.startsWith('/')) {
+    prefix = '/';
+    baseParts = normBase.slice(1).split('/').filter(Boolean);
+  } else {
+    baseParts = normBase.split('/').filter(Boolean);
+  }
+
+  for (const seg of normRel.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (baseParts.length > 0) baseParts.pop();
+    } else {
+      baseParts.push(seg);
+    }
+  }
+
+  if (prefix === '/') {
+    return '/' + baseParts.join('/');
+  }
+  if (prefix) {
+    return isWin ? `${prefix}\\${baseParts.join('\\')}` : `${prefix}/${baseParts.join('/')}`;
+  }
+  return baseParts.join(isWin ? '\\' : '/');
 }
 
 export function extractExt(filePath: string): string {

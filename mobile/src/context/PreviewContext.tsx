@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
-import { isProxyImageUrl, parseLocalFileRef } from '../utils/fileRef';
+import { Platform } from 'react-native';
+import { isProxyImageUrl, parseLocalFileRef, resolveRelativeToBaseDir } from '../utils/fileRef';
 
 export type PreviewFileKind = 'image' | 'html' | 'markdown' | 'diff' | 'code' | 'binary';
 
@@ -19,6 +20,10 @@ export interface PreviewFilePayload {
 export interface ActivePreviewState {
   title: string;
   subtitle?: string;
+  taskId?: string;
+  baseDir?: string;
+  sourceTarget?: string;
+  proxyRetried?: boolean;
   loading: boolean;
   error?: string;
   payload?: PreviewFilePayload;
@@ -33,9 +38,16 @@ interface PreviewContextValue {
   online: boolean;
   defaultTaskId: string;
   activePreview: ActivePreviewState | null;
-  resolveImageUri: (target: string, taskId?: string, thumb?: boolean, forceProxy?: boolean) => Promise<string | null>;
-  openFilePreview: (path: string, opts?: { title?: string; taskId?: string }) => void;
-  openImagePreview: (target: string, opts?: { title?: string; taskId?: string }) => void;
+  resolveImageUri: (
+    target: string,
+    taskId?: string,
+    thumb?: boolean,
+    forceProxy?: boolean,
+    baseDir?: string,
+  ) => Promise<string | null>;
+  openFilePreview: (path: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
+  openImagePreview: (target: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
+  retryActiveImageWithProxy: () => void;
   openHtmlPreview: (html: string, title?: string) => void;
   closePreview: () => void;
 }
@@ -47,12 +59,47 @@ const PreviewContext = createContext<PreviewContextValue>({
   resolveImageUri: async () => null,
   openFilePreview: () => {},
   openImagePreview: () => {},
+  retryActiveImageWithProxy: () => {},
   openHtmlPreview: () => {},
   closePreview: () => {},
 });
 
 const MAX_CACHE = 80;
-const MAX_CONCURRENT_IMG_RPCS = 2;
+const MAX_CONCURRENT_IMG_RPCS = 3;
+
+function shortHash(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+/**
+ * On Android/iOS native, materializes large base64 data URLs (>140KB, non-SVG) into cacheDirectory
+ * so Fresco/UIImage decodes directly from disk without multi-MB bridge decode glitches.
+ */
+async function materializeImageDataUrlIfLarge(dataUrl: string, cacheKey: string): Promise<string> {
+  if (Platform.OS === 'web') return dataUrl;
+  if (!dataUrl || dataUrl.length < 140_000) return dataUrl;
+  const m = dataUrl.match(/^data:image\/([a-z0-9.+-]+);base64,([\s\S]+)$/i);
+  if (!m) return dataUrl;
+  const sub = m[1].toLowerCase();
+  if (sub.includes('svg')) return dataUrl; // SVGs render via WebView directly
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const FileSystem = require('expo-file-system');
+    const dir: string = FileSystem.cacheDirectory;
+    if (!dir) return dataUrl;
+    const ext = sub === 'jpeg' ? 'jpg' : sub.replace(/[^a-z0-9]/g, '') || 'png';
+    const fileUri = `${dir}sh_img_${shortHash(cacheKey)}.${ext}`;
+    await FileSystem.writeAsStringAsync(fileUri, m[2], { encoding: FileSystem.EncodingType.Base64 });
+    return fileUri;
+  } catch {
+    return dataUrl;
+  }
+}
 
 export function PreviewProvider({
   callRpc,
@@ -97,7 +144,13 @@ export function PreviewProvider({
   };
 
   const resolveImageUri = useCallback(
-    async (rawTarget: string, taskId?: string, thumb = true, forceProxy = false): Promise<string | null> => {
+    async (
+      rawTarget: string,
+      taskId?: string,
+      thumb = true,
+      forceProxy = false,
+      baseDir?: string,
+    ): Promise<string | null> => {
       const target = String(rawTarget || '').trim().replace(/^<|>$/g, '');
       if (!target) return null;
       if (/^data:image\//i.test(target)) return target;
@@ -108,7 +161,8 @@ export function PreviewProvider({
       }
 
       const tid = taskId || defaultTaskId || '';
-      const cacheKey = `${tid}|${thumb ? 't' : 'f'}|${forceProxy ? 'p' : 'd'}|${target}`;
+      const bd = (baseDir || '').trim();
+      const cacheKey = `${tid}|${bd}|${thumb ? 't' : 'f'}|${forceProxy ? 'p' : 'd'}|${target}`;
       const hit = imgCacheRef.current.get(cacheKey);
       if (hit) return hit;
 
@@ -138,16 +192,19 @@ export function PreviewProvider({
               dataUrl = res?.dataUrl || '';
             } else {
               const ref = parseLocalFileRef(target);
+              const resolvedPath = bd ? resolveRelativeToBaseDir(ref.filePart, bd) : ref.filePart;
               const res = await callRpc<{ dataUrl?: string }>('mobile.previewLocalImage', {
                 taskId: tid,
-                path: ref.filePart,
+                path: resolvedPath,
+                baseDir: bd || undefined,
                 thumb,
               });
               dataUrl = res?.dataUrl || '';
             }
             if (dataUrl) {
-              putCache(cacheKey, dataUrl);
-              return dataUrl;
+              const usableUri = await materializeImageDataUrlIfLarge(dataUrl, cacheKey);
+              putCache(cacheKey, usableUri);
+              return usableUri;
             }
           } catch {
             if (attempt === 0) {
@@ -168,9 +225,11 @@ export function PreviewProvider({
   );
 
   const openImagePreview = useCallback(
-    (rawTarget: string, opts?: { title?: string; taskId?: string }) => {
+    (rawTarget: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => {
       const target = String(rawTarget || '').trim();
       if (!target) return;
+      const tid = opts?.taskId || defaultTaskId || '';
+      const bd = (opts?.baseDir || '').trim();
       const ref = parseLocalFileRef(target);
       const title = opts?.title || ref.baseName || '图片预览';
 
@@ -178,6 +237,10 @@ export function PreviewProvider({
         setActivePreview({
           title,
           subtitle: /^data:/i.test(target) ? '' : target,
+          taskId: tid,
+          baseDir: bd,
+          sourceTarget: target,
+          proxyRetried: false,
           loading: false,
           payload: { kind: 'image', name: title, dataUrl: target },
         });
@@ -187,14 +250,22 @@ export function PreviewProvider({
       setActivePreview({
         title,
         subtitle: ref.filePart,
+        taskId: tid,
+        baseDir: bd,
+        sourceTarget: target,
+        proxyRetried: false,
         loading: true,
       });
 
-      void resolveImageUri(target, opts?.taskId, false).then(uri => {
+      void resolveImageUri(target, tid, false, false, bd).then(uri => {
         if (uri) {
           setActivePreview({
             title,
             subtitle: ref.filePart,
+            taskId: tid,
+            baseDir: bd,
+            sourceTarget: target,
+            proxyRetried: false,
             loading: false,
             payload: { kind: 'image', name: title, localPath: ref.filePart, dataUrl: uri },
           });
@@ -202,25 +273,63 @@ export function PreviewProvider({
           setActivePreview({
             title,
             subtitle: ref.filePart,
+            taskId: tid,
+            baseDir: bd,
+            sourceTarget: target,
+            proxyRetried: true,
             loading: false,
             error: online ? '无法加载图片，文件可能已移动或格式不支持' : '桌面端当前离线，无法拉取本地图片',
           });
         }
       });
     },
-    [resolveImageUri, online],
+    [resolveImageUri, online, defaultTaskId],
   );
 
+  const retryActiveImageWithProxy = useCallback(() => {
+    setActivePreview(cur => {
+      if (!cur || cur.proxyRetried || !cur.sourceTarget || !online) return cur;
+      const target = cur.sourceTarget;
+      if (!/^https?:\/\//i.test(target)) return cur;
+      const tid = cur.taskId || defaultTaskId || '';
+      const bd = cur.baseDir || '';
+      void resolveImageUri(target, tid, false, true, bd).then(uri => {
+        setActivePreview(latest => {
+          if (!latest || latest.sourceTarget !== target) return latest;
+          if (uri) {
+            return {
+              ...latest,
+              loading: false,
+              error: undefined,
+              proxyRetried: true,
+              payload: { kind: 'image', name: latest.title, dataUrl: uri },
+            };
+          }
+          return {
+            ...latest,
+            loading: false,
+            proxyRetried: true,
+            error: '图片加载失败（桌面端代理拉取未成功）',
+          };
+        });
+      });
+      return { ...cur, loading: true, proxyRetried: true, error: undefined };
+    });
+  }, [online, defaultTaskId, resolveImageUri]);
+
   const openFilePreview = useCallback(
-    (rawPath: string, opts?: { title?: string; taskId?: string }) => {
+    (rawPath: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => {
       const cleaned = String(rawPath || '').trim();
       if (!cleaned) return;
+      const tid = opts?.taskId || defaultTaskId || '';
+      const bd = (opts?.baseDir || '').trim();
 
       // DingTalk file references cannot be read directly from local disk until extracted
       if (cleaned.startsWith('dingtalk-file://')) {
         setActivePreview({
           title: opts?.title || '钉钉附件',
           subtitle: cleaned,
+          taskId: tid,
           loading: false,
           error: '该钉钉附件暂请在桌面端点击打开并提取到本地后预览',
         });
@@ -229,37 +338,43 @@ export function PreviewProvider({
 
       const ref = parseLocalFileRef(cleaned);
       if (ref.isImage) {
-        openImagePreview(ref.filePart, { title: opts?.title || ref.baseName, taskId: opts?.taskId });
+        openImagePreview(ref.filePart, { title: opts?.title || ref.baseName, taskId: tid, baseDir: bd });
         return;
       }
 
+      const resolvedPath = bd ? resolveRelativeToBaseDir(ref.filePart, bd) : ref.filePart;
       const title = opts?.title || (ref.linePart ? `${ref.baseName}:${ref.linePart}` : ref.baseName) || '文件预览';
       setActivePreview({
         title,
-        subtitle: ref.filePart,
+        subtitle: resolvedPath,
+        taskId: tid,
+        baseDir: bd,
         loading: true,
       });
 
       if (!callRpc || !online) {
         setActivePreview({
           title,
-          subtitle: ref.filePart,
+          subtitle: resolvedPath,
+          taskId: tid,
           loading: false,
           error: '桌面端当前离线，无法读取文件内容',
         });
         return;
       }
 
-      const tid = opts?.taskId || defaultTaskId || '';
       void callRpc<PreviewFilePayload>('mobile.previewLocalFile', {
-        path: ref.filePart,
+        path: resolvedPath,
         taskId: tid,
+        baseDir: bd || undefined,
         thumb: false,
       })
         .then(res => {
           setActivePreview({
             title: res?.name || title,
-            subtitle: res?.localPath || ref.filePart,
+            subtitle: res?.localPath || resolvedPath,
+            taskId: tid,
+            baseDir: bd,
             loading: false,
             payload: res,
           });
@@ -267,7 +382,8 @@ export function PreviewProvider({
         .catch(e => {
           setActivePreview({
             title,
-            subtitle: ref.filePart,
+            subtitle: resolvedPath,
+            taskId: tid,
             loading: false,
             error: e instanceof Error ? e.message : String(e),
           });
@@ -301,6 +417,7 @@ export function PreviewProvider({
       resolveImageUri,
       openFilePreview,
       openImagePreview,
+      retryActiveImageWithProxy,
       openHtmlPreview,
       closePreview,
     }),
@@ -311,6 +428,7 @@ export function PreviewProvider({
       resolveImageUri,
       openFilePreview,
       openImagePreview,
+      retryActiveImageWithProxy,
       openHtmlPreview,
       closePreview,
     ],

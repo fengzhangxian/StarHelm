@@ -22,7 +22,7 @@ import { GlassSurface } from './LiquidGlass';
 import { MarkdownView } from './MarkdownView';
 import { MermaidBlock } from './MermaidBlock';
 import { DiffCodeView } from './AgentOutputView';
-import { formatFileSize } from '../utils/fileRef';
+import { formatFileSize, getParentDir } from '../utils/fileRef';
 import { savePreviewPayloadLocally, sharePreviewPayload } from '../utils/exportFile';
 import { RADIUS, type ThemePalette } from '../theme';
 
@@ -84,11 +84,13 @@ function InteractiveImageCanvas({
   rotationDeg,
   resetSignal,
   onTransformDirty,
+  onImageError,
 }: {
   uri: string;
   rotationDeg: number;
   resetSignal: number;
   onTransformDirty: (dirty: boolean) => void;
+  onImageError?: () => void;
 }) {
   const win = Dimensions.get('window');
   const baseW = win.width;
@@ -261,6 +263,7 @@ function InteractiveImageCanvas({
           source={{ uri }}
           style={{ width: baseW - 20, height: baseH - 16 }}
           resizeMode="contain"
+          onError={onImageError}
         />
       </Animated.View>
     </View>
@@ -268,7 +271,7 @@ function InteractiveImageCanvas({
 }
 
 export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
-  const { activePreview, closePreview } = usePreview();
+  const { activePreview, closePreview, retryActiveImageWithProxy } = usePreview();
   const [viewMode, setViewMode] = useState<'render' | 'source'>('render');
   const [rotationDeg, setRotationDeg] = useState(0);
   const [resetSignal, setResetSignal] = useState(0);
@@ -411,12 +414,29 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
             </View>
           ) : payload.kind === 'image' && payload.dataUrl ? (
             <View style={styles.flex1}>
-              <InteractiveImageCanvas
-                uri={payload.dataUrl}
-                rotationDeg={rotationDeg}
-                resetSignal={resetSignal}
-                onTransformDirty={setImgDirty}
-              />
+              {(/^data:image\/svg\+xml/i.test(payload.dataUrl) ||
+                /\.svg(?:[?#]|$)/i.test(payload.name || payload.localPath || '')) &&
+              NativeWebView ? (
+                <NativeWebView
+                  source={{
+                    html: `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes"/><style>html,body{margin:0;padding:12px;background:${theme.bg};display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}img{max-width:100%;height:auto;display:block}</style></head><body><img id="s"/><script>document.getElementById('s').src=${JSON.stringify(payload.dataUrl)};</script></body></html>`,
+                  }}
+                  originWhitelist={['*']}
+                  javaScriptEnabled
+                  scalesPageToFit
+                  setBuiltInZoomControls
+                  setDisplayZoomControls={false}
+                  style={[styles.webview, { backgroundColor: theme.bg }]}
+                />
+              ) : (
+                <InteractiveImageCanvas
+                  uri={payload.dataUrl}
+                  rotationDeg={rotationDeg}
+                  resetSignal={resetSignal}
+                  onTransformDirty={setImgDirty}
+                  onImageError={retryActiveImageWithProxy}
+                />
+              )}
             </View>
           ) : payload.kind === 'html' && viewMode === 'render' ? (
             <View style={styles.flex1}>
@@ -477,7 +497,12 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                   <Text style={{ color: theme.warn, fontSize: 12 }}>文件较大，仅展示前 512 KB</Text>
                 </View>
               )}
-              <MarkdownView theme={theme} content={payload.content || ''} />
+              <MarkdownView
+                theme={theme}
+                content={payload.content || ''}
+                taskId={activePreview.taskId}
+                baseDir={getParentDir(payload.localPath) || activePreview.baseDir}
+              />
             </ScrollView>
           ) : /\.(?:mmd|mermaid)$/i.test(payload.name || '') && viewMode === 'render' ? (
             <ScrollView contentContainerStyle={styles.padBody} showsVerticalScrollIndicator={false}>

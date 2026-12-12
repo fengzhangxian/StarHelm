@@ -31,25 +31,56 @@ interface MarkdownViewProps {
   content?: string | null;
   compact?: boolean;
   taskId?: string;
+  baseDir?: string;
 }
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
+// Lazy-require react-native-webview for SVG images (Android Fresco <Image> cannot decode image/svg+xml)
+let NativeSvgWebView: React.ComponentType<{
+  source: { html: string };
+  style?: object;
+  originWhitelist?: string[];
+  scrollEnabled?: boolean;
+}> | null = null;
+if (Platform.OS !== 'web') {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('react-native-webview');
+    NativeSvgWebView = mod?.WebView || mod?.default || null;
+  } catch {
+    NativeSvgWebView = null;
+  }
+}
+
+function isSvgImageUri(uri: string, target: string): boolean {
+  if (/^data:image\/svg\+xml/i.test(uri)) return true;
+  const cleanTarget = String(target || '').split(/[?#]/)[0].toLowerCase();
+  return cleanTarget.endsWith('.svg');
+}
+
+function buildSvgPreviewHtml(uri: string, bg: string): string {
+  const safeSrc = JSON.stringify(uri);
+  return `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><style>html,body{margin:0;padding:6px;background:${bg};display:flex;align-items:center;justify-content:center;width:100%;height:100%;box-sizing:border-box;overflow:hidden}img{max-width:100%;max-height:100%;object-fit:contain;display:block}</style></head><body><img id="s"/><script>document.getElementById('s').src=${safeSrc};</script></body></html>`;
+}
+
 /**
  * Loads and displays an inline image (local file via desktop E2EE RPC, DingTalk/Yunxiao proxied URL,
- * or direct HTTPS URL), tappable to open full-screen zoom lightbox.
+ * SVG via WebView, or direct HTTPS URL), tappable to open full-screen zoom lightbox.
  */
 export function InlinePreviewImage({
   theme,
   target,
   alt,
   taskId,
+  baseDir,
   compact = false,
 }: {
   theme: ThemePalette;
   target: string;
   alt?: string;
   taskId?: string;
+  baseDir?: string;
   compact?: boolean;
 }) {
   const { resolveImageUri, openImagePreview, online } = usePreview();
@@ -70,7 +101,7 @@ export function InlinePreviewImage({
       return;
     }
     setLoading(true);
-    void resolveImageUri(target, taskId, true, false).then(res => {
+    void resolveImageUri(target, taskId, true, false, baseDir).then(res => {
       if (!alive) return;
       if (res) {
         setUri(res);
@@ -84,13 +115,13 @@ export function InlinePreviewImage({
     return () => {
       alive = false;
     };
-  }, [target, taskId, online, resolveImageUri]);
+  }, [target, taskId, baseDir, online, resolveImageUri]);
 
   const handleImgError = () => {
     if (!proxyTried && /^https?:\/\//i.test(target) && online) {
       setProxyTried(true);
       setLoading(true);
-      void resolveImageUri(target, taskId, true, true).then(res => {
+      void resolveImageUri(target, taskId, true, true, baseDir).then(res => {
         if (res) {
           setUri(res);
           setFailed(false);
@@ -105,10 +136,11 @@ export function InlinePreviewImage({
   };
 
   const caption = (alt || '').trim() || '图片';
+  const renderAsSvg = Boolean(uri && !failed && isSvgImageUri(uri, target) && NativeSvgWebView);
 
   return (
     <Pressable
-      onPress={() => openImagePreview(target, { title: caption, taskId })}
+      onPress={() => openImagePreview(target, { title: caption, taskId, baseDir })}
       style={({ pressed }) => [
         styles.imgCard,
         {
@@ -122,6 +154,15 @@ export function InlinePreviewImage({
         <View style={[styles.imgPlaceholder, compact && { height: 110 }]}>
           <ActivityIndicator size="small" color={theme.accent} />
           <Text style={{ color: theme.text3, fontSize: 12, marginTop: 6 }}>正在加载图片…</Text>
+        </View>
+      ) : renderAsSvg && uri && NativeSvgWebView ? (
+        <View pointerEvents="none" style={[styles.imgView, compact && { height: 156 }]}>
+          <NativeSvgWebView
+            source={{ html: buildSvgPreviewHtml(uri, theme.bg) }}
+            originWhitelist={['*']}
+            scrollEnabled={false}
+            style={{ flex: 1, backgroundColor: theme.bg }}
+          />
         </View>
       ) : uri && !failed ? (
         <Image
@@ -170,8 +211,9 @@ function collectImages(tokens: InlineToken[], out: Array<{ alt: string; target: 
 interface InlineRenderContext {
   theme: ThemePalette;
   taskId?: string;
-  openFilePreview: (path: string, opts?: { title?: string; taskId?: string }) => void;
-  openImagePreview: (target: string, opts?: { title?: string; taskId?: string }) => void;
+  baseDir?: string;
+  openFilePreview: (path: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
+  openImagePreview: (target: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
 }
 
 function renderTokens(
@@ -180,7 +222,7 @@ function renderTokens(
   ctx: InlineRenderContext,
   keyPrefix = 't',
 ): React.ReactNode[] {
-  const { theme, taskId, openFilePreview, openImagePreview } = ctx;
+  const { theme, taskId, baseDir, openFilePreview, openImagePreview } = ctx;
   return tokens.map((tk, idx) => {
     const key = `${keyPrefix}_${idx}`;
     switch (tk.type) {
@@ -270,7 +312,7 @@ function renderTokens(
               if (/^https?:\/\//i.test(tk.href)) {
                 void Linking.openURL(tk.href).catch(() => {});
               } else {
-                openFilePreview(tk.href, { taskId });
+                openFilePreview(tk.href, { taskId, baseDir });
               }
             }}
           >
@@ -296,9 +338,9 @@ function renderTokens(
             ]}
             onPress={() => {
               if (tk.isImage) {
-                openImagePreview(tk.path, { title: tk.label, taskId });
+                openImagePreview(tk.path, { title: tk.label, taskId, baseDir });
               } else {
-                openFilePreview(tk.path, { title: tk.label, taskId });
+                openFilePreview(tk.path, { title: tk.label, taskId, baseDir });
               }
             }}
           >
@@ -319,7 +361,7 @@ function renderTokens(
                 fontWeight: '500',
               },
             ]}
-            onPress={() => openImagePreview(tk.target, { title: tk.alt, taskId })}
+            onPress={() => openImagePreview(tk.target, { title: tk.alt, taskId, baseDir })}
           >
             {` ↗ ${tk.alt || '图片'} `}
           </Text>
@@ -389,6 +431,7 @@ function RichLineWithImages({
               target={im.target}
               alt={im.alt}
               taskId={ctx.taskId}
+              baseDir={ctx.baseDir}
               compact={compact}
             />
           ))}
@@ -487,6 +530,7 @@ function renderBlockList(
           target={b.target}
           alt={b.alt}
           taskId={taskId}
+          baseDir={ctx.baseDir}
           compact={compact}
         />
       );
@@ -635,15 +679,32 @@ function renderBlockList(
                 key={ri}
                 style={[styles.tableRow, { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth }]}
               >
-                {b.headers.map((_, ci) => (
-                  <Text
-                    key={ci}
-                    style={[styles.tableCell, bodyCellStyle, { borderColor: theme.border }]}
-                    selectable
-                  >
-                    {renderTokens(parseInlineTokens(r[ci] || ''), bodyCellStyle, ctx, `td_${idx}_${ri}_${ci}`)}
-                  </Text>
-                ))}
+                {b.headers.map((_, ci) => {
+                  const cellTokens = parseInlineTokens(r[ci] || '');
+                  const cellImgs: Array<{ alt: string; target: string }> = [];
+                  collectImages(cellTokens, cellImgs);
+                  return (
+                    <View
+                      key={ci}
+                      style={[styles.tableCell, { borderColor: theme.border, gap: 6 }]}
+                    >
+                      <Text style={bodyCellStyle} selectable>
+                        {renderTokens(cellTokens, bodyCellStyle, ctx, `td_${idx}_${ri}_${ci}`)}
+                      </Text>
+                      {cellImgs.map((im, ii) => (
+                        <InlinePreviewImage
+                          key={`${im.target}_${ii}`}
+                          theme={theme}
+                          target={im.target}
+                          alt={im.alt}
+                          taskId={taskId}
+                          baseDir={ctx.baseDir}
+                          compact
+                        />
+                      ))}
+                    </View>
+                  );
+                })}
               </View>
             ))}
           </View>
@@ -659,7 +720,7 @@ function renderBlockList(
   });
 }
 
-export function MarkdownView({ theme, content, compact = false, taskId }: MarkdownViewProps) {
+export function MarkdownView({ theme, content, compact = false, taskId, baseDir }: MarkdownViewProps) {
   const { openFilePreview, openImagePreview, openHtmlPreview, defaultTaskId } = usePreview();
   const src = String(content || '').trim();
   if (!src) return null;
@@ -671,6 +732,7 @@ export function MarkdownView({ theme, content, compact = false, taskId }: Markdo
   const ctx: InlineRenderContext = {
     theme,
     taskId: taskId || defaultTaskId,
+    baseDir,
     openFilePreview,
     openImagePreview,
   };

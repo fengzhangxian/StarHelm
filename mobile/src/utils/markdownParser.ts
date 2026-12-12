@@ -101,8 +101,30 @@ function indentWidth(line: string): number {
   return m ? m[1].replace(/\t/g, '  ').length : 0;
 }
 
-const STANDALONE_IMG_RE = /^!\[([^\]]{0,240})\]\((?:<([^>\n]+)>|([^()\s]*(?:\([^()\s]*\)[^()\s]*)*))\)$/;
-const STANDALONE_HTML_IMG_RE = /^<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*\/?>$/i;
+/**
+ * Extracts the pure URL or local file path from a Markdown image destination `(...)`,
+ * handling `<path with spaces.png>`, optional trailing titles (`"title"` / `'title'`), and surrounding whitespace.
+ */
+export function cleanMarkdownImageTarget(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('<')) {
+    const gt = s.indexOf('>');
+    if (gt > 1) return s.slice(1, gt).trim();
+  }
+  // Strip optional Markdown title: `path/to/img.png "title"` or `path/to/img.png 'title'`
+  const m = s.match(/^(.+?)\s+(?:"[^"]*"|'[^']*')\s*$/);
+  if (m && m[1]) {
+    return m[1].trim();
+  }
+  return s;
+}
+
+const STANDALONE_IMG_RE =
+  /^!\[([^\]]{0,240})\]\((?:<([^>\n]+)>|([^()\n]*(?:\([^()\n]*\)[^()\n]*)*))\)$/;
+const STANDALONE_WIKI_IMG_RE = /^!\[\[([^\]|\n]+?)(?:\|([^\]\n]*))?\]\]$/;
+const STANDALONE_HTML_IMG_RE =
+  /^<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*\/?>$/i;
 const STANDALONE_DT_IMG_RE = /^\[([^\]]*?(?:图片|image|\.png|\.jpe?g|\.webp|\.gif)[^\]]*)\]\(\s*mediaId\s*=\s*([^)\s]+)\s*\)$/i;
 const STANDALONE_BARE_IMG_RE = /^`?((?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var|opt|Volumes)\/)[^\s<>`"]+\.(?:png|jpe?g|webp|gif|bmp|svg|avif))`?$/i;
 const INTERNAL_DT_ANCHOR_LINE_RE = /^dingtalk:[A-Za-z0-9+/=_-]+:[A-Za-z0-9+/=_-]+$/;
@@ -172,17 +194,29 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Standalone image block: ![alt](target), <img src="...">, [图片消息](mediaId=...), or standalone local image path
+    // Standalone image block: ![alt](target), ![[obsidian.png]], <img src="...">, [图片消息](mediaId=...), or standalone local image path
     const imgMatch = trimmed.match(STANDALONE_IMG_RE);
-    const imgTarget = (imgMatch?.[2] || imgMatch?.[3] || '').trim();
+    const imgTarget = cleanMarkdownImageTarget(imgMatch?.[2] || imgMatch?.[3] || '');
     if (imgMatch && imgTarget) {
       blocks.push({ type: 'image', alt: imgMatch[1].trim() || '图片', target: imgTarget });
       i++;
       continue;
     }
+    const wikiImgMatch = trimmed.match(STANDALONE_WIKI_IMG_RE);
+    if (wikiImgMatch && wikiImgMatch[1]) {
+      const target = wikiImgMatch[1].trim();
+      const alias = (wikiImgMatch[2] || '').trim();
+      const ref = parseLocalFileRef(target);
+      if (ref.isImage || /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i.test(target)) {
+        const alt = alias && !/^\d+(?:x\d+)?$/i.test(alias) ? alias : ref.baseName || '图片';
+        blocks.push({ type: 'image', alt, target });
+        i++;
+        continue;
+      }
+    }
     const htmlImgMatch = trimmed.match(STANDALONE_HTML_IMG_RE);
     if (htmlImgMatch) {
-      const url = (htmlImgMatch[1] || htmlImgMatch[2] || '').trim();
+      const url = (htmlImgMatch[1] || htmlImgMatch[2] || htmlImgMatch[3] || '').trim();
       const altM = trimmed.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
       const alt = (altM?.[1] || altM?.[2] || '图片').trim();
       if (url) {
@@ -420,6 +454,25 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
       }
     }
 
+    // Inline Obsidian wiki-image ![[path.png]] or ![[path.png|500]]
+    if (ch === '!' && text[i + 1] === '[' && text[i + 2] === '[') {
+      const endWiki = text.indexOf(']]', i + 3);
+      if (endWiki > i + 3) {
+        const inner = text.slice(i + 3, endWiki);
+        const [rawTgt, rawAlias = ''] = inner.split('|');
+        const target = rawTgt.trim();
+        const ref = parseLocalFileRef(target);
+        if (target && (ref.isImage || /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i.test(target))) {
+          const alias = rawAlias.trim();
+          const alt = alias && !/^\d+(?:x\d+)?$/i.test(alias) ? alias : ref.baseName || '图片';
+          flushText();
+          tokens.push({ type: 'image', alt, target });
+          i = endWiki + 2;
+          continue;
+        }
+      }
+    }
+
     // Inline image ![alt](target)
     if (ch === '!' && text[i + 1] === '[') {
       const rb = matchBracketLabel(text, i + 1);
@@ -427,7 +480,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
         const rp = matchBalancedParens(text, rb + 1);
         if (rp > rb + 1) {
           const alt = text.slice(i + 2, rb).trim();
-          const target = text.slice(rb + 2, rp).trim();
+          const target = cleanMarkdownImageTarget(text.slice(rb + 2, rp));
           if (target) {
             flushText();
             tokens.push({ type: 'image', alt: alt || '图片', target });
