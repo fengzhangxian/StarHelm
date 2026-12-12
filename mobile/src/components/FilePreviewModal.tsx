@@ -1,17 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
-  Dimensions,
+  type GestureResponderEvent,
   Image,
   Modal,
-  PanResponder,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -24,6 +24,14 @@ import { MermaidBlock } from './MermaidBlock';
 import { DiffCodeView } from './AgentOutputView';
 import { formatFileSize, getParentDir } from '../utils/fileRef';
 import { savePreviewPayloadLocally, sharePreviewPayload } from '../utils/exportFile';
+import {
+  clampImagePan,
+  computeDoubleTapTransform,
+  computePinchTransform,
+  getTouchDistance,
+  getTouchMidpoint,
+  type PinchAnchor,
+} from '../utils/imageGesture';
 import { RADIUS, type ThemePalette } from '../theme';
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
@@ -65,19 +73,16 @@ function injectResponsiveViewport(html: string): string {
   return `<!doctype html><html><head><meta charset="utf-8" />${vp}<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:14px;line-height:1.6;}</style></head><body>${src}</body></html>`;
 }
 
-function touchDist(touches: ReadonlyArray<{ pageX: number; pageY: number }>): number {
-  if (touches.length < 2) return 0;
-  const dx = touches[0].pageX - touches[1].pageX;
-  const dy = touches[0].pageY - touches[1].pageY;
-  return Math.hypot(dx, dy);
-}
-
 /**
  * Native 60fps Gesture Image Viewer:
- * - Two-finger pinch zoom (1x – 5x)
- * - One-finger pan/drag when zoomed (or freely)
- * - Double-tap to toggle 1x ↔ 2.5x zoom
+ * - Two-finger focal-point pinch zoom (1x – 6x) + simultaneous two-finger pan
+ * - Seamless 2-finger -> 1-finger handoff without jumping or freezing
+ * - One-finger pan with edge spring-back when zoomed
+ * - Double-tap focal zoom (1x <-> 2.5x right where you tap)
  * - Smooth 90° rotation + 1-tap reset
+ *
+ * Uses direct multi-touch events (`onTouchStart`/`onTouchMove`/`onTouchEnd`) + `pointerEvents="none"`
+ * on child views so Android RN Fabric never drops `onResponderMove` events on child `<Image>` hits.
  */
 function InteractiveImageCanvas({
   uri,
@@ -92,28 +97,76 @@ function InteractiveImageCanvas({
   onTransformDirty: (dirty: boolean) => void;
   onImageError?: () => void;
 }) {
-  const win = Dimensions.get('window');
+  const win = useWindowDimensions();
   const baseW = win.width;
   const baseH = Math.max(320, win.height - 170);
+
+  const stageSizeRef = useRef({
+    w: baseW,
+    h: baseH,
+  });
 
   const scaleAnim = useRef(new Animated.Value(1)).current;
   const txAnim = useRef(new Animated.Value(0)).current;
   const tyAnim = useRef(new Animated.Value(0)).current;
   const rotAnim = useRef(new Animated.Value(0)).current;
 
-  const stateRef = useRef({
+  const stateRef = useRef<{
+    scale: number;
+    tx: number;
+    ty: number;
+    pinchAnchor: PinchAnchor | null;
+    panStartX: number;
+    panStartY: number;
+    panStartTx: number;
+    panStartTy: number;
+    tapLocalX: number;
+    tapLocalY: number;
+    lastTapAt: number;
+    wasMultiTouch: boolean;
+    moved: boolean;
+    lastDirty: boolean;
+  }>({
     scale: 1,
     tx: 0,
     ty: 0,
-    pinchStartDist: 0,
-    pinchStartScale: 1,
+    pinchAnchor: null,
     panStartX: 0,
     panStartY: 0,
     panStartTx: 0,
     panStartTy: 0,
+    tapLocalX: 0,
+    tapLocalY: 0,
     lastTapAt: 0,
-    wasPinching: false,
+    wasMultiTouch: false,
+    moved: false,
+    lastDirty: false,
   });
+
+  const notifyDirty = useCallback(
+    (dirty: boolean) => {
+      if (stateRef.current.lastDirty !== dirty) {
+        stateRef.current.lastDirty = dirty;
+        onTransformDirty(dirty);
+      }
+    },
+    [onTransformDirty],
+  );
+
+  const springTo = useCallback(
+    (scale: number, tx: number, ty: number) => {
+      stateRef.current.scale = scale;
+      stateRef.current.tx = tx;
+      stateRef.current.ty = ty;
+      Animated.parallel([
+        Animated.spring(scaleAnim, { toValue: scale, useNativeDriver: true, speed: 26, bounciness: 3 }),
+        Animated.spring(txAnim, { toValue: tx, useNativeDriver: true, speed: 26, bounciness: 3 }),
+        Animated.spring(tyAnim, { toValue: ty, useNativeDriver: true, speed: 26, bounciness: 3 }),
+      ]).start();
+      notifyDirty(Math.abs(scale - 1) > 0.04 || Math.abs(tx) > 4 || Math.abs(ty) > 4);
+    },
+    [scaleAnim, txAnim, tyAnim, notifyDirty],
+  );
 
   useEffect(() => {
     Animated.spring(rotAnim, {
@@ -126,117 +179,202 @@ function InteractiveImageCanvas({
 
   useEffect(() => {
     if (resetSignal === 0) return;
+    stateRef.current.pinchAnchor = null;
+    springTo(1, 0, 0);
+  }, [resetSignal, springTo]);
+
+  useEffect(() => {
     stateRef.current.scale = 1;
     stateRef.current.tx = 0;
     stateRef.current.ty = 0;
-    Animated.parallel([
-      Animated.spring(scaleAnim, { toValue: 1, useNativeDriver: true, speed: 26, bounciness: 4 }),
-      Animated.spring(txAnim, { toValue: 0, useNativeDriver: true, speed: 26, bounciness: 4 }),
-      Animated.spring(tyAnim, { toValue: 0, useNativeDriver: true, speed: 26, bounciness: 4 }),
-    ]).start();
-    onTransformDirty(false);
-  }, [resetSignal, scaleAnim, txAnim, tyAnim, onTransformDirty]);
+    stateRef.current.pinchAnchor = null;
+    scaleAnim.setValue(1);
+    txAnim.setValue(0);
+    tyAnim.setValue(0);
+    notifyDirty(false);
+  }, [uri, scaleAnim, txAnim, tyAnim, notifyDirty]);
 
-  const clampPan = (tx: number, ty: number, sc: number) => {
-    const maxX = (baseW * Math.max(0, sc - 1)) / 2 + 80;
-    const maxY = (baseH * Math.max(0, sc - 1)) / 2 + 80;
-    return {
-      x: Math.max(-maxX, Math.min(maxX, tx)),
-      y: Math.max(-maxY, Math.min(maxY, ty)),
-    };
+  const toLocalPoint = (t: { locationX?: number; locationY?: number; pageX: number; pageY: number }) => ({
+    pageX: typeof t.locationX === 'number' && Number.isFinite(t.locationX) ? t.locationX : t.pageX,
+    pageY: typeof t.locationY === 'number' && Number.isFinite(t.locationY) ? t.locationY : t.pageY,
+  });
+
+  const getStageMetrics = () => {
+    const w = stageSizeRef.current.w || baseW;
+    const h = stageSizeRef.current.h || baseH;
+    return { cx: w / 2, cy: h / 2, w, h };
   };
 
-  const pan = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onPanResponderGrant: evt => {
-        const touches = evt.nativeEvent.touches;
-        const st = stateRef.current;
-        st.wasPinching = false;
-        if (touches.length >= 2) {
-          st.pinchStartDist = touchDist(touches);
-          st.pinchStartScale = st.scale;
-          st.wasPinching = true;
-        } else if (touches.length === 1) {
-          st.panStartX = touches[0].pageX;
-          st.panStartY = touches[0].pageY;
+  const handleTouchStart = useCallback((evt: GestureResponderEvent) => {
+    const touches = evt.nativeEvent.touches;
+    const st = stateRef.current;
+    if (touches.length >= 2) {
+      const { cx, cy } = getStageMetrics();
+      const p0 = toLocalPoint(touches[0]);
+      const p1 = toLocalPoint(touches[1]);
+      const mid = getTouchMidpoint(p0, p1, cx, cy);
+      const dist = getTouchDistance(p0, p1);
+      st.pinchAnchor = {
+        startDist: Math.max(dist, 1),
+        startScale: st.scale,
+        startTx: st.tx,
+        startTy: st.ty,
+        startMidX: mid.x,
+        startMidY: mid.y,
+      };
+      st.wasMultiTouch = true;
+      st.moved = true;
+      st.lastTapAt = 0;
+    } else if (touches.length === 1) {
+      const p0 = toLocalPoint(touches[0]);
+      st.pinchAnchor = null;
+      st.wasMultiTouch = false;
+      st.moved = false;
+      st.panStartX = touches[0].pageX;
+      st.panStartY = touches[0].pageY;
+      st.tapLocalX = p0.pageX;
+      st.tapLocalY = p0.pageY;
+      st.panStartTx = st.tx;
+      st.panStartTy = st.ty;
+    }
+  }, []);
+
+  const handleTouchMove = useCallback(
+    (evt: GestureResponderEvent) => {
+      const touches = evt.nativeEvent.touches;
+      const st = stateRef.current;
+      const { cx, cy, w, h } = getStageMetrics();
+
+      if (touches.length >= 2) {
+        const p0 = toLocalPoint(touches[0]);
+        const p1 = toLocalPoint(touches[1]);
+        const dist = getTouchDistance(p0, p1);
+        const mid = getTouchMidpoint(p0, p1, cx, cy);
+        if (!st.pinchAnchor) {
+          st.pinchAnchor = {
+            startDist: Math.max(dist, 1),
+            startScale: st.scale,
+            startTx: st.tx,
+            startTy: st.ty,
+            startMidX: mid.x,
+            startMidY: mid.y,
+          };
+        }
+        st.wasMultiTouch = true;
+        st.moved = true;
+        const next = computePinchTransform(st.pinchAnchor, dist, mid.x, mid.y, w, h);
+        st.scale = next.scale;
+        st.tx = next.tx;
+        st.ty = next.ty;
+        scaleAnim.setValue(next.scale);
+        txAnim.setValue(next.tx);
+        tyAnim.setValue(next.ty);
+        notifyDirty(Math.abs(next.scale - 1) > 0.04 || Math.abs(next.tx) > 4 || Math.abs(next.ty) > 4);
+      } else if (touches.length === 1) {
+        const t = touches[0];
+        if (st.pinchAnchor) {
+          // Seamless 2-finger -> 1-finger handoff
+          st.pinchAnchor = null;
+          st.panStartX = t.pageX;
+          st.panStartY = t.pageY;
           st.panStartTx = st.tx;
           st.panStartTy = st.ty;
-        }
-      },
-      onPanResponderMove: evt => {
-        const touches = evt.nativeEvent.touches;
-        const st = stateRef.current;
-        if (touches.length >= 2) {
-          const dist = touchDist(touches);
-          if (!st.pinchStartDist) {
-            st.pinchStartDist = dist;
-            st.pinchStartScale = st.scale;
-          }
-          st.wasPinching = true;
-          if (st.pinchStartDist > 0) {
-            const nextScale = Math.max(0.85, Math.min(5, st.pinchStartScale * (dist / st.pinchStartDist)));
-            st.scale = nextScale;
-            scaleAnim.setValue(nextScale);
-            onTransformDirty(Math.abs(nextScale - 1) > 0.05 || Math.abs(st.tx) > 4 || Math.abs(st.ty) > 4);
-          }
-        } else if (touches.length === 1 && !st.wasPinching) {
-          const dx = touches[0].pageX - st.panStartX;
-          const dy = touches[0].pageY - st.panStartY;
-          const clamped = clampPan(st.panStartTx + dx, st.panStartTy + dy, st.scale);
-          st.tx = clamped.x;
-          st.ty = clamped.y;
-          txAnim.setValue(clamped.x);
-          tyAnim.setValue(clamped.y);
-          if (Math.abs(clamped.x) > 4 || Math.abs(clamped.y) > 4) {
-            onTransformDirty(true);
-          }
-        }
-      },
-      onPanResponderRelease: (evt, gs) => {
-        const st = stateRef.current;
-        st.pinchStartDist = 0;
-
-        // Snap back cleanly if pinched below 1x
-        if (st.scale < 1) {
-          st.scale = 1;
-          st.tx = 0;
-          st.ty = 0;
-          Animated.parallel([
-            Animated.spring(scaleAnim, { toValue: 1, useNativeDriver: true, speed: 26, bounciness: 4 }),
-            Animated.spring(txAnim, { toValue: 0, useNativeDriver: true, speed: 26, bounciness: 4 }),
-            Animated.spring(tyAnim, { toValue: 0, useNativeDriver: true, speed: 26, bounciness: 4 }),
-          ]).start();
-          onTransformDirty(false);
           return;
         }
-
-        // Double-tap toggles 1x ↔ 2.5x zoom smoothly
-        const moved = Math.hypot(gs.dx, gs.dy);
-        if (!st.wasPinching && moved < 10) {
-          const now = Date.now();
-          if (now - st.lastTapAt < 280) {
-            st.lastTapAt = 0;
-            const nextScale = st.scale > 1.3 ? 1 : 2.5;
-            st.scale = nextScale;
-            if (nextScale === 1) {
-              st.tx = 0;
-              st.ty = 0;
-            }
-            Animated.parallel([
-              Animated.spring(scaleAnim, { toValue: nextScale, useNativeDriver: true, speed: 26, bounciness: 4 }),
-              Animated.spring(txAnim, { toValue: st.tx, useNativeDriver: true, speed: 26, bounciness: 4 }),
-              Animated.spring(tyAnim, { toValue: st.ty, useNativeDriver: true, speed: 26, bounciness: 4 }),
-            ]).start();
-            onTransformDirty(nextScale > 1.05);
-          } else {
-            st.lastTapAt = now;
-          }
+        const rawDx = t.pageX - st.panStartX;
+        const rawDy = t.pageY - st.panStartY;
+        if (Math.hypot(rawDx, rawDy) > 6) {
+          st.moved = true;
         }
-      },
-    }),
-  ).current;
+        if (st.scale <= 1.02) {
+          // Gentle rubber-band resistance at 1x, springs cleanly back on release
+          const dampTx = rawDx * 0.28;
+          const dampTy = rawDy * 0.28;
+          st.tx = dampTx;
+          st.ty = dampTy;
+          txAnim.setValue(dampTx);
+          tyAnim.setValue(dampTy);
+        } else {
+          const clamped = clampImagePan(st.panStartTx + rawDx, st.panStartTy + rawDy, st.scale, w, h, 72);
+          st.tx = clamped.tx;
+          st.ty = clamped.ty;
+          txAnim.setValue(clamped.tx);
+          tyAnim.setValue(clamped.ty);
+          notifyDirty(true);
+        }
+      }
+    },
+    [scaleAnim, txAnim, tyAnim, notifyDirty],
+  );
+
+  const handleTouchEnd = useCallback(
+    (evt: GestureResponderEvent) => {
+      const touches = evt.nativeEvent.touches;
+      const st = stateRef.current;
+      const { cx, cy, w, h } = getStageMetrics();
+
+      if (touches.length >= 2) {
+        const p0 = toLocalPoint(touches[0]);
+        const p1 = toLocalPoint(touches[1]);
+        const dist = getTouchDistance(p0, p1);
+        const mid = getTouchMidpoint(p0, p1, cx, cy);
+        st.pinchAnchor = {
+          startDist: Math.max(dist, 1),
+          startScale: st.scale,
+          startTx: st.tx,
+          startTy: st.ty,
+          startMidX: mid.x,
+          startMidY: mid.y,
+        };
+        return;
+      }
+
+      if (touches.length === 1) {
+        // One finger still down after pinch: re-anchor single-finger pan cleanly
+        st.pinchAnchor = null;
+        st.panStartX = touches[0].pageX;
+        st.panStartY = touches[0].pageY;
+        st.panStartTx = st.tx;
+        st.panStartTy = st.ty;
+        return;
+      }
+
+      // All fingers lifted
+      st.pinchAnchor = null;
+
+      if (st.scale < 1.02) {
+        if (Math.abs(st.scale - 1) > 0.005 || Math.abs(st.tx) > 1 || Math.abs(st.ty) > 1) {
+          springTo(1, 0, 0);
+        } else {
+          notifyDirty(false);
+        }
+      } else {
+        const settled = clampImagePan(st.tx, st.ty, st.scale, w, h, 0);
+        if (Math.abs(settled.tx - st.tx) > 1 || Math.abs(settled.ty - st.ty) > 1) {
+          springTo(st.scale, settled.tx, settled.ty);
+        }
+      }
+
+      // Double-tap focal zoom (1x <-> 2.5x right at the tapped point)
+      if (!st.wasMultiTouch && !st.moved) {
+        const now = Date.now();
+        if (now - st.lastTapAt < 280) {
+          st.lastTapAt = 0;
+          const next = computeDoubleTapTransform(
+            st.scale,
+            st.tapLocalX - cx,
+            st.tapLocalY - cy,
+            w,
+            h,
+          );
+          springTo(next.scale, next.tx, next.ty);
+        } else {
+          st.lastTapAt = now;
+        }
+      }
+    },
+    [springTo, notifyDirty],
+  );
 
   const rotateStr = rotAnim.interpolate({
     inputRange: [-3600, 3600],
@@ -244,8 +382,25 @@ function InteractiveImageCanvas({
   });
 
   return (
-    <View style={styles.imgStage} {...pan.panHandlers}>
+    <View
+      collapsable={false}
+      onLayout={e => {
+        const { width, height } = e.nativeEvent.layout;
+        if (width > 0 && height > 0) {
+          stageSizeRef.current = { w: width, h: height };
+        }
+      }}
+      style={styles.imgStage}
+      onStartShouldSetResponder={() => true}
+      onMoveShouldSetResponder={() => true}
+      onResponderTerminationRequest={() => false}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchEnd}
+    >
       <Animated.View
+        pointerEvents="none"
         style={{
           width: baseW - 16,
           height: baseH,
