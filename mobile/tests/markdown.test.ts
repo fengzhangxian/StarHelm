@@ -423,4 +423,11 @@ test('markdown images inside .md files resolve relative baseDir, titles, URL-enc
   assert.equal(inlineImgs.length, 2);
   assert.equal(inlineImgs[0].type === 'image' && inlineImgs[0].target, 'inline_shot.png');
   assert.equal(inlineImgs[1].type === 'image' && inlineImgs[1].target, './a.png');
+
+  // Bare example image filenames inside backticks (e.g. `data.png` in specs) must stay inline code,
+  // NOT turn into broken image boxes! While real path-bearing backticks stay file links.
+  const specToks = parseInlineTokens('旧版不带 `mode` 仍返回 `data.png` ，真实路径 `./images/shot.png` 保留。');
+  assert.ok(specToks.some(t => t.type === 'code' && t.code === 'data.png'), 'bare `data.png` should stay code');
+  assert.ok(!specToks.some(t => t.type === 'file' && t.path === 'data.png'), 'bare `data.png` must not become image file');
+  assert.ok(specToks.some(t => t.type === 'file' && t.isImage && t.path === './images/shot.png'), 'path-bearing image should stay file');
 });

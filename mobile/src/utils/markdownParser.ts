@@ -437,14 +437,24 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
           const trimmedCode = inner.trim();
           if (isLikelyLocalFilePath(trimmedCode)) {
             const ref = parseLocalFileRef(trimmedCode);
-            tokens.push({
-              type: 'file',
-              label: ref.linePart ? `${ref.baseName}:${ref.linePart}` : ref.baseName,
-              path: ref.filePart,
-              line: ref.linePart || undefined,
-              isHtml: ref.isHtml,
-              isImage: ref.isImage,
-            });
+            const hasPathSep =
+              /[\\/]/.test(ref.filePart) ||
+              /^file:\/\//i.test(trimmedCode) ||
+              /^[A-Za-z]:/.test(ref.filePart);
+            // Bare example image filenames in backticks (e.g. `data.png`, `avatar.webp` in API specs)
+            // are prose/code identifiers, NOT real local image attachments!
+            if (ref.isImage && !hasPathSep) {
+              tokens.push({ type: 'code', code: inner });
+            } else {
+              tokens.push({
+                type: 'file',
+                label: ref.linePart ? `${ref.baseName}:${ref.linePart}` : ref.baseName,
+                path: ref.filePart,
+                line: ref.linePart || undefined,
+                isHtml: ref.isHtml,
+                isImage: ref.isImage,
+              });
+            }
           } else {
             tokens.push({ type: 'code', code: inner });
           }

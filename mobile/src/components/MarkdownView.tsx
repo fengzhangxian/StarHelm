@@ -75,6 +75,7 @@ export function InlinePreviewImage({
   taskId,
   baseDir,
   compact = false,
+  speculative = false,
 }: {
   theme: ThemePalette;
   target: string;
@@ -82,6 +83,8 @@ export function InlinePreviewImage({
   taskId?: string;
   baseDir?: string;
   compact?: boolean;
+  /** True for heuristic file-path mentions (not explicit `![alt](...)`); hides cleanly if file doesn't exist. */
+  speculative?: boolean;
 }) {
   const { resolveImageUri, openImagePreview, online } = usePreview();
   const [uri, setUri] = useState<string | null>(
@@ -137,6 +140,12 @@ export function InlinePreviewImage({
 
   const caption = (alt || '').trim() || '图片';
   const renderAsSvg = Boolean(uri && !failed && isSvgImageUri(uri, target) && NativeSvgWebView);
+
+  // Heuristic file-path mentions in prose/specs (e.g. `docs/example.png`) should NOT pollute
+  // the document with empty loading/error boxes when no such local file actually exists.
+  if (speculative && (loading || failed || !uri)) {
+    return null;
+  }
 
   return (
     <Pressable
@@ -194,12 +203,15 @@ export function InlinePreviewImage({
  * Extracts all inline image tokens embedded inside a token tree so they render as real visual
  * thumbnails right beneath the paragraph/list line instead of plain path strings.
  */
-function collectImages(tokens: InlineToken[], out: Array<{ alt: string; target: string }>) {
+function collectImages(
+  tokens: InlineToken[],
+  out: Array<{ alt: string; target: string; speculative?: boolean }>,
+) {
   for (const tk of tokens) {
     if (tk.type === 'image') {
-      out.push({ alt: tk.alt, target: tk.target });
+      out.push({ alt: tk.alt, target: tk.target, speculative: false });
     } else if (tk.type === 'file' && tk.isImage) {
-      out.push({ alt: tk.label, target: tk.path });
+      out.push({ alt: tk.label, target: tk.path, speculative: true });
     } else if (tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') {
       collectImages(tk.children, out);
     } else if (tk.type === 'link') {
@@ -414,7 +426,7 @@ function RichLineWithImages({
   textStyleExtra?: TextStyle;
 }) {
   const tokens = parseInlineTokens(text);
-  const embeddedImgs: Array<{ alt: string; target: string }> = [];
+  const embeddedImgs: Array<{ alt: string; target: string; speculative?: boolean }> = [];
   collectImages(tokens, embeddedImgs);
 
   return (
@@ -433,6 +445,7 @@ function RichLineWithImages({
               taskId={ctx.taskId}
               baseDir={ctx.baseDir}
               compact={compact}
+              speculative={im.speculative}
             />
           ))}
         </View>
@@ -681,7 +694,7 @@ function renderBlockList(
               >
                 {b.headers.map((_, ci) => {
                   const cellTokens = parseInlineTokens(r[ci] || '');
-                  const cellImgs: Array<{ alt: string; target: string }> = [];
+                  const cellImgs: Array<{ alt: string; target: string; speculative?: boolean }> = [];
                   collectImages(cellTokens, cellImgs);
                   return (
                     <View
@@ -700,6 +713,7 @@ function renderBlockList(
                           taskId={taskId}
                           baseDir={ctx.baseDir}
                           compact
+                          speculative={im.speculative}
                         />
                       ))}
                     </View>

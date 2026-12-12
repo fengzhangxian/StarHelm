@@ -1,9 +1,9 @@
 import type { ExpoConfig, ConfigContext } from 'expo/config';
 
-const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.117';
+const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.118';
 const androidVersionCode = (() => {
   const parsed = Number.parseInt(process.env.STARHELM_ANDROID_VERSION_CODE || '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1117;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1118;
 })();
 
 export default ({ config }: ConfigContext): ExpoConfig => ({
