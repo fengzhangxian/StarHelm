@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   BackHandler,
+  KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
@@ -9,6 +10,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassButton, GlassSurface } from '../components/LiquidGlass';
@@ -47,6 +49,7 @@ export function CodeReviewDetailScreen({
   const [summary, setSummary] = useState(item.summary || '');
   const [editingSummary, setEditingSummary] = useState(false);
   const [findings, setFindings] = useState<CodeReviewFinding[]>(item.findings || []);
+  const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
 
   useEffect(() => {
@@ -81,7 +84,11 @@ export function CodeReviewDetailScreen({
   };
 
   return (
-    <View style={styles.root}>
+    <KeyboardAvoidingView
+      style={styles.root}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
+    >
       {/* Floating Liquid Glass Nav */}
       <View style={styles.nav}>
         <Pressable onPress={onBack} hitSlop={10}>
@@ -313,7 +320,7 @@ export function CodeReviewDetailScreen({
           </GlassSurface>
         </View>
       )}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

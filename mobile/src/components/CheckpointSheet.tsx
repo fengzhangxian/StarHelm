@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -415,7 +416,10 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   cmdBox: { padding: 10, borderRadius: 8, borderWidth: 1, marginBottom: 12 },
-  cmdTxt: { fontSize: 12, fontFamily: 'monospace' },
+  cmdTxt: {
+    fontSize: 12,
+    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
+  },
   optWrap: { gap: 8, marginBottom: 12 },
   optBtn: {
     flexDirection: 'row',

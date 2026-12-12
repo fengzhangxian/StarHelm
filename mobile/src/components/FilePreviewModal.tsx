@@ -45,10 +45,13 @@ let NativeWebView: React.ComponentType<{
   domStorageEnabled?: boolean;
   allowFileAccess?: boolean;
   allowUniversalAccessFromFileURLs?: boolean;
+  allowingReadAccessToURL?: string;
   scalesPageToFit?: boolean;
   setBuiltInZoomControls?: boolean;
   setDisplayZoomControls?: boolean;
 }> | null = null;
+
+let IOS_BUNDLE_DIR = '';
 
 if (Platform.OS !== 'web') {
   try {
@@ -57,6 +60,15 @@ if (Platform.OS !== 'web') {
     NativeWebView = mod?.WebView || mod?.default || null;
   } catch {
     NativeWebView = null;
+  }
+  if (Platform.OS === 'ios') {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const fs = require('expo-file-system');
+      if (typeof fs?.bundleDirectory === 'string') {
+        IOS_BUNDLE_DIR = fs.bundleDirectory;
+      }
+    } catch {}
   }
 }
 
@@ -619,13 +631,19 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 <NativeWebView
                   source={{
                     html: injectResponsiveViewport(payload.content || ''),
-                    baseUrl: Platform.OS === 'android' ? 'file:///android_asset/' : '',
+                    baseUrl:
+                      Platform.OS === 'android'
+                        ? 'file:///android_asset/'
+                        : Platform.OS === 'ios' && IOS_BUNDLE_DIR
+                          ? IOS_BUNDLE_DIR
+                          : '',
                   }}
                   originWhitelist={['*']}
                   javaScriptEnabled
                   domStorageEnabled
                   allowFileAccess
                   allowUniversalAccessFromFileURLs
+                  allowingReadAccessToURL={Platform.OS === 'ios' && IOS_BUNDLE_DIR ? IOS_BUNDLE_DIR : undefined}
                   scalesPageToFit
                   setBuiltInZoomControls
                   setDisplayZoomControls={false}

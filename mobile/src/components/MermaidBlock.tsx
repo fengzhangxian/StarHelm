@@ -16,12 +16,15 @@ let NativeWebView: React.ComponentType<{
   domStorageEnabled?: boolean;
   allowFileAccess?: boolean;
   allowUniversalAccessFromFileURLs?: boolean;
+  allowingReadAccessToURL?: string;
   scrollEnabled?: boolean;
   scalesPageToFit?: boolean;
   setBuiltInZoomControls?: boolean;
   setDisplayZoomControls?: boolean;
   onMessage?: (ev: { nativeEvent: { data: string } }) => void;
 }> | null = null;
+
+let IOS_BUNDLE_DIR = '';
 
 if (Platform.OS !== 'web') {
   try {
@@ -30,6 +33,15 @@ if (Platform.OS !== 'web') {
     NativeWebView = mod?.WebView || mod?.default || null;
   } catch {
     NativeWebView = null;
+  }
+  if (Platform.OS === 'ios') {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const fs = require('expo-file-system');
+      if (typeof fs?.bundleDirectory === 'string') {
+        IOS_BUNDLE_DIR = fs.bundleDirectory;
+      }
+    } catch {}
   }
 }
 
@@ -52,15 +64,21 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
           'file:///android_asset/mermaid.min.js',
           'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
         ]
-      : Platform.OS === 'web'
+      : Platform.OS === 'ios'
         ? [
-            '/mermaid.min.js',
-            'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
-          ]
-        : [
+            ...(IOS_BUNDLE_DIR ? [`${IOS_BUNDLE_DIR}mermaid.min.js`] : ['mermaid.min.js']),
             'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
             'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js',
-          ];
+          ]
+        : Platform.OS === 'web'
+          ? [
+              '/mermaid.min.js',
+              'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
+            ]
+          : [
+              'https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js',
+              'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js',
+            ];
 
   return `<!doctype html>
 <html>
@@ -250,13 +268,19 @@ export function MermaidBlock({
           <NativeWebView
             source={{
               html: inlineHtml,
-              baseUrl: Platform.OS === 'android' ? 'file:///android_asset/' : '',
+              baseUrl:
+                Platform.OS === 'android'
+                  ? 'file:///android_asset/'
+                  : Platform.OS === 'ios' && IOS_BUNDLE_DIR
+                    ? IOS_BUNDLE_DIR
+                    : '',
             }}
             originWhitelist={['*']}
             javaScriptEnabled
             domStorageEnabled
             allowFileAccess
             allowUniversalAccessFromFileURLs
+            allowingReadAccessToURL={Platform.OS === 'ios' && IOS_BUNDLE_DIR ? IOS_BUNDLE_DIR : undefined}
             scrollEnabled={false}
             style={{ flex: 1, backgroundColor: theme.mermaid.bg }}
             onMessage={ev => {

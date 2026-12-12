@@ -45,7 +45,7 @@ export function BottomSheet({ visible, title, theme, onClose, children }: Bottom
           style={[
             styles.sheet,
             {
-              backgroundColor: theme.bg,
+              backgroundColor: Platform.OS === 'ios' ? theme.glassBgStrong : theme.bg,
               borderColor: theme.glassBorder,
               paddingBottom: Math.max(insets.bottom, 14) + 8,
             },

@@ -221,8 +221,165 @@ jobs:
           if-no-files-found: error
           path: dist/mobile-out/StarHelm-v*-android.apk
 
+  build-mobile-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: cocoapods-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-
+
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ -z "$TAG" || "$TAG" != v* ]]; then TAG="v0.1.0"; fi
+          VER="${TAG#v}"
+          BASE="${VER%%-*}"
+          IFS='.' read -r MAJ MIN PAT <<< "$BASE"
+          MAJ="${MAJ:-0}"; MIN="${MIN:-0}"; PAT="${PAT:-0}"
+          VCODE=$(( MAJ * 1000000 + MIN * 1000 + PAT ))
+          if (( VCODE < 1 )); then VCODE=1; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "build_number=$VCODE" >> "$GITHUB_OUTPUT"
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Expo prebuild & CocoaPods install (iOS)
+        working-directory: mobile
+        env:
+          CI: '1'
+          EXPO_NO_TELEMETRY: '1'
+          STARHELM_MOBILE_VERSION: ${{ steps.ver.outputs.version }}
+          STARHELM_IOS_BUILD_NUMBER: ${{ steps.ver.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          npx expo prebuild --platform ios --no-install
+          test -f ios/StarHelm/mermaid.min.js
+          grep -q "NSPhotoLibraryAddUsageDescription" ios/StarHelm/Info.plist
+          cd ios
+          pod install
+
+      - name: Build iOS Release IPA
+        working-directory: mobile
+        env:
+          CI: '1'
+          STARHELM_MOBILE_VERSION: ${{ steps.ver.outputs.version }}
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist/mobile-out
+
+          if [[ -n "${IOS_CERTIFICATE_BASE64:-}" && -n "${IOS_PROVISIONING_PROFILE_BASE64:-}" && -n "${IOS_TEAM_ID:-}" ]]; then
+            echo "Building signed iOS IPA..."
+            KEYCHAIN_PATH="$RUNNER_TEMP/starhelm-ios.keychain-db"
+            KEYCHAIN_PASS="starhelm-ci-keychain"
+            CERT_PATH="$RUNNER_TEMP/cert.p12"
+            PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+
+            echo -n "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+            echo -n "$IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "${IOS_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+            PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$PROFILE_PATH")")
+            cp "$PROFILE_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"${PROFILE_UUID}.mobileprovision"
+
+            EXPORT_METHOD="${IOS_EXPORT_METHOD:-ad-hoc}"
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${IOS_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+          </dict>
+          </plist>
+          EOF
+
+            xcodebuild \
+              -workspace ios/StarHelm.xcworkspace \
+              -scheme StarHelm \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$RUNNER_TEMP/StarHelm.xcarchive" \
+              DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
+              archive
+
+            xcodebuild -exportArchive \
+              -archivePath "$RUNNER_TEMP/StarHelm.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$RUNNER_TEMP/ipa-export"
+
+            cp "$RUNNER_TEMP"/ipa-export/*.ipa "../dist/mobile-out/StarHelm-v${STARHELM_MOBILE_VERSION}-ios.ipa"
+          else
+            echo "Building unsigned sideload iOS IPA (AltStore / SideStore / Sideloadly / TrollStore)..."
+            xcodebuild \
+              -workspace ios/StarHelm.xcworkspace \
+              -scheme StarHelm \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath ios/build \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+
+            APP_PATH="ios/build/Build/Products/Release-iphoneos/StarHelm.app"
+            test -d "$APP_PATH"
+            test -f "$APP_PATH/main.jsbundle"
+            test -f "$APP_PATH/mermaid.min.js"
+
+            STAGE="$RUNNER_TEMP/ipa-stage"
+            rm -rf "$STAGE"
+            mkdir -p "$STAGE/Payload"
+            cp -R "$APP_PATH" "$STAGE/Payload/StarHelm.app"
+            (cd "$STAGE" && zip -qry "$GITHUB_WORKSPACE/dist/mobile-out/StarHelm-v${STARHELM_MOBILE_VERSION}-ios-unsigned.ipa" Payload)
+          fi
+
+          ls -lh ../dist/mobile-out
+
+      - name: Upload Mobile iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: starhelm-mobile-ios
+          if-no-files-found: error
+          path: dist/mobile-out/StarHelm-v*-ios*.ipa
+
   publish-release:
-    needs: [build-windows, build-macos, build-relay, build-mobile-android]
+    needs: [build-windows, build-macos, build-relay, build-mobile-android, build-mobile-ios]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

@@ -928,7 +928,9 @@ export function SettingsScreen({
                   <View style={[styles.updateHintBar, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
                     <Ionicons name="sparkles-outline" size={15} color={theme.accent} />
                     <Text style={{ color: theme.text1, fontSize: 12.5, flex: 1, fontWeight: '600' }}>
-                      {`检测到 v${updateInfo.latestVersion}${updateInfo.assetSize ? `（${formatBytes(updateInfo.assetSize)}）` : ''}，可一键下载覆盖安装`}
+                      {Platform.OS === 'android'
+                        ? `检测到 v${updateInfo.latestVersion}${updateInfo.assetSize ? `（${formatBytes(updateInfo.assetSize)}）` : ''}，可一键下载覆盖安装`
+                        : `检测到 v${updateInfo.latestVersion}${updateInfo.assetSize ? `（${formatBytes(updateInfo.assetSize)}）` : ''}，可前往发布页获取最新安装包`}
                     </Text>
                   </View>
                 )}
@@ -943,8 +945,12 @@ export function SettingsScreen({
                       theme={theme}
                       variant="primary"
                       size="md"
-                      icon="download-outline"
-                      label={`一键更新 v${updateInfo.latestVersion}`}
+                      icon={Platform.OS === 'android' ? 'download-outline' : 'open-outline'}
+                      label={
+                        Platform.OS === 'android'
+                          ? `一键更新 v${updateInfo.latestVersion}`
+                          : `获取 v${updateInfo.latestVersion}`
+                      }
                       onPress={onOpenUpdateModal}
                       style={{ flex: 1 }}
                     />
@@ -979,7 +985,7 @@ export function SettingsScreen({
 
                 <View style={[styles.kvRow, { borderTopColor: theme.border }]}>
                   <Text style={{ color: theme.text3, fontSize: 12.5 }}>设备公钥指纹</Text>
-                  <Text style={{ color: theme.text2, fontSize: 12, fontFamily: 'monospace' }} selectable>
+                  <Text style={{ color: theme.text2, fontSize: 12, fontFamily: monoSampleFont }} selectable>
                     {devicePubFingerprint.slice(0, 16)}…{devicePubFingerprint.slice(-8)}
                   </Text>
                 </View>

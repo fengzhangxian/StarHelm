@@ -20,8 +20,10 @@ const NETWORK_SECURITY_XML = `<?xml version="1.0" encoding="utf-8"?>
 function withLocalNetworkSecurity(config) {
   let withAndroidManifest;
   let withDangerousMod;
+  let withXcodeProject;
+  let IOSConfig;
   try {
-    ({ withAndroidManifest, withDangerousMod } = require('@expo/config-plugins'));
+    ({ withAndroidManifest, withDangerousMod, withXcodeProject, IOSConfig } = require('@expo/config-plugins'));
   } catch {
     return config;
   }
@@ -51,6 +53,33 @@ function withLocalNetworkSecurity(config) {
     }
     return cfg;
   });
+
+  // Bundle offline Mermaid runtime into iOS Xcode app bundle resources so WKWebView renders diagrams offline.
+  if (withXcodeProject && IOSConfig?.XcodeUtils?.addResourceFileToGroup) {
+    config = withXcodeProject(config, cfg => {
+      const { projectRoot, platformProjectRoot } = cfg.modRequest;
+      const mermaidSrc = path.join(projectRoot, 'public', 'mermaid.min.js');
+      if (!fs.existsSync(mermaidSrc)) {
+        return cfg;
+      }
+      const projectName = IOSConfig.XcodeUtils.getProjectName(projectRoot);
+      const destDir = path.join(platformProjectRoot, projectName);
+      const destPath = path.join(destDir, 'mermaid.min.js');
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.copyFileSync(mermaidSrc, destPath);
+
+      const relPath = path.posix.join(projectName, 'mermaid.min.js');
+      if (!cfg.modResults.hasFile(relPath) && !cfg.modResults.hasFile(destPath)) {
+        cfg.modResults = IOSConfig.XcodeUtils.addResourceFileToGroup({
+          filepath: relPath,
+          groupName: projectName,
+          project: cfg.modResults,
+          isBuildFile: true,
+        });
+      }
+      return cfg;
+    });
+  }
 
   return config;
 }

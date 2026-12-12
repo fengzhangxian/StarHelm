@@ -16,6 +16,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
@@ -126,6 +127,7 @@ export function TaskDetailScreen({
   const railSideRef = useRef<'left' | 'right'>('right');
   const dragStartPosRef = useRef({ x: 0, y: 0 });
 
+  const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
   const dueBadge = formatDueBadge(task.due, task.st === 'done');
 
@@ -400,6 +402,7 @@ export function TaskDetailScreen({
     <KeyboardAvoidingView
       style={styles.root}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
     >
       {/* Compact Top Navigation + Status Pill */}
       <View style={styles.nav}>
@@ -1576,7 +1579,7 @@ const styles = StyleSheet.create({
   },
   composerWrap: {
     paddingHorizontal: 14,
-    paddingBottom: Platform.OS === 'ios' ? 20 : 12,
+    paddingBottom: Platform.OS === 'ios' ? 8 : 12,
     paddingTop: 4,
   },
   composer: { padding: 11, gap: 9 },

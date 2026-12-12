@@ -212,7 +212,7 @@ export function UpdateModal({
                         ? '重新唤起安装'
                         : Platform.OS === 'android'
                           ? '立即下载并安装'
-                          : '前往下载新版本'
+                          : '前往发布页下载 iOS 版'
                     }
                     onPress={startInstall}
                   />

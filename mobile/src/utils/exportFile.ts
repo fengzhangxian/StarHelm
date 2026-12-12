@@ -109,6 +109,22 @@ async function materializePayloadToCache(
   throw new Error('该文件体积较大或无可用本地字节，暂无法导出');
 }
 
+function guessIosUtiFromMime(mime?: string, fileName?: string): string | undefined {
+  const m = String(mime || '').toLowerCase();
+  const f = String(fileName || '').toLowerCase();
+  if (m.includes('png') || f.endsWith('.png')) return 'public.png';
+  if (m.includes('jpeg') || m.includes('jpg') || f.endsWith('.jpg') || f.endsWith('.jpeg')) return 'public.jpeg';
+  if (m.includes('gif') || f.endsWith('.gif')) return 'com.compuserve.gif';
+  if (m.includes('svg') || f.endsWith('.svg')) return 'public.svg-image';
+  if (m.includes('webp') || f.endsWith('.webp')) return 'org.webmproject.webp';
+  if (m.includes('html') || f.endsWith('.html') || f.endsWith('.htm')) return 'public.html';
+  if (m.includes('markdown') || f.endsWith('.md')) return 'net.daringfireball.markdown';
+  if (m.includes('json') || f.endsWith('.json')) return 'public.json';
+  if (m.includes('pdf') || f.endsWith('.pdf')) return 'com.adobe.pdf';
+  if (m.startsWith('text/')) return 'public.plain-text';
+  return undefined;
+}
+
 /**
  * Shares an image or any previewed file to other installed apps via native OS Share Sheet.
  */
@@ -124,6 +140,7 @@ export async function sharePreviewPayload(payload: PreviewFilePayload, titleFall
   const mat = await materializePayloadToCache(payload, titleFallback);
   await Sharing.shareAsync(mat.uri, {
     mimeType: mat.mimeType,
+    UTI: Platform.OS === 'ios' ? guessIosUtiFromMime(mat.mimeType, mat.fileName) : undefined,
     dialogTitle: `分享 ${mat.fileName}`,
   });
 }
@@ -157,7 +174,10 @@ export async function savePreviewPayloadLocally(
   const mat = await materializePayloadToCache(payload, titleFallback);
 
   // Images -> save directly to system Photo Album / Gallery
-  if (payload.kind === 'image') {
+  // (SVG is not supported by iOS PHPhotoLibrary / Android MediaStore, so route SVG via OS Share Sheet / Files)
+  const isSvg =
+    /svg/i.test(mat.mimeType) || /\.svg$/i.test(mat.fileName);
+  if (payload.kind === 'image' && !isSvg) {
     const perm = await MediaLibrary.requestPermissionsAsync(true);
     if (!perm.granted) {
       throw new Error('未授予相册写入权限，请在系统设置中允许保存图片');
@@ -197,6 +217,7 @@ export async function savePreviewPayloadLocally(
   if (available) {
     await Sharing.shareAsync(mat.uri, {
       mimeType: mat.mimeType,
+      UTI: Platform.OS === 'ios' ? guessIosUtiFromMime(mat.mimeType, mat.fileName) : undefined,
       dialogTitle: `保存 ${mat.fileName}`,
     });
     return `请在系统面板选择「存储到文件」：${mat.fileName}`;

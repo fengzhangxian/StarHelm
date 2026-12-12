@@ -66,7 +66,7 @@ export function resolvePlatformFontFamily(
       case 'compact':
         return 'AvenirNextCondensed-Regular';
       case 'serif':
-        return 'Georgia';
+        return 'Songti SC';
       case 'mono':
         return 'Menlo';
     }

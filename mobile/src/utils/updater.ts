@@ -84,6 +84,41 @@ export function selectAndroidApkAsset(assets: GitHubReleaseAssetLike[] = []): {
   return { apk: preferred, checksumUrl };
 }
 
+export function selectIosIpaAsset(assets: GitHubReleaseAssetLike[] = []): {
+  ipa: GitHubReleaseAssetLike | null;
+  checksumUrl?: string;
+} {
+  let checksumUrl: string | undefined;
+  const ipas: GitHubReleaseAssetLike[] = [];
+  for (const a of assets) {
+    const low = (a.name || '').toLowerCase();
+    if (low === 'checksums.txt') {
+      checksumUrl = a.browser_download_url;
+    } else if (low.endsWith('.ipa')) {
+      ipas.push(a);
+    }
+  }
+  // Prefer signed IPA when present, then unsigned sideload IPA
+  const preferred =
+    ipas.find(a => /starhelm-v.*-ios\.ipa$/i.test(a.name)) ||
+    ipas.find(a => /starhelm-v.*-ios-unsigned\.ipa$/i.test(a.name)) ||
+    ipas[0] ||
+    null;
+  return { ipa: preferred, checksumUrl };
+}
+
+export function selectReleaseAssetForPlatform(
+  assets: GitHubReleaseAssetLike[] = [],
+  platformOS: string = 'android',
+): { asset: GitHubReleaseAssetLike | null; checksumUrl?: string } {
+  if (platformOS === 'ios') {
+    const { ipa, checksumUrl } = selectIosIpaAsset(assets);
+    return { asset: ipa, checksumUrl };
+  }
+  const { apk, checksumUrl } = selectAndroidApkAsset(assets);
+  return { asset: apk, checksumUrl };
+}
+
 export function parseChecksumsTxt(content: string, fileName: string): string | null {
   const target = fileName.trim().toLowerCase();
   for (const rawLine of String(content || '').split(/\r?\n/)) {
@@ -122,8 +157,8 @@ export function isUpdateAvailable(
 }
 
 export function getInstalledAppVersion(): { version: string; buildCode: string } {
-  let version = '0.1.116';
-  let buildCode = '1116';
+  let version = '0.1.124';
+  let buildCode = '1124';
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const Application = require('expo-application');
@@ -137,22 +172,38 @@ export function getInstalledAppVersion(): { version: string; buildCode: string }
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const Constants = require('expo-constants');
-    const cfgVer = Constants?.default?.expoConfig?.version || Constants?.expoConfig?.version;
-    if ((!version || version === '0.1.116') && cfgVer) {
+    const expoCfg = Constants?.default?.expoConfig || Constants?.expoConfig;
+    const cfgVer = expoCfg?.version;
+    if ((!version || version === '0.1.124') && cfgVer) {
       version = normalizeVersion(cfgVer) || version;
+    }
+    const cfgBuild = expoCfg?.ios?.buildNumber || expoCfg?.android?.versionCode;
+    if ((!buildCode || buildCode === '1124') && cfgBuild) {
+      buildCode = String(cfgBuild);
     }
   } catch {}
   return { version, buildCode };
 }
 
+function getRuntimePlatformOS(): string {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { Platform } = require('react-native');
+    if (typeof Platform?.OS === 'string') return Platform.OS;
+  } catch {}
+  return 'android';
+}
+
 export async function checkMobileUpdate(opts?: {
   currentVersion?: string;
   buildCode?: string;
+  platformOS?: string;
   apiUrl?: string;
 }): Promise<UpdateCheckResult> {
   const installed = getInstalledAppVersion();
   const currentVersion = normalizeVersion(opts?.currentVersion || installed.version);
   const buildCode = opts?.buildCode ?? installed.buildCode;
+  const platformOS = opts?.platformOS || getRuntimePlatformOS();
   const endpoint = opts?.apiUrl || RELEASES_API_URL;
 
   const ctrl = new AbortController();
@@ -188,7 +239,7 @@ export async function checkMobileUpdate(opts?: {
 
     const rel = (await resp.json()) as GitHubReleaseLike;
     const latestVersion = normalizeVersion(rel.tag_name) || currentVersion;
-    const { apk, checksumUrl } = selectAndroidApkAsset(rel.assets || []);
+    const { asset, checksumUrl } = selectReleaseAssetForPlatform(rel.assets || [], platformOS);
 
     return {
       currentVersion,
@@ -199,9 +250,9 @@ export async function checkMobileUpdate(opts?: {
       releaseNotes: (rel.body || '').trim(),
       publishedAt: (rel.published_at || '').trim(),
       releaseUrl: (rel.html_url || RELEASES_PAGE_URL).trim(),
-      assetName: apk?.name,
-      assetUrl: apk?.browser_download_url,
-      assetSize: apk?.size,
+      assetName: asset?.name,
+      assetUrl: asset?.browser_download_url,
+      assetSize: asset?.size,
       checksumUrl,
     };
   } catch (err) {

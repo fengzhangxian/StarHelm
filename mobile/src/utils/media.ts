@@ -8,6 +8,16 @@ export interface PickedImageAttachment {
   uri: string;
 }
 
+function normalizeJpegName(raw?: string | null): string {
+  const base = (raw || '').trim();
+  if (!base) return `screenshot_${Date.now()}.jpg`;
+  if (/\.(jpe?g)$/i.test(base)) return base;
+  if (/\.(heic|heif|png|webp|bmp|tiff?)$/i.test(base)) {
+    return base.replace(/\.(heic|heif|png|webp|bmp|tiff?)$/i, '.jpg');
+  }
+  return `${base}.jpg`;
+}
+
 /**
  * Picks a screenshot/photo from mobile gallery and compresses it to <= 2MB JPEG so it fits
  * smoothly over E2EE mobile RPC without blocking UI or exceeding desktop/relay caps.
@@ -38,14 +48,14 @@ export async function pickCompressedScreenshot(): Promise<PickedImageAttachment 
     );
     if (!smaller.base64) throw new Error('压缩图片失败');
     return {
-      name: asset.fileName || `screenshot_${Date.now()}.jpg`,
+      name: normalizeJpegName(asset.fileName),
       mimeType: 'image/jpeg',
       dataBase64: smaller.base64,
       uri: smaller.uri,
     };
   }
   return {
-    name: asset.fileName || `screenshot_${Date.now()}.jpg`,
+    name: normalizeJpegName(asset.fileName),
     mimeType: 'image/jpeg',
     dataBase64: manip.base64,
     uri: manip.uri,

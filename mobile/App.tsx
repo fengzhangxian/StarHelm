@@ -12,7 +12,7 @@ import {
   useColorScheme,
   View,
 } from 'react-native';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as SystemUI from 'expo-system-ui';
@@ -89,6 +89,101 @@ import type {
 installGlobalTypographyPatch();
 
 type RootTab = 'tasks' | 'codereview' | 'settings';
+
+function FloatingTabDock({
+  theme,
+  tab,
+  showCodeReviewTab,
+  hasUpdate,
+  onSelectTab,
+}: {
+  theme: ReturnType<typeof resolveTheme>;
+  tab: RootTab;
+  showCodeReviewTab: boolean;
+  hasUpdate: boolean;
+  onSelectTab: (next: RootTab) => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const bottomOffset =
+    Platform.OS === 'ios'
+      ? Math.max(insets.bottom, 12) + 6
+      : Math.max(insets.bottom, 14) + 12;
+  const fadeHeight = bottomOffset + 66;
+
+  return (
+    <>
+      <LinearGradient
+        colors={['transparent', theme.bg, theme.bg]}
+        locations={[0, 0.58, 1]}
+        pointerEvents="none"
+        style={[styles.tabDockFade, { height: fadeHeight }]}
+      />
+
+      <View style={[styles.tabDockWrap, { bottom: bottomOffset }]} pointerEvents="box-none">
+        <GlassSurface
+          theme={theme}
+          strong
+          radius={RADIUS.xl}
+          style={[
+            styles.tabDock,
+            { backgroundColor: Platform.OS === 'ios' ? theme.glassBgStrong : theme.bg },
+          ]}
+        >
+          <View style={styles.tabbar}>
+            {(
+              [
+                ['tasks', '任务', 'layers-outline', 'layers'],
+                ...(showCodeReviewTab
+                  ? ([['codereview', '评审', 'git-pull-request-outline', 'git-pull-request']] as const)
+                  : []),
+                ['settings', '设置', 'settings-outline', 'settings'],
+              ] as ReadonlyArray<
+                readonly [RootTab, string, keyof typeof Ionicons.glyphMap, keyof typeof Ionicons.glyphMap]
+              >
+            ).map(([id, lbl, iconOff, iconOn]) => {
+              const active = tab === id;
+              return (
+                <Pressable
+                  key={id}
+                  style={[styles.tabItem, active && { backgroundColor: theme.accentSoft }]}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    onSelectTab(id);
+                  }}
+                >
+                  <View style={{ position: 'relative' }}>
+                    <Ionicons
+                      name={active ? iconOn : iconOff}
+                      size={19}
+                      color={active ? theme.accent : theme.text3}
+                    />
+                    {id === 'settings' && hasUpdate && (
+                      <View
+                        style={[
+                          styles.updateTabDot,
+                          { backgroundColor: theme.err, borderColor: theme.bg },
+                        ]}
+                      />
+                    )}
+                  </View>
+                  <Text
+                    style={{
+                      color: active ? theme.accent : theme.text3,
+                      fontSize: 11.5,
+                      fontWeight: active ? '700' : '500',
+                    }}
+                  >
+                    {lbl}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </GlassSurface>
+      </View>
+    </>
+  );
+}
 
 export default function App() {
   const sysScheme = useColorScheme();
@@ -1105,77 +1200,14 @@ export default function App() {
               )}
             </Animated.View>
 
-            {/* Soft bottom fade scrim so scrolling cards dissolve smoothly behind the floating nav capsule */}
-            <LinearGradient
-              colors={['transparent', theme.bg, theme.bg]}
-              locations={[0, 0.58, 1]}
-              pointerEvents="none"
-              style={styles.tabDockFade}
+            {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule */}
+            <FloatingTabDock
+              theme={theme}
+              tab={tab}
+              showCodeReviewTab={showCodeReviewTab}
+              hasUpdate={Boolean(updateInfo?.hasUpdate)}
+              onSelectTab={setTab}
             />
-
-            {/* Floating Liquid Glass Capsule Tab Bar: opaque backing + generous clearance above OS gesture pill */}
-            <View style={styles.tabDockWrap} pointerEvents="box-none">
-              <GlassSurface
-                theme={theme}
-                strong
-                radius={RADIUS.xl}
-                style={[styles.tabDock, { backgroundColor: theme.bg }]}
-              >
-                <View style={styles.tabbar}>
-                  {(
-                    [
-                      ['tasks', '任务', 'layers-outline', 'layers'],
-                      ...(showCodeReviewTab
-                        ? ([['codereview', '评审', 'git-pull-request-outline', 'git-pull-request']] as const)
-                        : []),
-                      ['settings', '设置', 'settings-outline', 'settings'],
-                    ] as ReadonlyArray<
-                      readonly [RootTab, string, keyof typeof Ionicons.glyphMap, keyof typeof Ionicons.glyphMap]
-                    >
-                  ).map(([id, lbl, iconOff, iconOn]) => {
-                    const active = tab === id;
-                    return (
-                      <Pressable
-                        key={id}
-                        style={[
-                          styles.tabItem,
-                          active && { backgroundColor: theme.accentSoft },
-                        ]}
-                        onPress={() => {
-                          Haptics.selectionAsync().catch(() => {});
-                          setTab(id);
-                        }}
-                      >
-                        <View style={{ position: 'relative' }}>
-                          <Ionicons
-                            name={active ? iconOn : iconOff}
-                            size={19}
-                            color={active ? theme.accent : theme.text3}
-                          />
-                          {id === 'settings' && updateInfo?.hasUpdate && (
-                            <View
-                              style={[
-                                styles.updateTabDot,
-                                { backgroundColor: theme.err, borderColor: theme.bg },
-                              ]}
-                            />
-                          )}
-                        </View>
-                        <Text
-                          style={{
-                            color: active ? theme.accent : theme.text3,
-                            fontSize: 11.5,
-                            fontWeight: active ? '700' : '500',
-                          }}
-                        >
-                          {lbl}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </GlassSurface>
-            </View>
           </>
         )}
 
