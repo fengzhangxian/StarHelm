@@ -244,8 +244,12 @@ function renderTokens(
         return tk.text;
 
       case 'code': {
-        // Prevent awkward mid-token breaks right after a leading `/` (e.g. `/actuator/prometheus`)
-        const safeCode = tk.code.replace(/^\//, '/\u2060');
+        // Prevent awkward mid-token breaks right after a leading `/` (e.g. `/actuator/prometheus`),
+        // and allow long URLs / identifiers (>=20 chars) to wrap gracefully at `/`, `.`, `_`, `?`, `&`.
+        let safeCode = tk.code.replace(/^\//, '/\u2060');
+        if (safeCode.length >= 20) {
+          safeCode = safeCode.replace(/(?!^)([/._?&])(?=\S)/g, '$1\u200B');
+        }
         return (
           <Text
             key={key}
@@ -253,13 +257,13 @@ function renderTokens(
               baseStyle,
               {
                 fontFamily: MONO,
-                fontSize: Math.max(10.5, (baseStyle.fontSize || 14) - 2),
+                fontSize: Math.max(10.5, (baseStyle.fontSize || 14) - 1.5),
                 color: theme.codeText,
                 backgroundColor: theme.codeBg,
               },
             ]}
           >
-            {`\u00A0${safeCode}\u00A0`}
+            {`\u200A${safeCode}\u200A`}
           </Text>
         );
       }
@@ -466,8 +470,11 @@ function renderListItemRow(
   isSub = false,
 ): React.ReactNode {
   const { theme } = ctx;
+  const itemTextStyle: TextStyle = isSub
+    ? { ...baseStyle, color: theme.text2 }
+    : { ...baseStyle, color: theme.text1 };
   return (
-    <View key={idx} style={{ gap: 5 }}>
+    <View key={idx} style={{ gap: isSub ? 5 : 6 }}>
       <View style={[styles.listRow, isSub && styles.subListRow]}>
         {typeof it.checked === 'boolean' ? (
           <Ionicons
@@ -488,7 +495,7 @@ function renderListItemRow(
         )}
         <RichLineWithImages
           text={it.text}
-          baseStyle={baseStyle}
+          baseStyle={itemTextStyle}
           ctx={ctx}
           compact={compact}
           textStyleExtra={it.checked ? { color: theme.text1 } : undefined}
@@ -519,21 +526,32 @@ function renderBlockList(
     if (b.type === 'heading') {
       const sz =
         b.level === 1
-          ? compact ? 16 : 18
+          ? compact ? 17 : 19
           : b.level === 2
-            ? compact ? 15 : 16
+            ? compact ? 15.5 : 16.5
             : b.level === 3
-              ? 14.5
-              : 13.5;
-      const headStyle: TextStyle = { color: theme.text1, fontSize: sz, fontWeight: '700', lineHeight: sz + 7 };
+              ? compact ? 14.5 : 15
+              : 14;
+      const topGap = idx === 0 ? 0 : b.level <= 2 ? (compact ? 8 : 14) : compact ? 6 : 10;
+      const headStyle: TextStyle = { color: theme.text1, fontSize: sz, fontWeight: '700', lineHeight: sz + 8 };
+      const showRule = !compact && b.level <= 2;
       return (
-        <Text
+        <View
           key={idx}
-          style={[styles.heading, headStyle, { marginTop: idx === 0 ? 0 : 4 }]}
-          selectable
+          style={[
+            { marginTop: topGap },
+            showRule && {
+              paddingBottom: 6,
+              marginBottom: 2,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: theme.border,
+            },
+          ]}
         >
-          {renderTokens(parseInlineTokens(b.text), headStyle, ctx, `h${idx}`)}
-        </Text>
+          <Text style={[styles.heading, headStyle]} selectable>
+            {renderTokens(parseInlineTokens(b.text), headStyle, ctx, `h${idx}`)}
+          </Text>
+        </View>
       );
     }
 
@@ -789,9 +807,9 @@ export function MarkdownView({ theme, content, compact = false, taskId, baseDir 
 }
 
 const styles = StyleSheet.create({
-  wrap: { gap: 9 },
-  hr: { height: StyleSheet.hairlineWidth, marginVertical: 4 },
-  heading: { fontWeight: '700', letterSpacing: -0.25 },
+  wrap: { gap: 11 },
+  hr: { height: StyleSheet.hairlineWidth, marginVertical: 6 },
+  heading: { fontWeight: '700', letterSpacing: -0.2 },
   codeCard: {
     borderRadius: RADIUS.md,
     borderWidth: 1,
@@ -831,12 +849,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
-  listBox: { gap: 5 },
+  listBox: { gap: 7 },
   listRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
-  subListWrap: { paddingLeft: 10, gap: 4 },
+  subListWrap: { paddingLeft: 8, gap: 5 },
   subListRow: { gap: 5 },
-  bulletDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 8.5 },
-  subBulletDot: { width: 4, height: 4, borderRadius: 2, marginTop: 9 },
+  bulletDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 9.5 },
+  subBulletDot: { width: 3.5, height: 3.5, borderRadius: 2, marginTop: 10 },
   listNum: { fontSize: 12.5, fontWeight: '700', minWidth: 14, marginTop: 1, fontVariant: ['tabular-nums'] },
   tableScroll: { borderRadius: RADIUS.md, borderWidth: 1, overflow: 'hidden' },
   tableRow: { flexDirection: 'row', alignItems: 'stretch' },

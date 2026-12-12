@@ -219,6 +219,50 @@ export function TaskDetailScreen({
   const [activeTab, setActiveTab] = useState<DetailTabKey>(pickDefaultTab);
   const scrollRef = useRef<ScrollView | null>(null);
 
+  // Immersive reading mode: collapse pinned action bar & auto-tuck floating rail while scrolling down
+  const [actionsHidden, setActionsHidden] = useState(false);
+  const actionsHiddenRef = useRef(false);
+  const lastScrollYRef = useRef(0);
+  const actionsVisAnim = useRef(new Animated.Value(1)).current;
+
+  const setActionsCollapsed = useCallback(
+    (hide: boolean) => {
+      if (actionsHiddenRef.current === hide) return;
+      actionsHiddenRef.current = hide;
+      setActionsHidden(hide);
+      Animated.timing(actionsVisAnim, {
+        toValue: hide ? 0 : 1,
+        duration: 180,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: false,
+      }).start();
+    },
+    [actionsVisAnim],
+  );
+
+  useEffect(() => {
+    if (reworkOpen) setActionsCollapsed(false);
+  }, [reworkOpen, setActionsCollapsed]);
+
+  const handleContentScroll = useCallback(
+    (e: { nativeEvent: { contentOffset: { y: number } } }) => {
+      const y = e.nativeEvent.contentOffset.y;
+      const dy = y - lastScrollYRef.current;
+      lastScrollYRef.current = y;
+      if (y <= 16) {
+        setActionsCollapsed(false);
+        return;
+      }
+      if (!reworkOpen && dy > 14 && y > 44) {
+        setActionsCollapsed(true);
+        setRailTucked(prev => (prev ? prev : true));
+      } else if (dy < -18) {
+        setActionsCollapsed(false);
+      }
+    },
+    [reworkOpen, setActionsCollapsed],
+  );
+
   // Smooth GPU-accelerated tab transition + sliding pill indicator
   const fadeAnim = useRef(new Animated.Value(1)).current;
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -230,8 +274,10 @@ export function TaskDetailScreen({
     if (lastTaskIdRef.current !== task.id) {
       lastTaskIdRef.current = task.id;
       setActiveTab(pickDefaultTab());
+      setActionsCollapsed(false);
+      lastScrollYRef.current = 0;
     }
-  }, [task.id, pickDefaultTab]);
+  }, [task.id, pickDefaultTab, setActionsCollapsed]);
 
   // Ensure activeTab remains valid if tabs list changes dynamically
   useEffect(() => {
@@ -283,6 +329,8 @@ export function TaskDetailScreen({
 
   const switchTab = useCallback(
     (next: DetailTabKey) => {
+      setActionsCollapsed(false);
+      lastScrollYRef.current = 0;
       if (next === activeTab) {
         scrollRef.current?.scrollTo({ y: 0, animated: true });
         return;
@@ -291,7 +339,7 @@ export function TaskDetailScreen({
       setActiveTab(next);
       scrollRef.current?.scrollTo({ y: 0, animated: false });
     },
-    [activeTab],
+    [activeTab, setActionsCollapsed],
   );
 
   useEffect(() => {
@@ -373,9 +421,28 @@ export function TaskDetailScreen({
         </View>
       </View>
 
-      {/* Pinned Single-Row Action Bar (clean hairline boundary so scrolling never looks abruptly sliced) */}
+      {/* Pinned Single-Row Action Bar — collapses smoothly while scrolling down for immersive reading */}
       {(hasCP || isInbox || task.st === 'failed' || isReview || isRunning || isQueued || task.st !== 'done') && (
-        <View style={[styles.pinnedActionsWrap, { borderBottomColor: theme.border }]}>
+        <Animated.View
+          pointerEvents={actionsHidden ? 'none' : 'auto'}
+          style={[
+            styles.pinnedActionsWrap,
+            {
+              borderBottomColor: theme.border,
+              maxHeight: actionsVisAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [0, reworkOpen ? 120 : 54],
+              }),
+              opacity: actionsVisAnim,
+              paddingBottom: actionsVisAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [0, 9],
+              }),
+              borderBottomWidth: actionsHidden ? 0 : StyleSheet.hairlineWidth,
+              overflow: 'hidden',
+            },
+          ]}
+        >
           <View style={styles.actions}>
             {hasCP && (
               <GlassButton
@@ -509,7 +576,7 @@ export function TaskDetailScreen({
               />
             </View>
           )}
-        </View>
+        </Animated.View>
       )}
 
       {/* Main Content Area + Draggable Edge-Snapping Floating Liquid Glass Tab Rail */}
@@ -537,6 +604,8 @@ export function TaskDetailScreen({
           contentContainerStyle={styles.body}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
+          onScroll={handleContentScroll}
+          scrollEventThrottle={16}
         >
           <Animated.View
             style={{
@@ -643,102 +712,100 @@ export function TaskDetailScreen({
               </GlassSurface>
             )}
 
-            {/* TAB 1: 详情（需求内容 + 元信息 + 附件与涉及文件） */}
+            {/* TAB 1: 详情（通栏无框阅读画布 + 独立结构化模块） */}
             {activeTab === 'overview' && (
               <>
-                <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-                  <View style={styles.cardInner}>
-                    <InlineMarkdownText
-                      theme={theme}
-                      content={task.title}
-                      taskId={task.id}
-                      style={{ ...styles.title, color: theme.text1 }}
-                    />
-                    <View style={styles.metaRow}>
-                      {task.repo ? (
-                        <View style={[styles.chip, { backgroundColor: theme.sub }]}>
-                          <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
-                          <Text style={{ color: theme.text2, fontSize: 11.5 }}>{task.repo}</Text>
-                        </View>
-                      ) : null}
-                      {task.bay ? (
-                        <View style={[styles.chip, { backgroundColor: theme.sub }]}>
-                          <Ionicons name="hardware-chip-outline" size={11.5} color={theme.text3} />
-                          <Text style={{ color: theme.text2, fontSize: 11.5 }}>
-                            {task.bay}
-                            {task.model ? ` · ${task.model}` : ''}
-                          </Text>
-                        </View>
-                      ) : null}
-                      {dueBadge ? (
-                        <View
-                          style={[
-                            styles.chip,
-                            {
-                              backgroundColor:
-                                dueBadge.tone === 'err'
-                                  ? theme.errSoft
-                                  : dueBadge.tone === 'warn'
-                                    ? theme.warnSoft
-                                    : theme.sub,
-                            },
-                          ]}
-                        >
-                          <Ionicons
-                            name="calendar-outline"
-                            size={11.5}
-                            color={
+                <View style={styles.readingCanvas}>
+                  <InlineMarkdownText
+                    theme={theme}
+                    content={task.title}
+                    taskId={task.id}
+                    style={{ ...styles.title, color: theme.text1 }}
+                  />
+                  <View style={styles.metaRow}>
+                    {task.repo ? (
+                      <View style={[styles.chip, { backgroundColor: theme.sub }]}>
+                        <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
+                        <Text style={{ color: theme.text2, fontSize: 11.5 }}>{task.repo}</Text>
+                      </View>
+                    ) : null}
+                    {task.bay ? (
+                      <View style={[styles.chip, { backgroundColor: theme.sub }]}>
+                        <Ionicons name="hardware-chip-outline" size={11.5} color={theme.text3} />
+                        <Text style={{ color: theme.text2, fontSize: 11.5 }}>
+                          {task.bay}
+                          {task.model ? ` · ${task.model}` : ''}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {dueBadge ? (
+                      <View
+                        style={[
+                          styles.chip,
+                          {
+                            backgroundColor:
+                              dueBadge.tone === 'err'
+                                ? theme.errSoft
+                                : dueBadge.tone === 'warn'
+                                  ? theme.warnSoft
+                                  : theme.sub,
+                          },
+                        ]}
+                      >
+                        <Ionicons
+                          name="calendar-outline"
+                          size={11.5}
+                          color={
+                            dueBadge.tone === 'err'
+                              ? theme.err
+                              : dueBadge.tone === 'warn'
+                                ? theme.warn
+                                : theme.text3
+                          }
+                        />
+                        <Text
+                          style={{
+                            color:
                               dueBadge.tone === 'err'
                                 ? theme.err
                                 : dueBadge.tone === 'warn'
                                   ? theme.warn
-                                  : theme.text3
-                            }
-                          />
-                          <Text
-                            style={{
-                              color:
-                                dueBadge.tone === 'err'
-                                  ? theme.err
-                                  : dueBadge.tone === 'warn'
-                                    ? theme.warn
-                                    : theme.text2,
-                              fontSize: 11.5,
-                              fontWeight: dueBadge.tone === 'muted' ? '500' : '600',
-                            }}
-                          >
-                            {dueBadge.label}
-                          </Text>
-                        </View>
-                      ) : null}
-                    </View>
-
-                    {task.description ? (
-                      <View style={{ marginTop: 2 }}>
-                        <MarkdownView theme={theme} content={task.description} taskId={task.id} />
-                      </View>
-                    ) : (
-                      <Text style={{ color: theme.text3, fontSize: 13 }}>暂无详细需求描述</Text>
-                    )}
-
-                    {task.splitReviewed && !(task.splitChildren && task.splitChildren.length > 0) && (
-                      <Pressable
-                        onPress={onOpenSplit}
-                        disabled={!online}
-                        style={[
-                          styles.splitReviewedBar,
-                          { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
-                        ]}
-                      >
-                        <Ionicons name="checkmark-circle-outline" size={14} color={theme.ok} />
-                        <Text style={{ flex: 1, color: theme.ok, fontSize: 12, fontWeight: '600' }}>
-                          已评估不拆{task.splitReviewNote ? ` · ${task.splitReviewNote}` : ''}
+                                  : theme.text2,
+                            fontSize: 11.5,
+                            fontWeight: dueBadge.tone === 'muted' ? '500' : '600',
+                          }}
+                        >
+                          {dueBadge.label}
                         </Text>
-                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>管理</Text>
-                      </Pressable>
-                    )}
+                      </View>
+                    ) : null}
                   </View>
-                </GlassSurface>
+
+                  {task.description ? (
+                    <View style={[styles.canvasBodyDivider, { borderTopColor: theme.border }]}>
+                      <MarkdownView theme={theme} content={task.description} taskId={task.id} />
+                    </View>
+                  ) : (
+                    <Text style={{ color: theme.text3, fontSize: 13 }}>暂无详细需求描述</Text>
+                  )}
+
+                  {task.splitReviewed && !(task.splitChildren && task.splitChildren.length > 0) && (
+                    <Pressable
+                      onPress={onOpenSplit}
+                      disabled={!online}
+                      style={[
+                        styles.splitReviewedBar,
+                        { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+                      ]}
+                    >
+                      <Ionicons name="checkmark-circle-outline" size={14} color={theme.ok} />
+                      <Text style={{ flex: 1, color: theme.ok, fontSize: 12, fontWeight: '600' }}>
+                        已评估不拆{task.splitReviewNote ? ` · ${task.splitReviewNote}` : ''}
+                      </Text>
+                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>管理</Text>
+                    </Pressable>
+                  )}
+                </View>
 
                 {/* Split Children Collaboration Tracker */}
                 {Array.isArray(task.splitChildren) && task.splitChildren.length > 0 && (() => {
@@ -1018,37 +1085,35 @@ export function TaskDetailScreen({
               </>
             )}
 
-            {/* TAB 2: 交付摘要 / 验证结果 / 注意事项 / 异常 */}
+            {/* TAB 2: 交付摘要 / 验证结果 / 注意事项 / 异常（通栏阅读画布） */}
             {activeTab === 'summary' && (
               <>
                 {(task.summary || task.verifyResult || task.caveats || task.latestProgress) && (
-                  <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-                    <View style={styles.cardInner}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
-                        <Text style={[styles.secLbl, { color: theme.text3 }]}>
-                          {task.summary ? '交付摘要' : '最新进展'}
-                        </Text>
-                      </View>
-                      {task.summary ? (
-                        <MarkdownView theme={theme} content={task.summary} taskId={task.id} />
-                      ) : task.latestProgress ? (
-                        <MarkdownView theme={theme} content={task.latestProgress} taskId={task.id} />
-                      ) : null}
-                      {task.verifyResult ? (
-                        <View style={[styles.subSec, { borderTopColor: theme.border }]}>
-                          <Text style={[styles.subSecLbl, { color: theme.ok }]}>验证结果</Text>
-                          <MarkdownView theme={theme} content={task.verifyResult} compact taskId={task.id} />
-                        </View>
-                      ) : null}
-                      {task.caveats ? (
-                        <View style={[styles.subSec, { borderTopColor: theme.border }]}>
-                          <Text style={[styles.subSecLbl, { color: theme.warn }]}>注意事项</Text>
-                          <MarkdownView theme={theme} content={task.caveats} compact taskId={task.id} />
-                        </View>
-                      ) : null}
+                  <View style={styles.readingCanvas}>
+                    <View style={[styles.canvasSecHead, { borderBottomColor: theme.border }]}>
+                      <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
+                      <Text style={[styles.secLbl, { color: theme.text3 }]}>
+                        {task.summary ? '交付摘要' : '最新进展'}
+                      </Text>
                     </View>
-                  </GlassSurface>
+                    {task.summary ? (
+                      <MarkdownView theme={theme} content={task.summary} taskId={task.id} />
+                    ) : task.latestProgress ? (
+                      <MarkdownView theme={theme} content={task.latestProgress} taskId={task.id} />
+                    ) : null}
+                    {task.verifyResult ? (
+                      <View style={[styles.subSec, { borderTopColor: theme.border }]}>
+                        <Text style={[styles.subSecLbl, { color: theme.ok }]}>验证结果</Text>
+                        <MarkdownView theme={theme} content={task.verifyResult} compact taskId={task.id} />
+                      </View>
+                    ) : null}
+                    {task.caveats ? (
+                      <View style={[styles.subSec, { borderTopColor: theme.border }]}>
+                        <Text style={[styles.subSecLbl, { color: theme.warn }]}>注意事项</Text>
+                        <MarkdownView theme={theme} content={task.caveats} compact taskId={task.id} />
+                      </View>
+                    ) : null}
+                  </View>
                 )}
 
                 {task.lastError ? (
@@ -1062,61 +1127,57 @@ export function TaskDetailScreen({
               </>
             )}
 
-            {/* TAB 3: 备注与进展历史 */}
+            {/* TAB 3: 备注与进展历史（通栏阅读画布） */}
             {activeTab === 'comments' && (
-              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-                <View style={styles.cardInner}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Ionicons name="chatbubbles-outline" size={14} color={theme.accent} />
-                    <Text style={[styles.secLbl, { color: theme.text3 }]}>
-                      备注与进展记录（{commentsCount}）
-                    </Text>
-                  </View>
-                  <View style={{ gap: 10 }}>
-                    {(task.comments || []).slice(-25).map((cm, idx) => (
-                      <View
-                        key={cm.id || idx}
-                        style={[
-                          styles.commentItem,
-                          idx > 0 && { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10 },
-                        ]}
-                      >
-                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                          <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>
-                            {cm.author || '记录'}
-                          </Text>
-                          {cm.createdAt ? (
-                            <Text style={{ color: theme.text3, fontSize: 11 }}>{cm.createdAt}</Text>
-                          ) : null}
-                        </View>
-                        <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} />
-                      </View>
-                    ))}
-                  </View>
+              <View style={styles.readingCanvas}>
+                <View style={[styles.canvasSecHead, { borderBottomColor: theme.border }]}>
+                  <Ionicons name="chatbubbles-outline" size={14} color={theme.accent} />
+                  <Text style={[styles.secLbl, { color: theme.text3 }]}>
+                    备注与进展记录（{commentsCount}）
+                  </Text>
                 </View>
-              </GlassSurface>
+                <View style={{ gap: 12 }}>
+                  {(task.comments || []).slice(-25).map((cm, idx) => (
+                    <View
+                      key={cm.id || idx}
+                      style={[
+                        styles.commentItem,
+                        idx > 0 && { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 12 },
+                      ]}
+                    >
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
+                        <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>
+                          {cm.author || '记录'}
+                        </Text>
+                        {cm.createdAt ? (
+                          <Text style={{ color: theme.text3, fontSize: 11 }}>{cm.createdAt}</Text>
+                        ) : null}
+                      </View>
+                      <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} />
+                    </View>
+                  ))}
+                </View>
+              </View>
             )}
 
-            {/* TAB 4: 智能体工作台（精简对话 / 全部步骤 / 实时终端） */}
+            {/* TAB 4: 智能体工作台（全宽通栏） */}
             {activeTab === 'agent' && (
-              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-                <View style={styles.cardInner}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Ionicons name="pulse-outline" size={15} color={theme.accent} />
-                    <Text style={[styles.secLbl, { color: theme.text3 }]}>智能体工作台</Text>
-                  </View>
-                  <AgentWorkbenchCard
-                    theme={theme}
-                    steps={task.steps || []}
-                    screenText={screenText || task.liveScreen || ''}
-                    loadingScreen={loadingScreen}
-                    isRunning={isRunning}
-                    lastScreenUpdatedAt={lastScreenUpdatedAt}
-                    taskId={task.id}
-                    onRequestTerminal={onLoadScreen}
-                  />
+              <View style={styles.readingCanvas}>
+                <View style={[styles.canvasSecHead, { borderBottomColor: theme.border }]}>
+                  <Ionicons name="pulse-outline" size={15} color={theme.accent} />
+                  <Text style={[styles.secLbl, { color: theme.text3 }]}>智能体工作台</Text>
                 </View>
-              </GlassSurface>
+                <AgentWorkbenchCard
+                  theme={theme}
+                  steps={task.steps || []}
+                  screenText={screenText || task.liveScreen || ''}
+                  loadingScreen={loadingScreen}
+                  isRunning={isRunning}
+                  lastScreenUpdatedAt={lastScreenUpdatedAt}
+                  taskId={task.id}
+                  onRequestTerminal={onLoadScreen}
+                />
+              </View>
             )}
           </Animated.View>
         </ScrollView>
@@ -1130,8 +1191,8 @@ export function TaskDetailScreen({
             }}
             style={[
               styles.railTuckedWrap,
-              railSide === 'left' ? { left: 4 } : { right: 4 },
-              { top: Math.max(24, Math.min(stageSizeRef.current.h - 68, railPosRef.current.y + 40)) },
+              railSide === 'left' ? { left: 2 } : { right: 2 },
+              { top: Math.max(24, Math.min(stageSizeRef.current.h - 68, railPosRef.current.y + 40)), opacity: 0.82 },
             ]}
             hitSlop={8}
           >
@@ -1346,8 +1407,21 @@ const styles = StyleSheet.create({
     flex: 1,
     position: 'relative',
   },
-  body: { paddingHorizontal: 8, paddingTop: 10, paddingBottom: 32, gap: 10 },
-  cardInner: { paddingHorizontal: 10, paddingVertical: 11, gap: 9 },
+  body: { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 36, gap: 12 },
+  readingCanvas: { paddingHorizontal: 6, paddingTop: 2, gap: 10 },
+  canvasBodyDivider: {
+    marginTop: 4,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  canvasSecHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingBottom: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  cardInner: { paddingHorizontal: 12, paddingVertical: 12, gap: 9 },
   title: { fontSize: 17, fontWeight: '700', lineHeight: 23, letterSpacing: -0.25 },
   metaRow: { flexDirection: 'row', gap: 6, flexWrap: 'wrap' },
   chip: {
@@ -1495,8 +1569,8 @@ const styles = StyleSheet.create({
     zIndex: 15,
   },
   railTuckedBtn: {
-    width: 26,
-    height: 44,
+    width: 22,
+    height: 46,
     alignItems: 'center',
     justifyContent: 'center',
   },
