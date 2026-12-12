@@ -1,9 +1,9 @@
 import type { ExpoConfig, ConfigContext } from 'expo/config';
 
-const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '1.0.0';
+const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.116';
 const androidVersionCode = (() => {
   const parsed = Number.parseInt(process.env.STARHELM_ANDROID_VERSION_CODE || '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1116;
 })();
 
 export default ({ config }: ConfigContext): ExpoConfig => ({
@@ -38,7 +38,13 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     package: 'dev.starhelm.mobile',
     versionCode: androidVersionCode,
     edgeToEdgeEnabled: true,
-    permissions: ['CAMERA', 'INTERNET', 'ACCESS_NETWORK_STATE', 'POST_NOTIFICATIONS'],
+    permissions: [
+      'CAMERA',
+      'INTERNET',
+      'ACCESS_NETWORK_STATE',
+      'POST_NOTIFICATIONS',
+      'android.permission.REQUEST_INSTALL_PACKAGES',
+    ],
     icon: './assets/icon.png',
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',

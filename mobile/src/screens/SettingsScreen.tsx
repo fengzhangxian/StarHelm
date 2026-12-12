@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import {
   Alert,
+  Linking,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,22 +22,40 @@ import {
   RADIUS,
   type ThemePalette,
 } from '../theme';
+import {
+  FONT_PRESET_LIST,
+  FONT_SCALE_LIST,
+  resolvePlatformFontFamily,
+} from '../typography';
+import { formatBytes, getInstalledAppVersion, RELEASES_PAGE_URL } from '../utils/updater';
 import type {
   ConnectionSnapshot,
   NotificationPrefs,
   PairedHostRecord,
   ThemePreference,
+  TypographyPrefs,
+  UpdateCheckResult,
+  UpdatePrefs,
 } from '../types';
 
 interface SettingsScreenProps {
   theme: ThemePalette;
   themePref: ThemePreference;
+  typography: TypographyPrefs;
+  updatePrefs: UpdatePrefs;
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  updateError: string;
   hosts: PairedHostRecord[];
   activeHost: PairedHostRecord | null;
   conn: ConnectionSnapshot;
   notifPrefs: NotificationPrefs;
   devicePubFingerprint: string;
   onChangeTheme: (v: ThemePreference) => void;
+  onChangeTypography: (next: TypographyPrefs) => void;
+  onChangeUpdatePrefs: (next: UpdatePrefs) => void;
+  onCheckUpdate: () => void;
+  onOpenUpdateModal: () => void;
   onOpenHostSwitcher: () => void;
   onOpenPairScanner: () => void;
   onUpdateRelayUrl: (hostId: string, relayUrl: string) => void;
@@ -153,12 +173,21 @@ function ThemeSwatchCard({
 export function SettingsScreen({
   theme,
   themePref,
+  typography,
+  updatePrefs,
+  updateInfo,
+  checkingUpdate,
+  updateError,
   hosts,
   activeHost,
   conn,
   notifPrefs,
   devicePubFingerprint,
   onChangeTheme,
+  onChangeTypography,
+  onChangeUpdatePrefs,
+  onCheckUpdate,
+  onOpenUpdateModal,
   onOpenHostSwitcher,
   onOpenPairScanner,
   onUpdateRelayUrl,
@@ -167,6 +196,8 @@ export function SettingsScreen({
   onReconnect,
 }: SettingsScreenProps) {
   const [relayDraft, setRelayDraft] = useState(activeHost?.relayUrl || '');
+  const installed = getInstalledAppVersion();
+  const monoSampleFont = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
   const confirmUnbind = () => {
     if (!activeHost) return;
@@ -474,20 +505,229 @@ export function SettingsScreen({
           </View>
         </GlassSurface>
 
-        {/* 4. 设备与关于 */}
+        {/* 4. 字体与排版（对齐桌面端） */}
         <GlassSurface theme={theme} radius={RADIUS.lg}>
           <View style={styles.cardInner}>
-            <View style={styles.secHeader}>
-              <Ionicons name="shield-checkmark-outline" size={16} color={theme.accent} />
-              <Text style={[styles.secTitle, { color: theme.text2 }]}>设备与关于</Text>
+            <View style={styles.secHeaderBetween}>
+              <View style={styles.secHeader}>
+                <Ionicons name="text-outline" size={16} color={theme.accent} />
+                <Text style={[styles.secTitle, { color: theme.text2 }]}>字体与排版</Text>
+              </View>
+              <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
+                  {FONT_PRESET_LIST.find(f => f.id === typography.fontPreset)?.label || '系统黑体'} · {typography.fontScale}%
+                </Text>
+              </View>
+            </View>
+
+            <Text style={[styles.fieldLbl, { color: theme.text3 }]}>全局字体</Text>
+            <View style={styles.fontGrid}>
+              {FONT_PRESET_LIST.map(fp => {
+                const active = typography.fontPreset === fp.id;
+                const specimenFamily = resolvePlatformFontFamily(fp.id, Platform.OS);
+                return (
+                  <Pressable
+                    key={fp.id}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      onChangeTypography({ ...typography, fontPreset: fp.id });
+                    }}
+                    style={({ pressed }) => [
+                      styles.fontCard,
+                      {
+                        backgroundColor: active ? theme.accentSoft : theme.sub,
+                        borderColor: active ? theme.accent : theme.border,
+                        borderWidth: active ? 1.5 : 1,
+                        opacity: pressed ? 0.88 : 1,
+                      },
+                    ]}
+                  >
+                    <View style={styles.fontCardTop}>
+                      <Text
+                        {...({ __skipTypography: true } as object)}
+                        style={{
+                          color: active ? theme.accent : theme.text1,
+                          fontSize: 13.5,
+                          fontWeight: '700',
+                          fontFamily: specimenFamily,
+                        }}
+                        numberOfLines={1}
+                      >
+                        {fp.label}
+                      </Text>
+                      {active && <Ionicons name="checkmark-circle" size={14} color={theme.accent} />}
+                    </View>
+                    <Text
+                      {...({ __skipTypography: true } as object)}
+                      style={{
+                        color: theme.text2,
+                        fontSize: 12,
+                        fontFamily: specimenFamily,
+                        marginTop: 2,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {fp.sample}
+                    </Text>
+                    <Text style={{ color: theme.text3, fontSize: 10.5 }} numberOfLines={1}>
+                      {fp.tagline}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Text style={[styles.fieldLbl, { color: theme.text3 }]}>字号缩放</Text>
+            <View style={[styles.segTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              {FONT_SCALE_LIST.map(sc => {
+                const active = typography.fontScale === sc.value;
+                return (
+                  <Pressable
+                    key={sc.value}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      onChangeTypography({ ...typography, fontScale: sc.value });
+                    }}
+                    style={[
+                      styles.segPill,
+                      active && {
+                        backgroundColor: theme.accentSoft,
+                        borderColor: theme.accentBorder,
+                        borderWidth: StyleSheet.hairlineWidth,
+                      },
+                    ]}
+                  >
+                    <Text
+                      {...({ __skipTypography: true } as object)}
+                      style={{
+                        color: active ? theme.accent : theme.text2,
+                        fontSize: 12,
+                        fontWeight: active ? '700' : '500',
+                      }}
+                      numberOfLines={1}
+                    >
+                      {sc.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* Live Typography Preview */}
+            <View style={[styles.typoPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '700', lineHeight: 20 }}>
+                排查 OONA 生产包刷不出新帖子
+              </Text>
+              <Text style={{ color: theme.text2, fontSize: 12.5, lineHeight: 19, marginTop: 3 }}>
+                中文、English 与{' '}
+                <Text
+                  style={{
+                    fontFamily: monoSampleFont,
+                    backgroundColor: theme.codeBg,
+                    color: theme.codeText,
+                    fontSize: 12,
+                  }}
+                >
+                  recommendFeed()
+                </Text>{' '}
+                实时联动缩放。
+              </Text>
+            </View>
+          </View>
+        </GlassSurface>
+
+        {/* 5. 软件更新与关于 */}
+        <GlassSurface theme={theme} radius={RADIUS.lg}>
+          <View style={styles.cardInner}>
+            <View style={styles.secHeaderBetween}>
+              <View style={styles.secHeader}>
+                <Ionicons name="shield-checkmark-outline" size={16} color={theme.accent} />
+                <Text style={[styles.secTitle, { color: theme.text2 }]}>软件更新与关于</Text>
+              </View>
+              {updateInfo?.hasUpdate ? (
+                <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                  <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
+                    新版本 v{updateInfo.latestVersion}
+                  </Text>
+                </View>
+              ) : updateInfo ? (
+                <View style={[styles.curThemeBadge, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+                  <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>已是最新</Text>
+                </View>
+              ) : null}
             </View>
 
             <View style={styles.aboutHero}>
               <StarHelmLogo theme={theme} size={46} />
               <View style={{ flex: 1 }}>
                 <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>星舵 StarHelm Mobile</Text>
-                <Text style={{ color: theme.text3, fontSize: 12.5, marginTop: 2 }}>v1.0.0 · 端到端加密</Text>
+                <Text style={{ color: theme.text3, fontSize: 12.5, marginTop: 2 }}>
+                  {`v${installed.version} (build ${installed.buildCode}) · 端到端加密`}
+                </Text>
               </View>
+            </View>
+
+            <View style={styles.swRow}>
+              <Text style={[styles.swLbl, { color: theme.text1 }]}>启动时自动检测更新</Text>
+              <Switch
+                value={updatePrefs.autoCheck}
+                onValueChange={v => onChangeUpdatePrefs({ ...updatePrefs, autoCheck: v })}
+                trackColor={{ false: theme.sub, true: theme.accent }}
+                thumbColor={updatePrefs.autoCheck ? theme.accentFg : theme.text3}
+              />
+            </View>
+
+            {updateInfo?.hasUpdate && (
+              <View style={[styles.updateHintBar, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <Ionicons name="sparkles-outline" size={15} color={theme.accent} />
+                <Text style={{ color: theme.text1, fontSize: 12.5, flex: 1, fontWeight: '600' }}>
+                  {`检测到 v${updateInfo.latestVersion}${updateInfo.assetSize ? `（${formatBytes(updateInfo.assetSize)}）` : ''}，可一键下载覆盖安装`}
+                </Text>
+              </View>
+            )}
+
+            {!!updateError && (
+              <Text style={{ color: theme.err, fontSize: 12, lineHeight: 17 }}>{updateError}</Text>
+            )}
+
+            <View style={styles.btnRow}>
+              {updateInfo?.hasUpdate ? (
+                <GlassButton
+                  theme={theme}
+                  variant="primary"
+                  size="md"
+                  icon="download-outline"
+                  label={`一键更新 v${updateInfo.latestVersion}`}
+                  onPress={onOpenUpdateModal}
+                  style={{ flex: 1 }}
+                />
+              ) : (
+                <GlassButton
+                  theme={theme}
+                  variant="primary"
+                  size="md"
+                  icon="refresh-outline"
+                  label={checkingUpdate ? '正在检查…' : '检查更新'}
+                  disabled={checkingUpdate}
+                  onPress={onCheckUpdate}
+                  style={{ flex: 1 }}
+                />
+              )}
+              <GlassButton
+                theme={theme}
+                variant="glass"
+                size="md"
+                icon="open-outline"
+                label={updateInfo?.hasUpdate ? '重查' : '发布页'}
+                disabled={checkingUpdate}
+                onPress={() => {
+                  if (updateInfo?.hasUpdate) {
+                    onCheckUpdate();
+                  } else {
+                    void Linking.openURL(updateInfo?.releaseUrl || RELEASES_PAGE_URL);
+                  }
+                }}
+              />
             </View>
 
             <View style={[styles.kvRow, { borderTopColor: theme.border }]}>
@@ -651,6 +891,40 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   aboutHero: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  fontGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    rowGap: 9,
+  },
+  fontCard: {
+    width: '48.3%',
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    gap: 3,
+  },
+  fontCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  typoPreviewBox: {
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  updateHintBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   kvRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',

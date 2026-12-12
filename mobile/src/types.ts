@@ -372,6 +372,42 @@ export type ThemeId =
 
 export type ThemePreference = 'system' | ThemeId | 'dark' | 'light';
 
+export type FontPreset = 'modern' | 'compact' | 'serif' | 'mono';
+export type FontScale = 92 | 100 | 108 | 116;
+
+export interface TypographyPrefs {
+  fontPreset: FontPreset;
+  fontScale: FontScale;
+}
+
+export interface UpdatePrefs {
+  autoCheck: boolean;
+  ignoredVersion?: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  currentBuildCode?: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  assetName?: string;
+  assetUrl?: string;
+  assetSize?: number;
+  checksumUrl?: string;
+}
+
+export interface UpdateDownloadProgress {
+  stage: 'downloading' | 'verifying' | 'installing' | 'done';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+}
+
 export interface NotificationPrefs {
   notifyCheckpoint: boolean;
   notifyDone: boolean;

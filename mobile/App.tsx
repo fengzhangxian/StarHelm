@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
@@ -18,9 +18,16 @@ import * as SystemUI from 'expo-system-ui';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { RADIUS, resolveTheme } from './src/theme';
+import {
+  DEFAULT_TYPOGRAPHY,
+  installGlobalTypographyPatch,
+  setGlobalTypography,
+} from './src/typography';
+import { checkMobileUpdate } from './src/utils/updater';
 import { parseQRPairingURI, pubKeyFingerprint } from './src/crypto/e2ee';
 import { GlassSurface, LiquidBackdrop } from './src/components/LiquidGlass';
 import { BootSplash } from './src/components/BootSplash';
+import { UpdateModal } from './src/components/UpdateModal';
 import { WelcomeScreen } from './src/screens/WelcomeScreen';
 import {
   getOrCreateDeviceIdentity,
@@ -29,11 +36,15 @@ import {
   loadNotifPrefs,
   loadPairedHosts,
   loadThemePref,
+  loadTypographyPrefs,
+  loadUpdatePrefs,
   removePairedHost,
   saveActiveHostId,
   saveHostCache,
   saveNotifPrefs,
   saveThemePref,
+  saveTypographyPrefs,
+  saveUpdatePrefs,
   upsertPairedHost,
   type DeviceIdentity,
 } from './src/storage/store';
@@ -69,14 +80,33 @@ import type {
   PairedHostRecord,
   QRPairingPayload,
   ThemePreference,
+  TypographyPrefs,
+  UpdateCheckResult,
+  UpdatePrefs,
 } from './src/types';
+
+installGlobalTypographyPatch();
 
 type RootTab = 'tasks' | 'codereview' | 'settings';
 
 export default function App() {
   const sysScheme = useColorScheme();
   const [themePref, setThemePref] = useState<ThemePreference>('system');
-  const theme = resolveTheme(themePref, sysScheme);
+  const [typography, setTypography] = useState<TypographyPrefs>({ ...DEFAULT_TYPOGRAPHY });
+  const [updatePrefs, setUpdatePrefs] = useState<UpdatePrefs>({ autoCheck: true, ignoredVersion: '' });
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState('');
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const autoCheckedRef = useRef(false);
+
+  // Sync global typography before JSX renders so every Text/TextInput immediately reflects changes
+  setGlobalTypography(typography);
+  const baseTheme = resolveTheme(themePref, sysScheme);
+  const theme = useMemo(
+    () => ({ ...baseTheme }),
+    [baseTheme, typography.fontPreset, typography.fontScale],
+  );
   const resolvedDark = theme.mode === 'dark';
 
   useEffect(() => {
@@ -179,17 +209,22 @@ export default function App() {
   // Initial local hydration for instant cold start
   useEffect(() => {
     (async () => {
-      const [id, list, lastId, tp, np] = await Promise.all([
+      const [id, list, lastId, tp, np, typo, up] = await Promise.all([
         getOrCreateDeviceIdentity(),
         loadPairedHosts(),
         loadActiveHostId(),
         loadThemePref(),
         loadNotifPrefs(),
+        loadTypographyPrefs(),
+        loadUpdatePrefs(),
       ]);
       setIdentity(id);
       setHosts(list);
       setThemePref(tp);
       setNotifPrefs(np);
+      setGlobalTypography(typo);
+      setTypography(typo);
+      setUpdatePrefs(up);
       const chosen = list.find(h => h.hostId === lastId)?.hostId || list[0]?.hostId || '';
       setActiveHostId(chosen);
       if (chosen) {
@@ -206,6 +241,44 @@ export default function App() {
       }
     })();
   }, [finishBoot]);
+
+  const runUpdateCheck = useCallback(
+    async (silent: boolean, ignoredVer?: string) => {
+      setCheckingUpdate(true);
+      if (!silent) setUpdateError('');
+      try {
+        const res = await checkMobileUpdate();
+        setUpdateInfo(res);
+        setUpdateError('');
+        if (res.hasUpdate) {
+          const ign = ignoredVer ?? updatePrefs.ignoredVersion;
+          if (!silent || ign !== res.latestVersion) {
+            setUpdateModalOpen(true);
+          }
+        } else if (!silent) {
+          Alert.alert('已是最新版本', `当前已安装最新版 v${res.currentVersion}。`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!silent) {
+          setUpdateError(msg);
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [updatePrefs.ignoredVersion],
+  );
+
+  // Automatic silent update check once boot splash settles (never slows cold start)
+  useEffect(() => {
+    if (!bootReady || autoCheckedRef.current || !updatePrefs.autoCheck) return;
+    autoCheckedRef.current = true;
+    const t = setTimeout(() => {
+      void runUpdateCheck(true, updatePrefs.ignoredVersion);
+    }, 2200);
+    return () => clearTimeout(t);
+  }, [bootReady, updatePrefs.autoCheck, updatePrefs.ignoredVersion, runUpdateCheck]);
 
   const refreshAllFromHost = useCallback(async (client: ConnectClient, hostId: string) => {
     try {
@@ -970,6 +1043,11 @@ export default function App() {
                 <SettingsScreen
                   theme={theme}
                   themePref={themePref}
+                  typography={typography}
+                  updatePrefs={updatePrefs}
+                  updateInfo={updateInfo}
+                  checkingUpdate={checkingUpdate}
+                  updateError={updateError}
                   hosts={hosts}
                   activeHost={activeHost}
                   conn={conn}
@@ -979,6 +1057,17 @@ export default function App() {
                     setThemePref(v);
                     void saveThemePref(v);
                   }}
+                  onChangeTypography={next => {
+                    setGlobalTypography(next);
+                    setTypography(next);
+                    void saveTypographyPrefs(next);
+                  }}
+                  onChangeUpdatePrefs={next => {
+                    setUpdatePrefs(next);
+                    void saveUpdatePrefs(next);
+                  }}
+                  onCheckUpdate={() => void runUpdateCheck(false)}
+                  onOpenUpdateModal={() => setUpdateModalOpen(true)}
                   onOpenHostSwitcher={() => setHostSheetOpen(true)}
                   onOpenPairScanner={() => {
                     setPairMode('scan');
@@ -1048,11 +1137,21 @@ export default function App() {
                           setTab(id);
                         }}
                       >
-                        <Ionicons
-                          name={active ? iconOn : iconOff}
-                          size={19}
-                          color={active ? theme.accent : theme.text3}
-                        />
+                        <View style={{ position: 'relative' }}>
+                          <Ionicons
+                            name={active ? iconOn : iconOff}
+                            size={19}
+                            color={active ? theme.accent : theme.text3}
+                          />
+                          {id === 'settings' && updateInfo?.hasUpdate && (
+                            <View
+                              style={[
+                                styles.updateTabDot,
+                                { backgroundColor: theme.err, borderColor: theme.bg },
+                              ]}
+                            />
+                          )}
+                        </View>
                         <Text
                           style={{
                             color: active ? theme.accent : theme.text3,
@@ -1163,6 +1262,17 @@ export default function App() {
             }}
           />
           <FilePreviewModal theme={theme} />
+          <UpdateModal
+            visible={updateModalOpen}
+            theme={theme}
+            info={updateInfo}
+            onClose={() => setUpdateModalOpen(false)}
+            onIgnoreVersion={ver => {
+              const next = { ...updatePrefs, ignoredVersion: ver };
+              setUpdatePrefs(next);
+              void saveUpdatePrefs(next);
+            }}
+          />
           </SafeAreaView>
           {bootVisible && (
             <BootSplash
@@ -1203,5 +1313,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
+  },
+  updateTabDot: {
+    position: 'absolute',
+    top: -2,
+    right: -4,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    borderWidth: 1.5,
   },
 });

@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { decodeB64Url, encodeB64Url, generateEd25519Keypair } from '../crypto/e2ee';
 import { isValidThemePreference } from '../theme';
+import { DEFAULT_TYPOGRAPHY, normalizeTypographyPrefs } from '../typography';
 import type {
   CodeReviewItem,
   MobileBootstrapData,
@@ -9,6 +10,8 @@ import type {
   NotificationPrefs,
   PairedHostRecord,
   ThemePreference,
+  TypographyPrefs,
+  UpdatePrefs,
 } from '../types';
 
 const KEY_DEVICE_PRIV = 'starhelm_device_ed25519_priv_v1';
@@ -16,6 +19,8 @@ const KEY_DEVICE_PUB = 'starhelm_device_ed25519_pub_v1';
 const KEY_HOSTS = 'starhelm_paired_hosts_v1';
 const KEY_ACTIVE_HOST = 'starhelm_active_host_v1';
 const KEY_THEME = 'starhelm_theme_pref_v1';
+const KEY_TYPOGRAPHY = 'starhelm_typography_v1';
+const KEY_UPDATE_PREFS = 'starhelm_update_prefs_v1';
 const KEY_NOTIF = 'starhelm_notif_prefs_v1';
 const KEY_CACHE_PREFIX = 'starhelm_host_cache_v1_';
 
@@ -133,6 +138,42 @@ export async function loadThemePref(): Promise<ThemePreference> {
 
 export async function saveThemePref(v: ThemePreference): Promise<void> {
   await AsyncStorage.setItem(KEY_THEME, v);
+}
+
+export async function loadTypographyPrefs(): Promise<TypographyPrefs> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_TYPOGRAPHY);
+    if (raw) return normalizeTypographyPrefs(JSON.parse(raw));
+  } catch {}
+  return { ...DEFAULT_TYPOGRAPHY };
+}
+
+export async function saveTypographyPrefs(prefs: TypographyPrefs): Promise<void> {
+  await AsyncStorage.setItem(KEY_TYPOGRAPHY, JSON.stringify(normalizeTypographyPrefs(prefs)));
+}
+
+export async function loadUpdatePrefs(): Promise<UpdatePrefs> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_UPDATE_PREFS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        autoCheck: parsed?.autoCheck !== false,
+        ignoredVersion: typeof parsed?.ignoredVersion === 'string' ? parsed.ignoredVersion : '',
+      };
+    }
+  } catch {}
+  return { autoCheck: true, ignoredVersion: '' };
+}
+
+export async function saveUpdatePrefs(prefs: UpdatePrefs): Promise<void> {
+  await AsyncStorage.setItem(
+    KEY_UPDATE_PREFS,
+    JSON.stringify({
+      autoCheck: prefs.autoCheck !== false,
+      ignoredVersion: prefs.ignoredVersion || '',
+    }),
+  );
 }
 
 export async function loadNotifPrefs(): Promise<NotificationPrefs> {

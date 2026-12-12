@@ -3,6 +3,7 @@ import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-n
 import { Ionicons } from '@expo/vector-icons';
 import { usePreview } from '../context/PreviewContext';
 import { RADIUS, type ThemePalette } from '../theme';
+import { getGlobalTypography, resolveCssFontFamily } from '../typography';
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -39,6 +40,9 @@ if (Platform.OS !== 'web') {
 export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen = false): string {
   const dark = theme.mode === 'dark';
   const { bg, fg, nodeBg, nodeBorder, lineColor, secondaryBg } = theme.mermaid;
+  const typo = getGlobalTypography();
+  const cssFont = resolveCssFontFamily(typo.fontPreset);
+  const baseFontPx = Math.round(14 * (typo.fontScale / 100) * 10) / 10;
   const errFg = theme.err;
   const payload = JSON.stringify(String(code || ''));
 
@@ -70,7 +74,8 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
     padding: ${fullScreen ? '14px' : '10px'};
     background: ${bg};
     color: ${fg};
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: ${cssFont};
+    font-size: ${baseFontPx}px;
     overflow-x: auto;
     overflow-y: ${fullScreen ? 'auto' : 'hidden'};
   }
