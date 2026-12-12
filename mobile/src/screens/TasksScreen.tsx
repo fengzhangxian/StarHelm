@@ -4,12 +4,14 @@ import {
   Easing,
   FlatList,
   PanResponder,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -167,12 +169,13 @@ export function TasksScreen({
   onDispatchTasks,
   onReconnect,
 }: TasksScreenProps) {
+  const { width: screenWidth } = useWindowDimensions();
   const [filter, setFilter] = useState<TaskFilter>('attention');
   const [query, setQuery] = useState('');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
-  // Active touch drag state (ghost badge + magnetic station drop target)
+  // Active touch drag state (ghost badge + magnetic vertical left station drop rail)
   const [dragTasks, setDragTasks] = useState<MobileTaskSummary[] | null>(null);
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   const [hoverStationId, setHoverStationId] = useState<string | null>(null);
@@ -181,9 +184,19 @@ export function TasksScreen({
   const stationRefs = useRef<Record<string, View | null>>({});
   const stationRectsRef = useRef<Record<string, DropRect>>({});
   const hoverStationRef = useRef<string | null>(null);
+  const railAnim = useRef(new Animated.Value(0)).current;
 
   const online = conn.state === 'connected';
   const readyStations = useMemo(() => stations.filter(s => s.ready), [stations]);
+  const runningByStation = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const t of tasks) {
+      if ((t.status === 'running' || t.status === 'queued') && t.stationId) {
+        map[t.stationId] = (map[t.stationId] || 0) + 1;
+      }
+    }
+    return map;
+  }, [tasks]);
 
   // Zero-jitter connection UX: NEVER flash a layout-shifting reconnect banner during quick cold-start
   // or foreground resume probes; only reveal offline banner after persistent offline >= 2000ms.
@@ -262,7 +275,9 @@ export function TasksScreen({
     return selectedIds.map(id => byId.get(id)).filter((t): t is MobileTaskSummary => Boolean(t));
   }, [selectedIds, tasks]);
 
-  const showStationDock = online && readyStations.length > 0 && (selectedTaskList.length > 0 || Boolean(dragTasks));
+  const showStationDock =
+    online && readyStations.length > 0 && (selectMode || selectedTaskList.length > 0 || Boolean(dragTasks));
+  const isSplitSelect = online && readyStations.length > 0 && (selectMode || selectedTaskList.length > 0);
 
   const measureDropTargets = useCallback(() => {
     rootRef.current?.measureInWindow((rx, ry) => {
@@ -279,12 +294,55 @@ export function TasksScreen({
     }
   }, [readyStations]);
 
+  useEffect(() => {
+    stationRectsRef.current = {};
+  }, [readyStations]);
+
+  useEffect(() => {
+    if (!showStationDock) {
+      railAnim.setValue(0);
+      return;
+    }
+    railAnim.setValue(0);
+    Animated.timing(railAnim, {
+      toValue: 1,
+      duration: 145,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start(() => {
+      measureDropTargets();
+    });
+  }, [showStationDock, railAnim, measureDropTargets]);
+
   const hitTestStation = useCallback((pageX: number, pageY: number): string | null => {
-    const PAD = 10;
-    for (const [sid, r] of Object.entries(stationRectsRef.current)) {
-      if (pageX >= r.x - PAD && pageX <= r.x + r.w + PAD && pageY >= r.y - PAD && pageY <= r.y + r.h + PAD) {
+    const entries = Object.entries(stationRectsRef.current);
+    if (entries.length === 0) return null;
+    const PAD_X = 20;
+    const PAD_Y = 5;
+    for (const [sid, r] of entries) {
+      if (
+        pageX >= Math.max(0, r.x - 16) &&
+        pageX <= r.x + r.w + PAD_X &&
+        pageY >= r.y - PAD_Y &&
+        pageY <= r.y + r.h + PAD_Y
+      ) {
         return sid;
       }
+    }
+    // Magnetic left-edge vertical fallback when finger is inside the left rail corridor
+    const railRightBound = rootOriginRef.current.x + 148;
+    if (pageX <= railRightBound) {
+      let bestId: string | null = null;
+      let bestDist = 34;
+      for (const [sid, r] of entries) {
+        const cy = r.y + r.h / 2;
+        const d = Math.abs(pageY - cy);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = sid;
+        }
+      }
+      return bestId;
     }
     return null;
   }, []);
@@ -585,7 +643,7 @@ export function TasksScreen({
                 {selectedTaskList.length > 0 && (
                   <TaskDragGrip
                     theme={theme}
-                    label="拖到工位"
+                    label="拖到左侧"
                     disabled={!online}
                     onDragStart={(x, y) => startDrag(selectedTaskList, x, y)}
                     onDragMove={moveDrag}
@@ -598,16 +656,18 @@ export function TasksScreen({
         </View>
       )}
 
-      {/* Task List — ALWAYS keep RefreshControl mounted (never unmount mid-touch on Android!) */}
-      <FlatList
-        data={filtered}
-        keyExtractor={item => item.id}
-        scrollEnabled={!dragTasks}
-        contentContainerStyle={[
-          styles.list,
-          showStationDock && { paddingBottom: 176 },
-        ]}
-        showsVerticalScrollIndicator={false}
+      {/* Portrait Body Area: Full-width list by default; Vertical Left Station Rail during drag or multi-select */}
+      <View style={styles.bodyArea}>
+        {/* Task List — ALWAYS keep RefreshControl mounted (never unmount mid-touch on Android!) */}
+        <FlatList
+          data={filtered}
+          keyExtractor={item => item.id}
+          scrollEnabled={!dragTasks}
+          contentContainerStyle={[
+            styles.list,
+            isSplitSelect && styles.listWithLeftRail,
+          ]}
+          showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -775,7 +835,7 @@ export function TasksScreen({
                             </Text>
                           </>
                         ) : (
-                          <Text style={{ color: theme.text3, fontSize: 11.5 }}>长按多选或右侧拖拽</Text>
+                          <Text style={{ color: theme.text3, fontSize: 11.5 }}>拖到左侧工位或长按多选</Text>
                         )}
                       </View>
                       <View style={styles.cardFootActs}>
@@ -811,112 +871,236 @@ export function TasksScreen({
         }}
       />
 
-      {/* Desktop-Style Floating Station Drop Dock (appears during drag OR multi-select!) */}
-      {showStationDock && (
-        <View
-          style={styles.stationDockWrap}
-          onLayout={() => {
-            setTimeout(measureDropTargets, 40);
-          }}
-        >
-          <GlassSurface
-            theme={theme}
-            strong
-            radius={RADIUS.xl}
-            style={{ borderColor: dragTasks ? theme.accent : theme.glassBorder }}
+        {/* Subtle dim scrim while actively dragging from browse mode so the left vertical rail pops */}
+        {dragTasks && !isSplitSelect && (
+          <View
+            pointerEvents="none"
+            style={[
+              StyleSheet.absoluteFill,
+              {
+                backgroundColor: theme.mode === 'dark' ? 'rgba(0,0,0,0.24)' : 'rgba(15,23,42,0.12)',
+                zIndex: 15,
+              },
+            ]}
+          />
+        )}
+
+        {/* Portrait-Native Vertical Left Agent Station Rail (shows all stations top-to-bottom without horizontal scroll) */}
+        {showStationDock && (
+          <Animated.View
+            style={[
+              styles.stationRailWrap,
+              {
+                width: dragTasks ? 120 : 108,
+                bottom: Platform.OS === 'android' ? 102 : 92,
+                opacity: railAnim,
+                transform: [
+                  {
+                    translateX: railAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [-18, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+            onLayout={() => {
+              setTimeout(measureDropTargets, 40);
+            }}
           >
-            <View style={styles.stationDockInner}>
-              <View style={styles.stationDockHead}>
-                <Ionicons name="hardware-chip-outline" size={13.5} color={theme.accent} />
-                <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600', flex: 1 }}>
-                  {dragTasks
-                    ? `拖放到下方工位派发（${dragTasks.length} 个任务）`
-                    : `点选或拖放到工位批量派发（已选 ${selectedTaskList.length} 项）`}
-                </Text>
-              </View>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.stationDockRow}
+            <View
+              style={[
+                styles.stationRailBacking,
+                {
+                  backgroundColor: theme.bg,
+                  borderRadius: RADIUS.xl,
+                },
+              ]}
+            >
+              <GlassSurface
+                theme={theme}
+                strong
+                radius={RADIUS.xl}
+                style={{
+                  borderColor:
+                    dragTasks || selectedTaskList.length > 0 ? theme.accent : theme.glassBorder,
+                }}
               >
-                {readyStations.map(st => {
-                  const isHover = hoverStationId === st.id;
-                  return (
-                    <View
-                      key={st.id}
-                      ref={node => {
-                        stationRefs.current[st.id] = node;
-                      }}
-                      collapsable={false}
-                      onLayout={() => {
-                        setTimeout(measureDropTargets, 30);
-                      }}
+                <View style={styles.stationRailInner}>
+                  <View style={[styles.stationRailHead, { borderBottomColor: theme.border }]}>
+                    <Ionicons name="hardware-chip-outline" size={13} color={theme.accent} />
+                    <Text
+                      style={{ color: theme.text1, fontSize: 11.5, fontWeight: '700', flex: 1 }}
+                      numberOfLines={1}
                     >
-                      <Pressable
-                        onPress={() => {
-                          if (selectedTaskList.length === 0) return;
-                          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-                          onDispatchTasks(selectedTaskList, st.id);
-                          exitSelectMode();
-                        }}
-                        style={[
-                          styles.stationDropChip,
-                          {
-                            backgroundColor: isHover ? theme.accent : theme.sub,
-                            borderColor: isHover ? theme.accent : theme.border,
-                            transform: [{ scale: isHover ? 1.06 : 1 }],
-                          },
-                        ]}
-                      >
+                      {dragTasks
+                        ? `拖入 ${dragTasks.length} 项`
+                        : selectedTaskList.length > 0
+                          ? `派发 ${selectedTaskList.length} 项`
+                          : '智能工位'}
+                    </Text>
+                  </View>
+
+                  <ScrollView
+                    showsVerticalScrollIndicator={false}
+                    scrollEnabled={!dragTasks}
+                    onScrollEndDrag={() => setTimeout(measureDropTargets, 40)}
+                    onMomentumScrollEnd={() => setTimeout(measureDropTargets, 40)}
+                    contentContainerStyle={styles.stationRailCol}
+                  >
+                    {readyStations.map(st => {
+                      const isHover = hoverStationId === st.id;
+                      const runningCnt = runningByStation[st.id] || 0;
+                      const canTapDispatch = !dragTasks && selectedTaskList.length > 0;
+                      return (
                         <View
-                          style={[
-                            styles.stationLiveDot,
-                            { backgroundColor: isHover ? theme.accentFg : theme.ok },
-                          ]}
-                        />
-                        <Text
-                          style={{
-                            color: isHover ? theme.accentFg : theme.text1,
-                            fontSize: 12.5,
-                            fontWeight: '700',
+                          key={st.id}
+                          ref={node => {
+                            stationRefs.current[st.id] = node;
+                          }}
+                          collapsable={false}
+                          onLayout={() => {
+                            setTimeout(measureDropTargets, 30);
                           }}
                         >
-                          {st.name}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  );
-                })}
-              </ScrollView>
+                          <Pressable
+                            disabled={!canTapDispatch}
+                            onPress={() => {
+                              if (selectedTaskList.length === 0) return;
+                              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                              onDispatchTasks(selectedTaskList, st.id);
+                              exitSelectMode();
+                            }}
+                            style={({ pressed }) => [
+                              styles.stationVerticalSlot,
+                              {
+                                backgroundColor: isHover
+                                  ? theme.accent
+                                  : pressed && canTapDispatch
+                                    ? theme.accentSoft
+                                    : theme.sub,
+                                borderColor: isHover
+                                  ? theme.accent
+                                  : canTapDispatch
+                                    ? theme.accentSoft
+                                    : theme.border,
+                                opacity: !dragTasks && !canTapDispatch ? 0.72 : 1,
+                                transform: [
+                                  { scale: isHover ? 1.04 : 1 },
+                                  { translateX: isHover ? 4 : 0 },
+                                ],
+                              },
+                            ]}
+                          >
+                            <View style={styles.stationSlotTop}>
+                              <View
+                                style={[
+                                  styles.stationLiveDot,
+                                  { backgroundColor: isHover ? theme.accentFg : theme.ok },
+                                ]}
+                              />
+                              <Text
+                                style={{
+                                  color: isHover ? theme.accentFg : theme.text1,
+                                  fontSize: 12,
+                                  fontWeight: '700',
+                                  flex: 1,
+                                }}
+                                numberOfLines={1}
+                              >
+                                {st.name}
+                              </Text>
+                            </View>
+                            {isHover ? (
+                              <Text
+                                style={{
+                                  color: theme.accentFg,
+                                  fontSize: 10,
+                                  fontWeight: '700',
+                                  marginTop: 2,
+                                }}
+                                numberOfLines={1}
+                              >
+                                松手立即派发
+                              </Text>
+                            ) : runningCnt > 0 ? (
+                              <Text
+                                style={{
+                                  color: theme.accent,
+                                  fontSize: 10,
+                                  fontWeight: '600',
+                                  marginTop: 2,
+                                }}
+                                numberOfLines={1}
+                              >
+                                运行中 {runningCnt}
+                              </Text>
+                            ) : st.defaultModel ? (
+                              <Text
+                                style={{
+                                  color: theme.text3,
+                                  fontSize: 9.5,
+                                  marginTop: 2,
+                                }}
+                                numberOfLines={1}
+                              >
+                                {st.defaultModel}
+                              </Text>
+                            ) : null}
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+              </GlassSurface>
             </View>
-          </GlassSurface>
-        </View>
-      )}
+          </Animated.View>
+        )}
+      </View>
 
-      {/* Floating Drag Ghost Badge tracking user's finger */}
-      {dragTasks && dragPos && (
-        <View
-          pointerEvents="none"
-          style={[
-            styles.dragGhost,
-            {
-              left: Math.max(16, dragPos.x - rootOriginRef.current.x - 84),
-              top: Math.max(16, dragPos.y - rootOriginRef.current.y - 34),
-              backgroundColor: theme.glassBgStrong,
-              borderColor: hoverStationId ? theme.ok : theme.accent,
-            },
-          ]}
-        >
-          <Ionicons
-            name={hoverStationId ? 'checkmark-circle' : 'paper-plane'}
-            size={14}
-            color={hoverStationId ? theme.ok : theme.accent}
-          />
-          <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '700', maxWidth: 150 }} numberOfLines={1}>
-            {dragTasks.length > 1 ? `派发 ${dragTasks.length} 个任务` : dragTasks[0].title}
-          </Text>
-        </View>
-      )}
+      {/* Floating Drag Ghost Badge — shifts right of the left station rail so labels stay 100% legible */}
+      {dragTasks && dragPos && (() => {
+        const relX = dragPos.x - rootOriginRef.current.x;
+        const relY = dragPos.y - rootOriginRef.current.y;
+        const ghostLeft =
+          relX < 185
+            ? Math.min(screenWidth - 186, Math.max(138, relX + 18))
+            : Math.min(screenWidth - 186, Math.max(16, relX - 84));
+        const hoverStation = hoverStationId
+          ? readyStations.find(s => s.id === hoverStationId)
+          : null;
+        return (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.dragGhost,
+              {
+                left: ghostLeft,
+                top: Math.max(16, relY - 38),
+                backgroundColor: theme.bg,
+                borderColor: hoverStation ? theme.ok : theme.accent,
+              },
+            ]}
+          >
+            <Ionicons
+              name={hoverStation ? 'checkmark-circle' : 'paper-plane'}
+              size={14}
+              color={hoverStation ? theme.ok : theme.accent}
+            />
+            <Text
+              style={{ color: theme.text1, fontSize: 12.5, fontWeight: '700', maxWidth: 145 }}
+              numberOfLines={1}
+            >
+              {hoverStation
+                ? `→ ${hoverStation.name}`
+                : dragTasks.length > 1
+                  ? `派发 ${dragTasks.length} 个任务`
+                  : dragTasks[0].title}
+            </Text>
+          </View>
+        );
+      })()}
     </View>
   );
 }
@@ -1014,11 +1198,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
+  bodyArea: {
+    flex: 1,
+    position: 'relative',
+  },
   list: {
     paddingHorizontal: 16,
     paddingTop: 2,
-    paddingBottom: 104,
+    paddingBottom: 108,
     gap: 10,
+  },
+  listWithLeftRail: {
+    paddingLeft: 126,
+    paddingRight: 14,
   },
   emptyCard: { marginTop: 24 },
   emptyInner: {
@@ -1094,37 +1286,52 @@ const styles = StyleSheet.create({
     paddingVertical: 5.5,
     borderRadius: RADIUS.pill,
   },
-  stationDockWrap: {
+  stationRailWrap: {
     position: 'absolute',
-    left: 14,
-    right: 14,
-    bottom: 78,
-    zIndex: 20,
+    left: 10,
+    top: 2,
+    zIndex: 25,
+    justifyContent: 'flex-start',
   },
-  stationDockInner: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    gap: 8,
+  stationRailBacking: {
+    maxHeight: '100%',
+    flexShrink: 1,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.24,
+    shadowRadius: 12,
+    elevation: 8,
   },
-  stationDockHead: {
+  stationRailInner: {
+    paddingHorizontal: 8,
+    paddingVertical: 9,
+    gap: 7,
+    maxHeight: '100%',
+  },
+  stationRailHead: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 2,
+    paddingBottom: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  stationRailCol: {
     gap: 6,
+    paddingBottom: 2,
   },
-  stationDockRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingRight: 4,
-  },
-  stationDropChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
+  stationVerticalSlot: {
+    paddingHorizontal: 8,
     paddingVertical: 8,
-    borderRadius: RADIUS.pill,
+    borderRadius: RADIUS.md,
     borderWidth: 1,
+    minHeight: 42,
+    justifyContent: 'center',
+  },
+  stationSlotTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   stationLiveDot: {
     width: 6,
@@ -1140,6 +1347,11 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     borderRadius: RADIUS.pill,
     borderWidth: 1.5,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.25,
+    shadowRadius: 8,
+    elevation: 10,
     zIndex: 99,
   },
 });
