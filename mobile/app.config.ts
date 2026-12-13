@@ -5,10 +5,10 @@ import type { ExpoConfig, ConfigContext } from 'expo/config';
 const googleServicesPath = path.resolve(__dirname, 'google-services.json');
 const hasGoogleServices = fs.existsSync(googleServicesPath);
 
-const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.134';
+const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.135';
 const androidVersionCode = (() => {
   const parsed = Number.parseInt(process.env.STARHELM_ANDROID_VERSION_CODE || '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1134;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1135;
 })();
 const iosBuildNumber =
   process.env.STARHELM_IOS_BUILD_NUMBER?.trim() || String(androidVersionCode);

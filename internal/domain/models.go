@@ -191,6 +191,7 @@ type TaskComment struct {
 	CreatedAt     string `json:"createdAt,omitempty"`
 	CreatedAtMs   int64  `json:"createdAtMs,omitempty"`
 	Source        string `json:"source,omitempty"`        // dida365 | yunxiao | local
+	SourceMsgID   string `json:"sourceMsgId,omitempty"`   // owning DingTalk messageId for exact progress dedup
 	IsMine        bool   `json:"isMine,omitempty"`        // true when authored by the current logged-in user
 	ReplyToID     string `json:"replyToId,omitempty"`     // parent/quoted comment ID
 	ReplyToAuthor string `json:"replyToAuthor,omitempty"` // quoted author name
@@ -667,9 +668,12 @@ type AppSettings struct {
 	DingTalkWatchGroup       bool                          `json:"dingTalkWatchGroup"`               // monitor active/watch groups
 	DingTalkWatchSelfReply   bool                          `json:"dingTalkWatchSelfReply"`           // monitor own replies 24/7 for progress/closure
 	DingTalkBlockAtMeIgnored bool                          `json:"dingTalkBlockAtMeIgnored"`         // block @me inside ignored groups/senders
-	DingTalkAtMeDebounceSec  int                           `json:"dingTalkAtMeDebounceSec"`          // burst debounce for @me & self-reply (default 10s)
-	DingTalkMsgDebounceSec   int                           `json:"dingTalkMsgDebounceSec"`           // burst debounce for direct & group msgs (default 30s)
-	DingTalkFallbackMin      int                           `json:"dingTalkFallbackMin"`              // fallback poll interval in minutes (0=off)
+	DingTalkAtMeDebounceSec  int                           `json:"dingTalkAtMeDebounceSec"`          // burst debounce for @me & self-reply (default 3s)
+	DingTalkMsgDebounceSec   int                           `json:"dingTalkMsgDebounceSec"`           // burst debounce for direct & group msgs (default 8s)
+	DingTalkFallbackMin      int                           `json:"dingTalkFallbackMin"`              // fallback poll interval in minutes (0=off, default 5)
+	DingTalkCatchupEnabled   bool                          `json:"dingTalkCatchupEnabled"`           // whether to catch up missed todos while StarHelm was not running (default true)
+	DingTalkCatchupMaxHours  int                           `json:"dingTalkCatchupMaxHours"`          // max offline catch-up lookback in hours (default 24, range 1..720)
+	DingTalkCatchupUnit      string                        `json:"dingTalkCatchupUnit,omitempty"`    // UI display unit: "hour" | "day" (default "hour")
 	DingTalkSyncToDida       bool                          `json:"dingTalkSyncToDida"`               // optionally mirror new DingTalk todos to Dida365
 	DingTalkWatchGroups      []string                      `json:"dingTalkWatchGroups,omitempty"`    // focus groups watched even without @me
 	DingTalkIgnoreGroups     []string                      `json:"dingTalkIgnoreGroups,omitempty"`   // ignored group names
@@ -785,9 +789,12 @@ func DefaultSettings() AppSettings {
 		DingTalkWatchGroup:       true,
 		DingTalkWatchSelfReply:   true,
 		DingTalkBlockAtMeIgnored: false,
-		DingTalkAtMeDebounceSec:  10,
-		DingTalkMsgDebounceSec:   30,
-		DingTalkFallbackMin:      15,
+		DingTalkAtMeDebounceSec:  3,
+		DingTalkMsgDebounceSec:   8,
+		DingTalkFallbackMin:      5,
+		DingTalkCatchupEnabled:   true,
+		DingTalkCatchupMaxHours:  24,
+		DingTalkCatchupUnit:      "hour",
 		DingTalkSyncToDida:       false,
 		DingTalkWatchGroups:      []string{},
 		DingTalkIgnoreGroups:     []string{},

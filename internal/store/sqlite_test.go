@@ -189,3 +189,63 @@ func TestReadPoolAndFastAggregates(t *testing.T) {
 		t.Fatalf("QueueOrderBounds = (%d, %d, %v, %v), want (9, 4, true, nil)", maxAll, minQ, hasQ, err)
 	}
 }
+
+func TestMigrateDingTalkFastDefaultsOneTime(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	// Simulate pre-v0.1.135 user with untouched legacy (10, 30, 15) defaults and no migration flag.
+	_, err = st.db.ExecContext(ctx, `DELETE FROM kv_settings WHERE key = 'dingtalk_fast_defaults_v1'`)
+	if err != nil {
+		t.Fatalf("delete flag: %v", err)
+	}
+	legacyJSON := `{"dingTalkAtMeDebounceSec":10,"dingTalkMsgDebounceSec":30,"dingTalkFallbackMin":15}`
+	_, err = st.db.ExecContext(ctx, `INSERT OR REPLACE INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)`, legacyJSON, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatalf("insert legacy: %v", err)
+	}
+	st.Close()
+
+	// Re-open: one-time migration should upgrade (10, 30, 15) -> (3, 8, 5) and set catchup=24.
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	cfg, err := st2.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings 2: %v", err)
+	}
+	if cfg.DingTalkAtMeDebounceSec != 3 || cfg.DingTalkMsgDebounceSec != 8 || cfg.DingTalkFallbackMin != 5 || !cfg.DingTalkCatchupEnabled || cfg.DingTalkCatchupMaxHours != 24 || cfg.DingTalkCatchupUnit != "hour" {
+		t.Fatalf("expected legacy defaults upgraded to (3, 8, 5, true, 24, hour), got (%d, %d, %d, %v, %d, %q)",
+			cfg.DingTalkAtMeDebounceSec, cfg.DingTalkMsgDebounceSec, cfg.DingTalkFallbackMin, cfg.DingTalkCatchupEnabled, cfg.DingTalkCatchupMaxHours, cfg.DingTalkCatchupUnit)
+	}
+
+	// If user deliberately changes back to (10, 30, 15) and disables offline catch-up with 3 days configured, re-open must preserve their choice!
+	cfg.DingTalkAtMeDebounceSec = 10
+	cfg.DingTalkMsgDebounceSec = 30
+	cfg.DingTalkFallbackMin = 15
+	cfg.DingTalkCatchupEnabled = false
+	cfg.DingTalkCatchupMaxHours = 72
+	cfg.DingTalkCatchupUnit = "day"
+	if err := st2.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	st2.Close()
+
+	st3, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	defer st3.Close()
+	cfg3, err := st3.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings 3: %v", err)
+	}
+	if cfg3.DingTalkAtMeDebounceSec != 10 || cfg3.DingTalkMsgDebounceSec != 30 || cfg3.DingTalkFallbackMin != 15 || cfg3.DingTalkCatchupEnabled || cfg3.DingTalkCatchupMaxHours != 72 || cfg3.DingTalkCatchupUnit != "day" {
+		t.Fatalf("expected intentional user settings (10, 30, 15, false, 72, day) to be preserved, got (%d, %d, %d, %v, %d, %q)",
+			cfg3.DingTalkAtMeDebounceSec, cfg3.DingTalkMsgDebounceSec, cfg3.DingTalkFallbackMin, cfg3.DingTalkCatchupEnabled, cfg3.DingTalkCatchupMaxHours, cfg3.DingTalkCatchupUnit)
+	}
+}

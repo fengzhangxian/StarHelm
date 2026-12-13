@@ -208,12 +208,25 @@ export function TaskDetailScreen({
   const hasCP = Boolean(task.activeCheckpoint && !task.activeCheckpoint.resolvedAt);
   const showPinnedActionBar = Boolean(hasCP || isReview || isRunning || isQueued || isInbox || isFailed || isShelved);
 
-  const hasSummaryTab = Boolean(
-    task.summary || task.verifyResult || task.caveats || task.latestProgress || task.lastError,
-  );
   const commentsList: TaskCommentItem[] = task.comments || [];
   const commentsCount = commentsList.length;
   const stepsCount = (task.steps || []).length;
+  const latestProgressCovered = useMemo(() => {
+    const lp = String(task.latestProgress || '').replace(/\s+/g, '').trim();
+    if (!lp || commentsList.length === 0) return false;
+    return commentsList.slice(0, 3).some(c => {
+      const cc = String(c?.content || '').replace(/\s+/g, '').trim();
+      if (!cc) return false;
+      if (cc === lp) return true;
+      const a = lp.replace(/\.\.\.$/, '');
+      const b = cc.replace(/\.\.\.$/, '');
+      return a.length >= 24 && b.length >= 24 && (a.startsWith(b) || b.startsWith(a));
+    });
+  }, [task.latestProgress, commentsList]);
+  const effectiveLatestProgress = latestProgressCovered ? '' : (task.latestProgress || '');
+  const hasSummaryTab = Boolean(
+    task.summary || task.verifyResult || task.caveats || effectiveLatestProgress || task.lastError,
+  );
 
   useEffect(() => {
     if (online && onFetchTaskMeta) {
@@ -385,6 +398,7 @@ export function TaskDetailScreen({
     const all = task.sourceMedia || [];
     const textPool = `${task.description || ''}\n${(task.comments || []).map(c => c.content).join('\n')}`;
     const hasInlineImgSyntax = /!\[|mediaId=|<img\b/i.test(textPool);
+    const seen = new Set<string>();
     return all.filter(sm => {
       if (sm.remoteUrl && !isBareImageUrl(sm.remoteUrl) && !sm.localPath && !sm.previewUrl && sm.kind === 'image') {
         // Reject non-image webpage URLs (e.g. Yunxiao workitem page links)
@@ -392,6 +406,11 @@ export function TaskDetailScreen({
       }
       if (sm.inline && hasInlineImgSyntax) {
         return false;
+      }
+      const key = String(sm.remoteUrl || sm.localPath || sm.id || sm.name || '').trim().toLowerCase();
+      if (key) {
+        if (seen.has(key)) return false;
+        seen.add(key);
       }
       return true;
     });
@@ -509,6 +528,12 @@ export function TaskDetailScreen({
     ]);
     return (task.fields || []).filter(f => f && f.k && f.v && !skip.has(f.k.trim()));
   }, [task.fields]);
+  const hasDingTalkStructuredFields = useMemo(
+    () =>
+      task.source === 'dingtalk_dida' &&
+      visibleExtraFields.some(f => f.k === '要做' || f.k === '原话' || f.k === '上下文'),
+    [task.source, visibleExtraFields],
+  );
 
   const orderedComments = useMemo(() => {
     return [...commentsList].reverse();
@@ -1203,12 +1228,14 @@ export function TaskDetailScreen({
                     </View>
                   </GlassSurface>
 
-                  {task.description ? (
-                    <View style={[styles.canvasBodyDivider, { borderTopColor: theme.border }]}>
-                      <MarkdownView theme={theme} content={task.description} taskId={task.id} />
-                    </View>
-                  ) : (
-                    <Text style={{ color: theme.text3, fontSize: 13 }}>暂无详细需求描述</Text>
+                  {!hasDingTalkStructuredFields && (
+                    task.description ? (
+                      <View style={[styles.canvasBodyDivider, { borderTopColor: theme.border }]}>
+                        <MarkdownView theme={theme} content={task.description} taskId={task.id} />
+                      </View>
+                    ) : visibleExtraFields.length === 0 ? (
+                      <Text style={{ color: theme.text3, fontSize: 13 }}>暂无详细需求描述</Text>
+                    ) : null
                   )}
 
                   {task.extraNotes ? (
@@ -1532,7 +1559,7 @@ export function TaskDetailScreen({
             {/* TAB 2: 交付摘要 / 验证结果 / 注意事项 / 异常（通栏阅读画布） */}
             {activeTab === 'summary' && (
               <>
-                {(task.summary || task.verifyResult || task.caveats || task.latestProgress) && (
+                {(task.summary || task.verifyResult || task.caveats || effectiveLatestProgress) && (
                   <View style={styles.readingCanvas}>
                     <View style={[styles.canvasSecHead, { borderBottomColor: theme.border }]}>
                       <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
@@ -1542,8 +1569,8 @@ export function TaskDetailScreen({
                     </View>
                     {task.summary ? (
                       <MarkdownView theme={theme} content={task.summary} taskId={task.id} />
-                    ) : task.latestProgress ? (
-                      <MarkdownView theme={theme} content={task.latestProgress} taskId={task.id} />
+                    ) : effectiveLatestProgress ? (
+                      <MarkdownView theme={theme} content={effectiveLatestProgress} taskId={task.id} />
                     ) : null}
                     {task.verifyResult ? (
                       <View style={[styles.subSec, { borderTopColor: theme.border }]}>

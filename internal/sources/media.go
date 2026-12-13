@@ -3,6 +3,7 @@ package sources
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -229,6 +230,51 @@ func stableMediaID(prefix, key string) string {
 	return prefix + "_" + hex.EncodeToString(h[:5])
 }
 
+// StableMediaID returns a deterministic media record ID for prefix+key so stubs and downloads coalesce cleanly.
+func StableMediaID(prefix, key string) string {
+	return stableMediaID(prefix, key)
+}
+
+func decodeDingTalkMediaB64(s string) ([]byte, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) < 16 {
+		return nil, false
+	}
+	norm := strings.NewReplacer("-", "+", "_", "/").Replace(s)
+	if pad := len(norm) % 4; pad != 0 {
+		norm += strings.Repeat("=", 4-pad)
+	}
+	b, err := base64.StdEncoding.DecodeString(norm)
+	if err != nil || len(b) < 17 {
+		return nil, false
+	}
+	return b, true
+}
+
+// CanonicalDingTalkMediaKey normalizes DingTalk's dual image mediaId encodings (`$iw...` TLV form and
+// `@lQ...` legacy form) to their shared 17-byte OSS object key (`0xb0...`) so the same image is never
+// emitted, downloaded, or displayed twice.
+func CanonicalDingTalkMediaKey(resID string) string {
+	clean := strings.TrimRight(strings.TrimSpace(resID), ".,;。，；)]")
+	if clean == "" {
+		return ""
+	}
+	if strings.HasPrefix(clean, "@") {
+		if b, ok := decodeDingTalkMediaB64(clean[1:]); ok && len(b) >= 17 && b[len(b)-17] == 0xb0 {
+			return "dtimg:" + hex.EncodeToString(b[len(b)-17:])
+		}
+	} else if strings.HasPrefix(clean, "$") {
+		if b, ok := decodeDingTalkMediaB64(clean[1:]); ok && len(b) >= 18 {
+			for i := 0; i+18 <= len(b); i++ {
+				if b[i] == 0x06 && b[i+1] == 0xb0 {
+					return "dtimg:" + hex.EncodeToString(b[i+1:i+18])
+				}
+			}
+		}
+	}
+	return strings.ToLower(clean)
+}
+
 func isPlaceholderMediaName(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
 	return low == "" || low == "inline-image.png" || low == "dingtalk-file" || low == "attachment.bin" || low == "image.png"
@@ -248,7 +294,7 @@ func MergeSourceMedia(existing, incoming []domain.SourceMedia) []domain.SourceMe
 	}
 	mediaKey := func(m domain.SourceMedia) string {
 		if m.RemoteID != "" {
-			return "rid:" + m.RemoteID
+			return "rid:" + CanonicalDingTalkMediaKey(m.RemoteID)
 		}
 		if lp := normLoc(m.LocalPath); lp != "" {
 			return "loc:" + lp
@@ -481,10 +527,11 @@ func ExtractDingTalkMediaRefs(text string) []DingTalkMediaRef {
 	add := func(lbl, idType, resID string) {
 		lbl = strings.TrimSpace(lbl)
 		resID = strings.TrimRight(strings.TrimSpace(resID), ".,;。，；)]")
-		if resID == "" || seen[resID] {
+		canon := CanonicalDingTalkMediaKey(resID)
+		if resID == "" || canon == "" || seen[canon] {
 			return
 		}
-		seen[resID] = true
+		seen[canon] = true
 		out = append(out, DingTalkMediaRef{
 			Label:      lbl,
 			IDType:     idType,
@@ -525,6 +572,73 @@ func ExtractDingTalkMediaIDs(text string) []string {
 		out = append(out, r.ResourceID)
 	}
 	return out
+}
+
+// StripDingTalkMediaTokens removes embedded DingTalk media/file tokens whose CanonicalDingTalkMediaKey is
+// in dropCanonKeys OR already appeared earlier in text (deduplicating dual `$iw...` / `@lQ...` tokens and
+// preventing LLM-copied duplicate images from entering progress notes or context sections).
+func StripDingTalkMediaTokens(text string, dropCanonKeys map[string]bool) string {
+	if strings.TrimSpace(text) == "" {
+		return text
+	}
+	if !strings.Contains(text, "mediaId") && !strings.Contains(text, "fileId") {
+		return text
+	}
+	seen := map[string]bool{}
+	for k, v := range dropCanonKeys {
+		if v && strings.TrimSpace(k) != "" {
+			seen[k] = true
+		}
+	}
+	shouldDrop := func(resID string) bool {
+		canon := CanonicalDingTalkMediaKey(resID)
+		if canon == "" {
+			return false
+		}
+		if seen[canon] {
+			return true
+		}
+		seen[canon] = true
+		return false
+	}
+	out := dtMediaRefRe.ReplaceAllStringFunc(text, func(tok string) string {
+		m := dtMediaRefRe.FindStringSubmatch(tok)
+		if len(m) >= 4 && shouldDrop(m[3]) {
+			return ""
+		}
+		return tok
+	})
+	out = dtPlainFileRefRe.ReplaceAllStringFunc(out, func(tok string) string {
+		m := dtPlainFileRefRe.FindStringSubmatch(tok)
+		if len(m) >= 3 && shouldDrop(m[2]) {
+			return ""
+		}
+		return tok
+	})
+	out = dtPlainMediaRefRe.ReplaceAllStringFunc(out, func(tok string) string {
+		m := dtPlainMediaRefRe.FindStringSubmatch(tok)
+		if len(m) >= 4 && shouldDrop(m[3]) {
+			return ""
+		}
+		return tok
+	})
+	// Collapse redundant spaces/empty lines left behind by removed tokens while preserving paragraph structure.
+	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+	cleaned := make([]string, 0, len(lines))
+	prevBlank := false
+	for _, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if tr == "" {
+			if !prevBlank && len(cleaned) > 0 {
+				cleaned = append(cleaned, "")
+				prevBlank = true
+			}
+			continue
+		}
+		cleaned = append(cleaned, strings.Join(strings.Fields(tr), " "))
+		prevBlank = false
+	}
+	return strings.TrimSpace(strings.Join(cleaned, "\n"))
 }
 
 // DownloadDingTalkMediaResource downloads a single DingTalk image/video/file resource by mediaId/fileId via
@@ -577,9 +691,10 @@ func DownloadDingTalkMediaResourceWithMsg(ctx context.Context, cfg domain.AppSet
 	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
 		return "", "", 0, "", err
 	}
-	// Fast cache hit 1: check if task.SourceMedia already tracks a valid LocalPath for this resourceID (handles fileId original filenames!)
+	targetCanon := CanonicalDingTalkMediaKey(resourceID)
+	// Fast cache hit 1: check if task.SourceMedia already tracks a valid LocalPath for this resourceID or its canonical key (handles $iw vs @lQ dual encodings & fileId original filenames!)
 	for _, sm := range task.SourceMedia {
-		if sm.RemoteID == resourceID && sm.LocalPath != "" {
+		if (sm.RemoteID == resourceID || (targetCanon != "" && CanonicalDingTalkMediaKey(sm.RemoteID) == targetCanon)) && sm.LocalPath != "" {
 			if info, sErr := os.Stat(sm.LocalPath); sErr == nil && info.Size() > 0 {
 				name := filepath.Base(sm.LocalPath)
 				return sm.LocalPath, name, info.Size(), detectFileMime(sm.LocalPath), nil
@@ -614,9 +729,9 @@ func DownloadDingTalkMediaResourceWithMsg(ctx context.Context, cfg domain.AppSet
 	}
 	anchorCID, anchorMsgID := ExtractDingTalkAnchor(task)
 	cid, msgID := anchorCID, anchorMsgID
-	// Also recover owning RemoteCID/RemoteMsgID from task.SourceMedia if present
+	// Also recover owning RemoteCID/RemoteMsgID from task.SourceMedia if present (canonical-key aware)
 	for _, sm := range task.SourceMedia {
-		if sm.RemoteID == resourceID {
+		if sm.RemoteID == resourceID || (targetCanon != "" && CanonicalDingTalkMediaKey(sm.RemoteID) == targetCanon) {
 			if sm.RemoteCID != "" {
 				cid = sm.RemoteCID
 			}
@@ -951,6 +1066,11 @@ func indexDingTalkOwnerMessages(objs []map[string]any, exact map[string]dtResour
 				clean[ck] = hit
 			}
 		}
+		if canon := CanonicalDingTalkMediaKey(rid); canon != "" {
+			if _, ok := clean[canon]; !ok {
+				clean[canon] = hit
+			}
+		}
 	}
 	indexRefs := func(arr []any, outerMID, defaultMID string) {
 		for _, item := range arr {
@@ -1017,12 +1137,18 @@ func resolveDingTalkResourceOwnerFromHistory(ctx context.Context, dwsBin, cid, r
 		return dtResourceOwnerHit{}
 	}
 	cleanKey := strings.TrimLeft(resourceID, "@$")
+	canonKey := CanonicalDingTalkMediaKey(resourceID)
 	lookup := func(ent dtConvOwnerCacheEntry) (dtResourceOwnerHit, bool) {
 		if h, ok := ent.ByExact[resourceID]; ok && (h.MsgID != "" || h.OuterMsgID != "") {
 			return h, true
 		}
 		if cleanKey != "" {
 			if h, ok := ent.ByClean[cleanKey]; ok && (h.MsgID != "" || h.OuterMsgID != "") {
+				return h, true
+			}
+		}
+		if canonKey != "" {
+			if h, ok := ent.ByClean[canonKey]; ok && (h.MsgID != "" || h.OuterMsgID != "") {
 				return h, true
 			}
 		}
@@ -1110,11 +1236,15 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 	}
 	refs := ExtractDingTalkMediaRefs(textBuf.String())
 
-	// Index existing task.SourceMedia by RemoteID so we preserve RemoteCID/RemoteMsgID/LocalPath across scans
-	existingByRID := map[string]domain.SourceMedia{}
+	// Index existing task.SourceMedia by CanonicalDingTalkMediaKey so dual $iw/@lQ encodings preserve RemoteCID/RemoteMsgID/LocalPath
+	existingByCanon := map[string]domain.SourceMedia{}
 	for _, sm := range task.SourceMedia {
-		if sm.RemoteID != "" {
-			existingByRID[sm.RemoteID] = sm
+		if sm.RemoteID == "" {
+			continue
+		}
+		ck := CanonicalDingTalkMediaKey(sm.RemoteID)
+		if prev, ok := existingByCanon[ck]; !ok || (prev.LocalPath == "" && sm.LocalPath != "") || (prev.RemoteMsgID == "" && sm.RemoteMsgID != "") {
+			existingByCanon[ck] = sm
 		}
 	}
 
@@ -1138,7 +1268,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 					} else {
 						list[i].RemoteURL = "dingtalk-file://" + ref.IDType + ":" + ref.ResourceID
 					}
-					if prev, ok := existingByRID[ref.ResourceID]; ok {
+					if prev, ok := existingByCanon[CanonicalDingTalkMediaKey(ref.ResourceID)]; ok {
 						if prev.RemoteCID != "" {
 							list[i].RemoteCID = prev.RemoteCID
 						}
@@ -1157,7 +1287,8 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 	if len(cached) > 0 && !force {
 		allPresent := true
 		for _, ref := range refs {
-			if prev, ok := existingByRID[ref.ResourceID]; ok && prev.LocalPath != "" {
+			refCanon := CanonicalDingTalkMediaKey(ref.ResourceID)
+			if prev, ok := existingByCanon[refCanon]; ok && prev.LocalPath != "" {
 				if st, sErr := os.Stat(prev.LocalPath); sErr == nil && st.Size() > 0 {
 					continue
 				}
@@ -1165,7 +1296,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 			cleanKey := strings.TrimLeft(ref.ResourceID, "@$")
 			found := false
 			for _, cm := range cached {
-				if (len(cleanKey) >= 10 && strings.Contains(cm.Name, cleanKey)) || cm.RemoteID == ref.ResourceID {
+				if (len(cleanKey) >= 10 && strings.Contains(cm.Name, cleanKey)) || (cm.RemoteID != "" && CanonicalDingTalkMediaKey(cm.RemoteID) == refCanon) {
 					found = true
 					break
 				}
@@ -1184,7 +1315,8 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 	if len(refs) > 0 {
 		var downloaded []domain.SourceMedia
 		for _, ref := range refs {
-			prev := existingByRID[ref.ResourceID]
+			refCanon := CanonicalDingTalkMediaKey(ref.ResourceID)
+			prev := existingByCanon[refCanon]
 			lp, fn, sz, mt, dErr := DownloadDingTalkMediaResourceWithMsg(ctx, cfg, task, ref.ResourceID, ref.IDType, prev.RemoteCID, prev.RemoteMsgID, mediaDir)
 			if dErr != nil || lp == "" {
 				continue
@@ -1201,7 +1333,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 				}
 			}
 			downloaded = append(downloaded, domain.SourceMedia{
-				ID:          stableMediaID("dt_m", ref.ResourceID),
+				ID:          stableMediaID("dt_m", refCanon),
 				Name:        fn,
 				Kind:        kind,
 				MimeType:    mt,

@@ -249,7 +249,63 @@ CREATE INDEX IF NOT EXISTS idx_connect_devices_upd ON connect_paired_devices(upd
 	if err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
 	}
+	s.migrateDingTalkFastDefaults(ctx)
 	return nil
+}
+
+// migrateDingTalkFastDefaults performs a one-time upgrade for existing installations still on the old slow
+// DingTalk timing defaults (10s / 30s / 15m) to the faster defaults (3s / 8s / 5m) while never touching
+// customized user values or overriding future manual edits.
+func (s *Store) migrateDingTalkFastDefaults(ctx context.Context) {
+	const flagKey = "dingtalk_fast_defaults_v1"
+	var flag string
+	if err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = ?`, flagKey).Scan(&flag); err == nil && flag != "" {
+		return
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
+	if err == nil && strings.TrimSpace(raw) != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(raw), &m) == nil {
+			numOf := func(k string) (int, bool) {
+				v, ok := m[k]
+				if !ok || v == nil {
+					return 0, false
+				}
+				if f, ok := v.(float64); ok {
+					return int(f), true
+				}
+				return 0, false
+			}
+			atMe, ok1 := numOf("dingTalkAtMeDebounceSec")
+			msgDeb, ok2 := numOf("dingTalkMsgDebounceSec")
+			fbMin, ok3 := numOf("dingTalkFallbackMin")
+			if ok1 && ok2 && ok3 && atMe == 10 && msgDeb == 30 && fbMin == 15 {
+				m["dingTalkAtMeDebounceSec"] = 3
+				m["dingTalkMsgDebounceSec"] = 8
+				m["dingTalkFallbackMin"] = 5
+				if _, hasCatchup := m["dingTalkCatchupEnabled"]; !hasCatchup {
+					m["dingTalkCatchupEnabled"] = true
+				}
+				if _, hasCatchup := m["dingTalkCatchupMaxHours"]; !hasCatchup {
+					m["dingTalkCatchupMaxHours"] = 24
+				}
+				if _, hasUnit := m["dingTalkCatchupUnit"]; !hasUnit {
+					m["dingTalkCatchupUnit"] = "hour"
+				}
+				if updated, mErr := json.Marshal(m); mErr == nil {
+					_, _ = s.db.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+`, string(updated), time.Now().UTC().Format(time.RFC3339Nano))
+				}
+			}
+		}
+	}
+	_, _ = s.db.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES(?, '1', ?)
+ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+`, flagKey, time.Now().UTC().Format(time.RFC3339Nano))
 }
 
 // LoadSettings returns persisted AppSettings merged with defaults (using in-memory raw JSON cache).
@@ -377,6 +433,29 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 		def.DingTalkFallbackMin = 0
 	} else if def.DingTalkFallbackMin > 120 {
 		def.DingTalkFallbackMin = 120
+	}
+	if rawKeys != nil {
+		_, hasEnabled := rawKeys["dingTalkCatchupEnabled"]
+		_, hasHours := rawKeys["dingTalkCatchupMaxHours"]
+		if !hasEnabled {
+			if hasHours && def.DingTalkCatchupMaxHours <= 0 {
+				def.DingTalkCatchupEnabled = false
+				def.DingTalkCatchupMaxHours = 24
+			} else {
+				def.DingTalkCatchupEnabled = true
+			}
+		}
+		if !hasHours {
+			def.DingTalkCatchupMaxHours = 24
+		}
+	}
+	if def.DingTalkCatchupMaxHours < 1 {
+		def.DingTalkCatchupMaxHours = 24
+	} else if def.DingTalkCatchupMaxHours > 720 {
+		def.DingTalkCatchupMaxHours = 720
+	}
+	if def.DingTalkCatchupUnit != "day" {
+		def.DingTalkCatchupUnit = "hour"
 	}
 	if def.DingTalkAtMeDebounceSec < 0 {
 		def.DingTalkAtMeDebounceSec = 0

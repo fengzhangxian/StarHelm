@@ -23,6 +23,12 @@ var (
 		"http": true, "https": true, "www": true, "com": true, "cn": true,
 		"dingtalk": true, "msg": true, "cid": true, "true": true, "false": true,
 		"null": true, "none": true, "ok": true, "yes": true, "no": true,
+		"api": true, "app": true, "bug": true, "log": true, "url": true,
+		"sql": true, "token": true, "test": true, "prod": true, "dev": true,
+		"rpc": true, "service": true, "server": true, "error": true, "fix": true,
+		"update": true, "check": true, "status": true, "data": true, "user": true,
+		"file": true, "image": true, "media": true, "json": true, "v1": true, "v2": true,
+		"pro": true, "min": true, "iot": true,
 	}
 
 	dtMergeStopBigrams = map[string]bool{
@@ -333,14 +339,94 @@ func dtMergeStripMentions(text string) string {
 }
 
 // dtMergeStripTaskBoilerplate strips DingTalk task header metadata ("钉钉 · 群名", "提出人 · MM-DD HH:MM", section labels)
-// so boilerplate formatting never inflates cross-task similarity.
+// AND strips the trailing "上下文" section body so unrelated historical chat context never inflates cross-task similarity.
 func dtMergeStripTaskBoilerplate(desc string) string {
 	if strings.TrimSpace(desc) == "" {
 		return ""
 	}
-	s := dtMergeAnchorOrMediaRe.ReplaceAllString(desc, " ")
+	// Drop the "上下文" section body so only Title + 要做 + 原话 drive topic identity.
+	lines := strings.Split(strings.ReplaceAll(desc, "\r\n", "\n"), "\n")
+	kept := make([]string, 0, len(lines))
+	inContextSec := false
+	for _, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if tr == "上下文" || tr == "上下文:" || tr == "上下文：" {
+			inContextSec = true
+			continue
+		}
+		if inContextSec {
+			if tr == "要做" || tr == "原话" || tr == "验收" || strings.HasPrefix(tr, "dingtalk:") {
+				inContextSec = false
+			} else {
+				continue
+			}
+		}
+		kept = append(kept, ln)
+	}
+	s := strings.Join(kept, "\n")
+	s = dtMergeAnchorOrMediaRe.ReplaceAllString(s, " ")
 	s = dtMergeBoilerplateLineRe.ReplaceAllString(s, " ")
 	return s
+}
+
+// IsDingTalkProgressRelevant verifies that a DingTalk message proposed as a progress/complete update
+// genuinely relates to `target`, preventing unrelated new issues/alerts in the same chat from polluting
+// an existing todo's progress history.
+func IsDingTalkProgressRelevant(target domain.Task, meta DingTalkEventMeta, isDM bool) (bool, float64) {
+	_, taskMsgID := ExtractDingTalkAnchor(target)
+	if dtMergeIsExactAnchorMatch(target, taskMsgID, meta) {
+		return true, 1.0
+	}
+	quotedBody := strings.TrimSpace(meta.QuotedText)
+	if quotedBody != "" && dtMergeQuoteMatchScore(target, quotedBody) >= 0.45 {
+		return true, 0.90
+	}
+	msgBody := strings.TrimSpace(meta.Text)
+	combinedMsg := strings.TrimSpace(msgBody + "\n" + quotedBody)
+	taskText := strings.Join([]string{
+		target.Title,
+		dtMergeStripTaskBoilerplate(target.Description),
+		target.RepoLabel,
+	}, "\n")
+	var chanIgnoreIdents, chanIgnoreBigrams map[string]bool
+	if !isDM {
+		chanRaw := strings.TrimSpace(meta.ConvName + " " + target.SourceChannel)
+		_, chanIgnoreIdents, chanIgnoreBigrams = dtMergeExtractTokens(chanRaw)
+	}
+	cleanMsg := dtMergeStripMentions(combinedMsg)
+	cleanTask := dtMergeStripMentions(taskText)
+	score := dtMergeTopicScoreWithIgnore(cleanMsg, cleanTask, chanIgnoreIdents, chanIgnoreBigrams)
+	if score >= 0.20 {
+		return true, score
+	}
+	// Allow concise contextual follow-ups (e.g. "好了", "已处理", pure screenshot, or short DM follow-up with cue)
+	// ONLY when the message does NOT introduce a substantial set of unrelated domain tokens.
+	mIssues, mIdents, mBigrams := dtMergeExtractTokens(cleanMsg)
+	for k := range chanIgnoreIdents {
+		delete(mIdents, k)
+	}
+	for k := range chanIgnoreBigrams {
+		delete(mBigrams, k)
+	}
+	// If the message cites a different explicit issue key (e.g. WTFP-999 not in target), reject immediately.
+	if len(mIssues) > 0 {
+		return false, score
+	}
+	msgRunes := len([]rune(strings.TrimSpace(stripMediaTokensForTitle(msgBody))))
+	if msgRunes == 0 && meta.IsFileOrMedia {
+		// Pure screenshot/file message with no caption: allow in DM or recent active chat within 6h.
+		if isDM || (!target.UpdatedAt.IsZero() && time.Since(target.UpdatedAt) <= 6*time.Hour) {
+			return true, 0.25
+		}
+		return false, 0
+	}
+	if msgRunes <= 24 && len(mIdents) == 0 && len(mBigrams) <= 4 {
+		// Short status reply ("已处理", "刚测完可以了", "看下截图"): allow if recent or DM follow-up cue.
+		if isDM || dtMergeHasDMFollowUpCue(msgBody) || (!target.UpdatedAt.IsZero() && time.Since(target.UpdatedAt) <= 6*time.Hour) {
+			return true, 0.22
+		}
+	}
+	return false, score
 }
 
 func dtMergeExtractTokens(text string) (issues, idents, bigrams map[string]bool) {
@@ -463,4 +549,79 @@ func dtMergeNormText(s string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// DingTalkNoteSimilarity returns a [0, 1] semantic similarity score between two DingTalk progress notes
+// after stripping `【进展】`/`【完成】` tags, speaker prefixes, @mentions, and media tokens. Used to suppress
+// near-duplicate LLM summaries emitted for back-to-back messages in the same conversation window.
+func DingTalkNoteSimilarity(a, b string) float64 {
+	prep := func(s string) string {
+		s = strings.TrimSpace(s)
+		for _, pfx := range []string{"【进展】", "【完成】", "[进展]", "[完成]"} {
+			s = strings.TrimPrefix(s, pfx)
+		}
+		s = strings.TrimSpace(s)
+		if idx := strings.IndexAny(s, "：:"); idx > 0 && idx <= 24 {
+			head := strings.TrimSpace(s[:idx])
+			if head != "" && !strings.ContainsAny(head, " \t\n/\\http") {
+				s = strings.TrimSpace(s[idx+len(string([]rune(s[idx:])[0])):])
+			}
+		}
+		return dtMergeStripMentions(s)
+	}
+	ca, cb := prep(a), prep(b)
+	na, nb := dtMergeNormText(ca), dtMergeNormText(cb)
+	if na == "" || nb == "" {
+		return 0
+	}
+	if na == nb {
+		return 1.0
+	}
+	ra, rb := []rune(na), []rune(nb)
+	shorter, longer := na, nb
+	minRunes := len(ra)
+	if len(rb) < minRunes {
+		shorter, longer = nb, na
+		minRunes = len(rb)
+	}
+	if minRunes >= 10 && strings.Contains(longer, shorter) {
+		return 0.90
+	}
+	toSet := func(s string) map[string]bool {
+		issues, idents, bigrams := dtMergeExtractTokens(s)
+		out := make(map[string]bool, len(issues)+len(idents)+len(bigrams))
+		for k := range issues {
+			out["iss:"+k] = true
+		}
+		for k := range idents {
+			out["id:"+k] = true
+		}
+		for k := range bigrams {
+			out["bg:"+k] = true
+		}
+		return out
+	}
+	sa, sb := toSet(ca), toSet(cb)
+	if len(sa) == 0 || len(sb) == 0 {
+		return 0
+	}
+	overlap := 0
+	for k := range sa {
+		if sb[k] {
+			overlap++
+		}
+	}
+	if overlap == 0 {
+		return 0
+	}
+	minLen := len(sa)
+	if len(sb) < minLen {
+		minLen = len(sb)
+	}
+	if overlap == 1 && minLen > 1 {
+		return 0.15
+	}
+	containment := float64(overlap) / float64(minLen)
+	dice := float64(2*overlap) / float64(len(sa)+len(sb))
+	return 0.50*containment + 0.50*dice
 }

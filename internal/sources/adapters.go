@@ -1072,12 +1072,22 @@ func extractDidaComments(raw string) []string {
 // NormalizeDingTalkDue validates a DingTalk triage due string against Dida365's ISO parser;
 // empty, relative ("今日"/"今天"), or unparseable strings safely default to today 23:59 so Dida365 never drops them.
 func NormalizeDingTalkDue(raw string) string {
+	return NormalizeDingTalkDueAt(raw, time.Now())
+}
+
+// NormalizeDingTalkDueAt validates a DingTalk triage due string anchored to ref (typically the message's
+// original timestamp), so historical offline catch-up tasks preserve their original due date instead of
+// being re-stamped as "today".
+func NormalizeDingTalkDueAt(raw string, ref time.Time) string {
+	if ref.IsZero() {
+		ref = time.Now()
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "今日" || s == "今天" {
-		return time.Now().Local().Format("2006-01-02") + " 23:59"
+		return ref.Local().Format("2006-01-02") + " 23:59"
 	}
 	if toDidaISO(s) == "" {
-		return time.Now().Local().Format("2006-01-02") + " 23:59"
+		return ref.Local().Format("2006-01-02") + " 23:59"
 	}
 	return s
 }

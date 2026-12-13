@@ -2006,13 +2006,35 @@ func normCommentContent(s string) string {
 	return strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
 }
 
+// isCommentContentEquivalent detects both exact matches and Dida365's 1020-char "..." truncated mirror copies.
+func isCommentContentEquivalent(a, b string) bool {
+	na := normCommentContent(a)
+	nb := normCommentContent(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	checkTrunc := func(shortStr, longStr string) bool {
+		if strings.HasSuffix(shortStr, "...") || strings.HasSuffix(shortStr, "…") {
+			prefix := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(shortStr, "..."), "…"))
+			if len([]rune(prefix)) >= 60 && strings.HasPrefix(longStr, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	return checkTrunc(na, nb) || checkTrunc(nb, na)
+}
+
 func hasDuplicateCommentContent(comments []domain.TaskComment, content string) bool {
 	norm := normCommentContent(content)
 	if norm == "" {
 		return false
 	}
 	for _, c := range comments {
-		if normCommentContent(c.Content) == norm {
+		if isCommentContentEquivalent(c.Content, norm) {
 			return true
 		}
 	}
@@ -2028,23 +2050,56 @@ func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []d
 			}
 		}
 	}
+	findLocalMatch := func(norm string) (domain.TaskComment, bool) {
+		if loc, ok := localByContent[norm]; ok {
+			return loc, true
+		}
+		for _, c := range existing {
+			if isCommentContentEquivalent(c.Content, norm) {
+				return c, true
+			}
+		}
+		return domain.TaskComment{}, false
+	}
 	seenID := map[string]bool{}
 	seenContent := map[string]bool{}
+	seenNorms := make([]string, 0, len(remote)+len(existing))
+	hasSeenEquiv := func(norm string) bool {
+		if norm == "" {
+			return false
+		}
+		if seenContent[norm] {
+			return true
+		}
+		for _, prev := range seenNorms {
+			if isCommentContentEquivalent(prev, norm) {
+				return true
+			}
+		}
+		return false
+	}
 	out := make([]domain.TaskComment, 0, len(remote)+len(existing))
 	for _, c := range remote {
 		if c.ID != "" && seenID[c.ID] {
 			continue
 		}
 		norm := normCommentContent(c.Content)
-		if norm != "" && seenContent[norm] {
+		if hasSeenEquiv(norm) {
 			continue
 		}
-		// Dida365 always attributes mirrored comments to the token owner ("我");
-		// preserve the real DingTalk speaker when we already recorded it locally.
-		if norm != "" && (c.Author == "" || c.Author == "我") {
-			if loc, ok := localByContent[norm]; ok && loc.Author != "" && loc.Author != "我" {
+		// Dida365 always attributes mirrored comments to the token owner ("我") and may truncate at 1020 chars;
+		// preserve the real DingTalk speaker and full local text when we already recorded it locally.
+		if loc, ok := findLocalMatch(norm); ok {
+			if (c.Author == "" || c.Author == "我") && loc.Author != "" && loc.Author != "我" {
 				c.Author = loc.Author
 				c.IsMine = loc.IsMine
+			}
+			if len([]rune(loc.Content)) > len([]rune(c.Content)) && isCommentContentEquivalent(c.Content, loc.Content) {
+				c.Content = loc.Content
+				norm = normCommentContent(c.Content)
+			}
+			if c.SourceMsgID == "" && loc.SourceMsgID != "" {
+				c.SourceMsgID = loc.SourceMsgID
 			}
 		}
 		if c.ID != "" {
@@ -2052,6 +2107,7 @@ func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []d
 		}
 		if norm != "" {
 			seenContent[norm] = true
+			seenNorms = append(seenNorms, norm)
 		}
 		out = append(out, c)
 	}
@@ -2064,7 +2120,7 @@ func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []d
 			continue
 		}
 		norm := normCommentContent(c.Content)
-		if norm != "" && seenContent[norm] {
+		if hasSeenEquiv(norm) {
 			continue
 		}
 		if c.ID != "" {
@@ -2072,6 +2128,7 @@ func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []d
 		}
 		if norm != "" {
 			seenContent[norm] = true
+			seenNorms = append(seenNorms, norm)
 		}
 		out = append(out, c)
 	}
@@ -2100,10 +2157,12 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 		}
 	}
 	cleanTargetID := strings.TrimLeft(normTargetID, "@$")
+	targetCanon := sources.CanonicalDingTalkMediaKey(normTargetID)
 	for i := range t.SourceMedia {
 		sm := t.SourceMedia[i]
 		if sm.ID == mediaID || sm.RemoteID == mediaID || sm.RemoteURL == mediaID ||
 			(normTargetID != "" && (sm.RemoteID == normTargetID || sm.ID == normTargetID)) ||
+			(targetCanon != "" && sm.RemoteID != "" && sources.CanonicalDingTalkMediaKey(sm.RemoteID) == targetCanon) ||
 			(len(cleanTargetID) >= 12 && strings.Contains(sm.Name, cleanTargetID)) {
 			idx = i
 			break
@@ -2214,9 +2273,11 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 	if mt != "" {
 		m.MimeType = mt
 	}
+	mCanon := sources.CanonicalDingTalkMediaKey(m.RemoteID)
 	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		for i := range cur.SourceMedia {
-			if cur.SourceMedia[i].ID == m.ID || (m.RemoteID != "" && cur.SourceMedia[i].RemoteID == m.RemoteID) {
+			if cur.SourceMedia[i].ID == m.ID ||
+				(m.RemoteID != "" && (cur.SourceMedia[i].RemoteID == m.RemoteID || (mCanon != "" && sources.CanonicalDingTalkMediaKey(cur.SourceMedia[i].RemoteID) == mCanon))) {
 				cur.SourceMedia[i] = m
 				return true, nil
 			}
@@ -2277,10 +2338,12 @@ func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string,
 			rid = rawSpec
 		}
 	}
-	// Reuse existing matching SourceMedia record if already tracked (exact ID/URL or filename containing stripped resourceId)
+	// Reuse existing matching SourceMedia record if already tracked (exact ID/URL, canonical DingTalk key, or filename containing stripped resourceId)
 	cleanRid := strings.TrimLeft(rid, "@$")
+	ridCanon := sources.CanonicalDingTalkMediaKey(rid)
 	for _, m := range t.SourceMedia {
 		if (rid != "" && (m.RemoteID == rid || m.ID == rid)) ||
+			(ridCanon != "" && m.RemoteID != "" && sources.CanonicalDingTalkMediaKey(m.RemoteID) == ridCanon) ||
 			strings.EqualFold(strings.TrimSpace(m.RemoteURL), rawURL) ||
 			(cleanRid != "" && len(cleanRid) >= 12 && strings.Contains(m.Name, cleanRid)) {
 			if out, pErr := s.PreviewSourceMedia(ctx, taskID, m.ID, thumb); pErr == nil {

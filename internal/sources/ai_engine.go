@@ -38,6 +38,7 @@ type HelperAIOptions struct {
 	UserPrompt         string
 	Temperature        float64
 	Timeout            time.Duration
+	MaxCandidates      int      // optional cap on how many fallback candidates to attempt serially (0 = unlimited)
 	BackgroundBudget   bool     // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
 	WorkDir            string   // optional working directory for read-only codebase inspection
 	AllowReadOnlyTools bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
@@ -361,6 +362,9 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 
 	if len(candidates) == 0 {
 		return "", "", errors.New("本机暂无可用的 AI 智能体或自定义模型")
+	}
+	if opts.MaxCandidates > 0 && len(candidates) > opts.MaxCandidates {
+		candidates = candidates[:opts.MaxCandidates]
 	}
 
 	var errs []string

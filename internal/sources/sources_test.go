@@ -987,14 +987,23 @@ func TestDingTalkDMNoiseAndFallbackPrecision(t *testing.T) {
 		}
 	}
 
-	// 3. When an open task ALREADY exists in that DM, offline fallback merges actionable follow-up as progress (never creates duplicate).
+	// 3. When an open task ALREADY exists in that DM, offline fallback merges topical follow-up as progress (never creates duplicate),
+	//    while unrelated new actionable DM questions still create a separate task instead of polluting the existing task.
 	decMerge := fallbackDingTalkTriage(DingTalkTriageInput{
 		EventKind:     "direct",
-		Meta:          DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", Text: "现在线上环境数据获取是在哪里获取呀？"},
+		Meta:          DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", Text: "推荐算法数据库配置现在线上环境是在哪里获取呀？"},
 		ExistingTasks: []domain.Task{{ID: "dt_existing", Title: "确认推荐算法数据库配置"}},
 	})
 	if decMerge.Action != "progress" || decMerge.TargetTaskID != "dt_existing" {
-		t.Fatalf("expected DM follow-up with existing task to fallback progress, got %+v", decMerge)
+		t.Fatalf("expected DM topical follow-up with existing task to fallback progress, got %+v", decMerge)
+	}
+	decUnrelatedDM := fallbackDingTalkTriage(DingTalkTriageInput{
+		EventKind:     "direct",
+		Meta:          DingTalkEventMeta{CID: "cidOwen", Sender: "Owen", Text: "麻烦帮我开通一下飞书多维表格的编辑权限？"},
+		ExistingTasks: []domain.Task{{ID: "dt_existing", Title: "确认推荐算法数据库配置"}},
+	})
+	if decUnrelatedDM.Action != "create" {
+		t.Fatalf("expected unrelated actionable DM to fallback create instead of polluting existing task, got %+v", decUnrelatedDM)
 	}
 
 	// 4. Genuine new actionable DM question with no existing task still creates safely.

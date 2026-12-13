@@ -37,7 +37,7 @@ func allowBackgroundCLICall() bool {
 			kept = append(kept, ts)
 		}
 	}
-	if len(kept) >= 12 {
+	if len(kept) >= 30 {
 		bgCLICallTimes = kept
 		return false
 	}
@@ -151,6 +151,22 @@ func IsTrivialDMMessage(raw string) bool {
 		return true
 	}
 	return dtDMOpeners[trimmed] || dtDMAckMsgs[trimmed] || dtTrivialMsgs[trimmed]
+}
+
+// IsActionableDMFallback checks whether a DM message clearly expresses a concrete request, question, or issue
+// worth creating a task for when the AI triage engine is offline, rate-limited, or misroutes progress.
+func IsActionableDMFallback(clean string, isFileOrMedia bool) bool {
+	return isActionableDMFallback(clean, isFileOrMedia)
+}
+
+// IsActionableAtAllFallback checks whether an @所有人 message clearly asks everyone/engineers to perform an action.
+func IsActionableAtAllFallback(clean string) bool {
+	for _, kw := range []string{"填写", "填下", "填一下", "确认", "提交", "反馈", "排查", "修复", "更新", "升级", "自查", "统计", "核对", "配合", "截止", "之前", "报备", "同步", "处理", "安排", "周报", "排期"} {
+		if strings.Contains(clean, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // isActionableDMFallback checks whether a DM message clearly expresses a concrete request, question, or issue
@@ -276,21 +292,48 @@ func GroupMentionsOnlyOthers(meta DingTalkEventMeta, selfAliases []string) (bool
 
 // EnforceDingTalkTriageGuard applies deterministic safety rules on top of AI/fallback triage decisions
 // so non-@me group messages that explicitly @other colleagues (or unaddressed normal group chatter)
-// can NEVER falsely create a new todo for the user.
+// can NEVER falsely create a new todo or pollute an unrelated todo's progress.
 func EnforceDingTalkTriageGuard(in DingTalkTriageInput, dec DingTalkTriageDecision, cfg domain.AppSettings) DingTalkTriageDecision {
-	if dec.Action != "create" || in.EventKind != "group" || in.Meta.IsAtAll || in.Meta.IsSelf {
+	if dec.Action == "skip" || in.EventKind != "group" || in.Meta.IsAtAll || in.Meta.IsSelf {
 		return dec
 	}
 	aliases := in.SelfAliases
 	if len(aliases) == 0 {
 		aliases = cfg.DingTalkSelfAliases
 	}
-	if onlyOthers, targets := GroupMentionsOnlyOthers(in.Meta, aliases); onlyOthers {
-		dec.Action = "skip"
-		dec.Title = ""
-		dec.TodoSummary = ""
-		dec.Acceptance = ""
-		dec.Reason = fmt.Sprintf("群消息仅 @%s 处理且未 @本人，已拦截自动建单", strings.Join(targets, "/"))
+	// When self aliases have not been probed/configured yet, avoid blind false-rejects on @me messages.
+	if len(aliases) > 0 {
+		if onlyOthers, targets := GroupMentionsOnlyOthers(in.Meta, aliases); onlyOthers {
+			// Allow progress/complete ONLY when target is genuinely relevant (or no task list was passed for unit guard check).
+			allowProgress := false
+			if dec.Action == "progress" || dec.Action == "complete" {
+				if len(in.ExistingTasks) == 0 {
+					allowProgress = true
+				} else {
+					for _, et := range in.ExistingTasks {
+						if dec.TargetTaskID != "" && et.ID != dec.TargetTaskID {
+							continue
+						}
+						if ok, _ := IsDingTalkProgressRelevant(et, in.Meta, false); ok {
+							allowProgress = true
+							break
+						}
+					}
+				}
+			}
+			if !allowProgress {
+				dec.Action = "skip"
+				dec.TargetTaskID = ""
+				dec.Title = ""
+				dec.TodoSummary = ""
+				dec.Acceptance = ""
+				dec.ProgressNote = ""
+				dec.Reason = fmt.Sprintf("群消息仅 @%s 处理且未 @本人，已拦截自动建单/进展", strings.Join(targets, "/"))
+				return dec
+			}
+		}
+	}
+	if dec.Action != "create" {
 		return dec
 	}
 	// For ordinary groups (not explicitly configured in DingTalkWatchGroups) that only entered triage
@@ -303,13 +346,30 @@ func EnforceDingTalkTriageGuard(in DingTalkTriageInput, dec DingTalkTriageDecisi
 			break
 		}
 	}
-	if !inWatchGroup {
-		lowText := strings.ToLower(stripMediaTokensForTitle(in.Meta.Text))
+	if !inWatchGroup && len(aliases) > 0 {
+		// Strip ONLY media tokens (never strip @mentions before checking whether self was @mentioned!).
+		noMedia := dtMediaRefRe.ReplaceAllString(in.Meta.Text, " ")
+		noMedia = dtPlainFileRefRe.ReplaceAllString(noMedia, " $1 ")
+		noMedia = dtPlainMediaRefRe.ReplaceAllString(noMedia, " ")
+		lowText := strings.ToLower(noMedia)
+		mentions := ExtractDingTalkAtMentions(in.Meta.Text)
 		mentionsSelf := false
 		for _, alias := range aliases {
 			a := strings.ToLower(strings.TrimSpace(alias))
-			if a != "" && strings.Contains(lowText, a) {
+			if a == "" {
+				continue
+			}
+			if strings.Contains(lowText, a) {
 				mentionsSelf = true
+				break
+			}
+			for _, m := range mentions {
+				if strings.Contains(strings.ToLower(m), a) {
+					mentionsSelf = true
+					break
+				}
+			}
+			if mentionsSelf {
 				break
 			}
 		}
@@ -500,11 +560,13 @@ func anyToTrimmedString(v any) string {
 }
 
 func pickFirstFromScopes(scopes []map[string]any, keys ...string) string {
-	for _, d := range scopes {
-		if d == nil {
-			continue
-		}
-		for _, k := range keys {
+	// Check higher-specificity keys across all scopes first so inner `messageId`/`msgType`
+	// always win over generic outer envelope keys like `id`/`type`.
+	for _, k := range keys {
+		for _, d := range scopes {
+			if d == nil {
+				continue
+			}
 			if s := anyToTrimmedString(d[k]); s != "" {
 				return s
 			}
@@ -567,7 +629,12 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		if resID == "" || seenSynth[resID] {
 			return
 		}
-		seenSynth[resID] = true
+		resID = strings.TrimSpace(resID)
+		canon := CanonicalDingTalkMediaKey(resID)
+		if resID == "" || canon == "" || seenSynth[canon] {
+			return
+		}
+		seenSynth[canon] = true
 		lbl = strings.TrimSpace(lbl)
 		if lbl == "" {
 			if idType == "fileId" {
@@ -720,11 +787,23 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 			addSynthToken(fallbackStr(strAny(d["fileName"], d["name"]), lbl), "mediaId", mid)
 		}
 	}
+	existingCanon := map[string]bool{}
+	for _, er := range ExtractDingTalkMediaRefs(text) {
+		if ck := CanonicalDingTalkMediaKey(er.ResourceID); ck != "" {
+			existingCanon[ck] = true
+		}
+	}
 	for _, tok := range synthTokens {
-		// Append synthesized token only if its resourceId isn't already embedded in text
+		// Append synthesized token only if neither its raw resourceId nor its canonical OSS image key is already in text
 		refs := ExtractDingTalkMediaRefs(tok)
-		if len(refs) > 0 && strings.Contains(text, refs[0].ResourceID) {
-			continue
+		if len(refs) > 0 {
+			ck := CanonicalDingTalkMediaKey(refs[0].ResourceID)
+			if strings.Contains(text, refs[0].ResourceID) || (ck != "" && existingCanon[ck]) {
+				continue
+			}
+			if ck != "" {
+				existingCanon[ck] = true
+			}
 		}
 		if text == "" {
 			text = tok
@@ -890,16 +969,20 @@ func ShouldAcceptDingTalkEventWithOptions(kind string, meta DingTalkEventMeta, c
 	if meta.IsBot {
 		return "", false
 	}
+	convNameTrim := strings.TrimSpace(meta.ConvName)
+	convNameLow := strings.ToLower(convNameTrim)
 	watchGroupSet := map[string]bool{}
 	for _, g := range cfg.DingTalkWatchGroups {
-		if s := strings.TrimSpace(g); s != "" {
+		if s := strings.ToLower(strings.TrimSpace(g)); s != "" {
 			watchGroupSet[s] = true
 		}
 	}
-	inActiveTodo := activeCIDs[meta.CID] || (strings.TrimSpace(meta.ConvName) != "" && activeCIDs["name:"+strings.TrimSpace(meta.ConvName)]) || watchGroupSet[meta.ConvName]
-	// Explicitly watched groups or groups with active todos are exempt from ConvName keyword blacklisting
-	// (e.g. a group named "推送服务开发群" or "监控平台联调群" explicitly added by the user).
-	ignored := isDingTalkIgnored(meta, cfg, watchGroupSet[meta.ConvName] || activeCIDs[meta.CID])
+	inActiveTodo := activeCIDs[meta.CID] ||
+		(convNameTrim != "" && (activeCIDs["name:"+convNameTrim] || activeCIDs["name:"+convNameLow])) ||
+		(convNameLow != "" && watchGroupSet[convNameLow])
+	// Explicitly watched groups or groups with active todos (by CID or name) are exempt from ConvName keyword blacklisting
+	// (e.g. "iot-pro监控告警群" or "推送服务开发群" where the user already tracks todos or watches the group).
+	ignored := isDingTalkIgnored(meta, cfg, inActiveTodo)
 	inActive := bypassSchedule || IsDingTalkActiveTime(cfg, now)
 
 	if kind == "at-me" {
@@ -1101,9 +1184,11 @@ func FetchDingTalkAtMeRecent(ctx context.Context, cfg domain.AppSettings, days i
 		objs, decErr := decodeDingTalkObjects(out, err, "messages", "items", "list", "result", "data")
 		if decErr == nil {
 			cancel()
+			dwsSt, _ := GetCachedDWSStatus(cfg)
+			effAliases := EffectiveDingTalkSelfAliases(cfg, dwsSt)
 			res := make([]DingTalkEventMeta, 0, len(objs))
 			for _, o := range objs {
-				m := ExtractDingTalkEventMeta(o, cfg.DingTalkSelfAliases, cfg.DingTalkSelfOpenID)
+				m := ExtractDingTalkEventMeta(o, effAliases, cfg.DingTalkSelfOpenID)
 				if m.MsgID != "" || m.Text != "" || m.IsFileOrMedia {
 					res = append(res, m)
 				}
@@ -1278,7 +1363,7 @@ func FetchDingTalkContextMessagesErr(ctx context.Context, cfg domain.AppSettings
 	if bin == "" || (strings.TrimSpace(cid) == "" && strings.TrimSpace(convName) == "") {
 		return nil, errors.New("未检测到本机 dws CLI 或缺少会话标识")
 	}
-	if limit <= 0 || limit > 30 {
+	if limit <= 0 || limit > 50 {
 		limit = 12
 	}
 	args := []string{"chat", "+chat-messages", "--limit", strconv.Itoa(limit), "-f", "json"}
@@ -1299,9 +1384,11 @@ func FetchDingTalkContextMessagesErr(ctx context.Context, cfg domain.AppSettings
 	if decErr != nil {
 		return nil, fmt.Errorf("dws chat +chat-messages 失败: %w", decErr)
 	}
+	dwsSt, _ := GetCachedDWSStatus(cfg)
+	effAliases := EffectiveDingTalkSelfAliases(cfg, dwsSt)
 	res := make([]DingTalkEventMeta, 0, len(objs))
 	for _, o := range objs {
-		m := ExtractDingTalkEventMeta(o, cfg.DingTalkSelfAliases, cfg.DingTalkSelfOpenID)
+		m := ExtractDingTalkEventMeta(o, effAliases, cfg.DingTalkSelfOpenID)
 		if m.Text != "" || m.IsFileOrMedia {
 			res = append(res, m)
 		}
@@ -1351,7 +1438,15 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 	}
 	b.WriteString("【触发类型】" + in.EventKind + "\n")
 	b.WriteString(fmt.Sprintf("【触发消息】会话=%s (cid=%s) | 发送人=%s (isSelf=%v, isAtAll=%v) | 时间=%s | msgId=%s\n内容：%s\n",
-		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.IsAtAll, in.Meta.CreatedAt, in.Meta.MsgID, truncate(in.Meta.Text, 800)))
+		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.IsAtAll, in.Meta.CreatedAt, in.Meta.MsgID, truncatePreservingTokens(in.Meta.Text, 800)))
+	if msgTime, ok := ParseDingTalkTime(in.Meta.CreatedAt); ok {
+		refNow := time.Now()
+		if age := refNow.Sub(msgTime); age >= 6*time.Hour {
+			hrs := int(age.Hours())
+			b.WriteString(fmt.Sprintf("【历史补拉提示】该消息发送于约 %d 小时前（%s，属于离线开机补拉）。请结合上下文谨慎判断：若该请求已过时效或后续已被他人/本人处理完毕，请直接 action=\"skip\"；仅当明确仍未解决且仍需本人跟进时才建单或更新进展。\n",
+				hrs, msgTime.Local().Format("2006-01-02 15:04")))
+		}
+	}
 	if strings.TrimSpace(in.Meta.QuotedText) != "" {
 		b.WriteString("【引用原消息】" + truncate(in.Meta.QuotedText, 300) + "\n")
 	}
@@ -1379,17 +1474,19 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 				break
 			}
 			todoHint := ""
+			origHint := ""
 			for _, f := range t.Fields {
 				if f.Key == "要做" && strings.TrimSpace(f.Value) != "" {
 					todoHint = " | 要做=" + truncate(f.Value, 60)
-					break
+				} else if f.Key == "原话" && strings.TrimSpace(f.Value) != "" {
+					origHint = " | 原话=" + truncate(stripMediaTokensForTitle(f.Value), 60)
 				}
 			}
 			progHint := ""
 			if strings.TrimSpace(t.LatestProgress) != "" {
-				progHint = " | 最新进展=" + truncate(t.LatestProgress, 60)
+				progHint = " | 最新进展=" + truncate(stripMediaTokensForTitle(t.LatestProgress), 160)
 			}
-			b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 状态=%s | 提出人=%s%s%s\n", t.ID, t.Title, t.Status, t.SourceRequester, todoHint, progHint))
+			b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 状态=%s | 提出人=%s%s%s%s\n", t.ID, t.Title, t.Status, t.SourceRequester, todoHint, origHint, progHint))
 		}
 	}
 
@@ -1409,13 +1506,13 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 2. 私聊（触发类型为 direct）从严防噪与防重复规则：
    - 私聊里大量消息是日常附和、感叹、背景铺垫或对方自己要做的事（例如“对呀，很慢，也更消耗 token”“我知道哈，没事，先看看接口咋用的，我再看看怎么处理哈”“我先看看”“因为之前在测试环境嘛”“ok/好的/收到/谢谢”）。只要没有明确要求**本人**执行具体动作或回答具体问题，一律 action="skip"，绝不建单！
    - **禁止由纯确认语反推建单**：像“ok / 好的 / 收到 / 嗯 / 我先看看 / 没事”这类纯回应，绝不可拿上文反推出一条新待办（仅当它明确表示某条已有未完成待办已完结时选 complete，否则一律 skip）。
-   - **同主题强合并**：私聊中对方常把同一件事拆成多句连发，或围绕已有待办继续补充背景/追问细节。只要与【该会话当前未完成待办】属于同一主题或同一业务模块排查，优先选 action="progress" 并入对应待办，严禁拆成多条重复待办！只有明确开启了完全不同的新需求/新故障，才允许 create。
+   - **严格按同一具体事项合并**：只有当消息与【该会话当前未完成待办】中的某一条属于**同一个具体问题/同一个具体需求/同一个工单**的直接补充或追问时，才选 action="progress" 并填入该条 targetTaskId。同一系统/同一产品/同一模块下的**不同故障或不同需求**，必须独立建单（create）或跳过（skip），**严禁**把不相关的报错/排查/需求硬塞进另一条待办的进展！
    - 若话题与【近期已完结待办】一致且仅是收尾致谢/随口讨论，选 skip；只有对方明确提出新的后续动作或重新报障时才建新单。
 3. 本人发言（触发类型为 self-reply）：主要用于给已有未完成待办记录 progress 或 complete。本人顺口解释“我没时间/我要处理某某事/先忙别的”等推脱或闲聊，一律 skip，绝不给自己建新待办；仅当对方刚刚明确提了需求、且本人在回复中明确承诺“我来处理/今天给/我改下”且尚无对应待办时，才可 create。
 4. 群内 @所有人（触发类型为 at-all 或 isAtAll=true）：仅当消息明确要求全员或研发/本人执行具体行动（如填写表格、确认排期、提交周报、自查/修复问题、配合发版/升级、按截止时间反馈等）且尚未完成时建单（action="create"）；纯行政公告、放假/活动通知、纯进度播报、表扬祝贺等不需要本人动手的 @所有人 一律 skip。
-5. 群内普通消息（触发类型为 group，既非 at-me 也非 at-all）：主要用于跟进【该会话当前未完成待办】的 progress/complete。**若消息明确 @了其他人（例如 @李立龙）且没有 @本人或 @所有人，即使涉及本人熟悉的模块，也绝对禁止 action="create"**；普通群里未 @本人且未点名本人的新话题一律 skip，不要越权给本人建新待办！
+5. 群内普通消息（触发类型为 group，既非 at-me 也非 at-all）：仅当消息与【该会话当前未完成待办】中的某一条**明确是同一具体事项**时，才可更新 progress/complete。**若消息明确 @了其他人（例如 @李立龙）且没有 @本人或 @所有人，除非明确引用回复了已有待办原消息，否则无论建单还是进展都一律 skip**；普通群里未 @本人且与已有待办无关的新话题一律 skip！
 6. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/情绪附和/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
-7. 更新进展（action="progress"）：当与已有未完成待办属于同一具体事项或同一主题跟进时，选 progress 并填入对应 targetTaskId 和 progressNote（以“【进展】”开头）；严禁把无关的新事项塞进旧待办。
+7. 更新进展（action="progress"）：仅当消息与某条已有未完成待办**明确是同一具体事项**的后续跟进时，选 progress 并填入准确 targetTaskId 和简洁 progressNote（以“【进展】”开头）。progressNote **仅提炼本次触发消息自身的新增量**，严禁复述历史上下文、严禁重复【最新进展】中已记录的内容，也不要把上下文里的旧截图/旧链接重新抄进 progressNote；若触发消息相对【最新进展】无实质新增信息则直接 action="skip"；严禁把无关的新事项塞进旧待办。
 8. 标记完成（action="complete"）：当与已有未完成待办属于同一具体事项且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
 9. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
 10. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
@@ -1452,7 +1549,8 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		SystemPrompt:     "你是星舵任务研判引擎，只输出单个合法 JSON 对象，不要输出 Markdown 代码块或任何解释文字。",
 		UserPrompt:       prompt,
 		Temperature:      0.1,
-		Timeout:          40 * time.Second,
+		Timeout:          25 * time.Second,
+		MaxCandidates:    2,
 		BackgroundBudget: true,
 	})
 }
@@ -1523,6 +1621,37 @@ func parseDingTalkTriageJSON(raw string) (DingTalkTriageDecision, error) {
 	return dec, nil
 }
 
+func matchFallbackTargetTask(existing []domain.Task, meta DingTalkEventMeta, isDM bool, minScore float64) (*domain.Task, float64) {
+	if len(existing) == 0 {
+		return nil, 0
+	}
+	if matched, score := FindMatchingActiveTaskForDingTalk(existing, meta); matched != nil && score >= minScore {
+		return matched, score
+	}
+	// ExistingTasks is already scoped to the same conversation; also score tasks whose Status/Anchor wasn't hydrated.
+	combinedMsg := strings.TrimSpace(meta.Text + "\n" + meta.QuotedText)
+	var chanIgnoreIdents, chanIgnoreBigrams map[string]bool
+	if !isDM {
+		_, chanIgnoreIdents, chanIgnoreBigrams = dtMergeExtractTokens(meta.ConvName)
+	}
+	bestIdx := -1
+	bestScore := 0.0
+	for i := range existing {
+		t := existing[i]
+		taskText := strings.Join([]string{t.Title, dtMergeStripTaskBoilerplate(t.Description), t.RepoLabel}, "\n")
+		sc := dtMergeTopicScoreWithIgnore(dtMergeStripMentions(combinedMsg), dtMergeStripMentions(taskText), chanIgnoreIdents, chanIgnoreBigrams)
+		if sc > bestScore {
+			bestScore = sc
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 && bestScore >= minScore {
+		cp := existing[bestIdx]
+		return &cp, bestScore
+	}
+	return nil, 0
+}
+
 func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 	clean := stripMediaTokensForTitle(in.Meta.Text)
 	if clean == "" && in.Meta.IsFileOrMedia {
@@ -1547,68 +1676,65 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 		}
 	}
 	if in.EventKind == "self-reply" {
-		if len(in.ExistingTasks) == 1 {
+		if matched, _ := matchFallbackTargetTask(in.ExistingTasks, in.Meta, true, 0.24); matched != nil {
 			low := strings.ToLower(clean)
 			for _, kw := range []string{"好了", "搞定", "已修复", "已解决", "上线", "完成", "改好", "fixed", "done"} {
 				if strings.Contains(low, kw) {
 					return DingTalkTriageDecision{
 						Action:       "complete",
-						TargetTaskID: in.ExistingTasks[0].ID,
-						Reason:       "检测到本人完成回复关键词",
+						TargetTaskID: matched.ID,
+						Reason:       "检测到本人完成回复关键词（主题匹配）",
 						ProgressNote: "【完成】" + truncate(clean, 100),
 					}
 				}
 			}
 			return DingTalkTriageDecision{
 				Action:       "progress",
-				TargetTaskID: in.ExistingTasks[0].ID,
-				Reason:       "检测到本人跟进回复",
+				TargetTaskID: matched.ID,
+				Reason:       "检测到本人跟进回复（主题匹配）",
 				ProgressNote: "【进展】" + truncate(clean, 100),
 			}
 		}
-		return DingTalkTriageDecision{Action: "skip", Reason: "本人回复无唯一关联未完成待办"}
+		return DingTalkTriageDecision{Action: "skip", Reason: "本人回复未明确关联具体待办"}
 	}
 	if in.EventKind == "at-all" {
 		// Offline fallback for @所有人: only create when clear action words are present (avoid creating todos for pure announcements)
-		actionable := false
-		for _, kw := range []string{"填写", "填下", "填一下", "确认", "提交", "反馈", "排查", "修复", "更新", "升级", "自查", "统计", "核对", "配合", "截止", "之前", "报备", "同步", "处理", "安排", "周报", "排期"} {
-			if strings.Contains(clean, kw) {
-				actionable = true
-				break
-			}
-		}
-		if !actionable {
+		if !IsActionableAtAllFallback(clean) {
 			return DingTalkTriageDecision{Action: "skip", Reason: "@所有人 偏通知公告且智能体离线，保守跳过"}
 		}
 	}
 	if in.EventKind == "group" {
-		if len(in.ExistingTasks) == 1 && !isTrivialAck {
-			return DingTalkTriageDecision{
-				Action:       "progress",
-				TargetTaskID: in.ExistingTasks[0].ID,
-				Reason:       "活跃待办群新动态",
-				ProgressNote: fmt.Sprintf("【进展】%s：%s", fallbackStr(in.Meta.Sender, "群成员"), truncate(clean, 100)),
+		if !isTrivialAck {
+			if matched, _ := matchFallbackTargetTask(in.ExistingTasks, in.Meta, false, 0.45); matched != nil {
+				return DingTalkTriageDecision{
+					Action:       "progress",
+					TargetTaskID: matched.ID,
+					Reason:       "活跃待办群强相关动态",
+					ProgressNote: fmt.Sprintf("【进展】%s：%s", fallbackStr(in.Meta.Sender, "群成员"), truncate(clean, 100)),
+				}
 			}
 		}
-		return DingTalkTriageDecision{Action: "skip", Reason: "群消息且智能体离线，保守跳过"}
+		return DingTalkTriageDecision{Action: "skip", Reason: "群消息且智能体离线（无强相关待办），保守跳过"}
 	}
-	// Direct message offline fallback: strictly filter chitchat/acknowledgements and avoid creating duplicate cards!
+	// Direct message offline fallback: strictly filter chitchat/acknowledgements and avoid merging unrelated topics!
 	if in.EventKind == "direct" {
 		if isTrivialAck || IsTrivialDMMessage(clean) {
 			return DingTalkTriageDecision{Action: "skip", Reason: "私聊简短确认或闲聊，无需建单"}
 		}
 		if len(in.ExistingTasks) > 0 {
-			if len(in.ExistingTasks) == 1 && isActionableDMFallback(clean, in.Meta.IsFileOrMedia) {
+			if matched, _ := matchFallbackTargetTask(in.ExistingTasks, in.Meta, true, 0.20); matched != nil {
 				return DingTalkTriageDecision{
 					Action:       "progress",
-					TargetTaskID: in.ExistingTasks[0].ID,
-					Reason:       "私聊已有活跃待办且智能体离线，保守归并进展避免重复建单",
+					TargetTaskID: matched.ID,
+					Reason:       "私聊已有相关待办且智能体离线，归并进展",
 					ProgressNote: fmt.Sprintf("【进展】%s：%s", fallbackStr(in.Meta.Sender, "对方"), truncate(clean, 100)),
 				}
 			}
-			return DingTalkTriageDecision{Action: "skip", Reason: "私聊已有未完成待办且智能体离线，保守跳过避免重复建单"}
-		}
-		if !isActionableDMFallback(clean, in.Meta.IsFileOrMedia) {
+			// Do NOT silently swallow clearly actionable new DM topics just because an unrelated task exists!
+			if !isActionableDMFallback(clean, in.Meta.IsFileOrMedia) {
+				return DingTalkTriageDecision{Action: "skip", Reason: "私聊消息偏讨论/自述且无强相关待办，智能体离线保守跳过"}
+			}
+		} else if !isActionableDMFallback(clean, in.Meta.IsFileOrMedia) {
 			return DingTalkTriageDecision{Action: "skip", Reason: "私聊消息偏讨论/自述且无明确待办动作，智能体离线保守跳过"}
 		}
 	}
@@ -1703,8 +1829,9 @@ func CleanDingTalkTextLinks(raw string) string {
 		return tok
 	})
 
-	// Remove dangling truncated `[图片消息](mediaId=xxx...` tokens when the complete token with the same prefix already exists!
-	if strings.Contains(s, "mediaId=") || strings.Contains(s, "fileId=") {
+	// Remove dangling truncated `[图片消息](mediaId=xxx...` tokens when the complete token with the same prefix already exists,
+	// and collapse dual `$iw...`/`@lQ...` or duplicate media tokens within the same text!
+	if strings.Contains(s, "mediaId") || strings.Contains(s, "fileId") {
 		fullRefs := ExtractDingTalkMediaRefs(s)
 		if len(fullRefs) > 0 {
 			s = dtTruncMediaTokRe.ReplaceAllStringFunc(s, func(tok string) string {
@@ -1720,6 +1847,7 @@ func CleanDingTalkTextLinks(raw string) string {
 				return tok
 			})
 		}
+		s = StripDingTalkMediaTokens(s, nil)
 	}
 
 	// Collect all Alidocs node document IDs across text + extracted URLs so redundant apply-permission button links can be dropped.
@@ -2223,9 +2351,17 @@ func FormatDingTalkTaskBodyWithContext(meta DingTalkEventMeta, dec DingTalkTriag
 
 	b.WriteString("\n原话\n")
 	origQuote := truncatePreservingTokens(rawText, 1200)
-	// Rescue any media/file/video tokens or actionable HTTP URLs truncated past 1200 runes (deduplicated!)
+	emittedMediaCanon := map[string]bool{}
+	for _, ref := range ExtractDingTalkMediaRefs(origQuote) {
+		if ck := CanonicalDingTalkMediaKey(ref.ResourceID); ck != "" {
+			emittedMediaCanon[ck] = true
+		}
+	}
+	// Rescue any media/file/video tokens or actionable HTTP URLs truncated past 1200 runes (deduplicated by canonical key!)
 	for _, ref := range ExtractDingTalkMediaRefs(rawText) {
-		if !strings.Contains(origQuote, ref.ResourceID) {
+		ck := CanonicalDingTalkMediaKey(ref.ResourceID)
+		if ck != "" && !emittedMediaCanon[ck] {
+			emittedMediaCanon[ck] = true
 			lbl := fallbackStr(ref.Label, "附件消息")
 			origQuote += fmt.Sprintf("\n[%s](%s=%s)", lbl, ref.IDType, ref.ResourceID)
 		}
@@ -2241,19 +2377,36 @@ func FormatDingTalkTaskBodyWithContext(meta DingTalkEventMeta, dec DingTalkTriag
 	}
 	b.WriteString(origQuote)
 
-	// Include quoted message or relevant preceding burst messages (excluding anything already covered by 原话) in 上下文
+	// Include quoted message or relevant preceding burst messages (excluding anything already covered by 原话
+	// and stripping media tokens already emitted in 原话 / earlier context lines so images never duplicate).
 	var ctxLines []string
 	if q := CleanDingTalkTextLinks(meta.QuotedText); q != "" && !isDingTalkTextCoveredBy(q, rawText) {
-		ctxLines = append(ctxLines, "引用："+truncatePreservingTokens(q, 300))
+		q = StripDingTalkMediaTokens(q, emittedMediaCanon)
+		if q != "" {
+			for _, ref := range ExtractDingTalkMediaRefs(q) {
+				if ck := CanonicalDingTalkMediaKey(ref.ResourceID); ck != "" {
+					emittedMediaCanon[ck] = true
+				}
+			}
+			ctxLines = append(ctxLines, "引用："+truncatePreservingTokens(q, 300))
+		}
 	}
 	for _, bm := range burst {
 		cleanBm := CleanDingTalkTextLinks(bm.Text)
 		if cleanBm == "" || isDingTalkTextCoveredBy(cleanBm, rawText) {
 			continue
 		}
+		cleanBm = StripDingTalkMediaTokens(cleanBm, emittedMediaCanon)
+		if cleanBm == "" {
+			continue
+		}
 		line := fmt.Sprintf("%s：%s", fallbackStr(bm.Sender, "同事"), truncatePreservingTokens(cleanBm, 360))
 		// Rescue any media/file tokens from burst message if truncated
 		for _, ref := range ExtractDingTalkMediaRefs(cleanBm) {
+			ck := CanonicalDingTalkMediaKey(ref.ResourceID)
+			if ck != "" {
+				emittedMediaCanon[ck] = true
+			}
 			if !strings.Contains(line, ref.ResourceID) {
 				line += fmt.Sprintf(" [%s](%s=%s)", fallbackStr(ref.Label, "附件消息"), ref.IDType, ref.ResourceID)
 			}

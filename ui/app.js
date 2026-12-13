@@ -11611,15 +11611,54 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<div class="prov-strip">${pills.join('')}</div>`;
   }
 
+  function canonicalDingTalkMediaKey(resId) {
+    const clean = String(resId || '').trim().replace(/[.,;。，；)\]]+$/, '');
+    if (!clean) return '';
+    const decodeB64 = s => {
+      if (s.length < 16) return null;
+      let norm = s.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = norm.length % 4;
+      if (pad) norm += '='.repeat(4 - pad);
+      try {
+        const bin = atob(norm);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      } catch {
+        return null;
+      }
+    };
+    const toHex = arr => Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
+    if (clean.startsWith('@')) {
+      const b = decodeB64(clean.slice(1));
+      if (b && b.length >= 17 && b[b.length - 17] === 0xb0) {
+        return 'dtimg:' + toHex(b.subarray(b.length - 17));
+      }
+    } else if (clean.startsWith('$')) {
+      const b = decodeB64(clean.slice(1));
+      if (b && b.length >= 18) {
+        for (let i = 0; i + 18 <= b.length; i++) {
+          if (b[i] === 0x06 && b[i + 1] === 0xb0) {
+            return 'dtimg:' + toHex(b.subarray(i + 1, i + 18));
+          }
+        }
+      }
+    }
+    return clean.toLowerCase();
+  }
+
   function taskSourceMediaList(t) {
     const meta = ui.taskMetaCache[t.id];
     const m1 = t.sourceMedia || [];
     const m2 = meta?.sourceMedia || [];
-    if (!m2.length) return m1;
+    const all = m2.length ? [...m2, ...m1] : m1;
+    if (all.length <= 1) return all;
     const seen = new Set();
     const out = [];
-    for (const m of [...m2, ...m1]) {
-      const k = m.id || m.remoteId || m.localPath || m.remoteUrl || m.name;
+    for (const m of all) {
+      if (!m) continue;
+      const ridKey = m.remoteId ? canonicalDingTalkMediaKey(m.remoteId) : '';
+      const k = ridKey || String(m.localPath || m.id || m.remoteUrl || m.name || '').trim().toLowerCase();
       if (k && !seen.has(k)) { seen.add(k); out.push(m); }
     }
     return out;
@@ -11671,11 +11710,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (c && c.content) renderedParts.push(c.content);
     }
     const renderedText = renderedParts.join('\n');
+    const renderedCanonSet = new Set();
+    const mediaTokRe = /(?:mediaId|fileId)\s*[:：=]\s*([A-Za-z0-9@$_=+/\-.]+)/g;
+    let tokM;
+    while ((tokM = mediaTokRe.exec(renderedText)) !== null) {
+      const ck = canonicalDingTalkMediaKey(tokM[1]);
+      if (ck) renderedCanonSet.add(ck);
+    }
     const list = taskSourceMediaList(t).filter(m => {
       if (!m.inline || m.kind !== 'image') return true;
       const rid = String(m.remoteId || '').trim();
       const rurl = String(m.remoteUrl || '').trim();
       if (rid && renderedText.includes(rid)) return false;
+      if (rid && renderedCanonSet.has(canonicalDingTalkMediaKey(rid))) return false;
       if (rurl && renderedText.includes(rurl)) return false;
       return true;
     });
@@ -11733,23 +11780,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return String(s || '').replace(/\r\n/g, '\n').trim();
   }
 
+  function isCommentTextEquiv(a, b) {
+    const na = normCommentText(a);
+    const nb = normCommentText(b);
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    const checkTrunc = (shortStr, longStr) => {
+      if (shortStr.endsWith('...') || shortStr.endsWith('…')) {
+        const prefix = shortStr.replace(/(?:\.\.\.|…)+$/, '').trim();
+        if (prefix.length >= 60 && longStr.startsWith(prefix)) return true;
+      }
+      return false;
+    };
+    return checkTrunc(na, nb) || checkTrunc(nb, na);
+  }
+
+  function isLatestProgressCoveredByComments(t) {
+    const lp = normCommentText(t?.latestProgress);
+    if (!lp) return false;
+    const cmts = taskCommentsList(t);
+    return cmts.some(c => isCommentTextEquiv(c?.content, lp));
+  }
+
   function taskCommentsList(t) {
     const meta = ui.taskMetaCache[t.id];
     const localList = t.comments || [];
     let combined;
     if (meta && Array.isArray(meta.comments)) {
       const seenIds = new Set();
-      const seenTexts = new Set();
+      const seenTexts = [];
       for (const c of meta.comments) {
         if (c?.id) seenIds.add(String(c.id));
         const txt = normCommentText(c?.content);
-        if (txt) seenTexts.add(txt);
+        if (txt) seenTexts.push(txt);
       }
       const keptLocal = localList.filter(c => {
         const id = String(c?.id || '');
         if (!id.startsWith('dt_p_') && !id.startsWith('dt_c_') && !id.startsWith('local_')) return false;
         const txt = normCommentText(c?.content);
-        return (!id || !seenIds.has(id)) && (!txt || !seenTexts.has(txt));
+        if (id && seenIds.has(id)) return false;
+        if (txt && seenTexts.some(st => isCommentTextEquiv(st, txt))) return false;
+        return true;
       });
       combined = keptLocal.length ? [...keptLocal, ...meta.comments] : meta.comments;
     } else {
@@ -11757,15 +11828,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const raw = [];
     const dedupIds = new Set();
-    const dedupTexts = new Set();
+    const dedupTexts = [];
     for (const c of combined) {
       if (!c) continue;
       const id = String(c.id || '');
       const txt = normCommentText(c.content);
       if (id && dedupIds.has(id)) continue;
-      if (txt && dedupTexts.has(txt)) continue;
+      if (txt && dedupTexts.some(st => isCommentTextEquiv(st, txt))) continue;
       if (id) dedupIds.add(id);
-      if (txt) dedupTexts.add(txt);
+      if (txt) dedupTexts.push(txt);
       raw.push(c);
     }
     if (raw.length <= 1) return raw;
@@ -12649,6 +12720,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     const fullFields = displayFields.length ? displayFields : [{ k: '描述', v: '无额外描述' }];
+    const showFullProgress = hasProgress && !isLatestProgressCoveredByComments(t);
     return `
       <div class="sheet-sec">
         <h4>需求内容与派发说明</h4>
@@ -12657,7 +12729,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             const isDesc = f.k === '描述' || f.k === '说明' || f.k === '需求描述';
             return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd${isDesc ? ` class="kv-inline-dd" data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
           }).join('')}
-          ${hasProgress ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
+          ${showFullProgress ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
           <div class="kv-tr"><dt>派发补充/备注</dt><dd class="kv-inline-dd ${hasNotes ? '' : 'is-empty-hint'}" data-inline-edit="extraNotes" data-inline-task="${esc(t.id)}" title="双击直接编辑本地备注">${hasNotes ? renderMarkdown(t.extraNotes, t.id) : '双击添加本地备注…'}</dd></div>
           ${subs.length ? `<div class="kv-tr"><dt>打包子任务 (${subs.length})</dt><dd><ol class="insp-req-sublist">${subs.map(s => `<li>${esc(s.title || s.taskId || '')}${s.done ? '（已完成）' : ''}</li>`).join('')}</ol></dd></div>` : ''}
         </dl>
@@ -13180,7 +13252,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                       const isDesc = f.k === '描述' || f.k === '说明';
                       return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd${isDesc ? ` class="kv-inline-dd" data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
                     }).join('')}
-                    ${t.latestProgress ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
+                    ${(t.latestProgress && !isLatestProgressCoveredByComments(t)) ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
                     <div class="kv-tr"><dt>本地备注</dt><dd class="kv-inline-dd ${t.extraNotes ? '' : 'is-empty-hint'}" data-inline-edit="extraNotes" data-inline-task="${esc(t.id)}" title="双击直接编辑本地备注">${t.extraNotes ? renderMarkdown(t.extraNotes, t.id) : '双击添加本地备注…'}</dd></div>
                   </dl>
                 </div>
@@ -16105,6 +16177,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#setDtAgent')) d.dingTalkAgentStation = $('#setDtAgent').value;
     if ($('#setPolishAgent')) d.polishAgentStation = $('#setPolishAgent').value;
     if ($('#setDtFallbackMin')) d.dingTalkFallbackMin = Math.max(0, Math.min(120, Number($('#setDtFallbackMin').value) || 0));
+    if ($('#setDtCatchupVal') && $('#setDtCatchupUnit')) {
+      const unit = $('#setDtCatchupUnit').value === 'day' ? 'day' : 'hour';
+      const rawVal = Math.max(1, Math.round(Number($('#setDtCatchupVal').value) || 1));
+      const maxVal = unit === 'day' ? 30 : 720;
+      const clampedVal = Math.min(maxVal, rawVal);
+      d.dingTalkCatchupUnit = unit;
+      d.dingTalkCatchupMaxHours = unit === 'day' ? clampedVal * 24 : clampedVal;
+    }
     if ($('#setDtAtMeDeb')) d.dingTalkAtMeDebounceSec = Math.max(0, Math.min(120, Number($('#setDtAtMeDeb').value) || 0));
     if ($('#setDtMsgDeb')) d.dingTalkMsgDebounceSec = Math.max(0, Math.min(180, Number($('#setDtMsgDeb').value) || 0));
     if ($('#setDtWatchGroups')) d.dingTalkWatchGroups = $('#setDtWatchGroups').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
@@ -16899,17 +16979,37 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="s-row">
             <span>定时兜底巡检周期（防休眠/断网漏消息）</span>
             <select class="native-sel" id="setDtFallbackMin" style="height:28px;font-size:11.5px;width:280px">
-              ${[[5,'每 5 分钟'],[15,'每 15 分钟（推荐）'],[30,'每 30 分钟'],[0,'仅实时监听（不兜底）']].map(([m, l]) => `<option value="${m}" ${(cfg.dingTalkFallbackMin ?? 15) === m ? 'selected' : ''}>${l}</option>`).join('')}
+              ${[[5,'每 5 分钟（推荐）'],[15,'每 15 分钟'],[30,'每 30 分钟'],[0,'仅实时监听（不兜底）']].map(([m, l]) => `<option value="${m}" ${(cfg.dingTalkFallbackMin ?? 5) === m ? 'selected' : ''}>${l}</option>`).join('')}
             </select>
           </div>
+          <div class="s-row">
+            <span>启动时补拉离线待办</span>
+            <button class="sw ${cfg.dingTalkCatchupEnabled !== false ? 'on' : ''}" id="setDtCatchupEnabled" type="button"></button>
+          </div>
+          ${cfg.dingTalkCatchupEnabled !== false ? (() => {
+            const cUnit = cfg.dingTalkCatchupUnit === 'day' ? 'day' : 'hour';
+            const cHours = Math.max(1, Math.min(720, Number(cfg.dingTalkCatchupMaxHours) || 24));
+            const cVal = cUnit === 'day' ? Math.max(1, Math.min(30, Math.round(cHours / 24))) : cHours;
+            return `
+          <div class="s-row">
+            <span>离线补拉范围</span>
+            <div style="display:flex;align-items:center;gap:8px;width:280px;justify-content:flex-end">
+              <input class="native-input" type="number" id="setDtCatchupVal" min="1" max="${cUnit === 'day' ? 30 : 720}" style="height:28px;width:110px" value="${cVal}" />
+              <select class="native-sel" id="setDtCatchupUnit" style="height:28px;font-size:11.5px;width:96px">
+                <option value="hour" ${cUnit === 'hour' ? 'selected' : ''}>小时</option>
+                <option value="day" ${cUnit === 'day' ? 'selected' : ''}>天</option>
+              </select>
+            </div>
+          </div>`;
+          })() : ''}
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>@我 / 自回复防抖合并（秒，默认 10）</span></label>
-              <input class="native-input" type="number" id="setDtAtMeDeb" min="0" max="120" style="height:28px" value="${cfg.dingTalkAtMeDebounceSec ?? 10}" />
+              <label><span>@我 / 自回复防抖合并（秒，默认 3）</span></label>
+              <input class="native-input" type="number" id="setDtAtMeDeb" min="0" max="120" style="height:28px" value="${cfg.dingTalkAtMeDebounceSec ?? 3}" />
             </div>
             <div class="s-field">
-              <label><span>单聊 / 群聊消息防抖合并（秒，默认 30）</span></label>
-              <input class="native-input" type="number" id="setDtMsgDeb" min="0" max="180" style="height:28px" value="${cfg.dingTalkMsgDebounceSec ?? 30}" />
+              <label><span>单聊 / 群聊消息防抖合并（秒，默认 8）</span></label>
+              <input class="native-input" type="number" id="setDtMsgDeb" min="0" max="180" style="height:28px" value="${cfg.dingTalkMsgDebounceSec ?? 8}" />
             </div>
           </div>
           <div class="s-row"><span>监听单聊私信（自动过滤“在吗/你好”等开场白）</span><button class="sw ${cfg.dingTalkWatchDirect !== false ? 'on' : ''}" id="setDtWatchDirect" type="button"></button></div>
@@ -22666,6 +22766,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       renderSettingsModal(); return;
     }
     if (id === 'setDtAtMeAlways') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkAtMeAlways = ui.settingsDraft.dingTalkAtMeAlways === false; renderSettingsModal(); return; }
+    if (id === 'setDtCatchupEnabled') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkCatchupEnabled = ui.settingsDraft.dingTalkCatchupEnabled === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchDirect') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchDirect = ui.settingsDraft.dingTalkWatchDirect === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchGroup') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchGroup = ui.settingsDraft.dingTalkWatchGroup === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchSelfReply') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchSelfReply = ui.settingsDraft.dingTalkWatchSelfReply === false; renderSettingsModal(); return; }
@@ -23372,6 +23473,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       captureActiveSettingsTab();
       if (e.target.id === 'setYxStatus' && e.target.value !== 'custom' && ui.settingsDraft) {
         ui.settingsDraft.yunxiaoSelectedStatuses = [];
+      }
+      renderSettingsModal();
+    }
+    if (e.target.id === 'setDtCatchupUnit') {
+      const nextUnit = e.target.value === 'day' ? 'day' : 'hour';
+      const prevUnit = ui.settingsDraft?.dingTalkCatchupUnit === 'day' ? 'day' : 'hour';
+      const curVal = Math.max(1, Math.round(Number($('#setDtCatchupVal')?.value) || (prevUnit === 'day' ? 1 : 24)));
+      const nextVal = nextUnit === prevUnit
+        ? curVal
+        : nextUnit === 'day'
+          ? Math.max(1, Math.min(30, Math.round(curVal / 24)))
+          : Math.max(1, Math.min(720, curVal * 24));
+      captureActiveSettingsTab();
+      if (ui.settingsDraft) {
+        ui.settingsDraft.dingTalkCatchupUnit = nextUnit;
+        ui.settingsDraft.dingTalkCatchupMaxHours = nextUnit === 'day' ? nextVal * 24 : nextVal;
       }
       renderSettingsModal();
     }
