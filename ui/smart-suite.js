@@ -2518,7 +2518,7 @@
           <span class="sm-split-ctrl-lbl">锁定端</span>
           <div class="sm-split-role-chips">
             ${SPLIT_ROLE_OPTIONS.map(r => `
-              <button type="button" class="sm-split-role-chip${lockedSet.has(r.value) ? ' active' : ''}" data-sm-split-lock-role="${esc(r.value)}"${isJobBusy ? ' disabled' : ''}>${esc(r.label)}</button>`).join('')}
+              <button type="button" class="sm-split-role-chip is-tone-${esc(r.tone)}${lockedSet.has(r.value) ? ' active' : ''}" data-sm-split-lock-role="${esc(r.value)}"${isJobBusy ? ' disabled' : ''}><i class="sm-split-role-dot is-tone-${esc(r.tone)}"></i><span>${esc(r.label)}</span></button>`).join('')}
             ${lockedSet.size > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-lock-clear="1"${isJobBusy ? ' disabled' : ''}>自动判断</button>` : '<span class="sm-muted" style="font-size:11px">未选则由 AI 判断</span>'}
           </div>
         </div>` : ''}
@@ -3164,20 +3164,78 @@
     return '';
   }
 
+  function splitSourceBadge(tk, job) {
+    const src = String(tk?.source || job?.source || '').toLowerCase();
+    const rawLbl = String(tk?.sourceLabel || tk?.srcLbl || job?.sourceLabel || '').trim();
+    const proj = String(tk?.sourceProject || job?.sourceProject || '').trim();
+    const ch = String(tk?.sourceChannel || tk?.dingTalkCat || '').trim();
+    const req = String(tk?.sourceRequester || tk?.sourceCreator || '').trim();
+    if (src === 'dingtalk_dida' || src === 'dingtalk') {
+      const sub = (req && ch && req === ch) ? `单聊 · ${req}` : ([ch || proj, req].filter(Boolean).join(' · ') || rawLbl || '钉钉待办');
+      return { cls: 's-dt', tag: '钉', full: '钉钉', sub };
+    }
+    if (src === 'yunxiao') {
+      const sub = proj || ch || rawLbl.replace(/^云效\s*[·・]?\s*/, '') || '云效';
+      return { cls: 's-yx', tag: '云', full: '云效', sub };
+    }
+    if (src === 'dida365' || src === 'dida') {
+      const sub = proj || ch || rawLbl.replace(/^滴答清单\s*[·・]?\s*/, '') || '滴答清单';
+      return { cls: 's-dd', tag: '滴', full: '滴答', sub };
+    }
+    const sub = proj || (tk?.sourceAssignee ? `本地 · ${tk.sourceAssignee}` : (rawLbl && rawLbl !== '本地' ? rawLbl : '本地任务'));
+    return { cls: 's-loc', tag: '本', full: '本地', sub };
+  }
+
+  function splitDueTone(rawDue) {
+    const s = String(rawDue || '').trim();
+    if (!s) return null;
+    if (s.includes('今日') || s.includes('今天')) {
+      const hm = s.match(/\b(\d{2}:\d{2})\b/)?.[1] || '';
+      return { cls: 'is-today', short: (!hm || hm === '23:59' || hm === '00:00') ? '今日' : `今日 ${hm}`, full: s };
+    }
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) {
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      const diffDays = Math.round((dt.getTime() - today.getTime()) / 86400000);
+      if (diffDays < 0) return { cls: 'is-overdue', short: `逾期 ${Math.abs(diffDays)}天`, full: s };
+      if (diffDays === 0) return { cls: 'is-today', short: '今日', full: s };
+      return { cls: '', short: `${m[2]}-${m[3]}`, full: s };
+    }
+    return { cls: '', short: s.length > 10 ? s.slice(0, 10) : s, full: s };
+  }
+
+  function splitPriorityChip(priority) {
+    const p = Number(priority) || 0;
+    if (p >= 5) return { dot: 'p-hi', cls: 'is-hi', label: `P${p} 高优` };
+    if (p >= 3) return { dot: 'p-md', cls: 'is-md', label: `P${p} 中优` };
+    if (p >= 1) return { dot: 'p-lo', cls: 'is-lo', label: `P${p} 低优` };
+    return null;
+  }
+
   function renderSplitOriginalPaneHtml(t) {
     if (!t) {
       return `<div class="sm-swb-mid-empty"><div class="sm-empty">请从左侧选择一条需求查看原始描述</div></div>`;
     }
     const core = C();
-    const srcMap = { yunxiao: '云效', dida: '滴答', dida365: '滴答', dingtalk: '钉钉', local: '本地' };
-    const srcLbl = t.sourceLabel || srcMap[t.source] || '任务';
+    const sb = splitSourceBadge(t, null);
+    const catTxt = String(t.sourceCategory || '').trim();
+    const catCls = /缺陷|bug/i.test(catTxt) ? 'is-bug' : (/需求|req/i.test(catTxt) ? 'is-req' : '');
     const comments = Array.isArray(t.comments) ? t.comments : [];
     const attachments = Array.isArray(t.attachments) ? t.attachments : [];
     const media = Array.isArray(t.sourceMedia) ? t.sourceMedia : [];
     const childCnt = core?.getTaskSplitChildCount ? core.getTaskSplitChildCount(t) : (Array.isArray(t.splitChildren) ? t.splitChildren.length : 0);
     const origTab = S.splitWbOrigTab || 'desc';
-    const prioLbl = priorityLabel(t.priority);
-    const metaParts = [t.sourceProject, t.sourceCreator ? `提出：${t.sourceCreator}` : '', t.due ? `截止：${t.due}` : '', prioLbl ? `P${t.priority || 0} ${prioLbl}` : ''].filter(Boolean);
+    const prio = splitPriorityChip(t.priority);
+    const dueInfo = splitDueTone(t.due);
+    const creator = String(t.sourceRequester || t.sourceCreator || '').trim();
+    const metaChips = [
+      (t.sourceProject || t.sourceChannel) ? `<span class="sm-swb-meta-chip">${esc(t.sourceProject || t.sourceChannel)}</span>` : '',
+      creator ? `<span class="sm-swb-meta-chip">提出：${esc(creator)}</span>` : '',
+      dueInfo ? `<span class="sm-swb-meta-chip ${dueInfo.cls}">截止：${esc(dueInfo.full)}</span>` : '',
+      prio ? `<span class="sm-swb-meta-chip sm-swb-prio-chip ${prio.cls}"><i class="ri-prio-dot ${prio.dot}"></i>${esc(prio.label)}</span>` : '',
+    ].filter(Boolean);
 
     let tabBody = '';
     if (origTab === 'comments') {
@@ -3217,17 +3275,18 @@
     return `
       <div class="sm-swb-mid-hd">
         <div class="sm-swb-mid-hd-top">
-          <span class="sm-badge-pill">${esc(srcLbl)}</span>
+          <span class="sm-swb-src-tag ${sb.cls}"><span class="ri-src-pill ${sb.cls}">${sb.tag}</span><span>${esc(sb.full)}</span></span>
+          ${catTxt ? `<span class="sm-swb-cat-tag ${catCls}">${esc(catTxt)}</span>` : ''}
           ${t.sourceUrl ? `<button type="button" class="sb-mini-act" data-open-url="${esc(t.sourceUrl)}" title="在浏览器中打开原单">原单 ↗</button>` : ''}
           <button type="button" class="sb-mini-act" data-sm-jump-task="${esc(t.id)}" title="跳到任务详情页">详情</button>
           <button type="button" class="sb-mini-act" data-sm-swb-toggle-orig="1" style="margin-left:auto" title="收起原始需求栏，扩大右侧拆单审核区">收起</button>
         </div>
         <h3 class="sm-swb-orig-title">${esc(t.title || t.id)}</h3>
-        ${metaParts.length ? `<div class="sm-swb-orig-meta">${esc(metaParts.join(' · '))}</div>` : ''}
+        ${metaChips.length ? `<div class="sm-swb-orig-meta">${metaChips.join('')}</div>` : ''}
         <div class="sm-swb-orig-tabs" role="tablist">
           <button type="button" class="${origTab === 'desc' ? 'active' : ''}" data-sm-swb-orig-tab="desc">需求描述</button>
-          <button type="button" class="${origTab === 'comments' ? 'active' : ''}" data-sm-swb-orig-tab="comments">评论${comments.length ? ` (${comments.length})` : ''}</button>
-          ${childCnt > 0 ? `<button type="button" class="${origTab === 'children' ? 'active' : ''}" data-sm-swb-orig-tab="children">已拆子单 (${childCnt})</button>` : ''}
+          <button type="button" class="${origTab === 'comments' ? 'active' : ''}" data-sm-swb-orig-tab="comments">评论${comments.length ? ` <em class="sm-swb-tab-cnt">${comments.length}</em>` : ''}</button>
+          ${childCnt > 0 ? `<button type="button" class="${origTab === 'children' ? 'active' : ''}" data-sm-swb-orig-tab="children">已拆子单 <em class="sm-swb-tab-cnt">${childCnt}</em></button>` : ''}
         </div>
       </div>
       <div class="sm-swb-mid-body">${tabBody}</div>`;
@@ -3317,11 +3376,9 @@
           const isCur = id === S.splitTaskId;
           const isBusy = Boolean(job && isSplitJobActiveStatus(job.status));
           const checked = S.splitWbSelected.has(id);
-          const srcTxt = tk?.sourceLabel || job?.sourceLabel || ({ yunxiao: '云效', dida: '滴答', dida365: '滴答', dingtalk: '钉钉', local: '本地' }[tk?.source || job?.source] || '');
-          const projTxt = tk?.sourceProject || job?.sourceProject || '';
-          const metaTxt = (projTxt && srcTxt && srcTxt.toLowerCase().includes(projTxt.toLowerCase()))
-            ? srcTxt
-            : [srcTxt, projTxt].filter(Boolean).join(' · ');
+          const sb = splitSourceBadge(tk, job);
+          const prio = splitPriorityChip(tk?.priority);
+          const dueInfo = splitDueTone(tk?.due);
           const splitCnt = tk && C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(tk) : 0;
           const badgeHtml = job
             ? renderSplitJobBadgeHtml(job)
@@ -3337,7 +3394,14 @@
               </label>` : ''}
               <div class="sm-swb-row-main">
                 <div class="sm-swb-row-title">${esc(rowTitle)}</div>
-                ${metaTxt ? `<div class="sm-swb-row-meta">${esc(metaTxt)}</div>` : ''}
+                <div class="sm-swb-row-meta">
+                  <span class="sm-swb-row-meta-l">
+                    ${prio ? `<span class="ri-prio-dot ${prio.dot}" title="${esc(prio.label)}"></span>` : ''}
+                    <span class="ri-src-pill ${sb.cls}">${sb.tag}</span>
+                    <span class="sm-swb-row-sub">${esc(sb.sub)}</span>
+                  </span>
+                  ${dueInfo ? `<span class="sm-swb-row-due ${dueInfo.cls}" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span>` : ''}
+                </div>
                 ${badgeHtml ? `<div class="sm-swb-row-foot">${badgeHtml}
                   <span class="sm-swb-row-acts" data-sm-swb-stop="1">
                     ${isBusy && job?.status !== 'applying' ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-cancel="${esc(id)}" title="取消本次拆单">停止</button>` : ''}
