@@ -16016,7 +16016,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       allowTailscale: cc.allowTailscale !== false,
       allowRelay: cc.allowRelay !== false,
       requireConfirmCode: Boolean(cc.requireConfirmCode),
-      privacyPushMode: cc.privacyPushMode !== false,
+      privacyPushMode: Boolean(cc.privacyPushMode),
       webhookPushUrl: String(cc.webhookPushUrl || '').trim(),
       fcmServiceAccountPath: String(cc.fcmServiceAccountPath || '').trim(),
     };

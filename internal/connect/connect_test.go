@@ -377,7 +377,7 @@ func TestConnectDefaultOffAndFullRelayE2EEFlow(t *testing.T) {
 		}
 	}
 
-	// 10. Push token registration + privacy-masked push dispatch
+	// 10. Push token registration + default rich push + opt-in privacy-masked push dispatch
 	codeP, pResp := callEncryptedRPC("mobile.registerPush", connectproto.PushRegisterRequest{
 		PushToken:        "ExponentPushToken[test123]",
 		Platform:         "ios",
@@ -389,18 +389,54 @@ func TestConnectDefaultOffAndFullRelayE2EEFlow(t *testing.T) {
 	if codeP != 200 || !pResp.OK {
 		t.Fatalf("registerPush failed: %d %+v", codeP, pResp)
 	}
-	mgr.DispatchPushEvent(ctx, "checkpoint", "task", "t_1", "绝密项目名-财务修复", "内部敏感代码细节")
+	// Default (PrivacyPushMode=false): rich scenario title & body are preserved!
+	richTitle, richBody := FormatScenarioPush("task_done", "修复订单导出超时", "已定位慢查询并补充索引，单测通过", "Claude Code", false)
+	mgr.DispatchPushEvent(ctx, "task_done", "task", "t_rich", richTitle, richBody)
 	waitUntil(t, 3*time.Second, func() bool {
 		pushMu.Lock()
 		defer pushMu.Unlock()
 		return len(capturedPushes) == 1
+	}, "relay received rich push")
+	pushMu.Lock()
+	gotRich := capturedPushes[0]
+	pushMu.Unlock()
+	if !strings.Contains(gotRich.Title, "修复订单导出超时") || !strings.Contains(gotRich.Body, "Claude Code") || gotRich.TargetID != "t_rich" {
+		t.Fatalf("expected rich push to carry task title and station summary, got: %+v", gotRich)
+	}
+	// Rapid duplicate push for exact same event+target is suppressed within 15s
+	mgr.DispatchPushEvent(ctx, "task_done", "task", "t_rich", richTitle, richBody)
+	time.Sleep(150 * time.Millisecond)
+	pushMu.Lock()
+	dupLen := len(capturedPushes)
+	pushMu.Unlock()
+	if dupLen != 1 {
+		t.Fatalf("expected rapid duplicate push to be deduplicated, got count=%d", dupLen)
+	}
+
+	// Opt-in PrivacyPushMode=true masks sensitive project/task details while preserving deep-link IDs
+	cfgPriv, _ := st.LoadSettings(ctx)
+	ccPriv := cfgPriv.EffectiveConnectConfig()
+	ccPriv.PrivacyPushMode = true
+	cfgPriv.Connect = &ccPriv
+	if err := st.SaveSettings(ctx, cfgPriv); err != nil {
+		t.Fatalf("SaveSettings privacy mode: %v", err)
+	}
+	mgr.DispatchPushEvent(ctx, "checkpoint", "task", "t_1", "绝密项目名-财务修复", "内部敏感代码细节")
+	waitUntil(t, 3*time.Second, func() bool {
+		pushMu.Lock()
+		defer pushMu.Unlock()
+		return len(capturedPushes) == 2
 	}, "relay received privacy-masked push")
 	pushMu.Lock()
-	gotPush := capturedPushes[0]
+	gotPush := capturedPushes[1]
 	pushMu.Unlock()
 	if strings.Contains(gotPush.Title+gotPush.Body, "绝密") || gotPush.TargetID != "t_1" || gotPush.HostID != qr.HostID {
 		t.Fatalf("push privacy masking or deep-link fields broken: %+v", gotPush)
 	}
+	// Restore PrivacyPushMode=false
+	ccPriv.PrivacyPushMode = false
+	cfgPriv.Connect = &ccPriv
+	_ = st.SaveSettings(ctx, cfgPriv)
 
 	// 11. Encrypted WebSocket OVER RELAY + 100ms terminal coalescing + instant revocation!
 	wsTs := time.Now().UnixMilli()

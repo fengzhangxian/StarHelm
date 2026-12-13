@@ -152,13 +152,24 @@ func run(args []string) error {
 			if mp, ok := payload.(map[string]any); ok {
 				tid, _ := mp["taskId"].(string)
 				title, _ := mp["title"].(string)
+				msg, _ := mp["message"].(string)
+				station, _ := mp["station"].(string)
+				highRisk, _ := mp["highRisk"].(bool)
 				switch ev {
 				case "checkpoint:new":
-					go connMgr.DispatchPushEvent(context.Background(), "checkpoint", "task", tid, title, "任务等待审批")
+					pTitle, pBody := connect.FormatScenarioPush("checkpoint", title, msg, station, highRisk)
+					go connMgr.DispatchPushEvent(context.Background(), "checkpoint", "task", tid, pTitle, pBody)
 				case "task:done":
-					go connMgr.DispatchPushEvent(context.Background(), "task_done", "task", tid, title, "任务已完成")
+					pTitle, pBody := connect.FormatScenarioPush("task_done", title, msg, station, false)
+					go connMgr.DispatchPushEvent(context.Background(), "task_done", "task", tid, pTitle, pBody)
 				case "task:failed":
-					go connMgr.DispatchPushEvent(context.Background(), "task_failed", "task", tid, title, "任务执行异常")
+					pTitle, pBody := connect.FormatScenarioPush("task_failed", title, msg, station, false)
+					go connMgr.DispatchPushEvent(context.Background(), "task_failed", "task", tid, pTitle, pBody)
+				}
+			} else if inc, ok := payload.(domain.IncomingTasksPayload); ok && ev == "tasks:incoming" && len(inc.Tasks) > 0 {
+				tid, pTitle, pBody := connect.FormatIncomingTasksPush(inc.Tasks)
+				if pTitle != "" {
+					go connMgr.DispatchPushEvent(context.Background(), "task_incoming", "task", tid, pTitle, pBody)
 				}
 			}
 		}
@@ -176,7 +187,8 @@ func run(args []string) error {
 		NotifyFn: func(title, body string) {
 			ctrl.Notify(title, body, false)
 			if connMgr != nil {
-				go connMgr.DispatchPushEvent(context.Background(), "code_review", "codereview", "", title, body)
+				pTitle, pBody := connect.FormatScenarioPush("code_review", title, body, "", false)
+				go connMgr.DispatchPushEvent(context.Background(), "code_review", "codereview", "", pTitle, pBody)
 			}
 		},
 	})

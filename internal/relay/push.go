@@ -378,6 +378,14 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 	if err != nil {
 		return err
 	}
+	androidNotif := map[string]string{
+		"channel_id": "starhelm_alerts_v1",
+		"sound":      "default",
+	}
+	// Tag by eventType+targetID so duplicate updates for the SAME task replace in-place while distinct tasks remain separate.
+	if req.EventType != "" && req.EventType != "test" && strings.TrimSpace(req.TargetID) != "" {
+		androidNotif["tag"] = req.EventType + ":" + strings.TrimSpace(req.TargetID)
+	}
 	payload := map[string]any{
 		"message": map[string]any{
 			"token": req.PushToken,
@@ -392,11 +400,8 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 				"eventType":  req.EventType,
 			},
 			"android": map[string]any{
-				"priority": "HIGH",
-				"notification": map[string]string{
-					"channel_id": "starhelm_alerts_v1",
-					"sound":      "default",
-				},
+				"priority":     "HIGH",
+				"notification": androidNotif,
 			},
 		},
 	}

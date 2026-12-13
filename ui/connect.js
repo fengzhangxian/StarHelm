@@ -24,7 +24,7 @@
     allowTailscale: true,
     allowRelay: true,
     requireConfirmCode: false,
-    privacyPushMode: true,
+    privacyPushMode: false,
     webhookPushUrl: '',
     fcmServiceAccountPath: '',
   };
@@ -255,7 +255,7 @@
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowTs"${cc.allowTailscale !== false ? ' checked' : ''} /><span>允许 Tailscale 直连</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowRelay"${cc.allowRelay !== false ? ' checked' : ''} /><span>启用托管中继兜底</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setConnConfirm6"${cc.requireConfirmCode ? ' checked' : ''} /><span>新设备配对需 6 位确认码</span></label>
-          <label class="cr-sw-row"><input type="checkbox" id="setConnPrivacyPush"${cc.privacyPushMode !== false ? ' checked' : ''} /><span>推送通知隐私脱敏</span></label>
+          <label class="cr-sw-row"><input type="checkbox" id="setConnPrivacyPush"${cc.privacyPushMode === true ? ' checked' : ''} /><span>推送通知隐藏任务详情（隐私脱敏）</span></label>
         </div>
       </div>`;
   }

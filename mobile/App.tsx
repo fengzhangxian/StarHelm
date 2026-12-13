@@ -707,7 +707,8 @@ export default function App() {
           ev.event === 'automation:changed' ||
           ev.event === 'checkpoint:new' ||
           ev.event === 'task:done' ||
-          ev.event === 'task:failed'
+          ev.event === 'task:failed' ||
+          ev.event === 'tasks:incoming'
         ) {
           scheduleRefreshAllFromHost(
             client,
@@ -717,34 +718,89 @@ export default function App() {
           if (selectedTaskIdRef.current) {
             scheduleDetailRefresh(selectedTaskIdRef.current);
           }
-          // Fire immediate native local notification + sound + vibration (respects user prefs & DND)
+          // Fire immediate native local notification with rich scenario title & body (respects user prefs & DND)
           const np = notifPrefsRef.current;
-          const p = (ev.payload || {}) as { taskId?: string; id?: string; title?: string; message?: string };
+          const trimSnippet = (s?: string, max = 90) => {
+            const clean = String(s || '')
+              .replace(/```[\s\S]*?```/g, ' ')
+              .replace(/[#*_`>]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (!clean) return '';
+            return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+          };
+          const p = (ev.payload || {}) as {
+            taskId?: string;
+            id?: string;
+            title?: string;
+            message?: string;
+            station?: string;
+            highRisk?: boolean;
+            tasks?: Array<{ id?: string; title?: string; source?: string; sourceRequester?: string; sourceChannel?: string; sourceProject?: string }>;
+          };
           const tid = p.taskId || p.id || '';
-          const titleStr = p.title || '任务状态更新';
+          const shortTitle = trimSnippet(p.title, 26);
+          const detailMsg = trimSnippet(p.message, 96);
+          const stationTag = (p.station || '').trim();
           if (ev.event === 'checkpoint:new' && np.notifyCheckpoint) {
+            const pfx = p.highRisk ? '高风险审批' : '等待回复';
+            const bodyTxt = detailMsg
+              ? (stationTag ? `${stationTag}：${detailMsg}` : detailMsg)
+              : (stationTag ? `${stationTag} 需要你确认后继续执行` : '需要你确认后继续执行，点击查看');
             void triggerLocalAlertNotification({
-              title: '智能体等待你的回复',
-              body: titleStr,
+              title: shortTitle ? `${pfx} · ${shortTitle}` : `星舵 · ${pfx}`,
+              body: bodyTxt,
               prefs: np,
               urgent: true,
               data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
             });
           } else if (ev.event === 'task:done' && np.notifyDone) {
+            const bodyTxt = detailMsg && detailMsg !== '任务已完成' && detailMsg !== '已完成'
+              ? (stationTag ? `${stationTag} 已完成：${detailMsg}` : detailMsg)
+              : (stationTag ? `${stationTag} 已完成，点击查看结果并验收` : '任务已执行完成，点击查看结果并验收');
             void triggerLocalAlertNotification({
-              title: '任务已完成',
-              body: titleStr,
+              title: shortTitle ? `待验收 · ${shortTitle}` : '星舵 · 任务待验收',
+              body: bodyTxt,
               prefs: np,
               data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
             });
           } else if (ev.event === 'task:failed' && np.notifyDone) {
+            const bodyTxt = detailMsg
+              ? (stationTag ? `${stationTag} 异常中断：${detailMsg}` : `异常中断：${detailMsg}`)
+              : (stationTag ? `${stationTag} 执行异常中断，点击查看原因` : '任务执行异常中断，点击查看原因');
             void triggerLocalAlertNotification({
-              title: '任务执行异常',
-              body: titleStr,
+              title: shortTitle ? `执行异常 · ${shortTitle}` : '星舵 · 任务执行异常',
+              body: bodyTxt,
               prefs: np,
               urgent: true,
               data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
             });
+          } else if (ev.event === 'tasks:incoming' && np.notifyDone && Array.isArray(p.tasks) && p.tasks.length > 0) {
+            const incTasks = p.tasks;
+            if (incTasks.length === 1) {
+              const t0 = incTasks[0];
+              const srcLbl =
+                t0.source === 'dingtalk_dida' ? '钉钉新待办'
+                  : t0.source === 'yunxiao' ? '云效新任务'
+                    : t0.source === 'dida365' ? '滴答新待办' : '新待办';
+              const tName = trimSnippet(t0.title, 24);
+              const metaParts = [t0.sourceRequester, t0.sourceChannel || t0.sourceProject].filter(Boolean);
+              void triggerLocalAlertNotification({
+                title: tName ? `${srcLbl} · ${tName}` : srcLbl,
+                body: metaParts.length ? `${metaParts.join(' · ')} 发来新待办，点击查看` : '收到一条新待办，点击查看详情',
+                prefs: np,
+                data: t0.id ? { hostId: activeHost.hostId, targetType: 'task', targetId: t0.id } : undefined,
+              });
+            } else {
+              const names = incTasks.slice(0, 3).map(t => `「${trimSnippet(t.title, 18) || '未命名'}」`).join('、');
+              const firstId = incTasks[0]?.id || '';
+              void triggerLocalAlertNotification({
+                title: `收到 ${incTasks.length} 条新待办`,
+                body: incTasks.length > 3 ? `${names} 等 ${incTasks.length} 条` : names,
+                prefs: np,
+                data: firstId ? { hostId: activeHost.hostId, targetType: 'task', targetId: firstId } : undefined,
+              });
+            }
           } else if (
             ev.event === 'codereview:changed' &&
             np.notifyCodeReview &&
@@ -753,8 +809,8 @@ export default function App() {
             p.title
           ) {
             void triggerLocalAlertNotification({
-              title: '代码评审待确认',
-              body: p.title,
+              title: shortTitle ? `代码评审 · ${shortTitle}` : '代码评审待确认',
+              body: detailMsg || '云效 MR 评审已完成，点击查看意见',
               prefs: np,
               data: tid ? { hostId: activeHost.hostId, targetType: 'codereview', targetId: tid } : undefined,
             });

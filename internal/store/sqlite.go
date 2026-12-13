@@ -250,7 +250,41 @@ CREATE INDEX IF NOT EXISTS idx_connect_devices_upd ON connect_paired_devices(upd
 		return fmt.Errorf("store: migrate: %w", err)
 	}
 	s.migrateDingTalkFastDefaults(ctx)
+	s.migrateRichPushDefault(ctx)
 	return nil
+}
+
+// migrateRichPushDefault runs once for existing installations so previously persisted default
+// `connect.privacyPushMode: true` switches to rich scenario notifications (showing task title & details),
+// while preserving any future explicit opt-in to privacy masking.
+func (s *Store) migrateRichPushDefault(ctx context.Context) {
+	const flagKey = "push_rich_content_v1"
+	var flag string
+	if err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = ?`, flagKey).Scan(&flag); err == nil && flag != "" {
+		return
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
+	if err == nil && strings.TrimSpace(raw) != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(raw), &m) == nil {
+			if conn, ok := m["connect"].(map[string]any); ok {
+				if pm, hasPM := conn["privacyPushMode"].(bool); hasPM && pm {
+					conn["privacyPushMode"] = false
+					if updated, mErr := json.Marshal(m); mErr == nil {
+						_, _ = s.db.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+`, string(updated), time.Now().UTC().Format(time.RFC3339Nano))
+					}
+				}
+			}
+		}
+	}
+	_, _ = s.db.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES(?, '1', ?)
+ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+`, flagKey, time.Now().UTC().Format(time.RFC3339Nano))
 }
 
 // migrateDingTalkFastDefaults performs a one-time upgrade for existing installations still on the old slow

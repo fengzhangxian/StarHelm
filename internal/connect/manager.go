@@ -107,9 +107,11 @@ type Manager struct {
 	replay  *connectproto.ReplayGuard
 	webhook *relay.PushDispatcher
 
-	fcmMu   sync.Mutex
-	fcmKey  string
-	fcmDisp *relay.PushDispatcher
+	fcmMu        sync.Mutex
+	fcmKey       string
+	fcmDisp      *relay.PushDispatcher
+	pushDedupMu  sync.Mutex
+	recentPushAt map[string]time.Time
 
 	mu               sync.RWMutex
 	running          bool
@@ -1746,8 +1748,212 @@ func (m *Manager) resolveLocalFCMDispatcher(cc domain.ConnectConfig) (*relay.Pus
 	return disp, candidate
 }
 
-// DispatchPushEvent sends a privacy-masked offline push notification to paired devices when
-// a Checkpoint, Task completion/failure, or Code Review awaiting confirmation occurs.
+func trimPushRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return strings.TrimSpace(string(r[:maxRunes])) + "…"
+}
+
+func cleanPushSnippet(raw string, maxRunes int) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	var parts []string
+	for _, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if tr == "" || strings.HasPrefix(tr, "```") || strings.HasPrefix(tr, "dingtalk:") {
+			continue
+		}
+		tr = strings.TrimLeft(tr, "#>*•- ")
+		tr = strings.ReplaceAll(tr, "**", "")
+		tr = strings.ReplaceAll(tr, "__", "")
+		tr = strings.ReplaceAll(tr, "`", "")
+		tr = strings.TrimSpace(tr)
+		if tr == "" {
+			continue
+		}
+		parts = append(parts, tr)
+		if len([]rune(strings.Join(parts, " "))) >= maxRunes+20 {
+			break
+		}
+	}
+	joined := strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
+	return trimPushRunes(joined, maxRunes)
+}
+
+func isGenericPushDetail(detail string) bool {
+	d := strings.TrimSpace(detail)
+	switch d {
+	case "", "任务已完成", "已完成", "执行完成", "任务等待审批", "任务执行异常", "本轮执行已完成":
+		return true
+	}
+	return false
+}
+
+// FormatScenarioPush builds concise, scenario-tailored title and body text for mobile push notifications
+// so every alert clearly identifies which task/review triggered it and what happened.
+func FormatScenarioPush(eventType, taskTitle, detail, station string, highRisk bool) (string, string) {
+	t := cleanPushSnippet(taskTitle, 26)
+	d := cleanPushSnippet(detail, 96)
+	st := strings.TrimSpace(station)
+
+	switch eventType {
+	case "checkpoint":
+		prefix := "等待回复"
+		if highRisk {
+			prefix = "高风险审批"
+		}
+		title := "星舵 · " + prefix
+		if t != "" {
+			title = prefix + " · " + t
+		}
+		body := d
+		if isGenericPushDetail(body) {
+			body = "需要你确认后继续执行，点击查看"
+		}
+		if st != "" {
+			body = st + "：" + body
+		}
+		return title, body
+
+	case "task_done":
+		title := "星舵 · 任务待验收"
+		if t != "" {
+			title = "待验收 · " + t
+		}
+		var body string
+		if !isGenericPushDetail(d) {
+			if st != "" {
+				body = st + " 已完成：" + d
+			} else {
+				body = d
+			}
+		} else if st != "" {
+			body = st + " 已完成，点击查看结果并验收"
+		} else {
+			body = "任务已执行完成，点击查看结果并验收"
+		}
+		return title, body
+
+	case "task_failed":
+		title := "星舵 · 任务执行异常"
+		if t != "" {
+			title = "执行异常 · " + t
+		}
+		var body string
+		if !isGenericPushDetail(d) {
+			if st != "" {
+				body = st + " 异常中断：" + d
+			} else {
+				body = "异常中断：" + d
+			}
+		} else if st != "" {
+			body = st + " 执行异常中断，点击查看原因"
+		} else {
+			body = "任务执行异常中断，点击查看原因"
+		}
+		return title, body
+
+	case "code_review":
+		title := t
+		if title == "" {
+			title = "星舵 · 代码评审待确认"
+		} else if !strings.Contains(title, "评审") {
+			title = "代码评审 · " + title
+		}
+		body := d
+		if body == "" {
+			body = "云效 MR 评审已完成，点击查看意见"
+		}
+		return title, body
+
+	default:
+		if t == "" {
+			t = "星舵通知"
+		}
+		return t, d
+	}
+}
+
+// FormatIncomingTasksPush builds a concise notification for newly arrived live tasks (DingTalk / Yunxiao / Dida).
+func FormatIncomingTasksPush(tasks []domain.Task) (targetID, title, body string) {
+	if len(tasks) == 0 {
+		return "", "", ""
+	}
+	if len(tasks) == 1 {
+		t := tasks[0]
+		srcLabel := "新待办"
+		switch t.Source {
+		case domain.SourceDingTalkDida:
+			srcLabel = "钉钉新待办"
+		case domain.SourceYunxiao:
+			srcLabel = "云效新任务"
+		case domain.SourceDida:
+			srcLabel = "滴答新待办"
+		}
+		title = srcLabel
+		if cleanT := cleanPushSnippet(t.Title, 24); cleanT != "" {
+			title = srcLabel + " · " + cleanT
+		}
+		var ctxParts []string
+		if req := strings.TrimSpace(t.SourceRequester); req != "" {
+			ctxParts = append(ctxParts, req)
+		}
+		if ch := strings.TrimSpace(t.SourceChannel); ch != "" && ch != strings.TrimSpace(t.SourceRequester) {
+			ctxParts = append(ctxParts, ch)
+		} else if proj := strings.TrimSpace(t.SourceProject); proj != "" && proj != "任务" && proj != "收集箱" {
+			ctxParts = append(ctxParts, proj)
+		}
+		var summary string
+		for _, f := range t.Fields {
+			if f.Key == "要做" && strings.TrimSpace(f.Value) != "" {
+				summary = cleanPushSnippet(f.Value, 76)
+				break
+			}
+		}
+		if summary == "" {
+			summary = cleanPushSnippet(t.Description, 76)
+		}
+		prefix := strings.Join(ctxParts, " · ")
+		switch {
+		case prefix != "" && summary != "":
+			body = prefix + "：" + summary
+		case prefix != "":
+			body = prefix + " 发来新待办，点击查看"
+		case summary != "":
+			body = summary
+		default:
+			body = "收到一条新待办，点击查看详情"
+		}
+		return t.ID, title, body
+	}
+	title = fmt.Sprintf("收到 %d 条新待办", len(tasks))
+	var names []string
+	for i, t := range tasks {
+		if i >= 3 {
+			break
+		}
+		if cleanT := cleanPushSnippet(t.Title, 18); cleanT != "" {
+			names = append(names, "「"+cleanT+"」")
+		}
+	}
+	body = strings.Join(names, "、")
+	if len(tasks) > 3 {
+		body += fmt.Sprintf(" 等 %d 条", len(tasks))
+	}
+	if body == "" {
+		body = fmt.Sprintf("共收到 %d 条新待办，点击查看", len(tasks))
+	}
+	return tasks[0].ID, title, body
+}
+
+// DispatchPushEvent sends an offline push notification to paired devices when
+// a Checkpoint, Task completion/failure, Incoming task, or Code Review awaiting confirmation occurs.
 func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, targetID, rawTitle, rawBody string) {
 	if m.store == nil {
 		return
@@ -1764,6 +1970,33 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	if err != nil || len(devices) == 0 {
 		return
 	}
+
+	// Suppress rapid duplicate pushes for the exact same event+target within 15s (skip dedup for manual test pushes).
+	if eventType != "test" && strings.TrimSpace(targetID) != "" {
+		dedupKey := eventType + "|" + targetID + "|" + strings.TrimSpace(rawTitle) + "|" + strings.TrimSpace(rawBody)
+		now := time.Now()
+		if m.nowFn != nil {
+			now = m.nowFn()
+		}
+		m.pushDedupMu.Lock()
+		if m.recentPushAt == nil {
+			m.recentPushAt = map[string]time.Time{}
+		}
+		if prev, ok := m.recentPushAt[dedupKey]; ok && now.Sub(prev) < 15*time.Second {
+			m.pushDedupMu.Unlock()
+			return
+		}
+		if len(m.recentPushAt) > 128 {
+			for k, ts := range m.recentPushAt {
+				if now.Sub(ts) >= 60*time.Second {
+					delete(m.recentPushAt, k)
+				}
+			}
+		}
+		m.recentPushAt[dedupKey] = now
+		m.pushDedupMu.Unlock()
+	}
+
 	fcmDisp, _ := m.resolveLocalFCMDispatcher(cc)
 
 	m.mu.RLock()
@@ -1771,14 +2004,14 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	hostName := m.hostName
 	m.mu.RUnlock()
 
-	title, body := rawTitle, rawBody
+	title, body := strings.TrimSpace(rawTitle), strings.TrimSpace(rawBody)
 	if cc.PrivacyPushMode {
 		switch eventType {
 		case "test":
-			if strings.TrimSpace(title) == "" {
+			if title == "" {
 				title = "星舵 · 测试通知"
 			}
-			if strings.TrimSpace(body) == "" {
+			if body == "" {
 				body = "电脑端到手机端推送通道已连通"
 			}
 		case "checkpoint":
@@ -1790,9 +2023,19 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 		case "task_failed":
 			title = "星舵 · 任务执行异常"
 			body = "有 1 条任务执行中断，点击查看原因"
+		case "task_incoming":
+			title = "星舵 · 收到新待办"
+			body = "有新待办到达，点击查看详情"
 		default:
 			title = "星舵 · 任务已完成"
 			body = "有 1 条任务等待验收，点击查看结果"
+		}
+	} else {
+		if title == "" {
+			title = "星舵通知"
+		}
+		if body == "" {
+			body = "点击查看详情"
 		}
 	}
 
@@ -1800,7 +2043,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 		if eventType == "checkpoint" && !dev.NotifyCheckpoint {
 			continue
 		}
-		if (eventType == "task_done" || eventType == "task_failed") && !dev.NotifyDone {
+		if (eventType == "task_done" || eventType == "task_failed" || eventType == "task_incoming") && !dev.NotifyDone {
 			continue
 		}
 		if eventType == "code_review" && !dev.NotifyCodeReview {

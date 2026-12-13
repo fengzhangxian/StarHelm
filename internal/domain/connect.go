@@ -36,7 +36,7 @@ func DefaultConnectConfig() ConnectConfig {
 		AllowTailscale:     true,
 		AllowRelay:         true,
 		RequireConfirmCode: false,
-		PrivacyPushMode:    true,
+		PrivacyPushMode:    false,
 	}
 }
 

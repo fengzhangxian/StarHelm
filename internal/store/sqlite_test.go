@@ -249,3 +249,43 @@ func TestMigrateDingTalkFastDefaultsOneTime(t *testing.T) {
 			cfg3.DingTalkAtMeDebounceSec, cfg3.DingTalkMsgDebounceSec, cfg3.DingTalkFallbackMin, cfg3.DingTalkCatchupEnabled, cfg3.DingTalkCatchupMaxHours, cfg3.DingTalkCatchupUnit)
 	}
 }
+
+func TestMigrateRichPushDefaultOneTime(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	_, _ = st.db.ExecContext(ctx, `DELETE FROM kv_settings WHERE key = 'push_rich_content_v1'`)
+	legacyJSON := `{"connect":{"enabled":true,"privacyPushMode":true}}`
+	_, _ = st.db.ExecContext(ctx, `INSERT OR REPLACE INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)`, legacyJSON, time.Now().UTC().Format(time.RFC3339Nano))
+	st.Close()
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	cfg, err := st2.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings 2: %v", err)
+	}
+	if cfg.EffectiveConnectConfig().PrivacyPushMode {
+		t.Fatalf("expected legacy privacyPushMode=true to migrate once to false")
+	}
+	cc := cfg.EffectiveConnectConfig()
+	cc.PrivacyPushMode = true
+	cfg.Connect = &cc
+	_ = st2.SaveSettings(ctx, cfg)
+	st2.Close()
+
+	st3, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	defer st3.Close()
+	cfg3, _ := st3.LoadSettings(ctx)
+	if !cfg3.EffectiveConnectConfig().PrivacyPushMode {
+		t.Fatalf("expected subsequent explicit PrivacyPushMode=true to be preserved")
+	}
+}

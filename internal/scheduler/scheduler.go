@@ -7799,6 +7799,9 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						"taskId":       taskID,
 						"checkpointId": cpToSave.ID,
 						"title":        title,
+						"station":      stationName,
+						"highRisk":     cpToSave.HighRisk,
+						"kind":         cpToSave.Kind,
 						"message":      cpToSave.Prompt,
 					})
 				}
@@ -7987,6 +7990,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					s.emit("task:done", map[string]any{
 						"taskId":  taskID,
 						"title":   title,
+						"station": stationName,
 						"message": strings.TrimSpace(ev.Summary),
 					})
 					s.onTaskTerminalForAutomation(ctx, taskID, "completed", ev.Summary, "")
@@ -8006,7 +8010,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		s.mu.Lock()
 		finalScreen := s.liveScreens[taskID]
 		s.mu.Unlock()
-		var title string
+		var title, stationName string
 		var transitioned bool
 		_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 			if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusPaused || t.Status == domain.StatusQueued {
@@ -8021,6 +8025,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			}
 			reconcileReleasePipelineOnTaskIdleLocked(t, now)
 			title = t.Title
+			stationName = t.StationName
 			transitioned = true
 			return true, nil
 		})
@@ -8051,6 +8056,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			s.emit("task:failed", map[string]any{
 				"taskId":  taskID,
 				"title":   title,
+				"station": stationName,
 				"message": strings.TrimSpace(ev.Error),
 			})
 			s.onTaskTerminalForAutomation(ctx, taskID, "failed", "", ev.Error)

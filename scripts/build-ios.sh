@@ -8,7 +8,7 @@ set -euo pipefail
 #   unsigned  (default) - Build Release arm64 .ipa without signing (for AltStore/Sideloadly/TrollStore)
 #   simulator           - Build iOS Simulator .app for local testing in Xcode Simulator
 
-VERSION="${1:-0.1.135}"
+VERSION="${1:-0.1.136}"
 MODE="${2:-unsigned}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 MOBILE_DIR="$ROOT_DIR/mobile"
