@@ -1728,6 +1728,161 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 	return updated, nil
 }
 
+// ComputePostponedDue shifts an overdue due string onto targetDate (YYYY-MM-DD, defaults to local today),
+// preserving any explicit non-midnight HH:MM and otherwise defaulting to 23:59.
+func ComputePostponedDue(rawDue, targetDate string, now time.Time) string {
+	day := strings.TrimSpace(targetDate)
+	if day == "" {
+		day = now.In(time.Local).Format("2006-01-02")
+	}
+	hm := "23:59"
+	s := strings.TrimSpace(rawDue)
+	for i := 0; i+4 < len(s); i++ {
+		if s[i+2] != ':' {
+			continue
+		}
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		if i+5 < len(s) && s[i+5] >= '0' && s[i+5] <= '9' {
+			continue
+		}
+		hh, errH := strconv.Atoi(s[i : i+2])
+		mm, errM := strconv.Atoi(s[i+3 : i+5])
+		if errH == nil && errM == nil && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 {
+			if !(hh == 0 && mm == 0) {
+				hm = fmt.Sprintf("%02d:%02d", hh, mm)
+			}
+			break
+		}
+	}
+	return day + " " + hm
+}
+
+// PostponeTasks updates only DueAt (and aligns Dida365 StartAt) for one or more tasks without
+// touching Title/Description/Notes/Tags/Status, then pushes remote sync asynchronously.
+func (s *Scheduler) PostponeTasks(ctx context.Context, taskIDs []string, targetDate string, overrides map[string]string) ([]*domain.Task, map[string]string, error) {
+	seen := make(map[string]struct{}, len(taskIDs))
+	cleanIDs := make([]string, 0, len(taskIDs))
+	for _, rawID := range taskIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleanIDs = append(cleanIDs, id)
+	}
+	if len(cleanIDs) == 0 {
+		return nil, nil, errors.New("未指定需要顺延的任务")
+	}
+
+	now := time.Now()
+	prevDue := make(map[string]string, len(cleanIDs))
+	updatedList := make([]*domain.Task, 0, len(cleanIDs))
+
+	for _, id := range cleanIDs {
+		var oldDue string
+		updated, err := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+			oldDue = cur.DueAt
+			nextDue := ""
+			if overrides != nil {
+				if ov, ok := overrides[id]; ok {
+					nextDue = strings.TrimSpace(ov)
+				} else {
+					nextDue = ComputePostponedDue(cur.DueAt, targetDate, now)
+				}
+			} else {
+				nextDue = ComputePostponedDue(cur.DueAt, targetDate, now)
+			}
+			if strings.TrimSpace(cur.DueAt) == nextDue {
+				return false, nil
+			}
+			prevStart, prevD := cur.StartAt, cur.DueAt
+			cur.DueAt = nextDue
+			if cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida {
+				cur.StartAt = sources.AlignDidaStartWithDue(prevStart, prevD, cur.StartAt, cur.DueAt)
+			}
+			return true, nil
+		})
+		if err != nil || updated == nil {
+			continue
+		}
+		if strings.TrimSpace(oldDue) != strings.TrimSpace(updated.DueAt) {
+			prevDue[id] = oldDue
+			updatedList = append(updatedList, updated)
+		}
+	}
+
+	if len(updatedList) == 0 {
+		return updatedList, prevDue, nil
+	}
+
+	cfg, _ := s.store.LoadSettings(ctx)
+	s.emit("state:changed", nil)
+
+	// Push remote two-way sync asynchronously with bounded concurrency so UI feels instant.
+	copies := make([]domain.Task, 0, len(updatedList))
+	for _, t := range updatedList {
+		cp := *t
+		if cp.Source == domain.SourceYunxiao {
+			cp.SourceStatusID = ""
+		}
+		copies = append(copies, cp)
+	}
+	go func(tasks []domain.Task, settings domain.AppSettings) {
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, tc := range tasks {
+			tc := tc
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if wbErr := s.syncer.UpdateRemoteTask(bgCtx, settings, tc); wbErr != nil {
+					s.emit("task:sync_error", map[string]any{
+						"taskId": tc.ID,
+						"title":  tc.Title,
+						"error":  wbErr.Error(),
+					})
+					return
+				}
+				if tc.Source == domain.SourceLocal && len(tc.Subtasks) > 0 {
+					for _, st := range tc.Subtasks {
+						subID := strings.TrimSpace(st.TaskID)
+						if subID == "" || subID == tc.ID || st.Done {
+							continue
+						}
+						subUpdated, uErr := s.store.UpdateTask(bgCtx, subID, func(sub *domain.Task) (bool, error) {
+							if sub.Status == domain.StatusDone || sub.Status == domain.StatusCancelled {
+								return false, nil
+							}
+							if sub.Source != domain.SourceDida && sub.Source != domain.SourceDingTalkDida {
+								return false, nil
+							}
+							pStart, pDue := sub.StartAt, sub.DueAt
+							sub.DueAt = tc.DueAt
+							sub.StartAt = sources.AlignDidaStartWithDue(pStart, pDue, sub.StartAt, sub.DueAt)
+							return true, nil
+						})
+						if uErr == nil && subUpdated != nil && (subUpdated.Source == domain.SourceDida || subUpdated.Source == domain.SourceDingTalkDida) {
+							_ = s.syncer.UpdateRemoteTask(bgCtx, settings, *subUpdated)
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}(copies, cfg)
+
+	return updatedList, prevDue, nil
+}
+
 // FetchYunxiaoStatuses returns live Yunxiao workflow statuses across Bug/Req/Task for multi-select filtering in Settings.
 func (s *Scheduler) FetchYunxiaoStatuses(ctx context.Context, force bool) []domain.TaskStatusOption {
 	cfg, _ := s.store.LoadSettings(ctx)

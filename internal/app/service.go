@@ -1358,6 +1358,26 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"task": task, "snapshot": snap}, nil
 
+	case "postponeTasks":
+		var p struct {
+			TaskIDs    []string          `json:"taskIds"`
+			TargetDate string            `json:"targetDate"`
+			Overrides  map[string]string `json:"overrides"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		updated, prevDue, err := s.sched.PostponeTasks(ctx, p.TaskIDs, p.TargetDate, p.Overrides)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"tasks":        updated,
+			"prevDue":      prevDue,
+			"count":        len(updated),
+			"stateVersion": s.sched.CurrentStateVersion(),
+		}, nil
+
 	case "fetchYunxiaoStatuses":
 		var p struct {
 			Force bool `json:"force"`

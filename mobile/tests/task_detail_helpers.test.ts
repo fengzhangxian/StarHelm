@@ -6,6 +6,7 @@ import {
   formatDuePresetDate,
   buildFallbackStatuses,
 } from '../src/utils/taskAttributes.ts';
+import { computePostponedDue } from '../src/utils/agentSteps.ts';
 
 test('formatSourceStatus normalizes remote and local statuses cleanly', () => {
   assert.equal(formatSourceStatus('undone', { source: 'dida365', st: 'inbox' }), '未完成');
@@ -50,4 +51,13 @@ test('buildFallbackStatuses returns meta statuses first, else sensible source de
     didaDef.map(s => s.id),
     ['undone', 'completed', 'abandoned'],
   );
+});
+
+test('computePostponedDue moves overdue dates to today preserving explicit HH:MM', () => {
+  const refMs = new Date(2026, 11, 14, 0, 15, 0).getTime();
+  assert.equal(computePostponedDue('2026-12-13 23:59', refMs), '2026-12-14 23:59');
+  assert.equal(computePostponedDue('2026-12-13 18:30', refMs), '2026-12-14 18:30');
+  assert.equal(computePostponedDue('2026-12-13 00:00', refMs), '2026-12-14 23:59');
+  assert.equal(computePostponedDue('2026-12-13', refMs), '2026-12-14 23:59');
+  assert.equal(computePostponedDue('12-12 09:15', refMs, '2026-12-15'), '2026-12-15 09:15');
 });

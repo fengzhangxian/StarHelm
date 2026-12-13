@@ -949,6 +949,17 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   transition: background 0.12s ease, color 0.12s ease;
 }
 .sb-mini-act:hover { background: var(--surf-elev-solid, var(--hover-rgba)); color: var(--text-1); }
+.sb-mini-act.is-postpone {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb), 0.1);
+  border: 1px solid rgba(var(--danger-rgb), 0.24);
+  font-weight: 600;
+}
+.sb-mini-act.is-postpone:hover {
+  background: rgba(var(--danger-rgb), 0.2);
+  border-color: rgba(var(--danger-rgb), 0.45);
+  color: var(--danger);
+}
 .sb-mini-act:disabled { opacity: 0.34; cursor: default; pointer-events: none; }
 .sb-icon-act {
   width: 22px; height: 22px; border: none; border-radius: 5px;
@@ -1076,6 +1087,29 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 }
 .ri-time.is-overdue.is-quick-due:hover {
   background: rgba(var(--danger-rgb), 0.22); border-color: rgba(var(--danger-rgb), 0.42); color: var(--danger);
+}
+.ri-due-wrap {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+}
+.ri-due-wrap .ri-time.is-quick-due { margin: 0; }
+.ri-postpone-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 18px; padding: 0 6px; border-radius: 4px; flex-shrink: 0;
+  font-family: inherit; font-size: calc(10.2px * var(--font-scale, 1)); font-weight: 600; line-height: 1;
+  color: var(--danger); background: rgba(var(--danger-rgb), 0.08);
+  border: 1px solid rgba(var(--danger-rgb), 0.34); cursor: pointer; white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.1s ease;
+}
+.ri-postpone-btn:hover {
+  background: rgba(var(--danger-rgb), 0.22); border-color: rgba(var(--danger-rgb), 0.56); color: var(--danger);
+}
+.ri-postpone-btn:active { transform: scale(0.94); }
+.prov-pill.is-postpone-pill {
+  color: var(--danger); border-color: rgba(var(--danger-rgb), 0.36);
+  background: rgba(var(--danger-rgb), 0.1); cursor: pointer;
+}
+.prov-pill.is-postpone-pill:hover {
+  background: rgba(var(--danger-rgb), 0.2); border-color: rgba(var(--danger-rgb), 0.58);
 }
 .row-item.is-archived { opacity: 0.72; }
 .row-item.is-archived:hover, .row-item.is-archived.selected { opacity: 1; }

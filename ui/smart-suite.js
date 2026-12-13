@@ -3402,10 +3402,12 @@
     const prio = splitPriorityChip(t.priority);
     const dueInfo = splitDueTone(t.due);
     const creator = String(t.sourceRequester || t.sourceCreator || '').trim();
+    const canPostponeOrig = Boolean(dueInfo && dueInfo.cls === 'is-overdue' && t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived');
     const metaChips = [
       (t.sourceProject || t.sourceChannel) ? `<span class="sm-swb-meta-chip">${esc(t.sourceProject || t.sourceChannel)}</span>` : '',
       creator ? `<span class="sm-swb-meta-chip">提出：${esc(creator)}</span>` : '',
       dueInfo ? `<span class="sm-swb-meta-chip ${dueInfo.cls}">截止：${esc(dueInfo.full)}</span>` : '',
+      canPostponeOrig ? `<button type="button" class="ri-postpone-btn" data-sm-swb-postpone="${esc(t.id)}" title="一键顺延至今日">顺延至今日</button>` : '',
       prio ? `<span class="sm-swb-meta-chip sm-swb-prio-chip ${prio.cls}"><i class="ri-prio-dot ${prio.dot}"></i>${esc(prio.label)}</span>` : '',
     ].filter(Boolean);
 
@@ -3632,7 +3634,9 @@
                 <span class="ri-src-pill ${sb.cls}">${sb.tag}</span>
                 <span class="sm-swb-row-sub">${esc(sb.sub)}</span>
               </span>
-              ${dueInfo ? `<span class="sm-swb-row-due ${dueInfo.cls}" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span>` : ''}
+              ${dueInfo ? (dueInfo.cls === 'is-overdue' && tk && tk.st !== 'done' && tk.st !== 'cancelled' && tk.st !== 'archived'
+                ? `<span class="ri-due-wrap" data-sm-swb-stop="1"><span class="sm-swb-row-due is-overdue" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span><button type="button" class="ri-postpone-btn" data-sm-swb-postpone="${esc(id)}" title="一键顺延至今日">顺延</button></span>`
+                : `<span class="sm-swb-row-due ${dueInfo.cls}" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span>`) : ''}
             </div>
             ${badgeHtml ? `<div class="sm-swb-row-foot">${badgeHtml}
               <span class="sm-swb-row-acts" data-sm-swb-stop="1">
@@ -3696,16 +3700,28 @@
 
     const swbGroups = buildSwbGroups();
     S._swbGroupCheckIds = Object.create(null);
+    S._swbGroupOverdueMap = Object.create(null);
     const leftRowsHtml = swbGroups.length
       ? swbGroups.map(grp => {
           const expanded = !S.splitWbCollapsedGroups.has(grp.key);
-          let rightActHtml = '';
+          const overdueIds = grp.items
+            .filter(x => {
+              const tk = x.task;
+              if (!tk || tk.st === 'done' || tk.st === 'cancelled' || tk.st === 'archived') return false;
+              const d = splitDueTone(tk.due);
+              return Boolean(d && d.cls === 'is-overdue');
+            })
+            .map(x => x.id);
+          S._swbGroupOverdueMap[grp.key] = { ids: overdueIds, title: grp.title };
+          let rightActHtml = overdueIds.length > 0
+            ? `<button type="button" class="sb-mini-act is-postpone" data-sm-swb-postpone-grp="${esc(grp.key)}" title="将「${esc(grp.title)}」中 ${overdueIds.length} 项逾期任务一键顺延至今日">顺延${overdueIds.length > 1 ? ` (${overdueIds.length})` : ''}</button>`
+            : '';
           if (tab === 'unsplit') {
             const checkable = grp.items.filter(x => !x.job || !isSplitJobActiveStatus(x.job.status)).map(x => x.id);
             S._swbGroupCheckIds[grp.key] = checkable;
             if (checkable.length > 1) {
               const allGrpSel = checkable.every(id => S.splitWbSelected.has(id));
-              rightActHtml = `<button type="button" class="sb-mini-act" data-sm-swb-grp-sel="${esc(grp.key)}" title="${allGrpSel ? '取消本组多选' : '全选本组任务'}">${allGrpSel ? '取消' : '全选'}</button>`;
+              rightActHtml += `<button type="button" class="sb-mini-act" data-sm-swb-grp-sel="${esc(grp.key)}" title="${allGrpSel ? '取消本组多选' : '全选本组任务'}">${allGrpSel ? '取消' : '全选'}</button>`;
             }
           }
           return `
@@ -6190,6 +6206,32 @@
         else S.splitWbCollapsedGroups.add(gKey);
         try { localStorage.setItem('starhelm_pref_swb_collapsed', JSON.stringify([...S.splitWbCollapsedGroups])); } catch {}
         renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+      }
+      return;
+    }
+    const swbPostponeBtn = target.closest('[data-sm-swb-postpone]');
+    if (swbPostponeBtn) {
+      const tid = swbPostponeBtn.dataset.smSwbPostpone;
+      if (tid && typeof C()?.postponeOverdueTasks === 'function') {
+        void C().postponeOverdueTasks([tid], {
+          onAfterUpdate: () => {
+            if (C()?.ui?.canvasMode === 'split') renderSplitWorkbenchPanel($('#mainStage'));
+          },
+        });
+      }
+      return;
+    }
+    const swbPostponeGrpBtn = target.closest('[data-sm-swb-postpone-grp]');
+    if (swbPostponeGrpBtn) {
+      const gKey = swbPostponeGrpBtn.dataset.smSwbPostponeGrp;
+      const info = S._swbGroupOverdueMap?.[gKey];
+      if (info?.ids?.length && typeof C()?.postponeOverdueTasks === 'function') {
+        void C().postponeOverdueTasks(info.ids, {
+          scopeLabel: info.title,
+          onAfterUpdate: () => {
+            if (C()?.ui?.canvasMode === 'split') renderSplitWorkbenchPanel($('#mainStage'));
+          },
+        });
       }
       return;
     }

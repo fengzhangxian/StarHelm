@@ -47,6 +47,7 @@ interface TasksScreenProps {
   onSyncSources: () => void;
   onSelectTask: (task: MobileTaskSummary) => void;
   onDispatchTasks: (tasks: MobileTaskSummary[], stationId?: string) => void;
+  onPostponeTasks?: (taskIds: string[], scopeLabel?: string) => Promise<void>;
   onReconnect?: () => void;
 }
 
@@ -187,6 +188,7 @@ export function TasksScreen({
   onSyncSources,
   onSelectTask,
   onDispatchTasks,
+  onPostponeTasks,
 }: TasksScreenProps) {
   const { width: screenWidth } = useWindowDimensions();
   const [filter, setFilter] = useState<TaskFilter>('attention');
@@ -280,6 +282,18 @@ export function TasksScreen({
     });
     return sortTasksByUpdatedDesc(matched);
   }, [tasks, filter, query]);
+
+  const overdueFilteredIds = useMemo(() => {
+    if (filter === 'done') return [];
+    const out: string[] = [];
+    for (const t of filtered) {
+      if (t.status === 'done') continue;
+      const b = formatDueBadge(t.dueAt, false);
+      if (b?.tone === 'err') out.push(t.id);
+    }
+    return out;
+  }, [filtered, filter]);
+  const [postponingBatch, setPostponingBatch] = useState(false);
 
   const selectedTaskList = useMemo(() => {
     if (selectedIds.length === 0) return [];
@@ -712,6 +726,67 @@ export function TasksScreen({
         </View>
       </View>
 
+      {/* Overdue Group Quick Postpone Strip */}
+      {online &&
+        onPostponeTasks &&
+        overdueFilteredIds.length > 0 &&
+        !selectMode &&
+        selectedIds.length === 0 && (
+          <View style={styles.selBarWrap}>
+            <View
+              style={[
+                styles.overdueBar,
+                {
+                  backgroundColor: theme.errSoft,
+                  borderColor: theme.errBorder,
+                },
+              ]}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                <Ionicons name="time-outline" size={14} color={theme.err} />
+                <Text style={{ color: theme.err, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
+                  当前分组有 {overdueFilteredIds.length} 项已逾期
+                </Text>
+              </View>
+              <Pressable
+                disabled={postponingBatch}
+                onPress={async () => {
+                  if (postponingBatch) return;
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                  setPostponingBatch(true);
+                  try {
+                    const grpName =
+                      filter === 'attention'
+                        ? '需处理'
+                        : filter === 'active'
+                          ? '进行中'
+                          : '待派发';
+                    await onPostponeTasks(overdueFilteredIds, grpName);
+                  } finally {
+                    setPostponingBatch(false);
+                  }
+                }}
+                hitSlop={6}
+                style={[
+                  styles.overdueBarBtn,
+                  {
+                    backgroundColor: theme.err,
+                    opacity: postponingBatch ? 0.6 : 1,
+                  },
+                ]}
+              >
+                <Text style={{ color: '#fff', fontSize: 11.5, fontWeight: '700' }}>
+                  {postponingBatch
+                    ? '顺延中…'
+                    : overdueFilteredIds.length > 1
+                      ? `顺延 (${overdueFilteredIds.length})`
+                      : '顺延'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
+
       {/* Multi-Select Action Strip (1 crisp row) */}
       {(selectMode || selectedIds.length > 0) && (
         <View style={styles.selBarWrap}>
@@ -924,6 +999,25 @@ export function TasksScreen({
                               {dueBadge.label}
                             </Text>
                           </View>
+                        ) : null}
+                        {dueBadge?.tone === 'err' && online && onPostponeTasks && !isMultiMode ? (
+                          <Pressable
+                            onPress={e => {
+                              e.stopPropagation();
+                              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                              void onPostponeTasks([item.id]);
+                            }}
+                            hitSlop={6}
+                            style={[
+                              styles.postponeChip,
+                              {
+                                backgroundColor: theme.errSoft,
+                                borderColor: theme.errBorder,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '700' }}>顺延</Text>
+                          </Pressable>
                         ) : null}
                       </View>
                     </View>
@@ -1450,6 +1544,27 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.pill,
   },
   metaChipTxt: { fontSize: 11, fontWeight: '500' },
+  postponeChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  overdueBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  overdueBarBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: RADIUS.pill,
+  },
   cpAlert: {
     flexDirection: 'row',
     alignItems: 'flex-start',

@@ -53,6 +53,7 @@ import {
   type DeviceIdentity,
 } from './src/storage/store';
 import { ConnectClient, pairWithDesktopQR } from './src/transport/client';
+import { computePostponedDue } from './src/utils/agentSteps';
 import {
   registerPushTokenWithHost,
   subscribePushDeepLinks,
@@ -1228,6 +1229,39 @@ export default function App() {
     [selectedTask, activeHost, refreshAllFromHost],
   );
 
+  const handlePostponeTasks = useCallback(
+    async (taskIds: string[], _scopeLabel?: string) => {
+      const cleanIds = [...new Set(taskIds.filter(Boolean))];
+      if (!clientRef.current || cleanIds.length === 0) return;
+      const idSet = new Set(cleanIds);
+      const prevTasks = tasks;
+      const prevSel = selectedTask;
+
+      setTasks(prev =>
+        prev.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt) } : t)),
+      );
+      if (selectedTask && idSet.has(selectedTask.id)) {
+        setSelectedTask(prev =>
+          prev ? { ...prev, due: computePostponedDue(prev.due) } : prev,
+        );
+      }
+
+      try {
+        await clientRef.current.call<{ count?: number }>(
+          'mobile.postponeTasks',
+          { taskIds: cleanIds },
+          { idempotent: true, timeoutMs: 20_000 },
+        );
+        if (activeHost) void refreshAllFromHost(clientRef.current, activeHost.hostId);
+      } catch (e) {
+        setTasks(prevTasks);
+        if (prevSel && idSet.has(prevSel.id)) setSelectedTask(prevSel);
+        Alert.alert('顺延失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [tasks, selectedTask, activeHost, refreshAllFromHost],
+  );
+
   const handleAddTaskComment = useCallback(
     async (content: string, replyTo?: { id?: string; author?: string; snippet?: string }) => {
       if (!clientRef.current || !selectedTask) return;
@@ -1644,6 +1678,7 @@ export default function App() {
             dwsReady={bootstrap?.dwsReady}
             onFetchTaskMeta={handleFetchTaskMeta}
             onEditTask={handleEditTask}
+            onPostponeTask={() => handlePostponeTasks([selectedTask.id])}
             onTogglePin={async () => {
               await handleTaskAction('mobile.togglePinTask', {
                 taskId: selectedTask.id,
@@ -1770,6 +1805,7 @@ export default function App() {
                     setDispatchStationId(stId);
                     setDispatchTargets(list);
                   }}
+                  onPostponeTasks={handlePostponeTasks}
                   onReconnect={() => void clientRef.current?.connect().catch(() => {})}
                 />
               )}

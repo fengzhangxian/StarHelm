@@ -2686,6 +2686,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let patched = false;
     const dueEl = document.querySelector(`[data-inline-pop="due"][data-inline-task="${tid}"] strong`);
     if (dueEl) { dueEl.textContent = task.due || '未设置'; patched = true; }
+    const postBtn = document.querySelector(`[data-inspector-postpone="${tid}"]`);
+    if (postBtn) {
+      const now = new Date();
+      const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      if (!isTaskOverdue(task, startToday)) {
+        postBtn.remove();
+        patched = true;
+      }
+    }
     const prioMap = { 5: '高', 3: '中', 1: '低', 0: '无' };
     const prioEl = document.querySelector(`[data-inline-pop="priority"][data-inline-task="${tid}"] strong`);
     if (prioEl) { prioEl.textContent = prioMap[Number(task.priority) || 0] || '无'; patched = true; }
@@ -4588,6 +4597,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return (dMs > 0 && dMs < endOfToday) || String(t.due || '').includes('今日');
   }
 
+  function isTaskOverdue(t, startOfToday) {
+    if (!t || t.st === 'done' || t.st === 'cancelled' || t.st === 'archived' || isHandedOffTask(t)) return false;
+    const dMs = taskDueMs(t);
+    return dMs > 0 && dMs < startOfToday;
+  }
+
+  function computePostponedDue(rawDue, targetDate = '') {
+    const now = new Date();
+    const day = String(targetDate || '').trim() || `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    let hm = '23:59';
+    const m = String(rawDue || '').match(/(?:^|\D)(\d{2}):(\d{2})(?:$|\D)/);
+    if (m) {
+      const hh = Number(m[1]), mm = Number(m[2]);
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && !(hh === 0 && mm === 0)) {
+        hm = `${pad2(hh)}:${pad2(mm)}`;
+      }
+    }
+    return `${day} ${hm}`;
+  }
+
   function persistSavedFilters() {
     try { localStorage.setItem('starhelm_saved_filters_v1', JSON.stringify(ui.savedFilters || [])); } catch (_) {}
   }
@@ -5597,8 +5626,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const fallbackPhase = isHandedOff ? (t.sourceStatus || `已转交给 ${handoffTo}`) : (t.st === 'archived' ? '已归档' : (t.phase || ST_LBL[t.st] || t.st));
       const rawStepTxt = String(cleanSidebarStepTitle(t.steps, fallbackPhase) || '').replace(/^[\s·•|｜\-—]+/, '').trim();
       const subTxt = t.st === 'inbox' ? b.sub : (isHandedOff ? `${b.sub}${t.sourceStatus ? ' · ' + t.sourceStatus : ''}` : (rawStepTxt ? `${t.bayName || b.sub} · ${rawStepTxt}` : (t.bayName || b.sub)));
-      const dMs = t.st === 'inbox' ? taskDueMs(t) : 0;
-      const isOverdue = t.st === 'inbox' && dMs > 0 && dMs < startOfToday;
+      const dMs = taskDueMs(t);
+      const isOverdue = isTaskOverdue(t, startOfToday);
       const isToday = t.st === 'inbox' && !isOverdue && (String(rightTxt).includes('今日') || (dMs >= startOfToday && dMs < endOfToday));
       const lead = t.st === 'inbox'
         ? `<button class="chk-box ${checked ? 'on' : ''}" data-chk="${esc(t.id)}" title="勾选批量派发（支持 Shift 连选 / Ctrl 多选）">${checked ? chkIdx + 1 : ''}</button>`
@@ -5651,17 +5680,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return s;
       };
       const rightDisplayTxt = (t.st === 'inbox' && rightTxt) ? fmtCompactDueText(rightTxt, isToday) : rightTxt;
+      const postponeRowBtn = isOverdue
+        ? `<button type="button" class="ri-postpone-btn" data-postpone-task="${esc(t.id)}" title="一键顺延至今日">顺延</button>`
+        : '';
       const rightTimeHtml = t.st === 'inbox' && schedTimeLabel
-        ? `<button type="button" class="ri-time is-sched" data-sched-badge="${esc(t.id)}" title="已预约 ${esc(schedTimeLabel)} 自动派发（点击调整或取消）">${ICONS.clock}<span>${esc(schedTimeLabel)}</span></button>`
+        ? `<span class="ri-due-wrap">${postponeRowBtn}<button type="button" class="ri-time is-sched" data-sched-badge="${esc(t.id)}" title="已预约 ${esc(schedTimeLabel)} 自动派发（点击调整或取消）">${ICONS.clock}<span>${esc(schedTimeLabel)}</span></button></span>`
         : t.st === 'shelved' && wakeTimeLabel
-          ? `<button type="button" class="ri-time is-wake" data-shelve-wake="${esc(t.id)}" title="将于 ${esc(wakeTimeLabel)} 自动唤醒（点击调整或取消）">${ICONS.clock}<span>${esc(wakeTimeLabel)}</span></button>`
-          : t.st === 'inbox'
-            ? (rightTxt
-                ? `<button type="button" class="ri-time is-quick-due ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${isOverdue ? '已逾期：' + esc(rightTxt) + '（点击快捷修改）' : isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）'}">${isOverdue ? '逾期 ' : ''}${esc(rightDisplayTxt)}</button>`
-                : `<button type="button" class="ri-time is-quick-due is-empty-due" data-quick-due-btn="${esc(t.id)}" title="点击快捷设置截止时间">设截止</button>`)
-            : (rightTxt
-                ? `<span class="ri-time ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(rightTxt) : isToday ? '今日截止' : esc(rightTip)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--review-fg, #c084fc)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${isOverdue ? '逾期 ' : ''}${esc(rightDisplayTxt)}${qControls}</span>`
-                : '');
+          ? `<span class="ri-due-wrap">${postponeRowBtn}<button type="button" class="ri-time is-wake" data-shelve-wake="${esc(t.id)}" title="将于 ${esc(wakeTimeLabel)} 自动唤醒（点击调整或取消）">${ICONS.clock}<span>${esc(wakeTimeLabel)}</span></button></span>`
+          : t.st === 'shelved' && isOverdue
+            ? `<span class="ri-due-wrap"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(t.id)}" title="已逾期：${esc(t.due)}（点击快捷修改）">逾期 ${esc(fmtCompactDueText(t.due, false))}</button>${postponeRowBtn}</span>`
+            : t.st === 'inbox'
+              ? (rightTxt
+                  ? (isOverdue
+                      ? `<span class="ri-due-wrap"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(t.id)}" title="已逾期：${esc(rightTxt)}（点击快捷修改）">逾期 ${esc(rightDisplayTxt)}</button>${postponeRowBtn}</span>`
+                      : `<button type="button" class="ri-time is-quick-due ${isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）'}">${esc(rightDisplayTxt)}</button>`)
+                  : `<button type="button" class="ri-time is-quick-due is-empty-due" data-quick-due-btn="${esc(t.id)}" title="点击快捷设置截止时间">设截止</button>`)
+              : (rightTxt
+                  ? `${isOverdue ? '<span class="ri-due-wrap">' + postponeRowBtn : ''}<span class="ri-time ${isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(t.due) : isToday ? '今日截止' : esc(rightTip)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--review-fg, #c084fc)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${esc(rightDisplayTxt)}${qControls}</span>${isOverdue ? '</span>' : ''}`
+                  : (postponeRowBtn ? `<span class="ri-due-wrap">${postponeRowBtn}</span>` : ''));
       const topRightHtml = (hasDraft || splitBadgeHtml)
         ? `<span class="ri-top-r">${hasDraft ? '<span class="ri-draft-tag" title="有未发送的草稿">草稿</span>' : ''}${splitBadgeHtml}</span>`
         : '';
@@ -5887,39 +5923,50 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           : `<button class="btn primary" type="button" data-quit-for-reopen="1" style="height:26px;font-size:11.5px;justify-content:center;text-align:center">退出星舵（请双击桌面图标重开）</button>`}
       </div>` : '';
 
+    ui._sbGroupOverdueMap = Object.create(null);
+    const mkPostponeGrpBtn = (key, list, title) => {
+      const ids = list.filter(x => isTaskOverdue(x, startOfToday)).map(x => x.id);
+      ui._sbGroupOverdueMap[key] = { ids, title };
+      return ids.length > 0
+        ? `<button type="button" class="sb-mini-act is-postpone" data-postpone-group="${key}" title="将「${title}」中 ${ids.length} 项逾期任务一键顺延至今日">顺延${ids.length > 1 ? ` (${ids.length})` : ''}</button>`
+        : '';
+    };
+
     sbScrollEl.innerHTML = `
       ${privBannerHTML}
       ${dwsBannerHTML}
       ${activeFilterStrip}
       <div class="sb-group${shelved.length ? '' : ' is-empty-shelved'}" id="sbShelvedGroup" data-sb-group="shelved">
         ${shelved.length ? `
-          ${sbGroupHd({ id: 'btnToggleShelved', key: 'shelved', title: '搁置', count: shelved.length, expanded: ui.showShelved, tone: 'shelved' })}
+          ${sbGroupHd({ id: 'btnToggleShelved', key: 'shelved', title: '搁置', count: shelved.length, expanded: ui.showShelved, tone: 'shelved', rightHtml: mkPostponeGrpBtn('shelved', shelved, '搁置') })}
           ${ui.showShelved ? shelved.map(t => rowHTML(t, 0)).join('') : ''}
         ` : ''}
         <div class="sb-drop-zone is-shelve-zone" id="sbShelvedDropZone">拖到此处搁置</div>
       </div>
       ${attn.length ? (() => {
         const revCnt = attn.filter(x => x.st === 'review').length;
+        const postBtn = mkPostponeGrpBtn('attn', attn, '需要你确认');
         const rightBtn = revCnt >= 1
           ? `<button type="button" class="sb-mini-act" data-sm-open-batch-close="1" title="勾选多条待验收任务批量流转">批量验收${revCnt > 1 ? ` (${revCnt})` : ''}</button>`
           : '';
-        return `<div class="sb-group" id="sbAttnGroup" data-sb-group="attn">${sbGroupHd({ key: 'attn', title: '需要你确认', count: attn.length, expanded: ui.showAttn, tone: 'attn', rightHtml: rightBtn })}${ui.showAttn ? attn.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
+        return `<div class="sb-group" id="sbAttnGroup" data-sb-group="attn">${sbGroupHd({ key: 'attn', title: '需要你确认', count: attn.length, expanded: ui.showAttn, tone: 'attn', rightHtml: postBtn + rightBtn })}${ui.showAttn ? attn.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : '<div class="sb-group is-empty-restore" id="sbAttnGroup" data-sb-group="attn"><div class="sb-drop-zone is-restore-zone" id="sbRestoreReviewDrop">松手恢复到「待验收」</div></div>'}
-      ${active.length ? `<div class="sb-group" data-sb-group="active">${sbGroupHd({ key: 'active', title: '执行与排队', count: active.length, expanded: ui.showActive, tone: 'active' })}${ui.showActive ? active.map(t => rowHTML(t, 0)).join('') : ''}</div>` : ''}
+      ${active.length ? `<div class="sb-group" data-sb-group="active">${sbGroupHd({ key: 'active', title: '执行与排队', count: active.length, expanded: ui.showActive, tone: 'active', rightHtml: mkPostponeGrpBtn('active', active, '执行与排队') })}${ui.showActive ? active.map(t => rowHTML(t, 0)).join('') : ''}</div>` : ''}
       ${(inbox.length > 0 || !hasAnyFilter || (attn.length + active.length + splitTrack.length + shelved.length + history.length === 0)) ? `<div class="sb-group" id="sbInboxGroup" data-sb-group="inbox">
         ${(inbox.length > 0 || !hasAnyFilter) ? sbGroupHd({
           key: 'inbox', title: '待派发', count: inbox.length, expanded: ui.showInbox, tone: 'inbox', cntId: 'sbInboxCnt',
-          rightHtml: inbox.length > 1 ? `<button type="button" class="sb-mini-act" id="btnSelectAllInbox" title="${allChecked ? '取消多选' : '全选待派发任务打包'}">${allChecked ? '取消' : '全选'}</button>` : '',
+          rightHtml: mkPostponeGrpBtn('inbox', inbox, '待派发') + (inbox.length > 1 ? `<button type="button" class="sb-mini-act" id="btnSelectAllInbox" title="${allChecked ? '取消多选' : '全选待派发任务打包'}">${allChecked ? '取消' : '全选'}</button>` : ''),
         }) : ''}
         ${ui.showInbox ? (inbox.length ? inbox.map(t => rowHTML(t, ui.freshIds.has(t.id) ? (freshStagger++) * 70 : 0)).join('') : `<div data-inbox-empty="1" style="padding:10px 12px;font-size:11.5px;color:var(--text-3);text-align:center">${splitTrack.length ? '待派发已清空（已拆父单在下方拆分追踪）' : ((ui.searchQuery || isFilterObjNonEmpty(currentSidebarFilterObj())) ? '未找到匹配任务' : '收件箱已清空')}</div>`) : ''}
       </div>` : ''}
       ${splitTrack.length ? (() => {
         const autoExpandSplit = ui.showSplitTrack || ui.splitFilter === 'split_done' || Boolean(ui.searchQuery.trim());
         const hasYxSplit = splitTrack.some(x => (x.splitChildren || []).some(c => c.yunxiaoId));
+        const postSplitBtn = mkPostponeGrpBtn('splitTrack', splitTrack, '拆分追踪');
         const refreshSplitBtn = hasYxSplit
           ? `<button type="button" class="sb-mini-act" id="btnRefreshAllSplitTrack" title="批量拉取所有已拆父单的云效子单最新进度"${ui.splitRefreshingAll ? ' disabled' : ''}>${ui.splitRefreshingAll ? '刷新中…' : '刷新'}</button>`
           : '';
-        return `<div class="sb-group" id="sbSplitTrackGroup" data-sb-group="splitTrack">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
+        return `<div class="sb-group" id="sbSplitTrackGroup" data-sb-group="splitTrack">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: postSplitBtn + refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${history.length ? (() => {
         const histAutoSig = (hasAnyFilter && attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
@@ -11546,6 +11593,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (canDue) {
       pills.push(`<button type="button" class="prov-pill is-editable" data-inline-pop="due" data-inline-task="${esc(t.id)}" title="点击修改截止时间"><em>截止</em><strong>${esc(t.due || '未设置')}</strong><span class="pill-caret">▾</span></button>`);
+      const nowD = new Date();
+      const startTodayD = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime();
+      if (isTaskOverdue(t, startTodayD)) {
+        pills.push(`<button type="button" class="prov-pill is-postpone-pill" data-postpone-task="${esc(t.id)}" data-inspector-postpone="${esc(t.id)}" title="一键顺延至今日"><strong>顺延至今日</strong></button>`);
+      }
     }
     if (canProg && (t.progress > 0 || t.source === 'dida365')) {
       pills.push(`<button type="button" class="prov-pill is-editable" data-inline-pop="progress" data-inline-task="${esc(t.id)}" title="点击调整进度"><em>进度</em><strong>${Number(t.progress) || 0}%</strong><span class="pill-caret">▾</span></button>`);
@@ -18598,6 +18650,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const id = e.target.id;
 
+    const postponeTaskBtn = e.target.closest?.('[data-postpone-task]');
+    if (postponeTaskBtn) {
+      e.stopPropagation();
+      const tid = postponeTaskBtn.dataset.postponeTask;
+      if (tid) void postponeOverdueTasks([tid]);
+      return;
+    }
+    const postponeGrpBtn = e.target.closest?.('[data-postpone-group]');
+    if (postponeGrpBtn) {
+      e.stopPropagation();
+      const gKey = postponeGrpBtn.dataset.postponeGroup;
+      const info = ui._sbGroupOverdueMap?.[gKey];
+      if (info?.ids?.length) void postponeOverdueTasks(info.ids, { scopeLabel: info.title });
+      return;
+    }
     const quickDueBtn = e.target.closest?.('[data-quick-due-btn]');
     if (quickDueBtn) {
       e.stopPropagation();
@@ -18690,7 +18757,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Fast-path sidebar card selection BEFORE walking 80+ delegation checks:
     // skips full renderSidebar/sortSidebarTasks/renderAll on focus-to-focus card switches!
     const fastSel = e.target.closest?.('#sbScroll .row-item[data-select]');
-    if (fastSel && !e.target.closest?.('button, input, a, [data-chk], [data-pin-task], [data-quick-run], [data-quick-due-btn], [data-quick-prio-btn], [data-sched-badge], [data-shelve-wake], [data-qup], [data-qdn]')) {
+    if (fastSel && !e.target.closest?.('button, input, a, [data-chk], [data-pin-task], [data-quick-run], [data-quick-due-btn], [data-postpone-task], [data-postpone-group], [data-quick-prio-btn], [data-sched-badge], [data-shelve-wake], [data-qup], [data-qdn]')) {
       const tid = fastSel.dataset.select;
       const item = (ui.snap?.tasks || []).find(x => x.id === tid);
       if (item?.st === 'inbox' && e.shiftKey) {
@@ -27632,6 +27699,101 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
   }
 
+  async function postponeOverdueTasks(taskIds, opts = {}) {
+    const ids = [...new Set(taskIds || [])].filter(Boolean);
+    if (!ids.length) return;
+    const scopeLabel = String(opts.scopeLabel || '').trim();
+    const targetDate = String(opts.targetDate || '').trim();
+    const onAfter = typeof opts.onAfterUpdate === 'function' ? opts.onAfterUpdate : null;
+    await runGuardedAction('postponeTasks:' + (scopeLabel || ids[0]), null, async () => {
+      const prevItems = [];
+      const prevDueMap = {};
+      for (const tid of ids) {
+        const idx = (ui.snap?.tasks || []).findIndex(x => x.id === tid);
+        const t = idx !== -1 ? ui.snap.tasks[idx] : null;
+        if (!t) continue;
+        const nextDue = computePostponedDue(t.due, targetDate);
+        if ((t.due || '') === nextDue) continue;
+        prevItems.push({ id: t.id, prevDue: t.due || '', snap: { ...t } });
+        prevDueMap[t.id] = t.due || '';
+        ui.snap.tasks[idx] = { ...t, due: nextDue };
+      }
+      if (!prevItems.length) return;
+      renderSidebar();
+      if (ui.canvasMode === 'focus' && prevItems.some(it => it.id === ui.selectedId)) {
+        const curSel = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+        if (curSel) patchInspectorMetaInPlace(curSel);
+      }
+      if (onAfter) onAfter();
+
+      try {
+        const res = await callBackend('postponeTasks', {
+          taskIds: prevItems.map(it => it.id),
+          targetDate,
+        });
+        if (res?.stateVersion && Number(res.stateVersion) > (ui.appliedStateVersion || 0)) {
+          ui.appliedStateVersion = Number(res.stateVersion);
+        }
+        if (Array.isArray(res?.tasks)) {
+          for (const tk of res.tasks) {
+            const i = (ui.snap?.tasks || []).findIndex(x => x.id === tk.id);
+            if (i !== -1) ui.snap.tasks[i] = { ...ui.snap.tasks[i], ...tk };
+          }
+        }
+        renderSidebar();
+        if (ui.canvasMode === 'focus' && prevItems.some(it => it.id === ui.selectedId)) {
+          const curSel = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+          if (curSel) patchInspectorMetaInPlace(curSel);
+        }
+        if (onAfter) onAfter();
+
+        const cnt = Number(res?.count) || prevItems.length;
+        const msg = cnt === 1
+          ? '已顺延至今日'
+          : `已顺延${scopeLabel ? `「${scopeLabel}」` : ''} ${cnt} 项逾期任务至今日`;
+        toast(msg, {
+          onUndo: async () => {
+            for (const it of prevItems) {
+              const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
+              if (i !== -1) ui.snap.tasks[i] = { ...ui.snap.tasks[i], due: it.prevDue };
+            }
+            renderSidebar();
+            if (ui.canvasMode === 'focus' && prevItems.some(it => it.id === ui.selectedId)) {
+              renderFocus();
+            }
+            if (onAfter) onAfter();
+            try {
+              const uRes = await callBackend('postponeTasks', {
+                taskIds: prevItems.map(it => it.id),
+                overrides: prevDueMap,
+              });
+              if (uRes?.stateVersion && Number(uRes.stateVersion) > (ui.appliedStateVersion || 0)) {
+                ui.appliedStateVersion = Number(uRes.stateVersion);
+              }
+              if (Array.isArray(uRes?.tasks)) {
+                for (const tk of uRes.tasks) {
+                  const i = (ui.snap?.tasks || []).findIndex(x => x.id === tk.id);
+                  if (i !== -1) ui.snap.tasks[i] = { ...ui.snap.tasks[i], ...tk };
+                }
+              }
+              renderSidebar();
+              if (onAfter) onAfter();
+            } catch {}
+            toast(cnt === 1 ? '已撤销顺延' : `已撤销 ${cnt} 项任务的顺延`);
+          },
+        });
+      } catch (err) {
+        for (const it of prevItems) {
+          const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
+          if (i !== -1) ui.snap.tasks[i] = it.snap;
+        }
+        renderSidebar();
+        if (onAfter) onAfter();
+        toast('顺延失败：' + (err?.message || err), 'warn');
+      }
+    });
+  }
+
   function openBatchDuePicker(anchorEl, taskIds) {
     if (!taskIds?.length || !anchorEl) return;
     const first = (ui.snap?.tasks || []).find(x => x.id === taskIds[0]);
@@ -34256,6 +34418,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
     saveDrafts, beginButtonLoading, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
+    isTaskOverdue, computePostponedDue, postponeOverdueTasks,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,
   };

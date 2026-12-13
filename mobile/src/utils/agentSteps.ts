@@ -320,6 +320,24 @@ export function formatDueBadge(dueRaw?: string | null, isDone = false, nowMs = D
   return { label: `截止 ${shortDisplay}`, tone: 'muted' };
 }
 
+export function computePostponedDue(dueRaw?: string | null, nowMs = Date.now(), targetDate = ''): string {
+  const now = new Date(nowMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const day =
+    String(targetDate || '').trim() ||
+    `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  let hm = '23:59';
+  const m = String(dueRaw || '').match(/(?:^|\D)(\d{2}):(\d{2})(?:$|\D)/);
+  if (m) {
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && !(hh === 0 && mm === 0)) {
+      hm = `${pad(hh)}:${pad(mm)}`;
+    }
+  }
+  return `${day} ${hm}`;
+}
+
 export function sortTasksByUpdatedDesc<T extends { updatedAt?: string; createdAt?: string }>(list: T[]): T[] {
   return [...list].sort((a, b) => {
     const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;

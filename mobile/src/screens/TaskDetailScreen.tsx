@@ -93,6 +93,7 @@ interface TaskDetailScreenProps {
   dwsReady?: boolean;
   onFetchTaskMeta?: (taskId: string, force?: boolean) => Promise<TaskRemoteMeta | null>;
   onEditTask?: (patch: TaskEditPatch) => Promise<void>;
+  onPostponeTask?: () => Promise<void>;
   onTogglePin?: () => Promise<void>;
   onToggleShelve?: () => Promise<void>;
   onReopenTask?: () => Promise<void>;
@@ -158,6 +159,7 @@ export function TaskDetailScreen({
   dwsReady = false,
   onFetchTaskMeta,
   onEditTask,
+  onPostponeTask,
   onTogglePin,
   onToggleShelve,
   onReopenTask,
@@ -1105,6 +1107,25 @@ export function TaskDetailScreen({
                               {(dueBadge?.label || task.due || '未设置').replace(/^截止\s+/, '')}
                             </Text>
                             <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                          </Pressable>
+                        )}
+
+                        {canDue && dueBadge?.tone === 'err' && onPostponeTask && (
+                          <Pressable
+                            disabled={!online || savingAttr}
+                            onPress={() => {
+                              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                              void onPostponeTask();
+                            }}
+                            style={[
+                              styles.attrPill,
+                              {
+                                backgroundColor: theme.errSoft,
+                                borderColor: theme.errBorder,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.attrVal, { color: theme.err, fontWeight: '700' }]}>顺延至今日</Text>
                           </Pressable>
                         )}
 
