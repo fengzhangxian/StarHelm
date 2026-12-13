@@ -60,9 +60,12 @@ interface TaskAttributeSheetProps {
   online: boolean;
   currentUserId?: string;
   currentUserName?: string;
+  aiSplitEnabled?: boolean;
   onClose: () => void;
   onSavePatch: (patch: TaskEditPatch) => Promise<void>;
   onOpenDingTalkReply: () => void;
+  onOpenSplit?: () => void;
+  onCloseTask?: () => void;
   onTogglePin: () => Promise<void>;
   onToggleShelve: () => Promise<void>;
   onReopenTask: () => Promise<void>;
@@ -81,9 +84,12 @@ export function TaskAttributeSheet({
   online,
   currentUserId,
   currentUserName,
+  aiSplitEnabled = false,
   onClose,
   onSavePatch,
   onOpenDingTalkReply,
+  onOpenSplit,
+  onCloseTask,
   onTogglePin,
   onToggleShelve,
   onReopenTask,
@@ -757,6 +763,38 @@ export function TaskAttributeSheet({
                 onOpenDingTalkReply();
               }}
             />
+            {aiSplitEnabled && task.st !== 'running' && onOpenSplit && (
+              <ActionRow
+                theme={theme}
+                icon="sparkles-outline"
+                label="AI 智能拆单"
+                disabled={!online}
+                onPress={() => {
+                  onClose();
+                  onOpenSplit();
+                }}
+              />
+            )}
+            {task.st !== 'done' && task.st !== 'running' && onCloseTask && (
+              <ActionRow
+                theme={theme}
+                icon="checkmark-done-outline"
+                label="标记完成"
+                disabled={!online || saving}
+                onPress={() => {
+                  Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
+                    { text: '取消', style: 'cancel' },
+                    {
+                      text: '标记完成',
+                      onPress: () => {
+                        onClose();
+                        onCloseTask();
+                      },
+                    },
+                  ]);
+                }}
+              />
+            )}
             <ActionRow
               theme={theme}
               icon="create-outline"

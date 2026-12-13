@@ -201,8 +201,10 @@ export function TaskDetailScreen({
   const isQueued = task.st === 'queued';
   const isReview = task.st === 'review';
   const isInbox = task.st === 'inbox';
+  const isFailed = task.st === 'failed';
+  const isShelved = task.st === 'shelved';
   const hasCP = Boolean(task.activeCheckpoint && !task.activeCheckpoint.resolvedAt);
-  const isDingTalkTask = Boolean(task.source === 'dingtalk_dida' || task.dingTalkAnchor);
+  const showPinnedActionBar = Boolean(hasCP || isReview || isRunning || isQueued || isInbox || isFailed || isShelved);
 
   const hasSummaryTab = Boolean(
     task.summary || task.verifyResult || task.caveats || task.latestProgress || task.lastError,
@@ -562,8 +564,8 @@ export function TaskDetailScreen({
         </View>
       </View>
 
-      {/* Pinned Single-Row Action Bar — collapses smoothly while scrolling down for immersive reading */}
-      {(hasCP || isInbox || task.st === 'failed' || isReview || isRunning || isQueued || task.st !== 'done' || isDingTalkTask) && (
+      {/* Pinned Single-Row Action Bar — strictly max 2 core actions per state; secondary actions live in ••• */}
+      {showPinnedActionBar && (
         <Animated.View
           pointerEvents={actionsHidden ? 'none' : 'auto'}
           style={[
@@ -585,55 +587,32 @@ export function TaskDetailScreen({
           ]}
         >
           <View style={styles.actions}>
-            {hasCP && (
-              <GlassButton
-                theme={theme}
-                variant="warn"
-                size="sm"
-                icon="hand-left-outline"
-                label="审批"
-                disabled={!online || busy}
-                onPress={onOpenCheckpoint}
-                style={{ flex: 1 }}
-              />
-            )}
-            {(isInbox || task.st === 'failed') && (
-              <GlassButton
-                theme={theme}
-                variant="primary"
-                size="sm"
-                icon="paper-plane-outline"
-                label="派发"
-                disabled={!online || busy}
-                onPress={onOpenDispatch}
-                style={{ flex: 1 }}
-              />
-            )}
-            {!isRunning && aiSplitEnabled && (
-              <GlassButton
-                theme={theme}
-                variant="glass"
-                size="sm"
-                icon="sparkles-outline"
-                label="AI拆单"
-                disabled={!online || busy}
-                onPress={onOpenSplit}
-                style={{ flex: 1 }}
-              />
-            )}
-            {!isRunning && (isDingTalkTask || (!aiSplitEnabled && !isReview && !isQueued && !hasCP)) && (
-              <GlassButton
-                theme={theme}
-                variant="glass"
-                size="sm"
-                icon="chatbox-ellipses-outline"
-                label="钉钉回复"
-                disabled={!online || busy}
-                onPress={() => setDtReplyOpen(true)}
-                style={{ flex: 1 }}
-              />
-            )}
-            {isReview && (
+            {hasCP ? (
+              <>
+                <GlassButton
+                  theme={theme}
+                  variant="warn"
+                  size="sm"
+                  icon="hand-left-outline"
+                  label="审批回复"
+                  disabled={!online || busy}
+                  onPress={onOpenCheckpoint}
+                  style={{ flex: 1.25 }}
+                />
+                {isRunning && (
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    icon="pause-circle-outline"
+                    label="停止本轮"
+                    disabled={!online || busy}
+                    onPress={onCancelTurn}
+                    style={{ flex: 1 }}
+                  />
+                )}
+              </>
+            ) : isReview ? (
               <>
                 <GlassButton
                   theme={theme}
@@ -643,7 +622,7 @@ export function TaskDetailScreen({
                   label="验收通过"
                   disabled={!online || busy}
                   onPress={onReviewAccept}
-                  style={{ flex: 1 }}
+                  style={{ flex: 1.25 }}
                 />
                 <GlassButton
                   theme={theme}
@@ -656,8 +635,7 @@ export function TaskDetailScreen({
                   style={{ flex: 1 }}
                 />
               </>
-            )}
-            {isRunning && (
+            ) : isRunning ? (
               <>
                 <GlassButton
                   theme={theme}
@@ -685,34 +663,86 @@ export function TaskDetailScreen({
                   style={{ flex: 1 }}
                 />
               </>
-            )}
-            {isQueued && (
+            ) : isQueued ? (
               <GlassButton
                 theme={theme}
                 variant="glass"
                 size="sm"
+                icon="arrow-undo-outline"
                 label="撤回排队"
                 disabled={!online || busy}
                 onPress={onWithdrawQueued}
                 style={{ flex: 1 }}
               />
-            )}
-            {task.st !== 'done' && !isRunning && (
-              <GlassButton
-                theme={theme}
-                variant="glass"
-                size="sm"
-                icon="checkmark-done-outline"
-                label="标记完成"
-                disabled={!online || busy}
-                onPress={() =>
-                  Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
-                    { text: '取消', style: 'cancel' },
-                    { text: '标记完成', onPress: onCloseTask },
-                  ])
-                }
-                style={{ flex: 1 }}
-              />
+            ) : isShelved ? (
+              <>
+                <GlassButton
+                  theme={theme}
+                  variant="primary"
+                  size="sm"
+                  icon="sunny-outline"
+                  label="恢复搁置"
+                  disabled={!online || busy}
+                  onPress={() => void onToggleShelve?.()}
+                  style={{ flex: 1.25 }}
+                />
+                <GlassButton
+                  theme={theme}
+                  variant="glass"
+                  size="sm"
+                  icon="checkmark-done-outline"
+                  label="标记完成"
+                  disabled={!online || busy}
+                  onPress={() =>
+                    Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
+                      { text: '取消', style: 'cancel' },
+                      { text: '标记完成', onPress: onCloseTask },
+                    ])
+                  }
+                  style={{ flex: 1 }}
+                />
+              </>
+            ) : (
+              <>
+                <GlassButton
+                  theme={theme}
+                  variant="primary"
+                  size="sm"
+                  icon="paper-plane-outline"
+                  label="派发"
+                  disabled={!online || busy}
+                  onPress={onOpenDispatch}
+                  style={{ flex: 1.25 }}
+                />
+                {aiSplitEnabled ? (
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    icon="sparkles-outline"
+                    label="AI拆单"
+                    disabled={!online || busy}
+                    onPress={onOpenSplit}
+                    style={{ flex: 1 }}
+                  />
+                ) : (
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    icon="checkmark-done-outline"
+                    label="标记完成"
+                    disabled={!online || busy}
+                    onPress={() =>
+                      Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
+                        { text: '取消', style: 'cancel' },
+                        { text: '标记完成', onPress: onCloseTask },
+                      ])
+                    }
+                    style={{ flex: 1 }}
+                  />
+                )}
+              </>
             )}
           </View>
 
@@ -1883,9 +1913,12 @@ export function TaskDetailScreen({
         online={online}
         currentUserId={currentUserId}
         currentUserName={currentUserName}
+        aiSplitEnabled={aiSplitEnabled}
         onClose={() => setAttrSheetMode(null)}
         onSavePatch={handleSaveAttrPatch}
         onOpenDingTalkReply={() => setDtReplyOpen(true)}
+        onOpenSplit={onOpenSplit}
+        onCloseTask={onCloseTask}
         onTogglePin={async () => {
           if (onTogglePin) await onTogglePin();
         }}
@@ -2104,7 +2137,7 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
   },
-  actions: { flexDirection: 'row', flexWrap: 'nowrap', gap: 7 },
+  actions: { flexDirection: 'row', flexWrap: 'nowrap', gap: 10 },
   reworkBox: { flexDirection: 'row', gap: 8, alignItems: 'center' },
   reworkInput: {
     flex: 1,
