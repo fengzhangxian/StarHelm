@@ -26,6 +26,7 @@
     requireConfirmCode: false,
     privacyPushMode: true,
     webhookPushUrl: '',
+    fcmServiceAccountPath: '',
   };
 
   function getConnectView(cfg) {
@@ -209,6 +210,7 @@
                     <strong>${esc(d.name || 'StarHelm 手机')}</strong>
                     <span class="cr-mono-chip">${esc(d.platform || 'mobile')}</span>
                     ${d.online ? '<span class="cr-pill is-ok">在线</span>' : ''}
+                    ${d.pushToken ? `<span class="cr-mono-chip" title="已注册离线推送通道">${esc(String(d.pushChannel || 'push').toUpperCase())}</span>` : ''}
                   </div>
                   <div class="conn-dev-sub">
                     <span>指纹 ${esc(String(d.fingerprint || '').slice(0, 12))}</span>
@@ -244,6 +246,10 @@
             <input type="text" class="native-input" id="setConnWebhook" value="${esc(cc.webhookPushUrl || '')}" placeholder="留空则仅走 APNs / FCM" />
           </div>
         </div>
+        <div class="s-field" style="margin-top:8px">
+          <label><span>FCM 服务账号 JSON 路径</span></label>
+          <input type="text" class="native-input" id="setConnFcmSa" value="${esc(cc.fcmServiceAccountPath || '')}" placeholder="留空自动读取 StarHelm/fcm-service-account.json" />
+        </div>
         <div class="conn-checks-grid">
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowLan"${cc.allowLan !== false ? ' checked' : ''} /><span>允许局域网直连</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowTs"${cc.allowTailscale !== false ? ' checked' : ''} /><span>允许 Tailscale 直连</span></label>
@@ -265,6 +271,7 @@
     if (document.getElementById('setConnPort')) cc.preferredPort = Math.max(1024, Math.min(65535, Number(val('setConnPort')) || 19876));
     if (document.getElementById('setConnRelayUrl')) cc.relayUrl = String(val('setConnRelayUrl') || '').trim().replace(/\/+$/, '');
     if (document.getElementById('setConnWebhook')) cc.webhookPushUrl = String(val('setConnWebhook') || '').trim();
+    if (document.getElementById('setConnFcmSa')) cc.fcmServiceAccountPath = String(val('setConnFcmSa') || '').trim();
     if (document.getElementById('setConnAllowLan')) cc.allowLan = Boolean(chk('setConnAllowLan'));
     if (document.getElementById('setConnAllowTs')) cc.allowTailscale = Boolean(chk('setConnAllowTs'));
     if (document.getElementById('setConnAllowRelay')) cc.allowRelay = Boolean(chk('setConnAllowRelay'));

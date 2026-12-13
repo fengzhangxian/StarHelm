@@ -20,7 +20,8 @@ RELAY_PUBLIC_URL=https://connect.starhelm.dev \
 - `RELAY_PUBLIC_URL`：对外访问基址（如 `https://connect.starhelm.dev`）
 - `RELAY_TLS_CERT` / `RELAY_TLS_KEY`：直出 TLS 时配置证书路径（走 Caddy/Nginx 反代时留空）
 - `APNS_KEY_PATH` / `APNS_KEY_ID` / `APNS_TEAM_ID` / `APNS_BUNDLE_ID`：可选 iOS APNs 推送配置
-- `FCM_SERVER_URL` / `FCM_BEARER`：可选 Android FCM v1 推送配置
+- `FCM_SERVICE_ACCOUNT_PATH`（或 `-fcm-service-account` / `FCM_SERVICE_ACCOUNT_JSON`）：推荐 Android FCM HTTP v1 服务账号 JSON，自动签发并缓存 OAuth2 Bearer Token（无需手动刷新）
+- `FCM_SERVER_URL` / `FCM_BEARER`：可选自定义 FCM HTTP v1 端点或静态 Bearer Token
 
 ## 健康探针
 

@@ -19,6 +19,9 @@ StarHelm.portable
 # Secrets & local IDE files
 .env
 .env.*
+google-services.json
+*service-account*.json
+*firebase-adminsdk*.json
 .vscode/
 .idea/
 .DS_Store

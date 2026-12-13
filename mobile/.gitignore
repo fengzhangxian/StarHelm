@@ -10,4 +10,7 @@ ios/
 *.key
 *.mobileprovision
 *.orig.*
+google-services.json
+*service-account*.json
+*firebase-adminsdk*.json
 .DS_Store

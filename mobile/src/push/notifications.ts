@@ -153,12 +153,23 @@ export async function registerPushTokenWithHost(
         status = req.status;
       }
       if (status === 'granted') {
-        const expTok = await Notifications.getExpoPushTokenAsync().catch(() => null);
-        if (expTok?.data) {
-          token = expTok.data;
-        } else {
+        if (Platform.OS === 'android') {
           const devTok = await Notifications.getDevicePushTokenAsync().catch(() => null);
-          if (devTok?.data) token = String(devTok.data);
+          if (devTok?.data) {
+            token = String(devTok.data);
+            channel = 'fcm';
+          } else {
+            const expTok = await Notifications.getExpoPushTokenAsync().catch(() => null);
+            if (expTok?.data) token = expTok.data;
+          }
+        } else {
+          const expTok = await Notifications.getExpoPushTokenAsync().catch(() => null);
+          if (expTok?.data) {
+            token = expTok.data;
+          } else {
+            const devTok = await Notifications.getDevicePushTokenAsync().catch(() => null);
+            if (devTok?.data) token = String(devTok.data);
+          }
         }
       }
     } catch {
@@ -184,15 +195,22 @@ export function subscribePushDeepLinks(
   onTarget: (target: PushDeepLinkTarget) => void,
 ): () => void {
   if (Platform.OS === 'web') return () => {};
-  const sub = Notifications.addNotificationResponseReceivedListener(resp => {
+  let lastHandledId = '';
+  const handleResp = (resp: Notifications.NotificationResponse | null | undefined) => {
+    if (!resp) return;
+    const id = String(resp.notification.request.identifier || '');
+    if (id && id === lastHandledId) return;
     const data = resp.notification.request.content.data as Partial<PushDeepLinkTarget> | undefined;
     if (data?.hostId && data?.targetType) {
+      if (id) lastHandledId = id;
       onTarget({
         hostId: String(data.hostId),
         targetType: data.targetType === 'codereview' ? 'codereview' : 'task',
         targetId: String(data.targetId || ''),
       });
     }
-  });
+  };
+  void Notifications.getLastNotificationResponseAsync().then(handleResp).catch(() => {});
+  const sub = Notifications.addNotificationResponseReceivedListener(handleResp);
   return () => sub.remove();
 }

@@ -21,8 +21,9 @@ type ConnectConfig struct {
 	AllowTailscale     bool   `json:"allowTailscale"`
 	AllowRelay         bool   `json:"allowRelay"`
 	RequireConfirmCode bool   `json:"requireConfirmCode"`
-	PrivacyPushMode    bool   `json:"privacyPushMode"`
-	WebhookPushURL     string `json:"webhookPushUrl,omitempty"` // optional Bark / DingTalk / ntfy fallback for domestic Android
+	PrivacyPushMode       bool   `json:"privacyPushMode"`
+	WebhookPushURL        string `json:"webhookPushUrl,omitempty"`        // optional Bark / DingTalk / ntfy fallback for domestic Android
+	FCMServiceAccountPath string `json:"fcmServiceAccountPath,omitempty"` // optional Firebase Admin SDK JSON path for direct desktop FCM v1 push
 }
 
 // DefaultConnectConfig returns safe defaults (OFF by default!).
@@ -55,6 +56,7 @@ func NormalizeConnectConfig(in *ConnectConfig) ConnectConfig {
 		out.PreferredPort = def.PreferredPort
 	}
 	out.WebhookPushURL = strings.TrimSpace(out.WebhookPushURL)
+	out.FCMServiceAccountPath = strings.TrimSpace(out.FCMServiceAccountPath)
 	return out
 }
 

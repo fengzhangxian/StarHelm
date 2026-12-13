@@ -33,19 +33,22 @@ func main() {
 	apnsBundle := flag.String("apns-bundle-id", envOr("APNS_BUNDLE_ID", ""), "optional iOS bundle ID")
 	apnsSandbox := flag.Bool("apns-sandbox", strings.EqualFold(envOr("APNS_SANDBOX", ""), "true"), "use Apple APNs sandbox endpoint")
 	fcmURL := flag.String("fcm-url", envOr("FCM_SERVER_URL", ""), "optional FCM v1 endpoint")
-	fcmBearer := flag.String("fcm-bearer", envOr("FCM_BEARER", ""), "optional FCM bearer token")
+	fcmBearer := flag.String("fcm-bearer", envOr("FCM_BEARER", ""), "optional static FCM bearer token")
+	fcmServiceAccount := flag.String("fcm-service-account", envOr("FCM_SERVICE_ACCOUNT_PATH", ""), "optional Firebase service account JSON path for FCM HTTP v1")
 	flag.Parse()
 
 	srv, err := relay.NewServer(relay.ServerConfig{
 		PublicBaseURL: *publicURL,
 		Push: relay.PushConfig{
-			APNsKeyPath:  *apnsKey,
-			APNsKeyID:    *apnsKeyID,
-			APNsTeamID:   *apnsTeamID,
-			APNsBundleID: *apnsBundle,
-			APNsSandbox:  *apnsSandbox,
-			FCMServerURL: *fcmURL,
-			FCMBearer:    *fcmBearer,
+			APNsKeyPath:           *apnsKey,
+			APNsKeyID:             *apnsKeyID,
+			APNsTeamID:            *apnsTeamID,
+			APNsBundleID:          *apnsBundle,
+			APNsSandbox:           *apnsSandbox,
+			FCMServerURL:          *fcmURL,
+			FCMBearer:             *fcmBearer,
+			FCMServiceAccountPath: *fcmServiceAccount,
+			FCMServiceAccountJSON: envOr("FCM_SERVICE_ACCOUNT_JSON", ""),
 		},
 	})
 	if err != nil {

@@ -1,9 +1,14 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ExpoConfig, ConfigContext } from 'expo/config';
 
-const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.132';
+const googleServicesPath = path.resolve(__dirname, 'google-services.json');
+const hasGoogleServices = fs.existsSync(googleServicesPath);
+
+const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.133';
 const androidVersionCode = (() => {
   const parsed = Number.parseInt(process.env.STARHELM_ANDROID_VERSION_CODE || '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1132;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1133;
 })();
 const iosBuildNumber =
   process.env.STARHELM_IOS_BUILD_NUMBER?.trim() || String(androidVersionCode);
@@ -59,6 +64,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   android: {
     package: 'dev.starhelm.mobile',
     versionCode: androidVersionCode,
+    ...(hasGoogleServices ? { googleServicesFile: './google-services.json' } : {}),
     edgeToEdgeEnabled: true,
     permissions: [
       'CAMERA',

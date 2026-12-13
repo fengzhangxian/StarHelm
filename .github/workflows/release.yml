@@ -203,8 +203,13 @@ jobs:
           EXPO_NO_TELEMETRY: '1'
           STARHELM_MOBILE_VERSION: ${{ steps.ver.outputs.version }}
           STARHELM_ANDROID_VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > google-services.json
+            echo "Injected mobile/google-services.json from repository secret"
+          fi
           npx expo prebuild --platform android --non-interactive
           test -f android/app/src/main/assets/mermaid.min.js
           cd android

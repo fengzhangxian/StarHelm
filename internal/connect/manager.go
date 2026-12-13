@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,6 +106,10 @@ type Manager struct {
 	nowFn   func() time.Time
 	replay  *connectproto.ReplayGuard
 	webhook *relay.PushDispatcher
+
+	fcmMu   sync.Mutex
+	fcmKey  string
+	fcmDisp *relay.PushDispatcher
 
 	mu               sync.RWMutex
 	running          bool
@@ -1673,6 +1678,74 @@ func (m *Manager) missedEventsSince(lastSeq uint64) ([]connectproto.MobileWSEven
 	return out, false
 }
 
+// resolveLocalFCMDispatcher loads and caches a desktop-local FCM HTTP v1 dispatcher from
+// Settings -> fcmServiceAccountPath, env FCM_SERVICE_ACCOUNT_PATH / FCM_SERVICE_ACCOUNT_JSON,
+// or the default %APPDATA%/StarHelm/fcm-service-account.json path when present.
+func (m *Manager) resolveLocalFCMDispatcher(cc domain.ConnectConfig) (*relay.PushDispatcher, string) {
+	if rawEnv := strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_JSON")); rawEnv != "" {
+		cacheKey := "env-json:" + strconv.Itoa(len(rawEnv))
+		m.fcmMu.Lock()
+		if m.fcmKey == cacheKey && m.fcmDisp != nil {
+			d := m.fcmDisp
+			m.fcmMu.Unlock()
+			return d, "env:FCM_SERVICE_ACCOUNT_JSON"
+		}
+		m.fcmMu.Unlock()
+
+		disp, err := relay.NewPushDispatcher(relay.PushConfig{FCMServiceAccountJSON: rawEnv})
+		if err != nil || !disp.FCMConfigured() {
+			return nil, ""
+		}
+		m.fcmMu.Lock()
+		m.fcmKey = cacheKey
+		m.fcmDisp = disp
+		m.fcmMu.Unlock()
+		return disp, "env:FCM_SERVICE_ACCOUNT_JSON"
+	}
+
+	candidate := strings.TrimSpace(cc.FCMServiceAccountPath)
+	if candidate == "" {
+		candidate = strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_PATH"))
+	}
+	if candidate == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+			defPath := filepath.Join(cfgDir, "StarHelm", "fcm-service-account.json")
+			if st, err := os.Stat(defPath); err == nil && !st.IsDir() {
+				candidate = defPath
+			}
+		}
+	}
+	if candidate == "" {
+		m.fcmMu.Lock()
+		m.fcmKey = ""
+		m.fcmDisp = nil
+		m.fcmMu.Unlock()
+		return nil, ""
+	}
+	st, err := os.Stat(candidate)
+	if err != nil || st.IsDir() {
+		return nil, ""
+	}
+	cacheKey := fmt.Sprintf("file:%s:%d:%d", candidate, st.Size(), st.ModTime().UnixNano())
+	m.fcmMu.Lock()
+	if m.fcmKey == cacheKey && m.fcmDisp != nil {
+		d := m.fcmDisp
+		m.fcmMu.Unlock()
+		return d, candidate
+	}
+	m.fcmMu.Unlock()
+
+	disp, err := relay.NewPushDispatcher(relay.PushConfig{FCMServiceAccountPath: candidate})
+	if err != nil || !disp.FCMConfigured() {
+		return nil, ""
+	}
+	m.fcmMu.Lock()
+	m.fcmKey = cacheKey
+	m.fcmDisp = disp
+	m.fcmMu.Unlock()
+	return disp, candidate
+}
+
 // DispatchPushEvent sends a privacy-masked offline push notification to paired devices when
 // a Checkpoint, Task completion/failure, or Code Review awaiting confirmation occurs.
 func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, targetID, rawTitle, rawBody string) {
@@ -1691,6 +1764,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	if err != nil || len(devices) == 0 {
 		return
 	}
+	fcmDisp, _ := m.resolveLocalFCMDispatcher(cc)
 
 	m.mu.RLock()
 	hostID := m.hostID
@@ -1746,9 +1820,17 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 			Title:       title,
 			Body:        body,
 		}
-		if dev.PushToken != "" {
-			data, _ := json.Marshal(req)
-			_ = m.sendRelayControl(connectproto.ControlMessage{Type: "push_dispatch", Data: data})
+		if strings.TrimSpace(dev.PushToken) != "" {
+			if strings.EqualFold(dev.PushChannel, "fcm") && fcmDisp != nil && fcmDisp.FCMConfigured() {
+				go func(d *relay.PushDispatcher, r connectproto.RelayPushDispatchRequest) {
+					pCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					_ = d.Dispatch(pCtx, r)
+				}(fcmDisp, req)
+			} else {
+				data, _ := json.Marshal(req)
+				_ = m.sendRelayControl(connectproto.ControlMessage{Type: "push_dispatch", Data: data})
+			}
 		} else if cc.WebhookPushURL != "" && m.webhook != nil {
 			req.PushChannel = "webhook"
 			go func(r connectproto.RelayPushDispatchRequest) {
@@ -1768,12 +1850,15 @@ type TestNotificationResult struct {
 	WSBroadcasted        bool   `json:"wsBroadcasted"`
 	PushTokenCount       int    `json:"pushTokenCount"`
 	WebhookConfigured    bool   `json:"webhookConfigured"`
+	FCMConfigured        bool   `json:"fcmConfigured"`
+	FCMDelivered         int    `json:"fcmDelivered"`
+	FCMError             string `json:"fcmError,omitempty"`
 	OfflinePushAttempted bool   `json:"offlinePushAttempted"`
 	Message              string `json:"message"`
 }
 
 // SendTestNotification broadcasts a live test notification to online mobile sessions over WebSocket
-// and also triggers offline push channels (push token / webhook) when configured.
+// and also triggers offline push channels (direct FCM v1 / relay push / webhook) when configured.
 func (m *Manager) SendTestNotification(ctx context.Context, title, body string) (TestNotificationResult, error) {
 	if m.store == nil {
 		return TestNotificationResult{}, errors.New("存储未就绪")
@@ -1805,6 +1890,8 @@ func (m *Manager) SendTestNotification(ctx context.Context, title, body string) 
 		}
 	}
 	webhookConfigured := strings.TrimSpace(cc.WebhookPushURL) != ""
+	fcmDisp, _ := m.resolveLocalFCMDispatcher(cc)
+	fcmConfigured := fcmDisp != nil && fcmDisp.FCMConfigured()
 
 	wsBroadcasted := false
 	if onlineCount > 0 {
@@ -1817,32 +1904,91 @@ func (m *Manager) SendTestNotification(ctx context.Context, title, body string) 
 	}
 
 	offlinePushAttempted := false
+	fcmDelivered := 0
+	var fcmErrMsg string
 	if pairedCount > 0 && (pushTokenCount > 0 || webhookConfigured) {
-		m.DispatchPushEvent(ctx, "test", "task", "", title, body)
-		offlinePushAttempted = true
+		devices, _ := m.store.ListPairedMobileDevices(ctx)
+		m.mu.RLock()
+		hostID := m.hostID
+		hostName := m.hostName
+		m.mu.RUnlock()
+
+		for _, dev := range devices {
+			req := connectproto.RelayPushDispatchRequest{
+				HostID:      hostID,
+				HostName:    hostName,
+				DeviceID:    dev.ID,
+				Platform:    dev.Platform,
+				PushChannel: dev.PushChannel,
+				PushToken:   dev.PushToken,
+				WebhookURL:  cc.WebhookPushURL,
+				EventType:   "test",
+				TargetType:  "task",
+				TargetID:    "",
+				Title:       title,
+				Body:        body,
+			}
+			if strings.TrimSpace(dev.PushToken) != "" {
+				offlinePushAttempted = true
+				if strings.EqualFold(dev.PushChannel, "fcm") && fcmConfigured {
+					pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					err := fcmDisp.Dispatch(pCtx, req)
+					cancel()
+					if err != nil {
+						if fcmErrMsg == "" {
+							fcmErrMsg = err.Error()
+						}
+					} else {
+						fcmDelivered++
+					}
+				} else {
+					data, _ := json.Marshal(req)
+					_ = m.sendRelayControl(connectproto.ControlMessage{Type: "push_dispatch", Data: data})
+				}
+			} else if webhookConfigured && m.webhook != nil {
+				offlinePushAttempted = true
+				req.PushChannel = "webhook"
+				go func(r connectproto.RelayPushDispatchRequest) {
+					pCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer cancel()
+					_ = m.webhook.Dispatch(pCtx, r)
+				}(req)
+			}
+		}
 	}
 
 	var msg string
 	switch {
+	case wsBroadcasted && fcmDelivered > 0:
+		msg = fmt.Sprintf("已向 %d 台在线手机发送弹窗测试，并通过 FCM 成功推送 %d 台设备", onlineCount, fcmDelivered)
+	case wsBroadcasted && fcmErrMsg != "":
+		msg = fmt.Sprintf("已向 %d 台在线手机发送弹窗测试，但 FCM 推送失败：%s", onlineCount, fcmErrMsg)
 	case wsBroadcasted && offlinePushAttempted:
 		msg = fmt.Sprintf("已向 %d 台在线手机发送弹窗测试，并触发离线推送通道", onlineCount)
 	case wsBroadcasted:
 		msg = fmt.Sprintf("已向 %d 台在线手机发送通知弹窗测试", onlineCount)
+	case fcmDelivered > 0:
+		msg = fmt.Sprintf("当前无在线手机，已通过 FCM 成功推送 %d 台设备", fcmDelivered)
+	case fcmErrMsg != "":
+		msg = fmt.Sprintf("FCM 推送失败：%s", fcmErrMsg)
 	case offlinePushAttempted:
 		msg = "当前无在线手机，已通过离线推送通道发送测试通知"
 	case pairedCount == 0:
 		msg = "暂无已配对手机，请先扫码配对"
 	default:
-		msg = "当前没有在线手机，且未配置离线推送（请先在手机打开星舵保持在线，或在下方填写 Webhook 推送地址）"
+		msg = "当前没有在线手机，且未配置离线推送（请先在手机打开星舵保持在线，或在下方配置 FCM / Webhook 推送）"
 	}
 
 	return TestNotificationResult{
-		OK:                   wsBroadcasted || offlinePushAttempted,
+		OK:                   wsBroadcasted || fcmDelivered > 0 || (offlinePushAttempted && fcmErrMsg == ""),
 		OnlineDevices:        onlineCount,
 		PairedDevices:        pairedCount,
 		WSBroadcasted:        wsBroadcasted,
 		PushTokenCount:       pushTokenCount,
 		WebhookConfigured:    webhookConfigured,
+		FCMConfigured:        fcmConfigured,
+		FCMDelivered:         fcmDelivered,
+		FCMError:             fcmErrMsg,
 		OfflinePushAttempted: offlinePushAttempted,
 		Message:              msg,
 	}, nil

@@ -15894,6 +15894,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       requireConfirmCode: Boolean(cc.requireConfirmCode),
       privacyPushMode: cc.privacyPushMode !== false,
       webhookPushUrl: String(cc.webhookPushUrl || '').trim(),
+      fcmServiceAccountPath: String(cc.fcmServiceAccountPath || '').trim(),
     };
     // Normalize codeReview sub-config defaults so viewing Settings -> 代码评审 never causes false dirty state
     const cr = (d.codeReview && typeof d.codeReview === 'object') ? d.codeReview : {};
