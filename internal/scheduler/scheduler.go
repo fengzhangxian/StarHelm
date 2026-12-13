@@ -130,6 +130,7 @@ type Scheduler struct {
 	relBackfilledTasks   sync.Map // taskID -> true once legacy deploy backfill has been attempted
 	relDurMu             sync.Mutex
 	dtWorker             *dingTalkWorker
+	splitQueue           *splitJobManager
 	bgCtx                context.Context
 	lastSmartRec         *domain.SmartRecommendResult
 	inspectDesktopFn     func(context.Context, domain.StationID, string, string) (agents.DesktopSessionInfo, error)
@@ -218,6 +219,7 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 	}
 	s.hasPendingTaskSchedules.Store(true)
 	s.dtWorker = newDingTalkWorker(s)
+	s.splitQueue = newSplitJobManager(s)
 	return s
 }
 
@@ -5861,6 +5863,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		YunxiaoUserName:   yxUName,
 		CodeReviewStats:   crStats,
 		ConnectStatus:     connStatus,
+		SplitJobs:         s.ListSplitJobSummaries(),
 		StateVersion:      snapVer,
 	}, nil
 }
@@ -10339,6 +10342,7 @@ func (s *Scheduler) ArchiveTask(ctx context.Context, taskID string) error {
 	if err := s.archiveTaskQuiet(ctx, taskID); err != nil {
 		return err
 	}
+	s.DismissSplitJob(taskID)
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return nil
@@ -10518,6 +10522,7 @@ func (s *Scheduler) cleanupReferencesAfterDelete(ctx context.Context, deletedTas
 			continue
 		}
 		deletedSet[dt.ID] = struct{}{}
+		s.DismissSplitJob(dt.ID)
 		if dt.Source == domain.SourceDingTalkDida || dt.DingTalkAnchor != "" {
 			hasDingTalk = true
 		}

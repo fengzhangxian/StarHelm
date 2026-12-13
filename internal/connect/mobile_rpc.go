@@ -55,12 +55,22 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.previewLocalImage":     true,
 	"mobile.previewInlineImage":    true,
 	"mobile.previewSourceMedia":    true,
-	"mobile.prepareTaskSplit":      true,
-	"mobile.splitTaskProposal":     true,
-	"mobile.applyTaskSplit":        true,
-	"mobile.refreshSplitChildren":  true,
-	"mobile.retrySplitChildYunxiao": true,
-	"mobile.removeSplitChild":      true,
+	"mobile.prepareTaskSplit":        true,
+	"mobile.splitTaskProposal":       true,
+	"mobile.applyTaskSplit":          true,
+	"mobile.listSplitJobs":           true,
+	"mobile.getSplitJob":             true,
+	"mobile.startSplitJob":           true,
+	"mobile.batchStartSplitJobs":     true,
+	"mobile.cancelSplitJob":          true,
+	"mobile.retrySplitJob":           true,
+	"mobile.dismissSplitJob":         true,
+	"mobile.clearFinishedSplitJobs":  true,
+	"mobile.updateSplitJobDraft":     true,
+	"mobile.applySplitJob":           true,
+	"mobile.refreshSplitChildren":    true,
+	"mobile.retrySplitChildYunxiao":  true,
+	"mobile.removeSplitChild":        true,
 	"mobile.saveSplitProjectRules":   true,
 	"mobile.setTaskSplitReviewed":    true,
 	"mobile.clearSplitRoleAssignee":  true,
@@ -99,6 +109,7 @@ type MobileTaskSummary struct {
 	CheckpointTitle string            `json:"checkpointTitle,omitempty"`
 	SplitCount      int               `json:"splitCount,omitempty"`
 	SplitReviewed   bool              `json:"splitReviewed,omitempty"`
+	IsSplitChild    bool              `json:"isSplitChild,omitempty"`
 	UpdatedAt       time.Time         `json:"updatedAt"`
 	CreatedAt       time.Time         `json:"createdAt"`
 }
@@ -205,7 +216,10 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.triggerCodeReview", "mobile.rerunCodeReview", "mobile.saveCodeReviewDraft", "mobile.submitCodeReview":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
-	case "mobile.prepareTaskSplit", "mobile.splitTaskProposal", "mobile.adviseCheckpoint":
+	case "mobile.prepareTaskSplit", "mobile.splitTaskProposal", "mobile.adviseCheckpoint",
+		"mobile.listSplitJobs", "mobile.getSplitJob", "mobile.startSplitJob", "mobile.batchStartSplitJobs",
+		"mobile.cancelSplitJob", "mobile.retrySplitJob", "mobile.dismissSplitJob",
+		"mobile.clearFinishedSplitJobs", "mobile.updateSplitJobDraft", "mobile.applySplitJob":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.listAutomations", "mobile.listAutomationTemplates", "mobile.saveAutomation",
@@ -529,12 +543,35 @@ func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.Mobile
 	if err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
 	}
+	splitChildLocalIDs := make(map[string]bool)
+	splitChildYxIDs := make(map[string]bool)
+	for _, t := range snap.Tasks {
+		for _, ch := range t.SplitChildren {
+			if id := strings.TrimSpace(ch.LocalTaskID); id != "" {
+				splitChildLocalIDs[id] = true
+			}
+			if yxID := strings.TrimSpace(ch.YunxiaoID); yxID != "" {
+				splitChildYxIDs[yxID] = true
+			}
+		}
+	}
 	items := make([]MobileTaskSummary, 0, len(snap.Tasks))
 	for _, t := range snap.Tasks {
 		if t.ManuallyArchived {
 			continue
 		}
-		items = append(items, projectMobileTaskSummary(t))
+		sm := projectMobileTaskSummary(t)
+		if splitChildLocalIDs[t.ID] || (t.ExternalID != "" && splitChildYxIDs[t.ExternalID]) {
+			sm.IsSplitChild = true
+		} else {
+			for _, f := range t.Fields {
+				if (f.Key == "父需求" || f.Key == "拆分自") && strings.TrimSpace(f.Value) != "" {
+					sm.IsSplitChild = true
+					break
+				}
+			}
+		}
+		items = append(items, sm)
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		if !items[i].UpdatedAt.Equal(items[j].UpdatedAt) {

@@ -51,6 +51,7 @@ interface TaskDetailScreenProps {
   onLoadScreen: () => void;
   onOpenDispatch: () => void;
   onOpenSplit: () => void;
+  aiSplitEnabled?: boolean;
   onRefreshSplitChildren: () => void;
   onRetrySplitChild: (childId: string) => void;
   onRemoveSplitChild: (childId: string) => void;
@@ -91,6 +92,7 @@ export function TaskDetailScreen({
   onLoadScreen,
   onOpenDispatch,
   onOpenSplit,
+  aiSplitEnabled = false,
   onRefreshSplitChildren,
   onRetrySplitChild,
   onRemoveSplitChild,
@@ -403,7 +405,7 @@ export function TaskDetailScreen({
                 style={{ flex: 1 }}
               />
             )}
-            {!isRunning && (
+            {!isRunning && aiSplitEnabled && (
               <GlassButton
                 theme={theme}
                 variant="glass"
@@ -760,8 +762,8 @@ export function TaskDetailScreen({
 
                   {task.splitReviewed && !(task.splitChildren && task.splitChildren.length > 0) && (
                     <Pressable
-                      onPress={onOpenSplit}
-                      disabled={!online}
+                      onPress={aiSplitEnabled ? onOpenSplit : undefined}
+                      disabled={!online || !aiSplitEnabled}
                       style={[
                         styles.splitReviewedBar,
                         { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
@@ -771,7 +773,9 @@ export function TaskDetailScreen({
                       <Text style={{ flex: 1, color: theme.ok, fontSize: 12, fontWeight: '600' }}>
                         已评估不拆{task.splitReviewNote ? ` · ${task.splitReviewNote}` : ''}
                       </Text>
-                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>管理</Text>
+                      {aiSplitEnabled && (
+                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>管理</Text>
+                      )}
                     </Pressable>
                   )}
                 </View>
@@ -806,14 +810,16 @@ export function TaskDetailScreen({
                                 </Text>
                               </Pressable>
                             )}
-                            <Pressable
-                              disabled={!online}
-                              onPress={onOpenSplit}
-                              style={[styles.splitMiniBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
-                            >
-                              <Ionicons name="sparkles-outline" size={12} color={theme.accent} />
-                              <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>继续拆</Text>
-                            </Pressable>
+                            {aiSplitEnabled && (
+                              <Pressable
+                                disabled={!online}
+                                onPress={onOpenSplit}
+                                style={[styles.splitMiniBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+                              >
+                                <Ionicons name="sparkles-outline" size={12} color={theme.accent} />
+                                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>继续拆</Text>
+                              </Pressable>
+                            )}
                           </View>
                         </View>
 

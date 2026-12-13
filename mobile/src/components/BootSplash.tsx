@@ -42,6 +42,8 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
 
   const mountedAtRef = useRef(Date.now());
   const dismissedRef = useRef(false);
+  const onFinishRef = useRef(onFinish);
+  onFinishRef.current = onFinish;
 
   // Continuous ambient GPU-accelerated orbital & pulse animations
   useEffect(() => {
@@ -150,13 +152,13 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
           easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }).start(() => {
-          onFinish();
+          onFinishRef.current();
         });
       });
     }, minWait);
 
     return () => clearTimeout(t1);
-  }, [ready, onFinish]);
+  }, [ready]);
 
   const outerDeg = outerSpin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
   const midDeg = midSpin.interpolate({ inputRange: [0, 1], outputRange: ['360deg', '0deg'] });

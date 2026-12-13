@@ -32,6 +32,7 @@ import {
 import { formatBytes, getInstalledAppVersion, RELEASES_PAGE_URL } from '../utils/updater';
 import type {
   ConnectionSnapshot,
+  MobileFeaturePrefs,
   NotificationPrefs,
   PairedHostRecord,
   ThemePreference,
@@ -40,12 +41,14 @@ import type {
   UpdatePrefs,
 } from '../types';
 
-type SettingsSubpage = 'connection' | 'notifications' | 'theme' | 'typography' | 'about';
+type SettingsSubpage = 'connection' | 'notifications' | 'features' | 'theme' | 'typography' | 'about';
 
 interface SettingsScreenProps {
   theme: ThemePalette;
   themePref: ThemePreference;
   typography: TypographyPrefs;
+  featurePrefs: MobileFeaturePrefs;
+  hostCodeReviewAvailable?: boolean;
   updatePrefs: UpdatePrefs;
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
@@ -57,6 +60,7 @@ interface SettingsScreenProps {
   devicePubFingerprint: string;
   onChangeTheme: (v: ThemePreference) => void;
   onChangeTypography: (next: TypographyPrefs) => void;
+  onChangeFeaturePrefs: (next: MobileFeaturePrefs) => void;
   onChangeUpdatePrefs: (next: UpdatePrefs) => void;
   onCheckUpdate: () => void;
   onOpenUpdateModal: () => void;
@@ -84,6 +88,7 @@ const SUBPAGE_META: Record<
 > = {
   connection: { title: '连接与电脑管理', icon: 'laptop-outline' },
   notifications: { title: '推送通知与免打扰', icon: 'notifications-outline' },
+  features: { title: '功能入口', icon: 'apps-outline' },
   theme: { title: '主题与外观', icon: 'color-palette-outline' },
   typography: { title: '字体与排版', icon: 'text-outline' },
   about: { title: '软件更新与关于', icon: 'shield-checkmark-outline' },
@@ -129,6 +134,22 @@ const SEARCHABLE_SETTINGS: SearchableSettingItem[] = [
     title: '夜间免打扰时段',
     groupLabel: '推送通知与免打扰',
     keywords: '免打扰 夜间 勿扰 时段 静音 dnd',
+  },
+  {
+    id: 'feat-split',
+    subpage: 'features',
+    icon: 'sparkles-outline',
+    title: 'AI 智能拆单入口',
+    groupLabel: '功能入口',
+    keywords: '拆单 ai拆单 批量拆单 拆解 入口 导航 开关 split',
+  },
+  {
+    id: 'feat-codereview',
+    subpage: 'features',
+    icon: 'git-pull-request-outline',
+    title: '代码评审入口',
+    groupLabel: '功能入口',
+    keywords: '评审 代码评审 cr mr 入口 导航 开关 codereview',
   },
   {
     id: 'theme-all',
@@ -345,6 +366,8 @@ export function SettingsScreen({
   theme,
   themePref,
   typography,
+  featurePrefs,
+  hostCodeReviewAvailable = false,
   updatePrefs,
   updateInfo,
   checkingUpdate,
@@ -356,6 +379,7 @@ export function SettingsScreen({
   devicePubFingerprint,
   onChangeTheme,
   onChangeTypography,
+  onChangeFeaturePrefs,
   onChangeUpdatePrefs,
   onCheckUpdate,
   onOpenUpdateModal,
@@ -696,6 +720,49 @@ export function SettingsScreen({
                 </View>
               </GlassSurface>
             </>
+          )}
+
+          {activeSubpage === 'features' && (
+            <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <View style={styles.cardInner}>
+                <View style={styles.swRow}>
+                  <View style={{ flex: 1, paddingRight: 12 }}>
+                    <Text style={[styles.swLbl, { color: theme.text1 }]}>AI 智能拆单</Text>
+                    <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
+                      开启后在底栏和任务详情显示拆单入口
+                    </Text>
+                  </View>
+                  <GlassSwitch
+                    theme={theme}
+                    value={featurePrefs.aiSplitEnabled}
+                    onValueChange={v => onChangeFeaturePrefs({ ...featurePrefs, aiSplitEnabled: v })}
+                  />
+                </View>
+
+                <View style={[styles.swRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, paddingTop: 12 }]}>
+                  <View style={{ flex: 1, paddingRight: 12 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text style={[styles.swLbl, { color: theme.text1 }]}>代码评审</Text>
+                      {featurePrefs.codeReviewEnabled && !hostCodeReviewAvailable && (
+                        <View style={{ paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: 999, backgroundColor: theme.warnSoft }}>
+                          <Text style={{ color: theme.warn, fontSize: 10.5, fontWeight: '600' }}>桌面端未启用</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
+                      {hostCodeReviewAvailable
+                        ? '开启后在底栏显示「评审」入口'
+                        : '开启后在底栏显示「评审」入口（需桌面端同步启用）'}
+                    </Text>
+                  </View>
+                  <GlassSwitch
+                    theme={theme}
+                    value={featurePrefs.codeReviewEnabled}
+                    onValueChange={v => onChangeFeaturePrefs({ ...featurePrefs, codeReviewEnabled: v })}
+                  />
+                </View>
+              </View>
+            </GlassSurface>
           )}
 
           {activeSubpage === 'theme' && (
@@ -1153,7 +1220,24 @@ export function SettingsScreen({
                     iconColor={theme.warn}
                     title="推送通知与免打扰"
                     value={notifSummary}
+                    showDivider
                     onPress={() => openSubpage('notifications')}
+                  />
+                  <MenuRow
+                    theme={theme}
+                    icon="apps-outline"
+                    iconBg={theme.accentSoft}
+                    iconColor={theme.accent}
+                    title="功能入口"
+                    value={
+                      [
+                        featurePrefs.aiSplitEnabled ? '拆单' : '',
+                        featurePrefs.codeReviewEnabled ? '评审' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || '默认精简'
+                    }
+                    onPress={() => openSubpage('features')}
                   />
                 </View>
               </GlassSurface>

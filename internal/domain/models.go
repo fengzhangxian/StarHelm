@@ -871,6 +871,7 @@ type Snapshot struct {
 	YunxiaoUserName   string                  `json:"yunxiaoUserName,omitempty"`
 	CodeReviewStats   *CodeReviewSummaryStats `json:"codeReviewStats,omitempty"`
 	ConnectStatus     *ConnectStatus          `json:"connectStatus,omitempty"`
+	SplitJobs         []SplitJobSummary       `json:"splitJobs"`
 	StateVersion      uint64                  `json:"stateVersion"`
 }
 
@@ -1468,7 +1469,13 @@ type SplitRoleAssignee struct {
 	Name string `json:"name"`
 }
 
-// YunxiaoWorkitemTypeOption describes an available child work item type on Yunxiao (e.g. Task or Req).
+// YunxiaoProjectOption describes an available Yunxiao target project for creating split work items.
+type YunxiaoProjectOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// YunxiaoWorkitemTypeOption describes an available child work item type on Yunxiao (e.g. Task, Req, or Bug).
 type YunxiaoWorkitemTypeOption struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -1490,10 +1497,11 @@ type SplitChildRecord struct {
 	OwnerScope        string     `json:"ownerScope"`                   // "self" | "other"
 	AssigneeID        string     `json:"assigneeId,omitempty"`
 	AssigneeName      string     `json:"assigneeName,omitempty"`
-	WorkitemCategory  string     `json:"workitemCategory,omitempty"`   // "Task" | "Req"
+	WorkitemCategory  string     `json:"workitemCategory,omitempty"`   // "Task" | "Req" | "Bug"
 	WorkitemTypeID    string     `json:"workitemTypeId,omitempty"`
 	WorkitemTypeName  string     `json:"workitemTypeName,omitempty"`
 	YunxiaoOrgID      string     `json:"yunxiaoOrgId,omitempty"`
+	YunxiaoProjectID  string     `json:"yunxiaoProjectId,omitempty"`
 	YunxiaoID         string     `json:"yunxiaoId,omitempty"`
 	YunxiaoSerial     string     `json:"yunxiaoSerial,omitempty"`
 	YunxiaoURL        string     `json:"yunxiaoUrl,omitempty"`
@@ -1525,9 +1533,10 @@ type SubtaskSplitItem struct {
 	AssigneeName     string `json:"assigneeName,omitempty"`
 	CreateYunxiao    bool   `json:"createYunxiao,omitempty"`    // materialize as Yunxiao work item linked to original requirement
 	CreateLocalTask  *bool  `json:"createLocalTask,omitempty"`  // materialize in user's own local inbox (nil => legacy default true unless collaboration other)
-	WorkitemCategory string `json:"workitemCategory,omitempty"` // "Task" (default) | "Req"
+	WorkitemCategory string `json:"workitemCategory,omitempty"` // "Task" (default) | "Req" | "Bug"
 	WorkitemTypeID   string `json:"workitemTypeId,omitempty"`
 	WorkitemTypeName string `json:"workitemTypeName,omitempty"`
+	YunxiaoProjectID string `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (useful for non-Yunxiao tasks)
 }
 
 // SplitRefFile describes an auto-discovered or user-attached local reference file/screenshot for task splitting.
@@ -1568,6 +1577,7 @@ type SplitProposalOptions struct {
 	SubAgent          string              `json:"subAgent,omitempty"`        // optional sub-agent override for host stations ("orca" | "t3code")
 	Model             string              `json:"model,omitempty"`           // optional model override for the selected station
 	Effort            string              `json:"effort,omitempty"`          // optional reasoning effort ("low" | "medium" | "high")
+	YunxiaoProjectID  string              `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (for non-Yunxiao tasks)
 }
 
 // SubtaskSplitProposal holds an AI-generated split plan for a coarse task or product requirement.
@@ -1594,12 +1604,14 @@ type SubtaskSplitProposal struct {
 	YunxiaoOrgID       string                         `json:"yunxiaoOrgId,omitempty"`
 	YunxiaoProjectID   string                         `json:"yunxiaoProjectId,omitempty"`
 	YunxiaoProjectName string                         `json:"yunxiaoProjectName,omitempty"`
+	YunxiaoProjects    []YunxiaoProjectOption         `json:"yunxiaoProjects,omitempty"`
 	CurrentUserID      string                         `json:"currentUserId,omitempty"`
 	CurrentUserName    string                         `json:"currentUserName,omitempty"`
 	Members            []TaskMemberOption             `json:"members,omitempty"`
 	WorkitemTypes      []YunxiaoWorkitemTypeOption    `json:"workitemTypes,omitempty"`
 	DefaultTaskTypeID  string                         `json:"defaultTaskTypeId,omitempty"`
 	DefaultReqTypeID   string                         `json:"defaultReqTypeId,omitempty"`
+	DefaultBugTypeID   string                         `json:"defaultBugTypeId,omitempty"`
 	SavedRoleAssignees map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
 }
 
@@ -1610,6 +1622,106 @@ type ApplyTaskSplitResult struct {
 	YunxiaoCreated int                `json:"yunxiaoCreated"`
 	YunxiaoFailed  int                `json:"yunxiaoFailed"`
 	Warnings       []string           `json:"warnings,omitempty"`
+}
+
+// SplitJobStatus describes the lifecycle of an asynchronous multi-task AI split job.
+type SplitJobStatus string
+
+const (
+	SplitJobQueued    SplitJobStatus = "queued"
+	SplitJobPreparing SplitJobStatus = "preparing"
+	SplitJobAnalyzing SplitJobStatus = "analyzing"
+	SplitJobReady     SplitJobStatus = "ready"
+	SplitJobApplying  SplitJobStatus = "applying"
+	SplitJobDone      SplitJobStatus = "done"
+	SplitJobFailed    SplitJobStatus = "failed"
+	SplitJobCancelled SplitJobStatus = "cancelled"
+)
+
+// SplitRoundSnapshot records one full completed split round for quick rollback/comparison in the split workbench.
+type SplitRoundSnapshot struct {
+	Round     int                   `json:"round"`
+	Prompt    string                `json:"prompt,omitempty"`
+	Proposal  *SubtaskSplitProposal `json:"proposal,omitempty"`
+	Items     []SubtaskSplitItem    `json:"items,omitempty"`
+	CreatedAt time.Time             `json:"createdAt"`
+}
+
+// SplitJob tracks a background/continuous AI split session for one task (shared across desktop & mobile).
+type SplitJob struct {
+	TaskID            string                `json:"taskId"`
+	TaskTitle         string                `json:"taskTitle"`
+	Source            SourceKind            `json:"source,omitempty"`
+	SourceLabel       string                `json:"sourceLabel,omitempty"`
+	SourceProject     string                `json:"sourceProject,omitempty"`
+	Status            SplitJobStatus        `json:"status"`
+	Stage             string                `json:"stage,omitempty"`
+	Round             int                   `json:"round"`
+	Mode              string                `json:"mode,omitempty"`
+	Options           SplitProposalOptions  `json:"options"`
+	Proposal          *SubtaskSplitProposal `json:"proposal,omitempty"`
+	DraftItems        []SubtaskSplitItem    `json:"draftItems,omitempty"`
+	History           []SplitRoundSnapshot  `json:"history,omitempty"`
+	Files             []SplitRefFile        `json:"files,omitempty"`
+	RemovedFilePaths  []string              `json:"removedFilePaths,omitempty"`
+	ProjectRuleKey    string                `json:"projectRuleKey,omitempty"`
+	ProjectRulesDraft string                `json:"projectRulesDraft,omitempty"`
+	ApplyResult       *ApplyTaskSplitResult `json:"applyResult,omitempty"`
+	Engine            string                `json:"engine,omitempty"`
+	Error             string                `json:"error,omitempty"`
+	Notice            string                `json:"notice,omitempty"`
+	CreatedAt         time.Time             `json:"createdAt"`
+	StartedAt         *time.Time            `json:"startedAt,omitempty"`
+	UpdatedAt         time.Time             `json:"updatedAt"`
+	FinishedAt        *time.Time            `json:"finishedAt,omitempty"`
+}
+
+// SplitJobSummary is a compact progress projection pushed in real time via events & snapshots.
+type SplitJobSummary struct {
+	TaskID         string         `json:"taskId"`
+	TaskTitle      string         `json:"taskTitle"`
+	Source         SourceKind     `json:"source,omitempty"`
+	SourceLabel    string         `json:"sourceLabel,omitempty"`
+	SourceProject  string         `json:"sourceProject,omitempty"`
+	Status         SplitJobStatus `json:"status"`
+	Stage          string         `json:"stage,omitempty"`
+	Round          int            `json:"round"`
+	Mode           string         `json:"mode,omitempty"`
+	ItemCount      int            `json:"itemCount"`
+	SelfOnly       bool           `json:"selfOnly,omitempty"`
+	Engine         string         `json:"engine,omitempty"`
+	Error          string         `json:"error,omitempty"`
+	Notice         string         `json:"notice,omitempty"`
+	YunxiaoCreated int            `json:"yunxiaoCreated,omitempty"`
+	YunxiaoFailed  int            `json:"yunxiaoFailed,omitempty"`
+	LocalCreated   int            `json:"localCreated,omitempty"`
+	CreatedAt      time.Time      `json:"createdAt"`
+	StartedAt      *time.Time     `json:"startedAt,omitempty"`
+	UpdatedAt      time.Time      `json:"updatedAt"`
+	FinishedAt     *time.Time     `json:"finishedAt,omitempty"`
+}
+
+// SplitJobDraftPatch saves client-side edits to a split job's draft items/config without launching a run.
+type SplitJobDraftPatch struct {
+	Mode              string               `json:"mode,omitempty"`
+	Options           *SplitProposalOptions `json:"options,omitempty"`
+	DraftItems        []SubtaskSplitItem   `json:"draftItems,omitempty"`
+	HasDraftItems     bool                 `json:"hasDraftItems,omitempty"`
+	Proposal          *SubtaskSplitProposal `json:"proposal,omitempty"`
+	History           []SplitRoundSnapshot `json:"history,omitempty"`
+	HasHistory        bool                 `json:"hasHistory,omitempty"`
+	Files             []SplitRefFile       `json:"files,omitempty"`
+	HasFiles          bool                 `json:"hasFiles,omitempty"`
+	RemovedFilePaths  []string             `json:"removedFilePaths,omitempty"`
+	ProjectRuleKey    string               `json:"projectRuleKey,omitempty"`
+	ProjectRulesDraft string               `json:"projectRulesDraft,omitempty"`
+}
+
+// BatchSplitStartResult reports the outcome of launching multiple split jobs at once.
+type BatchSplitStartResult struct {
+	Started []SplitJobSummary `json:"started"`
+	Skipped []string          `json:"skipped,omitempty"`
+	Errors  map[string]string `json:"errors,omitempty"`
 }
 
 // CheckpointAdvice gives a concise AI recommendation & risk assessment inside the checkpoint modal (#2).

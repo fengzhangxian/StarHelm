@@ -259,36 +259,47 @@ export function resolveSplitTypeForCat(
   cat: string,
 ): { id: string; name: string } {
   const types = Array.isArray(proposal?.workitemTypes) ? proposal.workitemTypes : [];
-  const want = cat === 'Req' ? 'Req' : 'Task';
+  const want = cat === 'Req' ? 'Req' : cat === 'Bug' ? 'Bug' : 'Task';
   if (want === 'Req' && proposal?.defaultReqTypeId) {
     const m = types.find(x => x.id === proposal.defaultReqTypeId);
     return { id: proposal.defaultReqTypeId, name: m?.name || '需求' };
+  }
+  if (want === 'Bug' && proposal?.defaultBugTypeId) {
+    const m = types.find(x => x.id === proposal.defaultBugTypeId);
+    return { id: proposal.defaultBugTypeId, name: m?.name || '缺陷' };
   }
   if (want === 'Task' && proposal?.defaultTaskTypeId) {
     const m = types.find(x => x.id === proposal.defaultTaskTypeId);
     return { id: proposal.defaultTaskTypeId, name: m?.name || '任务' };
   }
   const found = types.find(x => x.category === want);
-  return found ? { id: found.id, name: found.name } : { id: '', name: want === 'Req' ? '需求' : '任务' };
+  return found
+    ? { id: found.id, name: found.name }
+    : { id: '', name: want === 'Req' ? '需求' : want === 'Bug' ? '缺陷' : '任务' };
 }
 
 export function normalizeApplySplitItems(
   items: SubtaskSplitItem[],
   proposal: SubtaskSplitProposal | null,
+  yunxiaoProjectId = '',
 ): SubtaskSplitItem[] {
   const idxMap = new Map<number, number>();
   const validItems: SubtaskSplitItem[] = [];
+  const fallbackProj = yunxiaoProjectId || proposal?.yunxiaoProjectId || '';
   items.forEach((it, origIdx) => {
     const title = String(it.title || '').trim();
     if (!title) return;
     idxMap.set(origIdx, validItems.length);
-    const wt = resolveSplitTypeForCat(proposal, it.workitemCategory || 'Task');
+    const cat = it.workitemCategory === 'Req' ? 'Req' : it.workitemCategory === 'Bug' ? 'Bug' : 'Task';
+    const wt = resolveSplitTypeForCat(proposal, cat);
     validItems.push({
       ...it,
       title,
+      workitemCategory: cat,
       yunxiaoDescription: String(it.yunxiaoDescription || '').trim(),
       workitemTypeId: it.workitemTypeId || wt.id,
       workitemTypeName: it.workitemTypeName || wt.name,
+      yunxiaoProjectId: it.yunxiaoProjectId || fallbackProj,
     });
   });
   return validItems.map((it, newIdx) => {
@@ -305,6 +316,7 @@ export function normalizeProposalItems(
   proposal: SubtaskSplitProposal,
 ): SubtaskSplitItem[] {
   const canYX = Boolean(proposal?.canCreateYunxiao);
+  const projId = proposal?.yunxiaoProjectId || '';
   return (proposal?.items || []).map(it => {
     const rm = splitRoleMeta(it.role);
     const ownerScope = it.ownerScope || rm.owner;
@@ -313,6 +325,7 @@ export function normalizeProposalItems(
       typeof it.createLocalTask === 'boolean'
         ? it.createLocalTask
         : !(createYunxiao && ownerScope === 'other');
+    const cat = it.workitemCategory === 'Req' ? 'Req' : it.workitemCategory === 'Bug' ? 'Bug' : 'Task';
     return {
       title: it.title || '',
       description: it.description || '',
@@ -330,9 +343,10 @@ export function normalizeProposalItems(
       assigneeName: it.assigneeName || '',
       createYunxiao,
       createLocalTask,
-      workitemCategory: it.workitemCategory === 'Req' ? 'Req' : 'Task',
+      workitemCategory: cat,
       workitemTypeId: it.workitemTypeId || '',
       workitemTypeName: it.workitemTypeName || '',
+      yunxiaoProjectId: it.yunxiaoProjectId || projId,
     };
   });
 }

@@ -3469,7 +3469,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   // Extensible Multi-Panel Registry (Built-in Core Panels + Future Plugin Panels)
-  const CORE_PANEL_IDS = new Set(['tasks', 'focus', 'matrix', 'swimlane', 'releases', 'dashboard', 'automations']);
+  const CORE_PANEL_IDS = new Set(['tasks', 'focus', 'split', 'matrix', 'swimlane', 'releases', 'dashboard', 'automations']);
   const PANEL_REGISTRY = [
     {
       id: 'tasks',
@@ -3483,6 +3483,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const cnt = (snap?.tasks || []).filter(t => t.st === 'needs_me' || t.st === 'paused' || t.st === 'review').length;
         return cnt > 0 ? { count: cnt, tone: 'warn' } : null;
       },
+    },
+    {
+      id: 'split',
+      canvasMode: 'split',
+      label: '拆单',
+      title: 'AI 批量拆单工作台（支持多单并行拆解、进度跟踪与原需求对照）',
+      group: 'core',
+      hasTaskSidebar: false,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h7M6 8.5v4a5.5 5.5 0 0 0 5.5 5.5h4"/></svg>',
+      badge: snap => {
+        const jobs = window.StarHelmSmart?.getSplitJobList?.() || (Array.isArray(snap?.splitJobs) ? snap.splitJobs : []);
+        let running = 0, ready = 0;
+        for (const j of jobs) {
+          if (j.status === 'queued' || j.status === 'preparing' || j.status === 'analyzing' || j.status === 'applying') running++;
+          else if (j.status === 'ready') ready++;
+        }
+        const total = running + ready;
+        return total > 0 ? { count: total, tone: ready > 0 ? 'warn' : 'accent' } : null;
+      },
+      onActivate: () => window.StarHelmSmart?.onSplitPanelActivate?.(),
+      render: (stage, _snap, isIncremental) => window.StarHelmSmart?.renderSplitWorkbenchPanel?.(stage, isIncremental ? { panes: 'left' } : {}),
     },
     {
       id: 'matrix',
@@ -3819,7 +3840,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const privNotice = ui.snap.privilegeNotice || null;
       const privActAttr = privNotice?.canRelaunch ? 'data-relaunch-elevated="1"' : 'data-quit-for-reopen="1"';
       const privActLbl = privNotice?.canRelaunch ? '一键重启修复' : '退出并从桌面重开';
-      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}|dt:${dtTopIssue ? dtTopIssue.code + ':' + dtTopIssue.severity : ''}|dida:${didaErrSrc ? (didaRL ? 'rl' : 1) : 0}|yx:${yxErrSrc ? 1 : 0}|ai:${noAiReady ? 1 : 0}|priv:${privNotice?.code || ''}:${privNotice?.canRelaunch ? 1 : 0}`;
+      const splitJobs = window.StarHelmSmart?.getSplitJobList?.() || (Array.isArray(ui.snap.splitJobs) ? ui.snap.splitJobs : []);
+      let spRun = 0, spReady = 0, spFail = 0;
+      for (const j of splitJobs) {
+        if (j.status === 'queued' || j.status === 'preparing' || j.status === 'analyzing' || j.status === 'applying') spRun++;
+        else if (j.status === 'ready') spReady++;
+        else if (j.status === 'failed') spFail++;
+      }
+      const showSplitPill = ui.activePanel !== 'split' && (spRun > 0 || spReady > 0 || spFail > 0);
+      const splitPillParts = [];
+      if (spRun > 0) splitPillParts.push(`拆单中 ${spRun}`);
+      if (spReady > 0) splitPillParts.push(`待确认 ${spReady}`);
+      if (spFail > 0 && !spRun && !spReady) splitPillParts.push(`拆单失败 ${spFail}`);
+      const splitPillTone = spReady > 0 ? 'is-warn' : (spFail > 0 && !spRun ? 'is-danger' : 'is-review');
+      const splitPillDot = spRun > 0 ? 'ok pulse' : (spReady > 0 ? 'warn pulse' : 'err');
+      const sig = `${devMode ? 1 : 0}|${cpCnt}:${firstCp?.id || ''}|${revCnt}:${firstRev?.id || ''}|sp:${showSplitPill ? `${spRun}:${spReady}:${spFail}` : ''}|dt:${dtTopIssue ? dtTopIssue.code + ':' + dtTopIssue.severity : ''}|dida:${didaErrSrc ? (didaRL ? 'rl' : 1) : 0}|yx:${yxErrSrc ? 1 : 0}|ai:${noAiReady ? 1 : 0}|priv:${privNotice?.code || ''}:${privNotice?.canRelaunch ? 1 : 0}`;
       if (pillHost.dataset.sig !== sig) {
         pillHost.dataset.sig = sig;
         pillHost.innerHTML = [
@@ -3828,6 +3863,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           didaErrSrc ? `<button type="button" class="tb-stat-pill ${didaRL ? 'is-warn' : 'is-danger'}" data-open-stab="dida" data-open-focus="${didaFocus}" title="${esc(didaErrSrc.reason || didaErrSrc.lastError)}"><i class="s-dot ${didaRL ? 'warn' : 'err pulse'}"></i>${didaRL ? '滴答限流中' : '滴答异常'}</button>` : '',
           yxErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="yunxiao" data-open-focus="${yxFocus}" title="${esc(yxErrSrc.reason || yxErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>云效异常</button>` : '',
           noAiReady && !dtTopIssue?.code?.includes('no_ai') ? `<button type="button" class="tb-stat-pill is-warn" data-open-stab="${aiFixTab}" data-open-focus="${aiFixFocus}" title="当前没有可用的本机 CLI 工位或云端 AI 助手，点击前往安装或配置"><i class="s-dot warn"></i>未配置 AI</button>` : '',
+          showSplitPill ? `<button type="button" class="tb-stat-pill ${splitPillTone}" data-cm="split" title="点击进入 AI 拆单工作台查看进度或审阅方案"><i class="s-dot ${splitPillDot}"></i>${esc(splitPillParts.join(' · '))}</button>` : '',
           cpCnt ? `<button type="button" class="tb-stat-pill is-warn" data-jump-task="${esc(firstCp.id)}" title="有 ${cpCnt} 条任务${devMode ? '需要你拍板' : '需要你补充确认'}（点击直达）"><i class="s-dot warn pulse"></i>${cpCnt} ${esc(cpLbl)}</button>` : '',
           revCnt ? `<button type="button" class="tb-stat-pill is-review" data-jump-task="${esc(firstRev.id)}" title="有 ${revCnt} 条任务${esc(revLbl)}（点击直达）"><i class="s-dot review"></i>${revCnt} ${esc(revLbl)}</button>` : ''
         ].join('');
@@ -4005,7 +4041,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (stage) {
         if (typeof curPanel.render === 'function') {
           try {
-            curPanel.render(stage, ui.snap);
+            curPanel.render(stage, ui.snap, isIncrementalRefresh);
           } catch (err) {
             stage.innerHTML = `<div class="dash-wrap"><div class="dash-card"><div class="dash-empty">插件面板「${esc(curPanel.label)}」渲染异常：${esc(err?.message || err)}</div></div></div>`;
           }
@@ -5309,6 +5345,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     const splitProg = getTaskSplitProgress(t);
+    const activeSplitJob = window.StarHelmSmart?.getSplitJobForTask?.(t.id) || (Array.isArray(ui.snap?.splitJobs) ? ui.snap.splitJobs.find(j => j.taskId === t.id) : null);
+    if (activeSplitJob && (activeSplitJob.status === 'queued' || activeSplitJob.status === 'preparing' || activeSplitJob.status === 'analyzing' || activeSplitJob.status === 'applying' || activeSplitJob.status === 'ready' || activeSplitJob.status === 'failed')) {
+      const lbl = activeSplitJob.status === 'ready' ? '✦ 方案待审'
+        : activeSplitJob.status === 'applying' ? '建单中…'
+        : activeSplitJob.status === 'failed' ? '⚠ 拆单失败'
+        : activeSplitJob.status === 'queued' ? '拆单排队'
+        : '✦ 拆单中…';
+      const cls = activeSplitJob.status === 'ready' ? 'is-ready' : (activeSplitJob.status === 'failed' ? 'is-err' : 'is-running');
+      parts.push(`<button type="button" class="sb-split-pill is-job ${cls}" data-sm-open-split="${esc(t.id)}" title="${esc(activeSplitJob.stage || lbl)} · 点击进入拆单工作台">${esc(lbl)}</button>`);
+    }
     if (splitProg.total > 0) {
       const pillTxt = splitProg.allDone ? `✓ 子单 ${splitProg.done}/${splitProg.total}` : `已拆 ${splitProg.done}/${splitProg.total}`;
       const pillTip = splitProg.allDone
@@ -5343,7 +5389,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.done ? 1 : 0}`).join(',');
     const origin = getTaskSplitOrigin(t);
     const sp = getTaskSplitProgress(t);
-    const splitSig = `${origin ? (origin.parentSerial || origin.parentTaskId || '1') : ''}:${sp.done}/${sp.total}:${t.splitReviewed ? 1 : 0}`;
+    const activeJob = window.StarHelmSmart?.getSplitJobForTask?.(t.id) || (Array.isArray(ui.snap?.splitJobs) ? ui.snap.splitJobs.find(j => j.taskId === t.id) : null);
+    const jobSig = activeJob ? `${activeJob.status}:${activeJob.itemCount || 0}` : '';
+    const splitSig = `${origin ? (origin.parentSerial || origin.parentTaskId || '1') : ''}:${sp.done}/${sp.total}:${t.splitReviewed ? 1 : 0}:${jobSig}`;
     return [
       t.id, t.st, t.pinned ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
       t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, t.sourceCreatedAt, t.sourceAssignee || '',
@@ -29599,6 +29647,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       window.StarHelmConnect?.onBackendEvent?.(payload);
       return;
     }
+    if (event === 'split:changed') {
+      if (ui.snap) {
+        ui.snap.splitJobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
+      }
+      window.StarHelmSmart?.onSplitJobsEvent?.(payload);
+      renderNavRail();
+      renderTopBarStatus();
+      if (ui.activePanel === 'tasks' || ui.activePanel === 'matrix') renderSidebar();
+      return;
+    }
     if (event === 'task:woken' && payload?.taskId) {
       refreshSnapshot();
       toast(`定时唤醒：「${payload.title || '搁置任务'}」已恢复`, {
@@ -29775,7 +29833,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         window.StarHelmSmart?.addQuickCaptureFilePaths?.(payload.paths);
         return;
       }
-      if (openModal?.id === 'taskSplitModal') {
+      if (openModal?.id === 'taskSplitModal' || (!openModal && ui.activePanel === 'split')) {
         window.StarHelmSmart?.addSplitFilePaths?.(payload.paths);
         return;
       }

@@ -31,8 +31,10 @@ import { BootSplash } from './src/components/BootSplash';
 import { UpdateModal } from './src/components/UpdateModal';
 import { WelcomeScreen } from './src/screens/WelcomeScreen';
 import {
+  DEFAULT_FEATURE_PREFS,
   getOrCreateDeviceIdentity,
   loadActiveHostId,
+  loadFeaturePrefs,
   loadHostCache,
   loadNotifPrefs,
   loadPairedHosts,
@@ -41,6 +43,7 @@ import {
   loadUpdatePrefs,
   removePairedHost,
   saveActiveHostId,
+  saveFeaturePrefs,
   saveHostCache,
   saveNotifPrefs,
   saveThemePref,
@@ -57,6 +60,7 @@ import {
 } from './src/push/notifications';
 import { TasksScreen } from './src/screens/TasksScreen';
 import { TaskDetailScreen } from './src/screens/TaskDetailScreen';
+import { SplitWorkbenchScreen } from './src/screens/SplitWorkbenchScreen';
 import { AutomationsScreen } from './src/screens/AutomationsScreen';
 import { CodeReviewScreen } from './src/screens/CodeReviewScreen';
 import { CodeReviewDetailScreen } from './src/screens/CodeReviewDetailScreen';
@@ -76,16 +80,19 @@ import type {
   AutomationRule,
   AutomationRun,
   AutomationTemplate,
+  BatchSplitStartResult,
   CheckpointAdvice,
   CodeReviewFinding,
   CodeReviewItem,
   ConnectionSnapshot,
   MobileBootstrapData,
+  MobileFeaturePrefs,
   MobileTaskDetail,
   MobileTaskSummary,
   NotificationPrefs,
   PairedHostRecord,
   QRPairingPayload,
+  SplitJobSummary,
   ThemePreference,
   TypographyPrefs,
   UpdateCheckResult,
@@ -94,17 +101,35 @@ import type {
 
 installGlobalTypographyPatch();
 
-type RootTab = 'tasks' | 'automations' | 'codereview' | 'settings';
+type RootTab = 'tasks' | 'split' | 'automations' | 'codereview' | 'settings';
+
+function mergeSplitJobsMonotonic(
+  prev: SplitJobSummary[],
+  incoming: SplitJobSummary[],
+): SplitJobSummary[] {
+  const prevById = new Map(prev.map(j => [j.taskId, j]));
+  return incoming.map(j => {
+    const old = prevById.get(j.taskId);
+    if (old && old.updatedAt && j.updatedAt && old.updatedAt > j.updatedAt) {
+      return old;
+    }
+    return j;
+  });
+}
 
 function FloatingTabDock({
   theme,
   tab,
+  showSplitTab,
+  splitBadgeActive,
   showCodeReviewTab,
   hasUpdate,
   onSelectTab,
 }: {
   theme: ReturnType<typeof resolveTheme>;
   tab: RootTab;
+  showSplitTab: boolean;
+  splitBadgeActive: boolean;
   showCodeReviewTab: boolean;
   hasUpdate: boolean;
   onSelectTab: (next: RootTab) => void;
@@ -115,6 +140,21 @@ function FloatingTabDock({
       ? Math.max(insets.bottom, 12) + 6
       : Math.max(insets.bottom, 14) + 12;
   const fadeHeight = bottomOffset + 86;
+
+  const tabEntries = [
+    ['tasks', '任务', 'layers-outline', 'layers'],
+    ...(showSplitTab
+      ? ([['split', '拆单', 'sparkles-outline', 'sparkles']] as const)
+      : []),
+    ['automations', '自动化', 'flash-outline', 'flash'],
+    ...(showCodeReviewTab
+      ? ([['codereview', '评审', 'git-pull-request-outline', 'git-pull-request']] as const)
+      : []),
+    ['settings', '设置', 'settings-outline', 'settings'],
+  ] as ReadonlyArray<
+    readonly [RootTab, string, keyof typeof Ionicons.glyphMap, keyof typeof Ionicons.glyphMap]
+  >;
+  const isStacked = tabEntries.length >= 5;
 
   return (
     <>
@@ -136,23 +176,16 @@ function FloatingTabDock({
           ]}
         >
           <View style={styles.tabbar}>
-            {(
-              [
-                ['tasks', '任务', 'layers-outline', 'layers'],
-                ['automations', '自动化', 'flash-outline', 'flash'],
-                ...(showCodeReviewTab
-                  ? ([['codereview', '评审', 'git-pull-request-outline', 'git-pull-request']] as const)
-                  : []),
-                ['settings', '设置', 'settings-outline', 'settings'],
-              ] as ReadonlyArray<
-                readonly [RootTab, string, keyof typeof Ionicons.glyphMap, keyof typeof Ionicons.glyphMap]
-              >
-            ).map(([id, lbl, iconOff, iconOn]) => {
+            {tabEntries.map(([id, lbl, iconOff, iconOn]) => {
               const active = tab === id;
               return (
                 <Pressable
                   key={id}
-                  style={[styles.tabItem, active && { backgroundColor: theme.accentSoft }]}
+                  style={[
+                    styles.tabItem,
+                    isStacked && styles.tabItemStacked,
+                    active && { backgroundColor: theme.accentSoft },
+                  ]}
                   onPress={() => {
                     Haptics.selectionAsync().catch(() => {});
                     onSelectTab(id);
@@ -161,9 +194,17 @@ function FloatingTabDock({
                   <View style={{ position: 'relative' }}>
                     <Ionicons
                       name={active ? iconOn : iconOff}
-                      size={18}
+                      size={isStacked ? 19 : 18}
                       color={active ? theme.accent : theme.text3}
                     />
+                    {id === 'split' && splitBadgeActive && (
+                      <View
+                        style={[
+                          styles.updateTabDot,
+                          { backgroundColor: theme.accent, borderColor: theme.bg },
+                        ]}
+                      />
+                    )}
                     {id === 'settings' && hasUpdate && (
                       <View
                         style={[
@@ -176,7 +217,7 @@ function FloatingTabDock({
                   <Text
                     style={{
                       color: active ? theme.accent : theme.text3,
-                      fontSize: 11.5,
+                      fontSize: isStacked ? 10.5 : 11.5,
                       fontWeight: active ? '700' : '500',
                     }}
                     numberOfLines={1}
@@ -197,6 +238,12 @@ export default function App() {
   const sysScheme = useColorScheme();
   const [themePref, setThemePref] = useState<ThemePreference>('system');
   const [typography, setTypography] = useState<TypographyPrefs>({ ...DEFAULT_TYPOGRAPHY });
+  const [featurePrefs, setFeaturePrefs] = useState<MobileFeaturePrefs>({ ...DEFAULT_FEATURE_PREFS });
+  const [splitJobs, setSplitJobs] = useState<SplitJobSummary[]>([]);
+  const applySplitJobs = useCallback((jobs: SplitJobSummary[]) => {
+    setSplitJobs(prev => mergeSplitJobsMonotonic(prev, Array.isArray(jobs) ? jobs : []));
+  }, []);
+  const [splitTargetTask, setSplitTargetTask] = useState<MobileTaskDetail | null>(null);
   const [updatePrefs, setUpdatePrefs] = useState<UpdatePrefs>({ autoCheck: true, ignoredVersion: '' });
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -231,6 +278,8 @@ export default function App() {
   });
   const notifPrefsRef = useRef(notifPrefs);
   notifPrefsRef.current = notifPrefs;
+  const featurePrefsRef = useRef(featurePrefs);
+  featurePrefsRef.current = featurePrefs;
 
   const [tab, setTab] = useState<RootTab>('tasks');
   const [settingsInSubpage, setSettingsInSubpage] = useState(false);
@@ -241,6 +290,8 @@ export default function App() {
 
   const [conn, setConn] = useState<ConnectionSnapshot>({ state: 'disconnected' });
   const [bootstrap, setBootstrap] = useState<MobileBootstrapData | null>(null);
+  const bootstrapRef = useRef(bootstrap);
+  bootstrapRef.current = bootstrap;
   const [tasks, setTasks] = useState<MobileTaskSummary[]>([]);
   const [codeReviews, setCodeReviews] = useState<CodeReviewItem[]>([]);
   const [automations, setAutomations] = useState<AutomationRule[]>([]);
@@ -307,7 +358,26 @@ export default function App() {
 
   const clientRef = useRef<ConnectClient | null>(null);
   const activeHost = hosts.find(h => h.hostId === activeHostId) || hosts[0] || null;
-  const showCodeReviewTab = Boolean(bootstrap?.codeReviewEnabled);
+  const showSplitTab = featurePrefs.aiSplitEnabled;
+  const showCodeReviewTab = Boolean(featurePrefs.codeReviewEnabled && bootstrap?.codeReviewEnabled);
+  const splitBadgeActive = useMemo(
+    () =>
+      splitJobs.some(
+        j =>
+          j.status === 'queued' ||
+          j.status === 'preparing' ||
+          j.status === 'analyzing' ||
+          j.status === 'applying' ||
+          j.status === 'ready',
+      ),
+    [splitJobs],
+  );
+
+  useEffect(() => {
+    if (!showSplitTab && tab === 'split') {
+      setTab('tasks');
+    }
+  }, [showSplitTab, tab]);
 
   useEffect(() => {
     if (!showCodeReviewTab && tab === 'codereview') {
@@ -318,7 +388,7 @@ export default function App() {
   // Initial local hydration for instant cold start
   useEffect(() => {
     (async () => {
-      const [id, list, lastId, tp, np, typo, up] = await Promise.all([
+      const [id, list, lastId, tp, np, typo, up, fp] = await Promise.all([
         getOrCreateDeviceIdentity(),
         loadPairedHosts(),
         loadActiveHostId(),
@@ -326,6 +396,7 @@ export default function App() {
         loadNotifPrefs(),
         loadTypographyPrefs(),
         loadUpdatePrefs(),
+        loadFeaturePrefs(),
       ]);
       setIdentity(id);
       setHosts(list);
@@ -334,6 +405,7 @@ export default function App() {
       setGlobalTypography(typo);
       setTypography(typo);
       setUpdatePrefs(up);
+      setFeaturePrefs(fp);
       const chosen = list.find(h => h.hostId === lastId)?.hostId || list[0]?.hostId || '';
       setActiveHostId(chosen);
       if (chosen) {
@@ -432,6 +504,12 @@ export default function App() {
           crList = crRes.items || [];
           setCodeReviews(crList);
         }
+        void client
+          .call<{ jobs?: SplitJobSummary[] | null }>('mobile.listSplitJobs', {})
+          .then(res => {
+            if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+          })
+          .catch(() => {});
         const autoData = await refreshAutomationsFromHost(client);
         setCachedAt(Date.now());
         await saveHostCache(hostId, {
@@ -504,6 +582,23 @@ export default function App() {
           }, 550);
         };
 
+        if (ev.event === 'split:changed') {
+          const sp = ev.payload as { jobs?: SplitJobSummary[] | null } | undefined;
+          if (sp && 'jobs' in sp) {
+            applySplitJobs(Array.isArray(sp.jobs) ? sp.jobs : []);
+          } else {
+            void client
+              .call<{ jobs?: SplitJobSummary[] | null }>('mobile.listSplitJobs', {})
+              .then(res => {
+                if (!cancelled && res && 'jobs' in res) {
+                  applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+                }
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+
         if (
           ev.type === 'resync_required' ||
           ev.event === 'state:changed' ||
@@ -545,7 +640,13 @@ export default function App() {
               urgent: true,
               data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
             });
-          } else if (ev.event === 'codereview:changed' && np.notifyCodeReview && p.title) {
+          } else if (
+            ev.event === 'codereview:changed' &&
+            np.notifyCodeReview &&
+            featurePrefsRef.current.codeReviewEnabled &&
+            bootstrapRef.current?.codeReviewEnabled &&
+            p.title
+          ) {
             void triggerLocalAlertNotification({
               title: '代码评审待确认',
               body: p.title,
@@ -692,7 +793,11 @@ export default function App() {
         void saveActiveHostId(target.hostId);
       }
       if (target.targetType === 'codereview') {
-        setTab('codereview');
+        if (featurePrefsRef.current.codeReviewEnabled && bootstrapRef.current?.codeReviewEnabled) {
+          setTab('codereview');
+        } else {
+          setTab('tasks');
+        }
       } else {
         setTab('tasks');
         if (target.targetId && clientRef.current) {
@@ -1054,7 +1159,11 @@ export default function App() {
                 },
               ]);
             }}
-            onOpenSplit={() => setSplitModalOpen(true)}
+            onOpenSplit={() => {
+              setSplitTargetTask(null);
+              setSplitModalOpen(true);
+            }}
+            aiSplitEnabled={featurePrefs.aiSplitEnabled}
             refreshingSplit={refreshingSplit}
             onRefreshSplitChildren={async () => {
               if (!clientRef.current || !selectedTask) return;
@@ -1212,6 +1321,89 @@ export default function App() {
                 />
               )}
 
+              {tab === 'split' && showSplitTab && (
+                <SplitWorkbenchScreen
+                  theme={theme}
+                  tasks={tasks}
+                  splitJobs={splitJobs}
+                  online={conn.state === 'connected'}
+                  refreshing={refreshing}
+                  hasRepos={Boolean((bootstrap?.repos || []).length > 0 || bootstrap?.defaultWorkspace)}
+                  onRefresh={async () => {
+                    if (!clientRef.current || !activeHost) return;
+                    setRefreshing(true);
+                    await refreshAllFromHost(clientRef.current, activeHost.hostId);
+                    setRefreshing(false);
+                  }}
+                  onOpenTaskSplit={async taskId => {
+                    if (!clientRef.current) return;
+                    try {
+                      const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+                        'mobile.getTaskDetail',
+                        { taskId },
+                      );
+                      const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+                      if (det?.id) {
+                        setSplitTargetTask(det);
+                        setSplitModalOpen(true);
+                      }
+                    } catch (e) {
+                      Alert.alert('打开拆单失败', e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                  onBatchStart={async (taskIds, opts) => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    const res = await clientRef.current.call<BatchSplitStartResult>(
+                      'mobile.batchStartSplitJobs',
+                      {
+                        taskIds,
+                        useAi: true,
+                        mode: 'requirement',
+                        inspectCode: opts.inspectCode,
+                        codeInspectMode: opts.inspectCode ? 'auto' : '',
+                      },
+                      { idempotent: true, timeoutMs: 30_000 },
+                    );
+                    if (res && 'jobs' in res) {
+                      applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+                    }
+                    return res;
+                  }}
+                  onCancelJob={async taskId => {
+                    if (!clientRef.current) return;
+                    const res = await clientRef.current.call<{ jobs?: SplitJobSummary[] | null }>(
+                      'mobile.cancelSplitJob',
+                      { taskId },
+                    );
+                    if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+                  }}
+                  onRetryJob={async taskId => {
+                    if (!clientRef.current) return;
+                    const res = await clientRef.current.call<{ jobs?: SplitJobSummary[] | null }>(
+                      'mobile.retrySplitJob',
+                      { taskId },
+                    );
+                    if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+                  }}
+                  onDismissJob={async taskId => {
+                    if (!clientRef.current) return;
+                    const res = await clientRef.current.call<{ jobs?: SplitJobSummary[] | null }>(
+                      'mobile.dismissSplitJob',
+                      { taskId },
+                    );
+                    if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+                  }}
+                  onClearFinished={async () => {
+                    if (!clientRef.current) return;
+                    const res = await clientRef.current.call<{ jobs?: SplitJobSummary[] | null }>(
+                      'mobile.clearFinishedSplitJobs',
+                      {},
+                    );
+                    if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+                  }}
+                />
+              )}
+
               {tab === 'automations' && (
                 <AutomationsScreen
                   theme={theme}
@@ -1322,6 +1514,8 @@ export default function App() {
                   theme={theme}
                   themePref={themePref}
                   typography={typography}
+                  featurePrefs={featurePrefs}
+                  hostCodeReviewAvailable={Boolean(bootstrap?.codeReviewEnabled)}
                   updatePrefs={updatePrefs}
                   updateInfo={updateInfo}
                   checkingUpdate={checkingUpdate}
@@ -1339,6 +1533,10 @@ export default function App() {
                     setGlobalTypography(next);
                     setTypography(next);
                     void saveTypographyPrefs(next);
+                  }}
+                  onChangeFeaturePrefs={next => {
+                    setFeaturePrefs(next);
+                    void saveFeaturePrefs(next);
                   }}
                   onChangeUpdatePrefs={next => {
                     setUpdatePrefs(next);
@@ -1388,6 +1586,8 @@ export default function App() {
               <FloatingTabDock
                 theme={theme}
                 tab={tab}
+                showSplitTab={showSplitTab}
+                splitBadgeActive={splitBadgeActive}
                 showCodeReviewTab={showCodeReviewTab}
                 hasUpdate={Boolean(updateInfo?.hasUpdate)}
                 onSelectTab={next => {
@@ -1470,13 +1670,73 @@ export default function App() {
             onCreate={handleQuickCreate}
           />
           <TaskSplitModal
-            visible={splitModalOpen && selectedTask !== null}
+            visible={splitModalOpen && (splitTargetTask || selectedTask) !== null}
             theme={theme}
-            task={selectedTask}
+            task={splitTargetTask || selectedTask}
             stations={bootstrap?.stations || []}
             repos={bootstrap?.repos || []}
+            activeJob={
+              splitJobs.find(j => j.taskId === (splitTargetTask || selectedTask)?.id) || null
+            }
+            onJobsUpdated={jobs => applySplitJobs(Array.isArray(jobs) ? jobs : [])}
+            onNextTask={
+              tab === 'split'
+                ? () => {
+                    const curId = (splitTargetTask || selectedTask)?.id || '';
+                    const runningOrDoneIds = new Set(
+                      splitJobs
+                        .filter(
+                          j =>
+                            j.status === 'queued' ||
+                            j.status === 'preparing' ||
+                            j.status === 'analyzing' ||
+                            j.status === 'applying' ||
+                            j.status === 'done',
+                        )
+                        .map(j => j.taskId),
+                    );
+                    const nextReady = splitJobs.find(j => j.taskId !== curId && j.status === 'ready');
+                    const nextUnsplit = tasks.find(
+                      t =>
+                        t.id !== curId &&
+                        !runningOrDoneIds.has(t.id) &&
+                        String(t.status) !== 'archived' &&
+                        t.status !== 'done' &&
+                        t.status !== 'failed' &&
+                        t.status !== 'cancelled' &&
+                        !(t.splitCount && t.splitCount > 0) &&
+                        !t.splitReviewed,
+                    );
+                    const nextId = nextReady?.taskId || nextUnsplit?.id || '';
+                    if (!nextId || !clientRef.current) {
+                      setSplitModalOpen(false);
+                      setSplitTargetTask(null);
+                      return;
+                    }
+                    void clientRef.current
+                      .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', {
+                        taskId: nextId,
+                      })
+                      .then(res => {
+                        const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+                        if (det?.id) setSplitTargetTask(det);
+                        else {
+                          setSplitModalOpen(false);
+                          setSplitTargetTask(null);
+                        }
+                      })
+                      .catch(() => {
+                        setSplitModalOpen(false);
+                        setSplitTargetTask(null);
+                      });
+                  }
+                : undefined
+            }
             callRpc={callPreviewRpc}
-            onClose={() => setSplitModalOpen(false)}
+            onClose={() => {
+              setSplitModalOpen(false);
+              setSplitTargetTask(null);
+            }}
             onApplied={() => {
               if (clientRef.current && activeHost) {
                 void refreshAllFromHost(clientRef.current, activeHost.hostId);
@@ -1550,6 +1810,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 4,
     gap: 4,
+  },
+  tabItemStacked: {
+    height: 50,
+    borderRadius: 20,
+    flexDirection: 'column',
+    gap: 2,
+    paddingHorizontal: 2,
   },
   updateTabDot: {
     position: 'absolute',

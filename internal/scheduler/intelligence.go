@@ -471,6 +471,10 @@ func intelResolveProjectSplitRules(task domain.Task, cfg domain.AppSettings, yxC
 // PrepareTaskSplit loads Yunxiao project/member/type context, syncs latest comments & remote attachments,
 // resolves project split rules & default repo path WITHOUT running AI, so the split modal opens immediately.
 func (s *Scheduler) PrepareTaskSplit(ctx context.Context, taskID, mode string) (domain.SubtaskSplitProposal, error) {
+	return s.PrepareTaskSplitWithProject(ctx, taskID, mode, "")
+}
+
+func (s *Scheduler) PrepareTaskSplitWithProject(ctx context.Context, taskID, mode, yunxiaoProjectID string) (domain.SubtaskSplitProposal, error) {
 	task, err := s.store.GetTask(ctx, strings.TrimSpace(taskID))
 	if err != nil {
 		return domain.SubtaskSplitProposal{}, err
@@ -488,6 +492,14 @@ func (s *Scheduler) PrepareTaskSplit(ctx context.Context, taskID, mode string) (
 		}
 	}
 
+	yxTask := *task
+	if pid := strings.TrimSpace(yunxiaoProjectID); pid != "" {
+		yxTask.SourceProjectID = pid
+		if yxTask.SourceProject != "" && pid != strings.TrimSpace(task.SourceProjectID) {
+			yxTask.SourceProject = ""
+		}
+	}
+
 	var (
 		yxCtx sources.YunxiaoSplitContext
 		wg    sync.WaitGroup
@@ -496,7 +508,7 @@ func (s *Scheduler) PrepareTaskSplit(ctx context.Context, taskID, mode string) (
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			yxCtx = s.syncer.FetchSplitContext(ctx, cfg, *task)
+			yxCtx = s.syncer.FetchSplitContext(ctx, cfg, yxTask)
 		}()
 	}
 	// Concurrently pull latest remote comments & attachments (e.g. Yunxiao PRD/screenshots) so AI never splits blind.
@@ -946,6 +958,15 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 // SplitTaskProposalWithOptions runs grounded, deterministic AI (or rule-based) task splitting with optional
 // user prompt guidance, locked target roles, attached reference files/screenshots, and read-only codebase inspection.
 func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID string, opts domain.SplitProposalOptions) (domain.SubtaskSplitProposal, error) {
+	return s.splitTaskProposalWithStage(ctx, taskID, opts, nil)
+}
+
+func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(status domain.SplitJobStatus, stage string)) (domain.SubtaskSplitProposal, error) {
+	report := func(st domain.SplitJobStatus, stage string) {
+		if onStage != nil {
+			onStage(st, stage)
+		}
+	}
 	task, err := s.store.GetTask(ctx, strings.TrimSpace(taskID))
 	if err != nil {
 		return domain.SubtaskSplitProposal{}, err
@@ -996,10 +1017,19 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 	}
 
 	// Fetch Yunxiao split context BEFORE building the prompt (10m cached; usually 0ms after PrepareTaskSplit)
-	// so the AI receives the real current user, project name, and full member list.
+	// for ALL tasks (including non-Yunxiao tasks) whenever Yunxiao integration is enabled so users can create
+	// Yunxiao Req/Bug/Task work items from any task.
 	var yxCtx sources.YunxiaoSplitContext
-	if mode == "requirement" && s.syncer != nil && cfg.EffectiveFeatures().YunxiaoSource {
-		yxCtx = s.syncer.FetchSplitContext(ctx, cfg, *task)
+	if s.syncer != nil && cfg.EffectiveFeatures().YunxiaoSource {
+		report(domain.SplitJobPreparing, "同步云效项目、成员与工作项类型")
+		yxTask := *task
+		if pid := strings.TrimSpace(opts.YunxiaoProjectID); pid != "" {
+			yxTask.SourceProjectID = pid
+			if yxTask.SourceProject != "" && pid != strings.TrimSpace(task.SourceProjectID) {
+				yxTask.SourceProject = ""
+			}
+		}
+		yxCtx = s.syncer.FetchSplitContext(ctx, cfg, yxTask)
 		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, *task, yxCtx.Members)
 	}
 
@@ -1086,6 +1116,11 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 					timeout = 180 * time.Second
 				}
 			}
+			if len(codeRepos) > 0 {
+				report(domain.SplitJobAnalyzing, "只读查证代码并生成拆单方案")
+			} else {
+				report(domain.SplitJobAnalyzing, "AI 分析并生成拆单方案")
+			}
 			raw, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, sources.HelperAIOptions{
 				PreferredEngine:    prefStation,
 				SubAgent:           strings.TrimSpace(opts.SubAgent),
@@ -1136,8 +1171,13 @@ func (s *Scheduler) SplitTaskProposalWithOptions(ctx context.Context, taskID str
 	}
 
 	if !gotAI {
+		if ctx.Err() != nil {
+			return domain.SubtaskSplitProposal{}, ctx.Err()
+		}
+		report(domain.SplitJobAnalyzing, "内置规则拆解中")
 		prop = intelHeuristicSplitTaskWithMode(*task, mode, cfg)
 	}
+	report(domain.SplitJobAnalyzing, "校验与补全拆单方案")
 	prop.Mode = mode
 	prop.RepoPath = primaryRepoPath
 	prop.SyncedCommentCount = len(task.Comments)
@@ -1295,6 +1335,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 			defer func() { <-sem }()
 			yxDesc := intelResolveYunxiaoSubtaskDescription(*parent, it)
 			createdYX, yxErr := s.syncer.CreateLinkedSubWorkItem(ctx, cfg, *parent, sources.CreateLinkedWorkItemRequest{
+				ProjectID:        strings.TrimSpace(it.YunxiaoProjectID),
 				Title:            strings.TrimSpace(it.Title),
 				Description:      yxDesc,
 				AssigneeID:       strings.TrimSpace(it.AssigneeID),
@@ -1365,6 +1406,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 			WorkitemCategory: intelFallbackStr(strings.TrimSpace(item.WorkitemCategory), "Task"),
 			WorkitemTypeID:   strings.TrimSpace(item.WorkitemTypeID),
 			WorkitemTypeName: strings.TrimSpace(item.WorkitemTypeName),
+			YunxiaoProjectID: strings.TrimSpace(item.YunxiaoProjectID),
 			CreatedAt:        now.Add(time.Duration(i) * time.Millisecond),
 		}
 
@@ -1381,6 +1423,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 					yxOrgID = yxRes.OrgID
 				}
 				childRec.YunxiaoOrgID = intelFallbackStr(yxRes.OrgID, yxOrgID)
+				childRec.YunxiaoProjectID = intelFallbackStr(yxRes.ProjectID, childRec.YunxiaoProjectID)
 				childRec.YunxiaoID = yxRes.WorkitemID
 				childRec.YunxiaoSerial = yxRes.SerialNumber
 				childRec.YunxiaoURL = yxRes.URL
@@ -2118,6 +2161,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		Rationale:          ch.Rationale,
 	})
 	createdYX, yxErr := s.syncer.CreateLinkedSubWorkItem(ctx, cfg, *parent, sources.CreateLinkedWorkItemRequest{
+		ProjectID:        strings.TrimSpace(ch.YunxiaoProjectID),
 		Title:            ch.Title,
 		Description:      yxDesc,
 		AssigneeID:       ch.AssigneeID,
@@ -2139,6 +2183,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 	now := time.Now().UTC()
 	orgID := intelFallbackStr(createdYX.OrgID, intelFallbackStr(parent.SourceOrgID, cfg.YunxiaoOrgID))
 	ch.YunxiaoOrgID = orgID
+	ch.YunxiaoProjectID = intelFallbackStr(createdYX.ProjectID, ch.YunxiaoProjectID)
 	ch.YunxiaoID = createdYX.WorkitemID
 	ch.YunxiaoSerial = createdYX.SerialNumber
 	ch.YunxiaoURL = createdYX.URL
@@ -2337,6 +2382,9 @@ func (s *Scheduler) SetTaskSplitReviewed(ctx context.Context, taskID string, rev
 	}
 	if updated == nil {
 		return domain.Task{}, errors.New("任务不存在")
+	}
+	if reviewed {
+		s.markSplitJobSkipped(id)
 	}
 	s.emit("state:changed", nil)
 	return *updated, nil
@@ -3592,7 +3640,7 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString("请严格只输出这些角色对应的子任务：禁止擅自新增未勾选的角色，也不要遗漏已勾选的角色。\n")
 	}
 	b.WriteString("\n请只输出严格合法的 JSON 对象：\n")
-	b.WriteString(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"app|algorithm|backend_self|backend_other|frontend|qa","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动）","dependsOnIndex":-1,"workitemCategory":"Task"}]}` + "\n\n")
+	b.WriteString(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"app|algorithm|backend_self|backend_other|frontend|qa","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动）","dependsOnIndex":-1,"workitemCategory":"Task|Req|Bug"}]}` + "\n\n")
 
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
@@ -4113,8 +4161,11 @@ func intelParseSplitJSON(taskID, raw, mode string) (domain.SubtaskSplitProposal,
 			}
 		}
 		cat := "Task"
-		if strings.EqualFold(strings.TrimSpace(it.WorkitemCategory), "req") {
+		switch strings.ToLower(strings.TrimSpace(it.WorkitemCategory)) {
+		case "req", "需求", "子需求":
 			cat = "Req"
+		case "bug", "缺陷", "故障":
+			cat = "Bug"
 		}
 		origToClean[origIdx] = len(clean)
 		rawDeps = append(rawDeps, dep)
@@ -4349,12 +4400,14 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 	prop.YunxiaoOrgID = yxCtx.OrgID
 	prop.YunxiaoProjectID = yxCtx.ProjectID
 	prop.YunxiaoProjectName = yxCtx.ProjectName
+	prop.YunxiaoProjects = yxCtx.Projects
 	prop.CurrentUserID = yxCtx.CurrentUserID
 	prop.CurrentUserName = yxCtx.CurrentUserName
 	prop.Members = yxCtx.Members
 	prop.WorkitemTypes = yxCtx.WorkitemTypes
 	prop.DefaultTaskTypeID = yxCtx.DefaultTaskTypeID
 	prop.DefaultReqTypeID = yxCtx.DefaultReqTypeID
+	prop.DefaultBugTypeID = yxCtx.DefaultBugTypeID
 	if len(cfg.SplitRoleAssignees) > 0 {
 		prop.SavedRoleAssignees = make(map[string]domain.SplitRoleAssignee, len(cfg.SplitRoleAssignees))
 		for k, v := range cfg.SplitRoleAssignees {
@@ -4375,15 +4428,25 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 				it.OwnerScope = "self"
 			}
 		}
-		if it.WorkitemCategory != "Req" && it.WorkitemCategory != "Task" {
+		switch strings.ToLower(strings.TrimSpace(it.WorkitemCategory)) {
+		case "req", "需求", "子需求":
+			it.WorkitemCategory = "Req"
+		case "bug", "缺陷", "故障":
+			it.WorkitemCategory = "Bug"
+		default:
 			it.WorkitemCategory = "Task"
 		}
 		if it.WorkitemTypeID == "" {
 			if it.WorkitemCategory == "Req" && yxCtx.DefaultReqTypeID != "" {
 				it.WorkitemTypeID = yxCtx.DefaultReqTypeID
+			} else if it.WorkitemCategory == "Bug" && yxCtx.DefaultBugTypeID != "" {
+				it.WorkitemTypeID = yxCtx.DefaultBugTypeID
 			} else if yxCtx.DefaultTaskTypeID != "" {
 				it.WorkitemTypeID = yxCtx.DefaultTaskTypeID
 			}
+		}
+		if it.YunxiaoProjectID == "" && yxCtx.ProjectID != "" {
+			it.YunxiaoProjectID = yxCtx.ProjectID
 		}
 		// Auto-fill preferred assignee from saved role defaults or Yunxiao currentUser for self
 		if it.AssigneeID == "" {
@@ -4397,7 +4460,16 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 		}
 		// In requirement mode with Yunxiao connected, default to creating linked Yunxiao work items;
 		// self-owned items also enter local inbox, while others stay tracked on the parent requirement only!
-		if prop.Mode == "requirement" && yxCtx.CanCreate {
+		// Preserve user-locked draft item CreateYunxiao / CreateLocalTask choices during follow-up refinement.
+		if it.Locked {
+			if it.CreateYunxiao && !yxCtx.CanCreate {
+				it.CreateYunxiao = false
+			}
+			if it.CreateLocalTask == nil {
+				createLocal := !it.CreateYunxiao || it.OwnerScope == "self"
+				it.CreateLocalTask = &createLocal
+			}
+		} else if prop.Mode == "requirement" && yxCtx.CanCreate {
 			it.CreateYunxiao = true
 			createLocal := it.OwnerScope == "self"
 			it.CreateLocalTask = &createLocal

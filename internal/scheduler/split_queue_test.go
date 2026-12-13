@@ -1,0 +1,260 @@
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"starhelm/internal/domain"
+	"starhelm/internal/sources"
+)
+
+func waitUntilSplit(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("condition not met within %v", timeout)
+}
+
+func TestSplitQueueBatchConcurrencyAndProgress(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+
+	var ids []string
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("task_split_%d", i)
+		ids = append(ids, id)
+		if err := st.SaveTask(ctx, domain.Task{
+			ID:         id,
+			ExternalID: id,
+			Title:      fmt.Sprintf("待拆需求 %d", i),
+			Source:     domain.SourceLocal,
+			Status:     domain.StatusInbox,
+		}); err != nil {
+			t.Fatalf("upsert task: %v", err)
+		}
+	}
+
+	var curConc atomic.Int32
+	var maxConc atomic.Int32
+	gate := make(chan struct{})
+	var startedCnt atomic.Int32
+
+	sched.splitQueue.proposalFn = func(runCtx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error) {
+		c := curConc.Add(1)
+		for {
+			prev := maxConc.Load()
+			if c <= prev || maxConc.CompareAndSwap(prev, c) {
+				break
+			}
+		}
+		defer curConc.Add(-1)
+		startedCnt.Add(1)
+		onStage(domain.SplitJobAnalyzing, "AI 拆解分析中")
+		select {
+		case <-gate:
+		case <-runCtx.Done():
+			return domain.SubtaskSplitProposal{}, runCtx.Err()
+		}
+		return domain.SubtaskSplitProposal{
+			TaskID: taskID,
+			Mode:   "requirement",
+			Engine: "test-ai",
+			Items: []domain.SubtaskSplitItem{
+				{Title: "子任务-" + taskID, Role: "backend_self", OwnerScope: "self", WorkitemCategory: "Bug"},
+			},
+		}, nil
+	}
+
+	res, err := sched.BatchStartSplitJobs(ctx, ids, domain.SplitProposalOptions{UseAI: true})
+	if err != nil {
+		t.Fatalf("batch start: %v", err)
+	}
+	if len(res.Started) != 5 {
+		t.Fatalf("expected 5 started jobs, got %d", len(res.Started))
+	}
+
+	// Wait until worker pool saturates at defaultSplitMaxConcurrency (3).
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		return startedCnt.Load() == defaultSplitMaxConcurrency
+	})
+	time.Sleep(40 * time.Millisecond)
+	if got := maxConc.Load(); got != defaultSplitMaxConcurrency {
+		t.Fatalf("expected max concurrency %d, got %d", defaultSplitMaxConcurrency, got)
+	}
+
+	// Duplicate batch start while running should skip all 5.
+	dupRes, err := sched.BatchStartSplitJobs(ctx, ids, domain.SplitProposalOptions{UseAI: true})
+	if err != nil {
+		t.Fatalf("dup batch start: %v", err)
+	}
+	if len(dupRes.Skipped) != 5 || len(dupRes.Started) != 0 {
+		t.Fatalf("expected 5 skipped / 0 started, got %d / %d", len(dupRes.Skipped), len(dupRes.Started))
+	}
+
+	close(gate)
+
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		sums := sched.ListSplitJobSummaries()
+		if len(sums) != 5 {
+			return false
+		}
+		for _, s := range sums {
+			if s.Status != domain.SplitJobReady {
+				return false
+			}
+		}
+		return true
+	})
+
+	job, ok := sched.GetSplitJob("task_split_1")
+	if !ok || len(job.DraftItems) != 1 || job.DraftItems[0].WorkitemCategory != "Bug" {
+		t.Fatalf("unexpected job state: ok=%v items=%+v", ok, job.DraftItems)
+	}
+}
+
+func TestSplitQueueCancelPreservesPriorRoundAndAsyncApply(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+
+	taskID := "task_cancel_apply"
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:          taskID,
+		ExternalID:  taskID,
+		Title:       "钉钉反馈缺陷：接口超时",
+		Description: "本地/钉钉来源任务也支持拆单创建云效缺陷",
+		Source:      domain.SourceDida,
+		Status:      domain.StatusInbox,
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	var mu sync.Mutex
+	round := 0
+	blockRound2 := make(chan struct{})
+	sched.splitQueue.proposalFn = func(runCtx context.Context, tid string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error) {
+		mu.Lock()
+		round++
+		r := round
+		mu.Unlock()
+		if r == 1 {
+			return domain.SubtaskSplitProposal{
+				TaskID: tid,
+				Mode:   "requirement",
+				Engine: "test-ai",
+				Items: []domain.SubtaskSplitItem{
+					{Title: "修复接口超时", Role: "backend_self", OwnerScope: "self", WorkitemCategory: "Bug"},
+				},
+			}, nil
+		}
+		onStage(domain.SplitJobAnalyzing, "追问调整中")
+		select {
+		case <-blockRound2:
+			return domain.SubtaskSplitProposal{}, nil
+		case <-runCtx.Done():
+			return domain.SubtaskSplitProposal{}, runCtx.Err()
+		}
+	}
+
+	if _, err := sched.StartSplitJob(ctx, taskID, domain.SplitProposalOptions{UseAI: true}); err != nil {
+		t.Fatalf("start round 1: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := sched.GetSplitJob(taskID)
+		return ok && j.Status == domain.SplitJobReady && j.Round == 1
+	})
+
+	// Launch round 2 follow-up, then cancel it; round 1 items must be preserved cleanly!
+	if _, err := sched.StartSplitJob(ctx, taskID, domain.SplitProposalOptions{UseAI: true, ExtraPrompt: "再细化一下"}); err != nil {
+		t.Fatalf("start round 2: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := sched.GetSplitJob(taskID)
+		return ok && j.Status == domain.SplitJobAnalyzing
+	})
+	cancelledJob, ok := sched.CancelSplitJob(taskID)
+	if !ok {
+		t.Fatalf("expected cancel ok")
+	}
+	// Give the cancelled round-2 goroutine time to exit and ensure it does NOT clobber restored round-1 Ready state!
+	time.Sleep(60 * time.Millisecond)
+	afterExit, _ := sched.GetSplitJob(taskID)
+	if cancelledJob.Status != domain.SplitJobReady || afterExit.Status != domain.SplitJobReady || len(afterExit.DraftItems) != 1 || afterExit.DraftItems[0].Title != "修复接口超时" {
+		t.Fatalf("expected round 1 preserved after cancel & worker exit, got immediate=%s afterExit=%s items=%+v", cancelledJob.Status, afterExit.Status, afterExit.DraftItems)
+	}
+	// Late cancel on already-Ready job must be a safe no-op!
+	if _, lateOK := sched.CancelSplitJob(taskID); lateOK {
+		t.Fatalf("expected late cancel on Ready job to return false")
+	}
+
+	// Async apply transitions applying -> done.
+	sched.splitQueue.applyFn = func(runCtx context.Context, parentID string, items []domain.SubtaskSplitItem) (domain.ApplyTaskSplitResult, error) {
+		return domain.ApplyTaskSplitResult{
+			YunxiaoCreated: 1,
+			SplitChildren: []domain.SplitChildRecord{
+				{ID: "c1", Title: items[0].Title, WorkitemCategory: "Bug", YunxiaoProjectID: "proj_1"},
+			},
+		}, nil
+	}
+	if _, err := sched.ApplySplitJobAsync(ctx, taskID, cancelledJob.DraftItems); err != nil {
+		t.Fatalf("apply async: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := sched.GetSplitJob(taskID)
+		return ok && j.Status == domain.SplitJobDone && j.ApplyResult != nil && j.ApplyResult.YunxiaoCreated == 1
+	})
+
+	if removed := sched.ClearFinishedSplitJobs(); removed != 1 {
+		t.Fatalf("expected 1 finished job cleared, got %d", removed)
+	}
+	if sums := sched.ListSplitJobSummaries(); sums == nil || len(sums) != 0 {
+		t.Fatalf("expected non-nil empty slice after clearing all jobs, got %#v", sums)
+	}
+}
+
+func TestSplitProposalSupportsBugReqTaskCategoriesAndProjectOverride(t *testing.T) {
+	raw := `{"rationale":"非云效任务拆分为需求/缺陷/任务","items":[
+		{"role":"backend_self","ownerScope":"self","title":"新增统计需求","description":"desc","workitemCategory":"Req","dependsOnIndex":-1},
+		{"role":"backend_self","ownerScope":"self","title":"修复崩溃缺陷","description":"desc","workitemCategory":"Bug","dependsOnIndex":-1},
+		{"role":"app","ownerScope":"other","title":"端侧联调任务","description":"desc","workitemCategory":"Task","dependsOnIndex":0}
+	]}`
+	prop, ok := intelParseSplitJSON("t_local_1", raw, "requirement")
+	if !ok {
+		t.Fatalf("expected parse ok")
+	}
+	if len(prop.Items) != 3 {
+		t.Fatalf("expected 3 items, got %d", len(prop.Items))
+	}
+	if prop.Items[0].WorkitemCategory != "Req" || prop.Items[1].WorkitemCategory != "Bug" || prop.Items[2].WorkitemCategory != "Task" {
+		t.Fatalf("unexpected categories: %+v", []string{prop.Items[0].WorkitemCategory, prop.Items[1].WorkitemCategory, prop.Items[2].WorkitemCategory})
+	}
+
+	yxCtx := sources.YunxiaoSplitContext{
+		CanCreate:         true,
+		OrgID:             "org_1",
+		ProjectID:         "proj_target",
+		ProjectName:       "目标项目",
+		Projects:          []domain.YunxiaoProjectOption{{ID: "proj_target", Name: "目标项目"}},
+		DefaultTaskTypeID: "wt_task",
+		DefaultReqTypeID:  "wt_req",
+		DefaultBugTypeID:  "wt_bug",
+	}
+	intelEnrichSplitProposal(&prop, domain.Task{ID: "t_local_1", Source: domain.SourceLocal}, domain.DefaultSettings(), yxCtx)
+	if prop.DefaultBugTypeID != "wt_bug" || len(prop.YunxiaoProjects) != 1 {
+		t.Fatalf("expected bug type & projects populated: %+v", prop)
+	}
+	if prop.Items[0].WorkitemTypeID != "wt_req" || prop.Items[1].WorkitemTypeID != "wt_bug" || prop.Items[2].WorkitemTypeID != "wt_task" {
+		t.Fatalf("unexpected resolved workitemTypeIds: %s, %s, %s", prop.Items[0].WorkitemTypeID, prop.Items[1].WorkitemTypeID, prop.Items[2].WorkitemTypeID)
+	}
+	if prop.Items[1].YunxiaoProjectID != "proj_target" {
+		t.Fatalf("expected YunxiaoProjectID inherited, got %q", prop.Items[1].YunxiaoProjectID)
+	}
+}

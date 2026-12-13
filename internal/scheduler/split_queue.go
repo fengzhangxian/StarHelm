@@ -1,0 +1,1032 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"starhelm/internal/domain"
+)
+
+const defaultSplitMaxConcurrency = 3
+
+type splitJobEntry struct {
+	job          domain.SplitJob
+	runID        uint64
+	cancel       context.CancelFunc
+	prevProposal *domain.SubtaskSplitProposal
+	prevItems    []domain.SubtaskSplitItem
+	prevStatus   domain.SplitJobStatus
+}
+
+// splitJobManager coordinates concurrent background AI split jobs and asynchronous split applications
+// so desktop and mobile clients can continuously launch splits, monitor parallel progress, and review
+// completed proposals without blocking or losing results on modal/tab switch.
+type splitJobManager struct {
+	sched *Scheduler
+	mu    sync.Mutex
+	jobs  map[string]*splitJobEntry
+	seq   uint64
+	sem   chan struct{}
+
+	// Optional test hooks (nil in production).
+	proposalFn func(ctx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error)
+	applyFn    func(ctx context.Context, parentTaskID string, items []domain.SubtaskSplitItem) (domain.ApplyTaskSplitResult, error)
+}
+
+func newSplitJobManager(sched *Scheduler) *splitJobManager {
+	return &splitJobManager{
+		sched: sched,
+		jobs:  make(map[string]*splitJobEntry),
+		sem:   make(chan struct{}, defaultSplitMaxConcurrency),
+	}
+}
+
+func isSplitJobRunningStatus(st domain.SplitJobStatus) bool {
+	return st == domain.SplitJobQueued || st == domain.SplitJobPreparing || st == domain.SplitJobAnalyzing || st == domain.SplitJobApplying
+}
+
+func splitJobSortRank(st domain.SplitJobStatus) int {
+	switch st {
+	case domain.SplitJobAnalyzing, domain.SplitJobPreparing:
+		return 0
+	case domain.SplitJobApplying:
+		return 1
+	case domain.SplitJobQueued:
+		return 2
+	case domain.SplitJobReady:
+		return 3
+	case domain.SplitJobFailed:
+		return 4
+	case domain.SplitJobCancelled:
+		return 5
+	case domain.SplitJobDone:
+		return 6
+	default:
+		return 7
+	}
+}
+
+func cloneSplitItems(src []domain.SubtaskSplitItem) []domain.SubtaskSplitItem {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]domain.SubtaskSplitItem, len(src))
+	for i, it := range src {
+		cp := it
+		if it.CreateLocalTask != nil {
+			v := *it.CreateLocalTask
+			cp.CreateLocalTask = &v
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneSplitProposal(p *domain.SubtaskSplitProposal) *domain.SubtaskSplitProposal {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Items = cloneSplitItems(p.Items)
+	if len(p.Warnings) > 0 {
+		cp.Warnings = append([]string(nil), p.Warnings...)
+	}
+	if len(p.InspectedRepos) > 0 {
+		cp.InspectedRepos = append([]string(nil), p.InspectedRepos...)
+	}
+	if len(p.AutoRefFiles) > 0 {
+		cp.AutoRefFiles = append([]domain.SplitRefFile(nil), p.AutoRefFiles...)
+	}
+	if len(p.YunxiaoProjects) > 0 {
+		cp.YunxiaoProjects = append([]domain.YunxiaoProjectOption(nil), p.YunxiaoProjects...)
+	}
+	if len(p.Members) > 0 {
+		cp.Members = append([]domain.TaskMemberOption(nil), p.Members...)
+	}
+	if len(p.WorkitemTypes) > 0 {
+		cp.WorkitemTypes = append([]domain.YunxiaoWorkitemTypeOption(nil), p.WorkitemTypes...)
+	}
+	if len(p.SavedRoleAssignees) > 0 {
+		cp.SavedRoleAssignees = make(map[string]domain.SplitRoleAssignee, len(p.SavedRoleAssignees))
+		for k, v := range p.SavedRoleAssignees {
+			cp.SavedRoleAssignees[k] = v
+		}
+	}
+	return &cp
+}
+
+func cloneSplitJob(j domain.SplitJob) domain.SplitJob {
+	cp := j
+	cp.Proposal = cloneSplitProposal(j.Proposal)
+	cp.DraftItems = cloneSplitItems(j.DraftItems)
+	if len(j.Options.LockedRoles) > 0 {
+		cp.Options.LockedRoles = append([]string(nil), j.Options.LockedRoles...)
+	}
+	if len(j.Options.RepoPaths) > 0 {
+		cp.Options.RepoPaths = append([]string(nil), j.Options.RepoPaths...)
+	}
+	if len(j.Options.FilePaths) > 0 {
+		cp.Options.FilePaths = append([]string(nil), j.Options.FilePaths...)
+	}
+	cp.Options.DraftItems = cloneSplitItems(j.Options.DraftItems)
+	if len(j.Options.RevisionHistory) > 0 {
+		cp.Options.RevisionHistory = append([]domain.SplitRevisionTurn(nil), j.Options.RevisionHistory...)
+	}
+	if len(j.History) > 0 {
+		cp.History = make([]domain.SplitRoundSnapshot, len(j.History))
+		for i, h := range j.History {
+			hcp := h
+			hcp.Proposal = cloneSplitProposal(h.Proposal)
+			hcp.Items = cloneSplitItems(h.Items)
+			cp.History[i] = hcp
+		}
+	}
+	if len(j.Files) > 0 {
+		cp.Files = append([]domain.SplitRefFile(nil), j.Files...)
+	}
+	if len(j.RemovedFilePaths) > 0 {
+		cp.RemovedFilePaths = append([]string(nil), j.RemovedFilePaths...)
+	}
+	if j.ApplyResult != nil {
+		ar := *j.ApplyResult
+		if len(ar.CreatedLocal) > 0 {
+			ar.CreatedLocal = append([]domain.Task(nil), ar.CreatedLocal...)
+		}
+		if len(ar.SplitChildren) > 0 {
+			ar.SplitChildren = append([]domain.SplitChildRecord(nil), ar.SplitChildren...)
+		}
+		if len(ar.Warnings) > 0 {
+			ar.Warnings = append([]string(nil), ar.Warnings...)
+		}
+		cp.ApplyResult = &ar
+	}
+	return cp
+}
+
+func summarizeSplitJob(j domain.SplitJob) domain.SplitJobSummary {
+	itemCnt := len(j.DraftItems)
+	if itemCnt == 0 && j.Proposal != nil {
+		itemCnt = len(j.Proposal.Items)
+	}
+	selfOnly := false
+	items := j.DraftItems
+	if len(items) == 0 && j.Proposal != nil {
+		items = j.Proposal.Items
+	}
+	mode := j.Mode
+	if mode == "" && j.Proposal != nil {
+		mode = j.Proposal.Mode
+	}
+	if mode == "requirement" && len(items) > 0 {
+		selfOnly = true
+		for _, it := range items {
+			if strings.ToLower(strings.TrimSpace(it.OwnerScope)) != "self" {
+				selfOnly = false
+				break
+			}
+		}
+	}
+	sum := domain.SplitJobSummary{
+		TaskID:        j.TaskID,
+		TaskTitle:     j.TaskTitle,
+		Source:        j.Source,
+		SourceLabel:   j.SourceLabel,
+		SourceProject: j.SourceProject,
+		Status:        j.Status,
+		Stage:         j.Stage,
+		Round:         j.Round,
+		Mode:          mode,
+		ItemCount:     itemCnt,
+		SelfOnly:      selfOnly,
+		Engine:        j.Engine,
+		Error:         j.Error,
+		Notice:        j.Notice,
+		CreatedAt:     j.CreatedAt,
+		StartedAt:     j.StartedAt,
+		UpdatedAt:     j.UpdatedAt,
+		FinishedAt:    j.FinishedAt,
+	}
+	if j.ApplyResult != nil {
+		sum.YunxiaoCreated = j.ApplyResult.YunxiaoCreated
+		sum.YunxiaoFailed = j.ApplyResult.YunxiaoFailed
+		sum.LocalCreated = len(j.ApplyResult.CreatedLocal)
+	}
+	return sum
+}
+
+func (s *Scheduler) splitParentCtx() context.Context {
+	s.mu.Lock()
+	ctx := s.bgCtx
+	s.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (m *splitJobManager) emitChangedLocked(taskID string, reason ...string) {
+	summaries := m.summariesLocked()
+	r := ""
+	if len(reason) > 0 {
+		r = reason[0]
+	}
+	m.mu.Unlock()
+	payload := map[string]any{
+		"taskId": taskID,
+		"jobs":   summaries,
+	}
+	if r != "" {
+		payload["reason"] = r
+	}
+	m.sched.emit("split:changed", payload)
+	m.mu.Lock()
+}
+
+func (m *splitJobManager) summariesLocked() []domain.SplitJobSummary {
+	if len(m.jobs) == 0 {
+		return []domain.SplitJobSummary{}
+	}
+	out := make([]domain.SplitJobSummary, 0, len(m.jobs))
+	for _, e := range m.jobs {
+		out = append(out, summarizeSplitJob(e.job))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := splitJobSortRank(out[i].Status), splitJobSortRank(out[j].Status)
+		if ri != rj {
+			return ri < rj
+		}
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
+	return out
+}
+
+func (s *Scheduler) ListSplitJobSummaries() []domain.SplitJobSummary {
+	if s == nil || s.splitQueue == nil {
+		return nil
+	}
+	m := s.splitQueue
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.summariesLocked()
+}
+
+func (s *Scheduler) ListSplitJobs() []domain.SplitJob {
+	if s == nil || s.splitQueue == nil {
+		return nil
+	}
+	m := s.splitQueue
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.jobs) == 0 {
+		return []domain.SplitJob{}
+	}
+	out := make([]domain.SplitJob, 0, len(m.jobs))
+	for _, e := range m.jobs {
+		out = append(out, cloneSplitJob(e.job))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := splitJobSortRank(out[i].Status), splitJobSortRank(out[j].Status)
+		if ri != rj {
+			return ri < rj
+		}
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
+	return out
+}
+
+func (s *Scheduler) GetSplitJob(taskID string) (domain.SplitJob, bool) {
+	if s == nil || s.splitQueue == nil {
+		return domain.SplitJob{}, false
+	}
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return domain.SplitJob{}, false
+	}
+	m := s.splitQueue
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.jobs[id]
+	if !ok {
+		return domain.SplitJob{}, false
+	}
+	return cloneSplitJob(e.job), true
+}
+
+// StartSplitJob queues and runs a non-blocking AI/rule split proposal job for taskID.
+func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domain.SplitProposalOptions) (domain.SplitJob, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return domain.SplitJob{}, errors.New("缺少任务 ID")
+	}
+	task, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return domain.SplitJob{}, err
+	}
+	if task == nil {
+		return domain.SplitJob{}, errors.New("任务不存在")
+	}
+
+	// Pre-validate repo selection synchronously so invalid config fails immediately with clear message.
+	cfg, _ := s.store.LoadSettings(ctx)
+	if _, _, repoErr := intelResolveSplitCodeRepos(*task, cfg, opts); repoErr != nil {
+		return domain.SplitJob{}, repoErr
+	}
+
+	m := s.splitQueue
+	now := time.Now().UTC()
+
+	m.mu.Lock()
+	existing := m.jobs[id]
+	if existing != nil && existing.job.Status == domain.SplitJobApplying {
+		m.mu.Unlock()
+		return domain.SplitJob{}, errors.New("该任务正在创建子单，请稍候")
+	}
+	if existing != nil && existing.cancel != nil {
+		existing.cancel()
+		existing.cancel = nil
+	}
+
+	m.seq++
+	runID := m.seq
+	runCtx, cancelFn := context.WithCancel(s.splitParentCtx())
+
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode != "requirement" && mode != "steps" {
+		if existing != nil && (existing.job.Mode == "requirement" || existing.job.Mode == "steps") {
+			mode = existing.job.Mode
+		} else if intelIsProductRequirement(*task) {
+			mode = "requirement"
+		} else {
+			mode = "steps"
+		}
+	}
+	opts.Mode = mode
+
+	var entry *splitJobEntry
+	if existing != nil {
+		entry = existing
+	} else {
+		entry = &splitJobEntry{
+			job: domain.SplitJob{
+				TaskID:    id,
+				CreatedAt: now,
+			},
+		}
+		m.jobs[id] = entry
+	}
+
+	// Save previous good proposal so follow-up cancellation/fallback preserves prior items.
+	if opts.FreshReset {
+		entry.prevProposal = nil
+		entry.prevItems = nil
+		entry.prevStatus = ""
+		entry.job.Proposal = nil
+		entry.job.History = nil
+		entry.job.DraftItems = nil
+		entry.job.Round = 0
+	} else if len(entry.job.DraftItems) > 0 {
+		entry.prevProposal = cloneSplitProposal(entry.job.Proposal)
+		entry.prevItems = cloneSplitItems(entry.job.DraftItems)
+		entry.prevStatus = entry.job.Status
+	}
+
+	// Fill DraftItems/RevisionHistory from job state if caller omitted them on a follow-up.
+	if !opts.FreshReset && len(opts.DraftItems) == 0 && len(entry.job.DraftItems) > 0 {
+		opts.DraftItems = cloneSplitItems(entry.job.DraftItems)
+		if opts.DraftRationale == "" && entry.job.Proposal != nil {
+			opts.DraftRationale = entry.job.Proposal.Rationale
+		}
+	}
+	if !opts.FreshReset && len(opts.RevisionHistory) == 0 && len(entry.job.History) > 0 {
+		start := 0
+		if len(entry.job.History) > 6 {
+			start = len(entry.job.History) - 6
+		}
+		for _, h := range entry.job.History[start:] {
+			var sums []string
+			for _, it := range h.Items {
+				if len(sums) >= 6 {
+					break
+				}
+				lbl := intelFallbackStr(strings.TrimSpace(it.RoleLabel), intelSplitRoleLabel(it.Role))
+				sums = append(sums, fmt.Sprintf("[%s] %s", lbl, strings.TrimSpace(it.Title)))
+			}
+			rat := ""
+			if h.Proposal != nil {
+				rat = h.Proposal.Rationale
+			}
+			opts.RevisionHistory = append(opts.RevisionHistory, domain.SplitRevisionTurn{
+				Round:         h.Round,
+				Prompt:        h.Prompt,
+				Rationale:     rat,
+				ItemSummaries: sums,
+			})
+		}
+	}
+
+	entry.runID = runID
+	entry.cancel = cancelFn
+	entry.job.TaskTitle = task.Title
+	entry.job.Source = task.Source
+	entry.job.SourceLabel = task.SourceLabel
+	entry.job.SourceProject = task.SourceProject
+	entry.job.Mode = mode
+	entry.job.Options = opts
+	entry.job.Status = domain.SplitJobQueued
+	entry.job.Stage = "正在排队，即将开始"
+	entry.job.Error = ""
+	entry.job.Notice = ""
+	entry.job.StartedAt = &now
+	entry.job.UpdatedAt = now
+	entry.job.FinishedAt = nil
+	if opts.ProjectRules != "" {
+		entry.job.ProjectRulesDraft = opts.ProjectRules
+	}
+
+	snapshot := cloneSplitJob(entry.job)
+	m.emitChangedLocked(id)
+	m.mu.Unlock()
+
+	go m.runProposalWorker(runCtx, id, runID, opts)
+	return snapshot, nil
+}
+
+func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID string, runID uint64, opts domain.SplitProposalOptions) {
+	// Acquire bounded concurrency slot while honoring cancellation.
+	select {
+	case m.sem <- struct{}{}:
+		defer func() { <-m.sem }()
+	case <-runCtx.Done():
+		m.finishCancelled(taskID, runID)
+		return
+	}
+
+	// Mark active start time when slot is acquired.
+	m.updateStage(taskID, runID, domain.SplitJobPreparing, "准备拆单上下文", true)
+
+	onStage := func(st domain.SplitJobStatus, stage string) {
+		m.updateStage(taskID, runID, st, stage, false)
+	}
+
+	var prop domain.SubtaskSplitProposal
+	var err error
+	if m.proposalFn != nil {
+		prop, err = m.proposalFn(runCtx, taskID, opts, onStage)
+	} else {
+		prop, err = m.sched.splitTaskProposalWithStage(runCtx, taskID, opts, onStage)
+	}
+
+	if runCtx.Err() != nil {
+		m.finishCancelled(taskID, runID)
+		return
+	}
+
+	now := time.Now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.jobs[taskID]
+	if !ok || e.runID != runID {
+		return
+	}
+	e.cancel = nil
+	e.job.UpdatedAt = now
+	e.job.FinishedAt = &now
+
+	if err != nil {
+		if len(e.prevItems) > 0 && !opts.FreshReset {
+			// Preserve prior ready proposal on follow-up error.
+			e.job.Status = domain.SplitJobReady
+			e.job.Stage = "追问未成功，已保留上一轮方案"
+			e.job.Error = err.Error()
+		} else {
+			e.job.Status = domain.SplitJobFailed
+			e.job.Stage = "拆单失败"
+			e.job.Error = err.Error()
+		}
+		m.emitChangedLocked(taskID)
+		return
+	}
+
+	isAiFallback := false
+	if opts.UseAI {
+		for _, w := range prop.Warnings {
+			if strings.Contains(w, "已自动回退为内置规则") {
+				isAiFallback = true
+				break
+			}
+		}
+	}
+
+	if isAiFallback && !opts.FreshReset && len(e.prevItems) > 0 {
+		// Keep previous good draft items intact on follow-up AI fallback.
+		if e.job.Proposal == nil {
+			e.job.Proposal = cloneSplitProposal(e.prevProposal)
+		}
+		if e.job.Proposal != nil {
+			e.job.Proposal.Warnings = append([]string(nil), prop.Warnings...)
+		}
+		e.job.DraftItems = cloneSplitItems(e.prevItems)
+		e.job.Status = domain.SplitJobReady
+		e.job.Stage = "AI 调整未成功，已保留上一轮方案"
+		if len(prop.Warnings) > 0 {
+			e.job.Notice = prop.Warnings[0]
+		}
+		m.emitChangedLocked(taskID)
+		return
+	}
+
+	propCopy := cloneSplitProposal(&prop)
+	nextItems := cloneSplitItems(prop.Items)
+	e.job.Proposal = propCopy
+	e.job.DraftItems = nextItems
+	e.job.Mode = intelFallbackStr(prop.Mode, e.job.Mode)
+	e.job.Engine = prop.Engine
+	if prop.ProjectRuleKey != "" {
+		e.job.ProjectRuleKey = prop.ProjectRuleKey
+	}
+	if prop.ProjectSplitRules != "" && e.job.ProjectRulesDraft == "" {
+		e.job.ProjectRulesDraft = prop.ProjectSplitRules
+	}
+	if !isAiFallback {
+		if opts.FreshReset {
+			e.job.History = nil
+		}
+		round := len(e.job.History) + 1
+		e.job.Round = round
+		e.job.History = append(e.job.History, domain.SplitRoundSnapshot{
+			Round:     round,
+			Prompt:    strings.TrimSpace(opts.ExtraPrompt),
+			Proposal:  cloneSplitProposal(&prop),
+			Items:     cloneSplitItems(nextItems),
+			CreatedAt: now,
+		})
+		if len(e.job.History) > 10 {
+			e.job.History = e.job.History[len(e.job.History)-10:]
+		}
+		e.job.Options.ExtraPrompt = ""
+	}
+	e.job.Status = domain.SplitJobReady
+	e.job.Stage = fmt.Sprintf("方案已就绪（%d 条子任务）", len(nextItems))
+	e.job.Error = ""
+	if isAiFallback && len(prop.Warnings) > 0 {
+		e.job.Notice = prop.Warnings[0]
+	} else {
+		e.job.Notice = ""
+	}
+	e.prevProposal = nil
+	e.prevItems = nil
+	e.prevStatus = ""
+	m.emitChangedLocked(taskID)
+}
+
+func (m *splitJobManager) updateStage(taskID string, runID uint64, st domain.SplitJobStatus, stage string, resetStart bool) {
+	now := time.Now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.jobs[taskID]
+	if !ok || e.runID != runID {
+		return
+	}
+	if e.job.Status == st && e.job.Stage == stage && !resetStart {
+		return
+	}
+	e.job.Status = st
+	e.job.Stage = stage
+	if resetStart {
+		e.job.StartedAt = &now
+	}
+	e.job.UpdatedAt = now
+	m.emitChangedLocked(taskID)
+}
+
+func (m *splitJobManager) finishCancelled(taskID string, runID uint64) {
+	now := time.Now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.jobs[taskID]
+	if !ok || e.runID != runID {
+		return
+	}
+	e.cancel = nil
+	e.job.UpdatedAt = now
+	e.job.FinishedAt = &now
+	if len(e.prevItems) > 0 {
+		e.job.Proposal = cloneSplitProposal(e.prevProposal)
+		e.job.DraftItems = cloneSplitItems(e.prevItems)
+		e.job.Status = domain.SplitJobReady
+		e.job.Stage = "已取消本轮调整，保留上一轮方案"
+		e.job.Notice = "已取消本轮调整"
+	} else {
+		e.job.Status = domain.SplitJobCancelled
+		e.job.Stage = "已取消"
+	}
+	e.prevProposal = nil
+	e.prevItems = nil
+	e.prevStatus = ""
+	m.emitChangedLocked(taskID)
+}
+
+// BatchStartSplitJobs starts split jobs for multiple task IDs concurrently (bounded by worker pool).
+func (s *Scheduler) BatchStartSplitJobs(ctx context.Context, taskIDs []string, baseOpts domain.SplitProposalOptions) (domain.BatchSplitStartResult, error) {
+	var res domain.BatchSplitStartResult
+	if len(taskIDs) == 0 {
+		return res, errors.New("请至少选择一个待拆任务")
+	}
+	cfg, _ := s.store.LoadSettings(ctx)
+	seen := make(map[string]bool, len(taskIDs))
+	for _, rawID := range taskIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+
+		// Skip tasks already actively running or applying.
+		s.splitQueue.mu.Lock()
+		ex := s.splitQueue.jobs[id]
+		alreadyBusy := ex != nil && isSplitJobRunningStatus(ex.job.Status)
+		s.splitQueue.mu.Unlock()
+		if alreadyBusy {
+			res.Skipped = append(res.Skipped, id)
+			continue
+		}
+
+		taskOpts := baseOpts
+		// For batch launch with code inspection enabled and no explicit repo chosen:
+		// default to "auto" when repos exist, otherwise gracefully turn off inspectCode instead of failing the batch!
+		if taskOpts.UseAI && taskOpts.InspectCode && strings.TrimSpace(taskOpts.CodeInspectMode) == "" && len(taskOpts.RepoPaths) == 0 && strings.TrimSpace(taskOpts.RepoPath) == "" {
+			if len(cfg.Repos) > 0 {
+				taskOpts.CodeInspectMode = "auto"
+			} else {
+				tk, _ := s.store.GetTask(ctx, id)
+				if tk != nil && (strings.TrimSpace(tk.RepoPath) != "" || strings.TrimSpace(tk.WorkspacePath) != "") {
+					taskOpts.CodeInspectMode = "auto"
+				} else {
+					taskOpts.InspectCode = false
+				}
+			}
+		}
+		job, err := s.StartSplitJob(ctx, id, taskOpts)
+		if err != nil {
+			if res.Errors == nil {
+				res.Errors = map[string]string{}
+			}
+			res.Errors[id] = err.Error()
+			continue
+		}
+		res.Started = append(res.Started, summarizeSplitJob(job))
+	}
+	return res, nil
+}
+
+// CancelSplitJob cancels a queued or running split job (atomically bumping runID so exiting worker goroutines
+// cannot overwrite restored prior-round state or clobber already-finished jobs).
+func (s *Scheduler) CancelSplitJob(taskID string) (domain.SplitJob, bool) {
+	id := strings.TrimSpace(taskID)
+	if id == "" || s.splitQueue == nil {
+		return domain.SplitJob{}, false
+	}
+	m := s.splitQueue
+	m.mu.Lock()
+	e, ok := m.jobs[id]
+	if !ok {
+		m.mu.Unlock()
+		return domain.SplitJob{}, false
+	}
+	if !isSplitJobRunningStatus(e.job.Status) || e.job.Status == domain.SplitJobApplying {
+		cp := cloneSplitJob(e.job)
+		m.mu.Unlock()
+		return cp, false
+	}
+	m.seq++
+	newRunID := m.seq
+	e.runID = newRunID
+	cancel := e.cancel
+	e.cancel = nil
+	now := time.Now().UTC()
+	e.job.UpdatedAt = now
+	e.job.FinishedAt = &now
+	if len(e.prevItems) > 0 {
+		e.job.Proposal = cloneSplitProposal(e.prevProposal)
+		e.job.DraftItems = cloneSplitItems(e.prevItems)
+		e.job.Status = domain.SplitJobReady
+		e.job.Stage = "已取消本轮调整，保留上一轮方案"
+		e.job.Notice = "已取消本轮调整"
+	} else {
+		e.job.Status = domain.SplitJobCancelled
+		e.job.Stage = "已取消"
+	}
+	e.prevProposal = nil
+	e.prevItems = nil
+	e.prevStatus = ""
+	cp := cloneSplitJob(e.job)
+	m.emitChangedLocked(id)
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	return cp, true
+}
+
+// RetrySplitJob retries a failed or cancelled split job with its last saved options.
+func (s *Scheduler) RetrySplitJob(ctx context.Context, taskID string) (domain.SplitJob, error) {
+	id := strings.TrimSpace(taskID)
+	job, ok := s.GetSplitJob(id)
+	if !ok {
+		return domain.SplitJob{}, errors.New("未找到对应的拆单记录")
+	}
+	return s.StartSplitJob(ctx, id, job.Options)
+}
+
+// UpdateSplitJobDraft persists client edits to a job's draft items/config across views & devices.
+func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patch domain.SplitJobDraftPatch) (domain.SplitJob, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return domain.SplitJob{}, errors.New("缺少任务 ID")
+	}
+	m := s.splitQueue
+	now := time.Now().UTC()
+
+	m.mu.Lock()
+	e, ok := m.jobs[id]
+	if !ok {
+		m.mu.Unlock()
+		task, err := s.store.GetTask(ctx, id)
+		if err != nil {
+			return domain.SplitJob{}, err
+		}
+		if task == nil {
+			return domain.SplitJob{}, errors.New("任务不存在")
+		}
+		m.mu.Lock()
+		e, ok = m.jobs[id]
+		if !ok {
+			e = &splitJobEntry{
+				job: domain.SplitJob{
+					TaskID:        id,
+					TaskTitle:     task.Title,
+					Source:        task.Source,
+					SourceLabel:   task.SourceLabel,
+					SourceProject: task.SourceProject,
+					Status:        domain.SplitJobReady,
+					Stage:         "草稿编辑中",
+					CreatedAt:     now,
+					UpdatedAt:     now,
+				},
+			}
+			m.jobs[id] = e
+		}
+	}
+	if patch.Mode != "" {
+		e.job.Mode = patch.Mode
+	}
+	if patch.Options != nil {
+		e.job.Options = *patch.Options
+	}
+	if patch.Proposal != nil {
+		e.job.Proposal = cloneSplitProposal(patch.Proposal)
+	}
+	if patch.HasDraftItems {
+		e.job.DraftItems = cloneSplitItems(patch.DraftItems)
+	}
+	if patch.HasHistory {
+		e.job.History = make([]domain.SplitRoundSnapshot, len(patch.History))
+		for i, h := range patch.History {
+			hcp := h
+			hcp.Proposal = cloneSplitProposal(h.Proposal)
+			hcp.Items = cloneSplitItems(h.Items)
+			e.job.History[i] = hcp
+		}
+		e.job.Round = len(e.job.History)
+	}
+	if patch.HasFiles {
+		e.job.Files = append([]domain.SplitRefFile(nil), patch.Files...)
+	}
+	if patch.RemovedFilePaths != nil {
+		e.job.RemovedFilePaths = append([]string(nil), patch.RemovedFilePaths...)
+	}
+	if patch.ProjectRuleKey != "" {
+		e.job.ProjectRuleKey = patch.ProjectRuleKey
+	}
+	if patch.ProjectRulesDraft != "" {
+		e.job.ProjectRulesDraft = patch.ProjectRulesDraft
+	}
+	e.job.UpdatedAt = now
+	cp := cloneSplitJob(e.job)
+	m.emitChangedLocked(id, "draft")
+	m.mu.Unlock()
+	return cp, nil
+}
+
+// ApplySplitJobAsync runs ApplyTaskSplitEx in the background so users can immediately continue
+// reviewing or splitting the next requirement while Yunxiao subtasks are being created.
+func (s *Scheduler) ApplySplitJobAsync(ctx context.Context, taskID string, items []domain.SubtaskSplitItem) (domain.SplitJob, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return domain.SplitJob{}, errors.New("缺少任务 ID")
+	}
+	validCnt := 0
+	for _, it := range items {
+		if strings.TrimSpace(it.Title) != "" {
+			validCnt++
+		}
+	}
+	if validCnt == 0 {
+		return domain.SplitJob{}, errors.New("请至少填写一个子任务标题")
+	}
+	task, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return domain.SplitJob{}, err
+	}
+	if task == nil {
+		return domain.SplitJob{}, errors.New("父任务不存在")
+	}
+
+	m := s.splitQueue
+	now := time.Now().UTC()
+	cleanItems := cloneSplitItems(items)
+
+	m.mu.Lock()
+	e, ok := m.jobs[id]
+	if ok && e.job.Status == domain.SplitJobApplying {
+		m.mu.Unlock()
+		return domain.SplitJob{}, errors.New("该任务正在创建子单，请勿重复提交")
+	}
+	if ok && e.cancel != nil {
+		e.cancel()
+		e.cancel = nil
+	}
+	if !ok {
+		e = &splitJobEntry{
+			job: domain.SplitJob{
+				TaskID:    id,
+				CreatedAt: now,
+			},
+		}
+		m.jobs[id] = e
+	}
+	m.seq++
+	runID := m.seq
+	e.runID = runID
+	e.job.TaskTitle = task.Title
+	e.job.Source = task.Source
+	e.job.SourceLabel = task.SourceLabel
+	e.job.SourceProject = task.SourceProject
+	e.job.DraftItems = cleanItems
+	e.job.Status = domain.SplitJobApplying
+	e.job.Stage = fmt.Sprintf("正在创建 %d 条子任务…", validCnt)
+	e.job.Error = ""
+	e.job.Notice = ""
+	e.job.StartedAt = &now
+	e.job.UpdatedAt = now
+	e.job.FinishedAt = nil
+	cp := cloneSplitJob(e.job)
+	m.emitChangedLocked(id)
+	m.mu.Unlock()
+
+	go func() {
+		applyCtx := s.splitParentCtx()
+		var res domain.ApplyTaskSplitResult
+		var aErr error
+		if m.applyFn != nil {
+			res, aErr = m.applyFn(applyCtx, id, cleanItems)
+		} else {
+			res, aErr = s.ApplyTaskSplitEx(applyCtx, id, cleanItems)
+		}
+		doneAt := time.Now().UTC()
+		m.mu.Lock()
+		cur, exists := m.jobs[id]
+		if !exists || cur.runID != runID {
+			m.mu.Unlock()
+			return
+		}
+		cur.job.UpdatedAt = doneAt
+		cur.job.FinishedAt = &doneAt
+		if aErr != nil {
+			cur.job.Status = domain.SplitJobReady
+			cur.job.Stage = "建单失败，可重试"
+			cur.job.Error = aErr.Error()
+		} else {
+			resCopy := res
+			cur.job.ApplyResult = &resCopy
+			cur.job.DraftItems = nil
+			cur.job.Status = domain.SplitJobDone
+			parts := []string{}
+			if res.YunxiaoCreated > 0 {
+				parts = append(parts, fmt.Sprintf("已建 %d 条云效单", res.YunxiaoCreated))
+			}
+			if len(res.CreatedLocal) > 0 {
+				parts = append(parts, fmt.Sprintf("%d 条进待办", len(res.CreatedLocal)))
+			}
+			if res.YunxiaoFailed > 0 {
+				parts = append(parts, fmt.Sprintf("%d 条失败", res.YunxiaoFailed))
+			}
+			if len(parts) > 0 {
+				cur.job.Stage = strings.Join(parts, " · ")
+			} else {
+				cur.job.Stage = fmt.Sprintf("已拆分 %d 条", len(res.SplitChildren))
+			}
+			cur.job.Error = ""
+		}
+		m.emitChangedLocked(id)
+		m.mu.Unlock()
+		if aErr == nil {
+			s.emit("state:changed", nil)
+		}
+	}()
+
+	return cp, nil
+}
+
+// DismissSplitJob removes a split job from the active progress queue (cancelling first if still active).
+func (s *Scheduler) DismissSplitJob(taskID string) bool {
+	id := strings.TrimSpace(taskID)
+	if id == "" || s.splitQueue == nil {
+		return false
+	}
+	m := s.splitQueue
+	m.mu.Lock()
+	e, ok := m.jobs[id]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	if e.job.Status == domain.SplitJobApplying {
+		m.mu.Unlock()
+		return false
+	}
+	cancel := e.cancel
+	delete(m.jobs, id)
+	m.emitChangedLocked(id)
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return true
+}
+
+// ClearFinishedSplitJobs clears done, failed, and cancelled jobs from the split progress queue.
+func (s *Scheduler) ClearFinishedSplitJobs() int {
+	if s == nil || s.splitQueue == nil {
+		return 0
+	}
+	m := s.splitQueue
+	m.mu.Lock()
+	removed := 0
+	for id, e := range m.jobs {
+		if e.job.Status == domain.SplitJobDone || e.job.Status == domain.SplitJobFailed || e.job.Status == domain.SplitJobCancelled {
+			delete(m.jobs, id)
+			removed++
+		}
+	}
+	if removed > 0 {
+		m.emitChangedLocked("")
+	}
+	m.mu.Unlock()
+	return removed
+}
+
+func (s *Scheduler) markSplitJobSkipped(taskID string) {
+	if s == nil || s.splitQueue == nil {
+		return
+	}
+	id := strings.TrimSpace(taskID)
+	m := s.splitQueue
+	now := time.Now().UTC()
+	m.mu.Lock()
+	e, ok := m.jobs[id]
+	if !ok || e.job.Status == domain.SplitJobApplying {
+		m.mu.Unlock()
+		return
+	}
+	m.seq++
+	e.runID = m.seq
+	cancel := e.cancel
+	e.cancel = nil
+	e.prevProposal = nil
+	e.prevItems = nil
+	e.prevStatus = ""
+	e.job.Status = domain.SplitJobDone
+	e.job.Stage = "已标为不拆"
+	e.job.DraftItems = nil
+	e.job.Error = ""
+	e.job.UpdatedAt = now
+	e.job.FinishedAt = &now
+	m.emitChangedLocked(id)
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}

@@ -1,0 +1,724 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Alert,
+  FlatList,
+  Pressable,
+  RefreshControl,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import * as Haptics from 'expo-haptics';
+import { Ionicons } from '@expo/vector-icons';
+import { ElapsedText } from '../components/ElapsedText';
+import { GlassButton, GlassSurface, GlassSwitch } from '../components/LiquidGlass';
+import { RADIUS, type ThemePalette } from '../theme';
+import type {
+  BatchSplitStartResult,
+  MobileTaskSummary,
+  SplitJobStatus,
+  SplitJobSummary,
+} from '../types';
+
+type SplitTab = 'queue' | 'unsplit' | 'done';
+
+interface SplitWorkbenchScreenProps {
+  theme: ThemePalette;
+  tasks: MobileTaskSummary[];
+  splitJobs: SplitJobSummary[];
+  online: boolean;
+  refreshing: boolean;
+  hasRepos: boolean;
+  onRefresh: () => void;
+  onOpenTaskSplit: (taskId: string) => void;
+  onBatchStart: (
+    taskIds: string[],
+    opts: { inspectCode: boolean },
+  ) => Promise<BatchSplitStartResult>;
+  onCancelJob: (taskId: string) => Promise<void>;
+  onRetryJob: (taskId: string) => Promise<void>;
+  onDismissJob: (taskId: string) => Promise<void>;
+  onClearFinished: () => Promise<void>;
+}
+
+function isRunningStatus(st?: SplitJobStatus): boolean {
+  return st === 'queued' || st === 'preparing' || st === 'analyzing' || st === 'applying';
+}
+
+export function SplitWorkbenchScreen({
+  theme,
+  tasks,
+  splitJobs,
+  online,
+  refreshing,
+  hasRepos,
+  onRefresh,
+  onOpenTaskSplit,
+  onBatchStart,
+  onCancelJob,
+  onRetryJob,
+  onDismissJob,
+  onClearFinished,
+}: SplitWorkbenchScreenProps) {
+  const [tab, setTab] = useState<SplitTab>(splitJobs.length > 0 ? 'queue' : 'unsplit');
+  const [query, setQuery] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchInspectCode, setBatchInspectCode] = useState(hasRepos);
+  const userToggledInspectRef = useRef(false);
+  const [launchingBatch, setLaunchingBatch] = useState(false);
+  const [busyJobIds, setBusyJobIds] = useState<Record<string, boolean>>({});
+  const [clearingFinished, setClearingFinished] = useState(false);
+
+  useEffect(() => {
+    if (hasRepos && !userToggledInspectRef.current) {
+      setBatchInspectCode(true);
+    }
+  }, [hasRepos]);
+
+  const jobByTaskId = useMemo(() => {
+    const m = new Map<string, SplitJobSummary>();
+    for (const j of splitJobs) m.set(j.taskId, j);
+    return m;
+  }, [splitJobs]);
+
+  const taskById = useMemo(() => {
+    const m = new Map<string, MobileTaskSummary>();
+    for (const t of tasks) m.set(t.id, t);
+    return m;
+  }, [tasks]);
+
+  const { unsplitTasks, doneTasks } = useMemo(() => {
+    const unsplit: MobileTaskSummary[] = [];
+    const done: MobileTaskSummary[] = [];
+    for (const t of tasks) {
+      if (String(t.status) === 'archived') continue;
+      if ((t.splitCount && t.splitCount > 0) || t.splitReviewed) {
+        done.push(t);
+      } else if (!t.isSplitChild && t.status !== 'done' && t.status !== 'failed' && t.status !== 'cancelled') {
+        unsplit.push(t);
+      }
+    }
+    return { unsplitTasks: unsplit, doneTasks: done };
+  }, [tasks]);
+
+  const activeCnt = useMemo(() => splitJobs.filter(j => isRunningStatus(j.status)).length, [splitJobs]);
+  const readyCnt = useMemo(() => splitJobs.filter(j => j.status === 'ready').length, [splitJobs]);
+  const finishedCnt = useMemo(
+    () =>
+      splitJobs.filter(j => j.status === 'done' || j.status === 'failed' || j.status === 'cancelled')
+        .length,
+    [splitJobs],
+  );
+
+  const q = query.trim().toLowerCase();
+
+  const rows = useMemo<Array<{ id: string; task?: MobileTaskSummary; job?: SplitJobSummary }>>(() => {
+    if (tab === 'queue') {
+      return splitJobs
+        .filter(j => {
+          if (!q) return true;
+          const tk = taskById.get(j.taskId);
+          return `${j.taskTitle} ${tk?.title || ''} ${j.sourceLabel || ''} ${j.stage || ''}`
+            .toLowerCase()
+            .includes(q);
+        })
+        .map(j => ({ id: j.taskId, task: taskById.get(j.taskId), job: j }));
+    }
+    const base = tab === 'done' ? doneTasks : unsplitTasks;
+    return base
+      .filter(t => {
+        if (!q) return true;
+        return `${t.title} ${t.sourceLabel || ''} ${t.repoName || ''}`.toLowerCase().includes(q);
+      })
+      .map(t => ({ id: t.id, task: t, job: jobByTaskId.get(t.id) }));
+  }, [tab, splitJobs, doneTasks, unsplitTasks, q, taskById, jobByTaskId]);
+
+  const validSelectableIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of unsplitTasks) {
+      const j = jobByTaskId.get(t.id);
+      if (!j || !isRunningStatus(j.status)) set.add(t.id);
+    }
+    return set;
+  }, [unsplitTasks, jobByTaskId]);
+
+  useEffect(() => {
+    setSelectedIds(prev => {
+      const next = prev.filter(id => validSelectableIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [validSelectableIds]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectableUnsplitIds = useMemo(
+    () =>
+      tab === 'unsplit'
+        ? rows.filter(r => !r.job || !isRunningStatus(r.job.status)).map(r => r.id)
+        : [],
+    [tab, rows],
+  );
+  const allSelected =
+    selectableUnsplitIds.length > 0 && selectableUnsplitIds.every(id => selectedSet.has(id));
+
+  const runJobAction = async (taskId: string, label: string, fn: () => Promise<void>) => {
+    if (!online || busyJobIds[taskId]) return;
+    setBusyJobIds(prev => ({ ...prev, [taskId]: true }));
+    try {
+      await fn();
+    } catch (e) {
+      Alert.alert(`${label}失败`, e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyJobIds(prev => {
+        if (!prev[taskId]) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+    }
+  };
+
+  const handleClearFinished = async () => {
+    if (!online || clearingFinished) return;
+    setClearingFinished(true);
+    try {
+      await onClearFinished();
+    } catch (e) {
+      Alert.alert('清理失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setClearingFinished(false);
+    }
+  };
+
+  const toggleSelect = (id: string) => {
+    Haptics.selectionAsync().catch(() => {});
+    setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAll = () => {
+    Haptics.selectionAsync().catch(() => {});
+    if (allSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(selectableUnsplitIds);
+    }
+  };
+
+  const handleBatchLaunch = async () => {
+    if (!selectedIds.length || !online) return;
+    setLaunchingBatch(true);
+    try {
+      const res = await onBatchStart(selectedIds, {
+        inspectCode: Boolean(batchInspectCode && hasRepos),
+      });
+      setSelectedIds([]);
+      setTab('queue');
+      const startedCnt = res?.started?.length || 0;
+      const skippedCnt = res?.skipped?.length || 0;
+      const errCnt = res?.errors ? Object.keys(res.errors).length : 0;
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      const parts: string[] = [];
+      if (startedCnt > 0) parts.push(`已并行启动 ${startedCnt} 条 AI 拆单`);
+      if (skippedCnt > 0) parts.push(`跳过 ${skippedCnt} 条进行中`);
+      if (errCnt > 0) parts.push(`${errCnt} 条启动失败`);
+      if (parts.length > 0) {
+        Alert.alert('批量拆单已启动', parts.join('，'));
+      }
+    } catch (e) {
+      Alert.alert('批量拆单启动失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setLaunchingBatch(false);
+    }
+  };
+
+  const renderStatusPill = (job?: SplitJobSummary, task?: MobileTaskSummary) => {
+    if (job) {
+      if (job.status === 'queued') {
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.sub }]}>
+            <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>排队中</Text>
+          </View>
+        );
+      }
+      if (job.status === 'preparing' || job.status === 'analyzing' || job.status === 'applying') {
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+            <ElapsedText
+              startedAt={job.startedAt || job.createdAt}
+              prefix={`${job.stage || '拆解中'} · `}
+              style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}
+              numberOfLines={1}
+            />
+          </View>
+        );
+      }
+      if (job.status === 'ready') {
+        if (job.error) {
+          return (
+            <View style={[styles.badge, { backgroundColor: theme.errSoft }]}>
+              <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
+                {job.stage || '建单失败'}
+              </Text>
+            </View>
+          );
+        }
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
+            <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
+              待审 · {job.itemCount || 0} 条
+            </Text>
+          </View>
+        );
+      }
+      if (job.status === 'failed') {
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.errSoft }]}>
+            <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }}>拆单失败</Text>
+          </View>
+        );
+      }
+      if (job.status === 'done') {
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
+            <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600' }}>
+              {job.stage || '已完成'}
+            </Text>
+          </View>
+        );
+      }
+      if (job.status === 'cancelled') {
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.sub }]}>
+            <Text style={{ color: theme.text3, fontSize: 11 }}>已取消</Text>
+          </View>
+        );
+      }
+    }
+    if (task?.splitCount && task.splitCount > 0) {
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
+          <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600' }}>
+            已拆 {task.splitCount} 条
+          </Text>
+        </View>
+      );
+    }
+    if (task?.splitReviewed) {
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.sub }]}>
+          <Text style={{ color: theme.text3, fontSize: 11 }}>已标不拆</Text>
+        </View>
+      );
+    }
+    return null;
+  };
+
+  return (
+    <View style={styles.root}>
+      {/* Header */}
+      <View style={styles.header}>
+        <Text style={[styles.title, { color: theme.text1 }]}>AI 拆单</Text>
+        <View style={styles.headRight}>
+          {activeCnt > 0 && (
+            <View style={[styles.statPill, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+              <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                拆解中 {activeCnt}
+              </Text>
+            </View>
+          )}
+          {readyCnt > 0 && (
+            <View style={[styles.statPill, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+              <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>
+                待审 {readyCnt}
+              </Text>
+            </View>
+          )}
+        </View>
+      </View>
+
+      {/* Tabs + Search */}
+      <View style={styles.controlsWrap}>
+        <View style={[styles.segTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+          {(
+            [
+              ['queue', `进度 (${splitJobs.length})`],
+              ['unsplit', `未拆 (${unsplitTasks.length})`],
+              ['done', `已拆 (${doneTasks.length})`],
+            ] as Array<[SplitTab, string]>
+          ).map(([k, lbl]) => {
+            const active = tab === k;
+            return (
+              <Pressable
+                key={k}
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  setTab(k);
+                }}
+                style={[
+                  styles.segPill,
+                  active && { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: active ? theme.accent : theme.text3,
+                    fontSize: 12,
+                    fontWeight: active ? '700' : '600',
+                  }}
+                >
+                  {lbl}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <GlassSurface theme={theme} radius={RADIUS.md}>
+          <View style={styles.searchRow}>
+            <Ionicons name="search-outline" size={15} color={theme.text3} />
+            <TextInput
+              style={[styles.searchInput, { color: theme.text1 }]}
+              value={query}
+              onChangeText={setQuery}
+              placeholder="搜索需求、项目…"
+              placeholderTextColor={theme.text3}
+            />
+            {query ? (
+              <Pressable onPress={() => setQuery('')} hitSlop={8}>
+                <Ionicons name="close-circle" size={15} color={theme.text3} />
+              </Pressable>
+            ) : null}
+          </View>
+        </GlassSurface>
+
+        {tab === 'unsplit' && (
+          <View style={[styles.subBar, { paddingLeft: 13.5 }]}>
+            <Pressable onPress={toggleSelectAll} style={styles.selectAllBtn} hitSlop={8}>
+              <Ionicons
+                name={allSelected ? 'checkbox' : 'square-outline'}
+                size={21}
+                color={allSelected ? theme.accent : theme.text3}
+              />
+              <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '600' }}>
+                全选 ({selectableUnsplitIds.length})
+              </Text>
+            </Pressable>
+            {selectedIds.length > 0 && (
+              <Pressable onPress={() => setSelectedIds([])} hitSlop={8}>
+                <Text style={{ color: theme.text3, fontSize: 12 }}>清空选择</Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+
+        {tab === 'queue' && finishedCnt > 0 && (
+          <View style={styles.subBar}>
+            <Text style={{ color: theme.text3, fontSize: 12 }}>
+              已完成 {finishedCnt} 条
+            </Text>
+            <Pressable
+              disabled={!online || clearingFinished}
+              onPress={() => void handleClearFinished()}
+              style={{ opacity: !online || clearingFinished ? 0.45 : 1 }}
+              hitSlop={8}
+            >
+              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                {clearingFinished ? '清理中…' : '清理已完成'}
+              </Text>
+            </Pressable>
+          </View>
+        )}
+      </View>
+
+      {/* Batch Action Bar */}
+      {tab === 'unsplit' && selectedIds.length > 0 && (
+        <View style={{ paddingHorizontal: 16, marginBottom: 10 }}>
+          <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+            <View style={styles.batchBar}>
+              <View style={styles.batchRow}>
+                <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '700' }}>
+                  已选 {selectedIds.length} 条需求
+                </Text>
+                {hasRepos && (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Text style={{ color: theme.text2, fontSize: 12 }}>AI 自动查代码</Text>
+                    <GlassSwitch
+                      theme={theme}
+                      value={batchInspectCode}
+                      onValueChange={v => {
+                        userToggledInspectRef.current = true;
+                        setBatchInspectCode(v);
+                      }}
+                    />
+                  </View>
+                )}
+              </View>
+              <GlassButton
+                theme={theme}
+                variant="primary"
+                size="md"
+                icon="sparkles"
+                disabled={!online || launchingBatch}
+                label={launchingBatch ? '正在启动…' : `批量 AI 拆单 (${selectedIds.length})`}
+                onPress={() => void handleBatchLaunch()}
+              />
+            </View>
+          </GlassSurface>
+        </View>
+      )}
+
+      {/* List */}
+      <FlatList
+        data={rows}
+        keyExtractor={item => item.id}
+        contentContainerStyle={styles.listContent}
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
+        }
+        ListEmptyComponent={
+          <View style={styles.emptyWrap}>
+            <Ionicons name="sparkles-outline" size={28} color={theme.text3} />
+            <Text style={{ color: theme.text3, fontSize: 13, marginTop: 8 }}>
+              {tab === 'queue'
+                ? '暂无进行中或待审的拆单任务'
+                : tab === 'done'
+                  ? '暂无已拆或已标不拆的需求'
+                  : '暂无未拆分需求'}
+            </Text>
+          </View>
+        }
+        renderItem={({ item }) => {
+          const { id, task, job } = item;
+          const busy = isRunningStatus(job?.status);
+          const checked = selectedSet.has(id);
+          const title = task?.title || job?.taskTitle || id;
+          const meta = [task?.sourceLabel || job?.sourceLabel, job?.sourceProject || task?.repoName]
+            .filter(Boolean)
+            .join(' · ');
+
+          return (
+            <GlassSurface theme={theme} radius={RADIUS.lg} style={{ marginBottom: 8 }}>
+              <View style={styles.cardRow}>
+                {tab === 'unsplit' && (
+                  <Pressable
+                    disabled={busy}
+                    accessibilityRole="checkbox"
+                    accessibilityLabel={`选择 ${title}`}
+                    accessibilityState={{ checked }}
+                    onPress={() => toggleSelect(id)}
+                    style={({ pressed }) => [
+                      styles.chkTouchZone,
+                      { opacity: busy ? 0.35 : pressed ? 0.65 : 1 },
+                    ]}
+                  >
+                    <Ionicons
+                      name={checked ? 'checkbox' : 'square-outline'}
+                      size={21}
+                      color={checked ? theme.accent : theme.text3}
+                    />
+                  </Pressable>
+                )}
+
+                <Pressable
+                  onPress={() => onOpenTaskSplit(id)}
+                  style={({ pressed }) => [
+                    styles.cardBodyTouch,
+                    tab === 'unsplit' && { paddingLeft: 2 },
+                    pressed && { opacity: 0.82 },
+                  ]}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                    <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={2}>
+                      {title}
+                    </Text>
+                    {meta ? (
+                      <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                        {meta}
+                      </Text>
+                    ) : null}
+                    {job?.error ? (
+                      <Text style={{ color: theme.err, fontSize: 11.5, lineHeight: 16 }} numberOfLines={2}>
+                        {job.error}
+                      </Text>
+                    ) : null}
+
+                    <View style={styles.cardFoot}>
+                      {renderStatusPill(job, task)}
+                      <View style={styles.cardActs}>
+                        {busy && job?.status !== 'applying' && (
+                          <Pressable
+                            disabled={!online || Boolean(busyJobIds[id])}
+                            onPress={() => void runJobAction(id, '取消拆单', () => onCancelJob(id))}
+                            style={[
+                              styles.miniBtn,
+                              {
+                                borderColor: theme.border,
+                                backgroundColor: theme.sub,
+                                opacity: !online || busyJobIds[id] ? 0.45 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.text2, fontSize: 11 }}>停止</Text>
+                          </Pressable>
+                        )}
+                        {job && (job.status === 'failed' || job.status === 'cancelled') && (
+                          <Pressable
+                            disabled={!online || Boolean(busyJobIds[id])}
+                            onPress={() => void runJobAction(id, '重试拆单', () => onRetryJob(id))}
+                            style={[
+                              styles.miniBtn,
+                              {
+                                borderColor: theme.accentBorder,
+                                backgroundColor: theme.accentSoft,
+                                opacity: !online || busyJobIds[id] ? 0.45 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>重试</Text>
+                          </Pressable>
+                        )}
+                        {tab === 'queue' && job && !busy && (
+                          <Pressable
+                            disabled={!online || Boolean(busyJobIds[id])}
+                            onPress={() => void runJobAction(id, '移除记录', () => onDismissJob(id))}
+                            style={[
+                              styles.miniBtn,
+                              {
+                                borderColor: theme.border,
+                                backgroundColor: theme.sub,
+                                opacity: !online || busyJobIds[id] ? 0.45 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.text3, fontSize: 11 }}>移除</Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    </View>
+                  </View>
+
+                  <Ionicons name="chevron-forward" size={16} color={theme.text3} style={{ alignSelf: 'center', marginLeft: 4 }} />
+                </Pressable>
+              </View>
+            </GlassSurface>
+          );
+        }}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1 },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    paddingTop: 12,
+    paddingBottom: 10,
+    minHeight: 54,
+  },
+  title: { fontSize: 22, fontWeight: '700', letterSpacing: -0.4 },
+  headRight: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  statPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  controlsWrap: {
+    paddingHorizontal: 16,
+    gap: 8,
+    marginBottom: 8,
+  },
+  segTrack: {
+    flexDirection: 'row',
+    padding: 3,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    gap: 3,
+  },
+  segPill: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 6,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    height: 38,
+  },
+  searchInput: { flex: 1, fontSize: 13.5, paddingVertical: 0 },
+  subBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  selectAllBtn: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  batchBar: { padding: 12, gap: 10 },
+  batchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  listContent: {
+    paddingHorizontal: 16,
+    paddingBottom: 136,
+  },
+  cardRow: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+  },
+  chkTouchZone: {
+    width: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingLeft: 4,
+  },
+  cardBodyTouch: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    minWidth: 0,
+  },
+  cardTitle: { fontSize: 14, fontWeight: '600', lineHeight: 20 },
+  cardFoot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+    marginTop: 2,
+  },
+  cardActs: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  badge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
+    borderRadius: 999,
+    maxWidth: '72%',
+  },
+  miniBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptyWrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 64,
+  },
+});

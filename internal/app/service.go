@@ -2705,13 +2705,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "prepareTaskSplit":
 		var p struct {
-			TaskID string `json:"taskId"`
-			Mode   string `json:"mode"`
+			TaskID           string `json:"taskId"`
+			Mode             string `json:"mode"`
+			YunxiaoProjectID string `json:"yunxiaoProjectId"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.sched.PrepareTaskSplit(ctx, p.TaskID, p.Mode)
+		return s.sched.PrepareTaskSplitWithProject(ctx, p.TaskID, p.Mode, p.YunxiaoProjectID)
 
 	case "splitTaskProposal":
 		var p struct {
@@ -2735,6 +2736,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent          string                     `json:"subAgent"`
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
+			YunxiaoProjectID  string                     `json:"yunxiaoProjectId"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2763,7 +2765,201 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent:          p.SubAgent,
 			Model:             p.Model,
 			Effort:            p.Effort,
+			YunxiaoProjectID:  p.YunxiaoProjectID,
 		})
+
+	case "listSplitJobs":
+		return map[string]any{
+			"jobs":      s.sched.ListSplitJobSummaries(),
+			"fullJobs":  s.sched.ListSplitJobs(),
+		}, nil
+
+	case "getSplitJob":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		job, ok := s.sched.GetSplitJob(p.TaskID)
+		if !ok {
+			return map[string]any{"job": nil}, nil
+		}
+		return map[string]any{"job": job}, nil
+
+	case "startSplitJob":
+		var p struct {
+			TaskID            string                     `json:"taskId"`
+			UseAI             *bool                      `json:"useAi"`
+			Mode              string                     `json:"mode"`
+			ExtraPrompt       string                     `json:"extraPrompt"`
+			LockedRoles       []string                   `json:"lockedRoles"`
+			InspectCode       bool                       `json:"inspectCode"`
+			CodeInspectMode   string                     `json:"codeInspectMode"`
+			RepoPath          string                     `json:"repoPath"`
+			RepoPaths         []string                   `json:"repoPaths"`
+			FilePaths         []string                   `json:"filePaths"`
+			FilePathsExplicit bool                       `json:"filePathsExplicit"`
+			DraftItems        []domain.SubtaskSplitItem  `json:"draftItems"`
+			DraftRationale    string                     `json:"draftRationale"`
+			RevisionHistory   []domain.SplitRevisionTurn `json:"revisionHistory"`
+			FreshReset        bool                       `json:"freshReset"`
+			ProjectRules      string                     `json:"projectRules"`
+			Station           string                     `json:"station"`
+			SubAgent          string                     `json:"subAgent"`
+			Model             string                     `json:"model"`
+			Effort            string                     `json:"effort"`
+			YunxiaoProjectID  string                     `json:"yunxiaoProjectId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		job, err := s.sched.StartSplitJob(ctx, p.TaskID, domain.SplitProposalOptions{
+			UseAI:             useAI,
+			Mode:              p.Mode,
+			ExtraPrompt:       p.ExtraPrompt,
+			LockedRoles:       p.LockedRoles,
+			InspectCode:       p.InspectCode,
+			CodeInspectMode:   p.CodeInspectMode,
+			RepoPath:          p.RepoPath,
+			RepoPaths:         p.RepoPaths,
+			FilePaths:         p.FilePaths,
+			FilePathsExplicit: p.FilePathsExplicit,
+			DraftItems:        p.DraftItems,
+			DraftRationale:    p.DraftRationale,
+			RevisionHistory:   p.RevisionHistory,
+			FreshReset:        p.FreshReset,
+			ProjectRules:      p.ProjectRules,
+			Station:           p.Station,
+			SubAgent:          p.SubAgent,
+			Model:             p.Model,
+			Effort:            p.Effort,
+			YunxiaoProjectID:  p.YunxiaoProjectID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"job": job, "jobs": s.sched.ListSplitJobSummaries()}, nil
+
+	case "batchStartSplitJobs":
+		var p struct {
+			TaskIDs          []string `json:"taskIds"`
+			UseAI            *bool    `json:"useAi"`
+			Mode             string   `json:"mode"`
+			ExtraPrompt      string   `json:"extraPrompt"`
+			LockedRoles      []string `json:"lockedRoles"`
+			InspectCode      bool     `json:"inspectCode"`
+			CodeInspectMode  string   `json:"codeInspectMode"`
+			RepoPath         string   `json:"repoPath"`
+			RepoPaths        []string `json:"repoPaths"`
+			ProjectRules     string   `json:"projectRules"`
+			Station          string   `json:"station"`
+			SubAgent         string   `json:"subAgent"`
+			Model            string   `json:"model"`
+			Effort           string   `json:"effort"`
+			YunxiaoProjectID string   `json:"yunxiaoProjectId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		useAI := true
+		if p.UseAI != nil {
+			useAI = *p.UseAI
+		}
+		res, err := s.sched.BatchStartSplitJobs(ctx, p.TaskIDs, domain.SplitProposalOptions{
+			UseAI:            useAI,
+			Mode:             p.Mode,
+			ExtraPrompt:      p.ExtraPrompt,
+			LockedRoles:      p.LockedRoles,
+			InspectCode:      p.InspectCode,
+			CodeInspectMode:  p.CodeInspectMode,
+			RepoPath:         p.RepoPath,
+			RepoPaths:        p.RepoPaths,
+			ProjectRules:     p.ProjectRules,
+			Station:          p.Station,
+			SubAgent:         p.SubAgent,
+			Model:            p.Model,
+			Effort:           p.Effort,
+			YunxiaoProjectID: p.YunxiaoProjectID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"started": res.Started,
+			"skipped": res.Skipped,
+			"errors":  res.Errors,
+			"jobs":    s.sched.ListSplitJobSummaries(),
+		}, nil
+
+	case "cancelSplitJob":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		job, ok := s.sched.CancelSplitJob(p.TaskID)
+		return map[string]any{"cancelled": ok, "job": job, "jobs": s.sched.ListSplitJobSummaries()}, nil
+
+	case "retrySplitJob":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		job, err := s.sched.RetrySplitJob(ctx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"job": job, "jobs": s.sched.ListSplitJobSummaries()}, nil
+
+	case "dismissSplitJob":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ok := s.sched.DismissSplitJob(p.TaskID)
+		return map[string]any{"dismissed": ok, "jobs": s.sched.ListSplitJobSummaries()}, nil
+
+	case "clearFinishedSplitJobs":
+		cnt := s.sched.ClearFinishedSplitJobs()
+		return map[string]any{"removed": cnt, "jobs": s.sched.ListSplitJobSummaries()}, nil
+
+	case "updateSplitJobDraft":
+		var p struct {
+			TaskID string                    `json:"taskId"`
+			Patch  domain.SplitJobDraftPatch `json:"patch"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		job, err := s.sched.UpdateSplitJobDraft(ctx, p.TaskID, p.Patch)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"job": job, "jobs": s.sched.ListSplitJobSummaries()}, nil
+
+	case "applySplitJob":
+		var p struct {
+			TaskID string                    `json:"taskId"`
+			Items  []domain.SubtaskSplitItem `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		job, err := s.sched.ApplySplitJobAsync(ctx, p.TaskID, p.Items)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"job": job, "jobs": s.sched.ListSplitJobSummaries()}, nil
 
 	case "applyTaskSplit":
 		var p struct {

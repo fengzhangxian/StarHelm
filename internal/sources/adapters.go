@@ -1743,7 +1743,13 @@ type yxSplitTypeCacheEntry struct {
 	types             []domain.YunxiaoWorkitemTypeOption
 	defaultTaskTypeID string
 	defaultReqTypeID  string
+	defaultBugTypeID  string
 	fetchedAt         time.Time
+}
+
+type yxProjectListCacheEntry struct {
+	projects  []domain.YunxiaoProjectOption
+	fetchedAt time.Time
 }
 
 type YunxiaoAdapter struct {
@@ -1751,6 +1757,7 @@ type YunxiaoAdapter struct {
 	memberCache    map[string]yxMemberCacheEntry
 	memberFetchMu  map[string]*sync.Mutex
 	splitTypeCache map[string]yxSplitTypeCacheEntry
+	projListCache  map[string]yxProjectListCacheEntry
 	statusCache    []domain.TaskStatusOption
 	statusCacheAt  time.Time
 	curUserID      string
@@ -2128,26 +2135,29 @@ func (y *YunxiaoAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSet
 	return task, nil
 }
 
-// YunxiaoSplitContext provides project members, current user, and valid child work item types for requirement splitting.
+// YunxiaoSplitContext provides project members, current user, and valid Task/Req/Bug work item types for splitting.
 type YunxiaoSplitContext struct {
 	CanCreate         bool
 	OrgID             string
 	ProjectID         string
 	ProjectName       string
+	Projects          []domain.YunxiaoProjectOption
 	CurrentUserID     string
 	CurrentUserName   string
 	Members           []domain.TaskMemberOption
 	WorkitemTypes     []domain.YunxiaoWorkitemTypeOption
 	DefaultTaskTypeID string
 	DefaultReqTypeID  string
+	DefaultBugTypeID  string
 }
 
-// CreateLinkedWorkItemRequest describes a child work item to materialize on Yunxiao linked to a parent requirement.
+// CreateLinkedWorkItemRequest describes a child work item to materialize on Yunxiao (linked when parent is Yunxiao, or standalone in target project).
 type CreateLinkedWorkItemRequest struct {
+	ProjectID        string // optional override target Yunxiao spaceId (used for non-Yunxiao tasks)
 	Title            string
 	Description      string
 	AssigneeID       string
-	WorkitemCategory string // "Task" (default) | "Req"
+	WorkitemCategory string // "Task" (default) | "Req" | "Bug"
 	WorkitemTypeID   string
 }
 
@@ -2217,22 +2227,76 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	out.CurrentUserID = curUID
 	out.CurrentUserName = curUName
 
-	spaceID := strings.TrimSpace(parent.SourceProjectID)
-	spaceName := strings.TrimSpace(parent.SourceProject)
-	if spaceID == "" {
+	// Fetch available Yunxiao projects (15m cached per org) so non-Yunxiao tasks can freely select target project.
+	var cachedProjs []domain.YunxiaoProjectOption
+	y.memberMu.Lock()
+	if y.projListCache != nil {
+		if ce, ok := y.projListCache[orgID]; ok && time.Since(ce.fetchedAt) < 15*time.Minute && len(ce.projects) > 0 {
+			cachedProjs = append([]domain.YunxiaoProjectOption(nil), ce.projects...)
+		}
+	}
+	y.memberMu.Unlock()
+	if len(cachedProjs) == 0 {
 		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 50}); pErr == nil {
 			projs := parseYunxiaoProjects(projRaw)
-			if len(cfg.IncludedYXProjects) > 0 {
-				allow := toTrimmedSet(cfg.IncludedYXProjects)
-				for _, p := range projs {
-					if allow[p.ID] || allow[p.Name] {
-						spaceID, spaceName = p.ID, p.Name
-						break
-					}
+			for _, p := range projs {
+				if strings.TrimSpace(p.ID) != "" {
+					cachedProjs = append(cachedProjs, domain.YunxiaoProjectOption{ID: p.ID, Name: fallbackStr(p.Name, p.ID)})
 				}
-			} else if len(projs) > 0 {
-				spaceID, spaceName = projs[0].ID, projs[0].Name
 			}
+			if len(cachedProjs) > 0 {
+				y.memberMu.Lock()
+				if y.projListCache == nil {
+					y.projListCache = map[string]yxProjectListCacheEntry{}
+				}
+				y.projListCache[orgID] = yxProjectListCacheEntry{
+					projects:  append([]domain.YunxiaoProjectOption(nil), cachedProjs...),
+					fetchedAt: time.Now(),
+				}
+				y.memberMu.Unlock()
+			}
+		}
+	}
+	out.Projects = cachedProjs
+
+	// Only trust parent.SourceProjectID if the parent is a Yunxiao task OR if the ID explicitly matches a known Yunxiao project
+	// (e.g. an explicit user project override passed by PrepareTaskSplitWithProject / SplitTaskProposalWithOptions).
+	// This prevents Dida365 / DingTalk-Dida list IDs (stored in SourceProjectID) from leaking into Yunxiao API calls!
+	rawSpaceID := strings.TrimSpace(parent.SourceProjectID)
+	spaceID := ""
+	spaceName := ""
+	if parent.Source == domain.SourceYunxiao && rawSpaceID != "" {
+		spaceID = rawSpaceID
+		spaceName = strings.TrimSpace(parent.SourceProject)
+	} else if rawSpaceID != "" {
+		for _, p := range cachedProjs {
+			if p.ID == rawSpaceID {
+				spaceID = p.ID
+				spaceName = p.Name
+				break
+			}
+		}
+	}
+	if spaceID != "" && spaceName == "" {
+		for _, p := range cachedProjs {
+			if p.ID == spaceID {
+				spaceName = p.Name
+				break
+			}
+		}
+	}
+	if spaceID == "" {
+		if len(cfg.IncludedYXProjects) > 0 {
+			allow := toTrimmedSet(cfg.IncludedYXProjects)
+			for _, p := range cachedProjs {
+				if allow[p.ID] || allow[p.Name] {
+					spaceID, spaceName = p.ID, p.Name
+					break
+				}
+			}
+		}
+		if spaceID == "" && len(cachedProjs) > 0 {
+			spaceID, spaceName = cachedProjs[0].ID, cachedProjs[0].Name
 		}
 	}
 	if spaceID == "" {
@@ -2257,7 +2321,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 
 	var wg sync.WaitGroup
 	var members []domain.TaskMemberOption
-	var subTypes, taskTypes, reqTypes []domain.YunxiaoWorkitemTypeOption
+	var subTypes, taskTypes, reqTypes, bugTypes []domain.YunxiaoWorkitemTypeOption
 
 	typeCacheKey := orgID + ":" + spaceID + ":" + parentWtID
 	var cachedTypes yxSplitTypeCacheEntry
@@ -2296,7 +2360,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	}()
 
 	if !hasCachedTypes {
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			if parentWtID != "" {
@@ -2354,6 +2418,25 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 				}
 			}
 		}()
+
+		go func() {
+			defer wg.Done()
+			if rawB, err := client.CallTool(ctx, "yunxiao__list_work_item_types", map[string]any{
+				"organizationId": orgID,
+				"projectId":      spaceID,
+				"category":       "Bug",
+			}); err == nil {
+				for _, obj := range decodeJSONObjects(rawB, "workitemTypes", "items", "data", "result") {
+					if id := strAny(obj["id"]); id != "" {
+						bugTypes = append(bugTypes, domain.YunxiaoWorkitemTypeOption{
+							ID:       id,
+							Name:     fallbackStr(strAny(obj["name"]), "缺陷"),
+							Category: "Bug",
+						})
+					}
+				}
+			}
+		}()
 	}
 	wg.Wait()
 
@@ -2362,6 +2445,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		out.WorkitemTypes = append([]domain.YunxiaoWorkitemTypeOption(nil), cachedTypes.types...)
 		out.DefaultTaskTypeID = cachedTypes.defaultTaskTypeID
 		out.DefaultReqTypeID = cachedTypes.defaultReqTypeID
+		out.DefaultBugTypeID = cachedTypes.defaultBugTypeID
 		return out
 	}
 
@@ -2378,8 +2462,11 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		if opt.Category == "Req" && out.DefaultReqTypeID == "" {
 			out.DefaultReqTypeID = opt.ID
 		}
+		if opt.Category == "Bug" && out.DefaultBugTypeID == "" {
+			out.DefaultBugTypeID = opt.ID
+		}
 	}
-	// Prefer parent-compatible SUB workitem types first (Task first, then Req), then project-wide Task/Req types.
+	// Prefer parent-compatible SUB workitem types first (Task, then Req, then Bug), then project-wide Task/Req/Bug types.
 	for _, opt := range subTypes {
 		if opt.Category == "Task" {
 			addType(opt)
@@ -2396,6 +2483,14 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	for _, opt := range reqTypes {
 		addType(opt)
 	}
+	for _, opt := range subTypes {
+		if opt.Category == "Bug" {
+			addType(opt)
+		}
+	}
+	for _, opt := range bugTypes {
+		addType(opt)
+	}
 	if len(out.WorkitemTypes) > 0 {
 		y.memberMu.Lock()
 		if y.splitTypeCache == nil {
@@ -2405,6 +2500,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 			types:             append([]domain.YunxiaoWorkitemTypeOption(nil), out.WorkitemTypes...),
 			defaultTaskTypeID: out.DefaultTaskTypeID,
 			defaultReqTypeID:  out.DefaultReqTypeID,
+			defaultBugTypeID:  out.DefaultBugTypeID,
 			fetchedAt:         time.Now(),
 		}
 		y.memberMu.Unlock()
@@ -2454,21 +2550,53 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 		return CreateLinkedWorkItemResult{}, errors.New("无法解析云效组织 ID")
 	}
 
-	spaceID := strings.TrimSpace(parent.SourceProjectID)
-	spaceName := strings.TrimSpace(parent.SourceProject)
-	if spaceID == "" {
-		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 50}); pErr == nil {
-			projs := parseYunxiaoProjects(projRaw)
-			if len(cfg.IncludedYXProjects) > 0 {
-				allow := toTrimmedSet(cfg.IncludedYXProjects)
-				for _, p := range projs {
-					if allow[p.ID] || allow[p.Name] {
-						spaceID, spaceName = p.ID, p.Name
+	spaceID := strings.TrimSpace(req.ProjectID)
+	spaceName := ""
+	if spaceID != "" {
+		// Resolve friendly project name from cache (or matching Yunxiao parent).
+		y.memberMu.Lock()
+		if y.projListCache != nil {
+			if ce, ok := y.projListCache[orgID]; ok {
+				for _, p := range ce.projects {
+					if p.ID == spaceID {
+						spaceName = p.Name
 						break
 					}
 				}
-			} else if len(projs) > 0 {
-				spaceID, spaceName = projs[0].ID, projs[0].Name
+			}
+		}
+		y.memberMu.Unlock()
+		if spaceName == "" && parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.SourceProjectID) == spaceID {
+			spaceName = strings.TrimSpace(parent.SourceProject)
+		}
+	}
+	if spaceID == "" && parent.Source == domain.SourceYunxiao {
+		spaceID = strings.TrimSpace(parent.SourceProjectID)
+		spaceName = strings.TrimSpace(parent.SourceProject)
+	}
+	if spaceID == "" || spaceName == "" {
+		if projRaw, pErr := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{"organizationId": orgID, "perPage": 50}); pErr == nil {
+			projs := parseYunxiaoProjects(projRaw)
+			if spaceID != "" {
+				for _, p := range projs {
+					if p.ID == spaceID {
+						spaceName = p.Name
+						break
+					}
+				}
+			} else {
+				if len(cfg.IncludedYXProjects) > 0 {
+					allow := toTrimmedSet(cfg.IncludedYXProjects)
+					for _, p := range projs {
+						if allow[p.ID] || allow[p.Name] {
+							spaceID, spaceName = p.ID, p.Name
+							break
+						}
+					}
+				}
+				if spaceID == "" && len(projs) > 0 {
+					spaceID, spaceName = projs[0].ID, projs[0].Name
+				}
 			}
 		}
 	}
@@ -2477,7 +2605,12 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	}
 
 	cat := strings.TrimSpace(req.WorkitemCategory)
-	if cat != "Req" && cat != "Task" {
+	switch strings.ToLower(cat) {
+	case "req":
+		cat = "Req"
+	case "bug":
+		cat = "Bug"
+	default:
 		cat = "Task"
 	}
 	wtID := strings.TrimSpace(req.WorkitemTypeID)
@@ -2567,7 +2700,7 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 		ProjectName:      spaceName,
 		Status:           "待处理",
 		WorkitemTypeID:   wtID,
-		WorkitemTypeName: fallbackStr(wtName, map[string]string{"Task": "任务", "Req": "需求"}[cat]),
+		WorkitemTypeName: fallbackStr(wtName, map[string]string{"Task": "任务", "Req": "需求", "Bug": "缺陷"}[cat]),
 		WorkitemCategory: cat,
 		RelationType:     relType,
 		AssignedToID:     assignedTo,
@@ -3828,7 +3961,7 @@ func parseYunxiaoWorkitems(raw string) []yxWorkitem {
 
 var (
 	htmlBlockBreakRe = regexp.MustCompile(`(?i)</?(?:p|div|br|li|tr|h[1-6]|article|section)[^>]*>`)
-	htmlTagRe        = regexp.MustCompile(`<[^>]+>`)
+	htmlTagRe        = regexp.MustCompile(`</?[a-zA-Z!][a-zA-Z0-9:-]*(?:\s[^>]*)?/?>`)
 	multiSpaceRe     = regexp.MustCompile(`[ \t]{2,}`)
 	multiNewlineRe   = regexp.MustCompile(`\n{3,}`)
 )

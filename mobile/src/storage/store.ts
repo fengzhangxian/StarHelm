@@ -8,6 +8,7 @@ import type {
   AutomationRun,
   CodeReviewItem,
   MobileBootstrapData,
+  MobileFeaturePrefs,
   MobileTaskSummary,
   NotificationPrefs,
   PairedHostRecord,
@@ -24,7 +25,13 @@ const KEY_THEME = 'starhelm_theme_pref_v1';
 const KEY_TYPOGRAPHY = 'starhelm_typography_v1';
 const KEY_UPDATE_PREFS = 'starhelm_update_prefs_v1';
 const KEY_NOTIF = 'starhelm_notif_prefs_v1';
+const KEY_FEATURE_PREFS = 'starhelm_feature_prefs_v1';
 const KEY_CACHE_PREFIX = 'starhelm_host_cache_v1_';
+
+export const DEFAULT_FEATURE_PREFS: MobileFeaturePrefs = {
+  aiSplitEnabled: false,
+  codeReviewEnabled: false,
+};
 
 export interface DeviceIdentity {
   pub: Uint8Array;
@@ -190,6 +197,30 @@ export async function loadNotifPrefs(): Promise<NotificationPrefs> {
 
 export async function saveNotifPrefs(p: NotificationPrefs): Promise<void> {
   await AsyncStorage.setItem(KEY_NOTIF, JSON.stringify(p));
+}
+
+export async function loadFeaturePrefs(): Promise<MobileFeaturePrefs> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_FEATURE_PREFS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        aiSplitEnabled: parsed?.aiSplitEnabled === true,
+        codeReviewEnabled: parsed?.codeReviewEnabled === true,
+      };
+    }
+  } catch {}
+  return { ...DEFAULT_FEATURE_PREFS };
+}
+
+export async function saveFeaturePrefs(prefs: MobileFeaturePrefs): Promise<void> {
+  await AsyncStorage.setItem(
+    KEY_FEATURE_PREFS,
+    JSON.stringify({
+      aiSplitEnabled: prefs.aiSplitEnabled === true,
+      codeReviewEnabled: prefs.codeReviewEnabled === true,
+    }),
+  );
 }
 
 export async function loadHostCache(hostId: string): Promise<HostLocalCache | null> {

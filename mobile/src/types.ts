@@ -103,6 +103,7 @@ export interface MobileTaskSummary {
   checkpointTitle?: string;
   splitCount?: number;
   splitReviewed?: boolean;
+  isSplitChild?: boolean;
   updatedAt: string;
   createdAt: string;
 }
@@ -191,10 +192,11 @@ export interface SplitChildRecord {
   ownerScope: string; // 'self' | 'other'
   assigneeId?: string;
   assigneeName?: string;
-  workitemCategory?: string; // 'Task' | 'Req'
+  workitemCategory?: string; // 'Task' | 'Req' | 'Bug'
   workitemTypeId?: string;
   workitemTypeName?: string;
   yunxiaoOrgId?: string;
+  yunxiaoProjectId?: string;
   yunxiaoId?: string;
   yunxiaoSerial?: string;
   yunxiaoUrl?: string;
@@ -225,9 +227,15 @@ export interface SubtaskSplitItem {
   assigneeName?: string;
   createYunxiao?: boolean;
   createLocalTask?: boolean;
-  workitemCategory?: string; // 'Task' | 'Req'
+  workitemCategory?: string; // 'Task' | 'Req' | 'Bug'
   workitemTypeId?: string;
   workitemTypeName?: string;
+  yunxiaoProjectId?: string;
+}
+
+export interface YunxiaoProjectOption {
+  id: string;
+  name: string;
 }
 
 export interface SubtaskSplitProposal {
@@ -253,13 +261,90 @@ export interface SubtaskSplitProposal {
   yunxiaoOrgId?: string;
   yunxiaoProjectId?: string;
   yunxiaoProjectName?: string;
+  yunxiaoProjects?: YunxiaoProjectOption[];
   currentUserId?: string;
   currentUserName?: string;
   members?: TaskMemberOption[];
   workitemTypes?: YunxiaoWorkitemTypeOption[];
   defaultTaskTypeId?: string;
   defaultReqTypeId?: string;
+  defaultBugTypeId?: string;
   savedRoleAssignees?: Record<string, SplitRoleAssignee>;
+}
+
+export type SplitJobStatus =
+  | 'queued'
+  | 'preparing'
+  | 'analyzing'
+  | 'ready'
+  | 'applying'
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export interface SplitJobSummary {
+  taskId: string;
+  taskTitle: string;
+  source?: string;
+  sourceLabel?: string;
+  sourceProject?: string;
+  status: SplitJobStatus;
+  stage?: string;
+  round: number;
+  mode?: string;
+  itemCount: number;
+  selfOnly?: boolean;
+  engine?: string;
+  error?: string;
+  notice?: string;
+  yunxiaoCreated?: number;
+  yunxiaoFailed?: number;
+  localCreated?: number;
+  createdAt?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  finishedAt?: string;
+}
+
+export interface SplitJob {
+  taskId: string;
+  taskTitle: string;
+  source?: string;
+  sourceLabel?: string;
+  sourceProject?: string;
+  status: SplitJobStatus;
+  stage?: string;
+  round: number;
+  mode?: string;
+  options?: Record<string, unknown>;
+  proposal?: SubtaskSplitProposal | null;
+  draftItems?: SubtaskSplitItem[];
+  history?: Array<{
+    round: number;
+    prompt?: string;
+    proposal?: SubtaskSplitProposal | null;
+    items?: SubtaskSplitItem[];
+    createdAt?: string;
+  }>;
+  files?: SplitRefFile[];
+  removedFilePaths?: string[];
+  projectRuleKey?: string;
+  projectRulesDraft?: string;
+  applyResult?: ApplyTaskSplitResult | null;
+  engine?: string;
+  error?: string;
+  notice?: string;
+  createdAt?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  finishedAt?: string;
+}
+
+export interface BatchSplitStartResult {
+  started?: SplitJobSummary[];
+  skipped?: string[];
+  errors?: Record<string, string>;
+  jobs?: SplitJobSummary[];
 }
 
 export interface ApplyTaskSplitResult {
@@ -417,6 +502,11 @@ export interface NotificationPrefs {
   vibrateEnabled?: boolean;
   dndStart: string;
   dndEnd: string;
+}
+
+export interface MobileFeaturePrefs {
+  aiSplitEnabled: boolean;
+  codeReviewEnabled: boolean;
 }
 
 export type AutomationTriggerKind = 'cron' | 'interval' | 'daily' | 'weekly' | 'manual' | 'event';
