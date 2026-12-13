@@ -3,7 +3,6 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
   View,
@@ -11,7 +10,7 @@ import {
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
-import { GlassButton } from './LiquidGlass';
+import { GlassButton, GlassSwitch } from './LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { MobileBootstrapData, MobileTaskSummary } from '../types';
 
@@ -117,7 +116,12 @@ export function DispatchSheet({
       theme={theme}
       onClose={onClose}
     >
-      <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        style={styles.scrollBody}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
         {isBatch ? (
           <View style={[styles.batchBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
             {tasks.slice(0, 6).map((t, i) => (
@@ -233,10 +237,20 @@ export function DispatchSheet({
           multiline
         />
 
-        <Pressable style={styles.advToggle} onPress={() => setShowAdvanced(v => !v)}>
+        <Pressable style={styles.advToggle} onPress={() => setShowAdvanced(v => !v)} hitSlop={6}>
           <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>
-            {showAdvanced ? '收起更多选项 ▲' : '切换子体 / 模型 / 项目 / Worktree ▾'}
+            {showAdvanced ? '收起更多选项' : '切换子体 / 模型 / 项目 / Worktree'}
           </Text>
+          {!showAdvanced && (
+            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+              · Worktree {useWorktree ? '开' : '关'}
+            </Text>
+          )}
+          <Ionicons
+            name={showAdvanced ? 'chevron-up' : 'chevron-down'}
+            size={14}
+            color={theme.accent}
+          />
         </Pressable>
 
         {showAdvanced && (
@@ -360,39 +374,45 @@ export function DispatchSheet({
 
             <View style={styles.swRow}>
               <Text style={{ color: theme.text1, fontSize: 13 }}>启用独立 Worktree 隔离</Text>
-              <Switch
+              <GlassSwitch
+                theme={theme}
                 value={useWorktree}
                 onValueChange={setUseWorktree}
-                trackColor={{ false: theme.sub, true: theme.accent }}
-                thumbColor={useWorktree ? theme.accentFg : theme.text3}
               />
             </View>
           </View>
         )}
-
-        <View style={{ marginTop: 10, marginBottom: 8 }}>
-          <GlassButton
-            theme={theme}
-            variant="primary"
-            size="md"
-            icon="paper-plane-outline"
-            label={
-              submitting
-                ? '派发中…'
-                : isBatch
-                  ? `派发 ${tasks.length} 个任务到 ${curStation?.name || '工位'}`
-                  : `派发到 ${curStation?.name || '工位'}`
-            }
-            disabled={!stationId || submitting}
-            onPress={handleDispatch}
-          />
-        </View>
       </ScrollView>
+
+      <View style={[styles.footer, { borderTopColor: theme.border }]}>
+        <GlassButton
+          theme={theme}
+          variant="primary"
+          size="md"
+          icon="paper-plane-outline"
+          label={
+            submitting
+              ? '派发中…'
+              : isBatch
+                ? `派发 ${tasks.length} 个任务到 ${curStation?.name || '工位'}`
+                : `派发到 ${curStation?.name || '工位'}`
+          }
+          disabled={!stationId || submitting}
+          onPress={handleDispatch}
+        />
+      </View>
     </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
+  scrollBody: { flexShrink: 1 },
+  scrollContent: { paddingBottom: 8 },
+  footer: {
+    paddingTop: 10,
+    paddingBottom: 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
   taskTitle: { fontSize: 14, fontWeight: '600', marginBottom: 10, lineHeight: 20 },
   batchBox: {
     borderRadius: RADIUS.md,
@@ -430,8 +450,15 @@ const styles = StyleSheet.create({
     minHeight: 54,
     fontSize: 13.5,
     marginTop: 4,
+    textAlignVertical: 'top',
   },
-  advToggle: { paddingVertical: 10, alignSelf: 'flex-start' },
+  advToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 10,
+    alignSelf: 'flex-start',
+  },
   advBox: { paddingBottom: 8 },
   swRow: {
     flexDirection: 'row',

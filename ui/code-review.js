@@ -850,7 +850,7 @@
       <div class="s-card">
         <div class="s-grid-2">
           <div class="s-field">
-            <label class="cr-sw-row">
+            <label class="cr-sw-row" style="justify-content:flex-start;gap:7px;padding-top:20px;cursor:pointer">
               <input type="checkbox" id="setCrAutoPoll"${cr.autoPollEnabled !== false ? ' checked' : ''} />
               <span>自动轮询指派给我的云效 MR</span>
             </label>
@@ -904,7 +904,7 @@
       </div>
 
       <div class="s-card" style="margin-top:12px">
-        <div class="s-grid-2">
+        <div class="${subAgents.length ? 's-grid-2' : 's-grid-3'}">
           <div class="s-field">
             <label><span>评审工位</span></label>
             <select class="native-sel" id="setCrStation">
@@ -919,16 +919,14 @@
               ${suggestedModels.map(m => `<option value="${esc(m)}"></option>`).join('')}
             </datalist>
           </div>
-        </div>
-        <div class="s-grid-2">
-          ${subAgents.length ? `
+          ${subAgents.length ? `</div><div class="s-grid-2" style="margin-top:10px">
           <div class="s-field">
             <label><span>宿主子体</span></label>
             <select class="native-sel" id="setCrSubAgent">
               <option value=""${!cr.subAgent ? ' selected' : ''}>跟随默认</option>
               ${subAgents.map(a => `<option value="${esc(a.id)}"${String(cr.subAgent || '') === String(a.id) ? ' selected' : ''}>${esc(a.name || a.id)}</option>`).join('')}
             </select>
-          </div>` : '<div></div>'}
+          </div>` : ''}
           <div class="s-field">
             <label><span>思考深度</span></label>
             <select class="native-sel" id="setCrEffort">

@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   Animated,
   BackHandler,
-  Dimensions,
   Easing,
   Image,
+  Keyboard,
   KeyboardAvoidingView,
   Linking,
-  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -79,10 +79,6 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   shelved: '已搁置',
 };
 
-const RAIL_ITEM_H = 44;
-const RAIL_W = 38;
-const RAIL_EDGE = 5;
-
 export function TaskDetailScreen({
   theme,
   task,
@@ -115,17 +111,6 @@ export function TaskDetailScreen({
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
   const [reworkOpen, setReworkOpen] = useState(false);
   const [reworkReason, setReworkReason] = useState('');
-  const [railTucked, setRailTucked] = useState(false);
-  const [railSide, setRailSide] = useState<'left' | 'right'>('right');
-
-  const winInit = Dimensions.get('window');
-  const stageSizeRef = useRef({ w: winInit.width, h: Math.max(360, winInit.height - 220) });
-  const railPosRef = useRef({ x: winInit.width - RAIL_W - RAIL_EDGE, y: 320 });
-  const railAnim = useRef(new Animated.ValueXY({ x: winInit.width - RAIL_W - RAIL_EDGE, y: 320 })).current;
-  const railInitDoneRef = useRef(false);
-  const railHeightRef = useRef(210);
-  const railSideRef = useRef<'left' | 'right'>('right');
-  const dragStartPosRef = useRef({ x: 0, y: 0 });
 
   const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
@@ -155,63 +140,6 @@ export function TaskDetailScreen({
     return list;
   }, [hasSummaryTab, commentsCount]);
 
-  railHeightRef.current = tabs.length * RAIL_ITEM_H + 38;
-
-  const railPan = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponder: (_, gs) => Math.abs(gs.dx) > 6 || Math.abs(gs.dy) > 6,
-      onMoveShouldSetPanResponderCapture: (_, gs) => Math.abs(gs.dx) > 6 || Math.abs(gs.dy) > 6,
-      onPanResponderTerminationRequest: () => false,
-      onShouldBlockNativeResponder: () => true,
-      onPanResponderGrant: () => {
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-        dragStartPosRef.current = { ...railPosRef.current };
-      },
-      onPanResponderMove: (_, gs) => {
-        const { w, h } = stageSizeRef.current;
-        const rh = railHeightRef.current;
-        const nextX = Math.max(RAIL_EDGE, Math.min(w - RAIL_W - RAIL_EDGE, dragStartPosRef.current.x + gs.dx));
-        const nextY = Math.max(8, Math.min(Math.max(8, h - rh - 8), dragStartPosRef.current.y + gs.dy));
-        railPosRef.current = { x: nextX, y: nextY };
-        railAnim.setValue({ x: nextX, y: nextY });
-      },
-      onPanResponderRelease: () => {
-        const { w, h } = stageSizeRef.current;
-        const rh = railHeightRef.current;
-        const centerX = railPosRef.current.x + RAIL_W / 2;
-        const nextSide: 'left' | 'right' = centerX < w / 2 ? 'left' : 'right';
-        const snapX = nextSide === 'left' ? RAIL_EDGE : Math.max(RAIL_EDGE, w - RAIL_W - RAIL_EDGE);
-        const snapY = Math.max(8, Math.min(Math.max(8, h - rh - 8), railPosRef.current.y));
-        railPosRef.current = { x: snapX, y: snapY };
-        if (railSideRef.current !== nextSide) {
-          railSideRef.current = nextSide;
-          setRailSide(nextSide);
-        }
-        Haptics.selectionAsync().catch(() => {});
-        Animated.spring(railAnim, {
-          toValue: { x: snapX, y: snapY },
-          useNativeDriver: true,
-          speed: 24,
-          bounciness: 5,
-        }).start();
-      },
-      onPanResponderTerminate: () => {
-        const { w, h } = stageSizeRef.current;
-        const rh = railHeightRef.current;
-        const snapX = railSideRef.current === 'left' ? RAIL_EDGE : Math.max(RAIL_EDGE, w - RAIL_W - RAIL_EDGE);
-        const snapY = Math.max(8, Math.min(Math.max(8, h - rh - 8), railPosRef.current.y));
-        railPosRef.current = { x: snapX, y: snapY };
-        Animated.spring(railAnim, {
-          toValue: { x: snapX, y: snapY },
-          useNativeDriver: true,
-          speed: 24,
-          bounciness: 5,
-        }).start();
-      },
-    }),
-  ).current;
-
   const pickDefaultTab = useCallback((): DetailTabKey => {
     if ((task.st === 'running' || task.st === 'needs_me') && stepsCount > 0) return 'agent';
     if (task.st === 'review' && hasSummaryTab) return 'summary';
@@ -220,6 +148,7 @@ export function TaskDetailScreen({
 
   const [activeTab, setActiveTab] = useState<DetailTabKey>(pickDefaultTab);
   const scrollRef = useRef<ScrollView | null>(null);
+  const composerInputRef = useRef<TextInput | null>(null);
 
   // Immersive reading mode: collapse pinned action bar & auto-tuck floating rail while scrolling down
   const [actionsHidden, setActionsHidden] = useState(false);
@@ -246,6 +175,22 @@ export function TaskDetailScreen({
     if (reworkOpen) setActionsCollapsed(false);
   }, [reworkOpen, setActionsCollapsed]);
 
+  // Collapse pinned action buttons while soft keyboard is open so reading area stays spacious,
+  // and blur composer when keyboard dismisses so no stray caret remains on screen.
+  useEffect(() => {
+    const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      if (!reworkOpen) setActionsCollapsed(true);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      composerInputRef.current?.blur();
+      if (lastScrollYRef.current <= 24) setActionsCollapsed(false);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, [reworkOpen, setActionsCollapsed]);
+
   const handleContentScroll = useCallback(
     (e: { nativeEvent: { contentOffset: { y: number } } }) => {
       const y = e.nativeEvent.contentOffset.y;
@@ -257,7 +202,6 @@ export function TaskDetailScreen({
       }
       if (!reworkOpen && dy > 14 && y > 44) {
         setActionsCollapsed(true);
-        setRailTucked(prev => (prev ? prev : true));
       } else if (dy < -18) {
         setActionsCollapsed(false);
       }
@@ -265,10 +209,9 @@ export function TaskDetailScreen({
     [reworkOpen, setActionsCollapsed],
   );
 
-  // Smooth GPU-accelerated tab transition + sliding pill indicator
+  // Smooth GPU-accelerated tab transition
   const fadeAnim = useRef(new Animated.Value(1)).current;
   const slideAnim = useRef(new Animated.Value(0)).current;
-  const indicatorY = useRef(new Animated.Value(0)).current;
 
   // Reset tab smoothly only when navigating to a different task ID
   const lastTaskIdRef = useRef(task.id);
@@ -287,17 +230,6 @@ export function TaskDetailScreen({
       setActiveTab('overview');
     }
   }, [tabs, activeTab]);
-
-  const activeIdx = Math.max(0, tabs.findIndex(t => t.key === activeTab));
-
-  useEffect(() => {
-    Animated.spring(indicatorY, {
-      toValue: activeIdx * RAIL_ITEM_H,
-      useNativeDriver: true,
-      speed: 26,
-      bounciness: 5,
-    }).start();
-  }, [activeIdx, indicatorY]);
 
   useEffect(() => {
     // Smooth GPU-accelerated entrance on tab switch (keep opacity 1 on summary so Android WebView/Mermaid never dims)
@@ -401,8 +333,8 @@ export function TaskDetailScreen({
   return (
     <KeyboardAvoidingView
       style={styles.root}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
+      behavior="padding"
+      keyboardVerticalOffset={insets.top}
     >
       {/* Compact Top Navigation + Status Pill */}
       <View style={styles.nav}>
@@ -526,7 +458,12 @@ export function TaskDetailScreen({
                   icon="stop-circle-outline"
                   label="彻底中止"
                   disabled={!online || busy}
-                  onPress={onAbortTask}
+                  onPress={() =>
+                    Alert.alert('确认彻底中止', '中止后智能体会立即停止当前任务，确定继续吗？', [
+                      { text: '取消', style: 'cancel' },
+                      { text: '彻底中止', style: 'destructive', onPress: onAbortTask },
+                    ])
+                  }
                   style={{ flex: 1 }}
                 />
               </>
@@ -550,7 +487,12 @@ export function TaskDetailScreen({
                 icon="checkmark-done-outline"
                 label="标记完成"
                 disabled={!online || busy}
-                onPress={onCloseTask}
+                onPress={() =>
+                  Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
+                    { text: '取消', style: 'cancel' },
+                    { text: '标记完成', onPress: onCloseTask },
+                  ])
+                }
                 style={{ flex: 1 }}
               />
             )}
@@ -582,26 +524,50 @@ export function TaskDetailScreen({
         </Animated.View>
       )}
 
-      {/* Main Content Area + Draggable Edge-Snapping Floating Liquid Glass Tab Rail */}
-      <View
-        style={styles.stage}
-        onLayout={e => {
-          const { width, height } = e.nativeEvent.layout;
-          if (width <= 0 || height <= 0) return;
-          stageSizeRef.current = { w: width, h: height };
-          const rh = railHeightRef.current;
-          const snapX = railSideRef.current === 'left' ? RAIL_EDGE : Math.max(RAIL_EDGE, width - RAIL_W - RAIL_EDGE);
-          // Default anchor in lower-right thumb zone (~64%) so top controls, Agent Workbench & `展开` stay 100% unobstructed
-          let initY = railPosRef.current.y;
-          if (!railInitDoneRef.current) {
-            railInitDoneRef.current = true;
-            initY = Math.round(height * 0.64);
-          }
-          const snapY = Math.max(8, Math.min(Math.max(8, height - rh - 8), initY));
-          railPosRef.current = { x: snapX, y: snapY };
-          railAnim.setValue({ x: snapX, y: snapY });
-        }}
-      >
+      {/* Zero-Overlap Segmented Section Tab Bar (full-bleed reading canvas below) */}
+      <View style={styles.tabBarWrap}>
+        <View style={[styles.tabTrack, { backgroundColor: theme.sub, borderColor: theme.glassBorder }]}>
+          {tabs.map(t => {
+            const active = t.key === activeTab;
+            return (
+              <Pressable
+                key={t.key}
+                style={{ flex: 1 }}
+                onPress={() => switchTab(t.key)}
+              >
+                <View
+                  style={[
+                    styles.tabItem,
+                    {
+                      backgroundColor: active ? theme.glassBgStrong : 'transparent',
+                      borderColor: active ? theme.accentBorder : 'transparent',
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name={t.icon}
+                    size={13.5}
+                    color={active ? theme.accent : theme.text3}
+                  />
+                  <Text
+                    style={{
+                      color: active ? theme.text1 : theme.text2,
+                      fontSize: 12,
+                      fontWeight: active ? '700' : '500',
+                    }}
+                    numberOfLines={1}
+                  >
+                    {t.label}
+                  </Text>
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {/* Full-Bleed Unobstructed Content Area */}
+      <View style={styles.stage}>
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.body}
@@ -1166,10 +1132,6 @@ export function TaskDetailScreen({
             {/* TAB 4: 智能体工作台（全宽通栏） */}
             {activeTab === 'agent' && (
               <View style={styles.readingCanvas}>
-                <View style={[styles.canvasSecHead, { borderBottomColor: theme.border }]}>
-                  <Ionicons name="pulse-outline" size={15} color={theme.accent} />
-                  <Text style={[styles.secLbl, { color: theme.text3 }]}>智能体工作台</Text>
-                </View>
                 <AgentWorkbenchCard
                   theme={theme}
                   steps={task.steps || []}
@@ -1184,118 +1146,10 @@ export function TaskDetailScreen({
             )}
           </Animated.View>
         </ScrollView>
-
-        {/* Draggable & Edge-Snapping Floating Liquid Glass Tab Rail */}
-        {railTucked ? (
-          <Pressable
-            onPress={() => {
-              Haptics.selectionAsync().catch(() => {});
-              setRailTucked(false);
-            }}
-            style={[
-              styles.railTuckedWrap,
-              railSide === 'left' ? { left: 2 } : { right: 2 },
-              { top: Math.max(24, Math.min(stageSizeRef.current.h - 68, railPosRef.current.y + 40)), opacity: 0.82 },
-            ]}
-            hitSlop={8}
-          >
-            <GlassSurface theme={theme} strong radius={RADIUS.pill}>
-              <View style={styles.railTuckedBtn}>
-                <Ionicons
-                  name={railSide === 'left' ? 'chevron-forward' : 'chevron-back'}
-                  size={15}
-                  color={theme.accent}
-                />
-              </View>
-            </GlassSurface>
-          </Pressable>
-        ) : (
-          <Animated.View
-            {...railPan.panHandlers}
-            style={[
-              styles.railWrap,
-              {
-                transform: [
-                  { translateX: railAnim.x },
-                  { translateY: railAnim.y },
-                ],
-              },
-            ]}
-          >
-            <GlassSurface
-              theme={theme}
-              radius={20}
-              style={{
-                backgroundColor: theme.railBg,
-              }}
-            >
-              <View style={styles.railInner}>
-                {/* Subtle drag grip pill at top */}
-                <View style={[styles.railDragPill, { backgroundColor: theme.glassHighlight }]} />
-
-                <View style={{ position: 'relative' }}>
-                  {/* Sliding Spring Indicator Pill */}
-                  <Animated.View
-                    pointerEvents="none"
-                    style={[
-                      styles.railIndicator,
-                      {
-                        backgroundColor: theme.accentSoft,
-                        borderColor: theme.accentBorder,
-                        transform: [{ translateY: indicatorY }],
-                      },
-                    ]}
-                  />
-                  {tabs.map(t => {
-                    const active = t.key === activeTab;
-                    return (
-                      <Pressable
-                        key={t.key}
-                        onPress={() => switchTab(t.key)}
-                        style={styles.railItem}
-                      >
-                        <Ionicons
-                          name={t.icon}
-                          size={16}
-                          color={active ? theme.accent : theme.text3}
-                        />
-                        <Text
-                          style={{
-                            color: active ? theme.accent : theme.text3,
-                            fontSize: 10,
-                            fontWeight: active ? '700' : '500',
-                            marginTop: 2,
-                          }}
-                        >
-                          {t.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-
-                <Pressable
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    setRailTucked(true);
-                  }}
-                  style={[styles.railTuckRow, { borderTopColor: theme.border }]}
-                  hitSlop={6}
-                >
-                  <Ionicons
-                    name={railSide === 'left' ? 'chevron-back' : 'chevron-forward'}
-                    size={13}
-                    color={theme.text3}
-                  />
-                </Pressable>
-              </View>
-            </GlassSurface>
-          </Animated.View>
-        )}
       </View>
 
       {/* Floating Liquid Glass Composer */}
-      <View style={styles.composerWrap}>
+      <View style={[styles.composerWrap, { borderTopColor: theme.border }]}>
         <GlassSurface theme={theme} strong radius={RADIUS.xl}>
           <View style={styles.composer}>
             {image && (
@@ -1314,22 +1168,28 @@ export function TaskDetailScreen({
                 <Pressable
                   style={[
                     styles.modeChip,
-                    { backgroundColor: sendMode === 'queue' ? theme.accentSoft : theme.sub },
+                    {
+                      backgroundColor: sendMode === 'queue' ? theme.accentSoft : theme.sub,
+                      borderColor: sendMode === 'queue' ? theme.accentBorder : theme.border,
+                    },
                   ]}
                   onPress={() => setSendMode('queue')}
                 >
-                  <Text style={{ color: sendMode === 'queue' ? theme.accent : theme.text3, fontSize: 12, fontWeight: '600' }}>
+                  <Text style={{ color: sendMode === 'queue' ? theme.accent : theme.text2, fontSize: 12, fontWeight: '600' }}>
                     排队等待本轮结束
                   </Text>
                 </Pressable>
                 <Pressable
                   style={[
                     styles.modeChip,
-                    { backgroundColor: sendMode === 'steer' ? theme.warnSoft : theme.sub },
+                    {
+                      backgroundColor: sendMode === 'steer' ? theme.warnSoft : theme.sub,
+                      borderColor: sendMode === 'steer' ? theme.warnBorder : theme.border,
+                    },
                   ]}
                   onPress={() => setSendMode('steer')}
                 >
-                  <Text style={{ color: sendMode === 'steer' ? theme.warn : theme.text3, fontSize: 12, fontWeight: '600' }}>
+                  <Text style={{ color: sendMode === 'steer' ? theme.warn : theme.text2, fontSize: 12, fontWeight: '600' }}>
                     立即插话打断
                   </Text>
                 </Pressable>
@@ -1344,6 +1204,7 @@ export function TaskDetailScreen({
                 <Ionicons name="image-outline" size={18} color={theme.text2} />
               </Pressable>
               <TextInput
+                ref={composerInputRef}
                 style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
                 value={input}
                 onChangeText={setInput}
@@ -1410,7 +1271,7 @@ const styles = StyleSheet.create({
     flex: 1,
     position: 'relative',
   },
-  body: { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 36, gap: 12 },
+  body: { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 64, gap: 12 },
   readingCanvas: { paddingHorizontal: 6, paddingTop: 2, gap: 10 },
   canvasBodyDivider: {
     marginTop: 4,
@@ -1525,68 +1386,45 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   commentItem: { gap: 2 },
-  railWrap: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    zIndex: 15,
+  tabBarWrap: {
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    paddingBottom: 6,
   },
-  railInner: {
-    width: RAIL_W,
-    paddingTop: 5,
-    paddingBottom: 4,
-    paddingHorizontal: 3,
+  tabTrack: {
+    flexDirection: 'row',
     alignItems: 'center',
-  },
-  railDragPill: {
-    width: 16,
-    height: 3,
-    borderRadius: 2,
-    marginBottom: 4,
-    opacity: 0.7,
-  },
-  railIndicator: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    height: RAIL_ITEM_H - 6,
-    top: 3,
-    borderRadius: 13,
+    borderRadius: RADIUS.lg,
     borderWidth: StyleSheet.hairlineWidth,
+    padding: 3,
+    gap: 2,
   },
-  railItem: {
-    width: 32,
-    height: RAIL_ITEM_H,
+  tabItem: {
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  railTuckRow: {
-    width: '100%',
-    alignItems: 'center',
-    paddingTop: 5,
-    marginTop: 3,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  railTuckedWrap: {
-    position: 'absolute',
-    zIndex: 15,
-  },
-  railTuckedBtn: {
-    width: 22,
-    height: 46,
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: 4.5,
+    paddingHorizontal: 6,
+    paddingVertical: 6.5,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   composerWrap: {
     paddingHorizontal: 14,
     paddingBottom: Platform.OS === 'ios' ? 8 : 12,
-    paddingTop: 4,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   composer: { padding: 11, gap: 9 },
   imgPreviewRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   imgThumb: { width: 38, height: 38, borderRadius: 9 },
   modeRow: { flexDirection: 'row', gap: 8 },
-  modeChip: { paddingHorizontal: 11, paddingVertical: 5, borderRadius: RADIUS.pill },
+  modeChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   inputRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 8 },
   iconBtn: {
     width: 38,

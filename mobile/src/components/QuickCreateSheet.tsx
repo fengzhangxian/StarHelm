@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Image, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import type { ThemePalette } from '../theme';
@@ -50,6 +51,7 @@ export function QuickCreateSheet({
 
   return (
     <BottomSheet visible={visible} title="快录本地任务" theme={theme} onClose={onClose}>
+      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>任务标题</Text>
       <TextInput
         style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
         value={title}
@@ -57,11 +59,12 @@ export function QuickCreateSheet({
         placeholder="一句话描述任务标题"
         placeholderTextColor={theme.text3}
       />
+      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>补充背景或验收要点（可选）</Text>
       <TextInput
         style={[styles.ta, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
         value={desc}
         onChangeText={setDesc}
-        placeholder="补充背景或验收要点（可选）"
+        placeholder="写清楚范围、约束或期望输出…"
         placeholderTextColor={theme.text3}
         multiline
       />
@@ -70,8 +73,9 @@ export function QuickCreateSheet({
           style={[styles.imgBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
           onPress={handlePick}
         >
-          <Text style={{ color: theme.text2, fontSize: 13 }}>
-            {image ? '更换截图' : '+ 附带手机截图'}
+          <Ionicons name="image-outline" size={14} color={theme.text2} />
+          <Text style={{ color: theme.text2, fontSize: 13, fontWeight: '500' }}>
+            {image ? '更换截图' : '附带手机截图'}
           </Text>
         </Pressable>
         {image && (
@@ -87,7 +91,11 @@ export function QuickCreateSheet({
       <Pressable
         style={[
           styles.submitBtn,
-          { backgroundColor: title.trim() && !submitting ? theme.accent : theme.sub },
+          {
+            backgroundColor: title.trim() && !submitting ? theme.accent : theme.sub,
+            borderWidth: 1,
+            borderColor: title.trim() && !submitting ? 'transparent' : theme.border,
+          },
         ]}
         disabled={!title.trim() || submitting}
         onPress={handleSave}
@@ -101,25 +109,41 @@ export function QuickCreateSheet({
 }
 
 const styles = StyleSheet.create({
+  fieldLbl: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginBottom: 5,
+  },
   input: {
     borderWidth: 1,
     borderRadius: 10,
     paddingHorizontal: 12,
     height: 44,
     fontSize: 14,
-    marginBottom: 10,
+    marginBottom: 11,
   },
   ta: {
     borderWidth: 1,
     borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    minHeight: 74,
+    minHeight: 96,
+    maxHeight: 160,
     fontSize: 13.5,
+    lineHeight: 20,
     marginBottom: 10,
+    textAlignVertical: 'top',
   },
   mediaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 10 },
-  imgBtn: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 9, borderWidth: 1 },
+  imgBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
   thumbWrap: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   thumb: { width: 38, height: 38, borderRadius: 6 },
   submitBtn: {

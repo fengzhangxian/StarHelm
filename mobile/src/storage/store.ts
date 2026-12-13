@@ -4,6 +4,8 @@ import { decodeB64Url, encodeB64Url, generateEd25519Keypair } from '../crypto/e2
 import { isValidThemePreference } from '../theme';
 import { DEFAULT_TYPOGRAPHY, normalizeTypographyPrefs } from '../typography';
 import type {
+  AutomationRule,
+  AutomationRun,
   CodeReviewItem,
   MobileBootstrapData,
   MobileTaskSummary,
@@ -34,6 +36,8 @@ export interface HostLocalCache {
   bootstrap?: MobileBootstrapData;
   tasks?: MobileTaskSummary[];
   codeReviews?: CodeReviewItem[];
+  automations?: AutomationRule[];
+  automationRuns?: AutomationRun[];
   savedAt: number;
 }
 

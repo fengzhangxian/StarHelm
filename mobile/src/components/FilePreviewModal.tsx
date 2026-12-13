@@ -14,7 +14,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { usePreview } from '../context/PreviewContext';
@@ -442,6 +442,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   const [viewMode, setViewMode] = useState<'render' | 'source'>('render');
   const [rotationDeg, setRotationDeg] = useState(0);
   const [resetSignal, setResetSignal] = useState(0);
+  const insets = useSafeAreaInsets();
   const [imgDirty, setImgDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
@@ -508,6 +509,8 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   return (
     <Modal
       visible={Boolean(activePreview)}
+      statusBarTranslucent
+      navigationBarTranslucent
       animationType="slide"
       presentationStyle="fullScreen"
       onRequestClose={closePreview}
@@ -516,13 +519,13 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
         <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
           {/* Top Bar */}
           <View style={[styles.nav, { borderBottomColor: theme.border }]}>
-            <Pressable onPress={closePreview} hitSlop={10}>
-              <GlassSurface theme={theme} strong radius={RADIUS.pill}>
-                <View style={styles.closePill}>
-                  <Ionicons name="close" size={17} color={theme.text1} />
-                  <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>关闭</Text>
-                </View>
-              </GlassSurface>
+            <Pressable
+              accessibilityLabel="关闭预览"
+              onPress={closePreview}
+              hitSlop={10}
+              style={[styles.closeCircle, { backgroundColor: theme.sub, borderColor: theme.border }]}
+            >
+              <Ionicons name="close" size={18} color={theme.text1} />
             </Pressable>
 
             <View style={styles.titleCol}>
@@ -556,7 +559,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 </GlassSurface>
               </Pressable>
             ) : (
-              <View style={{ width: 64 }} />
+              <View style={{ width: 34 }} />
             )}
           </View>
 
@@ -713,18 +716,16 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                   <Text style={{ color: theme.warn, fontSize: 12 }}>文件较大，仅展示前 512 KB</Text>
                 </View>
               )}
-              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                <View style={styles.codeWrap}>
-                  {(payload.content || '').split('\n').slice(0, 1200).map((ln, idx) => (
-                    <View key={idx} style={styles.codeRow}>
-                      <Text style={[styles.lnNum, { color: theme.text3 }]}>{idx + 1}</Text>
-                      <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
-                        {ln || ' '}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              </ScrollView>
+              <View style={styles.codeWrap}>
+                {(payload.content || '').split('\n').slice(0, 1200).map((ln, idx) => (
+                  <View key={idx} style={styles.codeRow}>
+                    <Text style={[styles.lnNum, { color: theme.text3 }]}>{idx + 1}</Text>
+                    <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
+                      {ln || ' '}
+                    </Text>
+                  </View>
+                ))}
+              </View>
             </ScrollView>
           )}
 
@@ -740,7 +741,15 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
 
           {/* Bottom Toolbar: Image Rotate/Reset + Save Locally + Share to Other Apps */}
           {!loading && !error && payload && (payload.kind === 'image' || canExport) && (
-            <View style={[styles.footBar, { borderTopColor: theme.border }]}>
+            <View
+              style={[
+                styles.footBar,
+                {
+                  borderTopColor: theme.border,
+                  paddingBottom: Math.max(insets.bottom, 12) + 4,
+                },
+              ]}
+            >
               <GlassSurface theme={theme} strong radius={RADIUS.pill}>
                 <View style={styles.footRow}>
                   {payload.kind === 'image' && (
@@ -778,7 +787,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                         style={[styles.footBtn, { opacity: exportBusy ? 0.45 : 1 }]}
                       >
                         <Ionicons name="download-outline" size={16} color={theme.accent} />
-                        <Text style={[styles.footLbl, { color: theme.accent }]}>
+                        <Text style={[styles.footLbl, { color: theme.text1 }]}>
                           {payload.kind === 'image' ? '保存相册' : '保存本地'}
                         </Text>
                       </Pressable>
@@ -814,12 +823,13 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  closePill: {
-    flexDirection: 'row',
+  closeCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    justifyContent: 'center',
   },
   modePill: {
     flexDirection: 'row',
@@ -855,10 +865,10 @@ const styles = StyleSheet.create({
   webview: { flex: 1, backgroundColor: '#FFFFFF' },
   padBody: { padding: 16, paddingBottom: 40 },
   truncBar: { paddingHorizontal: 14, paddingVertical: 7 },
-  codeWrap: { paddingVertical: 12, paddingHorizontal: 10 },
+  codeWrap: { paddingVertical: 12, paddingLeft: 6, paddingRight: 16 },
   codeRow: { flexDirection: 'row', alignItems: 'flex-start' },
   lnNum: {
-    width: 40,
+    width: 36,
     textAlign: 'right',
     paddingRight: 10,
     fontFamily: MONO,
@@ -867,6 +877,8 @@ const styles = StyleSheet.create({
     opacity: 0.6,
   },
   codeTxt: {
+    flex: 1,
+    flexShrink: 1,
     fontFamily: MONO,
     fontSize: 12,
     lineHeight: 19,

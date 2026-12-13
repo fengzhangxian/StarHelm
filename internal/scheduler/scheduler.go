@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -6707,10 +6708,12 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		}
 		initStepTitle = fmt.Sprintf("已连接云端 AI 助手（模型：%s）", effModel)
 	}
-	_, _ = s.store.AppendStep(ctx, domain.StepEvent{
-		TaskID: t.ID, RunID: runID, Kind: "TOOL",
-		Title: initStepTitle,
-	})
+	if strings.TrimSpace(t.SessionID) == "" {
+		_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+			TaskID: t.ID, RunID: runID, Kind: "TOOL",
+			Title: initStepTitle,
+		})
+	}
 
 	promptTask := t
 	if hasHostSubtask(t.Subtasks, t.ID) {
@@ -6878,7 +6881,8 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 	warmStation := s.livePTYStation[t.ID]
 	warmFP := s.livePTYFingerprint[t.ID]
 	s.mu.Unlock()
-	if warmPTY != nil && warmPTY.IsAlive() && warmStation == t.StationID && warmFP == wantFP && promptToSend != "" && agents.ShouldUseNativePTY(t.StationID, stationOv.LaunchMode) {
+	canReuseWarmPTY := !(t.StationID == domain.StationCodex && runtime.GOOS == "windows" && strings.TrimSpace(t.SessionID) != "")
+	if canReuseWarmPTY && warmPTY != nil && warmPTY.IsAlive() && warmStation == t.StationID && warmFP == wantFP && promptToSend != "" && agents.ShouldUseNativePTY(t.StationID, stationOv.LaunchMode) {
 		warmPTY.SetRunID(runID)
 		s.mu.Lock()
 		_, wasAborted := s.abortedRuns[runID]
@@ -7679,6 +7683,11 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			transitioned = true
 			return true, nil
 		})
+		// Always persist the final screen snapshot to task_screens on turn completion so throttled
+		// EventTermScreen ticks never leave multi-turn follow-up replies missing from persisted terminal views!
+		if transitioned && finalScreen != "" {
+			_ = s.store.SaveTaskScreen(ctx, taskID, finalScreen)
+		}
 		// Always clean up watcher state for this exited runID even if transitioned==false (prevents zombie dead watcher leak!)
 		s.mu.Lock()
 		if s.activeRunID[taskID] == runID {
@@ -8225,6 +8234,11 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 			return true, nil
 		})
 		if queuedOK {
+			if t.StationID == domain.StationCodex && runtime.GOOS == "windows" && strings.TrimSpace(sid) != "" {
+				// Windows ConPTY crossterm/PasteBurst drops CJK stdin bursts on parked Codex TUIs;
+				// retire the parked PTY so PromoteQueue resumes reliably via `codex resume <sid> --no-alt-screen ... <PROMPT>`.
+				s.closeManagedPTY(ctx, taskID)
+			}
 			s.mu.Lock()
 			delete(s.lastCheckpointNotify, taskID)
 			delete(s.pendingReattachMeta, taskID)

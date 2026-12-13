@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -455,6 +456,20 @@ func (t *localTranscriptTailer) parseLine(line, runID string, out *transcriptDel
 	}
 }
 
+var (
+	rePastedContentOpen  = regexp.MustCompile(`(?i)<pasted_content(?:\s+[^>]*)?>\s*`)
+	rePastedContentClose = regexp.MustCompile(`(?i)\s*</pasted_content(?:\s+[^>]*)?>`)
+)
+
+func stripPastedContentTags(s string) string {
+	if !strings.Contains(strings.ToLower(s), "pasted_content") {
+		return s
+	}
+	s = rePastedContentOpen.ReplaceAllString(s, "")
+	s = rePastedContentClose.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
 func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcriptDelta) {
 	var row struct {
 		Type      string `json:"type"`
@@ -481,7 +496,7 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 		// Parse content directly so tool_result blocks (Bash/Read outputs!) are NEVER dumped into 对话流 as fake USER steps!
 		var strContent string
 		if json.Unmarshal(row.Message.Content, &strContent) == nil {
-			txt := strings.TrimSpace(strContent)
+			txt := strings.TrimSpace(stripPastedContentTags(strContent))
 			if txt == "" {
 				return
 			}
@@ -519,7 +534,7 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 					out.TurnDone = false
 				}
 			case "text", "input_text":
-				if txt := strings.TrimSpace(b.Text); txt != "" {
+				if txt := strings.TrimSpace(stripPastedContentTags(b.Text)); txt != "" {
 					if strings.Contains(txt, "[Request interrupted by user") {
 						out.Interrupted = true
 						out.TurnDone = false
@@ -600,7 +615,9 @@ func isCodexInjectedSystemPrompt(msg string) bool {
 		strings.HasPrefix(s, "<permissions instructions>") ||
 		strings.HasPrefix(s, "<INSTRUCTIONS>") ||
 		strings.HasPrefix(s, "# AGENTS.md") ||
-		strings.HasPrefix(s, "<collaboration_mode>")
+		strings.HasPrefix(s, "<collaboration_mode>") ||
+		strings.Contains(s, "<!-- magpie:begin -->") ||
+		strings.Contains(s, "<!-- magpie:end -->")
 }
 
 func (t *localTranscriptTailer) parseCodexLine(line, runID string, out *transcriptDelta) {

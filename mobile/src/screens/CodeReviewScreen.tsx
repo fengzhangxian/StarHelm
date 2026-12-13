@@ -119,7 +119,10 @@ export function CodeReviewScreen({
               <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
                 <Ionicons name="git-pull-request-outline" size={24} color={theme.text3} />
               </View>
-              <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '500' }}>暂无代码评审记录</Text>
+              <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>暂无代码评审记录</Text>
+              <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
+                桌面端同步云效 MR 后会自动展示，也可以点击右上角「发起评审」手动触发 AI 审查
+              </Text>
             </View>
           </GlassSurface>
         }
@@ -197,12 +200,15 @@ export function CodeReviewScreen({
         theme={theme}
         onClose={() => setTriggerOpen(false)}
       >
-        <View style={{ gap: 14, paddingBottom: 8 }}>
+        <View style={{ gap: 12, paddingBottom: 8 }}>
+          <Text style={{ color: theme.text3, fontSize: 12, fontWeight: '600' }}>
+            云效 MR 链接或仓库编号
+          </Text>
           <TextInput
             style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
             value={mrInput}
             onChangeText={setMrInput}
-            placeholder="粘贴云效 MR 链接或输入 仓库名 #编号（如 bffoona #245）"
+            placeholder="例：bffoona #245 或粘贴完整 MR URL"
             placeholderTextColor={theme.text3}
             autoCapitalize="none"
           />

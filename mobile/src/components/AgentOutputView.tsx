@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
+import { GlassSpinner } from './LiquidGlass';
 import { InlineMarkdownText, MarkdownView } from './MarkdownView';
 import {
   segmentTerminalOutput,
@@ -333,7 +334,7 @@ export function AgentWorkbenchCard({
           taskId={taskId}
         />
       ) : tab === 'clean' ? (
-        convItems.length === 0 ? (
+        convItems.length === 0 && !isRunning ? (
           <Text style={{ color: theme.text3, fontSize: 13, paddingVertical: 6 }}>暂无智能体执行记录</Text>
         ) : (
           <View style={styles.convList}>
@@ -426,6 +427,22 @@ export function AgentWorkbenchCard({
                 </View>
               );
             })}
+
+            {isRunning && (
+              <View style={[styles.runningHintRow, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <GlassSpinner theme={theme} size={18} />
+                <Text style={{ flex: 1, color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>
+                  智能体正在思考与执行中…
+                </Text>
+                <Pressable
+                  onPress={() => switchTab('term')}
+                  style={[styles.runningTermPill, { backgroundColor: theme.card, borderColor: theme.accentBorder }]}
+                >
+                  <Ionicons name="terminal-outline" size={12} color={theme.accent} />
+                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>实时终端</Text>
+                </Pressable>
+              </View>
+            )}
           </View>
         )
       ) : allSteps.length === 0 ? (
@@ -872,6 +889,24 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingVertical: 8,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  runningHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  runningTermPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4.5,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },

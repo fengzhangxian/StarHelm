@@ -32,9 +32,16 @@ export function BottomSheet({ visible, title, theme, onClose, children }: Bottom
       : null;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      statusBarTranslucent
+      navigationBarTranslucent
+      animationType="slide"
+      onRequestClose={onClose}
+    >
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior="padding"
         style={styles.wrap}
       >
         <Pressable
@@ -87,7 +94,9 @@ const styles = StyleSheet.create({
   sheet: {
     borderTopLeftRadius: RADIUS.xl,
     borderTopRightRadius: RADIUS.xl,
-    borderWidth: 1,
+    borderTopWidth: 1,
+    borderLeftWidth: 0,
+    borderRightWidth: 0,
     borderBottomWidth: 0,
     maxHeight: '86%',
     overflow: 'hidden',
@@ -125,5 +134,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  body: { paddingHorizontal: 20, paddingTop: 16 },
+  body: { paddingHorizontal: 20, paddingTop: 16, flexShrink: 1 },
 });

@@ -353,6 +353,21 @@ func TestConnectDefaultOffAndFullRelayE2EEFlow(t *testing.T) {
 	if code1 != 200 || code2 != 200 || !cResp1.OK || !cResp2.OK || createCalls.Load() != 1 {
 		t.Fatalf("idempotency failed: calls=%d resp1=%+v resp2=%+v", createCalls.Load(), cResp1, cResp2)
 	}
+	for _, autoAct := range []string{
+		"mobile.listAutomations",
+		"mobile.listAutomationTemplates",
+		"mobile.saveAutomation",
+		"mobile.toggleAutomation",
+		"mobile.runAutomationNow",
+		"mobile.listAutomationRuns",
+		"mobile.testAutomationCallback",
+		"mobile.deleteAutomation",
+	} {
+		aCode, aResp := callEncryptedRPC(autoAct, map[string]any{"id": "auto_1"}, "")
+		if aCode != 200 || !aResp.OK {
+			t.Fatalf("automation RPC %s failed: %d %+v", autoAct, aCode, aResp)
+		}
+	}
 
 	// 9. Strict Positive Allowlist: high-risk desktop RPCs MUST be rejected with 403 forbidden_rpc!
 	for _, forbidden := range []string{"saveSettings", "confirmQuit", "relaunchElevated", "deleteTasks", "installOrUpdateStation"} {

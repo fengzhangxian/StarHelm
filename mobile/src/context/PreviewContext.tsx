@@ -67,6 +67,15 @@ const PreviewContext = createContext<PreviewContextValue>({
 const MAX_CACHE = 80;
 const MAX_CONCURRENT_IMG_RPCS = 3;
 
+function formatPreviewSubtitle(raw?: string): string | undefined {
+  const s = String(raw || '').trim();
+  if (!s) return undefined;
+  if (/^dingtalk-media:\/\//i.test(s)) return '钉钉图片附件';
+  if (/^dingtalk-file:\/\//i.test(s)) return '钉钉文件附件';
+  if (/^data:image\//i.test(s)) return '内嵌图片';
+  return s;
+}
+
 function shortHash(s: string): string {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
@@ -247,9 +256,10 @@ export function PreviewProvider({
         return;
       }
 
+      const cleanSub = formatPreviewSubtitle(ref.filePart);
       setActivePreview({
         title,
-        subtitle: ref.filePart,
+        subtitle: cleanSub,
         taskId: tid,
         baseDir: bd,
         sourceTarget: target,
@@ -261,7 +271,7 @@ export function PreviewProvider({
         if (uri) {
           setActivePreview({
             title,
-            subtitle: ref.filePart,
+            subtitle: cleanSub,
             taskId: tid,
             baseDir: bd,
             sourceTarget: target,
@@ -272,7 +282,7 @@ export function PreviewProvider({
         } else {
           setActivePreview({
             title,
-            subtitle: ref.filePart,
+            subtitle: cleanSub,
             taskId: tid,
             baseDir: bd,
             sourceTarget: target,

@@ -61,9 +61,17 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.refreshSplitChildren":  true,
 	"mobile.retrySplitChildYunxiao": true,
 	"mobile.removeSplitChild":      true,
-	"mobile.saveSplitProjectRules": true,
-	"mobile.setTaskSplitReviewed":  true,
-	"mobile.clearSplitRoleAssignee": true,
+	"mobile.saveSplitProjectRules":   true,
+	"mobile.setTaskSplitReviewed":    true,
+	"mobile.clearSplitRoleAssignee":  true,
+	"mobile.listAutomations":         true,
+	"mobile.listAutomationTemplates": true,
+	"mobile.saveAutomation":          true,
+	"mobile.deleteAutomation":        true,
+	"mobile.toggleAutomation":        true,
+	"mobile.runAutomationNow":        true,
+	"mobile.listAutomationRuns":      true,
+	"mobile.testAutomationCallback":  true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
@@ -112,9 +120,10 @@ type MobileBootstrapData struct {
 	CodeReviewEnabled bool                           `json:"codeReviewEnabled"`
 	CodeReviewStats   *domain.CodeReviewSummaryStats `json:"codeReviewStats,omitempty"`
 	DefaultWorkspace  string                         `json:"defaultWorkspace,omitempty"`
-	Repos             []domain.RepoEntry             `json:"repos"`
-	Stations          []MobileStationOption          `json:"stations"`
-	ServerTimeMs      int64                          `json:"serverTimeMs"`
+	Repos               []domain.RepoEntry             `json:"repos"`
+	Stations            []MobileStationOption          `json:"stations"`
+	DingTalkWatchGroups []string                       `json:"dingTalkWatchGroups,omitempty"`
+	ServerTimeMs        int64                          `json:"serverTimeMs"`
 }
 
 func (m *Manager) executeMobileRPC(ctx context.Context, devicePubKey string, req connectproto.MobileRPCRequest) connectproto.MobileRPCResponse {
@@ -197,6 +206,11 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.prepareTaskSplit", "mobile.splitTaskProposal", "mobile.adviseCheckpoint":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.listAutomations", "mobile.listAutomationTemplates", "mobile.saveAutomation",
+		"mobile.deleteAutomation", "mobile.toggleAutomation", "mobile.runAutomationNow",
+		"mobile.listAutomationRuns", "mobile.testAutomationCallback":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	}
@@ -494,14 +508,15 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 	return connectproto.MobileRPCResponse{
 		OK: true,
 		Data: MobileBootstrapData{
-			HostID:            hostID,
-			HostName:          hostName,
-			CodeReviewEnabled: snap.Settings.EffectiveFeatures().CodeReview,
-			CodeReviewStats:   snap.CodeReviewStats,
-			DefaultWorkspace:  snap.Settings.DefaultWorkspace,
-			Repos:             snap.Settings.Repos,
-			Stations:          stations,
-			ServerTimeMs:      m.nowMs(),
+			HostID:              hostID,
+			HostName:            hostName,
+			CodeReviewEnabled:   snap.Settings.EffectiveFeatures().CodeReview,
+			CodeReviewStats:     snap.CodeReviewStats,
+			DefaultWorkspace:    snap.Settings.DefaultWorkspace,
+			Repos:               snap.Settings.Repos,
+			Stations:            stations,
+			DingTalkWatchGroups: snap.Settings.DingTalkWatchGroups,
+			ServerTimeMs:        m.nowMs(),
 		},
 	}
 }

@@ -652,4 +652,80 @@ func TestOrcaTranscriptSSOTPreservesShortQueuedFollowUpsAndStripsExitNotice(t *t
 	}
 }
 
+func TestClaudeCodeInlineCopyReplyAndCustomStatusBarStripped(t *testing.T) {
+	mainStr := preformatOrcaTranscriptMain([]string{
+		"> 请新增 Mul 函数并补单测",
+		"已完成。",
+	})
+	live := strings.Join([]string{
+		"> 请新增 Mul 函数并补单测",
+		"已完成。",
+		"                                                        [ ⧉ copy reply ]",
+		"✻ Sautéed for 22s · 12:04",
+		"",
+		">\u00a0",
+		"  Model:\u00a0智能路由\u00a0·\u00a0routing\u00a0group\u00a0|\u00a0Ctx:\u00a00\u00a0|\u00a0⎇\u00a0starhelm/loc_b6307ad4-1213-120422\u00a0|\u00a0(+11,-0)",
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+	}, "\n")
+
+	curMain, curFooter := splitOrcaScreenFooter(strings.Split(live, "\n"))
+	joinedMain := strings.Join(curMain, "\n")
+	if strings.Contains(joinedMain, "Model:") || strings.Contains(joinedMain, "bypass permissions") {
+		t.Fatalf("expected Claude status bar & mode row peeled into footer, got main:\n%s", joinedMain)
+	}
+	if strings.HasSuffix(strings.TrimSpace(joinedMain), ">") {
+		t.Fatalf("expected bare trailing idle prompt peeled from main, got:\n%s", joinedMain)
+	}
+	if len(curFooter) < 2 {
+		t.Fatalf("expected footer to hold status bar & mode row, got: %#v", curFooter)
+	}
+
+	full, dock, _ := composePreformattedTranscriptWithLiveDockParts(mainStr, live)
+	if strings.Contains(full, "copy reply") {
+		t.Fatalf("expected [ ⧉ copy reply ] stripped from composed screen:\n%s", full)
+	}
+	if strings.Contains(dock, "copy reply") {
+		t.Fatalf("expected [ ⧉ copy reply ] stripped from dock:\n%s", dock)
+	}
+	if isOrcaFooterOrChrome("| --- | --- |") {
+		t.Fatalf("Markdown table separator row must NOT be misclassified as footer chrome")
+	}
+}
+
+func TestClaudeCodeBootSplashPastedBoxAndCollapsedToolStripped(t *testing.T) {
+	mainStr := preformatOrcaTranscriptMain([]string{
+		"> [QA-W2] 订单导出接口 504 慢 SQL 排查与分页改造",
+		"● Called 2 tool(s) (Bash, mcp__magpie__magpie-memory__memory_search)",
+	})
+	live := strings.Join([]string{
+		"▐▛███▛█   Claude Code v2.1.346",
+		"▝▜██████▀  智能路由 · routing group with medium effort · API Usage Billing",
+		` ▝▝   ▝▝   ~\AppData\Local\StarHelm\Data\tasks\loc_4f5bb1f4\workspace`,
+		"",
+		"╭─────────────────────────────────────╮",
+		"│ 13:01 ╔═══════════════════════════╗ │",
+		"│       ║ [ pasted text · 5 lines ] ║ │",
+		"│       ╚═══════════════════════════╝ │",
+		"╰─────────────────────────────────────╯",
+		"                                                Ran 13 commands, used 1 magpie magpie-memory__memory_search, used 2 T… ●",
+		"",
+		"✽ Flowing… (1m 26s · ↓ 4.1k tokens · thinking with medium effort)",
+		"  ⎿ \u00a0Tip: Use /btw to ask a side question without interrupting Claude",
+		strings.Repeat("─", 80),
+		">\u00a0",
+		strings.Repeat("─", 80),
+		"  Model:\u00a0智能路由\u00a0·\u00a0routing\u00a0group\u00a0|\u00a0Ctx:\u00a00\u00a0|\u00a0⎇\u00a0main\u00a0|\u00a0(+0,-0)",
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+	}, "\n")
+
+	full, _, _ := composePreformattedTranscriptWithLiveDockParts(mainStr, live)
+	for _, bad := range []string{"Claude Code v2.1.346", "API Usage Billing", "pasted text", "Ran 13 commands"} {
+		if strings.Contains(full, bad) {
+			t.Fatalf("expected Claude boot/pasted/tool-collapse chrome %q stripped from composed screen:\n%s", bad, full)
+		}
+	}
+}
+
+
+
 

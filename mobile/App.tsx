@@ -57,6 +57,7 @@ import {
 } from './src/push/notifications';
 import { TasksScreen } from './src/screens/TasksScreen';
 import { TaskDetailScreen } from './src/screens/TaskDetailScreen';
+import { AutomationsScreen } from './src/screens/AutomationsScreen';
 import { CodeReviewScreen } from './src/screens/CodeReviewScreen';
 import { CodeReviewDetailScreen } from './src/screens/CodeReviewDetailScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
@@ -70,6 +71,11 @@ import { FilePreviewModal } from './src/components/FilePreviewModal';
 import { PreviewProvider } from './src/context/PreviewContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
+  AutomationCallback,
+  AutomationCallbackResult,
+  AutomationRule,
+  AutomationRun,
+  AutomationTemplate,
   CheckpointAdvice,
   CodeReviewFinding,
   CodeReviewItem,
@@ -88,7 +94,7 @@ import type {
 
 installGlobalTypographyPatch();
 
-type RootTab = 'tasks' | 'codereview' | 'settings';
+type RootTab = 'tasks' | 'automations' | 'codereview' | 'settings';
 
 function FloatingTabDock({
   theme,
@@ -108,13 +114,13 @@ function FloatingTabDock({
     Platform.OS === 'ios'
       ? Math.max(insets.bottom, 12) + 6
       : Math.max(insets.bottom, 14) + 12;
-  const fadeHeight = bottomOffset + 66;
+  const fadeHeight = bottomOffset + 86;
 
   return (
     <>
       <LinearGradient
         colors={['transparent', theme.bg, theme.bg]}
-        locations={[0, 0.58, 1]}
+        locations={[0, 0.34, 1]}
         pointerEvents="none"
         style={[styles.tabDockFade, { height: fadeHeight }]}
       />
@@ -133,6 +139,7 @@ function FloatingTabDock({
             {(
               [
                 ['tasks', '任务', 'layers-outline', 'layers'],
+                ['automations', '自动化', 'flash-outline', 'flash'],
                 ...(showCodeReviewTab
                   ? ([['codereview', '评审', 'git-pull-request-outline', 'git-pull-request']] as const)
                   : []),
@@ -154,7 +161,7 @@ function FloatingTabDock({
                   <View style={{ position: 'relative' }}>
                     <Ionicons
                       name={active ? iconOn : iconOff}
-                      size={19}
+                      size={18}
                       color={active ? theme.accent : theme.text3}
                     />
                     {id === 'settings' && hasUpdate && (
@@ -172,6 +179,7 @@ function FloatingTabDock({
                       fontSize: 11.5,
                       fontWeight: active ? '700' : '500',
                     }}
+                    numberOfLines={1}
                   >
                     {lbl}
                   </Text>
@@ -225,6 +233,7 @@ export default function App() {
   notifPrefsRef.current = notifPrefs;
 
   const [tab, setTab] = useState<RootTab>('tasks');
+  const [settingsInSubpage, setSettingsInSubpage] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
   const [pairMode, setPairMode] = useState<'scan' | 'paste'>('scan');
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
@@ -234,6 +243,10 @@ export default function App() {
   const [bootstrap, setBootstrap] = useState<MobileBootstrapData | null>(null);
   const [tasks, setTasks] = useState<MobileTaskSummary[]>([]);
   const [codeReviews, setCodeReviews] = useState<CodeReviewItem[]>([]);
+  const [automations, setAutomations] = useState<AutomationRule[]>([]);
+  const [automationRuns, setAutomationRuns] = useState<AutomationRun[]>([]);
+  const [automationTemplates, setAutomationTemplates] = useState<AutomationTemplate[]>([]);
+  const [automationsUnsupported, setAutomationsUnsupported] = useState(false);
   const [cachedAt, setCachedAt] = useState<number | undefined>(undefined);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingSources, setSyncingSources] = useState(false);
@@ -329,6 +342,8 @@ export default function App() {
           if (cache.bootstrap) setBootstrap(cache.bootstrap);
           if (cache.tasks) setTasks(cache.tasks);
           if (cache.codeReviews) setCodeReviews(cache.codeReviews);
+          if (cache.automations) setAutomations(cache.automations);
+          if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
           setCachedAt(cache.savedAt);
         }
         setBootStatus('正在寻路连接电脑…');
@@ -376,26 +391,61 @@ export default function App() {
     return () => clearTimeout(t);
   }, [bootReady, updatePrefs.autoCheck, updatePrefs.ignoredVersion, runUpdateCheck]);
 
-  const refreshAllFromHost = useCallback(async (client: ConnectClient, hostId: string) => {
+  const refreshAutomationsFromHost = useCallback(async (client: ConnectClient) => {
     try {
-      const [bs, taskRes] = await Promise.all([
-        client.call<MobileBootstrapData>('mobile.bootstrap', {}),
-        client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {}),
+      const [rulesRes, runsRes, tplsRes] = await Promise.all([
+        client.call<AutomationRule[]>('mobile.listAutomations', {}),
+        client.call<AutomationRun[]>('mobile.listAutomationRuns', { limit: 80 }),
+        client
+          .call<AutomationTemplate[]>('mobile.listAutomationTemplates', {})
+          .catch(() => [] as AutomationTemplate[]),
       ]);
-      setBootstrap(bs);
-      setTasks(taskRes.tasks || []);
-      let crList: CodeReviewItem[] = [];
-      if (bs.codeReviewEnabled) {
-        const crRes = await client.call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', {});
-        crList = crRes.items || [];
-        setCodeReviews(crList);
+      const nextRules = Array.isArray(rulesRes) ? rulesRes : [];
+      const nextRuns = Array.isArray(runsRes) ? runsRes : [];
+      const nextTpls = Array.isArray(tplsRes) ? tplsRes : [];
+      setAutomations(nextRules);
+      setAutomationRuns(nextRuns);
+      if (nextTpls.length > 0) setAutomationTemplates(nextTpls);
+      setAutomationsUnsupported(false);
+      return { rules: nextRules, runs: nextRuns };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/forbidden_rpc|未向移动端开放|未授权/i.test(msg)) {
+        setAutomationsUnsupported(true);
       }
-      setCachedAt(Date.now());
-      await saveHostCache(hostId, { bootstrap: bs, tasks: taskRes.tasks || [], codeReviews: crList });
-    } catch {
-      // Keep cached read-only snapshot visible if host is offline
+      return null;
     }
   }, []);
+
+  const refreshAllFromHost = useCallback(
+    async (client: ConnectClient, hostId: string) => {
+      try {
+        const [bs, taskRes] = await Promise.all([
+          client.call<MobileBootstrapData>('mobile.bootstrap', {}),
+          client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {}),
+        ]);
+        setBootstrap(bs);
+        setTasks(taskRes.tasks || []);
+        let crList: CodeReviewItem[] = [];
+        if (bs.codeReviewEnabled) {
+          const crRes = await client.call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', {});
+          crList = crRes.items || [];
+          setCodeReviews(crList);
+        }
+        const autoData = await refreshAutomationsFromHost(client);
+        setCachedAt(Date.now());
+        await saveHostCache(hostId, {
+          bootstrap: bs,
+          tasks: taskRes.tasks || [],
+          codeReviews: crList,
+          ...(autoData ? { automations: autoData.rules, automationRuns: autoData.runs } : {}),
+        });
+      } catch {
+        // Keep cached read-only snapshot visible if host is offline
+      }
+    },
+    [refreshAutomationsFromHost],
+  );
 
   // Connect / reconnect when activeHost or identity changes
   useEffect(() => {
@@ -406,11 +456,14 @@ export default function App() {
     }
 
     let cancelled = false;
+    setAutomationsUnsupported(false);
     loadHostCache(activeHost.hostId).then(cache => {
       if (cancelled || !cache) return;
       if (cache.bootstrap) setBootstrap(cache.bootstrap);
       if (cache.tasks) setTasks(cache.tasks);
       if (cache.codeReviews) setCodeReviews(cache.codeReviews);
+      if (cache.automations) setAutomations(cache.automations);
+      if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
       setCachedAt(cache.savedAt);
     });
 
@@ -455,6 +508,7 @@ export default function App() {
           ev.type === 'resync_required' ||
           ev.event === 'state:changed' ||
           ev.event === 'codereview:changed' ||
+          ev.event === 'automation:changed' ||
           ev.event === 'checkpoint:new' ||
           ev.event === 'task:done' ||
           ev.event === 'task:failed'
@@ -853,6 +907,61 @@ export default function App() {
     [],
   );
 
+  const openTaskById = useCallback(
+    async (taskId: string, fallbackTitle?: string) => {
+      if (!taskId) return;
+      const hit = tasks.find(x => x.id === taskId);
+      if (hit) {
+        await openTaskDetail(hit);
+        return;
+      }
+      if (!clientRef.current || conn.state !== 'connected') {
+        Alert.alert('暂无法打开任务', '桌面端未在线，无法拉取该任务详情。');
+        return;
+      }
+      setSelectedTask({
+        id: taskId,
+        title: fallbackTitle || '正在加载任务详情…',
+        st: 'running',
+      });
+      setTaskScreenText('');
+      setLastScreenUpdatedAt(undefined);
+      lastWsScreenAtRef.current = 0;
+      try {
+        const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId },
+        );
+        const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+        if (det?.id) {
+          setSelectedTask(det);
+          if (det.liveScreen) {
+            setTaskScreenText(det.liveScreen);
+            setLastScreenUpdatedAt(Date.now());
+          }
+          if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
+            void clientRef.current
+              .call<{ screen?: string }>('mobile.getTaskScreen', { taskId: det.id }, { timeoutMs: 8000 })
+              .then(sr => {
+                if (selectedTaskIdRef.current === det.id && typeof sr?.screen === 'string' && sr.screen) {
+                  setTaskScreenText(sr.screen);
+                  setLastScreenUpdatedAt(Date.now());
+                }
+              })
+              .catch(() => {});
+          }
+        } else {
+          setSelectedTask(null);
+          Alert.alert('未找到关联任务', '该执行记录对应的任务可能已被删除或归档。');
+        }
+      } catch (err) {
+        setSelectedTask(null);
+        Alert.alert('打开任务失败', err instanceof Error ? err.message : String(err));
+      }
+    },
+    [tasks, conn.state],
+  );
+
   const reloadSelectedTaskDetail = useCallback(
     async (taskId: string) => {
       if (!clientRef.current || !taskId) return;
@@ -1103,6 +1212,79 @@ export default function App() {
                 />
               )}
 
+              {tab === 'automations' && (
+                <AutomationsScreen
+                  theme={theme}
+                  rules={automations}
+                  runs={automationRuns}
+                  templates={automationTemplates}
+                  stations={bootstrap?.stations || []}
+                  repos={bootstrap?.repos || []}
+                  dingTalkSuggestions={Array.from(
+                    new Set([
+                      ...(bootstrap?.dingTalkWatchGroups || []),
+                      ...automations.flatMap(r =>
+                        (r.callbacks || [])
+                          .filter(c => c.kind === 'dingtalk' && c.dingTalkTarget)
+                          .map(c => c.dingTalkTarget!.trim()),
+                      ),
+                    ].filter(Boolean)),
+                  )}
+                  online={conn.state === 'connected'}
+                  refreshing={refreshing}
+                  unsupportedByHost={automationsUnsupported}
+                  onRefresh={async () => {
+                    if (!clientRef.current) return;
+                    setRefreshing(true);
+                    await refreshAutomationsFromHost(clientRef.current);
+                    setRefreshing(false);
+                  }}
+                  onSaveRule={async rule => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    const saved = await clientRef.current.call<AutomationRule>(
+                      'mobile.saveAutomation',
+                      rule as unknown as Record<string, unknown>,
+                      { idempotent: true },
+                    );
+                    await refreshAutomationsFromHost(clientRef.current);
+                    return saved;
+                  }}
+                  onDeleteRule={async id => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    await clientRef.current.call('mobile.deleteAutomation', { id });
+                    await refreshAutomationsFromHost(clientRef.current);
+                  }}
+                  onToggleRule={async (id, enabled) => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    await clientRef.current.call('mobile.toggleAutomation', { id, enabled });
+                    await refreshAutomationsFromHost(clientRef.current);
+                  }}
+                  onRunRuleNow={async id => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    await clientRef.current.call(
+                      'mobile.runAutomationNow',
+                      { id },
+                      { idempotent: true },
+                    );
+                    await refreshAutomationsFromHost(clientRef.current);
+                    if (activeHost) {
+                      void refreshAllFromHost(clientRef.current, activeHost.hostId);
+                    }
+                  }}
+                  onTestCallback={async (cb: AutomationCallback) => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    return clientRef.current.call<AutomationCallbackResult>(
+                      'mobile.testAutomationCallback',
+                      cb as unknown as Record<string, unknown>,
+                      { timeoutMs: 20_000 },
+                    );
+                  }}
+                  onJumpToTask={targetTaskId => {
+                    void openTaskById(targetTaskId);
+                  }}
+                />
+              )}
+
               {tab === 'codereview' && showCodeReviewTab && (
                 <CodeReviewScreen
                   theme={theme}
@@ -1196,18 +1378,24 @@ export default function App() {
                     await saveActiveHostId(nextId);
                   }}
                   onReconnect={() => void clientRef.current?.connect().catch(() => {})}
+                  onSubpageChange={setSettingsInSubpage}
                 />
               )}
             </Animated.View>
 
-            {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule */}
-            <FloatingTabDock
-              theme={theme}
-              tab={tab}
-              showCodeReviewTab={showCodeReviewTab}
-              hasUpdate={Boolean(updateInfo?.hasUpdate)}
-              onSelectTab={setTab}
-            />
+            {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule (hidden inside Settings subpages) */}
+            {!(tab === 'settings' && settingsInSubpage) && (
+              <FloatingTabDock
+                theme={theme}
+                tab={tab}
+                showCodeReviewTab={showCodeReviewTab}
+                hasUpdate={Boolean(updateInfo?.hasUpdate)}
+                onSelectTab={next => {
+                  if (next !== 'settings') setSettingsInSubpage(false);
+                  setTab(next);
+                }}
+              />
+            )}
           </>
         )}
 
@@ -1341,8 +1529,8 @@ const styles = StyleSheet.create({
   },
   tabDockWrap: {
     position: 'absolute',
-    left: 18,
-    right: 18,
+    left: 14,
+    right: 14,
     bottom: Platform.OS === 'ios' ? 24 : 34,
   },
   tabDock: {
@@ -1350,17 +1538,18 @@ const styles = StyleSheet.create({
   },
   tabbar: {
     flexDirection: 'row',
-    padding: 6,
-    gap: 6,
+    padding: 5,
+    gap: 4,
   },
   tabItem: {
     flex: 1,
-    height: 48,
-    borderRadius: 22,
+    height: 46,
+    borderRadius: 21,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    paddingHorizontal: 4,
+    gap: 4,
   },
   updateTabDot: {
     position: 'absolute',

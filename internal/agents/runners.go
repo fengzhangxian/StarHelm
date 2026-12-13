@@ -3720,6 +3720,9 @@ func (o *orcaSession) run() {
 		}
 
 		emitStep("SYSTEM", fmt.Sprintf("Orca 桌面端已打开可见会话（工作区：%s · 引擎：%s · 终端：%s），可随时切到 Orca 继续对话", target.DisplayWorkspace, defaultAgent, termID))
+		if strings.TrimSpace(promptArg) != "" {
+			emitStep("USER", truncateMarkdown(strings.TrimSpace(promptArg), 4000))
+		}
 		// Freshly launched session: skip initial `--cursor` raw stream backfill so startup logo/prompt redraw
 		// fragments never pollute frame 1; live `--screen` polling owns the viewport cleanly from line 1.
 		o.watchTerminal(termID, info, launchStartMs, "", false, true, emitStep)
@@ -5671,19 +5674,45 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						return
 					}
 					inPicker = isOrcaTUIPickerScreen(fullScr)
+					initPayload := fullScr
+					var initMainHash, initDockScreen string
+					var initDockOnlySafe bool
 					if !inPicker {
 						// Leave accScreen empty so the first viewport --screen frame seeds the main-content baseline
 						// without falsely tripping observedTailChange on footer/scrollback differences.
 						accScreen = ""
+						metaMu.Lock()
+						resumeSnap := curResumeCmd
+						metaMu.Unlock()
+						if resumeSnap == "" {
+							resumeSnap = o.spec.OrcaResumeCmd
+						}
+						ssotCtx, ssotCancel := context.WithTimeout(o.ctx, 2500*time.Millisecond)
+						if ssotScr, mHash, dockStr, dockSafe, ok := ResolveOrcaTranscriptScreenParts(ssotCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeSnap, fullScr); ok && ssotScr != "" {
+							initPayload = ssotScr
+							initMainHash = mHash
+							initDockScreen = dockStr
+							initDockOnlySafe = dockSafe
+						}
+						ssotCancel()
 					}
 					lastScreen = fullScr
 					screenEmitMu.Lock()
-					lastEmittedScreen = fullScr
+					lastEmittedScreen = initPayload
 					latestLiveFrame = fullScr
 					latestInPicker = inPicker
 					screenEmitMu.Unlock()
 					lastScreenChangeAt = time.Now()
-					o.emit(AgentEvent{Kind: EventTermScreen, Screen: fullScr, ReplaceScreen: !inPicker, PrependScroll: !inPicker, Summary: act})
+					o.emit(AgentEvent{
+						Kind:          EventTermScreen,
+						Screen:        initPayload,
+						MainHash:      initMainHash,
+						DockScreen:    initDockScreen,
+						DockOnlySafe:  initDockOnlySafe,
+						ReplaceScreen: !inPicker,
+						PrependScroll: !inPicker && initMainHash == "",
+						Summary:       act,
+					})
 					lastPollStart = time.Now()
 					continue
 				}
@@ -6779,6 +6808,68 @@ type T3CodeRunner struct{}
 
 func (t *T3CodeRunner) StationID() domain.StationID { return domain.StationT3Code }
 
+func findT3DesktopAppExe(t3CLIPath string) string {
+	// 1. Parse t3.cmd / t3.bat launcher on Windows to discover the exact bundled Electron binary (e.g. T3 Code (Nightly).exe)
+	if runtime.GOOS == "windows" && strings.HasSuffix(strings.ToLower(t3CLIPath), ".cmd") {
+		if raw, err := os.ReadFile(t3CLIPath); err == nil {
+			for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+				if idx := strings.Index(strings.ToLower(ln), ".exe"); idx > 0 {
+					// Extract quoted path ending in .exe
+					if q1 := strings.LastIndex(ln[:idx], `"`); q1 >= 0 {
+						if q2 := strings.Index(ln[idx:], `"`); q2 >= 0 {
+							cand := strings.TrimSpace(ln[q1+1 : idx+q2])
+							if sysutil.IsExecutableFile(cand) {
+								return cand
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		localApp := os.Getenv("LOCALAPPDATA")
+		if localApp != "" {
+			globs := []string{
+				filepath.Join(localApp, "Programs", "t3code", "T3 Code*.exe"),
+				filepath.Join(localApp, "Programs", "T3 Code", "T3 Code*.exe"),
+				filepath.Join(localApp, "t3-code", "T3 Code*.exe"),
+			}
+			for _, g := range globs {
+				if matches, err := filepath.Glob(g); err == nil {
+					for _, m := range matches {
+						if sysutil.IsExecutableFile(m) {
+							return m
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func wakeT3DesktopApp(ctx context.Context, t3CLIPath string) {
+	if appExe := findT3DesktopAppExe(t3CLIPath); appExe != "" {
+		cmd := exec.Command(appExe)
+		// Strip ELECTRON_RUN_AS_NODE so the Electron desktop shell boots normally with its local RPC server
+		var cleanEnv []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(strings.ToUpper(kv), "ELECTRON_RUN_AS_NODE=") || strings.HasPrefix(strings.ToUpper(kv), "T3CODE_DESKTOP_CLI_LAUNCHER=") {
+				continue
+			}
+			cleanEnv = append(cleanEnv, kv)
+		}
+		cmd.Env = cleanEnv
+		cmd.Dir = filepath.Dir(appExe)
+		_ = cmd.Start()
+		return
+	}
+	wCtx, wCancel := context.WithTimeout(ctx, 8*time.Second)
+	_, _, _ = runCmdSplitOutput(wCtx, "", "", t3CLIPath, "app")
+	wCancel()
+}
+
 func resolveT3CLIPath(hint string) string {
 	trimmed := strings.TrimSpace(hint)
 	lowBase := strings.ToLower(filepath.Base(trimmed))
@@ -7381,6 +7472,33 @@ func (s *t3Session) run() {
 	}
 
 	outBytes, errBytes, err := launchThread(spec)
+	if err != nil && !s.isStopped() {
+		lowConn := strings.ToLower(formatCmdErrDetail(outBytes, errBytes))
+		if strings.Contains(lowConn, "no running t3 code server") || strings.Contains(lowConn, "not running") || strings.Contains(lowConn, "econnrefused") || strings.Contains(lowConn, "connect") {
+			emitStep("TOOL", "T3 Code · 检测到桌面端未启动，正在自动唤起并等待服务就绪…")
+			wakeT3DesktopApp(s.ctx, spec.ExecutablePath)
+			for _, waitDur := range []time.Duration{3 * time.Second, 3 * time.Second, 4 * time.Second, 4 * time.Second} {
+				if s.isStopped() {
+					return
+				}
+				t := time.NewTimer(waitDur)
+				select {
+				case <-s.ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+				outBytes, errBytes, err = launchThread(spec)
+				if err == nil {
+					break
+				}
+				lowRetry := strings.ToLower(formatCmdErrDetail(outBytes, errBytes))
+				if !strings.Contains(lowRetry, "no running t3 code server") && !strings.Contains(lowRetry, "not running") && !strings.Contains(lowRetry, "econnrefused") {
+					break
+				}
+			}
+		}
+	}
 	if err != nil && !s.isStopped() && (strings.TrimSpace(spec.Model) != "" || strings.TrimSpace(spec.SubAgent) != "") {
 		low := strings.ToLower(formatCmdErrDetail(outBytes, errBytes))
 		if strings.Contains(low, "model") || strings.Contains(low, "provider") || strings.Contains(low, "unknown") {
@@ -7408,11 +7526,24 @@ func (s *t3Session) run() {
 	}
 	if err != nil {
 		msg := formatCmdErrDetail(outBytes, errBytes)
-		if strings.Contains(strings.ToLower(msg), "connect") || strings.Contains(strings.ToLower(msg), "not running") || strings.Contains(strings.ToLower(msg), "econnrefused") {
-			s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("未连接到 T3 Code 桌面端服务（请确认 T3 Code 已打开运行）：%s", truncateLine(msg, 180))})
+		// Strip noisy Chromium/Electron C++ node_util stderr lines so error messages stay clean and actionable
+		var cleanParts []string
+		for _, ln := range strings.Split(strings.ReplaceAll(msg, "\r\n", "\n"), "\n") {
+			tl := strings.TrimSpace(ln)
+			if tl == "" || strings.Contains(tl, "ERROR:electron\\") || strings.Contains(tl, "CompileAndCall failed") {
+				continue
+			}
+			cleanParts = append(cleanParts, tl)
+		}
+		if len(cleanParts) > 0 {
+			msg = strings.Join(cleanParts, " ")
+		}
+		lowMsg := strings.ToLower(msg)
+		if strings.Contains(lowMsg, "no running t3 code server") || strings.Contains(lowMsg, "connect") || strings.Contains(lowMsg, "not running") || strings.Contains(lowMsg, "econnrefused") {
+			s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("未连接到 T3 Code 桌面端服务（请先打开 T3 Code 客户端后重试）：%s", truncateLine(msg, 160))})
 			return
 		}
-		s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("T3 Code 创建线程失败: %s (%v)", truncateLine(msg, 220), err)})
+		s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("T3 Code 创建线程失败: %s (%v)", truncateLine(msg, 200), err)})
 		return
 	}
 
@@ -7435,11 +7566,15 @@ func (s *t3Session) run() {
 	}
 	s.emit(AgentEvent{Kind: EventSessionID, SessionID: tid, WorkspacePath: resolvedWS})
 	emitStep("SYSTEM", fmt.Sprintf("T3 Code 桌面端已创建可见线程（项目：%s · 线程：%s），可随时切到 T3 Code 继续对话", displayProj, tid))
+	if strings.TrimSpace(spec.Prompt) != "" {
+		emitStep("USER", truncateMarkdown(strings.TrimSpace(spec.Prompt), 4000))
+	}
 	s.watchThread(tid, t3ThreadSnapshot{}, false, emitStep)
 }
 
 func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reattachNoPrompt bool, emitStep func(string, string)) {
 	var lastMsgText string
+	var lastEmittedMsgText string
 	var lastPendingRun string
 	consecErrs := 0
 	sawNewRun := false
@@ -7547,8 +7682,15 @@ func (s *t3Session) watchThread(threadID string, baseline t3ThreadSnapshot, reat
 			latestAssistant = strings.TrimSpace(m.Text)
 			break
 		}
+		isTurnStreaming := resp.Thread.ActiveRunID != "" || st == "running" || st == "working"
 		if latestAssistant != "" && latestAssistant != lastMsgText {
 			lastMsgText = latestAssistant
+			if !isTurnStreaming || resp.Thread.PendingRequestCount > 0 {
+				lastEmittedMsgText = latestAssistant
+				emitStep("OUT", truncateMarkdown(latestAssistant, 16000))
+			}
+		} else if latestAssistant != "" && (!isTurnStreaming || resp.Thread.PendingRequestCount > 0) && latestAssistant != lastEmittedMsgText {
+			lastEmittedMsgText = latestAssistant
 			emitStep("OUT", truncateMarkdown(latestAssistant, 16000))
 		}
 
@@ -8246,7 +8388,8 @@ func isOrcaTUIPickerScreen(screen string) bool {
 	lines := strings.Split(screen, "\n")
 	checked := 0
 	strongHits := 0
-	weakHits := 0
+	pickerWeakHits := 0
+	cursorHits := 0
 	for i := len(lines) - 1; i >= 0 && checked < 24; i-- {
 		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[i], ""))
 		if tr == "" {
@@ -8267,13 +8410,13 @@ func isOrcaTUIPickerScreen(screen string) bool {
 				(strings.HasPrefix(low, "[1-") && strings.Contains(low, " of ") && strings.Contains(low, " items]")) {
 				strongHits++
 			} else {
-				weakHits++
+				pickerWeakHits++
 			}
 		} else if len([]rune(tr)) <= 100 && (strings.HasPrefix(tr, "› ") || strings.HasPrefix(tr, "❯ ")) {
-			weakHits++
+			cursorHits++
 		}
 	}
-	return strongHits >= 1 || weakHits >= 2
+	return strongHits >= 1 || pickerWeakHits >= 2 || (pickerWeakHits >= 1 && cursorHits >= 1)
 }
 
 var orcaLiveStepsHeaderRe = regexp.MustCompile("^[\u2800-\u28ff]\\s*(?:\\d+/\\d+\\s+steps\\b|⏳\\s*•)")
@@ -9343,14 +9486,42 @@ func stripOrcaInputBoxFooter(lines []string, cut int, sawBottomRule bool) int {
 	return topRuleIdx
 }
 
+func isOrcaInlineActionChrome(s string) bool {
+	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(s, ""))
+	if tr == "" {
+		return false
+	}
+	compactLow := strings.Join(strings.Fields(strings.ToLower(tr)), " ")
+	if len([]rune(compactLow)) > 40 {
+		return false
+	}
+	if strings.HasPrefix(compactLow, "[") && strings.HasSuffix(compactLow, "]") {
+		if strings.Contains(compactLow, "copy reply") || strings.Contains(compactLow, "⧉ copy") || compactLow == "[ copy ]" || compactLow == "[copy]" {
+			return true
+		}
+	}
+	return false
+}
+
+func isClaudeCustomStatusBarLine(compactLow string) bool {
+	if len([]rune(compactLow)) > 220 {
+		return false
+	}
+	return strings.HasPrefix(compactLow, "model:") && strings.Contains(compactLow, "|") &&
+		(strings.Contains(compactLow, "ctx:") || strings.Contains(compactLow, "context:") || strings.Contains(compactLow, "⎇") || strings.Contains(compactLow, "routing group"))
+}
+
 func isOrcaHintOrModeLine(tr string) bool {
 	tr = strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tr, ""))
 	if tr == "" {
 		return false
 	}
 	compactLow := strings.Join(strings.Fields(strings.ToLower(tr)), " ")
-	if len([]rune(compactLow)) > 140 {
+	if len([]rune(compactLow)) > 220 {
 		return false
+	}
+	if isClaudeCustomStatusBarLine(compactLow) {
+		return true
 	}
 	for _, kw := range []string{"? for shortcuts", "esc to cancel", "esc to interrupt", "shift+tab", "bypass permissions", "ctrl+c to", "press up to edit"} {
 		if strings.Contains(compactLow, kw) && !strings.ContainsAny(tr, "。，！？") {
@@ -9508,6 +9679,10 @@ func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []st
 				continue
 			}
 			sawBottomRule = false
+		} else if cut < end && (tr == ">" || tr == "❯" || tr == "›") {
+			// Peel bare idle prompt directly above Claude Code / Codex status bars even without horizontal rules.
+			cut--
+			continue
 		}
 		nextCut := stripOrcaLiveSubagentFooter(lines, cut)
 		if nextCut < cut {
@@ -11048,15 +11223,40 @@ func isOrcaBootSplashAnchorNoise(tr string) bool {
 	if orcaAnchorEmailRe.MatchString(low) || orcaAnchorDrivePathRe.MatchString(low) {
 		return true
 	}
+	// Strip leading Unicode Block Elements (Claude Code ASCII pixel mascot: ▐▛███▛█ / ▝▜██████▀ / ▝▝ ▝▝)
+	strippedLogo := strings.TrimSpace(strings.TrimLeftFunc(low, func(r rune) bool {
+		return r == ' ' || r == '\t' || (r >= 0x2580 && r <= 0x259F)
+	}))
 	for _, prefix := range []string{
-		"antigravity cli", "claude code", "openai codex", "codex cli", "cursor agent",
-		"gemini ", "claude ", "gpt-", "o3", "o4-",
+		"antigravity cli", "claude code", "openai codex", ">_ openai codex", "codex cli", "cursor agent",
+		"to get started, describe a task", "/init -", "/status -", "/permissions -", "/model -", "/review -",
+		"› ask codex", "worked for ", "gemini ", "claude ", "gpt-", "o3", "o4-",
 	} {
-		if strings.HasPrefix(low, prefix) {
+		if strings.HasPrefix(low, prefix) || (strippedLogo != "" && strings.HasPrefix(strippedLogo, prefix)) {
 			return true
 		}
 	}
-	if strings.Contains(low, "for shortcuts") || strings.Contains(low, "shift+enter") || strings.Contains(low, "输入消息或") {
+	if strings.Contains(low, "claude code v") || strings.Contains(low, "api usage billing") || strings.Contains(low, "routing group with ") {
+		return true
+	}
+	if strings.Contains(low, `~\appdata\local\starhelm\`) || strings.Contains(low, `~/appdata/local/starhelm/`) ||
+		(strippedLogo != low && (strings.HasPrefix(strippedLogo, `~\`) || strings.HasPrefix(strippedLogo, `~/`))) {
+		return true
+	}
+	// Claude Code pasted-text box chrome (`│ 13:01 ╔═══╗ │` / `│ ║ [ pasted text · 5 lines ] ║ │`)
+	if strings.Contains(low, "[ pasted text") || strings.Contains(low, "[pasted text") ||
+		(strings.ContainsAny(tr, "╔╗╚╝") && strings.Contains(tr, "═")) {
+		return true
+	}
+	// Claude Code right-aligned collapsed-tool summary line (`Ran 13 commands, used 1 magpie ... ●`)
+	if strings.HasSuffix(strings.TrimSpace(tr), "●") {
+		for _, pfx := range []string{"ran ", "used ", "read ", "searched ", "explored ", "edited "} {
+			if strings.HasPrefix(low, pfx) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(low, "for shortcuts") || strings.Contains(low, "shift+enter") || strings.Contains(low, "输入消息或") || strings.Contains(low, "ask codex to do anything") {
 		return true
 	}
 	return false
@@ -11823,15 +12023,21 @@ func isOrcaFooterOrChrome(s string) bool {
 	if strings.ContainsAny(s, "\ue0b0\ue0b2\ue0b4\ue0b6") {
 		return true
 	}
+	if isOrcaInlineActionChrome(s) {
+		return true
+	}
 	low := strings.ToLower(s)
+	// Collapse wide terminal right-padding spaces & NBSP before length-gating footer hint rows
+	// (e.g. "? for shortcuts   <130 spaces>   auto · Gemini 4 Neon · high · 2 subagent(s)").
+	compactLow := strings.Join(strings.Fields(low), " ")
+	if isClaudeCustomStatusBarLine(compactLow) {
+		return true
+	}
 	// Never treat Markdown table separator rows (`| --- | --- |`) or callout box borders (`╭───╮`) as disposable chrome.
 	if (strings.Contains(s, "|") && strings.Contains(s, "-")) || strings.ContainsAny(s, "╭╮╰╯") {
 		return false
 	}
-	// Collapse wide terminal right-padding spaces before length-gating footer hint rows
-	// (e.g. "? for shortcuts   <130 spaces>   auto · Gemini 4 Neon · high · 2 subagent(s)").
-	compactLow := strings.Join(strings.Fields(low), " ")
-	if len([]rune(compactLow)) <= 140 {
+	if len([]rune(compactLow)) <= 220 {
 		for _, kw := range []string{
 			"press up to edit", "? for shortcuts", "剩余 │", "重置:", "subagent(s)", "working ·", "timer running",
 		} {
@@ -11840,7 +12046,7 @@ func isOrcaFooterOrChrome(s string) bool {
 			}
 		}
 		// Match shortcut hints strictly when formatted as TUI footer hints (not inside Chinese/English prose sentences)
-		if ((strings.Contains(compactLow, "esc to cancel") || strings.Contains(compactLow, "esc to interrupt") || strings.Contains(compactLow, "shift+tab")) && !strings.ContainsAny(s, "。，！？")) ||
+		if ((strings.Contains(compactLow, "esc to cancel") || strings.Contains(compactLow, "esc to interrupt") || strings.Contains(compactLow, "shift+tab") || strings.Contains(compactLow, "bypass permissions")) && !strings.ContainsAny(s, "。，！？")) ||
 			strings.HasPrefix(compactLow, "tip:") || strings.HasPrefix(compactLow, "└ tip:") ||
 			compactLow == "working..." || compactLow == "generating..." || isOrcaTransientStreamingLine(s) {
 			return true

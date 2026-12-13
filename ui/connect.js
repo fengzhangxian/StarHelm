@@ -132,10 +132,14 @@
 
       <div class="s-card">
         <div class="conn-master-row">
-          <label class="cr-sw-row">
-            <input type="checkbox" id="setConnEnabled"${isEnabled ? ' checked' : ''} />
-            <span><strong>开启 StarHelm 移动连接</strong>（默认关闭，关闭时零监听端口、零外连）</span>
-          </label>
+          <div class="conn-master-l">
+            <input type="checkbox" id="setConnEnabled"${isEnabled ? ' checked' : ''} style="display:none" />
+            <button type="button" class="sw ${isEnabled ? 'on' : ''}" id="btnConnToggleEnabled" data-conn-toggle-enabled="1" role="switch" aria-checked="${isEnabled ? 'true' : 'false'}" aria-label="开启 StarHelm 移动连接"></button>
+            <div class="conn-master-txt">
+              <strong>开启 StarHelm 移动连接</strong>
+              <span>默认关闭，关闭时零监听端口、零外连</span>
+            </div>
+          </div>
           ${st.hostId ? `<span class="cr-mono-chip" title="本机自证身份 ID">ID: ${esc(st.hostId)}</span>` : ''}
         </div>
 
@@ -213,6 +217,9 @@
       </div>
 
       <div class="s-card" style="margin-top:12px">
+        <div class="conn-sec-hd">
+          <span class="cr-section-lbl">网络与安全选项</span>
+        </div>
         <div class="s-grid-2">
           <div class="s-field">
             <label><span>本机显示名称</span></label>
@@ -225,7 +232,7 @@
         </div>
         <div class="s-grid-2">
           <div class="s-field">
-            <label><span>托管中继地址（支持手动填写自建中继，留空恢复默认）</span></label>
+            <label><span>托管中继地址（支持自建中继，留空恢复默认）</span></label>
             <input type="text" class="native-input" id="setConnRelayUrl" value="${esc(cc.relayUrl || 'https://www.fengzx.net/starhelm-relay')}" placeholder="https://www.fengzx.net/starhelm-relay" />
           </div>
           <div class="s-field">
@@ -233,7 +240,7 @@
             <input type="text" class="native-input" id="setConnWebhook" value="${esc(cc.webhookPushUrl || '')}" placeholder="留空则仅走 APNs / FCM" />
           </div>
         </div>
-        <div class="cr-guard-checks" style="margin-top:6px">
+        <div class="conn-checks-grid">
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowLan"${cc.allowLan !== false ? ' checked' : ''} /><span>允许局域网直连</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowTs"${cc.allowTailscale !== false ? ' checked' : ''} /><span>允许 Tailscale 直连</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowRelay"${cc.allowRelay !== false ? ' checked' : ''} /><span>启用托管中继兜底</span></label>
@@ -266,6 +273,19 @@
       const t = e.target;
       if (!t || !t.closest) return;
 
+      if (t.closest('[data-conn-toggle-enabled]')) {
+        const chk = document.getElementById('setConnEnabled');
+        const btn = document.getElementById('btnConnToggleEnabled');
+        if (chk) {
+          chk.checked = !chk.checked;
+          if (btn) {
+            btn.classList.toggle('on', chk.checked);
+            btn.setAttribute('aria-checked', chk.checked ? 'true' : 'false');
+          }
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return;
+      }
       if (t.closest('[data-conn-gen-qr]')) {
         await startPairing();
         return;

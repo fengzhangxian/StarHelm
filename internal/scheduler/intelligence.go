@@ -931,6 +931,10 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 		targets = append(targets, t)
 	}
 	if len(targets) == 0 {
+		// Gracefully skip code inspection for non-code local tasks when no explicit repos were chosen
+		if task.Source == domain.SourceLocal && !task.IsCodeTask && strings.TrimSpace(opts.CodeInspectMode) == "" && len(opts.RepoPaths) == 0 && strings.TrimSpace(opts.RepoPath) == "" {
+			return "", nil, nil
+		}
 		if opts.UseAI {
 			return "", nil, errors.New("开启「读代码查证」时，请选择「AI 自动识别」或至少勾选 1 个本地代码仓库")
 		}
@@ -1494,7 +1498,9 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 		if predRec.YunxiaoSerial != "" {
 			depLbl = predRec.YunxiaoSerial + " " + depLbl
 		}
-		if predRec.RoleLabel != "" {
+		if predRec.YunxiaoID == "" && (predRec.Role == "" || predRec.Role == "backend_self") {
+			depLbl = fmt.Sprintf("[步骤 #%d] %s", depIdx+1, depLbl)
+		} else if predRec.RoleLabel != "" {
 			depLbl = "[" + predRec.RoleLabel + "] " + depLbl
 		}
 		curRec.DependsOnLabels = append(curRec.DependsOnLabels, depLbl)
@@ -2515,13 +2521,13 @@ func (s *Scheduler) ParseQuickCapture(ctx context.Context, rawText string, hasIm
 
 	if intelHasReadyAI(cfg, stations) {
 		prompt := intelBuildQuickCapturePrompt(cleaned, hasImage, knownProjects)
-		aiCtx, aiCancel := context.WithTimeout(ctx, 7*time.Second)
+		aiCtx, aiCancel := context.WithTimeout(ctx, 55*time.Second)
 		raw, engine, aiErr := sources.RunUnifiedHelperAI(aiCtx, cfg, stations, sources.HelperAIOptions{
 			PreferredEngine:  intelPreferredEngine(cfg),
 			SystemPrompt:     "你是高效的研发任务整理助手。你只输出合法 JSON 对象，不输出解释文字。",
 			UserPrompt:       prompt,
 			Temperature:      0.1,
-			Timeout:          6 * time.Second,
+			Timeout:          45 * time.Second,
 			BackgroundBudget: false,
 		})
 		aiCancel()
@@ -5354,11 +5360,11 @@ func intelParseQuickCaptureJSON(raw, fallbackDesc string) (domain.QuickCaptureDr
 		return domain.QuickCaptureDraft{}, false
 	}
 	var payload struct {
-		Title       string   `json:"title"`
-		Description string   `json:"description"`
-		Priority    int      `json:"priority"`
-		Project     string   `json:"project"`
-		Tags        []string `json:"tags"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		Priority    any    `json:"priority"`
+		Project     string `json:"project"`
+		Tags        any    `json:"tags"`
 	}
 	if err := json.Unmarshal([]byte(jsonText), &payload); err != nil {
 		return domain.QuickCaptureDraft{}, false
@@ -5371,8 +5377,40 @@ func intelParseQuickCaptureJSON(raw, fallbackDesc string) (domain.QuickCaptureDr
 	if desc == "" {
 		desc = fallbackDesc
 	}
-	prio := intelNormalizePriority(payload.Priority)
-	tags := intelCleanTags(payload.Tags)
+	rawPrio := 1
+	switch v := payload.Priority.(type) {
+	case float64:
+		rawPrio = int(v)
+	case string:
+		low := strings.ToLower(strings.TrimSpace(v))
+		switch {
+		case low == "5" || strings.Contains(low, "p0") || strings.Contains(low, "高") || strings.Contains(low, "high") || strings.Contains(low, "紧急"):
+			rawPrio = 5
+		case low == "3" || strings.Contains(low, "p1") || strings.Contains(low, "中") || strings.Contains(low, "medium"):
+			rawPrio = 3
+		case low == "0" || strings.Contains(low, "无") || strings.Contains(low, "none"):
+			rawPrio = 0
+		default:
+			rawPrio = 1
+		}
+	}
+	prio := intelNormalizePriority(rawPrio)
+	var rawTags []string
+	switch tv := payload.Tags.(type) {
+	case []any:
+		for _, item := range tv {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				rawTags = append(rawTags, strings.TrimSpace(s))
+			}
+		}
+	case string:
+		for _, part := range strings.FieldsFunc(tv, func(r rune) bool { return r == ',' || r == '，' || r == ';' || r == '、' }) {
+			if s := strings.TrimSpace(part); s != "" {
+				rawTags = append(rawTags, s)
+			}
+		}
+	}
+	tags := intelCleanTags(rawTags)
 	return domain.QuickCaptureDraft{
 		Title:       title,
 		Description: desc,

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -291,7 +292,7 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 			if len(p.lines) > 0 {
 				p.lines = append(p.lines, "")
 			}
-			for i, ln := range strings.Split(joined, "\n") {
+			for i, ln := range strings.Split(strings.TrimSpace(joined), "\n") {
 				if i == 0 {
 					p.lines = append(p.lines, "> "+strings.TrimRight(ln, "\r"))
 				} else {
@@ -344,14 +345,14 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 		}
 		if pl.Role == "user" {
 			joined := stripInlineTranscriptSystemTags(strings.Join(texts, "\n"))
-			if isTranscriptSystemWrapperOnly(joined) {
+			if isTranscriptSystemWrapperOnly(joined) || isCodexInjectedSystemPrompt(joined) {
 				return
 			}
 			p.flushPendingTools()
 			if len(p.lines) > 0 {
 				p.lines = append(p.lines, "")
 			}
-			for i, ln := range strings.Split(joined, "\n") {
+			for i, ln := range strings.Split(strings.TrimSpace(joined), "\n") {
 				if i == 0 {
 					p.lines = append(p.lines, "> "+strings.TrimRight(ln, "\r"))
 				} else {
@@ -484,12 +485,12 @@ func (p *transcriptIncrementalParser) FeedFile(ctx context.Context, filePath str
 			return p.mainStr, p.mainHash, sz, mt, p.mainStr != ""
 		}
 	}
-	if sz > p.offset {
-		delta := sz - p.offset
+	if sz > p.offset || runtime.GOOS == "windows" {
 		if _, sErr := f.Seek(p.offset, io.SeekStart); sErr != nil {
 			return "", "", 0, 0, false
 		}
-		if delta <= 64*1024 {
+		delta := sz - p.offset
+		if runtime.GOOS != "windows" && delta > 0 && delta <= 64*1024 {
 			if cap(p.readBuf) < int(delta) {
 				p.readBuf = make([]byte, delta)
 			} else {
@@ -509,6 +510,9 @@ func (p *transcriptIncrementalParser) FeedFile(ctx context.Context, filePath str
 		p.rebuildFormattedMain()
 	} else if p.mainStr == "" && (len(p.lines) > 0 || p.pendingToolTotal > 0) {
 		p.rebuildFormattedMain()
+	}
+	if p.offset > sz {
+		sz = p.offset
 	}
 	return p.mainStr, p.mainHash, sz, mt, p.mainStr != ""
 }
@@ -824,7 +828,7 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 			inStaleQuestion = false
 		}
 		isQueuedPrompt := isOrcaQueuedPromptLine(tr)
-		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") || isQueuedPrompt
+		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") || strings.HasPrefix(tr, "› ") || isQueuedPrompt
 		matchSrc := ln
 		if isQueuedPrompt {
 			stripped := strings.TrimSpace(strings.TrimPrefix(tr, "▸"))
@@ -870,16 +874,37 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 	}
 	diverged := lastMatchedIdx < 0
 
-	// Cleanly extract only the unmatched suffix (excluding transient/stale-question chrome)
+	// Cleanly extract only the unmatched suffix (excluding transient/stale-question/pasted-box chrome)
 	out := make([]string, 0, len(body)-firstUnmatchedIdx)
 	inStaleQ2 := false
-	for _, ln := range body[firstUnmatchedIdx:] {
+	tailBody := body[firstUnmatchedIdx:]
+	for idx2 := 0; idx2 < len(tailBody); idx2++ {
+		ln := tailBody[idx2]
 		tr := plainTrim(ln)
 		if tr == "" {
 			if len(out) > 0 && plainTrim(out[len(out)-1]) != "" {
 				out = append(out, "")
 			}
 			continue
+		}
+		// Skip entire Claude Code `[ pasted text · N lines ]` box (`╭──╮` .. `╰──╯`)
+		if strings.HasPrefix(tr, "╭") && strings.HasSuffix(tr, "╮") {
+			boxEnd := -1
+			hasPasted := false
+			for j := idx2 + 1; j < len(tailBody) && j <= idx2+8; j++ {
+				jtr := strings.ToLower(plainTrim(tailBody[j]))
+				if strings.Contains(jtr, "[ pasted text") || strings.Contains(jtr, "[pasted text") {
+					hasPasted = true
+				}
+				if strings.HasPrefix(jtr, "╰") && strings.HasSuffix(jtr, "╯") {
+					boxEnd = j
+					break
+				}
+			}
+			if hasPasted && boxEnd > idx2 {
+				idx2 = boxEnd
+				continue
+			}
 		}
 		if isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) {
 			continue
@@ -1144,6 +1169,9 @@ func cleanOrcaSingleFrameFooter(footer []string) []string {
 	prevMore := false
 	for _, ln := range cleaned {
 		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+		if isOrcaInlineActionChrome(tr) {
+			continue
+		}
 		if isOrcaChecklistMoreLine(tr) {
 			if prevMore {
 				continue
@@ -1462,7 +1490,9 @@ func ResolveOrcaTranscriptScreenByPathParts(ctx context.Context, cacheKey, fileP
 	globalOrcaTranscriptSSOT.mu.Unlock()
 
 	ent.mu.Lock()
-	if ent.filePath == upgraded && ent.fileSize == sz && ent.modTimeUnix == mt {
+	// On Windows NTFS, os.Stat (GetFileAttributesExW) can lag behind live writes on an open handle
+	// (e.g. Codex rollout JSONL during multi-turn resume), so always let FeedFile stat via open handle on Windows.
+	if runtime.GOOS != "windows" && ent.filePath == upgraded && ent.fileSize == sz && ent.modTimeUnix == mt {
 		if ent.emptyParsed {
 			ent.mu.Unlock()
 			return "", "", "", false, false

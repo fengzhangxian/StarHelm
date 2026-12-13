@@ -45,7 +45,7 @@ interface TasksScreenProps {
   onSyncSources: () => void;
   onSelectTask: (task: MobileTaskSummary) => void;
   onDispatchTasks: (tasks: MobileTaskSummary[], stationId?: string) => void;
-  onReconnect: () => void;
+  onReconnect?: () => void;
 }
 
 const ROUTE_SHORT: Record<string, string> = {
@@ -65,14 +65,6 @@ const STATUS_BADGE: Record<string, { label: string; tone: 'ok' | 'warn' | 'err' 
   cancelled: { label: '已取消', tone: 'muted' },
   shelved: { label: '已搁置', tone: 'muted' },
 };
-
-function fmtAgo(ts?: number): string {
-  if (!ts) return '';
-  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (s < 60) return '刚刚';
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  return `${Math.floor(s / 3600)} 小时前`;
-}
 
 function fmtIsoAgo(iso?: string): string {
   if (!iso) return '';
@@ -174,7 +166,6 @@ export function TasksScreen({
   conn,
   tasks,
   stations,
-  cachedAt,
   refreshing,
   syncingSources,
   onOpenHostSwitcher,
@@ -183,13 +174,13 @@ export function TasksScreen({
   onSyncSources,
   onSelectTask,
   onDispatchTasks,
-  onReconnect,
 }: TasksScreenProps) {
   const { width: screenWidth } = useWindowDimensions();
   const [filter, setFilter] = useState<TaskFilter>('attention');
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const searchInputRef = useRef<TextInput | null>(null);
+  const listRef = useRef<FlatList<MobileTaskSummary> | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
@@ -216,18 +207,8 @@ export function TasksScreen({
     return map;
   }, [tasks]);
 
-  // Zero-jitter connection UX: NEVER flash a layout-shifting reconnect banner during quick cold-start
-  // or foreground resume probes; only reveal offline banner after persistent offline >= 2000ms.
-  const [showOfflineBar, setShowOfflineBar] = useState(false);
+  // Smooth dot breathing while actively connecting (opacity-only, zero layout shift).
   const dotPulse = useRef(new Animated.Value(1)).current;
-  useEffect(() => {
-    if (conn.state === 'offline' && host) {
-      const t = setTimeout(() => setShowOfflineBar(true), 2000);
-      return () => clearTimeout(t);
-    }
-    setShowOfflineBar(false);
-    return undefined;
-  }, [conn.state, host?.hostId]);
 
   useEffect(() => {
     if (conn.state !== 'connecting') {
@@ -422,6 +403,15 @@ export function TasksScreen({
 
   const dotColor =
     conn.state === 'connected' ? theme.ok : conn.state === 'connecting' ? theme.warn : theme.text3;
+  const routeLabel =
+    conn.state === 'connected' && conn.routeKind
+      ? ROUTE_SHORT[conn.routeKind] || ''
+      : conn.state === 'connecting'
+        ? '连接中'
+        : conn.state === 'offline'
+          ? '离线'
+          : '';
+  const routeColor = conn.state === 'connecting' ? theme.warn : theme.text3;
 
   const badgeColors = (tone: 'ok' | 'warn' | 'err' | 'accent' | 'muted') => {
     switch (tone) {
@@ -452,24 +442,28 @@ export function TasksScreen({
             Haptics.selectionAsync().catch(() => {});
             onOpenHostSwitcher();
           }}
-          style={[styles.hostWrap, { borderRadius: RADIUS.pill, overflow: 'hidden' }]}
+          style={styles.hostWrap}
         >
-          <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+          <GlassSurface
+            theme={theme}
+            strong
+            radius={RADIUS.pill}
+            style={styles.hostPillSurface}
+            contentStyle={styles.hostPillContent}
+          >
             <View style={styles.hostPillInner}>
               <Animated.View style={[styles.dot, { backgroundColor: dotColor, opacity: dotPulse }]} />
-              <Text style={[styles.hostName, { color: theme.text1 }]} numberOfLines={1}>
+              <Text
+                style={[styles.hostName, { color: theme.text1 }]}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
                 {host?.hostName || '未配对电脑'}
               </Text>
-              {conn.state === 'connected' && conn.routeKind ? (
-                <Text style={[styles.routeBadge, { color: theme.text3 }]}>
-                  {ROUTE_SHORT[conn.routeKind]}
-                </Text>
-              ) : conn.state === 'connecting' ? (
-                <Text style={[styles.routeBadge, { color: theme.warn }]}>连接中</Text>
-              ) : conn.state === 'offline' ? (
-                <Text style={[styles.routeBadge, { color: theme.text3 }]}>离线</Text>
-              ) : null}
-              <Ionicons name="chevron-down" size={13} color={theme.text3} />
+              <Text style={[styles.routeBadge, { color: routeColor }]} numberOfLines={1}>
+                {routeLabel}
+              </Text>
+              <Ionicons name="chevron-down" size={13} color={theme.text3} style={styles.hostChevron} />
             </View>
           </GlassSurface>
         </Pressable>
@@ -521,7 +515,7 @@ export function TasksScreen({
             >
               <View style={styles.syncPillInner}>
                 <Ionicons
-                  name={selectMode ? 'checkmark-done' : 'checkbox-outline'}
+                  name={selectMode ? 'close' : 'checkbox-outline'}
                   size={14}
                   color={selectMode ? theme.accent : theme.text2}
                 />
@@ -574,25 +568,6 @@ export function TasksScreen({
           </Pressable>
         </View>
       </View>
-
-      {showOfflineBar && conn.state === 'offline' && host && (
-        <Pressable onPress={onReconnect} style={styles.offlineWrap}>
-          <GlassSurface
-            theme={theme}
-            strong
-            radius={RADIUS.md}
-            style={{ borderColor: theme.warnBorder }}
-          >
-            <View style={styles.offlineBar}>
-              <Ionicons name="cloud-offline-outline" size={15} color={theme.warn} />
-              <Text style={[styles.offlineTxt, { color: theme.warn }]}>
-                {`电脑当前离线${cachedAt ? ` · 缓存 ${fmtAgo(cachedAt)}` : ''}`}
-              </Text>
-              <Text style={[styles.retryTxt, { color: theme.accent }]}>重连</Text>
-            </View>
-          </GlassSurface>
-        </Pressable>
-      )}
 
       {/* On-Demand Search Bar */}
       {(searchOpen || query.length > 0) && (
@@ -655,16 +630,20 @@ export function TasksScreen({
                 style={{ flex: 1 }}
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
-                  setFilter(k);
+                  if (filter === k) {
+                    listRef.current?.scrollToOffset({ offset: 0, animated: true });
+                  } else {
+                    setFilter(k);
+                    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+                  }
                 }}
               >
                 <View
                   style={[
                     styles.segItem,
-                    active && {
-                      backgroundColor: theme.glassBgStrong,
-                      borderColor: theme.accentBorder,
-                      borderWidth: StyleSheet.hairlineWidth,
+                    {
+                      backgroundColor: active ? theme.glassBgStrong : 'transparent',
+                      borderColor: active ? theme.accentBorder : 'transparent',
                     },
                   ]}
                 >
@@ -702,9 +681,11 @@ export function TasksScreen({
         <View style={styles.selBarWrap}>
           <GlassSurface theme={theme} strong radius={RADIUS.md} style={{ borderColor: theme.accent }}>
             <View style={styles.selBar}>
-              <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '700' }}>
-                已选 {selectedTaskList.length} 项
-              </Text>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '700' }} numberOfLines={1}>
+                  {selectedTaskList.length > 0 ? `已选 ${selectedTaskList.length} 项` : '多选派发 · 点选任务后点击左侧工位'}
+                </Text>
+              </View>
               <View style={styles.selBarActs}>
                 <Pressable
                   onPress={() => {
@@ -738,9 +719,13 @@ export function TasksScreen({
       <View style={styles.bodyArea}>
         {/* Task List — ALWAYS keep RefreshControl mounted (never unmount mid-touch on Android!) */}
         <FlatList
+          ref={listRef}
           data={filtered}
           keyExtractor={item => item.id}
           scrollEnabled={!dragTasks}
+          initialNumToRender={10}
+          maxToRenderPerBatch={10}
+          windowSize={7}
           contentContainerStyle={[
             styles.list,
             isSplitSelect && styles.listWithLeftRail,
@@ -777,17 +762,23 @@ export function TasksScreen({
         renderItem={({ item }) => {
           const st = STATUS_BADGE[item.status] || { label: item.status, tone: 'muted' as const };
           const c = badgeColors(st.tone);
-          const canQuickDispatch = online && (item.status === 'inbox' || item.status === 'failed');
+          const isMultiMode = selectMode || selectedIds.length > 0;
+          const isDispatchable = item.status === 'inbox' || item.status === 'failed';
+          const canQuickDispatch = online && isDispatchable;
           const isSelected = selectedIds.includes(item.id);
           const dragPayload =
             isSelected && selectedTaskList.length > 1 ? selectedTaskList : [item];
           const dueBadge = formatDueBadge(item.dueAt, item.status === 'done');
           const updatedAgo = fmtIsoAgo(item.updatedAt);
-          const metaParts = [item.repoName, item.sourceLabel].filter(Boolean).join(' · ');
+          const rawMetaParts = [item.repoName, item.sourceLabel].filter(Boolean);
+          const metaParts = isSplitSelect
+            ? (rawMetaParts[0] || '').split(' · ')[0]
+            : rawMetaParts.join(' · ');
           const isMultiDrag = isSelected && selectedTaskList.length > 1;
-          const showProminentDrag = canQuickDispatch || isMultiDrag;
+          const showProminentDrag = isDispatchable || isMultiDrag;
+          const hasDragGrip = !isMultiMode && readyStations.length > 0 && item.status !== 'done';
           const showFoot = Boolean(
-            item.stationId || updatedAgo || canQuickDispatch || (online && item.status !== 'done'),
+            item.stationId || updatedAgo || (!isMultiMode && isDispatchable) || hasDragGrip,
           );
 
           return (
@@ -943,14 +934,15 @@ export function TasksScreen({
                         ) : null}
                       </View>
                       <View style={styles.cardFootActs}>
-                        {online && readyStations.length > 0 && item.status !== 'done' && (
+                        {hasDragGrip && (
                           <TaskDragGrip
                             theme={theme}
                             subtle={!showProminentDrag}
+                            disabled={!online}
                             label={
                               isMultiDrag
                                 ? `拖 ${selectedTaskList.length} 项`
-                                : canQuickDispatch
+                                : isDispatchable
                                   ? '拖拽'
                                   : undefined
                             }
@@ -959,11 +951,16 @@ export function TasksScreen({
                             onDragEnd={(x, y) => endDrag(x, y, dragPayload)}
                           />
                         )}
-                        {canQuickDispatch && (
+                        {!isMultiMode && isDispatchable && (
                           <Pressable
-                            style={[styles.dispatchPill, { backgroundColor: theme.accentSoft }]}
+                            disabled={!online}
+                            style={[
+                              styles.dispatchPill,
+                              { backgroundColor: theme.accentSoft, opacity: online ? 1 : 0.4 },
+                            ]}
                             onPress={e => {
                               e.stopPropagation();
+                              if (!canQuickDispatch) return;
                               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
                               onDispatchTasks(dragPayload);
                             }}
@@ -1002,7 +999,7 @@ export function TasksScreen({
             style={[
               styles.stationRailWrap,
               {
-                width: dragTasks ? 120 : 108,
+                width: dragTasks ? 120 : 112,
                 bottom: Platform.OS === 'android' ? 102 : 92,
                 opacity: railAnim,
                 transform: [
@@ -1113,7 +1110,7 @@ export function TasksScreen({
                               <Text
                                 style={{
                                   color: isHover ? theme.accentFg : theme.text1,
-                                  fontSize: 12,
+                                  fontSize: 11,
                                   fontWeight: '700',
                                   flex: 1,
                                 }}
@@ -1227,22 +1224,41 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
     gap: 8,
   },
-  hostWrap: { flexShrink: 1 },
+  hostWrap: { flex: 1, minWidth: 0 },
+  hostPillSurface: { width: '100%' },
+  hostPillContent: { width: '100%', minWidth: 0 },
   hostPillInner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
+    gap: 5,
+    paddingLeft: 10,
+    paddingRight: 8,
+    height: 34,
+    width: '100%',
+    minWidth: 0,
   },
   dot: {
     width: 7,
     height: 7,
     borderRadius: 4,
+    flexShrink: 0,
   },
-  hostName: { fontSize: 13.5, fontWeight: '700', maxWidth: 110, letterSpacing: -0.2 },
-  routeBadge: { fontSize: 11, fontWeight: '500' },
-  hdActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  hostName: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 13.5,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  routeBadge: {
+    fontSize: 11,
+    fontWeight: '500',
+    flexShrink: 0,
+    minWidth: 26,
+    textAlign: 'right',
+  },
+  hostChevron: { flexShrink: 0 },
+  hdActions: { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 },
   iconPillInner: {
     width: 34,
     height: 34,
@@ -1264,16 +1280,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  offlineWrap: { paddingHorizontal: 16, marginBottom: 8 },
-  offlineBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-  },
-  offlineTxt: { flex: 1, fontSize: 12.5, fontWeight: '500' },
-  retryTxt: { fontSize: 12.5, fontWeight: '700' },
   searchWrap: { paddingHorizontal: 16, marginBottom: 10 },
   searchRow: {
     flexDirection: 'row',
@@ -1303,6 +1309,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
     paddingVertical: 7,
     borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   selBarWrap: {
     paddingHorizontal: 16,

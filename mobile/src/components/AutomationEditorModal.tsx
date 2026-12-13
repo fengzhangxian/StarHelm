@@ -1,0 +1,1588 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Alert,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Haptics from 'expo-haptics';
+import { Ionicons } from '@expo/vector-icons';
+import { GlassButton, GlassSurface, GlassSwitch, LiquidBackdrop } from './LiquidGlass';
+import {
+  AUTO_PROMPT_VARS,
+  CALLBACK_KIND_OPTIONS,
+  CALLBACK_STATUS_OPTIONS,
+  CRON_PRESETS,
+  EFFORT_OPTIONS,
+  INTERVAL_PRESETS,
+  PERMISSION_OPTIONS,
+  TIME_PRESETS,
+  TRIGGER_KIND_OPTIONS,
+  WEEKDAY_OPTIONS,
+  buildAutoAdvSummary,
+  cloneAutomationRule,
+  computeAutoSchedulePreview,
+  createBlankAutomationRule,
+  createBlankCallback,
+  normalizeRuleForCompare,
+  validateAutomationDraft,
+} from '../utils/automationHelpers';
+import { RADIUS, type ThemePalette } from '../theme';
+import type {
+  AutomationCallback,
+  AutomationCallbackResult,
+  AutomationRule,
+  AutomationTrigger,
+  MobileStationOption,
+  RepoEntry,
+} from '../types';
+
+const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
+
+export interface AutomationEditorModalProps {
+  visible: boolean;
+  theme: ThemePalette;
+  initialRule: AutomationRule | null;
+  stations: MobileStationOption[];
+  repos: RepoEntry[];
+  dingTalkSuggestions: string[];
+  online: boolean;
+  onClose: () => void;
+  onSave: (rule: AutomationRule) => Promise<AutomationRule>;
+  onDelete: (id: string) => Promise<void>;
+  onRunNow: (id: string) => Promise<void>;
+  onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
+}
+
+export function AutomationEditorModal({
+  visible,
+  theme,
+  initialRule,
+  stations,
+  repos,
+  dingTalkSuggestions,
+  online,
+  onClose,
+  onSave,
+  onDelete,
+  onRunNow,
+  onTestCallback,
+}: AutomationEditorModalProps) {
+  const insets = useSafeAreaInsets();
+  const defaultStationId = stations[0]?.id || 'orca';
+
+  const [draft, setDraft] = useState<AutomationRule>(() =>
+    createBlankAutomationRule(defaultStationId),
+  );
+  const [baselineSig, setBaselineSig] = useState('');
+  const [advOpen, setAdvOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [testingCbId, setTestingCbId] = useState<string | null>(null);
+  const [cbTestRes, setCbTestRes] = useState<Record<string, { ok: boolean; detail: string }>>({});
+
+  useEffect(() => {
+    if (!visible) return;
+    const base = initialRule
+      ? {
+          ...createBlankAutomationRule(defaultStationId),
+          ...initialRule,
+          trigger: {
+            ...createBlankAutomationRule(defaultStationId).trigger,
+            ...(initialRule.trigger || {}),
+            weekdays: Array.isArray(initialRule.trigger?.weekdays)
+              ? [...initialRule.trigger.weekdays]
+              : [1, 2, 3, 4, 5],
+          },
+          callbacks: Array.isArray(initialRule.callbacks)
+            ? initialRule.callbacks.map(cb => ({ ...cb }))
+            : [],
+        }
+      : createBlankAutomationRule(defaultStationId);
+    setDraft(base);
+    setBaselineSig(normalizeRuleForCompare(base));
+    setAdvOpen(false);
+    setCbTestRes({});
+  }, [visible, initialRule, defaultStationId]);
+
+  const isEditingExisting = Boolean(draft.id);
+  const isDirty = useMemo(
+    () => normalizeRuleForCompare(draft) !== baselineSig,
+    [draft, baselineSig],
+  );
+  const schedulePreview = useMemo(
+    () => computeAutoSchedulePreview(draft.trigger),
+    [draft.trigger],
+  );
+
+  const curStation = stations.find(s => s.id === draft.stationId);
+  const subAgents = curStation?.subAgents || [];
+  const curSub = subAgents.find(a => a.id === draft.subAgent);
+  const modelOptions = curSub?.availableModels?.length
+    ? curSub.availableModels
+    : curStation?.availableModels || [];
+
+  const updateDraft = (patch: Partial<AutomationRule>) => {
+    setDraft(prev => ({ ...prev, ...patch }));
+  };
+
+  const updateTrigger = (patch: Partial<AutomationTrigger>) => {
+    setDraft(prev => ({
+      ...prev,
+      trigger: { ...(prev.trigger || { kind: 'cron' }), ...patch },
+    }));
+  };
+
+  const updateCallback = (idx: number, patch: Partial<AutomationCallback>) => {
+    setDraft(prev => ({
+      ...prev,
+      callbacks: (prev.callbacks || []).map((cb, i) => (i === idx ? { ...cb, ...patch } : cb)),
+    }));
+  };
+
+  const removeCallback = (idx: number) => {
+    Haptics.selectionAsync().catch(() => {});
+    setDraft(prev => ({
+      ...prev,
+      callbacks: (prev.callbacks || []).filter((_, i) => i !== idx),
+    }));
+  };
+
+  const addCallback = () => {
+    Haptics.selectionAsync().catch(() => {});
+    setDraft(prev => ({
+      ...prev,
+      callbacks: [...(prev.callbacks || []), createBlankCallback('webhook')],
+    }));
+  };
+
+  const handleRequestClose = () => {
+    if (saving || deleting) return;
+    if (isDirty) {
+      Alert.alert('放弃未保存修改？', '当前自动化规则有尚未保存的改动，确定离开吗？', [
+        { text: '继续编辑', style: 'cancel' },
+        { text: '放弃修改', style: 'destructive', onPress: onClose },
+      ]);
+      return;
+    }
+    onClose();
+  };
+
+  const handleSave = async () => {
+    if (saving || !online) return;
+    const err = validateAutomationDraft(draft);
+    if (err) {
+      Alert.alert('请完善规则配置', err);
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload: AutomationRule = {
+        ...draft,
+        name: draft.name.trim(),
+        description: (draft.description || '').trim(),
+        prompt: draft.prompt.trim(),
+        trigger: {
+          ...draft.trigger,
+          cronExpr: (draft.trigger.cronExpr || '').trim(),
+          intervalMinutes: Math.max(1, Number(draft.trigger.intervalMinutes) || 60),
+          timeOfDay: (draft.trigger.timeOfDay || '09:00').trim(),
+          weekdays:
+            draft.trigger.kind === 'weekly'
+              ? Array.isArray(draft.trigger.weekdays) && draft.trigger.weekdays.length > 0
+                ? draft.trigger.weekdays
+                : [1, 2, 3, 4, 5]
+              : draft.trigger.weekdays,
+        },
+      };
+      const saved = await onSave(payload);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      setDraft(saved);
+      setBaselineSig(normalizeRuleForCompare(saved));
+      onClose();
+    } catch (e) {
+      Alert.alert('保存失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = () => {
+    if (!draft.id || deleting || !online) return;
+    Alert.alert('确认删除规则', `删除「${draft.name || '该自动化规则'}」后将停止调度，历史记录不受影响。`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除规则',
+        style: 'destructive',
+        onPress: () => {
+          setDeleting(true);
+          void onDelete(draft.id)
+            .then(() => {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+              onClose();
+            })
+            .catch(e => {
+              Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
+            })
+            .finally(() => setDeleting(false));
+        },
+      },
+    ]);
+  };
+
+  const handleDuplicate = () => {
+    Haptics.selectionAsync().catch(() => {});
+    const copy = cloneAutomationRule(draft);
+    setDraft(copy);
+    setBaselineSig('');
+  };
+
+  const handleRunNow = async () => {
+    if (!draft.id || running || !online) return;
+    setRunning(true);
+    try {
+      await onRunNow(draft.id);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      onClose();
+    } catch (e) {
+      Alert.alert('触发运行失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleTestCb = async (cb: AutomationCallback) => {
+    if (!online || testingCbId) return;
+    setTestingCbId(cb.id);
+    try {
+      const res = await onTestCallback(cb);
+      setCbTestRes(prev => ({
+        ...prev,
+        [cb.id]: {
+          ok: Boolean(res?.success),
+          detail: res?.detail || (res?.success ? '测试发送成功' : '测试失败'),
+        },
+      }));
+      Haptics.notificationAsync(
+        res?.success
+          ? Haptics.NotificationFeedbackType.Success
+          : Haptics.NotificationFeedbackType.Warning,
+      ).catch(() => {});
+    } catch (e) {
+      setCbTestRes(prev => ({
+        ...prev,
+        [cb.id]: { ok: false, detail: e instanceof Error ? e.message : String(e) },
+      }));
+    } finally {
+      setTestingCbId(null);
+    }
+  };
+
+  const tr = draft.trigger || { kind: 'cron' };
+  const cbs = draft.callbacks || [];
+  const promptText = draft.prompt || '';
+  const promptLines = promptText ? promptText.split('\n').length : 0;
+
+  return (
+    <Modal
+      visible={visible}
+      statusBarTranslucent
+      navigationBarTranslucent
+      animationType="slide"
+      onRequestClose={handleRequestClose}
+    >
+      <LiquidBackdrop theme={theme}>
+        <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+          <KeyboardAvoidingView
+            style={styles.flex1}
+            behavior="padding"
+            keyboardVerticalOffset={insets.top}
+          >
+            {/* Header */}
+            <View style={[styles.header, { borderBottomColor: theme.border }]}>
+              <Pressable
+                onPress={handleRequestClose}
+                style={[styles.circleBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={18} color={theme.text1} />
+              </Pressable>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Text style={[styles.headerTitle, { color: theme.text1 }]} numberOfLines={1}>
+                    {isEditingExisting ? draft.name || '编辑自动化规则' : '新建自动化规则'}
+                  </Text>
+                  {isDirty && (
+                    <View style={[styles.dirtyBadge, { backgroundColor: theme.warnSoft }]}>
+                      <Text style={{ color: theme.warn, fontSize: 10, fontWeight: '700' }}>未保存</Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                  {draft.enabled ? '规则已启用 · 满足触发条件自动运行' : '规则已停用 · 仅可手动触发'}
+                </Text>
+              </View>
+              <GlassSwitch
+                theme={theme}
+                value={Boolean(draft.enabled)}
+                onValueChange={v => updateDraft({ enabled: v })}
+              />
+            </View>
+
+            <ScrollView
+              contentContainerStyle={styles.scrollBody}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Section 1: Basic Info */}
+              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <View style={styles.cardInner}>
+                  <View style={styles.secHead}>
+                    <Ionicons name="information-circle-outline" size={15} color={theme.accent} />
+                    <Text style={[styles.secTitle, { color: theme.text1 }]}>基本信息</Text>
+                  </View>
+
+                  <View style={styles.field}>
+                    <Text style={[styles.lbl, { color: theme.text3 }]}>规则名称 *</Text>
+                    <TextInput
+                      style={[
+                        styles.input,
+                        { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                      ]}
+                      value={draft.name}
+                      onChangeText={v => updateDraft({ name: v })}
+                      placeholder="例如：每日线上缺陷巡检与汇总"
+                      placeholderTextColor={theme.text3}
+                    />
+                  </View>
+
+                  <View style={styles.field}>
+                    <Text style={[styles.lbl, { color: theme.text3 }]}>规则说明（可选）</Text>
+                    <TextInput
+                      style={[
+                        styles.input,
+                        { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                      ]}
+                      value={draft.description || ''}
+                      onChangeText={v => updateDraft({ description: v })}
+                      placeholder="简述该自动化的目标与产出"
+                      placeholderTextColor={theme.text3}
+                    />
+                  </View>
+
+                  <View style={styles.swRow}>
+                    <View style={{ flex: 1, paddingRight: 10 }}>
+                      <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>
+                        完成后自动归档验收
+                      </Text>
+                      <Text style={{ color: theme.text3, fontSize: 11.5, marginTop: 2 }}>
+                        任务成功后自动移入已完成，不再停留待验收
+                      </Text>
+                    </View>
+                    <GlassSwitch
+                      theme={theme}
+                      value={Boolean(draft.autoAccept)}
+                      onValueChange={v => updateDraft({ autoAccept: v })}
+                    />
+                  </View>
+                </View>
+              </GlassSurface>
+
+              {/* Section 2: Trigger */}
+              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <View style={styles.cardInner}>
+                  <View style={styles.secHead}>
+                    <Ionicons name="time-outline" size={15} color={theme.accent} />
+                    <Text style={[styles.secTitle, { color: theme.text1 }]}>触发方式</Text>
+                  </View>
+
+                  <View style={styles.chipWrap}>
+                    {TRIGGER_KIND_OPTIONS.map(opt => {
+                      const active = tr.kind === opt.kind;
+                      return (
+                        <Pressable
+                          key={opt.kind}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            updateTrigger({ kind: opt.kind });
+                          }}
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.sub,
+                              borderColor: active ? theme.accent : theme.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: active ? theme.accent : theme.text2,
+                              fontSize: 12.5,
+                              fontWeight: active ? '700' : '500',
+                            }}
+                          >
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {tr.kind === 'cron' && (
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>
+                        5 段 Cron 表达式（分 时 日 月 周）
+                      </Text>
+                      <TextInput
+                        style={[
+                          styles.input,
+                          {
+                            backgroundColor: theme.sub,
+                            borderColor: theme.border,
+                            color: theme.text1,
+                            fontFamily: MONO,
+                          },
+                        ]}
+                        value={tr.cronExpr || ''}
+                        onChangeText={v => updateTrigger({ cronExpr: v })}
+                        placeholder="0 9 * * 1-5"
+                        placeholderTextColor={theme.text3}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                      />
+                      <View style={styles.chipWrap}>
+                        {CRON_PRESETS.map(p => {
+                          const active = (tr.cronExpr || '').trim() === p.expr;
+                          return (
+                            <Pressable
+                              key={p.expr}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateTrigger({ cronExpr: p.expr });
+                              }}
+                              style={[
+                                styles.miniChip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 11.5,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {p.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  )}
+
+                  {tr.kind === 'interval' && (
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>固定时间间隔（分钟）</Text>
+                      <TextInput
+                        style={[
+                          styles.input,
+                          { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                        ]}
+                        value={String(tr.intervalMinutes || '')}
+                        onChangeText={v => {
+                          const n = parseInt(v.replace(/[^0-9]/g, ''), 10);
+                          updateTrigger({ intervalMinutes: Number.isFinite(n) ? n : 0 });
+                        }}
+                        keyboardType="number-pad"
+                        placeholder="60"
+                        placeholderTextColor={theme.text3}
+                      />
+                      <View style={styles.chipWrap}>
+                        {INTERVAL_PRESETS.map(p => {
+                          const active = Number(tr.intervalMinutes) === p.minutes;
+                          return (
+                            <Pressable
+                              key={p.minutes}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateTrigger({ intervalMinutes: p.minutes });
+                              }}
+                              style={[
+                                styles.miniChip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 11.5,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {p.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  )}
+
+                  {(tr.kind === 'daily' || tr.kind === 'weekly') && (
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>执行时间（24 小时制 HH:MM）</Text>
+                      <TextInput
+                        style={[
+                          styles.input,
+                          {
+                            backgroundColor: theme.sub,
+                            borderColor: theme.border,
+                            color: theme.text1,
+                            fontFamily: MONO,
+                          },
+                        ]}
+                        value={tr.timeOfDay || ''}
+                        onChangeText={v => updateTrigger({ timeOfDay: v })}
+                        placeholder="09:00"
+                        placeholderTextColor={theme.text3}
+                        autoCapitalize="none"
+                      />
+                      <View style={styles.chipWrap}>
+                        {TIME_PRESETS.map(tm => {
+                          const active = (tr.timeOfDay || '').trim() === tm;
+                          return (
+                            <Pressable
+                              key={tm}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateTrigger({ timeOfDay: tm });
+                              }}
+                              style={[
+                                styles.miniChip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 11.5,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {tm}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  )}
+
+                  {tr.kind === 'weekly' && (
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>每周重复日期</Text>
+                      <View style={styles.chipWrap}>
+                        {WEEKDAY_OPTIONS.map(wd => {
+                          const list = Array.isArray(tr.weekdays) ? tr.weekdays : [];
+                          const active = list.includes(wd.value);
+                          return (
+                            <Pressable
+                              key={wd.value}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                const next = active
+                                  ? list.filter(x => x !== wd.value)
+                                  : [...list, wd.value].sort((a, b) => a - b);
+                                updateTrigger({ weekdays: next });
+                              }}
+                              style={[
+                                styles.miniChip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 12,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {wd.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  )}
+
+                  {tr.kind === 'event' && (
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>监听星舵事件</Text>
+                      <View style={styles.chipWrap}>
+                        {(
+                          [
+                            ['task_completed', '任意任务执行完成时'],
+                            ['task_failed', '任意任务执行失败时'],
+                          ] as const
+                        ).map(([k, lbl]) => {
+                          const active = (tr.eventKind || 'task_completed') === k;
+                          return (
+                            <Pressable
+                              key={k}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateTrigger({ eventKind: k });
+                              }}
+                              style={[
+                                styles.chip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 12.5,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {lbl}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  )}
+
+                  {/* Live Schedule Preview Box */}
+                  <View
+                    style={[
+                      styles.previewBox,
+                      {
+                        backgroundColor: schedulePreview.ok ? theme.accentSoft : theme.errSoft,
+                        borderColor: schedulePreview.ok ? theme.accentBorder : theme.errBorder,
+                      },
+                    ]}
+                  >
+                    {schedulePreview.ok ? (
+                      <>
+                        <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}>
+                          {schedulePreview.human}
+                        </Text>
+                        {schedulePreview.nextRuns && schedulePreview.nextRuns.length > 0 && (
+                          <View style={styles.nextRunsRow}>
+                            <Text style={{ color: theme.text3, fontSize: 11 }}>接下来 3 次：</Text>
+                            {schedulePreview.nextRuns.map((stamp, idx) => (
+                              <View
+                                key={idx}
+                                style={[
+                                  styles.nextRunChip,
+                                  { backgroundColor: theme.card, borderColor: theme.border },
+                                ]}
+                              >
+                                <Text style={{ color: theme.text2, fontSize: 11, fontFamily: MONO }}>
+                                  {stamp}
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                        )}
+                      </>
+                    ) : (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Ionicons name="alert-circle-outline" size={14} color={theme.err} />
+                        <Text style={{ color: theme.err, fontSize: 12, flex: 1 }}>
+                          {schedulePreview.error}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+
+                  {tr.kind !== 'manual' && (
+                    <View style={styles.swRow}>
+                      <View style={{ flex: 1, paddingRight: 10 }}>
+                        <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>
+                          上次未完成时跳过
+                        </Text>
+                        <Text style={{ color: theme.text3, fontSize: 11.5, marginTop: 2 }}>
+                          防止前一次任务仍在执行时重复堆积
+                        </Text>
+                      </View>
+                      <GlassSwitch
+                        theme={theme}
+                        value={Boolean(draft.skipIfRunning)}
+                        onValueChange={v => updateDraft({ skipIfRunning: v })}
+                      />
+                    </View>
+                  )}
+                </View>
+              </GlassSurface>
+
+              {/* Section 3: Execution & Prompt */}
+              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <View style={styles.cardInner}>
+                  <View style={styles.secHead}>
+                    <Ionicons name="hardware-chip-outline" size={15} color={theme.accent} />
+                    <Text style={[styles.secTitle, { color: theme.text1 }]}>执行工位与提示词</Text>
+                  </View>
+
+                  <View style={styles.field}>
+                    <Text style={[styles.lbl, { color: theme.text3 }]}>执行工位</Text>
+                    <View style={styles.chipWrap}>
+                      {stations.map(st => {
+                        const active = st.id === draft.stationId;
+                        return (
+                          <Pressable
+                            key={st.id}
+                            onPress={() => {
+                              Haptics.selectionAsync().catch(() => {});
+                              const defSub = st.subAgents?.find(a => a.default);
+                              updateDraft({
+                                stationId: st.id,
+                                subAgent: defSub?.id || '',
+                                model: defSub?.defaultModel || st.defaultModel || '',
+                              });
+                            }}
+                            style={[
+                              styles.chip,
+                              {
+                                backgroundColor: active ? theme.accentSoft : theme.sub,
+                                borderColor: active ? theme.accent : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: active ? theme.accent : theme.text1,
+                                fontSize: 12.5,
+                                fontWeight: active ? '700' : '500',
+                              }}
+                            >
+                              {st.name}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                      {stations.length === 0 && (
+                        <Text style={{ color: theme.warn, fontSize: 12 }}>当前暂无已就绪工位</Text>
+                      )}
+                    </View>
+                  </View>
+
+                  {/* Collapsible Advanced Execution Options */}
+                  <Pressable
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setAdvOpen(v => !v);
+                    }}
+                    style={[styles.collapseRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                  >
+                    <Ionicons name="options-outline" size={14} color={theme.accent} />
+                    <Text style={{ flex: 1, color: theme.text2, fontSize: 12 }} numberOfLines={1}>
+                      高级参数 · {buildAutoAdvSummary(draft)}
+                    </Text>
+                    <Ionicons name={advOpen ? 'chevron-up' : 'chevron-down'} size={14} color={theme.text3} />
+                  </Pressable>
+
+                  {advOpen && (
+                    <View style={[styles.subPanel, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                      {subAgents.length > 0 && (
+                        <View style={styles.field}>
+                          <Text style={[styles.lbl, { color: theme.text3 }]}>宿主子智能体</Text>
+                          <View style={styles.chipWrap}>
+                            <Pressable
+                              onPress={() => updateDraft({ subAgent: '' })}
+                              style={[
+                                styles.miniChip,
+                                {
+                                  backgroundColor: !draft.subAgent ? theme.accentSoft : theme.card,
+                                  borderColor: !draft.subAgent ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: !draft.subAgent ? theme.accent : theme.text2, fontSize: 12 }}>
+                                默认
+                              </Text>
+                            </Pressable>
+                            {subAgents.map(sa => {
+                              const active = draft.subAgent === sa.id;
+                              return (
+                                <Pressable
+                                  key={sa.id}
+                                  onPress={() =>
+                                    updateDraft({
+                                      subAgent: sa.id,
+                                      ...(sa.defaultModel ? { model: sa.defaultModel } : {}),
+                                    })
+                                  }
+                                  style={[
+                                    styles.miniChip,
+                                    {
+                                      backgroundColor: active ? theme.accentSoft : theme.card,
+                                      borderColor: active ? theme.accent : theme.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                                    {sa.name || sa.id}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      )}
+
+                      <View style={styles.field}>
+                        <Text style={[styles.lbl, { color: theme.text3 }]}>模型（留空跟工位默认）</Text>
+                        {modelOptions.length > 0 && (
+                          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                            <View style={{ flexDirection: 'row', gap: 6, paddingBottom: 4 }}>
+                              {modelOptions.slice(0, 10).map(m => {
+                                const active = draft.model === m;
+                                return (
+                                  <Pressable
+                                    key={m}
+                                    onPress={() => updateDraft({ model: active ? '' : m })}
+                                    style={[
+                                      styles.miniChip,
+                                      {
+                                        backgroundColor: active ? theme.accentSoft : theme.card,
+                                        borderColor: active ? theme.accent : theme.border,
+                                      },
+                                    ]}
+                                  >
+                                    <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 11.5 }}>
+                                      {m}
+                                    </Text>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+                          </ScrollView>
+                        )}
+                        <TextInput
+                          style={[
+                            styles.smInput,
+                            { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                          ]}
+                          value={draft.model || ''}
+                          onChangeText={v => updateDraft({ model: v })}
+                          placeholder="留空使用默认模型，或手填模型 ID"
+                          placeholderTextColor={theme.text3}
+                          autoCapitalize="none"
+                        />
+                      </View>
+
+                      <View style={styles.field}>
+                        <Text style={[styles.lbl, { color: theme.text3 }]}>思考深度（Effort）</Text>
+                        <View style={styles.chipWrap}>
+                          {EFFORT_OPTIONS.map(ef => {
+                            const active = (draft.effort || '') === ef.value;
+                            return (
+                              <Pressable
+                                key={ef.value || 'def'}
+                                onPress={() => updateDraft({ effort: ef.value })}
+                                style={[
+                                  styles.miniChip,
+                                  {
+                                    backgroundColor: active ? theme.accentSoft : theme.card,
+                                    borderColor: active ? theme.accent : theme.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                                  {ef.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      {repos.length > 0 && (
+                        <View style={styles.field}>
+                          <Text style={[styles.lbl, { color: theme.text3 }]}>工作区 / 仓库</Text>
+                          <View style={styles.chipWrap}>
+                            <Pressable
+                              onPress={() => updateDraft({ repoPath: '' })}
+                              style={[
+                                styles.miniChip,
+                                {
+                                  backgroundColor: !draft.repoPath ? theme.accentSoft : theme.card,
+                                  borderColor: !draft.repoPath ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: !draft.repoPath ? theme.accent : theme.text2, fontSize: 12 }}>
+                                不限定仓库
+                              </Text>
+                            </Pressable>
+                            {repos.slice(0, 12).map(r => {
+                              const active = draft.repoPath === r.path;
+                              return (
+                                <Pressable
+                                  key={r.path}
+                                  onPress={() => updateDraft({ repoPath: r.path })}
+                                  style={[
+                                    styles.miniChip,
+                                    {
+                                      backgroundColor: active ? theme.accentSoft : theme.card,
+                                      borderColor: active ? theme.accent : theme.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                                    {r.name}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      )}
+
+                      <View style={styles.field}>
+                        <Text style={[styles.lbl, { color: theme.text3 }]}>执行权限模式</Text>
+                        <View style={styles.chipWrap}>
+                          {PERMISSION_OPTIONS.map(pm => {
+                            const active = (draft.permissionMode || 'editable') === pm.value;
+                            return (
+                              <Pressable
+                                key={pm.value}
+                                onPress={() => updateDraft({ permissionMode: pm.value })}
+                                style={[
+                                  styles.miniChip,
+                                  {
+                                    backgroundColor: active ? theme.accentSoft : theme.card,
+                                    borderColor: active ? theme.accent : theme.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                                  {pm.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View style={styles.swRow}>
+                        <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600', flex: 1 }}>
+                          作为代码任务执行（记录 Git 变更）
+                        </Text>
+                        <GlassSwitch
+                          theme={theme}
+                          value={Boolean(draft.isCodeTask)}
+                          onValueChange={v => updateDraft({ isCodeTask: v })}
+                        />
+                      </View>
+                    </View>
+                  )}
+
+                  {/* Prompt + Dynamic Variable Chips */}
+                  <View style={styles.field}>
+                    <View style={styles.rowBetween}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>执行提示词（Prompt）*</Text>
+                      <Text style={{ color: theme.text3, fontSize: 11 }}>
+                        {promptText ? `${promptText.length} 字 · ${promptLines} 行` : '支持动态变量'}
+                      </Text>
+                    </View>
+
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                      <View style={{ flexDirection: 'row', gap: 6, paddingBottom: 4 }}>
+                        {AUTO_PROMPT_VARS.map(v => (
+                          <Pressable
+                            key={v.token}
+                            onPress={() => {
+                              Haptics.selectionAsync().catch(() => {});
+                              const sep =
+                                draft.prompt && !draft.prompt.endsWith(' ') && !draft.prompt.endsWith('\n')
+                                  ? ' '
+                                  : '';
+                              updateDraft({ prompt: `${draft.prompt}${sep}${v.token}` });
+                            }}
+                            style={[
+                              styles.varChip,
+                              { backgroundColor: theme.sub, borderColor: theme.border },
+                            ]}
+                          >
+                            <Text style={{ color: theme.accent, fontSize: 11, fontFamily: MONO }}>
+                              {v.token}
+                            </Text>
+                            <Text style={{ color: theme.text2, fontSize: 11 }}>{v.label}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </ScrollView>
+
+                    <TextInput
+                      style={[
+                        styles.promptInput,
+                        { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                      ]}
+                      value={draft.prompt}
+                      onChangeText={v => updateDraft({ prompt: v })}
+                      multiline
+                      placeholder="写清楚自动化触发后要智能体执行什么任务、核对什么数据、输出什么格式…"
+                      placeholderTextColor={theme.text3}
+                    />
+                  </View>
+                </View>
+              </GlassSurface>
+
+              {/* Section 4: Callbacks */}
+              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <View style={styles.cardInner}>
+                  <View style={styles.rowBetween}>
+                    <View style={styles.secHead}>
+                      <Ionicons name="notifications-outline" size={15} color={theme.accent} />
+                      <Text style={[styles.secTitle, { color: theme.text1 }]}>
+                        执行完成回调{cbs.length > 0 ? ` (${cbs.length})` : ''}
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={addCallback}
+                      style={[
+                        styles.addCbBtn,
+                        { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                      ]}
+                    >
+                      <Ionicons name="add" size={14} color={theme.accent} />
+                      <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>添加回调</Text>
+                    </Pressable>
+                  </View>
+
+                  {cbs.length === 0 ? (
+                    <Text style={{ color: theme.text3, fontSize: 12.5, lineHeight: 18 }}>
+                      尚未添加回调。可配置 Webhook、钉钉群/单聊通知、桌面提醒或自动创建后续待办。
+                    </Text>
+                  ) : (
+                    <View style={{ gap: 10 }}>
+                      {cbs.map((cb, idx) => {
+                        const testState = cbTestRes[cb.id];
+                        return (
+                          <View
+                            key={cb.id || idx}
+                            style={[
+                              styles.cbCard,
+                              { backgroundColor: theme.sub, borderColor: theme.border },
+                            ]}
+                          >
+                            <View style={styles.rowBetween}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                <GlassSwitch
+                                  theme={theme}
+                                  value={cb.enabled !== false}
+                                  onValueChange={v => updateCallback(idx, { enabled: v })}
+                                />
+                                <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>
+                                  回调 #{idx + 1}
+                                </Text>
+                              </View>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                <Pressable
+                                  disabled={!online || testingCbId === cb.id}
+                                  onPress={() => void handleTestCb(cb)}
+                                  style={[
+                                    styles.cbMiniBtn,
+                                    { backgroundColor: theme.card, borderColor: theme.border },
+                                  ]}
+                                >
+                                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                                    {testingCbId === cb.id ? '测试中…' : '测试'}
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  onPress={() => removeCallback(idx)}
+                                  style={[
+                                    styles.cbMiniBtn,
+                                    { backgroundColor: theme.errSoft, borderColor: theme.errBorder },
+                                  ]}
+                                  hitSlop={4}
+                                >
+                                  <Ionicons name="trash-outline" size={13} color={theme.err} />
+                                </Pressable>
+                              </View>
+                            </View>
+
+                            {/* Callback Kind */}
+                            <View style={styles.chipWrap}>
+                              {CALLBACK_KIND_OPTIONS.map(k => {
+                                const active = cb.kind === k.value;
+                                return (
+                                  <Pressable
+                                    key={k.value}
+                                    onPress={() => updateCallback(idx, { kind: k.value })}
+                                    style={[
+                                      styles.miniChip,
+                                      {
+                                        backgroundColor: active ? theme.accentSoft : theme.card,
+                                        borderColor: active ? theme.accent : theme.border,
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: active ? theme.accent : theme.text2,
+                                        fontSize: 11.5,
+                                        fontWeight: active ? '700' : '500',
+                                      }}
+                                    >
+                                      {k.label}
+                                    </Text>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+
+                            {/* Callback Trigger Status */}
+                            <View style={styles.chipWrap}>
+                              {CALLBACK_STATUS_OPTIONS.map(st => {
+                                const active = (cb.onStatus || 'all') === st.value;
+                                return (
+                                  <Pressable
+                                    key={st.value}
+                                    onPress={() => updateCallback(idx, { onStatus: st.value })}
+                                    style={[
+                                      styles.miniChip,
+                                      {
+                                        backgroundColor: active ? theme.accentSoft : theme.card,
+                                        borderColor: active ? theme.accent : theme.border,
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: active ? theme.accent : theme.text3,
+                                        fontSize: 11,
+                                        fontWeight: active ? '700' : '500',
+                                      }}
+                                    >
+                                      {st.label}
+                                    </Text>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+
+                            {/* Kind-specific Inputs */}
+                            {cb.kind === 'webhook' && (
+                              <View style={{ gap: 7 }}>
+                                <TextInput
+                                  style={[
+                                    styles.smInput,
+                                    { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                                  ]}
+                                  value={cb.url || ''}
+                                  onChangeText={v => updateCallback(idx, { url: v })}
+                                  placeholder="Webhook URL (https://...)"
+                                  placeholderTextColor={theme.text3}
+                                  autoCapitalize="none"
+                                />
+                                <TextInput
+                                  style={[
+                                    styles.smInput,
+                                    { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                                  ]}
+                                  value={cb.secret || ''}
+                                  onChangeText={v => updateCallback(idx, { secret: v })}
+                                  placeholder="可选：HMAC-SHA256 签名密钥"
+                                  placeholderTextColor={theme.text3}
+                                  autoCapitalize="none"
+                                />
+                              </View>
+                            )}
+
+                            {cb.kind === 'dingtalk' && (
+                              <View style={{ gap: 7 }}>
+                                <View style={styles.chipWrap}>
+                                  {(
+                                    [
+                                      ['group', '发送到钉钉群聊'],
+                                      ['dm', '单聊发送给个人'],
+                                    ] as const
+                                  ).map(([m, l]) => {
+                                    const active = (cb.dingTalkMode || 'group') === m;
+                                    return (
+                                      <Pressable
+                                        key={m}
+                                        onPress={() => updateCallback(idx, { dingTalkMode: m })}
+                                        style={[
+                                          styles.miniChip,
+                                          {
+                                            backgroundColor: active ? theme.accentSoft : theme.card,
+                                            borderColor: active ? theme.accent : theme.border,
+                                          },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: active ? theme.accent : theme.text2,
+                                            fontSize: 11.5,
+                                            fontWeight: active ? '700' : '500',
+                                          }}
+                                        >
+                                          {l}
+                                        </Text>
+                                      </Pressable>
+                                    );
+                                  })}
+                                </View>
+                                <TextInput
+                                  style={[
+                                    styles.smInput,
+                                    { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                                  ]}
+                                  value={cb.dingTalkTarget || ''}
+                                  onChangeText={v => updateCallback(idx, { dingTalkTarget: v })}
+                                  placeholder="群名 / 成员姓名或目标标识"
+                                  placeholderTextColor={theme.text3}
+                                />
+                                {dingTalkSuggestions.length > 0 && (
+                                  <View style={styles.chipWrap}>
+                                    {dingTalkSuggestions.slice(0, 8).map(g => (
+                                      <Pressable
+                                        key={g}
+                                        onPress={() => updateCallback(idx, { dingTalkTarget: g })}
+                                        style={[
+                                          styles.miniChip,
+                                          { backgroundColor: theme.card, borderColor: theme.border },
+                                        ]}
+                                      >
+                                        <Text style={{ color: theme.text2, fontSize: 11 }}>{g}</Text>
+                                      </Pressable>
+                                    ))}
+                                  </View>
+                                )}
+                              </View>
+                            )}
+
+                            {cb.kind === 'create_task' && (
+                              <View style={{ gap: 7 }}>
+                                <TextInput
+                                  style={[
+                                    styles.smInput,
+                                    { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                                  ]}
+                                  value={cb.followUpTitle || ''}
+                                  onChangeText={v => updateCallback(idx, { followUpTitle: v })}
+                                  placeholder="后续待办标题（留空自动生成）"
+                                  placeholderTextColor={theme.text3}
+                                />
+                                <TextInput
+                                  style={[
+                                    styles.smInput,
+                                    { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                                  ]}
+                                  value={cb.followUpPrompt || ''}
+                                  onChangeText={v => updateCallback(idx, { followUpPrompt: v })}
+                                  placeholder="附加给后续待办的处理说明"
+                                  placeholderTextColor={theme.text3}
+                                />
+                              </View>
+                            )}
+
+                            {cb.kind === 'notify' && (
+                              <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                                自动化执行结束时弹出桌面系统通知并播放提示音。
+                              </Text>
+                            )}
+
+                            {testState && (
+                              <View
+                                style={[
+                                  styles.testResultBar,
+                                  {
+                                    backgroundColor: testState.ok ? theme.okSoft : theme.errSoft,
+                                    borderColor: testState.ok ? theme.okBorder : theme.errBorder,
+                                  },
+                                ]}
+                              >
+                                <Ionicons
+                                  name={testState.ok ? 'checkmark-circle' : 'close-circle'}
+                                  size={13}
+                                  color={testState.ok ? theme.ok : theme.err}
+                                />
+                                <Text
+                                  style={{
+                                    color: testState.ok ? theme.ok : theme.err,
+                                    fontSize: 11.5,
+                                    flex: 1,
+                                  }}
+                                >
+                                  {testState.detail}
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+                        );
+                      })}
+                    </View>
+                  )}
+                </View>
+              </GlassSurface>
+            </ScrollView>
+
+            {/* Pinned Footer */}
+            <View
+              style={[
+                styles.footer,
+                {
+                  borderTopColor: theme.border,
+                  backgroundColor: theme.bg,
+                  paddingBottom: Math.max(insets.bottom, 14) + 8,
+                },
+              ]}
+            >
+              <View style={styles.footerBtns}>
+                {isEditingExisting && (
+                  <>
+                    <Pressable
+                      disabled={!online || deleting}
+                      onPress={handleDelete}
+                      style={[
+                        styles.footerIconBtn,
+                        { backgroundColor: theme.errSoft, borderColor: theme.errBorder },
+                      ]}
+                      hitSlop={4}
+                    >
+                      <Ionicons name="trash-outline" size={16} color={theme.err} />
+                    </Pressable>
+                    <Pressable
+                      onPress={handleDuplicate}
+                      style={[
+                        styles.footerIconBtn,
+                        { backgroundColor: theme.sub, borderColor: theme.border },
+                      ]}
+                      hitSlop={4}
+                    >
+                      <Ionicons name="copy-outline" size={16} color={theme.text2} />
+                    </Pressable>
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="sm"
+                      icon="play-outline"
+                      label={running ? '启动中…' : '运行'}
+                      disabled={!online || running || saving}
+                      onPress={() => void handleRunNow()}
+                    />
+                  </>
+                )}
+                <GlassButton
+                  theme={theme}
+                  variant="primary"
+                  size="sm"
+                  icon="checkmark-outline"
+                  label={saving ? '保存中…' : '保存规则'}
+                  disabled={!online || saving || deleting}
+                  onPress={() => void handleSave()}
+                  style={{ flex: 1 }}
+                />
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </SafeAreaView>
+      </LiquidBackdrop>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1 },
+  flex1: { flex: 1 },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  circleBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTitle: { fontSize: 16, fontWeight: '700', flexShrink: 1 },
+  dirtyBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: RADIUS.pill,
+  },
+  scrollBody: { paddingHorizontal: 14, paddingTop: 12, paddingBottom: 28, gap: 12 },
+  cardInner: { padding: 14, gap: 11 },
+  secHead: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  secTitle: { fontSize: 14, fontWeight: '700' },
+  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  field: { gap: 6 },
+  lbl: { fontSize: 11.5, fontWeight: '600' },
+  input: {
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    height: 42,
+    fontSize: 13.5,
+  },
+  smInput: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.sm,
+    paddingHorizontal: 10,
+    height: 38,
+    fontSize: 12.5,
+  },
+  promptInput: {
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 130,
+    maxHeight: 260,
+    fontSize: 13.5,
+    lineHeight: 20,
+    textAlignVertical: 'top',
+  },
+  swRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingTop: 2,
+  },
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  chip: {
+    paddingHorizontal: 11,
+    paddingVertical: 6.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+  },
+  miniChip: {
+    paddingHorizontal: 9.5,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  varChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  previewBox: {
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 6,
+  },
+  nextRunsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 5,
+  },
+  nextRunChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  collapseRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  subPanel: {
+    padding: 11,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+  },
+  addCbBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  cbCard: {
+    padding: 11,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 9,
+  },
+  cbMiniBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  testResultBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  footer: {
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  footerBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  footerIconBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

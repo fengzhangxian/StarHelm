@@ -222,10 +222,38 @@ function collectImages(
   }
 }
 
+function hasInteractiveToken(tokens: InlineToken[]): boolean {
+  for (const tk of tokens) {
+    if (tk.type === 'link' || tk.type === 'file' || tk.type === 'image') return true;
+    if ((tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') && hasInteractiveToken(tk.children)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectActionableFiles(
+  tokens: InlineToken[],
+  out: Array<{ label: string; path: string; isHtml: boolean }>,
+  seen: Set<string>,
+) {
+  for (const tk of tokens) {
+    if (tk.type === 'file' && !tk.isImage && !seen.has(tk.path)) {
+      seen.add(tk.path);
+      out.push({ label: tk.label, path: tk.path, isHtml: Boolean(tk.isHtml) });
+    } else if (tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') {
+      collectActionableFiles(tk.children, out, seen);
+    } else if (tk.type === 'link') {
+      collectActionableFiles(tk.label, out, seen);
+    }
+  }
+}
+
 interface InlineRenderContext {
   theme: ThemePalette;
   taskId?: string;
   baseDir?: string;
+  hasFilePills?: boolean;
   openFilePreview: (path: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
   openImagePreview: (target: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
 }
@@ -340,6 +368,28 @@ function renderTokens(
       }
 
       case 'file': {
+        // When a dedicated native Pressable preview pill is rendered right below this line,
+        // display the inline reference cleanly as subtle monospace text so we don't duplicate
+        // fake button chips or mislead Android users into tapping nested Text spans.
+        if (ctx.hasFilePills && !tk.isImage) {
+          return (
+            <Text
+              key={key}
+              style={[
+                baseStyle,
+                {
+                  fontFamily: MONO,
+                  fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1),
+                  color: theme.text2,
+                  backgroundColor: theme.codeBg,
+                },
+              ]}
+              onPress={() => openFilePreview(tk.path, { title: tk.label, taskId, baseDir })}
+            >
+              {`\u200A${tk.label}\u200A`}
+            </Text>
+          );
+        }
         const prefix = tk.isHtml ? 'HTML · ' : tk.isImage ? '图 · ' : '↗ ';
         const bg = tk.isHtml ? theme.okSoft : theme.codeBg;
         const fg = tk.isHtml ? theme.ok : theme.accent;
@@ -362,7 +412,7 @@ function renderTokens(
               }
             }}
           >
-            {` ${prefix}${tk.label} `}
+            {`\u00A0${prefix}${tk.label}\u00A0`}
           </Text>
         );
       }
@@ -434,12 +484,61 @@ function RichLineWithImages({
   const tokens = parseInlineTokens(text);
   const embeddedImgs: Array<{ alt: string; target: string; speculative?: boolean }> = [];
   collectImages(tokens, embeddedImgs);
+  const actionableFiles: Array<{ label: string; path: string; isHtml: boolean }> = [];
+  collectActionableFiles(tokens, actionableFiles, new Set());
+  const allowSelectable = !hasInteractiveToken(tokens) || Platform.OS === 'ios';
+
+  const lineCtx = actionableFiles.length > 0 ? { ...ctx, hasFilePills: true } : ctx;
 
   return (
     <View style={{ flex: 1, gap: 6 }}>
-      <Text style={[baseStyle, textStyleExtra]} selectable>
-        {renderTokens(tokens, baseStyle, ctx, 'p')}
+      <Text style={[baseStyle, textStyleExtra]} selectable={allowSelectable}>
+        {renderTokens(tokens, baseStyle, lineCtx, 'p')}
       </Text>
+      {actionableFiles.length > 0 && (
+        <View style={styles.fileChipList}>
+          {actionableFiles.map((f, fi) => (
+            <Pressable
+              key={`${f.path}_${fi}`}
+              onPress={() => ctx.openFilePreview(f.path, { title: f.label, taskId: ctx.taskId, baseDir: ctx.baseDir })}
+              style={({ pressed }) => [
+                styles.fileActionPill,
+                {
+                  backgroundColor: f.isHtml ? ctx.theme.okSoft : ctx.theme.accentSoft,
+                  borderColor: f.isHtml ? ctx.theme.okBorder : ctx.theme.accentBorder,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <Ionicons
+                name={f.isHtml ? 'globe-outline' : 'document-text-outline'}
+                size={13}
+                color={f.isHtml ? ctx.theme.ok : ctx.theme.accent}
+              />
+              <Text
+                style={{
+                  color: ctx.theme.text1,
+                  fontSize: 12,
+                  fontWeight: '600',
+                  flexShrink: 1,
+                }}
+                numberOfLines={1}
+              >
+                {f.label}
+              </Text>
+              <Text
+                style={{
+                  color: f.isHtml ? ctx.theme.ok : ctx.theme.accent,
+                  fontSize: 11,
+                  fontWeight: '700',
+                }}
+              >
+                {f.isHtml ? '网页预览' : '预览'}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      )}
       {embeddedImgs.length > 0 && (
         <View style={{ gap: 8 }}>
           {embeddedImgs.map((im, i) => (
@@ -688,17 +787,31 @@ function renderBlockList(
     if (b.type === 'table') {
       const headCellStyle: TextStyle = { color: theme.text1, fontSize: 12.5, lineHeight: 18, fontWeight: '700' };
       const bodyCellStyle: TextStyle = { color: theme.text2, fontSize: 12.5, lineHeight: 19 };
-      const colWidths = computeTableColumnWidths(b.headers, b.rows, getGlobalTypography().fontScale);
+      const rawColWidths = computeTableColumnWidths(b.headers, b.rows, getGlobalTypography().fontScale);
+      const rawTotal = rawColWidths.reduce((a, w) => a + w, 0);
+      const minTableWidth = compact ? 320 : 352;
+      const colWidths =
+        rawTotal > 0 && rawTotal < minTableWidth
+          ? rawColWidths.map((w, i) =>
+              i === rawColWidths.length - 1
+                ? minTableWidth -
+                  rawColWidths
+                    .slice(0, -1)
+                    .reduce((acc, cw) => acc + Math.floor((cw / rawTotal) * minTableWidth), 0)
+                : Math.floor((w / rawTotal) * minTableWidth),
+            )
+          : rawColWidths;
       const totalWidth = colWidths.reduce((a, w) => a + w, 0);
       return (
         <ScrollView
           key={idx}
           horizontal
           nestedScrollEnabled
-          showsHorizontalScrollIndicator={totalWidth > 330}
+          showsHorizontalScrollIndicator={totalWidth > minTableWidth}
+          contentContainerStyle={{ flexGrow: 1 }}
           style={[styles.tableScroll, { borderColor: theme.border, backgroundColor: theme.codeBlockBg }]}
         >
-          <View style={{ width: totalWidth }}>
+          <View style={{ width: totalWidth, minWidth: '100%' }}>
             {/* Header Row — exact synchronized column widths */}
             <View style={[styles.tableRow, { backgroundColor: theme.sub }]}>
               {b.headers.map((h, hi) => (
@@ -749,7 +862,10 @@ function renderBlockList(
                         },
                       ]}
                     >
-                      <Text style={bodyCellStyle} selectable>
+                      <Text
+                        style={bodyCellStyle}
+                        selectable={!hasInteractiveToken(cellTokens) || Platform.OS === 'ios'}
+                      >
                         {renderTokens(cellTokens, bodyCellStyle, ctx, `td_${idx}_${ri}_${ci}`)}
                       </Text>
                       {cellImgs.map((im, ii) => (
@@ -893,5 +1009,20 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 11.5,
     fontWeight: '500',
+  },
+  fileChipList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  fileActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: '100%',
   },
 });

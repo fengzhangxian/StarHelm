@@ -877,8 +877,8 @@ export function stripMarkdownPreview(raw?: string | null): string {
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/^>\s?/gm, '')
     .replace(/^([-*_])\1{2,}$/gm, '')
-    .replace(/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/gm, '')
-    .replace(/^\s*\|(.+)\|\s*$/gm, (_, row) =>
+    .replace(/^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$/gm, '')
+    .replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_, row) =>
       String(row)
         .split('|')
         .map(c => c.trim())

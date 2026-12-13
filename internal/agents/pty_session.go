@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -68,7 +69,7 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		if ef := strings.TrimSpace(spec.Effort); ef != "" {
 			args = append(args, "--effort", ef)
 		}
-		if dirExists(spec.AttachDir) {
+		if dirHasFiles(spec.AttachDir) {
 			args = append(args, "--add-dir", spec.AttachDir)
 		}
 		var disallowed []string
@@ -106,13 +107,14 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		} else if wd := strings.TrimSpace(spec.WorkDir); wd != "" {
 			args = append(args, "-C", wd)
 		}
+		args = append(args, "--no-alt-screen")
 		if m := strings.TrimSpace(spec.Model); m != "" {
 			args = append(args, "-m", m)
 		}
 		if ef := strings.TrimSpace(spec.Effort); ef != "" {
 			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort=%q`, ef))
 		}
-		if dirExists(spec.AttachDir) {
+		if dirHasFiles(spec.AttachDir) {
 			args = append(args, "--add-dir", spec.AttachDir)
 		}
 		switch mode {
@@ -141,7 +143,7 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		if ef := strings.TrimSpace(spec.Effort); ef != "" {
 			args = append(args, "--effort", ef)
 		}
-		if dirExists(spec.AttachDir) {
+		if dirHasFiles(spec.AttachDir) {
 			args = append(args, "--add-dir", spec.AttachDir)
 		}
 		switch mode {
@@ -186,7 +188,7 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		if m := strings.TrimSpace(spec.Model); m != "" {
 			args = append(args, "--model", m)
 		}
-		if dirExists(spec.AttachDir) {
+		if dirHasFiles(spec.AttachDir) {
 			args = append(args, "--add-dir", spec.AttachDir)
 		}
 		switch mode {
@@ -261,6 +263,7 @@ type ptySession struct {
 	lastTurnStartedAt  time.Time
 	optimisticTurnAt   time.Time // non-zero when Tier-1 turnActive was optimistically armed by WriteRaw prior to transcript TurnStarted
 	cancelRequestedAt  time.Time // non-zero when standalone Esc or Ctrl+C was sent while turnActive
+	cancelRetriedEsc   bool      // ensures at most one retry Esc if the CLI missed the first Esc mid-boot
 	turnOutputBytes    int64
 	lastCheckpointSig  string
 	activeCPID         string
@@ -300,16 +303,23 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 	// Synchronously snapshot pre-existing transcript files OR prime resume byte offset BEFORE launching the CLI!
 	tailer.PrepareBeforeStart(resumeID != "")
 
-	proc, err := pty.Start(opts)
-	if err != nil {
-		return nil, fmt.Errorf("启动 %s 原生终端失败: %w", spec.StationID, err)
-	}
-
 	initialPrompt := spec.Prompt
 	if resumeID != "" {
 		initialPrompt = strings.TrimSpace(spec.ResumePrompt)
 	}
 	hasInitialPrompt := strings.TrimSpace(initialPrompt) != ""
+	// Codex CLI on Windows ConPTY (crossterm/ratatui) can drop VT200 bracketed-paste stdin on startup,
+	// whereas passing [PROMPT] as the native positional CLI argument starts the turn reliably at t=0.
+	promptPassedViaArg := false
+	if spec.StationID == domain.StationCodex && hasInitialPrompt && len(initialPrompt) < 12000 {
+		opts.Args = append(opts.Args, initialPrompt)
+		promptPassedViaArg = true
+	}
+
+	proc, err := pty.Start(opts)
+	if err != nil {
+		return nil, fmt.Errorf("启动 %s 原生终端失败: %w", spec.StationID, err)
+	}
 
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s := &ptySession{
@@ -346,6 +356,27 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 
 	if preSID != "" {
 		s.emitEvent(AgentEvent{Kind: EventSessionID, SessionID: preSID})
+	}
+	if promptPassedViaArg {
+		trimmedPrompt := strings.TrimSpace(initialPrompt)
+		s.mu.Lock()
+		s.recordSentUserLocked(trimmedPrompt, launchedAt)
+		s.mu.Unlock()
+		if resumeID == "" {
+			s.emitEvent(AgentEvent{
+				Kind: EventStep,
+				Step: &domain.StepEvent{
+					TaskID:    s.spec.TaskID,
+					RunID:     s.currentRunID(),
+					Timestamp: time.Now().Local().Format("15:04:05"),
+					Kind:      "USER",
+					Title:     truncateMarkdown(trimmedPrompt, 4000),
+					Raw:       trimmedPrompt,
+					CreatedAt: time.Now().UTC(),
+				},
+			})
+		}
+		initialPrompt = ""
 	}
 
 	go s.run(initialPrompt, resumeID != "")
@@ -512,6 +543,7 @@ func (s *ptySession) WriteRaw(data []byte) error {
 			s.rawLineBuf.Reset()
 			if len(data) == 1 && s.turnActive {
 				s.cancelRequestedAt = now
+				s.cancelRetriedEsc = false
 				s.steerGraceUntil = time.Time{}
 				s.steerSubmittedAt = time.Time{}
 				shouldWakeSync = true
@@ -521,6 +553,7 @@ func (s *ptySession) WriteRaw(data []byte) error {
 				s.rawLineBuf.Reset()
 				if s.turnActive {
 					s.cancelRequestedAt = now
+					s.cancelRetriedEsc = false
 					s.steerGraceUntil = time.Time{}
 					s.steerSubmittedAt = time.Time{}
 					shouldWakeSync = true
@@ -731,9 +764,15 @@ func (s *ptySession) sendFormattedPrompt(text string, enter bool) error {
 
 	// Use Bracketed Paste (\x1b[200~...\x1b[201~) for multi-line prompts AND non-slash natural-language prompts
 	// (leaving short interactive answers like y/n/1 and /commands raw) with a safe ConPTY settle delay before \r.
+	// On Windows ConPTY, Codex (crossterm/ratatui) ignores VT200 bracketed paste markers, so send flattened plain UTF-8 text.
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
 	isMultiLine := strings.Contains(normalized, "\n")
-	useBracketed := isMultiLine || (!isSlash && len([]rune(trimmed)) >= 6)
+	isCodexWin := s.spec.StationID == domain.StationCodex && runtime.GOOS == "windows"
+	if isCodexWin && isMultiLine {
+		normalized = strings.Join(strings.Fields(normalized), " ")
+		isMultiLine = false
+	}
+	useBracketed := !isCodexWin && (isMultiLine || (!isSlash && len([]rune(trimmed)) >= 6))
 	if useBracketed && normalized != "" {
 		payload := "\x1b[200~" + normalized + "\x1b[201~"
 		if _, err := s.proc.Write([]byte(payload)); err != nil {
@@ -848,8 +887,20 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 		for {
 			n, err := s.proc.Read(buf)
 			if n > 0 {
+				chunk := buf[:n]
+				// Auto-respond to standard terminal capability/cursor queries (CPR \x1b[6n, OSC 10/11 color queries)
+				// so TUIs like Codex (ratatui/crossterm) never stall on Windows ConPTY waiting for terminal responses.
+				if bytes.Contains(chunk, []byte("\x1b[6n")) {
+					_, _ = s.proc.Write([]byte("\x1b[1;1R"))
+				}
+				if bytes.Contains(chunk, []byte("\x1b]11;?")) {
+					_, _ = s.proc.Write([]byte("\x1b]11;rgb:0d0d/1111/1717\x1b\\"))
+				}
+				if bytes.Contains(chunk, []byte("\x1b]10;?")) {
+					_, _ = s.proc.Write([]byte("\x1b]10;rgb:e6e6/eded/f3f3\x1b\\"))
+				}
 				rawMu.Lock()
-				rawPending = append(rawPending, buf[:n]...)
+				rawPending = append(rawPending, chunk...)
 				big := len(rawPending) >= 16*1024
 				rawMu.Unlock()
 				if big {
@@ -1030,8 +1081,12 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 			}
 			if code != 0 && wasActive {
 				errMsg := fmt.Sprintf("%s 终端已退出（exit code %d）", s.spec.StationID, code)
-				if tail := s.vt.TailLines(3); len(tail) > 0 {
-					errMsg = truncateLine(strings.Join(tail, " | "), 220)
+				if cleanTail := extractCleanTailSummary(s.vt.TailLines(10)); cleanTail != "" {
+					lines := strings.Split(cleanTail, "\n")
+					if len(lines) > 3 {
+						lines = lines[len(lines)-3:]
+					}
+					errMsg = truncateLine(strings.Join(lines, " · "), 220)
 				}
 				s.emitEvent(AgentEvent{Kind: EventFailed, Error: errMsg})
 				return
@@ -1048,13 +1103,14 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 }
 
 func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
-	// Wait until CLI prints its initial prompt/banner and goes quiet for ~450ms (max 7s boot wait).
+	// Wait until CLI prints its initial prompt/banner and goes quiet before pasting initialPrompt.
 	bootStart := time.Now()
-	maxWait := 7 * time.Second
-	if s.spec.StationID == domain.StationClaude || s.spec.StationID == domain.StationAgy {
-		maxWait = 9 * time.Second
+	maxWait := 8 * time.Second
+	if s.spec.StationID == domain.StationClaude || s.spec.StationID == domain.StationAgy || s.spec.StationID == domain.StationCodex {
+		maxWait = 12 * time.Second
 	}
 	sawOutput := false
+	trustAccepts := 0
 	for time.Since(bootStart) < maxWait {
 		if s.isStopped() || !s.IsAlive() {
 			return
@@ -1066,11 +1122,33 @@ func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 		if bytesOut > 0 {
 			sawOutput = true
 		}
-		tail := s.vt.TailLines(8)
-		if sawOutput && (looksLikeInteractivePromptReady(tail) && quietFor >= 350*time.Millisecond) {
+		tail := s.vt.TailLines(16)
+		// Auto-confirm interactive folder/workspace/add-dir trust dialogs (e.g. Claude Code "Do you trust the files in this folder?"
+		// and "--add-dir" confirmation) BEFORE sending the bracketed-paste prompt, otherwise leading ESC cancels and aborts.
+		// Newer Claude Code puts "> No, exit" / "> No, start without it" FIRST, so inspect option order and send Down-Arrow before Enter.
+		if sawOutput && trustAccepts < 3 && looksLikeWorkspaceTrustPrompt(tail) && quietFor >= 250*time.Millisecond {
+			trustAccepts++
+			if workspaceTrustNeedsDownArrow(tail) {
+				_ = s.WriteRaw([]byte("\x1b[B"))
+				time.Sleep(180 * time.Millisecond)
+			}
+			_ = s.WriteRaw([]byte("\r"))
+			s.mu.Lock()
+			s.turnOutputBytes = 0
+			s.mu.Unlock()
+			sawOutput = false
+			bootStart = time.Now()
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		minReadyQuiet := 350 * time.Millisecond
+		if s.spec.StationID == domain.StationCodex {
+			minReadyQuiet = 600 * time.Millisecond
+		}
+		if sawOutput && !looksLikeWorkspaceTrustPrompt(tail) && (looksLikeInteractivePromptReady(tail) && quietFor >= minReadyQuiet) {
 			break
 		}
-		if sawOutput && quietFor >= 1400*time.Millisecond && time.Since(bootStart) >= 1500*time.Millisecond {
+		if sawOutput && !looksLikeWorkspaceTrustPrompt(tail) && quietFor >= 1600*time.Millisecond && time.Since(bootStart) >= 1800*time.Millisecond {
 			break
 		}
 		time.Sleep(150 * time.Millisecond)
@@ -1078,6 +1156,9 @@ func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 	if s.isStopped() || !s.IsAlive() {
 		return
 	}
+	s.mu.Lock()
+	s.turnOutputBytes = 0
+	s.mu.Unlock()
 	_ = s.sendFormattedPrompt(prompt, true)
 	// Suppress duplicate synthetic USER step on resume/rework (SendSteer/ReviewRework already persisted it!).
 	if !isResume {
@@ -1093,6 +1174,28 @@ func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 				CreatedAt: time.Now().UTC(),
 			},
 		})
+	}
+	// Post-send delivery guard: some TUIs (e.g. Codex splash on cold ConPTY) can drop the very first paste
+	// if stdin isn't bound yet. If the screen still shows an idle placeholder prompt with almost no output after sending, retry up to twice.
+	if !isResume {
+		for _, retryWait := range []time.Duration{2400 * time.Millisecond, 3200 * time.Millisecond} {
+			time.Sleep(retryWait)
+			if s.isStopped() || !s.IsAlive() {
+				return
+			}
+			s.mu.Lock()
+			outAfter := s.turnOutputBytes
+			s.mu.Unlock()
+			tailAfter := s.vt.TailLines(16)
+			if outAfter < 80 && looksLikeEmptyIdlePrompt(tailAfter) && !looksLikeSplashLoading(tailAfter) {
+				s.mu.Lock()
+				s.turnOutputBytes = 0
+				s.mu.Unlock()
+				_ = s.sendFormattedPrompt(prompt, true)
+			} else if outAfter >= 80 && !looksLikeEmptyIdlePrompt(tailAfter) {
+				break
+			}
+		}
 	}
 }
 
@@ -1390,19 +1493,29 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		stillActive := s.turnActive
 		waitCP := s.waitingCheckpoint
 		cancelAt := s.cancelRequestedAt
+		cancelRetried := s.cancelRetriedEsc
 		inSteer := !s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil)
 		s.mu.Unlock()
 		if stillActive && !waitCP && !inSteer {
-			cancelRecent := !cancelAt.IsZero() && time.Since(cancelAt) <= 20*time.Second
+			cancelRecent := !cancelAt.IsZero() && time.Since(cancelAt) <= 25*time.Second
+			// If CLI missed the very first Esc during early turn startup, send one retry Esc after 1.5s.
+			if cancelRecent && !cancelRetried && time.Since(cancelAt) >= 1500*time.Millisecond && orcaScreenShowsLiveExecution(tail) {
+				s.mu.Lock()
+				s.cancelRetriedEsc = true
+				s.mu.Unlock()
+				_, _ = s.proc.Write([]byte{0x1b})
+			}
 			interruptedIdle := orcaScreenShowsInterruptedIdle(tail) &&
 				((cancelRecent && quietFor >= 350*time.Millisecond) || (!cancelRecent && turnAge >= 2500*time.Millisecond && quietFor >= 1500*time.Millisecond))
-			quietCancelIdle := cancelRecent && quietFor >= 2500*time.Millisecond && looksLikeTier2IdlePrompt(tail) && !orcaScreenShowsLiveExecution(tail)
+			quietCancelIdle := cancelRecent && quietFor >= 2500*time.Millisecond &&
+				((looksLikeTier2IdlePrompt(tail) && !orcaScreenShowsLiveExecution(tail)) || time.Since(cancelAt) >= 3500*time.Millisecond)
 			if interruptedIdle || quietCancelIdle {
 				s.mu.Lock()
 				if s.turnActive {
 					s.turnActive = false
 					s.optimisticTurnAt = time.Time{}
 					s.cancelRequestedAt = time.Time{}
+					s.cancelRetriedEsc = false
 					s.mu.Unlock()
 					s.persistScreenSnapshot(true)
 					s.emitEvent(AgentEvent{Kind: EventPaused, Phase: "已停止本轮，可继续"})
@@ -1503,16 +1616,16 @@ func (s *ptySession) latestSentUserLocked() string {
 func (s *ptySession) isDuplicateRecentUserStep(title string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a := strings.TrimSpace(title)
+	a := strings.TrimSpace(stripPastedContentTags(title))
 	if a == "" || len(s.recentSentUsers) == 0 {
 		return false
 	}
-	cutoff := time.Now().Add(-20 * time.Second)
+	cutoff := time.Now().Add(-45 * time.Second)
 	for i, it := range s.recentSentUsers {
 		if it.at.Before(cutoff) {
 			continue
 		}
-		b := strings.TrimSpace(it.text)
+		b := strings.TrimSpace(stripPastedContentTags(it.text))
 		if b != "" && (a == b || strings.HasPrefix(b, a) || strings.HasPrefix(a, b)) {
 			s.recentSentUsers = append(s.recentSentUsers[:i], s.recentSentUsers[i+1:]...)
 			return true
@@ -1585,6 +1698,15 @@ func (s *ptySession) persistScreenSnapshot(force bool) {
 			}
 		}
 	}
+	if composed == "" && SupportsTier1Transcript(s.spec.StationID) && !inSlashWindow {
+		// Prevent raw ConPTY TUI boot banners & hard-wrapped lines from flashing before the JSONL transcript binds:
+		// show a clean SSOT-formatted prompt + live dock unless the PTY needs direct user interaction (trust/login/question).
+		if bootScr, bDock, bSafe, ok := composeTier1BootSSOTScreen(s.spec.Prompt, vtPlain); ok {
+			composed = bootScr
+			dockStr = bDock
+			dockSafe = bSafe
+		}
+	}
 	if composed == "" {
 		composed = vtPlain
 	}
@@ -1618,6 +1740,63 @@ func (s *ptySession) persistScreenSnapshot(force bool) {
 	})
 }
 
+func composeTier1BootSSOTScreen(prompt, vtPlain string) (string, string, bool, bool) {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return "", "", false, false
+	}
+	if vtPlain != "" {
+		lines := strings.Split(vtPlain, "\n")
+		if isOrcaTUIPickerScreen(vtPlain) || looksLikeWorkspaceTrustPrompt(lines) {
+			return "", "", false, false
+		}
+		if q := parseOrcaTerminalQuestion(lines, ""); q.HasInteractiveMenu || q.IsApproval {
+			return "", "", false, false
+		}
+		low := strings.ToLower(vtPlain)
+		if strings.Contains(low, "not logged in") || strings.Contains(low, "sign in") || strings.Contains(low, "please run /login") || strings.Contains(low, "api key") {
+			return "", "", false, false
+		}
+	}
+	var pLines []string
+	for i, ln := range strings.Split(prompt, "\n") {
+		if i == 0 {
+			pLines = append(pLines, "> "+strings.TrimRight(ln, "\r"))
+		} else {
+			pLines = append(pLines, "  "+strings.TrimRight(ln, "\r"))
+		}
+	}
+	mainStr := preformatOrcaTranscriptMain(pLines)
+	if mainStr == "" {
+		return "", "", false, false
+	}
+	// Attach only the single-frame live activity spinner/footer dock (never raw TUI boot chrome).
+	var curMain, curFooter []string
+	if vtPlain != "" {
+		curLines := stripOrcaExitedResumeNoticeLines(strings.Split(vtPlain, "\n"))
+		curMain, curFooter = splitOrcaScreenFooter(curLines)
+	}
+	trailingLive := extractOrcaTrailingLiveStatus(curMain)
+	cleanFooter := cleanOrcaSingleFrameFooter(curFooter)
+	tailLines := make([]string, 0, len(trailingLive)+len(cleanFooter)+1)
+	if len(trailingLive) > 0 {
+		tailLines = append(tailLines, "")
+		tailLines = append(tailLines, trailingLive...)
+	}
+	if len(cleanFooter) > 0 {
+		tailLines = append(tailLines, cleanFooter...)
+	}
+	tailStr := formatOrcaTranscriptScreen(tailLines)
+	if tailStr == "" {
+		return mainStr, "", true, true
+	}
+	safe := isDockOnlySafeLines(trailingLive) && isDockOnlySafeLines(cleanFooter)
+	if len(trailingLive) > 0 {
+		return mainStr + "\n\n" + tailStr, tailStr, safe, true
+	}
+	return mainStr + "\n" + tailStr, tailStr, safe, true
+}
+
 func looksLikeTier2IdlePrompt(tail []string) bool {
 	if len(tail) == 0 {
 		return false
@@ -1644,8 +1823,63 @@ func looksLikeTier2IdlePrompt(tail []string) bool {
 	return false
 }
 
-func looksLikeInteractivePromptReady(tail []string) bool {
+func looksLikeWorkspaceTrustPrompt(tail []string) bool {
 	if len(tail) == 0 {
+		return false
+	}
+	joined := strings.ToLower(strings.Join(tail, "\n"))
+	if strings.Contains(joined, "trust the files in this folder") ||
+		strings.Contains(joined, "trust this folder") ||
+		strings.Contains(joined, "yes, i trust") ||
+		strings.Contains(joined, "quick safety check") ||
+		strings.Contains(joined, "no, start without it") ||
+		strings.Contains(joined, "yes, add it") ||
+		strings.Contains(joined, "to add it, press") ||
+		(strings.Contains(joined, "yes, proceed") && strings.Contains(joined, "enter to confirm")) ||
+		(strings.Contains(joined, "enter to confirm") && strings.Contains(joined, "esc to cancel") && (strings.Contains(joined, "trust") || strings.Contains(joined, "safety") || strings.Contains(joined, "proceed"))) {
+		return true
+	}
+	return false
+}
+
+func workspaceTrustNeedsDownArrow(tail []string) bool {
+	noIdx := -1
+	yesIdx := -1
+	for i, raw := range tail {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "" {
+			continue
+		}
+		isNo := strings.Contains(low, "no, exit") || strings.Contains(low, "no, don't") || strings.Contains(low, "no, start without")
+		isYes := strings.Contains(low, "yes, i trust") || strings.Contains(low, "yes, proceed") || strings.Contains(low, "yes, add it")
+		if isNo && noIdx == -1 {
+			noIdx = i
+		}
+		if isYes && yesIdx == -1 {
+			yesIdx = i
+		}
+		// If cursor marker explicitly sits on the No option, we definitely need Down arrow
+		if isNo && (strings.HasPrefix(low, ">") || strings.HasPrefix(low, "❯") || strings.Contains(low, "> no") || strings.Contains(low, "❯ no")) {
+			return true
+		}
+	}
+	return noIdx >= 0 && yesIdx >= 0 && noIdx < yesIdx
+}
+
+var reNumberedMenuPromptLine = regexp.MustCompile(`^[❯>]\s*\d+[.)]\s+`)
+
+func looksLikeSplashLoading(tail []string) bool {
+	for _, raw := range tail {
+		l := strings.ToLower(strings.TrimSpace(raw))
+		if l == "loading" || l == "loading..." || l == "loading…" {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeInteractivePromptReady(tail []string) bool {
+	if len(tail) == 0 || looksLikeWorkspaceTrustPrompt(tail) || looksLikeSplashLoading(tail) {
 		return false
 	}
 	check := tail
@@ -1654,16 +1888,35 @@ func looksLikeInteractivePromptReady(tail []string) bool {
 	}
 	for _, raw := range check {
 		l := strings.TrimSpace(raw)
-		if l == "" {
+		if l == "" || reNumberedMenuPromptLine.MatchString(l) {
 			continue
 		}
-		if l == "❯" || l == ">" || strings.HasPrefix(l, "❯ ") || strings.HasPrefix(l, "> ") ||
+		if l == "❯" || l == ">" || l == "›" || strings.HasPrefix(l, "❯ ") || strings.HasPrefix(l, "> ") || strings.HasPrefix(l, "› ") ||
 			strings.Contains(l, "? for shortcuts") ||
 			strings.Contains(l, "shift+tab") ||
 			strings.Contains(l, "Shift+Tab") ||
 			strings.Contains(l, "Type your message") ||
 			strings.Contains(l, "Ask anything") ||
+			strings.Contains(l, "Ask Codex") ||
 			strings.Contains(l, "ctrl+c to exit") {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeEmptyIdlePrompt(tail []string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	for _, raw := range tail {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			continue
+		}
+		if strings.Contains(l, "Ask Codex to do anything") ||
+			strings.Contains(l, "Type your message") ||
+			strings.Contains(l, "Ask anything") {
 			return true
 		}
 	}
@@ -1674,10 +1927,13 @@ func extractCleanTailSummary(tail []string) string {
 	var kept []string
 	for _, raw := range tail {
 		l := strings.TrimSpace(raw)
+		low := strings.ToLower(l)
 		if l == "" || l == "❯" || l == ">" ||
-			strings.Contains(l, "? for shortcuts") ||
-			strings.Contains(l, "shift+tab") ||
-			strings.Contains(l, "Shift+Tab") ||
+			strings.Contains(low, "? for shortcuts") ||
+			strings.Contains(low, "shift+tab") ||
+			strings.Contains(low, "enter to confirm") ||
+			strings.Contains(low, "esc to cancel") ||
+			strings.Contains(low, "ctrl+c to exit") ||
 			strings.HasPrefix(l, "─") || strings.HasPrefix(l, "═") || strings.HasPrefix(l, "╭") || strings.HasPrefix(l, "╰") {
 			continue
 		}

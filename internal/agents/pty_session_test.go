@@ -445,3 +445,108 @@ func TestPTYConsecutiveUserStepsDeduplicateAndQueuedHold(t *testing.T) {
 		t.Fatalf("expected consumed user step not to deduplicate twice")
 	}
 }
+
+func TestLooksLikeWorkspaceTrustPromptAndPromptReady(t *testing.T) {
+	trustTail := []string{
+		"Quick safety check: Is this a project you created or one you trust?",
+		"❯ 1. Yes, I trust this folder",
+		"  2. No, exit",
+		"Enter to confirm · Esc to cancel",
+	}
+	if !looksLikeWorkspaceTrustPrompt(trustTail) {
+		t.Fatalf("expected Claude folder trust dialog to be recognized")
+	}
+	if workspaceTrustNeedsDownArrow(trustTail) {
+		t.Fatalf("expected Yes-first trust menu NOT to need Down arrow")
+	}
+	noFirstTrustTail := []string{
+		"Claude Code'll be able to read, edit, and execute files here.",
+		"Security guide",
+		"> No, exit",
+		"  Yes, I trust this folder",
+		"Enter to confirm · Esc to cancel",
+	}
+	if !looksLikeWorkspaceTrustPrompt(noFirstTrustTail) {
+		t.Fatalf("expected No-first Claude trust dialog to be recognized")
+	}
+	if !workspaceTrustNeedsDownArrow(noFirstTrustTail) {
+		t.Fatalf("expected No-first Claude trust menu to require Down arrow before Enter")
+	}
+	addDirTrustTail := []string{
+		"Add directory to workspace?",
+		"> No, start without it",
+		"  Yes, add it",
+		"To add it, press ↓ to Yes, then Enter",
+	}
+	if !looksLikeWorkspaceTrustPrompt(addDirTrustTail) {
+		t.Fatalf("expected Claude --add-dir trust dialog to be recognized")
+	}
+	if !workspaceTrustNeedsDownArrow(addDirTrustTail) {
+		t.Fatalf("expected Claude --add-dir trust dialog to require Down arrow before Enter")
+	}
+	if looksLikeInteractivePromptReady(addDirTrustTail) {
+		t.Fatalf("--add-dir trust dialog must NOT be mistaken for ready chat prompt")
+	}
+	if looksLikeInteractivePromptReady(trustTail) {
+		t.Fatalf("folder trust dialog must NOT be mistaken for ready chat prompt")
+	}
+	readyTail := []string{
+		"Claude Code v2.1",
+		"❯ ",
+		"? for shortcuts",
+	}
+	if looksLikeWorkspaceTrustPrompt(readyTail) {
+		t.Fatalf("normal chat prompt must not match trust dialog")
+	}
+	if !looksLikeInteractivePromptReady(readyTail) {
+		t.Fatalf("normal chat prompt must be recognized as ready")
+	}
+	cleaned := extractCleanTailSummary([]string{
+		"Enter to confirm · Esc to cancel",
+		"Claude Code didn't start because this folder isn't trusted.",
+		"? for shortcuts",
+	})
+	if strings.Contains(strings.ToLower(cleaned), "enter to confirm") || !strings.Contains(cleaned, "folder isn't trusted") {
+		t.Fatalf("expected clean tail summary without TUI keyhints, got %q", cleaned)
+	}
+	stripped := stripPastedContentTags("<pasted_content id=\"12b4\">\n请排查 API 网关 504\n</pasted_content id=\"12b4\">")
+	if stripped != "请排查 API 网关 504" {
+		t.Fatalf("expected pasted_content tags stripped cleanly, got %q", stripped)
+	}
+	codexLoadingTail := []string{
+		"  >_ OpenAI Codex (v0.174.0-alpha.17)",
+		"     loading",
+		"› Ask Codex to do anything",
+		"  ? for shortcuts",
+	}
+	if !looksLikeSplashLoading(codexLoadingTail) {
+		t.Fatalf("expected Codex splash loading line to be recognized")
+	}
+	if looksLikeInteractivePromptReady(codexLoadingTail) {
+		t.Fatalf("Codex still showing 'loading' must NOT be treated as prompt-ready")
+	}
+	codexIdleTail := []string{
+		"OpenAI Codex (v0.174.0)",
+		"› Ask Codex to do anything",
+		"  ? for shortcuts",
+	}
+	if !looksLikeInteractivePromptReady(codexIdleTail) {
+		t.Fatalf("expected Codex › Ask Codex prompt to be recognized as ready")
+	}
+	if !looksLikeEmptyIdlePrompt(codexIdleTail) {
+		t.Fatalf("expected Codex idle placeholder prompt to be recognized as empty idle prompt")
+	}
+	if looksLikeEmptyIdlePrompt([]string{"› 分析缓存穿透方案", "正在思考..."}) {
+		t.Fatalf("active prompt with user input must NOT be mistaken for empty idle prompt")
+	}
+	codexMultiTurn := strings.Join([]string{
+		"› 请补充 1 条 watchdog 续期注意事项",
+		"• watchdog 续期须与持锁协程同生命周期。",
+		"Worked for 3s · 10:43",
+		"› Ask Codex to do anything",
+		"  ← for agents · ? for shortcuts",
+	}, "\n")
+	if IsOrcaTUIPickerScreen(codexMultiTurn) {
+		t.Fatalf("multi-turn Codex conversation with two › lines must NOT false-trigger IsOrcaTUIPickerScreen")
+	}
+}

@@ -8,15 +8,14 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
-import { GlassButton, GlassSurface, LiquidBackdrop } from './LiquidGlass';
+import { GlassButton, GlassSpinner, GlassSurface, GlassSwitch, LiquidBackdrop } from './LiquidGlass';
 import { BottomSheet } from './BottomSheet';
 import { MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot } from '../utils/media';
@@ -112,6 +111,7 @@ export function TaskSplitModal({
 }: TaskSplitModalProps) {
   const [mode, setMode] = useState<'requirement' | 'steps'>('requirement');
   const [proposal, setProposal] = useState<SubtaskSplitProposal | null>(null);
+  const insets = useSafeAreaInsets();
   const [items, setItems] = useState<SubtaskSplitItem[]>([]);
   const [extraPrompt, setExtraPrompt] = useState('');
   const [lockedRoles, setLockedRoles] = useState<string[]>([]);
@@ -126,6 +126,7 @@ export function TaskSplitModal({
   const [effort, setEffort] = useState('');
   const [engineOpen, setEngineOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [composerExpanded, setComposerExpanded] = useState(true);
   const [projectRuleKey, setProjectRuleKey] = useState('');
   const [projectRulesDraft, setProjectRulesDraft] = useState('');
   const [files, setFiles] = useState<SplitRefFile[]>([]);
@@ -192,6 +193,7 @@ export function TaskSplitModal({
       setRemovedFilePaths(saved.removedFilePaths);
       setProjectRuleKey(saved.projectRuleKey);
       setProjectRulesDraft(saved.projectRulesDraft);
+      setComposerExpanded(saved.items.length === 0);
     } else {
       const defMode: 'requirement' | 'steps' =
         task.source === 'yunxiao' ? 'requirement' : 'requirement';
@@ -213,6 +215,7 @@ export function TaskSplitModal({
       setProjectRuleKey('');
       setProjectRulesDraft('');
       setYxPreviewState({});
+      setComposerExpanded(true);
     }
 
     setPreparing(true);
@@ -493,6 +496,7 @@ export function TaskSplitModal({
         setProposal(prop);
         setItems(nextItems);
         setYxPreviewState({});
+        if (nextItems.length > 0) setComposerExpanded(false);
         if (prop.projectRuleKey) setProjectRuleKey(prop.projectRuleKey);
         if (!isAiFallback) {
           setHistory(prev => {
@@ -637,12 +641,19 @@ export function TaskSplitModal({
     : members;
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={handleClose}>
+    <Modal
+      visible={visible}
+      statusBarTranslucent
+      navigationBarTranslucent
+      animationType="slide"
+      onRequestClose={handleClose}
+    >
       <LiquidBackdrop theme={theme}>
         <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
           <KeyboardAvoidingView
             style={styles.flex1}
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            behavior="padding"
+            keyboardVerticalOffset={insets.top}
           >
             {/* Header */}
             <View style={[styles.header, { borderBottomColor: theme.border }]}>
@@ -684,7 +695,10 @@ export function TaskSplitModal({
                       }}
                       style={[
                         styles.modeBtn,
-                        active && { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder, borderWidth: StyleSheet.hairlineWidth },
+                        {
+                          backgroundColor: active ? theme.accentSoft : 'transparent',
+                          borderColor: active ? theme.accentBorder : 'transparent',
+                        },
                       ]}
                     >
                       <Text
@@ -775,9 +789,54 @@ export function TaskSplitModal({
                 </View>
               )}
 
-              {/* Composer Card */}
+              {/* Composer Card (auto-collapses once results arrive so subtasks fill viewport) */}
+              {hasResults && !composerExpanded && !loading ? (
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setComposerExpanded(true);
+                  }}
+                  style={[styles.collapsedComposerBar, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                >
+                  <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
+                  <Text style={{ flex: 1, color: theme.text1, fontSize: 12.5, fontWeight: '600' }} numberOfLines={1}>
+                    {history.length > 0 ? `第 ${history.length} 轮` : '已生成方案'} · 追问调整 / 重拆设置
+                  </Text>
+                  <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>展开</Text>
+                  <Ionicons name="chevron-down" size={14} color={theme.accent} />
+                </Pressable>
+              ) : (
               <GlassSurface theme={theme} strong radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
+                  {hasResults && (
+                    <View style={styles.rowBetween}>
+                      <Text style={[styles.lbl, { color: theme.text2 }]}>
+                        {history.length > 0 ? `第 ${history.length} 轮调整设置` : '调整与重拆设置'}
+                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                        <Pressable
+                          disabled={loading}
+                          onPress={() => {
+                            setItems([]);
+                            setHistory([]);
+                            setProposal(prev => (prev ? { ...prev, items: [], rationale: '' } : prev));
+                            setComposerExpanded(true);
+                          }}
+                          hitSlop={6}
+                        >
+                          <Text style={{ color: theme.text3, fontSize: 11.5 }}>清空结果</Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => setComposerExpanded(false)}
+                          hitSlop={6}
+                          style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}
+                        >
+                          <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>收起</Text>
+                          <Ionicons name="chevron-up" size={13} color={theme.accent} />
+                        </Pressable>
+                      </View>
+                    </View>
+                  )}
                   {/* Role Locks */}
                   {isReqMode && (
                     <View style={{ gap: 6 }}>
@@ -996,15 +1055,14 @@ export function TaskSplitModal({
                           <Ionicons name="code-slash-outline" size={14} color={theme.accent} />
                           <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>读代码查证</Text>
                         </View>
-                        <Switch
+                        <GlassSwitch
+                          theme={theme}
                           value={inspectCode}
                           disabled={loading}
                           onValueChange={v => {
                             setInspectCode(v);
                             if (v && !codeInspectReady) setRepoPickerOpen(true);
                           }}
-                          trackColor={{ false: theme.sub, true: theme.accent }}
-                          thumbColor={inspectCode ? theme.accentFg : theme.text3}
                         />
                       </View>
 
@@ -1118,23 +1176,10 @@ export function TaskSplitModal({
                     </View>
                   )}
 
-                  {/* Multi-turn Round History Strip */}
-                  {hasResults && history.length > 0 && (
+                  {/* Multi-turn Round History Strip (only meaningful when >1 rounds exist) */}
+                  {hasResults && history.length > 1 && (
                     <View style={{ gap: 6 }}>
-                      <View style={styles.rowBetween}>
-                        <Text style={[styles.lbl, { color: theme.text3 }]}>调整轮次（点按回退）</Text>
-                        <Pressable
-                          disabled={loading}
-                          onPress={() => {
-                            setItems([]);
-                            setHistory([]);
-                            setProposal(prev => (prev ? { ...prev, items: [], rationale: '' } : prev));
-                          }}
-                          hitSlop={6}
-                        >
-                          <Text style={{ color: theme.text3, fontSize: 11.5 }}>清空结果</Text>
-                        </Pressable>
-                      </View>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>调整轮次（点按回退）</Text>
                       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                         <View style={{ flexDirection: 'row', gap: 6 }}>
                           {history.map((h, hIdx) => {
@@ -1179,8 +1224,12 @@ export function TaskSplitModal({
                     editable={!loading}
                     placeholder={
                       hasResults
-                        ? '输入追问或调整意见，基于当前结果继续修改（如：去掉 APP、合并第 1 和 2 条）'
-                        : '补充拆单要求、接口约定或范围边界（选填）'
+                        ? isReqMode
+                          ? '输入追问或调整意见，基于当前结果继续修改（如：去掉 APP、合并第 1 和 2 条）'
+                          : '输入调整意见，基于当前步骤继续细化（如：拆细验证步骤、合并第 1 和 2 步）'
+                        : isReqMode
+                          ? '补充拆单要求、接口约定或范围边界（选填）'
+                          : '补充执行约束、排查重点或验收目标（选填）'
                     }
                     placeholderTextColor={theme.text3}
                   />
@@ -1306,7 +1355,7 @@ export function TaskSplitModal({
                     variant={hasResults ? 'glass' : 'primary'}
                     size="md"
                     icon="sparkles"
-                    disabled={loading}
+                    disabled={loading || (hasResults && !extraPrompt.trim())}
                     label={
                       loading
                         ? inspectCode
@@ -1316,29 +1365,36 @@ export function TaskSplitModal({
                           ? lockedItemCount > 0
                             ? `追问调整（保留 ${lockedItemCount} 条锁定）`
                             : '追问调整'
-                          : '开始 AI 拆单'
+                          : isReqMode
+                            ? '开始 AI 拆单'
+                            : '开始 AI 拆解步骤'
                     }
                     onPress={() => void runSplit(true, false)}
                   />
                 </View>
               </GlassSurface>
+              )}
 
               {/* Loading / Empty / Proposal Results */}
               {loading ? (
                 <GlassSurface theme={theme} radius={RADIUS.lg}>
                   <View style={styles.loadingBox}>
-                    <ActivityIndicator size="small" color={theme.accent} />
-                    <Text style={{ color: theme.text2, fontSize: 13, marginTop: 8 }}>
+                    <GlassSpinner theme={theme} size={30} />
+                    <Text style={{ color: theme.text2, fontSize: 13, marginTop: 12 }}>
                       {inspectCode
                         ? '正在只读核查本地代码与附件并生成拆单方案…'
-                        : '正在分析需求涉及的端、边界与验收要点…'}
+                        : isReqMode
+                          ? '正在分析需求涉及的端、边界与验收要点…'
+                          : '正在拆解执行步骤与验收要点…'}
                     </Text>
                   </View>
                 </GlassSurface>
               ) : !hasResults ? (
                 <View style={[styles.emptyBox, { borderColor: theme.border }]}>
                   <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
-                    补充说明、附图或锁定涉及端后点「开始 AI 拆单」生成方案，也可点底部「+ 子任务」手动填写。
+                    {isReqMode
+                      ? '补充说明、附图或锁定涉及端后点「开始 AI 拆单」生成方案，也可点底部「+ 子任务」手动填写。'
+                      : '补充执行要求或附图后点「开始 AI 拆解步骤」生成可执行子步骤，也可点底部「+ 子任务」手动填写。'}
                   </Text>
                 </View>
               ) : (
@@ -1771,7 +1827,16 @@ export function TaskSplitModal({
             </ScrollView>
 
             {/* Pinned Footer Bar (solid surface prevents scrolled cards bleeding underneath) */}
-            <View style={[styles.footer, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
+            <View
+              style={[
+                styles.footer,
+                {
+                  borderTopColor: theme.border,
+                  backgroundColor: theme.bg,
+                  paddingBottom: Math.max(insets.bottom, 16) + 8,
+                },
+              ]}
+            >
               {stats.summaryHint ? (
                 <Text
                   style={{
@@ -2041,6 +2106,7 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingVertical: 7,
     borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2083,6 +2149,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 8,
     borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  collapsedComposerBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: RADIUS.lg,
     borderWidth: StyleSheet.hairlineWidth,
   },
   subPanel: {
@@ -2141,9 +2216,9 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.sm,
     paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 14,
-    fontWeight: '600',
+    paddingVertical: 8.5,
+    fontSize: 14.5,
+    fontWeight: '700',
   },
   checkRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   descInput: {

@@ -472,12 +472,14 @@ export class ConnectClient {
     return await raceList(merged);
   }
 
-  public async connect(): Promise<ActiveSession> {
+  public async connect(opts?: { silent?: boolean }): Promise<ActiveSession> {
     this.stopped = false;
     if (this.connectingPromise) return this.connectingPromise;
 
     this.connectingPromise = (async () => {
-      this.setStatus({ ...this.status, state: 'connecting', error: undefined });
+      if (!(opts?.silent && this.status.state === 'offline')) {
+        this.setStatus({ ...this.status, state: 'connecting', error: undefined });
+      }
       try {
         const { route, latencyMs } = await this.selectBestRoute();
         const sess = await this.performHandshake(route);
@@ -828,7 +830,7 @@ export class ConnectClient {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.stopped) {
-        this.connect().catch(() => {});
+        this.connect({ silent: true }).catch(() => {});
       }
     }, 3000);
   }

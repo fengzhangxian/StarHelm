@@ -9,7 +9,6 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
   View,
@@ -17,7 +16,7 @@ import {
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import { GlassButton, GlassSurface, StarHelmLogo } from '../components/LiquidGlass';
+import { GlassButton, GlassSurface, GlassSwitch, StarHelmLogo } from '../components/LiquidGlass';
 import { triggerLocalAlertNotification } from '../push/notifications';
 import {
   DARK_THEME_LIST,
@@ -67,6 +66,7 @@ interface SettingsScreenProps {
   onUpdateNotifPrefs: (p: NotificationPrefs) => void;
   onUnbindHost: (hostId: string) => void;
   onReconnect: () => void;
+  onSubpageChange?: (inSubpage: boolean) => void;
 }
 
 interface SearchableSettingItem {
@@ -365,6 +365,7 @@ export function SettingsScreen({
   onUpdateNotifPrefs,
   onUnbindHost,
   onReconnect,
+  onSubpageChange,
 }: SettingsScreenProps) {
   const [activeSubpage, setActiveSubpage] = useState<SettingsSubpage | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -378,8 +379,9 @@ export function SettingsScreen({
     setRelayDraft(activeHost?.relayUrl || '');
   }, [activeHost?.hostId, activeHost?.relayUrl]);
 
-  // Smooth horizontal slide-in whenever entering a subpage
+  // Sync subpage visibility to root tab dock & smoothly slide in
   useEffect(() => {
+    onSubpageChange?.(activeSubpage !== null);
     if (!activeSubpage) return;
     subAnim.setValue(0);
     Animated.timing(subAnim, {
@@ -388,7 +390,11 @@ export function SettingsScreen({
       easing: Easing.out(Easing.cubic),
       useNativeDriver: true,
     }).start();
-  }, [activeSubpage, subAnim]);
+  }, [activeSubpage, subAnim, onSubpageChange]);
+
+  useEffect(() => {
+    return () => onSubpageChange?.(false);
+  }, [onSubpageChange]);
 
   // Android hardware back returns to Settings home first instead of leaving the app
   useEffect(() => {
@@ -507,7 +513,7 @@ export function SettingsScreen({
           </View>
         </View>
 
-        <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        <ScrollView contentContainerStyle={[styles.body, { paddingBottom: 32 }]} showsVerticalScrollIndicator={false}>
           {activeSubpage === 'connection' && (
             <>
               <GlassSurface theme={theme} radius={RADIUS.lg}>
@@ -598,31 +604,28 @@ export function SettingsScreen({
                 <View style={styles.cardInnerCompact}>
                   <View style={[styles.swRowItem, { borderBottomColor: theme.border }]}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>检查点待审批提醒</Text>
-                    <Switch
+                    <GlassSwitch
+                      theme={theme}
                       value={notifPrefs.notifyCheckpoint}
                       onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyCheckpoint: v })}
-                      trackColor={{ false: theme.sub, true: theme.accent }}
-                      thumbColor={notifPrefs.notifyCheckpoint ? theme.accentFg : theme.text3}
                     />
                   </View>
 
                   <View style={[styles.swRowItem, { borderBottomColor: theme.border }]}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>任务完成 / 失败提醒</Text>
-                    <Switch
+                    <GlassSwitch
+                      theme={theme}
                       value={notifPrefs.notifyDone}
                       onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyDone: v })}
-                      trackColor={{ false: theme.sub, true: theme.accent }}
-                      thumbColor={notifPrefs.notifyDone ? theme.accentFg : theme.text3}
                     />
                   </View>
 
                   <View style={styles.swRowItemLast}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>代码评审待确认提醒</Text>
-                    <Switch
+                    <GlassSwitch
+                      theme={theme}
                       value={notifPrefs.notifyCodeReview}
                       onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, notifyCodeReview: v })}
-                      trackColor={{ false: theme.sub, true: theme.accent }}
-                      thumbColor={notifPrefs.notifyCodeReview ? theme.accentFg : theme.text3}
                     />
                   </View>
                 </View>
@@ -633,21 +636,19 @@ export function SettingsScreen({
                 <View style={styles.cardInner}>
                   <View style={styles.swRow}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>通知提示音</Text>
-                    <Switch
+                    <GlassSwitch
+                      theme={theme}
                       value={notifPrefs.soundEnabled !== false}
                       onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, soundEnabled: v })}
-                      trackColor={{ false: theme.sub, true: theme.accent }}
-                      thumbColor={notifPrefs.soundEnabled !== false ? theme.accentFg : theme.text3}
                     />
                   </View>
 
                   <View style={styles.swRow}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>震动与触觉提醒</Text>
-                    <Switch
+                    <GlassSwitch
+                      theme={theme}
                       value={notifPrefs.vibrateEnabled !== false}
                       onValueChange={v => onUpdateNotifPrefs({ ...notifPrefs, vibrateEnabled: v })}
-                      trackColor={{ false: theme.sub, true: theme.accent }}
-                      thumbColor={notifPrefs.vibrateEnabled !== false ? theme.accentFg : theme.text3}
                     />
                   </View>
 
@@ -670,25 +671,28 @@ export function SettingsScreen({
                       placeholder="08:00"
                       placeholderTextColor={theme.text3}
                     />
-                    <GlassButton
-                      theme={theme}
-                      variant="glass"
-                      size="sm"
-                      icon="notifications-outline"
-                      label="测试提醒"
-                      onPress={async () => {
-                        const ok = await triggerLocalAlertNotification({
-                          title: '星舵测试提醒',
-                          body: '通知横幅、提示音与震动已正常工作',
-                          prefs: notifPrefs,
-                          ignoreDnd: true,
-                        });
-                        if (!ok) {
-                          Alert.alert('未获得通知权限', '请在系统设置中允许星舵发送通知与提示音。');
-                        }
-                      }}
-                    />
                   </View>
+
+                  <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
+
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="md"
+                    icon="notifications-outline"
+                    label="发送一条测试提醒"
+                    onPress={async () => {
+                      const ok = await triggerLocalAlertNotification({
+                        title: '星舵测试提醒',
+                        body: '通知横幅、提示音与震动已正常工作',
+                        prefs: notifPrefs,
+                        ignoreDnd: true,
+                      });
+                      if (!ok) {
+                        Alert.alert('未获得通知权限', '请在系统设置中允许星舵发送通知与提示音。');
+                      }
+                    }}
+                  />
                 </View>
               </GlassSurface>
             </>
@@ -726,9 +730,11 @@ export function SettingsScreen({
                     跟随系统自动切换
                   </Text>
                   <Text style={{ color: theme.text3, fontSize: 11.5 }}>星曜曜黑 / 晨雾琉璃</Text>
-                  {themePref === 'system' && (
-                    <Ionicons name="checkmark-circle" size={16} color={theme.accent} />
-                  )}
+                  <Ionicons
+                    name={themePref === 'system' ? 'checkmark-circle' : 'ellipse-outline'}
+                    size={17}
+                    color={themePref === 'system' ? theme.accent : theme.text3}
+                  />
                 </Pressable>
 
                 <View style={styles.themeGroup}>
@@ -855,10 +861,9 @@ export function SettingsScreen({
                         }}
                         style={[
                           styles.segPill,
-                          active && {
-                            backgroundColor: theme.accentSoft,
-                            borderColor: theme.accentBorder,
-                            borderWidth: StyleSheet.hairlineWidth,
+                          {
+                            backgroundColor: active ? theme.accentSoft : 'transparent',
+                            borderColor: active ? theme.accentBorder : 'transparent',
                           },
                         ]}
                       >
@@ -870,6 +875,8 @@ export function SettingsScreen({
                             fontWeight: active ? '700' : '500',
                           }}
                           numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.85}
                         >
                           {sc.label}
                         </Text>
@@ -880,7 +887,7 @@ export function SettingsScreen({
 
                 <View style={[styles.typoPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                   <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '700', lineHeight: 20 }}>
-                    排查 OONA 生产包刷不出新帖子
+                    排查生产环境接口超时并验证修复
                   </Text>
                   <Text style={{ color: theme.text2, fontSize: 12.5, lineHeight: 19, marginTop: 3 }}>
                     中文、English 与{' '}
@@ -916,11 +923,10 @@ export function SettingsScreen({
 
                 <View style={styles.swRow}>
                   <Text style={[styles.swLbl, { color: theme.text1 }]}>启动时自动检测更新</Text>
-                  <Switch
+                  <GlassSwitch
+                    theme={theme}
                     value={updatePrefs.autoCheck}
                     onValueChange={v => onChangeUpdatePrefs({ ...updatePrefs, autoCheck: v })}
-                    trackColor={{ false: theme.sub, true: theme.accent }}
-                    thumbColor={updatePrefs.autoCheck ? theme.accentFg : theme.text3}
                   />
                 </View>
 
@@ -1190,8 +1196,8 @@ export function SettingsScreen({
                   <MenuRow
                     theme={theme}
                     icon="shield-checkmark-outline"
-                    iconBg={updateInfo?.hasUpdate ? theme.accentSoft : theme.sub}
-                    iconColor={updateInfo?.hasUpdate ? theme.accent : theme.text2}
+                    iconBg={updateInfo?.hasUpdate ? theme.accentSoft : theme.okSoft}
+                    iconColor={updateInfo?.hasUpdate ? theme.accent : theme.ok}
                     title="软件更新与关于"
                     value={`v${installed.version}`}
                     badgeText={updateInfo?.hasUpdate ? `新版本 v${updateInfo.latestVersion}` : undefined}
@@ -1210,9 +1216,12 @@ export function SettingsScreen({
 const styles = StyleSheet.create({
   root: { flex: 1 },
   header: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 18,
     paddingTop: 12,
-    paddingBottom: 10,
+    paddingBottom: 12,
+    minHeight: 59,
   },
   title: { fontSize: 22, fontWeight: '700', letterSpacing: -0.4 },
   searchWrap: {
@@ -1253,7 +1262,7 @@ const styles = StyleSheet.create({
   subHeaderRight: {
     flexShrink: 0,
   },
-  body: { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 108, gap: 14 },
+  body: { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 132, gap: 14 },
   hostHeroRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1363,8 +1372,8 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
   },
   curThemeBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -1486,12 +1495,12 @@ const styles = StyleSheet.create({
   swLbl: { fontSize: 14, fontWeight: '500' },
   dndRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   dndInput: {
-    width: 88,
+    flex: 1,
     borderWidth: 1,
     borderRadius: RADIUS.md,
     paddingHorizontal: 10,
-    height: 36,
-    fontSize: 13,
+    height: 38,
+    fontSize: 13.5,
     textAlign: 'center',
   },
   segTrack: {
@@ -1504,7 +1513,9 @@ const styles = StyleSheet.create({
   segPill: {
     flex: 1,
     height: 36,
+    paddingHorizontal: 2,
     borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },

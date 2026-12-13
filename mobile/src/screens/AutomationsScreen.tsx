@@ -1,0 +1,900 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  Alert,
+  FlatList,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import * as Haptics from 'expo-haptics';
+import { Ionicons } from '@expo/vector-icons';
+import { BottomSheet } from '../components/BottomSheet';
+import { AutomationEditorModal } from '../components/AutomationEditorModal';
+import { GlassButton, GlassSpinner, GlassSurface, GlassSwitch } from '../components/LiquidGlass';
+import { MarkdownView } from '../components/MarkdownView';
+import {
+  CALLBACK_KIND_LABEL,
+  TRIGGER_REASON_LABEL,
+  formatAutoTime,
+  formatAutoTriggerSummary,
+  formatStationLabel,
+} from '../utils/automationHelpers';
+import { RADIUS, type ThemePalette } from '../theme';
+import type {
+  AutomationCallback,
+  AutomationCallbackResult,
+  AutomationRule,
+  AutomationRun,
+  AutomationTemplate,
+  MobileStationOption,
+  RepoEntry,
+} from '../types';
+
+export interface AutomationsScreenProps {
+  theme: ThemePalette;
+  rules: AutomationRule[];
+  runs: AutomationRun[];
+  templates: AutomationTemplate[];
+  stations: MobileStationOption[];
+  repos: RepoEntry[];
+  dingTalkSuggestions: string[];
+  online: boolean;
+  refreshing: boolean;
+  unsupportedByHost?: boolean;
+  onRefresh: () => void;
+  onSaveRule: (rule: AutomationRule) => Promise<AutomationRule>;
+  onDeleteRule: (id: string) => Promise<void>;
+  onToggleRule: (id: string, enabled: boolean) => Promise<void>;
+  onRunRuleNow: (id: string) => Promise<void>;
+  onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
+  onJumpToTask: (taskId: string) => void;
+}
+
+type AutoTab = 'rules' | 'runs';
+
+export function AutomationsScreen({
+  theme,
+  rules,
+  runs,
+  templates,
+  stations,
+  repos,
+  dingTalkSuggestions,
+  online,
+  refreshing,
+  unsupportedByHost = false,
+  onRefresh,
+  onSaveRule,
+  onDeleteRule,
+  onToggleRule,
+  onRunRuleNow,
+  onTestCallback,
+  onJumpToTask,
+}: AutomationsScreenProps) {
+  const [subTab, setSubTab] = useState<AutoTab>('rules');
+  const [runsRuleFilter, setRunsRuleFilter] = useState<string>('all');
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingRule, setEditingRule] = useState<AutomationRule | null>(null);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
+  const [enablingTplId, setEnablingTplId] = useState<string | null>(null);
+
+  const rulesListRef = useRef<FlatList<AutomationRule> | null>(null);
+  const runsListRef = useRef<FlatList<AutomationRun> | null>(null);
+
+  const enabledCount = useMemo(() => rules.filter(r => r.enabled).length, [rules]);
+  const runningCount = useMemo(
+    () => runs.filter(r => r.status === 'running').length,
+    [runs],
+  );
+
+  const filteredRuns = useMemo(() => {
+    if (runsRuleFilter === 'all') return runs;
+    return runs.filter(r => r.automationId === runsRuleFilter);
+  }, [runs, runsRuleFilter]);
+
+  const stationNameMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const s of stations) m.set(s.id, s.name);
+    return m;
+  }, [stations]);
+
+  const handleOpenNew = () => {
+    Haptics.selectionAsync().catch(() => {});
+    setEditingRule(null);
+    setEditorOpen(true);
+  };
+
+  const handleOpenEdit = (rule: AutomationRule) => {
+    Haptics.selectionAsync().catch(() => {});
+    setEditingRule(rule);
+    setEditorOpen(true);
+  };
+
+  const handleToggle = async (rule: AutomationRule, nextEnabled: boolean) => {
+    if (!online || busyRuleId) return;
+    setBusyRuleId(rule.id);
+    try {
+      await onToggleRule(rule.id, nextEnabled);
+    } catch (e) {
+      Alert.alert('切换状态失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyRuleId(null);
+    }
+  };
+
+  const handleRunNow = async (rule: AutomationRule) => {
+    if (!online || busyRuleId) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    setBusyRuleId(rule.id);
+    try {
+      await onRunRuleNow(rule.id);
+      setRunsRuleFilter(rule.id);
+      setSubTab('runs');
+    } catch (e) {
+      Alert.alert('立即运行失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyRuleId(null);
+    }
+  };
+
+  const handleEnableTemplate = async (tpl: AutomationTemplate) => {
+    if (!online || enablingTplId) return;
+    setEnablingTplId(tpl.id);
+    try {
+      const rule: AutomationRule = {
+        ...tpl.rule,
+        id: '',
+        enabled: true,
+      };
+      await onSaveRule(rule);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      setTemplatesOpen(false);
+    } catch (e) {
+      Alert.alert('启用模板失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setEnablingTplId(null);
+    }
+  };
+
+  const handleLoadTemplateToEditor = (tpl: AutomationTemplate) => {
+    Haptics.selectionAsync().catch(() => {});
+    setTemplatesOpen(false);
+    setEditingRule({
+      ...tpl.rule,
+      id: '',
+    });
+    setEditorOpen(true);
+  };
+
+  return (
+    <View style={styles.root}>
+      {/* Top Header (aligned with CodeReviewScreen & SettingsScreen) */}
+      <View style={styles.header}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+          <Text style={[styles.title, { color: theme.text1 }]}>自动化</Text>
+          {rules.length > 0 && (
+            <View style={[styles.countPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
+                {enabledCount}/{rules.length} 启用
+              </Text>
+            </View>
+          )}
+        </View>
+
+        <View style={styles.acts}>
+          <Pressable
+            disabled={!online || unsupportedByHost}
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setTemplatesOpen(true);
+            }}
+            style={{ opacity: online && !unsupportedByHost ? 1 : 0.45 }}
+          >
+            <GlassSurface theme={theme} radius={RADIUS.pill}>
+              <View style={styles.pillInner}>
+                <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
+                <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>模板</Text>
+              </View>
+            </GlassSurface>
+          </Pressable>
+
+          <GlassButton
+            theme={theme}
+            variant="primary"
+            size="sm"
+            icon="add"
+            label="新建"
+            disabled={!online || unsupportedByHost}
+            onPress={handleOpenNew}
+          />
+        </View>
+      </View>
+
+      {/* Graceful notice when connected desktop host predates mobile automation RPCs */}
+      {unsupportedByHost && (
+        <View style={{ paddingHorizontal: 14, marginBottom: 10 }}>
+          <GlassSurface theme={theme} radius={RADIUS.lg} style={{ borderColor: theme.warnBorder }}>
+            <View style={styles.warnBanner}>
+              <Ionicons name="information-circle-outline" size={18} color={theme.warn} />
+              <Text style={{ flex: 1, color: theme.text2, fontSize: 12.5, lineHeight: 18 }}>
+                当前连接的桌面端版本暂未开放移动端自动化接口，更新桌面端后即可同步、编辑并触发自动化规则。
+              </Text>
+            </View>
+          </GlassSurface>
+        </View>
+      )}
+
+      {/* Segmented Switcher: Rules | Execution Runs (Android Fabric corner-safe) */}
+      <View style={styles.segWrap}>
+        <View style={[styles.segTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+          {(
+            [
+              ['rules', `规则列表 (${rules.length})`],
+              ['runs', `执行记录 (${runs.length})${runningCount > 0 ? ' · 运行中' : ''}`],
+            ] as Array<[AutoTab, string]>
+          ).map(([k, lbl]) => {
+            const active = subTab === k;
+            return (
+              <Pressable
+                key={k}
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  setSubTab(k);
+                  if (k === 'rules') rulesListRef.current?.scrollToOffset({ offset: 0, animated: false });
+                  else runsListRef.current?.scrollToOffset({ offset: 0, animated: false });
+                }}
+                style={[
+                  styles.segBtn,
+                  {
+                    backgroundColor: active ? theme.accentSoft : 'transparent',
+                    borderColor: active ? theme.accentBorder : 'transparent',
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: active ? theme.accent : theme.text3,
+                    fontSize: 12.5,
+                    fontWeight: active ? '700' : '600',
+                  }}
+                  numberOfLines={1}
+                >
+                  {lbl}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {/* TAB 1: Rules List */}
+      {subTab === 'rules' ? (
+        <FlatList
+          ref={rulesListRef}
+          data={rules}
+          keyExtractor={r => r.id}
+          contentContainerStyle={styles.list}
+          showsVerticalScrollIndicator={false}
+          initialNumToRender={10}
+          maxToRenderPerBatch={10}
+          windowSize={7}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={onRefresh}
+              tintColor={theme.accent}
+              colors={[theme.accent]}
+              progressBackgroundColor={theme.glassBgStrong}
+            />
+          }
+          ListEmptyComponent={
+            <GlassSurface theme={theme} radius={RADIUS.lg} style={styles.emptyCard}>
+              <View style={styles.emptyInner}>
+                <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                  <Ionicons name="flash-outline" size={24} color={theme.accent} />
+                </View>
+                <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>
+                  还没有自动化规则
+                </Text>
+                <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
+                  设定定时或事件触发，让智能体自动巡检、汇总周报并回调钉钉或 Webhook
+                </Text>
+                {!unsupportedByHost && (
+                  <View style={styles.emptyBtns}>
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="sm"
+                      icon="sparkles-outline"
+                      label="从预设模板启用"
+                      disabled={!online}
+                      onPress={() => setTemplatesOpen(true)}
+                    />
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="sm"
+                      icon="add"
+                      label="新建规则"
+                      disabled={!online}
+                      onPress={handleOpenNew}
+                    />
+                  </View>
+                )}
+              </View>
+            </GlassSurface>
+          }
+          renderItem={({ item: rule }) => {
+            const isRunning = rule.lastStatus === 'running';
+            const isFailed = rule.lastStatus === 'failed';
+            const dotColor = isRunning
+              ? theme.accent
+              : isFailed
+                ? theme.err
+                : rule.enabled
+                  ? theme.ok
+                  : theme.text3;
+            const stLabel = formatStationLabel(rule.stationId, stationNameMap);
+            const cbCount = (rule.callbacks || []).filter(c => c.enabled !== false).length;
+            const isBusy = busyRuleId === rule.id;
+
+            return (
+              <Pressable
+                onPress={() => handleOpenEdit(rule)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.88 : 1 }]}
+              >
+                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                  <View style={styles.cardInner}>
+                    {/* Row 1: Status dot + Name + GlassSwitch */}
+                    <View style={styles.cardTop}>
+                      <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+                      <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={1}>
+                        {rule.name}
+                      </Text>
+                      <GlassSwitch
+                        theme={theme}
+                        value={Boolean(rule.enabled)}
+                        disabled={!online || isBusy || unsupportedByHost}
+                        onValueChange={next => void handleToggle(rule, next)}
+                      />
+                    </View>
+
+                    {/* Row 2: Trigger & Station Metadata Chips */}
+                    <View style={styles.chipRow}>
+                      <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
+                        <Ionicons name="time-outline" size={11.5} color={theme.accent} />
+                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                          {formatAutoTriggerSummary(rule.trigger)}
+                        </Text>
+                      </View>
+                      <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                        <Ionicons name="hardware-chip-outline" size={11.5} color={theme.text3} />
+                        <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '500' }} numberOfLines={1}>
+                          {stLabel}
+                          {rule.model ? ` · ${rule.model}` : ''}
+                        </Text>
+                      </View>
+                      {cbCount > 0 && (
+                        <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                          <Ionicons name="notifications-outline" size={11} color={theme.text3} />
+                          <Text style={{ color: theme.text3, fontSize: 11 }}>{cbCount} 回调</Text>
+                        </View>
+                      )}
+                    </View>
+
+                    {/* Row 3: Description or Prompt excerpt */}
+                    {(rule.description || rule.prompt) ? (
+                      <Text style={[styles.excerpt, { color: theme.text2 }]} numberOfLines={2}>
+                        {rule.description || rule.prompt}
+                      </Text>
+                    ) : null}
+
+                    {/* Row 4: Next schedule / Run stats + 1-tap Run Now */}
+                    <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
+                      <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
+                        {isRunning
+                          ? '正在执行中…'
+                          : rule.nextRunAt
+                            ? `下次：${formatAutoTime(rule.nextRunAt)}`
+                            : rule.runCount
+                              ? `已运行 ${rule.runCount} 次`
+                              : '等待手动或事件触发'}
+                      </Text>
+
+                      <Pressable
+                        disabled={!online || isBusy || unsupportedByHost}
+                        onPress={e => {
+                          e.stopPropagation();
+                          void handleRunNow(rule);
+                        }}
+                        style={[
+                          styles.runPill,
+                          {
+                            backgroundColor: theme.accentSoft,
+                            borderColor: theme.accentBorder,
+                            opacity: online && !isBusy ? 1 : 0.45,
+                          },
+                        ]}
+                        hitSlop={6}
+                      >
+                        {isBusy ? (
+                          <GlassSpinner theme={theme} size={13} />
+                        ) : (
+                          <Ionicons name="play" size={11.5} color={theme.accent} />
+                        )}
+                        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                          {isBusy ? '启动中' : '立即运行'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                </GlassSurface>
+              </Pressable>
+            );
+          }}
+        />
+      ) : (
+        /* TAB 2: Execution Runs */
+        <View style={styles.flex1}>
+          {rules.length > 0 && (
+            <View style={styles.filterBar}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterScroll}>
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setRunsRuleFilter('all');
+                  }}
+                  style={[
+                    styles.filterChip,
+                    {
+                      backgroundColor: runsRuleFilter === 'all' ? theme.accentSoft : theme.sub,
+                      borderColor: runsRuleFilter === 'all' ? theme.accent : theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: runsRuleFilter === 'all' ? theme.accent : theme.text2,
+                      fontSize: 12,
+                      fontWeight: runsRuleFilter === 'all' ? '700' : '500',
+                    }}
+                  >
+                    全部记录 ({runs.length})
+                  </Text>
+                </Pressable>
+                {rules.map(r => {
+                  const active = runsRuleFilter === r.id;
+                  return (
+                    <Pressable
+                      key={r.id}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setRunsRuleFilter(r.id);
+                      }}
+                      style={[
+                        styles.filterChip,
+                        {
+                          backgroundColor: active ? theme.accentSoft : theme.sub,
+                          borderColor: active ? theme.accent : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.accent : theme.text2,
+                          fontSize: 12,
+                          fontWeight: active ? '700' : '500',
+                        }}
+                        numberOfLines={1}
+                      >
+                        {r.name}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          )}
+
+          <FlatList
+            ref={runsListRef}
+            data={filteredRuns}
+            keyExtractor={r => r.id}
+            contentContainerStyle={styles.list}
+            showsVerticalScrollIndicator={false}
+            initialNumToRender={10}
+            maxToRenderPerBatch={10}
+            windowSize={7}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={onRefresh}
+                tintColor={theme.accent}
+                colors={[theme.accent]}
+                progressBackgroundColor={theme.glassBgStrong}
+              />
+            }
+            ListEmptyComponent={
+              <GlassSurface theme={theme} radius={RADIUS.lg} style={styles.emptyCard}>
+                <View style={styles.emptyInner}>
+                  <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                    <Ionicons name="receipt-outline" size={24} color={theme.text3} />
+                  </View>
+                  <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>暂无执行记录</Text>
+                  <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
+                    点击规则上的「立即运行」或等待定时触发后，这里会展示执行摘要、任务终端入口和回调送达结果
+                  </Text>
+                </View>
+              </GlassSurface>
+            }
+            renderItem={({ item: run }) => {
+              const isOk = run.status === 'completed';
+              const isErr = run.status === 'failed';
+              const isRun = run.status === 'running';
+              const stBg = isOk ? theme.okSoft : isErr ? theme.errSoft : theme.accentSoft;
+              const stFg = isOk ? theme.ok : isErr ? theme.err : theme.accent;
+              const stLbl = isOk ? '已完成' : isErr ? '失败' : '执行中';
+              const cbs = run.callbackResults || [];
+
+              return (
+                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                  <View style={styles.cardInner}>
+                    <View style={styles.cardTop}>
+                      <View style={[styles.badge, { backgroundColor: stBg }]}>
+                        {isRun && <GlassSpinner theme={theme} size={11} />}
+                        <Text style={{ color: stFg, fontSize: 11.5, fontWeight: '700' }}>{stLbl}</Text>
+                      </View>
+                      <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={1}>
+                        {run.automationName || run.automationId}
+                      </Text>
+                    </View>
+
+                    <View style={styles.chipRow}>
+                      <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                        <Text style={{ color: theme.text2, fontSize: 11 }}>
+                          {TRIGGER_REASON_LABEL[run.triggerReason] || run.triggerReason || '手动触发'}
+                        </Text>
+                      </View>
+                      <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                        {formatAutoTime(run.startedAt)}
+                        {run.durationSec ? ` · 耗时 ${run.durationSec}s` : ''}
+                      </Text>
+                    </View>
+
+                    {run.summary ? (
+                      <View style={[styles.runSummaryBox, { borderTopColor: theme.border }]}>
+                        <MarkdownView theme={theme} content={run.summary} compact taskId={run.taskId} />
+                      </View>
+                    ) : null}
+
+                    {run.error ? (
+                      <View style={[styles.errBox, { backgroundColor: theme.errSoft, borderColor: theme.errBorder }]}>
+                        <Text style={{ color: theme.err, fontSize: 12, lineHeight: 17 }}>
+                          错误：{run.error}
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    {cbs.length > 0 && (
+                      <View style={styles.chipRow}>
+                        {cbs.map((cr, idx) => (
+                          <View
+                            key={`${cr.callbackId}_${idx}`}
+                            style={[
+                              styles.metaChip,
+                              {
+                                backgroundColor: cr.success ? theme.okSoft : theme.errSoft,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: cr.success ? theme.ok : theme.err,
+                                fontSize: 11,
+                                fontWeight: '600',
+                              }}
+                              numberOfLines={1}
+                            >
+                              {cr.success ? '✓' : '✗'} {CALLBACK_KIND_LABEL[cr.kind] || cr.kind}
+                              {cr.statusCode ? ` ${cr.statusCode}` : ''}
+                              {cr.detail ? ` · ${cr.detail.slice(0, 28)}` : ''}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    )}
+
+                    {run.taskId ? (
+                      <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
+                        <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }}>
+                          关联任务：{run.taskId}
+                        </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          hitSlop={8}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            onJumpToTask(run.taskId!);
+                          }}
+                          style={({ pressed }) => [
+                            styles.runPill,
+                            {
+                              backgroundColor: theme.sub,
+                              borderColor: theme.border,
+                              opacity: pressed ? 0.72 : 1,
+                            },
+                          ]}
+                        >
+                          <Ionicons name="terminal-outline" size={12.5} color={theme.accent} />
+                          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                            查看任务终端
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                  </View>
+                </GlassSurface>
+              );
+            }}
+          />
+        </View>
+      )}
+
+      {/* Preset Templates BottomSheet */}
+      <BottomSheet
+        visible={templatesOpen}
+        title="快捷预设模板"
+        theme={theme}
+        onClose={() => setTemplatesOpen(false)}
+      >
+        <ScrollView
+          style={{ flexShrink: 1 }}
+          contentContainerStyle={{ gap: 10, paddingBottom: 12 }}
+          showsVerticalScrollIndicator={false}
+        >
+          {templates.length === 0 ? (
+            <View style={{ paddingVertical: 24, alignItems: 'center', gap: 6 }}>
+              <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>
+                暂无可用预设模板
+              </Text>
+              <Text style={{ color: theme.text3, fontSize: 12 }}>
+                请确认桌面端在线，或直接点击右上角「新建」创建规则
+              </Text>
+            </View>
+          ) : (
+            templates.map(tpl => {
+              const busy = enablingTplId === tpl.id;
+              return (
+                <View
+                  key={tpl.id}
+                  style={[styles.tplCard, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                >
+                  <View style={styles.tplTop}>
+                    <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '700', flex: 1 }}>
+                      {tpl.name}
+                    </Text>
+                    {tpl.category ? (
+                      <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+                        <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+                          {tpl.category}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text style={{ color: theme.text2, fontSize: 12.5, lineHeight: 18 }}>
+                    {tpl.description}
+                  </Text>
+                  <View style={styles.chipRow}>
+                    <View style={[styles.metaChip, { backgroundColor: theme.card }]}>
+                      <Ionicons name="time-outline" size={11} color={theme.accent} />
+                      <Text style={{ color: theme.text2, fontSize: 11 }}>
+                        {formatAutoTriggerSummary(tpl.rule?.trigger)}
+                      </Text>
+                    </View>
+                    {tpl.callbackHint ? (
+                      <View style={[styles.metaChip, { backgroundColor: theme.card }]}>
+                        <Text style={{ color: theme.text3, fontSize: 11 }} numberOfLines={1}>
+                          {tpl.callbackHint}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <View style={styles.tplActs}>
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="sm"
+                      label="载入编辑"
+                      disabled={Boolean(enablingTplId)}
+                      onPress={() => handleLoadTemplateToEditor(tpl)}
+                      style={{ flex: 1 }}
+                    />
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="sm"
+                      icon="flash-outline"
+                      label={busy ? '启用中…' : '一键启用'}
+                      disabled={!online || Boolean(enablingTplId)}
+                      onPress={() => void handleEnableTemplate(tpl)}
+                      style={{ flex: 1 }}
+                    />
+                  </View>
+                </View>
+              );
+            })
+          )}
+        </ScrollView>
+      </BottomSheet>
+
+      {/* Full-Screen Rule Editor Modal */}
+      <AutomationEditorModal
+        visible={editorOpen}
+        theme={theme}
+        initialRule={editingRule}
+        stations={stations}
+        repos={repos}
+        dingTalkSuggestions={dingTalkSuggestions}
+        online={online}
+        onClose={() => setEditorOpen(false)}
+        onSave={onSaveRule}
+        onDelete={onDeleteRule}
+        onRunNow={async id => {
+          await onRunRuleNow(id);
+          setRunsRuleFilter(id);
+          setSubTab('runs');
+        }}
+        onTestCallback={onTestCallback}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1 },
+  flex1: { flex: 1 },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    paddingTop: 14,
+    paddingBottom: 10,
+    gap: 8,
+  },
+  title: { fontSize: 22, fontWeight: '800', letterSpacing: -0.3 },
+  countPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  acts: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  pillInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+  },
+  warnBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+  },
+  segWrap: { paddingHorizontal: 14, paddingBottom: 10 },
+  segTrack: {
+    flexDirection: 'row',
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 3,
+    gap: 3,
+  },
+  segBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 7.5,
+    paddingHorizontal: 8,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  filterBar: { paddingBottom: 8 },
+  filterScroll: { paddingHorizontal: 14, gap: 6 },
+  filterChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: 180,
+  },
+  list: { paddingHorizontal: 14, paddingBottom: 112, gap: 11 },
+  cardInner: { padding: 14, gap: 9 },
+  cardTop: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  statusDot: { width: 8, height: 8, borderRadius: 4 },
+  cardTitle: { flex: 1, fontSize: 15, fontWeight: '700', letterSpacing: -0.15 },
+  chipRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 },
+  metaChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.pill,
+    maxWidth: '100%',
+  },
+  badge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8.5,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.pill,
+  },
+  excerpt: { fontSize: 12.5, lineHeight: 18 },
+  cardFoot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingTop: 9,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  runPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  runSummaryBox: {
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  errBox: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  emptyCard: { marginTop: 18 },
+  emptyInner: { padding: 26, alignItems: 'center', gap: 10 },
+  emptyIcon: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptyBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 6,
+  },
+  tplCard: {
+    padding: 13,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  tplTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  tplActs: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 2,
+  },
+});

@@ -69,6 +69,7 @@ export interface MobileBootstrapData {
   defaultWorkspace?: string;
   repos: RepoEntry[];
   stations: MobileStationOption[];
+  dingTalkWatchGroups?: string[];
   serverTimeMs: number;
 }
 
@@ -416,6 +417,96 @@ export interface NotificationPrefs {
   vibrateEnabled?: boolean;
   dndStart: string;
   dndEnd: string;
+}
+
+export type AutomationTriggerKind = 'cron' | 'interval' | 'daily' | 'weekly' | 'manual' | 'event';
+
+export interface AutomationTrigger {
+  kind: AutomationTriggerKind;
+  cronExpr?: string;
+  intervalMinutes?: number;
+  timeOfDay?: string; // HH:MM
+  weekdays?: number[]; // 0=Sun..6=Sat
+  eventKind?: 'task_completed' | 'task_failed' | string;
+}
+
+export type AutomationCallbackKind = 'webhook' | 'dingtalk' | 'notify' | 'create_task';
+
+export interface AutomationCallback {
+  id: string;
+  kind: AutomationCallbackKind;
+  enabled: boolean;
+  onStatus?: 'all' | 'completed' | 'failed' | string;
+  url?: string;
+  headers?: Record<string, string>;
+  secret?: string;
+  dingTalkTarget?: string;
+  dingTalkMode?: 'group' | 'dm' | string;
+  followUpTitle?: string;
+  followUpPrompt?: string;
+}
+
+export interface AutomationRule {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  trigger: AutomationTrigger;
+  prompt: string;
+  stationId: string;
+  subAgent?: string;
+  model?: string;
+  effort?: string;
+  repoPath?: string;
+  isCodeTask: boolean;
+  permissionMode?: 'readonly' | 'editable' | 'autonomous_local' | string;
+  sandbox?: string;
+  autoAccept?: boolean;
+  skipIfRunning?: boolean;
+  callbacks?: AutomationCallback[];
+  lastRunAt?: string | null;
+  nextRunAt?: string | null;
+  lastStatus?: 'running' | 'completed' | 'failed' | '' | string;
+  runCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AutomationCallbackResult {
+  callbackId: string;
+  kind: string;
+  success: boolean;
+  statusCode?: number;
+  detail?: string;
+  sentAt?: string;
+}
+
+export interface AutomationRun {
+  id: string;
+  automationId: string;
+  automationName: string;
+  triggerReason: string;
+  taskId?: string;
+  status: 'running' | 'completed' | 'failed' | string;
+  startedAt: string;
+  finishedAt?: string | null;
+  durationSec?: number;
+  summary?: string;
+  error?: string;
+  callbackResults?: AutomationCallbackResult[];
+}
+
+export interface AutomationTemplate {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  triggerType: string;
+  cronExpr?: string;
+  intervalMin?: number;
+  prompt: string;
+  callbackHint?: string;
+  rule: AutomationRule;
 }
 
 export interface ConnectionSnapshot {

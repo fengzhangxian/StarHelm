@@ -337,12 +337,13 @@
   }
 
   function statusDotClass(st) {
-    if (st === 'running') return 'accent pulse';
+    if (st === 'running') return 'run pulse';
     if (st === 'needs_me' || st === 'paused') return 'warn pulse';
-    if (st === 'review') return 'accent';
+    if (st === 'review') return 'review';
     if (st === 'done') return 'ok';
-    if (st === 'failed') return 'danger';
-    return '';
+    if (st === 'failed') return 'err';
+    if (st === 'shelved') return 'shelved';
+    return 'muted';
   }
 
   function priorityLabel(p) {
@@ -715,8 +716,8 @@
       const hint = $('#smCmdHint');
       if (hint) {
         hint.textContent = S.cmdLoading
-          ? '全文穿透检索中…'
-          : (q ? `命中 ${items.length} 项（↑↓ 移动 · Enter 执行 · Esc 关闭）` : '支持命令、任务与全文穿透（评论 / 日志 / 改动文件）');
+          ? '检索中…'
+          : (q ? `命中 ${items.length} 项` : `${items.length} 项`);
       }
     }
 
@@ -730,6 +731,7 @@
         <div class="sm-cmd-row-top">
           <span class="sm-badge-pill ${it.badgeCls || ''}">${esc(it.badge)}</span>
           <span class="sm-cmd-lbl">${it.titleHtml}</span>
+          ${idx === S.cmdActiveIdx ? '<span class="sm-cmd-enter">↵</span>' : ''}
         </div>
         ${it.snippetHtml ? `<div class="sm-cmd-snip">${it.snippetHtml}</div>` : ''}
       </button>`).join('');
@@ -796,7 +798,7 @@
     listEl._acts = [];
 
     inp.value = '';
-    inp.placeholder = '输入命令、任务标题，或任意报错/文件名/评论关键词进行全文穿透…';
+    inp.placeholder = '输入命令、任务标题，或任意报错/文件名/评论关键词…';
     inp.oninput = () => {
       S.cmdQuery = inp.value;
       S.cmdActiveIdx = 0;
@@ -825,12 +827,12 @@
       <div class="modal-hd">
         <div style="display:flex;align-items:center;gap:8px">
           <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.zap}<span>极速捕获</span></strong>
-          <span class="sm-muted">支持文字、截图和文件</span>
+          <span class="sm-muted">随手记入待办池</span>
         </div>
         <button type="button" class="icon-btn" data-sm-close-modal="quickCaptureModal" title="关闭 (Esc)" aria-label="关闭">${SM_ICONS.close}</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
-        <textarea id="smQcRaw" class="native-ta" style="min-height:110px" placeholder="输入临时需求、粘贴聊天记录或报错日志，支持 Ctrl+V 贴截图或拖拽文件…"></textarea>
+        <textarea id="smQcRaw" class="native-ta" style="min-height:110px" placeholder="输入临时需求、粘贴聊天记录或报错日志…"></textarea>
         <div class="cp-drop-zone nl-att-zone" id="smQcDropZone" data-drop-scope="quickcapture">
           <div class="cp-drop-hint">
             <span>截图 / 文件 · 支持 Ctrl+V 粘贴或拖入</span>
@@ -841,9 +843,9 @@
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn sm-mini-btn" id="smQcAiBtn" data-sm-qc-parse="1">✦ AI 智能提炼</button>
-          <span id="smQcEngineLbl" class="sm-muted">支持 Ctrl+Enter 直接入待派发</span>
+          <span id="smQcEngineLbl" class="sm-muted">AI 将自动提取标题、项目与优先级</span>
         </div>
-        <div class="sm-card" style="gap:8px">
+        <div class="sm-qc-meta">
           <div style="display:flex;flex-direction:column;gap:4px">
             <label class="sm-muted">任务标题（留空则自动取首行）</label>
             <input id="smQcTitle" class="native-input" placeholder="简明任务标题" />
@@ -870,23 +872,34 @@
           ${C()?.canFeature?.('codeWorkspace') !== false ? `
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
             <input type="checkbox" id="smQcIsCode" checked />
-            <span>标记为代码任务（派发时展示仓库与分支预检）</span>
+            <span>标记为代码任务（派发时绑定 Git 仓库并展示分支预检）</span>
           </label>` : '<input type="checkbox" id="smQcIsCode" style="display:none" />'}
         </div>
       </div>
-      <div class="modal-ft">
-        <span class="sm-muted">Enter / Ctrl+Enter 极速入待派发</span>
+      <div class="modal-ft" style="border-top:1px solid var(--line)">
+        <span class="sm-muted" style="display:inline-flex;align-items:center;gap:4px"><kbd style="padding:1px 5px;border-radius:4px;border:1px solid var(--line-hi);background:var(--surf-sub);font-size:10.5px;font-family:var(--font-mono)">Ctrl</kbd>+<kbd style="padding:1px 5px;border-radius:4px;border:1px solid var(--line-hi);background:var(--surf-sub);font-size:10.5px;font-family:var(--font-mono)">Enter</kbd> 极速入待派发</span>
         <div style="display:flex;gap:7px">
           <button type="button" class="btn" data-sm-close-modal="quickCaptureModal">取消</button>
-          <button type="button" class="btn primary" id="smQcSubmitBtn" data-sm-qc-submit="1">立即入待派发</button>
+          <button type="button" class="btn primary" id="smQcSubmitBtn" data-sm-qc-submit="1" disabled>立即入待派发</button>
         </div>
       </div>`;
+    const syncQcActionState = () => {
+      const hasContent = Boolean(($('#smQcRaw')?.value || '').trim() || ($('#smQcTitle')?.value || '').trim() || (Array.isArray(S.qcAttachments) && S.qcAttachments.length > 0));
+      const aiBtn = $('#smQcAiBtn');
+      const subBtn = $('#smQcSubmitBtn');
+      if (aiBtn && !aiBtn.dataset.loading) aiBtn.disabled = !hasContent;
+      if (subBtn && !subBtn.dataset.loading) subBtn.disabled = !hasContent;
+    };
+    $('#smQcRaw')?.addEventListener('input', syncQcActionState);
+    $('#smQcTitle')?.addEventListener('input', syncQcActionState);
     $('#smQcFilePicker')?.addEventListener('change', async e => {
       const files = [...(e.target.files || [])];
       e.target.value = '';
       if (files.length) await addQuickCaptureFiles(files);
+      syncQcActionState();
     });
     renderQuickCaptureImageSlot();
+    syncQcActionState();
   }
 
   function isQcImageName(pathOrName, mimeType) {
@@ -1042,6 +1055,10 @@
     }
     const seq = ++S.qcSeq;
     S.qcParsing = true;
+    const subBtn = $('#smQcSubmitBtn');
+    const prevSubDisabled = subBtn ? subBtn.disabled : false;
+    if (subBtn) subBtn.disabled = true;
+    if ($('#smQcEngineLbl')) $('#smQcEngineLbl').textContent = '正在用 AI 提炼标题、项目、优先级与标签…';
     const stopLoading = beginBtnLoad(btn, 'AI 提炼中…');
     try {
       const draft = await callBackend('parseQuickCapture', { rawText, hasImage: hasImg });
@@ -1053,11 +1070,21 @@
       if (draft?.project && $('#smQcProject')) $('#smQcProject').value = draft.project;
       if (Array.isArray(draft?.tags) && $('#smQcTags')) $('#smQcTags').value = draft.tags.join(', ');
       if ($('#smQcEngineLbl')) $('#smQcEngineLbl').textContent = `已完成提炼（${draft?.engine || '规则/AI'}）`;
-      toast('已完成结构化提炼，可直接确认入单');
+      const isFallbackRule = String(draft?.engine || '').includes('本地规则');
+      toast(isFallbackRule ? 'AI 引擎暂未响应，已使用本地规则预填，可补充或重试' : '已完成结构化提炼，可直接确认入单', isFallbackRule ? 'warn' : undefined);
     } catch (err) {
-      if (S.qcSeq === seq) toast('AI 提炼失败：' + errMsg(err), 'warn');
+      if (S.qcSeq === seq) {
+        if ($('#smQcEngineLbl')) $('#smQcEngineLbl').textContent = '提炼未完成，可手动补充标题后入单';
+        toast('AI 提炼失败：' + errMsg(err), 'warn');
+      }
     } finally {
-      if (S.qcSeq === seq) S.qcParsing = false;
+      if (S.qcSeq === seq) {
+        S.qcParsing = false;
+        if (subBtn) {
+          const hasInput = Boolean(($('#smQcRaw')?.value || '').trim() || ($('#smQcTitle')?.value || '').trim() || (S.qcAttachments || []).length);
+          subBtn.disabled = !hasInput && prevSubDisabled;
+        }
+      }
       stopLoading();
     }
   }
@@ -1134,9 +1161,9 @@
 
   function swimlaneColForTask(t) {
     if (!t || t.st === 'archived') return '';
-    if (t.st === 'inbox' || t.st === 'failed' || t.st === 'cancelled') return 'inbox';
+    if (t.st === 'inbox' || t.st === 'cancelled') return 'inbox';
     if (t.st === 'queued' || t.st === 'running') return 'active';
-    if (t.st === 'needs_me' || t.st === 'paused') return 'gate';
+    if (t.st === 'needs_me' || t.st === 'paused' || t.st === 'failed') return 'gate';
     if (t.st === 'review') return 'review';
     if (t.st === 'done') return 'done';
     return '';
@@ -1162,9 +1189,9 @@
 
     const cols = [
       { id: 'inbox', title: '待派发', dot: 'muted' },
-      { id: 'active', title: '排队 / 执行中', dot: 'run pulse' },
-      { id: 'gate', title: '待拍板', dot: 'warn pulse' },
-      { id: 'review', title: '待验收', dot: 'accent' },
+      { id: 'active', title: '排队 / 执行中', dot: 'run' },
+      { id: 'gate', title: '待拍板', dot: 'warn' },
+      { id: 'review', title: '待验收', dot: 'review' },
       { id: 'done', title: '已闭环', dot: 'ok' },
     ];
 
@@ -1175,35 +1202,73 @@
     }
     grouped.done.sort((a, b) => new Date(b.completedAt || b.updatedAt || 0) - new Date(a.completedAt || a.updatedAt || 0));
 
+    if (!filtered.length && (src !== 'all' || q)) {
+      const srcNameMap = { all: '全部来源', dingtalk: '钉钉', dida365: '滴答', yunxiao: '云效', local: '本地' };
+      const filterDesc = [src !== 'all' ? `来源「${srcNameMap[src] || src}」` : '', q ? `关键词「${q}」` : ''].filter(Boolean).join(' + ');
+      return `
+        <div class="sm-swim-empty-state">
+          <div class="sm-swim-empty-title">当前筛选（${esc(filterDesc)}）下暂无任务</div>
+          <div class="sm-muted">可重置筛选查看全部任务，或点击下方「极速捕获」快速创建一条本地任务。</div>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <button type="button" class="btn primary sm-mini-btn" data-sm-swim-reset="1">重置为全部来源</button>
+            <button type="button" class="btn sm-mini-btn" data-sm-open-qc="1">${SM_ICONS.zap}<span>极速捕获</span></button>
+          </div>
+        </div>`;
+    }
+
+    const nowD = new Date();
+    const todayStart = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime();
+    const todayEnd = todayStart + 86400000;
+    const yrPrefix = `${nowD.getFullYear()}-`;
+    const compactDue = raw => String(raw || '').trim().replace(yrPrefix, '').replace(/\s+(?:23:59|00:00)(?::00)?$/, '');
+
     return cols.map(col => {
       const list = col.id === 'done' ? grouped[col.id].slice(0, 30) : grouped[col.id];
       const total = grouped[col.id].length;
       const cardsHtml = list.length ? list.map(t => {
         const dep = t.dependsOnTaskId ? byId.get(t.dependsOnTaskId) : null;
         const fileCnt = (t.files || []).length;
+        const dueMs = t.due ? Date.parse(String(t.due).replace(' ', 'T')) : NaN;
+        const isOd = col.id !== 'done' && Number.isFinite(dueMs) && dueMs < todayStart;
+        const isTd = col.id !== 'done' && !isOd && (String(t.due || '').includes('今日') || (Number.isFinite(dueMs) && dueMs >= todayStart && dueMs < todayEnd));
+        const dueChip = (t.due && col.id !== 'done')
+          ? `<span class="sm-badge-pill ${isOd ? 'danger' : isTd ? 'warn' : ''}" title="截止：${esc(t.due)}">${isOd ? '逾期 ' : ''}${esc(compactDue(t.due))}</span>`
+          : '';
+        const reqStr = String(t.sourceRequester || '').trim();
+        const projStr = String(t.sourceProject || t.srcLbl || '本地').trim();
+        const showReq = reqStr && reqStr !== projStr;
+        const spProg = (Array.isArray(t.splitChildren) && t.splitChildren.length && typeof C()?.getTaskSplitProgress === 'function')
+          ? C().getTaskSplitProgress(t)
+          : null;
         return `
           <div class="sm-swim-card" draggable="true" data-sm-swim-card="${esc(t.id)}" data-sm-swim-col="${col.id}">
             <div style="display:flex;align-items:flex-start;gap:6px">
-              <i class="s-dot ${statusDotClass(t.st)}" style="margin-top:5px;flex-shrink:0"></i>
+              <i class="s-dot ${t.st === 'review' ? 'review' : statusDotClass(t.st)}" style="margin-top:5px;flex-shrink:0"></i>
               <div class="sm-swim-card-title" title="${esc(t.title)}">${esc(t.title)}</div>
             </div>
             <div class="sm-swim-card-meta">
-              <span class="sm-badge-pill">${esc(t.sourceProject || t.srcLbl || '本地')}</span>
+              <span class="sm-badge-pill">${esc(projStr)}</span>
+              ${t.bayName && col.id !== 'inbox' ? `<span class="sm-badge-pill accent">${esc(t.bayName)}</span>` : ''}
+              ${spProg ? `<span class="sm-badge-pill ok">已拆 ${spProg.done}/${spProg.total}</span>` : ''}
+              ${t.st === 'failed' ? '<span class="sm-badge-pill danger">执行失败</span>' : ''}
+              ${showReq ? `<span class="sm-swim-req" title="提出人：${esc(reqStr)}">${esc(reqStr)}</span>` : ''}
+              ${dueChip}
               ${t.sec > 0 ? `<span style="display:inline-flex;align-items:center;gap:3px">${SM_ICONS.clock}${esc(fmtDur(t.sec))}</span>` : ''}
               ${fileCnt > 0 ? `<span style="display:inline-flex;align-items:center;gap:3px">${SM_ICONS.edit}${fileCnt} 文件</span>` : ''}
-              ${t.dependsOnTaskId ? `<span class="sm-badge-pill accent" title="依赖：${esc(dep?.title || t.dependsOnTaskId)}">${SM_ICONS.link}依赖前置</span>` : ''}
+              ${t.dependsOnTaskId ? `<span class="sm-badge-pill warn" title="依赖：${esc(dep?.title || t.dependsOnTaskId)}">${SM_ICONS.link}依赖前置</span>` : ''}
               ${t.reworkCount > 0 ? `<span class="sm-badge-pill warn">↺ 返工 ${t.reworkCount}</span>` : ''}
               ${t.sourceChanged ? `<span class="sm-badge-pill warn">● 来源更新</span>` : ''}
               ${t.crossReviewStatus === 'issues' ? `<span class="sm-badge-pill danger">复审待修</span>` : ''}
               ${t.crossReviewStatus === 'passed' ? `<span class="sm-badge-pill ok">复审 ✓</span>` : ''}
             </div>
+            ${t.st === 'failed' && t.lastError ? `<div class="sm-swim-err" title="${esc(t.lastError)}">${esc(String(t.lastError).replace(/\s+/g, ' ').slice(0, 88))}</div>` : ''}
           </div>`;
-      }).join('') : `<div class="sm-empty">拖拽任务至此列</div>`;
+      }).join('') : `<div class="sm-empty">拖拽至此列</div>`;
 
       return `
-        <div class="sm-swim-col" data-sm-swim-drop="${col.id}">
+        <div class="sm-swim-col${total === 0 ? ' is-empty' : ''}" data-sm-swim-drop="${col.id}">
           <div class="sm-swim-col-hd">
-            <span style="display:inline-flex;align-items:center;gap:6px"><i class="s-dot ${col.dot}"></i>${esc(col.title)}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap"><i class="s-dot ${col.dot}${total > 0 && (col.id === 'active' || col.id === 'gate') ? ' pulse' : ''}"></i>${esc(col.title)}</span>
             <span class="sm-badge-pill">${total}</span>
           </div>
           <div class="sm-swim-col-body">${cardsHtml}</div>
@@ -1215,7 +1280,22 @@
     const target = stage || $('#mainStage');
     if (!target) return;
     window.StarHelmPTY?.unmountAll?.();
-    const reviewCnt = getTasks().filter(t => t.st === 'review').length;
+    const activeTasks = getTasks().filter(t => t.st !== 'archived');
+    const reviewCnt = activeTasks.filter(t => t.st === 'review').length;
+    const srcCounts = {
+      all: activeTasks.length,
+      dingtalk: activeTasks.filter(t => t.source === 'dingtalk_dida').length,
+      dida365: activeTasks.filter(t => t.source === 'dida365').length,
+      yunxiao: activeTasks.filter(t => t.source === 'yunxiao').length,
+      local: activeTasks.filter(t => t.source === 'local').length,
+    };
+    const sources = [
+      { id: 'all', lbl: '全部来源' },
+      { id: 'dingtalk', lbl: '钉钉' },
+      { id: 'dida365', lbl: '滴答' },
+      { id: 'yunxiao', lbl: '云效' },
+      { id: 'local', lbl: '本地' },
+    ];
     const existingBoard = $('#smSwimBoard', target);
     if (existingBoard && target.querySelector('#smSwimWrap')) {
       const nextInner = renderSwimlaneBoardInner();
@@ -1224,29 +1304,30 @@
         existingBoard.dataset.smSwimSig = boardSig;
         existingBoard.innerHTML = nextInner;
       }
+      $$('[data-sm-swim-src]', target).forEach(b => {
+        const sid = b.dataset.smSwimSrc;
+        const meta = sources.find(x => x.id === sid);
+        if (meta) b.textContent = `${meta.lbl} ${srcCounts[sid] ?? 0}`;
+        b.classList.toggle('active', S.swimSource === sid);
+      });
       const batchBtn = $('#smSwimBatchBtn', target);
-      if (batchBtn) batchBtn.textContent = `✓ 批量验收${reviewCnt ? ` (${reviewCnt})` : ''}`;
+      if (batchBtn) {
+        batchBtn.innerHTML = `${SM_ICONS.check}<span>批量验收${reviewCnt ? ` (${reviewCnt})` : ''}</span>`;
+        batchBtn.disabled = reviewCnt === 0;
+      }
       return;
     }
-
-    const sources = [
-      { id: 'all', lbl: '全部来源' },
-      { id: 'yunxiao', lbl: '云效' },
-      { id: 'dida365', lbl: '滴答' },
-      { id: 'dingtalk', lbl: '钉钉' },
-      { id: 'local', lbl: '本地' },
-    ];
 
     target.innerHTML = `
       <div class="sm-swim-wrap" id="smSwimWrap">
         <div class="sm-swim-bar">
           <div class="sm-swim-filters">
             <input id="smSwimSearch" class="native-input" style="width:210px;height:28px" value="${esc(S.swimSearch)}" placeholder="筛选任务标题、项目、标签…" data-sm-swim-search="1" />
-            ${sources.map(s => `<button type="button" class="chip-toggle${S.swimSource === s.id ? ' active' : ''}" data-sm-swim-src="${s.id}">${s.lbl}</button>`).join('')}
+            ${sources.map(s => `<button type="button" class="chip-toggle${S.swimSource === s.id ? ' active' : ''}" data-sm-swim-src="${s.id}">${s.lbl} ${srcCounts[s.id] ?? 0}</button>`).join('')}
           </div>
           <div class="sm-swim-filters">
             <button type="button" class="btn sm-mini-btn" data-sm-open-qc="1">${SM_ICONS.zap}<span>极速捕获</span></button>
-            <button type="button" class="btn sm-mini-btn" id="smSwimBatchBtn" data-sm-open-batch-close="1">✓ 批量验收${reviewCnt ? ` (${reviewCnt})` : ''}</button>
+            <button type="button" class="btn sm-mini-btn" id="smSwimBatchBtn" data-sm-open-batch-close="1"${reviewCnt === 0 ? ' disabled' : ''}>${SM_ICONS.check}<span>批量验收${reviewCnt ? ` (${reviewCnt})` : ''}</span></button>
             <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">${SM_ICONS.clean}<span>工作区大扫除</span></button>
           </div>
         </div>
@@ -1485,19 +1566,22 @@
               ${otherTasks.map(o => `<option value="${esc(o.id)}"${st.dependsOnTaskId === o.id ? ' selected' : ''}>[${esc(statusLabel(o.st))}] ${esc(o.title.slice(0, 28))}</option>`).join('')}
             </select>
           </div>
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:pointer">
-            <input type="checkbox" id="smPfDepAuto"${st.autoDispatchOnDep ? ' checked' : ''} />
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:${st.dependsOnTaskId ? 'pointer' : 'not-allowed'};opacity:${st.dependsOnTaskId ? '1' : '0.48'}" title="${st.dependsOnTaskId ? '前置依赖任务完成后自动触发派发' : '请先在左侧选择前置依赖任务'}">
+            <input type="checkbox" id="smPfDepAuto"${st.autoDispatchOnDep ? ' checked' : ''}${st.dependsOnTaskId ? '' : ' disabled'} />
             <span>前置完结后自动派发</span>
           </label>
-          ${(C()?.canFeature ? C().canFeature('gitWorkbench') : true) ? `
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:pointer">
-            <input type="checkbox" id="smPfUseWorktree"${st.useWorktree ? ' checked' : ''} />
+          ${(C()?.canFeature ? C().canFeature('gitWorkbench') : true) ? (() => {
+            const hasPfRepo = Boolean(normalizePreflightRepo($('#pfRepoSel')?.value ?? t?.repo ?? ''));
+            return `
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:${hasPfRepo ? 'pointer' : 'not-allowed'};opacity:${hasPfRepo ? '1' : '0.48'}" title="${hasPfRepo ? '为本次任务创建独立 Git Worktree 隔离改动' : '仅选择代码仓库时支持独立 Worktree'}">
+            <input type="checkbox" id="smPfUseWorktree"${hasPfRepo && st.useWorktree ? ' checked' : ''}${hasPfRepo ? '' : ' disabled'} />
             <span>切独立 Worktree</span>
           </label>
           <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:pointer">
             <input type="checkbox" id="smPfAutoCrossReview"${st.autoCrossReview ? ' checked' : ''} />
             <span>交付前自动双视角复审</span>
-          </label>` : ''}
+          </label>`;
+          })() : ''}
         </div>
       </div>`;
   }
@@ -1647,8 +1731,10 @@
     const compact = Boolean(opts.compact);
     const refreshing = Boolean(S.splitRefreshing[t.id]);
     const yxCount = directList.filter(c => c.yunxiaoId).length;
-    const directRowsHtml = directList.map(ch => {
+    const directRowsHtml = directList.map((ch, idx) => {
       const rm = splitRoleMeta(ch.role);
+      const isLocalStep = !ch.yunxiaoId && (!ch.role || ch.role === 'backend_self');
+      const roleTagText = isLocalStep ? `步骤 #${idx + 1}` : (ch.roleLabel || rm.label);
       const linkedLocal = ch.localTaskId ? getTaskById(ch.localTaskId) : null;
       const localStLabel = ch.localTaskId
         ? (linkedLocal ? (SPLIT_LOCAL_ST_LBL[linkedLocal.st] || linkedLocal.st || '本地待办') : '本地已移除')
@@ -1660,12 +1746,14 @@
         : (ch.syncError ? 'danger' : (/^(开发中|进行中|处理中|测试中|执行中|待验收|in.?progress)/.test(stLow) ? 'accent' : ''));
       const catTag = ch.workitemCategory === 'Req' ? '子需求' : '子任务';
       const relTag = ch.relationType === 'PARENT_CHILD' ? '父子关联' : (ch.relationType === 'ASSOCIATED' ? '关联工作项' : '');
-      const deps = Array.isArray(ch.dependsOnLabels) ? ch.dependsOnLabels.filter(Boolean) : [];
+      const deps = Array.isArray(ch.dependsOnLabels)
+        ? ch.dependsOnLabels.filter(Boolean).map(d => (isLocalStep ? String(d).replace(/^\[后端（自己）\]\s*/, '') : d))
+        : [];
       const canDismiss = Boolean(ch.syncError || !ch.yunxiaoId);
       return `
         <div class="sm-spc-row${compact ? ' is-compact' : ''}">
           <div class="sm-spc-top">
-            <span class="sm-role-pill is-${rm.tone}">${esc(ch.roleLabel || rm.label)}</span>
+            <span class="sm-role-pill is-${rm.tone}">${esc(roleTagText)}</span>
             <strong class="sm-spc-title" title="${esc(ch.title)}">${esc(ch.title)}</strong>
             <span class="sm-badge-pill ${stCls}">${esc(stTxt)}</span>
             ${canDismiss ? `<button type="button" class="sm-spc-rm" data-sm-split-remove="${esc(ch.id)}" data-sm-split-parent="${esc(t.id)}" title="移除该条追踪记录">×</button>` : ''}
@@ -2145,7 +2233,7 @@
     const syncMetaParts = [`成员 ${members.length} 人`];
     if (prop?.syncedCommentCount > 0) syncMetaParts.push(`已同步 ${prop.syncedCommentCount} 条评论`);
     if (prop?.historyMatchCount > 0) syncMetaParts.push(`参考 ${prop.historyMatchCount} 条历史拆单`);
-    const yxBanner = isReqMode
+    const yxBanner = (isReqMode && t?.source !== 'local')
       ? (canYX
         ? `<div class="sm-split-yx-bar">
             <span class="sm-badge-pill ok">云效同项目直连</span>
@@ -2233,8 +2321,14 @@
       : '';
 
     const lockedItemCount = S.splitItems.filter(it => it.locked).length;
+    const hideTopConfig = hasResults && !S.splitConfigExpanded;
     const composerHtml = `
-      <div class="sm-split-composer" data-sm-split-dropzone="1">
+      <div class="sm-split-composer${hasResults ? ' is-compact' : ''}" data-sm-split-dropzone="1">
+        ${hideTopConfig ? `
+        <div class="sm-split-compact-cfg">
+          <span class="sm-muted">拆单配置：${esc(curStationObj?.name || '自动工位')}${S.splitModel ? ` · ${esc(S.splitModel)}` : ''}${lockedSet.size ? ` · 锁定 ${lockedSet.size} 端` : ''}</span>
+          <button type="button" class="sb-mini-act" data-sm-split-toggle-cfg="1">展开参数 ▾</button>
+        </div>` : `
         ${isReqMode ? `
         <div class="sm-split-roles-row">
           <span class="sm-split-ctrl-lbl">锁定端</span>
@@ -2283,10 +2377,11 @@
             <span>读代码查证</span>
           </label>
           ${S.splitInspectCode ? `<button type="button" class="sm-split-repo-trigger${codeInspectReady ? ' is-ready' : ' is-required'}${S.splitRepoPickerOpen ? ' is-open' : ''}" data-sm-split-toggle-repos="1"${S.splitLoading ? ' disabled' : ''}><span>${esc(repoTriggerLabel)}</span><span class="sm-split-caret">▾</span></button>` : ''}` : ''}
-        </div>
-        ${repoPickerHtml}
+          ${hasResults ? `<button type="button" class="sb-mini-act" data-sm-split-toggle-cfg="1" style="margin-left:auto">收起 ▴</button>` : ''}
+        </div>`}
+        ${!hideTopConfig ? repoPickerHtml : ''}
         ${turnsBarHtml}
-        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="2" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入追问或调整意见，基于当前结果继续修改（如：去掉 APP、合并第 1 和 2 条、补充缓存改造；Ctrl+Enter 发送）' : '补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件，Ctrl+Enter 执行）'}"${S.splitLoading ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
+        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="${hasResults ? '1' : '2'}" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入追问或调整意见（如：去掉 APP、合并第 1 和 2 条；Ctrl+Enter 发送）' : '补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件，Ctrl+Enter 执行）'}"${S.splitLoading ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
         ${filesHtml}
         ${rulesDrawerHtml}
         <div class="sm-split-composer-bar">
@@ -2298,16 +2393,19 @@
           <div class="sm-split-composer-right">
             <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule" title="按规则快速拆解"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.zap}<span>规则拆</span></button>
             ${hasResults ? `<button type="button" class="btn sm-mini-btn" data-sm-split-reset-ai="1" title="放弃当前拆单结果和追问记录，从头重新 AI 拆单"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.undo}<span>放弃重拆</span></button>` : ''}
-            <button type="button" class="btn primary sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>${S.splitLoading ? '拆解中…' : (hasResults ? (lockedItemCount > 0 ? `追问调整 (保 ${lockedItemCount} 条)` : '追问调整') : '开始 AI 拆单')}</span></button>
+            <button type="button" class="btn ${hasResults ? 'sm-tpl-enable-btn' : 'primary'} sm-mini-btn" data-sm-split-regen="ai"${S.splitLoading ? ' disabled' : ''}>${SM_ICONS.spark}<span>${S.splitLoading ? '拆解中…' : (hasResults ? (lockedItemCount > 0 ? `追问调整 (保 ${lockedItemCount} 条)` : '追问调整') : '开始 AI 拆单')}</span></button>
           </div>
         </div>
       </div>`;
 
     let resultsHtml = '';
+    const splitErrBanner = S.splitError
+      ? `<div class="sm-split-error-banner"><strong>⚠ 拆解未成功</strong><span>${esc(S.splitError)}</span></div>`
+      : '';
     if (S.splitLoading) {
       resultsHtml = `<div class="sm-empty">✦ ${S.splitInspectCode && hasRepos ? '正在只读核查代码与附件并生成拆解方案…' : (isReqMode ? '正在分析需求涉及的端与协作边界…' : '正在拆解可执行步骤…')}</div>`;
     } else if (!S.splitItems.length) {
-      resultsHtml = `<div class="sm-empty sm-split-ready-empty">补充说明、文件/截图或锁定涉及端后，点击「开始 AI 拆单」生成方案，也可点左下角「+ 子任务」手动填写。</div>`;
+      resultsHtml = `${splitErrBanner}<div class="sm-empty sm-split-ready-empty">${isReqMode ? '补充说明、文件/截图或锁定涉及端后，点击「开始 AI 拆单」生成方案，也可点左下角「+ 子任务」手动填写。' : '补充说明或附加参考文件后，点击「开始 AI 拆单」生成可执行步骤，也可点左下角「+ 子任务」手动填写。'}</div>`;
     } else {
       const isSelfOnlyProposal = isReqMode && S.splitItems.length > 0 && S.splitItems.every(it => it.ownerScope === 'self');
       const selfOnlyBanner = !isSplitChild && isSelfOnlyProposal && totalSplitCnt === 0
@@ -2370,7 +2468,7 @@
                 <label class="sm-split-ctrl">
                   <span>负责人</span>
                   <select class="native-sel${warnUnassigned ? ' is-warn' : ''}" style="height:25px;min-width:118px;font-size:11.5px" data-sm-split-field="assigneeId" data-sm-split-idx="${idx}">
-                    <option value="">${it.ownerScope === 'self' ? (prop?.currentUserName ? `${prop.currentUserName}（我）` : '默认自己') : '请选择负责人…'}</option>
+                    <option value="">${it.ownerScope === 'self' ? (prop?.currentUserName ? `${prop.currentUserName}（我）` : '默认自己') : '选择负责人'}</option>
                     ${!hasCurInList && curAssigneeId ? `<option value="${esc(curAssigneeId)}" selected>${esc(curAssigneeName || curAssigneeId)}</option>` : ''}
                     ${members.map(m => `<option value="${esc(m.id)}"${curAssigneeId === m.id ? ' selected' : ''}>${esc(m.name)}${m.role === '我' ? '（我）' : ''}</option>`).join('')}
                   </select>
@@ -2476,11 +2574,11 @@
           <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
         </div>
         <div style="display:flex;gap:7px;flex-shrink:0">
-          ${!S.splitLoading && totalSplitCnt === 0
+          ${totalSplitCnt === 0
             ? (t?.splitReviewed
-                ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1" title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
+                ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1"${S.splitLoading ? ' disabled' : ''} title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
                 : (!isSplitChild
-                    ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1" title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`
+                    ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1"${S.splitLoading ? ' disabled' : ''} title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`
                     : ''))
             : ''}
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
@@ -2652,9 +2750,12 @@
     const seq = ++S.splitSeq;
     const prevMode = S.splitMode;
     S.splitLoading = true;
+    S.splitError = '';
     S.splitRepoPickerOpen = false;
     if (mode) S.splitMode = mode;
     const effectiveMode = S.splitMode || mode || '';
+    const effectiveInspectCode = Boolean(S.splitInspectCode && hasRepos);
+    const effectiveInspectMode = effectiveInspectCode ? (S.splitCodeInspectMode || 'auto') : '';
     const filePaths = (S.splitFiles || []).map(f => f.storedPath).filter(Boolean);
     const usedPrompt = String(S.splitExtraPrompt || '').trim();
     const revisionHistory = (!freshReset && Array.isArray(S.splitHistory))
@@ -2673,10 +2774,10 @@
         mode: effectiveMode,
         extraPrompt: usedPrompt,
         lockedRoles: effectiveMode === 'steps' ? [] : (S.splitLockedRoles || []),
-        inspectCode: Boolean(S.splitInspectCode),
-        codeInspectMode: S.splitInspectCode ? (S.splitCodeInspectMode || '') : '',
-        repoPath: (S.splitInspectCode && S.splitCodeInspectMode === 'repos' && S.splitRepoPaths?.length) ? S.splitRepoPaths[0] : '',
-        repoPaths: (S.splitInspectCode && S.splitCodeInspectMode === 'repos') ? (S.splitRepoPaths || []) : [],
+        inspectCode: effectiveInspectCode,
+        codeInspectMode: effectiveInspectMode,
+        repoPath: (effectiveInspectCode && effectiveInspectMode === 'repos' && S.splitRepoPaths?.length) ? S.splitRepoPaths[0] : '',
+        repoPaths: (effectiveInspectCode && effectiveInspectMode === 'repos') ? (S.splitRepoPaths || []) : [],
         filePaths,
         filePathsExplicit: true,
         draftItems: (!freshReset && S.splitItems.length) ? S.splitItems : [],
@@ -2751,7 +2852,9 @@
     } catch (err) {
       if (S.splitSeq === seq) {
         S.splitMode = prevMode || S.splitProposal?.mode || 'requirement';
-        toast('拆解方案生成失败：' + errMsg(err), 'warn');
+        const cleanMsg = String(errMsg(err) || '未知错误').replace(/^CallError:\s*/i, '').trim();
+        S.splitError = cleanMsg;
+        toast('拆解方案生成失败：' + cleanMsg, 'warn');
       }
     } finally {
       if (S.splitSeq === seq) {
@@ -2790,14 +2893,15 @@
       S.splitProjectRulesDraft = draft.projectRulesDraft || '';
       S.splitRulesOpen = false;
     } else {
-      S.splitMode = '';
+      S.splitMode = (t?.source === 'local') ? 'local' : '';
       S.splitProposal = null;
       S.splitItems = [];
       S.splitExtraPrompt = '';
       S.splitLockedRoles = [];
-      S.splitInspectCode = true;
-      // Require explicit user choice ("AI 自动识别" or 1+ repos) when opening fresh task split.
-      S.splitCodeInspectMode = '';
+      const canInspectCode = Boolean(t?.isCodeTask || t?.source === 'yunxiao') && collectSplitRepoCandidates(t).length > 0;
+      S.splitInspectCode = canInspectCode;
+      S.splitCodeInspectMode = canInspectCode ? 'auto' : '';
+      S.splitError = '';
       S.splitRepoPath = '';
       S.splitRepoPaths = [];
       S.splitRepoPickerOpen = false;
@@ -2859,7 +2963,7 @@
   function renderCheckpointAdvisorBody(t, advice, loading) {
     const cpId = t?.activeCheckpoint?.id || '';
     if (loading && !advice) {
-      return `<div class="sm-cp-adv-hd"><div class="sm-cp-adv-hd-l"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">正在分析当前卡点风险与最优选择…</span></div></div>`;
+      return `<div class="sm-cp-adv-hd"><div class="sm-cp-adv-hd-l"><span class="sm-badge-pill accent">✦ AI 参谋</span><span class="sm-muted">正在分析当前卡点风险与最优选择…</span></div></div>`;
     }
     if (!advice) {
       return `<div class="sm-cp-adv-hd"><div class="sm-cp-adv-hd-l"><span class="sm-badge-pill accent">✦ AI 决策参谋</span><span class="sm-muted">点击获取当前卡点的风险评估与推荐方案</span></div><button type="button" class="btn sm-mini-btn" data-sm-cp-advise="${esc(t.id)}">生成建议</button></div>`;
@@ -2885,8 +2989,8 @@
       </div>
       ${recDisplay ? `<div class="sm-cp-adv-rec"><strong>推荐：</strong>${esc(recDisplay)}</div>` : ''}
       <div class="sm-cp-adv-ft">
-        <span><strong>选错后果：</strong>${mdInline(advice.consequence || '可能偏离预期或增加返工成本', t.id, { plain: true })}</span>
-        ${canFastApprove ? `<button type="button" class="btn primary sm-mini-btn" style="flex-shrink:0" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(canonicalRec)}" data-sm-cp-id="${esc(cpId)}">${SM_ICONS.zap}<span>按推荐快速放行</span></button>` : ''}
+        <span><strong>${advice.riskLevel === 'low' ? '影响说明：' : '选错后果：'}</strong>${mdInline(advice.consequence || '可能偏离预期或增加返工成本', t.id, { plain: true })}</span>
+        ${canFastApprove ? `<button type="button" class="btn sm-mini-btn is-fast-approve" style="flex-shrink:0" data-sm-cp-fast="${esc(t.id)}" data-sm-cp-opt="${esc(canonicalRec)}" data-sm-cp-id="${esc(cpId)}">${SM_ICONS.zap}<span>按推荐快速放行</span></button>` : ''}
       </div>`;
   }
 
@@ -3269,7 +3373,18 @@
         ${files.length >= 10 ? `<input type="search" id="smWbFileFilter" class="native-input" style="height:26px;font-size:11.5px;max-width:300px" placeholder="筛选改动文件（共 ${files.length} 个）…" />` : ''}
         ${files.length ? `
           <div class="sm-wb-files-wrap" data-sm-wb-files-list="${esc(t.id)}">
-            ${files.map(f => `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.name)}" data-task-id="${esc(t.id)}" title="点击查看行级 Diff${isTerminal ? '（只读）' : '并批注打回'}"><span>${esc(f.name)}</span>${f.add ? `<span style="color:var(--ok)">${esc(f.add)}</span>` : ''}${f.del ? `<span style="color:var(--danger)">${esc(f.del)}</span>` : ''}</button>`).join('')}
+            ${files.map(f => {
+              const addRaw = String(f.add || '').trim();
+              const delRaw = String(f.del || '').trim();
+              const isNew = /^\+?new$/i.test(addRaw);
+              const addHtml = isNew
+                ? `<span class="sm-file-new">NEW</span>`
+                : (addRaw && addRaw !== '+0' && addRaw !== '0' ? `<span style="color:var(--ok)">${esc(addRaw)}</span>` : '');
+              const delHtml = (delRaw && delRaw !== '-0' && delRaw !== '0')
+                ? `<span style="color:var(--danger)">${esc(delRaw)}</span>`
+                : '';
+              return `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.name)}" data-task-id="${esc(t.id)}" title="点击查看行级 Diff${isTerminal ? '（只读）' : '并批注打回'}"><span>${esc(f.name)}</span>${addHtml}${delHtml}<span class="sm-file-arrow" aria-hidden="true">↗</span></button>`;
+            }).join('')}
           </div>` : (filesLoading ? `
           <div class="sm-wb-skel-row">
             <span class="sm-wb-skel" style="width:240px"></span>
@@ -3359,8 +3474,12 @@
         </div>
         <div class="sm-wb-modal-body">${m.bodyHtml}</div>
         <div class="modal-ft">
-          <span style="font-size:11.5px;color:var(--text-3)">点击任意文件芯片打开行级 Diff 并批注打回 · 按 Esc 或点击空白区域关闭</span>
-          <button type="button" class="btn" data-sm-close-wb="1">关闭</button>
+          <span style="font-size:11.5px;color:var(--text-3)">${m.files.length > 0 ? '点击任意文件芯片打开行级 Diff 并批注打回 · 按 Esc 关闭' : '当前为纯文本 / 非代码交付，核对对话输出后可直接验收或打回返工'}</span>
+          <div style="display:flex;gap:7px;align-items:center;flex-shrink:0">
+            ${t.st === 'review' ? `<button type="button" class="btn" data-sm-close-wb="1" data-toggle-review-drawer="${esc(t.id)}">打回返工</button>` : ''}
+            ${t.st === 'review' ? `<button type="button" class="btn primary is-cta-ok" data-sm-close-wb="1" data-open-close-task="${esc(t.id)}">✓ 验收完成</button>` : ''}
+            <button type="button" class="btn" data-sm-close-wb="1">关闭</button>
+          </div>
         </div>`;
 
     C()?.syncModalGeometry?.(modal);
@@ -3554,7 +3673,7 @@
               ${files.map(f => `<option value="${esc(f.name)}"${f.name === S.diffFilePath ? ' selected' : ''}>${esc(f.name)} (${esc(f.add || '+0')}/${esc(f.del || '-0')})</option>`).join('')}
             </select>` : `<code style="font-size:12px;color:var(--text-1)">${esc(S.diffFilePath)}</code>`}
           ${navBtnsHtml}
-          ${d ? `<span class="sm-badge-pill ok">+${Number(d.additions || 0)}</span><span class="sm-badge-pill danger">-${Number(d.deletions || 0)}</span>` : ''}
+          ${d ? `${Number(d.additions || 0) > 0 ? `<span class="sm-badge-pill ok">+${Number(d.additions)}</span>` : ''}${Number(d.deletions || 0) > 0 ? `<span class="sm-badge-pill danger">-${Number(d.deletions)}</span>` : ''}` : ''}
           ${d?.isNew ? `<span class="sm-badge-pill accent">新建文件</span>` : ''}
           ${d?.truncated ? `<span class="sm-badge-pill warn">已截断大文件</span>` : ''}
         </div>
@@ -3668,7 +3787,7 @@
         <span class="sm-muted">${hasActionable ? '确认后仅撤销智能体改动，用户原有修改严格保留' : '没有可回滚的智能体改动'}</span>
         <div style="display:flex;gap:7px">
           <button type="button" class="btn" data-sm-close-modal="rollbackModal">取消</button>
-          <button type="button" class="btn primary" id="smConfirmRollbackBtn" data-sm-confirm-rollback="${esc(S.rollbackTaskId)}"${S.rollbackLoading || !hasActionable ? ' disabled' : ''}>确认仅回滚智能体改动</button>
+          <button type="button" class="btn danger" id="smConfirmRollbackBtn" data-sm-confirm-rollback="${esc(S.rollbackTaskId)}"${S.rollbackLoading || !hasActionable ? ' disabled' : ''}>确认仅回滚智能体改动</button>
         </div>
       </div>`;
   }
@@ -3706,7 +3825,7 @@
     const box = ensureModalBox(modal, 'sm-bc-modal-box');
     if (!box) return;
     if (!box.classList.contains('is-modal-positioned')) {
-      box.style.width = 'min(760px, 92vw)';
+      box.style.width = 'min(820px, 92vw)';
       box.style.maxHeight = '86vh';
     }
 
@@ -3739,7 +3858,9 @@
               <span>同步远端</span>
             </label>
           </div>
-          <input class="native-input" style="height:28px;font-size:12px" data-sm-bc-note="${esc(id)}" value="${esc(r.note || '')}" placeholder="输入完结备注或点击「AI 生成评论」…" />
+          <div style="border:1px solid var(--line-hi);border-radius:7px;background:var(--surf-input);padding:7px 10px">
+            <textarea class="native-ta" rows="4" style="display:block;width:100%;height:76px;min-height:76px;padding:0;border:none;border-radius:0;background:transparent;box-shadow:none;font-size:12px;line-height:19px;box-sizing:border-box;resize:vertical" data-sm-bc-note="${esc(id)}" placeholder="输入完结备注或点击「AI 生成评论」…">${esc(r.note || '')}</textarea>
+          </div>
         </div>`;
     }).join('') : `<div class="sm-empty">当前没有处于「待验收」状态的任务。</div>`;
 
@@ -3750,7 +3871,7 @@
           <span class="sm-badge-pill accent">已选 ${selectedIds.length} / ${ids.length}</span>
         </div>
         <div style="display:flex;gap:6px;align-items:center">
-          <button type="button" class="btn sm-mini-btn" data-sm-bc-toggle-all="1">${selectedIds.length === ids.length && ids.length ? '取消全选' : '全选'}</button>
+          <button type="button" class="btn sm-mini-btn" data-sm-bc-toggle-all="1"${!ids.length ? ' disabled' : ''}>${selectedIds.length === ids.length && ids.length ? '取消全选' : '全选'}</button>
           <button type="button" class="btn sm-mini-btn" data-sm-bc-ai-all="1"${!selectedIds.length ? ' disabled' : ''}>✦ 批量生成评论</button>
           <button type="button" class="icon-btn" data-sm-close-modal="batchCloseModal" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
@@ -3776,7 +3897,7 @@
       const hasLinkedPending = t?.release?.taskRole === 'deploy' && Array.isArray(t.release?.sourceTaskIds) && t.release.sourceTaskIds.some(sid => pendingRelSet.has(sid));
       S.batchCloseRows[t.id] = {
         checked: presetSet.size ? presetSet.has(t.id) : !hasLinkedPending,
-        note: (t.wb || t.summary || '').trim(),
+        note: String(t.wb || t.summary || '').split(/\r?\n/).map(ln => mdPlain(ln).trim()).filter(Boolean).join('\n').slice(0, 360),
         syncRemote: hasRemoteCloseSupport(t),
         loadingAi: false,
       };
@@ -3853,7 +3974,7 @@
         <div style="display:flex;flex-direction:column;gap:4px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px">
             <strong style="color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</strong>
-            <span class="sm-muted">交付 ${p.delivered} · 返工 ${p.reworkEvents} 次 · <span class="sm-badge-pill ${rateCls}">通过率 ${Number(p.firstPassRate || 0).toFixed(0)}%</span></span>
+            <span class="sm-muted" style="display:inline-flex;align-items:center;gap:6px"><span>交付 ${p.delivered} · 返工 ${p.reworkEvents} 次</span><span class="sm-badge-pill ${rateCls}">通过率 ${Number(p.firstPassRate || 0).toFixed(0)}%</span></span>
           </div>
           <div class="sm-clarity-track"><div class="sm-clarity-fill ${rateCls === 'danger' ? 'sparse' : rateCls}" style="width:${pct}%"></div></div>
         </div>`;
@@ -4127,9 +4248,7 @@
     if (!list.length) {
       return `<div class="sm-auto-tpl-bar"><span class="sm-muted">暂无预设模板</span></div>`;
     }
-    const core = C();
-    const isEmptyStarter = !(core?.ui?.automations?.length) && !core?.ui?.autoDraft?.id && !String(core?.ui?.autoDraft?.name || '').trim() && !String(core?.ui?.autoDraft?.prompt || '').trim();
-    const expanded = S.autoTplExpanded === undefined ? isEmptyStarter : Boolean(S.autoTplExpanded);
+    const expanded = Boolean(S.autoTplExpanded);
     if (!expanded) {
       return `
         <div class="sm-auto-tpl-bar">
@@ -4147,17 +4266,29 @@
       </div>
       <div class="sm-auto-tpl-grid">
         ${list.map(tpl => {
-          const trig = tpl.cronExpr ? `Cron: ${tpl.cronExpr}` : (tpl.intervalMin ? `每 ${tpl.intervalMin} 分钟` : (tpl.triggerType || '定时'));
+          const fmtCronHuman = expr => {
+            const p = String(expr || '').trim().split(/\s+/);
+            if (p.length !== 5) return expr;
+            const [m, h, dom, mon, dow] = p;
+            const hhmm = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+            if (dom === '*' && mon === '*' && dow === '1-5') return `工作日 ${hhmm}`;
+            if (dom === '*' && mon === '*' && dow === '*') return `每天 ${hhmm}`;
+            const wk = { '0': '周日', '1': '周一', '2': '周二', '3': '周三', '4': '周四', '5': '周五', '6': '周六', '7': '周日' };
+            if (dom === '*' && mon === '*' && wk[dow]) return `每${wk[dow]} ${hhmm}`;
+            return `Cron: ${expr}`;
+          };
+          const trig = tpl.cronExpr ? fmtCronHuman(tpl.cronExpr) : (tpl.intervalMin ? `每 ${tpl.intervalMin} 分钟` : (tpl.triggerType || '定时'));
+          const trigTip = tpl.cronExpr ? `Cron: ${tpl.cronExpr}` : trig;
           return `
             <div class="sm-auto-tpl-card">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
                 <strong style="font-size:12.5px;color:var(--text-1)">${esc(tpl.name)}</strong>
                 <span class="sm-badge-pill accent">${esc(tpl.category || '效率')}</span>
               </div>
-              <div class="sm-muted" style="font-size:11px">${esc(trig)}</div>
+              <div class="sm-muted" style="font-size:11px" title="${esc(trigTip)}">${esc(trig)}</div>
               <div style="font-size:11.5px;color:var(--text-2);line-height:1.45;flex:1">${mdInline(tpl.description, '', { plain: true })}</div>
               <div style="display:flex;gap:6px;margin-top:2px">
-                <button type="button" class="btn primary sm-mini-btn" style="flex:1;justify-content:center" data-sm-tpl-enable="${esc(tpl.id)}">${SM_ICONS.zap}<span>一键启用</span></button>
+                <button type="button" class="btn sm-mini-btn sm-tpl-enable-btn" style="flex:1;justify-content:center" data-sm-tpl-enable="${esc(tpl.id)}">${SM_ICONS.zap}<span>一键启用</span></button>
                 <button type="button" class="btn sm-mini-btn" data-sm-tpl-load="${esc(tpl.id)}">载入编辑</button>
               </div>
             </div>`;
@@ -4366,6 +4497,17 @@
     if (qcSubmitBtn) { await submitQuickCapture(qcSubmitBtn); return; }
 
     // Swimlane actions & card jump
+    if (target.closest('[data-sm-swim-reset]')) {
+      S.swimSource = 'all';
+      S.swimSearch = '';
+      try { localStorage.setItem('starhelm_pref_swim_src', 'all'); } catch {}
+      const sInp = $('#smSwimSearch');
+      if (sInp) sInp.value = '';
+      $$('[data-sm-swim-src]').forEach(b => b.classList.toggle('active', b.dataset.smSwimSrc === 'all'));
+      const board = $('#smSwimBoard');
+      if (board) board.innerHTML = renderSwimlaneBoardInner();
+      return;
+    }
     const swimSrcBtn = target.closest('[data-sm-swim-src]');
     if (swimSrcBtn) {
       S.swimSource = swimSrcBtn.dataset.smSwimSrc;
@@ -4644,6 +4786,11 @@
         saveSplitDraftForCurrentTask();
         renderTaskSplitModal();
       }
+      return;
+    }
+    if (target.closest('[data-sm-split-toggle-cfg]')) {
+      S.splitConfigExpanded = !S.splitConfigExpanded;
+      renderTaskSplitModal();
       return;
     }
     if (target.closest('[data-sm-split-toggle-rules]')) {
@@ -5950,6 +6097,16 @@
         if (item?.run) item.run();
         return;
       }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const order = ['all', 'cmd', 'task', 'fulltext'];
+        const curIdx = order.indexOf(S.cmdTab);
+        S.cmdTab = order[(curIdx + (e.shiftKey ? order.length - 1 : 1)) % order.length];
+        S.cmdActiveIdx = 0;
+        renderEnhancedCmdList();
+        return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -6213,7 +6370,7 @@
         </div>
         <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
           <input type="checkbox" id="obApplyTplCb" ${S.obApplyTemplates ? 'checked' : ''} />
-          <span>同时装载该岗位的常用 AI 快捷指令模板（推荐）</span>
+          <span>${S.obApplyTemplates ? '同时装载该岗位的常用 AI 快捷指令模板（推荐）' : '同时补齐该岗位的常用 AI 快捷指令模板（保留已有自定义模板）'}</span>
         </label>`;
     } else if (S.obStep === 2) {
       const dtStatusBadge = dwsReady
@@ -6312,40 +6469,46 @@
           </div>` : `
           <div class="sm-muted">填写一个大模型 API 接口（如公司统一中转地址、DeepSeek、OpenAI 或 Anthropic），无需安装任何开发软件就能直接让 AI 帮你写文档、理需求、拆待办与起草回复。</div>`}
         ${!hasAnyAI ? `<div style="font-size:11.5px;color:var(--warn);padding:7px 10px;border-radius:7px;border:1px solid rgba(var(--warn-rgb),0.36);background:rgba(var(--warn-rgb),0.08)">当前未检测到可用的本机 CLI 工位，建议配置下方云端 AI 接口，否则钉钉消息智能建待办和 AI 助手将无法运行。</div>` : ''}
-        <div class="s-grid-2">
-          <div class="s-field">
-            <label><span>接口协议</span></label>
-            <select class="native-sel" id="obCloudProto">
-              <option value="openai" ${S.obCloudProto !== 'anthropic' ? 'selected' : ''}>OpenAI 兼容</option>
-              <option value="anthropic" ${S.obCloudProto === 'anthropic' ? 'selected' : ''}>Anthropic 兼容</option>
-            </select>
+        <div class="ob-sub-box">
+          <div class="ob-src-info" style="margin-bottom:4px">
+            <strong>云端 AI 助手（可选 · 免本地环境）</strong>
+            <span>配置任意 OpenAI / Anthropic 兼容接口，可用于润色回复、智能建待办或作为备用助手。</span>
           </div>
-          <div class="s-field">
-            <label><span>模型名称</span></label>
-            <input class="native-input" id="obCloudModel" style="font-family:var(--font-mono);font-size:12px" value="${esc(S.obCloudModel)}" placeholder="如 gpt-4o-mini / deepseek-chat" />
+          <div class="s-grid-2">
+            <div class="s-field">
+              <label><span>接口协议</span></label>
+              <select class="native-sel" id="obCloudProto">
+                <option value="openai" ${S.obCloudProto !== 'anthropic' ? 'selected' : ''}>OpenAI 兼容</option>
+                <option value="anthropic" ${S.obCloudProto === 'anthropic' ? 'selected' : ''}>Anthropic 兼容</option>
+              </select>
+            </div>
+            <div class="s-field">
+              <label><span>模型名称</span></label>
+              <input class="native-input" id="obCloudModel" value="${esc(S.obCloudModel)}" placeholder="如 gpt-4o-mini / deepseek-chat" />
+            </div>
           </div>
-        </div>
-        <div class="s-grid-2">
-          <div class="s-field">
-            <label><span>API Base URL</span></label>
-            <input class="native-input" id="obCloudBase" style="font-family:var(--font-mono);font-size:12px" value="${esc(S.obCloudBase)}" placeholder="如 https://api.openai.com/v1" />
+          <div class="s-grid-2">
+            <div class="s-field">
+              <label><span>API Base URL</span></label>
+              <input class="native-input" id="obCloudBase" value="${esc(S.obCloudBase)}" placeholder="如 https://api.openai.com/v1" />
+            </div>
+            <div class="s-field">
+              <label><span>API Key</span></label>
+              <input class="native-input" id="obCloudKey" type="password" value="${esc(S.obCloudKey)}" placeholder="${cfg.hasCloudAiApiKey ? '已保存密钥（留空保持不变）' : '输入 API Key（可留空稍后填）'}" />
+            </div>
           </div>
-          <div class="s-field">
-            <label><span>API Key</span></label>
-            <input class="native-input" id="obCloudKey" type="password" value="${esc(S.obCloudKey)}" placeholder="${cfg.hasCloudAiApiKey ? '已保存密钥（留空保持不变）' : '输入 API Key（可留空稍后填）'}" />
-          </div>
-        </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px">
             <button type="button" class="btn" id="obTestCloudBtn" ${S.obCloudTesting ? 'disabled' : ''}>${S.obCloudTesting ? '测试中…' : '测试连通性'}</button>
             ${testRes ? `<span style="font-size:11.5px;color:${testRes.ok ? 'var(--ok)' : 'var(--danger)'}">${testRes.ok ? `✓ 连通成功（${esc(testRes.model || '')} · ${testRes.latencyMs || 0}ms）` : `✕ ${esc(testRes.error || '连接失败')}`}</span>` : ''}
           </div>
-          ${!isPortable ? `
-            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
+        </div>
+        ${!isPortable ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 11px;border-radius:8px;border:1px solid var(--line);background:var(--surf-sub)">
+            <label style="display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--text-1);cursor:pointer">
               <input type="checkbox" id="obAutostartCb" ${S.obAutostart ? 'checked' : ''} />
-              <span>开机自动静默启动（跨平台后台持续收消息）</span>
-            </label>` : ''}
-        </div>`;
+              <span>开机自动静默启动（后台持续收消息与同步待办）</span>
+            </label>
+          </div>` : ''}`;
     }
 
     box.innerHTML = `
@@ -6365,12 +6528,12 @@
       </div>
       <div class="onboard-body">${bodyHtml}</div>
       <div class="modal-ft">
-        <button type="button" class="btn" id="obSkipBtn" ${S.obSaving ? 'disabled' : ''}>先跳过，稍后在设置里配</button>
+        <button type="button" class="btn" id="obSkipBtn" ${S.obSaving ? 'disabled' : ''}>先跳过，稍后在设置里配置</button>
         <div style="display:flex;gap:7px">
           ${S.obStep > 1 ? `<button type="button" class="btn" id="obPrevBtn" ${S.obSaving ? 'disabled' : ''}>上一步</button>` : ''}
           ${S.obStep < 3
             ? `<button type="button" class="btn primary" id="obNextBtn">下一步 →</button>`
-            : `<button type="button" class="btn primary" id="obFinishBtn" ${S.obSaving ? 'disabled' : ''}>${S.obSaving ? '正在保存…' : '完成并进入星舵 ✓'}</button>`}
+            : `<button type="button" class="btn primary" id="obFinishBtn" ${S.obSaving ? 'disabled' : ''} style="display:inline-flex;align-items:center;gap:5px">${S.obSaving ? '正在保存…' : `<span>完成并进入星舵</span>${SM_ICONS.check}`}</button>`}
         </div>
       </div>`;
   }
@@ -7273,13 +7436,15 @@
         ? `<div class="sm-rel-empty">
             <div class="sm-rel-empty-ico">${icoEmptySend}</div>
             <div class="sm-rel-empty-title">${totalInTab ? '当前筛选下没有匹配的待发项' : '暂无待发生产项'}</div>
+            <div class="sm-rel-empty-sub">${totalInTab ? '请调整版本、风险筛选或搜索条件后重试。' : '已完成验收的任务可一键加入待发清单，也可以手动登记或扫描同事分支协同变更。'}</div>
             ${totalInTab && (S.relFilter !== 'all' || S.relSearch || S.relBatch !== 'all')
               ? `<button type="button" class="btn" data-sm-rel-reset-filters="1" style="margin-top:6px">显示全部待发</button>`
-              : (!totalInTab ? `<button type="button" class="btn primary sm-rel-btn-ico" data-sm-rel-manual="1" style="margin-top:6px">${icoPlus}<span>手动登记待发项</span></button>` : '')}
+              : (!totalInTab ? `<div class="sm-rel-empty-acts"><button type="button" class="btn primary sm-rel-btn-ico" data-sm-rel-manual="1">${icoPlus}<span>手动登记待发项</span></button><button type="button" class="btn sm-rel-btn-ico" data-sm-rel-collab-scan="1" ${S.relCollabLoading ? 'disabled' : ''}><span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span></button></div>` : '')}
           </div>`
         : `<div class="sm-rel-empty">
             <div class="sm-rel-empty-ico">${icoEmptyBox}</div>
             <div class="sm-rel-empty-title">${totalInTab ? '无匹配的发布记录' : '暂无已发布记录'}</div>
+            <div class="sm-rel-empty-sub">${totalInTab ? '请调整筛选条件查看历史版本。' : '在「待发布」中将变更标记为已发后，这里会自动沉淀发版记录与归档结论。'}</div>
           </div>`;
     } else if (S.relView === 'list') {
       bodyHTML = `<div class="sm-rel-card-list">${activeList.map(it => relRenderItemCard(it, !isPendingTab)).join('')}</div>`;
@@ -7301,7 +7466,7 @@
     const collabPanelHTML = (isPendingTab && (S.relCollabOpen || S.relCollabLoading)) ? relRenderCollabPanelHTML(collabVisibleCands) : '';
 
     const tabsHTML = `
-      <button type="button" class="sm-rel-tab${isPendingTab ? ' active' : ''}" data-sm-rel-tab="pending">待发生产 <span class="sm-rel-tab-cnt">${pendingAll.length}</span></button>
+      <button type="button" class="sm-rel-tab${isPendingTab ? ' active' : ''}" data-sm-rel-tab="pending">待发布 <span class="sm-rel-tab-cnt">${pendingAll.length}</span></button>
       <button type="button" class="sm-rel-tab${!isPendingTab ? ' active' : ''}" data-sm-rel-tab="released">已发布 <span class="sm-rel-tab-cnt">${releasedAll.length}</span></button>`;
 
     const headerTailHTML = `
@@ -7310,11 +7475,11 @@
           <option value="all" ${S.relBatch === 'all' ? 'selected' : ''}>全部版本</option>
           ${batches.map(b => `<option value="${esc(b)}" ${S.relBatch === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
         </select>` : ''}
-      <button type="button" class="btn sm-rel-btn-ico sm-rel-collab-btn${collabVisibleCands.length ? ' has-hits' : ''}${S.relCollabOpen ? ' is-open' : ''}" data-sm-rel-collab-scan="1" title="自动识别同事在 Git 分支或云效中已完成但不在清单里的协同变更" ${S.relCollabLoading ? 'disabled' : ''}>${icoCollab}<span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span>${collabVisibleCands.length ? `<span class="sm-rel-collab-cnt">${collabVisibleCands.length}</span>` : ''}</button>
       <button type="button" class="sm-rel-icon-btn is-lg" data-sm-rel-refresh="1" title="${S.relRefreshingGit ? '正在刷新 Git 实况…' : '刷新 Git 实况'}" aria-label="刷新 Git 实况" ${S.relRefreshingGit ? 'disabled' : ''}>${icoRefresh}</button>
-      <button type="button" class="btn sm-rel-btn-ico sm-rel-add-btn" data-sm-rel-manual="1">${icoPlus}<span>手动登记</span></button>`;
+      ${isPendingTab && totalInTab > 0 ? `<button type="button" class="btn sm-rel-btn-ico sm-rel-collab-btn${collabVisibleCands.length ? ' has-hits' : ''}${S.relCollabOpen ? ' is-open' : ''}" data-sm-rel-collab-scan="1" title="自动识别同事在 Git 分支或云效中已完成但不在清单里的协同变更" ${S.relCollabLoading ? 'disabled' : ''}>${icoCollab}<span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span>${collabVisibleCands.length ? `<span class="sm-rel-collab-cnt">${collabVisibleCands.length}</span>` : ''}</button>` : ''}
+      ${isPendingTab && totalInTab > 0 ? `<button type="button" class="btn primary sm-rel-btn-ico sm-rel-add-btn" data-sm-rel-manual="1">${icoPlus}<span>手动登记</span></button>` : ''}`;
 
-    const actionBarHTML = `
+    const actionBarHTML = totalInTab === 0 ? '' : `
       <div class="sm-rel-bar-l">
         ${selectablePool.length > 0 ? `
           <label class="sm-rel-sel-all" title="${allVisibleSelected ? '取消全选当前列表' : '全选当前列表可勾选项'}">
@@ -7363,6 +7528,7 @@
       existingTabs.innerHTML = tabsHTML;
       existingTail.innerHTML = headerTailHTML;
       existingActionBar.className = `sm-rel-action-bar${isSelective ? ' is-selective' : ''}`;
+      existingActionBar.style.display = actionBarHTML ? '' : 'none';
       existingActionBar.innerHTML = actionBarHTML;
       existingBody.innerHTML = `${pipelineStripHTML}${collabPanelHTML}${archiveStripHTML}${bodyHTML}`;
       if (document.activeElement !== existingSearch && !S.imeComposing && existingSearch.value !== S.relSearch) {
@@ -7383,7 +7549,7 @@
             </div>
           </header>
 
-          <div class="sm-rel-action-bar${isSelective ? ' is-selective' : ''}">${actionBarHTML}</div>
+          <div class="sm-rel-action-bar${isSelective ? ' is-selective' : ''}"${actionBarHTML ? '' : ' style="display:none"'}>${actionBarHTML}</div>
 
           <div class="sm-rel-body">${pipelineStripHTML}${collabPanelHTML}${archiveStripHTML}${bodyHTML}</div>
         </div>`;
@@ -7442,7 +7608,7 @@
             <button type="button" class="icon-btn" data-sm-close-modal="smRelManifestModal" aria-label="关闭">${SM_ICONS.close}</button>
           </div>
           <div class="modal-body sm-rel-modal-body">
-            <details class="sm-rel-paste-box" id="smRelPasteBox" open>
+            <details class="sm-rel-paste-box" id="smRelPasteBox">
               <summary class="sm-rel-paste-sum">✦ 拖入 .md 文件或粘贴说明自动填充</summary>
               <div class="sm-rel-paste-body">
                 <textarea id="smRelPasteInput" class="native-ta" style="min-height:66px" placeholder="拖入 .md 文件，或粘贴发版说明、MR 链接、配置 / SQL 变更…"></textarea>
@@ -7453,14 +7619,14 @@
                     <span class="sm-rel-paste-file" id="smRelPasteFileName"></span>
                     <span class="sm-muted" id="smRelPasteEngineHint"></span>
                   </div>
-                  <button type="button" class="btn primary sm-btn-xs" id="smRelPasteParseBtn" data-sm-rel-parse-collab="1">AI 解析填充</button>
+                  <button type="button" class="btn sm-btn-xs" id="smRelPasteParseBtn" data-sm-rel-parse-collab="1">✦ AI 解析填充</button>
                 </div>
               </div>
             </details>
             <div class="sm-rel-form-grid">
               <div class="s-field" style="grid-column:1 / -1">
-                <label for="smRelManName">待发项标题</label>
-                <input id="smRelManName" type="text" class="native-input" placeholder="例如：Apollo 生产新增订单超时开关 / Kafka Topic 扩容" />
+                <label for="smRelManName"><span>待发项标题 <span style="color:var(--danger)" aria-hidden="true">*</span></span></label>
+                <input id="smRelManName" type="text" class="native-input" placeholder="例如：Apollo 生产新增订单超时开关 / Kafka Topic 扩容" oninput="this.classList.remove('is-invalid')" />
               </div>
               <div class="s-field">
                 <label for="smRelManStage">发布阶段</label>
@@ -7479,7 +7645,7 @@
               </div>
               <div class="s-field" style="grid-column:1 / -1">
                 <label for="smRelManRepos">关联代码工程（每行：工程名 | 分支 | Commit | MR 链接，字段可省略）</label>
-                <textarea id="smRelManRepos" class="native-ta sm-rel-ta" placeholder="oona-web | main | 743299f2 | https://..."></textarea>
+                <textarea id="smRelManRepos" class="native-ta sm-rel-ta" placeholder="web-app | main | a1b2c3d4 | https://..."></textarea>
               </div>
               <div class="s-field">
                 <label for="smRelManConfigs">配置中心 / 环境变量（每行一条）</label>
@@ -7854,7 +8020,7 @@
     const pasteBox = $('#smRelPasteBox');
     if (pasteBox) {
       pasteBox.style.display = item ? 'none' : '';
-      pasteBox.open = !item;
+      pasteBox.open = false;
       const pIn = $('#smRelPasteInput');
       if (pIn) pIn.value = '';
       const fNameEl = $('#smRelPasteFileName');
@@ -8222,7 +8388,6 @@
             <button type="button" class="sm-rel-tab${tab === 'tech' ? ' active' : ''}" data-sm-rel-ana-tab="tech">技术发版单</button>
             <button type="button" class="sm-rel-tab${tab === 'ann' ? ' active' : ''}" data-sm-rel-ana-tab="ann">群发通告</button>
           </div>
-          <button type="button" class="btn sm-btn-xs" data-sm-rel-copy-ana="${tab}">复制全文</button>
         </div>
         <div class="sm-rel-ana-md md-prose">${renderMd ? renderMd(activeMd) : esc(activeMd)}</div>
       </div>`;
@@ -9742,7 +9907,12 @@
         notes: String($('#smRelManNotes')?.value || '').trim(),
       };
       if ((!payload.taskId || !$('#smRelManName')?.readOnly) && !payload.title) {
-        toast('请填写待发项标题');
+        const nameInp = $('#smRelManName');
+        if (nameInp) {
+          nameInp.classList.add('is-invalid');
+          nameInp.focus();
+        }
+        toast('请填写待发项标题', 'warn');
         return true;
       }
       await runGuarded('relSaveMan', saveBtn, async () => {

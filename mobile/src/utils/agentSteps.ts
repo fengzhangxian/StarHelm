@@ -125,7 +125,11 @@ export function classifyStep(st: TaskStep, idx: number): CleanedStep {
 
   let role: StepRole = 'process';
 
-  if (k.includes('err') || k.includes('fail')) {
+  if (
+    k.includes('err') ||
+    k.includes('fail') ||
+    /^(?:启动失败|执行失败|派发失败|失败[：:]|错误[：:])/.test(title)
+  ) {
     role = 'error';
   } else if (diff) {
     role = 'diff';
@@ -175,11 +179,11 @@ function summarizeProcessGroup(steps: CleanedStep[]): string {
   let thinkCnt = 0;
   for (const s of steps) {
     const low = `${s.rawKind} ${s.title}`.toLowerCase();
-    if (/init workspace|orca|会话|检查桌面端|启动智能体|等待智能体|system/.test(low)) initCnt++;
+    if (/running|ran\b|cmd|shell|exec|bash|test|build|编译|测试/.test(low)) cmdCnt++;
     else if (/explor|read|search|grep|glob|查|检/.test(low)) readCnt++;
-    else if (/ran|cmd|shell|exec|bash|test|build|编译|测试/.test(low)) cmdCnt++;
     else if (/edit|write|file|改动|修改/.test(low)) editCnt++;
     else if (/think|plan|思考/.test(low)) thinkCnt++;
+    else if (/init workspace|orca|会话|检查桌面端|启动智能体|等待智能体|system/.test(low)) initCnt++;
   }
   if (initCnt === steps.length) {
     return `已完成环境初始化与会话启动（${steps.length} 步）`;

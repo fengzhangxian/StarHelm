@@ -2,6 +2,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { BottomSheet } from './BottomSheet';
+import { GlassButton } from './LiquidGlass';
 import type { ThemePalette } from '../theme';
 import type { ConnectionSnapshot, PairedHostRecord } from '../types';
 
@@ -83,24 +84,28 @@ export function HostSwitcherSheet({
       </View>
 
       <View style={styles.actions}>
-        <Pressable
-          style={[styles.btn, { backgroundColor: theme.accent }]}
+        <GlassButton
+          theme={theme}
+          variant="primary"
+          size="md"
+          icon="qr-code-outline"
+          label="扫码添加新电脑"
           onPress={() => {
             onClose();
             onAddHost();
           }}
-        >
-          <Text style={[styles.btnTxt, { color: theme.accentFg }]}>+ 扫码添加新电脑</Text>
-        </Pressable>
-        <Pressable
-          style={[styles.btn, { backgroundColor: theme.sub, borderColor: theme.border, borderWidth: 1 }]}
+        />
+        <GlassButton
+          theme={theme}
+          variant="glass"
+          size="md"
+          icon="refresh-outline"
+          label="重新探测连接"
           onPress={() => {
             onReconnect();
             onClose();
           }}
-        >
-          <Text style={[styles.btnTxt, { color: theme.text1 }]}>重新探测连接</Text>
-        </Pressable>
+        />
       </View>
     </BottomSheet>
   );

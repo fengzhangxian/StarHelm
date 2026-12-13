@@ -1,6 +1,7 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Animated,
+  Easing,
   Image,
   Platform,
   Pressable,
@@ -249,8 +250,141 @@ export function GlassButton({
 }
 
 /**
+ * Custom smooth pill toggle switch with spring thumb animation and crisp dark/light contrast,
+ * replacing the oversized unstyled Android native Switch.
+ */
+export function GlassSwitch({
+  theme,
+  value,
+  onValueChange,
+  disabled = false,
+}: {
+  theme: ThemePalette;
+  value: boolean;
+  onValueChange: (next: boolean) => void;
+  disabled?: boolean;
+}) {
+  const anim = useRef(new Animated.Value(value ? 1 : 0)).current;
+
+  useEffect(() => {
+    Animated.spring(anim, {
+      toValue: value ? 1 : 0,
+      useNativeDriver: true,
+      speed: 32,
+      bounciness: 5,
+    }).start();
+  }, [value, anim]);
+
+  const thumbTranslate = anim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [2, 22],
+  });
+
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityState={{ checked: value, disabled }}
+      disabled={disabled}
+      hitSlop={8}
+      onPress={() => {
+        if (disabled) return;
+        Haptics.selectionAsync().catch(() => {});
+        onValueChange(!value);
+      }}
+      style={[
+        styles.switchTrack,
+        {
+          backgroundColor: value ? theme.accent : theme.sub,
+          borderColor: value ? theme.accent : theme.glassBorder,
+          opacity: disabled ? 0.45 : 1,
+        },
+      ]}
+    >
+      <Animated.View
+        style={[
+          styles.switchThumb,
+          {
+            backgroundColor: value ? theme.accentFg : theme.text2,
+            transform: [{ translateX: thumbTranslate }],
+          },
+        ]}
+      />
+    </Pressable>
+  );
+}
+
+/**
  * Branded StarHelm Logo emblem framed in a luminous Liquid Glass pedestal.
  */
+export function GlassSpinner({
+  theme,
+  size = 28,
+}: {
+  theme: ThemePalette;
+  size?: number;
+}) {
+  const spin = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.timing(spin, {
+        toValue: 1,
+        duration: 850,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [spin]);
+
+  const rotate = spin.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '360deg'],
+  });
+  const stroke = Math.max(2.5, Math.round(size * 0.11));
+  const dotSize = Math.max(5, stroke + 2);
+
+  return (
+    <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
+      <View
+        style={{
+          position: 'absolute',
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: stroke,
+          borderColor: theme.accentSoft,
+        }}
+      />
+      <Animated.View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: stroke,
+          borderTopColor: theme.accent,
+          borderRightColor: theme.accent,
+          borderBottomColor: 'transparent',
+          borderLeftColor: 'transparent',
+          transform: [{ rotate }],
+        }}
+      >
+        <View
+          style={{
+            position: 'absolute',
+            top: -stroke + (stroke - dotSize) / 2,
+            left: (size - stroke * 2 - dotSize) / 2,
+            width: dotSize,
+            height: dotSize,
+            borderRadius: dotSize / 2,
+            backgroundColor: theme.accent,
+          }}
+        />
+      </Animated.View>
+    </View>
+  );
+}
+
 export function StarHelmLogo({
   size = 84,
 }: {
@@ -341,5 +475,22 @@ const styles = StyleSheet.create({
   logoHalo: {
     position: 'absolute',
     opacity: 0.35,
+  },
+  switchTrack: {
+    width: 46,
+    height: 26,
+    borderRadius: 13,
+    borderWidth: 1,
+    justifyContent: 'center',
+  },
+  switchThumb: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    shadowColor: '#000000',
+    shadowOpacity: 0.25,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 2,
   },
 });

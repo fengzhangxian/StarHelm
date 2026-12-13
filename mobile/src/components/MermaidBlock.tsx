@@ -100,12 +100,12 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
   #stage {
     display: flex;
     justify-content: center;
-    align-items: flex-start;
-    min-height: ${fullScreen ? '60vh' : '64px'};
+    align-items: ${fullScreen ? 'center' : 'flex-start'};
+    min-height: ${fullScreen ? 'calc(100vh - 28px)' : '64px'};
     width: 100%;
   }
   #stage svg {
-    max-width: ${fullScreen ? 'none' : '100%'};
+    ${fullScreen ? 'width: 100%; max-width: none;' : 'max-width: 100%;'}
     height: auto !important;
   }
   #err {
@@ -162,9 +162,11 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
             var stage = document.getElementById('stage');
             stage.innerHTML = res.svg;
             setTimeout(function() {
-              var h = Math.ceil(document.body.scrollHeight || stage.scrollHeight || 180);
-              post({ type: 'height', height: Math.max(96, Math.min(h + 8, 560)) });
-            }, 40);
+              var svgEl = stage.querySelector('svg');
+              var rectH = svgEl ? Math.ceil(svgEl.getBoundingClientRect().height) : 0;
+              var h = rectH > 20 ? rectH + 26 : Math.ceil(stage.scrollHeight || 150);
+              post({ type: 'height', height: Math.max(96, Math.min(h, 540)) });
+            }, 60);
           }).catch(function(err) {
             showErr('Mermaid 语法暂无法渲染：' + (err && err.message ? err.message : String(err)));
           });
@@ -202,7 +204,7 @@ export function MermaidBlock({
 }) {
   const { openHtmlPreview } = usePreview();
   const [showCode, setShowCode] = useState(false);
-  const [height, setHeight] = useState(compact ? 190 : 220);
+  const [height, setHeight] = useState(compact ? 140 : 156);
   const [renderErr, setRenderErr] = useState('');
 
   const inlineHtml = useMemo(() => buildMermaidHtml(code, theme, false), [code, theme]);
