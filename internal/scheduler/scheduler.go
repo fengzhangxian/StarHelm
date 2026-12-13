@@ -7577,6 +7577,12 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						TaskID:       taskID,
 						CheckpointID: cpToSave.ID,
 					})
+					s.emit("checkpoint:new", map[string]any{
+						"taskId":       taskID,
+						"checkpointId": cpToSave.ID,
+						"title":        title,
+						"message":      cpToSave.Prompt,
+					})
 				}
 			}
 		}
@@ -7760,6 +7766,11 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				s.refreshTrayBadge(ctx)
 				s.emit("state:changed", nil)
 				if !zeroOutputBounce {
+					s.emit("task:done", map[string]any{
+						"taskId":  taskID,
+						"title":   title,
+						"message": strings.TrimSpace(ev.Summary),
+					})
 					s.onTaskTerminalForAutomation(ctx, taskID, "completed", ev.Summary, "")
 					go s.TriggerDependentTasks(context.Background(), taskID)
 					if finTask, gErr := s.store.GetTaskMeta(ctx, taskID); gErr == nil && finTask != nil && finTask.AutoCrossReview && finTask.IsCodeTask {
@@ -7819,6 +7830,11 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			s.notifyWithSound(ctx, "星舵 · 任务异常中断", fmt.Sprintf("「%s」%s", title, ev.Error), "attention")
 			s.refreshTrayBadge(ctx)
 			s.emit("state:changed", nil)
+			s.emit("task:failed", map[string]any{
+				"taskId":  taskID,
+				"title":   title,
+				"message": strings.TrimSpace(ev.Error),
+			})
 			s.onTaskTerminalForAutomation(ctx, taskID, "failed", "", ev.Error)
 		}
 	}

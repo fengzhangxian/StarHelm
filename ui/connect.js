@@ -11,6 +11,7 @@
     status: null,
     pairing: null,
     loadingPair: false,
+    sendingTestNotify: false,
     countdownTimer: null,
   };
 
@@ -194,6 +195,9 @@
       <div class="s-card" style="margin-top:12px">
         <div class="conn-sec-hd">
           <span class="cr-section-lbl">已授权移动设备（${devices.length} / 5 并发上限）</span>
+          <button type="button" class="btn" data-conn-test-notify="1"${(!isLiveEnabled || !devices.length || S.sendingTestNotify) ? ' disabled' : ''}>
+            ${S.sendingTestNotify ? '发送中…' : '发送测试通知'}
+          </button>
         </div>
         ${devices.length ? `
           <div class="conn-dev-list">
@@ -288,6 +292,21 @@
       }
       if (t.closest('[data-conn-gen-qr]')) {
         await startPairing();
+        return;
+      }
+      if (t.closest('[data-conn-test-notify]')) {
+        if (S.sendingTestNotify) return;
+        S.sendingTestNotify = true;
+        window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
+        try {
+          const res = await C()?.callBackend?.('testConnectNotification', {});
+          C()?.toast?.(res?.message || (res?.ok ? '已发送测试通知' : '当前无可达推送通道'), res?.ok ? '' : 'warn');
+        } catch (err) {
+          C()?.toast?.('发送测试通知失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.sendingTestNotify = false;
+          window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
+        }
         return;
       }
       if (t.closest('[data-conn-copy-uri]') && S.pairing?.pairUri) {

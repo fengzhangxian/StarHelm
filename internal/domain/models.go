@@ -949,8 +949,9 @@ type DingTalkReplyRequest struct {
 	RefMsgID    string            `json:"refMsgId,omitempty"`    // original openMessageId to quote
 	RefConvID   string            `json:"refConvId,omitempty"`   // original openConversationId (for same-chat verification)
 	RefSenderID string            `json:"refSenderId,omitempty"` // original sender openDingTalkId
-	Mentions    []DingTalkMention `json:"mentions,omitempty"`    // group @mentions
-	AtAll       bool              `json:"atAll,omitempty"`       // @所有人 (group only)
+	Mentions          []DingTalkMention `json:"mentions,omitempty"`          // group @mentions
+	AtAll             bool              `json:"atAll,omitempty"`             // @所有人 (group only)
+	NoDesktopFallback bool              `json:"noDesktopFallback,omitempty"` // headless/mobile caller: do not touch desktop clipboard or launch PC DingTalk
 }
 
 // DingTalkGroupOption represents a selectable DingTalk group chat in the reply modal.
@@ -996,11 +997,12 @@ type DingTalkDirectory struct {
 
 // DingTalkReplyResult reports how the DingTalk reply was delivered.
 type DingTalkReplyResult struct {
-	Sent    bool   `json:"sent"`
-	Method  string `json:"method"` // dws_group_reply | dws_dm_reply | dws_group | dws_dm | fallback_clipboard
-	Target  string `json:"target"`
-	Message string `json:"message"`
-	Raw     string `json:"raw,omitempty"`
+	Sent          bool   `json:"sent"`
+	Method        string `json:"method"` // dws_group_reply | dws_dm_reply | dws_group | dws_dm | fallback_clipboard
+	Target        string `json:"target"`
+	Message       string `json:"message"`
+	ClipboardText string `json:"clipboardText,omitempty"`
+	Raw           string `json:"raw,omitempty"`
 }
 
 // PolishReplyRequest requests AI-styled drafting/polishing for a DingTalk reply.

@@ -1947,13 +1947,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
-		return s.sched.SendDingTalkReply(ctx, req, func(text string) error {
-			if err := desktop.CopyTextToClipboard(text); err != nil {
-				return err
+		var fallbackFn func(string) error
+		if !req.NoDesktopFallback {
+			fallbackFn = func(text string) error {
+				if err := desktop.CopyTextToClipboard(text); err != nil {
+					return err
+				}
+				_ = desktop.OpenDingTalk()
+				return nil
 			}
-			_ = desktop.OpenDingTalk()
-			return nil
-		})
+		}
+		return s.sched.SendDingTalkReply(ctx, req, fallbackFn)
 
 	case "copyText":
 		var p struct {
@@ -4006,6 +4010,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		return map[string]any{"status": mgr.Status(ctx)}, nil
+
+	case "testConnectNotification":
+		var p struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		mgr := s.ensureConnectManager()
+		return mgr.SendTestNotification(ctx, p.Title, p.Body)
 
 	case "exportTeamPreset":
 		var p struct {

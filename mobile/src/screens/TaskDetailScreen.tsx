@@ -23,13 +23,33 @@ import { Ionicons } from '@expo/vector-icons';
 import { GlassButton, GlassSurface } from '../components/LiquidGlass';
 import { InlineMarkdownText, InlinePreviewImage, MarkdownView } from '../components/MarkdownView';
 import { AgentWorkbenchCard } from '../components/AgentOutputView';
+import {
+  TaskAttributeSheet,
+  formatSourceStatus,
+  priorityLabel,
+  type AttributeSheetMode,
+} from '../components/TaskAttributeSheet';
+import { DingTalkReplySheet } from '../components/DingTalkReplySheet';
 import { usePreview } from '../context/PreviewContext';
 import { formatDueBadge } from '../utils/agentSteps';
 import { splitRoleMeta } from '../utils/splitHelpers';
 import { isBareImageUrl, isHtmlExt, isImageExt, extractExt, formatFileSize } from '../utils/fileRef';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { RADIUS, type ThemePalette } from '../theme';
-import type { MobileTaskDetail } from '../types';
+import type {
+  DingTalkDirectory,
+  DingTalkGroupOption,
+  DingTalkPersonOption,
+  DingTalkReplyContext,
+  DingTalkReplyRequest,
+  DingTalkReplyResult,
+  MobileTaskDetail,
+  PolishReplyRequest,
+  PolishReplyResult,
+  TaskCommentItem,
+  TaskEditPatch,
+  TaskRemoteMeta,
+} from '../types';
 
 type DetailTabKey = 'overview' | 'summary' | 'comments' | 'agent';
 
@@ -66,6 +86,30 @@ interface TaskDetailScreenProps {
   onWithdrawQueued: () => void;
   onCloseTask: () => void;
   onSendMessage: (text: string, mode: 'steer' | 'queue', image: PickedImageAttachment | null) => Promise<void>;
+  taskMeta?: TaskRemoteMeta | null;
+  loadingMeta?: boolean;
+  currentUserId?: string;
+  currentUserName?: string;
+  dwsReady?: boolean;
+  onFetchTaskMeta?: (taskId: string, force?: boolean) => Promise<TaskRemoteMeta | null>;
+  onEditTask?: (patch: TaskEditPatch) => Promise<void>;
+  onTogglePin?: () => Promise<void>;
+  onToggleShelve?: () => Promise<void>;
+  onReopenTask?: () => Promise<void>;
+  onArchiveTask?: () => Promise<void>;
+  onAddComment?: (
+    content: string,
+    replyTo?: { id?: string; author?: string; snippet?: string },
+  ) => Promise<void>;
+  onEditComment?: (commentId: string, content: string) => Promise<void>;
+  onDeleteComment?: (commentId: string) => Promise<void>;
+  onLoadDingTalkContext?: (taskId: string) => Promise<DingTalkReplyContext | null>;
+  onLoadDingTalkDirectory?: (refresh: boolean) => Promise<DingTalkDirectory | null>;
+  onSearchDingTalkGroups?: (query: string) => Promise<DingTalkGroupOption[]>;
+  onLoadDingTalkGroupMembers?: (groupId: string, groupName: string) => Promise<DingTalkPersonOption[]>;
+  onPolishDingTalkReply?: (req: PolishReplyRequest) => Promise<PolishReplyResult>;
+  onSendDingTalkReply?: (req: DingTalkReplyRequest) => Promise<DingTalkReplyResult>;
+  onDingTalkSent?: (res: DingTalkReplyResult) => void;
 }
 
 const TASK_STATUS_LABEL: Record<string, string> = {
@@ -107,12 +151,47 @@ export function TaskDetailScreen({
   onWithdrawQueued,
   onCloseTask,
   onSendMessage,
+  taskMeta = null,
+  loadingMeta = false,
+  currentUserId,
+  currentUserName,
+  dwsReady = false,
+  onFetchTaskMeta,
+  onEditTask,
+  onTogglePin,
+  onToggleShelve,
+  onReopenTask,
+  onArchiveTask,
+  onAddComment,
+  onEditComment,
+  onDeleteComment,
+  onLoadDingTalkContext,
+  onLoadDingTalkDirectory,
+  onSearchDingTalkGroups,
+  onLoadDingTalkGroupMembers,
+  onPolishDingTalkReply,
+  onSendDingTalkReply,
+  onDingTalkSent,
 }: TaskDetailScreenProps) {
   const [input, setInput] = useState('');
   const [sendMode, setSendMode] = useState<'queue' | 'steer'>('queue');
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
   const [reworkOpen, setReworkOpen] = useState(false);
   const [reworkReason, setReworkReason] = useState('');
+
+  // Attribute editor / More sheet & DingTalk reply sheet
+  const [attrSheetMode, setAttrSheetMode] = useState<AttributeSheetMode | null>(null);
+  const [savingAttr, setSavingAttr] = useState(false);
+  const [dtReplyOpen, setDtReplyOpen] = useState(false);
+
+  // Comment composer & inline edit state
+  const [commentInput, setCommentInput] = useState('');
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<{ id?: string; author: string; snippet: string } | null>(null);
+  const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
+  const [editingCommentText, setEditingCommentText] = useState('');
+  const [savingCommentEdit, setSavingCommentEdit] = useState(false);
+  const commentInputRef = useRef<TextInput | null>(null);
 
   const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
@@ -123,21 +202,31 @@ export function TaskDetailScreen({
   const isReview = task.st === 'review';
   const isInbox = task.st === 'inbox';
   const hasCP = Boolean(task.activeCheckpoint && !task.activeCheckpoint.resolvedAt);
+  const isDingTalkTask = Boolean(task.source === 'dingtalk_dida' || task.dingTalkAnchor);
 
   const hasSummaryTab = Boolean(
     task.summary || task.verifyResult || task.caveats || task.latestProgress || task.lastError,
   );
-  const commentsCount = (task.comments || []).length;
+  const commentsList: TaskCommentItem[] = task.comments || [];
+  const commentsCount = commentsList.length;
   const stepsCount = (task.steps || []).length;
+
+  useEffect(() => {
+    if (online && onFetchTaskMeta) {
+      void onFetchTaskMeta(task.id, false);
+    }
+  }, [task.id, online, onFetchTaskMeta]);
 
   const tabs = useMemo<DetailTabDef[]>(() => {
     const list: DetailTabDef[] = [{ key: 'overview', label: '详情', icon: 'document-text-outline' }];
     if (hasSummaryTab) {
       list.push({ key: 'summary', label: '摘要', icon: 'sparkles-outline' });
     }
-    if (commentsCount > 0) {
-      list.push({ key: 'comments', label: '备注', icon: 'chatbubbles-outline' });
-    }
+    list.push({
+      key: 'comments',
+      label: commentsCount > 0 ? `评论 ${commentsCount}` : '评论',
+      icon: 'chatbubbles-outline',
+    });
     list.push({ key: 'agent', label: '输出', icon: 'pulse-outline' });
     return list;
   }, [hasSummaryTab, commentsCount]);
@@ -323,6 +412,104 @@ export function TaskDetailScreen({
     } catch {}
   };
 
+  const handleSaveAttrPatch = async (patch: TaskEditPatch) => {
+    if (!onEditTask) return;
+    setSavingAttr(true);
+    try {
+      await onEditTask(patch);
+    } finally {
+      setSavingAttr(false);
+    }
+  };
+
+  const handleSubmitComment = async () => {
+    const text = commentInput.trim();
+    if (!text || !online || commentSubmitting || !onAddComment) return;
+    setCommentSubmitting(true);
+    try {
+      await onAddComment(
+        text,
+        replyTarget
+          ? { id: replyTarget.id, author: replyTarget.author, snippet: replyTarget.snippet }
+          : undefined,
+      );
+      setCommentInput('');
+      setReplyTarget(null);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } finally {
+      setCommentSubmitting(false);
+    }
+  };
+
+  const handleSaveCommentEdit = async () => {
+    if (!editingCommentId || !editingCommentText.trim() || !onEditComment || savingCommentEdit) return;
+    setSavingCommentEdit(true);
+    try {
+      await onEditComment(editingCommentId, editingCommentText.trim());
+      setEditingCommentId(null);
+      setEditingCommentText('');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } finally {
+      setSavingCommentEdit(false);
+    }
+  };
+
+  const sourcePlatformLabel =
+    task.source === 'dingtalk_dida'
+      ? '钉钉'
+      : task.source === 'yunxiao'
+        ? '云效'
+        : task.source === 'dida365'
+          ? '滴答清单'
+          : '本地任务';
+
+  const canAssignee = Boolean(taskMeta?.supportsAssignee || task.source === 'yunxiao' || task.source === 'local');
+  const canStatus = Boolean(
+    (taskMeta?.statuses && taskMeta.statuses.length > 0) ||
+      task.source === 'yunxiao' ||
+      task.source === 'dida365' ||
+      task.source === 'dingtalk_dida' ||
+      task.source === 'local',
+  );
+  const canDue = Boolean(taskMeta?.supportsStartDue || task.source !== 'yunxiao');
+  const canPrio = Boolean(taskMeta?.supportsPriority || task.source !== 'yunxiao');
+  const canTags = Boolean(taskMeta?.supportsTags || task.source !== 'yunxiao');
+  const canProg = Boolean(
+    taskMeta?.supportsProgress ||
+      task.source === 'dida365' ||
+      task.source === 'dingtalk_dida' ||
+      (Number(task.progress) || 0) > 0,
+  );
+  const prioNum = Number(task.priority) || 0;
+  const prioTone =
+    prioNum >= 5
+      ? { bg: theme.errSoft, border: theme.errBorder, fg: theme.err }
+      : prioNum >= 3
+        ? { bg: theme.warnSoft, border: theme.warnBorder, fg: theme.warn }
+        : prioNum >= 1
+          ? { bg: theme.accentSoft, border: theme.accentBorder, fg: theme.accent }
+          : { bg: theme.sub, border: theme.border, fg: theme.text2 };
+
+  const visibleExtraFields = useMemo(() => {
+    const skip = new Set([
+      '来源群聊',
+      '提出人',
+      '提出时间',
+      '来源项目',
+      '来源清单',
+      '处理人',
+      '创建人',
+      '创建时间',
+      '描述',
+      '说明',
+    ]);
+    return (task.fields || []).filter(f => f && f.k && f.v && !skip.has(f.k.trim()));
+  }, [task.fields]);
+
+  const orderedComments = useMemo(() => {
+    return [...commentsList].reverse();
+  }, [commentsList]);
+
   const statusTone =
     task.st === 'done'
       ? { bg: theme.okSoft, fg: theme.ok }
@@ -349,17 +536,34 @@ export function TaskDetailScreen({
           </GlassSurface>
         </Pressable>
         <Text style={[styles.navTitle, { color: theme.text1 }]} numberOfLines={1}>
+          {task.pinned ? '📌 ' : ''}
           {task.title}
         </Text>
-        <View style={[styles.navStatusPill, { backgroundColor: statusTone.bg }]}>
-          <Text style={{ color: statusTone.fg, fontSize: 11, fontWeight: '700' }}>
-            {TASK_STATUS_LABEL[task.st] || task.st}
-          </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <View style={[styles.navStatusPill, { backgroundColor: statusTone.bg }]}>
+            <Text style={{ color: statusTone.fg, fontSize: 11, fontWeight: '700' }}>
+              {TASK_STATUS_LABEL[task.st] || task.st}
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setAttrSheetMode('more');
+            }}
+            hitSlop={8}
+            accessibilityLabel="更多操作"
+          >
+            <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+              <View style={styles.morePill}>
+                <Ionicons name="ellipsis-horizontal" size={16} color={theme.text1} />
+              </View>
+            </GlassSurface>
+          </Pressable>
         </View>
       </View>
 
       {/* Pinned Single-Row Action Bar — collapses smoothly while scrolling down for immersive reading */}
-      {(hasCP || isInbox || task.st === 'failed' || isReview || isRunning || isQueued || task.st !== 'done') && (
+      {(hasCP || isInbox || task.st === 'failed' || isReview || isRunning || isQueued || task.st !== 'done' || isDingTalkTask) && (
         <Animated.View
           pointerEvents={actionsHidden ? 'none' : 'auto'}
           style={[
@@ -414,6 +618,18 @@ export function TaskDetailScreen({
                 label="AI拆单"
                 disabled={!online || busy}
                 onPress={onOpenSplit}
+                style={{ flex: 1 }}
+              />
+            )}
+            {!isRunning && (isDingTalkTask || (!aiSplitEnabled && !isReview && !isQueued && !hasCP)) && (
+              <GlassButton
+                theme={theme}
+                variant="glass"
+                size="sm"
+                icon="chatbox-ellipses-outline"
+                label="钉钉回复"
+                disabled={!online || busy}
+                onPress={() => setDtReplyOpen(true)}
                 style={{ flex: 1 }}
               />
             )}
@@ -693,7 +909,35 @@ export function TaskDetailScreen({
                     taskId={task.id}
                     style={{ ...styles.title, color: theme.text1 }}
                   />
+
+                  {/* Source provenance + quick actions row */}
                   <View style={styles.metaRow}>
+                    <View style={[styles.chip, { backgroundColor: theme.sub }]}>
+                      <Ionicons
+                        name={
+                          task.source === 'dingtalk_dida'
+                            ? 'chatbubble-ellipses-outline'
+                            : task.source === 'yunxiao'
+                              ? 'cloud-outline'
+                              : task.source === 'dida365'
+                                ? 'checkbox-outline'
+                                : 'cube-outline'
+                        }
+                        size={11.5}
+                        color={theme.accent}
+                      />
+                      <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
+                        {sourcePlatformLabel}
+                        {task.sourceChannel || task.sourceProject
+                          ? ` · ${task.sourceChannel || task.sourceProject}`
+                          : ''}
+                      </Text>
+                    </View>
+                    {task.sourceCategory ? (
+                      <View style={[styles.chip, { backgroundColor: theme.sub }]}>
+                        <Text style={{ color: theme.text2, fontSize: 11.5 }}>{task.sourceCategory}</Text>
+                      </View>
+                    ) : null}
                     {task.repo ? (
                       <View style={[styles.chip, { backgroundColor: theme.sub }]}>
                         <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
@@ -709,48 +953,204 @@ export function TaskDetailScreen({
                         </Text>
                       </View>
                     ) : null}
-                    {dueBadge ? (
-                      <View
-                        style={[
-                          styles.chip,
-                          {
-                            backgroundColor:
-                              dueBadge.tone === 'err'
-                                ? theme.errSoft
-                                : dueBadge.tone === 'warn'
-                                  ? theme.warnSoft
-                                  : theme.sub,
-                          },
-                        ]}
+                    {task.sourceUrl ? (
+                      <Pressable
+                        onPress={() => void Linking.openURL(task.sourceUrl!).catch(() => {})}
+                        style={[styles.chip, { backgroundColor: theme.accentSoft }]}
                       >
-                        <Ionicons
-                          name="calendar-outline"
-                          size={11.5}
-                          color={
-                            dueBadge.tone === 'err'
-                              ? theme.err
-                              : dueBadge.tone === 'warn'
-                                ? theme.warn
-                                : theme.text3
-                          }
-                        />
-                        <Text
-                          style={{
-                            color:
-                              dueBadge.tone === 'err'
-                                ? theme.err
-                                : dueBadge.tone === 'warn'
-                                  ? theme.warn
-                                  : theme.text2,
-                            fontSize: 11.5,
-                            fontWeight: dueBadge.tone === 'muted' ? '500' : '600',
-                          }}
-                        >
-                          {dueBadge.label}
-                        </Text>
-                      </View>
+                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>原单 ↗</Text>
+                      </Pressable>
+                    ) : null}
+                    {online && onEditTask ? (
+                      <Pressable
+                        onPress={() => setAttrSheetMode('edit')}
+                        style={[styles.chip, { backgroundColor: theme.sub }]}
+                      >
+                        <Ionicons name="create-outline" size={11.5} color={theme.text2} />
+                        <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>编辑</Text>
+                      </Pressable>
                     ) : null}
                   </View>
+
+                  {/* Interactive Task Attributes Card (aligned with Desktop Provenance Strip) */}
+                  <GlassSurface theme={theme} radius={RADIUS.lg}>
+                    <View style={styles.attrPanel}>
+                      <View style={styles.attrGrid}>
+                        {canAssignee ? (
+                          <Pressable
+                            disabled={!online || savingAttr}
+                            onPress={() => setAttrSheetMode('assignee')}
+                            style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                          >
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>处理人</Text>
+                            <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
+                              {task.sourceAssignee || '未指定'}
+                            </Text>
+                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                          </Pressable>
+                        ) : task.sourceAssignee ? (
+                          <View style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>处理人</Text>
+                            <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
+                              {task.sourceAssignee}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {canStatus ? (
+                          <Pressable
+                            disabled={!online || savingAttr}
+                            onPress={() => setAttrSheetMode('status')}
+                            style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                          >
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>状态</Text>
+                            <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
+                              {formatSourceStatus(task.sourceStatus, task)}
+                            </Text>
+                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                          </Pressable>
+                        ) : task.sourceStatus ? (
+                          <View style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>状态</Text>
+                            <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
+                              {formatSourceStatus(task.sourceStatus, task)}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {canPrio && (
+                          <Pressable
+                            disabled={!online || savingAttr}
+                            onPress={() => setAttrSheetMode('priority')}
+                            style={[
+                              styles.attrPill,
+                              { backgroundColor: prioTone.bg, borderColor: prioTone.border },
+                            ]}
+                          >
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>优先级</Text>
+                            <Text style={[styles.attrVal, { color: prioTone.fg }]}>
+                              {priorityLabel(task.priority)}
+                            </Text>
+                            <Ionicons name="chevron-down" size={12} color={prioTone.fg} />
+                          </Pressable>
+                        )}
+
+                        {canDue && (
+                          <Pressable
+                            disabled={!online || savingAttr}
+                            onPress={() => setAttrSheetMode('due')}
+                            style={[
+                              styles.attrPill,
+                              {
+                                backgroundColor:
+                                  dueBadge?.tone === 'err'
+                                    ? theme.errSoft
+                                    : dueBadge?.tone === 'warn'
+                                      ? theme.warnSoft
+                                      : theme.sub,
+                                borderColor:
+                                  dueBadge?.tone === 'err'
+                                    ? theme.errBorder
+                                    : dueBadge?.tone === 'warn'
+                                      ? theme.warnBorder
+                                      : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>截止</Text>
+                            <Text
+                              style={[
+                                styles.attrVal,
+                                {
+                                  color:
+                                    dueBadge?.tone === 'err'
+                                      ? theme.err
+                                      : dueBadge?.tone === 'warn'
+                                        ? theme.warn
+                                        : theme.text1,
+                                },
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {(dueBadge?.label || task.due || '未设置').replace(/^截止\s+/, '')}
+                            </Text>
+                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                          </Pressable>
+                        )}
+
+                        {canProg && (
+                          <Pressable
+                            disabled={!online || savingAttr}
+                            onPress={() => setAttrSheetMode('progress')}
+                            style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                          >
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>进度</Text>
+                            <Text style={[styles.attrVal, { color: theme.accent }]}>
+                              {Number(task.progress) || 0}%
+                            </Text>
+                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                          </Pressable>
+                        )}
+                      </View>
+
+                      {/* Tags row (editable or read-only) */}
+                      {(canTags || (task.tags && task.tags.length > 0)) && (
+                        <View style={[styles.tagsRow, { borderTopColor: theme.border }]}>
+                          <Text style={[styles.attrKey, { color: theme.text3 }]}>标签</Text>
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, flex: 1 }}>
+                            {(task.tags || []).map(tag => (
+                              <Pressable
+                                key={tag}
+                                disabled={!canTags || !online || savingAttr}
+                                onPress={() => canTags && setAttrSheetMode('tags')}
+                                style={[
+                                  styles.tagChip,
+                                  { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                                ]}
+                              >
+                                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                                  #{tag}
+                                </Text>
+                              </Pressable>
+                            ))}
+                            {canTags && (
+                              <Pressable
+                                disabled={!online || savingAttr}
+                                onPress={() => setAttrSheetMode('tags')}
+                                style={[styles.tagChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                              >
+                                <Ionicons name="add" size={12} color={theme.text2} />
+                                <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
+                                  {task.tags && task.tags.length > 0 ? '编辑' : '添加标签'}
+                                </Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        </View>
+                      )}
+
+                      {/* Read-only requester / created time metadata */}
+                      {(task.sourceRequester || task.sourceCreatedAt || task.startAt) && (
+                        <View style={[styles.subMetaRow, { borderTopColor: theme.border }]}>
+                          {task.sourceRequester ? (
+                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                              提出人：<Text style={{ color: theme.text2 }}>{task.sourceRequester}</Text>
+                            </Text>
+                          ) : null}
+                          {task.sourceCreatedAt ? (
+                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                              提出时间：<Text style={{ color: theme.text2 }}>{task.sourceCreatedAt}</Text>
+                            </Text>
+                          ) : null}
+                          {task.startAt ? (
+                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                              开始：<Text style={{ color: theme.text2 }}>{task.startAt}</Text>
+                            </Text>
+                          ) : null}
+                        </View>
+                      )}
+                    </View>
+                  </GlassSurface>
 
                   {task.description ? (
                     <View style={[styles.canvasBodyDivider, { borderTopColor: theme.border }]}>
@@ -758,6 +1158,24 @@ export function TaskDetailScreen({
                     </View>
                   ) : (
                     <Text style={{ color: theme.text3, fontSize: 13 }}>暂无详细需求描述</Text>
+                  )}
+
+                  {task.extraNotes ? (
+                    <View style={[styles.extraNotesBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                      <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700' }}>补充备注</Text>
+                      <MarkdownView theme={theme} content={task.extraNotes} compact taskId={task.id} />
+                    </View>
+                  ) : null}
+
+                  {visibleExtraFields.length > 0 && (
+                    <View style={[styles.extraFieldsBox, { borderTopColor: theme.border }]}>
+                      {visibleExtraFields.map((f, idx) => (
+                        <View key={`${f.k}_${idx}`} style={styles.extraFieldItem}>
+                          <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700' }}>{f.k}</Text>
+                          <MarkdownView theme={theme} content={f.v} compact taskId={task.id} />
+                        </View>
+                      ))}
+                    </View>
                   )}
 
                   {task.splitReviewed && !(task.splitChildren && task.splitChildren.length > 0) && (
@@ -1102,36 +1520,248 @@ export function TaskDetailScreen({
               </>
             )}
 
-            {/* TAB 3: 备注与进展历史（通栏阅读画布） */}
+            {/* TAB 3: 评论与备注（支持新增、回复、编辑、删除） */}
             {activeTab === 'comments' && (
               <View style={styles.readingCanvas}>
                 <View style={[styles.canvasSecHead, { borderBottomColor: theme.border }]}>
                   <Ionicons name="chatbubbles-outline" size={14} color={theme.accent} />
-                  <Text style={[styles.secLbl, { color: theme.text3 }]}>
-                    备注与进展记录（{commentsCount}）
+                  <Text style={[styles.secLbl, { color: theme.text3, flex: 1 }]}>
+                    评论与备注（{commentsCount}）
                   </Text>
-                </View>
-                <View style={{ gap: 12 }}>
-                  {(task.comments || []).slice(-25).map((cm, idx) => (
-                    <View
-                      key={cm.id || idx}
-                      style={[
-                        styles.commentItem,
-                        idx > 0 && { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 12 },
-                      ]}
+                  {online && onFetchTaskMeta ? (
+                    <Pressable
+                      disabled={loadingMeta}
+                      onPress={() => void onFetchTaskMeta(task.id, true)}
+                      style={[styles.splitMiniBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
                     >
-                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                        <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>
-                          {cm.author || '记录'}
-                        </Text>
-                        {cm.createdAt ? (
-                          <Text style={{ color: theme.text3, fontSize: 11 }}>{cm.createdAt}</Text>
-                        ) : null}
-                      </View>
-                      <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} />
-                    </View>
-                  ))}
+                      <Ionicons name="refresh-outline" size={12} color={theme.text2} />
+                      <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>
+                        {loadingMeta ? '刷新中' : '刷新'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
+
+                {/* Inline Comment Composer */}
+                {onAddComment && (
+                  <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                    <View style={styles.commentComposer}>
+                      {replyTarget ? (
+                        <View
+                          style={[
+                            styles.replyBanner,
+                            { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                          ]}
+                        >
+                          <Text style={{ flex: 1, color: theme.accent, fontSize: 12 }} numberOfLines={1}>
+                            回复 @{replyTarget.author}：{replyTarget.snippet}
+                          </Text>
+                          <Pressable onPress={() => setReplyTarget(null)} hitSlop={8}>
+                            <Ionicons name="close" size={15} color={theme.accent} />
+                          </Pressable>
+                        </View>
+                      ) : null}
+                      <TextInput
+                        ref={commentInputRef}
+                        style={[
+                          styles.commentTextInput,
+                          { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                        ]}
+                        value={commentInput}
+                        onChangeText={setCommentInput}
+                        placeholder="写一条评论或进展备注…"
+                        placeholderTextColor={theme.text3}
+                        editable={online && !commentSubmitting}
+                        multiline
+                        textAlignVertical="top"
+                      />
+                      <View style={styles.commentComposerFoot}>
+                        <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                          {task.source === 'yunxiao'
+                            ? '将同步到云效评论'
+                            : task.source === 'dida365'
+                              ? '将同步到滴答评论'
+                              : '保存至任务备注'}
+                        </Text>
+                        <GlassButton
+                          theme={theme}
+                          variant="primary"
+                          size="sm"
+                          icon="send-outline"
+                          label={commentSubmitting ? '发送中…' : '发布评论'}
+                          disabled={!online || commentSubmitting || !commentInput.trim()}
+                          onPress={() => void handleSubmitComment()}
+                        />
+                      </View>
+                    </View>
+                  </GlassSurface>
+                )}
+
+                {orderedComments.length === 0 ? (
+                  <View style={styles.emptyCommentsBox}>
+                    <Ionicons name="chatbubble-outline" size={24} color={theme.text3} />
+                    <Text style={{ color: theme.text3, fontSize: 13 }}>暂无评论，可在上方添加第一条记录</Text>
+                  </View>
+                ) : (
+                  <View style={{ gap: 12 }}>
+                    {orderedComments.map((cm, idx) => {
+                      const cid = cm.id || '';
+                      const isEditing = Boolean(cid && editingCommentId === cid);
+                      const isYunxiaoCmt = cm.source === 'yunxiao';
+                      const canModify = Boolean(
+                        cid && !isYunxiaoCmt && (cm.isMine || cm.source === 'local' || !cm.source),
+                      );
+                      const srcTag =
+                        cm.source === 'yunxiao'
+                          ? '云效'
+                          : cm.source === 'dida365'
+                            ? '滴答'
+                            : cm.source === 'local'
+                              ? '本地'
+                              : '';
+                      return (
+                        <View
+                          key={cid || `cmt_${idx}`}
+                          style={[
+                            styles.commentItem,
+                            idx > 0 && {
+                              borderTopColor: theme.border,
+                              borderTopWidth: StyleSheet.hairlineWidth,
+                              paddingTop: 12,
+                            },
+                          ]}
+                        >
+                          <View style={styles.commentHead}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                              <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '700' }}>
+                                {cm.author || '记录'}
+                              </Text>
+                              {cm.isMine && (cm.author || '').trim() !== '我' ? (
+                                <View style={[styles.commentBadge, { backgroundColor: theme.accentSoft }]}>
+                                  <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>我</Text>
+                                </View>
+                              ) : null}
+                              {srcTag ? (
+                                <View style={[styles.commentBadge, { backgroundColor: theme.sub }]}>
+                                  <Text style={{ color: theme.text3, fontSize: 10, fontWeight: '600' }}>{srcTag}</Text>
+                                </View>
+                              ) : null}
+                              {cm.edited ? (
+                                <Text style={{ color: theme.text3, fontSize: 10.5 }}>已编辑</Text>
+                              ) : null}
+                            </View>
+                            {cm.createdAt ? (
+                              <Text style={{ color: theme.text3, fontSize: 11 }}>{cm.createdAt}</Text>
+                            ) : null}
+                          </View>
+
+                          {cm.replyToAuthor ? (
+                            <Text style={{ color: theme.text3, fontSize: 11.5, marginBottom: 4 }}>
+                              回复 @{cm.replyToAuthor}
+                            </Text>
+                          ) : null}
+
+                          {isEditing ? (
+                            <View style={{ gap: 8, marginTop: 4 }}>
+                              <TextInput
+                                style={[
+                                  styles.commentTextInput,
+                                  { backgroundColor: theme.sub, borderColor: theme.accentBorder, color: theme.text1 },
+                                ]}
+                                value={editingCommentText}
+                                onChangeText={setEditingCommentText}
+                                multiline
+                                textAlignVertical="top"
+                              />
+                              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                                <GlassButton
+                                  theme={theme}
+                                  variant="glass"
+                                  size="sm"
+                                  label="取消"
+                                  onPress={() => {
+                                    setEditingCommentId(null);
+                                    setEditingCommentText('');
+                                  }}
+                                />
+                                <GlassButton
+                                  theme={theme}
+                                  variant="primary"
+                                  size="sm"
+                                  label={savingCommentEdit ? '保存中…' : '保存'}
+                                  disabled={!editingCommentText.trim() || savingCommentEdit}
+                                  onPress={() => void handleSaveCommentEdit()}
+                                />
+                              </View>
+                            </View>
+                          ) : (
+                            <>
+                              <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} />
+                              {online && (
+                                <View style={styles.commentActions}>
+                                  {onAddComment && (
+                                    <Pressable
+                                      onPress={() => {
+                                        setReplyTarget({
+                                          id: cid || undefined,
+                                          author: cm.author || '记录',
+                                          snippet: cm.content.replace(/\s+/g, ' ').slice(0, 40),
+                                        });
+                                        scrollRef.current?.scrollTo({ y: 0, animated: true });
+                                        setTimeout(() => commentInputRef.current?.focus(), 120);
+                                      }}
+                                      hitSlop={6}
+                                    >
+                                      <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>回复</Text>
+                                    </Pressable>
+                                  )}
+                                  {isYunxiaoCmt && cm.isMine && task.sourceUrl ? (
+                                    <Pressable
+                                      onPress={() => void Linking.openURL(task.sourceUrl!).catch(() => {})}
+                                      hitSlop={6}
+                                    >
+                                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                                        云效网页修改 ↗
+                                      </Text>
+                                    </Pressable>
+                                  ) : null}
+                                  {canModify && onEditComment && (
+                                    <Pressable
+                                      onPress={() => {
+                                        setEditingCommentId(cid);
+                                        setEditingCommentText(cm.content);
+                                      }}
+                                      hitSlop={6}
+                                    >
+                                      <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>编辑</Text>
+                                    </Pressable>
+                                  )}
+                                  {canModify && onDeleteComment && (
+                                    <Pressable
+                                      onPress={() => {
+                                        Alert.alert('删除评论', '确定删除这条评论吗？', [
+                                          { text: '取消', style: 'cancel' },
+                                          {
+                                            text: '删除',
+                                            style: 'destructive',
+                                            onPress: () => void onDeleteComment(cid),
+                                          },
+                                        ]);
+                                      }}
+                                      hitSlop={6}
+                                    >
+                                      <Text style={{ color: theme.err, fontSize: 11.5, fontWeight: '600' }}>删除</Text>
+                                    </Pressable>
+                                  )}
+                                </View>
+                              )}
+                            </>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
               </View>
             )}
 
@@ -1154,7 +1784,8 @@ export function TaskDetailScreen({
         </ScrollView>
       </View>
 
-      {/* Floating Liquid Glass Composer */}
+      {/* Floating Liquid Glass Composer (hidden on Comments tab to avoid dual competing inputs) */}
+      {activeTab !== 'comments' && (
       <View style={[styles.composerWrap, { borderTopColor: theme.border }]}>
         <GlassSurface theme={theme} strong radius={RADIUS.xl}>
           <View style={styles.composer}>
@@ -1239,6 +1870,63 @@ export function TaskDetailScreen({
           </View>
         </GlassSurface>
       </View>
+      )}
+
+      {/* Attribute Editor / More Actions Bottom Sheet */}
+      <TaskAttributeSheet
+        mode={attrSheetMode}
+        theme={theme}
+        task={task}
+        meta={taskMeta}
+        loadingMeta={loadingMeta}
+        saving={savingAttr}
+        online={online}
+        currentUserId={currentUserId}
+        currentUserName={currentUserName}
+        onClose={() => setAttrSheetMode(null)}
+        onSavePatch={handleSaveAttrPatch}
+        onOpenDingTalkReply={() => setDtReplyOpen(true)}
+        onTogglePin={async () => {
+          if (onTogglePin) await onTogglePin();
+        }}
+        onToggleShelve={async () => {
+          if (onToggleShelve) await onToggleShelve();
+        }}
+        onReopenTask={async () => {
+          if (onReopenTask) await onReopenTask();
+        }}
+        onArchiveTask={async () => {
+          if (onArchiveTask) await onArchiveTask();
+        }}
+        onRefreshMeta={async () => {
+          if (onFetchTaskMeta) await onFetchTaskMeta(task.id, true);
+        }}
+        onSwitchMode={next => setAttrSheetMode(next)}
+      />
+
+      {/* DingTalk Reply Sheet */}
+      {onLoadDingTalkContext &&
+        onLoadDingTalkDirectory &&
+        onSearchDingTalkGroups &&
+        onLoadDingTalkGroupMembers &&
+        onPolishDingTalkReply &&
+        onSendDingTalkReply && (
+          <DingTalkReplySheet
+            visible={dtReplyOpen}
+            theme={theme}
+            task={task}
+            online={online}
+            dwsReady={dwsReady}
+            onClose={() => setDtReplyOpen(false)}
+            onLoadContext={onLoadDingTalkContext}
+            onLoadDirectory={onLoadDingTalkDirectory}
+            onSearchGroups={onSearchDingTalkGroups}
+            onLoadGroupMembers={onLoadDingTalkGroupMembers}
+            onPolish={onPolishDingTalkReply}
+            onSend={onSendDingTalkReply}
+            onSentSuccess={onDingTalkSent}
+          />
+        )}
     </KeyboardAvoidingView>
   );
 }
@@ -1266,6 +1954,120 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
+  },
+  morePill: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  attrPanel: {
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    gap: 9,
+  },
+  attrGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  attrPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: '100%',
+  },
+  attrKey: { fontSize: 11, fontWeight: '600' },
+  attrVal: { fontSize: 12, fontWeight: '700', flexShrink: 1 },
+  tagsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  tagChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  subMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    paddingTop: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  extraNotesBox: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 4,
+  },
+  extraFieldsBox: {
+    marginTop: 4,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  extraFieldItem: { gap: 3 },
+  commentComposer: { padding: 11, gap: 9 },
+  replyBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  commentTextInput: {
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    minHeight: 74,
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+  commentComposerFoot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  emptyCommentsBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 28,
+  },
+  commentHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 4,
+  },
+  commentBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: RADIUS.pill,
+  },
+  commentActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    marginTop: 6,
   },
   pinnedActionsWrap: {
     paddingHorizontal: 12,

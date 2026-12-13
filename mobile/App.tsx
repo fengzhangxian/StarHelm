@@ -85,14 +85,25 @@ import type {
   CodeReviewFinding,
   CodeReviewItem,
   ConnectionSnapshot,
+  DingTalkDirectory,
+  DingTalkGroupOption,
+  DingTalkPersonOption,
+  DingTalkReplyContext,
+  DingTalkReplyRequest,
+  DingTalkReplyResult,
   MobileBootstrapData,
   MobileFeaturePrefs,
   MobileTaskDetail,
   MobileTaskSummary,
   NotificationPrefs,
   PairedHostRecord,
+  PolishReplyRequest,
+  PolishReplyResult,
   QRPairingPayload,
   SplitJobSummary,
+  TaskCommentItem,
+  TaskEditPatch,
+  TaskRemoteMeta,
   ThemePreference,
   TypographyPrefs,
   UpdateCheckResult,
@@ -304,6 +315,10 @@ export default function App() {
   const [busy, setBusy] = useState(false);
 
   const [selectedTask, setSelectedTask] = useState<MobileTaskDetail | null>(null);
+  const [taskMetaCache, setTaskMetaCache] = useState<Record<string, TaskRemoteMeta>>({});
+  const taskMetaCacheRef = useRef<Record<string, TaskRemoteMeta>>({});
+  taskMetaCacheRef.current = taskMetaCache;
+  const [loadingTaskMeta, setLoadingTaskMeta] = useState(false);
   const [taskScreenText, setTaskScreenText] = useState('');
   const [lastScreenUpdatedAt, setLastScreenUpdatedAt] = useState<number | undefined>(undefined);
   const [loadingScreen, setLoadingScreen] = useState(false);
@@ -599,6 +614,18 @@ export default function App() {
           return;
         }
 
+        if (ev.event === 'connect:test_notify') {
+          const p = (ev.payload || {}) as { title?: string; message?: string };
+          void triggerLocalAlertNotification({
+            title: p.title || '星舵 · 测试通知',
+            body: p.message || '电脑端到手机端通知弹窗已连通',
+            prefs: notifPrefsRef.current,
+            urgent: true,
+            ignoreDnd: true,
+          });
+          return;
+        }
+
         if (
           ev.type === 'resync_required' ||
           ev.event === 'state:changed' ||
@@ -852,6 +879,14 @@ export default function App() {
       id: task.id,
       title: task.title,
       st: task.status,
+      source: task.source,
+      srcLbl: task.sourceLabel,
+      sourceStatus: task.sourceStatus,
+      sourceAssignee: task.sourceAssignee,
+      tags: task.tags,
+      due: task.dueAt,
+      priority: task.priority,
+      pinned: task.pinned,
       repo: task.repoName,
       repoPath: task.repoPath,
       bay: task.stationId,
@@ -973,6 +1008,233 @@ export default function App() {
       setBusy(false);
     }
   };
+
+  const handleFetchTaskMeta = useCallback(
+    async (taskId: string, force = false): Promise<TaskRemoteMeta | null> => {
+      if (!clientRef.current || conn.state !== 'connected' || !taskId) return null;
+      if (!force && taskMetaCacheRef.current[taskId]) return taskMetaCacheRef.current[taskId];
+      setLoadingTaskMeta(true);
+      try {
+        const meta = await clientRef.current.call<TaskRemoteMeta>(
+          'mobile.fetchTaskMeta',
+          { taskId, force },
+          { timeoutMs: 25_000 },
+        );
+        if (meta && meta.taskId) {
+          setTaskMetaCache(prev => ({ ...prev, [taskId]: meta }));
+          if (selectedTaskIdRef.current === taskId) {
+            setSelectedTask(prev => {
+              if (!prev || prev.id !== taskId) return prev;
+              const next: MobileTaskDetail = { ...prev };
+              if (Array.isArray(meta.comments) && prev.source !== 'local') {
+                next.comments = meta.comments;
+              }
+              if (meta.description && !prev.description) {
+                next.description = meta.description;
+              }
+              if (Array.isArray(meta.sourceMedia) && meta.sourceMedia.length > 0 && (!prev.sourceMedia || prev.sourceMedia.length === 0)) {
+                next.sourceMedia = meta.sourceMedia;
+              }
+              return next;
+            });
+          }
+          return meta;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        setLoadingTaskMeta(false);
+      }
+    },
+    [conn.state],
+  );
+
+  const handleEditTask = useCallback(
+    async (patch: TaskEditPatch) => {
+      if (!clientRef.current || !selectedTask) return;
+      const cur = selectedTask;
+      const req = {
+        taskId: cur.id,
+        title: patch.title !== undefined ? patch.title : cur.title || '',
+        description: patch.description !== undefined ? patch.description : cur.description || '',
+        extraNotes: patch.extraNotes !== undefined ? patch.extraNotes : cur.extraNotes || '',
+        startAt: patch.startAt !== undefined ? patch.startAt : cur.startAt || '',
+        due: patch.due !== undefined ? patch.due : cur.due || '',
+        priority: patch.priority !== undefined ? patch.priority : cur.priority || 0,
+        tags: patch.tags !== undefined ? patch.tags : cur.tags || [],
+        assignee: patch.assignee !== undefined ? patch.assignee : cur.sourceAssignee || '',
+        assigneeId: patch.assigneeId !== undefined ? patch.assigneeId : cur.sourceAssigneeId || '',
+        reclaimToSelf: Boolean(patch.reclaimToSelf),
+        statusId: patch.statusId !== undefined ? patch.statusId : '',
+        statusName: patch.statusName !== undefined ? patch.statusName : '',
+        progress: patch.progress !== undefined ? patch.progress : cur.progress || 0,
+        hasProgress: Boolean(patch.hasProgress),
+      };
+      try {
+        const res = await clientRef.current.call<{ task?: MobileTaskDetail; syncError?: string }>(
+          'mobile.editTask',
+          req,
+          { idempotent: true, timeoutMs: 25_000 },
+        );
+        if (res?.task?.id) {
+          setSelectedTask(res.task);
+        } else {
+          const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+            'mobile.getTaskDetail',
+            { taskId: cur.id },
+          );
+          const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
+          if (det?.id) setSelectedTask(det);
+        }
+        if (activeHost) void refreshAllFromHost(clientRef.current, activeHost.hostId);
+        if (res?.syncError) {
+          Alert.alert('本地已保存', `远端同步提示：${res.syncError}`);
+        }
+      } catch (e) {
+        Alert.alert('保存失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [selectedTask, activeHost, refreshAllFromHost],
+  );
+
+  const handleAddTaskComment = useCallback(
+    async (content: string, replyTo?: { id?: string; author?: string; snippet?: string }) => {
+      if (!clientRef.current || !selectedTask) return;
+      try {
+        const res = await clientRef.current.call<{ comment?: TaskCommentItem }>(
+          'mobile.addTaskComment',
+          {
+            taskId: selectedTask.id,
+            content,
+            replyToId: replyTo?.id || '',
+            replyToAuthor: replyTo?.author || '',
+            replyToSnippet: replyTo?.snippet || '',
+          },
+          { idempotent: true, timeoutMs: 25_000 },
+        );
+        const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId: selectedTask.id },
+        );
+        const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
+        if (det?.id) {
+          setSelectedTask(det);
+        } else if (res?.comment) {
+          setSelectedTask(prev =>
+            prev ? { ...prev, comments: [...(prev.comments || []), res.comment!] } : prev,
+          );
+        }
+      } catch (e) {
+        Alert.alert('发布评论失败', e instanceof Error ? e.message : String(e));
+        throw e;
+      }
+    },
+    [selectedTask],
+  );
+
+  const handleEditTaskComment = useCallback(
+    async (commentId: string, content: string) => {
+      if (!clientRef.current || !selectedTask) return;
+      try {
+        const res = await clientRef.current.call<{ comment?: TaskCommentItem; notice?: string }>(
+          'mobile.editTaskComment',
+          { taskId: selectedTask.id, commentId, content },
+          { idempotent: true, timeoutMs: 25_000 },
+        );
+        const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId: selectedTask.id },
+        );
+        const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
+        if (det?.id) setSelectedTask(det);
+        if (res?.notice) Alert.alert('提示', res.notice);
+      } catch (e) {
+        Alert.alert('修改评论失败', e instanceof Error ? e.message : String(e));
+        throw e;
+      }
+    },
+    [selectedTask],
+  );
+
+  const handleDeleteTaskComment = useCallback(
+    async (commentId: string) => {
+      if (!clientRef.current || !selectedTask) return;
+      try {
+        const res = await clientRef.current.call<{ notice?: string }>(
+          'mobile.deleteTaskComment',
+          { taskId: selectedTask.id, commentId },
+          { idempotent: true, timeoutMs: 25_000 },
+        );
+        const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId: selectedTask.id },
+        );
+        const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
+        if (det?.id) setSelectedTask(det);
+        if (res?.notice) Alert.alert('提示', res.notice);
+      } catch (e) {
+        Alert.alert('删除评论失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [selectedTask],
+  );
+
+  const handleLoadDingTalkContext = useCallback(async (taskId: string) => {
+    if (!clientRef.current) return null;
+    return clientRef.current.call<DingTalkReplyContext>(
+      'mobile.getDingTalkReplyContext',
+      { taskId },
+      { timeoutMs: 20_000 },
+    );
+  }, []);
+
+  const handleLoadDingTalkDirectory = useCallback(async (refresh: boolean) => {
+    if (!clientRef.current) return null;
+    return clientRef.current.call<DingTalkDirectory>(
+      'mobile.listDingTalkDirectory',
+      { refresh },
+      { timeoutMs: 20_000 },
+    );
+  }, []);
+
+  const handleSearchDingTalkGroups = useCallback(async (query: string) => {
+    if (!clientRef.current) return [];
+    const res = await clientRef.current.call<DingTalkGroupOption[]>(
+      'mobile.searchDingTalkGroups',
+      { query },
+      { timeoutMs: 15_000 },
+    );
+    return Array.isArray(res) ? res : [];
+  }, []);
+
+  const handleLoadDingTalkGroupMembers = useCallback(async (groupId: string, groupName: string) => {
+    if (!clientRef.current) return [];
+    const res = await clientRef.current.call<DingTalkPersonOption[]>(
+      'mobile.listDingTalkGroupMembers',
+      { groupId, groupName },
+      { timeoutMs: 20_000 },
+    );
+    return Array.isArray(res) ? res : [];
+  }, []);
+
+  const handlePolishDingTalkReply = useCallback(async (req: PolishReplyRequest) => {
+    if (!clientRef.current) throw new Error('未连接到桌面端');
+    return clientRef.current.call<PolishReplyResult>(
+      'mobile.polishDingTalkReply',
+      req as unknown as Record<string, unknown>,
+      { timeoutMs: 65_000 },
+    );
+  }, []);
+
+  const handleSendDingTalkReply = useCallback(async (req: DingTalkReplyRequest) => {
+    if (!clientRef.current) throw new Error('未连接到桌面端');
+    return clientRef.current.call<DingTalkReplyResult>(
+      'mobile.sendDingTalkReply',
+      req as unknown as Record<string, unknown>,
+      { idempotent: true, timeoutMs: 35_000 },
+    );
+  }, []);
 
   const handleSubmitCR = async (
     opinion: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS',
@@ -1231,6 +1493,54 @@ export default function App() {
             onWithdrawQueued={() => void handleTaskAction('mobile.withdrawQueued', { taskId: selectedTask.id })}
             onCloseTask={() => void handleTaskAction('mobile.closeTask', { taskId: selectedTask.id })}
             onSendMessage={handleSendTaskMessage}
+            taskMeta={taskMetaCache[selectedTask.id] || null}
+            loadingMeta={loadingTaskMeta}
+            currentUserId={bootstrap?.yunxiaoUserId}
+            currentUserName={bootstrap?.yunxiaoUserName}
+            dwsReady={bootstrap?.dwsReady}
+            onFetchTaskMeta={handleFetchTaskMeta}
+            onEditTask={handleEditTask}
+            onTogglePin={async () => {
+              await handleTaskAction('mobile.togglePinTask', {
+                taskId: selectedTask.id,
+                pinned: !selectedTask.pinned,
+              });
+            }}
+            onToggleShelve={async () => {
+              if (selectedTask.st === 'shelved') {
+                await handleTaskAction('mobile.unshelveTask', { taskId: selectedTask.id });
+              } else {
+                await handleTaskAction('mobile.shelveTask', { taskId: selectedTask.id });
+              }
+            }}
+            onReopenTask={async () => {
+              await handleTaskAction('mobile.reopenTask', { taskId: selectedTask.id });
+            }}
+            onArchiveTask={async () => {
+              if (!clientRef.current || !selectedTask) return;
+              setBusy(true);
+              try {
+                await clientRef.current.call('mobile.archiveTask', { taskId: selectedTask.id }, { idempotent: true });
+                setSelectedTask(null);
+                if (activeHost) await refreshAllFromHost(clientRef.current, activeHost.hostId);
+              } catch (e) {
+                Alert.alert('归档失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onAddComment={handleAddTaskComment}
+            onEditComment={handleEditTaskComment}
+            onDeleteComment={handleDeleteTaskComment}
+            onLoadDingTalkContext={handleLoadDingTalkContext}
+            onLoadDingTalkDirectory={handleLoadDingTalkDirectory}
+            onSearchDingTalkGroups={handleSearchDingTalkGroups}
+            onLoadDingTalkGroupMembers={handleLoadDingTalkGroupMembers}
+            onPolishDingTalkReply={handlePolishDingTalkReply}
+            onSendDingTalkReply={handleSendDingTalkReply}
+            onDingTalkSent={() => {
+              if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
+            }}
           />
           </Animated.View>
         ) : selectedCR ? (
@@ -1566,6 +1876,23 @@ export default function App() {
                     void saveNotifPrefs(p);
                     if (clientRef.current && conn.state === 'connected') {
                       void registerPushTokenWithHost(clientRef.current, p).catch(() => {});
+                    }
+                  }}
+                  onTestHostNotification={async () => {
+                    if (!clientRef.current || conn.state !== 'connected') {
+                      Alert.alert('未连接到电脑', '请先确保与电脑处于连接状态再测试端到端推送。');
+                      return;
+                    }
+                    try {
+                      const res = await clientRef.current.call<{ ok?: boolean; message?: string }>(
+                        'mobile.testNotification',
+                        {},
+                      );
+                      if (res && !res.ok && res.message) {
+                        Alert.alert('推送提示', res.message);
+                      }
+                    } catch (e) {
+                      Alert.alert('测试失败', e instanceof Error ? e.message : String(e));
                     }
                   }}
                   onUnbindHost={async hostId => {

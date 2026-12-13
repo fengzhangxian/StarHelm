@@ -782,3 +782,173 @@ func TestBroadcastLiveScreenDeltaMaterializesFullScreenAndSplitAllowlist(t *test
 		t.Fatalf("expected normalized map[string]string screen event, got %#v", ev2.Payload)
 	}
 }
+
+func TestMobileTaskEditCommentAndDingTalkRPCs(t *testing.T) {
+	for _, act := range []string{
+		"mobile.fetchTaskMeta",
+		"mobile.editTask",
+		"mobile.togglePinTask",
+		"mobile.shelveTask",
+		"mobile.unshelveTask",
+		"mobile.archiveTask",
+		"mobile.reopenTask",
+		"mobile.addTaskComment",
+		"mobile.editTaskComment",
+		"mobile.deleteTaskComment",
+		"mobile.getDingTalkReplyContext",
+		"mobile.listDingTalkDirectory",
+		"mobile.listDingTalkGroupMembers",
+		"mobile.searchDingTalkGroups",
+		"mobile.polishDingTalkReply",
+		"mobile.sendDingTalkReply",
+		"mobile.testNotification",
+	} {
+		if !IsMobileActionAllowed(act) {
+			t.Fatalf("expected mobile action %q to be allowlisted", act)
+		}
+	}
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var seenAction string
+	var seenPayload []byte
+	mgr := NewManager(Options{
+		Store: st,
+		RPCFn: func(_ context.Context, action string, raw json.RawMessage) (any, error) {
+			seenAction = action
+			seenPayload = append([]byte(nil), raw...)
+			switch action {
+			case "sendDingTalkReply":
+				var req domain.DingTalkReplyRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return nil, err
+				}
+				if !req.NoDesktopFallback {
+					return nil, fmt.Errorf("expected noDesktopFallback=true from mobile")
+				}
+				return domain.DingTalkReplyResult{
+					Sent:          false,
+					Method:        "fallback_clipboard",
+					Target:        req.Target,
+					ClipboardText: req.Content,
+					Message:       "fallback ok",
+				}, nil
+			case "editTask":
+				return map[string]any{
+					"task":     map[string]any{"id": "t1", "title": "Updated"},
+					"snapshot": domain.Snapshot{Settings: domain.AppSettings{YunxiaoToken: "SECRET"}},
+				}, nil
+			case "addTaskComment":
+				return map[string]any{
+					"comment":  domain.TaskComment{ID: "c1", Content: "hello"},
+					"snapshot": domain.Snapshot{Settings: domain.AppSettings{DidaToken: "SECRET"}},
+				}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		},
+	})
+
+	// 1. mobile.sendDingTalkReply must set noDesktopFallback=true
+	resp := mgr.executeMobileRPC(context.Background(), "dev-pub", connectproto.MobileRPCRequest{
+		Action:  "mobile.sendDingTalkReply",
+		Payload: json.RawMessage(`{"taskId":"t1","targetMode":"group","target":"研发群","content":"已修复"}`),
+	})
+	if !resp.OK || seenAction != "sendDingTalkReply" {
+		t.Fatalf("mobile.sendDingTalkReply failed: ok=%v err=%s action=%s payload=%s", resp.OK, resp.Error, seenAction, string(seenPayload))
+	}
+
+	// 2. mobile.editTask must strip snapshot while keeping task
+	respEdit := mgr.executeMobileRPC(context.Background(), "dev-pub", connectproto.MobileRPCRequest{
+		Action:  "mobile.editTask",
+		Payload: json.RawMessage(`{"taskId":"t1","title":"Updated","tags":["紧急"]}`),
+	})
+	if !respEdit.OK {
+		t.Fatalf("mobile.editTask failed: %s", respEdit.Error)
+	}
+	mpEdit, ok := respEdit.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map data, got %T", respEdit.Data)
+	}
+	if _, leaked := mpEdit["snapshot"]; leaked {
+		t.Fatalf("snapshot leaked to mobile on mobile.editTask!")
+	}
+	if _, hasTask := mpEdit["task"]; !hasTask {
+		t.Fatalf("expected task preserved in mobile.editTask response, got %#v", mpEdit)
+	}
+
+	// 3. mobile.addTaskComment must strip snapshot while keeping comment
+	respCmt := mgr.executeMobileRPC(context.Background(), "dev-pub", connectproto.MobileRPCRequest{
+		Action:  "mobile.addTaskComment",
+		Payload: json.RawMessage(`{"taskId":"t1","content":"hello"}`),
+	})
+	if !respCmt.OK {
+		t.Fatalf("mobile.addTaskComment failed: %s", respCmt.Error)
+	}
+	mpCmt, ok := respCmt.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map data, got %T", respCmt.Data)
+	}
+	if _, leaked := mpCmt["snapshot"]; leaked {
+		t.Fatalf("snapshot leaked to mobile on mobile.addTaskComment!")
+	}
+	if _, hasCmt := mpCmt["comment"]; !hasCmt {
+		t.Fatalf("expected comment preserved in mobile.addTaskComment response, got %#v", mpCmt)
+	}
+}
+
+func TestSendTestNotificationBroadcastsAndReportsStatus(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := domain.DefaultSettings()
+	cfg.Connect = &domain.ConnectConfig{Enabled: true}
+	if err := st.SaveSettings(context.Background(), cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	if err := st.UpsertPairedMobileDevice(context.Background(), domain.PairedMobileDevice{
+		ID:           "mob_1",
+		DevicePubKey: "pub_1",
+		Name:         "Test Phone",
+		Platform:     "android",
+	}); err != nil {
+		t.Fatalf("UpsertPairedMobileDevice: %v", err)
+	}
+
+	mgr := NewManager(Options{Store: st})
+	mgr.running = true
+
+	// 1. Offline device without push token/webhook -> honest diagnostic message, ok=false
+	resOff, err := mgr.SendTestNotification(context.Background(), "", "")
+	if err != nil {
+		t.Fatalf("SendTestNotification offline err: %v", err)
+	}
+	if resOff.OK || resOff.OnlineDevices != 0 || resOff.PairedDevices != 1 {
+		t.Fatalf("unexpected offline result: %+v", resOff)
+	}
+
+	// 2. Simulate 1 online session -> broadcasts connect:test_notify and returns ok=true
+	mgr.mu.Lock()
+	mgr.sessions["s1"] = &mobileSession{devicePubKey: "pub_1", connected: true}
+	mgr.mu.Unlock()
+
+	resOn, err := mgr.SendTestNotification(context.Background(), "测试标题", "测试正文")
+	if err != nil {
+		t.Fatalf("SendTestNotification online err: %v", err)
+	}
+	if !resOn.OK || !resOn.WSBroadcasted || resOn.OnlineDevices != 1 {
+		t.Fatalf("unexpected online result: %+v", resOn)
+	}
+	mgr.evMu.Lock()
+	defer mgr.evMu.Unlock()
+	if len(mgr.evRing) == 0 || mgr.evRing[len(mgr.evRing)-1].event.Event != "connect:test_notify" {
+		t.Fatalf("expected connect:test_notify in evRing, got %+v", mgr.evRing)
+	}
+}

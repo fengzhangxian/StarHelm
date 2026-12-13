@@ -74,14 +74,31 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.saveSplitProjectRules":   true,
 	"mobile.setTaskSplitReviewed":    true,
 	"mobile.clearSplitRoleAssignee":  true,
-	"mobile.listAutomations":         true,
-	"mobile.listAutomationTemplates": true,
-	"mobile.saveAutomation":          true,
-	"mobile.deleteAutomation":        true,
-	"mobile.toggleAutomation":        true,
-	"mobile.runAutomationNow":        true,
-	"mobile.listAutomationRuns":      true,
-	"mobile.testAutomationCallback":  true,
+	"mobile.listAutomations":          true,
+	"mobile.listAutomationTemplates":  true,
+	"mobile.saveAutomation":           true,
+	"mobile.deleteAutomation":         true,
+	"mobile.toggleAutomation":         true,
+	"mobile.runAutomationNow":         true,
+	"mobile.listAutomationRuns":       true,
+	"mobile.testAutomationCallback":   true,
+	"mobile.fetchTaskMeta":            true,
+	"mobile.editTask":                 true,
+	"mobile.togglePinTask":            true,
+	"mobile.shelveTask":               true,
+	"mobile.unshelveTask":             true,
+	"mobile.archiveTask":              true,
+	"mobile.reopenTask":               true,
+	"mobile.addTaskComment":           true,
+	"mobile.editTaskComment":          true,
+	"mobile.deleteTaskComment":        true,
+	"mobile.getDingTalkReplyContext":  true,
+	"mobile.listDingTalkDirectory":    true,
+	"mobile.listDingTalkGroupMembers": true,
+	"mobile.searchDingTalkGroups":     true,
+	"mobile.polishDingTalkReply":      true,
+	"mobile.sendDingTalkReply":        true,
+	"mobile.testNotification":         true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
@@ -96,6 +113,9 @@ type MobileTaskSummary struct {
 	Status          domain.TaskStatus `json:"status"`
 	Source          domain.SourceKind `json:"source"`
 	SourceLabel     string            `json:"sourceLabel,omitempty"`
+	SourceStatus    string            `json:"sourceStatus,omitempty"`
+	SourceAssignee  string            `json:"sourceAssignee,omitempty"`
+	Tags            []string          `json:"tags,omitempty"`
 	DueAt           string            `json:"dueAt,omitempty"`
 	Priority        int               `json:"priority"`
 	Pinned          bool              `json:"pinned,omitempty"`
@@ -134,6 +154,10 @@ type MobileBootstrapData struct {
 	Repos               []domain.RepoEntry             `json:"repos"`
 	Stations            []MobileStationOption          `json:"stations"`
 	DingTalkWatchGroups []string                       `json:"dingTalkWatchGroups,omitempty"`
+	YunxiaoUserID       string                         `json:"yunxiaoUserId,omitempty"`
+	YunxiaoUserName     string                         `json:"yunxiaoUserName,omitempty"`
+	DWSReady            bool                           `json:"dwsReady,omitempty"`
+	DWSReason           string                         `json:"dwsReason,omitempty"`
 	ServerTimeMs        int64                          `json:"serverTimeMs"`
 }
 
@@ -227,27 +251,46 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.listAutomationRuns", "mobile.testAutomationCallback":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.fetchTaskMeta",
+		"mobile.getDingTalkReplyContext", "mobile.listDingTalkDirectory",
+		"mobile.listDingTalkGroupMembers", "mobile.searchDingTalkGroups",
+		"mobile.polishDingTalkReply":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.sendDingTalkReply":
+		return m.handleMobileSendDingTalkReply(ctx, raw)
+	case "mobile.testNotification":
+		return m.forwardDesktopRPC(ctx, "testConnectNotification", raw, false)
 	}
 
 	// Slim mutation forwarding: executes desktop RPC and strips bulky desktop Snapshot/Settings before replying!
 	desktopMutationMap := map[string]string{
-		"mobile.replyCheckpoint":       "replyCheckpoint",
-		"mobile.reviewAccept":          "reviewAccept",
-		"mobile.reviewRework":          "reviewRework",
-		"mobile.sendSteer":             "sendSteer",
-		"mobile.enqueueMessage":        "enqueueTaskMessage",
-		"mobile.cancelCurrentTurn":     "cancelCurrentTurn",
-		"mobile.abortTask":             "abortTask",
-		"mobile.withdrawQueued":        "withdrawQueued",
-		"mobile.closeTask":             "closeTask",
-		"mobile.syncSources":           "syncSources",
-		"mobile.applyTaskSplit":        "applyTaskSplit",
-		"mobile.refreshSplitChildren":  "refreshSplitChildren",
+		"mobile.replyCheckpoint":        "replyCheckpoint",
+		"mobile.reviewAccept":           "reviewAccept",
+		"mobile.reviewRework":           "reviewRework",
+		"mobile.sendSteer":              "sendSteer",
+		"mobile.enqueueMessage":         "enqueueTaskMessage",
+		"mobile.cancelCurrentTurn":      "cancelCurrentTurn",
+		"mobile.abortTask":              "abortTask",
+		"mobile.withdrawQueued":         "withdrawQueued",
+		"mobile.closeTask":              "closeTask",
+		"mobile.syncSources":            "syncSources",
+		"mobile.applyTaskSplit":         "applyTaskSplit",
+		"mobile.refreshSplitChildren":   "refreshSplitChildren",
 		"mobile.retrySplitChildYunxiao": "retrySplitChildYunxiao",
-		"mobile.removeSplitChild":      "removeSplitChild",
-		"mobile.saveSplitProjectRules": "saveSplitProjectRules",
-		"mobile.setTaskSplitReviewed":  "setTaskSplitReviewed",
+		"mobile.removeSplitChild":       "removeSplitChild",
+		"mobile.saveSplitProjectRules":  "saveSplitProjectRules",
+		"mobile.setTaskSplitReviewed":   "setTaskSplitReviewed",
 		"mobile.clearSplitRoleAssignee": "clearSplitRoleAssignee",
+		"mobile.editTask":               "editTask",
+		"mobile.togglePinTask":          "togglePinTask",
+		"mobile.shelveTask":             "shelveTask",
+		"mobile.unshelveTask":           "unshelveTask",
+		"mobile.archiveTask":            "archiveTask",
+		"mobile.reopenTask":             "reopenTask",
+		"mobile.addTaskComment":         "addTaskComment",
+		"mobile.editTaskComment":        "editTaskComment",
+		"mobile.deleteTaskComment":      "deleteTaskComment",
 	}
 	target, ok := desktopMutationMap[action]
 	if !ok {
@@ -383,6 +426,20 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 	return connectproto.MobileRPCResponse{OK: true, Data: out}
 }
 
+func (m *Manager) handleMobileSendDingTalkReply(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	var req domain.DingTalkReplyRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	// Never mutate desktop PC clipboard or pop open PC DingTalk from a mobile caller.
+	req.NoDesktopFallback = true
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	return m.forwardDesktopRPC(ctx, "sendDingTalkReply", encoded, false)
+}
+
 func (m *Manager) handleMobileAttachImage(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
 	var p struct {
 		TaskID   string `json:"taskId"`
@@ -470,6 +527,9 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		Status:          t.Status,
 		Source:          t.Source,
 		SourceLabel:     t.SourceLabel,
+		SourceStatus:    strings.TrimSpace(t.SourceStatus),
+		SourceAssignee:  strings.TrimSpace(t.SourceAssignee),
+		Tags:            append([]string(nil), t.Tags...),
 		DueAt:           strings.TrimSpace(t.DueAt),
 		Priority:        t.Priority,
 		Pinned:          t.Pinned,
@@ -519,6 +579,13 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 	hostName := m.hostName
 	m.mu.RUnlock()
 
+	dwsReady := false
+	dwsReason := ""
+	if snap.DWSStatus != nil {
+		dwsReady = snap.DWSStatus.Ready
+		dwsReason = snap.DWSStatus.Reason
+	}
+
 	return connectproto.MobileRPCResponse{
 		OK: true,
 		Data: MobileBootstrapData{
@@ -530,6 +597,10 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			Repos:               snap.Settings.Repos,
 			Stations:            stations,
 			DingTalkWatchGroups: snap.Settings.DingTalkWatchGroups,
+			YunxiaoUserID:       snap.YunxiaoUserID,
+			YunxiaoUserName:     snap.YunxiaoUserName,
+			DWSReady:            dwsReady,
+			DWSReason:           dwsReason,
 			ServerTimeMs:        m.nowMs(),
 		},
 	}

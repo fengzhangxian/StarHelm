@@ -1700,6 +1700,13 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	title, body := rawTitle, rawBody
 	if cc.PrivacyPushMode {
 		switch eventType {
+		case "test":
+			if strings.TrimSpace(title) == "" {
+				title = "星舵 · 测试通知"
+			}
+			if strings.TrimSpace(body) == "" {
+				body = "电脑端到手机端推送通道已连通"
+			}
 		case "checkpoint":
 			title = "星舵 · 待审批提醒"
 			body = "有 1 条任务需要你确认，点击查看详情"
@@ -1751,6 +1758,94 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 			}(req)
 		}
 	}
+}
+
+// TestNotificationResult reports live delivery diagnostics when testing desktop -> mobile notifications.
+type TestNotificationResult struct {
+	OK                   bool   `json:"ok"`
+	OnlineDevices        int    `json:"onlineDevices"`
+	PairedDevices        int    `json:"pairedDevices"`
+	WSBroadcasted        bool   `json:"wsBroadcasted"`
+	PushTokenCount       int    `json:"pushTokenCount"`
+	WebhookConfigured    bool   `json:"webhookConfigured"`
+	OfflinePushAttempted bool   `json:"offlinePushAttempted"`
+	Message              string `json:"message"`
+}
+
+// SendTestNotification broadcasts a live test notification to online mobile sessions over WebSocket
+// and also triggers offline push channels (push token / webhook) when configured.
+func (m *Manager) SendTestNotification(ctx context.Context, title, body string) (TestNotificationResult, error) {
+	if m.store == nil {
+		return TestNotificationResult{}, errors.New("存储未就绪")
+	}
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return TestNotificationResult{}, err
+	}
+	cc := cfg.EffectiveConnectConfig()
+	if !cc.Enabled {
+		return TestNotificationResult{}, errors.New("请先开启 StarHelm 移动连接")
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "星舵 · 测试通知"
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		body = "电脑端到手机端通知弹窗已连通"
+	}
+
+	st := m.Status(ctx)
+	pairedCount := len(st.PairedDevices)
+	onlineCount := st.OnlineDevices
+	pushTokenCount := 0
+	for _, dev := range st.PairedDevices {
+		if strings.TrimSpace(dev.PushToken) != "" {
+			pushTokenCount++
+		}
+	}
+	webhookConfigured := strings.TrimSpace(cc.WebhookPushURL) != ""
+
+	wsBroadcasted := false
+	if onlineCount > 0 {
+		m.BroadcastDesktopEvent("connect:test_notify", map[string]any{
+			"title":   title,
+			"message": body,
+			"sentAt":  m.nowFn().Format(time.RFC3339),
+		})
+		wsBroadcasted = true
+	}
+
+	offlinePushAttempted := false
+	if pairedCount > 0 && (pushTokenCount > 0 || webhookConfigured) {
+		m.DispatchPushEvent(ctx, "test", "task", "", title, body)
+		offlinePushAttempted = true
+	}
+
+	var msg string
+	switch {
+	case wsBroadcasted && offlinePushAttempted:
+		msg = fmt.Sprintf("已向 %d 台在线手机发送弹窗测试，并触发离线推送通道", onlineCount)
+	case wsBroadcasted:
+		msg = fmt.Sprintf("已向 %d 台在线手机发送通知弹窗测试", onlineCount)
+	case offlinePushAttempted:
+		msg = "当前无在线手机，已通过离线推送通道发送测试通知"
+	case pairedCount == 0:
+		msg = "暂无已配对手机，请先扫码配对"
+	default:
+		msg = "当前没有在线手机，且未配置离线推送（请先在手机打开星舵保持在线，或在下方填写 Webhook 推送地址）"
+	}
+
+	return TestNotificationResult{
+		OK:                   wsBroadcasted || offlinePushAttempted,
+		OnlineDevices:        onlineCount,
+		PairedDevices:        pairedCount,
+		WSBroadcasted:        wsBroadcasted,
+		PushTokenCount:       pushTokenCount,
+		WebhookConfigured:    webhookConfigured,
+		OfflinePushAttempted: offlinePushAttempted,
+		Message:              msg,
+	}, nil
 }
 
 func (m *Manager) getIdempotentResp(devicePubKey, reqID string) (connectproto.MobileRPCResponse, bool) {

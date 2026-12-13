@@ -1017,15 +1017,25 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		if req.Target != "" {
 			targetHint = fmt.Sprintf("「%s」", req.Target)
 		}
+		if copyAndOpen == nil {
+			return domain.DingTalkReplyResult{
+				Sent:          false,
+				Method:        "fallback_clipboard",
+				Target:        req.Target,
+				ClipboardText: clipText,
+				Message:       fmt.Sprintf("钉钉直发暂不可用（%s），请复制或转发内容发送至 %s", reason, targetHint),
+			}, nil
+		}
 		pasteShortcut := "Ctrl+V"
 		if runtime.GOOS == "darwin" {
 			pasteShortcut = "Cmd+V"
 		}
 		return domain.DingTalkReplyResult{
-			Sent:    false,
-			Method:  "fallback_clipboard",
-			Target:  req.Target,
-			Message: fmt.Sprintf("已复制回复内容并打开钉钉，请定位 %s 后直接 %s 发送（%s）", targetHint, pasteShortcut, reason),
+			Sent:          false,
+			Method:        "fallback_clipboard",
+			Target:        req.Target,
+			ClipboardText: clipText,
+			Message:       fmt.Sprintf("已复制回复内容并打开钉钉，请定位 %s 后直接 %s 发送（%s）", targetHint, pasteShortcut, reason),
 		}, nil
 	}
 

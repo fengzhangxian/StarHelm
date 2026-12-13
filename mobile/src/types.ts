@@ -70,6 +70,10 @@ export interface MobileBootstrapData {
   repos: RepoEntry[];
   stations: MobileStationOption[];
   dingTalkWatchGroups?: string[];
+  yunxiaoUserId?: string;
+  yunxiaoUserName?: string;
+  dwsReady?: boolean;
+  dwsReason?: string;
   serverTimeMs: number;
 }
 
@@ -90,6 +94,9 @@ export interface MobileTaskSummary {
   status: TaskStatus;
   source: string;
   sourceLabel?: string;
+  sourceStatus?: string;
+  sourceAssignee?: string;
+  tags?: string[];
   dueAt?: string;
   priority: number;
   pinned?: boolean;
@@ -154,7 +161,149 @@ export interface SplitRoleAssignee {
 export interface TaskMemberOption {
   id: string;
   name: string;
+  username?: string;
   role?: string;
+}
+
+export interface TaskStatusOption {
+  id: string;
+  name: string;
+  category?: string;
+  final?: boolean;
+}
+
+export interface TaskCommentItem {
+  id?: string;
+  author?: string;
+  authorId?: string;
+  content: string;
+  createdAt?: string;
+  createdAtMs?: number;
+  source?: string;
+  isMine?: boolean;
+  replyToId?: string;
+  replyToAuthor?: string;
+  edited?: boolean;
+}
+
+export interface TaskRemoteMeta {
+  taskId: string;
+  source: string;
+  description?: string;
+  comments?: TaskCommentItem[];
+  sourceMedia?: MobileTaskDetail['sourceMedia'];
+  statuses?: TaskStatusOption[];
+  members?: TaskMemberOption[];
+  currentStatus?: string;
+  currentStatusId?: string;
+  currentAssignee?: string;
+  supportsAssignee?: boolean;
+  supportsStatus?: boolean;
+  supportsStartDue?: boolean;
+  supportsTags?: boolean;
+  supportsProgress?: boolean;
+  supportsPriority?: boolean;
+  notice?: string;
+}
+
+export interface TaskEditPatch {
+  title?: string;
+  description?: string;
+  extraNotes?: string;
+  startAt?: string;
+  due?: string;
+  priority?: number;
+  tags?: string[];
+  assignee?: string;
+  assigneeId?: string;
+  reclaimToSelf?: boolean;
+  statusId?: string;
+  statusName?: string;
+  progress?: number;
+  hasProgress?: boolean;
+}
+
+export interface DingTalkMention {
+  openDingTalkId: string;
+  name: string;
+}
+
+export interface DingTalkGroupOption {
+  id: string;
+  name: string;
+  memberCount?: number;
+  lastMsgAt?: string;
+}
+
+export interface DingTalkPersonOption {
+  openDingTalkId: string;
+  name: string;
+  nick?: string;
+  displayName?: string;
+  role?: string;
+  groupName?: string;
+}
+
+export interface DingTalkReplyContext {
+  taskId: string;
+  sourceMode: 'group' | 'dm' | 'none' | string;
+  targetMode: 'group' | 'dm' | string;
+  targetName?: string;
+  targetId?: string;
+  canQuote?: boolean;
+  refConvId?: string;
+  refMsgId?: string;
+  refSenderId?: string;
+  refSenderName?: string;
+  refText?: string;
+  defaultMention?: DingTalkMention | null;
+  groupMembers?: DingTalkPersonOption[];
+}
+
+export interface DingTalkDirectory {
+  groups: DingTalkGroupOption[];
+  people: DingTalkPersonOption[];
+}
+
+export interface PolishReplyRequest {
+  taskId: string;
+  draft: string;
+  style: string;
+  customPrompt?: string;
+  target?: string;
+  engine?: string;
+}
+
+export interface PolishReplyResult {
+  reply: string;
+  engine?: string;
+  styleLabel?: string;
+  fallback?: boolean;
+  errorDetail?: string;
+}
+
+export interface DingTalkReplyRequest {
+  taskId: string;
+  targetMode: 'group' | 'dm';
+  target: string;
+  targetId?: string;
+  content: string;
+  aiTag?: boolean;
+  quote?: boolean;
+  refMsgId?: string;
+  refConvId?: string;
+  refSenderId?: string;
+  mentions?: DingTalkMention[];
+  atAll?: boolean;
+}
+
+export interface DingTalkReplyResult {
+  sent: boolean;
+  method?: string;
+  target?: string;
+  message?: string;
+  clipboardText?: string;
+  raw?: string;
 }
 
 export interface YunxiaoWorkitemTypeOption {
@@ -359,12 +508,36 @@ export interface MobileTaskDetail {
   id: string;
   title: string;
   description?: string;
+  extraNotes?: string;
   st: TaskStatus;
   source?: string;
+  externalId?: string;
   srcLbl?: string;
   sourceUrl?: string;
   sourceProject?: string;
+  sourceProjectId?: string;
+  sourceOrgId?: string;
+  sourceStatus?: string;
+  sourceStatusId?: string;
+  sourceRequester?: string;
+  sourceChannel?: string;
+  sourceAssignee?: string;
+  sourceAssigneeId?: string;
+  sourceCreatedAt?: string;
+  sourceCategory?: string;
+  dingTalkAnchor?: string;
+  dingTalkConvType?: string;
+  dingTalkSenderId?: string;
+  priority?: number;
+  startAt?: string;
   due?: string;
+  tags?: string[];
+  progress?: number;
+  pinned?: boolean;
+  handedOffTo?: string;
+  handedOffToId?: string;
+  fields?: Array<{ k: string; v: string }>;
+  wb?: string;
   bay?: string;
   bayName?: string;
   model?: string;
@@ -382,7 +555,7 @@ export interface MobileTaskDetail {
   liveScreen?: string;
   queuedMessages?: Array<{ id: string; text: string; createdAt?: string }>;
   files?: Array<{ path: string; added?: number; deleted?: number }>;
-  comments?: Array<{ id?: string; author?: string; content: string; createdAt?: string }>;
+  comments?: TaskCommentItem[];
   splitChildren?: SplitChildRecord[];
   splitReviewed?: boolean;
   splitReviewNote?: string;

@@ -68,6 +68,7 @@ interface SettingsScreenProps {
   onOpenPairScanner: () => void;
   onUpdateRelayUrl: (hostId: string, relayUrl: string) => void;
   onUpdateNotifPrefs: (p: NotificationPrefs) => void;
+  onTestHostNotification?: () => Promise<void>;
   onUnbindHost: (hostId: string) => void;
   onReconnect: () => void;
   onSubpageChange?: (inSubpage: boolean) => void;
@@ -387,6 +388,7 @@ export function SettingsScreen({
   onOpenPairScanner,
   onUpdateRelayUrl,
   onUpdateNotifPrefs,
+  onTestHostNotification,
   onUnbindHost,
   onReconnect,
   onSubpageChange,
@@ -704,7 +706,7 @@ export function SettingsScreen({
                     variant="glass"
                     size="md"
                     icon="notifications-outline"
-                    label="发送一条测试提醒"
+                    label="发送本机测试提醒"
                     onPress={async () => {
                       const ok = await triggerLocalAlertNotification({
                         title: '星舵测试提醒',
@@ -717,6 +719,17 @@ export function SettingsScreen({
                       }
                     }}
                   />
+                  {onTestHostNotification && (
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="md"
+                      icon="paper-plane-outline"
+                      label="测试电脑→手机通知"
+                      disabled={conn.state !== 'connected'}
+                      onPress={() => void onTestHostNotification()}
+                    />
+                  )}
                 </View>
               </GlassSurface>
             </>

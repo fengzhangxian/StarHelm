@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatSourceStatus,
+  priorityLabel,
+  formatDuePresetDate,
+  buildFallbackStatuses,
+} from '../src/utils/taskAttributes.ts';
+
+test('formatSourceStatus normalizes remote and local statuses cleanly', () => {
+  assert.equal(formatSourceStatus('undone', { source: 'dida365', st: 'inbox' }), '未完成');
+  assert.equal(formatSourceStatus('completed', { source: 'dida365', st: 'done' }), '已完成');
+  assert.equal(formatSourceStatus('处理中', { source: 'yunxiao', st: 'inbox' }), '处理中');
+  assert.equal(formatSourceStatus('', { source: 'local', st: 'inbox' }), '待派发');
+  assert.equal(formatSourceStatus('', { source: 'local', st: 'shelved' }), '已搁置');
+});
+
+test('priorityLabel maps StarHelm 0/1/3/5 priority levels', () => {
+  assert.equal(priorityLabel(5), '高');
+  assert.equal(priorityLabel(3), '中');
+  assert.equal(priorityLabel(1), '低');
+  assert.equal(priorityLabel(0), '无');
+  assert.equal(priorityLabel(undefined), '无');
+});
+
+test('formatDuePresetDate produces YYYY-MM-DD', () => {
+  assert.match(formatDuePresetDate(0), /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(formatDuePresetDate(1), /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(formatDuePresetDate(0, 5), /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('buildFallbackStatuses returns meta statuses first, else sensible source defaults', () => {
+  const fromMeta = buildFallbackStatuses(
+    { source: 'yunxiao' },
+    { taskId: 't1', source: 'yunxiao', statuses: [{ id: 's1', name: '待处理' }, { id: 's2', name: '已修复' }] },
+  );
+  assert.deepEqual(
+    fromMeta.map(s => s.name),
+    ['待处理', '已修复'],
+  );
+
+  const localDef = buildFallbackStatuses({ source: 'local' }, null);
+  assert.deepEqual(
+    localDef.map(s => s.id),
+    ['inbox', 'done', 'cancelled'],
+  );
+
+  const didaDef = buildFallbackStatuses({ source: 'dida365' }, null);
+  assert.deepEqual(
+    didaDef.map(s => s.id),
+    ['undone', 'completed', 'abandoned'],
+  );
+});
