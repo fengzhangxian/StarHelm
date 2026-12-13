@@ -1752,11 +1752,18 @@ type yxProjectListCacheEntry struct {
 	fetchedAt time.Time
 }
 
+type yxSplitMetaCacheEntry struct {
+	sprints   []domain.YunxiaoSprintOption
+	versions  []domain.YunxiaoVersionOption
+	fetchedAt time.Time
+}
+
 type YunxiaoAdapter struct {
 	memberMu       sync.Mutex
 	memberCache    map[string]yxMemberCacheEntry
 	memberFetchMu  map[string]*sync.Mutex
 	splitTypeCache map[string]yxSplitTypeCacheEntry
+	splitMetaCache map[string]yxSplitMetaCacheEntry
 	projListCache  map[string]yxProjectListCacheEntry
 	statusCache    []domain.TaskStatusOption
 	statusCacheAt  time.Time
@@ -2149,6 +2156,9 @@ type YunxiaoSplitContext struct {
 	DefaultTaskTypeID string
 	DefaultReqTypeID  string
 	DefaultBugTypeID  string
+	Sprints           []domain.YunxiaoSprintOption
+	DefaultSprintID   string
+	Versions          []domain.YunxiaoVersionOption
 }
 
 // CreateLinkedWorkItemRequest describes a child work item to materialize on Yunxiao (linked when parent is Yunxiao, or standalone in target project).
@@ -2159,6 +2169,11 @@ type CreateLinkedWorkItemRequest struct {
 	AssigneeID       string
 	WorkitemCategory string // "Task" (default) | "Req" | "Bug"
 	WorkitemTypeID   string
+	SprintID         string
+	VersionIDs       []string
+	ParticipantIDs   []string
+	TrackerIDs       []string
+	VerifierID       string
 }
 
 // CreateLinkedWorkItemResult returns the created Yunxiao work item identity and link mode.
@@ -2306,26 +2321,36 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	out.ProjectName = spaceName
 	out.CanCreate = true
 
-	// Lazily discover parent's workitemTypeId when missing on older pre-v0.1.50 Yunxiao tasks
+	// Lazily discover parent's workitemTypeId & sprintId when missing on Yunxiao tasks
 	parentWtID := strings.TrimSpace(parent.SourceWorkItemTypeID)
-	if parentWtID == "" && parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.ExternalID) != "" {
+	parentSprintID := ""
+	if parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.ExternalID) != "" {
 		if rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
 			"organizationId": orgID,
 			"workItemId":     strings.TrimSpace(parent.ExternalID),
 		}); err == nil {
 			if objs := decodeJSONObjects(rawWI, "workitem", "data", "result"); len(objs) > 0 {
-				parentWtID = extractObjectID(objs[0]["workitemType"], objs[0]["workitemTypeId"], objs[0]["workItemTypeId"])
+				if parentWtID == "" {
+					parentWtID = extractObjectID(objs[0]["workitemType"], objs[0]["workitemTypeId"], objs[0]["workItemTypeId"])
+				}
+				parentSprintID = extractObjectID(objs[0]["sprint"], objs[0]["sprintId"])
 			}
 		}
 	}
+	out.DefaultSprintID = parentSprintID
 
 	var wg sync.WaitGroup
 	var members []domain.TaskMemberOption
 	var subTypes, taskTypes, reqTypes, bugTypes []domain.YunxiaoWorkitemTypeOption
+	var sprints []domain.YunxiaoSprintOption
+	var versions []domain.YunxiaoVersionOption
 
 	typeCacheKey := orgID + ":" + spaceID + ":" + parentWtID
 	var cachedTypes yxSplitTypeCacheEntry
 	hasCachedTypes := false
+	metaCacheKey := orgID + ":" + spaceID
+	var cachedMeta yxSplitMetaCacheEntry
+	hasCachedMeta := false
 	y.memberMu.Lock()
 	if y.splitTypeCache != nil {
 		if ce, ok := y.splitTypeCache[typeCacheKey]; ok && time.Since(ce.fetchedAt) < 15*time.Minute && len(ce.types) > 0 {
@@ -2333,7 +2358,39 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 			hasCachedTypes = true
 		}
 	}
+	if y.splitMetaCache != nil {
+		if ce, ok := y.splitMetaCache[metaCacheKey]; ok && time.Since(ce.fetchedAt) < 10*time.Minute {
+			cachedMeta = ce
+			hasCachedMeta = true
+		}
+	}
 	y.memberMu.Unlock()
+
+	if !hasCachedMeta {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if rawSp, err := client.CallTool(ctx, "yunxiao__list_sprints", map[string]any{
+				"organizationId": orgID,
+				"id":             spaceID,
+				"status":         []string{"DOING", "TODO"},
+				"perPage":        100,
+			}); err == nil {
+				sprints = parseYunxiaoSprints(rawSp)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if rawVer, err := client.CallTool(ctx, "yunxiao__list_versions", map[string]any{
+				"organizationId": orgID,
+				"id":             spaceID,
+				"status":         []string{"DOING", "TODO"},
+				"perPage":        50,
+			}); err == nil {
+				versions = parseYunxiaoVersions(rawVer)
+			}
+		}()
+	}
 
 	wg.Add(1)
 	go func() {
@@ -2441,6 +2498,23 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	wg.Wait()
 
 	out.Members = members
+	if hasCachedMeta {
+		out.Sprints = append([]domain.YunxiaoSprintOption(nil), cachedMeta.sprints...)
+		out.Versions = append([]domain.YunxiaoVersionOption(nil), cachedMeta.versions...)
+	} else {
+		out.Sprints = sprints
+		out.Versions = versions
+		y.memberMu.Lock()
+		if y.splitMetaCache == nil {
+			y.splitMetaCache = map[string]yxSplitMetaCacheEntry{}
+		}
+		y.splitMetaCache[metaCacheKey] = yxSplitMetaCacheEntry{
+			sprints:   append([]domain.YunxiaoSprintOption(nil), sprints...),
+			versions:  append([]domain.YunxiaoVersionOption(nil), versions...),
+			fetchedAt: time.Now(),
+		}
+		y.memberMu.Unlock()
+	}
 	if hasCachedTypes {
 		out.WorkitemTypes = append([]domain.YunxiaoWorkitemTypeOption(nil), cachedTypes.types...)
 		out.DefaultTaskTypeID = cachedTypes.defaultTaskTypeID
@@ -2504,6 +2578,95 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 			fetchedAt:         time.Now(),
 		}
 		y.memberMu.Unlock()
+	}
+	return out
+}
+
+func parseYunxiaoSprints(raw string) []domain.YunxiaoSprintOption {
+	objs := decodeJSONObjects(raw, "sprints", "items", "data", "result")
+	if len(objs) == 0 {
+		return nil
+	}
+	var doing, todo, other []domain.YunxiaoSprintOption
+	seen := map[string]bool{}
+	for _, obj := range objs {
+		id := fallbackStr(strAny(obj["id"]), strAny(obj["identifier"]))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		st := strings.ToUpper(strings.TrimSpace(strAny(obj["status"])))
+		opt := domain.YunxiaoSprintOption{
+			ID:        id,
+			Name:      fallbackStr(strAny(obj["name"]), id),
+			Status:    st,
+			StartDate: strAny(obj["startDate"]),
+			EndDate:   strAny(obj["endDate"]),
+		}
+		switch st {
+		case "DOING":
+			doing = append(doing, opt)
+		case "TODO":
+			todo = append(todo, opt)
+		default:
+			other = append(other, opt)
+		}
+	}
+	out := make([]domain.YunxiaoSprintOption, 0, len(doing)+len(todo)+len(other))
+	out = append(out, doing...)
+	out = append(out, todo...)
+	out = append(out, other...)
+	return out
+}
+
+func parseYunxiaoVersions(raw string) []domain.YunxiaoVersionOption {
+	objs := decodeJSONObjects(raw, "versions", "items", "data", "result")
+	if len(objs) == 0 {
+		return nil
+	}
+	var doing, todo, other []domain.YunxiaoVersionOption
+	seen := map[string]bool{}
+	for _, obj := range objs {
+		id := fallbackStr(strAny(obj["id"]), strAny(obj["identifier"]))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		st := strings.ToUpper(strings.TrimSpace(strAny(obj["status"])))
+		opt := domain.YunxiaoVersionOption{
+			ID:     id,
+			Name:   fallbackStr(strAny(obj["name"]), id),
+			Status: st,
+		}
+		switch st {
+		case "DOING":
+			doing = append(doing, opt)
+		case "TODO":
+			todo = append(todo, opt)
+		default:
+			other = append(other, opt)
+		}
+	}
+	out := make([]domain.YunxiaoVersionOption, 0, len(doing)+len(todo)+len(other))
+	out = append(out, doing...)
+	out = append(out, todo...)
+	out = append(out, other...)
+	return out
+}
+
+func trimNonEmptyIDs(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, s := range in {
+		v := strings.TrimSpace(s)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
 	}
 	return out
 }
@@ -2669,6 +2832,21 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	}
 	if strings.TrimSpace(req.Description) != "" {
 		baseArgs["description"] = req.Description
+	}
+	if sp := strings.TrimSpace(req.SprintID); sp != "" {
+		baseArgs["sprint"] = sp
+	}
+	if vers := trimNonEmptyIDs(req.VersionIDs); len(vers) > 0 {
+		baseArgs["versions"] = vers
+	}
+	if parts := trimNonEmptyIDs(req.ParticipantIDs); len(parts) > 0 {
+		baseArgs["participants"] = parts
+	}
+	if trks := trimNonEmptyIDs(req.TrackerIDs); len(trks) > 0 {
+		baseArgs["trackers"] = trks
+	}
+	if verif := strings.TrimSpace(req.VerifierID); verif != "" {
+		baseArgs["verifier"] = verif
 	}
 
 	var raw string

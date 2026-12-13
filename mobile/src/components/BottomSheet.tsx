@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -11,6 +10,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
+import { OverlayPortal } from '../context/OverlayPortalContext';
 import { RADIUS, type ThemePalette } from '../theme';
 
 interface BottomSheetProps {
@@ -18,11 +18,13 @@ interface BottomSheetProps {
   title: string;
   theme: ThemePalette;
   onClose: () => void;
+  zIndex?: number;
   children: React.ReactNode;
 }
 
-export function BottomSheet({ visible, title, theme, onClose, children }: BottomSheetProps) {
+export function BottomSheet({ visible, title, theme, onClose, zIndex = 100, children }: BottomSheetProps) {
   const insets = useSafeAreaInsets();
+  if (!visible) return null;
   const webGlass =
     Platform.OS === 'web'
       ? ({
@@ -32,14 +34,7 @@ export function BottomSheet({ visible, title, theme, onClose, children }: Bottom
       : null;
 
   return (
-    <Modal
-      visible={visible}
-      transparent
-      statusBarTranslucent
-      navigationBarTranslucent
-      animationType="slide"
-      onRequestClose={onClose}
-    >
+    <OverlayPortal visible={visible} zIndex={zIndex} onRequestClose={onClose}>
       <KeyboardAvoidingView
         behavior="padding"
         style={styles.wrap}
@@ -84,7 +79,7 @@ export function BottomSheet({ visible, title, theme, onClose, children }: Bottom
           <View style={styles.body}>{children}</View>
         </View>
       </KeyboardAvoidingView>
-    </Modal>
+    </OverlayPortal>
   );
 }
 

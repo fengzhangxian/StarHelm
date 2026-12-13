@@ -95,7 +95,13 @@ export function SplitWorkbenchScreen({
       if (String(t.status) === 'archived') continue;
       if ((t.splitCount && t.splitCount > 0) || t.splitReviewed) {
         done.push(t);
-      } else if (!t.isSplitChild && t.status !== 'done' && t.status !== 'failed' && t.status !== 'cancelled') {
+      } else if (
+        !t.isSplitChild &&
+        t.status !== 'done' &&
+        t.status !== 'failed' &&
+        t.status !== 'cancelled' &&
+        t.status !== 'shelved'
+      ) {
         unsplit.push(t);
       }
     }

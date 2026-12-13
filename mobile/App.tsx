@@ -73,6 +73,7 @@ import { QuickCreateSheet } from './src/components/QuickCreateSheet';
 import { TaskSplitModal } from './src/components/TaskSplitModal';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
 import { PreviewProvider } from './src/context/PreviewContext';
+import { OverlayPortalHost, OverlayPortalProvider } from './src/context/OverlayPortalContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
   AutomationCallback,
@@ -331,7 +332,25 @@ export default function App() {
   const selectedTaskIdRef = useRef('');
   selectedTaskIdRef.current = selectedTask?.id || '';
   const lastWsScreenAtRef = useRef(0);
+  const lastScreenFlushAtRef = useRef(0);
+  const taskScreenTextRef = useRef('');
+  taskScreenTextRef.current = taskScreenText;
+  const screenFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshPendingRef = useRef(false);
+  const refreshDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cacheSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openingSplitTaskRef = useRef(false);
+  const activeModalOpenRef = useRef(false);
+  activeModalOpenRef.current = Boolean(
+    dispatchTargets.length > 0 ||
+      cpSheetOpen ||
+      splitModalOpen ||
+      hostSheetOpen ||
+      quickCreateOpen ||
+      pairOpen,
+  );
 
   const [selectedCR, setSelectedCR] = useState<CodeReviewItem | null>(null);
   const [crDiffText, setCrDiffText] = useState<string | null>(null);
@@ -403,38 +422,42 @@ export default function App() {
   // Initial local hydration for instant cold start
   useEffect(() => {
     (async () => {
-      const [id, list, lastId, tp, np, typo, up, fp] = await Promise.all([
-        getOrCreateDeviceIdentity(),
-        loadPairedHosts(),
-        loadActiveHostId(),
-        loadThemePref(),
-        loadNotifPrefs(),
-        loadTypographyPrefs(),
-        loadUpdatePrefs(),
-        loadFeaturePrefs(),
-      ]);
-      setIdentity(id);
-      setHosts(list);
-      setThemePref(tp);
-      setNotifPrefs(np);
-      setGlobalTypography(typo);
-      setTypography(typo);
-      setUpdatePrefs(up);
-      setFeaturePrefs(fp);
-      const chosen = list.find(h => h.hostId === lastId)?.hostId || list[0]?.hostId || '';
-      setActiveHostId(chosen);
-      if (chosen) {
-        const cache = await loadHostCache(chosen);
-        if (cache) {
-          if (cache.bootstrap) setBootstrap(cache.bootstrap);
-          if (cache.tasks) setTasks(cache.tasks);
-          if (cache.codeReviews) setCodeReviews(cache.codeReviews);
-          if (cache.automations) setAutomations(cache.automations);
-          if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
-          setCachedAt(cache.savedAt);
+      try {
+        const [id, list, lastId, tp, np, typo, up, fp] = await Promise.all([
+          getOrCreateDeviceIdentity(),
+          loadPairedHosts(),
+          loadActiveHostId(),
+          loadThemePref(),
+          loadNotifPrefs(),
+          loadTypographyPrefs(),
+          loadUpdatePrefs(),
+          loadFeaturePrefs(),
+        ]);
+        setIdentity(id);
+        setHosts(list);
+        setThemePref(tp);
+        setNotifPrefs(np);
+        setGlobalTypography(typo);
+        setTypography(typo);
+        setUpdatePrefs(up);
+        setFeaturePrefs(fp);
+        const chosen = list.find(h => h.hostId === lastId)?.hostId || list[0]?.hostId || '';
+        setActiveHostId(chosen);
+        if (chosen) {
+          const cache = await loadHostCache(chosen).catch(() => null);
+          if (cache) {
+            if (cache.bootstrap) setBootstrap(cache.bootstrap);
+            if (cache.tasks) setTasks(cache.tasks);
+            if (cache.codeReviews) setCodeReviews(cache.codeReviews);
+            if (cache.automations) setAutomations(cache.automations);
+            if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
+            setCachedAt(cache.savedAt);
+          }
+          setBootStatus('正在寻路连接电脑…');
+        } else {
+          finishBoot('星舵已就绪');
         }
-        setBootStatus('正在寻路连接电脑…');
-      } else {
+      } catch {
         finishBoot('星舵已就绪');
       }
     })();
@@ -450,7 +473,7 @@ export default function App() {
         setUpdateError('');
         if (res.hasUpdate) {
           const ign = ignoredVer ?? updatePrefs.ignoredVersion;
-          if (!silent || ign !== res.latestVersion) {
+          if (!silent || (ign !== res.latestVersion && !activeModalOpenRef.current)) {
             setUpdateModalOpen(true);
           }
         } else if (!silent) {
@@ -504,40 +527,90 @@ export default function App() {
     }
   }, []);
 
+  const scheduleSaveHostCache = useCallback(
+    (hostId: string, data: Parameters<typeof saveHostCache>[1]) => {
+      if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current);
+      cacheSaveTimerRef.current = setTimeout(() => {
+        cacheSaveTimerRef.current = null;
+        void saveHostCache(hostId, data).catch(() => {});
+      }, 1500);
+    },
+    [],
+  );
+
   const refreshAllFromHost = useCallback(
     async (client: ConnectClient, hostId: string) => {
-      try {
-        const [bs, taskRes] = await Promise.all([
-          client.call<MobileBootstrapData>('mobile.bootstrap', {}),
-          client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {}),
-        ]);
-        setBootstrap(bs);
-        setTasks(taskRes.tasks || []);
-        let crList: CodeReviewItem[] = [];
-        if (bs.codeReviewEnabled) {
-          const crRes = await client.call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', {});
-          crList = crRes.items || [];
-          setCodeReviews(crList);
-        }
-        void client
-          .call<{ jobs?: SplitJobSummary[] | null }>('mobile.listSplitJobs', {})
-          .then(res => {
-            if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
-          })
-          .catch(() => {});
-        const autoData = await refreshAutomationsFromHost(client);
-        setCachedAt(Date.now());
-        await saveHostCache(hostId, {
-          bootstrap: bs,
-          tasks: taskRes.tasks || [],
-          codeReviews: crList,
-          ...(autoData ? { automations: autoData.rules, automationRuns: autoData.runs } : {}),
-        });
-      } catch {
-        // Keep cached read-only snapshot visible if host is offline
+      if (refreshInFlightRef.current) {
+        refreshPendingRef.current = true;
+        return refreshInFlightRef.current;
       }
+      const run = (async () => {
+        try {
+          const [bs, taskRes] = await Promise.all([
+            client.call<MobileBootstrapData>('mobile.bootstrap', {}),
+            client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {}),
+          ]);
+          setBootstrap(bs);
+          setTasks(taskRes.tasks || []);
+          let crList: CodeReviewItem[] = [];
+          if (bs.codeReviewEnabled) {
+            const crRes = await client.call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', {});
+            crList = crRes.items || [];
+            setCodeReviews(crList);
+          }
+          void client
+            .call<{ jobs?: SplitJobSummary[] | null }>('mobile.listSplitJobs', {})
+            .then(res => {
+              if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+            })
+            .catch(() => {});
+          const autoData = await refreshAutomationsFromHost(client);
+          setCachedAt(Date.now());
+          scheduleSaveHostCache(hostId, {
+            bootstrap: bs,
+            tasks: taskRes.tasks || [],
+            codeReviews: crList,
+            ...(autoData ? { automations: autoData.rules, automationRuns: autoData.runs } : {}),
+          });
+        } catch {
+          // Keep cached read-only snapshot visible if host is offline
+        } finally {
+          refreshInFlightRef.current = null;
+          if (refreshPendingRef.current) {
+            refreshPendingRef.current = false;
+            if (clientRef.current === client) {
+              if (refreshDebounceTimerRef.current) clearTimeout(refreshDebounceTimerRef.current);
+              refreshDebounceTimerRef.current = setTimeout(() => {
+                refreshDebounceTimerRef.current = null;
+                if (clientRef.current === client) {
+                  void refreshAllFromHost(client, hostId);
+                }
+              }, 500);
+            }
+          }
+        }
+      })();
+      refreshInFlightRef.current = run;
+      return run;
     },
-    [refreshAutomationsFromHost],
+    [refreshAutomationsFromHost, applySplitJobs, scheduleSaveHostCache],
+  );
+
+  const scheduleRefreshAllFromHost = useCallback(
+    (client: ConnectClient, hostId: string, delayMs = 650) => {
+      if (refreshInFlightRef.current) {
+        refreshPendingRef.current = true;
+        return;
+      }
+      if (refreshDebounceTimerRef.current) clearTimeout(refreshDebounceTimerRef.current);
+      refreshDebounceTimerRef.current = setTimeout(() => {
+        refreshDebounceTimerRef.current = null;
+        if (clientRef.current === client) {
+          void refreshAllFromHost(client, hostId);
+        }
+      }, delayMs);
+    },
+    [refreshAllFromHost],
   );
 
   // Connect / reconnect when activeHost or identity changes
@@ -635,7 +708,11 @@ export default function App() {
           ev.event === 'task:done' ||
           ev.event === 'task:failed'
         ) {
-          void refreshAllFromHost(client, activeHost.hostId);
+          scheduleRefreshAllFromHost(
+            client,
+            activeHost.hostId,
+            ev.type === 'resync_required' ? 200 : 650,
+          );
           if (selectedTaskIdRef.current) {
             scheduleDetailRefresh(selectedTaskIdRef.current);
           }
@@ -706,21 +783,45 @@ export default function App() {
           const curTid = selectedTaskIdRef.current;
           if (!curTid || p?.taskId !== curTid) return;
 
+          const now = Date.now();
+          let nextText: string | null = null;
           if (typeof p.screen === 'string' && p.screen.length > 0) {
-            lastWsScreenAtRef.current = Date.now();
-            setTaskScreenText(p.screen);
-            setLastScreenUpdatedAt(Date.now());
+            nextText = p.screen;
           } else if (p.delta && typeof p.tail === 'string' && typeof p.keepLines === 'number') {
-            lastWsScreenAtRef.current = Date.now();
-            setTaskScreenText(prev => {
-              const prevLines = prev ? prev.split('\n') : [];
-              const prefix = prevLines.slice(0, Math.max(0, p.keepLines!)).join('\n');
-              return prefix ? `${prefix}\n${p.tail}` : p.tail!;
-            });
-            setLastScreenUpdatedAt(Date.now());
+            const prev = taskScreenTextRef.current;
+            const prevLines = prev ? prev.split('\n') : [];
+            const prefix = prevLines.slice(0, Math.max(0, p.keepLines)).join('\n');
+            nextText = prefix ? `${prefix}\n${p.tail}` : p.tail;
           } else if (p.dockOnly && typeof p.dockScreen === 'string' && p.dockScreen.length > 0) {
-            lastWsScreenAtRef.current = Date.now();
-            setLastScreenUpdatedAt(Date.now());
+            lastWsScreenAtRef.current = now;
+            if (now - lastScreenFlushAtRef.current >= 500) {
+              lastScreenFlushAtRef.current = now;
+              setLastScreenUpdatedAt(now);
+            }
+            return;
+          }
+
+          if (nextText !== null) {
+            lastWsScreenAtRef.current = now;
+            taskScreenTextRef.current = nextText;
+            const flush = () => {
+              if (cancelled || selectedTaskIdRef.current !== curTid) return;
+              lastScreenFlushAtRef.current = Date.now();
+              setTaskScreenText(taskScreenTextRef.current);
+              setLastScreenUpdatedAt(lastScreenFlushAtRef.current);
+            };
+            if (now - lastScreenFlushAtRef.current >= 300) {
+              if (screenFlushTimerRef.current) {
+                clearTimeout(screenFlushTimerRef.current);
+                screenFlushTimerRef.current = null;
+              }
+              flush();
+            } else if (!screenFlushTimerRef.current) {
+              screenFlushTimerRef.current = setTimeout(() => {
+                screenFlushTimerRef.current = null;
+                flush();
+              }, 300);
+            }
           }
         }
       },
@@ -752,6 +853,22 @@ export default function App() {
     return () => {
       cancelled = true;
       if (bootGuardTimer) clearTimeout(bootGuardTimer);
+      if (detailRefreshTimerRef.current) {
+        clearTimeout(detailRefreshTimerRef.current);
+        detailRefreshTimerRef.current = null;
+      }
+      if (refreshDebounceTimerRef.current) {
+        clearTimeout(refreshDebounceTimerRef.current);
+        refreshDebounceTimerRef.current = null;
+      }
+      if (screenFlushTimerRef.current) {
+        clearTimeout(screenFlushTimerRef.current);
+        screenFlushTimerRef.current = null;
+      }
+      if (cacheSaveTimerRef.current) {
+        clearTimeout(cacheSaveTimerRef.current);
+        cacheSaveTimerRef.current = null;
+      }
       client.stop();
     };
   }, [identity, activeHost?.hostId, activeHost?.relayUrl]);
@@ -928,16 +1045,21 @@ export default function App() {
       await clientRef.current.call('mobile.dispatchTask', p as unknown as Record<string, unknown>, { idempotent: true });
       setDispatchTargets([]);
       setDispatchStationId(undefined);
-      if (activeHost) await refreshAllFromHost(clientRef.current, activeHost.hostId);
-      if (selectedTask && p.taskIds.includes(selectedTask.id)) {
-        const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: selectedTask.id });
-        const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-        if (det?.id) setSelectedTask(det);
-      }
     } catch (e) {
       Alert.alert('派发失败', e instanceof Error ? e.message : String(e));
+      return;
     } finally {
       setBusy(false);
+    }
+    if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
+    if (selectedTask && p.taskIds.includes(selectedTask.id) && clientRef.current) {
+      void clientRef.current
+        .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: selectedTask.id })
+        .then(res => {
+          const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+          if (det?.id && selectedTaskIdRef.current === det.id) setSelectedTask(det);
+        })
+        .catch(() => {});
     }
   };
 
@@ -958,10 +1080,10 @@ export default function App() {
           { idempotent: true },
         );
       }
-      if (activeHost) await refreshAllFromHost(clientRef.current, activeHost.hostId);
     } finally {
       setBusy(false);
     }
+    if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
   };
 
   const handleSendTaskMessage = async (text: string, mode: 'steer' | 'queue', image: PickedImageAttachment | null) => {
@@ -995,17 +1117,25 @@ export default function App() {
 
   const handleTaskAction = async (action: string, payload: Record<string, unknown>) => {
     if (!clientRef.current || !selectedTask) return;
+    const tid = selectedTask.id;
     setBusy(true);
     try {
       await clientRef.current.call(action, payload, { idempotent: true });
-      if (activeHost) await refreshAllFromHost(clientRef.current, activeHost.hostId);
-      const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: selectedTask.id });
-      const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-      if (det?.id) setSelectedTask(det);
     } catch (e) {
       Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
+      return;
     } finally {
       setBusy(false);
+    }
+    if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
+    if (clientRef.current) {
+      void clientRef.current
+        .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: tid })
+        .then(res => {
+          const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+          if (det?.id && selectedTaskIdRef.current === tid) setSelectedTask(det);
+        })
+        .catch(() => {});
     }
   };
 
@@ -1344,8 +1474,22 @@ export default function App() {
     [],
   );
 
+  const handleCloseTaskDetail = useCallback(() => {
+    if (screenFlushTimerRef.current) {
+      clearTimeout(screenFlushTimerRef.current);
+      screenFlushTimerRef.current = null;
+    }
+    setSelectedTask(null);
+  }, []);
+
+  const handleCloseCRDetail = useCallback(() => {
+    setSelectedCR(null);
+    setCrDiffText(null);
+  }, []);
+
   return (
     <SafeAreaProvider>
+      <OverlayPortalProvider>
       <PreviewProvider
         callRpc={callPreviewRpc}
         online={conn.state === 'connected'}
@@ -1390,7 +1534,7 @@ export default function App() {
             loadingScreen={loadingScreen}
             lastScreenUpdatedAt={lastScreenUpdatedAt}
             busy={busy}
-            onBack={() => setSelectedTask(null)}
+            onBack={handleCloseTaskDetail}
             onLoadScreen={async () => {
               if (!clientRef.current) return;
               setLoadingScreen(true);
@@ -1518,16 +1662,18 @@ export default function App() {
             }}
             onArchiveTask={async () => {
               if (!clientRef.current || !selectedTask) return;
+              const tid = selectedTask.id;
               setBusy(true);
               try {
-                await clientRef.current.call('mobile.archiveTask', { taskId: selectedTask.id }, { idempotent: true });
+                await clientRef.current.call('mobile.archiveTask', { taskId: tid }, { idempotent: true });
                 setSelectedTask(null);
-                if (activeHost) await refreshAllFromHost(clientRef.current, activeHost.hostId);
               } catch (e) {
                 Alert.alert('归档失败', e instanceof Error ? e.message : String(e));
+                return;
               } finally {
                 setBusy(false);
               }
+              if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
             }}
             onAddComment={handleAddTaskComment}
             onEditComment={handleEditTaskComment}
@@ -1557,10 +1703,7 @@ export default function App() {
             diffText={crDiffText}
             loadingDiff={loadingCRDiff}
             submitting={busy}
-            onBack={() => {
-              setSelectedCR(null);
-              setCrDiffText(null);
-            }}
+            onBack={handleCloseCRDetail}
             onLoadDiff={async () => {
               if (!clientRef.current) return;
               setLoadingCRDiff(true);
@@ -1646,7 +1789,8 @@ export default function App() {
                     setRefreshing(false);
                   }}
                   onOpenTaskSplit={async taskId => {
-                    if (!clientRef.current) return;
+                    if (!clientRef.current || openingSplitTaskRef.current) return;
+                    openingSplitTaskRef.current = true;
                     try {
                       const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
                         'mobile.getTaskDetail',
@@ -1659,6 +1803,8 @@ export default function App() {
                       }
                     } catch (e) {
                       Alert.alert('打开拆单失败', e instanceof Error ? e.message : String(e));
+                    } finally {
+                      openingSplitTaskRef.current = false;
                     }
                   }}
                   onBatchStart={async (taskIds, opts) => {
@@ -2031,6 +2177,7 @@ export default function App() {
                         t.status !== 'done' &&
                         t.status !== 'failed' &&
                         t.status !== 'cancelled' &&
+                        t.status !== 'shelved' &&
                         !(t.splitCount && t.splitCount > 0) &&
                         !t.splitReviewed,
                     );
@@ -2090,6 +2237,7 @@ export default function App() {
             }}
           />
           </SafeAreaView>
+          <OverlayPortalHost />
           {bootVisible && (
             <BootSplash
               theme={theme}
@@ -2100,6 +2248,7 @@ export default function App() {
           )}
         </LiquidBackdrop>
       </PreviewProvider>
+      </OverlayPortalProvider>
     </SafeAreaProvider>
   );
 }

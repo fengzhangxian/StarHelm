@@ -1,9 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
-  Modal,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -19,6 +18,8 @@ import { GlassButton, GlassSpinner, GlassSurface, GlassSwitch, LiquidBackdrop } 
 import { BottomSheet } from './BottomSheet';
 import { ElapsedText } from './ElapsedText';
 import { MarkdownView } from './MarkdownView';
+import { OverlayPortal } from '../context/OverlayPortalContext';
+import { usePreview } from '../context/PreviewContext';
 import { pickCompressedScreenshot } from '../utils/media';
 import {
   SPLIT_ROLE_OPTIONS,
@@ -29,9 +30,11 @@ import {
   getEffectiveYunxiaoSubtaskDesc,
   getSplitModelsForStation,
   getSplitSubAgentsForStation,
+  getSplitTypesForCat,
   isSplitHostStation,
   normalizeApplySplitItems,
   normalizeProposalItems,
+  resolveSplitTypeForCat,
   splitRoleMeta,
   splitStationSupportsEffort,
 } from '../utils/splitHelpers';
@@ -75,6 +78,7 @@ interface TaskSplitDraft {
   projectRuleKey: string;
   projectRulesDraft: string;
   yunxiaoProjectId: string;
+  defaultSprintId: string;
 }
 
 // Per-task in-memory draft cache (mirrors desktop S.splitDrafts)
@@ -91,6 +95,9 @@ function mergeJobProposal(
     members: jobProp.members?.length ? jobProp.members : prev.members,
     yunxiaoProjects: jobProp.yunxiaoProjects?.length ? jobProp.yunxiaoProjects : prev.yunxiaoProjects,
     workitemTypes: jobProp.workitemTypes?.length ? jobProp.workitemTypes : prev.workitemTypes,
+    sprints: jobProp.sprints?.length ? jobProp.sprints : prev.sprints,
+    defaultSprintId: jobProp.defaultSprintId || prev.defaultSprintId,
+    versions: jobProp.versions?.length ? jobProp.versions : prev.versions,
     savedRoleAssignees:
       jobProp.savedRoleAssignees && Object.keys(jobProp.savedRoleAssignees).length > 0
         ? jobProp.savedRoleAssignees
@@ -127,9 +134,26 @@ type PickerState =
   | { kind: 'assignee'; idx: number }
   | { kind: 'dep'; idx: number }
   | { kind: 'category'; idx: number }
+  | { kind: 'workitemType'; idx: number }
+  | { kind: 'sprint'; idx: number }
+  | { kind: 'extra'; idx: number }
+  | { kind: 'sprint_all' }
   | { kind: 'project' };
 
-export function TaskSplitModal({
+function formatSprintBadge(status?: string): string {
+  const s = String(status || '').toUpperCase();
+  if (s === 'DOING') return '进行中';
+  if (s === 'TODO') return '未开始';
+  if (s === 'DONE' || s === 'ARCHIVED') return '已结束';
+  return '';
+}
+
+export function TaskSplitModal(props: TaskSplitModalProps) {
+  if (!props.visible || !props.task) return null;
+  return <TaskSplitModalInner {...props} task={props.task} />;
+}
+
+function TaskSplitModalInner({
   visible,
   theme,
   task,
@@ -142,10 +166,11 @@ export function TaskSplitModal({
   onClose,
   onApplied,
   onReviewedChanged,
-}: TaskSplitModalProps) {
+}: Omit<TaskSplitModalProps, 'task'> & { task: MobileTaskDetail }) {
   const [mode, setMode] = useState<'requirement' | 'steps'>('requirement');
   const [proposal, setProposal] = useState<SubtaskSplitProposal | null>(null);
   const insets = useSafeAreaInsets();
+  const { openImagePreview, openFilePreview } = usePreview();
   const [items, setItems] = useState<SubtaskSplitItem[]>([]);
   const [extraPrompt, setExtraPrompt] = useState('');
   const [lockedRoles, setLockedRoles] = useState<string[]>([]);
@@ -164,6 +189,7 @@ export function TaskSplitModal({
   const [projectRuleKey, setProjectRuleKey] = useState('');
   const [projectRulesDraft, setProjectRulesDraft] = useState('');
   const [yunxiaoProjectId, setYunxiaoProjectId] = useState('');
+  const [defaultSprintId, setDefaultSprintId] = useState('');
   const [origDescOpen, setOrigDescOpen] = useState(false);
   const [files, setFiles] = useState<SplitRefFile[]>([]);
   const [removedFilePaths, setRemovedFilePaths] = useState<string[]>([]);
@@ -241,6 +267,7 @@ export function TaskSplitModal({
       setProjectRuleKey(saved.projectRuleKey);
       setProjectRulesDraft(saved.projectRulesDraft);
       setYunxiaoProjectId(saved.yunxiaoProjectId || '');
+      setDefaultSprintId(saved.defaultSprintId || '');
       setComposerExpanded(saved.items.length === 0);
     } else {
       const defMode: 'requirement' | 'steps' =
@@ -263,6 +290,7 @@ export function TaskSplitModal({
       setProjectRuleKey('');
       setProjectRulesDraft('');
       setYunxiaoProjectId('');
+      setDefaultSprintId('');
       setComposerExpanded(true);
     }
 
@@ -274,6 +302,9 @@ export function TaskSplitModal({
         if (job.proposal) {
           setProposal(prev => mergeJobProposal(prev, job.proposal!));
           if (job.proposal.yunxiaoProjectId) setYunxiaoProjectId(job.proposal.yunxiaoProjectId);
+          if (job.proposal.defaultSprintId && !saved?.defaultSprintId) {
+            setDefaultSprintId(job.proposal.defaultSprintId);
+          }
         }
         const savedRound = saved?.history?.length || 0;
         const jobRound = job.round || job.history?.length || 0;
@@ -327,6 +358,9 @@ export function TaskSplitModal({
             : prep,
         );
         if (prep.yunxiaoProjectId) setYunxiaoProjectId(prep.yunxiaoProjectId);
+        if (prep.defaultSprintId && !saved?.defaultSprintId) {
+          setDefaultSprintId(prep.defaultSprintId);
+        }
         if (!saved && (prep.mode === 'requirement' || prep.mode === 'steps')) {
           setMode(prep.mode);
         }
@@ -386,6 +420,7 @@ export function TaskSplitModal({
       projectRuleKey,
       projectRulesDraft,
       yunxiaoProjectId,
+      defaultSprintId,
     });
   };
 
@@ -440,6 +475,7 @@ export function TaskSplitModal({
         if (job.proposal) {
           setProposal(prevProp => mergeJobProposal(prevProp, job.proposal!));
           if (job.proposal.yunxiaoProjectId) setYunxiaoProjectId(job.proposal.yunxiaoProjectId);
+          if (job.proposal.defaultSprintId) setDefaultSprintId(cur => cur || job.proposal!.defaultSprintId || '');
         }
         if (Array.isArray(job.draftItems) && job.draftItems.length > 0) {
           const norm = normalizeProposalItems({
@@ -508,13 +544,23 @@ export function TaskSplitModal({
         if (typeof prep.projectSplitRules === 'string') {
           setProjectRulesDraft(prep.projectSplitRules);
         }
+        const nextSpId = prep.defaultSprintId || '';
+        const nextSpObj = (prep.sprints || []).find(s => s.id === nextSpId);
+        setDefaultSprintId(nextSpId);
         setItems(prev =>
-          prev.map(it => ({
-            ...it,
-            yunxiaoProjectId: prep.yunxiaoProjectId || nextProjectId,
-            workitemTypeId: '',
-            workitemTypeName: '',
-          })),
+          prev.map(it => {
+            const cat = it.workitemCategory === 'Req' ? 'Req' : it.workitemCategory === 'Bug' ? 'Bug' : 'Task';
+            const wt = resolveSplitTypeForCat(prep, cat);
+            return {
+              ...it,
+              yunxiaoProjectId: prep.yunxiaoProjectId || nextProjectId,
+              workitemTypeId: wt.id,
+              workitemTypeName: wt.name,
+              sprintId: nextSpId,
+              sprintName: nextSpObj?.name || '',
+              versionIds: [],
+            };
+          }),
         );
       }
     } catch (e) {
@@ -526,11 +572,13 @@ export function TaskSplitModal({
     }
   };
 
-  if (!task) return null;
-
   const isReqMode = mode === 'requirement';
   const canYX = Boolean(proposal?.canCreateYunxiao);
   const members: TaskMemberOption[] = Array.isArray(proposal?.members) ? proposal!.members : [];
+  const sprints = Array.isArray(proposal?.sprints) ? proposal!.sprints : [];
+  const versions = Array.isArray(proposal?.versions) ? proposal!.versions : [];
+  const effectiveDefaultSprintId = defaultSprintId || proposal?.defaultSprintId || '';
+  const defaultSprintObj = sprints.find(s => s.id === effectiveDefaultSprintId);
   const existingChildren = Array.isArray(task.splitChildren) ? task.splitChildren : [];
   const savedDefaults = proposal?.savedRoleAssignees
     ? Object.entries(proposal.savedRoleAssignees)
@@ -853,6 +901,7 @@ export function TaskSplitModal({
 
   const addEmptyItem = () => {
     const defSelf = !isReqMode;
+    const wt = resolveSplitTypeForCat(proposal, 'Task');
     setItems(prev => [
       ...prev,
       {
@@ -869,6 +918,14 @@ export function TaskSplitModal({
         createYunxiao: Boolean(isReqMode && canYX),
         createLocalTask: true,
         workitemCategory: 'Task',
+        workitemTypeId: wt.id,
+        workitemTypeName: wt.name,
+        sprintId: effectiveDefaultSprintId,
+        sprintName: defaultSprintObj?.name || '',
+        versionIds: [],
+        participantIds: [],
+        trackerIds: [],
+        verifierId: '',
         yunxiaoProjectId: yunxiaoProjectId || proposal?.yunxiaoProjectId || '',
       },
     ]);
@@ -888,11 +945,9 @@ export function TaskSplitModal({
     : members;
 
   return (
-    <Modal
+    <OverlayPortal
       visible={visible}
-      statusBarTranslucent
-      navigationBarTranslucent
-      animationType="slide"
+      zIndex={200}
       onRequestClose={() => handleClose()}
     >
       <LiquidBackdrop theme={theme}>
@@ -1013,6 +1068,73 @@ export function TaskSplitModal({
                     ) : (
                       <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无详细需求描述</Text>
                     )}
+                    {(() => {
+                      const rawAtts = [
+                        ...(Array.isArray(task.attachments)
+                          ? task.attachments.map(a => ({
+                              key: `att_${a.id || a.storedPath || a.name}`,
+                              name: a.name || '附件',
+                              path: a.storedPath || a.path || '',
+                              url: '',
+                              isImage:
+                                /\.(?:png|jpe?g|webp|gif|bmp|svg)$/i.test(a.name || a.storedPath || '') ||
+                                /^image\//i.test(a.mimeType || ''),
+                            }))
+                          : []),
+                        ...(Array.isArray(task.sourceMedia)
+                          ? task.sourceMedia.map(m => ({
+                              key: `sm_${m.id}`,
+                              name: m.name || '远端附件',
+                              path: m.localPath || '',
+                              url: m.previewUrl || m.remoteUrl || '',
+                              isImage:
+                                m.kind === 'image' ||
+                                /\.(?:png|jpe?g|webp|gif|bmp|svg)$/i.test(m.name || m.localPath || m.remoteUrl || '') ||
+                                /^image\//i.test(m.mimeType || ''),
+                            }))
+                          : []),
+                      ];
+                      if (rawAtts.length === 0) return null;
+                      return (
+                        <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, paddingTop: 8, gap: 6 }}>
+                          <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>
+                            原始附件 ({rawAtts.length}) · 点击预览
+                          </Text>
+                          <View style={styles.chipWrap}>
+                            {rawAtts.map(a => (
+                              <Pressable
+                                key={a.key}
+                                onPress={() => {
+                                  const target = a.path || a.url;
+                                  if (!target) return;
+                                  Haptics.selectionAsync().catch(() => {});
+                                  if (a.isImage) {
+                                    openImagePreview(target, { title: a.name, taskId: task.id });
+                                  } else if (a.path) {
+                                    openFilePreview(a.path, { title: a.name, taskId: task.id });
+                                  } else if (a.url) {
+                                    void Linking.openURL(a.url).catch(() => {});
+                                  }
+                                }}
+                                style={[
+                                  styles.miniTag,
+                                  { backgroundColor: theme.sub, borderColor: theme.accentBorder },
+                                ]}
+                              >
+                                <Ionicons
+                                  name={a.isImage ? 'image-outline' : 'document-attach-outline'}
+                                  size={13}
+                                  color={theme.accent}
+                                />
+                                <Text style={{ color: theme.text1, fontSize: 11.5, maxWidth: 180 }} numberOfLines={1}>
+                                  {a.name}
+                                </Text>
+                              </Pressable>
+                            ))}
+                          </View>
+                        </View>
+                      );
+                    })()}
                     {Array.isArray(task.comments) && task.comments.length > 0 && (
                       <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, paddingTop: 8, gap: 6 }}>
                         <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>
@@ -1041,45 +1163,85 @@ export function TaskSplitModal({
                   {
                     backgroundColor: canYX ? theme.okSoft : theme.sub,
                     borderColor: canYX ? theme.okBorder : theme.border,
+                    flexDirection: 'column',
+                    alignItems: 'stretch',
+                    gap: 6,
                   },
                 ]}
               >
-                <Ionicons
-                  name={canYX ? 'cloud-done-outline' : preparing ? 'sync-outline' : 'laptop-outline'}
-                  size={14}
-                  color={canYX ? theme.ok : theme.text3}
-                />
-                <Text style={{ flex: 1, color: canYX ? theme.text1 : theme.text2, fontSize: 12 }}>
-                  {canYX
-                    ? `${task.source !== 'yunxiao' ? '可建云效单' : '云效直连'} · ${
-                        proposal?.yunxiaoProjectName || task.sourceProject || '默认项目'
-                      } · 成员 ${members.length} 人${
-                        proposal?.syncedCommentCount ? ` · ${proposal.syncedCommentCount} 条评论` : ''
-                      }`
-                    : preparing
-                      ? '正在同步云效项目、成员与评论…'
-                      : '本地拆解模式（当前未连接云效）'}
-                </Text>
-                {canYX && Array.isArray(proposal?.yunxiaoProjects) && proposal!.yunxiaoProjects!.length > 1 && (
-                  <Pressable
-                    disabled={preparing || effectiveLoading}
-                    onPress={() => setPicker({ kind: 'project' })}
-                    style={[
-                      styles.selChip,
-                      {
-                        backgroundColor: theme.bg,
-                        borderColor: theme.border,
-                        paddingVertical: 4,
-                        paddingHorizontal: 9,
-                        gap: 3,
-                        opacity: preparing || effectiveLoading ? 0.45 : 1,
-                      },
-                    ]}
-                  >
-                    <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>切换项目</Text>
-                    <Ionicons name="chevron-down" size={12} color={theme.accent} />
-                  </Pressable>
-                )}
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <Ionicons
+                    name={canYX ? 'cloud-done-outline' : preparing ? 'sync-outline' : 'laptop-outline'}
+                    size={14}
+                    color={canYX ? theme.ok : theme.text3}
+                  />
+                  <Text style={{ flex: 1, color: canYX ? theme.text1 : theme.text2, fontSize: 12 }}>
+                    {canYX
+                      ? `${task.source !== 'yunxiao' ? '可建云效单' : '云效直连'} · ${
+                          proposal?.yunxiaoProjectName || task.sourceProject || '默认项目'
+                        } · 成员 ${members.length} 人${
+                          proposal?.syncedCommentCount ? ` · ${proposal.syncedCommentCount} 条评论` : ''
+                        }`
+                      : preparing
+                        ? '正在同步云效项目、成员与评论…'
+                        : '本地拆解模式（当前未连接云效）'}
+                  </Text>
+                </View>
+                {canYX &&
+                  ((Array.isArray(proposal?.yunxiaoProjects) && proposal!.yunxiaoProjects!.length > 1) ||
+                    sprints.length > 0) && (
+                    <View style={styles.chipWrap}>
+                      {Array.isArray(proposal?.yunxiaoProjects) && proposal!.yunxiaoProjects!.length > 1 && (
+                        <Pressable
+                          disabled={preparing || effectiveLoading}
+                          onPress={() => setPicker({ kind: 'project' })}
+                          style={[
+                            styles.selChip,
+                            {
+                              backgroundColor: theme.bg,
+                              borderColor: theme.border,
+                              paddingVertical: 4,
+                              paddingHorizontal: 9,
+                              gap: 3,
+                              opacity: preparing || effectiveLoading ? 0.45 : 1,
+                            },
+                          ]}
+                        >
+                          <Ionicons name="folder-outline" size={12} color={theme.accent} />
+                          <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                            切换项目
+                          </Text>
+                          <Ionicons name="chevron-down" size={12} color={theme.accent} />
+                        </Pressable>
+                      )}
+                      {sprints.length > 0 && (
+                        <Pressable
+                          disabled={preparing || effectiveLoading}
+                          onPress={() => setPicker({ kind: 'sprint_all' })}
+                          style={[
+                            styles.selChip,
+                            {
+                              backgroundColor: defaultSprintObj ? theme.accentSoft : theme.bg,
+                              borderColor: defaultSprintObj ? theme.accentBorder : theme.border,
+                              paddingVertical: 4,
+                              paddingHorizontal: 9,
+                              gap: 3,
+                              opacity: preparing || effectiveLoading ? 0.45 : 1,
+                            },
+                          ]}
+                        >
+                          <Ionicons name="repeat-outline" size={12} color={theme.accent} />
+                          <Text
+                            style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700', maxWidth: 160 }}
+                            numberOfLines={1}
+                          >
+                            {defaultSprintObj ? `默认迭代：${defaultSprintObj.name}` : '统一设置迭代'}
+                          </Text>
+                          <Ionicons name="chevron-down" size={12} color={theme.accent} />
+                        </Pressable>
+                      )}
+                    </View>
+                  )}
               </View>
 
               {bannerMsg ? (
@@ -1568,7 +1730,7 @@ export function TaskSplitModal({
                     placeholderTextColor={theme.text3}
                   />
 
-                  {/* Attached Reference Files / Screenshots */}
+                  {/* Attached Reference Files / Screenshots (tap to preview, × to remove) */}
                   {files.length > 0 && (
                     <View style={styles.chipWrap}>
                       {files.map((f, fIdx) => (
@@ -1576,14 +1738,28 @@ export function TaskSplitModal({
                           key={`${f.storedPath}_${fIdx}`}
                           style={[styles.miniTag, { backgroundColor: theme.sub, borderColor: theme.border }]}
                         >
-                          <Ionicons
-                            name={f.isImage ? 'image-outline' : 'document-attach-outline'}
-                            size={12}
-                            color={theme.accent}
-                          />
-                          <Text style={{ color: theme.text2, fontSize: 11.5, maxWidth: 150 }} numberOfLines={1}>
-                            {f.name}
-                          </Text>
+                          <Pressable
+                            onPress={() => {
+                              if (!f.storedPath) return;
+                              Haptics.selectionAsync().catch(() => {});
+                              if (f.isImage) {
+                                openImagePreview(f.storedPath, { title: f.name, taskId: task.id });
+                              } else {
+                                openFilePreview(f.storedPath, { title: f.name, taskId: task.id });
+                              }
+                            }}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
+                            hitSlop={4}
+                          >
+                            <Ionicons
+                              name={f.isImage ? 'image-outline' : 'document-attach-outline'}
+                              size={13}
+                              color={theme.accent}
+                            />
+                            <Text style={{ color: theme.text1, fontSize: 11.5, maxWidth: 150 }} numberOfLines={1}>
+                              {f.name}
+                            </Text>
+                          </Pressable>
                           <Pressable onPress={() => handleRemoveFile(fIdx)} hitSlop={6}>
                             <Ionicons name="close" size={12} color={theme.text3} />
                           </Pressable>
@@ -1987,20 +2163,123 @@ export function TaskSplitModal({
                                   </Text>
                                 </Pressable>
 
-                                {canYX && it.createYunxiao && (
-                                  <Pressable
-                                    onPress={() => setPicker({ kind: 'category', idx })}
-                                    style={[styles.selChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                                  >
-                                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
-                                      {it.workitemCategory === 'Req'
-                                        ? '需求 (Req) ▾'
-                                        : it.workitemCategory === 'Bug'
-                                          ? '缺陷 (Bug) ▾'
-                                          : '任务 (Task) ▾'}
-                                    </Text>
-                                  </Pressable>
-                                )}
+                                {canYX && it.createYunxiao && (() => {
+                                  const curCat =
+                                    it.workitemCategory === 'Req'
+                                      ? 'Req'
+                                      : it.workitemCategory === 'Bug'
+                                        ? 'Bug'
+                                        : 'Task';
+                                  const catTypes = getSplitTypesForCat(proposal, curCat);
+                                  const resolvedWt = resolveSplitTypeForCat(
+                                    proposal,
+                                    curCat,
+                                    it.workitemTypeId || '',
+                                  );
+                                  const wtName = it.workitemTypeName || resolvedWt.name;
+                                  const curSprintObj = sprints.find(s => s.id === it.sprintId);
+                                  const curSprintLbl = curSprintObj?.name || it.sprintName || '';
+                                  const extraCnt =
+                                    (it.versionIds?.length || 0) +
+                                    (it.participantIds?.length || 0) +
+                                    (it.trackerIds?.length || 0) +
+                                    (it.verifierId ? 1 : 0);
+                                  return (
+                                    <>
+                                      <Pressable
+                                        onPress={() => setPicker({ kind: 'category', idx })}
+                                        style={[styles.selChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                                      >
+                                        <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
+                                          {curCat === 'Req'
+                                            ? '需求 ▾'
+                                            : curCat === 'Bug'
+                                              ? '缺陷 ▾'
+                                              : '任务 ▾'}
+                                        </Text>
+                                      </Pressable>
+
+                                      {catTypes.length > 0 && (
+                                        <Pressable
+                                          onPress={() => setPicker({ kind: 'workitemType', idx })}
+                                          style={[
+                                            styles.selChip,
+                                            {
+                                              backgroundColor: theme.accentSoft,
+                                              borderColor: theme.accentBorder,
+                                            },
+                                          ]}
+                                        >
+                                          <Text
+                                            style={{ color: theme.accent, fontSize: 12, fontWeight: '600', maxWidth: 130 }}
+                                            numberOfLines={1}
+                                          >
+                                            {wtName} ▾
+                                          </Text>
+                                        </Pressable>
+                                      )}
+
+                                      {sprints.length > 0 && (
+                                        <Pressable
+                                          onPress={() => setPicker({ kind: 'sprint', idx })}
+                                          style={[
+                                            styles.selChip,
+                                            {
+                                              backgroundColor: curSprintLbl ? theme.accentSoft : theme.sub,
+                                              borderColor: curSprintLbl ? theme.accentBorder : theme.border,
+                                            },
+                                          ]}
+                                        >
+                                          <Ionicons
+                                            name="repeat-outline"
+                                            size={12}
+                                            color={curSprintLbl ? theme.accent : theme.text3}
+                                          />
+                                          <Text
+                                            style={{
+                                              color: curSprintLbl ? theme.accent : theme.text2,
+                                              fontSize: 12,
+                                              fontWeight: curSprintLbl ? '600' : '500',
+                                              maxWidth: 130,
+                                            }}
+                                            numberOfLines={1}
+                                          >
+                                            {curSprintLbl || '迭代'} ▾
+                                          </Text>
+                                        </Pressable>
+                                      )}
+
+                                      <Pressable
+                                        onPress={() => {
+                                          setMemberSearch('');
+                                          setPicker({ kind: 'extra', idx });
+                                        }}
+                                        style={[
+                                          styles.selChip,
+                                          {
+                                            backgroundColor: extraCnt > 0 ? theme.accentSoft : theme.sub,
+                                            borderColor: extraCnt > 0 ? theme.accentBorder : theme.border,
+                                          },
+                                        ]}
+                                      >
+                                        <Ionicons
+                                          name="options-outline"
+                                          size={12}
+                                          color={extraCnt > 0 ? theme.accent : theme.text3}
+                                        />
+                                        <Text
+                                          style={{
+                                            color: extraCnt > 0 ? theme.accent : theme.text2,
+                                            fontSize: 12,
+                                            fontWeight: extraCnt > 0 ? '600' : '500',
+                                          }}
+                                        >
+                                          {extraCnt > 0 ? `更多 (${extraCnt})` : '更多参数'}
+                                        </Text>
+                                      </Pressable>
+                                    </>
+                                  );
+                                })()}
 
                                 <Pressable
                                   onPress={() => setPicker({ kind: 'dep', idx })}
@@ -2289,19 +2568,28 @@ export function TaskSplitModal({
             </View>
           </KeyboardAvoidingView>
 
-          {/* Picker BottomSheet for Role / Assignee / Dependency / Category / Yunxiao Project */}
+          {/* Picker BottomSheet (rendered via OverlayPortal zIndex 250 — zero nested Android Dialogs) */}
           <BottomSheet
             visible={picker !== null}
+            zIndex={250}
             title={
               picker?.kind === 'role'
                 ? '选择职能角色'
                 : picker?.kind === 'assignee'
                   ? '选择负责人'
                   : picker?.kind === 'category'
-                    ? '选择云效工作项类型'
-                    : picker?.kind === 'project'
-                      ? '选择目标云效项目'
-                      : '选择前置依赖'
+                    ? '选择云效大类'
+                    : picker?.kind === 'workitemType'
+                      ? '选择工作项类型'
+                      : picker?.kind === 'sprint'
+                        ? '选择所属迭代'
+                        : picker?.kind === 'sprint_all'
+                          ? '统一设置全部子单迭代'
+                          : picker?.kind === 'extra'
+                            ? '更多云效参数'
+                            : picker?.kind === 'project'
+                              ? '选择目标云效项目'
+                              : '选择前置依赖'
             }
             theme={theme}
             onClose={() => setPicker(null)}
@@ -2320,10 +2608,11 @@ export function TaskSplitModal({
                     <Pressable
                       key={catVal}
                       onPress={() => {
+                        const wt = resolveSplitTypeForCat(proposal, catVal);
                         updateItem(picker.idx, {
                           workitemCategory: catVal,
-                          workitemTypeId: '',
-                          workitemTypeName: '',
+                          workitemTypeId: wt.id,
+                          workitemTypeName: wt.name,
                         });
                         setPicker(null);
                       }}
@@ -2344,6 +2633,292 @@ export function TaskSplitModal({
                 })}
               </View>
             )}
+
+            {picker?.kind === 'workitemType' && (() => {
+              const curIt = items[picker.idx];
+              const curCat =
+                curIt?.workitemCategory === 'Req'
+                  ? 'Req'
+                  : curIt?.workitemCategory === 'Bug'
+                    ? 'Bug'
+                    : 'Task';
+              const catTypes = getSplitTypesForCat(proposal, curCat);
+              const resolvedWt = resolveSplitTypeForCat(proposal, curCat, curIt?.workitemTypeId || '');
+              const activeId = curIt?.workitemTypeId || resolvedWt.id;
+              return (
+                <ScrollView style={{ maxHeight: 340 }}>
+                  <View style={{ gap: 8, paddingBottom: 12 }}>
+                    {catTypes.length === 0 ? (
+                      <Text style={{ color: theme.text3, fontSize: 13, paddingVertical: 12 }}>
+                        当前项目该分类下暂无可选子类型
+                      </Text>
+                    ) : (
+                      catTypes.map(t => {
+                        const active = activeId === t.id;
+                        return (
+                          <Pressable
+                            key={t.id}
+                            onPress={() => {
+                              updateItem(picker.idx, {
+                                workitemTypeId: t.id,
+                                workitemTypeName: t.name,
+                              });
+                              setPicker(null);
+                            }}
+                            style={[
+                              styles.pickRow,
+                              {
+                                backgroundColor: active ? theme.accentSoft : theme.sub,
+                                borderColor: active ? theme.accent : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                              {t.name}
+                            </Text>
+                            {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
+                          </Pressable>
+                        );
+                      })
+                    )}
+                  </View>
+                </ScrollView>
+              );
+            })()}
+
+            {(picker?.kind === 'sprint' || picker?.kind === 'sprint_all') && (() => {
+              const isAll = picker.kind === 'sprint_all';
+              const activeId = isAll ? defaultSprintId : items[picker.idx]?.sprintId || '';
+              const applyPick = (spId: string, spName: string) => {
+                if (isAll) {
+                  setDefaultSprintId(spId);
+                  setItems(prev => prev.map(it => ({ ...it, sprintId: spId, sprintName: spName })));
+                } else {
+                  updateItem(picker.idx, { sprintId: spId, sprintName: spName });
+                }
+                setPicker(null);
+              };
+              return (
+                <ScrollView style={{ maxHeight: 360 }}>
+                  <View style={{ gap: 8, paddingBottom: 12 }}>
+                    <Pressable
+                      onPress={() => applyPick('', '')}
+                      style={[
+                        styles.pickRow,
+                        {
+                          backgroundColor: !activeId ? theme.accentSoft : theme.sub,
+                          borderColor: !activeId ? theme.accent : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: !activeId ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                        不指定迭代
+                      </Text>
+                      {!activeId && <Ionicons name="checkmark" size={16} color={theme.accent} />}
+                    </Pressable>
+                    {sprints.map(sp => {
+                      const active = activeId === sp.id;
+                      const stBadge = formatSprintBadge(sp.status);
+                      return (
+                        <Pressable
+                          key={sp.id}
+                          onPress={() => applyPick(sp.id, sp.name)}
+                          style={[
+                            styles.pickRow,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.sub,
+                              borderColor: active ? theme.accent : theme.border,
+                            },
+                          ]}
+                        >
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                              {sp.name}
+                            </Text>
+                            {stBadge ? (
+                              <Text style={{ color: sp.status === 'DOING' ? theme.ok : theme.text3, fontSize: 11.5 }}>
+                                {stBadge}
+                              </Text>
+                            ) : null}
+                          </View>
+                          {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </ScrollView>
+              );
+            })()}
+
+            {picker?.kind === 'extra' && (() => {
+              const curIt = items[picker.idx];
+              if (!curIt) return null;
+              const vIds = Array.isArray(curIt.versionIds) ? curIt.versionIds : [];
+              const pIds = Array.isArray(curIt.participantIds) ? curIt.participantIds : [];
+              const tIds = Array.isArray(curIt.trackerIds) ? curIt.trackerIds : [];
+              const verId = curIt.verifierId || '';
+              const toggleInList = (
+                field: 'versionIds' | 'participantIds' | 'trackerIds',
+                id: string,
+              ) => {
+                const base = Array.isArray(curIt[field]) ? curIt[field]! : [];
+                const next = base.includes(id) ? base.filter(x => x !== id) : [...base, id];
+                updateItem(picker.idx, { [field]: next });
+              };
+              return (
+                <View style={{ gap: 10 }}>
+                  {members.length > 8 && (
+                    <TextInput
+                      style={[styles.smInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                      value={memberSearch}
+                      onChangeText={setMemberSearch}
+                      placeholder="筛选成员姓名…"
+                      placeholderTextColor={theme.text3}
+                    />
+                  )}
+                  <ScrollView style={{ maxHeight: 380 }} keyboardShouldPersistTaps="handled">
+                    <View style={{ gap: 14, paddingBottom: 14 }}>
+                      {versions.length > 0 && (
+                        <View style={{ gap: 6 }}>
+                          <Text style={[styles.lbl, { color: theme.text2 }]}>
+                            规划版本{vIds.length > 0 ? `（已选 ${vIds.length}）` : ''}
+                          </Text>
+                          <View style={styles.chipWrap}>
+                            {versions.map(v => {
+                              const active = vIds.includes(v.id);
+                              return (
+                                <Pressable
+                                  key={v.id}
+                                  onPress={() => toggleInList('versionIds', v.id)}
+                                  style={[
+                                    styles.selChip,
+                                    {
+                                      backgroundColor: active ? theme.accentSoft : theme.sub,
+                                      borderColor: active ? theme.accent : theme.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                                    {active ? '✓ ' : ''}
+                                    {v.name}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      )}
+
+                      <View style={{ gap: 6 }}>
+                        <Text style={[styles.lbl, { color: theme.text2 }]}>验证人（单选）</Text>
+                        <View style={styles.chipWrap}>
+                          <Pressable
+                            onPress={() => updateItem(picker.idx, { verifierId: '' })}
+                            style={[
+                              styles.selChip,
+                              {
+                                backgroundColor: !verId ? theme.accentSoft : theme.sub,
+                                borderColor: !verId ? theme.accent : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: !verId ? theme.accent : theme.text2, fontSize: 12, fontWeight: '600' }}>
+                              不指定
+                            </Text>
+                          </Pressable>
+                          {filteredMembers.map(m => {
+                            const active = verId === m.id;
+                            return (
+                              <Pressable
+                                key={`v_${m.id}`}
+                                onPress={() => updateItem(picker.idx, { verifierId: active ? '' : m.id })}
+                                style={[
+                                  styles.selChip,
+                                  {
+                                    backgroundColor: active ? theme.accentSoft : theme.sub,
+                                    borderColor: active ? theme.accent : theme.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                                  {active ? '✓ ' : ''}
+                                  {m.name}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View style={{ gap: 6 }}>
+                        <Text style={[styles.lbl, { color: theme.text2 }]}>
+                          参与人（多选{pIds.length > 0 ? ` · 已选 ${pIds.length}` : ''}）
+                        </Text>
+                        <View style={styles.chipWrap}>
+                          {filteredMembers.map(m => {
+                            const active = pIds.includes(m.id);
+                            return (
+                              <Pressable
+                                key={`p_${m.id}`}
+                                onPress={() => toggleInList('participantIds', m.id)}
+                                style={[
+                                  styles.selChip,
+                                  {
+                                    backgroundColor: active ? theme.accentSoft : theme.sub,
+                                    borderColor: active ? theme.accent : theme.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                                  {active ? '✓ ' : ''}
+                                  {m.name}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View style={{ gap: 6 }}>
+                        <Text style={[styles.lbl, { color: theme.text2 }]}>
+                          抄送（多选{tIds.length > 0 ? ` · 已选 ${tIds.length}` : ''}）
+                        </Text>
+                        <View style={styles.chipWrap}>
+                          {filteredMembers.map(m => {
+                            const active = tIds.includes(m.id);
+                            return (
+                              <Pressable
+                                key={`t_${m.id}`}
+                                onPress={() => toggleInList('trackerIds', m.id)}
+                                style={[
+                                  styles.selChip,
+                                  {
+                                    backgroundColor: active ? theme.accentSoft : theme.sub,
+                                    borderColor: active ? theme.accent : theme.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                                  {active ? '✓ ' : ''}
+                                  {m.name}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    </View>
+                  </ScrollView>
+                  <GlassButton
+                    theme={theme}
+                    variant="primary"
+                    size="sm"
+                    label="完成"
+                    onPress={() => setPicker(null)}
+                  />
+                </View>
+              );
+            })()}
 
             {picker?.kind === 'project' && (
               <ScrollView style={{ maxHeight: 340 }}>
@@ -2530,7 +3105,7 @@ export function TaskSplitModal({
           </BottomSheet>
         </SafeAreaView>
       </LiquidBackdrop>
-    </Modal>
+    </OverlayPortal>
   );
 }
 

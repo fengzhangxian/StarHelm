@@ -288,6 +288,7 @@ export class ConnectClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimeout: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
   private stopped = false;
   private connectingPromise: Promise<ActiveSession> | null = null;
   private status: ConnectionSnapshot = { state: 'disconnected' };
@@ -456,14 +457,18 @@ export class ConnectClient {
       // Give LAN a 400ms head-start; if LAN fails or exceeds 400ms, race all candidates together
       const lanPromise = raceList(lanRoutes);
       const delayedOthers = new Promise<{ route: RouteCandidate; latencyMs: number }>((resolve, reject) => {
-        const t = setTimeout(() => {
+        let startedOthers = false;
+        const startOthers = () => {
+          if (startedOthers) return;
+          startedOthers = true;
           raceList(otherRoutes).then(resolve).catch(reject);
-        }, 400);
+        };
+        const t = setTimeout(startOthers, 400);
         lanPromise.then(
           () => clearTimeout(t),
           () => {
             clearTimeout(t);
-            raceList(otherRoutes).then(resolve).catch(reject);
+            startOthers();
           },
         );
       });
@@ -700,9 +705,11 @@ export class ConnectClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      this.reconnectAttempts = 0;
       this.startHeartbeat();
     };
     ws.onmessage = msgEv => {
+      let ev: WSEventMessage;
       try {
         const frame = JSON.parse(String(msgEv.data)) as { seq: number; ciphertext: string };
         if (typeof frame.seq !== 'number' || frame.seq <= this.lastS2CSeq) {
@@ -716,7 +723,7 @@ export class ConnectClient {
           decodeB64Url(frame.ciphertext),
           utf8ToBytes(sess.sessionId),
         );
-        const ev = JSON.parse(bytesToUtf8(pt)) as WSEventMessage;
+        ev = JSON.parse(bytesToUtf8(pt)) as WSEventMessage;
         if (ev.type === 'pong') {
           if (this.pongTimeout) {
             clearTimeout(this.pongTimeout);
@@ -736,10 +743,14 @@ export class ConnectClient {
         if (ev.seq && ev.seq > this.lastEventSeq) {
           this.lastEventSeq = ev.seq;
         }
-        this.onEvent?.(ev);
       } catch {
         ws.close();
+        return;
       }
+      // Never tear down a healthy E2EE WebSocket if a UI listener throws synchronously.
+      try {
+        this.onEvent?.(ev);
+      } catch {}
     };
     ws.onclose = () => {
       this.clearHeartbeat();
@@ -797,10 +808,11 @@ export class ConnectClient {
   public onForegroundResume(): void {
     if (this.stopped) return;
     if (!this.ws || this.ws.readyState !== 1) {
-      this.connect().catch(() => {});
+      this.connect({ silent: true }).catch(() => {});
       return;
     }
-    this.sendProbePing(1500);
+    const timeoutMs = this.status.routeKind === 'lan' ? 2500 : 4500;
+    this.sendProbePing(timeoutMs);
   }
 
   private clearHeartbeat(): void {
@@ -827,12 +839,14 @@ export class ConnectClient {
 
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
+    const delayMs = Math.min(30_000, 3000 * Math.pow(2, Math.min(this.reconnectAttempts, 3)));
+    this.reconnectAttempts++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.stopped) {
         this.connect({ silent: true }).catch(() => {});
       }
-    }, 3000);
+    }, delayMs);
   }
 
   public stop(): void {

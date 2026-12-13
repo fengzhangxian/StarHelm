@@ -312,6 +312,20 @@ export interface YunxiaoWorkitemTypeOption {
   category: string; // 'Task' | 'Req' | 'Bug'
 }
 
+export interface YunxiaoSprintOption {
+  id: string;
+  name: string;
+  status?: string; // 'DOING' | 'TODO' | 'ARCHIVED'
+  startDate?: string;
+  endDate?: string;
+}
+
+export interface YunxiaoVersionOption {
+  id: string;
+  name: string;
+  status?: string;
+}
+
 export interface SplitRefFile {
   id?: string;
   name: string;
@@ -344,6 +358,12 @@ export interface SplitChildRecord {
   workitemCategory?: string; // 'Task' | 'Req' | 'Bug'
   workitemTypeId?: string;
   workitemTypeName?: string;
+  sprintId?: string;
+  sprintName?: string;
+  versionIds?: string[];
+  participantIds?: string[];
+  trackerIds?: string[];
+  verifierId?: string;
   yunxiaoOrgId?: string;
   yunxiaoProjectId?: string;
   yunxiaoId?: string;
@@ -379,6 +399,12 @@ export interface SubtaskSplitItem {
   workitemCategory?: string; // 'Task' | 'Req' | 'Bug'
   workitemTypeId?: string;
   workitemTypeName?: string;
+  sprintId?: string;
+  sprintName?: string;
+  versionIds?: string[];
+  participantIds?: string[];
+  trackerIds?: string[];
+  verifierId?: string;
   yunxiaoProjectId?: string;
 }
 
@@ -418,6 +444,9 @@ export interface SubtaskSplitProposal {
   defaultTaskTypeId?: string;
   defaultReqTypeId?: string;
   defaultBugTypeId?: string;
+  sprints?: YunxiaoSprintOption[];
+  defaultSprintId?: string;
+  versions?: YunxiaoVersionOption[];
   savedRoleAssignees?: Record<string, SplitRoleAssignee>;
 }
 

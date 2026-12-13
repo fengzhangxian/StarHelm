@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -14,6 +13,7 @@ import {
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
+import { OverlayPortal } from '../context/OverlayPortalContext';
 import { GlassButton, GlassSurface, GlassSwitch, LiquidBackdrop } from './LiquidGlass';
 import {
   AUTO_PROMPT_VARS,
@@ -61,7 +61,12 @@ export interface AutomationEditorModalProps {
   onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
 }
 
-export function AutomationEditorModal({
+export function AutomationEditorModal(props: AutomationEditorModalProps) {
+  if (!props.visible) return null;
+  return <AutomationEditorModalInner {...props} />;
+}
+
+function AutomationEditorModalInner({
   visible,
   theme,
   initialRule,
@@ -292,11 +297,9 @@ export function AutomationEditorModal({
   const promptLines = promptText ? promptText.split('\n').length : 0;
 
   return (
-    <Modal
+    <OverlayPortal
       visible={visible}
-      statusBarTranslucent
-      navigationBarTranslucent
-      animationType="slide"
+      zIndex={150}
       onRequestClose={handleRequestClose}
     >
       <LiquidBackdrop theme={theme}>
@@ -1411,7 +1414,7 @@ export function AutomationEditorModal({
           </KeyboardAvoidingView>
         </SafeAreaView>
       </LiquidBackdrop>
-    </Modal>
+    </OverlayPortal>
   );
 }
 

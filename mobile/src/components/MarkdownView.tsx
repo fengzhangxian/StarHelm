@@ -898,12 +898,18 @@ function renderBlockList(
   });
 }
 
-export function MarkdownView({ theme, content, compact = false, taskId, baseDir }: MarkdownViewProps) {
+export const MarkdownView = React.memo(function MarkdownView({
+  theme,
+  content,
+  compact = false,
+  taskId,
+  baseDir,
+}: MarkdownViewProps) {
   const { openFilePreview, openImagePreview, openHtmlPreview, defaultTaskId } = usePreview();
   const src = String(content || '').trim();
+  const blocks = React.useMemo(() => (src ? parseMarkdownBlocks(src) : []), [src]);
   if (!src) return null;
 
-  const blocks = parseMarkdownBlocks(src);
   const bodySize = compact ? 13 : 14;
   const bodyLH = compact ? 22 : 24.5;
   const baseText: TextStyle = { color: theme.text2, fontSize: bodySize, lineHeight: bodyLH };
@@ -920,7 +926,7 @@ export function MarkdownView({ theme, content, compact = false, taskId, baseDir 
       {renderBlockList(blocks, baseText, ctx, openHtmlPreview, compact)}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: { gap: 11 },

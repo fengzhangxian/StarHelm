@@ -1484,6 +1484,22 @@ type YunxiaoWorkitemTypeOption struct {
 	Category string `json:"category"` // "Task" | "Req" | "Bug"
 }
 
+// YunxiaoSprintOption describes a selectable sprint (迭代) in the target Yunxiao project.
+type YunxiaoSprintOption struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Status    string `json:"status,omitempty"` // DOING | TODO | ARCHIVED
+	StartDate string `json:"startDate,omitempty"`
+	EndDate   string `json:"endDate,omitempty"`
+}
+
+// YunxiaoVersionOption describes a selectable version (版本) in the target Yunxiao project.
+type YunxiaoVersionOption struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status,omitempty"` // DOING | TODO | ARCHIVED
+}
+
 // SplitChildRecord tracks a subtask split from a parent requirement (both local self-owned tasks
 // and Yunxiao cross-role collaboration subtasks assigned to APP / Algorithm / other Backend developers).
 type SplitChildRecord struct {
@@ -1502,6 +1518,12 @@ type SplitChildRecord struct {
 	WorkitemCategory  string     `json:"workitemCategory,omitempty"`   // "Task" | "Req" | "Bug"
 	WorkitemTypeID    string     `json:"workitemTypeId,omitempty"`
 	WorkitemTypeName  string     `json:"workitemTypeName,omitempty"`
+	SprintID          string     `json:"sprintId,omitempty"`
+	SprintName        string     `json:"sprintName,omitempty"`
+	VersionIDs        []string   `json:"versionIds,omitempty"`
+	ParticipantIDs    []string   `json:"participantIds,omitempty"`
+	TrackerIDs        []string   `json:"trackerIds,omitempty"`
+	VerifierID        string     `json:"verifierId,omitempty"`
 	YunxiaoOrgID      string     `json:"yunxiaoOrgId,omitempty"`
 	YunxiaoProjectID  string     `json:"yunxiaoProjectId,omitempty"`
 	YunxiaoID         string     `json:"yunxiaoId,omitempty"`
@@ -1535,10 +1557,16 @@ type SubtaskSplitItem struct {
 	AssigneeName     string `json:"assigneeName,omitempty"`
 	CreateYunxiao    bool   `json:"createYunxiao,omitempty"`    // materialize as Yunxiao work item linked to original requirement
 	CreateLocalTask  *bool  `json:"createLocalTask,omitempty"`  // materialize in user's own local inbox (nil => legacy default true unless collaboration other)
-	WorkitemCategory string `json:"workitemCategory,omitempty"` // "Task" (default) | "Req" | "Bug"
-	WorkitemTypeID   string `json:"workitemTypeId,omitempty"`
-	WorkitemTypeName string `json:"workitemTypeName,omitempty"`
-	YunxiaoProjectID string `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (useful for non-Yunxiao tasks)
+	WorkitemCategory string   `json:"workitemCategory,omitempty"` // "Task" (default) | "Req" | "Bug"
+	WorkitemTypeID   string   `json:"workitemTypeId,omitempty"`
+	WorkitemTypeName string   `json:"workitemTypeName,omitempty"`
+	SprintID         string   `json:"sprintId,omitempty"`
+	SprintName       string   `json:"sprintName,omitempty"`
+	VersionIDs       []string `json:"versionIds,omitempty"`
+	ParticipantIDs   []string `json:"participantIds,omitempty"`
+	TrackerIDs       []string `json:"trackerIds,omitempty"`
+	VerifierID       string   `json:"verifierId,omitempty"`
+	YunxiaoProjectID string   `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (useful for non-Yunxiao tasks)
 }
 
 // SplitRefFile describes an auto-discovered or user-attached local reference file/screenshot for task splitting.
@@ -1614,6 +1642,9 @@ type SubtaskSplitProposal struct {
 	DefaultTaskTypeID  string                         `json:"defaultTaskTypeId,omitempty"`
 	DefaultReqTypeID   string                         `json:"defaultReqTypeId,omitempty"`
 	DefaultBugTypeID   string                         `json:"defaultBugTypeId,omitempty"`
+	Sprints            []YunxiaoSprintOption          `json:"sprints,omitempty"`
+	DefaultSprintID    string                         `json:"defaultSprintId,omitempty"`
+	Versions           []YunxiaoVersionOption         `json:"versions,omitempty"`
 	SavedRoleAssignees map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
 }
 

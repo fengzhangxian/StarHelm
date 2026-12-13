@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  AppState,
+  BackHandler,
   Easing,
   FlatList,
   PanResponder,
@@ -98,6 +100,7 @@ function TaskDragGrip({
   onDragStart,
   onDragMove,
   onDragEnd,
+  onDragCancel,
 }: {
   theme: ThemePalette;
   label?: string;
@@ -106,10 +109,20 @@ function TaskDragGrip({
   onDragStart: (pageX: number, pageY: number) => void;
   onDragMove: (pageX: number, pageY: number) => void;
   onDragEnd: (pageX: number, pageY: number) => void;
+  onDragCancel: () => void;
 }) {
-  const cbRef = useRef({ onDragStart, onDragMove, onDragEnd, disabled });
-  cbRef.current = { onDragStart, onDragMove, onDragEnd, disabled };
+  const cbRef = useRef({ onDragStart, onDragMove, onDragEnd, onDragCancel, disabled });
+  cbRef.current = { onDragStart, onDragMove, onDragEnd, onDragCancel, disabled };
   const activeRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (activeRef.current) {
+        activeRef.current = false;
+        cbRef.current.onDragCancel();
+      }
+    };
+  }, []);
 
   const pan = useRef(
     PanResponder.create({
@@ -384,6 +397,29 @@ export function TasksScreen({
     },
     [hitTestStation],
   );
+
+  const cancelDrag = useCallback(() => {
+    setDragTasks(null);
+    setDragPos(null);
+    setHoverStationId(null);
+    hoverStationRef.current = null;
+  }, []);
+
+  // Ensure an interrupted drag (backgrounding or Back press) can never leave FlatList scroll locked
+  useEffect(() => {
+    if (!dragTasks) return undefined;
+    const appSub = AppState.addEventListener('change', st => {
+      if (st !== 'active') cancelDrag();
+    });
+    const backSub = BackHandler.addEventListener('hardwareBackPress', () => {
+      cancelDrag();
+      return true;
+    });
+    return () => {
+      appSub.remove();
+      backSub.remove();
+    };
+  }, [dragTasks, cancelDrag]);
 
   const endDrag = useCallback(
     (pageX: number, pageY: number, payloadTasks: MobileTaskSummary[]) => {
@@ -707,6 +743,7 @@ export function TasksScreen({
                     onDragStart={(x, y) => startDrag(selectedTaskList, x, y)}
                     onDragMove={moveDrag}
                     onDragEnd={(x, y) => endDrag(x, y, selectedTaskList)}
+                    onDragCancel={cancelDrag}
                   />
                 )}
               </View>
@@ -949,6 +986,7 @@ export function TasksScreen({
                             onDragStart={(x, y) => startDrag(dragPayload, x, y)}
                             onDragMove={moveDrag}
                             onDragEnd={(x, y) => endDrag(x, y, dragPayload)}
+                            onDragCancel={cancelDrag}
                           />
                         )}
                         {!isMultiMode && isDispatchable && (
@@ -979,10 +1017,10 @@ export function TasksScreen({
         }}
       />
 
-        {/* Subtle dim scrim while actively dragging from browse mode so the left vertical rail pops */}
+        {/* Subtle dim scrim while actively dragging; tapping it acts as an escape hatch if a gesture was dropped */}
         {dragTasks && !isSplitSelect && (
-          <View
-            pointerEvents="none"
+          <Pressable
+            onPress={cancelDrag}
             style={[
               StyleSheet.absoluteFill,
               {

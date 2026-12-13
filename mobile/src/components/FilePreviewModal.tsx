@@ -5,7 +5,6 @@ import {
   Animated,
   type GestureResponderEvent,
   Image,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -18,6 +17,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { usePreview } from '../context/PreviewContext';
+import { OverlayPortal } from '../context/OverlayPortalContext';
 import { GlassSurface } from './LiquidGlass';
 import { MarkdownView } from './MarkdownView';
 import { MermaidBlock } from './MermaidBlock';
@@ -507,14 +507,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   };
 
   return (
-    <Modal
-      visible={Boolean(activePreview)}
-      statusBarTranslucent
-      navigationBarTranslucent
-      animationType="slide"
-      presentationStyle="fullScreen"
-      onRequestClose={closePreview}
-    >
+    <OverlayPortal visible={Boolean(activePreview)} zIndex={300} onRequestClose={closePreview}>
       <View style={[styles.root, { backgroundColor: theme.bg }]}>
         <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
           {/* Top Bar */}
@@ -807,7 +800,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
           )}
         </SafeAreaView>
       </View>
-    </Modal>
+    </OverlayPortal>
   );
 }
 

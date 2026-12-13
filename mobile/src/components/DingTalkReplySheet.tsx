@@ -364,7 +364,10 @@ export function DingTalkReplySheet({
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         onSentSuccess?.(res);
         onClose();
-        Alert.alert('发送成功', res.message || '已发送到钉钉');
+        const okMsg = res.message || '已发送到钉钉';
+        setTimeout(() => {
+          Alert.alert('发送成功', okMsg);
+        }, 120);
       } else {
         setFallbackResult(res);
       }

@@ -536,7 +536,7 @@ function TerminalActivityLine({
             fontSize: 12,
             lineHeight: 17.5,
           }}
-          selectable={expanded || !isLong}
+          selectable={expanded}
         />
       </View>
       {isLong && (
@@ -680,7 +680,7 @@ function fmtTimeClock(ms?: number): string {
  *   compact grouped tool activity, inline images, and clickable file/HTML pills with CLI chrome stripped.
  * - Optional「纯文本」: shows classic horizontal-scroll monospace terminal output.
  */
-export function AgentTerminalView({
+export const AgentTerminalView = React.memo(function AgentTerminalView({
   theme,
   text,
   loading,
@@ -698,7 +698,15 @@ export function AgentTerminalView({
   taskId?: string;
 }) {
   const [mode, setMode] = useState<'rich' | 'raw'>('rich');
-  const clean = stripAnsi(text).trim();
+  const clean = useMemo(() => stripAnsi(text).trim(), [text]);
+  const groupedSegments = useMemo(
+    () => (mode === 'rich' && clean ? groupTerminalSegments(segmentTerminalOutput(clean)) : []),
+    [mode, clean],
+  );
+  const rawLines = useMemo(
+    () => (mode === 'raw' && clean ? clean.split('\n').slice(-180) : []),
+    [mode, clean],
+  );
 
   if (loading && !clean) {
     return (
@@ -743,8 +751,6 @@ export function AgentTerminalView({
     );
   }
 
-  const groupedSegments = mode === 'rich' ? groupTerminalSegments(segmentTerminalOutput(clean)) : [];
-  const rawLines = mode === 'raw' ? clean.split('\n').slice(-180) : [];
   const clockStr = fmtTimeClock(lastUpdatedAt);
 
   return (
@@ -863,7 +869,7 @@ export function AgentTerminalView({
       )}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wbWrap: { gap: 11 },

@@ -82,6 +82,15 @@ func cloneSplitItems(src []domain.SubtaskSplitItem) []domain.SubtaskSplitItem {
 			v := *it.CreateLocalTask
 			cp.CreateLocalTask = &v
 		}
+		if len(it.VersionIDs) > 0 {
+			cp.VersionIDs = append([]string(nil), it.VersionIDs...)
+		}
+		if len(it.ParticipantIDs) > 0 {
+			cp.ParticipantIDs = append([]string(nil), it.ParticipantIDs...)
+		}
+		if len(it.TrackerIDs) > 0 {
+			cp.TrackerIDs = append([]string(nil), it.TrackerIDs...)
+		}
 		out[i] = cp
 	}
 	return out
@@ -110,6 +119,12 @@ func cloneSplitProposal(p *domain.SubtaskSplitProposal) *domain.SubtaskSplitProp
 	}
 	if len(p.WorkitemTypes) > 0 {
 		cp.WorkitemTypes = append([]domain.YunxiaoWorkitemTypeOption(nil), p.WorkitemTypes...)
+	}
+	if len(p.Sprints) > 0 {
+		cp.Sprints = append([]domain.YunxiaoSprintOption(nil), p.Sprints...)
+	}
+	if len(p.Versions) > 0 {
+		cp.Versions = append([]domain.YunxiaoVersionOption(nil), p.Versions...)
 	}
 	if len(p.SavedRoleAssignees) > 0 {
 		cp.SavedRoleAssignees = make(map[string]domain.SplitRoleAssignee, len(p.SavedRoleAssignees))
@@ -260,8 +275,8 @@ func (m *splitJobManager) summariesLocked() []domain.SplitJobSummary {
 		if ri != rj {
 			return ri < rj
 		}
-		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
-			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
 		}
 		return out[i].TaskID < out[j].TaskID
 	})
@@ -297,8 +312,8 @@ func (s *Scheduler) ListSplitJobs() []domain.SplitJob {
 		if ri != rj {
 			return ri < rj
 		}
-		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
-			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
 		}
 		return out[i].TaskID < out[j].TaskID
 	})
@@ -788,6 +803,11 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 			}
 			m.jobs[id] = e
 		}
+	}
+	if e.job.Status == domain.SplitJobDone || e.job.Status == domain.SplitJobCancelled || e.job.Status == domain.SplitJobFailed {
+		cp := cloneSplitJob(e.job)
+		m.mu.Unlock()
+		return cp, nil
 	}
 	if patch.Mode != "" {
 		e.job.Mode = patch.Mode

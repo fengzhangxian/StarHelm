@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Linking,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -11,6 +10,7 @@ import {
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
+import { OverlayPortal } from '../context/OverlayPortalContext';
 import { GlassButton, GlassSurface, StarHelmLogo } from './LiquidGlass';
 import { MarkdownView } from './MarkdownView';
 import { RADIUS, type ThemePalette } from '../theme';
@@ -51,7 +51,7 @@ export function UpdateModal({
     }
   }, [visible, info?.latestVersion]);
 
-  if (!info) return null;
+  if (!visible || !info) return null;
 
   const isBusy =
     progress?.stage === 'downloading' ||
@@ -99,11 +99,9 @@ export function UpdateModal({
   const dateShort = info.publishedAt ? info.publishedAt.slice(0, 10) : '';
 
   return (
-    <Modal
+    <OverlayPortal
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
+      zIndex={400}
       onRequestClose={() => {
         if (!isBusy) onClose();
       }}
@@ -251,7 +249,7 @@ export function UpdateModal({
           </GlassSurface>
         </View>
       </View>
-    </Modal>
+    </OverlayPortal>
   );
 }
 

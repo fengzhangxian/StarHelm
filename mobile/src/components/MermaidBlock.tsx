@@ -266,7 +266,7 @@ export function MermaidBlock({
           })}
         </View>
       ) : NativeWebView ? (
-        <View style={{ height }}>
+        <View pointerEvents="none" style={{ height }}>
           <NativeWebView
             source={{
               html: inlineHtml,

@@ -124,7 +124,7 @@ export function TaskAttributeSheet({
       setEditNotes(task.extraNotes || '');
       setEditStartAt(task.startAt || '');
     }
-  }, [mode, task]);
+  }, [mode, task.id]);
 
   const myUID = (currentUserId || '').trim().toLowerCase();
   const myName = (currentUserName || '').trim().toLowerCase();
@@ -867,9 +867,9 @@ export function TaskAttributeSheet({
                   {
                     text: '归档',
                     style: 'destructive',
-                    onPress: async () => {
-                      await onArchiveTask();
+                    onPress: () => {
                       onClose();
+                      void onArchiveTask();
                     },
                   },
                 ]);

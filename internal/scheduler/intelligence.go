@@ -1341,6 +1341,11 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 				AssigneeID:       strings.TrimSpace(it.AssigneeID),
 				WorkitemCategory: intelFallbackStr(strings.TrimSpace(it.WorkitemCategory), "Task"),
 				WorkitemTypeID:   strings.TrimSpace(it.WorkitemTypeID),
+				SprintID:         strings.TrimSpace(it.SprintID),
+				VersionIDs:       append([]string(nil), it.VersionIDs...),
+				ParticipantIDs:   append([]string(nil), it.ParticipantIDs...),
+				TrackerIDs:       append([]string(nil), it.TrackerIDs...),
+				VerifierID:       strings.TrimSpace(it.VerifierID),
 			})
 			yxOutcomes[idx] = yxCreateOutcome{res: createdYX, err: yxErr}
 		}(i, item)
@@ -1406,6 +1411,12 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 			WorkitemCategory: intelFallbackStr(strings.TrimSpace(item.WorkitemCategory), "Task"),
 			WorkitemTypeID:   strings.TrimSpace(item.WorkitemTypeID),
 			WorkitemTypeName: strings.TrimSpace(item.WorkitemTypeName),
+			SprintID:         strings.TrimSpace(item.SprintID),
+			SprintName:       strings.TrimSpace(item.SprintName),
+			VersionIDs:       append([]string(nil), item.VersionIDs...),
+			ParticipantIDs:   append([]string(nil), item.ParticipantIDs...),
+			TrackerIDs:       append([]string(nil), item.TrackerIDs...),
+			VerifierID:       strings.TrimSpace(item.VerifierID),
 			YunxiaoProjectID: strings.TrimSpace(item.YunxiaoProjectID),
 			CreatedAt:        now.Add(time.Duration(i) * time.Millisecond),
 		}
@@ -1429,7 +1440,9 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 				childRec.YunxiaoURL = yxRes.URL
 				childRec.YunxiaoStatus = intelFallbackStr(yxRes.Status, "待处理")
 				childRec.WorkitemTypeID = intelFallbackStr(yxRes.WorkitemTypeID, childRec.WorkitemTypeID)
-				childRec.WorkitemTypeName = intelFallbackStr(yxRes.WorkitemTypeName, childRec.WorkitemTypeName)
+				if yxRes.WorkitemTypeName != "" && (childRec.WorkitemTypeName == "" || (yxRes.WorkitemTypeName != "需求" && yxRes.WorkitemTypeName != "任务" && yxRes.WorkitemTypeName != "缺陷")) {
+					childRec.WorkitemTypeName = yxRes.WorkitemTypeName
+				}
 				childRec.WorkitemCategory = intelFallbackStr(yxRes.WorkitemCategory, childRec.WorkitemCategory)
 				childRec.RelationType = yxRes.RelationType
 				if yxRes.AssignedToID != "" && childRec.AssigneeID == "" {
@@ -2167,6 +2180,11 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		AssigneeID:       ch.AssigneeID,
 		WorkitemCategory: intelFallbackStr(ch.WorkitemCategory, "Task"),
 		WorkitemTypeID:   ch.WorkitemTypeID,
+		SprintID:         strings.TrimSpace(ch.SprintID),
+		VersionIDs:       append([]string(nil), ch.VersionIDs...),
+		ParticipantIDs:   append([]string(nil), ch.ParticipantIDs...),
+		TrackerIDs:       append([]string(nil), ch.TrackerIDs...),
+		VerifierID:       strings.TrimSpace(ch.VerifierID),
 	})
 	if yxErr != nil {
 		_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
@@ -4408,6 +4426,9 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 	prop.DefaultTaskTypeID = yxCtx.DefaultTaskTypeID
 	prop.DefaultReqTypeID = yxCtx.DefaultReqTypeID
 	prop.DefaultBugTypeID = yxCtx.DefaultBugTypeID
+	prop.Sprints = yxCtx.Sprints
+	prop.DefaultSprintID = yxCtx.DefaultSprintID
+	prop.Versions = yxCtx.Versions
 	if len(cfg.SplitRoleAssignees) > 0 {
 		prop.SavedRoleAssignees = make(map[string]domain.SplitRoleAssignee, len(cfg.SplitRoleAssignees))
 		for k, v := range cfg.SplitRoleAssignees {
@@ -4443,6 +4464,25 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 				it.WorkitemTypeID = yxCtx.DefaultBugTypeID
 			} else if yxCtx.DefaultTaskTypeID != "" {
 				it.WorkitemTypeID = yxCtx.DefaultTaskTypeID
+			}
+		}
+		if it.WorkitemTypeID != "" && it.WorkitemTypeName == "" {
+			for _, wt := range yxCtx.WorkitemTypes {
+				if wt.ID == it.WorkitemTypeID {
+					it.WorkitemTypeName = wt.Name
+					break
+				}
+			}
+		}
+		if it.SprintID == "" && yxCtx.DefaultSprintID != "" {
+			it.SprintID = yxCtx.DefaultSprintID
+		}
+		if it.SprintID != "" && it.SprintName == "" {
+			for _, sp := range yxCtx.Sprints {
+				if sp.ID == it.SprintID {
+					it.SprintName = sp.Name
+					break
+				}
 			}
 		}
 		if it.YunxiaoProjectID == "" && yxCtx.ProjectID != "" {

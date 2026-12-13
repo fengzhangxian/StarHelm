@@ -90,37 +90,43 @@ export function randomToken(byteLen = 16): string {
 }
 
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const B64_DECODE_TABLE = (() => {
+  const table = new Int16Array(128).fill(-1);
+  const std = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < std.length; i++) table[std.charCodeAt(i)] = i;
+  return table;
+})();
 
 export function encodeB64Url(bytes: Uint8Array): string {
-  let out = '';
+  const chunks: string[] = [];
   let i = 0;
   for (; i + 2 < bytes.length; i += 3) {
     const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    out +=
+    chunks.push(
       B64_CHARS[(n >>> 18) & 63] +
-      B64_CHARS[(n >>> 12) & 63] +
-      B64_CHARS[(n >>> 6) & 63] +
-      B64_CHARS[n & 63];
+        B64_CHARS[(n >>> 12) & 63] +
+        B64_CHARS[(n >>> 6) & 63] +
+        B64_CHARS[n & 63],
+    );
   }
   const rem = bytes.length - i;
   if (rem === 1) {
     const n = bytes[i] << 16;
-    out += B64_CHARS[(n >>> 18) & 63] + B64_CHARS[(n >>> 12) & 63];
+    chunks.push(B64_CHARS[(n >>> 18) & 63] + B64_CHARS[(n >>> 12) & 63]);
   } else if (rem === 2) {
     const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
-    out +=
+    chunks.push(
       B64_CHARS[(n >>> 18) & 63] +
-      B64_CHARS[(n >>> 12) & 63] +
-      B64_CHARS[(n >>> 6) & 63];
+        B64_CHARS[(n >>> 12) & 63] +
+        B64_CHARS[(n >>> 6) & 63],
+    );
   }
-  return out;
+  return chunks.join('');
 }
 
 export function decodeB64Url(str: string): Uint8Array {
   const clean = str.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-  const table = new Int16Array(128).fill(-1);
-  const std = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  for (let i = 0; i < std.length; i++) table[std.charCodeAt(i)] = i;
+  const table = B64_DECODE_TABLE;
 
   const outLen = Math.floor((clean.length * 3) / 4);
   const out = new Uint8Array(outLen);

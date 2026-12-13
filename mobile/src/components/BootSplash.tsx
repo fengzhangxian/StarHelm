@@ -139,6 +139,14 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
     const elapsed = Date.now() - mountedAtRef.current;
     const minWait = Math.max(0, 820 - elapsed);
 
+    let done = false;
+    const finishOnce = () => {
+      if (done) return;
+      done = true;
+      onFinishRef.current();
+    };
+    const fallbackTimer = setTimeout(finishOnce, minWait + 950);
+
     const t1 = setTimeout(() => {
       Animated.timing(progFill, {
         toValue: 1,
@@ -152,12 +160,15 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
           easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }).start(() => {
-          onFinishRef.current();
+          finishOnce();
         });
       });
     }, minWait);
 
-    return () => clearTimeout(t1);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(fallbackTimer);
+    };
   }, [ready]);
 
   const outerDeg = outerSpin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
