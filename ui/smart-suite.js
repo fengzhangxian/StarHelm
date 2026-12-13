@@ -213,6 +213,14 @@
     splitWbProject: 'all',
     splitWbSelected: new Set(),
     splitWbShowOriginal: (() => { try { return localStorage.getItem('starhelm_pref_split_show_orig') !== '0'; } catch (_) { return true; } })(),
+    splitWbLeftW: (() => { try { const n = Number(localStorage.getItem('starhelm_pref_swb_left_w') || 0); return n >= 220 && n <= 560 ? n : 0; } catch (_) { return 0; } })(),
+    splitWbMidW: (() => { try { const n = Number(localStorage.getItem('starhelm_pref_swb_mid_w') || 0); return n >= 240 && n <= 820 ? n : 0; } catch (_) { return 0; } })(),
+    splitWbCollapsedGroups: (() => {
+      try {
+        const raw = JSON.parse(localStorage.getItem('starhelm_pref_swb_collapsed') || '[]');
+        return new Set(Array.isArray(raw) ? raw : []);
+      } catch (_) { return new Set(); }
+    })(),
     splitWbOrigTab: 'desc', // 'desc' | 'comments' | 'children'
     splitWbBatchInspectCode: true,
     splitWbBatchYxProjectId: '',
@@ -3595,45 +3603,123 @@
     const allVisibleSelected = visibleCheckableIds.length > 0 && visibleCheckableIds.every(id => S.splitWbSelected.has(id));
     const selCount = S.splitWbSelected.size;
 
-    const leftRowsHtml = listItems.length
-      ? listItems.map(({ id, task: tk, job }) => {
-          const isCur = id === S.splitTaskId;
-          const isBusy = Boolean(job && isSplitJobActiveStatus(job.status));
-          const checked = S.splitWbSelected.has(id);
-          const sb = splitSourceBadge(tk, job);
-          const prio = splitPriorityChip(tk?.priority);
-          const dueInfo = splitDueTone(tk?.due);
-          const splitCnt = tk && C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(tk) : 0;
-          const badgeHtml = job
-            ? renderSplitJobBadgeHtml(job)
-            : (splitCnt > 0
-              ? `<span class="sm-swb-badge is-done">已拆 ${splitCnt} 条</span>`
-              : (tk?.splitReviewed ? `<span class="sm-swb-badge is-muted">已标不拆</span>` : ''));
-          const rowTitle = tk?.title || job?.taskTitle || id;
+    const swbChevSvg = '<svg class="sb-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 2.75 7.5 6 4.25 9.25"/></svg>';
+    const renderSwbRowHtml = ({ id, task: tk, job }) => {
+      const isCur = id === S.splitTaskId;
+      const isBusy = Boolean(job && isSplitJobActiveStatus(job.status));
+      const checked = S.splitWbSelected.has(id);
+      const sb = splitSourceBadge(tk, job);
+      const prio = splitPriorityChip(tk?.priority);
+      const dueInfo = splitDueTone(tk?.due);
+      const splitCnt = tk && C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(tk) : 0;
+      const badgeHtml = job
+        ? renderSplitJobBadgeHtml(job)
+        : (splitCnt > 0
+          ? `<span class="sm-swb-badge is-done">已拆 ${splitCnt} 条</span>`
+          : (tk?.splitReviewed ? `<span class="sm-swb-badge is-muted">已标不拆</span>` : ''));
+      const rowTitle = tk?.title || job?.taskTitle || id;
+      return `
+        <div class="sm-swb-row${isCur ? ' active' : ''}${job?.status === 'ready' ? ' is-ready' : ''}${isBusy ? ' is-running' : ''}" role="button" tabindex="0" aria-label="${esc(rowTitle)}" data-sm-swb-select="${esc(id)}">
+          ${tab === 'unsplit' ? `
+          <label class="sm-swb-chk-wrap" data-sm-swb-stop="1">
+            <input type="checkbox" aria-label="选择 ${esc(rowTitle)}" data-sm-swb-check="${esc(id)}"${checked ? ' checked' : ''}${isBusy ? ' disabled' : ''} />
+          </label>` : ''}
+          <div class="sm-swb-row-main">
+            <div class="sm-swb-row-title">${esc(rowTitle)}</div>
+            <div class="sm-swb-row-meta">
+              <span class="sm-swb-row-meta-l">
+                ${prio ? `<span class="ri-prio-dot ${prio.dot}" title="${esc(prio.label)}"></span>` : ''}
+                <span class="ri-src-pill ${sb.cls}">${sb.tag}</span>
+                <span class="sm-swb-row-sub">${esc(sb.sub)}</span>
+              </span>
+              ${dueInfo ? `<span class="sm-swb-row-due ${dueInfo.cls}" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span>` : ''}
+            </div>
+            ${badgeHtml ? `<div class="sm-swb-row-foot">${badgeHtml}
+              <span class="sm-swb-row-acts" data-sm-swb-stop="1">
+                ${isBusy && job?.status !== 'applying' ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-cancel="${esc(id)}" title="取消本次拆单">停止</button>` : ''}
+                ${job && (job.status === 'failed' || job.status === 'cancelled') ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-retry="${esc(id)}" title="重新拆单">重试</button>` : ''}
+                ${tab === 'queue' && job && !isBusy ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-dismiss="${esc(id)}" title="从进度列表移出">×</button>` : ''}
+              </span>
+            </div>` : ''}
+          </div>
+        </div>`;
+    };
+
+    const buildSwbGroups = () => {
+      if (tab === 'queue') {
+        const defs = [
+          { key: 'queue:running', title: '进行中与排队', tone: 'active', items: [] },
+          { key: 'queue:ready', title: '待确认方案', tone: 'attn', items: [] },
+          { key: 'queue:failed', title: '拆单失败', tone: 'err', items: [] },
+          { key: 'queue:done', title: '已完成与取消', tone: 'split', items: [] },
+        ];
+        for (const it of listItems) {
+          const st = it.job?.status || '';
+          if (isSplitJobActiveStatus(st)) defs[0].items.push(it);
+          else if (st === 'ready') defs[1].items.push(it);
+          else if (st === 'failed') defs[2].items.push(it);
+          else defs[3].items.push(it);
+        }
+        return defs.filter(g => g.items.length > 0);
+      }
+      if (tab === 'done') {
+        const defs = [
+          { key: 'done:split', title: '拆分追踪', tone: 'split', items: [] },
+          { key: 'done:skip', title: '已标不拆', tone: 'inbox', items: [] },
+          { key: 'done:shelved', title: '搁置', tone: 'shelved', items: [] },
+          { key: 'done:history', title: '已完成', tone: 'history', items: [] },
+        ];
+        for (const it of listItems) {
+          const tk = it.task;
+          const st = tk?.st || '';
+          const childCnt = tk && C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(tk) : (Array.isArray(tk?.splitChildren) ? tk.splitChildren.length : 0);
+          if (st === 'done' || st === 'failed' || st === 'cancelled') defs[3].items.push(it);
+          else if (st === 'shelved') defs[2].items.push(it);
+          else if (childCnt > 0) defs[0].items.push(it);
+          else defs[1].items.push(it);
+        }
+        return defs.filter(g => g.items.length > 0);
+      }
+      const defs = [
+        { key: 'unsplit:attn', title: '需要你确认', tone: 'attn', items: [] },
+        { key: 'unsplit:active', title: '执行与排队', tone: 'active', items: [] },
+        { key: 'unsplit:inbox', title: '待派发', tone: 'inbox', items: [] },
+      ];
+      for (const it of listItems) {
+        const st = it.task?.st || '';
+        if (st === 'needs_me' || st === 'review' || st === 'paused') defs[0].items.push(it);
+        else if (st === 'running' || st === 'queued') defs[1].items.push(it);
+        else defs[2].items.push(it);
+      }
+      return defs.filter(g => g.items.length > 0);
+    };
+
+    const swbGroups = buildSwbGroups();
+    S._swbGroupCheckIds = Object.create(null);
+    const leftRowsHtml = swbGroups.length
+      ? swbGroups.map(grp => {
+          const expanded = !S.splitWbCollapsedGroups.has(grp.key);
+          let rightActHtml = '';
+          if (tab === 'unsplit') {
+            const checkable = grp.items.filter(x => !x.job || !isSplitJobActiveStatus(x.job.status)).map(x => x.id);
+            S._swbGroupCheckIds[grp.key] = checkable;
+            if (checkable.length > 1) {
+              const allGrpSel = checkable.every(id => S.splitWbSelected.has(id));
+              rightActHtml = `<button type="button" class="sb-mini-act" data-sm-swb-grp-sel="${esc(grp.key)}" title="${allGrpSel ? '取消本组多选' : '全选本组任务'}">${allGrpSel ? '取消' : '全选'}</button>`;
+            }
+          }
           return `
-            <div class="sm-swb-row${isCur ? ' active' : ''}${job?.status === 'ready' ? ' is-ready' : ''}${isBusy ? ' is-running' : ''}" role="button" tabindex="0" aria-label="${esc(rowTitle)}" data-sm-swb-select="${esc(id)}">
-              ${tab === 'unsplit' ? `
-              <label class="sm-swb-chk-wrap" data-sm-swb-stop="1">
-                <input type="checkbox" aria-label="选择 ${esc(rowTitle)}" data-sm-swb-check="${esc(id)}"${checked ? ' checked' : ''}${isBusy ? ' disabled' : ''} />
-              </label>` : ''}
-              <div class="sm-swb-row-main">
-                <div class="sm-swb-row-title">${esc(rowTitle)}</div>
-                <div class="sm-swb-row-meta">
-                  <span class="sm-swb-row-meta-l">
-                    ${prio ? `<span class="ri-prio-dot ${prio.dot}" title="${esc(prio.label)}"></span>` : ''}
-                    <span class="ri-src-pill ${sb.cls}">${sb.tag}</span>
-                    <span class="sm-swb-row-sub">${esc(sb.sub)}</span>
-                  </span>
-                  ${dueInfo ? `<span class="sm-swb-row-due ${dueInfo.cls}" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span>` : ''}
-                </div>
-                ${badgeHtml ? `<div class="sm-swb-row-foot">${badgeHtml}
-                  <span class="sm-swb-row-acts" data-sm-swb-stop="1">
-                    ${isBusy && job?.status !== 'applying' ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-cancel="${esc(id)}" title="取消本次拆单">停止</button>` : ''}
-                    ${job && (job.status === 'failed' || job.status === 'cancelled') ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-retry="${esc(id)}" title="重新拆单">重试</button>` : ''}
-                    ${tab === 'queue' && job && !isBusy ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-dismiss="${esc(id)}" title="从进度列表移出">×</button>` : ''}
-                  </span>
-                </div>` : ''}
+            <div class="sb-group sm-swb-group" data-sm-swb-group="${esc(grp.key)}">
+              <div class="sb-group-hd${expanded ? ' is-open' : ' is-collapsed'}">
+                <button type="button" class="sb-group-toggle" data-sm-swb-toggle-grp="${esc(grp.key)}" aria-expanded="${expanded ? 'true' : 'false'}">
+                  ${swbChevSvg}
+                  <i class="sb-grp-dot is-${grp.tone || 'muted'}" aria-hidden="true"></i>
+                  <span class="sb-group-title">${esc(grp.title)}</span>
+                  <span class="sb-cnt">${grp.items.length}</span>
+                </button>
+                ${rightActHtml ? `<div class="sb-group-acts">${rightActHtml}</div>` : ''}
               </div>
+              ${expanded ? `<div class="sm-swb-group-rows">${grp.items.map(renderSwbRowHtml).join('')}</div>` : ''}
             </div>`;
         }).join('')
       : `<div class="sm-empty" style="padding:28px 14px">${tab === 'queue' ? '暂无拆单进度任务' : (tab === 'done' ? '暂无已拆/不拆任务' : '暂无未拆分需求')}</div>`;
@@ -3822,10 +3908,14 @@
       return;
     }
 
+    const rootStyleParts = [];
+    if (S.splitWbLeftW > 0) rootStyleParts.push(`--swb-left-w:${S.splitWbLeftW}px`);
+    if (S.splitWbMidW > 0) rootStyleParts.push(`--swb-mid-w:${S.splitWbMidW}px`);
     stage.innerHTML = `
-      <div class="sm-swb-root${S.splitWbShowOriginal ? '' : ' is-orig-collapsed'}" id="smSplitWbRoot">
+      <div class="sm-swb-root${S.splitWbShowOriginal ? '' : ' is-orig-collapsed'}" id="smSplitWbRoot"${rootStyleParts.length ? ` style="${rootStyleParts.join(';')}"` : ''}>
         <aside class="sm-swb-left">${leftPaneInnerHtml}</aside>
-        ${S.splitWbShowOriginal ? `<section class="sm-swb-mid">${renderSplitOriginalPaneHtml(curTask)}</section>` : ''}
+        <div class="sm-swb-resizer" data-sm-swb-resize="left" title="拖拽调整列表宽度（双击恢复默认）" role="separator" aria-orientation="vertical"></div>
+        ${S.splitWbShowOriginal ? `<section class="sm-swb-mid">${renderSplitOriginalPaneHtml(curTask)}</section><div class="sm-swb-resizer" data-sm-swb-resize="mid" title="拖拽调整原需求与拆单区宽度（双击恢复默认）" role="separator" aria-orientation="vertical"></div>` : ''}
         <section class="sm-swb-right">${rightPaneHtml}</section>
       </div>`;
 
@@ -3835,6 +3925,7 @@
     const midEl = stage.querySelector('.sm-swb-mid-body');
     const rightEl = stage.querySelector('.sm-swb-right-body');
     const wbRoot = stage.querySelector('#smSplitWbRoot');
+    bindSplitWorkbenchResizers(wbRoot);
     wbRoot?.addEventListener('keydown', e => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
       const row = e.target?.closest?.('[data-sm-swb-select]');
@@ -3862,6 +3953,71 @@
       targetInput?.focus();
     }
     ensureSplitTickTimer();
+  }
+
+  function bindSplitWorkbenchResizers(wbRoot) {
+    if (!wbRoot) return;
+    wbRoot.querySelectorAll('[data-sm-swb-resize]').forEach(handle => {
+      const which = handle.dataset.smSwbResize;
+      handle.addEventListener('dblclick', () => {
+        if (which === 'left') {
+          S.splitWbLeftW = 0;
+          wbRoot.style.removeProperty('--swb-left-w');
+          try { localStorage.removeItem('starhelm_pref_swb_left_w'); } catch {}
+        } else if (which === 'mid') {
+          S.splitWbMidW = 0;
+          wbRoot.style.removeProperty('--swb-mid-w');
+          try { localStorage.removeItem('starhelm_pref_swb_mid_w'); } catch {}
+        }
+      });
+      handle.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const rootW = wbRoot.getBoundingClientRect().width;
+        const leftBox = wbRoot.querySelector('.sm-swb-left');
+        const midBox = wbRoot.querySelector('.sm-swb-mid');
+        const startX = e.clientX;
+        const startLeftW = leftBox ? leftBox.getBoundingClientRect().width : 296;
+        const startMidW = midBox ? midBox.getBoundingClientRect().width : 0;
+        const hasMid = Boolean(midBox);
+        let latestW = which === 'left' ? startLeftW : startMidW;
+
+        wbRoot.classList.add('is-resizing');
+        handle.classList.add('is-dragging');
+        handle.setPointerCapture?.(e.pointerId);
+
+        const onMove = ev => {
+          const dx = ev.clientX - startX;
+          if (which === 'left') {
+            const maxLeft = Math.max(240, Math.min(540, rootW - (hasMid ? Math.max(240, startMidW) + 380 : 420)));
+            latestW = Math.round(Math.max(220, Math.min(maxLeft, startLeftW + dx)));
+            wbRoot.style.setProperty('--swb-left-w', `${latestW}px`);
+          } else if (which === 'mid') {
+            const curLeftW = leftBox ? leftBox.getBoundingClientRect().width : startLeftW;
+            const maxMid = Math.max(260, Math.min(780, rootW - curLeftW - 380));
+            latestW = Math.round(Math.max(240, Math.min(maxMid, startMidW + dx)));
+            wbRoot.style.setProperty('--swb-mid-w', `${latestW}px`);
+          }
+        };
+        const onEnd = () => {
+          handle.removeEventListener('pointermove', onMove);
+          handle.removeEventListener('pointerup', onEnd);
+          handle.removeEventListener('pointercancel', onEnd);
+          wbRoot.classList.remove('is-resizing');
+          handle.classList.remove('is-dragging');
+          if (which === 'left') {
+            S.splitWbLeftW = latestW;
+            try { localStorage.setItem('starhelm_pref_swb_left_w', String(latestW)); } catch {}
+          } else if (which === 'mid') {
+            S.splitWbMidW = latestW;
+            try { localStorage.setItem('starhelm_pref_swb_mid_w', String(latestW)); } catch {}
+          }
+        };
+        handle.addEventListener('pointermove', onMove);
+        handle.addEventListener('pointerup', onEnd);
+        handle.addEventListener('pointercancel', onEnd);
+      });
+    });
   }
 
   async function addSplitFiles(fileList) {
@@ -6023,6 +6179,31 @@
           if (Array.isArray(r?.jobs)) onSplitJobsEvent({ taskId: rid, jobs: r.jobs });
           toast('已重新发起后台拆单');
         }).catch(err => toast('重试失败：' + errMsg(err), 'warn'));
+      }
+      return;
+    }
+    const swbToggleGrpBtn = target.closest('[data-sm-swb-toggle-grp]');
+    if (swbToggleGrpBtn) {
+      const gKey = swbToggleGrpBtn.dataset.smSwbToggleGrp;
+      if (gKey) {
+        if (S.splitWbCollapsedGroups.has(gKey)) S.splitWbCollapsedGroups.delete(gKey);
+        else S.splitWbCollapsedGroups.add(gKey);
+        try { localStorage.setItem('starhelm_pref_swb_collapsed', JSON.stringify([...S.splitWbCollapsedGroups])); } catch {}
+        renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+      }
+      return;
+    }
+    const swbGrpSelBtn = target.closest('[data-sm-swb-grp-sel]');
+    if (swbGrpSelBtn) {
+      const gKey = swbGrpSelBtn.dataset.smSwbGrpSel;
+      const ids = (S._swbGroupCheckIds && S._swbGroupCheckIds[gKey]) || [];
+      if (ids.length) {
+        const allOn = ids.every(id => S.splitWbSelected.has(id));
+        for (const id of ids) {
+          if (allOn) S.splitWbSelected.delete(id);
+          else S.splitWbSelected.add(id);
+        }
+        renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
       }
       return;
     }

@@ -4881,14 +4881,42 @@ body.has-open-modal .activity-pop {
    ======================================================================== */
 .sm-swb-root {
   display: grid;
-  grid-template-columns: 296px minmax(280px, 34%) minmax(420px, 1fr);
+  grid-template-columns: var(--swb-left-w, 296px) 5px var(--swb-mid-w, minmax(280px, 34%)) 5px minmax(360px, 1fr);
   height: 100%;
   min-height: 0;
   overflow: hidden;
   background: var(--bg);
 }
 .sm-swb-root.is-orig-collapsed {
-  grid-template-columns: 296px minmax(460px, 1fr);
+  grid-template-columns: var(--swb-left-w, 296px) 5px minmax(420px, 1fr);
+}
+.sm-swb-root.is-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+.sm-swb-resizer {
+  position: relative;
+  width: 5px;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 4;
+  flex-shrink: 0;
+}
+.sm-swb-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--line);
+  transition: background 0.14s ease, width 0.14s ease, left 0.14s ease;
+}
+.sm-swb-resizer:hover::before,
+.sm-swb-resizer.is-dragging::before {
+  left: 1px;
+  width: 3px;
+  background: var(--accent);
 }
 .sm-swb-left,
 .sm-swb-mid,
@@ -4900,15 +4928,28 @@ body.has-open-modal .activity-pop {
   overflow: hidden;
 }
 .sm-swb-left {
-  border-right: 1px solid var(--line);
   background: var(--surf-1, var(--surface));
 }
 .sm-swb-mid {
-  border-right: 1px solid var(--line);
   background: var(--bg);
 }
 .sm-swb-right {
   background: var(--surf-1, var(--surface));
+}
+.sm-swb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+.sm-swb-group-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 2px;
+}
+.sb-grp-dot.is-err {
+  background: var(--danger, #f87171);
 }
 
 .sm-swb-left-hd {
@@ -5673,6 +5714,6 @@ body.has-open-modal .activity-pop {
 }
 @media (max-width: 1120px) {
   .sm-swb-root {
-    grid-template-columns: 250px minmax(220px, 32%) minmax(340px, 1fr);
+    grid-template-columns: var(--swb-left-w, 250px) 5px var(--swb-mid-w, minmax(220px, 32%)) 5px minmax(340px, 1fr);
   }
 }
