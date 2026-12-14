@@ -206,6 +206,88 @@ export function collectSplitRepoCandidates(
   return list;
 }
 
+export function formatSplitMarkdownBlock(raw: string): string {
+  const text = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!text) return '';
+  const boldLeadLabel = (line: string): string => {
+    const m = line.match(/^(\d{1,2}\.\s+|[-*]\s+)([^：:\n*`\[\]]{2,20})([：:])(.*)$/);
+    if (!m) return line;
+    const [, prefix, rawLbl, colon, rest] = m;
+    const label = rawLbl.trim();
+    if (!label || /[，。；;,！？/\\]/.test(label) || /https?:|www\./i.test(label)) return line;
+    if (colon === ':' && (!rest || (rest[0] !== ' ' && rest.charCodeAt(0) < 128))) return line;
+    return `${prefix}**${label}**${colon}${rest}`;
+  };
+  const splitInlineSeq = (line: string): string[] | null => {
+    const re = /(?:^|[。；;！？!?\s])(?:(\d{1,2})[)）、.]|[\(（](\d{1,2})[\)）])\s*/g;
+    const hits: Array<{ num: number; markerBeg: number; contentAt: number }> = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+      const num = Number(m[1] || m[2]);
+      if (!Number.isFinite(num) || num < 1 || num > 20) continue;
+      const end = m.index + m[0].length;
+      if (end < line.length && line[end] >= '0' && line[end] <= '9') continue;
+      let markerBeg = m.index;
+      if (m.index > 0 || /[。；;！？!?\s]/.test(line[m.index])) {
+        const inner = line.slice(m.index, end);
+        const off = inner.search(/[\d(（]/);
+        if (off > 0) markerBeg = m.index + off;
+      }
+      hits.push({ num, markerBeg, contentAt: end });
+    }
+    const chain: typeof hits = [];
+    let want = 1;
+    for (const h of hits) {
+      if (h.num === want) {
+        chain.push(h);
+        want++;
+      }
+    }
+    if (chain.length < 2) return null;
+    const parts: string[] = [];
+    const lead = line.slice(0, chain[0].markerBeg).trim();
+    if (lead) parts.push(lead, '');
+    for (let i = 0; i < chain.length; i++) {
+      const h = chain[i];
+      const segEnd = i + 1 < chain.length ? chain[i + 1].markerBeg : line.length;
+      const seg = line.slice(h.contentAt, segEnd).trim();
+      if (seg) parts.push(boldLeadLabel(`${h.num}. ${seg}`));
+    }
+    return parts.length >= 2 ? parts : null;
+  };
+  const out: string[] = [];
+  let inFence = false;
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      out.push(rawLine);
+      continue;
+    }
+    if (inFence || !trimmed) {
+      out.push(rawLine);
+      continue;
+    }
+    const expanded = splitInlineSeq(trimmed);
+    if (expanded) {
+      out.push(...expanded);
+      continue;
+    }
+    const nm = trimmed.match(/^(?:\((\d{1,2})\)|（(\d{1,2})）|(\d{1,2})[)）、])\s*(.+)$/);
+    if (nm) {
+      const num = nm[1] || nm[2] || nm[3];
+      out.push(boldLeadLabel(`${num}. ${nm[4].trim()}`));
+      continue;
+    }
+    if (/^(?:\d{1,2}\.\s+|[-*]\s+)/.test(trimmed)) {
+      out.push(boldLeadLabel(trimmed));
+      continue;
+    }
+    out.push(rawLine);
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 export function buildDefaultYunxiaoSubtaskDesc(
   task: Pick<MobileTaskDetail, 'title' | 'srcLbl' | 'sourceUrl' | 'source'>,
   item: Pick<SubtaskSplitItem, 'description' | 'acceptance'>,
@@ -217,15 +299,22 @@ export function buildDefaultYunxiaoSubtaskDesc(
     if (lbl.startsWith('云效 · ')) lbl = lbl.slice('云效 · '.length).trim();
     if (lbl) parentRef = parentRef ? `${lbl} · ${parentRef}` : lbl;
     const url = String(task?.sourceUrl || '').trim();
-    if (url && parentRef) lines.push(`原需求：[${parentRef}](${url})`);
-    else if (parentRef) lines.push(`原需求：${parentRef}`);
+    if (url && parentRef) lines.push(`**原需求**：[${parentRef}](${url})`);
+    else if (parentRef) lines.push(`**原需求**：${parentRef}`);
   }
 
-  const desc = String(item?.description || '').trim();
-  const acc = String(item?.acceptance || '').trim();
+  const desc = formatSplitMarkdownBlock(item?.description || '');
+  const acc = formatSplitMarkdownBlock(item?.acceptance || '');
   let body = desc;
   if (acc) {
-    body = body ? `${body}\n\n验收要点：\n${acc}` : `验收要点：\n${acc}`;
+    if (body) {
+      if (!body.startsWith('#') && !body.startsWith('**')) {
+        body = `**任务内容**\n\n${body}`;
+      }
+      body = `${body}\n\n**验收要点**\n\n${acc}`;
+    } else {
+      body = `**验收要点**\n\n${acc}`;
+    }
   }
   if (body) lines.push(body);
   return lines.join('\n\n').trim();

@@ -154,15 +154,21 @@ test('normalizeSplitRoleOptions & splitRoleMeta support custom added/renamed/del
   assert.equal(norm[0].createLocalTask, true);
 });
 
-test('buildDefaultYunxiaoSubtaskDesc omits source header for non-Yunxiao tasks and keeps it for Yunxiao', () => {
-  const item = { description: '修复接口返回空列表', acceptance: '回归验证通过' };
+test('buildDefaultYunxiaoSubtaskDesc formats inline lists with bold headings and omits source header for non-Yunxiao tasks', () => {
+  const item = {
+    description: '1) TD-01：开启原图转存开关。2) TD-07：迁出 11.07 GB 历史原图。',
+    acceptance: '1. 新增原图仅写对象存储；2. 老作品读写正常。',
+  };
   for (const src of ['dingtalk', 'dida365', 'local']) {
     const md = buildDefaultYunxiaoSubtaskDesc(
       { title: '原需求标题', srcLbl: '钉钉 · 单聊', sourceUrl: 'https://example.com', source: src },
       item,
     );
-    assert.equal(md.includes('原需求：'), false, `${src} should omit source header`);
-    assert.equal(md, '修复接口返回空列表\n\n验收要点：\n回归验证通过');
+    assert.equal(md.includes('原需求'), false, `${src} should omit source header`);
+    assert.equal(
+      md,
+      '**任务内容**\n\n1. **TD-01**：开启原图转存开关。\n2. **TD-07**：迁出 11.07 GB 历史原图。\n\n**验收要点**\n\n1. 新增原图仅写对象存储；\n2. 老作品读写正常。',
+    );
   }
   const yxMd = buildDefaultYunxiaoSubtaskDesc(
     {
@@ -174,7 +180,7 @@ test('buildDefaultYunxiaoSubtaskDesc omits source header for non-Yunxiao tasks a
     item,
   );
   assert.equal(
-    yxMd.startsWith('原需求：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)'),
+    yxMd.startsWith('**原需求**：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)'),
     true,
   );
 });

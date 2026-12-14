@@ -1708,8 +1708,8 @@ func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
 	if strings.Contains(md, "拆分依据") || strings.Contains(md, "协作角色") {
 		t.Fatalf("split subtask markdown should not include stiff 拆分依据/协作角色 headers, got:\n%s", md)
 	}
-	if !strings.Contains(md, "原需求：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)") {
-		t.Fatalf("expected concise 原需求 link, got:\n%s", md)
+	if !strings.Contains(md, "**原需求**：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)") {
+		t.Fatalf("expected concise bold 原需求 link, got:\n%s", md)
 	}
 	// Verify cross-device parent serial extraction still matches BOTH new and legacy formats.
 	if m := smartParentRefDescRe.FindStringSubmatch(md); len(m) < 2 || m[1] != "WTFP-1528" {
@@ -1719,13 +1719,15 @@ func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
 		t.Fatalf("smartParentRefDescRe failed to match legacy markdown format: %v", m)
 	}
 
-	// Default resolution matches auto-built markdown; custom YunxiaoDescription overrides verbatim.
+	// Default resolution matches auto-built markdown with clean headings, line breaks, and bolded labels.
 	itemWithDesc := domain.SubtaskSplitItem{
-		Description: "在推荐流接口扩展活动标签筛选参数。",
-		Acceptance:  "1. 传入活动标签后仅返回该标签帖子",
+		Description: "1) TD-01：开启设计原图转存对象存储（S3）开关。2) TD-07：编写迁移脚本迁出 11.07 GB 历史设计原图。",
+		Acceptance:  "1. 新增设计原图仅写入对象存储；2. 存量原图全部迁出且老作品读写正常。",
 	}
 	autoResolved := intelResolveYunxiaoSubtaskDescription(parent, itemWithDesc)
-	if !strings.Contains(autoResolved, "原需求：[WTFP-1528 · 作品质量分层筛选]") || !strings.Contains(autoResolved, "验收要点：\n1. 传入活动标签后仅返回该标签帖子") {
+	if !strings.Contains(autoResolved, "**原需求**：[WTFP-1528 · 作品质量分层筛选]") ||
+		!strings.Contains(autoResolved, "**任务内容**\n\n1. **TD-01**：开启设计原图转存对象存储（S3）开关。\n2. **TD-07**：编写迁移脚本迁出 11.07 GB 历史设计原图。") ||
+		!strings.Contains(autoResolved, "**验收要点**\n\n1. 新增设计原图仅写入对象存储；\n2. 存量原图全部迁出且老作品读写正常。") {
 		t.Fatalf("unexpected auto resolved Yunxiao description:\n%s", autoResolved)
 	}
 	itemWithDesc.YunxiaoDescription = "原需求：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)\n\n自定义云效正文内容。"
