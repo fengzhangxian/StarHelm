@@ -642,6 +642,8 @@ type AppSettings struct {
 	YunxiaoOrderBy         string   `json:"yunxiaoOrderBy"`         // gmtCreate | gmtModified | priority | status
 	YunxiaoSyncIntervalSec int                         `json:"yunxiaoSyncIntervalSec"` // 15=real-time, 30, 60, 300, 900, 0=manual
 	YunxiaoTwoWaySync      bool                        `json:"yunxiaoTwoWaySync"`
+	SplitRoles             []SplitRoleConfig            `json:"splitRoles,omitempty"`         // customizable AI split roles / tracks
+	SplitMemberProfiles    []SplitMemberProfile         `json:"splitMemberProfiles,omitempty"` // per-member ownership descriptions for multi-person role assignment
 	SplitRoleAssignees     map[string]SplitRoleAssignee `json:"splitRoleAssignees,omitempty"` // role -> default Yunxiao assignee
 	SplitGlobalRules       string                       `json:"splitGlobalRules,omitempty"`   // global team architecture & split boundary rules
 	SplitProjectRules      map[string]string            `json:"splitProjectRules,omitempty"`  // projectKey (ID or Name) -> per-project split boundary rules
@@ -1652,7 +1654,9 @@ type SubtaskSplitProposal struct {
 	Sprints            []YunxiaoSprintOption          `json:"sprints,omitempty"`
 	DefaultSprintID    string                         `json:"defaultSprintId,omitempty"`
 	Versions           []YunxiaoVersionOption         `json:"versions,omitempty"`
-	SavedRoleAssignees map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
+	SplitRoles          []SplitRoleConfig              `json:"splitRoles,omitempty"`
+	SplitMemberProfiles []SplitMemberProfile           `json:"splitMemberProfiles"`
+	SavedRoleAssignees  map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
 }
 
 // ApplyTaskSplitResult summarizes materialized local tasks and Yunxiao collaboration subtasks.

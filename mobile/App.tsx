@@ -1660,6 +1660,7 @@ export default function App() {
               setSplitModalOpen(true);
             }}
             aiSplitEnabled={featurePrefs.aiSplitEnabled}
+            splitRoles={bootstrap?.splitRoles}
             refreshingSplit={refreshingSplit}
             onRefreshSplitChildren={async () => {
               if (!clientRef.current || !selectedTask) return;
@@ -2240,6 +2241,14 @@ export default function App() {
             task={splitTargetTask || selectedTask}
             stations={bootstrap?.stations || []}
             repos={bootstrap?.repos || []}
+            splitRoles={bootstrap?.splitRoles}
+            onSplitRolesUpdated={roles =>
+              setBootstrap(prev => (prev ? { ...prev, splitRoles: roles } : prev))
+            }
+            splitMemberProfiles={bootstrap?.splitMemberProfiles}
+            onSplitMemberProfilesUpdated={profiles =>
+              setBootstrap(prev => (prev ? { ...prev, splitMemberProfiles: profiles } : prev))
+            }
             activeJob={
               splitJobs.find(j => j.taskId === (splitTargetTask || selectedTask)?.id) || null
             }

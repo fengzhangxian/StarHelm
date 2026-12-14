@@ -126,6 +126,18 @@ func cloneSplitProposal(p *domain.SubtaskSplitProposal) *domain.SubtaskSplitProp
 	if len(p.Versions) > 0 {
 		cp.Versions = append([]domain.YunxiaoVersionOption(nil), p.Versions...)
 	}
+	if len(p.SplitRoles) > 0 {
+		cp.SplitRoles = append([]domain.SplitRoleConfig(nil), p.SplitRoles...)
+	}
+	if p.SplitMemberProfiles != nil {
+		cp.SplitMemberProfiles = make([]domain.SplitMemberProfile, len(p.SplitMemberProfiles))
+		for i, mp := range p.SplitMemberProfiles {
+			cp.SplitMemberProfiles[i] = mp
+			if len(mp.Roles) > 0 {
+				cp.SplitMemberProfiles[i].Roles = append([]string(nil), mp.Roles...)
+			}
+		}
+	}
 	if len(p.SavedRoleAssignees) > 0 {
 		cp.SavedRoleAssignees = make(map[string]domain.SplitRoleAssignee, len(p.SavedRoleAssignees))
 		for k, v := range p.SavedRoleAssignees {

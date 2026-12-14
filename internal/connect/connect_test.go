@@ -753,6 +753,8 @@ func TestBroadcastLiveScreenDeltaMaterializesFullScreenAndSplitAllowlist(t *test
 		"mobile.saveSplitProjectRules",
 		"mobile.setTaskSplitReviewed",
 		"mobile.clearSplitRoleAssignee",
+		"mobile.saveSplitRoles",
+		"mobile.saveSplitMemberProfiles",
 		"mobile.adviseCheckpoint",
 	} {
 		if !IsMobileActionAllowed(act) {

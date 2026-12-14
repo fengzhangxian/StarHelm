@@ -61,6 +61,20 @@ export interface CodeReviewStats {
   maxConcurrency: number;
 }
 
+export interface SplitRoleConfig {
+  id: string;
+  label: string;
+  ownerScope: 'self' | 'other' | string;
+  tone?: string;
+}
+
+export interface SplitMemberProfile {
+  id: string;
+  name: string;
+  roles?: string[];
+  responsibility: string;
+}
+
 export interface MobileBootstrapData {
   hostId: string;
   hostName: string;
@@ -69,6 +83,8 @@ export interface MobileBootstrapData {
   defaultWorkspace?: string;
   repos: RepoEntry[];
   stations: MobileStationOption[];
+  splitRoles?: SplitRoleConfig[];
+  splitMemberProfiles?: SplitMemberProfile[];
   dingTalkWatchGroups?: string[];
   yunxiaoUserId?: string;
   yunxiaoUserName?: string;
@@ -447,6 +463,8 @@ export interface SubtaskSplitProposal {
   sprints?: YunxiaoSprintOption[];
   defaultSprintId?: string;
   versions?: YunxiaoVersionOption[];
+  splitRoles?: SplitRoleConfig[];
+  splitMemberProfiles?: SplitMemberProfile[];
   savedRoleAssignees?: Record<string, SplitRoleAssignee>;
 }
 

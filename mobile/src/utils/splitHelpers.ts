@@ -3,6 +3,7 @@ import type {
   MobileStationSubAgent,
   MobileTaskDetail,
   RepoEntry,
+  SplitRoleConfig,
   SubtaskSplitItem,
   SubtaskSplitProposal,
 } from '../types';
@@ -11,26 +12,85 @@ export interface SplitRoleOption {
   value: string;
   label: string;
   owner: 'self' | 'other';
+  tone: string;
+}
+
+export const SPLIT_ROLE_TONES = ['app', 'algo', 'self', 'other', 'fe', 'qa', 'ops', 'data'] as const;
+
+export const SPLIT_ROLE_TONE_COLORS: Record<string, string> = {
+  app: '#38bdf8',
+  algo: '#a78bfa',
+  self: '#34d399',
+  other: '#2dd4bf',
+  fe: '#fbbf24',
+  qa: '#fb7185',
+  ops: '#fb923c',
+  data: '#818cf8',
+};
+
+export const SPLIT_ROLE_TONE_LIGHT_COLORS: Record<string, string> = {
+  app: '#0284c7',
+  algo: '#7c3aed',
+  self: '#059669',
+  other: '#0d9488',
+  fe: '#b45309',
+  qa: '#e11d48',
+  ops: '#ea580c',
+  data: '#4f46e5',
+};
+
+export function splitRoleToneColor(tone?: string, mode: 'dark' | 'light' = 'dark'): string {
+  const k = String(tone || '').toLowerCase();
+  if (mode === 'light') {
+    return SPLIT_ROLE_TONE_LIGHT_COLORS[k] || '#0d9488';
+  }
+  return SPLIT_ROLE_TONE_COLORS[k] || '#2dd4bf';
 }
 
 export const SPLIT_ROLE_OPTIONS: SplitRoleOption[] = [
-  { value: 'app', label: 'APP 开发', owner: 'other' },
-  { value: 'algorithm', label: '算法支持', owner: 'other' },
-  { value: 'backend_self', label: '后端（自己）', owner: 'self' },
-  { value: 'backend_other', label: '后端（其他服务）', owner: 'other' },
-  { value: 'frontend', label: '前端 / Web', owner: 'other' },
-  { value: 'qa', label: '测试验收', owner: 'other' },
+  { value: 'app', label: 'APP 开发', owner: 'other', tone: 'app' },
+  { value: 'algorithm', label: '算法支持', owner: 'other', tone: 'algo' },
+  { value: 'backend_self', label: '后端（自己）', owner: 'self', tone: 'self' },
+  { value: 'backend_other', label: '后端（其他服务）', owner: 'other', tone: 'other' },
+  { value: 'frontend', label: '前端 / Web', owner: 'other', tone: 'fe' },
+  { value: 'qa', label: '测试验收', owner: 'other', tone: 'qa' },
 ];
 
-export function splitRoleMeta(role?: string): SplitRoleOption {
+export function normalizeSplitRoleOptions(roles?: SplitRoleConfig[] | null): SplitRoleOption[] {
+  if (!Array.isArray(roles) || roles.length === 0) return SPLIT_ROLE_OPTIONS;
+  const out: SplitRoleOption[] = [];
+  const seen = new Set<string>();
+  for (const r of roles) {
+    if (!r) continue;
+    const val = String(r.id || '').trim().toLowerCase();
+    const lbl = String(r.label || '').trim();
+    if (!val || !lbl || seen.has(val)) continue;
+    seen.add(val);
+    const toneRaw = String(r.tone || '').toLowerCase();
+    const tone = SPLIT_ROLE_TONE_COLORS[toneRaw]
+      ? toneRaw
+      : SPLIT_ROLE_TONES[out.length % SPLIT_ROLE_TONES.length];
+    out.push({
+      value: val,
+      label: lbl,
+      owner: r.ownerScope === 'self' ? 'self' : 'other',
+      tone,
+    });
+  }
+  return out.length > 0 ? out : SPLIT_ROLE_OPTIONS;
+}
+
+export function splitRoleMeta(role?: string, customRoles?: SplitRoleOption[]): SplitRoleOption {
   const k = String(role || '').toLowerCase();
-  return (
-    SPLIT_ROLE_OPTIONS.find(r => r.value === k) || {
-      value: k || 'backend_self',
-      label: '后端（自己）',
-      owner: 'self',
-    }
-  );
+  const list = customRoles && customRoles.length > 0 ? customRoles : SPLIT_ROLE_OPTIONS;
+  const hit = list.find(r => r.value === k) || SPLIT_ROLE_OPTIONS.find(r => r.value === k);
+  if (hit) return hit;
+  return {
+    value: k || 'backend_self',
+    label: k ? String(role) : '后端（自己）',
+    owner: 'other',
+    tone: 'other',
+  };
 }
 
 export function isSplitHostStation(stationId: string): boolean {
@@ -197,11 +257,12 @@ export function formatSplitDepOptionLabel(
   it: Pick<SubtaskSplitItem, 'title' | 'role'>,
   j: number,
   isReqMode: boolean,
+  customRoles?: SplitRoleOption[],
 ): string {
   const rawTitle = String(it?.title || '').trim();
   const shortTitle = rawTitle.length > 14 ? `${rawTitle.slice(0, 14)}…` : rawTitle;
   if (isReqMode) {
-    const rm = splitRoleMeta(it?.role);
+    const rm = splitRoleMeta(it?.role, customRoles);
     const roleShort = rm.label.replace(/（.*?）/g, '');
     return shortTitle ? `#${j + 1} [${roleShort}] ${shortTitle}` : `#${j + 1} [${roleShort}]`;
   }
@@ -334,13 +395,18 @@ export function normalizeApplySplitItems(
 
 export function normalizeProposalItems(
   proposal: SubtaskSplitProposal,
+  customRoles?: SplitRoleOption[],
 ): SubtaskSplitItem[] {
   const canYX = Boolean(proposal?.canCreateYunxiao);
   const projId = proposal?.yunxiaoProjectId || '';
   const defSprintId = proposal?.defaultSprintId || '';
   const sprints = Array.isArray(proposal?.sprints) ? proposal.sprints : [];
+  const roleOpts =
+    customRoles && customRoles.length > 0
+      ? customRoles
+      : normalizeSplitRoleOptions(proposal?.splitRoles);
   return (proposal?.items || []).map(it => {
-    const rm = splitRoleMeta(it.role);
+    const rm = splitRoleMeta(it.role, roleOpts);
     const ownerScope = it.ownerScope || rm.owner;
     const createYunxiao = Boolean(it.createYunxiao && canYX);
     const createLocalTask =

@@ -32,7 +32,7 @@ import {
 import { DingTalkReplySheet } from '../components/DingTalkReplySheet';
 import { usePreview } from '../context/PreviewContext';
 import { formatDueBadge } from '../utils/agentSteps';
-import { splitRoleMeta } from '../utils/splitHelpers';
+import { normalizeSplitRoleOptions, splitRoleMeta } from '../utils/splitHelpers';
 import { isBareImageUrl, isHtmlExt, isImageExt, extractExt, formatFileSize } from '../utils/fileRef';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { RADIUS, type ThemePalette } from '../theme';
@@ -46,6 +46,7 @@ import type {
   MobileTaskDetail,
   PolishReplyRequest,
   PolishReplyResult,
+  SplitRoleConfig,
   TaskCommentItem,
   TaskEditPatch,
   TaskRemoteMeta,
@@ -72,6 +73,7 @@ interface TaskDetailScreenProps {
   onOpenDispatch: () => void;
   onOpenSplit: () => void;
   aiSplitEnabled?: boolean;
+  splitRoles?: SplitRoleConfig[];
   onRefreshSplitChildren: () => void;
   onRetrySplitChild: (childId: string) => void;
   onRemoveSplitChild: (childId: string) => void;
@@ -138,6 +140,7 @@ export function TaskDetailScreen({
   onOpenDispatch,
   onOpenSplit,
   aiSplitEnabled = false,
+  splitRoles,
   onRefreshSplitChildren,
   onRetrySplitChild,
   onRemoveSplitChild,
@@ -198,6 +201,7 @@ export function TaskDetailScreen({
   const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
   const dueBadge = formatDueBadge(task.due, task.st === 'done');
+  const splitRoleOptions = useMemo(() => normalizeSplitRoleOptions(splitRoles), [splitRoles]);
 
   const isRunning = task.st === 'running';
   const isQueued = task.st === 'queued';
@@ -1321,7 +1325,7 @@ export function TaskDetailScreen({
 
                         <View style={{ gap: 8 }}>
                           {list.map(ch => {
-                            const rm = splitRoleMeta(ch.role);
+                            const rm = splitRoleMeta(ch.role, splitRoleOptions);
                             const stTxt = ch.yunxiaoStatus || (ch.syncError ? '建单失败' : ch.localTaskId ? '已建本地待办' : '已记录');
                             const isDone = /完成|已关闭|已修复|done|closed/i.test(stTxt);
                             const isErr = Boolean(ch.syncError);

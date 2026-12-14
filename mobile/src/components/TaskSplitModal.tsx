@@ -18,6 +18,8 @@ import { GlassButton, GlassSpinner, GlassSurface, GlassSwitch, LiquidBackdrop } 
 import { BottomSheet } from './BottomSheet';
 import { ElapsedText } from './ElapsedText';
 import { MarkdownView } from './MarkdownView';
+import { SplitRolesSheet } from './SplitRolesSheet';
+import { SplitMembersSheet } from './SplitMembersSheet';
 import { OverlayPortal } from '../context/OverlayPortalContext';
 import { usePreview } from '../context/PreviewContext';
 import { pickCompressedScreenshot } from '../utils/media';
@@ -34,8 +36,10 @@ import {
   isSplitHostStation,
   normalizeApplySplitItems,
   normalizeProposalItems,
+  normalizeSplitRoleOptions,
   resolveSplitTypeForCat,
   splitRoleMeta,
+  splitRoleToneColor,
   splitStationSupportsEffort,
 } from '../utils/splitHelpers';
 import { RADIUS, type ThemePalette } from '../theme';
@@ -46,7 +50,9 @@ import type {
   RepoEntry,
   SplitJob,
   SplitJobSummary,
+  SplitMemberProfile,
   SplitRefFile,
+  SplitRoleConfig,
   SubtaskSplitItem,
   SubtaskSplitProposal,
   TaskMemberOption,
@@ -98,6 +104,10 @@ function mergeJobProposal(
     sprints: jobProp.sprints?.length ? jobProp.sprints : prev.sprints,
     defaultSprintId: jobProp.defaultSprintId || prev.defaultSprintId,
     versions: jobProp.versions?.length ? jobProp.versions : prev.versions,
+    splitRoles: prev.splitRoles?.length ? prev.splitRoles : jobProp.splitRoles,
+    splitMemberProfiles: Array.isArray(prev.splitMemberProfiles)
+      ? prev.splitMemberProfiles
+      : jobProp.splitMemberProfiles,
     savedRoleAssignees:
       jobProp.savedRoleAssignees && Object.keys(jobProp.savedRoleAssignees).length > 0
         ? jobProp.savedRoleAssignees
@@ -115,6 +125,10 @@ export interface TaskSplitModalProps {
   task: MobileTaskDetail | null;
   stations: MobileStationOption[];
   repos: RepoEntry[];
+  splitRoles?: SplitRoleConfig[];
+  onSplitRolesUpdated?: (roles: SplitRoleConfig[]) => void;
+  splitMemberProfiles?: SplitMemberProfile[];
+  onSplitMemberProfilesUpdated?: (profiles: SplitMemberProfile[]) => void;
   activeJob?: SplitJobSummary | null;
   onJobsUpdated?: (jobs: SplitJobSummary[]) => void;
   onNextTask?: () => void;
@@ -138,7 +152,10 @@ type PickerState =
   | { kind: 'sprint'; idx: number }
   | { kind: 'extra'; idx: number }
   | { kind: 'sprint_all' }
-  | { kind: 'project' };
+  | { kind: 'project' }
+  | { kind: 'manage_roles' }
+  | { kind: 'manage_members' }
+  | { kind: 'more_actions' };
 
 function formatSprintBadge(status?: string): string {
   const s = String(status || '').toUpperCase();
@@ -159,6 +176,10 @@ function TaskSplitModalInner({
   task,
   stations,
   repos,
+  splitRoles: propSplitRoles,
+  onSplitRolesUpdated,
+  splitMemberProfiles: propMemberProfiles,
+  onSplitMemberProfilesUpdated,
   activeJob = null,
   onJobsUpdated,
   onNextTask,
@@ -174,6 +195,8 @@ function TaskSplitModalInner({
   const [items, setItems] = useState<SubtaskSplitItem[]>([]);
   const [extraPrompt, setExtraPrompt] = useState('');
   const [lockedRoles, setLockedRoles] = useState<string[]>([]);
+  const propSplitRolesRef = useRef(propSplitRoles);
+  propSplitRolesRef.current = propSplitRoles;
   const [inspectCode, setInspectCode] = useState(false);
   const [codeInspectMode, setCodeInspectMode] = useState<'' | 'auto' | 'repos'>('');
   const [repoPaths, setRepoPaths] = useState<string[]>([]);
@@ -253,7 +276,12 @@ function TaskSplitModalInner({
       setProposal(saved.proposal);
       setItems(saved.items);
       setExtraPrompt(saved.extraPrompt);
-      setLockedRoles(saved.lockedRoles);
+      const curValidIds = new Set(
+        normalizeSplitRoleOptions(
+          propSplitRolesRef.current?.length ? propSplitRolesRef.current : saved.proposal?.splitRoles,
+        ).map(r => r.value),
+      );
+      setLockedRoles(saved.lockedRoles.filter(id => curValidIds.has(String(id).toLowerCase())));
       setInspectCode(saved.inspectCode);
       setCodeInspectMode(saved.codeInspectMode);
       setRepoPaths(saved.repoPaths);
@@ -309,11 +337,17 @@ function TaskSplitModalInner({
         const savedRound = saved?.history?.length || 0;
         const jobRound = job.round || job.history?.length || 0;
         const shouldHydrateItems = !saved || saved.items.length === 0 || jobRound > savedRound;
+        const jobRoleOpts = normalizeSplitRoleOptions(
+          propSplitRolesRef.current?.length ? propSplitRolesRef.current : job.proposal?.splitRoles,
+        );
         if (shouldHydrateItems && Array.isArray(job.draftItems) && job.draftItems.length > 0) {
-          const norm = normalizeProposalItems({
-            ...(job.proposal || { taskId: task.id, items: [] }),
-            items: job.draftItems,
-          });
+          const norm = normalizeProposalItems(
+            {
+              ...(job.proposal || { taskId: task.id, items: [] }),
+              items: job.draftItems,
+            },
+            jobRoleOpts,
+          );
           setItems(norm);
           setComposerExpanded(false);
         }
@@ -323,10 +357,13 @@ function TaskSplitModalInner({
               round: h.round,
               prompt: h.prompt || '',
               proposal: (h.proposal || job.proposal || { taskId: task.id, items: [] }) as SubtaskSplitProposal,
-              items: normalizeProposalItems({
-                ...(h.proposal || job.proposal || { taskId: task.id, items: [] }),
-                items: h.items || [],
-              }),
+              items: normalizeProposalItems(
+                {
+                  ...(h.proposal || job.proposal || { taskId: task.id, items: [] }),
+                  items: h.items || [],
+                },
+                jobRoleOpts,
+              ),
             })),
           );
         }
@@ -477,11 +514,17 @@ function TaskSplitModalInner({
           if (job.proposal.yunxiaoProjectId) setYunxiaoProjectId(job.proposal.yunxiaoProjectId);
           if (job.proposal.defaultSprintId) setDefaultSprintId(cur => cur || job.proposal!.defaultSprintId || '');
         }
+        const jobRoleOpts = normalizeSplitRoleOptions(
+          propSplitRolesRef.current?.length ? propSplitRolesRef.current : job.proposal?.splitRoles,
+        );
         if (Array.isArray(job.draftItems) && job.draftItems.length > 0) {
-          const norm = normalizeProposalItems({
-            ...(job.proposal || { taskId: targetTaskId, items: [] }),
-            items: job.draftItems,
-          });
+          const norm = normalizeProposalItems(
+            {
+              ...(job.proposal || { taskId: targetTaskId, items: [] }),
+              items: job.draftItems,
+            },
+            jobRoleOpts,
+          );
           setItems(norm);
           setComposerExpanded(false);
         }
@@ -491,10 +534,13 @@ function TaskSplitModalInner({
               round: h.round,
               prompt: h.prompt || '',
               proposal: (h.proposal || job.proposal || { taskId: targetTaskId, items: [] }) as SubtaskSplitProposal,
-              items: normalizeProposalItems({
-                ...(h.proposal || job.proposal || { taskId: targetTaskId, items: [] }),
-                items: h.items || [],
-              }),
+              items: normalizeProposalItems(
+                {
+                  ...(h.proposal || job.proposal || { taskId: targetTaskId, items: [] }),
+                  items: h.items || [],
+                },
+                jobRoleOpts,
+              ),
             })),
           );
         }
@@ -579,21 +625,58 @@ function TaskSplitModalInner({
   const versions = Array.isArray(proposal?.versions) ? proposal!.versions : [];
   const effectiveDefaultSprintId = defaultSprintId || proposal?.defaultSprintId || '';
   const defaultSprintObj = sprints.find(s => s.id === effectiveDefaultSprintId);
+  const activeRoleOptions = useMemo(
+    () =>
+      normalizeSplitRoleOptions(
+        propSplitRoles && propSplitRoles.length > 0 ? propSplitRoles : proposal?.splitRoles,
+      ),
+    [propSplitRoles, proposal?.splitRoles],
+  );
+  const activeMemberProfiles = useMemo(
+    () =>
+      (Array.isArray(propMemberProfiles)
+        ? propMemberProfiles
+        : proposal?.splitMemberProfiles || []
+      ).filter(p => p && (p.name || p.id)),
+    [propMemberProfiles, proposal?.splitMemberProfiles],
+  );
   const existingChildren = Array.isArray(task.splitChildren) ? task.splitChildren : [];
-  const savedDefaults = proposal?.savedRoleAssignees
-    ? Object.entries(proposal.savedRoleAssignees)
-        .filter(([, v]) => v && (v.name || v.id))
-        .sort(([a], [b]) => {
-          const ia = SPLIT_ROLE_OPTIONS.findIndex(r => r.value === a);
-          const ib = SPLIT_ROLE_OPTIONS.findIndex(r => r.value === b);
-          return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-        })
-    : [];
-  const stats = computeSplitFooterStats(items, canYX);
+  const isNonYxTask = task.source !== 'yunxiao';
+
+  // Keep lockedRoles & cached drafts pruned whenever activeRoleOptions changes (e.g., deleted on Desktop)
+  useEffect(() => {
+    const validIds = new Set(activeRoleOptions.map(r => r.value));
+    setLockedRoles(prev => {
+      const next = prev.filter(id => validIds.has(String(id).toLowerCase()));
+      return next.length === prev.length ? prev : next;
+    });
+    SPLIT_DRAFTS.forEach(d => {
+      if (d && Array.isArray(d.lockedRoles)) {
+        d.lockedRoles = d.lockedRoles.filter(id => validIds.has(String(id).toLowerCase()));
+      }
+    });
+  }, [activeRoleOptions]);
+
+  const savedDefaults = useMemo(
+    () =>
+      proposal?.savedRoleAssignees
+        ? Object.entries(proposal.savedRoleAssignees)
+            .filter(([, v]) => v && (v.name || v.id))
+            .sort(([a], [b]) => {
+              const ia = activeRoleOptions.findIndex(r => r.value === a);
+              const ib = activeRoleOptions.findIndex(r => r.value === b);
+              return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+            })
+        : [],
+    [proposal?.savedRoleAssignees, activeRoleOptions],
+  );
+  const stats = useMemo(() => computeSplitFooterStats(items, canYX), [items, canYX]);
   const hasResults = items.length > 0;
   const lockedItemCount = items.filter(it => it.locked).length;
   const isSelfOnlyProposal =
-    isReqMode && hasResults && items.every(it => (it.ownerScope || splitRoleMeta(it.role).owner) === 'self');
+    isReqMode &&
+    hasResults &&
+    items.every(it => (it.ownerScope || splitRoleMeta(it.role, activeRoleOptions).owner) === 'self');
 
   const codeInspectReady =
     codeInspectMode === 'auto' || (codeInspectMode === 'repos' && repoPaths.length > 0);
@@ -690,6 +773,61 @@ function TaskSplitModalInner({
     }
   };
 
+  const handleOpenManageRoles = () => {
+    setPicker({ kind: 'manage_roles' });
+  };
+
+  const handleSaveSplitRoles = async (cleaned: SplitRoleConfig[]) => {
+    try {
+      const res = await callRpc<{ splitRoles?: SplitRoleConfig[] }>('mobile.saveSplitRoles', {
+        roles: cleaned,
+      });
+      const saved = Array.isArray(res?.splitRoles) && res.splitRoles.length > 0 ? res.splitRoles : cleaned;
+      const validIds = new Set(saved.map(r => String(r.id || '').toLowerCase()));
+      setProposal(prev => (prev ? { ...prev, splitRoles: saved } : prev));
+      onSplitRolesUpdated?.(saved);
+      // Mirror backend pruning locally so member profiles stay immediately consistent
+      const prunedProfiles = activeMemberProfiles
+        .map(p => ({
+          ...p,
+          roles: (p.roles || []).filter(rk => validIds.has(String(rk).toLowerCase())),
+        }))
+        .filter(p => (p.name || p.id) && (p.responsibility || p.roles.length > 0));
+      setProposal(prev => (prev ? { ...prev, splitMemberProfiles: prunedProfiles } : prev));
+      onSplitMemberProfilesUpdated?.(prunedProfiles);
+      setLockedRoles(prev => prev.filter(id => validIds.has(String(id).toLowerCase())));
+      SPLIT_DRAFTS.forEach(d => {
+        if (d && Array.isArray(d.lockedRoles)) {
+          d.lockedRoles = d.lockedRoles.filter(id => validIds.has(String(id).toLowerCase()));
+        }
+      });
+      setPicker(null);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } catch (err) {
+      Alert.alert('保存失败', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleOpenManageMembers = () => {
+    setPicker({ kind: 'manage_members' });
+  };
+
+  const handleSaveMemberProfiles = async (cleaned: SplitMemberProfile[]) => {
+    try {
+      const res = await callRpc<{ splitMemberProfiles?: SplitMemberProfile[] }>(
+        'mobile.saveSplitMemberProfiles',
+        { profiles: cleaned },
+      );
+      const saved = Array.isArray(res?.splitMemberProfiles) ? res.splitMemberProfiles : cleaned;
+      setProposal(prev => (prev ? { ...prev, splitMemberProfiles: saved } : prev));
+      onSplitMemberProfilesUpdated?.(saved);
+      setPicker(null);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } catch (err) {
+      Alert.alert('保存失败', err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleClearDefaultAssignee = async (roleKey: string) => {
     try {
       const res = await callRpc<{ savedRoleAssignees?: Record<string, { id: string; name: string }> }>(
@@ -730,7 +868,7 @@ function TaskSplitModalInner({
           rationale: h.proposal?.rationale || '',
           itemSummaries: (h.items || [])
             .slice(0, 6)
-            .map(it => `[${it.roleLabel || splitRoleMeta(it.role).label}] ${it.title || ''}`),
+            .map(it => `[${it.roleLabel || splitRoleMeta(it.role, activeRoleOptions).label}] ${it.title || ''}`),
         }))
       : [];
 
@@ -771,10 +909,13 @@ function TaskSplitModalInner({
           if (job.proposal) setProposal(prev => mergeJobProposal(prev, job.proposal!));
           if (Array.isArray(job.draftItems) && job.draftItems.length > 0) {
             setItems(
-              normalizeProposalItems({
-                ...(job.proposal || { taskId: task.id, items: [] }),
-                items: job.draftItems,
-              }),
+              normalizeProposalItems(
+                {
+                  ...(job.proposal || { taskId: task.id, items: [] }),
+                  items: job.draftItems,
+                },
+                activeRoleOptions,
+              ),
             );
             setComposerExpanded(false);
           }
@@ -902,6 +1043,12 @@ function TaskSplitModalInner({
   const addEmptyItem = () => {
     const defSelf = !isReqMode;
     const wt = resolveSplitTypeForCat(proposal, 'Task');
+    const defRole =
+      activeRoleOptions.find(r => r.owner === 'self') ||
+      activeRoleOptions[0] ||
+      SPLIT_ROLE_OPTIONS[2];
+    const isSelfRole = defRole.owner === 'self';
+    const createYx = Boolean(isReqMode && canYX);
     setItems(prev => [
       ...prev,
       {
@@ -910,13 +1057,13 @@ function TaskSplitModalInner({
         acceptance: '',
         yunxiaoDescription: '',
         dependsOnIndex: -1,
-        role: 'backend_self',
-        roleLabel: '后端（自己）',
-        ownerScope: 'self',
-        assigneeId: proposal?.currentUserId || '',
-        assigneeName: proposal?.currentUserName || '',
-        createYunxiao: Boolean(isReqMode && canYX),
-        createLocalTask: true,
+        role: defRole.value,
+        roleLabel: defRole.label,
+        ownerScope: defRole.owner,
+        assigneeId: isSelfRole ? proposal?.currentUserId || '' : '',
+        assigneeName: isSelfRole ? proposal?.currentUserName || '' : '',
+        createYunxiao: createYx,
+        createLocalTask: isSelfRole || !createYx,
         workitemCategory: 'Task',
         workitemTypeId: wt.id,
         workitemTypeName: wt.name,
@@ -1273,7 +1420,7 @@ function TaskSplitModalInner({
                       key={rKey}
                       style={[styles.miniTag, { backgroundColor: theme.sub, borderColor: theme.border }]}
                     >
-                      <Text style={{ color: theme.text2, fontSize: 11.5 }}>{splitRoleMeta(rKey).label}</Text>
+                      <Text style={{ color: theme.text2, fontSize: 11.5 }}>{splitRoleMeta(rKey, activeRoleOptions).label}</Text>
                       <Ionicons name="arrow-forward" size={11} color={theme.text3} />
                       <Text style={{ color: theme.text1, fontSize: 11.5, fontWeight: '600' }}>{a.name || a.id}</Text>
                       <Pressable onPress={() => void handleClearDefaultAssignee(rKey)} hitSlop={6}>
@@ -1336,16 +1483,28 @@ function TaskSplitModalInner({
                   {isReqMode && (
                     <View style={{ gap: 6 }}>
                       <View style={styles.rowBetween}>
-                        <Text style={[styles.lbl, { color: theme.text3 }]}>锁定涉及端（不选由 AI 判断）</Text>
-                        {lockedRoles.length > 0 && (
-                          <Pressable disabled={effectiveLoading} onPress={() => setLockedRoles([])} hitSlop={6}>
-                            <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>自动判断</Text>
+                        <Text style={[styles.lbl, { color: theme.text3 }]}>锁定端</Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                          {lockedRoles.length > 0 && (
+                            <Pressable disabled={effectiveLoading} onPress={() => setLockedRoles([])} hitSlop={6}>
+                              <Text style={{ color: theme.text3, fontSize: 11.5 }}>自动判断</Text>
+                            </Pressable>
+                          )}
+                          <Pressable
+                            disabled={effectiveLoading}
+                            onPress={handleOpenManageRoles}
+                            hitSlop={6}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
+                          >
+                            <Ionicons name="options-outline" size={13} color={theme.accent} />
+                            <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>管理</Text>
                           </Pressable>
-                        )}
+                        </View>
                       </View>
                       <View style={styles.chipWrap}>
-                        {SPLIT_ROLE_OPTIONS.map(r => {
+                        {activeRoleOptions.map(r => {
                           const active = lockedRoles.includes(r.value);
+                          const dotColor = splitRoleToneColor(r.tone, theme.mode);
                           return (
                             <Pressable
                               key={r.value}
@@ -1361,15 +1520,26 @@ function TaskSplitModalInner({
                               style={[
                                 styles.selChip,
                                 {
-                                  backgroundColor: active ? theme.accentSoft : theme.sub,
-                                  borderColor: active ? theme.accent : theme.border,
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  backgroundColor: active ? `${dotColor}22` : theme.sub,
+                                  borderColor: active ? dotColor : theme.border,
                                   opacity: effectiveLoading ? 0.45 : 1,
                                 },
                               ]}
                             >
+                              <View
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 3,
+                                  backgroundColor: dotColor,
+                                }}
+                              />
                               <Text
                                 style={{
-                                  color: active ? theme.accent : theme.text2,
+                                  color: active ? dotColor : theme.text2,
                                   fontSize: 12,
                                   fontWeight: active ? '700' : '500',
                                 }}
@@ -1675,7 +1845,7 @@ function TaskSplitModalInner({
                   {/* Multi-turn Round History Strip (only meaningful when >1 rounds exist) */}
                   {hasResults && history.length > 1 && (
                     <View style={{ gap: 6 }}>
-                      <Text style={[styles.lbl, { color: theme.text3 }]}>调整轮次（点按回退）</Text>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>调整轮次</Text>
                       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                         <View style={{ flexDirection: 'row', gap: 6 }}>
                           {history.map((h, hIdx) => {
@@ -1801,7 +1971,7 @@ function TaskSplitModalInner({
 
                   {/* Utility Tools Row */}
                   <View style={styles.rowBetween}>
-                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                    <View style={{ flexDirection: 'row', gap: 6, flex: 1, flexWrap: 'wrap' }}>
                       <Pressable
                         disabled={effectiveLoading || uploadingImg}
                         onPress={() => void handleAttachPhoto()}
@@ -1843,42 +2013,53 @@ function TaskSplitModalInner({
                           分工规则
                         </Text>
                       </Pressable>
-                    </View>
-
-                    <View style={{ flexDirection: 'row', gap: 6 }}>
                       <Pressable
                         disabled={effectiveLoading}
-                        onPress={() => void runSplit(false, false)}
+                        onPress={handleOpenManageMembers}
                         style={[
                           styles.smallAction,
                           {
-                            backgroundColor: theme.sub,
-                            borderColor: theme.border,
+                            backgroundColor: activeMemberProfiles.length > 0 ? theme.accentSoft : theme.sub,
+                            borderColor: activeMemberProfiles.length > 0 ? theme.accentBorder : theme.border,
                             opacity: effectiveLoading ? 0.45 : 1,
                           },
                         ]}
                       >
-                        <Ionicons name="flash-outline" size={13} color={theme.text2} />
-                        <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>规则拆</Text>
-                      </Pressable>
-                      {hasResults && (
-                        <Pressable
-                          disabled={effectiveLoading}
-                          onPress={() => void runSplit(true, true)}
-                          style={[
-                            styles.smallAction,
-                            {
-                              backgroundColor: theme.sub,
-                              borderColor: theme.border,
-                              opacity: effectiveLoading ? 0.45 : 1,
-                            },
-                          ]}
+                        {activeMemberProfiles.length > 0 && (
+                          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.ok }} />
+                        )}
+                        <Ionicons
+                          name="people-outline"
+                          size={12.5}
+                          color={activeMemberProfiles.length > 0 ? theme.accent : theme.text2}
+                        />
+                        <Text
+                          style={{
+                            color: activeMemberProfiles.length > 0 ? theme.accent : theme.text2,
+                            fontSize: 11.5,
+                            fontWeight: '600',
+                          }}
                         >
-                          <Ionicons name="refresh-outline" size={13} color={theme.text2} />
-                          <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>放弃重拆</Text>
-                        </Pressable>
-                      )}
+                          成员分工{activeMemberProfiles.length > 0 ? ` ${activeMemberProfiles.length}` : ''}
+                        </Text>
+                      </Pressable>
                     </View>
+
+                    <Pressable
+                      disabled={effectiveLoading}
+                      onPress={() => setPicker({ kind: 'more_actions' })}
+                      hitSlop={6}
+                      style={[
+                        styles.smallAction,
+                        {
+                          backgroundColor: theme.sub,
+                          borderColor: theme.border,
+                          opacity: effectiveLoading ? 0.45 : 1,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="ellipsis-horizontal" size={14} color={theme.text2} />
+                    </Pressable>
                   </View>
 
                   {/* Primary AI Trigger (demotes to glass accent once results exist so bottom Apply CTA stays sole primary) */}
@@ -1887,16 +2068,20 @@ function TaskSplitModalInner({
                     variant={hasResults ? 'glass' : 'primary'}
                     size="md"
                     icon="sparkles"
-                    disabled={effectiveLoading || (hasResults && !extraPrompt.trim())}
+                    disabled={effectiveLoading}
                     label={
                       effectiveLoading
                         ? inspectCode
                           ? '正在查证代码并拆单…'
                           : 'AI 正在拆解方案…'
                         : hasResults
-                          ? lockedItemCount > 0
-                            ? `追问调整（保留 ${lockedItemCount} 条锁定）`
-                            : '追问调整'
+                          ? extraPrompt.trim()
+                            ? lockedItemCount > 0
+                              ? `追问调整（保留 ${lockedItemCount} 条）`
+                              : '追问调整'
+                            : lockedItemCount > 0
+                              ? `重新 AI 拆单（保留 ${lockedItemCount} 条）`
+                              : '重新 AI 拆单'
                           : isReqMode
                             ? '开始 AI 拆单'
                             : '开始 AI 拆解步骤'
@@ -2003,12 +2188,9 @@ function TaskSplitModalInner({
                   {/* Self-only recommendation */}
                   {isSelfOnlyProposal && existingChildren.length === 0 && (
                     <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
-                      <View style={{ flex: 1, gap: 2 }}>
+                      <View style={{ flex: 1 }}>
                         <Text style={{ color: theme.ok, fontSize: 12.5, fontWeight: '700' }}>
-                          仅本人开发，推荐直接用原需求单
-                        </Text>
-                        <Text style={{ color: theme.text2, fontSize: 11.5 }}>
-                          不涉及其他协作角色，可直接标为「不拆」推进。
+                          仅本人开发，推荐直接用{isNonYxTask ? '原任务' : '原需求单'}
                         </Text>
                       </View>
                       <GlassButton
@@ -2017,14 +2199,15 @@ function TaskSplitModalInner({
                         size="sm"
                         label="标为不拆"
                         disabled={effectiveLoading || applying}
-                        onPress={() => void handleMarkReviewed(true, 'AI分析仅本人开发，直接用原需求单')}
+                        onPress={() => void handleMarkReviewed(true, `AI分析仅本人开发，直接用${isNonYxTask ? '原任务' : '原需求单'}`)}
                       />
                     </View>
                   )}
 
                   {/* Proposed Subtask Cards */}
                   {items.map((it, idx) => {
-                    const rm = splitRoleMeta(it.role);
+                    const rm = splitRoleMeta(it.role, activeRoleOptions);
+                    const roleColor = splitRoleToneColor(rm.tone, theme.mode);
                     const showCollab = isReqMode || canYX;
                     const warnCycle = stats.cycleSet.has(idx);
                     const warnUnassigned = Boolean(
@@ -2037,7 +2220,7 @@ function TaskSplitModalInner({
                       (it.ownerScope === 'self' ? proposal?.currentUserName || '自己（我）' : '选择负责人…');
                     const depLbl =
                       it.dependsOnIndex >= 0 && it.dependsOnIndex < items.length
-                        ? formatSplitDepOptionLabel(items[it.dependsOnIndex], it.dependsOnIndex, isReqMode)
+                        ? formatSplitDepOptionLabel(items[it.dependsOnIndex], it.dependsOnIndex, isReqMode, activeRoleOptions)
                         : '可并行';
                     const yxPrev = yxPreviewState[idx] || { open: false, tab: 'preview' as const };
                     const isCustomYx = Boolean(String(it.yunxiaoDescription || '').trim());
@@ -2049,7 +2232,10 @@ function TaskSplitModalInner({
                         theme={theme}
                         strong
                         radius={RADIUS.lg}
-                        style={it.locked ? { borderColor: theme.accent } : undefined}
+                        style={[
+                          it.locked ? { borderColor: theme.accent } : undefined,
+                          { borderLeftWidth: 3, borderLeftColor: roleColor },
+                        ]}
                       >
                         <View style={styles.cardInner}>
                           {/* Item Top Bar */}
@@ -2063,8 +2249,18 @@ function TaskSplitModalInner({
                               {isReqMode && (
                                 <Pressable
                                   onPress={() => setPicker({ kind: 'role', idx })}
-                                  style={[styles.selChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                                  style={[
+                                    styles.selChip,
+                                    {
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      gap: 5,
+                                      backgroundColor: `${roleColor}18`,
+                                      borderColor: `${roleColor}55`,
+                                    },
+                                  ]}
                                 >
+                                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: roleColor }} />
                                   <Text style={{ color: theme.text1, fontSize: 11.5, fontWeight: '600' }}>
                                     {rm.label} ▾
                                   </Text>
@@ -2304,7 +2500,12 @@ function TaskSplitModalInner({
                               <View style={{ flexDirection: 'row', gap: 10 }}>
                                 {canYX && (
                                   <Pressable
-                                    onPress={() => updateItem(idx, { createYunxiao: !it.createYunxiao })}
+                                    onPress={() => {
+                                      const nextYx = !it.createYunxiao;
+                                      const patch: Partial<SubtaskSplitItem> = { createYunxiao: nextYx };
+                                      if (!nextYx && !it.createLocalTask) patch.createLocalTask = true;
+                                      updateItem(idx, patch);
+                                    }}
                                     style={styles.checkRow}
                                   >
                                     <Ionicons
@@ -2312,11 +2513,21 @@ function TaskSplitModalInner({
                                       size={16}
                                       color={it.createYunxiao ? theme.accent : theme.text3}
                                     />
-                                    <Text style={{ color: theme.text2, fontSize: 12 }}>建云效子单</Text>
+                                    <Text style={{ color: theme.text2, fontSize: 12 }}>
+                                      {isNonYxTask ? '建云效单' : '建云效子单'}
+                                    </Text>
                                   </Pressable>
                                 )}
                                 <Pressable
-                                  onPress={() => updateItem(idx, { createLocalTask: !it.createLocalTask })}
+                                  onPress={() => {
+                                    const nextLocal = !it.createLocalTask;
+                                    const patch: Partial<SubtaskSplitItem> = { createLocalTask: nextLocal };
+                                    if (!nextLocal && !(it.createYunxiao && canYX)) {
+                                      if (canYX) patch.createYunxiao = true;
+                                      else patch.createLocalTask = true;
+                                    }
+                                    updateItem(idx, patch);
+                                  }}
                                   style={styles.checkRow}
                                 >
                                   <Ionicons
@@ -2543,7 +2754,7 @@ function TaskSplitModalInner({
                     onPress={() =>
                       void handleMarkReviewed(
                         !task.splitReviewed,
-                        task.splitReviewed ? '' : '评估后无需拆子单，直接用原需求单',
+                        task.splitReviewed ? '' : `评估后无需拆子单，直接用${isNonYxTask ? '原任务' : '原需求单'}`,
                       )
                     }
                   />
@@ -2589,7 +2800,13 @@ function TaskSplitModalInner({
                             ? '更多云效参数'
                             : picker?.kind === 'project'
                               ? '选择目标云效项目'
-                              : '选择前置依赖'
+                              : picker?.kind === 'manage_roles'
+                                ? '自定义拆单端'
+                                : picker?.kind === 'manage_members'
+                                  ? '成员分工'
+                                  : picker?.kind === 'more_actions'
+                                    ? '更多操作'
+                                    : '选择前置依赖'
             }
             theme={theme}
             onClose={() => setPicker(null)}
@@ -2947,17 +3164,108 @@ function TaskSplitModalInner({
                 </View>
               </ScrollView>
             )}
+            {picker?.kind === 'more_actions' && (
+              <View style={{ gap: 8, paddingBottom: 12 }}>
+                <Pressable
+                  onPress={() => {
+                    setPicker(null);
+                    void runSplit(false, false);
+                  }}
+                  style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Ionicons name="flash-outline" size={16} color={theme.text2} />
+                    <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '600' }}>按规则快速拆单</Text>
+                  </View>
+                </Pressable>
+                {hasResults && (
+                  <Pressable
+                    onPress={() => {
+                      setPicker(null);
+                      void runSplit(true, true);
+                    }}
+                    style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Ionicons name="refresh-outline" size={16} color={theme.text2} />
+                      <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '600' }}>放弃当前结果重拆</Text>
+                    </View>
+                  </Pressable>
+                )}
+                {hasResults && (
+                  <Pressable
+                    onPress={() => {
+                      setPicker(null);
+                      setItems([]);
+                      setHistory([]);
+                      setProposal(prev =>
+                        prev
+                          ? {
+                              ...prev,
+                              items: [],
+                              rationale: '',
+                              warnings: [],
+                              codeInspected: false,
+                              inspectedRepos: [],
+                            }
+                          : prev,
+                      );
+                      SPLIT_DRAFTS.delete(task.id);
+                      if (activeJob?.status === 'ready') {
+                        void callRpc('mobile.updateSplitJobDraft', {
+                          taskId: task.id,
+                          patch: {
+                            draftItems: [],
+                            hasDraftItems: true,
+                            history: [],
+                            hasHistory: true,
+                          },
+                        }).catch(() => {});
+                      }
+                      setComposerExpanded(true);
+                    }}
+                    style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Ionicons name="trash-outline" size={16} color={theme.err} />
+                      <Text style={{ color: theme.err, fontSize: 14, fontWeight: '600' }}>清空当前方案</Text>
+                    </View>
+                  </Pressable>
+                )}
+              </View>
+            )}
+
+            {picker?.kind === 'manage_members' && (
+              <SplitMembersSheet
+                theme={theme}
+                initialProfiles={activeMemberProfiles}
+                roleOptions={activeRoleOptions}
+                projectMembers={members}
+                onSave={handleSaveMemberProfiles}
+              />
+            )}
+
+            {picker?.kind === 'manage_roles' && (
+              <SplitRolesSheet
+                theme={theme}
+                initialRoles={activeRoleOptions}
+                onSave={handleSaveSplitRoles}
+              />
+            )}
+
             {picker?.kind === 'role' && (
               <ScrollView style={{ maxHeight: 340 }}>
                 <View style={{ gap: 8, paddingBottom: 12 }}>
-                  {SPLIT_ROLE_OPTIONS.map(r => {
+                  {activeRoleOptions.map(r => {
                     const active = items[picker.idx]?.role === r.value;
+                    const dotColor = splitRoleToneColor(r.tone);
                     return (
                       <Pressable
                         key={r.value}
                         onPress={() => {
                           const savedA = proposal?.savedRoleAssignees?.[r.value];
                           const nextOwner = r.owner;
+                          const curIt = items[picker.idx];
                           updateItem(picker.idx, {
                             role: r.value,
                             roleLabel: r.label,
@@ -2970,7 +3278,7 @@ function TaskSplitModalInner({
                               nextOwner === 'self'
                                 ? proposal?.currentUserName || ''
                                 : savedA?.name || '',
-                            createLocalTask: nextOwner === 'self',
+                            createLocalTask: nextOwner === 'self' || !(canYX && Boolean(curIt?.createYunxiao)),
                           });
                           setPicker(null);
                         }}
@@ -2982,9 +3290,12 @@ function TaskSplitModalInner({
                           },
                         ]}
                       >
-                        <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
-                          {r.label}
-                        </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                          <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: dotColor }} />
+                          <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                            {r.label}
+                          </Text>
+                        </View>
                         {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
                       </Pressable>
                     );
@@ -2993,68 +3304,142 @@ function TaskSplitModalInner({
               </ScrollView>
             )}
 
-            {picker?.kind === 'assignee' && (
-              <View style={{ gap: 10 }}>
-                <TextInput
-                  style={[styles.smInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                  value={memberSearch}
-                  onChangeText={setMemberSearch}
-                  placeholder="搜索云效项目成员姓名…"
-                  placeholderTextColor={theme.text3}
-                />
-                <ScrollView style={{ maxHeight: 320 }} keyboardShouldPersistTaps="handled">
-                  <View style={{ gap: 7, paddingBottom: 12 }}>
-                    <Pressable
-                      onPress={() => {
-                        updateItem(picker.idx, {
-                          assigneeId: proposal?.currentUserId || '',
-                          assigneeName: proposal?.currentUserName || '',
-                          ownerScope: 'self',
-                          createLocalTask: true,
-                        });
-                        setPicker(null);
-                      }}
-                      style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                    >
-                      <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '600' }}>
-                        {proposal?.currentUserName ? `${proposal.currentUserName}（我）` : '默认自己'}
-                      </Text>
-                    </Pressable>
-                    {filteredMembers.map(m => {
-                      const active = items[picker.idx]?.assigneeId === m.id;
-                      const isMe = m.id === proposal?.currentUserId || m.role === '我';
-                      return (
-                        <Pressable
-                          key={m.id}
-                          onPress={() => {
-                            updateItem(picker.idx, {
-                              assigneeId: m.id,
-                              assigneeName: m.name,
-                              ownerScope: isMe ? 'self' : 'other',
-                              createLocalTask: isMe,
-                            });
-                            setPicker(null);
-                          }}
-                          style={[
-                            styles.pickRow,
-                            {
-                              backgroundColor: active ? theme.accentSoft : theme.sub,
-                              borderColor: active ? theme.accent : theme.border,
-                            },
-                          ]}
-                        >
-                          <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
-                            {m.name}
-                            {isMe ? '（我）' : ''}
-                          </Text>
-                          {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </ScrollView>
-              </View>
-            )}
+            {picker?.kind === 'assignee' && (() => {
+              const curIt = items[picker.idx];
+              const curRole = String(curIt?.role || '').toLowerCase();
+              const curRoleMeta = splitRoleMeta(curRole, activeRoleOptions);
+              const roleDotColor = splitRoleToneColor(curRoleMeta.tone);
+              const roleMatchedMembers: Array<{ m: TaskMemberOption; resp: string }> = [];
+              const roleMemberIds = new Set<string>();
+              if (curRole) {
+                activeMemberProfiles
+                  .filter(mp => (mp.roles || []).some(rk => String(rk).toLowerCase() === curRole))
+                  .forEach(mp => {
+                    const hit =
+                      (mp.id && filteredMembers.find(m => m.id === mp.id)) ||
+                      (mp.name &&
+                        filteredMembers.find(
+                          m => String(m.name || '').trim().toLowerCase() === String(mp.name).trim().toLowerCase(),
+                        ));
+                    if (hit && !roleMemberIds.has(hit.id)) {
+                      roleMemberIds.add(hit.id);
+                      roleMatchedMembers.push({ m: hit, resp: mp.responsibility || '' });
+                    }
+                  });
+              }
+              const restMembers = filteredMembers.filter(m => !roleMemberIds.has(m.id));
+              const selectMember = (m: TaskMemberOption) => {
+                const isMe = m.id === proposal?.currentUserId || m.role === '我';
+                updateItem(picker.idx, {
+                  assigneeId: m.id,
+                  assigneeName: m.name,
+                  ownerScope: isMe ? 'self' : 'other',
+                  createLocalTask: isMe || !(canYX && Boolean(curIt?.createYunxiao)),
+                });
+                setPicker(null);
+              };
+              return (
+                <View style={{ gap: 10 }}>
+                  <TextInput
+                    style={[styles.smInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                    value={memberSearch}
+                    onChangeText={setMemberSearch}
+                    placeholder="搜索云效项目成员姓名…"
+                    placeholderTextColor={theme.text3}
+                  />
+                  <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
+                    <View style={{ gap: 7, paddingBottom: 12 }}>
+                      <Pressable
+                        onPress={() => {
+                          updateItem(picker.idx, {
+                            assigneeId: proposal?.currentUserId || '',
+                            assigneeName: proposal?.currentUserName || '',
+                            ownerScope: 'self',
+                            createLocalTask: true,
+                          });
+                          setPicker(null);
+                        }}
+                        style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                      >
+                        <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '600' }}>
+                          {proposal?.currentUserName ? `${proposal.currentUserName}（我）` : '默认自己'}
+                        </Text>
+                      </Pressable>
+
+                      {roleMatchedMembers.length > 0 && (
+                        <>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 4 }}>
+                            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: roleDotColor }} />
+                            <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700' }}>
+                              本端分工 · {curRoleMeta.label}
+                            </Text>
+                          </View>
+                          {roleMatchedMembers.map(({ m, resp }) => {
+                            const active = curIt?.assigneeId === m.id;
+                            const isMe = m.id === proposal?.currentUserId || m.role === '我';
+                            return (
+                              <Pressable
+                                key={`rm_${m.id}`}
+                                onPress={() => selectMember(m)}
+                                style={[
+                                  styles.pickRow,
+                                  {
+                                    backgroundColor: active ? theme.accentSoft : theme.sub,
+                                    borderColor: active ? theme.accent : `${roleDotColor}55`,
+                                  },
+                                ]}
+                              >
+                                <View style={{ flex: 1, gap: 2 }}>
+                                  <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                                    {m.name}
+                                    {isMe ? '（我）' : ''}
+                                  </Text>
+                                  {resp ? (
+                                    <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                                      {resp}
+                                    </Text>
+                                  ) : null}
+                                </View>
+                                {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
+                              </Pressable>
+                            );
+                          })}
+                          {restMembers.length > 0 && (
+                            <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700', marginTop: 4 }}>
+                              全部项目成员
+                            </Text>
+                          )}
+                        </>
+                      )}
+
+                      {restMembers.map(m => {
+                        const active = curIt?.assigneeId === m.id;
+                        const isMe = m.id === proposal?.currentUserId || m.role === '我';
+                        return (
+                          <Pressable
+                            key={m.id}
+                            onPress={() => selectMember(m)}
+                            style={[
+                              styles.pickRow,
+                              {
+                                backgroundColor: active ? theme.accentSoft : theme.sub,
+                                borderColor: active ? theme.accent : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                              {m.name}
+                              {isMe ? '（我）' : ''}
+                            </Text>
+                            {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </ScrollView>
+                </View>
+              );
+            })()}
 
             {picker?.kind === 'dep' && (
               <ScrollView style={{ maxHeight: 340 }}>
@@ -3093,7 +3478,7 @@ function TaskSplitModalInner({
                         ]}
                       >
                         <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 13.5, flex: 1 }}>
-                          {formatSplitDepOptionLabel(otherIt, j, isReqMode)}
+                          {formatSplitDepOptionLabel(otherIt, j, isReqMode, activeRoleOptions)}
                         </Text>
                         {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
                       </Pressable>

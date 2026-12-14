@@ -8589,15 +8589,19 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 .sm-split-item.is-role-app { border-left-color: #38bdf8; }
 .sm-split-item.is-role-algo { border-left-color: #a78bfa; }
 .sm-split-item.is-role-self { border-left-color: #34d399; }
-.sm-split-item.is-role-other { border-left-color: #f59e0b; }
-.sm-split-item.is-role-fe { border-left-color: #22d3ee; }
-.sm-split-item.is-role-qa { border-left-color: #94a3b8; }
+.sm-split-item.is-role-other { border-left-color: #2dd4bf; }
+.sm-split-item.is-role-fe { border-left-color: #fbbf24; }
+.sm-split-item.is-role-qa { border-left-color: #fb7185; }
+.sm-split-item.is-role-ops { border-left-color: #fb923c; }
+.sm-split-item.is-role-data { border-left-color: #818cf8; }
 [data-mode="light"] .sm-split-item.is-role-app { border-left-color: #0284c7; }
 [data-mode="light"] .sm-split-item.is-role-algo { border-left-color: #7c3aed; }
 [data-mode="light"] .sm-split-item.is-role-self { border-left-color: #059669; }
-[data-mode="light"] .sm-split-item.is-role-other { border-left-color: #d97706; }
-[data-mode="light"] .sm-split-item.is-role-fe { border-left-color: #0891b2; }
-[data-mode="light"] .sm-split-item.is-role-qa { border-left-color: #64748b; }
+[data-mode="light"] .sm-split-item.is-role-other { border-left-color: #0d9488; }
+[data-mode="light"] .sm-split-item.is-role-fe { border-left-color: #d97706; }
+[data-mode="light"] .sm-split-item.is-role-qa { border-left-color: #e11d48; }
+[data-mode="light"] .sm-split-item.is-role-ops { border-left-color: #ea580c; }
+[data-mode="light"] .sm-split-item.is-role-data { border-left-color: #4f46e5; }
 .sm-split-row-top { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 @media (max-width: 760px) {
   .sm-split-row-top { flex-wrap: wrap; }
@@ -8790,16 +8794,20 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 .sm-role-pill.is-app { background: rgba(56, 189, 248, 0.14); color: #38bdf8; border-color: rgba(56, 189, 248, 0.34); }
 .sm-role-pill.is-algo { background: rgba(167, 139, 250, 0.14); color: #a78bfa; border-color: rgba(167, 139, 250, 0.34); }
 .sm-role-pill.is-self { background: rgba(52, 211, 153, 0.14); color: #34d399; border-color: rgba(52, 211, 153, 0.34); }
-.sm-role-pill.is-other { background: rgba(245, 158, 11, 0.14); color: #f59e0b; border-color: rgba(245, 158, 11, 0.34); }
-.sm-role-pill.is-fe { background: rgba(34, 211, 238, 0.14); color: #22d3ee; border-color: rgba(34, 211, 238, 0.34); }
-.sm-role-pill.is-qa { background: rgba(148, 163, 184, 0.14); color: #94a3b8; border-color: rgba(148, 163, 184, 0.34); }
+.sm-role-pill.is-other { background: rgba(45, 212, 191, 0.14); color: #2dd4bf; border-color: rgba(45, 212, 191, 0.34); }
+.sm-role-pill.is-fe { background: rgba(251, 191, 36, 0.14); color: #fbbf24; border-color: rgba(251, 191, 36, 0.34); }
+.sm-role-pill.is-qa { background: rgba(251, 113, 133, 0.14); color: #fb7185; border-color: rgba(251, 113, 133, 0.34); }
+.sm-role-pill.is-ops { background: rgba(251, 146, 60, 0.14); color: #fb923c; border-color: rgba(251, 146, 60, 0.34); }
+.sm-role-pill.is-data { background: rgba(129, 140, 248, 0.14); color: #a5b4fc; border-color: rgba(129, 140, 248, 0.34); }
 .sm-role-pill.is-accent { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border-color: rgba(167, 139, 250, 0.34); }
 [data-mode="light"] .sm-role-pill.is-app { color: #0284c7; }
 [data-mode="light"] .sm-role-pill.is-algo { color: #7c3aed; }
 [data-mode="light"] .sm-role-pill.is-self { color: #059669; }
-[data-mode="light"] .sm-role-pill.is-other { color: #d97706; }
-[data-mode="light"] .sm-role-pill.is-fe { color: #0891b2; }
-[data-mode="light"] .sm-role-pill.is-qa { color: #475569; }
+[data-mode="light"] .sm-role-pill.is-other { color: #0d9488; }
+[data-mode="light"] .sm-role-pill.is-fe { color: #b45309; }
+[data-mode="light"] .sm-role-pill.is-qa { color: #e11d48; }
+[data-mode="light"] .sm-role-pill.is-ops { color: #ea580c; }
+[data-mode="light"] .sm-role-pill.is-data { color: #4f46e5; }
 [data-mode="light"] .sm-role-pill.is-accent { background: rgba(124, 58, 237, 0.10); color: #6d28d9; border-color: rgba(124, 58, 237, 0.28); }
 
 .sm-spc-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }

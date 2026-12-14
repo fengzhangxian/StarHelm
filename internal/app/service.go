@@ -240,7 +240,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				crNorm.EnabledAt = time.Now().UTC().Format(time.RFC3339)
 			}
 			next.CodeReview = &crNorm
-			// Preserve remembered per-role split assignees & split boundary rules when saving unrelated settings tabs
+			// Preserve custom split roles & member profiles owned by dedicated RPCs so stale Settings modal drafts never overwrite concurrent edits
+			next.SplitRoles = cur.SplitRoles
+			next.SplitMemberProfiles = cur.SplitMemberProfiles
 			if next.SplitRoleAssignees == nil && len(cur.SplitRoleAssignees) > 0 {
 				next.SplitRoleAssignees = cur.SplitRoleAssignees
 			}
@@ -3078,6 +3080,39 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"savedRoleAssignees": saved, "snapshot": snap}, nil
+
+	case "saveSplitRoles":
+		var p struct {
+			Roles []domain.SplitRoleConfig `json:"roles"`
+			Reset bool                     `json:"reset"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		roles := p.Roles
+		if p.Reset {
+			roles = nil
+		}
+		saved, err := s.sched.SaveSplitRoles(ctx, roles)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"splitRoles": saved, "snapshot": snap}, nil
+
+	case "saveSplitMemberProfiles":
+		var p struct {
+			Profiles []domain.SplitMemberProfile `json:"profiles"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		saved, err := s.sched.SaveSplitMemberProfiles(ctx, p.Profiles)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"splitMemberProfiles": saved, "snapshot": snap}, nil
 
 	case "saveSplitProjectRules":
 		var p struct {

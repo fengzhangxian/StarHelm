@@ -1003,7 +1003,7 @@ func TestSplitProjectRulesHistoryExamplesLockedMergeAndContradictionAudit(t *tes
 		{Role: "backend_self", Title: "后端-我已改好的锁定标题", Description: "我手写的精确描述", AssigneeID: "u_me", AssigneeName: "冯彰显", Locked: true, DependsOnIndex: -1},
 		{Role: "app", Title: "旧草稿未锁定项", Description: "应该被替换", Locked: false, DependsOnIndex: 0},
 	}
-	intelMergeLockedDraftItems(&prop, lockedDraft)
+	intelMergeLockedDraftItems(&prop, lockedDraft, cfgNow)
 	if len(prop.Items) != 2 || !prop.Items[0].Locked || prop.Items[0].Title != "后端-我已改好的锁定标题" || prop.Items[0].Description != "我手写的精确描述" {
 		t.Fatalf("expected locked draft item preserved verbatim + new algorithm item kept, got %+v", prop.Items)
 	}
@@ -1032,7 +1032,7 @@ func TestSplitProjectRulesHistoryExamplesLockedMergeAndContradictionAudit(t *tes
 			},
 		},
 	}
-	intelValidateSplitProposal(&badProp, true)
+	intelValidateSplitProposal(&badProp, true, cfgNow)
 	if len(badProp.Warnings) == 0 || !strings.Contains(badProp.Warnings[0], "自检发现矛盾") {
 		t.Fatalf("expected self-contradiction warning on proposal, got %+v", badProp.Warnings)
 	}

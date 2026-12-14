@@ -74,6 +74,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.saveSplitProjectRules":   true,
 	"mobile.setTaskSplitReviewed":    true,
 	"mobile.clearSplitRoleAssignee":  true,
+	"mobile.saveSplitRoles":          true,
+	"mobile.saveSplitMemberProfiles": true,
 	"mobile.listAutomations":          true,
 	"mobile.listAutomationTemplates":  true,
 	"mobile.saveAutomation":           true,
@@ -154,6 +156,8 @@ type MobileBootstrapData struct {
 	DefaultWorkspace  string                         `json:"defaultWorkspace,omitempty"`
 	Repos               []domain.RepoEntry             `json:"repos"`
 	Stations            []MobileStationOption          `json:"stations"`
+	SplitRoles          []domain.SplitRoleConfig       `json:"splitRoles,omitempty"`
+	SplitMemberProfiles []domain.SplitMemberProfile    `json:"splitMemberProfiles"`
 	DingTalkWatchGroups []string                       `json:"dingTalkWatchGroups,omitempty"`
 	YunxiaoUserID       string                         `json:"yunxiaoUserId,omitempty"`
 	YunxiaoUserName     string                         `json:"yunxiaoUserName,omitempty"`
@@ -283,7 +287,9 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.saveSplitProjectRules":  "saveSplitProjectRules",
 		"mobile.setTaskSplitReviewed":   "setTaskSplitReviewed",
 		"mobile.clearSplitRoleAssignee": "clearSplitRoleAssignee",
-		"mobile.editTask":               "editTask",
+		"mobile.saveSplitRoles":          "saveSplitRoles",
+		"mobile.saveSplitMemberProfiles": "saveSplitMemberProfiles",
+		"mobile.editTask":                "editTask",
 		"mobile.postponeTasks":          "postponeTasks",
 		"mobile.togglePinTask":          "togglePinTask",
 		"mobile.shelveTask":             "shelveTask",
@@ -598,6 +604,8 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			DefaultWorkspace:    snap.Settings.DefaultWorkspace,
 			Repos:               snap.Settings.Repos,
 			Stations:            stations,
+			SplitRoles:          snap.Settings.EffectiveSplitRoles(),
+			SplitMemberProfiles: snap.Settings.EffectiveSplitMemberProfiles(),
 			DingTalkWatchGroups: snap.Settings.DingTalkWatchGroups,
 			YunxiaoUserID:       snap.YunxiaoUserID,
 			YunxiaoUserName:     snap.YunxiaoUserName,

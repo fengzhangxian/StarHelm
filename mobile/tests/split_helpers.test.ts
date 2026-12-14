@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  formatSplitDepOptionLabel,
   getSplitTypesForCat,
   normalizeApplySplitItems,
   normalizeProposalItems,
+  normalizeSplitRoleOptions,
   resolveSplitTypeForCat,
+  splitRoleMeta,
 } from '../src/utils/splitHelpers.ts';
 import type { SubtaskSplitProposal } from '../src/types.ts';
 
@@ -104,4 +107,46 @@ test('normalizeProposalItems & normalizeApplySplitItems preserve workitemType, s
   assert.deepEqual(applied[0].participantIds, ['u-p1']);
   assert.deepEqual(applied[0].trackerIds, ['u-t1', 'u-t2']);
   assert.equal(applied[0].verifierId, 'u-qa');
+});
+
+test('normalizeSplitRoleOptions & splitRoleMeta support custom added/renamed/deleted roles', () => {
+  const custom = normalizeSplitRoleOptions([
+    { id: 'ops_deploy', label: '运维部署', ownerScope: 'other', tone: 'ops' },
+    { id: 'backend_self', label: '核心后端（自己）', ownerScope: 'self', tone: 'self' },
+  ]);
+  assert.equal(custom.length, 2);
+  assert.deepEqual(splitRoleMeta('ops_deploy', custom), {
+    value: 'ops_deploy',
+    label: '运维部署',
+    owner: 'other',
+    tone: 'ops',
+  });
+  assert.equal(splitRoleMeta('backend_self', custom).label, '核心后端（自己）');
+  assert.equal(splitRoleMeta('backend_self', custom).owner, 'self');
+
+  assert.equal(
+    formatSplitDepOptionLabel({ title: '配置 K8s 监控告警', role: 'ops_deploy' }, 0, true, custom),
+    '#1 [运维部署] 配置 K8s 监控告警',
+  );
+
+  const customProp: SubtaskSplitProposal = {
+    ...SAMPLE_PROPOSAL,
+    splitRoles: [
+      { id: 'ops_deploy', label: '运维部署', ownerScope: 'self', tone: 'ops' },
+    ],
+    items: [
+      {
+        title: '配置 K8s 发布',
+        description: '补充流水线',
+        dependsOnIndex: -1,
+        role: 'ops_deploy',
+        createYunxiao: true,
+      },
+    ],
+  };
+  const norm = normalizeProposalItems(customProp);
+  assert.equal(norm[0].role, 'ops_deploy');
+  assert.equal(norm[0].roleLabel, '运维部署');
+  assert.equal(norm[0].ownerScope, 'self');
+  assert.equal(norm[0].createLocalTask, true);
 });
