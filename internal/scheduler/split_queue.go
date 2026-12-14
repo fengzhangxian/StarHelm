@@ -91,6 +91,9 @@ func cloneSplitItems(src []domain.SubtaskSplitItem) []domain.SubtaskSplitItem {
 		if len(it.TrackerIDs) > 0 {
 			cp.TrackerIDs = append([]string(nil), it.TrackerIDs...)
 		}
+		if len(it.Attachments) > 0 {
+			cp.Attachments = append([]domain.SplitRefFile(nil), it.Attachments...)
+		}
 		out[i] = cp
 	}
 	return out

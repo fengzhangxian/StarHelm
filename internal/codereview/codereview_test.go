@@ -449,3 +449,34 @@ func TestWritebackModesInlineFallbackAndIncrementalRereview(t *testing.T) {
 		t.Fatalf("expected out-of-hunk finding merged into global comment, got %+v", mc.comments[1])
 	}
 }
+
+func TestNormalizeMRStateToBeMergedAndPatchSetVersion(t *testing.T) {
+	cases := map[string]string{
+		"TO_BE_MERGED":   "opened",
+		"to_be_merged":   "opened",
+		"UNDER_REVIEW":   "opened",
+		"UNDER_DEV":      "opened",
+		"READY_TO_MERGE": "opened",
+		"ACCEPTED":       "opened",
+		"REOPENED":       "opened",
+		"OPENED":         "opened",
+		"MERGED":         "merged",
+		"merged":         "merged",
+		"CLOSED":         "closed",
+		"CANCELED":       "closed",
+	}
+	for in, want := range cases {
+		if got := normalizeMRState(in); got != want {
+			t.Fatalf("normalizeMRState(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	ps := []CodeupPatchSet{
+		{BizID: "src1", VersionNo: 1, RefType: "MERGE_SOURCE", CommitID: "aceb3edb"},
+		{BizID: "tgt1", VersionNo: 1, RefType: "MERGE_TARGET", CommitID: "664eec24"},
+	}
+	_, toPS := resolveLatestPatchSetPair(ps)
+	if got := countSourcePatchSetVersions(ps, toPS); got != 1 {
+		t.Fatalf("expected source version count 1, got %d", got)
+	}
+}

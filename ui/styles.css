@@ -8719,6 +8719,26 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   border: 1px solid var(--line-hi);
   background: var(--surf-sub);
 }
+.sm-split-yx-att-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.sm-split-yx-att-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sm-split-yx-att-orig {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
 .sm-split-yx-preview-hd {
   display: flex;
   align-items: center;

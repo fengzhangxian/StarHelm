@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -1768,18 +1771,40 @@ type yxSplitMetaCacheEntry struct {
 	fetchedAt time.Time
 }
 
+type yxFieldOption struct {
+	ID           string
+	Value        string
+	DisplayValue string
+}
+
+type yxFieldConfig struct {
+	ID           string
+	Name         string
+	Type         string
+	Format       string
+	DefaultValue string
+	Required     bool
+	Options      []yxFieldOption
+}
+
+type yxFieldConfigCacheEntry struct {
+	fields    []yxFieldConfig
+	fetchedAt time.Time
+}
+
 type YunxiaoAdapter struct {
-	memberMu       sync.Mutex
-	memberCache    map[string]yxMemberCacheEntry
-	memberFetchMu  map[string]*sync.Mutex
-	splitTypeCache map[string]yxSplitTypeCacheEntry
-	splitMetaCache map[string]yxSplitMetaCacheEntry
-	projListCache  map[string]yxProjectListCacheEntry
-	statusCache    []domain.TaskStatusOption
-	statusCacheAt  time.Time
-	curUserID      string
-	curUserName    string
-	curUserAt      time.Time
+	memberMu         sync.Mutex
+	memberCache      map[string]yxMemberCacheEntry
+	memberFetchMu    map[string]*sync.Mutex
+	splitTypeCache   map[string]yxSplitTypeCacheEntry
+	splitMetaCache   map[string]yxSplitMetaCacheEntry
+	projListCache    map[string]yxProjectListCacheEntry
+	fieldConfigCache map[string]yxFieldConfigCacheEntry
+	statusCache      []domain.TaskStatusOption
+	statusCacheAt    time.Time
+	curUserID        string
+	curUserName      string
+	curUserAt        time.Time
 }
 
 func (y *YunxiaoAdapter) cachedCurrentUser() (string, string) {
@@ -2124,7 +2149,8 @@ func (y *YunxiaoAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSet
 	if strings.TrimSpace(task.Description) != "" {
 		args["description"] = task.Description
 	}
-	raw, err := client.CallTool(ctx, "yunxiao__create_work_item", args)
+	reqCF, dateEndIDs := y.resolveRequiredCustomFieldValues(ctx, client, orgID, spaceID, wtID, userID, task.Title, task.DueAt)
+	raw, err := callYunxiaoCreateWorkItemWithRetry(ctx, client, args, reqCF, dateEndIDs)
 	if err != nil {
 		return task, fmt.Errorf("双向同步创建云效工作项失败: %w", err)
 	}
@@ -2184,6 +2210,7 @@ type CreateLinkedWorkItemRequest struct {
 	ParticipantIDs   []string
 	TrackerIDs       []string
 	VerifierID       string
+	Attachments      []domain.SplitRefFile
 }
 
 // CreateLinkedWorkItemResult returns the created Yunxiao work item identity and link mode.
@@ -2859,6 +2886,8 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 		baseArgs["verifier"] = verif
 	}
 
+	reqCF, dateEndIDs := y.resolveRequiredCustomFieldValues(ctx, client, orgID, spaceID, wtID, assignedTo, req.Title, parent.DueAt)
+
 	var raw string
 	var err error
 	relType := ""
@@ -2868,15 +2897,15 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 			argsWithParent[k] = v
 		}
 		argsWithParent["parentId"] = parentExtID
-		raw, err = client.CallTool(ctx, "yunxiao__create_work_item", argsWithParent)
+		raw, err = callYunxiaoCreateWorkItemWithRetry(ctx, client, argsWithParent, reqCF, dateEndIDs)
 		if err == nil {
 			relType = "PARENT_CHILD"
 		} else if shouldFallbackYunxiaoParentID(ctx, err) {
 			// Only fall back without parentId on hierarchy/parent validation errors, NEVER on timeout/auth/network/500 errors (prevents duplicate creation!)
-			raw, err = client.CallTool(ctx, "yunxiao__create_work_item", baseArgs)
+			raw, err = callYunxiaoCreateWorkItemWithRetry(ctx, client, baseArgs, reqCF, dateEndIDs)
 		}
 	} else {
-		raw, err = client.CallTool(ctx, "yunxiao__create_work_item", baseArgs)
+		raw, err = callYunxiaoCreateWorkItemWithRetry(ctx, client, baseArgs, reqCF, dateEndIDs)
 	}
 	if err != nil {
 		return CreateLinkedWorkItemResult{}, fmt.Errorf("创建云效子工作项失败: %w", err)
@@ -2919,6 +2948,17 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	}
 	out.URL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", spaceID, out.WorkitemID)
 
+	// Upload any attached images / files via yunxiao__create_workitem_attachment (3-step embed workflow for images).
+	if len(req.Attachments) > 0 {
+		if attWarn := uploadYunxiaoWorkitemAttachments(ctx, client, orgID, out.WorkitemID, req.Description, req.Attachments); attWarn != "" {
+			if out.RelationWarning != "" {
+				out.RelationWarning += "；" + attWarn
+			} else {
+				out.RelationWarning = attWarn
+			}
+		}
+	}
+
 	// If parentId fallback occurred, establish an explicit ASSOCIATED relation on Yunxiao so the original requirement displays it.
 	if parentExtID != "" && out.RelationType == "" {
 		if _, relErr := client.CallTool(ctx, "yunxiao__create_workitem_relation_record", map[string]any{
@@ -2929,7 +2969,12 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 		}); relErr == nil {
 			out.RelationType = "ASSOCIATED"
 		} else {
-			out.RelationWarning = fmt.Sprintf("工作项已建但自动关联原需求失败: %v", relErr)
+			relWarn := fmt.Sprintf("工作项已建但自动关联原需求失败: %v", relErr)
+			if out.RelationWarning != "" {
+				out.RelationWarning += "；" + relWarn
+			} else {
+				out.RelationWarning = relWarn
+			}
 		}
 	}
 	return out, nil
@@ -2947,6 +2992,370 @@ func shouldFallbackYunxiaoParentID(ctx context.Context, err error) bool {
 		}
 	}
 	return true
+}
+
+func (y *YunxiaoAdapter) fetchWorkitemTypeFieldConfigs(ctx context.Context, client *MCPClient, orgID, spaceID, wtID string) []yxFieldConfig {
+	if client == nil || orgID == "" || spaceID == "" || wtID == "" {
+		return nil
+	}
+	cacheKey := orgID + "|" + spaceID + "|" + wtID
+	y.memberMu.Lock()
+	if ent, ok := y.fieldConfigCache[cacheKey]; ok && time.Since(ent.fetchedAt) < 10*time.Minute {
+		out := append([]yxFieldConfig(nil), ent.fields...)
+		y.memberMu.Unlock()
+		return out
+	}
+	y.memberMu.Unlock()
+
+	raw, err := client.CallTool(ctx, "yunxiao__get_work_item_type_field_config", map[string]any{
+		"organizationId": orgID,
+		"projectId":      spaceID,
+		"workItemTypeId": wtID,
+	})
+	if err != nil {
+		return nil
+	}
+	fields := parseYunxiaoFieldConfigs(raw)
+	if len(fields) > 0 {
+		y.memberMu.Lock()
+		if y.fieldConfigCache == nil {
+			y.fieldConfigCache = make(map[string]yxFieldConfigCacheEntry)
+		}
+		y.fieldConfigCache[cacheKey] = yxFieldConfigCacheEntry{
+			fields:    fields,
+			fetchedAt: time.Now(),
+		}
+		y.memberMu.Unlock()
+	}
+	return fields
+}
+
+func parseYunxiaoFieldConfigs(raw string) []yxFieldConfig {
+	objs := decodeJSONObjects(raw, "fields", "fieldConfigs", "data", "items", "result")
+	if len(objs) == 0 {
+		return nil
+	}
+	out := make([]yxFieldConfig, 0, len(objs))
+	for _, obj := range objs {
+		id := strings.TrimSpace(fallbackStr(strAny(obj["id"]), strAny(obj["fieldId"])))
+		if id == "" {
+			continue
+		}
+		reqVal := false
+		switch v := obj["required"].(type) {
+		case bool:
+			reqVal = v
+		case string:
+			reqVal = strings.EqualFold(strings.TrimSpace(v), "true")
+		}
+		fc := yxFieldConfig{
+			ID:           id,
+			Name:         strings.TrimSpace(fallbackStr(strAny(obj["name"]), strAny(obj["fieldName"]))),
+			Type:         strings.TrimSpace(strAny(obj["type"])),
+			Format:       strings.TrimSpace(fallbackStr(strAny(obj["format"]), strAny(obj["fieldFormat"]))),
+			DefaultValue: strings.TrimSpace(strAny(obj["defaultValue"])),
+			Required:     reqVal,
+		}
+		if rawOpts, ok := obj["options"].([]any); ok && len(rawOpts) > 0 {
+			for _, ro := range rawOpts {
+				om, ok := ro.(map[string]any)
+				if !ok {
+					continue
+				}
+				opt := yxFieldOption{
+					ID:           strings.TrimSpace(fallbackStr(strAny(om["id"]), strAny(om["identifier"]))),
+					Value:        strings.TrimSpace(strAny(om["value"])),
+					DisplayValue: strings.TrimSpace(strAny(om["displayValue"])),
+				}
+				if opt.ID != "" || opt.Value != "" {
+					fc.Options = append(fc.Options, opt)
+				}
+			}
+		}
+		out = append(out, fc)
+	}
+	return out
+}
+
+func parseYunxiaoDateHint(hint string, now time.Time) (string, bool) {
+	s := strings.TrimSpace(hint)
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(s, "今日") || strings.HasPrefix(s, "今天") {
+		return now.Format("2006-01-02"), true
+	}
+	if strings.HasPrefix(s, "明日") || strings.HasPrefix(s, "明天") {
+		return now.AddDate(0, 0, 1).Format("2006-01-02"), true
+	}
+	if strings.HasPrefix(s, "后天") {
+		return now.AddDate(0, 0, 2).Format("2006-01-02"), true
+	}
+	if t, ok := parseSourceTime(s); ok {
+		return t.Format("2006-01-02"), true
+	}
+	// Handle short "MM-DD" or "MM-DD HH:mm" badges produced by StarHelm
+	parts := strings.Fields(s)
+	if len(parts) > 0 && len(parts[0]) == 5 && parts[0][2] == '-' {
+		if t, err := time.ParseInLocation("2006-01-02", fmt.Sprintf("%04d-%s", now.Year(), parts[0]), now.Location()); err == nil {
+			return t.Format("2006-01-02"), true
+		}
+	}
+	return "", false
+}
+
+func pickYunxiaoDefaultOption(opts []yxFieldOption) string {
+	if len(opts) == 0 {
+		return ""
+	}
+	for _, want := range []string{"中", "一般", "普通", "normal", "medium", "b", "c", "待处理", "默认"} {
+		for _, o := range opts {
+			v := strings.ToLower(strings.TrimSpace(fallbackStr(o.DisplayValue, o.Value)))
+			if v == want {
+				return fallbackStr(o.ID, o.Value)
+			}
+		}
+	}
+	return fallbackStr(opts[0].ID, opts[0].Value)
+}
+
+func buildRequiredCustomFieldValues(fields []yxFieldConfig, assignedTo, title, parentDue string, now time.Time) (map[string]string, map[string]bool) {
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	nativeFields := map[string]bool{
+		"subject": true, "description": true, "assignedto": true, "sprint": true,
+		"versions": true, "participants": true, "trackers": true, "verifier": true,
+		"labels": true, "parentid": true, "spaceid": true, "workitemtypeid": true,
+		"status": true, "category": true,
+	}
+	today := now.Format("2006-01-02")
+	endDate := now.AddDate(0, 0, 1).Format("2006-01-02")
+	if parsedDue, ok := parseYunxiaoDateHint(parentDue, now); ok && parsedDue >= today {
+		endDate = parsedDue
+	}
+
+	cf := make(map[string]string)
+	dateEndIDs := make(map[string]bool) // maps date fieldID -> true if end-of-day (finish/due), false if start-of-day
+
+	for _, f := range fields {
+		if !f.Required {
+			continue
+		}
+		idLow := strings.ToLower(strings.TrimSpace(f.ID))
+		fmtLow := strings.ToLower(strings.TrimSpace(f.Format))
+		if idLow == "" || nativeFields[idLow] || fmtLow == "auto" {
+			continue
+		}
+		def := strings.TrimSpace(f.DefaultValue)
+		if def != "" && def != "[]" && !strings.EqualFold(def, "null") {
+			cf[f.ID] = def
+			continue
+		}
+		nameLow := strings.ToLower(f.Name)
+		isEndField := f.ID == "80" || strings.Contains(nameLow, "完成") || strings.Contains(nameLow, "结束") || strings.Contains(nameLow, "截止") || strings.Contains(nameLow, "end") || strings.Contains(nameLow, "due")
+		switch fmtLow {
+		case "date":
+			if isEndField {
+				cf[f.ID] = endDate
+				dateEndIDs[f.ID] = true
+			} else {
+				cf[f.ID] = today
+				dateEndIDs[f.ID] = false
+			}
+		case "datetime":
+			if isEndField {
+				cf[f.ID] = endDate + " 18:00:00"
+			} else {
+				cf[f.ID] = today + " 09:00:00"
+			}
+		case "float", "int", "integer", "number", "decimal":
+			if f.ID == "101586" || strings.Contains(nameLow, "工时") {
+				cf[f.ID] = "4"
+			} else {
+				cf[f.ID] = "1"
+			}
+		case "list", "multilist", "radio", "checkbox", "select":
+			if optVal := pickYunxiaoDefaultOption(f.Options); optVal != "" {
+				cf[f.ID] = optVal
+			}
+		case "user", "multiuser":
+			if strings.TrimSpace(assignedTo) != "" {
+				cf[f.ID] = strings.TrimSpace(assignedTo)
+			}
+		case "string", "text", "textarea":
+			cf[f.ID] = fallbackStr(truncate(strings.TrimSpace(title), 64), "-")
+		}
+	}
+	if len(cf) == 0 {
+		return nil, nil
+	}
+	return cf, dateEndIDs
+}
+
+func (y *YunxiaoAdapter) resolveRequiredCustomFieldValues(ctx context.Context, client *MCPClient, orgID, spaceID, wtID, assignedTo, title, parentDue string) (map[string]string, map[string]bool) {
+	fields := y.fetchWorkitemTypeFieldConfigs(ctx, client, orgID, spaceID, wtID)
+	return buildRequiredCustomFieldValues(fields, assignedTo, title, parentDue, time.Now())
+}
+
+func cloneArgsWithCustomFields(base map[string]any, cf map[string]string) map[string]any {
+	out := make(map[string]any, len(base)+1)
+	for k, v := range base {
+		out[k] = v
+	}
+	if len(cf) > 0 {
+		cp := make(map[string]string, len(cf))
+		for k, v := range cf {
+			cp[k] = v
+		}
+		out["customFieldValues"] = cp
+	}
+	return out
+}
+
+// callYunxiaoCreateWorkItemWithRetry calls yunxiao__create_work_item with auto-populated required customFieldValues
+// and performs at most 2 targeted 400 validation adaptations (date format YYYY-MM-DD -> YYYY-MM-DD HH:mm:ss, or stripping
+// controlled effort field 101586 if rejected). Never retries on 5xx/timeout/network errors.
+func callYunxiaoCreateWorkItemWithRetry(ctx context.Context, client *MCPClient, baseArgs map[string]any, customFields map[string]string, dateEndIDs map[string]bool) (string, error) {
+	curCF := make(map[string]string, len(customFields))
+	for k, v := range customFields {
+		curCF[k] = v
+	}
+	raw, err := client.CallTool(ctx, "yunxiao__create_work_item", cloneArgsWithCustomFields(baseArgs, curCF))
+	if err == nil || len(curCF) == 0 || !shouldFallbackYunxiaoParentID(ctx, err) {
+		return raw, err
+	}
+
+	triedFullDate := false
+	triedStripEffort := false
+	for attempt := 0; attempt < 2 && err != nil; attempt++ {
+		low := strings.ToLower(err.Error())
+		if !strings.Contains(low, "400") && !strings.Contains(low, "invalid") && !strings.Contains(low, "invaild") && !strings.Contains(low, "格式") && !strings.Contains(low, "受控") {
+			break
+		}
+		changed := false
+		if !triedStripEffort && curCF["101586"] != "" && (strings.Contains(low, "101586") || strings.Contains(low, "工时") || strings.Contains(low, "受控")) {
+			delete(curCF, "101586")
+			triedStripEffort = true
+			changed = true
+		} else if !triedFullDate && len(dateEndIDs) > 0 && (strings.Contains(low, "时间") || strings.Contains(low, "日期") || strings.Contains(low, "date") || strings.Contains(low, "format")) {
+			for fid, isEnd := range dateEndIDs {
+				if v, ok := curCF[fid]; ok && len(v) == 10 {
+					if isEnd {
+						curCF[fid] = v + " 23:59:59"
+					} else {
+						curCF[fid] = v + " 00:00:00"
+					}
+					changed = true
+				}
+			}
+			triedFullDate = true
+		}
+		if !changed {
+			break
+		}
+		raw, err = client.CallTool(ctx, "yunxiao__create_work_item", cloneArgsWithCustomFields(baseArgs, curCF))
+	}
+	return raw, err
+}
+
+func uploadYunxiaoWorkitemAttachments(ctx context.Context, client *MCPClient, orgID, workItemID, baseDesc string, attachments []domain.SplitRefFile) string {
+	if client == nil || orgID == "" || workItemID == "" || len(attachments) == 0 {
+		return ""
+	}
+	const maxAttachBytes = 10 * 1024 * 1024
+	seen := make(map[string]bool, len(attachments))
+	var embedLines []string
+	var warnings []string
+	uploadedCount := 0
+
+	for _, att := range attachments {
+		if uploadedCount >= 12 {
+			break
+		}
+		p := strings.TrimSpace(att.StoredPath)
+		if p == "" {
+			continue
+		}
+		key := strings.ToLower(filepath.Clean(p))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() || fi.Size() <= 0 {
+			continue
+		}
+		fileName := strings.TrimSpace(att.Name)
+		if fileName == "" {
+			fileName = filepath.Base(p)
+		}
+		ext := strings.ToLower(filepath.Ext(fileName))
+		if ext == "" {
+			ext = strings.ToLower(filepath.Ext(p))
+			if ext != "" {
+				fileName += ext
+			}
+		}
+		if ext == ".svg" || ext == ".tiff" || ext == ".tif" {
+			warnings = append(warnings, fmt.Sprintf("云效不支持上传 %s 格式附件(%s)", ext, fileName))
+			continue
+		}
+		if fi.Size() > maxAttachBytes {
+			warnings = append(warnings, fmt.Sprintf("附件 %s 超过 10MB 上限，已跳过", fileName))
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("读取附件 %s 失败", fileName))
+			continue
+		}
+		raw, err := client.CallTool(ctx, "yunxiao__create_workitem_attachment", map[string]any{
+			"organizationId": orgID,
+			"workItemId":     workItemID,
+			"fileName":       fileName,
+			"fileContent":    base64.StdEncoding.EncodeToString(data),
+		})
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("上传附件 %s 失败: %v", fileName, err))
+			continue
+		}
+		uploadedCount++
+		isImg := att.IsImage || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".bmp"
+		if isImg {
+			embedMd := strings.TrimSpace(extractJSONField(raw, "embedMarkdown"))
+			if embedMd == "" {
+				if embedURL := strings.TrimSpace(extractJSONField(raw, "embedUrl")); embedURL != "" {
+					embedMd = fmt.Sprintf("![%s](%s)", fileName, embedURL)
+				}
+			}
+			if embedMd != "" {
+				embedLines = append(embedLines, embedMd)
+			}
+		}
+	}
+
+	if len(embedLines) > 0 {
+		merged := strings.TrimSpace(baseDesc)
+		block := strings.Join(embedLines, "\n\n")
+		if merged != "" {
+			merged += "\n\n" + block
+		} else {
+			merged = block
+		}
+		if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
+			"organizationId": orgID,
+			"workItemId":     workItemID,
+			"updateWorkItemFields": map[string]any{
+				"description": merged,
+				"formatType":  "MARKDOWN",
+			},
+		}); err != nil {
+			warnings = append(warnings, fmt.Sprintf("图片已上传为附件，但写入描述失败: %v", err))
+		}
+	}
+	return strings.Join(warnings, "；")
 }
 
 // LinkWorkItemDependency records a DEPEND_ON relation between two Yunxiao subtasks.

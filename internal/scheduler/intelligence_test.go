@@ -1693,6 +1693,7 @@ func TestRecommendTaskBatchesExcludesSplitParents(t *testing.T) {
 
 func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
 	parent := domain.Task{
+		Source:      domain.SourceYunxiao,
 		Title:       "作品质量分层筛选",
 		SourceLabel: "云效 · WTFP-1528",
 		SourceURL:   "https://devops.aliyun.com/org/workitem/1528",

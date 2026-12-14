@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2630,5 +2631,254 @@ func TestJustHandedOffTaskNeverBouncesBackOnInFlightSync(t *testing.T) {
 	if gotReturn == nil || gotReturn.Status != domain.StatusInbox || gotReturn.HandedOffTo != "" || !strings.Contains(gotReturn.SourceUpdateMsg, "已由「曹胜东」重新转派给你") {
 		t.Fatalf("expected genuinely returned task after grace window to restore to inbox, got st=%s handoff=%q msg=%q",
 			gotReturn.Status, gotReturn.HandedOffTo, gotReturn.SourceUpdateMsg)
+	}
+}
+
+func TestBuildRequiredCustomFieldValues(t *testing.T) {
+	now := time.Date(2026, 12, 14, 9, 30, 0, 0, time.Local)
+	rawTechOpt := `[
+		{"id":"subject","name":"标题","type":"NativeField","format":"string","required":true},
+		{"id":"assignedTo","name":"负责人","type":"NativeField","format":"user","required":true},
+		{"id":"priority","name":"优先级","type":"SystemCustomField","format":"list","defaultValue":"91dc3ae27dcfe3e6e2329cd1ec","required":true},
+		{"id":"79","name":"计划开始时间","type":"SystemCustomField","format":"date","defaultValue":"","required":true},
+		{"id":"80","name":"计划完成时间","type":"SystemCustomField","format":"date","defaultValue":"","required":true},
+		{"id":"101586","name":"预计工时","type":"SystemCustomField","format":"float","defaultValue":"","required":true},
+		{"id":"595178dcef9cdf6a9b44ffba51","name":"需求等级","type":"CustomField","format":"list","defaultValue":"","required":true,"options":[{"id":"C","value":"C","displayValue":"C"},{"id":"B","value":"B","displayValue":"B"},{"id":"A","value":"A","displayValue":"A"}]},
+		{"id":"sumPlanedLaborHour","name":"预计工时汇总","type":"SystemCustomField","format":"auto","required":true}
+	]`
+	fields := parseYunxiaoFieldConfigs(rawTechOpt)
+	cf, dateEndIDs := buildRequiredCustomFieldValues(fields, "u_1", "排查作品预览接口", "今日 12:00", now)
+	if cf["79"] != "2026-12-14" || cf["80"] != "2026-12-14" {
+		t.Fatalf("expected start=2026-12-14 end=2026-12-14 for 今日 12:00, got 79=%q 80=%q", cf["79"], cf["80"])
+	}
+	if cf["101586"] != "4" {
+		t.Fatalf("expected default estimated effort 4, got %q", cf["101586"])
+	}
+	if cf["priority"] != "91dc3ae27dcfe3e6e2329cd1ec" {
+		t.Fatalf("expected priority default preserved, got %q", cf["priority"])
+	}
+	if cf["595178dcef9cdf6a9b44ffba51"] != "B" {
+		t.Fatalf("expected list default option B, got %q", cf["595178dcef9cdf6a9b44ffba51"])
+	}
+	if _, hasAuto := cf["sumPlanedLaborHour"]; hasAuto {
+		t.Fatalf("read-only auto field must not be populated")
+	}
+	if _, hasNative := cf["subject"]; hasNative {
+		t.Fatalf("native field subject must not be in customFieldValues")
+	}
+	if dateEndIDs["79"] != false || dateEndIDs["80"] != true {
+		t.Fatalf("unexpected dateEndIDs: %+v", dateEndIDs)
+	}
+
+	// Empty due date defaults end date to tomorrow
+	cf2, _ := buildRequiredCustomFieldValues(fields, "u_1", "排查作品预览接口", "", now)
+	if cf2["80"] != "2026-12-15" {
+		t.Fatalf("expected end=2026-12-15 when parent due empty, got %q", cf2["80"])
+	}
+}
+
+func TestYunxiaoCreateLinkedSubWorkItemAutoFillsRequiredCustomFieldsAndRetries(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	fieldCfgCalls := 0
+	createCalls := 0
+	var seenCF []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "initialize" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+			return
+		}
+		name := strAny(req.Params["name"])
+		args, _ := req.Params["arguments"].(map[string]any)
+		switch {
+		case strings.HasSuffix(name, "get_work_item_type_field_config"):
+			mu.Lock()
+			fieldCfgCalls++
+			mu.Unlock()
+			payload := `[{"id":"79","name":"计划开始时间","type":"SystemCustomField","format":"date","defaultValue":"","required":true},{"id":"80","name":"计划完成时间","type":"SystemCustomField","format":"date","defaultValue":"","required":true},{"id":"101586","name":"预计工时","type":"SystemCustomField","format":"float","defaultValue":"","required":true}]`
+			b, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      2,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": payload}}},
+			})
+			_, _ = w.Write(b)
+		case strings.HasSuffix(name, "create_work_item"):
+			mu.Lock()
+			createCalls++
+			callNo := createCalls
+			cf, _ := args["customFieldValues"].(map[string]any)
+			cp := map[string]any{}
+			for k, v := range cf {
+				cp[k] = v
+			}
+			seenCF = append(seenCF, cp)
+			mu.Unlock()
+			// First call: simulate Yunxiao rejecting date format without HH:mm:ss
+			if callNo == 1 {
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"Yunxiao API error (400): 字段【计划开始时间】日期格式错误"}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"id\":\"wi_new_1\",\"serialNumber\":\"WTFP-1800\"}"}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{}"}]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	ya := &YunxiaoAdapter{}
+	cfg := domain.AppSettings{
+		YunxiaoEndpoint: srv.URL,
+		YunxiaoToken:    "tok",
+		YunxiaoOrgID:    "org_1",
+	}
+	parent := domain.Task{
+		ID:    "t_dt_1",
+		Title: "排查作品预览接口成功率0的问题",
+		DueAt: "今日 12:00",
+	}
+	res, err := ya.CreateLinkedSubWorkItem(ctx, cfg, parent, CreateLinkedWorkItemRequest{
+		ProjectID:        "proj_1",
+		Title:            "bffoona：排查作品预览接口成功率 0 的原因并修复",
+		AssigneeID:       "u_gyh",
+		WorkitemCategory: "Task",
+		WorkitemTypeID:   "wt_tech_opt",
+	})
+	if err != nil {
+		t.Fatalf("CreateLinkedSubWorkItem failed: %v", err)
+	}
+	if res.WorkitemID != "wi_new_1" || res.SerialNumber != "WTFP-1800" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if fieldCfgCalls != 1 || createCalls != 2 {
+		t.Fatalf("expected 1 fieldConfig call and 2 create calls (with date retry), got fieldCfg=%d create=%d", fieldCfgCalls, createCalls)
+	}
+	if len(seenCF) != 2 || len(strAny(seenCF[0]["79"])) != 10 || !strings.HasSuffix(strAny(seenCF[1]["79"]), " 00:00:00") || !strings.HasSuffix(strAny(seenCF[1]["80"]), " 23:59:59") {
+		t.Fatalf("expected date format retry from YYYY-MM-DD to YYYY-MM-DD HH:mm:ss, seen=%+v", seenCF)
+	}
+
+	// Second creation with same workitemTypeId must hit fieldConfigCache (still 1 fieldConfig call)
+	if _, err := ya.CreateLinkedSubWorkItem(ctx, cfg, parent, CreateLinkedWorkItemRequest{
+		ProjectID:        "proj_1",
+		Title:            "第二条技术优化",
+		AssigneeID:       "u_gyh",
+		WorkitemCategory: "Task",
+		WorkitemTypeID:   "wt_tech_opt",
+	}); err != nil {
+		t.Fatalf("second CreateLinkedSubWorkItem failed: %v", err)
+	}
+	if fieldCfgCalls != 1 {
+		t.Fatalf("expected cached field config (1 call total), got %d", fieldCfgCalls)
+	}
+}
+
+func TestUploadYunxiaoWorkitemAttachments(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pngPath := filepath.Join(dir, "shot.png")
+	txtPath := filepath.Join(dir, "spec.txt")
+	svgPath := filepath.Join(dir, "icon.svg")
+	if err := os.WriteFile(pngPath, []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o644); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+	if err := os.WriteFile(txtPath, []byte("hello spec"), 0o644); err != nil {
+		t.Fatalf("write txt: %v", err)
+	}
+	if err := os.WriteFile(svgPath, []byte("<svg></svg>"), 0o644); err != nil {
+		t.Fatalf("write svg: %v", err)
+	}
+
+	var mu sync.Mutex
+	var uploadedNames []string
+	var updatedDesc string
+	var updatedFmt string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "initialize" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+			return
+		}
+		name := strAny(req.Params["name"])
+		args, _ := req.Params["arguments"].(map[string]any)
+		switch {
+		case strings.HasSuffix(name, "get_work_item_type_field_config"):
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+		case strings.HasSuffix(name, "create_work_item"):
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"id\":\"wi_att_1\",\"serialNumber\":\"WTFP-1801\"}"}]}}`))
+		case strings.HasSuffix(name, "create_workitem_attachment"):
+			fn := strAny(args["fileName"])
+			fc := strAny(args["fileContent"])
+			if fc == "" {
+				t.Errorf("expected base64 fileContent for %s", fn)
+			}
+			mu.Lock()
+			uploadedNames = append(uploadedNames, fn)
+			mu.Unlock()
+			payload := fmt.Sprintf(`{"fileName":%q,"embedMarkdown":"![%s](https://cdn.example/%s)"}`, fn, fn, fn)
+			b, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      2,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": payload}}},
+			})
+			_, _ = w.Write(b)
+		case strings.HasSuffix(name, "update_work_item"):
+			fields, _ := args["updateWorkItemFields"].(map[string]any)
+			mu.Lock()
+			updatedDesc = strAny(fields["description"])
+			updatedFmt = strAny(fields["formatType"])
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{}"}]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	ya := &YunxiaoAdapter{}
+	cfg := domain.AppSettings{
+		YunxiaoEndpoint: srv.URL,
+		YunxiaoToken:    "tok",
+		YunxiaoOrgID:    "org_1",
+	}
+	parent := domain.Task{ID: "t_dt_att", Source: domain.SourceDingTalkDida, Title: "钉钉带图需求"}
+	res, err := ya.CreateLinkedSubWorkItem(ctx, cfg, parent, CreateLinkedWorkItemRequest{
+		ProjectID:        "proj_1",
+		Title:            "排查预览失败",
+		Description:      "排查正文",
+		AssigneeID:       "u_1",
+		WorkitemCategory: "Task",
+		WorkitemTypeID:   "wt_1",
+		Attachments: []domain.SplitRefFile{
+			{Name: "shot.png", StoredPath: pngPath, IsImage: true},
+			{Name: "spec.txt", StoredPath: txtPath, IsImage: false},
+			{Name: "icon.svg", StoredPath: svgPath, IsImage: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateLinkedSubWorkItem with attachments failed: %v", err)
+	}
+	if len(uploadedNames) != 2 || uploadedNames[0] != "shot.png" || uploadedNames[1] != "spec.txt" {
+		t.Fatalf("expected shot.png and spec.txt uploaded (skipping svg), got %v", uploadedNames)
+	}
+	if !strings.Contains(res.RelationWarning, ".svg") {
+		t.Fatalf("expected svg unsupported warning, got %q", res.RelationWarning)
+	}
+	if updatedFmt != "MARKDOWN" || !strings.Contains(updatedDesc, "排查正文") || !strings.Contains(updatedDesc, "![shot.png](https://cdn.example/shot.png)") {
+		t.Fatalf("expected description updated with embedded image markdown, fmt=%q desc=%q", updatedFmt, updatedDesc)
+	}
+	if strings.Contains(updatedDesc, "spec.txt") {
+		t.Fatalf("non-image file should not be embedded as markdown image, desc=%q", updatedDesc)
 	}
 }

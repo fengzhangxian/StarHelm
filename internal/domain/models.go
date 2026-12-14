@@ -1532,8 +1532,9 @@ type SplitChildRecord struct {
 	VersionIDs        []string   `json:"versionIds,omitempty"`
 	ParticipantIDs    []string   `json:"participantIds,omitempty"`
 	TrackerIDs        []string   `json:"trackerIds,omitempty"`
-	VerifierID        string     `json:"verifierId,omitempty"`
-	YunxiaoOrgID      string     `json:"yunxiaoOrgId,omitempty"`
+	VerifierID        string         `json:"verifierId,omitempty"`
+	Attachments       []SplitRefFile `json:"attachments,omitempty"`
+	YunxiaoOrgID      string         `json:"yunxiaoOrgId,omitempty"`
 	YunxiaoProjectID  string     `json:"yunxiaoProjectId,omitempty"`
 	YunxiaoID         string     `json:"yunxiaoId,omitempty"`
 	YunxiaoSerial     string     `json:"yunxiaoSerial,omitempty"`
@@ -1574,8 +1575,9 @@ type SubtaskSplitItem struct {
 	VersionIDs       []string `json:"versionIds,omitempty"`
 	ParticipantIDs   []string `json:"participantIds,omitempty"`
 	TrackerIDs       []string `json:"trackerIds,omitempty"`
-	VerifierID       string   `json:"verifierId,omitempty"`
-	YunxiaoProjectID string   `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (useful for non-Yunxiao tasks)
+	VerifierID       string         `json:"verifierId,omitempty"`
+	Attachments      []SplitRefFile `json:"attachments,omitempty"`
+	YunxiaoProjectID string         `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (useful for non-Yunxiao tasks)
 }
 
 // SplitRefFile describes an auto-discovered or user-attached local reference file/screenshot for task splitting.

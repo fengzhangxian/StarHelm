@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDefaultYunxiaoSubtaskDesc,
   formatSplitDepOptionLabel,
   getSplitTypesForCat,
   normalizeApplySplitItems,
@@ -149,4 +150,52 @@ test('normalizeSplitRoleOptions & splitRoleMeta support custom added/renamed/del
   assert.equal(norm[0].roleLabel, '运维部署');
   assert.equal(norm[0].ownerScope, 'self');
   assert.equal(norm[0].createLocalTask, true);
+});
+
+test('buildDefaultYunxiaoSubtaskDesc omits source header for non-Yunxiao tasks and keeps it for Yunxiao', () => {
+  const item = { description: '修复接口返回空列表', acceptance: '回归验证通过' };
+  for (const src of ['dingtalk', 'dida365', 'local']) {
+    const md = buildDefaultYunxiaoSubtaskDesc(
+      { title: '原需求标题', srcLbl: '钉钉 · 单聊', sourceUrl: 'https://example.com', source: src },
+      item,
+    );
+    assert.equal(md.includes('原需求：'), false, `${src} should omit source header`);
+    assert.equal(md, '修复接口返回空列表\n\n验收要点：\n回归验证通过');
+  }
+  const yxMd = buildDefaultYunxiaoSubtaskDesc(
+    {
+      title: '图片去 Base64',
+      srcLbl: '云效 · WTFP-1755',
+      sourceUrl: 'https://devops.aliyun.com/projex/project/p1/workitem/w1',
+      source: 'yunxiao',
+    },
+    item,
+  );
+  assert.equal(
+    yxMd.startsWith('原需求：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)'),
+    true,
+  );
+});
+
+test('normalizeProposalItems & normalizeApplySplitItems preserve subtask attachments', () => {
+  const attProp: SubtaskSplitProposal = {
+    ...SAMPLE_PROPOSAL,
+    items: [
+      {
+        ...SAMPLE_PROPOSAL.items[0],
+        attachments: [
+          { id: 'a1', name: 'shot.png', storedPath: '/tmp/shot.png', isImage: true, source: 'attachment' },
+          { id: 'empty', name: 'bad', storedPath: '' },
+        ],
+      },
+    ],
+  };
+  const norm = normalizeProposalItems(attProp);
+  assert.equal(norm[0].attachments?.length, 1);
+  assert.equal(norm[0].attachments?.[0].storedPath, '/tmp/shot.png');
+  assert.equal(norm[0].attachments?.[0].isImage, true);
+
+  const applied = normalizeApplySplitItems(norm, attProp);
+  assert.equal(applied[0].attachments?.length, 1);
+  assert.equal(applied[0].attachments?.[0].name, 'shot.png');
 });

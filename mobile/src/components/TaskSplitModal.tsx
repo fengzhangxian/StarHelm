@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Linking,
@@ -223,6 +224,7 @@ function TaskSplitModalInner({
   const [applying, setApplying] = useState(false);
   const [savingRules, setSavingRules] = useState(false);
   const [uploadingImg, setUploadingImg] = useState(false);
+  const [uploadingItemAttIdx, setUploadingItemAttIdx] = useState<number | null>(null);
   const [bannerMsg, setBannerMsg] = useState('');
 
   // Per-item Yunxiao preview panel open/tab state
@@ -744,6 +746,134 @@ function TaskSplitModalInner({
     }
   };
 
+  const origAttachCandidates = useMemo<SplitRefFile[]>(() => {
+    const out: SplitRefFile[] = [];
+    const seen = new Set<string>();
+    const add = (item: Partial<SplitRefFile> & { storedPath?: string }) => {
+      const p = String(item.storedPath || '').trim();
+      if (!p) return;
+      const key = p.replace(/\\/g, '/').toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      const name = String(item.name || '').trim() || p.replace(/\\/g, '/').split('/').pop() || '附件';
+      const isImg =
+        typeof item.isImage === 'boolean'
+          ? item.isImage
+          : /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(name) || /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(p);
+      out.push({
+        id: item.id || '',
+        name,
+        storedPath: p,
+        isImage: isImg,
+        source: item.source || 'orig',
+      });
+    };
+    for (const af of proposal?.autoRefFiles || []) add(af);
+    for (const f of files || []) add(f);
+    for (const a of task?.attachments || []) {
+      add({
+        id: a.id,
+        name: a.name,
+        storedPath: a.storedPath || a.path || '',
+        isImage:
+          /^image\//i.test(a.mimeType || '') ||
+          /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(a.name || a.storedPath || a.path || ''),
+        source: 'attachment',
+      });
+    }
+    for (const m of task?.sourceMedia || []) {
+      add({
+        id: m.id,
+        name: m.name,
+        storedPath: m.localPath || '',
+        isImage:
+          m.kind === 'image' ||
+          /^image\//i.test(m.mimeType || '') ||
+          /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(m.name || m.localPath || ''),
+        source: 'remote',
+      });
+    }
+    return out;
+  }, [proposal?.autoRefFiles, files, task?.attachments, task?.sourceMedia]);
+
+  const appendItemAttachments = (idx: number, incoming: SplitRefFile[]) => {
+    if (!incoming.length) return;
+    setItems(prev =>
+      prev.map((it, i) => {
+        if (i !== idx) return it;
+        const cur = Array.isArray(it.attachments) ? [...it.attachments] : [];
+        const seen = new Set(cur.map(a => String(a.storedPath || '').replace(/\\/g, '/').toLowerCase()));
+        for (const a of incoming) {
+          if (cur.length >= 12) break;
+          const p = String(a.storedPath || '').trim();
+          if (!p) continue;
+          const k = p.replace(/\\/g, '/').toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          cur.push({
+            id: a.id || '',
+            name: a.name || p.replace(/\\/g, '/').split('/').pop() || '附件',
+            storedPath: p,
+            isImage: Boolean(a.isImage),
+            source: a.source || 'orig',
+          });
+        }
+        return { ...it, attachments: cur };
+      }),
+    );
+  };
+
+  const removeItemAttachment = (idx: number, attIdx: number) => {
+    setItems(prev =>
+      prev.map((it, i) => {
+        if (i !== idx) return it;
+        const cur = Array.isArray(it.attachments) ? it.attachments : [];
+        return { ...it, attachments: cur.filter((_, j) => j !== attIdx) };
+      }),
+    );
+  };
+
+  const handleAttachItemPhoto = async (idx: number) => {
+    const curCount = Array.isArray(items[idx]?.attachments) ? items[idx].attachments!.length : 0;
+    if (curCount >= 12) {
+      Alert.alert('数量上限', '单条子单最多附加 12 个图片或文件');
+      return;
+    }
+    setUploadingItemAttIdx(idx);
+    try {
+      const img = await pickCompressedScreenshot();
+      if (!img) return;
+      const res = await callRpc<{ attachment?: { id?: string; name?: string; storedPath?: string } }>(
+        'mobile.attachImage',
+        {
+          taskId: task.id,
+          name: img.name,
+          mimeType: img.mimeType,
+          dataBase64: img.dataBase64,
+          deliverNow: false,
+        },
+        { timeoutMs: 30_000 },
+      );
+      const att = res?.attachment;
+      if (att?.storedPath) {
+        appendItemAttachments(idx, [
+          {
+            id: att.id || '',
+            name: att.name || img.name,
+            storedPath: att.storedPath,
+            isImage: true,
+            source: 'upload',
+          },
+        ]);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
+    } catch (e) {
+      Alert.alert('上传图片失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setUploadingItemAttIdx(null);
+    }
+  };
+
   const handleRemoveFile = (idx: number) => {
     setFiles(prev => {
       const target = prev[idx];
@@ -1074,6 +1204,10 @@ function TaskSplitModalInner({
         trackerIds: [],
         verifierId: '',
         yunxiaoProjectId: yunxiaoProjectId || proposal?.yunxiaoProjectId || '',
+        attachments:
+          task?.source !== 'yunxiao' && Array.isArray(proposal?.autoRefFiles)
+            ? proposal.autoRefFiles.map(a => ({ ...a }))
+            : [],
       },
     ]);
     if (defSelf) Haptics.selectionAsync().catch(() => {});
@@ -2606,6 +2740,9 @@ function TaskSplitModalInner({
                                   />
                                   <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
                                     {yxPrev.open ? '收起云效最终描述' : '预览 / 修改云效最终描述'}
+                                    {Array.isArray(it.attachments) && it.attachments.length > 0
+                                      ? ` · ${it.attachments.length} 附件`
+                                      : ''}
                                   </Text>
                                 </Pressable>
                                 {isCustomYx && (
@@ -2699,6 +2836,143 @@ function TaskSplitModalInner({
                                       <MarkdownView theme={theme} content={effectiveYxMd} compact taskId={task.id} />
                                     </View>
                                   )}
+
+                                  {/* Subtask Yunxiao Attachments (upload photo or pick original attachments) */}
+                                  {(() => {
+                                    const itemAtts = Array.isArray(it.attachments) ? it.attachments : [];
+                                    const itemAttKeys = new Set(
+                                      itemAtts.map(a => String(a.storedPath || '').replace(/\\/g, '/').toLowerCase()),
+                                    );
+                                    const availOrig = origAttachCandidates.filter(
+                                      a => !itemAttKeys.has(String(a.storedPath || '').replace(/\\/g, '/').toLowerCase()),
+                                    );
+                                    return (
+                                      <View
+                                        style={{
+                                          borderTopWidth: StyleSheet.hairlineWidth,
+                                          borderTopColor: theme.border,
+                                          paddingHorizontal: 10,
+                                          paddingVertical: 8,
+                                          gap: 6,
+                                        }}
+                                      >
+                                        <View style={styles.rowBetween}>
+                                          <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>
+                                            同步附件{itemAtts.length > 0 ? ` (${itemAtts.length})` : ''}
+                                          </Text>
+                                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                            {availOrig.length >= 2 && (
+                                              <Pressable
+                                                onPress={() => {
+                                                  appendItemAttachments(idx, availOrig);
+                                                  Haptics.selectionAsync().catch(() => {});
+                                                }}
+                                                style={[
+                                                  styles.smallAction,
+                                                  {
+                                                    borderColor: theme.accentBorder,
+                                                    backgroundColor: theme.accentSoft,
+                                                    paddingVertical: 3.5,
+                                                  },
+                                                ]}
+                                              >
+                                                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
+                                                  + 全部带入({availOrig.length})
+                                                </Text>
+                                              </Pressable>
+                                            )}
+                                            <Pressable
+                                              onPress={() => void handleAttachItemPhoto(idx)}
+                                              disabled={uploadingItemAttIdx !== null}
+                                              style={[
+                                                styles.smallAction,
+                                                {
+                                                  borderColor: theme.border,
+                                                  backgroundColor: theme.sub,
+                                                  paddingVertical: 3.5,
+                                                },
+                                              ]}
+                                            >
+                                              {uploadingItemAttIdx === idx ? (
+                                                <ActivityIndicator size="small" color={theme.accent} />
+                                              ) : (
+                                                <Ionicons name="image-outline" size={12} color={theme.accent} />
+                                              )}
+                                              <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>
+                                                上传图片
+                                              </Text>
+                                            </Pressable>
+                                          </View>
+                                        </View>
+
+                                        {itemAtts.length > 0 && (
+                                          <View style={styles.chipWrap}>
+                                            {itemAtts.map((a, aIdx) => (
+                                              <View
+                                                key={`${a.storedPath}_${aIdx}`}
+                                                style={[
+                                                  styles.miniTag,
+                                                  { backgroundColor: theme.sub, borderColor: theme.accentBorder },
+                                                ]}
+                                              >
+                                                <Pressable
+                                                  onPress={() => {
+                                                    if (!a.storedPath) return;
+                                                    Haptics.selectionAsync().catch(() => {});
+                                                    if (a.isImage) {
+                                                      openImagePreview(a.storedPath, { title: a.name, taskId: task.id });
+                                                    } else {
+                                                      openFilePreview(a.storedPath, { title: a.name, taskId: task.id });
+                                                    }
+                                                  }}
+                                                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: 165 }}
+                                                >
+                                                  <Ionicons
+                                                    name={a.isImage ? 'image-outline' : 'document-attach-outline'}
+                                                    size={12}
+                                                    color={theme.accent}
+                                                  />
+                                                  <Text style={{ color: theme.text1, fontSize: 11 }} numberOfLines={1}>
+                                                    {a.name}
+                                                  </Text>
+                                                </Pressable>
+                                                <Pressable onPress={() => removeItemAttachment(idx, aIdx)} hitSlop={6}>
+                                                  <Ionicons name="close-circle" size={14} color={theme.text3} />
+                                                </Pressable>
+                                              </View>
+                                            ))}
+                                          </View>
+                                        )}
+
+                                        {availOrig.length > 0 && (
+                                          <View style={styles.chipWrap}>
+                                            {availOrig.map((a, oIdx) => (
+                                              <Pressable
+                                                key={`orig_${a.storedPath}_${oIdx}`}
+                                                onPress={() => {
+                                                  appendItemAttachments(idx, [a]);
+                                                  Haptics.selectionAsync().catch(() => {});
+                                                }}
+                                                style={[
+                                                  styles.miniTag,
+                                                  {
+                                                    backgroundColor: 'transparent',
+                                                    borderColor: theme.border,
+                                                    borderStyle: 'dashed',
+                                                  },
+                                                ]}
+                                              >
+                                                <Ionicons name="add" size={12} color={theme.text3} />
+                                                <Text style={{ color: theme.text2, fontSize: 11, maxWidth: 155 }} numberOfLines={1}>
+                                                  {a.name}
+                                                </Text>
+                                              </Pressable>
+                                            ))}
+                                          </View>
+                                        )}
+                                      </View>
+                                    );
+                                  })()}
                                 </View>
                               )}
                             </View>

@@ -365,8 +365,10 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		manualOpinion := currentUserReviewerOpinion(mr.Reviewers, ident.UserID)
 
 		// Fast path: skip N+1 ListPatchSets call during background poll when existing MR has not updated
-		// and we already recorded its PatchSet ID (still check manualOpinion for instant manual-takeover yield).
+		// and we already recorded its PatchSet ID (still check manualOpinion for instant manual-takeover yield,
+		// and never skip if a still-open MR was previously closed/falsely marked merged).
 		if !manual && existing != nil && existing.Status != domain.CRStatusQueued &&
+			existing.Status != domain.CRStatusClosed &&
 			existing.ToPatchSetBizID != "" && !mr.UpdatedAt.IsZero() && existing.MRUpdatedAt != nil &&
 			!mr.UpdatedAt.After(*existing.MRUpdatedAt) {
 			if existing.Status == domain.CRStatusSkipped {
@@ -389,6 +391,7 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		// Fetch PatchSets so we can detect new commits accurately.
 		patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, ident.OrgID, fallbackStr(mr.RepoID, mr.RepoPath), mr.LocalID)
 		fromPS, toPS := resolveLatestPatchSetPair(patchSets)
+		psVerCount := countSourcePatchSetVersions(patchSets, toPS)
 
 		if existing != nil {
 			// Skip user-dismissed items unless a newer patchset arrives? Keep skipped items quiet until user manually re-runs.
@@ -396,7 +399,7 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 				continue
 			}
 			updated := *existing
-			applyMRMetaToItem(&updated, mr, ident.OrgID, fromPS, toPS, len(patchSets), now)
+			applyMRMetaToItem(&updated, mr, ident.OrgID, fromPS, toPS, psVerCount, now)
 
 			// If user manually passed/rejected in Yunxiao web UI without StarHelm submitting it, yield cleanly.
 			if manualOpinion != "" && updated.SubmittedOpinion == "" &&
@@ -406,6 +409,26 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 				updated.UpdatedAt = now
 				_ = m.store.UpsertCodeReview(ctx, updated)
 				m.cancelItem(updated.ID)
+				changedAny = true
+				continue
+			}
+
+			// Self-heal an MR that is actually OPEN on Yunxiao (e.g., reopened or previously misclassified before review).
+			if updated.Status == domain.CRStatusClosed && mr.State == "opened" {
+				updated.MRState = "opened"
+				updated.WritebackNote = ""
+				updated.ErrorMsg = ""
+				if updated.ReviewRound == 0 {
+					updated.Status = domain.CRStatusQueued
+					updated.UpdatedAt = now
+					_ = m.store.UpsertCodeReview(ctx, updated)
+					m.enqueue(updated.ID)
+					changedAny = true
+					continue
+				}
+				updated.Status = domain.CRStatusAwaitingConfirm
+				updated.UpdatedAt = now
+				_ = m.store.UpsertCodeReview(ctx, updated)
 				changedAny = true
 				continue
 			}
@@ -438,7 +461,7 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		// Brand new MR assigned to current user!
 		if manualOpinion != "" {
 			// Already manually reviewed by user before StarHelm saw it — record quietly as manual_taken.
-			item := newReviewItemFromMR(mr, ident.OrgID, fromPS, toPS, len(patchSets), "auto", now)
+			item := newReviewItemFromMR(mr, ident.OrgID, fromPS, toPS, psVerCount, "auto", now)
 			item.Status = domain.CRStatusManualTaken
 			item.WritebackNote = fmt.Sprintf("已在云效完成人工评审（%s）。", manualOpinion)
 			_ = m.store.UpsertCodeReview(ctx, item)
@@ -446,7 +469,7 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 			continue
 		}
 
-		item := newReviewItemFromMR(mr, ident.OrgID, fromPS, toPS, len(patchSets), "auto", now)
+		item := newReviewItemFromMR(mr, ident.OrgID, fromPS, toPS, psVerCount, "auto", now)
 		item.Status = domain.CRStatusQueued
 		if err := m.store.UpsertCodeReview(ctx, item); err == nil {
 			m.enqueue(item.ID)
@@ -919,7 +942,7 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 
 	patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, item.LocalID)
 	fromPS, toPS := resolveLatestPatchSetPair(patchSets)
-	applyMRMetaToItem(item, mr, orgID, fromPS, toPS, len(patchSets), time.Now().UTC())
+	applyMRMetaToItem(item, mr, orgID, fromPS, toPS, countSourcePatchSetVersions(patchSets, toPS), time.Now().UTC())
 
 	fromRef := fallbackStr(fromPS.CommitID, mr.TargetBranch)
 	toRef := fallbackStr(toPS.CommitID, mr.SourceBranch)
@@ -1484,6 +1507,22 @@ func resolveLatestPatchSetPair(patchSets []CodeupPatchSet) (fromPS, toPS CodeupP
 		fromPS = sorted[0]
 	}
 	return fromPS, toPS
+}
+
+func countSourcePatchSetVersions(patchSets []CodeupPatchSet, toPS CodeupPatchSet) int {
+	if toPS.VersionNo > 0 {
+		return toPS.VersionNo
+	}
+	n := 0
+	for _, ps := range patchSets {
+		if !strings.Contains(ps.RefType, "TARGET") {
+			n++
+		}
+	}
+	if n > 0 {
+		return n
+	}
+	return len(patchSets)
 }
 
 func newReviewItemFromMR(mr CodeupMR, orgID string, fromPS, toPS CodeupPatchSet, psCount int, triggerSource string, now time.Time) domain.CodeReviewItem {

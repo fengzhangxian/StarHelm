@@ -199,17 +199,19 @@ export function collectSplitRepoCandidates(
 }
 
 export function buildDefaultYunxiaoSubtaskDesc(
-  task: Pick<MobileTaskDetail, 'title' | 'srcLbl' | 'sourceUrl'>,
+  task: Pick<MobileTaskDetail, 'title' | 'srcLbl' | 'sourceUrl' | 'source'>,
   item: Pick<SubtaskSplitItem, 'description' | 'acceptance'>,
 ): string {
   const lines: string[] = [];
-  let parentRef = String(task?.title || '').trim();
-  let lbl = String(task?.srcLbl || '').trim();
-  if (lbl.startsWith('云效 · ')) lbl = lbl.slice('云效 · '.length).trim();
-  if (lbl) parentRef = parentRef ? `${lbl} · ${parentRef}` : lbl;
-  const url = String(task?.sourceUrl || '').trim();
-  if (url && parentRef) lines.push(`原需求：[${parentRef}](${url})`);
-  else if (parentRef) lines.push(`原需求：${parentRef}`);
+  if (task?.source === 'yunxiao') {
+    let parentRef = String(task?.title || '').trim();
+    let lbl = String(task?.srcLbl || '').trim();
+    if (lbl.startsWith('云效 · ')) lbl = lbl.slice('云效 · '.length).trim();
+    if (lbl) parentRef = parentRef ? `${lbl} · ${parentRef}` : lbl;
+    const url = String(task?.sourceUrl || '').trim();
+    if (url && parentRef) lines.push(`原需求：[${parentRef}](${url})`);
+    else if (parentRef) lines.push(`原需求：${parentRef}`);
+  }
 
   const desc = String(item?.description || '').trim();
   const acc = String(item?.acceptance || '').trim();
@@ -222,7 +224,7 @@ export function buildDefaultYunxiaoSubtaskDesc(
 }
 
 export function getEffectiveYunxiaoSubtaskDesc(
-  task: Pick<MobileTaskDetail, 'title' | 'srcLbl' | 'sourceUrl'>,
+  task: Pick<MobileTaskDetail, 'title' | 'srcLbl' | 'sourceUrl' | 'source'>,
   item: Pick<SubtaskSplitItem, 'description' | 'acceptance' | 'yunxiaoDescription'>,
 ): string {
   const custom = String(item?.yunxiaoDescription || '').trim();
@@ -381,6 +383,17 @@ export function normalizeApplySplitItems(
       trackerIds: Array.isArray(it.trackerIds) ? it.trackerIds.filter(Boolean) : [],
       verifierId: it.verifierId || '',
       yunxiaoProjectId: it.yunxiaoProjectId || fallbackProj,
+      attachments: Array.isArray(it.attachments)
+        ? it.attachments
+            .filter(a => a && String(a.storedPath || '').trim())
+            .map(a => ({
+              id: a.id || '',
+              name: a.name || '',
+              storedPath: String(a.storedPath || '').trim(),
+              isImage: Boolean(a.isImage),
+              source: a.source || '',
+            }))
+        : [],
     });
   });
   return validItems.map((it, newIdx) => {
@@ -444,6 +457,17 @@ export function normalizeProposalItems(
       trackerIds: Array.isArray(it.trackerIds) ? [...it.trackerIds] : [],
       verifierId: it.verifierId || '',
       yunxiaoProjectId: it.yunxiaoProjectId || projId,
+      attachments: Array.isArray(it.attachments)
+        ? it.attachments
+            .filter(a => a && String(a.storedPath || '').trim())
+            .map(a => ({
+              id: a.id || '',
+              name: a.name || '',
+              storedPath: String(a.storedPath || '').trim(),
+              isImage: Boolean(a.isImage),
+              source: a.source || '',
+            }))
+        : [],
     };
   });
 }

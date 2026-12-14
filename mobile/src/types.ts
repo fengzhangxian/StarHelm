@@ -390,6 +390,7 @@ export interface SplitChildRecord {
   localTaskId?: string;
   dependsOnChildIds?: string[];
   dependsOnLabels?: string[];
+  attachments?: SplitRefFile[];
   syncError?: string;
   createdAt?: string;
   statusUpdatedAt?: string;
@@ -422,6 +423,7 @@ export interface SubtaskSplitItem {
   trackerIds?: string[];
   verifierId?: string;
   yunxiaoProjectId?: string;
+  attachments?: SplitRefFile[];
 }
 
 export interface YunxiaoProjectOption {

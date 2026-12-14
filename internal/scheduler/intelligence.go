@@ -1181,6 +1181,7 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 	prop.Mode = mode
 	prop.RepoPath = primaryRepoPath
 	prop.SyncedCommentCount = len(task.Comments)
+	prop.AutoRefFiles = intelBuildSplitAutoRefFiles(*task)
 	prop.ProjectRuleKey = ruleKey
 	prop.ProjectSplitRules = projRules
 	prop.HistoryMatchCount = len(histExamples)
@@ -1342,6 +1343,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 				ParticipantIDs:   append([]string(nil), it.ParticipantIDs...),
 				TrackerIDs:       append([]string(nil), it.TrackerIDs...),
 				VerifierID:       strings.TrimSpace(it.VerifierID),
+				Attachments:      append([]domain.SplitRefFile(nil), it.Attachments...),
 			})
 			yxOutcomes[idx] = yxCreateOutcome{res: createdYX, err: yxErr}
 		}(i, item)
@@ -1409,6 +1411,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 			ParticipantIDs:   append([]string(nil), item.ParticipantIDs...),
 			TrackerIDs:       append([]string(nil), item.TrackerIDs...),
 			VerifierID:       strings.TrimSpace(item.VerifierID),
+			Attachments:      append([]domain.SplitRefFile(nil), item.Attachments...),
 			YunxiaoProjectID: strings.TrimSpace(item.YunxiaoProjectID),
 			CreatedAt:        now.Add(time.Duration(i) * time.Millisecond),
 		}
@@ -2177,6 +2180,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		ParticipantIDs:   append([]string(nil), ch.ParticipantIDs...),
 		TrackerIDs:       append([]string(nil), ch.TrackerIDs...),
 		VerifierID:       strings.TrimSpace(ch.VerifierID),
+		Attachments:      append([]domain.SplitRefFile(nil), ch.Attachments...),
 	})
 	if yxErr != nil {
 		_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
@@ -4838,6 +4842,18 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 			createLocal := true
 			it.CreateLocalTask = &createLocal
 		}
+	// For non-Yunxiao tasks (DingTalk / Dida365 / Local), automatically carry original attachments/images
+	// onto each newly generated Yunxiao subtask so nothing from the original request is lost.
+	autoRefFiles := prop.AutoRefFiles
+	if len(autoRefFiles) == 0 {
+		autoRefFiles = intelBuildSplitAutoRefFiles(task)
+		if len(autoRefFiles) > 0 {
+			prop.AutoRefFiles = autoRefFiles
+		}
+	}
+	if !it.Locked && task.Source != domain.SourceYunxiao && it.Attachments == nil && len(autoRefFiles) > 0 {
+		it.Attachments = append([]domain.SplitRefFile(nil), autoRefFiles...)
+	}
 	}
 }
 
@@ -4860,18 +4876,22 @@ func intelResolveYunxiaoSubtaskDescription(parent domain.Task, it domain.Subtask
 
 func intelBuildYunxiaoSubtaskMarkdown(parent domain.Task, _ domain.SubtaskSplitItem, body string) string {
 	var b strings.Builder
-	parentRef := strings.TrimSpace(parent.Title)
-	if lbl := strings.TrimSpace(parent.SourceLabel); lbl != "" {
-		lbl = strings.TrimPrefix(lbl, "云效 · ")
-		lbl = strings.TrimSpace(lbl)
-		if lbl != "" {
-			parentRef = lbl + " · " + parentRef
+	// Only include the "原需求：" source header when the parent itself is a Yunxiao work item;
+	// DingTalk / Dida365 / Local tasks should produce clean standalone Yunxiao descriptions.
+	if parent.Source == domain.SourceYunxiao {
+		parentRef := strings.TrimSpace(parent.Title)
+		if lbl := strings.TrimSpace(parent.SourceLabel); lbl != "" {
+			lbl = strings.TrimPrefix(lbl, "云效 · ")
+			lbl = strings.TrimSpace(lbl)
+			if lbl != "" {
+				parentRef = lbl + " · " + parentRef
+			}
 		}
-	}
-	if strings.TrimSpace(parent.SourceURL) != "" && parentRef != "" {
-		b.WriteString(fmt.Sprintf("原需求：[%s](%s)\n\n", parentRef, strings.TrimSpace(parent.SourceURL)))
-	} else if parentRef != "" {
-		b.WriteString(fmt.Sprintf("原需求：%s\n\n", parentRef))
+		if strings.TrimSpace(parent.SourceURL) != "" && parentRef != "" {
+			b.WriteString(fmt.Sprintf("原需求：[%s](%s)\n\n", parentRef, strings.TrimSpace(parent.SourceURL)))
+		} else if parentRef != "" {
+			b.WriteString(fmt.Sprintf("原需求：%s\n\n", parentRef))
+		}
 	}
 	if strings.TrimSpace(body) != "" {
 		b.WriteString(strings.TrimSpace(body))

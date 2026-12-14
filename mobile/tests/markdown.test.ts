@@ -287,6 +287,7 @@ test('deep theme system resolves all 8 themes + legacy prefs with complete Merma
 
 test('AI split helpers match desktop Yunxiao description, cycle detection, and apply normalization', () => {
   const parent = {
+    source: 'yunxiao',
     title: 'OONA 推荐流支持灰度开关',
     srcLbl: '云效 · WTFP-1520',
     sourceUrl: 'https://devops.aliyun.com/projex/req/1520',

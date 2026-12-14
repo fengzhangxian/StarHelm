@@ -2,6 +2,8 @@ package scheduler
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -225,5 +227,83 @@ func TestSplitPromptDynamicRulesGhostRolePruningAndCloning(t *testing.T) {
 	cloned.SplitMemberProfiles[0].Roles[0] = "other"
 	if orig.SplitRoles[0].Label != "核心后端" || orig.SplitMemberProfiles[0].Roles[0] != "my_be" {
 		t.Fatalf("expected cloneSplitProposal to deep copy SplitRoles and SplitMemberProfiles, orig=%+v", orig)
+	}
+}
+
+func TestNonYunxiaoSplitOmitsSourceHeaderAndCarriesOriginalAttachments(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "issue.png")
+	if err := os.WriteFile(imgPath, []byte{0x89, 0x50, 0x4E, 0x47}, 0o644); err != nil {
+		t.Fatalf("write img: %v", err)
+	}
+
+	// 1. Non-Yunxiao sources (DingTalk / Dida365 / Local) must NOT emit "原需求：" header.
+	for _, src := range []domain.SourceKind{domain.SourceDingTalkDida, domain.SourceDida, domain.SourceLocal} {
+		parent := domain.Task{
+			ID:          "t_" + string(src),
+			Source:      src,
+			SourceLabel: "钉钉 · 单聊",
+			SourceURL:   "https://example.com/orig",
+			Title:       "原需求标题",
+		}
+		md := intelBuildYunxiaoSubtaskMarkdown(parent, domain.SubtaskSplitItem{}, "排查接口 500 问题")
+		if strings.Contains(md, "原需求：") {
+			t.Fatalf("source %s should omit 原需求 header, got %q", src, md)
+		}
+		if md != "排查接口 500 问题" {
+			t.Fatalf("unexpected markdown for source %s: %q", src, md)
+		}
+	}
+
+	// 2. Yunxiao parent MUST keep "原需求：" link header.
+	yxParent := domain.Task{
+		ID:          "t_yx",
+		Source:      domain.SourceYunxiao,
+		SourceLabel: "云效 · WTFP-1755",
+		SourceURL:   "https://devops.aliyun.com/projex/project/p1/workitem/w1",
+		Title:       "图片去 Base64",
+	}
+	yxMd := intelBuildYunxiaoSubtaskMarkdown(yxParent, domain.SubtaskSplitItem{}, "重构上传接口")
+	if !strings.Contains(yxMd, "原需求：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)") {
+		t.Fatalf("expected Yunxiao source header preserved, got %q", yxMd)
+	}
+
+	// 3. intelEnrichSplitProposal auto-populates original attachments onto non-locked items for non-Yunxiao tasks,
+	//    respects locked items, and does NOT auto-attach onto Yunxiao parent tasks.
+	cfg := domain.DefaultSettings()
+	dtTask := domain.Task{
+		ID:     "t_dt_img",
+		Source: domain.SourceDingTalkDida,
+		Title:  "带图钉钉需求",
+		Attachments: []domain.Attachment{
+			{ID: "att_1", Name: "issue.png", StoredPath: imgPath, MimeType: "image/png"},
+		},
+	}
+	propDT := domain.SubtaskSplitProposal{
+		TaskID: dtTask.ID,
+		Mode:   "requirement",
+		Items: []domain.SubtaskSplitItem{
+			{Title: "后端排查", Role: "backend_self"},
+			{Title: "用户锁定项", Role: "backend_other", Locked: true, Attachments: []domain.SplitRefFile{}},
+		},
+	}
+	intelEnrichSplitProposal(&propDT, dtTask, cfg, sources.YunxiaoSplitContext{CanCreate: true})
+	if len(propDT.Items[0].Attachments) != 1 || propDT.Items[0].Attachments[0].StoredPath != imgPath {
+		t.Fatalf("expected non-Yunxiao item[0] to auto-carry original attachment, got %+v", propDT.Items[0].Attachments)
+	}
+	if len(propDT.Items[1].Attachments) != 0 {
+		t.Fatalf("expected locked item[1] attachments preserved empty, got %+v", propDT.Items[1].Attachments)
+	}
+
+	yxTaskWithAtt := dtTask
+	yxTaskWithAtt.Source = domain.SourceYunxiao
+	propYX := domain.SubtaskSplitProposal{
+		TaskID: yxTaskWithAtt.ID,
+		Mode:   "requirement",
+		Items:  []domain.SubtaskSplitItem{{Title: "云效子单", Role: "backend_self"}},
+	}
+	intelEnrichSplitProposal(&propYX, yxTaskWithAtt, cfg, sources.YunxiaoSplitContext{CanCreate: true})
+	if len(propYX.Items[0].Attachments) != 0 {
+		t.Fatalf("expected Yunxiao parent subtask not to force-attach original files by default, got %+v", propYX.Items[0].Attachments)
 	}
 }

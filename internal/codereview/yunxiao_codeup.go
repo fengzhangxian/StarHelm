@@ -657,12 +657,21 @@ func firstAny(m map[string]any, keys ...string) any {
 func normalizeMRState(raw string) string {
 	low := strings.ToLower(strings.TrimSpace(raw))
 	switch {
+	case low == "" ||
+		strings.Contains(low, "to_be_merged") ||
+		strings.Contains(low, "ready_to_merge") ||
+		strings.Contains(low, "can_be_merged") ||
+		strings.Contains(low, "under_review") ||
+		strings.Contains(low, "under_dev") ||
+		strings.Contains(low, "open") ||
+		strings.Contains(low, "review") ||
+		strings.Contains(low, "reopen") ||
+		strings.Contains(low, "accepted"):
+		return "opened"
 	case strings.Contains(low, "merged"):
 		return "merged"
-	case strings.Contains(low, "closed") || strings.Contains(low, "cancel"):
+	case strings.Contains(low, "closed") || strings.Contains(low, "cancel") || strings.Contains(low, "declin") || strings.Contains(low, "abandon"):
 		return "closed"
-	case low == "" || strings.Contains(low, "open") || strings.Contains(low, "review") || strings.Contains(low, "reopen") || strings.Contains(low, "accepted") || strings.Contains(low, "to_be_merged"):
-		return "opened"
 	default:
 		return low
 	}
