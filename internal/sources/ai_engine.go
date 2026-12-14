@@ -46,7 +46,6 @@ func isHardHelperConfigErr(msg string) bool {
 		"invalid api key",
 		"invalid_api_key",
 		"is not supported",
-		"unrecognized_model",
 		"unauthorized",
 		"401 ",
 		"(401)",

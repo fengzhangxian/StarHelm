@@ -238,11 +238,6 @@ func ExtractConciseCLIError(stderr string) string {
 			return ln
 		}
 	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		if ln := strings.TrimSpace(lines[i]); ln != "" {
-			return ln
-		}
-	}
 	return ""
 }
 
@@ -373,7 +368,7 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 			"--allowedTools", "Read,Grep,Glob",
 		)
 		if spec.Mode != HeadlessModePersistent {
-			args = append(args, "--max-turns", "4")
+			args = append(args, "--max-turns", "12")
 		}
 		for _, d := range CollapseExtraDirs(validWorkDir, spec.ExtraDirs, 12) {
 			args = append(args, "--add-dir", d)
@@ -612,6 +607,9 @@ func runClaudeHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt st
 		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
 		}
+		if msg := ExtractConciseCLIError(string(out)); msg != "" {
+			return "", errors.New(msg)
+		}
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
@@ -637,6 +635,9 @@ func runCodexHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt str
 	}
 	if err != nil {
 		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
+			return "", errors.New(msg)
+		}
+		if msg := ExtractConciseCLIError(string(out)); msg != "" {
 			return "", errors.New(msg)
 		}
 		return "", err

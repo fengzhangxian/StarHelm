@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"starhelm/internal/agents"
 	"starhelm/internal/domain"
 	"starhelm/internal/store"
 )
@@ -2890,14 +2891,21 @@ func TestHelperAIHealthRankingAndConfigErrorDetection(t *testing.T) {
 	for _, msg := range []string{
 		"Error: Authentication required. Please run 'agent login' first",
 		"ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.",
-		`[claude-code:unrecognized_model] {"model":"group/group[1m]"}`,
 	} {
 		if !isHardHelperConfigErr(msg) {
 			t.Fatalf("expected %q to be classified as hard config/auth error", msg)
 		}
 	}
-	if isHardHelperConfigErr("network connection reset by peer") {
-		t.Fatalf("transient network error must not be classified as hard config error")
+	for _, benign := range []string{
+		"network connection reset by peer",
+		`[claude-code:unrecognized_model] {"model":"group/group[1m]","query_source":"sdk"}`,
+	} {
+		if isHardHelperConfigErr(benign) {
+			t.Fatalf("benign/transient message %q must not be classified as hard config error", benign)
+		}
+	}
+	if got := agents.ExtractConciseCLIError("orca-agent-view: hooks module not loaded\n[claude-code:unrecognized_model] {\"model\":\"group/group[1m]\",\"query_source\":\"sdk\"}\n"); got != "" {
+		t.Fatalf("expected benign-only stderr to return empty concise error, got %q", got)
 	}
 
 	// Simulate Codex & Cursor failing with config/auth errors, Claude timing out, and Antigravity succeeding.
