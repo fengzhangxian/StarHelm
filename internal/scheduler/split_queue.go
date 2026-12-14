@@ -15,6 +15,7 @@ import (
 
 const (
 	defaultSplitMaxConcurrency = 3
+	maxSplitMaxConcurrency     = 12
 	splitJobsPersistKey        = "split_jobs_v1"
 	splitJobsPersistMaxCount   = 60
 	splitJobsPersistMaxAge     = 14 * 24 * time.Hour
@@ -33,11 +34,13 @@ type splitJobEntry struct {
 // so desktop and mobile clients can continuously launch splits, monitor parallel progress, and review
 // completed proposals without blocking or losing results on modal/tab switch.
 type splitJobManager struct {
-	sched *Scheduler
-	mu    sync.Mutex
-	jobs  map[string]*splitJobEntry
-	seq   uint64
-	sem   chan struct{}
+	sched          *Scheduler
+	mu             sync.Mutex
+	jobs           map[string]*splitJobEntry
+	seq            uint64
+	activeCount    int
+	maxConcurrency int
+	slotWake       chan struct{}
 
 	persistMu        sync.Mutex
 	persistGen       uint64
@@ -48,14 +51,117 @@ type splitJobManager struct {
 	applyFn    func(ctx context.Context, parentTaskID string, items []domain.SubtaskSplitItem) (domain.ApplyTaskSplitResult, error)
 }
 
+func normalizeSplitMaxConcurrency(n int) int {
+	if n < 1 {
+		return defaultSplitMaxConcurrency
+	}
+	if n > maxSplitMaxConcurrency {
+		return maxSplitMaxConcurrency
+	}
+	return n
+}
+
 func newSplitJobManager(sched *Scheduler) *splitJobManager {
+	maxConc := defaultSplitMaxConcurrency
+	if sched != nil && sched.store != nil {
+		if cfg, err := sched.store.LoadSettings(context.Background()); err == nil && cfg.SplitMaxConcurrency > 0 {
+			maxConc = normalizeSplitMaxConcurrency(cfg.SplitMaxConcurrency)
+		}
+	}
 	m := &splitJobManager{
-		sched: sched,
-		jobs:  make(map[string]*splitJobEntry),
-		sem:   make(chan struct{}, defaultSplitMaxConcurrency),
+		sched:          sched,
+		jobs:           make(map[string]*splitJobEntry),
+		maxConcurrency: maxConc,
+		slotWake:       make(chan struct{}),
 	}
 	m.loadPersisted()
 	return m
+}
+
+func (m *splitJobManager) notifySlotWaitersLocked() {
+	if m.slotWake != nil {
+		close(m.slotWake)
+	}
+	m.slotWake = make(chan struct{})
+}
+
+func (m *splitJobManager) SetMaxConcurrency(n int) {
+	if m == nil {
+		return
+	}
+	norm := normalizeSplitMaxConcurrency(n)
+	m.mu.Lock()
+	if m.maxConcurrency != norm {
+		m.maxConcurrency = norm
+		m.notifySlotWaitersLocked()
+	}
+	m.mu.Unlock()
+}
+
+func (m *splitJobManager) MaxConcurrency() int {
+	if m == nil {
+		return defaultSplitMaxConcurrency
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return normalizeSplitMaxConcurrency(m.maxConcurrency)
+}
+
+func (m *splitJobManager) acquireSlot(ctx context.Context) bool {
+	for {
+		m.mu.Lock()
+		limit := normalizeSplitMaxConcurrency(m.maxConcurrency)
+		if m.activeCount < limit {
+			m.activeCount++
+			m.mu.Unlock()
+			return true
+		}
+		if m.slotWake == nil {
+			m.slotWake = make(chan struct{})
+		}
+		wake := m.slotWake
+		m.mu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (m *splitJobManager) releaseSlot() {
+	m.mu.Lock()
+	if m.activeCount > 0 {
+		m.activeCount--
+	}
+	m.notifySlotWaitersLocked()
+	m.mu.Unlock()
+}
+
+// SetSplitMaxConcurrency dynamically updates the live concurrency limit for background AI split jobs.
+func (s *Scheduler) SetSplitMaxConcurrency(n int) {
+	if s == nil || s.splitQueue == nil {
+		return
+	}
+	s.splitQueue.SetMaxConcurrency(n)
+}
+
+// SaveSplitMaxConcurrency persists and immediately applies the AI split concurrency limit (1..12).
+func (s *Scheduler) SaveSplitMaxConcurrency(ctx context.Context, n int) (int, error) {
+	norm := normalizeSplitMaxConcurrency(n)
+	if s == nil || s.store == nil {
+		return norm, nil
+	}
+	cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		cur.SplitMaxConcurrency = norm
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	s.SetSplitMaxConcurrency(cfg.SplitMaxConcurrency)
+	s.emit("state:changed", nil)
+	return cfg.SplitMaxConcurrency, nil
 }
 
 func compactSplitJobForPersist(j domain.SplitJob) domain.SplitJob {
@@ -708,14 +814,12 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 }
 
 func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID string, runID uint64, opts domain.SplitProposalOptions) {
-	// Acquire bounded concurrency slot while honoring cancellation.
-	select {
-	case m.sem <- struct{}{}:
-		defer func() { <-m.sem }()
-	case <-runCtx.Done():
+	// Acquire dynamic concurrency slot while honoring cancellation and live limit changes.
+	if !m.acquireSlot(runCtx) {
 		m.finishCancelled(taskID, runID)
 		return
 	}
+	defer m.releaseSlot()
 
 	// Mark active start time when slot is acquired.
 	m.updateStage(taskID, runID, domain.SplitJobPreparing, "准备拆单上下文", true)

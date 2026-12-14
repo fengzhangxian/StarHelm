@@ -16015,6 +16015,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (d.yunxiaoSyncIntervalSec == null) d.yunxiaoSyncIntervalSec = 300;
     if (!d.yunxiaoPerPage) d.yunxiaoPerPage = 100;
     if (!d.maxConcurrency) d.maxConcurrency = 4;
+    if (!d.splitMaxConcurrency) d.splitMaxConcurrency = 3;
     if (!d.syncIntervalMin) d.syncIntervalMin = 5;
     if (!d.retentionDays) d.retentionDays = 30;
     if (d.autoArchiveDays == null) d.autoArchiveDays = 14;
@@ -16225,6 +16226,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       d.defaultWorkspace = (!v && wsInp.dataset.noncode === '1') ? '__noncode__' : v;
     }
     if ($('#setMaxConc')) d.maxConcurrency = Math.max(1, Math.min(12, Number($('#setMaxConc').value) || 4));
+    if ($('#setSplitMaxConc')) d.splitMaxConcurrency = Math.max(1, Math.min(12, Number($('#setSplitMaxConc').value) || 3));
     if ($('#setSyncMin')) d.syncIntervalMin = Math.max(1, Math.min(60, Number($('#setSyncMin').value) || 5));
     if ($('#setRetDays')) d.retentionDays = Math.max(1, Math.min(365, Number($('#setRetDays').value) || 30));
     if ($('#setAutoArchDays')) {
@@ -17648,6 +17650,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             allow_write: '自主执行：不做来源写拦截，允许智能体按自身技能/指令自主决定是否回写云效评论、状态或滴答任务。'
           })[cfg.isolationPolicy || 'hard_deny'] || ''}</div>
           <div class="s-row"><span>全局最大并发槽位</span><input type="number" id="setMaxConc" min="1" max="12" value="${cfg.maxConcurrency}" class="native-input" style="width:84px;height:28px" /></div>
+          <div class="s-row"><span>AI 拆单最大并发数</span><input type="number" id="setSplitMaxConc" min="1" max="12" value="${cfg.splitMaxConcurrency || 3}" class="native-input" style="width:84px;height:28px" title="同时进行的 AI 拆单任务数量上限（1~12，默认 3，修改后立即生效）" /></div>
           <div class="s-row"><span>来源自动同步周期（分钟）</span><input type="number" id="setSyncMin" min="1" max="60" value="${cfg.syncIntervalMin || 5}" class="native-input" style="width:84px;height:28px" /></div>
           <div class="s-row"><span>已完成任务工作目录保留天数</span><input type="number" id="setRetDays" min="1" max="365" value="${cfg.retentionDays || 30}" class="native-input" style="width:84px;height:28px" /></div>
           <div class="s-row">

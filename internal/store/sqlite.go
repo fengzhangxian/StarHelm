@@ -419,6 +419,11 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 	if def.MaxConcurrency < 1 {
 		def.MaxConcurrency = 4
 	}
+	if def.SplitMaxConcurrency < 1 {
+		def.SplitMaxConcurrency = 3
+	} else if def.SplitMaxConcurrency > 12 {
+		def.SplitMaxConcurrency = 12
+	}
 	if def.SyncIntervalMin < 1 {
 		def.SyncIntervalMin = 5
 	}
@@ -570,6 +575,11 @@ func (s *Store) saveSettingsLocked(ctx context.Context, cfg *domain.AppSettings)
 	}
 	if cfg.MaxConcurrency < 1 {
 		cfg.MaxConcurrency = 1
+	}
+	if cfg.SplitMaxConcurrency < 1 {
+		cfg.SplitMaxConcurrency = 3
+	} else if cfg.SplitMaxConcurrency > 12 {
+		cfg.SplitMaxConcurrency = 12
 	}
 	if cfg.IncomingToastSec < 0 {
 		cfg.IncomingToastSec = 0

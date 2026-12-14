@@ -49,6 +49,8 @@ interface SettingsScreenProps {
   typography: TypographyPrefs;
   featurePrefs: MobileFeaturePrefs;
   hostCodeReviewAvailable?: boolean;
+  splitMaxConcurrency?: number;
+  onChangeSplitMaxConcurrency?: (n: number) => Promise<void> | void;
   updatePrefs: UpdatePrefs;
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
@@ -140,9 +142,9 @@ const SEARCHABLE_SETTINGS: SearchableSettingItem[] = [
     id: 'feat-split',
     subpage: 'features',
     icon: 'sparkles-outline',
-    title: 'AI 智能拆单入口',
+    title: 'AI 智能拆单入口与并发',
     groupLabel: '功能入口',
-    keywords: '拆单 ai拆单 批量拆单 拆解 入口 导航 开关 split',
+    keywords: '拆单 ai拆单 批量拆单 拆解 并发 并发数 入口 导航 开关 split concurrency',
   },
   {
     id: 'feat-codereview',
@@ -369,6 +371,8 @@ export function SettingsScreen({
   typography,
   featurePrefs,
   hostCodeReviewAvailable = false,
+  splitMaxConcurrency = 3,
+  onChangeSplitMaxConcurrency,
   updatePrefs,
   updateInfo,
   checkingUpdate,
@@ -751,6 +755,75 @@ export function SettingsScreen({
                     onValueChange={v => onChangeFeaturePrefs({ ...featurePrefs, aiSplitEnabled: v })}
                   />
                 </View>
+
+                {featurePrefs.aiSplitEnabled && onChangeSplitMaxConcurrency && (
+                  <View
+                    style={[
+                      styles.swRow,
+                      { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, paddingTop: 12 },
+                    ]}
+                  >
+                    <View style={{ flex: 1, paddingRight: 12 }}>
+                      <Text style={[styles.swLbl, { color: theme.text1 }]}>AI 拆单最大并发数</Text>
+                      <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
+                        {conn.state === 'connected' ? '范围 1~12，修改后立即同步到电脑端' : '连接电脑端后可调整'}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Pressable
+                        disabled={conn.state !== 'connected' || splitMaxConcurrency <= 1}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          void onChangeSplitMaxConcurrency(Math.max(1, splitMaxConcurrency - 1));
+                        }}
+                        style={{
+                          width: 32,
+                          height: 32,
+                          borderRadius: 10,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          backgroundColor: theme.sub,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: theme.border,
+                          opacity: conn.state !== 'connected' || splitMaxConcurrency <= 1 ? 0.4 : 1,
+                        }}
+                      >
+                        <Ionicons name="remove" size={16} color={theme.text1} />
+                      </Pressable>
+                      <Text
+                        style={{
+                          minWidth: 24,
+                          textAlign: 'center',
+                          fontSize: 15,
+                          fontWeight: '700',
+                          color: theme.text1,
+                        }}
+                      >
+                        {splitMaxConcurrency}
+                      </Text>
+                      <Pressable
+                        disabled={conn.state !== 'connected' || splitMaxConcurrency >= 12}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          void onChangeSplitMaxConcurrency(Math.min(12, splitMaxConcurrency + 1));
+                        }}
+                        style={{
+                          width: 32,
+                          height: 32,
+                          borderRadius: 10,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          backgroundColor: theme.sub,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: theme.border,
+                          opacity: conn.state !== 'connected' || splitMaxConcurrency >= 12 ? 0.4 : 1,
+                        }}
+                      >
+                        <Ionicons name="add" size={16} color={theme.text1} />
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
 
                 <View style={[styles.swRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, paddingTop: 12 }]}>
                   <View style={{ flex: 1, paddingRight: 12 }}>

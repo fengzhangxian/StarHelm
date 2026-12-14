@@ -85,6 +85,7 @@ export interface MobileBootstrapData {
   stations: MobileStationOption[];
   splitRoles?: SplitRoleConfig[];
   splitMemberProfiles?: SplitMemberProfile[];
+  splitMaxConcurrency?: number;
   dingTalkWatchGroups?: string[];
   yunxiaoUserId?: string;
   yunxiaoUserName?: string;

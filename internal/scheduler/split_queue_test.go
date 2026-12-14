@@ -362,3 +362,80 @@ func TestApplyTaskSplitWithMergedMarksSecondaryReviewed(t *testing.T) {
 		t.Fatalf("expected secondary task marked SplitReviewed with merge note, got reviewed=%v note=%q", sec.SplitReviewed, sec.SplitReviewNote)
 	}
 }
+
+func TestSplitQueueDynamicConcurrencyResize(t *testing.T) {
+	s, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+	for _, id := range []string{"t_conc_1", "t_conc_2", "t_conc_3"} {
+		if err := st.SaveTask(ctx, domain.Task{
+			ID:         id,
+			ExternalID: id,
+			Source:     domain.SourceLocal,
+			Title:      "并发拆单 " + id,
+			Status:     domain.StatusInbox,
+		}); err != nil {
+			t.Fatalf("save %s: %v", id, err)
+		}
+	}
+
+	// Start at concurrency 1 via SaveSplitMaxConcurrency
+	saved, err := s.SaveSplitMaxConcurrency(ctx, 1)
+	if err != nil || saved != 1 {
+		t.Fatalf("SaveSplitMaxConcurrency(1) = (%d, %v)", saved, err)
+	}
+	cfg, _ := st.LoadSettings(ctx)
+	if cfg.SplitMaxConcurrency != 1 {
+		t.Fatalf("expected persisted SplitMaxConcurrency=1, got %d", cfg.SplitMaxConcurrency)
+	}
+
+	started := make(chan string, 3)
+	release := make(chan struct{})
+	s.splitQueue.proposalFn = func(ctx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error) {
+		started <- taskID
+		select {
+		case <-release:
+			return domain.SubtaskSplitProposal{
+				Items: []domain.SubtaskSplitItem{{Title: "子任务 " + taskID, Role: "backend_self"}},
+			}, nil
+		case <-ctx.Done():
+			return domain.SubtaskSplitProposal{}, ctx.Err()
+		}
+	}
+
+	for _, id := range []string{"t_conc_1", "t_conc_2", "t_conc_3"} {
+		if _, err := s.StartSplitJob(ctx, id, domain.SplitProposalOptions{}); err != nil {
+			t.Fatalf("StartSplitJob %s: %v", id, err)
+		}
+	}
+
+	// Only 1 job may enter while SplitMaxConcurrency=1
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected first job to start")
+	}
+	select {
+	case extra := <-started:
+		t.Fatalf("expected second job to remain queued at concurrency=1, but %s started", extra)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Dynamically raise concurrency to 3 -> remaining 2 queued jobs must wake up immediately!
+	if _, err := s.SaveSplitMaxConcurrency(ctx, 3); err != nil {
+		t.Fatalf("SaveSplitMaxConcurrency(3): %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected queued job #%d to wake immediately after raising concurrency to 3", i+2)
+		}
+	}
+
+	// Clamp test (>12 -> 12)
+	clamped, err := s.SaveSplitMaxConcurrency(ctx, 99)
+	if err != nil || clamped != 12 {
+		t.Fatalf("expected clamped concurrency 12, got (%d, %v)", clamped, err)
+	}
+	close(release)
+}

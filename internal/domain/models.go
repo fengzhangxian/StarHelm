@@ -599,7 +599,8 @@ type AppSettings struct {
 	MinimizeToTray     bool `json:"minimizeToTray"`
 
 	// Scheduling, Safety & Notifications (§4.2–§4.9)
-	MaxConcurrency     int             `json:"maxConcurrency"`
+	MaxConcurrency      int             `json:"maxConcurrency"`
+	SplitMaxConcurrency int             `json:"splitMaxConcurrency"` // Concurrent AI split jobs (1..12, default 3)
 	SyncIntervalMin    int             `json:"syncIntervalMin"`
 	IncomingToastSec   int             `json:"incomingToastSec"` // default 5s, 0=manual close
 	SoundEnabled       bool            `json:"soundEnabled"`     // master sound notification switch
@@ -744,6 +745,7 @@ func DefaultSettings() AppSettings {
 		CloseToTray:            true,
 		MinimizeToTray:         false,
 		MaxConcurrency:         4,
+		SplitMaxConcurrency:    3,
 		SyncIntervalMin:        5,
 		IncomingToastSec:       5,
 		SoundEnabled:           true,

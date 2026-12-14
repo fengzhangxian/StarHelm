@@ -2084,6 +2084,23 @@ export default function App() {
                   typography={typography}
                   featurePrefs={featurePrefs}
                   hostCodeReviewAvailable={Boolean(bootstrap?.codeReviewEnabled)}
+                  splitMaxConcurrency={bootstrap?.splitMaxConcurrency || 3}
+                  onChangeSplitMaxConcurrency={async n => {
+                    const clamped = Math.max(1, Math.min(12, Math.round(n)));
+                    const prev = bootstrap?.splitMaxConcurrency || 3;
+                    setBootstrap(cur => (cur ? { ...cur, splitMaxConcurrency: clamped } : cur));
+                    try {
+                      const res = await clientRef.current?.call<{ splitMaxConcurrency?: number }>(
+                        'mobile.saveSplitMaxConcurrency',
+                        { splitMaxConcurrency: clamped },
+                      );
+                      const saved = Number(res?.splitMaxConcurrency) || clamped;
+                      setBootstrap(cur => (cur ? { ...cur, splitMaxConcurrency: saved } : cur));
+                    } catch (err: any) {
+                      setBootstrap(cur => (cur ? { ...cur, splitMaxConcurrency: prev } : cur));
+                      Alert.alert('保存失败', err?.message || '无法更新 AI 拆单并发数');
+                    }
+                  }}
                   updatePrefs={updatePrefs}
                   updateInfo={updateInfo}
                   checkingUpdate={checkingUpdate}

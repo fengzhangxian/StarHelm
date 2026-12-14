@@ -240,6 +240,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				crNorm.EnabledAt = time.Now().UTC().Format(time.RFC3339)
 			}
 			next.CodeReview = &crNorm
+			if next.SplitMaxConcurrency < 1 {
+				if cur.SplitMaxConcurrency > 0 {
+					next.SplitMaxConcurrency = cur.SplitMaxConcurrency
+				} else {
+					next.SplitMaxConcurrency = 3
+				}
+			} else if next.SplitMaxConcurrency > 12 {
+				next.SplitMaxConcurrency = 12
+			}
 			// Preserve custom split roles & member profiles owned by dedicated RPCs so stale Settings modal drafts never overwrite concurrent edits
 			next.SplitRoles = cur.SplitRoles
 			next.SplitMemberProfiles = cur.SplitMemberProfiles
@@ -340,6 +349,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		s.invalidateSkillsCache()
+		if s.sched != nil {
+			s.sched.SetSplitMaxConcurrency(cfg.SplitMaxConcurrency)
+		}
 		if s.codeReview != nil {
 			s.codeReview.OnSettingsChanged()
 		}
@@ -3119,6 +3131,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"splitMemberProfiles": saved, "snapshot": snap}, nil
+
+	case "saveSplitMaxConcurrency":
+		var p struct {
+			SplitMaxConcurrency int `json:"splitMaxConcurrency"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		saved, err := s.sched.SaveSplitMaxConcurrency(ctx, p.SplitMaxConcurrency)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"splitMaxConcurrency": saved, "snapshot": snap}, nil
 
 	case "saveSplitProjectRules":
 		var p struct {
