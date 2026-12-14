@@ -2274,6 +2274,15 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 	}
 	isHistoricalCatchup := hasMsgTime && time.Since(msgTime) > 2*time.Hour
 
+	// If AI emitted a "【完成】" progress note but left action as "progress", promote it to "complete"
+	// so the todo actually closes instead of lingering in Inbox with a 【完成】 comment.
+	if dec.Action == "progress" {
+		pnTrim := strings.TrimSpace(dec.ProgressNote)
+		if strings.HasPrefix(pnTrim, "【完成】") || strings.HasPrefix(pnTrim, "[完成]") {
+			dec.Action = "complete"
+		}
+	}
+
 	// Post-triage relevance verification for BOTH "progress" and "complete": never allow unrelated topics/alerts
 	// or hallucinated target IDs in the same chat to pollute or close an existing todo. Rescue actionable @me / DM / @all
 	// messages into a clean new todo instead of silently dropping them!
@@ -2327,8 +2336,26 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 					break
 				}
 			}
-			isDM := kind == "dm" || kind == "direct" || kind == "p2p" || strings.EqualFold(strings.TrimSpace(targetObj.DingTalkConvType), "dm")
-			if relevant, _ := sources.IsDingTalkProgressRelevant(targetObj, meta, isDM); !relevant {
+			cidType := w.lookupCIDType(meta.CID)
+			isDM := kind == "dm" || kind == "direct" || kind == "p2p" ||
+				cidType == "direct" || cidType == "dm" || cidType == "p2p" ||
+				strings.EqualFold(strings.TrimSpace(targetObj.DingTalkConvType), "dm") ||
+				strings.TrimSpace(targetObj.SourceChannel) == "单聊" ||
+				(strings.TrimSpace(targetObj.SourceChannel) != "" && strings.TrimSpace(targetObj.SourceChannel) == strings.TrimSpace(targetObj.SourceRequester))
+			relevant, _ := sources.IsDingTalkProgressRelevant(targetObj, meta, isDM)
+			if !relevant && !usedFallback && !sources.HasConflictingDingTalkIssueKey(targetObj, meta) {
+				// Answers & closure replies naturally use different vocabulary from the original question
+				// (e.g. "可以发版了" / "让运营定" / technical root-cause answer). Trust AI's contextual match for:
+				// (1) explicit complete decisions from self or in a DM,
+				// (2) explicit complete decisions in a group when clear closure wording is present,
+				// (3) self-replies in a 1-on-1 DM updating an active task.
+				if dec.Action == "complete" && (meta.IsSelf || isDM || sources.HasDingTalkClosureCue(meta.Text)) {
+					relevant = true
+				} else if dec.Action == "progress" && meta.IsSelf && isDM {
+					relevant = true
+				}
+			}
+			if !relevant {
 				if canRescue {
 					rescueToCreate()
 				} else {

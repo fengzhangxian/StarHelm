@@ -430,6 +430,48 @@ func IsDingTalkProgressRelevant(target domain.Task, meta DingTalkEventMeta, isDM
 	return false, score
 }
 
+// HasConflictingDingTalkIssueKey reports whether `meta` explicitly references a work-item/issue key
+// (e.g. WTFP-999) that does NOT appear in `target`, preventing cross-ticket contamination.
+func HasConflictingDingTalkIssueKey(target domain.Task, meta DingTalkEventMeta) bool {
+	msgBody := strings.TrimSpace(meta.Text + "\n" + meta.QuotedText)
+	mIssues, _, _ := dtMergeExtractTokens(msgBody)
+	if len(mIssues) == 0 {
+		return false
+	}
+	taskText := strings.Join([]string{
+		target.Title,
+		dtMergeStripTaskBoilerplate(target.Description),
+		target.RepoLabel,
+	}, "\n")
+	tIssues, _, _ := dtMergeExtractTokens(taskText)
+	for k := range mIssues {
+		if !tIssues[k] {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDingTalkClosureCue reports whether a message contains clear closure/resolution wording
+// (e.g. "可以发版", "已解决", "不用查了", "让运营定") even when it does not repeat the original question's vocabulary.
+func HasDingTalkClosureCue(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(stripMediaTokensForTitle(text)))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"好了", "搞定", "已修复", "已解决", "已恢复", "已上线", "已发版", "可以发版", "可以上线", "可以发",
+		"完成了", "已完成", "改好了", "处理完了", "已处理", "已回复", "已答复", "已通知", "已发送", "发你了",
+		"不用了", "不用查", "不用改", "不需要", "无需再", "先不改", "先不做", "取消了", "已取消",
+		"让运营定", "运营定", "不再自行决定", "没问题了", "可以了", "没发现异常", "fixed", "done", "resolved",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func dtMergeExtractTokens(text string) (issues, idents, bigrams map[string]bool) {
 	issues = make(map[string]bool)
 	idents = make(map[string]bool)

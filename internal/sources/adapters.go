@@ -1833,7 +1833,11 @@ func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSett
 	pName := fallbackStr(strAny(m["projectName"]), task.SourceProject)
 	isInbox := strings.HasPrefix(strings.ToLower(pid), "inbox") || pid == ""
 	var result RemoteTaskInspection
-	if isInbox && !cfg.DidaIncludeInbox {
+	if task.Source == domain.SourceDingTalkDida && strings.TrimSpace(task.DingTalkAnchor) != "" {
+		// DingTalk-originated todos still open in Dida365 (status == 0) must stay open even if their due date
+		// or category list falls outside Dida365's local sync filter, while completed/deleted ones above are always closed.
+		result = RemoteTaskInspection{Kind: RemoteStateOpen, StatusID: "undone", StatusName: "未完成"}
+	} else if isInbox && !cfg.DidaIncludeInbox {
 		result = RemoteTaskInspection{Kind: RemoteStateFiltered, StatusID: "undone", StatusName: "未完成", Reason: "已关闭同步「收集箱」"}
 	} else {
 		startISO, endISO, _, _ := computeDateWindow(cfg.DidaTimeRange, cfg.DidaStartDate, cfg.DidaEndDate)

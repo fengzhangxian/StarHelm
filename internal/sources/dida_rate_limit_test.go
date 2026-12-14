@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -354,5 +355,116 @@ func TestDidaInspectMissingTaskCachesFilteredAndRespectsCooldown(t *testing.T) {
 	_ = adapter.InspectMissingTask(context.Background(), cfg, task)
 	if calls.Load() != 2 {
 		t.Fatalf("expected inspect after 2m TTL to re-query (calls=2), got %d", calls.Load())
+	}
+}
+
+func TestDidaInspectMissingDingTalkTaskClosesCompletedAndKeepsOpenFiltered(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		method, _ := rpc["method"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess_dida_dt_insp_test")
+		if method == "initialize" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc["id"], "result": map[string]any{"protocolVersion": "2025-03-26"}})
+			return
+		}
+		params, _ := rpc["params"].(map[string]any)
+		args, _ := params["arguments"].(map[string]any)
+		tid, _ := args["task_id"].(string)
+		payload := `{"id":"ext_dt_open_old","projectId":"p1","status":0,"dueDate":"2020-01-01T10:00:00+0800"}`
+		if tid == "ext_dt_done" {
+			payload = `{"id":"ext_dt_done","projectId":"p1","status":2,"completedTime":"2026-12-14T17:17:46+0800"}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpc["id"],
+			"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": payload}}},
+		})
+	}))
+	defer srv.Close()
+
+	adapter := &DidaAdapter{}
+	cfg := domain.DefaultSettings()
+	cfg.DidaEndpoint = srv.URL
+	cfg.DidaTimeRange = "7d"
+
+	// 1. Completed on Dida365 / another device -> MUST return RemoteStateCompleted even with DidaTimeRange="7d"
+	doneTask := domain.Task{
+		ID:              "tsk_dt_done",
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "ext_dt_done",
+		SourceProjectID: "p1",
+		DingTalkAnchor:  "dingtalk:cid123:msg1",
+		Status:          domain.StatusInbox,
+	}
+	infoDone := adapter.InspectMissingTask(context.Background(), cfg, doneTask)
+	if infoDone.Kind != RemoteStateCompleted {
+		t.Fatalf("expected RemoteStateCompleted for completed dingtalk_dida task, got %+v", infoDone)
+	}
+
+	// 2. Still open (status=0) but outside 7d filter -> MUST return RemoteStateOpen (not falsely archived)
+	openOldTask := domain.Task{
+		ID:              "tsk_dt_open_old",
+		Source:          domain.SourceDingTalkDida,
+		ExternalID:      "ext_dt_open_old",
+		SourceProjectID: "p1",
+		DingTalkAnchor:  "dingtalk:cid123:msg2",
+		Status:          domain.StatusInbox,
+	}
+	infoOpen := adapter.InspectMissingTask(context.Background(), cfg, openOldTask)
+	if infoOpen.Kind != RemoteStateOpen {
+		t.Fatalf("expected RemoteStateOpen for still-open filtered dingtalk_dida task, got %+v", infoOpen)
+	}
+
+	// 3. Full Syncer cycle with DidaTimeRange="7d": completed dingtalk_dida MUST be inspected and archived,
+	//    while still-open dingtalk_dida stays in StatusInbox; InspectSingleTask MUST also match SourceDingTalkDida.
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC().Add(-10 * time.Minute)
+	doneTask.CreatedAt = now
+	doneTask.UpdatedAt = now
+	doneTask.LastSyncedAt = &now
+	openOldTask.CreatedAt = now
+	openOldTask.UpdatedAt = now
+	openOldTask.LastSyncedAt = &now
+	if err := st.SaveTask(context.Background(), doneTask); err != nil {
+		t.Fatalf("SaveTask doneTask: %v", err)
+	}
+	if err := st.SaveTask(context.Background(), openOldTask); err != nil {
+		t.Fatalf("SaveTask openOldTask: %v", err)
+	}
+
+	ad := &inspectingFakeAdapter{
+		fakeAdapter: fakeAdapter{id: "dida365", name: "滴答清单", items: nil},
+		inspections: map[string]RemoteTaskInspection{
+			"ext_dt_done":     {Kind: RemoteStateCompleted, StatusID: "completed", StatusName: "已完成"},
+			"ext_dt_open_old": {Kind: RemoteStateOpen, StatusID: "undone", StatusName: "未完成"},
+		},
+	}
+	syncer := NewSyncer(st, ad)
+	syncer.SyncAll(context.Background(), cfg)
+
+	gotDone, _ := st.GetTask(context.Background(), "tsk_dt_done")
+	if gotDone.Status != domain.StatusArchived || gotDone.SourceStatus != "已完成" {
+		t.Fatalf("expected completed dingtalk_dida task to be auto-archived even when DidaTimeRange=7d, got status=%s sourceStatus=%q", gotDone.Status, gotDone.SourceStatus)
+	}
+	gotOpen, _ := st.GetTask(context.Background(), "tsk_dt_open_old")
+	if gotOpen.Status != domain.StatusInbox {
+		t.Fatalf("expected still-open dingtalk_dida task to remain in inbox, got status=%s", gotOpen.Status)
+	}
+
+	// Verify InspectSingleTask matches SourceDingTalkDida against dida365 adapter
+	ad.inspections["ext_dt_open_old"] = RemoteTaskInspection{Kind: RemoteStateCompleted, StatusID: "completed", StatusName: "已完成"}
+	changed, singleInfo := syncer.InspectSingleTask(context.Background(), cfg, "tsk_dt_open_old")
+	if !changed || singleInfo.Kind != RemoteStateCompleted {
+		t.Fatalf("expected InspectSingleTask to match SourceDingTalkDida and close it, got changed=%v info=%+v", changed, singleInfo)
+	}
+	gotOpenAfter, _ := st.GetTask(context.Background(), "tsk_dt_open_old")
+	if gotOpenAfter.Status != domain.StatusArchived {
+		t.Fatalf("expected InspectSingleTask to archive tsk_dt_open_old, got status=%s", gotOpenAfter.Status)
 	}
 }

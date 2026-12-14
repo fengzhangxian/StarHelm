@@ -736,7 +736,9 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 			}
 			// Native StarHelm-created DingTalk tasks (having DingTalkAnchor) should NOT be auto-archived merely because
 			// their category list/due date fell outside the user's Dida365 time-range or inbox filter when still open in Dida365.
-			if a.ID() == "dida365" && ex.Source == domain.SourceDingTalkDida && ex.DingTalkAnchor != "" {
+			// When the adapter implements MissingTaskInspector (DidaAdapter), still inspect the remote task via get_task_by_id
+			// so tasks completed on Dida365 / mobile / another PC are ALWAYS detected and closed (open filtered tasks return RemoteStateOpen).
+			if _, hasInspector := a.(MissingTaskInspector); !hasInspector && a.ID() == "dida365" && ex.Source == domain.SourceDingTalkDida && ex.DingTalkAnchor != "" {
 				timeFilterActive := cfg.DidaTimeRange != "" && !strings.EqualFold(cfg.DidaTimeRange, "all")
 				inboxFiltered := !cfg.DidaIncludeInbox && strings.HasPrefix(strings.ToLower(ex.SourceProjectID), "inbox")
 				if timeFilterActive || inboxFiltered || len(cfg.DidaIncludeLists) > 0 {
@@ -1813,7 +1815,7 @@ func (s *Syncer) InspectSingleTask(ctx context.Context, cfg domain.AppSettings, 
 	}
 	var target SourceAdapter
 	for _, a := range s.adapters {
-		if string(task.Source) == a.ID() {
+		if matchesAdapter(task.Source, a.ID()) {
 			target = a
 			break
 		}

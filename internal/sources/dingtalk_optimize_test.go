@@ -137,6 +137,17 @@ func TestIsDingTalkProgressRelevantBlocksRealUnrelatedHijacks(t *testing.T) {
 	if ok, score := IsDingTalkProgressRelevant(apiMonitorTask, realFollowUp, false); !ok {
 		t.Fatalf("expected genuine merge/preview follow-up to be relevant (score=%.2f)", score)
 	}
+
+	// Conflicting explicit issue key guard & closure cue helper
+	if !HasConflictingDingTalkIssueKey(releaseTask, DingTalkEventMeta{Text: "WTFP-9999 已修复"}) {
+		t.Fatalf("expected conflicting explicit issue key WTFP-9999 to be detected")
+	}
+	if HasConflictingDingTalkIssueKey(releaseTask, DingTalkEventMeta{Text: "可以发版了，没什么问题"}) {
+		t.Fatalf("expected reply without issue key not to conflict")
+	}
+	if !HasDingTalkClosureCue("@欧阳文 可以发版了") || !HasDingTalkClosureCue("这个让运营定，技术侧不再自行决定") {
+		t.Fatalf("expected clear closure wording to be recognized by HasDingTalkClosureCue")
+	}
 }
 
 func TestPickFirstFromScopesPrefersSpecificInnerKey(t *testing.T) {

@@ -1513,7 +1513,7 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 5. 群内普通消息（触发类型为 group，既非 at-me 也非 at-all）：仅当消息与【该会话当前未完成待办】中的某一条**明确是同一具体事项**时，才可更新 progress/complete。**若消息明确 @了其他人（例如 @李立龙）且没有 @本人或 @所有人，除非明确引用回复了已有待办原消息，否则无论建单还是进展都一律 skip**；普通群里未 @本人且与已有待办无关的新话题一律 skip！
 6. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/情绪附和/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
 7. 更新进展（action="progress"）：仅当消息与某条已有未完成待办**明确是同一具体事项**的后续跟进时，选 progress 并填入准确 targetTaskId 和简洁 progressNote（以“【进展】”开头）。progressNote **仅提炼本次触发消息自身的新增量**，严禁复述历史上下文、严禁重复【最新进展】中已记录的内容，也不要把上下文里的旧截图/旧链接重新抄进 progressNote；若触发消息相对【最新进展】无实质新增信息则直接 action="skip"；严禁把无关的新事项塞进旧待办。
-8. 标记完成（action="complete"）：当与已有未完成待办属于同一具体事项且本人/对方已明确答复结论、发完文件、修复上线或取消 → 填入 targetTaskId 和 progressNote（以“【完成】”开头）。
+8. 标记完成（action="complete"）：**只要当前回复已实质闭环该待办，必须优先选 complete，不要保守地只记 progress！** 适用场景包括：① 待办要求“答复/确认/评估/看截图/通知/给结论或方案”，而本人已给出明确答复、判断、结论、建议或已通知相关人执行（如回复“可以发版”、已解释清楚规则/逻辑、已发完文件或链接）；② 本人或对方已明确表示已修复/已上线/已恢复/已解决/取消/无需再处理，或已明确交由其他角色（如运营、产品、其他同事）决定或跟进、不再需要本人动手。选 complete 时填入 targetTaskId 和 progressNote（以“【完成】”开头）。仅当仍明确需要本人继续后续动作（如“正在查/晚点回复/等复测/先看下”）时才选 progress。
 9. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
 10. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
 11. 关联上下文 contextIndices（仅 action="create" 时填写，数组，如 ["C3"] 或 []）：只填写**与本条新待办属于同一具体事项**且为理解或执行本待办所必需的上文编号（如紧邻配图、文件、报错日志或前置铺垫）。**严禁**把同一人前面聊的另一件无关事项、已归属【该会话当前未完成待办】的消息、@其他人 处理的消息、或“好的/都没有/收到”等无关短句选入！若触发消息本身已说清楚，直接返回 []。
@@ -1678,7 +1678,7 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 	if in.EventKind == "self-reply" {
 		if matched, _ := matchFallbackTargetTask(in.ExistingTasks, in.Meta, true, 0.24); matched != nil {
 			low := strings.ToLower(clean)
-			for _, kw := range []string{"好了", "搞定", "已修复", "已解决", "上线", "完成", "改好", "fixed", "done"} {
+			for _, kw := range []string{"好了", "搞定", "已修复", "已解决", "已恢复", "上线", "可以发版", "已发版", "完成", "改好", "已回复", "已答复", "已通知", "不用了", "不需要", "取消", "fixed", "done"} {
 				if strings.Contains(low, kw) {
 					return DingTalkTriageDecision{
 						Action:       "complete",
