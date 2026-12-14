@@ -308,11 +308,11 @@ export function computeSplitFooterStats(
   const cycleSet = detectSplitDepCycles(items);
   const hasCycle = cycleSet.size > 0;
   const parts: string[] = [];
+  if (hasCycle) parts.push('⚠ 存在循环依赖');
+  if (unassignedOtherCount > 0) parts.push(`⚠ ${unassignedOtherCount} 条待选负责人`);
   if (yxPlanCount > 0) parts.push(`建 ${yxPlanCount} 条云效子单`);
   if (localPlanCount > 0) parts.push(`${localPlanCount} 条进我的待办`);
   if (collabOnlyCount > 0) parts.push(`${collabOnlyCount} 条仅协作追踪`);
-  if (unassignedOtherCount > 0) parts.push(`${unassignedOtherCount} 条待选负责人`);
-  if (hasCycle) parts.push('存在循环依赖');
   return {
     validCount: valid.length,
     yxPlanCount,

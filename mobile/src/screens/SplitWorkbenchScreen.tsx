@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   FlatList,
   Pressable,
@@ -30,6 +31,7 @@ interface SplitWorkbenchScreenProps {
   online: boolean;
   refreshing: boolean;
   hasRepos: boolean;
+  openingTaskId?: string | null;
   onRefresh: () => void;
   onOpenTaskSplit: (taskId: string) => void;
   onBatchStart: (
@@ -58,6 +60,7 @@ export function SplitWorkbenchScreen({
   online,
   refreshing,
   hasRepos,
+  openingTaskId = null,
   onRefresh,
   onOpenTaskSplit,
   onBatchStart,
@@ -85,6 +88,17 @@ export function SplitWorkbenchScreen({
   const jobByTaskId = useMemo(() => {
     const m = new Map<string, SplitJobSummary>();
     for (const j of splitJobs) m.set(j.taskId, j);
+    return m;
+  }, [splitJobs]);
+
+  const mergedIntoJobByTaskId = useMemo(() => {
+    const m = new Map<string, SplitJobSummary>();
+    for (const j of splitJobs) {
+      if (j.status === 'cancelled' || j.status === 'failed') continue;
+      for (const mt of j.mergedTasks || []) {
+        if (mt?.id && mt.id !== j.taskId) m.set(mt.id, j);
+      }
+    }
     return m;
   }, [splitJobs]);
 
@@ -150,10 +164,10 @@ export function SplitWorkbenchScreen({
     const set = new Set<string>();
     for (const t of unsplitTasks) {
       const j = jobByTaskId.get(t.id);
-      if (!j || !isRunningStatus(j.status)) set.add(t.id);
+      if ((!j || !isRunningStatus(j.status)) && !mergedIntoJobByTaskId.has(t.id)) set.add(t.id);
     }
     return set;
-  }, [unsplitTasks, jobByTaskId]);
+  }, [unsplitTasks, jobByTaskId, mergedIntoJobByTaskId]);
 
   useEffect(() => {
     setSelectedIds(prev => {
@@ -166,12 +180,19 @@ export function SplitWorkbenchScreen({
   const selectableUnsplitIds = useMemo(
     () =>
       tab === 'unsplit'
-        ? rows.filter(r => !r.job || !isRunningStatus(r.job.status)).map(r => r.id)
+        ? rows
+            .filter(r => (!r.job || !isRunningStatus(r.job.status)) && !mergedIntoJobByTaskId.has(r.id))
+            .map(r => r.id)
         : [],
-    [tab, rows],
+    [tab, rows, mergedIntoJobByTaskId],
   );
+  const visibleSelectedIds = useMemo(
+    () => selectableUnsplitIds.filter(id => selectedSet.has(id)),
+    [selectableUnsplitIds, selectedSet],
+  );
+  const hiddenSelectedCount = Math.max(0, selectedIds.length - visibleSelectedIds.length);
   const allSelected =
-    selectableUnsplitIds.length > 0 && selectableUnsplitIds.every(id => selectedSet.has(id));
+    selectableUnsplitIds.length > 0 && visibleSelectedIds.length === selectableUnsplitIds.length;
 
   const runJobAction = async (taskId: string, label: string, fn: () => Promise<void>) => {
     if (!online || busyJobIds[taskId]) return;
@@ -217,10 +238,10 @@ export function SplitWorkbenchScreen({
   };
 
   const handleBatchLaunch = async () => {
-    if (!selectedIds.length || !online) return;
+    if (!visibleSelectedIds.length || !online) return;
     setLaunchingBatch(true);
     try {
-      const res = await onBatchStart(selectedIds, {
+      const res = await onBatchStart(visibleSelectedIds, {
         inspectCode: Boolean(batchInspectCode && hasRepos),
       });
       setSelectedIds([]);
@@ -244,19 +265,19 @@ export function SplitWorkbenchScreen({
   };
 
   const handleMergeLaunch = async () => {
-    if (selectedIds.length < 2 || !online || !onMergeStart) return;
+    if (visibleSelectedIds.length < 2 || !online || !onMergeStart) return;
     setLaunchingBatch(true);
     try {
       const byId = new Map(tasks.map(t => [t.id, t]));
-      const primaryId = selectedIds.find(id => byId.get(id)?.source === 'yunxiao') || selectedIds[0];
-      const secondaryIds = selectedIds.filter(id => id !== primaryId);
+      const primaryId = visibleSelectedIds.find(id => byId.get(id)?.source === 'yunxiao') || visibleSelectedIds[0];
+      const secondaryIds = visibleSelectedIds.filter(id => id !== primaryId);
       await onMergeStart(primaryId, secondaryIds, {
         inspectCode: Boolean(batchInspectCode && hasRepos),
       });
       setSelectedIds([]);
       setTab('queue');
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      Alert.alert('合并拆单已启动', `已将 ${selectedIds.length} 条关联需求合并为 1 个拆单任务，完成后可在「进度」中审阅。`);
+      Alert.alert('合并拆单已启动', `已将 ${visibleSelectedIds.length} 条关联需求合并为 1 个拆单任务，完成后可在「进度」中审阅。`);
     } catch (e) {
       Alert.alert('合并拆单启动失败', e instanceof Error ? e.message : String(e));
     } finally {
@@ -463,14 +484,25 @@ export function SplitWorkbenchScreen({
         )}
       </View>
 
+      {/* Offline indicator */}
+      {!online && (
+        <View style={{ paddingHorizontal: 16, marginBottom: 8 }}>
+          <View style={[styles.badge, { maxWidth: '100%', backgroundColor: theme.warnSoft, paddingVertical: 6, paddingHorizontal: 12, borderRadius: RADIUS.md }]}>
+            <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '600' }}>
+              当前离线，等待重连桌面端后可打开或发起拆单
+            </Text>
+          </View>
+        </View>
+      )}
+
       {/* Batch Action Bar */}
-      {tab === 'unsplit' && selectedIds.length > 0 && (
+      {tab === 'unsplit' && (visibleSelectedIds.length > 0 || hiddenSelectedCount > 0) && (
         <View style={{ paddingHorizontal: 16, marginBottom: 10 }}>
           <GlassSurface theme={theme} strong radius={RADIUS.lg}>
             <View style={styles.batchBar}>
               <View style={styles.batchRow}>
                 <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '700' }}>
-                  已选 {selectedIds.length} 条需求
+                  已选 {visibleSelectedIds.length} 条{hiddenSelectedCount > 0 ? `（另有 ${hiddenSelectedCount} 条已隐藏）` : '需求'}
                 </Text>
                 {hasRepos && (
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -486,32 +518,34 @@ export function SplitWorkbenchScreen({
                   </View>
                 )}
               </View>
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                {selectedIds.length >= 2 && onMergeStart && (
+              {visibleSelectedIds.length > 0 && (
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  {visibleSelectedIds.length >= 2 && onMergeStart && (
+                    <View style={{ flex: 1 }}>
+                      <GlassButton
+                        theme={theme}
+                        variant="glass"
+                        size="md"
+                        icon="git-merge-outline"
+                        disabled={!online || launchingBatch}
+                        label={launchingBatch ? '启动中…' : `合并拆单 (${visibleSelectedIds.length})`}
+                        onPress={() => void handleMergeLaunch()}
+                      />
+                    </View>
+                  )}
                   <View style={{ flex: 1 }}>
                     <GlassButton
                       theme={theme}
-                      variant="glass"
+                      variant="primary"
                       size="md"
-                      icon="git-merge-outline"
+                      icon="sparkles"
                       disabled={!online || launchingBatch}
-                      label={launchingBatch ? '启动中…' : `合并拆单 (${selectedIds.length})`}
-                      onPress={() => void handleMergeLaunch()}
+                      label={launchingBatch ? '正在启动…' : visibleSelectedIds.length >= 2 ? `分别拆 (${visibleSelectedIds.length})` : `批量 AI 拆单 (${visibleSelectedIds.length})`}
+                      onPress={() => void handleBatchLaunch()}
                     />
                   </View>
-                )}
-                <View style={{ flex: 1 }}>
-                  <GlassButton
-                    theme={theme}
-                    variant="primary"
-                    size="md"
-                    icon="sparkles"
-                    disabled={!online || launchingBatch}
-                    label={launchingBatch ? '正在启动…' : selectedIds.length >= 2 ? `分别拆 (${selectedIds.length})` : `批量 AI 拆单 (${selectedIds.length})`}
-                    onPress={() => void handleBatchLaunch()}
-                  />
                 </View>
-              </View>
+              )}
             </View>
           </GlassSurface>
         </View>
@@ -522,6 +556,8 @@ export function SplitWorkbenchScreen({
         data={rows}
         keyExtractor={item => item.id}
         contentContainerStyle={styles.listContent}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
         }
@@ -540,7 +576,10 @@ export function SplitWorkbenchScreen({
         renderItem={({ item }) => {
           const { id, task, job } = item;
           const busy = isRunningStatus(job?.status);
+          const mergedParent = mergedIntoJobByTaskId.get(id);
+          const mergedChildCnt = Array.isArray(job?.mergedTasks) ? job!.mergedTasks!.length : 0;
           const checked = selectedSet.has(id);
+          const isOpening = openingTaskId === id;
           const title = task?.title || job?.taskTitle || id;
           const meta = [task?.sourceLabel || job?.sourceLabel, job?.sourceProject || task?.repoName]
             .filter(Boolean)
@@ -551,14 +590,14 @@ export function SplitWorkbenchScreen({
               <View style={styles.cardRow}>
                 {tab === 'unsplit' && (
                   <Pressable
-                    disabled={busy}
+                    disabled={busy || Boolean(mergedParent)}
                     accessibilityRole="checkbox"
                     accessibilityLabel={`选择 ${title}`}
                     accessibilityState={{ checked }}
                     onPress={() => toggleSelect(id)}
                     style={({ pressed }) => [
                       styles.chkTouchZone,
-                      { opacity: busy ? 0.35 : pressed ? 0.65 : 1 },
+                      { opacity: busy || mergedParent ? 0.3 : pressed ? 0.65 : 1 },
                     ]}
                   >
                     <Ionicons
@@ -570,10 +609,12 @@ export function SplitWorkbenchScreen({
                 )}
 
                 <Pressable
-                  onPress={() => onOpenTaskSplit(id)}
+                  disabled={!online || Boolean(openingTaskId)}
+                  onPress={() => onOpenTaskSplit(mergedParent ? mergedParent.taskId : id)}
                   style={({ pressed }) => [
                     styles.cardBodyTouch,
                     tab === 'unsplit' && { paddingLeft: 2 },
+                    (!online || (openingTaskId && !isOpening)) && { opacity: 0.6 },
                     pressed && { opacity: 0.82 },
                   ]}
                 >
@@ -593,12 +634,29 @@ export function SplitWorkbenchScreen({
                     ) : null}
 
                     <View style={styles.cardFoot}>
-                      {renderStatusPill(job, task)}
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap', flex: 1 }}>
+                        {renderStatusPill(job, task)}
+                        {mergedChildCnt > 0 && (
+                          <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+                            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
+                              合并 {mergedChildCnt + 1} 条
+                            </Text>
+                          </View>
+                        )}
+                        {mergedParent && (
+                          <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+                            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                              已合并入主单
+                            </Text>
+                          </View>
+                        )}
+                      </View>
                       <View style={styles.cardActs}>
                         {busy && job?.status !== 'applying' && (
                           <Pressable
+                            hitSlop={6}
                             disabled={!online || Boolean(busyJobIds[id])}
-                            onPress={() => void runJobAction(id, '取消拆单', () => onCancelJob(id))}
+                            onPress={() => void runJobAction(id, '停止拆单', () => onCancelJob(id))}
                             style={[
                               styles.miniBtn,
                               {
@@ -608,11 +666,12 @@ export function SplitWorkbenchScreen({
                               },
                             ]}
                           >
-                            <Text style={{ color: theme.text2, fontSize: 11 }}>停止</Text>
+                            <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>停止</Text>
                           </Pressable>
                         )}
                         {job && (job.status === 'failed' || job.status === 'cancelled') && (
                           <Pressable
+                            hitSlop={6}
                             disabled={!online || Boolean(busyJobIds[id])}
                             onPress={() => void runJobAction(id, '重试拆单', () => onRetryJob(id))}
                             style={[
@@ -624,11 +683,12 @@ export function SplitWorkbenchScreen({
                               },
                             ]}
                           >
-                            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>重试</Text>
+                            <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>重试</Text>
                           </Pressable>
                         )}
                         {tab === 'queue' && job && !busy && (
                           <Pressable
+                            hitSlop={6}
                             disabled={!online || Boolean(busyJobIds[id])}
                             onPress={() => void runJobAction(id, '移除记录', () => onDismissJob(id))}
                             style={[
@@ -640,14 +700,18 @@ export function SplitWorkbenchScreen({
                               },
                             ]}
                           >
-                            <Text style={{ color: theme.text3, fontSize: 11 }}>移除</Text>
+                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>移除</Text>
                           </Pressable>
                         )}
                       </View>
                     </View>
                   </View>
 
-                  <Ionicons name="chevron-forward" size={16} color={theme.text3} style={{ alignSelf: 'center', marginLeft: 4 }} />
+                  {isOpening ? (
+                    <ActivityIndicator size="small" color={theme.accent} style={{ alignSelf: 'center', marginLeft: 4 }} />
+                  ) : (
+                    <Ionicons name="chevron-forward" size={16} color={theme.text3} style={{ alignSelf: 'center', marginLeft: 4 }} />
+                  )}
                 </Pressable>
               </View>
             </GlassSurface>
@@ -759,9 +823,10 @@ const styles = StyleSheet.create({
     maxWidth: '72%',
   },
   miniBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
+    minHeight: 32,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 7,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',

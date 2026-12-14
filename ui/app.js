@@ -31387,7 +31387,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function commitShSelectOption(idx) {
     const sel = shSelectState.sel;
     const entry = shSelectState.items[idx];
-    if (!sel || !entry || entry.disabled) return;
+    if (!sel || !sel.isConnected || !entry || entry.disabled) {
+      closeShSelect(false);
+      return;
+    }
     const opt = entry.opt;
     const changed = sel.value !== opt.value || sel.selectedIndex !== opt.index;
     sel.selectedIndex = opt.index;
@@ -34818,7 +34821,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
-    saveDrafts, beginButtonLoading, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
+    saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
     isTaskOverdue, computePostponedDue, postponeOverdueTasks,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,

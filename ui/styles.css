@@ -7437,8 +7437,8 @@ button.sm-split-origin-chip.is-link:hover { background: rgba(167, 139, 250, 0.24
   gap: 8px;
   padding: 10px 11px;
   border-radius: 10px;
-  background: var(--panel-elevated, var(--surface-2, #1b2230));
-  border: 1px solid var(--border-hi, rgba(255, 255, 255, 0.14));
+  background: var(--surf-elev-solid, #1b2230);
+  border: 1px solid var(--line-hi, rgba(255, 255, 255, 0.14));
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
 }
 [data-mode="light"] .sm-split-handoff-pop {
@@ -8806,7 +8806,7 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   .sm-split-checks { margin-left: 0; }
 }
 .sm-split-role-sel { height: 31px; width: 124px; font-size: 12px; font-weight: 600; flex-shrink: 0; }
-.sm-split-title-inp { flex: 1; height: 31px; min-width: 160px; font-size: 13px; font-weight: 500; }
+.sm-split-title-inp { flex: 1; height: 31px; min-width: 120px; font-size: 13px; font-weight: 500; }
 .sm-split-move-grp {
   display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0;
 }
@@ -8982,7 +8982,7 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 }
 .sm-split-yx-tabs button.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg, #fff);
   font-weight: 600;
 }
 .sm-split-yx-preview-body {

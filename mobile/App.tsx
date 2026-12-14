@@ -257,6 +257,7 @@ export default function App() {
     setSplitJobs(prev => mergeSplitJobsMonotonic(prev, Array.isArray(jobs) ? jobs : []));
   }, []);
   const [splitTargetTask, setSplitTargetTask] = useState<MobileTaskDetail | null>(null);
+  const [openingSplitTaskId, setOpeningSplitTaskId] = useState<string | null>(null);
   const [updatePrefs, setUpdatePrefs] = useState<UpdatePrefs>({ autoCheck: true, ignoredVersion: '' });
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -1875,6 +1876,7 @@ export default function App() {
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
                   hasRepos={Boolean((bootstrap?.repos || []).length > 0 || bootstrap?.defaultWorkspace)}
+                  openingTaskId={openingSplitTaskId}
                   onRefresh={async () => {
                     if (!clientRef.current || !activeHost) return;
                     setRefreshing(true);
@@ -1884,6 +1886,7 @@ export default function App() {
                   onOpenTaskSplit={async taskId => {
                     if (!clientRef.current || openingSplitTaskRef.current) return;
                     openingSplitTaskRef.current = true;
+                    setOpeningSplitTaskId(taskId);
                     try {
                       const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
                         'mobile.getTaskDetail',
@@ -1898,6 +1901,7 @@ export default function App() {
                       Alert.alert('打开拆单失败', e instanceof Error ? e.message : String(e));
                     } finally {
                       openingSplitTaskRef.current = false;
+                      setOpeningSplitTaskId(null);
                     }
                   }}
                   onMergeStart={async (primaryTaskId, mergedTaskIds, opts) => {
@@ -2293,32 +2297,51 @@ export default function App() {
               tab === 'split'
                 ? () => {
                     const curId = (splitTargetTask || selectedTask)?.id || '';
-                    const runningOrDoneIds = new Set(
-                      splitJobs
-                        .filter(
-                          j =>
-                            j.status === 'queued' ||
-                            j.status === 'preparing' ||
-                            j.status === 'analyzing' ||
-                            j.status === 'applying' ||
-                            j.status === 'done',
-                        )
-                        .map(j => j.taskId),
-                    );
-                    const nextReady = splitJobs.find(j => j.taskId !== curId && j.status === 'ready');
-                    const nextUnsplit = tasks.find(
-                      t =>
-                        t.id !== curId &&
-                        !runningOrDoneIds.has(t.id) &&
-                        String(t.status) !== 'archived' &&
-                        t.status !== 'done' &&
-                        t.status !== 'failed' &&
-                        t.status !== 'cancelled' &&
-                        t.status !== 'shelved' &&
-                        !(t.splitCount && t.splitCount > 0) &&
-                        !t.splitReviewed,
-                    );
-                    const nextId = nextReady?.taskId || nextUnsplit?.id || '';
+                    const excludedIds = new Set<string>();
+                    for (const j of splitJobs) {
+                      if (
+                        j.status === 'queued' ||
+                        j.status === 'preparing' ||
+                        j.status === 'analyzing' ||
+                        j.status === 'applying' ||
+                        j.status === 'done'
+                      ) {
+                        excludedIds.add(j.taskId);
+                      }
+                      if (j.status !== 'cancelled' && j.status !== 'failed') {
+                        for (const mt of j.mergedTasks || []) {
+                          if (mt?.id) excludedIds.add(mt.id);
+                        }
+                      }
+                    }
+                    const pickCircular = (ids: string[]) => {
+                      if (!ids.length) return '';
+                      const idx = ids.indexOf(curId);
+                      if (idx >= 0) {
+                        for (let s = 1; s < ids.length; s++) {
+                          const cid = ids[(idx + s) % ids.length];
+                          if (cid !== curId) return cid;
+                        }
+                        return '';
+                      }
+                      return ids.find(id => id !== curId) || '';
+                    };
+                    const readyIds = splitJobs.filter(j => j.status === 'ready').map(j => j.taskId);
+                    const unsplitIds = tasks
+                      .filter(
+                        t =>
+                          !excludedIds.has(t.id) &&
+                          !t.isSplitChild &&
+                          String(t.status) !== 'archived' &&
+                          t.status !== 'done' &&
+                          t.status !== 'failed' &&
+                          t.status !== 'cancelled' &&
+                          t.status !== 'shelved' &&
+                          !(t.splitCount && t.splitCount > 0) &&
+                          !t.splitReviewed,
+                      )
+                      .map(t => t.id);
+                    const nextId = pickCircular(readyIds) || pickCircular(unsplitIds);
                     if (!nextId || !clientRef.current) {
                       setSplitModalOpen(false);
                       setSplitTargetTask(null);

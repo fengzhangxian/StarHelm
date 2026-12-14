@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildDefaultYunxiaoSubtaskDesc,
   collectSplitRepoCandidates,
+  computeSplitFooterStats,
   formatSplitDepOptionLabel,
   getSplitTypesForCat,
   normalizeApplySplitItems,
@@ -215,4 +216,35 @@ test('collectSplitRepoCandidates merges repo description and excludeFromSplit on
   assert.equal(cands[0].description, '旧 Python 仓');
   assert.equal(cands[1].description, '新版 OONA 后端');
   assert.equal(cands[1].excludeFromSplit, false);
+});
+
+test('computeSplitFooterStats places cycle and unassigned warnings ahead of counts', () => {
+  const stats = computeSplitFooterStats(
+    [
+      {
+        title: 'A',
+        description: '',
+        dependsOnIndex: 1,
+        role: 'backend_other',
+        ownerScope: 'other',
+        assigneeId: '',
+        createYunxiao: true,
+        createLocalTask: false,
+      },
+      {
+        title: 'B',
+        description: '',
+        dependsOnIndex: 0,
+        role: 'backend_self',
+        ownerScope: 'self',
+        assigneeId: 'u1',
+        createYunxiao: true,
+        createLocalTask: true,
+      },
+    ],
+    true,
+  );
+  assert.equal(stats.hasCycle, true);
+  assert.equal(stats.unassignedOtherCount, 1);
+  assert.equal(stats.summaryHint.startsWith('⚠ 存在循环依赖 · ⚠ 1 条待选负责人'), true);
 });
