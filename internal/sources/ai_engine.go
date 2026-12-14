@@ -113,6 +113,7 @@ type HelperAIOptions struct {
 	UserPrompt         string
 	Temperature        float64
 	Timeout            time.Duration
+	NoTimeout          bool     // when true, never impose a deadline; run until completion or explicit ctx cancellation (e.g. AI split with Stop button)
 	MaxCandidates      int      // optional cap on how many fallback candidates to attempt serially (0 = unlimited)
 	BackgroundBudget   bool     // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
 	WorkDir            string   // optional working directory for read-only codebase inspection
@@ -127,7 +128,7 @@ type HelperAIOptions struct {
 // Honors the user's preferred station first and gracefully falls back to other ready stations on error/timeout.
 func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, opts HelperAIOptions) (string, string, error) {
 	timeout := opts.Timeout
-	if timeout <= 0 {
+	if !opts.NoTimeout && timeout <= 0 {
 		timeout = 50 * time.Second
 	}
 
@@ -512,20 +513,37 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	var errs []string
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
-			return "", "", ctx.Err()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return "", "", ctx.Err()
+			}
+			break
 		}
-		cCtx, cancel := context.WithTimeout(ctx, timeout)
+		var cCtx context.Context
+		var cancel context.CancelFunc
+		if opts.NoTimeout {
+			cCtx, cancel = context.WithCancel(ctx)
+		} else {
+			cCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
 		out, err := cand.run(cCtx)
-		timedOut := ctx.Err() == nil && cCtx.Err() == context.DeadlineExceeded
+		perCandTimedOut := !opts.NoTimeout && ctx.Err() == nil && cCtx.Err() == context.DeadlineExceeded
+		outerTimedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
 		cancel()
 		if err == nil && strings.TrimSpace(out) != "" {
 			recordHelperSuccess(cand.key)
 			return strings.TrimSpace(out), cand.name, nil
 		}
-		if timedOut {
+		if perCandTimedOut {
 			recordHelperFailure(cand.key, true, "timeout")
 			errs = append(errs, fmt.Sprintf("%s 超时(>%ds)", cand.name, int(timeout.Seconds())))
+		} else if outerTimedOut {
+			recordHelperFailure(cand.key, true, "timeout")
+			errs = append(errs, fmt.Sprintf("%s 超时", cand.name))
+			break
 		} else if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return "", "", ctx.Err()
+			}
 			detail := strings.TrimSpace(err.Error())
 			recordHelperFailure(cand.key, false, detail)
 			if runes := []rune(detail); len(runes) > 90 {
@@ -539,6 +557,9 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	}
 	if len(errs) > 0 {
 		return "", "", errors.New(strings.Join(errs, "，"))
+	}
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
 	}
 	return "", "", errors.New("所有候选 AI 引擎均未返回有效内容")
 }

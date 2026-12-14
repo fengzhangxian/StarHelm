@@ -1396,9 +1396,7 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 		"temperature": temperature,
 	}
 	payload, _ := json.Marshal(bodyObj)
-	hCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	httpReq, err := http.NewRequestWithContext(hCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return "", model, err
 	}
@@ -1407,7 +1405,8 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	cli := &http.Client{Timeout: 50 * time.Second}
+	// Honor caller ctx deadline/cancellation directly so NoTimeout split runs are not cut off at 45s/50s.
+	cli := &http.Client{}
 	resp, err := cli.Do(httpReq)
 	if err != nil {
 		return "", model, err

@@ -439,3 +439,92 @@ func TestSplitQueueDynamicConcurrencyResize(t *testing.T) {
 	}
 	close(release)
 }
+
+func TestSplitFollowUpCodeReinspectHeuristicAndFallbackNotice(t *testing.T) {
+	if intelFollowUpNeedsCodeReinspect("这个是否一个人就行了") {
+		t.Fatalf("expected pure assignee/grouping follow-up not to trigger full code re-inspect")
+	}
+	if intelFollowUpNeedsCodeReinspect("把两条合并成一条，改给梁子实负责") {
+		t.Fatalf("expected merge/reassign follow-up not to trigger full code re-inspect")
+	}
+	if !intelFollowUpNeedsCodeReinspect("再看下 community 仓库的 PostController 代码实现") {
+		t.Fatalf("expected explicit code-check follow-up to trigger code re-inspect")
+	}
+
+	s, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:         "t_fu_1",
+		ExternalID: "t_fu_1",
+		Source:     domain.SourceLocal,
+		Title:      "他人模板禁止原创",
+		Status:     domain.StatusInbox,
+	}); err != nil {
+		t.Fatalf("save task: %v", err)
+	}
+
+	var round atomic.Int32
+	s.splitQueue.proposalFn = func(ctx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error) {
+		r := round.Add(1)
+		if r == 1 {
+			return domain.SubtaskSplitProposal{
+				Engine:         "Claude Code",
+				CodeInspected:  true,
+				InspectedRepos: []string{"community"},
+				Rationale:      "已查 community 代码",
+				Items:          []domain.SubtaskSplitItem{{Title: "子单 A", Role: "backend_self"}},
+			}, nil
+		}
+		if r == 2 {
+			// Simulate follow-up AI timeout falling back to heuristic
+			return domain.SubtaskSplitProposal{
+				Warnings: []string{"AI 拆单调用未成功（Claude Code 超时(>150s)），已自动回退为内置规则拆解"},
+				Items:    []domain.SubtaskSplitItem{{Title: "兜底子单", Role: "backend_self"}},
+			}, nil
+		}
+		// Round 3: fast follow-up succeeds without re-inspecting code -> must inherit CodeInspected
+		return domain.SubtaskSplitProposal{
+			Engine:    "Claude Code",
+			Rationale: "调整为一人负责",
+			Items:     []domain.SubtaskSplitItem{{Title: "合并后子单", Role: "backend_other"}},
+		}, nil
+	}
+
+	// Round 1
+	if _, err := s.StartSplitJob(ctx, "t_fu_1", domain.SplitProposalOptions{UseAI: true}); err != nil {
+		t.Fatalf("round 1 start: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := s.GetSplitJob("t_fu_1")
+		return ok && j.Status == domain.SplitJobReady && j.Round == 1
+	})
+
+	// Round 2 (follow-up fallback -> must preserve Round 1 items and rewrite misleading fallback warning)
+	if _, err := s.StartSplitJob(ctx, "t_fu_1", domain.SplitProposalOptions{UseAI: true, ExtraPrompt: "这个是否一个人就行了"}); err != nil {
+		t.Fatalf("round 2 start: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := s.GetSplitJob("t_fu_1")
+		return ok && j.Status == domain.SplitJobReady && strings.Contains(j.Notice, "已保留上一轮方案")
+	})
+	j2, _ := s.GetSplitJob("t_fu_1")
+	if len(j2.DraftItems) != 1 || j2.DraftItems[0].Title != "子单 A" {
+		t.Fatalf("expected Round 1 draft items preserved, got %+v", j2.DraftItems)
+	}
+	if strings.Contains(j2.Notice, "已自动回退为内置规则") {
+		t.Fatalf("expected misleading heuristic fallback text rewritten, got %q", j2.Notice)
+	}
+
+	// Round 3 (fast follow-up succeeds -> inherits CodeInspected & InspectedRepos)
+	if _, err := s.StartSplitJob(ctx, "t_fu_1", domain.SplitProposalOptions{UseAI: true, ExtraPrompt: "这个是否一个人就行了"}); err != nil {
+		t.Fatalf("round 3 start: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := s.GetSplitJob("t_fu_1")
+		return ok && j.Status == domain.SplitJobReady && j.Round == 2
+	})
+	j3, _ := s.GetSplitJob("t_fu_1")
+	if j3.Proposal == nil || !j3.Proposal.CodeInspected || len(j3.Proposal.InspectedRepos) != 1 || j3.Proposal.InspectedRepos[0] != "community" {
+		t.Fatalf("expected fast follow-up to inherit CodeInspected & InspectedRepos, got %+v", j3.Proposal)
+	}
+}

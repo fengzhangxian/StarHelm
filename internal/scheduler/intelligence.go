@@ -1182,6 +1182,17 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 		addReadDir(filepath.Dir(sf.Path))
 	}
 	allowReadOnlyTools := len(codeRepos) > 0 || hasVisualOrBinary
+	// Follow-up refinements ("这个是否一个人就行了", "合并成一条", "换负责人") already have the previous round's
+	// proposal and code-grounded rationale in DraftItems/DraftRationale. Avoid redundant full repo re-scans unless
+	// the user explicitly selected specific repos, attached new files/images, or asked to re-check code/implementation.
+	isFollowUpRevision := !opts.FreshReset && len(opts.DraftItems) > 0 && strings.TrimSpace(opts.ExtraPrompt) != ""
+	if isFollowUpRevision && allowReadOnlyTools && !hasVisualOrBinary && codeMode != "selected" && !intelFollowUpNeedsCodeReinspect(opts.ExtraPrompt) {
+		allowReadOnlyTools = false
+		codeRepos = nil
+		codeMode = "off"
+		workDir = ""
+		extraReadDirs = nil
+	}
 
 	var inspectedRepoNames []string
 	for _, r := range codeRepos {
@@ -1244,32 +1255,28 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 			if effort != "low" && effort != "medium" && effort != "high" {
 				effort = ""
 			}
-			timeout := 60 * time.Second
-			if allowReadOnlyTools {
-				timeout = 150 * time.Second
-			}
-			modelLow := strings.ToLower(strings.TrimSpace(opts.Model))
-			if effort == "high" || strings.HasSuffix(modelLow, "-high") || strings.HasSuffix(modelLow, "-xhigh") || strings.HasSuffix(modelLow, "-max") {
-				if timeout < 180*time.Second {
-					timeout = 180 * time.Second
-				}
-			}
 			if len(codeRepos) > 0 {
 				report(domain.SplitJobAnalyzing, "只读查证代码并生成拆单方案")
+			} else if isFollowUpRevision {
+				report(domain.SplitJobAnalyzing, "基于当前方案快速追问调整")
 			} else {
 				report(domain.SplitJobAnalyzing, "AI 分析并生成拆单方案")
 			}
-			aiCtx, aiCancel := context.WithTimeout(ctx, timeout+45*time.Second)
-			raw, engine, aiErr := sources.RunUnifiedHelperAI(aiCtx, cfg, stations, sources.HelperAIOptions{
+			maxCands := 3
+			if strictEngine {
+				maxCands = 1
+			}
+			// No artificial timeout for AI split: runs until completion or explicit user cancellation ("停止").
+			raw, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, sources.HelperAIOptions{
 				PreferredEngine:    prefStation,
 				SubAgent:           strings.TrimSpace(opts.SubAgent),
 				StrictEngine:       strictEngine,
-				MaxCandidates:      3,
+				MaxCandidates:      maxCands,
 				Model:              strings.TrimSpace(opts.Model),
 				SystemPrompt:       sysPrompt,
 				UserPrompt:         prompt,
 				Temperature:        0,
-				Timeout:            timeout,
+				NoTimeout:          true,
 				BackgroundBudget:   false,
 				WorkDir:            workDir,
 				AllowReadOnlyTools: allowReadOnlyTools,
@@ -1277,7 +1284,6 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 				ImagePaths:         imagePaths,
 				Effort:             effort,
 			})
-			aiCancel()
 			if aiErr == nil && strings.TrimSpace(raw) != "" {
 				if parsed, ok := intelParseSplitJSONWithCfg(task.ID, raw, mode, cfg); ok {
 					parsed.Engine = engine
@@ -1361,6 +1367,26 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 		prop.Warnings = append([]string{aiFallbackNotice}, prop.Warnings...)
 	}
 	return prop, nil
+}
+
+// intelFollowUpNeedsCodeReinspect reports whether a follow-up refinement prompt explicitly asks
+// to inspect/re-verify repository code, schemas, APIs, or source files rather than purely adjusting
+// assignees, grouping, scope, or acceptance criteria of an already-inspected split proposal.
+func intelFollowUpNeedsCodeReinspect(extraPrompt string) bool {
+	low := strings.ToLower(strings.TrimSpace(extraPrompt))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"代码", "源码", "查代码", "看代码", "看下实现", "查一下", "查证", "核对实现", "核实代码",
+		"仓库", "目录", "文件", "表结构", "数据库", "字段", "接口实现", "调用链", "落库",
+		"controller", "service", "repository", "mapper", "handler", "schema", "table", "sql", ".go", ".java", ".ts", ".py",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // ApplyTaskSplit materializes proposed split items and returns created local inbox tasks (backwards-compatible wrapper).

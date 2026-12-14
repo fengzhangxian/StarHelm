@@ -1810,7 +1810,9 @@ func RunCustomAgentSingleTurn(ctx context.Context, ca domain.CustomAgentConfig, 
 	if cfg.MaxTokens <= 0 {
 		cfg.MaxTokens = 1024
 	}
-	cli := &http.Client{Timeout: 45 * time.Second}
+	// Honor caller ctx deadline/cancellation directly so NoTimeout split runs never hit a hidden 45s cap
+	// while still cancelling immediately when the user clicks Stop.
+	cli := &http.Client{}
 	hist := []llmMessage{{Role: "user", Content: userPrompt}}
 	proto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
 	var out string

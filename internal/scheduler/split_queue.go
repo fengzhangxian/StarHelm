@@ -878,23 +878,36 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 	}
 
 	if isAiFallback && !opts.FreshReset && len(e.prevItems) > 0 {
-		// Keep previous good draft items intact on follow-up AI fallback.
+		// Keep previous good draft items intact on follow-up AI fallback, and rewrite the misleading
+		// "已自动回退为内置规则拆解" notice so the user knows the previous AI proposal was preserved intact.
+		rewrittenWarnings := make([]string, 0, len(prop.Warnings))
+		for _, w := range prop.Warnings {
+			nw := strings.ReplaceAll(w, "AI 拆单调用未成功", "AI 追问调整未成功")
+			nw = strings.ReplaceAll(nw, "已自动回退为内置规则拆解", "已保留上一轮方案，可直接重试")
+			rewrittenWarnings = append(rewrittenWarnings, nw)
+		}
 		if e.job.Proposal == nil {
 			e.job.Proposal = cloneSplitProposal(e.prevProposal)
 		}
 		if e.job.Proposal != nil {
-			e.job.Proposal.Warnings = append([]string(nil), prop.Warnings...)
+			e.job.Proposal.Warnings = rewrittenWarnings
 		}
 		e.job.DraftItems = cloneSplitItems(e.prevItems)
 		e.job.Status = domain.SplitJobReady
 		e.job.Stage = "AI 调整未成功，已保留上一轮方案"
-		if len(prop.Warnings) > 0 {
-			e.job.Notice = prop.Warnings[0]
+		if len(rewrittenWarnings) > 0 {
+			e.job.Notice = rewrittenWarnings[0]
 		}
 		m.emitChangedLocked(taskID)
 		return
 	}
 
+	if !opts.FreshReset && !prop.CodeInspected && e.prevProposal != nil && e.prevProposal.CodeInspected {
+		prop.CodeInspected = true
+		if len(prop.InspectedRepos) == 0 && len(e.prevProposal.InspectedRepos) > 0 {
+			prop.InspectedRepos = append([]string(nil), e.prevProposal.InspectedRepos...)
+		}
+	}
 	propCopy := cloneSplitProposal(&prop)
 	nextItems := cloneSplitItems(prop.Items)
 	e.job.Proposal = propCopy
