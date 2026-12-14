@@ -55,10 +55,6 @@ jobs:
 
   build-macos:
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64, amd64]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -76,19 +72,20 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Build macOS DMG & portable (${{ matrix.arch }})
+      - name: Build macOS DMG & portable (arm64 + amd64)
         run: |
           chmod +x scripts/build-macos.sh
-          bash scripts/build-macos.sh "${{ steps.ver.outputs.version }}" "${{ matrix.arch }}"
+          bash scripts/build-macos.sh "${{ steps.ver.outputs.version }}" arm64
+          bash scripts/build-macos.sh "${{ steps.ver.outputs.version }}" amd64
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: starhelm-darwin-${{ matrix.arch }}
+          name: starhelm-darwin
           if-no-files-found: error
           path: |
-            dist/StarHelm-v*-darwin-${{ matrix.arch }}.dmg
-            dist/StarHelm-v*-darwin-${{ matrix.arch }}-portable.zip
+            dist/StarHelm-v*-darwin-*.dmg
+            dist/StarHelm-v*-darwin-*-portable.zip
 
   build-relay:
     runs-on: ubuntu-latest
@@ -227,6 +224,7 @@ jobs:
           path: dist/mobile-out/StarHelm-v*-android.apk
 
   build-mobile-ios:
+    needs: [build-macos]
     runs-on: macos-latest
     steps:
       - name: Checkout

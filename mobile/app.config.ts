@@ -5,7 +5,7 @@ import type { ExpoConfig, ConfigContext } from 'expo/config';
 const googleServicesPath = path.resolve(__dirname, 'google-services.json');
 const hasGoogleServices = fs.existsSync(googleServicesPath);
 
-const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.146';
+const mobileVersion = process.env.STARHELM_MOBILE_VERSION?.trim() || '0.1.147';
 const androidVersionCode = (() => {
   const parsed = Number.parseInt(process.env.STARHELM_ANDROID_VERSION_CODE || '', 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 1144;
