@@ -4273,7 +4273,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function getSmartPackKind(t) {
-    if (getTaskSplitOrigin(t)) return 'child';
+    if (isOwnTaskSplitChild(t)) return 'child';
     if (t?.splitReviewed) return 'skip';
     return 'unsplit';
   }
@@ -5172,7 +5172,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tk = tasks[i];
       if (!tk || !tk.id || tk.st === 'archived' || tk.st === 'cancelled') continue;
       const org = getTaskSplitOrigin(tk);
-      if (org && org.parentTaskId && org.parentTaskId !== tk.id) {
+      if (org && org.isOwnSplit !== false && org.parentTaskId && org.parentTaskId !== tk.id) {
         let list = cache.inferredChildrenByParent.get(org.parentTaskId);
         if (!list) {
           list = [];
@@ -5346,7 +5346,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const roleM = txt.match(/协作角色\*{0,2}[：:]\*{0,2}\s*([^\n]+)/);
           const reqName = String(t.sourceRequester || '').trim();
           const asgName = String(t.sourceAssignee || '').trim();
-          const selfSplit = Boolean(pTask?.id) || (reqName !== '' && asgName !== '' && reqName === asgName);
+          const myName = String(ui.snap?.yunxiaoUserName || '').trim();
+          const createdByMe = Boolean(
+            (reqName !== '' && asgName !== '' && reqName === asgName) ||
+            (reqName !== '' && myName !== '' && reqName === myName)
+          );
+          // Only treat a description-referenced child (`原需求：WTFP-xxxx`) as our own split when WE created it
+          // (or requester is unknown while parent exists locally). Colleague-created subtasks (e.g. App lead -> Backend)
+          // must keep isOwnSplit=false so they stay in 「未拆」 and never falsely mark our untouched parent as 「已拆」!
+          const selfSplit = createdByMe || (reqName === '' && Boolean(pTask?.id));
           hit = {
             parentTaskId: pTask?.id || '',
             parentTitle: pTask?.title || cleanTitle,
@@ -5670,13 +5678,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const subCnt = Array.isArray(t.subtasks) ? t.subtasks.length : 0;
       const splitOrigin = getTaskSplitOrigin(t);
       const splitProg = getTaskSplitProgress(t);
-      const splitBadgeHtml = splitOrigin
+      const splitBadgeHtml = splitOrigin && splitOrigin.isOwnSplit !== false
         ? `<span class="ri-split-badge is-child" title="${esc(`拆自原需求${splitOrigin.parentSerial ? ` ${splitOrigin.parentSerial}` : ''}${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}（通常无需重复拆单）`)}">子单</span>`
         : (splitProg.total > 0
             ? `<span class="ri-split-badge is-parent${splitProg.allDone ? ' is-ready' : ''}" title="${esc(splitProg.allDone ? `全部 ${splitProg.total} 条拆分子单已完成，可核对后完结父需求` : `已从该需求拆出 ${splitProg.total} 条子单（已完成 ${splitProg.done}/${splitProg.total}）`)}">${splitProg.allDone ? `✓ ${splitProg.done}/${splitProg.total}` : `已拆 ${splitProg.done}/${splitProg.total}`}</span>`
             : (t.splitReviewed
                 ? `<span class="ri-split-badge is-skip" title="${esc(t.splitReviewNote || '已标记不拆（仅本人开发 / 直接用原需求单）')}">不拆</span>`
-                : ''));
+                : (splitOrigin
+                    ? `<span class="ri-split-badge is-child" title="${esc(`由 ${t.sourceRequester || '同事'} 拆自原需求${splitOrigin.parentSerial ? ` ${splitOrigin.parentSerial}` : ''}${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}，可在拆单台按本团队分工继续拆单`)}">协作子单</span>`
+                    : '')));
       const schedTimeLabel = t.scheduledDispatchAt ? fmtCompactScheduleTime(t.scheduledDispatchAt) : '';
       const wakeTimeLabel = t.st === 'shelved' && t.shelvedUntil ? fmtCompactScheduleTime(t.shelvedUntil) : '';
       const curYearPrefix = `${nowDate.getFullYear()}-`;
