@@ -2359,6 +2359,38 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		parsedInit := sources.ParseDingTalkFromDida(cat, title, body, []string{"钉钉待办"}, nil)
 		dueStr := sources.NormalizeDingTalkDueAt(dec.Due, eventTime)
 
+		// Post-triage cross-device re-check: while our AI triage was running (~10-25s), another StarHelm
+		// device may have already created the Dida365 task and our 15s Dida sync may have imported it into SQLite.
+		// Re-check local SQLite right before saving so we never create a second duplicate row!
+		if meta.MsgID != "" && w.alreadyProcessedForKind(ctx, meta.CID, meta.MsgID, kind) {
+			commitDone()
+			w.appendLog(domain.DingTalkIntakeLog{
+				Time: nowStr, Channel: ch, Sender: sender, Action: "skip",
+				Summary: fmt.Sprintf("跨设备去重：已存在同锚点待办，跳过重复创建「%s」", title), Engine: engine,
+			})
+			return false, false
+		}
+		probeTask := domain.Task{
+			Source:          domain.SourceDingTalkDida,
+			ExternalID:      extID,
+			DingTalkAnchor:  extID,
+			SourceRequester: sender,
+			SourceChannel:   ch,
+			SourceCreatedAt: eventTime.Local().Format("01-02 15:04"),
+			Title:           title,
+			Description:     body,
+			CreatedAt:       eventTime.UTC(),
+		}
+		freshOpen, _ := w.tasksForCID(ctx, meta.CID, meta.ConvName)
+		if dupExisting, dupReason := sources.FindCrossDeviceDingTalkMatch(probeTask, freshOpen); dupExisting != nil {
+			commitDone()
+			w.appendLog(domain.DingTalkIntakeLog{
+				Time: nowStr, Channel: ch, Sender: sender, Action: "skip",
+				Summary: fmt.Sprintf("跨设备去重(%s)：复用已有待办「%s」", dupReason, dupExisting.Title), Engine: engine,
+			})
+			return false, false
+		}
+
 		// Collect ALL media/file/video items from trigger message AND ONLY the selected relevant context messages (canonical-key deduped!)
 		var createMediaItems []dingTalkMediaDownloadItem
 		seenRes := map[string]bool{}
@@ -2452,6 +2484,47 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 				rCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
 				if created, err := w.sched.syncer.CreateRemoteTask(rCtx, cfgCopy, "dida365", taskCopy); err == nil && created.ExternalID != "" {
+					// If Dida365 sync already imported a peer-created row with this exact ExternalID while our async mirror ran,
+					// merge our richer local DingTalk metadata into that row and drop the temporary duplicate local row.
+					if peerRow, _ := w.sched.store.FindByExternalID(rCtx, domain.SourceDingTalkDida, created.ExternalID); peerRow != nil && peerRow.ID != taskCopy.ID {
+						localLatest, _ := w.sched.store.GetTask(rCtx, taskCopy.ID)
+						_, _ = w.sched.store.UpdateTask(rCtx, peerRow.ID, func(cur *domain.Task) (bool, error) {
+							changed := false
+							src := taskCopy
+							if localLatest != nil {
+								src = *localLatest
+							}
+							if cur.DingTalkConvType == "" && src.DingTalkConvType != "" {
+								cur.DingTalkConvType = src.DingTalkConvType
+								changed = true
+							}
+							if cur.DingTalkSenderID == "" && src.DingTalkSenderID != "" {
+								cur.DingTalkSenderID = src.DingTalkSenderID
+								changed = true
+							}
+							if cur.DingTalkAnchor == "" && src.DingTalkAnchor != "" {
+								cur.DingTalkAnchor = src.DingTalkAnchor
+								changed = true
+							}
+							if len(src.SourceMedia) > 0 {
+								merged := sources.MergeSourceMedia(cur.SourceMedia, src.SourceMedia)
+								if len(merged) != len(cur.SourceMedia) {
+									cur.SourceMedia = merged
+									changed = true
+								}
+							}
+							return changed, nil
+						})
+						_, _, _ = w.sched.store.DeleteTask(rCtx, taskCopy.ID, false, func(cur *domain.Task) error {
+							if cur.Status != domain.StatusInbox || len(cur.SplitChildren) > 0 || cur.ActiveCheckpoint != nil || len(cur.Steps) > 0 || strings.TrimSpace(cur.SessionID) != "" {
+								return fmt.Errorf("local task became active")
+							}
+							return nil
+						})
+						w.sched.refreshTrayBadge(rCtx)
+						w.sched.emit("state:changed", nil)
+						return
+					}
 					_, _ = w.sched.store.UpdateTask(rCtx, taskCopy.ID, func(cur *domain.Task) (bool, error) {
 						cur.ExternalID = created.ExternalID
 						cur.SourceProjectID = created.SourceProjectID

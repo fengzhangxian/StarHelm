@@ -207,6 +207,11 @@
     splitMembersSearch: '',
     splitMembersRoleFilter: 'all',
     splitMembersIncompleteIdx: -1,
+    splitHandoffOpen: false,
+    splitHandoffAssigneeId: '',
+    splitHandoffAssigneeName: '',
+    splitHandoffSearch: '',
+    splitHandoffNote: '',
     splitPendingRemoteRefresh: false,
     splitProjectRuleKey: '',
     splitProjectRulesDraft: '',
@@ -2474,6 +2479,91 @@
     if (resetBtn) resetBtn.style.display = isCustom ? '' : 'none';
   }
 
+  function buildSplitHandoffCandidates() {
+    const prop = S.splitProposal || {};
+    const snapMembers = Array.isArray(prop.members) ? prop.members : [];
+    const profiles = Array.isArray(prop.splitMemberProfiles) && prop.splitMemberProfiles.length
+      ? prop.splitMemberProfiles
+      : (Array.isArray(getSnap()?.settings?.splitMemberProfiles) ? getSnap().settings.splitMemberProfiles : []);
+    const curUID = String(prop.currentUserId || '').trim().toLowerCase();
+    const curUName = String(prop.currentUserName || '').trim().toLowerCase();
+    const yxById = new Map();
+    const yxByName = new Map();
+    for (const m of snapMembers) {
+      const mid = String(m?.id || '').trim();
+      const mnm = String(m?.name || '').trim();
+      if (mid) yxById.set(mid.toLowerCase(), m);
+      if (mnm && !yxByName.has(mnm.toLowerCase())) yxByName.set(mnm.toLowerCase(), m);
+    }
+    const out = [];
+    const seen = new Set();
+    const addCandidate = (id, name, hint, isProfile) => {
+      const cid = String(id || '').trim();
+      const cnm = String(name || '').trim();
+      if (!cid && !cnm) return;
+      if ((curUID && cid.toLowerCase() === curUID) || (curUName && cnm.toLowerCase() === curUName)) return;
+      const key = (cid || ('name:' + cnm)).toLowerCase();
+      const nameKey = cnm ? ('name:' + cnm.toLowerCase()) : '';
+      if (seen.has(key) || (nameKey && seen.has(nameKey))) return;
+      seen.add(key);
+      if (nameKey) seen.add(nameKey);
+      out.push({ id: cid, name: cnm || cid, hint: String(hint || '').trim(), isProfile: Boolean(isProfile) });
+    };
+    for (const mp of profiles) {
+      const mid = String(mp?.id || '').trim();
+      const mnm = String(mp?.name || '').trim();
+      const yxMatch = (mid && yxById.get(mid.toLowerCase())) || (mnm && yxByName.get(mnm.toLowerCase()));
+      addCandidate(yxMatch?.id || mid, yxMatch?.name || mnm, mp?.responsibility || '', true);
+    }
+    for (const m of snapMembers) {
+      addCandidate(m?.id, m?.name, m?.role || '', false);
+    }
+    return out;
+  }
+
+  function renderSplitHandoffListInnerHtml() {
+    const cands = buildSplitHandoffCandidates();
+    const q = String(S.splitHandoffSearch || '').trim().toLowerCase();
+    const filtered = q ? cands.filter(c => `${c.name} ${c.hint}`.toLowerCase().includes(q)) : cands;
+    if (!filtered.length) {
+      return `<div class="sm-muted" style="font-size:11.5px;padding:10px 6px;text-align:center">${cands.length ? '无匹配成员' : '暂无可选云效成员，请先同步云效项目成员'}</div>`;
+    }
+    const selId = String(S.splitHandoffAssigneeId || '').trim().toLowerCase();
+    const selName = String(S.splitHandoffAssigneeName || '').trim().toLowerCase();
+    return filtered.map(c => {
+      const isSel = (selId && c.id && c.id.toLowerCase() === selId) || (!selId && selName && c.name.toLowerCase() === selName);
+      return `<button type="button" class="sm-split-handoff-item${isSel ? ' is-selected' : ''}" data-sm-split-handoff-pick="1" data-sm-handoff-id="${esc(c.id)}" data-sm-handoff-name="${esc(c.name)}">
+        <span class="sm-split-handoff-item-top">
+          <strong>${esc(c.name)}</strong>
+          ${c.isProfile ? '<span class="sm-split-handoff-tag">分工成员</span>' : ''}
+        </span>
+        ${c.hint ? `<span class="sm-split-handoff-hint">${esc(c.hint)}</span>` : ''}
+      </button>`;
+    }).join('');
+  }
+
+  function renderSplitHandoffPopoverHtml(closeAfter) {
+    if (!S.splitHandoffOpen) return '';
+    const cands = buildSplitHandoffCandidates();
+    const selName = String(S.splitHandoffAssigneeName || '').trim();
+    const selId = String(S.splitHandoffAssigneeId || '').trim();
+    const canConfirm = Boolean(selId || selName);
+    return `
+      <div class="sm-split-handoff-pop" id="smSplitHandoffPop" role="dialog" aria-label="不拆并转派">
+        <div class="sm-split-handoff-hd">
+          <strong>不拆并转派原单</strong>
+          <button type="button" class="icon-btn" data-sm-split-handoff-close="1" aria-label="关闭">${SM_ICONS.close}</button>
+        </div>
+        ${cands.length > 5 ? `<input type="text" class="native-input sm-split-handoff-search" data-sm-split-handoff-search="1" value="${esc(S.splitHandoffSearch || '')}" placeholder="搜索成员姓名或分工…" />` : ''}
+        <div class="sm-split-handoff-list" id="smSplitHandoffList">${renderSplitHandoffListInnerHtml()}</div>
+        <input type="text" class="native-input sm-split-handoff-note" data-sm-split-handoff-note="1" value="${esc(S.splitHandoffNote || '')}" placeholder="附言（可选，同步写入云效评论）" />
+        <div class="sm-split-handoff-ft">
+          <button type="button" class="btn sm-mini-btn" data-sm-split-handoff-close="1">取消</button>
+          <button type="button" class="btn primary sm-mini-btn" id="smSplitHandoffConfirmBtn" data-sm-split-handoff-confirm="1"${closeAfter ? ' data-sm-close-after="1"' : ''}${canConfirm ? '' : ' disabled'}>${canConfirm ? `转派给 ${esc(selName || selId)}` : '请选择成员'}</button>
+        </div>
+      </div>`;
+  }
+
   function autoSizeSplitTextarea(el) {
     if (!el || el.tagName !== 'TEXTAREA') return;
     const isPrompt = el.matches('[data-sm-split-extra-prompt]');
@@ -2911,15 +3001,25 @@
       resultsHtml = `${splitErrBanner}<div class="sm-empty sm-split-ready-empty"><span>暂无拆单方案</span><button type="button" class="sm-split-role-clear" data-sm-split-add="1" style="margin-left:8px;color:var(--accent-hi,var(--accent))">+ 手动添加</button></div>`;
     } else {
       const isSelfOnlyProposal = isReqMode && S.splitItems.length > 0 && S.splitItems.every(it => it.ownerScope === 'self');
+      const isSingleColleagueProposal = isReqMode && t?.source === 'yunxiao' && S.splitItems.length === 1 && S.splitItems[0].ownerScope === 'other' && Boolean(String(S.splitItems[0].assigneeName || S.splitItems[0].assigneeId || '').trim());
+      const singleColleagueId = isSingleColleagueProposal ? String(S.splitItems[0].assigneeId || '') : '';
+      const singleColleagueName = isSingleColleagueProposal ? String(S.splitItems[0].assigneeName || S.splitItems[0].assigneeId || '') : '';
       const origItemLbl = isNonYxTask ? '原任务' : '原需求单';
-      const selfOnlyBanner = !isSplitChild && isSelfOnlyProposal && totalSplitCnt === 0
+      const selfOnlyBanner = !isSplitChild && totalSplitCnt === 0 && isSelfOnlyProposal
         ? `<div class="sm-split-selfonly-bar">
             <div class="sm-split-selfonly-txt">
               <strong>✦ 仅本人开发，推荐直接用${origItemLbl}推进</strong>
             </div>
             <button type="button" class="btn sm-mini-btn sm-tpl-enable-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="AI分析仅本人开发，直接用${origItemLbl}" data-sm-close-after="1">${SM_ICONS.check}<span>标为不拆</span></button>
           </div>`
-        : '';
+        : (!isSplitChild && totalSplitCnt === 0 && isSingleColleagueProposal
+          ? `<div class="sm-split-selfonly-bar is-handoff">
+              <div class="sm-split-selfonly-txt">
+                <strong>✦ 仅需 ${esc(singleColleagueName)} 独立负责，可直接转派原单</strong>
+              </div>
+              <button type="button" class="btn sm-mini-btn sm-tpl-enable-btn" data-sm-split-handoff-direct="1" data-sm-handoff-id="${esc(singleColleagueId)}" data-sm-handoff-name="${esc(singleColleagueName)}" data-sm-close-after="1">${SM_ICONS.check}<span>不拆并转派给 ${esc(singleColleagueName)}</span></button>
+            </div>`
+          : '');
 
       const auditWarningsHtml = Array.isArray(prop?.warnings) && prop.warnings.length
         ? `<div class="sm-split-audit-strip">${prop.warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>`
@@ -3228,7 +3328,8 @@
         </div>
       </div>
       <div class="modal-body sm-split-modal-body">${bodyHtml}</div>
-      <div class="modal-ft">
+      <div class="modal-ft" style="position:relative">
+        ${renderSplitHandoffPopoverHtml(true)}
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
           <button type="button" class="btn sm-mini-btn" data-sm-split-add="1" title="手动新增一条子任务"${isJobBusy ? ' disabled' : ''}>+ 子任务</button>
           <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
@@ -3238,7 +3339,7 @@
             ? (t?.splitReviewed
                 ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1"${isJobBusy ? ' disabled' : ''} title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
                 : (!isSplitChild
-                    ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`
+                    ? `${t?.source === 'yunxiao' ? `<button type="button" class="btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>不拆并转派</span></button>` : ''}<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`
                     : ''))
             : ''}
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
@@ -3491,6 +3592,7 @@
       S.splitRulesOpen = false;
       S.splitRolesManageOpen = false;
       S.splitMembersOpen = false;
+      S.splitHandoffOpen = false;
       S.splitError = '';
     } else {
       S.splitMode = 'requirement';
@@ -3519,6 +3621,7 @@
       S.splitRulesOpen = false;
       S.splitRolesManageOpen = false;
       S.splitMembersOpen = false;
+      S.splitHandoffOpen = false;
       S.splitFiles = (Array.isArray(t?.attachments) ? t.attachments : [])
         .filter(a => a && a.storedPath)
         .slice(0, 12)
@@ -4118,7 +4221,8 @@
           </div>
         </div>
         <div class="sm-swb-right-body">${bodyHtml}</div>
-        <div class="sm-swb-right-ft">
+        <div class="sm-swb-right-ft" style="position:relative">
+          ${renderSplitHandoffPopoverHtml(false)}
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
             <button type="button" class="btn sm-mini-btn" data-sm-split-add="1" title="手动新增一条子任务"${isJobBusy ? ' disabled' : ''}>+ 子任务</button>
             <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
@@ -4128,7 +4232,7 @@
               ? (curTask?.splitReviewed
                   ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.undo}<span>取消不拆</span></button>`
                   : (!isSplitChild
-                      ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.check}<span>不拆</span></button>`
+                      ? `${curTask?.source === 'yunxiao' ? `<button type="button" class="btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>不拆并转派</span></button>` : ''}<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.check}<span>不拆</span></button>`
                       : ''))
               : ''}
             <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${isJobBusy || !stats.validCount ? ' disabled' : ''}>${curJob?.status === 'applying' ? '建单中…' : (stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`)}</button>
@@ -6474,6 +6578,86 @@
       }
       return;
     }
+    const splitHandoffToggle = target.closest('[data-sm-split-handoff-toggle]');
+    if (splitHandoffToggle) {
+      if (S.splitHandoffOpen) {
+        S.splitHandoffOpen = false;
+      } else {
+        S.splitHandoffOpen = true;
+        S.splitHandoffSearch = '';
+        S.splitHandoffNote = '';
+        // Pre-select the single recommended colleague if AI proposed 1 non-self item.
+        if (S.splitItems.length === 1 && S.splitItems[0].ownerScope === 'other' && (S.splitItems[0].assigneeId || S.splitItems[0].assigneeName)) {
+          S.splitHandoffAssigneeId = String(S.splitItems[0].assigneeId || '');
+          S.splitHandoffAssigneeName = String(S.splitItems[0].assigneeName || '');
+        } else {
+          S.splitHandoffAssigneeId = '';
+          S.splitHandoffAssigneeName = '';
+        }
+      }
+      renderActiveSplitHost();
+      if (S.splitHandoffOpen) {
+        setTimeout(() => document.querySelector('#smSplitHandoffPop input')?.focus(), 20);
+      }
+      return;
+    }
+    if (target.closest('[data-sm-split-handoff-close]')) {
+      S.splitHandoffOpen = false;
+      renderActiveSplitHost();
+      return;
+    }
+    const splitHandoffPick = target.closest('[data-sm-split-handoff-pick]');
+    if (splitHandoffPick) {
+      S.splitHandoffAssigneeId = String(splitHandoffPick.dataset.smHandoffId || '');
+      S.splitHandoffAssigneeName = String(splitHandoffPick.dataset.smHandoffName || '');
+      const listEl = $('#smSplitHandoffList');
+      if (listEl) listEl.innerHTML = renderSplitHandoffListInnerHtml();
+      const confirmBtn = $('#smSplitHandoffConfirmBtn');
+      if (confirmBtn) {
+        const lbl = S.splitHandoffAssigneeName || S.splitHandoffAssigneeId;
+        confirmBtn.disabled = !lbl;
+        confirmBtn.textContent = lbl ? `转派给 ${lbl}` : '请选择成员';
+      }
+      return;
+    }
+    const splitHandoffExec = target.closest('[data-sm-split-handoff-confirm], [data-sm-split-handoff-direct]');
+    if (splitHandoffExec) {
+      const tid = S.splitTaskId;
+      const isDirect = Boolean(splitHandoffExec.dataset.smSplitHandoffDirect);
+      const assigneeId = isDirect ? String(splitHandoffExec.dataset.smHandoffId || '') : String(S.splitHandoffAssigneeId || '');
+      const assigneeName = isDirect ? String(splitHandoffExec.dataset.smHandoffName || '') : String(S.splitHandoffAssigneeName || '');
+      const note = isDirect ? '' : String(S.splitHandoffNote || '').trim();
+      const closeAfter = splitHandoffExec.dataset.smCloseAfter === '1';
+      if (!tid || (!assigneeId && !assigneeName)) {
+        toast('请先选择要转派的负责人', 'warn');
+        return;
+      }
+      await runGuarded('sm:splitHandoff:' + tid, splitHandoffExec, async () => {
+        try {
+          const res = await callBackend('handoffTaskWithoutSplit', { taskId: tid, assigneeId, assigneeName, note });
+          S.splitHandoffOpen = false;
+          S.splitHandoffNote = '';
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          core?.refreshTaskReqModal?.(true);
+          if (closeAfter) closeTaskSplitModal();
+          if (core?.ui?.activePanel === 'split' && tid === S.splitTaskId) {
+            delete S.splitDrafts[tid];
+            S.splitItems = [];
+            advanceToNextSplitTask(tid);
+          } else if (core?.ui?.activePanel === 'split') {
+            renderSplitWorkbenchPanel($('#mainStage'));
+          }
+          if (res?.warning) {
+            toast(res.warning, 'warn');
+          } else {
+            toast(`已标记「不拆」并转派给 ${assigneeName || assigneeId}`);
+          }
+        } catch (err) {
+          toast('不拆并转派失败：' + errMsg(err), 'warn');
+        }
+      }, '转派中…');
+      return;
+    }
     const splitReviewedBtn = target.closest('[data-sm-split-reviewed]');
     if (splitReviewedBtn) {
       const tid = splitReviewedBtn.dataset.smSplitReviewed;
@@ -6722,6 +6906,7 @@
       if (S.splitRolesManageOpen) {
         S.splitRulesOpen = false;
         S.splitMembersOpen = false;
+      S.splitHandoffOpen = false;
         S.splitRolesDraft = getSplitRoleOptions().map(r => ({
           id: r.value,
           label: r.label,
@@ -6890,6 +7075,7 @@
         S.splitRolesManageOpen = false;
         S.splitRoleTonePopIdx = -1;
         S.splitMembersOpen = false;
+      S.splitHandoffOpen = false;
       }
       renderTaskSplitModal();
       return;
@@ -6915,6 +7101,7 @@
     }
     if (target.closest('[data-sm-split-members-close]')) {
       S.splitMembersOpen = false;
+      S.splitHandoffOpen = false;
       S.splitMembersIncompleteIdx = -1;
       renderTaskSplitModal();
       return;
@@ -7074,6 +7261,7 @@
           const savedList = Array.isArray(res?.splitMemberProfiles) ? res.splitMemberProfiles : cleaned;
           if (S.splitProposal) S.splitProposal.splitMemberProfiles = savedList;
           S.splitMembersOpen = false;
+      S.splitHandoffOpen = false;
           S.splitMembersIncompleteIdx = -1;
           if (res?.snapshot?.settings) {
             S.splitMetaSnapSig = JSON.stringify({
@@ -8133,6 +8321,17 @@
       if (S.splitRolesDraft?.[rIdx]) {
         S.splitRolesDraft[rIdx].label = t.value;
       }
+      return;
+    }
+    if (t.matches('[data-sm-split-handoff-search]')) {
+      if (e.isComposing || S.imeComposing) return;
+      S.splitHandoffSearch = t.value;
+      const listEl = $('#smSplitHandoffList');
+      if (listEl) listEl.innerHTML = renderSplitHandoffListInnerHtml();
+      return;
+    }
+    if (t.matches('[data-sm-split-handoff-note]')) {
+      S.splitHandoffNote = t.value;
       return;
     }
     if (t.matches('[data-sm-split-member-search]')) {

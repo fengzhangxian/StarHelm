@@ -639,6 +639,11 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 	seen := map[string]bool{}
 	var newlyAdded []domain.Task
 	nowSync := time.Now().UTC()
+	if a.ID() == "dida365" {
+		var dedupMutated int
+		res.Tasks, dedupMutated = s.reconcileCrossDeviceDingTalkDuplicates(ctx, fetchCtx, cfg, a, res.Tasks)
+		mutatedCount += dedupMutated
+	}
 	for _, incoming := range res.Tasks {
 		extID := strings.TrimSpace(incoming.ExternalID)
 		seen[incoming.ExternalID] = true
@@ -846,6 +851,239 @@ func isExplicitReopenSourceStatus(name, id string) bool {
 		strings.Contains(n, "reopen")
 }
 
+// canSafelyDropDuplicateTask reports whether a losing duplicate task has no local agent execution,
+// checkpoints, split children, or workspace work that would be lost by merging it into the canonical winner.
+func canSafelyDropDuplicateTask(t *domain.Task) bool {
+	if t == nil {
+		return true
+	}
+	// Only auto-drop untouched inbox duplicates; never drop tasks the user has already started, reviewed, or closed.
+	if t.Status != domain.StatusInbox {
+		return false
+	}
+	if len(t.SplitChildren) > 0 || len(t.Subtasks) > 0 || t.ActiveCheckpoint != nil || len(t.Steps) > 0 || strings.TrimSpace(t.SessionID) != "" {
+		return false
+	}
+	return true
+}
+
+func mergeRichLocalTaskFields(dst *domain.Task, src domain.Task) bool {
+	changed := false
+	if dst.DingTalkConvType == "" && src.DingTalkConvType != "" {
+		dst.DingTalkConvType = src.DingTalkConvType
+		changed = true
+	}
+	if dst.DingTalkSenderID == "" && src.DingTalkSenderID != "" {
+		dst.DingTalkSenderID = src.DingTalkSenderID
+		changed = true
+	}
+	if dst.DingTalkAnchor == "" && src.DingTalkAnchor != "" {
+		dst.DingTalkAnchor = src.DingTalkAnchor
+		changed = true
+	}
+	if !dst.Pinned && src.Pinned {
+		dst.Pinned = true
+		changed = true
+	}
+	if len(src.SourceMedia) > 0 {
+		mergedMedia := MergeSourceMedia(dst.SourceMedia, src.SourceMedia)
+		if len(mergedMedia) != len(dst.SourceMedia) {
+			dst.SourceMedia = mergedMedia
+			changed = true
+		}
+	}
+	if len(src.Comments) > 0 {
+		existingSet := map[string]bool{}
+		for _, c := range dst.Comments {
+			if c.SourceMsgID != "" {
+				existingSet["msg:"+c.SourceMsgID] = true
+			}
+			existingSet["txt:"+strings.TrimSpace(c.Content)] = true
+		}
+		for _, c := range src.Comments {
+			if c.SourceMsgID != "" && existingSet["msg:"+c.SourceMsgID] {
+				continue
+			}
+			if existingSet["txt:"+strings.TrimSpace(c.Content)] {
+				continue
+			}
+			dst.Comments = append(dst.Comments, c)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// reconcileCrossDeviceDingTalkDuplicates deduplicates open DingTalk-origin tasks returned from Dida365
+// when two StarHelm devices simultaneously created Dida tasks for the same message or tight 90s burst.
+// Every device independently elects the lexicographically smallest ExternalID (earliest Dida ObjectId)
+// as the canonical winner so all devices converge cleanly without ever deleting the winner.
+func (s *Syncer) reconcileCrossDeviceDingTalkDuplicates(
+	ctx context.Context,
+	fetchCtx context.Context,
+	cfg domain.AppSettings,
+	a SourceAdapter,
+	tasks []domain.Task,
+) ([]domain.Task, int) {
+	if len(tasks) < 2 {
+		return tasks, 0
+	}
+	dtIndices := make([]int, 0, len(tasks))
+	for i := range tasks {
+		if tasks[i].Source == domain.SourceDingTalkDida && tasks[i].Status == domain.StatusInbox && strings.TrimSpace(tasks[i].ExternalID) != "" {
+			dtIndices = append(dtIndices, i)
+		}
+	}
+	if len(dtIndices) < 2 {
+		return tasks, 0
+	}
+	// Union-Find over duplicate pairs within this Dida365 open batch.
+	parent := make([]int, len(dtIndices))
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(x, y int) {
+		rx, ry := find(x), find(y)
+		if rx != ry {
+			if CrossDeviceCanonicalExternalIDLess(tasks[dtIndices[ry]].ExternalID, tasks[dtIndices[rx]].ExternalID) {
+				parent[rx] = ry
+			} else {
+				parent[ry] = rx
+			}
+		}
+	}
+	for i := 0; i < len(dtIndices); i++ {
+		for j := i + 1; j < len(dtIndices); j++ {
+			if isDup, _ := IsCrossDeviceDingTalkDuplicate(tasks[dtIndices[i]], tasks[dtIndices[j]]); isDup {
+				union(i, j)
+			}
+		}
+	}
+
+	clusters := map[int][]int{}
+	for i := range dtIndices {
+		root := find(i)
+		clusters[root] = append(clusters[root], dtIndices[i])
+	}
+
+	loserToWinner := map[int]int{}
+	for _, idxs := range clusters {
+		if len(idxs) < 2 {
+			continue
+		}
+		// Pick the globally deterministic canonical winner: smallest Dida ExternalID (earliest Mongo ObjectId).
+		winnerIdx := idxs[0]
+		for _, idx := range idxs[1:] {
+			if CrossDeviceCanonicalExternalIDLess(tasks[idx].ExternalID, tasks[winnerIdx].ExternalID) {
+				winnerIdx = idx
+			}
+		}
+		for _, idx := range idxs {
+			if idx != winnerIdx {
+				loserToWinner[idx] = winnerIdx
+			}
+		}
+	}
+	if len(loserToWinner) == 0 {
+		return tasks, 0
+	}
+
+	// Pre-pass: carry any remote media from losing Dida duplicates onto the winner before building kept slice.
+	for loserIdx, winnerIdx := range loserToWinner {
+		if len(tasks[loserIdx].SourceMedia) > 0 {
+			tasks[winnerIdx].SourceMedia = MergeSourceMedia(tasks[winnerIdx].SourceMedia, tasks[loserIdx].SourceMedia)
+		}
+	}
+
+	mutated := 0
+	kept := make([]domain.Task, 0, len(tasks)-len(loserToWinner))
+	type remoteDeleteJob struct {
+		loser  domain.Task
+		winner domain.Task
+	}
+	var remoteDeletes []remoteDeleteJob
+
+	for i, t := range tasks {
+		winnerIdx, isLoser := loserToWinner[i]
+		if !isLoser {
+			kept = append(kept, t)
+			continue
+		}
+		winner := tasks[winnerIdx]
+
+		// Reconcile local SQLite state for this loser/winner pair safely.
+		loserLocal, _ := s.store.FindByExternalID(ctx, domain.SourceDingTalkDida, t.ExternalID)
+		winnerLocal, _ := s.store.FindByExternalID(ctx, domain.SourceDingTalkDida, winner.ExternalID)
+
+		if loserLocal != nil && !canSafelyDropDuplicateTask(loserLocal) {
+			// User is already actively running an agent or split workflow on the loser locally -> keep it untouched!
+			kept = append(kept, t)
+			continue
+		}
+
+		if loserLocal != nil && winnerLocal == nil {
+			// Seamlessly rebind our local dt_* row from loser ExternalID -> canonical winner ExternalID!
+			rebound, rErr := s.store.UpdateTask(ctx, loserLocal.ID, func(cur *domain.Task) (bool, error) {
+				cur.ExternalID = winner.ExternalID
+				if winner.SourceProjectID != "" {
+					cur.SourceProjectID = winner.SourceProjectID
+				}
+				if winner.SourceURL != "" {
+					cur.SourceURL = winner.SourceURL
+				}
+				return true, nil
+			})
+			if rErr == nil && rebound != nil {
+				mutated++
+				remoteDeletes = append(remoteDeletes, remoteDeleteJob{loser: t, winner: winner})
+				continue
+			}
+			// If unique race occurred (winnerLocal inserted concurrently), reload winnerLocal and fall through.
+			winnerLocal, _ = s.store.FindByExternalID(ctx, domain.SourceDingTalkDida, winner.ExternalID)
+		}
+
+		if loserLocal != nil && winnerLocal != nil && loserLocal.ID != winnerLocal.ID {
+			loserSnap := *loserLocal
+			_, _, delErr := s.store.DeleteTask(ctx, loserLocal.ID, true, func(latest *domain.Task) error {
+				if !canSafelyDropDuplicateTask(latest) {
+					return errors.New("task became active")
+				}
+				return nil
+			})
+			if delErr != nil {
+				kept = append(kept, t)
+				continue
+			}
+			_, _ = s.store.UpdateTask(ctx, winnerLocal.ID, func(cur *domain.Task) (bool, error) {
+				return mergeRichLocalTaskFields(cur, loserSnap), nil
+			})
+			mutated++
+		}
+		remoteDeletes = append(remoteDeletes, remoteDeleteJob{loser: t, winner: winner})
+	}
+
+	// Best-effort cleanup of duplicate losing tasks on Dida365 when two-way sync is enabled.
+	if cfg.DidaTwoWaySync && len(remoteDeletes) > 0 {
+		if del, ok := a.(RemoteTaskDeleter); ok {
+			for _, job := range remoteDeletes {
+				dCtx, cancel := context.WithTimeout(fetchCtx, 6*time.Second)
+				_ = del.DeleteRemoteTask(dCtx, cfg, job.loser)
+				cancel()
+			}
+		}
+	}
+
+	return kept, mutated
+}
+
 func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, domain.Task, error) {
 	created, _, saved, err := s.upsertIncomingDetailed(ctx, inc)
 	return created, saved, err
@@ -863,6 +1101,46 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 				return false, false, domain.Task{}, nil
 			}
 		}
+		// Cross-device / async-mirror rebind guard: before inserting a new `tsk_*` DingTalk task from Dida365,
+		// check whether a local open DingTalk task already represents this exact message anchor or 90s burst
+		// (for example, created locally seconds ago while Dida365 mirroring was in flight).
+		if inc.Source == domain.SourceDingTalkDida && strings.TrimSpace(inc.DingTalkAnchor) != "" && !strings.HasPrefix(strings.TrimSpace(inc.ExternalID), "dingtalk:") {
+			if localAll, lErr := s.store.ListTasksLight(ctx); lErr == nil {
+				var openLocalDT []domain.Task
+				for _, lt := range localAll {
+					if lt.Source != domain.SourceDingTalkDida {
+						continue
+					}
+					if lt.Status == domain.StatusArchived || lt.Status == domain.StatusCancelled {
+						continue
+					}
+					openLocalDT = append(openLocalDT, lt)
+				}
+				if matched, _ := FindCrossDeviceDingTalkMatch(inc, openLocalDT); matched != nil {
+					if strings.HasPrefix(strings.TrimSpace(matched.ExternalID), "dingtalk:") {
+						// Local dt_* task hasn't received its Dida365 externalId yet -> bind it directly!
+						if rebound, rErr := s.store.UpdateTask(ctx, matched.ID, func(cur *domain.Task) (bool, error) {
+							cur.ExternalID = inc.ExternalID
+							if inc.SourceProjectID != "" {
+								cur.SourceProjectID = inc.SourceProjectID
+							}
+							if inc.SourceURL != "" {
+								cur.SourceURL = inc.SourceURL
+							}
+							return true, nil
+						}); rErr == nil && rebound != nil {
+							existing = rebound
+						}
+					} else if CrossDeviceCanonicalExternalIDLess(matched.ExternalID, inc.ExternalID) {
+						// Local task already holds an earlier canonical Dida ExternalID for this same message/burst;
+						// suppress creating a duplicate local row (remote cleanup handled in reconcile pass).
+						return false, false, *matched, nil
+					}
+				}
+			}
+		}
+	}
+	if existing == nil {
 		if inc.ID == "" {
 			inc.ID = "tsk_" + uuid.NewString()[:8]
 		}

@@ -1151,6 +1151,23 @@ func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettin
 		inp["timeZone"] = "Asia/Shanghai"
 		inp["isAllDay"] = (!startOK || startAllDay) && (!dueOK || dueAllDay)
 	}
+	// Cross-device pre-create guard: when mirroring a DingTalk-origin task to Dida365, first check if
+	// another StarHelm device already created a Dida365 task for the same message or tight burst within 90s.
+	// If found, bind directly to that remote task instead of creating a duplicate!
+	if task.Source == domain.SourceDingTalkDida && strings.TrimSpace(task.DingTalkAnchor) != "" {
+		credKey := mcpSessionCacheKey(ep, cfg.DidaToken, hdrs)
+		if existingRemote := d.findExistingRemoteDingTalkDuplicate(ctx, client, credKey, task); existingRemote != nil {
+			task.ExternalID = existingRemote.ExternalID
+			if existingRemote.SourceProjectID != "" {
+				task.SourceProjectID = existingRemote.SourceProjectID
+			}
+			task.Source = domain.SourceDingTalkDida
+			task.SourceURL = fmt.Sprintf("https://dida365.com/webapp/#p/%s/tasks/%s", task.SourceProjectID, task.ExternalID)
+			task.SourceStatusID = "undone"
+			task.SourceStatus = "未完成"
+			return task, nil
+		}
+	}
 	raw, err := client.CallTool(ctx, "create_task", map[string]any{
 		"task":            inp,
 		"client_timezone": "Asia/Shanghai",
@@ -1175,6 +1192,90 @@ func (d *DidaAdapter) CreateRemoteTask(ctx context.Context, cfg domain.AppSettin
 		task.SourceStatus = "未完成"
 	}
 	return task, nil
+}
+
+// findExistingRemoteDingTalkDuplicate performs a fast, bounded pre-create lookup on Dida365 to see whether
+// another StarHelm instance on another computer has already created a Dida365 task for the same DingTalk
+// message anchor or near-simultaneous conversation burst.
+func (d *DidaAdapter) findExistingRemoteDingTalkDuplicate(ctx context.Context, client *MCPClient, credKey string, localTask domain.Task) *domain.Task {
+	if d.activeCooldown(credKey, d.now()) != nil {
+		return nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var rawMaps []map[string]any
+	rawFiltered, err := client.CallTool(qCtx, "filter_tasks", map[string]any{
+		"filter": map[string]any{
+			"status": 0,
+			"tags":   []string{"钉钉待办"},
+		},
+		"client_timezone": "Asia/Shanghai",
+	})
+	if err == nil {
+		rawMaps = decodeJSONObjects(rawFiltered, "tasks", "items", "data")
+	} else {
+		if d.recordRateLimit(credKey, err) != nil {
+			return nil
+		}
+		if pid := strings.TrimSpace(localTask.SourceProjectID); pid != "" {
+			if rt, pErr := client.CallTool(qCtx, "get_project_with_undone_tasks", map[string]any{"project_id": pid}); pErr == nil {
+				for _, tm := range decodeJSONObjects(rt, "tasks", "items", "data") {
+					if strAny(tm["projectId"]) == "" {
+						tm["projectId"] = pid
+					}
+					rawMaps = append(rawMaps, tm)
+				}
+			}
+		}
+	}
+	if len(rawMaps) == 0 {
+		return nil
+	}
+	candidates := make([]domain.Task, 0, len(rawMaps))
+	for _, m := range rawMaps {
+		id := strAny(m["id"])
+		if id == "" || intAny(m["status"]) != 0 {
+			continue
+		}
+		pid := strAny(m["projectId"])
+		title := strAny(m["title"])
+		rawContent := strAny(m["content"])
+		rawDesc := strAny(m["desc"])
+		combined := strings.TrimSpace(rawContent + "\n" + rawDesc)
+		var tags []string
+		if arr, ok := m["tags"].([]any); ok {
+			for _, v := range arr {
+				if s := strAny(v); s != "" {
+					tags = append(tags, s)
+				}
+			}
+		}
+		parsed := ParseDingTalkFromDida(fallbackStr(strAny(m["projectName"]), localTask.SourceProject), title, combined, tags, nil)
+		if !parsed.IsDingTalk {
+			continue
+		}
+		var createdAt time.Time
+		if ts, ok := ParseDidaObjectIDTime(id); ok {
+			createdAt = ts
+		} else if ts, ok := ParseDingTalkTime(strAny(m["createdTime"])); ok {
+			createdAt = ts.UTC()
+		}
+		candidates = append(candidates, domain.Task{
+			Source:          domain.SourceDingTalkDida,
+			ExternalID:      id,
+			SourceProjectID: pid,
+			SourceRequester: parsed.Requester,
+			SourceChannel:   parsed.Channel,
+			SourceCreatedAt: parsed.CreatedAt,
+			DingTalkAnchor:  parsed.Anchor,
+			Title:           title,
+			Description:     fallbackStr(rawContent, rawDesc),
+			CreatedAt:       createdAt,
+		})
+	}
+	matched, _ := FindCrossDeviceDingTalkMatch(localTask, candidates)
+	return matched
 }
 
 // UpdateRemoteTask pushes title/description/startDate/dueDate/priority/tags/assignee/progress/status edits back to Dida365.
@@ -1355,6 +1456,30 @@ func (d *DidaAdapter) AddComment(ctx context.Context, cfg domain.AppSettings, ta
 	}
 	client := NewMCPClient(ep, cfg.DidaToken, 12*time.Second).WithHeaders(ParseCustomHeaders(cfg.DidaMCPHeaders))
 	clean := truncate(StripInternalStationTag(content), 1020)
+	// Cross-device progress/completion comment dedup: if another StarHelm device already posted an equivalent
+	// 【进展】/【完成】 note to this Dida365 task, skip duplicating it remotely.
+	if task.Source == domain.SourceDingTalkDida && (strings.HasPrefix(clean, "【进展】") || strings.HasPrefix(clean, "【完成】")) {
+		chkCtx, chkCancel := context.WithTimeout(ctx, 3*time.Second)
+		rawC, cErr := client.CallTool(chkCtx, "get_comment", map[string]any{
+			"project_id": task.SourceProjectID,
+			"task_id":    task.ExternalID,
+		})
+		chkCancel()
+		if cErr == nil {
+			for _, exTxt := range extractDidaComments(rawC) {
+				if DingTalkNoteSimilarity(exTxt, clean) >= 0.72 {
+					return domain.TaskComment{
+						ID:        fmt.Sprintf("dida_dup_%d", time.Now().UnixNano()),
+						Author:    "我",
+						Content:   clean,
+						CreatedAt: time.Now().Local().Format("01-02 15:04"),
+						Source:    "dida365",
+						IsMine:    true,
+					}, nil
+				}
+			}
+		}
+	}
 	raw, err := client.CallTool(ctx, "add_comment", map[string]any{
 		"project_id": task.SourceProjectID,
 		"task_id":    task.ExternalID,

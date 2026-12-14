@@ -3145,6 +3145,27 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": task, "snapshot": snap}, nil
 
+	case "handoffTaskWithoutSplit":
+		var p struct {
+			TaskID       string `json:"taskId"`
+			AssigneeID   string `json:"assigneeId"`
+			AssigneeName string `json:"assigneeName"`
+			Note         string `json:"note"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		task, warn, err := s.sched.HandoffTaskWithoutSplit(ctx, p.TaskID, p.AssigneeID, p.AssigneeName, p.Note)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		res := map[string]any{"task": task, "snapshot": snap}
+		if warn != "" {
+			res["warning"] = warn
+		}
+		return res, nil
+
 	case "adviseCheckpoint":
 		var p struct {
 			TaskID string `json:"taskId"`

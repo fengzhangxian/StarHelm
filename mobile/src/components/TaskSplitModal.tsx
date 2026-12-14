@@ -156,6 +156,7 @@ type PickerState =
   | { kind: 'project' }
   | { kind: 'manage_roles' }
   | { kind: 'manage_members' }
+  | { kind: 'handoff' }
   | { kind: 'more_actions' };
 
 function formatSprintBadge(status?: string): string {
@@ -230,6 +231,10 @@ function TaskSplitModalInner({
   // Per-item Yunxiao preview panel open/tab state
   const [yxPreviewState, setYxPreviewState] = useState<Record<number, { open: boolean; tab: 'preview' | 'edit' }>>({});
   const [picker, setPicker] = useState<PickerState>(null);
+  const [handoffAssigneeId, setHandoffAssigneeId] = useState('');
+  const [handoffAssigneeName, setHandoffAssigneeName] = useState('');
+  const [handoffSearch, setHandoffSearch] = useState('');
+  const [handoffNote, setHandoffNote] = useState('');
   const [memberSearch, setMemberSearch] = useState('');
 
   const seqRef = useRef(0);
@@ -679,6 +684,58 @@ function TaskSplitModalInner({
     isReqMode &&
     hasResults &&
     items.every(it => (it.ownerScope || splitRoleMeta(it.role, activeRoleOptions).owner) === 'self');
+  const isSingleColleagueProposal =
+    isReqMode &&
+    task.source === 'yunxiao' &&
+    items.length === 1 &&
+    (items[0].ownerScope || splitRoleMeta(items[0].role, activeRoleOptions).owner) === 'other' &&
+    Boolean(String(items[0].assigneeName || items[0].assigneeId || '').trim());
+  const singleColleagueId = isSingleColleagueProposal ? String(items[0].assigneeId || '') : '';
+  const singleColleagueName = isSingleColleagueProposal
+    ? String(items[0].assigneeName || items[0].assigneeId || '')
+    : '';
+
+  const handoffCandidates = useMemo(() => {
+    const curUID = String(proposal?.currentUserId || '').trim().toLowerCase();
+    const curUName = String(proposal?.currentUserName || '').trim().toLowerCase();
+    const yxById = new Map<string, { id: string; name: string; role?: string }>();
+    const yxByName = new Map<string, { id: string; name: string; role?: string }>();
+    for (const m of members) {
+      const mid = String(m?.id || '').trim();
+      const mnm = String(m?.name || '').trim();
+      if (mid) yxById.set(mid.toLowerCase(), m);
+      if (mnm && !yxByName.has(mnm.toLowerCase())) yxByName.set(mnm.toLowerCase(), m);
+    }
+    const profiles = Array.isArray(proposal?.splitMemberProfiles) && proposal!.splitMemberProfiles!.length > 0
+      ? proposal!.splitMemberProfiles!
+      : Array.isArray(propMemberProfiles)
+        ? propMemberProfiles
+        : [];
+    const out: { id: string; name: string; hint: string; isProfile: boolean }[] = [];
+    const seen = new Set<string>();
+    const add = (id: string, name: string, hint: string, isProfile: boolean) => {
+      const cid = id.trim();
+      const cnm = name.trim();
+      if (!cid && !cnm) return;
+      if ((curUID && cid.toLowerCase() === curUID) || (curUName && cnm.toLowerCase() === curUName)) return;
+      const key = (cid || `name:${cnm}`).toLowerCase();
+      const nameKey = cnm ? `name:${cnm.toLowerCase()}` : '';
+      if (seen.has(key) || (nameKey && seen.has(nameKey))) return;
+      seen.add(key);
+      if (nameKey) seen.add(nameKey);
+      out.push({ id: cid, name: cnm || cid, hint: hint.trim(), isProfile });
+    };
+    for (const mp of profiles) {
+      const mid = String(mp?.id || '').trim();
+      const mnm = String(mp?.name || '').trim();
+      const yxMatch = (mid ? yxById.get(mid.toLowerCase()) : undefined) || (mnm ? yxByName.get(mnm.toLowerCase()) : undefined);
+      add(yxMatch?.id || mid, yxMatch?.name || mnm, String(mp?.responsibility || ''), true);
+    }
+    for (const m of members) {
+      add(String(m?.id || ''), String(m?.name || ''), String(m?.role || ''), false);
+    }
+    return out;
+  }, [members, proposal, propMemberProfiles]);
 
   const codeInspectReady =
     codeInspectMode === 'auto' || (codeInspectMode === 'repos' && repoPaths.length > 0);
@@ -1101,6 +1158,56 @@ function TaskSplitModalInner({
       }
     } catch (e) {
       Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const openHandoffSheet = () => {
+    setHandoffSearch('');
+    setHandoffNote('');
+    if (isSingleColleagueProposal) {
+      setHandoffAssigneeId(singleColleagueId);
+      setHandoffAssigneeName(singleColleagueName);
+    } else {
+      setHandoffAssigneeId('');
+      setHandoffAssigneeName('');
+    }
+    setPicker({ kind: 'handoff' });
+  };
+
+  const handleHandoffWithoutSplit = async (assigneeId: string, assigneeName: string, note = '') => {
+    const asgId = assigneeId.trim();
+    const asgName = assigneeName.trim();
+    if (!asgId && !asgName) {
+      Alert.alert('请选择成员', '请先选择要转派的负责人');
+      return;
+    }
+    setApplying(true);
+    try {
+      const res = await callRpc<{ warning?: string }>(
+        'mobile.handoffTaskWithoutSplit',
+        { taskId: task.id, assigneeId: asgId, assigneeName: asgName, note: note.trim() },
+        { idempotent: true, timeoutMs: 25_000 },
+      );
+      setPicker(null);
+      setHandoffNote('');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      onReviewedChanged();
+      SPLIT_DRAFTS.delete(task.id);
+      if (res?.warning) {
+        Alert.alert('已转派', res.warning);
+      }
+      if (onNextTask) {
+        seqRef.current++;
+        setLoading(false);
+        setPreparing(false);
+        onNextTask();
+      } else {
+        handleClose(true);
+      }
+    } catch (e) {
+      Alert.alert('不拆并转派失败', e instanceof Error ? e.message : String(e));
     } finally {
       setApplying(false);
     }
@@ -2319,7 +2426,7 @@ function TaskSplitModalInner({
                     </View>
                   )}
 
-                  {/* Self-only recommendation */}
+                  {/* Self-only or single-colleague direct handoff recommendation */}
                   {isSelfOnlyProposal && existingChildren.length === 0 && (
                     <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
                       <View style={{ flex: 1 }}>
@@ -2334,6 +2441,23 @@ function TaskSplitModalInner({
                         label="标为不拆"
                         disabled={effectiveLoading || applying}
                         onPress={() => void handleMarkReviewed(true, `AI分析仅本人开发，直接用${isNonYxTask ? '原任务' : '原需求单'}`)}
+                      />
+                    </View>
+                  )}
+                  {!isSelfOnlyProposal && isSingleColleagueProposal && existingChildren.length === 0 && (
+                    <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: theme.ok, fontSize: 12.5, fontWeight: '700' }}>
+                          仅需 {singleColleagueName} 独立负责，可直接转派原单
+                        </Text>
+                      </View>
+                      <GlassButton
+                        theme={theme}
+                        variant="success"
+                        size="sm"
+                        label="不拆并转派"
+                        disabled={effectiveLoading || applying}
+                        onPress={() => void handleHandoffWithoutSplit(singleColleagueId, singleColleagueName, '')}
                       />
                     </View>
                   )}
@@ -3018,6 +3142,16 @@ function TaskSplitModalInner({
                   disabled={effectiveLoading || applying}
                   onPress={addEmptyItem}
                 />
+                {existingChildren.length === 0 && !task.splitReviewed && task.source === 'yunxiao' && (
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    label="转派"
+                    disabled={effectiveLoading || applying}
+                    onPress={openHandoffSheet}
+                  />
+                )}
                 {existingChildren.length === 0 && (
                   <GlassButton
                     theme={theme}
@@ -3078,7 +3212,9 @@ function TaskSplitModalInner({
                                 ? '自定义拆单端'
                                 : picker?.kind === 'manage_members'
                                   ? '成员分工'
-                                  : picker?.kind === 'more_actions'
+                                  : picker?.kind === 'handoff'
+                                    ? '不拆并转派原单'
+                                    : picker?.kind === 'more_actions'
                                     ? '更多操作'
                                     : '选择前置依赖'
             }
@@ -3438,6 +3574,125 @@ function TaskSplitModalInner({
                 </View>
               </ScrollView>
             )}
+            {picker?.kind === 'handoff' && (() => {
+              const q = handoffSearch.trim().toLowerCase();
+              const filtered = q
+                ? handoffCandidates.filter(c => `${c.name} ${c.hint}`.toLowerCase().includes(q))
+                : handoffCandidates;
+              const selIdLow = handoffAssigneeId.trim().toLowerCase();
+              const selNameLow = handoffAssigneeName.trim().toLowerCase();
+              const canConfirm = Boolean(handoffAssigneeId.trim() || handoffAssigneeName.trim());
+              return (
+                <View style={{ gap: 10, paddingBottom: 14 }}>
+                  {handoffCandidates.length > 5 && (
+                    <TextInput
+                      value={handoffSearch}
+                      onChangeText={setHandoffSearch}
+                      placeholder="搜索成员姓名或分工…"
+                      placeholderTextColor={theme.text3}
+                      style={[
+                        styles.smInput,
+                        { color: theme.text1, backgroundColor: theme.sub, borderColor: theme.border },
+                      ]}
+                    />
+                  )}
+                  <ScrollView style={{ maxHeight: 240 }} keyboardShouldPersistTaps="handled">
+                    <View style={{ gap: 6 }}>
+                      {filtered.length === 0 ? (
+                        <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', paddingVertical: 14 }}>
+                          {handoffCandidates.length > 0 ? '无匹配成员' : '暂无可选云效成员'}
+                        </Text>
+                      ) : (
+                        filtered.map(c => {
+                          const selected =
+                            (selIdLow && c.id && c.id.toLowerCase() === selIdLow) ||
+                            (!selIdLow && selNameLow && c.name.toLowerCase() === selNameLow);
+                          return (
+                            <Pressable
+                              key={c.id || c.name}
+                              onPress={() => {
+                                setHandoffAssigneeId(c.id);
+                                setHandoffAssigneeName(c.name);
+                              }}
+                              style={[
+                                styles.pickRow,
+                                {
+                                  backgroundColor: selected ? theme.accentSoft : theme.sub,
+                                  borderColor: selected ? theme.accentBorder : theme.border,
+                                  flexDirection: 'column',
+                                  alignItems: 'flex-start',
+                                  gap: 3,
+                                },
+                              ]}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '700' }}>
+                                  {c.name}
+                                </Text>
+                                {c.isProfile ? (
+                                  <Text
+                                    style={{
+                                      color: theme.ok,
+                                      fontSize: 10.5,
+                                      fontWeight: '600',
+                                      backgroundColor: theme.okSoft,
+                                      paddingHorizontal: 6,
+                                      paddingVertical: 1,
+                                      borderRadius: 4,
+                                    }}
+                                  >
+                                    分工成员
+                                  </Text>
+                                ) : null}
+                              </View>
+                              {c.hint ? (
+                                <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                                  {c.hint}
+                                </Text>
+                              ) : null}
+                            </Pressable>
+                          );
+                        })
+                      )}
+                    </View>
+                  </ScrollView>
+                  <TextInput
+                    value={handoffNote}
+                    onChangeText={setHandoffNote}
+                    placeholder="附言（可选，同步写入云效评论）"
+                    placeholderTextColor={theme.text3}
+                    style={[
+                      styles.smInput,
+                      { color: theme.text1, backgroundColor: theme.sub, borderColor: theme.border },
+                    ]}
+                  />
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="sm"
+                      label="取消"
+                      onPress={() => setPicker(null)}
+                    />
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="sm"
+                      label={
+                        applying
+                          ? '转派中…'
+                          : canConfirm
+                            ? `确认转派给 ${handoffAssigneeName || handoffAssigneeId}`
+                            : '请选择负责人'
+                      }
+                      disabled={!canConfirm || applying}
+                      onPress={() => void handleHandoffWithoutSplit(handoffAssigneeId, handoffAssigneeName, handoffNote)}
+                      style={{ flex: 1 }}
+                    />
+                  </View>
+                </View>
+              );
+            })()}
             {picker?.kind === 'more_actions' && (
               <View style={{ gap: 8, paddingBottom: 12 }}>
                 <Pressable

@@ -752,6 +752,7 @@ func TestBroadcastLiveScreenDeltaMaterializesFullScreenAndSplitAllowlist(t *test
 		"mobile.removeSplitChild",
 		"mobile.saveSplitProjectRules",
 		"mobile.setTaskSplitReviewed",
+		"mobile.handoffTaskWithoutSplit",
 		"mobile.clearSplitRoleAssignee",
 		"mobile.saveSplitRoles",
 		"mobile.saveSplitMemberProfiles",

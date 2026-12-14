@@ -751,6 +751,20 @@ func intelSplitKeywordSet(text string) map[string]bool {
 // observed on local Yunxiao tasks in the same project so no active teammate is ever missing from the dropdown.
 func intelMergeLocalSplitMembers(allTasks []domain.Task, cfg domain.AppSettings, parent domain.Task, remote []domain.TaskMemberOption) []domain.TaskMemberOption {
 	var extra []domain.TaskMemberOption
+	for _, mp := range cfg.EffectiveSplitMemberProfiles() {
+		if strings.TrimSpace(mp.Name) == "" {
+			continue
+		}
+		roleLbl := "团队成员"
+		if len(mp.Roles) > 0 {
+			roleLbl = intelSplitRoleLabelWithCfg(mp.Roles[0], cfg)
+		}
+		extra = append(extra, domain.TaskMemberOption{
+			ID:   intelFallbackStr(strings.TrimSpace(mp.ID), strings.TrimSpace(mp.Name)),
+			Name: strings.TrimSpace(mp.Name),
+			Role: roleLbl,
+		})
+	}
 	for rKey, a := range cfg.SplitRoleAssignees {
 		if strings.TrimSpace(a.Name) == "" {
 			continue
@@ -1188,6 +1202,9 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 	intelMergeLockedDraftItems(&prop, opts.DraftItems, cfg)
 	if mode == "requirement" && len(lockedRoles) > 0 {
 		intelEnforceLockedSplitRoles(&prop, lockedRoles, *task, cfg)
+	}
+	if mode == "requirement" {
+		intelFilterOutOfScopeSplitRoles(&prop, *task, opts, lockedRoles, cfg)
 	}
 	intelEnrichSplitProposal(&prop, *task, cfg, yxCtx)
 	intelValidateSplitProposal(&prop, len(codeRepos) > 0, cfg)
@@ -2470,6 +2487,165 @@ func (s *Scheduler) SetTaskSplitReviewed(ctx context.Context, taskID string, rev
 	}
 	s.emit("state:changed", nil)
 	return *updated, nil
+}
+
+// HandoffTaskWithoutSplit marks a task as split-reviewed ("不拆") AND directly reassigns/hands off the
+// original ticket to the selected colleague (pushing the assignee change to Yunxiao / Dida365 synchronously
+// and moving the task cleanly into「已转交」). If the remote reassignment fails, local state is rolled back cleanly.
+func (s *Scheduler) HandoffTaskWithoutSplit(ctx context.Context, taskID, assigneeID, assigneeName, note string) (domain.Task, string, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return domain.Task{}, "", errors.New("缺少任务 ID")
+	}
+	rawAsgID := strings.TrimSpace(assigneeID)
+	rawAsgName := strings.TrimSpace(assigneeName)
+	if rawAsgID == "" && rawAsgName == "" {
+		return domain.Task{}, "", errors.New("请选择要转派的负责人")
+	}
+	task, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return domain.Task{}, "", err
+	}
+	if task == nil {
+		return domain.Task{}, "", errors.New("任务不存在")
+	}
+
+	cfg, _ := s.store.LoadSettings(ctx)
+	resolvedID := rawAsgID
+	resolvedName := rawAsgName
+	if task.Source == domain.SourceYunxiao && s.syncer != nil {
+		yxCtx := s.syncer.FetchSplitContext(ctx, cfg, *task)
+		matchedRealMember := false
+		if resolvedID != "" {
+			for _, m := range yxCtx.Members {
+				if strings.EqualFold(strings.TrimSpace(m.ID), resolvedID) {
+					resolvedID = strings.TrimSpace(m.ID)
+					resolvedName = intelFallbackStr(strings.TrimSpace(m.Name), resolvedName)
+					matchedRealMember = true
+					break
+				}
+			}
+		}
+		if !matchedRealMember && resolvedName != "" {
+			for _, mp := range cfg.EffectiveSplitMemberProfiles() {
+				if strings.EqualFold(strings.TrimSpace(mp.Name), resolvedName) && strings.TrimSpace(mp.ID) != "" {
+					for _, m := range yxCtx.Members {
+						if strings.EqualFold(strings.TrimSpace(m.ID), strings.TrimSpace(mp.ID)) {
+							resolvedID = strings.TrimSpace(m.ID)
+							resolvedName = intelFallbackStr(strings.TrimSpace(m.Name), mp.Name)
+							matchedRealMember = true
+							break
+						}
+					}
+					if !matchedRealMember {
+						resolvedID = strings.TrimSpace(mp.ID)
+						resolvedName = strings.TrimSpace(mp.Name)
+						matchedRealMember = true
+					}
+					break
+				}
+			}
+		}
+		if !matchedRealMember && resolvedName != "" {
+			for _, m := range yxCtx.Members {
+				if strings.EqualFold(strings.TrimSpace(m.Name), resolvedName) && strings.TrimSpace(m.ID) != "" {
+					resolvedID = strings.TrimSpace(m.ID)
+					resolvedName = strings.TrimSpace(m.Name)
+					matchedRealMember = true
+					break
+				}
+			}
+		}
+		if !matchedRealMember && len(yxCtx.Members) > 0 && (resolvedID == "" || strings.EqualFold(resolvedID, resolvedName)) {
+			return domain.Task{}, "", fmt.Errorf("未找到「%s」对应的云效账号 ID，请从云效项目成员列表选择", intelFallbackStr(resolvedName, resolvedID))
+		}
+	}
+	if resolvedName == "" {
+		resolvedName = resolvedID
+	}
+
+	preSnap := *task
+	trimmedNote := strings.TrimSpace(note)
+	reviewNote := "不拆并转派给 " + resolvedName
+	if trimmedNote != "" {
+		reviewNote += "：" + intelTruncateRunes(trimmedNote, 80)
+	}
+
+	edited, editErr := s.EditTask(ctx, domain.TaskEditRequest{
+		TaskID:          id,
+		Title:           task.Title,
+		Description:     task.Description,
+		ExtraNotes:      task.ExtraNotes,
+		StartAt:         task.StartAt,
+		Due:             task.DueAt,
+		Priority:        task.Priority,
+		Tags:            task.Tags,
+		Progress:        task.Progress,
+		HasProgress:     true,
+		Assignee:        resolvedName,
+		AssigneeID:      resolvedID,
+		StatusID:        task.SourceStatusID,
+		StatusName:      task.SourceStatus,
+		AsyncRemoteSync: false,
+	})
+	if editErr != nil {
+		// Roll back local assignee/status/handoff fields so a failed remote reassignment never leaves the ticket stuck in「已转交」.
+		_, _ = s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+			cur.SourceAssignee = preSnap.SourceAssignee
+			cur.SourceAssigneeID = preSnap.SourceAssigneeID
+			cur.HandedOffTo = preSnap.HandedOffTo
+			cur.HandedOffToID = preSnap.HandedOffToID
+			cur.HandedOffAt = preSnap.HandedOffAt
+			cur.Status = preSnap.Status
+			cur.ManuallyArchived = preSnap.ManuallyArchived
+			cur.Phase = preSnap.Phase
+			cur.SourceChanged = preSnap.SourceChanged
+			cur.SourceUpdateMsg = preSnap.SourceUpdateMsg
+			return true, nil
+		})
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+		return domain.Task{}, "", editErr
+	}
+
+	nowHandoff := time.Now().UTC()
+	finalTask, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+		cur.SplitReviewed = true
+		cur.SplitReviewNote = reviewNote
+		if cur.Source != domain.SourceYunxiao {
+			cur.HandedOffTo = resolvedName
+			cur.HandedOffToID = resolvedID
+			cur.HandedOffAt = &nowHandoff
+			if cur.Status == domain.StatusInbox {
+				cur.Status = domain.StatusArchived
+				cur.ManuallyArchived = false
+				cur.Pinned = false
+				cur.Phase = "已转交给 " + resolvedName
+			}
+		}
+		cur.UpdatedAt = nowHandoff
+		return true, nil
+	})
+	if uErr != nil || finalTask == nil {
+		if edited != nil {
+			finalTask = edited
+		} else {
+			return domain.Task{}, "", uErr
+		}
+	}
+
+	commentWarn := ""
+	if trimmedNote != "" && task.Source == domain.SourceYunxiao {
+		if _, cErr := s.AddTaskComment(ctx, id, trimmedNote); cErr != nil {
+			commentWarn = "已转派成功，但附言评论同步失败：" + cErr.Error()
+		} else if refreshed, rErr := s.store.GetTask(ctx, id); rErr == nil && refreshed != nil {
+			finalTask = refreshed
+		}
+	}
+	s.markSplitJobSkipped(id)
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	return *finalTask, commentWarn, nil
 }
 
 // AdviseCheckpoint assesses risk and recommends a decision for a task's active checkpoint (#2).
@@ -3786,11 +3962,16 @@ func intelBuildSplitPromptWithOptions(
 	}
 
 	cfgRoles := cfg.EffectiveSplitRoles()
+	isServerScoped, serverScopeReason := intelDetectServerScopedSubtask(task)
+	suppressAppRole := isServerScoped && !intelPromptExplicitlyRequestsApp(opts, lockedRoles)
 	roleIDs := make([]string, 0, len(cfgRoles))
 	roleIDCodes := make([]string, 0, len(cfgRoles))
 	selfRoleCodes := make([]string, 0, len(cfgRoles))
 	roleDescs := make([]string, 0, len(cfgRoles))
 	for _, r := range cfgRoles {
+		if suppressAppRole && intelIsAppLikeSplitRole(r.ID, r.Label) {
+			continue
+		}
 		roleIDs = append(roleIDs, r.ID)
 		roleIDCodes = append(roleIDCodes, "`"+r.ID+"`")
 		ownerTxt := "他人协作"
@@ -3801,6 +3982,22 @@ func intelBuildSplitPromptWithOptions(
 		roleDescs = append(roleDescs, fmt.Sprintf("%s（role=%s，%s）", r.Label, r.ID, ownerTxt))
 	}
 	primarySelfRole := intelDefaultSplitRoleID(cfgRoles)
+	memberProfiles := cfg.EffectiveSplitMemberProfiles()
+	hasColleagueProfiles := false
+	for _, mp := range memberProfiles {
+		isSelfOnly := len(mp.Roles) > 0
+		for _, rk := range mp.Roles {
+			if intelSplitRoleOwnerWithCfg(rk, cfg) != "self" {
+				isSelfOnly = false
+				break
+			}
+		}
+		if !isSelfOnly && (yxCtx.CurrentUserID == "" || !strings.EqualFold(mp.ID, yxCtx.CurrentUserID)) &&
+			(yxCtx.CurrentUserName == "" || !strings.EqualFold(mp.Name, yxCtx.CurrentUserName)) {
+			hasColleagueProfiles = true
+			break
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString("请作为研发技术负责人，把下面的产品需求拆解为边界清晰、可独立推进的 1~6 个云效子任务，并标注合理的先后依赖关系。\n\n")
@@ -3808,11 +4005,18 @@ func intelBuildSplitPromptWithOptions(
 	b.WriteString("1. 绝不靠猜硬拆端：必须基于需求原文、评论结论、附件文档、项目分工规则或已查证的代码事实来判断涉及哪些端。只有确有改动需求时才拆出对应角色；纯后端改动不要生造 APP/前端/算法任务；常规测试回归不要拆 `qa`。\n")
 	b.WriteString("2. 严禁自相矛盾：如果某条后端子任务写明「接口兼容、前端/APP 无需改动」，就绝不要同时再拆一条 APP/前端子任务。\n")
 	b.WriteString("3. 每个子任务都必须在 `rationale` 字段用 1 句简短事实说明「为什么需要该端改动」（例如「bffoona 活动标签接口未透传 refresh 参数，APP 已通用传参」）。\n")
-	b.WriteString(fmt.Sprintf("4. 仅本人开发的单人需求直接给 1 条：如果只需我自己完成开发、不涉及其他同事协作，请只输出 1 条 `%s`（`ownerScope: \"self\"`），并在顶层 rationale 里说明直接用原需求单即可。\n", primarySelfRole))
+	if hasColleagueProfiles {
+		b.WriteString(fmt.Sprintf("4. 按成员分工精准指派（禁止习惯性全派给自己）：当前用户作为技术负责人接收原单并拆单，**严禁因为原单当前指派在自己名下或本机有对应代码库，就把子单默认归成 `%s`（`ownerScope: \"self\"`）或指派给本人**。只要下方【团队成员分工说明】中有更明确负责该模块/服务的同事，必须优先指派给该同事（填写其 `assigneeName` / `assigneeId`，并把 `role` 与 `ownerScope` 设为其对应的协作角色如 `backend_other`/`algorithm`、`ownerScope: \"other\"`）。当当前用户偏统筹/SE、而同事是具体模块的主责或协防执行人时，具体开发/排查子单优先分给执行同事；仅当确属本人直接承担且无更合适执行同事时才归给 `%s`。\n", primarySelfRole, primarySelfRole))
+	} else {
+		b.WriteString(fmt.Sprintf("4. 仅本人开发的单人需求直接给 1 条：如果只需我自己完成开发、不涉及其他同事协作，请只输出 1 条 `%s`（`ownerScope: \"self\"`），并在顶层 rationale 里说明直接用原需求单即可。\n", primarySelfRole))
+	}
 	if len(selfRoleCodes) > 0 {
-		b.WriteString(fmt.Sprintf("5. 清晰区分归属：role 仅限下方「可用拆单端/角色清单」中的 %s；其中 ownerScope：%s 为 `self`，其余协作角色为 `other`。\n", strings.Join(roleIDCodes, "、"), strings.Join(selfRoleCodes, "、")))
+		b.WriteString(fmt.Sprintf("5. 清晰区分归属：role 仅限下方「可用拆单端/角色清单」中的 %s；其中 ownerScope：%s 为 `self`，其余协作角色为 `other`；且 `role`、`ownerScope` 必须与最终选定的 `assigneeName` 在分工说明中的角色保持一致。\n", strings.Join(roleIDCodes, "、"), strings.Join(selfRoleCodes, "、")))
 	} else {
 		b.WriteString(fmt.Sprintf("5. 清晰区分归属：role 仅限下方「可用拆单端/角色清单」中的 %s；ownerScope 需严格与清单中的本人负责（`self`）/他人协作（`other`）保持一致。\n", strings.Join(roleIDCodes, "、")))
+	}
+	if suppressAppRole {
+		b.WriteString(fmt.Sprintf("\n【当前单据范围边界（最高约束：上游拆转的服务端/云侧单，严禁反向拆出 APP/客户端子单）】\n- 检测到当前单据本身已经是其他端（如 App/客户端）从原需求拆出并转交给服务端/云侧承接的专项单（%s），App/客户端开发由上游团队独立负责。\n- 本次拆解**仅限服务端/云侧内部研发分工**（例如后端各模块、管理后台、算法支持等），**严禁再次拆出 `app`（APP/移动端/iOS/Android/客户端）子任务**；原文中提到的 App/客户端/老版本兼容仅作为接口契约与联调约束，不要反向给 App 建单。\n\n", serverScopeReason))
 	}
 	b.WriteString("6. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
 	b.WriteString("7. 云效工单写法（必须遵守）：`title`、`description`、`acceptance` 会直接同步创建为云效子任务单，必须使用客观、干脆、专业的工作项描述。严禁写成聊天或喊话语气——不要出现同事人名（如「请某某这边」「麻烦某某」），不要出现第一/第二人称指派或承诺（如「我会…」「我这边…」「由你负责」「和你们联调」「辛苦配合」），也不要写「拆分依据」「为了支撑…」「赋能」「闭环」等套话。直接写清本端需要做什么、涉及的接口/参数/数据口径及上下游联调要求。\n")
@@ -3832,8 +4036,8 @@ func intelBuildSplitPromptWithOptions(
 		intelAppendSplitCodeReposSection(&b, codeMode, codeRepos)
 	}
 	b.WriteString("\n【可用拆单端/角色清单】" + strings.Join(roleDescs, "、") + "\n")
-	if memberProfiles := cfg.EffectiveSplitMemberProfiles(); len(memberProfiles) > 0 {
-		b.WriteString("\n【团队成员分工说明（同岗位多人时请据此精准指派负责人，写入 JSON 的 assigneeName / assigneeId 字段，严禁把人名写进 description/acceptance 正文）】\n")
+	if len(memberProfiles) > 0 {
+		b.WriteString("\n【团队成员分工说明（核心派单依据：请逐条对比每个子任务的所属模块/服务与成员分工，必须为每条子任务选出最合适的一位负责人写入 JSON 的 assigneeName / assigneeId，并同步对齐 role 与 ownerScope；严禁把人名写进 description/acceptance 正文）】\n")
 		for _, mp := range memberProfiles {
 			var metaParts []string
 			if mp.ID != "" {
@@ -3867,7 +4071,7 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString("请严格只输出这些角色对应的子任务：禁止擅自新增未勾选的角色，也不要遗漏已勾选的角色。\n")
 	}
 	b.WriteString("\n请只输出严格合法的 JSON 对象：\n")
-	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"可选：根据【团队成员分工说明】匹配到的精准负责人姓名（不确定则留空）","assigneeId":"可选：对应成员 id（不确定则留空）","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动）","dependsOnIndex":-1,"workitemCategory":"Task|Req|Bug"}]}`, strings.Join(roleIDs, "|")) + "\n\n")
+	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动及为何指派该模块负责人）","dependsOnIndex":-1,"workitemCategory":"Task|Req|Bug"}]}`, strings.Join(roleIDs, "|")) + "\n\n")
 
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
@@ -3877,7 +4081,11 @@ func intelBuildSplitPromptWithOptions(
 			}
 		}
 		if len(repoNames) > 0 {
-			b.WriteString("当前用户自己负责的本地代码库/后端服务：" + strings.Join(repoNames, "、") + "\n")
+			if hasColleagueProfiles {
+				b.WriteString("本机已登记的关联代码库（仅供查证代码与定位模块，不代表都由当前用户本人开发，具体负责人以【团队成员分工说明】为准）：" + strings.Join(repoNames, "、") + "\n")
+			} else {
+				b.WriteString("当前用户自己负责的本地代码库/后端服务：" + strings.Join(repoNames, "、") + "\n")
+			}
 		}
 	}
 	if yxCtx.CurrentUserName != "" {
@@ -4473,6 +4681,9 @@ func intelHeuristicSplitTaskWithMode(task domain.Task, mode string, cfg domain.A
 
 	hasAlgo := intelContainsAny(low, []string{"算法", "算法模型", "大模型", "推荐模型", "训练模型", "推理模型", "视觉模型", "风控模型", "推荐策略", "召回", "排序", "向量", "特征工程", "ocr", "打标模型", "视觉识别", "相似度", "生图"})
 	hasApp := intelContainsAny(low, []string{"app", "ios", "android", "客户端", "端侧", "弹窗", "页面交互", "按钮", "埋点", "h5页", "手势", "版本强更", "移动端"})
+	if isServerScoped, _ := intelDetectServerScopedSubtask(task); isServerScoped {
+		hasApp = false
+	}
 	hasFront := intelContainsAny(low, []string{"管理后台", "后台页面", "运营后台", "web端", "前端", "看板页面", "列表页", "表单页", "控制台"})
 	hasOtherSvc := intelContainsAny(low, []string{"其他服务", "数据平台", "数仓", "中台", "第三方对接", "支付服务", "基础架构", "运维部署"})
 	hasBackend := intelContainsAny(low, []string{"接口", "api", "后端", "服务端", "数据库", "表结构", "字段", "落库", "同步", "回调", "任务", "配置", "权限", "聚合"}) || (!hasAlgo && !hasApp && !hasFront)
@@ -4657,6 +4868,19 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 		}
 	}
 
+	findMemberProfile := func(hid, hname string) *domain.SplitMemberProfile {
+		hid = strings.TrimSpace(hid)
+		hname = strings.TrimSpace(hname)
+		for i := range memberProfiles {
+			mp := &memberProfiles[i]
+			if (hid != "" && mp.ID != "" && strings.EqualFold(mp.ID, hid)) ||
+				(hname != "" && strings.EqualFold(mp.Name, hname)) {
+				return mp
+			}
+		}
+		return nil
+	}
+
 	resolveAssigneeFromHint := func(hintID, hintName string) (string, string) {
 		hid := strings.TrimSpace(hintID)
 		hname := strings.TrimSpace(hintName)
@@ -4672,8 +4896,11 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 			}
 		}
 		// 2. Match against configured member profiles to recover bound Yunxiao ID/Name
-		for _, mp := range memberProfiles {
-			if (hid != "" && strings.EqualFold(mp.ID, hid)) || (hname != "" && strings.EqualFold(mp.Name, hname)) {
+		var matchedProfile *domain.SplitMemberProfile
+		for i := range memberProfiles {
+			mp := &memberProfiles[i]
+			if (hid != "" && mp.ID != "" && strings.EqualFold(mp.ID, hid)) || (hname != "" && strings.EqualFold(mp.Name, hname)) {
+				matchedProfile = mp
 				if mp.ID != "" {
 					for _, m := range yxCtx.Members {
 						if strings.EqualFold(strings.TrimSpace(m.ID), mp.ID) {
@@ -4709,11 +4936,77 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 				return partial.ID, partial.Name
 			}
 		}
+		// If the name came from a user-configured SplitMemberProfile (even without bound Yunxiao ID),
+		// preserve the profile name instead of dropping it and falling back to currentUser.
+		if matchedProfile != nil {
+			return matchedProfile.ID, matchedProfile.Name
+		}
 		// Never pass through an unverified hallucinated AI ID when authoritative Yunxiao members are loaded.
 		if len(yxCtx.Members) > 0 {
 			return "", ""
 		}
 		return hid, hname
+	}
+
+	alignRoleAndScopeToAssignee := func(it *domain.SubtaskSplitItem) {
+		isSelfUser := false
+		if yxCtx.CurrentUserID != "" && it.AssigneeID != "" {
+			isSelfUser = strings.EqualFold(it.AssigneeID, yxCtx.CurrentUserID)
+		} else if yxCtx.CurrentUserName != "" && it.AssigneeName != "" {
+			isSelfUser = strings.EqualFold(it.AssigneeName, yxCtx.CurrentUserName)
+		}
+		mp := findMemberProfile(it.AssigneeID, it.AssigneeName)
+		if mp != nil && len(mp.Roles) > 0 {
+			roleMatchesProfile := false
+			for _, rk := range mp.Roles {
+				if strings.EqualFold(rk, it.Role) {
+					roleMatchesProfile = true
+					break
+				}
+			}
+			if !roleMatchesProfile {
+				// Align role with the matched member's configured role (e.g., backend_self -> backend_other for a colleague).
+				bestRole := intelNormalizeSplitRoleWithCfg(mp.Roles[0], cfg)
+				if bestRole != "" {
+					it.Role = bestRole
+					it.RoleLabel = intelSplitRoleLabelWithCfg(bestRole, cfg)
+				}
+			}
+			if !isSelfUser {
+				hasSelfRole := false
+				for _, rk := range mp.Roles {
+					if intelSplitRoleOwnerWithCfg(rk, cfg) == "self" {
+						hasSelfRole = true
+						break
+					}
+				}
+				if hasSelfRole && yxCtx.CurrentUserID == "" && yxCtx.CurrentUserName == "" {
+					it.OwnerScope = "self"
+				} else {
+					it.OwnerScope = "other"
+				}
+			} else {
+				it.OwnerScope = "self"
+			}
+			return
+		}
+		if yxCtx.CurrentUserID != "" && it.AssigneeID != "" {
+			if isSelfUser {
+				it.OwnerScope = "self"
+			} else {
+				it.OwnerScope = "other"
+				if intelSplitRoleOwnerWithCfg(it.Role, cfg) == "self" {
+					// Re-map self role to a non-self backend role when assigned to a colleague.
+					for _, cr := range cfg.EffectiveSplitRoles() {
+						if cr.OwnerScope == "other" && (cr.ID == "backend_other" || strings.Contains(cr.Label, "后端")) {
+							it.Role = cr.ID
+							it.RoleLabel = cr.Label
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 
 	for i := range prop.Items {
@@ -4767,23 +5060,42 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 		// Resolve AI-matched assignee (from SplitMemberProfiles) to authoritative Yunxiao member ID/Name first.
 		// Never overwrite or clear user-locked draft item assignee choices.
 		if !it.Locked {
+			aiAssigned := false
 			if it.AssigneeID != "" || it.AssigneeName != "" {
 				rid, rname := resolveAssigneeFromHint(it.AssigneeID, it.AssigneeName)
 				if rid != "" || rname != "" {
 					it.AssigneeID = rid
 					it.AssigneeName = rname
-					if yxCtx.CurrentUserID != "" && rid != "" {
-						if strings.EqualFold(rid, yxCtx.CurrentUserID) {
-							it.OwnerScope = "self"
-						} else {
-							it.OwnerScope = "other"
-						}
-					}
+					aiAssigned = true
+					alignRoleAndScopeToAssignee(it)
 				} else if len(yxCtx.Members) > 0 {
 					// Authoritative Yunxiao member list is loaded and neither ID nor name matched:
 					// clear hallucinated AI assignee so downstream fallbacks / UI picker take over cleanly.
 					it.AssigneeID = ""
 					it.AssigneeName = ""
+				}
+			}
+			// If AI defaulted to self (or left assignee blank) while configured SplitMemberProfiles contain
+			// a much stronger concrete module owner for this subtask, prefer that domain owner!
+			if len(memberProfiles) > 0 {
+				if !aiAssigned {
+					if bestMP := intelMatchBestMemberProfile(*it, task, memberProfiles, cfg, yxCtx.CurrentUserID, yxCtx.CurrentUserName, false); bestMP != nil {
+						if rid, rname := resolveAssigneeFromHint(bestMP.ID, bestMP.Name); rid != "" || rname != "" {
+							it.AssigneeID = rid
+							it.AssigneeName = rname
+							alignRoleAndScopeToAssignee(it)
+						}
+					}
+				} else if it.OwnerScope == "self" {
+					// Only override an AI self-assignment when a colleague profile has an overwhelmingly stronger
+					// domain match than the self profile (e.g. admin portal / search / sticker owned exclusively by a teammate).
+					if bestMP := intelMatchBestMemberProfile(*it, task, memberProfiles, cfg, yxCtx.CurrentUserID, yxCtx.CurrentUserName, true); bestMP != nil {
+						if rid, rname := resolveAssigneeFromHint(bestMP.ID, bestMP.Name); rid != "" || rname != "" {
+							it.AssigneeID = rid
+							it.AssigneeName = rname
+							alignRoleAndScopeToAssignee(it)
+						}
+					}
 				}
 			}
 			// Auto-fill preferred assignee from sole matching member profile, saved role defaults, or Yunxiao currentUser for self.
@@ -4802,13 +5114,7 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 					if rid, rname := resolveAssigneeFromHint(roleProfiles[0].ID, roleProfiles[0].Name); rid != "" || rname != "" {
 						it.AssigneeID = rid
 						it.AssigneeName = rname
-						if yxCtx.CurrentUserID != "" && rid != "" {
-							if strings.EqualFold(rid, yxCtx.CurrentUserID) {
-								it.OwnerScope = "self"
-							} else {
-								it.OwnerScope = "other"
-							}
-						}
+						alignRoleAndScopeToAssignee(it)
 					}
 				}
 			}
@@ -4855,6 +5161,305 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 		it.Attachments = append([]domain.SplitRefFile(nil), autoRefFiles...)
 	}
 	}
+}
+
+var (
+	intelServerScopePrefixRe = regexp.MustCompile(`^(?:\s*[【\[（(]\s*(服务端|后端|云侧|云端|后台|管理后台|算法|服务端开发|后端开发)\s*[】\]）)])`)
+	intelAppScopePrefixRe    = regexp.MustCompile(`(?i)^(?:\s*[【\[（(]\s*(app|ios|android|客户端|移动端|端侧)\s*[】\]）)])`)
+	intelOriginSplitDescRe   = regexp.MustCompile(`(?i)(?:\*\*原需求\*\*|原需求\s*[：:]|拆自\s*[A-Z]{2,10}-\d+|来源\s*[：:]\s*[A-Z]{2,10}-\d+|\*\*服务端交付\*\*)`)
+	intelMemberIdentRe       = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_-]{1,31}`)
+	intelMemberStopIdents    = map[string]bool{
+		"se": true, "pm": true, "rd": true, "qa": true, "fe": true, "be": true,
+		"p0": true, "p1": true, "p2": true, "v1": true, "v2": true, "v3": true,
+		"api": true, "app": true, "web": true, "http": true, "https": true,
+	}
+	intelMemberStopBigrams = map[string]bool{
+		"负责": true, "以及": true, "包括": true, "配合": true, "协助": true, "协同": true,
+		"持续": true, "跟进": true, "优化": true, "支撑": true, "一些": true, "实现": true,
+		"兼顾": true, "分担": true, "唯一": true, "主责": true, "整体": true, "衔接": true,
+		"交付": true, "推进": true, "开发": true, "维护": true, "相关": true, "模块": true,
+		"链路": true, "接口": true, "能力": true, "方案": true, "工作": true, "功能": true,
+		"系统": true, "需求": true, "任务": true, "问题": true, "缺陷": true, "修复": true,
+		"处理": true, "排查": true, "支持": true, "对应": true, "核心": true, "主要": true,
+		"其他": true, "或者": true, "另外": true, "统筹": true, "把关": true, "对齐": true,
+		"排期": true, "复盘": true, "每周": true, "体验": true, "效果": true, "速度": true,
+		"转化": true, "降本": true, "机动": true, "专项": true, "一体": true, "服务": true,
+	}
+)
+
+func intelIsAppLikeSplitRole(roleID, roleLabel string) bool {
+	id := strings.ToLower(strings.TrimSpace(roleID))
+	lbl := strings.ToLower(strings.TrimSpace(roleLabel))
+	if id == "app" || id == "ios" || id == "android" || id == "mobile" || id == "client" {
+		return true
+	}
+	return strings.Contains(lbl, "app") || strings.Contains(lbl, "客户端") || strings.Contains(lbl, "移动端") || strings.Contains(lbl, "ios") || strings.Contains(lbl, "android")
+}
+
+// intelDetectServerScopedSubtask reports whether a task is already a server/cloud/admin/algorithm-scoped
+// subtask (e.g. split over from an upstream App/client requirement by a colleague) so AI Split should NOT
+// re-split out an App/client subtask unless the user explicitly asks for one.
+func intelDetectServerScopedSubtask(task domain.Task) (bool, string) {
+	title := strings.TrimSpace(task.Title)
+	desc := strings.TrimSpace(task.Description)
+	if intelAppScopePrefixRe.MatchString(title) {
+		return false, ""
+	}
+	hasOrigin := intelOriginSplitDescRe.MatchString(desc)
+	if m := intelServerScopePrefixRe.FindStringSubmatch(title); len(m) >= 2 {
+		if hasOrigin {
+			return true, fmt.Sprintf("标题带「%s」范围标记且正文含上游原需求来源", m[1])
+		}
+		return true, fmt.Sprintf("标题明确限定为「%s」专项单", m[1])
+	}
+	if hasOrigin {
+		head := desc
+		if r := []rune(head); len(r) > 400 {
+			head = string(r[:400])
+		}
+		lowHead := strings.ToLower(head)
+		if strings.Contains(lowHead, "服务端交付") || strings.Contains(lowHead, "云侧统筹") ||
+			strings.Contains(lowHead, "云侧交付") || strings.Contains(lowHead, "后端交付") ||
+			strings.Contains(lowHead, "服务端接口") {
+			return true, "正文注明为上游拆转的服务端/云侧专项单"
+		}
+	}
+	return false, ""
+}
+
+// intelPromptExplicitlyRequestsApp reports whether the user explicitly locked an App role or
+// affirmatively asked to split an App/client subtask in ExtraPrompt (ignoring negative phrases like "不拆APP").
+func intelPromptExplicitlyRequestsApp(opts domain.SplitProposalOptions, lockedRoles []string) bool {
+	for _, r := range lockedRoles {
+		if intelIsAppLikeSplitRole(r, "") {
+			return true
+		}
+	}
+	extra := strings.ToLower(strings.TrimSpace(opts.ExtraPrompt))
+	if extra == "" {
+		return false
+	}
+	// Strip negated mentions before checking affirmative requests.
+	for _, neg := range []string{"不要拆app", "不拆app", "不用拆app", "无需app", "不需要app", "不涉及app", "不要app", "不要客户端", "不拆客户端", "不涉及客户端", "不要移动端", "不拆移动端"} {
+		extra = strings.ReplaceAll(extra, neg, " ")
+	}
+	return intelContainsAny(extra, []string{"拆app", "加app", "含app", "包含app", "需要app", "拆出app", "拆分app", "给app建", "app子单", "app任务", "拆客户端", "客户端子单", "拆移动端", "移动端任务", "拆ios", "拆android"})
+}
+
+// intelFilterOutOfScopeSplitRoles removes spurious APP/client items when splitting an already server-scoped
+// subtask (unless the user explicitly locked APP or requested it in ExtraPrompt), cleanly remapping DependsOnIndex.
+func intelFilterOutOfScopeSplitRoles(prop *domain.SubtaskSplitProposal, task domain.Task, opts domain.SplitProposalOptions, lockedRoles []string, cfg domain.AppSettings) {
+	if prop == nil || len(prop.Items) <= 1 {
+		return
+	}
+	isServerScoped, _ := intelDetectServerScopedSubtask(task)
+	if !isServerScoped || intelPromptExplicitlyRequestsApp(opts, lockedRoles) {
+		return
+	}
+	filtered := make([]domain.SubtaskSplitItem, 0, len(prop.Items))
+	oldToNew := make(map[int]int, len(prop.Items))
+	removedCount := 0
+	for i, it := range prop.Items {
+		role := intelNormalizeSplitRoleWithCfg(it.Role, cfg)
+		lbl := intelFallbackStr(strings.TrimSpace(it.RoleLabel), intelSplitRoleLabelWithCfg(role, cfg))
+		if !it.Locked && intelIsAppLikeSplitRole(role, lbl) {
+			removedCount++
+			continue
+		}
+		oldToNew[i] = len(filtered)
+		filtered = append(filtered, it)
+	}
+	if removedCount == 0 || len(filtered) == 0 {
+		return
+	}
+	for i := range filtered {
+		if filtered[i].DependsOnIndex >= 0 {
+			if mapped, ok := oldToNew[filtered[i].DependsOnIndex]; ok && mapped != i {
+				filtered[i].DependsOnIndex = mapped
+			} else {
+				filtered[i].DependsOnIndex = -1
+			}
+		}
+	}
+	prop.Items = filtered
+}
+
+func intelExtractMemberDomainTokens(text string) (idents map[string]bool, bigrams map[string]bool) {
+	idents = map[string]bool{}
+	bigrams = map[string]bool{}
+	if strings.TrimSpace(text) == "" {
+		return idents, bigrams
+	}
+	for _, tok := range intelMemberIdentRe.FindAllString(text, -1) {
+		lt := strings.ToLower(strings.Trim(tok, "_-"))
+		if len(lt) < 2 || intelMemberStopIdents[lt] {
+			continue
+		}
+		idents[lt] = true
+	}
+	var run []rune
+	flush := func() {
+		if len(run) >= 2 {
+			for i := 0; i < len(run)-1; i++ {
+				bg := string(run[i : i+2])
+				if !intelMemberStopBigrams[bg] {
+					bigrams[bg] = true
+				}
+			}
+		}
+		run = run[:0]
+	}
+	for _, r := range text {
+		if unicode.Is(unicode.Han, r) {
+			run = append(run, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return idents, bigrams
+}
+
+func intelProfileIsSelf(mp domain.SplitMemberProfile, cfg domain.AppSettings, currentUserID, currentUserName string) bool {
+	if currentUserID != "" && mp.ID != "" && strings.EqualFold(mp.ID, currentUserID) {
+		return true
+	}
+	if currentUserName != "" && mp.Name != "" && strings.EqualFold(mp.Name, currentUserName) {
+		return true
+	}
+	if len(mp.Roles) > 0 {
+		allSelf := true
+		for _, rk := range mp.Roles {
+			if intelSplitRoleOwnerWithCfg(rk, cfg) != "self" {
+				allSelf = false
+				break
+			}
+		}
+		if allSelf {
+			return true
+		}
+	}
+	return false
+}
+
+func intelProfileCompatibleWithRole(mp domain.SplitMemberProfile, itemRole string, cfg domain.AppSettings) bool {
+	if len(mp.Roles) == 0 {
+		return true
+	}
+	normItem := intelNormalizeSplitRoleWithCfg(itemRole, cfg)
+	for _, rk := range mp.Roles {
+		if strings.EqualFold(rk, normItem) {
+			return true
+		}
+	}
+	// Backend & admin-frontend tracks frequently overlap (e.g. a full-stack admin owner listed under backend_other
+	// for a subtask tagged backend_self or frontend). Never cross-match algorithm/app/qa into backend tracks.
+	isBackendOrFE := normItem == "backend_self" || normItem == "backend_other" || normItem == "frontend"
+	if isBackendOrFE {
+		for _, rk := range mp.Roles {
+			r := strings.ToLower(strings.TrimSpace(rk))
+			if r == "backend_self" || r == "backend_other" || r == "frontend" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// intelMatchBestMemberProfile scores user-configured SplitMemberProfiles against a subtask's title,
+// serviceName, and description using generic token extraction from each member's Responsibility description.
+// When strictOverrideSelf is true, it returns a non-self teammate ONLY when their domain match overwhelmingly
+// exceeds the current user's own profile score (preventing habitual self-assignment on colleague-owned modules).
+func intelMatchBestMemberProfile(
+	item domain.SubtaskSplitItem,
+	parent domain.Task,
+	profiles []domain.SplitMemberProfile,
+	cfg domain.AppSettings,
+	currentUserID, currentUserName string,
+	strictOverrideSelf bool,
+) *domain.SplitMemberProfile {
+	if len(profiles) == 0 {
+		return nil
+	}
+	titleText := strings.TrimSpace(item.Title + " " + item.ServiceName)
+	bodyText := strings.TrimSpace(item.Description + "\n" + parent.Title)
+	titleIdents, titleBigrams := intelExtractMemberDomainTokens(titleText)
+	bodyIdents, bodyBigrams := intelExtractMemberDomainTokens(bodyText)
+
+	scoreProfile := func(mp domain.SplitMemberProfile) int {
+		if strings.TrimSpace(mp.Responsibility) == "" {
+			return 0
+		}
+		pIdents, pBigrams := intelExtractMemberDomainTokens(mp.Responsibility)
+		score := 0
+		for id := range pIdents {
+			if titleIdents[id] {
+				if len(id) >= 4 || strings.Contains(id, "-") {
+					score += 6
+				} else {
+					score += 4
+				}
+			} else if bodyIdents[id] {
+				if len(id) >= 4 || strings.Contains(id, "-") {
+					score += 4
+				} else {
+					score += 3
+				}
+			}
+		}
+		for bg := range pBigrams {
+			if titleBigrams[bg] {
+				score += 2
+			} else if bodyBigrams[bg] {
+				score += 1
+			}
+		}
+		return score
+	}
+
+	var bestOverall *domain.SplitMemberProfile
+	bestOverallScore := 0
+	bestOverallIsSelf := true
+
+	var bestColleague *domain.SplitMemberProfile
+	bestColleagueScore := 0
+	bestSelfScore := 0
+
+	for i := range profiles {
+		mp := &profiles[i]
+		if !intelProfileCompatibleWithRole(*mp, item.Role, cfg) {
+			continue
+		}
+		sc := scoreProfile(*mp)
+		isSelf := intelProfileIsSelf(*mp, cfg, currentUserID, currentUserName)
+		if isSelf {
+			if sc > bestSelfScore {
+				bestSelfScore = sc
+			}
+		} else {
+			if sc > bestColleagueScore {
+				bestColleagueScore = sc
+				bestColleague = mp
+			}
+		}
+		if sc > bestOverallScore || (sc == bestOverallScore && sc > 0 && bestOverallIsSelf && !isSelf) {
+			bestOverallScore = sc
+			bestOverall = mp
+			bestOverallIsSelf = isSelf
+		}
+	}
+
+	if strictOverrideSelf {
+		// Override an AI self-assignment ONLY on strong, unambiguous colleague domain ownership.
+		if bestColleague != nil && bestColleagueScore >= 4 && bestColleagueScore >= bestSelfScore+4 {
+			return bestColleague
+		}
+		return nil
+	}
+	if bestOverall != nil && bestOverallScore >= 3 {
+		return bestOverall
+	}
+	return nil
 }
 
 func intelResolveYunxiaoSubtaskDescription(parent domain.Task, it domain.SubtaskSplitItem) string {

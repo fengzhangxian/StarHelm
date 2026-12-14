@@ -7342,6 +7342,109 @@ button.sm-split-origin-chip.is-link:hover { background: rgba(167, 139, 250, 0.24
   background: rgba(2, 132, 199, 0.08); border-color: rgba(2, 132, 199, 0.30);
 }
 [data-mode="light"] .sm-split-selfonly-txt strong { color: #0369a1; }
+.sm-split-selfonly-bar.is-handoff {
+  background: rgba(16, 185, 129, 0.10);
+  border-color: rgba(16, 185, 129, 0.36);
+}
+.sm-split-selfonly-bar.is-handoff .sm-split-selfonly-txt strong { color: #6ee7b7; }
+[data-mode="light"] .sm-split-selfonly-bar.is-handoff {
+  background: rgba(5, 150, 105, 0.08); border-color: rgba(5, 150, 105, 0.30);
+}
+[data-mode="light"] .sm-split-selfonly-bar.is-handoff .sm-split-selfonly-txt strong { color: #047857; }
+.sm-split-handoff-pop {
+  position: absolute;
+  right: 14px;
+  bottom: calc(100% + 8px);
+  width: 316px;
+  max-width: calc(100% - 28px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--panel-elevated, var(--surface-2, #1b2230));
+  border: 1px solid var(--border-hi, rgba(255, 255, 255, 0.14));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+}
+[data-mode="light"] .sm-split-handoff-pop {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+}
+.sm-split-handoff-hd {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12.5px; color: var(--text-1);
+}
+.sm-split-handoff-search,
+.sm-split-handoff-note {
+  width: 100%;
+  font-size: 12px;
+  padding: 6px 8px;
+}
+.sm-split-handoff-list {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sm-split-handoff-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-1);
+  cursor: pointer;
+}
+.sm-split-handoff-item:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.sm-split-handoff-item.is-selected {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.48);
+}
+[data-mode="light"] .sm-split-handoff-item {
+  background: rgba(15, 23, 42, 0.03);
+}
+[data-mode="light"] .sm-split-handoff-item:hover {
+  background: rgba(15, 23, 42, 0.06);
+}
+[data-mode="light"] .sm-split-handoff-item.is-selected {
+  background: rgba(2, 132, 199, 0.10);
+  border-color: rgba(2, 132, 199, 0.42);
+}
+.sm-split-handoff-item-top {
+  display: flex; align-items: center; gap: 6px; font-size: 12px;
+}
+.sm-split-handoff-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(16, 185, 129, 0.15);
+  color: #6ee7b7;
+}
+[data-mode="light"] .sm-split-handoff-tag {
+  background: rgba(5, 150, 105, 0.12);
+  color: #047857;
+}
+.sm-split-handoff-hint {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.sm-split-handoff-ft {
+  display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px;
+}
 .btn.sm-mini-btn.is-split-secondary {
   opacity: 0.78;
 }

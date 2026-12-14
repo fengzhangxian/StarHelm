@@ -3,6 +3,7 @@ package sources
 import (
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -624,4 +625,169 @@ func DingTalkNoteSimilarity(a, b string) float64 {
 	containment := float64(overlap) / float64(minLen)
 	dice := float64(2*overlap) / float64(len(sa)+len(sb))
 	return 0.50*containment + 0.50*dice
+}
+
+// ParseDidaObjectIDTime extracts the creation timestamp embedded in the first 8 hex characters
+// of a Dida365 / TickTick Mongo ObjectId (24-char lowercase hex string, e.g. "6b1f8b24e4b0a7c51575a12c").
+func ParseDidaObjectIDTime(extID string) (time.Time, bool) {
+	s := strings.TrimSpace(extID)
+	if len(s) != 24 {
+		return time.Time{}, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return time.Time{}, false
+		}
+	}
+	secs, err := strconv.ParseInt(s[:8], 16, 64)
+	if err != nil || secs < 1577836800 || secs > 2524608000 { // [2020-01-01, 2050-01-01]
+		return time.Time{}, false
+	}
+	return time.Unix(secs, 0).UTC(), true
+}
+
+// CrossDeviceCanonicalExternalIDLess defines a globally deterministic ordering across StarHelm devices
+// for Dida365 external IDs so every device independently elects the exact same surviving task.
+func CrossDeviceCanonicalExternalIDLess(aID, bID string) bool {
+	aID = strings.TrimSpace(aID)
+	bID = strings.TrimSpace(bID)
+	aRemote := aID != "" && !strings.HasPrefix(aID, "dingtalk:")
+	bRemote := bID != "" && !strings.HasPrefix(bID, "dingtalk:")
+	if aRemote != bRemote {
+		return aRemote
+	}
+	return strings.ToLower(aID) < strings.ToLower(bID)
+}
+
+func crossDeviceTaskRefTime(t domain.Task) (time.Time, bool) {
+	if ts, ok := ParseDidaObjectIDTime(t.ExternalID); ok {
+		return ts, true
+	}
+	if !t.CreatedAt.IsZero() {
+		return t.CreatedAt.UTC(), true
+	}
+	if ts, ok := ParseDingTalkTime(t.SourceCreatedAt); ok {
+		return ts.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+// IsCrossDeviceDingTalkDuplicate determines whether two DingTalk-origin tasks were created for the same
+// underlying DingTalk message or tight multi-message burst by two different StarHelm devices sharing a Dida365 account.
+// Returns (true, "exact_anchor") on identical DingTalk message IDs, or (true, "burst_dup") when both share the exact
+// same conversation + requester within a 90s cross-device race window AND exhibit strong topic overlap.
+func IsCrossDeviceDingTalkDuplicate(a, b domain.Task) (bool, string) {
+	if a.Source != domain.SourceDingTalkDida || b.Source != domain.SourceDingTalkDida {
+		return false, ""
+	}
+	cidA, msgA := ExtractDingTalkAnchor(a)
+	cidB, msgB := ExtractDingTalkAnchor(b)
+
+	// 1. Exact same DingTalk message ID (e.g. two devices triaged the exact same incoming message)
+	if msgA != "" && msgB != "" && strings.EqualFold(msgA, msgB) {
+		if cidA == "" || cidB == "" || strings.EqualFold(cidA, cidB) {
+			return true, "exact_anchor"
+		}
+	}
+
+	// 2. Same conversation + same requester + tight cross-device race window (<= 90s) + strong topic overlap
+	if cidA == "" || cidB == "" || !strings.EqualFold(cidA, cidB) {
+		return false, ""
+	}
+	reqA := strings.TrimSpace(a.SourceRequester)
+	reqB := strings.TrimSpace(b.SourceRequester)
+	if reqA != "" && reqB != "" && !strings.EqualFold(reqA, reqB) {
+		return false, ""
+	}
+	tA, okA := crossDeviceTaskRefTime(a)
+	tB, okB := crossDeviceTaskRefTime(b)
+	if !okA || !okB {
+		return false, ""
+	}
+	delta := tA.Sub(tB)
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta > 90*time.Second {
+		return false, ""
+	}
+
+	// Ignore tokens coming from the group/channel name or requester name so unrelated tasks from the same person never collide.
+	ignoreRaw := strings.TrimSpace(a.SourceChannel + " " + b.SourceChannel + " " + reqA + " " + reqB)
+	_, ignoreIdents, ignoreBigrams := dtMergeExtractTokens(ignoreRaw)
+
+	coreA := dtMergeStripMentions(strings.TrimSpace(a.Title + "\n" + dtMergeStripTaskBoilerplate(a.Description)))
+	coreB := dtMergeStripMentions(strings.TrimSpace(b.Title + "\n" + dtMergeStripTaskBoilerplate(b.Description)))
+	titleA := dtMergeStripMentions(strings.TrimSpace(a.Title))
+	titleB := dtMergeStripMentions(strings.TrimSpace(b.Title))
+
+	fullScore := dtMergeTopicScoreWithIgnore(coreA, coreB, ignoreIdents, ignoreBigrams)
+	titleScore := dtMergeTopicScoreWithIgnore(titleA, titleB, ignoreIdents, ignoreBigrams)
+	bestScore := fullScore
+	if titleScore > bestScore {
+		bestScore = titleScore
+	}
+	if bestScore < 0.30 {
+		return false, ""
+	}
+
+	// Require concrete shared domain evidence (shared issue key, specific identifier, or >= 3 non-stop CJK bigrams).
+	issA, idA, bgA := dtMergeExtractTokens(coreA)
+	issB, idB, bgB := dtMergeExtractTokens(coreB)
+	for k := range ignoreIdents {
+		delete(idA, k)
+		delete(idB, k)
+	}
+	for k := range ignoreBigrams {
+		delete(bgA, k)
+		delete(bgB, k)
+	}
+	if issOv, _ := dtMergeOverlapRatio(issA, issB); issOv > 0 {
+		return true, "burst_dup"
+	}
+	idOv, _ := dtMergeOverlapRatio(idA, idB)
+	bgOv, _ := dtMergeOverlapRatio(bgA, bgB)
+	if bgOv >= 3 || (idOv >= 1 && bgOv >= 2) || idOv >= 2 {
+		return true, "burst_dup"
+	}
+	return false, ""
+}
+
+// FindCrossDeviceDingTalkMatch finds the deterministic canonical match for target among candidates
+// (preferring exact anchor matches first, then earliest canonical Dida ExternalID).
+func FindCrossDeviceDingTalkMatch(target domain.Task, candidates []domain.Task) (*domain.Task, string) {
+	var best *domain.Task
+	bestReason := ""
+	for i := range candidates {
+		cand := candidates[i]
+		if target.ID != "" && cand.ID == target.ID {
+			continue
+		}
+		if target.ExternalID != "" && cand.ExternalID != "" && strings.EqualFold(target.ExternalID, cand.ExternalID) {
+			continue
+		}
+		isDup, reason := IsCrossDeviceDingTalkDuplicate(target, cand)
+		if !isDup {
+			continue
+		}
+		if best == nil {
+			cp := cand
+			best = &cp
+			bestReason = reason
+			continue
+		}
+		if reason == "exact_anchor" && bestReason != "exact_anchor" {
+			cp := cand
+			best = &cp
+			bestReason = reason
+			continue
+		}
+		if reason == bestReason && CrossDeviceCanonicalExternalIDLess(cand.ExternalID, best.ExternalID) {
+			cp := cand
+			best = &cp
+			bestReason = reason
+		}
+	}
+	return best, bestReason
 }
