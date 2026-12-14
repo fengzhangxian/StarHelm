@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -526,5 +528,62 @@ func TestSplitFollowUpCodeReinspectHeuristicAndFallbackNotice(t *testing.T) {
 	j3, _ := s.GetSplitJob("t_fu_1")
 	if j3.Proposal == nil || !j3.Proposal.CodeInspected || len(j3.Proposal.InspectedRepos) != 1 || j3.Proposal.InspectedRepos[0] != "community" {
 		t.Fatalf("expected fast follow-up to inherit CodeInspected & InspectedRepos, got %+v", j3.Proposal)
+	}
+}
+
+func TestSplitResolveCodeReposExcludesLegacyAndMatchesDescription(t *testing.T) {
+	root := t.TempDir()
+	mk := func(name string) string {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		return p
+	}
+	pOonaOld := mk("oona")
+	pDecorOld := mk("decorbeauty")
+	pBffOona := mk("bffoona")
+	pCommunity := mk("community")
+
+	cfg := domain.DefaultSettings()
+	cfg.Repos = []domain.RepoEntry{
+		{Name: "赢他科技", Path: root, IsGit: false},
+		{Name: "oona", Path: pOonaOld, IsGit: true, Description: "老版 Python OONA", ExcludeFromSplit: true},
+		{Name: "decorbeauty", Path: pDecorOld, IsGit: true, Description: "旧 PHP 仓", ExcludeFromSplit: true},
+		{Name: "bffoona", Path: pBffOona, IsGit: true, Description: "OONA 新版后端主服务，含用户贴纸与模板管理"},
+		{Name: "community", Path: pCommunity, IsGit: true, Description: "OONA 社区帖子与互动服务"},
+	}
+	task := domain.Task{
+		Title:         "【后台】用户贴纸（Inspo 明细）",
+		Description:   "OONA-1.4.0 用户贴纸只读查询与原图授权",
+		SourceProject: "APP & Darwin",
+		SourceChannel: "APP & Darwin · OONA-1.4.0",
+	}
+
+	// 1. Auto mode must exclude ExcludeFromSplit repos AND non-Git parent dir, and rank bffoona #1
+	mode, targets, err := intelResolveSplitCodeRepos(task, cfg, domain.SplitProposalOptions{
+		UseAI:           true,
+		InspectCode:     true,
+		CodeInspectMode: "auto",
+	})
+	if err != nil || mode != "auto" {
+		t.Fatalf("auto resolve failed: mode=%q err=%v", mode, err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("expected only 2 active git repos (excluding legacy + parent dir), got %+v", targets)
+	}
+	if targets[0].Name != "bffoona" {
+		t.Fatalf("expected bffoona ranked #1 via reverse token + description match, got %+v", targets)
+	}
+
+	// 2. Explicit parent directory selection must list active children AND forbid excluded legacy repos in prompt
+	var b strings.Builder
+	intelAppendSplitCodeReposSection(&b, "repos", []intelSplitRepoTarget{{Name: "赢他科技", Path: root, IsGit: false}}, cfg.Repos)
+	sec := b.String()
+	if !strings.Contains(sec, "所选工作区下的活跃子仓库清单") || !strings.Contains(sec, "bffoona") {
+		t.Fatalf("expected active child repos listed for parent workspace, got:\n%s", sec)
+	}
+	if !strings.Contains(sec, "严禁查证/忽略的归档或老旧仓库") || !strings.Contains(sec, "oona") || !strings.Contains(sec, "decorbeauty") {
+		t.Fatalf("expected excluded legacy repos explicitly forbidden in prompt, got:\n%s", sec)
 	}
 }

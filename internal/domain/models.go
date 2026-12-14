@@ -572,10 +572,12 @@ type DingTalkJobHealth struct {
 
 // RepoEntry represents a configured local code repository for fast dispatch recommendation (§4.3).
 type RepoEntry struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	IsGit   bool   `json:"isGit"`
-	Default bool   `json:"default,omitempty"`
+	Name             string `json:"name"`
+	Path             string `json:"path"`
+	IsGit            bool   `json:"isGit"`
+	Default          bool   `json:"default,omitempty"`
+	Description      string `json:"description,omitempty"`      // Repo purpose/module ownership for AI split grounding
+	ExcludeFromSplit bool   `json:"excludeFromSplit,omitempty"` // Exclude legacy/archived repos from AI split auto-discovery & inspection
 }
 
 // AppSettings persists all appearance, desktop, sync, concurrency, DND & isolation preferences (§5).

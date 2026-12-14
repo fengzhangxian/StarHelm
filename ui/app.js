@@ -17512,18 +17512,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="ws-repo-list">
               ${repoList.map(r => {
                 const isDef = sameWs(r.path, defWs);
-                return `<div class="ws-repo-row${isDef ? ' is-default' : ''}">
-                  <div class="ws-repo-info">
+                const isExcl = Boolean(r.excludeFromSplit);
+                return `<div class="ws-repo-row${isDef ? ' is-default' : ''}${isExcl ? ' is-excluded' : ''}" style="${isExcl ? 'opacity:.74;' : ''}flex-wrap:wrap;gap:6px">
+                  <div class="ws-repo-info" style="min-width:220px;flex:1">
                     <span class="ws-repo-name">
                       <span>${esc(r.name)}</span>
                       <span class="ws-repo-tag">${r.isGit ? 'Git 仓库' : '工作区'}</span>
                       ${isDef ? '<span class="ws-repo-tag is-def">默认目录</span>' : ''}
+                      ${isExcl ? '<span class="ws-repo-tag" style="color:var(--warn,#f59e0b);border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.10)">不参与拆单</span>' : ''}
                     </span>
                     <span class="ws-repo-path" title="${esc(r.path)}">${esc(r.path)}</span>
                   </div>
                   <div class="ws-repo-acts">
+                    <button class="sb-mini-act${isExcl ? ' is-on' : ''}" type="button" data-toggle-repo-excl="${esc(r.path)}" data-excl-val="${isExcl ? '0' : '1'}" title="${isExcl ? '重新允许该仓库参与 AI 拆单查证' : '标记为老仓/归档仓，AI 拆单将自动忽略'}">${isExcl ? '恢复拆单' : '排除拆单'}</button>
                     ${isDef ? '' : `<button class="sb-mini-act" type="button" data-set-def-repo="${esc(r.path)}">设为默认</button>`}
                     <button class="sb-mini-act" type="button" data-rm-repo="${esc(r.path)}" title="从常用列表移除（不删除本机文件）">移除</button>
+                  </div>
+                  <div style="width:100%;display:flex;align-items:center;gap:6px;margin-top:2px">
+                    <input type="text" class="native-input" data-repo-desc-input="${esc(r.path)}" value="${esc(r.description || '')}" placeholder="仓库用途说明（供 AI 拆单精准识别，如：OONA 新版后端主服务 / 老版归档仓）" style="flex:1;height:26px;font-size:11.5px" />
                   </div>
                 </div>`;
               }).join('')}
@@ -21052,7 +21058,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       return;
     }
-    const rmRepoBtn = e.target.closest('[data-rm-repo]');
+      const toggleRepoExclBtn = e.target.closest('[data-toggle-repo-excl]');
+      if (toggleRepoExclBtn) {
+        const rp = toggleRepoExclBtn.dataset.toggleRepoExcl;
+        const nextExcl = toggleRepoExclBtn.dataset.exclVal === '1';
+        await runGuardedAction('repoExcl:' + rp, toggleRepoExclBtn, async () => {
+          try {
+            const snap = await callBackend('updateRepoMeta', { path: rp, excludeFromSplit: nextExcl });
+            if (snap) {
+              setSnapshot(snap);
+              if (ui.settingsDraft) ui.settingsDraft.repos = snap.settings?.repos || [];
+              renderSettingsModal();
+              toast(nextExcl ? '已设为不参与 AI 拆单' : '已恢复参与 AI 拆单');
+            }
+          } catch (err) { toast('更新失败：' + (err?.message || err)); }
+        });
+        return;
+      }
+      const rmRepoBtn = e.target.closest('[data-rm-repo]');
     if (rmRepoBtn) {
       const rp = rmRepoBtn.dataset.rmRepo;
       await runGuardedAction('rmRepo:' + rp, rmRepoBtn, async () => {
@@ -23521,6 +23544,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (e.target.closest?.('.md-wysiwyg')) refreshToolbarActiveStates();
   });
   document.addEventListener('change', async e => {
+    if (e.target && e.target.matches && e.target.matches('[data-repo-desc-input]')) {
+      const rp = e.target.dataset.repoDescInput || '';
+      const descVal = String(e.target.value || '').trim();
+      if (rp) {
+        try {
+          const snap = await callBackend('updateRepoMeta', { path: rp, description: descVal });
+          if (snap) {
+            setSnapshot(snap);
+            if (ui.settingsDraft) ui.settingsDraft.repos = snap.settings?.repos || [];
+            toast('仓库说明已保存');
+          }
+        } catch (err) { toast('保存仓库说明失败：' + (err?.message || err)); }
+      }
+      return;
+    }
     if (e.target.id === 'sbCatFilter') { ui.catFilter = e.target.value; renderSidebar(); }
     if (e.target.id === 'sbTimeFilter') { ui.timeFilter = e.target.value; renderSidebar(); }
     if (e.target.id === 'sbPrioFilter') { ui.prioFilter = e.target.value; renderSidebar(); }

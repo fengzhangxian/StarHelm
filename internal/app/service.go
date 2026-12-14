@@ -755,6 +755,36 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		s.invalidateSkillsCache()
 		return s.sched.Snapshot(ctx)
 
+	case "updateRepoMeta":
+		var p struct {
+			Path             string  `json:"path"`
+			Description      *string `json:"description"`
+			ExcludeFromSplit *bool   `json:"excludeFromSplit"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+			return nil, errors.New("目录路径不能为空")
+		}
+		norm := filepath.ToSlash(filepath.Clean(strings.TrimSpace(p.Path)))
+		_, err := s.store.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			for i := range c.Repos {
+				rNorm := filepath.ToSlash(filepath.Clean(strings.TrimSpace(c.Repos[i].Path)))
+				if strings.EqualFold(rNorm, norm) || strings.EqualFold(c.Repos[i].Path, p.Path) {
+					if p.Description != nil {
+						c.Repos[i].Description = strings.TrimSpace(*p.Description)
+					}
+					if p.ExcludeFromSplit != nil {
+						c.Repos[i].ExcludeFromSplit = *p.ExcludeFromSplit
+					}
+					return nil
+				}
+			}
+			return errors.New("未找到对应的已登记仓库")
+		})
+		if err != nil {
+			return nil, err
+		}
+		return s.sched.Snapshot(ctx)
+
 	case "savePromptTemplates":
 		var p struct {
 			Templates []domain.PromptTemplate `json:"templates"`

@@ -2127,35 +2127,38 @@
     const cfgRepos = Array.isArray(C()?.ui?.snap?.settings?.repos) ? C().ui.snap.settings.repos.filter(r => r && r.path) : [];
     const seen = new Set();
     const list = [];
-    const add = (p, label, isCurrent) => {
+    const add = (p, label, isCurrent, desc, excl) => {
       const clean = String(p || '').trim();
       if (!clean) return;
       const key = clean.toLowerCase();
       if (seen.has(key)) return;
       seen.add(key);
       const shortLbl = String(label || '').trim() || clean.replace(/\\/g, '/').split('/').pop() || clean;
-      list.push({ path: clean, label: shortLbl, isCurrent: Boolean(isCurrent) });
+      list.push({ path: clean, label: shortLbl, isCurrent: Boolean(isCurrent), description: String(desc || '').trim(), excludeFromSplit: Boolean(excl) });
     };
-    if (task?.workspacePath) add(task.workspacePath, task.repoLabel || '', true);
-    if (task?.repoPath) add(task.repoPath, task.repoLabel || '', true);
-    cfgRepos.forEach(r => add(r.path, r.name || '', false));
-    (S.splitRepoPaths || []).forEach(p => add(p, '', false));
+    if (task?.workspacePath) add(task.workspacePath, task.repoLabel || '', true, '', false);
+    if (task?.repoPath) add(task.repoPath, task.repoLabel || '', true, '', false);
+    cfgRepos.forEach(r => add(r.path, r.name || '', false, r.description || '', Boolean(r.excludeFromSplit)));
+    (S.splitRepoPaths || []).forEach(p => add(p, '', false, '', false));
     return list;
   }
 
   function renderSplitRepoChipsInner(task) {
     const candidates = collectSplitRepoCandidates(task);
     const q = String(S.splitRepoSearch || '').trim().toLowerCase();
-    const filtered = q
-      ? candidates.filter(c => c.label.toLowerCase().includes(q) || c.path.toLowerCase().includes(q))
-      : candidates;
     const selectedSet = new Set((S.splitRepoPaths || []).map(p => String(p || '').toLowerCase()));
+    const filtered = candidates.filter(c => {
+      if (c.excludeFromSplit && !selectedSet.has(c.path.toLowerCase()) && !q) return false;
+      if (!q) return true;
+      return c.label.toLowerCase().includes(q) || c.path.toLowerCase().includes(q) || (c.description || '').toLowerCase().includes(q);
+    });
     if (!filtered.length) {
       return '<div class="sm-muted" style="font-size:11px;padding:6px 4px">没有匹配的本地仓库</div>';
     }
     return filtered.map(c => {
       const active = S.splitCodeInspectMode === 'repos' && selectedSet.has(c.path.toLowerCase());
-      return `<button type="button" class="sm-split-repo-chip${active ? ' active' : ''}" data-sm-split-toggle-repo="${esc(c.path)}" title="${esc(c.path)}"${S.splitLoading ? ' disabled' : ''}>${active ? '<span class="sm-split-repo-chk">✓</span>' : ''}<span>${esc(c.label)}</span>${c.isCurrent ? '<span class="sm-split-repo-cur">当前</span>' : ''}</button>`;
+      const tip = c.description ? `${c.path}\n用途：${c.description}` : c.path;
+      return `<button type="button" class="sm-split-repo-chip${active ? ' active' : ''}" data-sm-split-toggle-repo="${esc(c.path)}" title="${esc(tip)}"${S.splitLoading ? ' disabled' : ''}${c.excludeFromSplit ? ' style="opacity:.65"' : ''}>${active ? '<span class="sm-split-repo-chk">✓</span>' : ''}<span>${esc(c.label)}</span>${c.isCurrent ? '<span class="sm-split-repo-cur">当前</span>' : ''}${c.excludeFromSplit ? '<span class="sm-split-repo-cur" style="opacity:.8">已排除</span>' : ''}</button>`;
     }).join('');
   }
 
@@ -2864,6 +2867,7 @@
             <button type="button" class="sm-split-auto-chip${S.splitCodeInspectMode === 'auto' ? ' active' : ''}" data-sm-split-code-mode="auto"${isJobBusy ? ' disabled' : ''}>✦ AI 自动识别</button>
             <input type="text" class="native-input sm-split-repo-search" data-sm-split-repo-search="1" value="${esc(S.splitRepoSearch || '')}" placeholder="搜索仓库（可多选）…" />
             ${selectedRepoNames.length > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-clear-repos="1"${isJobBusy ? ' disabled' : ''}>清空 (${selectedRepoNames.length})</button>` : ''}
+            <button type="button" class="sm-split-role-clear" data-open-stab="projects" title="编辑仓库用途说明或排除老旧仓库">管理仓库</button>
             <button type="button" class="btn sm-mini-btn" data-sm-split-toggle-repos="1">完成</button>
           </div>
           <div class="sm-split-repos-grid">${renderSplitRepoChipsInner(t)}</div>

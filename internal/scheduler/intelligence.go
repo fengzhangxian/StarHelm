@@ -829,8 +829,70 @@ func intelResolveSplitRepoPath(task domain.Task, cfg domain.AppSettings, request
 }
 
 type intelSplitRepoTarget struct {
-	Name string
-	Path string
+	Name        string
+	Path        string
+	Description string
+	IsGit       bool
+}
+
+func intelRepoPathIsAncestor(parentPath, childPath string) bool {
+	p := strings.ToLower(filepath.ToSlash(filepath.Clean(strings.TrimSpace(parentPath))))
+	c := strings.ToLower(filepath.ToSlash(filepath.Clean(strings.TrimSpace(childPath))))
+	if p == "" || c == "" || p == c {
+		return false
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return strings.HasPrefix(c, p)
+}
+
+func intelExtractAlnumTokens(s string) []string {
+	low := strings.ToLower(s)
+	seen := map[string]bool{}
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() >= 3 {
+			tok := cur.String()
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		}
+		cur.Reset()
+	}
+	for _, r := range low {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+func intelExtractCJKBigrams(s string) map[string]bool {
+	out := map[string]bool{}
+	var run []rune
+	flush := func() {
+		if len(run) >= 2 {
+			for i := 0; i < len(run)-1; i++ {
+				out[string(run[i:i+2])] = true
+			}
+		}
+		run = run[:0]
+	}
+	for _, r := range s {
+		if r >= 0x4e00 && r <= 0x9fff {
+			run = append(run, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
 }
 
 // intelResolveSplitCodeRepos resolves and validates repositories for read-only code inspection.
@@ -841,10 +903,10 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 		return "", nil, nil
 	}
 	mode := strings.ToLower(strings.TrimSpace(opts.CodeInspectMode))
-	repoNameByPath := map[string]string{}
+	repoMetaByPath := map[string]domain.RepoEntry{}
 	for _, r := range cfg.Repos {
 		if p := strings.TrimSpace(r.Path); p != "" {
-			repoNameByPath[strings.ToLower(filepath.Clean(p))] = strings.TrimSpace(r.Name)
+			repoMetaByPath[strings.ToLower(filepath.Clean(p))] = r
 		}
 	}
 	makeTarget := func(p string) (intelSplitRepoTarget, bool) {
@@ -856,19 +918,26 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 		if stErr != nil || !fi.IsDir() {
 			return intelSplitRepoTarget{}, false
 		}
-		name := repoNameByPath[strings.ToLower(filepath.Clean(p))]
+		meta := repoMetaByPath[strings.ToLower(filepath.Clean(p))]
+		name := strings.TrimSpace(meta.Name)
 		if name == "" {
 			name = filepath.Base(p)
 		}
-		return intelSplitRepoTarget{Name: name, Path: p}, true
+		return intelSplitRepoTarget{
+			Name:        name,
+			Path:        p,
+			Description: strings.TrimSpace(meta.Description),
+			IsGit:       meta.IsGit,
+		}, true
 	}
 
 	if mode == "auto" {
-		// Gather all configured repos (+ task's own repo), rank by relevance to the requirement text,
-		// and mount up to 10 most relevant directories so the AI can identify & inspect the right repo(s).
+		// Gather all non-excluded configured repos (+ task's own repo), skipping giant non-Git parent
+		// container directories when their child repos are already registered, and rank by bidirectional
+		// name + description relevance so active/documented repos always beat legacy traps.
 		seen := map[string]bool{}
 		var pool []intelSplitRepoTarget
-		addPool := func(p string) {
+		addPool := func(p string, respectExclude bool) {
 			t, ok := makeTarget(p)
 			if !ok {
 				return
@@ -877,21 +946,46 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 			if seen[k] {
 				return
 			}
+			if respectExclude {
+				if meta, hasMeta := repoMetaByPath[k]; hasMeta && meta.ExcludeFromSplit {
+					return
+				}
+			}
 			seen[k] = true
 			pool = append(pool, t)
 		}
-		addPool(task.WorkspacePath)
-		addPool(task.RepoPath)
+		addPool(task.WorkspacePath, true)
+		addPool(task.RepoPath, true)
 		for _, r := range cfg.Repos {
-			addPool(r.Path)
+			if r.ExcludeFromSplit {
+				continue
+			}
+			// Skip non-Git parent workspace folders (e.g. D:/赢他科技) in auto mode when child repos under it are registered,
+			// so auto-discovery inspects individual active repos instead of scanning excluded legacy subfolders inside the parent!
+			if !r.IsGit {
+				hasChildRepo := false
+				for _, other := range cfg.Repos {
+					if intelRepoPathIsAncestor(r.Path, other.Path) {
+						hasChildRepo = true
+						break
+					}
+				}
+				if hasChildRepo {
+					continue
+				}
+			}
+			addPool(r.Path, true)
 		}
 		if len(pool) == 0 {
 			if opts.UseAI {
-				return "", nil, errors.New("开启「读代码查证」但尚未配置任何有效的本地代码仓库，请先在设置中添加项目仓库或关闭读代码查证")
+				return "", nil, errors.New("开启「读代码查证」但尚未配置任何参与拆单的本地代码仓库，请在设置中检查仓库配置或取消排除")
 			}
 			return "", nil, nil
 		}
-		queryLow := strings.ToLower(task.Title + "\n" + task.Description + "\n" + opts.ExtraPrompt + "\n" + task.SourceProject)
+		queryRaw := task.Title + "\n" + task.Description + "\n" + opts.ExtraPrompt + "\n" + task.SourceProject + "\n" + task.SourceChannel
+		queryLow := strings.ToLower(queryRaw)
+		queryAlnum := intelExtractAlnumTokens(queryRaw)
+		queryBigrams := intelExtractCJKBigrams(queryRaw)
 		taskRepoKey := strings.ToLower(filepath.Clean(intelFallbackStr(strings.TrimSpace(task.WorkspacePath), strings.TrimSpace(task.RepoPath))))
 		type scoredRepo struct {
 			target intelSplitRepoTarget
@@ -918,6 +1012,34 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 				if len(tok) >= 3 && strings.Contains(queryLow, tok) {
 					sc += 10
 				}
+			}
+			// Reverse containment: if query mentions "oona" or "decor", repos like "bffoona" or "oona-admin"
+			// MUST match too instead of losing to a bare legacy "oona" repo!
+			for _, qtok := range queryAlnum {
+				if len(qtok) >= 4 && (strings.Contains(nameLow, qtok) || strings.Contains(baseLow, qtok)) {
+					sc += 22
+				}
+			}
+			// Description semantic matching (alphanumeric tokens + CJK bigrams)
+			if r.Description != "" {
+				sc += 6
+				descLow := strings.ToLower(r.Description)
+				for _, qtok := range queryAlnum {
+					if len(qtok) >= 3 && strings.Contains(descLow, qtok) {
+						sc += 14
+					}
+				}
+				descBigrams := intelExtractCJKBigrams(r.Description)
+				bgHits := 0
+				for bg := range descBigrams {
+					if queryBigrams[bg] {
+						bgHits++
+						if bgHits >= 6 {
+							break
+						}
+					}
+				}
+				sc += bgHits * 8
 			}
 			scored = append(scored, scoredRepo{target: r, score: sc})
 		}
@@ -4207,18 +4329,82 @@ func intelBuildSplitPromptWithContext(task domain.Task, mode string, cfg domain.
 	return intelBuildSplitPromptWithOptions(task, mode, cfg, yxCtx, domain.SplitProposalOptions{Mode: mode}, nil, nil, "", nil, "", nil, false)
 }
 
-func intelAppendSplitCodeReposSection(b *strings.Builder, codeMode string, codeRepos []intelSplitRepoTarget) {
+func intelAppendSplitCodeReposSection(b *strings.Builder, codeMode string, codeRepos []intelSplitRepoTarget, allConfiguredRepos []domain.RepoEntry) {
 	if len(codeRepos) == 0 {
 		return
 	}
 	if codeMode == "auto" {
 		b.WriteString("\n【AI 自动识别仓库 · 可查证本地代码库清单】\n")
-		b.WriteString("请先根据需求判断最相关的 1~3 个仓库，再用 Read/Grep/Glob 在对应路径下做精准只读核查（切勿修改文件）：\n")
+		b.WriteString("请先对照各仓库用途说明与需求判断最相关的 1~3 个活跃仓库，再用 Read/Grep/Glob 在对应路径下做精准只读核查（切勿修改文件）：\n")
 	} else {
 		b.WriteString("\n【用户指定查证代码库（可跨仓库核实上下游接口与调用链，切勿修改文件）】\n")
 	}
 	for _, r := range codeRepos {
-		b.WriteString(fmt.Sprintf("- %s：%s\n", r.Name, r.Path))
+		if desc := strings.TrimSpace(r.Description); desc != "" {
+			b.WriteString(fmt.Sprintf("- %s：%s（用途：%s）\n", r.Name, r.Path, desc))
+		} else {
+			b.WriteString(fmt.Sprintf("- %s：%s\n", r.Name, r.Path))
+		}
+	}
+
+	// When the user selected a parent workspace directory (e.g. D:/赢他科技), surface registered active sub-repos
+	// inside it so the AI navigates straight to the right active service instead of stumbling into legacy folders!
+	if codeMode != "auto" && len(allConfiguredRepos) > 0 {
+		var activeChildren []domain.RepoEntry
+		seenChild := map[string]bool{}
+		for _, target := range codeRepos {
+			if target.IsGit {
+				continue
+			}
+			for _, cr := range allConfiguredRepos {
+				if cr.ExcludeFromSplit || !intelRepoPathIsAncestor(target.Path, cr.Path) {
+					continue
+				}
+				k := strings.ToLower(filepath.Clean(cr.Path))
+				if seenChild[k] {
+					continue
+				}
+				seenChild[k] = true
+				activeChildren = append(activeChildren, cr)
+			}
+		}
+		if len(activeChildren) > 0 {
+			b.WriteString("\n【所选工作区下的活跃子仓库清单（请按业务用途精准进入对应子仓查证）】\n")
+			for _, cr := range activeChildren {
+				if desc := strings.TrimSpace(cr.Description); desc != "" {
+					b.WriteString(fmt.Sprintf("- %s：%s（用途：%s）\n", cr.Name, cr.Path, desc))
+				} else {
+					b.WriteString(fmt.Sprintf("- %s：%s\n", cr.Name, cr.Path))
+				}
+			}
+		}
+	}
+
+	// Explicitly forbid reading/citing any repo the user marked ExcludeFromSplit (e.g. deprecated/legacy repos)
+	var excluded []domain.RepoEntry
+	selectedKeys := map[string]bool{}
+	for _, r := range codeRepos {
+		selectedKeys[strings.ToLower(filepath.Clean(r.Path))] = true
+	}
+	for _, cr := range allConfiguredRepos {
+		if !cr.ExcludeFromSplit {
+			continue
+		}
+		// If the user explicitly picked this exact excluded repo by itself, honor their explicit selection.
+		if codeMode != "auto" && selectedKeys[strings.ToLower(filepath.Clean(cr.Path))] {
+			continue
+		}
+		excluded = append(excluded, cr)
+	}
+	if len(excluded) > 0 {
+		b.WriteString("\n【严禁查证/忽略的归档或老旧仓库（最高约束）】以下仓库已由用户标记为不参与 AI 拆单，切勿读取、检索、引用其源码，也绝不可将其作为拆单或派单依据：\n")
+		for _, er := range excluded {
+			if desc := strings.TrimSpace(er.Description); desc != "" {
+				b.WriteString(fmt.Sprintf("- %s（%s）：%s\n", er.Name, er.Path, desc))
+			} else {
+				b.WriteString(fmt.Sprintf("- %s（%s）\n", er.Name, er.Path))
+			}
+		}
 	}
 }
 
@@ -4245,7 +4431,7 @@ func intelBuildSplitPromptWithOptions(
 			b.WriteString("- 你当前处于只读代码查证模式，最多只能执行 **2 轮只读工具调用（总计不超过 4 次 rg/Grep/Read）**！\n")
 			b.WriteString("- 第 1 轮：定位最相关的 1~2 个仓库入口文件；第 2 轮：只读 1~3 个核心源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 测试文件）。\n")
 			b.WriteString("- 读完后**立即停止继续探索**，直接输出严格合法的 JSON（绝不展开第 3 轮检索；严禁调用 subagent/swarm/workflow/schedule，也不要修改任何文件）。\n")
-			intelAppendSplitCodeReposSection(&b, codeMode, codeRepos)
+			intelAppendSplitCodeReposSection(&b, codeMode, codeRepos, cfg.Repos)
 		}
 		b.WriteString("要求只输出严格合法的 JSON 对象：\n")
 		b.WriteString(`{"rationale":"一句话简短说明拆分思路","items":[{"title":"子任务标题（简洁）","description":"简明写清楚要做什么（自然口吻）","acceptance":"具体的核对要点（简明，可留空）","rationale":"一句话改动依据（如定位到的模块/文件）","dependsOnIndex":-1}]}` + "\n")
@@ -4326,7 +4512,7 @@ func intelBuildSplitPromptWithOptions(
 			b.WriteString("   - 第 2 轮：只读 1~3 个最关键的核心源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 测试文件与规范文档）；\n")
 			b.WriteString("   - 读完后**立即停止继续探索**，直接一次性输出严格合法的 JSON（绝不展开第 3 轮检索；严禁调用 subagent/swarm/workflow/schedule 等异步派发工具，切勿修改任何文件，也不要等待人工审批）。\n")
 		}
-		intelAppendSplitCodeReposSection(&b, codeMode, codeRepos)
+		intelAppendSplitCodeReposSection(&b, codeMode, codeRepos, cfg.Repos)
 	}
 	b.WriteString("\n【可用拆单端/角色清单】" + strings.Join(roleDescs, "、") + "\n")
 	if len(memberProfiles) > 0 {
@@ -4369,8 +4555,15 @@ func intelBuildSplitPromptWithOptions(
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
 		for _, r := range cfg.Repos {
+			if r.ExcludeFromSplit {
+				continue
+			}
 			if n := strings.TrimSpace(r.Name); n != "" {
-				repoNames = append(repoNames, n)
+				if d := strings.TrimSpace(r.Description); d != "" {
+					repoNames = append(repoNames, fmt.Sprintf("%s(%s)", n, d))
+				} else {
+					repoNames = append(repoNames, n)
+				}
 			}
 		}
 		if len(repoNames) > 0 {
