@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -215,6 +216,73 @@ func AnnotateUnifiedDiff(files []CodeupDiffFile, maxPromptChars, maxPreviewChars
 	res.AnnotatedText = strings.TrimSpace(promptBuf.String())
 	res.PreviewText = strings.TrimSpace(previewBuf.String())
 	return res
+}
+
+// AnnotateSingleFileDiff formats one changed file's complete unified diff with explicit new-file
+// line numbers (never truncated by whole-MR preview budgets) and returns the sorted list of valid
+// new-file anchor line numbers for interactive inline comments.
+func AnnotateSingleFileDiff(f CodeupDiffFile) (annotated string, validLines []int, added, deleted int) {
+	path := NormalizeDiffPath(f.NewPath)
+	if path == "" {
+		path = NormalizeDiffPath(f.OldPath)
+	}
+	added, deleted = f.AddedLines, f.DeletedLines
+	if added == 0 && deleted == 0 && f.Diff != "" {
+		added, deleted = CountUnifiedDiffStats(f.Diff)
+	}
+	var b strings.Builder
+	tag := ""
+	if f.NewFile {
+		tag = " [新增]"
+	} else if f.DeletedFile {
+		tag = " [删除]"
+	} else if f.RenamedFile {
+		tag = fmt.Sprintf(" [重命名自 %s]", NormalizeDiffPath(f.OldPath))
+	}
+	b.WriteString(fmt.Sprintf("=== FILE: %s%s (+%d / -%d) ===\n", path, tag, added, deleted))
+	if strings.TrimSpace(f.Diff) == "" {
+		b.WriteString("（无文本 diff，可能为二进制或纯重命名）\n")
+		return strings.TrimSpace(b.String()), nil, added, deleted
+	}
+	lineSet := map[int]bool{}
+	lines := strings.Split(strings.ReplaceAll(f.Diff, "\r\n", "\n"), "\n")
+	newLine := 0
+	inHunk := false
+	for _, ln := range lines {
+		if strings.HasPrefix(ln, "diff --git") || strings.HasPrefix(ln, "index ") ||
+			strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "+++ ") {
+			continue
+		}
+		if m := hunkHeaderRe.FindStringSubmatch(ln); len(m) >= 4 {
+			nStart, _ := strconv.Atoi(m[3])
+			newLine = nStart
+			inHunk = true
+			b.WriteString(ln + "\n")
+			continue
+		}
+		if !inHunk {
+			continue
+		}
+		if strings.HasPrefix(ln, "+") {
+			lineSet[newLine] = true
+			b.WriteString(fmt.Sprintf("L%d: %s\n", newLine, ln))
+			newLine++
+		} else if strings.HasPrefix(ln, "-") {
+			b.WriteString(fmt.Sprintf("    %s\n", ln))
+		} else if strings.HasPrefix(ln, `\`) {
+			continue
+		} else if newLine > 0 {
+			lineSet[newLine] = true
+			b.WriteString(fmt.Sprintf("L%d: %s\n", newLine, ln))
+			newLine++
+		}
+	}
+	validLines = make([]int, 0, len(lineSet))
+	for l := range lineSet {
+		validLines = append(validLines, l)
+	}
+	sort.Ints(validLines)
+	return strings.TrimSpace(b.String()), validLines, added, deleted
 }
 
 // ValidateInlineTarget checks whether (filePath, line) can safely be posted as a Yunxiao INLINE_COMMENT.

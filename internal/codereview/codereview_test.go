@@ -480,3 +480,204 @@ func TestNormalizeMRStateToBeMergedAndPatchSetVersion(t *testing.T) {
 		t.Fatalf("expected source version count 1, got %d", got)
 	}
 }
+
+func TestNormalizeCodeupMRURLAndGetReviewFileDiff(t *testing.T) {
+	// 1. URL normalization guarantees direct MR detail URL even if Yunxiao only returned repo webUrl
+	if got := normalizeCodeupMRURL("https://codeup.aliyun.com/org1/app/bffoona", "org1", "org1/app/bffoona", "246"); got != "https://codeup.aliyun.com/org1/app/bffoona/change/246" {
+		t.Fatalf("expected repo webUrl normalized with /change/246, got %q", got)
+	}
+	if got := normalizeCodeupMRURL("", "org1", "app/bffoona", "246"); got != "https://codeup.aliyun.com/org1/app/bffoona/change/246" {
+		t.Fatalf("expected synthesized MR URL, got %q", got)
+	}
+	if got := normalizeCodeupMRURL("https://codeup.aliyun.com/org1/app/bffoona/change/246", "org1", "app/bffoona", "246"); got != "https://codeup.aliyun.com/org1/app/bffoona/change/246" {
+		t.Fatalf("expected existing /change/ URL preserved, got %q", got)
+	}
+
+	// 2. GetReviewFileDiff returns untruncated diff for ANY file in a large MR and caches per revision
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var diffCalls int32
+	mc := &mockCodeupClient{
+		identity: CodeupIdentity{OrgID: "org1", UserID: "u_me", UserName: "冯彰显"},
+		diffs: map[string][]CodeupDiffFile{
+			"r1": {
+				{NewPath: "a/First.java", Diff: "@@ -1,2 +1,3 @@\n class First {\n+  int a = 1;\n }"},
+				{NewPath: "z/EightyEighth.java", NewFile: true, Diff: "@@ -0,0 +1,3 @@\n+class EightyEighth {\n+  void ok() {}\n+}"},
+			},
+		},
+	}
+	wrapped := &countingDiffClient{mockCodeupClient: mc, diffCalls: &diffCalls}
+	_ = st.UpsertCodeReview(ctx, domain.CodeReviewItem{
+		ID:            "cr_big_1",
+		OrgID:         "org1",
+		RepoID:        "r1",
+		RepoName:      "bffoona",
+		LocalID:       "246",
+		BaseCommitSHA: "base1",
+		HeadCommitSHA: "head1",
+	})
+	mgr := NewManager(Options{Store: st, Codeup: wrapped})
+	defer mgr.Close()
+
+	f1, err := mgr.GetReviewFileDiff(ctx, "cr_big_1", "z/EightyEighth.java")
+	if err != nil {
+		t.Fatalf("GetReviewFileDiff(1): %v", err)
+	}
+	if f1.FilePath != "z/EightyEighth.java" || !f1.NewFile || !strings.Contains(f1.Diff, "L2: +  void ok() {}") || len(f1.ValidLines) != 3 {
+		t.Fatalf("unexpected file diff result: %+v", f1)
+	}
+	// Second file request must hit in-memory revision cache (still 1 CompareDiff call)
+	f2, err := mgr.GetReviewFileDiff(ctx, "cr_big_1", "a/First.java")
+	if err != nil {
+		t.Fatalf("GetReviewFileDiff(2): %v", err)
+	}
+	if !strings.Contains(f2.Diff, "L2: +  int a = 1;") {
+		t.Fatalf("unexpected cached file diff: %+v", f2)
+	}
+	if atomic.LoadInt32(&diffCalls) != 1 {
+		t.Fatalf("expected 1 CompareDiff call with cache hit, got %d", diffCalls)
+	}
+}
+
+type countingDiffClient struct {
+	*mockCodeupClient
+	diffCalls *int32
+}
+
+func (c *countingDiffClient) CompareDiff(ctx context.Context, cfg domain.AppSettings, orgID, repoID, fromRef, toRef string) ([]CodeupDiffFile, error) {
+	atomic.AddInt32(c.diffCalls, 1)
+	return c.mockCodeupClient.CompareDiff(ctx, cfg, orgID, repoID, fromRef, toRef)
+}
+
+func TestMultiRoundFixPushAutoRereviewWithoutUpdateTimeChange(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		f := cur.EffectiveFeatures()
+		f.CodeReview = true
+		cur.Features = &f
+		cr := domain.DefaultCodeReviewConfig()
+		cr.MaxConcurrency = 2
+		cr.WritebackMode = domain.CRWritebackLocalOnly
+		cr.OnlyAfterEnabled = false
+		cur.CodeReview = &cr
+		return nil
+	})
+
+	createdAt := time.Now().UTC().Add(-1 * time.Hour)
+	mr := CodeupMR{
+		OrgID: "org1", RepoID: "r1", RepoName: "bffoona", LocalID: "246",
+		Title: "图片去 Base64", AuthorID: "u_dev", AuthorName: "曹胜东",
+		SourceBranch: "feat/base64", TargetBranch: "main", State: "opened",
+		CreatedAt: createdAt, UpdatedAt: createdAt, // Yunxiao freezes updateTime at createTime on patchset push!
+	}
+	mc := &mockCodeupClient{
+		identity:  CodeupIdentity{OrgID: "org1", UserID: "u_me", UserName: "冯彰显"},
+		openMRs:   []CodeupMR{mr},
+		mrDetails: map[string]CodeupMR{"r1#246": mr},
+		patchSets: map[string][]CodeupPatchSet{
+			"r1#246": {
+				{BizID: "ps_t1", VersionNo: 1, RefType: "MERGE_TARGET", CommitID: "base1"},
+				{BizID: "ps_s1", VersionNo: 1, RefType: "MERGE_SOURCE", CommitID: "sha_v1"},
+			},
+		},
+		diffs: map[string][]CodeupDiffFile{
+			"r1": {{NewPath: "src/Svc.java", Diff: "@@ -1,2 +1,3 @@\n class Svc {\n+  void f() {}\n }"}},
+		},
+	}
+
+	var roundCalls int32
+	mgr := NewManager(Options{
+		Store:  st,
+		Codeup: mc,
+		RunAIFn: func(_ context.Context, _ domain.AppSettings, _ []domain.StationProbe, opts sources.HelperAIOptions) (string, string, error) {
+			n := atomic.AddInt32(&roundCalls, 1)
+			if n == 1 {
+				return `{"verdict":"issues","summary":"发现 1 处空指针风险。","findings":[{"severity":"blocker","filePath":"src/Svc.java","line":2,"title":"空指针风险","detail":"未判空"}]}`, "MockAI", nil
+			}
+			return `{"verdict":"pass","summary":"已核对上一轮问题均已修复，可以通过。","findings":[]}`, "MockAI", nil
+		},
+	})
+	defer mgr.Close()
+
+	// Round 1: initial sync & review finds 1 blocker
+	if _, err := mgr.SyncNow(ctx, false); err != nil {
+		t.Fatalf("SyncNow round1: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		it, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "246")
+		if it != nil && it.ReviewRound == 1 && it.Status == domain.CRStatusAwaitingConfirm {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	it1, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "246")
+	if it1 == nil || it1.ReviewRound != 1 || it1.Status != domain.CRStatusAwaitingConfirm {
+		t.Fatalf("expected round 1 awaiting_confirm, got %+v", it1)
+	}
+
+	// Reviewer submits NOT_PASS via StarHelm
+	if _, err := mgr.SubmitToYunxiao(ctx, domain.SubmitCodeReviewRequest{
+		ID: it1.ID, Opinion: "NOT_PASS", Summary: it1.Summary, Findings: it1.Findings,
+		CommentFormat: domain.CRCommentFormatInlineAndSummary,
+	}); err != nil {
+		t.Fatalf("SubmitToYunxiao NOT_PASS: %v", err)
+	}
+
+	// Author pushes v2 fix, BUT Yunxiao keeps mr.UpdatedAt == createdAt AND mr.Reviewers still carries NOT_PASS!
+	mc.mu.Lock()
+	mrWithOldNotPass := mr
+	mrWithOldNotPass.Reviewers = []CodeupReviewer{{ID: "u_me", Name: "冯彰显", ReviewOpinion: "NOT_PASS"}}
+	mc.openMRs = []CodeupMR{mrWithOldNotPass}
+	mc.mrDetails["r1#246"] = mrWithOldNotPass
+	mc.patchSets["r1#246"] = append(mc.patchSets["r1#246"], CodeupPatchSet{
+		BizID: "ps_s2", VersionNo: 2, RefType: "MERGE_SOURCE", CommitID: "sha_v2",
+	})
+	mc.mu.Unlock()
+
+	// Background auto-poll (manual=false) MUST detect v2, trigger Round 2, and NOT falsely yield to manual_taken!
+	if _, err := mgr.SyncNow(ctx, false); err != nil {
+		t.Fatalf("SyncNow round2: %v", err)
+	}
+	deadline2 := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline2) {
+		it, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "246")
+		if it != nil && it.ReviewRound == 2 && it.Status == domain.CRStatusAwaitingConfirm {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	it2, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "246")
+	if it2 == nil || it2.ReviewRound != 2 || it2.Status != domain.CRStatusAwaitingConfirm || it2.Verdict != "pass" || len(it2.History) != 1 {
+		t.Fatalf("expected round 2 pass awaiting_confirm with 1 history entry, got %+v", it2)
+	}
+
+	// Another background poll while Round 2 awaits confirm with lingering Yunxiao NOT_PASS must NOT mark manual_taken!
+	if _, err := mgr.SyncNow(ctx, false); err != nil {
+		t.Fatalf("SyncNow after round2: %v", err)
+	}
+	it2After, _ := st.GetCodeReviewByMR(ctx, "r1", "bffoona", "246")
+	if it2After.Status != domain.CRStatusAwaitingConfirm {
+		t.Fatalf("lingering own NOT_PASS must not abort round 2 into %s", it2After.Status)
+	}
+
+	// Reviewer clicks PASS -> status transitions cleanly to CRStatusPassed!
+	passed, err := mgr.SubmitToYunxiao(ctx, domain.SubmitCodeReviewRequest{
+		ID: it2After.ID, Opinion: "PASS", Summary: it2After.Summary,
+		CommentFormat: domain.CRCommentFormatInlineAndSummary,
+	})
+	if err != nil || passed.Status != domain.CRStatusPassed {
+		t.Fatalf("expected PASS submission to succeed, err=%v item=%+v", err, passed)
+	}
+}

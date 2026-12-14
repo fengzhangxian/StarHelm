@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   BackHandler,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -149,7 +150,32 @@ export function CodeReviewDetailScreen({
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        <Text style={[styles.title, { color: theme.text1 }]}>{item.title || item.displayTitle}</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+          <Text style={[styles.title, { color: theme.text1, flex: 1 }]}>{item.title || item.displayTitle}</Text>
+          {item.url ? (
+            <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                void Linking.openURL(item.url!).catch(() => {});
+              }}
+              hitSlop={8}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 3,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: RADIUS.pill,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.accentBorder,
+                backgroundColor: theme.accentSoft,
+              }}
+            >
+              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>云效打开</Text>
+              <Ionicons name="open-outline" size={12} color={theme.accent} />
+            </Pressable>
+          ) : null}
+        </View>
         {item.highRisk && (item.riskFlags || []).length > 0 && (
           <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: theme.warnBorder }}>
             <View style={styles.riskInner}>

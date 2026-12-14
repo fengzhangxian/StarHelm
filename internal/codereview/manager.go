@@ -20,6 +20,24 @@ import (
 // RunAIFunc abstracts AI review execution so unit tests can inject deterministic outputs cleanly.
 type RunAIFunc func(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, opts sources.HelperAIOptions) (string, string, error)
 
+type cachedDiffEntry struct {
+	fetchedAt time.Time
+	files     []CodeupDiffFile
+}
+
+// FileDiffResult carries the complete line-numbered diff for one changed file in a CodeReviewItem.
+type FileDiffResult struct {
+	FilePath     string `json:"filePath"`
+	OldPath      string `json:"oldPath,omitempty"`
+	NewFile      bool   `json:"newFile,omitempty"`
+	Deleted      bool   `json:"deleted,omitempty"`
+	Renamed      bool   `json:"renamed,omitempty"`
+	Added        int    `json:"added"`
+	DeletedLines int    `json:"deletedLines"`
+	Diff         string `json:"diff"`
+	ValidLines   []int  `json:"validLines,omitempty"`
+}
+
 // Manager is the self-contained, plugin-ready Code Review engine with its own concurrency pool,
 // background polling loop, PatchSet deduplication, guardrail checks, and Yunxiao writeback.
 type Manager struct {
@@ -37,6 +55,7 @@ type Manager struct {
 	inQueue        map[string]bool
 	active         map[string]context.CancelFunc
 	extraHints     map[string]string
+	diffCache      map[string]cachedDiffEntry
 	syncing        bool
 	lastPollAt     *time.Time
 	lastPollError  string
@@ -80,6 +99,7 @@ func NewManager(opts Options) *Manager {
 		inQueue:    make(map[string]bool),
 		active:     make(map[string]context.CancelFunc),
 		extraHints: make(map[string]string),
+		diffCache:  make(map[string]cachedDiffEntry),
 		wakeCh:     make(chan struct{}, 1),
 	}
 }
@@ -268,6 +288,141 @@ func (m *Manager) GetReview(ctx context.Context, id string) (*domain.CodeReviewI
 	return m.store.GetCodeReview(ctx, id)
 }
 
+func reviewDiffCacheKey(item *domain.CodeReviewItem) string {
+	if item == nil {
+		return ""
+	}
+	return item.ID + ":" + fallbackStr(item.BaseCommitSHA, item.TargetBranch) + ":" + fallbackStr(item.HeadCommitSHA, item.SourceBranch)
+}
+
+func (m *Manager) cacheDiffFiles(key string, files []CodeupDiffFile) {
+	if key == "" || len(files) == 0 {
+		return
+	}
+	cp := append([]CodeupDiffFile(nil), files...)
+	m.mu.Lock()
+	if m.diffCache == nil {
+		m.diffCache = make(map[string]cachedDiffEntry)
+	}
+	if len(m.diffCache) >= 12 {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range m.diffCache {
+			if oldestKey == "" || v.fetchedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.fetchedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(m.diffCache, oldestKey)
+		}
+	}
+	m.diffCache[key] = cachedDiffEntry{fetchedAt: time.Now(), files: cp}
+	m.mu.Unlock()
+}
+
+func (m *Manager) getCachedDiffFiles(key string) ([]CodeupDiffFile, bool) {
+	if key == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	ent, ok := m.diffCache[key]
+	m.mu.Unlock()
+	if !ok || time.Since(ent.fetchedAt) > 30*time.Minute {
+		return nil, false
+	}
+	return ent.files, true
+}
+
+// GetReviewFileDiff fetches (with in-memory revision caching) the complete, untruncated line-numbered
+// diff for a specific changed file so reviewers can inspect any file in large MRs interactively.
+func (m *Manager) GetReviewFileDiff(ctx context.Context, id, filePath string) (*FileDiffResult, error) {
+	item, err := m.store.GetCodeReview(ctx, strings.TrimSpace(id))
+	if err != nil || item == nil {
+		return nil, errors.New("未找到该代码评审记录")
+	}
+	cacheKey := reviewDiffCacheKey(item)
+	diffFiles, ok := m.getCachedDiffFiles(cacheKey)
+	if !ok {
+		cfg, err := m.store.LoadSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		orgID := strings.TrimSpace(item.OrgID)
+		if orgID == "" {
+			if ident, iErr := m.codeup.ResolveIdentity(ctx, cfg); iErr == nil {
+				orgID = ident.OrgID
+			}
+		}
+		repoRef := fallbackStr(item.RepoID, item.RepoPath)
+		fromRef := fallbackStr(item.BaseCommitSHA, item.TargetBranch)
+		toRef := fallbackStr(item.HeadCommitSHA, item.SourceBranch)
+		if fromRef == "" || toRef == "" {
+			return nil, errors.New("缺少源分支或目标分支引用，无法加载文件 Diff")
+		}
+		var diffErr error
+		if orgID != "" && repoRef != "" {
+			diffFiles, diffErr = m.codeup.CompareDiff(ctx, cfg, orgID, repoRef, fromRef, toRef)
+		}
+		if (diffErr != nil || len(diffFiles) == 0) && len(cfg.Repos) > 0 {
+			if localRepoPath, _ := MatchLocalRepoPath(cfg.Repos, item.RepoName, item.RepoPath); localRepoPath != "" {
+				if localFiles, lErr := ReadLocalGitDiffFallback(ctx, localRepoPath, fromRef, toRef); lErr == nil && len(localFiles) > 0 {
+					diffFiles = localFiles
+					diffErr = nil
+				}
+			}
+		}
+		if diffErr != nil {
+			return nil, fmt.Errorf("拉取文件 Diff 失败: %w", diffErr)
+		}
+		if len(diffFiles) == 0 {
+			return nil, errors.New("未获取到该 MR 的 Diff 内容")
+		}
+		m.cacheDiffFiles(cacheKey, diffFiles)
+	}
+
+	want := NormalizeDiffPath(filePath)
+	var matched *CodeupDiffFile
+	if want == "" && len(diffFiles) > 0 {
+		matched = &diffFiles[0]
+	} else {
+		wantLow := strings.ToLower(want)
+		for i := range diffFiles {
+			np := NormalizeDiffPath(fallbackStr(diffFiles[i].NewPath, diffFiles[i].OldPath))
+			op := NormalizeDiffPath(diffFiles[i].OldPath)
+			if strings.EqualFold(np, want) || (op != "" && strings.EqualFold(op, want)) {
+				matched = &diffFiles[i]
+				break
+			}
+		}
+		if matched == nil {
+			for i := range diffFiles {
+				npLow := strings.ToLower(NormalizeDiffPath(fallbackStr(diffFiles[i].NewPath, diffFiles[i].OldPath)))
+				if strings.HasSuffix(npLow, "/"+wantLow) || strings.HasSuffix(wantLow, "/"+npLow) {
+					matched = &diffFiles[i]
+					break
+				}
+			}
+		}
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("未在本次变更中找到文件 %s", filePath)
+	}
+	annotated, validLines, add, del := AnnotateSingleFileDiff(*matched)
+	fp := NormalizeDiffPath(fallbackStr(matched.NewPath, matched.OldPath))
+	return &FileDiffResult{
+		FilePath:     fp,
+		OldPath:      NormalizeDiffPath(matched.OldPath),
+		NewFile:      matched.NewFile,
+		Deleted:      matched.DeletedFile,
+		Renamed:      matched.RenamedFile,
+		Added:        add,
+		DeletedLines: del,
+		Diff:         annotated,
+		ValidLines:   validLines,
+	}, nil
+}
+
 // ListCodeupRepos queries Yunxiao Codeup repositories for quick repo selection in UI/Settings.
 func (m *Manager) ListCodeupRepos(ctx context.Context, search string) ([]CodeupRepo, error) {
 	cfg, err := m.store.LoadSettings(ctx)
@@ -364,27 +519,11 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		// Check if user already manually approved/rejected in Yunxiao UI.
 		manualOpinion := currentUserReviewerOpinion(mr.Reviewers, ident.UserID)
 
-		// Fast path: skip N+1 ListPatchSets call during background poll when existing MR has not updated
-		// and we already recorded its PatchSet ID (still check manualOpinion for instant manual-takeover yield,
-		// and never skip if a still-open MR was previously closed/falsely marked merged).
-		if !manual && existing != nil && existing.Status != domain.CRStatusQueued &&
-			existing.Status != domain.CRStatusClosed &&
-			existing.ToPatchSetBizID != "" && !mr.UpdatedAt.IsZero() && existing.MRUpdatedAt != nil &&
-			!mr.UpdatedAt.After(*existing.MRUpdatedAt) {
-			if existing.Status == domain.CRStatusSkipped {
-				continue
-			}
-			if manualOpinion != "" && existing.SubmittedOpinion == "" &&
-				existing.Status != domain.CRStatusPassed && existing.Status != domain.CRStatusRejected &&
-				existing.Status != domain.CRStatusManualTaken {
-				updated := *existing
-				updated.Status = domain.CRStatusManualTaken
-				updated.WritebackNote = fmt.Sprintf("检测到你已在云效手动提交评审结论（%s），星舵已自动退让。", manualOpinion)
-				updated.UpdatedAt = now
-				_ = m.store.UpsertCodeReview(ctx, updated)
-				m.cancelItem(updated.ID)
-				changedAny = true
-			}
+		// NOTE: Yunxiao Codeup does NOT reliably bump MR updateTime when the author pushes a new
+		// PatchSet (verified live: v2 pushed 45m later kept updateTime == createTime). Therefore we
+		// ALWAYS check ListPatchSets for open non-skipped MRs so author fix pushes automatically
+		// trigger incremental re-reviews within one poll interval!
+		if existing != nil && existing.Status == domain.CRStatusSkipped {
 			continue
 		}
 
@@ -394,26 +533,12 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		psVerCount := countSourcePatchSetVersions(patchSets, toPS)
 
 		if existing != nil {
-			// Skip user-dismissed items unless a newer patchset arrives? Keep skipped items quiet until user manually re-runs.
-			if existing.Status == domain.CRStatusSkipped {
-				continue
-			}
+			prevToPS := existing.ToPatchSetBizID
+			prevHeadSHA := existing.HeadCommitSHA
 			updated := *existing
 			applyMRMetaToItem(&updated, mr, ident.OrgID, fromPS, toPS, psVerCount, now)
 
-			// If user manually passed/rejected in Yunxiao web UI without StarHelm submitting it, yield cleanly.
-			if manualOpinion != "" && updated.SubmittedOpinion == "" &&
-				updated.Status != domain.CRStatusPassed && updated.Status != domain.CRStatusRejected {
-				updated.Status = domain.CRStatusManualTaken
-				updated.WritebackNote = fmt.Sprintf("检测到你已在云效手动提交评审结论（%s），星舵已自动退让。", manualOpinion)
-				updated.UpdatedAt = now
-				_ = m.store.UpsertCodeReview(ctx, updated)
-				m.cancelItem(updated.ID)
-				changedAny = true
-				continue
-			}
-
-			// Self-heal an MR that is actually OPEN on Yunxiao (e.g., reopened or previously misclassified before review).
+			// 1. Self-heal an MR that is actually OPEN on Yunxiao (e.g., reopened or previously misclassified).
 			if updated.Status == domain.CRStatusClosed && mr.State == "opened" {
 				updated.MRState = "opened"
 				updated.WritebackNote = ""
@@ -433,22 +558,54 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 				continue
 			}
 
-			// Detect new push (PatchSet changed after a completed review) -> incremental re-review!
-			newRevision := toPS.BizID != "" && updated.ReviewedPatchSetID != "" && toPS.BizID != updated.ReviewedPatchSetID
-			if !newRevision && toPS.CommitID != "" && updated.ReviewedCommitSHA != "" && toPS.CommitID != updated.ReviewedCommitSHA {
-				newRevision = true
-			}
-			if newRevision && updated.Status != domain.CRStatusQueued && updated.Status != domain.CRStatusReviewing {
-				// Archive current round into history before queuing incremental re-review.
-				if updated.ReviewRound > 0 && (updated.Summary != "" || len(updated.Findings) > 0) {
-					updated.History = appendRoundHistory(updated.History, updated)
-				}
+			// 2. Detect new push BEFORE manualOpinion yield:
+			//    - After a completed round: toPS differs from ReviewedPatchSetID / ReviewedCommitSHA.
+			//    - While a review is already queued/running: toPS differs from previously recorded ToPatchSetBizID / HeadCommitSHA
+			//      so stale in-flight analysis is cancelled and re-queued for the latest commit immediately.
+			newRevisionAfterReview := (toPS.BizID != "" && updated.ReviewedPatchSetID != "" && toPS.BizID != updated.ReviewedPatchSetID) ||
+				(toPS.CommitID != "" && updated.ReviewedCommitSHA != "" && toPS.CommitID != updated.ReviewedCommitSHA)
+			newRevisionWhileActive := (updated.Status == domain.CRStatusQueued || updated.Status == domain.CRStatusReviewing) &&
+				((toPS.BizID != "" && prevToPS != "" && toPS.BizID != prevToPS) ||
+					(toPS.CommitID != "" && prevHeadSHA != "" && toPS.CommitID != prevHeadSHA))
+
+			if newRevisionWhileActive {
+				m.cancelItem(updated.ID)
 				updated.TriggerSource = "incremental"
 				updated.Status = domain.CRStatusQueued
 				updated.ErrorMsg = ""
 				updated.UpdatedAt = now
 				_ = m.store.UpsertCodeReview(ctx, updated)
 				m.enqueue(updated.ID)
+				changedAny = true
+				continue
+			}
+			if newRevisionAfterReview && updated.Status != domain.CRStatusQueued && updated.Status != domain.CRStatusReviewing {
+				// Archive current round into history and clear round-scoped submission flags before incremental re-review.
+				if updated.ReviewRound > 0 && (updated.Summary != "" || len(updated.Findings) > 0) {
+					updated.History = appendRoundHistory(updated.History, updated)
+				}
+				updated.TriggerSource = "incremental"
+				updated.Status = domain.CRStatusQueued
+				updated.SubmittedOpinion = ""
+				updated.DraftCommentIDs = nil
+				updated.WritebackNote = ""
+				updated.ErrorMsg = ""
+				updated.UpdatedAt = now
+				_ = m.store.UpsertCodeReview(ctx, updated)
+				m.enqueue(updated.ID)
+				changedAny = true
+				continue
+			}
+
+			// 3. If user manually passed/rejected in Yunxiao web UI (not matching StarHelm's own submitted opinion
+			//    from this or the prior round), yield cleanly.
+			if manualOpinion != "" && !isOwnSubmittedOpinion(updated, manualOpinion) &&
+				updated.Status != domain.CRStatusPassed && updated.Status != domain.CRStatusRejected {
+				updated.Status = domain.CRStatusManualTaken
+				updated.WritebackNote = fmt.Sprintf("检测到你已在云效手动提交评审结论（%s），星舵已自动退让。", manualOpinion)
+				updated.UpdatedAt = now
+				_ = m.store.UpsertCodeReview(ctx, updated)
+				m.cancelItem(updated.ID)
 				changedAny = true
 				continue
 			}
@@ -499,7 +656,9 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 			continue
 		}
 		reconciled++
-		det, dErr := m.codeup.GetMRDetail(ctx, cfg, fallbackStr(ex.OrgID, ident.OrgID), fallbackStr(ex.RepoID, ex.RepoPath), ex.LocalID)
+		org := fallbackStr(ex.OrgID, ident.OrgID)
+		repo := fallbackStr(ex.RepoID, ex.RepoPath)
+		det, dErr := m.codeup.GetMRDetail(ctx, cfg, org, repo, ex.LocalID)
 		if dErr == nil && (det.State == "merged" || det.State == "closed") {
 			ex.MRState = det.State
 			ex.Status = domain.CRStatusClosed
@@ -508,6 +667,30 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 			_ = m.store.UpsertCodeReview(ctx, ex)
 			m.cancelItem(ex.ID)
 			changedAny = true
+		} else if dErr == nil && det.State == "opened" && ex.Status != domain.CRStatusQueued && ex.Status != domain.CRStatusReviewing {
+			// Also detect author fix pushes on manually tracked open MRs not in reviewerIds list!
+			if pss, pErr := m.codeup.ListPatchSets(ctx, cfg, org, repo, ex.LocalID); pErr == nil && len(pss) > 0 {
+				fromPS, toPS := resolveLatestPatchSetPair(pss)
+				psVerCount := countSourcePatchSetVersions(pss, toPS)
+				newRev := (toPS.BizID != "" && ex.ReviewedPatchSetID != "" && toPS.BizID != ex.ReviewedPatchSetID) ||
+					(toPS.CommitID != "" && ex.ReviewedCommitSHA != "" && toPS.CommitID != ex.ReviewedCommitSHA)
+				if newRev {
+					applyMRMetaToItem(&ex, det, org, fromPS, toPS, psVerCount, now)
+					if ex.ReviewRound > 0 && (ex.Summary != "" || len(ex.Findings) > 0) {
+						ex.History = appendRoundHistory(ex.History, ex)
+					}
+					ex.TriggerSource = "incremental"
+					ex.Status = domain.CRStatusQueued
+					ex.SubmittedOpinion = ""
+					ex.DraftCommentIDs = nil
+					ex.WritebackNote = ""
+					ex.ErrorMsg = ""
+					ex.UpdatedAt = now
+					_ = m.store.UpsertCodeReview(ctx, ex)
+					m.enqueue(ex.ID)
+					changedAny = true
+				}
+			}
 		}
 	}
 
@@ -596,6 +779,7 @@ func (m *Manager) TriggerManualReview(ctx context.Context, input, repoHint, loca
 	}
 	patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, orgID, fallbackStr(mr.RepoID, mr.RepoPath), mr.LocalID)
 	fromPS, toPS := resolveLatestPatchSetPair(patchSets)
+	psVerCount := countSourcePatchSetVersions(patchSets, toPS)
 
 	now := time.Now().UTC()
 	existing, _ := m.store.GetCodeReviewByMR(ctx, mr.RepoID, mr.RepoName, mr.LocalID)
@@ -605,13 +789,15 @@ func (m *Manager) TriggerManualReview(ctx context.Context, input, repoHint, loca
 		if item.ReviewRound > 0 && (item.Summary != "" || len(item.Findings) > 0) {
 			item.History = appendRoundHistory(item.History, item)
 		}
-		applyMRMetaToItem(&item, mr, orgID, fromPS, toPS, len(patchSets), now)
+		applyMRMetaToItem(&item, mr, orgID, fromPS, toPS, psVerCount, now)
 		item.TriggerSource = "manual"
 		item.Status = domain.CRStatusQueued
+		item.SubmittedOpinion = ""
+		item.DraftCommentIDs = nil
 		item.ErrorMsg = ""
 		item.UpdatedAt = now
 	} else {
-		item = newReviewItemFromMR(mr, orgID, fromPS, toPS, len(patchSets), "manual", now)
+		item = newReviewItemFromMR(mr, orgID, fromPS, toPS, psVerCount, "manual", now)
 		item.Status = domain.CRStatusQueued
 	}
 	if err := m.store.UpsertCodeReview(ctx, item); err != nil {
@@ -636,6 +822,8 @@ func (m *Manager) RerunReview(ctx context.Context, id, extraInstruction string) 
 	}
 	item.TriggerSource = "manual"
 	item.Status = domain.CRStatusQueued
+	item.SubmittedOpinion = ""
+	item.DraftCommentIDs = nil
 	item.ErrorMsg = ""
 	if strings.TrimSpace(extraInstruction) != "" {
 		item.WritebackNote = "补充重点：" + strings.TrimSpace(extraInstruction)
@@ -963,6 +1151,7 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 		fail("获取 MR Diff 失败：" + diffErr.Error())
 		return
 	}
+	m.cacheDiffFiles(reviewDiffCacheKey(item), diffFiles)
 
 	annotated := AnnotateUnifiedDiff(diffFiles, 60000, 32000)
 	item.Files = annotated.FileStats
@@ -1482,6 +1671,35 @@ func currentUserReviewerOpinion(reviewers []CodeupReviewer, userID string) strin
 	return ""
 }
 
+// isOwnSubmittedOpinion reports whether a Yunxiao reviewer opinion (e.g. NOT_PASS) was already
+// submitted by StarHelm itself in the current or most recent archived round, preventing Round 2+
+// incremental re-reviews from being falsely aborted as manual takeover.
+func isOwnSubmittedOpinion(item domain.CodeReviewItem, manualOpinion string) bool {
+	op := strings.ToUpper(strings.TrimSpace(manualOpinion))
+	if op == "" {
+		return false
+	}
+	same := func(sub string) bool {
+		s := strings.ToUpper(strings.TrimSpace(sub))
+		if s == "" {
+			return false
+		}
+		if s == op {
+			return true
+		}
+		return (s == "PASS" && op == "APPROVED") || (s == "APPROVED" && op == "PASS")
+	}
+	if same(item.SubmittedOpinion) {
+		return true
+	}
+	for i := len(item.History) - 1; i >= 0; i-- {
+		if strings.TrimSpace(item.History[i].SubmittedAs) != "" {
+			return same(item.History[i].SubmittedAs)
+		}
+	}
+	return false
+}
+
 func resolveLatestPatchSetPair(patchSets []CodeupPatchSet) (fromPS, toPS CodeupPatchSet) {
 	if len(patchSets) == 0 {
 		return CodeupPatchSet{}, CodeupPatchSet{}
@@ -1547,7 +1765,7 @@ func applyMRMetaToItem(it *domain.CodeReviewItem, mr CodeupMR, orgID string, fro
 	if mr.Description != "" {
 		it.Description = mr.Description
 	}
-	it.URL = fallbackStr(mr.WebURL, it.URL)
+	it.URL = normalizeCodeupMRURL(fallbackStr(mr.WebURL, it.URL), it.OrgID, it.RepoPath, it.LocalID)
 	it.AuthorID = fallbackStr(mr.AuthorID, it.AuthorID)
 	it.AuthorName = fallbackStr(mr.AuthorName, it.AuthorName)
 	it.SourceBranch = fallbackStr(mr.SourceBranch, it.SourceBranch)

@@ -3888,6 +3888,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"item": item}, nil
 
+	case "getCodeReviewFileDiff":
+		var p struct {
+			ID       string `json:"id"`
+			FilePath string `json:"filePath"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		dCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		res, err := mgr.GetReviewFileDiff(dCtx, p.ID, p.FilePath)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"file": res}, nil
+
 	case "syncCodeReviews":
 		mgr := s.ensureCodeReviewManager()
 		sCtx, cancel := context.WithTimeout(ctx, 45*time.Second)

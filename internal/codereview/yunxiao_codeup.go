@@ -608,7 +608,7 @@ func parseMRMap(m map[string]any, defaultOrgID string) (CodeupMR, bool) {
 		LocalID:      localID,
 		Title:        title,
 		Description:  mapStr(m, "description", "detail"),
-		WebURL:       mapStr(m, "detailUrl", "webUrl", "url", "web_url"),
+		WebURL:       normalizeCodeupMRURL(mapStr(m, "detailUrl", "webUrl", "url", "web_url"), defaultOrgID, mapStr(m, "targetProjectPathWithNamespace", "pathWithNamespace", "nameWithNamespace", "targetProjectNameWithNamespace", "projectNameWithNamespace", "sourceProjectPathWithNamespace"), localID),
 		State:        normalizeMRState(mapStr(m, "status", "state")),
 		SourceBranch: mapStr(m, "sourceBranch", "source_branch"),
 		TargetBranch: mapStr(m, "targetBranch", "target_branch"),
@@ -675,6 +675,29 @@ func normalizeMRState(raw string) string {
 	default:
 		return low
 	}
+}
+
+func normalizeCodeupMRURL(rawURL, orgID, repoPath, localID string) string {
+	u := strings.TrimSpace(rawURL)
+	lid := strings.TrimSpace(localID)
+	if u != "" {
+		if strings.Contains(u, "/change/") || strings.Contains(u, "/merge_requests/") {
+			return u
+		}
+		if lid != "" {
+			return strings.TrimRight(u, "/") + "/change/" + lid
+		}
+		return u
+	}
+	org := strings.TrimSpace(orgID)
+	rp := strings.Trim(strings.TrimSpace(repoPath), "/")
+	if rp != "" && lid != "" {
+		if org != "" && !strings.HasPrefix(rp, org+"/") {
+			return fmt.Sprintf("https://codeup.aliyun.com/%s/%s/change/%s", org, rp, lid)
+		}
+		return fmt.Sprintf("https://codeup.aliyun.com/%s/change/%s", rp, lid)
+	}
+	return ""
 }
 
 func deriveRepoShortName(repoPath, webURL, repoID string) string {

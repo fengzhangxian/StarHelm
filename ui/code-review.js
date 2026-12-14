@@ -33,6 +33,15 @@
     diffCache: {},   // cacheKey -> diffPreview string
     diffLoadingKey: '',
     diffExpanded: {}, // id -> true when showing > DIFF_INITIAL_LINES
+    diffFileCache: {}, // itemKey::filePath -> { filePath, oldPath, newFile, deleted, renamed, added, deletedLines, diff, validLines }
+    diffFileLoadingKey: '',
+    diffFileError: {}, // fileCacheKey -> string
+    diffFileExpanded: {}, // fileCacheKey -> true
+    selectedDiffFile: {}, // itemId -> filePath
+    diffFileSearch: '',
+    diffFileSearchComposing: false,
+    diffFileFilter: 'all', // all | unreviewed | findings
+    inlineCommentDraft: null, // { itemId, filePath, line, severity, title, suggestion }
     pendingDiffJump: null, // { filePath, line }
     eventDebounceTimer: null,
   };
@@ -130,8 +139,132 @@
     });
   }
 
+  function diffFileCacheKey(item, filePath) {
+    if (!item?.id || !filePath) return '';
+    return `${item.id}:${item.headCommitSha || item.reviewRound || 0}::${normDiffPath(filePath)}`;
+  }
+
+  function normDiffPath(p) {
+    return String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  }
+
+  function reviewedStorageKey(item) {
+    if (!item?.id) return '';
+    return `starhelm.cr.reviewed:${item.id}:${item.headCommitSha || item.reviewRound || 0}`;
+  }
+
+  function getReviewedFilesSet(item) {
+    const key = reviewedStorageKey(item);
+    if (!key) return new Set();
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return new Set();
+      const arr = JSON.parse(raw);
+      return new Set(Array.isArray(arr) ? arr.map(normDiffPath) : []);
+    } catch (_) {
+      return new Set();
+    }
+  }
+
+  function setFileReviewed(item, filePath, checked) {
+    const key = reviewedStorageKey(item);
+    const norm = normDiffPath(filePath);
+    if (!key || !norm) return;
+    const set = getReviewedFilesSet(item);
+    if (checked) set.add(norm);
+    else set.delete(norm);
+    try {
+      localStorage.setItem(key, JSON.stringify([...set]));
+    } catch (_) {}
+  }
+
+  function resolveDiffFileForItem(item, wantPath) {
+    const files = Array.isArray(item?.files) ? item.files : [];
+    if (!files.length) return '';
+    if (wantPath) {
+      const wn = normDiffPath(wantPath).toLowerCase();
+      const exact = files.find(f => normDiffPath(f.path).toLowerCase() === wn);
+      if (exact) return exact.path;
+      const suf = files.find(f => {
+        const fn = normDiffPath(f.path).toLowerCase();
+        return fn.endsWith('/' + wn) || wn.endsWith('/' + fn);
+      });
+      if (suf) return suf.path;
+    }
+    const prev = S.selectedDiffFile[item.id];
+    if (prev && files.some(f => f.path === prev)) return prev;
+    return files[0].path;
+  }
+
+  function extractSingleFileFromPreview(diffText, filePath) {
+    if (!diffText || !filePath) return '';
+    const want = normDiffPath(filePath).toLowerCase();
+    const lines = String(diffText).split('\n');
+    let capturing = false;
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.startsWith('=== FILE:')) {
+        if (capturing) break;
+        const rawLabel = ln.replace(/^=== FILE:\s*/, '').replace(/\s*===$/, '');
+        const cleanFile = rawLabel
+          .replace(/\s*\(\+\d+\s*\/\s*-\d+\)\s*$/, '')
+          .replace(/\s*\[(?:新增|删除|重命名自 [^\]]+|单测文件省略详情[^\]]*)\]\s*$/, '')
+          .trim();
+        const cn = normDiffPath(cleanFile).toLowerCase();
+        if (cn === want || cn.endsWith('/' + want) || want.endsWith('/' + cn)) {
+          capturing = true;
+          out.push(ln);
+        }
+        continue;
+      }
+      if (capturing) out.push(ln);
+    }
+    return out.join('\n').trim();
+  }
+
+  async function ensureFileDiffLoaded(item, filePath) {
+    if (!item?.id || !filePath) return;
+    const key = diffFileCacheKey(item, filePath);
+    if (Object.prototype.hasOwnProperty.call(S.diffFileCache, key)) return;
+    if (S.diffFileLoadingKey === key) return;
+    S.diffFileLoadingKey = key;
+    delete S.diffFileError[key];
+    updateDetailDOM();
+    try {
+      const res = await C()?.callBackend?.('getCodeReviewFileDiff', { id: item.id, filePath });
+      if (res?.file) {
+        S.diffFileCache[key] = res.file;
+      } else {
+        throw new Error('未返回文件 Diff 内容');
+      }
+    } catch (err) {
+      const fallbackDiff = extractSingleFileFromPreview(getCachedDiff(item), filePath);
+      if (fallbackDiff) {
+        S.diffFileCache[key] = { filePath, diff: fallbackDiff, validLines: [] };
+      } else {
+        S.diffFileError[key] = err?.message || String(err);
+      }
+    } finally {
+      if (S.diffFileLoadingKey === key) S.diffFileLoadingKey = '';
+      if (isPanelActive() && S.detailTab === 'diff' && S.selectedId === item.id) {
+        updateDetailDOM();
+        flushPendingDiffJump();
+      }
+    }
+  }
+
   async function ensureDiffLoaded(item) {
     if (!item?.id) return;
+    const files = Array.isArray(item.files) ? item.files : [];
+    if (files.length > 0) {
+      const targetFile = resolveDiffFileForItem(item, S.pendingDiffJump?.filePath || S.selectedDiffFile[item.id]);
+      if (targetFile) {
+        S.selectedDiffFile[item.id] = targetFile;
+        await ensureFileDiffLoaded(item, targetFile);
+      }
+      return;
+    }
     const key = diffCacheKey(item);
     if (getCachedDiff(item) !== null) return;
     if (S.diffLoadingKey === key) return;
@@ -158,31 +291,30 @@
     if (!req || S.detailTab !== 'diff') return;
     const box = document.querySelector('.cr-diff-box');
     if (!box) return;
-    S.pendingDiffJump = null;
 
-    const normFile = String(req.filePath || '').replace(/\\/g, '/').toLowerCase();
     const targetLine = Number(req.line || 0);
     let targetEl = null;
-
-    if (normFile) {
-      const headers = [...box.querySelectorAll('.cr-diff-file-hd')];
-      const matchedHd = headers.find(hd => {
-        const p = String(hd.dataset.crDiffFile || '').replace(/\\/g, '/').toLowerCase();
-        return p === normFile || p.endsWith('/' + normFile) || normFile.endsWith('/' + p);
-      });
-      if (matchedHd) {
-        targetEl = matchedHd;
-        if (targetLine > 0) {
-          let cur = matchedHd.nextElementSibling;
-          while (cur && !cur.classList.contains('cr-diff-file-hd')) {
-            if (Number(cur.dataset.crDiffLine || 0) === targetLine) {
-              targetEl = cur;
-              break;
-            }
-            cur = cur.nextElementSibling;
-          }
+    if (targetLine > 0) {
+      targetEl = box.querySelector(`.cr-diff-line[data-cr-diff-line="${targetLine}"]`);
+      if (!targetEl) {
+        const cur = getSelectedItem();
+        const selFile = cur ? S.selectedDiffFile[cur.id] : '';
+        const fKey = cur && selFile ? diffFileCacheKey(cur, selFile) : '';
+        if (fKey && !S.diffFileExpanded[fKey] && box.querySelector('[data-cr-expand-file-diff]')) {
+          S.diffFileExpanded[fKey] = true;
+          updateDetailDOM();
+          return;
         }
       }
+    }
+    S.pendingDiffJump = null;
+    if (!targetEl && req.filePath) {
+      const normFile = normDiffPath(req.filePath).toLowerCase();
+      const headers = [...box.querySelectorAll('.cr-diff-file-hd')];
+      targetEl = headers.find(hd => {
+        const p = normDiffPath(hd.dataset.crDiffFile).toLowerCase();
+        return p === normFile || p.endsWith('/' + normFile) || normFile.endsWith('/' + p);
+      }) || null;
     }
     if (targetEl) {
       targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -320,6 +452,239 @@
     }
   }
 
+  function renderInlineComposerHTML(draft) {
+    const isBlocker = draft.severity === 'blocker';
+    return `
+      <div class="cr-diff-inline-composer" data-cr-inline-composer="1">
+        <div class="cr-diff-ic-hd">
+          <span class="cr-mono-chip">L${draft.line}</span>
+          <div class="cr-fmt-seg">
+            <button type="button" class="${isBlocker ? 'active' : ''}" data-cr-ic-sev="blocker">需修改</button>
+            <button type="button" class="${!isBlocker ? 'active' : ''}" data-cr-ic-sev="suggestion">建议</button>
+          </div>
+          <span class="cr-muted" style="margin-left:auto">Ctrl+Enter 添加</span>
+        </div>
+        <textarea class="native-ta cr-diff-ic-ta" id="crLineCommentTitle" rows="2" placeholder="输入你发现的问题或修改要求…">${esc(draft.title || '')}</textarea>
+        <input type="text" class="native-input cr-diff-ic-sug" id="crLineCommentSug" value="${esc(draft.suggestion || '')}" placeholder="改法建议（可选）" />
+        <div class="cr-diff-ic-acts">
+          <button type="button" class="btn primary sm-mini-btn" data-cr-save-line-comment="1">加入评审意见</button>
+          <button type="button" class="btn sm-mini-btn" data-cr-cancel-line-comment="1">取消</button>
+        </div>
+      </div>`;
+  }
+
+  function renderInlineFindingHTML(f, fIdx, isWorking) {
+    const inc = f.included !== false;
+    const isBlocker = f.severity === 'blocker';
+    return `
+      <div class="cr-diff-inline-finding${inc ? '' : ' is-excluded'}${isBlocker ? ' is-blocker' : ''}">
+        <div class="cr-diff-if-hd">
+          <label class="cr-chk-wrap" title="勾选后将随评审一起提交到云效">
+            <input type="checkbox" data-cr-toggle-finding="${fIdx}"${inc ? ' checked' : ''}${isWorking ? ' disabled' : ''} />
+          </label>
+          <span class="cr-sev-pill ${isBlocker ? 'is-blocker' : 'is-sug'}">${isBlocker ? '需修改' : '建议'}</span>
+          <strong class="cr-diff-if-title">${esc(f.title || '')}</strong>
+          ${f.published ? '<span class="cr-anchor-tag is-ok">已发</span>' : (f.isDraft ? '<span class="cr-anchor-tag is-draft">草稿</span>' : '')}
+          <button type="button" class="cr-link-btn" style="margin-left:auto" data-cr-del-finding="${fIdx}" title="移除该条意见">移除</button>
+        </div>
+        ${f.detail && f.detail !== f.title ? `<div class="cr-diff-if-detail">${esc(f.detail)}</div>` : ''}
+        ${f.suggestion ? `<div class="cr-diff-if-sug"><strong>改法：</strong>${esc(f.suggestion)}</div>` : ''}
+      </div>`;
+  }
+
+  function renderSingleFileDiffHTML(item, filePath, fileDiffObj, isWorking) {
+    const fKey = diffFileCacheKey(item, filePath);
+    if (!fileDiffObj) {
+      if (S.diffFileLoadingKey === fKey) {
+        return '<div class="cr-empty-sub">正在加载该文件完整 Diff…</div>';
+      }
+      if (S.diffFileError[fKey]) {
+        return `<div class="cr-empty-sub">加载 Diff 失败：${esc(S.diffFileError[fKey])} <button type="button" class="btn sm-mini-btn" style="margin-left:8px" data-cr-retry-file-diff="${esc(filePath)}">重试</button></div>`;
+      }
+      return '<div class="cr-empty-sub">正在准备文件 Diff…</div>';
+    }
+    const diffText = String(fileDiffObj.diff || '');
+    if (!diffText.trim()) {
+      return '<div class="cr-empty-sub">该文件无文本 Diff 内容（可能为二进制或纯重命名）</div>';
+    }
+
+    const normSel = normDiffPath(filePath).toLowerCase();
+    const findings = Array.isArray(item.findings) ? item.findings : [];
+    const findingsByLine = new Map();
+    const unanchoredFindings = [];
+    findings.forEach((f, fIdx) => {
+      const fn = normDiffPath(f.filePath).toLowerCase();
+      if (!fn || (fn !== normSel && !fn.endsWith('/' + normSel) && !normSel.endsWith('/' + fn))) return;
+      const ln = Number(f.line || 0);
+      if (ln > 0) {
+        if (!findingsByLine.has(ln)) findingsByLine.set(ln, []);
+        findingsByLine.get(ln).push({ f, fIdx });
+      } else {
+        unanchoredFindings.push({ f, fIdx });
+      }
+    });
+
+    const draft = S.inlineCommentDraft && S.inlineCommentDraft.itemId === item.id &&
+      normDiffPath(S.inlineCommentDraft.filePath).toLowerCase() === normSel
+      ? S.inlineCommentDraft
+      : null;
+
+    const allLines = diffText.split('\n').filter(ln => !ln.startsWith('=== FILE:'));
+    const expanded = Boolean(S.diffFileExpanded[fKey]);
+    const cap = expanded ? allLines.length : Math.min(allLines.length, 1500);
+    const out = [];
+
+    if (unanchoredFindings.length) {
+      out.push(`<div class="cr-diff-file-notes">${unanchoredFindings.map(x => renderInlineFindingHTML(x.f, x.fIdx, isWorking)).join('')}</div>`);
+    }
+
+    for (let i = 0; i < cap; i++) {
+      const ln = allLines[i];
+      if (ln.startsWith('@@')) {
+        out.push(`<div class="cr-diff-line is-hunk">${esc(ln)}</div>`);
+        continue;
+      }
+      const m = /^L(\d+):\s?(.*)$/.exec(ln);
+      if (m) {
+        const lineNo = Number(m[1]);
+        const code = m[2];
+        const cls = code.startsWith('+') ? ' is-add' : (code.startsWith('-') ? ' is-del' : '');
+        const hasF = findingsByLine.has(lineNo);
+        const addBtn = !isWorking
+          ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${esc(filePath)}" title="在第 ${lineNo} 行添加评审意见">+</button>`
+          : '';
+        out.push(`<div class="cr-diff-line${cls}${hasF ? ' has-finding' : ''}" data-cr-diff-line="${lineNo}"><span class="cr-diff-ln">${addBtn}<span>${lineNo}</span></span><span class="cr-diff-code">${esc(code)}</span></div>`);
+        if (hasF) {
+          for (const entry of findingsByLine.get(lineNo)) {
+            out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
+          }
+        }
+        if (draft && draft.line === lineNo) {
+          out.push(renderInlineComposerHTML(draft));
+        }
+      } else if (/^\s+-/.test(ln) || ln.startsWith('-')) {
+        const trimmed = ln.replace(/^\s{1,7}(?=-)/, '');
+        out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(trimmed)}</span></div>`);
+      } else if (ln.startsWith('+')) {
+        out.push(`<div class="cr-diff-line is-add"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(ln)}</span></div>`);
+      } else {
+        out.push(`<div class="cr-diff-line"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(ln)}</span></div>`);
+      }
+    }
+    if (allLines.length > cap) {
+      out.push(`<div class="cr-diff-more"><button type="button" class="btn" data-cr-expand-file-diff="${esc(fKey)}">展开剩余 ${allLines.length - cap} 行</button></div>`);
+    }
+    return `<div class="cr-diff-box">${out.join('')}</div>`;
+  }
+
+  function renderDiffWorkbenchHTML(item, isWorking) {
+    const files = Array.isArray(item.files) ? item.files : [];
+    if (!files.length) {
+      return renderDiffViewerHTML(item, getCachedDiff(item));
+    }
+
+    const reviewedSet = getReviewedFilesSet(item);
+    const findings = Array.isArray(item.findings) ? item.findings : [];
+    const findingCountByFile = new Map();
+    findings.forEach(f => {
+      if (f.included === false || !f.filePath) return;
+      const fn = normDiffPath(f.filePath).toLowerCase();
+      const hit = files.find(x => {
+        const xn = normDiffPath(x.path).toLowerCase();
+        return xn === fn || xn.endsWith('/' + fn) || fn.endsWith('/' + xn);
+      });
+      if (hit) {
+        findingCountByFile.set(hit.path, (findingCountByFile.get(hit.path) || 0) + 1);
+      }
+    });
+
+    const selectedPath = resolveDiffFileForItem(item, S.selectedDiffFile[item.id]);
+    if (selectedPath && S.selectedDiffFile[item.id] !== selectedPath) {
+      S.selectedDiffFile[item.id] = selectedPath;
+    }
+
+    const q = String(S.diffFileSearch || '').trim().toLowerCase();
+    const visibleFiles = files.filter(f => {
+      const isRev = reviewedSet.has(normDiffPath(f.path));
+      const fCnt = findingCountByFile.get(f.path) || 0;
+      if (S.diffFileFilter === 'unreviewed' && isRev) return false;
+      if (S.diffFileFilter === 'findings' && fCnt === 0) return false;
+      if (q && !String(f.path || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const reviewedCount = files.filter(f => reviewedSet.has(normDiffPath(f.path))).length;
+    const selIdx = files.findIndex(f => f.path === selectedPath);
+    const selStat = selIdx >= 0 ? files[selIdx] : files[0];
+    const selReviewed = reviewedSet.has(normDiffPath(selStat.path));
+    const prevFile = selIdx > 0 ? files[selIdx - 1].path : '';
+    const nextFile = selIdx >= 0 && selIdx < files.length - 1 ? files[selIdx + 1].path : '';
+    const nextUnreviewed = files.find((f, idx) => idx > selIdx && !reviewedSet.has(normDiffPath(f.path)))
+      || files.find(f => f.path !== selStat.path && !reviewedSet.has(normDiffPath(f.path)));
+
+    const fKey = diffFileCacheKey(item, selStat.path);
+    const fileDiffObj = Object.prototype.hasOwnProperty.call(S.diffFileCache, fKey) ? S.diffFileCache[fKey] : null;
+    const statusTag = selStat.newFile ? '<span class="cr-pill is-ok">新增</span>'
+      : (selStat.deleted ? '<span class="cr-pill is-err">删除</span>'
+        : (selStat.renamed ? '<span class="cr-pill is-info">重命名</span>' : ''));
+
+    return `
+      <div class="cr-diff-workbench">
+        <aside class="cr-diff-tree">
+          <div class="cr-diff-tree-hd">
+            <div class="cr-diff-progress-row">
+              <span class="cr-diff-progress-txt">已审 <strong>${reviewedCount}</strong> / ${files.length}</span>
+              <div class="cr-diff-tree-filters">
+                <button type="button" class="cr-mini-flt${S.diffFileFilter === 'all' ? ' active' : ''}" data-cr-diff-flt="all">全部</button>
+                <button type="button" class="cr-mini-flt${S.diffFileFilter === 'unreviewed' ? ' active' : ''}" data-cr-diff-flt="unreviewed">未审</button>
+                <button type="button" class="cr-mini-flt${S.diffFileFilter === 'findings' ? ' active' : ''}" data-cr-diff-flt="findings">有问题</button>
+              </div>
+            </div>
+            <input type="text" class="native-input cr-diff-search" id="crDiffFileSearch" value="${esc(S.diffFileSearch)}" placeholder="筛选文件…" />
+          </div>
+          <div class="cr-diff-tree-list">
+            ${visibleFiles.length ? visibleFiles.map(f => {
+              const active = f.path === selStat.path;
+              const isRev = reviewedSet.has(normDiffPath(f.path));
+              const fCnt = findingCountByFile.get(f.path) || 0;
+              const parts = String(f.path || '').split('/');
+              const base = parts.pop() || f.path;
+              const dir = parts.join('/');
+              return `
+              <div class="cr-diff-tree-row${active ? ' active' : ''}${isRev ? ' is-reviewed' : ''}" data-cr-select-diff-file="${esc(f.path)}" title="${esc(f.path)}">
+                <input type="checkbox" class="cr-diff-tree-chk" data-cr-toggle-file-reviewed="${esc(f.path)}"${isRev ? ' checked' : ''} title="${isRev ? '取消已审标记' : '标记此文件已审'}" />
+                <div class="cr-diff-tree-info">
+                  <div class="cr-diff-tree-name">
+                    <span>${esc(base)}</span>
+                    ${fCnt > 0 ? `<span class="cr-tree-fbadge">${fCnt}</span>` : ''}
+                  </div>
+                  ${dir ? `<div class="cr-diff-tree-dir">${esc(dir)}</div>` : ''}
+                </div>
+                <span class="cr-diff-tree-stat"><em class="cr-stat-add">+${f.added || 0}</em> <em class="cr-stat-del">-${f.deletedLines || 0}</em></span>
+              </div>`;
+            }).join('') : '<div class="cr-empty-sub" style="padding:16px 8px">无匹配文件</div>'}
+          </div>
+        </aside>
+        <div class="cr-diff-viewer">
+          <div class="cr-diff-viewer-hd">
+            <div class="cr-diff-viewer-path" title="${esc(selStat.path)}">
+              <code>${esc(selStat.path)}</code>
+              ${statusTag}
+              <span class="cr-diff-viewer-stat"><em class="cr-stat-add">+${selStat.added || 0}</em> <em class="cr-stat-del">-${selStat.deletedLines || 0}</em></span>
+            </div>
+            <div class="cr-diff-viewer-acts">
+              <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(prevFile)}"${prevFile ? '' : ' disabled'}>上一个</button>
+              <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(nextFile)}"${nextFile ? '' : ' disabled'}>下一个</button>
+              <button type="button" class="btn sm-mini-btn${selReviewed ? ' is-reviewed-btn' : ' primary'}" data-cr-mark-file-next="${esc(selStat.path)}" data-cr-next-file="${esc(nextUnreviewed ? nextUnreviewed.path : nextFile)}">${selReviewed ? '✓ 已审' : (nextUnreviewed ? '标记已审并看下一个' : '标记已审')}</button>
+            </div>
+          </div>
+          <div class="cr-diff-viewer-body">
+            ${renderSingleFileDiffHTML(item, selStat.path, fileDiffObj, isWorking)}
+          </div>
+        </div>
+      </div>`;
+  }
+
   function renderDiffViewerHTML(item, diffText) {
     const key = diffCacheKey(item);
     if (diffText === null) {
@@ -339,7 +704,10 @@
       const ln = allLines[i];
       if (ln.startsWith('=== FILE:')) {
         const rawLabel = ln.replace(/^=== FILE:\s*/, '').replace(/\s*===$/, '');
-        const cleanFile = rawLabel.replace(/\s*\(\+\d+\s*\/\s*-\d+\)\s*$/, '').trim();
+        const cleanFile = rawLabel
+          .replace(/\s*\(\+\d+\s*\/\s*-\d+\)\s*$/, '')
+          .replace(/\s*\[(?:新增|删除|重命名自 [^\]]+)\]\s*$/, '')
+          .trim();
         out.push(`<div class="cr-diff-file-hd" data-cr-diff-file="${esc(cleanFile)}">${esc(rawLabel)}</div>`);
         continue;
       }
@@ -452,13 +820,7 @@
 
     let tabBodyHtml = '';
     if (S.detailTab === 'diff') {
-      const files = Array.isArray(item.files) ? item.files : [];
-      const diffText = getCachedDiff(item);
-      tabBodyHtml = `
-        ${files.length ? `<div class="cr-files-pills">
-          ${files.map(f => `<button type="button" class="cr-file-pill" data-cr-jump-file="${esc(f.path)}" title="跳转到 ${esc(f.path)}"><span class="cr-file-name">${esc(f.path)}</span><span class="cr-stat-add">+${f.added || 0}</span><span class="cr-stat-del">-${f.deletedLines || 0}</span></button>`).join('')}
-        </div>` : ''}
-        ${renderDiffViewerHTML(item, diffText)}`;
+      tabBodyHtml = renderDiffWorkbenchHTML(item, isWorking);
     } else if (S.detailTab === 'history') {
       const hist = Array.isArray(item.history) ? [...item.history].reverse() : [];
       tabBodyHtml = hist.length
@@ -503,6 +865,7 @@
                   <div class="cr-finding-acts">
                     <button type="button" class="cr-link-btn" data-cr-edit-finding="${esc(f.id)}">${isEdit ? '完成' : '编辑'}</button>
                     <button type="button" class="cr-link-btn" data-cr-ignore-rule="${fIdx}" title="把这类问题记入当前仓库忽略规则，后续评审不再报">忽略此类</button>
+                    ${!isWorking ? `<button type="button" class="cr-link-btn" data-cr-del-finding="${fIdx}" title="删除该条问题">删除</button>` : ''}
                   </div>
                 </div>
                 ${isEdit ? `
@@ -656,16 +1019,33 @@
     if (detailCol) {
       const prevBody = detailCol.querySelector('.cr-detail-body');
       const prevScroll = prevBody ? prevBody.scrollTop : 0;
+      const prevTreeScroll = detailCol.querySelector('.cr-diff-tree-list')?.scrollTop || 0;
+      const prevDiffScroll = detailCol.querySelector('.cr-diff-viewer-body')?.scrollTop || 0;
       detailCol.innerHTML = renderDetailHTML(sel);
       const nextBody = detailCol.querySelector('.cr-detail-body');
       if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+      const nextTree = detailCol.querySelector('.cr-diff-tree-list');
+      if (nextTree && prevTreeScroll > 0) nextTree.scrollTop = prevTreeScroll;
+      const nextDiff = detailCol.querySelector('.cr-diff-viewer-body');
+      if (nextDiff && prevDiffScroll > 0) nextDiff.scrollTop = prevDiffScroll;
     }
     // Sync active card highlight without disturbing list scroll position
     stage.querySelectorAll('.cr-card').forEach(el => {
       el.classList.toggle('active', Boolean(sel && el.dataset.crSelect === sel.id));
     });
-    if (sel && S.detailTab === 'diff' && getCachedDiff(sel) === null) {
-      ensureDiffLoaded(sel);
+    if (sel && S.detailTab === 'diff') {
+      const hasFiles = Array.isArray(sel.files) && sel.files.length > 0;
+      if (hasFiles) {
+        const fp = resolveDiffFileForItem(sel, S.selectedDiffFile[sel.id]);
+        if (fp) {
+          const fk = diffFileCacheKey(sel, fp);
+          if (!Object.prototype.hasOwnProperty.call(S.diffFileCache, fk) && !S.diffFileError[fk]) {
+            ensureFileDiffLoaded(sel, fp);
+          }
+        }
+      } else if (getCachedDiff(sel) === null) {
+        ensureDiffLoaded(sel);
+      }
     }
   }
 
@@ -698,6 +1078,8 @@
 
     const prevListScroll = stage.querySelector('.cr-list-scroll')?.scrollTop || 0;
     const prevDetailScroll = stage.querySelector('.cr-detail-body')?.scrollTop || 0;
+    const prevTreeScroll = stage.querySelector('.cr-diff-tree-list')?.scrollTop || 0;
+    const prevDiffScroll = stage.querySelector('.cr-diff-viewer-body')?.scrollTop || 0;
     const list = filteredItems();
     const sel = getSelectedItem();
     if (sel && sel.id !== S.selectedId) S.selectedId = sel.id;
@@ -752,13 +1134,28 @@
     if (nextList && prevListScroll > 0) nextList.scrollTop = prevListScroll;
     const nextDetail = stage.querySelector('.cr-detail-body');
     if (nextDetail && prevDetailScroll > 0) nextDetail.scrollTop = prevDetailScroll;
+    const nextTree = stage.querySelector('.cr-diff-tree-list');
+    if (nextTree && prevTreeScroll > 0) nextTree.scrollTop = prevTreeScroll;
+    const nextDiff = stage.querySelector('.cr-diff-viewer-body');
+    if (nextDiff && prevDiffScroll > 0) nextDiff.scrollTop = prevDiffScroll;
 
     if (S.triggerOpen) {
       const inp = stage.querySelector('#crTriggerInput');
       if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
     }
-    if (sel && S.detailTab === 'diff' && getCachedDiff(sel) === null) {
-      ensureDiffLoaded(sel);
+    if (sel && S.detailTab === 'diff') {
+      const hasFiles = Array.isArray(sel.files) && sel.files.length > 0;
+      if (hasFiles) {
+        const fp = resolveDiffFileForItem(sel, S.selectedDiffFile[sel.id]);
+        if (fp) {
+          const fk = diffFileCacheKey(sel, fp);
+          if (!Object.prototype.hasOwnProperty.call(S.diffFileCache, fk) && !S.diffFileError[fk]) {
+            ensureFileDiffLoaded(sel, fp);
+          }
+        }
+      } else if (getCachedDiff(sel) === null) {
+        ensureDiffLoaded(sel);
+      }
     }
   }
 
@@ -1085,11 +1482,159 @@
         const cur = getSelectedItem();
         const f = cur?.findings?.[Number(jumpFinding.dataset.crJumpFinding)];
         if (cur && f?.filePath) {
-          S.pendingDiffJump = { filePath: f.filePath, line: f.line || 0 };
+          const targetFile = resolveDiffFileForItem(cur, f.filePath) || f.filePath;
+          S.selectedDiffFile[cur.id] = targetFile;
+          S.pendingDiffJump = { filePath: targetFile, line: f.line || 0 };
           S.diffExpanded[cur.id] = true;
           S.detailTab = 'diff';
           updateDetailDOM();
-          if (getCachedDiff(cur) !== null) flushPendingDiffJump();
+          const fKey = diffFileCacheKey(cur, targetFile);
+          if (Object.prototype.hasOwnProperty.call(S.diffFileCache, fKey)) {
+            flushPendingDiffJump();
+          } else {
+            ensureFileDiffLoaded(cur, targetFile);
+          }
+        }
+        return;
+      }
+      const toggleFileRev = t.closest('[data-cr-toggle-file-reviewed]');
+      if (toggleFileRev) {
+        e.stopPropagation();
+        const cur = getSelectedItem();
+        if (cur) {
+          setFileReviewed(cur, toggleFileRev.dataset.crToggleFileReviewed, Boolean(toggleFileRev.checked));
+          updateDetailDOM();
+        }
+        return;
+      }
+      const selDiffFile = t.closest('[data-cr-select-diff-file]');
+      if (selDiffFile && !selDiffFile.disabled) {
+        const cur = getSelectedItem();
+        const fp = selDiffFile.dataset.crSelectDiffFile;
+        if (cur && fp) {
+          S.selectedDiffFile[cur.id] = fp;
+          S.inlineCommentDraft = null;
+          updateDetailDOM();
+          const vb = document.querySelector('.cr-diff-viewer-body');
+          if (vb) vb.scrollTop = 0;
+          ensureFileDiffLoaded(cur, fp);
+        }
+        return;
+      }
+      const markNextBtn = t.closest('[data-cr-mark-file-next]');
+      if (markNextBtn) {
+        const cur = getSelectedItem();
+        const fp = markNextBtn.dataset.crMarkFileNext;
+        const nextFp = markNextBtn.dataset.crNextFile;
+        if (cur && fp) {
+          const wasReviewed = getReviewedFilesSet(cur).has(normDiffPath(fp));
+          setFileReviewed(cur, fp, !wasReviewed);
+          if (!wasReviewed && nextFp) {
+            S.selectedDiffFile[cur.id] = nextFp;
+            S.inlineCommentDraft = null;
+          }
+          updateDetailDOM();
+          if (!wasReviewed && nextFp) {
+            const vb = document.querySelector('.cr-diff-viewer-body');
+            if (vb) vb.scrollTop = 0;
+            ensureFileDiffLoaded(cur, nextFp);
+          }
+        }
+        return;
+      }
+      const diffFltBtn = t.closest('[data-cr-diff-flt]');
+      if (diffFltBtn) {
+        S.diffFileFilter = diffFltBtn.dataset.crDiffFlt || 'all';
+        updateDetailDOM();
+        return;
+      }
+      const retryFileDiff = t.closest('[data-cr-retry-file-diff]');
+      if (retryFileDiff) {
+        const cur = getSelectedItem();
+        const fp = retryFileDiff.dataset.crRetryFileDiff;
+        if (cur && fp) {
+          const fk = diffFileCacheKey(cur, fp);
+          delete S.diffFileCache[fk];
+          delete S.diffFileError[fk];
+          ensureFileDiffLoaded(cur, fp);
+        }
+        return;
+      }
+      const expandFileDiff = t.closest('[data-cr-expand-file-diff]');
+      if (expandFileDiff) {
+        S.diffFileExpanded[expandFileDiff.dataset.crExpandFileDiff] = true;
+        updateDetailDOM();
+        return;
+      }
+      const openLineCmt = t.closest('[data-cr-open-line-comment]');
+      if (openLineCmt) {
+        const cur = getSelectedItem();
+        const lineNo = Number(openLineCmt.dataset.crOpenLineComment || 0);
+        const fp = openLineCmt.dataset.crCommentFile || (cur ? S.selectedDiffFile[cur.id] : '');
+        if (cur && fp && lineNo > 0) {
+          S.inlineCommentDraft = {
+            itemId: cur.id,
+            filePath: fp,
+            line: lineNo,
+            severity: 'blocker',
+            title: '',
+            suggestion: '',
+          };
+          updateDetailDOM();
+          document.getElementById('crLineCommentTitle')?.focus();
+        }
+        return;
+      }
+      const icSev = t.closest('[data-cr-ic-sev]');
+      if (icSev && S.inlineCommentDraft) {
+        S.inlineCommentDraft.severity = icSev.dataset.crIcSev === 'suggestion' ? 'suggestion' : 'blocker';
+        updateDetailDOM();
+        document.getElementById('crLineCommentTitle')?.focus();
+        return;
+      }
+      if (t.closest('[data-cr-cancel-line-comment]')) {
+        S.inlineCommentDraft = null;
+        updateDetailDOM();
+        return;
+      }
+      if (t.closest('[data-cr-save-line-comment]') && S.inlineCommentDraft) {
+        const cur = getSelectedItem();
+        const draft = S.inlineCommentDraft;
+        const txt = String(document.getElementById('crLineCommentTitle')?.value || draft.title || '').trim();
+        const sug = String(document.getElementById('crLineCommentSug')?.value || draft.suggestion || '').trim();
+        if (!txt) {
+          C()?.toast?.('请输入评审意见内容', 'warn');
+          document.getElementById('crLineCommentTitle')?.focus();
+          return;
+        }
+        if (cur && cur.id === draft.itemId) {
+          if (!Array.isArray(cur.findings)) cur.findings = [];
+          cur.findings.push({
+            id: `crf_m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            severity: draft.severity || 'blocker',
+            filePath: draft.filePath,
+            line: draft.line,
+            title: txt,
+            detail: txt,
+            suggestion: sug,
+            included: true,
+            inlineValid: true,
+          });
+          S.inlineCommentDraft = null;
+          scheduleDraftSave(cur);
+          C()?.toast?.('已添加行内意见，确认后可在顶部提交到云效');
+          updateDetailDOM();
+        }
+        return;
+      }
+      const delFinding = t.closest('[data-cr-del-finding]');
+      if (delFinding) {
+        const cur = getSelectedItem();
+        const fIdx = Number(delFinding.dataset.crDelFinding);
+        if (cur && Array.isArray(cur.findings) && cur.findings[fIdx]) {
+          cur.findings.splice(fIdx, 1);
+          scheduleDraftSave(cur);
+          updateDetailDOM();
         }
         return;
       }
@@ -1097,10 +1642,11 @@
       if (jumpFile) {
         const cur = getSelectedItem();
         if (cur) {
+          S.selectedDiffFile[cur.id] = jumpFile.dataset.crJumpFile;
           S.pendingDiffJump = { filePath: jumpFile.dataset.crJumpFile, line: 0 };
           S.diffExpanded[cur.id] = true;
           updateDetailDOM();
-          if (getCachedDiff(cur) !== null) flushPendingDiffJump();
+          ensureFileDiffLoaded(cur, jumpFile.dataset.crJumpFile);
         }
         return;
       }
@@ -1146,7 +1692,11 @@
       const openUrl = t.closest('[data-cr-open-url]');
       if (openUrl) {
         const url = openUrl.dataset.crOpenUrl;
-        if (url) C()?.callBackend?.('openExternalUrl', { url }).catch(() => window.open(url, '_blank'));
+        if (url) {
+          C()?.callBackend?.('openExternalURL', { url }).catch(err => {
+            C()?.toast?.('打开云效链接失败：' + (err?.message || err), 'warn');
+          });
+        }
         return;
       }
       const fmtBtn = t.closest('[data-cr-fmt]');
@@ -1259,12 +1809,20 @@
 
     document.addEventListener('compositionstart', e => {
       if (e.target?.id === 'crSearchInput') S.searchComposing = true;
+      if (e.target?.id === 'crDiffFileSearch') S.diffFileSearchComposing = true;
     });
     document.addEventListener('compositionend', e => {
       if (e.target?.id === 'crSearchInput') {
         S.searchComposing = false;
         S.search = e.target.value;
         updateListDOM();
+      }
+      if (e.target?.id === 'crDiffFileSearch') {
+        S.diffFileSearchComposing = false;
+        S.diffFileSearch = e.target.value;
+        updateDetailDOM();
+        const inp = document.getElementById('crDiffFileSearch');
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
       }
     });
 
@@ -1276,6 +1834,23 @@
         if (!S.searchComposing) {
           updateListDOM();
         }
+        return;
+      }
+      if (t.id === 'crDiffFileSearch') {
+        S.diffFileSearch = t.value;
+        if (!S.diffFileSearchComposing) {
+          updateDetailDOM();
+          const inp = document.getElementById('crDiffFileSearch');
+          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        }
+        return;
+      }
+      if (t.id === 'crLineCommentTitle' && S.inlineCommentDraft) {
+        S.inlineCommentDraft.title = t.value;
+        return;
+      }
+      if (t.id === 'crLineCommentSug' && S.inlineCommentDraft) {
+        S.inlineCommentDraft.suggestion = t.value;
         return;
       }
       if (t.id === 'crTriggerInput') {
@@ -1360,7 +1935,13 @@
         }
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && (t?.id === 'crLineCommentTitle' || t?.id === 'crLineCommentSug')) {
+        e.preventDefault();
+        document.querySelector('[data-cr-save-line-comment]')?.click();
+        return;
+      }
       if (e.key === 'Escape') {
+        if (S.inlineCommentDraft) { S.inlineCommentDraft = null; updateDetailDOM(); return; }
         if (S.triggerOpen) { S.triggerOpen = false; rerenderIfActive(true); return; }
         if (S.rerunOpen) { S.rerunOpen = false; updateDetailDOM(); return; }
         if (S.menuOpenId) { S.menuOpenId = ''; updateDetailDOM(); return; }
