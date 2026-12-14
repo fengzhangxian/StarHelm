@@ -1451,7 +1451,7 @@
         </div>`;
     }
 
-    const splitOrigin = C()?.getTaskSplitOrigin?.(t) || null;
+    const splitOrigin = C()?.isOwnTaskSplitChild?.(t) ? (C()?.getTaskSplitOrigin?.(t) || null) : null;
     const splitChildCnt = C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : (Array.isArray(t.splitChildren) ? t.splitChildren.length : 0);
     const isSplitReviewed = Boolean(t.splitReviewed && splitChildCnt === 0 && !splitOrigin);
     const originChipHtml = splitOrigin
@@ -2593,7 +2593,7 @@
     const activeYxProjId = S.splitYunxiaoProjectId || prop?.yunxiaoProjectId || '';
     const existingChildren = Array.isArray(t?.splitChildren) ? t.splitChildren : [];
     const totalSplitCnt = C()?.getTaskSplitChildCount ? C().getTaskSplitChildCount(t) : existingChildren.length;
-    const isSplitChild = Boolean(C()?.getTaskSplitOrigin?.(t));
+    const isSplitChild = Boolean(C()?.isOwnTaskSplitChild ? C().isOwnTaskSplitChild(t) : C()?.getTaskSplitOrigin?.(t));
     const activeRoleOptions = getSplitRoleOptions();
     const savedDefaults = prop?.savedRoleAssignees && typeof prop.savedRoleAssignees === 'object'
       ? Object.entries(prop.savedRoleAssignees)
@@ -3282,7 +3282,7 @@
     const done = [];
     for (const t of all) {
       if (!t || t.st === 'archived' || t.parentBatchId) continue;
-      const isChild = Boolean(core?.getTaskSplitOrigin?.(t));
+      const isChild = Boolean(core?.isOwnTaskSplitChild ? core.isOwnTaskSplitChild(t) : core?.getTaskSplitOrigin?.(t));
       const childCnt = core?.getTaskSplitChildCount ? core.getTaskSplitChildCount(t) : (Array.isArray(t.splitChildren) ? t.splitChildren.length : 0);
       if (childCnt > 0 || t.splitReviewed) {
         done.push(t);
@@ -4179,6 +4179,7 @@
           if (selAllCb) selAllCb.indeterminate = selCount > 0 && !allVisibleSelected;
           const nextLeftEl = leftAside.querySelector('.sm-swb-left-list');
           if (nextLeftEl && prevLeftScroll > 0) nextLeftEl.scrollTop = prevLeftScroll;
+          syncSwbStickyHeaders(nextLeftEl);
         }
       }
       ensureSplitTickTimer();
@@ -4222,6 +4223,7 @@
         if (selAllCb) selAllCb.indeterminate = selCount > 0 && !allVisibleSelected;
         const nextLeftEl = leftAside.querySelector('.sm-swb-left-list');
         if (nextLeftEl && prevLeftScroll > 0) nextLeftEl.scrollTop = prevLeftScroll;
+        syncSwbStickyHeaders(nextLeftEl);
       }
       const rightSec = existingRoot.querySelector('.sm-swb-right');
       if (rightSec) {
@@ -4279,6 +4281,7 @@
     if (midEl) hydrateSplitMedia(midEl);
     if (rightEl) hydrateSplitMedia(rightEl);
     if (leftEl && prevLeftScroll > 0) leftEl.scrollTop = prevLeftScroll;
+    syncSwbStickyHeaders(leftEl);
     if (midEl && prevMidScroll > 0) midEl.scrollTop = prevMidScroll;
     if (rightEl) {
       if (opts.scrollToBottom) rightEl.scrollTop = rightEl.scrollHeight;

@@ -4750,7 +4750,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (f.reqFilter && f.reqFilter !== 'all' && String(t.sourceRequester || '').trim() !== f.reqFilter) return false;
     if (f.splitFilter && f.splitFilter !== 'all') {
       const childCnt = getTaskSplitChildCount(t);
-      const isChild = Boolean(getTaskSplitOrigin(t));
+      const isChild = isOwnTaskSplitChild(t);
       const isReviewed = !isChild && Boolean(t.splitReviewed);
       if (f.splitFilter === 'unsplit') {
         if (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled' || t.st === 'archived' || childCnt > 0 || isChild || isReviewed) return false;
@@ -4824,7 +4824,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (isTaskDueOrOverdue(t, endOfToday)) dueCnt++;
         if (t.pinned) pinCnt++;
         const childCnt = getTaskSplitChildCount(t);
-        const isChild = Boolean(getTaskSplitOrigin(t));
+        const isChild = isOwnTaskSplitChild(t);
         const isReviewed = !isChild && Boolean(t.splitReviewed);
         if (childCnt > 0 || isReviewed) splitDoneCnt++;
         else if (!isChild && t.st !== 'done' && t.st !== 'failed' && t.st !== 'cancelled') unsplitCnt++;
@@ -5344,6 +5344,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             .replace(/^[\s·•\-—]+/, '')
             .trim();
           const roleM = txt.match(/协作角色\*{0,2}[：:]\*{0,2}\s*([^\n]+)/);
+          const reqName = String(t.sourceRequester || '').trim();
+          const asgName = String(t.sourceAssignee || '').trim();
+          const selfSplit = Boolean(pTask?.id) || (reqName !== '' && asgName !== '' && reqName === asgName);
           hit = {
             parentTaskId: pTask?.id || '',
             parentTitle: pTask?.title || cleanTitle,
@@ -5351,12 +5354,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             parentUrl: refUrl || pTask?.sourceUrl || '',
             roleLabel: roleM ? String(roleM[1] || '').trim() : '',
             role: '',
+            isOwnSplit: selfSplit,
           };
         }
       }
     }
     cache.memo.set(t.id, hit);
     return hit;
+  }
+
+  function isOwnTaskSplitChild(t) {
+    const origin = getTaskSplitOrigin(t);
+    return Boolean(origin && origin.isOwnSplit !== false);
   }
 
   function renderSplitHeaderPillHTML(t) {
@@ -34579,7 +34588,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
-    saveDrafts, beginButtonLoading, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
+    saveDrafts, beginButtonLoading, runGuardedAction, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
     isTaskOverdue, computePostponedDue, postponeOverdueTasks,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,

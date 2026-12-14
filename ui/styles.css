@@ -883,20 +883,20 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 }
 .sb-group-hd:hover { background: var(--hover-rgba); }
 .sb-group-hd.is-stuck {
-  background: color-mix(in srgb, rgb(var(--rail-rgb, 24, 27, 35)) 95%, transparent);
-  border-color: var(--line);
+  background: rgb(var(--rail-rgb, 24, 27, 35));
+  border-color: var(--line-hi);
   border-radius: 0 0 8px 8px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
 }
 [data-mode="light"] .sb-group-hd.is-stuck {
-  background: color-mix(in srgb, rgb(var(--rail-rgb, 242, 245, 250)) 96%, transparent);
-  box-shadow: 0 4px 10px rgba(15, 23, 42, 0.09);
+  background: rgb(var(--rail-rgb, 242, 245, 250));
+  box-shadow: 0 4px 10px rgba(15, 23, 42, 0.10);
 }
 .sb-group-hd.is-stuck:hover {
-  background: color-mix(in srgb, rgb(var(--elev-rgb, 30, 34, 44)) 96%, transparent);
+  background: rgb(var(--elev-rgb, 30, 34, 44));
 }
 [data-mode="light"] .sb-group-hd.is-stuck:hover {
-  background: color-mix(in srgb, rgb(var(--elev-rgb, 255, 255, 255)) 98%, transparent);
+  background: rgb(var(--elev-rgb, 255, 255, 255));
 }
 .sb-group-hd.is-stuck .sb-group-toggle { color: var(--text-1); }
 .sb-group-hd.is-stuck .sb-group-acts { opacity: 1; }
