@@ -752,7 +752,10 @@ func intelSplitKeywordSet(text string) map[string]bool {
 func intelMergeLocalSplitMembers(allTasks []domain.Task, cfg domain.AppSettings, parent domain.Task, remote []domain.TaskMemberOption) []domain.TaskMemberOption {
 	var extra []domain.TaskMemberOption
 	for _, mp := range cfg.EffectiveSplitMemberProfiles() {
-		if strings.TrimSpace(mp.Name) == "" {
+		id := strings.TrimSpace(mp.ID)
+		name := strings.TrimSpace(mp.Name)
+		// Never synthesize a Chinese display name as a fake Yunxiao accountId (causes 400 Invalid.UserAccountId).
+		if name == "" || !sources.IsLikelyYunxiaoAccountID(id) {
 			continue
 		}
 		roleLbl := "团队成员"
@@ -760,17 +763,18 @@ func intelMergeLocalSplitMembers(allTasks []domain.Task, cfg domain.AppSettings,
 			roleLbl = intelSplitRoleLabelWithCfg(mp.Roles[0], cfg)
 		}
 		extra = append(extra, domain.TaskMemberOption{
-			ID:   intelFallbackStr(strings.TrimSpace(mp.ID), strings.TrimSpace(mp.Name)),
-			Name: strings.TrimSpace(mp.Name),
+			ID:   id,
+			Name: name,
 			Role: roleLbl,
 		})
 	}
 	for rKey, a := range cfg.SplitRoleAssignees {
-		if strings.TrimSpace(a.Name) == "" {
+		id := strings.TrimSpace(a.ID)
+		if strings.TrimSpace(a.Name) == "" || !sources.IsLikelyYunxiaoAccountID(id) {
 			continue
 		}
 		extra = append(extra, domain.TaskMemberOption{
-			ID:   intelFallbackStr(strings.TrimSpace(a.ID), strings.TrimSpace(a.Name)),
+			ID:   id,
 			Name: strings.TrimSpace(a.Name),
 			Role: intelSplitRoleLabelWithCfg(rKey, cfg),
 		})
@@ -783,24 +787,17 @@ func intelMergeLocalSplitMembers(allTasks []domain.Task, cfg domain.AppSettings,
 		if targetProj != "" && strings.TrimSpace(tk.SourceProjectID) != "" && strings.TrimSpace(tk.SourceProjectID) != targetProj {
 			continue
 		}
-		if name := strings.TrimSpace(tk.SourceAssignee); name != "" {
+		if name := strings.TrimSpace(tk.SourceAssignee); name != "" && sources.IsLikelyYunxiaoAccountID(tk.SourceAssigneeID) {
 			extra = append(extra, domain.TaskMemberOption{
-				ID:   intelFallbackStr(strings.TrimSpace(tk.SourceAssigneeID), name),
-				Name: name,
-				Role: "本项目成员",
-			})
-		}
-		if name := strings.TrimSpace(tk.SourceRequester); name != "" {
-			extra = append(extra, domain.TaskMemberOption{
-				ID:   name,
+				ID:   strings.TrimSpace(tk.SourceAssigneeID),
 				Name: name,
 				Role: "本项目成员",
 			})
 		}
 		for _, ch := range tk.SplitChildren {
-			if name := strings.TrimSpace(ch.AssigneeName); name != "" {
+			if name := strings.TrimSpace(ch.AssigneeName); name != "" && sources.IsLikelyYunxiaoAccountID(ch.AssigneeID) {
 				extra = append(extra, domain.TaskMemberOption{
-					ID:   intelFallbackStr(strings.TrimSpace(ch.AssigneeID), name),
+					ID:   strings.TrimSpace(ch.AssigneeID),
 					Name: name,
 					Role: "本项目成员",
 				})
@@ -1353,6 +1350,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 				Title:            strings.TrimSpace(it.Title),
 				Description:      yxDesc,
 				AssigneeID:       strings.TrimSpace(it.AssigneeID),
+				AssigneeName:     strings.TrimSpace(it.AssigneeName),
 				WorkitemCategory: intelFallbackStr(strings.TrimSpace(it.WorkitemCategory), "Task"),
 				WorkitemTypeID:   strings.TrimSpace(it.WorkitemTypeID),
 				SprintID:         strings.TrimSpace(it.SprintID),
@@ -2190,6 +2188,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		Title:            ch.Title,
 		Description:      yxDesc,
 		AssigneeID:       ch.AssigneeID,
+		AssigneeName:     ch.AssigneeName,
 		WorkitemCategory: intelFallbackStr(ch.WorkitemCategory, "Task"),
 		WorkitemTypeID:   ch.WorkitemTypeID,
 		SprintID:         strings.TrimSpace(ch.SprintID),
@@ -2223,7 +2222,7 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 	ch.WorkitemTypeID = intelFallbackStr(createdYX.WorkitemTypeID, ch.WorkitemTypeID)
 	ch.WorkitemTypeName = intelFallbackStr(createdYX.WorkitemTypeName, ch.WorkitemTypeName)
 	ch.RelationType = createdYX.RelationType
-	if createdYX.AssignedToID != "" && ch.AssigneeID == "" {
+	if createdYX.AssignedToID != "" && (ch.AssigneeID == "" || !sources.IsLikelyYunxiaoAccountID(ch.AssigneeID)) {
 		ch.AssigneeID = createdYX.AssignedToID
 	}
 	if createdYX.AssignedToName != "" && ch.AssigneeName == "" {

@@ -2328,6 +2328,7 @@ type CreateLinkedWorkItemRequest struct {
 	Title            string
 	Description      string
 	AssigneeID       string
+	AssigneeName     string // optional human name fallback used to auto-resolve valid Yunxiao accountId
 	WorkitemCategory string // "Task" (default) | "Req" | "Bug"
 	WorkitemTypeID   string
 	SprintID         string
@@ -2970,7 +2971,31 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	}
 
 	assignedTo := strings.TrimSpace(req.AssigneeID)
+	assignedName := strings.TrimSpace(req.AssigneeName)
 	fellBackToSelf := false
+	// Guard against stale/non-accountId strings (e.g. Chinese display name "梁子实" from an unbound member profile):
+	// auto-resolve via project/org member list before calling Yunxiao API so retries and fresh splits succeed cleanly.
+	if (assignedTo == "" && assignedName != "") || (assignedTo != "" && !IsLikelyYunxiaoAccountID(assignedTo)) {
+		lookupName := assignedName
+		if lookupName == "" {
+			lookupName = assignedTo
+		}
+		resolved := ""
+		if lookupName != "" {
+			for _, m := range y.fetchProjectMembers(ctx, cfg, orgID, spaceID) {
+				if IsLikelyYunxiaoAccountID(m.ID) && strings.EqualFold(strings.TrimSpace(m.Name), lookupName) {
+					resolved = strings.TrimSpace(m.ID)
+					assignedName = strings.TrimSpace(m.Name)
+					break
+				}
+			}
+		}
+		if resolved != "" {
+			assignedTo = resolved
+		} else if lookupName != "" {
+			return CreateLinkedWorkItemResult{}, fmt.Errorf("未找到成员「%s」的有效云效账号 ID，请确认云效 PAT 或环境变量 YUNXIAO_ACCESS_TOKEN 已配置，并在「成员分工」重新绑定", lookupName)
+		}
+	}
 	if assignedTo == "" {
 		assignedTo = curUID
 		fellBackToSelf = curUID != ""
@@ -3050,6 +3075,8 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	}
 	if fellBackToSelf && curUName != "" {
 		out.AssignedToName = curUName
+	} else if assignedName != "" {
+		out.AssignedToName = assignedName
 	}
 	objs := decodeJSONObjects(raw, "workitem", "data", "result")
 	if len(objs) > 0 {
@@ -3979,53 +4006,100 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 	return meta, nil
 }
 
-// fetchYunxiaoOrgMembersOpenAPI queries Yunxiao's official OpenAPI organization member list when a PAT is configured,
-// capturing every organization member even if they haven't touched a recent work item in the current project.
+// IsLikelyYunxiaoAccountID reports whether raw looks like a genuine Yunxiao user/account identifier
+// (ASCII alphanumeric / hex / id token, never a Chinese display name or whitespace-delimited label).
+func IsLikelyYunxiaoAccountID(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) < 2 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '@') {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveYunxiaoOpenAPIToken(cfg domain.AppSettings) string {
+	if tok := strings.TrimSpace(cfg.YunxiaoToken); tok != "" {
+		return tok
+	}
+	if tok := strings.TrimSpace(os.Getenv("YUNXIAO_ACCESS_TOKEN")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(os.Getenv("YUNXIAO_TOKEN"))
+}
+
+func isLocalhostEndpoint(ep string) bool {
+	low := strings.ToLower(strings.TrimSpace(ep))
+	return strings.HasPrefix(low, "http://127.0.0.1") ||
+		strings.HasPrefix(low, "https://127.0.0.1") ||
+		strings.HasPrefix(low, "http://localhost") ||
+		strings.HasPrefix(low, "https://localhost") ||
+		strings.HasPrefix(low, "http://[::1]")
+}
+
+// fetchYunxiaoOrgMembersOpenAPI queries Yunxiao's official OpenAPI organization member list (paginated across
+// all pages, since Yunxiao OpenAPI caps perPage at 100) using cfg.YunxiaoToken or env YUNXIAO_ACCESS_TOKEN,
+// capturing every organization member including brand-new teammates who have not touched a work item yet.
 func (y *YunxiaoAdapter) fetchYunxiaoOrgMembersOpenAPI(ctx context.Context, cfg domain.AppSettings, orgID string) []domain.TaskMemberOption {
-	tok := strings.TrimSpace(cfg.YunxiaoToken)
+	tok := resolveYunxiaoOpenAPIToken(cfg)
 	if tok == "" || strings.TrimSpace(orgID) == "" {
 		return nil
 	}
 	ep := strings.TrimSpace(resolveYunxiaoEndpoint(cfg))
-	if ep != "" && !isOfficialYunxiaoEndpoint(ep) && !strings.Contains(strings.ToLower(ep), "aliyuncs.com") {
+	if ep != "" && !isOfficialYunxiaoEndpoint(ep) && !strings.Contains(strings.ToLower(ep), "aliyuncs.com") && !isLocalhostEndpoint(ep) {
 		return nil
 	}
-	apiURL := fmt.Sprintf("https://openapi-rdc.aliyuncs.com/oapi/v1/platform/organizations/%s/members?perPage=200&page=1", url.PathEscape(strings.TrimSpace(orgID)))
-	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("x-yunxiao-token", tok)
-	req.Header.Set("Accept", "application/json")
 	httpCli := &http.Client{Timeout: 8 * time.Second, Transport: sharedMCPTransport}
-	resp, err := httpCli.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if err != nil || len(body) == 0 {
-		return nil
-	}
 	var out []domain.TaskMemberOption
-	for _, m := range decodeJSONObjects(string(body), "members", "items", "data", "result") {
-		name := strings.TrimSpace(strAny(m["name"], m["displayName"], m["nickName"], m["username"]))
-		id := strings.TrimSpace(strAny(m["userId"], m["id"], m["identifier"], name))
-		if name == "" {
-			continue
+	const pageSize = 100
+	for page := 1; page <= 10; page++ {
+		apiURL := fmt.Sprintf("https://openapi-rdc.aliyuncs.com/oapi/v1/platform/organizations/%s/members?perPage=%d&page=%d", url.PathEscape(strings.TrimSpace(orgID)), pageSize, page)
+		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
+		if err != nil {
+			cancel()
+			break
 		}
-		out = append(out, domain.TaskMemberOption{
-			ID:       id,
-			Name:     name,
-			Username: strings.TrimSpace(strAny(m["username"], m["nickName"])),
-			Role:     "组织成员",
-		})
+		req.Header.Set("x-yunxiao-token", tok)
+		req.Header.Set("Accept", "application/json")
+		resp, err := httpCli.Do(req)
+		if err != nil {
+			cancel()
+			break
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			break
+		}
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		_ = resp.Body.Close()
+		cancel()
+		if rErr != nil || len(body) == 0 {
+			break
+		}
+		pageObjs := decodeJSONObjects(string(body), "members", "items", "data", "result")
+		for _, m := range pageObjs {
+			name := strings.TrimSpace(strAny(m["name"], m["displayName"], m["nickName"], m["username"]))
+			id := strings.TrimSpace(strAny(m["userId"], m["id"], m["identifier"]))
+			if name == "" || !IsLikelyYunxiaoAccountID(id) {
+				continue
+			}
+			out = append(out, domain.TaskMemberOption{
+				ID:       id,
+				Name:     name,
+				Username: strings.TrimSpace(strAny(m["username"], m["nickName"])),
+				Role:     "组织成员",
+			})
+		}
+		if len(pageObjs) < pageSize {
+			break
+		}
 	}
 	return out
 }

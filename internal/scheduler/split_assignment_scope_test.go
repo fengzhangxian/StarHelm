@@ -319,3 +319,21 @@ func TestHandoffTaskWithoutSplitMarksReviewedAndHandsOff(t *testing.T) {
 		t.Fatalf("expected moved to 已转交 (archived), got st=%s handoff=%q phase=%q", got.Status, got.HandedOffTo, got.Phase)
 	}
 }
+
+func TestIsLikelyYunxiaoAccountIDAndLocalMemberMerge(t *testing.T) {
+	if !sources.IsLikelyYunxiaoAccountID("6b1f6663a0a917437aba78e3") {
+		t.Fatalf("expected 24-hex Yunxiao userId to be valid")
+	}
+	if sources.IsLikelyYunxiaoAccountID("梁子实") || sources.IsLikelyYunxiaoAccountID("") || sources.IsLikelyYunxiaoAccountID("a") || sources.IsLikelyYunxiaoAccountID("name with space") {
+		t.Fatalf("expected Chinese name / empty / whitespace token to be rejected as Yunxiao accountId")
+	}
+	cfg := domain.DefaultSettings()
+	cfg.SplitMemberProfiles = []domain.SplitMemberProfile{
+		{ID: "", Name: "梁子实", Roles: []string{"backend_other"}},
+		{ID: "6b176bfb6637c0265674db88", Name: "曹胜东", Roles: []string{"backend_other"}},
+	}
+	merged := intelMergeLocalSplitMembers(nil, cfg, domain.Task{}, nil)
+	if len(merged) != 1 || merged[0].ID != "6b176bfb6637c0265674db88" {
+		t.Fatalf("expected unbound Chinese name excluded from merged members, got %+v", merged)
+	}
+}
