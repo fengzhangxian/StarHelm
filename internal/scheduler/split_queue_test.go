@@ -586,4 +586,151 @@ func TestSplitResolveCodeReposExcludesLegacyAndMatchesDescription(t *testing.T) 
 	if !strings.Contains(sec, "严禁查证/忽略的归档或老旧仓库") || !strings.Contains(sec, "oona") || !strings.Contains(sec, "decorbeauty") {
 		t.Fatalf("expected excluded legacy repos explicitly forbidden in prompt, got:\n%s", sec)
 	}
+
+	// 3. Bug #7: even when task.WorkspacePath is set to the non-Git parent root (e.g. DefaultWorkspace),
+	// auto mode MUST still skip it instead of sneaking it in with +50 score!
+	taskWithParentWS := task
+	taskWithParentWS.WorkspacePath = root
+	mode2, targets2, err2 := intelResolveSplitCodeRepos(taskWithParentWS, cfg, domain.SplitProposalOptions{
+		UseAI:           true,
+		InspectCode:     true,
+		CodeInspectMode: "auto",
+	})
+	if err2 != nil || mode2 != "auto" || len(targets2) != 2 || targets2[0].Name != "bffoona" {
+		t.Fatalf("expected parent workspacePath skipped in auto mode, got mode=%q err=%v targets=%+v", mode2, err2, targets2)
+	}
+}
+
+func TestSplitAuditRoleTitleRelatedAndMergedFixes(t *testing.T) {
+	// 1. Bug #3: self-remap + blank-assignee ownerScope + frontend title prefix cleanup
+	cfg := domain.DefaultSettings()
+	yxCtx := sources.YunxiaoSplitContext{
+		CanCreate:       true,
+		CurrentUserID:   "u_self",
+		CurrentUserName: "冯彰显",
+		Sprints: []domain.YunxiaoSprintOption{
+			{ID: "sp_140", Name: "OONA-1.4.0", Status: "DOING"},
+		},
+		DefaultSprintID: "sp_stale_closed",
+		Members: []domain.TaskMemberOption{
+			{ID: "u_self", Name: "冯彰显"},
+			{ID: "u_fe", Name: "曹胜东"},
+		},
+	}
+	prop := domain.SubtaskSplitProposal{
+		TaskID: "t_audit",
+		Mode:   "requirement",
+		Items: []domain.SubtaskSplitItem{
+			{
+				Role:         "backend_other",
+				OwnerScope:   "other",
+				AssigneeID:   "u_self",
+				AssigneeName: "冯彰显",
+				Title:        "[后端] 作品服务接口",
+				Description:  "desc",
+			},
+			{
+				Role:         "frontend",
+				OwnerScope:   "other",
+				AssigneeID:   "u_fe",
+				AssigneeName: "曹胜东",
+				Title:        "[后端] oona-web 使用条款页面更新",
+				Description:  "desc",
+			},
+		},
+	}
+	intelEnrichSplitProposal(&prop, domain.Task{ID: "t_audit", Source: domain.SourceYunxiao}, cfg, yxCtx)
+	if prop.Items[0].Role != "backend_self" || prop.Items[0].OwnerScope != "self" {
+		t.Fatalf("expected self assignee remapped to backend_self/self, got role=%q scope=%q", prop.Items[0].Role, prop.Items[0].OwnerScope)
+	}
+	if !strings.HasPrefix(prop.Items[1].Title, "[管理后台]") {
+		t.Fatalf("expected contradictory [后端] prefix on oona-web frontend item rewritten, got %q", prop.Items[1].Title)
+	}
+	// Bug #2: stale DefaultSprintID not in yxCtx.Sprints must fall back to active Sprints[0]
+	if prop.Items[0].SprintID != "sp_140" {
+		t.Fatalf("expected stale DefaultSprintID replaced by active sprint sp_140, got %q", prop.Items[0].SprintID)
+	}
+
+	// 2. Bug #4: Bidirectional related split task detection (WTFP-1783 <-> WTFP-1798)
+	parentTask := domain.Task{
+		ID:          "tsk_parent",
+		Title:       "【后台】话题数据跳帖子数据",
+		SourceLabel: "云效 · WTFP-1783",
+		Status:      domain.StatusInbox,
+	}
+	childTask := domain.Task{
+		ID:          "tsk_child",
+		Title:       "【服务端】后台话题下钻",
+		SourceLabel: "云效 · WTFP-1798",
+		Description: "原需求：WTFP-1783\n\n统计口径统一",
+		Status:      domain.StatusInbox,
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "c1", Title: "子单 1"},
+		},
+	}
+	all := []domain.Task{parentTask, childTask}
+	relFromParent := intelFindRelatedSplitTasks(parentTask, all, nil)
+	if len(relFromParent) != 1 || relFromParent[0].TaskID != "tsk_child" || relFromParent[0].Relation != "child" || relFromParent[0].SplitChildrenCount != 1 {
+		t.Fatalf("expected parent to detect already-split child WTFP-1798, got %+v", relFromParent)
+	}
+	relFromChild := intelFindRelatedSplitTasks(childTask, all, nil)
+	if len(relFromChild) != 1 || relFromChild[0].TaskID != "tsk_parent" || relFromChild[0].Relation != "parent" {
+		t.Fatalf("expected child to detect parent WTFP-1783, got %+v", relFromChild)
+	}
+
+	// 3. Bugs #1 & #5: PrevCodeInspected + MergedTaskIDs preservation & explicit unmerge on Apply
+	s, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+	for _, tk := range []domain.Task{
+		{ID: "t_m_main", ExternalID: "t_m_main", Title: "主任务", Source: domain.SourceLocal, Status: domain.StatusInbox},
+		{ID: "t_m_sec", ExternalID: "t_m_sec", Title: "合并任务", Source: domain.SourceLocal, Status: domain.StatusInbox},
+	} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("save %s: %v", tk.ID, err)
+		}
+	}
+	var seenOpts []domain.SplitProposalOptions
+	s.splitQueue.proposalFn = func(_ context.Context, tid string, opts domain.SplitProposalOptions, _ func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error) {
+		seenOpts = append(seenOpts, opts)
+		return domain.SubtaskSplitProposal{
+			TaskID:        tid,
+			Mode:          "requirement",
+			CodeInspected: len(seenOpts) > 1, // Round 1 did NOT inspect code; Round 2 did
+			Items: []domain.SubtaskSplitItem{
+				{Title: "子任务 1", Description: "实现", Role: "backend_self", OwnerScope: "self", DependsOnIndex: -1},
+			},
+		}, nil
+	}
+	if _, err := s.StartSplitJob(ctx, "t_m_main", domain.SplitProposalOptions{UseAI: true, MergedTaskIDs: []string{"t_m_sec"}}); err != nil {
+		t.Fatalf("round 1: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := s.GetSplitJob("t_m_main")
+		return ok && j.Status == domain.SplitJobReady && j.Round == 1
+	})
+	// Round 2 omits MergedTaskIDs -> backend MUST preserve t_m_sec AND pass PrevCodeInspected=false
+	if _, err := s.StartSplitJob(ctx, "t_m_main", domain.SplitProposalOptions{UseAI: true, ExtraPrompt: "微调"}); err != nil {
+		t.Fatalf("round 2: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := s.GetSplitJob("t_m_main")
+		return ok && j.Status == domain.SplitJobReady && j.Round == 2
+	})
+	if len(seenOpts) != 2 || seenOpts[1].PrevCodeInspected || len(seenOpts[1].MergedTaskIDs) != 1 || seenOpts[1].MergedTaskIDs[0] != "t_m_sec" {
+		t.Fatalf("expected round 2 PrevCodeInspected=false and preserved MergedTaskIDs=[t_m_sec], got %+v", seenOpts[1])
+	}
+	// Explicit unmerge via ApplySplitJobAsyncWithMerged(explicit=true, []) must clear e.job.Options.MergedTaskIDs
+	if _, err := s.ApplySplitJobAsyncWithMerged(ctx, "t_m_main", []domain.SubtaskSplitItem{
+		{Title: "子任务 1", Description: "实现", Role: "backend_self", OwnerScope: "self", DependsOnIndex: -1},
+	}, []string{}, true); err != nil {
+		t.Fatalf("apply explicit unmerge: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := s.GetSplitJob("t_m_main")
+		return ok && j.Status == domain.SplitJobDone
+	})
+	secAfter, _ := st.GetTask(ctx, "t_m_sec")
+	if secAfter != nil && secAfter.SplitReviewed {
+		t.Fatalf("expected unmerged secondary task NOT to be marked SplitReviewed after explicit unmerge")
+	}
 }

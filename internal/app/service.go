@@ -2804,8 +2804,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent          string                     `json:"subAgent"`
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
-			YunxiaoProjectID  string                     `json:"yunxiaoProjectId"`
-			MergedTaskIDs     []string                   `json:"mergedTaskIds"`
+			YunxiaoProjectID      string                     `json:"yunxiaoProjectId"`
+			MergedTaskIDs         []string                   `json:"mergedTaskIds"`
+			MergedTaskIDsExplicit bool                       `json:"mergedTaskIdsExplicit"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2834,8 +2835,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent:          p.SubAgent,
 			Model:             p.Model,
 			Effort:            p.Effort,
-			YunxiaoProjectID:  p.YunxiaoProjectID,
-			MergedTaskIDs:     p.MergedTaskIDs,
+			YunxiaoProjectID:      p.YunxiaoProjectID,
+			MergedTaskIDs:         p.MergedTaskIDs,
+			MergedTaskIDsExplicit: p.MergedTaskIDsExplicit,
 		})
 
 	case "listSplitJobs":
@@ -2879,8 +2881,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent          string                     `json:"subAgent"`
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
-			YunxiaoProjectID  string                     `json:"yunxiaoProjectId"`
-			MergedTaskIDs     []string                   `json:"mergedTaskIds"`
+			YunxiaoProjectID      string                     `json:"yunxiaoProjectId"`
+			MergedTaskIDs         []string                   `json:"mergedTaskIds"`
+			MergedTaskIDsExplicit bool                       `json:"mergedTaskIdsExplicit"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2909,8 +2912,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent:          p.SubAgent,
 			Model:             p.Model,
 			Effort:            p.Effort,
-			YunxiaoProjectID:  p.YunxiaoProjectID,
-			MergedTaskIDs:     p.MergedTaskIDs,
+			YunxiaoProjectID:      p.YunxiaoProjectID,
+			MergedTaskIDs:         p.MergedTaskIDs,
+			MergedTaskIDsExplicit: p.MergedTaskIDsExplicit,
 		})
 		if err != nil {
 			return nil, err
@@ -3023,12 +3027,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID        string                    `json:"taskId"`
 			Items         []domain.SubtaskSplitItem `json:"items"`
-			MergedTaskIDs []string                  `json:"mergedTaskIds"`
+			MergedTaskIDs *[]string                 `json:"mergedTaskIds"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		job, err := s.sched.ApplySplitJobAsync(ctx, p.TaskID, p.Items, p.MergedTaskIDs...)
+		var mergedIDs []string
+		explicitMerged := p.MergedTaskIDs != nil
+		if p.MergedTaskIDs != nil {
+			mergedIDs = *p.MergedTaskIDs
+		}
+		job, err := s.sched.ApplySplitJobAsyncWithMerged(ctx, p.TaskID, p.Items, mergedIDs, explicitMerged)
 		if err != nil {
 			return nil, err
 		}

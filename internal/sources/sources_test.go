@@ -2927,3 +2927,35 @@ func TestHelperAIHealthRankingAndConfigErrorDetection(t *testing.T) {
 		t.Fatalf("expected claude in soft timeout cooldown, got %+v", hClaude)
 	}
 }
+
+func TestYunxiaoSprintsSortedNewestFirstAndDefaultSprintResolved(t *testing.T) {
+	raw := `{"items":[
+		{"id":"sp_131","name":"oona-1.3.1","status":"DOING","startDate":"2026-11-01","endDate":"2026-11-30"},
+		{"id":"sp_140","name":"OONA-1.4.0","status":"DOING","startDate":"2026-12-01","endDate":"2026-12-25"},
+		{"id":"sp_150","name":"OONA-1.5.0","status":"TODO","startDate":"2027-01-01","endDate":"2027-01-31"}
+	]}`
+	sprints := parseYunxiaoSprints(raw)
+	if len(sprints) != 3 {
+		t.Fatalf("expected 3 sprints, got %d", len(sprints))
+	}
+	if sprints[0].ID != "sp_140" || sprints[1].ID != "sp_131" || sprints[2].ID != "sp_150" {
+		t.Fatalf("expected DOING sorted newest-first then TODO, got %+v", sprints)
+	}
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	// Closed/unknown parent sprint -> falls back to newest active DOING sprint (sp_140)
+	if got := resolveDefaultYunxiaoSprintID("sp_closed_120", sprints, now); got != "sp_140" {
+		t.Fatalf("expected closed parent sprint fallback to sp_140, got %q", got)
+	}
+	// Expired DOING parent sprint (>7d past endDate) -> falls back to newest active DOING sprint (sp_140)
+	if got := resolveDefaultYunxiaoSprintID("sp_131", sprints, now); got != "sp_140" {
+		t.Fatalf("expected expired parent sprint sp_131 fallback to sp_140, got %q", got)
+	}
+	// Active current parent sprint -> kept
+	if got := resolveDefaultYunxiaoSprintID("sp_140", sprints, now); got != "sp_140" {
+		t.Fatalf("expected active parent sprint sp_140 kept, got %q", got)
+	}
+	// Upcoming TODO parent sprint -> kept
+	if got := resolveDefaultYunxiaoSprintID("sp_150", sprints, now); got != "sp_150" {
+		t.Fatalf("expected TODO parent sprint sp_150 kept, got %q", got)
+	}
+}

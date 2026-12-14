@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildDefaultYunxiaoSubtaskDesc,
+  collectSplitRepoCandidates,
   formatSplitDepOptionLabel,
   getSplitTypesForCat,
   normalizeApplySplitItems,
@@ -198,4 +199,20 @@ test('normalizeProposalItems & normalizeApplySplitItems preserve subtask attachm
   const applied = normalizeApplySplitItems(norm, attProp);
   assert.equal(applied[0].attachments?.length, 1);
   assert.equal(applied[0].attachments?.[0].name, 'shot.png');
+});
+
+test('collectSplitRepoCandidates merges repo description and excludeFromSplit onto task workspace/repoPath', () => {
+  const cands = collectSplitRepoCandidates(
+    { workspacePath: 'D:\\work\\oona', repoPath: 'D:\\work\\bffoona', repo: '' },
+    [
+      { name: 'oona', path: 'D:\\work\\oona', description: '旧 Python 仓', excludeFromSplit: true },
+      { name: 'bffoona', path: 'D:\\work\\bffoona', description: '新版 OONA 后端' },
+      { name: 'community', path: 'D:\\work\\community', description: '社区主服务' },
+    ],
+  );
+  assert.equal(cands.length, 3);
+  assert.equal(cands[0].excludeFromSplit, true);
+  assert.equal(cands[0].description, '旧 Python 仓');
+  assert.equal(cands[1].description, '新版 OONA 后端');
+  assert.equal(cands[1].excludeFromSplit, false);
 });

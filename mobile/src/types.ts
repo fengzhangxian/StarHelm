@@ -51,6 +51,8 @@ export interface RepoEntry {
   name: string;
   path: string;
   isGit?: boolean;
+  description?: string;
+  excludeFromSplit?: boolean;
 }
 
 export interface CodeReviewStats {
@@ -442,6 +444,16 @@ export interface SplitMergedTaskSummary {
   sourceProject?: string;
 }
 
+export interface SplitRelatedTaskHint {
+  taskId: string;
+  serial?: string;
+  title: string;
+  relation: 'parent' | 'child' | 'sibling' | string;
+  splitChildrenCount?: number;
+  splitJobStatus?: string;
+  splitReviewed?: boolean;
+}
+
 export interface SubtaskSplitProposal {
   taskId: string;
   mode?: 'requirement' | 'steps' | string;
@@ -478,6 +490,7 @@ export interface SubtaskSplitProposal {
   versions?: YunxiaoVersionOption[];
   splitRoles?: SplitRoleConfig[];
   mergedTasks?: SplitMergedTaskSummary[];
+  relatedSplitTasks?: SplitRelatedTaskHint[];
   splitMemberProfiles?: SplitMemberProfile[];
   savedRoleAssignees?: Record<string, SplitRoleAssignee>;
 }
@@ -510,6 +523,7 @@ export interface SplitJobSummary {
   yunxiaoCreated?: number;
   yunxiaoFailed?: number;
   localCreated?: number;
+  mergedTasks?: SplitMergedTaskSummary[];
   createdAt?: string;
   startedAt?: string;
   updatedAt?: string;
@@ -540,6 +554,7 @@ export interface SplitJob {
   removedFilePaths?: string[];
   projectRuleKey?: string;
   projectRulesDraft?: string;
+  mergedTasks?: SplitMergedTaskSummary[];
   applyResult?: ApplyTaskSplitResult | null;
   engine?: string;
   error?: string;

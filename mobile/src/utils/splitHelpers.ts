@@ -178,22 +178,30 @@ export function collectSplitRepoCandidates(
   task: Pick<MobileTaskDetail, 'workspacePath' | 'repoPath' | 'repo'>,
   repos: RepoEntry[],
   selectedPaths: string[] = [],
-): Array<{ path: string; label: string; isCurrent: boolean }> {
+): Array<{ path: string; label: string; isCurrent: boolean; description?: string; excludeFromSplit?: boolean }> {
+  const cfgByPath = new Map<string, RepoEntry>();
+  for (const r of repos || []) {
+    const k = String(r?.path || '').trim().toLowerCase();
+    if (k && !cfgByPath.has(k)) cfgByPath.set(k, r);
+  }
   const seen = new Set<string>();
-  const list: Array<{ path: string; label: string; isCurrent: boolean }> = [];
-  const add = (p?: string, label?: string, isCurrent = false) => {
+  const list: Array<{ path: string; label: string; isCurrent: boolean; description?: string; excludeFromSplit?: boolean }> = [];
+  const add = (p?: string, label?: string, isCurrent = false, desc?: string, excl?: boolean) => {
     const clean = String(p || '').trim();
     if (!clean) return;
     const key = clean.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
+    const meta = cfgByPath.get(key);
     const shortLbl =
-      String(label || '').trim() || clean.replace(/\\/g, '/').split('/').pop() || clean;
-    list.push({ path: clean, label: shortLbl, isCurrent });
+      String(label || meta?.name || '').trim() || clean.replace(/\\/g, '/').split('/').pop() || clean;
+    const effDesc = String(desc || meta?.description || '').trim();
+    const effExcl = Boolean(excl || meta?.excludeFromSplit);
+    list.push({ path: clean, label: shortLbl, isCurrent, description: effDesc, excludeFromSplit: effExcl });
   };
   if (task.workspacePath) add(task.workspacePath, task.repo, true);
   if (task.repoPath) add(task.repoPath, task.repo, true);
-  for (const r of repos || []) add(r.path, r.name, false);
+  for (const r of repos || []) add(r.path, r.name, false, r.description, r.excludeFromSplit);
   for (const p of selectedPaths) add(p, '', false);
   return list;
 }

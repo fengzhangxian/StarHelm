@@ -2504,7 +2504,6 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 			}
 		}
 	}
-	out.DefaultSprintID = parentSprintID
 
 	var wg sync.WaitGroup
 	var members []domain.TaskMemberOption
@@ -2682,6 +2681,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		}
 		y.memberMu.Unlock()
 	}
+	out.DefaultSprintID = resolveDefaultYunxiaoSprintID(parentSprintID, out.Sprints, time.Now())
 	if hasCachedTypes {
 		out.WorkitemTypes = append([]domain.YunxiaoWorkitemTypeOption(nil), cachedTypes.types...)
 		out.DefaultTaskTypeID = cachedTypes.defaultTaskTypeID
@@ -2779,11 +2779,117 @@ func parseYunxiaoSprints(raw string) []domain.YunxiaoSprintOption {
 			other = append(other, opt)
 		}
 	}
+	sortYunxiaoSprintsNewestFirst(doing)
+	sortYunxiaoSprintsNewestFirst(other)
 	out := make([]domain.YunxiaoSprintOption, 0, len(doing)+len(todo)+len(other))
 	out = append(out, doing...)
 	out = append(out, todo...)
 	out = append(out, other...)
 	return out
+}
+
+var yxSprintVersionRe = regexp.MustCompile(`(\d+)(?:\.(\d+))?(?:\.(\d+))?`)
+
+func parseYunxiaoSprintTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+		if n > 1e12 {
+			return time.UnixMilli(n).UTC(), true
+		}
+		if n > 1e9 {
+			return time.Unix(n, 0).UTC(), true
+		}
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func yunxiaoSprintVersionTuple(name string) (int, int, int, bool) {
+	m := yxSprintVersionRe.FindStringSubmatch(name)
+	if len(m) < 2 {
+		return 0, 0, 0, false
+	}
+	a, _ := strconv.Atoi(m[1])
+	b, _ := strconv.Atoi(m[2])
+	c, _ := strconv.Atoi(m[3])
+	return a, b, c, true
+}
+
+func sortYunxiaoSprintsNewestFirst(list []domain.YunxiaoSprintOption) {
+	sort.SliceStable(list, func(i, j int) bool {
+		ei, okEi := parseYunxiaoSprintTime(list[i].EndDate)
+		ej, okEj := parseYunxiaoSprintTime(list[j].EndDate)
+		if okEi && okEj && !ei.Equal(ej) {
+			return ei.After(ej)
+		}
+		si, okSi := parseYunxiaoSprintTime(list[i].StartDate)
+		sj, okSj := parseYunxiaoSprintTime(list[j].StartDate)
+		if okSi && okSj && !si.Equal(sj) {
+			return si.After(sj)
+		}
+		a1, b1, c1, okV1 := yunxiaoSprintVersionTuple(list[i].Name)
+		a2, b2, c2, okV2 := yunxiaoSprintVersionTuple(list[j].Name)
+		if okV1 && okV2 {
+			if a1 != a2 {
+				return a1 > a2
+			}
+			if b1 != b2 {
+				return b1 > b2
+			}
+			if c1 != c2 {
+				return c1 > c2
+			}
+		}
+		if okEi != okEj {
+			return okEi
+		}
+		return strings.ToLower(list[i].Name) > strings.ToLower(list[j].Name)
+	})
+}
+
+func resolveDefaultYunxiaoSprintID(parentSprintID string, sprints []domain.YunxiaoSprintOption, now time.Time) string {
+	parentSprintID = strings.TrimSpace(parentSprintID)
+	if len(sprints) == 0 {
+		return parentSprintID
+	}
+	// Identify the newest active DOING sprint (sprints is already sorted DOING newest-first, then TODO).
+	newestDoingID := ""
+	hasFreshDoing := false
+	for _, sp := range sprints {
+		if sp.Status == "DOING" {
+			if newestDoingID == "" {
+				newestDoingID = sp.ID
+			}
+			if endT, ok := parseYunxiaoSprintTime(sp.EndDate); !ok || !endT.Before(now.AddDate(0, 0, -7)) {
+				hasFreshDoing = true
+			}
+		}
+	}
+	if parentSprintID != "" {
+		for _, sp := range sprints {
+			if sp.ID == parentSprintID {
+				// Keep parent sprint if it is still open and not clearly expired past a newer active DOING sprint.
+				if sp.Status == "DOING" || sp.Status == "TODO" {
+					if endT, ok := parseYunxiaoSprintTime(sp.EndDate); ok && endT.Before(now.AddDate(0, 0, -7)) && hasFreshDoing && newestDoingID != "" && newestDoingID != sp.ID {
+						return newestDoingID
+					}
+					return sp.ID
+				}
+				break
+			}
+		}
+	}
+	if newestDoingID != "" {
+		return newestDoingID
+	}
+	return sprints[0].ID
 }
 
 func parseYunxiaoVersions(raw string) []domain.YunxiaoVersionOption {

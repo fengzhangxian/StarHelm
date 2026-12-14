@@ -729,7 +729,15 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 		entry.prevStatus = entry.job.Status
 	}
 
-	// Fill DraftItems/RevisionHistory from job state if caller omitted them on a follow-up.
+	// Fill DraftItems/RevisionHistory/MergedTaskIDs/PrevCodeInspected from job state if caller omitted them on a follow-up.
+	if !opts.FreshReset {
+		if entry.prevProposal != nil && entry.prevProposal.CodeInspected {
+			opts.PrevCodeInspected = true
+		}
+		if !opts.MergedTaskIDsExplicit && len(opts.MergedTaskIDs) == 0 && len(entry.job.Options.MergedTaskIDs) > 0 {
+			opts.MergedTaskIDs = append([]string(nil), entry.job.Options.MergedTaskIDs...)
+		}
+	}
 	if !opts.FreshReset && len(opts.DraftItems) == 0 && len(entry.job.DraftItems) > 0 {
 		opts.DraftItems = cloneSplitItems(entry.job.DraftItems)
 		if opts.DraftRationale == "" && entry.job.Proposal != nil {
@@ -801,7 +809,7 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 			}
 		}
 		entry.job.MergedTasks = mSums
-	} else if opts.FreshReset {
+	} else if opts.FreshReset || opts.MergedTaskIDsExplicit {
 		entry.job.MergedTasks = nil
 	}
 
@@ -1193,6 +1201,34 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 	if patch.ProjectRulesDraft != "" {
 		e.job.ProjectRulesDraft = patch.ProjectRulesDraft
 	}
+	if patch.HasMergedTaskIDs {
+		cleanMerged := make([]string, 0, len(patch.MergedTaskIDs))
+		seenM := map[string]bool{id: true}
+		for _, rawMID := range patch.MergedTaskIDs {
+			mid := strings.TrimSpace(rawMID)
+			if mid == "" || seenM[mid] {
+				continue
+			}
+			seenM[mid] = true
+			cleanMerged = append(cleanMerged, mid)
+		}
+		e.job.Options.MergedTaskIDs = cleanMerged
+		if len(cleanMerged) == 0 {
+			e.job.MergedTasks = nil
+		} else {
+			keep := make(map[string]bool, len(cleanMerged))
+			for _, mid := range cleanMerged {
+				keep[mid] = true
+			}
+			var filtered []domain.SplitMergedTaskSummary
+			for _, mt := range e.job.MergedTasks {
+				if keep[mt.ID] {
+					filtered = append(filtered, mt)
+				}
+			}
+			e.job.MergedTasks = filtered
+		}
+	}
 	e.job.UpdatedAt = now
 	cp := cloneSplitJob(e.job)
 	m.emitChangedLocked(id, "draft")
@@ -1203,6 +1239,12 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 // ApplySplitJobAsync runs ApplyTaskSplitWithMerged in the background so users can immediately continue
 // reviewing or splitting the next requirement while Yunxiao subtasks are being created.
 func (s *Scheduler) ApplySplitJobAsync(ctx context.Context, taskID string, items []domain.SubtaskSplitItem, extraMergedIDs ...string) (domain.SplitJob, error) {
+	return s.ApplySplitJobAsyncWithMerged(ctx, taskID, items, extraMergedIDs, false)
+}
+
+// ApplySplitJobAsyncWithMerged runs ApplyTaskSplitWithMerged in the background. When explicitMerged is true,
+// mergedTaskIDs replaces e.job.Options.MergedTaskIDs (honoring user unmerge removals even when empty).
+func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID string, items []domain.SubtaskSplitItem, mergedTaskIDs []string, explicitMerged bool) (domain.SplitJob, error) {
 	id := strings.TrimSpace(taskID)
 	if id == "" {
 		return domain.SplitJob{}, errors.New("缺少任务 ID")
@@ -1262,10 +1304,27 @@ func (s *Scheduler) ApplySplitJobAsync(ctx context.Context, taskID string, items
 	e.job.StartedAt = &now
 	e.job.UpdatedAt = now
 	e.job.FinishedAt = nil
-	mergedIDs := append([]string(nil), e.job.Options.MergedTaskIDs...)
-	for _, mid := range extraMergedIDs {
-		if strings.TrimSpace(mid) != "" {
-			mergedIDs = append(mergedIDs, strings.TrimSpace(mid))
+	var mergedIDs []string
+	if explicitMerged {
+		seenM := map[string]bool{id: true}
+		for _, mid := range mergedTaskIDs {
+			cm := strings.TrimSpace(mid)
+			if cm == "" || seenM[cm] {
+				continue
+			}
+			seenM[cm] = true
+			mergedIDs = append(mergedIDs, cm)
+		}
+		e.job.Options.MergedTaskIDs = append([]string(nil), mergedIDs...)
+		if len(mergedIDs) == 0 {
+			e.job.MergedTasks = nil
+		}
+	} else {
+		mergedIDs = append([]string(nil), e.job.Options.MergedTaskIDs...)
+		for _, mid := range mergedTaskIDs {
+			if strings.TrimSpace(mid) != "" {
+				mergedIDs = append(mergedIDs, strings.TrimSpace(mid))
+			}
 		}
 	}
 	cp := cloneSplitJob(e.job)

@@ -1624,8 +1624,22 @@ type SplitProposalOptions struct {
 	SubAgent          string              `json:"subAgent,omitempty"`        // optional sub-agent override for host stations ("orca" | "t3code")
 	Model             string              `json:"model,omitempty"`           // optional model override for the selected station
 	Effort            string              `json:"effort,omitempty"`          // optional reasoning effort ("low" | "medium" | "high")
-	YunxiaoProjectID  string              `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (for non-Yunxiao tasks)
-	MergedTaskIDs     []string            `json:"mergedTaskIds,omitempty"`   // secondary related task IDs merged into this unified split
+	YunxiaoProjectID      string              `json:"yunxiaoProjectId,omitempty"`      // optional target Yunxiao project override (for non-Yunxiao tasks)
+	MergedTaskIDs         []string            `json:"mergedTaskIds,omitempty"`         // secondary related task IDs merged into this unified split
+	MergedTaskIDsExplicit bool                `json:"mergedTaskIdsExplicit,omitempty"` // when true, MergedTaskIDs is authoritative even if empty (honors unmerge)
+	PrevCodeInspected     bool                `json:"prevCodeInspected,omitempty"`     // internal hint: whether the prior round actually inspected code
+}
+
+// SplitRelatedTaskHint alerts when another open task is a parent/child/sibling of the same requirement
+// (e.g. parent WTFP-1783 and colleague-split child WTFP-1798) to prevent duplicate splitting.
+type SplitRelatedTaskHint struct {
+	TaskID             string `json:"taskId"`
+	Serial             string `json:"serial,omitempty"`
+	Title              string `json:"title"`
+	Relation           string `json:"relation"` // "parent" | "child" | "sibling"
+	SplitChildrenCount int    `json:"splitChildrenCount,omitempty"`
+	SplitJobStatus     string `json:"splitJobStatus,omitempty"`
+	SplitReviewed      bool   `json:"splitReviewed,omitempty"`
 }
 
 // SplitMergedTaskSummary describes a secondary task merged into a combined AI split session.
@@ -1676,6 +1690,7 @@ type SubtaskSplitProposal struct {
 	SplitMemberProfiles []SplitMemberProfile           `json:"splitMemberProfiles"`
 	SavedRoleAssignees  map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
 	MergedTasks         []SplitMergedTaskSummary       `json:"mergedTasks,omitempty"`
+	RelatedSplitTasks   []SplitRelatedTaskHint         `json:"relatedSplitTasks,omitempty"`
 }
 
 // ApplyTaskSplitResult summarizes materialized local tasks and Yunxiao collaboration subtasks.
@@ -1780,6 +1795,8 @@ type SplitJobDraftPatch struct {
 	RemovedFilePaths  []string             `json:"removedFilePaths,omitempty"`
 	ProjectRuleKey    string               `json:"projectRuleKey,omitempty"`
 	ProjectRulesDraft string               `json:"projectRulesDraft,omitempty"`
+	MergedTaskIDs     []string             `json:"mergedTaskIds,omitempty"`
+	HasMergedTaskIDs  bool                 `json:"hasMergedTaskIds,omitempty"`
 }
 
 // BatchSplitStartResult reports the outcome of launching multiple split jobs at once.

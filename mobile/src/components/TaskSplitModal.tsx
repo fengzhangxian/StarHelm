@@ -86,6 +86,8 @@ interface TaskSplitDraft {
   projectRulesDraft: string;
   yunxiaoProjectId: string;
   defaultSprintId: string;
+  mergedTaskIds: string[];
+  jobUpdatedAt?: string;
 }
 
 // Per-task in-memory draft cache (mirrors desktop S.splitDrafts)
@@ -215,6 +217,9 @@ function TaskSplitModalInner({
   const [projectRulesDraft, setProjectRulesDraft] = useState('');
   const [yunxiaoProjectId, setYunxiaoProjectId] = useState('');
   const [defaultSprintId, setDefaultSprintId] = useState('');
+  const [mergedTaskIds, setMergedTaskIds] = useState<string[]>([]);
+  const [cancelling, setCancelling] = useState(false);
+  const jobUpdatedAtRef = useRef('');
   const [origDescOpen, setOrigDescOpen] = useState(false);
   const [files, setFiles] = useState<SplitRefFile[]>([]);
   const [removedFilePaths, setRemovedFilePaths] = useState<string[]>([]);
@@ -304,6 +309,8 @@ function TaskSplitModalInner({
       setProjectRulesDraft(saved.projectRulesDraft);
       setYunxiaoProjectId(saved.yunxiaoProjectId || '');
       setDefaultSprintId(saved.defaultSprintId || '');
+      setMergedTaskIds(Array.isArray(saved.mergedTaskIds) ? saved.mergedTaskIds : []);
+      jobUpdatedAtRef.current = saved.jobUpdatedAt || '';
       setComposerExpanded(saved.items.length === 0);
     } else {
       const defMode: 'requirement' | 'steps' =
@@ -327,6 +334,8 @@ function TaskSplitModalInner({
       setProjectRulesDraft('');
       setYunxiaoProjectId('');
       setDefaultSprintId('');
+      setMergedTaskIds([]);
+      jobUpdatedAtRef.current = '';
       setComposerExpanded(true);
     }
 
@@ -344,7 +353,19 @@ function TaskSplitModalInner({
         }
         const savedRound = saved?.history?.length || 0;
         const jobRound = job.round || job.history?.length || 0;
-        const shouldHydrateItems = !saved || saved.items.length === 0 || jobRound > savedRound;
+        const jobUpdatedChanged = Boolean(job.updatedAt && job.updatedAt !== (saved?.jobUpdatedAt || ''));
+        const shouldHydrateItems = !saved || saved.items.length === 0 || jobRound > savedRound || jobUpdatedChanged;
+        if (job.updatedAt) jobUpdatedAtRef.current = job.updatedAt;
+        const optMerged = Array.isArray((job.options as { mergedTaskIds?: unknown } | undefined)?.mergedTaskIds)
+          ? ((job.options as { mergedTaskIds?: unknown[] }).mergedTaskIds || []).map(x => String(x || '')).filter(id => id && id !== task.id)
+          : [];
+        const sumMerged = Array.isArray(job.mergedTasks)
+          ? job.mergedTasks.map(m => m.id).filter(id => id && id !== task.id)
+          : (Array.isArray(job.proposal?.mergedTasks) ? job.proposal!.mergedTasks!.map(m => m.id).filter(id => id && id !== task.id) : []);
+        const nextMerged = optMerged.length > 0 ? optMerged : sumMerged;
+        if (shouldHydrateItems || (!saved?.mergedTaskIds?.length && nextMerged.length > 0)) {
+          setMergedTaskIds(nextMerged);
+        }
         const jobRoleOpts = normalizeSplitRoleOptions(
           propSplitRolesRef.current?.length ? propSplitRolesRef.current : job.proposal?.splitRoles,
         );
@@ -466,6 +487,8 @@ function TaskSplitModalInner({
       projectRulesDraft,
       yunxiaoProjectId,
       defaultSprintId,
+      mergedTaskIds,
+      jobUpdatedAt: jobUpdatedAtRef.current || undefined,
     });
   };
 
@@ -517,6 +540,14 @@ function TaskSplitModalInner({
         if (cancelled) return;
         const job = res?.job;
         if (!job || job.taskId !== targetTaskId) return;
+        if (job.updatedAt) jobUpdatedAtRef.current = job.updatedAt;
+        const optMerged = Array.isArray((job.options as { mergedTaskIds?: unknown } | undefined)?.mergedTaskIds)
+          ? ((job.options as { mergedTaskIds?: unknown[] }).mergedTaskIds || []).map(x => String(x || '')).filter(id => id && id !== targetTaskId)
+          : [];
+        const sumMerged = Array.isArray(job.mergedTasks)
+          ? job.mergedTasks.map(m => m.id).filter(id => id && id !== targetTaskId)
+          : (Array.isArray(job.proposal?.mergedTasks) ? job.proposal!.mergedTasks!.map(m => m.id).filter(id => id && id !== targetTaskId) : []);
+        setMergedTaskIds(optMerged.length > 0 ? optMerged : sumMerged);
         if (job.proposal) {
           setProposal(prevProp => mergeJobProposal(prevProp, job.proposal!));
           if (job.proposal.yunxiaoProjectId) setYunxiaoProjectId(job.proposal.yunxiaoProjectId);
@@ -1049,6 +1080,8 @@ function TaskSplitModalInner({
     setRepoPickerOpen(false);
     prevJobStatusRef.current = { taskId: task.id, status: 'queued' };
     if (freshReset) {
+      SPLIT_DRAFTS.delete(task.id);
+      jobUpdatedAtRef.current = '';
       setItems([]);
       setHistory([]);
       setProposal(prev => (prev ? { ...prev, items: [], rationale: '' } : prev));
@@ -1092,6 +1125,8 @@ function TaskSplitModalInner({
           model: model.trim(),
           effort: showEffort ? effort : '',
           yunxiaoProjectId: yunxiaoProjectId || proposal?.yunxiaoProjectId || '',
+          mergedTaskIds: mergedTaskIds.filter(id => id && id !== task.id),
+          mergedTaskIdsExplicit: true,
         },
         { timeoutMs: 30_000 },
       );
@@ -1145,15 +1180,33 @@ function TaskSplitModalInner({
   };
 
   const handleCancelJob = async () => {
-    if (!task) return;
+    if (!task || cancelling) return;
+    setCancelling(true);
     try {
-      const res = await callRpc<{ jobs?: SplitJobSummary[] }>('mobile.cancelSplitJob', { taskId: task.id });
+      const res = await callRpc<{ job?: SplitJob; jobs?: SplitJobSummary[] }>('mobile.cancelSplitJob', { taskId: task.id });
       if (res && 'jobs' in res && onJobsUpdated) {
         onJobsUpdated(Array.isArray(res.jobs) ? res.jobs : []);
       }
+      if (res?.job) {
+        const job = res.job;
+        if (job.updatedAt) jobUpdatedAtRef.current = job.updatedAt;
+        if (job.proposal) setProposal(prev => mergeJobProposal(prev, job.proposal!));
+        if (Array.isArray(job.draftItems) && job.draftItems.length > 0) {
+          setItems(
+            normalizeProposalItems(
+              { ...(job.proposal || { taskId: task.id, items: [] }), items: job.draftItems },
+              activeRoleOptions,
+            ),
+          );
+        }
+        if (job.notice) setBannerMsg(job.notice);
+        else if (job.error) setBannerMsg(job.error);
+      }
       setLoading(false);
     } catch (e) {
-      Alert.alert('取消失败', e instanceof Error ? e.message : String(e));
+      Alert.alert('停止失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -1245,9 +1298,10 @@ function TaskSplitModalInner({
     }
     setApplying(true);
     try {
+      const cleanMergedIds = mergedTaskIds.filter(id => id && id !== task.id);
       const res = await callRpc<{ job?: SplitJob; jobs?: SplitJobSummary[] }>(
         'mobile.applySplitJob',
-        { taskId: task.id, items: validItems },
+        { taskId: task.id, items: validItems, mergedTaskIds: cleanMergedIds },
         { idempotent: true, timeoutMs: 30_000 },
       );
       if (res && 'jobs' in res && onJobsUpdated) {
@@ -1390,13 +1444,17 @@ function TaskSplitModalInner({
     if (defSelf) Haptics.selectionAsync().catch(() => {});
   };
 
-  const filteredRepos = repoSearch.trim()
-    ? repoCandidates.filter(
-        c =>
-          c.label.toLowerCase().includes(repoSearch.trim().toLowerCase()) ||
-          c.path.toLowerCase().includes(repoSearch.trim().toLowerCase()),
-      )
-    : repoCandidates;
+  const repoQ = repoSearch.trim().toLowerCase();
+  const selectedRepoLower = new Set(repoPaths.map(p => String(p || '').toLowerCase()));
+  const filteredRepos = repoCandidates.filter(c => {
+    if (c.excludeFromSplit && !selectedRepoLower.has(c.path.toLowerCase()) && !repoQ) return false;
+    if (!repoQ) return true;
+    return (
+      c.label.toLowerCase().includes(repoQ) ||
+      c.path.toLowerCase().includes(repoQ) ||
+      (c.description || '').toLowerCase().includes(repoQ)
+    );
+  });
 
   const filteredMembers = memberSearch.trim()
     ? members.filter(m => m.name.toLowerCase().includes(memberSearch.trim().toLowerCase()))
@@ -2153,6 +2211,7 @@ function TaskSplitModalInner({
                                   <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
                                     {active ? '✓ ' : ''}
                                     {c.label}
+                                    {c.excludeFromSplit ? '（已排除）' : ''}
                                   </Text>
                                 </Pressable>
                               );
@@ -2446,7 +2505,8 @@ function TaskSplitModalInner({
                           theme={theme}
                           variant="glass"
                           size="sm"
-                          label="取消本次"
+                          disabled={cancelling}
+                          label={cancelling ? '停止中…' : '停止本轮'}
                           onPress={() => void handleCancelJob()}
                         />
                       )}
@@ -2509,16 +2569,92 @@ function TaskSplitModalInner({
                     </View>
                   )}
 
-                  {/* Merged secondary tasks banner */}
-                  {Array.isArray(proposal?.mergedTasks) && proposal!.mergedTasks!.length > 0 && (
-                    <View style={[styles.infoStrip, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}>
+                  {/* Related split tasks duplicate warning */}
+                  {Array.isArray(proposal?.relatedSplitTasks) &&
+                    proposal!.relatedSplitTasks!.filter(rt => rt && rt.taskId && !mergedTaskIds.includes(rt.taskId)).length > 0 && (
+                    <View style={[styles.infoStrip, { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder }]}>
                       <View style={{ flex: 1, gap: 4 }}>
+                        <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '700' }}>
+                          ⚠ 检测到关联单据，请注意避免重复拆单
+                        </Text>
+                        {proposal!.relatedSplitTasks!
+                          .filter(rt => rt && rt.taskId && !mergedTaskIds.includes(rt.taskId))
+                          .map(rt => {
+                            const relLbl = rt.relation === 'parent' ? '上游原需求' : rt.relation === 'child' ? '关联子单' : '同源关联单';
+                            const stLbl =
+                              (rt.splitChildrenCount || 0) > 0
+                                ? `已拆 ${rt.splitChildrenCount} 条`
+                                : rt.splitJobStatus === 'ready'
+                                  ? '已有待审方案'
+                                  : rt.splitReviewed
+                                    ? '已标不拆'
+                                    : '未拆';
+                            return (
+                              <Text key={rt.taskId} style={{ color: theme.text2, fontSize: 11.5 }} numberOfLines={2}>
+                                • [{relLbl} · {stLbl}] {rt.serial ? `${rt.serial} ` : ''}{rt.title}
+                              </Text>
+                            );
+                          })}
+                      </View>
+                    </View>
+                  )}
+
+                  {/* Merged secondary tasks banner */}
+                  {mergedTaskIds.length > 0 && (
+                    <View style={[styles.infoStrip, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}>
+                      <View style={{ flex: 1, gap: 6 }}>
                         <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
-                          合并拆单 · 已合并 {proposal!.mergedTasks!.length} 条关联任务
+                          合并拆单 · 已合并 {mergedTaskIds.length} 条关联任务
                         </Text>
-                        <Text style={{ color: theme.text2, fontSize: 11.5 }} numberOfLines={2}>
-                          {proposal!.mergedTasks!.map(m => m.title).join(' / ')}
-                        </Text>
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                          {mergedTaskIds.map(mid => {
+                            const mInfo = (proposal?.mergedTasks || []).find(m => m.id === mid);
+                            const mTitle = mInfo?.title || mid;
+                            return (
+                              <View
+                                key={mid}
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  paddingHorizontal: 8,
+                                  paddingVertical: 3,
+                                  borderRadius: 999,
+                                  backgroundColor: theme.card,
+                                  borderWidth: 1,
+                                  borderColor: theme.border,
+                                  maxWidth: '100%',
+                                }}
+                              >
+                                <Text style={{ color: theme.text2, fontSize: 11.5, flexShrink: 1 }} numberOfLines={1}>
+                                  {mTitle}
+                                </Text>
+                                {!effectiveLoading && (
+                                  <Pressable
+                                    hitSlop={6}
+                                    onPress={() => {
+                                      const nextIds = mergedTaskIds.filter(id => id !== mid);
+                                      setMergedTaskIds(nextIds);
+                                      setProposal(prev =>
+                                        prev?.mergedTasks
+                                          ? { ...prev, mergedTasks: prev.mergedTasks.filter(m => m.id !== mid) }
+                                          : prev,
+                                      );
+                                      if (activeJob?.status === 'ready') {
+                                        void callRpc('mobile.updateSplitJobDraft', {
+                                          taskId: task.id,
+                                          patch: { mergedTaskIds: nextIds, hasMergedTaskIds: true },
+                                        }).catch(() => {});
+                                      }
+                                    }}
+                                  >
+                                    <Text style={{ color: theme.text3, fontSize: 13, fontWeight: '700' }}>×</Text>
+                                  </Pressable>
+                                )}
+                              </View>
+                            );
+                          })}
+                        </View>
                       </View>
                     </View>
                   )}

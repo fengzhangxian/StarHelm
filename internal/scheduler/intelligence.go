@@ -575,6 +575,11 @@ func (s *Scheduler) PrepareTaskSplitWithProject(ctx context.Context, taskID, mod
 	ruleKey, projRules, _ := intelResolveProjectSplitRules(*task, cfg, yxCtx, repoPath, "")
 	autoFiles := intelBuildSplitAutoRefFiles(*task)
 	histExamples := intelFindHistoricalSplitExamplesFrom(allTasks, *task, cfg, 3)
+	var jobSummaries []domain.SplitJobSummary
+	if s.splitQueue != nil {
+		jobSummaries = s.ListSplitJobSummaries()
+	}
+	relatedTasks := intelFindRelatedSplitTasks(*task, allTasks, jobSummaries)
 
 	prop := domain.SubtaskSplitProposal{
 		TaskID:             task.ID,
@@ -585,6 +590,7 @@ func (s *Scheduler) PrepareTaskSplitWithProject(ctx context.Context, taskID, mod
 		ProjectRuleKey:     ruleKey,
 		ProjectSplitRules:  projRules,
 		HistoryMatchCount:  len(histExamples),
+		RelatedSplitTasks:  relatedTasks,
 	}
 	intelEnrichSplitProposal(&prop, *task, cfg, yxCtx)
 	return prop, nil
@@ -937,6 +943,17 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 		// name + description relevance so active/documented repos always beat legacy traps.
 		seen := map[string]bool{}
 		var pool []intelSplitRepoTarget
+		excludedParents := map[string]bool{}
+		for _, r := range cfg.Repos {
+			if !r.IsGit {
+				for _, other := range cfg.Repos {
+					if intelRepoPathIsAncestor(r.Path, other.Path) {
+						excludedParents[strings.ToLower(filepath.Clean(r.Path))] = true
+						break
+					}
+				}
+			}
+		}
 		addPool := func(p string, respectExclude bool) {
 			t, ok := makeTarget(p)
 			if !ok {
@@ -950,6 +967,18 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 				if meta, hasMeta := repoMetaByPath[k]; hasMeta && meta.ExcludeFromSplit {
 					return
 				}
+				if excludedParents[k] {
+					return
+				}
+				// Skip non-Git parent workspace folders (e.g. D:/赢他科技) in auto mode when child repos under it are registered,
+				// even when the parent comes from task.WorkspacePath / DefaultWorkspace instead of cfg.Repos.
+				if _, gitErr := os.Stat(filepath.Join(t.Path, ".git")); gitErr != nil {
+					for _, other := range cfg.Repos {
+						if intelRepoPathIsAncestor(t.Path, other.Path) {
+							return
+						}
+					}
+				}
 			}
 			seen[k] = true
 			pool = append(pool, t)
@@ -957,23 +986,6 @@ func intelResolveSplitCodeRepos(task domain.Task, cfg domain.AppSettings, opts d
 		addPool(task.WorkspacePath, true)
 		addPool(task.RepoPath, true)
 		for _, r := range cfg.Repos {
-			if r.ExcludeFromSplit {
-				continue
-			}
-			// Skip non-Git parent workspace folders (e.g. D:/赢他科技) in auto mode when child repos under it are registered,
-			// so auto-discovery inspects individual active repos instead of scanning excluded legacy subfolders inside the parent!
-			if !r.IsGit {
-				hasChildRepo := false
-				for _, other := range cfg.Repos {
-					if intelRepoPathIsAncestor(r.Path, other.Path) {
-						hasChildRepo = true
-						break
-					}
-				}
-				if hasChildRepo {
-					continue
-				}
-			}
 			addPool(r.Path, true)
 		}
 		if len(pool) == 0 {
@@ -1308,12 +1320,22 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 	// proposal and code-grounded rationale in DraftItems/DraftRationale. Avoid redundant full repo re-scans unless
 	// the user explicitly selected specific repos, attached new files/images, or asked to re-check code/implementation.
 	isFollowUpRevision := !opts.FreshReset && len(opts.DraftItems) > 0 && strings.TrimSpace(opts.ExtraPrompt) != ""
-	if isFollowUpRevision && allowReadOnlyTools && !hasVisualOrBinary && codeMode != "selected" && !intelFollowUpNeedsCodeReinspect(opts.ExtraPrompt) {
+	if isFollowUpRevision && opts.PrevCodeInspected && allowReadOnlyTools && !hasVisualOrBinary && codeMode != "repos" && !intelFollowUpNeedsCodeReinspect(opts.ExtraPrompt) {
 		allowReadOnlyTools = false
 		codeRepos = nil
 		codeMode = "off"
 		workDir = ""
 		extraReadDirs = nil
+	}
+
+	var jobSummaries []domain.SplitJobSummary
+	if s.splitQueue != nil {
+		jobSummaries = s.ListSplitJobSummaries()
+	}
+	relatedTasks := intelFindRelatedSplitTasks(*task, allTasks, jobSummaries)
+	mergedSet := map[string]bool{task.ID: true}
+	for _, mt := range mergedTasks {
+		mergedSet[mt.ID] = true
 	}
 
 	var inspectedRepoNames []string
@@ -1355,6 +1377,24 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 					}
 				}
 				prompt += mb.String()
+			}
+			if len(relatedTasks) > 0 {
+				var rb strings.Builder
+				for _, rt := range relatedTasks {
+					if mergedSet[rt.TaskID] || rt.SplitChildrenCount == 0 {
+						continue
+					}
+					relLbl := "关联单"
+					if rt.Relation == "parent" {
+						relLbl = "上游原需求"
+					} else if rt.Relation == "child" {
+						relLbl = "关联子单"
+					}
+					rb.WriteString(fmt.Sprintf("- %s %s「%s」已拆出 %d 条子单，请避开已覆盖的工作内容避免重复建单。\n", relLbl, rt.Serial, intelTruncateRunes(rt.Title, 48), rt.SplitChildrenCount))
+				}
+				if rb.Len() > 0 {
+					prompt += "\n\n【关联单据去重提醒】\n" + rb.String()
+				}
 			}
 			sysPrompt := "你是资深研发架构师。你只输出合法 JSON 对象，不输出 Markdown 代码块说明或多余文字。"
 			if mode == "requirement" {
@@ -1471,6 +1511,7 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 	}
 	prop.AutoRefFiles = autoRefs
 	prop.MergedTasks = mergedSummaries
+	prop.RelatedSplitTasks = relatedTasks
 	prop.ProjectRuleKey = ruleKey
 	prop.ProjectSplitRules = projRules
 	prop.HistoryMatchCount = len(histExamples)
@@ -1487,6 +1528,24 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 	intelValidateSplitProposal(&prop, prop.CodeInspected, cfg)
 	if aiFallbackNotice != "" {
 		prop.Warnings = append([]string{aiFallbackNotice}, prop.Warnings...)
+	}
+	for _, rt := range relatedTasks {
+		if mergedSet[rt.TaskID] {
+			continue
+		}
+		if rt.SplitChildrenCount > 0 {
+			ref := rt.Title
+			if rt.Serial != "" {
+				ref = rt.Serial + " " + ref
+			}
+			prop.Warnings = append([]string{fmt.Sprintf("检测到关联单据「%s」已拆出 %d 条子单，请核对是否重复拆单（可先确认或直接标为不拆）", intelTruncateRunes(ref, 48), rt.SplitChildrenCount)}, prop.Warnings...)
+		} else if rt.SplitJobStatus == string(domain.SplitJobReady) || rt.SplitJobStatus == string(domain.SplitJobAnalyzing) || rt.SplitJobStatus == string(domain.SplitJobQueued) {
+			ref := rt.Title
+			if rt.Serial != "" {
+				ref = rt.Serial + " " + ref
+			}
+			prop.Warnings = append([]string{fmt.Sprintf("检测到关联单据「%s」也正在拆单中，建议合并拆单避免重复建单", intelTruncateRunes(ref, 48))}, prop.Warnings...)
+		}
 	}
 	return prop, nil
 }
@@ -4550,7 +4609,8 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString("请严格只输出这些角色对应的子任务：禁止擅自新增未勾选的角色，也不要遗漏已勾选的角色。\n")
 	}
 	b.WriteString("\n请只输出严格合法的 JSON 对象：\n")
-	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","assigneeReason":"一句话说明为什么指派给该负责人（对照【团队成员分工说明】的具体匹配点，仅供本地审阅参考，绝不写入云效正文）","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名、指派依据及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动，仅本地参考）","dependsOnIndex":-1,"workitemCategory":"Task|Req|Bug"}]}`, strings.Join(roleIDs, "|")) + "\n\n")
+	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","assigneeReason":"一句话说明为什么指派给该负责人（对照【团队成员分工说明】的具体匹配点，仅供本地审阅参考，绝不写入云效正文）","title":"简洁明确的子任务标题（含端/模块前缀，与最终负责端一致）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名、指派依据及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动，仅本地参考）","dependsOnIndex":-1,"workitemCategory":"Task"}]}`, strings.Join(roleIDs, "|")) + "\n")
+	b.WriteString("工作项大类规则：研发拆分子任务 workitemCategory 默认一律填 \"Task\"（任务）；仅当明确要创建独立缺陷单时填 \"Bug\"，极少数明确要建子产品需求时才填 \"Req\"，不要因为父单是产品需求就照抄 \"Req\"。\n\n")
 
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
@@ -5521,11 +5581,21 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 			} else {
 				it.OwnerScope = "self"
 			}
+			intelAlignTitlePrefixToRole(it, cfg)
 			return
 		}
 		if yxCtx.CurrentUserID != "" && it.AssigneeID != "" {
 			if isSelfUser {
 				it.OwnerScope = "self"
+				if intelSplitRoleOwnerWithCfg(it.Role, cfg) != "self" {
+					for _, cr := range cfg.EffectiveSplitRoles() {
+						if cr.OwnerScope == "self" && roleAllowed(cr.ID) {
+							it.Role = cr.ID
+							it.RoleLabel = cr.Label
+							break
+						}
+					}
+				}
 			} else {
 				it.OwnerScope = "other"
 				if intelSplitRoleOwnerWithCfg(it.Role, cfg) == "self" {
@@ -5540,6 +5610,7 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 				}
 			}
 		}
+		intelAlignTitlePrefixToRole(it, cfg)
 	}
 
 	for i := range prop.Items {
@@ -5548,7 +5619,7 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 		if strings.TrimSpace(it.RoleLabel) == "" {
 			it.RoleLabel = intelSplitRoleLabelWithCfg(it.Role, cfg)
 		}
-		if it.OwnerScope != "self" && it.OwnerScope != "other" {
+		if (it.AssigneeID == "" && it.AssigneeName == "") || (it.OwnerScope != "self" && it.OwnerScope != "other") {
 			it.OwnerScope = intelSplitRoleOwnerWithCfg(it.Role, cfg)
 		}
 		switch strings.ToLower(strings.TrimSpace(it.WorkitemCategory)) {
@@ -5609,8 +5680,24 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 				it.SprintName = ""
 			}
 		}
-		if !it.Locked && it.SprintID == "" && yxCtx.DefaultSprintID != "" {
-			it.SprintID = yxCtx.DefaultSprintID
+		if !it.Locked && it.SprintID == "" {
+			if yxCtx.DefaultSprintID != "" {
+				if len(yxCtx.Sprints) == 0 {
+					it.SprintID = yxCtx.DefaultSprintID
+				} else {
+					for _, sp := range yxCtx.Sprints {
+						if sp.ID == yxCtx.DefaultSprintID {
+							it.SprintID = sp.ID
+							it.SprintName = sp.Name
+							break
+						}
+					}
+				}
+			}
+			if it.SprintID == "" && len(yxCtx.Sprints) > 0 {
+				it.SprintID = yxCtx.Sprints[0].ID
+				it.SprintName = yxCtx.Sprints[0].Name
+			}
 		}
 		if it.SprintID != "" && it.SprintName == "" {
 			for _, sp := range yxCtx.Sprints {
@@ -5726,6 +5813,7 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 					}
 				}
 			}
+			intelAlignTitlePrefixToRole(it, cfg)
 		}
 		// In requirement mode with Yunxiao connected, default to creating linked Yunxiao work items;
 		// self-owned items also enter local inbox, while others stay tracked on the parent requirement only!
@@ -5764,6 +5852,9 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 
 var (
 	intelServerScopePrefixRe = regexp.MustCompile(`^(?:\s*[【\[（(]\s*(服务端|后端|云侧|云端|后台|管理后台|算法|服务端开发|后端开发)\s*[】\]）)])`)
+	intelBackendPrefixRe     = regexp.MustCompile(`^\s*(?:[【\[（(]\s*(?:后端|服务端|后端开发|服务端开发)\s*[】\]）)]\s*|(?:后端|服务端)\s*[-：:]\s*)`)
+	intelYxSerialTokenRe     = regexp.MustCompile(`\b([A-Z]{2,12}-\d{1,8})\b`)
+	intelOriginSerialRefRe   = regexp.MustCompile(`(?i)(?:\*\*原需求\*\*|原需求|拆自|父需求|上游需求|来源)\s*[：:\s\[]*([A-Z]{2,12}-\d{1,8})`)
 	intelAppScopePrefixRe    = regexp.MustCompile(`(?i)^(?:\s*[【\[（(]\s*(app|ios|android|客户端|移动端|端侧)\s*[】\]）)])`)
 	intelOriginSplitDescRe   = regexp.MustCompile(`(?i)(?:\*\*原需求\*\*|原需求\s*[：:]|拆自\s*[A-Z]{2,10}-\d+|来源\s*[：:]\s*[A-Z]{2,10}-\d+|\*\*服务端交付\*\*)`)
 	intelMemberIdentRe       = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_-]{1,31}`)
@@ -5793,6 +5884,142 @@ func intelIsAppLikeSplitRole(roleID, roleLabel string) bool {
 		return true
 	}
 	return strings.Contains(lbl, "app") || strings.Contains(lbl, "客户端") || strings.Contains(lbl, "移动端") || strings.Contains(lbl, "ios") || strings.Contains(lbl, "android")
+}
+
+// intelAlignTitlePrefixToRole fixes contradictory leading [后端]/[服务端] prefixes when the item's
+// resolved role/service is clearly frontend or admin-frontend (e.g. "[后端] oona-web ...").
+func intelAlignTitlePrefixToRole(it *domain.SubtaskSplitItem, cfg domain.AppSettings) {
+	if it == nil || it.Locked {
+		return
+	}
+	title := strings.TrimSpace(it.Title)
+	if title == "" {
+		return
+	}
+	roleLow := strings.ToLower(strings.TrimSpace(it.Role))
+	lblLow := strings.ToLower(strings.TrimSpace(it.RoleLabel))
+	svcLow := strings.ToLower(strings.TrimSpace(it.ServiceName))
+	titleLow := strings.ToLower(title)
+	isFrontendRole := roleLow == "frontend" || strings.Contains(lblLow, "前端") || strings.Contains(lblLow, "web")
+	isFrontendSvc := strings.Contains(svcLow, "oona-web") || strings.Contains(svcLow, "frontend") || strings.Contains(titleLow, "oona-web") || strings.Contains(titleLow, "appmng-frontend")
+	if !isFrontendRole && !isFrontendSvc {
+		return
+	}
+	// Do not touch titles explicitly targeting a pure backend service unless role itself is frontend.
+	if !isFrontendRole && (strings.Contains(titleLow, "community") || strings.Contains(titleLow, "bffoona") || strings.Contains(titleLow, "apigw") || strings.Contains(titleLow, "cif")) {
+		return
+	}
+	if loc := intelBackendPrefixRe.FindStringIndex(title); loc != nil && loc[0] == 0 {
+		rest := strings.TrimSpace(title[loc[1]:])
+		if rest == "" {
+			return
+		}
+		prefix := "[前端] "
+		if strings.Contains(titleLow, "管理后台") || strings.Contains(titleLow, "后台") || strings.Contains(titleLow, "oona-web") || strings.Contains(titleLow, "appmng") {
+			prefix = "[管理后台] "
+		}
+		if strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, "【") {
+			prefix = strings.TrimSpace(prefix)
+		}
+		it.Title = prefix + rest
+	}
+}
+
+func intelExtractTaskSerial(task domain.Task) string {
+	for _, cand := range []string{task.SourceLabel, task.Title} {
+		if m := intelYxSerialTokenRe.FindStringSubmatch(cand); len(m) >= 2 {
+			return strings.ToUpper(m[1])
+		}
+	}
+	return ""
+}
+
+func intelExtractReferencedSerials(task domain.Task) []string {
+	selfSerial := intelExtractTaskSerial(task)
+	seen := map[string]bool{}
+	var out []string
+	for _, text := range []string{task.Description, task.ExtraNotes} {
+		for _, m := range intelOriginSerialRefRe.FindAllStringSubmatch(text, 8) {
+			if len(m) < 2 {
+				continue
+			}
+			sn := strings.ToUpper(strings.TrimSpace(m[1]))
+			if sn == "" || sn == selfSerial || seen[sn] {
+				continue
+			}
+			seen[sn] = true
+			out = append(out, sn)
+		}
+	}
+	return out
+}
+
+// intelFindRelatedSplitTasks finds open parent/child/sibling tasks referencing the same requirement serial
+// (e.g. WTFP-1783 and colleague-created subtask WTFP-1798) so users are alerted before duplicate splitting.
+func intelFindRelatedSplitTasks(task domain.Task, allTasks []domain.Task, jobs []domain.SplitJobSummary) []domain.SplitRelatedTaskHint {
+	if len(allTasks) == 0 {
+		return nil
+	}
+	selfSerial := intelExtractTaskSerial(task)
+	selfRefs := intelExtractReferencedSerials(task)
+	selfRefSet := map[string]bool{}
+	for _, sn := range selfRefs {
+		selfRefSet[sn] = true
+	}
+	if selfSerial == "" && len(selfRefSet) == 0 {
+		return nil
+	}
+	jobStatusByID := make(map[string]string, len(jobs))
+	for _, j := range jobs {
+		if j.TaskID != "" && j.Status != "" {
+			jobStatusByID[j.TaskID] = string(j.Status)
+		}
+	}
+	var out []domain.SplitRelatedTaskHint
+	seen := map[string]bool{task.ID: true}
+	for _, other := range allTasks {
+		if other.ID == "" || seen[other.ID] || other.Status == domain.StatusArchived {
+			continue
+		}
+		otherSerial := intelExtractTaskSerial(other)
+		otherRefs := intelExtractReferencedSerials(other)
+		rel := ""
+		if otherSerial != "" && selfRefSet[otherSerial] {
+			rel = "parent"
+		} else if selfSerial != "" {
+			for _, ref := range otherRefs {
+				if ref == selfSerial {
+					rel = "child"
+					break
+				}
+			}
+		}
+		if rel == "" && len(selfRefSet) > 0 && len(otherRefs) > 0 {
+			for _, ref := range otherRefs {
+				if selfRefSet[ref] {
+					rel = "sibling"
+					break
+				}
+			}
+		}
+		if rel == "" {
+			continue
+		}
+		seen[other.ID] = true
+		out = append(out, domain.SplitRelatedTaskHint{
+			TaskID:             other.ID,
+			Serial:             otherSerial,
+			Title:              other.Title,
+			Relation:           rel,
+			SplitChildrenCount: len(other.SplitChildren),
+			SplitJobStatus:     jobStatusByID[other.ID],
+			SplitReviewed:      other.SplitReviewed,
+		})
+		if len(out) >= 5 {
+			break
+		}
+	}
+	return out
 }
 
 // intelDetectServerScopedSubtask reports whether a task is already a server/cloud/admin/algorithm-scoped
