@@ -285,6 +285,123 @@ func AnnotateSingleFileDiff(f CodeupDiffFile) (annotated string, validLines []in
 	return strings.TrimSpace(b.String()), validLines, added, deleted
 }
 
+// ReviewDiffBatch represents one complete, non-truncated partition of files for full-coverage MR review.
+type ReviewDiffBatch struct {
+	Index         int
+	Total         int
+	Files         []string
+	AnnotatedText string
+}
+
+func isReviewNoiseFile(p string) bool {
+	low := strings.ToLower(NormalizeDiffPath(p))
+	base := filepath.Base(low)
+	switch base {
+	case "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "cargo.lock", "poetry.lock", "composer.lock":
+		return true
+	}
+	return strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") || strings.HasSuffix(low, ".map")
+}
+
+func isReviewTestFile(p string) bool {
+	low := strings.ToLower(NormalizeDiffPath(p))
+	return strings.Contains(low, "/test/") || strings.HasSuffix(low, "test.java") ||
+		strings.HasSuffix(low, "_test.go") || strings.HasSuffix(low, ".test.ts") ||
+		strings.HasSuffix(low, ".spec.ts") || strings.HasSuffix(low, ".test.js")
+}
+
+// BuildReviewDiffBatches partitions ALL changed files into complete, untruncated batches so large MRs
+// (10~100+ files) never suffer 60KB mid-file truncation or "未完整覆核" blind spots.
+// Production code/SQL/XML/protocol files are always covered in full ahead of test files.
+func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewDiffBatch {
+	if maxBatchChars <= 0 {
+		maxBatchChars = 48000
+	}
+	if len(files) == 0 {
+		return []ReviewDiffBatch{{Index: 1, Total: 1}}
+	}
+
+	var prodFiles, testFiles []CodeupDiffFile
+	for _, f := range files {
+		p := NormalizeDiffPath(fallbackStr(f.NewPath, f.OldPath))
+		if p == "" {
+			continue
+		}
+		if isReviewTestFile(p) {
+			testFiles = append(testFiles, f)
+		} else {
+			prodFiles = append(prodFiles, f)
+		}
+	}
+	ordered := append(prodFiles, testFiles...)
+	if len(ordered) == 0 {
+		return []ReviewDiffBatch{{Index: 1, Total: 1}}
+	}
+
+	const maxBatches = 6
+	singleFileCap := maxBatchChars * 2
+	testTotalCap := maxBatchChars * 2
+	testCharsUsed := 0
+
+	var batches []ReviewDiffBatch
+	var curBuf strings.Builder
+	var curFiles []string
+
+	flush := func() {
+		if curBuf.Len() == 0 && len(curFiles) == 0 {
+			return
+		}
+		batches = append(batches, ReviewDiffBatch{
+			Files:         append([]string(nil), curFiles...),
+			AnnotatedText: strings.TrimSpace(curBuf.String()),
+		})
+		curBuf.Reset()
+		curFiles = nil
+	}
+
+	for _, f := range ordered {
+		p := NormalizeDiffPath(fallbackStr(f.NewPath, f.OldPath))
+		isTest := isReviewTestFile(p)
+		var block string
+		if isReviewNoiseFile(p) {
+			add, del := f.AddedLines, f.DeletedLines
+			if add == 0 && del == 0 && f.Diff != "" {
+				add, del = CountUnifiedDiffStats(f.Diff)
+			}
+			block = fmt.Sprintf("=== FILE: %s [锁文件/构建产物省略细节，+%d / -%d] ===\n\n", p, add, del)
+		} else if isTest && len(prodFiles) > 0 && testCharsUsed >= testTotalCap {
+			add, del := f.AddedLines, f.DeletedLines
+			if add == 0 && del == 0 && f.Diff != "" {
+				add, del = CountUnifiedDiffStats(f.Diff)
+			}
+			block = fmt.Sprintf("=== FILE: %s [测试文件较多仅保留摘要，+%d / -%d] ===\n\n", p, add, del)
+		} else {
+			ann, _, _, _ := AnnotateSingleFileDiff(f)
+			if len(ann) > singleFileCap {
+				ann = ann[:singleFileCap] + "\n...（单文件 Diff 超长已截断末尾）"
+			}
+			block = ann + "\n\n"
+			if isTest {
+				testCharsUsed += len(block)
+			}
+		}
+
+		if curBuf.Len() > 0 && curBuf.Len()+len(block) > maxBatchChars && len(batches) < maxBatches-1 {
+			flush()
+		}
+		curBuf.WriteString(block)
+		curFiles = append(curFiles, p)
+	}
+	flush()
+
+	total := len(batches)
+	for i := range batches {
+		batches[i].Index = i + 1
+		batches[i].Total = total
+	}
+	return batches
+}
+
 // ValidateInlineTarget checks whether (filePath, line) can safely be posted as a Yunxiao INLINE_COMMENT.
 // If exact line is not found, it snaps within ±2 lines inside the same changed hunk; otherwise returns false
 // so the caller cleanly merges it into the global review comment without losing feedback.

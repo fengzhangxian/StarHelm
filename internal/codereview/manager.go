@@ -1182,23 +1182,6 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 		repoRule = fallbackStr(crCfg.RepoRules[item.RepoName], crCfg.RepoRules[item.RepoID])
 	}
 
-	sysPrompt, userPrompt, allowTools := BuildReviewPrompt(ReviewPromptInput{
-		MR:               mr,
-		AnnotatedDiff:    annotated.AnnotatedText,
-		IncrementalDiff:  incDiffText,
-		FileStats:        annotated.FileStats,
-		TotalAdded:       annotated.TotalAdded,
-		TotalDeleted:     annotated.TotalDeleted,
-		DiffTruncated:    annotated.ProdTruncated,
-		LocalRepoPath:    localRepoPath,
-		LocalRepoName:    localRepoName,
-		GlobalRules:      crCfg.GlobalRules,
-		RepoRules:        repoRule,
-		PreviousRound:    prevRound,
-		PassCommentHint:  crCfg.PassCommentTemplate,
-		ExtraInstruction: extraHint,
-	})
-
 	var stations []domain.StationProbe
 	if m.stationsFn != nil {
 		stations = m.stationsFn()
@@ -1208,48 +1191,125 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 	if !strictEngine {
 		prefStation = ""
 	}
+
+	// Partition all changed files into complete, non-truncated review batches so large MRs
+	// (30~100+ files) achieve 100% file coverage in fast parallel 1-shot turns without 60KB truncation
+	// or slow unbounded local-disk tool loops.
+	batches := BuildReviewDiffBatches(diffFiles, 48000)
+
 	timeout := 120 * time.Second
-	if allowTools || (annotated.TotalAdded+annotated.TotalDeleted) >= 200 || len(annotated.FileStats) >= 5 {
-		timeout = 180 * time.Second
-	}
 	modelLow := strings.ToLower(strings.TrimSpace(crCfg.Model))
 	if crCfg.Effort == "high" || strings.HasSuffix(modelLow, "-high") || strings.HasSuffix(modelLow, "-xhigh") || strings.HasSuffix(modelLow, "-max") {
-		if timeout < 210*time.Second {
-			timeout = 210 * time.Second
-		}
+		timeout = 150 * time.Second
 	}
 
-	workDir := ""
-	if allowTools {
-		workDir = localRepoPath
+	runOneBatch := func(bCtx context.Context, batch ReviewDiffBatch) (ParsedReviewOutput, string, error) {
+		sysPrompt, userPrompt, allowTools := BuildReviewPrompt(ReviewPromptInput{
+			MR:               mr,
+			AnnotatedDiff:    batch.AnnotatedText,
+			IncrementalDiff:  incDiffText,
+			FileStats:        annotated.FileStats,
+			TotalAdded:       annotated.TotalAdded,
+			TotalDeleted:     annotated.TotalDeleted,
+			DiffTruncated:    false,
+			LocalRepoPath:    localRepoPath,
+			LocalRepoName:    localRepoName,
+			GlobalRules:      crCfg.GlobalRules,
+			RepoRules:        repoRule,
+			PreviousRound:    prevRound,
+			PassCommentHint:  crCfg.PassCommentTemplate,
+			ExtraInstruction: extraHint,
+			BatchIndex:       batch.Index,
+			BatchTotal:       batch.Total,
+			BatchFiles:       batch.Files,
+		})
+		workDir := ""
+		if allowTools {
+			workDir = localRepoPath
+		}
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			if bCtx.Err() != nil {
+				return ParsedReviewOutput{}, "", bCtx.Err()
+			}
+			raw, eng, aiErr := m.runAIFn(bCtx, cfg, stations, sources.HelperAIOptions{
+				PreferredEngine:    prefStation,
+				SubAgent:           strings.TrimSpace(crCfg.SubAgent),
+				StrictEngine:       strictEngine,
+				Model:              strings.TrimSpace(crCfg.Model),
+				SystemPrompt:       sysPrompt,
+				UserPrompt:         userPrompt,
+				Temperature:        0,
+				Timeout:            timeout,
+				WorkDir:            workDir,
+				AllowReadOnlyTools: allowTools,
+				Effort:             strings.TrimSpace(crCfg.Effort),
+				ExecMode:           agents.HeadlessModeEphemeral,
+			})
+			if aiErr != nil {
+				lastErr = aiErr
+				// Only retry automatically when multi-batch transient failure occurs on attempt 0
+				if len(batches) > 1 && attempt == 0 && bCtx.Err() == nil {
+					continue
+				}
+				return ParsedReviewOutput{}, eng, aiErr
+			}
+			p, ok := ParseReviewAIJSON(raw)
+			if ok {
+				return p, eng, nil
+			}
+			preview := truncateRunes(strings.ReplaceAll(strings.TrimSpace(raw), "\n", " "), 80)
+			lastErr = fmt.Errorf("AI 返回格式无法解析（%s）", preview)
+		}
+		return ParsedReviewOutput{}, "", lastErr
 	}
-	raw, engine, aiErr := m.runAIFn(ctx, cfg, stations, sources.HelperAIOptions{
-		PreferredEngine:    prefStation,
-		SubAgent:           strings.TrimSpace(crCfg.SubAgent),
-		StrictEngine:       strictEngine,
-		Model:              strings.TrimSpace(crCfg.Model),
-		SystemPrompt:       sysPrompt,
-		UserPrompt:         userPrompt,
-		Temperature:        0,
-		Timeout:            timeout,
-		WorkDir:            workDir,
-		AllowReadOnlyTools: allowTools,
-		Effort:             strings.TrimSpace(crCfg.Effort),
-		ExecMode:           agents.HeadlessModeEphemeral,
-	})
+
+	batchOutputs := make([]ParsedReviewOutput, len(batches))
+	batchEngines := make([]string, len(batches))
+	batchErrs := make([]error, len(batches))
+
+	if len(batches) == 1 {
+		batchOutputs[0], batchEngines[0], batchErrs[0] = runOneBatch(ctx, batches[0])
+	} else {
+		// Run up to 2 batches concurrently so large 3~6 batch MRs complete in ~30-60s total.
+		sem := make(chan struct{}, 2)
+		var wg sync.WaitGroup
+		for i, b := range batches {
+			wg.Add(1)
+			go func(idx int, batch ReviewDiffBatch) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					batchErrs[idx] = ctx.Err()
+					return
+				}
+				batchOutputs[idx], batchEngines[idx], batchErrs[idx] = runOneBatch(ctx, batch)
+			}(i, b)
+		}
+		wg.Wait()
+	}
+
 	if ctx.Err() != nil {
 		return
 	}
-	if aiErr != nil {
-		fail("AI 评审执行失败：" + aiErr.Error())
+	var firstErr error
+	engine := ""
+	for i := range batches {
+		if batchErrs[i] != nil && firstErr == nil {
+			firstErr = batchErrs[i]
+		}
+		if engine == "" && batchEngines[i] != "" {
+			engine = batchEngines[i]
+		}
+	}
+	if firstErr != nil {
+		fail("AI 评审执行失败：" + firstErr.Error())
 		return
 	}
-	parsed, ok := ParseReviewAIJSON(raw)
-	if !ok {
-		preview := truncateRunes(strings.ReplaceAll(strings.TrimSpace(raw), "\n", " "), 80)
-		fail("AI 返回格式无法解析（" + preview + "）")
-		return
-	}
+	parsed := MergeBatchReviewOutputs(batchOutputs)
+	allowTools := false
 
 	findings := make([]domain.CodeReviewFinding, 0, len(parsed.Findings))
 	for i, pf := range parsed.Findings {

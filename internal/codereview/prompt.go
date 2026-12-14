@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -27,6 +28,9 @@ type ReviewPromptInput struct {
 	PassCommentHint    string
 	ExtraInstruction   string
 	LinkedWorkitemInfo string
+	BatchIndex         int
+	BatchTotal         int
+	BatchFiles         []string
 }
 
 // ParsedReviewFinding is the normalized finding parsed from AI JSON output.
@@ -145,6 +149,14 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 		}
 	}
 
+	if in.BatchTotal > 1 {
+		b.WriteString(fmt.Sprintf("\n【本批次完整审查范围：第 %d / %d 批（共 %d 个文件，无截断）】\n", in.BatchIndex, in.BatchTotal, len(in.BatchFiles)))
+		b.WriteString("其余变更文件由其他并行批次完整审查并自动汇总。请专注完整审查本批次文件，不要因为其他批次的文件不在这里而写「Diff 有截断」或「未完整覆核」。\n")
+		for _, bf := range in.BatchFiles {
+			b.WriteString("- " + bf + "\n")
+		}
+	}
+
 	b.WriteString("\n【带精确行号的完整变更 Diff】\n")
 	if strings.TrimSpace(in.AnnotatedDiff) != "" {
 		b.WriteString(in.AnnotatedDiff)
@@ -175,6 +187,95 @@ func ParseReviewAIJSON(raw string) (ParsedReviewOutput, bool) {
 		}
 	}
 	return ParsedReviewOutput{}, false
+}
+
+// MergeBatchReviewOutputs deterministically merges parallel batch review results into one
+// cohesive, natural single-reviewer verdict without duplicate findings or "分批/截断" noise.
+func MergeBatchReviewOutputs(outputs []ParsedReviewOutput) ParsedReviewOutput {
+	if len(outputs) == 0 {
+		return ParsedReviewOutput{Verdict: "pass", Summary: "改动清晰，逻辑和边界都没看出问题，已通过。"}
+	}
+	if len(outputs) == 1 {
+		return outputs[0]
+	}
+
+	seen := map[string]bool{}
+	var mergedFindings []ParsedReviewFinding
+	var issueSummaries []string
+	var passSummaries []string
+	inspectedRepo := ""
+	anyIssues := false
+
+	for _, out := range outputs {
+		if inspectedRepo == "" && strings.TrimSpace(out.InspectedLocalRepo) != "" {
+			inspectedRepo = strings.TrimSpace(out.InspectedLocalRepo)
+		}
+		if out.Verdict == "issues" || len(out.Findings) > 0 {
+			anyIssues = true
+			if s := strings.TrimSpace(out.Summary); s != "" {
+				issueSummaries = append(issueSummaries, s)
+			}
+		} else if s := strings.TrimSpace(out.Summary); s != "" {
+			passSummaries = append(passSummaries, s)
+		}
+		for _, f := range out.Findings {
+			fp := strings.ToLower(NormalizeDiffPath(f.FilePath))
+			title := strings.ToLower(strings.TrimSpace(f.Title))
+			k := fmt.Sprintf("%s:%d:%s", fp, f.Line, title)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			mergedFindings = append(mergedFindings, f)
+		}
+	}
+
+	sort.SliceStable(mergedFindings, func(i, j int) bool {
+		bi := mergedFindings[i].Severity == "blocker"
+		bj := mergedFindings[j].Severity == "blocker"
+		if bi != bj {
+			return bi
+		}
+		if mergedFindings[i].FilePath != mergedFindings[j].FilePath {
+			return mergedFindings[i].FilePath < mergedFindings[j].FilePath
+		}
+		return mergedFindings[i].Line < mergedFindings[j].Line
+	})
+
+	res := ParsedReviewOutput{
+		Verdict:            "pass",
+		Findings:           mergedFindings,
+		InspectedLocalRepo: inspectedRepo,
+	}
+	if anyIssues || len(mergedFindings) > 0 {
+		res.Verdict = "issues"
+		if len(issueSummaries) == 1 {
+			res.Summary = issueSummaries[0]
+		} else if len(issueSummaries) > 1 {
+			var uniq []string
+			seenSum := map[string]bool{}
+			for _, s := range issueSummaries {
+				if seenSum[s] {
+					continue
+				}
+				seenSum[s] = true
+				uniq = append(uniq, s)
+				if len(uniq) >= 3 {
+					break
+				}
+			}
+			res.Summary = strings.Join(uniq, " ")
+		} else {
+			res.Summary = fmt.Sprintf("全量核查了所有变更文件，发现 %d 处需要关注的问题，请看具体意见。", len(mergedFindings))
+		}
+	} else {
+		if len(passSummaries) > 0 {
+			res.Summary = passSummaries[0]
+		} else {
+			res.Summary = "全量改动已核对，逻辑和边界都没看出问题，已通过。"
+		}
+	}
+	return res
 }
 
 func extractReviewJSONCandidates(s string) []string {

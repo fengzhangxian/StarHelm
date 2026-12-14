@@ -6,12 +6,88 @@ import (
 	"fmt"
 	"net/url"
 	"os/exec"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"starhelm/internal/agents"
 	"starhelm/internal/domain"
 )
+
+type helperEngineHealth struct {
+	lastSuccessAt time.Time
+	cooldownUntil time.Time
+	hardFailure   bool // auth/login/model-unsupported config failure
+}
+
+var (
+	helperHealthMu sync.Mutex
+	helperHealth   = map[string]helperEngineHealth{}
+)
+
+// ResetHelperHealthForTest clears the in-memory helper station health tracker for deterministic tests.
+func ResetHelperHealthForTest() {
+	helperHealthMu.Lock()
+	helperHealth = map[string]helperEngineHealth{}
+	helperHealthMu.Unlock()
+}
+
+func isHardHelperConfigErr(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"authentication required",
+		"please run 'agent login'",
+		"not logged in",
+		"missing api key",
+		"invalid api key",
+		"invalid_api_key",
+		"is not supported",
+		"unrecognized_model",
+		"unauthorized",
+		"401 ",
+		"(401)",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordHelperSuccess(key string) {
+	now := time.Now()
+	helperHealthMu.Lock()
+	helperHealth[key] = helperEngineHealth{lastSuccessAt: now}
+	helperHealthMu.Unlock()
+}
+
+func recordHelperFailure(key string, timedOut bool, errMsg string) {
+	now := time.Now()
+	hard := !timedOut && isHardHelperConfigErr(errMsg)
+	dur := 90 * time.Second
+	if hard {
+		dur = 15 * time.Minute
+	} else if timedOut {
+		dur = 5 * time.Minute
+	}
+	helperHealthMu.Lock()
+	cur := helperHealth[key]
+	cur.cooldownUntil = now.Add(dur)
+	cur.hardFailure = hard
+	helperHealth[key] = cur
+	helperHealthMu.Unlock()
+}
+
+func getHelperHealth(key string) helperEngineHealth {
+	helperHealthMu.Lock()
+	h := helperHealth[key]
+	helperHealthMu.Unlock()
+	return h
+}
 
 // IsLocalEndpointURL reports whether rawURL points to a loopback/local endpoint that may not require an API key.
 func IsLocalEndpointURL(rawURL string) bool {
@@ -176,7 +252,9 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	}
 
 	// 3. Built-in CLI stations (Claude Code, Codex, Cursor, DeepSeek Harness, Antigravity)
+	coveredDirectKinds := map[string]bool{}
 	if st, ok := probeByID[domain.StationClaude]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+		coveredDirectKinds["claude"] = true
 		spec := makeSpec(domain.StationClaude, st.EffectivePath)
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationClaude),
@@ -199,6 +277,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		codexPath = p
 	}
 	if codexPath != "" {
+		coveredDirectKinds["codex"] = true
 		spec := makeSpec(domain.StationCodex, codexPath)
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationCodex),
@@ -213,6 +292,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	}
 
 	if st, ok := probeByID[domain.StationCursor]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+		coveredDirectKinds["cursor"] = true
 		spec := makeSpec(domain.StationCursor, st.EffectivePath)
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationCursor),
@@ -242,6 +322,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	}
 
 	if st, ok := probeByID[domain.StationAgy]; ok && st.Ready && strings.TrimSpace(st.EffectivePath) != "" {
+		coveredDirectKinds["agy"] = true
 		spec := makeSpec(domain.StationAgy, st.EffectivePath)
 		candidates = append(candidates, aiCandidate{
 			key:  string(domain.StationAgy),
@@ -283,6 +364,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		return "", nil
 	}
 
+	pref := strings.TrimSpace(opts.PreferredEngine)
 	for _, hostSpec := range []struct {
 		id    domain.StationID
 		label string
@@ -292,6 +374,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	} {
 		if st, ok := probeByID[hostSpec.id]; ok && st.Ready {
 			preferredKind := agents.ResolveHostSubAgentKind(opts.SubAgent, cfg.StationOverrides[hostSpec.id], st)
+			resolvedKind := preferredKind
 			var subDisplay string
 			var subRun func(context.Context) (string, error)
 			if preferredKind != "" {
@@ -300,12 +383,16 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			if subRun == nil {
 				for _, k := range []string{"claude", "codex", "agy", "cursor"} {
 					if d, fn := trySubKind(k); fn != nil {
+						resolvedKind = k
 						subDisplay, subRun = d, fn
 						break
 					}
 				}
 			}
-			if subRun != nil {
+			// Avoid burning 2x timeout running Orca(agy) / T3Code(claude) as fallbacks when the exact
+			// same underlying CLI binary is already in the candidate list (unless explicitly requested).
+			explicitHost := strings.EqualFold(pref, string(hostSpec.id))
+			if subRun != nil && (explicitHost || !coveredDirectKinds[resolvedKind]) {
 				baseName := hostSpec.label + " (" + subDisplay + ")"
 				fn := subRun
 				candidates = append(candidates, aiCandidate{
@@ -338,8 +425,9 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		}
 	}
 
-	// Reorder so preferred engine is tried first; in StrictEngine mode, only run the chosen engine
-	pref := strings.TrimSpace(opts.PreferredEngine)
+	// Reorder so preferred engine is tried first; in StrictEngine mode, only run the chosen engine.
+	// In auto mode, rank recently-succeeded healthy stations ahead of untested/cooldown stations and
+	// skip known auth/model-broken stations while at least one healthy station is available.
 	if pref != "" && !strings.EqualFold(pref, "auto") {
 		matched := make([]aiCandidate, 0, 1)
 		others := make([]aiCandidate, 0, len(candidates))
@@ -357,6 +445,53 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			candidates = matched
 		} else {
 			candidates = append(matched, others...)
+		}
+	} else if len(candidates) > 1 {
+		now := time.Now()
+		type rankedCand struct {
+			cand      aiCandidate
+			origIdx   int
+			tier      int // 0=healthy+recentSuccess, 1=healthy, 2=softCooldown, 3=hardConfigCooldown
+			successAt time.Time
+		}
+		ranked := make([]rankedCand, 0, len(candidates))
+		healthyCnt := 0
+		for i, c := range candidates {
+			h := getHelperHealth(c.key)
+			inCool := now.Before(h.cooldownUntil)
+			tier := 1
+			if !inCool && !h.lastSuccessAt.IsZero() {
+				tier = 0
+				healthyCnt++
+			} else if !inCool {
+				tier = 1
+				healthyCnt++
+			} else if h.hardFailure {
+				tier = 3
+			} else {
+				tier = 2
+			}
+			ranked = append(ranked, rankedCand{cand: c, origIdx: i, tier: tier, successAt: h.lastSuccessAt})
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].tier != ranked[j].tier {
+				return ranked[i].tier < ranked[j].tier
+			}
+			if ranked[i].tier == 0 && !ranked[i].successAt.Equal(ranked[j].successAt) {
+				return ranked[i].successAt.After(ranked[j].successAt)
+			}
+			return ranked[i].origIdx < ranked[j].origIdx
+		})
+		filtered := make([]aiCandidate, 0, len(ranked))
+		for _, r := range ranked {
+			// Skip known auth/model-incompatible stations while healthy stations exist.
+			if healthyCnt > 0 && r.tier == 3 {
+				continue
+			}
+			filtered = append(filtered, r.cand)
+		}
+		if len(filtered) > 0 {
+			candidates = filtered
 		}
 	}
 
@@ -377,17 +512,21 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		timedOut := ctx.Err() == nil && cCtx.Err() == context.DeadlineExceeded
 		cancel()
 		if err == nil && strings.TrimSpace(out) != "" {
+			recordHelperSuccess(cand.key)
 			return strings.TrimSpace(out), cand.name, nil
 		}
 		if timedOut {
+			recordHelperFailure(cand.key, true, "timeout")
 			errs = append(errs, fmt.Sprintf("%s 超时(>%ds)", cand.name, int(timeout.Seconds())))
 		} else if err != nil {
 			detail := strings.TrimSpace(err.Error())
+			recordHelperFailure(cand.key, false, detail)
 			if runes := []rune(detail); len(runes) > 90 {
 				detail = string(runes[:90]) + "…"
 			}
 			errs = append(errs, fmt.Sprintf("%s 失败(%s)", cand.name, detail))
 		} else {
+			recordHelperFailure(cand.key, false, "empty")
 			errs = append(errs, fmt.Sprintf("%s 未返回有效内容", cand.name))
 		}
 	}

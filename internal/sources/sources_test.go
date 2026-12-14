@@ -2882,3 +2882,40 @@ func TestUploadYunxiaoWorkitemAttachments(t *testing.T) {
 		t.Fatalf("non-image file should not be embedded as markdown image, desc=%q", updatedDesc)
 	}
 }
+
+func TestHelperAIHealthRankingAndConfigErrorDetection(t *testing.T) {
+	ResetHelperHealthForTest()
+	defer ResetHelperHealthForTest()
+
+	for _, msg := range []string{
+		"Error: Authentication required. Please run 'agent login' first",
+		"ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.",
+		`[claude-code:unrecognized_model] {"model":"group/group[1m]"}`,
+	} {
+		if !isHardHelperConfigErr(msg) {
+			t.Fatalf("expected %q to be classified as hard config/auth error", msg)
+		}
+	}
+	if isHardHelperConfigErr("network connection reset by peer") {
+		t.Fatalf("transient network error must not be classified as hard config error")
+	}
+
+	// Simulate Codex & Cursor failing with config/auth errors, Claude timing out, and Antigravity succeeding.
+	recordHelperFailure(string(domain.StationCodex), false, "ERROR: The 'gpt-6.3-astra' model is not supported")
+	recordHelperFailure(string(domain.StationCursor), false, "Authentication required. Please run 'agent login'")
+	recordHelperFailure(string(domain.StationClaude), true, "timeout")
+	recordHelperSuccess(string(domain.StationAgy))
+
+	hAgy := getHelperHealth(string(domain.StationAgy))
+	hCodex := getHelperHealth(string(domain.StationCodex))
+	hClaude := getHelperHealth(string(domain.StationClaude))
+	if hAgy.lastSuccessAt.IsZero() || !hAgy.cooldownUntil.IsZero() {
+		t.Fatalf("expected agy healthy with lastSuccessAt set, got %+v", hAgy)
+	}
+	if !hCodex.hardFailure || !time.Now().Before(hCodex.cooldownUntil) {
+		t.Fatalf("expected codex in hard cooldown, got %+v", hCodex)
+	}
+	if hClaude.hardFailure || !time.Now().Before(hClaude.cooldownUntil) {
+		t.Fatalf("expected claude in soft timeout cooldown, got %+v", hClaude)
+	}
+}

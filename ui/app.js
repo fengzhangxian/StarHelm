@@ -6004,6 +6004,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${ui.showArchivedGrp ? archived.map(t => rowHTML(t, 0)).join('') : ''}
         </div>` : ''}`;
     if (sbScrollEl && prevScrollTop > 0) sbScrollEl.scrollTop = prevScrollTop;
+    syncStickyGroupHeaders(sbScrollEl);
     if (sbScrollEl && ui.selectedId && !drag.active && ui._lastScrolledSelId !== ui.selectedId) {
       const selRow = sbScrollEl.querySelector(`.row-item[data-select="${CSS.escape(ui.selectedId)}"]`);
       if (selRow) {
@@ -18719,8 +18720,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     cacheDragSidebarTargets();
     if (drag.dockOpen) cacheDragDockGeometry();
   }, { passive: true });
+  function syncStickyGroupHeaders(scrollEl) {
+    if (!scrollEl) return;
+    const sTop = scrollEl.scrollTop;
+    const sRect = scrollEl.getBoundingClientRect();
+    const headers = scrollEl.querySelectorAll('.sb-group-hd');
+    for (let i = 0; i < headers.length; i++) {
+      const hd = headers[i];
+      if (sTop <= 0 || !hd.classList.contains('is-open')) {
+        hd.classList.remove('is-stuck');
+        continue;
+      }
+      const grp = hd.parentElement;
+      const hdRect = hd.getBoundingClientRect();
+      const grpRect = grp ? grp.getBoundingClientRect() : hdRect;
+      const stuck = hdRect.top <= sRect.top + 1.5 && grpRect.top < sRect.top - 1 && grpRect.bottom > sRect.top + hdRect.height + 2;
+      hd.classList.toggle('is-stuck', stuck);
+    }
+  }
   $('#sbScroll')?.addEventListener('scroll', () => {
     if (drag.active && !drag.dockOpen) drag.sidebarGeomDirty = true;
+    syncStickyGroupHeaders($('#sbScroll'));
   }, { passive: true });
 
   // Global Click Delegation
@@ -19038,6 +19058,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       };
       const entry = map[gk];
       if (entry) {
+        const wasStuck = Boolean(grpToggle.closest('.sb-group-hd')?.classList?.contains('is-stuck'));
         if (gk === 'history' && ui._histAutoFilterSig && !ui.showHistory) {
           ui.histAutoCollapsedSig = (ui.histAutoCollapsedSig === ui._histAutoFilterSig) ? '' : ui._histAutoFilterSig;
         } else {
@@ -19045,6 +19066,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           saveUiPref(entry[1], ui[entry[0]]);
         }
         renderSidebar();
+        if (wasStuck) {
+          const nextHd = document.querySelector(`#sbScroll .sb-group-hd[data-sb-hd="${CSS.escape(gk)}"]`);
+          if (nextHd) {
+            nextHd.scrollIntoView({ block: 'nearest' });
+            syncStickyGroupHeaders($('#sbScroll'));
+          }
+        }
       }
       return;
     }

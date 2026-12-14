@@ -5317,12 +5317,15 @@ body.has-open-modal .activity-pop {
 .sm-swb-left-list {
   flex: 1;
   overflow-y: auto;
-  padding: 6px;
+  padding: 0 6px 14px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   scrollbar-width: thin;
   scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+.sm-swb-left-list > :first-child {
+  margin-top: 6px;
 }
 .sm-swb-row {
   display: flex;

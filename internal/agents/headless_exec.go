@@ -207,16 +207,31 @@ func CollapseExtraDirs(workDir string, dirs []string, maxDirs int) []string {
 	return kept
 }
 
-// ExtractConciseCLIError picks the most actionable error line from CLI stderr output.
+// ExtractConciseCLIError picks the most actionable error line from CLI stderr output,
+// skipping benign runtime warning lines (such as Claude SDK routing-group model notices or hook-disabled info).
 func ExtractConciseCLIError(stderr string) string {
 	lines := strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n")
+	isBenignWarn := func(low string) bool {
+		return strings.Contains(low, "[claude-code:unrecognized_model]") ||
+			strings.Contains(low, "hooks module not loaded") ||
+			strings.Contains(low, "experimentalwarning")
+	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		ln := strings.TrimSpace(lines[i])
 		if ln == "" {
 			continue
 		}
 		low := strings.ToLower(ln)
-		if strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "denied") || strings.Contains(low, "auth") || strings.Contains(low, "invalid") || strings.Contains(low, "rejected") {
+		if isBenignWarn(low) {
+			continue
+		}
+		if strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "denied") || strings.Contains(low, "auth") || strings.Contains(low, "invalid") || strings.Contains(low, "rejected") || strings.Contains(low, "not supported") {
+			return ln
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if ln != "" && !isBenignWarn(strings.ToLower(ln)) {
 			return ln
 		}
 	}

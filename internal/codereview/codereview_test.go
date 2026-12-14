@@ -681,3 +681,72 @@ func TestMultiRoundFixPushAutoRereviewWithoutUpdateTimeChange(t *testing.T) {
 		t.Fatalf("expected PASS submission to succeed, err=%v item=%+v", err, passed)
 	}
 }
+
+func TestPartitionedFullDiffReviewCoversAllFilesWithoutTruncation(t *testing.T) {
+	// 1. Build a large multi-file diff (>maxBatchChars) including OnboardingStatistics, Mapper XML, protocol, and lockfile.
+	bigBody := strings.Repeat("+  int lineVal = computeValue();\n", 45)
+	files := []CodeupDiffFile{
+		{NewPath: "bffoona-core/OnboardingMergeService.java", Diff: "@@ -1,2 +1,47 @@\n class A {\n" + bigBody + " }"},
+		{NewPath: "bffoona-core/OnboardingStatistics.java", Diff: "@@ -1,2 +1,47 @@\n class B {\n" + bigBody + " }"},
+		{NewPath: "bffoona-infra/OnboardingMapper.xml", Diff: "@@ -1,2 +1,47 @@\n <mapper>\n" + bigBody + " </mapper>"},
+		{NewPath: "bffoona-protocol/OnboardingProtocol.java", Diff: "@@ -1,2 +1,47 @@\n class P {\n" + bigBody + " }"},
+		{NewPath: "package-lock.json", Diff: "@@ -1,2 +1,47 @@\n {\n" + bigBody + " }"},
+	}
+
+	batches := BuildReviewDiffBatches(files, 2400)
+	if len(batches) < 3 {
+		t.Fatalf("expected >=3 batches for small maxBatchChars, got %d", len(batches))
+	}
+	covered := map[string]bool{}
+	for _, b := range batches {
+		for _, fp := range b.Files {
+			covered[fp] = true
+		}
+		if strings.Contains(b.AnnotatedText, "Diff 过长已截断") {
+			t.Fatalf("production batch %d should not be mid-file truncated", b.Index)
+		}
+	}
+	for _, must := range []string{
+		"bffoona-core/OnboardingMergeService.java",
+		"bffoona-core/OnboardingStatistics.java",
+		"bffoona-infra/OnboardingMapper.xml",
+		"bffoona-protocol/OnboardingProtocol.java",
+	} {
+		if !covered[must] {
+			t.Fatalf("expected %s covered in full-diff batches, got %+v", must, covered)
+		}
+	}
+
+	// 2. Verify MergeBatchReviewOutputs deduplicates findings, sorts blockers first, and merges summaries cleanly.
+	merged := MergeBatchReviewOutputs([]ParsedReviewOutput{
+		{
+			Verdict: "issues",
+			Summary: "合并逻辑有一处边界问题。",
+			Findings: []ParsedReviewFinding{
+				{Severity: "suggestion", FilePath: "bffoona-core/OnboardingMergeService.java", Line: 5, Title: "重复项"},
+				{Severity: "suggestion", FilePath: "bffoona-core/OnboardingMergeService.java", Line: 10, Title: "建议补校验"},
+			},
+		},
+		{
+			Verdict: "issues",
+			Summary: "Mapper XML 有空集合 SQL 隐患。",
+			Findings: []ParsedReviewFinding{
+				{Severity: "suggestion", FilePath: "bffoona-core/OnboardingMergeService.java", Line: 5, Title: "重复项"},
+				{Severity: "blocker", FilePath: "bffoona-infra/OnboardingMapper.xml", Line: 8, Title: "foreach 空集合报错"},
+			},
+		},
+		{
+			Verdict: "pass",
+			Summary: "protocol 协议兼容无问题。",
+		},
+	})
+	if merged.Verdict != "issues" || len(merged.Findings) != 3 {
+		t.Fatalf("expected verdict=issues and 3 deduped findings, got %+v", merged)
+	}
+	if merged.Findings[0].Severity != "blocker" || merged.Findings[0].FilePath != "bffoona-infra/OnboardingMapper.xml" {
+		t.Fatalf("expected blocker sorted first, got %+v", merged.Findings[0])
+	}
+	if !strings.Contains(merged.Summary, "合并逻辑") || !strings.Contains(merged.Summary, "Mapper XML") {
+		t.Fatalf("expected merged summary to combine issue summaries, got %q", merged.Summary)
+	}
+}

@@ -6579,10 +6579,16 @@
     if (swbToggleGrpBtn) {
       const gKey = swbToggleGrpBtn.dataset.smSwbToggleGrp;
       if (gKey) {
+        const wasStuck = Boolean(swbToggleGrpBtn.closest('.sb-group-hd')?.classList?.contains('is-stuck'));
         if (S.splitWbCollapsedGroups.has(gKey)) S.splitWbCollapsedGroups.delete(gKey);
         else S.splitWbCollapsedGroups.add(gKey);
         try { localStorage.setItem('starhelm_pref_swb_collapsed', JSON.stringify([...S.splitWbCollapsedGroups])); } catch {}
         renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+        if (wasStuck) {
+          const nextHd = document.querySelector(`.sm-swb-left-list .sm-swb-group[data-sm-swb-group="${CSS.escape(gKey)}"] > .sb-group-hd`);
+          if (nextHd) nextHd.scrollIntoView({ block: 'nearest' });
+        }
+        syncSwbStickyHeaders(document.querySelector('.sm-swb-left-list'));
       }
       return;
     }
@@ -9146,6 +9152,25 @@
       </div>`;
   }
 
+  function syncSwbStickyHeaders(listEl) {
+    if (!listEl) return;
+    const sTop = listEl.scrollTop;
+    const sRect = listEl.getBoundingClientRect();
+    const headers = listEl.querySelectorAll('.sb-group-hd');
+    for (let i = 0; i < headers.length; i++) {
+      const hd = headers[i];
+      if (sTop <= 0 || !hd.classList.contains('is-open')) {
+        hd.classList.remove('is-stuck');
+        continue;
+      }
+      const grp = hd.parentElement;
+      const hdRect = hd.getBoundingClientRect();
+      const grpRect = grp ? grp.getBoundingClientRect() : hdRect;
+      const stuck = hdRect.top <= sRect.top + 1.5 && grpRect.top < sRect.top - 1 && grpRect.bottom > sRect.top + hdRect.height + 2;
+      hd.classList.toggle('is-stuck', stuck);
+    }
+  }
+
   function init() {
     if (S.initialized) return;
     S.initialized = true;
@@ -9197,6 +9222,11 @@
     document.addEventListener('input', handleDocumentInput);
     document.addEventListener('change', handleDocumentChange);
     document.addEventListener('paste', handleDocumentPaste);
+    document.addEventListener('scroll', e => {
+      if (e.target && e.target.classList && e.target.classList.contains('sm-swb-left-list')) {
+        syncSwbStickyHeaders(e.target);
+      }
+    }, { passive: true, capture: true });
     window.addEventListener('keydown', handleWindowKeydownCapture, true);
 
     // Swimlane HTML5 Drag & Drop delegation

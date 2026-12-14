@@ -777,6 +777,12 @@
           <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
           <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>`;
       }
+      if (item.status === 'failed') {
+        return `
+          <button type="button" class="btn primary" data-cr-confirm-rerun="${esc(item.id)}">立即重试</button>
+          <button type="button" class="btn" data-cr-toggle-rerun="1">加重点重评</button>
+          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>手动通过</button>`;
+      }
       if (!hasIssues) {
         return `
           <button type="button" class="btn primary" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : '通过 (PASS)'}</button>
