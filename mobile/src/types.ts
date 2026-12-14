@@ -371,6 +371,7 @@ export interface SplitChildRecord {
   ownerScope: string; // 'self' | 'other'
   assigneeId?: string;
   assigneeName?: string;
+  assigneeReason?: string; // local-only reference, never written to Yunxiao
   workitemCategory?: string; // 'Task' | 'Req' | 'Bug'
   workitemTypeId?: string;
   workitemTypeName?: string;
@@ -411,6 +412,7 @@ export interface SubtaskSplitItem {
   ownerScope?: string; // 'self' | 'other'
   assigneeId?: string;
   assigneeName?: string;
+  assigneeReason?: string; // local-only reference, never written to Yunxiao
   createYunxiao?: boolean;
   createLocalTask?: boolean;
   workitemCategory?: string; // 'Task' | 'Req' | 'Bug'

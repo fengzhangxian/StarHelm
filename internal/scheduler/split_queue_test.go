@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -256,5 +257,77 @@ func TestSplitProposalSupportsBugReqTaskCategoriesAndProjectOverride(t *testing.
 	}
 	if prop.Items[1].YunxiaoProjectID != "proj_target" {
 		t.Fatalf("expected YunxiaoProjectID inherited, got %q", prop.Items[1].YunxiaoProjectID)
+	}
+}
+
+func TestSplitQueuePersistsAndRecoversAcrossRestart(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+
+	for _, id := range []string{"task_persist_ready", "task_persist_inflight"} {
+		if err := st.SaveTask(ctx, domain.Task{
+			ID:         id,
+			ExternalID: id,
+			Title:      "持久化拆单 " + id,
+			Source:     domain.SourceLocal,
+			Status:     domain.StatusInbox,
+		}); err != nil {
+			t.Fatalf("save task %s: %v", id, err)
+		}
+	}
+
+	sched.splitQueue.proposalFn = func(runCtx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error) {
+		return domain.SubtaskSplitProposal{
+			TaskID:    taskID,
+			Mode:      "requirement",
+			Rationale: "持久化测试方案",
+			Items: []domain.SubtaskSplitItem{
+				{Title: "子任务 A", Description: "实现接口", Role: "backend_other", OwnerScope: "other", AssigneeName: "梁子实", AssigneeReason: "主责社区模块", DependsOnIndex: -1},
+			},
+		}, nil
+	}
+
+	if _, err := sched.StartSplitJob(ctx, "task_persist_ready", domain.SplitProposalOptions{UseAI: true, Mode: "requirement"}); err != nil {
+		t.Fatalf("StartSplitJob ready: %v", err)
+	}
+	waitUntilSplit(t, 5*time.Second, func() bool {
+		j, ok := sched.GetSplitJob("task_persist_ready")
+		return ok && j.Status == domain.SplitJobReady
+	})
+
+	// Simulate an interrupted mid-flight analyzing job persisted before app shutdown.
+	sched.splitQueue.mu.Lock()
+	sched.splitQueue.jobs["task_persist_inflight"] = &splitJobEntry{
+		job: domain.SplitJob{
+			TaskID:    "task_persist_inflight",
+			TaskTitle: "重启中断任务",
+			Status:    domain.SplitJobAnalyzing,
+			Stage:     "AI 正在分析",
+			CreatedAt: time.Now().UTC(),
+			UpdatedAt: time.Now().UTC(),
+		},
+	}
+	gen, snap := sched.splitQueue.snapshotForPersistLocked()
+	sched.splitQueue.mu.Unlock()
+	sched.splitQueue.savePersisted(gen, snap)
+
+	// Simulate fresh app restart with a brand new splitJobManager reading the same SQLite store.
+	restarted := newSplitJobManager(sched)
+	sched.splitQueue = restarted
+
+	readyJob, ok := sched.GetSplitJob("task_persist_ready")
+	if !ok || readyJob.Status != domain.SplitJobReady {
+		t.Fatalf("expected persisted ready job after restart, ok=%v status=%s", ok, readyJob.Status)
+	}
+	if len(readyJob.DraftItems) != 1 || readyJob.DraftItems[0].AssigneeReason != "主责社区模块" {
+		t.Fatalf("expected draft items & assigneeReason restored verbatim, got %+v", readyJob.DraftItems)
+	}
+
+	interruptedJob, ok := sched.GetSplitJob("task_persist_inflight")
+	if !ok || interruptedJob.Status != domain.SplitJobFailed {
+		t.Fatalf("expected interrupted analyzing job to recover as retryable failed status, ok=%v status=%s", ok, interruptedJob.Status)
+	}
+	if !strings.Contains(interruptedJob.Stage, "重启") {
+		t.Fatalf("expected restart recovery hint in stage, got %q", interruptedJob.Stage)
 	}
 }

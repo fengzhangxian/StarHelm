@@ -1524,6 +1524,7 @@ type SplitChildRecord struct {
 	OwnerScope        string     `json:"ownerScope"`                   // "self" | "other"
 	AssigneeID        string     `json:"assigneeId,omitempty"`
 	AssigneeName      string     `json:"assigneeName,omitempty"`
+	AssigneeReason    string     `json:"assigneeReason,omitempty"`     // local-only reference explaining why this assignee was chosen; NEVER written to Yunxiao
 	WorkitemCategory  string     `json:"workitemCategory,omitempty"`   // "Task" | "Req" | "Bug"
 	WorkitemTypeID    string     `json:"workitemTypeId,omitempty"`
 	WorkitemTypeName  string     `json:"workitemTypeName,omitempty"`
@@ -1565,6 +1566,7 @@ type SubtaskSplitItem struct {
 	OwnerScope       string `json:"ownerScope,omitempty"`       // "self" | "other"
 	AssigneeID       string `json:"assigneeId,omitempty"`
 	AssigneeName     string `json:"assigneeName,omitempty"`
+	AssigneeReason   string `json:"assigneeReason,omitempty"`   // local-only reference explaining why this assignee was chosen; NEVER written to Yunxiao
 	CreateYunxiao    bool   `json:"createYunxiao,omitempty"`    // materialize as Yunxiao work item linked to original requirement
 	CreateLocalTask  *bool  `json:"createLocalTask,omitempty"`  // materialize in user's own local inbox (nil => legacy default true unless collaboration other)
 	WorkitemCategory string   `json:"workitemCategory,omitempty"` // "Task" (default) | "Req" | "Bug"

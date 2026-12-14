@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
+	"starhelm/internal/sysutil"
 )
 
 // customHistoryStore preserves recent in-memory conversation history per custom session ID
@@ -1186,22 +1187,31 @@ func executeBuiltinTool(ctx context.Context, workDir, attachDir, name string, ar
 		}
 		cCtx, cancel := context.WithTimeout(ctx, time.Duration(sec)*time.Second)
 		defer cancel()
-		var cmd *exec.Cmd
+		var exe string
+		var args []string
 		if runtime.GOOS == "windows" {
 			if pwsh, err := exec.LookPath("pwsh"); err == nil {
-				cmd = exec.CommandContext(cCtx, pwsh, "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "+cmdLine)
+				exe = pwsh
+				args = []string{"-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmdLine}
 			} else {
-				cmd = exec.CommandContext(cCtx, "cmd.exe", "/C", cmdLine)
+				exe = "cmd.exe"
+				args = []string{"/C", cmdLine}
 			}
 		} else {
-			cmd = exec.CommandContext(cCtx, "sh", "-c", cmdLine)
+			exe = "sh"
+			args = []string{"-c", cmdLine}
 		}
-		cmd.Dir = workDir
-		configureCmdLifecycle(cmd)
+		outBytes, errBytes, err := sysutil.RunHiddenProcess(cCtx, exe, args, workDir, nil, "")
 		outBuf := &boundedBuffer{max: 256 * 1024}
-		cmd.Stdout = outBuf
-		cmd.Stderr = outBuf
-		err := cmd.Run()
+		if len(outBytes) > 0 {
+			_, _ = outBuf.Write(outBytes)
+		}
+		if len(errBytes) > 0 {
+			if len(outBytes) > 0 && outBytes[len(outBytes)-1] != '\n' {
+				_, _ = outBuf.Write([]byte{'\n'})
+			}
+			_, _ = outBuf.Write(errBytes)
+		}
 		text := outBuf.String()
 		if err != nil {
 			if cCtx.Err() == context.DeadlineExceeded {

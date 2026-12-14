@@ -1417,6 +1417,7 @@ func (s *Scheduler) ApplyTaskSplitEx(ctx context.Context, parentTaskID string, i
 			OwnerScope:       ownerScope,
 			AssigneeID:       strings.TrimSpace(item.AssigneeID),
 			AssigneeName:     strings.TrimSpace(item.AssigneeName),
+			AssigneeReason:   strings.TrimSpace(item.AssigneeReason),
 			WorkitemCategory: intelFallbackStr(strings.TrimSpace(item.WorkitemCategory), "Task"),
 			WorkitemTypeID:   strings.TrimSpace(item.WorkitemTypeID),
 			WorkitemTypeName: strings.TrimSpace(item.WorkitemTypeName),
@@ -4003,7 +4004,7 @@ func intelBuildSplitPromptWithOptions(
 	b.WriteString("【拆分原则与稳定性要求】\n")
 	b.WriteString("1. 绝不靠猜硬拆端：必须基于需求原文、评论结论、附件文档、项目分工规则或已查证的代码事实来判断涉及哪些端。只有确有改动需求时才拆出对应角色；纯后端改动不要生造 APP/前端/算法任务；常规测试回归不要拆 `qa`。\n")
 	b.WriteString("2. 严禁自相矛盾：如果某条后端子任务写明「接口兼容、前端/APP 无需改动」，就绝不要同时再拆一条 APP/前端子任务。\n")
-	b.WriteString("3. 每个子任务都必须在 `rationale` 字段用 1 句简短事实说明「为什么需要该端改动」（例如「bffoona 活动标签接口未透传 refresh 参数，APP 已通用传参」）。\n")
+	b.WriteString("3. 每个子任务都必须提供两项本地审阅依据（仅在本地界面供参考，绝不写入云效工单）：`rationale` 用 1 句简短事实说明「为什么需要该端改动」（例如「bffoona 活动标签接口未透传 refresh 参数，APP 已通用传参」）；`assigneeReason` 用 1 句简短话说明「为什么指派给该负责人」（对照下方【团队成员分工说明】的具体职责匹配点，例如「分工说明明确其主责 bffoona 社区/接口层及后台管理」）。\n")
 	if hasColleagueProfiles {
 		b.WriteString(fmt.Sprintf("4. 按成员分工精准指派（禁止习惯性全派给自己）：当前用户作为技术负责人接收原单并拆单，**严禁因为原单当前指派在自己名下或本机有对应代码库，就把子单默认归成 `%s`（`ownerScope: \"self\"`）或指派给本人**。只要下方【团队成员分工说明】中有更明确负责该模块/服务的同事，必须优先指派给该同事（填写其 `assigneeName` / `assigneeId`，并把 `role` 与 `ownerScope` 设为其对应的协作角色如 `backend_other`/`algorithm`、`ownerScope: \"other\"`）。当当前用户偏统筹/SE、而同事是具体模块的主责或协防执行人时，具体开发/排查子单优先分给执行同事；仅当确属本人直接承担且无更合适执行同事时才归给 `%s`。\n", primarySelfRole, primarySelfRole))
 	} else {
@@ -4018,7 +4019,7 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString(fmt.Sprintf("\n【当前单据范围边界（最高约束：上游拆转的服务端/云侧单，严禁反向拆出 APP/客户端子单）】\n- 检测到当前单据本身已经是其他端（如 App/客户端）从原需求拆出并转交给服务端/云侧承接的专项单（%s），App/客户端开发由上游团队独立负责。\n- 本次拆解**仅限服务端/云侧内部研发分工**（例如后端各模块、管理后台、算法支持等），**严禁再次拆出 `app`（APP/移动端/iOS/Android/客户端）子任务**；原文中提到的 App/客户端/老版本兼容仅作为接口契约与联调约束，不要反向给 App 建单。\n\n", serverScopeReason))
 	}
 	b.WriteString("6. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
-	b.WriteString("7. 云效工单写法（必须遵守）：`title`、`description`、`acceptance` 会直接同步创建为云效子任务单，必须使用客观、干脆、专业的工作项描述。严禁写成聊天或喊话语气——不要出现同事人名（如「请某某这边」「麻烦某某」），不要出现第一/第二人称指派或承诺（如「我会…」「我这边…」「由你负责」「和你们联调」「辛苦配合」），也不要写「拆分依据」「为了支撑…」「赋能」「闭环」等套话。直接写清本端需要做什么、涉及的接口/参数/数据口径及上下游联调要求。\n")
+	b.WriteString("7. 云效工单写法（必须遵守）：`title`、`description`、`acceptance` 会直接同步创建为云效子任务单，必须使用客观、干脆、专业的工作项描述。严禁写成聊天或喊话语气——不要出现同事人名（如「请某某这边」「麻烦某某」），不要出现第一/第二人称指派或承诺（如「我会…」「我这边…」「由你负责」「和你们联调」「辛苦配合」），也不要把 `assigneeReason` / `rationale`、成员分工理由或「拆分依据」「为了支撑…」「赋能」「闭环」等套话写进 `description` / `acceptance`。直接写清本端需要做什么、涉及的接口/参数/数据口径及上下游联调要求。\n")
 	b.WriteString("8. 依赖关系准确：例如 APP 依赖后端接口时 dependsOnIndex 指向后端下标，后端依赖算法接口时指向算法下标；可并行则为 -1。\n")
 	if inspectCode {
 		if codeMode == "auto" {
@@ -4070,7 +4071,7 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString("请严格只输出这些角色对应的子任务：禁止擅自新增未勾选的角色，也不要遗漏已勾选的角色。\n")
 	}
 	b.WriteString("\n请只输出严格合法的 JSON 对象：\n")
-	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动及为何指派该模块负责人）","dependsOnIndex":-1,"workitemCategory":"Task|Req|Bug"}]}`, strings.Join(roleIDs, "|")) + "\n\n")
+	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","assigneeReason":"一句话说明为什么指派给该负责人（对照【团队成员分工说明】的具体匹配点，仅供本地审阅参考，绝不写入云效正文）","title":"简洁明确的子任务标题（含端/模块前缀）","description":"客观简明写清楚本子单要做什么、涉及的接口/参数/数据对齐点与上下游联调要求（2~4句或简短要点，不含人名、指派依据及「我/你/请某某这边」等聊天口吻）","acceptance":"1~3条具体的核对要点（简明自然，可留空）","rationale":"一句话事实依据（说明为何该端需改动，仅本地参考）","dependsOnIndex":-1,"workitemCategory":"Task|Req|Bug"}]}`, strings.Join(roleIDs, "|")) + "\n\n")
 
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
@@ -4521,6 +4522,8 @@ func intelParseSplitJSONWithCfg(taskID, raw, mode string, cfg domain.AppSettings
 		OwnerScope       string            `json:"ownerScope"`
 		AssigneeID       string            `json:"assigneeId"`
 		AssigneeName     string            `json:"assigneeName"`
+		AssigneeReason   intelFlexString   `json:"assigneeReason"`
+		AssignReason     intelFlexString   `json:"assignReason"`
 		WorkitemCategory string            `json:"workitemCategory"`
 	}
 	type splitPayload struct {
@@ -4617,6 +4620,7 @@ func intelParseSplitJSONWithCfg(taskID, raw, mode string, cfg domain.AppSettings
 			OwnerScope:       ownerScope,
 			AssigneeID:       strings.TrimSpace(it.AssigneeID),
 			AssigneeName:     strings.TrimSpace(it.AssigneeName),
+			AssigneeReason:   intelFallbackStr(strings.TrimSpace(string(it.AssigneeReason)), strings.TrimSpace(string(it.AssignReason))),
 			WorkitemCategory: cat,
 		})
 		if len(clean) >= maxItems {
@@ -5072,6 +5076,7 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 					// clear hallucinated AI assignee so downstream fallbacks / UI picker take over cleanly.
 					it.AssigneeID = ""
 					it.AssigneeName = ""
+					it.AssigneeReason = ""
 				}
 			}
 			// If AI defaulted to self (or left assignee blank) while configured SplitMemberProfiles contain
@@ -5083,6 +5088,11 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 							it.AssigneeID = rid
 							it.AssigneeName = rname
 							alignRoleAndScopeToAssignee(it)
+							if resp := intelTruncateRunes(strings.TrimSpace(bestMP.Responsibility), 64); resp != "" {
+								it.AssigneeReason = fmt.Sprintf("匹配成员分工：%s（%s）", intelFallbackStr(rname, bestMP.Name), resp)
+							} else {
+								it.AssigneeReason = fmt.Sprintf("按分工表匹配到 %s", intelFallbackStr(rname, bestMP.Name))
+							}
 						}
 					}
 				} else if it.OwnerScope == "self" {
@@ -5093,6 +5103,11 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 							it.AssigneeID = rid
 							it.AssigneeName = rname
 							alignRoleAndScopeToAssignee(it)
+							if resp := intelTruncateRunes(strings.TrimSpace(bestMP.Responsibility), 64); resp != "" {
+								it.AssigneeReason = fmt.Sprintf("按分工表更匹配 %s（%s）", intelFallbackStr(rname, bestMP.Name), resp)
+							} else {
+								it.AssigneeReason = fmt.Sprintf("按分工表更匹配 %s", intelFallbackStr(rname, bestMP.Name))
+							}
 						}
 					}
 				}
@@ -5114,6 +5129,13 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 						it.AssigneeID = rid
 						it.AssigneeName = rname
 						alignRoleAndScopeToAssignee(it)
+						if strings.TrimSpace(it.AssigneeReason) == "" {
+							if resp := intelTruncateRunes(strings.TrimSpace(roleProfiles[0].Responsibility), 56); resp != "" {
+								it.AssigneeReason = fmt.Sprintf("分工表中「%s」唯一对应成员（%s）", it.RoleLabel, resp)
+							} else {
+								it.AssigneeReason = fmt.Sprintf("分工表中「%s」唯一对应成员", it.RoleLabel)
+							}
+						}
 					}
 				}
 			}
@@ -5121,9 +5143,24 @@ func intelEnrichSplitProposal(prop *domain.SubtaskSplitProposal, task domain.Tas
 				if it.OwnerScope == "self" && yxCtx.CurrentUserID != "" {
 					it.AssigneeID = yxCtx.CurrentUserID
 					it.AssigneeName = yxCtx.CurrentUserName
+					if strings.TrimSpace(it.AssigneeReason) == "" {
+						it.AssigneeReason = fmt.Sprintf("「%s」归属本人负责", it.RoleLabel)
+					}
 				} else if saved, ok := cfg.SplitRoleAssignees[it.Role]; ok && strings.TrimSpace(saved.ID) != "" {
 					it.AssigneeID = saved.ID
 					it.AssigneeName = saved.Name
+					if strings.TrimSpace(it.AssigneeReason) == "" {
+						it.AssigneeReason = fmt.Sprintf("沿用「%s」默认负责人配置", it.RoleLabel)
+					}
+				}
+			}
+			// If AI selected an assignee that matches a configured member profile but omitted assigneeReason,
+			// backfill a concise local-only reference from the profile's responsibility description.
+			if strings.TrimSpace(it.AssigneeReason) == "" && (it.AssigneeID != "" || it.AssigneeName != "") {
+				if mp := findMemberProfile(it.AssigneeID, it.AssigneeName); mp != nil {
+					if resp := intelTruncateRunes(strings.TrimSpace(mp.Responsibility), 64); resp != "" {
+						it.AssigneeReason = fmt.Sprintf("匹配成员分工：%s", resp)
+					}
 				}
 			}
 		}

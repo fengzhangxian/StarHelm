@@ -445,6 +445,7 @@ export function normalizeProposalItems(
       ownerScope,
       assigneeId: it.assigneeId || '',
       assigneeName: it.assigneeName || '',
+      assigneeReason: it.assigneeReason || '',
       createYunxiao,
       createLocalTask,
       workitemCategory: cat,

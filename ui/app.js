@@ -25695,6 +25695,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const items = [...(e.clipboardData?.items || [])];
     const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
     if (!files.length) return;
+    const pastePlain = String(e.clipboardData?.getData('text/plain') || '');
+    const isEditablePasteEl = el => {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.isContentEditable) return true;
+      if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
+      if (el.tagName === 'INPUT') {
+        const tp = String(el.type || 'text').toLowerCase();
+        return !el.readOnly && !el.disabled && !['file', 'checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'hidden', 'image'].includes(tp);
+      }
+      return false;
+    };
+    if (pastePlain.trim() && (isEditablePasteEl(e.target) || isEditablePasteEl(document.activeElement)) && files.every(f => !f?.type || String(f.type).startsWith('image/'))) {
+      return;
+    }
     if (topModal?.id === 'newLocalModal') {
       e.preventDefault();
       await addFilesToStaged(files, 'newlocal');
@@ -25716,6 +25730,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (topModal) return;
+    if (ui.activePanel === 'split' || ui.activePanel === 'codeReview' || ui.activePanel === 'dashboard') return;
     const activeEl = document.activeElement;
     const termShellEl = e.target?.closest?.('#termShell') || activeEl?.closest?.('#termShell');
     const focusTermInp = $('#termCmdInput');
@@ -31134,6 +31149,81 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // =========================================================================
   const SH_SEL_CHK_SVG = '<svg class="sh-sel-chk" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
 
+  function shSelectFuzzyMatch(rawQuery, label, value) {
+    const q = String(rawQuery || '').trim().toLowerCase();
+    if (!q) return 10;
+    const lbl = String(label || '').toLowerCase();
+    const val = String(value || '').toLowerCase();
+    const hay = val && val !== lbl ? `${lbl} ${val}` : lbl;
+    if (lbl.startsWith(q)) return 4;
+    if (lbl.includes(q)) return 3;
+    if (hay.includes(q)) return 2.5;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1 && tokens.every(tok => hay.includes(tok))) return 2;
+    // Ordered subsequence fuzzy match (e.g. "hgj" -> "huangguojun", "梁实" -> "梁子实")
+    const compactQ = q.replace(/\s+/g, '');
+    if (compactQ.length >= 2) {
+      let qi = 0;
+      for (let i = 0; i < lbl.length && qi < compactQ.length; i++) {
+        if (lbl[i] === compactQ[qi]) qi++;
+      }
+      if (qi === compactQ.length) return 1;
+    }
+    return 0;
+  }
+
+  function applyShSelectFilter(query) {
+    const pop = shSelectState.pop;
+    if (!pop || !shSelectState.sel) return;
+    const q = String(query || '').trim();
+    const listEl = pop.querySelector('.sh-sel-list') || pop;
+    const clearBtn = pop.querySelector('.sh-sel-search-clear');
+    if (clearBtn) clearBtn.style.display = q ? '' : 'none';
+
+    const visibleIndices = [];
+    const btns = [...listEl.querySelectorAll('.sh-sel-opt')];
+    for (const btn of btns) {
+      const idx = Number(btn.dataset.shIdx);
+      const entry = shSelectState.items[idx];
+      if (!entry) continue;
+      const score = shSelectFuzzyMatch(q, entry.label, entry.value);
+      const matched = score > 0;
+      btn.hidden = !matched;
+      if (matched && !entry.disabled) visibleIndices.push({ idx, score, isSelected: entry.opt.index === shSelectState.sel.selectedIndex });
+    }
+    // Hide optgroup headers whose options are all filtered out.
+    const groups = [...listEl.querySelectorAll('.sh-sel-grp')];
+    for (const grp of groups) {
+      const gid = grp.dataset.shGrp;
+      const hasVisible = Boolean(listEl.querySelector(`.sh-sel-opt[data-sh-grp="${gid}"]:not([hidden])`));
+      grp.hidden = !hasVisible;
+    }
+    let emptyEl = listEl.querySelector('.sh-sel-empty');
+    if (!visibleIndices.length) {
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.className = 'sh-sel-empty';
+        emptyEl.textContent = '无匹配项';
+        listEl.appendChild(emptyEl);
+      }
+      emptyEl.hidden = false;
+      setShSelectActive(-1, false);
+    } else {
+      if (emptyEl) emptyEl.hidden = true;
+      const curStillVisible = visibleIndices.some(v => v.idx === shSelectState.activeIdx);
+      if (!curStillVisible || q) {
+        // Highlight best-scoring match when actively filtering, or selected item when cleared.
+        if (q) {
+          visibleIndices.sort((a, b) => b.score - a.score || a.idx - b.idx);
+          setShSelectActive(visibleIndices[0].idx, false);
+        } else {
+          const selHit = visibleIndices.find(v => v.isSelected);
+          setShSelectActive(selHit ? selHit.idx : visibleIndices[0].idx, false);
+        }
+      }
+    }
+  }
+
   function ensureShSelectPop() {
     if (shSelectState.pop && shSelectState.pop.isConnected) return shSelectState.pop;
     const pop = document.createElement('div');
@@ -31142,6 +31232,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     pop.setAttribute('role', 'listbox');
     pop.setAttribute('aria-hidden', 'true');
     pop.addEventListener('mousedown', e => {
+      if (e.target.closest?.('.sh-sel-search-clear')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const inp = pop.querySelector('.sh-sel-search');
+        if (inp) {
+          inp.value = '';
+          applyShSelectFilter('');
+          inp.focus();
+        }
+        return;
+      }
+      if (e.target.closest?.('.sh-sel-search-wrap')) {
+        e.stopPropagation();
+        return;
+      }
       const btn = e.target.closest?.('.sh-sel-opt');
       e.preventDefault();
       e.stopPropagation();
@@ -31150,12 +31255,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (Number.isInteger(idx) && idx >= 0) commitShSelectOption(idx);
     });
     pop.addEventListener('click', e => {
+      if (e.target.closest?.('.sh-sel-search-wrap')) {
+        e.stopPropagation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
     });
+    pop.addEventListener('input', e => {
+      const inp = e.target.closest?.('.sh-sel-search');
+      if (!inp) return;
+      e.stopPropagation();
+      applyShSelectFilter(inp.value);
+    });
     pop.addEventListener('mousemove', e => {
       const btn = e.target.closest?.('.sh-sel-opt');
-      if (!btn || btn.disabled) return;
+      if (!btn || btn.disabled || btn.hidden) return;
       const idx = Number(btn.dataset.shIdx);
       if (Number.isInteger(idx) && idx !== shSelectState.activeIdx) setShSelectActive(idx, false);
     });
@@ -31190,7 +31305,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     shSelectState.activeIdx = -1;
     const pop = shSelectState.pop;
     if (pop) {
-      pop.classList.remove('open', 'is-up', 'is-compact');
+      pop.classList.remove('open', 'is-up', 'is-compact', 'has-search');
       pop.setAttribute('aria-hidden', 'true');
     }
     if (refocus && prevSel && prevSel.isConnected) {
@@ -31227,53 +31342,73 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const items = [];
     const htmlParts = [];
-    const renderOpt = opt => {
+    let grpSeq = 0;
+    const renderOpt = (opt, grpId = '') => {
       if (opt.hidden) return;
       const idx = items.length;
       const isSelected = opt.index === sel.selectedIndex;
       const tone = (opt.dataset?.tone || '').trim();
       const sub = (opt.dataset?.sub || '').trim();
       const label = (opt.textContent || '').trim();
-      items.push({ opt, idx, label, disabled: Boolean(opt.disabled) });
+      items.push({ opt, idx, label, value: String(opt.value || ''), disabled: Boolean(opt.disabled) });
       const dotHtml = tone ? `<span class="sh-sel-dot is-${esc(tone)}" aria-hidden="true"></span>` : '';
       const subHtml = sub ? `<span class="sh-sel-sub">${esc(sub)}</span>` : '';
+      const grpAttr = grpId ? ` data-sh-grp="${grpId}"` : '';
       htmlParts.push(
-        `<button type="button" class="sh-sel-opt${isSelected ? ' is-selected' : ''}" role="option" aria-selected="${isSelected ? 'true' : 'false'}" data-sh-idx="${idx}"${opt.disabled ? ' disabled' : ''}>` +
+        `<button type="button" class="sh-sel-opt${isSelected ? ' is-selected' : ''}" role="option" aria-selected="${isSelected ? 'true' : 'false'}" data-sh-idx="${idx}"${grpAttr}${opt.disabled ? ' disabled' : ''}>` +
         `<span class="sh-sel-opt-main">${dotHtml}<span class="sh-sel-lbl">${esc(label)}</span>${subHtml}</span>${SH_SEL_CHK_SVG}</button>`
       );
     };
     for (const child of sel.children) {
       if (child.tagName === 'OPTGROUP') {
         if (child.hidden) continue;
-        if (child.label) htmlParts.push(`<div class="sh-sel-grp">${esc(child.label)}</div>`);
+        const gid = `g${++grpSeq}`;
+        if (child.label) htmlParts.push(`<div class="sh-sel-grp" data-sh-grp="${gid}">${esc(child.label)}</div>`);
         for (const opt of child.children) {
-          if (opt.tagName === 'OPTION') renderOpt(opt);
+          if (opt.tagName === 'OPTION') renderOpt(opt, gid);
         }
       } else if (child.tagName === 'OPTION') {
-        renderOpt(child);
+        renderOpt(child, '');
       }
     }
     if (!items.length) return;
 
     const rect = sel.getBoundingClientRect();
     const isCompact = sel.classList.contains('sb-mini-sel') || sel.classList.contains('dtp-time-sel') || rect.height <= 27;
+    const isSearchable = sel.dataset.searchable !== '0' && (sel.dataset.searchable === '1' || items.length >= 10);
+    const searchPlaceholder = (sel.dataset.searchPlaceholder || '搜索过滤…').trim();
     pop.classList.toggle('is-compact', isCompact);
-    pop.innerHTML = htmlParts.join('');
+    pop.classList.toggle('has-search', isSearchable);
+    if (isSearchable) {
+      pop.innerHTML =
+        `<div class="sh-sel-search-wrap">` +
+          `<svg class="sh-sel-search-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>` +
+          `<input type="text" class="sh-sel-search" placeholder="${esc(searchPlaceholder)}" autocomplete="off" spellcheck="false" />` +
+          `<button type="button" class="sh-sel-search-clear" style="display:none" title="清空" aria-label="清空">✕</button>` +
+        `</div>` +
+        `<div class="sh-sel-list">${htmlParts.join('')}</div>`;
+    } else {
+      pop.innerHTML = htmlParts.join('');
+    }
 
-    const minW = Math.max(Math.round(rect.width), isCompact ? 92 : 156);
+    const minW = Math.max(Math.round(rect.width), isSearchable ? 210 : (isCompact ? 92 : 156));
     const maxW = Math.min(480, window.innerWidth - 16);
     pop.style.minWidth = `${minW}px`;
     pop.style.maxWidth = `${maxW}px`;
     pop.style.width = '';
+    pop.style.maxHeight = 'none';
     pop.style.visibility = 'hidden';
     pop.classList.add('open');
 
     const popW = Math.min(Math.max(pop.offsetWidth, minW), maxW);
-    const naturalH = pop.scrollHeight + 2;
+    const searchWrapEl = isSearchable ? pop.querySelector('.sh-sel-search-wrap') : null;
+    const listWrapEl = isSearchable ? pop.querySelector('.sh-sel-list') : null;
+    const naturalH = (isSearchable && listWrapEl ? ((searchWrapEl?.offsetHeight || 0) + listWrapEl.scrollHeight) : pop.scrollHeight) + 2;
     const spaceBelow = window.innerHeight - rect.bottom - 10;
     const spaceAbove = rect.top - 10;
-    const openUp = spaceBelow < Math.min(naturalH, 240) && spaceAbove > spaceBelow;
-    const maxAvailH = Math.max(100, Math.min(304, Math.floor((openUp ? spaceAbove : spaceBelow) - 4)));
+    const openUp = spaceBelow < Math.min(naturalH, isSearchable ? 280 : 240) && spaceAbove > spaceBelow;
+    const capH = isSearchable ? 356 : 304;
+    const maxAvailH = Math.max(120, Math.min(capH, Math.floor((openUp ? spaceAbove : spaceBelow) - 4)));
     pop.style.maxHeight = `${maxAvailH}px`;
     const finalH = Math.min(naturalH, maxAvailH);
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8));
@@ -31297,19 +31432,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const selBtn = pop.querySelector(`.sh-sel-opt[data-sh-idx="${initIdx}"]`);
       if (selBtn) selBtn.scrollIntoView({ block: 'center' });
     }
+    if (isSearchable) {
+      const searchInp = pop.querySelector('.sh-sel-search');
+      if (searchInp) {
+        try { searchInp.focus({ preventScroll: true }); } catch {}
+      }
+    }
   }
 
   function moveShSelectActive(delta) {
+    const pop = shSelectState.pop;
     const items = shSelectState.items;
-    if (!items.length) return;
-    let idx = shSelectState.activeIdx;
-    for (let step = 0; step < items.length; step++) {
-      idx = (idx + delta + items.length) % items.length;
-      if (!items[idx].disabled) {
-        setShSelectActive(idx, true);
-        return;
-      }
-    }
+    if (!pop || !items.length) return;
+    const visibleIds = [...pop.querySelectorAll('.sh-sel-opt:not([hidden]):not(:disabled)')]
+      .map(b => Number(b.dataset.shIdx))
+      .filter(n => Number.isInteger(n) && n >= 0);
+    if (!visibleIds.length) return;
+    const curPos = visibleIds.indexOf(shSelectState.activeIdx);
+    const nextPos = curPos < 0
+      ? (delta > 0 ? 0 : visibleIds.length - 1)
+      : (curPos + delta + visibleIds.length) % visibleIds.length;
+    setShSelectActive(visibleIds[nextPos], true);
   }
 
   document.addEventListener('mousedown', e => {
@@ -31328,6 +31471,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   document.addEventListener('keydown', e => {
     if (shSelectState.sel) {
+      const inSearch = Boolean(e.target?.classList?.contains?.('sh-sel-search'));
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -31346,6 +31490,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         moveShSelectActive(-1);
         return;
       }
+      if (e.key === 'Enter') {
+        if (e.isComposing) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (shSelectState.activeIdx >= 0) commitShSelectOption(shSelectState.activeIdx);
+        else closeShSelect(true);
+        return;
+      }
+      if (e.key === 'Tab') {
+        closeShSelect(false);
+        return;
+      }
+      if (inSearch) {
+        return;
+      }
       if (e.key === 'Home') {
         e.preventDefault();
         e.stopPropagation();
@@ -31361,15 +31520,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         return;
       }
-      if (e.key === 'Enter' || e.key === ' ') {
+      if (e.key === ' ') {
         e.preventDefault();
         e.stopPropagation();
         if (shSelectState.activeIdx >= 0) commitShSelectOption(shSelectState.activeIdx);
         else closeShSelect(true);
-        return;
-      }
-      if (e.key === 'Tab') {
-        closeShSelect(false);
         return;
       }
       if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {

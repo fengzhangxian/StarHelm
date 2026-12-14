@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -12,7 +13,12 @@ import (
 	"starhelm/internal/domain"
 )
 
-const defaultSplitMaxConcurrency = 3
+const (
+	defaultSplitMaxConcurrency = 3
+	splitJobsPersistKey        = "split_jobs_v1"
+	splitJobsPersistMaxCount   = 60
+	splitJobsPersistMaxAge     = 14 * 24 * time.Hour
+)
 
 type splitJobEntry struct {
 	job          domain.SplitJob
@@ -33,16 +39,159 @@ type splitJobManager struct {
 	seq   uint64
 	sem   chan struct{}
 
+	persistMu        sync.Mutex
+	persistGen       uint64
+	lastPersistedGen uint64
+
 	// Optional test hooks (nil in production).
 	proposalFn func(ctx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error)
 	applyFn    func(ctx context.Context, parentTaskID string, items []domain.SubtaskSplitItem) (domain.ApplyTaskSplitResult, error)
 }
 
 func newSplitJobManager(sched *Scheduler) *splitJobManager {
-	return &splitJobManager{
+	m := &splitJobManager{
 		sched: sched,
 		jobs:  make(map[string]*splitJobEntry),
 		sem:   make(chan struct{}, defaultSplitMaxConcurrency),
+	}
+	m.loadPersisted()
+	return m
+}
+
+func compactSplitJobForPersist(j domain.SplitJob) domain.SplitJob {
+	cp := cloneSplitJob(j)
+	// Strip bulky static Yunxiao member/sprint catalogs from historical round snapshots;
+	// the top-level cp.Proposal keeps them for immediate review after restart.
+	for i := range cp.History {
+		if cp.History[i].Proposal != nil {
+			cp.History[i].Proposal.Members = nil
+			cp.History[i].Proposal.Sprints = nil
+			cp.History[i].Proposal.Versions = nil
+			cp.History[i].Proposal.WorkitemTypes = nil
+			cp.History[i].Proposal.YunxiaoProjects = nil
+		}
+	}
+	return cp
+}
+
+func (m *splitJobManager) snapshotForPersistLocked() (uint64, []domain.SplitJob) {
+	m.persistGen++
+	gen := m.persistGen
+	if len(m.jobs) == 0 {
+		return gen, []domain.SplitJob{}
+	}
+	now := time.Now().UTC()
+	out := make([]domain.SplitJob, 0, len(m.jobs))
+	for _, e := range m.jobs {
+		j := e.job
+		isTerminal := j.Status == domain.SplitJobDone || j.Status == domain.SplitJobFailed || j.Status == domain.SplitJobCancelled
+		if isTerminal && !j.UpdatedAt.IsZero() && now.Sub(j.UpdatedAt) > splitJobsPersistMaxAge {
+			continue
+		}
+		out = append(out, compactSplitJobForPersist(j))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		// Always prioritize ready/active jobs over terminal ones when capping total persisted rows.
+		iActive := out[i].Status == domain.SplitJobReady || isSplitJobRunningStatus(out[i].Status)
+		jActive := out[j].Status == domain.SplitJobReady || isSplitJobRunningStatus(out[j].Status)
+		if iActive != jActive {
+			return iActive
+		}
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
+	if len(out) > splitJobsPersistMaxCount {
+		out = out[:splitJobsPersistMaxCount]
+	}
+	return gen, out
+}
+
+func (m *splitJobManager) savePersisted(gen uint64, list []domain.SplitJob) {
+	if m == nil || m.sched == nil || m.sched.store == nil {
+		return
+	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	if gen < m.lastPersistedGen {
+		return
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.sched.store.SetKV(ctx, splitJobsPersistKey, string(raw)); err == nil {
+		m.lastPersistedGen = gen
+	}
+}
+
+func (m *splitJobManager) loadPersisted() {
+	if m == nil || m.sched == nil || m.sched.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	raw, err := m.sched.store.GetKV(ctx, splitJobsPersistKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var saved []domain.SplitJob
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	changed := false
+	m.mu.Lock()
+	for _, j := range saved {
+		id := strings.TrimSpace(j.TaskID)
+		if id == "" {
+			continue
+		}
+		isTerminal := j.Status == domain.SplitJobDone || j.Status == domain.SplitJobFailed || j.Status == domain.SplitJobCancelled
+		if isTerminal && !j.UpdatedAt.IsZero() && now.Sub(j.UpdatedAt) > splitJobsPersistMaxAge {
+			changed = true
+			continue
+		}
+		// Recover any jobs that were mid-flight when the previous process exited.
+		switch j.Status {
+		case domain.SplitJobQueued, domain.SplitJobPreparing, domain.SplitJobAnalyzing:
+			changed = true
+			j.UpdatedAt = now
+			j.FinishedAt = &now
+			hasDraft := len(j.DraftItems) > 0 || (j.Proposal != nil && len(j.Proposal.Items) > 0)
+			if hasDraft {
+				if len(j.DraftItems) == 0 && j.Proposal != nil {
+					j.DraftItems = cloneSplitItems(j.Proposal.Items)
+				}
+				j.Status = domain.SplitJobReady
+				j.Stage = fmt.Sprintf("重启后已恢复上一轮方案（%d 条子任务）", len(j.DraftItems))
+				j.Notice = "上次拆单因应用重启中断，已保留上一轮可审阅方案"
+			} else {
+				j.Status = domain.SplitJobFailed
+				j.Stage = "因应用重启中断，可点击重试"
+				j.Error = "上次拆单进行中应用被重启，点击重试可继续"
+			}
+		case domain.SplitJobApplying:
+			changed = true
+			j.UpdatedAt = now
+			j.FinishedAt = &now
+			j.Status = domain.SplitJobReady
+			j.Stage = "建单因重启中断，请核对后重试"
+			j.Notice = "上次建单提交过程中应用被重启，建议核对已有子单后再提交"
+		}
+		m.jobs[id] = &splitJobEntry{job: j}
+	}
+	var gen uint64
+	var toSave []domain.SplitJob
+	if changed {
+		gen, toSave = m.snapshotForPersistLocked()
+	}
+	m.mu.Unlock()
+	if changed {
+		m.savePersisted(gen, toSave)
 	}
 }
 
@@ -261,11 +410,13 @@ func (s *Scheduler) splitParentCtx() context.Context {
 
 func (m *splitJobManager) emitChangedLocked(taskID string, reason ...string) {
 	summaries := m.summariesLocked()
+	persistGen, persistList := m.snapshotForPersistLocked()
 	r := ""
 	if len(reason) > 0 {
 		r = reason[0]
 	}
 	m.mu.Unlock()
+	m.savePersisted(persistGen, persistList)
 	payload := map[string]any{
 		"taskId": taskID,
 		"jobs":   summaries,

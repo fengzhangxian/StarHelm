@@ -144,8 +144,8 @@ func NormalizeSplitMemberProfiles(in []SplitMemberProfile) []SplitMemberProfile 
 		if r := []rune(name); len(r) > 32 {
 			name = string(r[:32])
 		}
-		if r := []rune(resp); len(r) > 240 {
-			resp = string(r[:240])
+		if r := []rune(resp); len(r) > 400 {
+			resp = string(r[:400])
 		}
 		var roles []string
 		seenRole := map[string]bool{}

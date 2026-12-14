@@ -4549,6 +4549,77 @@ body.is-modal-resizing * {
   animation-name: shSelPopUp;
   transform-origin: bottom center;
 }
+.sh-sel-pop.has-search {
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.sh-sel-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--surf-modal, rgb(28, 32, 42)) 94%, transparent);
+}
+.sh-sel-search-ico {
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.sh-sel-search {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: calc(12px * var(--font-scale, 1));
+  line-height: 1.4;
+  padding: 1px 0;
+}
+.sh-sel-search::placeholder {
+  color: var(--text-3);
+}
+.sh-sel-search-clear {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.sh-sel-search-clear:hover {
+  color: var(--text-1);
+  background: var(--hover-rgba);
+}
+.sh-sel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  flex: 1;
+  min-height: 0;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.sh-sel-list::-webkit-scrollbar { width: 6px; }
+.sh-sel-list::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.26); border-radius: 4px; }
+.sh-sel-list::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.44); }
+.sh-sel-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-3);
+}
 .sh-sel-pop::-webkit-scrollbar { width: 6px; }
 .sh-sel-pop::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.26); border-radius: 4px; }
 .sh-sel-pop::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.44); }
@@ -4607,6 +4678,9 @@ body.is-modal-resizing * {
   background: rgba(255, 255, 255, 0.95);
   border-color: rgba(15, 23, 42, 0.12);
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+[data-mode="light"] .sh-sel-search-wrap {
+  background: rgba(248, 250, 252, 0.96);
 }
 [data-mode="light"] .sh-sel-opt.is-selected.is-active,
 [data-mode="light"] .sh-sel-opt.is-selected:hover:not(:disabled) {

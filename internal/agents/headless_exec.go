@@ -533,30 +533,71 @@ func RunHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec) (string, error)
 	}
 }
 
+// resolveDirectWindowsCLI bypasses slow/console-prone .CMD shims on Windows when the underlying
+// native binary or bundled node.exe + index.js entrypoint is present on disk.
+func resolveDirectWindowsCLI(stationID domain.StationID, exePath string, args []string) (string, []string, []string) {
+	exe := strings.TrimSpace(exePath)
+	if runtime.GOOS != "windows" || exe == "" {
+		return exe, args, nil
+	}
+	low := strings.ToLower(exe)
+	if stationID == domain.StationClaude && strings.HasSuffix(low, ".cmd") {
+		cand := filepath.Join(filepath.Dir(exe), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand, args, nil
+		}
+	}
+	if stationID == domain.StationCursor {
+		if strings.HasSuffix(low, ".cmd") {
+			// Cursor agent.CMD wraps versions\<latest>\index.js via PowerShell; invoke bundled node.exe directly.
+			versionsDir := filepath.Join(filepath.Dir(exe), "versions")
+			if entries, err := os.ReadDir(versionsDir); err == nil && len(entries) > 0 {
+				var names []string
+				for _, e := range entries {
+					if e.IsDir() {
+						names = append(names, e.Name())
+					}
+				}
+				sort.Strings(names)
+				for i := len(names) - 1; i >= 0; i-- {
+					idxJS := filepath.Join(versionsDir, names[i], "index.js")
+					if fi, err := os.Stat(idxJS); err == nil && !fi.IsDir() {
+						exe = idxJS
+						low = strings.ToLower(exe)
+						break
+					}
+				}
+			}
+		}
+		if strings.HasSuffix(low, ".js") {
+			nodeExe := filepath.Join(filepath.Dir(exe), "node.exe")
+			if _, err := os.Stat(nodeExe); err != nil {
+				if found, err2 := exec.LookPath("node"); err2 == nil {
+					nodeExe = found
+				}
+			}
+			var extraEnv []string
+			if local := os.Getenv("LOCALAPPDATA"); local != "" {
+				extraEnv = append(os.Environ(), "NODE_COMPILE_CACHE="+filepath.Join(local, "cursor-compile-cache"))
+			}
+			return nodeExe, append([]string{exe}, args...), extraEnv
+		}
+	}
+	return exe, args, nil
+}
+
 func runClaudeHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
 	args, validWorkDir := BuildClaudeHeadlessArgs(spec, false)
-	cmd := exec.CommandContext(ctx, spec.ExecutablePath, args...)
-	if validWorkDir != "" {
-		cmd.Dir = validWorkDir
-	}
-	cmd.Stdin = strings.NewReader(prompt)
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.Output()
+	runExe, runArgs, _ := resolveDirectWindowsCLI(domain.StationClaude, spec.ExecutablePath, args)
+	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, runExe, runArgs, validWorkDir, nil, prompt)
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		return strings.TrimSpace(string(out)), nil
 	}
-	errLow := strings.ToLower(stderrBuf.String())
+	errLow := strings.ToLower(string(stderrBytes))
 	if err != nil && (strings.Contains(errLow, "unknown option") || strings.Contains(errLow, "unrecognized")) && !strings.Contains(errLow, "unrecognized_model") {
 		legacyArgs, _ := BuildClaudeHeadlessArgs(spec, true)
-		legacy := exec.CommandContext(ctx, spec.ExecutablePath, legacyArgs...)
-		if validWorkDir != "" {
-			legacy.Dir = validWorkDir
-		}
-		legacy.Stdin = strings.NewReader(prompt)
-		sysutil.ConfigureCmdLifecycle(legacy)
-		out2, err2 := legacy.Output()
+		lExe, lArgs, _ := resolveDirectWindowsCLI(domain.StationClaude, spec.ExecutablePath, legacyArgs)
+		out2, _, err2 := sysutil.RunHiddenProcess(ctx, lExe, lArgs, validWorkDir, nil, prompt)
 		if err2 == nil && strings.TrimSpace(string(out2)) != "" {
 			return strings.TrimSpace(string(out2)), nil
 		}
@@ -565,7 +606,7 @@ func runClaudeHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt st
 		}
 	}
 	if err != nil {
-		if msg := ExtractConciseCLIError(stderrBuf.String()); msg != "" {
+		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
 		}
 		return "", err
@@ -575,30 +616,15 @@ func runClaudeHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt st
 
 func runCodexHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
 	args, validWorkDir := BuildCodexHeadlessArgs(spec, false)
-	cmd := exec.CommandContext(ctx, spec.ExecutablePath, args...)
-	if validWorkDir != "" {
-		cmd.Dir = validWorkDir
-	}
-	cmd.Env = CodexSandboxSafeEnv()
-	cmd.Stdin = strings.NewReader(prompt)
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.Output()
+	env := CodexSandboxSafeEnv()
+	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, validWorkDir, env, prompt)
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		return strings.TrimSpace(string(out)), nil
 	}
-	errLow := strings.ToLower(stderrBuf.String())
+	errLow := strings.ToLower(string(stderrBytes))
 	if err != nil && ctx.Err() == nil && (strings.Contains(errLow, "ephemeral") || strings.Contains(errLow, "unexpected argument") || strings.Contains(errLow, "unknown option") || strings.Contains(errLow, "unknown field")) {
 		legacyArgs, _ := BuildCodexHeadlessArgs(spec, true)
-		cmd2 := exec.CommandContext(ctx, spec.ExecutablePath, legacyArgs...)
-		if validWorkDir != "" {
-			cmd2.Dir = validWorkDir
-		}
-		cmd2.Env = cmd.Env
-		cmd2.Stdin = strings.NewReader(prompt)
-		sysutil.ConfigureCmdLifecycle(cmd2)
-		out2, err2 := cmd2.Output()
+		out2, _, err2 := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, legacyArgs, validWorkDir, env, prompt)
 		if err2 == nil && strings.TrimSpace(string(out2)) != "" {
 			return strings.TrimSpace(string(out2)), nil
 		}
@@ -607,7 +633,7 @@ func runCodexHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt str
 		}
 	}
 	if err != nil {
-		if msg := ExtractConciseCLIError(stderrBuf.String()); msg != "" {
+		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
 		}
 		return "", err
@@ -618,25 +644,20 @@ func runCodexHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt str
 func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
 	payload := FormatAgyStreamInput(prompt)
 	args, validWorkDir := BuildAgyHeadlessArgs(spec)
-	cmd := exec.CommandContext(ctx, spec.ExecutablePath, args...)
+	var runEnv []string
+	runDir := validWorkDir
 	if spec.Mode != HeadlessModePersistent {
 		if isoEnv, isoDir, cleanup := agyIsolatedMCPEnvWithDir(); len(isoEnv) > 0 {
-			cmd.Env = isoEnv
+			runEnv = isoEnv
 			if isoDir != "" {
 				// Run ephemeral agy inside the empty isolated dir so it skips scanning huge repos
 				// and skips loading heavy workspace AGENTS.md / codex-steering rule packs (saving 60-90s).
-				cmd.Dir = isoDir
+				runDir = isoDir
 			}
 			defer cleanup()
 		}
-	} else if validWorkDir != "" {
-		cmd.Dir = validWorkDir
 	}
-	cmd.Stdin = strings.NewReader(payload)
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.Output()
+	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, runDir, runEnv, payload)
 	var finalResp strings.Builder
 	var streamErr string
 	for _, rawLine := range bytes.Split(out, []byte{'\n'}) {
@@ -677,7 +698,7 @@ func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt strin
 		return "", errors.New(streamErr)
 	}
 	if err != nil {
-		if msg := ExtractConciseCLIError(stderrBuf.String()); msg != "" {
+		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
 		}
 		return "", err
@@ -685,7 +706,7 @@ func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt strin
 	if s := strings.TrimSpace(finalResp.String()); s != "" {
 		return s, nil
 	}
-	if msg := ExtractConciseCLIError(stderrBuf.String()); msg != "" {
+	if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 		return "", errors.New(msg)
 	}
 	return "", errors.New("Antigravity 未返回有效响应")
@@ -693,17 +714,10 @@ func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt strin
 
 func runCursorHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
 	args, validWorkDir := BuildCursorHeadlessSingleTurnArgs(spec)
-	cmd := BuildCursorCommand(ctx, spec.ExecutablePath, args...)
-	if validWorkDir != "" {
-		cmd.Dir = validWorkDir
-	}
-	cmd.Stdin = strings.NewReader(prompt)
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.Output()
+	runExe, runArgs, runEnv := resolveDirectWindowsCLI(domain.StationCursor, spec.ExecutablePath, args)
+	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, runExe, runArgs, validWorkDir, runEnv, prompt)
 	if err != nil {
-		if msg := ExtractConciseCLIError(stderrBuf.String()); msg != "" {
+		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
 		}
 		return "", err
@@ -720,7 +734,6 @@ func runDeepSeekHarnessHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, 
 	if m := strings.TrimSpace(ov.DefaultModel); m != "" {
 		args = append(args, "--model", m)
 	}
-	cmd := exec.CommandContext(ctx, spec.ExecutablePath, args...)
 	env := os.Environ()
 	if k := strings.TrimSpace(ov.APIKey); k != "" {
 		env = append(env, "DEEPSEEK_API_KEY="+k)
@@ -731,17 +744,10 @@ func runDeepSeekHarnessHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, 
 	if m := strings.TrimSpace(ov.DefaultModel); m != "" {
 		env = append(env, "DEEPSEEK_MODEL="+m)
 	}
-	cmd.Env = env
-	if wd := resolveHeadlessWorkDir(spec); wd != "" {
-		cmd.Dir = wd
-	}
-	cmd.Stdin = strings.NewReader(prompt)
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.Output()
+	wd := resolveHeadlessWorkDir(spec)
+	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, wd, env, prompt)
 	if err != nil {
-		if msg := ExtractConciseCLIError(stderrBuf.String()); msg != "" {
+		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
 		}
 		return "", err

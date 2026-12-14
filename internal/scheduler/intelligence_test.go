@@ -1747,4 +1747,68 @@ func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
 	if !strings.Contains(pTxt, "严禁写成聊天或喊话语气") {
 		t.Fatalf("expected split prompt to enforce objective Yunxiao work-item wording")
 	}
+	if !strings.Contains(pTxt, "assigneeReason") {
+		t.Fatalf("expected split prompt to request local-only assigneeReason field")
+	}
+}
+
+func TestSplitAssigneeReasonParsedAndExcludedFromYunxiaoDescription(t *testing.T) {
+	cfg := domain.AppSettings{
+		SplitMemberProfiles: []domain.SplitMemberProfile{
+			{ID: "u_self", Name: "冯彰显", Roles: []string{"backend_self"}, Responsibility: "后端统筹与架构把关"},
+			{ID: "u_liang", Name: "梁子实", Roles: []string{"backend_other"}, Responsibility: "主责 community 社区、相似款推荐与 bffoona 分页接口"},
+		},
+	}
+	rawJSON := `{"rationale":"按模块拆给社区后端","items":[{"role":"backend_other","ownerScope":"other","assigneeId":"u_liang","assigneeName":"梁子实","assigneeReason":"分工说明中明确由梁子实主责 community 与 bffoona 相似款接口","title":"服务端-相似款分页接口","description":"新增相似款分页接口并返回游标字段。","acceptance":"分页拉取不重复、边界返回空列表。","rationale":"当前接口缺少相似款分页能力","dependsOnIndex":-1,"workitemCategory":"Task"}]}`
+	prop, ok := intelParseSplitJSONWithCfg("t_1", rawJSON, "requirement", cfg)
+	if !ok || len(prop.Items) != 1 {
+		t.Fatalf("expected 1 parsed item, ok=%v len=%d", ok, len(prop.Items))
+	}
+	if !strings.Contains(prop.Items[0].AssigneeReason, "梁子实主责") {
+		t.Fatalf("expected parsed AssigneeReason, got %q", prop.Items[0].AssigneeReason)
+	}
+	parent := domain.Task{
+		Source:      domain.SourceYunxiao,
+		Title:       "相似款连刷",
+		SourceLabel: "云效 · WTFP-2001",
+		SourceURL:   "https://devops.aliyun.com/org/workitem/2001",
+	}
+	yxDesc := intelResolveYunxiaoSubtaskDescription(parent, prop.Items[0])
+	if strings.Contains(yxDesc, prop.Items[0].AssigneeReason) || strings.Contains(yxDesc, "梁子实") || strings.Contains(yxDesc, "指派依据") {
+		t.Fatalf("Yunxiao description must NEVER contain local-only assigneeReason or member name, got:\n%s", yxDesc)
+	}
+
+	// Deterministic member-profile override must also populate a concise local-only AssigneeReason.
+	prop2 := domain.SubtaskSplitProposal{
+		Mode: "requirement",
+		Items: []domain.SubtaskSplitItem{
+			{
+				Role:         "backend_self",
+				OwnerScope:   "self",
+				AssigneeID:   "u_self",
+				AssigneeName: "冯彰显",
+				Title:        "community 相似款推荐与 bffoona 分页接口",
+				Description:  "在 community 与 bffoona 补齐相似款分页接口",
+			},
+		},
+	}
+	intelEnrichSplitProposal(&prop2, parent, cfg, sources.YunxiaoSplitContext{
+		CanCreate:       true,
+		CurrentUserID:   "u_self",
+		CurrentUserName: "冯彰显",
+		Members: []domain.TaskMemberOption{
+			{ID: "u_self", Name: "冯彰显"},
+			{ID: "u_liang", Name: "梁子实"},
+		},
+	})
+	if prop2.Items[0].AssigneeID != "u_liang" {
+		t.Fatalf("expected colleague override to u_liang, got %q", prop2.Items[0].AssigneeID)
+	}
+	if !strings.Contains(prop2.Items[0].AssigneeReason, "梁子实") {
+		t.Fatalf("expected deterministic override to populate AssigneeReason, got %q", prop2.Items[0].AssigneeReason)
+	}
+	yxDesc2 := intelResolveYunxiaoSubtaskDescription(parent, prop2.Items[0])
+	if strings.Contains(yxDesc2, prop2.Items[0].AssigneeReason) || strings.Contains(yxDesc2, "梁子实") {
+		t.Fatalf("Yunxiao description must NEVER include override AssigneeReason, got:\n%s", yxDesc2)
+	}
 }

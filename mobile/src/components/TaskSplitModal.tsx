@@ -2799,9 +2799,41 @@ function TaskSplitModalInner({
                             </View>
                           )}
 
+                          {it.assigneeReason ? (
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: 6,
+                                paddingHorizontal: 8,
+                                paddingVertical: 5,
+                                borderRadius: 7,
+                                backgroundColor: 'rgba(16, 185, 129, 0.09)',
+                                borderLeftWidth: 2,
+                                borderLeftColor: theme.ok,
+                              }}
+                            >
+                              <View
+                                style={{
+                                  paddingHorizontal: 5,
+                                  paddingVertical: 1.5,
+                                  borderRadius: 999,
+                                  backgroundColor: 'rgba(16, 185, 129, 0.16)',
+                                }}
+                              >
+                                <Text style={{ color: theme.ok, fontSize: 10, fontWeight: '600' }}>
+                                  指派依据 · 仅本地
+                                </Text>
+                              </View>
+                              <Text style={{ color: theme.text2, fontSize: 11.5, lineHeight: 16, flexShrink: 1 }}>
+                                {it.assigneeReason}
+                              </Text>
+                            </View>
+                          ) : null}
                           {it.rationale ? (
                             <Text style={{ color: theme.text3, fontSize: 11.5, lineHeight: 16 }}>
-                              依据：{it.rationale}
+                              拆分依据：{it.rationale}
                             </Text>
                           ) : null}
                           {it.warning ? (
@@ -3862,6 +3894,7 @@ function TaskSplitModalInner({
                 updateItem(picker.idx, {
                   assigneeId: m.id,
                   assigneeName: m.name,
+                  assigneeReason: '',
                   ownerScope: isMe ? 'self' : 'other',
                   createLocalTask: isMe || !(canYX && Boolean(curIt?.createYunxiao)),
                 });
@@ -3883,6 +3916,7 @@ function TaskSplitModalInner({
                           updateItem(picker.idx, {
                             assigneeId: proposal?.currentUserId || '',
                             assigneeName: proposal?.currentUserName || '',
+                            assigneeReason: '',
                             ownerScope: 'self',
                             createLocalTask: true,
                           });
