@@ -2445,9 +2445,10 @@
     return out;
   }
 
-  function formatSplitMarkdownBlock(raw) {
+  function formatSplitMarkdownBlock(raw, listStyle = 'bullet') {
     const text = String(raw || '').replace(/\r\n/g, '\n').trim();
     if (!text) return '';
+    const isOrdered = listStyle === 'ordered';
     const boldLeadLabel = line => {
       const m = line.match(/^(\d{1,2}\.\s+|[-*]\s+)([^：:\n*`\[\]]{2,20})([：:])(.*)$/);
       if (!m) return line;
@@ -2487,22 +2488,35 @@
         const h = chain[i];
         const segEnd = i + 1 < chain.length ? chain[i + 1].markerBeg : line.length;
         const seg = line.slice(h.contentAt, segEnd).trim();
-        if (seg) parts.push(boldLeadLabel(`${h.num}. ${seg}`));
+        if (seg) parts.push(boldLeadLabel(isOrdered ? `${h.num}. ${seg}` : `- ${seg}`));
       }
       return parts.length >= 2 ? parts : null;
     };
     const out = [];
     let inFence = false;
+    let ordSeq = 1;
     for (const rawLine of text.split('\n')) {
       const trimmed = rawLine.trim();
       if (trimmed.startsWith('```')) { inFence = !inFence; out.push(rawLine); continue; }
       if (inFence || !trimmed) { out.push(rawLine); continue; }
+      if (trimmed.startsWith('#')) { ordSeq = 1; out.push(trimmed); continue; }
       const expanded = splitInlineSeq(trimmed);
-      if (expanded) { out.push(...expanded); continue; }
+      if (expanded) { out.push(...expanded); ordSeq += expanded.length; continue; }
+      if (isOrdered) {
+        const lm = trimmed.match(/^(?:\((\d{1,2})\)|（(\d{1,2})）|(\d{1,2})[)）、.]|[-*•·])\s+(.+)$/)
+          || trimmed.match(/^(?:\((\d{1,2})\)|（(\d{1,2})）|(\d{1,2})[)）、])\s*(.+)$/);
+        if (lm) {
+          out.push(boldLeadLabel(`${ordSeq}. ${lm[4].trim()}`));
+          ordSeq++;
+          continue;
+        }
+        out.push(`${ordSeq}. ${trimmed}`);
+        ordSeq++;
+        continue;
+      }
       const nm = trimmed.match(/^(?:\((\d{1,2})\)|（(\d{1,2})）|(\d{1,2})[)）、])\s*(.+)$/);
       if (nm) {
-        const num = nm[1] || nm[2] || nm[3];
-        out.push(boldLeadLabel(`${num}. ${nm[4].trim()}`));
+        out.push(boldLeadLabel(`- ${nm[4].trim()}`));
         continue;
       }
       if (/^(?:\d{1,2}\.\s+|[-*]\s+)/.test(trimmed)) {
@@ -2514,35 +2528,47 @@
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   }
 
+  function getYunxiaoStyleHeadings(cat) {
+    const low = String(cat || '').trim().toLowerCase();
+    if (low === 'req' || low === '需求' || low === '子需求') {
+      return { bgHeading: '### 需求背景与目标', bodyHeading: '### 功能要求', svcLabel: '涉及范围' };
+    }
+    if (low === 'bug' || low === '缺陷' || low === '故障') {
+      return { bgHeading: '### 问题现象与范围', bodyHeading: '### 排查与修复要求', svcLabel: '涉及服务' };
+    }
+    return { bgHeading: '### 背景与范围', bodyHeading: '### 任务要求', svcLabel: '涉及服务' };
+  }
+
   function buildDefaultYunxiaoSubtaskDesc(task, item) {
-    const lines = [];
-    // Only include the "原需求：" source header when the parent itself is a Yunxiao work item;
-    // DingTalk / Dida365 / Local tasks should generate clean standalone Yunxiao descriptions.
+    const st = getYunxiaoStyleHeadings(item?.workitemCategory);
+    const desc = formatSplitMarkdownBlock(item?.description || '', 'bullet');
+    const acc = formatSplitMarkdownBlock(item?.acceptance || '', 'ordered');
+    const metaBullets = [];
     if (task?.source === 'yunxiao') {
       let parentRef = String(task?.title || '').trim();
       let lbl = String(task?.srcLbl || task?.sourceLabel || '').trim();
       if (lbl.startsWith('云效 · ')) lbl = lbl.slice('云效 · '.length).trim();
       if (lbl) parentRef = parentRef ? `${lbl} · ${parentRef}` : lbl;
       const url = String(task?.sourceUrl || '').trim();
-      if (url && parentRef) lines.push(`**原需求**：[${parentRef}](${url})`);
-      else if (parentRef) lines.push(`**原需求**：${parentRef}`);
+      if (url && parentRef) metaBullets.push(`- **关联原需求**：[${parentRef}](${url})`);
+      else if (parentRef) metaBullets.push(`- **关联原需求**：${parentRef}`);
     }
-
-    const desc = formatSplitMarkdownBlock(item?.description || '');
-    const acc = formatSplitMarkdownBlock(item?.acceptance || '');
-    let body = desc;
-    if (acc) {
-      if (body) {
-        if (!body.startsWith('#') && !body.startsWith('**')) {
-          body = `**任务内容**\n\n${body}`;
-        }
-        body = `${body}\n\n**验收要点**\n\n${acc}`;
-      } else {
-        body = `**验收要点**\n\n${acc}`;
-      }
+    const svc = String(item?.serviceName || '').trim();
+    if (svc && !desc.includes(`**${st.svcLabel}**`)) {
+      metaBullets.push(`- **${st.svcLabel}**：${svc}`);
     }
-    if (body) lines.push(body);
-    return lines.join('\n\n').trim();
+    const sections = [];
+    const hasCustomBg = desc.startsWith('### 背景') || desc.startsWith('### 需求背景') || desc.startsWith('### 问题现象');
+    if (metaBullets.length && !hasCustomBg) {
+      sections.push(`${st.bgHeading}\n\n${metaBullets.join('\n')}`);
+    }
+    if (desc) {
+      sections.push(desc.startsWith('### ') ? desc : `${st.bodyHeading}\n\n${desc}`);
+    }
+    if (acc && !desc.includes('### 验收标准')) {
+      sections.push(`### 验收标准\n\n${acc}`);
+    }
+    return sections.join('\n\n').trim();
   }
 
   function getEffectiveYunxiaoSubtaskDesc(task, item) {

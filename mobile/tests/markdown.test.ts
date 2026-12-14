@@ -306,8 +306,8 @@ test('AI split helpers match desktop Yunxiao description, cycle detection, and a
   };
   const defDesc = buildDefaultYunxiaoSubtaskDesc(parent, item);
   assert.ok(defDesc.includes('[WTFP-1520 · OONA 推荐流支持灰度开关](https://devops.aliyun.com/projex/req/1520)'));
-  assert.ok(defDesc.includes('**任务内容**\n\n在 Apollo 增加开关并在 recommendFeed 读取'));
-  assert.ok(defDesc.includes('**验收要点**\n\n开关关闭时走默认推荐链路'));
+  assert.ok(defDesc.includes('### 任务要求\n\n在 Apollo 增加开关并在 recommendFeed 读取'));
+  assert.ok(defDesc.includes('### 验收标准\n\n1. 开关关闭时走默认推荐链路'));
   assert.equal(getEffectiveYunxiaoSubtaskDesc(parent, item), defDesc);
   assert.equal(
     getEffectiveYunxiaoSubtaskDesc(parent, { ...item, yunxiaoDescription: '自定义云效正文' }),

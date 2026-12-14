@@ -154,8 +154,10 @@ test('normalizeSplitRoleOptions & splitRoleMeta support custom added/renamed/del
   assert.equal(norm[0].createLocalTask, true);
 });
 
-test('buildDefaultYunxiaoSubtaskDesc formats inline lists with bold headings and omits source header for non-Yunxiao tasks', () => {
+test('buildDefaultYunxiaoSubtaskDesc uses Task/Req/Bug section templates and omits source header for non-Yunxiao tasks', () => {
   const item = {
+    workitemCategory: 'Task' as const,
+    serviceName: 'bffoona',
     description: '1) TD-01：开启原图转存开关。2) TD-07：迁出 11.07 GB 历史原图。',
     acceptance: '1. 新增原图仅写对象存储；2. 老作品读写正常。',
   };
@@ -164,10 +166,10 @@ test('buildDefaultYunxiaoSubtaskDesc formats inline lists with bold headings and
       { title: '原需求标题', srcLbl: '钉钉 · 单聊', sourceUrl: 'https://example.com', source: src },
       item,
     );
-    assert.equal(md.includes('原需求'), false, `${src} should omit source header`);
+    assert.equal(md.includes('关联原需求'), false, `${src} should omit source header`);
     assert.equal(
       md,
-      '**任务内容**\n\n1. **TD-01**：开启原图转存开关。\n2. **TD-07**：迁出 11.07 GB 历史原图。\n\n**验收要点**\n\n1. 新增原图仅写对象存储；\n2. 老作品读写正常。',
+      '### 背景与范围\n\n- **涉及服务**：bffoona\n\n### 任务要求\n\n- **TD-01**：开启原图转存开关。\n- **TD-07**：迁出 11.07 GB 历史原图。\n\n### 验收标准\n\n1. 新增原图仅写对象存储；\n2. 老作品读写正常。',
     );
   }
   const yxMd = buildDefaultYunxiaoSubtaskDesc(
@@ -180,9 +182,19 @@ test('buildDefaultYunxiaoSubtaskDesc formats inline lists with bold headings and
     item,
   );
   assert.equal(
-    yxMd.startsWith('**原需求**：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)'),
+    yxMd.startsWith('### 背景与范围\n\n- **关联原需求**：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)'),
     true,
   );
+  const reqMd = buildDefaultYunxiaoSubtaskDesc(
+    { title: '需求', srcLbl: '', sourceUrl: '', source: 'local' },
+    { workitemCategory: 'Req', serviceName: '管理后台', description: '- 列表筛选：新增筛选框', acceptance: '筛选生效' },
+  );
+  assert.equal(reqMd.includes('### 需求背景与目标') && reqMd.includes('### 功能要求'), true);
+  const bugMd = buildDefaultYunxiaoSubtaskDesc(
+    { title: '缺陷', srcLbl: '', sourceUrl: '', source: 'local' },
+    { workitemCategory: 'Bug', serviceName: 'bffoona', description: '- 问题定位：查日志', acceptance: '恢复正常' },
+  );
+  assert.equal(bugMd.includes('### 问题现象与范围') && bugMd.includes('### 排查与修复要求'), true);
 });
 
 test('normalizeProposalItems & normalizeApplySplitItems preserve subtask attachments', () => {

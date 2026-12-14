@@ -264,7 +264,7 @@ func TestNonYunxiaoSplitOmitsSourceHeaderAndCarriesOriginalAttachments(t *testin
 		Title:       "图片去 Base64",
 	}
 	yxMd := intelBuildYunxiaoSubtaskMarkdown(yxParent, domain.SubtaskSplitItem{}, "重构上传接口")
-	if !strings.Contains(yxMd, "**原需求**：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)") {
+	if !strings.Contains(yxMd, "- **关联原需求**：[WTFP-1755 · 图片去 Base64](https://devops.aliyun.com/projex/project/p1/workitem/w1)") {
 		t.Fatalf("expected Yunxiao source header preserved, got %q", yxMd)
 	}
 

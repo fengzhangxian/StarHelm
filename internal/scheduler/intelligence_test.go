@@ -1708,8 +1708,8 @@ func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
 	if strings.Contains(md, "拆分依据") || strings.Contains(md, "协作角色") {
 		t.Fatalf("split subtask markdown should not include stiff 拆分依据/协作角色 headers, got:\n%s", md)
 	}
-	if !strings.Contains(md, "**原需求**：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)") {
-		t.Fatalf("expected concise bold 原需求 link, got:\n%s", md)
+	if !strings.Contains(md, "### 背景与范围\n\n- **关联原需求**：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)") {
+		t.Fatalf("expected structured 背景与范围 header with 关联原需求 link, got:\n%s", md)
 	}
 	// Verify cross-device parent serial extraction still matches BOTH new and legacy formats.
 	if m := smartParentRefDescRe.FindStringSubmatch(md); len(m) < 2 || m[1] != "WTFP-1528" {
@@ -1719,20 +1719,41 @@ func TestSplitSubtaskMarkdownCleanNaturalCopy(t *testing.T) {
 		t.Fatalf("smartParentRefDescRe failed to match legacy markdown format: %v", m)
 	}
 
-	// Default resolution matches auto-built markdown with clean headings, line breaks, and bolded labels.
-	itemWithDesc := domain.SubtaskSplitItem{
-		Description: "1) TD-01：开启设计原图转存对象存储（S3）开关。2) TD-07：编写迁移脚本迁出 11.07 GB 历史设计原图。",
-		Acceptance:  "1. 新增设计原图仅写入对象存储；2. 存量原图全部迁出且老作品读写正常。",
+	// Default resolution applies Task / Req / Bug category templates with bullet body & numbered acceptance.
+	taskItem := domain.SubtaskSplitItem{
+		WorkitemCategory: "Task",
+		ServiceName:      "bffoona",
+		Description:      "1) TD-01：开启设计原图转存对象存储（S3）开关。2) TD-07：编写迁移脚本迁出 11.07 GB 历史设计原图。",
+		Acceptance:       "1. 新增设计原图仅写入对象存储；2. 存量原图全部迁出且老作品读写正常。",
 	}
-	autoResolved := intelResolveYunxiaoSubtaskDescription(parent, itemWithDesc)
-	if !strings.Contains(autoResolved, "**原需求**：[WTFP-1528 · 作品质量分层筛选]") ||
-		!strings.Contains(autoResolved, "**任务内容**\n\n1. **TD-01**：开启设计原图转存对象存储（S3）开关。\n2. **TD-07**：编写迁移脚本迁出 11.07 GB 历史设计原图。") ||
-		!strings.Contains(autoResolved, "**验收要点**\n\n1. 新增设计原图仅写入对象存储；\n2. 存量原图全部迁出且老作品读写正常。") {
-		t.Fatalf("unexpected auto resolved Yunxiao description:\n%s", autoResolved)
+	autoResolved := intelResolveYunxiaoSubtaskDescription(parent, taskItem)
+	if !strings.Contains(autoResolved, "### 背景与范围\n\n- **关联原需求**：[WTFP-1528 · 作品质量分层筛选]") ||
+		!strings.Contains(autoResolved, "- **涉及服务**：bffoona") ||
+		!strings.Contains(autoResolved, "### 任务要求\n\n- **TD-01**：开启设计原图转存对象存储（S3）开关。\n- **TD-07**：编写迁移脚本迁出 11.07 GB 历史设计原图。") ||
+		!strings.Contains(autoResolved, "### 验收标准\n\n1. 新增设计原图仅写入对象存储；\n2. 存量原图全部迁出且老作品读写正常。") {
+		t.Fatalf("unexpected auto resolved Task Yunxiao description:\n%s", autoResolved)
 	}
-	itemWithDesc.YunxiaoDescription = "原需求：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)\n\n自定义云效正文内容。"
-	customResolved := intelResolveYunxiaoSubtaskDescription(parent, itemWithDesc)
-	if customResolved != itemWithDesc.YunxiaoDescription {
+	reqResolved := intelResolveYunxiaoSubtaskDescription(parent, domain.SubtaskSplitItem{
+		WorkitemCategory: "Req",
+		ServiceName:      "管理后台",
+		Description:      "- 话题筛选：支持按名称与 ID 过滤。",
+		Acceptance:       "刷新页面后筛选条件保持生效",
+	})
+	if !strings.Contains(reqResolved, "### 需求背景与目标") || !strings.Contains(reqResolved, "### 功能要求") || !strings.Contains(reqResolved, "### 验收标准\n\n1. 刷新页面后筛选条件保持生效") {
+		t.Fatalf("unexpected Req Yunxiao description:\n%s", reqResolved)
+	}
+	bugResolved := intelResolveYunxiaoSubtaskDescription(parent, domain.SubtaskSplitItem{
+		WorkitemCategory: "Bug",
+		ServiceName:      "bffoona",
+		Description:      "- 问题定位：核对预览接口 500 日志。",
+		Acceptance:       "接口成功率恢复 100%",
+	})
+	if !strings.Contains(bugResolved, "### 问题现象与范围") || !strings.Contains(bugResolved, "### 排查与修复要求") || !strings.Contains(bugResolved, "### 验收标准\n\n1. 接口成功率恢复 100%") {
+		t.Fatalf("unexpected Bug Yunxiao description:\n%s", bugResolved)
+	}
+	taskItem.YunxiaoDescription = "原需求：[WTFP-1528 · 作品质量分层筛选](https://devops.aliyun.com/org/workitem/1528)\n\n自定义云效正文内容。"
+	customResolved := intelResolveYunxiaoSubtaskDescription(parent, taskItem)
+	if customResolved != taskItem.YunxiaoDescription {
 		t.Fatalf("expected custom YunxiaoDescription verbatim, got:\n%s", customResolved)
 	}
 

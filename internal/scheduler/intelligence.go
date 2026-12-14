@@ -4557,7 +4557,11 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString(fmt.Sprintf("\n【当前单据范围边界（最高约束：上游拆转的服务端/云侧单，严禁反向拆出 APP/客户端子单）】\n- 检测到当前单据本身已经是其他端（如 App/客户端）从原需求拆出并转交给服务端/云侧承接的专项单（%s），App/客户端开发由上游团队独立负责。\n- 本次拆解**仅限服务端/云侧内部研发分工**（例如后端各模块、管理后台、算法支持等），**严禁再次拆出 `app`（APP/移动端/iOS/Android/客户端）子任务**；原文中提到的 App/客户端/老版本兼容仅作为接口契约与联调约束，不要反向给 App 建单。\n\n", serverScopeReason))
 	}
 	b.WriteString("6. 同一人负责的紧密耦合后端工作默认合为 1 条，除非涉及明显不同的服务模块或需要分阶段交付。\n")
-	b.WriteString("7. 云效工单写法与排版规范（必须遵守）：`title`、`description`、`acceptance` 会直接同步创建为云效子任务单，必须使用客观、干脆、专业的工作项描述。严禁写成聊天或喊话语气——不要出现同事人名（如「请某某这边」「麻烦某某」），不要出现第一/第二人称指派或承诺（如「我会…」「我这边…」「由你负责」「和你们联调」「辛苦配合」），也不要把 `assigneeReason` / `rationale`、成员分工理由或「拆分依据」「为了支撑…」「赋能」「闭环」等套话写进 `description` / `acceptance`。排版要工整舒适、一眼可读：\n   - `description` 包含多项改动或步骤时，必须用 `\\n` 逐条换行写成 Markdown 列表（如 `1. **模块/编号**：具体改动...\\n2. **模块/编号**：...` 或 `- **要点**：...`），**严禁把 `1) ... 2) ...` 或 `1. ...；2. ...` 挤在同一行**；接口路径、服务名、字段名可用反引号 `` ` `` 标出。\n   - `acceptance` 有多条验收标准时，必须逐条换行写成 `1. ...\\n2. ...` 列表，每条占一行。\n")
+	b.WriteString("7. 云效工单写法与三类排版风格（必须遵守）：`title`、`description`、`acceptance` 会直接同步创建为云效子任务单，必须使用客观、干脆、专业的工作项描述。严禁写成聊天或喊话语气——不要出现同事人名（如「请某某这边」「麻烦某某」），不要出现第一/第二人称指派或承诺（如「我会…」「我这边…」「由你负责」「和你们联调」「辛苦配合」），也不要把 `assigneeReason` / `rationale`、成员分工理由或「拆分依据」「为了支撑…」「赋能」「闭环」等套话写进 `description` / `acceptance`。系统会自动为云效正文套用对应的 `###` 章节结构，请你按 `workitemCategory` 输出对应风格的 `description` 与 `acceptance`（严禁把多项挤在同一行）：\n")
+	b.WriteString("   - **Task（任务 · 默认研发交付）**：`description` 用无序圆点列表逐条换行（`- **要点名**：具体改动、接口/参数/数据口径或灰度兼容说明`），含多个主题/技术债项时先用 `#### 主题小节` 分组再列圆点；`acceptance` 用 `1. ...\\n2. ...` 逐条编号写可核验的验收标准，关键耗时/阈值/单号用 `**加粗**`（如 `**3 秒以内**`、`**WTFP-1755**`）。\n")
+	b.WriteString("   - **Req（需求 · 产品/子需求）**：`description` 先用 1 句交代业务目标，再空一行用 `- **功能模块/规则**：功能范围与边界说明` 逐条列出；`acceptance` 用 `1. ...\\n2. ...` 写业务与交互验收标准。\n")
+	b.WriteString("   - **Bug（缺陷 · 排查/修复）**：`description` 用 `- **问题现象**：...\\n- **排查范围**：核对日志、错误码分布、配置与近期变更...\\n- **修复与兼容**：具体修复、边界兜底与回滚要求` 逐条写清；`acceptance` 用 `1. ...\\n2. ...` 写根因证据、修复验证与回归要点。\n")
+	b.WriteString("   - 统一细节：涉及服务名写入 `serviceName` 字段；服务名/接口路径/配置键可用反引号 `` ` ``；不要在 `description` 里重复写 `### 任务要求` 或 `### 验收标准`（系统会自动包装章节标题）。\n")
 	b.WriteString("8. 依赖关系准确：例如 APP 依赖后端接口时 dependsOnIndex 指向后端下标，后端依赖算法接口时指向算法下标；可并行则为 -1。\n")
 	if inspectCode {
 		if codeMode == "auto" {
@@ -5814,8 +5818,8 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 				}
 			}
 			intelAlignTitlePrefixToRole(it, cfg)
-			it.Description = intelFormatSplitBlockMarkdown(it.Description)
-			it.Acceptance = intelFormatSplitBlockMarkdown(it.Acceptance)
+			it.Description = intelFormatSplitBlockMarkdown(it.Description, "bullet")
+			it.Acceptance = intelFormatSplitBlockMarkdown(it.Acceptance, "ordered")
 		}
 		// In requirement mode with Yunxiao connected, default to creating linked Yunxiao work items;
 		// self-owned items also enter local inbox, while others stay tracked on the parent requirement only!
@@ -5856,7 +5860,7 @@ var (
 	intelServerScopePrefixRe = regexp.MustCompile(`^(?:\s*[【\[（(]\s*(服务端|后端|云侧|云端|后台|管理后台|算法|服务端开发|后端开发)\s*[】\]）)])`)
 	intelBackendPrefixRe     = regexp.MustCompile(`^\s*(?:[【\[（(]\s*(?:后端|服务端|后端开发|服务端开发)\s*[】\]）)]\s*|(?:后端|服务端)\s*[-：:]\s*)`)
 	intelYxSerialTokenRe     = regexp.MustCompile(`\b([A-Z]{2,12}-\d{1,8})\b`)
-	intelOriginSerialRefRe   = regexp.MustCompile(`(?i)(?:\*\*原需求\*\*|原需求|拆自|父需求|上游需求|来源)\s*[：:\s\[]*([A-Z]{2,12}-\d{1,8})`)
+	intelOriginSerialRefRe   = regexp.MustCompile(`(?i)(?:\*{0,2}(?:关联)?原需求\*{0,2}|拆自|父需求|上游需求|来源)\s*[：:\s\[]*([A-Z]{2,12}-\d{1,8})`)
 	intelAppScopePrefixRe    = regexp.MustCompile(`(?i)^(?:\s*[【\[（(]\s*(app|ios|android|客户端|移动端|端侧)\s*[】\]）)])`)
 	intelOriginSplitDescRe   = regexp.MustCompile(`(?i)(?:\*\*原需求\*\*|原需求\s*[：:]|拆自\s*[A-Z]{2,10}-\d+|来源\s*[：:]\s*[A-Z]{2,10}-\d+|\*\*服务端交付\*\*)`)
 	intelMemberIdentRe       = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_-]{1,31}`)
@@ -6291,7 +6295,8 @@ func intelMatchBestMemberProfile(
 }
 
 var (
-	intelLineMarkerNormRe  = regexp.MustCompile(`^\s*(?:\((\d{1,2})\)|（(\d{1,2})）|(\d{1,2})[)）、])\s*(.+)$`)
+	intelLineMarkerNormRe  = regexp.MustCompile(`^\s*(?:\((\d{1,2})\)|（(\d{1,2})）|(\d{1,2})[)）、.]|[-*•·])\s+(.+)$`)
+	intelLineNumOnlyRe     = regexp.MustCompile(`^\s*(?:\((\d{1,2})\)|（(\d{1,2})）|(\d{1,2})[)）、])\s*(.+)$`)
 	intelListItemLabelRe   = regexp.MustCompile(`^(\d{1,2}\.\s+|[-*]\s+)([^：:\n*` + "`" + `\[\]]{2,20})([：:])(.*)$`)
 	intelInlineNumMarkerRe = regexp.MustCompile(`(?:^|[。；;！？!?\s])(?:(\d{1,2})[)）、.]|[\(（](\d{1,2})[\)）])\s*`)
 )
@@ -6299,7 +6304,8 @@ var (
 // intelFormatSplitBlockMarkdown turns single-line walls of inline numbered items
 // (e.g. "1) TD-01：...。2) TD-07：..." or "1. xxx；2. yyy；3. zzz") into clean,
 // multi-line Markdown lists with bolded concise lead-in labels.
-func intelFormatSplitBlockMarkdown(raw string) string {
+// listStyle is "bullet" (for 任务要求/功能要求/排查与修复要求) or "ordered" (for 验收标准).
+func intelFormatSplitBlockMarkdown(raw string, listStyle string) string {
 	text := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
 	if text == "" {
 		return ""
@@ -6307,6 +6313,7 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 	rawLines := strings.Split(text, "\n")
 	outLines := make([]string, 0, len(rawLines)+4)
 	inFence := false
+	isOrdered := listStyle == "ordered"
 
 	boldLeadLabel := func(line string) string {
 		m := intelListItemLabelRe.FindStringSubmatch(line)
@@ -6321,7 +6328,6 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 		if strings.Contains(lowLbl, "http") || strings.Contains(lowLbl, "www.") {
 			return line
 		}
-		// For ASCII ':', require trailing space or non-ASCII text so identifiers like user-sticker:id aren't bolded.
 		if colon == ":" {
 			if rest == "" || (rest[0] != ' ' && rest[0] < 0x80) {
 				return line
@@ -6353,16 +6359,13 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 			if err != nil || n < 1 || n > 20 {
 				continue
 			}
-			// Guard against decimals/versions like "1.4.0" or "11.07 GB" where next char is a digit.
 			if m[1] < len(line) && line[m[1]] >= '0' && line[m[1]] <= '9' {
 				continue
 			}
-			// Find where the marker itself begins (after any leading delimiter char).
 			markerBeg := m[0]
 			if m[2] >= 0 && m[2] > m[0] {
 				markerBeg = m[2]
 			} else if m[4] >= 0 && m[4] > m[0] {
-				// Include opening '(' or '（'
 				prefixSlice := line[m[0]:m[4]]
 				if idx := strings.LastIndexAny(prefixSlice, "(（"); idx >= 0 {
 					markerBeg = m[0] + idx
@@ -6372,7 +6375,6 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 			}
 			hits = append(hits, hit{num: n, matchBeg: m[0], markerBeg: markerBeg, contentAt: m[1]})
 		}
-		// Extract longest sequential chain starting at 1 -> 2 (-> 3 ...).
 		var chain []hit
 		want := 1
 		for _, h := range hits {
@@ -6397,7 +6399,12 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 			if seg == "" {
 				continue
 			}
-			itemLine := fmt.Sprintf("%d. %s", h.num, seg)
+			var itemLine string
+			if isOrdered {
+				itemLine = fmt.Sprintf("%d. %s", h.num, seg)
+			} else {
+				itemLine = "- " + seg
+			}
 			parts = append(parts, boldLeadLabel(itemLine))
 		}
 		if len(parts) < 2 {
@@ -6406,6 +6413,7 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 		return parts
 	}
 
+	ordSeq := 1
 	for _, rawLine := range rawLines {
 		trimmed := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(trimmed, "```") {
@@ -6417,15 +6425,42 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 			outLines = append(outLines, rawLine)
 			continue
 		}
-		if expanded := splitInlineSequential(trimmed); len(expanded) > 0 {
-			outLines = append(outLines, expanded...)
+		if strings.HasPrefix(trimmed, "#") {
+			ordSeq = 1
+			outLines = append(outLines, trimmed)
 			continue
 		}
-		if m := intelLineMarkerNormRe.FindStringSubmatch(trimmed); len(m) == 5 {
-			num := intelFallbackStr(m[1], intelFallbackStr(m[2], m[3]))
+		if expanded := splitInlineSequential(trimmed); len(expanded) > 0 {
+			outLines = append(outLines, expanded...)
+			ordSeq += len(expanded)
+			continue
+		}
+		if isOrdered {
+			if m := intelLineMarkerNormRe.FindStringSubmatch(trimmed); len(m) == 5 {
+				body := strings.TrimSpace(m[4])
+				if body != "" {
+					outLines = append(outLines, boldLeadLabel(fmt.Sprintf("%d. %s", ordSeq, body)))
+					ordSeq++
+					continue
+				}
+			}
+			if m := intelLineNumOnlyRe.FindStringSubmatch(trimmed); len(m) == 5 {
+				body := strings.TrimSpace(m[4])
+				if body != "" {
+					outLines = append(outLines, boldLeadLabel(fmt.Sprintf("%d. %s", ordSeq, body)))
+					ordSeq++
+					continue
+				}
+			}
+			outLines = append(outLines, fmt.Sprintf("%d. %s", ordSeq, trimmed))
+			ordSeq++
+			continue
+		}
+		// Bullet style for description body
+		if m := intelLineNumOnlyRe.FindStringSubmatch(trimmed); len(m) == 5 {
 			body := strings.TrimSpace(m[4])
-			if num != "" && body != "" {
-				outLines = append(outLines, boldLeadLabel(fmt.Sprintf("%s. %s", num, body)))
+			if body != "" {
+				outLines = append(outLines, boldLeadLabel("- "+body))
 				continue
 			}
 		}
@@ -6442,29 +6477,85 @@ func intelFormatSplitBlockMarkdown(raw string) string {
 	return res
 }
 
+type intelYunxiaoStyleHeadings struct {
+	bgHeading   string
+	bodyHeading string
+	svcLabel    string
+}
+
+func intelYunxiaoStyleForCategory(cat string) intelYunxiaoStyleHeadings {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case "req", "需求", "子需求":
+		return intelYunxiaoStyleHeadings{
+			bgHeading:   "### 需求背景与目标",
+			bodyHeading: "### 功能要求",
+			svcLabel:    "涉及范围",
+		}
+	case "bug", "缺陷", "故障":
+		return intelYunxiaoStyleHeadings{
+			bgHeading:   "### 问题现象与范围",
+			bodyHeading: "### 排查与修复要求",
+			svcLabel:    "涉及服务",
+		}
+	default:
+		return intelYunxiaoStyleHeadings{
+			bgHeading:   "### 背景与范围",
+			bodyHeading: "### 任务要求",
+			svcLabel:    "涉及服务",
+		}
+	}
+}
+
 func intelResolveYunxiaoSubtaskDescription(parent domain.Task, it domain.SubtaskSplitItem) string {
 	if custom := strings.TrimSpace(it.YunxiaoDescription); custom != "" {
 		return custom
 	}
-	desc := intelFormatSplitBlockMarkdown(it.Description)
-	acc := intelFormatSplitBlockMarkdown(it.Acceptance)
-	fullDesc := desc
-	if acc != "" {
-		if fullDesc != "" {
-			if !strings.HasPrefix(fullDesc, "#") && !strings.HasPrefix(fullDesc, "**") {
-				fullDesc = "**任务内容**\n\n" + fullDesc
+	st := intelYunxiaoStyleForCategory(it.WorkitemCategory)
+	desc := intelFormatSplitBlockMarkdown(it.Description, "bullet")
+	acc := intelFormatSplitBlockMarkdown(it.Acceptance, "ordered")
+
+	var metaBullets []string
+	if parent.Source == domain.SourceYunxiao {
+		parentRef := strings.TrimSpace(parent.Title)
+		if lbl := strings.TrimSpace(parent.SourceLabel); lbl != "" {
+			lbl = strings.TrimPrefix(lbl, "云效 · ")
+			lbl = strings.TrimSpace(lbl)
+			if lbl != "" {
+				parentRef = lbl + " · " + parentRef
 			}
-			fullDesc += "\n\n**验收要点**\n\n" + acc
-		} else {
-			fullDesc = "**验收要点**\n\n" + acc
+		}
+		if strings.TrimSpace(parent.SourceURL) != "" && parentRef != "" {
+			metaBullets = append(metaBullets, fmt.Sprintf("- **关联原需求**：[%s](%s)", parentRef, strings.TrimSpace(parent.SourceURL)))
+		} else if parentRef != "" {
+			metaBullets = append(metaBullets, fmt.Sprintf("- **关联原需求**：%s", parentRef))
 		}
 	}
-	return intelBuildYunxiaoSubtaskMarkdown(parent, it, fullDesc)
+	if svc := strings.TrimSpace(it.ServiceName); svc != "" && !strings.Contains(desc, "**"+st.svcLabel+"**") {
+		metaBullets = append(metaBullets, fmt.Sprintf("- **%s**：%s", st.svcLabel, svc))
+	}
+
+	var sections []string
+	hasCustomBg := strings.HasPrefix(desc, "### 背景") || strings.HasPrefix(desc, "### 需求背景") || strings.HasPrefix(desc, "### 问题现象")
+	if len(metaBullets) > 0 && !hasCustomBg {
+		sections = append(sections, st.bgHeading+"\n\n"+strings.Join(metaBullets, "\n"))
+	}
+	if desc != "" {
+		if strings.HasPrefix(desc, "### ") {
+			sections = append(sections, desc)
+		} else {
+			sections = append(sections, st.bodyHeading+"\n\n"+desc)
+		}
+	}
+	if acc != "" && !strings.Contains(desc, "### 验收标准") {
+		sections = append(sections, "### 验收标准\n\n"+acc)
+	}
+	return strings.TrimSpace(strings.Join(sections, "\n\n"))
 }
 
-func intelBuildYunxiaoSubtaskMarkdown(parent domain.Task, _ domain.SubtaskSplitItem, body string) string {
-	var b strings.Builder
-	// Only include the "原需求：" source header when the parent itself is a Yunxiao work item;
+func intelBuildYunxiaoSubtaskMarkdown(parent domain.Task, it domain.SubtaskSplitItem, body string) string {
+	var sections []string
+	st := intelYunxiaoStyleForCategory(it.WorkitemCategory)
+	// Only include the "关联原需求" source header when the parent itself is a Yunxiao work item;
 	// DingTalk / Dida365 / Local tasks should produce clean standalone Yunxiao descriptions.
 	if parent.Source == domain.SourceYunxiao {
 		parentRef := strings.TrimSpace(parent.Title)
@@ -6476,15 +6567,15 @@ func intelBuildYunxiaoSubtaskMarkdown(parent domain.Task, _ domain.SubtaskSplitI
 			}
 		}
 		if strings.TrimSpace(parent.SourceURL) != "" && parentRef != "" {
-			b.WriteString(fmt.Sprintf("**原需求**：[%s](%s)\n\n", parentRef, strings.TrimSpace(parent.SourceURL)))
+			sections = append(sections, fmt.Sprintf("%s\n\n- **关联原需求**：[%s](%s)", st.bgHeading, parentRef, strings.TrimSpace(parent.SourceURL)))
 		} else if parentRef != "" {
-			b.WriteString(fmt.Sprintf("**原需求**：%s\n\n", parentRef))
+			sections = append(sections, fmt.Sprintf("%s\n\n- **关联原需求**：%s", st.bgHeading, parentRef))
 		}
 	}
 	if strings.TrimSpace(body) != "" {
-		b.WriteString(strings.TrimSpace(body))
+		sections = append(sections, strings.TrimSpace(body))
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(strings.Join(sections, "\n\n"))
 }
 
 func intelHeuristicSplitTask(task domain.Task) domain.SubtaskSplitProposal {
