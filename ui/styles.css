@@ -875,7 +875,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 
 .sb-group { display: flex; flex-direction: column; gap: 6px; position: relative; }
 .sb-group-hd {
-  position: sticky; top: 0; z-index: 6;
+  position: sticky; top: 0; z-index: 6; cursor: pointer;
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
   min-height: 28px; padding: 3px 5px; border-radius: 7px;
   border: 1px solid transparent;

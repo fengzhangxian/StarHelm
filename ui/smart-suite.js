@@ -6575,9 +6575,12 @@
       }
       return;
     }
-    const swbToggleGrpBtn = target.closest('[data-sm-swb-toggle-grp]');
+    const swbToggleGrpBtn = target.closest('[data-sm-swb-toggle-grp]')
+      || (!target.closest('.sb-group-acts') && target.closest('.sm-swb-group > .sb-group-hd'));
     if (swbToggleGrpBtn) {
-      const gKey = swbToggleGrpBtn.dataset.smSwbToggleGrp;
+      const gKey = swbToggleGrpBtn.dataset.smSwbToggleGrp
+        || swbToggleGrpBtn.closest('.sm-swb-group')?.dataset?.smSwbGroup
+        || '';
       if (gKey) {
         const wasStuck = Boolean(swbToggleGrpBtn.closest('.sb-group-hd')?.classList?.contains('is-stuck'));
         if (S.splitWbCollapsedGroups.has(gKey)) S.splitWbCollapsedGroups.delete(gKey);
