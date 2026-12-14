@@ -7,15 +7,91 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.1.154)'
         required: true
         type: string
+      force_mobile:
+        description: 'Force build Android & iOS even if mobile/ did not change'
+        required: false
+        default: false
+        type: boolean
+      skip_ios:
+        description: 'Skip iOS IPA build (faster mobile-only Android release)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+      version: ${{ steps.detect.outputs.version }}
+      version_code: ${{ steps.detect.outputs.version_code }}
+      build_android: ${{ steps.detect.outputs.build_android }}
+      build_ios: ${{ steps.detect.outputs.build_ios }}
+    steps:
+      - name: Checkout with tag history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and detect mobile changes
+        id: detect
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ -z "$TAG" || "$TAG" != v* ]]; then TAG="v0.1.0"; fi
+          VER="${TAG#v}"
+          BASE="${VER%%-*}"
+          IFS='.' read -r MAJ MIN PAT <<< "$BASE"
+          MAJ="${MAJ:-0}"; MIN="${MIN:-0}"; PAT="${PAT:-0}"
+          VCODE=$(( MAJ * 1000000 + MIN * 1000 + PAT ))
+          if (( VCODE < 1 )); then VCODE=1; fi
+
+          FORCE_MOBILE="${{ inputs.force_mobile || false }}"
+          SKIP_IOS="${{ inputs.skip_ios || false }}"
+
+          BUILD_MOBILE="false"
+          if [[ "$FORCE_MOBILE" == "true" ]]; then
+            BUILD_MOBILE="true"
+            echo "force_mobile=true -> building mobile apps"
+          else
+            PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
+            if [[ -z "$PREV_TAG" ]]; then
+              BUILD_MOBILE="true"
+              echo "No previous release tag found -> building mobile apps"
+            else
+              CHANGED=$(git diff --name-only "$PREV_TAG" HEAD -- mobile/ scripts/build-ios.sh || true)
+              # Ignore documentation-only edits under mobile/
+              REAL_MOBILE=$(printf '%s\n' "$CHANGED" | grep -Ev '^(mobile/.*\.md)?$' || true)
+              if [[ -n "$REAL_MOBILE" ]]; then
+                BUILD_MOBILE="true"
+                echo "Detected mobile changes since ${PREV_TAG}:"
+                printf '%s\n' "$REAL_MOBILE"
+              else
+                echo "No mobile/ code changes since ${PREV_TAG} -> skipping Android & iOS builds (desktop-only fast release!)"
+              fi
+            fi
+          fi
+
+          BUILD_ANDROID="$BUILD_MOBILE"
+          BUILD_IOS="$BUILD_MOBILE"
+          if [[ "$SKIP_IOS" == "true" ]]; then
+            BUILD_IOS="false"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VCODE" >> "$GITHUB_OUTPUT"
+          echo "build_android=$BUILD_ANDROID" >> "$GITHUB_OUTPUT"
+          echo "build_ios=$BUILD_IOS" >> "$GITHUB_OUTPUT"
+
   build-windows:
+    needs: [detect-changes]
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -30,19 +106,10 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Resolve version
-        id: ver
-        shell: pwsh
-        run: |
-          $tag = "${{ inputs.tag || github.ref_name }}"
-          if ([string]::IsNullOrWhiteSpace($tag) -or -not $tag.StartsWith('v')) { $tag = 'v0.1.0' }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "version=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
-
       - name: Build Windows portable & installer (${{ matrix.arch }})
         shell: pwsh
         run: |
-          pwsh -NoProfile -File scripts/build-windows.ps1 -Version "${{ steps.ver.outputs.version }}" -Arch "${{ matrix.arch }}"
+          pwsh -NoProfile -File scripts/build-windows.ps1 -Version "${{ needs.detect-changes.outputs.version }}" -Arch "${{ matrix.arch }}"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -54,6 +121,7 @@ jobs:
             dist/StarHelm-v*-windows-${{ matrix.arch }}-setup.exe
 
   build-macos:
+    needs: [detect-changes]
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -64,19 +132,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Resolve version
-        id: ver
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ -z "$TAG" || "$TAG" != v* ]]; then TAG="v0.1.0"; fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
       - name: Build macOS DMG & portable (arm64 + amd64)
         run: |
           chmod +x scripts/build-macos.sh
-          bash scripts/build-macos.sh "${{ steps.ver.outputs.version }}" arm64
-          bash scripts/build-macos.sh "${{ steps.ver.outputs.version }}" amd64
+          bash scripts/build-macos.sh "${{ needs.detect-changes.outputs.version }}" arm64
+          bash scripts/build-macos.sh "${{ needs.detect-changes.outputs.version }}" amd64
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -88,6 +148,7 @@ jobs:
             dist/StarHelm-v*-darwin-*-portable.zip
 
   build-relay:
+    needs: [detect-changes]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -98,21 +159,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Resolve version
-        id: ver
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ -z "$TAG" || "$TAG" != v* ]]; then TAG="v0.1.0"; fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
       - name: Test relay & connect bridge
         run: go test ./internal/relay/... ./internal/connectproto/... ./internal/connect/...
 
       - name: Build starhelm-relay multi-platform packages
         run: |
           set -euo pipefail
-          VER="${{ steps.ver.outputs.version }}"
+          VER="${{ needs.detect-changes.outputs.version }}"
           mkdir -p dist/relay-out
           for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64; do
             GOOS="${target%/*}"
@@ -142,7 +195,41 @@ jobs:
             dist/relay-out/starhelm-relay-v*.tar.gz
             dist/relay-out/starhelm-relay-v*.zip
 
+  # Stage 1: Publish Desktop + Relay immediately (~2-3 min) without waiting for mobile builds!
+  publish-desktop-release:
+    needs: [detect-changes, build-windows, build-macos, build-relay]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download desktop & relay artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate desktop SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum StarHelm-* starhelm-relay-* > checksums.txt
+          cat checksums.txt
+
+      - name: Save desktop checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-checksums
+          path: release-assets/checksums.txt
+
+      - name: Publish GitHub Release (Desktop + Relay)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.detect-changes.outputs.tag }}
+          name: StarHelm ${{ needs.detect-changes.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*
+
+  # Stage 2A: Conditional & accelerated Android build (arm64-v8a + Gradle build cache)
   build-mobile-android:
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.build_android == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -161,30 +248,17 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Cache Gradle packages
+      - name: Cache Gradle packages & build cache
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json') }}
+            ~/.android/build-cache
+          key: gradle-arm64-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json') }}
           restore-keys: |
+            gradle-arm64-${{ runner.os }}-
             gradle-${{ runner.os }}-
-
-      - name: Resolve version
-        id: ver
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ -z "$TAG" || "$TAG" != v* ]]; then TAG="v0.1.0"; fi
-          VER="${TAG#v}"
-          BASE="${VER%%-*}"
-          IFS='.' read -r MAJ MIN PAT <<< "$BASE"
-          MAJ="${MAJ:-0}"; MIN="${MIN:-0}"; PAT="${PAT:-0}"
-          VCODE=$(( MAJ * 1000000 + MIN * 1000 + PAT ))
-          if (( VCODE < 1 )); then VCODE=1; fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VCODE" >> "$GITHUB_OUTPUT"
 
       - name: Install & verify mobile app
         working-directory: mobile
@@ -193,13 +267,13 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Expo prebuild & assemble Android release APK
+      - name: Expo prebuild & assemble Android release APK (arm64-v8a)
         working-directory: mobile
         env:
           CI: '1'
           EXPO_NO_TELEMETRY: '1'
-          STARHELM_MOBILE_VERSION: ${{ steps.ver.outputs.version }}
-          STARHELM_ANDROID_VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          STARHELM_MOBILE_VERSION: ${{ needs.detect-changes.outputs.version }}
+          STARHELM_ANDROID_VERSION_CODE: ${{ needs.detect-changes.outputs.version_code }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
@@ -211,7 +285,7 @@ jobs:
           test -f android/app/src/main/assets/mermaid.min.js
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a,x86_64
+          ./gradlew assembleRelease --no-daemon --build-cache -PreactNativeArchitectures=arm64-v8a
           mkdir -p ../../dist/mobile-out
           cp app/build/outputs/apk/release/app-release.apk "../../dist/mobile-out/StarHelm-v${STARHELM_MOBILE_VERSION}-android.apk"
           ls -lh ../../dist/mobile-out
@@ -223,8 +297,10 @@ jobs:
           if-no-files-found: error
           path: dist/mobile-out/StarHelm-v*-android.apk
 
+  # Stage 2B: Conditional & cached iOS build (staggered after build-macos so desktop never queues behind iOS)
   build-mobile-ios:
-    needs: [build-macos]
+    needs: [detect-changes, build-macos]
+    if: needs.detect-changes.outputs.build_ios == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -237,28 +313,16 @@ jobs:
           cache: 'npm'
           cache-dependency-path: mobile/package-lock.json
 
-      - name: Cache CocoaPods
+      - name: Cache CocoaPods & Xcode DerivedData
         uses: actions/cache@v4
         with:
-          path: ~/Library/Caches/CocoaPods
-          key: cocoapods-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json') }}
+          path: |
+            ~/Library/Caches/CocoaPods
+            mobile/ios/build/Build/Intermediates.noindex
+          key: ios-build-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json') }}
           restore-keys: |
+            ios-build-${{ runner.os }}-
             cocoapods-${{ runner.os }}-
-
-      - name: Resolve version
-        id: ver
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ -z "$TAG" || "$TAG" != v* ]]; then TAG="v0.1.0"; fi
-          VER="${TAG#v}"
-          BASE="${VER%%-*}"
-          IFS='.' read -r MAJ MIN PAT <<< "$BASE"
-          MAJ="${MAJ:-0}"; MIN="${MIN:-0}"; PAT="${PAT:-0}"
-          VCODE=$(( MAJ * 1000000 + MIN * 1000 + PAT ))
-          if (( VCODE < 1 )); then VCODE=1; fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "build_number=$VCODE" >> "$GITHUB_OUTPUT"
 
       - name: Install mobile dependencies
         working-directory: mobile
@@ -269,8 +333,8 @@ jobs:
         env:
           CI: '1'
           EXPO_NO_TELEMETRY: '1'
-          STARHELM_MOBILE_VERSION: ${{ steps.ver.outputs.version }}
-          STARHELM_IOS_BUILD_NUMBER: ${{ steps.ver.outputs.build_number }}
+          STARHELM_MOBILE_VERSION: ${{ needs.detect-changes.outputs.version }}
+          STARHELM_IOS_BUILD_NUMBER: ${{ needs.detect-changes.outputs.version_code }}
         run: |
           set -euo pipefail
           npx expo prebuild --platform ios --no-install
@@ -283,7 +347,7 @@ jobs:
         working-directory: mobile
         env:
           CI: '1'
-          STARHELM_MOBILE_VERSION: ${{ steps.ver.outputs.version }}
+          STARHELM_MOBILE_VERSION: ${{ needs.detect-changes.outputs.version }}
           IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
           IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
           IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
@@ -336,6 +400,7 @@ jobs:
               -configuration Release \
               -sdk iphoneos \
               -destination 'generic/platform=iOS' \
+              -derivedDataPath ios/build \
               -archivePath "$RUNNER_TEMP/StarHelm.xcarchive" \
               DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
               archive
@@ -381,26 +446,47 @@ jobs:
           if-no-files-found: error
           path: dist/mobile-out/StarHelm-v*-ios*.ipa
 
-  publish-release:
-    needs: [build-windows, build-macos, build-relay, build-mobile-android, build-mobile-ios]
+  # Stage 2C: Append Android/iOS packages & updated checksums to the already-live GitHub Release
+  publish-mobile-assets:
+    needs: [detect-changes, publish-desktop-release, build-mobile-android, build-mobile-ios]
+    if: always() && needs.publish-desktop-release.result == 'success' && (needs.build-mobile-android.result == 'success' || needs.build-mobile-ios.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download desktop checksums
         uses: actions/download-artifact@v4
         with:
-          path: release-assets
-          merge-multiple: true
+          name: desktop-checksums
+          path: mobile-release-assets
 
-      - name: Generate SHA-256 checksums
-        working-directory: release-assets
+      - name: Download Android APK artifact
+        if: needs.build-mobile-android.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: starhelm-mobile-android
+          path: mobile-release-assets
+
+      - name: Download iOS IPA artifact
+        if: needs.build-mobile-ios.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: starhelm-mobile-ios
+          path: mobile-release-assets
+
+      - name: Update merged SHA-256 checksums
+        working-directory: mobile-release-assets
         run: |
-          sha256sum StarHelm-* starhelm-relay-* > checksums.txt
+          set -euo pipefail
+          shopt -s nullglob
+          MOBILE_FILES=(StarHelm-v*-android.apk StarHelm-v*-ios*.ipa)
+          if (( ${#MOBILE_FILES[@]} > 0 )); then
+            sha256sum "${MOBILE_FILES[@]}" >> checksums.txt
+          fi
+          sort -u -k2,2 checksums.txt -o checksums.txt
           cat checksums.txt
 
-      - name: Publish GitHub Release
+      - name: Append Mobile Assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: StarHelm ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: release-assets/*
+          tag_name: ${{ needs.detect-changes.outputs.tag }}
+          name: StarHelm ${{ needs.detect-changes.outputs.tag }}
+          files: mobile-release-assets/*

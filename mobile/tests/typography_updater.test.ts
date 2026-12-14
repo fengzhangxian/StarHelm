@@ -16,6 +16,7 @@ import {
   parseChecksumsTxt,
   selectAndroidApkAsset,
   selectIosIpaAsset,
+  selectLatestReleaseForPlatform,
   selectReleaseAssetForPlatform,
   versionToAndroidCode,
 } from '../src/utils/updater.ts';
@@ -147,4 +148,25 @@ test('mobile updater version comparison, legacy upgrade, APK selection & checksu
     'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
   );
   assert.equal(formatBytes(69900000), '66.7 MB');
+
+  // Desktop-only newer releases (without APK/IPA) must be skipped cleanly by mobile updater
+  const pickedMobileRel = selectLatestReleaseForPlatform(
+    [
+      {
+        tag_name: 'v0.1.155',
+        assets: [
+          { name: 'StarHelm-v0.1.155-windows-amd64-setup.exe', browser_download_url: 'https://example/win155.exe', size: 100 },
+        ],
+      },
+      {
+        tag_name: 'v0.1.154',
+        assets: [
+          { name: 'StarHelm-v0.1.154-windows-amd64-setup.exe', browser_download_url: 'https://example/win154.exe', size: 100 },
+          { name: 'StarHelm-v0.1.154-android.apk', browser_download_url: 'https://example/app154.apk', size: 42000000 },
+        ],
+      },
+    ],
+    'android',
+  );
+  assert.equal(pickedMobileRel?.tag_name, 'v0.1.154');
 });

@@ -1,7 +1,7 @@
 import type { UpdateCheckResult, UpdateDownloadProgress } from '../types';
 
 export const UPDATE_REPO = 'fengzhangxian/StarHelm';
-export const RELEASES_API_URL = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
+export const RELEASES_API_URL = `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=15`;
 export const RELEASES_PAGE_URL = `https://github.com/${UPDATE_REPO}/releases`;
 
 export interface GitHubReleaseAssetLike {
@@ -16,6 +16,8 @@ export interface GitHubReleaseLike {
   body?: string;
   html_url?: string;
   published_at?: string;
+  draft?: boolean;
+  prerelease?: boolean;
   assets?: GitHubReleaseAssetLike[];
 }
 
@@ -157,7 +159,7 @@ export function isUpdateAvailable(
 }
 
 export function getInstalledAppVersion(): { version: string; buildCode: string } {
-  let version = '0.1.153';
+  let version = '0.1.154';
   let buildCode = '1142';
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -174,7 +176,7 @@ export function getInstalledAppVersion(): { version: string; buildCode: string }
     const Constants = require('expo-constants');
     const expoCfg = Constants?.default?.expoConfig || Constants?.expoConfig;
     const cfgVer = expoCfg?.version;
-    if ((!version || version === '0.1.153') && cfgVer) {
+    if ((!version || version === '0.1.154') && cfgVer) {
       version = normalizeVersion(cfgVer) || version;
     }
     const cfgBuild = expoCfg?.ios?.buildNumber || expoCfg?.android?.versionCode;
@@ -192,6 +194,25 @@ function getRuntimePlatformOS(): string {
     if (typeof Platform?.OS === 'string') return Platform.OS;
   } catch {}
   return 'android';
+}
+
+/**
+ * Picks the latest non-draft, non-prerelease GitHub Release that actually ships a package
+ * for the requested mobile platform (skipping desktop-only releases without an APK/IPA).
+ */
+export function selectLatestReleaseForPlatform(
+  releases: GitHubReleaseLike[] | null | undefined,
+  platformOS: string,
+): GitHubReleaseLike | null {
+  const list = Array.isArray(releases) ? releases : [];
+  let fallback: GitHubReleaseLike | null = null;
+  for (const r of list) {
+    if (!r || r.draft || r.prerelease) continue;
+    if (!fallback) fallback = r;
+    const { asset } = selectReleaseAssetForPlatform(r.assets || [], platformOS);
+    if (asset) return r;
+  }
+  return fallback;
 }
 
 export async function checkMobileUpdate(opts?: {
@@ -237,7 +258,22 @@ export async function checkMobileUpdate(opts?: {
       throw new Error(`检查更新失败（状态码 ${resp.status}）`);
     }
 
-    const rel = (await resp.json()) as GitHubReleaseLike;
+    const rawJson = (await resp.json()) as GitHubReleaseLike | GitHubReleaseLike[];
+    const rel = Array.isArray(rawJson)
+      ? selectLatestReleaseForPlatform(rawJson, platformOS)
+      : rawJson;
+    if (!rel) {
+      return {
+        currentVersion,
+        currentBuildCode: buildCode,
+        latestVersion: currentVersion,
+        hasUpdate: false,
+        releaseName: `v${currentVersion}`,
+        releaseNotes: '',
+        publishedAt: '',
+        releaseUrl: RELEASES_PAGE_URL,
+      };
+    }
     const latestVersion = normalizeVersion(rel.tag_name) || currentVersion;
     const { asset, checksumUrl } = selectReleaseAssetForPlatform(rel.assets || [], platformOS);
 
