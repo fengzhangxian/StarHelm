@@ -150,6 +150,13 @@ func (m *splitJobManager) loadPersisted() {
 		if id == "" {
 			continue
 		}
+		// Prune ghost split jobs whose parent task was deleted, done, failed, or archived before restart.
+		if tk, tErr := m.sched.store.GetTask(ctx, id); tErr == nil {
+			if tk == nil || tk.Status == domain.StatusDone || tk.Status == domain.StatusArchived || tk.Status == domain.StatusFailed {
+				changed = true
+				continue
+			}
+		}
 		isTerminal := j.Status == domain.SplitJobDone || j.Status == domain.SplitJobFailed || j.Status == domain.SplitJobCancelled
 		if isTerminal && !j.UpdatedAt.IsZero() && now.Sub(j.UpdatedAt) > splitJobsPersistMaxAge {
 			changed = true
@@ -312,6 +319,12 @@ func cloneSplitJob(j domain.SplitJob) domain.SplitJob {
 	if len(j.Options.FilePaths) > 0 {
 		cp.Options.FilePaths = append([]string(nil), j.Options.FilePaths...)
 	}
+	if len(j.Options.MergedTaskIDs) > 0 {
+		cp.Options.MergedTaskIDs = append([]string(nil), j.Options.MergedTaskIDs...)
+	}
+	if len(j.MergedTasks) > 0 {
+		cp.MergedTasks = append([]domain.SplitMergedTaskSummary(nil), j.MergedTasks...)
+	}
 	cp.Options.DraftItems = cloneSplitItems(j.Options.DraftItems)
 	if len(j.Options.RevisionHistory) > 0 {
 		cp.Options.RevisionHistory = append([]domain.SplitRevisionTurn(nil), j.Options.RevisionHistory...)
@@ -395,6 +408,9 @@ func summarizeSplitJob(j domain.SplitJob) domain.SplitJobSummary {
 		sum.YunxiaoFailed = j.ApplyResult.YunxiaoFailed
 		sum.LocalCreated = len(j.ApplyResult.CreatedLocal)
 	}
+	if len(j.MergedTasks) > 0 {
+		sum.MergedTasks = append([]domain.SplitMergedTaskSummary(nil), j.MergedTasks...)
+	}
 	return sum
 }
 
@@ -416,16 +432,41 @@ func (m *splitJobManager) emitChangedLocked(taskID string, reason ...string) {
 		r = reason[0]
 	}
 	m.mu.Unlock()
-	m.savePersisted(persistGen, persistList)
-	payload := map[string]any{
-		"taskId": taskID,
-		"jobs":   summaries,
-	}
-	if r != "" {
-		payload["reason"] = r
-	}
-	m.sched.emit("split:changed", payload)
+	m.persistAndEmit(persistGen, persistList, taskID, summaries, r)
 	m.mu.Lock()
+}
+
+func (m *splitJobManager) persistAndEmit(gen uint64, list []domain.SplitJob, taskID string, summaries []domain.SplitJobSummary, reason string) {
+	if m == nil {
+		return
+	}
+	m.persistMu.Lock()
+	if gen < m.lastPersistedGen {
+		m.persistMu.Unlock()
+		return
+	}
+	if m.sched != nil && m.sched.store != nil {
+		if raw, err := json.Marshal(list); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := m.sched.store.SetKV(ctx, splitJobsPersistKey, string(raw)); err == nil {
+				m.lastPersistedGen = gen
+			}
+			cancel()
+		}
+	} else {
+		m.lastPersistedGen = gen
+	}
+	m.persistMu.Unlock()
+	if m.sched != nil {
+		payload := map[string]any{
+			"taskId": taskID,
+			"jobs":   summaries,
+		}
+		if reason != "" {
+			payload["reason"] = reason
+		}
+		m.sched.emit("split:changed", payload)
+	}
 }
 
 func (m *splitJobManager) summariesLocked() []domain.SplitJobSummary {
@@ -634,6 +675,29 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 	if opts.ProjectRules != "" {
 		entry.job.ProjectRulesDraft = opts.ProjectRules
 	}
+	if len(opts.MergedTaskIDs) > 0 {
+		var mSums []domain.SplitMergedTaskSummary
+		seenM := map[string]bool{id: true}
+		for _, rawMID := range opts.MergedTaskIDs {
+			mid := strings.TrimSpace(rawMID)
+			if mid == "" || seenM[mid] {
+				continue
+			}
+			seenM[mid] = true
+			if mt, mErr := s.store.GetTask(ctx, mid); mErr == nil && mt != nil {
+				mSums = append(mSums, domain.SplitMergedTaskSummary{
+					ID:            mt.ID,
+					Title:         mt.Title,
+					Source:        mt.Source,
+					SourceLabel:   mt.SourceLabel,
+					SourceProject: mt.SourceProject,
+				})
+			}
+		}
+		entry.job.MergedTasks = mSums
+	} else if opts.FreshReset {
+		entry.job.MergedTasks = nil
+	}
 
 	snapshot := cloneSplitJob(entry.job)
 	m.emitChangedLocked(id)
@@ -733,6 +797,9 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 	e.job.DraftItems = nextItems
 	e.job.Mode = intelFallbackStr(prop.Mode, e.job.Mode)
 	e.job.Engine = prop.Engine
+	if len(prop.MergedTasks) > 0 {
+		e.job.MergedTasks = append([]domain.SplitMergedTaskSummary(nil), prop.MergedTasks...)
+	}
 	if prop.ProjectRuleKey != "" {
 		e.job.ProjectRuleKey = prop.ProjectRuleKey
 	}
@@ -970,7 +1037,7 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 			m.jobs[id] = e
 		}
 	}
-	if e.job.Status == domain.SplitJobDone || e.job.Status == domain.SplitJobCancelled || e.job.Status == domain.SplitJobFailed {
+	if e.job.Status == domain.SplitJobDone || e.job.Status == domain.SplitJobCancelled || e.job.Status == domain.SplitJobFailed || isSplitJobRunningStatus(e.job.Status) {
 		cp := cloneSplitJob(e.job)
 		m.mu.Unlock()
 		return cp, nil
@@ -1016,9 +1083,9 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 	return cp, nil
 }
 
-// ApplySplitJobAsync runs ApplyTaskSplitEx in the background so users can immediately continue
+// ApplySplitJobAsync runs ApplyTaskSplitWithMerged in the background so users can immediately continue
 // reviewing or splitting the next requirement while Yunxiao subtasks are being created.
-func (s *Scheduler) ApplySplitJobAsync(ctx context.Context, taskID string, items []domain.SubtaskSplitItem) (domain.SplitJob, error) {
+func (s *Scheduler) ApplySplitJobAsync(ctx context.Context, taskID string, items []domain.SubtaskSplitItem, extraMergedIDs ...string) (domain.SplitJob, error) {
 	id := strings.TrimSpace(taskID)
 	if id == "" {
 		return domain.SplitJob{}, errors.New("缺少任务 ID")
@@ -1078,6 +1145,12 @@ func (s *Scheduler) ApplySplitJobAsync(ctx context.Context, taskID string, items
 	e.job.StartedAt = &now
 	e.job.UpdatedAt = now
 	e.job.FinishedAt = nil
+	mergedIDs := append([]string(nil), e.job.Options.MergedTaskIDs...)
+	for _, mid := range extraMergedIDs {
+		if strings.TrimSpace(mid) != "" {
+			mergedIDs = append(mergedIDs, strings.TrimSpace(mid))
+		}
+	}
 	cp := cloneSplitJob(e.job)
 	m.emitChangedLocked(id)
 	m.mu.Unlock()
@@ -1089,7 +1162,7 @@ func (s *Scheduler) ApplySplitJobAsync(ctx context.Context, taskID string, items
 		if m.applyFn != nil {
 			res, aErr = m.applyFn(applyCtx, id, cleanItems)
 		} else {
-			res, aErr = s.ApplyTaskSplitEx(applyCtx, id, cleanItems)
+			res, aErr = s.applyTaskSplitCore(applyCtx, id, cleanItems, mergedIDs)
 		}
 		doneAt := time.Now().UTC()
 		m.mu.Lock()
@@ -1207,6 +1280,41 @@ func (s *Scheduler) markSplitJobSkipped(taskID string) {
 	e.job.Status = domain.SplitJobDone
 	e.job.Stage = "已标为不拆"
 	e.job.DraftItems = nil
+	e.job.Error = ""
+	e.job.UpdatedAt = now
+	e.job.FinishedAt = &now
+	m.emitChangedLocked(id)
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Scheduler) markSplitJobAppliedFromSync(taskID string, res domain.ApplyTaskSplitResult) {
+	if s == nil || s.splitQueue == nil {
+		return
+	}
+	id := strings.TrimSpace(taskID)
+	m := s.splitQueue
+	now := time.Now().UTC()
+	m.mu.Lock()
+	e, ok := m.jobs[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	m.seq++
+	e.runID = m.seq
+	cancel := e.cancel
+	e.cancel = nil
+	e.prevProposal = nil
+	e.prevItems = nil
+	e.prevStatus = ""
+	resCopy := res
+	e.job.ApplyResult = &resCopy
+	e.job.DraftItems = nil
+	e.job.Status = domain.SplitJobDone
+	e.job.Stage = fmt.Sprintf("已拆分 %d 条", len(res.SplitChildren))
 	e.job.Error = ""
 	e.job.UpdatedAt = now
 	e.job.FinishedAt = &now

@@ -414,7 +414,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 	if opts.AllowReadOnlyTools && len(candidates) > 1 {
 		var toolCapable, textOnly []aiCandidate
 		for _, c := range candidates {
-			if c.key == string(domain.StationClaude) || c.key == string(domain.StationCodex) || c.key == string(domain.StationCursor) || c.key == string(domain.StationAgy) || c.key == string(domain.StationOrca) || c.key == string(domain.StationT3Code) {
+			if isToolCapableStationKey(c.key) {
 				toolCapable = append(toolCapable, c)
 			} else {
 				textOnly = append(textOnly, c)
@@ -451,6 +451,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		type rankedCand struct {
 			cand      aiCandidate
 			origIdx   int
+			toolGroup int // 0=tool-capable (or tools not required), 1=text-only fallback when AllowReadOnlyTools=true
 			tier      int // 0=healthy+recentSuccess, 1=healthy, 2=softCooldown, 3=hardConfigCooldown
 			successAt time.Time
 		}
@@ -471,9 +472,16 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			} else {
 				tier = 2
 			}
-			ranked = append(ranked, rankedCand{cand: c, origIdx: i, tier: tier, successAt: h.lastSuccessAt})
+			tg := 0
+			if opts.AllowReadOnlyTools && !isToolCapableStationKey(c.key) {
+				tg = 1
+			}
+			ranked = append(ranked, rankedCand{cand: c, origIdx: i, toolGroup: tg, tier: tier, successAt: h.lastSuccessAt})
 		}
 		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].toolGroup != ranked[j].toolGroup {
+				return ranked[i].toolGroup < ranked[j].toolGroup
+			}
 			if ranked[i].tier != ranked[j].tier {
 				return ranked[i].tier < ranked[j].tier
 			}
@@ -534,4 +542,23 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		return "", "", errors.New(strings.Join(errs, "，"))
 	}
 	return "", "", errors.New("所有候选 AI 引擎均未返回有效内容")
+}
+
+func isToolCapableStationKey(k string) bool {
+	return k == string(domain.StationClaude) || k == string(domain.StationCodex) || k == string(domain.StationCursor) || k == string(domain.StationAgy) || k == string(domain.StationOrca) || k == string(domain.StationT3Code)
+}
+
+// IsToolCapableEngineName reports whether an engine display name returned by RunUnifiedHelperAI
+// corresponds to a local CLI capable of read-only file/code/image inspection (not a text-only HTTP API).
+func IsToolCapableEngineName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	for _, tok := range []string{"claude", "codex", "cursor", "antigravity", "agy", "orca", "t3code"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
 }

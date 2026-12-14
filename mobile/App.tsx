@@ -1900,6 +1900,25 @@ export default function App() {
                       openingSplitTaskRef.current = false;
                     }
                   }}
+                  onMergeStart={async (primaryTaskId, mergedTaskIds, opts) => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    const res = await clientRef.current.call<{ job?: any; jobs?: SplitJobSummary[] | null }>(
+                      'mobile.startSplitJob',
+                      {
+                        taskId: primaryTaskId,
+                        mergedTaskIds,
+                        useAi: true,
+                        mode: 'requirement',
+                        freshReset: true,
+                        inspectCode: opts.inspectCode,
+                        codeInspectMode: opts.inspectCode ? 'auto' : '',
+                      },
+                      { timeoutMs: 30_000 },
+                    );
+                    if (res && 'jobs' in res) {
+                      applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+                    }
+                  }}
                   onBatchStart={async (taskIds, opts) => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
                     const res = await clientRef.current.call<BatchSplitStartResult>(

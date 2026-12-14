@@ -216,6 +216,8 @@
     splitProjectRuleKey: '',
     splitProjectRulesDraft: '',
     splitYunxiaoProjectId: '',
+    splitDefaultSprintId: '',
+    splitMergedTaskIds: [],
     splitDrafts: Object.create(null),
     splitRefreshing: Object.create(null),
     splitJobsById: Object.create(null),
@@ -2327,6 +2329,8 @@
       projectRuleKey: S.splitProjectRuleKey || '',
       projectRulesDraft: S.splitProjectRulesDraft || '',
       yunxiaoProjectId: S.splitYunxiaoProjectId || '',
+      defaultSprintId: S.splitDefaultSprintId || '',
+      mergedTaskIds: [...(S.splitMergedTaskIds || [])],
     };
     if (syncRemote && S.splitJobsById[S.splitTaskId]?.status === 'ready') {
       const tid = S.splitTaskId;
@@ -2484,9 +2488,7 @@
   function buildSplitHandoffCandidates() {
     const prop = S.splitProposal || {};
     const snapMembers = Array.isArray(prop.members) ? prop.members : [];
-    const profiles = Array.isArray(prop.splitMemberProfiles) && prop.splitMemberProfiles.length
-      ? prop.splitMemberProfiles
-      : (Array.isArray(getSnap()?.settings?.splitMemberProfiles) ? getSnap().settings.splitMemberProfiles : []);
+    const profiles = getSplitMemberProfiles();
     const curUID = String(prop.currentUserId || '').trim().toLowerCase();
     const curUName = String(prop.currentUserName || '').trim().toLowerCase();
     const yxById = new Map();
@@ -2797,7 +2799,23 @@
           ${yxSprints.map(sp => `<option value="${esc(sp.id)}"${(S.splitDefaultSprintId || prop?.defaultSprintId || '') === sp.id ? ' selected' : ''}>${esc(formatSprintOptionLabel(sp))}</option>`).join('')}
         </select></span>`
       : '';
-    const yxBanner = canYX
+    const mergedIds = (Array.isArray(S.splitMergedTaskIds) && S.splitMergedTaskIds.length)
+      ? S.splitMergedTaskIds
+      : (Array.isArray(prop?.mergedTasks) ? prop.mergedTasks.map(m => m.id).filter(Boolean) : []);
+    const mergedTasksHtml = mergedIds.length > 0
+      ? `<div class="sm-split-merged-bar">
+          <span class="sm-badge-pill accent">合并拆单</span>
+          <span class="sm-muted" style="font-size:11.5px;flex-shrink:0">已合并 ${mergedIds.length} 条关联任务（确认拆分时自动归档标记）：</span>
+          <div class="sm-split-merged-chips">
+            ${mergedIds.map(mid => {
+              const mtk = getTaskById(mid) || (prop?.mergedTasks || []).find(x => x.id === mid);
+              const mTitle = mtk?.title || mid;
+              return `<span class="sm-split-merged-chip" title="${esc(mTitle)}"><span class="sm-split-merged-chip-lbl">${esc(mTitle)}</span>${!isJobBusy ? `<button type="button" class="sm-split-merged-rm" data-sm-split-unmerge="${esc(mid)}" title="移出合并">×</button>` : ''}</span>`;
+            }).join('')}
+          </div>
+        </div>`
+      : '';
+    const yxBanner = (canYX
       ? `<div class="sm-split-yx-bar">
           <span class="sm-badge-pill ok">${isNonYxTask ? '可建云效单' : '云效同项目直连'}</span>
           <div class="sm-split-yx-meta">
@@ -2811,7 +2829,7 @@
         : `<div class="sm-split-yx-bar is-muted">
             <span class="sm-badge-pill">本地拆解</span>
             <span>当前未连接云效，子任务将创建在星舵本地。</span>
-          </div>`);
+          </div>`)) + mergedTasksHtml;
 
     const defaultsBar = isReqMode && savedDefaults.length
       ? `<div class="sm-split-defaults-bar">
@@ -3323,7 +3341,7 @@
                           ? `<span class="sm-split-file-thumb-box"><img class="sm-split-file-thumb" ${hasLocalImg ? 'data-inline-local-img="1"' : ''} ${safePrev ? `src="${esc(safePrev)}" data-hydrated="1"` : ''} alt="" /></span>`
                           : `<span class="sm-split-file-ico">📎</span>`;
                         return `<div class="sm-split-file-chip${f.isImage ? ' is-img' : ''}">
-                          <span class="sm-split-file-preview-hit" ${previewAttrs} title="点击预览 ${esc(f.name)}">${thumbHtml}<span class="sm-split-file-name">${esc(f.name)}</span></span>
+                          <button type="button" class="sm-split-file-preview" ${previewAttrs} title="点击预览 ${esc(f.name)}">${thumbHtml}<span class="sm-split-file-name">${esc(f.name)}</span></button>
                           <button type="button" class="sm-split-file-rm" data-sm-split-yx-rm-att="${idx}:${aIdx}" title="移除附件">✕</button>
                         </div>`;
                       }).join('')}
@@ -3530,7 +3548,9 @@
       }));
     }
     if (job.options) {
-      if (typeof job.options.extraPrompt === 'string') S.splitExtraPrompt = job.options.extraPrompt;
+      if (typeof job.options.extraPrompt === 'string' && !document.activeElement?.matches?.('[data-sm-split-extra-prompt]')) {
+        S.splitExtraPrompt = job.options.extraPrompt;
+      }
       if (Array.isArray(job.options.lockedRoles)) {
         const validIds = new Set(getSplitRoleOptions().map(r => r.value));
         S.splitLockedRoles = job.options.lockedRoles.filter(id => validIds.has(String(id).toLowerCase()));
@@ -3539,6 +3559,12 @@
       if (job.options.codeInspectMode) S.splitCodeInspectMode = job.options.codeInspectMode;
       if (Array.isArray(job.options.repoPaths)) S.splitRepoPaths = [...job.options.repoPaths];
       if (job.options.yunxiaoProjectId) S.splitYunxiaoProjectId = job.options.yunxiaoProjectId;
+      if (Array.isArray(job.options.mergedTaskIds)) {
+        S.splitMergedTaskIds = job.options.mergedTaskIds.filter(id => id && id !== job.taskId);
+      }
+    }
+    if (Array.isArray(job.mergedTasks) && job.mergedTasks.length && !S.splitMergedTaskIds.length) {
+      S.splitMergedTaskIds = job.mergedTasks.map(m => m.id).filter(id => id && id !== job.taskId);
     }
     if (job.projectRulesDraft && !S.splitProjectRulesDraft) S.splitProjectRulesDraft = job.projectRulesDraft;
     S.splitError = job.error || '';
@@ -3561,6 +3587,14 @@
         renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
       }
     } catch {}
+  }
+
+  function isEditingSplitRightPane() {
+    if ($('#shSelectPop')?.classList.contains('open')) return true;
+    const ae = document.activeElement;
+    if (!ae) return false;
+    if (ae.closest?.('#shSelectPop')) return true;
+    return Boolean((ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') && ae.closest?.('.sm-swb-right, #taskSplitModal'));
   }
 
   function onSplitJobsEvent(payload) {
@@ -3588,21 +3622,27 @@
 
     const activeJob = S.splitTaskId ? S.splitJobsById[S.splitTaskId] : null;
     const prevActive = S.splitTaskId ? prevMap[S.splitTaskId] : null;
-    if (S.splitTaskId && (!changedTid || changedTid === S.splitTaskId)) {
+    if (S.splitTaskId && changedTid && changedTid === S.splitTaskId) {
       S.splitLoading = Boolean(activeJob && isSplitJobActiveStatus(activeJob.status));
       const transitionedFromBusy = Boolean(prevActive && isSplitJobActiveStatus(prevActive.status));
       const terminalNow = Boolean(activeJob && (activeJob.status === 'ready' || activeJob.status === 'failed' || activeJob.status === 'cancelled' || activeJob.status === 'done'));
-      if (terminalNow && (transitionedFromBusy || !S.splitItems.length || activeJob.status === 'done' || activeJob.status === 'failed')) {
+      if (terminalNow && (transitionedFromBusy || activeJob.status === 'done' || (activeJob.status === 'ready' && !S.splitItems.length && !S.splitDrafts[S.splitTaskId]))) {
         callBackend('getSplitJob', { taskId: S.splitTaskId }).then(r => {
           if (r?.job && r.job.taskId === S.splitTaskId) {
             hydrateSplitStateFromFullJob(r.job);
-            if (C()?.ui?.activePanel === 'split') renderSplitWorkbenchPanel($('#mainStage'), { panes: 'right' });
+            if (C()?.ui?.activePanel === 'split') {
+              if (isEditingSplitRightPane()) {
+                S.splitPendingRemoteRefresh = true;
+              } else {
+                renderSplitWorkbenchPanel($('#mainStage'), { panes: 'right' });
+              }
+            }
           }
         }).catch(() => {});
       }
       if (C()?.ui?.activePanel === 'split') {
-        const activeEl = document.activeElement;
-        const typingRight = activeEl && activeEl.closest?.('.sm-swb-right') && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
+        const typingRight = isEditingSplitRightPane();
+        if (typingRight) S.splitPendingRemoteRefresh = true;
         renderSplitWorkbenchPanel($('#mainStage'), { panes: typingRight ? 'left' : 'left-right' });
       }
     } else if (C()?.ui?.activePanel === 'split') {
@@ -3649,9 +3689,11 @@
       S.splitProjectRuleKey = draft.projectRuleKey || '';
       S.splitProjectRulesDraft = draft.projectRulesDraft || '';
       S.splitYunxiaoProjectId = draft.yunxiaoProjectId || (t?.source === 'yunxiao' ? (t?.sourceProjectId || '') : '');
+      S.splitDefaultSprintId = draft.defaultSprintId || '';
+      S.splitMergedTaskIds = Array.isArray(draft.mergedTaskIds) ? [...draft.mergedTaskIds] : [];
       S.splitRulesOpen = false;
       S.splitRolesManageOpen = false;
-      S.splitMembersOpen = false;
+      closeSplitMembersModal();
       S.splitHandoffOpen = false;
       S.splitError = '';
     } else {
@@ -3678,9 +3720,11 @@
       S.splitProjectRulesDraft = '';
       // Never forward non-Yunxiao sourceProjectId (e.g., Dida365 list ID) as a Yunxiao project ID!
       S.splitYunxiaoProjectId = t?.source === 'yunxiao' ? (t?.sourceProjectId || '') : '';
+      S.splitDefaultSprintId = '';
+      S.splitMergedTaskIds = [];
       S.splitRulesOpen = false;
       S.splitRolesManageOpen = false;
-      S.splitMembersOpen = false;
+      closeSplitMembersModal();
       S.splitHandoffOpen = false;
       S.splitFiles = (Array.isArray(t?.attachments) ? t.attachments : [])
         .filter(a => a && a.storedPath)
@@ -4234,7 +4278,10 @@
               ${yxProjectsGlobal.map(p => `<option value="${esc(p.id)}"${S.splitWbBatchYxProjectId === p.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}
             </select>
           </div>` : ''}
-          <button type="button" class="btn primary sm-mini-btn sm-swb-batch-go" data-sm-swb-batch-start="1">${SM_ICONS.spark}<span>批量 AI 拆单 (${selCount})</span></button>
+          <div class="sm-swb-batch-btns">
+            ${selCount >= 2 ? `<button type="button" class="btn sm-mini-btn sm-swb-merge-go" data-sm-swb-merge-start="1" title="将已选 ${selCount} 条关联需求视为同一件事，综合上下文统一拆解去重"><span>⇄ 合并拆单 (${selCount})</span></button>` : ''}
+            <button type="button" class="btn primary sm-mini-btn sm-swb-batch-go" data-sm-swb-batch-start="1">${SM_ICONS.spark}<span>${selCount >= 2 ? `分别拆 (${selCount})` : `批量 AI 拆单 (${selCount})`}</span></button>
+          </div>
         </div>`
       : '';
 
@@ -4320,11 +4367,40 @@
           </div>
           <div class="sm-swb-left-list">${leftRowsHtml}</div>`;
 
+    const patchLeftChromeInPlace = leftAside => {
+      if (!leftAside) return;
+      const tabBtns = leftAside.querySelectorAll('.sm-swb-tabs [data-sm-swb-tab]');
+      tabBtns.forEach(btn => {
+        const k = btn.dataset.smSwbTab;
+        const sp = btn.querySelector('span');
+        if (k === 'unsplit' && sp) sp.textContent = String(unsplit.length);
+        if (k === 'queue') {
+          if (sp) sp.textContent = String(jobs.length);
+          btn.classList.toggle('has-live', Boolean(activeJobCnt || readyJobCnt));
+        }
+        if (k === 'done' && sp) sp.textContent = String(done.length);
+      });
+      const selBar = leftAside.querySelector('.sm-swb-sel-bar');
+      if (selBar && tab === 'unsplit') {
+        const cb = selBar.querySelector('[data-sm-swb-select-all]');
+        if (cb) {
+          cb.checked = allVisibleSelected;
+          cb.disabled = visibleCheckableIds.length === 0;
+          cb.indeterminate = selCount > 0 && !allVisibleSelected;
+          const lblSpan = cb.closest('label')?.querySelector('span');
+          if (lblSpan) lblSpan.textContent = `全选当前 (${visibleCheckableIds.length})`;
+        }
+      }
+    };
+
     if (panes === 'left-list' && existingRoot) {
+      const leftAside = existingRoot.querySelector('.sm-swb-left');
+      patchLeftChromeInPlace(leftAside);
       const listEl = existingRoot.querySelector('.sm-swb-left-list');
       if (listEl) {
         listEl.innerHTML = leftRowsHtml;
         listEl.scrollTop = 0;
+        syncSwbStickyHeaders(listEl);
       }
       ensureSplitTickTimer();
       return;
@@ -4335,8 +4411,12 @@
       if (leftAside) {
         const searchFocused = document.activeElement?.matches?.('[data-sm-swb-search]');
         if (searchFocused) {
+          patchLeftChromeInPlace(leftAside);
           const listEl = leftAside.querySelector('.sm-swb-left-list');
-          if (listEl) listEl.innerHTML = leftRowsHtml;
+          if (listEl) {
+            listEl.innerHTML = leftRowsHtml;
+            syncSwbStickyHeaders(listEl);
+          }
         } else {
           leftAside.innerHTML = leftPaneInnerHtml;
           const selAllCb = leftAside.querySelector('[data-sm-swb-select-all]');
@@ -4716,7 +4796,14 @@
     } finally {
       if (S.splitSeq === seq && S.splitTaskId === taskId) {
         S.splitPreparing = false;
-        renderTaskSplitModal();
+        if (S.splitMembersOpen) {
+          renderSplitMembersModal();
+        }
+        if (isEditingSplitRightPane()) {
+          S.splitPendingRemoteRefresh = true;
+        } else {
+          renderTaskSplitModal();
+        }
       }
     }
   }
@@ -4737,7 +4824,7 @@
     S.splitError = '';
     S.splitRepoPickerOpen = false;
     S.splitRolesManageOpen = false;
-    S.splitMembersOpen = false;
+    closeSplitMembersModal();
     if (mode) S.splitMode = mode;
     const effectiveMode = S.splitMode || mode || 'requirement';
     const effectiveInspectCode = Boolean(S.splitInspectCode && hasRepos);
@@ -4781,6 +4868,7 @@
         model: S.splitModel || '',
         effort: S.splitEffort || '',
         yunxiaoProjectId: S.splitYunxiaoProjectId || S.splitProposal?.yunxiaoProjectId || '',
+        mergedTaskIds: Array.isArray(S.splitMergedTaskIds) ? S.splitMergedTaskIds.filter(id => id && id !== taskId) : [],
       });
       if ('jobs' in (res || {})) {
         applySplitJobsSummaryList(res.jobs);
@@ -6299,12 +6387,8 @@
     }
     if (S.splitHandoffOpen && $('#smSplitHandoffPop') && !target.closest('#smSplitHandoffPop') && !target.closest('[data-sm-split-handoff-toggle]')) {
       S.splitHandoffOpen = false;
-      renderTaskSplitModal();
-    }
-    if (target.id === 'splitMembersModal') {
-      closeSplitMembersModal();
-      renderTaskSplitModal();
-      return;
+      $('#smSplitHandoffPop')?.remove();
+      document.querySelectorAll('[data-sm-split-handoff-toggle].active').forEach(el => el.classList.remove('active'));
     }
 
     // Generic modal close
@@ -6609,6 +6693,9 @@
           delete S.splitRefreshing[tid];
           if (res?.snapshot) core.setSnapshot(res.snapshot);
           core?.refreshTaskReqModal?.(true);
+          if (core?.ui?.activePanel === 'split' && tid === S.splitTaskId) {
+            renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
+          }
           const cnt = Number(res?.updatedCount || 0);
           toast(cnt > 0 ? `已刷新 ${cnt} 条云效子单状态` : '云效子单状态已是最新');
         } catch (err) {
@@ -6640,6 +6727,9 @@
             const res = await callBackend('retrySplitChildYunxiao', { taskId: parentId, childId });
             if (res?.snapshot) core.setSnapshot(res.snapshot);
             core?.refreshTaskReqModal?.(true);
+            if (core?.ui?.activePanel === 'split' && parentId === S.splitTaskId) {
+              renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
+            }
             toast(`已重试建单成功${res?.child?.yunxiaoSerial ? `（${res.child.yunxiaoSerial}）` : ''}`);
           } catch (err) {
             toast('重试云效建单失败：' + errMsg(err), 'warn');
@@ -6766,6 +6856,9 @@
             const res = await callBackend('removeSplitChild', { taskId: parentId, childId });
             if (res?.snapshot) core.setSnapshot(res.snapshot);
             core?.refreshTaskReqModal?.(true);
+            if (core?.ui?.activePanel === 'split' && parentId === S.splitTaskId) {
+              renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
+            }
             toast('已移除该条拆分子单记录');
           } catch (err) {
             toast('移除失败：' + errMsg(err), 'warn');
@@ -6795,6 +6888,21 @@
             if (Array.isArray(r?.jobs)) onSplitJobsEvent({ taskId: rid, jobs: r.jobs });
             toast('已重新发起后台拆单');
           }).catch(err => toast('重试失败：' + errMsg(err), 'warn'));
+        }
+        return;
+      }
+      const postponeStopBtn = target.closest('[data-sm-swb-postpone]');
+      if (postponeStopBtn) {
+        const tid = postponeStopBtn.dataset.smSwbPostpone;
+        if (tid && typeof C()?.postponeOverdueTasks === 'function') {
+          void C().postponeOverdueTasks([tid], {
+            onAfterUpdate: () => {
+              if (C()?.ui?.activePanel === 'split') {
+                renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+                if (tid === S.splitTaskId) renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
+              }
+            },
+          });
         }
         return;
       }
@@ -6858,7 +6966,10 @@
       if (tid && typeof C()?.postponeOverdueTasks === 'function') {
         void C().postponeOverdueTasks([tid], {
           onAfterUpdate: () => {
-            if (C()?.ui?.canvasMode === 'split') renderSplitWorkbenchPanel($('#mainStage'));
+            if (C()?.ui?.activePanel === 'split') {
+              renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+              if (tid === S.splitTaskId) renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
+            }
           },
         });
       }
@@ -6920,6 +7031,38 @@
       await runBatchSplitLaunch(swbBatchBtn);
       return;
     }
+    const swbMergeBtn = target.closest('[data-sm-swb-merge-start]');
+    if (swbMergeBtn) {
+      const selIds = [...S.splitWbSelected].filter(id => Boolean(getTaskById(id)));
+      if (selIds.length < 2) {
+        toast('请至少勾选 2 条关联需求进行合并拆单', 'warn');
+        return;
+      }
+      // Prefer a Yunxiao task as primary so created Yunxiao subtasks link cleanly to it.
+      const primaryId = selIds.find(id => getTaskById(id)?.source === 'yunxiao') || selIds[0];
+      const secondaryIds = selIds.filter(id => id !== primaryId);
+      S.splitWbSelected.clear();
+      selectSplitWorkbenchTask(primaryId);
+      S.splitMergedTaskIds = secondaryIds;
+      saveSplitDraftForCurrentTask(false);
+      renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left-right' });
+      toast(`已合并 ${selIds.length} 条任务，正在启动统一 AI 拆单…`);
+      await fetchSplitProposal(primaryId, true, 'requirement', { freshReset: true });
+      return;
+    }
+    const unmergeBtn = target.closest('[data-sm-split-unmerge]');
+    if (unmergeBtn) {
+      const rmId = unmergeBtn.dataset.smSplitUnmerge;
+      if (rmId && Array.isArray(S.splitMergedTaskIds)) {
+        S.splitMergedTaskIds = S.splitMergedTaskIds.filter(id => id !== rmId);
+        if (S.splitProposal?.mergedTasks) {
+          S.splitProposal.mergedTasks = S.splitProposal.mergedTasks.filter(m => m.id !== rmId);
+        }
+        saveSplitDraftForCurrentTask(false);
+        renderTaskSplitModal();
+      }
+      return;
+    }
     if (target.closest('[data-sm-swb-clear-done]')) {
       callBackend('clearFinishedSplitJobs', {}).then(r => {
         onSplitJobsEvent({ taskId: '', jobs: Array.isArray(r?.jobs) ? r.jobs : [] });
@@ -6975,8 +7118,8 @@
       S.splitRoleTonePopIdx = -1;
       if (S.splitRolesManageOpen) {
         S.splitRulesOpen = false;
-        S.splitMembersOpen = false;
-      S.splitHandoffOpen = false;
+        closeSplitMembersModal();
+        S.splitHandoffOpen = false;
         S.splitRolesDraft = getSplitRoleOptions().map(r => ({
           id: r.value,
           label: r.label,
@@ -7144,8 +7287,8 @@
       if (S.splitRulesOpen) {
         S.splitRolesManageOpen = false;
         S.splitRoleTonePopIdx = -1;
-        S.splitMembersOpen = false;
-      S.splitHandoffOpen = false;
+        closeSplitMembersModal();
+        S.splitHandoffOpen = false;
       }
       renderTaskSplitModal();
       return;
@@ -7389,7 +7532,7 @@
       const idx = Number(lockItemBtn.dataset.smSplitLockItem);
       if (S.splitItems[idx]) {
         S.splitItems[idx].locked = !S.splitItems[idx].locked;
-        saveSplitDraftForCurrentTask();
+        saveSplitDraftForCurrentTask(true);
         renderTaskSplitModal();
       }
       return;
@@ -7500,12 +7643,15 @@
       const autoAtts = curTask?.source !== 'yunxiao' && Array.isArray(S.splitProposal?.autoRefFiles)
         ? S.splitProposal.autoRefFiles.map(f => ({ ...f }))
         : [];
+      const defSprintId = S.splitDefaultSprintId || S.splitProposal?.defaultSprintId || '';
+      const defSprintObj = (Array.isArray(S.splitProposal?.sprints) ? S.splitProposal.sprints : []).find(s => s.id === defSprintId);
       const newIdx = S.splitItems.length;
       S.splitItems.push({
         title: '',
         description: '',
         acceptance: '',
         rationale: '',
+        assigneeReason: '',
         dependsOnIndex: -1,
         role: defRole.value,
         roleLabel: defRole.label,
@@ -7517,6 +7663,8 @@
         workitemCategory: 'Task',
         workitemTypeId: defType.id,
         workitemTypeName: defType.name,
+        sprintId: defSprintId,
+        sprintName: defSprintObj?.name || '',
         attachments: autoAtts,
         yunxiaoProjectId: S.splitYunxiaoProjectId || S.splitProposal?.yunxiaoProjectId || '',
       });
@@ -7594,7 +7742,7 @@
       const idx = Number(yxResetBtn.dataset.smSplitYxReset);
       if (S.splitItems[idx]) {
         S.splitItems[idx].yunxiaoDescription = '';
-        saveSplitDraftForCurrentTask();
+        saveSplitDraftForCurrentTask(true);
         renderTaskSplitModal();
         toast('已恢复随具体内容与验收要点自动生成');
       }
@@ -7726,21 +7874,27 @@
           it.dependsOnIndex = -1;
         }
       });
+      const applyingMergedIds = Array.isArray(S.splitMergedTaskIds) ? S.splitMergedTaskIds.filter(id => id && id !== applyingTaskId) : [];
       await runGuarded('sm:applySplit:' + applyingTaskId, applySplitBtn, async () => {
         try {
-          const res = await callBackend('applySplitJob', { taskId: applyingTaskId, items: validItems });
+          const res = await callBackend('applySplitJob', { taskId: applyingTaskId, items: validItems, mergedTaskIds: applyingMergedIds });
           if ('jobs' in (res || {})) {
             applySplitJobsSummaryList(res.jobs);
           }
           delete S.splitDrafts[applyingTaskId];
-          S.splitItems = [];
+          const stillOnApplyingTask = S.splitTaskId === applyingTaskId;
+          if (stillOnApplyingTask) {
+            S.splitItems = [];
+            S.splitMergedTaskIds = [];
+          }
           closeModal($('#taskSplitModal'));
           closeModal($('#dispatchModal'));
           ensureSplitTickTimer();
           C()?.renderAll?.(true);
-          toast(`已提交后台建单（${validItems.length} 条），可继续处理下一条`);
+          toast(`已提交后台建单（${validItems.length} 条${applyingMergedIds.length ? `，并自动归档 ${applyingMergedIds.length} 条合并任务` : ''}），可继续处理下一条`);
           if (C()?.ui?.activePanel === 'split') {
-            advanceToNextSplitTask(applyingTaskId);
+            if (stillOnApplyingTask) advanceToNextSplitTask(applyingTaskId);
+            else renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
           }
         } catch (err) { toast('提交建单失败：' + errMsg(err), 'warn'); }
       }, '提交中…');
@@ -8493,7 +8647,7 @@
           S.splitItems[idx].yunxiaoDescription = t.value.trim() === defMd.trim() ? '' : t.value;
           autoSizeSplitTextarea(t);
           syncSplitYunxiaoPreviewDom(idx);
-          saveSplitDraftForCurrentTask();
+          saveSplitDraftForCurrentTask(true);
           return;
         }
         S.splitItems[idx][field] = field === 'dependsOnIndex' ? Number(t.value) : t.value;
@@ -8735,6 +8889,7 @@
         it.role = rm.value;
         it.roleLabel = rm.label;
         it.ownerScope = rm.owner;
+        it.assigneeReason = '';
         const saved = S.splitProposal?.savedRoleAssignees?.[rm.value];
         if (rm.owner === 'self' && S.splitProposal?.currentUserId) {
           it.assigneeId = S.splitProposal.currentUserId;
@@ -9059,6 +9214,7 @@
         || $('#taskCtxMenu')?.classList.contains('open')
         || $('#dtPickerPop')?.classList.contains('open')
         || $('#inlineEditPop')?.classList.contains('open')
+        || $('#shSelectPop')?.classList.contains('open')
         || document.querySelector('.term-slash-menu.open, .sb-more-menu.open')) {
         return;
       }
@@ -9506,9 +9662,10 @@
       else el.addEventListener('click', ev => { if (ev.target === el) fn(); });
     };
 
-    ['quickCaptureModal', 'reviewWorkbenchModal', 'inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal'].forEach(id => {
+    ['quickCaptureModal', 'reviewWorkbenchModal', 'inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'splitMembersModal', 'batchCloseModal', 'worktreeCleanModal'].forEach(id => {
       bindBackdrop(id, () => {
         if (id === 'taskSplitModal') closeTaskSplitModal();
+        else if (id === 'splitMembersModal') { closeSplitMembersModal(); renderTaskSplitModal(); }
         else closeModal($('#' + id));
         if (id === 'reviewWorkbenchModal') S.wbModalTaskId = '';
       });
@@ -9526,10 +9683,7 @@
       if (!S.splitPendingRemoteRefresh) return;
       setTimeout(() => {
         if (!S.splitPendingRemoteRefresh) return;
-        const ae = document.activeElement;
-        const stillEditing = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') &&
-          Boolean(ae.closest('.sm-swb-right, #taskSplitModal'));
-        if (!stillEditing) {
+        if (!isEditingSplitRightPane()) {
           S.splitPendingRemoteRefresh = false;
           const splitVisible = C()?.ui?.activePanel === 'split' || $('#taskSplitModal')?.classList.contains('open');
           if (splitVisible) renderTaskSplitModal();
@@ -9753,9 +9907,7 @@
             d.lockedRoles = d.lockedRoles.filter(id => validIds.has(String(id).toLowerCase()));
           }
         });
-        const ae = document.activeElement;
-        const editingSplit = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') &&
-          Boolean(ae.closest('.sm-swb-right, #taskSplitModal'));
+        const editingSplit = isEditingSplitRightPane();
         const splitVisible = C()?.ui?.activePanel === 'split' || $('#taskSplitModal')?.classList.contains('open');
         if (splitVisible && !editingSplit) {
           S.splitPendingRemoteRefresh = false;

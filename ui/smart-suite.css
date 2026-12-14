@@ -6010,6 +6010,69 @@ body.has-open-modal .activity-pop {
   align-items: center;
   gap: 8px;
 }
+.sm-swb-batch-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sm-swb-merge-go {
+  flex: 1;
+  justify-content: center;
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft);
+  color: var(--accent-hi, var(--accent));
+}
+.sm-swb-batch-btns .sm-swb-batch-go {
+  flex: 1;
+  width: auto;
+}
+.sm-split-merged-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(99, 102, 241, 0.08);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+}
+.sm-split-merged-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.sm-split-merged-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-1);
+  background: var(--surf-card, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--line-hi);
+}
+.sm-split-merged-chip-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sm-split-merged-rm {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1;
+}
+.sm-split-merged-rm:hover {
+  color: var(--danger);
+}
 .sm-split-yx-meta {
   display: flex;
   align-items: center;

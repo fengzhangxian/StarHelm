@@ -331,3 +331,34 @@ func TestSplitQueuePersistsAndRecoversAcrossRestart(t *testing.T) {
 		t.Fatalf("expected restart recovery hint in stage, got %q", interruptedJob.Stage)
 	}
 }
+
+func TestApplyTaskSplitWithMergedMarksSecondaryReviewed(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+
+	for _, tk := range []domain.Task{
+		{ID: "t_merge_primary", ExternalID: "t_merge_primary", Title: "主需求：推荐流优化", Source: domain.SourceLocal, Status: domain.StatusInbox},
+		{ID: "t_merge_sec_1", ExternalID: "t_merge_sec_1", Title: "钉钉补充：推荐流去重要求", Source: domain.SourceKind("dingtalk"), Status: domain.StatusInbox},
+	} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("save task: %v", err)
+		}
+	}
+	createLocal := true
+	res, err := sched.ApplyTaskSplitWithMerged(ctx, "t_merge_primary", []domain.SubtaskSplitItem{
+		{Title: "服务端：推荐流去重与优化", Description: "统一处理推荐流优化与去重", Role: "backend_self", OwnerScope: "self", CreateLocalTask: &createLocal, DependsOnIndex: -1},
+	}, []string{"t_merge_sec_1"})
+	if err != nil {
+		t.Fatalf("ApplyTaskSplitWithMerged failed: %v", err)
+	}
+	if len(res.SplitChildren) != 1 {
+		t.Fatalf("expected 1 child, got %d", len(res.SplitChildren))
+	}
+	sec, err := st.GetTask(ctx, "t_merge_sec_1")
+	if err != nil || sec == nil {
+		t.Fatalf("get secondary task: %v", err)
+	}
+	if !sec.SplitReviewed || !strings.Contains(sec.SplitReviewNote, "主需求：推荐流优化") {
+		t.Fatalf("expected secondary task marked SplitReviewed with merge note, got reviewed=%v note=%q", sec.SplitReviewed, sec.SplitReviewNote)
+	}
+}

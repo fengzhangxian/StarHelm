@@ -2763,6 +2763,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
 			YunxiaoProjectID  string                     `json:"yunxiaoProjectId"`
+			MergedTaskIDs     []string                   `json:"mergedTaskIds"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2792,6 +2793,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Model:             p.Model,
 			Effort:            p.Effort,
 			YunxiaoProjectID:  p.YunxiaoProjectID,
+			MergedTaskIDs:     p.MergedTaskIDs,
 		})
 
 	case "listSplitJobs":
@@ -2836,6 +2838,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
 			YunxiaoProjectID  string                     `json:"yunxiaoProjectId"`
+			MergedTaskIDs     []string                   `json:"mergedTaskIds"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2865,6 +2868,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Model:             p.Model,
 			Effort:            p.Effort,
 			YunxiaoProjectID:  p.YunxiaoProjectID,
+			MergedTaskIDs:     p.MergedTaskIDs,
 		})
 		if err != nil {
 			return nil, err
@@ -2975,13 +2979,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "applySplitJob":
 		var p struct {
-			TaskID string                    `json:"taskId"`
-			Items  []domain.SubtaskSplitItem `json:"items"`
+			TaskID        string                    `json:"taskId"`
+			Items         []domain.SubtaskSplitItem `json:"items"`
+			MergedTaskIDs []string                  `json:"mergedTaskIds"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		job, err := s.sched.ApplySplitJobAsync(ctx, p.TaskID, p.Items)
+		job, err := s.sched.ApplySplitJobAsync(ctx, p.TaskID, p.Items, p.MergedTaskIDs...)
 		if err != nil {
 			return nil, err
 		}
@@ -2989,13 +2994,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "applyTaskSplit":
 		var p struct {
-			TaskID string                    `json:"taskId"`
-			Items  []domain.SubtaskSplitItem `json:"items"`
+			TaskID        string                    `json:"taskId"`
+			Items         []domain.SubtaskSplitItem `json:"items"`
+			MergedTaskIDs []string                  `json:"mergedTaskIds"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		res, err := s.sched.ApplyTaskSplitEx(ctx, p.TaskID, p.Items)
+		res, err := s.sched.ApplyTaskSplitWithMerged(ctx, p.TaskID, p.Items, p.MergedTaskIDs)
 		if err != nil {
 			return nil, err
 		}

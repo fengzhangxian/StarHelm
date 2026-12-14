@@ -134,7 +134,7 @@ func decodeJSONObjects(raw string, wrapKeys ...string) []map[string]any {
 				case map[string]any:
 					// Also unwrap nested items/workitems array inside data/result wrapper, else append single object!
 					nestedArr := false
-					for _, nk := range []string{"items", "workitems", "workitemTypes", "workItemTypes", "data"} {
+					for _, nk := range []string{"items", "workitems", "workitemTypes", "workItemTypes", "fields", "fieldConfigs", "data"} {
 						if arr, ok := sub[nk].([]any); ok {
 							for _, e := range arr {
 								if m, ok := e.(map[string]any); ok {
@@ -2973,26 +2973,34 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	assignedTo := strings.TrimSpace(req.AssigneeID)
 	assignedName := strings.TrimSpace(req.AssigneeName)
 	fellBackToSelf := false
-	// Guard against stale/non-accountId strings (e.g. Chinese display name "梁子实" from an unbound member profile):
-	// auto-resolve via project/org member list before calling Yunxiao API so retries and fresh splits succeed cleanly.
-	if (assignedTo == "" && assignedName != "") || (assignedTo != "" && !IsLikelyYunxiaoAccountID(assignedTo)) {
+	// Guard against stale/non-accountId strings (e.g. Chinese display name "梁子实" or synthesized ASCII name
+	// where assignedTo == assignedName): auto-resolve via currentUser or project/org member list before calling Yunxiao API.
+	if (assignedTo == "" && assignedName != "") || (assignedTo != "" && (!IsLikelyYunxiaoAccountID(assignedTo) || (assignedName != "" && strings.EqualFold(assignedTo, assignedName)))) {
 		lookupName := assignedName
 		if lookupName == "" {
 			lookupName = assignedTo
 		}
 		resolved := ""
 		if lookupName != "" {
-			for _, m := range y.fetchProjectMembers(ctx, cfg, orgID, spaceID) {
-				if IsLikelyYunxiaoAccountID(m.ID) && strings.EqualFold(strings.TrimSpace(m.Name), lookupName) {
-					resolved = strings.TrimSpace(m.ID)
-					assignedName = strings.TrimSpace(m.Name)
-					break
+			if curUID != "" && curUName != "" && strings.EqualFold(curUName, lookupName) {
+				resolved = curUID
+				assignedName = curUName
+			} else {
+				for _, m := range y.fetchProjectMembers(ctx, cfg, orgID, spaceID) {
+					if !IsLikelyYunxiaoAccountID(m.ID) {
+						continue
+					}
+					if strings.EqualFold(strings.TrimSpace(m.Name), lookupName) || (m.Username != "" && strings.EqualFold(strings.TrimSpace(m.Username), lookupName)) {
+						resolved = strings.TrimSpace(m.ID)
+						assignedName = fallbackStr(strings.TrimSpace(m.Name), lookupName)
+						break
+					}
 				}
 			}
 		}
 		if resolved != "" {
 			assignedTo = resolved
-		} else if lookupName != "" {
+		} else if lookupName != "" && !IsLikelyYunxiaoAccountID(assignedTo) {
 			return CreateLinkedWorkItemResult{}, fmt.Errorf("未找到成员「%s」的有效云效账号 ID，请确认云效 PAT 或环境变量 YUNXIAO_ACCESS_TOKEN 已配置，并在「成员分工」重新绑定", lookupName)
 		}
 	}
@@ -3296,7 +3304,7 @@ func buildRequiredCustomFieldValues(fields []yxFieldConfig, assignedTo, title, p
 		}
 		idLow := strings.ToLower(strings.TrimSpace(f.ID))
 		fmtLow := strings.ToLower(strings.TrimSpace(f.Format))
-		if idLow == "" || nativeFields[idLow] || fmtLow == "auto" {
+		if idLow == "" || nativeFields[idLow] || fmtLow == "auto" || idLow == "101587" {
 			continue
 		}
 		def := strings.TrimSpace(f.DefaultValue)
@@ -3322,6 +3330,10 @@ func buildRequiredCustomFieldValues(fields []yxFieldConfig, assignedTo, title, p
 				cf[f.ID] = today + " 09:00:00"
 			}
 		case "float", "int", "integer", "number", "decimal":
+			if f.ID == "101587" || strings.Contains(nameLow, "实际工时") {
+				// Yunxiao blocks controlled actual-effort field 101587 in create_work_item customFieldValues.
+				continue
+			}
 			if f.ID == "101586" || strings.Contains(nameLow, "工时") {
 				cf[f.ID] = "4"
 			} else {
@@ -3373,25 +3385,44 @@ func callYunxiaoCreateWorkItemWithRetry(ctx context.Context, client *MCPClient, 
 	for k, v := range customFields {
 		curCF[k] = v
 	}
+	curDateEnds := make(map[string]bool, len(dateEndIDs))
+	for k, v := range dateEndIDs {
+		curDateEnds[k] = v
+	}
 	raw, err := client.CallTool(ctx, "yunxiao__create_work_item", cloneArgsWithCustomFields(baseArgs, curCF))
-	if err == nil || len(curCF) == 0 || !shouldFallbackYunxiaoParentID(ctx, err) {
+	if err == nil || !shouldFallbackYunxiaoParentID(ctx, err) {
 		return raw, err
 	}
 
 	triedFullDate := false
 	triedStripEffort := false
-	for attempt := 0; attempt < 2 && err != nil; attempt++ {
+	triedBackfillPlanDates := false
+	for attempt := 0; attempt < 3 && err != nil; attempt++ {
 		low := strings.ToLower(err.Error())
-		if !strings.Contains(low, "400") && !strings.Contains(low, "invalid") && !strings.Contains(low, "invaild") && !strings.Contains(low, "格式") && !strings.Contains(low, "受控") {
+		if !strings.Contains(low, "400") && !strings.Contains(low, "invalid") && !strings.Contains(low, "invaild") && !strings.Contains(low, "格式") && !strings.Contains(low, "受控") && !strings.Contains(low, "不能为空") {
 			break
 		}
 		changed := false
-		if !triedStripEffort && curCF["101586"] != "" && (strings.Contains(low, "101586") || strings.Contains(low, "工时") || strings.Contains(low, "受控")) {
+		if !triedStripEffort && (curCF["101586"] != "" || curCF["101587"] != "") && (strings.Contains(low, "101586") || strings.Contains(low, "101587") || strings.Contains(low, "工时") || strings.Contains(low, "受控")) {
 			delete(curCF, "101586")
+			delete(curCF, "101587")
 			triedStripEffort = true
 			changed = true
-		} else if !triedFullDate && len(dateEndIDs) > 0 && (strings.Contains(low, "时间") || strings.Contains(low, "日期") || strings.Contains(low, "date") || strings.Contains(low, "format")) {
-			for fid, isEnd := range dateEndIDs {
+		} else if !triedBackfillPlanDates && (strings.Contains(low, "计划开始时间") || strings.Contains(low, "计划完成时间")) && (strings.Contains(low, "不能为空") || strings.Contains(low, "required") || strings.Contains(low, "missing")) {
+			now := time.Now()
+			if curCF["79"] == "" && strings.Contains(low, "计划开始时间") {
+				curCF["79"] = now.Format("2006-01-02")
+				curDateEnds["79"] = false
+				changed = true
+			}
+			if curCF["80"] == "" && (strings.Contains(low, "计划完成时间") || curCF["79"] != "") {
+				curCF["80"] = now.AddDate(0, 0, 1).Format("2006-01-02")
+				curDateEnds["80"] = true
+				changed = true
+			}
+			triedBackfillPlanDates = true
+		} else if !triedFullDate && len(curDateEnds) > 0 && (strings.Contains(low, "时间") || strings.Contains(low, "日期") || strings.Contains(low, "date") || strings.Contains(low, "format")) {
+			for fid, isEnd := range curDateEnds {
 				if v, ok := curCF[fid]; ok && len(v) == 10 {
 					if isEnd {
 						curCF[fid] = v + " 23:59:59"
@@ -3596,8 +3627,9 @@ func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg d
 
 // UpdateRemoteTask pushes subject/description/status/assignedTo edits back to Yunxiao for two-way sync.
 func (y *YunxiaoAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error {
-	if task.SourceOrgID == "" || task.ExternalID == "" {
-		return nil
+	orgID := fallbackStr(strings.TrimSpace(task.SourceOrgID), strings.TrimSpace(cfg.YunxiaoOrgID))
+	if orgID == "" || strings.TrimSpace(task.ExternalID) == "" {
+		return errors.New("缺少云效组织 ID 或工作项 ID，无法同步更新云效")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
 	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
@@ -3613,7 +3645,7 @@ func (y *YunxiaoAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSet
 		fields["assignedTo"] = strings.TrimSpace(task.SourceAssigneeID)
 	}
 	_, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
-		"organizationId":       task.SourceOrgID,
+		"organizationId":       orgID,
 		"workItemId":           task.ExternalID,
 		"updateWorkItemFields": fields,
 	})

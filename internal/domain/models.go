@@ -1621,6 +1621,16 @@ type SplitProposalOptions struct {
 	Model             string              `json:"model,omitempty"`           // optional model override for the selected station
 	Effort            string              `json:"effort,omitempty"`          // optional reasoning effort ("low" | "medium" | "high")
 	YunxiaoProjectID  string              `json:"yunxiaoProjectId,omitempty"` // optional target Yunxiao project override (for non-Yunxiao tasks)
+	MergedTaskIDs     []string            `json:"mergedTaskIds,omitempty"`   // secondary related task IDs merged into this unified split
+}
+
+// SplitMergedTaskSummary describes a secondary task merged into a combined AI split session.
+type SplitMergedTaskSummary struct {
+	ID            string     `json:"id"`
+	Title         string     `json:"title"`
+	Source        SourceKind `json:"source,omitempty"`
+	SourceLabel   string     `json:"sourceLabel,omitempty"`
+	SourceProject string     `json:"sourceProject,omitempty"`
 }
 
 // SubtaskSplitProposal holds an AI-generated split plan for a coarse task or product requirement.
@@ -1661,6 +1671,7 @@ type SubtaskSplitProposal struct {
 	SplitRoles          []SplitRoleConfig              `json:"splitRoles,omitempty"`
 	SplitMemberProfiles []SplitMemberProfile           `json:"splitMemberProfiles"`
 	SavedRoleAssignees  map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
+	MergedTasks         []SplitMergedTaskSummary       `json:"mergedTasks,omitempty"`
 }
 
 // ApplyTaskSplitResult summarizes materialized local tasks and Yunxiao collaboration subtasks.
@@ -1712,9 +1723,10 @@ type SplitJob struct {
 	History           []SplitRoundSnapshot  `json:"history,omitempty"`
 	Files             []SplitRefFile        `json:"files,omitempty"`
 	RemovedFilePaths  []string              `json:"removedFilePaths,omitempty"`
-	ProjectRuleKey    string                `json:"projectRuleKey,omitempty"`
-	ProjectRulesDraft string                `json:"projectRulesDraft,omitempty"`
-	ApplyResult       *ApplyTaskSplitResult `json:"applyResult,omitempty"`
+	ProjectRuleKey    string                   `json:"projectRuleKey,omitempty"`
+	ProjectRulesDraft string                   `json:"projectRulesDraft,omitempty"`
+	MergedTasks       []SplitMergedTaskSummary `json:"mergedTasks,omitempty"`
+	ApplyResult       *ApplyTaskSplitResult    `json:"applyResult,omitempty"`
 	Engine            string                `json:"engine,omitempty"`
 	Error             string                `json:"error,omitempty"`
 	Notice            string                `json:"notice,omitempty"`
@@ -1740,9 +1752,10 @@ type SplitJobSummary struct {
 	Engine         string         `json:"engine,omitempty"`
 	Error          string         `json:"error,omitempty"`
 	Notice         string         `json:"notice,omitempty"`
-	YunxiaoCreated int            `json:"yunxiaoCreated,omitempty"`
-	YunxiaoFailed  int            `json:"yunxiaoFailed,omitempty"`
-	LocalCreated   int            `json:"localCreated,omitempty"`
+	YunxiaoCreated int                      `json:"yunxiaoCreated,omitempty"`
+	YunxiaoFailed  int                      `json:"yunxiaoFailed,omitempty"`
+	LocalCreated   int                      `json:"localCreated,omitempty"`
+	MergedTasks    []SplitMergedTaskSummary `json:"mergedTasks,omitempty"`
 	CreatedAt      time.Time      `json:"createdAt"`
 	StartedAt      *time.Time     `json:"startedAt,omitempty"`
 	UpdatedAt      time.Time      `json:"updatedAt"`

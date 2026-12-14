@@ -177,29 +177,32 @@ func CollapseExtraDirs(workDir string, dirs []string, maxDirs int) []string {
 		seen[n] = true
 		valid = append(valid, filepath.Clean(d))
 	}
-	// Sort shortest paths first so ancestor directories collapse redundant subdirectories.
-	sort.SliceStable(valid, func(i, j int) bool {
-		return len(valid[i]) < len(valid[j])
-	})
-	var kept []string
-	var keptNorms []string
-	if wdNorm != "" {
-		keptNorms = append(keptNorms, wdNorm)
+	// Collapse subdirectories covered by an ancestor in valid (or workDir) while preserving
+	// caller priority order (e.g. relevance-ranked repos for AI Split) before capping at maxDirs.
+	norms := make([]string, len(valid))
+	for i, d := range valid {
+		norms[i] = normPath(d)
 	}
-	for _, d := range valid {
-		n := normPath(d)
-		covered := false
-		for _, parent := range keptNorms {
-			if isSubPath(n, parent) {
-				covered = true
+	var kept []string
+	for i, d := range valid {
+		n := norms[i]
+		if wdNorm != "" && isSubPath(n, wdNorm) {
+			continue
+		}
+		coveredByAncestor := false
+		for j, otherNorm := range norms {
+			if j == i {
+				continue
+			}
+			if len(otherNorm) < len(n) && isSubPath(n, otherNorm) {
+				coveredByAncestor = true
 				break
 			}
 		}
-		if covered {
+		if coveredByAncestor {
 			continue
 		}
 		kept = append(kept, d)
-		keptNorms = append(keptNorms, n)
 		if maxDirs > 0 && len(kept) >= maxDirs {
 			break
 		}

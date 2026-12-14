@@ -2850,6 +2850,7 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		}
 	}
 	if updated != nil && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
+		s.DismissSplitJob(updated.ID)
 		s.tryUnblockParentBatchReleases(ctx, updated.ID)
 		go s.notifySplitParentsOnChildDone(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
 	}
@@ -10607,6 +10608,7 @@ func (s *Scheduler) ArchiveAllHistory(ctx context.Context) (int, error) {
 			continue
 		}
 		if err := s.archiveTaskQuiet(ctx, t.ID); err == nil {
+			s.DismissSplitJob(t.ID)
 			count++
 		}
 	}

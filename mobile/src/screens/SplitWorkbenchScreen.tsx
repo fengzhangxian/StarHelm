@@ -36,6 +36,11 @@ interface SplitWorkbenchScreenProps {
     taskIds: string[],
     opts: { inspectCode: boolean },
   ) => Promise<BatchSplitStartResult>;
+  onMergeStart?: (
+    primaryTaskId: string,
+    mergedTaskIds: string[],
+    opts: { inspectCode: boolean },
+  ) => Promise<void>;
   onCancelJob: (taskId: string) => Promise<void>;
   onRetryJob: (taskId: string) => Promise<void>;
   onDismissJob: (taskId: string) => Promise<void>;
@@ -56,6 +61,7 @@ export function SplitWorkbenchScreen({
   onRefresh,
   onOpenTaskSplit,
   onBatchStart,
+  onMergeStart,
   onCancelJob,
   onRetryJob,
   onDismissJob,
@@ -232,6 +238,27 @@ export function SplitWorkbenchScreen({
       }
     } catch (e) {
       Alert.alert('批量拆单启动失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setLaunchingBatch(false);
+    }
+  };
+
+  const handleMergeLaunch = async () => {
+    if (selectedIds.length < 2 || !online || !onMergeStart) return;
+    setLaunchingBatch(true);
+    try {
+      const byId = new Map(tasks.map(t => [t.id, t]));
+      const primaryId = selectedIds.find(id => byId.get(id)?.source === 'yunxiao') || selectedIds[0];
+      const secondaryIds = selectedIds.filter(id => id !== primaryId);
+      await onMergeStart(primaryId, secondaryIds, {
+        inspectCode: Boolean(batchInspectCode && hasRepos),
+      });
+      setSelectedIds([]);
+      setTab('queue');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      Alert.alert('合并拆单已启动', `已将 ${selectedIds.length} 条关联需求合并为 1 个拆单任务，完成后可在「进度」中审阅。`);
+    } catch (e) {
+      Alert.alert('合并拆单启动失败', e instanceof Error ? e.message : String(e));
     } finally {
       setLaunchingBatch(false);
     }
@@ -459,15 +486,32 @@ export function SplitWorkbenchScreen({
                   </View>
                 )}
               </View>
-              <GlassButton
-                theme={theme}
-                variant="primary"
-                size="md"
-                icon="sparkles"
-                disabled={!online || launchingBatch}
-                label={launchingBatch ? '正在启动…' : `批量 AI 拆单 (${selectedIds.length})`}
-                onPress={() => void handleBatchLaunch()}
-              />
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {selectedIds.length >= 2 && onMergeStart && (
+                  <View style={{ flex: 1 }}>
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="md"
+                      icon="git-merge-outline"
+                      disabled={!online || launchingBatch}
+                      label={launchingBatch ? '启动中…' : `合并拆单 (${selectedIds.length})`}
+                      onPress={() => void handleMergeLaunch()}
+                    />
+                  </View>
+                )}
+                <View style={{ flex: 1 }}>
+                  <GlassButton
+                    theme={theme}
+                    variant="primary"
+                    size="md"
+                    icon="sparkles"
+                    disabled={!online || launchingBatch}
+                    label={launchingBatch ? '正在启动…' : selectedIds.length >= 2 ? `分别拆 (${selectedIds.length})` : `批量 AI 拆单 (${selectedIds.length})`}
+                    onPress={() => void handleBatchLaunch()}
+                  />
+                </View>
+              </View>
             </View>
           </GlassSurface>
         </View>

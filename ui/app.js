@@ -2849,7 +2849,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (statusChanged && curPanel.id !== 'tasks' && curPanel.id !== 'matrix' && typeof curPanel.render === 'function') {
       const stage = $('#mainStage');
       if (stage) {
-        try { curPanel.render(stage, ui.snap); } catch (_) {}
+        try { curPanel.render(stage, ui.snap, true); } catch (_) {}
       }
     }
     if (statusChanged && $('#checkpointModal')?.classList.contains('open') && ui.cpModalTaskId === merged.id && clearedCP) {
@@ -31215,10 +31215,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         // Highlight best-scoring match when actively filtering, or selected item when cleared.
         if (q) {
           visibleIndices.sort((a, b) => b.score - a.score || a.idx - b.idx);
-          setShSelectActive(visibleIndices[0].idx, false);
+          listEl.scrollTop = 0;
+          setShSelectActive(visibleIndices[0].idx, true);
         } else {
           const selHit = visibleIndices.find(v => v.isSelected);
-          setShSelectActive(selHit ? selHit.idx : visibleIndices[0].idx, false);
+          setShSelectActive(selHit ? selHit.idx : visibleIndices[0].idx, true);
         }
       }
     }
@@ -31248,9 +31249,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
       const btn = e.target.closest?.('.sh-sel-opt');
+      if (!btn) {
+        // Allow native scrollbar thumb dragging on .sh-sel-list / pop without blocking default.
+        e.stopPropagation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
-      if (!btn || btn.disabled) return;
+      if (btn.disabled) return;
       const idx = Number(btn.dataset.shIdx);
       if (Number.isInteger(idx) && idx >= 0) commitShSelectOption(idx);
     });
@@ -31259,10 +31265,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         e.stopPropagation();
         return;
       }
+      if (!e.target.closest?.('.sh-sel-opt')) {
+        e.stopPropagation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
     });
     pop.addEventListener('input', e => {
+      const inp = e.target.closest?.('.sh-sel-search');
+      if (!inp) return;
+      e.stopPropagation();
+      if (e.isComposing) return;
+      applyShSelectFilter(inp.value);
+    });
+    pop.addEventListener('compositionend', e => {
       const inp = e.target.closest?.('.sh-sel-search');
       if (!inp) return;
       e.stopPropagation();
@@ -31416,7 +31433,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     pop.classList.toggle('is-up', openUp);
     pop.style.left = `${Math.round(left)}px`;
-    pop.style.top = `${Math.round(top)}px`;
+    if (openUp) {
+      // Anchor upward popups to bottom so live search filtering stays attached to the trigger select.
+      pop.style.top = 'auto';
+      pop.style.bottom = `${Math.max(8, Math.round(window.innerHeight - rect.top + 6))}px`;
+    } else {
+      pop.style.bottom = '';
+      pop.style.top = `${Math.round(top)}px`;
+    }
     pop.style.visibility = '';
     pop.setAttribute('aria-hidden', 'false');
 
@@ -31491,7 +31515,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
       if (e.key === 'Enter') {
-        if (e.isComposing) return;
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         e.stopPropagation();
         if (shSelectState.activeIdx >= 0) commitShSelectOption(shSelectState.activeIdx);

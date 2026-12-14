@@ -433,6 +433,14 @@ export interface YunxiaoProjectOption {
   name: string;
 }
 
+export interface SplitMergedTaskSummary {
+  id: string;
+  title: string;
+  source?: string;
+  sourceLabel?: string;
+  sourceProject?: string;
+}
+
 export interface SubtaskSplitProposal {
   taskId: string;
   mode?: 'requirement' | 'steps' | string;
@@ -468,6 +476,7 @@ export interface SubtaskSplitProposal {
   defaultSprintId?: string;
   versions?: YunxiaoVersionOption[];
   splitRoles?: SplitRoleConfig[];
+  mergedTasks?: SplitMergedTaskSummary[];
   splitMemberProfiles?: SplitMemberProfile[];
   savedRoleAssignees?: Record<string, SplitRoleAssignee>;
 }
@@ -610,6 +619,7 @@ export interface MobileTaskDetail {
   splitChildren?: SplitChildRecord[];
   splitReviewed?: boolean;
   splitReviewNote?: string;
+  isSplitChild?: boolean;
   attachments?: Array<{
     id?: string;
     name: string;

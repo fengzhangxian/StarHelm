@@ -228,8 +228,9 @@ function TaskSplitModalInner({
   const [uploadingItemAttIdx, setUploadingItemAttIdx] = useState<number | null>(null);
   const [bannerMsg, setBannerMsg] = useState('');
 
-  // Per-item Yunxiao preview panel open/tab state
-  const [yxPreviewState, setYxPreviewState] = useState<Record<number, { open: boolean; tab: 'preview' | 'edit' }>>({});
+  // Per-item Yunxiao preview panel open/tab state (with optional live draft text so clearing never snaps back)
+  const [yxPreviewState, setYxPreviewState] = useState<Record<number, { open: boolean; tab: 'preview' | 'edit'; draftText?: string }>>({});
+  const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [picker, setPicker] = useState<PickerState>(null);
   const [handoffAssigneeId, setHandoffAssigneeId] = useState('');
   const [handoffAssigneeName, setHandoffAssigneeName] = useState('');
@@ -647,7 +648,14 @@ function TaskSplitModalInner({
       ).filter(p => p && (p.name || p.id)),
     [propMemberProfiles, proposal?.splitMemberProfiles],
   );
-  const existingChildren = Array.isArray(task.splitChildren) ? task.splitChildren : [];
+  const existingChildren = Array.isArray(task?.splitChildren) ? task!.splitChildren! : [];
+  const isSplitChild = Boolean(
+    task?.isSplitChild ||
+      (Array.isArray((task as { fields?: Array<{ key?: string; value?: string }> } | null)?.fields) &&
+        ((task as { fields?: Array<{ key?: string; value?: string }> }).fields || []).some(
+          f => (f?.key === '父需求' || f?.key === '拆分自') && String(f?.value || '').trim().length > 0,
+        )),
+  );
   const isNonYxTask = task.source !== 'yunxiao';
 
   // Keep lockedRoles & cached drafts pruned whenever activeRoleOptions changes (e.g., deleted on Desktop)
@@ -706,10 +714,10 @@ function TaskSplitModalInner({
       if (mid) yxById.set(mid.toLowerCase(), m);
       if (mnm && !yxByName.has(mnm.toLowerCase())) yxByName.set(mnm.toLowerCase(), m);
     }
-    const profiles = Array.isArray(proposal?.splitMemberProfiles) && proposal!.splitMemberProfiles!.length > 0
-      ? proposal!.splitMemberProfiles!
-      : Array.isArray(propMemberProfiles)
-        ? propMemberProfiles
+    const profiles = Array.isArray(propMemberProfiles) && propMemberProfiles.length > 0
+      ? propMemberProfiles
+      : Array.isArray(proposal?.splitMemberProfiles)
+        ? proposal!.splitMemberProfiles!
         : [];
     const out: { id: string; name: string; hint: string; isProfile: boolean }[] = [];
     const seen = new Set<string>();
@@ -1106,6 +1114,22 @@ function TaskSplitModalInner({
             );
             setComposerExpanded(false);
           }
+          if (Array.isArray(job.history) && job.history.length > 0) {
+            setHistory(
+              job.history.map(h => ({
+                round: h.round,
+                prompt: h.prompt || '',
+                proposal: h.proposal || job.proposal || { taskId: task.id, items: [] },
+                items: normalizeProposalItems(
+                  {
+                    ...(h.proposal || job.proposal || { taskId: task.id, items: [] }),
+                    items: h.items || [],
+                  },
+                  activeRoleOptions,
+                ),
+              })),
+            );
+          }
           if (job.error) setBannerMsg(job.error);
           else if (job.notice) setBannerMsg(job.notice);
         }
@@ -1247,8 +1271,31 @@ function TaskSplitModalInner({
     }
   };
 
+  const scheduleMobileDraftSync = (nextItems: SubtaskSplitItem[]) => {
+    if (!task || activeJob?.status !== 'ready') return;
+    if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
+    const tid = task.id;
+    draftSyncTimerRef.current = setTimeout(() => {
+      draftSyncTimerRef.current = null;
+      void callRpc('mobile.updateSplitJobDraft', {
+        taskId: tid,
+        patch: {
+          mode,
+          draftItems: nextItems,
+          hasDraftItems: true,
+          projectRuleKey,
+          projectRulesDraft,
+        },
+      }).catch(() => {});
+    }, 650);
+  };
+
   const updateItem = (idx: number, patch: Partial<SubtaskSplitItem>) => {
-    setItems(prev => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+    setItems(prev => {
+      const next = prev.map((it, i) => (i === idx ? { ...it, ...patch } : it));
+      scheduleMobileDraftSync(next);
+      return next;
+    });
   };
 
   const moveItem = (idx: number, dir: -1 | 1) => {
@@ -1258,22 +1305,45 @@ function TaskSplitModalInner({
       const next = [...prev];
       const [moved] = next.splice(idx, 1);
       next.splice(target, 0, moved);
-      return next.map(it => {
+      const remapped = next.map(it => {
         if (it.dependsOnIndex === idx) return { ...it, dependsOnIndex: target };
         if (it.dependsOnIndex === target) return { ...it, dependsOnIndex: idx };
         return it;
       });
+      scheduleMobileDraftSync(remapped);
+      return remapped;
+    });
+    setYxPreviewState(prev => {
+      const next = { ...prev };
+      const a = prev[idx];
+      const b = prev[target];
+      if (b) next[idx] = b;
+      else delete next[idx];
+      if (a) next[target] = a;
+      else delete next[target];
+      return next;
     });
   };
 
   const deleteItem = (idx: number) => {
     setItems(prev => {
       const next = prev.filter((_, i) => i !== idx);
-      return next.map(it => {
+      const remapped = next.map(it => {
         if (it.dependsOnIndex === idx) return { ...it, dependsOnIndex: -1 };
         if (it.dependsOnIndex > idx) return { ...it, dependsOnIndex: it.dependsOnIndex - 1 };
         return it;
       });
+      scheduleMobileDraftSync(remapped);
+      return remapped;
+    });
+    setYxPreviewState(prev => {
+      const next: Record<number, { open: boolean; tab: 'preview' | 'edit'; draftText?: string }> = {};
+      Object.entries(prev).forEach(([k, v]) => {
+        const ki = Number(k);
+        if (ki < idx) next[ki] = v;
+        else if (ki > idx) next[ki - 1] = v;
+      });
+      return next;
     });
   };
 
@@ -1702,7 +1772,17 @@ function TaskSplitModalInner({
                           onPress={() => {
                             setItems([]);
                             setHistory([]);
-                            setProposal(prev => (prev ? { ...prev, items: [], rationale: '' } : prev));
+                            setYxPreviewState({});
+                            setProposal(prev => (prev ? { ...prev, items: [], rationale: '', warnings: [], codeInspected: false, inspectedRepos: [] } : prev));
+                            if (task) {
+                              SPLIT_DRAFTS.delete(task.id);
+                              if (activeJob?.status === 'ready') {
+                                void callRpc('mobile.updateSplitJobDraft', {
+                                  taskId: task.id,
+                                  patch: { draftItems: [], hasDraftItems: true, history: [], hasHistory: true },
+                                }).catch(() => {});
+                              }
+                            }
                             setComposerExpanded(true);
                           }}
                           hitSlop={6}
@@ -2097,8 +2177,11 @@ function TaskSplitModalInner({
                                 disabled={effectiveLoading}
                                 onPress={() => {
                                   Haptics.selectionAsync().catch(() => {});
-                                  setProposal(h.proposal);
-                                  setItems(h.items.map(x => ({ ...x })));
+                                  setProposal(prev => mergeJobProposal(prev, h.proposal));
+                                  const restored = h.items.map(x => ({ ...x }));
+                                  setItems(restored);
+                                  setHistory(prev => prev.slice(0, hIdx + 1));
+                                  scheduleMobileDraftSync(restored);
                                 }}
                                 style={[
                                   styles.selChip,
@@ -2426,8 +2509,22 @@ function TaskSplitModalInner({
                     </View>
                   )}
 
+                  {/* Merged secondary tasks banner */}
+                  {Array.isArray(proposal?.mergedTasks) && proposal!.mergedTasks!.length > 0 && (
+                    <View style={[styles.infoStrip, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}>
+                      <View style={{ flex: 1, gap: 4 }}>
+                        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                          合并拆单 · 已合并 {proposal!.mergedTasks!.length} 条关联任务
+                        </Text>
+                        <Text style={{ color: theme.text2, fontSize: 11.5 }} numberOfLines={2}>
+                          {proposal!.mergedTasks!.map(m => m.title).join(' / ')}
+                        </Text>
+                      </View>
+                    </View>
+                  )}
+
                   {/* Self-only or single-colleague direct handoff recommendation */}
-                  {isSelfOnlyProposal && existingChildren.length === 0 && (
+                  {isSelfOnlyProposal && existingChildren.length === 0 && !isSplitChild && (
                     <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
                       <View style={{ flex: 1 }}>
                         <Text style={{ color: theme.ok, fontSize: 12.5, fontWeight: '700' }}>
@@ -2444,7 +2541,7 @@ function TaskSplitModalInner({
                       />
                     </View>
                   )}
-                  {!isSelfOnlyProposal && isSingleColleagueProposal && existingChildren.length === 0 && (
+                  {!isSelfOnlyProposal && isSingleColleagueProposal && existingChildren.length === 0 && !isSplitChild && (
                     <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
                       <View style={{ flex: 1 }}>
                         <Text style={{ color: theme.ok, fontSize: 12.5, fontWeight: '700' }}>
@@ -2904,7 +3001,16 @@ function TaskSplitModalInner({
                                 {isCustomYx && (
                                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                                     <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>已自定义</Text>
-                                    <Pressable onPress={() => updateItem(idx, { yunxiaoDescription: '' })} hitSlop={6}>
+                                    <Pressable
+                                      onPress={() => {
+                                        updateItem(idx, { yunxiaoDescription: '' });
+                                        setYxPreviewState(prev => ({
+                                          ...prev,
+                                          [idx]: { ...(prev[idx] || { open: true, tab: 'preview' }), draftText: undefined },
+                                        }));
+                                      }}
+                                      hitSlop={6}
+                                    >
                                       <Text style={{ color: theme.text3, fontSize: 11.5 }}>恢复同步</Text>
                                     </Pressable>
                                   </View>
@@ -2976,9 +3082,13 @@ function TaskSplitModalInner({
                                         styles.yxEditor,
                                         { color: theme.codeBlockText },
                                       ]}
-                                      value={effectiveYxMd}
+                                      value={typeof yxPrev.draftText === 'string' ? yxPrev.draftText : effectiveYxMd}
                                       onChangeText={val => {
                                         const defMd = buildDefaultYunxiaoSubtaskDesc(task, it);
+                                        setYxPreviewState(prev => ({
+                                          ...prev,
+                                          [idx]: { open: true, tab: 'edit', draftText: val },
+                                        }));
                                         updateItem(idx, {
                                           yunxiaoDescription: val.trim() === defMd.trim() ? '' : val,
                                         });
@@ -3174,7 +3284,7 @@ function TaskSplitModalInner({
                   disabled={effectiveLoading || applying}
                   onPress={addEmptyItem}
                 />
-                {existingChildren.length === 0 && !task.splitReviewed && task.source === 'yunxiao' && (
+                {existingChildren.length === 0 && !isSplitChild && !task.splitReviewed && task.source === 'yunxiao' && (
                   <GlassButton
                     theme={theme}
                     variant="glass"
@@ -3184,7 +3294,7 @@ function TaskSplitModalInner({
                     onPress={openHandoffSheet}
                   />
                 )}
-                {existingChildren.length === 0 && (
+                {existingChildren.length === 0 && !isSplitChild && (
                   <GlassButton
                     theme={theme}
                     variant="glass"
@@ -3831,6 +3941,7 @@ function TaskSplitModalInner({
                             role: r.value,
                             roleLabel: r.label,
                             ownerScope: nextOwner,
+                            assigneeReason: '',
                             assigneeId:
                               nextOwner === 'self'
                                 ? proposal?.currentUserId || ''
