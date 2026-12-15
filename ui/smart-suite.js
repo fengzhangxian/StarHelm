@@ -4074,19 +4074,40 @@
   function splitDueTone(rawDue) {
     const s = String(rawDue || '').trim();
     if (!s) return null;
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const hmM = s.match(/(?:^|\D)(\d{1,2}):(\d{2})(?:$|\D)/);
+    const hasClock = Boolean(hmM) && (() => {
+      const hh = Number(hmM[1]), mm = Number(hmM[2]);
+      return hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && !((hh === 0 && mm === 0) || (hh === 23 && mm === 59));
+    })();
+    const hmStr = hasClock ? `${String(Number(hmM[1])).padStart(2, '0')}:${hmM[2]}` : '';
     if (s.includes('今日') || s.includes('今天')) {
-      const hm = s.match(/\b(\d{2}:\d{2})\b/)?.[1] || '';
-      return { cls: 'is-today', short: (!hm || hm === '23:59' || hm === '00:00') ? '今日' : `今日 ${hm}`, full: s };
+      if (hasClock) {
+        const dueMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(hmM[1]), Number(hmM[2]), 59).getTime();
+        if (dueMs < now.getTime()) {
+          return { cls: 'is-overdue', short: hmStr, full: s };
+        }
+        return { cls: 'is-today', short: `今日 ${hmStr}`, full: s };
+      }
+      return { cls: 'is-today', short: '今日', full: s };
     }
-    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
     if (m) {
-      const now = new Date();
-      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
       const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
       const diffDays = Math.round((dt.getTime() - today.getTime()) / 86400000);
-      if (diffDays < 0) return { cls: 'is-overdue', short: `逾期 ${Math.abs(diffDays)}天`, full: s };
-      if (diffDays === 0) return { cls: 'is-today', short: '今日', full: s };
-      return { cls: '', short: `${m[2]}-${m[3]}`, full: s };
+      if (diffDays < 0) return { cls: 'is-overdue', short: `${String(Number(m[2])).padStart(2, '0')}-${String(Number(m[3])).padStart(2, '0')}`, full: s };
+      if (diffDays === 0) {
+        if (hasClock) {
+          const dueMs = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(hmM[1]), Number(hmM[2]), 59).getTime();
+          if (dueMs < now.getTime()) {
+            return { cls: 'is-overdue', short: hmStr, full: s };
+          }
+          return { cls: 'is-today', short: `今日 ${hmStr}`, full: s };
+        }
+        return { cls: 'is-today', short: '今日', full: s };
+      }
+      return { cls: '', short: `${String(Number(m[2])).padStart(2, '0')}-${String(Number(m[3])).padStart(2, '0')}`, full: s };
     }
     return { cls: '', short: s.length > 10 ? s.slice(0, 10) : s, full: s };
   }

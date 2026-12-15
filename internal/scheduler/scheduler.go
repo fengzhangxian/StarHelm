@@ -1740,9 +1740,11 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 // ComputePostponedDue shifts an overdue due string onto targetDate (YYYY-MM-DD, defaults to local today),
 // preserving any explicit non-midnight HH:MM and otherwise defaulting to 23:59.
 func ComputePostponedDue(rawDue, targetDate string, now time.Time) string {
+	nowLocal := now.In(time.Local)
+	todayStr := nowLocal.Format("2006-01-02")
 	day := strings.TrimSpace(targetDate)
 	if day == "" {
-		day = now.In(time.Local).Format("2006-01-02")
+		day = todayStr
 	}
 	hm := "23:59"
 	s := strings.TrimSpace(rawDue)
@@ -1760,7 +1762,10 @@ func ComputePostponedDue(rawDue, targetDate string, now time.Time) string {
 		mm, errM := strconv.Atoi(s[i+3 : i+5])
 		if errH == nil && errM == nil && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 {
 			if !(hh == 0 && mm == 0) {
-				hm = fmt.Sprintf("%02d:%02d", hh, mm)
+				cand := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), hh, mm, 59, 0, time.Local)
+				if !(day == todayStr && cand.Before(nowLocal)) {
+					hm = fmt.Sprintf("%02d:%02d", hh, mm)
+				}
 			}
 			break
 		}

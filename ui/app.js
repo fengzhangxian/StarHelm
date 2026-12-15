@@ -4602,21 +4602,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return (dMs > 0 && dMs < endOfToday) || String(t.due || '').includes('今日');
   }
 
+  function hasExplicitDueClock(rawDue) {
+    const m = String(rawDue || '').match(/(?:^|\D)(\d{1,2}):(\d{2})(?:$|\D)/);
+    if (!m) return false;
+    const hh = Number(m[1]), mm = Number(m[2]);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return false;
+    return !((hh === 0 && mm === 0) || (hh === 23 && mm === 59));
+  }
+
   function isTaskOverdue(t, startOfToday) {
     if (!t || t.st === 'done' || t.st === 'cancelled' || t.st === 'archived' || isHandedOffTask(t)) return false;
     const dMs = taskDueMs(t);
-    return dMs > 0 && dMs < startOfToday;
+    if (dMs <= 0) return false;
+    if (dMs < startOfToday) return true;
+    if (hasExplicitDueClock(t.due)) {
+      return dMs + 59999 < Date.now();
+    }
+    return false;
   }
 
   function computePostponedDue(rawDue, targetDate = '') {
     const now = new Date();
-    const day = String(targetDate || '').trim() || `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    const todayStr = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    const day = String(targetDate || '').trim() || todayStr;
     let hm = '23:59';
-    const m = String(rawDue || '').match(/(?:^|\D)(\d{2}):(\d{2})(?:$|\D)/);
+    const m = String(rawDue || '').match(/(?:^|\D)(\d{1,2}):(\d{2})(?:$|\D)/);
     if (m) {
       const hh = Number(m[1]), mm = Number(m[2]);
       if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && !(hh === 0 && mm === 0)) {
-        hm = `${pad2(hh)}:${pad2(mm)}`;
+        const candMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 59).getTime();
+        if (!(day === todayStr && candMs < now.getTime())) {
+          hm = `${pad2(hh)}:${pad2(mm)}`;
+        }
       }
     }
     return `${day} ${hm}`;
@@ -5429,9 +5446,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const activeJob = window.StarHelmSmart?.getSplitJobForTask?.(t.id) || (Array.isArray(ui.snap?.splitJobs) ? ui.snap.splitJobs.find(j => j.taskId === t.id) : null);
     const jobSig = activeJob ? `${activeJob.status}:${activeJob.itemCount || 0}` : '';
     const splitSig = `${origin ? (origin.parentSerial || origin.parentTaskId || '1') : ''}:${sp.done}/${sp.total}:${t.splitReviewed ? 1 : 0}:${jobSig}`;
+    const nowDig = new Date();
+    const digTodayStart = new Date(nowDig.getFullYear(), nowDig.getMonth(), nowDig.getDate()).getTime();
+    const overdueFlag = isTaskOverdue(t, digTodayStart) ? 1 : 0;
     return [
       t.id, t.st, t.pinned ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
-      t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, t.sourceCreatedAt, t.sourceAssignee || '',
+      t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, overdueFlag, t.sourceCreatedAt, t.sourceAssignee || '',
       t.handedOffTo || '', t.handedOffAt || '',
       t.bayName, t.stalled ? 1 : 0, t.writebackStatus, t.queueOrder, t.shelvedUntil || '', t.scheduledDispatchAt || '', t.endedAt || t.completedAt || '', t.endedFrom || '', subSig, splitSig
     ].join('\u001f');
@@ -5691,9 +5711,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         let s = String(raw || '').trim();
         if (!s) return '';
         if (todayFlag) {
-          const hm = s.match(/\b(\d{2}:\d{2})\b/)?.[1] || '';
+          const hm = s.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || '';
           return (!hm || hm === '23:59' || hm === '00:00') ? '今日' : `今日 ${hm}`;
         }
+        s = s.replace(/^(?:今日|今天)\s+/, '');
         if (s.startsWith(curYearPrefix)) s = s.slice(curYearPrefix.length);
         s = s.replace(/\s+(?:23:59|00:00)(?::00)?$/, '');
         return s;

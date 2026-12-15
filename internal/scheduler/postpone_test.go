@@ -32,6 +32,15 @@ func TestComputePostponedDue(t *testing.T) {
 			t.Errorf("ComputePostponedDue(%q, %q) = %q, want %q", tc.rawDue, tc.targetDate, got, tc.want)
 		}
 	}
+	// When postponing a same-day task whose clock time (18:00) has already passed at 20:17,
+	// bump today's deadline to 23:59 instead of leaving it overdue at 18:00.
+	lateRef := time.Date(2026, 12, 15, 20, 17, 0, 0, time.Local)
+	if got := ComputePostponedDue("今日 18:00", "", lateRef); got != "2026-12-15 23:59" {
+		t.Errorf("ComputePostponedDue(same-day past clock) = %q, want 2026-12-15 23:59", got)
+	}
+	if got := ComputePostponedDue("2026-12-15 18:00", "", lateRef); got != "2026-12-15 23:59" {
+		t.Errorf("ComputePostponedDue(same-day iso past clock) = %q, want 2026-12-15 23:59", got)
+	}
 }
 
 func TestPostponeTasksBatchAndUndoPreservesMetadata(t *testing.T) {

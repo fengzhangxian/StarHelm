@@ -257,6 +257,20 @@ export function formatDueBadge(dueRaw?: string | null, isDone = false, nowMs = D
 
   if (s.includes('今日') || s.includes('今天')) {
     const timePart = s.replace(/今日|今天/g, '').trim();
+    const hmM = timePart.match(/^(\d{1,2}):(\d{2})$/);
+    if (!isDone && hmM) {
+      const hh = Number(hmM[1]);
+      const mm = Number(hmM[2]);
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && !((hh === 0 && mm === 0) || (hh === 23 && mm === 59))) {
+        const dueMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 59).getTime();
+        if (dueMs < nowMs) {
+          return {
+            label: `已逾期 · 今日 ${timePart}`,
+            tone: 'err',
+          };
+        }
+      }
+    }
     return {
       label: timePart ? `今日 ${timePart} 截止` : '今日截止',
       tone: isDone ? 'muted' : 'warn',
