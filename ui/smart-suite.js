@@ -1237,7 +1237,15 @@
       const c = swimlaneColForTask(t);
       if (c && grouped[c]) grouped[c].push(t);
     }
-    grouped.done.sort((a, b) => new Date(b.completedAt || b.updatedAt || 0) - new Date(a.completedAt || a.updatedAt || 0));
+    const cmpByUpdatedDesc = (a, b) => {
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
+      const ua = Date.parse(a.updatedAt || a.endedAt || a.completedAt || a.createdAt || '') || 0;
+      const ub = Date.parse(b.updatedAt || b.endedAt || b.completedAt || b.createdAt || '') || 0;
+      if (ua !== ub) return ub - ua;
+      return String(b.id || '').localeCompare(String(a.id || ''));
+    };
+    for (const k of Object.keys(grouped)) grouped[k].sort(cmpByUpdatedDesc);
 
     if (!filtered.length && (src !== 'all' || q)) {
       const srcNameMap = { all: '全部来源', dingtalk: '钉钉', dida365: '滴答', yunxiao: '云效', local: '本地' };
@@ -3613,6 +3621,16 @@
         unsplit.push(t);
       }
     }
+    const sortByUpdatedDesc = (a, b) => {
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
+      const ua = Date.parse(a.updatedAt || a.endedAt || a.completedAt || a.createdAt || '') || 0;
+      const ub = Date.parse(b.updatedAt || b.endedAt || b.completedAt || b.createdAt || '') || 0;
+      if (ua !== ub) return ub - ua;
+      return String(b.id || '').localeCompare(String(a.id || ''));
+    };
+    unsplit.sort(sortByUpdatedDesc);
+    done.sort(sortByUpdatedDesc);
     return { unsplit, done };
   }
 
@@ -4411,7 +4429,17 @@
       return defs.filter(g => g.items.length > 0);
     };
 
-    const swbGroups = buildSwbGroups();
+    const swbGroups = buildSwbGroups().map(grp => {
+      grp.items.sort((a, b) => {
+        const pinDiff = (b.task?.pinned ? 1 : 0) - (a.task?.pinned ? 1 : 0);
+        if (pinDiff !== 0) return pinDiff;
+        const ua = Date.parse(a.job?.updatedAt || a.task?.updatedAt || a.task?.createdAt || '') || 0;
+        const ub = Date.parse(b.job?.updatedAt || b.task?.updatedAt || b.task?.createdAt || '') || 0;
+        if (ua !== ub) return ub - ua;
+        return String(b.id || '').localeCompare(String(a.id || ''));
+      });
+      return grp;
+    });
     S._swbGroupCheckIds = Object.create(null);
     S._swbGroupOverdueMap = Object.create(null);
     const leftRowsHtml = swbGroups.length

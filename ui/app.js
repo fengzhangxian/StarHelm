@@ -4217,6 +4217,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function taskCreatedMs(t) {
     return parseTaskTimeMs(t.sourceCreatedAt, t.createdAt, false);
   }
+  function taskUpdatedMs(t) {
+    const raw = t?.updatedAt || t?.endedAt || t?.completedAt || t?.handedOffAt || t?.createdAt || '';
+    const ms = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(ms) ? ms : taskCreatedMs(t);
+  }
   function taskDueMs(t) {
     return parseTaskTimeMs(t.due, '', true);
   }
@@ -5040,29 +5045,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const cmp = String(a.title || '').localeCompare(String(b.title || ''), 'zh-CN') * dir;
         return cmp !== 0 ? cmp : tieBreak(a, b);
       }
-      const pDiff = (a.priority || 0) - (b.priority || 0);
-      if (pDiff !== 0) return pDiff * dir;
-      const da = taskDueMs(a), db = taskDueMs(b);
-      if (da && !db) return -1;
-      if (!da && db) return 1;
-      if (da !== db) return (da - db) * (dir === -1 ? 1 : -1);
-      const cDiff = (taskCreatedMs(a) - taskCreatedMs(b)) * dir;
-      return cDiff !== 0 ? cDiff : tieBreak(a, b);
+      // Default ('default' = 更新时间): strictly sort every group by updatedAt desc (or asc when flipped)
+      const ua = taskUpdatedMs(a), ub = taskUpdatedMs(b);
+      if (ua !== ub) return (ua - ub) * dir;
+      return tieBreak(a, b);
     });
   }
 
   function sortHistoryTasks(list) {
-    return [...list].sort((a, b) => {
-      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
-      if (pinDiff !== 0) return pinDiff;
-      const fa = taskFinishedMs(a);
-      const fb = taskFinishedMs(b);
-      if (fa !== fb) return fb - fa;
-      const ua = Date.parse(a.updatedAt || '') || 0;
-      const ub = Date.parse(b.updatedAt || '') || 0;
-      if (ua !== ub) return ub - ua;
-      return String(b.id || '').localeCompare(String(a.id || ''));
-    });
+    return sortSidebarTasks(list);
   }
 
   function fmtCompactFinishedTime(t, startOfToday, endOfToday) {
@@ -5530,15 +5521,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ctxDates: { startOfToday: startOfTodayFrame, endOfToday: startOfTodayFrame + 86400000 },
     };
     const attn    = sortSidebarTasks(tasks.filter(t => (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') && matchSidebarFilter(t)));
-    const active  = tasks.filter(t => (t.st === 'running' || t.st === 'queued') && matchSidebarFilter(t));
+    const active  = sortSidebarTasks(tasks.filter(t => (t.st === 'running' || t.st === 'queued') && matchSidebarFilter(t)));
     const inboxAll = sortSidebarTasks(tasks.filter(t => t.st === 'inbox' && matchSidebarFilter(t)));
     const inbox = inboxAll.filter(t => getTaskSplitChildCount(t) === 0);
     const splitTrack = inboxAll.filter(t => getTaskSplitChildCount(t) > 0);
     const shelved = sortSidebarTasks(tasks.filter(t => t.st === 'shelved' && matchSidebarFilter(t)));
-    const history = sortHistoryTasks(tasks.filter(t => (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') && matchSidebarFilter(t)));
-    const handedOff = tasks
-      .filter(t => isHandedOffTask(t) && matchSidebarFilter(t))
-      .sort((a, b) => (Date.parse(b.handedOffAt || b.updatedAt || '') || 0) - (Date.parse(a.handedOffAt || a.updatedAt || '') || 0));
+    const history = sortSidebarTasks(tasks.filter(t => (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') && matchSidebarFilter(t)));
+    const handedOff = sortSidebarTasks(tasks.filter(t => isHandedOffTask(t) && matchSidebarFilter(t)));
     const showArchSection = ui.showArchived || ui.searchQuery.trim() !== '';
     const archived = showArchSection ? sortSidebarTasks(tasks.filter(t => t.st === 'archived' && !isHandedOffTask(t) && matchSidebarFilter(t))) : [];
     _sbFilterFrameCache = null;
