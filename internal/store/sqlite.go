@@ -716,6 +716,17 @@ func (s *Store) GetTaskScreen(ctx context.Context, taskID string) (string, error
 // UpdateTask atomically reads, mutates, and persists a task row inside a single SQLite transaction,
 // preventing lost updates between concurrent Syncer, handleAgentEvent, AbortTask, and Dispatch calls.
 func (s *Store) UpdateTask(ctx context.Context, id string, mutate func(*domain.Task) (bool, error)) (*domain.Task, error) {
+	return s.updateTask(ctx, id, true, mutate)
+}
+
+// UpdateTaskQuiet persists task mutations inside a single SQLite transaction WITHOUT automatically
+// overwriting UpdatedAt. Callers may still set cur.UpdatedAt explicitly when a real user-visible
+// change occurred, while silent backfill / cache hydration / unchanged polling preserves UpdatedAt.
+func (s *Store) UpdateTaskQuiet(ctx context.Context, id string, mutate func(*domain.Task) (bool, error)) (*domain.Task, error) {
+	return s.updateTask(ctx, id, false, mutate)
+}
+
+func (s *Store) updateTask(ctx context.Context, id string, touchUpdatedAt bool, mutate func(*domain.Task) (bool, error)) (*domain.Task, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("store: begin tx: %w", err)
@@ -742,7 +753,9 @@ func (s *Store) UpdateTask(ctx context.Context, id string, mutate func(*domain.T
 	if !save {
 		return &t, nil
 	}
-	t.UpdatedAt = time.Now().UTC()
+	if touchUpdatedAt || t.UpdatedAt.IsZero() {
+		t.UpdatedAt = time.Now().UTC()
+	}
 	if t.WritebackStatus == "" {
 		t.WritebackStatus = domain.WritebackNone
 	}

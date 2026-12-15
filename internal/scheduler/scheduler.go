@@ -1,10 +1,12 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -357,27 +359,33 @@ func (s *Scheduler) backfillTaskProvenance(ctx context.Context) {
 		if t.Source == domain.SourceDingTalkDida && (t.SourceRequester == "" || t.SourceChannel == "") && t.Description != "" {
 			parsed := sources.ParseDingTalkFromDida(t.SourceProject, t.Title, t.Description, t.Tags, nil)
 			if parsed.Requester != "" || parsed.Channel != "" || parsed.CreatedAt != "" {
-				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+				_, _ = s.store.UpdateTaskQuiet(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+					changed := false
 					if cur.SourceRequester == "" && parsed.Requester != "" {
 						cur.SourceRequester = parsed.Requester
+						changed = true
 					}
 					if cur.SourceChannel == "" && parsed.Channel != "" {
 						cur.SourceChannel = parsed.Channel
+						changed = true
 					}
 					if cur.SourceCreatedAt == "" && parsed.CreatedAt != "" {
 						cur.SourceCreatedAt = parsed.CreatedAt
+						changed = true
 					}
 					if cur.SourceCategory == "" && parsed.Category != "" {
 						cur.SourceCategory = parsed.Category
+						changed = true
 					}
 					if len(parsed.Fields) > len(cur.Fields) {
 						cur.Fields = parsed.Fields
+						changed = true
 					}
-					return true, nil
+					return changed, nil
 				})
 			}
 		} else if t.SourceChannel == "" && t.SourceProject != "" && t.Source != domain.SourceLocal {
-			_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+			_, _ = s.store.UpdateTaskQuiet(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 				if cur.SourceChannel == "" {
 					cur.SourceChannel = cur.SourceProject
 					return true, nil
@@ -391,7 +399,7 @@ func (s *Scheduler) backfillTaskProvenance(ctx context.Context) {
 		if healedIdx := sources.HealDingTalkTasksContext(tasks, cfg.DingTalkSelfAliases); len(healedIdx) > 0 {
 			for _, idx := range healedIdx {
 				healed := tasks[idx]
-				_, _ = s.store.UpdateTask(ctx, healed.ID, func(cur *domain.Task) (bool, error) {
+				_, _ = s.store.UpdateTaskQuiet(ctx, healed.ID, func(cur *domain.Task) (bool, error) {
 					cur.Fields = healed.Fields
 					cur.Description = healed.Description
 					cur.SourceMedia = healed.SourceMedia
@@ -860,8 +868,8 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 				kind      string
 				snippet   string
 			)
-			_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-				// First check on a task with no persisted comments yet: silently seed baseline without notification storm.
+			_, _ = s.store.UpdateTaskQuiet(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+				// First check on a task with no persisted comments yet: silently seed baseline without bumping UpdatedAt or notification storm.
 				if !wasSeeded && len(cur.Comments) == 0 {
 					if len(remote) == 0 {
 						return false, nil
@@ -877,6 +885,7 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 				didChange = true
 				author, kind, snippet = a, k, sn
 				cur.Comments = remote
+				cur.UpdatedAt = time.Now().UTC()
 				return true, nil
 			})
 			if seededNow {
@@ -1962,18 +1971,33 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 		(meta.CurrentAssignee != "" && meta.CurrentAssignee != t.SourceAssignee)
 	if (len(meta.Comments) > 0 && t.Source != domain.SourceLocal) || len(media) > 0 || (meta.Description != "" && meta.Description != t.Description) || statusChanged {
 		nowSync := time.Now().UTC()
-		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		_, _ = s.store.UpdateTaskQuiet(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			beforeSnap := *cur
+			beforeSnap.LastSyncedAt = nil
+			beforeSnap.UpdatedAt = time.Time{}
+			beforeBytes, _ := json.Marshal(beforeSnap)
+
+			hadCommentsBefore := len(cur.Comments) > 0
+			realUpdate := statusChanged
 			if len(meta.Comments) > 0 && cur.Source != domain.SourceLocal {
+				mergedComments := meta.Comments
 				if cur.Source == domain.SourceDingTalkDida || cur.Source == domain.SourceDida {
-					meta.Comments = mergeTaskCommentsPreservingLocal(meta.Comments, cur.Comments)
+					mergedComments = mergeTaskCommentsPreservingLocal(meta.Comments, cur.Comments)
 				}
-				cur.Comments = meta.Comments
+				if hadCommentsBefore {
+					if cChanged, _, _, _ := sources.DiffRemoteComments(cur.Comments, mergedComments); cChanged {
+						realUpdate = true
+					}
+				}
+				meta.Comments = mergedComments
+				cur.Comments = mergedComments
 			}
 			if len(media) > 0 {
 				cur.SourceMedia = media
 			}
 			if meta.Description != "" && meta.Description != cur.Description {
 				cur.Description = meta.Description
+				realUpdate = true
 				for i := range cur.Fields {
 					if cur.Fields[i].Key == "描述" || cur.Fields[i].Key == "说明" {
 						cur.Fields[i].Value = meta.Description
@@ -1990,8 +2014,18 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 			if meta.CurrentAssignee != "" {
 				cur.SourceAssignee = meta.CurrentAssignee
 			}
+			afterSnap := *cur
+			afterSnap.LastSyncedAt = nil
+			afterSnap.UpdatedAt = time.Time{}
+			afterBytes, _ := json.Marshal(afterSnap)
+			if bytes.Equal(beforeBytes, afterBytes) {
+				return false, nil
+			}
 			if statusChanged {
 				cur.LastSyncedAt = &nowSync
+			}
+			if realUpdate {
+				cur.UpdatedAt = nowSync
 			}
 			return true, nil
 		})
@@ -4022,7 +4056,10 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	var rejectedByRace bool
 	var rejectedByQuit bool
 	var shouldCloseOrphanedReopen bool
-	updated, err := s.store.UpdateTask(persistCtx, taskID, func(cur *domain.Task) (bool, error) {
+	updated, err := s.store.UpdateTaskQuiet(persistCtx, taskID, func(cur *domain.Task) (bool, error) {
+		origStatus := cur.Status
+		origPhase := cur.Phase
+		filesMutated := false
 		if s.quitting.Load() {
 			rejectedByQuit = true
 			return false, nil
@@ -4090,6 +4127,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 		}
 		if len(gitFiles) > 0 && !fileChangesEqual(cur.Files, gitFiles) {
 			cur.Files = gitFiles
+			filesMutated = true
 			changed = true
 		}
 		// LiveScreen is persisted directly via SaveTaskScreen outside UpdateTask below so screen-only
@@ -4233,6 +4271,11 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			changed = true
 		}
 		if changed {
+			// Only bump UpdatedAt when real user-visible progress occurred (status/phase change, new AI reply, or changed files),
+			// never on silent Orca pane/worktree/session metadata rebinding!
+			if replyChanged || filesMutated || cur.Status != origStatus || cur.Phase != origPhase {
+				cur.UpdatedAt = now
+			}
 			dbChanged = true
 		}
 		return changed, nil

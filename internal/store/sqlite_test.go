@@ -289,3 +289,62 @@ func TestMigrateRichPushDefaultOneTime(t *testing.T) {
 		t.Fatalf("expected subsequent explicit PrivacyPushMode=true to be preserved")
 	}
 }
+
+func TestUpdateTaskQuietPreservesUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	oldTime := time.Date(2026, 12, 10, 8, 30, 0, 0, time.UTC)
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:         "tsk_quiet_1",
+		Source:     domain.SourceDingTalkDida,
+		ExternalID: "ext_q1",
+		Title:      "旧任务",
+		Status:     domain.StatusReview,
+		CreatedAt:  oldTime,
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	// Backdate UpdatedAt directly via UpdateTaskQuiet explicit timestamp to simulate a 5-day-old task.
+	if _, err := st.UpdateTaskQuiet(ctx, "tsk_quiet_1", func(cur *domain.Task) (bool, error) {
+		cur.UpdatedAt = oldTime
+		return true, nil
+	}); err != nil {
+		t.Fatalf("backdate UpdateTaskQuiet: %v", err)
+	}
+
+	// Silent metadata hydration via UpdateTaskQuiet MUST keep UpdatedAt == oldTime.
+	gotQuiet, err := st.UpdateTaskQuiet(ctx, "tsk_quiet_1", func(cur *domain.Task) (bool, error) {
+		cur.SourceChannel = "OONA 开发沟通群"
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateTaskQuiet: %v", err)
+	}
+	if !gotQuiet.UpdatedAt.Equal(oldTime) {
+		t.Fatalf("UpdateTaskQuiet bumped UpdatedAt: got %v, want %v", gotQuiet.UpdatedAt, oldTime)
+	}
+	reloaded, err := st.GetTask(ctx, "tsk_quiet_1")
+	if err != nil || reloaded == nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if !reloaded.UpdatedAt.Equal(oldTime) || reloaded.SourceChannel != "OONA 开发沟通群" {
+		t.Fatalf("persisted quiet task mismatch: updatedAt=%v channel=%q", reloaded.UpdatedAt, reloaded.SourceChannel)
+	}
+
+	// Normal UpdateTask MUST advance UpdatedAt.
+	gotBump, err := st.UpdateTask(ctx, "tsk_quiet_1", func(cur *domain.Task) (bool, error) {
+		cur.Title = "已修改标题"
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	if !gotBump.UpdatedAt.After(oldTime) {
+		t.Fatalf("UpdateTask did not bump UpdatedAt: got %v <= %v", gotBump.UpdatedAt, oldTime)
+	}
+}

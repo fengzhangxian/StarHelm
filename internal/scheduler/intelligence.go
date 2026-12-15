@@ -2384,37 +2384,53 @@ func (s *Scheduler) RefreshTrackedSplitParents(ctx context.Context, force bool) 
 			updates := s.syncer.RefreshSplitChildrenStatuses(tCtx, cfg, orgID, t.SplitChildren)
 			cancel()
 			if len(updates) > 0 {
-				refreshedParents++
-				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+				parentChanged := false
+				_, _ = s.store.UpdateTaskQuiet(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 					changed := false
+					realFieldChanged := false
 					for i := range cur.SplitChildren {
 						ch := &cur.SplitChildren[i]
 						upd, ok := updates[strings.TrimSpace(ch.YunxiaoID)]
 						if !ok {
 							continue
 						}
+						childChanged := false
 						if upd.SerialNumber != "" && upd.SerialNumber != ch.YunxiaoSerial {
 							ch.YunxiaoSerial = upd.SerialNumber
-							changed = true
+							childChanged = true
 						}
 						if upd.Status != "" && upd.Status != ch.YunxiaoStatus {
 							ch.YunxiaoStatus = upd.Status
-							changed = true
+							childChanged = true
 						}
 						if upd.AssigneeName != "" && upd.AssigneeName != ch.AssigneeName {
 							ch.AssigneeName = upd.AssigneeName
-							changed = true
+							childChanged = true
 						}
 						if upd.AssigneeID != "" && upd.AssigneeID != ch.AssigneeID {
 							ch.AssigneeID = upd.AssigneeID
+							childChanged = true
+						}
+						if childChanged {
+							tc := now
+							ch.StatusUpdatedAt = &tc
+							changed = true
+							realFieldChanged = true
+						} else if ch.StatusUpdatedAt == nil {
+							tc := now
+							ch.StatusUpdatedAt = &tc
 							changed = true
 						}
-						tc := now
-						ch.StatusUpdatedAt = &tc
-						changed = true
+					}
+					if realFieldChanged {
+						cur.UpdatedAt = now
+						parentChanged = true
 					}
 					return changed, nil
 				})
+				if parentChanged {
+					refreshedParents++
+				}
 			}
 		}
 		if prom, _, _ := s.EvaluateSplitParentCompletion(ctx, t.ID); prom {
