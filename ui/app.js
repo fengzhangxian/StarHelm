@@ -33018,6 +33018,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       permissionMode: String(r.permissionMode || 'editable'),
       autoAccept: Boolean(r.autoAccept),
       skipIfRunning: Boolean(r.skipIfRunning),
+      maxRetainRuns: Math.max(0, Number(r.maxRetainRuns) || 0),
+      maxRetainDays: Math.max(0, Number(r.maxRetainDays) || 0),
       trigger: {
         kind: tr.kind || 'cron',
         cronExpr: String(tr.cronExpr || '').trim(),
@@ -33265,6 +33267,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#autoIsCode')) d.isCodeTask = Boolean($('#autoIsCode').checked);
     if ($('#autoAccept')) d.autoAccept = Boolean($('#autoAccept').checked);
     if ($('#autoSkipRunning')) d.skipIfRunning = Boolean($('#autoSkipRunning').checked);
+    if ($('#autoMaxRetainRuns')) d.maxRetainRuns = Math.max(0, Math.min(1000, Math.floor(Number(g('#autoMaxRetainRuns')) || 0)));
+    if ($('#autoMaxRetainDays')) d.maxRetainDays = Math.max(0, Math.min(3650, Math.floor(Number(g('#autoMaxRetainDays')) || 0)));
     d.trigger = d.trigger || { kind: 'cron' };
     if ($('#autoCronExpr')) d.trigger.cronExpr = g('#autoCronExpr') || '';
     if ($('#autoIntervalMin')) d.trigger.intervalMinutes = Math.max(1, Number(g('#autoIntervalMin')) || 60);
@@ -33593,16 +33597,49 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <div style="font-size:11.5px;color:var(--text-3)">自动化执行结束时弹出 Windows 桌面通知并播放提示音。</div>`}
             </div>`).join('') : `<div style="font-size:12px;color:var(--text-3)">尚未添加回调。可配置 Webhook、钉钉群通知、桌面提醒或创建后续待办。</div>`}
         </div>
+      </div>
+
+      <div class="auto-sec-card">
+        <div class="auto-sec-title">
+          <span>执行记录保留策略</span>
+          <small style="color:var(--text-3);font-weight:400">0 表示不限制；超出后自动清理已结束的历史记录</small>
+        </div>
+        <div class="auto-grid-2">
+          <div class="s-field">
+            <label><span>最多保留条数</span></label>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input id="autoMaxRetainRuns" type="number" min="0" max="1000" class="native-input" style="width:92px" value="${esc(Math.max(0, Number(d.maxRetainRuns) || 0))}" />
+              <div class="chip-row">
+                ${[[0, '不限'], [10, '10 条'], [30, '30 条'], [50, '50 条'], [100, '100 条']].map(([n, lbl]) =>
+                  `<button type="button" class="chip-toggle${(Number(d.maxRetainRuns) || 0) === n ? ' active' : ''}" data-auto-retain-runs="${n}">${lbl}</button>`).join('')}
+              </div>
+            </div>
+          </div>
+          <div class="s-field">
+            <label><span>保留时间范围（天）</span></label>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input id="autoMaxRetainDays" type="number" min="0" max="3650" class="native-input" style="width:92px" value="${esc(Math.max(0, Number(d.maxRetainDays) || 0))}" />
+              <div class="chip-row">
+                ${[[0, '不限'], [1, '1 天'], [3, '3 天'], [7, '7 天'], [30, '30 天']].map(([n, lbl]) =>
+                  `<button type="button" class="chip-toggle${(Number(d.maxRetainDays) || 0) === n ? ' active' : ''}" data-auto-retain-days="${n}">${lbl}</button>`).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
       </div>`;
 
     ui.autoRunExpanded = ui.autoRunExpanded || Object.create(null);
+    const clearableRunsCnt = shownRuns.filter(r => r.status !== 'running').length;
     const runsHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
         <div class="seg-native">
           <button type="button" class="${runsScope === 'selected' ? 'active' : ''}" data-auto-runs-scope="selected">当前规则记录 (${ruleRuns.length})</button>
           <button type="button" class="${runsScope === 'all' ? 'active' : ''}" data-auto-runs-scope="all">全部执行记录 (${allRuns.length})</button>
         </div>
-        <button type="button" class="btn" id="btnAutoRefreshRuns" style="height:27px;font-size:11.5px">刷新记录</button>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${clearableRunsCnt > 0 ? `<button type="button" class="btn" id="btnAutoClearRuns" style="height:27px;font-size:11.5px;color:var(--danger)">${runsScope === 'selected' && d.id ? '清空当前记录' : '清空全部记录'}</button>` : ''}
+          <button type="button" class="btn" id="btnAutoRefreshRuns" style="height:27px;font-size:11.5px">刷新记录</button>
+        </div>
       </div>
       ${shownRuns.length ? shownRuns.map((run, runIdx) => {
         const stDot = run.status === 'completed' ? 'ok' : run.status === 'failed' ? 'err' : 'run pulse';
@@ -33628,6 +33665,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 ${sumText ? `<button type="button" class="sb-mini-act" data-auto-copy-run="${esc(run.id)}" title="复制本次执行报告">复制报告</button>` : ''}
                 ${isLongSum ? `<button type="button" class="sb-mini-act" data-auto-toggle-run="${esc(run.id)}">${isExpanded ? '收起' : '展开全文'}</button>` : ''}
                 ${run.taskId ? `<button type="button" class="sb-mini-act" data-auto-jump-task="${esc(run.taskId)}">查看任务终端 →</button>` : ''}
+                ${run.status !== 'running' ? `<button type="button" class="sb-mini-act" data-auto-del-run="${esc(run.id)}" style="color:var(--danger)" title="删除该条执行记录">删除</button>` : ''}
               </div>
             </div>
             ${sumText ? `<div class="auto-run-sum md-prose${isExpanded ? '' : ' is-collapsed'}">${renderMarkdown(sumText, run.taskId || '')}</div>` : ''}
@@ -33867,13 +33905,58 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       renderAutomationsPanel($('#mainStage'));
       return;
     }
+    const delRunBtn = e.target.closest('[data-auto-del-run]');
+    if (delRunBtn) {
+      const rid = delRunBtn.dataset.autoDelRun;
+      if (rid) {
+        try {
+          await callBackend('deleteAutomationRun', { id: rid });
+          toast('已删除该条执行记录');
+          await loadAutomationsData(true);
+        } catch (err) {
+          toast('删除失败：' + (err?.message || err), 'warn');
+        }
+      }
+      return;
+    }
+    if (id === 'btnAutoClearRuns') {
+      const runsScope = ui.autoRunsScope || 'selected';
+      const targetAutoId = (runsScope === 'selected' && ui.autoDraft?.id) ? ui.autoDraft.id : '';
+      const scopeLabel = targetAutoId ? `规则「${ui.autoDraft?.name || targetAutoId}」的已结束执行记录` : '全部已结束的自动化执行记录';
+      if (!window.confirm(`确定清空${scopeLabel}吗？（进行中的记录会保留）`)) return;
+      try {
+        const res = await callBackend('clearAutomationRuns', { automationId: targetAutoId });
+        toast(`已清空 ${Number(res?.deleted || 0)} 条执行记录`);
+        await loadAutomationsData(true);
+      } catch (err) {
+        toast('清空失败：' + (err?.message || err), 'warn');
+      }
+      return;
+    }
+    const retainRunsBtn = e.target.closest('[data-auto-retain-runs]');
+    if (retainRunsBtn && ui.autoDraft) {
+      syncAutomationDraftFromDOM();
+      ui.autoDraft.maxRetainRuns = Math.max(0, Number(retainRunsBtn.dataset.autoRetainRuns) || 0);
+      renderAutomationsPanel($('#mainStage'));
+      return;
+    }
+    const retainDaysBtn = e.target.closest('[data-auto-retain-days]');
+    if (retainDaysBtn && ui.autoDraft) {
+      syncAutomationDraftFromDOM();
+      ui.autoDraft.maxRetainDays = Math.max(0, Number(retainDaysBtn.dataset.autoRetainDays) || 0);
+      renderAutomationsPanel($('#mainStage'));
+      return;
+    }
     const jumpTask = e.target.closest('[data-auto-jump-task]');
     if (jumpTask) {
       const tid = jumpTask.dataset.autoJumpTask;
       if (tid) {
         const targetTask = (ui.snap?.tasks || []).find(x => x.id === tid);
         if (targetTask) {
-          if (targetTask.st === 'done' || targetTask.st === 'failed' || targetTask.st === 'cancelled') {
+          if (isAutomationTask(targetTask) && targetTask.st !== 'archived') {
+            ui.showAutoTasks = true;
+            ui._sbForceCollapsed?.delete?.('autoTasks');
+          } else if (targetTask.st === 'done' || targetTask.st === 'failed' || targetTask.st === 'cancelled') {
             ui.showHistory = true;
             ui._sbForceCollapsed?.delete?.('history');
           } else if (targetTask.st === 'archived') {

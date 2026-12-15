@@ -803,6 +803,8 @@ export interface AutomationRule {
   sandbox?: string;
   autoAccept?: boolean;
   skipIfRunning?: boolean;
+  maxRetainRuns?: number;
+  maxRetainDays?: number;
   callbacks?: AutomationCallback[];
   lastRunAt?: string | null;
   nextRunAt?: string | null;

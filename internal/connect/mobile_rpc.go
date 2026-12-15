@@ -85,6 +85,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.toggleAutomation":         true,
 	"mobile.runAutomationNow":         true,
 	"mobile.listAutomationRuns":       true,
+	"mobile.deleteAutomationRun":      true,
+	"mobile.clearAutomationRuns":      true,
 	"mobile.testAutomationCallback":   true,
 	"mobile.fetchTaskMeta":            true,
 	"mobile.editTask":                 true,
@@ -256,7 +258,8 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.listAutomations", "mobile.listAutomationTemplates", "mobile.saveAutomation",
 		"mobile.deleteAutomation", "mobile.toggleAutomation", "mobile.runAutomationNow",
-		"mobile.listAutomationRuns", "mobile.testAutomationCallback":
+		"mobile.listAutomationRuns", "mobile.deleteAutomationRun", "mobile.clearAutomationRuns",
+		"mobile.testAutomationCallback":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.fetchTaskMeta",

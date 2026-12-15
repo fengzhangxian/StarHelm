@@ -549,6 +549,8 @@ export function normalizeRuleForCompare(rule: AutomationRule | null): string {
     permissionMode: rule.permissionMode || 'editable',
     autoAccept: Boolean(rule.autoAccept),
     skipIfRunning: Boolean(rule.skipIfRunning),
+    maxRetainRuns: Math.max(0, Number(rule.maxRetainRuns) || 0),
+    maxRetainDays: Math.max(0, Number(rule.maxRetainDays) || 0),
     trigger: {
       kind: tr.kind || 'cron',
       cronExpr: String(tr.cronExpr || '').trim(),

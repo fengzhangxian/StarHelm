@@ -2119,6 +2119,31 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.ListAutomationRuns(ctx, p.AutomationID, p.Limit)
 
+	case "deleteAutomationRun":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("执行记录 ID 不能为空")
+		}
+		if err := s.sched.DeleteAutomationRun(ctx, p.ID); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "clearAutomationRuns":
+		var p struct {
+			AutomationID string `json:"automationId"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		deleted, err := s.sched.ClearAutomationRuns(ctx, p.AutomationID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "deleted": deleted}, nil
+
 	case "testAutomationCallback":
 		var cb domain.AutomationCallback
 		if err := json.Unmarshal(raw, &cb); err != nil {

@@ -1132,6 +1132,8 @@ type AutomationRule struct {
 	Sandbox        string               `json:"sandbox,omitempty"`
 	AutoAccept     bool                 `json:"autoAccept,omitempty"`
 	SkipIfRunning  bool                 `json:"skipIfRunning,omitempty"`
+	MaxRetainRuns  int                  `json:"maxRetainRuns,omitempty"` // 0 = unlimited; max finished runs kept per rule
+	MaxRetainDays  int                  `json:"maxRetainDays,omitempty"` // 0 = unlimited; max age in days for finished runs
 	Callbacks      []AutomationCallback `json:"callbacks,omitempty"`
 	LastRunAt      *time.Time           `json:"lastRunAt,omitempty"`
 	NextRunAt      *time.Time           `json:"nextRunAt,omitempty"`

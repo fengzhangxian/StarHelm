@@ -2176,6 +2176,19 @@ export default function App() {
                       void refreshAllFromHost(clientRef.current, activeHost.hostId);
                     }
                   }}
+                  onDeleteRun={async runId => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    await clientRef.current.call('mobile.deleteAutomationRun', { id: runId });
+                    await refreshAutomationsFromHost(clientRef.current);
+                  }}
+                  onClearRuns={async automationId => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    const res = await clientRef.current.call<{ deleted?: number }>('mobile.clearAutomationRuns', {
+                      automationId,
+                    });
+                    await refreshAutomationsFromHost(clientRef.current);
+                    return Number(res?.deleted || 0);
+                  }}
                   onTestCallback={async (cb: AutomationCallback) => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
                     return clientRef.current.call<AutomationCallbackResult>(

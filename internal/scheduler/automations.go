@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"starhelm/internal/domain"
@@ -238,6 +239,70 @@ func (s *Scheduler) ListAutomationRuns(ctx context.Context, automationID string,
 	return s.store.ListAutomationRuns(ctx, automationID, limit)
 }
 
+func (s *Scheduler) cleanupPrunedAutoTasks(ctx context.Context, taskIDs []string) bool {
+	removedAny := false
+	for _, tid := range taskIDs {
+		tid = strings.TrimSpace(tid)
+		if !strings.HasPrefix(tid, "auto_tsk_") {
+			continue
+		}
+		if _, _, err := s.store.DeleteTask(ctx, tid, false, func(cur *domain.Task) error {
+			if cur.Status == domain.StatusRunning || cur.Status == domain.StatusQueued {
+				return errors.New("task still active")
+			}
+			return nil
+		}); err == nil {
+			removedAny = true
+		}
+	}
+	return removedAny
+}
+
+func (s *Scheduler) pruneAutomationRunsForRule(ctx context.Context, rule domain.AutomationRule) int {
+	if rule.ID == "" || (rule.MaxRetainRuns <= 0 && rule.MaxRetainDays <= 0) {
+		return 0
+	}
+	deleted, taskIDs, err := s.store.PruneAutomationRuns(ctx, rule.ID, rule.MaxRetainRuns, rule.MaxRetainDays, time.Now().UTC())
+	if err != nil || deleted == 0 {
+		return 0
+	}
+	if s.cleanupPrunedAutoTasks(ctx, taskIDs) {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	return deleted
+}
+
+func (s *Scheduler) DeleteAutomationRun(ctx context.Context, runID string) error {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return errors.New("执行记录 ID 不能为空")
+	}
+	taskID, err := s.store.DeleteAutomationRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if taskID != "" && s.cleanupPrunedAutoTasks(ctx, []string{taskID}) {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	s.emit("automation:changed", nil)
+	return nil
+}
+
+func (s *Scheduler) ClearAutomationRuns(ctx context.Context, automationID string) (int, error) {
+	deleted, taskIDs, err := s.store.ClearAutomationRuns(ctx, automationID)
+	if err != nil {
+		return 0, err
+	}
+	if len(taskIDs) > 0 && s.cleanupPrunedAutoTasks(ctx, taskIDs) {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	s.emit("automation:changed", nil)
+	return deleted, nil
+}
+
 func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRule) (domain.AutomationRule, error) {
 	rule.Name = strings.TrimSpace(rule.Name)
 	rule.Prompt = strings.TrimSpace(rule.Prompt)
@@ -277,6 +342,18 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 			rule.Callbacks[i].OnStatus = "all"
 		}
 	}
+	if rule.MaxRetainRuns < 0 {
+		rule.MaxRetainRuns = 0
+	}
+	if rule.MaxRetainRuns > 1000 {
+		rule.MaxRetainRuns = 1000
+	}
+	if rule.MaxRetainDays < 0 {
+		rule.MaxRetainDays = 0
+	}
+	if rule.MaxRetainDays > 3650 {
+		rule.MaxRetainDays = 3650
+	}
 	nextRun, err := ComputeNextAutomationRun(rule, time.Now())
 	if err != nil {
 		return domain.AutomationRule{}, err
@@ -285,6 +362,7 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 	if err := s.store.SaveAutomation(ctx, rule); err != nil {
 		return domain.AutomationRule{}, err
 	}
+	s.pruneAutomationRunsForRule(ctx, rule)
 	s.emit("automation:changed", nil)
 	return rule, nil
 }
@@ -373,6 +451,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 			rule.NextRunAt = nextRun
 		}
 		_ = s.store.SaveAutomation(ctx, *rule)
+		s.pruneAutomationRunsForRule(ctx, *rule)
 		s.emit("automation:changed", nil)
 		return failedRun, err
 	}
@@ -427,6 +506,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 		if freshRule, rErr := s.store.GetAutomation(ctx, rule.ID); rErr == nil && freshRule != nil {
 			freshRule.LastStatus = "failed"
 			_ = s.store.SaveAutomation(ctx, *freshRule)
+			s.pruneAutomationRunsForRule(ctx, *freshRule)
 		}
 		s.emit("automation:changed", nil)
 		s.emit("state:changed", nil)
@@ -438,6 +518,8 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	return run, nil
 }
 
+var lastAutoRetentionSweepUnix atomic.Int64
+
 // tickAutomations evaluates all enabled time-based automation rules every 5 seconds in RunBackgroundLoops.
 func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 	if s.quitting.Load() || ctx.Err() != nil {
@@ -448,6 +530,22 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		return
 	}
 	nowUTC := now.UTC()
+	// Periodically enforce time-based retention (every 30 minutes) even for idle rules
+	nowUnix := nowUTC.Unix()
+	prevSweep := lastAutoRetentionSweepUnix.Load()
+	if nowUnix-prevSweep >= 1800 && lastAutoRetentionSweepUnix.CompareAndSwap(prevSweep, nowUnix) {
+		prunedAny := false
+		for _, r := range rules {
+			if r.MaxRetainRuns > 0 || r.MaxRetainDays > 0 {
+				if s.pruneAutomationRunsForRule(ctx, r) > 0 {
+					prunedAny = true
+				}
+			}
+		}
+		if prunedAny {
+			s.emit("automation:changed", nil)
+		}
+	}
 	for _, rule := range rules {
 		if !rule.Enabled || rule.NextRunAt == nil || rule.NextRunAt.IsZero() {
 			continue
@@ -569,6 +667,7 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 				if finalStatus == "completed" && rule.AutoAccept {
 					_, _ = s.ReviewAccept(persistCtx, taskID, false, "自动化规则执行完成并自动归档验收")
 				}
+				s.pruneAutomationRunsForRule(persistCtx, *rule)
 				persistCancel()
 			}
 			s.emit("automation:changed", nil)

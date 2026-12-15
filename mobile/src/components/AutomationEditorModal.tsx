@@ -746,6 +746,139 @@ function AutomationEditorModalInner({
                       />
                     </View>
                   )}
+
+                  {/* Retention Policy (max runs count & max days) */}
+                  <View style={{ gap: 10, paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border }}>
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>
+                        执行记录最多保留条数（0 = 不限）
+                      </Text>
+                      <View style={styles.chipWrap}>
+                        {([
+                          [0, '不限'],
+                          [10, '10 条'],
+                          [30, '30 条'],
+                          [50, '50 条'],
+                          [100, '100 条'],
+                        ] as Array<[number, string]>).map(([n, lbl]) => {
+                          const active = (Number(draft.maxRetainRuns) || 0) === n;
+                          return (
+                            <Pressable
+                              key={n}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateDraft({ maxRetainRuns: n });
+                              }}
+                              style={[
+                                styles.chip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 12,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {lbl}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        <TextInput
+                          style={[
+                            styles.input,
+                            {
+                              width: 72,
+                              paddingVertical: 6,
+                              paddingHorizontal: 10,
+                              fontSize: 12.5,
+                              backgroundColor: theme.sub,
+                              borderColor: theme.border,
+                              color: theme.text1,
+                            },
+                          ]}
+                          keyboardType="number-pad"
+                          value={String(Math.max(0, Number(draft.maxRetainRuns) || 0))}
+                          onChangeText={v => {
+                            const num = Math.max(0, Math.min(1000, parseInt(v.replace(/\D/g, ''), 10) || 0));
+                            updateDraft({ maxRetainRuns: num });
+                          }}
+                          placeholder="0"
+                          placeholderTextColor={theme.text3}
+                        />
+                      </View>
+                    </View>
+
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>
+                        执行记录保留天数（0 = 不限）
+                      </Text>
+                      <View style={styles.chipWrap}>
+                        {([
+                          [0, '不限'],
+                          [1, '1 天'],
+                          [3, '3 天'],
+                          [7, '7 天'],
+                          [30, '30 天'],
+                        ] as Array<[number, string]>).map(([n, lbl]) => {
+                          const active = (Number(draft.maxRetainDays) || 0) === n;
+                          return (
+                            <Pressable
+                              key={n}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateDraft({ maxRetainDays: n });
+                              }}
+                              style={[
+                                styles.chip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 12,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {lbl}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        <TextInput
+                          style={[
+                            styles.input,
+                            {
+                              width: 72,
+                              paddingVertical: 6,
+                              paddingHorizontal: 10,
+                              fontSize: 12.5,
+                              backgroundColor: theme.sub,
+                              borderColor: theme.border,
+                              color: theme.text1,
+                            },
+                          ]}
+                          keyboardType="number-pad"
+                          value={String(Math.max(0, Number(draft.maxRetainDays) || 0))}
+                          onChangeText={v => {
+                            const num = Math.max(0, Math.min(3650, parseInt(v.replace(/\D/g, ''), 10) || 0));
+                            updateDraft({ maxRetainDays: num });
+                          }}
+                          placeholder="0"
+                          placeholderTextColor={theme.text3}
+                        />
+                      </View>
+                    </View>
+                  </View>
                 </View>
               </GlassSurface>
 

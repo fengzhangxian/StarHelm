@@ -172,3 +172,136 @@ func (s *Store) GetAutomationRunByTask(ctx context.Context, taskID string) (*dom
 	}
 	return &run, nil
 }
+
+// DeleteAutomationRun deletes a single run record by ID and returns its linked taskID (if any).
+func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, error) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return "", nil
+	}
+	var taskID string
+	err := s.rdb().QueryRowContext(ctx, `SELECT task_id FROM automation_runs WHERE id = ?`, runID).Scan(&taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE id = ?`, runID); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(taskID), nil
+}
+
+// ClearAutomationRuns deletes all non-running execution runs (for one rule or globally when automationID == "").
+// Returns deleted count and linked task IDs so callers can clean up orphaned automation tasks.
+func (s *Store) ClearAutomationRuns(ctx context.Context, automationID string) (int, []string, error) {
+	automationID = strings.TrimSpace(automationID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if automationID != "" {
+		rows, err = s.rdb().QueryContext(ctx, `SELECT id, task_id FROM automation_runs WHERE automation_id = ? AND status != 'running'`, automationID)
+	} else {
+		rows, err = s.rdb().QueryContext(ctx, `SELECT id, task_id FROM automation_runs WHERE status != 'running'`)
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	var runIDs []string
+	var taskIDs []string
+	for rows.Next() {
+		var rid, tid string
+		if rows.Scan(&rid, &tid) == nil && rid != "" {
+			runIDs = append(runIDs, rid)
+			if tid = strings.TrimSpace(tid); tid != "" {
+				taskIDs = append(taskIDs, tid)
+			}
+		}
+	}
+	rows.Close()
+	if len(runIDs) == 0 {
+		return 0, nil, nil
+	}
+	if automationID != "" {
+		_, err = s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE automation_id = ? AND status != 'running'`, automationID)
+	} else {
+		_, err = s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE status != 'running'`)
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	return len(runIDs), taskIDs, nil
+}
+
+// PruneAutomationRuns enforces per-rule retention limits (maxRuns count and/or maxDays age)
+// on finished (non-running) runs for automationID, returning deleted count and linked task IDs.
+func (s *Store) PruneAutomationRuns(ctx context.Context, automationID string, maxRuns, maxDays int, now time.Time) (int, []string, error) {
+	automationID = strings.TrimSpace(automationID)
+	if automationID == "" || (maxRuns <= 0 && maxDays <= 0) {
+		return 0, nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cutoff := time.Time{}
+	if maxDays > 0 {
+		cutoff = now.UTC().Add(-time.Duration(maxDays) * 24 * time.Hour)
+	}
+	rows, err := s.rdb().QueryContext(ctx,
+		`SELECT id, task_id, started_at FROM automation_runs WHERE automation_id = ? AND status != 'running' ORDER BY started_at DESC`,
+		automationID,
+	)
+	if err != nil {
+		return 0, nil, err
+	}
+	var toDeleteIDs []string
+	var toDeleteTasks []string
+	idx := 0
+	for rows.Next() {
+		var rid, tid, startedStr string
+		if rows.Scan(&rid, &tid, &startedStr) != nil || rid == "" {
+			continue
+		}
+		overCount := maxRuns > 0 && idx >= maxRuns
+		overAge := false
+		if !cutoff.IsZero() {
+			if ts, pErr := time.Parse(time.RFC3339, strings.TrimSpace(startedStr)); pErr == nil && ts.Before(cutoff) {
+				overAge = true
+			}
+		}
+		if overCount || overAge {
+			toDeleteIDs = append(toDeleteIDs, rid)
+			if tid = strings.TrimSpace(tid); tid != "" {
+				toDeleteTasks = append(toDeleteTasks, tid)
+			}
+		}
+		idx++
+	}
+	rows.Close()
+	if len(toDeleteIDs) == 0 {
+		return 0, nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM automation_runs WHERE id = ?`)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, nil, err
+	}
+	for _, rid := range toDeleteIDs {
+		if _, err := stmt.ExecContext(ctx, rid); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			return 0, nil, err
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return len(toDeleteIDs), toDeleteTasks, nil
+}

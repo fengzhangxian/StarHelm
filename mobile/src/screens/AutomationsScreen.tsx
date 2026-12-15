@@ -49,6 +49,8 @@ export interface AutomationsScreenProps {
   onDeleteRule: (id: string) => Promise<void>;
   onToggleRule: (id: string, enabled: boolean) => Promise<void>;
   onRunRuleNow: (id: string) => Promise<void>;
+  onDeleteRun?: (id: string) => Promise<void>;
+  onClearRuns?: (automationId: string) => Promise<number>;
   onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
   onJumpToTask: (taskId: string) => void;
 }
@@ -71,6 +73,8 @@ export function AutomationsScreen({
   onDeleteRule,
   onToggleRule,
   onRunRuleNow,
+  onDeleteRun,
+  onClearRuns,
   onTestCallback,
   onJumpToTask,
 }: AutomationsScreenProps) {
@@ -445,65 +449,110 @@ export function AutomationsScreen({
       ) : (
         /* TAB 2: Execution Runs */
         <View style={styles.flex1}>
-          {rules.length > 0 && (
-            <View style={styles.filterBar}>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterScroll}>
-                <Pressable
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    setRunsRuleFilter('all');
-                  }}
-                  style={[
-                    styles.filterChip,
-                    {
-                      backgroundColor: runsRuleFilter === 'all' ? theme.accentSoft : theme.sub,
-                      borderColor: runsRuleFilter === 'all' ? theme.accent : theme.border,
-                    },
-                  ]}
+          {(() => {
+            const clearableRuns = filteredRuns.filter(r => r.status !== 'running');
+            if (rules.length === 0 && clearableRuns.length === 0) return null;
+            return (
+              <View style={[styles.filterBar, { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 18 }]}>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.filterScroll}
+                  style={{ flex: 1 }}
                 >
-                  <Text
-                    style={{
-                      color: runsRuleFilter === 'all' ? theme.accent : theme.text2,
-                      fontSize: 12,
-                      fontWeight: runsRuleFilter === 'all' ? '700' : '500',
+                  <Pressable
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setRunsRuleFilter('all');
                     }}
+                    style={[
+                      styles.filterChip,
+                      {
+                        backgroundColor: runsRuleFilter === 'all' ? theme.accentSoft : theme.sub,
+                        borderColor: runsRuleFilter === 'all' ? theme.accent : theme.border,
+                      },
+                    ]}
                   >
-                    全部记录 ({runs.length})
-                  </Text>
-                </Pressable>
-                {rules.map(r => {
-                  const active = runsRuleFilter === r.id;
-                  return (
-                    <Pressable
-                      key={r.id}
-                      onPress={() => {
-                        Haptics.selectionAsync().catch(() => {});
-                        setRunsRuleFilter(r.id);
+                    <Text
+                      style={{
+                        color: runsRuleFilter === 'all' ? theme.accent : theme.text2,
+                        fontSize: 12,
+                        fontWeight: runsRuleFilter === 'all' ? '700' : '500',
                       }}
-                      style={[
-                        styles.filterChip,
-                        {
-                          backgroundColor: active ? theme.accentSoft : theme.sub,
-                          borderColor: active ? theme.accent : theme.border,
-                        },
-                      ]}
                     >
-                      <Text
-                        style={{
-                          color: active ? theme.accent : theme.text2,
-                          fontSize: 12,
-                          fontWeight: active ? '700' : '500',
+                      全部记录 ({runs.length})
+                    </Text>
+                  </Pressable>
+                  {rules.map(r => {
+                    const active = runsRuleFilter === r.id;
+                    return (
+                      <Pressable
+                        key={r.id}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setRunsRuleFilter(r.id);
                         }}
-                        numberOfLines={1}
+                        style={[
+                          styles.filterChip,
+                          {
+                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                            borderColor: active ? theme.accent : theme.border,
+                          },
+                        ]}
                       >
-                        {r.name}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            </View>
-          )}
+                        <Text
+                          style={{
+                            color: active ? theme.accent : theme.text2,
+                            fontSize: 12,
+                            fontWeight: active ? '700' : '500',
+                          }}
+                          numberOfLines={1}
+                        >
+                          {r.name}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+                {online && onClearRuns && clearableRuns.length > 0 && (
+                  <Pressable
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      const targetId = runsRuleFilter === 'all' ? '' : runsRuleFilter;
+                      const ruleName = targetId ? (rules.find(x => x.id === targetId)?.name || targetId) : '';
+                      Alert.alert(
+                        '清空执行记录',
+                        targetId
+                          ? `确定清空「${ruleName}」的 ${clearableRuns.length} 条已结束记录吗？（运行中的记录会保留）`
+                          : `确定清空全部 ${clearableRuns.length} 条已结束的执行记录吗？（运行中的记录会保留）`,
+                        [
+                          { text: '取消', style: 'cancel' },
+                          {
+                            text: '清空',
+                            style: 'destructive',
+                            onPress: () => {
+                              void onClearRuns(targetId).catch(e => {
+                                Alert.alert('清空失败', e instanceof Error ? e.message : String(e));
+                              });
+                            },
+                          },
+                        ],
+                      );
+                    }}
+                    style={[
+                      styles.filterChip,
+                      {
+                        backgroundColor: theme.errSoft,
+                        borderColor: theme.errBorder,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.err, fontSize: 12, fontWeight: '700' }}>清空</Text>
+                  </Pressable>
+                )}
+              </View>
+            );
+          })()}
 
           <FlatList
             ref={runsListRef}
@@ -556,6 +605,29 @@ export function AutomationsScreen({
                       <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={1}>
                         {run.automationName || run.automationId}
                       </Text>
+                      {online && onDeleteRun && !isRun && (
+                        <Pressable
+                          accessibilityLabel="删除记录"
+                          hitSlop={8}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            Alert.alert('删除执行记录', '确定删除这条自动化执行记录吗？', [
+                              { text: '取消', style: 'cancel' },
+                              {
+                                text: '删除',
+                                style: 'destructive',
+                                onPress: () => {
+                                  void onDeleteRun(run.id).catch(e => {
+                                    Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
+                                  });
+                                },
+                              },
+                            ]);
+                          }}
+                        >
+                          <Ionicons name="trash-outline" size={16} color={theme.text3} />
+                        </Pressable>
+                      )}
                     </View>
 
                     <View style={styles.chipRow}>

@@ -494,3 +494,95 @@ func TestAutomationCompletedSuppressesGenericNotification(t *testing.T) {
 		t.Fatalf("expected zero task:done push events for completed automation task, got %v", gotDone)
 	}
 }
+
+func TestAutomationRunDeleteClearAndRetentionPrune(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	rule, err := sched.SaveAutomation(ctx, domain.AutomationRule{
+		Name:          "保留策略测试",
+		Enabled:       true,
+		Prompt:        "定时检查",
+		StationID:     domain.StationCloudAI,
+		Trigger:       domain.AutomationTrigger{Kind: "manual"},
+		MaxRetainRuns: 3,
+		MaxRetainDays: 7,
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation: %v", err)
+	}
+
+	now := time.Now().UTC()
+	seedRun := func(id, taskID, status string, ageHours int) {
+		stAt := now.Add(-time.Duration(ageHours) * time.Hour)
+		if taskID != "" {
+			tkStatus := domain.StatusDone
+			if status == "running" {
+				tkStatus = domain.StatusRunning
+			}
+			_ = st.SaveTask(ctx, domain.Task{
+				ID: taskID, ExternalID: taskID, Source: domain.SourceLocal,
+				Title: "[自动] " + id, Status: tkStatus, CreatedAt: stAt, UpdatedAt: stAt,
+			})
+		}
+		if err := st.SaveAutomationRun(ctx, domain.AutomationRun{
+			ID: id, AutomationID: rule.ID, AutomationName: rule.Name,
+			TriggerReason: "cron", TaskID: taskID, Status: status, StartedAt: stAt,
+		}); err != nil {
+			t.Fatalf("SaveAutomationRun(%s): %v", id, err)
+		}
+	}
+
+	// Seed 1 active running + 5 finished runs (including 1 older than 7 days)
+	seedRun("arun_running", "auto_tsk_run", "running", 0)
+	seedRun("arun_1", "auto_tsk_1", "completed", 1)
+	seedRun("arun_2", "auto_tsk_2", "completed", 2)
+	seedRun("arun_3", "auto_tsk_3", "failed", 3)
+	seedRun("arun_4", "auto_tsk_4", "completed", 4)
+	seedRun("arun_old", "auto_tsk_old", "completed", 24*10)
+
+	// Re-saving rule with MaxRetainRuns=3, MaxRetainDays=7 must immediately prune arun_4 & arun_old, keeping running + newest 3 finished
+	if _, err := sched.SaveAutomation(ctx, rule); err != nil {
+		t.Fatalf("SaveAutomation prune: %v", err)
+	}
+	runs, _ := sched.ListAutomationRuns(ctx, rule.ID, 20)
+	if len(runs) != 4 {
+		t.Fatalf("expected 4 runs (1 running + 3 retained finished), got %d: %+v", len(runs), runs)
+	}
+	if tk, _ := st.GetTask(ctx, "auto_tsk_old"); tk != nil {
+		t.Fatalf("expected pruned old automation task auto_tsk_old to be cleaned up")
+	}
+	if tk, _ := st.GetTask(ctx, "auto_tsk_run"); tk == nil {
+		t.Fatalf("expected active running automation task auto_tsk_run to be preserved")
+	}
+
+	// Delete a single run
+	if err := sched.DeleteAutomationRun(ctx, "arun_3"); err != nil {
+		t.Fatalf("DeleteAutomationRun: %v", err)
+	}
+	runs, _ = sched.ListAutomationRuns(ctx, rule.ID, 20)
+	if len(runs) != 3 {
+		t.Fatalf("expected 3 runs after single delete, got %d", len(runs))
+	}
+	if tk, _ := st.GetTask(ctx, "auto_tsk_3"); tk != nil {
+		t.Fatalf("expected deleted run task auto_tsk_3 to be cleaned up")
+	}
+
+	// Clear remaining non-running runs for this rule; running run must remain untouched
+	cleared, err := sched.ClearAutomationRuns(ctx, rule.ID)
+	if err != nil {
+		t.Fatalf("ClearAutomationRuns: %v", err)
+	}
+	if cleared != 2 {
+		t.Fatalf("expected 2 finished runs cleared, got %d", cleared)
+	}
+	runs, _ = sched.ListAutomationRuns(ctx, rule.ID, 20)
+	if len(runs) != 1 || runs[0].ID != "arun_running" {
+		t.Fatalf("expected only active running run left after clear, got %+v", runs)
+	}
+}
