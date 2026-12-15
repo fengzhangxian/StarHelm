@@ -8,6 +8,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -51,6 +52,8 @@ import type {
   MobileStationOption,
   MobileTaskDetail,
   RepoEntry,
+  SplitClarificationItem,
+  SplitClarificationReport,
   SplitJob,
   SplitJobSummary,
   SplitMemberProfile,
@@ -215,6 +218,12 @@ function TaskSplitModalInner({
   const [engineOpen, setEngineOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [composerExpanded, setComposerExpanded] = useState(true);
+  const [clarifyCollapsed, setClarifyCollapsed] = useState(false);
+  const [clarifySyncOpen, setClarifySyncOpen] = useState(false);
+  const [clarifySyncTarget, setClarifySyncTarget] = useState<'yunxiao' | 'dingtalk'>('yunxiao');
+  const [clarifySyncMode, setClarifySyncMode] = useState<'ask' | 'confirm'>('ask');
+  const [clarifySyncDraft, setClarifySyncDraft] = useState('');
+  const [clarifySyncSending, setClarifySyncSending] = useState(false);
   const [projectRuleKey, setProjectRuleKey] = useState('');
   const [projectRulesDraft, setProjectRulesDraft] = useState('');
   const [yunxiaoProjectId, setYunxiaoProjectId] = useState('');
@@ -407,6 +416,9 @@ function TaskSplitModalInner({
           setYxPreviewState({});
           setFieldMdMode({});
           setComposerExpanded(false);
+        } else if (shouldHydrateItems && job.proposal?.clarification?.draftHeld) {
+          setItems([]);
+          setComposerExpanded(false);
         }
         if (shouldHydrateItems && Array.isArray(job.history) && job.history.length > 0) {
           setHistory(
@@ -596,6 +608,9 @@ function TaskSplitModalInner({
           setItems(norm);
           setYxPreviewState({});
           setFieldMdMode({});
+          setComposerExpanded(false);
+        } else if (job.proposal?.clarification?.draftHeld) {
+          setItems([]);
           setComposerExpanded(false);
         }
         if (Array.isArray(job.history) && job.history.length > 0) {
@@ -1105,12 +1120,94 @@ function TaskSplitModalInner({
     }
   };
 
-  const runSplit = async (useAi: boolean, freshReset = false) => {
+  const buildClarificationText = (clar: SplitClarificationReport | null | undefined, syncMode: 'ask' | 'confirm') => {
+    const cItems = Array.isArray(clar?.items) ? clar.items : [];
+    const lines: string[] = [];
+    if (syncMode === 'confirm') {
+      const resolved = cItems.filter(it => it && (it.resolved || String(it.answer || '').trim()));
+      const pick = resolved.length ? resolved : cItems;
+      lines.push('需求关键口径已确认，同步记录如下，后续按此拆解推进：', '');
+      pick.forEach((it, idx) => {
+        const ans = String(it.answer || '').trim() || String(it.defaultAssumption || '').trim() || '按默认方案推进';
+        lines.push(`${idx + 1}. **${String(it.question || '').trim()}** → ${ans}`);
+      });
+      return lines.join('\n');
+    }
+    const open = cItems.filter(it => it && !it.resolved && !String(it.answer || '').trim());
+    const pick = open.length ? open : cItems;
+    lines.push('看了一下这个需求，拆解开工前有几处口径需要先确认下：', '');
+    pick.forEach((it, idx) => {
+      const extras: string[] = [];
+      if (String(it.impact || '').trim()) extras.push(`影响：${String(it.impact).trim()}`);
+      if (String(it.defaultAssumption || '').trim()) extras.push(`默认方案：${String(it.defaultAssumption).trim()}`);
+      lines.push(`${idx + 1}. **${String(it.question || '').trim()}**${extras.length ? `（${extras.join('；')}）` : ''}`);
+    });
+    lines.push('', '方便确认下预期吗？如果按默认方案推进，我这边就直接按这个口径拆解开工。');
+    return lines.join('\n');
+  };
+
+  const updateClarificationItem = (idx: number, patch: Partial<SplitClarificationItem>) => {
+    setProposal(prev => {
+      if (!prev?.clarification?.items || !prev.clarification.items[idx]) return prev;
+      const nextItems = prev.clarification.items.map((it, i) => (i === idx ? { ...it, ...patch } : it));
+      const nextClar: SplitClarificationReport = { ...prev.clarification, items: nextItems };
+      scheduleMobileDraftSync(items, nextClar);
+      return { ...prev, clarification: nextClar };
+    });
+  };
+
+  const handleSendClarificationSync = async () => {
+    if (!task) return;
+    const content = clarifySyncDraft.trim();
+    if (!content) {
+      Alert.alert('提示', '请先填写要同步的澄清内容');
+      return;
+    }
+    const itemIds = (proposal?.clarification?.items || []).map(it => it.id).filter(Boolean);
+    setClarifySyncSending(true);
+    try {
+      const res = await callRpc<{ clarification?: SplitClarificationReport }>('mobile.syncSplitClarification', {
+        taskId: task.id,
+        target: clarifySyncTarget,
+        mode: clarifySyncMode,
+        content,
+        itemIds,
+      });
+      if (res?.clarification) {
+        setProposal(prev => (prev ? { ...prev, clarification: res.clarification } : prev));
+      }
+      setClarifySyncOpen(false);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      Alert.alert('已同步', clarifySyncTarget === 'dingtalk' ? '已发送需求澄清到钉钉' : '已发布需求澄清评论到云效');
+    } catch (e) {
+      Alert.alert('同步失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setClarifySyncSending(false);
+    }
+  };
+
+  const runSplit = async (
+    useAi: boolean,
+    freshReset = false,
+    extraOpts?: {
+      analyzeOnly?: boolean;
+      ignoreAmbiguityBlock?: boolean;
+      clarifications?: SplitClarificationItem[];
+    },
+  ) => {
     if (useAi && inspectCode && hasRepos && !codeInspectReady) {
       setRepoPickerOpen(true);
       Alert.alert('请选择查证仓库', '开启「读代码查证」时，请选择「AI 自动识别」或至少勾选 1 个本地代码仓库。');
       return;
     }
+    const analyzeOnly = Boolean(extraOpts?.analyzeOnly);
+    const ignoreAmbiguityBlock = Boolean(extraOpts?.ignoreAmbiguityBlock);
+    const clarifications = Array.isArray(extraOpts?.clarifications)
+      ? extraOpts.clarifications
+      : !freshReset && Array.isArray(proposal?.clarification?.items)
+        ? proposal!.clarification!.items!
+        : [];
+    setClarifySyncOpen(false);
     const seq = ++seqRef.current;
     setLoading(true);
     setBannerMsg('');
@@ -1164,6 +1261,9 @@ function TaskSplitModalInner({
           yunxiaoProjectId: yunxiaoProjectId || proposal?.yunxiaoProjectId || '',
           mergedTaskIds: mergedTaskIds.filter(id => id && id !== task.id),
           mergedTaskIdsExplicit: true,
+          analyzeOnly,
+          ignoreAmbiguityBlock,
+          clarifications,
         },
         { timeoutMs: 30_000 },
       );
@@ -1186,6 +1286,9 @@ function TaskSplitModalInner({
             );
             setYxPreviewState({});
             setFieldMdMode({});
+            setComposerExpanded(false);
+          } else if (job.proposal?.clarification?.draftHeld) {
+            setItems([]);
             setComposerExpanded(false);
           }
           if (Array.isArray(job.history) && job.history.length > 0) {
@@ -1370,10 +1473,14 @@ function TaskSplitModalInner({
     }
   };
 
-  const scheduleMobileDraftSync = (nextItems: SubtaskSplitItem[]) => {
+  const scheduleMobileDraftSync = (
+    nextItems: SubtaskSplitItem[],
+    nextClarification?: SplitClarificationReport | null,
+  ) => {
     if (!task || activeJob?.status !== 'ready') return;
     if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
     const tid = task.id;
+    const clarPayload = nextClarification !== undefined ? nextClarification : proposal?.clarification || null;
     draftSyncTimerRef.current = setTimeout(() => {
       draftSyncTimerRef.current = null;
       void callRpc('mobile.updateSplitJobDraft', {
@@ -1384,6 +1491,7 @@ function TaskSplitModalInner({
           hasDraftItems: true,
           projectRuleKey,
           projectRulesDraft,
+          ...(clarPayload ? { clarification: clarPayload, hasClarification: true } : {}),
         },
       }).catch(() => {});
     }, 650);
@@ -2659,32 +2767,44 @@ function TaskSplitModalInner({
                     </Pressable>
                   </View>
 
-                  {/* Primary AI Trigger (demotes to glass accent once results exist so bottom Apply CTA stays sole primary) */}
-                  <GlassButton
-                    theme={theme}
-                    variant={hasResults ? 'glass' : 'primary'}
-                    size="md"
-                    icon="sparkles"
-                    disabled={effectiveLoading}
-                    label={
-                      effectiveLoading
-                        ? inspectCode
-                          ? '正在查证代码并拆单…'
-                          : 'AI 正在拆解方案…'
-                        : hasResults
-                          ? extraPrompt.trim()
-                            ? lockedItemCount > 0
-                              ? `追问调整（保留 ${lockedItemCount} 条）`
-                              : '追问调整'
-                            : lockedItemCount > 0
-                              ? `重新 AI 拆单（保留 ${lockedItemCount} 条）`
-                              : '重新 AI 拆单'
-                          : isReqMode
-                            ? '开始 AI 拆单'
-                            : '开始 AI 拆解步骤'
-                    }
-                    onPress={() => void runSplit(true, false)}
-                  />
+                  {/* Primary AI Trigger + standalone Pre-check button */}
+                  <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="md"
+                      disabled={effectiveLoading}
+                      label="需求预审"
+                      onPress={() => void runSplit(true, false, { analyzeOnly: true })}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <GlassButton
+                        theme={theme}
+                        variant={hasResults ? 'glass' : 'primary'}
+                        size="md"
+                        icon="sparkles"
+                        disabled={effectiveLoading}
+                        label={
+                          effectiveLoading
+                            ? inspectCode
+                              ? '正在查证代码并拆单…'
+                              : 'AI 正在拆解方案…'
+                            : hasResults
+                              ? extraPrompt.trim()
+                                ? lockedItemCount > 0
+                                  ? `追问调整（保 ${lockedItemCount} 条）`
+                                  : '追问调整'
+                                : lockedItemCount > 0
+                                  ? `重新 AI 拆单（保 ${lockedItemCount} 条）`
+                                  : '重新 AI 拆单'
+                              : isReqMode
+                                ? '开始 AI 拆单'
+                                : '开始 AI 拆解步骤'
+                        }
+                        onPress={() => void runSplit(true, false)}
+                      />
+                    </View>
+                  </View>
                 </View>
               </GlassSurface>
               )}
@@ -2745,7 +2865,7 @@ function TaskSplitModalInner({
                     </View>
                   </View>
                 </GlassSurface>
-              ) : !hasResults ? (
+              ) : !hasResults && !proposal?.clarification ? (
                 <View style={{ paddingVertical: 14, alignItems: 'center' }}>
                   <Text style={{ color: theme.text3, fontSize: 12, textAlign: 'center' }}>
                     暂无子任务，点上方开始拆单或底部「+ 子任务」
@@ -2753,6 +2873,323 @@ function TaskSplitModalInner({
                 </View>
               ) : (
                 <>
+                  {/* Requirements Clarification Card */}
+                  {(() => {
+                    const clar = proposal?.clarification;
+                    if (!clar) return null;
+                    const cItems = Array.isArray(clar.items) ? clar.items : [];
+                    if (cItems.length === 0 && !clar.draftHeld) {
+                      if (clar.clarity !== 'clear' && !clar.summary) return null;
+                      return (
+                        <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>✓ 需求清晰</Text>
+                            <Text style={{ color: theme.text1, fontSize: 12, lineHeight: 18 }}>
+                              {clar.summary || '核心范围与验收口径明确，可直接拆解推进。'}
+                            </Text>
+                          </View>
+                        </View>
+                      );
+                    }
+                    const unresolvedBlocking = cItems.filter(
+                      it => !it.resolved && !String(it.answer || '').trim() && String(it.severity || '').toLowerCase() === 'blocking',
+                    ).length;
+                    const resolvedCnt = cItems.filter(it => it.resolved || String(it.answer || '').trim()).length;
+                    const allResolved = cItems.length > 0 && resolvedCnt === cItems.length;
+                    const toneBg = allResolved ? theme.okSoft : unresolvedBlocking > 0 || clar.draftHeld ? theme.warnSoft : theme.accentSoft;
+                    const toneBd = allResolved ? theme.okBorder : unresolvedBlocking > 0 || clar.draftHeld ? theme.warnBorder : theme.accentBorder;
+                    const toneColor = allResolved ? theme.ok : unresolvedBlocking > 0 || clar.draftHeld ? theme.warn : theme.accent;
+                    const canSyncYx = task.source === 'yunxiao';
+                    const canSyncDt = task.source === 'dingtalk' || task.source === 'dingtalk_dida';
+                    return (
+                      <View
+                        style={{
+                          borderRadius: RADIUS.lg,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: toneBd,
+                          backgroundColor: toneBg,
+                          padding: 12,
+                          gap: 10,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                            <Text style={{ color: toneColor, fontSize: 12.5, fontWeight: '700' }}>
+                              {allResolved
+                                ? '✓ 待澄清点已全部确认'
+                                : unresolvedBlocking > 0
+                                  ? `需先澄清 · ${unresolvedBlocking} 项阻塞`
+                                  : `局部待补 · ${cItems.length - resolvedCnt} 项建议`}
+                            </Text>
+                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                              {resolvedCnt}/{cItems.length}
+                            </Text>
+                          </View>
+                          <Pressable onPress={() => setClarifyCollapsed(v => !v)} hitSlop={8}>
+                            <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
+                              {clarifyCollapsed ? '展开 ▾' : '收起 ▴'}
+                            </Text>
+                          </Pressable>
+                        </View>
+                        {clar.summary ? (
+                          <Text style={{ color: theme.text1, fontSize: 12.5, lineHeight: 18 }}>{clar.summary}</Text>
+                        ) : null}
+                        {!clarifyCollapsed && (
+                          <>
+                            <View style={{ gap: 8 }}>
+                              {cItems.map((ci, cIdx) => {
+                                const isBlk = String(ci.severity || '').toLowerCase() === 'blocking';
+                                const isDone = Boolean(ci.resolved || String(ci.answer || '').trim());
+                                const defAssump = String(ci.defaultAssumption || '').trim();
+                                return (
+                                  <View
+                                    key={ci.id || `clar_${cIdx}`}
+                                    style={{
+                                      borderRadius: 10,
+                                      backgroundColor: theme.card,
+                                      borderWidth: StyleSheet.hairlineWidth,
+                                      borderColor: isDone ? theme.okBorder : theme.border,
+                                      padding: 10,
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
+                                      <View
+                                        style={{
+                                          paddingHorizontal: 6,
+                                          paddingVertical: 2,
+                                          borderRadius: 5,
+                                          backgroundColor: isDone ? theme.okSoft : isBlk ? theme.warnSoft : theme.accentSoft,
+                                        }}
+                                      >
+                                        <Text
+                                          style={{
+                                            fontSize: 10.5,
+                                            fontWeight: '700',
+                                            color: isDone ? theme.ok : isBlk ? theme.warn : theme.accent,
+                                          }}
+                                        >
+                                          {isDone ? '已确认' : isBlk ? '需确认' : '建议确认'}
+                                        </Text>
+                                      </View>
+                                      <Text style={{ flex: 1, color: theme.text1, fontSize: 13, fontWeight: '600', lineHeight: 18 }}>
+                                        {ci.question}
+                                      </Text>
+                                    </View>
+                                    {ci.impact ? (
+                                      <Text style={{ color: theme.text2, fontSize: 11.5, lineHeight: 16 }}>
+                                        影响：{ci.impact}
+                                      </Text>
+                                    ) : null}
+                                    {defAssump ? (
+                                      <Text style={{ color: theme.text3, fontSize: 11.5, lineHeight: 16 }}>
+                                        默认假设：{defAssump}
+                                      </Text>
+                                    ) : null}
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                      <TextInput
+                                        value={ci.answer || ''}
+                                        onChangeText={val =>
+                                          updateClarificationItem(cIdx, { answer: val, resolved: val.trim().length > 0 })
+                                        }
+                                        placeholder="输入确认结论或补充说明…"
+                                        placeholderTextColor={theme.text3}
+                                        style={{
+                                          flex: 1,
+                                          minHeight: 36,
+                                          borderRadius: 8,
+                                          paddingHorizontal: 10,
+                                          paddingVertical: 6,
+                                          fontSize: 12.5,
+                                          color: theme.text1,
+                                          backgroundColor: theme.sub,
+                                          borderWidth: StyleSheet.hairlineWidth,
+                                          borderColor: theme.border,
+                                          textAlignVertical: 'center',
+                                          includeFontPadding: false,
+                                        }}
+                                      />
+                                      {defAssump ? (
+                                        <Pressable
+                                          onPress={() =>
+                                            updateClarificationItem(cIdx, { answer: defAssump, resolved: true })
+                                          }
+                                          style={{
+                                            height: 36,
+                                            paddingHorizontal: 10,
+                                            borderRadius: 8,
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            backgroundColor: theme.sub,
+                                            borderWidth: StyleSheet.hairlineWidth,
+                                            borderColor: theme.border,
+                                          }}
+                                        >
+                                          <Text style={{ color: theme.text1, fontSize: 11.5, fontWeight: '600' }}>采用默认</Text>
+                                        </Pressable>
+                                      ) : null}
+                                    </View>
+                                  </View>
+                                );
+                              })}
+                            </View>
+
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                              {canSyncYx && (
+                                <GlassButton
+                                  theme={theme}
+                                  variant="glass"
+                                  size="sm"
+                                  label="同步云效"
+                                  onPress={() => {
+                                    const nextMode = allResolved ? 'confirm' : 'ask';
+                                    setClarifySyncTarget('yunxiao');
+                                    setClarifySyncMode(nextMode);
+                                    setClarifySyncDraft(buildClarificationText(clar, nextMode));
+                                    setClarifySyncOpen(v => !v);
+                                  }}
+                                />
+                              )}
+                              {canSyncDt && (
+                                <GlassButton
+                                  theme={theme}
+                                  variant="glass"
+                                  size="sm"
+                                  label="发到钉钉"
+                                  onPress={() => {
+                                    const nextMode = allResolved ? 'confirm' : 'ask';
+                                    setClarifySyncTarget('dingtalk');
+                                    setClarifySyncMode(nextMode);
+                                    setClarifySyncDraft(buildClarificationText(clar, nextMode));
+                                    setClarifySyncOpen(v => !v);
+                                  }}
+                                />
+                              )}
+                              <GlassButton
+                                theme={theme}
+                                variant="glass"
+                                size="sm"
+                                label="分享清单"
+                                onPress={() => {
+                                  const txt = buildClarificationText(clar, allResolved ? 'confirm' : 'ask');
+                                  void Share.share({ message: txt }).catch(() => {});
+                                }}
+                              />
+                              {clar.draftHeld && (
+                                <GlassButton
+                                  theme={theme}
+                                  variant="glass"
+                                  size="sm"
+                                  label="按默认继续出草稿"
+                                  onPress={() =>
+                                    void runSplit(true, false, {
+                                      ignoreAmbiguityBlock: true,
+                                      clarifications: cItems,
+                                    })
+                                  }
+                                />
+                              )}
+                              <GlassButton
+                                theme={theme}
+                                variant="primary"
+                                size="sm"
+                                icon="sparkles"
+                                label={clar.draftHeld ? '带结论出草稿' : '带结论重拆'}
+                                onPress={() =>
+                                  void runSplit(true, false, {
+                                    ignoreAmbiguityBlock: true,
+                                    clarifications: cItems,
+                                  })
+                                }
+                              />
+                            </View>
+
+                            {clarifySyncOpen && (
+                              <View
+                                style={{
+                                  borderRadius: 10,
+                                  backgroundColor: theme.card,
+                                  borderWidth: StyleSheet.hairlineWidth,
+                                  borderColor: theme.accentBorder,
+                                  padding: 10,
+                                  gap: 8,
+                                }}
+                              >
+                                <View style={{ flexDirection: 'row', gap: 6 }}>
+                                  {(
+                                    [
+                                      ['ask', '提问澄清'],
+                                      ['confirm', '同步已确认结论'],
+                                    ] as const
+                                  ).map(([mKey, mLbl]) => (
+                                    <Pressable
+                                      key={mKey}
+                                      onPress={() => {
+                                        setClarifySyncMode(mKey);
+                                        setClarifySyncDraft(buildClarificationText(clar, mKey));
+                                      }}
+                                      style={{
+                                        paddingHorizontal: 10,
+                                        paddingVertical: 5,
+                                        borderRadius: 7,
+                                        backgroundColor: clarifySyncMode === mKey ? theme.accentSoft : theme.sub,
+                                      }}
+                                    >
+                                      <Text
+                                        style={{
+                                          fontSize: 11.5,
+                                          fontWeight: '600',
+                                          color: clarifySyncMode === mKey ? theme.accent : theme.text2,
+                                        }}
+                                      >
+                                        {mLbl}
+                                      </Text>
+                                    </Pressable>
+                                  ))}
+                                </View>
+                                <TextInput
+                                  multiline
+                                  value={clarifySyncDraft}
+                                  onChangeText={setClarifySyncDraft}
+                                  style={{
+                                    minHeight: 88,
+                                    borderRadius: 8,
+                                    padding: 10,
+                                    fontSize: 12.5,
+                                    lineHeight: 18,
+                                    color: theme.text1,
+                                    backgroundColor: theme.sub,
+                                    borderWidth: StyleSheet.hairlineWidth,
+                                    borderColor: theme.border,
+                                    textAlignVertical: 'top',
+                                  }}
+                                />
+                                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                                  <GlassButton
+                                    theme={theme}
+                                    variant="glass"
+                                    size="sm"
+                                    disabled={clarifySyncSending}
+                                    label="取消"
+                                    onPress={() => setClarifySyncOpen(false)}
+                                  />
+                                  <GlassButton
+                                    theme={theme}
+                                    variant="primary"
+                                    size="sm"
+                                    disabled={clarifySyncSending}
+                                    label={clarifySyncSending ? '发送中…' : clarifySyncTarget === 'dingtalk' ? '发送到钉钉' : '发布云效评论'}
+                                    onPress={() => void handleSendClarificationSync()}
+                                  />
+                                </View>
+                              </View>
+                            )}
+                          </>
+                        )}
+                      </View>
+                    );
+                  })()}
+
                   {/* Rationale Card */}
                   {proposal?.rationale ? (
                     <View style={[styles.infoStrip, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
@@ -4251,6 +4688,18 @@ function TaskSplitModalInner({
             })()}
             {picker?.kind === 'more_actions' && (
               <View style={{ gap: 8, paddingBottom: 12 }}>
+                <Pressable
+                  onPress={() => {
+                    setPicker(null);
+                    void runSplit(true, false, { analyzeOnly: true });
+                  }}
+                  style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Ionicons name="help-circle-outline" size={16} color={theme.text2} />
+                    <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '600' }}>仅做需求预审（识别待澄清点）</Text>
+                  </View>
+                </Pressable>
                 <Pressable
                   onPress={() => {
                     setPicker(null);

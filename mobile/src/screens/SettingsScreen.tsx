@@ -51,6 +51,8 @@ interface SettingsScreenProps {
   hostCodeReviewAvailable?: boolean;
   splitMaxConcurrency?: number;
   onChangeSplitMaxConcurrency?: (n: number) => Promise<void> | void;
+  splitAmbiguityPolicy?: 'draft_with_warning' | 'clarify_first';
+  onChangeSplitAmbiguityPolicy?: (policy: 'draft_with_warning' | 'clarify_first') => Promise<void> | void;
   updatePrefs: UpdatePrefs;
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
@@ -373,6 +375,8 @@ export function SettingsScreen({
   hostCodeReviewAvailable = false,
   splitMaxConcurrency = 3,
   onChangeSplitMaxConcurrency,
+  splitAmbiguityPolicy = 'draft_with_warning',
+  onChangeSplitAmbiguityPolicy,
   updatePrefs,
   updateInfo,
   checkingUpdate,
@@ -821,6 +825,71 @@ export function SettingsScreen({
                       >
                         <Ionicons name="add" size={16} color={theme.text1} />
                       </Pressable>
+                    </View>
+                  </View>
+                )}
+
+                {featurePrefs.aiSplitEnabled && onChangeSplitAmbiguityPolicy && (
+                  <View
+                    style={[
+                      styles.swRow,
+                      {
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: theme.border,
+                        paddingTop: 12,
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
+                        gap: 8,
+                      },
+                    ]}
+                  >
+                    <View>
+                      <Text style={[styles.swLbl, { color: theme.text1 }]}>AI 拆单需求歧义策略</Text>
+                      <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
+                        {conn.state === 'connected' ? '遇到需求不明确时的默认处理方式' : '连接电脑端后可调整'}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      {(
+                        [
+                          ['draft_with_warning', '先出草稿+提醒'],
+                          ['clarify_first', '先澄清再拆'],
+                        ] as const
+                      ).map(([val, lbl]) => {
+                        const active = splitAmbiguityPolicy === val;
+                        return (
+                          <Pressable
+                            key={val}
+                            disabled={conn.state !== 'connected'}
+                            onPress={() => {
+                              Haptics.selectionAsync().catch(() => {});
+                              void onChangeSplitAmbiguityPolicy(val);
+                            }}
+                            style={{
+                              flex: 1,
+                              minHeight: 34,
+                              borderRadius: 10,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              paddingHorizontal: 10,
+                              backgroundColor: active ? theme.accentSoft : theme.sub,
+                              borderWidth: StyleSheet.hairlineWidth,
+                              borderColor: active ? theme.accentBorder : theme.border,
+                              opacity: conn.state !== 'connected' ? 0.45 : 1,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: active ? '700' : '500',
+                                color: active ? theme.accent : theme.text2,
+                              }}
+                            >
+                              {lbl}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
                     </View>
                   </View>
                 )}

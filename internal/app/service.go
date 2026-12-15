@@ -3011,9 +3011,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent          string                     `json:"subAgent"`
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
-			YunxiaoProjectID      string                     `json:"yunxiaoProjectId"`
-			MergedTaskIDs         []string                   `json:"mergedTaskIds"`
-			MergedTaskIDsExplicit bool                       `json:"mergedTaskIdsExplicit"`
+			YunxiaoProjectID      string                         `json:"yunxiaoProjectId"`
+			MergedTaskIDs         []string                       `json:"mergedTaskIds"`
+			MergedTaskIDsExplicit bool                           `json:"mergedTaskIdsExplicit"`
+			AnalyzeOnly           bool                           `json:"analyzeOnly"`
+			IgnoreAmbiguityBlock  bool                           `json:"ignoreAmbiguityBlock"`
+			AmbiguityPolicy       string                         `json:"ambiguityPolicy"`
+			Clarifications        []domain.SplitClarificationItem `json:"clarifications"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3045,6 +3049,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			YunxiaoProjectID:      p.YunxiaoProjectID,
 			MergedTaskIDs:         p.MergedTaskIDs,
 			MergedTaskIDsExplicit: p.MergedTaskIDsExplicit,
+			AnalyzeOnly:           p.AnalyzeOnly,
+			IgnoreAmbiguityBlock:  p.IgnoreAmbiguityBlock,
+			AmbiguityPolicy:       p.AmbiguityPolicy,
+			Clarifications:        p.Clarifications,
 		})
 
 	case "listSplitJobs":
@@ -3088,9 +3096,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubAgent          string                     `json:"subAgent"`
 			Model             string                     `json:"model"`
 			Effort            string                     `json:"effort"`
-			YunxiaoProjectID      string                     `json:"yunxiaoProjectId"`
-			MergedTaskIDs         []string                   `json:"mergedTaskIds"`
-			MergedTaskIDsExplicit bool                       `json:"mergedTaskIdsExplicit"`
+			YunxiaoProjectID      string                         `json:"yunxiaoProjectId"`
+			MergedTaskIDs         []string                       `json:"mergedTaskIds"`
+			MergedTaskIDsExplicit bool                           `json:"mergedTaskIdsExplicit"`
+			AnalyzeOnly           bool                           `json:"analyzeOnly"`
+			IgnoreAmbiguityBlock  bool                           `json:"ignoreAmbiguityBlock"`
+			AmbiguityPolicy       string                         `json:"ambiguityPolicy"`
+			Clarifications        []domain.SplitClarificationItem `json:"clarifications"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3122,6 +3134,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			YunxiaoProjectID:      p.YunxiaoProjectID,
 			MergedTaskIDs:         p.MergedTaskIDs,
 			MergedTaskIDsExplicit: p.MergedTaskIDsExplicit,
+			AnalyzeOnly:           p.AnalyzeOnly,
+			IgnoreAmbiguityBlock:  p.IgnoreAmbiguityBlock,
+			AmbiguityPolicy:       p.AmbiguityPolicy,
+			Clarifications:        p.Clarifications,
 		})
 		if err != nil {
 			return nil, err
@@ -3145,6 +3161,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Model            string   `json:"model"`
 			Effort           string   `json:"effort"`
 			YunxiaoProjectID string   `json:"yunxiaoProjectId"`
+			AnalyzeOnly      bool     `json:"analyzeOnly"`
+			AmbiguityPolicy  string   `json:"ambiguityPolicy"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3168,6 +3186,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Model:            p.Model,
 			Effort:           p.Effort,
 			YunxiaoProjectID: p.YunxiaoProjectID,
+			AnalyzeOnly:      p.AnalyzeOnly,
+			AmbiguityPolicy:  p.AmbiguityPolicy,
 		})
 		if err != nil {
 			return nil, err
@@ -3391,6 +3411,33 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"splitMaxConcurrency": saved, "snapshot": snap}, nil
+
+	case "saveSplitAmbiguityPolicy":
+		var p struct {
+			SplitAmbiguityPolicy string `json:"splitAmbiguityPolicy"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		saved, err := s.sched.SaveSplitAmbiguityPolicy(ctx, p.SplitAmbiguityPolicy)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"splitAmbiguityPolicy": saved, "snapshot": snap}, nil
+
+	case "syncSplitClarification":
+		var req domain.SyncSplitClarificationRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		res, err := s.sched.SyncSplitClarification(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		res["snapshot"] = snap
+		return res, nil
 
 	case "saveSplitProjectRules":
 		var p struct {

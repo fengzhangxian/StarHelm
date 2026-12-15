@@ -601,9 +601,10 @@ type AppSettings struct {
 	MinimizeToTray     bool `json:"minimizeToTray"`
 
 	// Scheduling, Safety & Notifications (§4.2–§4.9)
-	MaxConcurrency      int             `json:"maxConcurrency"`
-	SplitMaxConcurrency int             `json:"splitMaxConcurrency"` // Concurrent AI split jobs (1..12, default 3)
-	SyncIntervalMin    int             `json:"syncIntervalMin"`
+	MaxConcurrency       int             `json:"maxConcurrency"`
+	SplitMaxConcurrency  int             `json:"splitMaxConcurrency"`  // Concurrent AI split jobs (1..12, default 3)
+	SplitAmbiguityPolicy string          `json:"splitAmbiguityPolicy"` // "draft_with_warning" (default) | "clarify_first"
+	SyncIntervalMin      int             `json:"syncIntervalMin"`
 	IncomingToastSec   int             `json:"incomingToastSec"` // default 5s, 0=manual close
 	SoundEnabled       bool            `json:"soundEnabled"`     // master sound notification switch
 	SoundVolume        int             `json:"soundVolume"`      // 0..100, default 80
@@ -748,6 +749,7 @@ func DefaultSettings() AppSettings {
 		MinimizeToTray:         false,
 		MaxConcurrency:         4,
 		SplitMaxConcurrency:    3,
+		SplitAmbiguityPolicy:   "draft_with_warning",
 		SyncIntervalMin:        5,
 		IncomingToastSec:       5,
 		SoundEnabled:           true,
@@ -1739,10 +1741,47 @@ type SplitProposalOptions struct {
 	SubAgent          string              `json:"subAgent,omitempty"`        // optional sub-agent override for host stations ("orca" | "t3code")
 	Model             string              `json:"model,omitempty"`           // optional model override for the selected station
 	Effort            string              `json:"effort,omitempty"`          // optional reasoning effort ("low" | "medium" | "high")
-	YunxiaoProjectID      string              `json:"yunxiaoProjectId,omitempty"`      // optional target Yunxiao project override (for non-Yunxiao tasks)
-	MergedTaskIDs         []string            `json:"mergedTaskIds,omitempty"`         // secondary related task IDs merged into this unified split
-	MergedTaskIDsExplicit bool                `json:"mergedTaskIdsExplicit,omitempty"` // when true, MergedTaskIDs is authoritative even if empty (honors unmerge)
-	PrevCodeInspected     bool                `json:"prevCodeInspected,omitempty"`     // internal hint: whether the prior round actually inspected code
+	YunxiaoProjectID      string                   `json:"yunxiaoProjectId,omitempty"`      // optional target Yunxiao project override (for non-Yunxiao tasks)
+	MergedTaskIDs         []string                 `json:"mergedTaskIds,omitempty"`         // secondary related task IDs merged into this unified split
+	MergedTaskIDsExplicit bool                     `json:"mergedTaskIdsExplicit,omitempty"` // when true, MergedTaskIDs is authoritative even if empty (honors unmerge)
+	PrevCodeInspected     bool                     `json:"prevCodeInspected,omitempty"`     // internal hint: whether the prior round actually inspected code
+	AnalyzeOnly           bool                     `json:"analyzeOnly,omitempty"`           // true for standalone "需求预审": analyze clarity/ambiguities without generating subtasks
+	IgnoreAmbiguityBlock  bool                     `json:"ignoreAmbiguityBlock,omitempty"`  // bypass clarify_first pause and generate default-assumption draft
+	AmbiguityPolicy       string                   `json:"ambiguityPolicy,omitempty"`       // optional override: "draft_with_warning" | "clarify_first"
+	Clarifications        []SplitClarificationItem `json:"clarifications,omitempty"`        // user-answered / resolved clarifications carried into re-split
+}
+
+// SplitClarificationItem represents a single requirement ambiguity or missing detail discovered during AI Split.
+type SplitClarificationItem struct {
+	ID                string   `json:"id"`
+	Severity          string   `json:"severity"`                    // "blocking" | "advisory"
+	Question          string   `json:"question"`                    // Direct, natural-language question to clarify
+	Impact            string   `json:"impact,omitempty"`            // Which side/module/contract is impacted if unclarified
+	DefaultAssumption string   `json:"defaultAssumption,omitempty"` // Fallback assumption if stakeholder doesn't reply
+	SuggestedOwner    string   `json:"suggestedOwner,omitempty"`    // Suggested person/role to confirm (e.g. 产品 / 需求提出人 / 陈念鹏)
+	Resolved          bool     `json:"resolved,omitempty"`          // Marked resolved or answered by user
+	Answer            string   `json:"answer,omitempty"`            // User-confirmed answer or adopted default assumption
+	SyncedTo          []string `json:"syncedTo,omitempty"`          // Channels already notified: "yunxiao" | "dingtalk"
+}
+
+// SplitClarificationReport summarizes requirement completeness and ambiguities for an AI Split proposal.
+type SplitClarificationReport struct {
+	Clarity       string                   `json:"clarity"`                 // "clear" | "minor_gaps" | "needs_clarification"
+	Summary       string                   `json:"summary,omitempty"`       // One-line assessment of requirement clarity
+	Items         []SplitClarificationItem `json:"items,omitempty"`         // Ordered list of blocking & advisory questions
+	DraftHeld     bool                     `json:"draftHeld,omitempty"`     // True when draft items were withheld (clarify_first or analyze_only)
+	PolicyApplied string                   `json:"policyApplied,omitempty"` // "draft_with_warning" | "clarify_first" | "analyze_only"
+	LastSyncedAt  string                   `json:"lastSyncedAt,omitempty"`
+	LastSyncedTo  []string                 `json:"lastSyncedTo,omitempty"`
+}
+
+// SyncSplitClarificationRequest posts a clarification prompt or confirmed decision back to Yunxiao/DingTalk.
+type SyncSplitClarificationRequest struct {
+	TaskID  string   `json:"taskId"`
+	Target  string   `json:"target"`            // "yunxiao" | "dingtalk"
+	Content string   `json:"content"`           // Editable natural-language message to post
+	ItemIDs []string `json:"itemIds,omitempty"` // Clarification item IDs covered by this sync
+	Mode    string   `json:"mode,omitempty"`    // "ask" | "confirm"
 }
 
 // SplitRelatedTaskHint alerts when another open task is a parent/child/sibling of the same requirement
@@ -1806,6 +1845,7 @@ type SubtaskSplitProposal struct {
 	SavedRoleAssignees  map[string]SplitRoleAssignee   `json:"savedRoleAssignees,omitempty"`
 	MergedTasks         []SplitMergedTaskSummary       `json:"mergedTasks,omitempty"`
 	RelatedSplitTasks   []SplitRelatedTaskHint         `json:"relatedSplitTasks,omitempty"`
+	Clarification       *SplitClarificationReport      `json:"clarification,omitempty"`
 }
 
 // ApplyTaskSplitResult summarizes materialized local tasks and Yunxiao collaboration subtasks.
@@ -1881,8 +1921,11 @@ type SplitJobSummary struct {
 	Stage          string         `json:"stage,omitempty"`
 	Round          int            `json:"round"`
 	Mode           string         `json:"mode,omitempty"`
-	ItemCount      int            `json:"itemCount"`
-	SelfOnly       bool           `json:"selfOnly,omitempty"`
+	ItemCount                  int                      `json:"itemCount"`
+	ClarificationCount         int                      `json:"clarificationCount,omitempty"`
+	BlockingClarificationCount int                      `json:"blockingClarificationCount,omitempty"`
+	DraftHeld                  bool                     `json:"draftHeld,omitempty"`
+	SelfOnly                   bool                     `json:"selfOnly,omitempty"`
 	Engine         string         `json:"engine,omitempty"`
 	Error          string         `json:"error,omitempty"`
 	Notice         string         `json:"notice,omitempty"`
@@ -1910,8 +1953,10 @@ type SplitJobDraftPatch struct {
 	RemovedFilePaths  []string             `json:"removedFilePaths,omitempty"`
 	ProjectRuleKey    string               `json:"projectRuleKey,omitempty"`
 	ProjectRulesDraft string               `json:"projectRulesDraft,omitempty"`
-	MergedTaskIDs     []string             `json:"mergedTaskIds,omitempty"`
-	HasMergedTaskIDs  bool                 `json:"hasMergedTaskIds,omitempty"`
+	MergedTaskIDs     []string                  `json:"mergedTaskIds,omitempty"`
+	HasMergedTaskIDs  bool                      `json:"hasMergedTaskIds,omitempty"`
+	Clarification     *SplitClarificationReport `json:"clarification,omitempty"`
+	HasClarification  bool                      `json:"hasClarification,omitempty"`
 }
 
 // BatchSplitStartResult reports the outcome of launching multiple split jobs at once.

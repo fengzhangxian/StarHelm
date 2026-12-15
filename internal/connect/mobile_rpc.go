@@ -81,9 +81,11 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.setTaskSplitReviewed":    true,
 	"mobile.handoffTaskWithoutSplit": true,
 	"mobile.clearSplitRoleAssignee":  true,
-	"mobile.saveSplitRoles":           true,
-	"mobile.saveSplitMemberProfiles":  true,
-	"mobile.saveSplitMaxConcurrency":  true,
+	"mobile.saveSplitRoles":            true,
+	"mobile.saveSplitMemberProfiles":   true,
+	"mobile.saveSplitMaxConcurrency":   true,
+	"mobile.saveSplitAmbiguityPolicy":  true,
+	"mobile.syncSplitClarification":    true,
 	"mobile.listAutomations":          true,
 	"mobile.listAutomationTemplates":  true,
 	"mobile.saveAutomation":           true,
@@ -186,7 +188,8 @@ type MobileBootstrapData struct {
 	Stations            []MobileStationOption          `json:"stations"`
 	SplitRoles          []domain.SplitRoleConfig       `json:"splitRoles,omitempty"`
 	SplitMemberProfiles []domain.SplitMemberProfile    `json:"splitMemberProfiles"`
-	SplitMaxConcurrency int                            `json:"splitMaxConcurrency,omitempty"`
+	SplitMaxConcurrency  int                            `json:"splitMaxConcurrency,omitempty"`
+	SplitAmbiguityPolicy string                         `json:"splitAmbiguityPolicy,omitempty"`
 	DingTalkWatchGroups []string                       `json:"dingTalkWatchGroups,omitempty"`
 	YunxiaoUserID       string                         `json:"yunxiaoUserId,omitempty"`
 	YunxiaoUserName     string                         `json:"yunxiaoUserName,omitempty"`
@@ -331,6 +334,8 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.saveSplitRoles":           "saveSplitRoles",
 		"mobile.saveSplitMemberProfiles":  "saveSplitMemberProfiles",
 		"mobile.saveSplitMaxConcurrency":  "saveSplitMaxConcurrency",
+		"mobile.saveSplitAmbiguityPolicy": "saveSplitAmbiguityPolicy",
+		"mobile.syncSplitClarification":   "syncSplitClarification",
 		"mobile.editTask":                "editTask",
 		"mobile.postponeTasks":          "postponeTasks",
 		"mobile.togglePinTask":          "togglePinTask",
@@ -667,7 +672,8 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			Stations:            stations,
 			SplitRoles:          snap.Settings.EffectiveSplitRoles(),
 			SplitMemberProfiles: snap.Settings.EffectiveSplitMemberProfiles(),
-			SplitMaxConcurrency: snap.Settings.SplitMaxConcurrency,
+			SplitMaxConcurrency:  snap.Settings.SplitMaxConcurrency,
+			SplitAmbiguityPolicy: snap.Settings.SplitAmbiguityPolicy,
 			DingTalkWatchGroups: snap.Settings.DingTalkWatchGroups,
 			YunxiaoUserID:       snap.YunxiaoUserID,
 			YunxiaoUserName:     snap.YunxiaoUserName,

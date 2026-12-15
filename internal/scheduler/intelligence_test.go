@@ -1835,3 +1835,136 @@ func TestSplitAssigneeReasonParsedAndExcludedFromYunxiaoDescription(t *testing.T
 		t.Fatalf("Yunxiao description must NEVER include override AssigneeReason, got:\n%s", yxDesc2)
 	}
 }
+
+func TestSplitClarificationPoliciesAndPromptInjection(t *testing.T) {
+	sched, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+
+	// 1. Verify SaveSplitAmbiguityPolicy normalization & persistence.
+	got, err := sched.SaveSplitAmbiguityPolicy(ctx, "clarify_first")
+	if err != nil || got != "clarify_first" {
+		t.Fatalf("SaveSplitAmbiguityPolicy clarify_first failed: got=%q err=%v", got, err)
+	}
+	cfg, err := st.LoadSettings(ctx)
+	if err != nil || cfg.SplitAmbiguityPolicy != "clarify_first" {
+		t.Fatalf("expected persisted splitAmbiguityPolicy=clarify_first, got %q err=%v", cfg.SplitAmbiguityPolicy, err)
+	}
+	gotDefault, err := sched.SaveSplitAmbiguityPolicy(ctx, "unknown_value")
+	if err != nil || gotDefault != "draft_with_warning" {
+		t.Fatalf("expected fallback to draft_with_warning, got=%q err=%v", gotDefault, err)
+	}
+
+	rawWithBlocking := `{
+		"rationale": "需要先确认扣款范围和幂等键策略",
+		"clarification": {
+			"clarity": "needs_clarification",
+			"summary": "缺少退款触发边界与幂等重试规则，直接开发易返工。",
+			"items": [
+				{
+					"id": "c1",
+					"severity": "blocking",
+					"question": "部分退款时是否同步扣减已发放积分？",
+					"impact": "影响订单服务和积分服务接口契约",
+					"defaultAssumption": "默认按实退金额比例扣减对应积分",
+					"suggestedOwner": "产品/需求提出人"
+				},
+				{
+					"id": "c2",
+					"severity": "advisory",
+					"question": "历史订单是否需要脚本回刷？",
+					"impact": "决定是否需要补一条数据修复子任务",
+					"defaultAssumption": "默认仅对上线后新订单生效",
+					"suggestedOwner": "后端"
+				}
+			]
+		},
+		"items": [
+			{
+				"role": "backend_self",
+				"ownerScope": "self",
+				"title": "订单退款与积分回滚接口",
+				"description": "按实退金额比例回滚积分并落幂等记录。",
+				"acceptance": "重复回调不重复扣减积分。",
+				"dependsOnIndex": -1,
+				"workitemCategory": "Task"
+			}
+		]
+	}`
+
+	// 2. Option A (draft_with_warning): keeps draft items AND clarification report, DraftHeld=false.
+	propA, ok := intelParseSplitJSONFull("t_clar_1", rawWithBlocking, "requirement", domain.AppSettings{}, 0, false)
+	if !ok || len(propA.Items) != 1 || propA.Clarification == nil || len(propA.Clarification.Items) != 2 {
+		t.Fatalf("unexpected parse result for Option A: ok=%v items=%d clar=%+v", ok, len(propA.Items), propA.Clarification)
+	}
+	intelApplyClarificationPolicy(&propA, domain.AppSettings{SplitAmbiguityPolicy: "draft_with_warning"}, domain.SplitProposalOptions{})
+	if len(propA.Items) != 1 || propA.Clarification.DraftHeld || propA.Clarification.PolicyApplied != "draft_with_warning" {
+		t.Fatalf("Option A should keep items and not hold draft: items=%d clar=%+v", len(propA.Items), propA.Clarification)
+	}
+
+	// 3. Option B (clarify_first): withholds draft items (DraftHeld=true) when blocking item is unresolved.
+	propB, _ := intelParseSplitJSONFull("t_clar_2", rawWithBlocking, "requirement", domain.AppSettings{}, 0, true)
+	intelApplyClarificationPolicy(&propB, domain.AppSettings{SplitAmbiguityPolicy: "clarify_first"}, domain.SplitProposalOptions{})
+	if len(propB.Items) != 0 || !propB.Clarification.DraftHeld || propB.Clarification.PolicyApplied != "clarify_first" {
+		t.Fatalf("Option B should withhold items when blocking item unresolved: items=%d clar=%+v", len(propB.Items), propB.Clarification)
+	}
+
+	// 4. Option B with IgnoreAmbiguityBlock=true: overrides hold and keeps draft items.
+	propOverride, _ := intelParseSplitJSONFull("t_clar_3", rawWithBlocking, "requirement", domain.AppSettings{}, 0, false)
+	intelApplyClarificationPolicy(&propOverride, domain.AppSettings{SplitAmbiguityPolicy: "clarify_first"}, domain.SplitProposalOptions{IgnoreAmbiguityBlock: true})
+	if len(propOverride.Items) != 1 || propOverride.Clarification.DraftHeld {
+		t.Fatalf("IgnoreAmbiguityBlock should release draft items: items=%d clar=%+v", len(propOverride.Items), propOverride.Clarification)
+	}
+
+	// 5. AnalyzeOnly (需求预审): allows empty items in JSON without heuristic fallback, DraftHeld=true.
+	rawAnalyzeOnly := `{
+		"rationale": "预审识别到 1 项需优先确认",
+		"clarification": {
+			"clarity": "needs_clarification",
+			"summary": "接口鉴权方式未说明。",
+			"items": [
+				{
+					"id": "c1",
+					"severity": "blocking",
+					"question": "第三方回调验签使用 HMAC-SHA256 还是 RSA？",
+					"impact": "影响网关验签逻辑",
+					"defaultAssumption": "默认采用 HMAC-SHA256"
+				}
+			]
+		},
+		"items": []
+	}`
+	propPre, okPre := intelParseSplitJSONFull("t_clar_4", rawAnalyzeOnly, "requirement", domain.AppSettings{}, 0, true)
+	if !okPre || len(propPre.Items) != 0 || propPre.Clarification == nil || len(propPre.Clarification.Items) != 1 {
+		t.Fatalf("AnalyzeOnly parse failed: ok=%v items=%d clar=%+v", okPre, len(propPre.Items), propPre.Clarification)
+	}
+	intelApplyClarificationPolicy(&propPre, domain.AppSettings{}, domain.SplitProposalOptions{AnalyzeOnly: true})
+	if !propPre.Clarification.DraftHeld || propPre.Clarification.PolicyApplied != "analyze_only" {
+		t.Fatalf("AnalyzeOnly should set DraftHeld=true and PolicyApplied=analyze_only, got %+v", propPre.Clarification)
+	}
+
+	// 6. Prompt injection: confirmed clarifications must appear as highest-priority constraints.
+	parent := domain.Task{
+		ID:          "t_clar_5",
+		Source:      domain.SourceYunxiao,
+		Title:       "订单部分退款回滚积分",
+		Description: "支持部分退款时处理积分。",
+	}
+	prompt := intelBuildSplitPromptWithOptions(parent, "requirement", domain.AppSettings{SplitAmbiguityPolicy: "clarify_first"}, sources.YunxiaoSplitContext{}, domain.SplitProposalOptions{
+		Mode: "requirement",
+		Clarifications: []domain.SplitClarificationItem{
+			{
+				ID:       "c1",
+				Severity: "blocking",
+				Question: "部分退款时是否同步扣减已发放积分？",
+				Answer:   "产品已确认：按实退金额比例扣减，不足时扣至 0 不为负。",
+				Resolved: true,
+			},
+		},
+	}, nil, nil, "", nil, "", nil, false)
+	if !strings.Contains(prompt, "已确认的需求澄清结论") || !strings.Contains(prompt, "按实退金额比例扣减") {
+		t.Fatalf("expected prompt to inject resolved clarifications, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "先澄清再出草稿") {
+		t.Fatalf("expected prompt to include clarify_first mode instructions")
+	}
+}

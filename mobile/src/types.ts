@@ -77,6 +77,30 @@ export interface SplitMemberProfile {
   responsibility: string;
 }
 
+export type SplitAmbiguityPolicy = 'draft_with_warning' | 'clarify_first';
+
+export interface SplitClarificationItem {
+  id: string;
+  severity: 'blocking' | 'advisory' | string;
+  question: string;
+  impact?: string;
+  defaultAssumption?: string;
+  suggestedOwner?: string;
+  resolved?: boolean;
+  answer?: string;
+  syncedTo?: string[];
+}
+
+export interface SplitClarificationReport {
+  clarity?: 'clear' | 'minor_gaps' | 'needs_clarification' | string;
+  summary?: string;
+  policyApplied?: string;
+  draftHeld?: boolean;
+  items?: SplitClarificationItem[];
+  lastSyncedAt?: string;
+  lastSyncedTo?: string;
+}
+
 export interface MobileBootstrapData {
   hostId: string;
   hostName: string;
@@ -88,6 +112,7 @@ export interface MobileBootstrapData {
   splitRoles?: SplitRoleConfig[];
   splitMemberProfiles?: SplitMemberProfile[];
   splitMaxConcurrency?: number;
+  splitAmbiguityPolicy?: SplitAmbiguityPolicy;
   dingTalkWatchGroups?: string[];
   yunxiaoUserId?: string;
   yunxiaoUserName?: string;
@@ -493,6 +518,7 @@ export interface SubtaskSplitProposal {
   relatedSplitTasks?: SplitRelatedTaskHint[];
   splitMemberProfiles?: SplitMemberProfile[];
   savedRoleAssignees?: Record<string, SplitRoleAssignee>;
+  clarification?: SplitClarificationReport | null;
 }
 
 export type SplitJobStatus =
@@ -516,6 +542,9 @@ export interface SplitJobSummary {
   round: number;
   mode?: string;
   itemCount: number;
+  clarificationCount?: number;
+  blockingClarificationCount?: number;
+  draftHeld?: boolean;
   selfOnly?: boolean;
   engine?: string;
   error?: string;

@@ -164,6 +164,103 @@ func (s *Scheduler) SaveSplitMaxConcurrency(ctx context.Context, n int) (int, er
 	return cfg.SplitMaxConcurrency, nil
 }
 
+// SaveSplitAmbiguityPolicy persists whether blocking requirement ambiguities still produce
+// a default-assumption draft ("draft_with_warning") or pause for clarification ("clarify_first").
+func (s *Scheduler) SaveSplitAmbiguityPolicy(ctx context.Context, policy string) (string, error) {
+	norm := NormalizeSplitAmbiguityPolicy(policy)
+	if s == nil || s.store == nil {
+		return norm, nil
+	}
+	cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+		cur.SplitAmbiguityPolicy = norm
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	s.emit("state:changed", nil)
+	return NormalizeSplitAmbiguityPolicy(cfg.SplitAmbiguityPolicy), nil
+}
+
+// SyncSplitClarification posts a natural-language clarification question list or confirmed decision
+// back to the original Yunxiao workitem comment (or DingTalk thread) and marks synced items on the SplitJob.
+func (s *Scheduler) SyncSplitClarification(ctx context.Context, req domain.SyncSplitClarificationRequest) (map[string]any, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	content := strings.TrimSpace(req.Content)
+	if taskID == "" {
+		return nil, errors.New("缺少任务 ID")
+	}
+	if content == "" {
+		return nil, errors.New("同步内容不能为空")
+	}
+	if target == "" {
+		target = "yunxiao"
+	}
+
+	var result map[string]any
+	switch target {
+	case "yunxiao":
+		c, err := s.AddTaskCommentWithReply(ctx, taskID, content, "", "", "")
+		if err != nil {
+			return nil, err
+		}
+		result = map[string]any{"target": "yunxiao", "comment": c}
+	case "dingtalk":
+		dtRes, err := s.SendDingTalkReply(ctx, domain.DingTalkReplyRequest{
+			TaskID:  taskID,
+			Content: content,
+		}, nil)
+		if err != nil {
+			return nil, err
+		}
+		result = map[string]any{"target": "dingtalk", "reply": dtRes}
+	default:
+		return nil, fmt.Errorf("不支持的同步渠道：%s", target)
+	}
+
+	// Mark synced status on active SplitJob's Clarification report so UI shows clear sync trace.
+	if s.splitQueue != nil {
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		itemSet := make(map[string]bool, len(req.ItemIDs))
+		for _, id := range req.ItemIDs {
+			if t := strings.TrimSpace(id); t != "" {
+				itemSet[t] = true
+			}
+		}
+		m := s.splitQueue
+		m.mu.Lock()
+		if e, ok := m.jobs[taskID]; ok && e.job.Proposal != nil && e.job.Proposal.Clarification != nil {
+			rep := e.job.Proposal.Clarification
+			rep.LastSyncedAt = nowISO
+			if !intelSliceHasFold(rep.LastSyncedTo, target) {
+				rep.LastSyncedTo = append(rep.LastSyncedTo, target)
+			}
+			for i := range rep.Items {
+				if len(itemSet) == 0 || itemSet[rep.Items[i].ID] {
+					if !intelSliceHasFold(rep.Items[i].SyncedTo, target) {
+						rep.Items[i].SyncedTo = append(rep.Items[i].SyncedTo, target)
+					}
+				}
+			}
+			e.job.UpdatedAt = time.Now().UTC()
+			result["job"] = cloneSplitJob(e.job)
+			m.emitChangedLocked(taskID, "clarification_sync")
+		}
+		m.mu.Unlock()
+	}
+	return result, nil
+}
+
+func intelSliceHasFold(list []string, target string) bool {
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
 func compactSplitJobForPersist(j domain.SplitJob) domain.SplitJob {
 	cp := cloneSplitJob(j)
 	// Strip bulky static Yunxiao member/sprint catalogs from historical round snapshots;
@@ -409,6 +506,27 @@ func cloneSplitProposal(p *domain.SubtaskSplitProposal) *domain.SubtaskSplitProp
 			cp.SavedRoleAssignees[k] = v
 		}
 	}
+	cp.Clarification = cloneSplitClarification(p.Clarification)
+	return &cp
+}
+
+func cloneSplitClarification(rep *domain.SplitClarificationReport) *domain.SplitClarificationReport {
+	if rep == nil {
+		return nil
+	}
+	cp := *rep
+	if len(rep.LastSyncedTo) > 0 {
+		cp.LastSyncedTo = append([]string(nil), rep.LastSyncedTo...)
+	}
+	if len(rep.Items) > 0 {
+		cp.Items = make([]domain.SplitClarificationItem, len(rep.Items))
+		for i, it := range rep.Items {
+			cp.Items[i] = it
+			if len(it.SyncedTo) > 0 {
+				cp.Items[i].SyncedTo = append([]string(nil), it.SyncedTo...)
+			}
+		}
+	}
 	return &cp
 }
 
@@ -434,6 +552,15 @@ func cloneSplitJob(j domain.SplitJob) domain.SplitJob {
 	cp.Options.DraftItems = cloneSplitItems(j.Options.DraftItems)
 	if len(j.Options.RevisionHistory) > 0 {
 		cp.Options.RevisionHistory = append([]domain.SplitRevisionTurn(nil), j.Options.RevisionHistory...)
+	}
+	if len(j.Options.Clarifications) > 0 {
+		cp.Options.Clarifications = make([]domain.SplitClarificationItem, len(j.Options.Clarifications))
+		for i, c := range j.Options.Clarifications {
+			cp.Options.Clarifications[i] = c
+			if len(c.SyncedTo) > 0 {
+				cp.Options.Clarifications[i].SyncedTo = append([]string(nil), c.SyncedTo...)
+			}
+		}
 	}
 	if len(j.History) > 0 {
 		cp.History = make([]domain.SplitRoundSnapshot, len(j.History))
@@ -489,18 +616,27 @@ func summarizeSplitJob(j domain.SplitJob) domain.SplitJobSummary {
 			}
 		}
 	}
+	clarTotal, clarBlocking := 0, 0
+	draftHeld := false
+	if j.Proposal != nil && j.Proposal.Clarification != nil {
+		clarTotal, clarBlocking = intelCountUnresolvedClarifications(j.Proposal.Clarification)
+		draftHeld = j.Proposal.Clarification.DraftHeld
+	}
 	sum := domain.SplitJobSummary{
-		TaskID:        j.TaskID,
-		TaskTitle:     j.TaskTitle,
-		Source:        j.Source,
-		SourceLabel:   j.SourceLabel,
-		SourceProject: j.SourceProject,
-		Status:        j.Status,
-		Stage:         j.Stage,
-		Round:         j.Round,
-		Mode:          mode,
-		ItemCount:     itemCnt,
-		SelfOnly:      selfOnly,
+		TaskID:                     j.TaskID,
+		TaskTitle:                  j.TaskTitle,
+		Source:                     j.Source,
+		SourceLabel:                j.SourceLabel,
+		SourceProject:              j.SourceProject,
+		Status:                     j.Status,
+		Stage:                      j.Stage,
+		Round:                      j.Round,
+		Mode:                       mode,
+		ItemCount:                  itemCnt,
+		ClarificationCount:         clarTotal,
+		BlockingClarificationCount: clarBlocking,
+		DraftHeld:                  draftHeld,
+		SelfOnly:                   selfOnly,
 		Engine:        j.Engine,
 		Error:         j.Error,
 		Notice:        j.Notice,
@@ -971,7 +1107,22 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 		e.job.Options.ExtraPrompt = ""
 	}
 	e.job.Status = domain.SplitJobReady
-	e.job.Stage = fmt.Sprintf("方案已就绪（%d 条子任务）", len(nextItems))
+	if prop.Clarification != nil && prop.Clarification.DraftHeld {
+		clarTotal, clarBlk := intelCountUnresolvedClarifications(prop.Clarification)
+		if opts.AnalyzeOnly {
+			if clarTotal > 0 {
+				e.job.Stage = fmt.Sprintf("需求预审完成（%d 项待澄清）", clarTotal)
+			} else {
+				e.job.Stage = "需求预审完成（需求清晰，可直接拆单）"
+			}
+		} else if clarBlk > 0 {
+			e.job.Stage = fmt.Sprintf("需求待澄清（%d 项需优先确认）", clarBlk)
+		} else {
+			e.job.Stage = "需求待澄清"
+		}
+	} else {
+		e.job.Stage = fmt.Sprintf("方案已就绪（%d 条子任务）", len(nextItems))
+	}
 	e.job.Error = ""
 	if isAiFallback && len(prop.Warnings) > 0 {
 		e.job.Notice = prop.Warnings[0]
@@ -1225,6 +1376,12 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 	}
 	if patch.HasDraftItems {
 		e.job.DraftItems = cloneSplitItems(patch.DraftItems)
+	}
+	if patch.HasClarification {
+		if e.job.Proposal == nil {
+			e.job.Proposal = &domain.SubtaskSplitProposal{TaskID: id, Mode: e.job.Mode}
+		}
+		e.job.Proposal.Clarification = cloneSplitClarification(patch.Clarification)
 	}
 	if patch.HasHistory {
 		e.job.History = make([]domain.SplitRoundSnapshot, len(patch.History))

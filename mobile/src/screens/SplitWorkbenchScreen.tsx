@@ -316,10 +316,21 @@ export function SplitWorkbenchScreen({
             </View>
           );
         }
+        if (job.draftHeld) {
+          const cnt = Number(job.blockingClarificationCount || job.clarificationCount || 0);
+          return (
+            <View style={[styles.badge, { backgroundColor: theme.warnSoft }]}>
+              <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
+                待澄清{cnt > 0 ? ` · ${cnt} 项` : ''}
+              </Text>
+            </View>
+          );
+        }
+        const clarCnt = Number(job.clarificationCount || 0);
         return (
           <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
             <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
-              待审 · {job.itemCount || 0} 条
+              待审 · {job.itemCount || 0} 条{clarCnt > 0 ? ` · ${clarCnt} 待澄清` : ''}
             </Text>
           </View>
         );

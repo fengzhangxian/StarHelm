@@ -1437,7 +1437,9 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 			if effort != "low" && effort != "medium" && effort != "high" {
 				effort = ""
 			}
-			if len(codeRepos) > 0 {
+			if opts.AnalyzeOnly {
+				report(domain.SplitJobAnalyzing, "需求预审 · 分析完整度与待澄清点")
+			} else if len(codeRepos) > 0 {
 				report(domain.SplitJobAnalyzing, "只读查证代码并生成拆单方案")
 			} else if isFollowUpRevision {
 				report(domain.SplitJobAnalyzing, "基于当前方案快速追问调整")
@@ -1452,7 +1454,9 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 			var stageMu sync.Mutex
 			lastStageAt := time.Time{}
 			basePhase := "AI 分析中"
-			if len(codeRepos) > 0 {
+			if opts.AnalyzeOnly {
+				basePhase = "需求预审中"
+			} else if len(codeRepos) > 0 {
 				basePhase = "只读查证代码并拆单"
 			} else if isFollowUpRevision {
 				basePhase = "追问微调方案"
@@ -1507,7 +1511,12 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 						maxParseItems = 12
 					}
 				}
-				if parsed, ok := intelParseSplitJSONWithLimit(task.ID, raw, mode, cfg, maxParseItems); ok {
+				effPolicy := NormalizeSplitAmbiguityPolicy(opts.AmbiguityPolicy)
+				if strings.TrimSpace(opts.AmbiguityPolicy) == "" {
+					effPolicy = NormalizeSplitAmbiguityPolicy(cfg.SplitAmbiguityPolicy)
+				}
+				allowEmptyItems := opts.AnalyzeOnly || (effPolicy == "clarify_first" && !opts.IgnoreAmbiguityBlock)
+				if parsed, ok := intelParseSplitJSONFull(task.ID, raw, mode, cfg, maxParseItems, allowEmptyItems); ok {
 					parsed.Engine = engine
 					parsed.Station = strings.TrimSpace(opts.Station)
 					parsed.SubAgent = strings.TrimSpace(opts.SubAgent)
@@ -1547,8 +1556,11 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 		}
 		report(domain.SplitJobAnalyzing, "内置规则拆解中")
 		prop = intelHeuristicSplitTaskWithMode(*task, mode, cfg)
+		prop.Clarification = intelHeuristicClarification(*task, opts)
 	}
 	report(domain.SplitJobAnalyzing, "校验与补全拆单方案")
+	// Apply ambiguity policy deterministically (A: draft_with_warning | B: clarify_first | analyze_only)
+	intelApplyClarificationPolicy(&prop, cfg, opts)
 	prop.Mode = mode
 	prop.RepoPath = primaryRepoPath
 	prop.SyncedCommentCount = len(task.Comments)
@@ -1575,9 +1587,11 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 	prop.ProjectRuleKey = ruleKey
 	prop.ProjectSplitRules = projRules
 	prop.HistoryMatchCount = len(histExamples)
-	intelMergeLockedDraftItems(&prop, opts.DraftItems, cfg)
-	if mode == "requirement" && len(lockedRoles) > 0 {
-		intelEnforceLockedSplitRoles(&prop, lockedRoles, *task, cfg)
+	if len(prop.Items) > 0 {
+		intelMergeLockedDraftItems(&prop, opts.DraftItems, cfg)
+		if mode == "requirement" && len(lockedRoles) > 0 {
+			intelEnforceLockedSplitRoles(&prop, lockedRoles, *task, cfg)
+		}
 	}
 	if mode == "requirement" {
 		intelFilterOutOfScopeSplitRoles(&prop, *task, opts, lockedRoles, cfg)
@@ -4691,8 +4705,50 @@ func intelBuildSplitPromptWithOptions(
 		b.WriteString("用户已明确锁定本次拆单仅包含以下端/角色：" + strings.Join(roleLabels, "、") + "。\n")
 		b.WriteString("请严格只输出这些角色对应的子任务：禁止擅自新增未勾选的角色，也不要遗漏已勾选的角色。\n")
 	}
+	effPolicy := NormalizeSplitAmbiguityPolicy(opts.AmbiguityPolicy)
+	if strings.TrimSpace(opts.AmbiguityPolicy) == "" {
+		effPolicy = NormalizeSplitAmbiguityPolicy(cfg.SplitAmbiguityPolicy)
+	}
+	b.WriteString("\n【需求清晰度分析与澄清要求（每次必须输出 clarification 字段）】\n")
+	b.WriteString("- 拆单前请先客观评估原需求是否存在**真正影响接口契约、数据口径、范围边界、权限规则或验收标准**的模糊/缺失点；需求已经清楚时不要硬凑挑刺，items 留空数组即可。\n")
+	b.WriteString("- `severity` 分两档：`blocking`（不确认会导致返工或做偏的关键歧义）、`advisory`（可按默认方案推进但建议同步确认的细节）。\n")
+	b.WriteString("- 每条问题的 `question`、`impact`、`defaultAssumption` 用自然直接的日常工作中文表达，不写套话、不出现「外包」字样；`suggestedOwner` 优先写产品/提出人姓名或具体对接端。\n")
+	if opts.AnalyzeOnly {
+		b.WriteString("- **本次为独立「需求预审」模式**：请重点输出完整的 `clarification` 分析，不要生成子任务草稿，`items` 一律输出空数组 `[]`。\n")
+	} else if effPolicy == "clarify_first" && !opts.IgnoreAmbiguityBlock {
+		b.WriteString("- **当前阻塞策略为「先澄清再出草稿」**：若存在 1 条及以上 `blocking` 级未确认歧义，请把 `clarification.clarity` 设为 `\"needs_clarification\"` 且 `items` 输出空数组 `[]`，等待人工确认后再拆；若无 `blocking` 歧义，则正常输出完整 `items`。\n")
+	} else {
+		b.WriteString("- **当前策略为「按默认假设先出草稿 + 醒目提醒」**：即使存在 `blocking` 歧义，也请先在 `clarification` 列出全部待确认点，并按每条的 `defaultAssumption` 正常输出完整的 `items` 草稿供审阅。\n")
+	}
+	if len(opts.Clarifications) > 0 {
+		var resolvedLines, openLines []string
+		for _, c := range opts.Clarifications {
+			q := strings.TrimSpace(c.Question)
+			if q == "" {
+				continue
+			}
+			ans := strings.TrimSpace(c.Answer)
+			if c.Resolved || ans != "" {
+				if ans == "" {
+					ans = intelFallbackStr(strings.TrimSpace(c.DefaultAssumption), "按默认方案推进")
+				}
+				resolvedLines = append(resolvedLines, fmt.Sprintf("- 问题：%s → 已确认结论：%s", q, ans))
+			} else {
+				openLines = append(openLines, fmt.Sprintf("- [%s] %s（默认假设：%s）", intelFallbackStr(c.Severity, "advisory"), q, intelFallbackStr(c.DefaultAssumption, "待定")))
+			}
+		}
+		if len(resolvedLines) > 0 {
+			b.WriteString("\n【已确认的需求澄清结论（最高约束，严格按此口径拆解，且不要再把已确认项重复列为未解决歧义）】\n")
+			b.WriteString(strings.Join(resolvedLines, "\n") + "\n")
+		}
+		if len(openLines) > 0 && !opts.IgnoreAmbiguityBlock {
+			b.WriteString("\n【此前识别但尚未确认的问题（如已有新评论覆盖请自动消解，否则可继续保留提醒）】\n")
+			b.WriteString(strings.Join(openLines, "\n") + "\n")
+		}
+	}
+
 	b.WriteString("\n请只输出严格合法的 JSON 对象：\n")
-	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","assigneeReason":"一句话说明为什么指派给该负责人（对照【团队成员分工说明】的具体匹配点，仅供本地审阅参考，绝不写入云效正文）","title":"简洁明确的子任务标题（含端/模块前缀，与最终负责端一致）","description":"工整自然的 Markdown 描述（写清本子单要做什么、接口/参数/数据口径与联调要求；多项必须用 \\n 逐条换行写列表并用 **加粗** 突出小标题或编号，严禁把 1) 2) 挤在一行；不含人名、指派依据及聊天口吻）","acceptance":"1~3条具体核对要点（多条必须用 \\n 逐条换行写成 1. ...\\n2. ...，可留空）","rationale":"一句话事实依据（说明为何该端需改动，仅本地参考）","dependsOnIndex":-1,"workitemCategory":"Task"}]}`, strings.Join(roleIDs, "|")) + "\n")
+	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","clarification":{"clarity":"clear|minor_gaps|needs_clarification","summary":"一句话评估需求清晰度（如：核心链路明确，有 2 处数据口径建议开工前确认）","items":[{"severity":"blocking|advisory","question":"具体待确认问题","impact":"不确认会影响哪端/什么","defaultAssumption":"不回复时的默认推进方案","suggestedOwner":"建议确认人/角色"}]},"items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","assigneeReason":"一句话说明为什么指派给该负责人（对照【团队成员分工说明】的具体匹配点，仅供本地审阅参考，绝不写入云效正文）","title":"简洁明确的子任务标题（含端/模块前缀，与最终负责端一致）","description":"工整自然的 Markdown 描述（写清本子单要做什么、接口/参数/数据口径与联调要求；多项必须用 \\n 逐条换行写列表并用 **加粗** 突出小标题或编号，严禁把 1) 2) 挤在一行；不含人名、指派依据及聊天口吻）","acceptance":"1~3条具体核对要点（多条必须用 \\n 逐条换行写成 1. ...\\n2. ...，可留空）","rationale":"一句话事实依据（说明为何该端需改动，仅本地参考）","dependsOnIndex":-1,"workitemCategory":"Task"}]}`, strings.Join(roleIDs, "|")) + "\n")
 	b.WriteString("工作项大类规则：研发拆分子任务 workitemCategory 默认一律填 \"Task\"（任务）；仅当明确要创建独立缺陷单时填 \"Bug\"，极少数明确要建子产品需求时才填 \"Req\"，不要因为父单是产品需求就照抄 \"Req\"。\n\n")
 
 	if len(cfg.Repos) > 0 {
@@ -5153,9 +5209,31 @@ func intelParseSplitJSONWithCfg(taskID, raw, mode string, cfg domain.AppSettings
 }
 
 func intelParseSplitJSONWithLimit(taskID, raw, mode string, cfg domain.AppSettings, customMaxItems int) (domain.SubtaskSplitProposal, bool) {
+	return intelParseSplitJSONFull(taskID, raw, mode, cfg, customMaxItems, false)
+}
+
+func intelParseSplitJSONFull(taskID, raw, mode string, cfg domain.AppSettings, customMaxItems int, allowEmptyItems bool) (domain.SubtaskSplitProposal, bool) {
 	candidates := intelExtractSplitJSONCandidates(raw)
 	if len(candidates) == 0 {
 		return domain.SubtaskSplitProposal{}, false
+	}
+	type rawClarificationItem struct {
+		ID                string          `json:"id"`
+		Severity          string          `json:"severity"`
+		Level             string          `json:"level"`
+		Question          intelFlexString `json:"question"`
+		Title             intelFlexString `json:"title"`
+		Impact            intelFlexString `json:"impact"`
+		DefaultAssumption intelFlexString `json:"defaultAssumption"`
+		DefaultPlan       intelFlexString `json:"defaultPlan"`
+		SuggestedOwner    intelFlexString `json:"suggestedOwner"`
+		Owner             intelFlexString `json:"owner"`
+	}
+	type rawClarificationPayload struct {
+		Clarity   string                 `json:"clarity"`
+		Summary   intelFlexString        `json:"summary"`
+		Items     []rawClarificationItem `json:"items"`
+		Questions []rawClarificationItem `json:"questions"`
 	}
 	type rawSplitItem struct {
 		Title            intelFlexString   `json:"title"`
@@ -5176,11 +5254,12 @@ func intelParseSplitJSONWithLimit(taskID, raw, mode string, cfg domain.AppSettin
 		WorkitemCategory string            `json:"workitemCategory"`
 	}
 	type splitPayload struct {
-		Rationale      intelFlexString      `json:"rationale"`
-		InspectedRepos intelFlexStringSlice `json:"inspectedRepos"`
-		Items          []rawSplitItem       `json:"items"`
-		Subtasks       []rawSplitItem       `json:"subtasks"`
-		Tasks          []rawSplitItem       `json:"tasks"`
+		Rationale      intelFlexString          `json:"rationale"`
+		InspectedRepos intelFlexStringSlice     `json:"inspectedRepos"`
+		Clarification  *rawClarificationPayload `json:"clarification"`
+		Items          []rawSplitItem           `json:"items"`
+		Subtasks       []rawSplitItem           `json:"subtasks"`
+		Tasks          []rawSplitItem           `json:"tasks"`
 	}
 
 	var payload splitPayload
@@ -5205,7 +5284,8 @@ func intelParseSplitJSONWithLimit(taskID, raw, mode string, cfg domain.AppSettin
 		if len(items) == 0 {
 			items = p.Tasks
 		}
-		if len(items) == 0 {
+		hasClar := p.Clarification != nil && (strings.TrimSpace(string(p.Clarification.Summary)) != "" || len(p.Clarification.Items) > 0 || len(p.Clarification.Questions) > 0 || strings.TrimSpace(p.Clarification.Clarity) != "")
+		if len(items) == 0 && !(allowEmptyItems && hasClar) {
 			continue
 		}
 		payload = p
@@ -5216,11 +5296,83 @@ func intelParseSplitJSONWithLimit(taskID, raw, mode string, cfg domain.AppSettin
 	if !parsedOK {
 		return domain.SubtaskSplitProposal{}, false
 	}
+
+	var clarReport *domain.SplitClarificationReport
+	if payload.Clarification != nil {
+		rawCItems := payload.Clarification.Items
+		if len(rawCItems) == 0 {
+			rawCItems = payload.Clarification.Questions
+		}
+		cleanC := make([]domain.SplitClarificationItem, 0, len(rawCItems))
+		hasBlocking := false
+		for i, ci := range rawCItems {
+			q := strings.TrimSpace(string(ci.Question))
+			if q == "" {
+				q = strings.TrimSpace(string(ci.Title))
+			}
+			if q == "" {
+				continue
+			}
+			sev := strings.ToLower(strings.TrimSpace(intelFallbackStr(ci.Severity, ci.Level)))
+			if sev == "blocking" || sev == "blocker" || sev == "high" || sev == "must" || sev == "需确认" {
+				sev = "blocking"
+				hasBlocking = true
+			} else {
+				sev = "advisory"
+			}
+			cid := strings.TrimSpace(ci.ID)
+			if cid == "" {
+				cid = fmt.Sprintf("clr_%d", i+1)
+			}
+			cleanC = append(cleanC, domain.SplitClarificationItem{
+				ID:                cid,
+				Severity:          sev,
+				Question:          q,
+				Impact:            strings.TrimSpace(string(ci.Impact)),
+				DefaultAssumption: intelFallbackStr(strings.TrimSpace(string(ci.DefaultAssumption)), strings.TrimSpace(string(ci.DefaultPlan))),
+				SuggestedOwner:    intelFallbackStr(strings.TrimSpace(string(ci.SuggestedOwner)), strings.TrimSpace(string(ci.Owner))),
+			})
+			if len(cleanC) >= 10 {
+				break
+			}
+		}
+		clarity := strings.ToLower(strings.TrimSpace(payload.Clarification.Clarity))
+		if clarity != "clear" && clarity != "minor_gaps" && clarity != "needs_clarification" {
+			if hasBlocking {
+				clarity = "needs_clarification"
+			} else if len(cleanC) > 0 {
+				clarity = "minor_gaps"
+			} else {
+				clarity = "clear"
+			}
+		} else if hasBlocking && clarity == "clear" {
+			clarity = "needs_clarification"
+		}
+		sum := strings.TrimSpace(string(payload.Clarification.Summary))
+		if sum == "" {
+			if len(cleanC) == 0 {
+				sum = "需求描述与边界清晰，可直接拆解推进。"
+			} else if hasBlocking {
+				sum = fmt.Sprintf("识别到 %d 处需求待澄清点（含需优先确认项），建议同步确认后再落单。", len(cleanC))
+			} else {
+				sum = fmt.Sprintf("核心需求明确，另有 %d 处细节可按默认假设推进并顺手同步确认。", len(cleanC))
+			}
+		}
+		clarReport = &domain.SplitClarificationReport{
+			Clarity: clarity,
+			Summary: sum,
+			Items:   cleanC,
+		}
+	}
+
 	maxItems := 5
 	minItems := 2
 	if mode == "requirement" {
 		maxItems = 6
 		minItems = 1
+	}
+	if allowEmptyItems && clarReport != nil {
+		minItems = 0
 	}
 	if customMaxItems > maxItems {
 		maxItems = customMaxItems
@@ -5321,7 +5473,93 @@ func intelParseSplitJSONWithLimit(taskID, raw, mode string, cfg domain.AppSettin
 		Items:          clean,
 		Rationale:      rationale,
 		InspectedRepos: inspected,
+		Clarification:  clarReport,
 	}, true
+}
+
+// NormalizeSplitAmbiguityPolicy normalizes the user setting controlling blocking-ambiguity behavior.
+func NormalizeSplitAmbiguityPolicy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "clarify_first", "b":
+		return "clarify_first"
+	default:
+		return "draft_with_warning"
+	}
+}
+
+func intelCountUnresolvedClarifications(rep *domain.SplitClarificationReport) (total, blocking int) {
+	if rep == nil {
+		return 0, 0
+	}
+	for _, it := range rep.Items {
+		if it.Resolved || strings.TrimSpace(it.Answer) != "" {
+			continue
+		}
+		total++
+		if strings.EqualFold(strings.TrimSpace(it.Severity), "blocking") {
+			blocking++
+		}
+	}
+	return total, blocking
+}
+
+func intelHeuristicClarification(task domain.Task, opts domain.SplitProposalOptions) *domain.SplitClarificationReport {
+	desc := strings.TrimSpace(task.Description)
+	notes := strings.TrimSpace(task.ExtraNotes)
+	owner := intelFallbackStr(strings.TrimSpace(task.SourceRequester), "需求提出人")
+	var items []domain.SplitClarificationItem
+	if len([]rune(desc)) < 24 && len([]rune(notes)) < 24 && len(task.Comments) == 0 {
+		items = append(items, domain.SplitClarificationItem{
+			ID:                "clr_1",
+			Severity:          "blocking",
+			Question:          "当前需求仅有标题或极简描述，具体功能范围、交互入口和验收口径尚未明确，请补充详细说明或原型链接。",
+			Impact:            "影响各端拆解边界与接口字段设计",
+			DefaultAssumption: "先按标题字面意思拆出基础开发骨架，待补充后再微调",
+			SuggestedOwner:    owner,
+		})
+	}
+	if len(items) == 0 {
+		return &domain.SplitClarificationReport{
+			Clarity: "clear",
+			Summary: "规则预检未发现明显缺口，可直接审阅子任务草稿。",
+		}
+	}
+	return &domain.SplitClarificationReport{
+		Clarity: "needs_clarification",
+		Summary: fmt.Sprintf("检测到 %d 处需补充的需求信息，建议确认后再正式建单。", len(items)),
+		Items:   items,
+	}
+}
+
+func intelApplyClarificationPolicy(prop *domain.SubtaskSplitProposal, cfg domain.AppSettings, opts domain.SplitProposalOptions) {
+	if prop == nil {
+		return
+	}
+	effPolicy := NormalizeSplitAmbiguityPolicy(opts.AmbiguityPolicy)
+	if strings.TrimSpace(opts.AmbiguityPolicy) == "" {
+		effPolicy = NormalizeSplitAmbiguityPolicy(cfg.SplitAmbiguityPolicy)
+	}
+	if prop.Clarification == nil {
+		prop.Clarification = &domain.SplitClarificationReport{
+			Clarity: "clear",
+			Summary: "需求边界清晰，未发现阻塞性歧义。",
+		}
+	}
+	_, unresolvedBlocking := intelCountUnresolvedClarifications(prop.Clarification)
+	if opts.AnalyzeOnly {
+		prop.Items = nil
+		prop.Clarification.DraftHeld = true
+		prop.Clarification.PolicyApplied = "analyze_only"
+		return
+	}
+	if effPolicy == "clarify_first" && !opts.IgnoreAmbiguityBlock && unresolvedBlocking > 0 {
+		prop.Items = nil
+		prop.Clarification.DraftHeld = true
+		prop.Clarification.PolicyApplied = "clarify_first"
+		return
+	}
+	prop.Clarification.DraftHeld = false
+	prop.Clarification.PolicyApplied = "draft_with_warning"
 }
 
 func intelHeuristicSplitTaskWithMode(task domain.Task, mode string, cfg domain.AppSettings) domain.SubtaskSplitProposal {

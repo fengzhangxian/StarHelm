@@ -2480,6 +2480,22 @@ export default function App() {
                       Alert.alert('保存失败', err?.message || '无法更新 AI 拆单并发数');
                     }
                   }}
+                  splitAmbiguityPolicy={bootstrap?.splitAmbiguityPolicy || 'draft_with_warning'}
+                  onChangeSplitAmbiguityPolicy={async policy => {
+                    const prev = bootstrap?.splitAmbiguityPolicy || 'draft_with_warning';
+                    setBootstrap(cur => (cur ? { ...cur, splitAmbiguityPolicy: policy } : cur));
+                    try {
+                      const res = await clientRef.current?.call<{ policy?: 'draft_with_warning' | 'clarify_first' }>(
+                        'mobile.saveSplitAmbiguityPolicy',
+                        { policy },
+                      );
+                      const saved = res?.policy === 'clarify_first' ? 'clarify_first' : 'draft_with_warning';
+                      setBootstrap(cur => (cur ? { ...cur, splitAmbiguityPolicy: saved } : cur));
+                    } catch (err: any) {
+                      setBootstrap(cur => (cur ? { ...cur, splitAmbiguityPolicy: prev } : cur));
+                      Alert.alert('保存失败', err?.message || '无法更新需求歧义策略');
+                    }
+                  }}
                   updatePrefs={updatePrefs}
                   updateInfo={updateInfo}
                   checkingUpdate={checkingUpdate}
