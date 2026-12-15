@@ -1351,11 +1351,11 @@
         <div class="s-grid-2" style="margin-top:8px">
           <div class="s-field">
             <label><span>高风险保护分支（逗号分隔，半自动不直接 PASS）</span></label>
-            <input type="text" class="native-input" id="setCrProtBranches" value="${esc((cr.protectedBranches || []).join(', '))}" />
+            <input type="text" class="native-input" id="setCrProtBranches" value="${esc((cr.protectedBranches || []).join(', '))}" placeholder="留空则不限制保护分支" />
           </div>
           <div class="s-field">
             <label><span>高风险敏感路径关键词（逗号分隔）</span></label>
-            <input type="text" class="native-input" id="setCrSensPaths" value="${esc((cr.sensitivePathKeywords || []).join(', '))}" />
+            <input type="text" class="native-input" id="setCrSensPaths" value="${esc((cr.sensitivePathKeywords || []).join(', '))}" placeholder="留空则不限制敏感路径" />
           </div>
         </div>
         <div class="s-grid-2">

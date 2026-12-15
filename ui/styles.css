@@ -1033,10 +1033,6 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
   opacity: 0; pointer-events: none; transition: opacity 0.12s ease;
 }
-.row-item:not(.is-archived):hover .ri-title,
-.row-item:not(.is-archived):has(.ri-hover-acts:focus-within) .ri-title {
-  padding-right: 64px;
-}
 .row-item.selected .ri-hover-acts { background: var(--surf-elev-solid); }
 .row-item:hover .ri-hover-acts, .row-item .ri-hover-acts:focus-within {
   opacity: 1; pointer-events: auto;
@@ -1063,13 +1059,13 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   border: none; background: transparent; padding: 3px; margin: -3px -1px -3px -3px;
   border-radius: 50%; cursor: pointer; flex-shrink: 0;
   display: inline-flex; align-items: center; justify-content: center;
-  transition: background 0.12s ease, opacity 0.12s ease, transform 0.1s ease;
+  transition: background 0.12s ease, opacity 0.12s ease;
 }
-.ri-prio-btn:hover { background: var(--hover-rgba); transform: scale(1.18); }
-.ri-prio-btn.is-empty { opacity: 0; width: 0; padding: 0; margin: 0; overflow: hidden; }
+.ri-prio-btn:hover { background: var(--hover-rgba); }
+.ri-prio-btn.is-empty { opacity: 0; pointer-events: none; }
 .row-item:hover .ri-prio-btn.is-empty,
 .row-item.selected .ri-prio-btn.is-empty {
-  opacity: 0.72; width: auto; padding: 3px; margin: -3px -1px -3px -3px; overflow: visible;
+  opacity: 0.72; pointer-events: auto;
 }
 .row-item:hover .ri-prio-btn.is-empty:hover { opacity: 1; }
 .ri-prio-dot {
@@ -1097,9 +1093,9 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .ri-time.is-quick-due:hover {
   background: var(--hover-rgba); border-color: var(--line-hi); color: var(--text-1);
 }
-.ri-time.is-quick-due.is-empty-due { opacity: 0; }
+.ri-time.is-quick-due.is-empty-due { opacity: 0; pointer-events: none; }
 .row-item:hover .ri-time.is-quick-due.is-empty-due,
-.row-item.selected .ri-time.is-quick-due.is-empty-due { opacity: 0.78; }
+.row-item.selected .ri-time.is-quick-due.is-empty-due { opacity: 0.78; pointer-events: auto; }
 .ri-time.is-today { color: var(--warn); font-weight: 600; }
 .ri-time.is-overdue {
   color: var(--danger); font-weight: 600;
