@@ -2216,7 +2216,7 @@ export default function App() {
                     return clientRef.current.call(
                       'mobile.generateAutomationDraft',
                       req as unknown as Record<string, unknown>,
-                      { timeoutMs: 100_000 },
+                      { timeoutMs: 1_800_000 },
                     );
                   }}
                   onCancelGenerateDraft={async requestId => {

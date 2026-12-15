@@ -87,21 +87,18 @@ func (s *Scheduler) GenerateAutomationDraft(ctx context.Context, req domain.Auto
 		preferred := strings.TrimSpace(req.PreferredEngine)
 		strict := preferred != "" && !strings.EqualFold(preferred, "auto")
 		if preferred == "" {
-			preferred = intelPreferredEngine(cfg)
+			preferred = pickAutoHelperEngine(cfg, stations)
 		}
-		// Give each candidate a bounded 45s window inside a generous 180s outer budget so if the first
-		// CLI candidate hangs/times out, healthy fallback engines (e.g. Antigravity) still get a full turn!
-		aiCtx, aiCancel := context.WithTimeout(runCtx, 180*time.Second)
-		raw, engine, err := sources.RunUnifiedHelperAI(aiCtx, cfg, stations, sources.HelperAIOptions{
+		// Never impose an artificial timeout cap; run until completion or explicit user Stop (`CancelAutomationDraft`).
+		raw, engine, err := sources.RunUnifiedHelperAI(runCtx, cfg, stations, sources.HelperAIOptions{
 			PreferredEngine:  preferred,
 			StrictEngine:     strict,
 			SystemPrompt:     "你是星舵（StarHelm）自动化规则配置助手。你必须只输出一个合法 JSON 对象，禁止输出任何 Markdown 围栏之外的解释文字。",
 			UserPrompt:       prompt,
 			Temperature:      0.2,
-			Timeout:          45 * time.Second,
+			NoTimeout:        true,
 			BackgroundBudget: false,
 		})
-		aiCancel()
 		if runCtx.Err() != nil {
 			return domain.AutomationDraftResult{}, errors.New("已取消 AI 生成")
 		}
@@ -145,6 +142,27 @@ func (s *Scheduler) GenerateAutomationDraft(ctx context.Context, req domain.Auto
 		ErrorDetail: errDetail,
 		NextRunHint: formatAutoNextRunHint(rule),
 	}, nil
+}
+
+func pickAutoHelperEngine(cfg domain.AppSettings, stations []domain.StationProbe) string {
+	if _, ok := cfg.EffectiveCloudAgentConfig(); ok {
+		return string(domain.StationCloudAI)
+	}
+	if p := strings.TrimSpace(cfg.PolishAgentStation); p != "" {
+		return p
+	}
+	ready := map[domain.StationID]bool{}
+	for _, st := range stations {
+		if st.Ready {
+			ready[st.ID] = true
+		}
+	}
+	for _, pref := range []domain.StationID{domain.StationAgy, domain.StationClaude, domain.StationCodex, domain.StationCursor} {
+		if ready[pref] {
+			return string(pref)
+		}
+	}
+	return intelPreferredEngine(cfg)
 }
 
 func buildAutomationDraftPrompt(req domain.AutomationDraftRequest, cfg domain.AppSettings, stations []domain.StationProbe, now time.Time) string {
