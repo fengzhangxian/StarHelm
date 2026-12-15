@@ -192,6 +192,60 @@ async function main() {
   });
   assert.equal(pushRes.ok, true);
 
+  // 13b. Mobile Freeform AI Chat + Automation AI RPCs over real E2EE Relay
+  const chatSess = await client.call<{ id: string; title: string; includeWorkspaceCtx: boolean }>(
+    'mobile.createChatSession',
+    { title: '移动端实机对话' },
+  );
+  assert.ok(chatSess.id, 'expected created mobile chat session id');
+  assert.equal(chatSess.includeWorkspaceCtx, true);
+
+  const chatRenamed = await client.call<{ id: string; title: string; pinned: boolean }>(
+    'mobile.updateChatSession',
+    { id: chatSess.id, title: '移动端重命名验证', pinned: true },
+  );
+  assert.equal(chatRenamed.title, '移动端重命名验证');
+  assert.equal(chatRenamed.pinned, true);
+
+  const chatList = await client.call<Array<{ id: string; title: string }>>('mobile.listChatSessions', {});
+  assert.ok(chatList.some(s => s.id === chatSess.id && s.title === '移动端重命名验证'));
+
+  const chatRefs = await client.call<Array<{ kind: string; id: string }>>('mobile.searchChatRefs', {
+    query: '实机联调',
+    limit: 10,
+  });
+  assert.ok(chatRefs.some(r => r.kind === 'task' && r.id === cRes.id), 'expected mobile searchChatRefs to find created task');
+
+  // Verify mobile 4-image attachment cap rejects 5 images cleanly
+  let imgLimitBlocked = false;
+  try {
+    const fiveImgs = Array.from({ length: 5 }, (_, idx) => ({
+      name: `shot_${idx}.png`,
+      mimeType: 'image/png',
+      dataBase64: ONE_PX_PNG_B64,
+    }));
+    await client.call('mobile.sendChatMessage', {
+      sessionId: chatSess.id,
+      content: '超过图片上限测试',
+      attachments: fiveImgs,
+    });
+  } catch (e) {
+    imgLimitBlocked = String(e).includes('最多');
+  }
+  assert.equal(imgLimitBlocked, true, 'expected mobile.sendChatMessage to reject >4 images');
+
+  await client.call('mobile.deleteChatSession', { id: chatSess.id });
+  const chatListAfterDel = await client.call<Array<{ id: string }>>('mobile.listChatSessions', {});
+  assert.ok(!chatListAfterDel.some(s => s.id === chatSess.id), 'expected deleted chat session removed');
+
+  // Verify mobile.generateAutomationDraft works over E2EE Relay
+  const autoDraftRes = await client.call<{ rule?: { name?: string; trigger?: { kind?: string } }; summary?: string }>(
+    'mobile.generateAutomationDraft',
+    { description: '工作日每天早上9点巡检代码评审并汇总待确认项', requestId: 'mob_e2e_req_1' },
+  );
+  assert.ok(autoDraftRes.rule?.name, 'expected generated automation draft rule name');
+  assert.ok(autoDraftRes.rule?.trigger?.kind, 'expected generated automation trigger kind');
+
   // 14. Forbidden desktop RPCs blocked
   for (const act of ['saveSettings', 'confirmQuit', 'relaunchElevated', 'deleteTasks']) {
     let blocked = false;

@@ -33335,8 +33335,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="auto-ai-result${ai.fallback ? ' is-fallback' : ''}">
         <div class="auto-ai-result-main">
           <span class="auto-ai-result-txt">${esc(ai.summary)}</span>
-          ${ai.nextRunHint ? `<span class="st-pill-tag">下次：${esc(ai.nextRunHint)}</span>` : ''}
-          ${ai.fallback && ai.errorDetail ? `<span class="auto-ai-err-tip" title="${esc(ai.errorDetail)}">原因：${esc(ai.errorDetail.slice(0, 72))}${ai.errorDetail.length > 72 ? '…' : ''}</span>` : ''}
+          ${ai.fallback && ai.errorDetail ? `<span class="auto-ai-err-tip" title="${esc(ai.errorDetail)}">详情 ⓘ</span>` : ''}
         </div>
       </div>` : '';
     return `
@@ -33346,6 +33345,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <span class="auto-ai-badge">✨ ${titleText}</span>
             ${hasDraft ? `<span class="st-pill-tag">第 ${ai.rounds} 轮</span>` : ''}
             ${ai.engine ? `<span class="st-pill-tag">${esc(ai.engine)}</span>` : ''}
+            ${ai.nextRunHint ? `<span class="st-pill-tag">下次：${esc(ai.nextRunHint)}</span>` : ''}
           </div>
           <div class="auto-ai-hd-r">
             <select id="autoAIEngineSel" class="native-sel" style="height:24px;font-size:11.5px;padding:0 20px 0 8px" title="选择用于生成规则的 AI 引擎"${ai.loading ? ' disabled' : ''}>
@@ -34001,7 +34001,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.autoAI.nextRunHint = res.nextRunHint || '';
           ui.autoPromptMode = String(ui.autoDraft.prompt || '').trim() ? 'preview' : 'edit';
           renderAutomationsPanel($('#mainStage'));
-          toast(res.fallback ? '已使用本地规则生成草稿，可手动微调' : `已生成第 ${ui.autoAI.rounds} 轮规则草稿，可手改或继续补充`);
+          if (!res.fallback) {
+            toast(`已生成第 ${ui.autoAI.rounds} 轮规则草稿，可手改或继续补充`);
+          }
         }
       } catch (err) {
         if (!ui.autoAI || ui.autoAI.requestId !== reqId) return;

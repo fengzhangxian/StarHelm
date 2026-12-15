@@ -391,12 +391,13 @@
     }
     return filtered.map(s => {
       const isAct = s.id === S.activeId;
+      const plainPreview = s.lastPreview ? (C()?.stripMdPlain ? C().stripMdPlain(s.lastPreview) : s.lastPreview) : '';
       return `
         <div class="chat-sess-card${isAct ? ' active' : ''}" data-chat-select="${esc(s.id)}">
           <div class="chat-sess-top">
-            <span class="chat-sess-title">
-              ${s.running ? '<i class="s-dot run pulse"></i>' : (s.pinned ? '<span style="color:var(--warn)">★</span>' : '')}
-              <span>${esc(s.title || '新对话')}</span>
+            <span class="chat-sess-title" title="${esc(s.title || '新对话')}">
+              ${s.running ? '<i class="s-dot run pulse"></i>' : (s.pinned ? '<span style="color:var(--warn);flex-shrink:0">★</span>' : '')}
+              <span class="chat-sess-title-txt">${esc(s.title || '新对话')}</span>
             </span>
             <span class="chat-sess-acts">
               <button type="button" class="chat-sess-act" data-chat-pin="${esc(s.id)}" title="${s.pinned ? '取消置顶' : '置顶'}">${s.pinned ? '★' : '☆'}</button>
@@ -404,7 +405,7 @@
               <button type="button" class="chat-sess-act is-danger" data-chat-del="${esc(s.id)}" title="删除">✕</button>
             </span>
           </div>
-          ${s.lastPreview ? `<div class="chat-sess-preview">${esc(s.lastPreview)}</div>` : ''}
+          ${plainPreview ? `<div class="chat-sess-preview">${esc(plainPreview)}</div>` : ''}
           <div class="chat-sess-foot">
             <span>${s.repoPath ? '只读 · ' + esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}</span>
             <span>${esc(fmtRelTime(s.updatedAt))}</span>
@@ -468,7 +469,7 @@
     for (const { root, mode } of getVisibleSurfaces()) {
       const hd = root.querySelector('[data-chat-hd-slot]');
       if (!hd) continue;
-      if (document.activeElement && hd.contains(document.activeElement) && document.activeElement.matches('[data-chat-rename-input]')) {
+      if (S.renamingId && document.activeElement && hd.contains(document.activeElement) && document.activeElement.matches('[data-chat-rename-input]')) {
         continue;
       }
       hd.innerHTML = buildHeaderInnerHTML(mode);
