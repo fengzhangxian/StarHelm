@@ -681,3 +681,125 @@ func TestPTYAgyBackgroundTaskDefersCompletionUntilWakeupFinishes(t *testing.T) {
 		t.Fatalf("expected final wakeup summary, got %q", completed.Summary)
 	}
 }
+
+func TestCrossAgentBackgroundTaskDetectionPrecision(t *testing.T) {
+	// 1. Live TUI screen detection across Antigravity, Claude Code, Codex, Cursor + multi-line wrapped bg tasks
+	liveCases := []struct {
+		name  string
+		lines []string
+	}{
+		{"agy_tasks_footer", []string{"? for shortcuts    auto · Gemini 4 Neon · high · 1 task(s) · /tasks"}},
+		{"agy_subagents_footer", []string{"? for shortcuts    auto · Gemini 4 Neon · high · 2 subagent(s)"}},
+		{"agy_multiline_wrapped_bg", []string{
+			">",
+			`  ● [19:00:12] $wt = 'D:\repo'; mvn -f pom.xml test`,
+			`    -Dtest=ApolloTest ... running`,
+			"? for shortcuts   auto · Gemini 4 Neon · high",
+		}},
+		{"claude_bg_tasks_footer", []string{"  1 background task · ↓ to manage"}},
+		{"claude_local_agents", []string{"  2 local agents · ? for shortcuts"}},
+		{"claude_bg_shells", []string{"  1 background shell"}},
+		{"codex_bg_terminal_ps", []string{"  1 background terminal · /ps   ? for shortcuts"}},
+		{"codex_agents_running", []string{"  2 agents running · ? for shortcuts"}},
+		{"generic_bg_worker", []string{"  1 background job"}},
+	}
+	for _, tc := range liveCases {
+		if !orcaScreenShowsLiveExecution(tc.lines) {
+			t.Fatalf("%s: expected orcaScreenShowsLiveExecution=true, got false for %v", tc.name, tc.lines)
+		}
+		if looksLikeTier2IdlePrompt(tc.lines) {
+			t.Fatalf("%s: expected looksLikeTier2IdlePrompt=false, got true for %v", tc.name, tc.lines)
+		}
+	}
+
+	// 2. False-positive guards: 0 tasks, Chinese prose, echoed user prompts, clean idle prompts MUST NOT trigger!
+	idleCases := []struct {
+		name  string
+		lines []string
+	}{
+		{"zero_tasks", []string{">", "? for shortcuts   auto · 0 task(s)"}},
+		{"zero_bg_tasks", []string{">", "  0 background tasks"}},
+		{"chinese_prose_mentioning_tasks", []string{"已完成 2 tasks 和 1 subagent 的结果汇总。", ">", "? for shortcuts   auto · Gemini 4 Neon · high"}},
+		{"echoed_user_prompt", []string{"> 检查 2 background tasks 为什么超时", "? for shortcuts   auto · Gemini 4 Neon · high"}},
+		{"clean_idle_agy", []string{"全部验证通过。", ">", "? for shortcuts   auto · Gemini 4 Neon · high"}},
+	}
+	for _, tc := range idleCases {
+		if orcaScreenShowsLiveExecution(tc.lines) {
+			t.Fatalf("%s: expected orcaScreenShowsLiveExecution=false (no false positive), got true for %v", tc.name, tc.lines)
+		}
+	}
+
+	// 3. Claude Code Tier-1 transcript: run_in_background=true defers completion until <task-notification> arrives!
+	claudeDir := t.TempDir()
+	claudeFile := filepath.Join(claudeDir, "claude-bg.jsonl")
+	_ = os.WriteFile(claudeFile, []byte(strings.Join([]string{
+		`{"type":"user","sessionId":"cs-1","message":{"role":"user","content":"跑全量单测并总结"}}`,
+		`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_bg1","name":"Bash","input":{"command":"go test ./...","run_in_background":true}}]}}`,
+		`{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"单测已在后台启动，完成后立即汇总。"}]}}`,
+	}, "\n")+"\n"), 0o600)
+	ct := newLocalTranscriptTailer(domain.StationClaude, "t_cl", `D:\repo`, "cs-1", time.Now().Add(-time.Second))
+	ct.filePath = claudeFile
+	cd1 := ct.Poll("r1", false)
+	if !cd1.TurnDone || !cd1.PendingBackgroundWork {
+		t.Fatalf("Claude run_in_background must mark PendingBackgroundWork=true on interim end_turn: %+v", cd1)
+	}
+	fCl, _ := os.OpenFile(claudeFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	_, _ = fCl.WriteString(strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"<task-notification><task-id>tu_bg1</task-id><status>completed</status></task-notification>"}}`,
+		`{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"全量单测全部通过。"}]}}`,
+	}, "\n") + "\n")
+	_ = fCl.Close()
+	cd2 := ct.Poll("r1", false)
+	if !cd2.TurnDone || cd2.PendingBackgroundWork {
+		t.Fatalf("Claude completion after <task-notification> must clear PendingBackgroundWork: %+v", cd2)
+	}
+	for _, st := range cd2.Steps {
+		if st.Kind == "USER" && strings.Contains(st.Title, "task-notification") {
+			t.Fatalf("Claude <task-notification> must NOT leak as a fake USER bubble: %+v", st)
+		}
+	}
+
+	// 4. Codex Tier-1 transcript: spawn_agent / background session defers completion until closed!
+	codexDir := t.TempDir()
+	codexFile := filepath.Join(codexDir, "codex-bg.jsonl")
+	_ = os.WriteFile(codexFile, []byte(strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"cx-1"}}`,
+		`{"type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"npm run build\"}"}}`,
+		`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"Process running with session ID 4201"}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"构建已在后台运行。"}}`,
+	}, "\n")+"\n"), 0o600)
+	xt := newLocalTranscriptTailer(domain.StationCodex, "t_cx", `D:\repo`, "cx-1", time.Now().Add(-time.Second))
+	xt.filePath = codexFile
+	xd1 := xt.Poll("r2", false)
+	if !xd1.TurnDone || !xd1.PendingBackgroundWork {
+		t.Fatalf("Codex background session must mark PendingBackgroundWork=true: %+v", xd1)
+	}
+
+	// 5. Antigravity multi-task tracking (2 concurrent bg tasks + IsDaemon cron must NOT block!)
+	agyDir := t.TempDir()
+	agyFile := filepath.Join(agyDir, "transcript.jsonl")
+	_ = os.WriteFile(agyFile, []byte(strings.Join([]string{
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>并行扫描两个目录</USER_REQUEST>"}`,
+		`{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-1"}`,
+		`{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-2"}`,
+		`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"CronExpression":"0 9 * * *","IsDaemon":true,"Prompt":"daily"}}]}`,
+		`{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>Task id \"conv/task-1\" finished with exit code 0.</SYSTEM_MESSAGE>"}`,
+		`{"type":"PLANNER_RESPONSE","status":"DONE","content":"task-1 已完成，继续等待 task-2。"}`,
+	}, "\n")+"\n"), 0o600)
+	at := newLocalTranscriptTailer(domain.StationAgy, "t_ag", `D:\repo`, "conv", time.Now().Add(-time.Second))
+	at.filePath = agyFile
+	ad1 := at.Poll("r3", false)
+	if !ad1.TurnDone || !ad1.PendingBackgroundWork {
+		t.Fatalf("Antigravity with task-2 still running must keep PendingBackgroundWork=true even after task-1 finished: %+v", ad1)
+	}
+	fAg, _ := os.OpenFile(agyFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	_, _ = fAg.WriteString(strings.Join([]string{
+		`{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>Task id \"conv/task-2\" finished with exit code 0.</SYSTEM_MESSAGE>"}`,
+		`{"type":"PLANNER_RESPONSE","status":"DONE","content":"两个目录全部扫描完毕。"}`,
+	}, "\n") + "\n")
+	_ = fAg.Close()
+	ad2 := at.Poll("r3", false)
+	if !ad2.TurnDone || ad2.PendingBackgroundWork {
+		t.Fatalf("Antigravity after BOTH task-1 and task-2 finished (leaving only IsDaemon cron) must clear PendingBackgroundWork: %+v", ad2)
+	}
+}

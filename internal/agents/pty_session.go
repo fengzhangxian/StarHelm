@@ -1282,7 +1282,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		} else if delta.TurnDone {
 			// Check whether a mid-turn follow-up was just sent: if Turn 1 finished right after Send #2,
 			// inspect the composer box for unsubmitted text (press \r once) and keep tracking Turn 2!
-			tailLines := s.vt.TailLines(24)
+			tailLines := s.vt.TailLines(28)
 			dirtyInput := orcaInputBoxDirtyContent(tailLines)
 			s.mu.Lock()
 			inSteerGrace := !s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil)
@@ -1307,17 +1307,21 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			if delta.LastReply != "" {
 				reply = delta.LastReply
 			}
-			// Crucial reactive-wakeup guard (e.g. Antigravity background shell task / subagent):
-			// When an agent backgrounds a long-running command or launches a subagent, it yields the current
-			// turn with an interim progress message while `1 task(s) · /tasks` / `● [HH:MM:SS] ... running`
-			// remains active on screen. Defer EventCompleted until background work finishes and wakes up!
+			// Universal reactive-wakeup guard across Antigravity / Claude Code / Codex:
+			// When an agent backgrounds a long-running shell/terminal or launches a subagent, it yields the
+			// current turn with an interim progress message while background tasks remain active. Defer
+			// EventCompleted until background work finishes and wakes up!
 			if s.turnActive && !s.aborted && !s.quitting &&
 				(delta.PendingBackgroundWork || orcaScreenShowsLiveExecution(tailLines)) {
+				wasPending := s.pendingBgDone
 				s.pendingBgDone = true
 				s.pendingBgReply = reply
 				s.pendingBgIdleSince = time.Time{}
 				s.mu.Unlock()
 				s.persistScreenSnapshot(false)
+				if !wasPending {
+					s.emitEvent(AgentEvent{Kind: EventHeartbeat, Phase: "等待后台任务完成…"})
+				}
 				return
 			}
 			wasActive := s.turnActive
@@ -1389,6 +1393,9 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			}
 			s.mu.Unlock()
 			if settle {
+				if s.tailer != nil {
+					s.tailer.clearBgTasks()
+				}
 				s.persistScreenSnapshot(true)
 				s.emitEvent(AgentEvent{Kind: EventCompleted, Summary: reply})
 				return
@@ -1571,7 +1578,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				s.mu.Unlock()
 				_, _ = s.proc.Write([]byte{0x1b})
 			}
-			interruptedIdle := orcaScreenShowsInterruptedIdle(tail) &&
+			interruptedIdle := orcaScreenShowsInterruptedIdle(tail) && !orcaScreenShowsLiveExecution(tail) &&
 				((cancelRecent && quietFor >= 350*time.Millisecond) || (!cancelRecent && turnAge >= 2500*time.Millisecond && quietFor >= 1500*time.Millisecond))
 			quietCancelIdle := cancelRecent && quietFor >= 2500*time.Millisecond &&
 				((looksLikeTier2IdlePrompt(tail) && !orcaScreenShowsLiveExecution(tail)) || time.Since(cancelAt) >= 3500*time.Millisecond)
@@ -1615,7 +1622,8 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				})
 			}
 		}
-		if turnActive && !s.waitingCheckpoint && turnBytes >= 64 && turnAge >= 5*time.Second && quietFor >= 4500*time.Millisecond && looksLikeTier2IdlePrompt(tail) {
+		if turnActive && !s.waitingCheckpoint && turnBytes >= 64 && turnAge >= 5*time.Second && quietFor >= 4500*time.Millisecond &&
+			looksLikeTier2IdlePrompt(tail) && !orcaScreenShowsLiveExecution(tail) {
 			summary := extractCleanTailSummary(tail)
 			s.mu.Lock()
 			s.turnActive = false
@@ -1873,11 +1881,11 @@ func looksLikeTier2IdlePrompt(tail []string) bool {
 	}
 	// Reject if active spinner / interrupt hint / background task indicates LLM or command is still running!
 	for _, raw := range check {
-		low := strings.ToLower(strings.TrimSpace(raw))
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		low := strings.Join(strings.Fields(strings.ToLower(plain)), " ")
 		if strings.Contains(low, "esc to interrupt") || strings.Contains(low, "esc to cancel") ||
 			strings.Contains(low, "thinking") || strings.Contains(low, "running") ||
-			strings.Contains(low, "subagent(s)") || strings.Contains(low, "· /tasks") ||
-			orcaActiveBgTasksCountRe.MatchString(low) ||
+			lineShowsActiveBackgroundWork(plain, low) ||
 			strings.ContainsAny(raw, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷") {
 			return false
 		}

@@ -42,9 +42,10 @@ type localTranscriptTailer struct {
 	offset          int64
 	lineSeq         int
 	lastReply       string
-	seenPreload     bool
-	agyBgTaskActive bool
-	preExisting     map[string]bool // files already present on disk before pty.Start (excluded from new-session discovery)
+	seenPreload   bool
+	activeBgIDs   map[string]bool // tracked active background tasks/shells/subagents across Claude/Codex/Antigravity
+	bgSeq         int
+	preExisting   map[string]bool // files already present on disk before pty.Start (excluded from new-session discovery)
 	claudeRoot    string          // optional override for tests
 	codexRoot     string          // optional override for tests
 	agyRoot       string          // optional override for tests
@@ -57,8 +58,70 @@ func newLocalTranscriptTailer(station domain.StationID, taskID, workDir, session
 		workDir:     workDir,
 		sessionID:   strings.TrimSpace(sessionID),
 		launchedAt:  launchedAt,
+		activeBgIDs: map[string]bool{},
 		preExisting: map[string]bool{},
 	}
+}
+
+var (
+	reAgyBgTaskIDStart  = regexp.MustCompile(`(?i)background task with task id:\s*([^\s"'<>]+)`)
+	reAgyBgTaskIDDone   = regexp.MustCompile(`(?i)Task id\s+"([^"]+)"\s+finished`)
+	reAgySenderID       = regexp.MustCompile(`(?i)\bsender=([^\s>]+)`)
+	reClaudeTaskNotifID = regexp.MustCompile(`(?i)<task-id>\s*([^<\s]+)\s*</task-id>`)
+	reCodexBgSessionID  = regexp.MustCompile(`(?i)Process running with session ID\s+([A-Za-z0-9_-]+)`)
+)
+
+func (t *localTranscriptTailer) markBgTaskStarted(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.activeBgIDs == nil {
+		t.activeBgIDs = map[string]bool{}
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		t.bgSeq++
+		id = fmt.Sprintf("bg_%d", t.bgSeq)
+	}
+	t.activeBgIDs[id] = true
+}
+
+func (t *localTranscriptTailer) markBgTaskFinished(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.activeBgIDs) == 0 {
+		return
+	}
+	id = strings.TrimSpace(id)
+	if id != "" {
+		if t.activeBgIDs[id] {
+			delete(t.activeBgIDs, id)
+			return
+		}
+		// Match suffix (e.g. "task-57" vs "conv-id/task-57")
+		for k := range t.activeBgIDs {
+			if strings.HasSuffix(k, "/"+id) || strings.HasSuffix(id, "/"+k) || strings.EqualFold(k, id) {
+				delete(t.activeBgIDs, k)
+				return
+			}
+		}
+	}
+	// If no exact ID matched (e.g. anonymous subagent/timer notification), pop one entry cleanly.
+	for k := range t.activeBgIDs {
+		delete(t.activeBgIDs, k)
+		return
+	}
+}
+
+func (t *localTranscriptTailer) clearBgTasks() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	clear(t.activeBgIDs)
+}
+
+func (t *localTranscriptTailer) hasActiveBgTasks() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.activeBgIDs) > 0
 }
 
 // PrepareBeforeStart runs synchronously BEFORE pty.Start so:
@@ -503,15 +566,30 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 				return
 			}
 			if strings.Contains(txt, "[Request interrupted by user") {
+				t.clearBgTasks()
 				out.Interrupted = true
 				out.TurnDone = false
+				return
+			}
+			// Claude Code delivers background shell/subagent completion via <task-notification> user envelopes!
+			if strings.Contains(txt, "<task-notification>") {
+				tid := ""
+				if m := reClaudeTaskNotifID.FindStringSubmatch(txt); len(m) > 1 {
+					tid = m[1]
+				}
+				t.markBgTaskFinished(tid)
+				out.TurnStarted = true
+				out.TurnDone = false
+				out.PendingBackgroundWork = false
 				return
 			}
 			if strings.HasPrefix(txt, "<local-command") || strings.HasPrefix(txt, "<command-name>") || strings.HasPrefix(txt, "<system-reminder>") {
 				return
 			}
+			t.clearBgTasks()
 			out.TurnStarted = true
 			out.TurnDone = false
+			out.PendingBackgroundWork = false
 			out.Interrupted = false
 			out.Failed = false
 			out.FailMsg = ""
@@ -519,9 +597,10 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 			return
 		}
 		var blocks []struct {
-			Type    string `json:"type"`
-			Text    string `json:"text"`
-			Content any    `json:"content"`
+			Type      string `json:"type"`
+			ToolUseID string `json:"tool_use_id"`
+			Text      string `json:"text"`
+			Content   any    `json:"content"`
 		}
 		if json.Unmarshal(row.Message.Content, &blocks) != nil {
 			return
@@ -530,16 +609,36 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 		for _, b := range blocks {
 			switch b.Type {
 			case "tool_result":
-				// Inspect tool_result ONLY for user-interrupt markers; never emit tool outputs as USER chat bubbles!
-				if resTxt := extractClaudeUserContentText(b.Content); strings.Contains(resTxt, "[Request interrupted by user") {
+				resTxt := extractClaudeUserContentText(b.Content)
+				if strings.Contains(resTxt, "[Request interrupted by user") {
+					t.clearBgTasks()
 					out.Interrupted = true
+					out.TurnDone = false
+					continue
+				}
+				lowRes := strings.ToLower(resTxt)
+				if strings.Contains(lowRes, "running in the background") || strings.Contains(lowRes, "background task") && strings.Contains(lowRes, "running") {
+					t.markBgTaskStarted(b.ToolUseID)
+					out.TurnStarted = true
 					out.TurnDone = false
 				}
 			case "text", "input_text":
 				if txt := strings.TrimSpace(stripPastedContentTags(b.Text)); txt != "" {
 					if strings.Contains(txt, "[Request interrupted by user") {
+						t.clearBgTasks()
 						out.Interrupted = true
 						out.TurnDone = false
+						continue
+					}
+					if strings.Contains(txt, "<task-notification>") {
+						tid := ""
+						if m := reClaudeTaskNotifID.FindStringSubmatch(txt); len(m) > 1 {
+							tid = m[1]
+						}
+						t.markBgTaskFinished(tid)
+						out.TurnStarted = true
+						out.TurnDone = false
+						out.PendingBackgroundWork = false
 						continue
 					}
 					if strings.HasPrefix(txt, "<local-command") || strings.HasPrefix(txt, "<command-name>") || strings.HasPrefix(txt, "<system-reminder>") {
@@ -551,8 +650,10 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 		}
 		if len(userTexts) > 0 {
 			joined := strings.Join(userTexts, "\n")
+			t.clearBgTasks()
 			out.TurnStarted = true
 			out.TurnDone = false
+			out.PendingBackgroundWork = false
 			out.Interrupted = false
 			out.Failed = false
 			out.FailMsg = ""
@@ -561,6 +662,7 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 
 	case "assistant":
 		var blocks []struct {
+			ID       string         `json:"id"`
 			Type     string         `json:"type"`
 			Text     string         `json:"text"`
 			Thinking string         `json:"thinking"`
@@ -579,9 +681,22 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 					hasToolUse = true
 					out.TurnStarted = true
 					out.TurnDone = false
+					out.PendingBackgroundWork = false
 					out.Interrupted = false
 					out.Failed = false
 					out.FailMsg = ""
+					lowName := strings.ToLower(strings.TrimSpace(b.Name))
+					if bgFlag, _ := b.Input["run_in_background"].(bool); bgFlag {
+						t.markBgTaskStarted(b.ID)
+					} else if lowName == "monitor" || lowName == "schedulewakeup" {
+						t.markBgTaskStarted(b.ID)
+					} else if lowName == "taskstop" || lowName == "killshell" {
+						killID, _ := b.Input["task_id"].(string)
+						if killID == "" {
+							killID, _ = b.Input["shell_id"].(string)
+						}
+						t.markBgTaskFinished(killID)
+					}
 					kind, title := formatStructuredToolStep(b.Name, b.Input)
 					out.Steps = append(out.Steps, t.makeStep(runID, kind, title, ""))
 				case "text":
@@ -605,6 +720,9 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 			out.TurnDone = true
 			if out.LastReply == "" {
 				out.LastReply = t.lastReply
+			}
+			if t.hasActiveBgTasks() {
+				out.PendingBackgroundWork = true
 			}
 		}
 	}
@@ -674,10 +792,15 @@ func (t *localTranscriptTailer) parseCodexLine(line, runID string, out *transcri
 				out.LastReply = t.lastReply
 			}
 			out.TurnDone = true
+			if t.hasActiveBgTasks() {
+				out.PendingBackgroundWork = true
+			}
 		case "turn_aborted":
+			t.clearBgTasks()
 			out.Interrupted = true
 			out.TurnDone = false
 		case "task_failed", "turn_failed":
+			t.clearBgTasks()
 			out.Failed = true
 			out.FailMsg = strings.TrimSpace(ev.Message)
 			out.TurnDone = false
@@ -686,8 +809,10 @@ func (t *localTranscriptTailer) parseCodexLine(line, runID string, out *transcri
 		var item struct {
 			Type      string          `json:"type"`
 			Role      string          `json:"role"`
+			CallID    string          `json:"call_id"`
 			Name      string          `json:"name"`
 			Arguments string          `json:"arguments"`
+			Output    string          `json:"output"`
 			Action    json.RawMessage `json:"action"`
 			Content   []struct {
 				Type string `json:"type"`
@@ -716,8 +841,10 @@ func (t *localTranscriptTailer) parseCodexLine(line, runID string, out *transcri
 				if isCodexInjectedSystemPrompt(msg) {
 					return
 				}
+				t.clearBgTasks()
 				out.TurnStarted = true
 				out.TurnDone = false
+				out.PendingBackgroundWork = false
 				out.Interrupted = false
 				out.Failed = false
 				out.FailMsg = ""
@@ -730,13 +857,29 @@ func (t *localTranscriptTailer) parseCodexLine(line, runID string, out *transcri
 		case "function_call", "custom_tool_call":
 			out.TurnStarted = true
 			out.TurnDone = false
+			out.PendingBackgroundWork = false
 			out.Interrupted = false
 			out.Failed = false
 			out.FailMsg = ""
 			var argsMap map[string]any
 			_ = json.Unmarshal([]byte(item.Arguments), &argsMap)
+			lowFn := strings.ToLower(strings.TrimSpace(item.Name))
+			if lowFn == "spawn_agent" || lowFn == "spawn_agents_on_csv" {
+				t.markBgTaskStarted("codex_agent:" + item.CallID)
+			} else if lowFn == "close_agent" || lowFn == "kill_agent" {
+				aid, _ := argsMap["id"].(string)
+				t.markBgTaskFinished(aid)
+			}
 			kind, title := formatStructuredToolStep(item.Name, argsMap)
 			out.Steps = append(out.Steps, t.makeStep(runID, kind, title, item.Arguments))
+		case "function_call_output":
+			if m := reCodexBgSessionID.FindStringSubmatch(item.Output); len(m) > 1 {
+				t.markBgTaskStarted("codex_sess:" + m[1])
+				out.TurnStarted = true
+				out.TurnDone = false
+			} else if strings.Contains(item.Output, "Process exited with code") {
+				t.markBgTaskFinished("codex_sess:" + item.CallID)
+			}
 		case "local_shell_call":
 			out.TurnStarted = true
 			out.TurnDone = false
@@ -781,7 +924,7 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 			txt = strings.TrimSpace(row.Content)
 		}
 		if txt != "" {
-			t.agyBgTaskActive = false
+			t.clearBgTasks()
 			out.TurnStarted = true
 			out.TurnDone = false
 			out.PendingBackgroundWork = false
@@ -792,23 +935,32 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 		}
 	case "GENERIC":
 		// Antigravity background shell commands / subagents emit a GENERIC step with status=RUNNING
-		// ("Tool is running as a background task with task id: ..."). When the agent subsequently yields
-		// its turn with an interim PLANNER_RESPONSE while waiting for reactive wakeup, we must NOT
-		// prematurely mark the task completed!
+		// ("Tool is running as a background task with task id: ..."). Track each task ID so multi-task
+		// parallel runs stay active until ALL background tasks finish!
 		lowContent := strings.ToLower(row.Content)
 		if strings.EqualFold(strings.TrimSpace(row.Status), "RUNNING") &&
 			(strings.Contains(lowContent, "running as a background task") ||
 				strings.Contains(lowContent, "background task with task id")) {
-			t.agyBgTaskActive = true
+			tid := ""
+			if m := reAgyBgTaskIDStart.FindStringSubmatch(row.Content); len(m) > 1 {
+				tid = m[1]
+			}
+			t.markBgTaskStarted(tid)
 			out.TurnStarted = true
 			out.TurnDone = false
 			out.PendingBackgroundWork = true
 		}
 	case "SYSTEM_MESSAGE":
 		// Reactive wakeup message from a finished background task/subagent or timer:
-		// Antigravity is resuming execution for the next turn!
+		// remove the finished task ID and mark TurnStarted so Antigravity continues its wakeup turn!
 		if strings.Contains(row.Content, "<SYSTEM_MESSAGE>") && !strings.Contains(row.Content, "SessionStart hook") {
-			t.agyBgTaskActive = false
+			finID := ""
+			if m := reAgyBgTaskIDDone.FindStringSubmatch(row.Content); len(m) > 1 {
+				finID = m[1]
+			} else if m := reAgySenderID.FindStringSubmatch(row.Content); len(m) > 1 {
+				finID = m[1]
+			}
+			t.markBgTaskFinished(finID)
 			out.TurnStarted = true
 			out.TurnDone = false
 			out.PendingBackgroundWork = false
@@ -829,9 +981,27 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 				}
 			}
-			// Launching a subagent or one-shot timer also causes Antigravity to yield and wait reactively.
-			if strings.EqualFold(name, "invoke_subagent") || strings.EqualFold(name, "schedule") {
-				t.agyBgTaskActive = true
+			// Launching a subagent or non-daemon timer also causes Antigravity to yield and wait reactively.
+			if strings.EqualFold(name, "invoke_subagent") {
+				t.markBgTaskStarted("")
+			} else if strings.EqualFold(name, "schedule") {
+				isDaemon, _ := args["IsDaemon"].(bool)
+				if !isDaemon {
+					t.markBgTaskStarted("")
+				}
+			} else if strings.EqualFold(name, "manage_task") {
+				act, _ := args["Action"].(string)
+				if strings.EqualFold(act, "kill") {
+					tid, _ := args["TaskId"].(string)
+					t.markBgTaskFinished(tid)
+				}
+			} else if strings.EqualFold(name, "manage_subagents") {
+				act, _ := args["Action"].(string)
+				if strings.EqualFold(act, "kill_all") {
+					t.clearBgTasks()
+				} else if strings.EqualFold(act, "kill") {
+					t.markBgTaskFinished("")
+				}
 			}
 			kind, title := formatStructuredToolStep(name, args)
 			out.Steps = append(out.Steps, t.makeStep(runID, kind, title, ""))
@@ -843,7 +1013,7 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 		}
 		if len(row.ToolCalls) == 0 && strings.TrimSpace(row.Content) != "" {
 			out.TurnDone = true
-			if t.agyBgTaskActive {
+			if t.hasActiveBgTasks() {
 				out.PendingBackgroundWork = true
 			}
 		}

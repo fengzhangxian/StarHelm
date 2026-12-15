@@ -2228,7 +2228,40 @@ func clearOrcaInitialInputNoise(ctx context.Context, exePath, termID string) {
 	}
 }
 
-var orcaActiveBgTasksCountRe = regexp.MustCompile(`(?i)\b[1-9]\d*\s+task\(s\)`)
+var (
+	// Universal footer/statusline matchers for active background tasks, shells, terminals & subagents
+	// across Antigravity (agy), Claude Code, Codex, Cursor, and generic interactive CLI agents.
+	// Always requires count >= 1 ([1-9]\d*) so "0 tasks" / "0 background shells" never false-triggers.
+	reLiveBgCountTask       = regexp.MustCompile(`(?i)\b[1-9]\d*\s+(?:(?:background|local|active)\s+)?(?:task|shell|terminal|agent|subagent|job|process|worker)(?:\(s\)|s)?\b`)
+	reLiveBgRunningPlural   = regexp.MustCompile(`(?i)\b[1-9]\d*\s+running\s+(?:task|shell|terminal|agent|subagent|command|job|process)(?:s)?\b`)
+	reLiveBgNounRunning     = regexp.MustCompile(`(?i)\b(?:background\s+(?:task|shell|terminal|agent|job)|(?:local\s+)?agent(?:s)?|subagent(?:s)?)\s+running\b`)
+	reLiveBgShortcutFooter  = regexp.MustCompile(`(?i)(?:·|\|)\s*/(?:tasks|ps)\b`)
+	reLiveBgClaudeManageBar = regexp.MustCompile(`(?i)↓\s*to\s+manage\b`)
+)
+
+// lineShowsActiveBackgroundWork strictly detects live TUI status-bar indicators showing that
+// an agent has active background tasks/shells/subagents/timers (Antigravity, Claude Code, Codex, etc.).
+func lineShowsActiveBackgroundWork(plain, compactLow string) bool {
+	if plain == "" || len([]rune(compactLow)) > 200 || strings.ContainsAny(plain, "。，！？") {
+		return false
+	}
+	// Never mistake an echoed user prompt line for TUI status chrome.
+	if strings.HasPrefix(plain, "> ") || strings.HasPrefix(plain, "❯ ") || strings.HasPrefix(plain, "› ") {
+		return false
+	}
+	if reLiveBgCountTask.MatchString(compactLow) ||
+		reLiveBgRunningPlural.MatchString(compactLow) ||
+		reLiveBgNounRunning.MatchString(compactLow) ||
+		reLiveBgShortcutFooter.MatchString(compactLow) ||
+		reLiveBgClaudeManageBar.MatchString(compactLow) ||
+		strings.Contains(compactLow, "timer running") {
+		return true
+	}
+	if strings.Contains(compactLow, "subagent(s)") && !strings.Contains(compactLow, "0 subagent(s)") {
+		return true
+	}
+	return false
+}
 
 // orcaScreenShowsActiveWork reports whether a freshly launched Orca terminal screen already shows
 // that the initial prompt was accepted and the agent is actively executing (or has queued follow-ups).
@@ -2241,13 +2274,11 @@ func orcaScreenShowsActiveWork(tail []string) bool {
 		if plain == "" {
 			continue
 		}
-		low := strings.ToLower(plain)
+		low := strings.Join(strings.Fields(strings.ToLower(plain)), " ")
 		if isOrcaTransientStreamingLine(plain) ||
 			strings.Contains(low, "esc to cancel") ||
 			strings.Contains(low, "esc to interrupt") ||
-			strings.Contains(low, "subagent(s)") ||
-			orcaActiveBgTasksCountRe.MatchString(low) ||
-			strings.Contains(low, "· /tasks") ||
+			lineShowsActiveBackgroundWork(plain, low) ||
 			strings.Contains(low, "alt+m to send immediately") ||
 			strings.Contains(low, "press up to edit queued messages") ||
 			strings.Contains(low, "thought for ") ||
@@ -2284,7 +2315,7 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 	}
 	sub := tail[start:]
 	hasIdleShortcutsHint := false
-	for _, raw := range sub {
+	for i, raw := range sub {
 		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
 		if plain == "" {
 			continue
@@ -2293,16 +2324,13 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 		if strings.Contains(compactLow, "? for shortcuts") && !strings.ContainsAny(plain, "。，！？") {
 			hasIdleShortcutsHint = true
 		}
-		// 1. Live interrupt/cancel or queued-message TUI footer hints (unmistakably active turn)
-		if len([]rune(compactLow)) <= 160 && !strings.ContainsAny(plain, "。，！？") {
+		// 1. Live interrupt/cancel, queued-message, or cross-agent background-task TUI footer hints
+		if len([]rune(compactLow)) <= 200 && !strings.ContainsAny(plain, "。，！？") {
 			if strings.Contains(compactLow, "esc to cancel") ||
 				strings.Contains(compactLow, "esc to interrupt") ||
 				strings.Contains(compactLow, "press up to edit queued messages") ||
 				strings.Contains(compactLow, "alt+m to send immediately") ||
-				strings.Contains(compactLow, "subagent(s)") ||
-				orcaActiveBgTasksCountRe.MatchString(compactLow) ||
-				strings.Contains(compactLow, "· /tasks") ||
-				strings.Contains(compactLow, "timer running") {
+				lineShowsActiveBackgroundWork(plain, compactLow) {
 				return true
 			}
 		}
@@ -2320,12 +2348,24 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 		if isOrcaTransientStreamingLine(plain) {
 			return true
 		}
-		// 5. Live background task / subagent footer rows
+		// 5. Live background task / subagent footer rows (single-line or multi-line wrapped)
 		if isOrcaLiveSubagentLine(plain) {
 			return true
 		}
-		if isOrcaLiveBgTaskHeaderLine(plain) && (strings.HasSuffix(compactLow, "running") || strings.Contains(compactLow, " running")) {
-			return true
+		if isOrcaLiveBgTaskHeaderLine(plain) {
+			// Check the header line itself AND up to 4 wrapped continuation lines for "running" / "timer running".
+			endJ := min(len(sub)-1, i+4)
+			for j := i; j <= endJ; j++ {
+				pj := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(sub[j], ""))
+				if j > i && (pj == "" || isOrcaFullWidthRuleLine(pj)) {
+					break
+				}
+				lj := strings.Join(strings.Fields(strings.ToLower(pj)), " ")
+				if strings.HasSuffix(lj, "running") || strings.HasSuffix(lj, "running...") ||
+					strings.Contains(lj, " running") || strings.Contains(lj, "timer running") {
+					return true
+				}
+			}
 		}
 	}
 	if hasIdleShortcutsHint {
