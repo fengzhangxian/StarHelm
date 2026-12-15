@@ -3640,6 +3640,7 @@
     const done = [];
     for (const t of all) {
       if (!t || t.st === 'archived' || t.parentBatchId) continue;
+      if (String(t.id || '').startsWith('auto_tsk_') || String(t.sourceLabel || '').trim() === '自动化') continue;
       const isChild = Boolean(core?.isOwnTaskSplitChild ? core.isOwnTaskSplitChild(t) : core?.getTaskSplitOrigin?.(t));
       const childCnt = core?.getTaskSplitChildCount ? core.getTaskSplitChildCount(t) : (Array.isArray(t.splitChildren) ? t.splitChildren.length : 0);
       if (childCnt > 0 || t.splitReviewed) {
@@ -4378,32 +4379,69 @@
           ? `<span class="sm-swb-badge is-done">已拆 ${splitCnt} 条</span>`
           : (tk?.splitReviewed ? `<span class="sm-swb-badge is-muted">已标不拆</span>` : ''));
       const rowTitle = tk?.title || job?.taskTitle || id;
+      const dotCls = isBusy
+        ? 'run pulse'
+        : job?.status === 'ready'
+          ? 'review'
+          : job?.status === 'failed'
+            ? 'err'
+            : tk?.st === 'needs_me'
+              ? 'warn pulse'
+              : tk?.st === 'paused'
+                ? 'warn'
+                : tk?.st === 'review'
+                  ? 'review'
+                  : tk?.st === 'shelved'
+                    ? 'shelved'
+                    : tk?.st === 'running'
+                      ? 'run pulse'
+                      : tk?.st === 'failed'
+                        ? 'err'
+                        : 'muted';
+      const canQuickEdit = Boolean(tk && tk.st !== 'archived');
+      const prioBtnHtml = canQuickEdit
+        ? `<button type="button" class="ri-prio-btn${prio ? '' : ' is-empty'}" data-sm-swb-stop="1" data-quick-prio-btn="${esc(id)}" title="${esc(prio ? prio.label : '无优先级')}（点击快捷修改优先级）"><i class="ri-prio-dot ${prio ? prio.dot : 'p-none'}"></i></button>`
+        : (prio ? `<i class="ri-prio-dot ${prio.dot}" title="${esc(prio.label)}"></i>` : '');
+      const calSvg = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>';
+      const hoverActsHtml = canQuickEdit ? `
+        <span class="ri-hover-acts" data-sm-swb-stop="1">
+          <button type="button" class="ri-hov-btn is-due" data-quick-due-btn="${esc(id)}" title="${tk.due ? '快捷修改截止时间（当前：' + esc(tk.due) + '）' : '快捷设置截止时间'}">${calSvg}</button>
+          <button type="button" class="ri-hov-btn${tk.pinned ? ' is-on' : ''}" data-pin-task="${esc(id)}" title="${tk.pinned ? '取消置顶' : '置顶到最前'}">★</button>
+        </span>` : '';
+      const dueRightHtml = dueInfo
+        ? (dueInfo.cls === 'is-overdue' && tk && tk.st !== 'done' && tk.st !== 'cancelled' && tk.st !== 'archived'
+            ? `<span class="ri-due-wrap" data-sm-swb-stop="1"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(id)}" title="已逾期：${esc(dueInfo.full)}（点击快捷修改）">逾期 ${esc(dueInfo.short)}</button><button type="button" class="ri-postpone-btn" data-sm-swb-postpone="${esc(id)}" title="一键顺延至今日">顺延</button></span>`
+            : (canQuickEdit
+                ? `<button type="button" class="ri-time is-quick-due ${dueInfo.cls}" data-sm-swb-stop="1" data-quick-due-btn="${esc(id)}" title="截止：${esc(dueInfo.full)}（点击快捷修改）">${esc(dueInfo.short)}</button>`
+                : `<span class="ri-time ${dueInfo.cls}" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span>`))
+        : (canQuickEdit
+            ? `<button type="button" class="ri-time is-quick-due is-empty-due" data-sm-swb-stop="1" data-quick-due-btn="${esc(id)}" title="点击快捷设置截止时间">设截止</button>`
+            : '');
       return `
-        <div class="sm-swb-row${isCur ? ' active' : ''}${job?.status === 'ready' ? ' is-ready' : ''}${isBusy ? ' is-running' : ''}" role="button" tabindex="0" aria-label="${esc(rowTitle)}" data-sm-swb-select="${esc(id)}">
-          ${tab === 'unsplit' ? `
-          <label class="sm-swb-chk-wrap" data-sm-swb-stop="1">
-            <input type="checkbox" aria-label="选择 ${esc(rowTitle)}" data-sm-swb-check="${esc(id)}"${checked ? ' checked' : ''}${isBusy ? ' disabled' : ''} />
-          </label>` : ''}
-          <div class="sm-swb-row-main">
-            <div class="sm-swb-row-title">${esc(rowTitle)}</div>
-            <div class="sm-swb-row-meta">
-              <span class="sm-swb-row-meta-l">
-                ${prio ? `<span class="ri-prio-dot ${prio.dot}" title="${esc(prio.label)}"></span>` : ''}
-                <span class="ri-src-pill ${sb.cls}">${sb.tag}</span>
-                <span class="sm-swb-row-sub">${esc(sb.sub)}</span>
-              </span>
-              ${dueInfo ? (dueInfo.cls === 'is-overdue' && tk && tk.st !== 'done' && tk.st !== 'cancelled' && tk.st !== 'archived'
-                ? `<span class="ri-due-wrap" data-sm-swb-stop="1"><span class="sm-swb-row-due is-overdue" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span><button type="button" class="ri-postpone-btn" data-sm-swb-postpone="${esc(id)}" title="一键顺延至今日">顺延</button></span>`
-                : `<span class="sm-swb-row-due ${dueInfo.cls}" title="截止：${esc(dueInfo.full)}">${esc(dueInfo.short)}</span>`) : ''}
-            </div>
-            ${badgeHtml ? `<div class="sm-swb-row-foot">${badgeHtml}
-              <span class="sm-swb-row-acts" data-sm-swb-stop="1">
-                ${isBusy && job?.status !== 'applying' ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-cancel="${esc(id)}" title="停止本轮拆单"${S._splitCancelling?.[id] ? ' disabled' : ''}>${S._splitCancelling?.[id] ? '停止中…' : '停止'}</button>` : ''}
-                ${job && (job.status === 'failed' || job.status === 'cancelled') ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-retry="${esc(id)}" title="重新拆单">重试</button>` : ''}
-                ${tab === 'queue' && job && !isBusy ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-dismiss="${esc(id)}" title="从进度列表移出">×</button>` : ''}
-              </span>
-            </div>` : ''}
+        <div class="sm-swb-row${isCur ? ' active' : ''}${tk?.pinned ? ' is-pinned' : ''}${checked ? ' is-checked' : ''}${job?.status === 'ready' ? ' is-ready' : ''}${isBusy ? ' is-running' : ''}" role="button" tabindex="0" aria-label="${esc(rowTitle)}" data-sm-swb-select="${esc(id)}">
+          <div class="sm-swb-row-top">
+            ${tab === 'unsplit' ? `
+            <label class="sm-swb-chk-wrap" data-sm-swb-stop="1">
+              <input type="checkbox" aria-label="选择 ${esc(rowTitle)}" data-sm-swb-check="${esc(id)}"${checked ? ' checked' : ''}${isBusy ? ' disabled' : ''} />
+            </label>` : `<i class="s-dot ${dotCls} sm-swb-sdot"></i>`}
+            <div class="sm-swb-row-title" title="${esc(rowTitle)}">${tk?.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(rowTitle)}</div>
           </div>
+          ${hoverActsHtml}
+          <div class="sm-swb-row-meta">
+            <span class="sm-swb-row-meta-l">
+              ${prioBtnHtml}
+              <span class="ri-src-pill ${sb.cls}">${sb.tag}</span>
+              <span class="sm-swb-row-sub">${esc(sb.sub)}</span>
+            </span>
+            ${dueRightHtml}
+          </div>
+          ${badgeHtml ? `<div class="sm-swb-row-foot">${badgeHtml}
+            <span class="sm-swb-row-acts" data-sm-swb-stop="1">
+              ${isBusy && job?.status !== 'applying' ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-cancel="${esc(id)}" title="停止本轮拆单"${S._splitCancelling?.[id] ? ' disabled' : ''}>${S._splitCancelling?.[id] ? '停止中…' : '停止'}</button>` : ''}
+              ${job && (job.status === 'failed' || job.status === 'cancelled') ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-retry="${esc(id)}" title="重新拆单">重试</button>` : ''}
+              ${tab === 'queue' && job && !isBusy ? `<button type="button" class="sm-swb-icon-act" data-sm-swb-dismiss="${esc(id)}" title="从进度列表移出">×</button>` : ''}
+            </span>
+          </div>` : ''}
         </div>`;
     };
 
@@ -7431,6 +7469,9 @@
         onSplitJobsEvent({ taskId: '', jobs: Array.isArray(r?.jobs) ? r.jobs : [] });
         toast(`已清理 ${Number(r?.removed || 0)} 条已完成记录`);
       }).catch(() => {});
+      return;
+    }
+    if (target.closest('[data-sm-swb-stop], [data-quick-due-btn], [data-quick-prio-btn], [data-pin-task], [data-postpone-task]')) {
       return;
     }
     const swbSelectRow = target.closest('[data-sm-swb-select]');

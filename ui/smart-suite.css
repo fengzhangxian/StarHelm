@@ -5441,64 +5441,111 @@ body.has-open-modal .activity-pop {
   margin-top: 6px;
 }
 .sm-swb-row {
+  position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  padding: 8px 9px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--line) 48%, transparent);
-  background: color-mix(in srgb, var(--surf-sub, rgba(255, 255, 255, 0.03)) 45%, transparent);
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px 9px 12px;
+  border-radius: 9px;
+  border: none;
+  background: var(--row-bg);
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  contain: layout style;
+  transition: background 0.12s ease;
 }
 .sm-swb-row:hover {
-  background: var(--hover-rgba, rgba(255, 255, 255, 0.05));
-  border-color: var(--line-hi, var(--line));
+  background: var(--row-bg-hover);
+}
+.sm-swb-row.is-pinned {
+  background: color-mix(in srgb, var(--accent) 7%, var(--row-bg));
+}
+.sm-swb-row.is-pinned:hover {
+  background: color-mix(in srgb, var(--accent) 11%, var(--row-bg-hover));
+}
+.sm-swb-row.is-checked {
+  background: var(--accent-soft);
 }
 .sm-swb-row:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
 }
 .sm-swb-row.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  box-shadow: inset 2.5px 0 0 var(--accent);
+  background: var(--sel-rgba);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.sm-swb-row.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
 }
 .sm-swb-row.active .sm-swb-row-title {
-  font-weight: 600;
+  color: var(--text-1);
 }
 .sm-swb-row.is-ready:not(.active) {
-  border-color: rgba(52, 211, 153, 0.25);
-  background: rgba(52, 211, 153, 0.05);
+  background: color-mix(in srgb, #34d399 7%, var(--row-bg));
+  box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.24);
+}
+.sm-swb-row:hover .ri-hover-acts,
+.sm-swb-row .ri-hover-acts:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+.sm-swb-row.active .ri-hover-acts {
+  background: var(--surf-elev-solid);
+}
+.sm-swb-row:hover .ri-prio-btn.is-empty,
+.sm-swb-row.active .ri-prio-btn.is-empty {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+.sm-swb-row:hover .ri-prio-btn.is-empty:hover {
+  opacity: 1;
+}
+.sm-swb-row:hover .ri-time.is-quick-due.is-empty-due,
+.sm-swb-row.active .ri-time.is-quick-due.is-empty-due {
+  opacity: 0.78;
+  pointer-events: auto;
+}
+.sm-swb-row-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+.sm-swb-sdot {
+  margin-top: 4px;
+  flex-shrink: 0;
 }
 .sm-swb-chk-wrap {
   padding-top: 2px;
   flex-shrink: 0;
   cursor: pointer;
 }
-.sm-swb-row-main {
+.sm-swb-row-title {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.sm-swb-row-title {
-  font-size: 12.5px;
+  font-size: calc(12.8px * var(--font-scale, 1));
   font-weight: 500;
   color: var(--text-1);
-  line-height: 1.38;
+  line-height: 1.42;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  word-break: break-word;
 }
 .sm-swb-row-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11px;
+  padding-left: 21px;
+  font-size: calc(11px * var(--font-scale, 1));
   color: var(--text-3);
   min-width: 0;
 }
@@ -5513,23 +5560,8 @@ body.has-open-modal .activity-pop {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.sm-swb-row-due {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
+  font-size: calc(11px * var(--font-scale, 1));
   color: var(--text-3);
-}
-.sm-swb-row-due.is-today {
-  color: var(--warn);
-  font-weight: 600;
-}
-.sm-swb-row-due.is-overdue {
-  color: var(--danger);
-  font-weight: 600;
-  padding: 0 4px;
-  border-radius: 4px;
-  background: rgba(var(--danger-rgb, 248, 113, 113), 0.14);
 }
 .ri-src-pill.s-loc {
   color: #a78bfa;
@@ -5544,7 +5576,8 @@ body.has-open-modal .activity-pop {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-top: 2px;
+  padding-left: 21px;
+  margin-top: 1px;
 }
 .sm-swb-row-acts {
   display: inline-flex;
