@@ -2360,7 +2360,7 @@
         const d = S.splitDrafts[tid];
         const j = S.splitJobsById[tid];
         if (!d || !j || j.status !== 'ready') return;
-        const cleanItems = (d.items || []).map(({ _yxPreviewOpen, _yxPreviewTab, ...rest }) => rest);
+        const cleanItems = (d.items || []).map(({ _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...rest }) => rest);
         callBackend('updateSplitJobDraft', {
           taskId: tid,
           patch: {
@@ -3421,19 +3421,46 @@
                   return `<span class="sm-split-member-tag">抄送:${esc(mn)}<button type="button" data-sm-split-rm-member="trackerIds" data-sm-split-idx="${idx}" data-sm-member-id="${esc(tid)}">×</button></span>`;
                 }).join('')}
               </div>` : ''}` : ''}
-              ${it.assigneeReason ? `<div class="sm-split-item-assignee-reason"><span class="sm-split-local-only-tag">指派依据 · 仅本地</span><span>${esc(it.assigneeReason)}</span></div>` : ''}
-              ${it.rationale ? `<div class="sm-split-item-evidence">拆分依据：${esc(it.rationale)}</div>` : ''}
+              ${it.assigneeReason ? `<div class="sm-split-item-assignee-reason"><span class="sm-split-local-only-tag">指派依据 · 仅本地</span><span>${mdInline(it.assigneeReason, S.splitTaskId, { plain: true })}</span></div>` : ''}
+              ${it.rationale ? `<div class="sm-split-item-evidence">拆分依据：${mdInline(it.rationale, S.splitTaskId, { plain: true })}</div>` : ''}
               ${it.warning ? `<div class="sm-split-warn-pill">⚠ ${esc(it.warning)}</div>` : ''}
               ${warnCycle ? `<div class="sm-split-warn-pill">检测到循环依赖：提交时会自动断开环路，建议先调整前置依赖</div>` : ''}
               ${warnUnassigned ? `<div class="sm-split-warn-pill">尚未选择该协作角色的负责人，若直接提交将暂指派给当前账号</div>` : ''}
+              ${(() => {
+                const descVal = String(it.description || '');
+                const descMode = it._descMode === 'edit' || it._descMode === 'preview'
+                  ? it._descMode
+                  : (descVal.trim() ? 'preview' : 'edit');
+                const accVal = String(it.acceptance || '');
+                const accMode = it._accMode === 'edit' || it._accMode === 'preview'
+                  ? it._accMode
+                  : (accVal.trim() ? 'preview' : 'edit');
+                return `
               <div class="sm-split-field-grp">
-                <label class="sm-split-field-lbl">具体内容</label>
-                <textarea class="native-ta sm-split-ta is-desc" rows="3" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="简明写清楚要做什么、需要对齐的接口或数据点">${esc(it.description || '')}</textarea>
+                <div class="sm-split-field-hd">
+                  <label class="sm-split-field-lbl">具体内容</label>
+                  <div class="sm-split-yx-tabs is-field" role="tablist">
+                    <button type="button" class="${descMode === 'preview' ? 'active' : ''}" data-sm-split-md-mode="preview" data-sm-split-md-field="description" data-sm-split-idx="${idx}">预览</button>
+                    <button type="button" class="${descMode === 'edit' ? 'active' : ''}" data-sm-split-md-mode="edit" data-sm-split-md-field="description" data-sm-split-idx="${idx}">编辑</button>
+                  </div>
+                </div>
+                ${descMode === 'edit'
+                  ? `<textarea class="native-ta sm-split-ta is-desc" rows="3" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="简明写清楚要做什么、需要对齐的接口或数据点（支持 Markdown）">${esc(descVal)}</textarea>`
+                  : `<div class="sm-split-md-preview md-prose${descVal.trim() ? '' : ' is-empty'}" data-sm-split-md-dbl="description" data-sm-split-idx="${idx}" title="双击切换到编辑">${descVal.trim() ? mdBlock(descVal, S.splitTaskId) : '<span class="sm-muted">暂无具体内容，点击「编辑」或双击输入</span>'}</div>`}
               </div>
               <div class="sm-split-field-grp">
-                <label class="sm-split-field-lbl">验收要点（可选）</label>
-                <textarea class="native-ta sm-split-ta is-acc" rows="2" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" placeholder="完成后怎么核对（可选）">${esc(it.acceptance || '')}</textarea>
-              </div>
+                <div class="sm-split-field-hd">
+                  <label class="sm-split-field-lbl">验收要点（可选）</label>
+                  <div class="sm-split-yx-tabs is-field" role="tablist">
+                    <button type="button" class="${accMode === 'preview' ? 'active' : ''}" data-sm-split-md-mode="preview" data-sm-split-md-field="acceptance" data-sm-split-idx="${idx}">预览</button>
+                    <button type="button" class="${accMode === 'edit' ? 'active' : ''}" data-sm-split-md-mode="edit" data-sm-split-md-field="acceptance" data-sm-split-idx="${idx}">编辑</button>
+                  </div>
+                </div>
+                ${accMode === 'edit'
+                  ? `<textarea class="native-ta sm-split-ta is-acc" rows="2" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" placeholder="完成后怎么核对（可选，支持 Markdown）">${esc(accVal)}</textarea>`
+                  : `<div class="sm-split-md-preview is-acc md-prose${accVal.trim() ? '' : ' is-empty'}" data-sm-split-md-dbl="acceptance" data-sm-split-idx="${idx}" title="双击切换到编辑">${accVal.trim() ? mdBlock(accVal, S.splitTaskId) : '<span class="sm-muted">暂无验收要点，点击「编辑」或双击输入</span>'}</div>`}
+              </div>`;
+              })()}
               ${canYX && it.createYunxiao ? (() => {
                 const isCustomYx = Boolean(String(it.yunxiaoDescription || '').trim());
                 const yxOpen = Boolean(it._yxPreviewOpen);
@@ -5109,7 +5136,7 @@
         }))
       : [];
     const cleanDraftItems = (!freshReset && S.splitItems.length)
-      ? S.splitItems.map(({ _yxPreviewOpen, _yxPreviewTab, ...rest }) => rest)
+      ? S.splitItems.map(({ _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...rest }) => rest)
       : [];
     if (freshReset) {
       S.splitItems = [];
@@ -8093,6 +8120,35 @@
       }
       return;
     }
+    const mdModeBtn = target.closest('[data-sm-split-md-mode]');
+    if (mdModeBtn) {
+      const idx = Number(mdModeBtn.dataset.smSplitIdx);
+      const field = mdModeBtn.dataset.smSplitMdField === 'acceptance' ? 'acceptance' : 'description';
+      const nextMode = mdModeBtn.dataset.smSplitMdMode === 'edit' ? 'edit' : 'preview';
+      const it = S.splitItems?.[idx];
+      if (it) {
+        it[field === 'acceptance' ? '_accMode' : '_descMode'] = nextMode;
+        renderTaskSplitModal();
+        if (nextMode === 'edit') {
+          const ta = getSplitRoot()?.querySelector(`textarea[data-sm-split-field="${field}"][data-sm-split-idx="${idx}"]`);
+          if (ta) { autoSizeSplitTextarea(ta); ta.focus(); }
+        }
+      }
+      return;
+    }
+    const emptyMdPrev = target.closest('.sm-split-md-preview.is-empty[data-sm-split-md-dbl]');
+    if (emptyMdPrev) {
+      const idx = Number(emptyMdPrev.dataset.smSplitIdx);
+      const field = emptyMdPrev.dataset.smSplitMdDbl === 'acceptance' ? 'acceptance' : 'description';
+      const it = S.splitItems?.[idx];
+      if (it) {
+        it[field === 'acceptance' ? '_accMode' : '_descMode'] = 'edit';
+        renderTaskSplitModal();
+        const ta = getSplitRoot()?.querySelector(`textarea[data-sm-split-field="${field}"][data-sm-split-idx="${idx}"]`);
+        if (ta) { autoSizeSplitTextarea(ta); ta.focus(); }
+      }
+      return;
+    }
     const yxToggleBtn = target.closest('[data-sm-split-yx-toggle]');
     if (yxToggleBtn) {
       const idx = Number(yxToggleBtn.dataset.smSplitYxToggle);
@@ -8218,7 +8274,7 @@
         if (title) {
           idxMap.set(origIdx, validItems.length);
           const wt = resolveSplitTypeForCat(S.splitProposal, it.workitemCategory || 'Task', it.workitemTypeId);
-          const { _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, ...cleanItem } = it;
+          const { _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...cleanItem } = it;
           validItems.push({
             ...cleanItem,
             title,
@@ -10074,6 +10130,18 @@
     $('#btnQuickCapture')?.addEventListener('click', () => openQuickCapture());
 
     document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('dblclick', e => {
+      const prevEl = e.target?.closest?.('.sm-split-md-preview[data-sm-split-md-dbl]');
+      if (!prevEl) return;
+      const idx = Number(prevEl.dataset.smSplitIdx);
+      const field = prevEl.dataset.smSplitMdDbl === 'acceptance' ? 'acceptance' : 'description';
+      const it = S.splitItems?.[idx];
+      if (!it) return;
+      it[field === 'acceptance' ? '_accMode' : '_descMode'] = 'edit';
+      renderTaskSplitModal();
+      const ta = getSplitRoot()?.querySelector(`textarea[data-sm-split-field="${field}"][data-sm-split-idx="${idx}"]`);
+      if (ta) { autoSizeSplitTextarea(ta); ta.focus(); }
+    });
     document.addEventListener('focusout', e => {
       if (!S.splitPendingRemoteRefresh) return;
       setTimeout(() => {

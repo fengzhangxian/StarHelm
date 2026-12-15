@@ -236,6 +236,8 @@ function TaskSplitModalInner({
 
   // Per-item Yunxiao preview panel open/tab state (with optional live draft text so clearing never snaps back)
   const [yxPreviewState, setYxPreviewState] = useState<Record<number, { open: boolean; tab: 'preview' | 'edit'; draftText?: string }>>({});
+  // Per-item Markdown preview/edit toggle for description & acceptance (defaults to preview when non-empty)
+  const [fieldMdMode, setFieldMdMode] = useState<Record<string, 'preview' | 'edit'>>({});
   const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollViewRef = useRef<ScrollView | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
@@ -302,6 +304,7 @@ function TaskSplitModalInner({
     setMemberSearch('');
     setLoading(false);
     setYxPreviewState({});
+    setFieldMdMode({});
     cancelPendingDraftSync();
     requestAnimationFrame(() => scrollViewRef.current?.scrollTo({ y: 0, animated: false }));
 
@@ -1408,6 +1411,20 @@ function TaskSplitModalInner({
       else delete next[target];
       return next;
     });
+    setFieldMdMode(prev => {
+      const next = { ...prev };
+      for (const f of ['description', 'acceptance'] as const) {
+        const ka = `${idx}:${f}`;
+        const kb = `${target}:${f}`;
+        const a = prev[ka];
+        const b = prev[kb];
+        if (b) next[ka] = b;
+        else delete next[ka];
+        if (a) next[kb] = a;
+        else delete next[kb];
+      }
+      return next;
+    });
   };
 
   const performDeleteItem = (idx: number) => {
@@ -1427,6 +1444,18 @@ function TaskSplitModalInner({
         const ki = Number(k);
         if (ki < idx) next[ki] = v;
         else if (ki > idx) next[ki - 1] = v;
+      });
+      return next;
+    });
+    setFieldMdMode(prev => {
+      const next: Record<string, 'preview' | 'edit'> = {};
+      Object.entries(prev).forEach(([k, v]) => {
+        const sep = k.indexOf(':');
+        if (sep < 0) return;
+        const ki = Number(k.slice(0, sep));
+        const suffix = k.slice(sep);
+        if (ki < idx) next[`${ki}${suffix}`] = v;
+        else if (ki > idx) next[`${ki - 1}${suffix}`] = v;
       });
       return next;
     });
@@ -1980,6 +2009,7 @@ function TaskSplitModalInner({
                             setItems([]);
                             setHistory([]);
                             setYxPreviewState({});
+    setFieldMdMode({});
                             setProposal(prev => (prev ? { ...prev, items: [], rationale: '', warnings: [], codeInspected: false, inspectedRepos: [] } : prev));
                             if (task) {
                               SPLIT_DRAFTS.delete(task.id);
@@ -3138,45 +3168,171 @@ function TaskSplitModalInner({
                             </Text>
                           )}
 
-                          {/* Editable Description & Acceptance */}
-                          <View style={{ gap: 4 }}>
-                            <View style={styles.rowBetween}>
-                              <Text style={[styles.lbl, { color: theme.text3 }]}>具体内容</Text>
-                              {isCustomYx && (
-                                <Text style={{ color: theme.warn, fontSize: 10.5 }}>
-                                  已自定义云效描述（改此处不覆盖）
-                                </Text>
-                              )}
-                            </View>
-                            <TextInput
-                              style={[
-                                styles.descInput,
-                                { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
-                              ]}
-                              value={it.description}
-                              onChangeText={v => updateItem(idx, { description: v })}
-                              multiline
-                              scrollEnabled={false}
-                              placeholder="简明写清楚要做什么、需要对齐的接口或数据点"
-                              placeholderTextColor={theme.text3}
-                            />
-                          </View>
+                          {/* Editable Description & Acceptance (Markdown preview by default when non-empty) */}
+                          {(() => {
+                            const descKey = `${idx}:description`;
+                            const descMode: 'preview' | 'edit' =
+                              fieldMdMode[descKey] ?? (String(it.description || '').trim() ? 'preview' : 'edit');
+                            const accKey = `${idx}:acceptance`;
+                            const accMode: 'preview' | 'edit' =
+                              fieldMdMode[accKey] ?? (String(it.acceptance || '').trim() ? 'preview' : 'edit');
+                            return (
+                              <>
+                                <View style={{ gap: 5 }}>
+                                  <View style={styles.rowBetween}>
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                                      <Text style={[styles.lbl, { color: theme.text3 }]}>具体内容</Text>
+                                      {isCustomYx && (
+                                        <Text style={{ color: theme.warn, fontSize: 10.5 }} numberOfLines={1}>
+                                          已自定义云效描述
+                                        </Text>
+                                      )}
+                                    </View>
+                                    <View style={[styles.yxTabTrack, { backgroundColor: theme.sub }]}>
+                                      <Pressable
+                                        onPress={() => setFieldMdMode(prev => ({ ...prev, [descKey]: 'preview' }))}
+                                        style={[
+                                          styles.yxTabBtn,
+                                          descMode === 'preview' && { backgroundColor: theme.accentSoft },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: descMode === 'preview' ? theme.accent : theme.text3,
+                                            fontSize: 11,
+                                            fontWeight: '700',
+                                          }}
+                                        >
+                                          预览
+                                        </Text>
+                                      </Pressable>
+                                      <Pressable
+                                        onPress={() => setFieldMdMode(prev => ({ ...prev, [descKey]: 'edit' }))}
+                                        style={[
+                                          styles.yxTabBtn,
+                                          descMode === 'edit' && { backgroundColor: theme.accentSoft },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: descMode === 'edit' ? theme.accent : theme.text3,
+                                            fontSize: 11,
+                                            fontWeight: '700',
+                                          }}
+                                        >
+                                          编辑
+                                        </Text>
+                                      </Pressable>
+                                    </View>
+                                  </View>
+                                  {descMode === 'edit' ? (
+                                    <TextInput
+                                      style={[
+                                        styles.descInput,
+                                        { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                                      ]}
+                                      value={it.description}
+                                      onChangeText={v => updateItem(idx, { description: v })}
+                                      multiline
+                                      scrollEnabled={false}
+                                      placeholder="简明写清楚要做什么、需要对齐的接口或数据点（支持 Markdown）"
+                                      placeholderTextColor={theme.text3}
+                                    />
+                                  ) : (
+                                    <View
+                                      style={[
+                                        styles.descInput,
+                                        { backgroundColor: theme.sub, borderColor: theme.border },
+                                      ]}
+                                    >
+                                      {String(it.description || '').trim() ? (
+                                        <MarkdownView theme={theme} content={it.description} compact taskId={task.id} />
+                                      ) : (
+                                        <Pressable onPress={() => setFieldMdMode(prev => ({ ...prev, [descKey]: 'edit' }))}>
+                                          <Text style={{ color: theme.text3, fontSize: 12 }}>
+                                            暂无具体内容，点「编辑」输入
+                                          </Text>
+                                        </Pressable>
+                                      )}
+                                    </View>
+                                  )}
+                                </View>
 
-                          <View style={{ gap: 4 }}>
-                            <Text style={[styles.lbl, { color: theme.text3 }]}>验收要点（可选）</Text>
-                            <TextInput
-                              style={[
-                                styles.accInput,
-                                { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
-                              ]}
-                              value={it.acceptance || ''}
-                              onChangeText={v => updateItem(idx, { acceptance: v })}
-                              multiline
-                              scrollEnabled={false}
-                              placeholder="完成后怎么核对"
-                              placeholderTextColor={theme.text3}
-                            />
-                          </View>
+                                <View style={{ gap: 5 }}>
+                                  <View style={styles.rowBetween}>
+                                    <Text style={[styles.lbl, { color: theme.text3 }]}>验收要点（可选）</Text>
+                                    <View style={[styles.yxTabTrack, { backgroundColor: theme.sub }]}>
+                                      <Pressable
+                                        onPress={() => setFieldMdMode(prev => ({ ...prev, [accKey]: 'preview' }))}
+                                        style={[
+                                          styles.yxTabBtn,
+                                          accMode === 'preview' && { backgroundColor: theme.accentSoft },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: accMode === 'preview' ? theme.accent : theme.text3,
+                                            fontSize: 11,
+                                            fontWeight: '700',
+                                          }}
+                                        >
+                                          预览
+                                        </Text>
+                                      </Pressable>
+                                      <Pressable
+                                        onPress={() => setFieldMdMode(prev => ({ ...prev, [accKey]: 'edit' }))}
+                                        style={[
+                                          styles.yxTabBtn,
+                                          accMode === 'edit' && { backgroundColor: theme.accentSoft },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: accMode === 'edit' ? theme.accent : theme.text3,
+                                            fontSize: 11,
+                                            fontWeight: '700',
+                                          }}
+                                        >
+                                          编辑
+                                        </Text>
+                                      </Pressable>
+                                    </View>
+                                  </View>
+                                  {accMode === 'edit' ? (
+                                    <TextInput
+                                      style={[
+                                        styles.accInput,
+                                        { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                                      ]}
+                                      value={it.acceptance || ''}
+                                      onChangeText={v => updateItem(idx, { acceptance: v })}
+                                      multiline
+                                      scrollEnabled={false}
+                                      placeholder="完成后怎么核对（支持 Markdown）"
+                                      placeholderTextColor={theme.text3}
+                                    />
+                                  ) : (
+                                    <View
+                                      style={[
+                                        styles.accInput,
+                                        { backgroundColor: theme.sub, borderColor: theme.border },
+                                      ]}
+                                    >
+                                      {String(it.acceptance || '').trim() ? (
+                                        <MarkdownView theme={theme} content={it.acceptance || ''} compact taskId={task.id} />
+                                      ) : (
+                                        <Pressable onPress={() => setFieldMdMode(prev => ({ ...prev, [accKey]: 'edit' }))}>
+                                          <Text style={{ color: theme.text3, fontSize: 12 }}>
+                                            暂无验收要点，点「编辑」输入
+                                          </Text>
+                                        </Pressable>
+                                      )}
+                                    </View>
+                                  )}
+                                </View>
+                              </>
+                            );
+                          })()}
 
                           {/* Preview / Edit Final Yunxiao Description */}
                           {canYX && it.createYunxiao && (
@@ -4095,6 +4251,7 @@ function TaskSplitModalInner({
                       setItems([]);
                       setHistory([]);
                       setYxPreviewState({});
+    setFieldMdMode({});
                       setProposal(prev =>
                         prev
                           ? {

@@ -3574,10 +3574,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       group: 'core',
       hasTaskSidebar: false,
       icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
-      badge: () => {
-        const cnt = (ui.automations || []).filter(r => r.enabled).length;
-        return cnt > 0 ? { count: cnt, tone: 'accent' } : null;
-      },
+      badge: () => null,
       onActivate: () => loadAutomationsData(true),
       render: stage => renderAutomationsPanel(stage),
     },
