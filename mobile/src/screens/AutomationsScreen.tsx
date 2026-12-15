@@ -26,6 +26,8 @@ import { RADIUS, type ThemePalette } from '../theme';
 import type {
   AutomationCallback,
   AutomationCallbackResult,
+  AutomationDraftRequest,
+  AutomationDraftResult,
   AutomationRule,
   AutomationRun,
   AutomationTemplate,
@@ -52,6 +54,8 @@ export interface AutomationsScreenProps {
   onDeleteRun?: (id: string) => Promise<void>;
   onClearRuns?: (automationId: string) => Promise<number>;
   onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
+  onGenerateDraft?: (req: AutomationDraftRequest) => Promise<AutomationDraftResult>;
+  onCancelGenerateDraft?: (requestId: string) => Promise<void>;
   onJumpToTask: (taskId: string) => void;
 }
 
@@ -76,6 +80,8 @@ export function AutomationsScreen({
   onDeleteRun,
   onClearRuns,
   onTestCallback,
+  onGenerateDraft,
+  onCancelGenerateDraft,
   onJumpToTask,
 }: AutomationsScreenProps) {
   const [subTab, setSubTab] = useState<AutoTab>('rules');
@@ -826,6 +832,8 @@ export function AutomationsScreen({
           setSubTab('runs');
         }}
         onTestCallback={onTestCallback}
+        onGenerateDraft={onGenerateDraft}
+        onCancelGenerateDraft={onCancelGenerateDraft}
       />
     </View>
   );

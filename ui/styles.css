@@ -7967,6 +7967,32 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   padding: 10px 13px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--surf-card); display: flex; flex-direction: column; gap: 8px;
 }
+.auto-ai-box {
+  padding: 11px 13px; border-radius: 10px; border: 1px solid var(--accent-border, var(--line-hi));
+  background: linear-gradient(135deg, var(--accent-soft), var(--surf-card) 58%);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.auto-ai-box.has-draft { border-color: var(--accent); }
+.auto-ai-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.auto-ai-hd-l, .auto-ai-hd-r { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.auto-ai-badge { font-size: 12.5px; font-weight: 600; color: var(--accent-text, var(--accent)); }
+.auto-ai-compose { display: flex; flex-direction: column; gap: 7px; }
+.auto-ai-input {
+  width: 100%; min-height: 54px; resize: vertical; font-size: 12.5px; line-height: 1.5;
+  background: var(--surf-card); border-color: var(--line-hi);
+}
+.auto-ai-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.auto-ai-hint { font-size: 11px; color: var(--text-3); }
+.auto-ai-btns { display: flex; align-items: center; gap: 6px; }
+.auto-ai-result {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surf-card);
+}
+.auto-ai-result.is-fallback { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.08); }
+.auto-ai-result-main { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; flex: 1; }
+.auto-ai-result-txt { font-size: 12px; color: var(--text-1); line-height: 1.45; }
+.auto-ai-err-tip { font-size: 11px; color: var(--warn); }
+.auto-ai-result-acts { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .auto-sec-title { font-size: 12.5px; font-weight: 600; color: var(--text-1); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .auto-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .auto-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }

@@ -33249,11 +33249,88 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function createAutoAIState(open) {
+    return {
+      open: Boolean(open),
+      input: '',
+      history: [],
+      rounds: 0,
+      loading: false,
+      requestId: '',
+      summary: '',
+      engine: '',
+      fallback: false,
+      errorDetail: '',
+      nextRunHint: '',
+      beforeDraft: null,
+    };
+  }
+
+  function resetAutoAIState(open) {
+    if (ui.autoAI?.loading && ui.autoAI?.requestId) {
+      callBackend('cancelAutomationDraft', { requestId: ui.autoAI.requestId }).catch(() => {});
+    }
+    ui.autoAI = createAutoAIState(open);
+  }
+
+  function renderAutoAIBoxHTML(d) {
+    const isExisting = Boolean(d?.id);
+    if (!ui.autoAI) ui.autoAI = createAutoAIState(!isExisting);
+    const ai = ui.autoAI;
+    if (isExisting && !ai.open) return '';
+    const hasDraft = ai.rounds > 0;
+    const titleText = isExisting ? 'AI 调整规则' : 'AI 智能创建';
+    const placeholder = hasDraft
+      ? '补充描述让 AI 基于当前配置重新调整，例如：改成工作日 18:30 执行、失败时钉钉通知…'
+      : (isExisting
+        ? '描述想如何调整这条规则，例如：改成每小时执行、最多保留 30 条记录、补充校验步骤…'
+        : '用自然语言描述自动化任务，例如：工作日 9:00-21:00 每 30 分钟同步 OONA 提测跟踪表，运行中跳过，保留最近 20 条记录');
+    const summaryBar = ai.summary ? `
+      <div class="auto-ai-result${ai.fallback ? ' is-fallback' : ''}">
+        <div class="auto-ai-result-main">
+          <span class="auto-ai-result-txt">${esc(ai.summary)}</span>
+          ${ai.nextRunHint ? `<span class="st-pill-tag">下次：${esc(ai.nextRunHint)}</span>` : ''}
+          ${ai.fallback && ai.errorDetail ? `<span class="auto-ai-err-tip" title="${esc(ai.errorDetail)}">本地降级</span>` : ''}
+        </div>
+        <div class="auto-ai-result-acts">
+          <button type="button" class="sb-mini-act" id="btnAutoAIDiscard" style="color:var(--danger)">放弃</button>
+          <button type="button" class="btn primary" id="btnAutoAIApply" style="height:24px;font-size:11.5px;padding:0 10px">应用并保存</button>
+        </div>
+      </div>` : '';
+    return `
+      <div class="auto-ai-box${hasDraft ? ' has-draft' : ''}" id="autoAIBox">
+        <div class="auto-ai-hd">
+          <div class="auto-ai-hd-l">
+            <span class="auto-ai-badge">✨ ${titleText}</span>
+            ${hasDraft ? `<span class="st-pill-tag">第 ${ai.rounds} 轮</span>` : ''}
+            ${ai.engine ? `<span class="st-pill-tag">${esc(ai.engine)}</span>` : ''}
+          </div>
+          <div class="auto-ai-hd-r">
+            ${hasDraft && !ai.loading ? `<button type="button" class="sb-mini-act" id="btnAutoAIDiscardTop" style="color:var(--danger)">放弃草稿</button>` : ''}
+            ${isExisting ? `<button type="button" class="sb-mini-act" id="btnAutoAICollapse">收起</button>` : ''}
+          </div>
+        </div>
+        <div class="auto-ai-compose">
+          <textarea id="autoAIPrompt" class="native-ta auto-ai-input" rows="2" placeholder="${esc(placeholder)}"${ai.loading ? ' disabled' : ''}>${esc(ai.input || '')}</textarea>
+          <div class="auto-ai-bar">
+            <span class="auto-ai-hint">${ai.loading ? 'AI 正在生成规则配置…' : 'Ctrl+Enter 发送 · 生成后可手改或继续补充'}</span>
+            <div class="auto-ai-btns">
+              ${ai.loading
+                ? `<button type="button" class="btn danger" id="btnAutoAIStop" style="height:26px;font-size:11.5px;padding:0 10px">停止生成</button>`
+                : `<button type="button" class="btn primary" id="btnAutoAIGenerate" style="height:26px;font-size:11.5px;padding:0 12px">${hasDraft ? '✨ 补充并重新生成' : (isExisting ? '✨ AI 调整' : '✨ AI 生成')}</button>`}
+            </div>
+          </div>
+        </div>
+        ${summaryBar}
+      </div>`;
+  }
+
   function syncAutomationDraftFromDOM() {
     const d = ui.autoDraft;
     if (!d) return;
     const studioEl = $('#autoStudio');
     if (studioEl && studioEl.dataset.autoDraftId && studioEl.dataset.autoDraftId !== String(d.id || '__new__')) return;
+    if ($('#autoAIPrompt') && ui.autoAI) ui.autoAI.input = $('#autoAIPrompt').value || '';
     const g = id => $(id)?.value;
     if ($('#autoName')) d.name = g('#autoName') || '';
     if ($('#autoDesc')) d.description = g('#autoDesc') || '';
@@ -33680,6 +33757,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           : `<button type="button" class="btn" data-auto-tab="editor" style="height:28px;font-size:12px">← 返回规则配置</button>`}
       </div>`}`;
 
+    const aiOpen = Boolean(ui.autoAI?.open);
+    const aiHasDraft = Boolean(ui.autoAI?.rounds > 0);
     stage.innerHTML = `
       <div class="auto-studio" id="autoStudio" data-auto-draft-id="${esc(d.id || '__new__')}">
         <aside class="auto-list-col">
@@ -33709,7 +33788,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                     <button type="button" class="sb-mini-act" data-auto-run="${esc(r.id)}">▶ 运行</button>
                   </div>
                 </div>`;
-            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">还没有自动化规则。<br/>可从右侧快捷预设一键启用，<br/>或点击「+ 新建」创建规则。</div>`}
+            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">还没有自动化规则。<br/>可直接用右侧「AI 智能创建」，<br/>或点击「+ 新建」手动配置。</div>`}
           </div>
         </aside>
         <div class="auto-resizer" data-auto-resizer="1" title="拖动调节规则列表宽度（双击恢复默认）"></div>
@@ -33724,23 +33803,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <span>${d.enabled ? '已启用' : '已停用'}</span>
                 </label>` : ''}
             </div>
-            ${d.id ? `<div class="seg-native">
-              <button type="button" class="${tab === 'editor' ? 'active' : ''}" data-auto-tab="editor">规则配置</button>
-              <button type="button" class="${tab === 'runs' ? 'active' : ''}" data-auto-tab="runs">执行记录 (${ruleRuns.length})</button>
-            </div>` : ''}
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+              ${d.id && tab === 'editor' ? `<button type="button" class="btn${aiOpen ? ' primary' : ''}" id="btnAutoToggleAI" style="height:26px;font-size:11.5px;padding:0 10px">✨ AI 调整</button>` : ''}
+              ${d.id ? `<div class="seg-native">
+                <button type="button" class="${tab === 'editor' ? 'active' : ''}" data-auto-tab="editor">规则配置</button>
+                <button type="button" class="${tab === 'runs' ? 'active' : ''}" data-auto-tab="runs">执行记录 (${ruleRuns.length})</button>
+              </div>` : ''}
+            </div>
           </div>
           <div class="auto-detail-scroll">
-            ${tab === 'runs' ? runsHtml : `${d.id ? '' : (window.StarHelmSmart?.renderAutomationTemplatesSlot?.() || '')}${editorHtml}`}
+            ${tab === 'runs' ? runsHtml : `${renderAutoAIBoxHTML(d)}${d.id ? '' : (window.StarHelmSmart?.renderAutomationTemplatesSlot?.() || '')}${editorHtml}`}
           </div>
           ${tab === 'editor' ? `
             <div class="auto-detail-foot">
               <div class="auto-foot-l">
+                ${aiHasDraft ? `<button type="button" class="btn" id="btnAutoAIDiscardFoot" style="color:var(--danger)">放弃 AI 草稿</button>` : ''}
                 ${d.id ? `<button type="button" class="btn danger" id="btnAutoDelete">删除规则</button>` : ''}
                 ${d.id ? `<button type="button" class="btn" id="btnAutoDuplicate">复制规则</button>` : ''}
               </div>
               <div class="auto-foot-r">
                 ${d.id ? `<button type="button" class="btn" id="btnAutoRunSelected">▶ 立即运行</button>` : ''}
-                <button type="button" class="btn primary${dirtyNow ? ' is-dirty' : ''}" id="btnAutoSave">保存自动化规则</button>
+                <button type="button" class="btn primary${dirtyNow ? ' is-dirty' : ''}" id="btnAutoSave">${aiHasDraft ? '应用并保存' : '保存自动化规则'}</button>
               </div>
             </div>` : ''}
         </section>
@@ -33781,7 +33864,108 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.autoDraft = createBlankAutomationRule();
       ui.autoPromptMode = 'edit';
       ui.autoTab = 'editor';
+      resetAutoAIState(true);
       renderAutomationsPanel($('#mainStage'));
+      setTimeout(() => $('#autoAIPrompt')?.focus(), 20);
+      return;
+    }
+    if (id === 'btnAutoToggleAI' && ui.autoDraft) {
+      syncAutomationDraftFromDOM();
+      if (!ui.autoAI) ui.autoAI = createAutoAIState(false);
+      ui.autoAI.open = !ui.autoAI.open;
+      renderAutomationsPanel($('#mainStage'));
+      if (ui.autoAI.open) setTimeout(() => $('#autoAIPrompt')?.focus(), 20);
+      return;
+    }
+    if (id === 'btnAutoAICollapse' && ui.autoDraft) {
+      syncAutomationDraftFromDOM();
+      if (ui.autoAI) ui.autoAI.open = false;
+      renderAutomationsPanel($('#mainStage'));
+      return;
+    }
+    if (id === 'btnAutoAIStop') {
+      if (ui.autoAI?.requestId) {
+        const rid = ui.autoAI.requestId;
+        ui.autoAI.loading = false;
+        ui.autoAI.requestId = '';
+        callBackend('cancelAutomationDraft', { requestId: rid }).catch(() => {});
+        renderAutomationsPanel($('#mainStage'));
+        toast('已停止 AI 生成');
+      }
+      return;
+    }
+    if ((id === 'btnAutoAIDiscard' || id === 'btnAutoAIDiscardTop' || id === 'btnAutoAIDiscardFoot') && ui.autoDraft) {
+      const before = ui.autoAI?.beforeDraft;
+      const isExisting = Boolean(ui.autoDraft.id);
+      if (before) {
+        ui.autoDraft = JSON.parse(JSON.stringify(before));
+      } else if (!isExisting) {
+        ui.autoDraft = createBlankAutomationRule();
+      }
+      resetAutoAIState(!isExisting);
+      ui.autoPromptMode = (ui.autoDraft.id && String(ui.autoDraft.prompt || '').trim()) ? 'preview' : 'edit';
+      renderAutomationsPanel($('#mainStage'));
+      toast('已放弃 AI 生成草稿');
+      return;
+    }
+    if (id === 'btnAutoAIApply') {
+      $('#btnAutoSave')?.click();
+      return;
+    }
+    if (id === 'btnAutoAIGenerate' && ui.autoDraft) {
+      syncAutomationDraftFromDOM();
+      if (!ui.autoAI) ui.autoAI = createAutoAIState(true);
+      const ai = ui.autoAI;
+      if (ai.loading) return;
+      const desc = String(ai.input || $('#autoAIPrompt')?.value || '').trim();
+      if (!desc) {
+        toast('请先输入自动化任务描述', 'warn');
+        $('#autoAIPrompt')?.focus();
+        return;
+      }
+      if (!ai.beforeDraft) {
+        ai.beforeDraft = JSON.parse(JSON.stringify(ui.autoDraft));
+      }
+      const reqId = 'auto_ai_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+      const includeCurrent = ai.rounds > 0 || Boolean(ui.autoDraft.id);
+      const payload = {
+        description: desc,
+        currentDraft: includeCurrent ? JSON.parse(JSON.stringify(ui.autoDraft)) : null,
+        history: [...(ai.history || [])],
+        requestId: reqId,
+      };
+      ai.loading = true;
+      ai.requestId = reqId;
+      renderAutomationsPanel($('#mainStage'));
+      try {
+        const res = await callBackend('generateAutomationDraft', payload);
+        if (!ui.autoAI || ui.autoAI.requestId !== reqId) return;
+        ui.autoAI.loading = false;
+        ui.autoAI.requestId = '';
+        if (res?.rule) {
+          ui.autoDraft = JSON.parse(JSON.stringify(res.rule));
+          ui.autoAI.rounds = (ui.autoAI.rounds || 0) + 1;
+          ui.autoAI.history = [...(ui.autoAI.history || []), desc];
+          ui.autoAI.input = '';
+          ui.autoAI.summary = res.summary || '已生成自动化规则草稿';
+          ui.autoAI.engine = res.engine || '';
+          ui.autoAI.fallback = Boolean(res.fallback);
+          ui.autoAI.errorDetail = res.errorDetail || '';
+          ui.autoAI.nextRunHint = res.nextRunHint || '';
+          ui.autoPromptMode = String(ui.autoDraft.prompt || '').trim() ? 'preview' : 'edit';
+          renderAutomationsPanel($('#mainStage'));
+          toast(res.fallback ? '已使用本地规则生成草稿，可手动微调' : `已生成第 ${ui.autoAI.rounds} 轮规则草稿，可手改或继续补充`);
+        }
+      } catch (err) {
+        if (!ui.autoAI || ui.autoAI.requestId !== reqId) return;
+        ui.autoAI.loading = false;
+        ui.autoAI.requestId = '';
+        renderAutomationsPanel($('#mainStage'));
+        const msg = String(err?.message || err || '');
+        if (!msg.includes('取消')) {
+          toast('AI 生成失败：' + msg, 'warn');
+        }
+      }
       return;
     }
     const togBtn = e.target.closest('[data-auto-toggle]');
@@ -33842,6 +34026,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.autoSelectedId = hit.id;
         ui.autoDraft = JSON.parse(JSON.stringify(hit));
         ui.autoPromptMode = String(hit.prompt || '').trim() ? 'preview' : 'edit';
+        resetAutoAIState(false);
         renderAutomationsPanel($('#mainStage'));
       }
       return;
@@ -34172,6 +34357,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const saved = await callBackend('saveAutomation', ui.autoDraft);
         ui.autoSelectedId = saved.id;
         ui.autoDraft = JSON.parse(JSON.stringify(saved));
+        resetAutoAIState(false);
         await loadAutomationsData(true);
         toast(`自动化规则「${saved.name}」已保存并生效`);
       } catch (err) {
@@ -34211,6 +34397,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const saved = await callBackend('saveAutomation', ui.autoDraft);
           ui.autoSelectedId = saved.id;
           ui.autoDraft = JSON.parse(JSON.stringify(saved));
+          resetAutoAIState(false);
         }
         await callBackend('runAutomationNow', { id: ui.autoDraft.id });
         toast(hadUnsaved ? '已保存修改并立即触发自动化执行' : '已立即触发自动化执行');
@@ -34236,6 +34423,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         await callBackend('deleteAutomation', { id: ui.autoDraft.id });
         ui.autoSelectedId = '';
         ui.autoDraft = null;
+        resetAutoAIState(false);
         await loadAutomationsData(true);
         toast('自动化规则已删除');
       } catch (err) {
@@ -34254,6 +34442,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     setTimeout(() => $('#autoPrompt')?.focus(), 20);
   });
   document.addEventListener('keydown', e => {
+    if (e.target?.id === 'autoAIPrompt' && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      $('#btnAutoAIGenerate')?.click();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 's' && ui.activePanel === 'automations' && ui.autoTab === 'editor' && $('#autoStudio')) {
       e.preventDefault();
       $('#btnAutoSave')?.click();
@@ -34262,6 +34455,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   document.addEventListener('input', e => {
     const studio = e.target.closest('#autoStudio');
     if (!studio || !ui.autoDraft) return;
+    if (e.target.id === 'autoAIPrompt') {
+      if (ui.autoAI) ui.autoAI.input = e.target.value || '';
+      return;
+    }
     syncAutomationDraftFromDOM();
     if (e.target.id === 'autoCronExpr') {
       const curExpr = String(e.target.value || '').trim();

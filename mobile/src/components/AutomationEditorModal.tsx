@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -39,6 +39,8 @@ import { RADIUS, type ThemePalette } from '../theme';
 import type {
   AutomationCallback,
   AutomationCallbackResult,
+  AutomationDraftRequest,
+  AutomationDraftResult,
   AutomationRule,
   AutomationTrigger,
   MobileStationOption,
@@ -60,6 +62,8 @@ export interface AutomationEditorModalProps {
   onDelete: (id: string) => Promise<void>;
   onRunNow: (id: string) => Promise<void>;
   onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
+  onGenerateDraft?: (req: AutomationDraftRequest) => Promise<AutomationDraftResult>;
+  onCancelGenerateDraft?: (requestId: string) => Promise<void>;
 }
 
 export function AutomationEditorModal(props: AutomationEditorModalProps) {
@@ -80,6 +84,8 @@ function AutomationEditorModalInner({
   onDelete,
   onRunNow,
   onTestCallback,
+  onGenerateDraft,
+  onCancelGenerateDraft,
 }: AutomationEditorModalProps) {
   const insets = useSafeAreaInsets();
   const defaultStationId = stations[0]?.id || 'orca';
@@ -96,29 +102,64 @@ function AutomationEditorModalInner({
   const [testingCbId, setTestingCbId] = useState<string | null>(null);
   const [cbTestRes, setCbTestRes] = useState<Record<string, { ok: boolean; detail: string }>>({});
 
+  // Inline AI Create & Refine state
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiInput, setAiInput] = useState('');
+  const [aiHistory, setAiHistory] = useState<string[]>([]);
+  const [aiRounds, setAiRounds] = useState(0);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiSummary, setAiSummary] = useState('');
+  const [aiEngine, setAiEngine] = useState('');
+  const [aiFallback, setAiFallback] = useState(false);
+  const [aiNextRunHint, setAiNextRunHint] = useState('');
+  const aiReqIdRef = useRef('');
+  const aiBeforeDraftRef = useRef<AutomationRule | null>(null);
+
+  const normalizeIncomingRule = (raw: AutomationRule): AutomationRule => {
+    const blank = createBlankAutomationRule(defaultStationId);
+    return {
+      ...blank,
+      ...raw,
+      trigger: {
+        ...blank.trigger,
+        ...(raw.trigger || {}),
+        weekdays: Array.isArray(raw.trigger?.weekdays)
+          ? [...raw.trigger.weekdays]
+          : [1, 2, 3, 4, 5],
+      },
+      callbacks: Array.isArray(raw.callbacks) ? raw.callbacks.map(cb => ({ ...cb })) : [],
+    };
+  };
+
+  const resetAIState = (open: boolean) => {
+    if (aiReqIdRef.current && onCancelGenerateDraft) {
+      const rid = aiReqIdRef.current;
+      aiReqIdRef.current = '';
+      void onCancelGenerateDraft(rid);
+    }
+    aiBeforeDraftRef.current = null;
+    setAiOpen(open);
+    setAiInput('');
+    setAiHistory([]);
+    setAiRounds(0);
+    setAiLoading(false);
+    setAiSummary('');
+    setAiEngine('');
+    setAiFallback(false);
+    setAiNextRunHint('');
+  };
+
   useEffect(() => {
     if (!visible) return;
     const base = initialRule
-      ? {
-          ...createBlankAutomationRule(defaultStationId),
-          ...initialRule,
-          trigger: {
-            ...createBlankAutomationRule(defaultStationId).trigger,
-            ...(initialRule.trigger || {}),
-            weekdays: Array.isArray(initialRule.trigger?.weekdays)
-              ? [...initialRule.trigger.weekdays]
-              : [1, 2, 3, 4, 5],
-          },
-          callbacks: Array.isArray(initialRule.callbacks)
-            ? initialRule.callbacks.map(cb => ({ ...cb }))
-            : [],
-        }
+      ? normalizeIncomingRule(initialRule)
       : createBlankAutomationRule(defaultStationId);
     setDraft(base);
     setBaselineSig(normalizeRuleForCompare(base));
     setAdvOpen(false);
     setPromptMode(base.id && base.prompt.trim() ? 'preview' : 'edit');
     setCbTestRes({});
+    resetAIState(!base.id);
   }, [visible, initialRule, defaultStationId]);
 
   const isEditingExisting = Boolean(draft.id);
@@ -174,14 +215,91 @@ function AutomationEditorModalInner({
 
   const handleRequestClose = () => {
     if (saving || deleting) return;
+    const closeNow = () => {
+      if (aiReqIdRef.current && onCancelGenerateDraft) {
+        const rid = aiReqIdRef.current;
+        aiReqIdRef.current = '';
+        void onCancelGenerateDraft(rid);
+      }
+      onClose();
+    };
     if (isDirty) {
       Alert.alert('放弃未保存修改？', '当前自动化规则有尚未保存的改动，确定离开吗？', [
         { text: '继续编辑', style: 'cancel' },
-        { text: '放弃修改', style: 'destructive', onPress: onClose },
+        { text: '放弃修改', style: 'destructive', onPress: closeNow },
       ]);
       return;
     }
-    onClose();
+    closeNow();
+  };
+
+  const handleGenerateAI = async () => {
+    if (!onGenerateDraft || aiLoading || !online) return;
+    const desc = aiInput.trim();
+    if (!desc) {
+      Alert.alert('请输入需求描述', '请先用自然语言描述想要创建的自动化任务或调整内容');
+      return;
+    }
+    Haptics.selectionAsync().catch(() => {});
+    if (!aiBeforeDraftRef.current) {
+      aiBeforeDraftRef.current = normalizeIncomingRule(draft);
+    }
+    const reqId = `auto_ai_m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    aiReqIdRef.current = reqId;
+    setAiLoading(true);
+    try {
+      const includeCurrent = aiRounds > 0 || Boolean(draft.id);
+      const res = await onGenerateDraft({
+        description: desc,
+        currentDraft: includeCurrent ? draft : undefined,
+        history: aiHistory,
+        requestId: reqId,
+      });
+      if (aiReqIdRef.current !== reqId) return;
+      aiReqIdRef.current = '';
+      setAiLoading(false);
+      if (res?.rule) {
+        const nextRule = normalizeIncomingRule(res.rule);
+        setDraft(nextRule);
+        setAiRounds(r => r + 1);
+        setAiHistory(prev => [...prev, desc]);
+        setAiInput('');
+        setAiSummary(res.summary || '已生成自动化规则草稿');
+        setAiEngine(res.engine || '');
+        setAiFallback(Boolean(res.fallback));
+        setAiNextRunHint(res.nextRunHint || '');
+        setPromptMode(nextRule.prompt.trim() ? 'preview' : 'edit');
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
+    } catch (e) {
+      if (aiReqIdRef.current !== reqId) return;
+      aiReqIdRef.current = '';
+      setAiLoading(false);
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!msg.includes('取消')) {
+        Alert.alert('AI 生成失败', msg);
+      }
+    }
+  };
+
+  const handleStopAI = () => {
+    if (!aiReqIdRef.current) return;
+    const rid = aiReqIdRef.current;
+    aiReqIdRef.current = '';
+    setAiLoading(false);
+    if (onCancelGenerateDraft) {
+      void onCancelGenerateDraft(rid);
+    }
+  };
+
+  const handleDiscardAI = () => {
+    Haptics.selectionAsync().catch(() => {});
+    const restored = aiBeforeDraftRef.current
+      ? normalizeIncomingRule(aiBeforeDraftRef.current)
+      : createBlankAutomationRule(defaultStationId);
+    setDraft(restored);
+    setPromptMode(restored.id && restored.prompt.trim() ? 'preview' : 'edit');
+    resetAIState(!restored.id);
   };
 
   const handleSave = async () => {
@@ -336,6 +454,27 @@ function AutomationEditorModalInner({
                   {draft.enabled ? '规则已启用 · 满足触发条件自动运行' : '规则已停用 · 仅可手动触发'}
                 </Text>
               </View>
+              {isEditingExisting && onGenerateDraft && (
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setAiOpen(v => !v);
+                  }}
+                  style={[
+                    styles.aiHeaderPill,
+                    {
+                      backgroundColor: aiOpen ? theme.accentSoft : theme.sub,
+                      borderColor: aiOpen ? theme.accent : theme.border,
+                    },
+                  ]}
+                  hitSlop={6}
+                >
+                  <Ionicons name="sparkles" size={12} color={aiOpen ? theme.accent : theme.text2} />
+                  <Text style={{ color: aiOpen ? theme.accent : theme.text2, fontSize: 11.5, fontWeight: '700' }}>
+                    AI 调整
+                  </Text>
+                </Pressable>
+              )}
               <GlassSwitch
                 theme={theme}
                 value={Boolean(draft.enabled)}
@@ -348,6 +487,129 @@ function AutomationEditorModalInner({
               keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
             >
+              {/* Inline AI Create / Refine Card */}
+              {onGenerateDraft && (!isEditingExisting || aiOpen) && (
+                <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                  <View
+                    style={[
+                      styles.cardInner,
+                      {
+                        borderRadius: RADIUS.lg,
+                        backgroundColor: theme.accentSoft,
+                      },
+                    ]}
+                  >
+                    <View style={styles.rowBetween}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', flex: 1 }}>
+                        <Ionicons name="sparkles" size={15} color={theme.accent} />
+                        <Text style={[styles.secTitle, { color: theme.accent }]}>
+                          {isEditingExisting ? 'AI 调整规则' : 'AI 智能创建'}
+                        </Text>
+                        {aiRounds > 0 && (
+                          <View style={[styles.dirtyBadge, { backgroundColor: theme.card }]}>
+                            <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+                              第 {aiRounds} 轮{aiEngine ? ` · ${aiEngine}` : ''}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                      {isEditingExisting && (
+                        <Pressable onPress={() => setAiOpen(false)} hitSlop={8}>
+                          <Text style={{ color: theme.text3, fontSize: 12 }}>收起</Text>
+                        </Pressable>
+                      )}
+                    </View>
+
+                    <TextInput
+                      style={[
+                        styles.aiInput,
+                        { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                      ]}
+                      value={aiInput}
+                      onChangeText={setAiInput}
+                      editable={!aiLoading && online}
+                      multiline
+                      placeholder={
+                        aiRounds > 0
+                          ? '补充要求让 AI 基于当前配置重新调整，例如：改成每天 18:30、失败时钉钉通知…'
+                          : isEditingExisting
+                            ? '描述想如何调整这条规则，例如：改成工作日每小时执行、保留最近 30 条记录…'
+                            : '描述自动化需求，例如：工作日 9-21 点每 30 分钟同步 OONA 提测表，运行中跳过，保留 20 条'
+                      }
+                      placeholderTextColor={theme.text3}
+                    />
+
+                    <View style={styles.rowBetween}>
+                      <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
+                        {aiLoading ? 'AI 正在生成规则配置…' : '生成后可手动修改或继续补充'}
+                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                        {aiLoading ? (
+                          <GlassButton
+                            theme={theme}
+                            variant="danger"
+                            size="sm"
+                            label="停止生成"
+                            onPress={handleStopAI}
+                          />
+                        ) : (
+                          <GlassButton
+                            theme={theme}
+                            variant="primary"
+                            size="sm"
+                            icon="sparkles"
+                            label={aiRounds > 0 ? '补充重新生成' : isEditingExisting ? 'AI 调整' : 'AI 生成'}
+                            disabled={!online || !aiInput.trim()}
+                            onPress={() => void handleGenerateAI()}
+                          />
+                        )}
+                      </View>
+                    </View>
+
+                    {Boolean(aiSummary) && (
+                      <View
+                        style={[
+                          styles.aiResultBox,
+                          {
+                            backgroundColor: theme.card,
+                            borderColor: aiFallback ? theme.warn : theme.border,
+                          },
+                        ]}
+                      >
+                        <Text style={{ color: theme.text1, fontSize: 12, lineHeight: 17 }}>
+                          {aiSummary}
+                        </Text>
+                        {Boolean(aiNextRunHint) && (
+                          <Text style={{ color: theme.text3, fontSize: 11 }}>
+                            下次计划：{aiNextRunHint}
+                          </Text>
+                        )}
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                          <GlassButton
+                            theme={theme}
+                            variant="glass"
+                            size="sm"
+                            label="放弃草稿"
+                            onPress={handleDiscardAI}
+                            style={{ flex: 1 }}
+                          />
+                          <GlassButton
+                            theme={theme}
+                            variant="primary"
+                            size="sm"
+                            icon="checkmark-outline"
+                            label={saving ? '保存中…' : '应用并保存'}
+                            disabled={!online || saving}
+                            onPress={() => void handleSave()}
+                            style={{ flex: 1 }}
+                          />
+                        </View>
+                      </View>
+                    )}
+                  </View>
+                </GlassSurface>
+              )}
+
               {/* Section 1: Basic Info */}
               <GlassSurface theme={theme} strong radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
@@ -1588,13 +1850,23 @@ function AutomationEditorModalInner({
                     />
                   </>
                 )}
+                {aiRounds > 0 && !isEditingExisting && (
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    label="放弃"
+                    disabled={saving || aiLoading}
+                    onPress={handleDiscardAI}
+                  />
+                )}
                 <GlassButton
                   theme={theme}
                   variant="primary"
                   size="sm"
                   icon="checkmark-outline"
-                  label={saving ? '保存中…' : '保存规则'}
-                  disabled={!online || saving || deleting}
+                  label={saving ? '保存中…' : aiRounds > 0 ? '应用并保存' : '保存规则'}
+                  disabled={!online || saving || deleting || aiLoading}
                   onPress={() => void handleSave()}
                   style={{ flex: 1 }}
                 />
@@ -1631,6 +1903,32 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: RADIUS.pill,
+  },
+  aiHeaderPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+  },
+  aiInput: {
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    minHeight: 64,
+    maxHeight: 130,
+    fontSize: 13,
+    lineHeight: 19,
+    textAlignVertical: 'top',
+  },
+  aiResultBox: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    padding: 10,
+    gap: 6,
   },
   scrollBody: { paddingHorizontal: 14, paddingTop: 12, paddingBottom: 28, gap: 12 },
   cardInner: { padding: 14, gap: 11 },

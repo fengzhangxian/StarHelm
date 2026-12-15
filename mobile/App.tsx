@@ -2197,6 +2197,20 @@ export default function App() {
                       { timeoutMs: 20_000 },
                     );
                   }}
+                  onGenerateDraft={async req => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    return clientRef.current.call(
+                      'mobile.generateAutomationDraft',
+                      req as unknown as Record<string, unknown>,
+                      { timeoutMs: 100_000 },
+                    );
+                  }}
+                  onCancelGenerateDraft={async requestId => {
+                    if (!clientRef.current || !requestId) return;
+                    await clientRef.current
+                      .call('mobile.cancelAutomationDraft', { requestId }, { timeoutMs: 5_000 })
+                      .catch(() => {});
+                  }}
                   onJumpToTask={targetTaskId => {
                     void openTaskById(targetTaskId);
                   }}

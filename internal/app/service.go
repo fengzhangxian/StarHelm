@@ -2151,6 +2151,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.TestAutomationCallback(ctx, cb), nil
 
+	case "generateAutomationDraft":
+		var req domain.AutomationDraftRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.sched.GenerateAutomationDraft(ctx, req)
+
+	case "cancelAutomationDraft":
+		var p struct {
+			RequestID string `json:"requestId"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return map[string]bool{"ok": true, "cancelled": s.sched.CancelAutomationDraft(p.RequestID)}, nil
+
 	case "previewSound":
 		var p struct {
 			Preset string `json:"preset"`

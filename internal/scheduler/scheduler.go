@@ -56,6 +56,7 @@ type Scheduler struct {
 	mediaLocks            sync.Map    // "taskID:mediaID" -> *sync.Mutex (deduplicates concurrent downloads)
 	screenEmitLocks       sync.Map    // taskID -> *sync.Mutex (serializes per-task screen delta & seq emission)
 	splitRetryInFlight    sync.Map    // "parentID:childID" -> struct{} (prevents concurrent double-retry on Yunxiao)
+	autoDraftCancels      sync.Map    // requestID -> context.CancelFunc (explicit cancellation for AI automation draft generation)
 	syncInFlight          atomic.Bool
 	yxCommentSyncInFlight atomic.Bool
 	dwsProbeInFlight      atomic.Bool

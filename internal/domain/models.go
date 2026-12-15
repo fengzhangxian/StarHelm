@@ -1169,6 +1169,25 @@ type AutomationRun struct {
 	CallbackResults []AutomationCallbackResult `json:"callbackResults,omitempty"`
 }
 
+// AutomationDraftRequest asks the AI helper to create or refine an AutomationRule from natural language.
+type AutomationDraftRequest struct {
+	Description     string          `json:"description"`
+	CurrentDraft    *AutomationRule `json:"currentDraft,omitempty"`
+	History         []string        `json:"history,omitempty"`
+	PreferredEngine string          `json:"preferredEngine,omitempty"`
+	RequestID       string          `json:"requestId,omitempty"`
+}
+
+// AutomationDraftResult returns an AI-generated (or heuristic fallback) AutomationRule draft for review/editing.
+type AutomationDraftResult struct {
+	Rule        AutomationRule `json:"rule"`
+	Summary     string         `json:"summary"`
+	Engine      string         `json:"engine"`
+	Fallback    bool           `json:"fallback,omitempty"`
+	ErrorDetail string         `json:"errorDetail,omitempty"`
+	NextRunHint string         `json:"nextRunHint,omitempty"`
+}
+
 // AttachmentInput carries a clipboard screenshot or dragged file uploaded from the UI.
 type AttachmentInput struct {
 	Name       string `json:"name"`

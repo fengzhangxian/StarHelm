@@ -851,6 +851,23 @@ export interface AutomationTemplate {
   rule: AutomationRule;
 }
 
+export interface AutomationDraftRequest {
+  description: string;
+  currentDraft?: AutomationRule | null;
+  history?: string[];
+  preferredEngine?: string;
+  requestId?: string;
+}
+
+export interface AutomationDraftResult {
+  rule: AutomationRule;
+  summary: string;
+  engine: string;
+  fallback?: boolean;
+  errorDetail?: string;
+  nextRunHint?: string;
+}
+
 export interface ConnectionSnapshot {
   state: 'disconnected' | 'connecting' | 'connected' | 'offline';
   routeKind?: RouteKind;
