@@ -12,7 +12,7 @@ import {
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassButton } from './LiquidGlass';
-import { splitRoleToneColor, type SplitRoleOption } from '../utils/splitHelpers';
+import { fuzzyMatchMemberScore, splitRoleToneColor, type SplitRoleOption } from '../utils/splitHelpers';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { SplitMemberProfile, TaskMemberOption } from '../types';
 
@@ -79,14 +79,16 @@ export const SplitMembersSheet = React.memo(function SplitMembersSheet({
 
   const availMembers = useMemo(
     () =>
-      projectMembers.filter(m => {
-        if (!m || (!m.id && !m.name)) return false;
-        const mid = String(m.id || '').trim().toLowerCase();
-        const mnm = String(m.name || '').trim().toLowerCase();
-        if ((mid && usedKeys.has(mid)) || (mnm && usedKeys.has(mnm))) return false;
-        if (!qLow) return true;
-        return mnm.includes(qLow) || mid.includes(qLow);
-      }),
+      projectMembers
+        .filter(m => {
+          if (!m || (!m.id && !m.name)) return false;
+          const mid = String(m.id || '').trim().toLowerCase();
+          const mnm = String(m.name || '').trim().toLowerCase();
+          if ((mid && usedKeys.has(mid)) || (mnm && usedKeys.has(mnm))) return false;
+          if (!qLow) return true;
+          return fuzzyMatchMemberScore(qLow, m.name, m.id) > 0;
+        })
+        .sort((a, b) => (qLow ? fuzzyMatchMemberScore(qLow, b.name, b.id) - fuzzyMatchMemberScore(qLow, a.name, a.id) : 0)),
     [projectMembers, usedKeys, qLow],
   );
 
@@ -114,7 +116,7 @@ export const SplitMembersSheet = React.memo(function SplitMembersSheet({
           return false;
         }
         if (!qLow) return true;
-        return `${mp.name || ''} ${mp.responsibility || ''}`.toLowerCase().includes(qLow);
+        return fuzzyMatchMemberScore(qLow, mp.name, mp.responsibility, mp.id) > 0;
       }),
     [draft, roleFilter, qLow],
   );
@@ -504,9 +506,19 @@ export const SplitMembersSheet = React.memo(function SplitMembersSheet({
                         )}
                         <Pressable
                           onPress={() => {
-                            setDraft(prev => prev.filter(x => x._key !== mp._key));
-                            if (expandedKey === mp._key) setExpandedKey(null);
-                            if (incompleteKey === mp._key) setIncompleteKey(null);
+                            const removeNow = () => {
+                              setDraft(prev => prev.filter(x => x._key !== mp._key));
+                              if (expandedKey === mp._key) setExpandedKey(null);
+                              if (incompleteKey === mp._key) setIncompleteKey(null);
+                            };
+                            if (String(mp.responsibility || '').trim()) {
+                              Alert.alert('确认移除成员分工', `确定移除「${mp.name || '该成员'}」的分工配置吗？`, [
+                                { text: '取消', style: 'cancel' },
+                                { text: '移除', style: 'destructive', onPress: removeNow },
+                              ]);
+                            } else {
+                              removeNow();
+                            }
                           }}
                           hitSlop={6}
                           style={{ padding: 2 }}

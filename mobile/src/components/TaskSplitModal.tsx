@@ -31,6 +31,7 @@ import {
   collectSplitRepoCandidates,
   computeSplitFooterStats,
   formatSplitDepOptionLabel,
+  fuzzyMatchMemberScore,
   getEffectiveYunxiaoSubtaskDesc,
   getSplitModelsForStation,
   getSplitSubAgentsForStation,
@@ -403,6 +404,8 @@ function TaskSplitModalInner({
             jobRoleOpts,
           );
           setItems(norm);
+          setYxPreviewState({});
+          setFieldMdMode({});
           setComposerExpanded(false);
         }
         if (shouldHydrateItems && Array.isArray(job.history) && job.history.length > 0) {
@@ -519,6 +522,7 @@ function TaskSplitModalInner({
 
   // Persist draft in memory whenever modal closes
   const handleClose = (skipDraftSave = false) => {
+    cancelPendingDraftSync();
     if (!skipDraftSave) {
       saveCurrentDraft();
     }
@@ -590,6 +594,8 @@ function TaskSplitModalInner({
             jobRoleOpts,
           );
           setItems(norm);
+          setYxPreviewState({});
+          setFieldMdMode({});
           setComposerExpanded(false);
         }
         if (Array.isArray(job.history) && job.history.length > 0) {
@@ -1178,6 +1184,8 @@ function TaskSplitModalInner({
                 activeRoleOptions,
               ),
             );
+            setYxPreviewState({});
+            setFieldMdMode({});
             setComposerExpanded(false);
           }
           if (Array.isArray(job.history) && job.history.length > 0) {
@@ -1198,8 +1206,10 @@ function TaskSplitModalInner({
           }
           if (job.error) setBannerMsg(job.error);
           else if (job.notice) setBannerMsg(job.notice);
+          if (job.status === 'ready') {
+            setExtraPrompt('');
+          }
         }
-        setExtraPrompt('');
         setLoading(false);
       }
     } catch (e) {
@@ -1212,6 +1222,7 @@ function TaskSplitModalInner({
 
   const handleCancelJob = async () => {
     if (!task || cancelling) return;
+    seqRef.current++;
     setCancelling(true);
     try {
       const res = await callRpc<{ job?: SplitJob; jobs?: SplitJobSummary[] }>('mobile.cancelSplitJob', { taskId: task.id });
@@ -1537,9 +1548,28 @@ function TaskSplitModalInner({
     );
   });
 
-  const filteredMembers = memberSearch.trim()
-    ? members.filter(m => m.name.toLowerCase().includes(memberSearch.trim().toLowerCase()))
-    : members;
+  const filteredMembers = useMemo(() => {
+    const q = memberSearch.trim();
+    if (!q) return members;
+    const respByKey = new Map<string, string>();
+    activeMemberProfiles.forEach(mp => {
+      if (mp.id) respByKey.set(mp.id.trim().toLowerCase(), mp.responsibility || '');
+      if (mp.name) respByKey.set(mp.name.trim().toLowerCase(), mp.responsibility || '');
+    });
+    return members
+      .map(m => ({
+        m,
+        score: fuzzyMatchMemberScore(
+          q,
+          m.name,
+          respByKey.get(m.id.trim().toLowerCase()) || respByKey.get(m.name.trim().toLowerCase()) || '',
+          m.id,
+        ),
+      }))
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map(x => x.m);
+  }, [members, memberSearch, activeMemberProfiles]);
 
   return (
     <OverlayPortal
@@ -1977,8 +2007,8 @@ function TaskSplitModalInner({
                 </View>
               )}
 
-              {/* Composer Card (auto-collapses once results arrive so subtasks fill viewport) */}
-              {hasResults && !composerExpanded && !effectiveLoading ? (
+              {/* Composer Card (collapses once results arrive OR while actively loading so Stop button stays above the fold) */}
+              {(hasResults || effectiveLoading) && !composerExpanded ? (
                 <Pressable
                   onPress={() => {
                     Haptics.selectionAsync().catch(() => {});
@@ -2784,7 +2814,7 @@ function TaskSplitModalInner({
                         size="sm"
                         label="不拆并转派"
                         disabled={effectiveLoading || applying}
-                        onPress={() => void handleHandoffWithoutSplit(singleColleagueId, singleColleagueName, '')}
+                        onPress={openHandoffSheet}
                       />
                     </View>
                   )}
@@ -2809,7 +2839,7 @@ function TaskSplitModalInner({
                         : '可并行';
                     const yxPrev = yxPreviewState[idx] || { open: false, tab: 'preview' as const };
                     const isCustomYx = Boolean(String(it.yunxiaoDescription || '').trim());
-                    const effectiveYxMd = getEffectiveYunxiaoSubtaskDesc(task, it);
+                    const effectiveYxMd = yxPrev.open ? getEffectiveYunxiaoSubtaskDesc(task, it) : '';
 
                     return (
                       <GlassSurface
@@ -3132,7 +3162,7 @@ function TaskSplitModalInner({
                                 paddingHorizontal: 8,
                                 paddingVertical: 5,
                                 borderRadius: 7,
-                                backgroundColor: 'rgba(16, 185, 129, 0.09)',
+                                backgroundColor: theme.okSoft,
                                 borderLeftWidth: 2,
                                 borderLeftColor: theme.ok,
                               }}
@@ -3142,7 +3172,7 @@ function TaskSplitModalInner({
                                   paddingHorizontal: 5,
                                   paddingVertical: 1.5,
                                   borderRadius: 999,
-                                  backgroundColor: 'rgba(16, 185, 129, 0.16)',
+                                  backgroundColor: theme.okBorder,
                                 }}
                               >
                                 <Text style={{ color: theme.ok, fontSize: 10, fontWeight: '600' }}>
@@ -4090,9 +4120,13 @@ function TaskSplitModalInner({
               </ScrollView>
             )}
             {picker?.kind === 'handoff' && (() => {
-              const q = handoffSearch.trim().toLowerCase();
+              const q = handoffSearch.trim();
               const filtered = q
-                ? handoffCandidates.filter(c => `${c.name} ${c.hint}`.toLowerCase().includes(q))
+                ? handoffCandidates
+                    .map(c => ({ c, score: fuzzyMatchMemberScore(q, c.name, c.hint, c.id) }))
+                    .filter(x => x.score > 0)
+                    .sort((a, b) => b.score - a.score)
+                    .map(x => x.c)
                 : handoffCandidates;
               const selIdLow = handoffAssigneeId.trim().toLowerCase();
               const selNameLow = handoffAssigneeName.trim().toLowerCase();
@@ -4308,11 +4342,11 @@ function TaskSplitModalInner({
             )}
 
             {picker?.kind === 'role' && (
-              <ScrollView style={{ maxHeight: 340 }}>
+              <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
                 <View style={{ gap: 8, paddingBottom: 12 }}>
                   {activeRoleOptions.map(r => {
                     const active = items[picker.idx]?.role === r.value;
-                    const dotColor = splitRoleToneColor(r.tone);
+                    const dotColor = splitRoleToneColor(r.tone, theme.mode);
                     return (
                       <Pressable
                         key={r.value}
@@ -4363,7 +4397,7 @@ function TaskSplitModalInner({
               const curIt = items[picker.idx];
               const curRole = String(curIt?.role || '').toLowerCase();
               const curRoleMeta = splitRoleMeta(curRole, activeRoleOptions);
-              const roleDotColor = splitRoleToneColor(curRoleMeta.tone);
+              const roleDotColor = splitRoleToneColor(curRoleMeta.tone, theme.mode);
               const roleMatchedMembers: Array<{ m: TaskMemberOption; resp: string }> = [];
               const roleMemberIds = new Set<string>();
               if (curRole) {

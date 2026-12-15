@@ -5,6 +5,7 @@ import {
   collectSplitRepoCandidates,
   computeSplitFooterStats,
   formatSplitDepOptionLabel,
+  fuzzyMatchMemberScore,
   getSplitTypesForCat,
   normalizeApplySplitItems,
   normalizeProposalItems,
@@ -265,4 +266,19 @@ test('computeSplitFooterStats places cycle and unassigned warnings ahead of coun
   assert.equal(stats.hasCycle, true);
   assert.equal(stats.unassignedOtherCount, 1);
   assert.equal(stats.summaryHint.startsWith('⚠ 存在循环依赖 · ⚠ 1 条待选负责人'), true);
+});
+
+test('fuzzyMatchMemberScore ranks exact > prefix > substring > multi-token > subsequence', () => {
+  const exact = fuzzyMatchMemberScore('梁子实', '梁子实', '前端开发');
+  const prefix = fuzzyMatchMemberScore('梁子', '梁子实', '前端开发');
+  const sub = fuzzyMatchMemberScore('子实', '梁子实', '前端开发');
+  const fieldHit = fuzzyMatchMemberScore('前端', '梁子实', '前端开发');
+  const multi = fuzzyMatchMemberScore('梁 前端', '梁子实', '前端开发');
+  const cnSubseq = fuzzyMatchMemberScore('梁实', '梁子实', '前端开发');
+  const asciiSubseq = fuzzyMatchMemberScore('hgj', '黄国俊', 'huangguojun', '后端');
+  const miss = fuzzyMatchMemberScore('不存在', '梁子实', '前端开发');
+
+  assert.ok(exact > prefix && prefix > sub && sub > fieldHit && fieldHit > multi && multi > cnSubseq && cnSubseq > 0);
+  assert.ok(asciiSubseq > 0, 'ASCII subsequence should match romanized username');
+  assert.equal(miss, 0);
 });

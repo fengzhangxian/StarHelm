@@ -185,6 +185,32 @@ __es.onmessage = (e) => {
 		broadcast("state:changed", nil)
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("/e2e/seed-split-tasks", func(w http.ResponseWriter, r *http.Request) {
+		now := time.Now().UTC()
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_yx_split_1", Source: domain.SourceYunxiao, ExternalID: "WTFP-2041",
+			SourceLabel: "云效 · WTFP-2041", SourceURL: "https://devops.aliyun.com/projex/project/oona/workitem/WTFP-2041",
+			SourceProject: "APP & Darwin", Title: "【后台】话题数据下钻帖子列表并新增按热度/状态筛选",
+			Description: "支持运营从话题数据看板点击话题直接跳转到对应帖子明细页，支持按发布状态、曝光热度区间、标签筛选，并导出明细 CSV。",
+			Status: domain.StatusInbox, CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-5 * time.Minute),
+		})
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_yx_split_2", Source: domain.SourceYunxiao, ExternalID: "WTFP-2042",
+			SourceLabel: "云效 · WTFP-2042", SourceURL: "https://devops.aliyun.com/projex/project/oona/workitem/WTFP-2042",
+			SourceProject: "APP & Darwin", Title: "【服务端】话题下钻帖子查询接口补充索引与慢查询治理",
+			Description: "配合后台话题下钻需求，补充 topic_post_rel 联合索引并限制单次查询上限，防止大话题拖慢 RDS。",
+			Status: domain.StatusInbox, CreatedAt: now.Add(-90 * time.Minute), UpdatedAt: now.Add(-10 * time.Minute),
+		})
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_dt_split_3", Source: domain.SourceDingTalkDida, ExternalID: "dt_9001",
+			SourceLabel: "钉钉 · 产品沟通群", SourceProject: "APP & Darwin",
+			Title: "社区贴纸原图访问鉴权超时偶发 502 排查",
+			Description: "测试反馈弱网下打开贴纸详情页原图偶发 502，需要核查网关超时配置与对象存储签名缓存。",
+			Status: domain.StatusInbox, CreatedAt: now.Add(-30 * time.Minute), UpdatedAt: now.Add(-2 * time.Minute),
+		})
+		broadcast("state:changed", nil)
+		w.WriteHeader(http.StatusOK)
+	})
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()

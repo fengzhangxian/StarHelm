@@ -141,7 +141,7 @@ export const SplitRolesSheet = React.memo(function SplitRolesSheet({
       >
         <View style={{ gap: 8, paddingBottom: 8 }}>
           {draft.map((dr, rIdx) => {
-            const dotColor = splitRoleToneColor(dr.tone);
+            const dotColor = splitRoleToneColor(dr.tone, theme.mode);
             const paletteOpen = toneOpenKey === dr._key;
             return (
               <View
@@ -253,7 +253,7 @@ export const SplitRolesSheet = React.memo(function SplitRolesSheet({
                 {paletteOpen && (
                   <View style={styles.paletteRow}>
                     {SPLIT_ROLE_TONES.map(tn => {
-                      const c = splitRoleToneColor(tn);
+                      const c = splitRoleToneColor(tn, theme.mode);
                       const active = (dr.tone || 'other') === tn;
                       return (
                         <Pressable

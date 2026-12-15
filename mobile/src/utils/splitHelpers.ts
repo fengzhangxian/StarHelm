@@ -496,6 +496,45 @@ export function resolveSplitTypeForCat(
     : { id: '', name: want === 'Req' ? '需求' : want === 'Bug' ? '缺陷' : '任务' };
 }
 
+/**
+ * Ranks fuzzy matches (exact > prefix > substring > multi-token > ordered subsequence like "梁实"->"梁子实" / "hgj"->"huangguojun").
+ * Returns 0 when unmatched; higher score means stronger match.
+ */
+export function fuzzyMatchMemberScore(query: string, ...fields: Array<string | undefined | null>): number {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return 1;
+  const hay = fields
+    .map(f => String(f || '').trim().toLowerCase())
+    .filter(Boolean)
+    .join(' ');
+  if (!hay) return 0;
+  const primary = String(fields[0] || '').trim().toLowerCase();
+  if (primary === q) return 100;
+  if (primary.startsWith(q)) return 90;
+  if (primary.includes(q)) return 80;
+  if (hay.includes(q)) return 70;
+
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.length > 1 && tokens.every(tok => hay.includes(tok))) {
+    return 60;
+  }
+
+  // Ordered subsequence match on primary name (then combined fields)
+  const isSubseq = (needle: string, target: string): boolean => {
+    let ni = 0;
+    for (let ti = 0; ti < target.length && ni < needle.length; ti++) {
+      if (target[ti] === needle[ni]) ni++;
+    }
+    return ni === needle.length;
+  };
+  const compactQ = q.replace(/\s+/g, '');
+  if (compactQ.length >= 2) {
+    if (isSubseq(compactQ, primary)) return 50;
+    if (isSubseq(compactQ, hay)) return 40;
+  }
+  return 0;
+}
+
 export function normalizeApplySplitItems(
   items: SubtaskSplitItem[],
   proposal: SubtaskSplitProposal | null,

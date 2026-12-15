@@ -207,6 +207,9 @@
     splitMembersSearch: '',
     splitMembersRoleFilter: 'all',
     splitMembersIncompleteIdx: -1,
+    splitMembersRolesOpenIdx: -1,
+    splitRefineChipsOpen: false,
+    splitWbCompactOrigOpen: false,
     splitHandoffOpen: false,
     splitHandoffAssigneeId: '',
     splitHandoffAssigneeName: '',
@@ -2393,9 +2396,9 @@
     const curTaskForLbl = getTaskById(S.splitTaskId);
     const yxUnitLbl = curTaskForLbl?.source === 'yunxiao' ? '云效子单' : '云效单';
     const parts = [];
-    if (yxPlanCount > 0) parts.push(`建 ${yxPlanCount} 条${yxUnitLbl}`);
-    if (localPlanCount > 0) parts.push(`${localPlanCount} 条进我的待办`);
-    if (collabOnlyCount > 0) parts.push(`${collabOnlyCount} 条仅作协作追踪`);
+    if (yxPlanCount > 0) parts.push(`${yxPlanCount} 条${yxUnitLbl}`);
+    if (localPlanCount > 0) parts.push(`${localPlanCount} 条进待办`);
+    if (collabOnlyCount > 0) parts.push(yxPlanCount === collabOnlyCount ? '仅协作追踪' : `${collabOnlyCount} 条协作追踪`);
     if (unassignedOtherCount > 0) parts.push(`${unassignedOtherCount} 条待指定负责人`);
     if (hasCycle) parts.push(`存在循环依赖`);
     return { validCount: valid.length, yxPlanCount, localPlanCount, collabOnlyCount, unassignedOtherCount, hasCycle, cycleSet, summaryHint: parts.join(' · ') };
@@ -2656,21 +2659,49 @@
     }
     const selId = String(S.splitHandoffAssigneeId || '').trim().toLowerCase();
     const selName = String(S.splitHandoffAssigneeName || '').trim().toLowerCase();
-    return filtered.map(c => {
+    const profileCands = filtered.filter(c => c.isProfile);
+    const otherCands = filtered.filter(c => !c.isProfile);
+    const renderItem = c => {
       const isSel = (selId && c.id && c.id.toLowerCase() === selId) || (!selId && selName && c.name.toLowerCase() === selName);
       return `<button type="button" class="sm-split-handoff-item${isSel ? ' is-selected' : ''}" data-sm-split-handoff-pick="1" data-sm-handoff-id="${esc(c.id)}" data-sm-handoff-name="${esc(c.name)}">
         <span class="sm-split-handoff-item-top">
           <strong>${esc(c.name)}</strong>
-          ${c.isProfile ? '<span class="sm-split-handoff-tag">分工成员</span>' : ''}
         </span>
         ${c.hint ? `<span class="sm-split-handoff-hint">${esc(c.hint)}</span>` : ''}
       </button>`;
-    }).join('');
+    };
+    const chunks = [];
+    if (profileCands.length > 0) {
+      chunks.push(`<div class="sm-split-handoff-sec-lbl">已配置分工 · ${profileCands.length}</div>`);
+      chunks.push(profileCands.map(renderItem).join(''));
+    }
+    if (otherCands.length > 0) {
+      if (profileCands.length > 0) chunks.push(`<div class="sm-split-handoff-sec-lbl">云效项目成员 · ${otherCands.length}</div>`);
+      chunks.push(otherCands.map(renderItem).join(''));
+    }
+    return chunks.join('');
+  }
+
+  function positionSplitHandoffPopover() {
+    const pop = $('#smSplitHandoffPop');
+    if (!pop) return;
+    const trigger = document.querySelector('[data-sm-split-handoff-toggle]');
+    if (!trigger) return;
+    const tr = trigger.getBoundingClientRect();
+    const vw = window.innerWidth || 1440;
+    const vh = window.innerHeight || 900;
+    const popW = Math.min(360, vw - 24);
+    pop.style.width = `${popW}px`;
+    let left = Math.round(tr.left + tr.width / 2 - popW / 2);
+    left = Math.max(12, Math.min(left, vw - popW - 12));
+    const bottom = Math.max(12, Math.round(vh - tr.top + 8));
+    pop.style.left = `${left}px`;
+    pop.style.right = 'auto';
+    pop.style.bottom = `${bottom}px`;
   }
 
   function renderSplitHandoffPopoverHtml(closeAfter) {
     if (!S.splitHandoffOpen) return '';
-    const cands = buildSplitHandoffCandidates();
     const selName = String(S.splitHandoffAssigneeName || '').trim();
     const selId = String(S.splitHandoffAssigneeId || '').trim();
     const canConfirm = Boolean(selId || selName);
@@ -2680,8 +2711,9 @@
           <strong>不拆并转派原单</strong>
           <button type="button" class="icon-btn" data-sm-split-handoff-close="1" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
-        ${cands.length > 5 ? `<input type="text" class="native-input sm-split-handoff-search" data-sm-split-handoff-search="1" value="${esc(S.splitHandoffSearch || '')}" placeholder="搜索成员姓名或分工…" />` : ''}
+        <input type="text" class="native-input sm-split-handoff-search" data-sm-split-handoff-search="1" value="${esc(S.splitHandoffSearch || '')}" placeholder="搜索成员姓名或分工…（↑↓ 选择）" />
         <div class="sm-split-handoff-list" id="smSplitHandoffList">${renderSplitHandoffListInnerHtml()}</div>
+        <div class="sm-split-handoff-sep"></div>
         <input type="text" class="native-input sm-split-handoff-note" data-sm-split-handoff-note="1" value="${esc(S.splitHandoffNote || '')}" placeholder="附言（可选，同步写入云效评论）" />
         <div class="sm-split-handoff-ft">
           <button type="button" class="btn sm-mini-btn" data-sm-split-handoff-close="1">取消</button>
@@ -2695,9 +2727,10 @@
     const isPrompt = el.matches('[data-sm-split-extra-prompt]');
     const isAcc = el.dataset.smSplitField === 'acceptance';
     const isYxDesc = el.dataset.smSplitField === 'yunxiaoDescription';
+    const isInlinePrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-inline'));
     const isCompactPrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-compact'));
-    const minH = isPrompt ? (isCompactPrompt ? 48 : 64) : (isAcc ? 46 : (isYxDesc ? 120 : 76));
-    const maxH = isPrompt ? 220 : (isAcc ? 160 : (isYxDesc ? 360 : 240));
+    const minH = isPrompt ? (isInlinePrompt ? 32 : (isCompactPrompt ? 44 : 62)) : (isAcc ? 46 : (isYxDesc ? 120 : 76));
+    const maxH = isPrompt ? (isInlinePrompt ? 140 : 220) : (isAcc ? 160 : (isYxDesc ? 360 : 240));
     el.style.height = 'auto';
     const sh = el.scrollHeight || minH;
     const nextH = Math.max(minH, Math.min(sh + 2, maxH));
@@ -2722,15 +2755,19 @@
       if (did) usedKeys.add(did);
       if (dnm) usedKeys.add(dnm);
     }
+    const serviceAccountRe = /^(dns|oss|bot|admin|system|noreply|test|yinta-website-|ci-|cd-|deploy)/i;
     const availMembers = (members || []).filter(m => {
       if (!m || (!m.id && !m.name)) return false;
       const mid = String(m.id || '').trim().toLowerCase();
       const mnm = String(m.name || '').trim().toLowerCase();
       if ((mid && usedKeys.has(mid)) || (mnm && usedKeys.has(mnm))) return false;
-      if (!qLow) return true;
+      if (!qLow) {
+        if (serviceAccountRe.test(mnm)) return false;
+        return true;
+      }
       return mnm.includes(qLow) || mid.includes(qLow);
     });
-    const shownQuick = qLow ? availMembers : availMembers.slice(0, 12);
+    const shownQuick = qLow ? availMembers.slice(0, 12) : [];
     const exactAvailHit = qLow && availMembers.some(m => String(m.name || '').trim().toLowerCase() === qLow);
     const alreadyInDraft = qLow && usedKeys.has(qLow);
     const roleCounts = new Map();
@@ -2758,8 +2795,8 @@
     return `
       ${(shownQuick.length > 0 || (q && !exactAvailHit && !alreadyInDraft)) ? `
       <div class="sm-split-member-quick-bar">
+        <span class="sm-muted" style="font-size:11px;flex-shrink:0">快速添加：</span>
         ${shownQuick.map(m => `<button type="button" class="sm-split-member-quick-chip" data-sm-split-member-quick="${esc(m.id || '')}" data-sm-split-member-qname="${esc(m.name || m.id || '')}">+ ${esc(m.name || m.id)}</button>`).join('')}
-        ${!qLow && availMembers.length > 12 ? `<span class="sm-muted" style="font-size:11px">还有 ${availMembers.length - 12} 人，输入姓名搜索</span>` : ''}
         ${q && !exactAvailHit && !alreadyInDraft ? `<button type="button" class="sm-split-member-quick-chip" data-sm-split-member-quick="" data-sm-split-member-qname="${esc(q)}">+ 手动添加「${esc(q)}」</button>` : ''}
       </div>` : ''}
       ${draftList.length >= 4 ? `
@@ -2769,17 +2806,21 @@
       </div>` : ''}
       <div class="sm-split-members-mgr-list is-modal-grid">
         ${visibleIndexed.length === 0
-          ? `<div class="sm-muted sm-split-members-empty">${draftList.length === 0 ? '暂无成员分工，可从上方云效成员快速添加或点击右上角「+ 手动添加」' : '无匹配成员'}</div>`
+          ? `<div class="sm-muted sm-split-members-empty">${draftList.length === 0 ? '暂无成员分工，在上方搜索框输入姓名快速添加，或点击右上角「+ 手动添加」' : '无匹配成员'}</div>`
           : visibleIndexed.map(({ mp, mIdx }) => {
               const roleSet = new Set((mp.roles || []).map(x => String(x).toLowerCase()));
               const isBound = Boolean(String(mp.id || '').trim());
               const matchYx = !isBound && mp.name ? yxByName.get(String(mp.name).trim().toLowerCase()) : null;
               const incomplete = S.splitMembersIncompleteIdx === mIdx;
+              const rolesExpanded = S.splitMembersRolesOpenIdx === mIdx || roleSet.size === 0;
+              const visibleRoles = rolesExpanded
+                ? activeRoleOptions
+                : activeRoleOptions.filter(r => roleSet.has(r.value));
               return `
             <div class="sm-split-member-card${incomplete ? ' is-incomplete' : ''}" data-sm-split-member-card="${mIdx}">
               <div class="sm-split-member-card-hd">
                 <div class="sm-split-member-name-wrap">
-                  <input type="text" class="native-input sm-split-member-name-inp" data-sm-split-member-name="${mIdx}" value="${esc(mp.name || '')}" placeholder="成员姓名" maxlength="32" />
+                  <input type="text" class="native-input sm-split-member-name-inp" style="width:${Math.min(132, Math.max(52, String(mp.name || '').length * 14 + 20))}px" data-sm-split-member-name="${mIdx}" value="${esc(mp.name || '')}" placeholder="成员姓名" maxlength="32" />
                   ${isBound
                     ? `<span class="sm-split-mem-badge is-bound" title="已关联云效账号">云效</span>`
                     : (matchYx
@@ -2789,9 +2830,10 @@
                 <button type="button" class="icon-btn sm-split-member-del-btn" data-sm-split-member-del="${mIdx}" title="移除">✕</button>
               </div>
               <div class="sm-split-member-role-tags">
-                ${activeRoleOptions.map(r => `<button type="button" class="sm-split-role-chip is-compact is-tone-${esc(r.tone)}${roleSet.has(r.value) ? ' active' : ''}" data-sm-split-member-role="${mIdx}:${esc(r.value)}"><i class="sm-split-role-dot is-tone-${esc(r.tone)}"></i><span>${esc(r.label)}</span></button>`).join('')}
+                ${visibleRoles.map(r => `<button type="button" class="sm-split-role-chip is-compact is-tone-${esc(r.tone)}${roleSet.has(r.value) ? ' active' : ''}" data-sm-split-member-role="${mIdx}:${esc(r.value)}"><i class="sm-split-role-dot is-tone-${esc(r.tone)}"></i><span>${esc(r.label)}</span></button>`).join('')}
+                ${roleSet.size > 0 ? `<button type="button" class="sm-split-member-role-add-btn${rolesExpanded ? ' active' : ''}" data-sm-split-member-roles-expand="${mIdx}" title="${rolesExpanded ? '收起未选端' : '调整所属端'}">${rolesExpanded ? '完成' : '+ 端'}</button>` : ''}
               </div>
-              <textarea class="native-ta sm-split-member-resp-ta" rows="3" data-sm-split-member-resp="${mIdx}" placeholder="负责的模块、服务或接口范围（支持换行，如：OONA 社区内容、模板发布、相似款推荐接口）" maxlength="400">${esc(mp.responsibility || '')}</textarea>
+              <textarea class="native-ta sm-split-member-resp-ta" rows="2" data-sm-split-member-resp="${mIdx}" placeholder="负责的模块、服务或接口范围（如：OONA 社区内容、模板发布、相似款推荐接口）" maxlength="400">${esc(mp.responsibility || '')}</textarea>
             </div>`;
             }).join('')}
       </div>`;
@@ -2800,6 +2842,7 @@
   function closeSplitMembersModal() {
     S.splitMembersOpen = false;
     S.splitMembersIncompleteIdx = -1;
+    S.splitMembersRolesOpenIdx = -1;
     closeModal($('#splitMembersModal'));
   }
 
@@ -2905,9 +2948,9 @@
     const curModels = getSplitModelsForStation(S.splitStation || '', S.splitSubAgent || '');
     const showEffort = splitStationSupportsEffort(S.splitStation || '', S.splitSubAgent || '');
 
-    const syncMetaParts = [`成员 ${members.length} 人`];
-    if (prop?.syncedCommentCount > 0) syncMetaParts.push(`已同步 ${prop.syncedCommentCount} 条评论`);
-    if (prop?.historyMatchCount > 0) syncMetaParts.push(`参考 ${prop.historyMatchCount} 条历史拆单`);
+    const syncMetaParts = [`${members.length}人`];
+    if (prop?.syncedCommentCount > 0) syncMetaParts.push(`${prop.syncedCommentCount}评论`);
+    if (prop?.historyMatchCount > 0) syncMetaParts.push(`参考${prop.historyMatchCount}史`);
     const isNonYxTask = t?.source !== 'yunxiao';
     const showYxProjSelect = canYX && yxProjects.length > 0 && (isNonYxTask || yxProjects.length > 1);
     const yxProjCtrlHtml = showYxProjSelect
@@ -2916,8 +2959,8 @@
         </select>`
       : `<strong>${esc(prop?.yunxiaoProjectName || t?.sourceProject || '默认项目')}</strong>`;
     const yxSprintBulkHtml = canYX && yxSprints.length > 0
-      ? `<span class="sm-split-yx-proj-grp">默认迭代：<select class="native-sel sm-split-yx-proj-sel" data-sm-split-yx-sprint-all="1"${isJobBusy || S.splitPreparing ? ' disabled' : ''} title="批量设置所有子单的默认迭代">
-          <option value="">不指定迭代</option>
+      ? `<span class="sm-split-yx-proj-grp">迭代：<select class="native-sel sm-split-yx-proj-sel" data-sm-split-yx-sprint-all="1"${isJobBusy || S.splitPreparing ? ' disabled' : ''} title="批量设置所有子单的默认迭代">
+          <option value="">不指定</option>
           ${yxSprints.map(sp => `<option value="${esc(sp.id)}"${(S.splitDefaultSprintId || prop?.defaultSprintId || '') === sp.id ? ' selected' : ''}>${esc(formatSprintOptionLabel(sp))}</option>`).join('')}
         </select></span>`
       : '';
@@ -2925,9 +2968,9 @@
       ? S.splitMergedTaskIds
       : (Array.isArray(prop?.mergedTasks) ? prop.mergedTasks.map(m => m.id).filter(Boolean) : []);
     const mergedTasksHtml = mergedIds.length > 0
-      ? `<div class="sm-split-merged-bar">
+      ? `<div class="sm-split-merged-bar" title="合并拆单：确认拆分时将自动为关联任务归档标记">
           <span class="sm-badge-pill accent">合并拆单</span>
-          <span class="sm-muted" style="font-size:11.5px;flex-shrink:0">已合并 ${mergedIds.length} 条关联任务（确认拆分时自动归档标记）：</span>
+          <span class="sm-muted sm-split-merged-lbl">已合并 ${mergedIds.length} 条</span>
           <div class="sm-split-merged-chips">
             ${mergedIds.map(mid => {
               const mtk = getTaskById(mid) || (prop?.mergedTasks || []).find(x => x.id === mid);
@@ -2939,10 +2982,10 @@
       : '';
     const yxBanner = (canYX
       ? `<div class="sm-split-yx-bar">
-          <span class="sm-badge-pill ok">${isNonYxTask ? '可建云效单' : '云效同项目直连'}</span>
+          <span class="sm-badge-pill ok">${isNonYxTask ? '可建云效单' : '云效直连'}</span>
           ${S.splitPreparing ? '<span class="sm-badge-pill">同步中…</span>' : ''}
           <div class="sm-split-yx-meta">
-            <span class="sm-split-yx-proj-grp">目标项目：${yxProjCtrlHtml}</span>
+            <span class="sm-split-yx-proj-grp">项目：${yxProjCtrlHtml}</span>
             ${yxSprintBulkHtml}
             <span class="sm-split-yx-stats">${esc(syncMetaParts.join(' · '))}</span>
           </div>
@@ -3117,8 +3160,32 @@
     const membersDrawerHtml = '';
 
     const lockedItemCount = S.splitItems.filter(it => it.locked).length;
+    const useInlineRefineBar = hasResults && !isJobBusy && !S.splitConfigExpanded && !S.splitRulesOpen && !(S.splitFiles || []).length;
     const hideTopConfig = hasResults && !S.splitConfigExpanded;
-    const composerHtml = `
+    const quickRefineChipsHtml = hasResults && !isJobBusy ? `
+        <div class="sm-split-refine-chips${useInlineRefineBar && !S.splitRefineChipsOpen ? ' is-collapsible' : ''}" aria-label="快捷微调">
+          ${[
+            { lbl: '拆更细', text: '把粒度再拆细一些，拆清各子模块改动与验收边界' },
+            { lbl: '合并精简', text: '把同一人负责的耦合项合并精简，减少冗余子单' },
+            { lbl: '补验收要点', text: '为每条子任务补全可量化核验的验收标准与边界回归项' },
+            { lbl: '明确接口契约', text: '明确前后端/服务间的接口路径、出入参与兼容约束' },
+            { lbl: '重配负责人', text: '严格对照团队成员分工重新核对并调整每条子任务的负责人' },
+          ].map(ch => `<button type="button" class="sm-split-refine-chip" data-sm-split-quick-refine="${esc(ch.text)}">${esc(ch.lbl)}</button>`).join('')}
+        </div>` : '';
+    const composerHtml = useInlineRefineBar ? `
+      <div class="sm-split-composer is-compact is-inline${S.splitRefineChipsOpen ? ' is-chips-open' : ''}" data-sm-split-dropzone="1">
+        <input type="file" id="smSplitFilePicker" multiple style="display:none" />
+        <input type="file" id="smSplitItemFilePicker" multiple style="display:none" />
+        ${turnsBarHtml}
+        <div class="sm-split-refine-inline">
+          <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="1" data-sm-split-extra-prompt="1" placeholder="输入追问或微调（Ctrl+Enter）…">${esc(S.splitExtraPrompt || '')}</textarea>
+          <button type="button" class="btn sm-mini-btn${S.splitRefineChipsOpen ? ' active' : ''}" data-sm-split-toggle-chips="1" title="展开或收起快捷微调指令">快捷 ▾</button>
+          <button type="button" class="btn sm-mini-btn${S.splitMembersOpen ? ' active' : ''}" data-sm-split-toggle-members="1" title="配置具体成员负责的模块与职责">${activeMemberProfiles.length ? `<i class="s-dot ok" style="margin-right:3px"></i>` : ''}成员${activeMemberProfiles.length ? `(${activeMemberProfiles.length})` : ''}</button>
+          <button type="button" class="btn sm-tpl-enable-btn sm-mini-btn" data-sm-split-regen="ai">${SM_ICONS.spark}<span>${lockedItemCount > 0 ? `追问 (保${lockedItemCount})` : '追问调整'}</span></button>
+          <button type="button" class="btn sm-mini-btn" data-sm-split-toggle-cfg="1" title="展开附件、规则、模型、重拆等高级参数">更多 ▾</button>
+        </div>
+        ${quickRefineChipsHtml}
+      </div>` : `
       <div class="sm-split-composer${hasResults ? ' is-compact' : ''}" data-sm-split-dropzone="1">
         ${hideTopConfig ? `
         <div class="sm-split-compact-cfg">
@@ -3129,13 +3196,17 @@
           </div>
         </div>` : `
         ${isReqMode ? `
-        <div class="sm-split-roles-row">
-          <span class="sm-split-ctrl-lbl">锁定端</span>
+        <div class="sm-split-roles-row is-stacked">
+          <div class="sm-split-roles-hd">
+            <span class="sm-split-ctrl-lbl">锁定端</span>
+            <div style="display:flex;align-items:center;gap:6px">
+              ${lockedSet.size > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-lock-clear="1"${isJobBusy ? ' disabled' : ''}>自动判断</button>` : ''}
+              <button type="button" class="sm-split-role-chip is-manage${S.splitRolesManageOpen ? ' active' : ''}" data-sm-split-manage-roles="1" title="自定义或排序拆单端"${isJobBusy ? ' disabled' : ''}>⚙ 管理端</button>
+            </div>
+          </div>
           <div class="sm-split-role-chips">
             ${activeRoleOptions.map(r => `
               <button type="button" class="sm-split-role-chip is-tone-${esc(r.tone)}${lockedSet.has(r.value) ? ' active' : ''}" data-sm-split-lock-role="${esc(r.value)}"${isJobBusy ? ' disabled' : ''}><i class="sm-split-role-dot is-tone-${esc(r.tone)}"></i><span>${esc(r.label)}</span></button>`).join('')}
-            <button type="button" class="sm-split-role-chip is-manage${S.splitRolesManageOpen ? ' active' : ''}" data-sm-split-manage-roles="1" title="管理拆单端"${isJobBusy ? ' disabled' : ''}>管理</button>
-            ${lockedSet.size > 0 ? `<button type="button" class="sm-split-role-clear" data-sm-split-lock-clear="1"${isJobBusy ? ' disabled' : ''}>自动判断</button>` : ''}
           </div>
         </div>
         ${rolesDrawerHtml}` : ''}
@@ -3183,7 +3254,8 @@
         </div>`}
         ${!hideTopConfig ? repoPickerHtml : ''}
         ${turnsBarHtml}
-        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="${hasResults ? '2' : '3'}" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入追问或调整意见（Enter 换行，Ctrl+Enter 发送）' : '补充拆单要求、接口约定或范围边界（支持 Ctrl+V 粘贴截图或拖入文件，Enter 换行，Ctrl+Enter 执行）'}"${isJobBusy ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
+        <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="${hasResults ? '2' : '3'}" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入追问或微调意见（Ctrl+Enter 执行）…' : '补充拆单要求、接口约定或范围边界（Ctrl+Enter 执行）…'}"${isJobBusy ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
+        ${quickRefineChipsHtml}
         ${filesHtml}
         ${rulesDrawerHtml}
         ${membersDrawerHtml}
@@ -3261,7 +3333,7 @@
         : '';
       resultsHtml = `
         ${splitErrBanner}
-        ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted">(${esc((prop.engine || 'AI') + inspectedTag)})</span></div>` : ''}
+        ${prop?.rationale ? `<div class="sm-split-rationale-card"><strong>拆解思路：</strong>${mdInline(prop.rationale, S.splitTaskId, { plain: true })} <span class="sm-muted sm-split-rationale-eng">(${esc(String(prop.engine || 'AI').replace(/^AI\s*助手\s*\((?:云端\s*·\s*)?([^)]+)\)$/, '$1') + inspectedTag)})</span></div>` : ''}
         ${auditWarningsHtml}
         ${selfOnlyBanner}
         <div class="sm-split-list">
@@ -3285,34 +3357,43 @@
             const curVerifierId = it.verifierId || '';
             const extraParamCount = (curVersionId ? 1 : 0) + (curParticipantIds.length ? 1 : 0) + (curTrackerIds.length ? 1 : 0) + (curVerifierId ? 1 : 0);
             const showExtraDrawer = Boolean(it._yxExtraOpen);
+            const curSprintObj = yxSprints.find(sp => sp.id === curSprintId);
+            const yxCatShort = curCat === 'Req' ? '需求' : (curCat === 'Bug' ? '缺陷' : '任务');
+            const yxTypeShort = resolvedWt?.name && resolvedWt.name !== yxCatShort ? resolvedWt.name : yxCatShort;
+            const yxSummaryParts = [yxTypeShort];
+            if (curSprintObj?.name) yxSummaryParts.push(curSprintObj.name);
+            if (extraParamCount > 0) yxSummaryParts.push(`+${extraParamCount}`);
             return `
             <div class="sm-split-item is-role-${rm.tone}${it.locked ? ' is-locked' : ''}" data-sm-split-row="${idx}">
-              <div class="sm-split-row-top">
+              <div class="sm-split-card-meta">
                 <span class="sm-badge-pill accent">#${idx + 1}</span>
                 ${isReqMode ? `
                 <select class="native-sel sm-split-role-sel" data-sm-split-field="role" data-sm-split-idx="${idx}" title="选择职能角色">
                   ${activeRoleOptions.map(r => `<option value="${esc(r.value)}"${rm.value === r.value ? ' selected' : ''}>${esc(r.label)}</option>`).join('')}
                   ${!activeRoleOptions.some(r => r.value === rm.value) ? `<option value="${esc(rm.value)}" selected>${esc(it.roleLabel || rm.label)}</option>` : ''}
                 </select>` : ''}
-                <input class="native-input sm-split-title-inp" data-sm-split-field="title" data-sm-split-idx="${idx}" value="${esc(it.title || '')}" placeholder="子任务标题" />
                 ${!showCollabRow ? `
-                <select class="native-sel sm-split-dep-sel${warnCycle ? ' is-warn' : ''}" style="height:28px;max-width:210px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
+                <select class="native-sel sm-split-dep-sel${warnCycle ? ' is-warn' : ''}" style="height:25px;max-width:210px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
                   <option value="-1"${Number(it.dependsOnIndex) < 0 ? ' selected' : ''}>无前置依赖</option>
                   ${S.splitItems.map((otherIt, j) => j === idx ? '' : `<option value="${j}"${Number(it.dependsOnIndex) === j ? ' selected' : ''}>${esc(formatSplitDepOptionLabel(otherIt, j, false))}</option>`).join('')}
                 </select>` : ''}
-                <button type="button" class="sm-split-lock-btn${it.locked ? ' is-locked' : ''}" data-sm-split-lock-item="${idx}" title="${it.locked ? '已锁定：重拆时原样保留（点击解锁）' : '锁定此条：重拆时原样保留不改写'}">${SM_ICONS.lock}</button>
-                ${totalRows > 1 ? `
-                <div class="sm-split-move-grp">
+                <div class="sm-split-card-acts">
+                  <button type="button" class="sm-split-lock-btn${it.locked ? ' is-locked' : ''}" data-sm-split-lock-item="${idx}" title="${it.locked ? '已锁定：重拆时原样保留（点击解锁）' : '锁定此条：重拆时原样保留不改写'}">${SM_ICONS.lock}</button>
+                  <button type="button" class="icon-btn sm-split-dup-btn" data-sm-split-dup="${idx}" title="复制一条子任务">⧉</button>
+                  ${totalRows > 1 ? `
                   <button type="button" class="sm-split-move-btn" data-sm-split-move="up" data-sm-split-idx="${idx}" title="上移"${idx === 0 ? ' disabled' : ''}>↑</button>
-                  <button type="button" class="sm-split-move-btn" data-sm-split-move="down" data-sm-split-idx="${idx}" title="下移"${idx === totalRows - 1 ? ' disabled' : ''}>↓</button>
-                </div>` : ''}
-                <button type="button" class="icon-btn" data-sm-split-del="${idx}" title="删除该子任务">✕</button>
+                  <button type="button" class="sm-split-move-btn" data-sm-split-move="down" data-sm-split-idx="${idx}" title="下移"${idx === totalRows - 1 ? ' disabled' : ''}>↓</button>` : ''}
+                  <button type="button" class="icon-btn sm-split-del-btn" data-sm-split-del="${idx}" title="删除该子任务（可撤销）">✕</button>
+                </div>
+              </div>
+              <div class="sm-split-card-title-row">
+                <input class="native-input sm-split-title-inp" data-sm-split-field="title" data-sm-split-idx="${idx}" value="${esc(it.title || '')}" placeholder="子任务标题" />
               </div>
               ${showCollabRow ? `
               <div class="sm-split-collab-row">
                 <label class="sm-split-ctrl">
                   <span>负责人</span>
-                  <select class="native-sel${warnUnassigned ? ' is-warn' : ''}" style="height:25px;min-width:118px;max-width:190px;text-overflow:ellipsis;font-size:11.5px" data-searchable="1" data-search-placeholder="搜索负责人姓名…" data-sm-split-field="assigneeId" data-sm-split-idx="${idx}">
+                  <select class="native-sel${warnUnassigned ? ' is-warn' : ''}" style="height:25px;min-width:92px;max-width:140px;text-overflow:ellipsis;font-size:11.5px" data-searchable="1" data-search-placeholder="搜索负责人姓名…" data-sm-split-field="assigneeId" data-sm-split-idx="${idx}">
                     <option value="">${it.ownerScope === 'self' ? (prop?.currentUserName ? `${esc(prop.currentUserName)}（我）` : '默认自己') : '选择负责人'}</option>
                     ${!hasCurInList && curAssigneeId ? `<option value="${esc(curAssigneeId)}" selected>${esc(curAssigneeName || curAssigneeId)}</option>` : ''}
                     ${(() => {
@@ -3335,40 +3416,16 @@
                     })()}
                   </select>
                 </label>
-                ${canYX && it.createYunxiao ? `
-                <label class="sm-split-ctrl">
-                  <span>云效大类</span>
-                  <select class="native-sel" style="height:25px;min-width:86px;width:auto;font-size:11.5px" data-sm-split-field="workitemCategory" data-sm-split-idx="${idx}">
-                    <option value="Task"${curCat === 'Task' ? ' selected' : ''}>任务</option>
-                    <option value="Req"${curCat === 'Req' ? ' selected' : ''}>需求</option>
-                    <option value="Bug"${curCat === 'Bug' ? ' selected' : ''}>缺陷</option>
-                  </select>
-                </label>
-                ${catTypes.length > 0 ? `
-                <label class="sm-split-ctrl">
-                  <span>工作项类型</span>
-                  <select class="native-sel" style="height:25px;min-width:110px;width:auto;font-size:11.5px" data-sm-split-field="workitemTypeId" data-sm-split-idx="${idx}">
-                    ${catTypes.map(wt => `<option value="${esc(wt.id)}"${curWtId === wt.id ? ' selected' : ''}>${esc(wt.name)}</option>`).join('')}
-                  </select>
-                </label>` : ''}
-                ${yxSprints.length > 0 ? `
-                <label class="sm-split-ctrl">
-                  <span>迭代</span>
-                  <select class="native-sel" style="height:25px;min-width:118px;max-width:185px;width:auto;font-size:11.5px" data-sm-split-field="sprintId" data-sm-split-idx="${idx}">
-                    <option value="">不指定迭代</option>
-                    ${yxSprints.map(sp => `<option value="${esc(sp.id)}"${curSprintId === sp.id ? ' selected' : ''}>${esc(formatSprintOptionLabel(sp))}</option>`).join('')}
-                  </select>
-                </label>` : ''}` : ''}
                 <label class="sm-split-ctrl">
                   <span>依赖</span>
-                  <select class="native-sel sm-split-dep-sel${warnCycle ? ' is-warn' : ''}" style="height:25px;min-width:112px;max-width:190px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
+                  <select class="native-sel sm-split-dep-sel${warnCycle ? ' is-warn' : ''}" style="height:25px;min-width:86px;max-width:132px;font-size:11.5px" data-sm-split-field="dependsOnIndex" data-sm-split-idx="${idx}">
                     <option value="-1"${Number(it.dependsOnIndex) < 0 ? ' selected' : ''}>可并行</option>
                     ${S.splitItems.map((otherIt, j) => j === idx ? '' : `<option value="${j}"${Number(it.dependsOnIndex) === j ? ' selected' : ''}>${esc(formatSplitDepOptionLabel(otherIt, j, true))}</option>`).join('')}
                   </select>
                 </label>
                 ${canYX && it.createYunxiao ? `
-                <button type="button" class="sm-split-extra-toggle${showExtraDrawer || extraParamCount > 0 ? ' is-on' : ''}" data-sm-split-yx-extra="${idx}" title="设置版本、参与人、抄送、验证人等云效字段">
-                  <span>更多参数${extraParamCount > 0 ? ` (${extraParamCount})` : ''}</span><span>${showExtraDrawer ? '▴' : '▾'}</span>
+                <button type="button" class="sm-split-extra-toggle${showExtraDrawer || extraParamCount > 0 || curCat !== 'Task' ? ' is-on' : ''}" data-sm-split-yx-extra="${idx}" title="调整云效大类、工作项类型、迭代、版本、验证人、参与人等字段">
+                  <span>${esc(yxSummaryParts.join(' · '))}</span><span>${showExtraDrawer ? '▴' : '▾'}</span>
                 </button>` : ''}
                 <div class="sm-split-checks">
                   <label class="sm-split-chk${!canYX ? ' is-disabled' : ''}" title="${canYX ? (isNonYxTask ? '在所选云效项目中创建需求/缺陷/任务' : '在云效同项目创建子单并关联原需求') : '尚未连接云效'}">
@@ -3383,6 +3440,29 @@
               </div>
               ${canYX && it.createYunxiao && showExtraDrawer ? `
               <div class="sm-split-yx-extra-drawer">
+                <label class="sm-split-ctrl">
+                  <span>云效大类</span>
+                  <select class="native-sel" style="height:25px;min-width:80px;width:auto;font-size:11.5px" data-sm-split-field="workitemCategory" data-sm-split-idx="${idx}">
+                    <option value="Task"${curCat === 'Task' ? ' selected' : ''}>任务</option>
+                    <option value="Req"${curCat === 'Req' ? ' selected' : ''}>需求</option>
+                    <option value="Bug"${curCat === 'Bug' ? ' selected' : ''}>缺陷</option>
+                  </select>
+                </label>
+                ${catTypes.length > 0 ? `
+                <label class="sm-split-ctrl">
+                  <span>工作项类型</span>
+                  <select class="native-sel" style="height:25px;min-width:104px;width:auto;font-size:11.5px" data-sm-split-field="workitemTypeId" data-sm-split-idx="${idx}">
+                    ${catTypes.map(wt => `<option value="${esc(wt.id)}"${curWtId === wt.id ? ' selected' : ''}>${esc(wt.name)}</option>`).join('')}
+                  </select>
+                </label>` : ''}
+                ${yxSprints.length > 0 ? `
+                <label class="sm-split-ctrl">
+                  <span>迭代</span>
+                  <select class="native-sel" style="height:25px;min-width:112px;max-width:180px;width:auto;font-size:11.5px" data-sm-split-field="sprintId" data-sm-split-idx="${idx}">
+                    <option value="">不指定迭代</option>
+                    ${yxSprints.map(sp => `<option value="${esc(sp.id)}"${curSprintId === sp.id ? ' selected' : ''}>${esc(formatSprintOptionLabel(sp))}</option>`).join('')}
+                  </select>
+                </label>` : ''}
                 ${yxVersions.length > 0 ? `
                 <label class="sm-split-ctrl">
                   <span>版本</span>
@@ -3596,7 +3676,7 @@
             ? (t?.splitReviewed
                 ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1"${isJobBusy ? ' disabled' : ''} title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
                 : (!isSplitChild
-                    ? `${t?.source === 'yunxiao' ? `<button type="button" class="btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>不拆并转派</span></button>` : ''}<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，直接将原需求标记为「不拆」（用原单开发，可随时撤销）">${SM_ICONS.check}<span>不拆</span></button>`
+                    ? `${t?.source === 'yunxiao' ? `<button type="button" class="btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>转派原单 ▾</span></button>` : ''}<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单" data-sm-close-after="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，保留在自己名下用原单推进（可随时撤销）">${SM_ICONS.check}<span>不拆·自研</span></button>`
                     : ''))
             : ''}
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
@@ -3606,6 +3686,7 @@
 
     const bodyEl = box.querySelector('.modal-body');
     autoSizeAllSplitTextareas(bodyEl);
+    if (S.splitHandoffOpen) positionSplitHandoffPopover();
     box.querySelector('#smSplitFilePicker')?.addEventListener('change', async e => {
       const files = [...(e.target.files || [])];
       e.target.value = '';
@@ -3814,9 +3895,11 @@
 
   function isEditingSplitRightPane() {
     if ($('#shSelectPop')?.classList.contains('open')) return true;
+    if (S.splitHandoffOpen && $('#smSplitHandoffPop')) return true;
+    if ($('#splitMembersModal')?.classList.contains('open')) return true;
     const ae = document.activeElement;
     if (!ae) return false;
-    if (ae.closest?.('#shSelectPop')) return true;
+    if (ae.closest?.('#shSelectPop, #smSplitHandoffPop, #splitMembersModal')) return true;
     return Boolean((ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') && ae.closest?.('.sm-swb-right, #taskSplitModal'));
   }
 
@@ -3852,13 +3935,15 @@
       if (terminalNow && (transitionedFromBusy || activeJob.status === 'done' || (activeJob.status === 'ready' && !S.splitItems.length && !S.splitDrafts[S.splitTaskId]))) {
         callBackend('getSplitJob', { taskId: S.splitTaskId }).then(r => {
           if (r?.job && r.job.taskId === S.splitTaskId) {
+            if (isEditingSplitRightPane()) {
+              if (!S.splitDeferredJobByTask) S.splitDeferredJobByTask = Object.create(null);
+              S.splitDeferredJobByTask[r.job.taskId] = r.job;
+              S.splitPendingRemoteRefresh = true;
+              return;
+            }
             hydrateSplitStateFromFullJob(r.job);
             if (C()?.ui?.activePanel === 'split') {
-              if (isEditingSplitRightPane()) {
-                S.splitPendingRemoteRefresh = true;
-              } else {
-                renderSplitWorkbenchPanel($('#mainStage'), { panes: 'right' });
-              }
+              renderSplitWorkbenchPanel($('#mainStage'), { panes: 'right' });
             }
           }
         }).catch(() => {});
@@ -4623,7 +4708,7 @@
       rightPaneHtml = `
         <div class="sm-swb-right-hd">
           <div class="sm-swb-right-hd-l">
-            ${!S.splitWbShowOriginal ? `<button type="button" class="btn sm-mini-btn sm-swb-expand-btn" data-sm-swb-toggle-orig="1" title="展开原始需求描述栏">◧ 展开原需求</button>` : ''}
+            ${!S.splitWbShowOriginal ? `<button type="button" class="btn sm-mini-btn sm-swb-expand-btn" data-sm-swb-toggle-orig="1" title="展开原始需求描述栏">◧ 展开原需求</button>` : `<button type="button" class="btn sm-mini-btn sm-swb-compact-orig-btn${S.splitWbCompactOrigOpen ? ' active' : ''}" data-sm-swb-compact-orig="1" title="查看原需求详情与评论">◧ 原单详情</button>`}
             <div class="sm-split-mode-seg" role="tablist">
               <button type="button" class="${isReqMode ? 'active' : ''}" data-sm-split-mode="requirement"${isJobBusy ? ' disabled' : ''}>需求协作拆解</button>
               <button type="button" class="${!isReqMode ? 'active' : ''}" data-sm-split-mode="steps"${isJobBusy ? ' disabled' : ''}>本地步骤拆解</button>
@@ -4647,7 +4732,7 @@
               ? (curTask?.splitReviewed
                   ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.undo}<span>取消不拆</span></button>`
                   : (!isSplitChild
-                      ? `${curTask?.source === 'yunxiao' ? `<button type="button" class="btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>不拆并转派</span></button>` : ''}<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.check}<span>不拆</span></button>`
+                      ? `${curTask?.source === 'yunxiao' ? `<button type="button" class="btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>转派原单 ▾</span></button>` : ''}<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单"${isJobBusy ? ' disabled' : ''} title="不创建子任务，保留在自己名下用原单推进">${SM_ICONS.check}<span>不拆·自研</span></button>`
                       : ''))
               : ''}
             <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${isJobBusy || !stats.validCount ? ' disabled' : ''}>${curJob?.status === 'applying' ? '建单中…' : (stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`)}</button>
@@ -4770,6 +4855,7 @@
           const targetInput = rightSec.querySelector(`[data-sm-split-field="title"][data-sm-split-idx="${opts.focusIdx}"]`);
           targetInput?.focus();
         }
+        if (S.splitHandoffOpen) positionSplitHandoffPopover();
       }
       ensureSplitTickTimer();
       return;
@@ -7104,6 +7190,7 @@
     }
     const splitHandoffToggle = target.closest('[data-sm-split-handoff-toggle]');
     if (splitHandoffToggle) {
+      document.querySelectorAll('.toast').forEach(el => el.remove());
       if (S.splitHandoffOpen) {
         S.splitHandoffOpen = false;
       } else {
@@ -7121,7 +7208,11 @@
       }
       renderTaskSplitModal();
       if (S.splitHandoffOpen) {
-        setTimeout(() => document.querySelector('#smSplitHandoffPop input')?.focus(), 20);
+        positionSplitHandoffPopover();
+        setTimeout(() => {
+          positionSplitHandoffPopover();
+          document.querySelector('#smSplitHandoffPop input')?.focus();
+        }, 20);
       }
       return;
     }
@@ -7148,13 +7239,26 @@
       }
       return;
     }
-    const splitHandoffExec = target.closest('[data-sm-split-handoff-confirm], [data-sm-split-handoff-direct]');
+    const splitHandoffDirect = target.closest('[data-sm-split-handoff-direct]');
+    if (splitHandoffDirect) {
+      // Open the handoff popover pre-selected to the recommended colleague so the user confirms & optionally adds a note.
+      S.splitHandoffAssigneeId = String(splitHandoffDirect.dataset.smHandoffId || '');
+      S.splitHandoffAssigneeName = String(splitHandoffDirect.dataset.smHandoffName || '');
+      S.splitHandoffSearch = '';
+      S.splitHandoffOpen = true;
+      renderTaskSplitModal();
+      setTimeout(() => {
+        const noteEl = $('#smSplitHandoffPop [data-sm-split-handoff-note]');
+        if (noteEl) noteEl.focus();
+      }, 25);
+      return;
+    }
+    const splitHandoffExec = target.closest('[data-sm-split-handoff-confirm]');
     if (splitHandoffExec) {
       const tid = S.splitTaskId;
-      const isDirect = Boolean(splitHandoffExec.dataset.smSplitHandoffDirect);
-      const assigneeId = isDirect ? String(splitHandoffExec.dataset.smHandoffId || '') : String(S.splitHandoffAssigneeId || '');
-      const assigneeName = isDirect ? String(splitHandoffExec.dataset.smHandoffName || '') : String(S.splitHandoffAssigneeName || '');
-      const note = isDirect ? '' : String(S.splitHandoffNote || '').trim();
+      const assigneeId = String(S.splitHandoffAssigneeId || '');
+      const assigneeName = String(S.splitHandoffAssigneeName || '');
+      const note = String(S.splitHandoffNote || '').trim();
       const closeAfter = splitHandoffExec.dataset.smCloseAfter === '1';
       if (!tid || (!assigneeId && !assigneeName)) {
         toast('请先选择要转派的负责人', 'warn');
@@ -7410,7 +7514,23 @@
       renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
       return;
     }
+    if (target.closest('[data-sm-swb-compact-orig]')) {
+      S.splitWbCompactOrigOpen = !S.splitWbCompactOrigOpen;
+      const rootEl = $('#mainStage .sm-swb-root');
+      if (rootEl) rootEl.classList.toggle('is-compact-orig-open', S.splitWbCompactOrigOpen);
+      const btn = $('#mainStage [data-sm-swb-compact-orig]');
+      if (btn) btn.classList.toggle('active', S.splitWbCompactOrigOpen);
+      return;
+    }
     if (target.closest('[data-sm-swb-toggle-orig]')) {
+      if (S.splitWbCompactOrigOpen && window.innerWidth <= 1040) {
+        S.splitWbCompactOrigOpen = false;
+        const rootEl = $('#mainStage .sm-swb-root');
+        if (rootEl) rootEl.classList.remove('is-compact-orig-open');
+        const btn = $('#mainStage [data-sm-swb-compact-orig]');
+        if (btn) btn.classList.remove('active');
+        return;
+      }
       S.splitWbShowOriginal = !S.splitWbShowOriginal;
       try { localStorage.setItem('starhelm_pref_split_show_orig', S.splitWbShowOriginal ? '1' : '0'); } catch {}
       renderSplitWorkbenchPanel($('#mainStage'), { panes: 'all' });
@@ -7442,8 +7562,8 @@
       S.splitMergedTaskIds = secondaryIds;
       saveSplitDraftForCurrentTask(false);
       renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left-right' });
-      toast(`已合并 ${selIds.length} 条任务，正在启动统一 AI 拆单…`);
-      await fetchSplitProposal(primaryId, true, 'requirement', { freshReset: true });
+      toast(`已合并 ${selIds.length} 条需求，补充要求后点「开始 AI 拆单」即可统一拆解`);
+      setTimeout(() => $('#smSplitExtraPrompt')?.focus(), 30);
       return;
     }
     const unmergeBtn = target.closest('[data-sm-split-unmerge]');
@@ -7702,6 +7822,11 @@
       }
       return;
     }
+    if (target.closest('[data-sm-split-toggle-chips]')) {
+      S.splitRefineChipsOpen = !S.splitRefineChipsOpen;
+      renderTaskSplitModal();
+      return;
+    }
     if (target.closest('[data-sm-split-toggle-cfg]')) {
       S.splitConfigExpanded = !S.splitConfigExpanded;
       renderTaskSplitModal();
@@ -7719,6 +7844,7 @@
       return;
     }
     if (target.closest('[data-sm-split-toggle-members]')) {
+      document.querySelectorAll('.toast').forEach(el => el.remove());
       S.splitMembersOpen = !S.splitMembersOpen;
       if (S.splitMembersOpen) {
         S.splitRolesManageOpen = false;
@@ -7844,6 +7970,13 @@
       renderSplitMembersModal({ scrollToBottom: true });
       const focusTarget = qSeed ? $$('#splitMembersModal [data-sm-split-member-resp]') : $$('#splitMembersModal [data-sm-split-member-name]');
       if (focusTarget.length) focusTarget[focusTarget.length - 1].focus();
+      return;
+    }
+    const memRolesExpBtn = target.closest('[data-sm-split-member-roles-expand]');
+    if (memRolesExpBtn) {
+      const mIdx = Number(memRolesExpBtn.dataset.smSplitMemberRolesExpand);
+      S.splitMembersRolesOpenIdx = S.splitMembersRolesOpenIdx === mIdx ? -1 : mIdx;
+      renderSplitMembersModal();
       return;
     }
     const memRoleBtn = target.closest('[data-sm-split-member-role]');
@@ -8006,7 +8139,39 @@
           S.splitRepoPaths.push(p);
         }
         saveSplitDraftForCurrentTask();
-        renderTaskSplitModal();
+        const gridEl = getSplitRoot()?.querySelector('.sm-split-repos-grid');
+        const trigEl = getSplitRoot()?.querySelector('[data-sm-split-toggle-repos]');
+        if (gridEl && trigEl) {
+          const selSet = new Set((S.splitRepoPaths || []).map(x => String(x || '').toLowerCase()));
+          gridEl.querySelectorAll('[data-sm-split-toggle-repo]').forEach(btn => {
+            const rp = String(btn.dataset.smSplitToggleRepo || '').toLowerCase();
+            btn.classList.toggle('active', selSet.has(rp));
+          });
+          const cnt = (S.splitRepoPaths || []).length;
+          const sp = trigEl.querySelector('span');
+          if (sp) sp.textContent = cnt > 0 ? `已选 ${cnt} 个仓库` : (S.splitCodeInspectMode === 'auto' ? 'AI 自动识别仓库' : '选择要核查的仓库');
+          trigEl.classList.toggle('is-ready', cnt > 0 || S.splitCodeInspectMode === 'auto');
+          trigEl.classList.toggle('is-required', cnt === 0 && S.splitCodeInspectMode !== 'auto');
+        } else {
+          renderTaskSplitModal();
+        }
+      }
+      return;
+    }
+    const quickRefineBtn = target.closest('[data-sm-split-quick-refine]');
+    if (quickRefineBtn) {
+      const snip = String(quickRefineBtn.dataset.smSplitQuickRefine || '').trim();
+      if (snip) {
+        const cur = String(S.splitExtraPrompt || '').trim();
+        S.splitExtraPrompt = cur ? (cur.includes(snip) ? cur : `${cur}\n${snip}`) : snip;
+        const ta = $('#smSplitExtraPrompt');
+        if (ta) {
+          ta.value = S.splitExtraPrompt;
+          autoSizeSplitTextarea(ta);
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+        saveSplitDraftForCurrentTask(false);
       }
       return;
     }
@@ -8313,9 +8478,29 @@
       }
       return;
     }
+    const dupSplitBtn = target.closest('[data-sm-split-dup]');
+    if (dupSplitBtn) {
+      const idx = Number(dupSplitBtn.dataset.smSplitDup);
+      const src = S.splitItems?.[idx];
+      if (src) {
+        const clone = JSON.parse(JSON.stringify(src));
+        clone.locked = false;
+        clone.title = String(clone.title || '').trim() ? `${clone.title}（副本）` : '';
+        S.splitItems.splice(idx + 1, 0, clone);
+        S.splitItems.forEach((it, j) => {
+          if (j !== idx + 1 && it.dependsOnIndex > idx) it.dependsOnIndex++;
+        });
+        saveSplitDraftForCurrentTask(true);
+        renderTaskSplitModal();
+        toast(`已复制子任务 #${idx + 1}`);
+      }
+      return;
+    }
     const delSplitBtn = target.closest('[data-sm-split-del]');
     if (delSplitBtn) {
       const idx = Number(delSplitBtn.dataset.smSplitDel);
+      const prevItems = JSON.parse(JSON.stringify(S.splitItems || []));
+      const removed = S.splitItems[idx];
       S.splitItems.splice(idx, 1);
       S.splitItems.forEach(it => {
         if (it.dependsOnIndex === idx) it.dependsOnIndex = -1;
@@ -8323,6 +8508,16 @@
       });
       saveSplitDraftForCurrentTask(true);
       renderTaskSplitModal();
+      if (removed) {
+        toast(`已删除子任务 #${idx + 1}`, {
+          undoLabel: '撤销',
+          onUndo: () => {
+            S.splitItems = prevItems;
+            saveSplitDraftForCurrentTask(true);
+            renderTaskSplitModal();
+          },
+        });
+      }
       return;
     }
     const applySplitBtn = target.closest('[data-sm-split-apply]');
@@ -9708,13 +9903,47 @@
       }
     }
 
+    if (e.target?.matches?.('[data-sm-split-handoff-search]')) {
+      const listEl = $('#smSplitHandoffList');
+      const btns = listEl ? [...listEl.querySelectorAll('[data-sm-split-handoff-pick]')] : [];
+      if (btns.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        const curIdx = btns.findIndex(b => b.classList.contains('active'));
+        const nextIdx = e.key === 'ArrowDown'
+          ? (curIdx + 1) % btns.length
+          : (curIdx <= 0 ? btns.length - 1 : curIdx - 1);
+        btns[nextIdx]?.click();
+        btns[nextIdx]?.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      if (e.key === 'Enter' && !S.imeComposing) {
+        e.preventDefault();
+        const actBtn = btns.find(b => b.classList.contains('active')) || btns[0];
+        if (actBtn && !actBtn.classList.contains('active')) actBtn.click();
+        const confirmBtn = $('#smSplitHandoffConfirmBtn:not(:disabled)');
+        if (confirmBtn) confirmBtn.click();
+        return;
+      }
+    }
     if (e.key === 'Enter' && e.target?.matches?.('[data-sm-split-handoff-note]')) {
       e.preventDefault();
       $('#smSplitHandoffConfirmBtn:not(:disabled)')?.click();
       return;
     }
-    // Escape closes activity popover or topmost smart modal without double-closing modals underneath
+    // Escape closes child textarea edit mode -> popovers -> topmost smart modal in clean priority order
     if (e.key === 'Escape') {
+      if (e.target?.matches?.('textarea[data-sm-split-field="description"], textarea[data-sm-split-field="acceptance"]')) {
+        const idx = Number(e.target.dataset.smSplitIdx);
+        const field = e.target.dataset.smSplitField === 'acceptance' ? 'acceptance' : 'description';
+        const it = S.splitItems?.[idx];
+        if (it) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          it[field === 'acceptance' ? '_accMode' : '_descMode'] = 'preview';
+          renderTaskSplitModal();
+          return;
+        }
+      }
       // Let higher-layer popovers/menus (global right-click menu, date picker, slash menu, overflow menu) handle Esc first!
       if ($('#globalCtxMenu')?.classList.contains('open')
         || $('#taskCtxMenu')?.classList.contains('open')
@@ -9796,7 +10025,7 @@
     const plain = String(e.clipboardData?.getData('text/plain') || '');
     if (!plain.trim()) return false;
     if (!isTextEditableTarget(e.target) && !isTextEditableTarget(document.activeElement)) return false;
-    return Array.isArray(files) && files.every(f => !f?.type || String(f.type).startsWith('image/'));
+    return true;
   }
 
   async function handleDocumentPaste(e) {
@@ -9805,6 +10034,11 @@
     const splitModalOpen = $('#taskSplitModal')?.classList.contains('open') && (!topModal || topModal.id === 'taskSplitModal');
     const splitPanelOpen = !topModal && C()?.ui?.activePanel === 'split' && Boolean(S.splitTaskId);
     if (!qcOpen && !splitModalOpen && !splitPanelOpen) return;
+    // Never hijack paste inside search inputs, title inputs, or unrelated modals/drawers.
+    const ae = document.activeElement;
+    if (ae?.matches?.('.sm-swb-search, .sm-split-repo-search, .sm-split-handoff-search, .sm-split-handoff-note, .sm-split-title-inp')) {
+      return;
+    }
     const items = [...(e.clipboardData?.items || [])];
     const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
     if (!files.length) return;
@@ -9813,9 +10047,9 @@
     if (qcOpen) {
       await addQuickCaptureFiles(files);
     } else if (splitModalOpen || splitPanelOpen) {
-      const activeRow = document.activeElement?.closest?.('[data-sm-split-row]');
+      const activeRow = ae?.closest?.('[data-sm-split-row]');
       const rowIdx = activeRow ? Number(activeRow.dataset.smSplitRow) : -1;
-      if (rowIdx >= 0 && S.splitItems?.[rowIdx]?._yxPreviewOpen && document.activeElement?.closest?.('.sm-split-yx-preview-panel')) {
+      if (rowIdx >= 0) {
         await addSplitItemFiles(rowIdx, files);
       } else {
         await addSplitFiles(files);
@@ -10212,6 +10446,11 @@
         if (!S.splitPendingRemoteRefresh) return;
         if (!isEditingSplitRightPane()) {
           S.splitPendingRemoteRefresh = false;
+          const deferred = S.splitDeferredJobByTask?.[S.splitTaskId];
+          if (deferred && deferred.taskId === S.splitTaskId) {
+            delete S.splitDeferredJobByTask[S.splitTaskId];
+            hydrateSplitStateFromFullJob(deferred);
+          }
           const splitVisible = C()?.ui?.activePanel === 'split' || $('#taskSplitModal')?.classList.contains('open');
           if (splitVisible) renderTaskSplitModal();
         }

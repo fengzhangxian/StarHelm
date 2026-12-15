@@ -307,3 +307,35 @@ func TestNonYunxiaoSplitOmitsSourceHeaderAndCarriesOriginalAttachments(t *testin
 		t.Fatalf("expected Yunxiao parent subtask not to force-attach original files by default, got %+v", propYX.Items[0].Attachments)
 	}
 }
+
+func TestIntelSanitizeYunxiaoTextAndCoordinatorSelfOverride(t *testing.T) {
+	raw := "### 任务要求\n- 完成接口限流配置。\n- **指派依据**：按成员分工由外包研发处理\n- 仅本地参考：内部排查记录\n- 后续由你负责上线观察，并通知外包同事回归。"
+	got := intelSanitizeYunxiaoText(raw)
+	for _, forbidden := range []string{"指派依据", "仅本地参考", "外包", "由你负责"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("expected intelSanitizeYunxiaoText to strip/replace %q, got:\n%s", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "完成接口限流配置") || !strings.Contains(got, "协作研发") {
+		t.Fatalf("expected core task requirement and 协作研发 preserved, got:\n%s", got)
+	}
+
+	// Coordinator self-profile mentioning the same repo must yield to teammate with explicit module ownership.
+	cfg := domain.DefaultSettings()
+	profiles := []domain.SplitMemberProfile{
+		{ID: "yx_me", Name: "冯彰显", Roles: []string{"backend_self"}, Responsibility: "负责 bffoona 架构统筹、SE 评审与整体把关"},
+		{ID: "yx_csd", Name: "曹胜东", Roles: []string{"backend_other"}, Responsibility: "主责 bffoona 社区作品推荐、贴纸列表接口开发与维护"},
+	}
+	item := domain.SubtaskSplitItem{
+		Title:       "[服务端] 贴纸列表接口新增分页筛选",
+		ServiceName: "bffoona",
+		Description: "社区作品推荐与贴纸列表接口开发",
+		Role:        "backend_self",
+		OwnerScope:  "self",
+	}
+	parent := domain.Task{ID: "t_coord", Title: "社区作品推荐贴纸列表优化"}
+	matched := intelMatchBestMemberProfile(item, parent, profiles, cfg, "yx_me", "冯彰显", true)
+	if matched == nil || matched.ID != "yx_csd" {
+		t.Fatalf("expected coordinator self-profile to yield to explicit module owner 曹胜东 (yx_csd), got %+v", matched)
+	}
+}

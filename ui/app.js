@@ -31522,6 +31522,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     pop.classList.add('open');
 
     const popW = Math.min(Math.max(pop.offsetWidth, minW), maxW);
+    pop.style.width = `${Math.round(popW)}px`;
     const searchWrapEl = isSearchable ? pop.querySelector('.sh-sel-search-wrap') : null;
     const listWrapEl = isSearchable ? pop.querySelector('.sh-sel-list') : null;
     const naturalH = (isSearchable && listWrapEl ? ((searchWrapEl?.offsetHeight || 0) + listWrapEl.scrollHeight) : pop.scrollHeight) + 2;

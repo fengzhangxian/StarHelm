@@ -671,6 +671,27 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 		return domain.SplitJob{}, repoErr
 	}
 
+	// Pre-load merged task summaries BEFORE acquiring m.mu to avoid holding the queue lock across SQLite I/O.
+	preloadedMerged := make(map[string]domain.SplitMergedTaskSummary, len(opts.MergedTaskIDs))
+	for _, rawMID := range opts.MergedTaskIDs {
+		mid := strings.TrimSpace(rawMID)
+		if mid == "" || mid == id {
+			continue
+		}
+		if _, exists := preloadedMerged[mid]; exists {
+			continue
+		}
+		if mt, mErr := s.store.GetTask(ctx, mid); mErr == nil && mt != nil {
+			preloadedMerged[mid] = domain.SplitMergedTaskSummary{
+				ID:            mt.ID,
+				Title:         mt.Title,
+				Source:        mt.Source,
+				SourceLabel:   mt.SourceLabel,
+				SourceProject: mt.SourceProject,
+			}
+		}
+	}
+
 	m := s.splitQueue
 	now := time.Now().UTC()
 
@@ -792,20 +813,20 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 	if len(opts.MergedTaskIDs) > 0 {
 		var mSums []domain.SplitMergedTaskSummary
 		seenM := map[string]bool{id: true}
+		existingByID := make(map[string]domain.SplitMergedTaskSummary, len(entry.job.MergedTasks))
+		for _, em := range entry.job.MergedTasks {
+			existingByID[em.ID] = em
+		}
 		for _, rawMID := range opts.MergedTaskIDs {
 			mid := strings.TrimSpace(rawMID)
 			if mid == "" || seenM[mid] {
 				continue
 			}
 			seenM[mid] = true
-			if mt, mErr := s.store.GetTask(ctx, mid); mErr == nil && mt != nil {
-				mSums = append(mSums, domain.SplitMergedTaskSummary{
-					ID:            mt.ID,
-					Title:         mt.Title,
-					Source:        mt.Source,
-					SourceLabel:   mt.SourceLabel,
-					SourceProject: mt.SourceProject,
-				})
+			if mt, ok := preloadedMerged[mid]; ok {
+				mSums = append(mSums, mt)
+			} else if mt, ok := existingByID[mid]; ok {
+				mSums = append(mSums, mt)
 			}
 		}
 		entry.job.MergedTasks = mSums
@@ -1113,14 +1134,18 @@ func (s *Scheduler) CancelSplitJob(taskID string) (domain.SplitJob, bool) {
 	return cp, true
 }
 
-// RetrySplitJob retries a failed or cancelled split job with its last saved options.
+// RetrySplitJob retries a failed or cancelled split job with its last saved options and latest edited draft.
 func (s *Scheduler) RetrySplitJob(ctx context.Context, taskID string) (domain.SplitJob, error) {
 	id := strings.TrimSpace(taskID)
 	job, ok := s.GetSplitJob(id)
 	if !ok {
 		return domain.SplitJob{}, errors.New("未找到对应的拆单记录")
 	}
-	return s.StartSplitJob(ctx, id, job.Options)
+	opts := job.Options
+	if len(job.DraftItems) > 0 {
+		opts.DraftItems = cloneSplitItems(job.DraftItems)
+	}
+	return s.StartSplitJob(ctx, id, opts)
 }
 
 // UpdateSplitJobDraft persists client edits to a job's draft items/config across views & devices.
@@ -1128,6 +1153,28 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 	id := strings.TrimSpace(taskID)
 	if id == "" {
 		return domain.SplitJob{}, errors.New("缺少任务 ID")
+	}
+	// Pre-load any newly added merged task summaries before taking m.mu.
+	preloadedDraftMerged := make(map[string]domain.SplitMergedTaskSummary, len(patch.MergedTaskIDs))
+	if patch.MergedTaskIDs != nil {
+		for _, rawMID := range patch.MergedTaskIDs {
+			mid := strings.TrimSpace(rawMID)
+			if mid == "" || mid == id {
+				continue
+			}
+			if _, ok := preloadedDraftMerged[mid]; ok {
+				continue
+			}
+			if mt, mErr := s.store.GetTask(ctx, mid); mErr == nil && mt != nil {
+				preloadedDraftMerged[mid] = domain.SplitMergedTaskSummary{
+					ID:            mt.ID,
+					Title:         mt.Title,
+					Source:        mt.Source,
+					SourceLabel:   mt.SourceLabel,
+					SourceProject: mt.SourceProject,
+				}
+			}
+		}
 	}
 	m := s.splitQueue
 	now := time.Now().UTC()
@@ -1216,17 +1263,19 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 		if len(cleanMerged) == 0 {
 			e.job.MergedTasks = nil
 		} else {
-			keep := make(map[string]bool, len(cleanMerged))
-			for _, mid := range cleanMerged {
-				keep[mid] = true
-			}
-			var filtered []domain.SplitMergedTaskSummary
+			existingByID := make(map[string]domain.SplitMergedTaskSummary, len(e.job.MergedTasks))
 			for _, mt := range e.job.MergedTasks {
-				if keep[mt.ID] {
-					filtered = append(filtered, mt)
+				existingByID[mt.ID] = mt
+			}
+			var hydrated []domain.SplitMergedTaskSummary
+			for _, mid := range cleanMerged {
+				if mt, ok := preloadedDraftMerged[mid]; ok {
+					hydrated = append(hydrated, mt)
+				} else if mt, ok := existingByID[mid]; ok {
+					hydrated = append(hydrated, mt)
 				}
 			}
-			e.job.MergedTasks = filtered
+			e.job.MergedTasks = hydrated
 		}
 	}
 	e.job.UpdatedAt = now
@@ -1350,9 +1399,21 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 		cur.job.UpdatedAt = doneAt
 		cur.job.FinishedAt = &doneAt
 		if aErr != nil {
-			cur.job.Status = domain.SplitJobReady
-			cur.job.Stage = "建单失败，可重试"
-			cur.job.Error = aErr.Error()
+			if res.YunxiaoCreated > 0 {
+				// Yunxiao subtasks were already created before local save failed; mark Done with warning and
+				// clear DraftItems so clicking Retry can never create duplicate Yunxiao work items.
+				resCopy := res
+				cur.job.ApplyResult = &resCopy
+				cur.job.DraftItems = nil
+				cur.job.Status = domain.SplitJobDone
+				cur.job.Stage = fmt.Sprintf("已建 %d 条云效单（部分本地保存异常）", res.YunxiaoCreated)
+				cur.job.Notice = "云效子单已创建，本地写入遇到异常：" + aErr.Error()
+				cur.job.Error = ""
+			} else {
+				cur.job.Status = domain.SplitJobReady
+				cur.job.Stage = "建单失败，可重试"
+				cur.job.Error = aErr.Error()
+			}
 		} else {
 			resCopy := res
 			cur.job.ApplyResult = &resCopy
