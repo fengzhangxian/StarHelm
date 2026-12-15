@@ -1977,6 +1977,9 @@
     renderPanel(stage, snap) {
       renderPanel(stage, snap, false);
     },
+    getSelectedItem() {
+      return S.items.find(i => i.id === S.selectedId) || null;
+    },
     renderSettingsTab,
     captureSettingsTab,
   };

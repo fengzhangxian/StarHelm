@@ -72,6 +72,7 @@ import { DispatchSheet, type DispatchPayload } from './src/components/DispatchSh
 import { CheckpointSheet, type CheckpointReplyPayload } from './src/components/CheckpointSheet';
 import { QuickCreateSheet } from './src/components/QuickCreateSheet';
 import { TaskSplitModal } from './src/components/TaskSplitModal';
+import { ChatModal } from './src/components/ChatModal';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
 import { PreviewProvider } from './src/context/PreviewContext';
 import { OverlayPortalHost, OverlayPortalProvider } from './src/context/OverlayPortalContext';
@@ -83,6 +84,10 @@ import type {
   AutomationRun,
   AutomationTemplate,
   BatchSplitStartResult,
+  ChatMessage,
+  ChatReference,
+  ChatSession,
+  ChatSessionDetail,
   CheckpointAdvice,
   CodeReviewFinding,
   CodeReviewItem,
@@ -302,6 +307,9 @@ export default function App() {
   const [pairMode, setPairMode] = useState<'scan' | 'paste'>('scan');
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatEventTick, setChatEventTick] = useState(0);
+  const [autoSeedPrompt, setAutoSeedPrompt] = useState('');
 
   const [conn, setConn] = useState<ConnectionSnapshot>({ state: 'disconnected' });
   const [bootstrap, setBootstrap] = useState<MobileBootstrapData | null>(null);
@@ -352,6 +360,7 @@ export default function App() {
       splitModalOpen ||
       hostSheetOpen ||
       quickCreateOpen ||
+      chatOpen ||
       pairOpen,
   );
 
@@ -699,6 +708,11 @@ export default function App() {
             urgent: true,
             ignoreDnd: true,
           });
+          return;
+        }
+
+        if (ev.event === 'chat:changed') {
+          setChatEventTick(t => t + 1);
           return;
         }
 
@@ -2211,6 +2225,8 @@ export default function App() {
                       .call('mobile.cancelAutomationDraft', { requestId }, { timeoutMs: 5_000 })
                       .catch(() => {});
                   }}
+                  pendingAISeed={autoSeedPrompt}
+                  onConsumeAISeed={() => setAutoSeedPrompt('')}
                   onJumpToTask={targetTaskId => {
                     void openTaskById(targetTaskId);
                   }}
@@ -2357,18 +2373,36 @@ export default function App() {
 
             {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule (hidden inside Settings subpages) */}
             {!(tab === 'settings' && settingsInSubpage) && (
-              <FloatingTabDock
-                theme={theme}
-                tab={tab}
-                showSplitTab={showSplitTab}
-                splitBadgeActive={splitBadgeActive}
-                showCodeReviewTab={showCodeReviewTab}
-                hasUpdate={Boolean(updateInfo?.hasUpdate)}
-                onSelectTab={next => {
-                  if (next !== 'settings') setSettingsInSubpage(false);
-                  setTab(next);
-                }}
-              />
+              <>
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setChatOpen(true);
+                  }}
+                  style={[
+                    styles.chatFab,
+                    {
+                      backgroundColor: theme.accent,
+                      shadowColor: theme.accent,
+                    },
+                  ]}
+                  hitSlop={6}
+                >
+                  <Ionicons name="sparkles" size={18} color="#fff" />
+                </Pressable>
+                <FloatingTabDock
+                  theme={theme}
+                  tab={tab}
+                  showSplitTab={showSplitTab}
+                  splitBadgeActive={splitBadgeActive}
+                  showCodeReviewTab={showCodeReviewTab}
+                  hasUpdate={Boolean(updateInfo?.hasUpdate)}
+                  onSelectTab={next => {
+                    if (next !== 'settings') setSettingsInSubpage(false);
+                    setTab(next);
+                  }}
+                />
+              </>
             )}
           </>
         )}
@@ -2552,6 +2586,89 @@ export default function App() {
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
             }}
           />
+          <ChatModal
+            visible={chatOpen}
+            theme={theme}
+            online={conn.state === 'connected'}
+            stations={bootstrap?.stations || []}
+            repos={bootstrap?.repos || []}
+            contextRefSuggestion={
+              selectedTask
+                ? {
+                    kind: 'task',
+                    id: selectedTask.id,
+                    label: selectedTask.externalId
+                      ? `${selectedTask.externalId} ${selectedTask.title}`.slice(0, 44)
+                      : selectedTask.title.slice(0, 44),
+                    sub: selectedTask.sourceProject || selectedTask.st || '',
+                  }
+                : selectedCR
+                  ? {
+                      kind: 'codereview',
+                      id: selectedCR.id,
+                      label: `${selectedCR.repoName} #${selectedCR.localId} ${selectedCR.title}`.slice(0, 44),
+                      sub: selectedCR.authorName || '',
+                    }
+                  : null
+            }
+            eventTick={chatEventTick}
+            onClose={() => setChatOpen(false)}
+            onListSessions={async () => {
+              if (!clientRef.current) return [];
+              const res = await clientRef.current.call<ChatSession[]>('mobile.listChatSessions', {});
+              return Array.isArray(res) ? res : [];
+            }}
+            onGetSession={async id => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<ChatSessionDetail>('mobile.getChatSession', { id });
+            }}
+            onUpdateSession={async patch => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<ChatSession>('mobile.updateChatSession', patch);
+            }}
+            onDeleteSession={async id => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              await clientRef.current.call('mobile.deleteChatSession', { id });
+            }}
+            onSendMessage={async req => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<{ session?: ChatSession; userMessage?: ChatMessage }>(
+                'mobile.sendChatMessage',
+                req,
+                { timeoutMs: 30_000 },
+              );
+            }}
+            onStopTurn={async sessionId => {
+              if (!clientRef.current) return;
+              await clientRef.current.call('mobile.stopChatTurn', { sessionId }).catch(() => {});
+            }}
+            onSearchRefs={async query => {
+              if (!clientRef.current) return [];
+              const res = await clientRef.current.call<ChatReference[]>('mobile.searchChatRefs', { query, limit: 14 });
+              return Array.isArray(res) ? res : [];
+            }}
+            onConvertToTask={async (sessionId, messageId) => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              const res = await clientRef.current.call<{ task?: { id: string } }>('mobile.convertChatToTask', {
+                sessionId,
+                messageId,
+                createTask: true,
+              });
+              if (activeHost && clientRef.current) {
+                scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+              }
+              return res || {};
+            }}
+            onConvertToAutomation={seed => {
+              setSelectedTask(null);
+              setSelectedCR(null);
+              setTab('automations');
+              setAutoSeedPrompt(seed);
+            }}
+            onJumpToTask={tid => {
+              void openTaskById(tid);
+            }}
+          />
           <FilePreviewModal theme={theme} />
           <UpdateModal
             visible={updateModalOpen}
@@ -2630,5 +2747,19 @@ const styles = StyleSheet.create({
     height: 8,
     borderRadius: 4,
     borderWidth: 1.5,
+  },
+  chatFab: {
+    position: 'absolute',
+    right: 18,
+    bottom: Platform.OS === 'ios' ? 96 : 106,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
   },
 });

@@ -3497,6 +3497,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       },
     },
     {
+      id: 'chat',
+      canvasMode: 'chat',
+      label: '对话',
+      title: '星舵助手 · 非任务驱动随手聊，支持工作概览、只读查仓库与 @引用 (Ctrl+/)',
+      group: 'core',
+      hasTaskSidebar: false,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h8M8 14h5"/></svg>',
+      badge: () => null,
+      onActivate: () => window.StarHelmChat?.onActivate?.(),
+      render: stage => window.StarHelmChat?.renderPanel?.(stage),
+    },
+    {
       id: 'split',
       canvasMode: 'split',
       label: '拆单',
@@ -30065,6 +30077,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       loadAutomationsData(false);
       return;
     }
+    if (event === 'chat:changed') {
+      window.StarHelmChat?.onBackendEvent?.(payload);
+      return;
+    }
     if (event === 'codereview:changed') {
       window.StarHelmCodeReview?.onBackendEvent?.(payload);
       return;
@@ -33253,6 +33269,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return {
       open: Boolean(open),
       input: '',
+      preferredEngine: '',
       history: [],
       rounds: 0,
       loading: false,
@@ -33264,6 +33281,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       nextRunHint: '',
       beforeDraft: null,
     };
+  }
+
+  function openAutomationAIWithPrompt(seedText) {
+    ui._autoDiscardArmKey = '';
+    ui.autoSelectedId = '';
+    ui.autoDraft = createBlankAutomationRule();
+    ui.autoPromptMode = 'edit';
+    ui.autoTab = 'editor';
+    resetAutoAIState(true);
+    ui.autoAI.input = String(seedText || '').trim();
+    activatePanel('automations');
+    setTimeout(() => $('#autoAIPrompt')?.focus(), 40);
   }
 
   function resetAutoAIState(open) {
@@ -33285,12 +33314,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       : (isExisting
         ? '描述想如何调整这条规则，例如：改成每小时执行、最多保留 30 条记录、补充校验步骤…'
         : '用自然语言描述自动化任务，例如：工作日 9:00-21:00 每 30 分钟同步 OONA 提测跟踪表，运行中跳过，保留最近 20 条记录');
+    const stations = (ui.snap?.stations || []).filter(s => !s.isCustom && s.ready);
+    const customAgents = (ui.snap?.settings?.customAgents || []).filter(a => a.enabled);
     const summaryBar = ai.summary ? `
       <div class="auto-ai-result${ai.fallback ? ' is-fallback' : ''}">
         <div class="auto-ai-result-main">
           <span class="auto-ai-result-txt">${esc(ai.summary)}</span>
           ${ai.nextRunHint ? `<span class="st-pill-tag">下次：${esc(ai.nextRunHint)}</span>` : ''}
-          ${ai.fallback && ai.errorDetail ? `<span class="auto-ai-err-tip" title="${esc(ai.errorDetail)}">本地降级</span>` : ''}
+          ${ai.fallback && ai.errorDetail ? `<span class="auto-ai-err-tip" title="${esc(ai.errorDetail)}">原因：${esc(ai.errorDetail.slice(0, 72))}${ai.errorDetail.length > 72 ? '…' : ''}</span>` : ''}
         </div>
         <div class="auto-ai-result-acts">
           <button type="button" class="sb-mini-act" id="btnAutoAIDiscard" style="color:var(--danger)">放弃</button>
@@ -33306,6 +33337,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${ai.engine ? `<span class="st-pill-tag">${esc(ai.engine)}</span>` : ''}
           </div>
           <div class="auto-ai-hd-r">
+            <select id="autoAIEngineSel" class="native-sel" style="height:24px;font-size:11.5px;padding:0 20px 0 8px" title="选择用于生成规则的 AI 引擎"${ai.loading ? ' disabled' : ''}>
+              <option value="">自动引擎</option>
+              ${stations.map(s => `<option value="${esc(s.id)}"${ai.preferredEngine === s.id ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}
+              ${customAgents.map(a => `<option value="${esc('custom:' + a.id)}"${ai.preferredEngine === 'custom:' + a.id ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}
+            </select>
             ${hasDraft && !ai.loading ? `<button type="button" class="sb-mini-act" id="btnAutoAIDiscardTop" style="color:var(--danger)">放弃草稿</button>` : ''}
             ${isExisting ? `<button type="button" class="sb-mini-act" id="btnAutoAICollapse">收起</button>` : ''}
           </div>
@@ -33932,6 +33968,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         description: desc,
         currentDraft: includeCurrent ? JSON.parse(JSON.stringify(ui.autoDraft)) : null,
         history: [...(ai.history || [])],
+        preferredEngine: String($('#autoAIEngineSel')?.value || ai.preferredEngine || ''),
         requestId: reqId,
       };
       ai.loading = true;
@@ -34471,6 +34508,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   document.addEventListener('change', e => {
     const studio = e.target.closest('#autoStudio');
     if (!studio || !ui.autoDraft) return;
+    if (e.target.id === 'autoAIEngineSel') {
+      if (ui.autoAI) ui.autoAI.preferredEngine = e.target.value || '';
+      return;
+    }
     if (e.target.id === 'autoStation') {
       syncAutomationDraftFromDOM();
       const stObj = (ui.snap?.stations || []).find(s => s.id === ui.autoDraft.stationId);
@@ -35312,7 +35353,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast, handleTasksCompleted,
-    activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal,
+    activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
     saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
@@ -35322,6 +35363,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   };
   if (window.StarHelmSmart?.init) window.StarHelmSmart.init();
   if (window.StarHelmCodeReview?.init) window.StarHelmCodeReview.init();
+  if (window.StarHelmChat?.init) window.StarHelmChat.init();
   if (window.StarHelmConnect?.init) window.StarHelmConnect.init();
   window.addEventListener('starhelm:rerender-settings', () => {
     if ($('#settingsModal')?.classList.contains('open')) {

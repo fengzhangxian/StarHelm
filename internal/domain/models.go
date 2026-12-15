@@ -1188,6 +1188,86 @@ type AutomationDraftResult struct {
 	NextRunHint string         `json:"nextRunHint,omitempty"`
 }
 
+// ChatReference links an explicit task or code review item into a freeform AI chat message (@Task / @MR).
+type ChatReference struct {
+	Kind  string `json:"kind"`          // "task" | "codereview"
+	ID    string `json:"id"`            // task ID or code review ID
+	Label string `json:"label"`         // display badge
+	Sub   string `json:"sub,omitempty"` // optional subtitle (status / repo / project)
+}
+
+// ChatAttachment records a saved image or file attached to a chat message.
+type ChatAttachment struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	MimeType string `json:"mimeType,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	IsImage  bool   `json:"isImage,omitempty"`
+}
+
+// ChatMessage is a single user or assistant turn inside a freeform ChatSession.
+type ChatMessage struct {
+	ID          string           `json:"id"`
+	SessionID   string           `json:"sessionId"`
+	Role        string           `json:"role"` // "user" | "assistant"
+	Content     string           `json:"content"`
+	Attachments []ChatAttachment `json:"attachments,omitempty"`
+	Refs        []ChatReference  `json:"refs,omitempty"`
+	Engine      string           `json:"engine,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	CreatedAt   time.Time        `json:"createdAt"`
+}
+
+// ChatSession is a persistent, non-task-driven AI conversation synced between Desktop and Mobile.
+type ChatSession struct {
+	ID                  string    `json:"id"`
+	Title               string    `json:"title"`
+	Pinned              bool      `json:"pinned,omitempty"`
+	StationID           StationID `json:"stationId,omitempty"` // "" = auto
+	SubAgent            string    `json:"subAgent,omitempty"`
+	Model               string    `json:"model,omitempty"`
+	Effort              string    `json:"effort,omitempty"`
+	RepoPath            string    `json:"repoPath,omitempty"` // optional read-only local repo
+	IncludeWorkspaceCtx bool      `json:"includeWorkspaceCtx"`
+	LastPreview         string    `json:"lastPreview,omitempty"`
+	MessageCount        int       `json:"messageCount,omitempty"`
+	Running             bool      `json:"running,omitempty"`
+	CreatedAt           time.Time `json:"createdAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
+}
+
+// ChatSessionDetail returns a chat session with all its messages and active streaming text if running.
+type ChatSessionDetail struct {
+	Session       ChatSession   `json:"session"`
+	Messages      []ChatMessage `json:"messages"`
+	Running       bool          `json:"running,omitempty"`
+	StreamingText string        `json:"streamingText,omitempty"`
+}
+
+// SendChatMessageRequest submits a user message into a chat session (creating a session if sessionId is empty).
+type SendChatMessageRequest struct {
+	SessionID           string            `json:"sessionId,omitempty"`
+	Content             string            `json:"content"`
+	Attachments         []AttachmentInput `json:"attachments,omitempty"`
+	Refs                []ChatReference   `json:"refs,omitempty"`
+	StationID           StationID         `json:"stationId,omitempty"`
+	SubAgent            string            `json:"subAgent,omitempty"`
+	Model               string            `json:"model,omitempty"`
+	Effort              string            `json:"effort,omitempty"`
+	RepoPath            string            `json:"repoPath,omitempty"`
+	IncludeWorkspaceCtx *bool             `json:"includeWorkspaceCtx,omitempty"`
+	RequestID           string            `json:"requestId,omitempty"`
+}
+
+// ChatToTaskDraft is a structured local task draft converted from an AI chat reply.
+type ChatToTaskDraft struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	RepoPath    string `json:"repoPath,omitempty"`
+	IsCodeTask  bool   `json:"isCodeTask,omitempty"`
+}
+
 // AttachmentInput carries a clipboard screenshot or dragged file uploaded from the UI.
 type AttachmentInput struct {
 	Name       string `json:"name"`

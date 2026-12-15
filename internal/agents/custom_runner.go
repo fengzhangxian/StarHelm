@@ -1808,7 +1808,7 @@ func RunCustomAgentSingleTurn(ctx context.Context, ca domain.CustomAgentConfig, 
 		cfg.Temperature = &tVal
 	}
 	if cfg.MaxTokens <= 0 {
-		cfg.MaxTokens = 1024
+		cfg.MaxTokens = 4096
 	}
 	// Honor caller ctx deadline/cancellation directly so NoTimeout split runs never hit a hidden 45s cap
 	// while still cancelling immediately when the user clicks Stop.

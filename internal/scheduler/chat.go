@@ -1,0 +1,998 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"starhelm/internal/domain"
+	"starhelm/internal/sources"
+)
+
+type chatRunState struct {
+	mu        sync.Mutex
+	requestID string
+	cancel    context.CancelFunc
+	partial   string
+}
+
+func (r *chatRunState) getPartial() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.partial
+}
+
+// ListChatSessions lists all saved freeform AI chat sessions ordered by pinned + recent activity.
+func (s *Scheduler) ListChatSessions(ctx context.Context) ([]domain.ChatSession, error) {
+	sessions, err := s.store.ListChatSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sessions {
+		if _, ok := s.chatActive.Load(sessions[i].ID); ok {
+			sessions[i].Running = true
+		}
+	}
+	return sessions, nil
+}
+
+// GetChatSession loads a chat session along with its message history and active running status.
+func (s *Scheduler) GetChatSession(ctx context.Context, sessionID string) (*domain.ChatSessionDetail, error) {
+	sess, err := s.store.GetChatSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if sess == nil {
+		return nil, errors.New("会话不存在")
+	}
+	msgs, err := s.store.ListChatMessages(ctx, sess.ID, 200)
+	if err != nil {
+		return nil, err
+	}
+	running := false
+	streaming := ""
+	if v, ok := s.chatActive.Load(sess.ID); ok {
+		running = true
+		if st, ok2 := v.(*chatRunState); ok2 {
+			streaming = st.getPartial()
+		}
+	}
+	sess.Running = running
+	return &domain.ChatSessionDetail{
+		Session:       *sess,
+		Messages:      msgs,
+		Running:       running,
+		StreamingText: streaming,
+	}, nil
+}
+
+// CreateChatSession creates a fresh non-task-driven AI conversation session.
+func (s *Scheduler) CreateChatSession(ctx context.Context, title string, repoPath string, stationID domain.StationID, includeWorkspaceCtx *bool) (domain.ChatSession, error) {
+	now := time.Now().UTC()
+	inc := true
+	if includeWorkspaceCtx != nil {
+		inc = *includeWorkspaceCtx
+	}
+	t := strings.TrimSpace(title)
+	if t == "" {
+		t = "新对话"
+	}
+	sess := domain.ChatSession{
+		ID:                  "chat_" + uuid.NewString()[:8],
+		Title:               t,
+		StationID:           stationID,
+		RepoPath:            strings.TrimSpace(repoPath),
+		IncludeWorkspaceCtx: inc,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}
+	if err := s.store.SaveChatSession(ctx, sess); err != nil {
+		return domain.ChatSession{}, err
+	}
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "created"})
+	return sess, nil
+}
+
+// ChatSessionPatch updates editable metadata & context capsules on an existing ChatSession.
+type ChatSessionPatch struct {
+	ID                  string            `json:"id"`
+	Title               *string           `json:"title,omitempty"`
+	Pinned              *bool             `json:"pinned,omitempty"`
+	StationID           *domain.StationID `json:"stationId,omitempty"`
+	SubAgent            *string           `json:"subAgent,omitempty"`
+	Model               *string           `json:"model,omitempty"`
+	Effort              *string           `json:"effort,omitempty"`
+	RepoPath            *string           `json:"repoPath,omitempty"`
+	IncludeWorkspaceCtx *bool             `json:"includeWorkspaceCtx,omitempty"`
+}
+
+func (s *Scheduler) UpdateChatSession(ctx context.Context, patch ChatSessionPatch) (domain.ChatSession, error) {
+	sess, err := s.store.GetChatSession(ctx, patch.ID)
+	if err != nil {
+		return domain.ChatSession{}, err
+	}
+	if sess == nil {
+		return domain.ChatSession{}, errors.New("会话不存在")
+	}
+	if patch.Title != nil {
+		if t := strings.TrimSpace(*patch.Title); t != "" {
+			sess.Title = t
+		}
+	}
+	if patch.Pinned != nil {
+		sess.Pinned = *patch.Pinned
+	}
+	if patch.StationID != nil {
+		sess.StationID = domain.StationID(strings.TrimSpace(string(*patch.StationID)))
+	}
+	if patch.SubAgent != nil {
+		sess.SubAgent = strings.TrimSpace(*patch.SubAgent)
+	}
+	if patch.Model != nil {
+		sess.Model = strings.TrimSpace(*patch.Model)
+	}
+	if patch.Effort != nil {
+		sess.Effort = strings.TrimSpace(*patch.Effort)
+	}
+	if patch.RepoPath != nil {
+		sess.RepoPath = strings.TrimSpace(*patch.RepoPath)
+	}
+	if patch.IncludeWorkspaceCtx != nil {
+		sess.IncludeWorkspaceCtx = *patch.IncludeWorkspaceCtx
+	}
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		return domain.ChatSession{}, err
+	}
+	if _, ok := s.chatActive.Load(sess.ID); ok {
+		sess.Running = true
+	}
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "updated"})
+	return *sess, nil
+}
+
+// DeleteChatSession stops any active generation, removes the session & its messages, and cleans up disk attachments.
+func (s *Scheduler) DeleteChatSession(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return errors.New("会话 ID 不能为空")
+	}
+	s.StopChatTurn(sessionID)
+	if err := s.store.DeleteChatSession(ctx, sessionID); err != nil {
+		return err
+	}
+	attDir := filepath.Join(s.store.RootDir(), "chat-attachments", sanitizeChatToken(sessionID))
+	_ = os.RemoveAll(attDir)
+	s.emit("chat:changed", map[string]any{"sessionId": sessionID, "kind": "deleted"})
+	return nil
+}
+
+// StopChatTurn cancels an in-flight AI reply for sessionID immediately.
+func (s *Scheduler) StopChatTurn(sessionID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return false
+	}
+	if v, ok := s.chatActive.LoadAndDelete(sessionID); ok {
+		if st, ok2 := v.(*chatRunState); ok2 && st != nil && st.cancel != nil {
+			st.cancel()
+		}
+		s.emit("chat:changed", map[string]any{"sessionId": sessionID, "kind": "stopped"})
+		return true
+	}
+	return false
+}
+
+// SendChatMessage persists the user's message immediately and launches the AI reply asynchronously,
+// broadcasting `chat:changed` events to both Desktop and Mobile so both stay live-synced.
+func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMessageRequest) (map[string]any, error) {
+	text := strings.TrimSpace(req.Content)
+	if text == "" && len(req.Attachments) == 0 {
+		return nil, errors.New("请输入对话内容或附带图片/文件")
+	}
+
+	var sess *domain.ChatSession
+	var err error
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		sess, err = s.store.GetChatSession(ctx, sid)
+		if err != nil {
+			return nil, err
+		}
+	}
+	now := time.Now().UTC()
+	if sess == nil {
+		inc := true
+		if req.IncludeWorkspaceCtx != nil {
+			inc = *req.IncludeWorkspaceCtx
+		}
+		created := domain.ChatSession{
+			ID:                  "chat_" + uuid.NewString()[:8],
+			Title:               deriveChatSessionTitle(text, req.Attachments),
+			StationID:           req.StationID,
+			SubAgent:            strings.TrimSpace(req.SubAgent),
+			Model:               strings.TrimSpace(req.Model),
+			Effort:              strings.TrimSpace(req.Effort),
+			RepoPath:            strings.TrimSpace(req.RepoPath),
+			IncludeWorkspaceCtx: inc,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		}
+		sess = &created
+	} else {
+		if req.StationID != "" {
+			sess.StationID = req.StationID
+		}
+		if req.SubAgent != "" {
+			sess.SubAgent = strings.TrimSpace(req.SubAgent)
+		}
+		if req.Model != "" {
+			sess.Model = strings.TrimSpace(req.Model)
+		}
+		if req.Effort != "" {
+			sess.Effort = strings.TrimSpace(req.Effort)
+		}
+		if req.RepoPath != "" {
+			sess.RepoPath = strings.TrimSpace(req.RepoPath)
+		}
+		if req.IncludeWorkspaceCtx != nil {
+			sess.IncludeWorkspaceCtx = *req.IncludeWorkspaceCtx
+		}
+		if sess.Title == "" || sess.Title == "新对话" {
+			sess.Title = deriveChatSessionTitle(text, req.Attachments)
+		}
+	}
+
+	savedAtts := s.saveChatAttachments(sess.ID, req.Attachments)
+
+	userMsg := domain.ChatMessage{
+		ID:          "cmsg_" + uuid.NewString()[:8],
+		SessionID:   sess.ID,
+		Role:        "user",
+		Content:     text,
+		Attachments: savedAtts,
+		Refs:        req.Refs,
+		CreatedAt:   now,
+	}
+	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
+		return nil, err
+	}
+
+	sess.MessageCount++
+	sess.LastPreview = truncateChatPreview(text, savedAtts)
+	sess.UpdatedAt = now
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		return nil, err
+	}
+
+	// Cancel any prior in-flight run on this session before starting a new turn.
+	if prev, ok := s.chatActive.LoadAndDelete(sess.ID); ok {
+		if st, ok2 := prev.(*chatRunState); ok2 && st.cancel != nil {
+			st.cancel()
+		}
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	reqID := strings.TrimSpace(req.RequestID)
+	if reqID == "" {
+		reqID = "chatreq_" + uuid.NewString()[:8]
+	}
+	runState := &chatRunState{
+		requestID: reqID,
+		cancel:    runCancel,
+	}
+	s.chatActive.Store(sess.ID, runState)
+	sessCopy := *sess
+	sessCopy.Running = true
+	s.emit("chat:changed", map[string]any{
+		"sessionId": sess.ID,
+		"kind":      "user_message",
+		"message":   userMsg,
+		"session":   sessCopy,
+	})
+
+	go s.executeChatTurn(runCtx, runState, sessCopy, userMsg)
+
+	return map[string]any{
+		"session":     sessCopy,
+		"userMessage": userMsg,
+		"requestId":   reqID,
+	}, nil
+}
+
+func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState, sess domain.ChatSession, userMsg domain.ChatMessage) {
+	defer func() {
+		// Remove active entry only if it still points to this turn.
+		if cur, ok := s.chatActive.Load(sess.ID); ok && cur == runState {
+			s.chatActive.Delete(sess.ID)
+		}
+		runState.cancel()
+	}()
+
+	cfg, _ := s.store.LoadSettings(ctx)
+	stations := s.intelSnapshotStations()
+	history, _ := s.store.ListChatMessages(ctx, sess.ID, 30)
+
+	sysPrompt := buildChatSystemPrompt(sess)
+	userPrompt, imagePaths, extraDirs := s.buildChatTurnPrompt(ctx, sess, history, userMsg)
+
+	preferred := strings.TrimSpace(string(sess.StationID))
+	strictEngine := preferred != "" && !strings.EqualFold(preferred, "auto")
+	if preferred == "" {
+		preferred = pickAutoChatEngine(cfg, stations, sess.RepoPath != "", len(imagePaths) > 0)
+	}
+
+	opts := sources.HelperAIOptions{
+		PreferredEngine:    preferred,
+		SubAgent:           sess.SubAgent,
+		StrictEngine:       strictEngine,
+		Model:              sess.Model,
+		Effort:             sess.Effort,
+		SystemPrompt:       sysPrompt,
+		UserPrompt:         userPrompt,
+		Temperature:        0.35,
+		NoTimeout:          strictEngine,
+		Timeout:            60 * time.Second,
+		BackgroundBudget:   false,
+		WorkDir:            sess.RepoPath,
+		AllowReadOnlyTools: strings.TrimSpace(sess.RepoPath) != "",
+		AddDirs:            extraDirs,
+		ImagePaths:         imagePaths,
+	}
+
+	reply, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, opts)
+	if ctx.Err() != nil {
+		// User clicked Stop or deleted session; record a concise notice only if session still exists.
+		if liveSess, _ := s.store.GetChatSession(context.Background(), sess.ID); liveSess != nil {
+			s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "stopped"})
+		}
+		return
+	}
+
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer persistCancel()
+
+	// Ensure session was not deleted while generating.
+	freshSess, _ := s.store.GetChatSession(persistCtx, sess.ID)
+	if freshSess == nil {
+		return
+	}
+
+	now := time.Now().UTC()
+	var assistantMsg domain.ChatMessage
+	if aiErr != nil || strings.TrimSpace(reply) == "" {
+		errTxt := "未能获取 AI 回复"
+		if aiErr != nil {
+			errTxt = aiErr.Error()
+		}
+		assistantMsg = domain.ChatMessage{
+			ID:        "cmsg_" + uuid.NewString()[:8],
+			SessionID: sess.ID,
+			Role:      "assistant",
+			Content:   "",
+			Engine:    engine,
+			Error:     errTxt,
+			CreatedAt: now,
+		}
+	} else {
+		assistantMsg = domain.ChatMessage{
+			ID:        "cmsg_" + uuid.NewString()[:8],
+			SessionID: sess.ID,
+			Role:      "assistant",
+			Content:   strings.TrimSpace(reply),
+			Engine:    engine,
+			CreatedAt: now,
+		}
+	}
+
+	_ = s.store.SaveChatMessage(persistCtx, assistantMsg)
+	freshSess.MessageCount++
+	if assistantMsg.Content != "" {
+		freshSess.LastPreview = truncateChatPreview(assistantMsg.Content, nil)
+	}
+	freshSess.UpdatedAt = now
+	_ = s.store.SaveChatSession(persistCtx, *freshSess)
+
+	if cur, ok := s.chatActive.Load(sess.ID); ok && cur == runState {
+		s.chatActive.Delete(sess.ID)
+	}
+	freshSess.Running = false
+	s.emit("chat:changed", map[string]any{
+		"sessionId": sess.ID,
+		"kind":      "assistant_message",
+		"message":   assistantMsg,
+		"session":   *freshSess,
+	})
+}
+
+func pickAutoChatEngine(cfg domain.AppSettings, stations []domain.StationProbe, hasRepo, hasImages bool) string {
+	ready := map[domain.StationID]bool{}
+	for _, st := range stations {
+		if st.Ready {
+			ready[st.ID] = true
+		}
+	}
+	// When inspecting a local read-only repo or local image paths, prefer a local read-only CLI station first.
+	if hasRepo || hasImages {
+		for _, pref := range []domain.StationID{domain.StationAgy, domain.StationClaude, domain.StationCodex, domain.StationCursor} {
+			if ready[pref] {
+				return string(pref)
+			}
+		}
+	}
+	if _, ok := cfg.EffectiveCloudAgentConfig(); ok {
+		return string(domain.StationCloudAI)
+	}
+	// Prefer fast ready Antigravity before slow/hung CLI fallbacks when no explicit Cloud AI is configured.
+	for _, pref := range []domain.StationID{domain.StationAgy, domain.StationClaude, domain.StationCodex, domain.StationCursor} {
+		if ready[pref] {
+			return string(pref)
+		}
+	}
+	if p := intelPreferredEngine(cfg); p != "" {
+		return p
+	}
+	return ""
+}
+
+func buildChatSystemPrompt(sess domain.ChatSession) string {
+	var b strings.Builder
+	b.WriteString("你是星舵（StarHelm）内置的工作助手，正在和用户进行轻量、非任务驱动的对话。\n")
+	b.WriteString("交流要求：\n")
+	b.WriteString("1. 用自然、简洁、清晰、专业的日常中文直接回答问题，结论先行，不用套话或生造词。\n")
+	b.WriteString("2. 你当前处于只读问答模式：不要声称你修改了本地代码、创建了云效单或发送了钉钉消息；如果用户需要落地执行，可以给出清晰方案并提示可一键「转为任务」或「转为自动化」。\n")
+	b.WriteString("3. 适当使用简洁的 Markdown（标题、列表、表格、代码块）帮助快速阅读。\n")
+	if strings.TrimSpace(sess.RepoPath) != "" {
+		b.WriteString(fmt.Sprintf("4. 当前会话已关联只读本地仓库：%s。你可以只读检索和阅读代码文件来回答技术问题，禁止修改任何文件。\n", sess.RepoPath))
+	}
+	return b.String()
+}
+
+func (s *Scheduler) buildChatTurnPrompt(ctx context.Context, sess domain.ChatSession, history []domain.ChatMessage, curUserMsg domain.ChatMessage) (string, []string, []string) {
+	var b strings.Builder
+	wNames := []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	now := time.Now().Local()
+	b.WriteString(fmt.Sprintf("当前本地时间：%s %s\n", now.Format("2006-01-02 15:04"), wNames[int(now.Weekday())]))
+
+	if sess.IncludeWorkspaceCtx {
+		if summary := s.buildChatWorkspaceSummary(ctx); summary != "" {
+			b.WriteString("\n## 星舵当前工作概览（实时只读快照）\n")
+			b.WriteString(summary)
+			b.WriteString("\n")
+		}
+	}
+
+	// Collect unique explicit @Task / @MR references from recent history + current message.
+	seenRef := map[string]bool{}
+	var allRefs []domain.ChatReference
+	for _, m := range history {
+		for _, r := range m.Refs {
+			key := r.Kind + ":" + r.ID
+			if r.ID != "" && !seenRef[key] {
+				seenRef[key] = true
+				allRefs = append(allRefs, r)
+			}
+		}
+	}
+	for _, r := range curUserMsg.Refs {
+		key := r.Kind + ":" + r.ID
+		if r.ID != "" && !seenRef[key] {
+			seenRef[key] = true
+			allRefs = append(allRefs, r)
+		}
+	}
+	if len(allRefs) > 0 {
+		if refBlock := s.buildChatRefsContext(ctx, allRefs); refBlock != "" {
+			b.WriteString("\n## 用户引用的任务 / 代码评审详情\n")
+			b.WriteString(refBlock)
+			b.WriteString("\n")
+		}
+	}
+
+	// Include prior turns (excluding current user message which is placed last) up to 14 turns / ~14KB.
+	var prior []domain.ChatMessage
+	for _, m := range history {
+		if m.ID == curUserMsg.ID {
+			continue
+		}
+		if strings.TrimSpace(m.Content) == "" && len(m.Attachments) == 0 {
+			continue
+		}
+		prior = append(prior, m)
+	}
+	if len(prior) > 14 {
+		prior = prior[len(prior)-14:]
+	}
+	if len(prior) > 0 {
+		b.WriteString("\n## 历史对话\n")
+		budget := 14000
+		for _, m := range prior {
+			roleLbl := "用户"
+			if m.Role == "assistant" {
+				roleLbl = "助手"
+			}
+			txt := strings.TrimSpace(m.Content)
+			if len(txt) > 3000 {
+				txt = txt[:3000] + "…(已截断)"
+			}
+			entry := fmt.Sprintf("[%s]: %s\n", roleLbl, txt)
+			if budget-len(entry) < 0 {
+				break
+			}
+			budget -= len(entry)
+			b.WriteString(entry)
+		}
+	}
+
+	var imagePaths []string
+	var extraDirs []string
+	dirSeen := map[string]bool{}
+	addAtts := func(atts []domain.ChatAttachment) {
+		for _, a := range atts {
+			if strings.TrimSpace(a.Path) == "" {
+				continue
+			}
+			if a.IsImage {
+				imagePaths = append(imagePaths, a.Path)
+			}
+			d := filepath.Dir(a.Path)
+			if d != "" && !dirSeen[d] {
+				dirSeen[d] = true
+				extraDirs = append(extraDirs, d)
+			}
+		}
+	}
+	addAtts(curUserMsg.Attachments)
+
+	b.WriteString("\n## 当前用户提问\n")
+	if strings.TrimSpace(curUserMsg.Content) != "" {
+		b.WriteString(curUserMsg.Content)
+	} else {
+		b.WriteString("请结合我发送的附件/截图进行分析并回复。")
+	}
+	if len(curUserMsg.Attachments) > 0 {
+		b.WriteString("\n\n附件文件：\n")
+		for _, a := range curUserMsg.Attachments {
+			b.WriteString(fmt.Sprintf("- %s (%s)\n", a.Name, a.Path))
+		}
+	}
+	return b.String(), imagePaths, extraDirs
+}
+
+func (s *Scheduler) buildChatWorkspaceSummary(ctx context.Context) string {
+	var b strings.Builder
+	tasks, _ := s.store.ListTasksLight(ctx)
+	now := time.Now().Local()
+	todayStr := now.Format("2006-01-02")
+
+	var activeTasks, dueSoon, pendingProd []domain.Task
+	counts := map[domain.TaskStatus]int{}
+	for _, t := range tasks {
+		if t.ManuallyArchived || t.Status == domain.StatusArchived {
+			continue
+		}
+		if strings.HasPrefix(t.ID, "auto_tsk_") {
+			continue
+		}
+		counts[t.Status]++
+		if t.Release != nil && t.Release.Stage == domain.ReleaseStagePendingProd {
+			pendingProd = append(pendingProd, t)
+		}
+		switch t.Status {
+		case domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe, domain.StatusReview, domain.StatusInbox:
+			activeTasks = append(activeTasks, t)
+			if due := strings.TrimSpace(t.DueAt); due != "" && due <= todayStr+" 23:59" {
+				dueSoon = append(dueSoon, t)
+			}
+		}
+	}
+	sort.Slice(activeTasks, func(i, j int) bool {
+		if activeTasks[i].Pinned != activeTasks[j].Pinned {
+			return activeTasks[i].Pinned
+		}
+		if activeTasks[i].Priority != activeTasks[j].Priority {
+			return activeTasks[i].Priority < activeTasks[j].Priority
+		}
+		return activeTasks[i].UpdatedAt.After(activeTasks[j].UpdatedAt)
+	})
+
+	b.WriteString(fmt.Sprintf("- 任务统计：待派发 %d｜执行/排队 %d｜待确认 %d｜待验收 %d｜搁置 %d｜今日及逾期 %d｜待发版 %d\n",
+		counts[domain.StatusInbox],
+		counts[domain.StatusRunning]+counts[domain.StatusQueued],
+		counts[domain.StatusNeedsMe],
+		counts[domain.StatusReview],
+		counts[domain.StatusShelved],
+		len(dueSoon),
+		len(pendingProd),
+	))
+
+	if len(activeTasks) > 0 {
+		limit := len(activeTasks)
+		if limit > 25 {
+			limit = 25
+		}
+		b.WriteString("- 重点活跃任务：\n")
+		for _, t := range activeTasks[:limit] {
+			ext := ""
+			if t.ExternalID != "" {
+				ext = "[" + t.ExternalID + "] "
+			}
+			dueTag := ""
+			if strings.TrimSpace(t.DueAt) != "" {
+				dueTag = " 截止:" + t.DueAt
+			}
+			proj := ""
+			if strings.TrimSpace(t.SourceProject) != "" {
+				proj = " 项目:" + t.SourceProject
+			}
+			b.WriteString(fmt.Sprintf("  * %s%s（状态:%s 优先级:P%d%s%s）\n", ext, t.Title, t.Status, t.Priority, proj, dueTag))
+		}
+	}
+
+	if reviews, err := s.store.ListCodeReviews(ctx, 40); err == nil && len(reviews) > 0 {
+		var openCR []domain.CodeReviewItem
+		for _, cr := range reviews {
+			if cr.Status != domain.CRStatusPassed && cr.Status != domain.CRStatusClosed {
+				openCR = append(openCR, cr)
+			}
+		}
+		if len(openCR) > 0 {
+			limit := len(openCR)
+			if limit > 12 {
+				limit = 12
+			}
+			b.WriteString(fmt.Sprintf("- 待处理代码评审（共 %d 个）：\n", len(openCR)))
+			for _, cr := range openCR[:limit] {
+				b.WriteString(fmt.Sprintf("  * %s #%s %s（提交人:%s 状态:%s）\n", cr.RepoName, cr.LocalID, cr.Title, cr.AuthorName, cr.Status))
+			}
+		}
+	}
+
+	if autos, err := s.store.ListAutomations(ctx); err == nil && len(autos) > 0 {
+		enabled := 0
+		for _, a := range autos {
+			if a.Enabled {
+				enabled++
+			}
+		}
+		b.WriteString(fmt.Sprintf("- 自动化规则：共 %d 条（已启用 %d 条）\n", len(autos), enabled))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (s *Scheduler) buildChatRefsContext(ctx context.Context, refs []domain.ChatReference) string {
+	var b strings.Builder
+	for _, r := range refs {
+		switch r.Kind {
+		case "task":
+			t, err := s.store.GetTask(ctx, r.ID)
+			if err != nil || t == nil {
+				continue
+			}
+			b.WriteString(fmt.Sprintf("### 任务：%s (%s)\n", t.Title, firstNonEmpty(t.ExternalID, t.ID)))
+			b.WriteString(fmt.Sprintf("- 状态：%s｜优先级：P%d｜来源：%s｜项目：%s｜截止：%s｜提出人：%s\n",
+				t.Status, t.Priority, t.Source, t.SourceProject, t.DueAt, t.SourceRequester))
+			if desc := strings.TrimSpace(t.Description); desc != "" {
+				if len(desc) > 2500 {
+					desc = desc[:2500] + "…"
+				}
+				b.WriteString("- 描述：\n" + desc + "\n")
+			}
+			if prog := strings.TrimSpace(t.Summary); prog != "" {
+				if len(prog) > 1200 {
+					prog = prog[:1200] + "…"
+				}
+				b.WriteString("- 最新结论：\n" + prog + "\n")
+			}
+			if len(t.Comments) > 0 {
+				start := 0
+				if len(t.Comments) > 5 {
+					start = len(t.Comments) - 5
+				}
+				b.WriteString("- 最近评论：\n")
+				for _, c := range t.Comments[start:] {
+					body := strings.TrimSpace(c.Content)
+					if len(body) > 400 {
+						body = body[:400] + "…"
+					}
+					b.WriteString(fmt.Sprintf("  - %s: %s\n", c.Author, body))
+				}
+			}
+		case "codereview":
+			cr, err := s.store.GetCodeReview(ctx, r.ID)
+			if err != nil || cr == nil {
+				continue
+			}
+			b.WriteString(fmt.Sprintf("### 代码评审：%s #%s %s\n", cr.RepoName, cr.LocalID, cr.Title))
+			b.WriteString(fmt.Sprintf("- 提交人：%s｜分支：%s -> %s｜状态：%s\n", cr.AuthorName, cr.SourceBranch, cr.TargetBranch, cr.Status))
+			if sum := strings.TrimSpace(cr.Summary); sum != "" {
+				b.WriteString("- AI 评审意见：\n" + sum + "\n")
+			}
+			if len(cr.Findings) > 0 {
+				b.WriteString("- 检出问题：\n")
+				for _, iss := range cr.Findings {
+					b.WriteString(fmt.Sprintf("  - [%s] %s:%d %s\n", iss.Severity, iss.FilePath, iss.Line, iss.Title))
+				}
+			}
+			if diff := strings.TrimSpace(cr.DiffPreview); diff != "" {
+				if len(diff) > 3000 {
+					diff = diff[:3000] + "\n…(diff 已截断)"
+				}
+				b.WriteString("- Diff 片段：\n```diff\n" + diff + "\n```\n")
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// SearchChatRefs provides fast @ autocomplete candidates across StarHelm tasks and code reviews.
+func (s *Scheduler) SearchChatRefs(ctx context.Context, query string, limit int) []domain.ChatReference {
+	if limit <= 0 || limit > 40 {
+		limit = 16
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]domain.ChatReference, 0, limit)
+
+	// 1. Search tasks (active first, then recent)
+	tasks, _ := s.store.ListTasksLight(ctx)
+	sort.Slice(tasks, func(i, j int) bool {
+		aAct := tasks[i].Status != domain.StatusDone && tasks[i].Status != domain.StatusArchived && tasks[i].Status != domain.StatusCancelled
+		bAct := tasks[j].Status != domain.StatusDone && tasks[j].Status != domain.StatusArchived && tasks[j].Status != domain.StatusCancelled
+		if aAct != bAct {
+			return aAct
+		}
+		return tasks[i].UpdatedAt.After(tasks[j].UpdatedAt)
+	})
+	taskLimit := limit - 4
+	if taskLimit < 6 {
+		taskLimit = limit
+	}
+	for _, t := range tasks {
+		if len(out) >= taskLimit {
+			break
+		}
+		if t.ManuallyArchived || strings.HasPrefix(t.ID, "auto_tsk_") {
+			continue
+		}
+		hay := strings.ToLower(t.Title + " " + t.ExternalID + " " + t.SourceProject + " " + t.SourceRequester)
+		if q != "" && !strings.Contains(hay, q) {
+			continue
+		}
+		lbl := t.Title
+		if t.ExternalID != "" {
+			lbl = t.ExternalID + " " + t.Title
+		}
+		out = append(out, domain.ChatReference{
+			Kind:  "task",
+			ID:    t.ID,
+			Label: truncateRunes(lbl, 46),
+			Sub:   strings.TrimSpace(strings.Join(nonEmptyStrings(t.SourceProject, string(t.Status)), " · ")),
+		})
+	}
+
+	// 2. Search code reviews
+	if reviews, err := s.store.ListCodeReviews(ctx, 50); err == nil {
+		for _, cr := range reviews {
+			if len(out) >= limit {
+				break
+			}
+			hay := strings.ToLower(cr.RepoName + " #" + cr.LocalID + " " + cr.Title + " " + cr.AuthorName + " " + cr.SourceBranch)
+			if q != "" && !strings.Contains(hay, q) {
+				continue
+			}
+			lbl := fmt.Sprintf("%s #%s %s", cr.RepoName, cr.LocalID, cr.Title)
+			out = append(out, domain.ChatReference{
+				Kind:  "codereview",
+				ID:    cr.ID,
+				Label: truncateRunes(lbl, 46),
+				Sub:   strings.TrimSpace(strings.Join(nonEmptyStrings(cr.AuthorName, string(cr.Status)), " · ")),
+			})
+		}
+	}
+	return out
+}
+
+// ConvertChatToTask turns an assistant reply (with its preceding user question) into a clean local task draft
+// and optionally creates it directly in the user's StarHelm Inbox.
+func (s *Scheduler) ConvertChatToTask(ctx context.Context, sessionID, messageID string, createTask bool) (map[string]any, error) {
+	sess, err := s.store.GetChatSession(ctx, sessionID)
+	if err != nil || sess == nil {
+		return nil, errors.New("会话不存在")
+	}
+	msgs, err := s.store.ListChatMessages(ctx, sessionID, 200)
+	if err != nil {
+		return nil, err
+	}
+	var target *domain.ChatMessage
+	var prevUser *domain.ChatMessage
+	for i := range msgs {
+		if msgs[i].ID == messageID {
+			target = &msgs[i]
+			for j := i - 1; j >= 0; j-- {
+				if msgs[j].Role == "user" {
+					prevUser = &msgs[j]
+					break
+				}
+			}
+			break
+		}
+	}
+	if target == nil && len(msgs) > 0 {
+		target = &msgs[len(msgs)-1]
+	}
+	if target == nil || strings.TrimSpace(target.Content) == "" {
+		return nil, errors.New("未找到可转换的对话内容")
+	}
+
+	title := sess.Title
+	if title == "" || title == "新对话" {
+		if prevUser != nil && strings.TrimSpace(prevUser.Content) != "" {
+			title = deriveChatSessionTitle(prevUser.Content, nil)
+		} else {
+			title = deriveChatSessionTitle(target.Content, nil)
+		}
+	}
+	// If the assistant reply starts with a Markdown heading, prefer that clean heading as the task title.
+	for _, ln := range strings.Split(target.Content, "\n") {
+		trim := strings.TrimSpace(ln)
+		if trim == "" {
+			continue
+		}
+		if strings.HasPrefix(trim, "#") {
+			hd := strings.TrimSpace(strings.TrimLeft(trim, "#"))
+			if len([]rune(hd)) >= 4 && len([]rune(hd)) <= 40 {
+				title = hd
+			}
+		}
+		break
+	}
+
+	var desc strings.Builder
+	if prevUser != nil && strings.TrimSpace(prevUser.Content) != "" {
+		desc.WriteString("## 背景与需求\n")
+		desc.WriteString(strings.TrimSpace(prevUser.Content))
+		desc.WriteString("\n\n")
+	}
+	desc.WriteString("## 讨论方案与结论\n")
+	desc.WriteString(strings.TrimSpace(target.Content))
+
+	draft := domain.ChatToTaskDraft{
+		Title:       title,
+		Description: desc.String(),
+		RepoPath:    sess.RepoPath,
+		IsCodeTask:  strings.TrimSpace(sess.RepoPath) != "",
+	}
+	res := map[string]any{"draft": draft}
+	if createTask {
+		created, err := s.CreateTask(ctx, "local", draft.Title, draft.Description, "", "", 3, draft.IsCodeTask)
+		if err != nil {
+			return nil, err
+		}
+		if created != nil && strings.TrimSpace(draft.RepoPath) != "" {
+			created.RepoPath = draft.RepoPath
+			created.IsCodeTask = true
+			_ = s.store.SaveTask(ctx, *created)
+			s.emit("state:changed", nil)
+		}
+		res["task"] = created
+	}
+	return res, nil
+}
+
+func (s *Scheduler) saveChatAttachments(sessionID string, inputs []domain.AttachmentInput) []domain.ChatAttachment {
+	if len(inputs) == 0 {
+		return nil
+	}
+	dir := filepath.Join(s.store.RootDir(), "chat-attachments", sanitizeChatToken(sessionID))
+	_ = os.MkdirAll(dir, 0o755)
+	var out []domain.ChatAttachment
+	for _, in := range inputs {
+		rawB64 := strings.TrimSpace(in.DataBase64)
+		if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(rawB64[:idx], "data:") {
+			rawB64 = rawB64[idx+1:]
+		}
+		data, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil || len(data) == 0 || len(data) > 20*1024*1024 {
+			continue
+		}
+		name := sanitizeChatFilename(in.Name)
+		if name == "" {
+			name = "attachment.bin"
+		}
+		id := "catt_" + uuid.NewString()[:8]
+		dst := filepath.Join(dir, id+"_"+name)
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			continue
+		}
+		mimeLow := strings.ToLower(strings.TrimSpace(in.MimeType))
+		extLow := strings.ToLower(filepath.Ext(name))
+		isImg := strings.HasPrefix(mimeLow, "image/") || extLow == ".png" || extLow == ".jpg" || extLow == ".jpeg" || extLow == ".gif" || extLow == ".webp"
+		out = append(out, domain.ChatAttachment{
+			ID:       id,
+			Name:     name,
+			MimeType: in.MimeType,
+			Path:     dst,
+			Size:     int64(len(data)),
+			IsImage:  isImg,
+		})
+	}
+	return out
+}
+
+func deriveChatSessionTitle(text string, atts []domain.AttachmentInput) string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		if len(atts) > 0 && strings.TrimSpace(atts[0].Name) != "" {
+			return "图片/文件：" + truncateRunes(strings.TrimSpace(atts[0].Name), 18)
+		}
+		return "新对话"
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	if idx := strings.IndexByte(s, '\n'); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	s = strings.TrimLeft(s, "#*-• \t")
+	return truncateRunes(s, 22)
+}
+
+func truncateChatPreview(text string, atts []domain.ChatAttachment) string {
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\r", " "), "\n", " "))
+	if s == "" && len(atts) > 0 {
+		return fmt.Sprintf("[附件] %s", atts[0].Name)
+	}
+	return truncateRunes(s, 60)
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "…"
+}
+
+func sanitizeChatToken(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
+}
+
+func sanitizeChatFilename(s string) string {
+	base := filepath.Base(strings.TrimSpace(s))
+	base = strings.Map(func(r rune) rune {
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
+			return '_'
+		default:
+			return r
+		}
+	}, base)
+	return strings.TrimSpace(base)
+}
+
+func nonEmptyStrings(items ...string) []string {
+	var out []string
+	for _, it := range items {
+		if t := strings.TrimSpace(it); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}

@@ -243,6 +243,22 @@ CREATE TABLE IF NOT EXISTS connect_paired_devices (
 	payload_json TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+	id TEXT PRIMARY KEY,
+	pinned INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL,
+	payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_order ON chat_sessions(pinned DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_connect_devices_upd ON connect_paired_devices(updated_at DESC);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
@@ -1864,4 +1880,158 @@ LIMIT ?
 		}
 	}
 	return out, nil
+}
+
+// =========================================================================
+// Freeform AI Chat Persistence (chat_sessions / chat_messages)
+// =========================================================================
+
+func (s *Store) ListChatSessions(ctx context.Context) ([]domain.ChatSession, error) {
+	rows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_sessions ORDER BY pinned DESC, updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.ChatSession, 0)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var sess domain.ChatSession
+		if err := json.Unmarshal([]byte(raw), &sess); err == nil && sess.ID != "" {
+			sess.Running = false
+			out = append(out, sess)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) GetChatSession(ctx context.Context, id string) (*domain.ChatSession, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, nil
+	}
+	var raw string
+	err := s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM chat_sessions WHERE id=?`, id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var sess domain.ChatSession
+	if err := json.Unmarshal([]byte(raw), &sess); err != nil {
+		return nil, err
+	}
+	sess.Running = false
+	return &sess, nil
+}
+
+func (s *Store) SaveChatSession(ctx context.Context, sess domain.ChatSession) error {
+	now := time.Now().UTC()
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = now
+	}
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = now
+	}
+	sess.Running = false
+	raw, err := json.Marshal(sess)
+	if err != nil {
+		return err
+	}
+	pinnedInt := 0
+	if sess.Pinned {
+		pinnedInt = 1
+	}
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO chat_sessions(id, pinned, updated_at, payload_json)
+VALUES(?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+	pinned=excluded.pinned,
+	updated_at=excluded.updated_at,
+	payload_json=excluded.payload_json
+`, sess.ID, pinnedInt, sess.UpdatedAt.UTC().Format(time.RFC3339Nano), string(raw))
+	return err
+}
+
+func (s *Store) DeleteChatSession(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chat_messages WHERE session_id=?`, id); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chat_sessions WHERE id=?`, id); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListChatMessages(ctx context.Context, sessionID string, limit int) ([]domain.ChatMessage, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return []domain.ChatMessage{}, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	rows, err := s.rdb().QueryContext(ctx, `
+SELECT payload_json FROM (
+	SELECT created_at, payload_json FROM chat_messages
+	WHERE session_id=?
+	ORDER BY created_at DESC
+	LIMIT ?
+) ORDER BY created_at ASC
+`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.ChatMessage, 0)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var msg domain.ChatMessage
+		if err := json.Unmarshal([]byte(raw), &msg); err == nil && msg.ID != "" {
+			out = append(out, msg)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) SaveChatMessage(ctx context.Context, msg domain.ChatMessage) error {
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO chat_messages(id, session_id, created_at, payload_json)
+VALUES(?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+	payload_json=excluded.payload_json
+`, msg.ID, msg.SessionID, msg.CreatedAt.UTC().Format(time.RFC3339Nano), string(raw))
+	return err
+}
+
+func (s *Store) ClearChatMessages(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM chat_messages WHERE session_id=?`, sessionID)
+	return err
 }

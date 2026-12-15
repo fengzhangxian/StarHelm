@@ -868,6 +868,58 @@ export interface AutomationDraftResult {
   nextRunHint?: string;
 }
 
+export interface ChatReference {
+  kind: 'task' | 'codereview' | string;
+  id: string;
+  label: string;
+  sub?: string;
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType?: string;
+  path?: string;
+  size?: number;
+  isImage?: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string;
+  role: 'user' | 'assistant' | string;
+  content: string;
+  attachments?: ChatAttachment[];
+  refs?: ChatReference[];
+  engine?: string;
+  error?: string;
+  createdAt: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  pinned?: boolean;
+  stationId?: string;
+  subAgent?: string;
+  model?: string;
+  effort?: string;
+  repoPath?: string;
+  includeWorkspaceCtx: boolean;
+  lastPreview?: string;
+  messageCount?: number;
+  running?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatSessionDetail {
+  session: ChatSession;
+  messages: ChatMessage[];
+  running?: boolean;
+  streamingText?: string;
+}
+
 export interface ConnectionSnapshot {
   state: 'disconnected' | 'connecting' | 'connected' | 'offline';
   routeKind?: RouteKind;

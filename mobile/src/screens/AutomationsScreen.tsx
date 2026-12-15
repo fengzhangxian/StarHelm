@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -56,6 +56,8 @@ export interface AutomationsScreenProps {
   onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
   onGenerateDraft?: (req: AutomationDraftRequest) => Promise<AutomationDraftResult>;
   onCancelGenerateDraft?: (requestId: string) => Promise<void>;
+  pendingAISeed?: string;
+  onConsumeAISeed?: () => void;
   onJumpToTask: (taskId: string) => void;
 }
 
@@ -82,6 +84,8 @@ export function AutomationsScreen({
   onTestCallback,
   onGenerateDraft,
   onCancelGenerateDraft,
+  pendingAISeed,
+  onConsumeAISeed,
   onJumpToTask,
 }: AutomationsScreenProps) {
   const [subTab, setSubTab] = useState<AutoTab>('rules');
@@ -91,6 +95,16 @@ export function AutomationsScreen({
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
   const [enablingTplId, setEnablingTplId] = useState<string | null>(null);
+  const [editorAISeed, setEditorAISeed] = useState('');
+
+  useEffect(() => {
+    if (pendingAISeed && pendingAISeed.trim()) {
+      setEditingRule(null);
+      setEditorAISeed(pendingAISeed.trim());
+      setEditorOpen(true);
+      onConsumeAISeed?.();
+    }
+  }, [pendingAISeed, onConsumeAISeed]);
 
   const rulesListRef = useRef<FlatList<AutomationRule> | null>(null);
   const runsListRef = useRef<FlatList<AutomationRun> | null>(null);
@@ -823,7 +837,11 @@ export function AutomationsScreen({
         repos={repos}
         dingTalkSuggestions={dingTalkSuggestions}
         online={online}
-        onClose={() => setEditorOpen(false)}
+        onClose={() => {
+          setEditorOpen(false);
+          setEditorAISeed('');
+        }}
+        initialAISeed={editorAISeed}
         onSave={onSaveRule}
         onDelete={onDeleteRule}
         onRunNow={async id => {

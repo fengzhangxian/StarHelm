@@ -90,6 +90,15 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.testAutomationCallback":   true,
 	"mobile.generateAutomationDraft":  true,
 	"mobile.cancelAutomationDraft":    true,
+	"mobile.listChatSessions":         true,
+	"mobile.getChatSession":           true,
+	"mobile.createChatSession":        true,
+	"mobile.updateChatSession":        true,
+	"mobile.deleteChatSession":        true,
+	"mobile.sendChatMessage":          true,
+	"mobile.stopChatTurn":             true,
+	"mobile.searchChatRefs":           true,
+	"mobile.convertChatToTask":        true,
 	"mobile.fetchTaskMeta":            true,
 	"mobile.editTask":                 true,
 	"mobile.postponeTasks":            true,
@@ -261,7 +270,10 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 	case "mobile.listAutomations", "mobile.listAutomationTemplates", "mobile.saveAutomation",
 		"mobile.deleteAutomation", "mobile.toggleAutomation", "mobile.runAutomationNow",
 		"mobile.listAutomationRuns", "mobile.deleteAutomationRun", "mobile.clearAutomationRuns",
-		"mobile.testAutomationCallback", "mobile.generateAutomationDraft", "mobile.cancelAutomationDraft":
+		"mobile.testAutomationCallback", "mobile.generateAutomationDraft", "mobile.cancelAutomationDraft",
+		"mobile.listChatSessions", "mobile.getChatSession", "mobile.createChatSession",
+		"mobile.updateChatSession", "mobile.deleteChatSession", "mobile.sendChatMessage",
+		"mobile.stopChatTurn", "mobile.searchChatRefs", "mobile.convertChatToTask":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.fetchTaskMeta",

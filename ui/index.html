@@ -6,6 +6,7 @@
 <title>星舵 StarHelm</title>
 <link rel="stylesheet" href="styles.css" />
 <link rel="stylesheet" href="smart-suite.css" />
+<link rel="stylesheet" href="chat.css" />
 <script>
 (() => {
   try {
@@ -105,6 +106,9 @@
           <span class="tb-bell-badge" id="activityBellBadge" style="display:none">0</span>
         </button>
       </div>
+      <button class="icon-btn" id="btnChatDrawer" title="星舵助手 · 随手聊 (Ctrl+/)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M9.5 9.5h.01M14.5 9.5h.01"/></svg>
+      </button>
       <button class="icon-btn" id="btnQuickCapture" title="极速捕获待办（支持贴截图/报错日志，AI 自动提炼 · Ctrl+Shift+N / Alt+Shift+N）">
         <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
       </button>
@@ -1346,11 +1350,14 @@
   <div class="ctx-menu" id="taskCtxMenu" role="menu" aria-hidden="true"></div>
   <!-- Global Context-Aware Native Desktop Context Menu -->
   <div class="ctx-menu is-global-ctx" id="globalCtxMenu" role="menu" aria-hidden="true"></div>
+  <!-- Global Slide-Over AI Chat Drawer -->
+  <div class="chat-drawer-layer" id="chatDrawerLayer" aria-hidden="true"></div>
 </div>
 
 <script src="app.js"></script>
 <script src="smart-suite.js"></script>
 <script src="code-review.js"></script>
+<script src="chat.js"></script>
 <script src="connect.js"></script>
 </body>
 </html>

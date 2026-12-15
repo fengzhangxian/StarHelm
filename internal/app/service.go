@@ -2167,6 +2167,86 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"ok": true, "cancelled": s.sched.CancelAutomationDraft(p.RequestID)}, nil
 
+	case "listChatSessions":
+		return s.sched.ListChatSessions(ctx)
+
+	case "getChatSession":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		return s.sched.GetChatSession(ctx, p.ID)
+
+	case "createChatSession":
+		var p struct {
+			Title               string           `json:"title"`
+			RepoPath            string           `json:"repoPath"`
+			StationID           domain.StationID `json:"stationId"`
+			IncludeWorkspaceCtx *bool            `json:"includeWorkspaceCtx"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.sched.CreateChatSession(ctx, p.Title, p.RepoPath, p.StationID, p.IncludeWorkspaceCtx)
+
+	case "updateChatSession":
+		var patch scheduler.ChatSessionPatch
+		if err := json.Unmarshal(raw, &patch); err != nil || strings.TrimSpace(patch.ID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		return s.sched.UpdateChatSession(ctx, patch)
+
+	case "deleteChatSession":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		if err := s.sched.DeleteChatSession(ctx, p.ID); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "sendChatMessage":
+		var req domain.SendChatMessageRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.sched.SendChatMessage(ctx, req)
+
+	case "stopChatTurn":
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		return map[string]bool{"ok": true, "stopped": s.sched.StopChatTurn(p.SessionID)}, nil
+
+	case "searchChatRefs":
+		var p struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.sched.SearchChatRefs(ctx, p.Query, p.Limit), nil
+
+	case "convertChatToTask":
+		var p struct {
+			SessionID  string `json:"sessionId"`
+			MessageID  string `json:"messageId"`
+			CreateTask bool   `json:"createTask"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		return s.sched.ConvertChatToTask(ctx, p.SessionID, p.MessageID, p.CreateTask)
+
 	case "previewSound":
 		var p struct {
 			Preset string `json:"preset"`

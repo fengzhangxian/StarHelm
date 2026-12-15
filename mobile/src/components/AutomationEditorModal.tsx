@@ -64,6 +64,7 @@ export interface AutomationEditorModalProps {
   onTestCallback: (cb: AutomationCallback) => Promise<AutomationCallbackResult>;
   onGenerateDraft?: (req: AutomationDraftRequest) => Promise<AutomationDraftResult>;
   onCancelGenerateDraft?: (requestId: string) => Promise<void>;
+  initialAISeed?: string;
 }
 
 export function AutomationEditorModal(props: AutomationEditorModalProps) {
@@ -86,6 +87,7 @@ function AutomationEditorModalInner({
   onTestCallback,
   onGenerateDraft,
   onCancelGenerateDraft,
+  initialAISeed,
 }: AutomationEditorModalProps) {
   const insets = useSafeAreaInsets();
   const defaultStationId = stations[0]?.id || 'orca';
@@ -111,6 +113,8 @@ function AutomationEditorModalInner({
   const [aiSummary, setAiSummary] = useState('');
   const [aiEngine, setAiEngine] = useState('');
   const [aiFallback, setAiFallback] = useState(false);
+  const [aiErrorDetail, setAiErrorDetail] = useState('');
+  const [aiPreferredEngine, setAiPreferredEngine] = useState('');
   const [aiNextRunHint, setAiNextRunHint] = useState('');
   const aiReqIdRef = useRef('');
   const aiBeforeDraftRef = useRef<AutomationRule | null>(null);
@@ -146,6 +150,7 @@ function AutomationEditorModalInner({
     setAiSummary('');
     setAiEngine('');
     setAiFallback(false);
+    setAiErrorDetail('');
     setAiNextRunHint('');
   };
 
@@ -159,8 +164,11 @@ function AutomationEditorModalInner({
     setAdvOpen(false);
     setPromptMode(base.id && base.prompt.trim() ? 'preview' : 'edit');
     setCbTestRes({});
-    resetAIState(!base.id);
-  }, [visible, initialRule, defaultStationId]);
+    resetAIState(!base.id || Boolean(initialAISeed));
+    if (initialAISeed) {
+      setAiInput(initialAISeed);
+    }
+  }, [visible, initialRule, defaultStationId, initialAISeed]);
 
   const isEditingExisting = Boolean(draft.id);
   const isDirty = useMemo(
@@ -253,6 +261,7 @@ function AutomationEditorModalInner({
         description: desc,
         currentDraft: includeCurrent ? draft : undefined,
         history: aiHistory,
+        preferredEngine: aiPreferredEngine || undefined,
         requestId: reqId,
       });
       if (aiReqIdRef.current !== reqId) return;
@@ -267,6 +276,7 @@ function AutomationEditorModalInner({
         setAiSummary(res.summary || '已生成自动化规则草稿');
         setAiEngine(res.engine || '');
         setAiFallback(Boolean(res.fallback));
+        setAiErrorDetail(res.errorDetail || '');
         setAiNextRunHint(res.nextRunHint || '');
         setPromptMode(nextRule.prompt.trim() ? 'preview' : 'edit');
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
@@ -520,6 +530,36 @@ function AutomationEditorModalInner({
                       )}
                     </View>
 
+                    <View style={styles.chipWrap}>
+                      {[{ id: '', name: '自动引擎' }, ...stations.filter(s => s.ready).slice(0, 5)].map(st => {
+                        const active = aiPreferredEngine === st.id;
+                        return (
+                          <Pressable
+                            key={st.id || '__auto__'}
+                            disabled={aiLoading}
+                            onPress={() => setAiPreferredEngine(st.id)}
+                            style={[
+                              styles.miniChip,
+                              {
+                                backgroundColor: active ? theme.card : 'transparent',
+                                borderColor: active ? theme.accent : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: active ? theme.accent : theme.text2,
+                                fontSize: 11,
+                                fontWeight: active ? '700' : '500',
+                              }}
+                            >
+                              {st.name}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+
                     <TextInput
                       style={[
                         styles.aiInput,
@@ -579,6 +619,11 @@ function AutomationEditorModalInner({
                         <Text style={{ color: theme.text1, fontSize: 12, lineHeight: 17 }}>
                           {aiSummary}
                         </Text>
+                        {aiFallback && Boolean(aiErrorDetail) && (
+                          <Text style={{ color: theme.warn, fontSize: 11, lineHeight: 15 }}>
+                            原因：{aiErrorDetail}
+                          </Text>
+                        )}
                         {Boolean(aiNextRunHint) && (
                           <Text style={{ color: theme.text3, fontSize: 11 }}>
                             下次计划：{aiNextRunHint}

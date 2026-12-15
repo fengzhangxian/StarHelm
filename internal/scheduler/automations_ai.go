@@ -85,16 +85,20 @@ func (s *Scheduler) GenerateAutomationDraft(ctx context.Context, req domain.Auto
 	if intelHasReadyAI(cfg, stations) {
 		prompt := buildAutomationDraftPrompt(req, cfg, stations, time.Now())
 		preferred := strings.TrimSpace(req.PreferredEngine)
+		strict := preferred != "" && !strings.EqualFold(preferred, "auto")
 		if preferred == "" {
 			preferred = intelPreferredEngine(cfg)
 		}
-		aiCtx, aiCancel := context.WithTimeout(runCtx, 95*time.Second)
+		// Give each candidate a bounded 45s window inside a generous 180s outer budget so if the first
+		// CLI candidate hangs/times out, healthy fallback engines (e.g. Antigravity) still get a full turn!
+		aiCtx, aiCancel := context.WithTimeout(runCtx, 180*time.Second)
 		raw, engine, err := sources.RunUnifiedHelperAI(aiCtx, cfg, stations, sources.HelperAIOptions{
 			PreferredEngine:  preferred,
+			StrictEngine:     strict,
 			SystemPrompt:     "你是星舵（StarHelm）自动化规则配置助手。你必须只输出一个合法 JSON 对象，禁止输出任何 Markdown 围栏之外的解释文字。",
 			UserPrompt:       prompt,
 			Temperature:      0.2,
-			Timeout:          90 * time.Second,
+			Timeout:          45 * time.Second,
 			BackgroundBudget: false,
 		})
 		aiCancel()
@@ -282,34 +286,50 @@ func buildAutomationDraftPrompt(req domain.AutomationDraftRequest, cfg domain.Ap
 }
 
 func parseAutomationDraftJSON(raw string) (domain.AutomationRule, string, bool) {
+	tryParse := func(candidate string) (domain.AutomationRule, string, bool) {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			return domain.AutomationRule{}, "", false
+		}
+		var wrapped struct {
+			Summary string                 `json:"summary"`
+			Rule    *domain.AutomationRule `json:"rule"`
+		}
+		if err := json.Unmarshal([]byte(candidate), &wrapped); err == nil && wrapped.Rule != nil {
+			if strings.TrimSpace(wrapped.Rule.Name) != "" || strings.TrimSpace(wrapped.Rule.Prompt) != "" {
+				return *wrapped.Rule, strings.TrimSpace(wrapped.Summary), true
+			}
+		}
+		var direct domain.AutomationRule
+		if err := json.Unmarshal([]byte(candidate), &direct); err == nil {
+			if strings.TrimSpace(direct.Name) != "" || strings.TrimSpace(direct.Prompt) != "" {
+				return direct, "", true
+			}
+		}
+		return domain.AutomationRule{}, "", false
+	}
+
 	cleaned := strings.TrimSpace(raw)
+	// 1. Prefer explicit ```json ... ``` fenced block first so preamble tokens like {{date}} never corrupt extraction.
+	if fenceStart := strings.Index(cleaned, "```"); fenceStart >= 0 {
+		rest := cleaned[fenceStart+3:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[nl+1:]
+		}
+		if fenceEnd := strings.Index(rest, "```"); fenceEnd >= 0 {
+			if r, s, ok := tryParse(rest[:fenceEnd]); ok {
+				return r, s, true
+			}
+		}
+	}
+	// 2. Fallback to outermost { ... } slice
 	if idx := strings.Index(cleaned, "{"); idx >= 0 {
 		cleaned = cleaned[idx:]
 	}
 	if idx := strings.LastIndex(cleaned, "}"); idx >= 0 {
 		cleaned = cleaned[:idx+1]
 	}
-	if cleaned == "" {
-		return domain.AutomationRule{}, "", false
-	}
-
-	var wrapped struct {
-		Summary string                 `json:"summary"`
-		Rule    *domain.AutomationRule `json:"rule"`
-	}
-	if err := json.Unmarshal([]byte(cleaned), &wrapped); err == nil && wrapped.Rule != nil {
-		if strings.TrimSpace(wrapped.Rule.Name) != "" || strings.TrimSpace(wrapped.Rule.Prompt) != "" {
-			return *wrapped.Rule, strings.TrimSpace(wrapped.Summary), true
-		}
-	}
-
-	var direct domain.AutomationRule
-	if err := json.Unmarshal([]byte(cleaned), &direct); err == nil {
-		if strings.TrimSpace(direct.Name) != "" || strings.TrimSpace(direct.Prompt) != "" {
-			return direct, "", true
-		}
-	}
-	return domain.AutomationRule{}, "", false
+	return tryParse(cleaned)
 }
 
 func sanitizeAutomationDraft(cand domain.AutomationRule, current *domain.AutomationRule, cfg domain.AppSettings, stations []domain.StationProbe) domain.AutomationRule {
