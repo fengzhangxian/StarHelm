@@ -15,6 +15,7 @@ import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
 import { GlassButton, GlassSurface, GlassSwitch, LiquidBackdrop } from './LiquidGlass';
+import { MarkdownView } from './MarkdownView';
 import {
   AUTO_PROMPT_VARS,
   CALLBACK_KIND_OPTIONS,
@@ -88,6 +89,7 @@ function AutomationEditorModalInner({
   );
   const [baselineSig, setBaselineSig] = useState('');
   const [advOpen, setAdvOpen] = useState(false);
+  const [promptMode, setPromptMode] = useState<'preview' | 'edit'>('edit');
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [running, setRunning] = useState(false);
@@ -115,6 +117,7 @@ function AutomationEditorModalInner({
     setDraft(base);
     setBaselineSig(normalizeRuleForCompare(base));
     setAdvOpen(false);
+    setPromptMode(base.id && base.prompt.trim() ? 'preview' : 'edit');
     setCbTestRes({});
   }, [visible, initialRule, defaultStationId]);
 
@@ -1009,53 +1012,106 @@ function AutomationEditorModalInner({
                     </View>
                   )}
 
-                  {/* Prompt + Dynamic Variable Chips */}
+                  {/* Prompt + Markdown Preview/Edit + Dynamic Variable Chips */}
                   <View style={styles.field}>
                     <View style={styles.rowBetween}>
-                      <Text style={[styles.lbl, { color: theme.text3 }]}>执行提示词（Prompt）*</Text>
-                      <Text style={{ color: theme.text3, fontSize: 11 }}>
-                        {promptText ? `${promptText.length} 字 · ${promptLines} 行` : '支持动态变量'}
-                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                        <Text style={[styles.lbl, { color: theme.text3 }]}>执行提示词（Prompt）*</Text>
+                        <Text style={{ color: theme.text3, fontSize: 11 }}>
+                          {promptText ? `${promptText.length} 字 · ${promptLines} 行` : ''}
+                        </Text>
+                      </View>
+                      <View style={[styles.modeSeg, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                        {(['preview', 'edit'] as const).map(m => {
+                          const active = promptMode === m;
+                          return (
+                            <Pressable
+                              key={m}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                setPromptMode(m);
+                              }}
+                              style={[
+                                styles.modeSegBtn,
+                                active && { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 11.5,
+                                  fontWeight: active ? '700' : '500',
+                                }}
+                              >
+                                {m === 'preview' ? '预览' : '编辑'}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
                     </View>
 
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                      <View style={{ flexDirection: 'row', gap: 6, paddingBottom: 4 }}>
-                        {AUTO_PROMPT_VARS.map(v => (
-                          <Pressable
-                            key={v.token}
-                            onPress={() => {
-                              Haptics.selectionAsync().catch(() => {});
-                              const sep =
-                                draft.prompt && !draft.prompt.endsWith(' ') && !draft.prompt.endsWith('\n')
-                                  ? ' '
-                                  : '';
-                              updateDraft({ prompt: `${draft.prompt}${sep}${v.token}` });
-                            }}
-                            style={[
-                              styles.varChip,
-                              { backgroundColor: theme.sub, borderColor: theme.border },
-                            ]}
-                          >
-                            <Text style={{ color: theme.accent, fontSize: 11, fontFamily: MONO }}>
-                              {v.token}
-                            </Text>
-                            <Text style={{ color: theme.text2, fontSize: 11 }}>{v.label}</Text>
-                          </Pressable>
-                        ))}
-                      </View>
-                    </ScrollView>
+                    {promptMode === 'preview' ? (
+                      <Pressable
+                        onPress={() => {
+                          if (!draft.prompt.trim()) setPromptMode('edit');
+                        }}
+                        style={[
+                          styles.promptPreviewBox,
+                          { backgroundColor: theme.sub, borderColor: theme.border },
+                        ]}
+                      >
+                        {draft.prompt.trim() ? (
+                          <MarkdownView theme={theme} content={draft.prompt} compact />
+                        ) : (
+                          <Text style={{ color: theme.text3, fontSize: 12.5 }}>
+                            暂无提示词内容，点击进入编辑…
+                          </Text>
+                        )}
+                      </Pressable>
+                    ) : (
+                      <>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                          <View style={{ flexDirection: 'row', gap: 6, paddingBottom: 4 }}>
+                            {AUTO_PROMPT_VARS.map(v => (
+                              <Pressable
+                                key={v.token}
+                                onPress={() => {
+                                  Haptics.selectionAsync().catch(() => {});
+                                  const sep =
+                                    draft.prompt && !draft.prompt.endsWith(' ') && !draft.prompt.endsWith('\n')
+                                      ? ' '
+                                      : '';
+                                  updateDraft({ prompt: `${draft.prompt}${sep}${v.token}` });
+                                }}
+                                style={[
+                                  styles.varChip,
+                                  { backgroundColor: theme.sub, borderColor: theme.border },
+                                ]}
+                              >
+                                <Text style={{ color: theme.accent, fontSize: 11, fontFamily: MONO }}>
+                                  {v.token}
+                                </Text>
+                                <Text style={{ color: theme.text2, fontSize: 11 }}>{v.label}</Text>
+                              </Pressable>
+                            ))}
+                          </View>
+                        </ScrollView>
 
-                    <TextInput
-                      style={[
-                        styles.promptInput,
-                        { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
-                      ]}
-                      value={draft.prompt}
-                      onChangeText={v => updateDraft({ prompt: v })}
-                      multiline
-                      placeholder="写清楚自动化触发后要智能体执行什么任务、核对什么数据、输出什么格式…"
-                      placeholderTextColor={theme.text3}
-                    />
+                        <TextInput
+                          style={[
+                            styles.promptInput,
+                            { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                          ]}
+                          value={draft.prompt}
+                          onChangeText={v => updateDraft({ prompt: v })}
+                          multiline
+                          scrollEnabled={false}
+                          placeholder="写清楚自动化触发后要智能体执行什么任务、核对什么数据、输出什么格式…"
+                          placeholderTextColor={theme.text3}
+                        />
+                      </>
+                    )}
                   </View>
                 </View>
               </GlassSurface>
@@ -1469,11 +1525,31 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    minHeight: 130,
-    maxHeight: 260,
+    minHeight: 140,
     fontSize: 13.5,
     lineHeight: 20,
     textAlignVertical: 'top',
+  },
+  modeSeg: {
+    flexDirection: 'row',
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 2,
+    gap: 2,
+  },
+  modeSegBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'transparent',
+  },
+  promptPreviewBox: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 80,
   },
   swRow: {
     flexDirection: 'row',

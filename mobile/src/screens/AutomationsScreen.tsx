@@ -386,10 +386,15 @@ export function AutomationsScreen({
                       )}
                     </View>
 
-                    {/* Row 3: Description or Prompt excerpt */}
+                    {/* Row 3: Description or plain Prompt excerpt */}
                     {(rule.description || rule.prompt) ? (
                       <Text style={[styles.excerpt, { color: theme.text2 }]} numberOfLines={2}>
-                        {rule.description || rule.prompt}
+                        {rule.description ||
+                          rule.prompt
+                            .replace(/^#+\s*/gm, '')
+                            .replace(/[*_`~]/g, '')
+                            .replace(/\s+/g, ' ')
+                            .trim()}
                       </Text>
                     ) : null}
 

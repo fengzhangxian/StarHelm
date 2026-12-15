@@ -33146,6 +33146,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function formatAutoTriggerReasonLabel(reason) {
+    const r = String(reason || '').trim().toLowerCase();
+    if (!r || r === 'manual') return '手动运行';
+    if (r === 'manual_test') return '回调测试';
+    if (r === 'cron') return '定时 Cron';
+    if (r === 'interval') return '固定间隔';
+    if (r === 'daily') return '每天定时';
+    if (r === 'weekly') return '每周定时';
+    if (r === 'event:task_completed') return '事件 · 任务完成';
+    if (r === 'event:task_failed') return '事件 · 任务失败';
+    if (r.startsWith('event:')) return '事件 · ' + r.slice(6);
+    return reason;
+  }
+
+  function formatAutoDuration(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    if (!s) return '';
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem ? `${m}分${rem}秒` : `${m}分`;
+  }
+
   function formatAutoTime(iso) {
     if (!iso) return '—';
     try {
@@ -33259,9 +33282,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const d = ui.autoDraft;
     const tab = ui.autoTab || 'editor';
     const runsScope = ui.autoRunsScope || 'selected';
-    const filteredRuns = (runsScope === 'selected' && d.id)
-      ? allRuns.filter(r => r.automationId === d.id)
-      : allRuns;
+    const ruleRuns = d.id ? allRuns.filter(r => r.automationId === d.id) : [];
+    const shownRuns = (runsScope === 'selected' && d.id) ? ruleRuns : allRuns;
+    if (!ui.autoPromptMode) {
+      ui.autoPromptMode = (d.id && String(d.prompt || '').trim()) ? 'preview' : 'edit';
+    }
+    const promptMode = ui.autoPromptMode;
 
     const stations = ui.snap?.stations || [];
     const customAgents = (ui.snap?.settings?.customAgents || []).filter(a => a.enabled);
@@ -33445,30 +33471,43 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
 
         <div class="s-field">
-          <label>
-            <span>执行提示词（Prompt）*</span>
-            <small id="autoPromptStats" style="color:var(--text-3);font-weight:400">${esc(promptStatText)}</small>
-          </label>
-          <div class="auto-prompt-bar">
-            <div class="auto-prompt-row" id="autoPromptTplRow">
-              ${quickTpls.map(tpl => `<button type="button" class="qchip" data-auto-insert-tpl="${esc(tpl.text)}" title="${esc((tpl.slash ? '/' + tpl.slash + ' · ' : '') + tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}
-              <button type="button" class="qchip is-add" id="btnAutoSaveAsTpl" title="将当前提示词保存为可复用指令模板">+ 存为模板</button>
-              <button type="button" class="qchip is-manage" data-open-stab="templates" title="管理全部指令模板">管理</button>
+          <div class="auto-prompt-hd">
+            <div class="auto-prompt-hd-l">
+              <span>执行提示词（Prompt）*</span>
+              <small id="autoPromptStats" style="color:var(--text-3);font-weight:400">${esc(promptStatText)}</small>
             </div>
-            <div class="auto-save-tpl-pop" id="autoSaveTplBox" style="display:none">
-              <input id="autoSaveTplLabel" class="native-input" style="height:26px;font-size:12px;flex:1;min-width:130px" placeholder="模板名称（如：周五周报汇总）" />
-              <input id="autoSaveTplSlash" class="native-input" style="height:26px;font-size:12px;width:110px;font-family:var(--font-mono)" placeholder="/别名（可选）" />
-              <button type="button" class="btn primary" id="btnAutoSaveTplConfirm" style="height:26px;font-size:11.5px;padding:0 10px">保存</button>
-              <button type="button" class="btn" id="btnAutoSaveTplCancel" style="height:26px;font-size:11.5px;padding:0 8px">取消</button>
-            </div>
-            <div class="auto-prompt-row is-vars">
-              <span class="auto-vars-lbl">动态变量：</span>
-              ${AUTO_PROMPT_VARS.map(v => `<button type="button" class="auto-var-chip" data-auto-insert-var="${esc(v.token)}" title="${esc(v.tip)}"><code>${esc(v.token)}</code><span>${esc(v.label)}</span></button>`).join('')}
+            <div class="auto-prompt-hd-r">
+              ${promptVal.trim() ? `<button type="button" class="sb-mini-act" id="btnAutoCopyPrompt" title="复制完整提示词 Markdown">复制</button>` : ''}
+              <div class="seg-native auto-prompt-seg">
+                <button type="button" class="${promptMode === 'preview' ? 'active' : ''}" data-auto-prompt-mode="preview">预览</button>
+                <button type="button" class="${promptMode === 'edit' ? 'active' : ''}" data-auto-prompt-mode="edit">编辑</button>
+              </div>
             </div>
           </div>
-          <div class="slash-field-wrap">
-            <textarea id="autoPrompt" class="native-ta" style="min-height:156px" placeholder="输入提示词，按 / 随时调用指令模板或本地技能（如 /weekly-report）...">${esc(promptVal)}</textarea>
-          </div>
+          ${promptMode === 'preview' ? `
+            <div class="auto-prompt-preview md-prose${promptVal.trim() ? '' : ' is-empty'}" id="autoPromptPreview" title="双击切换到编辑模式">
+              ${promptVal.trim() ? renderMarkdown(promptVal, '') : '<span class="auto-prompt-empty-hint">暂无提示词内容，点击右上角「编辑」或双击此处输入…</span>'}
+            </div>` : `
+            <div class="auto-prompt-bar">
+              <div class="auto-prompt-row" id="autoPromptTplRow">
+                ${quickTpls.map(tpl => `<button type="button" class="qchip" data-auto-insert-tpl="${esc(tpl.text)}" title="${esc((tpl.slash ? '/' + tpl.slash + ' · ' : '') + tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}
+                <button type="button" class="qchip is-add" id="btnAutoSaveAsTpl" title="将当前提示词保存为可复用指令模板">+ 存为模板</button>
+                <button type="button" class="qchip is-manage" data-open-stab="templates" title="管理全部指令模板">管理</button>
+              </div>
+              <div class="auto-save-tpl-pop" id="autoSaveTplBox" style="display:none">
+                <input id="autoSaveTplLabel" class="native-input" style="height:26px;font-size:12px;flex:1;min-width:130px" placeholder="模板名称（如：周五周报汇总）" />
+                <input id="autoSaveTplSlash" class="native-input" style="height:26px;font-size:12px;width:110px;font-family:var(--font-mono)" placeholder="/别名（可选）" />
+                <button type="button" class="btn primary" id="btnAutoSaveTplConfirm" style="height:26px;font-size:11.5px;padding:0 10px">保存</button>
+                <button type="button" class="btn" id="btnAutoSaveTplCancel" style="height:26px;font-size:11.5px;padding:0 8px">取消</button>
+              </div>
+              <div class="auto-prompt-row is-vars">
+                <span class="auto-vars-lbl">动态变量：</span>
+                ${AUTO_PROMPT_VARS.map(v => `<button type="button" class="auto-var-chip" data-auto-insert-var="${esc(v.token)}" title="${esc(v.tip)}"><code>${esc(v.token)}</code><span>${esc(v.label)}</span></button>`).join('')}
+              </div>
+            </div>
+            <div class="slash-field-wrap">
+              <textarea id="autoPrompt" class="native-ta auto-prompt-ta" placeholder="输入提示词（支持 Markdown），按 / 随时调用指令模板或本地技能（如 /weekly-report）...">${esc(promptVal)}</textarea>
+            </div>`}
         </div>
       </div>
 
@@ -33520,33 +33559,43 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>`;
 
+    ui.autoRunExpanded = ui.autoRunExpanded || Object.create(null);
     const runsHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
         <div class="seg-native">
-          <button type="button" class="${runsScope === 'selected' ? 'active' : ''}" data-auto-runs-scope="selected">当前规则记录 (${filteredRuns.length})</button>
+          <button type="button" class="${runsScope === 'selected' ? 'active' : ''}" data-auto-runs-scope="selected">当前规则记录 (${ruleRuns.length})</button>
           <button type="button" class="${runsScope === 'all' ? 'active' : ''}" data-auto-runs-scope="all">全部执行记录 (${allRuns.length})</button>
         </div>
         <button type="button" class="btn" id="btnAutoRefreshRuns" style="height:27px;font-size:11.5px">刷新记录</button>
       </div>
-      ${filteredRuns.length ? filteredRuns.map(run => {
+      ${shownRuns.length ? shownRuns.map((run, runIdx) => {
         const stDot = run.status === 'completed' ? 'ok' : run.status === 'failed' ? 'err' : 'run pulse';
         const stLbl = run.status === 'completed' ? '已完成' : run.status === 'failed' ? '失败' : '执行中';
         const cbPills = (run.callbackResults || []).map(cr =>
           `<span class="auto-cb-pill ${cr.success ? 'is-ok' : 'is-err'}" title="${esc(cr.detail || '')}">${cr.success ? '✓' : '✗'} ${esc(cr.kind)}${cr.statusCode ? ' HTTP ' + cr.statusCode : ''}${cr.detail ? ' · ' + esc(cr.detail.slice(0, 48)) : ''}</span>`
         ).join('');
+        const sumText = String(run.summary || '').trim();
+        const isLongSum = Boolean(sumText && (sumText.length > 360 || sumText.split('\n').length > 7));
+        const isExpanded = (run.id in ui.autoRunExpanded) ? Boolean(ui.autoRunExpanded[run.id]) : (runIdx === 0 || !isLongSum);
+        const durTxt = formatAutoDuration(run.durationSec);
         return `
-          <div class="auto-run-card">
+          <div class="auto-run-card" data-auto-run-id="${esc(run.id)}">
             <div class="auto-run-hd">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
                 <i class="s-dot ${stDot}"></i>
                 <strong style="font-size:12.5px">${esc(run.automationName || run.automationId)}</strong>
                 <span class="st-pill-tag">${stLbl}</span>
-                <span class="st-pill-tag">${esc(run.triggerReason || 'manual')}</span>
-                <span style="font-size:11px;color:var(--text-3)">${esc(formatAutoTime(run.startedAt))}${run.durationSec ? ` · ${run.durationSec}s` : ''}</span>
+                <span class="st-pill-tag">${esc(formatAutoTriggerReasonLabel(run.triggerReason))}</span>
+                <span style="font-size:11px;color:var(--text-3)">${esc(formatAutoTime(run.startedAt))}${durTxt ? ` · ${esc(durTxt)}` : ''}</span>
               </div>
-              ${run.taskId ? `<button type="button" class="sb-mini-act" data-auto-jump-task="${esc(run.taskId)}">查看任务终端 →</button>` : ''}
+              <div class="auto-run-acts">
+                ${sumText ? `<button type="button" class="sb-mini-act" data-auto-copy-run="${esc(run.id)}" title="复制本次执行报告">复制报告</button>` : ''}
+                ${isLongSum ? `<button type="button" class="sb-mini-act" data-auto-toggle-run="${esc(run.id)}">${isExpanded ? '收起' : '展开全文'}</button>` : ''}
+                ${run.taskId ? `<button type="button" class="sb-mini-act" data-auto-jump-task="${esc(run.taskId)}">查看任务终端 →</button>` : ''}
+              </div>
             </div>
-            ${run.summary ? `<div class="auto-run-sum md-prose">${renderMarkdown(run.summary, run.taskId || '')}</div>` : ''}
+            ${sumText ? `<div class="auto-run-sum md-prose${isExpanded ? '' : ' is-collapsed'}">${renderMarkdown(sumText, run.taskId || '')}</div>` : ''}
+            ${isLongSum && !isExpanded ? `<button type="button" class="auto-run-expand-bar" data-auto-toggle-run="${esc(run.id)}">展开完整执行报告 ▾</button>` : ''}
             ${run.error ? `<div style="font-size:11.5px;color:var(--danger)">错误：${esc(run.error)}</div>` : ''}
             ${cbPills ? `<div class="auto-cb-pills">${cbPills}</div>` : ''}
           </div>`;
@@ -33603,7 +33652,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
             ${d.id ? `<div class="seg-native">
               <button type="button" class="${tab === 'editor' ? 'active' : ''}" data-auto-tab="editor">规则配置</button>
-              <button type="button" class="${tab === 'runs' ? 'active' : ''}" data-auto-tab="runs">执行记录 (${filteredRuns.length})</button>
+              <button type="button" class="${tab === 'runs' ? 'active' : ''}" data-auto-tab="runs">执行记录 (${ruleRuns.length})</button>
             </div>` : ''}
           </div>
           <div class="auto-detail-scroll">
@@ -33643,8 +33692,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnAutoNew') {
+      if (ui.autoTab === 'editor') syncAutomationDraftFromDOM();
+      if (isAutomationDraftDirty()) {
+        const nowTs = Date.now();
+        if (ui._autoDiscardArmKey !== '__new__' || nowTs > (ui._autoDiscardArmUntil || 0)) {
+          ui._autoDiscardArmKey = '__new__';
+          ui._autoDiscardArmUntil = nowTs + 4000;
+          toast('当前规则有未保存修改，4 秒内再次点击「+ 新建」将放弃修改', 'warn');
+          return;
+        }
+      }
+      ui._autoDiscardArmKey = '';
       ui.autoSelectedId = '';
       ui.autoDraft = createBlankAutomationRule();
+      ui.autoPromptMode = 'edit';
       ui.autoTab = 'editor';
       renderAutomationsPanel($('#mainStage'));
       return;
@@ -33671,27 +33732,90 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const runBtn = e.target.closest('[data-auto-run]');
     if (runBtn) {
       e.stopPropagation();
+      if (runBtn.disabled) return;
       const rid = runBtn.dataset.autoRun;
+      const stopLoading = beginButtonLoading(runBtn, '启动中…');
       try {
         await callBackend('runAutomationNow', { id: rid });
         toast('已立即触发自动化执行，可在执行记录中追踪进度');
         const hit = (ui.automations || []).find(r => r.id === rid);
         ui.autoSelectedId = rid;
         ui.autoDraft = hit ? JSON.parse(JSON.stringify(hit)) : null;
+        ui.autoPromptMode = (hit && String(hit.prompt || '').trim()) ? 'preview' : 'edit';
         ui.autoTab = 'runs';
         await loadAutomationsData(true);
       } catch (err) { toast('触发失败：' + (err?.message || err), 'warn'); }
+      finally { stopLoading(); }
       return;
     }
     const selCard = e.target.closest('[data-auto-select]');
     if (selCard) {
       const rid = selCard.dataset.autoSelect;
+      if (rid === ui.autoSelectedId && ui.autoDraft?.id === rid) return;
+      if (ui.autoTab === 'editor') syncAutomationDraftFromDOM();
+      if (isAutomationDraftDirty()) {
+        const nowTs = Date.now();
+        if (ui._autoDiscardArmKey !== rid || nowTs > (ui._autoDiscardArmUntil || 0)) {
+          ui._autoDiscardArmKey = rid;
+          ui._autoDiscardArmUntil = nowTs + 4000;
+          toast('当前规则有未保存修改，4 秒内再次点击将放弃修改并切换', 'warn');
+          return;
+        }
+      }
+      ui._autoDiscardArmKey = '';
       const hit = (ui.automations || []).find(r => r.id === rid);
       if (hit) {
         ui.autoSelectedId = hit.id;
         ui.autoDraft = JSON.parse(JSON.stringify(hit));
+        ui.autoPromptMode = String(hit.prompt || '').trim() ? 'preview' : 'edit';
         renderAutomationsPanel($('#mainStage'));
       }
+      return;
+    }
+    if (e.target.closest?.('#autoPromptPreview.is-empty') && ui.autoDraft) {
+      ui.autoPromptMode = 'edit';
+      renderAutomationsPanel($('#mainStage'));
+      setTimeout(() => $('#autoPrompt')?.focus(), 20);
+      return;
+    }
+    const pmBtn = e.target.closest('[data-auto-prompt-mode]');
+    if (pmBtn && ui.autoDraft) {
+      const nextMode = pmBtn.dataset.autoPromptMode === 'edit' ? 'edit' : 'preview';
+      if (ui.autoPromptMode === 'edit') syncAutomationDraftFromDOM();
+      ui.autoPromptMode = nextMode;
+      renderAutomationsPanel($('#mainStage'));
+      if (nextMode === 'edit') setTimeout(() => $('#autoPrompt')?.focus(), 20);
+      return;
+    }
+    if (id === 'btnAutoCopyPrompt' && ui.autoDraft) {
+      if (ui.autoPromptMode === 'edit') syncAutomationDraftFromDOM();
+      const txt = String(ui.autoDraft.prompt || '').trim();
+      if (txt) {
+        try { await navigator.clipboard.writeText(txt); toast('已复制提示词 Markdown'); }
+        catch { toast('复制失败', 'warn'); }
+      }
+      return;
+    }
+    const copyRunBtn = e.target.closest('[data-auto-copy-run]');
+    if (copyRunBtn) {
+      const runId = copyRunBtn.dataset.autoCopyRun;
+      const hitRun = (ui.automationRuns || []).find(r => r.id === runId);
+      const txt = String(hitRun?.summary || '').trim();
+      if (txt) {
+        try { await navigator.clipboard.writeText(txt); toast('已复制执行报告'); }
+        catch { toast('复制失败', 'warn'); }
+      }
+      return;
+    }
+    const togRunBtn = e.target.closest('[data-auto-toggle-run]');
+    if (togRunBtn) {
+      const runId = togRunBtn.dataset.autoToggleRun;
+      ui.autoRunExpanded = ui.autoRunExpanded || Object.create(null);
+      const card = togRunBtn.closest('.auto-run-card');
+      const sumEl = card?.querySelector('.auto-run-sum');
+      const currentlyCollapsed = Boolean(sumEl?.classList.contains('is-collapsed'));
+      ui.autoRunExpanded[runId] = currentlyCollapsed;
+      renderAutomationsPanel($('#mainStage'));
       return;
     }
     const tabBtn = e.target.closest('[data-auto-tab]');
@@ -33711,6 +33835,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (jumpTask) {
       const tid = jumpTask.dataset.autoJumpTask;
       if (tid) {
+        const targetTask = (ui.snap?.tasks || []).find(x => x.id === tid);
+        if (targetTask) {
+          if (targetTask.st === 'done' || targetTask.st === 'failed' || targetTask.st === 'cancelled') {
+            ui.showHistory = true;
+            ui._sbForceCollapsed?.delete?.('history');
+          } else if (targetTask.st === 'archived') {
+            ui.showArchived = true;
+            ui.showArchivedGrp = true;
+            ui._sbForceCollapsed?.delete?.('archived');
+          }
+        }
         ui.selectedId = tid;
         activatePanel('tasks');
         notifyBackendFocusTask(tid, false);
@@ -33849,6 +33984,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       clone.runCount = 0;
       ui.autoSelectedId = '';
       ui.autoDraft = clone;
+      ui.autoPromptMode = 'edit';
       ui.autoTab = 'editor';
       renderAutomationsPanel($('#mainStage'));
       toast('已复制为新规则草稿，确认后点击保存即可生效');
@@ -33896,7 +34032,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       if (!String(ui.autoDraft.prompt || '').trim()) {
         toast('请填写执行提示词（Prompt）', 'warn');
-        $('#autoPrompt')?.focus();
+        ui.autoPromptMode = 'edit';
+        renderAutomationsPanel($('#mainStage'));
+        setTimeout(() => $('#autoPrompt')?.focus(), 20);
         return;
       }
       const pv = computeAutoSchedulePreview(ui.autoDraft.trigger);
@@ -33927,10 +34065,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnAutoRunSelected' && ui.autoDraft?.id) {
       const btn = e.target.closest('button') || e.target;
       if (btn.disabled) return;
-      const stopLoading = beginButtonLoading(btn, '启动中…');
+      syncAutomationDraftFromDOM();
+      const hadUnsaved = isAutomationDraftDirty();
+      if (hadUnsaved) {
+        if (!String(ui.autoDraft.name || '').trim()) {
+          toast('请填写自动化规则名称', 'warn');
+          $('#autoName')?.focus();
+          return;
+        }
+        if (!String(ui.autoDraft.prompt || '').trim()) {
+          toast('请填写执行提示词（Prompt）', 'warn');
+          ui.autoPromptMode = 'edit';
+          renderAutomationsPanel($('#mainStage'));
+          setTimeout(() => $('#autoPrompt')?.focus(), 20);
+          return;
+        }
+        const pv = computeAutoSchedulePreview(ui.autoDraft.trigger);
+        if (!pv.ok) {
+          toast(pv.error || '触发规则配置无效', 'warn');
+          return;
+        }
+      }
+      const stopLoading = beginButtonLoading(btn, hadUnsaved ? '保存并启动…' : '启动中…');
       try {
+        if (hadUnsaved) {
+          const saved = await callBackend('saveAutomation', ui.autoDraft);
+          ui.autoSelectedId = saved.id;
+          ui.autoDraft = JSON.parse(JSON.stringify(saved));
+        }
         await callBackend('runAutomationNow', { id: ui.autoDraft.id });
-        toast('已立即触发自动化执行');
+        toast(hadUnsaved ? '已保存修改并立即触发自动化执行' : '已立即触发自动化执行');
         ui.autoTab = 'runs';
         await loadAutomationsData(true);
       } catch (err) {
@@ -33961,6 +34125,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (btn.isConnected) { btn.dataset.armed = '0'; btn.textContent = '删除规则'; }
       }
       return;
+    }
+  });
+  document.addEventListener('dblclick', e => {
+    const pv = e.target.closest?.('#autoPromptPreview');
+    if (!pv || !ui.autoDraft) return;
+    ui.autoPromptMode = 'edit';
+    renderAutomationsPanel($('#mainStage'));
+    setTimeout(() => $('#autoPrompt')?.focus(), 20);
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 's' && ui.activePanel === 'automations' && ui.autoTab === 'editor' && $('#autoStudio')) {
+      e.preventDefault();
+      $('#btnAutoSave')?.click();
     }
   });
   document.addEventListener('input', e => {
