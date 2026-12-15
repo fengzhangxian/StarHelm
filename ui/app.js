@@ -3506,7 +3506,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h8M8 14h5"/></svg>',
       badge: () => null,
       onActivate: () => window.StarHelmChat?.onActivate?.(),
-      render: stage => window.StarHelmChat?.renderPanel?.(stage),
+      render: (stage, _snap, isInc) => window.StarHelmChat?.renderPanel?.(stage, isInc),
     },
     {
       id: 'split',
@@ -30267,6 +30267,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (isOutboundNativeDragActive()) return;
       if (!claimFileDropOnce(payload.paths)) return;
       const openModal = getTopOpenModal();
+      if (!openModal && (window.StarHelmChat?.isDrawerOpen?.() || ui.activePanel === 'chat')) {
+        return;
+      }
       if (openModal?.id === 'newLocalModal') {
         addPathsToNewLocalStaged(payload.paths);
         return;
@@ -33256,8 +33259,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const stage = $('#mainStage');
         const editingRight = Boolean(document.activeElement && document.activeElement.closest('#autoStudio .auto-detail-col'));
         if (stage && (renderNow || !editingRight || ui.autoTab === 'runs')) {
+          const activeAI = document.activeElement?.id === 'autoAIPrompt' ? document.activeElement : null;
+          const aiSelStart = activeAI?.selectionStart;
+          const aiSelEnd = activeAI?.selectionEnd;
           if (hadDraft && ui.autoTab === 'editor' && $('#autoStudio')) syncAutomationDraftFromDOM();
           renderAutomationsPanel(stage);
+          if (activeAI) {
+            const nextAI = $('#autoAIPrompt');
+            if (nextAI) {
+              nextAI.focus();
+              if (typeof aiSelStart === 'number' && typeof aiSelEnd === 'number') {
+                try { nextAI.setSelectionRange(aiSelStart, aiSelEnd); } catch {}
+              }
+            }
+          }
         }
       }
     } catch (err) {
@@ -33323,10 +33338,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${ai.nextRunHint ? `<span class="st-pill-tag">下次：${esc(ai.nextRunHint)}</span>` : ''}
           ${ai.fallback && ai.errorDetail ? `<span class="auto-ai-err-tip" title="${esc(ai.errorDetail)}">原因：${esc(ai.errorDetail.slice(0, 72))}${ai.errorDetail.length > 72 ? '…' : ''}</span>` : ''}
         </div>
-        <div class="auto-ai-result-acts">
-          <button type="button" class="sb-mini-act" id="btnAutoAIDiscard" style="color:var(--danger)">放弃</button>
-          <button type="button" class="btn primary" id="btnAutoAIApply" style="height:24px;font-size:11.5px;padding:0 10px">应用并保存</button>
-        </div>
       </div>` : '';
     return `
       <div class="auto-ai-box${hasDraft ? ' has-draft' : ''}" id="autoAIBox">
@@ -33342,14 +33353,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${stations.map(s => `<option value="${esc(s.id)}"${ai.preferredEngine === s.id ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}
               ${customAgents.map(a => `<option value="${esc('custom:' + a.id)}"${ai.preferredEngine === 'custom:' + a.id ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}
             </select>
-            ${hasDraft && !ai.loading ? `<button type="button" class="sb-mini-act" id="btnAutoAIDiscardTop" style="color:var(--danger)">放弃草稿</button>` : ''}
             ${isExisting ? `<button type="button" class="sb-mini-act" id="btnAutoAICollapse">收起</button>` : ''}
           </div>
         </div>
         <div class="auto-ai-compose">
           <textarea id="autoAIPrompt" class="native-ta auto-ai-input" rows="2" placeholder="${esc(placeholder)}"${ai.loading ? ' disabled' : ''}>${esc(ai.input || '')}</textarea>
           <div class="auto-ai-bar">
-            <span class="auto-ai-hint">${ai.loading ? 'AI 正在生成规则配置…' : 'Ctrl+Enter 发送 · 生成后可手改或继续补充'}</span>
+            <span class="auto-ai-hint">${ai.loading ? 'AI 正在生成规则配置…' : 'Ctrl+Enter 发送'}</span>
             <div class="auto-ai-btns">
               ${ai.loading
                 ? `<button type="button" class="btn danger" id="btnAutoAIStop" style="height:26px;font-size:11.5px;padding:0 10px">停止生成</button>`
@@ -34038,6 +34048,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.autoDraft = hit ? JSON.parse(JSON.stringify(hit)) : null;
         ui.autoPromptMode = (hit && String(hit.prompt || '').trim()) ? 'preview' : 'edit';
         ui.autoTab = 'runs';
+        resetAutoAIState(false);
         await loadAutomationsData(true);
       } catch (err) { toast('触发失败：' + (err?.message || err), 'warn'); }
       finally { stopLoading(); }
@@ -34327,6 +34338,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.autoDraft = clone;
       ui.autoPromptMode = 'edit';
       ui.autoTab = 'editor';
+      resetAutoAIState(true);
       renderAutomationsPanel($('#mainStage'));
       toast('已复制为新规则草稿，确认后点击保存即可生效');
       setTimeout(() => $('#autoName')?.focus(), 20);
@@ -35353,7 +35365,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast, handleTasksCompleted,
-    activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt,
+    activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
     saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,

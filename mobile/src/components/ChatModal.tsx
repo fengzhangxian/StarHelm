@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,12 +15,12 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
 import { BottomSheet } from './BottomSheet';
-import { GlassButton, GlassSurface, LiquidBackdrop } from './LiquidGlass';
+import { GlassButton, LiquidBackdrop } from './LiquidGlass';
 import { MarkdownView } from './MarkdownView';
+import { pickCompressedScreenshot } from '../utils/media';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   ChatMessage,
@@ -30,6 +30,8 @@ import type {
   MobileStationOption,
   RepoEntry,
 } from '../types';
+
+const MAX_PENDING_IMAGES = 3;
 
 const STARTER_PROMPTS = [
   {
@@ -55,6 +57,7 @@ const STARTER_PROMPTS = [
 ];
 
 interface PendingImage {
+  id: string;
   name: string;
   mimeType: string;
   dataBase64: string;
@@ -81,6 +84,101 @@ export interface ChatModalProps {
   onConvertToAutomation: (seedPrompt: string) => void;
   onJumpToTask?: (taskId: string) => void;
 }
+
+interface ChatMessageRowProps {
+  msg: ChatMessage;
+  prevUserText?: string;
+  repoPath?: string;
+  theme: ThemePalette;
+  onConvertTask: (msgId: string) => void;
+  onConvertAuto: (seed: string) => void;
+}
+
+const ChatMessageRow = memo(function ChatMessageRow({
+  msg,
+  prevUserText,
+  repoPath,
+  theme,
+  onConvertTask,
+  onConvertAuto,
+}: ChatMessageRowProps) {
+  const isUser = msg.role === 'user';
+  return (
+    <View style={[styles.msgRow, isUser ? styles.msgUser : styles.msgAssistant]}>
+      {isUser && ((msg.refs && msg.refs.length > 0) || (msg.attachments && msg.attachments.length > 0)) && (
+        <View style={styles.refWrap}>
+          {(msg.refs || []).map((r, ri) => (
+            <View key={`${r.kind}:${r.id}:${ri}`} style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <Text style={{ color: theme.accent, fontSize: 10.5 }}>
+                @{r.kind === 'codereview' ? 'MR' : '任务'} {r.label}
+              </Text>
+            </View>
+          ))}
+          {(msg.attachments || []).map((a, ai) => (
+            <View key={`${a.id || a.name}:${ai}`} style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <Text style={{ color: theme.text2, fontSize: 10.5 }}>
+                {a.isImage ? '🖼' : '📎'} {a.name}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
+      <View
+        style={[
+          styles.bubble,
+          isUser
+            ? [styles.userBubble, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]
+            : [styles.assistantBubble, { backgroundColor: theme.card, borderColor: theme.border }],
+        ]}
+      >
+        {isUser ? (
+          <Text selectable style={{ color: theme.text1, fontSize: 13.5, lineHeight: 20 }}>
+            {msg.content || '（已发送附件）'}
+          </Text>
+        ) : msg.error ? (
+          <Text selectable style={{ color: theme.err, fontSize: 12.5 }}>{msg.error}</Text>
+        ) : (
+          <MarkdownView content={msg.content} theme={theme} baseDir={repoPath || undefined} />
+        )}
+      </View>
+      {!isUser && (
+        <View style={styles.msgFoot}>
+          <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
+            {msg.engine || 'AI 助手'}
+          </Text>
+          {Boolean(msg.content) && (
+            <View style={styles.msgActs}>
+              <Pressable
+                onPress={() => void Share.share({ message: msg.content })}
+                style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                hitSlop={4}
+              >
+                <Text style={{ color: theme.text2, fontSize: 11.5 }}>分享</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => onConvertTask(msg.id)}
+                style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                hitSlop={4}
+              >
+                <Text style={{ color: theme.text2, fontSize: 11.5 }}>转任务</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  const seed = [prevUserText, msg.content].filter(Boolean).join('\n\n').slice(0, 1200);
+                  onConvertAuto(seed);
+                }}
+                style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                hitSlop={4}
+              >
+                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>转自动化</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      )}
+    </View>
+  );
+});
 
 export function ChatModal(props: ChatModalProps) {
   if (!props.visible) return null;
@@ -109,12 +207,42 @@ function ChatModalInner({
 }: ChatModalProps) {
   const insets = useSafeAreaInsets();
   const scrollRef = useRef<ScrollView | null>(null);
+  const nearBottomRef = useRef(true);
+
+  const callbacksRef = useRef({
+    onListSessions,
+    onGetSession,
+    onUpdateSession,
+    onDeleteSession,
+    onSendMessage,
+    onStopTurn,
+    onSearchRefs,
+    onConvertToTask,
+  });
+  callbacksRef.current = {
+    onListSessions,
+    onGetSession,
+    onUpdateSession,
+    onDeleteSession,
+    onSendMessage,
+    onStopTurn,
+    onSearchRefs,
+    onConvertToTask,
+  };
+
+  const mountedRef = useRef(true);
+  const initialLoadedRef = useRef(false);
+  const activeIdRef = useRef('');
+  const detailReqSeqRef = useRef(0);
+  const refSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refSearchSeqRef = useRef(0);
 
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeId, setActiveId] = useState('');
   const [detail, setDetail] = useState<ChatSessionDetail | null>(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [pendingRefs, setPendingRefs] = useState<ChatReference[]>([]);
   const [pendingImgs, setPendingImgs] = useState<PendingImage[]>([]);
 
@@ -123,60 +251,80 @@ function ChatModalInner({
   const [draftIncludeCtx, setDraftIncludeCtx] = useState(true);
 
   const [sessionsSheetOpen, setSessionsSheetOpen] = useState(false);
+  const [renamingId, setRenamingId] = useState('');
+  const [renameText, setRenameText] = useState('');
   const [refSheetOpen, setRefSheetOpen] = useState(false);
   const [refQuery, setRefQuery] = useState('');
   const [refItems, setRefItems] = useState<ChatReference[]>([]);
   const [repoSheetOpen, setRepoSheetOpen] = useState(false);
   const [engineSheetOpen, setEngineSheetOpen] = useState(false);
 
-  const loadListAndDetail = useCallback(
-    async (preferId?: string) => {
-      if (!online) return;
-      try {
-        const list = await onListSessions();
-        setSessions(list);
-        const targetId = preferId !== undefined ? preferId : activeId;
-        if (targetId && list.some(s => s.id === targetId)) {
-          const det = await onGetSession(targetId);
-          setActiveId(targetId);
-          setDetail(det);
-        } else if (!targetId && list.length > 0 && preferId === undefined) {
-          const first = list[0].id;
-          const det = await onGetSession(first);
-          setActiveId(first);
-          setDetail(det);
-        }
-      } catch {}
-    },
-    [online, activeId, onListSessions, onGetSession],
-  );
+  activeIdRef.current = activeId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (refSearchTimerRef.current) clearTimeout(refSearchTimerRef.current);
+    };
+  }, []);
+
+  const fetchDetailSafe = useCallback(async (id: string) => {
+    if (!id) return;
+    const seq = ++detailReqSeqRef.current;
+    try {
+      const det = await callbacksRef.current.onGetSession(id);
+      if (!mountedRef.current || detailReqSeqRef.current !== seq || activeIdRef.current !== id) return;
+      setDetail(det);
+    } catch {}
+  }, []);
+
+  const refreshSessions = useCallback(async (autoPickFirst: boolean) => {
+    if (!online) return;
+    try {
+      const list = await callbacksRef.current.onListSessions();
+      if (!mountedRef.current) return;
+      setSessions(list);
+      const curId = activeIdRef.current;
+      if (curId && list.some(s => s.id === curId)) {
+        await fetchDetailSafe(curId);
+      } else if (curId && !list.some(s => s.id === curId)) {
+        activeIdRef.current = '';
+        setActiveId('');
+        setDetail(null);
+      } else if (autoPickFirst && !curId && list.length > 0) {
+        const first = list[0].id;
+        activeIdRef.current = first;
+        setActiveId(first);
+        await fetchDetailSafe(first);
+      }
+    } catch {}
+  }, [online, fetchDetailSafe]);
 
   useEffect(() => {
     if (!visible || !online) return;
-    void loadListAndDetail();
-  }, [visible, online]);
+    const isInitial = !initialLoadedRef.current;
+    initialLoadedRef.current = true;
+    void refreshSessions(isInitial);
+  }, [visible, online, refreshSessions]);
 
   useEffect(() => {
     if (!visible || !online || eventTick === 0) return;
-    void loadListAndDetail(activeId || undefined);
-  }, [eventTick]);
+    // Never hijack an explicit blank new-chat draft when a background chat:changed event fires.
+    void refreshSessions(false);
+  }, [eventTick, visible, online, refreshSessions]);
 
-  // Light polling safety net while a reply is actively running
-  const isRunning = Boolean(detail?.running && detail.session.id === activeId) || sending;
+  // Stable safety-net poll while a reply is actively running (callbacks read from ref so interval never resets).
+  const isRunning = Boolean(detail?.running && detail.session.id === activeId);
   useEffect(() => {
     if (!visible || !online || !activeId || !isRunning) return;
     const t = setInterval(() => {
-      void onGetSession(activeId)
-        .then(det => {
-          setDetail(det);
-          if (!det.running) {
-            void onListSessions().then(setSessions).catch(() => {});
-          }
-        })
-        .catch(() => {});
+      const cur = activeIdRef.current;
+      if (!cur) return;
+      void fetchDetailSafe(cur);
     }, 2500);
     return () => clearInterval(t);
-  }, [visible, online, activeId, isRunning, onGetSession, onListSessions]);
+  }, [visible, online, activeId, isRunning, fetchDetailSafe]);
 
   const currentMeta = useMemo(() => {
     if (detail?.session && detail.session.id === activeId) return detail.session;
@@ -195,12 +343,6 @@ function ChatModalInner({
 
   const messages = detail?.session?.id === activeId ? detail.messages || [] : [];
 
-  useEffect(() => {
-    if (messages.length > 0 || isRunning) {
-      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 60);
-    }
-  }, [messages.length, isRunning]);
-
   const updateMetaPatch = async (patch: Record<string, unknown>) => {
     if (!activeId) {
       if ('stationId' in patch) setDraftStationId(String(patch.stationId || ''));
@@ -209,7 +351,8 @@ function ChatModalInner({
       return;
     }
     try {
-      const updated = await onUpdateSession({ id: activeId, ...patch });
+      const updated = await callbacksRef.current.onUpdateSession({ id: activeId, ...patch });
+      if (!mountedRef.current) return;
       setSessions(prev => prev.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
       setDetail(prev => (prev && prev.session.id === updated.id ? { ...prev, session: { ...prev.session, ...updated } } : prev));
     } catch (e) {
@@ -219,11 +362,14 @@ function ChatModalInner({
 
   const handleNewChat = () => {
     Haptics.selectionAsync().catch(() => {});
+    detailReqSeqRef.current++;
+    activeIdRef.current = '';
     setActiveId('');
     setDetail(null);
     setInput('');
     setPendingRefs([]);
     setPendingImgs([]);
+    setRenamingId('');
     setSessionsSheetOpen(false);
   };
 
@@ -231,8 +377,9 @@ function ChatModalInner({
     const text = (overrideText !== undefined ? overrideText : input).trim();
     if ((!text && pendingImgs.length === 0) || sending || !online) return;
     Haptics.selectionAsync().catch(() => {});
-    const refs = [...pendingRefs];
-    const atts = pendingImgs.map(i => ({
+    const refsSnapshot = [...pendingRefs];
+    const imgsSnapshot = [...pendingImgs];
+    const atts = imgsSnapshot.map(i => ({
       name: i.name,
       mimeType: i.mimeType,
       dataBase64: i.dataBase64,
@@ -241,88 +388,176 @@ function ChatModalInner({
     setInput('');
     setPendingRefs([]);
     setPendingImgs([]);
+    nearBottomRef.current = true;
     try {
-      const res = await onSendMessage({
-        sessionId: activeId || '',
+      const res = await callbacksRef.current.onSendMessage({
+        sessionId: activeIdRef.current || '',
         content: text,
         attachments: atts,
-        refs,
+        refs: refsSnapshot,
         stationId: currentMeta.stationId || '',
         repoPath: currentMeta.repoPath || '',
         includeWorkspaceCtx: currentMeta.includeWorkspaceCtx !== false,
       });
-      const nextId = res?.session?.id || activeId;
+      if (!mountedRef.current) return;
+      const nextSess = res?.session;
+      const nextId = nextSess?.id || activeIdRef.current;
       if (nextId) {
+        activeIdRef.current = nextId;
         setActiveId(nextId);
-        const [list, det] = await Promise.all([onListSessions(), onGetSession(nextId)]);
-        setSessions(list);
-        setDetail(det);
+        // Optimistically render user bubble + running state immediately without risking false send errors.
+        if (nextSess) {
+          setSessions(prev => [nextSess, ...prev.filter(s => s.id !== nextSess.id)]);
+          setDetail(prev => {
+            const existingMsgs = prev?.session?.id === nextId ? prev.messages || [] : [];
+            const nextMsgs =
+              res?.userMessage && !existingMsgs.some(m => m.id === res.userMessage!.id)
+                ? [...existingMsgs, res.userMessage!]
+                : existingMsgs;
+            return { session: { ...nextSess, running: true }, messages: nextMsgs, running: true };
+          });
+        }
+        void refreshSessions(false);
       }
     } catch (e) {
+      if (!mountedRef.current) return;
       setInput(text);
+      setPendingRefs(refsSnapshot);
+      setPendingImgs(imgsSnapshot);
       Alert.alert('发送失败', e instanceof Error ? e.message : String(e));
     } finally {
-      setSending(false);
+      if (mountedRef.current) setSending(false);
     }
   };
 
   const handleStop = async () => {
-    if (!activeId) return;
+    const cur = activeIdRef.current;
+    if (!cur || stopping) return;
+    setStopping(true);
     try {
-      await onStopTurn(activeId);
-      setDetail(prev => (prev ? { ...prev, running: false } : prev));
-      setSending(false);
-    } catch {}
+      await callbacksRef.current.onStopTurn(cur);
+      if (!mountedRef.current) return;
+      setDetail(prev => (prev && prev.session.id === cur ? { ...prev, running: false, session: { ...prev.session, running: false } } : prev));
+    } catch (e) {
+      Alert.alert('停止失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mountedRef.current) setStopping(false);
+    }
   };
 
   const handlePickImage = async () => {
+    if (pendingImgs.length >= MAX_PENDING_IMAGES) {
+      Alert.alert('附件已达上限', `单条消息最多附带 ${MAX_PENDING_IMAGES} 张截图`);
+      return;
+    }
     try {
-      const res = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        base64: true,
-        quality: 0.75,
-      });
-      if (res.canceled || !res.assets?.length) return;
-      const asset = res.assets[0];
-      if (!asset.base64) return;
-      const mime = asset.mimeType || 'image/jpeg';
-      const name = asset.fileName || `image-${Date.now()}.jpg`;
+      const picked = await pickCompressedScreenshot();
+      if (!picked || !mountedRef.current) return;
       setPendingImgs(prev => [
         ...prev,
-        { name, mimeType: mime, dataBase64: `data:${mime};base64,${asset.base64}`, previewUri: asset.uri },
+        {
+          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: picked.name,
+          mimeType: picked.mimeType,
+          dataBase64: `data:${picked.mimeType};base64,${picked.dataBase64}`,
+          previewUri: picked.uri,
+        },
       ]);
     } catch (e) {
       Alert.alert('选择图片失败', e instanceof Error ? e.message : String(e));
     }
   };
 
-  const openRefPicker = async () => {
+  const openRefPicker = () => {
     setRefQuery('');
     setRefSheetOpen(true);
-    try {
-      const list = await onSearchRefs('');
-      setRefItems(list);
-    } catch {}
+    const seq = ++refSearchSeqRef.current;
+    void callbacksRef.current
+      .onSearchRefs('')
+      .then(list => {
+        if (mountedRef.current && refSearchSeqRef.current === seq) setRefItems(list);
+      })
+      .catch(() => {});
   };
 
   const handleSearchRefText = (q: string) => {
     setRefQuery(q);
-    void onSearchRefs(q).then(setRefItems).catch(() => {});
+    if (refSearchTimerRef.current) clearTimeout(refSearchTimerRef.current);
+    const seq = ++refSearchSeqRef.current;
+    refSearchTimerRef.current = setTimeout(() => {
+      void callbacksRef.current
+        .onSearchRefs(q)
+        .then(list => {
+          if (mountedRef.current && refSearchSeqRef.current === seq) setRefItems(list);
+        })
+        .catch(() => {});
+    }, 200);
   };
 
-  const handleConvertTask = async (msgId: string) => {
-    if (!activeId) return;
+  const handleConvertTask = useCallback(
+    async (msgId: string) => {
+      const cur = activeIdRef.current;
+      if (!cur) return;
+      try {
+        const res = await callbacksRef.current.onConvertToTask(cur, msgId);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        Alert.alert('已转为本地任务', '已添加到待派发列表中。', [
+          { text: '留在对话', style: 'cancel' },
+          ...(res?.task?.id && onJumpToTask
+            ? [{ text: '查看任务', onPress: () => { onClose(); onJumpToTask(res.task!.id); } }]
+            : []),
+        ]);
+      } catch (e) {
+        Alert.alert('转换失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [onClose, onJumpToTask],
+  );
+
+  const handleConvertAuto = useCallback(
+    (seed: string) => {
+      onClose();
+      onConvertToAutomation(seed);
+    },
+    [onClose, onConvertToAutomation],
+  );
+
+  const handleConfirmDeleteSession = (sess: ChatSession) => {
+    Alert.alert('确认删除对话', `删除「${sess.title || '新对话'}」后将清空该会话全部聊天记录。`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: () => {
+          void callbacksRef.current
+            .onDeleteSession(sess.id)
+            .then(async () => {
+              if (!mountedRef.current) return;
+              if (activeIdRef.current === sess.id) {
+                activeIdRef.current = '';
+                setActiveId('');
+                setDetail(null);
+              }
+              const next = await callbacksRef.current.onListSessions();
+              if (mountedRef.current) setSessions(next);
+            })
+            .catch(e => Alert.alert('删除失败', e instanceof Error ? e.message : String(e)));
+        },
+      },
+    ]);
+  };
+
+  const handleCommitRename = async (sessId: string) => {
+    const nextTitle = renameText.trim();
+    setRenamingId('');
+    if (!nextTitle) return;
     try {
-      const res = await onConvertToTask(activeId, msgId);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      Alert.alert('已转为本地任务', '已添加到待派发列表中。', [
-        { text: '留在对话', style: 'cancel' },
-        ...(res?.task?.id && onJumpToTask
-          ? [{ text: '查看任务', onPress: () => { onClose(); onJumpToTask(res.task!.id); } }]
-          : []),
-      ]);
+      const updated = await callbacksRef.current.onUpdateSession({ id: sessId, title: nextTitle });
+      if (!mountedRef.current) return;
+      setSessions(prev => prev.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
+      setDetail(prev => (prev && prev.session.id === updated.id ? { ...prev, session: { ...prev.session, ...updated } } : prev));
     } catch (e) {
-      Alert.alert('转换失败', e instanceof Error ? e.message : String(e));
+      Alert.alert('重命名失败', e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -346,18 +581,18 @@ function ChatModalInner({
   return (
     <OverlayPortal visible={visible} zIndex={155} onRequestClose={onClose}>
       <LiquidBackdrop theme={theme}>
-        <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+        <SafeAreaView style={styles.safe} edges={['top']}>
           <KeyboardAvoidingView
             style={styles.flex1}
-            behavior="padding"
-            keyboardVerticalOffset={insets.top}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            keyboardVerticalOffset={0}
           >
             {/* Header */}
             <View style={[styles.header, { borderBottomColor: theme.border }]}>
               <Pressable
                 onPress={onClose}
                 style={[styles.circleBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                hitSlop={8}
+                hitSlop={6}
               >
                 <Ionicons name="close" size={18} color={theme.text1} />
               </Pressable>
@@ -379,7 +614,7 @@ function ChatModalInner({
               <Pressable
                 onPress={handleNewChat}
                 style={[styles.circleBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
-                hitSlop={8}
+                hitSlop={6}
               >
                 <Ionicons name="add" size={20} color={theme.accent} />
               </Pressable>
@@ -400,13 +635,13 @@ function ChatModalInner({
                 >
                   <Ionicons
                     name="layers-outline"
-                    size={12}
+                    size={13}
                     color={currentMeta.includeWorkspaceCtx !== false ? theme.accent : theme.text3}
                   />
                   <Text
                     style={{
                       color: currentMeta.includeWorkspaceCtx !== false ? theme.accent : theme.text2,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       fontWeight: currentMeta.includeWorkspaceCtx !== false ? '700' : '500',
                     }}
                   >
@@ -425,13 +660,13 @@ function ChatModalInner({
                 >
                   <Ionicons
                     name="git-branch-outline"
-                    size={12}
+                    size={13}
                     color={currentMeta.repoPath ? theme.accent : theme.text3}
                   />
                   <Text
                     style={{
                       color: currentMeta.repoPath ? theme.accent : theme.text2,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       fontWeight: currentMeta.repoPath ? '700' : '500',
                     }}
                   >
@@ -450,13 +685,13 @@ function ChatModalInner({
                 >
                   <Ionicons
                     name="hardware-chip-outline"
-                    size={12}
+                    size={13}
                     color={currentMeta.stationId ? theme.accent : theme.text3}
                   />
                   <Text
                     style={{
                       color: currentMeta.stationId ? theme.accent : theme.text2,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       fontWeight: currentMeta.stationId ? '700' : '500',
                     }}
                   >
@@ -472,8 +707,18 @@ function ChatModalInner({
               style={styles.flex1}
               contentContainerStyle={styles.msgList}
               keyboardShouldPersistTaps="handled"
+              scrollEventThrottle={120}
+              onScroll={e => {
+                const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
+                nearBottomRef.current = layoutMeasurement.height + contentOffset.y >= contentSize.height - 80;
+              }}
+              onContentSizeChange={() => {
+                if (nearBottomRef.current) {
+                  scrollRef.current?.scrollToEnd({ animated: true });
+                }
+              }}
             >
-              {messages.length === 0 && !isRunning ? (
+              {messages.length === 0 && !isRunning && !sending ? (
                 <View style={styles.emptyWrap}>
                   <View style={[styles.emptyIcon, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
                     <Ionicons name="sparkles" size={24} color={theme.accent} />
@@ -496,87 +741,23 @@ function ChatModalInner({
                 </View>
               ) : (
                 <>
-                  {messages.map((m, idx) => {
-                    const isUser = m.role === 'user';
-                    const prevUser = idx > 0 && messages[idx - 1]?.role === 'user' ? messages[idx - 1] : null;
-                    return (
-                      <View key={m.id} style={[styles.msgRow, isUser ? styles.msgUser : styles.msgAssistant]}>
-                        {isUser && ((m.refs && m.refs.length > 0) || (m.attachments && m.attachments.length > 0)) && (
-                          <View style={styles.refWrap}>
-                            {(m.refs || []).map((r, ri) => (
-                              <View key={ri} style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                                <Text style={{ color: theme.accent, fontSize: 10.5 }}>
-                                  @{r.kind === 'codereview' ? 'MR' : '任务'} {r.label}
-                                </Text>
-                              </View>
-                            ))}
-                            {(m.attachments || []).map((a, ai) => (
-                              <View key={ai} style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                                <Text style={{ color: theme.text2, fontSize: 10.5 }}>
-                                  {a.isImage ? '🖼' : '📎'} {a.name}
-                                </Text>
-                              </View>
-                            ))}
-                          </View>
-                        )}
-                        <View
-                          style={[
-                            styles.bubble,
-                            isUser
-                              ? { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder, alignSelf: 'flex-end' }
-                              : { backgroundColor: theme.card, borderColor: theme.border, width: '100%' },
-                          ]}
-                        >
-                          {isUser ? (
-                            <Text style={{ color: theme.text1, fontSize: 13.5, lineHeight: 20 }}>
-                              {m.content || '（已发送附件）'}
-                            </Text>
-                          ) : m.error ? (
-                            <Text style={{ color: theme.err, fontSize: 12.5 }}>{m.error}</Text>
-                          ) : (
-                            <MarkdownView content={m.content} theme={theme} />
-                          )}
-                        </View>
-                        {!isUser && (
-                          <View style={styles.msgFoot}>
-                            <Text style={{ color: theme.text3, fontSize: 10.5 }} numberOfLines={1}>
-                              {m.engine || 'AI 助手'}
-                            </Text>
-                            {Boolean(m.content) && (
-                              <View style={styles.msgActs}>
-                                <Pressable
-                                  onPress={() => void Share.share({ message: m.content })}
-                                  style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                                >
-                                  <Text style={{ color: theme.text2, fontSize: 11 }}>分享</Text>
-                                </Pressable>
-                                <Pressable
-                                  onPress={() => void handleConvertTask(m.id)}
-                                  style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                                >
-                                  <Text style={{ color: theme.text2, fontSize: 11 }}>转任务</Text>
-                                </Pressable>
-                                <Pressable
-                                  onPress={() => {
-                                    const seed = [prevUser?.content, m.content].filter(Boolean).join('\n\n').slice(0, 1200);
-                                    onClose();
-                                    onConvertToAutomation(seed);
-                                  }}
-                                  style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                                >
-                                  <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>转自动化</Text>
-                                </Pressable>
-                              </View>
-                            )}
-                          </View>
-                        )}
-                      </View>
-                    );
-                  })}
-                  {isRunning && (
+                  {messages.map((m, idx) => (
+                    <ChatMessageRow
+                      key={m.id}
+                      msg={m}
+                      prevUserText={idx > 0 && messages[idx - 1]?.role === 'user' ? messages[idx - 1].content : undefined}
+                      repoPath={currentMeta.repoPath}
+                      theme={theme}
+                      onConvertTask={id => void handleConvertTask(id)}
+                      onConvertAuto={handleConvertAuto}
+                    />
+                  ))}
+                  {(isRunning || sending) && (
                     <View style={[styles.thinkingBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
                       <ActivityIndicator size="small" color={theme.accent} />
-                      <Text style={{ color: theme.text2, fontSize: 12.5 }}>正在思考并整理回复…</Text>
+                      <Text style={{ color: theme.text2, fontSize: 12.5 }}>
+                        {sending ? '正在发送…' : '正在思考并整理回复…'}
+                      </Text>
                     </View>
                   )}
                 </>
@@ -601,7 +782,7 @@ function ChatModalInner({
                       onPress={() => setPendingRefs(prev => [...prev, contextRefSuggestion])}
                       style={[styles.refPill, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
                     >
-                      <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
+                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
                         + 引用当前{contextRefSuggestion.kind === 'codereview' ? '评审' : '任务'}
                       </Text>
                     </Pressable>
@@ -612,49 +793,62 @@ function ChatModalInner({
                       onPress={() => setPendingRefs(prev => prev.filter((_, idx) => idx !== i))}
                       style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
                     >
-                      <Text style={{ color: theme.accent, fontSize: 11 }}>
+                      <Text style={{ color: theme.accent, fontSize: 11.5 }}>
                         @{r.kind === 'codereview' ? 'MR' : '任务'} {r.label} ×
                       </Text>
                     </Pressable>
                   ))}
                   {pendingImgs.map((img, i) => (
                     <Pressable
-                      key={img.previewUri}
+                      key={img.id}
                       onPress={() => setPendingImgs(prev => prev.filter((_, idx) => idx !== i))}
                       style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
                     >
                       <Image source={{ uri: img.previewUri }} style={{ width: 16, height: 16, borderRadius: 3 }} />
-                      <Text style={{ color: theme.text2, fontSize: 11 }}>{img.name} ×</Text>
+                      <Text style={{ color: theme.text2, fontSize: 11.5 }}>{img.name} ×</Text>
                     </Pressable>
                   ))}
                 </ScrollView>
               )}
 
               <View style={[styles.inputRow, { backgroundColor: theme.card, borderColor: theme.border }]}>
-                <Pressable onPress={() => void openRefPicker()} style={styles.toolIcon} hitSlop={6}>
+                <Pressable onPress={openRefPicker} style={styles.toolIcon}>
                   <Ionicons name="at-outline" size={20} color={theme.text2} />
                 </Pressable>
-                <Pressable onPress={() => void handlePickImage()} style={styles.toolIcon} hitSlop={6}>
+                <Pressable onPress={() => void handlePickImage()} style={styles.toolIcon}>
                   <Ionicons name="image-outline" size={19} color={theme.text2} />
                 </Pressable>
                 <TextInput
                   style={[styles.textInput, { color: theme.text1 }]}
                   value={input}
                   onChangeText={setInput}
-                  placeholder={online ? '输入问题，或点 @ 引用任务/评审…' : '未连接到桌面端'}
+                  placeholder={
+                    !online
+                      ? '未连接到桌面端'
+                      : isRunning
+                        ? '正在回复中，可点右侧停止…'
+                        : '输入问题，或点 @ 引用任务/评审…'
+                  }
                   placeholderTextColor={theme.text3}
-                  editable={online && !sending}
+                  editable={online && !sending && !isRunning}
                   multiline
                 />
                 {isRunning ? (
-                  <GlassButton theme={theme} variant="danger" size="sm" label="停止" onPress={() => void handleStop()} />
+                  <GlassButton
+                    theme={theme}
+                    variant="danger"
+                    size="sm"
+                    label={stopping ? '停止中…' : '停止'}
+                    disabled={stopping}
+                    onPress={() => void handleStop()}
+                  />
                 ) : (
                   <GlassButton
                     theme={theme}
                     variant="primary"
                     size="sm"
-                    label="发送"
-                    disabled={!online || (!input.trim() && pendingImgs.length === 0)}
+                    label={sending ? '发送中…' : '发送'}
+                    disabled={!online || sending || (!input.trim() && pendingImgs.length === 0)}
                     onPress={() => void handleSend()}
                   />
                 )}
@@ -662,27 +856,31 @@ function ChatModalInner({
             </View>
           </KeyboardAvoidingView>
 
-          {/* Session Switcher BottomSheet */}
+          {/* Session Switcher BottomSheet (zIndex > ChatModal's 155) */}
           <BottomSheet
             visible={sessionsSheetOpen}
+            zIndex={180}
             theme={theme}
             title={`对话历史 (${sessions.length})`}
-            onClose={() => setSessionsSheetOpen(false)}
+            onClose={() => {
+              setSessionsSheetOpen(false);
+              setRenamingId('');
+            }}
           >
             <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ gap: 8, paddingBottom: 16 }}>
               <GlassButton theme={theme} variant="primary" size="sm" icon="add" label="新建对话" onPress={handleNewChat} />
               {sessions.map(s => {
                 const active = s.id === activeId;
+                const isRen = renamingId === s.id;
                 return (
                   <Pressable
                     key={s.id}
-                    onPress={async () => {
+                    onPress={() => {
+                      if (isRen) return;
                       setSessionsSheetOpen(false);
+                      activeIdRef.current = s.id;
                       setActiveId(s.id);
-                      try {
-                        const det = await onGetSession(s.id);
-                        setDetail(det);
-                      } catch {}
+                      void fetchDetailSafe(s.id);
                     }}
                     style={[
                       styles.sheetRow,
@@ -693,42 +891,71 @@ function ChatModalInner({
                     ]}
                   >
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
-                        {s.pinned ? '★ ' : ''}{s.title || '新对话'}
-                      </Text>
-                      {Boolean(s.lastPreview) && (
-                        <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
-                          {s.lastPreview}
-                        </Text>
+                      {isRen ? (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <TextInput
+                            style={[styles.renameInput, { backgroundColor: theme.card, borderColor: theme.accent, color: theme.text1 }]}
+                            value={renameText}
+                            onChangeText={setRenameText}
+                            autoFocus
+                            returnKeyType="done"
+                            onSubmitEditing={() => void handleCommitRename(s.id)}
+                          />
+                          <Pressable
+                            onPress={() => void handleCommitRename(s.id)}
+                            style={[styles.sheetIconBtn, { backgroundColor: theme.accentSoft }]}
+                          >
+                            <Ionicons name="checkmark" size={16} color={theme.accent} />
+                          </Pressable>
+                        </View>
+                      ) : (
+                        <>
+                          <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
+                            {s.pinned ? '★ ' : ''}{s.title || '新对话'}
+                          </Text>
+                          {Boolean(s.lastPreview) && (
+                            <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                              {s.lastPreview}
+                            </Text>
+                          )}
+                        </>
                       )}
                     </View>
-                    <View style={{ flexDirection: 'row', gap: 6 }}>
-                      <Pressable
-                        onPress={async e => {
-                          e.stopPropagation();
-                          await onUpdateSession({ id: s.id, pinned: !s.pinned });
-                          void onListSessions().then(setSessions).catch(() => {});
-                        }}
-                        hitSlop={8}
-                      >
-                        <Ionicons name={s.pinned ? 'star' : 'star-outline'} size={17} color={s.pinned ? theme.warn : theme.text3} />
-                      </Pressable>
-                      <Pressable
-                        onPress={async e => {
-                          e.stopPropagation();
-                          await onDeleteSession(s.id);
-                          const next = await onListSessions();
-                          setSessions(next);
-                          if (activeId === s.id) {
-                            setActiveId('');
-                            setDetail(null);
-                          }
-                        }}
-                        hitSlop={8}
-                      >
-                        <Ionicons name="trash-outline" size={17} color={theme.err} />
-                      </Pressable>
-                    </View>
+                    {!isRen && (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Pressable
+                          onPress={e => {
+                            e.stopPropagation();
+                            void callbacksRef.current
+                              .onUpdateSession({ id: s.id, pinned: !s.pinned })
+                              .then(() => refreshSessions(false))
+                              .catch(err => Alert.alert('操作失败', err instanceof Error ? err.message : String(err)));
+                          }}
+                          style={[styles.sheetIconBtn, { backgroundColor: theme.card }]}
+                        >
+                          <Ionicons name={s.pinned ? 'star' : 'star-outline'} size={16} color={s.pinned ? theme.warn : theme.text3} />
+                        </Pressable>
+                        <Pressable
+                          onPress={e => {
+                            e.stopPropagation();
+                            setRenamingId(s.id);
+                            setRenameText(s.title || '');
+                          }}
+                          style={[styles.sheetIconBtn, { backgroundColor: theme.card }]}
+                        >
+                          <Ionicons name="pencil-outline" size={15} color={theme.text2} />
+                        </Pressable>
+                        <Pressable
+                          onPress={e => {
+                            e.stopPropagation();
+                            handleConfirmDeleteSession(s);
+                          }}
+                          style={[styles.sheetIconBtn, { backgroundColor: theme.errSoft }]}
+                        >
+                          <Ionicons name="trash-outline" size={15} color={theme.err} />
+                        </Pressable>
+                      </View>
+                    )}
                   </Pressable>
                 );
               })}
@@ -738,6 +965,7 @@ function ChatModalInner({
           {/* @Reference Picker BottomSheet */}
           <BottomSheet
             visible={refSheetOpen}
+            zIndex={180}
             theme={theme}
             title="引用任务或代码评审"
             onClose={() => setRefSheetOpen(false)}
@@ -782,7 +1010,7 @@ function ChatModalInner({
           </BottomSheet>
 
           {/* Repo Picker Sheet */}
-          <BottomSheet visible={repoSheetOpen} theme={theme} title="只读关联本地仓库" onClose={() => setRepoSheetOpen(false)}>
+          <BottomSheet visible={repoSheetOpen} zIndex={180} theme={theme} title="只读关联本地仓库" onClose={() => setRepoSheetOpen(false)}>
             <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ gap: 6, paddingBottom: 16 }}>
               {[{ name: '不关联仓库', path: '' }, ...repos].map(r => {
                 const active = (currentMeta.repoPath || '') === r.path;
@@ -818,7 +1046,7 @@ function ChatModalInner({
           </BottomSheet>
 
           {/* Engine Picker Sheet */}
-          <BottomSheet visible={engineSheetOpen} theme={theme} title="选择对话 AI 引擎" onClose={() => setEngineSheetOpen(false)}>
+          <BottomSheet visible={engineSheetOpen} zIndex={180} theme={theme} title="选择对话 AI 引擎" onClose={() => setEngineSheetOpen(false)}>
             <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ gap: 6, paddingBottom: 16 }}>
               {[{ id: '', name: '自动选择（推荐）' }, ...stations.filter(s => s.ready)].map(st => {
                 const active = (currentMeta.stationId || '') === st.id;
@@ -862,31 +1090,31 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  headerMid: { flex: 1, minWidth: 0, alignItems: 'center' },
+  headerMid: { flex: 1, minWidth: 0, alignItems: 'center', paddingVertical: 2 },
   headerTitle: { fontSize: 15.5, fontWeight: '700', maxWidth: 210 },
   circleBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
   capsuleStrip: {
     borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingVertical: 7,
+    paddingVertical: 8,
   },
   capsuleRow: {
     paddingHorizontal: 14,
-    gap: 7,
+    gap: 8,
     alignItems: 'center',
   },
   capsule: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    gap: 5,
+    paddingHorizontal: 12,
+    minHeight: 34,
     borderRadius: RADIUS.pill,
     borderWidth: 1,
   },
@@ -921,28 +1149,35 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   starterChip: {
-    paddingHorizontal: 13,
-    paddingVertical: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
     borderRadius: RADIUS.pill,
     borderWidth: 1,
   },
-  msgRow: { gap: 5 },
+  msgRow: { gap: 6 },
   msgUser: { alignItems: 'flex-end' },
   msgAssistant: { alignItems: 'flex-start' },
   bubble: {
-    maxWidth: '92%',
     paddingHorizontal: 13,
     paddingVertical: 10,
     borderRadius: RADIUS.lg,
     borderWidth: 1,
+  },
+  userBubble: {
+    maxWidth: '86%',
+    alignSelf: 'flex-end',
+  },
+  assistantBubble: {
+    width: '100%',
+    maxWidth: '100%',
   },
   refWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 5, justifyContent: 'flex-end' },
   refPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
+    paddingHorizontal: 10,
+    minHeight: 28,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -956,8 +1191,9 @@ const styles = StyleSheet.create({
   },
   msgActs: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   miniAct: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
+    paddingHorizontal: 10,
+    minHeight: 30,
+    justifyContent: 'center',
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -981,20 +1217,26 @@ const styles = StyleSheet.create({
   inputRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
-    gap: 6,
+    gap: 4,
     borderWidth: 1,
     borderRadius: RADIUS.lg,
-    paddingHorizontal: 8,
+    paddingHorizontal: 6,
     paddingVertical: 6,
   },
-  toolIcon: { padding: 5, alignItems: 'center', justifyContent: 'center' },
+  toolIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   textInput: {
     flex: 1,
-    minHeight: 34,
+    minHeight: 36,
     maxHeight: 110,
     fontSize: 13.5,
     lineHeight: 19,
-    paddingVertical: 6,
+    paddingVertical: 7,
   },
   sheetRow: {
     flexDirection: 'row',
@@ -1002,9 +1244,24 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 10,
     paddingHorizontal: 12,
-    paddingVertical: 11,
+    paddingVertical: 10,
     borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  sheetIconBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  renameInput: {
+    flex: 1,
+    height: 36,
+    borderWidth: 1,
+    borderRadius: RADIUS.sm,
+    paddingHorizontal: 10,
+    fontSize: 13,
   },
   sheetSearch: {
     borderWidth: 1,

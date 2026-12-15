@@ -98,13 +98,13 @@ export function AutomationsScreen({
   const [editorAISeed, setEditorAISeed] = useState('');
 
   useEffect(() => {
-    if (pendingAISeed && pendingAISeed.trim()) {
+    if (!unsupportedByHost && pendingAISeed && pendingAISeed.trim()) {
       setEditingRule(null);
       setEditorAISeed(pendingAISeed.trim());
       setEditorOpen(true);
       onConsumeAISeed?.();
     }
-  }, [pendingAISeed, onConsumeAISeed]);
+  }, [unsupportedByHost, pendingAISeed, onConsumeAISeed]);
 
   const rulesListRef = useRef<FlatList<AutomationRule> | null>(null);
   const runsListRef = useRef<FlatList<AutomationRun> | null>(null);
@@ -129,12 +129,14 @@ export function AutomationsScreen({
   const handleOpenNew = () => {
     Haptics.selectionAsync().catch(() => {});
     setEditingRule(null);
+    setEditorAISeed('');
     setEditorOpen(true);
   };
 
   const handleOpenEdit = (rule: AutomationRule) => {
     Haptics.selectionAsync().catch(() => {});
     setEditingRule(rule);
+    setEditorAISeed('');
     setEditorOpen(true);
   };
 

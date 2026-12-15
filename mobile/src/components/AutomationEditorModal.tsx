@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Platform,
@@ -154,8 +155,13 @@ function AutomationEditorModalInner({
     setAiNextRunHint('');
   };
 
+  const initializedRef = useRef(false);
+  const cancelDraftRef = useRef(onCancelGenerateDraft);
+  cancelDraftRef.current = onCancelGenerateDraft;
+
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || initializedRef.current) return;
+    initializedRef.current = true;
     const base = initialRule
       ? normalizeIncomingRule(initialRule)
       : createBlankAutomationRule(defaultStationId);
@@ -169,6 +175,17 @@ function AutomationEditorModalInner({
       setAiInput(initialAISeed);
     }
   }, [visible, initialRule, defaultStationId, initialAISeed]);
+
+  // Cancel any in-flight AI generation if the modal is force-unmounted.
+  useEffect(() => {
+    return () => {
+      const rid = aiReqIdRef.current;
+      if (rid && cancelDraftRef.current) {
+        aiReqIdRef.current = '';
+        void cancelDraftRef.current(rid);
+      }
+    };
+  }, []);
 
   const isEditingExisting = Boolean(draft.id);
   const isDirty = useMemo(
@@ -434,11 +451,11 @@ function AutomationEditorModalInner({
       onRequestClose={handleRequestClose}
     >
       <LiquidBackdrop theme={theme}>
-        <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+        <SafeAreaView style={styles.safe} edges={['top']}>
           <KeyboardAvoidingView
             style={styles.flex1}
-            behavior="padding"
-            keyboardVerticalOffset={insets.top}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            keyboardVerticalOffset={0}
           >
             {/* Header */}
             <View style={[styles.header, { borderBottomColor: theme.border }]}>
@@ -580,9 +597,12 @@ function AutomationEditorModalInner({
                     />
 
                     <View style={styles.rowBetween}>
-                      <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
-                        {aiLoading ? 'AI 正在生成规则配置…' : '生成后可手动修改或继续补充'}
-                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                        {aiLoading && <ActivityIndicator size="small" color={theme.accent} />}
+                        <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
+                          {aiLoading ? 'AI 正在生成规则配置…' : '生成后可手动修改或继续补充'}
+                        </Text>
+                      </View>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                         {aiLoading ? (
                           <GlassButton
@@ -635,6 +655,7 @@ function AutomationEditorModalInner({
                             variant="glass"
                             size="sm"
                             label="放弃草稿"
+                            disabled={aiLoading || saving}
                             onPress={handleDiscardAI}
                             style={{ flex: 1 }}
                           />
@@ -644,7 +665,7 @@ function AutomationEditorModalInner({
                             size="sm"
                             icon="checkmark-outline"
                             label={saving ? '保存中…' : '应用并保存'}
-                            disabled={!online || saving}
+                            disabled={!online || saving || aiLoading}
                             onPress={() => void handleSave()}
                             style={{ flex: 1 }}
                           />
@@ -1895,7 +1916,7 @@ function AutomationEditorModalInner({
                     />
                   </>
                 )}
-                {aiRounds > 0 && !isEditingExisting && (
+                {aiRounds > 0 && (
                   <GlassButton
                     theme={theme}
                     variant="glass"

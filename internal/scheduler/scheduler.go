@@ -56,8 +56,9 @@ type Scheduler struct {
 	mediaLocks            sync.Map    // "taskID:mediaID" -> *sync.Mutex (deduplicates concurrent downloads)
 	screenEmitLocks       sync.Map    // taskID -> *sync.Mutex (serializes per-task screen delta & seq emission)
 	splitRetryInFlight    sync.Map    // "parentID:childID" -> struct{} (prevents concurrent double-retry on Yunxiao)
-	autoDraftCancels      sync.Map    // requestID -> context.CancelFunc (explicit cancellation for AI automation draft generation)
+	autoDraftCancels      sync.Map    // requestID -> *draftCancelEntry (explicit cancellation for AI automation draft generation)
 	chatActive            sync.Map    // sessionID -> *chatRunState (active non-task AI chat turn)
+	chatSessionLocks      sync.Map    // sessionID -> *sync.Mutex (serializes per-session metadata/message/delete mutations)
 	syncInFlight          atomic.Bool
 	yxCommentSyncInFlight atomic.Bool
 	dwsProbeInFlight      atomic.Bool

@@ -31,12 +31,16 @@ var (
 	}
 	autoAIIntervalMinRe  = regexp.MustCompile(`每\s*(\d{1,4})\s*分钟`)
 	autoAIIntervalHourRe = regexp.MustCompile(`每\s*(\d{1,2})\s*(?:个)?小时`)
-	autoAIHourRangeRe    = regexp.MustCompile(`(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?\s*(?:到|至|-|~|—)\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?`)
+	autoAIHourRangeRe    = regexp.MustCompile(`(?:(\d{1,2})(?::(\d{2}))\s*(?:点|时)?|(\d{1,2})\s*(?:点|时))\s*(?:到|至|-|~|—)\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?`)
 	autoAITimeClockRe    = regexp.MustCompile(`(?:(?:早上|上午|中午|下午|晚上|晚|早)\s*)?(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点(?:\s*(半|\d{1,2}\s*分?))?)`)
 	autoAIRetainRunsRe   = regexp.MustCompile(`(?:最多|只|仅)?保留(?:最近)?\s*(\d{1,4})\s*条`)
 	autoAIRetainDaysRe   = regexp.MustCompile(`(?:最多|只|仅)?保留(?:最近)?\s*(\d{1,4})\s*天`)
-	autoAICronExprRe     = regexp.MustCompile(`(?m)((?:\*|\d+(?:-\d+)?)(?:/\d+)?(?:,(?:\*|\d+(?:-\d+)?)(?:/\d+)?)*\s+(?:\*|\d+(?:-\d+)?)(?:/\d+)?(?:,(?:\*|\d+(?:-\d+)?)(?:/\d+)?)*\s+(?:\*|\d+(?:-\d+)?)(?:/\d+)?(?:,(?:\*|\d+(?:-\d+)?)(?:/\d+)?)*\s+(?:\*|\d+(?:-\d+)?)(?:/\d+)?(?:,(?:\*|\d+(?:-\d+)?)(?:/\d+)?)*\s+(?:\*|\d+(?:-\d+)?)(?:/\d+)?(?:,(?:\*|\d+(?:-\d+)?)(?:/\d+)?)*)`)
+	autoAICronExprRe     = regexp.MustCompile(`(?m)(?:^|[\s"'` + "`" + `(:：])((?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?(?:,(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?)*\s+(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?(?:,(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?)*\s+(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?(?:,(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?)*\s+(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?(?:,(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?)*\s+(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?(?:,(?:\*|\d{1,2}(?:-\d{1,2})?)(?:/\d{1,2})?)*)(?:$|[\s"'` + "`" + `)，。;；])`)
 )
+
+type draftCancelEntry struct {
+	cancel context.CancelFunc
+}
 
 // CancelAutomationDraft cancels an in-flight AI automation draft request by requestId.
 func (s *Scheduler) CancelAutomationDraft(requestID string) bool {
@@ -45,8 +49,8 @@ func (s *Scheduler) CancelAutomationDraft(requestID string) bool {
 		return false
 	}
 	if v, ok := s.autoDraftCancels.LoadAndDelete(id); ok {
-		if fn, ok2 := v.(context.CancelFunc); ok2 && fn != nil {
-			fn()
+		if entry, ok2 := v.(*draftCancelEntry); ok2 && entry != nil && entry.cancel != nil {
+			entry.cancel()
 			return true
 		}
 	}
@@ -65,13 +69,15 @@ func (s *Scheduler) GenerateAutomationDraft(ctx context.Context, req domain.Auto
 	reqID := strings.TrimSpace(req.RequestID)
 	runCtx, runCancel := context.WithCancel(ctx)
 	if reqID != "" {
-		if prev, loaded := s.autoDraftCancels.Swap(reqID, runCancel); loaded {
-			if fn, ok := prev.(context.CancelFunc); ok && fn != nil {
-				fn()
+		entry := &draftCancelEntry{cancel: runCancel}
+		if prev, loaded := s.autoDraftCancels.Swap(reqID, entry); loaded {
+			if prevEntry, ok := prev.(*draftCancelEntry); ok && prevEntry != nil && prevEntry.cancel != nil {
+				prevEntry.cancel()
 			}
 		}
 		defer func() {
-			s.autoDraftCancels.Delete(reqID)
+			// CompareAndDelete guarantees an older cancelled call never erases a newer call's cancel entry.
+			s.autoDraftCancels.CompareAndDelete(reqID, entry)
 			runCancel()
 		}()
 	} else {
@@ -328,13 +334,14 @@ func parseAutomationDraftJSON(raw string) (domain.AutomationRule, string, bool) 
 	}
 
 	cleaned := strings.TrimSpace(raw)
-	// 1. Prefer explicit ```json ... ``` fenced block first so preamble tokens like {{date}} never corrupt extraction.
+	// 1. Prefer explicit ```json ... ``` fenced block using LastIndex for the closing fence so
+	// Markdown code blocks inside rule.prompt never truncate the outer JSON object!
 	if fenceStart := strings.Index(cleaned, "```"); fenceStart >= 0 {
 		rest := cleaned[fenceStart+3:]
 		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 			rest = rest[nl+1:]
 		}
-		if fenceEnd := strings.Index(rest, "```"); fenceEnd >= 0 {
+		if fenceEnd := strings.LastIndex(rest, "```"); fenceEnd >= 0 {
 			if r, s, ok := tryParse(rest[:fenceEnd]); ok {
 				return r, s, true
 			}
@@ -390,7 +397,7 @@ func sanitizeAutomationDraft(cand domain.AutomationRule, current *domain.Automat
 	}
 	out.Trigger.CronExpr = strings.TrimSpace(out.Trigger.CronExpr)
 	out.Trigger.TimeOfDay = strings.TrimSpace(out.Trigger.TimeOfDay)
-	out.Trigger.EventKind = strings.TrimSpace(out.Trigger.EventKind)
+	out.Trigger.EventKind = strings.ToLower(strings.TrimSpace(out.Trigger.EventKind))
 	if out.Trigger.IntervalMinutes <= 0 {
 		out.Trigger.IntervalMinutes = 60
 	}
@@ -426,7 +433,11 @@ func sanitizeAutomationDraft(cand domain.AutomationRule, current *domain.Automat
 		switch out.Trigger.Kind {
 		case "cron":
 			if current != nil && current.Trigger.Kind == "cron" && strings.TrimSpace(current.Trigger.CronExpr) != "" {
-				out.Trigger.CronExpr = current.Trigger.CronExpr
+				if _, cErr := NextCronTime(current.Trigger.CronExpr, time.Now()); cErr == nil {
+					out.Trigger.CronExpr = current.Trigger.CronExpr
+				} else {
+					out.Trigger.CronExpr = "0 9 * * 1-5"
+				}
 			} else {
 				out.Trigger.CronExpr = "0 9 * * 1-5"
 			}
@@ -441,6 +452,14 @@ func sanitizeAutomationDraft(cand domain.AutomationRule, current *domain.Automat
 	out.StationID = resolveValidAutoStation(out.StationID, current, cfg, stations)
 	out.SubAgent = strings.TrimSpace(out.SubAgent)
 	out.Model = strings.TrimSpace(out.Model)
+	// Clear incompatible SubAgent when switched away from host stations (Orca/T3Code).
+	if out.StationID != domain.StationOrca && out.StationID != domain.StationT3Code {
+		out.SubAgent = ""
+	}
+	// Clear stale Model if StationID changed compared to current and AI copied old model verbatim.
+	if current != nil && current.StationID != "" && current.StationID != out.StationID && out.Model == strings.TrimSpace(current.Model) {
+		out.Model = ""
+	}
 	out.Effort = strings.ToLower(strings.TrimSpace(out.Effort))
 	switch out.Effort {
 	case "", "low", "medium", "high", "xhigh", "max":
@@ -568,7 +587,7 @@ func resolveAutoRepoPath(cand string, cfg domain.AppSettings) string {
 	if s == "" {
 		return ""
 	}
-	low := strings.ToLower(s)
+	// Pass 1: exact path / name / basename match against configured repos & default workspace
 	for _, r := range cfg.Repos {
 		rp := strings.TrimSpace(r.Path)
 		if rp == "" {
@@ -577,13 +596,22 @@ func resolveAutoRepoPath(cand string, cfg domain.AppSettings) string {
 		if strings.EqualFold(rp, s) || strings.EqualFold(strings.TrimSpace(r.Name), s) || strings.EqualFold(filepath.Base(rp), s) {
 			return rp
 		}
+	}
+	if dw := strings.TrimSpace(cfg.DefaultWorkspace); dw != "" {
+		if strings.EqualFold(dw, s) || strings.EqualFold(filepath.Base(dw), s) {
+			return dw
+		}
+	}
+	// Pass 2: fuzzy substring match against configured repos only (never accept arbitrary hallucinated paths)
+	low := strings.ToLower(s)
+	for _, r := range cfg.Repos {
+		rp := strings.TrimSpace(r.Path)
+		if rp == "" {
+			continue
+		}
 		if strings.Contains(strings.ToLower(r.Name), low) || strings.Contains(strings.ToLower(filepath.Base(rp)), low) {
 			return rp
 		}
-	}
-	// Accept explicit absolute path even if not in cfg.Repos
-	if filepath.IsAbs(s) {
-		return s
 	}
 	return ""
 }
@@ -663,10 +691,19 @@ func heuristicAutomationDraft(req domain.AutomationDraftRequest, cfg domain.AppS
 			hourStep = 1
 		}
 
+		if minStep >= 60 && minStep%60 == 0 && hourStep == 0 {
+			hourStep = minStep / 60
+			minStep = 0
+		}
+
 		hStart, hEnd := -1, -1
-		if m := autoAIHourRangeRe.FindStringSubmatch(desc); len(m) > 3 {
-			a, _ := strconv.Atoi(m[1])
-			b, _ := strconv.Atoi(m[3])
+		if m := autoAIHourRangeRe.FindStringSubmatch(desc); len(m) > 4 {
+			aStr := m[1]
+			if aStr == "" {
+				aStr = m[3]
+			}
+			a, _ := strconv.Atoi(aStr)
+			b, _ := strconv.Atoi(m[4])
 			if a >= 0 && a <= 23 && b >= a && b <= 23 {
 				hStart, hEnd = a, b
 			}

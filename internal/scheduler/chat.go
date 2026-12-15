@@ -77,9 +77,33 @@ func (s *Scheduler) GetChatSession(ctx context.Context, sessionID string) (*doma
 	}, nil
 }
 
+func (s *Scheduler) chatSessionLock(sessionID string) *sync.Mutex {
+	v, _ := s.chatSessionLocks.LoadOrStore(sessionID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+func resolveAllowedChatRepoPath(cand string, cfg domain.AppSettings) string {
+	s := strings.TrimSpace(cand)
+	if s == "" {
+		return ""
+	}
+	clean := filepath.Clean(s)
+	for _, r := range cfg.Repos {
+		rp := strings.TrimSpace(r.Path)
+		if rp != "" && strings.EqualFold(filepath.Clean(rp), clean) {
+			return rp
+		}
+	}
+	if dw := strings.TrimSpace(cfg.DefaultWorkspace); dw != "" && strings.EqualFold(filepath.Clean(dw), clean) {
+		return dw
+	}
+	return ""
+}
+
 // CreateChatSession creates a fresh non-task-driven AI conversation session.
 func (s *Scheduler) CreateChatSession(ctx context.Context, title string, repoPath string, stationID domain.StationID, includeWorkspaceCtx *bool) (domain.ChatSession, error) {
 	now := time.Now().UTC()
+	cfg, _ := s.store.LoadSettings(ctx)
 	inc := true
 	if includeWorkspaceCtx != nil {
 		inc = *includeWorkspaceCtx
@@ -92,7 +116,7 @@ func (s *Scheduler) CreateChatSession(ctx context.Context, title string, repoPat
 		ID:                  "chat_" + uuid.NewString()[:8],
 		Title:               t,
 		StationID:           stationID,
-		RepoPath:            strings.TrimSpace(repoPath),
+		RepoPath:            resolveAllowedChatRepoPath(repoPath, cfg),
 		IncludeWorkspaceCtx: inc,
 		CreatedAt:           now,
 		UpdatedAt:           now,
@@ -118,7 +142,15 @@ type ChatSessionPatch struct {
 }
 
 func (s *Scheduler) UpdateChatSession(ctx context.Context, patch ChatSessionPatch) (domain.ChatSession, error) {
-	sess, err := s.store.GetChatSession(ctx, patch.ID)
+	sid := strings.TrimSpace(patch.ID)
+	if sid == "" {
+		return domain.ChatSession{}, errors.New("会话 ID 不能为空")
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
 	if err != nil {
 		return domain.ChatSession{}, err
 	}
@@ -127,7 +159,7 @@ func (s *Scheduler) UpdateChatSession(ctx context.Context, patch ChatSessionPatc
 	}
 	if patch.Title != nil {
 		if t := strings.TrimSpace(*patch.Title); t != "" {
-			sess.Title = t
+			sess.Title = truncateRunes(t, 60)
 		}
 	}
 	if patch.Pinned != nil {
@@ -146,7 +178,8 @@ func (s *Scheduler) UpdateChatSession(ctx context.Context, patch ChatSessionPatc
 		sess.Effort = strings.TrimSpace(*patch.Effort)
 	}
 	if patch.RepoPath != nil {
-		sess.RepoPath = strings.TrimSpace(*patch.RepoPath)
+		cfg, _ := s.store.LoadSettings(ctx)
+		sess.RepoPath = resolveAllowedChatRepoPath(*patch.RepoPath, cfg)
 	}
 	if patch.IncludeWorkspaceCtx != nil {
 		sess.IncludeWorkspaceCtx = *patch.IncludeWorkspaceCtx
@@ -168,12 +201,17 @@ func (s *Scheduler) DeleteChatSession(ctx context.Context, sessionID string) err
 	if sessionID == "" {
 		return errors.New("会话 ID 不能为空")
 	}
+	mu := s.chatSessionLock(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	s.StopChatTurn(sessionID)
 	if err := s.store.DeleteChatSession(ctx, sessionID); err != nil {
 		return err
 	}
 	attDir := filepath.Join(s.store.RootDir(), "chat-attachments", sanitizeChatToken(sessionID))
 	_ = os.RemoveAll(attDir)
+	s.chatSessionLocks.Delete(sessionID)
 	s.emit("chat:changed", map[string]any{"sessionId": sessionID, "kind": "deleted"})
 	return nil
 }
@@ -201,12 +239,21 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	if text == "" && len(req.Attachments) == 0 {
 		return nil, errors.New("请输入对话内容或附带图片/文件")
 	}
+	cfg, _ := s.store.LoadSettings(ctx)
+
+	sid := strings.TrimSpace(req.SessionID)
+	if sid == "" {
+		sid = "chat_" + uuid.NewString()[:8]
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
 
 	var sess *domain.ChatSession
 	var err error
-	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+	if strings.TrimSpace(req.SessionID) != "" {
 		sess, err = s.store.GetChatSession(ctx, sid)
 		if err != nil {
+			mu.Unlock()
 			return nil, err
 		}
 	}
@@ -217,13 +264,13 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 			inc = *req.IncludeWorkspaceCtx
 		}
 		created := domain.ChatSession{
-			ID:                  "chat_" + uuid.NewString()[:8],
+			ID:                  sid,
 			Title:               deriveChatSessionTitle(text, req.Attachments),
 			StationID:           req.StationID,
 			SubAgent:            strings.TrimSpace(req.SubAgent),
 			Model:               strings.TrimSpace(req.Model),
 			Effort:              strings.TrimSpace(req.Effort),
-			RepoPath:            strings.TrimSpace(req.RepoPath),
+			RepoPath:            resolveAllowedChatRepoPath(req.RepoPath, cfg),
 			IncludeWorkspaceCtx: inc,
 			CreatedAt:           now,
 			UpdatedAt:           now,
@@ -243,7 +290,7 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 			sess.Effort = strings.TrimSpace(req.Effort)
 		}
 		if req.RepoPath != "" {
-			sess.RepoPath = strings.TrimSpace(req.RepoPath)
+			sess.RepoPath = resolveAllowedChatRepoPath(req.RepoPath, cfg)
 		}
 		if req.IncludeWorkspaceCtx != nil {
 			sess.IncludeWorkspaceCtx = *req.IncludeWorkspaceCtx
@@ -254,6 +301,17 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	}
 
 	savedAtts := s.saveChatAttachments(sess.ID, req.Attachments)
+	cleanupSavedAtts := func() {
+		for _, a := range savedAtts {
+			if a.Path != "" {
+				_ = os.Remove(a.Path)
+			}
+		}
+	}
+	if text == "" && len(savedAtts) == 0 {
+		mu.Unlock()
+		return nil, errors.New("附件解析失败或超过大小限制，请重新选择")
+	}
 
 	userMsg := domain.ChatMessage{
 		ID:          "cmsg_" + uuid.NewString()[:8],
@@ -265,6 +323,8 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		CreatedAt:   now,
 	}
 	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
+		cleanupSavedAtts()
+		mu.Unlock()
 		return nil, err
 	}
 
@@ -272,14 +332,9 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	sess.LastPreview = truncateChatPreview(text, savedAtts)
 	sess.UpdatedAt = now
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		cleanupSavedAtts()
+		mu.Unlock()
 		return nil, err
-	}
-
-	// Cancel any prior in-flight run on this session before starting a new turn.
-	if prev, ok := s.chatActive.LoadAndDelete(sess.ID); ok {
-		if st, ok2 := prev.(*chatRunState); ok2 && st.cancel != nil {
-			st.cancel()
-		}
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
@@ -291,14 +346,20 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		requestID: reqID,
 		cancel:    runCancel,
 	}
-	s.chatActive.Store(sess.ID, runState)
+	// Atomic Swap guarantees a concurrent send cancels the previous turn cleanly with zero double-run race.
+	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
+			st.cancel()
+		}
+	}
 	sessCopy := *sess
 	sessCopy.Running = true
+	mu.Unlock()
+
+	// Emit slim signal (desktop & mobile fetch fresh state; avoids 256KB WS frame overflow on large payloads).
 	s.emit("chat:changed", map[string]any{
 		"sessionId": sess.ID,
 		"kind":      "user_message",
-		"message":   userMsg,
-		"session":   sessCopy,
 	})
 
 	go s.executeChatTurn(runCtx, runState, sessCopy, userMsg)
@@ -312,10 +373,7 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 
 func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState, sess domain.ChatSession, userMsg domain.ChatMessage) {
 	defer func() {
-		// Remove active entry only if it still points to this turn.
-		if cur, ok := s.chatActive.Load(sess.ID); ok && cur == runState {
-			s.chatActive.Delete(sess.ID)
-		}
+		s.chatActive.CompareAndDelete(sess.ID, runState)
 		runState.cancel()
 	}()
 
@@ -329,7 +387,13 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 	preferred := strings.TrimSpace(string(sess.StationID))
 	strictEngine := preferred != "" && !strings.EqualFold(preferred, "auto")
 	if preferred == "" {
-		preferred = pickAutoChatEngine(cfg, stations, sess.RepoPath != "", len(imagePaths) > 0)
+		preferred = pickAutoChatEngine(cfg, stations, sess.RepoPath != "", len(imagePaths) > 0 || len(extraDirs) > 0)
+	}
+
+	workDir := strings.TrimSpace(sess.RepoPath)
+	allowReadTools := workDir != "" || len(extraDirs) > 0
+	if workDir == "" && len(extraDirs) > 0 {
+		workDir = extraDirs[0]
 	}
 
 	opts := sources.HelperAIOptions{
@@ -343,15 +407,15 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		Temperature:        0.35,
 		NoTimeout:          true,
 		BackgroundBudget:   false,
-		WorkDir:            sess.RepoPath,
-		AllowReadOnlyTools: strings.TrimSpace(sess.RepoPath) != "",
+		WorkDir:            workDir,
+		AllowReadOnlyTools: allowReadTools,
 		AddDirs:            extraDirs,
 		ImagePaths:         imagePaths,
 	}
 
 	reply, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, opts)
 	if ctx.Err() != nil {
-		// User clicked Stop or deleted session; record a concise notice only if session still exists.
+		s.chatActive.CompareAndDelete(sess.ID, runState)
 		if liveSess, _ := s.store.GetChatSession(context.Background(), sess.ID); liveSess != nil {
 			s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "stopped"})
 		}
@@ -361,9 +425,20 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 	persistCtx, persistCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer persistCancel()
 
-	// Ensure session was not deleted while generating.
-	freshSess, _ := s.store.GetChatSession(persistCtx, sess.ID)
-	if freshSess == nil {
+	mu := s.chatSessionLock(sess.ID)
+	mu.Lock()
+	// Re-check cancellation & active turn ownership inside per-session lock to prevent ghost resurrection or stop races.
+	if ctx.Err() != nil {
+		mu.Unlock()
+		return
+	}
+	if cur, ok := s.chatActive.Load(sess.ID); ok && cur != runState {
+		mu.Unlock()
+		return
+	}
+	freshSess, err := s.store.GetChatSession(persistCtx, sess.ID)
+	if err != nil || freshSess == nil {
+		mu.Unlock()
 		return
 	}
 
@@ -394,23 +469,26 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		}
 	}
 
-	_ = s.store.SaveChatMessage(persistCtx, assistantMsg)
+	if err := s.store.SaveChatMessage(persistCtx, assistantMsg); err != nil {
+		s.chatActive.CompareAndDelete(sess.ID, runState)
+		mu.Unlock()
+		return
+	}
 	freshSess.MessageCount++
 	if assistantMsg.Content != "" {
 		freshSess.LastPreview = truncateChatPreview(assistantMsg.Content, nil)
 	}
 	freshSess.UpdatedAt = now
-	_ = s.store.SaveChatSession(persistCtx, *freshSess)
+	updated, updErr := s.store.UpdateChatSessionIfExists(persistCtx, *freshSess)
+	s.chatActive.CompareAndDelete(sess.ID, runState)
+	mu.Unlock()
 
-	if cur, ok := s.chatActive.Load(sess.ID); ok && cur == runState {
-		s.chatActive.Delete(sess.ID)
+	if updErr != nil || !updated {
+		return
 	}
-	freshSess.Running = false
 	s.emit("chat:changed", map[string]any{
 		"sessionId": sess.ID,
 		"kind":      "assistant_message",
-		"message":   assistantMsg,
-		"session":   *freshSess,
 	})
 }
 
@@ -471,23 +549,29 @@ func (s *Scheduler) buildChatTurnPrompt(ctx context.Context, sess domain.ChatSes
 		}
 	}
 
-	// Collect unique explicit @Task / @MR references from recent history + current message.
+	// Collect unique explicit @Task / @MR references from current message + recent 4 messages (capped to 5 refs).
 	seenRef := map[string]bool{}
 	var allRefs []domain.ChatReference
-	for _, m := range history {
-		for _, r := range m.Refs {
-			key := r.Kind + ":" + r.ID
-			if r.ID != "" && !seenRef[key] {
-				seenRef[key] = true
-				allRefs = append(allRefs, r)
-			}
+	addRef := func(r domain.ChatReference) {
+		if len(allRefs) >= 5 {
+			return
 		}
-	}
-	for _, r := range curUserMsg.Refs {
 		key := r.Kind + ":" + r.ID
 		if r.ID != "" && !seenRef[key] {
 			seenRef[key] = true
 			allRefs = append(allRefs, r)
+		}
+	}
+	for _, r := range curUserMsg.Refs {
+		addRef(r)
+	}
+	refStart := len(history) - 4
+	if refStart < 0 {
+		refStart = 0
+	}
+	for i := len(history) - 1; i >= refStart; i-- {
+		for _, r := range history[i].Refs {
+			addRef(r)
 		}
 	}
 	if len(allRefs) > 0 {
@@ -498,7 +582,8 @@ func (s *Scheduler) buildChatTurnPrompt(ctx context.Context, sess domain.ChatSes
 		}
 	}
 
-	// Include prior turns (excluding current user message which is placed last) up to 14 turns / ~14KB.
+	// Include prior turns (newest first within 14K rune budget, then written in chronological order) so the
+	// most recent turns right before the user's follow-up are ALWAYS preserved!
 	var prior []domain.ChatMessage
 	for _, m := range history {
 		if m.ID == curUserMsg.ID {
@@ -513,23 +598,28 @@ func (s *Scheduler) buildChatTurnPrompt(ctx context.Context, sess domain.ChatSes
 		prior = prior[len(prior)-14:]
 	}
 	if len(prior) > 0 {
-		b.WriteString("\n## 历史对话\n")
-		budget := 14000
-		for _, m := range prior {
+		budget := 10000 // rune budget
+		var chosen []string
+		for i := len(prior) - 1; i >= 0; i-- {
+			m := prior[i]
 			roleLbl := "用户"
 			if m.Role == "assistant" {
 				roleLbl = "助手"
 			}
-			txt := strings.TrimSpace(m.Content)
-			if len(txt) > 3000 {
-				txt = txt[:3000] + "…(已截断)"
-			}
+			txt := truncateRunes(strings.TrimSpace(m.Content), 1800)
 			entry := fmt.Sprintf("[%s]: %s\n", roleLbl, txt)
-			if budget-len(entry) < 0 {
+			rLen := len([]rune(entry))
+			if budget-rLen < 0 && len(chosen) > 0 {
 				break
 			}
-			budget -= len(entry)
-			b.WriteString(entry)
+			budget -= rLen
+			chosen = append(chosen, entry)
+		}
+		if len(chosen) > 0 {
+			b.WriteString("\n## 历史对话\n")
+			for i := len(chosen) - 1; i >= 0; i-- {
+				b.WriteString(chosen[i])
+			}
 		}
 	}
 
@@ -682,16 +772,10 @@ func (s *Scheduler) buildChatRefsContext(ctx context.Context, refs []domain.Chat
 			b.WriteString(fmt.Sprintf("- 状态：%s｜优先级：P%d｜来源：%s｜项目：%s｜截止：%s｜提出人：%s\n",
 				t.Status, t.Priority, t.Source, t.SourceProject, t.DueAt, t.SourceRequester))
 			if desc := strings.TrimSpace(t.Description); desc != "" {
-				if len(desc) > 2500 {
-					desc = desc[:2500] + "…"
-				}
-				b.WriteString("- 描述：\n" + desc + "\n")
+				b.WriteString("- 描述：\n" + truncateRunes(desc, 1400) + "\n")
 			}
 			if prog := strings.TrimSpace(t.Summary); prog != "" {
-				if len(prog) > 1200 {
-					prog = prog[:1200] + "…"
-				}
-				b.WriteString("- 最新结论：\n" + prog + "\n")
+				b.WriteString("- 最新结论：\n" + truncateRunes(prog, 800) + "\n")
 			}
 			if len(t.Comments) > 0 {
 				start := 0
@@ -700,10 +784,7 @@ func (s *Scheduler) buildChatRefsContext(ctx context.Context, refs []domain.Chat
 				}
 				b.WriteString("- 最近评论：\n")
 				for _, c := range t.Comments[start:] {
-					body := strings.TrimSpace(c.Content)
-					if len(body) > 400 {
-						body = body[:400] + "…"
-					}
+					body := truncateRunes(strings.TrimSpace(c.Content), 260)
 					b.WriteString(fmt.Sprintf("  - %s: %s\n", c.Author, body))
 				}
 			}
@@ -715,19 +796,20 @@ func (s *Scheduler) buildChatRefsContext(ctx context.Context, refs []domain.Chat
 			b.WriteString(fmt.Sprintf("### 代码评审：%s #%s %s\n", cr.RepoName, cr.LocalID, cr.Title))
 			b.WriteString(fmt.Sprintf("- 提交人：%s｜分支：%s -> %s｜状态：%s\n", cr.AuthorName, cr.SourceBranch, cr.TargetBranch, cr.Status))
 			if sum := strings.TrimSpace(cr.Summary); sum != "" {
-				b.WriteString("- AI 评审意见：\n" + sum + "\n")
+				b.WriteString("- AI 评审意见：\n" + truncateRunes(sum, 1200) + "\n")
 			}
 			if len(cr.Findings) > 0 {
 				b.WriteString("- 检出问题：\n")
-				for _, iss := range cr.Findings {
+				maxF := len(cr.Findings)
+				if maxF > 15 {
+					maxF = 15
+				}
+				for _, iss := range cr.Findings[:maxF] {
 					b.WriteString(fmt.Sprintf("  - [%s] %s:%d %s\n", iss.Severity, iss.FilePath, iss.Line, iss.Title))
 				}
 			}
 			if diff := strings.TrimSpace(cr.DiffPreview); diff != "" {
-				if len(diff) > 3000 {
-					diff = diff[:3000] + "\n…(diff 已截断)"
-				}
-				b.WriteString("- Diff 片段：\n```diff\n" + diff + "\n```\n")
+				b.WriteString("- Diff 片段：\n```diff\n" + truncateRunes(diff, 2000) + "\n```\n")
 			}
 		}
 	}
@@ -892,16 +974,27 @@ func (s *Scheduler) saveChatAttachments(sessionID string, inputs []domain.Attach
 	if len(inputs) == 0 {
 		return nil
 	}
+	const maxAttCount = 8
+	const maxAttBytes = 15 * 1024 * 1024
+	const maxB64Chars = maxAttBytes*4/3 + 128
+
 	dir := filepath.Join(s.store.RootDir(), "chat-attachments", sanitizeChatToken(sessionID))
 	_ = os.MkdirAll(dir, 0o755)
 	var out []domain.ChatAttachment
 	for _, in := range inputs {
+		if len(out) >= maxAttCount {
+			break
+		}
 		rawB64 := strings.TrimSpace(in.DataBase64)
 		if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(rawB64[:idx], "data:") {
 			rawB64 = rawB64[idx+1:]
 		}
+		// Reject oversized base64 BEFORE decoding to prevent memory DoS.
+		if len(rawB64) == 0 || len(rawB64) > maxB64Chars {
+			continue
+		}
 		data, err := base64.StdEncoding.DecodeString(rawB64)
-		if err != nil || len(data) == 0 || len(data) > 20*1024*1024 {
+		if err != nil || len(data) == 0 || len(data) > maxAttBytes {
 			continue
 		}
 		name := sanitizeChatFilename(in.Name)
@@ -976,6 +1069,9 @@ func sanitizeChatToken(s string) string {
 func sanitizeChatFilename(s string) string {
 	base := filepath.Base(strings.TrimSpace(s))
 	base = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return '_'
+		}
 		switch r {
 		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
 			return '_'
@@ -983,7 +1079,16 @@ func sanitizeChatFilename(s string) string {
 			return r
 		}
 	}, base)
-	return strings.TrimSpace(base)
+	base = strings.TrimSpace(base)
+	if runes := []rune(base); len(runes) > 96 {
+		ext := filepath.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		if sr := []rune(stem); len(sr) > 80 {
+			stem = string(sr[:80])
+		}
+		base = stem + ext
+	}
+	return base
 }
 
 func nonEmptyStrings(items ...string) []string {

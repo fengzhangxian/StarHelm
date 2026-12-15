@@ -1886,6 +1886,8 @@ LIMIT ?
 // Freeform AI Chat Persistence (chat_sessions / chat_messages)
 // =========================================================================
 
+const chatSortTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
 func (s *Store) ListChatSessions(ctx context.Context) ([]domain.ChatSession, error) {
 	rows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_sessions ORDER BY pinned DESC, updated_at DESC`)
 	if err != nil {
@@ -1903,6 +1905,9 @@ func (s *Store) ListChatSessions(ctx context.Context) ([]domain.ChatSession, err
 			sess.Running = false
 			out = append(out, sess)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
 	}
 	return out, nil
 }
@@ -1952,8 +1957,34 @@ ON CONFLICT(id) DO UPDATE SET
 	pinned=excluded.pinned,
 	updated_at=excluded.updated_at,
 	payload_json=excluded.payload_json
-`, sess.ID, pinnedInt, sess.UpdatedAt.UTC().Format(time.RFC3339Nano), string(raw))
+`, sess.ID, pinnedInt, sess.UpdatedAt.UTC().Format(chatSortTimeLayout), string(raw))
 	return err
+}
+
+// UpdateChatSessionIfExists updates an existing chat session without ever resurrecting a deleted one.
+func (s *Store) UpdateChatSessionIfExists(ctx context.Context, sess domain.ChatSession) (bool, error) {
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = time.Now().UTC()
+	}
+	sess.Running = false
+	raw, err := json.Marshal(sess)
+	if err != nil {
+		return false, err
+	}
+	pinnedInt := 0
+	if sess.Pinned {
+		pinnedInt = 1
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE chat_sessions
+SET pinned=?, updated_at=?, payload_json=?
+WHERE id=?
+`, pinnedInt, sess.UpdatedAt.UTC().Format(chatSortTimeLayout), string(raw), sess.ID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) DeleteChatSession(ctx context.Context, id string) error {
@@ -2007,6 +2038,9 @@ SELECT payload_json FROM (
 			out = append(out, msg)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
 	return out, nil
 }
 
@@ -2023,7 +2057,7 @@ INSERT INTO chat_messages(id, session_id, created_at, payload_json)
 VALUES(?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
 	payload_json=excluded.payload_json
-`, msg.ID, msg.SessionID, msg.CreatedAt.UTC().Format(time.RFC3339Nano), string(raw))
+`, msg.ID, msg.SessionID, msg.CreatedAt.UTC().Format(chatSortTimeLayout), string(raw))
 	return err
 }
 

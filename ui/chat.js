@@ -5,6 +5,8 @@
   const C = () => window.StarHelmCore;
   const esc = s => (C()?.esc ? C().esc(s) : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
 
+  const MAX_PENDING_ATTACHMENTS = 8;
+
   const STARTER_PROMPTS = [
     { label: '盘点今日待办', text: '结合星舵当前工作概览，帮我盘点今天最需要优先处理的任务和已逾期/待确认事项，按优先级列一个简洁清单。' },
     { label: '总结本周进展', text: '结合星舵当前任务与评审状态，帮我整理一份简洁清晰的工作进展同步，适合直接发给团队或负责人。' },
@@ -17,23 +19,47 @@
     sessions: [],
     activeId: '',
     detail: null, // { session, messages, running, streamingText }
+    detailReqSeq: 0,
     search: '',
     drawerOpen: false,
     input: '',
     pendingRefs: [],
     pendingAttachments: [], // [{ name, mimeType, dataBase64, isImage, previewUrl }]
-    sending: false,
+    sendingSessionId: '', // '' | '__draft__' | sessionId
+    stopPending: false,
     refPopOpen: false,
     refQuery: '',
     refItems: [],
     refActiveIdx: 0,
     refSearchTimer: null,
+    refReqSeq: 0,
     renamingId: '',
     draftStationId: '',
     draftRepoPath: '',
     draftIncludeCtx: true,
     pendingScrollBottom: false,
+    eventTimer: null,
+    pendingEventSid: '',
   };
+
+  function isImeBusy(e) {
+    const ui = C()?.ui;
+    return Boolean(
+      e.isComposing ||
+      ui?.imeComposing ||
+      e.keyCode === 229 ||
+      (performance.now() - (ui?.lastCompositionEndAt || 0) < 80)
+    );
+  }
+
+  function revokeAttachments(list) {
+    if (!Array.isArray(list)) return;
+    for (const a of list) {
+      if (a?.previewUrl && String(a.previewUrl).startsWith('blob:')) {
+        try { URL.revokeObjectURL(a.previewUrl); } catch {}
+      }
+    }
+  }
 
   function fmtRelTime(iso) {
     if (!iso) return '';
@@ -62,6 +88,12 @@
     };
   }
 
+  function isRunningForActive() {
+    const activeKey = S.activeId || '__draft__';
+    if (S.sendingSessionId && S.sendingSessionId === activeKey) return true;
+    return Boolean(S.activeId && S.detail?.session?.id === S.activeId && S.detail.running);
+  }
+
   function getActiveContextRefSuggestion() {
     const core = C();
     const ui = core?.ui;
@@ -82,6 +114,30 @@
     return null;
   }
 
+  function getVisibleSurfaces() {
+    const list = [];
+    if (C()?.ui?.activePanel === 'chat') {
+      const studio = document.getElementById('chatStudio');
+      if (studio) list.push({ root: studio, mode: 'page' });
+    }
+    if (S.drawerOpen) {
+      const layer = document.getElementById('chatDrawerLayer');
+      if (layer?.querySelector('[data-chat-surface="drawer"]')) {
+        list.push({ root: layer, mode: 'drawer' });
+      }
+    }
+    return list;
+  }
+
+  function sortSessions(list) {
+    return [...list].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const ta = Date.parse(a.updatedAt || '') || 0;
+      const tb = Date.parse(b.updatedAt || '') || 0;
+      return tb - ta;
+    });
+  }
+
   async function loadSessions(selectFirstIfEmpty) {
     try {
       const list = await C().callBackend('listChatSessions', null);
@@ -93,37 +149,53 @@
       }
       if (selectFirstIfEmpty && !S.activeId && S.sessions.length > 0) {
         S.activeId = S.sessions[0].id;
-        await loadSessionDetail(S.activeId);
+        await loadSessionDetail(S.activeId, true);
         return;
       }
-      rerenderVisible();
+      updateAllRegions();
     } catch {}
   }
 
   async function loadSessionDetail(id, scrollBottom) {
     if (!id) {
       S.detail = null;
-      rerenderVisible();
+      updateAllRegions();
       return;
     }
+    const seq = ++S.detailReqSeq;
     try {
       const det = await C().callBackend('getChatSession', { id });
-      if (S.activeId !== id) return;
+      if (seq !== S.detailReqSeq || S.activeId !== id) return;
       S.detail = det || null;
       if (scrollBottom) S.pendingScrollBottom = true;
-      rerenderVisible();
+      updateAllRegions();
     } catch {}
+  }
+
+  async function selectSession(id) {
+    if (!id) {
+      startNewDraftSession();
+      return;
+    }
+    if (id === S.activeId && S.detail?.session?.id === id) return;
+    S.activeId = id;
+    S.renamingId = '';
+    S.refPopOpen = false;
+    S.pendingRefs = [];
+    updateAllRegions();
+    await loadSessionDetail(id, true);
   }
 
   function startNewDraftSession() {
     S.activeId = '';
     S.detail = null;
-    S.input = '';
     S.pendingRefs = [];
+    revokeAttachments(S.pendingAttachments);
     S.pendingAttachments = [];
     S.refPopOpen = false;
     S.renamingId = '';
-    rerenderVisible();
+    syncTextareaValue('');
+    updateAllRegions();
     setTimeout(() => focusActiveTextarea(), 20);
   }
 
@@ -132,6 +204,18 @@
       document.querySelector('#chatDrawerLayer .chat-textarea')?.focus();
     } else {
       document.querySelector('#chatStudio .chat-textarea')?.focus();
+    }
+  }
+
+  function syncTextareaValue(nextVal) {
+    S.input = String(nextVal ?? '');
+    for (const { root } of getVisibleSurfaces()) {
+      const ta = root.querySelector('.chat-textarea');
+      if (ta && ta.value !== S.input) {
+        ta.value = S.input;
+        ta.style.height = 'auto';
+        ta.style.height = Math.min(180, Math.max(44, ta.scrollHeight)) + 'px';
+      }
     }
   }
 
@@ -175,17 +259,11 @@
       </div>`;
   }
 
-  function buildThreadHTML(mode) {
+  function buildHeaderInnerHTML(mode) {
     const sess = currentSessionMeta();
-    const msgs = S.detail?.session?.id === S.activeId ? (S.detail.messages || []) : [];
-    const isRunning = Boolean(S.detail?.session?.id === S.activeId && S.detail.running) || S.sending;
     const isDrawer = mode === 'drawer';
-
-    const quickCtxRef = isDrawer ? getActiveContextRefSuggestion() : null;
-    const showQuickRef = quickCtxRef && !S.pendingRefs.some(r => r.kind === quickCtxRef.kind && r.id === quickCtxRef.id);
-
-    const headerHtml = isDrawer ? `
-      <div class="chat-main-hd">
+    if (isDrawer) {
+      return `
         <div class="chat-main-hd-l">
           <select class="native-sel" data-chat-drawer-sess="1" style="height:26px;font-size:12px;max-width:190px">
             <option value="">✨ 新对话</option>
@@ -197,55 +275,71 @@
           <button type="button" class="sb-mini-act" data-chat-expand="1" title="切换到完整对话视图">展开全屏</button>
           <button type="button" class="sb-mini-act" data-chat-close-drawer="1" title="关闭 (Esc)">✕</button>
         </div>
-        <div style="width:100%;padding-top:4px">${buildCapsulesHTML(sess)}</div>
-      </div>` : `
-      <div class="chat-main-hd">
-        <div class="chat-main-hd-l">
-          ${S.renamingId && S.renamingId === sess.id
-            ? `<input class="native-input" data-chat-rename-input="${esc(sess.id)}" value="${esc(sess.title || '')}" style="height:26px;font-size:13px;max-width:260px" />`
-            : `<span class="chat-title-txt" data-chat-start-rename="${esc(sess.id)}" title="${sess.id ? '点击重命名对话' : ''}">${esc(sess.title || '新对话')}</span>`}
-        </div>
-        ${buildCapsulesHTML(sess)}
-      </div>`;
+        <div style="width:100%;padding-top:4px">${buildCapsulesHTML(sess)}</div>`;
+    }
+    return `
+      <div class="chat-main-hd-l">
+        ${S.renamingId && S.renamingId === sess.id
+          ? `<input class="native-input" data-chat-rename-input="${esc(sess.id)}" value="${esc(sess.title || '')}" style="height:26px;font-size:13px;max-width:260px" />`
+          : `<span class="chat-title-txt" data-chat-start-rename="${esc(sess.id)}" title="${sess.id ? '点击重命名对话' : ''}">${esc(sess.title || '新对话')}</span>`}
+      </div>
+      ${buildCapsulesHTML(sess)}`;
+  }
 
-    const messagesHtml = msgs.length === 0 && !isRunning ? `
-      <div class="chat-empty-state">
-        <div class="chat-empty-logo">✦</div>
-        <div class="chat-empty-title">星舵助手</div>
-        <div class="chat-starters">
-          ${STARTER_PROMPTS.map((st, idx) => `<button type="button" class="chat-starter-chip" data-chat-starter="${idx}">${esc(st.label)}</button>`).join('')}
-        </div>
-      </div>` : `
-      ${msgs.map(m => {
-        const isUser = m.role === 'user';
-        const refsHtml = (m.refs || []).length ? `<div class="chat-msg-refs">${m.refs.map(r =>
-          `<span class="chat-ref-pill">${r.kind === 'codereview' ? 'MR' : '任务'} · ${esc(r.label)}</span>`).join('')}</div>` : '';
-        const attsHtml = (m.attachments || []).length ? `<div class="chat-msg-atts">${m.attachments.map(a =>
-          `<span class="chat-att-chip">${a.isImage ? '🖼' : '📎'} ${esc(a.name)}</span>`).join('')}</div>` : '';
-        const bodyHtml = isUser
-          ? `${refsHtml}${attsHtml}<div class="chat-bubble">${esc(m.content || '（已发送附件）')}</div>`
-          : `<div class="chat-bubble">${m.error ? `<div class="chat-err-box">${esc(m.error)}</div>` : renderMdSafe(m.content)}</div>`;
-        const footHtml = !isUser ? `
-          <div class="chat-msg-foot">
-            <span class="chat-msg-meta">${m.engine ? esc(m.engine) : ''}${m.createdAt ? ' · ' + esc(fmtRelTime(m.createdAt)) : ''}</span>
-            ${m.content ? `
-              <div class="chat-msg-acts">
-                <button type="button" class="sb-mini-act" data-chat-copy="${esc(m.id)}">复制</button>
-                <button type="button" class="sb-mini-act" data-chat-to-task="${esc(m.id)}">转为任务</button>
-                <button type="button" class="sb-mini-act" data-chat-to-auto="${esc(m.id)}">转为自动化</button>
-              </div>` : ''}
-          </div>` : '';
-        return `<div class="chat-msg ${isUser ? 'is-user' : 'is-assistant'}">${bodyHtml}${footHtml}</div>`;
-      }).join('')}
-      ${isRunning ? `
-        <div class="chat-msg is-assistant">
-          <div class="chat-thinking">
-            <span class="chat-thinking-dot"></span>
-            <span>正在思考并整理回复…</span>
+  function buildMessagesInnerHTML() {
+    const msgs = S.detail?.session?.id === S.activeId ? (S.detail.messages || []) : [];
+    const isRunning = isRunningForActive();
+    const streamingText = (S.detail?.session?.id === S.activeId && S.detail.streamingText) ? String(S.detail.streamingText) : '';
+
+    if (msgs.length === 0 && !isRunning) {
+      return `
+        <div class="chat-empty-state">
+          <div class="chat-empty-logo">✦</div>
+          <div class="chat-empty-title">星舵助手</div>
+          <div class="chat-starters">
+            ${STARTER_PROMPTS.map((st, idx) => `<button type="button" class="chat-starter-chip" data-chat-starter="${idx}">${esc(st.label)}</button>`).join('')}
           </div>
-        </div>` : ''}`;
+        </div>`;
+    }
 
-    const refPopHtml = S.refPopOpen ? `
+    const listHtml = msgs.map(m => {
+      const isUser = m.role === 'user';
+      const refsHtml = (m.refs || []).length ? `<div class="chat-msg-refs">${m.refs.map(r =>
+        `<span class="chat-ref-pill">${r.kind === 'codereview' ? 'MR' : '任务'} · ${esc(r.label)}</span>`).join('')}</div>` : '';
+      const attsHtml = (m.attachments || []).length ? `<div class="chat-msg-atts">${m.attachments.map(a =>
+        `<span class="chat-att-chip">${a.isImage ? '🖼' : '📎'} ${esc(a.name)}</span>`).join('')}</div>` : '';
+      const bodyHtml = isUser
+        ? `${refsHtml}${attsHtml}<div class="chat-bubble">${esc(m.content || '（已发送附件）')}</div>`
+        : `<div class="chat-bubble">${m.error ? `<div class="chat-err-box">${esc(m.error)}</div>` : renderMdSafe(m.content)}</div>`;
+      const metaText = [m.engine || '', m.createdAt ? fmtRelTime(m.createdAt) : ''].filter(Boolean).join(' · ');
+      const footHtml = !isUser ? `
+        <div class="chat-msg-foot">
+          <span class="chat-msg-meta">${esc(metaText)}</span>
+          ${m.content ? `
+            <div class="chat-msg-acts">
+              <button type="button" class="sb-mini-act" data-chat-copy="${esc(m.id)}">复制</button>
+              <button type="button" class="sb-mini-act" data-chat-to-task="${esc(m.id)}">转为任务</button>
+              <button type="button" class="sb-mini-act" data-chat-to-auto="${esc(m.id)}">转为自动化</button>
+            </div>` : ''}
+        </div>` : '';
+      return `<div class="chat-msg ${isUser ? 'is-user' : 'is-assistant'}">${bodyHtml}${footHtml}</div>`;
+    }).join('');
+
+    const runningHtml = isRunning ? `
+      <div class="chat-msg is-assistant">
+        ${streamingText ? `<div class="chat-bubble">${renderMdSafe(streamingText)}</div>` : ''}
+        <div class="chat-thinking">
+          <span class="chat-thinking-dot"></span>
+          <span>${streamingText ? '正在继续生成…' : '正在思考并整理回复…'}</span>
+        </div>
+      </div>` : '';
+
+    return listHtml + runningHtml;
+  }
+
+  function buildRefPopoverHTML() {
+    if (!S.refPopOpen) return '';
+    return `
       <div class="chat-ref-pop" data-chat-ref-pop="1">
         ${S.refItems.length ? S.refItems.map((it, idx) => `
           <button type="button" class="chat-ref-item${idx === S.refActiveIdx ? ' active' : ''}" data-chat-pick-ref="${idx}">
@@ -255,9 +349,15 @@
             </span>
             ${it.sub ? `<span class="chat-ref-sub">${esc(it.sub)}</span>` : ''}
           </button>`).join('') : `<div style="padding:10px;font-size:12px;color:var(--text-3);text-align:center">未找到匹配的任务或代码评审</div>`}
-      </div>` : '';
+      </div>`;
+  }
 
-    const pendingStrip = (S.pendingRefs.length || S.pendingAttachments.length || showQuickRef) ? `
+  function buildPendingStripHTML(mode) {
+    const isDrawer = mode === 'drawer';
+    const quickCtxRef = isDrawer ? getActiveContextRefSuggestion() : null;
+    const showQuickRef = quickCtxRef && !S.pendingRefs.some(r => r.kind === quickCtxRef.kind && r.id === quickCtxRef.id);
+    if (!S.pendingRefs.length && !S.pendingAttachments.length && !showQuickRef) return '';
+    return `
       <div class="chat-pending-strip">
         ${showQuickRef ? `<button type="button" class="chat-tool-btn" data-chat-add-ctx-ref="1">+ 引用当前${quickCtxRef.kind === 'codereview' ? '评审' : '任务'}：${esc(quickCtxRef.label.slice(0, 22))}</button>` : ''}
         ${S.pendingRefs.map((r, i) => `
@@ -271,30 +371,71 @@
             <span>${esc(a.name)}</span>
             <button type="button" data-chat-rm-att="${i}" title="移除附件">×</button>
           </span>`).join('')}
-      </div>` : '';
+      </div>`;
+  }
 
+  function buildSendButtonHTML() {
+    if (isRunningForActive()) {
+      return `<button type="button" class="btn danger" data-chat-stop="1" style="height:28px;font-size:12px;padding:0 12px">${S.stopPending ? '停止中…' : '停止生成'}</button>`;
+    }
+    return `<button type="button" class="btn primary" data-chat-send="1" style="height:28px;font-size:12px;padding:0 14px">发送</button>`;
+  }
+
+  function buildSessionListInnerHTML() {
+    const q = S.search.trim().toLowerCase();
+    const filtered = q
+      ? S.sessions.filter(s => String(s.title || '').toLowerCase().includes(q) || String(s.lastPreview || '').toLowerCase().includes(q))
+      : S.sessions;
+    if (!filtered.length) {
+      return `<div class="smart-rec-empty" style="margin-top:24px">${q ? '没有匹配的对话' : '暂无历史对话'}</div>`;
+    }
+    return filtered.map(s => {
+      const isAct = s.id === S.activeId;
+      return `
+        <div class="chat-sess-card${isAct ? ' active' : ''}" data-chat-select="${esc(s.id)}">
+          <div class="chat-sess-top">
+            <span class="chat-sess-title">
+              ${s.running ? '<i class="s-dot run pulse"></i>' : (s.pinned ? '<span style="color:var(--warn)">★</span>' : '')}
+              <span>${esc(s.title || '新对话')}</span>
+            </span>
+            <span class="chat-sess-acts">
+              <button type="button" class="chat-sess-act" data-chat-pin="${esc(s.id)}" title="${s.pinned ? '取消置顶' : '置顶'}">${s.pinned ? '★' : '☆'}</button>
+              <button type="button" class="chat-sess-act" data-chat-rename="${esc(s.id)}" title="重命名">✎</button>
+              <button type="button" class="chat-sess-act is-danger" data-chat-del="${esc(s.id)}" title="删除">✕</button>
+            </span>
+          </div>
+          ${s.lastPreview ? `<div class="chat-sess-preview">${esc(s.lastPreview)}</div>` : ''}
+          <div class="chat-sess-foot">
+            <span>${s.repoPath ? '只读 · ' + esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}</span>
+            <span>${esc(fmtRelTime(s.updatedAt))}</span>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  function buildThreadShellHTML(mode) {
     return `
       <div class="chat-main-col" data-chat-surface="${mode}">
-        ${headerHtml}
+        <div class="chat-main-hd" data-chat-hd-slot="1">
+          ${buildHeaderInnerHTML(mode)}
+        </div>
         <div class="chat-messages" data-chat-scroll="${mode}">
-          ${messagesHtml}
+          ${buildMessagesInnerHTML()}
         </div>
         <div class="chat-composer-wrap">
-          ${refPopHtml}
+          <div data-chat-ref-slot="1">${buildRefPopoverHTML()}</div>
           <div class="chat-composer-inner">
-            ${pendingStrip}
+            <div data-chat-pending-slot="1">${buildPendingStripHTML(mode)}</div>
             <div class="chat-input-box">
-              <textarea class="chat-textarea" data-chat-input="${mode}" rows="2" placeholder="输入问题、贴截图或输入 @ 引用任务/评审… (Enter 发送，Shift+Enter 换行)">${esc(S.input)}</textarea>
+              <textarea class="chat-textarea" data-chat-input="${mode}" rows="2" placeholder="输入问题、贴截图或 @ 引用…">${esc(S.input)}</textarea>
               <div class="chat-composer-bar">
                 <div class="chat-composer-tools">
                   <button type="button" class="chat-tool-btn" data-chat-open-ref="1" title="引用任务或代码评审 (@)">@ 引用</button>
                   <button type="button" class="chat-tool-btn" data-chat-pick-file="1" title="添加图片或文件附件">📎 附件</button>
                   <input type="file" data-chat-file-input="1" multiple style="display:none" />
                 </div>
-                <div>
-                  ${isRunning
-                    ? `<button type="button" class="btn danger" data-chat-stop="1" style="height:28px;font-size:12px;padding:0 12px">停止生成</button>`
-                    : `<button type="button" class="btn primary" data-chat-send="1" style="height:28px;font-size:12px;padding:0 14px">发送</button>`}
+                <div data-chat-send-slot="1">
+                  ${buildSendButtonHTML()}
                 </div>
               </div>
             </div>
@@ -303,132 +444,179 @@
       </div>`;
   }
 
-  function renderPanel(stage) {
-    if (!stage) return;
-    if (!S.loaded) {
-      loadSessions(true);
-    }
-    const q = S.search.trim().toLowerCase();
-    const filtered = q
-      ? S.sessions.filter(s => String(s.title || '').toLowerCase().includes(q) || String(s.lastPreview || '').toLowerCase().includes(q))
-      : S.sessions;
-
-    const prevListScroll = stage.querySelector('.chat-session-list')?.scrollTop || 0;
-    const prevMsgScrollEl = stage.querySelector('[data-chat-scroll="page"]');
-    const prevMsgScroll = prevMsgScrollEl?.scrollTop || 0;
-    const wasNearBottom = !prevMsgScrollEl || (prevMsgScrollEl.scrollHeight - prevMsgScrollEl.scrollTop - prevMsgScrollEl.clientHeight < 60);
-
-    stage.innerHTML = `
-      <div class="chat-studio" id="chatStudio">
-        <aside class="chat-list-col">
-          <div class="chat-list-hd">
-            <h3>对话 (${S.sessions.length})</h3>
-            <button type="button" class="btn primary" data-chat-new="1" style="height:26px;font-size:11.5px;padding:0 10px">+ 新建</button>
-          </div>
-          <div class="chat-search-wrap">
-            <input type="text" class="native-input" data-chat-search="1" value="${esc(S.search)}" placeholder="搜索对话…" />
-          </div>
-          <div class="chat-session-list">
-            ${filtered.length ? filtered.map(s => {
-              const isAct = s.id === S.activeId;
-              return `
-                <div class="chat-sess-card${isAct ? ' active' : ''}" data-chat-select="${esc(s.id)}">
-                  <div class="chat-sess-top">
-                    <span class="chat-sess-title">
-                      ${s.running ? '<i class="s-dot run pulse"></i>' : (s.pinned ? '<span style="color:var(--warn)">★</span>' : '')}
-                      <span>${esc(s.title || '新对话')}</span>
-                    </span>
-                    <span class="chat-sess-acts">
-                      <button type="button" class="chat-sess-act" data-chat-pin="${esc(s.id)}" title="${s.pinned ? '取消置顶' : '置顶'}">${s.pinned ? '★' : '☆'}</button>
-                      <button type="button" class="chat-sess-act" data-chat-rename="${esc(s.id)}" title="重命名">✎</button>
-                      <button type="button" class="chat-sess-act is-danger" data-chat-del="${esc(s.id)}" title="删除">✕</button>
-                    </span>
-                  </div>
-                  ${s.lastPreview ? `<div class="chat-sess-preview">${esc(s.lastPreview)}</div>` : ''}
-                  <div class="chat-sess-foot">
-                    <span>${s.repoPath ? '只读 · ' + esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}</span>
-                    <span>${esc(fmtRelTime(s.updatedAt))}</span>
-                  </div>
-                </div>`;
-            }).join('') : `<div class="smart-rec-empty" style="margin-top:24px">${q ? '没有匹配的对话' : '点击右上角「+ 新建」或在右侧直接提问'}</div>`}
-          </div>
-        </aside>
-        ${buildThreadHTML('page')}
-      </div>`;
-
-    const ls = stage.querySelector('.chat-session-list');
-    if (ls && prevListScroll > 0) ls.scrollTop = prevListScroll;
-    const ms = stage.querySelector('[data-chat-scroll="page"]');
-    if (ms) {
-      if (S.pendingScrollBottom || wasNearBottom) {
-        ms.scrollTop = ms.scrollHeight;
-        S.pendingScrollBottom = false;
-      } else if (prevMsgScroll > 0) {
-        ms.scrollTop = prevMsgScroll;
+  function updateSessionListInPlace() {
+    const studio = document.getElementById('chatStudio');
+    if (studio) {
+      const h3 = studio.querySelector('.chat-list-hd h3');
+      if (h3) h3.textContent = `对话 (${S.sessions.length})`;
+      const ls = studio.querySelector('.chat-session-list');
+      if (ls) {
+        const prevScroll = ls.scrollTop;
+        ls.innerHTML = buildSessionListInnerHTML();
+        if (prevScroll > 0) ls.scrollTop = prevScroll;
       }
     }
-    C()?.hydrateInlineImages?.(stage);
+    if (S.drawerOpen) {
+      const sel = document.querySelector('#chatDrawerLayer [data-chat-drawer-sess]');
+      if (sel && document.activeElement !== sel) {
+        sel.innerHTML = `<option value="">✨ 新对话</option>${S.sessions.map(s => `<option value="${esc(s.id)}"${s.id === S.activeId ? ' selected' : ''}>${s.pinned ? '★ ' : ''}${esc(s.title || '新对话')}</option>`).join('')}`;
+      }
+    }
   }
 
-  function renderDrawer() {
-    const layer = document.getElementById('chatDrawerLayer');
-    if (!layer) return;
-    layer.classList.toggle('open', S.drawerOpen);
-    layer.setAttribute('aria-hidden', S.drawerOpen ? 'false' : 'true');
-    if (!S.drawerOpen) return;
+  function updateHeaderInPlace() {
+    for (const { root, mode } of getVisibleSurfaces()) {
+      const hd = root.querySelector('[data-chat-hd-slot]');
+      if (!hd) continue;
+      if (document.activeElement && hd.contains(document.activeElement) && document.activeElement.matches('[data-chat-rename-input]')) {
+        continue;
+      }
+      hd.innerHTML = buildHeaderInnerHTML(mode);
+    }
+  }
 
-    const prevScrollEl = layer.querySelector('[data-chat-scroll="drawer"]');
-    const prevScroll = prevScrollEl?.scrollTop || 0;
-    const wasNearBottom = !prevScrollEl || (prevScrollEl.scrollHeight - prevScrollEl.scrollTop - prevScrollEl.clientHeight < 60);
-
-    layer.innerHTML = `
-      <div class="chat-drawer-scrim" data-chat-close-drawer="1"></div>
-      <div class="chat-drawer-panel" role="dialog" aria-label="星舵助手侧边对话">
-        ${buildThreadHTML('drawer')}
-      </div>`;
-
-    const ms = layer.querySelector('[data-chat-scroll="drawer"]');
-    if (ms) {
+  function updateMessagesInPlace() {
+    const html = buildMessagesInnerHTML();
+    let consumedScroll = false;
+    for (const { root, mode } of getVisibleSurfaces()) {
+      const ms = root.querySelector(`[data-chat-scroll="${mode}"]`);
+      if (!ms) continue;
+      const prevScroll = ms.scrollTop;
+      const wasNearBottom = (ms.scrollHeight - ms.scrollTop - ms.clientHeight) < 64;
+      ms.innerHTML = html;
       if (S.pendingScrollBottom || wasNearBottom) {
         ms.scrollTop = ms.scrollHeight;
-        S.pendingScrollBottom = false;
+        consumedScroll = true;
       } else if (prevScroll > 0) {
         ms.scrollTop = prevScroll;
       }
+      C()?.hydrateInlineImages?.(ms);
     }
-    C()?.hydrateInlineImages?.(layer);
+    if (consumedScroll) S.pendingScrollBottom = false;
   }
 
-  function rerenderVisible() {
-    if (C()?.ui?.activePanel === 'chat') {
-      const stage = document.getElementById('mainStage');
-      if (stage) renderPanel(stage);
+  function updatePendingStripInPlace() {
+    for (const { root, mode } of getVisibleSurfaces()) {
+      const slot = root.querySelector('[data-chat-pending-slot]');
+      if (slot) slot.innerHTML = buildPendingStripHTML(mode);
     }
-    if (S.drawerOpen) {
-      renderDrawer();
+  }
+
+  function updateRefPopoverInPlace() {
+    const html = buildRefPopoverHTML();
+    for (const { root } of getVisibleSurfaces()) {
+      const slot = root.querySelector('[data-chat-ref-slot]');
+      if (slot) slot.innerHTML = html;
     }
+  }
+
+  function updateSendButtonInPlace() {
+    const html = buildSendButtonHTML();
+    for (const { root } of getVisibleSurfaces()) {
+      const slot = root.querySelector('[data-chat-send-slot]');
+      if (slot) slot.innerHTML = html;
+    }
+  }
+
+  function updateAllRegions() {
+    updateSessionListInPlace();
+    updateHeaderInPlace();
+    updateMessagesInPlace();
+    updatePendingStripInPlace();
+    updateRefPopoverInPlace();
+    updateSendButtonInPlace();
+  }
+
+  function renderPanel(stage, isIncremental) {
+    init();
+    if (!stage) return;
+    if (isIncremental && stage.querySelector('#chatStudio')) {
+      return;
+    }
+    if (!S.loaded) {
+      void loadSessions(true);
+    }
+    if (!stage.querySelector('#chatStudio')) {
+      stage.innerHTML = `
+        <div class="chat-studio" id="chatStudio">
+          <aside class="chat-list-col">
+            <div class="chat-list-hd">
+              <h3>对话 (${S.sessions.length})</h3>
+              <button type="button" class="btn primary" data-chat-new="1" style="height:26px;font-size:11.5px;padding:0 10px">+ 新建</button>
+            </div>
+            <div class="chat-search-wrap">
+              <input type="text" class="native-input" data-chat-search="1" value="${esc(S.search)}" placeholder="搜索对话…" />
+            </div>
+            <div class="chat-session-list">
+              ${buildSessionListInnerHTML()}
+            </div>
+          </aside>
+          ${buildThreadShellHTML('page')}
+        </div>`;
+      const ms = stage.querySelector('[data-chat-scroll="page"]');
+      if (ms) {
+        ms.scrollTop = ms.scrollHeight;
+        C()?.hydrateInlineImages?.(ms);
+      }
+      return;
+    }
+    updateAllRegions();
+  }
+
+  function ensureDrawerMounted() {
+    const layer = document.getElementById('chatDrawerLayer');
+    if (!layer) return null;
+    if (!layer.querySelector('.chat-drawer-panel')) {
+      layer.innerHTML = `
+        <div class="chat-drawer-scrim" data-chat-close-drawer="1"></div>
+        <div class="chat-drawer-panel" role="dialog" aria-label="星舵助手侧边对话">
+          ${buildThreadShellHTML('drawer')}
+        </div>`;
+    }
+    return layer;
+  }
+
+  function syncDrawerTriggerState() {
+    const btn = document.getElementById('btnChatDrawer');
+    if (btn) btn.classList.toggle('active', S.drawerOpen);
   }
 
   async function openDrawer() {
+    init();
     if (C()?.ui?.activePanel === 'chat') {
       focusActiveTextarea();
       return;
     }
+    const layer = ensureDrawerMounted();
+    if (!layer) return;
     S.drawerOpen = true;
-    renderDrawer();
+    syncDrawerTriggerState();
+    layer.setAttribute('aria-hidden', 'false');
+    S.pendingScrollBottom = true;
+    updateAllRegions();
+    syncTextareaValue(S.input);
+    requestAnimationFrame(() => {
+      if (S.drawerOpen) layer.classList.add('open');
+    });
     if (!S.loaded) {
       await loadSessions(true);
     } else if (S.activeId && (!S.detail || S.detail.session?.id !== S.activeId)) {
       await loadSessionDetail(S.activeId, true);
     }
-    setTimeout(() => focusActiveTextarea(), 40);
+    setTimeout(() => focusActiveTextarea(), 60);
   }
 
   function closeDrawer() {
     if (!S.drawerOpen) return;
     S.drawerOpen = false;
     S.refPopOpen = false;
-    renderDrawer();
+    syncDrawerTriggerState();
+    const layer = document.getElementById('chatDrawerLayer');
+    if (layer) {
+      layer.classList.remove('open');
+      layer.setAttribute('aria-hidden', 'true');
+    }
+    updateRefPopoverInPlace();
   }
 
   function toggleDrawer() {
@@ -441,73 +629,151 @@
       if (patch.stationId !== undefined) S.draftStationId = patch.stationId;
       if (patch.repoPath !== undefined) S.draftRepoPath = patch.repoPath;
       if (patch.includeWorkspaceCtx !== undefined) S.draftIncludeCtx = Boolean(patch.includeWorkspaceCtx);
-      rerenderVisible();
+      updateHeaderInPlace();
       return;
     }
     try {
       const updated = await C().callBackend('updateChatSession', { id: S.activeId, ...patch });
       if (updated?.id) {
-        S.sessions = S.sessions.map(s => (s.id === updated.id ? { ...s, ...updated } : s));
+        S.sessions = sortSessions(S.sessions.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
         if (S.detail?.session?.id === updated.id) S.detail.session = { ...S.detail.session, ...updated };
       }
-      rerenderVisible();
+      updateHeaderInPlace();
+      updateSessionListInPlace();
     } catch (err) {
       C()?.toast?.('更新会话配置失败：' + (err?.message || err), 'warn');
+    }
+  }
+
+  async function commitRename(id, rawTitle) {
+    if (!id || !S.renamingId || S.renamingId !== id) return;
+    S.renamingId = '';
+    const title = String(rawTitle || '').trim();
+    if (!title) {
+      updateHeaderInPlace();
+      return;
+    }
+    try {
+      const updated = await C().callBackend('updateChatSession', { id, title });
+      if (updated?.id) {
+        S.sessions = sortSessions(S.sessions.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
+        if (S.detail?.session?.id === updated.id) S.detail.session = { ...S.detail.session, ...updated };
+      }
+      updateHeaderInPlace();
+      updateSessionListInPlace();
+    } catch (err) {
+      C()?.toast?.('重命名失败：' + (err?.message || err), 'warn');
+      updateHeaderInPlace();
     }
   }
 
   async function sendCurrentMessage() {
     const text = String(S.input || '').trim();
     if (!text && S.pendingAttachments.length === 0) return;
-    if (S.sending) return;
-    const sess = currentSessionMeta();
-    const refs = [...S.pendingRefs];
-    const atts = S.pendingAttachments.map(a => ({ name: a.name, mimeType: a.mimeType, dataBase64: a.dataBase64 }));
+    if (isRunningForActive()) return;
 
-    S.sending = true;
-    S.input = '';
+    const sess = currentSessionMeta();
+    const targetSessionId = S.activeId || '';
+    const targetKey = targetSessionId || '__draft__';
+    const prevRefs = [...S.pendingRefs];
+    const prevAtts = [...S.pendingAttachments];
+    const attsPayload = prevAtts.map(a => ({ name: a.name, mimeType: a.mimeType, dataBase64: a.dataBase64 }));
+
+    S.sendingSessionId = targetKey;
+    S.stopPending = false;
     S.pendingRefs = [];
     S.pendingAttachments = [];
     S.refPopOpen = false;
     S.pendingScrollBottom = true;
-    rerenderVisible();
+    syncTextareaValue('');
+    updatePendingStripInPlace();
+    updateRefPopoverInPlace();
+    updateMessagesInPlace();
+    updateSendButtonInPlace();
 
     try {
       const res = await C().callBackend('sendChatMessage', {
-        sessionId: S.activeId || '',
+        sessionId: targetSessionId,
         content: text,
-        attachments: atts,
-        refs,
+        attachments: attsPayload,
+        refs: prevRefs,
         stationId: sess.stationId || '',
         repoPath: sess.repoPath || '',
         includeWorkspaceCtx: sess.includeWorkspaceCtx !== false,
       });
-      S.sending = false;
+      revokeAttachments(prevAtts);
+      const wantStop = S.stopPending;
+      S.sendingSessionId = '';
+      S.stopPending = false;
+
       if (res?.session?.id) {
-        S.activeId = res.session.id;
-        await loadSessions(false);
-        await loadSessionDetail(S.activeId, true);
+        const newSess = { ...res.session, running: !wantStop };
+        const exists = S.sessions.some(s => s.id === newSess.id);
+        S.sessions = sortSessions(exists
+          ? S.sessions.map(s => (s.id === newSess.id ? { ...s, ...newSess } : s))
+          : [newSess, ...S.sessions]);
+
+        if ((S.activeId || '__draft__') === targetKey || S.activeId === newSess.id) {
+          S.activeId = newSess.id;
+          const prevMsgs = (S.detail?.session?.id === newSess.id && Array.isArray(S.detail.messages)) ? S.detail.messages : [];
+          const nextMsgs = res.userMessage && !prevMsgs.some(m => m.id === res.userMessage.id)
+            ? [...prevMsgs, res.userMessage]
+            : prevMsgs;
+          S.detail = {
+            session: newSess,
+            messages: nextMsgs,
+            running: !wantStop,
+            streamingText: '',
+          };
+          S.pendingScrollBottom = true;
+        }
+        updateAllRegions();
+        if (wantStop) {
+          C().callBackend('stopChatTurn', { sessionId: newSess.id }).catch(() => {});
+        }
+      } else {
+        updateAllRegions();
       }
     } catch (err) {
-      S.sending = false;
-      S.input = text;
-      rerenderVisible();
+      S.sendingSessionId = '';
+      S.stopPending = false;
+      S.pendingRefs = prevRefs;
+      S.pendingAttachments = prevAtts;
+      syncTextareaValue(text);
+      updatePendingStripInPlace();
+      updateMessagesInPlace();
+      updateSendButtonInPlace();
       C()?.toast?.('发送失败：' + (err?.message || err), 'warn');
     }
   }
 
   async function stopCurrentTurn() {
-    if (!S.activeId) return;
+    if (!S.activeId) {
+      if (S.sendingSessionId === '__draft__') {
+        S.stopPending = true;
+        updateSendButtonInPlace();
+      }
+      return;
+    }
+    S.stopPending = true;
+    updateSendButtonInPlace();
     try {
       await C().callBackend('stopChatTurn', { sessionId: S.activeId });
       if (S.detail?.session?.id === S.activeId) {
         S.detail.running = false;
         S.detail.session.running = false;
       }
-      S.sending = false;
-      rerenderVisible();
+      S.sendingSessionId = '';
+      S.stopPending = false;
+      updateMessagesInPlace();
+      updateSendButtonInPlace();
+      updateSessionListInPlace();
       C()?.toast?.('已停止生成');
-    } catch {}
+    } catch (err) {
+      S.stopPending = false;
+      updateSendButtonInPlace();
+      C()?.toast?.('停止失败：' + (err?.message || err), 'warn');
+    }
   }
 
   function triggerRefSearch(query) {
@@ -515,12 +781,14 @@
     S.refPopOpen = true;
     S.refActiveIdx = 0;
     if (S.refSearchTimer) clearTimeout(S.refSearchTimer);
+    const reqSeq = ++S.refReqSeq;
     S.refSearchTimer = setTimeout(async () => {
       try {
         const items = await C().callBackend('searchChatRefs', { query, limit: 14 });
+        if (reqSeq !== S.refReqSeq || !S.refPopOpen) return;
         S.refItems = Array.isArray(items) ? items : [];
         S.refActiveIdx = 0;
-        rerenderVisible();
+        updateRefPopoverInPlace();
       } catch {}
     }, 80);
   }
@@ -531,44 +799,70 @@
     if (!S.pendingRefs.some(r => r.kind === it.kind && r.id === it.id)) {
       S.pendingRefs.push({ kind: it.kind, id: it.id, label: it.label, sub: it.sub || '' });
     }
-    // Strip trailing "@query" token from composer input if triggered by typing @
-    S.input = String(S.input || '').replace(/@[^\s@]*$/, '').trimEnd();
+    const stripped = String(S.input || '').replace(/@[^\s@]*$/, '').trimEnd();
     S.refPopOpen = false;
-    rerenderVisible();
+    syncTextareaValue(stripped);
+    updateRefPopoverInPlace();
+    updatePendingStripInPlace();
     setTimeout(() => focusActiveTextarea(), 10);
   }
 
   function addFilesToPending(fileList) {
     if (!fileList || !fileList.length) return;
+    let remaining = MAX_PENDING_ATTACHMENTS - S.pendingAttachments.length;
+    if (remaining <= 0) {
+      C()?.toast?.(`单条消息最多附加 ${MAX_PENDING_ATTACHMENTS} 个附件`, 'warn');
+      return;
+    }
     for (const file of [...fileList]) {
+      if (remaining <= 0) {
+        C()?.toast?.(`单条消息最多附加 ${MAX_PENDING_ATTACHMENTS} 个附件`, 'warn');
+        break;
+      }
       if (file.size > 15 * 1024 * 1024) {
         C()?.toast?.(`文件「${file.name}」超过 15MB 上限`, 'warn');
         continue;
       }
+      remaining--;
+      const isImg = String(file.type || '').startsWith('image/');
+      const previewUrl = isImg ? URL.createObjectURL(file) : '';
       const reader = new FileReader();
       reader.onload = () => {
         const dataUrl = String(reader.result || '');
-        const isImg = String(file.type || '').startsWith('image/');
+        if (S.pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
+          if (previewUrl) try { URL.revokeObjectURL(previewUrl); } catch {}
+          return;
+        }
         S.pendingAttachments.push({
           name: file.name || (isImg ? `screenshot-${Date.now()}.png` : 'attachment'),
           mimeType: file.type || 'application/octet-stream',
           dataBase64: dataUrl,
           isImage: isImg,
-          previewUrl: isImg ? dataUrl : '',
+          previewUrl,
         });
-        rerenderVisible();
+        updatePendingStripInPlace();
+      };
+      reader.onerror = () => {
+        if (previewUrl) try { URL.revokeObjectURL(previewUrl); } catch {}
       };
       reader.readAsDataURL(file);
     }
   }
 
-  async function onBackendEvent(payload) {
-    const sid = payload?.sessionId;
+  function onBackendEvent(payload) {
+    const sid = payload?.sessionId || '';
     if (!S.loaded && C()?.ui?.activePanel !== 'chat' && !S.drawerOpen) return;
-    await loadSessions(false);
-    if (sid && sid === S.activeId) {
-      await loadSessionDetail(sid, true);
-    }
+    if (sid && sid === S.activeId) S.pendingEventSid = sid;
+    if (S.eventTimer) return;
+    S.eventTimer = setTimeout(async () => {
+      S.eventTimer = null;
+      const targetSid = S.pendingEventSid;
+      S.pendingEventSid = '';
+      await loadSessions(false);
+      if (targetSid && targetSid === S.activeId) {
+        await loadSessionDetail(targetSid, true);
+      }
+    }, 80);
   }
 
   function bindEvents() {
@@ -582,7 +876,7 @@
       if (!inChat) {
         if (S.refPopOpen) {
           S.refPopOpen = false;
-          rerenderVisible();
+          updateRefPopoverInPlace();
         }
         return;
       }
@@ -606,8 +900,12 @@
         const id = pinBtn.dataset.chatPin;
         const hit = S.sessions.find(s => s.id === id);
         if (hit) {
-          await C().callBackend('updateChatSession', { id, pinned: !hit.pinned });
-          await loadSessions(false);
+          try {
+            await C().callBackend('updateChatSession', { id, pinned: !hit.pinned });
+            await loadSessions(false);
+          } catch (err) {
+            C()?.toast?.('置顶操作失败：' + (err?.message || err), 'warn');
+          }
         }
         return;
       }
@@ -620,6 +918,7 @@
           S.activeId = id;
           S.renamingId = id;
           await loadSessionDetail(id, false);
+          updateHeaderInPlace();
           setTimeout(() => document.querySelector(`[data-chat-rename-input="${CSS.escape(id)}"]`)?.select(), 20);
         }
         return;
@@ -627,7 +926,7 @@
       const startRen = target.closest('[data-chat-start-rename]');
       if (startRen && startRen.dataset.chatStartRename) {
         S.renamingId = startRen.dataset.chatStartRename;
-        rerenderVisible();
+        updateHeaderInPlace();
         setTimeout(() => document.querySelector(`[data-chat-rename-input="${CSS.escape(S.renamingId)}"]`)?.select(), 20);
         return;
       }
@@ -635,6 +934,10 @@
       if (delBtn) {
         e.stopPropagation();
         const id = delBtn.dataset.chatDel;
+        const hit = S.sessions.find(s => s.id === id);
+        if (hit && Number(hit.messageCount || 0) > 0) {
+          if (!window.confirm(`确定删除对话「${hit.title || '新对话'}」及其全部消息记录吗？`)) return;
+        }
         try {
           await C().callBackend('deleteChatSession', { id });
           if (S.activeId === id) {
@@ -652,10 +955,7 @@
       if (selCard) {
         const id = selCard.dataset.chatSelect;
         if (id && id !== S.activeId) {
-          S.activeId = id;
-          S.renamingId = '';
-          S.pendingRefs = [];
-          await loadSessionDetail(id, true);
+          await selectSession(id);
         }
         return;
       }
@@ -668,11 +968,10 @@
       if (starterBtn) {
         const item = STARTER_PROMPTS[Number(starterBtn.dataset.chatStarter)];
         if (item) {
-          S.input = item.text;
+          syncTextareaValue(item.text);
           if (item.label === '盘点今日待办' || item.label === '总结本周进展') {
             await sendCurrentMessage();
           } else {
-            rerenderVisible();
             setTimeout(() => focusActiveTextarea(), 15);
           }
         }
@@ -682,26 +981,28 @@
         const sug = getActiveContextRefSuggestion();
         if (sug && !S.pendingRefs.some(r => r.kind === sug.kind && r.id === sug.id)) {
           S.pendingRefs.push(sug);
-          rerenderVisible();
+          updatePendingStripInPlace();
         }
         return;
       }
       const rmRef = target.closest('[data-chat-rm-ref]');
       if (rmRef) {
         S.pendingRefs.splice(Number(rmRef.dataset.chatRmRef), 1);
-        rerenderVisible();
+        updatePendingStripInPlace();
         return;
       }
       const rmAtt = target.closest('[data-chat-rm-att]');
       if (rmAtt) {
-        S.pendingAttachments.splice(Number(rmAtt.dataset.chatRmAtt), 1);
-        rerenderVisible();
+        const idx = Number(rmAtt.dataset.chatRmAtt);
+        const [removed] = S.pendingAttachments.splice(idx, 1);
+        if (removed) revokeAttachments([removed]);
+        updatePendingStripInPlace();
         return;
       }
       if (target.closest('[data-chat-open-ref]')) {
         if (S.refPopOpen) {
           S.refPopOpen = false;
-          rerenderVisible();
+          updateRefPopoverInPlace();
         } else {
           triggerRefSearch('');
         }
@@ -736,17 +1037,21 @@
       }
       const toTaskBtn = target.closest('[data-chat-to-task]');
       if (toTaskBtn) {
+        if (toTaskBtn.disabled) return;
         const mid = toTaskBtn.dataset.chatToTask;
+        const stopLoading = C()?.beginButtonLoading?.(toTaskBtn, '转换中…');
         try {
           const res = await C().callBackend('convertChatToTask', { sessionId: S.activeId, messageId: mid, createTask: true });
           await C()?.refreshSnapshot?.();
           const tid = res?.task?.id;
           C()?.toast?.('已转为本地待办任务', tid ? {
-            undoLabel: '查看任务',
-            onUndo: () => { closeDrawer(); C()?.jumpToTask?.(tid); },
+            actionLabel: '查看任务',
+            onAction: () => { closeDrawer(); C()?.jumpToTask?.(tid); },
           } : undefined);
         } catch (err) {
           C()?.toast?.('转换失败：' + (err?.message || err), 'warn');
+        } finally {
+          stopLoading?.();
         }
         return;
       }
@@ -776,13 +1081,7 @@
         return;
       }
       if (target.matches('[data-chat-drawer-sess]')) {
-        const id = target.value || '';
-        if (!id) {
-          startNewDraftSession();
-        } else {
-          S.activeId = id;
-          await loadSessionDetail(id, true);
-        }
+        await selectSession(target.value || '');
         return;
       }
       if (target.matches('[data-chat-file-input]')) {
@@ -797,11 +1096,7 @@
       if (!target.closest?.('#chatStudio, #chatDrawerLayer')) return;
       if (target.matches('[data-chat-search]')) {
         S.search = target.value || '';
-        rerenderVisible();
-        setTimeout(() => {
-          const el = document.querySelector('#chatStudio [data-chat-search]');
-          if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
-        }, 0);
+        updateSessionListInPlace();
         return;
       }
       if (target.matches('[data-chat-input]')) {
@@ -813,7 +1108,7 @@
           triggerRefSearch(match[1]);
         } else if (S.refPopOpen) {
           S.refPopOpen = false;
-          rerenderVisible();
+          updateRefPopoverInPlace();
         }
       }
     });
@@ -825,10 +1120,22 @@
         toggleDrawer();
         return;
       }
+      const target = e.target;
+      if (target?.matches?.('[data-chat-rename-input]')) {
+        if (e.key === 'Enter' && !isImeBusy(e)) {
+          e.preventDefault();
+          await commitRename(target.dataset.chatRenameInput, target.value);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          S.renamingId = '';
+          updateHeaderInPlace();
+        }
+        return;
+      }
       if (e.key === 'Escape') {
         if (S.refPopOpen) {
           S.refPopOpen = false;
-          rerenderVisible();
+          updateRefPopoverInPlace();
           return;
         }
         if (S.drawerOpen) {
@@ -836,42 +1143,27 @@
           return;
         }
       }
-      const target = e.target;
-      if (target?.matches?.('[data-chat-rename-input]')) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          const id = target.dataset.chatRenameInput;
-          const title = String(target.value || '').trim();
-          S.renamingId = '';
-          if (title) await updateActiveSessionPatch({ title });
-          else rerenderVisible();
-        } else if (e.key === 'Escape') {
-          S.renamingId = '';
-          rerenderVisible();
-        }
-        return;
-      }
       if (target?.matches?.('[data-chat-input]')) {
         if (S.refPopOpen && S.refItems.length > 0) {
           if (e.key === 'ArrowDown') {
             e.preventDefault();
             S.refActiveIdx = (S.refActiveIdx + 1) % S.refItems.length;
-            rerenderVisible();
+            updateRefPopoverInPlace();
             return;
           }
           if (e.key === 'ArrowUp') {
             e.preventDefault();
             S.refActiveIdx = (S.refActiveIdx - 1 + S.refItems.length) % S.refItems.length;
-            rerenderVisible();
+            updateRefPopoverInPlace();
             return;
           }
-          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          if (e.key === 'Enter' && !e.shiftKey && !isImeBusy(e)) {
             e.preventDefault();
             pickRefItem(S.refActiveIdx);
             return;
           }
         }
-        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        if (e.key === 'Enter' && !e.shiftKey && !isImeBusy(e)) {
           e.preventDefault();
           await sendCurrentMessage();
         }
@@ -881,22 +1173,50 @@
     document.addEventListener('blur', async e => {
       const target = e.target;
       if (target?.matches?.('[data-chat-rename-input]')) {
-        const title = String(target.value || '').trim();
-        S.renamingId = '';
-        if (title) await updateActiveSessionPatch({ title });
-        else rerenderVisible();
+        const id = target.dataset.chatRenameInput;
+        if (!S.renamingId || S.renamingId !== id) return;
+        await commitRename(id, target.value);
       }
     }, true);
 
     document.addEventListener('paste', e => {
       const target = e.target;
-      if (!target?.matches?.('[data-chat-input]')) return;
+      if (!target?.closest?.('#chatStudio, #chatDrawerLayer')) return;
       const items = [...(e.clipboardData?.items || [])];
       const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
       if (files.length > 0) {
         e.preventDefault();
         addFilesToPending(files);
       }
+    });
+
+    document.addEventListener('dragover', e => {
+      const wrap = e.target?.closest?.('#chatStudio, #chatDrawerLayer');
+      if (!wrap) return;
+      const types = [...(e.dataTransfer?.types || [])];
+      if (!types.includes('Files')) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      wrap.querySelector('.chat-input-box')?.classList.add('is-drop-active');
+    });
+
+    document.addEventListener('dragleave', e => {
+      const wrap = e.target?.closest?.('#chatStudio, #chatDrawerLayer');
+      if (!wrap) return;
+      if (!wrap.contains(e.relatedTarget)) {
+        wrap.querySelector('.chat-input-box')?.classList.remove('is-drop-active');
+      }
+    });
+
+    document.addEventListener('drop', e => {
+      const wrap = e.target?.closest?.('#chatStudio, #chatDrawerLayer');
+      if (!wrap) return;
+      wrap.querySelector('.chat-input-box')?.classList.remove('is-drop-active');
+      const files = e.dataTransfer?.files;
+      if (!files || !files.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      addFilesToPending(files);
     });
   }
 
@@ -910,11 +1230,18 @@
   window.StarHelmChat = {
     init,
     renderPanel,
-    onActivate: () => loadSessions(true),
+    onActivate: () => {
+      closeDrawer();
+      void loadSessions(true);
+    },
     onBackendEvent,
     openDrawer,
     closeDrawer,
     toggleDrawer,
     isDrawerOpen: () => S.drawerOpen,
   };
+
+  if (window.StarHelmCore) {
+    window.StarHelmChat.init();
+  }
 })();

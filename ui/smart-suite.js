@@ -8778,6 +8778,7 @@
           if (core?.ui && saved?.id) {
             core.ui.autoSelectedId = saved.id;
             core.ui.autoDraft = JSON.parse(JSON.stringify(saved));
+            core.resetAutoAIState?.(false);
           }
           S.autoTplExpanded = false;
           await core?.loadAutomationsData(true);
@@ -8796,6 +8797,7 @@
       core.ui.autoSelectedId = '';
       core.ui.autoDraft = draft;
       core.ui.autoTab = 'editor';
+      core.resetAutoAIState?.(true);
       S.autoTplExpanded = false;
       core.renderAutomationsPanel($('#mainStage'));
       toast(`已载入模板「${tpl.name}」，可按需调整后保存`);

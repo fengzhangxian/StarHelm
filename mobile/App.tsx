@@ -136,6 +136,42 @@ function mergeSplitJobsMonotonic(
   });
 }
 
+function ChatFabButton({
+  theme,
+  extraBottom,
+  onPress,
+}: {
+  theme: ReturnType<typeof resolveTheme>;
+  extraBottom: number;
+  onPress: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const baseBottom =
+    Platform.OS === 'ios'
+      ? Math.max(insets.bottom, 12) + 6
+      : Math.max(insets.bottom, 14) + 12;
+  return (
+    <Pressable
+      onPress={() => {
+        Haptics.selectionAsync().catch(() => {});
+        onPress();
+      }}
+      style={({ pressed }) => [
+        styles.chatFab,
+        {
+          bottom: baseBottom + extraBottom,
+          backgroundColor: theme.accent,
+          shadowColor: theme.accent,
+          transform: [{ scale: pressed ? 0.93 : 1 }],
+        },
+      ]}
+      hitSlop={6}
+    >
+      <Ionicons name="sparkles" size={19} color={theme.accentFg} />
+    </Pressable>
+  );
+}
+
 function FloatingTabDock({
   theme,
   tab,
@@ -2374,22 +2410,6 @@ export default function App() {
             {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule (hidden inside Settings subpages) */}
             {!(tab === 'settings' && settingsInSubpage) && (
               <>
-                <Pressable
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    setChatOpen(true);
-                  }}
-                  style={[
-                    styles.chatFab,
-                    {
-                      backgroundColor: theme.accent,
-                      shadowColor: theme.accent,
-                    },
-                  ]}
-                  hitSlop={6}
-                >
-                  <Ionicons name="sparkles" size={18} color="#fff" />
-                </Pressable>
                 <FloatingTabDock
                   theme={theme}
                   tab={tab}
@@ -2401,6 +2421,11 @@ export default function App() {
                     if (next !== 'settings') setSettingsInSubpage(false);
                     setTab(next);
                   }}
+                />
+                <ChatFabButton
+                  theme={theme}
+                  extraBottom={(showSplitTab && showCodeReviewTab ? 62 : 58) + 14}
+                  onPress={() => setChatOpen(true)}
                 />
               </>
             )}
@@ -2586,6 +2611,14 @@ export default function App() {
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
             }}
           />
+          {/* Allow launching contextual AI Chat from Task Detail / Code Review Detail too so @当前任务 / @当前评审 is 1-tap reachable */}
+          {(selectedTask || selectedCR) && !chatOpen && (
+            <ChatFabButton
+              theme={theme}
+              extraBottom={84}
+              onPress={() => setChatOpen(true)}
+            />
+          )}
           <ChatModal
             visible={chatOpen}
             theme={theme}
@@ -2750,16 +2783,16 @@ const styles = StyleSheet.create({
   },
   chatFab: {
     position: 'absolute',
-    right: 18,
-    bottom: Platform.OS === 'ios' ? 96 : 106,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    right: 16,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    zIndex: 40,
     alignItems: 'center',
     justifyContent: 'center',
     shadowOpacity: 0.35,
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 4 },
-    elevation: 6,
+    elevation: 8,
   },
 });

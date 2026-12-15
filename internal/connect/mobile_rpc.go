@@ -272,10 +272,12 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.listAutomationRuns", "mobile.deleteAutomationRun", "mobile.clearAutomationRuns",
 		"mobile.testAutomationCallback", "mobile.generateAutomationDraft", "mobile.cancelAutomationDraft",
 		"mobile.listChatSessions", "mobile.getChatSession", "mobile.createChatSession",
-		"mobile.updateChatSession", "mobile.deleteChatSession", "mobile.sendChatMessage",
+		"mobile.updateChatSession", "mobile.deleteChatSession",
 		"mobile.stopChatTurn", "mobile.searchChatRefs", "mobile.convertChatToTask":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.sendChatMessage":
+		return m.handleMobileSendChatMessage(ctx, raw)
 	case "mobile.fetchTaskMeta",
 		"mobile.getDingTalkReplyContext", "mobile.listDingTalkDirectory",
 		"mobile.listDingTalkGroupMembers", "mobile.searchDingTalkGroups",
@@ -487,6 +489,25 @@ func (m *Manager) handleMobileAttachImage(ctx context.Context, raw json.RawMessa
 		return connectproto.MobileRPCResponse{OK: false, Code: "invalid_mime", Error: "移动端仅支持上传图片附件"}
 	}
 	return m.forwardDesktopRPC(ctx, "attachBytes", raw, true)
+}
+
+func (m *Manager) handleMobileSendChatMessage(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	var p domain.SendChatMessageRequest
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	if len(p.Attachments) > 4 {
+		return connectproto.MobileRPCResponse{OK: false, Code: "payload_too_large", Error: "移动端单条消息最多附带 4 张图片"}
+	}
+	for _, att := range p.Attachments {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(att.MimeType)), "image/") {
+			return connectproto.MobileRPCResponse{OK: false, Code: "invalid_mime", Error: "移动端仅支持上传图片附件"}
+		}
+		if len(att.DataBase64) > maxMobileImageBytes*4/3+1024 {
+			return connectproto.MobileRPCResponse{OK: false, Code: "payload_too_large", Error: "单张图片超过 2MB 限制"}
+		}
+	}
+	return m.forwardDesktopRPC(ctx, "sendChatMessage", raw, false)
 }
 
 func (m *Manager) forwardDesktopRPC(ctx context.Context, desktopAction string, raw json.RawMessage, stripSnapshot bool) connectproto.MobileRPCResponse {
