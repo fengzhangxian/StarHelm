@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"net/url"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -623,28 +622,11 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 
 		started := time.Now()
 		cmdCtx, cmdCancel := context.WithCancel(ctx)
-		cmd := exec.CommandContext(cmdCtx, bin, args...)
-		sysutil.ConfigureCmdLifecycle(cmd)
-		// Keep stdin pipe open while the stream runs (matching dws-webhook-bridge.py) so dws never sees premature EOF.
-		stdinPipe, _ := cmd.StdinPipe()
-		stdout, err := cmd.StdoutPipe()
+		// Launch dws inside StarHelmHeadless via StartHiddenProcess (which also binds a per-process
+		// KILL_ON_JOB_CLOSE Job Object) so neither dws.exe nor its detached grandchild `dws.exe event _bus`
+		// can ever flash a black console window or leak zombie listeners.
+		proc, err := sysutil.StartHiddenProcess(cmdCtx, bin, args, "", nil)
 		if err != nil {
-			if stdinPipe != nil {
-				_ = stdinPipe.Close()
-			}
-			cmdCancel()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-				continue
-			}
-		}
-		stderrPipe, _ := cmd.StderrPipe()
-		if err := cmd.Start(); err != nil {
-			if stdinPipe != nil {
-				_ = stdinPipe.Close()
-			}
 			cmdCancel()
 			w.mu.Lock()
 			w.lastError = fmt.Sprintf("启动 dws %s 监听失败: %v", kind, err)
@@ -656,9 +638,10 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 				continue
 			}
 		}
-		// Bind dws.exe (and its descendant `dws.exe event _bus`) to a Windows Job Object with KILL_ON_JOB_CLOSE
-		// so no zombie listeners ever leak if StarHelm crashes or is force-stopped.
-		_ = sysutil.AttachKillOnExit(cmd)
+		// Keep stdin pipe open while the stream runs (matching dws-webhook-bridge.py) so dws never sees premature EOF.
+		stdinPipe := proc.Stdin
+		stdout := proc.Stdout
+		stderrPipe := proc.Stderr
 
 		// `dws event +listen-im -f ndjson` is silent on stderr once connected; if the listener stays alive
 		// cleanly for 12s, automatically clear any stale startup/reconnect error for this stream.
@@ -753,7 +736,7 @@ func (w *dingTalkWorker) runStream(ctx context.Context, kind string, args []stri
 			_ = stdinPipe.Close()
 		}
 		cmdCancel()
-		waitErr := cmd.Wait()
+		waitErr := proc.Wait()
 		<-stderrDone
 		if ctx.Err() != nil {
 			return

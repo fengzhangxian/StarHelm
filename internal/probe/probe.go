@@ -1280,12 +1280,11 @@ func (p *Prober) probeCursorCLI(ctx context.Context, base domain.StationProbe, o
 			base.FixHint = fixHint
 			return base
 		}
-		cmd := exec.CommandContext(vCtx, nodeExe, effective, "--version")
+		var env []string
 		if local := os.Getenv("LOCALAPPDATA"); local != "" {
-			cmd.Env = append(os.Environ(), "NODE_COMPILE_CACHE="+filepath.Join(local, "cursor-compile-cache"))
+			env = append(os.Environ(), "NODE_COMPILE_CACHE="+filepath.Join(local, "cursor-compile-cache"))
 		}
-		hideWindow(cmd)
-		rawOut, cErr := cmd.CombinedOutput()
+		rawOut, cErr := sysutil.RunHiddenCombinedOutput(vCtx, nodeExe, []string{effective, "--version"}, "", env)
 		out, err = string(rawOut), cErr
 	} else {
 		out, err = runHiddenCmd(vCtx, effective, "--version")
@@ -1503,11 +1502,9 @@ func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *
 			if exePath != "" && serverBin != "" {
 				// Prefer invoking the bundled Electron binary with ELECTRON_RUN_AS_NODE=1 directly instead of
 				// spawning cmd.exe via t3.cmd on Windows startup (faster & eliminates batch wrapper overhead).
-				cmd := exec.CommandContext(vCtx, exePath, serverBin, "--version")
-				cmd.Env = append(os.Environ(), "ELECTRON_RUN_AS_NODE=1", "T3CODE_DESKTOP_CLI_LAUNCHER=1")
-				hideWindow(cmd)
+				env := append(os.Environ(), "ELECTRON_RUN_AS_NODE=1", "T3CODE_DESKTOP_CLI_LAUNCHER=1")
 				var raw []byte
-				raw, err = cmd.CombinedOutput()
+				raw, err = sysutil.RunHiddenCombinedOutput(vCtx, exePath, []string{serverBin, "--version"}, "", env)
 				out = string(raw)
 			} else if cliPath != "" {
 				out, err = runHiddenCmd(vCtx, cliPath, "--version")

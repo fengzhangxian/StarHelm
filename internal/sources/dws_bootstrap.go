@@ -121,9 +121,7 @@ func StopDWSEventBus(ctx context.Context, bin string) {
 	}
 	sCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(sCtx, bin, "event", "stop", "--all", "-y")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	_ = cmd.Run()
+	_, _, _ = sysutil.RunHiddenProcess(sCtx, bin, []string{"event", "stop", "--all", "-y"}, "", nil, "")
 }
 
 // UpgradeExistingDWS runs `dws upgrade -y --skip-skills` on an existing standalone binary so both StarHelm
@@ -140,9 +138,7 @@ func UpgradeExistingDWS(ctx context.Context, bin string) (DWSInstallResult, erro
 
 	uCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(uCtx, bin, "upgrade", "-y", "--skip-skills")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := sysutil.RunHiddenCombinedOutput(uCtx, bin, []string{"upgrade", "-y", "--skip-skills"}, "", nil)
 	if err != nil {
 		msg := strings.TrimSpace(dwsANSIRe.ReplaceAllString(string(out), ""))
 		if len(msg) > 220 {
@@ -154,9 +150,7 @@ func UpgradeExistingDWS(ctx context.Context, bin string) (DWSInstallResult, erro
 	ver := ""
 	vCtx, vCancel := context.WithTimeout(ctx, 8*time.Second)
 	defer vCancel()
-	vCmd := exec.CommandContext(vCtx, bin, "--version")
-	sysutil.ConfigureCmdLifecycle(vCmd)
-	if vOut, vErr := vCmd.CombinedOutput(); vErr == nil {
+	if vOut, vErr := sysutil.RunHiddenCombinedOutput(vCtx, bin, []string{"--version"}, "", nil); vErr == nil {
 		for _, line := range strings.Split(string(vOut), "\n") {
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(strings.ToLower(line), "dws version ") {
@@ -310,9 +304,7 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 	ver := tag
 	vCtx, vCancel := context.WithTimeout(ctx, 8*time.Second)
 	defer vCancel()
-	cmd := exec.CommandContext(vCtx, target, "--version")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	if out, err := cmd.CombinedOutput(); err == nil {
+	if out, err := sysutil.RunHiddenCombinedOutput(vCtx, target, []string{"--version"}, "", nil); err == nil {
 		if s := strings.TrimSpace(string(out)); s != "" {
 			ver = strings.Fields(s)[len(strings.Fields(s))-1]
 		}

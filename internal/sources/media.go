@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -785,10 +784,7 @@ func DownloadDingTalkMediaResourceWithMsg(ctx context.Context, cfg domain.AppSet
 
 		dCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(dCtx, st.Path, args...)
-		cmd.Dir = mediaDir
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, cmdErr := cmd.CombinedOutput()
+		out, cmdErr := sysutil.RunHiddenCombinedOutput(dCtx, st.Path, args, mediaDir, nil)
 
 		var relPath string
 		if blob := extractJSONBlob(out); len(blob) > 0 {
@@ -925,10 +921,7 @@ func DownloadDingTalkMediaResourceWithMsg(ctx context.Context, cfg domain.AppSet
 		}
 		dCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(dCtx, st.Path, args...)
-		cmd.Dir = mediaDir
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, cErr := cmd.CombinedOutput()
+		out, cErr := sysutil.RunHiddenCombinedOutput(dCtx, st.Path, args, mediaDir, nil)
 		if fp, fn, sz, mt := parseDownloadedFile(out, beforeFiles); fp != "" {
 			return fp, fn, sz, mt, out, nil
 		}
@@ -1169,9 +1162,7 @@ func resolveDingTalkResourceOwnerFromHistory(ctx context.Context, dwsBin, cid, r
 		args = append(args, extraArgs...)
 		qCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(qCtx, dwsBin, args...)
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.CombinedOutput()
+		out, err := sysutil.RunHiddenCombinedOutput(qCtx, dwsBin, args, "", nil)
 		if err != nil && len(out) == 0 {
 			return nil
 		}
@@ -1386,10 +1377,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 
 	dCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(dCtx, st.Path, args...)
-	cmd.Dir = mediaDir
-	sysutil.ConfigureCmdLifecycle(cmd)
-	_, _ = cmd.CombinedOutput()
+	_, _ = sysutil.RunHiddenCombinedOutput(dCtx, st.Path, args, mediaDir, nil)
 
 	return enrichCached(scanLocalMediaDir(mediaDir, "dingtalk")), nil
 }

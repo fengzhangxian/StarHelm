@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/sysutil"
 )
 
 // AgentToolDef describes a callable tool (built-in or mounted MCP tool) for CustomAgentRunner.
@@ -51,7 +51,7 @@ type mcpClient interface {
 
 type stdioMCPClient struct {
 	cfg     domain.MCPServerConfig
-	cmd     *exec.Cmd
+	proc    *sysutil.HiddenStreamProcess
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
 	nextID  atomic.Int64
@@ -68,34 +68,29 @@ func newStdioMCPClient(cfg domain.MCPServerConfig) (*stdioMCPClient, error) {
 	if strings.TrimSpace(cfg.Command) == "" {
 		return nil, errors.New("stdio MCP 缺少 command")
 	}
-	cmd := exec.Command(cfg.Command, cfg.Args...)
+	var env []string
 	if len(cfg.Env) > 0 {
-		env := os.Environ()
+		env = os.Environ()
 		for k, v := range cfg.Env {
 			env = append(env, k+"="+v)
 		}
-		cmd.Env = env
 	}
-	configureCmdLifecycle(cmd)
-	stdin, err := cmd.StdinPipe()
+	proc, err := sysutil.StartHiddenProcess(context.Background(), cfg.Command, cfg.Args, "", env)
 	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 MCP(%s) 失败: %w", cfg.Name, err)
+	}
+	if proc.Stderr != nil {
+		go func() {
+			_, _ = io.Copy(io.Discard, proc.Stderr)
+		}()
 	}
 	c := &stdioMCPClient{
 		cfg:     cfg,
-		cmd:     cmd,
-		stdin:   stdin,
+		proc:    proc,
+		stdin:   proc.Stdin,
 		pending: make(map[string]chan mcpRPCFrame),
 	}
-	go c.readLoop(stdout)
+	go c.readLoop(proc.Stdout)
 	return c, nil
 }
 
@@ -108,8 +103,8 @@ func (c *stdioMCPClient) readLoop(r io.Reader) {
 			delete(c.pending, k)
 		}
 		c.pendingMu.Unlock()
-		if c.cmd != nil {
-			_ = c.cmd.Wait()
+		if c.proc != nil {
+			_ = c.proc.Wait()
 		}
 		c.procMu.Lock()
 		c.procDone = true
@@ -271,8 +266,8 @@ func (c *stdioMCPClient) Close() error {
 		c.procMu.Lock()
 		done := c.procDone
 		c.procMu.Unlock()
-		if !done && c.cmd != nil && c.cmd.Process != nil {
-			_ = killProcessTree(c.cmd.Process.Pid)
+		if !done && c.proc != nil {
+			_ = c.proc.Kill()
 		}
 		c.writeMu.Lock()
 		if c.stdin != nil {

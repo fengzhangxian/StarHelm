@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -375,9 +374,7 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 	case domain.StationClaude:
 		if isUpdate && st.EffectivePath != "" && !strings.HasSuffix(strings.ToLower(st.EffectivePath), ".cmd") {
 			uCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
-			cmd := exec.CommandContext(uCtx, st.EffectivePath, "update")
-			sysutil.ConfigureCmdLifecycle(cmd)
-			out, err := cmd.CombinedOutput()
+			out, err := sysutil.RunHiddenCombinedOutput(uCtx, st.EffectivePath, []string{"update"}, "", nil)
 			cancel()
 			outStr := strings.TrimSpace(string(out))
 			if err == nil && !strings.Contains(strings.ToLower(outStr), "package manager") {
@@ -399,9 +396,7 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 		}
 		iCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(iCtx, npmBin, "install", "-g", "@anthropic-ai/claude-code@latest")
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.CombinedOutput()
+		out, err := sysutil.RunHiddenCombinedOutput(iCtx, npmBin, []string{"install", "-g", "@anthropic-ai/claude-code@latest"}, "", nil)
 		if err != nil {
 			detail := firstLine(string(out))
 			return StationActionResult{}, fmt.Errorf("npm 安装/更新 Claude Code 失败: %v%s", err, suffixParen(detail))
@@ -419,9 +414,7 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 		if isUpdate && st.EffectivePath != "" {
 			uCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(uCtx, st.EffectivePath, "update")
-			sysutil.ConfigureCmdLifecycle(cmd)
-			out, err := cmd.CombinedOutput()
+			out, err := sysutil.RunHiddenCombinedOutput(uCtx, st.EffectivePath, []string{"update"}, "", nil)
 			if err != nil {
 				return StationActionResult{}, fmt.Errorf("Antigravity CLI 更新失败: %v%s", err, suffixParen(firstLine(string(out))))
 			}
@@ -488,9 +481,7 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 		}
 		iCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(iCtx, npmBin, "install", "-g", "@openai/codex@latest")
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.CombinedOutput()
+		out, err := sysutil.RunHiddenCombinedOutput(iCtx, npmBin, []string{"install", "-g", "@openai/codex@latest"}, "", nil)
 		if err != nil {
 			return StationActionResult{}, fmt.Errorf("npm 安装/更新 Codex CLI 失败: %v%s", err, suffixParen(firstLine(string(out))))
 		}
@@ -507,7 +498,8 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 		if isUpdate && st.EffectivePath != "" {
 			uCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 			defer cancel()
-			var cmd *exec.Cmd
+			var runExe string
+			var runArgs []string
 			if strings.HasSuffix(strings.ToLower(st.EffectivePath), ".js") {
 				nodeName := "node"
 				if runtime.GOOS == "windows" {
@@ -520,12 +512,13 @@ func (p *Prober) InstallOrUpdateStation(ctx context.Context, st domain.StationPr
 				if nodeExe == "" {
 					return StationActionResult{}, errors.New("未找到运行 Cursor CLI 所需的 Node.js")
 				}
-				cmd = exec.CommandContext(uCtx, nodeExe, st.EffectivePath, "update")
+				runExe = nodeExe
+				runArgs = []string{st.EffectivePath, "update"}
 			} else {
-				cmd = exec.CommandContext(uCtx, st.EffectivePath, "update")
+				runExe = st.EffectivePath
+				runArgs = []string{"update"}
 			}
-			sysutil.ConfigureCmdLifecycle(cmd)
-			out, err := cmd.CombinedOutput()
+			out, err := sysutil.RunHiddenCombinedOutput(uCtx, runExe, runArgs, "", nil)
 			if err != nil {
 				return StationActionResult{}, fmt.Errorf("Cursor CLI 更新失败: %v%s", err, suffixParen(firstLine(string(out))))
 			}

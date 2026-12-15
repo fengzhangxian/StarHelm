@@ -223,3 +223,54 @@ func TestStartRealPTYAndGracefulStop(t *testing.T) {
 		t.Fatalf("expected STARHELM_PTY_OK in PTY output, got %q", buf.String())
 	}
 }
+
+func TestWindowsConPTYRunsOnHiddenDesktop(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only hidden desktop check")
+	}
+	pyScript := strings.Join([]string{
+		`import ctypes`,
+		`k32 = ctypes.windll.kernel32`,
+		`u32 = ctypes.windll.user32`,
+		`h = u32.GetThreadDesktop(k32.GetCurrentThreadId())`,
+		`buf = ctypes.create_unicode_buffer(128)`,
+		`needed = ctypes.c_uint(0)`,
+		`u32.GetUserObjectInformationW(h, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed))`,
+		`print("DESKTOP=" + buf.value)`,
+	}, "; ")
+	proc, err := Start(Options{
+		Path: "python",
+		Args: []string{"-X", "utf8", "-c", pyScript},
+		Cols: 100,
+		Rows: 24,
+	})
+	if err != nil {
+		t.Skipf("python not available for ConPTY desktop check: %v", err)
+	}
+	defer proc.Close()
+
+	vt := NewVTScreen(100, 24, 50)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tmp := make([]byte, 4096)
+		for {
+			n, rErr := proc.Read(tmp)
+			if n > 0 {
+				vt.Write(tmp[:n])
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+	_, _ = proc.Wait()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+	}
+	plain := vt.PlainText(30)
+	if !strings.Contains(plain, "DESKTOP=StarHelmHeadless") {
+		t.Fatalf("expected ConPTY child to inherit StarHelmHeadless desktop, got:\n%s", plain)
+	}
+}

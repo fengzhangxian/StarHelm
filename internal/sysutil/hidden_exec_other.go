@@ -53,6 +53,22 @@ func (p *HiddenStreamProcess) Wait() error {
 	return p.waitErr
 }
 
+// EnsureHiddenDesktop is a no-op on non-Windows platforms.
+func EnsureHiddenDesktop() (string, bool) { return "", false }
+
+// RunHiddenCombinedOutput executes a command and returns combined stdout+stderr output.
+func RunHiddenCombinedOutput(ctx context.Context, exe string, args []string, dir string, env []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, exe, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	ConfigureCmdLifecycle(cmd)
+	return cmd.CombinedOutput()
+}
+
 // StartHiddenProcess launches a streaming child process with standard lifecycle cleanup.
 func StartHiddenProcess(ctx context.Context, exe string, args []string, dir string, env []string) (*HiddenStreamProcess, error) {
 	if ctx.Err() != nil {

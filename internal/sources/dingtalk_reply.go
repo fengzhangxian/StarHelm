@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"regexp"
 	"runtime"
 	"sort"
@@ -213,9 +212,7 @@ func ProbeDWS(ctx context.Context, cfg domain.AppSettings) domain.DWSStatus {
 	pCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(pCtx, bin, "auth", "status", "-f", "json")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	raw, err := cmd.CombinedOutput()
+	raw, err := sysutil.RunHiddenCombinedOutput(pCtx, bin, []string{"auth", "status", "-f", "json"}, "", nil)
 	if err != nil && len(raw) == 0 {
 		reason := "dws 状态检查超时，稍后自动重试"
 		if pCtx.Err() != context.DeadlineExceeded {
@@ -325,9 +322,7 @@ func ListDingTalkGroups(ctx context.Context, cfg domain.AppSettings) ([]domain.D
 	}
 	sCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(sCtx, bin, "chat", "+chat-list", "--types", "group", "--page-size", "100", "--sort", "active_time", "-f", "json")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	raw, err := cmd.CombinedOutput()
+	raw, err := sysutil.RunHiddenCombinedOutput(sCtx, bin, []string{"chat", "+chat-list", "--types", "group", "--page-size", "100", "--sort", "active_time", "-f", "json"}, "", nil)
 	if err != nil && len(raw) == 0 {
 		return nil, fmt.Errorf("获取钉钉群列表失败: %w", err)
 	}
@@ -391,9 +386,7 @@ func ListDingTalkGroupMembers(ctx context.Context, cfg domain.AppSettings, group
 	}
 	sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(sCtx, bin, args...)
-	sysutil.ConfigureCmdLifecycle(cmd)
-	raw, err := cmd.CombinedOutput()
+	raw, err := sysutil.RunHiddenCombinedOutput(sCtx, bin, args, "", nil)
 	if err != nil && len(raw) == 0 {
 		return nil, fmt.Errorf("获取群成员失败: %w", err)
 	}
@@ -533,9 +526,7 @@ func fetchDingTalkConversationInfo(ctx context.Context, bin, cid string) (title 
 
 	cCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cCtx, bin, "chat", "+conversation-info", "--group", cid, "-f", "json")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	raw, err := cmd.CombinedOutput()
+	raw, err := sysutil.RunHiddenCombinedOutput(cCtx, bin, []string{"chat", "+conversation-info", "--group", cid, "-f", "json"}, "", nil)
 	if err != nil && len(raw) == 0 {
 		return "", false, false
 	}
@@ -579,9 +570,7 @@ func fetchDingTalkMessageBrief(ctx context.Context, bin, msgID string) (convID, 
 
 	cCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cCtx, bin, "chat", "+messages-mget", "--msg-ids", msgID, "--no-reactions", "--no-threads", "-f", "json")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	raw, err := cmd.CombinedOutput()
+	raw, err := sysutil.RunHiddenCombinedOutput(cCtx, bin, []string{"chat", "+messages-mget", "--msg-ids", msgID, "--no-reactions", "--no-threads", "-f", "json"}, "", nil)
 	if err != nil && len(raw) == 0 {
 		return "", "", "", "", false
 	}
@@ -814,9 +803,7 @@ func SearchDingTalkGroups(ctx context.Context, cfg domain.AppSettings, query str
 	}
 	sCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(sCtx, bin, "chat", "+chat-search", "--query", q, "--limit", "15", "-f", "json")
-	sysutil.ConfigureCmdLifecycle(cmd)
-	raw, err := cmd.CombinedOutput()
+	raw, err := sysutil.RunHiddenCombinedOutput(sCtx, bin, []string{"chat", "+chat-search", "--query", q, "--limit", "15", "-f", "json"}, "", nil)
 	if err != nil && len(raw) == 0 {
 		if len(out) > 0 {
 			return out, nil
@@ -1072,9 +1059,7 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 
 	sCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(sCtx, st.Path, args...)
-	sysutil.ConfigureCmdLifecycle(cmd)
-	raw, execErr := cmd.CombinedOutput()
+	raw, execErr := sysutil.RunHiddenCombinedOutput(sCtx, st.Path, args, "", nil)
 	rawText := strings.TrimSpace(string(raw))
 
 	if execErr != nil {

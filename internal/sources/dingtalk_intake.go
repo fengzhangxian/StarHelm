@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
@@ -1178,9 +1177,7 @@ func FetchDingTalkAtMeRecent(ctx context.Context, cfg domain.AppSettings, days i
 			}
 		}
 		cCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		cmd := exec.CommandContext(cCtx, bin, "chat", "+at-me", "--days", strconv.Itoa(days), "-f", "json")
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.CombinedOutput()
+		out, err := sysutil.RunHiddenCombinedOutput(cCtx, bin, []string{"chat", "+at-me", "--days", strconv.Itoa(days), "-f", "json"}, "", nil)
 		objs, decErr := decodeDingTalkObjects(out, err, "messages", "items", "list", "result", "data")
 		if decErr == nil {
 			cancel()
@@ -1326,15 +1323,14 @@ func FetchDingTalkRecentConversations(ctx context.Context, cfg domain.AppSetting
 			}
 		}
 		cCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		cmd := exec.CommandContext(cCtx, bin, "chat", "+recent-conversations",
+		out, err := sysutil.RunHiddenCombinedOutput(cCtx, bin, []string{
+			"chat", "+recent-conversations",
 			"--start", startStr,
 			"--limit", "100",
 			"--page-limit", "3",
 			"--total-timeout", "30",
 			"-f", "json",
-		)
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, err := cmd.CombinedOutput()
+		}, "", nil)
 		if _, decErr := decodeDingTalkObjects(out, err, "conversations", "items", "list", "result", "data"); decErr == nil {
 			cancel()
 			return ParseDingTalkRecentConversations(out), nil
@@ -1377,9 +1373,7 @@ func FetchDingTalkContextMessagesErr(ctx context.Context, cfg domain.AppSettings
 	}
 	cCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cCtx, bin, args...)
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := sysutil.RunHiddenCombinedOutput(cCtx, bin, args, "", nil)
 	objs, decErr := decodeDingTalkObjects(out, err, "messages", "items", "list", "result", "data")
 	if decErr != nil {
 		return nil, fmt.Errorf("dws chat +chat-messages 失败: %w", decErr)

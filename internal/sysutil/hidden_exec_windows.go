@@ -33,6 +33,35 @@ var (
 	hiddenDesktopReady  bool
 )
 
+// EnsureHiddenDesktop creates (once) and returns the isolated invisible Win32 desktop name
+// ("StarHelmHeadless") so any child process tree — including ConPTY terminals, dws daemons, and MCP
+// servers — inherits kernel-level desktop isolation and can never flash visible black console windows.
+func EnsureHiddenDesktop() (string, bool) {
+	if ensureHiddenDesktop() {
+		return hiddenDesktopName, true
+	}
+	return "", false
+}
+
+// RunHiddenCombinedOutput executes a command inside the invisible Win32 desktop ("StarHelmHeadless")
+// and returns combined stdout+stderr output (matching exec.Cmd.CombinedOutput semantics).
+func RunHiddenCombinedOutput(ctx context.Context, exe string, args []string, dir string, env []string) ([]byte, error) {
+	stdout, stderr, err := RunHiddenProcess(ctx, exe, args, dir, env, "")
+	if len(stderr) == 0 {
+		return stdout, err
+	}
+	if len(stdout) == 0 {
+		return stderr, err
+	}
+	combined := make([]byte, 0, len(stdout)+len(stderr)+1)
+	combined = append(combined, stdout...)
+	if stdout[len(stdout)-1] != '\n' {
+		combined = append(combined, '\n')
+	}
+	combined = append(combined, stderr...)
+	return combined, err
+}
+
 func ensureHiddenDesktop() bool {
 	hiddenDesktopOnce.Do(func() {
 		if err := procCreateDesktopW.Find(); err != nil {

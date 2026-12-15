@@ -16,6 +16,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"starhelm/internal/sysutil"
 )
 
 var (
@@ -127,6 +129,15 @@ func (p *winPTY) spawn(o Options) error {
 
 	si := startupInfoEx{attributes: uintptr(unsafe.Pointer(&list[0]))}
 	si.Cb = uint32(unsafe.Sizeof(si))
+	// Launch the ConPTY child process tree inside StarHelm's isolated invisible Win32 desktop
+	// ("StarHelmHeadless") so any grandchild console processes spawned by AI CLIs or MCP servers
+	// (e.g. magpie -> powershell.exe / pwsh.exe / node.exe / cmd.exe / reg.exe / git.exe) can NEVER
+	// flash black console windows on the user's visible desktop.
+	if desk, ok := sysutil.EnsureHiddenDesktop(); ok {
+		if dPtr, dErr := syscall.UTF16PtrFromString(desk); dErr == nil {
+			si.Desktop = dPtr
+		}
+	}
 	si.Flags = syscall.STARTF_USESTDHANDLES | syscall.STARTF_USESHOWWINDOW
 	si.ShowWindow = syscall.SW_HIDE
 	si.StdInput = syscall.InvalidHandle
