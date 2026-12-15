@@ -8363,10 +8363,19 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 		return errors.New("当前任务会话已不可续接，请重新派发")
 	}
 
-	_, _ = s.store.AppendStep(ctx, domain.StepEvent{
-		TaskID: t.ID, RunID: t.ActiveRunID, Kind: "USER", Title: text,
-	})
 	now := time.Now().UTC()
+	userStep := domain.StepEvent{
+		TaskID:    t.ID,
+		RunID:     t.ActiveRunID,
+		Timestamp: now.Local().Format("15:04:05"),
+		Kind:      "USER",
+		Title:     text,
+		CreatedAt: now,
+	}
+	if sid, aErr := s.store.AppendStep(ctx, userStep); aErr == nil && sid > 0 {
+		userStep.ID = sid
+	}
+	s.emit("task:step", &userStep)
 	if t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe {
 		if h != nil {
 			wasNeedsMe := t.Status == domain.StatusNeedsMe

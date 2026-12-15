@@ -209,8 +209,11 @@ export function TaskDetailScreen({
   const isInbox = task.st === 'inbox';
   const isFailed = task.st === 'failed';
   const isShelved = task.st === 'shelved';
+  const isDoneOrCancelled = task.st === 'done' || task.st === 'cancelled';
   const hasCP = Boolean(task.activeCheckpoint && !task.activeCheckpoint.resolvedAt);
-  const showPinnedActionBar = Boolean(hasCP || isReview || isRunning || isQueued || isInbox || isFailed || isShelved);
+  const showPinnedActionBar = Boolean(
+    hasCP || isReview || isRunning || isQueued || isInbox || isFailed || isShelved || (isDoneOrCancelled && onReopenTask),
+  );
 
   const commentsList: TaskCommentItem[] = task.comments || [];
   const commentsCount = commentsList.length;
@@ -422,6 +425,23 @@ export function TaskDetailScreen({
 
   const hasAttachmentsOrMedia = (task.attachments?.length || 0) + shelfSourceMedia.length > 0;
 
+  const stickBottomAfterSendRef = useRef(false);
+  const prevStepsLenRef = useRef((task.steps || []).length);
+
+  useEffect(() => {
+    const curLen = (task.steps || []).length;
+    if (activeTab === 'agent' && curLen > prevStepsLenRef.current) {
+      const shouldScroll = stickBottomAfterSendRef.current || isRunning;
+      if (shouldScroll) {
+        stickBottomAfterSendRef.current = false;
+        requestAnimationFrame(() => {
+          scrollRef.current?.scrollToEnd({ animated: true });
+        });
+      }
+    }
+    prevStepsLenRef.current = curLen;
+  }, [task.steps?.length, activeTab, isRunning]);
+
   const handleSend = async () => {
     if ((!input.trim() && !image) || !online || busy) return;
     const text = input.trim();
@@ -429,7 +449,18 @@ export function TaskDetailScreen({
     setInput('');
     setImage(null);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    // Switch directly to the Agent Output tab and scroll to bottom so the user sees their sent message immediately
+    stickBottomAfterSendRef.current = true;
+    if (activeTab !== 'agent') {
+      setActiveTab('agent');
+    }
+    setTimeout(() => {
+      scrollRef.current?.scrollToEnd({ animated: true });
+    }, 90);
     await onSendMessage(text, isRunning ? sendMode : 'steer', img);
+    setTimeout(() => {
+      scrollRef.current?.scrollToEnd({ animated: true });
+    }, 120);
   };
 
   const handlePickImage = async () => {
@@ -573,11 +604,20 @@ export function TaskDetailScreen({
           {task.title}
         </Text>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-          <View style={[styles.navStatusPill, { backgroundColor: statusTone.bg }]}>
+          <Pressable
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setAttrSheetMode('status');
+            }}
+            hitSlop={8}
+            accessibilityLabel="快捷切换任务状态"
+            style={[styles.navStatusPill, { backgroundColor: statusTone.bg }]}
+          >
             <Text style={{ color: statusTone.fg, fontSize: 11, fontWeight: '700' }}>
               {TASK_STATUS_LABEL[task.st] || task.st}
             </Text>
-          </View>
+            <Ionicons name="chevron-down" size={11} color={statusTone.fg} />
+          </Pressable>
           <Pressable
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
@@ -733,6 +773,17 @@ export function TaskDetailScreen({
                   style={{ flex: 1 }}
                 />
               </>
+            ) : isDoneOrCancelled ? (
+              <GlassButton
+                theme={theme}
+                variant="glass"
+                size="sm"
+                icon="refresh-circle-outline"
+                label="重新打开任务"
+                disabled={!online || busy}
+                onPress={() => void onReopenTask?.()}
+                style={{ flex: 1 }}
+              />
             ) : (
               <>
                 <GlassButton
@@ -743,19 +794,42 @@ export function TaskDetailScreen({
                   label="派发"
                   disabled={!online || busy}
                   onPress={onOpenDispatch}
-                  style={{ flex: 1.25 }}
+                  style={{ flex: 1.15 }}
                 />
                 {aiSplitEnabled ? (
-                  <GlassButton
-                    theme={theme}
-                    variant="glass"
-                    size="sm"
-                    icon="sparkles-outline"
-                    label="AI拆单"
-                    disabled={!online || busy}
-                    onPress={onOpenSplit}
-                    style={{ flex: 1 }}
-                  />
+                  <>
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="sm"
+                      icon="sparkles-outline"
+                      label="AI拆单"
+                      disabled={!online || busy}
+                      onPress={onOpenSplit}
+                      style={{ flex: 1 }}
+                    />
+                    <Pressable
+                      disabled={!online || busy}
+                      accessibilityLabel="标记完成"
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
+                          { text: '取消', style: 'cancel' },
+                          { text: '标记完成', onPress: onCloseTask },
+                        ]);
+                      }}
+                      style={[
+                        styles.quickCompleteIconBtn,
+                        {
+                          backgroundColor: theme.okSoft,
+                          borderColor: theme.okBorder,
+                          opacity: !online || busy ? 0.45 : 1,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="checkmark-done" size={17} color={theme.ok} />
+                    </Pressable>
+                  </>
                 ) : (
                   <GlassButton
                     theme={theme}
@@ -2036,9 +2110,20 @@ const styles = StyleSheet.create({
   },
   navTitle: { flex: 1, fontSize: 15, fontWeight: '700', letterSpacing: -0.2, textAlign: 'center', marginHorizontal: 6 },
   navStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
     paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingVertical: 4.5,
     borderRadius: RADIUS.pill,
+  },
+  quickCompleteIconBtn: {
+    width: 40,
+    height: 36,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   morePill: {
     width: 30,

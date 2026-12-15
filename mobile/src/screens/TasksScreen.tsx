@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   Animated,
   AppState,
   BackHandler,
@@ -48,6 +49,10 @@ interface TasksScreenProps {
   onSelectTask: (task: MobileTaskSummary) => void;
   onDispatchTasks: (tasks: MobileTaskSummary[], stationId?: string) => void;
   onPostponeTasks?: (taskIds: string[], scopeLabel?: string) => Promise<void>;
+  onQuickCloseTask?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickToggleShelve?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickTogglePin?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickReopenTask?: (task: MobileTaskSummary) => Promise<void>;
   onReconnect?: () => void;
 }
 
@@ -174,6 +179,133 @@ function TaskDragGrip({
   );
 }
 
+interface SwipeActionItem {
+  key: string;
+  label: string;
+  icon: keyof typeof Ionicons.glyphMap;
+  bg: string;
+  border: string;
+  fg: string;
+  onPress: () => void;
+}
+
+/**
+ * Lightweight zero-dependency horizontal swipe-left action wrapper that cleanly yields
+ * to vertical FlatList scrolling and existing TaskDragGrip gestures.
+ */
+function SwipeableTaskRow({
+  open,
+  disabled,
+  actions,
+  onOpen,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  disabled?: boolean;
+  actions: SwipeActionItem[];
+  onOpen: () => void;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const trayWidth = actions.length * 64 + 6;
+  const tx = useRef(new Animated.Value(0)).current;
+  const curOffsetRef = useRef(0);
+  const metaRef = useRef({ open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 });
+  metaRef.current = { open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 };
+
+  useEffect(() => {
+    const target = open && !disabled && actions.length > 0 ? -trayWidth : 0;
+    curOffsetRef.current = target;
+    Animated.spring(tx, {
+      toValue: target,
+      useNativeDriver: true,
+      bounciness: 4,
+      speed: 20,
+    }).start();
+  }, [open, disabled, trayWidth, actions.length, tx]);
+
+  const pan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, g) => {
+        const m = metaRef.current;
+        if (m.disabled || !m.hasActions) return false;
+        const absX = Math.abs(g.dx);
+        const absY = Math.abs(g.dy);
+        if (absX < 14 || absX <= absY * 1.65) return false;
+        if (!m.open && g.dx >= 0) return false;
+        return true;
+      },
+      onPanResponderGrant: () => {
+        tx.stopAnimation();
+      },
+      onPanResponderMove: (_, g) => {
+        const m = metaRef.current;
+        const base = m.open ? -m.trayWidth : 0;
+        const next = Math.max(-m.trayWidth - 18, Math.min(0, base + g.dx));
+        tx.setValue(next);
+      },
+      onPanResponderRelease: (_, g) => {
+        const m = metaRef.current;
+        const base = m.open ? -m.trayWidth : 0;
+        const endX = base + g.dx;
+        const shouldOpen = endX < -m.trayWidth * 0.36 || g.vx < -0.45;
+        if (shouldOpen && g.vx <= 0.35) {
+          curOffsetRef.current = -m.trayWidth;
+          Animated.spring(tx, { toValue: -m.trayWidth, useNativeDriver: true, bounciness: 4, speed: 20 }).start();
+          if (!m.open) {
+            Haptics.selectionAsync().catch(() => {});
+            m.onOpen();
+          }
+        } else {
+          curOffsetRef.current = 0;
+          Animated.spring(tx, { toValue: 0, useNativeDriver: true, bounciness: 4, speed: 20 }).start();
+          if (m.open) m.onClose();
+        }
+      },
+      onPanResponderTerminate: () => {
+        const m = metaRef.current;
+        const target = m.open ? -m.trayWidth : 0;
+        Animated.spring(tx, { toValue: target, useNativeDriver: true, bounciness: 4, speed: 20 }).start();
+      },
+    }),
+  ).current;
+
+  if (actions.length === 0) return <>{children}</>;
+
+  return (
+    <View style={styles.swipeWrap}>
+      <View style={[styles.swipeActionsRow, { width: trayWidth }]}>
+        {actions.map(act => (
+          <Pressable
+            key={act.key}
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+              onClose();
+              act.onPress();
+            }}
+            style={[
+              styles.swipeActionBtn,
+              {
+                backgroundColor: act.bg,
+                borderColor: act.border,
+              },
+            ]}
+          >
+            <Ionicons name={act.icon} size={17} color={act.fg} />
+            <Text style={{ color: act.fg, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
+              {act.label}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+      <Animated.View style={{ transform: [{ translateX: tx }] }} {...pan.panHandlers}>
+        {children}
+      </Animated.View>
+    </View>
+  );
+}
+
 export function TasksScreen({
   theme,
   host,
@@ -189,9 +321,14 @@ export function TasksScreen({
   onSelectTask,
   onDispatchTasks,
   onPostponeTasks,
+  onQuickCloseTask,
+  onQuickToggleShelve,
+  onQuickTogglePin,
+  onQuickReopenTask,
 }: TasksScreenProps) {
   const { width: screenWidth } = useWindowDimensions();
   const [filter, setFilter] = useState<TaskFilter>('attention');
+  const [swipedTaskId, setSwipedTaskId] = useState('');
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const searchInputRef = useRef<TextInput | null>(null);
@@ -893,9 +1030,73 @@ export function TasksScreen({
             item.stationId || updatedAgo || (!isMultiMode && isDispatchable) || hasDragGrip,
           );
 
+          const swipeActions: SwipeActionItem[] = [];
+          if (online && !isMultiMode) {
+            if (item.status !== 'done' && item.status !== 'running' && onQuickCloseTask) {
+              swipeActions.push({
+                key: 'done',
+                label: '完成',
+                icon: 'checkmark-done-outline',
+                bg: theme.okSoft,
+                border: theme.okBorder,
+                fg: theme.ok,
+                onPress: () => {
+                  Alert.alert('确认标记完成', `将「${item.title}」移入已完成？`, [
+                    { text: '取消', style: 'cancel' },
+                    { text: '标记完成', onPress: () => void onQuickCloseTask(item) },
+                  ]);
+                },
+              });
+            } else if ((item.status === 'done' || item.status === 'cancelled') && onQuickReopenTask) {
+              swipeActions.push({
+                key: 'reopen',
+                label: '重开',
+                icon: 'refresh-circle-outline',
+                bg: theme.accentSoft,
+                border: theme.accentBorder,
+                fg: theme.accent,
+                onPress: () => void onQuickReopenTask(item),
+              });
+            }
+            if (item.status !== 'running' && onQuickToggleShelve) {
+              const isSh = item.status === 'shelved';
+              swipeActions.push({
+                key: 'shelve',
+                label: isSh ? '恢复' : '搁置',
+                icon: isSh ? 'sunny-outline' : 'moon-outline',
+                bg: isSh ? theme.accentSoft : theme.warnSoft,
+                border: isSh ? theme.accentBorder : theme.warnBorder,
+                fg: isSh ? theme.accent : theme.warn,
+                onPress: () => void onQuickToggleShelve(item),
+              });
+            }
+            if (onQuickTogglePin) {
+              swipeActions.push({
+                key: 'pin',
+                label: '置顶',
+                icon: 'pin-outline',
+                bg: theme.sub,
+                border: theme.border,
+                fg: theme.text2,
+                onPress: () => void onQuickTogglePin(item),
+              });
+            }
+          }
+
           return (
+            <SwipeableTaskRow
+              open={swipedTaskId === item.id}
+              disabled={!online || isMultiMode || Boolean(dragTasks)}
+              actions={swipeActions}
+              onOpen={() => setSwipedTaskId(item.id)}
+              onClose={() => setSwipedTaskId(prev => (prev === item.id ? '' : prev))}
+            >
             <Pressable
               onPress={() => {
+                if (swipedTaskId) {
+                  setSwipedTaskId('');
+                  return;
+                }
                 Haptics.selectionAsync().catch(() => {});
                 if (selectMode || selectedIds.length > 0) {
                   toggleSelect(item.id);
@@ -1107,6 +1308,7 @@ export function TasksScreen({
                 </View>
               </GlassSurface>
             </Pressable>
+            </SwipeableTaskRow>
           );
         }}
       />
@@ -1677,5 +1879,29 @@ const styles = StyleSheet.create({
     shadowRadius: 8,
     elevation: 10,
     zIndex: 99,
+  },
+  swipeWrap: {
+    position: 'relative',
+    overflow: 'hidden',
+    borderRadius: RADIUS.lg,
+  },
+  swipeActionsRow: {
+    position: 'absolute',
+    right: 0,
+    top: 2,
+    bottom: 2,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    justifyContent: 'flex-end',
+    gap: 6,
+    paddingLeft: 6,
+  },
+  swipeActionBtn: {
+    width: 58,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
   },
 });

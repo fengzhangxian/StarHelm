@@ -329,67 +329,190 @@ export function TaskAttributeSheet({
         )}
 
         {mode === 'status' && (
-          <>
-            {loadingMeta && statusOptions.length === 0 ? (
-              <View style={styles.loadingRow}>
-                <ActivityIndicator size="small" color={theme.accent} />
-                <Text style={{ color: theme.text3, fontSize: 13 }}>正在加载工作流状态…</Text>
-              </View>
-            ) : statusOptions.length === 0 ? (
-              <View style={styles.emptyBox}>
-                <Text style={{ color: theme.text3, fontSize: 13 }}>当前任务暂无可切换的来源状态</Text>
-                <GlassButton
-                  theme={theme}
-                  variant="glass"
-                  size="sm"
-                  icon="refresh-outline"
-                  label="重新拉取状态"
-                  disabled={!online || loadingMeta}
-                  onPress={() => void onRefreshMeta()}
-                />
-              </View>
-            ) : (
-              <View style={{ gap: 7 }}>
-                {statusOptions.map(opt => {
-                  const active =
-                    opt.id === task.sourceStatusId ||
-                    opt.id === task.sourceStatus ||
-                    opt.name === task.sourceStatus ||
-                    opt.name === currentStLabel;
-                  return (
-                    <Pressable
-                      key={opt.id}
-                      disabled={!online || saving}
-                      onPress={async () => {
-                        Haptics.selectionAsync().catch(() => {});
-                        await onSavePatch({ statusId: opt.id, statusName: opt.name });
-                        onClose();
-                      }}
-                      style={[
-                        styles.optRow,
+          <View style={{ gap: 12 }}>
+            {/* Quick StarHelm workflow state transitions right at the top */}
+            <View style={{ gap: 7 }}>
+              <Text style={[styles.fieldLbl, { color: theme.text3 }]}>快捷流转</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                {task.st !== 'done' && task.st !== 'running' && onCloseTask && (
+                  <Pressable
+                    disabled={!online || saving}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
+                        { text: '取消', style: 'cancel' },
                         {
-                          backgroundColor: active ? theme.accentSoft : theme.sub,
-                          borderColor: active ? theme.accentBorder : theme.border,
+                          text: '标记完成',
+                          onPress: () => {
+                            onClose();
+                            onCloseTask();
+                          },
                         },
-                      ]}
+                      ]);
+                    }}
+                    style={[
+                      styles.presetChip,
+                      {
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        backgroundColor: theme.okSoft,
+                        borderColor: theme.okBorder,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="checkmark-done" size={14} color={theme.ok} />
+                    <Text style={{ color: theme.ok, fontSize: 13, fontWeight: '700' }}>标记完成</Text>
+                  </Pressable>
+                )}
+                {(task.st === 'done' || task.st === 'cancelled') && (
+                  <Pressable
+                    disabled={!online || saving}
+                    onPress={async () => {
+                      Haptics.selectionAsync().catch(() => {});
+                      await onReopenTask();
+                      onClose();
+                    }}
+                    style={[
+                      styles.presetChip,
+                      {
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        backgroundColor: theme.accentSoft,
+                        borderColor: theme.accentBorder,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="refresh-circle-outline" size={14} color={theme.accent} />
+                    <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>重新打开</Text>
+                  </Pressable>
+                )}
+                {task.st !== 'running' && (
+                  <Pressable
+                    disabled={!online || saving}
+                    onPress={async () => {
+                      Haptics.selectionAsync().catch(() => {});
+                      await onToggleShelve();
+                      onClose();
+                    }}
+                    style={[
+                      styles.presetChip,
+                      {
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        backgroundColor: task.st === 'shelved' ? theme.accentSoft : theme.warnSoft,
+                        borderColor: task.st === 'shelved' ? theme.accentBorder : theme.warnBorder,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={task.st === 'shelved' ? 'sunny-outline' : 'moon-outline'}
+                      size={14}
+                      color={task.st === 'shelved' ? theme.accent : theme.warn}
+                    />
+                    <Text
+                      style={{
+                        color: task.st === 'shelved' ? theme.accent : theme.warn,
+                        fontSize: 13,
+                        fontWeight: '700',
+                      }}
                     >
-                      <Text
-                        style={{
-                          flex: 1,
-                          color: active ? theme.accent : theme.text1,
-                          fontSize: 14,
-                          fontWeight: active ? '700' : '600',
-                        }}
-                      >
-                        {opt.name}
-                      </Text>
-                      {active ? <Ionicons name="checkmark-circle" size={18} color={theme.accent} /> : null}
-                    </Pressable>
-                  );
-                })}
+                      {task.st === 'shelved' ? '恢复搁置' : '暂时搁置'}
+                    </Text>
+                  </Pressable>
+                )}
+                <Pressable
+                  disabled={!online || saving}
+                  onPress={async () => {
+                    Haptics.selectionAsync().catch(() => {});
+                    await onTogglePin();
+                    onClose();
+                  }}
+                  style={[
+                    styles.presetChip,
+                    {
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      backgroundColor: theme.sub,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                >
+                  <Ionicons name={task.pinned ? 'pin' : 'pin-outline'} size={14} color={theme.text2} />
+                  <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>
+                    {task.pinned ? '取消置顶' : '置顶'}
+                  </Text>
+                </Pressable>
               </View>
-            )}
-          </>
+            </View>
+
+            {/* Remote / Source status workflow options */}
+            <View style={{ gap: 7 }}>
+              <Text style={[styles.fieldLbl, { color: theme.text3 }]}>来源状态</Text>
+              {loadingMeta && statusOptions.length === 0 ? (
+                <View style={styles.loadingRow}>
+                  <ActivityIndicator size="small" color={theme.accent} />
+                  <Text style={{ color: theme.text3, fontSize: 13 }}>正在加载工作流状态…</Text>
+                </View>
+              ) : statusOptions.length === 0 ? (
+                <View style={styles.emptyBox}>
+                  <Text style={{ color: theme.text3, fontSize: 13 }}>当前任务暂无可切换的来源状态</Text>
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    icon="refresh-outline"
+                    label="重新拉取状态"
+                    disabled={!online || loadingMeta}
+                    onPress={() => void onRefreshMeta()}
+                  />
+                </View>
+              ) : (
+                <View style={{ gap: 7 }}>
+                  {statusOptions.map(opt => {
+                    const active =
+                      opt.id === task.sourceStatusId ||
+                      opt.id === task.sourceStatus ||
+                      opt.name === task.sourceStatus ||
+                      opt.name === currentStLabel;
+                    return (
+                      <Pressable
+                        key={opt.id}
+                        disabled={!online || saving}
+                        onPress={async () => {
+                          Haptics.selectionAsync().catch(() => {});
+                          await onSavePatch({ statusId: opt.id, statusName: opt.name });
+                          onClose();
+                        }}
+                        style={[
+                          styles.optRow,
+                          {
+                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                            borderColor: active ? theme.accentBorder : theme.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            flex: 1,
+                            color: active ? theme.accent : theme.text1,
+                            fontSize: 14,
+                            fontWeight: active ? '700' : '600',
+                          }}
+                        >
+                          {opt.name}
+                        </Text>
+                        {active ? <Ionicons name="checkmark-circle" size={18} color={theme.accent} /> : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+          </View>
         )}
 
         {mode === 'priority' && (

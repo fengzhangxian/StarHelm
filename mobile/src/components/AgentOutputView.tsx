@@ -277,6 +277,33 @@ export function AgentWorkbenchCard({
   const convItems = useMemo(() => buildAgentConversationGroups(steps || []), [steps]);
   const allSteps = useMemo(() => (steps || []).map((st, idx) => classifyStep(st, idx)).filter(s => s.title || s.diff || s.raw), [steps]);
 
+  // Extract a clean live streaming snippet from screenText when running so 「精简对话」 shows real-time output too
+  const liveStreamSnippet = useMemo(() => {
+    if (!isRunning || !screenText || !screenText.trim()) return '';
+    const cleaned = stripAnsi(screenText).trim();
+    if (!cleaned) return '';
+    const segs = segmentTerminalOutput(cleaned);
+    const tailParts: string[] = [];
+    for (let i = segs.length - 1; i >= 0 && tailParts.length < 2; i--) {
+      const s = segs[i];
+      if (s.type === 'markdown' && s.text.trim()) {
+        tailParts.unshift(s.text.trim());
+      } else if (s.type === 'activity' && s.text.trim()) {
+        tailParts.unshift(`> ${s.text.trim()}`);
+      } else if (s.type === 'checklist' && s.items.length > 0) {
+        tailParts.unshift(
+          s.items
+            .slice(-5)
+            .map(it => `${it.state === 'done' ? '- [x]' : '- [ ]'} ${it.text}`)
+            .join('\n'),
+        );
+      }
+    }
+    const merged = tailParts.join('\n\n').trim();
+    if (!merged) return '';
+    return merged.length > 700 ? `…${merged.slice(-700)}` : merged;
+  }, [isRunning, screenText]);
+
   const RECENT_LIMIT = 8;
   const hiddenCount = !showEarlier && convItems.length > RECENT_LIMIT ? convItems.length - RECENT_LIMIT : 0;
   const visibleConv: ConversationItem[] = hiddenCount > 0 ? convItems.slice(-RECENT_LIMIT) : convItems;
@@ -429,18 +456,34 @@ export function AgentWorkbenchCard({
             })}
 
             {isRunning && (
-              <View style={[styles.runningHintRow, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                <GlassSpinner theme={theme} size={18} />
-                <Text style={{ flex: 1, color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>
-                  智能体正在思考与执行中…
-                </Text>
-                <Pressable
-                  onPress={() => switchTab('term')}
-                  style={[styles.runningTermPill, { backgroundColor: theme.card, borderColor: theme.accentBorder }]}
-                >
-                  <Ionicons name="terminal-outline" size={12} color={theme.accent} />
-                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>实时终端</Text>
-                </Pressable>
+              <View style={{ gap: 8 }}>
+                {liveStreamSnippet ? (
+                  <View style={[styles.liveStreamBox, { backgroundColor: theme.sub, borderColor: theme.accentBorder }]}>
+                    <View style={styles.bubbleMeta}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                        <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />
+                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>实时输出</Text>
+                      </View>
+                      <Pressable onPress={() => switchTab('term')} hitSlop={6}>
+                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>查看完整终端 →</Text>
+                      </Pressable>
+                    </View>
+                    <MarkdownView theme={theme} content={liveStreamSnippet} compact taskId={taskId} />
+                  </View>
+                ) : null}
+                <View style={[styles.runningHintRow, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                  <GlassSpinner theme={theme} size={18} />
+                  <Text style={{ flex: 1, color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>
+                    {liveStreamSnippet ? '智能体持续输出中…' : '智能体正在思考与执行中…'}
+                  </Text>
+                  <Pressable
+                    onPress={() => switchTab('term')}
+                    style={[styles.runningTermPill, { backgroundColor: theme.card, borderColor: theme.accentBorder }]}
+                  >
+                    <Ionicons name="terminal-outline" size={12} color={theme.accent} />
+                    <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>实时终端</Text>
+                  </Pressable>
+                </View>
               </View>
             )}
           </View>
@@ -897,6 +940,13 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  liveStreamBox: {
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 6,
   },
   runningHintRow: {
     flexDirection: 'row',

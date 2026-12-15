@@ -106,6 +106,7 @@ import type {
   TaskCommentItem,
   TaskEditPatch,
   TaskRemoteMeta,
+  TaskStep,
   ThemePreference,
   TypographyPrefs,
   UpdateCheckResult,
@@ -819,10 +820,55 @@ export default function App() {
         }
 
         if (ev.event === 'task:step') {
-          const p = ev.payload as { taskId?: string } | undefined;
+          const p = ev.payload as
+            | {
+                taskId?: string;
+                id?: number;
+                ts?: string;
+                kind?: string;
+                title?: string;
+                diff?: string;
+                raw?: string;
+              }
+            | undefined;
           const curTid = selectedTaskIdRef.current;
           if (curTid && (!p?.taskId || p.taskId === curTid)) {
-            scheduleDetailRefresh(curTid);
+            if (p && (p.title || p.raw || p.diff)) {
+              const incoming: TaskStep = {
+                id: typeof p.id === 'number' ? p.id : undefined,
+                ts: typeof p.ts === 'string' && p.ts ? p.ts : undefined,
+                kind: String(p.kind || 'STEP'),
+                title: String(p.title || ''),
+                diff: typeof p.diff === 'string' ? p.diff : undefined,
+                raw: typeof p.raw === 'string' ? p.raw : undefined,
+              };
+              setSelectedTask(prev => {
+                if (!prev || prev.id !== curTid) return prev;
+                const curSteps = Array.isArray(prev.steps) ? prev.steps : [];
+                if (incoming.id && incoming.id > 0 && curSteps.some(s => s.id === incoming.id)) {
+                  return prev;
+                }
+                // Replace matching optimistic USER bubble if present
+                const isUserIncoming = incoming.kind.toLowerCase() === 'user';
+                if (isUserIncoming) {
+                  const optIdx = curSteps.findIndex(
+                    s =>
+                      typeof s.id === 'number' &&
+                      s.id < 0 &&
+                      String(s.kind || '').toLowerCase() === 'user' &&
+                      String(s.title || '').trim() === incoming.title.trim(),
+                  );
+                  if (optIdx >= 0) {
+                    const nextSteps = [...curSteps];
+                    nextSteps[optIdx] = incoming;
+                    return { ...prev, steps: nextSteps };
+                  }
+                }
+                return { ...prev, steps: [...curSteps, incoming] };
+              });
+            } else {
+              scheduleDetailRefresh(curTid);
+            }
           }
         }
 
@@ -1146,27 +1192,77 @@ export default function App() {
 
   const handleSendTaskMessage = async (text: string, mode: 'steer' | 'queue', image: PickedImageAttachment | null) => {
     if (!clientRef.current || !selectedTask) return;
+    const tid = selectedTask.id;
+    const optId = -Date.now();
+    const optLabel = text || (image ? `[图片] ${image.name}` : '');
+    const optStep: TaskStep | null = optLabel
+      ? {
+          id: optId,
+          ts: mode === 'queue' ? '排队发送中…' : '发送中…',
+          kind: 'USER',
+          title: optLabel,
+        }
+      : null;
+
+    if (optStep) {
+      setSelectedTask(prev => {
+        if (!prev || prev.id !== tid) return prev;
+        return { ...prev, steps: [...(prev.steps || []), optStep] };
+      });
+    }
+
     setBusy(true);
     try {
       if (image) {
         await clientRef.current.call(
           'mobile.attachImage',
-          { taskId: selectedTask.id, name: image.name, mimeType: image.mimeType, dataBase64: image.dataBase64 },
+          { taskId: tid, name: image.name, mimeType: image.mimeType, dataBase64: image.dataBase64 },
           { idempotent: true },
         );
       }
+      let returnedDet: MobileTaskDetail | null = null;
       if (text) {
         const act = mode === 'queue' ? 'mobile.enqueueMessage' : 'mobile.sendSteer';
-        await clientRef.current.call(
+        const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           act,
-          { taskId: selectedTask.id, text, immediate: mode === 'steer' },
+          { taskId: tid, text, immediate: mode === 'steer', returnDetail: true },
           { idempotent: true },
         );
+        const det = (res as { task?: MobileTaskDetail })?.task || ((res as MobileTaskDetail)?.id ? (res as MobileTaskDetail) : null);
+        if (det?.id === tid) returnedDet = det;
       }
-      const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: selectedTask.id });
-      const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-      if (det?.id) setSelectedTask(det);
+      if (!returnedDet && clientRef.current) {
+        const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId: tid },
+        );
+        const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+        if (det?.id === tid) returnedDet = det;
+      }
+      if (returnedDet && selectedTaskIdRef.current === tid) {
+        setSelectedTask(prev => {
+          // For queued messages that haven't drained into steps yet, preserve the confirmed bubble with "已排队" tag
+          if (mode === 'queue' && optStep && prev?.id === tid) {
+            const hasInSteps = (returnedDet!.steps || []).some(
+              s => String(s.kind || '').toLowerCase() === 'user' && String(s.title || '').trim() === text.trim(),
+            );
+            if (!hasInSteps) {
+              return {
+                ...returnedDet!,
+                steps: [...(returnedDet!.steps || []), { ...optStep, ts: '已加入待发队列' }],
+              };
+            }
+          }
+          return returnedDet!;
+        });
+      }
     } catch (e) {
+      if (optStep) {
+        setSelectedTask(prev => {
+          if (!prev || prev.id !== tid) return prev;
+          return { ...prev, steps: (prev.steps || []).filter(s => s.id !== optId) };
+        });
+      }
       Alert.alert('发送失败', e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -1461,13 +1557,21 @@ export default function App() {
     opinion: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS',
     summary: string,
     findings: CodeReviewFinding[],
+    opts?: { commentFormat?: 'inline_and_summary' | 'global_only'; asDraft?: boolean },
   ) => {
     if (!clientRef.current || !selectedCR) return;
     setBusy(true);
     try {
       const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
         'mobile.submitCodeReview',
-        { id: selectedCR.id, opinion, summary, findings },
+        {
+          id: selectedCR.id,
+          opinion,
+          summary,
+          findings,
+          commentFormat: opts?.commentFormat || 'inline_and_summary',
+          asDraft: Boolean(opts?.asDraft),
+        },
         { idempotent: true },
       );
       if (res?.items) setCodeReviews(res.items);
@@ -1864,6 +1968,43 @@ export default function App() {
                     setDispatchTargets(list);
                   }}
                   onPostponeTasks={handlePostponeTasks}
+                  onQuickCloseTask={async taskItem => {
+                    if (!clientRef.current) return;
+                    try {
+                      await clientRef.current.call('mobile.closeTask', { taskId: taskItem.id }, { idempotent: true });
+                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+                    } catch (e) {
+                      Alert.alert('标记完成失败', e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                  onQuickToggleShelve={async taskItem => {
+                    if (!clientRef.current) return;
+                    try {
+                      const act = taskItem.status === 'shelved' ? 'mobile.unshelveTask' : 'mobile.shelveTask';
+                      await clientRef.current.call(act, { taskId: taskItem.id }, { idempotent: true });
+                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+                    } catch (e) {
+                      Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                  onQuickTogglePin={async taskItem => {
+                    if (!clientRef.current) return;
+                    try {
+                      await clientRef.current.call('mobile.togglePinTask', { taskId: taskItem.id }, { idempotent: true });
+                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+                    } catch (e) {
+                      Alert.alert('置顶失败', e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                  onQuickReopenTask={async taskItem => {
+                    if (!clientRef.current) return;
+                    try {
+                      await clientRef.current.call('mobile.reopenTask', { taskId: taskItem.id }, { idempotent: true });
+                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+                    } catch (e) {
+                      Alert.alert('重新打开失败', e instanceof Error ? e.message : String(e));
+                    }
+                  }}
                   onReconnect={() => void clientRef.current?.connect().catch(() => {})}
                 />
               )}

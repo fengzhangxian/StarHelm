@@ -31,7 +31,12 @@ interface CodeReviewDetailScreenProps {
   onBack: () => void;
   onLoadDiff: () => void;
   onRerun: () => void;
-  onSubmit: (opinion: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS', summary: string, findings: CodeReviewFinding[]) => void;
+  onSubmit: (
+    opinion: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS',
+    summary: string,
+    findings: CodeReviewFinding[],
+    opts?: { commentFormat?: 'inline_and_summary' | 'global_only'; asDraft?: boolean },
+  ) => void;
 }
 
 export function CodeReviewDetailScreen({
@@ -48,10 +53,17 @@ export function CodeReviewDetailScreen({
 }: CodeReviewDetailScreenProps) {
   const [tab, setTab] = useState<'review' | 'diff'>('review');
   const [summary, setSummary] = useState(item.summary || '');
-  const [editingSummary, setEditingSummary] = useState(false);
+  const [summaryMode, setSummaryMode] = useState<'edit' | 'preview'>('edit');
+  const [commentFormat, setCommentFormat] = useState<'inline_and_summary' | 'global_only'>('inline_and_summary');
   const [findings, setFindings] = useState<CodeReviewFinding[]>(item.findings || []);
   const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
+
+  // Keep draft summary & findings synced whenever user switches MR or finishes a rerun
+  useEffect(() => {
+    setSummary(item.summary || '');
+    setFindings(item.findings || []);
+  }, [item.id, item.updatedAt, item.status]);
 
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -63,7 +75,9 @@ export function CodeReviewDetailScreen({
 
   const includedCnt = findings.filter(f => f.included !== false).length;
   const isWorking = item.status === 'queued' || item.status === 'reviewing';
-  const canSubmit = online && !isWorking && item.status !== 'passed' && item.status !== 'closed';
+  const canEditOpinion = online && !isWorking && item.status !== 'closed';
+  const canSubmit = canEditOpinion && item.status !== 'passed';
+  const hasIssues = includedCnt > 0;
 
   const toggleFinding = (idx: number) => {
     Haptics.selectionAsync().catch(() => {});
@@ -78,10 +92,10 @@ export function CodeReviewDetailScreen({
     if (diffText === null) onLoadDiff();
   };
 
-  const handleSubmit = (op: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS') => {
-    if (!canSubmit || submitting) return;
+  const handleSubmit = (op: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS', asDraft = false) => {
+    if ((!canSubmit && !(canEditOpinion && op === 'COMMENT_ONLY')) || submitting) return;
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    onSubmit(op, summary.trim(), findings);
+    onSubmit(op, summary.trim(), findings, { commentFormat, asDraft });
   };
 
   return (
@@ -209,27 +223,84 @@ export function CodeReviewDetailScreen({
           <>
             <GlassSurface theme={theme} radius={RADIUS.lg}>
               <View style={styles.cardInner}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Text style={[styles.secLbl, { color: theme.text3 }]}>云效评审意见</Text>
-                  {canSubmit && (
-                    <Pressable onPress={() => setEditingSummary(v => !v)} hitSlop={8}>
-                      <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>
-                        {editingSummary ? '预览渲染' : '编辑原文'}
-                      </Text>
-                    </Pressable>
-                  )}
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Text style={[styles.secLbl, { color: theme.text3 }]}>云效评审意见（可修改）</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    {canEditOpinion && (
+                      <View style={[styles.miniSegTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                        <Pressable
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            setCommentFormat('inline_and_summary');
+                          }}
+                          style={[
+                            styles.miniSegBtn,
+                            commentFormat === 'inline_and_summary' && { backgroundColor: theme.accentSoft },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: commentFormat === 'inline_and_summary' ? theme.accent : theme.text3,
+                              fontSize: 11,
+                              fontWeight: '700',
+                            }}
+                          >
+                            行内+总结
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            setCommentFormat('global_only');
+                          }}
+                          style={[
+                            styles.miniSegBtn,
+                            commentFormat === 'global_only' && { backgroundColor: theme.accentSoft },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: commentFormat === 'global_only' ? theme.accent : theme.text3,
+                              fontSize: 11,
+                              fontWeight: '700',
+                            }}
+                          >
+                            仅全局
+                          </Text>
+                        </Pressable>
+                      </View>
+                    )}
+                    {canEditOpinion && (
+                      <Pressable
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setSummaryMode(m => (m === 'edit' ? 'preview' : 'edit'));
+                        }}
+                        hitSlop={6}
+                        style={[styles.miniModePill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                      >
+                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
+                          {summaryMode === 'edit' ? '预览' : '编辑'}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
                 </View>
-                {editingSummary && canSubmit ? (
+                {canEditOpinion && summaryMode === 'edit' ? (
                   <TextInput
                     style={[styles.ta, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
                     value={summary}
                     onChangeText={setSummary}
                     multiline
+                    placeholder="输入或修改将发布到云效的评审意见…"
+                    placeholderTextColor={theme.text3}
                   />
                 ) : summary.trim() ? (
                   <MarkdownView theme={theme} content={summary} />
                 ) : (
-                  <Text style={{ color: theme.text3, fontSize: 13 }}>暂无总结意见</Text>
+                  <Text style={{ color: theme.text3, fontSize: 13 }}>
+                    {isWorking ? '正在生成评审意见…' : '暂无评审意见，可直接编辑输入后发布'}
+                  </Text>
                 )}
                 {item.writebackNote ? (
                   <View style={{ marginTop: 4 }}>
@@ -310,39 +381,69 @@ export function CodeReviewDetailScreen({
         )}
       </ScrollView>
 
-      {canSubmit && (
+      {canEditOpinion && (
         <View style={styles.footWrap}>
           <GlassSurface theme={theme} strong radius={RADIUS.xl}>
-            <View style={styles.foot}>
-              <GlassButton
-                theme={theme}
-                variant="glass"
-                size="sm"
-                label="仅评论"
-                disabled={submitting}
-                onPress={() => handleSubmit('COMMENT_ONLY')}
-                style={{ flex: 1 }}
-              />
-              <GlassButton
-                theme={theme}
-                variant="danger"
-                size="sm"
-                label="不通过"
-                disabled={submitting}
-                onPress={() => handleSubmit('NOT_PASS')}
-                style={{ flex: 1 }}
-              />
-              <GlassButton
-                theme={theme}
-                variant="success"
-                size="sm"
-                icon="checkmark"
-                label="通过"
-                disabled={submitting}
-                onPress={() => handleSubmit('PASS')}
-                style={{ flex: 1 }}
-              />
-            </View>
+            {canSubmit ? (
+              <View style={styles.footCol}>
+                <View style={styles.foot}>
+                  <GlassButton
+                    theme={theme}
+                    variant={hasIssues ? 'primary' : 'glass'}
+                    size="sm"
+                    icon="send-outline"
+                    label={submitting ? '提交中…' : hasIssues ? `发布意见 (${includedCnt})` : '发布意见'}
+                    disabled={submitting || (!summary.trim() && includedCnt === 0)}
+                    onPress={() => handleSubmit('COMMENT_ONLY', false)}
+                    style={{ flex: 1.25 }}
+                  />
+                  <GlassButton
+                    theme={theme}
+                    variant="danger"
+                    size="sm"
+                    label="不通过"
+                    disabled={submitting}
+                    onPress={() => handleSubmit('NOT_PASS', false)}
+                    style={{ flex: 0.9 }}
+                  />
+                  <GlassButton
+                    theme={theme}
+                    variant={hasIssues ? 'glass' : 'success'}
+                    size="sm"
+                    icon="checkmark"
+                    label={hasIssues ? '直接通过' : '通过'}
+                    disabled={submitting}
+                    onPress={() => handleSubmit('PASS', false)}
+                    style={{ flex: 1 }}
+                  />
+                </View>
+                {hasIssues && (
+                  <Pressable
+                    disabled={submitting}
+                    onPress={() => handleSubmit('COMMENT_ONLY', true)}
+                    style={styles.draftLinkRow}
+                  >
+                    <Ionicons name="document-outline" size={13} color={theme.text3} />
+                    <Text style={{ color: theme.text3, fontSize: 12, fontWeight: '600' }}>
+                      存为云效草稿（仅自己可见）
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            ) : (
+              <View style={styles.foot}>
+                <GlassButton
+                  theme={theme}
+                  variant="primary"
+                  size="sm"
+                  icon="send-outline"
+                  label={submitting ? '发布中…' : '追加发布评审意见到云效'}
+                  disabled={submitting || !summary.trim()}
+                  onPress={() => handleSubmit('COMMENT_ONLY', false)}
+                  style={{ flex: 1 }}
+                />
+              </View>
+            )}
           </GlassSurface>
         </View>
       )}
@@ -405,5 +506,32 @@ const styles = StyleSheet.create({
     paddingBottom: Platform.OS === 'ios' ? 20 : 12,
     paddingTop: 4,
   },
-  foot: { flexDirection: 'row', gap: 8, padding: 10 },
+  footCol: { padding: 10, gap: 8 },
+  foot: { flexDirection: 'row', gap: 8 },
+  draftLinkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 2,
+  },
+  miniSegTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 2,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 2,
+  },
+  miniSegBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+  },
+  miniModePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
 });

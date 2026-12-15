@@ -98,6 +98,7 @@
     showActive: (() => { try { return localStorage.getItem('starhelm_pref_show_active') !== '0'; } catch (_) { return true; } })(),
     showInbox: (() => { try { return localStorage.getItem('starhelm_pref_show_inbox') !== '0'; } catch (_) { return true; } })(),
     showSplitTrack: (() => { try { return localStorage.getItem('starhelm_pref_show_split_track') !== '0'; } catch (_) { return true; } })(),
+    showAutoTasks: (() => { try { return localStorage.getItem('starhelm_pref_show_auto_tasks') === '1'; } catch (_) { return false; } })(),
     showHandedOff: (() => { try { return localStorage.getItem('starhelm_pref_show_handed_off') === '1'; } catch (_) { return false; } })(),
     showArchivedGrp: (() => { try { return localStorage.getItem('starhelm_pref_show_archived_grp') !== '0'; } catch (_) { return true; } })(),
     _sbForceCollapsed: new Set(),
@@ -5453,6 +5454,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return fallback;
   }
 
+  function isAutomationTask(t) {
+    if (!t) return false;
+    return String(t.id || '').startsWith('auto_tsk_') || String(t.sourceLabel || '').trim() === '自动化';
+  }
+
   function taskFinishedMs(t) {
     const raw = t?.endedAt || t?.completedAt || t?.updatedAt || t?.createdAt || '';
     const ms = raw ? Date.parse(raw) : NaN;
@@ -5517,13 +5523,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       f: { ...currentSidebarFilterObj(), showArchived: true },
       ctxDates: { startOfToday: startOfTodayFrame, endOfToday: startOfTodayFrame + 86400000 },
     };
-    const attn    = sortSidebarTasks(tasks.filter(t => (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') && matchSidebarFilter(t)));
-    const active  = sortSidebarTasks(tasks.filter(t => (t.st === 'running' || t.st === 'queued') && matchSidebarFilter(t)));
-    const inboxAll = sortSidebarTasks(tasks.filter(t => t.st === 'inbox' && matchSidebarFilter(t)));
+    const autoTasksRaw = tasks.filter(t => isAutomationTask(t) && t.st !== 'archived' && !isHandedOffTask(t) && matchSidebarFilter(t));
+    const autoActive = sortSidebarTasks(autoTasksRaw.filter(t => t.st === 'running' || t.st === 'queued' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'review'));
+    const autoDone = sortSidebarTasks(autoTasksRaw.filter(t => !(t.st === 'running' || t.st === 'queued' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'review')));
+    const autoTasks = [...autoActive, ...autoDone];
+    const attn    = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') && matchSidebarFilter(t)));
+    const active  = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && (t.st === 'running' || t.st === 'queued') && matchSidebarFilter(t)));
+    const inboxAll = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && t.st === 'inbox' && matchSidebarFilter(t)));
     const inbox = inboxAll.filter(t => getTaskSplitChildCount(t) === 0);
     const splitTrack = inboxAll.filter(t => getTaskSplitChildCount(t) > 0);
-    const shelved = sortSidebarTasks(tasks.filter(t => t.st === 'shelved' && matchSidebarFilter(t)));
-    const history = sortSidebarTasks(tasks.filter(t => (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') && matchSidebarFilter(t)));
+    const shelved = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && t.st === 'shelved' && matchSidebarFilter(t)));
+    const history = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') && matchSidebarFilter(t)));
     const handedOff = sortSidebarTasks(tasks.filter(t => isHandedOffTask(t) && matchSidebarFilter(t)));
     const showArchSection = ui.showArchived || ui.searchQuery.trim() !== '';
     const archived = showArchSection ? sortSidebarTasks(tasks.filter(t => t.st === 'archived' && !isHandedOffTask(t) && matchSidebarFilter(t))) : [];
@@ -5539,7 +5549,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.prioFilter, ui.reqFilter, ui.splitFilter || 'all', ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0, ui.activeSavedFilterId || '',
       ui.sortBy, ui.sortDir, ui.searchQuery,
       ui.showHistory ? 1 : 0, ui.histAutoCollapsedSig || '', ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
-      ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.splitRefreshingAll ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
+      ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showAutoTasks ? 1 : 0, ui.splitRefreshingAll ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
       [...(ui._sbForceCollapsed || [])].sort().join(','),
       ui.showArchived ? 1 : 0, ui.batchChecked.join(','),
       smartStateSig
@@ -5549,6 +5559,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       attn.map(sidebarTaskDigest).join('\n'),
       active.map(sidebarTaskDigest).join('\n'),
       splitTrack.map(sidebarTaskDigest).join('\n'),
+      autoTasks.map(sidebarTaskDigest).join('\n'),
       shelved.map(sidebarTaskDigest).join('\n'),
       history.map(sidebarTaskDigest).join('\n'),
       handedOff.map(sidebarTaskDigest).join('\n'),
@@ -5596,7 +5607,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     const nonArchTotal = tasks.filter(t => t.st !== 'archived').length;
-    const totalMatched = attn.length + active.length + inbox.length + splitTrack.length + shelved.length + history.length;
+    const totalMatched = attn.length + active.length + inbox.length + splitTrack.length + autoTasks.length + shelved.length + history.length;
     const sumEl = $('#sbFilterSummary');
     if (sumEl) {
       sumEl.textContent = totalMatched === nonArchTotal && !archived.length
@@ -5873,7 +5884,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const sbExpandKey = [
       ui.showShelved ? 1 : 0, ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0,
-      ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showHistory ? 1 : 0,
+      ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showAutoTasks ? 1 : 0, ui.showHistory ? 1 : 0,
       ui.showOlderHistory ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
       [...(ui._sbForceCollapsed || [])].sort().join(','),
     ].join('');
@@ -5980,6 +5991,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ? `<button type="button" class="sb-mini-act" id="btnRefreshAllSplitTrack" title="批量拉取所有已拆父单的云效子单最新进度"${ui.splitRefreshingAll ? ' disabled' : ''}>${ui.splitRefreshingAll ? '刷新中…' : '刷新'}</button>`
           : '';
         return `<div class="sb-group" id="sbSplitTrackGroup" data-sb-group="splitTrack">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: postSplitBtn + refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
+      })() : ''}
+      ${autoTasks.length ? (() => {
+        const autoExpandAuto = !ui._sbForceCollapsed?.has('autoTasks') && (ui.showAutoTasks || autoActive.length > 0 || Boolean(ui.searchQuery.trim()));
+        const autoTitle = autoActive.length > 0 ? `自动化任务 · ${autoActive.length} 运行中` : '自动化任务';
+        return `<div class="sb-group" id="sbAutoTasksGroup" data-sb-group="autoTasks">${sbGroupHd({ id: 'btnToggleAutoTasks', key: 'autoTasks', title: autoTitle, count: autoTasks.length, expanded: autoExpandAuto, tone: 'auto' })}${autoExpandAuto ? autoTasks.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${history.length ? (() => {
         const histAutoSig = (hasAnyFilter && attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
@@ -19031,7 +19047,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = dashTask.dataset.dashOpenTask;
       const item = (ui.snap?.tasks || []).find(x => x.id === tid);
       if (item) {
-        if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') {
+        if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) {
+          ui.showAutoTasks = true;
+        } else if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') {
           ui.showHistory = true;
           ui.showOlderHistory = true;
         } else if (item.st === 'archived') {
@@ -19075,6 +19093,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         active: ['showActive', 'starhelm_pref_show_active'],
         inbox: ['showInbox', 'starhelm_pref_show_inbox'],
         splitTrack: ['showSplitTrack', 'starhelm_pref_show_split_track'],
+        autoTasks: ['showAutoTasks', 'starhelm_pref_show_auto_tasks'],
         history: ['showHistory', 'starhelm_pref_show_history'],
         handedOff: ['showHandedOff', 'starhelm_pref_show_handed_off'],
         archived: ['showArchivedGrp', 'starhelm_pref_show_archived_grp'],
@@ -31794,6 +31813,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       showPathActPop(el, e.clientX, e.clientY);
       return;
     }
+    const swbRow = e.target?.closest?.('.sm-swb-row[data-sm-swb-select]');
+    if (swbRow) {
+      const tid = swbRow.dataset.smSwbSelect;
+      if (tid) {
+        e.preventDefault();
+        e.stopPropagation();
+        openTaskCtxMenu(tid, e.clientX, e.clientY, true);
+        return;
+      }
+    }
     // Never show raw Chromium browser menu (Back / Save as / Print / More tools); show StarHelm's native context menu instead
     e.preventDefault();
     openGlobalCtxMenu(e);
@@ -34932,7 +34961,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.lastSidebarSig = '';
       ui.lastSidebarStructSig = '';
     }
-    if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; ui.histAutoCollapsedSig = ''; ui._sbForceCollapsed?.delete('history'); }
+    if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) { ui.showAutoTasks = true; ui._sbForceCollapsed?.delete('autoTasks'); }
+    else if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; ui.histAutoCollapsedSig = ''; ui._sbForceCollapsed?.delete('history'); }
     else if (isHandedOffTask(item)) { ui.showHandedOff = true; ui._sbForceCollapsed?.delete('handedOff'); }
     else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; ui._sbForceCollapsed?.delete('archived'); }
     else if (item.st === 'shelved') { ui.showShelved = true; ui._sbForceCollapsed?.delete('shelved'); }

@@ -1229,10 +1229,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "sendSteer":
 		var p struct {
-			TaskID      string                   `json:"taskId"`
-			Text        string                   `json:"text"`
-			Attachments []domain.AttachmentInput `json:"attachments"`
-			Immediate   bool                     `json:"immediate"`
+			TaskID       string                   `json:"taskId"`
+			Text         string                   `json:"text"`
+			Attachments  []domain.AttachmentInput `json:"attachments"`
+			Immediate    bool                     `json:"immediate"`
+			ReturnDetail bool                     `json:"returnDetail"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1246,19 +1247,28 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, err
 			}
 		}
+		if p.ReturnDetail {
+			tk, _ := s.sched.TaskDetail(ctx, p.TaskID)
+			return map[string]any{"ok": true, "task": tk}, nil
+		}
 		return s.sched.Snapshot(ctx)
 
 	case "enqueueTaskMessage":
 		var p struct {
-			TaskID      string                   `json:"taskId"`
-			Text        string                   `json:"text"`
-			Attachments []domain.AttachmentInput `json:"attachments"`
+			TaskID       string                   `json:"taskId"`
+			Text         string                   `json:"text"`
+			Attachments  []domain.AttachmentInput `json:"attachments"`
+			ReturnDetail bool                     `json:"returnDetail"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		if _, err := s.sched.EnqueueMessage(ctx, p.TaskID, p.Text, p.Attachments); err != nil {
 			return nil, err
+		}
+		if p.ReturnDetail {
+			tk, _ := s.sched.TaskDetail(ctx, p.TaskID)
+			return map[string]any{"ok": true, "task": tk}, nil
 		}
 		return s.sched.Snapshot(ctx)
 

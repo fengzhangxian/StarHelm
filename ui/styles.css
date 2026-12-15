@@ -921,6 +921,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .sb-grp-dot.is-inbox { background: var(--warn); opacity: 0.88; }
 .sb-grp-dot.is-shelved { background: #8b5cf6; opacity: 0.78; }
 .sb-grp-dot.is-split { background: #10b981; opacity: 0.85; }
+.sb-grp-dot.is-auto { background: #06b6d4; opacity: 0.9; }
 .sb-grp-dot.is-handoff { background: #38bdf8; opacity: 0.9; }
 .sb-grp-dot.is-history,
 .sb-grp-dot.is-muted { background: var(--text-3); opacity: 0.55; }
