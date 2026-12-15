@@ -2226,6 +2226,27 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"ok": true, "stopped": s.sched.StopChatTurn(p.SessionID)}, nil
 
+	case "regenerateChatMessage":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			MessageID string `json:"messageId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		return s.sched.RegenerateChatMessage(ctx, p.SessionID, p.MessageID)
+
+	case "editAndResendChatMessage":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			MessageID string `json:"messageId"`
+			Content   string `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.MessageID) == "" {
+			return nil, errors.New("会话 ID 和消息 ID 不能为空")
+		}
+		return s.sched.EditAndResendChatMessage(ctx, p.SessionID, p.MessageID, p.Content)
+
 	case "searchChatRefs":
 		var p struct {
 			Query string `json:"query"`

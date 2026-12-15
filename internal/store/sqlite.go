@@ -2069,3 +2069,28 @@ func (s *Store) ClearChatMessages(ctx context.Context, sessionID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM chat_messages WHERE session_id=?`, sessionID)
 	return err
 }
+
+func (s *Store) DeleteChatMessagesByIDs(ctx context.Context, sessionID string, ids []string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM chat_messages WHERE session_id=? AND id=?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, id := range ids {
+		if tid := strings.TrimSpace(id); tid != "" {
+			if _, err := stmt.ExecContext(ctx, sessionID, tid); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}

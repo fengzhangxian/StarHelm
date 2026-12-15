@@ -892,6 +892,8 @@ export interface ChatMessage {
   attachments?: ChatAttachment[];
   refs?: ChatReference[];
   engine?: string;
+  durationMs?: number;
+  stopped?: boolean;
   error?: string;
   createdAt: string;
 }
@@ -918,6 +920,7 @@ export interface ChatSessionDetail {
   messages: ChatMessage[];
   running?: boolean;
   streamingText?: string;
+  streamingEngine?: string;
 }
 
 export interface ConnectionSnapshot {

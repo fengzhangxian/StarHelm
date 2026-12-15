@@ -1215,6 +1215,8 @@ type ChatMessage struct {
 	Attachments []ChatAttachment `json:"attachments,omitempty"`
 	Refs        []ChatReference  `json:"refs,omitempty"`
 	Engine      string           `json:"engine,omitempty"`
+	DurationMs  int64            `json:"durationMs,omitempty"`
+	Stopped     bool             `json:"stopped,omitempty"`
 	Error       string           `json:"error,omitempty"`
 	CreatedAt   time.Time        `json:"createdAt"`
 }
@@ -1239,10 +1241,11 @@ type ChatSession struct {
 
 // ChatSessionDetail returns a chat session with all its messages and active streaming text if running.
 type ChatSessionDetail struct {
-	Session       ChatSession   `json:"session"`
-	Messages      []ChatMessage `json:"messages"`
-	Running       bool          `json:"running,omitempty"`
-	StreamingText string        `json:"streamingText,omitempty"`
+	Session         ChatSession   `json:"session"`
+	Messages        []ChatMessage `json:"messages"`
+	Running         bool          `json:"running,omitempty"`
+	StreamingText   string        `json:"streamingText,omitempty"`
+	StreamingEngine string        `json:"streamingEngine,omitempty"`
 }
 
 // SendChatMessageRequest submits a user message into a chat session (creating a session if sessionId is empty).

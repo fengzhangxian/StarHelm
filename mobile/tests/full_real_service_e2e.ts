@@ -234,6 +234,23 @@ async function main() {
   }
   assert.equal(imgLimitBlocked, true, 'expected mobile.sendChatMessage to reject >4 images');
 
+  // Verify mobile.regenerateChatMessage & mobile.editAndResendChatMessage are allowed & cleanly validate empty history
+  let regenValidated = false;
+  try {
+    await client.call('mobile.regenerateChatMessage', { sessionId: chatSess.id, messageId: '' });
+  } catch (e) {
+    regenValidated = String(e).includes('没有可重新生成') || String(e).includes('未找到');
+  }
+  assert.equal(regenValidated, true, 'expected mobile.regenerateChatMessage to be allowed & validate empty session');
+
+  let editValidated = false;
+  try {
+    await client.call('mobile.editAndResendChatMessage', { sessionId: chatSess.id, messageId: 'nonexistent', content: '新内容' });
+  } catch (e) {
+    editValidated = String(e).includes('未找到');
+  }
+  assert.equal(editValidated, true, 'expected mobile.editAndResendChatMessage to be allowed & validate target message');
+
   await client.call('mobile.deleteChatSession', { id: chatSess.id });
   const chatListAfterDel = await client.call<Array<{ id: string }>>('mobile.listChatSessions', {});
   assert.ok(!chatListAfterDel.some(s => s.id === chatSess.id), 'expected deleted chat session removed');

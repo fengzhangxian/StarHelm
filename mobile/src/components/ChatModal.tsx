@@ -72,6 +72,7 @@ export interface ChatModalProps {
   repos: RepoEntry[];
   contextRefSuggestion?: ChatReference | null;
   eventTick: number;
+  streamState?: { sessionId: string; text: string; engine?: string } | null;
   onClose: () => void;
   onListSessions: () => Promise<ChatSession[]>;
   onGetSession: (id: string) => Promise<ChatSessionDetail>;
@@ -79,10 +80,27 @@ export interface ChatModalProps {
   onDeleteSession: (id: string) => Promise<void>;
   onSendMessage: (req: Record<string, unknown>) => Promise<{ session?: ChatSession; userMessage?: ChatMessage }>;
   onStopTurn: (sessionId: string) => Promise<void>;
+  onRegenerateMessage?: (sessionId: string, messageId: string) => Promise<void>;
   onSearchRefs: (query: string) => Promise<ChatReference[]>;
   onConvertToTask: (sessionId: string, messageId: string) => Promise<{ task?: { id: string } }>;
   onConvertToAutomation: (seedPrompt: string) => void;
   onJumpToTask?: (taskId: string) => void;
+}
+
+function fmtChatDuration(ms?: number): string {
+  const n = Number(ms || 0);
+  if (n <= 0) return '';
+  if (n < 1000) return `${n}ms`;
+  if (n < 60000) return `${(n / 1000).toFixed(1)}s`;
+  return `${Math.floor(n / 60000)}分${Math.round((n % 60000) / 1000)}秒`;
+}
+
+function getMobileGreeting(): string {
+  const h = new Date().getHours();
+  if (h < 6) return '夜深了，有什么需要协助？';
+  if (h < 12) return '早上好，想先聊点什么？';
+  if (h < 18) return '下午好，有什么可以帮你？';
+  return '晚上好，想先处理什么？';
 }
 
 interface ChatMessageRowProps {
@@ -90,6 +108,8 @@ interface ChatMessageRowProps {
   prevUserText?: string;
   repoPath?: string;
   theme: ThemePalette;
+  busy?: boolean;
+  onRegenerate?: (msgId: string) => void;
   onConvertTask: (msgId: string) => void;
   onConvertAuto: (seed: string) => void;
 }
@@ -99,10 +119,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
   prevUserText,
   repoPath,
   theme,
+  busy,
+  onRegenerate,
   onConvertTask,
   onConvertAuto,
 }: ChatMessageRowProps) {
   const isUser = msg.role === 'user';
+  const durStr = fmtChatDuration(msg.durationMs);
+  const footMeta = [msg.engine || 'AI 助手', durStr, msg.stopped ? '已停止' : ''].filter(Boolean).join(' · ');
   return (
     <View style={[styles.msgRow, isUser ? styles.msgUser : styles.msgAssistant]}>
       {isUser && ((msg.refs && msg.refs.length > 0) || (msg.attachments && msg.attachments.length > 0)) && (
@@ -144,36 +168,47 @@ const ChatMessageRow = memo(function ChatMessageRow({
       {!isUser && (
         <View style={styles.msgFoot}>
           <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
-            {msg.engine || 'AI 助手'}
+            {footMeta}
           </Text>
-          {Boolean(msg.content) && (
-            <View style={styles.msgActs}>
+          <View style={styles.msgActs}>
+            {Boolean(onRegenerate) && !busy && (
               <Pressable
-                onPress={() => void Share.share({ message: msg.content })}
+                onPress={() => onRegenerate?.(msg.id)}
                 style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
                 hitSlop={4}
               >
-                <Text style={{ color: theme.text2, fontSize: 11.5 }}>分享</Text>
+                <Text style={{ color: theme.text2, fontSize: 11.5 }}>{msg.error ? '重试' : '重生成'}</Text>
               </Pressable>
-              <Pressable
-                onPress={() => onConvertTask(msg.id)}
-                style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                hitSlop={4}
-              >
-                <Text style={{ color: theme.text2, fontSize: 11.5 }}>转任务</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  const seed = [prevUserText, msg.content].filter(Boolean).join('\n\n').slice(0, 1200);
-                  onConvertAuto(seed);
-                }}
-                style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                hitSlop={4}
-              >
-                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>转自动化</Text>
-              </Pressable>
-            </View>
-          )}
+            )}
+            {Boolean(msg.content) && (
+              <>
+                <Pressable
+                  onPress={() => void Share.share({ message: msg.content })}
+                  style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                  hitSlop={4}
+                >
+                  <Text style={{ color: theme.text2, fontSize: 11.5 }}>分享</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => onConvertTask(msg.id)}
+                  style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                  hitSlop={4}
+                >
+                  <Text style={{ color: theme.text2, fontSize: 11.5 }}>转任务</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    const seed = [prevUserText, msg.content].filter(Boolean).join('\n\n').slice(0, 1200);
+                    onConvertAuto(seed);
+                  }}
+                  style={[styles.miniAct, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                  hitSlop={4}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>转自动化</Text>
+                </Pressable>
+              </>
+            )}
+          </View>
         </View>
       )}
     </View>
@@ -193,6 +228,7 @@ function ChatModalInner({
   repos,
   contextRefSuggestion,
   eventTick,
+  streamState,
   onClose,
   onListSessions,
   onGetSession,
@@ -200,6 +236,7 @@ function ChatModalInner({
   onDeleteSession,
   onSendMessage,
   onStopTurn,
+  onRegenerateMessage,
   onSearchRefs,
   onConvertToTask,
   onConvertToAutomation,
@@ -216,6 +253,7 @@ function ChatModalInner({
     onDeleteSession,
     onSendMessage,
     onStopTurn,
+    onRegenerateMessage,
     onSearchRefs,
     onConvertToTask,
   });
@@ -226,6 +264,7 @@ function ChatModalInner({
     onDeleteSession,
     onSendMessage,
     onStopTurn,
+    onRegenerateMessage,
     onSearchRefs,
     onConvertToTask,
   };
@@ -514,6 +553,20 @@ function ChatModalInner({
     [onClose, onJumpToTask],
   );
 
+  const handleRegenerate = useCallback(async (msgId: string) => {
+    const cur = activeIdRef.current;
+    if (!cur || !callbacksRef.current.onRegenerateMessage) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    try {
+      await callbacksRef.current.onRegenerateMessage(cur, msgId);
+      if (mountedRef.current) {
+        await fetchDetailSafe(cur);
+      }
+    } catch (e) {
+      Alert.alert('重新生成失败', e instanceof Error ? e.message : String(e));
+    }
+  }, [fetchDetailSafe]);
+
   const handleConvertAuto = useCallback(
     (seed: string) => {
       onClose();
@@ -723,7 +776,7 @@ function ChatModalInner({
                   <View style={[styles.emptyIcon, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
                     <Ionicons name="sparkles" size={24} color={theme.accent} />
                   </View>
-                  <Text style={[styles.emptyTitle, { color: theme.text1 }]}>星舵助手</Text>
+                  <Text style={[styles.emptyTitle, { color: theme.text1 }]}>{getMobileGreeting()}</Text>
                   <View style={styles.startersWrap}>
                     {STARTER_PROMPTS.map((st, idx) => (
                       <Pressable
@@ -748,18 +801,41 @@ function ChatModalInner({
                       prevUserText={idx > 0 && messages[idx - 1]?.role === 'user' ? messages[idx - 1].content : undefined}
                       repoPath={currentMeta.repoPath}
                       theme={theme}
+                      busy={isRunning || sending}
+                      onRegenerate={onRegenerateMessage ? id => void handleRegenerate(id) : undefined}
                       onConvertTask={id => void handleConvertTask(id)}
                       onConvertAuto={handleConvertAuto}
                     />
                   ))}
-                  {(isRunning || sending) && (
-                    <View style={[styles.thinkingBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
-                      <ActivityIndicator size="small" color={theme.accent} />
-                      <Text style={{ color: theme.text2, fontSize: 12.5 }}>
-                        {sending ? '正在发送…' : '正在思考并整理回复…'}
-                      </Text>
-                    </View>
-                  )}
+                  {(isRunning || sending) && (() => {
+                    const liveText =
+                      (streamState && streamState.sessionId === activeId && streamState.text)
+                        ? streamState.text
+                        : (detail?.session?.id === activeId ? detail.streamingText || '' : '');
+                    const liveEng =
+                      (streamState && streamState.sessionId === activeId && streamState.engine)
+                        ? streamState.engine
+                        : (detail?.session?.id === activeId ? detail.streamingEngine || '' : '');
+                    return (
+                      <View style={{ gap: 8 }}>
+                        {Boolean(liveText) && (
+                          <View style={[styles.bubble, styles.assistantBubble, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                            <MarkdownView content={liveText} theme={theme} baseDir={currentMeta.repoPath || undefined} />
+                          </View>
+                        )}
+                        <View style={[styles.thinkingBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                          <ActivityIndicator size="small" color={theme.accent} />
+                          <Text style={{ color: theme.text2, fontSize: 12.5 }}>
+                            {sending
+                              ? '正在发送…'
+                              : liveText
+                                ? `${liveEng ? liveEng + ' · ' : ''}正在输出…`
+                                : `${liveEng ? liveEng + ' ' : ''}正在思考…`}
+                          </Text>
+                        </View>
+                      </View>
+                    );
+                  })()}
                 </>
               )}
             </ScrollView>

@@ -97,6 +97,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.deleteChatSession":        true,
 	"mobile.sendChatMessage":          true,
 	"mobile.stopChatTurn":             true,
+	"mobile.regenerateChatMessage":    true,
+	"mobile.editAndResendChatMessage": true,
 	"mobile.searchChatRefs":           true,
 	"mobile.convertChatToTask":        true,
 	"mobile.fetchTaskMeta":            true,
@@ -273,7 +275,8 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.testAutomationCallback", "mobile.generateAutomationDraft", "mobile.cancelAutomationDraft",
 		"mobile.listChatSessions", "mobile.getChatSession", "mobile.createChatSession",
 		"mobile.updateChatSession", "mobile.deleteChatSession",
-		"mobile.stopChatTurn", "mobile.searchChatRefs", "mobile.convertChatToTask":
+		"mobile.stopChatTurn", "mobile.regenerateChatMessage", "mobile.editAndResendChatMessage",
+		"mobile.searchChatRefs", "mobile.convertChatToTask":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.sendChatMessage":

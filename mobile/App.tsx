@@ -345,6 +345,7 @@ export default function App() {
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatEventTick, setChatEventTick] = useState(0);
+  const [chatStream, setChatStream] = useState<{ sessionId: string; text: string; engine?: string } | null>(null);
   const [autoSeedPrompt, setAutoSeedPrompt] = useState('');
 
   const [conn, setConn] = useState<ConnectionSnapshot>({ state: 'disconnected' });
@@ -748,7 +749,15 @@ export default function App() {
         }
 
         if (ev.event === 'chat:changed') {
+          setChatStream(null);
           setChatEventTick(t => t + 1);
+          return;
+        }
+        if (ev.event === 'chat:stream') {
+          const p = (ev.payload || {}) as { sessionId?: string; text?: string; engine?: string };
+          if (p.sessionId) {
+            setChatStream({ sessionId: p.sessionId, text: String(p.text || ''), engine: p.engine });
+          }
           return;
         }
 
@@ -2645,6 +2654,7 @@ export default function App() {
                   : null
             }
             eventTick={chatEventTick}
+            streamState={chatStream}
             onClose={() => setChatOpen(false)}
             onListSessions={async () => {
               if (!clientRef.current) return [];
@@ -2674,6 +2684,10 @@ export default function App() {
             onStopTurn={async sessionId => {
               if (!clientRef.current) return;
               await clientRef.current.call('mobile.stopChatTurn', { sessionId }).catch(() => {});
+            }}
+            onRegenerateMessage={async (sessionId, messageId) => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              await clientRef.current.call('mobile.regenerateChatMessage', { sessionId, messageId });
             }}
             onSearchRefs={async query => {
               if (!clientRef.current) return [];

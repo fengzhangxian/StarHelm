@@ -22,15 +22,31 @@ type chatRunState struct {
 	requestID string
 	cancel    context.CancelFunc
 	partial   string
+	engine    string
+	startedAt time.Time
 }
 
-func (r *chatRunState) getPartial() string {
+func (r *chatRunState) setPartial(text, engine string) {
 	if r == nil {
-		return ""
+		return
+	}
+	r.mu.Lock()
+	if text != "" {
+		r.partial = text
+	}
+	if engine != "" {
+		r.engine = engine
+	}
+	r.mu.Unlock()
+}
+
+func (r *chatRunState) snapshot() (string, string) {
+	if r == nil {
+		return "", ""
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.partial
+	return r.partial, r.engine
 }
 
 // ListChatSessions lists all saved freeform AI chat sessions ordered by pinned + recent activity.
@@ -62,18 +78,20 @@ func (s *Scheduler) GetChatSession(ctx context.Context, sessionID string) (*doma
 	}
 	running := false
 	streaming := ""
+	streamingEng := ""
 	if v, ok := s.chatActive.Load(sess.ID); ok {
 		running = true
 		if st, ok2 := v.(*chatRunState); ok2 {
-			streaming = st.getPartial()
+			streaming, streamingEng = st.snapshot()
 		}
 	}
 	sess.Running = running
 	return &domain.ChatSessionDetail{
-		Session:       *sess,
-		Messages:      msgs,
-		Running:       running,
-		StreamingText: streaming,
+		Session:         *sess,
+		Messages:        msgs,
+		Running:         running,
+		StreamingText:   streaming,
+		StreamingEngine: streamingEng,
 	}, nil
 }
 
@@ -345,6 +363,7 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	runState := &chatRunState{
 		requestID: reqID,
 		cancel:    runCancel,
+		startedAt: time.Now(),
 	}
 	// Atomic Swap guarantees a concurrent send cancels the previous turn cleanly with zero double-run race.
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
@@ -371,11 +390,219 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	}, nil
 }
 
+// RegenerateChatMessage removes the target assistant message (and any subsequent turns) and re-runs the preceding user turn.
+func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messageID string) (map[string]any, error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return nil, errors.New("会话 ID 不能为空")
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
+	if err != nil || sess == nil {
+		mu.Unlock()
+		return nil, errors.New("会话不存在")
+	}
+	msgs, err := s.store.ListChatMessages(ctx, sid, 200)
+	if err != nil || len(msgs) == 0 {
+		mu.Unlock()
+		return nil, errors.New("当前会话没有可重新生成的消息")
+	}
+
+	targetIdx := -1
+	if mid := strings.TrimSpace(messageID); mid != "" {
+		for i := range msgs {
+			if msgs[i].ID == mid {
+				targetIdx = i
+				break
+			}
+		}
+	} else {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == "assistant" {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	if targetIdx < 0 {
+		mu.Unlock()
+		return nil, errors.New("未找到要重新生成的回复")
+	}
+
+	userIdx := -1
+	for i := targetIdx - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			userIdx = i
+			break
+		}
+	}
+	if userIdx < 0 {
+		mu.Unlock()
+		return nil, errors.New("未找到对应的提问消息")
+	}
+
+	var delIDs []string
+	var delAttPaths []string
+	for i := userIdx + 1; i < len(msgs); i++ {
+		delIDs = append(delIDs, msgs[i].ID)
+		for _, a := range msgs[i].Attachments {
+			if a.Path != "" {
+				delAttPaths = append(delAttPaths, a.Path)
+			}
+		}
+	}
+	if err := s.store.DeleteChatMessagesByIDs(ctx, sid, delIDs); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	for _, p := range delAttPaths {
+		_ = os.Remove(p)
+	}
+
+	userMsg := msgs[userIdx]
+	sess.MessageCount = userIdx + 1
+	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	reqID := "chatreq_" + uuid.NewString()[:8]
+	runState := &chatRunState{
+		requestID: reqID,
+		cancel:    runCancel,
+		startedAt: time.Now(),
+	}
+	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
+			st.cancel()
+		}
+	}
+	sessCopy := *sess
+	sessCopy.Running = true
+	mu.Unlock()
+
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "regenerate"})
+	go s.executeChatTurn(runCtx, runState, sessCopy, userMsg)
+
+	return map[string]any{
+		"session":     sessCopy,
+		"userMessage": userMsg,
+		"requestId":   reqID,
+	}, nil
+}
+
+// EditAndResendChatMessage updates a user message, truncates all subsequent turns, and launches a fresh AI reply.
+func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, messageID, newContent string) (map[string]any, error) {
+	sid := strings.TrimSpace(sessionID)
+	mid := strings.TrimSpace(messageID)
+	text := strings.TrimSpace(newContent)
+	if sid == "" || mid == "" {
+		return nil, errors.New("会话 ID 和消息 ID 不能为空")
+	}
+	if text == "" {
+		return nil, errors.New("修改后的内容不能为空")
+	}
+
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
+	if err != nil || sess == nil {
+		mu.Unlock()
+		return nil, errors.New("会话不存在")
+	}
+	msgs, err := s.store.ListChatMessages(ctx, sid, 200)
+	if err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	targetIdx := -1
+	for i := range msgs {
+		if msgs[i].ID == mid && msgs[i].Role == "user" {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		mu.Unlock()
+		return nil, errors.New("未找到要编辑的提问消息")
+	}
+
+	var delIDs []string
+	var delAttPaths []string
+	for i := targetIdx + 1; i < len(msgs); i++ {
+		delIDs = append(delIDs, msgs[i].ID)
+		for _, a := range msgs[i].Attachments {
+			if a.Path != "" {
+				delAttPaths = append(delAttPaths, a.Path)
+			}
+		}
+	}
+	if len(delIDs) > 0 {
+		if err := s.store.DeleteChatMessagesByIDs(ctx, sid, delIDs); err != nil {
+			mu.Unlock()
+			return nil, err
+		}
+		for _, p := range delAttPaths {
+			_ = os.Remove(p)
+		}
+	}
+
+	userMsg := msgs[targetIdx]
+	userMsg.Content = text
+	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	sess.MessageCount = targetIdx + 1
+	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	reqID := "chatreq_" + uuid.NewString()[:8]
+	runState := &chatRunState{
+		requestID: reqID,
+		cancel:    runCancel,
+		startedAt: time.Now(),
+	}
+	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
+			st.cancel()
+		}
+	}
+	sessCopy := *sess
+	sessCopy.Running = true
+	mu.Unlock()
+
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "edited"})
+	go s.executeChatTurn(runCtx, runState, sessCopy, userMsg)
+
+	return map[string]any{
+		"session":     sessCopy,
+		"userMessage": userMsg,
+		"requestId":   reqID,
+	}, nil
+}
+
 func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState, sess domain.ChatSession, userMsg domain.ChatMessage) {
 	defer func() {
 		s.chatActive.CompareAndDelete(sess.ID, runState)
 		runState.cancel()
 	}()
+
+	startedAt := runState.startedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
 
 	cfg, _ := s.store.LoadSettings(ctx)
 	stations := s.intelSnapshotStations()
@@ -396,6 +623,38 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		workDir = extraDirs[0]
 	}
 
+	var emitMu sync.Mutex
+	var lastStreamEmit time.Time
+	var emittedFirstText bool
+	emitStream := func(partial, engine string, force bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		runState.setPartial(partial, engine)
+		emitMu.Lock()
+		now := time.Now()
+		isFirstText := partial != "" && !emittedFirstText
+		if !force && !isFirstText && now.Sub(lastStreamEmit) < 65*time.Millisecond {
+			emitMu.Unlock()
+			return
+		}
+		if partial != "" {
+			emittedFirstText = true
+			lastStreamEmit = now
+		}
+		emitMu.Unlock()
+		// Cap WS stream frame payload cleanly so long replies never exceed transport limits.
+		wireText := partial
+		if len(wireText) > 48*1024 {
+			wireText = wireText[:48*1024]
+		}
+		s.emit("chat:stream", map[string]any{
+			"sessionId": sess.ID,
+			"text":      wireText,
+			"engine":    engine,
+		})
+	}
+
 	opts := sources.HelperAIOptions{
 		PreferredEngine:    preferred,
 		SubAgent:           sess.SubAgent,
@@ -411,11 +670,52 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		AllowReadOnlyTools: allowReadTools,
 		AddDirs:            extraDirs,
 		ImagePaths:         imagePaths,
+		OnStatus: func(eng string) {
+			emitStream("", eng, true)
+		},
+		OnChunk: func(partial, eng string) {
+			emitStream(partial, eng, false)
+		},
 	}
 
 	reply, engine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, opts)
+	elapsedMs := time.Since(startedAt).Milliseconds()
+
 	if ctx.Err() != nil {
-		s.chatActive.CompareAndDelete(sess.ID, runState)
+		// If user clicked Stop after partial tokens already streamed, preserve the partial reply cleanly!
+		partial, partialEng := runState.snapshot()
+		partial = strings.TrimSpace(partial)
+		if partial != "" {
+			persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			mu := s.chatSessionLock(sess.ID)
+			mu.Lock()
+			if cur, ok := s.chatActive.Load(sess.ID); !ok || cur == runState {
+				if freshSess, err := s.store.GetChatSession(persistCtx, sess.ID); err == nil && freshSess != nil {
+					now := time.Now().UTC()
+					stoppedMsg := domain.ChatMessage{
+						ID:         "cmsg_" + uuid.NewString()[:8],
+						SessionID:  sess.ID,
+						Role:       "assistant",
+						Content:    partial,
+						Engine:     partialEng,
+						DurationMs: elapsedMs,
+						Stopped:    true,
+						CreatedAt:  now,
+					}
+					if err := s.store.SaveChatMessage(persistCtx, stoppedMsg); err == nil {
+						freshSess.MessageCount++
+						freshSess.LastPreview = truncateChatPreview(partial, nil)
+						freshSess.UpdatedAt = now
+						_, _ = s.store.UpdateChatSessionIfExists(persistCtx, *freshSess)
+					}
+				}
+			}
+			s.chatActive.CompareAndDelete(sess.ID, runState)
+			mu.Unlock()
+			persistCancel()
+		} else {
+			s.chatActive.CompareAndDelete(sess.ID, runState)
+		}
 		if liveSess, _ := s.store.GetChatSession(context.Background(), sess.ID); liveSess != nil {
 			s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "stopped"})
 		}
@@ -450,22 +750,24 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 			errTxt = aiErr.Error()
 		}
 		assistantMsg = domain.ChatMessage{
-			ID:        "cmsg_" + uuid.NewString()[:8],
-			SessionID: sess.ID,
-			Role:      "assistant",
-			Content:   "",
-			Engine:    engine,
-			Error:     errTxt,
-			CreatedAt: now,
+			ID:         "cmsg_" + uuid.NewString()[:8],
+			SessionID:  sess.ID,
+			Role:       "assistant",
+			Content:    "",
+			Engine:     engine,
+			DurationMs: elapsedMs,
+			Error:      errTxt,
+			CreatedAt:  now,
 		}
 	} else {
 		assistantMsg = domain.ChatMessage{
-			ID:        "cmsg_" + uuid.NewString()[:8],
-			SessionID: sess.ID,
-			Role:      "assistant",
-			Content:   strings.TrimSpace(reply),
-			Engine:    engine,
-			CreatedAt: now,
+			ID:         "cmsg_" + uuid.NewString()[:8],
+			SessionID:  sess.ID,
+			Role:       "assistant",
+			Content:    strings.TrimSpace(reply),
+			Engine:     engine,
+			DurationMs: elapsedMs,
+			CreatedAt:  now,
 		}
 	}
 

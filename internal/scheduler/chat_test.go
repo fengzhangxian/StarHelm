@@ -2,7 +2,12 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,5 +121,173 @@ func TestChatSessionCRUDRefsAndConvertToTask(t *testing.T) {
 	msgsAfter, _ := st.ListChatMessages(ctx, sess.ID, 50)
 	if len(msgsAfter) != 0 {
 		t.Fatalf("expected messages deleted on session delete, got %d", len(msgsAfter))
+	}
+}
+
+func TestChatStreamingRegenerateEditAndStopPartial(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var mu sync.Mutex
+	turnCount := 0
+	var holdStream chan struct{}
+	mockSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		turnCount++
+		curTurn := turnCount
+		hold := holdStream
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{"你好，", fmt.Sprintf("这是第 %d 轮", curTurn), "流式回复。"}
+		for i, ch := range chunks {
+			payload, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{"content": ch}}},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if i == 0 && hold != nil {
+				select {
+				case <-hold:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer mockSSE.Close()
+
+	ctx := context.Background()
+	cfg, _ := st.LoadSettings(ctx)
+	cfg.CloudAIProtocol = "openai"
+	cfg.CloudAIBaseURL = mockSSE.URL + "/v1"
+	cfg.CloudAIAPIKey = "sk-stream-test"
+	cfg.CloudAIModel = "gpt-4o-mini"
+	if err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	var evMu sync.Mutex
+	var streamEvents []string
+	var changedKinds []string
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(ev string, payload any) {
+		evMu.Lock()
+		defer evMu.Unlock()
+		mp, _ := payload.(map[string]any)
+		if ev == "chat:stream" {
+			if txt, _ := mp["text"].(string); txt != "" {
+				streamEvents = append(streamEvents, txt)
+			}
+		} else if ev == "chat:changed" {
+			if k, _ := mp["kind"].(string); k != "" {
+				changedKinds = append(changedKinds, k)
+			}
+		}
+	})
+
+	// 1. Send message -> verify live SSE streaming chunks + DurationMs populated
+	res, err := sched.SendChatMessage(ctx, domain.SendChatMessageRequest{
+		Content:   "测试流式回复",
+		StationID: domain.StationCloudAI,
+	})
+	if err != nil {
+		t.Fatalf("SendChatMessage: %v", err)
+	}
+	sess := res["session"].(domain.ChatSession)
+	deadline := time.Now().Add(5 * time.Second)
+	var det *domain.ChatSessionDetail
+	for time.Now().Before(deadline) {
+		det, _ = sched.GetChatSession(ctx, sess.ID)
+		if det != nil && !det.Running && len(det.Messages) == 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if det == nil || len(det.Messages) != 2 || !strings.Contains(det.Messages[1].Content, "第 1 轮流式回复") {
+		t.Fatalf("expected streamed assistant reply, got: %+v", det)
+	}
+	evMu.Lock()
+	gotStreams := len(streamEvents)
+	evMu.Unlock()
+	if gotStreams == 0 {
+		t.Fatalf("expected live chat:stream events during SSE reply, got 0")
+	}
+
+	// 2. Regenerate -> replaces assistant reply cleanly
+	astID := det.Messages[1].ID
+	if _, err := sched.RegenerateChatMessage(ctx, sess.ID, astID); err != nil {
+		t.Fatalf("RegenerateChatMessage: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		det, _ = sched.GetChatSession(ctx, sess.ID)
+		if det != nil && !det.Running && len(det.Messages) == 2 && det.Messages[1].ID != astID {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if det == nil || len(det.Messages) != 2 || !strings.Contains(det.Messages[1].Content, "第 2 轮流式回复") {
+		t.Fatalf("expected regenerated reply from turn 2, got: %+v", det)
+	}
+
+	// 3. Edit & Resend -> updates user message & generates fresh reply
+	userID := det.Messages[0].ID
+	if _, err := sched.EditAndResendChatMessage(ctx, sess.ID, userID, "修改后的问题"); err != nil {
+		t.Fatalf("EditAndResendChatMessage: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		det, _ = sched.GetChatSession(ctx, sess.ID)
+		if det != nil && !det.Running && len(det.Messages) == 2 && strings.Contains(det.Messages[1].Content, "第 3 轮") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if det == nil || det.Messages[0].Content != "修改后的问题" || !strings.Contains(det.Messages[1].Content, "第 3 轮") {
+		t.Fatalf("expected edited user message + turn 3 reply, got: %+v", det)
+	}
+
+	// 4. Mid-stream Stop -> preserves already-streamed partial reply with Stopped=true!
+	mu.Lock()
+	holdStream = make(chan struct{})
+	mu.Unlock()
+	if _, err := sched.SendChatMessage(ctx, domain.SendChatMessageRequest{
+		SessionID: sess.ID,
+		Content:   "触发中途停止",
+		StationID: domain.StationCloudAI,
+	}); err != nil {
+		t.Fatalf("SendChatMessage stop test: %v", err)
+	}
+	// Wait until first chunk streams in
+	waitPartial := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitPartial) {
+		d2, _ := sched.GetChatSession(ctx, sess.ID)
+		if d2 != nil && strings.Contains(d2.StreamingText, "你好") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	sched.StopChatTurn(sess.ID)
+	waitSaved := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitSaved) {
+		det, _ = sched.GetChatSession(ctx, sess.ID)
+		if det != nil && !det.Running && len(det.Messages) == 4 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if det == nil || len(det.Messages) != 4 || !det.Messages[3].Stopped || !strings.Contains(det.Messages[3].Content, "你好") {
+		t.Fatalf("expected partial streamed reply preserved with Stopped=true, got: %+v", det)
 	}
 }

@@ -1980,6 +1980,11 @@
     getSelectedItem() {
       return S.items.find(i => i.id === S.selectedId) || null;
     },
+    selectItem(id) {
+      if (!id) return;
+      S.selectedId = id;
+      if (isPanelActive()) renderPanel(C().$('#mainStage'), C().ui?.snap, false);
+    },
     renderSettingsTab,
     captureSettingsTab,
   };

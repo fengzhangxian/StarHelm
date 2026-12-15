@@ -30081,6 +30081,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       window.StarHelmChat?.onBackendEvent?.(payload);
       return;
     }
+    if (event === 'chat:stream') {
+      window.StarHelmChat?.onStreamEvent?.(payload);
+      return;
+    }
     if (event === 'codereview:changed') {
       window.StarHelmCodeReview?.onBackendEvent?.(payload);
       return;

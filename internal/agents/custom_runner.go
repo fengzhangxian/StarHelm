@@ -1452,6 +1452,9 @@ func callOpenAITurn(ctx context.Context, cli *http.Client, cfg domain.CustomAgen
 		d := chunk.Choices[0].Delta
 		if d.Content != "" {
 			textBuf.WriteString(d.Content)
+			if cb := streamTextCallbackFromCtx(ctx); cb != nil {
+				cb(textBuf.String())
+			}
 			if onBeat != nil {
 				onBeat()
 			}
@@ -1704,6 +1707,9 @@ func callAnthropicTurn(ctx context.Context, cli *http.Client, cfg domain.CustomA
 			case "text_delta":
 				if t := strFromAny(delta["text"]); t != "" {
 					textBuf.WriteString(t)
+					if cb := streamTextCallbackFromCtx(ctx); cb != nil {
+						cb(textBuf.String())
+					}
 					if onBeat != nil {
 						onBeat()
 					}
@@ -1794,6 +1800,24 @@ func asFloat(v any) float64 {
 func strFromAny(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+type streamTextCallbackKey struct{}
+
+// WithStreamTextCallback attaches an optional live partial-text callback to ctx for SSE streaming callers.
+func WithStreamTextCallback(ctx context.Context, fn func(partial string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamTextCallbackKey{}, fn)
+}
+
+func streamTextCallbackFromCtx(ctx context.Context) func(partial string) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(streamTextCallbackKey{}).(func(string))
+	return fn
 }
 
 // RunCustomAgentSingleTurn executes a lightweight tool-free single-turn completion against any CustomAgentConfig

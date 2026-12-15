@@ -119,8 +119,10 @@ type HelperAIOptions struct {
 	WorkDir            string   // optional working directory for read-only codebase inspection
 	AllowReadOnlyTools bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
 	AddDirs            []string // optional extra read-only directories (e.g. task attachments or extra repos)
-	ImagePaths         []string // optional local image files attached directly to engines that support native image flags (e.g. Codex -i)
-	Effort             string   // optional CLI reasoning effort ("low" | "medium" | "high")
+	ImagePaths         []string                        // optional local image files attached directly to engines that support native image flags (e.g. Codex -i)
+	Effort             string                          // optional CLI reasoning effort ("low" | "medium" | "high")
+	OnStatus           func(engine string)             // optional callback invoked when a candidate engine starts
+	OnChunk            func(partial string, eng string) // optional live partial-text streaming callback
 }
 
 // RunUnifiedHelperAI dispatches a lightweight AI helper prompt to ANY configured StarHelm station:
@@ -524,6 +526,15 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			cCtx, cancel = context.WithCancel(ctx)
 		} else {
 			cCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		if opts.OnStatus != nil {
+			opts.OnStatus(cand.name)
+		}
+		if opts.OnChunk != nil {
+			engName := cand.name
+			cCtx = agents.WithStreamTextCallback(cCtx, func(partial string) {
+				opts.OnChunk(partial, engName)
+			})
 		}
 		out, err := cand.run(cCtx)
 		perCandTimedOut := !opts.NoTimeout && ctx.Err() == nil && cCtx.Err() == context.DeadlineExceeded
