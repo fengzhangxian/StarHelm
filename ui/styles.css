@@ -5430,7 +5430,7 @@ body.has-open-dock .sel-act-pop { display: none !important; }
 .mention-btn:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .mention-popover {
   display: none; position: fixed;
-  width: min(320px, calc(100vw - 24px)); max-height: 256px; overflow: hidden;
+  width: min(420px, calc(100vw - 24px)); max-height: 256px; overflow: hidden;
   flex-direction: column; border-radius: 9px;
   border: 1px solid var(--line-hi); background: var(--surf-modal);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42); z-index: 170;

@@ -43,6 +43,14 @@ func EnsureHiddenDesktop() (string, bool) {
 	return "", false
 }
 
+// HiddenDesktopHandle returns the Win32 HDESK handle for StarHelmHeadless (if created).
+func HiddenDesktopHandle() (uintptr, bool) {
+	if ensureHiddenDesktop() && hiddenDesktopHandle != 0 {
+		return hiddenDesktopHandle, true
+	}
+	return 0, false
+}
+
 // RunHiddenCombinedOutput executes a command inside the invisible Win32 desktop ("StarHelmHeadless")
 // and returns combined stdout+stderr output (matching exec.Cmd.CombinedOutput semantics).
 func RunHiddenCombinedOutput(ctx context.Context, exe string, args []string, dir string, env []string) ([]byte, error) {

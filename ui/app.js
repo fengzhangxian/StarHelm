@@ -11103,7 +11103,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeTermSlashMenu();
       return;
     }
-    const r = inp.getBoundingClientRect();
+    const anchor = inp.closest('.term-prompt-box, .composer-box, .inbox-quick-composer, .chat-input-box') || inp;
+    const r = anchor.getBoundingClientRect();
     if (!r || (!r.width && !r.height) || r.bottom < 0 || r.top > window.innerHeight) {
       closeTermSlashMenu();
       return;
@@ -12363,11 +12364,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
   function positionMentionMenu(menu) {
     const root = getActiveCommentRoot();
-    const anchor = root.querySelector('#taskCommentInput') || root.querySelector('#taskCommentWysiwyg') || root.querySelector('.comment-composer-wrap');
+    const anchor = root.querySelector('.comment-composer-wrap') || root.querySelector('#taskCommentInput') || root.querySelector('#taskCommentWysiwyg');
     if (!menu || !anchor || !anchor.isConnected) { closeMentionMenu(); return; }
     const r = anchor.getBoundingClientRect();
     if (!r || (!r.width && !r.height)) { closeMentionMenu(); return; }
-    const w = Math.min(320, Math.max(240, window.innerWidth - 24));
+    const w = Math.max(240, Math.min(r.width, window.innerWidth - 24));
     const left = Math.max(12, Math.min(r.left, window.innerWidth - w - 12));
     const spaceAbove = r.top - 12;
     const spaceBelow = window.innerHeight - r.bottom - 12;

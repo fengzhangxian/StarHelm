@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +29,10 @@ var (
 	procInitializeProcThreadAttributeList = kernel32.NewProc("InitializeProcThreadAttributeList")
 	procUpdateProcThreadAttribute         = kernel32.NewProc("UpdateProcThreadAttribute")
 	procDeleteProcThreadAttributeList     = kernel32.NewProc("DeleteProcThreadAttributeList")
+	user32                                = syscall.NewLazyDLL("user32.dll")
+	procGetThreadDesktop                  = user32.NewProc("GetThreadDesktop")
+	procSetThreadDesktop                  = user32.NewProc("SetThreadDesktop")
+	procGetCurrentThreadId                = kernel32.NewProc("GetCurrentThreadId")
 )
 
 const (
@@ -71,14 +76,37 @@ func startPlatform(o Options) (Process, error) {
 		return nil, fmt.Errorf("pty: create output pipe: %w", err)
 	}
 
+	// Temporarily bind this OS thread to StarHelmHeadless while calling CreatePseudoConsole so even
+	// Windows' internal conhost.exe backing the ConPTY starts inside the invisible desktop (zero flash).
 	var console uintptr
-	hr, _, _ := procCreatePseudoConsole.Call(
-		packCoord(o.Cols, o.Rows),
-		uintptr(inR),
-		uintptr(outW),
-		0,
-		uintptr(unsafe.Pointer(&console)),
-	)
+	var hr uintptr
+	func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		var origDesk uintptr
+		switched := false
+		if hDesk, ok := sysutil.HiddenDesktopHandle(); ok && procGetThreadDesktop.Find() == nil && procSetThreadDesktop.Find() == nil && procGetCurrentThreadId.Find() == nil {
+			tid, _, _ := procGetCurrentThreadId.Call()
+			if tid != 0 {
+				origDesk, _, _ = procGetThreadDesktop.Call(tid)
+				if origDesk != 0 && origDesk != hDesk {
+					if r, _, _ := procSetThreadDesktop.Call(hDesk); r != 0 {
+						switched = true
+					}
+				}
+			}
+		}
+		if switched {
+			defer func() { _, _, _ = procSetThreadDesktop.Call(origDesk) }()
+		}
+		hr, _, _ = procCreatePseudoConsole.Call(
+			packCoord(o.Cols, o.Rows),
+			uintptr(inR),
+			uintptr(outW),
+			0,
+			uintptr(unsafe.Pointer(&console)),
+		)
+	}()
 	_ = syscall.CloseHandle(inR)
 	_ = syscall.CloseHandle(outW)
 	if hr != 0 {

@@ -409,13 +409,13 @@
 /* Refined Empty Welcome Canvas */
 .chat-empty-state {
   margin: auto;
-  max-width: 600px;
+  max-width: 820px;
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 18px;
-  padding: 32px 16px;
+  padding: 32px 0;
 }
 
 .chat-empty-logo {
@@ -1444,14 +1444,15 @@
   background: rgba(239, 68, 68, 0.12);
 }
 
-/* @ Reference Autocomplete Popover */
+/* @ Reference & / Slash Autocomplete Popover (aligned 1:1 with composer width) */
 .chat-ref-pop {
   position: absolute;
   left: 0;
-  right: auto;
+  right: 0;
   bottom: calc(100% + 8px);
-  width: min(540px, 100%);
-  max-height: 270px;
+  width: 100%;
+  box-sizing: border-box;
+  max-height: 280px;
   overflow-y: auto;
   border-radius: 12px;
   border: 1px solid var(--line-hi);
