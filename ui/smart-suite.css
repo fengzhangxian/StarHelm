@@ -2822,9 +2822,16 @@ body.has-open-modal .activity-pop {
   color: #f87171;
   font-weight: 600;
   flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(248, 113, 113, 0.36);
+  background: rgba(248, 113, 113, 0.08);
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .sm-rel-text-btn.is-danger:hover {
-  color: #fca5a5;
+  color: #fecaca;
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.54);
 }
 
 .sm-rel-scope {
@@ -3085,16 +3092,65 @@ body.has-open-modal .activity-pop {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   min-height: 24px;
+  flex-wrap: wrap;
 }
 
 .sm-rel-card-title-row {
   display: flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
-  flex: 1;
+  min-width: 180px;
+  flex: 1 1 260px;
+}
+
+/* Porcelain Light high-contrast Release Center overrides */
+[data-mode="light"] .sm-rel-blocked-msg { color: #b91c1c; }
+[data-mode="light"] .sm-rel-fpill.is-warn,
+[data-mode="light"] .sm-rel-pill.is-warn,
+[data-mode="light"] .sm-rel-inline-warn { color: #92400e; }
+[data-mode="light"] .sm-rel-pipe-step.is-done,
+[data-mode="light"] .sm-rel-vcheck-ev,
+[data-mode="light"] .sm-rel-pill.is-ok { color: #047857; }
+[data-mode="light"] .sm-rel-spec-k.is-sql { color: #c2410c; }
+[data-mode="light"] .sm-rel-text-btn.is-danger,
+[data-mode="light"] .sm-rel-pill.is-danger { color: #b91c1c; }
+[data-mode="light"] .sm-rel-text-btn.is-danger {
+  border-color: rgba(185, 28, 28, 0.34);
+  background: rgba(239, 68, 68, 0.06);
+}
+[data-mode="light"] .sm-rel-text-btn.is-danger:hover {
+  color: #991b1b;
+  background: rgba(239, 68, 68, 0.12);
+}
+[data-mode="light"] .sm-rel-sha { color: #475569; }
+[data-mode="light"] .sm-rel-pipe-step {
+  color: #475569;
+  background: rgba(15, 23, 42, 0.055);
+}
+[data-mode="light"] .sm-rel-pipe-step.is-active {
+  color: #1e3a8a;
+  background: rgba(37, 99, 235, 0.14);
+}
+[data-mode="light"] .sm-rel-pipe-step.is-skipped {
+  color: #526075;
+  background: rgba(15, 23, 42, 0.05);
+}
+[data-mode="light"] .sm-rel-pipe-arrow { color: #64748b; opacity: 0.85; }
+@media (max-width: 1180px) {
+  .sm-rel-pipe-row {
+    gap: 6px 10px;
+  }
+  .sm-rel-pipe-r {
+    width: 100%;
+    justify-content: flex-end;
+    padding-top: 2px;
+  }
+}
+@media (max-width: 1120px) {
+  .sm-rel-header-r { flex-wrap: wrap !important; }
+  .sm-rel-search { flex: 1 1 160px; min-width: 140px; }
 }
 
 .sm-rel-card-right {
@@ -4106,7 +4162,9 @@ body.has-open-modal .activity-pop {
   background: rgba(239, 68, 68, 0.1);
   border: 1px solid rgba(239, 68, 68, 0.32);
   color: #fca5a5;
+  font-family: var(--font-sans);
   font-size: 12px;
+  line-height: 1.55;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -4190,11 +4248,13 @@ body.has-open-modal .activity-pop {
 .sm-rel-ana-ul {
   margin: 0;
   padding-left: 20px;
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.58;
   color: var(--text-2);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
 .sm-rel-ana-md-bar {
@@ -4708,6 +4768,12 @@ body.has-open-modal .activity-pop {
   background: rgba(52, 211, 153, 0.12);
 }
 .sm-rel-pipe-step.is-done .sm-rel-pipe-dot { opacity: 1; }
+.sm-rel-pipe-step.is-skipped {
+  color: var(--text-3);
+  background: rgba(148, 163, 184, 0.10);
+  border: 1px dashed rgba(148, 163, 184, 0.28);
+}
+.sm-rel-pipe-step.is-skipped .sm-rel-pipe-dot { opacity: 0.55; }
 .sm-rel-pipe-step.is-active {
   color: var(--text-1);
   font-weight: 600;
@@ -6154,7 +6220,7 @@ body.has-open-modal .activity-pop {
   opacity: 0.78;
 }
 .sm-swb-right-ft {
-  padding: 10px 16px;
+  padding: 9px 14px;
   border-top: 1px solid var(--line);
   display: flex;
   align-items: center;
@@ -6163,6 +6229,10 @@ body.has-open-modal .activity-pop {
   flex-wrap: wrap;
   flex-shrink: 0;
   background: var(--surf-panel);
+}
+.sm-swb-right-ft .btn {
+  padding-left: 10px;
+  padding-right: 10px;
 }
 .sm-swb-progress-card {
   padding: 14px 16px;
@@ -6291,12 +6361,6 @@ body.has-open-modal .activity-pop {
 }
 .sm-swb-compact-orig-btn {
   display: none;
-}
-}
-.sm-split-yx-stats {
-  color: var(--text-2);
-  font-size: 11.5px;
-  white-space: nowrap;
 }
 .sm-split-defaults-bar {
   display: flex;

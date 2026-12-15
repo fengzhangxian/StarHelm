@@ -117,8 +117,20 @@ export const TRIGGER_REASON_LABEL: Record<string, string> = {
   daily: '每天定时',
   weekly: '每周定时',
   manual: '手动触发',
+  manual_test: '回调测试',
   event: '事件触发',
+  'event:task_completed': '任务完成事件',
+  'event:task_failed': '任务失败事件',
 };
+
+export function formatAutoDuration(sec?: number): string {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s <= 0) return '';
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem ? `${m}分${rem}秒` : `${m}分`;
+}
 
 export interface SchedulePreviewResult {
   ok: boolean;

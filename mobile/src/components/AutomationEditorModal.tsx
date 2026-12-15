@@ -370,7 +370,7 @@ function AutomationEditorModalInner({
 
   const handleDelete = () => {
     if (!draft.id || deleting || !online) return;
-    Alert.alert('确认删除规则', `删除「${draft.name || '该自动化规则'}」后将停止调度，历史记录不受影响。`, [
+    Alert.alert('确认删除规则', `删除「${draft.name || '该自动化规则'}」后将停止调度并清理关联执行历史。`, [
       { text: '取消', style: 'cancel' },
       {
         text: '删除规则',
@@ -396,13 +396,21 @@ function AutomationEditorModalInner({
     const copy = cloneAutomationRule(draft);
     setDraft(copy);
     setBaselineSig('');
+    setPromptMode('edit');
+    resetAIState(false);
   };
 
   const handleRunNow = async () => {
     if (!draft.id || running || !online) return;
     setRunning(true);
     try {
-      await onRunNow(draft.id);
+      let targetId = draft.id;
+      if (isDirty) {
+        const saved = await onSave(draft);
+        setBaselineSig(normalizeRuleForCompare(saved));
+        targetId = saved.id || draft.id;
+      }
+      await onRunNow(targetId);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       onClose();
     } catch (e) {

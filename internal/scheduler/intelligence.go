@@ -363,10 +363,8 @@ func (s *Scheduler) AnalyzeTaskPreflight(ctx context.Context, taskID, repoPath s
 	}
 
 	effRepo := strings.TrimSpace(repoPath)
-	suggestedRepo := ""
-	suggestedBranch := ""
+	suggestedRepo, suggestedBranch := intelSuggestRepoAndBranch(*task, cfg, allTasks)
 	if effRepo == "" {
-		suggestedRepo, suggestedBranch = intelSuggestRepoAndBranch(*task, cfg, allTasks)
 		effRepo = suggestedRepo
 	}
 	effBranch := strings.TrimSpace(task.BranchName)
@@ -5507,8 +5505,15 @@ func intelHeuristicClarification(task domain.Task, opts domain.SplitProposalOpti
 	desc := strings.TrimSpace(task.Description)
 	notes := strings.TrimSpace(task.ExtraNotes)
 	owner := intelFallbackStr(strings.TrimSpace(task.SourceRequester), "需求提出人")
+	hasResolvedClar := false
+	for _, c := range opts.Clarifications {
+		if c.Resolved || strings.TrimSpace(c.Answer) != "" {
+			hasResolvedClar = true
+			break
+		}
+	}
 	var items []domain.SplitClarificationItem
-	if len([]rune(desc)) < 24 && len([]rune(notes)) < 24 && len(task.Comments) == 0 {
+	if !hasResolvedClar && len([]rune(desc)) < 24 && len([]rune(notes)) < 24 && len(task.Comments) == 0 {
 		items = append(items, domain.SplitClarificationItem{
 			ID:                "clr_1",
 			Severity:          "blocking",

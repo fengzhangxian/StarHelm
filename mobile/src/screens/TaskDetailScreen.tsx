@@ -87,7 +87,7 @@ interface TaskDetailScreenProps {
   onAbortTask: () => void;
   onWithdrawQueued: () => void;
   onCloseTask: () => void;
-  onSendMessage: (text: string, mode: 'steer' | 'queue', image: PickedImageAttachment | null) => Promise<void>;
+  onSendMessage: (text: string, mode: 'steer' | 'queue', image: PickedImageAttachment | null) => Promise<boolean | void>;
   taskMeta?: TaskRemoteMeta | null;
   loadingMeta?: boolean;
   currentUserId?: string;
@@ -426,12 +426,13 @@ export function TaskDetailScreen({
   const hasAttachmentsOrMedia = (task.attachments?.length || 0) + shelfSourceMedia.length > 0;
 
   const stickBottomAfterSendRef = useRef(false);
+  const nearBottomRef = useRef(true);
   const prevStepsLenRef = useRef((task.steps || []).length);
 
   useEffect(() => {
     const curLen = (task.steps || []).length;
     if (activeTab === 'agent' && curLen > prevStepsLenRef.current) {
-      const shouldScroll = stickBottomAfterSendRef.current || isRunning;
+      const shouldScroll = stickBottomAfterSendRef.current || (isRunning && nearBottomRef.current);
       if (shouldScroll) {
         stickBottomAfterSendRef.current = false;
         requestAnimationFrame(() => {
@@ -451,13 +452,20 @@ export function TaskDetailScreen({
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     // Switch directly to the Agent Output tab and scroll to bottom so the user sees their sent message immediately
     stickBottomAfterSendRef.current = true;
+    nearBottomRef.current = true;
     if (activeTab !== 'agent') {
       setActiveTab('agent');
     }
     setTimeout(() => {
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 90);
-    await onSendMessage(text, isRunning ? sendMode : 'steer', img);
+    const ok = await onSendMessage(text, isRunning ? sendMode : 'steer', img);
+    if (ok === false) {
+      setInput(text);
+      if (img) setImage(img);
+      stickBottomAfterSendRef.current = false;
+      return;
+    }
     setTimeout(() => {
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 120);
@@ -1940,8 +1948,8 @@ export function TaskDetailScreen({
         </ScrollView>
       </View>
 
-      {/* Floating Liquid Glass Composer (hidden on Comments tab to avoid dual competing inputs) */}
-      {activeTab !== 'comments' && (
+      {/* Floating Liquid Glass Composer (hidden on Comments tab or terminal done/cancelled tasks) */}
+      {activeTab !== 'comments' && task.st !== 'done' && task.st !== 'cancelled' && (
       <View style={[styles.composerWrap, { borderTopColor: theme.border }]}>
         <GlassSurface theme={theme} strong radius={RADIUS.xl}>
           <View style={styles.composer}>

@@ -401,10 +401,179 @@ __es.onmessage = (e) => {
 		w.WriteHeader(http.StatusOK)
 	})
 
+	mux.HandleFunc("/e2e/seed-four-pillars", func(w http.ResponseWriter, r *http.Request) {
+		now := time.Now().UTC()
+		// 1. Tasks across Inbox / Running / Review / Done + Release Center staged tasks & active deploy pipeline
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_fp_inbox", Source: domain.SourceYunxiao, ExternalID: "WTFP-3101",
+			SourceLabel: "云效 · WTFP-3101", SourceProject: "核心平台", SourceRequester: "张明",
+			Title: "订单部分退款支持按比例回滚会员积分并导出明细",
+			Description: "### 业务背景\n用户发起部分退款后，需按实退金额比例回滚已发放的会员积分，并在后台导出对账明细 CSV。\n\n- 涉及接口：`/api/v1/orders/refund`、`/api/v1/points/rollback`\n- 需确认边界：积分不足时是否允许扣为负数，以及导出最大行数上限。",
+			Priority: 1, DueAt: now.Format("2006-01-02"),
+			Status: domain.StatusInbox, CreatedAt: now.Add(-3 * time.Hour), UpdatedAt: now.Add(-2 * time.Minute),
+		})
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_fp_review", Source: domain.SourceYunxiao, ExternalID: "WTFP-3102",
+			SourceLabel: "云效 · WTFP-3102", SourceProject: "核心平台", SourceRequester: "李雪",
+			Title: "优化商品检索分页 SQL 联合索引并补齐单元测试",
+			Description: "排查列表查询慢 SQL 并新增联合索引与单测覆盖。",
+			RepoPath: `D:\repos\order-service`, RepoLabel: "order-service",
+			StationID: domain.StationCloudAI,
+			Status: domain.StatusReview, Phase: "待验收",
+			Summary: "已补充 `idx_item_cat_status` 联合索引并优化分页查询，P95 延迟从 1.2s 降至 68ms，新增 6 条单测全部通过。",
+			WritebackDraft: "已完成索引优化与分页查询改造，测试环境验证通过，P95 降至 68ms。",
+			Files: []domain.FileChange{
+				{Path: "internal/repo/item_query.go", Add: "+42", Del: "-11"},
+				{Path: "migrations/20261216_item_idx.sql", Add: "+5", Del: "-0"},
+			},
+			Steps: []domain.StepEvent{
+				{ID: 1, TaskID: "tsk_fp_review", Kind: "OUT", Title: "分析慢查询执行计划", Raw: "定位到 `ORDER BY hot_score DESC` 未命中组合索引，导致 140 万行全表扫描。", Timestamp: "10:12", CreatedAt: now.Add(-12 * time.Minute)},
+				{ID: 2, TaskID: "tsk_fp_review", Kind: "OUT", Title: "完成索引与单测", Raw: "已补充在线 DDL 与分页边界单测，全部通过。", Timestamp: "10:21", CreatedAt: now.Add(-3 * time.Minute)},
+			},
+			CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-3 * time.Minute),
+		})
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_fp_running", Source: domain.SourceLocal, ExternalID: "fp_run_1",
+			SourceLabel: "本地", Title: "排查网关弱网下长连接重试雪崩问题",
+			Description: "复现断网重连日志并补充指数退避上限。",
+			RepoPath: `D:\repos\api-gateway`, RepoLabel: "api-gateway",
+			StationID: domain.StationCloudAI,
+			Status: domain.StatusRunning, Phase: "正在分析连接池日志",
+			Steps: []domain.StepEvent{
+				{ID: 3, TaskID: "tsk_fp_running", Kind: "OUT", Title: "读取重连策略源码", Raw: "正在比对 `reconnect_policy.go` 中的退避上限与抖动系数。", Timestamp: "10:23", CreatedAt: now.Add(-1 * time.Minute)},
+			},
+			QueuedMessages: []domain.QueuedMessage{
+				{ID: "qm_1", Text: "排查完后顺手检查下心跳超时是否也缺少随机抖动", CreatedAt: now.Add(-30 * time.Second)},
+			},
+			CreatedAt: now.Add(-40 * time.Minute), UpdatedAt: now.Add(-20 * time.Second),
+		})
+
+		// 2. Release Center staged items (ready + blocked + second batch) + active deploy pipeline with waiting_gate & rollback snapshot
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_fp_rel_1", Source: domain.SourceYunxiao, ExternalID: "WTFP-3201",
+			SourceLabel: "云效 · WTFP-3201", SourceProject: "核心平台",
+			Title: "支付回调幂等校验升级与对账表索引变更",
+			Status: domain.StatusDone, CompletedAt: &now,
+			Release: &domain.ReleaseRecord{
+				Stage: domain.ReleaseStagePendingProd, Batch: "v1.4.0", VerifiedByUser: true, UpdatedAt: now.Add(-5 * time.Minute),
+				Repos: []domain.ReleaseRepoEntry{
+					{Name: "order-service", Branch: "release/1.4.0", Commit: "9a4c71d2", MRURL: "https://codeup.example.com/order-service/mr/102"},
+					{Name: "admin-web", Branch: "release/1.4.0", Commit: "3bc091fa"},
+				},
+				Configs:      []string{"Apollo `application`: `payment.idempotent.ttlSec = 86400`"},
+				Migrations:   []string{"`ALTER TABLE pay_callback_log ADD UNIQUE INDEX uk_biz_seq (biz_id, seq_no) ALGORITHM=INPLACE, LOCK=NONE;`"},
+				VerifyPoints: []string{"验证重复支付回调返回幂等成功不重复入账"},
+			},
+			CreatedAt: now.Add(-5 * time.Hour), UpdatedAt: now.Add(-5 * time.Minute),
+		})
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_fp_rel_2", Source: domain.SourceYunxiao, ExternalID: "WTFP-3202",
+			SourceLabel: "云效 · WTFP-3202", SourceProject: "核心平台",
+			Title: "优惠券核销并发锁修复",
+			Status: domain.StatusReview,
+			Release: &domain.ReleaseRecord{
+				Stage: domain.ReleaseStagePendingProd, Batch: "v1.4.0", Blocked: true, BlockedReason: "等待测试环境压测报告确认", UpdatedAt: now.Add(-8 * time.Minute),
+				Repos: []domain.ReleaseRepoEntry{{Name: "promo-service", Branch: "fix/coupon-lock", Commit: "88ee1204"}},
+			},
+			CreatedAt: now.Add(-4 * time.Hour), UpdatedAt: now.Add(-8 * time.Minute),
+		})
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_fp_rel_3", Source: domain.SourceYunxiao, ExternalID: "WTFP-3203",
+			SourceLabel: "云效 · WTFP-3203", SourceProject: "核心平台",
+			Title: "消息中心推送限流阈值调优",
+			Status: domain.StatusDone, CompletedAt: &now,
+			Release: &domain.ReleaseRecord{
+				Stage: domain.ReleaseStagePendingProd, Batch: "v1.4.1", VerifiedByUser: true, UpdatedAt: now.Add(-15 * time.Minute),
+				Repos:   []domain.ReleaseRepoEntry{{Name: "notify-service", Branch: "release/1.4.1", Commit: "77aa4519"}},
+				Configs: []string{"Apollo `notify`: `push.rateLimit.qps = 500`"},
+			},
+			CreatedAt: now.Add(-3 * time.Hour), UpdatedAt: now.Add(-15 * time.Minute),
+		})
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "tsk_fp_rel_pipe", Source: domain.SourceLocal, ExternalID: "rel_deploy_fp_1",
+			SourceLabel: "生产发布", Title: "【生产发布】v1.4.0 核心支付与管理后台发布执行",
+			Status: domain.StatusRunning, Phase: "等待高危 SQL 卡点放行",
+			Release: &domain.ReleaseRecord{
+				Stage: domain.ReleaseStageNone, DeployMode: "deploy", Batch: "v1.4.0",
+				SourceTaskIDs: []string{"tsk_fp_rel_1"}, UpdatedAt: now.Add(-1 * time.Minute),
+				PipelineSteps: []domain.ReleasePipelineStep{
+					{ID: "step_pre", Kind: "preflight", Title: "核对仓库基线与构建产物", Status: "done"},
+					{ID: "step_sql", Kind: "migration", Title: "执行 pay_callback_log 唯一索引变更", Status: "waiting_gate", RequiresGate: true, Detail: "涉及 800 万行核心账务表，请确认低峰窗口后放行"},
+					{ID: "step_svc", Kind: "service", Title: "灰度发布 order-service", Status: "pending"},
+				},
+				RollbackPlan: []domain.ReleaseRollbackEntry{
+					{Kind: "service", Name: "order-service", Branch: "release/1.3.9", PrevCommit: "a1b2c3d4"},
+					{Kind: "config", Name: "Apollo application", PrevConfigVer: "release-20261214"},
+				},
+			},
+			CreatedAt: now.Add(-10 * time.Minute), UpdatedAt: now.Add(-1 * time.Minute),
+		})
+
+		// 3. Automations: 1 active cron rule with rich MD run + active running run, 1 paused failed interval rule
+		nextMorning := now.Add(6 * time.Hour)
+		_ = st.SaveTask(ctx, domain.Task{
+			ID: "auto_tsk_fp_run", Source: domain.SourceLocal, ExternalID: "auto_tsk_fp_run",
+			SourceLabel: "自动化", Title: "[自动] 工作日早报与异常巡检",
+			Status: domain.StatusRunning, Phase: "正在汇总接口慢查询与错误日志",
+			Tags: []string{"自动化", "auto_fp_1"}, CreatedAt: now.Add(-90 * time.Second), UpdatedAt: now.Add(-10 * time.Second),
+		})
+		_ = st.SaveAutomation(ctx, domain.AutomationRule{
+			ID: "auto_fp_1", Name: "工作日早报与异常巡检",
+			Description: "每个工作日早上 9 点汇总核心接口错误率、慢查询与待办进展",
+			Enabled: true,
+			Trigger: domain.AutomationTrigger{Kind: "cron", CronExpr: "0 9 * * 1-5"},
+			Prompt: "### 执行目标\n整理 `{{date}}`（{{weekday}}）的核心服务健康巡检简报。\n\n1. 统计昨日 P95 超 300ms 的接口 Top 5\n2. 列出新增告警与未闭环线上问题\n3. 输出清晰 Markdown 摘要",
+			StationID: domain.StationCloudAI, PermissionMode: domain.PermReadOnly,
+			AutoAccept: true, SkipIfRunning: true, MaxRetainRuns: 30, MaxRetainDays: 14,
+			LastStatus: "running", RunCount: 12, NextRunAt: &nextMorning,
+			Callbacks: []domain.AutomationCallback{
+				{ID: "cb_1", Kind: "notify", Enabled: true, OnStatus: "all"},
+			},
+			CreatedAt: now.Add(-72 * time.Hour), UpdatedAt: now.Add(-2 * time.Minute),
+		})
+		_ = st.SaveAutomation(ctx, domain.AutomationRule{
+			ID: "auto_fp_2", Name: "每 30 分钟同步外部看板状态",
+			Description: "检查外部需求池状态变更并记录偏差",
+			Enabled: false,
+			Trigger: domain.AutomationTrigger{Kind: "interval", IntervalMinutes: 30},
+			Prompt: "比对 `{{date}}` {{time}} 外部看板新增变更并输出差异列表。",
+			StationID: domain.StationCloudAI, PermissionMode: domain.PermReadOnly,
+			AutoAccept: true, SkipIfRunning: true, MaxRetainRuns: 20, MaxRetainDays: 7,
+			LastStatus: "failed", RunCount: 4,
+			CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now.Add(-30 * time.Minute),
+		})
+		fin1 := now.Add(-23 * time.Hour)
+		_ = st.SaveAutomationRun(ctx, domain.AutomationRun{
+			ID: "arun_fp_running", AutomationID: "auto_fp_1", AutomationName: "工作日早报与异常巡检",
+			TriggerReason: "manual", TaskID: "auto_tsk_fp_run", Status: "running",
+			StartedAt: now.Add(-90 * time.Second),
+		})
+		_ = st.SaveAutomationRun(ctx, domain.AutomationRun{
+			ID: "arun_fp_done", AutomationID: "auto_fp_1", AutomationName: "工作日早报与异常巡检",
+			TriggerReason: "cron", TaskID: "auto_tsk_fp_old", Status: "completed",
+			StartedAt: fin1.Add(-45 * time.Second), FinishedAt: &fin1, DurationSec: 45,
+			Summary: "### 2026-12-15 核心巡检摘要\n\n- **接口健康度**：全站 5xx 占比 `0.02%`，无新增 P0 告警\n- **慢查询提醒**：`/api/v1/orders/export` P95 为 `420ms`（建议补充复合索引）\n- **待跟进事项**：`WTFP-3101` 积分回滚口径待产品确认",
+			CallbackResults: []domain.AutomationCallbackResult{
+				{CallbackID: "cb_1", Kind: "notify", Success: true, Detail: "已推送桌面通知"},
+			},
+		})
+		fin2 := now.Add(-35 * time.Minute)
+		_ = st.SaveAutomationRun(ctx, domain.AutomationRun{
+			ID: "arun_fp_fail", AutomationID: "auto_fp_2", AutomationName: "每 30 分钟同步外部看板状态",
+			TriggerReason: "interval", Status: "failed",
+			StartedAt: fin2.Add(-12 * time.Second), FinishedAt: &fin2, DurationSec: 12,
+			Error: "外部看板接口返回 HTTP 503，等待稍后重试",
+		})
+
+		broadcast("state:changed", nil)
+		broadcast("automation:changed", nil)
+		w.WriteHeader(http.StatusOK)
+	})
+
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "node", driverPath)
 	cmd.Env = append(os.Environ(),

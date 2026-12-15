@@ -5550,6 +5550,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 	s.bgCtx = ctx
 	s.mu.Unlock()
 	defer s.dtWorker.Stop()
+	s.reconcileOrphanedAutomationRuns(ctx)
 
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
@@ -9455,12 +9456,14 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 				hostSt = domain.StatusCancelled
 				hostPhase = "已取消"
 			}
-			if effStatusName != "" {
-				hostPhase = "已流转：" + effStatusName
-				cur.SourceStatus = effStatusName
-			}
-			if effStatusID != "" {
-				cur.SourceStatusID = effStatusID
+			if !writeback {
+				if effStatusName != "" {
+					hostPhase = "已流转：" + effStatusName
+					cur.SourceStatus = effStatusName
+				}
+				if effStatusID != "" {
+					cur.SourceStatusID = effStatusID
+				}
 			}
 		}
 		nowDone := time.Now().UTC()
@@ -9572,9 +9575,15 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 		cur.WritebackError = ""
 		if resID != "" {
 			cur.SourceStatusID = resID
+		} else if effStatusID != "" {
+			cur.SourceStatusID = effStatusID
 		}
 		if resName != "" {
 			cur.SourceStatus = resName
+			cur.Phase = "已流转：" + resName
+		} else if effStatusName != "" {
+			cur.SourceStatus = effStatusName
+			cur.Phase = "已流转：" + effStatusName
 		}
 		return true, nil
 	})
@@ -10442,6 +10451,13 @@ func recordTerminalTransition(cur *domain.Task, nextStatus domain.TaskStatus, at
 	ts := at
 	cur.EndedAt = &ts
 	cur.ManuallyReopened = false
+	cur.ScheduledDispatchAt = nil
+	cur.ScheduledDispatch = nil
+	cur.ShelvedUntil = nil
+	cur.ActiveCheckpoint = nil
+	cur.QueuedMessages = nil
+	cur.Stalled = false
+	cur.NeedsMeSince = nil
 	if nextStatus == domain.StatusDone && cur.CompletedAt == nil {
 		doneTS := at
 		cur.CompletedAt = &doneTS

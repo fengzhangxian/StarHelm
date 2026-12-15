@@ -803,3 +803,28 @@ func TestCrossAgentBackgroundTaskDetectionPrecision(t *testing.T) {
 		t.Fatalf("Antigravity after BOTH task-1 and task-2 finished (leaving only IsDaemon cron) must clear PendingBackgroundWork: %+v", ad2)
 	}
 }
+
+func TestSplitOrcaScreenFooterStripsTruncatedTokenMeterAndCursorResidue(t *testing.T) {
+	lines := []string{
+		"  ✓ 打开钉钉知识库并检查登录态",
+		"  ● 遍历各级目录与文档内容",
+		"                 8",
+		"                 8             79.7K/1.0M (17.1",
+	}
+	mainLines, footerLines := splitOrcaScreenFooter(lines)
+	if len(mainLines) != 2 {
+		t.Fatalf("expected 2 clean checklist lines in mainLines, got %d: %#v (footer=%#v)", len(mainLines), mainLines, footerLines)
+	}
+	for _, ln := range mainLines {
+		if strings.Contains(ln, "79.7K/1.0M") || strings.TrimSpace(ln) == "8" {
+			t.Fatalf("leaked TUI status residue into mainLines: %#v", mainLines)
+		}
+	}
+	if !isOrcaFooterOrChrome("79.7K/1.0M (17.1") || !isOrcaFooterOrChrome("8   79.7K/1.0M (17.1%)") {
+		t.Fatalf("expected truncated and full token-meter lines to match isOrcaFooterOrChrome")
+	}
+	// Normal prose with numbers or short indented code must NOT be stripped.
+	if isOrcaFooterOrChrome("本次升级将并发上限从 10K/s 提升至 20K/s，整体稳定。") {
+		t.Fatalf("Chinese prose sentence must NOT be misclassified as TUI footer chrome")
+	}
+}

@@ -123,6 +123,9 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.archiveTask":              true,
 	"mobile.reopenTask":               true,
 	"mobile.addTaskComment":           true,
+	"mobile.listReleaseCenter":        true,
+	"mobile.updateReleaseStep":        true,
+	"mobile.markTasksReleased":        true,
 	"mobile.editTaskComment":          true,
 	"mobile.deleteTaskComment":        true,
 	"mobile.getDingTalkReplyContext":  true,
@@ -160,10 +163,14 @@ type MobileTaskSummary struct {
 	HasCheckpoint   bool              `json:"hasCheckpoint,omitempty"`
 	CheckpointID    string            `json:"checkpointId,omitempty"`
 	CheckpointTitle string            `json:"checkpointTitle,omitempty"`
-	SplitCount      int               `json:"splitCount,omitempty"`
-	SplitReviewed   bool              `json:"splitReviewed,omitempty"`
-	IsSplitChild    bool              `json:"isSplitChild,omitempty"`
-	UpdatedAt       time.Time         `json:"updatedAt"`
+	SplitCount        int               `json:"splitCount,omitempty"`
+	SplitReviewed     bool              `json:"splitReviewed,omitempty"`
+	IsSplitChild      bool              `json:"isSplitChild,omitempty"`
+	ReleaseStage      string            `json:"releaseStage,omitempty"`
+	ReleaseDeployMode string            `json:"releaseDeployMode,omitempty"`
+	WaitingGateStepID string            `json:"waitingGateStepId,omitempty"`
+	WaitingGateTitle  string            `json:"waitingGateTitle,omitempty"`
+	UpdatedAt         time.Time         `json:"updatedAt"`
 	CreatedAt       time.Time         `json:"createdAt"`
 }
 
@@ -346,6 +353,9 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.addTaskComment":         "addTaskComment",
 		"mobile.editTaskComment":        "editTaskComment",
 		"mobile.deleteTaskComment":      "deleteTaskComment",
+		"mobile.listReleaseCenter":      "listReleaseCenter",
+		"mobile.updateReleaseStep":      "updateReleaseStep",
+		"mobile.markTasksReleased":      "markTasksReleased",
 	}
 	target, ok := desktopMutationMap[action]
 	if !ok {
@@ -617,6 +627,38 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		CheckpointTitle: cpTitle,
 		SplitCount:      len(t.SplitChildren),
 		SplitReviewed:   t.SplitReviewed,
+		ReleaseStage: func() string {
+			if t.Release != nil {
+				return string(t.Release.Stage)
+			}
+			return ""
+		}(),
+		ReleaseDeployMode: func() string {
+			if t.Release != nil {
+				return strings.TrimSpace(t.Release.DeployMode)
+			}
+			return ""
+		}(),
+		WaitingGateStepID: func() string {
+			if t.Release != nil {
+				for _, st := range t.Release.PipelineSteps {
+					if st.Status == "waiting_gate" {
+						return st.ID
+					}
+				}
+			}
+			return ""
+		}(),
+		WaitingGateTitle: func() string {
+			if t.Release != nil {
+				for _, st := range t.Release.PipelineSteps {
+					if st.Status == "waiting_gate" {
+						return st.Title
+					}
+				}
+			}
+			return ""
+		}(),
 		UpdatedAt:       t.UpdatedAt,
 		CreatedAt:       t.CreatedAt,
 	}

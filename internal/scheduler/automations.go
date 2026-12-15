@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -278,9 +279,12 @@ func (s *Scheduler) DeleteAutomationRun(ctx context.Context, runID string) error
 	if runID == "" {
 		return errors.New("执行记录 ID 不能为空")
 	}
-	taskID, err := s.store.DeleteAutomationRun(ctx, runID)
+	autoID, taskID, err := s.store.DeleteAutomationRun(ctx, runID)
 	if err != nil {
 		return err
+	}
+	if autoID != "" {
+		s.syncAutomationLastStatus(ctx, autoID)
 	}
 	if taskID != "" && s.cleanupPrunedAutoTasks(ctx, []string{taskID}) {
 		s.refreshTrayBadge(ctx)
@@ -288,6 +292,86 @@ func (s *Scheduler) DeleteAutomationRun(ctx context.Context, runID string) error
 	}
 	s.emit("automation:changed", nil)
 	return nil
+}
+
+func (s *Scheduler) syncAutomationLastStatus(ctx context.Context, automationID string) {
+	rule, err := s.store.GetAutomation(ctx, automationID)
+	if err != nil || rule == nil {
+		return
+	}
+	runs, err := s.store.ListAutomationRuns(ctx, automationID, 5)
+	if err != nil {
+		return
+	}
+	nextStatus := ""
+	for _, r := range runs {
+		if strings.EqualFold(strings.TrimSpace(r.Status), "running") {
+			nextStatus = "running"
+			break
+		}
+	}
+	if nextStatus == "" && len(runs) > 0 {
+		nextStatus = runs[0].Status
+	}
+	if rule.LastStatus != nextStatus {
+		rule.LastStatus = nextStatus
+		_ = s.store.SaveAutomation(ctx, *rule)
+	}
+}
+
+// reconcileOrphanedAutomationRuns marks leftover status='running' runs as failed on host boot when their linked task is missing or already terminal.
+func (s *Scheduler) reconcileOrphanedAutomationRuns(ctx context.Context) {
+	runs, err := s.store.ListAutomationRuns(ctx, "", 120)
+	if err != nil || len(runs) == 0 {
+		return
+	}
+	touchedRules := map[string]bool{}
+	now := time.Now().UTC()
+	for _, run := range runs {
+		if !strings.EqualFold(strings.TrimSpace(run.Status), "running") {
+			continue
+		}
+		orphaned := true
+		finalStatus := "failed"
+		summary := ""
+		errMsg := "宿主重启后原自动化会话已中断"
+		if tid := strings.TrimSpace(run.TaskID); tid != "" {
+			if tk, tErr := s.store.GetTask(ctx, tid); tErr == nil && tk != nil {
+				switch tk.Status {
+				case domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe, domain.StatusPaused:
+					orphaned = false
+				case domain.StatusDone, domain.StatusReview:
+					finalStatus = "completed"
+					summary = strings.TrimSpace(tk.Summary)
+					errMsg = ""
+				case domain.StatusCancelled:
+					finalStatus = "failed"
+					errMsg = "关联自动化任务已取消"
+				case domain.StatusFailed:
+					finalStatus = "failed"
+					errMsg = firstNonEmpty(tk.LastError, errMsg)
+				}
+			}
+		}
+		if !orphaned {
+			continue
+		}
+		run.Status = finalStatus
+		run.FinishedAt = &now
+		run.DurationSec = max(0, int(now.Sub(run.StartedAt).Seconds()))
+		if summary != "" {
+			run.Summary = summary
+		}
+		run.Error = errMsg
+		_ = s.store.SaveAutomationRun(ctx, run)
+		touchedRules[run.AutomationID] = true
+	}
+	for autoID := range touchedRules {
+		s.syncAutomationLastStatus(ctx, autoID)
+	}
+	if len(touchedRules) > 0 {
+		s.emit("automation:changed", nil)
+	}
 }
 
 func (s *Scheduler) ClearAutomationRuns(ctx context.Context, automationID string) (int, error) {
@@ -354,6 +438,12 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 	if rule.MaxRetainDays > 3650 {
 		rule.MaxRetainDays = 3650
 	}
+	// Validate trigger even when rule is currently disabled so invalid Cron/HH:MM/interval is caught on save.
+	probe := rule
+	probe.Enabled = true
+	if _, err := ComputeNextAutomationRun(probe, time.Now()); err != nil {
+		return domain.AutomationRule{}, err
+	}
 	nextRun, err := ComputeNextAutomationRun(rule, time.Now())
 	if err != nil {
 		return domain.AutomationRule{}, err
@@ -368,8 +458,13 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 }
 
 func (s *Scheduler) DeleteAutomation(ctx context.Context, id string) error {
-	if err := s.store.DeleteAutomation(ctx, id); err != nil {
+	taskIDs, err := s.store.DeleteAutomation(ctx, id)
+	if err != nil {
 		return err
+	}
+	if len(taskIDs) > 0 && s.cleanupPrunedAutoTasks(ctx, taskIDs) {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
 	}
 	s.emit("automation:changed", nil)
 	return nil
@@ -393,15 +488,36 @@ func (s *Scheduler) ToggleAutomation(ctx context.Context, id string, enabled boo
 	return *rule, nil
 }
 
+var autoRuleLaunchMu sync.Map
+
+func getAutoRuleMutex(automationID string) *sync.Mutex {
+	v, _ := autoRuleLaunchMu.LoadOrStore(automationID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
 // RunAutomationNow creates a real StarHelm task from the rule, dispatches it to the configured agent/model,
 // and records a live AutomationRun that automatically triggers callbacks once the task completes or fails.
 func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerReason, eventContext string) (domain.AutomationRun, error) {
+	ruleMu := getAutoRuleMutex(strings.TrimSpace(automationID))
+	ruleMu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			ruleMu.Unlock()
+		}
+	}
+	defer unlock()
+
 	rule, err := s.store.GetAutomation(ctx, automationID)
 	if err != nil || rule == nil {
 		return domain.AutomationRun{}, errors.New("自动化规则不存在")
 	}
 	if triggerReason == "" {
 		triggerReason = "manual"
+	}
+	if triggerReason != "manual" && rule.SkipIfRunning && s.isAutomationCurrentlyRunning(ctx, *rule) {
+		return domain.AutomationRun{}, errors.New("规则正在执行中，已跳过本次重复触发")
 	}
 	nowLocal := time.Now()
 	now := nowLocal.UTC()
@@ -470,10 +586,13 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	rule.LastRunAt = &now
 	rule.LastStatus = "running"
 	rule.RunCount++
-	if nextRun, nErr := ComputeNextAutomationRun(*rule, now); nErr == nil {
-		rule.NextRunAt = nextRun
+	if triggerReason != "manual" {
+		if nextRun, nErr := ComputeNextAutomationRun(*rule, now); nErr == nil {
+			rule.NextRunAt = nextRun
+		}
 	}
 	_ = s.store.SaveAutomation(ctx, *rule)
+	unlock()
 
 	_, dispErr := s.Dispatch(ctx, domain.DispatchRequest{
 		TaskIDs:        []string{taskID},
@@ -660,8 +779,22 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 				persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				_ = s.store.SaveAutomationRun(persistCtx, *run)
 				// Re-fetch rule before writing LastStatus so user edits/toggles during callback I/O are never clobbered
+				// and overlapping active runs keep LastStatus = "running".
 				if freshRule, fErr := s.store.GetAutomation(persistCtx, rule.ID); fErr == nil && freshRule != nil {
-					freshRule.LastStatus = finalStatus
+					stillRunning := false
+					if latestRuns, lrErr := s.store.ListAutomationRuns(persistCtx, rule.ID, 5); lrErr == nil {
+						for _, lr := range latestRuns {
+							if lr.ID != run.ID && strings.EqualFold(strings.TrimSpace(lr.Status), "running") {
+								stillRunning = true
+								break
+							}
+						}
+					}
+					if stillRunning {
+						freshRule.LastStatus = "running"
+					} else {
+						freshRule.LastStatus = finalStatus
+					}
 					_ = s.store.SaveAutomation(persistCtx, *freshRule)
 				}
 				if finalStatus == "completed" && rule.AutoAccept {
@@ -803,7 +936,11 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 			if r := []rune(msg); len(r) > 140 {
 				msg = string(r[:140]) + "…"
 			}
-			s.notifyWithSound(ctx, title, msg, "completed")
+			soundEv := "completed"
+			if strings.EqualFold(strings.TrimSpace(run.Status), "failed") {
+				soundEv = "attention"
+			}
+			s.notifyWithSound(ctx, title, msg, soundEv)
 			res.Success = true
 			res.Detail = "已推送桌面通知"
 		case "create_task":

@@ -9640,6 +9640,12 @@ func splitOrcaScreenFooter(lines []string) (mainLines []string, footerLines []st
 			cut--
 			continue
 		}
+		// Peel right-indented bare ConPTY cursor-positioned numeric/percent status residue
+		// (e.g. "                 8" or "         17.1%") sitting directly in the footer tail.
+		if isOrcaCursorResidueStatusLine(lines[cut-1]) {
+			cut--
+			continue
+		}
 		if isOrcaWrappedHintContinuation(tr) {
 			hIdx := -1
 			for back := 1; back <= 2 && cut-1-back >= 0; back++ {
@@ -12008,6 +12014,16 @@ func parseAgentTranscriptLines(ctx context.Context, filePath string) []string {
 	return p.SnapshotLines()
 }
 
+var (
+	orcaTokenMeterLineRe     = regexp.MustCompile(`(?i)(?:^|\s)\d+(?:\.\d+)?[km]\s*/\s*\d+(?:\.\d+)?[km](?:\s*\(\s*\d*(?:\.\d*)?%?\s*\)?)?(?:\s|$)`)
+	orcaCursorResidueLineRe  = regexp.MustCompile(`^\s{6,}\d{1,4}(?:\.\d+)?%?\s*$`)
+)
+
+func isOrcaCursorResidueStatusLine(raw string) bool {
+	plain := orcaAnsiRe.ReplaceAllString(raw, "")
+	return orcaCursorResidueLineRe.MatchString(plain)
+}
+
 // isOrcaFooterOrChrome reports whether a terminal line is transient TUI chrome (status bar, spinner footer,
 // hint/tip bar, horizontal divider) that should NOT pollute the milestone step log or sidebar subtitle.
 func isOrcaFooterOrChrome(s string) bool {
@@ -12026,6 +12042,10 @@ func isOrcaFooterOrChrome(s string) bool {
 	// (e.g. "? for shortcuts   <130 spaces>   auto · Gemini 4 Neon · high · 2 subagent(s)").
 	compactLow := strings.Join(strings.Fields(low), " ")
 	if isClaudeCustomStatusBarLine(compactLow) {
+		return true
+	}
+	// Context token meter status bar (complete or right-edge truncated by PTY width, e.g. "79.7K/1.0M (17.1%" or "8   79.7K/1.0M (17.1")
+	if len([]rune(compactLow)) <= 160 && !strings.ContainsAny(s, "。，！？") && orcaTokenMeterLineRe.MatchString(compactLow) {
 		return true
 	}
 	// Never treat Markdown table separator rows (`| --- | --- |`) or callout box borders (`╭───╮`) as disposable chrome.

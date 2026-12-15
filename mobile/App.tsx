@@ -1358,6 +1358,7 @@ export default function App() {
           return returnedDet!;
         });
       }
+      return true;
     } catch (e) {
       if (optStep) {
         setSelectedTask(prev => {
@@ -1366,6 +1367,7 @@ export default function App() {
         });
       }
       Alert.alert('发送失败', e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(false);
     }

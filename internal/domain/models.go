@@ -2496,8 +2496,9 @@ type CreateReleaseDeployTaskRequest struct {
 	UseAI            *bool    `json:"useAi,omitempty"`
 	FromVerifyTaskID string   `json:"fromVerifyTaskId,omitempty"` // Inherit verified conclusion & latest manifests from this verify task
 	VerifyConclusion string   `json:"verifyConclusion,omitempty"` // Optional user-edited summary/notes from verification
-	SyncVerified     *bool    `json:"syncVerified,omitempty"`     // Sync git snapshots & mark linked sources verified before generating deploy plan (default true when FromVerifyTaskID != "" & Mode == "deploy")
-	GateHighRisk     *bool    `json:"gateHighRisk,omitempty"`     // Pause for user confirmation before SQL/config steps
+	SyncVerified     *bool                  `json:"syncVerified,omitempty"`     // Sync git snapshots & mark linked sources verified before generating deploy plan (default true when FromVerifyTaskID != "" & Mode == "deploy")
+	GateHighRisk     *bool                  `json:"gateHighRisk,omitempty"`     // Pause for user confirmation before SQL/config steps
+	PlanOverride     *ReleaseAnalysisResult `json:"planOverride,omitempty"`     // Reuse reviewed AI release analysis plan directly when dispatching from analysis modal
 }
 
 // SyncReleaseVerifyRequest synchronizes a verify task's conclusion & latest git state back to source release items,
@@ -2566,7 +2567,8 @@ type ResumeReleaseDeployRequest struct {
 type CreateReleaseRollbackRequest struct {
 	DeployTaskID       string   `json:"deployTaskId"`
 	Reason             string   `json:"reason,omitempty"`
-	IncludeRepos       []string `json:"includeRepos,omitempty"`       // empty = all recorded rollback entries
+	IncludeRepos       []string `json:"includeRepos,omitempty"`       // empty = all recorded rollback entries unless HasRepoFilter is true
+	HasRepoFilter      bool     `json:"hasRepoFilter,omitempty"`      // true when UI explicitly selected a subset (prevents empty IncludeRepos from silently rolling back all services)
 	IncludeConfig      *bool    `json:"includeConfig,omitempty"`      // default true
 	GateBeforeRollback *bool    `json:"gateBeforeRollback,omitempty"` // default true: require manual confirmation of live baseline before rollback
 }

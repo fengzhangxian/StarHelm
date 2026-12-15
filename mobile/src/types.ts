@@ -126,6 +126,7 @@ export type TaskStatus =
   | 'queued'
   | 'running'
   | 'needs_me'
+  | 'paused'
   | 'review'
   | 'done'
   | 'failed'
@@ -155,6 +156,10 @@ export interface MobileTaskSummary {
   splitCount?: number;
   splitReviewed?: boolean;
   isSplitChild?: boolean;
+  releaseStage?: string;
+  releaseDeployMode?: string;
+  waitingGateStepId?: string;
+  waitingGateTitle?: string;
   updatedAt: string;
   createdAt: string;
 }

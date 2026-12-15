@@ -1166,15 +1166,16 @@ function TaskSplitModalInner({
     const itemIds = (proposal?.clarification?.items || []).map(it => it.id).filter(Boolean);
     setClarifySyncSending(true);
     try {
-      const res = await callRpc<{ clarification?: SplitClarificationReport }>('mobile.syncSplitClarification', {
+      const res = await callRpc<{ clarification?: SplitClarificationReport; job?: SplitJob }>('mobile.syncSplitClarification', {
         taskId: task.id,
         target: clarifySyncTarget,
         mode: clarifySyncMode,
         content,
         itemIds,
       });
-      if (res?.clarification) {
-        setProposal(prev => (prev ? { ...prev, clarification: res.clarification } : prev));
+      const nextClar = res?.clarification || res?.job?.proposal?.clarification || null;
+      if (nextClar) {
+        setProposal(prev => (prev ? { ...prev, clarification: nextClar } : prev));
       }
       setClarifySyncOpen(false);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
@@ -2767,16 +2768,18 @@ function TaskSplitModalInner({
                     </Pressable>
                   </View>
 
-                  {/* Primary AI Trigger + standalone Pre-check button */}
+                  {/* Primary AI Trigger + standalone Pre-check button (requirement mode only) */}
                   <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
-                    <GlassButton
-                      theme={theme}
-                      variant="glass"
-                      size="md"
-                      disabled={effectiveLoading}
-                      label="需求预审"
-                      onPress={() => void runSplit(true, false, { analyzeOnly: true })}
-                    />
+                    {isReqMode && (
+                      <GlassButton
+                        theme={theme}
+                        variant="glass"
+                        size="md"
+                        disabled={effectiveLoading}
+                        label="需求预审"
+                        onPress={() => void runSplit(true, false, { analyzeOnly: true })}
+                      />
+                    )}
                     <View style={{ flex: 1 }}>
                       <GlassButton
                         theme={theme}
@@ -3078,7 +3081,7 @@ function TaskSplitModalInner({
                               {clar.draftHeld && (
                                 <GlassButton
                                   theme={theme}
-                                  variant="glass"
+                                  variant={resolvedCnt === 0 ? 'primary' : 'glass'}
                                   size="sm"
                                   label="按默认继续出草稿"
                                   onPress={() =>
@@ -3089,19 +3092,21 @@ function TaskSplitModalInner({
                                   }
                                 />
                               )}
-                              <GlassButton
-                                theme={theme}
-                                variant="primary"
-                                size="sm"
-                                icon="sparkles"
-                                label={clar.draftHeld ? '带结论出草稿' : '带结论重拆'}
-                                onPress={() =>
-                                  void runSplit(true, false, {
-                                    ignoreAmbiguityBlock: true,
-                                    clarifications: cItems,
-                                  })
-                                }
-                              />
+                              {(!clar.draftHeld || resolvedCnt > 0) && (
+                                <GlassButton
+                                  theme={theme}
+                                  variant="primary"
+                                  size="sm"
+                                  icon="sparkles"
+                                  label={clar.draftHeld ? `带结论出草稿 (${resolvedCnt})` : '带结论重拆'}
+                                  onPress={() =>
+                                    void runSplit(true, false, {
+                                      ignoreAmbiguityBlock: true,
+                                      clarifications: cItems,
+                                    })
+                                  }
+                                />
+                              )}
                             </View>
 
                             {clarifySyncOpen && (

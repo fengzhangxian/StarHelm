@@ -874,7 +874,7 @@
     if (document.querySelector('.inline-title-input:not([data-saving="1"]), .inline-kv-ta:not([data-saving="1"])')) return true;
     const ae = document.activeElement;
     const aid = ae?.id || '';
-    if (aid === 'termCmdInput' || aid === 'steerInput') {
+    if (aid === 'termCmdInput' || aid === 'steerInput' || aid === 'inboxQuickInput') {
       return Boolean((ae.value || '').length > 0);
     }
     return aid === 'liveModel' || aid === 'liveEffort' || aid === 'liveMode' || aid === 'liveSandbox' ||
@@ -2150,7 +2150,7 @@
     'everforest-dark':  { bgRgb:'27,34,30',    railRgb:'35,44,39',    panelRgb:'31,39,34',    elevRgb:'43,54,48',    accent:'#a7c080', accentRgb:'167,192,128', accentFg:'#11180b', glow:'0.12', t1:'#ebe6d6', t2:'#b6b9a8', t3:'#929886', line:'rgba(186,214,158,0.12)', lineHi:'rgba(186,214,158,0.22)', hover:'rgba(186,214,158,0.06)', sel:'rgba(167,192,128,0.17)' },
     'cyber-teal':       { bgRgb:'12,23,27',    railRgb:'17,33,39',    panelRgb:'15,28,33',    elevRgb:'22,41,49',    accent:'#2dd4bf', accentRgb:'45,212,191',  accentFg:'#041b17', glow:'0.14', t1:'#e6faf7', t2:'#95c7c0', t3:'#73a69f', line:'rgba(94,234,212,0.12)',  lineHi:'rgba(94,234,212,0.23)',  hover:'rgba(94,234,212,0.06)',  sel:'rgba(45,212,191,0.17)' },
     'slate-sakura':     { bgRgb:'24,24,32',    railRgb:'33,33,44',    panelRgb:'29,29,38',    elevRgb:'42,42,56',    accent:'#f472b6', accentRgb:'244,114,182', accentFg:'#210815', glow:'0.13', t1:'#f5eef5', t2:'#bfb2c6', t3:'#9c8da5', line:'rgba(249,168,212,0.12)', lineHi:'rgba(249,168,212,0.23)', hover:'rgba(249,168,212,0.06)', sel:'rgba(244,114,182,0.17)' },
-    'porcelain':        { bgRgb:'255,255,255', railRgb:'242,245,250', panelRgb:'248,250,253', elevRgb:'255,255,255', accent:'#2563eb', accentRgb:'37,99,235',   accentFg:'#ffffff', glow:'0.08', t1:'#141821', t2:'#434c5e', t3:'#59657a', line:'rgba(15,23,42,0.12)',    lineHi:'rgba(15,23,42,0.22)',    hover:'rgba(15,23,42,0.05)',    sel:'rgba(37,99,235,0.11)' },
+    'porcelain':        { bgRgb:'255,255,255', railRgb:'242,245,250', panelRgb:'248,250,253', elevRgb:'255,255,255', accent:'#2563eb', accentRgb:'37,99,235',   accentFg:'#ffffff', glow:'0.08', t1:'#0f172a', t2:'#334155', t3:'#4a5568', line:'rgba(15,23,42,0.12)',    lineHi:'rgba(15,23,42,0.22)',    hover:'rgba(15,23,42,0.05)',    sel:'rgba(37,99,235,0.11)' },
     'mica-cool':        { bgRgb:'236,244,252', railRgb:'224,236,248', panelRgb:'231,240,250', elevRgb:'247,251,255', accent:'#0374b5', accentRgb:'3,116,181',   accentFg:'#ffffff', glow:'0.11', t1:'#102033', t2:'#39536e', t3:'#526e8a', line:'rgba(14,74,126,0.13)',   lineHi:'rgba(14,74,126,0.23)',   hover:'rgba(14,74,126,0.055)',  sel:'rgba(3,116,181,0.13)' },
     'paper-warm':       { bgRgb:'248,242,232', railRgb:'239,230,216', panelRgb:'244,237,225', elevRgb:'253,249,242', accent:'#b45309', accentRgb:'180,83,9',    accentFg:'#ffffff', glow:'0.11', t1:'#291e14', t2:'#5b4836', t3:'#66513e', line:'rgba(120,74,30,0.14)',   lineHi:'rgba(120,74,30,0.24)',   hover:'rgba(120,74,30,0.055)',  sel:'rgba(180,83,9,0.13)' },
     'silver-mono':      { bgRgb:'241,243,246', railRgb:'230,233,239', panelRgb:'236,238,243', elevRgb:'250,251,253', accent:'#1f242d', accentRgb:'31,36,45',    accentFg:'#ffffff', glow:'0.05', t1:'#16191f', t2:'#454c59', t3:'#5c6473', line:'rgba(24,28,36,0.12)',    lineHi:'rgba(24,28,36,0.22)',    hover:'rgba(24,28,36,0.05)',    sel:'rgba(31,36,45,0.10)' },
@@ -2166,12 +2166,12 @@
 
   const FONT_PRESETS = {
     modern: {
-      sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Noto Sans SC", "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif',
-      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
+      sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Noto Sans SC", "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif',
+      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", Consolas, monospace',
     },
     yahei: {
       sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable Text", "Microsoft YaHei", system-ui, sans-serif',
-      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Microsoft YaHei UI", Consolas, monospace',
+      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", Consolas, monospace',
     },
     serif: {
       sans: '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "Segoe UI Variable Text", Georgia, serif',
@@ -2576,6 +2576,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function saveDrafts() {
     const steer = $('#steerInput');
     if (steer && ui.selectedId) ui.drafts['steer:' + ui.selectedId] = steer.value;
+    const inboxQ = $('#inboxQuickInput');
+    if (inboxQ && ui.selectedId) ui.drafts['inbox:' + ui.selectedId] = inboxQ.value;
     const termInp = $('#termCmdInput');
     const termTid = $('#termShell')?.dataset?.termTask || ui.selectedId;
     if (termInp && termTid) ui.drafts['term:' + termTid] = termInp.value;
@@ -2716,11 +2718,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (bar) {
       const dot = bar.querySelector('.sb-title-wrap > .s-dot');
       if (dot) {
-        dot.className = `s-dot ${t.st === 'needs_me' || t.stalled ? 'warn pulse' : t.st === 'review' ? 'ok' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? 'run pulse' : 'muted'}`;
+        dot.className = `s-dot ${t.st === 'needs_me' || t.stalled ? 'warn pulse' : t.st === 'review' ? 'review' : t.st === 'done' ? 'ok' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? 'run pulse' : t.st === 'failed' ? 'err' : 'muted'}`;
       }
       const tag = bar.querySelector('.sb-tag');
       if (tag) {
-        const tagCls = t.st === 'needs_me' || t.st === 'paused' || t.stalled ? 'warn' : t.st === 'review' ? 'review' : t.st === 'failed' ? 'err' : '';
+        const tagCls = t.st === 'needs_me' || t.st === 'paused' || t.stalled ? 'warn' : t.st === 'review' ? 'review' : t.st === 'done' ? 'ok' : t.st === 'failed' ? 'err' : '';
         tag.className = `sb-tag ${tagCls}`.trim();
         tag.textContent = `${t.st === 'archived' ? (t.srcLbl || t.bayName) : (t.bayName || t.srcLbl)} · ${t.st === 'archived' ? (isHandedOffTask(t) ? `已转交给 ${handedOffTargetName(t)}` : '已归档') : (t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st))}`;
       }
@@ -3746,6 +3748,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     saveDrafts();
     closeSidebarPopovers();
     const prevPanel = ui.activePanel;
+    if (prevPanel && prevPanel !== panel.id) {
+      document.querySelectorAll('.toast:not(.has-undo)').forEach(x => x.remove());
+    }
     ui._userSwitchedPanel = true;
     ui.activePanel = panel.id;
     ui.canvasMode = panel.canvasMode || panel.id;
@@ -3885,8 +3890,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           yxErrSrc ? `<button type="button" class="tb-stat-pill is-danger" data-open-stab="yunxiao" data-open-focus="${yxFocus}" title="${esc(yxErrSrc.reason || yxErrSrc.lastError)}（点击直达修复）"><i class="s-dot err pulse"></i>云效异常</button>` : '',
           noAiReady && !dtTopIssue?.code?.includes('no_ai') ? `<button type="button" class="tb-stat-pill is-warn" data-open-stab="${aiFixTab}" data-open-focus="${aiFixFocus}" title="当前没有可用的本机 CLI 工位或云端 AI 助手，点击前往安装或配置"><i class="s-dot warn"></i>未配置 AI</button>` : '',
           showSplitPill ? `<button type="button" class="tb-stat-pill ${splitPillTone}" data-cm="split" title="点击进入 AI 拆单工作台查看进度或审阅方案"><i class="s-dot ${splitPillDot}"></i>${esc(splitPillParts.join(' · '))}</button>` : '',
-          cpCnt ? `<button type="button" class="tb-stat-pill is-warn" data-jump-task="${esc(firstCp.id)}" title="有 ${cpCnt} 条任务${devMode ? '需要你拍板' : '需要你补充确认'}（点击直达）"><i class="s-dot warn pulse"></i>${cpCnt} ${esc(cpLbl)}</button>` : '',
-          revCnt ? `<button type="button" class="tb-stat-pill is-review" data-jump-task="${esc(firstRev.id)}" title="有 ${revCnt} 条任务${esc(revLbl)}（点击直达）"><i class="s-dot review"></i>${revCnt} ${esc(revLbl)}</button>` : ''
+          cpCnt ? `<button type="button" class="tb-stat-pill is-warn" data-jump-task="${esc(firstCp.id)}" title="有 ${cpCnt} 条任务${devMode ? '需要你拍板' : '需要你补充确认'}（点击直达）"><i class="s-dot warn pulse"></i><span>${esc(cpLbl)} ${cpCnt}</span></button>` : '',
+          revCnt ? `<button type="button" class="tb-stat-pill is-review" data-jump-task="${esc(firstRev.id)}" title="有 ${revCnt} 条任务${esc(revLbl)}（点击直达）"><i class="s-dot review"></i><span>${esc(revLbl)} ${revCnt}</span></button>` : ''
         ].join('');
       }
     }
@@ -4089,9 +4094,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui._lastDockOverlaySig = '';
     }
     if ($('#dispatchModal')?.classList.contains('open')) {
-      const activeInDispatch = document.activeElement && document.activeElement.closest('#dispatchModal');
+      const ae = document.activeElement;
+      const activeInDispatch = ae && ae.closest('#dispatchModal');
+      const editingDispatchField = Boolean(activeInDispatch && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || ''));
       const dispSig = computeDispatchModalSig();
-      if (dispSig !== ui._lastDispatchModalSig && !(activeInDispatch && (activeInDispatch.id === 'pfRepo' || activeInDispatch.id === 'pfModel' || activeInDispatch.id === 'pfSubAgent'))) {
+      if (dispSig !== ui._lastDispatchModalSig && !editingDispatchField) {
         ui._lastDispatchModalSig = dispSig;
         renderDispatchModal();
       }
@@ -5618,7 +5625,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           selEl.classList.add('selected');
           if (!drag.active && ui._lastScrolledSelId !== wantSel) {
             ui._lastScrolledSelId = wantSel;
-            selEl.scrollIntoView({ block: 'nearest' });
+            if (selEl.offsetTop + selEl.offsetHeight <= sbWrapEl.clientHeight - 8) {
+              sbWrapEl.scrollTop = 0;
+            } else {
+              selEl.scrollIntoView({ block: 'nearest' });
+            }
+            syncStickyGroupHeaders(sbWrapEl);
           }
         }
       }
@@ -6070,7 +6082,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const selRow = sbScrollEl.querySelector(`.row-item[data-select="${CSS.escape(ui.selectedId)}"]`);
       if (selRow) {
         ui._lastScrolledSelId = ui.selectedId;
-        requestAnimationFrame(() => { try { selRow.scrollIntoView({ block: 'nearest' }); } catch {} });
+        requestAnimationFrame(() => {
+          try {
+            if (selRow.offsetTop + selRow.offsetHeight <= sbScrollEl.clientHeight - 8) {
+              sbScrollEl.scrollTop = 0;
+            } else {
+              selRow.scrollIntoView({ block: 'nearest' });
+            }
+            syncStickyGroupHeaders(sbScrollEl);
+          } catch {}
+        });
       }
     }
 
@@ -6312,8 +6333,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const s = stripAnsiPlain(line);
     if (/[\uE0B0-\uE0B7]/.test(s)) return true;
     const compact = s.replace(/\s+/g, ' ').trim();
-    if (compact.length <= 160 && /(?:剩余\s*[│|]|重置:|\/\d+(?:\.\d+)?[KM]\s*\(\d+(?:\.\d+)?%\))/.test(compact)) return true;
+    if (!compact || compact.length > 160 || /[。，！？]/.test(compact)) return false;
+    if (/(?:剩余\s*[│|]|重置:|\/\d+(?:\.\d+)?[KM]\s*\(\d+(?:\.\d+)?%\))/i.test(compact)) return true;
+    // Match complete or right-edge-truncated context token meters (e.g. "79.7K/1.0M (17.1", "8 79.7K/1.0M (17.1", "128k/200k")
+    if (/(?:^|\s)\d+(?:\.\d+)?[KM]\s*\/\s*\d+(?:\.\d+)?[KM](?:\s*\(\s*\d*(?:\.\d*)?%?\s*\)?)?(?:\s|$)/i.test(compact)) return true;
     return false;
+  }
+
+  function isCursorResidueStatusLine(rawLine) {
+    const s = stripAnsiPlain(rawLine);
+    return /^\s{6,}\d{1,4}(?:\.\d+)?%?\s*$/.test(s);
   }
 
   function isTermInlineChromeLine(line) {
@@ -6617,9 +6646,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // and any subagent status panel below the prompt box
     // (Antigravity renders `─── / > / ─── / ● [HH:MM:SS] ... running / ─── / esc to cancel ... 1 task(s) / Powerline`).
     while (rawLines.length) {
-      const tr = stripAnsiPlain(rawLines[rawLines.length - 1]).trim();
+      const lastRaw = rawLines[rawLines.length - 1];
+      const tr = stripAnsiPlain(lastRaw).trim();
       if (!tr) { rawLines.pop(); continue; }
       if (isPowerlineStatusLine(tr)) { pillLines.unshift(rawLines.pop()); continue; }
+      if (isCursorResidueStatusLine(lastRaw)) { rawLines.pop(); continue; }
       const bgStart = findTrailingBgTaskStart(rawLines, rawLines.length - 1);
       if (bgStart >= 0) {
         const joinedBg = joinWrappedBgTaskLines(rawLines.slice(bgStart));
@@ -9110,8 +9141,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           i++;
           continue;
         }
-        // Skip stray mid-stream ConPTY Powerline statusline rows (e.g. "\uE0B6 🤖 Gemini ... \uE0B4" or orphan "\uE0B4")
-        if (/^[\uE0B0-\uE0B7\s]+$/.test(trCur) || (/^[\uE0B0-\uE0B7]/.test(trCur) && isPowerlineStatusLine(trCur))) {
+        // Skip stray mid-stream ConPTY Powerline statusline rows or truncated context token meters (e.g. "8   79.7K/1.0M (17.1")
+        if (/^[\uE0B0-\uE0B7\s]+$/.test(trCur) || isPowerlineStatusLine(trCur) || isCursorResidueStatusLine(plainCur)) {
           i++;
           continue;
         }
@@ -13265,6 +13296,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </span>` : '';
       const inboxSplitProg = getTaskSplitProgress(t);
       const isSplitParentInbox = inboxSplitProg.total > 0;
+      const prevInboxSc = (ui._lastInboxScrollTaskId === t.id) ? ($('#mainStage .inbox-stream-col .stream-scroll')?.scrollTop || ui._lastInboxScrollTop || 0) : 0;
+      ui._lastInboxScrollTaskId = t.id;
       try { hideSelActPop(); } catch {}
       window.StarHelmPTY?.unmountAll();
       $('#mainStage').innerHTML = `
@@ -13303,7 +13336,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ${window.StarHelmSmart?.renderReleasePipelineTaskBar?.(t) || ''}
         <div class="focus-grid${ui.inspectorCollapsed ? ' is-insp-hidden' : ''}" id="focusGrid">
           <div class="stream-col inbox-stream-col" data-drop-scope="inbox:${esc(t.id)}">
-            <div class="stream-scroll">
+            <div class="stream-scroll" id="streamScroll">
               <div class="inbox-sheet">
                 ${window.StarHelmSmart?.renderInboxSmartStrip?.(t) || ''}
                 ${renderProvenanceStrip(t)}
@@ -13347,6 +13380,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </aside>
         </div>`;
       hydrateInlineImages($('#mainStage') || document);
+      const nextInboxSc = $('#mainStage .inbox-stream-col .stream-scroll');
+      if (nextInboxSc && prevInboxSc > 0) nextInboxSc.scrollTop = prevInboxSc;
+      if (nextInboxSc) {
+        nextInboxSc.addEventListener('scroll', () => {
+          ui._lastInboxScrollTop = nextInboxSc.scrollTop;
+        }, { passive: true });
+      }
       notifyBackendFocusTask('', false);
       // Quietly refresh Yunxiao split-child progress when viewing a split parent whose child statuses are stale (>5m)
       if (isSplitParentInbox && (t.splitChildren || []).some(c => c.yunxiaoId)) {
@@ -13778,8 +13818,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <button class="icon-btn" data-att-txt="${esc(t.id)}" title="粘贴文本片段或链接作为只读附件">${ICONS.edit}</button>
                   <textarea id="steerInput" rows="1" placeholder="${composerPh}" autocomplete="off">${esc(steerDraft)}</textarea>
                   ${t.st === 'running' ? `<button type="button" class="term-stop-btn" id="btnSteerCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（保留会话上下文）">停止</button>` : ''}
-                  <button type="button" class="btn" id="btnSteerQueue" style="height:26px;padding:0 9px;flex-shrink:0" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
-                  <button class="btn primary" id="btnSteer" style="height:26px;padding:0 10px;flex-shrink:0" title="立即发送（Enter）">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
+                  <button type="button" class="btn" id="btnSteerQueue" style="height:28px;padding:0 10px;flex-shrink:0" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
+                  <button class="btn primary" id="btnSteer" style="height:28px;padding:0 11px;flex-shrink:0" title="立即发送（Enter）">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
                 </div>`;
             const hasComposerInput = t.st !== 'paused' && !isOrcaChatSession;
             return `<div class="composer-bar" id="liveComposerBar"${hasComposerInput ? ' data-drop-scope="composer"' : ''}>${paramsBarHtml}${composerHtml}</div>`;
@@ -22007,10 +22047,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const nextOpen = !dock?.classList.contains('is-open');
       ui.reviewDrawerPref[tid] = nextOpen;
       dock?.classList.toggle('is-open', nextOpen);
-      const sp = toggleRevBtn.querySelector('[data-rv-drawer-lbl]') || toggleRevBtn.querySelector('span');
       const nextLbl = nextOpen ? '收起返工' : '打回返工';
-      if (sp) sp.textContent = nextLbl;
-      else toggleRevBtn.textContent = nextLbl;
+      dock?.querySelectorAll('[data-toggle-review-drawer]').forEach(btn => {
+        const sp = btn.querySelector('[data-rv-drawer-lbl]') || btn.querySelector('span');
+        if (sp) sp.textContent = nextLbl;
+        else btn.textContent = nextLbl;
+      });
       dock?.querySelector('.rv-more-btn')?.classList.toggle('is-active', nextOpen);
       return;
     }
@@ -22244,6 +22286,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       delete ui.drafts['steer:' + tid];
       delete ui.composerStaged[tid];
       updateStagedStripInPlace(tid, 'composer');
+      const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed', 'needs_me'], nextSt: 'running', nextPhase: '执行中' });
       const spine = $('#traceSpine');
       const sc = $('#streamScroll');
       if (spine && !spine.querySelector('.term-shell')) {
@@ -22254,21 +22297,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         hydrateInlineImages(spine);
         if (sc) pinScrollToBottom(sc);
       }
-      const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed', 'needs_me'], nextSt: 'running', nextPhase: '执行中' });
       try {
         const snap = await callBackend('sendSteer', payload);
         optPromo?.commit();
-        spine?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
+        $('#traceSpine')?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
         setSnapshot(snap);
         if (staged.length) toast(`已发送补充内容（含 ${staged.length} 个只读附件）`);
       } catch (err) {
         optPromo?.rollback();
-        spine?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
+        $('#traceSpine')?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
         if (staged.length) {
           ui.composerStaged[tid] = [...staged, ...(ui.composerStaged[tid] || [])];
           updateStagedStripInPlace(tid, 'composer');
         }
-        if (inp) { inp.value = txt; autoGrowTextarea(inp); }
+        const liveInp = $('#steerInput');
+        if (liveInp) { liveInp.value = txt; autoGrowTextarea(liveInp); }
         ui.drafts['steer:' + tid] = txt;
         toast('发送补充内容失败：' + (err?.message || err));
       } finally {
@@ -27431,15 +27474,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (
           topModal.id === 'cmdModal' || topModal.id === 'imageLightboxModal' || topModal.id === 'shortcutsModal' ||
           topModal.id === 'outcomeReaderModal' || topModal.id === 'taskReqModal' || topModal.id === 'deleteTaskModal' ||
+          topModal.id === 'dispatchModal' || topModal.id === 'closeTaskModal' ||
           topModal.id === 'reviewWorkbenchModal' || topModal.id === 'inlineDiffModal' || topModal.id === 'rollbackModal' ||
           topModal.id === 'batchCloseModal' || topModal.id === 'worktreeCleanModal' || topModal.id === 'taskSplitModal' ||
           topModal.id === 'checkpointModal' || topModal.id === 'attachTextModal' || topModal.id === 'appendSubtaskModal' ||
           topModal.id === 'removeSubtaskModal' || topModal.id === 'mcpEditModal' || topModal.id === 'mcpImportModal' ||
           topModal.id === 'smRelManifestModal' || topModal.id === 'smRelContextModal' || topModal.id === 'smRelAnalysisModal' ||
-          topModal.id === 'smRelMarkModal' || topModal.id === 'smRelBatchVerModal' || topModal.id === 'smRelArchiveModal'
+          topModal.id === 'smRelMarkModal' || topModal.id === 'smRelBatchVerModal' || topModal.id === 'smRelArchiveModal' ||
+          topModal.id === 'smRelPromoteModal' || topModal.id === 'smRelRollbackModal'
         ) {
           if (topModal.id === 'deleteTaskModal') ui.deleteTaskIds = [];
           if (topModal.id === 'checkpointModal') ui.cpModalTaskId = '';
+          if (topModal.id === 'dispatchModal') closeTermSlashMenu();
           closeModalLayer(topModal);
         }
         return;
@@ -27465,7 +27511,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           closeMentionMenu(); closeTermSlashMenu(); hideMdHoverTip(); saveDrafts(); ui.selectedId = targetRow.dataset.select; renderAll();
           document.querySelector(`#sbScroll .row-item[data-select="${CSS.escape(ui.selectedId)}"]`)?.scrollIntoView({ block: 'nearest' });
         }
-      } else if (e.key === 'Enter' && ui.selectedId) {
+      } else if (e.key === 'Enter' && ui.selectedId && !e.target?.closest?.('button, a, [role="button"], .chk-box, summary')) {
         const cur = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
         if (cur && cur.st === 'inbox') {
           e.preventDefault();
@@ -32497,6 +32543,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>`;
       }).join('')}</div>`;
     } else {
+      const showSubHint = ['inbox', 'queued', 'running', 'needs_me', 'paused'].includes(t.st);
       bodyHtml = `
         <div class="exec-sub-list">
           <div class="exec-sub-item is-host">
@@ -32506,7 +32553,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <div class="exec-sub-meta"><span>${esc(t.srcLbl || '任务')}</span><span class="exec-sub-tag is-host">主任务</span></div>
             </div>
           </div>
-          <div class="exec-sub-hint">可将左侧待办直接拖到此任务卡，或点击「+ 追加待办」在同一会话中顺带处理。</div>
+          ${showSubHint ? '<div class="exec-sub-hint">可将左侧待办直接拖到此任务卡，或点击「+ 追加待办」在同一会话中顺带处理。</div>' : ''}
         </div>`;
     }
 
@@ -32809,9 +32856,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   const AUTO_PROMPT_VARS = [
     { token: '{{date}}', label: '今天日期', tip: '自动替换为当天日期（YYYY-MM-DD）' },
+    { token: '{{time}}', label: '当前时间', tip: '自动替换为触发时刻（HH:MM）' },
     { token: '{{weekday}}', label: '星期', tip: '自动替换为当天星期（如 周三）' },
     { token: '{{week_range}}', label: '本周范围', tip: '自动替换为本周起止日期（周一 ~ 周日）' },
     { token: '{{repo}}', label: '仓库名', tip: '自动替换为所选工作区仓库目录名' },
+    { token: '{{repo_path}}', label: '仓库路径', tip: '自动替换为所选工作区绝对路径' },
     { token: '{{rule_name}}', label: '规则名', tip: '自动替换为当前自动化规则名称' },
   ];
 
@@ -33240,7 +33289,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function formatAutoDuration(sec) {
     const s = Math.max(0, Number(sec) || 0);
     if (!s) return '';
-    if (s < 60) return `${s}s`;
+    if (s < 60) return `${s}秒`;
     const m = Math.floor(s / 60);
     const rem = s % 60;
     return rem ? `${m}分${rem}秒` : `${m}分`;
@@ -33258,12 +33307,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   async function loadAutomationsData(renderNow = false) {
     try {
-      const [rules, runs] = await Promise.all([
+      const selId = ui.autoSelectedId || '';
+      const reqs = [
         callBackend('listAutomations', {}),
         callBackend('listAutomationRuns', { limit: 80 }),
-      ]);
+      ];
+      if (selId) {
+        reqs.push(callBackend('listAutomationRuns', { automationId: selId, limit: 80 }));
+      }
+      const [rules, runs, selectedRuns] = await Promise.all(reqs);
       ui.automations = Array.isArray(rules) ? rules : [];
       ui.automationRuns = Array.isArray(runs) ? runs : [];
+      ui.automationSelectedRunsById = ui.automationSelectedRunsById || Object.create(null);
+      if (selId && Array.isArray(selectedRuns)) {
+        ui.automationSelectedRunsById[selId] = selectedRuns;
+      }
       const hadDraft = Boolean(ui.autoDraft);
       if (!ui.autoDraft) {
         if (ui.autoSelectedId) {
@@ -33355,8 +33413,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="auto-ai-result${ai.fallback ? ' is-fallback' : ''}">
         <div class="auto-ai-result-main">
           <span class="auto-ai-result-txt">${esc(ai.summary)}</span>
-          ${ai.fallback && ai.errorDetail ? `<span class="auto-ai-err-tip" title="${esc(ai.errorDetail)}">详情 ⓘ</span>` : ''}
         </div>
+        ${ai.fallback && ai.errorDetail ? `<div class="auto-ai-fallback-warn">⚠ 已降级规则生成：${esc(ai.errorDetail)}</div>` : ''}
       </div>` : '';
     return `
       <div class="auto-ai-box${hasDraft ? ' has-draft' : ''}" id="autoAIBox">
@@ -33465,7 +33523,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const d = ui.autoDraft;
     const tab = ui.autoTab || 'editor';
     const runsScope = ui.autoRunsScope || 'selected';
-    const ruleRuns = d.id ? allRuns.filter(r => r.automationId === d.id) : [];
+    const dedicatedRuleRuns = d.id && Array.isArray(ui.automationSelectedRunsById?.[d.id])
+      ? ui.automationSelectedRunsById[d.id]
+      : null;
+    const ruleRuns = d.id ? (dedicatedRuleRuns || allRuns.filter(r => r.automationId === d.id)) : [];
     const shownRuns = (runsScope === 'selected' && d.id) ? ruleRuns : allRuns;
     if (!ui.autoPromptMode) {
       ui.autoPromptMode = (d.id && String(d.prompt || '').trim()) ? 'preview' : 'edit';
@@ -33745,7 +33806,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="auto-sec-card">
         <div class="auto-sec-title">
           <span>执行记录保留策略</span>
-          <small style="color:var(--text-3);font-weight:400">0 表示不限制；超出后自动清理已结束的历史记录</small>
+          <small style="color:var(--text-3);font-weight:400">0 = 不限</small>
         </div>
         <div class="auto-grid-2">
           <div class="s-field">
@@ -33773,41 +33834,57 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     ui.autoRunExpanded = ui.autoRunExpanded || Object.create(null);
     const clearableRunsCnt = shownRuns.filter(r => r.status !== 'running').length;
+    const retainSummaryParts = [];
+    if (Number(d.maxRetainRuns) > 0) retainSummaryParts.push(`最多 ${d.maxRetainRuns} 条`);
+    if (Number(d.maxRetainDays) > 0) retainSummaryParts.push(`${d.maxRetainDays} 天内`);
+    const retainSummaryPill = d.id && runsScope === 'selected'
+      ? `<span class="st-pill-tag" title="可在规则配置中调整保留策略">保留：${retainSummaryParts.length ? retainSummaryParts.join(' · ') : '不限'}</span>`
+      : '';
+    const isClearArmed = Boolean(ui._autoClearArmedUntil && Date.now() < ui._autoClearArmedUntil);
     const runsHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <div class="seg-native">
-          <button type="button" class="${runsScope === 'selected' ? 'active' : ''}" data-auto-runs-scope="selected">当前规则记录 (${ruleRuns.length})</button>
-          <button type="button" class="${runsScope === 'all' ? 'active' : ''}" data-auto-runs-scope="all">全部执行记录 (${allRuns.length})</button>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="seg-native">
+            <button type="button" class="${runsScope === 'selected' ? 'active' : ''}" data-auto-runs-scope="selected">当前规则 (${ruleRuns.length})</button>
+            <button type="button" class="${runsScope === 'all' ? 'active' : ''}" data-auto-runs-scope="all">全部记录 (${allRuns.length})</button>
+          </div>
+          ${retainSummaryPill}
         </div>
         <div style="display:flex;align-items:center;gap:6px">
-          ${clearableRunsCnt > 0 ? `<button type="button" class="btn" id="btnAutoClearRuns" style="height:27px;font-size:11.5px;color:var(--danger)">${runsScope === 'selected' && d.id ? '清空当前记录' : '清空全部记录'}</button>` : ''}
-          <button type="button" class="btn" id="btnAutoRefreshRuns" style="height:27px;font-size:11.5px">刷新记录</button>
+          ${clearableRunsCnt > 0 ? `<button type="button" class="btn${isClearArmed ? ' danger' : ''}" id="btnAutoClearRuns" style="height:27px;font-size:11.5px;${isClearArmed ? '' : 'color:var(--danger)'}">${isClearArmed ? '再点确认清空' : (runsScope === 'selected' && d.id ? '清空当前' : '清空全部')}</button>` : ''}
+          <button type="button" class="btn" id="btnAutoRefreshRuns" style="height:27px;font-size:11.5px">刷新</button>
         </div>
       </div>
       ${shownRuns.length ? shownRuns.map((run, runIdx) => {
         const stDot = run.status === 'completed' ? 'ok' : run.status === 'failed' ? 'err' : 'run pulse';
         const stLbl = run.status === 'completed' ? '已完成' : run.status === 'failed' ? '失败' : '执行中';
+        const linkedTask = run.taskId ? (ui.snap?.tasks || []).find(tk => tk.id === run.taskId) : null;
+        const livePhase = (run.status === 'running' && linkedTask?.phase) ? linkedTask.phase : '';
         const cbPills = (run.callbackResults || []).map(cr =>
           `<span class="auto-cb-pill ${cr.success ? 'is-ok' : 'is-err'}" title="${esc(cr.detail || '')}">${cr.success ? '✓' : '✗'} ${esc(cr.kind)}${cr.statusCode ? ' HTTP ' + cr.statusCode : ''}${cr.detail ? ' · ' + esc(cr.detail.slice(0, 48)) : ''}</span>`
         ).join('');
         const sumText = String(run.summary || '').trim();
         const isLongSum = Boolean(sumText && (sumText.length > 360 || sumText.split('\n').length > 7));
         const isExpanded = (run.id in ui.autoRunExpanded) ? Boolean(ui.autoRunExpanded[run.id]) : (runIdx === 0 || !isLongSum);
-        const durTxt = formatAutoDuration(run.durationSec);
+        const durSec = run.status === 'running' && run.startedAt
+          ? Math.max(0, Math.floor((Date.now() - Date.parse(run.startedAt)) / 1000))
+          : run.durationSec;
+        const durTxt = formatAutoDuration(durSec);
         return `
-          <div class="auto-run-card" data-auto-run-id="${esc(run.id)}">
+          <div class="auto-run-card${run.status === 'running' ? ' is-running' : (run.status === 'failed' ? ' is-failed' : '')}" data-auto-run-id="${esc(run.id)}">
             <div class="auto-run-hd">
               <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
                 <i class="s-dot ${stDot}"></i>
                 <strong style="font-size:12.5px">${esc(run.automationName || run.automationId)}</strong>
-                <span class="st-pill-tag">${stLbl}</span>
+                <span class="st-pill-tag">${stLbl}${livePhase ? ` · ${esc(livePhase)}` : ''}</span>
                 <span class="st-pill-tag">${esc(formatAutoTriggerReasonLabel(run.triggerReason))}</span>
                 <span style="font-size:11px;color:var(--text-3)">${esc(formatAutoTime(run.startedAt))}${durTxt ? ` · ${esc(durTxt)}` : ''}</span>
               </div>
               <div class="auto-run-acts">
+                ${run.status === 'running' && run.taskId ? `<button type="button" class="sb-mini-act" data-auto-abort-task="${esc(run.taskId)}" style="color:var(--danger)" title="中止本次正在运行的自动化任务">中止</button>` : ''}
                 ${sumText ? `<button type="button" class="sb-mini-act" data-auto-copy-run="${esc(run.id)}" title="复制本次执行报告">复制报告</button>` : ''}
                 ${isLongSum ? `<button type="button" class="sb-mini-act" data-auto-toggle-run="${esc(run.id)}">${isExpanded ? '收起' : '展开全文'}</button>` : ''}
-                ${run.taskId ? `<button type="button" class="sb-mini-act" data-auto-jump-task="${esc(run.taskId)}">查看任务终端 →</button>` : ''}
+                ${run.taskId ? `<button type="button" class="sb-mini-act" data-auto-jump-task="${esc(run.taskId)}">查看终端 →</button>` : ''}
                 ${run.status !== 'running' ? `<button type="button" class="sb-mini-act" data-auto-del-run="${esc(run.id)}" style="color:var(--danger)" title="删除该条执行记录">删除</button>` : ''}
               </div>
             </div>
@@ -33817,14 +33894,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${cbPills ? `<div class="auto-cb-pills">${cbPills}</div>` : ''}
           </div>`;
       }).join('') : `<div class="smart-rec-empty" style="padding:36px 16px;display:flex;flex-direction:column;align-items:center;gap:10px">
-        <span>${d.id ? '暂无执行记录。手动运行或等待定时触发后，这里会记录每次运行结果与回调送达状态。' : '当前为未保存的新建规则草稿。先保存规则后即可手动运行或查看执行历史。'}</span>
+        <span>${d.id ? '暂无执行记录' : '保存规则后可运行并查看历史'}</span>
         ${d.id
           ? `<button type="button" class="btn primary" data-auto-run="${esc(d.id)}" style="height:28px;font-size:12px">▶ 立即运行</button>`
-          : `<button type="button" class="btn" data-auto-tab="editor" style="height:28px;font-size:12px">← 返回规则配置</button>`}
+          : `<button type="button" class="btn" data-auto-tab="editor" style="height:28px;font-size:12px">← 返回配置</button>`}
       </div>`}`;
 
     const aiOpen = Boolean(ui.autoAI?.open);
     const aiHasDraft = Boolean(ui.autoAI?.rounds > 0);
+    const autoQ = String(ui.autoRuleSearch || '').trim().toLowerCase();
+    const autoFilter = ui.autoRuleFilter || 'all';
+    const filteredRules = rules.filter(r => {
+      if (autoFilter === 'enabled' && !r.enabled) return false;
+      if (autoFilter === 'running' && r.lastStatus !== 'running') return false;
+      if (autoFilter === 'failed' && r.lastStatus !== 'failed') return false;
+      if (autoQ) {
+        const hay = `${r.name || ''} ${r.description || ''} ${r.stationId || ''} ${r.model || ''}`.toLowerCase();
+        if (!hay.includes(autoQ)) return false;
+      }
+      return true;
+    });
+    const enabledCnt = rules.filter(r => r.enabled).length;
+    const runningCnt = rules.filter(r => r.lastStatus === 'running').length;
+    const failedCnt = rules.filter(r => r.lastStatus === 'failed').length;
     stage.innerHTML = `
       <div class="auto-studio" id="autoStudio" data-auto-draft-id="${esc(d.id || '__new__')}">
         <aside class="auto-list-col">
@@ -33835,26 +33927,43 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <button type="button" class="btn${d.id ? ' primary' : ''}" id="btnAutoNew" style="height:26px;font-size:11.5px;padding:0 9px"${d.id ? '' : ' disabled'}>+ 新建</button>
             </div>
           </div>
+          ${rules.length > 0 ? `
+          <div class="auto-list-filter">
+            <input type="text" id="autoRuleSearch" class="native-input" value="${esc(ui.autoRuleSearch || '')}" placeholder="搜索规则名称…" style="height:27px;font-size:12px;width:100%" />
+            <div class="auto-filter-pills">
+              <button type="button" class="auto-fpill${autoFilter === 'all' ? ' active' : ''}" data-auto-filter="all">全部 ${rules.length}</button>
+              <button type="button" class="auto-fpill${autoFilter === 'enabled' ? ' active' : ''}" data-auto-filter="enabled">启用 ${enabledCnt}</button>
+              ${runningCnt > 0 ? `<button type="button" class="auto-fpill${autoFilter === 'running' ? ' active' : ''}" data-auto-filter="running">运行中 ${runningCnt}</button>` : ''}
+              ${failedCnt > 0 ? `<button type="button" class="auto-fpill is-err${autoFilter === 'failed' ? ' active' : ''}" data-auto-filter="failed">失败 ${failedCnt}</button>` : ''}
+            </div>
+          </div>` : ''}
           <div class="auto-list-scroll">
-            ${rules.length ? rules.map(r => {
+            ${filteredRules.length ? filteredRules.map(r => {
               const isAct = d.id && d.id === r.id;
-              const dot = r.lastStatus === 'running' ? 'run pulse' : r.lastStatus === 'failed' ? 'err' : (r.enabled ? 'ok' : 'muted');
+              const isRun = r.lastStatus === 'running';
+              const isFail = r.lastStatus === 'failed';
+              const isPaused = !r.enabled && !isRun;
+              const dot = isRun ? 'run pulse' : isFail ? 'err' : (r.enabled ? 'ok' : 'muted');
+              const schedPv = computeAutoSchedulePreview(r.trigger || {});
+              const humanTrig = (schedPv && schedPv.human) ? schedPv.human : formatAutoTriggerSummary(r.trigger);
+              const rawTrigTip = formatAutoTriggerSummary(r.trigger);
               return `
-                <div class="auto-rule-card${isAct ? ' active' : ''}" data-auto-select="${esc(r.id)}">
+                <div class="auto-rule-card${isAct ? ' active' : ''}${isPaused ? ' is-paused' : ''}${isRun ? ' is-running' : ''}${isFail ? ' is-failed' : ''}" data-auto-select="${esc(r.id)}">
                   <div class="auto-rule-top">
                     <span class="auto-rule-name"><i class="s-dot ${dot}" style="margin-right:6px"></i>${esc(r.name)}</span>
                     <button type="button" class="sw ${r.enabled ? 'on' : ''}" data-auto-toggle="${esc(r.id)}" title="${r.enabled ? '停用' : '启用'}"></button>
                   </div>
                   <div class="auto-rule-meta">
-                    <span class="st-pill-tag">${esc(formatAutoTriggerSummary(r.trigger))}</span>
+                    <span class="st-pill-tag" title="${esc(rawTrigTip)}">${esc(humanTrig)}</span>
                     <span class="st-pill-tag">${esc((stations.find(st => st.id === r.stationId)?.name) || r.stationId || 'Orca')}${r.model ? ' · ' + esc(r.model) : ''}</span>
+                    ${isRun ? `<span class="st-pill-tag is-run">运行中</span>` : (isFail ? `<span class="st-pill-tag is-err">上次失败</span>` : (isPaused ? `<span class="st-pill-tag">已停用</span>` : ''))}
                   </div>
                   <div class="auto-rule-foot">
-                    <span>${r.nextRunAt ? '下次：' + esc(formatAutoTime(r.nextRunAt)) : (r.runCount ? `已运行 ${r.runCount} 次` : '未计划')}</span>
+                    <span>${r.nextRunAt && r.enabled ? '下次：' + esc(formatAutoTime(r.nextRunAt)) : (r.runCount ? `已运行 ${r.runCount} 次` : '未计划')}</span>
                     <button type="button" class="sb-mini-act" data-auto-run="${esc(r.id)}">▶ 运行</button>
                   </div>
                 </div>`;
-            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">还没有自动化规则。<br/>可直接用右侧「AI 智能创建」，<br/>或点击「+ 新建」手动配置。</div>`}
+            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">${rules.length ? '没有匹配的自动化规则' : '还没有自动化规则。<br/>可直接用右侧「AI 智能创建」，<br/>或点击「+ 新建」手动配置。'}</div>`}
           </div>
         </aside>
         <div class="auto-resizer" data-auto-resizer="1" title="拖动调节规则列表宽度（双击恢复默认）"></div>
@@ -34061,19 +34170,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       if (runBtn.disabled) return;
       const rid = runBtn.dataset.autoRun;
+      if (ui.autoTab === 'editor') syncAutomationDraftFromDOM();
+      const dirtyOther = isAutomationDraftDirty() && ui.autoDraft?.id !== rid;
       const stopLoading = beginButtonLoading(runBtn, '启动中…');
       try {
         await callBackend('runAutomationNow', { id: rid });
-        toast('已立即触发自动化执行，可在执行记录中追踪进度');
-        const hit = (ui.automations || []).find(r => r.id === rid);
-        ui.autoSelectedId = rid;
-        ui.autoDraft = hit ? JSON.parse(JSON.stringify(hit)) : null;
-        ui.autoPromptMode = (hit && String(hit.prompt || '').trim()) ? 'preview' : 'edit';
-        ui.autoTab = 'runs';
-        resetAutoAIState(false);
-        await loadAutomationsData(true);
+        toast(dirtyOther ? '已触发该规则执行（已保留你当前未保存的草稿）' : '已立即触发自动化执行，可在执行记录中追踪进度');
+        if (!dirtyOther) {
+          const hit = (ui.automations || []).find(r => r.id === rid);
+          ui.autoSelectedId = rid;
+          ui.autoDraft = hit ? JSON.parse(JSON.stringify(hit)) : null;
+          ui.autoPromptMode = (hit && String(hit.prompt || '').trim()) ? 'preview' : 'edit';
+          ui.autoTab = 'runs';
+          resetAutoAIState(false);
+        }
+        await loadAutomationsData(!dirtyOther);
       } catch (err) { toast('触发失败：' + (err?.message || err), 'warn'); }
       finally { stopLoading(); }
+      return;
+    }
+    const filterBtn = e.target.closest('[data-auto-filter]');
+    if (filterBtn) {
+      ui.autoRuleFilter = filterBtn.dataset.autoFilter || 'all';
+      renderAutomationsPanel($('#mainStage'));
+      return;
+    }
+    const abortRunBtn = e.target.closest('[data-auto-abort-task]');
+    if (abortRunBtn) {
+      const tid = abortRunBtn.dataset.autoAbortTask;
+      if (tid) {
+        const stopLoading = beginButtonLoading(abortRunBtn, '中止中…');
+        try {
+          const snap = await callBackend('abortTask', { taskId: tid });
+          if (snap) setSnapshot(snap);
+          toast('已发送中止指令');
+          await loadAutomationsData(true);
+        } catch (err) {
+          toast('中止失败：' + (err?.message || err), 'warn');
+        } finally {
+          stopLoading();
+        }
+      }
       return;
     }
     const selCard = e.target.closest('[data-auto-select]');
@@ -34098,6 +34235,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.autoPromptMode = String(hit.prompt || '').trim() ? 'preview' : 'edit';
         resetAutoAIState(false);
         renderAutomationsPanel($('#mainStage'));
+        callBackend('listAutomationRuns', { automationId: hit.id, limit: 80 }).then(rList => {
+          ui.automationSelectedRunsById = ui.automationSelectedRunsById || Object.create(null);
+          ui.automationSelectedRunsById[hit.id] = Array.isArray(rList) ? rList : [];
+          if (ui.activePanel === 'automations' && ui.autoSelectedId === hit.id && ui.autoTab === 'runs') {
+            renderAutomationsPanel($('#mainStage'));
+          }
+        }).catch(() => {});
       }
       return;
     }
@@ -34175,10 +34319,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnAutoClearRuns') {
+      const nowMs = Date.now();
+      if (!ui._autoClearArmedUntil || nowMs >= ui._autoClearArmedUntil) {
+        ui._autoClearArmedUntil = nowMs + 4000;
+        renderAutomationsPanel($('#mainStage'));
+        clearTimeout(ui._autoClearArmTimer);
+        ui._autoClearArmTimer = setTimeout(() => {
+          ui._autoClearArmedUntil = 0;
+          if (ui.activePanel === 'automations' && ui.autoTab === 'runs') renderAutomationsPanel($('#mainStage'));
+        }, 4100);
+        return;
+      }
+      ui._autoClearArmedUntil = 0;
+      clearTimeout(ui._autoClearArmTimer);
       const runsScope = ui.autoRunsScope || 'selected';
       const targetAutoId = (runsScope === 'selected' && ui.autoDraft?.id) ? ui.autoDraft.id : '';
-      const scopeLabel = targetAutoId ? `规则「${ui.autoDraft?.name || targetAutoId}」的已结束执行记录` : '全部已结束的自动化执行记录';
-      if (!window.confirm(`确定清空${scopeLabel}吗？（进行中的记录会保留）`)) return;
       try {
         const res = await callBackend('clearAutomationRuns', { automationId: targetAutoId });
         toast(`已清空 ${Number(res?.deleted || 0)} 条执行记录`);
@@ -34526,6 +34681,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   document.addEventListener('input', e => {
     const studio = e.target.closest('#autoStudio');
     if (!studio || !ui.autoDraft) return;
+    if (e.target.id === 'autoRuleSearch') {
+      ui.autoRuleSearch = e.target.value || '';
+      const pos = e.target.selectionStart;
+      renderAutomationsPanel($('#mainStage'));
+      const nextInp = $('#autoRuleSearch');
+      if (nextInp) {
+        nextInp.focus();
+        if (typeof pos === 'number') { try { nextInp.setSelectionRange(pos, pos); } catch {} }
+      }
+      return;
+    }
     if (e.target.id === 'autoAIPrompt') {
       if (ui.autoAI) ui.autoAI.input = e.target.value || '';
       return;

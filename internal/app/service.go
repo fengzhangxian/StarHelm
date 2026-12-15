@@ -266,6 +266,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if strings.TrimSpace(next.SplitGlobalRules) == "" && strings.TrimSpace(cur.SplitGlobalRules) != "" {
 				next.SplitGlobalRules = cur.SplitGlobalRules
 			}
+			if strings.TrimSpace(next.SplitAmbiguityPolicy) == "" && strings.TrimSpace(cur.SplitAmbiguityPolicy) != "" {
+				next.SplitAmbiguityPolicy = cur.SplitAmbiguityPolicy
+			}
 			// Never allow disabling all station capabilities when no custom agents are configured (prevents 0-station lockout).
 			if !next.Features.CloudAIStation && !next.Features.CLIStations && len(next.CustomAgents) == 0 {
 				next.Features.CloudAIStation = true
@@ -3415,16 +3418,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "saveSplitAmbiguityPolicy":
 		var p struct {
 			SplitAmbiguityPolicy string `json:"splitAmbiguityPolicy"`
+			Policy               string `json:"policy"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		saved, err := s.sched.SaveSplitAmbiguityPolicy(ctx, p.SplitAmbiguityPolicy)
+		rawPolicy := strings.TrimSpace(p.SplitAmbiguityPolicy)
+		if rawPolicy == "" {
+			rawPolicy = strings.TrimSpace(p.Policy)
+		}
+		saved, err := s.sched.SaveSplitAmbiguityPolicy(ctx, rawPolicy)
 		if err != nil {
 			return nil, err
 		}
 		snap, _ := s.sched.Snapshot(ctx)
-		return map[string]any{"splitAmbiguityPolicy": saved, "snapshot": snap}, nil
+		return map[string]any{"splitAmbiguityPolicy": saved, "policy": saved, "snapshot": snap}, nil
 
 	case "syncSplitClarification":
 		var req domain.SyncSplitClarificationRequest

@@ -1705,7 +1705,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		if s.store == nil {
 			return nil, errors.New("store unavailable")
 		}
-		if err := s.store.DeleteAutomation(ctx, p.ID); err != nil {
+		if _, err := s.store.DeleteAutomation(ctx, p.ID); err != nil {
 			return nil, err
 		}
 		return map[string]bool{"ok": true}, nil

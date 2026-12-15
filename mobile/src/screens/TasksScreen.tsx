@@ -383,13 +383,13 @@ export function TasksScreen({
     let inbox = 0;
     let done = 0;
     for (const t of tasks) {
-      if (t.status === 'needs_me' || t.status === 'review' || t.status === 'failed' || t.hasCheckpoint) {
+      if (t.status === 'needs_me' || t.status === 'paused' || t.status === 'review' || t.status === 'failed' || t.hasCheckpoint || Boolean(t.waitingGateStepId)) {
         attention++;
       } else if (t.status === 'running' || t.status === 'queued') {
         active++;
-      } else if (t.status === 'inbox') {
+      } else if (t.status === 'inbox' || t.status === 'shelved') {
         inbox++;
-      } else if (t.status === 'done') {
+      } else if (t.status === 'done' || t.status === 'cancelled') {
         done++;
       }
     }
@@ -399,23 +399,25 @@ export function TasksScreen({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const matched = tasks.filter(t => {
+      if (q) {
+        return (
+          t.title.toLowerCase().includes(q) ||
+          (t.repoName || '').toLowerCase().includes(q) ||
+          (t.sourceLabel || '').toLowerCase().includes(q)
+        );
+      }
       if (filter === 'attention') {
-        if (!(t.status === 'needs_me' || t.status === 'review' || t.status === 'failed' || t.hasCheckpoint)) {
+        if (!(t.status === 'needs_me' || t.status === 'paused' || t.status === 'review' || t.status === 'failed' || t.hasCheckpoint || Boolean(t.waitingGateStepId))) {
           return false;
         }
       } else if (filter === 'active') {
         if (!(t.status === 'running' || t.status === 'queued')) return false;
       } else if (filter === 'inbox') {
-        if (t.status !== 'inbox') return false;
+        if (t.status !== 'inbox' && t.status !== 'shelved') return false;
       } else if (filter === 'done') {
-        if (t.status !== 'done') return false;
+        if (t.status !== 'done' && t.status !== 'cancelled') return false;
       }
-      if (!q) return true;
-      return (
-        t.title.toLowerCase().includes(q) ||
-        (t.repoName || '').toLowerCase().includes(q) ||
-        (t.sourceLabel || '').toLowerCase().includes(q)
-      );
+      return true;
     });
     return sortTasksByUpdatedDesc(matched);
   }, [tasks, filter, query]);
@@ -1073,11 +1075,11 @@ export function TasksScreen({
             if (onQuickTogglePin) {
               swipeActions.push({
                 key: 'pin',
-                label: '置顶',
-                icon: 'pin-outline',
-                bg: theme.sub,
-                border: theme.border,
-                fg: theme.text2,
+                label: item.pinned ? '取消置顶' : '置顶',
+                icon: item.pinned ? 'pin' : 'pin-outline',
+                bg: item.pinned ? theme.accentSoft : theme.sub,
+                border: item.pinned ? theme.accentBorder : theme.border,
+                fg: item.pinned ? theme.accent : theme.text2,
                 onPress: () => void onQuickTogglePin(item),
               });
             }
@@ -1130,6 +1132,7 @@ export function TasksScreen({
                       />
                     )}
                     <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={2}>
+                      {item.pinned ? '★ ' : ''}
                       {item.title}
                     </Text>
                     <View style={[styles.badge, { backgroundColor: c.bg }]}>

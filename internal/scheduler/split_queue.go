@@ -245,6 +245,7 @@ func (s *Scheduler) SyncSplitClarification(ctx context.Context, req domain.SyncS
 			}
 			e.job.UpdatedAt = time.Now().UTC()
 			result["job"] = cloneSplitJob(e.job)
+			result["clarification"] = cloneSplitClarification(rep)
 			m.emitChangedLocked(taskID, "clarification_sync")
 		}
 		m.mu.Unlock()
@@ -880,16 +881,19 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 		entry.job.History = nil
 		entry.job.DraftItems = nil
 		entry.job.Round = 0
-	} else if len(entry.job.DraftItems) > 0 {
+	} else if len(entry.job.DraftItems) > 0 || (entry.job.Proposal != nil && entry.job.Proposal.Clarification != nil) {
 		entry.prevProposal = cloneSplitProposal(entry.job.Proposal)
 		entry.prevItems = cloneSplitItems(entry.job.DraftItems)
 		entry.prevStatus = entry.job.Status
 	}
 
-	// Fill DraftItems/RevisionHistory/MergedTaskIDs/PrevCodeInspected from job state if caller omitted them on a follow-up.
+	// Fill DraftItems/RevisionHistory/MergedTaskIDs/PrevCodeInspected/Clarifications from job state if caller omitted them on a follow-up.
 	if !opts.FreshReset {
 		if entry.prevProposal != nil && entry.prevProposal.CodeInspected {
 			opts.PrevCodeInspected = true
+		}
+		if len(opts.Clarifications) == 0 && entry.job.Proposal != nil && entry.job.Proposal.Clarification != nil && len(entry.job.Proposal.Clarification.Items) > 0 {
+			opts.Clarifications = append([]domain.SplitClarificationItem(nil), entry.job.Proposal.Clarification.Items...)
 		}
 		if !opts.MergedTaskIDsExplicit && len(opts.MergedTaskIDs) == 0 && len(entry.job.Options.MergedTaskIDs) > 0 {
 			opts.MergedTaskIDs = append([]string(nil), entry.job.Options.MergedTaskIDs...)
@@ -1018,8 +1022,11 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 	e.job.FinishedAt = &now
 
 	if err != nil {
-		if len(e.prevItems) > 0 && !opts.FreshReset {
-			// Preserve prior ready proposal on follow-up error.
+		if (len(e.prevItems) > 0 || (e.prevProposal != nil && e.prevProposal.Clarification != nil)) && !opts.FreshReset {
+			// Preserve prior ready proposal or clarification report on follow-up error.
+			if e.job.Proposal == nil && e.prevProposal != nil {
+				e.job.Proposal = cloneSplitProposal(e.prevProposal)
+			}
 			e.job.Status = domain.SplitJobReady
 			e.job.Stage = "追问未成功，已保留上一轮方案"
 			e.job.Error = err.Error()
@@ -1042,7 +1049,7 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 		}
 	}
 
-	if isAiFallback && !opts.FreshReset && len(e.prevItems) > 0 {
+	if isAiFallback && !opts.FreshReset && (len(e.prevItems) > 0 || (e.prevProposal != nil && e.prevProposal.Clarification != nil)) {
 		// Keep previous good draft items intact on follow-up AI fallback, and rewrite the misleading
 		// "已自动回退为内置规则拆解" notice so the user knows the previous AI proposal was preserved intact.
 		rewrittenWarnings := make([]string, 0, len(prop.Warnings))
@@ -1166,7 +1173,7 @@ func (m *splitJobManager) finishCancelled(taskID string, runID uint64) {
 	e.cancel = nil
 	e.job.UpdatedAt = now
 	e.job.FinishedAt = &now
-	if len(e.prevItems) > 0 {
+	if len(e.prevItems) > 0 || (e.prevProposal != nil && e.prevProposal.Clarification != nil) {
 		e.job.Proposal = cloneSplitProposal(e.prevProposal)
 		e.job.DraftItems = cloneSplitItems(e.prevItems)
 		e.job.Status = domain.SplitJobReady
@@ -1262,7 +1269,7 @@ func (s *Scheduler) CancelSplitJob(taskID string) (domain.SplitJob, bool) {
 	now := time.Now().UTC()
 	e.job.UpdatedAt = now
 	e.job.FinishedAt = &now
-	if len(e.prevItems) > 0 {
+	if len(e.prevItems) > 0 || (e.prevProposal != nil && e.prevProposal.Clarification != nil) {
 		e.job.Proposal = cloneSplitProposal(e.prevProposal)
 		e.job.DraftItems = cloneSplitItems(e.prevItems)
 		e.job.Status = domain.SplitJobReady
@@ -1295,6 +1302,9 @@ func (s *Scheduler) RetrySplitJob(ctx context.Context, taskID string) (domain.Sp
 	opts := job.Options
 	if len(job.DraftItems) > 0 {
 		opts.DraftItems = cloneSplitItems(job.DraftItems)
+	}
+	if len(opts.Clarifications) == 0 && job.Proposal != nil && job.Proposal.Clarification != nil && len(job.Proposal.Clarification.Items) > 0 {
+		opts.Clarifications = append([]domain.SplitClarificationItem(nil), job.Proposal.Clarification.Items...)
 	}
 	return s.StartSplitJob(ctx, id, opts)
 }

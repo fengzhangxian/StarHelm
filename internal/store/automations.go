@@ -85,15 +85,25 @@ func (s *Store) SaveAutomation(ctx context.Context, rule domain.AutomationRule) 
 	return err
 }
 
-// DeleteAutomation removes an AutomationRule and its run history.
-func (s *Store) DeleteAutomation(ctx context.Context, id string) error {
+// DeleteAutomation removes an AutomationRule and its run history, returning linked task IDs for cleanup.
+func (s *Store) DeleteAutomation(ctx context.Context, id string) ([]string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return nil
+		return nil, nil
+	}
+	var taskIDs []string
+	if rows, err := s.rdb().QueryContext(ctx, `SELECT task_id FROM automation_runs WHERE automation_id = ?`, id); err == nil {
+		for rows.Next() {
+			var tid string
+			if rows.Scan(&tid) == nil && strings.TrimSpace(tid) != "" {
+				taskIDs = append(taskIDs, strings.TrimSpace(tid))
+			}
+		}
+		_ = rows.Close()
 	}
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE automation_id = ?`, id)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM automations WHERE id = ?`, id)
-	return err
+	return taskIDs, err
 }
 
 // SaveAutomationRun upserts one AutomationRun history record.
@@ -173,24 +183,27 @@ func (s *Store) GetAutomationRunByTask(ctx context.Context, taskID string) (*dom
 	return &run, nil
 }
 
-// DeleteAutomationRun deletes a single run record by ID and returns its linked taskID (if any).
-func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, error) {
+// DeleteAutomationRun deletes a single non-running run record by ID and returns its automationID & linked taskID.
+func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, string, error) {
 	runID = strings.TrimSpace(runID)
 	if runID == "" {
-		return "", nil
+		return "", "", nil
 	}
-	var taskID string
-	err := s.rdb().QueryRowContext(ctx, `SELECT task_id FROM automation_runs WHERE id = ?`, runID).Scan(&taskID)
+	var autoID, taskID, status string
+	err := s.rdb().QueryRowContext(ctx, `SELECT automation_id, task_id, status FROM automation_runs WHERE id = ?`, runID).Scan(&autoID, &taskID, &status)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	if strings.EqualFold(strings.TrimSpace(status), "running") {
+		return "", "", errors.New("正在运行中的执行记录不可删除，请先中止任务")
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE id = ?`, runID); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return strings.TrimSpace(taskID), nil
+	return strings.TrimSpace(autoID), strings.TrimSpace(taskID), nil
 }
 
 // ClearAutomationRuns deletes all non-running execution runs (for one rule or globally when automationID == "").

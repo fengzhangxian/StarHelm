@@ -235,7 +235,7 @@ func buildAutomationDraftPrompt(req domain.AutomationDraftRequest, cfg domain.Ap
 
 	b.WriteString(`
 ## 可用提示词模板变量
-执行时系统会自动替换：{{date}}（今天 YYYY-MM-DD）、{{weekday}}（星期几）、{{week_range}}（本周范围）、{{repo}}（仓库名）、{{rule_name}}（规则名）。
+执行时系统会自动替换：{{date}}（今天 YYYY-MM-DD）、{{time}}（当前时间 HH:MM）、{{weekday}}（星期几）、{{week_range}}（本周范围）、{{repo}}（仓库名）、{{repo_path}}（仓库绝对路径）、{{rule_name}}（规则名）。
 
 ## 字段约束
 - trigger.kind 仅限："cron" | "interval" | "daily" | "weekly" | "manual" | "event"
@@ -467,10 +467,13 @@ func sanitizeAutomationDraft(cand domain.AutomationRule, current *domain.Automat
 		out.Effort = ""
 	}
 
-	// Match repoPath to configured repo if fuzzy name was returned.
-	out.RepoPath = resolveAutoRepoPath(out.RepoPath, cfg)
+	// Match repoPath to configured repo if fuzzy name was returned, preserving an explicitly set custom current.RepoPath.
+	out.RepoPath = resolveAutoRepoPath(out.RepoPath, current, cfg)
 	if out.RepoPath == "" {
 		out.IsCodeTask = false
+	}
+	if strings.TrimSpace(out.Sandbox) == "" && current != nil && strings.TrimSpace(current.Sandbox) != "" {
+		out.Sandbox = strings.TrimSpace(current.Sandbox)
 	}
 
 	switch out.PermissionMode {
@@ -582,10 +585,17 @@ func resolveValidAutoStation(cand domain.StationID, current *domain.AutomationRu
 	return domain.StationOrca
 }
 
-func resolveAutoRepoPath(cand string, cfg domain.AppSettings) string {
+func resolveAutoRepoPath(cand string, current *domain.AutomationRule, cfg domain.AppSettings) string {
 	s := strings.TrimSpace(cand)
 	if s == "" {
 		return ""
+	}
+	// Preserve an explicitly configured custom repoPath from the current draft when unchanged.
+	if current != nil {
+		curRepo := strings.TrimSpace(current.RepoPath)
+		if curRepo != "" && (strings.EqualFold(curRepo, s) || strings.EqualFold(filepath.Base(curRepo), s)) {
+			return curRepo
+		}
 	}
 	// Pass 1: exact path / name / basename match against configured repos & default workspace
 	for _, r := range cfg.Repos {

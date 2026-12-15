@@ -2153,13 +2153,22 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 		if e.Kind == "service" && relIsNoiseRepoName(e.Name) {
 			continue
 		}
-		if len(includeSet) > 0 && e.Kind == "service" && !includeSet[strings.ToLower(strings.TrimSpace(e.Name))] {
-			continue
+		if e.Kind == "service" {
+			if req.HasRepoFilter {
+				if !includeSet[strings.ToLower(strings.TrimSpace(e.Name))] {
+					continue
+				}
+			} else if len(includeSet) > 0 && !includeSet[strings.ToLower(strings.TrimSpace(e.Name))] {
+				continue
+			}
 		}
 		if !includeCfg && (e.Kind == "config" || e.Kind == "migration") {
 			continue
 		}
 		filtered = append(filtered, e)
+	}
+	if len(filtered) == 0 && (req.HasRepoFilter || !includeCfg) {
+		return nil, errors.New("请至少选择 1 个待回滚服务，或勾选包含配置/SQL 回滚")
 	}
 
 	stats := s.loadReleaseStepDurations(ctx)

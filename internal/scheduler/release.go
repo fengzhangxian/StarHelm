@@ -2993,6 +2993,9 @@ func (s *Scheduler) AnalyzeReleasePlan(ctx context.Context, taskIDs []string, us
 				res.Fallback = true
 				res.ErrorDetail = aiErr.Error()
 			}
+		} else {
+			res.Fallback = true
+			res.ErrorDetail = "未检测到可用的云端 AI 或本机工位，已自动使用本地确定性归并引擎"
 		}
 	}
 	return res, nil
@@ -3304,7 +3307,7 @@ func mergeAIReleaseAnalysis(base domain.ReleaseAnalysisResult, raw, engine strin
 
 func renderReleaseTechMarkdown(res domain.ReleaseAnalysisResult, chosen []domain.ReleaseItemView) string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("# 生产发布清单（%s）\n\n", res.ScopeLabel))
+	sb.WriteString(fmt.Sprintf("# 生产发布清单 · %s\n\n", res.ScopeLabel))
 	sb.WriteString(fmt.Sprintf("> 生成时间：%s · 分析引擎：%s\n\n", res.GeneratedAt.Local().Format("2006-01-02 15:04"), res.Engine))
 	sb.WriteString("**总览**：" + res.Summary + "\n\n")
 
@@ -3785,9 +3788,17 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 		}
 	}
 
-	plan, err := s.AnalyzeReleasePlan(ctx, scopeIDs, useAI)
-	if err != nil {
-		return nil, domain.ReleaseAnalysisResult{}, err
+	var (
+		plan domain.ReleaseAnalysisResult
+		err  error
+	)
+	if req.PlanOverride != nil && len(req.PlanOverride.SelectedTaskIDs) > 0 && strings.TrimSpace(req.PlanOverride.TechMarkdown) != "" {
+		plan = *req.PlanOverride
+	} else {
+		plan, err = s.AnalyzeReleasePlan(ctx, scopeIDs, useAI)
+		if err != nil {
+			return nil, domain.ReleaseAnalysisResult{}, err
+		}
 	}
 
 	batch := strings.TrimSpace(req.Batch)
