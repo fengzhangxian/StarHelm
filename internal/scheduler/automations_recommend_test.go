@@ -3,9 +3,11 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -399,5 +401,96 @@ func TestAutomationMultipleConsecutiveRunsNeverCollideOnExternalID(t *testing.T)
 	}
 	if len(runs) != 3 {
 		t.Fatalf("expected 3 consecutive automation runs recorded, got %d", len(runs))
+	}
+}
+
+func TestAutomationCompletedSuppressesGenericNotification(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	reg := agents.NewRegistry()
+	claudeMock := &mockRunner{id: domain.StationClaude}
+	reg.Register(claudeMock)
+	notif := &mockNotifier{}
+	var emittedDone []string
+	var emitMu sync.Mutex
+	sched := New(st, probe.New(), sources.NewSyncer(st), reg, notif, func(ev string, payload any) {
+		if ev == "task:done" {
+			emitMu.Lock()
+			if m, ok := payload.(map[string]any); ok {
+				emittedDone = append(emittedDone, fmt.Sprint(m["taskId"]))
+			}
+			emitMu.Unlock()
+		}
+	})
+	sched.mu.Lock()
+	sched.stations = []domain.StationProbe{{ID: domain.StationClaude, Name: "Claude Code", Ready: true, SupportsDetach: true}}
+	sched.mu.Unlock()
+
+	saved, err := sched.SaveAutomation(ctx, domain.AutomationRule{
+		Name:       "静默完成测试",
+		Enabled:    true,
+		AutoAccept: true,
+		Prompt:     "执行同步",
+		StationID:  domain.StationClaude,
+		Trigger:    domain.AutomationTrigger{Kind: "manual"},
+		Callbacks: []domain.AutomationCallback{
+			{ID: "cb_fail", Enabled: true, Kind: "notify", OnStatus: "failed"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation: %v", err)
+	}
+
+	run, err := sched.RunAutomationNow(ctx, saved.ID, "manual", "")
+	if err != nil || run.TaskID == "" {
+		t.Fatalf("RunAutomationNow failed: run=%+v err=%v", run, err)
+	}
+
+	// Wait briefly for mock session start, then emit completion
+	var sess *mockSession
+	for i := 0; i < 40; i++ {
+		claudeMock.mu.Lock()
+		sess = claudeMock.sessions[run.TaskID]
+		claudeMock.mu.Unlock()
+		if sess != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sess == nil {
+		t.Fatalf("expected mock session started for %s", run.TaskID)
+	}
+	sess.emit(agents.AgentEvent{Kind: agents.EventCompleted, Summary: "同步完成，无变更"})
+
+	// Wait for async onTaskTerminalForAutomation completion
+	var completed bool
+	for i := 0; i < 40; i++ {
+		if r, _ := st.GetAutomationRunByTask(ctx, run.TaskID); r != nil && r.Status == "completed" {
+			completed = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !completed {
+		t.Fatalf("expected automation run to reach completed status")
+	}
+
+	notif.mu.Lock()
+	gotNotifs := append([]string(nil), notif.notifs...)
+	gotSounds := append([]string(nil), notif.sounds...)
+	notif.mu.Unlock()
+	if len(gotNotifs) != 0 || len(gotSounds) != 0 {
+		t.Fatalf("expected zero desktop notifications/sounds for completed automation task, got notifs=%v sounds=%v", gotNotifs, gotSounds)
+	}
+	emitMu.Lock()
+	gotDone := append([]string(nil), emittedDone...)
+	emitMu.Unlock()
+	if len(gotDone) != 0 {
+		t.Fatalf("expected zero task:done push events for completed automation task, got %v", gotDone)
 	}
 }

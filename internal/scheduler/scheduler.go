@@ -8020,23 +8020,28 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				s.emit("state:changed", nil)
 				go s.deliverQueuedMessageAsync(taskID, *nextQueued)
 			} else {
+				isAutoTask := strings.HasPrefix(taskID, "auto_tsk_")
 				if zeroOutputBounce {
 					s.armZeroOutputReattachBackoff(taskID)
 				} else {
 					s.clearReattachBackoff(taskID)
-					s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 已提交待验收", stationName), title, "completed")
+					if !isAutoTask {
+						s.notifyWithSound(ctx, fmt.Sprintf("星舵 · %s 已提交待验收", stationName), title, "completed")
+					}
 				}
 				s.tryIngestReleasePipelineMarkers(ctx, taskID, ev.Summary+"\n"+finalScreen)
 				s.reconcileReleasePipelineOnTaskIdle(ctx, taskID)
 				s.refreshTrayBadge(ctx)
 				s.emit("state:changed", nil)
 				if !zeroOutputBounce {
-					s.emit("task:done", map[string]any{
-						"taskId":  taskID,
-						"title":   title,
-						"station": stationName,
-						"message": strings.TrimSpace(ev.Summary),
-					})
+					if !isAutoTask {
+						s.emit("task:done", map[string]any{
+							"taskId":  taskID,
+							"title":   title,
+							"station": stationName,
+							"message": strings.TrimSpace(ev.Summary),
+						})
+					}
 					s.onTaskTerminalForAutomation(ctx, taskID, "completed", ev.Summary, "")
 					go s.TriggerDependentTasks(context.Background(), taskID)
 					if finTask, gErr := s.store.GetTaskMeta(ctx, taskID); gErr == nil && finTask != nil && finTask.AutoCrossReview && finTask.IsCodeTask {
@@ -9496,7 +9501,9 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 			cur.WritebackError = ""
 			return true, nil
 		})
-		s.playSoundForEvent(ctx, "completed")
+		if !strings.HasPrefix(taskID, "auto_tsk_") {
+			s.playSoundForEvent(ctx, "completed")
+		}
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
 		return "", nil
