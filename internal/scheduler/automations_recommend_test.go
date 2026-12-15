@@ -335,3 +335,69 @@ func TestAutomationSkipIfRunning(t *testing.T) {
 		t.Fatalf("expected stale running status with completed task to not block future runs")
 	}
 }
+
+func TestAutomationMultipleConsecutiveRunsNeverCollideOnExternalID(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	saved, err := sched.SaveAutomation(ctx, domain.AutomationRule{
+		Name:      "定时同步回归测试",
+		Enabled:   true,
+		Prompt:    "检查并同步 {{date}}",
+		StationID: domain.StationCloudAI,
+		Trigger:   domain.AutomationTrigger{Kind: "cron", CronExpr: "*/30 9-21 * * 1-5"},
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation: %v", err)
+	}
+
+	// Verify SaveTask defensively populates ExternalID = ID when omitted, preventing UNIQUE(source, external_id) collisions.
+	for _, id := range []string{"loc_legacy_1", "loc_legacy_2"} {
+		if err := st.SaveTask(ctx, domain.Task{
+			ID:     id,
+			Source: domain.SourceLocal,
+			Title:  "空ExternalID防御测试 " + id,
+			Status: domain.StatusInbox,
+		}); err != nil {
+			t.Fatalf("SaveTask(%s) with empty ExternalID failed: %v", id, err)
+		}
+		got, err := st.GetTask(ctx, id)
+		if err != nil || got == nil || got.ExternalID != id {
+			t.Fatalf("expected SaveTask(%s) to default ExternalID=%q, got %+v (err=%v)", id, id, got, err)
+		}
+	}
+
+	seenTaskIDs := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		run, _ := sched.RunAutomationNow(ctx, saved.ID, "cron", "")
+		if run.ID == "" {
+			t.Fatalf("run #%d returned empty run ID", i+1)
+		}
+		if run.TaskID == "" {
+			t.Fatalf("run #%d failed to create task (error=%q)", i+1, run.Error)
+		}
+		if seenTaskIDs[run.TaskID] {
+			t.Fatalf("run #%d reused duplicate taskID %q", i+1, run.TaskID)
+		}
+		seenTaskIDs[run.TaskID] = true
+		tk, err := st.GetTask(ctx, run.TaskID)
+		if err != nil || tk == nil {
+			t.Fatalf("run #%d GetTask(%s): %v", i+1, run.TaskID, err)
+		}
+		if tk.ExternalID != tk.ID {
+			t.Fatalf("run #%d expected ExternalID == ID (%q), got %q", i+1, tk.ID, tk.ExternalID)
+		}
+	}
+
+	runs, err := st.ListAutomationRuns(ctx, saved.ID, 10)
+	if err != nil {
+		t.Fatalf("ListAutomationRuns: %v", err)
+	}
+	if len(runs) != 3 {
+		t.Fatalf("expected 3 consecutive automation runs recorded, got %d", len(runs))
+	}
+}

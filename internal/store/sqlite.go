@@ -637,6 +637,9 @@ func (s *Store) SaveTask(ctx context.Context, t domain.Task) error {
 		t.CreatedAt = now
 	}
 	t.UpdatedAt = now
+	if strings.TrimSpace(t.ExternalID) == "" && strings.TrimSpace(t.ID) != "" {
+		t.ExternalID = strings.TrimSpace(t.ID)
+	}
 	if t.WritebackStatus == "" {
 		t.WritebackStatus = domain.WritebackNone
 	}

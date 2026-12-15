@@ -338,6 +338,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	taskID := "auto_tsk_" + uuid.NewString()[:8]
 	t := domain.Task{
 		ID:          taskID,
+		ExternalID:  taskID,
 		Source:      domain.SourceLocal,
 		SourceLabel: "自动化",
 		Title:       taskTitle,
@@ -350,7 +351,30 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 		UpdatedAt:   now,
 	}
 	if err := s.store.SaveTask(ctx, t); err != nil {
-		return domain.AutomationRun{}, err
+		fin := time.Now().UTC()
+		failedRun := domain.AutomationRun{
+			ID:             runID,
+			AutomationID:   rule.ID,
+			AutomationName: rule.Name,
+			TriggerReason:  triggerReason,
+			Status:         "failed",
+			StartedAt:      now,
+			FinishedAt:     &fin,
+			DurationSec:    max(0, int(fin.Sub(now).Seconds())),
+			Error:          "创建自动化任务失败：" + err.Error(),
+		}
+		_ = s.store.SaveAutomationRun(ctx, failedRun)
+		failedRun.CallbackResults = s.executeAutomationCallbacks(ctx, *rule, failedRun)
+		_ = s.store.SaveAutomationRun(ctx, failedRun)
+		rule.LastRunAt = &now
+		rule.LastStatus = "failed"
+		rule.RunCount++
+		if nextRun, nErr := ComputeNextAutomationRun(*rule, now); nErr == nil {
+			rule.NextRunAt = nextRun
+		}
+		_ = s.store.SaveAutomation(ctx, *rule)
+		s.emit("automation:changed", nil)
+		return failedRun, err
 	}
 
 	run := domain.AutomationRun{
@@ -697,8 +721,10 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 				desc += "【前置自动化产出】\n" + run.Summary
 			}
 			now := time.Now().UTC()
+			newID := "loc_" + uuid.NewString()[:8]
 			newT := domain.Task{
-				ID:          "loc_" + uuid.NewString()[:8],
+				ID:          newID,
+				ExternalID:  newID,
 				Source:      domain.SourceLocal,
 				SourceLabel: "自动化后续",
 				Title:       ft,
