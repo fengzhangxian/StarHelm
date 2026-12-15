@@ -180,22 +180,47 @@ func (c *YunxiaoCodeupClient) ListRepositories(ctx context.Context, cfg domain.A
 	if err != nil {
 		return nil, err
 	}
-	args := map[string]any{
-		"organizationId": strings.TrimSpace(orgID),
-		"archived":       false,
-		"orderBy":        "last_activity_at",
-		"sort":           "desc",
-		"perPage":        50,
-		"page":           1,
+	const perPage = 50
+	var all []CodeupRepo
+	seen := map[string]bool{}
+	for page := 1; page <= 4; page++ {
+		if ctx.Err() != nil {
+			break
+		}
+		args := map[string]any{
+			"organizationId": strings.TrimSpace(orgID),
+			"archived":       false,
+			"orderBy":        "last_activity_at",
+			"sort":           "desc",
+			"perPage":        perPage,
+			"page":           page,
+		}
+		if s := strings.TrimSpace(search); s != "" {
+			args["search"] = s
+		}
+		raw, err := cli.CallTool(ctx, "yunxiao__list_repositories", args)
+		if err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
+		}
+		batch := ParseCodeupRepositories(raw)
+		for _, r := range batch {
+			k := strings.ToLower(fallbackStr(r.ID, r.PathWithNS))
+			if k != "" && seen[k] {
+				continue
+			}
+			if k != "" {
+				seen[k] = true
+			}
+			all = append(all, r)
+		}
+		if len(batch) < perPage {
+			break
+		}
 	}
-	if s := strings.TrimSpace(search); s != "" {
-		args["search"] = s
-	}
-	raw, err := cli.CallTool(ctx, "yunxiao__list_repositories", args)
-	if err != nil {
-		return nil, err
-	}
-	return ParseCodeupRepositories(raw), nil
+	return all, nil
 }
 
 func (c *YunxiaoCodeupClient) ListAssignedOpenMRs(ctx context.Context, cfg domain.AppSettings, orgID, reviewerID string, projectIDs []string) ([]CodeupMR, error) {
@@ -203,17 +228,10 @@ func (c *YunxiaoCodeupClient) ListAssignedOpenMRs(ctx context.Context, cfg domai
 	if err != nil {
 		return nil, err
 	}
-	args := map[string]any{
-		"organizationId": strings.TrimSpace(orgID),
-		"state":          "opened",
-		"orderBy":        "updated_at",
-		"sort":           "desc",
-		"perPage":        50,
-		"page":           1,
-	}
-	if strings.TrimSpace(reviewerID) != "" {
-		args["reviewerIds"] = strings.TrimSpace(reviewerID)
-	}
+	const perPage = 50
+	var all []CodeupMR
+	seen := map[string]bool{}
+	var encProj string
 	if len(projectIDs) > 0 {
 		enc := make([]string, 0, len(projectIDs))
 		for _, pid := range projectIDs {
@@ -222,16 +240,47 @@ func (c *YunxiaoCodeupClient) ListAssignedOpenMRs(ctx context.Context, cfg domai
 				enc = append(enc, encodeCodeupRepoID(pid))
 			}
 		}
-		if len(enc) > 0 {
-			args["projectIds"] = strings.Join(enc, ",")
+		encProj = strings.Join(enc, ",")
+	}
+	for page := 1; page <= 4; page++ {
+		if ctx.Err() != nil {
+			break
+		}
+		args := map[string]any{
+			"organizationId": strings.TrimSpace(orgID),
+			"state":          "opened",
+			"orderBy":        "updated_at",
+			"sort":           "desc",
+			"perPage":        perPage,
+			"page":           page,
+		}
+		if strings.TrimSpace(reviewerID) != "" {
+			args["reviewerIds"] = strings.TrimSpace(reviewerID)
+		}
+		if encProj != "" {
+			args["projectIds"] = encProj
+		}
+		raw, err := cli.CallTool(ctx, "yunxiao__list_change_requests", args)
+		if err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
+		}
+		batch := ParseCodeupMRList(raw, orgID)
+		for _, mr := range batch {
+			k := strings.ToLower(fallbackStr(mr.RepoID, mr.RepoName)) + "#" + mr.LocalID
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			all = append(all, mr)
+		}
+		if len(batch) < perPage {
+			break
 		}
 	}
-	raw, err := cli.CallTool(ctx, "yunxiao__list_change_requests", args)
-	if err != nil {
-		return nil, err
-	}
-	mrs := ParseCodeupMRList(raw, orgID)
-	return mrs, nil
+	return all, nil
 }
 
 func (c *YunxiaoCodeupClient) GetMRDetail(ctx context.Context, cfg domain.AppSettings, orgID, repoID, localID string) (CodeupMR, error) {
@@ -283,6 +332,8 @@ func (c *YunxiaoCodeupClient) ListComments(ctx context.Context, cfg domain.AppSe
 	}
 	var all []CodeupComment
 	seen := map[string]bool{}
+	var firstErr error
+	anyOK := false
 	for _, ct := range []string{"GLOBAL_COMMENT", "INLINE_COMMENT"} {
 		for _, st := range []string{"OPENED", "DRAFT"} {
 			raw, err := cli.CallTool(ctx, "yunxiao__list_change_request_comments", map[string]any{
@@ -294,8 +345,12 @@ func (c *YunxiaoCodeupClient) ListComments(ctx context.Context, cfg domain.AppSe
 				"resolved":       false,
 			})
 			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
 				continue
 			}
+			anyOK = true
 			for _, cm := range ParseCodeupComments(raw) {
 				key := cm.BizID
 				if key == "" {
@@ -308,6 +363,9 @@ func (c *YunxiaoCodeupClient) ListComments(ctx context.Context, cfg domain.AppSe
 				all = append(all, cm)
 			}
 		}
+	}
+	if !anyOK && firstErr != nil {
+		return nil, firstErr
 	}
 	return all, nil
 }
@@ -542,16 +600,19 @@ func parseFlexibleTime(v any) time.Time {
 		if s == "" {
 			return time.Time{}
 		}
+		cstLoc := time.FixedZone("CST", 8*3600)
 		for _, layout := range []string{
 			time.RFC3339Nano,
 			time.RFC3339,
 			"2006-01-02T15:04:05.000+08:00",
 			"2006-01-02T15:04:05+08:00",
-			"2006-01-02 15:04:05",
 		} {
 			if parsed, err := time.Parse(layout, s); err == nil {
 				return parsed.UTC()
 			}
+		}
+		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", s, cstLoc); err == nil {
+			return parsed.UTC()
 		}
 		if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
 			if ms > 1e12 {

@@ -331,11 +331,15 @@ const styles = StyleSheet.create({
   },
   labelInput: {
     flex: 1,
-    height: 32,
+    minHeight: 38,
     borderRadius: RADIUS.sm,
     borderWidth: 1,
-    paddingHorizontal: 9,
-    fontSize: 13,
+    paddingHorizontal: 10,
+    paddingVertical: 0,
+    fontSize: 13.5,
+    lineHeight: 19,
+    textAlignVertical: 'center',
+    includeFontPadding: false,
   },
   ownerChip: {
     paddingHorizontal: 7,

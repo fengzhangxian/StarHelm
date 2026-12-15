@@ -150,8 +150,12 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	}
 
 	if in.BatchTotal > 1 {
-		b.WriteString(fmt.Sprintf("\n【本批次完整审查范围：第 %d / %d 批（共 %d 个文件，无截断）】\n", in.BatchIndex, in.BatchTotal, len(in.BatchFiles)))
-		b.WriteString("其余变更文件由其他并行批次完整审查并自动汇总。请专注完整审查本批次文件，不要因为其他批次的文件不在这里而写「Diff 有截断」或「未完整覆核」。\n")
+		truncLabel := "无截断"
+		if in.DiffTruncated {
+			truncLabel = "部分超长文件已节选"
+		}
+		b.WriteString(fmt.Sprintf("\n【本批次审查范围：第 %d / %d 批（共 %d 个文件，%s）】\n", in.BatchIndex, in.BatchTotal, len(in.BatchFiles), truncLabel))
+		b.WriteString("其余变更文件由其他并行批次审查并自动汇总。请专注审查本批次文件，不要因为其他批次的文件不在这里而写「未完整覆核」。\n")
 		for _, bf := range in.BatchFiles {
 			b.WriteString("- " + bf + "\n")
 		}
@@ -170,8 +174,58 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 
 var (
 	codeFenceJSONRe    = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
-	trailingCommaRe    = regexp.MustCompile(`,\s*([}\]])`)
+	reviewOutsourceRe  = regexp.MustCompile(`外包(?:同事|人员|研发|同学|团队|后端|前端|测试)?`)
+	reviewLineDigitsRe = regexp.MustCompile(`\d+`)
 )
+
+// stripJSONTrailingCommas removes trailing commas before '}' or ']' ONLY outside quoted JSON strings,
+// preventing corruption of legitimate commas inside code suggestions.
+func stripJSONTrailingCommas(raw string) string {
+	var out strings.Builder
+	out.Grow(len(raw))
+	inStr := false
+	esc := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if inStr {
+			out.WriteByte(ch)
+			if esc {
+				esc = false
+			} else if ch == '\\' {
+				esc = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+			out.WriteByte(ch)
+			continue
+		}
+		if ch == ',' {
+			j := i + 1
+			for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+				j++
+			}
+			if j < len(raw) && (raw[j] == '}' || raw[j] == ']') {
+				continue
+			}
+		}
+		out.WriteByte(ch)
+	}
+	return out.String()
+}
+
+// SanitizeReviewComment strips forbidden labels and obvious AI boilerplate before posting to Yunxiao.
+func SanitizeReviewComment(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
+	if s == "" {
+		return ""
+	}
+	s = reviewOutsourceRe.ReplaceAllString(s, "协作研发")
+	return strings.TrimSpace(s)
+}
 
 // ParseReviewAIJSON resiliently extracts and parses the structured JSON review output from LLM responses.
 func ParseReviewAIJSON(raw string) (ParsedReviewOutput, bool) {
@@ -181,7 +235,7 @@ func ParseReviewAIJSON(raw string) (ParsedReviewOutput, bool) {
 	}
 	candidates := extractReviewJSONCandidates(s)
 	for _, cand := range candidates {
-		cleaned := trailingCommaRe.ReplaceAllString(strings.TrimSpace(cand), "$1")
+		cleaned := stripJSONTrailingCommas(strings.TrimSpace(cand))
 		if parsed, ok := tryUnmarshalReviewJSON(cleaned); ok {
 			return parsed, true
 		}
@@ -363,6 +417,13 @@ func (fi *flexInt) UnmarshalJSON(b []byte) error {
 			*fi = flexInt(n)
 			return nil
 		}
+		// Handle range strings like "L142-L150" or "142~150" by extracting the first positive integer.
+		if m := reviewLineDigitsRe.FindString(str); m != "" {
+			if n, err := strconv.Atoi(m); err == nil {
+				*fi = flexInt(n)
+				return nil
+			}
+		}
 	}
 	return nil
 }
@@ -426,19 +487,9 @@ func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
 	}
 	if vLow == "pass" || vLow == "approved" || vLow == "ok" || vLow == "lgtm" {
 		if len(out.Findings) > 0 {
-			// If AI emitted concrete findings alongside "pass", keep verdict "issues" unless all are empty.
-			hasBlocker := false
-			for _, f := range out.Findings {
-				if f.Severity == "blocker" {
-					hasBlocker = true
-					break
-				}
-			}
-			if hasBlocker {
-				out.Verdict = "issues"
-			} else {
-				out.Verdict = "pass"
-			}
+			// Consistent with multi-batch merge: whenever concrete findings exist, keep verdict "issues"
+			// so unattended auto-PASS never silently approves while posting findings.
+			out.Verdict = "issues"
 		} else {
 			out.Verdict = "pass"
 		}

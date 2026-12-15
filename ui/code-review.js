@@ -14,20 +14,27 @@
     loading: false,
     syncing: false,
     submitting: false,
+    stoppingId: '',
     items: [],
     stats: null,
     selectedId: '',
     filter: 'all', // all | pending | active | issues | passed
+    repoFilter: '',
+    hideClosed: false,
     search: '',
     searchComposing: false,
+    listDrawerOpen: false,
     detailTab: 'review', // review | diff | history
     commentFormatOverride: {}, // id -> inline_and_summary | global_only
+    mrDescExpanded: {}, // id -> bool
     triggerOpen: false,
     triggerInput: '',
     rerunOpen: false,
     rerunHint: '',
+    pendingConfirm: null, // { itemId, action, title, note, tone }
     menuOpenId: '',
     editingFindingId: '',
+    addingFinding: null, // { itemId, severity, filePath, line, title, detail, suggestion }
     draftSaveTimers: {},
     dirtyDrafts: {}, // id -> { summary, findings }
     diffCache: {},   // cacheKey -> diffPreview string
@@ -42,8 +49,10 @@
     diffFileSearchComposing: false,
     diffFileFilter: 'all', // all | unreviewed | findings
     inlineCommentDraft: null, // { itemId, filePath, line, severity, title, suggestion }
-    pendingDiffJump: null, // { filePath, line }
+    pendingDiffJump: null, // { filePath, line, retried? }
+    pendingRefresh: false,
     eventDebounceTimer: null,
+    elapsedTimer: null,
   };
 
   const STATUS_META = {
@@ -102,6 +111,77 @@
     return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m${Math.round(s % 60)}s`;
   }
 
+  function fmtElapsedFromISO(iso) {
+    if (!iso) return '';
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return '';
+    const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (sec < 60) return `${sec}s`;
+    return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}s`;
+  }
+
+  function renderMdSafe(raw) {
+    const txt = String(raw || '').trim();
+    if (!txt) return '';
+    const fn = C()?.renderMarkdown;
+    if (typeof fn === 'function') {
+      try { return fn(txt); } catch (_) {}
+    }
+    return esc(txt).replace(/\n/g, '<br>');
+  }
+
+  function ensureElapsedTimer() {
+    const hasRunning = isPanelActive() && S.items.some(x => x.status === 'reviewing');
+    if (hasRunning && !S.elapsedTimer) {
+      S.elapsedTimer = setInterval(() => {
+        if (!isPanelActive()) {
+          clearInterval(S.elapsedTimer);
+          S.elapsedTimer = null;
+          return;
+        }
+        const nodes = document.querySelectorAll('.cr-elapsed[data-cr-started-at]');
+        if (!nodes.length) return;
+        nodes.forEach(el => {
+          const v = fmtElapsedFromISO(el.dataset.crStartedAt);
+          if (v) el.textContent = v;
+        });
+      }, 1000);
+    } else if (!hasRunning && S.elapsedTimer) {
+      clearInterval(S.elapsedTimer);
+      S.elapsedTimer = null;
+    }
+  }
+
+  function listUniqueRepos() {
+    const set = new Set();
+    S.items.forEach(it => {
+      const r = String(it.repoName || it.repoId || '').trim();
+      if (r) set.add(r);
+    });
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }
+
+  function getOrderedFindings(item) {
+    const list = Array.isArray(item?.findings) ? item.findings : [];
+    return list.map((f, fIdx) => ({ f, fIdx })).sort((a, b) => {
+      const aBlk = a.f?.severity === 'blocker' ? 0 : 1;
+      const bBlk = b.f?.severity === 'blocker' ? 0 : 1;
+      if (aBlk !== bBlk) return aBlk - bBlk;
+      return a.fIdx - b.fIdx;
+    });
+  }
+
+  function splitDiffCodeSign(code) {
+    const s = String(code ?? '');
+    if (s.startsWith('+') || s.startsWith('-')) {
+      return { sign: s[0], rest: s.slice(1) };
+    }
+    if (s.startsWith(' ')) {
+      return { sign: ' ', rest: s.slice(1) };
+    }
+    return { sign: '', rest: s };
+  }
+
   function mergeItemsPreservingDrafts(incoming) {
     const list = Array.isArray(incoming) ? incoming : [];
     return list.map(it => {
@@ -131,6 +211,8 @@
       if (S.filter === 'active' && !['queued', 'reviewing'].includes(it.status)) return false;
       if (S.filter === 'issues' && !(it.verdict === 'issues' || ['commented', 'rejected'].includes(it.status))) return false;
       if (S.filter === 'passed' && it.status !== 'passed') return false;
+      if (S.filter === 'all' && S.hideClosed && (it.status === 'closed' || it.status === 'skipped')) return false;
+      if (S.repoFilter && String(it.repoName || it.repoId || '') !== S.repoFilter) return false;
       if (q) {
         const hay = `${it.repoName || ''} #${it.localId || ''} ${it.title || ''} ${it.authorName || ''} ${it.sourceBranch || ''} ${it.targetBranch || ''} ${it.linkedWorkitemSerial || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -293,27 +375,44 @@
     if (!box) return;
 
     const targetLine = Number(req.line || 0);
+    const normReqFile = req.filePath ? normDiffPath(req.filePath).toLowerCase() : '';
     let targetEl = null;
     if (targetLine > 0) {
-      targetEl = box.querySelector(`.cr-diff-line[data-cr-diff-line="${targetLine}"]`);
-      if (!targetEl) {
+      const candidates = [...box.querySelectorAll(`.cr-diff-line[data-cr-diff-line="${targetLine}"]`)];
+      if (candidates.length === 1) {
+        targetEl = candidates[0];
+      } else if (candidates.length > 1 && normReqFile) {
+        targetEl = candidates.find(el => {
+          const f = normDiffPath(el.dataset.crDiffFile || '').toLowerCase();
+          return f === normReqFile || f.endsWith('/' + normReqFile) || normReqFile.endsWith('/' + f);
+        }) || candidates[0];
+      }
+      if (!targetEl && !req.retried) {
         const cur = getSelectedItem();
         const selFile = cur ? S.selectedDiffFile[cur.id] : '';
         const fKey = cur && selFile ? diffFileCacheKey(cur, selFile) : '';
         if (fKey && !S.diffFileExpanded[fKey] && box.querySelector('[data-cr-expand-file-diff]')) {
           S.diffFileExpanded[fKey] = true;
+          S.pendingDiffJump = { ...req, retried: true };
           updateDetailDOM();
+          requestAnimationFrame(() => flushPendingDiffJump());
+          return;
+        }
+        if (cur && !S.diffExpanded[cur.id] && box.querySelector('[data-cr-expand-diff]')) {
+          S.diffExpanded[cur.id] = true;
+          S.pendingDiffJump = { ...req, retried: true };
+          updateDetailDOM();
+          requestAnimationFrame(() => flushPendingDiffJump());
           return;
         }
       }
     }
     S.pendingDiffJump = null;
-    if (!targetEl && req.filePath) {
-      const normFile = normDiffPath(req.filePath).toLowerCase();
+    if (!targetEl && normReqFile) {
       const headers = [...box.querySelectorAll('.cr-diff-file-hd')];
       targetEl = headers.find(hd => {
         const p = normDiffPath(hd.dataset.crDiffFile).toLowerCase();
-        return p === normFile || p.endsWith('/' + normFile) || normFile.endsWith('/' + p);
+        return p === normReqFile || p.endsWith('/' + normReqFile) || normReqFile.endsWith('/' + p);
       }) || null;
     }
     if (targetEl) {
@@ -411,11 +510,116 @@
         summary: dirty.summary,
         findings: dirty.findings,
       });
-    } catch (_) {
-    } finally {
       if (S.dirtyDrafts[id] === dirty) {
         delete S.dirtyDrafts[id];
       }
+    } catch (err) {
+      C()?.toast?.('草稿自动保存失败，已保留本地编辑：' + (err?.message || err), 'warn');
+    }
+  }
+
+  async function stopReview(id) {
+    const core = C();
+    if (!id || S.stoppingId === id) return;
+    S.stoppingId = id;
+    updateDetailDOM();
+    try {
+      const res = await core.callBackend('stopCodeReview', { id });
+      if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+      if (res?.stats) S.stats = res.stats;
+      core.toast?.('已停止本次评审');
+    } catch (err) {
+      core.toast?.('停止评审失败：' + (err?.message || err), 'warn');
+    } finally {
+      if (S.stoppingId === id) S.stoppingId = '';
+      rerenderIfActive(true);
+    }
+  }
+
+  function requestActionConfirm(item, action) {
+    if (!item?.id) return;
+    const findings = Array.isArray(item.findings) ? item.findings : [];
+    const includedCnt = findings.filter(f => f.included !== false).length;
+    const blockerCnt = findings.filter(f => f.included !== false && f.severity === 'blocker').length;
+    if (action === 'PASS') {
+      const warnings = [];
+      if (blockerCnt > 0) warnings.push(`当前仍有 ${blockerCnt} 条「需修改」意见`);
+      else if (includedCnt > 0) warnings.push(`当前勾选了 ${includedCnt} 条评审意见`);
+      if (item.highRisk) warnings.push('命中高风险护栏');
+      const note = warnings.length
+        ? `${warnings.join(' · ')}，仍要向云效提交评审通过（PASS）吗？`
+        : '确认向云效提交评审通过（PASS）？';
+      S.pendingConfirm = {
+        itemId: item.id,
+        action: 'PASS',
+        title: '确认通过 (PASS)',
+        note,
+        tone: warnings.length ? 'warn' : 'primary',
+      };
+    } else if (action === 'NOT_PASS') {
+      S.pendingConfirm = {
+        itemId: item.id,
+        action: 'NOT_PASS',
+        title: '确认提交不通过 (NOT_PASS)',
+        note: `将向云效提交「不通过」并阻塞合并${includedCnt > 0 ? `，同时附带 ${includedCnt} 条已勾选意见` : ''}。`,
+        tone: 'danger',
+      };
+    } else if (action === 'COMMENT_ONLY') {
+      S.pendingConfirm = {
+        itemId: item.id,
+        action: 'COMMENT_ONLY',
+        title: item.status === 'draft_saved' ? '确认正式发布草稿' : '确认发布评审意见',
+        note: `将向云效发布${includedCnt > 0 ? ` ${includedCnt} 条已勾选意见与` : ''}评审总结（不改变通过状态）。`,
+        tone: 'primary',
+      };
+    } else if (action === 'dismiss') {
+      S.pendingConfirm = {
+        itemId: item.id,
+        action: 'dismiss',
+        title: '确认忽略此 MR',
+        note: '忽略后将不再自动跟进此 MR，需要时仍可手动点击重新评审。',
+        tone: 'warn',
+      };
+    } else if (action === 'delete') {
+      S.pendingConfirm = {
+        itemId: item.id,
+        action: 'delete',
+        title: '确认删除本地记录',
+        note: '仅删除星舵本地评审记录，不会影响云效上的 MR 或已发布评论。',
+        tone: 'danger',
+      };
+    } else {
+      return;
+    }
+    S.menuOpenId = '';
+    S.rerunOpen = false;
+    updateDetailDOM();
+  }
+
+  async function executePendingConfirm() {
+    const req = S.pendingConfirm;
+    if (!req) return;
+    const item = S.items.find(x => x.id === req.itemId) || getSelectedItem();
+    S.pendingConfirm = null;
+    if (!item) { updateDetailDOM(); return; }
+    if (req.action === 'PASS' || req.action === 'NOT_PASS' || req.action === 'COMMENT_ONLY') {
+      await submitReview(item, req.action, false);
+    } else if (req.action === 'dismiss') {
+      try {
+        const res = await C().callBackend('dismissCodeReview', { id: item.id });
+        if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+        if (res?.stats) S.stats = res.stats;
+        C()?.toast?.('已忽略该 MR');
+        rerenderIfActive(true);
+      } catch (err) { C()?.toast?.('操作失败：' + (err?.message || err), 'warn'); updateDetailDOM(); }
+    } else if (req.action === 'delete') {
+      try {
+        const res = await C().callBackend('deleteCodeReview', { id: item.id });
+        if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+        if (res?.stats) S.stats = res.stats;
+        C()?.toast?.('已删除评审记录');
+        rerenderIfActive(true);
+      } catch (err) { C()?.toast?.('删除失败：' + (err?.message || err), 'warn'); updateDetailDOM(); }
     }
   }
 
@@ -476,6 +680,7 @@
   function renderInlineFindingHTML(f, fIdx, isWorking) {
     const inc = f.included !== false;
     const isBlocker = f.severity === 'blocker';
+    const isEdit = S.editingFindingId === f.id;
     return `
       <div class="cr-diff-inline-finding${inc ? '' : ' is-excluded'}${isBlocker ? ' is-blocker' : ''}">
         <div class="cr-diff-if-hd">
@@ -485,10 +690,27 @@
           <span class="cr-sev-pill ${isBlocker ? 'is-blocker' : 'is-sug'}">${isBlocker ? '需修改' : '建议'}</span>
           <strong class="cr-diff-if-title">${esc(f.title || '')}</strong>
           ${f.published ? '<span class="cr-anchor-tag is-ok">已发</span>' : (f.isDraft ? '<span class="cr-anchor-tag is-draft">草稿</span>' : '')}
-          <button type="button" class="cr-link-btn" style="margin-left:auto" data-cr-del-finding="${fIdx}" title="移除该条意见">移除</button>
+          <div class="cr-finding-acts">
+            <button type="button" class="cr-link-btn" data-cr-edit-finding="${esc(f.id)}">${isEdit ? '完成' : '编辑'}</button>
+            <button type="button" class="cr-link-btn" data-cr-ignore-rule="${fIdx}" title="把这类问题记入当前仓库忽略规则，后续评审不再报">忽略此类</button>
+            ${!isWorking ? `<button type="button" class="cr-link-btn is-danger" data-cr-del-finding="${fIdx}" title="删除该条意见">删除</button>` : ''}
+          </div>
         </div>
-        ${f.detail && f.detail !== f.title ? `<div class="cr-diff-if-detail">${esc(f.detail)}</div>` : ''}
-        ${f.suggestion ? `<div class="cr-diff-if-sug"><strong>改法：</strong>${esc(f.suggestion)}</div>` : ''}
+        ${isEdit ? `
+          <div class="cr-finding-edit" style="padding-left:22px;margin-top:4px">
+            <div class="cr-edit-sev-row">
+              <div class="cr-fmt-seg">
+                <button type="button" class="${isBlocker ? 'active' : ''}" data-cr-edit-sev="blocker" data-cr-f-idx="${fIdx}">需修改</button>
+                <button type="button" class="${!isBlocker ? 'active' : ''}" data-cr-edit-sev="suggestion" data-cr-f-idx="${fIdx}">建议</button>
+              </div>
+              <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-cr-edit-finding="${esc(f.id)}">完成编辑</button>
+            </div>
+            <input type="text" class="native-input" data-cr-f-field="title" data-cr-f-idx="${fIdx}" value="${esc(f.title || '')}" placeholder="问题标题" />
+            <textarea class="native-ta" rows="2" data-cr-f-field="detail" data-cr-f-idx="${fIdx}" placeholder="问题描述">${esc(f.detail || '')}</textarea>
+            <input type="text" class="native-input" data-cr-f-field="suggestion" data-cr-f-idx="${fIdx}" value="${esc(f.suggestion || '')}" placeholder="改法建议（可选）" />
+          </div>` : `
+          ${f.detail && f.detail !== f.title ? `<div class="cr-diff-if-detail cr-md-body">${renderMdSafe(f.detail)}</div>` : ''}
+          ${f.suggestion ? `<div class="cr-diff-if-sug cr-md-body"><strong>改法：</strong>${renderMdSafe(f.suggestion)}</div>` : ''}`}
       </div>`;
   }
 
@@ -538,9 +760,12 @@
       out.push(`<div class="cr-diff-file-notes">${unanchoredFindings.map(x => renderInlineFindingHTML(x.f, x.fIdx, isWorking)).join('')}</div>`);
     }
 
+    let oldLineNo = 0;
     for (let i = 0; i < cap; i++) {
       const ln = allLines[i];
       if (ln.startsWith('@@')) {
+        const hm = /^@@ -(\d+)/.exec(ln);
+        oldLineNo = hm ? Number(hm[1]) : 0;
         out.push(`<div class="cr-diff-line is-hunk">${esc(ln)}</div>`);
         continue;
       }
@@ -548,12 +773,16 @@
       if (m) {
         const lineNo = Number(m[1]);
         const code = m[2];
-        const cls = code.startsWith('+') ? ' is-add' : (code.startsWith('-') ? ' is-del' : '');
+        const isAdd = code.startsWith('+');
+        const isDel = code.startsWith('-');
+        const cls = isAdd ? ' is-add' : (isDel ? ' is-del' : '');
+        if (!isAdd && oldLineNo > 0) oldLineNo++;
+        const { sign, rest } = splitDiffCodeSign(code);
         const hasF = findingsByLine.has(lineNo);
         const addBtn = !isWorking
           ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${esc(filePath)}" title="在第 ${lineNo} 行添加评审意见">+</button>`
           : '';
-        out.push(`<div class="cr-diff-line${cls}${hasF ? ' has-finding' : ''}" data-cr-diff-line="${lineNo}"><span class="cr-diff-ln">${addBtn}<span>${lineNo}</span></span><span class="cr-diff-code">${esc(code)}</span></div>`);
+        out.push(`<div class="cr-diff-line${cls}${hasF ? ' has-finding' : ''}" data-cr-diff-line="${lineNo}" data-cr-diff-file="${esc(filePath)}"><span class="cr-diff-ln">${addBtn}<span>${lineNo}</span></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
         if (hasF) {
           for (const entry of findingsByLine.get(lineNo)) {
             out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
@@ -564,11 +793,16 @@
         }
       } else if (/^\s+-/.test(ln) || ln.startsWith('-')) {
         const trimmed = ln.replace(/^\s{1,7}(?=-)/, '');
-        out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(trimmed)}</span></div>`);
+        const { sign, rest } = splitDiffCodeSign(trimmed);
+        const delLn = oldLineNo > 0 ? oldLineNo++ : '';
+        out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln is-old">${delLn}</span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       } else if (ln.startsWith('+')) {
-        out.push(`<div class="cr-diff-line is-add"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(ln)}</span></div>`);
+        const { sign, rest } = splitDiffCodeSign(ln);
+        out.push(`<div class="cr-diff-line is-add"><span class="cr-diff-ln"></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       } else {
-        out.push(`<div class="cr-diff-line"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(ln)}</span></div>`);
+        if (oldLineNo > 0) oldLineNo++;
+        const { sign, rest } = splitDiffCodeSign(ln);
+        out.push(`<div class="cr-diff-line"><span class="cr-diff-ln"></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       }
     }
     if (allLines.length > cap) {
@@ -577,14 +811,10 @@
     return `<div class="cr-diff-box">${out.join('')}</div>`;
   }
 
-  function renderDiffWorkbenchHTML(item, isWorking) {
-    const files = Array.isArray(item.files) ? item.files : [];
-    if (!files.length) {
-      return renderDiffViewerHTML(item, getCachedDiff(item));
-    }
-
+  function buildDiffTreeData(item) {
+    const files = Array.isArray(item?.files) ? item.files : [];
     const reviewedSet = getReviewedFilesSet(item);
-    const findings = Array.isArray(item.findings) ? item.findings : [];
+    const findings = Array.isArray(item?.findings) ? item.findings : [];
     const findingCountByFile = new Map();
     findings.forEach(f => {
       if (f.included === false || !f.filePath) return;
@@ -597,12 +827,6 @@
         findingCountByFile.set(hit.path, (findingCountByFile.get(hit.path) || 0) + 1);
       }
     });
-
-    const selectedPath = resolveDiffFileForItem(item, S.selectedDiffFile[item.id]);
-    if (selectedPath && S.selectedDiffFile[item.id] !== selectedPath) {
-      S.selectedDiffFile[item.id] = selectedPath;
-    }
-
     const q = String(S.diffFileSearch || '').trim().toLowerCase();
     const visibleFiles = files.filter(f => {
       const isRev = reviewedSet.has(normDiffPath(f.path));
@@ -612,14 +836,64 @@
       if (q && !String(f.path || '').toLowerCase().includes(q)) return false;
       return true;
     });
+    return { files, reviewedSet, findingCountByFile, visibleFiles };
+  }
+
+  function renderDiffTreeRowsHTML(visibleFiles, selectedPath, reviewedSet, findingCountByFile) {
+    if (!visibleFiles.length) {
+      return '<div class="cr-empty-sub" style="padding:16px 8px">无匹配文件</div>';
+    }
+    return visibleFiles.map(f => {
+      const active = f.path === selectedPath;
+      const isRev = reviewedSet.has(normDiffPath(f.path));
+      const fCnt = findingCountByFile.get(f.path) || 0;
+      const parts = String(f.path || '').split('/');
+      const base = parts.pop() || f.path;
+      const dir = parts.join('/');
+      return `
+      <div class="cr-diff-tree-row${active ? ' active' : ''}${isRev ? ' is-reviewed' : ''}" data-cr-select-diff-file="${esc(f.path)}" title="${esc(f.path)}">
+        <input type="checkbox" class="cr-diff-tree-chk" data-cr-toggle-file-reviewed="${esc(f.path)}"${isRev ? ' checked' : ''} title="${isRev ? '取消已审标记' : '标记此文件已审'}" />
+        <div class="cr-diff-tree-info">
+          <div class="cr-diff-tree-name">
+            <span>${esc(base)}</span>
+            ${fCnt > 0 ? `<span class="cr-tree-fbadge">${fCnt}</span>` : ''}
+          </div>
+          ${dir ? `<div class="cr-diff-tree-dir">${esc(dir)}</div>` : ''}
+        </div>
+        <span class="cr-diff-tree-stat">${f.added ? `<em class="cr-stat-add">+${f.added}</em>` : ''}${f.deletedLines ? `<em class="cr-stat-del">-${f.deletedLines}</em>` : ''}${!f.added && !f.deletedLines ? '<em class="cr-muted">0</em>' : ''}</span>
+      </div>`;
+    }).join('');
+  }
+
+  function updateDiffTreeDOM() {
+    const cur = getSelectedItem();
+    const listEl = document.querySelector('.cr-diff-tree-list');
+    if (!cur || !listEl) return;
+    const { reviewedSet, findingCountByFile, visibleFiles } = buildDiffTreeData(cur);
+    const selPath = resolveDiffFileForItem(cur, S.selectedDiffFile[cur.id]);
+    listEl.innerHTML = renderDiffTreeRowsHTML(visibleFiles, selPath, reviewedSet, findingCountByFile);
+  }
+
+  function renderDiffWorkbenchHTML(item, isWorking) {
+    const { files, reviewedSet, findingCountByFile, visibleFiles } = buildDiffTreeData(item);
+    if (!files.length) {
+      return renderDiffViewerHTML(item, getCachedDiff(item));
+    }
+
+    const selectedPath = resolveDiffFileForItem(item, S.selectedDiffFile[item.id]);
+    if (selectedPath && S.selectedDiffFile[item.id] !== selectedPath) {
+      S.selectedDiffFile[item.id] = selectedPath;
+    }
 
     const reviewedCount = files.filter(f => reviewedSet.has(normDiffPath(f.path))).length;
-    const selIdx = files.findIndex(f => f.path === selectedPath);
-    const selStat = selIdx >= 0 ? files[selIdx] : files[0];
+    const selStat = files.find(f => f.path === selectedPath) || files[0];
     const selReviewed = reviewedSet.has(normDiffPath(selStat.path));
-    const prevFile = selIdx > 0 ? files[selIdx - 1].path : '';
-    const nextFile = selIdx >= 0 && selIdx < files.length - 1 ? files[selIdx + 1].path : '';
-    const nextUnreviewed = files.find((f, idx) => idx > selIdx && !reviewedSet.has(normDiffPath(f.path)))
+    const navList = visibleFiles.some(f => f.path === selStat.path) ? visibleFiles : files;
+    const navIdx = navList.findIndex(f => f.path === selStat.path);
+    const prevFile = navIdx > 0 ? navList[navIdx - 1].path : '';
+    const nextFile = navIdx >= 0 && navIdx < navList.length - 1 ? navList[navIdx + 1].path : '';
+    const nextUnreviewed = navList.find((f, idx) => idx > navIdx && !reviewedSet.has(normDiffPath(f.path)))
+      || navList.find(f => f.path !== selStat.path && !reviewedSet.has(normDiffPath(f.path)))
       || files.find(f => f.path !== selStat.path && !reviewedSet.has(normDiffPath(f.path)));
 
     const fKey = diffFileCacheKey(item, selStat.path);
@@ -640,29 +914,10 @@
                 <button type="button" class="cr-mini-flt${S.diffFileFilter === 'findings' ? ' active' : ''}" data-cr-diff-flt="findings">有问题</button>
               </div>
             </div>
-            <input type="text" class="native-input cr-diff-search" id="crDiffFileSearch" value="${esc(S.diffFileSearch)}" placeholder="筛选文件…" />
+            <input type="text" class="native-input cr-diff-search" id="crDiffFileSearch" value="${esc(S.diffFileSearch)}" placeholder="筛选文件… (Ctrl+F)" />
           </div>
           <div class="cr-diff-tree-list">
-            ${visibleFiles.length ? visibleFiles.map(f => {
-              const active = f.path === selStat.path;
-              const isRev = reviewedSet.has(normDiffPath(f.path));
-              const fCnt = findingCountByFile.get(f.path) || 0;
-              const parts = String(f.path || '').split('/');
-              const base = parts.pop() || f.path;
-              const dir = parts.join('/');
-              return `
-              <div class="cr-diff-tree-row${active ? ' active' : ''}${isRev ? ' is-reviewed' : ''}" data-cr-select-diff-file="${esc(f.path)}" title="${esc(f.path)}">
-                <input type="checkbox" class="cr-diff-tree-chk" data-cr-toggle-file-reviewed="${esc(f.path)}"${isRev ? ' checked' : ''} title="${isRev ? '取消已审标记' : '标记此文件已审'}" />
-                <div class="cr-diff-tree-info">
-                  <div class="cr-diff-tree-name">
-                    <span>${esc(base)}</span>
-                    ${fCnt > 0 ? `<span class="cr-tree-fbadge">${fCnt}</span>` : ''}
-                  </div>
-                  ${dir ? `<div class="cr-diff-tree-dir">${esc(dir)}</div>` : ''}
-                </div>
-                <span class="cr-diff-tree-stat"><em class="cr-stat-add">+${f.added || 0}</em> <em class="cr-stat-del">-${f.deletedLines || 0}</em></span>
-              </div>`;
-            }).join('') : '<div class="cr-empty-sub" style="padding:16px 8px">无匹配文件</div>'}
+            ${renderDiffTreeRowsHTML(visibleFiles, selStat.path, reviewedSet, findingCountByFile)}
           </div>
         </aside>
         <div class="cr-diff-viewer">
@@ -670,12 +925,12 @@
             <div class="cr-diff-viewer-path" title="${esc(selStat.path)}">
               <code>${esc(selStat.path)}</code>
               ${statusTag}
-              <span class="cr-diff-viewer-stat"><em class="cr-stat-add">+${selStat.added || 0}</em> <em class="cr-stat-del">-${selStat.deletedLines || 0}</em></span>
+              <span class="cr-diff-viewer-stat">${selStat.added ? `<em class="cr-stat-add">+${selStat.added}</em>` : ''}${selStat.deletedLines ? `<em class="cr-stat-del">-${selStat.deletedLines}</em>` : ''}</span>
             </div>
             <div class="cr-diff-viewer-acts">
-              <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(prevFile)}"${prevFile ? '' : ' disabled'}>上一个</button>
-              <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(nextFile)}"${nextFile ? '' : ' disabled'}>下一个</button>
-              <button type="button" class="btn sm-mini-btn${selReviewed ? ' is-reviewed-btn' : ' primary'}" data-cr-mark-file-next="${esc(selStat.path)}" data-cr-next-file="${esc(nextUnreviewed ? nextUnreviewed.path : nextFile)}">${selReviewed ? '✓ 已审' : (nextUnreviewed ? '标记已审并看下一个' : '标记已审')}</button>
+              <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(prevFile)}"${prevFile ? '' : ' disabled'} title="上一个文件 ([)">上一个</button>
+              <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(nextFile)}"${nextFile ? '' : ' disabled'} title="下一个文件 (])">下一个</button>
+              <button type="button" class="btn sm-mini-btn${selReviewed ? ' is-reviewed-btn' : ' cr-mark-rev-btn'}" data-cr-mark-file-next="${esc(selStat.path)}" data-cr-next-file="${esc(nextUnreviewed ? nextUnreviewed.path : nextFile)}" title="快捷键 v">${selReviewed ? '✓ 已审' : (nextUnreviewed ? '标记已审并看下一个' : '标记已审')}</button>
             </div>
           </div>
           <div class="cr-diff-viewer-body">
@@ -700,6 +955,7 @@
     const expanded = Boolean(S.diffExpanded[item.id]);
     const cap = expanded ? allLines.length : Math.min(allLines.length, DIFF_INITIAL_LINES);
     const out = [];
+    let curFile = '';
     for (let i = 0; i < cap; i++) {
       const ln = allLines[i];
       if (ln.startsWith('=== FILE:')) {
@@ -708,6 +964,7 @@
           .replace(/\s*\(\+\d+\s*\/\s*-\d+\)\s*$/, '')
           .replace(/\s*\[(?:新增|删除|重命名自 [^\]]+)\]\s*$/, '')
           .trim();
+        curFile = cleanFile;
         out.push(`<div class="cr-diff-file-hd" data-cr-diff-file="${esc(cleanFile)}">${esc(rawLabel)}</div>`);
         continue;
       }
@@ -720,14 +977,18 @@
         const lineNo = m[1];
         const code = m[2];
         const cls = code.startsWith('+') ? ' is-add' : (code.startsWith('-') ? ' is-del' : '');
-        out.push(`<div class="cr-diff-line${cls}" data-cr-diff-line="${lineNo}"><span class="cr-diff-ln">${lineNo}</span><span class="cr-diff-code">${esc(code)}</span></div>`);
+        const { sign, rest } = splitDiffCodeSign(code);
+        out.push(`<div class="cr-diff-line${cls}" data-cr-diff-line="${lineNo}" data-cr-diff-file="${esc(curFile)}"><span class="cr-diff-ln">${lineNo}</span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       } else if (/^\s+-/.test(ln) || ln.startsWith('-')) {
         const trimmed = ln.replace(/^\s{1,7}(?=-)/, '');
-        out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(trimmed)}</span></div>`);
+        const { sign, rest } = splitDiffCodeSign(trimmed);
+        out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln"></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       } else if (ln.startsWith('+')) {
-        out.push(`<div class="cr-diff-line is-add"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(ln)}</span></div>`);
+        const { sign, rest } = splitDiffCodeSign(ln);
+        out.push(`<div class="cr-diff-line is-add"><span class="cr-diff-ln"></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       } else {
-        out.push(`<div class="cr-diff-line"><span class="cr-diff-ln"></span><span class="cr-diff-code">${esc(ln)}</span></div>`);
+        const { sign, rest } = splitDiffCodeSign(ln);
+        out.push(`<div class="cr-diff-line"><span class="cr-diff-ln"></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       }
     }
     if (allLines.length > cap) {
@@ -764,7 +1025,17 @@
 
     const primaryActionHtml = (() => {
       if (isWorking) {
-        return `<span class="cr-pill is-accent"><span class="cr-spin-dot"></span>${item.status === 'reviewing' ? 'AI 正在只读分析改动…' : '等待空闲评审槽位…'}</span>`;
+        const stageTxt = item.progressText || item.stage || (item.status === 'reviewing' ? 'AI 正在只读分析改动…' : '等待空闲评审槽位…');
+        const batchTxt = item.totalBatches > 1 && !String(stageTxt).includes('批次') ? ` · 批次 ${Math.min(item.totalBatches, (item.completedBatches || 0) + 1)}/${item.totalBatches}` : '';
+        const startedIso = item.startedAt || item.updatedAt || '';
+        const elapsedTxt = item.status === 'reviewing' ? fmtElapsedFromISO(startedIso) : '';
+        return `
+          <span class="cr-pill is-accent cr-live-stage">
+            <span class="cr-spin-dot"></span>
+            <span>${esc(stageTxt)}${esc(batchTxt)}</span>
+            ${elapsedTxt ? `<span class="cr-elapsed" data-cr-started-at="${esc(startedIso)}">${esc(elapsedTxt)}</span>` : ''}
+          </span>
+          <button type="button" class="btn sm-mini-btn cr-stop-btn" data-cr-stop-review="${esc(item.id)}"${S.stoppingId === item.id ? ' disabled' : ''}>${S.stoppingId === item.id ? '停止中…' : '停止评审'}</button>`;
       }
       if (!canSubmit) {
         return `<button type="button" class="btn" data-cr-toggle-rerun="1">重新评审</button>`;
@@ -801,6 +1072,19 @@
         ${canSubmit ? `<button type="button" data-cr-submit="NOT_PASS">提交不通过 (NOT_PASS)</button>` : ''}
         <button type="button" data-cr-dismiss="${esc(item.id)}">忽略此 MR</button>
         <button type="button" class="is-danger" data-cr-delete="${esc(item.id)}">删除本地记录</button>
+      </div>` : '';
+
+    const confirmBtnCls = S.pendingConfirm?.tone === 'danger' ? 'danger-solid' : (S.pendingConfirm?.tone === 'warn' ? 'warn-solid' : 'primary');
+    const confirmBarHtml = S.pendingConfirm && S.pendingConfirm.itemId === item.id ? `
+      <div class="cr-confirm-bar is-${esc(S.pendingConfirm.tone || 'primary')}" role="alertdialog" aria-label="${esc(S.pendingConfirm.title)}">
+        <div class="cr-confirm-txt">
+          <strong>${esc(S.pendingConfirm.title)}</strong>
+          <span>${esc(S.pendingConfirm.note)}</span>
+        </div>
+        <div class="cr-confirm-acts">
+          <button type="button" class="btn sm-mini-btn ${confirmBtnCls}" data-cr-confirm-action="1">确认执行</button>
+          <button type="button" class="btn sm-mini-btn" data-cr-cancel-confirm="1">取消</button>
+        </div>
       </div>` : '';
 
     const rerunBarHtml = S.rerunOpen ? `
@@ -840,14 +1124,50 @@
                   ${h.submittedAs ? `<span class="cr-pill is-muted">${esc(h.submittedAs)}</span>` : ''}
                   <span class="cr-muted" style="margin-left:auto">${esc(relTime(h.reviewedAt))}</span>
                 </div>
-                <div class="cr-hist-sum">${esc(h.summary || '')}</div>
+                <div class="cr-hist-sum cr-md-body">${renderMdSafe(h.summary || '')}</div>
               </div>`).join('')}
           </div>`
         : '<div class="cr-empty-sub">当前为第 1 轮评审，尚无历史轮次</div>';
     } else {
-      const findingsHtml = findings.length
+      const ordered = getOrderedFindings(item);
+      const mrDescRaw = String(item.description || '').trim();
+      const mrDescLong = mrDescRaw.length > 180 || (mrDescRaw.match(/\n/g) || []).length >= 3;
+      const mrDescOpen = Boolean(S.mrDescExpanded[item.id]);
+      const mrDescHtml = mrDescRaw ? `
+        <div class="cr-mr-desc-card">
+          <div class="cr-mr-desc-hd">
+            <span class="cr-section-lbl">MR 说明</span>
+            ${mrDescLong ? `<button type="button" class="cr-link-btn" data-cr-toggle-desc="${esc(item.id)}">${mrDescOpen ? '收起' : '展开全部'}</button>` : ''}
+          </div>
+          <div class="cr-mr-desc-body cr-md-body${mrDescLong && !mrDescOpen ? ' is-clamped' : ''}">${renderMdSafe(mrDescRaw)}</div>
+        </div>` : '';
+
+      const addDraft = S.addingFinding && S.addingFinding.itemId === item.id ? S.addingFinding : null;
+      const addFindingHtml = addDraft ? `
+        <div class="cr-add-finding-box">
+          <div class="cr-diff-ic-hd">
+            <span class="cr-section-lbl">新增评审意见</span>
+            <div class="cr-fmt-seg">
+              <button type="button" class="${addDraft.severity === 'blocker' ? 'active' : ''}" data-cr-af-sev="blocker">需修改</button>
+              <button type="button" class="${addDraft.severity !== 'blocker' ? 'active' : ''}" data-cr-af-sev="suggestion">建议</button>
+            </div>
+          </div>
+          <div class="cr-af-loc-row">
+            <input type="text" class="native-input" id="crAfFile" value="${esc(addDraft.filePath || '')}" placeholder="文件路径（可选，留空为全局意见）" />
+            <input type="number" class="native-input cr-af-line" id="crAfLine" min="1" value="${esc(addDraft.line || '')}" placeholder="行号" />
+          </div>
+          <input type="text" class="native-input" id="crAfTitle" value="${esc(addDraft.title || '')}" placeholder="问题标题 *" />
+          <textarea class="native-ta" id="crAfDetail" rows="2" placeholder="问题描述（支持 Markdown，可选）">${esc(addDraft.detail || '')}</textarea>
+          <input type="text" class="native-input" id="crAfSug" value="${esc(addDraft.suggestion || '')}" placeholder="改法建议（可选）" />
+          <div class="cr-diff-ic-acts">
+            <button type="button" class="btn primary sm-mini-btn" data-cr-save-add-finding="1">加入意见列表</button>
+            <button type="button" class="btn sm-mini-btn" data-cr-cancel-add-finding="1">取消</button>
+          </div>
+        </div>` : '';
+
+      const findingsHtml = ordered.length
         ? `<div class="cr-findings-list">
-            ${findings.map((f, fIdx) => {
+            ${ordered.map(({ f, fIdx }) => {
               const inc = f.included !== false;
               const isBlocker = f.severity === 'blocker';
               const isEdit = S.editingFindingId === f.id;
@@ -871,28 +1191,36 @@
                   <div class="cr-finding-acts">
                     <button type="button" class="cr-link-btn" data-cr-edit-finding="${esc(f.id)}">${isEdit ? '完成' : '编辑'}</button>
                     <button type="button" class="cr-link-btn" data-cr-ignore-rule="${fIdx}" title="把这类问题记入当前仓库忽略规则，后续评审不再报">忽略此类</button>
-                    ${!isWorking ? `<button type="button" class="cr-link-btn" data-cr-del-finding="${fIdx}" title="删除该条问题">删除</button>` : ''}
+                    ${!isWorking ? `<button type="button" class="cr-link-btn is-danger" data-cr-del-finding="${fIdx}" title="删除该条问题">删除</button>` : ''}
                   </div>
                 </div>
                 ${isEdit ? `
                   <div class="cr-finding-edit">
+                    <div class="cr-edit-sev-row">
+                      <div class="cr-fmt-seg">
+                        <button type="button" class="${isBlocker ? 'active' : ''}" data-cr-edit-sev="blocker" data-cr-f-idx="${fIdx}">需修改</button>
+                        <button type="button" class="${!isBlocker ? 'active' : ''}" data-cr-edit-sev="suggestion" data-cr-f-idx="${fIdx}">建议</button>
+                      </div>
+                      <button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-cr-edit-finding="${esc(f.id)}">完成编辑</button>
+                    </div>
                     <input type="text" class="native-input" data-cr-f-field="title" data-cr-f-idx="${fIdx}" value="${esc(f.title || '')}" placeholder="问题标题" />
                     <textarea class="native-ta" rows="2" data-cr-f-field="detail" data-cr-f-idx="${fIdx}" placeholder="问题描述">${esc(f.detail || '')}</textarea>
                     <input type="text" class="native-input" data-cr-f-field="suggestion" data-cr-f-idx="${fIdx}" value="${esc(f.suggestion || '')}" placeholder="改法建议（可选）" />
                   </div>` : `
                   <div class="cr-finding-body">
                     <div class="cr-finding-title">${esc(f.title || '')}</div>
-                    ${f.detail && f.detail !== f.title ? `<div class="cr-finding-detail">${esc(f.detail)}</div>` : ''}
-                    ${f.suggestion ? `<div class="cr-finding-sug"><strong>改法：</strong>${esc(f.suggestion)}</div>` : ''}
+                    ${f.detail && f.detail !== f.title ? `<div class="cr-finding-detail cr-md-body">${renderMdSafe(f.detail)}</div>` : ''}
+                    ${f.suggestion ? `<div class="cr-finding-sug cr-md-body"><strong>改法：</strong>${renderMdSafe(f.suggestion)}</div>` : ''}
                   </div>`}
               </div>`;
             }).join('')}
           </div>`
-        : (!isWorking && item.verdict === 'pass'
+        : (!isWorking && item.status !== 'failed' && item.verdict === 'pass'
           ? `<div class="cr-pass-card"><span class="cr-pass-ico">✓</span><div><strong>未发现需要修改的实质问题</strong>${item.highRisk ? '<span class="cr-muted" style="margin-left:8px">命中高风险护栏，请人工确认后通过</span>' : ''}</div></div>`
           : (isWorking ? '' : '<div class="cr-empty-sub">暂无具体问题条目</div>'));
 
       tabBodyHtml = `
+        ${mrDescHtml}
         <div class="cr-summary-card">
           <div class="cr-summary-hd">
             <span class="cr-section-lbl">云效评审意见（可修改）</span>
@@ -907,7 +1235,15 @@
         <div class="cr-findings-sec">
           <div class="cr-findings-sec-hd">
             <span class="cr-section-lbl">问题明细${findings.length ? ` (${includedCnt}/${findings.length})` : ''}</span>
+            <div class="cr-batch-bar">
+              ${findings.length && !isWorking ? `
+                <button type="button" class="cr-link-btn" data-cr-batch-sel="all">全选</button>
+                <button type="button" class="cr-link-btn" data-cr-batch-sel="blockers">仅需修改</button>
+                <button type="button" class="cr-link-btn" data-cr-batch-sel="none">全不选</button>` : ''}
+              ${!isWorking ? `<button type="button" class="btn sm-mini-btn" data-cr-open-add-finding="1">+ 添加意见</button>` : ''}
+            </div>
           </div>
+          ${addFindingHtml}
           ${findingsHtml}
         </div>`;
     }
@@ -935,11 +1271,14 @@
             <div class="cr-action-left">${primaryActionHtml}</div>
             <div class="cr-action-right">
               <div class="cr-more-wrap">
-                <button type="button" class="icon-btn" data-cr-more="${esc(item.id)}" title="更多操作">···</button>
+                <button type="button" class="icon-btn" data-cr-more="${esc(item.id)}" title="更多操作" aria-label="更多操作">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+                </button>
                 ${moreMenuHtml}
               </div>
             </div>
           </div>
+          ${confirmBarHtml}
           ${rerunBarHtml}
           ${riskStripHtml}
           ${errorStripHtml}
@@ -949,7 +1288,7 @@
           <button type="button" class="${S.detailTab === 'diff' ? 'active' : ''}" data-cr-tab="diff">变更 Diff${item.changedFiles ? ` (${item.changedFiles})` : ''}</button>
           <button type="button" class="${S.detailTab === 'history' ? 'active' : ''}" data-cr-tab="history">历史轮次${(item.history || []).length ? ` (${item.history.length})` : ''}</button>
         </div>
-        <div class="cr-detail-body">${tabBodyHtml}</div>
+        <div class="cr-detail-body${S.detailTab === 'diff' ? ' is-diff-mode' : ''}">${tabBodyHtml}</div>
       </div>`;
   }
 
@@ -960,19 +1299,24 @@
     return list.map(it => {
       const sm = STATUS_META[it.status] || { label: it.status, tone: 'muted' };
       const active = sel && sel.id === it.id;
-      const fCnt = (it.findings || []).length;
+      const fList = Array.isArray(it.findings) ? it.findings : [];
+      const fCnt = fList.length;
+      const blkCnt = fList.filter(x => x.included !== false && x.severity === 'blocker').length;
+      const liveHint = it.status === 'reviewing' && (it.progressText || it.stage) ? (it.progressText || it.stage) : '';
       return `
       <div class="cr-card${active ? ' active' : ''}" data-cr-select="${esc(it.id)}" role="button" tabindex="0">
         <div class="cr-card-top">
           <span class="cr-repo-chip">${esc(it.repoName || it.repoId)}</span>
           <span class="cr-mono-chip">#${esc(it.localId)}</span>
+          ${it.highRisk ? '<span class="cr-card-risk" title="命中高风险护栏">⚠</span>' : ''}
           <span class="cr-pill is-${sm.tone}" style="margin-left:auto">${sm.spin ? '<span class="cr-spin-dot"></span>' : ''}${esc(sm.label)}</span>
         </div>
         <div class="cr-card-title">${esc(it.title || it.displayTitle)}</div>
+        ${liveHint ? `<div class="cr-card-stage">${esc(liveHint)}</div>` : ''}
         <div class="cr-card-meta">
           <span>${esc(it.authorName || '')}</span>
           ${it.targetBranch ? `<span>→ ${esc(it.targetBranch)}</span>` : ''}
-          ${fCnt > 0 ? `<span class="cr-card-issues">${fCnt} 问题</span>` : ''}
+          ${blkCnt > 0 ? `<span class="cr-card-blockers">${blkCnt} 需改</span>` : (fCnt > 0 ? `<span class="cr-card-issues">${fCnt} 问题</span>` : '')}
           <span style="margin-left:auto">${esc(relTime(it.updatedAt || it.mrUpdatedAt))}</span>
         </div>
       </div>`;
@@ -1056,10 +1400,22 @@
   }
 
   function isEditingInsidePanel(stage) {
+    if (S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm) {
+      return true;
+    }
     const ae = document.activeElement;
     if (!ae || !stage || !stage.contains(ae)) return false;
     const tag = (ae.tagName || '').toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  }
+
+  function flushPendingRefreshIfIdle() {
+    if (!S.pendingRefresh || !isPanelActive()) return;
+    const stage = document.getElementById('mainStage');
+    if (stage && !isEditingInsidePanel(stage)) {
+      S.pendingRefresh = false;
+      renderPanel(stage, null, true);
+    }
   }
 
   function renderPanel(stage, snapArg, forceFull = false) {
@@ -1072,15 +1428,18 @@
     const runCnt = Number(stats.runningCount || 0);
     const qCnt = Number(stats.queuedCount || 0);
 
-    // Protect active typing / Chinese IME composition from background snapshot re-renders!
+    // Protect active typing / Chinese IME composition / open editors from background snapshot re-renders!
     if (!forceFull && stage.querySelector('.cr-shell') && isEditingInsidePanel(stage)) {
+      S.pendingRefresh = true;
       const concEl = stage.querySelector('.cr-conc-pill');
       if (concEl) {
         concEl.classList.toggle('is-active', runCnt > 0);
         concEl.innerHTML = `${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}并发 ${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}`;
       }
+      ensureElapsedTimer();
       return;
     }
+    S.pendingRefresh = false;
 
     const prevListScroll = stage.querySelector('.cr-list-scroll')?.scrollTop || 0;
     const prevDetailScroll = stage.querySelector('.cr-detail-body')?.scrollTop || 0;
@@ -1090,6 +1449,8 @@
     const sel = getSelectedItem();
     if (sel && sel.id !== S.selectedId) S.selectedId = sel.id;
     const counts = computeCounts();
+    const repos = listUniqueRepos();
+    const hasClosed = S.items.some(x => x.status === 'closed' || x.status === 'skipped');
 
     const localRepos = (snap?.settings?.repos || []).slice(0, 6);
     const triggerDrawerHtml = S.triggerOpen ? `
@@ -1105,15 +1466,33 @@
           </div>` : ''}
       </div>` : '';
 
+    const statusBadgeHtml = stats.rateLimited
+      ? `<span class="cr-pill is-warn">云效限流退避中</span>`
+      : (stats.lastError
+        ? `<span class="cr-pill is-err" title="${esc(stats.lastError)}">⚠ 同步异常</span>`
+        : (stats.lastPollAt ? `<span class="cr-sync-ts">同步于 ${esc(relTime(stats.lastPollAt))}</span>` : ''));
+
+    const subFilterHtml = (repos.length >= 2 || hasClosed) ? `
+      <div class="cr-subfilter-row">
+        ${repos.length >= 2 ? `
+          <select class="native-sel cr-repo-sel" id="crRepoFilter" title="按仓库筛选">
+            <option value="">全部仓库 (${repos.length})</option>
+            ${repos.map(r => `<option value="${esc(r)}"${S.repoFilter === r ? ' selected' : ''}>${esc(r)}</option>`).join('')}
+          </select>` : ''}
+        ${hasClosed && S.filter === 'all' ? `
+          <button type="button" class="cr-mini-flt${S.hideClosed ? ' active' : ''}" data-cr-toggle-hide-closed="1" title="隐藏已关闭与已忽略的 MR">${S.hideClosed ? '已隐藏关闭/忽略' : '隐藏关闭/忽略'}</button>` : ''}
+      </div>` : '';
+
     stage.innerHTML = `
       <div class="cr-shell">
         <header class="cr-topbar">
           <div class="cr-topbar-l">
+            <button type="button" class="btn sm-mini-btn cr-list-toggle-btn" data-cr-toggle-drawer="1" title="展开/收起 MR 列表">列表 (${list.length})</button>
             <h2 class="cr-title">代码评审</h2>
             <span class="cr-conc-pill${runCnt > 0 ? ' is-active' : ''}" title="独立代码评审并发池（可在评审设置中调整）">
               ${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}并发 ${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}
             </span>
-            ${stats.rateLimited ? `<span class="cr-pill is-warn">云效限流退避中</span>` : (stats.lastPollAt ? `<span class="cr-sync-ts">同步于 ${esc(relTime(stats.lastPollAt))}</span>` : '')}
+            ${statusBadgeHtml}
           </div>
           <div class="cr-topbar-r">
             <button type="button" class="btn primary" data-cr-open-trigger="1">+ 手动评审</button>
@@ -1124,11 +1503,13 @@
           </div>
         </header>
         ${triggerDrawerHtml}
-        <div class="cr-workspace">
+        <div class="cr-workspace${S.listDrawerOpen ? ' is-drawer-open' : ''}">
+          <div class="cr-drawer-backdrop" data-cr-close-drawer="1"></div>
           <aside class="cr-list-col">
             <div class="cr-list-ctrl">
-              <input type="text" class="native-input cr-search-inp" id="crSearchInput" value="${esc(S.search)}" placeholder="搜索仓库 / #编号 / 标题 / 提交人" />
+              <input type="text" class="native-input cr-search-inp" id="crSearchInput" value="${esc(S.search)}" placeholder="搜索仓库 / #编号 / 标题 / 提交人 (Ctrl+F)" />
               <div class="cr-filter-row">${renderFilterRowHTML(counts)}</div>
+              ${subFilterHtml}
             </div>
             <div class="cr-list-scroll">${renderListCardsHTML(list, sel)}</div>
           </aside>
@@ -1144,6 +1525,8 @@
     if (nextTree && prevTreeScroll > 0) nextTree.scrollTop = prevTreeScroll;
     const nextDiff = stage.querySelector('.cr-diff-viewer-body');
     if (nextDiff && prevDiffScroll > 0) nextDiff.scrollTop = prevDiffScroll;
+
+    ensureElapsedTimer();
 
     if (S.triggerOpen) {
       const inp = stage.querySelector('#crTriggerInput');
@@ -1455,18 +1838,139 @@
 
       if (!isPanelActive()) return;
 
-      // Close overflow menu on outside click
+      // Close overflow menu on outside click WITHOUT tearing down DOM / focus!
       if (S.menuOpenId && !t.closest('.cr-more-wrap')) {
         S.menuOpenId = '';
+        document.querySelectorAll('.cr-more-menu').forEach(el => el.remove());
+      }
+
+      if (t.closest('[data-cr-toggle-drawer]')) {
+        S.listDrawerOpen = !S.listDrawerOpen;
+        document.querySelector('.cr-workspace')?.classList.toggle('is-drawer-open', S.listDrawerOpen);
+        return;
+      }
+      if (t.closest('[data-cr-close-drawer]')) {
+        S.listDrawerOpen = false;
+        document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
+        return;
+      }
+      if (t.closest('[data-cr-toggle-hide-closed]')) {
+        S.hideClosed = !S.hideClosed;
+        rerenderIfActive(true);
+        return;
+      }
+      const toggleDesc = t.closest('[data-cr-toggle-desc]');
+      if (toggleDesc) {
+        const id = toggleDesc.dataset.crToggleDesc;
+        S.mrDescExpanded[id] = !S.mrDescExpanded[id];
         updateDetailDOM();
+        return;
+      }
+      const stopBtn = t.closest('[data-cr-stop-review]');
+      if (stopBtn) {
+        await stopReview(stopBtn.dataset.crStopReview);
+        return;
+      }
+      if (t.closest('[data-cr-confirm-action]')) {
+        await executePendingConfirm();
+        return;
+      }
+      if (t.closest('[data-cr-cancel-confirm]')) {
+        S.pendingConfirm = null;
+        updateDetailDOM();
+        flushPendingRefreshIfIdle();
+        return;
+      }
+      const batchSel = t.closest('[data-cr-batch-sel]');
+      if (batchSel) {
+        const cur = getSelectedItem();
+        const mode = batchSel.dataset.crBatchSel;
+        if (cur && Array.isArray(cur.findings)) {
+          cur.findings.forEach(f => {
+            if (mode === 'all') f.included = true;
+            else if (mode === 'none') f.included = false;
+            else if (mode === 'blockers') f.included = f.severity === 'blocker';
+          });
+          scheduleDraftSave(cur);
+          updateDetailDOM();
+        }
+        return;
+      }
+      if (t.closest('[data-cr-open-add-finding]')) {
+        const cur = getSelectedItem();
+        if (cur) {
+          S.addingFinding = { itemId: cur.id, severity: 'blocker', filePath: '', line: '', title: '', detail: '', suggestion: '' };
+          updateDetailDOM();
+          document.getElementById('crAfTitle')?.focus();
+        }
+        return;
+      }
+      const afSev = t.closest('[data-cr-af-sev]');
+      if (afSev && S.addingFinding) {
+        S.addingFinding.severity = afSev.dataset.crAfSev === 'suggestion' ? 'suggestion' : 'blocker';
+        updateDetailDOM();
+        return;
+      }
+      if (t.closest('[data-cr-cancel-add-finding]')) {
+        S.addingFinding = null;
+        updateDetailDOM();
+        flushPendingRefreshIfIdle();
+        return;
+      }
+      if (t.closest('[data-cr-save-add-finding]') && S.addingFinding) {
+        const cur = getSelectedItem();
+        const title = String(document.getElementById('crAfTitle')?.value || S.addingFinding.title || '').trim();
+        const detail = String(document.getElementById('crAfDetail')?.value || S.addingFinding.detail || '').trim();
+        const sug = String(document.getElementById('crAfSug')?.value || S.addingFinding.suggestion || '').trim();
+        const fp = String(document.getElementById('crAfFile')?.value || S.addingFinding.filePath || '').trim();
+        const ln = Math.max(0, Number(document.getElementById('crAfLine')?.value || S.addingFinding.line || 0) || 0);
+        if (!title) {
+          C()?.toast?.('请输入问题标题', 'warn');
+          document.getElementById('crAfTitle')?.focus();
+          return;
+        }
+        if (cur && cur.id === S.addingFinding.itemId) {
+          if (!Array.isArray(cur.findings)) cur.findings = [];
+          cur.findings.push({
+            id: `crf_m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            severity: S.addingFinding.severity || 'blocker',
+            filePath: fp,
+            line: ln,
+            title,
+            detail: detail || title,
+            suggestion: sug,
+            included: true,
+            inlineValid: Boolean(fp && ln > 0),
+          });
+          S.addingFinding = null;
+          scheduleDraftSave(cur);
+          C()?.toast?.('已添加到评审意见列表');
+          updateDetailDOM();
+        }
+        return;
+      }
+      const editSev = t.closest('[data-cr-edit-sev]');
+      if (editSev) {
+        const cur = getSelectedItem();
+        const idx = Number(editSev.dataset.crFIdx);
+        if (cur?.findings?.[idx]) {
+          cur.findings[idx].severity = editSev.dataset.crEditSev === 'suggestion' ? 'suggestion' : 'blocker';
+          scheduleDraftSave(cur);
+          updateDetailDOM();
+        }
+        return;
       }
 
       const selCard = t.closest('[data-cr-select]');
       if (selCard) {
         S.selectedId = selCard.dataset.crSelect;
         S.rerunOpen = false;
+        S.pendingConfirm = null;
         S.menuOpenId = '';
         S.editingFindingId = '';
+        S.addingFinding = null;
+        S.listDrawerOpen = false;
+        document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
         updateDetailDOM();
         return;
       }
@@ -1749,7 +2253,7 @@
       if (submitBtn) {
         S.menuOpenId = '';
         const cur = getSelectedItem();
-        if (cur) await submitReview(cur, submitBtn.dataset.crSubmit, false);
+        if (cur) requestActionConfirm(cur, submitBtn.dataset.crSubmit);
         return;
       }
       if (t.closest('[data-cr-submit-draft]')) {
@@ -1761,25 +2265,15 @@
       const dismissBtn = t.closest('[data-cr-dismiss]');
       if (dismissBtn) {
         S.menuOpenId = '';
-        try {
-          const res = await C().callBackend('dismissCodeReview', { id: dismissBtn.dataset.crDismiss });
-          if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-          if (res?.stats) S.stats = res.stats;
-          C()?.toast?.('已忽略该 MR');
-          rerenderIfActive(true);
-        } catch (err) { C()?.toast?.('操作失败：' + (err?.message || err), 'warn'); }
+        const cur = S.items.find(x => x.id === dismissBtn.dataset.crDismiss) || getSelectedItem();
+        if (cur) requestActionConfirm(cur, 'dismiss');
         return;
       }
       const delBtn = t.closest('[data-cr-delete]');
       if (delBtn) {
         S.menuOpenId = '';
-        try {
-          const res = await C().callBackend('deleteCodeReview', { id: delBtn.dataset.crDelete });
-          if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-          if (res?.stats) S.stats = res.stats;
-          C()?.toast?.('已删除评审记录');
-          rerenderIfActive(true);
-        } catch (err) { C()?.toast?.('删除失败：' + (err?.message || err), 'warn'); }
+        const cur = S.items.find(x => x.id === delBtn.dataset.crDelete) || getSelectedItem();
+        if (cur) requestActionConfirm(cur, 'delete');
         return;
       }
       const editF = t.closest('[data-cr-edit-finding]');
@@ -1787,6 +2281,7 @@
         const fid = editF.dataset.crEditFinding;
         S.editingFindingId = S.editingFindingId === fid ? '' : fid;
         updateDetailDOM();
+        if (!S.editingFindingId) flushPendingRefreshIfIdle();
         return;
       }
       const ignBtn = t.closest('[data-cr-ignore-rule]');
@@ -1826,9 +2321,7 @@
       if (e.target?.id === 'crDiffFileSearch') {
         S.diffFileSearchComposing = false;
         S.diffFileSearch = e.target.value;
-        updateDetailDOM();
-        const inp = document.getElementById('crDiffFileSearch');
-        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        updateDiffTreeDOM();
       }
     });
 
@@ -1845,11 +2338,16 @@
       if (t.id === 'crDiffFileSearch') {
         S.diffFileSearch = t.value;
         if (!S.diffFileSearchComposing) {
-          updateDetailDOM();
-          const inp = document.getElementById('crDiffFileSearch');
-          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+          updateDiffTreeDOM();
         }
         return;
+      }
+      if (S.addingFinding) {
+        if (t.id === 'crAfFile') { S.addingFinding.filePath = t.value; return; }
+        if (t.id === 'crAfLine') { S.addingFinding.line = t.value; return; }
+        if (t.id === 'crAfTitle') { S.addingFinding.title = t.value; return; }
+        if (t.id === 'crAfDetail') { S.addingFinding.detail = t.value; return; }
+        if (t.id === 'crAfSug') { S.addingFinding.suggestion = t.value; return; }
       }
       if (t.id === 'crLineCommentTitle' && S.inlineCommentDraft) {
         S.inlineCommentDraft.title = t.value;
@@ -1895,6 +2393,12 @@
         window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
         return;
       }
+      if (t.id === 'crRepoFilter' && isPanelActive()) {
+        S.repoFilter = t.value || '';
+        updateListDOM();
+        updateDetailDOM();
+        return;
+      }
       if (t.matches('[data-cr-toggle-finding]') && isPanelActive()) {
         const cur = getSelectedItem();
         const idx = Number(t.dataset.crToggleFinding);
@@ -1904,6 +2408,11 @@
           updateDetailDOM();
         }
       }
+    });
+
+    document.addEventListener('focusout', () => {
+      if (!isPanelActive() || !S.pendingRefresh) return;
+      setTimeout(() => flushPendingRefreshIfIdle(), 120);
     });
 
     document.addEventListener('keydown', e => {
@@ -1946,12 +2455,30 @@
         document.querySelector('[data-cr-save-line-comment]')?.click();
         return;
       }
+      const inEditable = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+      if (!inEditable && !e.ctrlKey && !e.metaKey && !e.altKey && S.detailTab === 'diff') {
+        if (e.key === '[') {
+          const prevBtn = document.querySelector('.cr-diff-viewer-acts [data-cr-select-diff-file]:first-child');
+          if (prevBtn && !prevBtn.disabled) { e.preventDefault(); prevBtn.click(); return; }
+        }
+        if (e.key === ']') {
+          const nextBtn = document.querySelector('.cr-diff-viewer-acts [data-cr-select-diff-file]:nth-child(2)');
+          if (nextBtn && !nextBtn.disabled) { e.preventDefault(); nextBtn.click(); return; }
+        }
+        if (e.key === 'v') {
+          const markBtn = document.querySelector('[data-cr-mark-file-next]');
+          if (markBtn) { e.preventDefault(); markBtn.click(); return; }
+        }
+      }
       if (e.key === 'Escape') {
-        if (S.inlineCommentDraft) { S.inlineCommentDraft = null; updateDetailDOM(); return; }
+        if (S.pendingConfirm) { S.pendingConfirm = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
+        if (S.inlineCommentDraft) { S.inlineCommentDraft = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
+        if (S.addingFinding) { S.addingFinding = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
         if (S.triggerOpen) { S.triggerOpen = false; rerenderIfActive(true); return; }
-        if (S.rerunOpen) { S.rerunOpen = false; updateDetailDOM(); return; }
-        if (S.menuOpenId) { S.menuOpenId = ''; updateDetailDOM(); return; }
-        if (S.editingFindingId) { S.editingFindingId = ''; updateDetailDOM(); }
+        if (S.rerunOpen) { S.rerunOpen = false; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
+        if (S.menuOpenId) { S.menuOpenId = ''; document.querySelectorAll('.cr-more-menu').forEach(el => el.remove()); return; }
+        if (S.editingFindingId) { S.editingFindingId = ''; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
+        if (S.listDrawerOpen) { S.listDrawerOpen = false; document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open'); }
       }
     });
   }

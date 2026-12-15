@@ -2228,6 +2228,8 @@ func clearOrcaInitialInputNoise(ctx context.Context, exePath, termID string) {
 	}
 }
 
+var orcaActiveBgTasksCountRe = regexp.MustCompile(`(?i)\b[1-9]\d*\s+task\(s\)`)
+
 // orcaScreenShowsActiveWork reports whether a freshly launched Orca terminal screen already shows
 // that the initial prompt was accepted and the agent is actively executing (or has queued follow-ups).
 func orcaScreenShowsActiveWork(tail []string) bool {
@@ -2244,6 +2246,8 @@ func orcaScreenShowsActiveWork(tail []string) bool {
 			strings.Contains(low, "esc to cancel") ||
 			strings.Contains(low, "esc to interrupt") ||
 			strings.Contains(low, "subagent(s)") ||
+			orcaActiveBgTasksCountRe.MatchString(low) ||
+			strings.Contains(low, "· /tasks") ||
 			strings.Contains(low, "alt+m to send immediately") ||
 			strings.Contains(low, "press up to edit queued messages") ||
 			strings.Contains(low, "thought for ") ||
@@ -2296,6 +2300,8 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 				strings.Contains(compactLow, "press up to edit queued messages") ||
 				strings.Contains(compactLow, "alt+m to send immediately") ||
 				strings.Contains(compactLow, "subagent(s)") ||
+				orcaActiveBgTasksCountRe.MatchString(compactLow) ||
+				strings.Contains(compactLow, "· /tasks") ||
 				strings.Contains(compactLow, "timer running") {
 				return true
 			}

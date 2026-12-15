@@ -43,13 +43,19 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.withdrawQueued":      true,
 	"mobile.closeTask":           true,
 	"mobile.syncSources":         true,
-	"mobile.listCodeReviews":     true,
-	"mobile.getCodeReview":       true,
-	"mobile.syncCodeReviews":     true,
-	"mobile.triggerCodeReview":   true,
-	"mobile.rerunCodeReview":     true,
-	"mobile.saveCodeReviewDraft": true,
-	"mobile.submitCodeReview":    true,
+	"mobile.listCodeReviews":      true,
+	"mobile.getCodeReview":        true,
+	"mobile.getCodeReviewFileDiff": true,
+	"mobile.syncCodeReviews":      true,
+	"mobile.triggerCodeReview":    true,
+	"mobile.rerunCodeReview":      true,
+	"mobile.stopCodeReview":       true,
+	"mobile.saveCodeReviewDraft":  true,
+	"mobile.submitCodeReview":     true,
+	"mobile.dismissCodeReview":    true,
+	"mobile.deleteCodeReview":     true,
+	"mobile.addCodeReviewRule":    true,
+	"mobile.listCodeupRepos":      true,
 	"mobile.registerPush":        true,
 	"mobile.previewLocalFile":      true,
 	"mobile.previewLocalImage":     true,
@@ -264,8 +270,10 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 			}
 		}
 		return resp
-	case "mobile.listCodeReviews", "mobile.getCodeReview", "mobile.syncCodeReviews",
-		"mobile.triggerCodeReview", "mobile.rerunCodeReview", "mobile.saveCodeReviewDraft", "mobile.submitCodeReview":
+	case "mobile.listCodeReviews", "mobile.getCodeReview", "mobile.getCodeReviewFileDiff", "mobile.syncCodeReviews",
+		"mobile.triggerCodeReview", "mobile.rerunCodeReview", "mobile.stopCodeReview", "mobile.saveCodeReviewDraft",
+		"mobile.submitCodeReview", "mobile.dismissCodeReview", "mobile.deleteCodeReview",
+		"mobile.addCodeReviewRule", "mobile.listCodeupRepos":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.prepareTaskSplit", "mobile.splitTaskProposal", "mobile.adviseCheckpoint",

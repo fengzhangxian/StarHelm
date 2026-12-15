@@ -47,6 +47,31 @@ func (s *Store) ListCodeReviews(ctx context.Context, limit int) ([]domain.CodeRe
 	return out, rows.Err()
 }
 
+// ListActiveCodeReviews returns all rows currently in reviewing or queued status regardless of table size.
+func (s *Store) ListActiveCodeReviews(ctx context.Context) ([]domain.CodeReviewItem, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT payload_json FROM code_review_items
+		WHERE status IN (?, ?)
+		ORDER BY updated_at DESC`, string(domain.CRStatusReviewing), string(domain.CRStatusQueued))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.CodeReviewItem
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var item domain.CodeReviewItem
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // GetCodeReview loads one CodeReviewItem by ID (returns nil, nil if not found).
 func (s *Store) GetCodeReview(ctx context.Context, id string) (*domain.CodeReviewItem, error) {
 	id = strings.TrimSpace(id)
@@ -113,6 +138,14 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 		item.UpdatedAt = now
 	}
 	rk := codeReviewRepoKey(item.RepoID, item.RepoName)
+	localID := strings.TrimSpace(item.LocalID)
+	// Avoid UNIQUE(repo_key, local_id) collision when concurrent sync/manual trigger generated a second ID for the same MR.
+	if rk != "" && localID != "" {
+		var existingID string
+		if qErr := s.db.QueryRowContext(ctx, `SELECT id FROM code_review_items WHERE repo_key = ? AND local_id = ?`, rk, localID).Scan(&existingID); qErr == nil && existingID != "" && existingID != item.ID {
+			item.ID = existingID
+		}
+	}
 	mrUpd := ""
 	if item.MRUpdatedAt != nil && !item.MRUpdatedAt.IsZero() {
 		mrUpd = item.MRUpdatedAt.UTC().Format(time.RFC3339Nano)
@@ -131,7 +164,7 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 			mr_updated_at = excluded.mr_updated_at,
 			updated_at = excluded.updated_at,
 			payload_json = excluded.payload_json`,
-		item.ID, rk, strings.TrimSpace(item.LocalID), string(item.Status), mrUpd, item.UpdatedAt.UTC().Format(time.RFC3339Nano), string(raw))
+		item.ID, rk, localID, string(item.Status), mrUpd, item.UpdatedAt.UTC().Format(time.RFC3339Nano), string(raw))
 	return err
 }
 

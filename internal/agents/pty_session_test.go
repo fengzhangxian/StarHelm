@@ -558,3 +558,126 @@ func TestLooksLikeWorkspaceTrustPromptAndPromptReady(t *testing.T) {
 		t.Fatalf("multi-turn Codex conversation with two › lines must NOT false-trigger IsOrcaTUIPickerScreen")
 	}
 }
+
+func TestPTYAgyBackgroundTaskDefersCompletionUntilWakeupFinishes(t *testing.T) {
+	agyRoot := t.TempDir()
+	convID := "conv-agy-bg-task-1"
+	logDir := filepath.Join(agyRoot, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	logPath := filepath.Join(logDir, "transcript.jsonl")
+
+	writeLines := func(appendMode bool, lines ...string) {
+		flag := os.O_CREATE | os.O_WRONLY
+		if appendMode {
+			flag |= os.O_APPEND
+		} else {
+			flag |= os.O_TRUNC
+		}
+		f, err := os.OpenFile(logPath, flag, 0o600)
+		if err != nil {
+			t.Fatalf("open transcript: %v", err)
+		}
+		defer f.Close()
+		for _, ln := range lines {
+			_, _ = f.WriteString(ln + "\n")
+		}
+	}
+
+	// Step 1: Antigravity launches a background shell task (GENERIC status=RUNNING) and yields its turn
+	// with an interim progress message while `1 task(s) · /tasks` and `● [00:44:09] ... running` remain live on screen!
+	writeLines(false,
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>每日更新 oona 云侧目录清单</USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"ego-browser.exe nodejs"}}]}`,
+		`{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv-agy-bg-task-1/task-57"}`,
+		`{"type":"PLANNER_RESPONSE","status":"DONE","content":"正在读取「oona云侧」下各子目录及文档内容，完成后将继续检查其余挂载链接。"}`,
+	)
+
+	fp := &fakePTYProcess{}
+	vt := pty.NewVTScreen(120, 36, 100)
+	vt.Write([]byte(strings.Join([]string{
+		"正在读取「oona云侧」下各子目录及文档内容，完成后将继续检查其余挂载链接。",
+		strings.Repeat("─", 80),
+		"> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+		"",
+		"  ● [00:44:09] [Console]::OutputEncoding = [Text.Encoding]::UTF8; cmd /c 'chcp 65001 >nul && \"C:\\Program File... running",
+		"",
+		"? for shortcuts                                                         auto · Gemini 4 Neon · high · 1 task(s) · /tasks",
+	}, "\r\n")))
+
+	tailer := newLocalTranscriptTailer(domain.StationAgy, "auto_tsk_bg", `D:\repo`, convID, time.Now().Add(-time.Second))
+	tailer.agyRoot = agyRoot
+
+	var mu sync.Mutex
+	var events []AgentEvent
+	sess := &ptySession{
+		spec:         RunSpec{TaskID: "auto_tsk_bg", RunID: "run_bg_1", StationID: domain.StationAgy},
+		runID:        "run_bg_1",
+		emit:         func(ev AgentEvent) { mu.Lock(); events = append(events, ev); mu.Unlock() },
+		proc:         fp,
+		vt:           vt,
+		tailer:       tailer,
+		alive:        true,
+		turnActive:   true,
+		screenNotify: make(chan struct{}, 1),
+		syncNotify:   make(chan struct{}, 1),
+		ctrlEvCh:     make(chan AgentEvent, 32),
+		ctrlEvDone:   make(chan struct{}),
+	}
+	go func() {
+		defer close(sess.ctrlEvDone)
+		for ev := range sess.ctrlEvCh {
+			sess.emit(ev)
+		}
+	}()
+	defer sess.closeCtrlEvents()
+
+	// Screen detector must recognize `1 task(s) · /tasks` & running bg task as live execution!
+	if !orcaScreenShowsLiveExecution(vt.TailLines(24)) {
+		t.Fatalf("expected orcaScreenShowsLiveExecution=true for active Antigravity background task screen")
+	}
+	if looksLikeTier2IdlePrompt(vt.TailLines(12)) {
+		t.Fatalf("expected looksLikeTier2IdlePrompt=false while 1 task(s) · /tasks is active")
+	}
+
+	// Poll 1: MUST NOT emit EventCompleted; task must stay turnActive with pendingBgDone=true!
+	sess.pollDualViewChannels(false)
+	time.Sleep(40 * time.Millisecond)
+	mu.Lock()
+	for _, ev := range events {
+		if ev.Kind == EventCompleted {
+			mu.Unlock()
+			t.Fatalf("premature EventCompleted emitted while background task was still running: %+v", ev)
+		}
+	}
+	mu.Unlock()
+	if !sess.IsTurnActive() {
+		t.Fatalf("expected session to remain turnActive while waiting for background task wakeup")
+	}
+
+	// Step 2: Background task completes -> Antigravity receives SYSTEM_MESSAGE wakeup, runs follow-up, and produces final report!
+	vt.Write([]byte("\x1b[2J\x1b[H已完成目录清单更新：\r\n- 新增 2 条目录\r\n" + strings.Repeat("─", 80) + "\r\n>\r\n? for shortcuts   auto · Gemini 4 Neon · high"))
+	writeLines(true,
+		`{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>Background task task-57 finished with exit code 0.</SYSTEM_MESSAGE>"}`,
+		`{"type":"PLANNER_RESPONSE","status":"DONE","content":"已完成目录清单更新：\n- 新增 2 条目录"}`,
+	)
+
+	sess.pollDualViewChannels(false)
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	var completed *AgentEvent
+	for i := range events {
+		if events[i].Kind == EventCompleted {
+			completed = &events[i]
+		}
+	}
+	if completed == nil {
+		t.Fatalf("expected EventCompleted after wakeup turn finished, got events=%+v", events)
+	}
+	if !strings.Contains(completed.Summary, "已完成目录清单更新") {
+		t.Fatalf("expected final wakeup summary, got %q", completed.Summary)
+	}
+}

@@ -262,6 +262,9 @@ type ptySession struct {
 	lastOutputAt       time.Time
 	lastTurnStartedAt  time.Time
 	optimisticTurnAt   time.Time // non-zero when Tier-1 turnActive was optimistically armed by WriteRaw prior to transcript TurnStarted
+	pendingBgDone      bool      // true when Tier-1 saw a turn yield while background tasks/subagents are still running
+	pendingBgReply     string    // interim reply held in case background work finishes silently without a wakeup turn
+	pendingBgIdleSince time.Time // first tick where screen no longer showed any live background execution
 	cancelRequestedAt  time.Time // non-zero when standalone Esc or Ctrl+C was sent while turnActive
 	cancelRetriedEsc   bool      // ensures at most one retry Esc if the CLI missed the first Esc mid-boot
 	turnOutputBytes    int64
@@ -1239,6 +1242,9 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			s.turnActive = true
 			s.lastTurnStartedAt = time.Now()
 			s.optimisticTurnAt = time.Time{}
+			s.pendingBgDone = false
+			s.pendingBgReply = ""
+			s.pendingBgIdleSince = time.Time{}
 			s.cancelRequestedAt = time.Time{}
 			s.mu.Unlock()
 			if wasIdle {
@@ -1250,6 +1256,9 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			wasActive := s.turnActive
 			s.turnActive = false
 			s.optimisticTurnAt = time.Time{}
+			s.pendingBgDone = false
+			s.pendingBgReply = ""
+			s.pendingBgIdleSince = time.Time{}
 			s.mu.Unlock()
 			if wasActive {
 				s.emitEvent(AgentEvent{Kind: EventPaused, Phase: "终端已中断，可继续"})
@@ -1259,6 +1268,9 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			wasActive := s.turnActive
 			s.turnActive = false
 			s.optimisticTurnAt = time.Time{}
+			s.pendingBgDone = false
+			s.pendingBgReply = ""
+			s.pendingBgIdleSince = time.Time{}
 			s.mu.Unlock()
 			if wasActive {
 				msg := delta.FailMsg
@@ -1270,7 +1282,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		} else if delta.TurnDone {
 			// Check whether a mid-turn follow-up was just sent: if Turn 1 finished right after Send #2,
 			// inspect the composer box for unsubmitted text (press \r once) and keep tracking Turn 2!
-			tailLines := s.vt.TailLines(18)
+			tailLines := s.vt.TailLines(24)
 			dirtyInput := orcaInputBoxDirtyContent(tailLines)
 			s.mu.Lock()
 			inSteerGrace := !s.steerGraceUntil.IsZero() && time.Now().Before(s.steerGraceUntil)
@@ -1291,13 +1303,29 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				s.mu.Unlock()
 				return
 			}
-			wasActive := s.turnActive
 			reply := s.lastReply
 			if delta.LastReply != "" {
 				reply = delta.LastReply
 			}
+			// Crucial reactive-wakeup guard (e.g. Antigravity background shell task / subagent):
+			// When an agent backgrounds a long-running command or launches a subagent, it yields the current
+			// turn with an interim progress message while `1 task(s) · /tasks` / `● [HH:MM:SS] ... running`
+			// remains active on screen. Defer EventCompleted until background work finishes and wakes up!
+			if s.turnActive && !s.aborted && !s.quitting &&
+				(delta.PendingBackgroundWork || orcaScreenShowsLiveExecution(tailLines)) {
+				s.pendingBgDone = true
+				s.pendingBgReply = reply
+				s.pendingBgIdleSince = time.Time{}
+				s.mu.Unlock()
+				s.persistScreenSnapshot(false)
+				return
+			}
+			wasActive := s.turnActive
 			s.turnActive = false
 			s.optimisticTurnAt = time.Time{}
+			s.pendingBgDone = false
+			s.pendingBgReply = ""
+			s.pendingBgIdleSince = time.Time{}
 			s.steerGraceUntil = time.Time{}
 			s.steerSubmittedAt = time.Time{}
 			s.steerRetriedEnter = false
@@ -1328,7 +1356,45 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 	turnBytes := s.turnOutputBytes
 	lastReply := s.lastReply
 	wasWaitingCP := s.waitingCheckpoint
+	pendingBg := s.pendingBgDone
 	s.mu.Unlock()
+
+	// Settle a deferred background-task completion only after ALL live background indicators vanish
+	// continuously for 4s without triggering a reactive wakeup TurnStarted.
+	if pendingBg && turnActive && !wasWaitingCP {
+		if orcaScreenShowsLiveExecution(tail) {
+			s.mu.Lock()
+			s.pendingBgIdleSince = time.Time{}
+			s.mu.Unlock()
+		} else {
+			now := time.Now()
+			var settle bool
+			var reply string
+			s.mu.Lock()
+			if s.pendingBgDone && s.turnActive {
+				if s.pendingBgIdleSince.IsZero() {
+					s.pendingBgIdleSince = now
+				} else if now.Sub(s.pendingBgIdleSince) >= 4*time.Second {
+					settle = true
+					reply = s.pendingBgReply
+					if reply == "" {
+						reply = s.lastReply
+					}
+					s.turnActive = false
+					s.pendingBgDone = false
+					s.pendingBgReply = ""
+					s.pendingBgIdleSince = time.Time{}
+					s.optimisticTurnAt = time.Time{}
+				}
+			}
+			s.mu.Unlock()
+			if settle {
+				s.persistScreenSnapshot(true)
+				s.emitEvent(AgentEvent{Kind: EventCompleted, Summary: reply})
+				return
+			}
+		}
+	}
 
 	// Opportunistic session UUID discovery from screen/title for stations that print it (e.g. Cursor / agy)
 	if s.SessionID() == "" {
@@ -1805,11 +1871,13 @@ func looksLikeTier2IdlePrompt(tail []string) bool {
 	if len(check) > 6 {
 		check = check[len(check)-6:]
 	}
-	// Reject if active spinner / interrupt hint indicates LLM or command is still running!
+	// Reject if active spinner / interrupt hint / background task indicates LLM or command is still running!
 	for _, raw := range check {
 		low := strings.ToLower(strings.TrimSpace(raw))
 		if strings.Contains(low, "esc to interrupt") || strings.Contains(low, "esc to cancel") ||
 			strings.Contains(low, "thinking") || strings.Contains(low, "running") ||
+			strings.Contains(low, "subagent(s)") || strings.Contains(low, "· /tasks") ||
+			orcaActiveBgTasksCountRe.MatchString(low) ||
 			strings.ContainsAny(raw, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷") {
 			return false
 		}

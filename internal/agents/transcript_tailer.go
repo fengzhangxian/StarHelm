@@ -18,31 +18,33 @@ import (
 // transcriptDelta describes incremental structured updates parsed from a local CLI JSONL transcript
 // (Claude Code, Codex, or Antigravity) while the CLI runs live inside a native PTY.
 type transcriptDelta struct {
-	SessionID   string
-	Steps       []domain.StepEvent
-	TurnStarted bool
-	TurnDone    bool
-	Interrupted bool
-	Failed      bool
-	FailMsg     string
-	LastReply   string
+	SessionID             string
+	Steps                 []domain.StepEvent
+	TurnStarted           bool
+	TurnDone              bool
+	PendingBackgroundWork bool
+	Interrupted           bool
+	Failed                bool
+	FailMsg               string
+	LastReply             string
 }
 
 // localTranscriptTailer incrementally tails native CLI JSONL transcripts (Tier-1 dual-view channel)
 // to power the structured "对话流" view and accurate turn completion without screen-scraping noise.
 type localTranscriptTailer struct {
-	mu            sync.RWMutex
-	station       domain.StationID
-	taskID        string
-	workDir       string
-	sessionID     string
-	launchedAt    time.Time
-	filePath      string
-	offset        int64
-	lineSeq       int
-	lastReply     string
-	seenPreload   bool
-	preExisting   map[string]bool // files already present on disk before pty.Start (excluded from new-session discovery)
+	mu              sync.RWMutex
+	station         domain.StationID
+	taskID          string
+	workDir         string
+	sessionID       string
+	launchedAt      time.Time
+	filePath        string
+	offset          int64
+	lineSeq         int
+	lastReply       string
+	seenPreload     bool
+	agyBgTaskActive bool
+	preExisting     map[string]bool // files already present on disk before pty.Start (excluded from new-session discovery)
 	claudeRoot    string          // optional override for tests
 	codexRoot     string          // optional override for tests
 	agyRoot       string          // optional override for tests
@@ -757,6 +759,8 @@ func (t *localTranscriptTailer) parseCodexLine(line, runID string, out *transcri
 func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcriptDelta) {
 	var row struct {
 		Type      string `json:"type"`
+		Status    string `json:"status"`
+		Source    string `json:"source"`
 		Content   string `json:"content"`
 		ToolCalls []struct {
 			Name     string         `json:"name"`
@@ -777,17 +781,43 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 			txt = strings.TrimSpace(row.Content)
 		}
 		if txt != "" {
+			t.agyBgTaskActive = false
 			out.TurnStarted = true
 			out.TurnDone = false
+			out.PendingBackgroundWork = false
 			out.Interrupted = false
 			out.Failed = false
 			out.FailMsg = ""
 			out.Steps = append(out.Steps, t.makeStep(runID, "USER", truncateMarkdown(txt, 4000), txt))
 		}
+	case "GENERIC":
+		// Antigravity background shell commands / subagents emit a GENERIC step with status=RUNNING
+		// ("Tool is running as a background task with task id: ..."). When the agent subsequently yields
+		// its turn with an interim PLANNER_RESPONSE while waiting for reactive wakeup, we must NOT
+		// prematurely mark the task completed!
+		lowContent := strings.ToLower(row.Content)
+		if strings.EqualFold(strings.TrimSpace(row.Status), "RUNNING") &&
+			(strings.Contains(lowContent, "running as a background task") ||
+				strings.Contains(lowContent, "background task with task id")) {
+			t.agyBgTaskActive = true
+			out.TurnStarted = true
+			out.TurnDone = false
+			out.PendingBackgroundWork = true
+		}
+	case "SYSTEM_MESSAGE":
+		// Reactive wakeup message from a finished background task/subagent or timer:
+		// Antigravity is resuming execution for the next turn!
+		if strings.Contains(row.Content, "<SYSTEM_MESSAGE>") && !strings.Contains(row.Content, "SessionStart hook") {
+			t.agyBgTaskActive = false
+			out.TurnStarted = true
+			out.TurnDone = false
+			out.PendingBackgroundWork = false
+		}
 	case "PLANNER_RESPONSE":
 		for _, tc := range row.ToolCalls {
 			out.TurnStarted = true
 			out.TurnDone = false
+			out.PendingBackgroundWork = false
 			out.Interrupted = false
 			out.Failed = false
 			out.FailMsg = ""
@@ -799,6 +829,10 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 				}
 			}
+			// Launching a subagent or one-shot timer also causes Antigravity to yield and wait reactively.
+			if strings.EqualFold(name, "invoke_subagent") || strings.EqualFold(name, "schedule") {
+				t.agyBgTaskActive = true
+			}
 			kind, title := formatStructuredToolStep(name, args)
 			out.Steps = append(out.Steps, t.makeStep(runID, kind, title, ""))
 		}
@@ -809,6 +843,9 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 		}
 		if len(row.ToolCalls) == 0 && strings.TrimSpace(row.Content) != "" {
 			out.TurnDone = true
+			if t.agyBgTaskActive {
+				out.PendingBackgroundWork = true
+			}
 		}
 	}
 }

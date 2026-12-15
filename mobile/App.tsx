@@ -178,6 +178,7 @@ function FloatingTabDock({
   showSplitTab,
   splitBadgeActive,
   showCodeReviewTab,
+  codeReviewBadgeActive,
   hasUpdate,
   onSelectTab,
 }: {
@@ -186,6 +187,7 @@ function FloatingTabDock({
   showSplitTab: boolean;
   splitBadgeActive: boolean;
   showCodeReviewTab: boolean;
+  codeReviewBadgeActive: boolean;
   hasUpdate: boolean;
   onSelectTab: (next: RootTab) => void;
 }) {
@@ -257,6 +259,14 @@ function FloatingTabDock({
                         style={[
                           styles.updateTabDot,
                           { backgroundColor: theme.accent, borderColor: theme.bg },
+                        ]}
+                      />
+                    )}
+                    {id === 'codereview' && codeReviewBadgeActive && (
+                      <View
+                        style={[
+                          styles.updateTabDot,
+                          { backgroundColor: theme.warn, borderColor: theme.bg },
                         ]}
                       />
                     )}
@@ -402,8 +412,25 @@ export default function App() {
   );
 
   const [selectedCR, setSelectedCR] = useState<CodeReviewItem | null>(null);
+  const selectedCRIdRef = useRef<string | null>(null);
+  const crDiffReqIdRef = useRef(0);
   const [crDiffText, setCrDiffText] = useState<string | null>(null);
+  const [crDiffError, setCrDiffError] = useState('');
   const [loadingCRDiff, setLoadingCRDiff] = useState(false);
+
+  useEffect(() => {
+    selectedCRIdRef.current = selectedCR?.id || null;
+  }, [selectedCR?.id]);
+
+  // Keep selectedCR live-synced whenever host pushes fresh code review updates
+  useEffect(() => {
+    const cid = selectedCRIdRef.current;
+    if (!cid) return;
+    const hit = codeReviews.find(x => x.id === cid);
+    if (hit) {
+      setSelectedCR(prev => (prev && prev.id === cid ? { ...prev, ...hit } : prev));
+    }
+  }, [codeReviews]);
 
   // Astrolabe Cold-Start Boot Splash state: stays up until local hydration + initial host sync finish
   const [bootVisible, setBootVisible] = useState(true);
@@ -1100,8 +1127,24 @@ export default function App() {
         void saveActiveHostId(target.hostId);
       }
       if (target.targetType === 'codereview') {
+        setSelectedTask(null);
         if (featurePrefsRef.current.codeReviewEnabled && bootstrapRef.current?.codeReviewEnabled) {
           setTab('codereview');
+          if (target.targetId) {
+            const tid = target.targetId;
+            if (clientRef.current) {
+              clientRef.current
+                .call<{ item?: CodeReviewItem }>('mobile.getCodeReview', { id: tid })
+                .then(res => {
+                  if (res?.item?.id) {
+                    setCrDiffText(res.item.diffPreview || null);
+                    setCrDiffError('');
+                    setSelectedCR(res.item);
+                  }
+                })
+                .catch(() => {});
+            }
+          }
         } else {
           setTab('tasks');
         }
@@ -1617,8 +1660,8 @@ export default function App() {
     summary: string,
     findings: CodeReviewFinding[],
     opts?: { commentFormat?: 'inline_and_summary' | 'global_only'; asDraft?: boolean },
-  ) => {
-    if (!clientRef.current || !selectedCR) return;
+  ): Promise<boolean> => {
+    if (!clientRef.current || !selectedCR) return false;
     setBusy(true);
     try {
       const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
@@ -1635,8 +1678,10 @@ export default function App() {
       );
       if (res?.items) setCodeReviews(res.items);
       if (res?.item) setSelectedCR(res.item);
+      return true;
     } catch (e) {
       Alert.alert('提交评审失败', e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -1737,8 +1782,11 @@ export default function App() {
   }, []);
 
   const handleCloseCRDetail = useCallback(() => {
+    crDiffReqIdRef.current += 1;
     setSelectedCR(null);
     setCrDiffText(null);
+    setCrDiffError('');
+    setLoadingCRDiff(false);
   }, []);
 
   return (
@@ -1957,30 +2005,117 @@ export default function App() {
             item={selectedCR}
             online={conn.state === 'connected'}
             diffText={crDiffText}
+            diffError={crDiffError}
             loadingDiff={loadingCRDiff}
             submitting={busy}
             onBack={handleCloseCRDetail}
             onLoadDiff={async () => {
-              if (!clientRef.current) return;
+              if (!clientRef.current || !selectedCR) return;
+              const targetId = selectedCR.id;
+              const reqId = ++crDiffReqIdRef.current;
               setLoadingCRDiff(true);
+              setCrDiffError('');
               try {
                 const res = await clientRef.current.call<{ item?: CodeReviewItem }>('mobile.getCodeReview', {
-                  id: selectedCR.id,
+                  id: targetId,
                 });
+                if (crDiffReqIdRef.current !== reqId || selectedCRIdRef.current !== targetId) return;
+                if (res?.item) {
+                  setSelectedCR(prev => (prev && prev.id === targetId ? { ...prev, ...res.item } : prev));
+                }
                 setCrDiffText(res?.item?.diffPreview || '');
+              } catch (e) {
+                if (crDiffReqIdRef.current !== reqId || selectedCRIdRef.current !== targetId) return;
+                setCrDiffError(e instanceof Error ? e.message : String(e));
               } finally {
-                setLoadingCRDiff(false);
+                if (crDiffReqIdRef.current === reqId) setLoadingCRDiff(false);
               }
             }}
-            onRerun={async () => {
-              if (!clientRef.current) return;
-              const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
-                'mobile.rerunCodeReview',
-                { id: selectedCR.id },
-                { idempotent: true },
+            onLoadFileDiff={async filePath => {
+              if (!clientRef.current || !selectedCR) throw new Error('未连接到桌面端');
+              const res = await clientRef.current.call<{ file?: { diff?: string } }>(
+                'mobile.getCodeReviewFileDiff',
+                { id: selectedCR.id, filePath },
               );
-              if (res?.items) setCodeReviews(res.items);
-              setSelectedCR(null);
+              return res?.file?.diff || '';
+            }}
+            onSaveDraft={async (summary, findings) => {
+              if (!clientRef.current || !selectedCR) return;
+              await clientRef.current.call('mobile.saveCodeReviewDraft', {
+                id: selectedCR.id,
+                summary,
+                findings,
+              });
+            }}
+            onRerun={async extraInstruction => {
+              if (!clientRef.current || !selectedCR || busy) return;
+              setBusy(true);
+              try {
+                const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
+                  'mobile.rerunCodeReview',
+                  { id: selectedCR.id, extraInstruction: (extraInstruction || '').trim() },
+                  { idempotent: true },
+                );
+                if (res?.items) setCodeReviews(res.items);
+                const next = res?.item || res?.items?.find(x => x.id === selectedCR.id);
+                if (next) setSelectedCR(next);
+              } catch (e) {
+                Alert.alert('重新评审失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onStop={async () => {
+              if (!clientRef.current || !selectedCR || busy) return;
+              setBusy(true);
+              try {
+                const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
+                  'mobile.stopCodeReview',
+                  { id: selectedCR.id },
+                  { idempotent: true },
+                );
+                if (res?.items) setCodeReviews(res.items);
+                const next = res?.item || res?.items?.find(x => x.id === selectedCR.id);
+                if (next) setSelectedCR(next);
+              } catch (e) {
+                Alert.alert('停止评审失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onDismiss={async () => {
+              if (!clientRef.current || !selectedCR || busy) return;
+              setBusy(true);
+              try {
+                const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
+                  'mobile.dismissCodeReview',
+                  { id: selectedCR.id },
+                  { idempotent: true },
+                );
+                if (res?.items) setCodeReviews(res.items);
+                handleCloseCRDetail();
+              } catch (e) {
+                Alert.alert('忽略失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onDelete={async () => {
+              if (!clientRef.current || !selectedCR || busy) return;
+              setBusy(true);
+              try {
+                const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
+                  'mobile.deleteCodeReview',
+                  { id: selectedCR.id },
+                  { idempotent: true },
+                );
+                if (res?.items) setCodeReviews(res.items);
+                handleCloseCRDetail();
+              } catch (e) {
+                Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(false);
+              }
             }}
             onSubmit={handleSubmitCR}
           />
@@ -2282,6 +2417,7 @@ export default function App() {
                 <CodeReviewScreen
                   theme={theme}
                   items={codeReviews}
+                  repos={bootstrap?.repos || []}
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
                   onSync={async () => {
@@ -2290,21 +2426,31 @@ export default function App() {
                     try {
                       const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>('mobile.syncCodeReviews', {});
                       if (res?.items) setCodeReviews(res.items);
+                    } catch (e) {
+                      Alert.alert('同步 MR 失败', e instanceof Error ? e.message : String(e));
                     } finally {
                       setRefreshing(false);
                     }
                   }}
                   onTriggerManual={async input => {
-                    if (!clientRef.current) return;
-                    const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
+                    if (!clientRef.current) throw new Error('未连接到桌面端');
+                    const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
                       'mobile.triggerCodeReview',
                       { input },
                       { idempotent: true },
                     );
                     if (res?.items) setCodeReviews(res.items);
+                    if (res?.item) {
+                      setCrDiffText(null);
+                      setCrDiffError('');
+                      setSelectedCR(res.item);
+                    }
                   }}
                   onSelect={it => {
+                    crDiffReqIdRef.current += 1;
                     setCrDiffText(null);
+                    setCrDiffError('');
+                    setLoadingCRDiff(false);
                     setSelectedCR(it);
                   }}
                 />
@@ -2425,6 +2571,7 @@ export default function App() {
                   showSplitTab={showSplitTab}
                   splitBadgeActive={splitBadgeActive}
                   showCodeReviewTab={showCodeReviewTab}
+                  codeReviewBadgeActive={codeReviews.some(x => x.status === 'awaiting_confirm' || x.status === 'draft_saved' || x.status === 'failed')}
                   hasUpdate={Boolean(updateInfo?.hasUpdate)}
                   onSelectTab={next => {
                     if (next !== 'settings') setSettingsInSubpage(false);
@@ -2624,7 +2771,7 @@ export default function App() {
           {(selectedTask || selectedCR) && !chatOpen && (
             <ChatFabButton
               theme={theme}
-              extraBottom={84}
+              extraBottom={selectedCR ? 124 : 84}
               onPress={() => setChatOpen(true)}
             />
           )}

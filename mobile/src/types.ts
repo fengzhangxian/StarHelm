@@ -672,12 +672,33 @@ export interface CodeReviewFinding {
   isDraft?: boolean;
 }
 
+export interface CodeReviewFileStat {
+  path: string;
+  oldPath?: string;
+  newFile?: boolean;
+  deleted?: boolean;
+  renamed?: boolean;
+  added?: number;
+  deletedLines?: number;
+}
+
+export interface CodeReviewHistoryRound {
+  round: number;
+  commitSha?: string;
+  verdict?: string;
+  summary?: string;
+  submittedAs?: string;
+  reviewedAt?: string;
+  findings?: CodeReviewFinding[];
+}
+
 export interface CodeReviewItem {
   id: string;
   repoName: string;
   localId: string;
   title: string;
   displayTitle: string;
+  description?: string;
   url?: string;
   authorName?: string;
   sourceBranch?: string;
@@ -691,7 +712,18 @@ export interface CodeReviewItem {
   deletedLines?: number;
   summary: string;
   writebackNote?: string;
+  errorMsg?: string;
+  stage?: string;
+  progressText?: string;
+  completedBatches?: number;
+  totalBatches?: number;
+  startedAt?: string;
+  engine?: string;
+  durationMs?: number;
+  lastReviewedAt?: string;
   findings?: CodeReviewFinding[];
+  files?: CodeReviewFileStat[];
+  history?: CodeReviewHistoryRound[];
   diffPreview?: string;
   updatedAt?: string;
 }

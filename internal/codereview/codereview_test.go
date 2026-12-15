@@ -750,3 +750,104 @@ func TestPartitionedFullDiffReviewCoversAllFilesWithoutTruncation(t *testing.T) 
 		t.Fatalf("expected merged summary to combine issue summaries, got %q", merged.Summary)
 	}
 }
+
+func TestWave1ReviewHardening_NoPhantomLineJSONCommasSanitizerAndStop(t *testing.T) {
+	// 1. No phantom line N+1 from trailing newline split in AnnotateUnifiedDiff / AnnotateSingleFileDiff.
+	diff := "@@ -10,2 +10,3 @@\n keepLine()\n+addedLine()\n lastContext()\n"
+	ann := AnnotateUnifiedDiff([]CodeupDiffFile{{NewPath: "svc/order.go", Diff: diff}}, 4096, 4096)
+	valid := ann.ValidNewLines["svc/order.go"]
+	if !valid[10] || !valid[11] || !valid[12] {
+		t.Fatalf("expected lines 10,11,12 valid, got %+v", valid)
+	}
+	if valid[13] {
+		t.Fatalf("phantom line 13 must not be marked valid, got %+v", valid)
+	}
+	_, singleValid, _, _ := AnnotateSingleFileDiff(CodeupDiffFile{NewPath: "svc/order.go", Diff: diff})
+	for _, ln := range singleValid {
+		if ln == 13 {
+			t.Fatalf("AnnotateSingleFileDiff invented phantom line 13: %+v", singleValid)
+		}
+	}
+
+	// 2. String-aware trailing comma strip preserves commas inside suggestion code snippets & parses range lines "L142-L150".
+	rawJSON := `{"verdict":"pass","summary":"总体看有 1 处小问题，请外包同事顺手改下。","findings":[{"severity":"suggestion","filePath":"svc/order.go","line":"L142-L150","title":"切片参数校验","detail":"可能越界","suggestion":"改为 fn(a, b, ] ) 校验",},],}`
+	parsed, ok := ParseReviewAIJSON(rawJSON)
+	if !ok {
+		t.Fatalf("expected ParseReviewAIJSON to succeed on trailing commas + code snippet")
+	}
+	if parsed.Verdict != "issues" {
+		t.Fatalf("expected findings present to force verdict=issues, got %q", parsed.Verdict)
+	}
+	if len(parsed.Findings) != 1 || parsed.Findings[0].Line != 142 {
+		t.Fatalf("expected line range L142-L150 -> 142, got %+v", parsed.Findings)
+	}
+	if !strings.Contains(parsed.Findings[0].Suggestion, "fn(a, b, ] )") {
+		t.Fatalf("string-aware comma strip corrupted code snippet: %q", parsed.Findings[0].Suggestion)
+	}
+
+	// 3. Comment sanitizer strips forbidden "外包" label.
+	san := SanitizeReviewComment("请外包研发补充空指针判断")
+	if strings.Contains(san, "外包") || !strings.Contains(san, "协作研发") {
+		t.Fatalf("expected SanitizeReviewComment to replace 外包, got %q", san)
+	}
+
+	// 4. StopReview cancels an in-flight review cleanly without permanently dismissing it.
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{}, 1)
+	fakeCU := &mockCodeupClient{
+		identity: CodeupIdentity{OrgID: "org1", UserID: "u1"},
+		repos:    []CodeupRepo{{ID: "r1", Name: "bffoona", PathWithNS: "org1/bffoona"}},
+		mrDetails: map[string]CodeupMR{
+			"r1#99": {RepoID: "r1", RepoName: "bffoona", LocalID: "99", Title: "长耗时评审", State: "opened", SourceBranch: "feat/x", TargetBranch: "main"},
+		},
+		patchSets: map[string][]CodeupPatchSet{
+			"r1#99": {{BizID: "ps_t", RefType: "MERGE_TARGET", CommitID: "sha0"}, {BizID: "ps_s", RefType: "MERGE_SOURCE", CommitID: "sha1", VersionNo: 1}},
+		},
+		diffs: map[string][]CodeupDiffFile{
+			"sha0..sha1": {{NewPath: "svc/order.go", Diff: diff}},
+		},
+	}
+	mgr := NewManager(Options{
+		Store:  st,
+		Codeup: fakeCU,
+		RunAIFn: func(runCtx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, opts sources.HelperAIOptions) (string, string, error) {
+			if !opts.NoTimeout {
+				t.Errorf("expected NoTimeout=true on CodeReview AI invocation")
+			}
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+			select {
+			case <-runCtx.Done():
+				return "", "", runCtx.Err()
+			case <-blockCh:
+				return `{"verdict":"pass","summary":"ok","findings":[]}`, "mock", nil
+			}
+		},
+	})
+	defer func() { close(blockCh); mgr.Close() }()
+
+	item, err := mgr.TriggerManualReview(ctx, "bffoona #99", "r1", "99")
+	if err != nil {
+		t.Fatalf("TriggerManualReview: %v", err)
+	}
+	select {
+	case <-startedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for review worker to start")
+	}
+	stopped, err := mgr.StopReview(ctx, item.ID)
+	if err != nil {
+		t.Fatalf("StopReview: %v", err)
+	}
+	if stopped.Status != domain.CRStatusFailed || !strings.Contains(stopped.ErrorMsg, "手动停止") {
+		t.Fatalf("expected StopReview to mark retryable failed/stopped state, got %+v", stopped)
+	}
+}

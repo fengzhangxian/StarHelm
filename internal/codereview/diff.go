@@ -78,15 +78,9 @@ func AnnotateUnifiedDiff(files []CodeupDiffFile, maxPromptChars, maxPreviewChars
 	var previewBuf strings.Builder
 
 	// Prioritize production code / SQL / config files ahead of test files so huge MRs never truncate core logic.
-	isTestFile := func(p string) bool {
-		low := strings.ToLower(p)
-		return strings.Contains(low, "/test/") || strings.HasSuffix(low, "test.java") ||
-			strings.HasSuffix(low, "_test.go") || strings.HasSuffix(low, ".test.ts") ||
-			strings.HasSuffix(low, ".spec.ts") || strings.HasSuffix(low, ".test.js")
-	}
 	var prodFiles, testFiles []CodeupDiffFile
 	for _, f := range files {
-		if isTestFile(fallbackStr(f.NewPath, f.OldPath)) {
+		if isReviewTestFile(fallbackStr(f.NewPath, f.OldPath)) {
 			testFiles = append(testFiles, f)
 		} else {
 			prodFiles = append(prodFiles, f)
@@ -104,13 +98,16 @@ func AnnotateUnifiedDiff(files []CodeupDiffFile, maxPromptChars, maxPreviewChars
 		if path == "" {
 			continue
 		}
-		fIsTest := isTestFile(path)
+		fIsTest := isReviewTestFile(path)
+		fIsNoise := isReviewNoiseFile(path)
 		add, del := f.AddedLines, f.DeletedLines
 		if add == 0 && del == 0 && f.Diff != "" {
 			add, del = CountUnifiedDiffStats(f.Diff)
 		}
-		res.TotalAdded += add
-		res.TotalDeleted += del
+		if !fIsNoise {
+			res.TotalAdded += add
+			res.TotalDeleted += del
+		}
 		res.FileStats = append(res.FileStats, domain.CodeReviewDiffFileStat{
 			Path:      path,
 			OldPath:   NormalizeDiffPath(f.OldPath),
@@ -138,7 +135,9 @@ func AnnotateUnifiedDiff(files []CodeupDiffFile, maxPromptChars, maxPreviewChars
 		}
 		fileAnnotated.WriteString(fmt.Sprintf("=== FILE: %s%s (+%d / -%d) ===\n", path, tag, add, del))
 
-		if strings.TrimSpace(f.Diff) == "" {
+		if fIsNoise {
+			fileAnnotated.WriteString("（锁文件/生成代码/二进制资源，已省略详细 diff）\n\n")
+		} else if strings.TrimSpace(f.Diff) == "" {
 			fileAnnotated.WriteString("（无文本 diff，可能为二进制或纯重命名）\n\n")
 		} else {
 			lines := strings.Split(strings.ReplaceAll(f.Diff, "\r\n", "\n"), "\n")
@@ -168,8 +167,9 @@ func AnnotateUnifiedDiff(files []CodeupDiffFile, maxPromptChars, maxPreviewChars
 				} else if strings.HasPrefix(ln, `\`) {
 					// "\ No newline at end of file"
 					continue
-				} else {
-					// Context line in hunk is also a valid anchor in Codeup inline diffs.
+				} else if strings.HasPrefix(ln, " ") {
+					// Context line in hunk is also a valid anchor in Codeup inline diffs;
+					// skip empty trailing split elements so ValidNewLines never invents line N+1.
 					if newLine > 0 {
 						lineSet[newLine] = true
 						fileAnnotated.WriteString(fmt.Sprintf("L%d: %s\n", newLine, ln))
@@ -201,13 +201,13 @@ func AnnotateUnifiedDiff(files []CodeupDiffFile, maxPromptChars, maxPreviewChars
 			}
 			rem := maxPromptChars - promptBuf.Len()
 			if rem > 200 {
-				promptBuf.WriteString(block[:rem])
+				promptBuf.WriteString(truncateLinesByBytes(block, rem))
 				promptBuf.WriteString("\n...（Diff 过长已截断，其余文件请结合本地只读仓库或文件清单核对）\n")
 			}
 		} else if !fIsTest {
 			res.ProdTruncated = true
 		}
-		if previewBuf.Len()+len(block) <= maxPreviewChars {
+		if !fIsNoise && previewBuf.Len()+len(block) <= maxPreviewChars {
 			previewBuf.WriteString(block)
 		}
 	}
@@ -270,7 +270,7 @@ func AnnotateSingleFileDiff(f CodeupDiffFile) (annotated string, validLines []in
 			b.WriteString(fmt.Sprintf("    %s\n", ln))
 		} else if strings.HasPrefix(ln, `\`) {
 			continue
-		} else if newLine > 0 {
+		} else if strings.HasPrefix(ln, " ") && newLine > 0 {
 			lineSet[newLine] = true
 			b.WriteString(fmt.Sprintf("L%d: %s\n", newLine, ln))
 			newLine++
@@ -284,34 +284,66 @@ func AnnotateSingleFileDiff(f CodeupDiffFile) (annotated string, validLines []in
 	return strings.TrimSpace(b.String()), validLines, added, deleted
 }
 
-// ReviewDiffBatch represents one complete, non-truncated partition of files for full-coverage MR review.
+// ReviewDiffBatch represents one partition of files for full-coverage MR review.
 type ReviewDiffBatch struct {
 	Index         int
 	Total         int
 	Files         []string
 	AnnotatedText string
+	Truncated     bool
+}
+
+func truncateLinesByBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	if nl := strings.LastIndexByte(s[:cut], '\n'); nl > maxBytes/2 {
+		cut = nl
+	}
+	return s[:cut]
 }
 
 func isReviewNoiseFile(p string) bool {
 	low := strings.ToLower(NormalizeDiffPath(p))
 	base := filepath.Base(low)
 	switch base {
-	case "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "cargo.lock", "poetry.lock", "composer.lock":
+	case "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "cargo.lock", "poetry.lock", "composer.lock", "bun.lock", "bun.lockb", "uv.lock", "podfile.lock":
 		return true
 	}
-	return strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") || strings.HasSuffix(low, ".map")
+	if strings.HasPrefix(low, "vendor/") || strings.Contains(low, "/vendor/") ||
+		strings.HasPrefix(low, "dist/") || strings.Contains(low, "/dist/") ||
+		strings.HasPrefix(low, "node_modules/") || strings.Contains(low, "/node_modules/") {
+		return true
+	}
+	for _, suf := range []string{
+		".min.js", ".min.css", ".map", ".pb.go", "_gen.go", ".generated.ts", ".generated.go", ".generated.cs",
+		".snap", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".woff", ".woff2", ".ttf", ".eot",
+	} {
+		if strings.HasSuffix(low, suf) {
+			return true
+		}
+	}
+	return false
 }
 
 func isReviewTestFile(p string) bool {
 	low := strings.ToLower(NormalizeDiffPath(p))
-	return strings.Contains(low, "/test/") || strings.HasSuffix(low, "test.java") ||
+	base := filepath.Base(low)
+	return strings.Contains(low, "/test/") || strings.Contains(low, "/__tests__/") ||
+		strings.HasSuffix(low, "test.java") || strings.HasSuffix(low, "it.java") ||
 		strings.HasSuffix(low, "_test.go") || strings.HasSuffix(low, ".test.ts") ||
-		strings.HasSuffix(low, ".spec.ts") || strings.HasSuffix(low, ".test.js")
+		strings.HasSuffix(low, ".spec.ts") || strings.HasSuffix(low, ".test.tsx") ||
+		strings.HasSuffix(low, ".spec.tsx") || strings.HasSuffix(low, ".test.js") ||
+		strings.HasSuffix(low, ".spec.js") || strings.HasSuffix(low, "_test.py") ||
+		strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")
 }
 
-// BuildReviewDiffBatches partitions ALL changed files into complete, untruncated batches so large MRs
-// (10~100+ files) never suffer 60KB mid-file truncation or "未完整覆核" blind spots.
-// Production code/SQL/XML/protocol files are always covered in full ahead of test files.
+// BuildReviewDiffBatches partitions changed files into bounded, UTF-8-safe review batches.
+// Production code/SQL/XML/protocol files are always covered ahead of test files.
 func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewDiffBatch {
 	if maxBatchChars <= 0 {
 		maxBatchChars = 48000
@@ -337,14 +369,16 @@ func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewD
 		return []ReviewDiffBatch{{Index: 1, Total: 1}}
 	}
 
-	const maxBatches = 6
+	const maxBatches = 8
 	singleFileCap := maxBatchChars * 2
+	lastBatchCap := maxBatchChars * 2
 	testTotalCap := maxBatchChars * 2
 	testCharsUsed := 0
 
 	var batches []ReviewDiffBatch
 	var curBuf strings.Builder
 	var curFiles []string
+	curTruncated := false
 
 	flush := func() {
 		if curBuf.Len() == 0 && len(curFiles) == 0 {
@@ -353,21 +387,24 @@ func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewD
 		batches = append(batches, ReviewDiffBatch{
 			Files:         append([]string(nil), curFiles...),
 			AnnotatedText: strings.TrimSpace(curBuf.String()),
+			Truncated:     curTruncated,
 		})
 		curBuf.Reset()
 		curFiles = nil
+		curTruncated = false
 	}
 
 	for _, f := range ordered {
 		p := NormalizeDiffPath(fallbackStr(f.NewPath, f.OldPath))
 		isTest := isReviewTestFile(p)
 		var block string
+		fileTrunc := false
 		if isReviewNoiseFile(p) {
 			add, del := f.AddedLines, f.DeletedLines
 			if add == 0 && del == 0 && f.Diff != "" {
 				add, del = CountUnifiedDiffStats(f.Diff)
 			}
-			block = fmt.Sprintf("=== FILE: %s [锁文件/构建产物省略细节，+%d / -%d] ===\n\n", p, add, del)
+			block = fmt.Sprintf("=== FILE: %s [锁文件/生成代码省略细节，+%d / -%d] ===\n\n", p, add, del)
 		} else if isTest && len(prodFiles) > 0 && testCharsUsed >= testTotalCap {
 			add, del := f.AddedLines, f.DeletedLines
 			if add == 0 && del == 0 && f.Diff != "" {
@@ -377,7 +414,8 @@ func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewD
 		} else {
 			ann, _, _, _ := AnnotateSingleFileDiff(f)
 			if len(ann) > singleFileCap {
-				ann = ann[:singleFileCap] + "\n...（单文件 Diff 超长已截断末尾）"
+				ann = truncateLinesByBytes(ann, singleFileCap) + "\n...（单文件 Diff 超长已截断末尾）"
+				fileTrunc = true
 			}
 			block = ann + "\n\n"
 			if isTest {
@@ -387,6 +425,18 @@ func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewD
 
 		if curBuf.Len() > 0 && curBuf.Len()+len(block) > maxBatchChars && len(batches) < maxBatches-1 {
 			flush()
+		}
+		// Never overflow the final batch unboundedly; summarize overflow files and mark Truncated honestly.
+		if len(batches) == maxBatches-1 && curBuf.Len()+len(block) > lastBatchCap {
+			add, del := f.AddedLines, f.DeletedLines
+			if add == 0 && del == 0 && f.Diff != "" {
+				add, del = CountUnifiedDiffStats(f.Diff)
+			}
+			block = fmt.Sprintf("=== FILE: %s [超出单批上限已省略详文，+%d / -%d] ===\n\n", p, add, del)
+			fileTrunc = true
+		}
+		if fileTrunc {
+			curTruncated = true
 		}
 		curBuf.WriteString(block)
 		curFiles = append(curFiles, p)
@@ -454,12 +504,18 @@ func EvaluateRiskGuardrails(mr CodeupMR, files []domain.CodeReviewDiffFileStat, 
 			break
 		}
 	}
+	nonNoiseFiles := 0
+	for _, f := range files {
+		if !isReviewNoiseFile(f.Path) {
+			nonNoiseFiles++
+		}
+	}
 	totalLines := totalAdded + totalDeleted
 	if cfg.MaxAutoPassLines > 0 && totalLines > cfg.MaxAutoPassLines {
 		flags = append(flags, fmt.Sprintf("改动行数较大 (%d 行 > 阈值 %d)", totalLines, cfg.MaxAutoPassLines))
 	}
-	if cfg.MaxAutoPassFiles > 0 && len(files) > cfg.MaxAutoPassFiles {
-		flags = append(flags, fmt.Sprintf("改动文件较多 (%d 个 > 阈值 %d)", len(files), cfg.MaxAutoPassFiles))
+	if cfg.MaxAutoPassFiles > 0 && nonNoiseFiles > cfg.MaxAutoPassFiles {
+		flags = append(flags, fmt.Sprintf("改动文件较多 (%d 个 > 阈值 %d)", nonNoiseFiles, cfg.MaxAutoPassFiles))
 	}
 	matchedKw := map[string]bool{}
 	for _, f := range files {
@@ -568,8 +624,6 @@ func ReadLocalGitDiffFallback(ctx context.Context, localRepoPath, baseRef, headR
 	gCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	gitEnv := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
-	// Best-effort read-only fetch of remote refs (does not touch working tree or HEAD).
-	_, _, _ = sysutil.RunHiddenProcess(gCtx, "git", []string{"-C", localRepoPath, "fetch", "--no-tags", "--quiet", "origin"}, "", gitEnv, "")
 
 	resolveRef := func(ref string) string {
 		for _, cand := range []string{ref, "origin/" + ref} {
@@ -581,6 +635,16 @@ func ReadLocalGitDiffFallback(ctx context.Context, localRepoPath, baseRef, headR
 	}
 	fromSHA := resolveRef(baseRef)
 	toSHA := resolveRef(headRef)
+	if fromSHA == "" || toSHA == "" {
+		// Only fetch remote refs when at least one commit/branch is missing locally.
+		_, _, _ = sysutil.RunHiddenProcess(gCtx, "git", []string{"-C", localRepoPath, "fetch", "--no-tags", "--quiet", "origin"}, "", gitEnv, "")
+		if fromSHA == "" {
+			fromSHA = resolveRef(baseRef)
+		}
+		if toSHA == "" {
+			toSHA = resolveRef(headRef)
+		}
+	}
 	if fromSHA == "" || toSHA == "" {
 		return nil, fmt.Errorf("refs not found locally")
 	}
@@ -620,10 +684,16 @@ func SplitRawGitUnifiedDiff(raw string) []CodeupDiffFile {
 		if strings.HasPrefix(ln, "diff --git ") {
 			flush()
 			cur = &CodeupDiffFile{}
-			parts := strings.Fields(ln)
-			if len(parts) >= 4 {
-				cur.OldPath = strings.TrimPrefix(parts[2], "a/")
-				cur.NewPath = strings.TrimPrefix(parts[3], "b/")
+			rest := strings.TrimSpace(strings.TrimPrefix(ln, "diff --git "))
+			if idx := strings.Index(rest, " b/"); idx > 0 {
+				cur.OldPath = strings.TrimPrefix(strings.Trim(rest[:idx], `"`), "a/")
+				cur.NewPath = strings.TrimPrefix(strings.Trim(rest[idx+1:], `"`), "b/")
+			} else {
+				parts := strings.Fields(ln)
+				if len(parts) >= 4 {
+					cur.OldPath = strings.TrimPrefix(strings.Trim(parts[2], `"`), "a/")
+					cur.NewPath = strings.TrimPrefix(strings.Trim(parts[3], `"`), "b/")
+				}
 			}
 			curBuf.WriteString(ln + "\n")
 			continue

@@ -2847,7 +2847,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (curPanel.id === 'matrix' && statusChanged) {
       ui.lastMatrixSig = '';
       renderMatrix();
-    } else if (statusChanged && curPanel.id !== 'tasks' && curPanel.id !== 'matrix' && typeof curPanel.render === 'function') {
+    } else if (statusChanged && curPanel.id !== 'tasks' && curPanel.id !== 'matrix' && curPanel.id !== 'codereview' && typeof curPanel.render === 'function') {
       const stage = $('#mainStage');
       if (stage) {
         try { curPanel.render(stage, ui.snap, true); } catch (_) {}
@@ -25820,7 +25820,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (topModal) return;
-    if (ui.activePanel === 'split' || ui.activePanel === 'codeReview' || ui.activePanel === 'dashboard') return;
+    if (ui.activePanel === 'split' || ui.activePanel === 'codereview' || ui.activePanel === 'dashboard') return;
     const activeEl = document.activeElement;
     const termShellEl = e.target?.closest?.('#termShell') || activeEl?.closest?.('#termShell');
     const focusTermInp = $('#termCmdInput');
@@ -27337,6 +27337,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const anyModal = document.querySelector('.modal-layer.open') || ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open');
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f' && !anyModal) {
       e.preventDefault();
+      if (ui.activePanel === 'codereview') {
+        const crInp = $('#crDiffFileSearch') || $('#crSearchInput');
+        if (crInp) { crInp.focus(); crInp.select(); }
+        return;
+      }
       if (!getActivePanel().hasTaskSidebar) activatePanel('tasks');
       const sInp = $('#sbSearch');
       if (sInp) { sInp.focus(); sInp.select(); }

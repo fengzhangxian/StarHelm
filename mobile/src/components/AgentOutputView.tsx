@@ -53,7 +53,11 @@ export function DiffCodeView({
         },
       ]}
     >
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator
+        contentContainerStyle={{ minWidth: '100%' }}
+      >
         <View style={styles.diffInner}>
           {shown.map((ln, idx) => {
             const isFile =
@@ -63,7 +67,7 @@ export function DiffCodeView({
               ln.startsWith('--- ');
             const isHunk = ln.startsWith('@@');
             const isAdd = !isFile && (ln.startsWith('+') || /^L\d+:\s*\+/.test(ln));
-            const isDel = !isFile && (ln.startsWith('-') || /^L\d+:\s*-/.test(ln));
+            const isDel = !isFile && (ln.startsWith('-') || /^L\d+:\s*-/.test(ln) || /^\s+-/.test(ln));
 
             return (
               <Text
@@ -1044,7 +1048,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     overflow: 'hidden',
   },
-  diffInner: { paddingVertical: 8 },
+  diffInner: { paddingVertical: 8, minWidth: '100%' },
   diffLine: {
     fontFamily: MONO,
     fontSize: 11.5,

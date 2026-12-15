@@ -41,6 +41,7 @@ type Service struct {
 	sched             *scheduler.Scheduler
 	ctrl              *desktop.Controller
 	upd               *updater.Updater
+	codeReviewMu      sync.Mutex
 	codeReview        *codereview.Manager
 	connect           *connect.Manager
 	extraArgs         []string
@@ -51,7 +52,9 @@ type Service struct {
 }
 
 func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
+	s.codeReviewMu.Lock()
 	s.codeReview = m
+	s.codeReviewMu.Unlock()
 }
 
 func (s *Service) SetConnectManager(m *connect.Manager) {
@@ -81,6 +84,8 @@ func (s *Service) ensureConnectManager() *connect.Manager {
 }
 
 func (s *Service) ensureCodeReviewManager() *codereview.Manager {
+	s.codeReviewMu.Lock()
+	defer s.codeReviewMu.Unlock()
 	if s.codeReview != nil {
 		return s.codeReview
 	}
@@ -4239,6 +4244,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		mgr := s.ensureCodeReviewManager()
 		item, err := mgr.RerunReview(ctx, p.ID, p.ExtraInstruction)
+		if err != nil {
+			return nil, err
+		}
+		items, stats, _ := mgr.ListReviews(ctx)
+		return map[string]any{"item": item, "items": items, "stats": stats}, nil
+
+	case "stopCodeReview":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		item, err := mgr.StopReview(ctx, p.ID)
 		if err != nil {
 			return nil, err
 		}

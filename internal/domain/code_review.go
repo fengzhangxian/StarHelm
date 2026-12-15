@@ -243,6 +243,11 @@ type CodeReviewItem struct {
 	Engine             string                  `json:"engine,omitempty"`
 	InspectedLocalRepo string                  `json:"inspectedLocalRepo,omitempty"`
 	DurationMs         int64                   `json:"durationMs,omitempty"`
+	Stage              string                  `json:"stage,omitempty"`
+	ProgressText       string                  `json:"progressText,omitempty"`
+	CompletedBatches   int                     `json:"completedBatches,omitempty"`
+	TotalBatches       int                     `json:"totalBatches,omitempty"`
+	StartedAt          *time.Time              `json:"startedAt,omitempty"`
 	ErrorMsg           string                  `json:"errorMsg,omitempty"`
 	Summary            string                  `json:"summary,omitempty"`
 	Findings           []CodeReviewFinding     `json:"findings,omitempty"`
@@ -287,4 +292,5 @@ type SubmitCodeReviewRequest struct {
 	Findings      []CodeReviewFinding `json:"findings,omitempty"`
 	CommentFormat string              `json:"commentFormat,omitempty"` // inline_and_summary | global_only
 	AsDraft       bool                `json:"asDraft,omitempty"`
+	Force         bool                `json:"force,omitempty"`
 }

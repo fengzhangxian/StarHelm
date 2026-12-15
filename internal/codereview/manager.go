@@ -54,6 +54,10 @@ type Manager struct {
 	queue          []string
 	inQueue        map[string]bool
 	active         map[string]context.CancelFunc
+	activeGen      map[string]uint64
+	pendingRequeue map[string]bool
+	submitting     map[string]bool
+	runGen         uint64
 	extraHints     map[string]string
 	diffCache      map[string]cachedDiffEntry
 	syncing        bool
@@ -94,13 +98,16 @@ func NewManager(opts Options) *Manager {
 		emitFn:     opts.EmitFn,
 		notifyFn:   opts.NotifyFn,
 		runAIFn:    aiFn,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		inQueue:    make(map[string]bool),
-		active:     make(map[string]context.CancelFunc),
-		extraHints: make(map[string]string),
-		diffCache:  make(map[string]cachedDiffEntry),
-		wakeCh:     make(chan struct{}, 1),
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		inQueue:        make(map[string]bool),
+		active:         make(map[string]context.CancelFunc),
+		activeGen:      make(map[string]uint64),
+		pendingRequeue: make(map[string]bool),
+		submitting:     make(map[string]bool),
+		extraHints:     make(map[string]string),
+		diffCache:      make(map[string]cachedDiffEntry),
+		wakeCh:         make(chan struct{}, 1),
 	}
 }
 
@@ -201,7 +208,7 @@ func (m *Manager) RunLoop(ctx context.Context) {
 }
 
 func (m *Manager) recoverOnStartup(ctx context.Context) {
-	items, err := m.store.ListCodeReviews(ctx, 200)
+	items, err := m.store.ListActiveCodeReviews(ctx)
 	if err != nil {
 		return
 	}
@@ -292,7 +299,7 @@ func reviewDiffCacheKey(item *domain.CodeReviewItem) string {
 	if item == nil {
 		return ""
 	}
-	return item.ID + ":" + fallbackStr(item.BaseCommitSHA, item.TargetBranch) + ":" + fallbackStr(item.HeadCommitSHA, item.SourceBranch)
+	return item.ID + ":" + fallbackStr(item.BaseCommitSHA, item.TargetBranch) + ":" + fallbackStr(item.HeadCommitSHA, fallbackStr(item.ToPatchSetBizID, item.SourceBranch))
 }
 
 func (m *Manager) cacheDiffFiles(key string, files []CodeupDiffFile) {
@@ -372,10 +379,16 @@ func (m *Manager) GetReviewFileDiff(ctx context.Context, id, filePath string) (*
 				}
 			}
 		}
-		if diffErr != nil {
-			return nil, fmt.Errorf("拉取文件 Diff 失败: %w", diffErr)
-		}
-		if len(diffFiles) == 0 {
+		if diffErr != nil || len(diffFiles) == 0 {
+			if fallback := extractSingleFileFromPreview(item.DiffPreview, filePath); fallback != "" {
+				return &FileDiffResult{
+					FilePath: NormalizeDiffPath(filePath),
+					Diff:     fallback,
+				}, nil
+			}
+			if diffErr != nil {
+				return nil, fmt.Errorf("拉取文件 Diff 失败: %w", diffErr)
+			}
 			return nil, errors.New("未获取到该 MR 的 Diff 内容")
 		}
 		m.cacheDiffFiles(cacheKey, diffFiles)
@@ -421,6 +434,43 @@ func (m *Manager) GetReviewFileDiff(ctx context.Context, id, filePath string) (*
 		Diff:         annotated,
 		ValidLines:   validLines,
 	}, nil
+}
+
+// extractSingleFileFromPreview extracts one file's annotated diff section from a stored DiffPreview
+// when remote Codeup / local git compare is unavailable (offline, rate-limited, or branch deleted).
+func extractSingleFileFromPreview(preview, filePath string) string {
+	preview = strings.TrimSpace(preview)
+	want := strings.ToLower(NormalizeDiffPath(filePath))
+	if preview == "" {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(preview, "\r\n", "\n"), "\n")
+	var out []string
+	capturing := false
+	for _, ln := range lines {
+		if strings.HasPrefix(ln, "=== FILE:") {
+			if capturing {
+				break
+			}
+			raw := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(ln, "=== FILE:"), "==="))
+			if idx := strings.Index(raw, " (+"); idx > 0 {
+				raw = strings.TrimSpace(raw[:idx])
+			}
+			if idx := strings.Index(raw, " ["); idx > 0 {
+				raw = strings.TrimSpace(raw[:idx])
+			}
+			cur := strings.ToLower(NormalizeDiffPath(raw))
+			if want == "" || cur == want || strings.HasSuffix(cur, "/"+want) || strings.HasSuffix(want, "/"+cur) {
+				capturing = true
+				out = append(out, ln)
+			}
+			continue
+		}
+		if capturing {
+			out = append(out, ln)
+		}
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
 // ListCodeupRepos queries Yunxiao Codeup repositories for quick repo selection in UI/Settings.
@@ -610,8 +660,13 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 				continue
 			}
 
-			// Metadata refresh only (no re-review).
-			_ = m.store.UpsertCodeReview(ctx, updated)
+			// Metadata refresh only (no re-review): re-read latest row to avoid clobbering concurrent AI/draft/submit writes.
+			if fresh, fErr := m.store.GetCodeReview(ctx, updated.ID); fErr == nil && fresh != nil {
+				applyMRMetaToItem(fresh, mr, ident.OrgID, fromPS, toPS, psVerCount, now)
+				_ = m.store.UpsertCodeReview(ctx, *fresh)
+			} else {
+				_ = m.store.UpsertCodeReview(ctx, updated)
+			}
 			continue
 		}
 
@@ -785,6 +840,7 @@ func (m *Manager) TriggerManualReview(ctx context.Context, input, repoHint, loca
 	existing, _ := m.store.GetCodeReviewByMR(ctx, mr.RepoID, mr.RepoName, mr.LocalID)
 	var item domain.CodeReviewItem
 	if existing != nil {
+		m.cancelItem(existing.ID)
 		item = *existing
 		if item.ReviewRound > 0 && (item.Summary != "" || len(item.Findings) > 0) {
 			item.History = appendRoundHistory(item.History, item)
@@ -792,6 +848,8 @@ func (m *Manager) TriggerManualReview(ctx context.Context, input, repoHint, loca
 		applyMRMetaToItem(&item, mr, orgID, fromPS, toPS, psVerCount, now)
 		item.TriggerSource = "manual"
 		item.Status = domain.CRStatusQueued
+		item.Stage = "排队等待评审…"
+		item.ProgressText = ""
 		item.SubmittedOpinion = ""
 		item.DraftCommentIDs = nil
 		item.ErrorMsg = ""
@@ -799,6 +857,7 @@ func (m *Manager) TriggerManualReview(ctx context.Context, input, repoHint, loca
 	} else {
 		item = newReviewItemFromMR(mr, orgID, fromPS, toPS, psVerCount, "manual", now)
 		item.Status = domain.CRStatusQueued
+		item.Stage = "排队等待评审…"
 	}
 	if err := m.store.UpsertCodeReview(ctx, item); err != nil {
 		return nil, err
@@ -822,6 +881,8 @@ func (m *Manager) RerunReview(ctx context.Context, id, extraInstruction string) 
 	}
 	item.TriggerSource = "manual"
 	item.Status = domain.CRStatusQueued
+	item.Stage = "排队等待评审…"
+	item.ProgressText = ""
 	item.SubmittedOpinion = ""
 	item.DraftCommentIDs = nil
 	item.ErrorMsg = ""
@@ -838,6 +899,31 @@ func (m *Manager) RerunReview(ctx context.Context, id, extraInstruction string) 
 	return item, nil
 }
 
+// StopReview cancels an in-flight or queued AI review without permanently dismissing future incremental updates.
+func (m *Manager) StopReview(ctx context.Context, id string) (*domain.CodeReviewItem, error) {
+	item, err := m.store.GetCodeReview(ctx, strings.TrimSpace(id))
+	if err != nil || item == nil {
+		return nil, errors.New("未找到该代码评审记录")
+	}
+	m.cancelItem(item.ID)
+	now := time.Now().UTC()
+	item.Stage = ""
+	item.ProgressText = ""
+	item.CompletedBatches = 0
+	item.TotalBatches = 0
+	item.StartedAt = nil
+	if item.Status == domain.CRStatusQueued || item.Status == domain.CRStatusReviewing {
+		item.Status = domain.CRStatusFailed
+		item.ErrorMsg = "已手动停止本轮评审，可随时点击「重评」继续。"
+	}
+	item.UpdatedAt = now
+	if err := m.store.UpsertCodeReview(ctx, *item); err != nil {
+		return nil, err
+	}
+	m.emitChanged(item.ID)
+	return item, nil
+}
+
 // SaveDraft persists user edits to the review summary and findings without submitting to Yunxiao yet.
 func (m *Manager) SaveDraft(ctx context.Context, id, summary string, findings []domain.CodeReviewFinding) (*domain.CodeReviewItem, error) {
 	item, err := m.store.GetCodeReview(ctx, id)
@@ -846,6 +932,24 @@ func (m *Manager) SaveDraft(ctx context.Context, id, summary string, findings []
 	}
 	item.Summary = strings.TrimSpace(summary)
 	if findings != nil {
+		// Re-validate InlineValid against cached diff if available so edited FilePath/Line stay accurate.
+		if cached, ok := m.getCachedDiffFiles(reviewDiffCacheKey(item)); ok && len(cached) > 0 {
+			ann := AnnotateUnifiedDiff(cached, 1024, 0)
+			for i := range findings {
+				if findings[i].FilePath != "" && findings[i].Line > 0 {
+					canon, aligned, vOK := ValidateInlineTarget(findings[i].FilePath, findings[i].Line, ann.ValidNewLines)
+					if canon != "" {
+						findings[i].FilePath = canon
+					}
+					if vOK {
+						findings[i].Line = aligned
+					}
+					findings[i].InlineValid = vOK
+				} else {
+					findings[i].InlineValid = false
+				}
+			}
+		}
 		item.Findings = findings
 	}
 	item.UpdatedAt = time.Now().UTC()
@@ -926,7 +1030,21 @@ func (m *Manager) AddReviewRule(ctx context.Context, repoKey, ruleLine string) (
 
 // SubmitToYunxiao publishes user-confirmed (or auto-approved) review comments and verdict to Yunxiao Codeup.
 func (m *Manager) SubmitToYunxiao(ctx context.Context, req domain.SubmitCodeReviewRequest) (*domain.CodeReviewItem, error) {
-	item, err := m.store.GetCodeReview(ctx, req.ID)
+	reqID := strings.TrimSpace(req.ID)
+	m.mu.Lock()
+	if m.submitting[reqID] {
+		m.mu.Unlock()
+		return nil, errors.New("该评审正在提交到云效，请勿重复点击")
+	}
+	m.submitting[reqID] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.submitting, reqID)
+		m.mu.Unlock()
+	}()
+
+	item, err := m.store.GetCodeReview(ctx, reqID)
 	if err != nil || item == nil {
 		return nil, errors.New("未找到该代码评审记录")
 	}
@@ -984,6 +1102,8 @@ func (m *Manager) enqueueWithHint(id, hint string) {
 		m.extraHints[id] = hint
 	}
 	if _, running := m.active[id]; running {
+		// Active worker is stopping or running stale revision; re-enqueue automatically once it exits!
+		m.pendingRequeue[id] = true
 		return
 	}
 	if m.inQueue[id] {
@@ -995,6 +1115,7 @@ func (m *Manager) enqueueWithHint(id, hint string) {
 
 func (m *Manager) cancelItem(id string) {
 	m.mu.Lock()
+	delete(m.pendingRequeue, id)
 	if cancel, ok := m.active[id]; ok && cancel != nil {
 		cancel()
 	}
@@ -1009,6 +1130,12 @@ func (m *Manager) cancelItem(id string) {
 		m.queue = nextQ
 	}
 	m.mu.Unlock()
+}
+
+func (m *Manager) isCurrentRun(id string, gen uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.closed && m.activeGen[id] == gen && !m.pendingRequeue[id]
 }
 
 func (m *Manager) pumpQueue() {
@@ -1031,10 +1158,13 @@ func (m *Manager) pumpQueue() {
 		if _, exists := m.active[id]; exists {
 			continue
 		}
+		m.runGen++
+		gen := m.runGen
 		wCtx, wCancel := context.WithCancel(m.baseCtx)
 		m.active[id] = wCancel
+		m.activeGen[id] = gen
 		toStart = append(toStart, id)
-		go m.runWorker(wCtx, id)
+		go m.runWorker(wCtx, id, gen)
 	}
 	m.mu.Unlock()
 
@@ -1043,10 +1173,19 @@ func (m *Manager) pumpQueue() {
 	}
 }
 
-func (m *Manager) runWorker(ctx context.Context, id string) {
+func (m *Manager) runWorker(ctx context.Context, id string, gen uint64) {
 	defer func() {
 		m.mu.Lock()
-		delete(m.active, id)
+		if m.activeGen[id] == gen {
+			delete(m.active, id)
+			delete(m.activeGen, id)
+		}
+		requeue := m.pendingRequeue[id]
+		delete(m.pendingRequeue, id)
+		if requeue && !m.closed && !m.inQueue[id] {
+			m.queue = append(m.queue, id)
+			m.inQueue[id] = true
+		}
 		m.mu.Unlock()
 		m.pumpQueue()
 	}()
@@ -1056,10 +1195,10 @@ func (m *Manager) runWorker(ctx context.Context, id string) {
 	delete(m.extraHints, id)
 	m.mu.Unlock()
 
-	m.executeReview(ctx, id, hint)
+	m.executeReview(ctx, id, gen, hint)
 }
 
-func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
+func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extraHint string) {
 	item, err := m.store.GetCodeReview(ctx, id)
 	if err != nil || item == nil {
 		return
@@ -1071,18 +1210,56 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 	crCfg := cfg.EffectiveCodeReviewConfig()
 	now := time.Now().UTC()
 	item.Status = domain.CRStatusReviewing
+	item.Stage = "正在拉取 MR 与代码变更…"
+	item.ProgressText = ""
+	item.CompletedBatches = 0
+	item.TotalBatches = 0
+	item.StartedAt = &now
 	item.ErrorMsg = ""
 	item.UpdatedAt = now
+	if !m.isCurrentRun(id, gen) {
+		return
+	}
 	_ = m.store.UpsertCodeReview(ctx, *item)
 	m.emitChanged(item.ID)
 
+	var progMu sync.Mutex
+	lastProgEmit := time.Time{}
+	updateProgress := func(stage, progressText string, doneBatches, totalBatches int, force bool) {
+		if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+			return
+		}
+		progMu.Lock()
+		defer progMu.Unlock()
+		if !force && time.Since(lastProgEmit) < 1200*time.Millisecond {
+			return
+		}
+		lastProgEmit = time.Now()
+		if stage != "" {
+			item.Stage = stage
+		}
+		item.ProgressText = progressText
+		if totalBatches > 0 {
+			item.TotalBatches = totalBatches
+		}
+		if doneBatches >= 0 {
+			item.CompletedBatches = doneBatches
+		}
+		item.UpdatedAt = time.Now().UTC()
+		_ = m.store.UpsertCodeReview(ctx, *item)
+		m.emitChanged(item.ID)
+	}
+
 	startAt := time.Now()
 	fail := func(msg string) {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
 			return
 		}
 		item.Status = domain.CRStatusFailed
 		item.Verdict = "error"
+		item.Stage = ""
+		item.ProgressText = ""
+		item.StartedAt = nil
 		item.ErrorMsg = msg
 		item.DurationMs = time.Since(startAt).Milliseconds()
 		item.UpdatedAt = time.Now().UTC()
@@ -1196,12 +1373,13 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 	// (30~100+ files) achieve 100% file coverage in fast parallel 1-shot turns without 60KB truncation
 	// or slow unbounded local-disk tool loops.
 	batches := BuildReviewDiffBatches(diffFiles, 48000)
+	updateProgress(
+		fmt.Sprintf("AI 正在审查 %d 个变更文件（共 %d 批）…", len(annotated.FileStats), len(batches)),
+		"", 0, len(batches), true,
+	)
 
-	timeout := 120 * time.Second
-	modelLow := strings.ToLower(strings.TrimSpace(crCfg.Model))
-	if crCfg.Effort == "high" || strings.HasSuffix(modelLow, "-high") || strings.HasSuffix(modelLow, "-xhigh") || strings.HasSuffix(modelLow, "-max") {
-		timeout = 150 * time.Second
-	}
+	var doneBatchesMu sync.Mutex
+	completedBatches := 0
 
 	runOneBatch := func(bCtx context.Context, batch ReviewDiffBatch) (ParsedReviewOutput, string, error) {
 		sysPrompt, userPrompt, allowTools := BuildReviewPrompt(ReviewPromptInput{
@@ -1211,7 +1389,7 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 			FileStats:        annotated.FileStats,
 			TotalAdded:       annotated.TotalAdded,
 			TotalDeleted:     annotated.TotalDeleted,
-			DiffTruncated:    false,
+			DiffTruncated:    batch.Truncated,
 			LocalRepoPath:    localRepoPath,
 			LocalRepoName:    localRepoName,
 			GlobalRules:      crCfg.GlobalRules,
@@ -1240,11 +1418,35 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 				SystemPrompt:       sysPrompt,
 				UserPrompt:         userPrompt,
 				Temperature:        0,
-				Timeout:            timeout,
+				NoTimeout:          true,
 				WorkDir:            workDir,
 				AllowReadOnlyTools: allowTools,
 				Effort:             strings.TrimSpace(crCfg.Effort),
 				ExecMode:           agents.HeadlessModeEphemeral,
+				OnStatus: func(st string) {
+					if s := strings.TrimSpace(st); s != "" {
+						updateProgress(s, "", -1, len(batches), false)
+					}
+				},
+				OnChunk: func(partial, engName string) {
+					chunkLen := len([]rune(partial))
+					doneBatchesMu.Lock()
+					doneNow := completedBatches
+					doneBatchesMu.Unlock()
+					engPrefix := ""
+					if strings.TrimSpace(engName) != "" {
+						engPrefix = engName + " · "
+					}
+					if len(batches) > 1 {
+						updateProgress(
+							fmt.Sprintf("AI 并行审查中（已完成 %d/%d 批）…", doneNow, len(batches)),
+							fmt.Sprintf("%s第 %d 批已输出约 %d 字", engPrefix, batch.Index, chunkLen),
+							doneNow, len(batches), false,
+						)
+					} else {
+						updateProgress("AI 正在生成评审结论…", fmt.Sprintf("%s已生成约 %d 字", engPrefix, chunkLen), 0, 1, false)
+					}
+				},
 			})
 			if aiErr != nil {
 				lastErr = aiErr
@@ -1256,6 +1458,14 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 			}
 			p, ok := ParseReviewAIJSON(raw)
 			if ok {
+				doneBatchesMu.Lock()
+				completedBatches++
+				doneNow := completedBatches
+				doneBatchesMu.Unlock()
+				updateProgress(
+					fmt.Sprintf("已完成 %d/%d 批审查，正在校验行号…", doneNow, len(batches)),
+					"", doneNow, len(batches), true,
+				)
 				return p, eng, nil
 			}
 			preview := truncateRunes(strings.ReplaceAll(strings.TrimSpace(raw), "\n", " "), 80)
@@ -1291,7 +1501,7 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 		wg.Wait()
 	}
 
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
 		return
 	}
 	var firstErr error
@@ -1329,6 +1539,11 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 	}
 
 	doneAt := time.Now().UTC()
+	item.Stage = ""
+	item.ProgressText = ""
+	item.CompletedBatches = 0
+	item.TotalBatches = 0
+	item.StartedAt = nil
 	item.Verdict = parsed.Verdict
 	item.Summary = parsed.Summary
 	item.Findings = findings
@@ -1340,10 +1555,38 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 	}
 	item.DurationMs = time.Since(startAt).Milliseconds()
 	item.ReviewRound++
-	item.ReviewedPatchSetID = toPS.BizID
-	item.ReviewedCommitSHA = toPS.CommitID
+	// Preserve previous ReviewedPatchSetID/ReviewedCommitSHA when ListPatchSets transiently returned empty.
+	if toPS.BizID != "" {
+		item.ReviewedPatchSetID = toPS.BizID
+	}
+	if toPS.CommitID != "" {
+		item.ReviewedCommitSHA = toPS.CommitID
+	}
 	item.LastReviewedAt = &doneAt
 	item.UpdatedAt = doneAt
+
+	// Verify MR state & latest commit SHA before any unattended auto-writeback (prevents approving unreviewed new pushes).
+	verifyAutoPublishFresh := func() (fresh bool, staleNote string, shouldRequeue bool) {
+		detNow, dErr := m.codeup.GetMRDetail(ctx, cfg, orgID, repoRef, item.LocalID)
+		if dErr == nil {
+			if detNow.State == "merged" || detNow.State == "closed" {
+				item.MRState = detNow.State
+				item.Status = domain.CRStatusClosed
+				return false, "评审完成前该 MR 已" + map[string]string{"merged": "合并", "closed": "关闭"}[detNow.State] + "，已跳过自动回写。", false
+			}
+			if opNow := currentUserReviewerOpinion(detNow.Reviewers, ident.UserID); opNow != "" && !isOwnSubmittedOpinion(*item, opNow) {
+				item.Status = domain.CRStatusManualTaken
+				return false, fmt.Sprintf("检测到你已在云效手动提交评审结论（%s），已跳过自动回写。", opNow), false
+			}
+		}
+		if pssNow, pErr := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, item.LocalID); pErr == nil && len(pssNow) > 0 {
+			_, latestTo := resolveLatestPatchSetPair(pssNow)
+			if latestTo.CommitID != "" && item.ReviewedCommitSHA != "" && latestTo.CommitID != item.ReviewedCommitSHA {
+				return false, "评审期间作者推送了新提交，已取消自动通过并加入增量复审。", true
+			}
+		}
+		return true, "", false
+	}
 
 	// Apply configured writeback scale cleanly.
 	switch crCfg.WritebackMode {
@@ -1370,7 +1613,15 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 
 	case domain.CRWritebackSemiAuto:
 		if item.Verdict == "pass" && !item.HighRisk {
-			if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
+			if okFresh, staleNote, requeue := verifyAutoPublishFresh(); !okFresh {
+				item.WritebackNote = staleNote
+				if requeue {
+					item.History = appendRoundHistory(item.History, *item)
+					item.Status = domain.CRStatusQueued
+					item.TriggerSource = "incremental"
+					m.enqueue(item.ID)
+				}
+			} else if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
 				item.Status = domain.CRStatusAwaitingConfirm
 				item.WritebackNote = "自动通过回写失败，请手动提交：" + pErr.Error()
 			}
@@ -1388,7 +1639,15 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 		}
 
 	case domain.CRWritebackFullAuto:
-		if item.Verdict == "pass" {
+		if okFresh, staleNote, requeue := verifyAutoPublishFresh(); !okFresh {
+			item.WritebackNote = staleNote
+			if requeue {
+				item.History = appendRoundHistory(item.History, *item)
+				item.Status = domain.CRStatusQueued
+				item.TriggerSource = "incremental"
+				m.enqueue(item.ID)
+			}
+		} else if item.Verdict == "pass" {
 			if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
 				item.Status = domain.CRStatusAwaitingConfirm
 				item.WritebackNote = "自动通过回写失败：" + pErr.Error()
@@ -1407,6 +1666,9 @@ func (m *Manager) executeReview(ctx context.Context, id, extraHint string) {
 		}
 	}
 
+	if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+		return
+	}
 	_ = m.store.UpsertCodeReview(ctx, *item)
 	m.emitChanged(item.ID)
 }
@@ -1441,20 +1703,63 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 	useInline := commentFormat == domain.CRCommentFormatInlineAndSummary &&
 		item.FromPatchSetBizID != "" && item.ToPatchSetBizID != ""
 
+	// Best-effort remote dedup to prevent duplicate comments on retry.
+	existingRemoteKeys := map[string]bool{}
+	if existingCmts, lErr := m.codeup.ListComments(ctx, cfg, orgID, repoRef, item.LocalID); lErr == nil {
+		for _, cm := range existingCmts {
+			k := strings.ToLower(NormalizeDiffPath(cm.FilePath)) + "|" + fmt.Sprintf("%d", cm.Line) + "|" + strings.TrimSpace(cm.Content)
+			existingRemoteKeys[k] = true
+		}
+	}
+
+	existingDraftSet := map[string]bool{}
+	for _, did := range item.DraftCommentIDs {
+		if d := strings.TrimSpace(did); d != "" {
+			existingDraftSet[d] = true
+		}
+	}
+
 	var fallbackFindings []domain.CodeReviewFinding
 	var createdDraftIDs []string
 	inlinePosted := 0
+	hasExistingGlobalDraft := false
+	inlineDraftIDs := map[string]bool{}
+	for _, f := range item.Findings {
+		if f.IsDraft && f.YunxiaoCommentID != "" {
+			inlineDraftIDs[f.YunxiaoCommentID] = true
+		}
+	}
+	for _, did := range item.DraftCommentIDs {
+		if did != "" && !inlineDraftIDs[did] {
+			hasExistingGlobalDraft = true
+			break
+		}
+	}
 
 	for i := range item.Findings {
 		f := &item.Findings[i]
 		if !f.Included {
 			continue
 		}
-		if f.Published && !asDraft && !f.IsDraft {
+		// Skip already-published non-draft comments, AND skip already-created draft inline comments
+		// when publishing drafts (SubmitReview with SubmitDraftCommentIDs publishes them cleanly without duplicates!).
+		if !asDraft && f.Published && !f.IsDraft {
+			continue
+		}
+		if !asDraft && f.IsDraft && f.YunxiaoCommentID != "" && existingDraftSet[f.YunxiaoCommentID] {
+			inlinePosted++
 			continue
 		}
 		body := FormatFindingComment(f)
 		if useInline && f.InlineValid && f.FilePath != "" && f.Line > 0 {
+			dedupKey := strings.ToLower(NormalizeDiffPath(f.FilePath)) + "|" + fmt.Sprintf("%d", f.Line) + "|" + strings.TrimSpace(body)
+			if existingRemoteKeys[dedupKey] {
+				f.Published = !asDraft
+				f.IsDraft = asDraft
+				f.FallbackToGlobal = false
+				inlinePosted++
+				continue
+			}
 			cid, err := m.codeup.CreateComment(ctx, cfg, CodeupCommentCreateReq{
 				OrgID:             orgID,
 				RepoID:            repoRef,
@@ -1490,6 +1795,7 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 	globalComment := BuildFinalGlobalReviewComment(item.Summary, fallbackFindings, inlinePosted)
 
 	if asDraft {
+		var draftErr error
 		if globalComment != "" && item.PatchSetBizID != "" {
 			if cid, err := m.codeup.CreateComment(ctx, cfg, CodeupCommentCreateReq{
 				OrgID:         orgID,
@@ -1501,7 +1807,12 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 				PatchSetBizID: item.PatchSetBizID,
 			}); err == nil && cid != "" {
 				createdDraftIDs = append(createdDraftIDs, cid)
+			} else if err != nil {
+				draftErr = err
 			}
+		}
+		if len(createdDraftIDs) == 0 && (len(fallbackFindings) > 0 || globalComment != "" || inlinePosted > 0) && draftErr != nil {
+			return fmt.Errorf("保存云效草稿失败: %w", draftErr)
 		}
 		if len(createdDraftIDs) > 0 {
 			item.DraftCommentIDs = append(item.DraftCommentIDs, createdDraftIDs...)
@@ -1514,6 +1825,11 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 	}
 
 	submitDrafts := append([]string(nil), item.DraftCommentIDs...)
+	// Avoid duplicating global review comment when an existing global draft is already in SubmitDraftCommentIDs.
+	reviewCommentToSend := globalComment
+	if hasExistingGlobalDraft && len(fallbackFindings) == 0 {
+		reviewCommentToSend = ""
+	}
 	switch opinion {
 	case "PASS", "NOT_PASS":
 		if err := m.codeup.SubmitReview(ctx, cfg, CodeupReviewSubmitReq{
@@ -1521,7 +1837,7 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 			RepoID:                repoRef,
 			LocalID:               item.LocalID,
 			ReviewOpinion:         opinion,
-			ReviewComment:         globalComment,
+			ReviewComment:         reviewCommentToSend,
 			SubmitDraftCommentIDs: submitDrafts,
 		}); err != nil {
 			return err
@@ -1547,8 +1863,20 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 		return nil
 
 	default: // COMMENT_ONLY
-		if globalComment != "" {
-			if item.PatchSetBizID != "" {
+		if len(submitDrafts) > 0 {
+			// Always publish existing drafts cleanly via SubmitReview (without ReviewOpinion) so drafts are never orphaned!
+			if err := m.codeup.SubmitReview(ctx, cfg, CodeupReviewSubmitReq{
+				OrgID:                 orgID,
+				RepoID:                repoRef,
+				LocalID:               item.LocalID,
+				ReviewComment:         reviewCommentToSend,
+				SubmitDraftCommentIDs: submitDrafts,
+			}); err != nil {
+				return err
+			}
+		} else if globalComment != "" {
+			dedupGlobalKey := "|0|" + strings.TrimSpace(globalComment)
+			if !existingRemoteKeys[dedupGlobalKey] && item.PatchSetBizID != "" {
 				if _, err := m.codeup.CreateComment(ctx, cfg, CodeupCommentCreateReq{
 					OrgID:         orgID,
 					RepoID:        repoRef,
@@ -1560,25 +1888,6 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 				}); err != nil {
 					return err
 				}
-			} else if len(submitDrafts) > 0 {
-				if err := m.codeup.SubmitReview(ctx, cfg, CodeupReviewSubmitReq{
-					OrgID:                 orgID,
-					RepoID:                repoRef,
-					LocalID:               item.LocalID,
-					ReviewComment:         globalComment,
-					SubmitDraftCommentIDs: submitDrafts,
-				}); err != nil {
-					return err
-				}
-			}
-		} else if len(submitDrafts) > 0 {
-			if err := m.codeup.SubmitReview(ctx, cfg, CodeupReviewSubmitReq{
-				OrgID:                 orgID,
-				RepoID:                repoRef,
-				LocalID:               item.LocalID,
-				SubmitDraftCommentIDs: submitDrafts,
-			}); err != nil {
-				return err
 			}
 		}
 		now := time.Now().UTC()
@@ -1613,7 +1922,7 @@ func FormatFindingComment(f *domain.CodeReviewFinding) string {
 	if sug := strings.TrimSpace(f.Suggestion); sug != "" {
 		parts = append(parts, "建议："+sug)
 	}
-	return strings.Join(parts, "\n")
+	return SanitizeReviewComment(strings.Join(parts, "\n"))
 }
 
 // BuildFinalGlobalReviewComment composes the global review comment, appending any findings that
@@ -1654,7 +1963,7 @@ func BuildFinalGlobalReviewComment(summary string, fallbackFindings []domain.Cod
 	} else if inlinePosted > 0 && b.Len() == 0 {
 		b.WriteString(fmt.Sprintf("已标注 %d 条行内意见，请查看具体位置。", inlinePosted))
 	}
-	return strings.TrimSpace(b.String())
+	return SanitizeReviewComment(b.String())
 }
 
 // --- Internal helpers ---
@@ -1859,6 +2168,12 @@ func applyMRMetaToItem(it *domain.CodeReviewItem, mr CodeupMR, orgID string, fro
 }
 
 func appendRoundHistory(hist []domain.CodeReviewRoundRecord, item domain.CodeReviewItem) []domain.CodeReviewRoundRecord {
+	if len(hist) > 0 {
+		last := hist[len(hist)-1]
+		if last.Round == item.ReviewRound && last.PatchSetID == item.ReviewedPatchSetID {
+			return hist
+		}
+	}
 	rec := domain.CodeReviewRoundRecord{
 		Round:       item.ReviewRound,
 		PatchSetID:  item.ReviewedPatchSetID,
