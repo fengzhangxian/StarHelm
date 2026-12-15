@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -7162,15 +7161,11 @@ func intelCollectGitDiff(ctx context.Context, task domain.Task, maxBytes int) (s
 func intelRunGit(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
 	cCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cCtx, "git", args...)
-	cmd.Dir = dir
-	configureGitCmd(cmd)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	out, _, err := runGitHidden(cCtx, dir, "", args...)
+	if err != nil {
 		return "", err
 	}
-	return out.String(), nil
+	return string(out), nil
 }
 
 func intelDirExists(p string) bool {

@@ -73,7 +73,7 @@ type streamSession struct {
 
 	turnMu              sync.Mutex // serializes follow-up turns so two processes never race on the same session
 	mu                  sync.Mutex
-	cmd                 *exec.Cmd
+	proc                *sysutil.HiddenStreamProcess
 	cancelTurn          context.CancelFunc
 	sessionID           string
 	running             bool
@@ -114,11 +114,11 @@ func (s *streamSession) Abort() error {
 	s.mu.Lock()
 	s.aborted = true
 	s.pendingPrompts = nil
-	cmd := s.cmd
+	proc := s.proc
 	cancel := s.cancelTurn
 	s.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		_ = killProcessTree(cmd.Process.Pid)
+	if proc != nil {
+		_ = proc.Kill()
 	}
 	if cancel != nil {
 		cancel()
@@ -131,10 +131,10 @@ func (s *streamSession) Detach() error {
 	s.detached = true
 	s.pendingPrompts = nil
 	cancel := s.cancelTurn
-	curCmd := s.cmd
+	curProc := s.proc
 	s.mu.Unlock()
-	if curCmd != nil && curCmd.Process != nil {
-		_ = killProcessTree(curCmd.Process.Pid)
+	if curProc != nil {
+		_ = curProc.Kill()
 	}
 	if cancel != nil {
 		cancel()
@@ -195,11 +195,11 @@ func (s *streamSession) SendInputImmediate(ctx context.Context, text string) err
 	}
 	s.pendingPrompts = append([]string{text}, s.pendingPrompts...)
 	s.turnPreempted = true
-	curCmd := s.cmd
+	curProc := s.proc
 	cancel := s.cancelTurn
 	s.mu.Unlock()
-	if curCmd != nil && curCmd.Process != nil {
-		_ = killProcessTree(curCmd.Process.Pid)
+	if curProc != nil {
+		_ = curProc.Kill()
 	}
 	if cancel != nil {
 		cancel()
@@ -285,15 +285,27 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		spec := s.spec
 		s.mu.Unlock()
 
-		var cmd *exec.Cmd
+		var exe string
+		var args []string
+		var dir string
+		var env []string
 		if s.buildCmd != nil {
-			cmd = s.buildCmd(turnCtx, spec, curResume)
+			cmd := s.buildCmd(turnCtx, spec, curResume)
+			exe = cmd.Path
+			if exe == "" && len(cmd.Args) > 0 {
+				exe = cmd.Args[0]
+			}
+			if len(cmd.Args) > 1 {
+				args = cmd.Args[1:]
+			}
+			dir = cmd.Dir
+			env = cmd.Env
 		} else {
-			args := s.buildArgs(spec, curResume)
-			cmd = exec.CommandContext(turnCtx, spec.ExecutablePath, args...)
+			exe = spec.ExecutablePath
+			args = s.buildArgs(spec, curResume)
 		}
 		if spec.WorkDir != "" {
-			cmd.Dir = spec.WorkDir
+			dir = spec.WorkDir
 		}
 		// Pass multi-line prompt over stdin (official NDJSON user event for Antigravity, plain text for Claude)
 		// so Windows .cmd wrappers never mangle &, |, %, ^ or exceed 32KB argv limits!
@@ -301,33 +313,11 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		if s.formatStdin != nil {
 			stdinPayload = s.formatStdin(curPrompt)
 		}
-		cmd.Stdin = strings.NewReader(stdinPayload)
-		configureCmdLifecycle(cmd)
 
-		stdout, err := cmd.StdoutPipe()
+		// Launch inside isolated invisible desktop ("StarHelmHeadless") on Windows so tool subcommands
+		// (powershell, cmd, git, node, rg, MCP servers) spawned by headless agents can never flash console windows.
+		proc, err := sysutil.StartHiddenProcess(turnCtx, exe, args, dir, env)
 		if err != nil {
-			turnCancel()
-			s.mu.Lock()
-			s.running = false
-			s.completed = true
-			s.cancelTurn = nil
-			s.mu.Unlock()
-			s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("stdout pipe: %v", err)})
-			return
-		}
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
-			turnCancel()
-			s.mu.Lock()
-			s.running = false
-			s.completed = true
-			s.cancelTurn = nil
-			s.mu.Unlock()
-			s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("stderr pipe: %v", err)})
-			return
-		}
-
-		if err := cmd.Start(); err != nil {
 			turnCancel()
 			s.mu.Lock()
 			s.running = false
@@ -337,19 +327,24 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 			s.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("启动 %s 失败: %v", s.spec.StationID, err)})
 			return
 		}
+		go func(w io.WriteCloser, payload string) {
+			if payload != "" {
+				_, _ = io.WriteString(w, payload)
+			}
+			_ = w.Close()
+		}(proc.Stdin, stdinPayload)
+
 		s.mu.Lock()
 		if s.aborted || s.detached {
 			s.running = false
 			s.cancelTurn = nil
 			s.mu.Unlock()
-			if cmd.Process != nil {
-				_ = killProcessTree(cmd.Process.Pid)
-			}
+			_ = proc.Kill()
 			turnCancel()
-			_ = cmd.Wait()
+			_ = proc.Wait()
 			return
 		}
-		s.cmd = cmd
+		s.proc = proc
 		s.mu.Unlock()
 
 		var stderrBuf strings.Builder
@@ -357,7 +352,7 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			readLinesBounded(stderr, 256*1024, func(line string) {
+			readLinesBounded(proc.Stderr, 256*1024, func(line string) {
 				ln := strings.TrimSpace(line)
 				if ln != "" && stderrBuf.Len() < 4096 {
 					stderrBuf.WriteString(ln + "\n")
@@ -365,9 +360,9 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 			})
 		}()
 
-		s.consumeStream(stdout)
+		s.consumeStream(proc.Stdout)
 		wg.Wait()
-		waitErr := cmd.Wait()
+		waitErr := proc.Wait()
 		turnCancel()
 
 		s.mu.Lock()
@@ -380,7 +375,7 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		s.turnPreempted = false
 		resErr := strings.TrimSpace(s.resultErr)
 		summary := strings.TrimSpace(s.summary.String())
-		s.cmd = nil
+		s.proc = nil
 		s.cancelTurn = nil
 		// If this turn was interrupted by a high-risk checkpoint or immediate steer preempt and user
 		// has follow-up prompts ready, resume the same session immediately instead of failing!
@@ -724,12 +719,13 @@ func (s *streamSession) interceptHighRisk(matched, title string) bool {
 	s.turnPausedForCP = true
 	s.lastBlockedMatch = matched
 	cancel := s.cancelTurn
-	curCmd := s.cmd
+	curProc := s.proc
 	s.mu.Unlock()
+	if curProc != nil {
+		_ = curProc.Kill()
+	}
 	if cancel != nil {
 		cancel()
-	} else if curCmd != nil && curCmd.Process != nil {
-		_ = killProcessTree(curCmd.Process.Pid)
 	}
 	s.emit(AgentEvent{
 		Kind: EventCheckpoint,
@@ -1002,8 +998,23 @@ func configureCmdLifecycle(cmd *exec.Cmd) {
 }
 
 // runCmdSplitOutput executes a CLI command with stdout and stderr strictly separated and memory-bounded
-// so Node/CLI warnings on stderr never corrupt JSON parsing on stdout, and guarantees process-tree cleanup on timeout.
+// so Node/CLI warnings on stderr never corrupt JSON parsing on stdout, and runs inside the isolated
+// invisible Win32 desktop on Windows so launcher shims (orca.exe, t3.cmd, git.exe) never flash console windows.
 func runCmdSplitOutput(ctx context.Context, dir, stdinText, exe string, args ...string) (stdoutBytes, stderrBytes []byte, err error) {
+	stdoutBytes, stderrBytes, err = sysutil.RunHiddenProcess(ctx, exe, args, dir, nil, stdinText)
+	if len(stdoutBytes) > 2*1024*1024 {
+		stdoutBytes = stdoutBytes[:2*1024*1024]
+	}
+	if len(stderrBytes) > 256*1024 {
+		stderrBytes = stderrBytes[:256*1024]
+	}
+	return stdoutBytes, stderrBytes, err
+}
+
+// runCmdSplitOutputVisibleDesktop executes a CLI command on the user's normal desktop (still with
+// HideWindow + CREATE_NO_WINDOW). Use ONLY for commands that cold-launch a visible desktop GUI
+// (e.g. `orca open`, `t3 app`) so the GUI window appears on the interactive desktop instead of StarHelmHeadless.
+func runCmdSplitOutputVisibleDesktop(ctx context.Context, dir, stdinText, exe string, args ...string) (stdoutBytes, stderrBytes []byte, err error) {
 	cmd := exec.CommandContext(ctx, exe, args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -1079,7 +1090,6 @@ type orcaSession struct {
 	sessionID        string
 	aborted          bool
 	detached         bool
-	cmd              *exec.Cmd
 	steerPending     bool
 	steerGraceUntil  time.Time
 	steerSentAtMs    int64
@@ -1190,11 +1200,7 @@ func (o *orcaSession) Detach() error {
 	o.mu.Lock()
 	o.detached = true
 	cancel := o.cancel
-	curCmd := o.cmd
 	o.mu.Unlock()
-	if curCmd != nil && curCmd.Process != nil {
-		_ = killProcessTree(curCmd.Process.Pid)
-	}
 	if cancel != nil {
 		cancel()
 	}
@@ -1206,11 +1212,7 @@ func (o *orcaSession) Abort() error {
 	sid := o.sessionID
 	exePath := o.spec.ExecutablePath
 	cancel := o.cancel
-	curCmd := o.cmd
 	o.mu.Unlock()
-	if curCmd != nil && curCmd.Process != nil {
-		_ = killProcessTree(curCmd.Process.Pid)
-	}
 	if cancel != nil {
 		cancel()
 	}
@@ -3056,7 +3058,7 @@ func ensureOrcaRunning(ctx context.Context, exePath string) {
 		}
 	}
 	oCtx, oCancel := context.WithTimeout(ctx, 10*time.Second)
-	_, _, _ = runCmdSplitOutput(oCtx, "", "", exePath, "open")
+	_, _, _ = runCmdSplitOutputVisibleDesktop(oCtx, "", "", exePath, "open")
 	oCancel()
 }
 
@@ -3549,47 +3551,21 @@ func (o *orcaSession) run() {
 	emitStep("TOOL", launchDesc)
 	launchCtx, launchCancel := context.WithTimeout(o.ctx, 60*time.Second)
 	defer launchCancel()
-	cmd := exec.CommandContext(launchCtx, spec.ExecutablePath, args...)
-	if spec.WorkDir != "" {
-		cmd.Dir = spec.WorkDir
+	out, errOut, err := sysutil.RunHiddenProcess(launchCtx, spec.ExecutablePath, args, spec.WorkDir, nil, "")
+	if len(out) > 512*1024 {
+		out = out[:512*1024]
 	}
-	outBuf := &limitedBuffer{max: 512 * 1024}
-	errBuf := &limitedBuffer{max: 128 * 1024}
-	cmd.Stdout = outBuf
-	cmd.Stderr = errBuf
-	configureCmdLifecycle(cmd)
-	if err := cmd.Start(); err != nil {
-		if !o.isStopped() {
-			o.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("Orca 启动失败: %v", err)})
-		}
+	if len(errOut) > 128*1024 {
+		errOut = errOut[:128*1024]
+	}
+	if o.isStopped() {
 		return
 	}
-	o.mu.Lock()
-	if o.aborted || o.detached {
-		o.mu.Unlock()
-		if cmd.Process != nil {
-			_ = killProcessTree(cmd.Process.Pid)
-		}
-		_ = cmd.Wait()
-		return
-	}
-	o.cmd = cmd
-	o.mu.Unlock()
-
-	err := cmd.Wait()
-	o.mu.Lock()
-	stopped := o.aborted || o.detached
-	o.cmd = nil
-	o.mu.Unlock()
-	if stopped {
-		return
-	}
-	out := outBuf.Bytes()
 	info := extractOrcaLaunchInfo(out)
 	// Even if the CLI wrapper returned a non-zero exit / teardown timeout after Orca already printed a valid
 	// `"ok": true` terminal handle or session ID to stdout, accept the launched session instead of orphaning it!
 	if err != nil && info.TerminalHandle == "" && info.OrcaSessionID == "" {
-		detail := formatCmdErrDetail(out, errBuf.Bytes())
+		detail := formatCmdErrDetail(out, errOut)
 		o.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("Orca 启动失败: %s (%v)", truncateLine(detail, 220), err)})
 		return
 	}
@@ -6866,7 +6842,7 @@ func wakeT3DesktopApp(ctx context.Context, t3CLIPath string) {
 		return
 	}
 	wCtx, wCancel := context.WithTimeout(ctx, 8*time.Second)
-	_, _, _ = runCmdSplitOutput(wCtx, "", "", t3CLIPath, "app")
+	_, _, _ = runCmdSplitOutputVisibleDesktop(wCtx, "", "", t3CLIPath, "app")
 	wCancel()
 }
 
@@ -7013,7 +6989,6 @@ type t3Session struct {
 	sessionID            string
 	aborted              bool
 	detached             bool
-	cmd                  *exec.Cmd
 	steerPending         bool
 	sendInFlight         int
 	steerGraceUntil      time.Time
@@ -7039,11 +7014,7 @@ func (s *t3Session) Detach() error {
 	s.mu.Lock()
 	s.detached = true
 	cancel := s.cancel
-	curCmd := s.cmd
 	s.mu.Unlock()
-	if curCmd != nil && curCmd.Process != nil {
-		_ = killProcessTree(curCmd.Process.Pid)
-	}
 	if cancel != nil {
 		cancel()
 	}
@@ -7053,11 +7024,7 @@ func (s *t3Session) Abort() error {
 	s.mu.Lock()
 	s.aborted = true
 	cancel := s.cancel
-	curCmd := s.cmd
 	s.mu.Unlock()
-	if curCmd != nil && curCmd.Process != nil {
-		_ = killProcessTree(curCmd.Process.Pid)
-	}
 	if cancel != nil {
 		cancel()
 	}
@@ -7357,7 +7324,7 @@ func (s *t3Session) run() {
 			lowSnap := strings.ToLower(snapErr.Error())
 			if strings.Contains(lowSnap, "refused") || strings.Contains(lowSnap, "connect") || strings.Contains(lowSnap, "timeout") || strings.Contains(lowSnap, "unavailable") {
 				wCtx, wCancel := context.WithTimeout(s.ctx, 8*time.Second)
-				_, _, _ = runCmdSplitOutput(wCtx, "", "", s.spec.ExecutablePath, "app")
+				_, _, _ = runCmdSplitOutputVisibleDesktop(wCtx, "", "", s.spec.ExecutablePath, "app")
 				wCancel()
 				t := time.NewTimer(1500 * time.Millisecond)
 				select {
@@ -7424,35 +7391,17 @@ func (s *t3Session) run() {
 
 	launchThread := func(curSpec RunSpec) (stdout, stderr []byte, err error) {
 		args := buildT3ThreadStartArgs(curSpec, projectArg)
-		cmd := exec.CommandContext(lCtx, curSpec.ExecutablePath, args...)
-		if curSpec.WorkDir != "" {
-			cmd.Dir = curSpec.WorkDir
+		outBytes, errBytes, err := sysutil.RunHiddenProcess(lCtx, curSpec.ExecutablePath, args, curSpec.WorkDir, nil, curSpec.Prompt)
+		if len(outBytes) > 512*1024 {
+			outBytes = outBytes[:512*1024]
 		}
-		cmd.Stdin = strings.NewReader(curSpec.Prompt)
-		outBuf := &limitedBuffer{max: 512 * 1024}
-		errBuf := &limitedBuffer{max: 128 * 1024}
-		cmd.Stdout = outBuf
-		cmd.Stderr = errBuf
-		configureCmdLifecycle(cmd)
-		if err := cmd.Start(); err != nil {
-			return nil, nil, err
+		if len(errBytes) > 128*1024 {
+			errBytes = errBytes[:128*1024]
 		}
-		s.mu.Lock()
-		if s.aborted || s.detached {
-			s.mu.Unlock()
-			if cmd.Process != nil {
-				_ = killProcessTree(cmd.Process.Pid)
-			}
-			_ = cmd.Wait()
+		if s.isStopped() {
 			return nil, nil, errors.New("aborted")
 		}
-		s.cmd = cmd
-		s.mu.Unlock()
-		err = cmd.Wait()
-		s.mu.Lock()
-		s.cmd = nil
-		s.mu.Unlock()
-		return outBuf.Bytes(), errBuf.Bytes(), err
+		return outBytes, errBytes, err
 	}
 
 	if prov := strings.TrimSpace(spec.SubAgent); prov != "" {
@@ -8170,7 +8119,7 @@ func OpenInDesktopApp(ctx context.Context, stationID domain.StationID, exePath, 
 			}
 		}
 		opCtx, opCancel := context.WithTimeout(ctx, 6*time.Second)
-		_, _, err := runCmdSplitOutput(opCtx, "", "", exePath, "open")
+		_, _, err := runCmdSplitOutputVisibleDesktop(opCtx, "", "", exePath, "open")
 		opCancel()
 		return err
 	case domain.StationT3Code:

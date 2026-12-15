@@ -5,13 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
-	"starhelm/internal/sysutil"
 )
 
 // RefreshTaskGitChanges performs a pure local Git file & branch scan for the Review Workbench,
@@ -202,10 +200,7 @@ func devopsDetectGitBranch(ctx context.Context, dirs ...string) string {
 			continue
 		}
 		gitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		cmd := exec.CommandContext(gitCtx, "git", "rev-parse", "--abbrev-ref", "HEAD")
-		cmd.Dir = dir
-		sysutil.ConfigureCmdLifecycle(cmd)
-		out, runErr := cmd.Output()
+		out, _, runErr := runGitHidden(gitCtx, dir, "", "rev-parse", "--abbrev-ref", "HEAD")
 		cancel()
 		if runErr != nil {
 			continue

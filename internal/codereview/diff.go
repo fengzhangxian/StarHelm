@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -568,17 +567,13 @@ func ReadLocalGitDiffFallback(ctx context.Context, localRepoPath, baseRef, headR
 	}
 	gCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
+	gitEnv := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
 	// Best-effort read-only fetch of remote refs (does not touch working tree or HEAD).
-	fetchCmd := exec.CommandContext(gCtx, "git", "-C", localRepoPath, "fetch", "--no-tags", "--quiet", "origin")
-	fetchCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
-	sysutil.ConfigureCmdLifecycle(fetchCmd)
-	_ = fetchCmd.Run()
+	_, _, _ = sysutil.RunHiddenProcess(gCtx, "git", []string{"-C", localRepoPath, "fetch", "--no-tags", "--quiet", "origin"}, "", gitEnv, "")
 
 	resolveRef := func(ref string) string {
 		for _, cand := range []string{ref, "origin/" + ref} {
-			chk := exec.CommandContext(gCtx, "git", "-C", localRepoPath, "rev-parse", "--verify", "--quiet", cand)
-			sysutil.ConfigureCmdLifecycle(chk)
-			if out, err := chk.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+			if out, _, err := sysutil.RunHiddenProcess(gCtx, "git", []string{"-C", localRepoPath, "rev-parse", "--verify", "--quiet", cand}, "", gitEnv, ""); err == nil && strings.TrimSpace(string(out)) != "" {
 				return strings.TrimSpace(string(out))
 			}
 		}
@@ -589,9 +584,7 @@ func ReadLocalGitDiffFallback(ctx context.Context, localRepoPath, baseRef, headR
 	if fromSHA == "" || toSHA == "" {
 		return nil, fmt.Errorf("refs not found locally")
 	}
-	cmd := exec.CommandContext(gCtx, "git", "-C", localRepoPath, "diff", "--no-color", "--unified=3", fromSHA+"..."+toSHA)
-	sysutil.ConfigureCmdLifecycle(cmd)
-	out, err := cmd.Output()
+	out, _, err := sysutil.RunHiddenProcess(gCtx, "git", []string{"-C", localRepoPath, "diff", "--no-color", "--unified=3", fromSHA + "..." + toSHA}, "", gitEnv, "")
 	if err != nil {
 		return nil, err
 	}

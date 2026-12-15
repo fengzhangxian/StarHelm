@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
+	"starhelm/internal/sysutil"
 )
 
 // acpRPCMessage represents a JSON-RPC 2.0 frame exchanged over stdio with an ACP-compliant agent
@@ -43,7 +44,7 @@ type acpSession struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	cmd         *exec.Cmd
+	proc        *sysutil.HiddenStreamProcess
 	stdin       io.WriteCloser
 	writeMu     sync.Mutex
 	stderrWg    sync.WaitGroup
@@ -89,38 +90,32 @@ func startACPSession(spec RunSpec, buildCmd func(ctx context.Context, spec RunSp
 	}
 
 	cmd := buildCmd(ctx, spec)
+	exe := cmd.Path
+	if exe == "" && len(cmd.Args) > 0 {
+		exe = cmd.Args[0]
+	}
+	var args []string
+	if len(cmd.Args) > 1 {
+		args = cmd.Args[1:]
+	}
+	dir := cmd.Dir
 	if spec.WorkDir != "" {
-		cmd.Dir = spec.WorkDir
+		dir = spec.WorkDir
 	}
-	configureCmdLifecycle(cmd)
-	stdin, err := cmd.StdinPipe()
+	proc, err := sysutil.StartHiddenProcess(ctx, exe, args, dir, cmd.Env)
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("ACP stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("ACP stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("ACP stderr pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, fmt.Errorf("启动 ACP 进程失败: %w", err)
 	}
-	s.cmd = cmd
-	s.stdin = stdin
+	s.proc = proc
+	s.stdin = proc.Stdin
 
 	var stderrBuf strings.Builder
 	var stderrMu sync.Mutex
 	s.stderrWg.Add(1)
 	go func() {
 		defer s.stderrWg.Done()
-		readLinesBounded(stderr, 256*1024, func(line string) {
+		readLinesBounded(proc.Stderr, 256*1024, func(line string) {
 			ln := strings.TrimSpace(line)
 			if ln != "" {
 				stderrMu.Lock()
@@ -132,7 +127,7 @@ func startACPSession(spec RunSpec, buildCmd func(ctx context.Context, spec RunSp
 		})
 	}()
 
-	go s.readLoop(stdout)
+	go s.readLoop(proc.Stdout)
 	go s.bootstrapAndRun(func() string {
 		stderrMu.Lock()
 		defer stderrMu.Unlock()
@@ -192,8 +187,8 @@ func (s *acpSession) cleanupProcess() {
 		s.procMu.Lock()
 		done := s.procDone
 		s.procMu.Unlock()
-		if !done && s.cmd != nil && s.cmd.Process != nil {
-			_ = killProcessTree(s.cmd.Process.Pid)
+		if !done && s.proc != nil {
+			_ = s.proc.Kill()
 		}
 		s.cancel()
 		s.writeMu.Lock()
@@ -585,8 +580,8 @@ func (s *acpSession) readLoop(r io.Reader) {
 		}
 		s.pendingMu.Unlock()
 		s.stderrWg.Wait()
-		if s.cmd != nil {
-			_ = s.cmd.Wait()
+		if s.proc != nil {
+			_ = s.proc.Wait()
 		}
 		s.procMu.Lock()
 		s.procDone = true

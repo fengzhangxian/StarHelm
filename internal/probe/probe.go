@@ -1954,16 +1954,18 @@ func resolveExecutable(candidates []string) string {
 }
 
 func runHiddenCmd(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	hideWindow(cmd)
-	out, err := cmd.CombinedOutput()
+	out, errOut, err := sysutil.RunHiddenProcess(ctx, name, args, "", nil, "")
+	if len(errOut) > 0 {
+		combined := make([]byte, 0, len(out)+len(errOut))
+		combined = append(combined, out...)
+		combined = append(combined, errOut...)
+		return string(combined), err
+	}
 	return string(out), err
 }
 
 func runHiddenStdout(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	hideWindow(cmd)
-	out, err := cmd.Output()
+	out, _, err := sysutil.RunHiddenProcess(ctx, name, args, "", nil, "")
 	return string(out), err
 }
 

@@ -127,7 +127,8 @@ func (p *winPTY) spawn(o Options) error {
 
 	si := startupInfoEx{attributes: uintptr(unsafe.Pointer(&list[0]))}
 	si.Cb = uint32(unsafe.Sizeof(si))
-	si.Flags = syscall.STARTF_USESTDHANDLES
+	si.Flags = syscall.STARTF_USESTDHANDLES | syscall.STARTF_USESHOWWINDOW
+	si.ShowWindow = syscall.SW_HIDE
 	si.StdInput = syscall.InvalidHandle
 	si.StdOutput = syscall.InvalidHandle
 	si.StdErr = syscall.InvalidHandle

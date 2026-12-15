@@ -11,7 +11,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -870,22 +869,15 @@ func gitOpsTimeoutCtx(ctx context.Context, d time.Duration) (context.Context, co
 func gitOpsRun(ctx context.Context, dir string, args ...string) (string, error) {
 	runCtx, cancel := gitOpsTimeoutCtx(ctx, gitOpsCmdTimeout)
 	defer cancel()
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", dir)
-	fullArgs = append(fullArgs, args...)
-	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
-	configureGitCmd(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errMsg := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := runGitHidden(runCtx, dir, "", args...)
+	if err != nil {
+		errMsg := strings.TrimSpace(string(stderr))
 		if errMsg == "" {
 			errMsg = err.Error()
 		}
-		return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), errMsg)
+		return string(stdout), fmt.Errorf("git %s: %s", strings.Join(args, " "), errMsg)
 	}
-	return stdout.String(), nil
+	return string(stdout), nil
 }
 
 func gitOpsIsGitRepo(ctx context.Context, dir string) bool {
@@ -1872,15 +1864,12 @@ func gitOpsBatchVerifyCommits(ctx context.Context, repoDir string, candidates []
 	}
 	cCtx, cancel := gitOpsTimeoutCtx(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cCtx, "git", "-C", repoDir, "cat-file", "--batch-check=%(objectname)\t%(objecttype)")
-	configureGitCmd(cmd)
 	var inBuf bytes.Buffer
 	for _, c := range candidates {
 		inBuf.WriteString(c)
 		inBuf.WriteString("^{commit}\n")
 	}
-	cmd.Stdin = &inBuf
-	out, err := cmd.Output()
+	out, _, err := runGitHidden(cCtx, repoDir, inBuf.String(), "cat-file", "--batch-check=%(objectname)\t%(objecttype)")
 	if err != nil && len(out) == 0 {
 		return nil
 	}

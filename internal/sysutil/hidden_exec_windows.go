@@ -99,11 +99,325 @@ func runHiddenProcessFallback(ctx context.Context, exe string, args []string, di
 	return stdoutBuf.Bytes(), stderrBuf.Bytes(), err
 }
 
+// HiddenStreamProcess represents a running child process launched on the isolated invisible
+// Win32 desktop ("StarHelmHeadless") with streaming Stdin/Stdout/Stderr pipes and a per-process
+// Job Object (KILL_ON_JOB_CLOSE) so no descendant can flash a visible console window or leak.
+type HiddenStreamProcess struct {
+	Stdin  io.WriteCloser
+	Stdout io.ReadCloser
+	Stderr io.ReadCloser
+
+	pid      int
+	mu       sync.Mutex
+	proc     windows.Handle
+	job      windows.Handle
+	fallback *exec.Cmd
+	waitDone chan struct{}
+	exitCode uint32
+	waitErr  error
+	waitOnce sync.Once
+	killed   bool
+}
+
+// PID returns the OS process ID of the launched child process (0 if unavailable).
+func (p *HiddenStreamProcess) PID() int {
+	if p == nil {
+		return 0
+	}
+	return p.pid
+}
+
+// Kill immediately terminates the child process and its entire descendant tree.
+func (p *HiddenStreamProcess) Kill() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	p.killed = true
+	job := p.job
+	proc := p.proc
+	fb := p.fallback
+	p.mu.Unlock()
+
+	if job != 0 {
+		_ = windows.TerminateJobObject(job, 1)
+	}
+	if proc != 0 {
+		_ = windows.TerminateProcess(proc, 1)
+	}
+	if fb != nil && fb.Process != nil {
+		_ = fb.Process.Kill()
+	}
+	return nil
+}
+
+// Wait blocks until the child process exits, cleans up any lingering grandchildren in the Job Object,
+// closes native handles, and returns the exit error (if any). Safe to call multiple times.
+func (p *HiddenStreamProcess) Wait() error {
+	if p == nil {
+		return nil
+	}
+	p.waitOnce.Do(func() {
+		if p.fallback != nil {
+			p.waitErr = p.fallback.Wait()
+			return
+		}
+		<-p.waitDone
+		p.mu.Lock()
+		job := p.job
+		p.job = 0
+		proc := p.proc
+		p.proc = 0
+		p.mu.Unlock()
+		if job != 0 {
+			_ = windows.TerminateJobObject(job, 0)
+			_ = windows.CloseHandle(job)
+		}
+		if proc != 0 {
+			_ = windows.CloseHandle(proc)
+		}
+		if p.Stdin != nil {
+			_ = p.Stdin.Close()
+		}
+		if p.Stdout != nil {
+			_ = p.Stdout.Close()
+		}
+		if p.Stderr != nil {
+			_ = p.Stderr.Close()
+		}
+	})
+	return p.waitErr
+}
+
+func startHiddenProcessFallback(ctx context.Context, exe string, args []string, dir string, env []string) (*HiddenStreamProcess, error) {
+	cmd := exec.CommandContext(ctx, exe, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	ConfigureCmdLifecycle(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		return nil, err
+	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	return &HiddenStreamProcess{
+		Stdin:    stdin,
+		Stdout:   stdout,
+		Stderr:   stderr,
+		pid:      pid,
+		fallback: cmd,
+	}, nil
+}
+
+func prepareHiddenCmdLine(exe string, args []string) (string, error) {
+	resolvedExe := strings.TrimSpace(exe)
+	if resolvedExe == "" {
+		return "", errors.New("empty executable path")
+	}
+	if !strings.ContainsAny(resolvedExe, `\/`) {
+		if found, err := exec.LookPath(resolvedExe); err == nil && found != "" {
+			resolvedExe = found
+		}
+	}
+
+	// For .cmd / .bat scripts, invoke via ComSpec (cmd.exe /d /s /c "...") so CreateProcessW launches cleanly
+	// on the hidden desktop even when both script path and arguments contain spaces.
+	lowExt := strings.ToLower(filepath.Ext(resolvedExe))
+	if lowExt == ".cmd" || lowExt == ".bat" {
+		comspec := strings.TrimSpace(os.Getenv("ComSpec"))
+		if comspec == "" {
+			comspec = `C:\Windows\System32\cmd.exe`
+		}
+		inner := windows.ComposeCommandLine(append([]string{resolvedExe}, args...))
+		return windows.EscapeArg(comspec) + ` /d /s /c "` + inner + `"`, nil
+	}
+	return windows.ComposeCommandLine(append([]string{resolvedExe}, args...)), nil
+}
+
+// StartHiddenProcess launches a streaming child process inside the isolated invisible Win32 desktop
+// ("StarHelmHeadless") with CREATE_NO_WINDOW and a per-process Job Object (KILL_ON_JOB_CLOSE).
+// Callers own Stdin/Stdout/Stderr and must call Wait() (and Kill() on cancellation if needed).
+func StartHiddenProcess(ctx context.Context, exe string, args []string, dir string, env []string) (*HiddenStreamProcess, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !ensureHiddenDesktop() {
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+
+	cmdLine, err := prepareHiddenCmdLine(exe, args)
+	if err != nil {
+		return nil, err
+	}
+	cmdLinePtr, err := windows.UTF16PtrFromString(cmdLine)
+	if err != nil {
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+	var dirPtr *uint16
+	if strings.TrimSpace(dir) != "" {
+		dirPtr, err = windows.UTF16PtrFromString(dir)
+		if err != nil {
+			return startHiddenProcessFallback(ctx, exe, args, dir, env)
+		}
+	}
+	envBlock, err := buildUTF16EnvBlock(env)
+	if err != nil {
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+	desktopPtr, err := windows.UTF16PtrFromString(hiddenDesktopName)
+	if err != nil {
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+
+	sa := &windows.SecurityAttributes{
+		Length:        uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		InheritHandle: 1,
+	}
+	var stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW windows.Handle
+	closeAllPipes := func() {
+		for _, h := range []windows.Handle{stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW} {
+			if h != 0 && h != windows.InvalidHandle {
+				_ = windows.CloseHandle(h)
+			}
+		}
+	}
+	if err := windows.CreatePipe(&stdinR, &stdinW, sa, 0); err != nil {
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+	if err := windows.CreatePipe(&stdoutR, &stdoutW, sa, 0); err != nil {
+		closeAllPipes()
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+	if err := windows.CreatePipe(&stderrR, &stderrW, sa, 0); err != nil {
+		closeAllPipes()
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+	// Ensure parent-owned pipe endpoints are NOT inherited by the child process.
+	_ = windows.SetHandleInformation(stdinW, windows.HANDLE_FLAG_INHERIT, 0)
+	_ = windows.SetHandleInformation(stdoutR, windows.HANDLE_FLAG_INHERIT, 0)
+	_ = windows.SetHandleInformation(stderrR, windows.HANDLE_FLAG_INHERIT, 0)
+
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Desktop = desktopPtr
+	si.Flags = windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW
+	si.ShowWindow = windows.SW_HIDE
+	si.StdInput = stdinR
+	si.StdOutput = stdoutW
+	si.StdErr = stderrW
+
+	var pi windows.ProcessInformation
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_SUSPENDED)
+	if envBlock != nil {
+		flags |= windows.CREATE_UNICODE_ENVIRONMENT
+	}
+	err = windows.CreateProcess(nil, cmdLinePtr, nil, nil, true, flags, envBlock, dirPtr, &si, &pi)
+	// Close child ends in parent immediately regardless of CreateProcess result.
+	_ = windows.CloseHandle(stdinR)
+	_ = windows.CloseHandle(stdoutW)
+	_ = windows.CloseHandle(stderrW)
+	stdinR, stdoutW, stderrW = 0, 0, 0
+	if err != nil {
+		_ = windows.CloseHandle(stdinW)
+		_ = windows.CloseHandle(stdoutR)
+		_ = windows.CloseHandle(stderrR)
+		return startHiddenProcessFallback(ctx, exe, args, dir, env)
+	}
+
+	var job windows.Handle
+	if j, jErr := windows.CreateJobObject(nil, nil); jErr == nil && j != 0 {
+		var jinfo windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		jinfo.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+		if _, sErr := windows.SetInformationJobObject(
+			j,
+			windows.JobObjectExtendedLimitInformation,
+			uintptr(unsafe.Pointer(&jinfo)),
+			uint32(unsafe.Sizeof(jinfo)),
+		); sErr == nil {
+			if aErr := windows.AssignProcessToJobObject(j, pi.Process); aErr == nil {
+				job = j
+			} else {
+				_ = windows.CloseHandle(j)
+			}
+		} else {
+			_ = windows.CloseHandle(j)
+		}
+	}
+	_, _ = windows.ResumeThread(pi.Thread)
+	_ = windows.CloseHandle(pi.Thread)
+
+	hp := &HiddenStreamProcess{
+		Stdin:    os.NewFile(uintptr(stdinW), "hidden-stdin"),
+		Stdout:   os.NewFile(uintptr(stdoutR), "hidden-stdout"),
+		Stderr:   os.NewFile(uintptr(stderrR), "hidden-stderr"),
+		pid:      int(pi.ProcessId),
+		proc:     pi.Process,
+		job:      job,
+		waitDone: make(chan struct{}),
+	}
+
+	// Watch process exit; once the primary process finishes, terminate any lingering job descendants
+	// so inherited stdout/stderr pipe handles close promptly instead of hanging readers.
+	go func() {
+		_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
+		var code uint32
+		_ = windows.GetExitCodeProcess(pi.Process, &code)
+		hp.mu.Lock()
+		hp.exitCode = code
+		ctxErr := ctx.Err()
+		j := hp.job
+		hp.mu.Unlock()
+		if j != 0 {
+			_ = windows.TerminateJobObject(j, 0)
+		}
+		if ctxErr != nil {
+			hp.waitErr = ctxErr
+		} else if code != 0 {
+			hp.waitErr = fmt.Errorf("exit status %d", code)
+		}
+		close(hp.waitDone)
+	}()
+
+	// Propagate context cancellation immediately to the whole Job Object.
+	go func() {
+		select {
+		case <-hp.waitDone:
+		case <-ctx.Done():
+			_ = hp.Kill()
+		}
+	}()
+
+	return hp, nil
+}
+
 // RunHiddenProcess executes a command inside an isolated invisible Win32 desktop ("StarHelmHeadless")
 // with CREATE_NO_WINDOW and a per-call Job Object (KILL_ON_JOB_CLOSE). Because Win32 Desktop inheritance
 // applies to the entire process tree at the kernel level, no child or grandchild process (e.g. powershell.exe,
-// cmd.exe, rg.exe, git.exe, node.exe, conhost.exe spawned by AI CLIs during AI Split or Code Review) can
-// ever flash a visible black console window or steal focus on the user's screen.
+// cmd.exe, rg.exe, git.exe, node.exe, conhost.exe spawned by AI CLIs during AI Split, Code Review, or Dispatch)
+// can ever flash a visible black console window or steal focus on the user's screen.
 func RunHiddenProcess(ctx context.Context, exe string, args []string, dir string, env []string, stdin string) ([]byte, []byte, error) {
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
@@ -112,30 +426,10 @@ func RunHiddenProcess(ctx context.Context, exe string, args []string, dir string
 		return runHiddenProcessFallback(ctx, exe, args, dir, env, stdin)
 	}
 
-	resolvedExe := strings.TrimSpace(exe)
-	if resolvedExe == "" {
-		return nil, nil, errors.New("empty executable path")
+	cmdLine, err := prepareHiddenCmdLine(exe, args)
+	if err != nil {
+		return nil, nil, err
 	}
-	if !strings.ContainsAny(resolvedExe, `\/`) {
-		if found, err := exec.LookPath(resolvedExe); err == nil && found != "" {
-			resolvedExe = found
-		}
-	}
-
-	// For .cmd / .bat scripts, invoke via ComSpec (cmd.exe /c) so CreateProcessW launches cleanly on the hidden desktop.
-	runExe := resolvedExe
-	runArgs := args
-	lowExt := strings.ToLower(filepath.Ext(resolvedExe))
-	if lowExt == ".cmd" || lowExt == ".bat" {
-		comspec := strings.TrimSpace(os.Getenv("ComSpec"))
-		if comspec == "" {
-			comspec = `C:\Windows\System32\cmd.exe`
-		}
-		runExe = comspec
-		runArgs = append([]string{"/d", "/c", resolvedExe}, args...)
-	}
-
-	cmdLine := windows.ComposeCommandLine(append([]string{runExe}, runArgs...))
 	cmdLinePtr, err := windows.UTF16PtrFromString(cmdLine)
 	if err != nil {
 		return runHiddenProcessFallback(ctx, exe, args, dir, env, stdin)

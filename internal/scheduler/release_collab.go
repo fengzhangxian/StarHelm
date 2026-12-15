@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -599,10 +598,7 @@ func scanSingleRepoCollabGit(
 		}
 		gCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		cmd := exec.CommandContext(gCtx, "git", append([]string{"-C", rt.Dir}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
-		sysutil.ConfigureCmdLifecycle(cmd)
-		raw, err := cmd.Output()
+		raw, _, err := sysutil.RunHiddenProcess(gCtx, "git", append([]string{"-C", rt.Dir}, args...), "", gitHiddenEnv(), "")
 		return strings.TrimSpace(string(raw)), err
 	}
 

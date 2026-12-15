@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -93,9 +92,7 @@ func relRunGitStatus(ctx context.Context, dir string, args ...string) (string, b
 	}
 	gCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(gCtx, "git", append([]string{"-C", dir}, args...)...)
-	configureGitCmd(cmd)
-	out, err := cmd.Output()
+	out, _, err := runGitHidden(gCtx, dir, "", args...)
 	if err != nil {
 		return "", false
 	}
