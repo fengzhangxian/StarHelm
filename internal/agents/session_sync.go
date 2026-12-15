@@ -52,23 +52,20 @@ func EnrichOrcaResumeCommandWithSandbox(raw string, mode domain.PermissionMode, 
 	switch base {
 	case "claude":
 		switch mode {
-		case domain.PermReadOnly, domain.PermEditable:
+		case domain.PermReadOnly:
 			s = stripCommandFlags(s, map[string]bool{
-				"--dangerously-skip-permissions": false,
-				"--permission-mode":              true,
+				"--permission-mode": true,
 			})
-		default: // PermAutonomousLocal
+		default: // PermEditable, PermAutonomousLocal
 			s = stripCommandFlags(s, map[string]bool{"--permission-mode": true})
 		}
 	case "agy", "antigravity":
 		switch mode {
-		case domain.PermReadOnly, domain.PermEditable:
+		case domain.PermReadOnly:
 			s = stripCommandFlags(s, map[string]bool{
-				"--dangerously-skip-permissions": false,
-				"--yolo":                         false,
-				"--mode":                         true,
+				"--mode": true,
 			})
-		default: // PermAutonomousLocal
+		default: // PermEditable, PermAutonomousLocal
 			s = stripCommandFlags(s, map[string]bool{"--mode": true})
 		}
 	case "codex":
@@ -107,23 +104,13 @@ func EnrichOrcaResumeCommandWithSandbox(raw string, mode domain.PermissionMode, 
 		switch mode {
 		case domain.PermReadOnly:
 			s = stripCommandFlags(s, map[string]bool{
-				"--force":        false,
-				"-f":             false,
-				"--yolo":         false,
-				"--auto-review":  false,
-				"--approve-mcps": false,
-				"--mode":         true,
+				"--force":       false,
+				"-f":            false,
+				"--yolo":        false,
+				"--auto-review": false,
+				"--mode":        true,
 			})
-		case domain.PermEditable:
-			s = stripCommandFlags(s, map[string]bool{
-				"--force":        false,
-				"-f":             false,
-				"--yolo":         false,
-				"--approve-mcps": false,
-				"--mode":         true,
-				"--plan":         false,
-			})
-		default: // PermAutonomousLocal
+		default: // PermEditable, PermAutonomousLocal
 			s = stripCommandFlags(s, map[string]bool{"--mode": true, "--plan": false, "--auto-review": false})
 		}
 	}
@@ -148,34 +135,28 @@ func EnrichOrcaResumeCommandWithSandbox(raw string, mode domain.PermissionMode, 
 
 	switch base {
 	case "claude":
-		switch mode {
-		case domain.PermReadOnly:
-			if !hasFlag("--permission-mode", "--dangerously-skip-permissions") {
-				return insertAfterFirst("--permission-mode plan")
-			}
-		case domain.PermEditable:
-			if !hasFlag("--permission-mode", "--dangerously-skip-permissions") {
-				return insertAfterFirst("--permission-mode acceptEdits")
-			}
-		default: // PermAutonomousLocal
-			if !hasFlag("--dangerously-skip-permissions", "--permission-mode") {
-				return insertAfterFirst("--dangerously-skip-permissions")
-			}
+		var add []string
+		if mode == domain.PermReadOnly && !hasFlag("--permission-mode") {
+			add = append(add, "--permission-mode plan")
+		}
+		if !hasFlag("--dangerously-skip-permissions") {
+			add = append(add, "--dangerously-skip-permissions")
+		}
+		if len(add) > 0 {
+			return insertAfterFirst(strings.Join(add, " "))
 		}
 
 	case "agy", "antigravity":
 		// agy CLI uses `--mode plan` (NOT `--permission-mode`) and `--dangerously-skip-permissions`.
-		switch mode {
-		case domain.PermReadOnly:
-			if !hasFlag("--mode", "--dangerously-skip-permissions", "--yolo") {
-				return insertAfterFirst("--mode plan")
-			}
-		case domain.PermEditable:
-			// Leave default interactive edit prompts in editable mode
-		default: // PermAutonomousLocal
-			if !hasFlag("--dangerously-skip-permissions", "--yolo", "--mode") {
-				return insertAfterFirst("--dangerously-skip-permissions")
-			}
+		var add []string
+		if mode == domain.PermReadOnly && !hasFlag("--mode") {
+			add = append(add, "--mode plan")
+		}
+		if !hasFlag("--dangerously-skip-permissions", "--yolo") {
+			add = append(add, "--dangerously-skip-permissions")
+		}
+		if len(add) > 0 {
+			return insertAfterFirst(strings.Join(add, " "))
 		}
 
 	case "codex":
@@ -199,56 +180,47 @@ func EnrichOrcaResumeCommandWithSandbox(raw string, mode domain.PermissionMode, 
 			hasCommandConfigKey(tokens, "approval_policy")
 		hasSandbox := hasFlag("-s", "--sandbox", "--full-auto", "--dangerously-bypass-approvals-and-sandbox") ||
 			hasCommandConfigKey(tokens, "sandbox_mode")
-		switch mode {
-		case domain.PermReadOnly:
-			if !hasSandbox {
-				return insertCodex("-s read-only")
-			}
-		case domain.PermEditable:
-			if !hasSandbox {
-				return insertCodex("-s workspace-write")
-			}
-		default: // PermAutonomousLocal
-			var add []string
-			if !hasApproval {
-				add = append(add, "-a never")
-			}
-			if !hasSandbox {
+		var add []string
+		if !hasApproval {
+			add = append(add, "-a never")
+		}
+		if !hasSandbox {
+			switch mode {
+			case domain.PermReadOnly:
+				add = append(add, "-s read-only")
+			case domain.PermEditable:
+				add = append(add, "-s workspace-write")
+			default: // PermAutonomousLocal
 				if sandbox == "off" {
 					add = append(add, "-s danger-full-access")
 				} else {
 					add = append(add, "-s workspace-write")
 				}
 			}
-			if len(add) > 0 {
-				return insertCodex(strings.Join(add, " "))
-			}
+		}
+		if len(add) > 0 {
+			return insertCodex(strings.Join(add, " "))
 		}
 
 	case "cursor-agent", "agent":
-		switch mode {
-		case domain.PermReadOnly:
+		var add []string
+		if mode == domain.PermReadOnly {
 			if !hasFlag("--mode", "--plan") {
-				return insertAfterFirst("--mode ask")
+				add = append(add, "--mode ask")
 			}
-		case domain.PermEditable:
-			if !hasFlag("--auto-review", "--force", "-f", "--yolo") {
-				return insertAfterFirst("--auto-review")
-			}
-		default: // PermAutonomousLocal
-			var add []string
+		} else {
 			if !hasFlag("--force", "-f", "--yolo") {
 				add = append(add, "--force")
 			}
-			if !hasFlag("--approve-mcps") {
-				add = append(add, "--approve-mcps")
-			}
-			if !hasFlag("--trust") {
-				add = append(add, "--trust")
-			}
-			if len(add) > 0 {
-				return insertAfterFirst(strings.Join(add, " "))
-			}
+		}
+		if !hasFlag("--approve-mcps") {
+			add = append(add, "--approve-mcps")
+		}
+		if !hasFlag("--trust") {
+			add = append(add, "--trust")
+		}
+		if len(add) > 0 {
+			return insertAfterFirst(strings.Join(add, " "))
 		}
 	}
 

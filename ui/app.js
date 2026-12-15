@@ -32783,7 +32783,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       effort: '',
       repoPath: defaultRepo,
       isCodeTask: Boolean(defaultRepo),
-      permissionMode: 'editable',
+      permissionMode: 'autonomous_local',
       sandbox: '',
       autoAccept: false,
       skipIfRunning: true,
@@ -33038,7 +33038,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       effort: String(r.effort || ''),
       repoPath: String(r.repoPath || ''),
       isCodeTask: Boolean(r.isCodeTask),
-      permissionMode: String(r.permissionMode || 'editable'),
+      permissionMode: String(r.permissionMode || 'autonomous_local'),
       autoAccept: Boolean(r.autoAccept),
       skipIfRunning: Boolean(r.skipIfRunning),
       maxRetainRuns: Math.max(0, Number(r.maxRetainRuns) || 0),
@@ -33140,7 +33140,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       d?.subAgent ? `子智能体 ${d.subAgent}` : '默认子智能体',
       d?.model ? d.model : '默认模型',
       d?.effort ? (effMap[d.effort] || d.effort) : null,
-      permMap[d?.permissionMode || 'editable'] || (isNonCode ? '通用文本模式' : '可读写代码'),
+      permMap[d?.permissionMode || 'autonomous_local'] || '全自动执行',
       d?.isCodeTask ? '记录 Git 变更' : '非代码任务',
     ].filter(Boolean);
     return parts.join(' · ');
@@ -33389,7 +33389,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#autoSubAgent')) d.subAgent = g('#autoSubAgent') || '';
     if ($('#autoModel')) d.model = g('#autoModel') || '';
     if ($('#autoEffort')) d.effort = g('#autoEffort') || '';
-    if ($('#autoPerm')) d.permissionMode = g('#autoPerm') || 'editable';
+    if ($('#autoPerm')) d.permissionMode = g('#autoPerm') || 'autonomous_local';
     if ($('#autoRepo')) d.repoPath = g('#autoRepo') || '';
     if ($('#autoIsCode')) d.isCodeTask = Boolean($('#autoIsCode').checked);
     if ($('#autoAccept')) d.autoAccept = Boolean($('#autoAccept').checked);
@@ -33626,8 +33626,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <label><span>执行权限模式</span></label>
                 <select id="autoPerm" class="native-sel">
                   <option value="readonly"${d.permissionMode === 'readonly' ? ' selected' : ''}>只读调研（ReadOnly）</option>
-                  <option value="editable"${(!d.permissionMode || d.permissionMode === 'editable') ? ' selected' : ''}>可读写代码（Editable）</option>
-                  <option value="autonomous_local"${d.permissionMode === 'autonomous_local' ? ' selected' : ''}>全自动本地执行（Autonomous）</option>
+                  <option value="editable"${d.permissionMode === 'editable' ? ' selected' : ''}>可读写代码（Editable）</option>
+                  <option value="autonomous_local"${(!d.permissionMode || d.permissionMode === 'autonomous_local') ? ' selected' : ''}>全自动本地执行（Autonomous）</option>
                 </select>
               </div>
             </div>
@@ -35374,7 +35374,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
-    saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
+    saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, loadLocalSkills, getPromptTemplates, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
     isTaskOverdue, computePostponedDue, postponeOverdueTasks,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,

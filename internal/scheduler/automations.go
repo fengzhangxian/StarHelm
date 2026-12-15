@@ -332,7 +332,7 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 		}
 	}
 	if rule.PermissionMode == "" {
-		rule.PermissionMode = domain.PermEditable
+		rule.PermissionMode = domain.PermAutonomousLocal
 	}
 	for i := range rule.Callbacks {
 		if strings.TrimSpace(rule.Callbacks[i].ID) == "" {

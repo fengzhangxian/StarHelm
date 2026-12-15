@@ -19,6 +19,7 @@
     bolt: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
     clip: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
     at: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg>',
+    slash: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4L8 20"/></svg>',
     down: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M19 12l-7 7-7-7"/></svg>',
     globe: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
     image: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>',
@@ -94,6 +95,7 @@
     pendingRefs: [],
     pendingAttachments: [], // [{ name, mimeType, dataBase64, isImage, previewUrl }]
     sendingSessionId: '', // '' | '__draft__' | sessionId
+    queueRpcBusy: false,
     stopPending: false,
     refPopOpen: false,
     refQuery: '',
@@ -101,9 +103,16 @@
     refActiveIdx: 0,
     refSearchTimer: null,
     refReqSeq: 0,
+    slashPopOpen: false,
+    slashQuery: '',
+    slashItems: [],
+    slashActiveIdx: 0,
     renamingId: '',
     editingMsgId: '',
     editingMsgText: '',
+    editingQueuedId: '',
+    editingQueuedText: '',
+    qmDrag: null,
     copiedMsgId: '',
     copiedTimer: null,
     draftStationId: '',
@@ -113,6 +122,7 @@
     compactSidebarOpen: false,
     eventTimer: null,
     pendingEventSid: '',
+    pendingEventScroll: true,
   };
 
   function isImeBusy(e) {
@@ -210,6 +220,16 @@
     return Boolean(S.activeId && S.detail?.session?.id === S.activeId && S.detail.running);
   }
 
+  function getActiveQueuedMessages() {
+    if (!S.activeId || S.detail?.session?.id !== S.activeId) return [];
+    const q = S.detail?.session?.queuedMessages;
+    return Array.isArray(q) ? q : [];
+  }
+
+  function isReadableTicketKey(extId) {
+    return /^[A-Z0-9]{2,10}-\d+$/.test(String(extId || '').trim());
+  }
+
   function getActiveContextRefSuggestion() {
     const core = C();
     const ui = core?.ui;
@@ -217,8 +237,12 @@
     if (ui.activePanel === 'tasks' && ui.selectedId) {
       const t = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
       if (t) {
-        const lbl = t.externalId ? `${t.externalId} ${t.title}` : t.title;
-        return { kind: 'task', id: t.id, label: lbl.slice(0, 44), sub: t.sourceProject || t.st || '' };
+        const title = String(t.title || '').trim();
+        const lbl = isReadableTicketKey(t.externalId) && !title.includes(t.externalId)
+          ? `${t.externalId} ${title}`
+          : title;
+        const stMap = { inbox: '待派发', queued: '排队中', running: '执行中', needs_me: '待确认', review: '待验收', shelved: '已搁置', done: '已完成', failed: '执行异常', cancelled: '已取消' };
+        return { kind: 'task', id: t.id, label: lbl.slice(0, 44), sub: t.sourceProject || stMap[t.st] || '' };
       }
     }
     if (ui.activePanel === 'codereview' && window.StarHelmCodeReview?.getSelectedItem) {
@@ -297,7 +321,11 @@
     S.activeId = id;
     S.renamingId = '';
     S.editingMsgId = '';
+    S.editingQueuedId = '';
+    S.editingQueuedText = '';
+    S.qmDrag = null;
     S.refPopOpen = false;
+    S.slashPopOpen = false;
     S.pendingRefs = [];
     updateAllRegions();
     await loadSessionDetail(id, true);
@@ -310,8 +338,12 @@
     revokeAttachments(S.pendingAttachments);
     S.pendingAttachments = [];
     S.refPopOpen = false;
+    S.slashPopOpen = false;
     S.renamingId = '';
     S.editingMsgId = '';
+    S.editingQueuedId = '';
+    S.editingQueuedText = '';
+    S.qmDrag = null;
     syncTextareaValue('');
     updateAllRegions();
     setTimeout(() => focusActiveTextarea(), 20);
@@ -538,10 +570,73 @@
     return listHtml + runningHtml;
   }
 
+  function getChatSlashCatalog() {
+    const out = [];
+    const seen = new Set();
+    const push = it => {
+      const key = `${it.kind}|${String(it.cmd || '').toLowerCase()}|${String(it.label || '').toLowerCase()}`;
+      if (!it.cmd || seen.has(key)) return;
+      seen.add(key);
+      out.push(it);
+    };
+    const skills = Array.isArray(C()?.ui?.localSkills) ? C().ui.localSkills : [];
+    for (const sk of skills) {
+      const cmd = String(sk.cmd || '').trim();
+      if (!cmd) continue;
+      push({
+        kind: 'skill',
+        cmd,
+        label: cmd,
+        desc: String(sk.desc || '本地技能').trim(),
+        sub: String(sk.source || '技能').trim(),
+        insertText: '',
+      });
+    }
+    const tpls = typeof C()?.getPromptTemplates === 'function' ? C().getPromptTemplates() : [];
+    const orderedTpls = [...tpls].sort((a, b) => (b?.pinned ? 1 : 0) - (a?.pinned ? 1 : 0));
+    for (const tpl of orderedTpls) {
+      const lbl = String(tpl?.label || '').trim();
+      const body = String(tpl?.text || '').trim();
+      if (!lbl || !body) continue;
+      const alias = String(tpl?.slash || '').trim().replace(/^\/+/, '');
+      push({
+        kind: 'template',
+        cmd: '/' + (alias || lbl),
+        label: lbl,
+        desc: body.replace(/\s*\n+\s*/g, ' · ').slice(0, 72),
+        sub: String(tpl?.category || '指令模板').trim(),
+        insertText: body,
+      });
+    }
+    return out;
+  }
+
   function buildRefPopoverHTML() {
+    if (S.slashPopOpen) {
+      return `
+        <div class="chat-ref-pop chat-slash-pop" data-chat-slash-pop="1">
+          <div class="chat-pop-hd">
+            <span>技能与指令模板</span>
+            <span class="chat-pop-hint">↑↓ 选择 · Enter / Tab 插入 · Esc 关闭</span>
+          </div>
+          ${S.slashItems.length ? S.slashItems.map((it, idx) => `
+            <button type="button" class="chat-ref-item${idx === S.slashActiveIdx ? ' active' : ''}" data-chat-pick-slash="${idx}">
+              <span class="chat-ref-item-l">
+                <span class="chat-ref-kind${it.kind === 'skill' ? ' is-skill' : ' is-tpl'}">${it.kind === 'skill' ? '技能' : '模板'}</span>
+                <span class="chat-slash-cmd">${esc(it.cmd)}</span>
+                ${it.desc ? `<span class="chat-slash-desc">${esc(it.desc)}</span>` : ''}
+              </span>
+              ${it.sub ? `<span class="chat-ref-sub">${esc(it.sub)}</span>` : ''}
+            </button>`).join('') : `<div style="padding:12px;font-size:12px;color:var(--text-3);text-align:center">未找到匹配的技能或指令模板</div>`}
+        </div>`;
+    }
     if (!S.refPopOpen) return '';
     return `
       <div class="chat-ref-pop" data-chat-ref-pop="1">
+        <div class="chat-pop-hd">
+          <span>引用任务或代码评审</span>
+          <span class="chat-pop-hint">↑↓ 选择 · Enter 引用 · Esc 关闭</span>
+        </div>
         ${S.refItems.length ? S.refItems.map((it, idx) => `
           <button type="button" class="chat-ref-item${idx === S.refActiveIdx ? ' active' : ''}" data-chat-pick-ref="${idx}">
             <span class="chat-ref-item-l">
@@ -549,7 +644,7 @@
               <span class="chat-ref-lbl">${esc(it.label)}</span>
             </span>
             ${it.sub ? `<span class="chat-ref-sub">${esc(it.sub)}</span>` : ''}
-          </button>`).join('') : `<div style="padding:10px;font-size:12px;color:var(--text-3);text-align:center">未找到匹配的任务或代码评审</div>`}
+          </button>`).join('') : `<div style="padding:12px;font-size:12px;color:var(--text-3);text-align:center">未找到匹配的任务或代码评审</div>`}
       </div>`;
   }
 
@@ -575,12 +670,78 @@
       </div>`;
   }
 
+  function buildQueueTrayHTML() {
+    const queue = getActiveQueuedMessages();
+    if (!queue.length) return '';
+    const running = isRunningForActive();
+    const canDragAny = queue.length > 1;
+    return `
+      <div class="chat-queue-tray" data-chat-queue-tray="1">
+        <div class="chat-qm-hd">
+          <span class="chat-qm-hd-l">
+            <strong>待发队列 (${queue.length})</strong>
+            <span class="chat-qm-hd-sub">${running ? '完成后自动续发' : '按序待发'}${canDragAny ? ' · 拖拽调序' : ''} · 双击编辑</span>
+          </span>
+          <button type="button" class="chat-qm-clear" data-chat-qm-clear="1" title="清空全部排队消息">清空</button>
+        </div>
+        <div class="chat-qm-list">
+          ${queue.map((qm, idx) => {
+            const isEd = S.editingQueuedId === qm.id;
+            const canDrag = canDragAny && !isEd;
+            const refsCnt = Array.isArray(qm.refs) ? qm.refs.length : 0;
+            const attsCnt = Array.isArray(qm.attachments) ? qm.attachments.length : 0;
+            return `
+              <div class="chat-qm-item${canDrag ? ' is-draggable' : ''}${isEd ? ' is-editing' : ''}" data-chat-qm-item="${esc(qm.id)}"${canDrag ? ' draggable="true"' : ''}>
+                ${canDrag ? '<span class="chat-qm-drag" title="按住拖动调整顺序">⋮⋮</span>' : ''}
+                <span class="chat-qm-idx">#${idx + 1}</span>
+                ${isEd ? `
+                  <textarea class="chat-qm-edit-inp" data-chat-qm-edit-inp="${esc(qm.id)}" rows="2" placeholder="输入排队消息内容…">${esc(S.editingQueuedText)}</textarea>
+                  <span class="chat-qm-acts">
+                    <button type="button" class="chat-qm-btn is-save" data-chat-qm-save="${esc(qm.id)}">保存</button>
+                    <button type="button" class="chat-qm-btn is-cancel" data-chat-qm-cancel="1">取消</button>
+                  </span>
+                ` : `
+                  <span class="chat-qm-txt" data-chat-qm-dbl="${esc(qm.id)}" title="双击编辑内容">
+                    <span class="chat-qm-txt-body">${esc(qm.content || '（附件消息）')}</span>
+                    ${refsCnt > 0 ? `<span class="chat-qm-meta-tag">@${refsCnt}引用</span>` : ''}
+                    ${attsCnt > 0 ? `<span class="chat-qm-meta-tag">📎${attsCnt}</span>` : ''}
+                  </span>
+                  <span class="chat-qm-acts">
+                    <button type="button" class="chat-qm-btn is-edit" data-chat-qm-edit="${esc(qm.id)}" title="修改内容">编辑</button>
+                    <button type="button" class="chat-qm-btn is-send" data-chat-qm-now="${esc(qm.id)}" title="${running ? '中止当前回复并立即发送此条' : '立即发送此条'}">立即发送</button>
+                    <button type="button" class="chat-qm-btn is-del" data-chat-qm-rm="${esc(qm.id)}" title="移除">×</button>
+                  </span>
+                `}
+              </div>`;
+          }).join('')}
+        </div>
+      </div>`;
+  }
+
   function buildSendButtonHTML() {
-    if (isRunningForActive()) {
-      return `<button type="button" class="chat-send-btn is-stop" data-chat-stop="1" title="停止生成">${ICONS.stop}<span>${S.stopPending ? '停止中' : '停止'}</span></button>`;
-    }
+    const running = isRunningForActive();
+    const hasQueue = getActiveQueuedMessages().length > 0;
     const canSend = Boolean(String(S.input || '').trim() || S.pendingAttachments.length > 0);
-    return `<button type="button" class="chat-send-btn${canSend ? ' is-ready' : ''}" data-chat-send="1" ${canSend ? '' : 'disabled'} title="发送 (Enter)">${ICONS.send}</button>`;
+    const busy = S.queueRpcBusy;
+    if (running) {
+      if (canSend) {
+        return `
+          <div class="chat-send-group">
+            <button type="button" class="chat-send-btn is-queue" data-chat-queue-send="1" ${busy ? 'disabled' : ''} title="加入待发队列，本轮完成后自动发送 (Enter)">排队</button>
+            <button type="button" class="chat-send-btn is-now" data-chat-send-now="1" ${busy ? 'disabled' : ''} title="中止当前回复并立即发送 (Ctrl+Enter)">立即发</button>
+            <button type="button" class="chat-send-btn is-stop" data-chat-stop="1" title="停止生成 (Esc)">${ICONS.stop}<span>${S.stopPending ? '停止中' : '停止'}</span></button>
+          </div>`;
+      }
+      return `<button type="button" class="chat-send-btn is-stop" data-chat-stop="1" title="停止生成 (Esc)">${ICONS.stop}<span>${S.stopPending ? '停止中' : '停止'}</span></button>`;
+    }
+    if (hasQueue && canSend) {
+      return `
+        <div class="chat-send-group">
+          <button type="button" class="chat-send-btn is-queue" data-chat-queue-send="1" ${busy ? 'disabled' : ''} title="加入待发队列末尾 (Enter)">排队</button>
+          <button type="button" class="chat-send-btn is-ready is-pill" data-chat-send-now="1" ${busy ? 'disabled' : ''} title="立即发送 (Ctrl+Enter)">${ICONS.send}<span>立即发</span></button>
+        </div>`;
+    }
+    return `<button type="button" class="chat-send-btn${canSend && !busy ? ' is-ready' : ''}" data-chat-send="1" ${canSend && !busy ? '' : 'disabled'} title="发送 (Enter)">${ICONS.send}</button>`;
   }
 
   function buildSessionListInnerHTML() {
@@ -623,7 +784,7 @@
             </div>
             ${plainPreview ? `<div class="chat-sess-preview">${esc(plainPreview)}</div>` : ''}
             <div class="chat-sess-foot">
-              <span>${s.repoPath ? '只读 · ' + esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}</span>
+              <span>${s.repoPath ? '只读 · ' + esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}${(s.queuedMessages || []).length ? ` · 队列 ${s.queuedMessages.length}` : ''}</span>
               <span>${esc(fmtRelTime(s.updatedAt))}</span>
             </div>
           </div>`);
@@ -645,14 +806,16 @@
           <button type="button" class="chat-scroll-bottom-btn" data-chat-scroll-bottom="${mode}" title="回到底部" aria-label="回到底部">${ICONS.down}</button>
         </div>
         <div class="chat-composer-wrap">
-          <div data-chat-ref-slot="1">${buildRefPopoverHTML()}</div>
           <div class="chat-composer-inner">
+            <div data-chat-ref-slot="1">${buildRefPopoverHTML()}</div>
+            <div data-chat-queue-slot="1">${buildQueueTrayHTML()}</div>
             <div data-chat-pending-slot="1">${buildPendingStripHTML(mode)}</div>
             <div class="chat-input-box">
               <div class="chat-drop-hint">松开鼠标添加到当前对话</div>
-              <textarea class="chat-textarea" data-chat-input="${mode}" rows="2" placeholder="输入问题、贴截图或 @ 引用…">${esc(S.input)}</textarea>
+              <textarea class="chat-textarea" data-chat-input="${mode}" rows="2" placeholder="输入问题、/ 选技能、@ 引用任务或粘贴截图…">${esc(S.input)}</textarea>
               <div class="chat-composer-bar">
                 <div class="chat-composer-tools">
+                  <button type="button" class="chat-tool-btn" data-chat-open-slash="1" title="插入本地技能或指令模板 (/)">${ICONS.slash}<span>技能</span></button>
                   <button type="button" class="chat-tool-btn" data-chat-open-ref="1" title="引用任务或代码评审 (@)">${ICONS.at}<span>引用</span></button>
                   <button type="button" class="chat-tool-btn" data-chat-pick-file="1" title="添加图片或文件附件">${ICONS.clip}<span>附件</span></button>
                   <input type="file" data-chat-file-input="1" multiple style="display:none" />
@@ -760,6 +923,18 @@
     return anyUpdated;
   }
 
+  function updateQueueTrayInPlace(force) {
+    const html = buildQueueTrayHTML();
+    for (const { root } of getVisibleSurfaces()) {
+      const slot = root.querySelector('[data-chat-queue-slot]');
+      if (!slot) continue;
+      if (!force && S.editingQueuedId && document.activeElement && slot.contains(document.activeElement) && document.activeElement.matches('[data-chat-qm-edit-inp]')) {
+        continue;
+      }
+      slot.innerHTML = html;
+    }
+  }
+
   function updatePendingStripInPlace() {
     for (const { root, mode } of getVisibleSurfaces()) {
       const slot = root.querySelector('[data-chat-pending-slot]');
@@ -782,12 +957,17 @@
 
   function updateSendButtonInPlace() {
     const running = isRunningForActive();
+    const hasQueue = getActiveQueuedMessages().length > 0;
+    const canSend = Boolean(String(S.input || '').trim() || S.pendingAttachments.length > 0);
     const html = buildSendButtonHTML();
+    const hintText = running
+      ? (canSend ? 'Enter 排队 · Ctrl+Enter 立即发 · Esc 停止' : '继续输入可排队 · Esc 停止生成')
+      : (hasQueue ? 'Enter 排队 · Ctrl+Enter 立即发' : 'Enter 发送 · Shift+Enter 换行');
     for (const { root } of getVisibleSurfaces()) {
       const slot = root.querySelector('[data-chat-send-slot]');
       if (slot) slot.innerHTML = html;
       const hint = root.querySelector('.chat-shortcut-hint');
-      if (hint) hint.textContent = running ? 'Esc 停止生成' : 'Enter 发送 · Shift+Enter 换行';
+      if (hint) hint.textContent = hintText;
     }
   }
 
@@ -795,6 +975,7 @@
     updateSessionListInPlace();
     updateHeaderInPlace();
     updateMessagesInPlace();
+    updateQueueTrayInPlace(false);
     updatePendingStripInPlace();
     updateRefPopoverInPlace();
     updateSendButtonInPlace();
@@ -950,29 +1131,42 @@
     }
   }
 
-  async function sendCurrentMessage() {
+  async function sendCurrentMessage(queueMode) {
     const text = String(S.input || '').trim();
     if (!text && S.pendingAttachments.length === 0) return;
-    if (isRunningForActive()) return;
+    if (S.queueRpcBusy) return;
+
+    const running = isRunningForActive();
+    const hasQueue = getActiveQueuedMessages().length > 0;
+    const resolvedMode = queueMode === 'queue' || queueMode === 'now'
+      ? queueMode
+      : ((running || hasQueue) ? 'queue' : 'now');
+    const isQueueIntent = resolvedMode === 'queue' && (running || hasQueue);
 
     const sess = currentSessionMeta();
     const targetSessionId = S.activeId || '';
     const targetKey = targetSessionId || '__draft__';
+    if (!isQueueIntent && S.sendingSessionId === targetKey) return;
+
     const prevRefs = [...S.pendingRefs];
     const prevAtts = [...S.pendingAttachments];
     const attsPayload = prevAtts.map(a => ({ name: a.name, mimeType: a.mimeType, dataBase64: a.dataBase64 }));
 
-    S.sendingSessionId = targetKey;
-    S.stopPending = false;
-    S.editingMsgId = '';
+    S.queueRpcBusy = true;
+    if (!isQueueIntent) {
+      S.sendingSessionId = targetKey;
+      S.stopPending = false;
+      S.editingMsgId = '';
+      S.pendingScrollBottom = true;
+    }
     S.pendingRefs = [];
     S.pendingAttachments = [];
     S.refPopOpen = false;
-    S.pendingScrollBottom = true;
+    S.slashPopOpen = false;
     syncTextareaValue('');
     updatePendingStripInPlace();
     updateRefPopoverInPlace();
-    updateMessagesInPlace();
+    if (!isQueueIntent) updateMessagesInPlace();
     updateSendButtonInPlace();
 
     try {
@@ -984,11 +1178,29 @@
         stationId: sess.stationId || '',
         repoPath: sess.repoPath || '',
         includeWorkspaceCtx: sess.includeWorkspaceCtx !== false,
+        queueMode: resolvedMode,
       });
       revokeAttachments(prevAtts);
       const wantStop = S.stopPending;
-      S.sendingSessionId = '';
-      S.stopPending = false;
+      S.queueRpcBusy = false;
+      if (!isQueueIntent) {
+        S.sendingSessionId = '';
+        S.stopPending = false;
+      }
+
+      if (res?.queued && res?.session?.id) {
+        const nextSess = res.session;
+        S.sessions = sortSessions(S.sessions.some(s => s.id === nextSess.id)
+          ? S.sessions.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s))
+          : [nextSess, ...S.sessions]);
+        if (S.activeId === nextSess.id && S.detail?.session?.id === nextSess.id) {
+          S.detail.session = { ...S.detail.session, ...nextSess };
+        }
+        updateSessionListInPlace();
+        updateQueueTrayInPlace(false);
+        updateSendButtonInPlace();
+        return;
+      }
 
       if (res?.session?.id) {
         const newSess = { ...res.session, running: !wantStop };
@@ -1020,16 +1232,167 @@
         updateAllRegions();
       }
     } catch (err) {
-      S.sendingSessionId = '';
-      S.stopPending = false;
+      S.queueRpcBusy = false;
+      if (!isQueueIntent) {
+        S.sendingSessionId = '';
+        S.stopPending = false;
+      }
       S.pendingRefs = prevRefs;
       S.pendingAttachments = prevAtts;
       syncTextareaValue(text);
       updatePendingStripInPlace();
-      updateMessagesInPlace();
+      if (!isQueueIntent) updateMessagesInPlace();
       updateSendButtonInPlace();
-      C()?.toast?.('发送失败：' + (err?.message || err), 'warn');
+      C()?.toast?.((isQueueIntent ? '加入队列失败：' : '发送失败：') + (err?.message || err), 'warn');
     }
+  }
+
+  function applyUpdatedQueuedSession(updatedSess) {
+    if (!updatedSess?.id) return;
+    S.sessions = sortSessions(S.sessions.map(s => (s.id === updatedSess.id ? { ...s, ...updatedSess } : s)));
+    if (S.detail?.session?.id === updatedSess.id) {
+      S.detail.session = { ...S.detail.session, ...updatedSess };
+    }
+    updateSessionListInPlace();
+    updateQueueTrayInPlace(true);
+    updateSendButtonInPlace();
+  }
+
+  function startEditQueuedMessage(qid) {
+    const qm = getActiveQueuedMessages().find(m => m.id === qid);
+    if (!qm) return;
+    S.editingQueuedId = qid;
+    S.editingQueuedText = qm.content || '';
+    updateQueueTrayInPlace(true);
+    setTimeout(() => {
+      const ta = document.querySelector(`${S.drawerOpen ? '#chatDrawerLayer' : '#chatStudio'} [data-chat-qm-edit-inp="${CSS.escape(qid)}"]`);
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+    }, 15);
+  }
+
+  async function commitEditQueuedMessage(qid, nextText) {
+    const clean = String(nextText || '').trim();
+    if (!clean) {
+      C()?.toast?.('排队内容不能为空', 'warn');
+      return;
+    }
+    if (!S.activeId) return;
+    S.editingQueuedId = '';
+    S.editingQueuedText = '';
+    try {
+      const updated = await C().callBackend('updateChatQueuedMessage', {
+        sessionId: S.activeId,
+        queuedId: qid,
+        content: clean,
+      });
+      applyUpdatedQueuedSession(updated);
+    } catch (err) {
+      C()?.toast?.('修改排队内容失败：' + (err?.message || err), 'warn');
+      updateQueueTrayInPlace(true);
+    }
+  }
+
+  async function removeQueuedMessage(qid) {
+    if (!S.activeId || !qid) return;
+    if (S.editingQueuedId === qid) {
+      S.editingQueuedId = '';
+      S.editingQueuedText = '';
+    }
+    try {
+      const updated = await C().callBackend('removeChatQueuedMessage', {
+        sessionId: S.activeId,
+        queuedId: qid,
+      });
+      applyUpdatedQueuedSession(updated);
+    } catch (err) {
+      C()?.toast?.('移除排队消息失败：' + (err?.message || err), 'warn');
+    }
+  }
+
+  async function clearQueuedMessages() {
+    if (!S.activeId) return;
+    S.editingQueuedId = '';
+    S.editingQueuedText = '';
+    try {
+      const updated = await C().callBackend('clearChatQueuedMessages', { sessionId: S.activeId });
+      applyUpdatedQueuedSession(updated);
+    } catch (err) {
+      C()?.toast?.('清空队列失败：' + (err?.message || err), 'warn');
+    }
+  }
+
+  async function sendQueuedMessageNow(qid) {
+    if (!S.activeId || !qid) return;
+    if (S.editingQueuedId === qid) {
+      S.editingQueuedId = '';
+      S.editingQueuedText = '';
+    }
+    S.pendingScrollBottom = true;
+    try {
+      const res = await C().callBackend('sendChatQueuedMessageNow', {
+        sessionId: S.activeId,
+        queuedId: qid,
+      });
+      if (res?.session?.id && S.activeId === res.session.id) {
+        const nextSess = { ...res.session, running: true };
+        const prevMsgs = S.detail?.messages || [];
+        const nextMsgs = res.userMessage && !prevMsgs.some(m => m.id === res.userMessage.id)
+          ? [...prevMsgs, res.userMessage]
+          : prevMsgs;
+        S.detail = {
+          session: nextSess,
+          messages: nextMsgs,
+          running: true,
+          streamingText: '',
+          streamingEngine: '',
+        };
+        S.sessions = sortSessions(S.sessions.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s)));
+        updateAllRegions();
+      }
+    } catch (err) {
+      C()?.toast?.('立即发送失败：' + (err?.message || err), 'warn');
+    }
+  }
+
+  async function reorderQueuedMessages(orderedIds) {
+    if (!S.activeId || !Array.isArray(orderedIds) || orderedIds.length < 2) return;
+    // Optimistically update local order for snappy UX
+    const cur = getActiveQueuedMessages();
+    const byId = new Map(cur.map(m => [m.id, m]));
+    const nextList = [];
+    const seen = new Set();
+    for (const id of orderedIds) {
+      if (byId.has(id) && !seen.has(id)) {
+        seen.add(id);
+        nextList.push(byId.get(id));
+      }
+    }
+    for (const m of cur) {
+      if (!seen.has(m.id)) nextList.push(m);
+    }
+    if (S.detail?.session?.id === S.activeId) {
+      S.detail.session = { ...S.detail.session, queuedMessages: nextList };
+      updateQueueTrayInPlace(true);
+    }
+    try {
+      const updated = await C().callBackend('reorderChatQueuedMessages', {
+        sessionId: S.activeId,
+        orderedIds: nextList.map(m => m.id),
+      });
+      applyUpdatedQueuedSession(updated);
+    } catch (err) {
+      C()?.toast?.('调整队列顺序失败：' + (err?.message || err), 'warn');
+      await loadSessionDetail(S.activeId, false);
+    }
+  }
+
+  function clearQmDropClasses() {
+    document.querySelectorAll('.chat-qm-item.is-dragging, .chat-qm-item.is-drop-before, .chat-qm-item.is-drop-after').forEach(el => {
+      el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after');
+    });
   }
 
   async function regenerateMessage(messageId) {
@@ -1126,6 +1489,7 @@
   }
 
   function triggerRefSearch(query) {
+    S.slashPopOpen = false;
     S.refQuery = query;
     S.refPopOpen = true;
     S.refActiveIdx = 0;
@@ -1140,6 +1504,62 @@
         updateRefPopoverInPlace();
       } catch {}
     }, 80);
+  }
+
+  async function triggerSlashSearch(query) {
+    S.refPopOpen = false;
+    S.slashQuery = String(query || '').toLowerCase();
+    S.slashPopOpen = true;
+    S.slashActiveIdx = 0;
+    if ((!C()?.ui?.localSkills || C().ui.localSkills.length === 0) && typeof C()?.loadLocalSkills === 'function') {
+      await C().loadLocalSkills().catch(() => {});
+    }
+    const all = getChatSlashCatalog();
+    const q = S.slashQuery;
+    S.slashItems = q
+      ? all.filter(it => `${it.cmd} ${it.label} ${it.desc} ${it.sub}`.toLowerCase().includes(q)).slice(0, 18)
+      : all.slice(0, 18);
+    S.slashActiveIdx = 0;
+    updateRefPopoverInPlace();
+  }
+
+  function pickSlashItem(idx) {
+    const it = S.slashItems[idx];
+    if (!it) return;
+    const isTpl = it.kind === 'template' && Boolean(it.insertText);
+    const insertVal = isTpl ? it.insertText : `${it.cmd} `;
+    const activeTa = document.querySelector(S.drawerOpen ? '#chatDrawerLayer .chat-textarea' : '#chatStudio .chat-textarea');
+    let nextInput = String(S.input || '');
+    let nextCaret = nextInput.length;
+    if (activeTa) {
+      const val = String(activeTa.value || '');
+      const caret = typeof activeTa.selectionStart === 'number' ? activeTa.selectionStart : val.length;
+      const before = val.slice(0, caret);
+      const after = val.slice(caret);
+      const m = before.match(/(?:^|[\s\n])(\/[^\s\n/]*)$/);
+      if (m) {
+        const start = caret - m[1].length;
+        nextInput = val.slice(0, start) + insertVal + after;
+        nextCaret = start + insertVal.length;
+      } else {
+        const prefix = before && !/[\s\n]$/.test(before) ? before + ' ' : before;
+        nextInput = prefix + insertVal + after;
+        nextCaret = prefix.length + insertVal.length;
+      }
+    } else {
+      nextInput = nextInput.replace(/(?:^|[\s\n])\/[^\s\n/]*$/, m => (m.startsWith('/') ? insertVal : m[0] + insertVal));
+      nextCaret = nextInput.length;
+    }
+    S.slashPopOpen = false;
+    syncTextareaValue(nextInput);
+    updateRefPopoverInPlace();
+    setTimeout(() => {
+      const ta = document.querySelector(S.drawerOpen ? '#chatDrawerLayer .chat-textarea' : '#chatStudio .chat-textarea');
+      if (ta) {
+        ta.focus();
+        try { ta.setSelectionRange(nextCaret, nextCaret); } catch {}
+      }
+    }, 10);
   }
 
   function pickRefItem(idx) {
@@ -1218,15 +1638,21 @@
   function onBackendEvent(payload) {
     const sid = payload?.sessionId || '';
     if (!S.loaded && C()?.ui?.activePanel !== 'chat' && !S.drawerOpen) return;
-    if (sid && sid === S.activeId) S.pendingEventSid = sid;
+    if (sid && sid === S.activeId) {
+      S.pendingEventSid = sid;
+      const isQueueOnly = payload?.kind === 'queued' || payload?.kind === 'queue_updated';
+      if (!isQueueOnly) S.pendingEventScroll = true;
+    }
     if (S.eventTimer) return;
     S.eventTimer = setTimeout(async () => {
       S.eventTimer = null;
       const targetSid = S.pendingEventSid;
+      const shouldScroll = S.pendingEventScroll;
       S.pendingEventSid = '';
+      S.pendingEventScroll = false;
       await loadSessions(false);
       if (targetSid && targetSid === S.activeId) {
-        await loadSessionDetail(targetSid, true);
+        await loadSessionDetail(targetSid, shouldScroll);
       }
     }, 80);
   }
@@ -1240,8 +1666,9 @@
       }
       const inChat = target.closest?.('#chatStudio, #chatDrawerLayer');
       if (!inChat) {
-        if (S.refPopOpen) {
+        if (S.refPopOpen || S.slashPopOpen) {
           S.refPopOpen = false;
+          S.slashPopOpen = false;
           updateRefPopoverInPlace();
         }
         return;
@@ -1406,6 +1833,20 @@
         updatePendingStripInPlace();
         return;
       }
+      if (target.closest('[data-chat-open-slash]')) {
+        if (S.slashPopOpen) {
+          S.slashPopOpen = false;
+          updateRefPopoverInPlace();
+        } else {
+          void triggerSlashSearch('');
+        }
+        return;
+      }
+      const pickSlash = target.closest('[data-chat-pick-slash]');
+      if (pickSlash) {
+        pickSlashItem(Number(pickSlash.dataset.chatPickSlash));
+        return;
+      }
       if (target.closest('[data-chat-open-ref]')) {
         if (S.refPopOpen) {
           S.refPopOpen = false;
@@ -1428,8 +1869,48 @@
         await sendCurrentMessage();
         return;
       }
+      if (target.closest('[data-chat-queue-send]')) {
+        await sendCurrentMessage('queue');
+        return;
+      }
+      if (target.closest('[data-chat-send-now]')) {
+        await sendCurrentMessage('now');
+        return;
+      }
       if (target.closest('[data-chat-stop]')) {
         await stopCurrentTurn();
+        return;
+      }
+      if (target.closest('[data-chat-qm-clear]')) {
+        await clearQueuedMessages();
+        return;
+      }
+      const qmEditBtn = target.closest('[data-chat-qm-edit]');
+      if (qmEditBtn) {
+        startEditQueuedMessage(qmEditBtn.dataset.chatQmEdit);
+        return;
+      }
+      if (target.closest('[data-chat-qm-cancel]')) {
+        S.editingQueuedId = '';
+        S.editingQueuedText = '';
+        updateQueueTrayInPlace(true);
+        return;
+      }
+      const qmSaveBtn = target.closest('[data-chat-qm-save]');
+      if (qmSaveBtn) {
+        const qid = qmSaveBtn.dataset.chatQmSave;
+        const ta = inChat.querySelector(`[data-chat-qm-edit-inp="${CSS.escape(qid)}"]`);
+        await commitEditQueuedMessage(qid, ta ? ta.value : S.editingQueuedText);
+        return;
+      }
+      const qmNowBtn = target.closest('[data-chat-qm-now]');
+      if (qmNowBtn) {
+        await sendQueuedMessageNow(qmNowBtn.dataset.chatQmNow);
+        return;
+      }
+      const qmRmBtn = target.closest('[data-chat-qm-rm]');
+      if (qmRmBtn) {
+        await removeQueuedMessage(qmRmBtn.dataset.chatQmRm);
         return;
       }
       const editStartBtn = target.closest('[data-chat-edit-start]');
@@ -1556,6 +2037,12 @@
         target.style.height = Math.min(220, Math.max(40, target.scrollHeight)) + 'px';
         return;
       }
+      if (target.matches('[data-chat-qm-edit-inp]')) {
+        S.editingQueuedText = target.value || '';
+        target.style.height = 'auto';
+        target.style.height = Math.min(110, Math.max(36, target.scrollHeight)) + 'px';
+        return;
+      }
       if (target.matches('[data-chat-input]')) {
         const hadText = Boolean(String(S.input || '').trim());
         S.input = target.value || '';
@@ -1563,11 +2050,17 @@
         if (hadText !== hasText) updateSendButtonInPlace();
         target.style.height = 'auto';
         target.style.height = Math.min(180, Math.max(44, target.scrollHeight)) + 'px';
-        const match = S.input.match(/(?:^|\s)@([^\s@]{0,24})$/);
-        if (match) {
-          triggerRefSearch(match[1]);
-        } else if (S.refPopOpen) {
+        const caret = typeof target.selectionStart === 'number' ? target.selectionStart : S.input.length;
+        const beforeCaret = S.input.slice(0, caret);
+        const refMatch = beforeCaret.match(/(?:^|[\s\n])@([^\s@]{0,24})$/);
+        const slashMatch = !refMatch ? beforeCaret.match(/(?:^|[\s\n])\/([^\s\n/]{0,32})$/) : null;
+        if (refMatch) {
+          triggerRefSearch(refMatch[1]);
+        } else if (slashMatch) {
+          void triggerSlashSearch(slashMatch[1]);
+        } else if (S.refPopOpen || S.slashPopOpen) {
           S.refPopOpen = false;
+          S.slashPopOpen = false;
           updateRefPopoverInPlace();
         }
       }
@@ -1612,10 +2105,29 @@
         }
         return;
       }
+      if (target?.matches?.('[data-chat-qm-edit-inp]')) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          S.editingQueuedId = '';
+          S.editingQueuedText = '';
+          updateQueueTrayInPlace(true);
+        } else if (e.key === 'Enter' && !e.shiftKey && !isImeBusy(e)) {
+          e.preventDefault();
+          await commitEditQueuedMessage(target.dataset.chatQmEditInp, target.value);
+        }
+        return;
+      }
       if (e.key === 'Escape') {
-        if (S.refPopOpen) {
+        if (S.refPopOpen || S.slashPopOpen) {
           S.refPopOpen = false;
+          S.slashPopOpen = false;
           updateRefPopoverInPlace();
+          return;
+        }
+        if (S.editingQueuedId) {
+          S.editingQueuedId = '';
+          S.editingQueuedText = '';
+          updateQueueTrayInPlace(true);
           return;
         }
         if (S.editingMsgId) {
@@ -1634,6 +2146,25 @@
         }
       }
       if (target?.matches?.('[data-chat-input]')) {
+        if (S.slashPopOpen && S.slashItems.length > 0) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            S.slashActiveIdx = (S.slashActiveIdx + 1) % S.slashItems.length;
+            updateRefPopoverInPlace();
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            S.slashActiveIdx = (S.slashActiveIdx - 1 + S.slashItems.length) % S.slashItems.length;
+            updateRefPopoverInPlace();
+            return;
+          }
+          if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !isImeBusy(e)) {
+            e.preventDefault();
+            pickSlashItem(S.slashActiveIdx);
+            return;
+          }
+        }
         if (S.refPopOpen && S.refItems.length > 0) {
           if (e.key === 'ArrowDown') {
             e.preventDefault();
@@ -1655,7 +2186,11 @@
         }
         if (e.key === 'Enter' && !e.shiftKey && !isImeBusy(e)) {
           e.preventDefault();
-          await sendCurrentMessage();
+          if (e.ctrlKey || e.metaKey) {
+            await sendCurrentMessage('now');
+          } else {
+            await sendCurrentMessage();
+          }
         }
       }
     });
@@ -1680,7 +2215,55 @@
       }
     });
 
+    document.addEventListener('dblclick', e => {
+      const dbl = e.target?.closest?.('#chatStudio [data-chat-qm-dbl], #chatDrawerLayer [data-chat-qm-dbl]');
+      if (!dbl) return;
+      startEditQueuedMessage(dbl.dataset.chatQmDbl);
+    });
+
+    document.addEventListener('dragstart', e => {
+      const item = e.target?.closest?.('.chat-qm-item.is-draggable');
+      if (!item || !item.closest('#chatStudio, #chatDrawerLayer')) return;
+      if (e.target?.closest?.('button, textarea, input')) {
+        e.preventDefault();
+        return;
+      }
+      const qid = item.dataset.chatQmItem;
+      if (!qid || !S.activeId) return;
+      S.qmDrag = { sessionId: S.activeId, queuedId: qid, targetId: '', position: '' };
+      item.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        try { e.dataTransfer.setData('text/plain', qid); } catch {}
+      }
+    });
+
+    document.addEventListener('dragend', () => {
+      if (!S.qmDrag) return;
+      S.qmDrag = null;
+      clearQmDropClasses();
+    });
+
     document.addEventListener('dragover', e => {
+      if (S.qmDrag) {
+        const item = e.target?.closest?.('.chat-qm-item.is-draggable');
+        if (!item || !item.closest('#chatStudio, #chatDrawerLayer')) return;
+        const targetId = item.dataset.chatQmItem;
+        if (!targetId || targetId === S.qmDrag.queuedId) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        const rect = item.getBoundingClientRect();
+        const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+        if (S.qmDrag.targetId !== targetId || S.qmDrag.position !== pos) {
+          document.querySelectorAll('.chat-qm-item.is-drop-before, .chat-qm-item.is-drop-after').forEach(el => {
+            el.classList.remove('is-drop-before', 'is-drop-after');
+          });
+          S.qmDrag.targetId = targetId;
+          S.qmDrag.position = pos;
+          item.classList.add(pos === 'before' ? 'is-drop-before' : 'is-drop-after');
+        }
+        return;
+      }
       const wrap = e.target?.closest?.('#chatStudio, #chatDrawerLayer');
       if (!wrap) return;
       const types = [...(e.dataTransfer?.types || [])];
@@ -1691,6 +2274,7 @@
     });
 
     document.addEventListener('dragleave', e => {
+      if (S.qmDrag) return;
       const wrap = e.target?.closest?.('#chatStudio, #chatDrawerLayer');
       if (!wrap) return;
       if (!wrap.contains(e.relatedTarget)) {
@@ -1699,6 +2283,25 @@
     });
 
     document.addEventListener('drop', e => {
+      if (S.qmDrag) {
+        const drag = S.qmDrag;
+        S.qmDrag = null;
+        clearQmDropClasses();
+        const item = e.target?.closest?.('.chat-qm-item.is-draggable');
+        const targetId = item?.dataset?.chatQmItem || drag.targetId;
+        const pos = drag.position || 'before';
+        if (targetId && targetId !== drag.queuedId && drag.sessionId === S.activeId) {
+          e.preventDefault();
+          e.stopPropagation();
+          const ids = getActiveQueuedMessages().map(m => m.id).filter(id => id !== drag.queuedId);
+          const idx = ids.indexOf(targetId);
+          if (idx >= 0) {
+            ids.splice(pos === 'after' ? idx + 1 : idx, 0, drag.queuedId);
+            void reorderQueuedMessages(ids);
+          }
+        }
+        return;
+      }
       const wrap = e.target?.closest?.('#chatStudio, #chatDrawerLayer');
       if (!wrap) return;
       wrap.querySelector('.chat-input-box')?.classList.remove('is-drop-active');

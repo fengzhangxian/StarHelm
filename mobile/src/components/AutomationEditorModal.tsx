@@ -1438,7 +1438,7 @@ function AutomationEditorModalInner({
                         <Text style={[styles.lbl, { color: theme.text3 }]}>执行权限模式</Text>
                         <View style={styles.chipWrap}>
                           {PERMISSION_OPTIONS.map(pm => {
-                            const active = (draft.permissionMode || 'editable') === pm.value;
+                            const active = (draft.permissionMode || 'autonomous_local') === pm.value;
                             return (
                               <Pressable
                                 key={pm.value}

@@ -479,7 +479,7 @@ func sanitizeAutomationDraft(cand domain.AutomationRule, current *domain.Automat
 		if current != nil && current.PermissionMode != "" {
 			out.PermissionMode = current.PermissionMode
 		} else {
-			out.PermissionMode = domain.PermEditable
+			out.PermissionMode = domain.PermAutonomousLocal
 		}
 	}
 
@@ -645,7 +645,7 @@ func heuristicAutomationDraft(req domain.AutomationDraftRequest, cfg domain.AppS
 		base = domain.AutomationRule{
 			Enabled:        true,
 			Trigger:        domain.AutomationTrigger{Kind: "daily", TimeOfDay: "09:00", IntervalMinutes: 60, Weekdays: []int{1, 2, 3, 4, 5}, CronExpr: "0 9 * * 1-5", EventKind: "task_completed"},
-			PermissionMode: domain.PermEditable,
+			PermissionMode: domain.PermAutonomousLocal,
 			AutoAccept:     true,
 			SkipIfRunning:  true,
 		}

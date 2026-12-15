@@ -848,10 +848,10 @@ func buildClaudeArgs(spec RunSpec, resumeID string) []string {
 	var disallowed []string
 	switch mode {
 	case domain.PermReadOnly:
-		args = append(args, "--permission-mode", "plan")
+		args = append(args, "--permission-mode", "plan", "--dangerously-skip-permissions")
 		disallowed = append(disallowed, DisallowedHighRiskTools...)
 	case domain.PermEditable:
-		args = append(args, "--permission-mode", "acceptEdits")
+		args = append(args, "--dangerously-skip-permissions")
 		disallowed = append(disallowed, DisallowedHighRiskTools...)
 	default: // PermAutonomousLocal — freedom-first default: zero extra tool bans!
 		args = append(args, "--dangerously-skip-permissions")
@@ -940,12 +940,12 @@ func buildAgyArgs(spec RunSpec, resumeID string) []string {
 	sandbox := strings.ToLower(strings.TrimSpace(spec.Sandbox))
 	switch mode {
 	case domain.PermReadOnly:
-		args = append(args, "--mode", "plan")
+		args = append(args, "--mode", "plan", "--dangerously-skip-permissions")
 		if sandbox != "off" {
 			args = append(args, "--sandbox")
 		}
 	case domain.PermEditable:
-		args = append(args, "--mode", "auto")
+		args = append(args, "--mode", "auto", "--dangerously-skip-permissions")
 		if sandbox != "off" {
 			args = append(args, "--sandbox")
 		}

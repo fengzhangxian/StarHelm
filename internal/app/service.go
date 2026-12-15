@@ -2247,6 +2247,56 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.EditAndResendChatMessage(ctx, p.SessionID, p.MessageID, p.Content)
 
+	case "updateChatQueuedMessage":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			QueuedID  string `json:"queuedId"`
+			Content   string `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.QueuedID) == "" {
+			return nil, errors.New("会话 ID 和排队消息 ID 不能为空")
+		}
+		return s.sched.UpdateChatQueuedMessage(ctx, p.SessionID, p.QueuedID, p.Content)
+
+	case "removeChatQueuedMessage":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			QueuedID  string `json:"queuedId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.QueuedID) == "" {
+			return nil, errors.New("会话 ID 和排队消息 ID 不能为空")
+		}
+		return s.sched.RemoveChatQueuedMessage(ctx, p.SessionID, p.QueuedID)
+
+	case "reorderChatQueuedMessages":
+		var p struct {
+			SessionID  string   `json:"sessionId"`
+			OrderedIDs []string `json:"orderedIds"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		return s.sched.ReorderChatQueuedMessages(ctx, p.SessionID, p.OrderedIDs)
+
+	case "clearChatQueuedMessages":
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		return s.sched.ClearChatQueuedMessages(ctx, p.SessionID)
+
+	case "sendChatQueuedMessageNow":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			QueuedID  string `json:"queuedId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.QueuedID) == "" {
+			return nil, errors.New("会话 ID 和排队消息 ID 不能为空")
+		}
+		return s.sched.SendChatQueuedMessageNow(ctx, p.SessionID, p.QueuedID)
+
 	case "searchChatRefs":
 		var p struct {
 			Query string `json:"query"`

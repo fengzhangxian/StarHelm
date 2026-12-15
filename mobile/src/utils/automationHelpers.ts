@@ -458,7 +458,7 @@ export function createBlankAutomationRule(defaultStationId = 'orca'): Automation
     effort: '',
     repoPath: '',
     isCodeTask: false,
-    permissionMode: 'editable',
+    permissionMode: 'autonomous_local',
     autoAccept: false,
     skipIfRunning: true,
     callbacks: [],
@@ -527,7 +527,7 @@ export function buildAutoAdvSummary(rule: AutomationRule): string {
   if (rule.subAgent) parts.push(rule.subAgent);
   if (rule.model) parts.push(rule.model);
   if (rule.effort) parts.push(effMap[rule.effort] || rule.effort);
-  parts.push(permMap[rule.permissionMode || 'editable'] || '可读写代码');
+  parts.push(permMap[rule.permissionMode || 'autonomous_local'] || '全自动本地');
   if (rule.isCodeTask) parts.push('记录 Git');
   return parts.join(' · ');
 }
@@ -546,7 +546,7 @@ export function normalizeRuleForCompare(rule: AutomationRule | null): string {
     effort: rule.effort || '',
     repoPath: rule.repoPath || '',
     isCodeTask: Boolean(rule.isCodeTask),
-    permissionMode: rule.permissionMode || 'editable',
+    permissionMode: rule.permissionMode || 'autonomous_local',
     autoAccept: Boolean(rule.autoAccept),
     skipIfRunning: Boolean(rule.skipIfRunning),
     maxRetainRuns: Math.max(0, Number(rule.maxRetainRuns) || 0),

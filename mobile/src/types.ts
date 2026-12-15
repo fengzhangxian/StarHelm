@@ -898,6 +898,14 @@ export interface ChatMessage {
   createdAt: string;
 }
 
+export interface ChatQueuedMessage {
+  id: string;
+  content: string;
+  attachments?: ChatAttachment[];
+  refs?: ChatReference[];
+  createdAt: string;
+}
+
 export interface ChatSession {
   id: string;
   title: string;
@@ -911,6 +919,7 @@ export interface ChatSession {
   lastPreview?: string;
   messageCount?: number;
   running?: boolean;
+  queuedMessages?: ChatQueuedMessage[];
   createdAt: string;
   updatedAt: string;
 }

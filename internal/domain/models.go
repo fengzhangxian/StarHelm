@@ -1221,22 +1221,32 @@ type ChatMessage struct {
 	CreatedAt   time.Time        `json:"createdAt"`
 }
 
+// ChatQueuedMessage represents a pending user prompt waiting to be auto-sent after the active turn finishes.
+type ChatQueuedMessage struct {
+	ID          string           `json:"id"`
+	Content     string           `json:"content"`
+	Attachments []ChatAttachment `json:"attachments,omitempty"`
+	Refs        []ChatReference  `json:"refs,omitempty"`
+	CreatedAt   time.Time        `json:"createdAt"`
+}
+
 // ChatSession is a persistent, non-task-driven AI conversation synced between Desktop and Mobile.
 type ChatSession struct {
-	ID                  string    `json:"id"`
-	Title               string    `json:"title"`
-	Pinned              bool      `json:"pinned,omitempty"`
-	StationID           StationID `json:"stationId,omitempty"` // "" = auto
-	SubAgent            string    `json:"subAgent,omitempty"`
-	Model               string    `json:"model,omitempty"`
-	Effort              string    `json:"effort,omitempty"`
-	RepoPath            string    `json:"repoPath,omitempty"` // optional read-only local repo
-	IncludeWorkspaceCtx bool      `json:"includeWorkspaceCtx"`
-	LastPreview         string    `json:"lastPreview,omitempty"`
-	MessageCount        int       `json:"messageCount,omitempty"`
-	Running             bool      `json:"running,omitempty"`
-	CreatedAt           time.Time `json:"createdAt"`
-	UpdatedAt           time.Time `json:"updatedAt"`
+	ID                  string              `json:"id"`
+	Title               string              `json:"title"`
+	Pinned              bool                `json:"pinned,omitempty"`
+	StationID           StationID           `json:"stationId,omitempty"` // "" = auto
+	SubAgent            string              `json:"subAgent,omitempty"`
+	Model               string              `json:"model,omitempty"`
+	Effort              string              `json:"effort,omitempty"`
+	RepoPath            string              `json:"repoPath,omitempty"` // optional read-only local repo
+	IncludeWorkspaceCtx bool                `json:"includeWorkspaceCtx"`
+	LastPreview         string              `json:"lastPreview,omitempty"`
+	MessageCount        int                 `json:"messageCount,omitempty"`
+	Running             bool                `json:"running,omitempty"`
+	QueuedMessages      []ChatQueuedMessage `json:"queuedMessages,omitempty"`
+	CreatedAt           time.Time           `json:"createdAt"`
+	UpdatedAt           time.Time           `json:"updatedAt"`
 }
 
 // ChatSessionDetail returns a chat session with all its messages and active streaming text if running.
@@ -1260,6 +1270,7 @@ type SendChatMessageRequest struct {
 	Effort              string            `json:"effort,omitempty"`
 	RepoPath            string            `json:"repoPath,omitempty"`
 	IncludeWorkspaceCtx *bool             `json:"includeWorkspaceCtx,omitempty"`
+	QueueMode           string            `json:"queueMode,omitempty"` // "" | "now" | "queue"
 	RequestID           string            `json:"requestId,omitempty"`
 }
 

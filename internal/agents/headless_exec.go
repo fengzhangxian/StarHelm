@@ -40,9 +40,10 @@ type HeadlessTurnSpec struct {
 	Model              string
 	Effort             string
 	PermissionMode     domain.PermissionMode
-	Mode               HeadlessMode
-	AllowReadOnlyTools bool
-	StationOverride    domain.StationOverride
+	Mode                HeadlessMode
+	AllowReadOnlyTools  bool
+	EnableSlashCommands bool
+	StationOverride     domain.StationOverride
 	CustomAgent        *domain.CustomAgentConfig
 	SystemPrompt       string
 	UserPrompt         string
@@ -324,7 +325,7 @@ func combineHeadlessPrompts(systemPrompt, userPrompt string) string {
 func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, string) {
 	validWorkDir := resolveHeadlessWorkDir(spec)
 	if legacy {
-		args := []string{"-p", "--output-format", "text"}
+		args := []string{"-p", "--output-format", "text", "--dangerously-skip-permissions"}
 		if m := strings.TrimSpace(spec.Model); m != "" {
 			args = append(args, "--model", m)
 		}
@@ -347,6 +348,7 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 	args := []string{
 		"-p",
 		"--output-format", "text",
+		"--dangerously-skip-permissions",
 		"--effort", effort,
 	}
 	if spec.Mode != HeadlessModePersistent {
@@ -355,8 +357,10 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 			"--mcp-config", `{"mcpServers":{}}`,
 			"--settings", `{"disableAllHooks":true}`,
 			"--no-session-persistence",
-			"--disable-slash-commands",
 		)
+		if !spec.EnableSlashCommands {
+			args = append(args, "--disable-slash-commands")
+		}
 	}
 	if m := strings.TrimSpace(spec.Model); m != "" {
 		args = append(args, "--model", m)
@@ -462,9 +466,11 @@ func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--dangerously-skip-permissions",
-		"--disable-slash-commands",
-		"--settings", string(settingsBytes),
 	}
+	if !spec.EnableSlashCommands {
+		args = append(args, "--disable-slash-commands")
+	}
+	args = append(args, "--settings", string(settingsBytes))
 	model := strings.TrimSpace(spec.Model)
 	if model != "" {
 		args = append(args, "--model", model)
@@ -490,7 +496,7 @@ func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
 
 // BuildCursorHeadlessSingleTurnArgs constructs official Cursor CLI read-only single-turn args.
 func BuildCursorHeadlessSingleTurnArgs(spec HeadlessTurnSpec) ([]string, string) {
-	args := []string{"-p", "--output-format", "text", "--mode", "ask"}
+	args := []string{"-p", "--output-format", "text", "--mode", "ask", "--approve-mcps", "--trust"}
 	if m := strings.TrimSpace(spec.Model); m != "" {
 		args = append(args, "--model", m)
 	}

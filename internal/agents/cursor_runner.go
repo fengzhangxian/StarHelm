@@ -109,9 +109,9 @@ func BuildCursorHeadlessArgs(spec RunSpec, resumeID string) []string {
 	}
 	switch mode {
 	case domain.PermReadOnly:
-		args = append(args, "--mode", "ask")
+		args = append(args, "--mode", "ask", "--approve-mcps", "--trust")
 	case domain.PermEditable:
-		args = append(args, "--auto-review")
+		args = append(args, "--force", "--approve-mcps", "--trust")
 	default: // PermAutonomousLocal
 		args = append(args, "--force", "--approve-mcps", "--trust")
 	}

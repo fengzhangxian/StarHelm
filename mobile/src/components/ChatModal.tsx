@@ -78,9 +78,14 @@ export interface ChatModalProps {
   onGetSession: (id: string) => Promise<ChatSessionDetail>;
   onUpdateSession: (patch: Record<string, unknown>) => Promise<ChatSession>;
   onDeleteSession: (id: string) => Promise<void>;
-  onSendMessage: (req: Record<string, unknown>) => Promise<{ session?: ChatSession; userMessage?: ChatMessage }>;
+  onSendMessage: (req: Record<string, unknown>) => Promise<{ session?: ChatSession; userMessage?: ChatMessage; queued?: boolean }>;
   onStopTurn: (sessionId: string) => Promise<void>;
   onRegenerateMessage?: (sessionId: string, messageId: string) => Promise<void>;
+  onUpdateQueuedMessage?: (sessionId: string, queuedId: string, content: string) => Promise<ChatSession>;
+  onRemoveQueuedMessage?: (sessionId: string, queuedId: string) => Promise<ChatSession>;
+  onReorderQueuedMessages?: (sessionId: string, orderedIds: string[]) => Promise<ChatSession>;
+  onClearQueuedMessages?: (sessionId: string) => Promise<ChatSession>;
+  onSendQueuedNow?: (sessionId: string, queuedId: string) => Promise<{ session?: ChatSession; userMessage?: ChatMessage }>;
   onSearchRefs: (query: string) => Promise<ChatReference[]>;
   onConvertToTask: (sessionId: string, messageId: string) => Promise<{ task?: { id: string } }>;
   onConvertToAutomation: (seedPrompt: string) => void;
@@ -237,6 +242,11 @@ function ChatModalInner({
   onSendMessage,
   onStopTurn,
   onRegenerateMessage,
+  onUpdateQueuedMessage,
+  onRemoveQueuedMessage,
+  onReorderQueuedMessages,
+  onClearQueuedMessages,
+  onSendQueuedNow,
   onSearchRefs,
   onConvertToTask,
   onConvertToAutomation,
@@ -254,6 +264,11 @@ function ChatModalInner({
     onSendMessage,
     onStopTurn,
     onRegenerateMessage,
+    onUpdateQueuedMessage,
+    onRemoveQueuedMessage,
+    onReorderQueuedMessages,
+    onClearQueuedMessages,
+    onSendQueuedNow,
     onSearchRefs,
     onConvertToTask,
   });
@@ -265,6 +280,11 @@ function ChatModalInner({
     onSendMessage,
     onStopTurn,
     onRegenerateMessage,
+    onUpdateQueuedMessage,
+    onRemoveQueuedMessage,
+    onReorderQueuedMessages,
+    onClearQueuedMessages,
+    onSendQueuedNow,
     onSearchRefs,
     onConvertToTask,
   };
@@ -297,6 +317,8 @@ function ChatModalInner({
   const [refItems, setRefItems] = useState<ChatReference[]>([]);
   const [repoSheetOpen, setRepoSheetOpen] = useState(false);
   const [engineSheetOpen, setEngineSheetOpen] = useState(false);
+  const [editingQueuedId, setEditingQueuedId] = useState('');
+  const [editingQueuedText, setEditingQueuedText] = useState('');
 
   activeIdRef.current = activeId;
 
@@ -381,6 +403,7 @@ function ChatModalInner({
   }, [detail, sessions, activeId, draftStationId, draftRepoPath, draftIncludeCtx]);
 
   const messages = detail?.session?.id === activeId ? detail.messages || [] : [];
+  const queuedMessages = detail?.session?.id === activeId ? detail.session.queuedMessages || [] : [];
 
   const updateMetaPatch = async (patch: Record<string, unknown>) => {
     if (!activeId) {
@@ -412,10 +435,11 @@ function ChatModalInner({
     setSessionsSheetOpen(false);
   };
 
-  const handleSend = async (overrideText?: string) => {
+  const handleSend = async (overrideText?: string, queueMode?: 'now' | 'queue') => {
     const text = (overrideText !== undefined ? overrideText : input).trim();
     if ((!text && pendingImgs.length === 0) || sending || !online) return;
     Haptics.selectionAsync().catch(() => {});
+    const resolvedMode: 'now' | 'queue' = queueMode || (isRunning || queuedMessages.length > 0 ? 'queue' : 'now');
     const refsSnapshot = [...pendingRefs];
     const imgsSnapshot = [...pendingImgs];
     const atts = imgsSnapshot.map(i => ({
@@ -427,7 +451,7 @@ function ChatModalInner({
     setInput('');
     setPendingRefs([]);
     setPendingImgs([]);
-    nearBottomRef.current = true;
+    if (resolvedMode === 'now') nearBottomRef.current = true;
     try {
       const res = await callbacksRef.current.onSendMessage({
         sessionId: activeIdRef.current || '',
@@ -437,10 +461,16 @@ function ChatModalInner({
         stationId: currentMeta.stationId || '',
         repoPath: currentMeta.repoPath || '',
         includeWorkspaceCtx: currentMeta.includeWorkspaceCtx !== false,
+        queueMode: resolvedMode,
       });
       if (!mountedRef.current) return;
       const nextSess = res?.session;
       const nextId = nextSess?.id || activeIdRef.current;
+      if (res?.queued && nextSess) {
+        setSessions(prev => [nextSess, ...prev.filter(s => s.id !== nextSess.id)]);
+        setDetail(prev => (prev && prev.session.id === nextSess.id ? { ...prev, session: { ...prev.session, ...nextSess } } : prev));
+        return;
+      }
       if (nextId) {
         activeIdRef.current = nextId;
         setActiveId(nextId);
@@ -463,9 +493,92 @@ function ChatModalInner({
       setInput(text);
       setPendingRefs(refsSnapshot);
       setPendingImgs(imgsSnapshot);
-      Alert.alert('发送失败', e instanceof Error ? e.message : String(e));
+      Alert.alert(resolvedMode === 'queue' ? '加入队列失败' : '发送失败', e instanceof Error ? e.message : String(e));
     } finally {
       if (mountedRef.current) setSending(false);
+    }
+  };
+
+  const applyQueueSession = useCallback((updated: ChatSession) => {
+    if (!mountedRef.current || !updated?.id) return;
+    setSessions(prev => prev.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
+    setDetail(prev => (prev && prev.session.id === updated.id ? { ...prev, session: { ...prev.session, ...updated } } : prev));
+  }, []);
+
+  const handleSaveQueuedEdit = async (qid: string) => {
+    const cur = activeIdRef.current;
+    const clean = editingQueuedText.trim();
+    if (!cur || !clean || !callbacksRef.current.onUpdateQueuedMessage) return;
+    setEditingQueuedId('');
+    setEditingQueuedText('');
+    try {
+      const updated = await callbacksRef.current.onUpdateQueuedMessage(cur, qid, clean);
+      applyQueueSession(updated);
+    } catch (e) {
+      Alert.alert('修改失败', e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleMoveQueued = async (qid: string, delta: -1 | 1) => {
+    const cur = activeIdRef.current;
+    if (!cur || !callbacksRef.current.onReorderQueuedMessages) return;
+    const ids = queuedMessages.map(m => m.id);
+    const idx = ids.indexOf(qid);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+    [ids[idx], ids[nextIdx]] = [ids[nextIdx], ids[idx]];
+    try {
+      const updated = await callbacksRef.current.onReorderQueuedMessages(cur, ids);
+      applyQueueSession(updated);
+    } catch (e) {
+      Alert.alert('排序失败', e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleRemoveQueued = async (qid: string) => {
+    const cur = activeIdRef.current;
+    if (!cur || !callbacksRef.current.onRemoveQueuedMessage) return;
+    try {
+      const updated = await callbacksRef.current.onRemoveQueuedMessage(cur, qid);
+      applyQueueSession(updated);
+    } catch (e) {
+      Alert.alert('移除失败', e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleClearQueued = async () => {
+    const cur = activeIdRef.current;
+    if (!cur || !callbacksRef.current.onClearQueuedMessages) return;
+    try {
+      const updated = await callbacksRef.current.onClearQueuedMessages(cur);
+      applyQueueSession(updated);
+    } catch (e) {
+      Alert.alert('清空失败', e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSendQueuedNow = async (qid: string) => {
+    const cur = activeIdRef.current;
+    if (!cur || !callbacksRef.current.onSendQueuedNow) return;
+    nearBottomRef.current = true;
+    try {
+      const res = await callbacksRef.current.onSendQueuedNow(cur, qid);
+      if (!mountedRef.current) return;
+      if (res?.session) {
+        const nextSess = { ...res.session, running: true };
+        setSessions(prev => prev.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s)));
+        setDetail(prev => {
+          const existingMsgs = prev?.session?.id === nextSess.id ? prev.messages || [] : [];
+          const nextMsgs =
+            res.userMessage && !existingMsgs.some(m => m.id === res.userMessage!.id)
+              ? [...existingMsgs, res.userMessage!]
+              : existingMsgs;
+          return { session: nextSess, messages: nextMsgs, running: true };
+        });
+      }
+      void refreshSessions(false);
+    } catch (e) {
+      Alert.alert('立即发送失败', e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -851,6 +964,85 @@ function ChatModalInner({
                 },
               ]}
             >
+              {queuedMessages.length > 0 && (
+                <View style={[styles.queueTray, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                  <View style={styles.queueHd}>
+                    <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                      待发队列 ({queuedMessages.length})
+                    </Text>
+                    <Pressable onPress={() => void handleClearQueued()} hitSlop={6}>
+                      <Text style={{ color: theme.text3, fontSize: 11.5 }}>清空</Text>
+                    </Pressable>
+                  </View>
+                  <ScrollView style={{ maxHeight: 120 }} contentContainerStyle={{ gap: 5 }}>
+                    {queuedMessages.map((qm, qIdx) => {
+                      const isEd = editingQueuedId === qm.id;
+                      return (
+                        <View key={qm.id} style={[styles.queueItem, { backgroundColor: theme.sub, borderColor: isEd ? theme.accent : theme.border }]}>
+                          <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>#{qIdx + 1}</Text>
+                          {isEd ? (
+                            <>
+                              <TextInput
+                                style={[styles.queueEditInp, { color: theme.text1, backgroundColor: theme.card, borderColor: theme.accent }]}
+                                value={editingQueuedText}
+                                onChangeText={setEditingQueuedText}
+                                autoFocus
+                                returnKeyType="done"
+                                onSubmitEditing={() => void handleSaveQueuedEdit(qm.id)}
+                              />
+                              <Pressable onPress={() => void handleSaveQueuedEdit(qm.id)} style={[styles.queueBtn, { backgroundColor: theme.accent }]}>
+                                <Text style={{ color: '#fff', fontSize: 11, fontWeight: '600' }}>存</Text>
+                              </Pressable>
+                              <Pressable onPress={() => { setEditingQueuedId(''); setEditingQueuedText(''); }} style={[styles.queueBtn, { borderColor: theme.border, borderWidth: StyleSheet.hairlineWidth }]}>
+                                <Text style={{ color: theme.text3, fontSize: 11 }}>取消</Text>
+                              </Pressable>
+                            </>
+                          ) : (
+                            <>
+                              <Pressable
+                                style={{ flex: 1, minWidth: 0 }}
+                                onPress={() => { setEditingQueuedId(qm.id); setEditingQueuedText(qm.content || ''); }}
+                              >
+                                <Text style={{ color: theme.text1, fontSize: 12 }} numberOfLines={1}>
+                                  {qm.content || '（附件消息）'}
+                                </Text>
+                              </Pressable>
+                              {queuedMessages.length > 1 && (
+                                <>
+                                  <Pressable
+                                    disabled={qIdx === 0}
+                                    onPress={() => void handleMoveQueued(qm.id, -1)}
+                                    style={[styles.queueMiniIco, { opacity: qIdx === 0 ? 0.3 : 1 }]}
+                                  >
+                                    <Ionicons name="chevron-up" size={14} color={theme.text2} />
+                                  </Pressable>
+                                  <Pressable
+                                    disabled={qIdx === queuedMessages.length - 1}
+                                    onPress={() => void handleMoveQueued(qm.id, 1)}
+                                    style={[styles.queueMiniIco, { opacity: qIdx === queuedMessages.length - 1 ? 0.3 : 1 }]}
+                                  >
+                                    <Ionicons name="chevron-down" size={14} color={theme.text2} />
+                                  </Pressable>
+                                </>
+                              )}
+                              <Pressable
+                                onPress={() => void handleSendQueuedNow(qm.id)}
+                                style={[styles.queueBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder, borderWidth: StyleSheet.hairlineWidth }]}
+                              >
+                                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>立即发</Text>
+                              </Pressable>
+                              <Pressable onPress={() => void handleRemoveQueued(qm.id)} style={styles.queueMiniIco}>
+                                <Ionicons name="close" size={14} color={theme.text3} />
+                              </Pressable>
+                            </>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+              )}
+
               {(showQuickCtxRef || pendingRefs.length > 0 || pendingImgs.length > 0) && (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pendingStrip}>
                   {showQuickCtxRef && contextRefSuggestion && (
@@ -902,22 +1094,63 @@ function ChatModalInner({
                     !online
                       ? '未连接到桌面端'
                       : isRunning
-                        ? '正在回复中，可点右侧停止…'
+                        ? '可继续输入加入排队，或点右侧停止…'
                         : '输入问题，或点 @ 引用任务/评审…'
                   }
                   placeholderTextColor={theme.text3}
-                  editable={online && !sending && !isRunning}
+                  editable={online && !sending}
                   multiline
                 />
                 {isRunning ? (
-                  <GlassButton
-                    theme={theme}
-                    variant="danger"
-                    size="sm"
-                    label={stopping ? '停止中…' : '停止'}
-                    disabled={stopping}
-                    onPress={() => void handleStop()}
-                  />
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                    {Boolean(input.trim() || pendingImgs.length > 0) && (
+                      <>
+                        <GlassButton
+                          theme={theme}
+                          variant="primary"
+                          size="sm"
+                          label="排队"
+                          disabled={!online || sending}
+                          onPress={() => void handleSend(undefined, 'queue')}
+                        />
+                        <GlassButton
+                          theme={theme}
+                          variant="glass"
+                          size="sm"
+                          label="立即发"
+                          disabled={!online || sending}
+                          onPress={() => void handleSend(undefined, 'now')}
+                        />
+                      </>
+                    )}
+                    <GlassButton
+                      theme={theme}
+                      variant="danger"
+                      size="sm"
+                      label={stopping ? '停止中…' : '停止'}
+                      disabled={stopping}
+                      onPress={() => void handleStop()}
+                    />
+                  </View>
+                ) : queuedMessages.length > 0 && Boolean(input.trim() || pendingImgs.length > 0) ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                    <GlassButton
+                      theme={theme}
+                      variant="primary"
+                      size="sm"
+                      label="排队"
+                      disabled={!online || sending}
+                      onPress={() => void handleSend(undefined, 'queue')}
+                    />
+                    <GlassButton
+                      theme={theme}
+                      variant="glass"
+                      size="sm"
+                      label="立即发"
+                      disabled={!online || sending}
+                      onPress={() => void handleSend(undefined, 'now')}
+                    />
+                  </View>
                 ) : (
                   <GlassButton
                     theme={theme}
@@ -925,7 +1158,7 @@ function ChatModalInner({
                     size="sm"
                     label={sending ? '发送中…' : '发送'}
                     disabled={!online || sending || (!input.trim() && pendingImgs.length === 0)}
-                    onPress={() => void handleSend()}
+                    onPress={() => void handleSend(undefined, 'now')}
                   />
                 )}
               </View>
@@ -1288,6 +1521,47 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingTop: 8,
     gap: 7,
+  },
+  queueTray: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    gap: 6,
+  },
+  queueHd: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  queueItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  queueEditInp: {
+    flex: 1,
+    minHeight: 28,
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    fontSize: 12,
+  },
+  queueBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 6,
+  },
+  queueMiniIco: {
+    width: 24,
+    height: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   pendingStrip: { gap: 6, alignItems: 'center', paddingBottom: 2 },
   inputRow: {

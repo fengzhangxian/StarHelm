@@ -116,9 +116,10 @@ type HelperAIOptions struct {
 	NoTimeout          bool     // when true, never impose a deadline; run until completion or explicit ctx cancellation (e.g. AI split with Stop button)
 	MaxCandidates      int      // optional cap on how many fallback candidates to attempt serially (0 = unlimited)
 	BackgroundBudget   bool     // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
-	WorkDir            string   // optional working directory for read-only codebase inspection
-	AllowReadOnlyTools bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
-	AddDirs            []string // optional extra read-only directories (e.g. task attachments or extra repos)
+	WorkDir             string   // optional working directory for read-only codebase inspection
+	AllowReadOnlyTools  bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
+	EnableSlashCommands bool     // when true, keeps slash skills/commands enabled on CLI engines (e.g. /weekly-report in chat)
+	AddDirs             []string // optional extra read-only directories (e.g. task attachments or extra repos)
 	ImagePaths         []string                        // optional local image files attached directly to engines that support native image flags (e.g. Codex -i)
 	Effort             string                          // optional CLI reasoning effort ("low" | "medium" | "high")
 	OnStatus           func(engine string)             // optional callback invoked when a candidate engine starts
@@ -238,9 +239,10 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			Model:              opts.Model,
 			Effort:             opts.Effort,
 			PermissionMode:     domain.PermReadOnly,
-			Mode:               opts.ExecMode,
-			AllowReadOnlyTools: opts.AllowReadOnlyTools,
-			StationOverride:    cfg.StationOverrides[stID],
+			Mode:                opts.ExecMode,
+			AllowReadOnlyTools:  opts.AllowReadOnlyTools,
+			EnableSlashCommands: opts.EnableSlashCommands,
+			StationOverride:     cfg.StationOverrides[stID],
 			SystemPrompt:       opts.SystemPrompt,
 			UserPrompt:         opts.UserPrompt,
 			Temperature:        opts.Temperature,

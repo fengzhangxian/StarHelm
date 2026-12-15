@@ -88,14 +88,22 @@ func TestBuildPTYLaunchOptionsAll5Stations(t *testing.T) {
 		t.Fatalf("unexpected codex resume args: %v err=%v", optsCodex.Args, err)
 	}
 
-	// 3. Agy resume
+	// 3. Agy resume + editable both include --dangerously-skip-permissions
 	optsAgy, _, err := BuildPTYLaunchOptions(RunSpec{
 		StationID:      domain.StationAgy,
 		ExecutablePath: "agy.exe",
 		PermissionMode: domain.PermAutonomousLocal,
 	}, "conv-999", 120, 36)
-	if err != nil || !slices.Contains(optsAgy.Args, "--conversation") || !slices.Contains(optsAgy.Args, "conv-999") {
+	if err != nil || !slices.Contains(optsAgy.Args, "--conversation") || !slices.Contains(optsAgy.Args, "conv-999") || !slices.Contains(optsAgy.Args, "--dangerously-skip-permissions") {
 		t.Fatalf("unexpected agy args: %v err=%v", optsAgy.Args, err)
+	}
+	optsAgyEdit, _, err := BuildPTYLaunchOptions(RunSpec{
+		StationID:      domain.StationAgy,
+		ExecutablePath: "agy.exe",
+		PermissionMode: domain.PermEditable,
+	}, "", 120, 36)
+	if err != nil || !slices.Contains(optsAgyEdit.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("expected agy editable PTY args to include --dangerously-skip-permissions: %v err=%v", optsAgyEdit.Args, err)
 	}
 
 	// 4. Cursor interactive (no -p headless flag)

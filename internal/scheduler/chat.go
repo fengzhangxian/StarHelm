@@ -331,6 +331,37 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		return nil, errors.New("附件解析失败或超过大小限制，请重新选择")
 	}
 
+	_, isCurrentlyRunning := s.chatActive.Load(sess.ID)
+	wantQueue := strings.EqualFold(strings.TrimSpace(req.QueueMode), "queue")
+	if wantQueue && (isCurrentlyRunning || len(sess.QueuedMessages) > 0) {
+		qm := domain.ChatQueuedMessage{
+			ID:          "cqm_" + uuid.NewString()[:8],
+			Content:     text,
+			Attachments: savedAtts,
+			Refs:        req.Refs,
+			CreatedAt:   now,
+		}
+		sess.QueuedMessages = append(sess.QueuedMessages, qm)
+		sess.UpdatedAt = now
+		if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+			cleanupSavedAtts()
+			mu.Unlock()
+			return nil, err
+		}
+		sessCopy := *sess
+		sessCopy.Running = isCurrentlyRunning
+		mu.Unlock()
+		s.emit("chat:changed", map[string]any{
+			"sessionId": sess.ID,
+			"kind":      "queued",
+		})
+		return map[string]any{
+			"session":       sessCopy,
+			"queued":        true,
+			"queuedMessage": qm,
+		}, nil
+	}
+
 	userMsg := domain.ChatMessage{
 		ID:          "cmsg_" + uuid.NewString()[:8],
 		SessionID:   sess.ID,
@@ -383,6 +414,249 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 
 	go s.executeChatTurn(runCtx, runState, sessCopy, userMsg)
 
+	return map[string]any{
+		"session":     sessCopy,
+		"userMessage": userMsg,
+		"requestId":   reqID,
+	}, nil
+}
+
+// UpdateChatQueuedMessage edits the text of a queued chat message in place.
+func (s *Scheduler) UpdateChatQueuedMessage(ctx context.Context, sessionID, queuedID, newContent string) (domain.ChatSession, error) {
+	sid := strings.TrimSpace(sessionID)
+	qid := strings.TrimSpace(queuedID)
+	text := strings.TrimSpace(newContent)
+	if sid == "" || qid == "" {
+		return domain.ChatSession{}, errors.New("会话 ID 和排队消息 ID 不能为空")
+	}
+	if text == "" {
+		return domain.ChatSession{}, errors.New("排队内容不能为空")
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
+	if err != nil || sess == nil {
+		return domain.ChatSession{}, errors.New("会话不存在")
+	}
+	found := false
+	for i := range sess.QueuedMessages {
+		if sess.QueuedMessages[i].ID == qid {
+			sess.QueuedMessages[i].Content = text
+			found = true
+			break
+		}
+	}
+	if !found {
+		return domain.ChatSession{}, errors.New("未找到该排队消息")
+	}
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		return domain.ChatSession{}, err
+	}
+	if _, ok := s.chatActive.Load(sess.ID); ok {
+		sess.Running = true
+	}
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "queue_updated"})
+	return *sess, nil
+}
+
+// RemoveChatQueuedMessage deletes one queued message from a chat session.
+func (s *Scheduler) RemoveChatQueuedMessage(ctx context.Context, sessionID, queuedID string) (domain.ChatSession, error) {
+	sid := strings.TrimSpace(sessionID)
+	qid := strings.TrimSpace(queuedID)
+	if sid == "" || qid == "" {
+		return domain.ChatSession{}, errors.New("会话 ID 和排队消息 ID 不能为空")
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
+	if err != nil || sess == nil {
+		return domain.ChatSession{}, errors.New("会话不存在")
+	}
+	next := make([]domain.ChatQueuedMessage, 0, len(sess.QueuedMessages))
+	var removedAtts []domain.ChatAttachment
+	for _, m := range sess.QueuedMessages {
+		if m.ID == qid {
+			removedAtts = m.Attachments
+			continue
+		}
+		next = append(next, m)
+	}
+	sess.QueuedMessages = next
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		return domain.ChatSession{}, err
+	}
+	for _, a := range removedAtts {
+		if a.Path != "" {
+			_ = os.Remove(a.Path)
+		}
+	}
+	if _, ok := s.chatActive.Load(sess.ID); ok {
+		sess.Running = true
+	}
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "queue_updated"})
+	return *sess, nil
+}
+
+// ReorderChatQueuedMessages reorders pending queued messages according to orderedIDs.
+func (s *Scheduler) ReorderChatQueuedMessages(ctx context.Context, sessionID string, orderedIDs []string) (domain.ChatSession, error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return domain.ChatSession{}, errors.New("会话 ID 不能为空")
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
+	if err != nil || sess == nil {
+		return domain.ChatSession{}, errors.New("会话不存在")
+	}
+	if len(sess.QueuedMessages) < 2 {
+		if _, ok := s.chatActive.Load(sess.ID); ok {
+			sess.Running = true
+		}
+		return *sess, nil
+	}
+	byID := make(map[string]domain.ChatQueuedMessage, len(sess.QueuedMessages))
+	for _, m := range sess.QueuedMessages {
+		byID[m.ID] = m
+	}
+	seen := map[string]bool{}
+	reordered := make([]domain.ChatQueuedMessage, 0, len(sess.QueuedMessages))
+	for _, id := range orderedIDs {
+		if m, ok := byID[id]; ok && !seen[id] {
+			seen[id] = true
+			reordered = append(reordered, m)
+		}
+	}
+	for _, m := range sess.QueuedMessages {
+		if !seen[m.ID] {
+			reordered = append(reordered, m)
+		}
+	}
+	sess.QueuedMessages = reordered
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		return domain.ChatSession{}, err
+	}
+	if _, ok := s.chatActive.Load(sess.ID); ok {
+		sess.Running = true
+	}
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "queue_updated"})
+	return *sess, nil
+}
+
+// ClearChatQueuedMessages clears all queued messages on a chat session.
+func (s *Scheduler) ClearChatQueuedMessages(ctx context.Context, sessionID string) (domain.ChatSession, error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return domain.ChatSession{}, errors.New("会话 ID 不能为空")
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
+	if err != nil || sess == nil {
+		return domain.ChatSession{}, errors.New("会话不存在")
+	}
+	old := sess.QueuedMessages
+	sess.QueuedMessages = nil
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		return domain.ChatSession{}, err
+	}
+	for _, m := range old {
+		for _, a := range m.Attachments {
+			if a.Path != "" {
+				_ = os.Remove(a.Path)
+			}
+		}
+	}
+	if _, ok := s.chatActive.Load(sess.ID); ok {
+		sess.Running = true
+	}
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "queue_updated"})
+	return *sess, nil
+}
+
+// SendChatQueuedMessageNow pops a specific queued message (cancelling any active turn) and dispatches it immediately.
+func (s *Scheduler) SendChatQueuedMessageNow(ctx context.Context, sessionID, queuedID string) (map[string]any, error) {
+	sid := strings.TrimSpace(sessionID)
+	qid := strings.TrimSpace(queuedID)
+	if sid == "" || qid == "" {
+		return nil, errors.New("会话 ID 和排队消息 ID 不能为空")
+	}
+	mu := s.chatSessionLock(sid)
+	mu.Lock()
+
+	sess, err := s.store.GetChatSession(ctx, sid)
+	if err != nil || sess == nil {
+		mu.Unlock()
+		return nil, errors.New("会话不存在")
+	}
+	var picked *domain.ChatQueuedMessage
+	next := make([]domain.ChatQueuedMessage, 0, len(sess.QueuedMessages))
+	for i := range sess.QueuedMessages {
+		if sess.QueuedMessages[i].ID == qid {
+			cp := sess.QueuedMessages[i]
+			picked = &cp
+			continue
+		}
+		next = append(next, sess.QueuedMessages[i])
+	}
+	if picked == nil {
+		mu.Unlock()
+		return nil, errors.New("未找到该排队消息")
+	}
+
+	now := time.Now().UTC()
+	userMsg := domain.ChatMessage{
+		ID:          "cmsg_" + uuid.NewString()[:8],
+		SessionID:   sess.ID,
+		Role:        "user",
+		Content:     picked.Content,
+		Attachments: picked.Attachments,
+		Refs:        picked.Refs,
+		CreatedAt:   now,
+	}
+	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	sess.QueuedMessages = next
+	sess.MessageCount++
+	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
+	sess.UpdatedAt = now
+	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	reqID := "chatreq_" + uuid.NewString()[:8]
+	runState := &chatRunState{
+		requestID: reqID,
+		cancel:    runCancel,
+		startedAt: time.Now(),
+	}
+	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
+			st.cancel()
+		}
+	}
+	sessCopy := *sess
+	sessCopy.Running = true
+	mu.Unlock()
+
+	s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "queue_dispatched"})
+	go s.executeChatTurn(runCtx, runState, sessCopy, userMsg)
 	return map[string]any{
 		"session":     sessCopy,
 		"userMessage": userMsg,
@@ -613,12 +887,13 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 
 	preferred := strings.TrimSpace(string(sess.StationID))
 	strictEngine := preferred != "" && !strings.EqualFold(preferred, "auto")
+	hasSlash := hasChatSlashSkill(userMsg.Content)
 	if preferred == "" {
-		preferred = pickAutoChatEngine(cfg, stations, sess.RepoPath != "", len(imagePaths) > 0 || len(extraDirs) > 0)
+		preferred = pickAutoChatEngine(cfg, stations, sess.RepoPath != "" || hasSlash, len(imagePaths) > 0 || len(extraDirs) > 0)
 	}
 
 	workDir := strings.TrimSpace(sess.RepoPath)
-	allowReadTools := workDir != "" || len(extraDirs) > 0
+	allowReadTools := workDir != "" || len(extraDirs) > 0 || hasSlash
 	if workDir == "" && len(extraDirs) > 0 {
 		workDir = extraDirs[0]
 	}
@@ -666,9 +941,10 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		Temperature:        0.35,
 		NoTimeout:          true,
 		BackgroundBudget:   false,
-		WorkDir:            workDir,
-		AllowReadOnlyTools: allowReadTools,
-		AddDirs:            extraDirs,
+		WorkDir:             workDir,
+		AllowReadOnlyTools:  allowReadTools,
+		EnableSlashCommands: hasSlash,
+		AddDirs:             extraDirs,
 		ImagePaths:         imagePaths,
 		OnStatus: func(eng string) {
 			emitStream("", eng, true)
@@ -781,8 +1057,57 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		freshSess.LastPreview = truncateChatPreview(assistantMsg.Content, nil)
 	}
 	freshSess.UpdatedAt = now
+
+	// Auto-drain the next queued message sequentially when this turn finishes cleanly!
+	var nextRunCtx context.Context
+	var nextRunState *chatRunState
+	var nextSessCopy domain.ChatSession
+	var nextUserMsg domain.ChatMessage
+	if len(freshSess.QueuedMessages) > 0 {
+		qm := freshSess.QueuedMessages[0]
+		freshSess.QueuedMessages = freshSess.QueuedMessages[1:]
+		nextNow := time.Now().UTC()
+		if !nextNow.After(now) {
+			nextNow = now.Add(time.Millisecond)
+		}
+		nextUserMsg = domain.ChatMessage{
+			ID:          "cmsg_" + uuid.NewString()[:8],
+			SessionID:   sess.ID,
+			Role:        "user",
+			Content:     qm.Content,
+			Attachments: qm.Attachments,
+			Refs:        qm.Refs,
+			CreatedAt:   nextNow,
+		}
+		if err := s.store.SaveChatMessage(persistCtx, nextUserMsg); err == nil {
+			freshSess.MessageCount++
+			freshSess.LastPreview = truncateChatPreview(nextUserMsg.Content, nextUserMsg.Attachments)
+			freshSess.UpdatedAt = nextNow
+			var nextCancel context.CancelFunc
+			nextRunCtx, nextCancel = context.WithCancel(context.Background())
+			nextRunState = &chatRunState{
+				requestID: "chatreq_" + uuid.NewString()[:8],
+				cancel:    nextCancel,
+				startedAt: time.Now(),
+			}
+			s.chatActive.Store(sess.ID, nextRunState)
+			nextSessCopy = *freshSess
+			nextSessCopy.Running = true
+		} else {
+			// Restore queued message on save failure
+			freshSess.QueuedMessages = append([]domain.ChatQueuedMessage{qm}, freshSess.QueuedMessages...)
+			s.chatActive.CompareAndDelete(sess.ID, runState)
+		}
+	} else {
+		s.chatActive.CompareAndDelete(sess.ID, runState)
+	}
+
 	updated, updErr := s.store.UpdateChatSessionIfExists(persistCtx, *freshSess)
-	s.chatActive.CompareAndDelete(sess.ID, runState)
+	if (updErr != nil || !updated) && nextRunState != nil {
+		s.chatActive.CompareAndDelete(sess.ID, nextRunState)
+		nextRunState.cancel()
+		nextRunState = nil
+	}
 	mu.Unlock()
 
 	if updErr != nil || !updated {
@@ -792,6 +1117,9 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		"sessionId": sess.ID,
 		"kind":      "assistant_message",
 	})
+	if nextRunState != nil {
+		go s.executeChatTurn(nextRunCtx, nextRunState, nextSessCopy, nextUserMsg)
+	}
 }
 
 func pickAutoChatEngine(cfg domain.AppSettings, stations []domain.StationProbe, hasRepo, hasImages bool) string {
@@ -1118,6 +1446,98 @@ func (s *Scheduler) buildChatRefsContext(ctx context.Context, refs []domain.Chat
 	return strings.TrimSpace(b.String())
 }
 
+func isReadableTicketKey(extID string) bool {
+	s := strings.TrimSpace(extID)
+	if len(s) < 3 || len(s) > 18 {
+		return false
+	}
+	dash := strings.IndexByte(s, '-')
+	if dash < 2 || dash >= len(s)-1 {
+		return false
+	}
+	for i := 0; i < dash; i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	for i := dash + 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func chatTaskStatusCN(st domain.TaskStatus) string {
+	switch st {
+	case domain.StatusInbox:
+		return "待派发"
+	case domain.StatusQueued:
+		return "排队中"
+	case domain.StatusRunning:
+		return "执行中"
+	case domain.StatusNeedsMe:
+		return "待确认"
+	case domain.StatusReview:
+		return "待验收"
+	case domain.StatusShelved:
+		return "已搁置"
+	case domain.StatusDone:
+		return "已完成"
+	case domain.StatusFailed:
+		return "执行异常"
+	case domain.StatusCancelled:
+		return "已取消"
+	default:
+		return string(st)
+	}
+}
+
+func chatCRStatusCN(st domain.CodeReviewStatus) string {
+	switch st {
+	case domain.CRStatusQueued:
+		return "排队中"
+	case domain.CRStatusReviewing:
+		return "评审中"
+	case domain.CRStatusAwaitingConfirm:
+		return "待确认"
+	case domain.CRStatusDraftSaved:
+		return "草稿已存"
+	case domain.CRStatusPassed:
+		return "已通过"
+	case domain.CRStatusCommented:
+		return "已评论"
+	case domain.CRStatusRejected:
+		return "已打回"
+	case domain.CRStatusManualTaken:
+		return "已人工处理"
+	case domain.CRStatusSkipped:
+		return "已跳过"
+	case domain.CRStatusClosed:
+		return "已关闭"
+	case domain.CRStatusFailed:
+		return "评审异常"
+	default:
+		return string(st)
+	}
+}
+
+func chatSourceCN(src domain.SourceKind) string {
+	switch src {
+	case domain.SourceYunxiao:
+		return "云效"
+	case domain.SourceDingTalkDida:
+		return "钉钉"
+	case domain.SourceDida:
+		return "滴答"
+	case domain.SourceLocal:
+		return "本地"
+	default:
+		return ""
+	}
+}
+
 // SearchChatRefs provides fast @ autocomplete candidates across StarHelm tasks and code reviews.
 func (s *Scheduler) SearchChatRefs(ctx context.Context, query string, limit int) []domain.ChatReference {
 	if limit <= 0 || limit > 40 {
@@ -1151,15 +1571,19 @@ func (s *Scheduler) SearchChatRefs(ctx context.Context, query string, limit int)
 		if q != "" && !strings.Contains(hay, q) {
 			continue
 		}
-		lbl := t.Title
-		if t.ExternalID != "" {
-			lbl = t.ExternalID + " " + t.Title
+		lbl := strings.TrimSpace(t.Title)
+		if isReadableTicketKey(t.ExternalID) && !strings.Contains(lbl, t.ExternalID) {
+			lbl = t.ExternalID + " " + lbl
+		}
+		proj := strings.TrimSpace(t.SourceProject)
+		if proj == "" || proj == "任务" {
+			proj = chatSourceCN(t.Source)
 		}
 		out = append(out, domain.ChatReference{
 			Kind:  "task",
 			ID:    t.ID,
 			Label: truncateRunes(lbl, 46),
-			Sub:   strings.TrimSpace(strings.Join(nonEmptyStrings(t.SourceProject, string(t.Status)), " · ")),
+			Sub:   strings.TrimSpace(strings.Join(nonEmptyStrings(proj, chatTaskStatusCN(t.Status)), " · ")),
 		})
 	}
 
@@ -1178,7 +1602,7 @@ func (s *Scheduler) SearchChatRefs(ctx context.Context, query string, limit int)
 				Kind:  "codereview",
 				ID:    cr.ID,
 				Label: truncateRunes(lbl, 46),
-				Sub:   strings.TrimSpace(strings.Join(nonEmptyStrings(cr.AuthorName, string(cr.Status)), " · ")),
+				Sub:   strings.TrimSpace(strings.Join(nonEmptyStrings(cr.AuthorName, chatCRStatusCN(cr.Status)), " · ")),
 			})
 		}
 	}
@@ -1391,6 +1815,15 @@ func sanitizeChatFilename(s string) string {
 		base = stem + ext
 	}
 	return base
+}
+
+func hasChatSlashSkill(content string) bool {
+	for _, tok := range strings.Fields(content) {
+		if len(tok) >= 2 && tok[0] == '/' && !strings.HasPrefix(tok, "//") && !strings.Contains(tok[1:], "/") {
+			return true
+		}
+	}
+	return false
 }
 
 func nonEmptyStrings(items ...string) []string {

@@ -291,3 +291,232 @@ func TestChatStreamingRegenerateEditAndStopPartial(t *testing.T) {
 		t.Fatalf("expected partial streamed reply preserved with Stopped=true, got: %+v", det)
 	}
 }
+
+func TestChatFriendlyRefsSlashAndMessageQueue(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Verify @ ref labels omit 24-char Dida hex IDs, keep WTFP-1886, and localize statuses to Chinese.
+	ctx := context.Background()
+	now := time.Now().UTC()
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:            "tsk_hex",
+		ExternalID:    "6b214ee4e4b048de23c42144",
+		Source:        domain.SourceDida,
+		SourceProject: "任务",
+		Title:         "RDS 慢查询排查",
+		Status:        domain.StatusShelved,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:            "tsk_wtfp",
+		ExternalID:    "WTFP-1886",
+		Source:        domain.SourceYunxiao,
+		SourceProject: "APP & Darwin",
+		Title:         "修复素材库翻页条溢出",
+		Status:        domain.StatusReview,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	})
+
+	// 2. Verify slash-skill detector + CLI args behavior
+	if !hasChatSlashSkill("/weekly-report 汇总本周") || !hasChatSlashSkill("请用 /pdf 分析这份报告") {
+		t.Fatalf("expected hasChatSlashSkill to detect slash commands")
+	}
+	if hasChatSlashSkill("https://example.com/foo/bar") {
+		t.Fatalf("URL paths must not falsely trigger hasChatSlashSkill")
+	}
+	slashSpec := agents.HeadlessTurnSpec{
+		PermissionMode:      domain.PermReadOnly,
+		AllowReadOnlyTools:  true,
+		EnableSlashCommands: true,
+		UserPrompt:          "/weekly-report",
+	}
+	agyWithSlash, _ := agents.BuildAgyHeadlessArgs(slashSpec)
+	for _, a := range agyWithSlash {
+		if a == "--disable-slash-commands" {
+			t.Fatalf("expected --disable-slash-commands omitted when EnableSlashCommands=true: %v", agyWithSlash)
+		}
+	}
+	claudeWithSlash, _ := agents.BuildClaudeHeadlessArgs(slashSpec, false)
+	for _, a := range claudeWithSlash {
+		if a == "--disable-slash-commands" {
+			t.Fatalf("expected --disable-slash-commands omitted on Claude when EnableSlashCommands=true: %v", claudeWithSlash)
+		}
+	}
+
+	// 3. Mock SSE server that pauses on turn 1 so we can queue, edit, reorder, delete, and auto-drain!
+	var mu sync.Mutex
+	turnCount := 0
+	holdTurn1 := make(chan struct{})
+	turn1Entered := make(chan struct{})
+	var receivedPrompts []string
+	mockSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		lastUser := ""
+		for _, m := range body.Messages {
+			if m.Role == "user" {
+				lastUser = m.Content
+			}
+		}
+		mu.Lock()
+		turnCount++
+		cur := turnCount
+		receivedPrompts = append(receivedPrompts, lastUser)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if cur == 1 {
+			close(turn1Entered)
+			select {
+			case <-holdTurn1:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": fmt.Sprintf("完成第%d轮", cur)}}},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", payload)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer mockSSE.Close()
+
+	cfg, _ := st.LoadSettings(ctx)
+	cfg.CloudAIProtocol = "openai"
+	cfg.CloudAIBaseURL = mockSSE.URL + "/v1"
+	cfg.CloudAIAPIKey = "sk-queue-test"
+	cfg.CloudAIModel = "gpt-4o-mini"
+	_ = st.SaveSettings(ctx, cfg)
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(string, any) {})
+
+	refs := sched.SearchChatRefs(ctx, "", 20)
+	var sawHexTask, sawWtfpTask bool
+	for _, rf := range refs {
+		if rf.ID == "tsk_hex" {
+			sawHexTask = true
+			if strings.Contains(rf.Label, "6b214ee4") {
+				t.Fatalf("raw 24-char Dida hex ID leaked into @ref label: %q", rf.Label)
+			}
+			if !strings.Contains(rf.Sub, "已搁置") || strings.Contains(rf.Sub, "shelved") {
+				t.Fatalf("expected Chinese status in @ref sub, got %q", rf.Sub)
+			}
+		}
+		if rf.ID == "tsk_wtfp" {
+			sawWtfpTask = true
+			if !strings.HasPrefix(rf.Label, "WTFP-1886 ") {
+				t.Fatalf("expected WTFP-1886 preserved in @ref label, got %q", rf.Label)
+			}
+			if !strings.Contains(rf.Sub, "待验收") || strings.Contains(rf.Sub, "review") {
+				t.Fatalf("expected Chinese status 待验收 in @ref sub, got %q", rf.Sub)
+			}
+		}
+	}
+	if !sawHexTask || !sawWtfpTask {
+		t.Fatalf("expected both seeded tasks in SearchChatRefs, got %+v", refs)
+	}
+
+	// Start turn 1 (will block on holdTurn1)
+	res1, err := sched.SendChatMessage(ctx, domain.SendChatMessageRequest{
+		Content:   "第一条问题",
+		StationID: domain.StationCloudAI,
+	})
+	if err != nil {
+		t.Fatalf("SendChatMessage turn 1: %v", err)
+	}
+	sess := res1["session"].(domain.ChatSession)
+	select {
+	case <-turn1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("turn 1 never started")
+	}
+
+	// Enqueue 3 messages while turn 1 is running
+	q1Res, err := sched.SendChatMessage(ctx, domain.SendChatMessageRequest{
+		SessionID: sess.ID, Content: "排队A", QueueMode: "queue", StationID: domain.StationCloudAI,
+	})
+	if err != nil || q1Res["queued"] != true {
+		t.Fatalf("expected q1 queued, got %+v err=%v", q1Res, err)
+	}
+	q1 := q1Res["queuedMessage"].(domain.ChatQueuedMessage)
+
+	q2Res, err := sched.SendChatMessage(ctx, domain.SendChatMessageRequest{
+		SessionID: sess.ID, Content: "排队B原稿", QueueMode: "queue", StationID: domain.StationCloudAI,
+	})
+	if err != nil || q2Res["queued"] != true {
+		t.Fatalf("expected q2 queued, got %+v err=%v", q2Res, err)
+	}
+	q2 := q2Res["queuedMessage"].(domain.ChatQueuedMessage)
+
+	q3Res, err := sched.SendChatMessage(ctx, domain.SendChatMessageRequest{
+		SessionID: sess.ID, Content: "排队C待删", QueueMode: "queue", StationID: domain.StationCloudAI,
+	})
+	if err != nil || q3Res["queued"] != true {
+		t.Fatalf("expected q3 queued, got %+v err=%v", q3Res, err)
+	}
+	q3 := q3Res["queuedMessage"].(domain.ChatQueuedMessage)
+
+	// Edit q2, remove q3, reorder [q2, q1]
+	if _, err := sched.UpdateChatQueuedMessage(ctx, sess.ID, q2.ID, "排队B已修改"); err != nil {
+		t.Fatalf("UpdateChatQueuedMessage: %v", err)
+	}
+	if _, err := sched.RemoveChatQueuedMessage(ctx, sess.ID, q3.ID); err != nil {
+		t.Fatalf("RemoveChatQueuedMessage: %v", err)
+	}
+	reorderedSess, err := sched.ReorderChatQueuedMessages(ctx, sess.ID, []string{q2.ID, q1.ID})
+	if err != nil || len(reorderedSess.QueuedMessages) != 2 || reorderedSess.QueuedMessages[0].ID != q2.ID || reorderedSess.QueuedMessages[0].Content != "排队B已修改" {
+		t.Fatalf("unexpected reordered queue: %+v err=%v", reorderedSess.QueuedMessages, err)
+	}
+
+	// Release turn 1 -> verify auto-drain processes q2 ("排队B已修改") then q1 ("排队A")!
+	close(holdTurn1)
+	deadline := time.Now().Add(6 * time.Second)
+	var finalDet *domain.ChatSessionDetail
+	for time.Now().Before(deadline) {
+		finalDet, _ = sched.GetChatSession(ctx, sess.ID)
+		if finalDet != nil && !finalDet.Running && len(finalDet.Session.QueuedMessages) == 0 && len(finalDet.Messages) == 6 {
+			break
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+	if finalDet == nil || len(finalDet.Messages) != 6 || len(finalDet.Session.QueuedMessages) != 0 {
+		t.Fatalf("expected 6 messages (3 turns) and empty queue after auto-drain, got msgs=%d queue=%d running=%v",
+			len(finalDet.Messages), len(finalDet.Session.QueuedMessages), finalDet.Running)
+	}
+	if finalDet.Messages[2].Content != "排队B已修改" || finalDet.Messages[4].Content != "排队A" {
+		t.Fatalf("unexpected auto-drain order: msg2=%q msg4=%q", finalDet.Messages[2].Content, finalDet.Messages[4].Content)
+	}
+
+	// Verify SendChatQueuedMessageNow dispatches a queued item immediately
+	_, err = sched.SendChatMessage(ctx, domain.SendChatMessageRequest{
+		SessionID: sess.ID, Content: "插队立即发", QueueMode: "now", StationID: domain.StationCloudAI,
+	})
+	if err != nil {
+		t.Fatalf("SendChatMessage now: %v", err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		finalDet, _ = sched.GetChatSession(ctx, sess.ID)
+		if finalDet != nil && !finalDet.Running && len(finalDet.Messages) == 8 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if finalDet == nil || len(finalDet.Messages) != 8 {
+		t.Fatalf("expected 8 messages after immediate send, got %d", len(finalDet.Messages))
+	}
+}

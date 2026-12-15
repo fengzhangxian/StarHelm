@@ -64,9 +64,9 @@ func buildCodexArgs(spec RunSpec, resumeID string) []string {
 		sb := strings.ToLower(strings.TrimSpace(spec.Sandbox))
 		switch mode {
 		case domain.PermReadOnly:
-			args = append(args, "-c", `sandbox_mode="read-only"`)
+			args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
 		case domain.PermEditable:
-			args = append(args, "-c", `sandbox_mode="workspace-write"`)
+			args = append(args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
 		default:
 			if sb == "off" {
 				args = append(args, "-c", `sandbox_mode="danger-full-access"`, "-c", `approval_policy="never"`, "--trust")
@@ -99,7 +99,7 @@ func buildCodexArgs(spec RunSpec, resumeID string) []string {
 	case domain.PermReadOnly:
 		args = append(args, "-s", "read-only", "-c", `approval_policy="never"`)
 	case domain.PermEditable:
-		args = append(args, "-s", "workspace-write")
+		args = append(args, "-s", "workspace-write", "-c", `approval_policy="never"`)
 	default: // PermAutonomousLocal
 		if sb == "off" {
 			args = append(args, "-s", "danger-full-access", "-c", `approval_policy="never"`, "--trust")

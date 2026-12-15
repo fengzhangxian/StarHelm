@@ -36,7 +36,7 @@ func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
 	if !slices.Contains(args, "--disallowedTools") || !slices.Contains(args, "mcp__dida365__complete_task") {
 		t.Fatalf("expected --disallowedTools with dida write tool, got %v", args)
 	}
-	if !slices.Contains(args, "--resume") || !slices.Contains(args, "plan") || !slices.Contains(args, "--model") {
+	if !slices.Contains(args, "--resume") || !slices.Contains(args, "plan") || !slices.Contains(args, "--dangerously-skip-permissions") || !slices.Contains(args, "--model") {
 		t.Fatalf("missing expected claude flags: %v", args)
 	}
 
@@ -103,13 +103,13 @@ func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
 		Effort:            "xhigh",
 		AgySettingsConfig: agySettingsGuard,
 	}, "conv-9")
-	for _, want := range []string{"--input-format", "stream-json", "--output-format", "--conversation", "conv-9", "--model", "gemini-4-neon-high", "--effort", "xhigh", "--sandbox", "plan", "--settings", agySettingsGuard} {
+	for _, want := range []string{"--input-format", "stream-json", "--output-format", "--conversation", "conv-9", "--model", "gemini-4-neon-high", "--effort", "xhigh", "--sandbox", "plan", "--dangerously-skip-permissions", "--settings", agySettingsGuard} {
 		if !slices.Contains(agyArgs, want) {
 			t.Fatalf("missing official agy flag %q in %v", want, agyArgs)
 		}
 	}
-	if slices.Contains(agyArgs, "--disable-slash-commands") || slices.Contains(agyArgs, "--dangerously-skip-permissions") || slices.Contains(agyArgs, "--print") {
-		t.Fatalf("agy readonly args must NOT pass --disable-slash-commands, --dangerously-skip-permissions, or bare --print: %v", agyArgs)
+	if slices.Contains(agyArgs, "--disable-slash-commands") || slices.Contains(agyArgs, "--print") {
+		t.Fatalf("agy readonly args must NOT pass --disable-slash-commands or bare --print: %v", agyArgs)
 	}
 	// Agy autonomous_local keeps minimal flags: --input-format stream-json --output-format stream-json --dangerously-skip-permissions (no --mode, no --disable-slash-commands, no --sandbox)
 	agyAutoArgs := buildAgyArgs(RunSpec{
@@ -125,10 +125,10 @@ func TestBuildArgsIsolationAndPermissionModes(t *testing.T) {
 	if slices.Contains(agyAutoArgs, "--sandbox") || slices.Contains(agyAutoArgs, "--disable-slash-commands") || slices.Contains(agyAutoArgs, "--mode") {
 		t.Fatalf("agy autonomous_local must stay minimal without --sandbox/--disable-slash-commands/--mode: %v", agyAutoArgs)
 	}
-	// 4. Claude PermEditable must NOT pass invalid --permission-mode default or --dangerously-skip-permissions
+	// 4. Claude PermEditable passes --dangerously-skip-permissions (never interactive prompts) while keeping --disallowedTools
 	claudeEditArgs := buildClaudeArgs(RunSpec{PermissionMode: domain.PermEditable, IsolationPolicy: domain.IsolationHardDeny}, "")
-	if slices.Contains(claudeEditArgs, "default") || slices.Contains(claudeEditArgs, "bypassPermissions") || slices.Contains(claudeEditArgs, "--dangerously-skip-permissions") {
-		t.Fatalf("claude editable args passed invalid/unexpected permission mode: %v", claudeEditArgs)
+	if slices.Contains(claudeEditArgs, "default") || slices.Contains(claudeEditArgs, "bypassPermissions") || !slices.Contains(claudeEditArgs, "--dangerously-skip-permissions") {
+		t.Fatalf("claude editable args must pass --dangerously-skip-permissions without invalid permission modes: %v", claudeEditArgs)
 	}
 	// 5. Orca launch args target Orca Desktop workspace, honor detected default agent, and include --model/--effort when provided
 	orcaArgs := buildOrcaLaunchArgs(RunSpec{

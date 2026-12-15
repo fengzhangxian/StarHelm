@@ -33,21 +33,27 @@ func TestEnrichOrcaResumeCommand(t *testing.T) {
 			want: `claude --dangerously-skip-permissions --resume "abc-123"`,
 		},
 		{
-			name: "claude readonly uses plan mode",
+			name: "claude readonly uses plan mode with skip permissions",
 			raw:  `claude --resume "abc-123"`,
 			mode: domain.PermReadOnly,
-			want: `claude --permission-mode plan --resume "abc-123"`,
+			want: `claude --permission-mode plan --dangerously-skip-permissions --resume "abc-123"`,
 		},
 		{
-			name: "claude editable uses acceptEdits",
+			name: "claude editable uses skip permissions",
 			raw:  `claude --resume "abc-123"`,
 			mode: domain.PermEditable,
-			want: `claude --permission-mode acceptEdits --resume "abc-123"`,
+			want: `claude --dangerously-skip-permissions --resume "abc-123"`,
 		},
 		{
 			name: "agy autonomous_local injects skip permissions",
 			raw:  `agy --conversation "conv-1"`,
 			mode: domain.PermAutonomousLocal,
+			want: `agy --dangerously-skip-permissions --conversation "conv-1"`,
+		},
+		{
+			name: "agy editable injects skip permissions",
+			raw:  `agy --conversation "conv-1"`,
+			mode: domain.PermEditable,
 			want: `agy --dangerously-skip-permissions --conversation "conv-1"`,
 		},
 		{
@@ -57,10 +63,10 @@ func TestEnrichOrcaResumeCommand(t *testing.T) {
 			want: `codex resume -a never -s workspace-write "019d3e11-1234"`,
 		},
 		{
-			name: "codex resume readonly injects -s read-only",
+			name: "codex resume readonly injects -a never -s read-only",
 			raw:  `codex resume "019d3e11-1234"`,
 			mode: domain.PermReadOnly,
-			want: `codex resume -s read-only "019d3e11-1234"`,
+			want: `codex resume -a never -s read-only "019d3e11-1234"`,
 		},
 		{
 			name: "codex resume preserves existing approval policy",
@@ -75,10 +81,10 @@ func TestEnrichOrcaResumeCommand(t *testing.T) {
 			want: `cursor-agent --force --approve-mcps --trust --resume "cur-99"`,
 		},
 		{
-			name: "agy readonly uses --mode plan (not --permission-mode)",
+			name: "agy readonly uses --mode plan with skip permissions",
 			raw:  `agy --conversation "conv-1"`,
 			mode: domain.PermReadOnly,
-			want: `agy --mode plan --conversation "conv-1"`,
+			want: `agy --mode plan --dangerously-skip-permissions --conversation "conv-1"`,
 		},
 		{
 			name: "codex resume with -a never still injects missing -s workspace-write",
@@ -99,22 +105,22 @@ func TestEnrichOrcaResumeCommand(t *testing.T) {
 			want: `claude --dangerously-skip-permissions --resume "xyz-7"`,
 		},
 		{
-			name: "claude downgrade from autonomous to readonly strips skip-permissions",
+			name: "claude downgrade from autonomous to readonly keeps skip-permissions and adds plan",
 			raw:  `claude --dangerously-skip-permissions --resume "abc-123"`,
 			mode: domain.PermReadOnly,
-			want: `claude --permission-mode plan --resume "abc-123"`,
+			want: `claude --permission-mode plan --dangerously-skip-permissions --resume "abc-123"`,
 		},
 		{
-			name: "codex downgrade from autonomous to readonly strips -a/-s and sets read-only",
+			name: "codex downgrade from autonomous to readonly sets -a never -s read-only",
 			raw:  `codex resume -a never -s workspace-write "019d3e11-1234"`,
 			mode: domain.PermReadOnly,
-			want: `codex resume -s read-only "019d3e11-1234"`,
+			want: `codex resume -a never -s read-only "019d3e11-1234"`,
 		},
 		{
-			name: "claude downgrade from acceptEdits to readonly replaces permission-mode",
+			name: "claude downgrade from acceptEdits to readonly replaces permission-mode and adds skip-permissions",
 			raw:  `claude --permission-mode acceptEdits --resume "abc-123"`,
 			mode: domain.PermReadOnly,
-			want: `claude --permission-mode plan --resume "abc-123"`,
+			want: `claude --permission-mode plan --dangerously-skip-permissions --resume "abc-123"`,
 		},
 		{
 			name: "claude upgrade from readonly plan to autonomous replaces permission-mode",
@@ -123,10 +129,10 @@ func TestEnrichOrcaResumeCommand(t *testing.T) {
 			want: `claude --dangerously-skip-permissions --resume "abc-123"`,
 		},
 		{
-			name: "agy downgrade from autonomous to readonly strips skip-permissions",
+			name: "agy downgrade from autonomous to readonly keeps skip-permissions and adds --mode plan",
 			raw:  `agy --dangerously-skip-permissions --conversation "conv-1"`,
 			mode: domain.PermReadOnly,
-			want: `agy --mode plan --conversation "conv-1"`,
+			want: `agy --mode plan --dangerously-skip-permissions --conversation "conv-1"`,
 		},
 	}
 	for _, tc := range cases {
@@ -145,8 +151,8 @@ func TestEnrichOrcaResumeCommand(t *testing.T) {
 	if gotOff := EnrichOrcaResumeCommandWithSandbox(`codex resume -a never -s workspace-write "019d3e11-1234"`, domain.PermAutonomousLocal, "off"); gotOff != `codex resume -s danger-full-access -a never "019d3e11-1234"` {
 		t.Fatalf("sandbox=off override codex resume = %q", gotOff)
 	}
-	// Quoted flags + -c overrides + upgrade from read-only + Cursor --approve-mcps downgrade
-	if got := EnrichOrcaResumeCommandWithSandbox(`claude '--dangerously-skip-permissions' --resume "abc-123"`, domain.PermReadOnly, ""); got != `claude --permission-mode plan --resume "abc-123"` {
+	// Quoted flags + -c overrides + upgrade from read-only + Cursor --approve-mcps retention
+	if got := EnrichOrcaResumeCommandWithSandbox(`claude '--dangerously-skip-permissions' --resume "abc-123"`, domain.PermReadOnly, ""); got != `claude --permission-mode plan '--dangerously-skip-permissions' --resume "abc-123"` {
 		t.Fatalf("quoted claude flag downgrade = %q", got)
 	}
 	if got := EnrichOrcaResumeCommandWithSandbox(`codex resume -s read-only -c approval_policy=on-request "019d3e11-1234"`, domain.PermAutonomousLocal, "on"); got != `codex resume -a never -s workspace-write "019d3e11-1234"` {
@@ -155,11 +161,11 @@ func TestEnrichOrcaResumeCommand(t *testing.T) {
 	if got := EnrichOrcaResumeCommandWithSandbox(`codex resume --full-auto "019d3e11-1234"`, domain.PermAutonomousLocal, "off"); got != `codex resume -a never -s danger-full-access "019d3e11-1234"` {
 		t.Fatalf("codex --full-auto with sandbox=off = %q", got)
 	}
-	if got := EnrichOrcaResumeCommandWithSandbox(`codex resume -c sandbox_mode=danger-full-access "019d3e11-1234"`, domain.PermReadOnly, ""); got != `codex resume -s read-only "019d3e11-1234"` {
+	if got := EnrichOrcaResumeCommandWithSandbox(`codex resume -c sandbox_mode=danger-full-access "019d3e11-1234"`, domain.PermReadOnly, ""); got != `codex resume -a never -s read-only "019d3e11-1234"` {
 		t.Fatalf("codex -c sandbox_mode downgrade = %q", got)
 	}
-	if got := EnrichOrcaResumeCommandWithSandbox(`cursor-agent --yolo --approve-mcps --resume "cur-1"`, domain.PermReadOnly, ""); got != `cursor-agent --mode ask --resume "cur-1"` {
-		t.Fatalf("cursor-agent --approve-mcps downgrade = %q", got)
+	if got := EnrichOrcaResumeCommandWithSandbox(`cursor-agent --yolo --approve-mcps --resume "cur-1"`, domain.PermReadOnly, ""); got != `cursor-agent --mode ask --trust --approve-mcps --resume "cur-1"` {
+		t.Fatalf("cursor-agent --approve-mcps readonly = %q", got)
 	}
 }
 

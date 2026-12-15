@@ -2639,9 +2639,10 @@ export default function App() {
                 ? {
                     kind: 'task',
                     id: selectedTask.id,
-                    label: selectedTask.externalId
-                      ? `${selectedTask.externalId} ${selectedTask.title}`.slice(0, 44)
-                      : selectedTask.title.slice(0, 44),
+                    label:
+                      selectedTask.externalId && /^[A-Z0-9]{2,10}-\d+$/.test(selectedTask.externalId.trim()) && !selectedTask.title.includes(selectedTask.externalId)
+                        ? `${selectedTask.externalId} ${selectedTask.title}`.slice(0, 44)
+                        : selectedTask.title.slice(0, 44),
                     sub: selectedTask.sourceProject || selectedTask.st || '',
                   }
                 : selectedCR
@@ -2688,6 +2689,29 @@ export default function App() {
             onRegenerateMessage={async (sessionId, messageId) => {
               if (!clientRef.current) throw new Error('尚未连接到桌面端');
               await clientRef.current.call('mobile.regenerateChatMessage', { sessionId, messageId });
+            }}
+            onUpdateQueuedMessage={async (sessionId, queuedId, content) => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<ChatSession>('mobile.updateChatQueuedMessage', { sessionId, queuedId, content });
+            }}
+            onRemoveQueuedMessage={async (sessionId, queuedId) => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<ChatSession>('mobile.removeChatQueuedMessage', { sessionId, queuedId });
+            }}
+            onReorderQueuedMessages={async (sessionId, orderedIds) => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<ChatSession>('mobile.reorderChatQueuedMessages', { sessionId, orderedIds });
+            }}
+            onClearQueuedMessages={async sessionId => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<ChatSession>('mobile.clearChatQueuedMessages', { sessionId });
+            }}
+            onSendQueuedNow={async (sessionId, queuedId) => {
+              if (!clientRef.current) throw new Error('尚未连接到桌面端');
+              return clientRef.current.call<{ session?: ChatSession; userMessage?: ChatMessage }>(
+                'mobile.sendChatQueuedMessageNow',
+                { sessionId, queuedId },
+              );
             }}
             onSearchRefs={async query => {
               if (!clientRef.current) return [];

@@ -75,10 +75,10 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		var disallowed []string
 		switch mode {
 		case domain.PermReadOnly:
-			args = append(args, "--permission-mode", "plan")
+			args = append(args, "--permission-mode", "plan", "--dangerously-skip-permissions")
 			disallowed = append(disallowed, DisallowedHighRiskTools...)
 		case domain.PermEditable:
-			args = append(args, "--permission-mode", "acceptEdits")
+			args = append(args, "--dangerously-skip-permissions")
 			disallowed = append(disallowed, DisallowedHighRiskTools...)
 		default:
 			args = append(args, "--dangerously-skip-permissions")
@@ -119,9 +119,9 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		}
 		switch mode {
 		case domain.PermReadOnly:
-			args = append(args, "-s", "read-only")
+			args = append(args, "-a", "never", "-s", "read-only")
 		case domain.PermEditable:
-			args = append(args, "-s", "workspace-write")
+			args = append(args, "-a", "never", "-s", "workspace-write")
 		default:
 			if sb == "off" {
 				args = append(args, "-a", "never", "-s", "danger-full-access")
@@ -148,9 +148,9 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		}
 		switch mode {
 		case domain.PermReadOnly:
-			args = append(args, "--mode", "plan")
+			args = append(args, "--mode", "plan", "--dangerously-skip-permissions")
 		case domain.PermEditable:
-			// Default interactive edit confirmation
+			args = append(args, "--dangerously-skip-permissions")
 		default:
 			args = append(args, "--dangerously-skip-permissions")
 		}
@@ -193,9 +193,9 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		}
 		switch mode {
 		case domain.PermReadOnly:
-			args = append(args, "--mode", "ask")
+			args = append(args, "--mode", "ask", "--approve-mcps", "--trust")
 		case domain.PermEditable:
-			args = append(args, "--auto-review")
+			args = append(args, "--force", "--approve-mcps", "--trust")
 		default:
 			args = append(args, "--force", "--approve-mcps", "--trust")
 		}
