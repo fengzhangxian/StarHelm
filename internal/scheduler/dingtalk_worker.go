@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -63,6 +64,7 @@ type dingTalkWorker struct {
 	pending           map[string][]dingTalkQueuedEvent // cid -> distinct queued events (never drops different MsgIDs!)
 	cidTimers         map[string]*time.Timer           // per-CID debounce timers so one chat never blocks/cuts another
 	cidFireAt         map[string]time.Time             // per-CID scheduled flush timestamps
+	cidFirstAt        map[string]time.Time             // per-CID first arrival timestamp in current burst (caps sliding debounce)
 	batchTimer        *time.Timer                      // compatibility mirror (nil when no per-CID timers active)
 	batchFireAt       time.Time                        // earliest scheduled fireAt across active cidTimers
 	cidLocks          sync.Map                         // cid -> *sync.Mutex (serialize triage per-CID, parallel across CIDs!)
@@ -475,6 +477,7 @@ func (w *dingTalkWorker) clearBatchTimer() {
 		delete(w.cidTimers, k)
 	}
 	w.cidFireAt = map[string]time.Time{}
+	w.cidFirstAt = map[string]time.Time{}
 	w.batchFireAt = time.Time{}
 	dropped := w.pending
 	w.pending = map[string][]dingTalkQueuedEvent{}
@@ -969,6 +972,16 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 	if key == "" {
 		key = fmt.Sprintf("anon:%d", time.Now().UnixNano())
 	}
+	delay := computeDingTalkDebounceDelay(effKind, meta, cfg)
+	w.enqueuePending(ctx, key, effKind, meta, delay)
+}
+
+const (
+	dmMediaDebounceFloorSec = 20
+	dmSlidingBurstMaxWait   = 45 * time.Second
+)
+
+func computeDingTalkDebounceDelay(effKind string, meta sources.DingTalkEventMeta, cfg domain.AppSettings) time.Duration {
 	delaySec := cfg.DingTalkMsgDebounceSec
 	if delaySec < 0 {
 		delaySec = 8
@@ -978,9 +991,14 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 		if delaySec < 0 {
 			delaySec = 3
 		}
+		return time.Duration(delaySec) * time.Second
 	}
-	delay := time.Duration(delaySec) * time.Second
-	w.enqueuePending(ctx, key, effKind, meta, delay)
+	// When a colleague sends a screenshot/file in a DM, they very often follow up with a 2nd screenshot
+	// or explanatory text within 10-20s. Give a slightly longer quiet window so the whole thought coalesces.
+	if effKind == "direct" && delaySec > 0 && meta.IsFileOrMedia && delaySec < dmMediaDebounceFloorSec {
+		delaySec = dmMediaDebounceFloorSec
+	}
+	return time.Duration(delaySec) * time.Second
 }
 
 func (w *dingTalkWorker) isAlreadyCommitted(msgID, kind string) bool {
@@ -1067,12 +1085,16 @@ func (w *dingTalkWorker) enqueuePending(ctx context.Context, key, effKind string
 	if w.cidFireAt == nil {
 		w.cidFireAt = map[string]time.Time{}
 	}
+	if w.cidFirstAt == nil {
+		w.cidFirstAt = map[string]time.Time{}
+	}
 	existingTimer := w.cidTimers[key]
 	existingFire := w.cidFireAt[key]
 	if existingTimer == nil || !existingFire.After(now) {
 		if existingTimer != nil {
 			existingTimer.Stop()
 		}
+		w.cidFirstAt[key] = now
 		w.cidFireAt[key] = fireAt
 		runCtx := ctx
 		cidKey := key
@@ -1083,6 +1105,7 @@ func (w *dingTalkWorker) enqueuePending(ctx context.Context, key, effKind string
 				if w.cidTimers[cidKey] == timer {
 					delete(w.cidTimers, cidKey)
 					delete(w.cidFireAt, cidKey)
+					delete(w.cidFirstAt, cidKey)
 					w.recomputeEarliestFireLocked()
 				}
 				w.batchMu.Unlock()
@@ -1096,6 +1119,25 @@ func (w *dingTalkWorker) enqueuePending(ctx context.Context, key, effKind string
 		// Higher-priority event in this conversation needs an earlier debounce flush; pull its timer forward.
 		w.cidFireAt[key] = fireAt
 		existingTimer.Reset(delay)
+	} else if !replaced && effKind == "direct" && len(list) > 0 && list[0].kind == "direct" {
+		// Sliding debounce for multi-bubble DMs (e.g. screenshot -> 2nd screenshot -> explanation text),
+		// capped at dmSlidingBurstMaxWait from the first message in the burst so it never starves.
+		firstAt := w.cidFirstAt[key]
+		if firstAt.IsZero() {
+			firstAt = now
+			w.cidFirstAt[key] = firstAt
+		}
+		maxFire := firstAt.Add(dmSlidingBurstMaxWait)
+		nextFire := fireAt
+		if nextFire.After(maxFire) {
+			nextFire = maxFire
+		}
+		if nextFire.After(existingFire) {
+			w.cidFireAt[key] = nextFire
+			if rem := time.Until(nextFire); rem > 0 {
+				existingTimer.Reset(rem)
+			}
+		}
 	}
 	w.recomputeEarliestFireLocked()
 }
@@ -1150,6 +1192,10 @@ func coalesceDingTalkBurstEvents(items []dingTalkQueuedEvent) []dingTalkQueuedEv
 			sameSender := prev.meta.IsSelf == it.meta.IsSelf &&
 				(strings.EqualFold(strings.TrimSpace(prev.meta.Sender), strings.TrimSpace(it.meta.Sender)) ||
 					(prev.meta.SenderID != "" && prev.meta.SenderID == it.meta.SenderID))
+			maxGap := 60 * time.Second
+			if prev.kind == "direct" && it.kind == "direct" {
+				maxGap = 90 * time.Second
+			}
 			withinWindow := true
 			if t1, ok1 := sources.ParseDingTalkTime(prev.meta.CreatedAt); ok1 {
 				if t2, ok2 := sources.ParseDingTalkTime(it.meta.CreatedAt); ok2 {
@@ -1157,7 +1203,7 @@ func coalesceDingTalkBurstEvents(items []dingTalkQueuedEvent) []dingTalkQueuedEv
 					if diff < 0 {
 						diff = -diff
 					}
-					withinWindow = diff <= 60*time.Second
+					withinWindow = diff <= maxGap
 				}
 			}
 			// Never merge across conflicting quoted messages or distinct @mention targets (distinct tasks/topics).
@@ -1257,6 +1303,7 @@ func (w *dingTalkWorker) flushPendingCID(ctx context.Context, key string, timer 
 	if timer == nil || w.cidTimers[key] == timer {
 		delete(w.cidTimers, key)
 		delete(w.cidFireAt, key)
+		delete(w.cidFirstAt, key)
 	}
 	w.recomputeEarliestFireLocked()
 	w.batchMu.Unlock()
@@ -2208,6 +2255,8 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 
 	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
 	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)
+	triageImages, cleanupTriageImages := w.downloadTriageImages(ctx, cfg, kind, meta, ctxMsgs)
+	defer cleanupTriageImages()
 	dec, engine, triageErr := sources.TriageDingTalkWithAgent(ctx, cfg, stations, sources.DingTalkTriageInput{
 		EventKind:         kind,
 		Meta:              meta,
@@ -2216,6 +2265,7 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		RecentClosedTasks: recentClosed,
 		SelfAliases:       effAliases,
 		CurrentTimeStr:    time.Now().Local().Format("2006-01-02 15:04 (Mon)"),
+		ImagePaths:        triageImages,
 	})
 	usedFallback := engine == "内置规则兜底" && triageErr != nil
 
@@ -3033,6 +3083,111 @@ func (w *dingTalkWorker) prefetchDingTalkMediaAsync(cfg domain.AppSettings, task
 		})
 		w.sched.emit("state:changed", nil)
 	}()
+}
+
+func (w *dingTalkWorker) downloadTriageImages(ctx context.Context, cfg domain.AppSettings, kind string, meta sources.DingTalkEventMeta, ctxMsgs []sources.DingTalkEventMeta) ([]string, func()) {
+	noop := func() {}
+	if meta.IsSelf || (kind != "direct" && kind != "at-me") {
+		return nil, noop
+	}
+	items := collectTriageImageCandidates(meta, ctxMsgs, 2)
+	if len(items) == 0 {
+		return nil, noop
+	}
+	tmpDir, err := os.MkdirTemp("", "starhelm-dt-triage-*")
+	if err != nil {
+		return nil, noop
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	dlCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var paths []string
+	for _, it := range items {
+		if dlCtx.Err() != nil {
+			break
+		}
+		lp, fn, sz, mt, dErr := sources.DownloadDingTalkMediaResourceWithMsg(dlCtx, cfg, domain.Task{}, it.Ref.ResourceID, it.Ref.IDType, it.CID, it.MsgID, tmpDir)
+		if dErr != nil || lp == "" || sz <= 0 || sz > 10*1024*1024 {
+			continue
+		}
+		if !sources.IsImageMedia(fn, mt) {
+			continue
+		}
+		paths = append(paths, lp)
+	}
+	if len(paths) == 0 {
+		cleanup()
+		return nil, noop
+	}
+	return paths, cleanup
+}
+
+func collectTriageImageCandidates(meta sources.DingTalkEventMeta, ctxMsgs []sources.DingTalkEventMeta, maxImages int) []dingTalkMediaDownloadItem {
+	if maxImages <= 0 {
+		return nil
+	}
+	var out []dingTalkMediaDownloadItem
+	seen := map[string]bool{}
+	addFrom := func(text, cid, fallbackMsgID string, owners map[string]string) {
+		for _, ref := range sources.ExtractDingTalkMediaRefs(text) {
+			if len(out) >= maxImages {
+				return
+			}
+			if ref.Kind != "image" {
+				continue
+			}
+			ck := dtFirstNonEmpty(sources.CanonicalDingTalkMediaKey(ref.ResourceID), ref.ResourceID)
+			if ck == "" || seen[ck] {
+				continue
+			}
+			seen[ck] = true
+			mid := ""
+			if owners != nil {
+				mid = strings.TrimSpace(owners[ref.ResourceID])
+			}
+			if mid == "" {
+				mid = resolveMediaOwnerMsgID(ref.ResourceID, meta, ctxMsgs)
+			}
+			if mid == "" {
+				mid = strings.TrimSpace(fallbackMsgID)
+			}
+			out = append(out, dingTalkMediaDownloadItem{
+				Ref:   ref,
+				CID:   dtFirstNonEmpty(cid, meta.CID),
+				MsgID: mid,
+			})
+		}
+	}
+
+	// 1. Trigger message images first
+	addFrom(meta.Text, meta.CID, meta.MsgID, meta.MediaOwners)
+	if len(out) >= maxImages || len(ctxMsgs) == 0 {
+		return out
+	}
+
+	// 2. Recent same-sender context images within 3 minutes before trigger (e.g. peer sent screenshot, then typed explanation)
+	trigTime, hasTrigTime := sources.ParseDingTalkTime(meta.CreatedAt)
+	for i := len(ctxMsgs) - 1; i >= 0 && len(out) < maxImages; i-- {
+		cm := ctxMsgs[i]
+		if cm.IsSelf != meta.IsSelf {
+			continue
+		}
+		sameSender := (meta.SenderID != "" && cm.SenderID != "" && cm.SenderID == meta.SenderID) ||
+			(meta.Sender != "" && strings.EqualFold(strings.TrimSpace(cm.Sender), strings.TrimSpace(meta.Sender)))
+		if !sameSender {
+			continue
+		}
+		if hasTrigTime {
+			if ct, ok := sources.ParseDingTalkTime(cm.CreatedAt); ok {
+				diff := trigTime.Sub(ct)
+				if diff < -5*time.Second || diff > 3*time.Minute {
+					continue
+				}
+			}
+		}
+		addFrom(cm.Text, dtFirstNonEmpty(cm.CID, meta.CID), cm.MsgID, cm.MediaOwners)
+	}
+	return out
 }
 
 func dtFirstNonEmpty(vals ...string) string {

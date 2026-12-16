@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -73,6 +75,7 @@ type DingTalkTriageInput struct {
 	RecentClosedTasks []domain.Task
 	SelfAliases       []string
 	CurrentTimeStr    string
+	ImagePaths        []string // optional local image paths downloaded for multimodal triage (ephemeral temp files)
 }
 
 // DingTalkTriageDecision is the structured JSON verdict produced by the StarHelm AI agent.
@@ -194,6 +197,7 @@ func isActionableDMFallback(clean string, isFileOrMedia bool) bool {
 		"麻烦", "帮我", "帮看", "帮忙", "请看", "看下", "看一下", "查下", "查一下", "核实", "核对", "确认",
 		"排查", "修复", "改下", "改一下", "更新", "升级", "部署", "发布", "提测", "发包", "上线",
 		"报错", "异常", "故障", "失败", "超时", "不生效", "加载不出", "无法", "没有返回", "bug", "500", "504", "422",
+		"需求", "方案", "对齐", "调整", "下发",
 		"什么时候", "啥时候", "多久", "怎么", "咋", "哪个", "哪里", "能否", "能不能", "需要你", "给我", "发我", "提供",
 	} {
 		if strings.Contains(low, kw) {
@@ -1445,6 +1449,20 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 		b.WriteString("【引用原消息】" + truncate(in.Meta.QuotedText, 300) + "\n")
 	}
 
+	var validImgs []string
+	for _, p := range in.ImagePaths {
+		if p = strings.TrimSpace(p); p != "" {
+			validImgs = append(validImgs, p)
+		}
+	}
+	if len(validImgs) > 0 {
+		b.WriteString("\n【触发消息附图（已下载到本机，请优先看图后再判单）】\n")
+		for _, p := range validImgs {
+			b.WriteString("- " + p + "\n")
+		}
+		b.WriteString("提示：如果消息文字较简短或核心需求/方案/报错/沟通确认记录在截图中，请务必先调用 Read / read_file 工具查看上述图片内容再做判断，不要仅因文字简略或只看到图片占位符就误判 skip。\n")
+	}
+
 	if len(in.ContextMsgs) > 0 {
 		asc := preparePromptContextWindow(in.ContextMsgs)
 		b.WriteString("\n【最近会话上下文（按时间旧到新，C1..Cn 为编号）】\n")
@@ -1498,7 +1516,8 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 【判定规则】
 1. 建新待办（action="create"）须同时满足：① 明确要求本人做具体动作（排查/修复/确认/评估/部署/提供/跟进等）或发来需要本人处理的异常/报错/文件/截图；② 目前没人接手且需要本人处理；③ 上下文中尚未做完/未给最终答复。
 2. 私聊（触发类型为 direct）从严防噪与防重复规则：
-   - 私聊里大量消息是日常附和、感叹、背景铺垫或对方自己要做的事（例如“对呀，很慢，也更消耗 token”“我知道哈，没事，先看看接口咋用的，我再看看怎么处理哈”“我先看看”“因为之前在测试环境嘛”“ok/好的/收到/谢谢”）。只要没有明确要求**本人**执行具体动作或回答具体问题，一律 action="skip"，绝不建单！
+   - 私聊里大量消息是日常附和、感叹、背景铺垫或对方自己要做的事（例如“对呀，很慢，也更消耗 token”“我知道哈，没事，先看看接口咋用的，我再看看怎么处理哈”“我先看看”“因为之前在测试环境嘛”“ok/好的/收到/谢谢”）。只要没有明确要求**本人**执行具体动作、回复拍板或回答具体问题，一律 action="skip"，绝不建单！
+   - **私聊中的“需求/方案同步与征求确认”必须建单**：当同事在私聊中点名找本人（如称呼“冯工”），发来需求/工单/方案截图或具体改动结论（如“这个需求跟 XX 确认了一下……我理解直接本地下发就好了”“打算按这个方案改”），且上下文中本人尚未回复表态时，即使消息里没有问号或“麻烦确认/请看下”等显式动作词，本质上也是在等本人**确认拍板、评估影响或跟进落单**，必须判为 action="create"（标题写清具体需求与要确认的结论），严禁误判为纯知会 skip！
    - **禁止由纯确认语反推建单**：像“ok / 好的 / 收到 / 嗯 / 我先看看 / 没事”这类纯回应，绝不可拿上文反推出一条新待办（仅当它明确表示某条已有未完成待办已完结时选 complete，否则一律 skip）。
    - **严格按同一具体事项合并**：只有当消息与【该会话当前未完成待办】中的某一条属于**同一个具体问题/同一个具体需求/同一个工单**的直接补充或追问时，才选 action="progress" 并填入该条 targetTaskId。同一系统/同一产品/同一模块下的**不同故障或不同需求**，必须独立建单（create）或跳过（skip），**严禁**把不相关的报错/排查/需求硬塞进另一条待办的进展！
    - 若话题与【近期已完结待办】一致且仅是收尾致谢/随口讨论，选 skip；只有对方明确提出新的后续动作或重新报障时才建新单。
@@ -1524,7 +1543,7 @@ func TriageDingTalkWithAgent(ctx context.Context, cfg domain.AppSettings, statio
 	prompt := BuildDingTalkTriagePrompt(in)
 	pref := strings.ToLower(strings.TrimSpace(cfg.DingTalkAgentStation))
 
-	raw, engine, err := runDingTalkTriageEngine(ctx, cfg, stations, pref, prompt)
+	raw, engine, err := runDingTalkTriageEngine(ctx, cfg, stations, pref, prompt, in.ImagePaths)
 	if err == nil && strings.TrimSpace(raw) != "" {
 		dec, parseErr := parseDingTalkTriageJSON(raw)
 		if parseErr == nil {
@@ -1537,8 +1556,8 @@ func TriageDingTalkWithAgent(ctx context.Context, cfg domain.AppSettings, statio
 	return EnforceDingTalkTriageGuard(in, fallbackDingTalkTriage(in), cfg), "内置规则兜底", err
 }
 
-func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, pref, prompt string) (string, string, error) {
-	return RunUnifiedHelperAI(ctx, cfg, stations, HelperAIOptions{
+func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, stations []domain.StationProbe, pref, prompt string, imagePaths []string) (string, string, error) {
+	opts := HelperAIOptions{
 		PreferredEngine:  pref,
 		SystemPrompt:     "你是星舵任务研判引擎，只输出单个合法 JSON 对象，不要输出 Markdown 代码块或任何解释文字。",
 		UserPrompt:       prompt,
@@ -1546,7 +1565,32 @@ func runDingTalkTriageEngine(ctx context.Context, cfg domain.AppSettings, statio
 		Timeout:          25 * time.Second,
 		MaxCandidates:    2,
 		BackgroundBudget: true,
-	})
+	}
+	var validImgs []string
+	var addDirs []string
+	seenDir := map[string]bool{}
+	for _, p := range imagePaths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			validImgs = append(validImgs, p)
+			dir := filepath.Dir(p)
+			dirKey := strings.ToLower(dir)
+			if dir != "" && !seenDir[dirKey] {
+				seenDir[dirKey] = true
+				addDirs = append(addDirs, dir)
+			}
+		}
+	}
+	if len(validImgs) > 0 {
+		opts.ImagePaths = validImgs
+		opts.AddDirs = addDirs
+		opts.AllowReadOnlyTools = true
+		opts.Timeout = 40 * time.Second
+	}
+	return RunUnifiedHelperAI(ctx, cfg, stations, opts)
 }
 
 func extractBalancedJSONObject(b []byte) []byte {

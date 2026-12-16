@@ -268,3 +268,34 @@ func TestDingTalkNoteSimilarityDetectsRephrasesWithoutFalsePositives(t *testing.
 		t.Fatalf("expected distinct progress update similarity < 0.58, got %.3f", sim)
 	}
 }
+
+func TestBuildDingTalkTriagePromptIncludesImagesAndDMSchemeRule(t *testing.T) {
+	prompt := BuildDingTalkTriagePrompt(DingTalkTriageInput{
+		EventKind: "direct",
+		Meta: DingTalkEventMeta{
+			CID:       "cid-owen",
+			Sender:    "Owen",
+			Text:      "[图片消息](mediaId=@lQLPJv_pHF80jm3NAofNBlqwiWqRu04QoyQK8SRhTKJBAA)冯工，这个需求跟碧琳确认了一下\n活动界面走随机本地下发",
+			CreatedAt: "2026-12-16 17:05:19",
+		},
+		SelfAliases: []string{"冯彰显", "黄芥子"},
+		ImagePaths:  []string{`C:\tmp\img1.png`, `C:\tmp\img2.png`},
+	})
+	if !strings.Contains(prompt, "【触发消息附图") || !strings.Contains(prompt, `C:\tmp\img1.png`) || !strings.Contains(prompt, "read_file") {
+		t.Fatalf("expected prompt to include downloaded image paths and read instructions, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "需求/方案同步与征求确认") {
+		t.Fatalf("expected prompt to include DM requirement/scheme sync guidance")
+	}
+	if !IsActionableDMFallback("冯工，这个需求跟碧琳确认了一下", false) {
+		t.Fatalf("expected DM requirement confirmation message to be actionable in fallback")
+	}
+	if !IsActionableDMFallback("我理解活动界面应该不涉及对后续用户操作及用户习惯的影响，直接本地下发就好了", false) {
+		t.Fatalf("expected DM delivery proposal message to be actionable in fallback")
+	}
+	for _, noise := range []string{"OK", "好的收到", "我知道哈，我先看看", "没事"} {
+		if IsActionableDMFallback(noise, false) {
+			t.Fatalf("expected casual DM %q NOT to trigger fallback todo", noise)
+		}
+	}
+}

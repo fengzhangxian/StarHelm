@@ -532,3 +532,96 @@ func TestDingTalkPass2GuardsCatchupAndDedup(t *testing.T) {
 		t.Fatalf("expected update 30 minutes later NOT to be suppressed by 15m semantic window")
 	}
 }
+
+func TestDingTalkDMSlidingDebounceMediaWindowAndImageCandidates(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
+	w := sched.dtWorker
+	defer w.Stop()
+
+	// 1. Debounce delay gives DM screenshot/file messages a 20s quiet window, keeps 8s for plain text & 3s for @me.
+	cfg := domain.AppSettings{DingTalkMsgDebounceSec: 8, DingTalkAtMeDebounceSec: 3}
+	if d := computeDingTalkDebounceDelay("direct", sources.DingTalkEventMeta{IsFileOrMedia: true}, cfg); d != 20*time.Second {
+		t.Fatalf("expected 20s DM media debounce, got %v", d)
+	}
+	if d := computeDingTalkDebounceDelay("direct", sources.DingTalkEventMeta{Text: "活动界面走随机本地下发"}, cfg); d != 8*time.Second {
+		t.Fatalf("expected 8s plain DM debounce, got %v", d)
+	}
+	if d := computeDingTalkDebounceDelay("at-me", sources.DingTalkEventMeta{IsFileOrMedia: true}, cfg); d != 3*time.Second {
+		t.Fatalf("expected 3s @me debounce, got %v", d)
+	}
+	if d := computeDingTalkDebounceDelay("direct", sources.DingTalkEventMeta{IsFileOrMedia: true}, domain.AppSettings{DingTalkMsgDebounceSec: 0}); d != 0 {
+		t.Fatalf("expected explicit 0s debounce to stay 0, got %v", d)
+	}
+
+	// 2. Sliding debounce extends timer on a 2nd DM bubble and clamps at dmSlidingBurstMaxWait (45s).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.enqueuePending(ctx, "cid-dm", "direct", sources.DingTalkEventMeta{CID: "cid-dm", MsgID: "dm1", Sender: "Owen", Text: "[图片消息](mediaId=@lQLP1)"}, 15*time.Second)
+	w.batchMu.Lock()
+	fire1 := w.cidFireAt["cid-dm"]
+	w.batchMu.Unlock()
+
+	time.Sleep(15 * time.Millisecond)
+	w.enqueuePending(ctx, "cid-dm", "direct", sources.DingTalkEventMeta{CID: "cid-dm", MsgID: "dm2", Sender: "Owen", Text: "活动界面走随机本地下发"}, 20*time.Second)
+	w.batchMu.Lock()
+	fire2 := w.cidFireAt["cid-dm"]
+	firstAt := w.cidFirstAt["cid-dm"]
+	w.batchMu.Unlock()
+	if !fire2.After(fire1) {
+		t.Fatalf("expected sliding DM debounce to push fire time forward: fire1=%v fire2=%v", fire1, fire2)
+	}
+
+	w.enqueuePending(ctx, "cid-dm", "direct", sources.DingTalkEventMeta{CID: "cid-dm", MsgID: "dm3", Sender: "Owen", Text: "补充说明"}, 90*time.Second)
+	w.batchMu.Lock()
+	fire3 := w.cidFireAt["cid-dm"]
+	w.batchMu.Unlock()
+	if fire3.After(firstAt.Add(dmSlidingBurstMaxWait + 50*time.Millisecond)) {
+		t.Fatalf("expected sliding DM debounce capped at %v from first arrival, got delta=%v", dmSlidingBurstMaxWait, fire3.Sub(firstAt))
+	}
+	w.clearBatchTimer()
+
+	// 3. Burst coalescing merges 67s-apart DM bubbles from same sender, while keeping >60s group messages separate.
+	dmMerged := coalesceDingTalkBurstEvents([]dingTalkQueuedEvent{
+		{kind: "direct", prio: 2, meta: sources.DingTalkEventMeta{CID: "cid-dm", MsgID: "m1", Sender: "Owen", CreatedAt: "2026-12-16 17:05:19", Text: "活动界面走随机本地下发"}},
+		{kind: "direct", prio: 2, meta: sources.DingTalkEventMeta{CID: "cid-dm", MsgID: "m2", Sender: "Owen", CreatedAt: "2026-12-16 17:06:26", Text: "直接本地下发就好了"}},
+	})
+	if len(dmMerged) != 1 || !strings.Contains(dmMerged[0].meta.Text, "活动界面走随机本地下发") || !strings.Contains(dmMerged[0].meta.Text, "直接本地下发就好了") {
+		t.Fatalf("expected 67s-apart DM bubbles to coalesce into 1 event, got %+v", dmMerged)
+	}
+	grpSplit := coalesceDingTalkBurstEvents([]dingTalkQueuedEvent{
+		{kind: "group", prio: 1, meta: sources.DingTalkEventMeta{CID: "cid-g", MsgID: "g1", Sender: "Owen", CreatedAt: "2026-12-16 17:05:19", Text: "第一段"}},
+		{kind: "group", prio: 1, meta: sources.DingTalkEventMeta{CID: "cid-g", MsgID: "g2", Sender: "Owen", CreatedAt: "2026-12-16 17:06:26", Text: "第二段"}},
+	})
+	if len(grpSplit) != 2 {
+		t.Fatalf("expected 67s-apart group bubbles to stay separate (>60s), got %d", len(grpSplit))
+	}
+
+	// 4. collectTriageImageCandidates picks up to 2 recent (<=3m) same-sender screenshots, skipping video/stale/other-sender.
+	trig := sources.DingTalkEventMeta{
+		CID:       "cid-owen",
+		MsgID:     "m3",
+		Sender:    "Owen",
+		SenderID:  "uid-owen",
+		CreatedAt: "2026-12-16 17:05:19",
+		Text:      "活动界面走随机本地下发",
+	}
+	ctxMsgs := []sources.DingTalkEventMeta{
+		{CID: "cid-owen", MsgID: "m-old", Sender: "Owen", SenderID: "uid-owen", CreatedAt: "2026-12-16 16:50:00", Text: "[图片消息](mediaId=@lQLPOldImage1234567890)"},
+		{CID: "cid-owen", MsgID: "m-other", Sender: "Other", SenderID: "uid-other", CreatedAt: "2026-12-16 17:04:10", Text: "[图片消息](mediaId=@lQLPOtherImg1234567890)"},
+		{CID: "cid-owen", MsgID: "m-vid", Sender: "Owen", SenderID: "uid-owen", CreatedAt: "2026-12-16 17:04:20", Text: "[视频消息](mediaId=@lQbPVideo1234567890)"},
+		{CID: "cid-owen", MsgID: "m1", Sender: "Owen", SenderID: "uid-owen", CreatedAt: "2026-12-16 17:04:25", Text: "[图片消息](mediaId=@lQLPJv_pHF80jm3NAofNBlqwiWqRu04QoyQK8SRhTKJBAA)冯工，这个需求跟碧琳确认了一下"},
+		{CID: "cid-owen", MsgID: "m2", Sender: "Owen", SenderID: "uid-owen", CreatedAt: "2026-12-16 17:04:37", Text: "[图片消息](mediaId=@lQLPKd_kCI9kZu3NA7_NC6SwGhuvDh_s7KQK8SRs_jw-AA)"},
+	}
+	cands := collectTriageImageCandidates(trig, ctxMsgs, 2)
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 recent same-sender image candidates, got %d: %+v", len(cands), cands)
+	}
+	if cands[0].MsgID != "m2" || cands[1].MsgID != "m1" {
+		t.Fatalf("expected newest-first image candidates [m2, m1], got [%s, %s]", cands[0].MsgID, cands[1].MsgID)
+	}
+}
